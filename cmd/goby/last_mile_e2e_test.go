@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -26,11 +25,9 @@ import (
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
-	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/kernel/probe"
 	"github.com/moooyo/goby/internal/kernel/ticket"
-	"github.com/moooyo/goby/internal/kernel/workerwire"
 	"github.com/moooyo/goby/internal/mediaplane"
 	mpcompute "github.com/moooyo/goby/internal/mediaplane/compute"
 	"github.com/moooyo/goby/internal/platform/blob"
@@ -121,197 +118,6 @@ func (r *staticVideoAssetResolver) ResolveAsset(_ context.Context, assetID int64
 		return mediaplane.AssetMeta{}, nil, mediaplane.ErrAssetNotFound
 	}
 	return r.meta, r.backend, nil
-}
-
-func TestHybridRunnerRemoteDispatchAndHDRPropagation(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-
-	secret := strings.Repeat("w", 32)
-	workerAuth, err := workerwire.NewAuthenticator([]byte(secret))
-	if err != nil {
-		t.Fatalf("NewAuthenticator: %v", err)
-	}
-
-	var (
-		capturedMu  sync.Mutex
-		capturedHdr workerwire.WindowJobHeader
-		remoteCalls atomic.Int32
-	)
-	fakeWorker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != compute.RemoteWorkerWindowPath {
-			http.NotFound(w, r)
-			return
-		}
-		rawSpec := r.Header.Get(compute.HeaderJobSpec)
-		if _, err := workerAuth.VerifyRequest(r, compute.JobSpecDigestHex([]byte(rawSpec)), time.Now().UTC()); err != nil {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-			return
-		}
-		var hdr workerwire.WindowJobHeader
-		if err := json.Unmarshal([]byte(rawSpec), &hdr); err != nil {
-			http.Error(w, "bad spec", http.StatusBadRequest)
-			return
-		}
-		capturedMu.Lock()
-		capturedHdr = hdr
-		capturedMu.Unlock()
-		remoteCalls.Add(1)
-
-		w.Header().Set("Content-Type", mediaframe.ContentType)
-		w.WriteHeader(http.StatusOK)
-		mw := mediaframe.NewWriter(w)
-		_ = mw.WriteFrame(mediaframe.Header{Type: mediaframe.TypeInit, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, []byte("fake-init-mp4"))
-		_ = mw.WriteFrame(mediaframe.Header{Type: mediaframe.TypePart, Flags: mediaframe.FlagFinalPart, SegIndex: uint32(hdr.StartSegment)}, []byte("remote-hdr-tonemapped-seg0"))
-		_ = mw.WriteFrame(mediaframe.Header{Type: mediaframe.TypeEOS, Flags: mediaframe.FlagFinalPart, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, nil)
-	}))
-	defer fakeWorker.Close()
-
-	mediaDir := t.TempDir()
-	relPath := "4k_hdr10.mkv"
-	if err := os.WriteFile(filepath.Join(mediaDir, relPath), []byte("placeholder-mkv"), 0o644); err != nil {
-		t.Fatalf("write placeholder: %v", err)
-	}
-	posix, err := storage.NewPOSIXBackend(mediaDir)
-	if err != nil {
-		t.Fatalf("NewPOSIXBackend: %v", err)
-	}
-	defer func() { _ = posix.Close() }()
-
-	resolver := &staticVideoAssetResolver{
-		backend: posix,
-		meta: mediaplane.AssetMeta{
-			AssetID:       501,
-			LibraryID:     1,
-			RelPath:       relPath,
-			FileSize:      15,
-			Container:     "mkv",
-			DurationMS:    8000,
-			MediaRevision: 1,
-			Video: &mediaplane.VideoTrackMeta{
-				Index:         0,
-				Codec:         "hevc",
-				Profile:       "Main 10",
-				BitDepth:      10,
-				Chroma:        "4:2:0",
-				Width:         3840,
-				Height:        2160,
-				ColorSpace:    "bt2020nc",
-				ColorTransfer: "smpte2084",
-				DVProfile:     0,
-			},
-			AudioTracks: []mediaplane.TrackMeta{
-				{Index: 1, Codec: "aac", Channels: 2, Language: "en", IsDefault: true},
-			},
-		},
-	}
-
-	memBus := bus.NewMemoryBus("node-hybrid")
-	defer func() { _ = memBus.Close() }()
-
-	node, err := NewNode(Config{
-		NodeID:             "node-hybrid",
-		TicketSecret:       strings.Repeat("t", 32),
-		WorkerSharedSecret: secret,
-		InternalURL:        "http://goby.internal:8096",
-	}, Dependencies{
-		Bus:           memBus,
-		AssetResolver: resolver,
-		WorkerRepo:    compute.NewMemoryWorkerRepo(),
-	})
-	if err != nil {
-		t.Fatalf("NewNode: %v", err)
-	}
-	if err := node.Start(ctx); err != nil {
-		t.Fatalf("node.Start: %v", err)
-	}
-	defer func() { _ = node.Close(context.Background()) }()
-
-	// Register a healthy AMD GPU worker in the node's WorkerRegistry.
-	if err := node.workers.RegisterFromWire(ctx, workerwire.RegisterRequest{
-		WorkerID:     "amd-gpu-1",
-		AdvertiseURL: fakeWorker.URL,
-		EncodeSlots:  4,
-		FreeSlots:    4,
-		Capabilities: ffmpeg.HardwareMatrix{
-			Backend: ffmpeg.BackendVAAPI,
-			Vendor:  ffmpeg.VendorAMD,
-			Decode:  []ffmpeg.CodecCap{{Codec: "hevc", MaxBitDepth: 10, Chroma: []string{"4:2:0"}}},
-			Encode:  []ffmpeg.CodecCap{{Codec: "h264", MaxBitDepth: 8, Chroma: []string{"4:2:0"}}},
-			Filters: ffmpeg.FilterCap{ScaleVAAPI: true, VulkanLibplacebo: true},
-		},
-	}); err != nil {
-		t.Fatalf("RegisterFromWire: %v", err)
-	}
-
-	tok, _, err := node.MediaPlane().MintAssetTicket(ticket.Claims{
-		UserID:         1,
-		SessionID:      42,
-		AssetID:        501,
-		MediaRevision:  1,
-		PolicyVersion:  1,
-		AllowTranscode: true,
-	}, 5*time.Minute)
-	if err != nil {
-		t.Fatalf("MintAssetTicket: %v", err)
-	}
-
-	srv := httptest.NewServer(node.Handler())
-	defer srv.Close()
-
-	resp, err := http.Get(srv.URL + "/media/v1/assets/501/transcode/1080p-8m-h264/seg/0.m4s?ticket=" + tok)
-	if err != nil {
-		t.Fatalf("GET transcode seg0: %v", err)
-	}
-	body, _ := io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 OK from remote worker, got %d: %s", resp.StatusCode, string(body))
-	}
-	if string(body) != "remote-hdr-tonemapped-seg0" {
-		t.Fatalf("unexpected segment payload: %q", string(body))
-	}
-	if remoteCalls.Load() != 1 {
-		t.Fatalf("expected 1 remote worker dispatch, got %d", remoteCalls.Load())
-	}
-
-	capturedMu.Lock()
-	hdr := capturedHdr
-	capturedMu.Unlock()
-	if hdr.InputMode != compute.InputModeRangeURL || !strings.HasPrefix(hdr.SourceRangeURL, "http://goby.internal:8096/media/v1/assets/501/direct?ticket=") {
-		t.Fatalf("expected signed InternalURL SourceRangeURL, got mode=%q url=%q", hdr.InputMode, hdr.SourceRangeURL)
-	}
-	if hdr.WindowSpec == nil || hdr.WindowSpec.SourceCodec != "hevc" || hdr.WindowSpec.SourceBitDepth != 10 ||
-		hdr.WindowSpec.SourceChroma != "4:2:0" || hdr.WindowSpec.SourceHDR != ffmpeg.HDR10 {
-		t.Fatalf("expected full 4K HDR10 source metadata propagated to WindowSpec, got %+v", hdr.WindowSpec)
-	}
-}
-
-func TestHybridRunnerFallsBackToLocalWhenNoHealthyWorker(t *testing.T) {
-	ctx := context.Background()
-	secret := strings.Repeat("k", 32)
-	auth, err := workerwire.NewAuthenticator([]byte(secret))
-	if err != nil {
-		t.Fatalf("NewAuthenticator: %v", err)
-	}
-	reg := compute.NewWorkerRegistry(compute.NewMemoryWorkerRepo(), nil, time.Minute)
-	hybrid := &compute.HybridRunner{
-		Remote: &compute.RemoteWorkerRunner{Registry: reg, Auth: auth, CallerID: "test"},
-		Local:  &compute.HelperPoolRunner{},
-	}
-
-	err = hybrid.RunStreamFrames(ctx, compute.SegmentRequest{
-		SessionID: 1, AssetID: 1, MediaRevision: 1, ProfileHash: "720p",
-		Track: "muxed", SegmentIndex: 0, GridDurationMS: 4000, Mode: compute.ModeWindowCMAF,
-		SourceRangeURL: "http://example.invalid/direct",
-		WindowSpec: &ffmpeg.WindowTranscodeSpec{
-			Input: "/tmp/local.mkv", VideoStreamIndex: 0, AudioStreamIndex: 1, VideoCodec: "h264", AudioCodec: "aac",
-		},
-	}, func(int, mediaframe.Header, []byte, bool) error { return nil })
-	if err == nil || !strings.Contains(err.Error(), "resident Rust media engine pool is not configured") {
-		t.Fatalf("expected fallback to local HelperPoolRunner when no healthy remote worker exists, got: %v", err)
-	}
 }
 
 type memEmbeddedSubStore struct {
@@ -931,50 +737,6 @@ func (r singleAssetResolver) ResolveAsset(_ context.Context, assetID int64) (med
 		return mediaplane.AssetMeta{}, nil, mediaplane.ErrAssetNotFound
 	}
 	return r.asset, r.backend, nil
-}
-
-func TestProbeServerVideoCodecsClusterUnion(t *testing.T) {
-	ctx := context.Background()
-
-	// ProbeServerVideoCodecs unions active remote GPU workers with local encoders
-	// even when local ffmpeg binary is unavailable.
-	reg := compute.NewWorkerRegistry(compute.NewMemoryWorkerRepo(), nil, time.Minute)
-	defer reg.Close()
-	if err := reg.Heartbeat(ctx, compute.WorkerRecord{
-		WorkerID:     "gpu-amd",
-		AdvertiseURL: "http://10.0.0.10:8098",
-		Capabilities: ffmpeg.HardwareMatrix{
-			Backend: ffmpeg.BackendVAAPI,
-			Encode:  []ffmpeg.CodecCap{{Codec: "h264", MaxBitDepth: 8}, {Codec: "hevc", MaxBitDepth: 10}},
-		},
-		EncodeSlots: 4,
-		FreeSlots:   4,
-	}); err != nil {
-		t.Fatalf("Heartbeat gpu-amd: %v", err)
-	}
-	if err := reg.Heartbeat(ctx, compute.WorkerRecord{
-		WorkerID:     "gpu-intel",
-		AdvertiseURL: "http://10.0.0.11:8098",
-		Capabilities: ffmpeg.HardwareMatrix{
-			Backend: ffmpeg.BackendVAAPI,
-			Encode:  []ffmpeg.CodecCap{{Codec: "av1", MaxBitDepth: 10}},
-		},
-		EncodeSlots: 4,
-		FreeSlots:   4,
-	}); err != nil {
-		t.Fatalf("Heartbeat gpu-intel: %v", err)
-	}
-	codecs := compute.ProbeServerVideoCodecs(ctx, "/nonexistent-ffmpeg", reg)
-	if strings.Join(codecs, ",") != "h264,hevc,av1" {
-		t.Fatalf("ProbeServerVideoCodecs = %v, want [h264 hevc av1]", codecs)
-	}
-	if err := reg.MarkDraining(ctx, "gpu-intel", true); err != nil {
-		t.Fatalf("MarkDraining: %v", err)
-	}
-	codecsAfterDrain := compute.ProbeServerVideoCodecs(ctx, "/nonexistent-ffmpeg", reg)
-	if strings.Join(codecsAfterDrain, ",") != "h264,hevc" {
-		t.Fatalf("ProbeServerVideoCodecs after drain = %v, want [h264 hevc]", codecsAfterDrain)
-	}
 }
 
 func TestSchedulerTranscodeAdapterZeroDoublePutEndToEnd(t *testing.T) {

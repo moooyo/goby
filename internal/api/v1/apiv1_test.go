@@ -3,8 +3,6 @@ package apiv1_test
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"image"
 	"image/color"
@@ -25,15 +23,12 @@ import (
 	apiv1 "github.com/moooyo/goby/internal/api/v1"
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/catalog/catalogtest"
-	"github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/cmaf/cmaftest"
-	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/ticket"
-	"github.com/moooyo/goby/internal/kernel/workerwire"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/bus"
@@ -175,9 +170,6 @@ type testEnv struct {
 	catSvc           *catalog.Service
 	psSvc            *playstate.Service
 	mpSvc            *mediaplane.Service
-	buffering        *playstate.BufferingPolicy
-	workers          *compute.WorkerRegistry
-	workerAuth       *workerwire.Authenticator
 	diagnostics      *playback.DecisionLog
 	releasedSessions []int64
 	curator          *stubMediaCurator
@@ -402,29 +394,17 @@ func setupTestEnv(t *testing.T) *testEnv {
 			},
 		},
 	}
-	buffering, err := playstate.NewBufferingPolicy(t.Context(), nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(buffering.Close)
 	mpSvc, err := mediaplane.NewService(mediaplane.Config{
-		BufferingPolicy: buffering,
-		Signer:          signer,
-		Revocations:     idSvc.RevocationCache(),
-		Assets:          resolver,
-		Segments:        segStore,
-		Blobs:           blobStore,
-		Now:             nowFn,
+		MaxDownloadsPerUser: 4,
+		Signer:              signer,
+		Revocations:         idSvc.RevocationCache(),
+		Assets:              resolver,
+		Segments:            segStore,
+		Blobs:               blobStore,
+		Now:                 nowFn,
 	})
 	if err != nil {
 		t.Fatalf("mediaplane.NewService: %v", err)
-	}
-
-	workers := compute.NewWorkerRegistry(compute.NewMemoryWorkerRepo(), evBus, 45*time.Second)
-	workers.SetClock(nowFn)
-	workerAuth, err := workerwire.NewAuthenticator(bytes.Repeat([]byte("w"), 32))
-	if err != nil {
-		t.Fatalf("NewAuthenticator: %v", err)
 	}
 
 	diagnostics := playback.NewDecisionLog(64)
@@ -437,9 +417,6 @@ func setupTestEnv(t *testing.T) *testEnv {
 		catSvc:          catSvc,
 		psSvc:           psSvc,
 		mpSvc:           mpSvc,
-		buffering:       buffering,
-		workers:         workers,
-		workerAuth:      workerAuth,
 		diagnostics:     diagnostics,
 		subBlobKey:      subBlobKey,
 		posterBlobKey:   posterBlobKey,
@@ -460,8 +437,6 @@ func setupTestEnv(t *testing.T) *testEnv {
 		MediaPlane:  mpSvc,
 		Curator:     curator,
 		EventBus:    evBus,
-		Workers:     workers,
-		WorkerAuth:  workerAuth,
 		Diagnostics: diagnostics,
 		ReleaseSession: func(sessionID int64) {
 			env.releasedSessions = append(env.releasedSessions, sessionID)
@@ -641,23 +616,18 @@ func TestEndToEndNativeLoginBrowsePlaybackAndPlaystateRYW(t *testing.T) {
 		t.Fatalf("unexpected capabilities: %+v", caps)
 	}
 
-	// The switch overrides client preference even after capabilities were read.
-	if err := env.buffering.Update(t.Context(), playstate.BufferingSettings{Enabled: false, MaxParallelDownloads: 3}); err != nil {
-		t.Fatal(err)
-	}
 	subIdx := 2
 	sessRec := doJSON(t, env.mux, http.MethodPost, "/api/v1/playback/sessions", tok, map[string]any{
 		"item_id":           101,
 		"preferred_sub_idx": subIdx,
 		"client": playback.ClientCapability{
-			PreferParallelBuffering: true,
-			Containers:              []string{"mp4", "mkv", "cmaf"},
-			VideoCodecs:             []string{"h264", "hevc"},
-			AudioCodecs:             []string{"aac", "opus"},
-			MaxWidth:                1920,
-			MaxHeight:               1080,
-			MaxBitrateBPS:           20_000_000,
-			ClientVTT:               true,
+			Containers:    []string{"mp4", "mkv", "cmaf"},
+			VideoCodecs:   []string{"h264", "hevc"},
+			AudioCodecs:   []string{"aac", "opus"},
+			MaxWidth:      1920,
+			MaxHeight:     1080,
+			MaxBitrateBPS: 20_000_000,
+			ClientVTT:     true,
 		},
 	})
 	if sessRec.Code != http.StatusOK {
@@ -667,8 +637,8 @@ func TestEndToEndNativeLoginBrowsePlaybackAndPlaystateRYW(t *testing.T) {
 	if err := json.Unmarshal(sessRec.Body.Bytes(), &sessResp); err != nil {
 		t.Fatalf("decode playback session: %v", err)
 	}
-	if sessResp.ParallelLimit != 1 || sessResp.Tier != playback.TierDirectPlay {
-		t.Fatalf("expected tier direct_play, got %s", sessResp.Tier)
+	if sessResp.ParallelLimit != 4 || sessResp.Tier != playback.TierDirectPlay {
+		t.Fatalf("expected tier direct_play with parallel_limit=4, got tier=%s limit=%d", sessResp.Tier, sessResp.ParallelLimit)
 	}
 	if !strings.HasPrefix(sessResp.StreamURL, "/media/v1/assets/501/direct?ticket=") {
 		t.Fatalf("unexpected stream_url: %s", sessResp.StreamURL)
@@ -858,106 +828,6 @@ func TestEndToEndNativeLoginBrowsePlaybackAndPlaystateRYW(t *testing.T) {
 	env.mux.ServeHTTP(mediaAfterLogout, httptest.NewRequest(http.MethodGet, sessResp.StreamURL, nil))
 	if mediaAfterLogout.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 on revoked session media ticket, got %d", mediaAfterLogout.Code)
-	}
-}
-
-func TestWorkerControlPlaneMutualHMAC(t *testing.T) {
-	env := setupTestEnv(t)
-
-	signAndDo := func(method, path, workerID string, payload any) (*http.Request, *httptest.ResponseRecorder) {
-		var raw []byte
-		if payload != nil {
-			var err error
-			raw, err = json.Marshal(payload)
-			if err != nil {
-				t.Fatalf("marshal worker payload: %v", err)
-			}
-		}
-		sum := sha256.Sum256(raw)
-		req := httptest.NewRequest(method, path, bytes.NewReader(raw))
-		if payload != nil {
-			req.Header.Set("Content-Type", "application/json")
-		}
-		if err := env.workerAuth.SignRequest(req, workerID, hex.EncodeToString(sum[:]), env.now); err != nil {
-			t.Fatalf("SignRequest: %v", err)
-		}
-		rec := httptest.NewRecorder()
-		env.mux.ServeHTTP(rec, req)
-		return req, rec
-	}
-
-	// 1. Unsigned request must fail with 401.
-	unsignedRec := doJSON(t, env.mux, http.MethodPost, "/api/v1/workers/register", "", workerwire.RegisterRequest{
-		WorkerID:     "gpu-1",
-		AdvertiseURL: "http://10.0.0.10:8098",
-	})
-	if unsignedRec.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401 for unsigned worker register, got %d", unsignedRec.Code)
-	}
-
-	// 2. Signed register writes directly into WorkerRegistry.
-	regPayload := workerwire.RegisterRequest{
-		WorkerID:     "gpu-1",
-		AdvertiseURL: "http://10.0.0.10:8098",
-		Capabilities: ffmpeg.HardwareMatrix{
-			Backend: ffmpeg.BackendVAAPI,
-			Vendor:  "amd",
-			Encode:  []ffmpeg.CodecCap{{Codec: "h264", MaxBitDepth: 8}},
-		},
-		EncodeSlots: 4,
-		FreeSlots:   4,
-		EWMALoad:    0.1,
-	}
-	signedReq, regRec := signAndDo(http.MethodPost, "/api/v1/workers/register", "gpu-1", regPayload)
-	if regRec.Code != http.StatusOK {
-		t.Fatalf("register status=%d body=%s", regRec.Code, regRec.Body.String())
-	}
-
-	active, err := env.workers.ListActive(context.Background())
-	if err != nil || len(active) != 1 || active[0].WorkerID != "gpu-1" || active[0].FreeSlots != 4 {
-		t.Fatalf("unexpected active workers after register: %+v err=%v", active, err)
-	}
-
-	// 3. Replaying the exact same nonce must fail with 401.
-	rawReg, _ := json.Marshal(regPayload)
-	replayReq := httptest.NewRequest(http.MethodPost, "/api/v1/workers/register", bytes.NewReader(rawReg))
-	replayReq.Header = signedReq.Header.Clone()
-	replayRec := httptest.NewRecorder()
-	env.mux.ServeHTTP(replayRec, replayReq)
-	if replayRec.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401 on replayed nonce, got %d", replayRec.Code)
-	}
-
-	// 4. Mismatched worker_id in payload vs header returns 403.
-	_, mismatchRec := signAndDo(http.MethodPost, "/api/v1/workers/heartbeat", "gpu-1", workerwire.RegisterRequest{
-		WorkerID:     "gpu-2",
-		AdvertiseURL: "http://10.0.0.11:8098",
-	})
-	if mismatchRec.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 on mismatched worker_id, got %d", mismatchRec.Code)
-	}
-
-	// 5. Signed heartbeat updates live slot count and EWMA load.
-	hbPayload := regPayload
-	hbPayload.FreeSlots = 2
-	hbPayload.EWMALoad = 0.55
-	_, hbRec := signAndDo(http.MethodPost, "/api/v1/workers/heartbeat", "gpu-1", hbPayload)
-	if hbRec.Code != http.StatusOK {
-		t.Fatalf("heartbeat status=%d body=%s", hbRec.Code, hbRec.Body.String())
-	}
-	active, _ = env.workers.ListActive(context.Background())
-	if len(active) != 1 || active[0].FreeSlots != 2 || active[0].EWMALoad != 0.55 {
-		t.Fatalf("unexpected worker state after heartbeat: %+v", active)
-	}
-
-	// 6. Signed DELETE removes the worker from registry immediately.
-	_, delRec := signAndDo(http.MethodDelete, "/api/v1/workers/gpu-1", "gpu-1", nil)
-	if delRec.Code != http.StatusNoContent {
-		t.Fatalf("delete worker status=%d body=%s", delRec.Code, delRec.Body.String())
-	}
-	active, _ = env.workers.ListActive(context.Background())
-	if len(active) != 0 {
-		t.Fatalf("expected 0 active workers after delete, got %+v", active)
 	}
 }
 

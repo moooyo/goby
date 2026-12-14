@@ -183,7 +183,6 @@ test('evaluateLiveReadiness surfaces real server blockers and warnings by mode',
   const byId = new Map(findings.map((f) => [f.id, f]));
   assert.equal(byId.get('health-unavailable')?.severity, 'err');
   assert.equal(byId.get('active-streams')?.actionSection, 'playback');
-  assert.equal(byId.get('active-workers')?.actionSection, 'workers');
   assert.equal(byId.get('active-jobs')?.actionSection, 'libraries');
   assert.equal(byId.get('failed-jobs')?.actionSection, 'diagnostics');
   assert.equal(byId.get('search-degraded')?.severity, 'err');

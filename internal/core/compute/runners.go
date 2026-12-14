@@ -19,27 +19,14 @@ import (
 )
 
 const (
-	// HeaderJobSpec carries the JSON-encoded workerwire.WindowJobHeader on remote worker requests.
-	HeaderJobSpec = "X-Goby-Job-Spec"
-
-	// RemoteWorkerWindowPath is the HTTP path for streaming window transcodes on goby-worker.
-	RemoteWorkerWindowPath = "/worker/v1/transcode/window"
-
-	// InputModeDemuxStream streams a Demux-at-Edge container chunk in the HTTP request body.
+	// InputModeDemuxStream streams a Demux-at-Edge container chunk to the local helper.
 	InputModeDemuxStream = "demux_stream"
 	// InputModeRangeURL supplies a scoped read-only HTTP Range URL for exotic containers.
 	InputModeRangeURL = "range_url"
 
-	// DefaultRemoteBatchSegments is the default short-batch length (16s at 4s grid)
-	// dispatched to stateless remote workers so GPU encode slots are released
-	// immediately after each batch completes rather than held across client pauses.
+	// DefaultBatchSegments is the default short-batch length (16s at 4s grid)
+	// dispatched to local helpers so GPU encode slots are released promptly.
 	DefaultRemoteBatchSegments = 4
-
-	maxStderrCaptureBytes            = 64 << 10
-	defaultRemoteCallerID            = "goby-node"
-	defaultMaxRemoteFailoverAttempts = 3
-	defaultRemoteAffinityTTL         = 5 * time.Minute
-	maxRemoteAffinityEntries         = 4096
 
 	defaultPoisonAssetTTL  = 5 * time.Minute
 	poisonAssetStrikeLimit = 2
@@ -117,32 +104,6 @@ func isHelperCrashError(err error) bool {
 	return false
 }
 
-// RemoteAffinityStats reports session-pinned worker routing counters for RemoteWorkerRunner.
-type RemoteAffinityStats struct {
-	Hits      int64 `json:"hits"`
-	Misses    int64 `json:"misses"`
-	Failovers int64 `json:"failovers"`
-	Pinned    int   `json:"pinned"`
-}
-
-type workerAffinityEntry struct {
-	workerID string
-	lastUsed time.Time
-}
-
-type remoteUnreachableError struct {
-	err error
-}
-
-func (e remoteUnreachableError) Error() string           { return e.err.Error() }
-func (e remoteUnreachableError) Unwrap() error           { return e.err }
-func (e remoteUnreachableError) WorkerUnreachable() bool { return true }
-
-func isRemoteUnreachableError(err error) bool {
-	var ue interface{ WorkerUnreachable() bool }
-	return errors.As(err, &ue) && ue.WorkerUnreachable()
-}
-
 // HelperPoolRunner executes local CMAF transcode jobs through a resident Rust
 // goby-gpu-helper Pool (gpupool.Pool) with zero CLI ffmpeg forks, single
 // transparent retry on unexpected helper death before any emission, and a
@@ -211,10 +172,14 @@ func (r *HelperPoolRunner) poolForMode(mode string) *gpupool.Pool {
 var (
 	_ BackendRunner = (*HelperPoolRunner)(nil)
 	_ BatchRunner   = (*HelperPoolRunner)(nil)
-	_ BackendRunner = (*RemoteWorkerRunner)(nil)
-	_ BatchRunner   = (*RemoteWorkerRunner)(nil)
-	_ BackendRunner = (*HybridRunner)(nil)
 )
+
+func StreamKeyForRequest(req SegmentRequest) string {
+	if req.AssetID <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("a%d:r%d:%s:%s:%s", req.AssetID, req.MediaRevision, req.ProfileHash, req.Track, req.Timeline())
+}
 
 func resolveHelperInput(req SegmentRequest, specInput string) (mode, url string, ok bool) {
 	if req.DemuxWindowReader != nil {

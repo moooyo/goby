@@ -10,12 +10,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
-	"github.com/moooyo/goby/internal/kernel/workerwire"
 )
 
 // ErrHelperDeclined indicates the resident Rust helper pool declined a job
@@ -61,69 +59,6 @@ func WriteEphemeralBurnSubtitle(data []byte, ext string) (string, error) {
 		return "", err
 	}
 	return name, nil
-}
-
-// BuildWindowJobHelperPayload translates a wire WindowJobHeader into the
-// canonical helperwire.JobStartPayload shared by local goby nodes and stateless
-// remote goby-worker nodes.
-func BuildWindowJobHelperPayload(
-	job workerwire.WindowJobHeader,
-	hw ffmpeg.HardwareMatrix,
-) (payload helperwire.JobStartPayload, chunked bool, err error) {
-	inputURL := ""
-	if job.InputMode == InputModeRangeURL {
-		inputURL = job.SourceRangeURL
-	}
-	gridMS := defaultHelperGridMS
-	if job.Mode == ModeWindowCMAF && job.WindowSpec != nil && job.WindowSpec.GridDurationMS > 0 {
-		gridMS = job.WindowSpec.GridDurationMS
-	} else if job.Mode == ModeAudioCMAF && job.AudioSpec != nil && job.AudioSpec.SegmentDurationMS > 0 {
-		gridMS = job.AudioSpec.SegmentDurationMS
-	}
-
-	var startMS int64
-	if job.Mode == ModeAudioCMAF && job.AudioSpec != nil && job.AudioSpec.StartMS == 0 && len(job.SegmentSchedule) > 0 && job.SegmentSchedule[0].StartMS > 0 {
-		startMS = job.SegmentSchedule[0].StartMS
-	}
-	var audioSchedule []cmaf.SegmentSpec
-	if job.Mode == ModeAudioCMAF && len(job.SegmentSchedule) > 0 {
-		audioSchedule = make([]cmaf.SegmentSpec, len(job.SegmentSchedule))
-		for i, sw := range job.SegmentSchedule {
-			audioSchedule[i] = cmaf.SegmentSpec{StartMS: sw.StartMS, EndMS: sw.EndMS}
-		}
-	}
-
-	payload, _, chunked, err = BuildHelperPayload(HelperPayloadInput{
-		JobID:            job.JobID,
-		StreamKey:        job.StreamKey,
-		Mode:             job.Mode,
-		InputMode:        job.InputMode,
-		InputURL:         inputURL,
-		DemuxInputFormat: job.DemuxInputFormat,
-		StartMS:          startMS,
-		StartSegment:     job.StartSegment,
-		GridDurationMS:   gridMS,
-		UseAudioSchedule: len(audioSchedule) > 0,
-		AudioSchedule:    audioSchedule,
-		WindowSpec:       job.WindowSpec,
-		AudioSpec:        job.AudioSpec,
-	}, hw)
-	return payload, chunked, err
-}
-
-// HelperSupportsWindowJob reports whether a resident Rust helper pool can
-// execute job under hw using the exact same gpupool.HelperSupportsJob contract
-// across both local goby nodes and remote goby-worker nodes.
-func HelperSupportsWindowJob(
-	job workerwire.WindowJobHeader,
-	hw ffmpeg.HardwareMatrix,
-	ready *helperwire.ReadyPayload,
-) bool {
-	payload, _, err := BuildWindowJobHelperPayload(job, hw)
-	if err != nil {
-		return false
-	}
-	return gpupool.HelperSupportsJob(payload, hw, ready)
 }
 
 // HelperExecRequest holds the normalized parameters for executing a single

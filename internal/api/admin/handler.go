@@ -20,8 +20,6 @@ import (
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/metacodec"
 	"github.com/moooyo/goby/internal/kernel/reqid"
-	"github.com/moooyo/goby/internal/kernel/ticket"
-	"github.com/moooyo/goby/internal/kernel/workerwire"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/segcache"
 )
@@ -43,25 +41,7 @@ var (
 	ErrInvalidArtworkImage = errors.New("adminapi: invalid artwork image")
 	// ErrArtworkTooLarge indicates an uploaded artwork image exceeds the maximum size.
 	ErrArtworkTooLarge = errors.New("adminapi: artwork payload too large")
-	// ErrKeyRingNotConfigured indicates the requested signing or auth key ring is not active on this node.
-	ErrKeyRingNotConfigured = identity.ErrKeyRingNotConfigured
 )
-
-// KeyRingStatus reports non-secret active epoch metadata for ticket and worker key rings.
-type KeyRingStatus struct {
-	TicketActiveEpoch uint32 `json:"ticket_active_epoch"`
-	TicketKeyCount    int    `json:"ticket_key_count"`
-	WorkerActiveEpoch uint32 `json:"worker_active_epoch"`
-	WorkerKeyCount    int    `json:"worker_key_count"`
-}
-
-// KeyRotator atomically rotates media capability ticket and/or mutual-HMAC
-// worker/peer key rings without interrupting in-flight traffic.
-type KeyRotator interface {
-	RotateTicketKeys(ring ticket.KeyRing) error
-	RotateWorkerKeys(ring workerwire.KeyRing) error
-	KeyRingStatus() KeyRingStatus
-}
 
 // MetadataDocument pairs canonical goby.meta.v1 metadata with its locked field list.
 type MetadataDocument struct {
@@ -194,7 +174,6 @@ type Config struct {
 	WebhookToken        string
 	Identity            *identity.Service
 	Playstate           *playstate.Service
-	Workers             *compute.WorkerRegistry
 	Jobs                *jobs.Runner
 	JobsQueue           jobs.Queue
 	Metadata            MetadataAdmin
@@ -206,14 +185,12 @@ type Config struct {
 	SetupLock           SetupLock
 	SegmentStats        SegmentStatsProvider
 	Diagnostics         *playback.DecisionLog
-	BufferingPolicy     *playstate.BufferingPolicy
 	MediaDiagnostics    MediaDiagnosticsAdmin
 	SchedulerStats      SchedulerStatsProvider
 	CatalogStats        CatalogStatsProvider
 	HTTPMetrics         HTTPMetricsProvider
 	PGPoolStats         PGPoolStatsProvider
 	IndexBlobStats      IndexBlobStatsProvider
-	KeyRotator          KeyRotator
 	HealthChecker       func(ctx context.Context) error
 	Now                 func() time.Time
 }
@@ -227,7 +204,6 @@ type Handler struct {
 	webhookToken        string
 	identity            *identity.Service
 	playstate           *playstate.Service
-	workers             *compute.WorkerRegistry
 	jobs                *jobs.Runner
 	jobsQueue           jobs.Queue
 	metadata            MetadataAdmin
@@ -239,14 +215,12 @@ type Handler struct {
 	setupLock           SetupLock
 	segmentStats        SegmentStatsProvider
 	diagnostics         *playback.DecisionLog
-	bufferingPolicy     *playstate.BufferingPolicy
 	mediaDiagnostics    MediaDiagnosticsAdmin
 	schedulerStats      SchedulerStatsProvider
 	catalogStats        CatalogStatsProvider
 	httpMetrics         HTTPMetricsProvider
 	pgPoolStats         PGPoolStatsProvider
 	indexBlobStats      IndexBlobStatsProvider
-	keyRotator          KeyRotator
 	healthChecker       func(ctx context.Context) error
 	now                 func() time.Time
 	extOpsMu            sync.RWMutex
@@ -274,7 +248,6 @@ func NewHandler(cfg Config) *Handler {
 		webhookToken:        strings.TrimSpace(cfg.WebhookToken),
 		identity:            cfg.Identity,
 		playstate:           cfg.Playstate,
-		workers:             cfg.Workers,
 		jobs:                cfg.Jobs,
 		jobsQueue:           cfg.JobsQueue,
 		metadata:            cfg.Metadata,
@@ -286,14 +259,12 @@ func NewHandler(cfg Config) *Handler {
 		setupLock:           cfg.SetupLock,
 		segmentStats:        cfg.SegmentStats,
 		diagnostics:         cfg.Diagnostics,
-		bufferingPolicy:     cfg.BufferingPolicy,
 		mediaDiagnostics:    cfg.MediaDiagnostics,
 		schedulerStats:      cfg.SchedulerStats,
 		catalogStats:        cfg.CatalogStats,
 		httpMetrics:         cfg.HTTPMetrics,
 		pgPoolStats:         cfg.PGPoolStats,
 		indexBlobStats:      cfg.IndexBlobStats,
-		keyRotator:          cfg.KeyRotator,
 		healthChecker:       cfg.HealthChecker,
 		now:                 nowFn,
 	}
@@ -334,14 +305,10 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("PUT /admin/v1/items/{itemId}/edition", h.requireAdmin(h.handleEdition))
 	mux.HandleFunc("POST /admin/v1/items/{itemId}/split", h.requireAdmin(h.handleSplitVersion))
 
-	// Playback observation & remote compute fleet
+	// Playback observation
 	mux.HandleFunc("GET /admin/v1/playback/active", h.requireAdmin(h.handleActivePlayback))
 	mux.HandleFunc("POST /admin/v1/playback/active/{sessionId}/stop", h.requireAdmin(h.handleStopActivePlayback))
 	mux.HandleFunc("GET /admin/v1/playback/diagnostics", h.requireAdmin(h.handlePlaybackDiagnostics))
-	mux.HandleFunc("GET /admin/v1/playback/buffering", h.requireAdmin(h.handleGetPlaybackBuffering))
-	mux.HandleFunc("PUT /admin/v1/playback/buffering", h.requireAdmin(h.handlePutPlaybackBuffering))
-	mux.HandleFunc("GET /admin/v1/workers", h.requireAdmin(h.handleListWorkers))
-	mux.HandleFunc("DELETE /admin/v1/workers/{workerId}", h.requireAdmin(h.handleDeleteWorker))
 
 	// Canonical metadata editing, locking, provider search/re-identification, and codec import/export
 	mux.HandleFunc("GET /admin/v1/metadata/providers", h.requireAdmin(h.handleListMetadataProviders))
@@ -363,9 +330,6 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("POST /admin/v1/libraries/{libraryId}/reprobe", h.requireAdmin(h.handleReprobeLibrary))
 	mux.HandleFunc("POST /admin/v1/items/{itemId}/rescrape", h.requireAdmin(h.handleRescrapeItem))
 	mux.HandleFunc("POST /admin/v1/items/{itemId}/reimport-sidecars", h.requireAdmin(h.handleReimportItemSidecars))
-
-	// Zero-downtime live key rotation
-	mux.HandleFunc("POST /admin/v1/security/rotate-keys", h.requireAdmin(h.handleRotateKeys))
 
 	// Read-only backup & offline restore readiness telemetry (never executes CLI or online restore)
 	mux.HandleFunc("GET /admin/v1/recovery/readiness", h.requireAdmin(h.handleRecoveryReadiness))

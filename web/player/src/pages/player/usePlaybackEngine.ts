@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useRef, useSyncExternalStore, type RefObject } from 'react';
 import { api } from '../../lib/api.ts';
 import { DownloadMeter, effectiveDownloads } from '../../lib/downloadMeter.ts';
-import { prepareDirectRange } from '../../lib/directRange.ts';
 import { msToSeconds } from '../../lib/format.ts';
 import {
   NativeMediaFramePlayer,
@@ -158,12 +157,7 @@ export function usePlaybackEngine({
         video.src = url;
         void video.play().catch(() => undefined);
       };
-      if (useHls) {
-        play(resolvedUrl);
-      } else {
-        void prepareDirectRange(resolvedUrl, width, range.signal, meter.record)
-          .then(play, () => play(resolvedUrl));
-      }
+      play(resolvedUrl);
     };
 
     const nativeEngine = useHls ? detectNativeMseEngine(session.native_stream) : null;

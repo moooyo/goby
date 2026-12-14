@@ -477,7 +477,7 @@ export interface V1Operations {
       404: ErrorEnvelope;
     };
   };
-  /** RFC 6455 WebSocket stream for RBAC-filtered catalog, playstate, and session revocation events */
+  /** Server-Sent Events (text/event-stream) feed for RBAC-filtered catalog, playstate, and session revocation events */
   subscribeRealtimeEvents: {
     method: 'GET';
     path: '/api/v1/events';
@@ -485,7 +485,7 @@ export interface V1Operations {
       access_token?: string;
     };
     responses: {
-      101: unknown;
+      200: unknown;
       401: ErrorEnvelope;
       403: ErrorEnvelope;
     };
@@ -806,35 +806,6 @@ export interface V1Operations {
     };
     responses: {
       200: unknown;
-    };
-  };
-  /** Register a stateless goby-worker node with probed hardware capability matrix (mutual HMAC) */
-  registerComputeWorker: {
-    method: 'POST';
-    path: '/api/v1/workers/register';
-    requestBody: WorkerRegisterRequest;
-    responses: {
-      200: unknown;
-    };
-  };
-  /** Refresh worker slot headroom, EWMA load, and heartbeat (mutual HMAC) */
-  heartbeatComputeWorker: {
-    method: 'POST';
-    path: '/api/v1/workers/heartbeat';
-    requestBody: WorkerHeartbeatRequest;
-    responses: {
-      200: unknown;
-    };
-  };
-  /** Gracefully unregister a draining worker (mutual HMAC) */
-  unregisterComputeWorker: {
-    method: 'DELETE';
-    path: '/api/v1/workers/{workerId}';
-    pathParams: {
-      workerId: string;
-    };
-    responses: {
-      204: void;
     };
   };
   /** Tier 0 Direct Play with HTTP Range / sendfile(2) and zero-DB ticket auth */
@@ -1211,9 +1182,6 @@ export interface V1Routes {
   'POST /api/v1/playback/stop': V1Operations['reportPlaybackStop'];
   'POST /api/v1/items/{itemId}/watched': V1Operations['setItemWatched'];
   'POST /api/v1/items/{itemId}/favorite': V1Operations['setItemFavorite'];
-  'POST /api/v1/workers/register': V1Operations['registerComputeWorker'];
-  'POST /api/v1/workers/heartbeat': V1Operations['heartbeatComputeWorker'];
-  'DELETE /api/v1/workers/{workerId}': V1Operations['unregisterComputeWorker'];
   'GET /media/v1/assets/{assetId}/direct': V1Operations['serveDirectPlay'];
   'GET /media/v1/assets/{assetId}/download': V1Operations['serveAssetDownload'];
   'GET /media/v1/assets/{assetId}/remux/master.m3u8': V1Operations['serveRemuxMaster'];

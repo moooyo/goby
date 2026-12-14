@@ -131,17 +131,17 @@ paths:
   /api/v1/events:
     get:
       operationId: subscribeRealtimeEvents
-      summary: RFC 6455 WebSocket stream for RBAC-filtered catalog, playstate, and session revocation events
+      summary: Server-Sent Events (text/event-stream) feed for RBAC-filtered catalog, playstate, and session revocation events
       parameters:
         - name: access_token
           in: query
           required: false
-          description: Optional bearer access token for browser WebSocket upgrades that cannot set Authorization headers
+          description: Optional bearer access token for browser EventSource connections that cannot set Authorization headers
           schema:
             type: string
       responses:
-        '101':
-          description: Switching Protocols to RFC 6455 WebSocket stream pushing RealtimeEvent JSON frames
+        '200':
+          description: text/event-stream pushing RealtimeEvent JSON payloads
         '401':
           description: Missing or invalid bearer token
           content:
@@ -742,51 +742,6 @@ paths:
       responses:
         '200':
           description: Updated playstate
-  /api/v1/workers/register:
-    post:
-      operationId: registerComputeWorker
-      summary: Register a stateless goby-worker node with probed hardware capability matrix (mutual HMAC)
-      security:
-        - WorkerHMAC: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/WorkerRegisterRequest'
-      responses:
-        '200':
-          description: Registered
-  /api/v1/workers/heartbeat:
-    post:
-      operationId: heartbeatComputeWorker
-      summary: Refresh worker slot headroom, EWMA load, and heartbeat (mutual HMAC)
-      security:
-        - WorkerHMAC: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/WorkerHeartbeatRequest'
-      responses:
-        '200':
-          description: Heartbeat accepted
-  /api/v1/workers/{workerId}:
-    delete:
-      operationId: unregisterComputeWorker
-      summary: Gracefully unregister a draining worker (mutual HMAC)
-      security:
-        - WorkerHMAC: []
-      parameters:
-        - name: workerId
-          in: path
-          required: true
-          schema:
-            type: string
-      responses:
-        '204':
-          description: Unregistered
   /media/v1/assets/{assetId}/direct:
     get:
       operationId: serveDirectPlay

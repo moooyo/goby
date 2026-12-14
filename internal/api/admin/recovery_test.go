@@ -13,12 +13,9 @@ import (
 	"golang.org/x/crypto/bcrypt"
 
 	adminapi "github.com/moooyo/goby/internal/api/admin"
-	"github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/core/playstate"
-	"github.com/moooyo/goby/internal/kernel/ticket"
-	"github.com/moooyo/goby/internal/kernel/workerwire"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/bus"
 )
@@ -30,14 +27,6 @@ type stubRecoveryExtOps struct {
 func (s stubRecoveryExtOps) ExtendedOpsMetrics() adminapi.ExtendedOpsMetricsSnapshot {
 	return s.snap
 }
-
-type stubRecoveryKeyRotator struct {
-	status adminapi.KeyRingStatus
-}
-
-func (s stubRecoveryKeyRotator) RotateTicketKeys(_ ticket.KeyRing) error     { return nil }
-func (s stubRecoveryKeyRotator) RotateWorkerKeys(_ workerwire.KeyRing) error { return nil }
-func (s stubRecoveryKeyRotator) KeyRingStatus() adminapi.KeyRingStatus       { return s.status }
 
 type stubRecoveryLibraries struct {
 	libs []adminapi.LibrarySummary
@@ -175,30 +164,6 @@ func TestRecoveryReadinessTelemetrySnapshot(t *testing.T) {
 		UpdatedAt:  now.Unix(),
 	}, now)
 
-	workers := compute.NewWorkerRegistry(compute.NewMemoryWorkerRepo(), evBus, 45*time.Second)
-	workers.SetClock(nowFn)
-	if err := workers.Heartbeat(ctx, compute.WorkerRecord{
-		WorkerID:      "worker-gpu-1",
-		AdvertiseURL:  "http://10.0.0.10:8097",
-		EncodeSlots:   4,
-		FreeSlots:     3,
-		LastHeartbeat: now,
-	}); err != nil {
-		t.Fatalf("heartbeat worker-gpu-1: %v", err)
-	}
-	if err := workers.Heartbeat(ctx, compute.WorkerRecord{
-		WorkerID:      "worker-gpu-2",
-		AdvertiseURL:  "http://10.0.0.11:8097",
-		EncodeSlots:   4,
-		FreeSlots:     4,
-		LastHeartbeat: now,
-	}); err != nil {
-		t.Fatalf("heartbeat worker-gpu-2: %v", err)
-	}
-	if err := workers.MarkDraining(ctx, "worker-gpu-2", true); err != nil {
-		t.Fatalf("drain worker-gpu-2: %v", err)
-	}
-
 	casStore, err := blob.NewLocalCAS(t.TempDir())
 	if err != nil {
 		t.Fatalf("NewLocalCAS: %v", err)
@@ -208,20 +173,11 @@ func TestRecoveryReadinessTelemetrySnapshot(t *testing.T) {
 		NodeID:      "goby-ha-node-1",
 		Identity:    idSvc,
 		Playstate:   psSvc,
-		Workers:     workers,
 		ExportBlobs: casStore,
 		Libraries: stubRecoveryLibraries{libs: []adminapi.LibrarySummary{
 			{ID: 1, Name: "Movies", Kind: "movie", StorageURI: "/media/movies"},
 			{ID: 2, Name: "Series", Kind: "tv", StorageURI: "/media/tv"},
 		}},
-		KeyRotator: stubRecoveryKeyRotator{
-			status: adminapi.KeyRingStatus{
-				TicketActiveEpoch: 3,
-				TicketKeyCount:    2,
-				WorkerActiveEpoch: 2,
-				WorkerKeyCount:    1,
-			},
-		},
 		HealthChecker: func(_ context.Context) error { return nil },
 		Now:           nowFn,
 	})
@@ -277,9 +233,6 @@ func TestRecoveryReadinessTelemetrySnapshot(t *testing.T) {
 	if resp.ActiveStreams != 1 {
 		t.Errorf("ActiveStreams = %d, want 1", resp.ActiveStreams)
 	}
-	if resp.ActiveWorkers != 1 {
-		t.Errorf("ActiveWorkers = %d, want 1 (non-draining)", resp.ActiveWorkers)
-	}
 	if resp.JobsQueued != 2 || resp.JobsRunning != 1 || resp.JobsFailed != 0 {
 		t.Errorf("jobs = (%d,%d,%d), want (2,1,0)", resp.JobsQueued, resp.JobsRunning, resp.JobsFailed)
 	}
@@ -288,9 +241,6 @@ func TestRecoveryReadinessTelemetrySnapshot(t *testing.T) {
 	}
 	if !resp.Search.Available || !resp.Search.Ready || resp.Search.Rebuilding || resp.Search.Degraded || resp.Search.LastSeq != 8842 {
 		t.Errorf("unexpected search status: %+v", resp.Search)
-	}
-	if !resp.KeyRing.Configured || resp.KeyRing.TicketActiveEpoch != 3 || resp.KeyRing.TicketKeyCount != 2 || resp.KeyRing.WorkerActiveEpoch != 2 || resp.KeyRing.WorkerKeyCount != 1 {
-		t.Errorf("unexpected key ring summary: %+v", resp.KeyRing)
 	}
 	if strings.Contains(rec.Body.String(), "secret") || strings.Contains(rec.Body.String(), "postgres://") {
 		t.Errorf("response body must never contain secrets or database URLs: %s", rec.Body.String())

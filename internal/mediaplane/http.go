@@ -112,12 +112,13 @@ func (s *Service) handleDirect(w http.ResponseWriter, r *http.Request) {
 	// A transcode holds the viewer lane while its worker reads this source.
 	// Only the scheduler can mint a signed worker-source grant.
 	if !claims.WorkerSource {
-		release, err := s.admitDownload(w, r, claims)
+		tw, release, err := s.admitDownload(w, r, claims)
 		if err != nil {
 			writeError(w, err)
 			return
 		}
 		defer release()
+		w = tw
 	}
 	if err := s.serveOriginal(r.Context(), w, r, assetID, claims, false); err != nil {
 		writeError(w, err)
@@ -136,6 +137,13 @@ func (s *Service) handleDownload(w http.ResponseWriter, r *http.Request) {
 		writeError(w, ErrForbidden)
 		return
 	}
+	tw, release, err := s.admitDownload(w, r, claims)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	defer release()
+	w = tw
 	if err := s.serveOriginal(r.Context(), w, r, assetID, claims, true); err != nil {
 		writeError(w, err)
 	}
@@ -202,12 +210,13 @@ func (s *Service) handleRemuxSegment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if track == "video" {
-		release, err := s.admitDownload(w, r, claims)
+		tw, release, err := s.admitDownload(w, r, claims)
 		if err != nil {
 			writeError(w, err)
 			return
 		}
 		defer release()
+		w = tw
 	}
 	if err := s.ServeRemuxSegment(withRequestClaims(r.Context(), claims), w, r, assetID, track, segIdx); err != nil {
 		writeError(w, err)
@@ -343,12 +352,13 @@ func (s *Service) handleTranscodeSegment(w http.ResponseWriter, r *http.Request)
 		writeError(w, err)
 		return
 	}
-	release, err := s.admitDownload(w, r, claims)
+	tw, release, err := s.admitDownload(w, r, claims)
 	if err != nil {
 		writeError(w, err)
 		return
 	}
 	defer release()
+	w = tw
 	if err := s.ServeTranscodeSegment(withRequestClaims(r.Context(), claims), w, r, claims, assetID, profile, segIdx); err != nil {
 		writeError(w, err)
 	} else {

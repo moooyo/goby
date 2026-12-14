@@ -30,7 +30,6 @@ import (
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/ticket"
-	"github.com/moooyo/goby/internal/kernel/workerwire"
 	"github.com/moooyo/goby/internal/mediaplane"
 	mpcompute "github.com/moooyo/goby/internal/mediaplane/compute"
 	"github.com/moooyo/goby/internal/platform/blob"
@@ -57,8 +56,6 @@ type Dependencies struct {
 	SegmentS3Prefix   string
 	DatasetGeneration string
 	TicketSigner      *ticket.Signer
-	WorkerAuth        *workerwire.Authenticator
-	KeyRingStore      identity.SecurityKeyStore
 
 	IdentityRepo      identity.Repository
 	IdentityOpts      []identity.Option
@@ -69,7 +66,6 @@ type Dependencies struct {
 	MetadataRepo      metadata.Repository
 	IngestRepo        ingest.Repository
 	JobQueue          jobs.Queue
-	WorkerRepo        compute.WorkerRepository
 	AssetResolver     media.AssetResolver
 
 	TranscodeRunner       compute.BackendRunner
@@ -109,8 +105,6 @@ type Node struct {
 	segments      segcache.Store
 	segStack      *segcache.Stack
 	ticketSigner  *ticket.Signer
-	workerAuth    *workerwire.Authenticator
-	keyManager    *identity.KeyRingManager
 	codecProvider *compute.ServerVideoCodecProvider
 	helperRuntime *compute.HelperRuntime
 	localHW       ffmpeg.HardwareMatrix
@@ -123,10 +117,8 @@ type Node struct {
 	metadata      *metadata.Service
 	scanner       *ingest.Scanner
 	jobsRunner    *jobs.Runner
-	workers       *compute.WorkerRegistry
 	scheduler     *compute.Scheduler
 	mediaPlane    *mediaplane.Service
-	buffering     *playstate.BufferingPolicy
 
 	busEpochResets atomic.Int64
 
@@ -192,16 +184,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	signer := deps.TicketSigner
 	if signer == nil {
 		var err error
-		signer, err = identity.BuildTicketSigner(cfg.TicketKeys, cfg.TicketKeysFile, cfg.TicketSecret)
-		if err != nil {
-			return nil, fmt.Errorf("goby-next: %w", err)
-		}
-	}
-
-	workerAuth := deps.WorkerAuth
-	if workerAuth == nil {
-		var err error
-		workerAuth, err = identity.BuildWorkerAuthenticator(cfg.WorkerSharedKeys, cfg.WorkerKeysFile, cfg.WorkerSharedSecret)
+		signer, err = identity.BuildTicketSigner(cfg.TicketSecret, cfg.TicketPreviousSecret)
 		if err != nil {
 			return nil, fmt.Errorf("goby-next: %w", err)
 		}
@@ -234,8 +217,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	catalogSvc.SetEventBus(eventBus)
 
 	searchRuntime := catalog.NewSearchRuntime(catalog.SearchRuntimeConfig{
-		DisableSearchClient: !cfg.Role.projectsSearch(),
-		NodeID:              cfg.NodeID,
+		NodeID:      cfg.NodeID,
 		BinPath:             cfg.SearchBin,
 		IndexDir:            cfg.SearchIndexDir,
 		BlobDir:             cfg.BlobDir,
@@ -302,18 +284,8 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		return nil, fmt.Errorf("goby-next: %w", err)
 	}
 
-	workerRepo := deps.WorkerRepo
-	if workerRepo == nil {
-		workerRepo = compute.NewMemoryWorkerRepo()
-	}
-	workers := compute.NewWorkerRegistry(workerRepo, eventBus, 0)
-	workers.SetClock(nowFn)
-	addCleanup(func() { _ = workers.Close() })
-
 	helperRT := compute.BuildHelperPoolsAndRunner(compute.HelperRuntimeConfig{
 		DatasetGeneration: deps.DatasetGeneration,
-		BackgroundOnly:    cfg.Role == roleIngest,
-		DisableHelpers:    cfg.Role == roleIndex || cfg.Role == roleMaintenance,
 		NodeID:            cfg.NodeID,
 		HelperBin:         cfg.HelperBin,
 		CPUHelperBin:      cfg.CPUHelperBin,
@@ -326,8 +298,6 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		WarmPoolSize:      cfg.WarmPoolSize,
 		MaxJobsPerHelper:  cfg.MaxJobsPerHelper,
 		TranscodeRunner:   deps.TranscodeRunner,
-		Workers:           workers,
-		WorkerAuth:        workerAuth,
 		Now:               nowFn,
 		Logger:            logger,
 	})
@@ -383,10 +353,6 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	jobsCfg := deps.JobsConfig
 	governor := obs.NewGovernor(deps.Pools, jobsCfg.ClaimLimit)
 	jobsCfg.ClaimLimit = governor.Limit
-	if cfg.Role != roleAll {
-		filter := jobsCfg.AcceptKind
-		jobsCfg.AcceptKind = func(kind string) bool { return cfg.Role.acceptsJob(kind) && (filter == nil || filter(kind)) }
-	}
 	if jobsCfg.NodeID == "" {
 		jobsCfg.NodeID = cfg.NodeID
 	}
@@ -397,20 +363,14 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	}
 	jobsRunner := jobs.NewRunner(jobQueue, eventBus, jobsCfg)
 
-	policyCtx, cancelPolicy := context.WithTimeout(context.Background(), 10*time.Second)
-	buffering, err := playstate.NewBufferingPolicy(policyCtx, deps.Pools.DirectPool(), eventBus)
-	cancelPolicy()
-	if err != nil {
-		return nil, fmt.Errorf("init playback buffering policy: %w", err)
-	}
-	addCleanup(buffering.Close)
 	diagnostics := playback.NewDecisionLog(256)
 	mediaPlaneSvc, err = mediaplane.NewService(mediaplane.Config{
 		BlockCacheMaxInFlightBytes:      int64(cfg.OriginInFlightMB) << 20,
 		BlockCacheMaxForegroundRequests: cfg.OriginRequests,
 		MediaInFlightMaxBytes:           int64(cfg.RemuxInFlightMB) << 20,
+		MaxDownloadsPerUser:             cfg.MaxDownloadsPerUser,
+		MaxBandwidthBytesPerSec:         int64(cfg.MaxBandwidthMBps) << 20,
 		Diagnostics:                     diagnostics,
-		BufferingPolicy:                 buffering,
 		Signer:                          signer,
 		Revocations:                     identitySvc.RevocationCache(),
 		Assets:                          deps.AssetResolver,
@@ -453,7 +413,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		bgIndexBuilder = media.NewRustMediaIndexBuilder(helperRT.BGPool)
 	}
 
-	codecProvider := compute.NewServerVideoCodecProvider(helperRT.LocalSWEncoders, helperRT.LocalHW, workers, eventBus, nowFn)
+	codecProvider := compute.NewServerVideoCodecProvider(helperRT.LocalSWEncoders, helperRT.LocalHW)
 	loginRLCfg := identity.DefaultLoginRateLimiterConfig()
 	loginRLCfg.TrustedProxies = cfg.TrustedProxies
 	loginRLCfg.Now = nowFn
@@ -475,8 +435,6 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		MediaPlane:                mediaPlaneSvc,
 		Curator:                   mediaCurator,
 		EventBus:                  eventBus,
-		Workers:                   workers,
-		WorkerAuth:                workerAuth,
 		Diagnostics:               diagnostics,
 		ReleaseSession:            scheduler.ReleaseSession,
 		ReleaseSessionIntent:      scheduler.ReleaseSessionIntent,
@@ -488,45 +446,14 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 
 	httpStats := obs.NewHTTPMetrics()
 	pgPoolStats, healthChecker, mediaDiag := buildPGAdminProviders(deps, jobsRunner, eventBus)
-	if cfg.Role == roleIndex {
-		check := healthChecker
-		healthChecker = func(ctx context.Context) error {
-			if check != nil {
-				if err := check(ctx); err != nil {
-					return err
-				}
-			}
-			if searchRuntime.Client == nil || !searchRuntime.Status().SearchReady {
-				return fmt.Errorf("search index not ready")
-			}
-			return nil
-		}
-	}
-
-	keyStore := deps.KeyRingStore
-	if keyStore == nil && deps.Pools != nil && deps.Pools.Foreground != nil {
-		keyStore = identity.NewPGSecurityKeyStore(deps.Pools.Foreground)
-	}
-	keyManager := identity.NewKeyRingManager(identity.KeyRingManagerConfig{
-		NodeID:         cfg.NodeID,
-		TicketSigner:   signer,
-		WorkerAuth:     workerAuth,
-		KeyStore:       keyStore,
-		EventBus:       eventBus,
-		TicketKeysFile: cfg.TicketKeysFile,
-		WorkerKeysFile: cfg.WorkerKeysFile,
-		Logger:         logger,
-	})
 
 	adminAPIHandler := adminapi.NewHandler(adminapi.Config{
-		BufferingPolicy: buffering,
 		NodeID:          cfg.NodeID,
 		Logger:          logger,
 		MetricsToken:    cfg.MetricsToken,
 		WebhookToken:    cfg.WebhookToken,
 		Identity:        identitySvc,
 		Playstate:       playstateSvc,
-		Workers:         workers,
 		Jobs:            jobsRunner,
 		JobsQueue:       jobQueue,
 		Metadata:        adminapi.NewMetadataAdmin(metadataSvc),
@@ -548,7 +475,6 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		HTTPMetrics:      adminapi.NewHTTPMetricsProvider(httpStats),
 		PGPoolStats:      pgPoolStats,
 		IndexBlobStats:   adminapi.NewIndexBlobStatsProvider(mediaPlaneSvc),
-		KeyRotator:       adminapi.NewKeyRotator(keyManager, signer, workerAuth),
 		Diagnostics:      diagnostics,
 		MediaDiagnostics: mediaDiag,
 		HealthChecker:    healthChecker,
@@ -571,7 +497,6 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 			Collections:               collectionsSvc,
 			Playstate:                 playstateSvc,
 			MediaPlane:                mediaPlaneSvc,
-			Bus:                       eventBus,
 			Diagnostics:               diagnostics,
 			ReleaseSession:            scheduler.ReleaseSession,
 			Now:                       nowFn,
@@ -623,8 +548,6 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		segments:       segments,
 		segStack:       segStack,
 		ticketSigner:   signer,
-		workerAuth:     workerAuth,
-		keyManager:     keyManager,
 		codecProvider:  codecProvider,
 		helperRuntime:  helperRT,
 		localHW:        helperRT.LocalHW,
@@ -637,13 +560,11 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		metadata:       metadataSvc,
 		scanner:        scanner,
 		jobsRunner:     jobsRunner,
-		workers:        workers,
 		scheduler:      scheduler,
 		mediaPlane:     mediaPlaneSvc,
-		buffering:      buffering,
 		apiV1:          apiV1Handler,
 		embyAdapter:    embyAdapter,
-		primaryHandler: cfg.Role.routes(primaryHandler),
+		primaryHandler: primaryHandler,
 		hasBlobGC:      deps.RunBlobGC != nil || deps.LiveBlobKeyLister != nil,
 		blobGCInterval: deps.BlobGCInterval,
 	}
@@ -673,25 +594,14 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		OutboxDriven:  searchRuntime.HasProjector(),
 		OnProjected: func(batch catalog.CatalogProjectionBatch) {
 			apiV1Handler.NotifyCatalogProjected(batch)
-			if embyAdapter != nil {
-				embyAdapter.NotifyCatalogProjected(batch)
-			}
 		},
 		EpochResets: &n.busEpochResets,
-		OnEpochReset: func(evCtx context.Context) error {
-			return keyManager.SyncFromStore(evCtx, true)
-		},
-		Logger: logger,
+		Logger:      logger,
 	}
 	searchRuntime.SetOnProjection(func(projCtx context.Context, batch catalog.CatalogProjectionBatch) {
 		media.ApplyCatalogProjection(projCtx, syncCfg, batch)
 	})
-	unsubSync := media.SubscribeCatalogSync(syncCfg)
-	unsubKeyRotation := keyManager.SubscribeKeyRotation()
-	n.unsubCatalog = func() {
-		unsubSync()
-		unsubKeyRotation()
-	}
+	n.unsubCatalog = media.SubscribeCatalogSync(syncCfg)
 
 	handlers.RegisterAll(handlers.Deps{
 		NodeID:                cfg.NodeID,
@@ -817,29 +727,4 @@ func (n *Node) WarmPoolStats() *gpupool.Stats {
 	}
 	st := n.warmPool.Stats()
 	return &st
-}
-
-// RotateTicketKeys delegates live ticket key ring rotation to the node's KeyRingManager.
-func (n *Node) RotateTicketKeys(ring ticket.KeyRing) error {
-	return n.keyManager.RotateTicketKeys(ring)
-}
-
-// RotateTicketKeysContext is the context-aware variant of RotateTicketKeys.
-func (n *Node) RotateTicketKeysContext(ctx context.Context, ring ticket.KeyRing) error {
-	return n.keyManager.RotateTicketKeysContext(ctx, ring)
-}
-
-// RotateWorkerKeys delegates live worker key ring rotation to the node's KeyRingManager.
-func (n *Node) RotateWorkerKeys(ring workerwire.KeyRing) error {
-	return n.keyManager.RotateWorkerKeys(ring)
-}
-
-// RotateWorkerKeysContext is the context-aware variant of RotateWorkerKeys.
-func (n *Node) RotateWorkerKeysContext(ctx context.Context, ring workerwire.KeyRing) error {
-	return n.keyManager.RotateWorkerKeysContext(ctx, ring)
-}
-
-// ReloadKeysFromFiles re-reads configured key ring files and rotates live key rings.
-func (n *Node) ReloadKeysFromFiles() error {
-	return n.keyManager.ReloadKeysFromFiles()
 }

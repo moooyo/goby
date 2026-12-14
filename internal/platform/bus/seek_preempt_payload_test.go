@@ -52,8 +52,8 @@ func TestSeekPreemptPayloadRoundTrip(t *testing.T) {
 			if err != nil {
 				t.Fatalf("json.Marshal: %v", err)
 			}
-			if len(raw) >= maxPGPayload {
-				t.Fatalf("encoded SeekPreemptPayload len=%d exceeds maxPGPayload=%d", len(raw), maxPGPayload)
+			if len(raw) >= 1024 {
+				t.Fatalf("encoded SeekPreemptPayload len=%d unexpectedly large", len(raw))
 			}
 			var decoded SeekPreemptPayload
 			if err := json.Unmarshal(raw, &decoded); err != nil {

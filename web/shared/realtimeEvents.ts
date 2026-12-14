@@ -1,19 +1,16 @@
-// Shared RFC 6455 WebSocket lifecycle manager for GET /api/v1/events.
+// Shared Server-Sent Events (text/event-stream) lifecycle manager for GET /api/v1/events.
 // Provides exponential-backoff reconnect with jitter, tab-visibility wake-up,
-// optional application-level ping heartbeats, clean shutdown, and permanent
-// reconnect halt upon session revocation.
+// clean shutdown, and permanent reconnect halt upon session revocation.
 
-export interface SharedWebSocketLike {
+export interface SharedEventSourceLike {
   readonly readyState: number;
   onopen: ((ev: unknown) => void) | null;
   onmessage: ((ev: { data: unknown }) => void) | null;
   onerror: ((ev: unknown) => void) | null;
-  onclose: ((ev: { code?: number; reason?: string }) => void) | null;
-  send(data: string): void;
-  close(code?: number, reason?: string): void;
+  close(): void;
 }
 
-export type SharedWebSocketConstructor = new (url: string) => SharedWebSocketLike;
+export type SharedEventSourceConstructor = new (url: string) => SharedEventSourceLike;
 
 export type SharedRealtimeStatus = 'disconnected' | 'connecting' | 'connected';
 
@@ -27,34 +24,24 @@ export interface SharedRealtimeClientOptions<TEvent extends RealtimeEventEnvelop
   onEvent: (event: TEvent) => void;
   onSessionRevoked?: (reason: string) => void;
   onStatusChange?: (status: SharedRealtimeStatus) => void;
-  WebSocketImpl?: SharedWebSocketConstructor;
+  EventSourceImpl?: SharedEventSourceConstructor;
   baseReconnectMs?: number;
   maxReconnectMs?: number;
-  pingIntervalMs?: number;
-  closeReason?: string;
   random?: () => number;
 }
-
-const WS_CONNECTING = 0;
-const WS_OPEN = 1;
-const WS_CLOSE_NORMAL = 1000;
-const WS_CLOSE_POLICY_VIOLATION = 1008;
 
 export class SharedRealtimeClient<TEvent extends RealtimeEventEnvelope> {
   private readonly getUrl: () => string | null;
   private readonly onEvent: (event: TEvent) => void;
   private readonly onSessionRevoked?: (reason: string) => void;
   private readonly onStatusChange?: (status: SharedRealtimeStatus) => void;
-  private readonly wsCtor: SharedWebSocketConstructor | null;
+  private readonly esCtor: SharedEventSourceConstructor | null;
   private readonly baseReconnectMs: number;
   private readonly maxReconnectMs: number;
-  private readonly pingIntervalMs: number;
-  private readonly closeReason: string;
   private readonly random: () => number;
 
-  private ws: SharedWebSocketLike | null = null;
+  private es: SharedEventSourceLike | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-  private pingTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempts = 0;
   private started = false;
   private disposed = false;
@@ -67,20 +54,18 @@ export class SharedRealtimeClient<TEvent extends RealtimeEventEnvelope> {
     this.onEvent = opts.onEvent;
     this.onSessionRevoked = opts.onSessionRevoked;
     this.onStatusChange = opts.onStatusChange;
-    this.wsCtor =
-      opts.WebSocketImpl ??
-      (typeof globalThis.WebSocket === 'function'
-        ? (globalThis.WebSocket as unknown as SharedWebSocketConstructor)
+    this.esCtor =
+      opts.EventSourceImpl ??
+      (typeof globalThis.EventSource === 'function'
+        ? (globalThis.EventSource as unknown as SharedEventSourceConstructor)
         : null);
     this.baseReconnectMs = Math.max(100, opts.baseReconnectMs ?? 1000);
     this.maxReconnectMs = Math.max(this.baseReconnectMs, opts.maxReconnectMs ?? 30_000);
-    this.pingIntervalMs = opts.pingIntervalMs && opts.pingIntervalMs > 0 ? opts.pingIntervalMs : 0;
-    this.closeReason = opts.closeReason ?? 'client stop';
     this.random = opts.random ?? Math.random;
   }
 
   start(): void {
-    if (this.disposed || this.started || !this.wsCtor) {
+    if (this.disposed || this.started || !this.esCtor) {
       return;
     }
     this.started = true;
@@ -93,9 +78,8 @@ export class SharedRealtimeClient<TEvent extends RealtimeEventEnvelope> {
     this.disposed = true;
     this.started = false;
     this.clearReconnectTimer();
-    this.clearPingTimer();
     this.detachVisibilityListener();
-    this.teardownSocket(WS_CLOSE_NORMAL, this.closeReason);
+    this.teardownSource();
     this.setStatus('disconnected');
   }
 
@@ -115,7 +99,7 @@ export class SharedRealtimeClient<TEvent extends RealtimeEventEnvelope> {
     }
     this.visibilityListener = () => {
       if (this.disposed || this.revoked) return;
-      if (document.visibilityState === 'visible' && !this.ws) {
+      if (document.visibilityState === 'visible' && !this.es) {
         this.clearReconnectTimer();
         this.reconnectAttempts = 0;
         this.connect();
@@ -142,55 +126,22 @@ export class SharedRealtimeClient<TEvent extends RealtimeEventEnvelope> {
     }
   }
 
-  private clearPingTimer(): void {
-    if (this.pingTimer !== null) {
-      clearTimeout(this.pingTimer);
-      this.pingTimer = null;
-    }
-  }
-
-  private schedulePing(sock: SharedWebSocketLike): void {
-    this.clearPingTimer();
-    if (this.pingIntervalMs <= 0 || this.disposed || this.revoked || this.ws !== sock) {
-      return;
-    }
-    this.pingTimer = setTimeout(() => {
-      this.pingTimer = null;
-      if (this.disposed || this.revoked || this.ws !== sock) {
-        return;
-      }
-      if (sock.readyState === WS_OPEN) {
-        try {
-          sock.send(JSON.stringify({ type: 'ping' }));
-        } catch {
-          // Ignore send failures; onclose handles recovery.
-          return;
-        }
-        this.schedulePing(sock);
-      }
-    }, this.pingIntervalMs);
-  }
-
-  private teardownSocket(code?: number, reason?: string): void {
-    this.clearPingTimer();
-    const sock = this.ws;
-    this.ws = null;
-    if (!sock) return;
-    sock.onopen = null;
-    sock.onmessage = null;
-    sock.onerror = null;
-    sock.onclose = null;
-    if (sock.readyState === WS_OPEN || sock.readyState === WS_CONNECTING) {
-      try {
-        sock.close(code, reason);
-      } catch {
-        // Ignore close errors on already-closing sockets.
-      }
+  private teardownSource(): void {
+    const src = this.es;
+    this.es = null;
+    if (!src) return;
+    src.onopen = null;
+    src.onmessage = null;
+    src.onerror = null;
+    try {
+      src.close();
+    } catch {
+      // Ignore close errors on already-closed streams.
     }
   }
 
   private connect(): void {
-    if (this.disposed || this.revoked || !this.wsCtor) {
+    if (this.disposed || this.revoked || !this.esCtor) {
       return;
     }
     const url = this.getUrl();
@@ -199,29 +150,28 @@ export class SharedRealtimeClient<TEvent extends RealtimeEventEnvelope> {
       return;
     }
 
-    this.teardownSocket();
+    this.teardownSource();
     this.setStatus('connecting');
 
-    let sock: SharedWebSocketLike;
+    let src: SharedEventSourceLike;
     try {
-      sock = new this.wsCtor(url);
+      src = new this.esCtor(url);
     } catch {
       this.setStatus('disconnected');
       this.scheduleReconnect();
       return;
     }
 
-    this.ws = sock;
+    this.es = src;
 
-    sock.onopen = () => {
-      if (this.ws !== sock || this.disposed) return;
+    src.onopen = () => {
+      if (this.es !== src || this.disposed) return;
       this.reconnectAttempts = 0;
       this.setStatus('connected');
-      this.schedulePing(sock);
     };
 
-    sock.onmessage = (msg) => {
-      if (this.ws !== sock || this.disposed) return;
+    src.onmessage = (msg) => {
+      if (this.es !== src || this.disposed) return;
       if (typeof msg.data !== 'string' || msg.data.length === 0) return;
       let parsed: unknown;
       try {
@@ -240,7 +190,7 @@ export class SharedRealtimeClient<TEvent extends RealtimeEventEnvelope> {
       if (event.type === 'session_revoked') {
         this.revoked = true;
         this.clearReconnectTimer();
-        this.teardownSocket(WS_CLOSE_NORMAL, 'session revoked');
+        this.teardownSource();
         this.setStatus('disconnected');
         this.onEvent(event);
         this.onSessionRevoked?.(event.reason ?? 'session_revoked');
@@ -249,22 +199,11 @@ export class SharedRealtimeClient<TEvent extends RealtimeEventEnvelope> {
       this.onEvent(event);
     };
 
-    sock.onerror = () => {
-      // Browser WebSockets always fire onclose right after onerror; handle recovery there.
-    };
-
-    sock.onclose = (ev) => {
-      if (this.ws !== sock) return;
-      this.clearPingTimer();
-      this.ws = null;
+    src.onerror = () => {
+      if (this.es !== src) return;
+      this.teardownSource();
       this.setStatus('disconnected');
       if (this.disposed || this.revoked) {
-        return;
-      }
-      if (ev.code === WS_CLOSE_POLICY_VIOLATION) {
-        this.revoked = true;
-        this.clearReconnectTimer();
-        this.onSessionRevoked?.(ev.reason || 'session_revoked');
         return;
       }
       this.scheduleReconnect();

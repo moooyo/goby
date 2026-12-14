@@ -294,7 +294,6 @@ func TestPG17PlayableSegmentsAndIdentityGraph(t *testing.T) {
 		ListenAddr:         "127.0.0.1:0",
 		DatabaseURL:        dbURL,
 		TicketSecret:       strings.Repeat("t", 32),
-		WorkerSharedSecret: strings.Repeat("w", 32),
 		WebhookToken:       "p3-webhook-secret",
 		MediaRoot:          movieRoot,
 		BlobDir:            blobDir,

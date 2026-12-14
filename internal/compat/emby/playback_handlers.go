@@ -357,8 +357,15 @@ func (a *Adapter) handleVideoStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	tw, release, err := a.mediaPlane.AdmitMediaHTTP(w, r, principal.User.ID, principal.SessionID)
+	if err != nil {
+		writeMediaPlaneError(w, err)
+		return
+	}
+	defer release()
+
 	// Direct in-process zero-copy delegation (NO HTTP 302 redirect).
-	if err := a.mediaPlane.ServeDirect(r.Context(), w, r, asset.ID); err != nil {
+	if err := a.mediaPlane.ServeDirect(r.Context(), tw, r, asset.ID); err != nil {
 		writeMediaPlaneError(w, err)
 	}
 }
@@ -402,7 +409,14 @@ func (a *Adapter) handleAudioStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := a.mediaPlane.ServeDirect(r.Context(), w, r, asset.ID); err != nil {
+	tw, release, err := a.mediaPlane.AdmitMediaHTTP(w, r, principal.User.ID, principal.SessionID)
+	if err != nil {
+		writeMediaPlaneError(w, err)
+		return
+	}
+	defer release()
+
+	if err := a.mediaPlane.ServeDirect(r.Context(), tw, r, asset.ID); err != nil {
 		writeMediaPlaneError(w, err)
 	}
 }
@@ -420,37 +434,17 @@ func (a *Adapter) handleDeleteActiveEncodings(w http.ResponseWriter, r *http.Req
 
 	if rawPlaySessionID := strings.TrimSpace(queryParam(q, "PlaySessionId")); rawPlaySessionID != "" {
 		if parsedID, err := idcodec.ParseFlexibleID(rawPlaySessionID); err == nil && parsedID > 0 {
-			if !a.canControlSession(principal, parsedID) {
+			allowed := principal.User.IsAdmin() || parsedID == principal.SessionID
+			if !allowed && a.playstate != nil {
+				if stream, ok := a.playstate.GetPlaybackInstance(parsedID, a.now().UTC()); ok && stream.UserID == principal.User.ID {
+					allowed = true
+				}
+			}
+			if !allowed {
 				writeEmbyError(w, http.StatusForbidden, "cannot cancel another user's encoding session")
 				return
 			}
 			targetSessionID = parsedID
-		}
-	} else if rawDeviceID := strings.TrimSpace(queryParam(q, "DeviceId")); rawDeviceID != "" && !strings.EqualFold(rawDeviceID, principal.DeviceID) {
-		now := a.now().UTC()
-		var matchedOwn int64
-		var matchedOther int64
-		a.remoteMu.RLock()
-		for sid, rc := range a.remoteCaps {
-			if a.isRemoteCapExpired(rc, now) {
-				continue
-			}
-			if !strings.EqualFold(rc.DeviceID, rawDeviceID) {
-				continue
-			}
-			if rc.UserID == principal.User.ID || principal.User.IsAdmin() {
-				matchedOwn = sid
-				break
-			}
-			matchedOther = sid
-		}
-		a.remoteMu.RUnlock()
-
-		if matchedOwn > 0 {
-			targetSessionID = matchedOwn
-		} else if matchedOther > 0 {
-			writeEmbyError(w, http.StatusForbidden, "cannot cancel another user's encoding session")
-			return
 		}
 	}
 
@@ -668,9 +662,16 @@ func (a *Adapter) handleItemDownload(w http.ResponseWriter, r *http.Request) {
 		}
 		filename = fmt.Sprintf("item-%d.%s", itemID, ext)
 	}
+	tw, release, err := a.mediaPlane.AdmitMediaHTTP(w, r, principal.User.ID, principal.SessionID)
+	if err != nil {
+		writeMediaPlaneError(w, err)
+		return
+	}
+	defer release()
+
 	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": filename}))
 
-	if err := a.mediaPlane.ServeDirect(r.Context(), w, r, asset.ID); err != nil {
+	if err := a.mediaPlane.ServeDirect(r.Context(), tw, r, asset.ID); err != nil {
 		w.Header().Del("Content-Disposition")
 		writeMediaPlaneError(w, err)
 	}

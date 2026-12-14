@@ -340,59 +340,6 @@ func (r *MemoryRepository) RevokeSession(_ context.Context, sessionID int64, rev
 	return nil
 }
 
-func (r *MemoryRepository) RecordRevocation(_ context.Context, entry RevocationEntry) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	r.revocations = append(r.revocations, entry)
-	return nil
-}
-
-func (r *MemoryRepository) DeleteUserRevocations(_ context.Context, userID int64) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	kept := r.revocations[:0]
-	for _, e := range r.revocations {
-		if e.Scope == RevocationUser && e.TargetID == userID {
-			continue
-		}
-		kept = append(kept, e)
-	}
-	r.revocations = kept
-	return nil
-}
-
-func (r *MemoryRepository) ListActiveRevocations(_ context.Context, now time.Time) ([]RevocationEntry, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-
-	out := make([]RevocationEntry, 0, len(r.revocations))
-	for _, e := range r.revocations {
-		if e.ExpiresAt.After(now) {
-			out = append(out, e)
-		}
-	}
-	return out, nil
-}
-
-func (r *MemoryRepository) PruneRevocations(_ context.Context, now time.Time) (int64, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	kept := r.revocations[:0]
-	var pruned int64
-	for _, e := range r.revocations {
-		if e.ExpiresAt.After(now) {
-			kept = append(kept, e)
-		} else {
-			pruned++
-		}
-	}
-	r.revocations = kept
-	return pruned, nil
-}
-
 func (r *MemoryRepository) PruneExpiredSessions(_ context.Context, now time.Time) (int64, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()

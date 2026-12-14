@@ -350,7 +350,7 @@ export class AdminClient {
     this.bearerCredential = null;
   }
 
-  getEventsWebSocketUrl(locationOrigin?: string): string | null {
+  getEventsUrl(locationOrigin?: string): string | null {
     if (!this.bearerCredential) {
       return null;
     }
@@ -361,11 +361,8 @@ export class AdminClient {
     if (!origin) {
       return null;
     }
-    const wsOrigin = origin
-      .replace(/^https:\/\//i, 'wss://')
-      .replace(/^http:\/\//i, 'ws://')
-      .replace(/\/+$/, '');
-    return `${wsOrigin}/api/v1/events?access_token=${encodeURIComponent(this.bearerCredential)}`;
+    const httpOrigin = origin.replace(/\/+$/, '');
+    return `${httpOrigin}/api/v1/events?access_token=${encodeURIComponent(this.bearerCredential)}`;
   }
 
   async login(
@@ -601,14 +598,6 @@ export class AdminClient {
     return { blob, filename, contentType };
   }
 
-  async getBufferingPolicy(): Promise<BufferingPolicy> {
-    return this.requestJson('GET', '/admin/v1/playback/buffering');
-  }
-
-  async setBufferingPolicy(policy: BufferingPolicy): Promise<BufferingPolicy> {
-    return this.requestJson('PUT', '/admin/v1/playback/buffering', policy);
-  }
-
   async listActivePlayback(): Promise<ActivePlaybackResponse> {
     return this.requestJson<ActivePlaybackResponse>('GET', '/admin/v1/playback/active');
   }
@@ -641,18 +630,6 @@ export class AdminClient {
 
   async getCatalogItem(itemId: number): Promise<CatalogItemDetail> {
     return this.requestJson<CatalogItemDetail>('GET', `/api/v1/items/${encodeId(itemId)}`);
-  }
-
-  async listWorkers(): Promise<WorkersResponse> {
-    return this.requestJson<WorkersResponse>('GET', '/admin/v1/workers');
-  }
-
-  async deleteWorker(workerId: string, opts: { drain?: boolean } = {}): Promise<void> {
-    const qs = opts.drain ? '?drain=true' : '';
-    await this.requestEmpty(
-      'DELETE',
-      `/admin/v1/workers/${encodeURIComponent(workerId.trim())}${qs}`,
-    );
   }
 
   async getItemMetadata(itemId: number): Promise<MetadataDocument> {
@@ -956,30 +933,6 @@ export class AdminClient {
     return this.requestJson<ReimportSidecarsResponse>(
       'POST',
       `/admin/v1/items/${encodeId(itemId)}/reimport-sidecars`,
-    );
-  }
-
-  async rotateSecurityKeys(req: RotateKeysRequest): Promise<RotateKeysResponse> {
-    const ticketKeys = req.ticket_keys?.trim() ?? '';
-    const workerKeys = req.worker_keys?.trim() ?? '';
-    if (!ticketKeys && !workerKeys) {
-      throw new AdminApiError(
-        400,
-        'invalid_request',
-        'Provide at least one of ticket_keys or worker_keys to rotate.',
-      );
-    }
-    const payload: RotateKeysRequest = {};
-    if (ticketKeys) {
-      payload.ticket_keys = ticketKeys;
-    }
-    if (workerKeys) {
-      payload.worker_keys = workerKeys;
-    }
-    return this.requestJson<RotateKeysResponse>(
-      'POST',
-      '/admin/v1/security/rotate-keys',
-      payload,
     );
   }
 

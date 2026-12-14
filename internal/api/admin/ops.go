@@ -1,9 +1,7 @@
 package adminapi
 
 import (
-	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"runtime"
@@ -13,13 +11,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/core/playstate"
-	"github.com/moooyo/goby/internal/kernel/ticket"
-	"github.com/moooyo/goby/internal/kernel/workerwire"
 	"github.com/moooyo/goby/internal/platform/segcache"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
@@ -97,12 +92,6 @@ type PlaybackDiagnosticsResponse struct {
 	Recent  []playback.DecisionTrace `json:"recent"`
 }
 
-// WorkersResponse is returned by GET /admin/v1/workers.
-type WorkersResponse struct {
-	Workers []compute.WorkerRecord `json:"workers"`
-	Total   int                    `json:"total"`
-}
-
 // JobSummary is one background job entry returned by GET /admin/v1/jobs.
 type JobSummary struct {
 	ID          int64           `json:"id"`
@@ -122,22 +111,6 @@ type JobSummary struct {
 type JobsResponse struct {
 	Jobs  []JobSummary `json:"jobs"`
 	Total int          `json:"total"`
-}
-
-// RotateKeysRequest carries one or both multi-epoch key ring specifications
-// for POST /admin/v1/security/rotate-keys.
-type RotateKeysRequest struct {
-	TicketKeys string `json:"ticket_keys,omitempty"`
-	WorkerKeys string `json:"worker_keys,omitempty"`
-}
-
-// RotateKeysResponse reports active epoch metadata after live key rotation.
-// Secret key material is never echoed.
-type RotateKeysResponse struct {
-	TicketActiveEpoch uint32 `json:"ticket_active_epoch"`
-	TicketKeyCount    int    `json:"ticket_key_count"`
-	WorkerActiveEpoch uint32 `json:"worker_active_epoch"`
-	WorkerKeyCount    int    `json:"worker_key_count"`
 }
 
 func (h *Handler) handleEnqueueLibraryScan(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
@@ -356,170 +329,6 @@ func (h *Handler) handlePlaybackDiagnostics(w http.ResponseWriter, r *http.Reque
 	})
 }
 
-func (h *Handler) handleListWorkers(w http.ResponseWriter, r *http.Request, _ identity.Principal) {
-	var workers []compute.WorkerRecord
-	if h.workers != nil {
-		var err error
-		workers, err = h.workers.ListActive(r.Context())
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "internal_error", "failed to list compute workers")
-			return
-		}
-	}
-	if workers == nil {
-		workers = []compute.WorkerRecord{}
-	}
-	writeJSON(w, http.StatusOK, WorkersResponse{
-		Workers: workers,
-		Total:   len(workers),
-	})
-}
-
-func (h *Handler) handleDeleteWorker(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
-	if h.workers == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "worker registry unavailable")
-		h.audit(w, r, principal, "worker.evict", "", http.StatusServiceUnavailable)
-		return
-	}
-	workerID := strings.TrimSpace(r.PathValue("workerId"))
-	if workerID == "" {
-		writeError(w, http.StatusBadRequest, "invalid_request", "workerId is required")
-		h.audit(w, r, principal, "worker.evict", "", http.StatusBadRequest)
-		return
-	}
-	target := "worker:" + workerID
-	drainOnly := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("drain")), "true") ||
-		strings.TrimSpace(r.URL.Query().Get("drain")) == "1"
-	if drainOnly {
-		if err := h.workers.MarkDraining(r.Context(), workerID, true); err != nil {
-			if errors.Is(err, compute.ErrWorkerNotFound) {
-				writeError(w, http.StatusNotFound, "not_found", "worker not found")
-				h.audit(w, r, principal, "worker.drain", target, http.StatusNotFound)
-				return
-			}
-			writeError(w, http.StatusInternalServerError, "internal_error", "failed to drain worker")
-			h.audit(w, r, principal, "worker.drain", target, http.StatusInternalServerError)
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
-		h.audit(w, r, principal, "worker.drain", target, http.StatusNoContent)
-		return
-	}
-
-	if err := h.workers.Delete(r.Context(), workerID); err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "failed to evict worker")
-		h.audit(w, r, principal, "worker.evict", target, http.StatusInternalServerError)
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
-	h.audit(w, r, principal, "worker.evict", target, http.StatusNoContent)
-}
-
-func (h *Handler) handleRotateKeys(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
-	var req RotateKeysRequest
-	if err := decodeJSONBody(w, r, &req, false); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid key rotation payload")
-		h.audit(w, r, principal, "security.rotate_keys", "", http.StatusBadRequest)
-		return
-	}
-
-	rawTicket := strings.TrimSpace(req.TicketKeys)
-	rawWorker := strings.TrimSpace(req.WorkerKeys)
-	if rawTicket == "" && rawWorker == "" {
-		writeError(w, http.StatusBadRequest, "invalid_request", "at least one of ticket_keys or worker_keys must be provided")
-		h.audit(w, r, principal, "security.rotate_keys", "", http.StatusBadRequest)
-		return
-	}
-
-	var (
-		ticketRing ticket.KeyRing
-		workerRing workerwire.KeyRing
-		targets    []string
-	)
-	if rawTicket != "" {
-		parsed, err := ticket.ParseKeyRing(rawTicket, "")
-		if err != nil {
-			writeError(w, http.StatusBadRequest, "invalid_request", "invalid ticket_keys ring (expected <epoch>:<secret> with >=32-byte secrets)")
-			h.audit(w, r, principal, "security.rotate_keys", "ticket", http.StatusBadRequest)
-			return
-		}
-		ticketRing = parsed
-		targets = append(targets, "ticket")
-	}
-	if rawWorker != "" {
-		parsed, err := workerwire.ParseKeyRing(rawWorker, "")
-		if err != nil {
-			writeError(w, http.StatusBadRequest, "invalid_request", "invalid worker_keys ring (expected <epoch>:<secret> with >=32-byte secrets)")
-			h.audit(w, r, principal, "security.rotate_keys", "worker", http.StatusBadRequest)
-			return
-		}
-		workerRing = parsed
-		targets = append(targets, "worker")
-	}
-
-	target := strings.Join(targets, ",")
-	if h.keyRotator == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "key rotation unavailable")
-		h.audit(w, r, principal, "security.rotate_keys", target, http.StatusServiceUnavailable)
-		return
-	}
-
-	// Rotate worker keys first when both rings are requested: worker auth may be
-	// unconfigured on standalone nodes, so checking it first avoids partial rotation.
-	type contextKeyRotator interface {
-		RotateTicketKeysContext(ctx context.Context, ring ticket.KeyRing) error
-		RotateWorkerKeysContext(ctx context.Context, ring workerwire.KeyRing) error
-	}
-	ctxRotator, hasCtxRotator := h.keyRotator.(contextKeyRotator)
-
-	if rawWorker != "" {
-		var err error
-		if hasCtxRotator {
-			err = ctxRotator.RotateWorkerKeysContext(r.Context(), workerRing)
-		} else {
-			err = h.keyRotator.RotateWorkerKeys(workerRing)
-		}
-		if err != nil {
-			if errors.Is(err, ErrKeyRingNotConfigured) {
-				writeError(w, http.StatusServiceUnavailable, "service_unavailable", "worker key ring is not configured on this node")
-				h.audit(w, r, principal, "security.rotate_keys", target, http.StatusServiceUnavailable)
-				return
-			}
-			writeError(w, http.StatusInternalServerError, "internal_error", "failed to rotate worker key ring")
-			h.audit(w, r, principal, "security.rotate_keys", target, http.StatusInternalServerError)
-			return
-		}
-	}
-	if rawTicket != "" {
-		var err error
-		if hasCtxRotator {
-			err = ctxRotator.RotateTicketKeysContext(r.Context(), ticketRing)
-		} else {
-			err = h.keyRotator.RotateTicketKeys(ticketRing)
-		}
-		if err != nil {
-			if errors.Is(err, ErrKeyRingNotConfigured) {
-				writeError(w, http.StatusServiceUnavailable, "service_unavailable", "ticket key ring is not configured on this node")
-				h.audit(w, r, principal, "security.rotate_keys", target, http.StatusServiceUnavailable)
-				return
-			}
-			writeError(w, http.StatusInternalServerError, "internal_error", "failed to rotate ticket key ring")
-			h.audit(w, r, principal, "security.rotate_keys", target, http.StatusInternalServerError)
-			return
-		}
-	}
-
-	st := h.keyRotator.KeyRingStatus()
-	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, http.StatusOK, RotateKeysResponse{
-		TicketActiveEpoch: st.TicketActiveEpoch,
-		TicketKeyCount:    st.TicketKeyCount,
-		WorkerActiveEpoch: st.WorkerActiveEpoch,
-		WorkerKeyCount:    st.WorkerKeyCount,
-	})
-	h.audit(w, r, principal, "security.rotate_keys", target, http.StatusOK)
-}
-
 func (h *Handler) handleMetrics(w http.ResponseWriter, r *http.Request, _ identity.Principal) {
 	now := h.now().UTC()
 
@@ -534,19 +343,6 @@ func (h *Handler) handleMetrics(w http.ResponseWriter, r *http.Request, _ identi
 			tier = "unknown"
 		}
 		tierCounts[tier]++
-	}
-
-	var workers []compute.WorkerRecord
-	if h.workers != nil {
-		if list, err := h.workers.ListActive(r.Context()); err == nil {
-			workers = list
-		}
-	}
-	totalSlots := 0
-	freeSlots := 0
-	for _, wk := range workers {
-		totalSlots += wk.EncodeSlots
-		freeSlots += wk.FreeSlots
 	}
 
 	var cacheStats segcache.Stats
@@ -571,18 +367,6 @@ func (h *Handler) handleMetrics(w http.ResponseWriter, r *http.Request, _ identi
 			fmt.Fprintf(&sb, "goby_playback_active_streams_by_tier{tier=%q} %d\n", t, tierCounts[t])
 		}
 	}
-
-	sb.WriteString("# HELP goby_compute_workers_active Number of healthy non-draining remote compute workers.\n")
-	sb.WriteString("# TYPE goby_compute_workers_active gauge\n")
-	fmt.Fprintf(&sb, "goby_compute_workers_active %d\n", len(workers))
-
-	sb.WriteString("# HELP goby_compute_worker_encode_slots Total advertised encode slots across active workers.\n")
-	sb.WriteString("# TYPE goby_compute_worker_encode_slots gauge\n")
-	fmt.Fprintf(&sb, "goby_compute_worker_encode_slots %d\n", totalSlots)
-
-	sb.WriteString("# HELP goby_compute_worker_free_slots Total currently free encode slots across active workers.\n")
-	sb.WriteString("# TYPE goby_compute_worker_free_slots gauge\n")
-	fmt.Fprintf(&sb, "goby_compute_worker_free_slots %d\n", freeSlots)
 
 	sb.WriteString("# HELP goby_segcache_hits_total Total CMAF segment cache hits.\n")
 	sb.WriteString("# TYPE goby_segcache_hits_total counter\n")

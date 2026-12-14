@@ -75,7 +75,7 @@ func TestPG17MixedDelivery(t *testing.T) {
 	}
 	exec(`ANALYZE catalog_items,users,media_assets,media_versions,media_streams`)
 	node, err := NewPGNode(ctx, Config{NodeID: "test", DatabaseURL: dsn, EnableEmby: true, MediaRoot: root, LogLevel: "warn",
-		BlobDir: t.TempDir(), SearchIndexDir: t.TempDir(), TicketSecret: rand.Text() + rand.Text(), WorkerSharedSecret: rand.Text() + rand.Text(), SegCacheMaxMB: 64})
+		BlobDir: t.TempDir(), SearchIndexDir: t.TempDir(), TicketSecret: rand.Text() + rand.Text(), SegCacheMaxMB: 64})
 	if err != nil {
 		t.Fatal(err)
 	}

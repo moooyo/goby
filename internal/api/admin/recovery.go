@@ -82,14 +82,6 @@ func (h *Handler) handleRecoveryReadiness(w http.ResponseWriter, r *http.Request
 		resp.ActiveStreams = len(h.playstate.ActiveStreams(now))
 	}
 
-	if h.workers != nil {
-		if list, err := h.workers.ListActive(ctx); err == nil {
-			resp.ActiveWorkers = len(list)
-		} else {
-			resp.HealthStatus = "unavailable"
-		}
-	}
-
 	if h.libraries != nil {
 		if list, err := h.libraries.ListLibraries(ctx); err == nil {
 			resp.LibrariesCount = len(list)
@@ -122,17 +114,6 @@ func (h *Handler) handleRecoveryReadiness(w http.ResponseWriter, r *http.Request
 		}
 	} else {
 		resp.JobsQueued, resp.JobsRunning, resp.JobsFailed = h.countRecentJobStates(ctx)
-	}
-
-	if h.keyRotator != nil {
-		st := h.keyRotator.KeyRingStatus()
-		resp.KeyRing = RecoveryKeyRingSummary{
-			Configured:        st.TicketKeyCount > 0 || st.WorkerKeyCount > 0,
-			TicketActiveEpoch: st.TicketActiveEpoch,
-			TicketKeyCount:    st.TicketKeyCount,
-			WorkerActiveEpoch: st.WorkerActiveEpoch,
-			WorkerKeyCount:    st.WorkerKeyCount,
-		}
 	}
 
 	w.Header().Set("Cache-Control", "no-store")

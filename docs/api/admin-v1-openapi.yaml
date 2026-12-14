@@ -381,33 +381,6 @@ paths:
       responses:
         '204':
           description: Session revoked
-  /admin/v1/playback/buffering:
-    get:
-      operationId: getBufferingPolicy
-      summary: Read the server-wide parallel video download policy
-      responses:
-        '200':
-          description: Current policy
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/BufferingPolicy'
-    put:
-      operationId: setBufferingPolicy
-      summary: Configure the maximum simultaneous video downloads per playback
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/BufferingPolicy'
-      responses:
-        '200':
-          description: Saved policy
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/BufferingPolicy'
   /admin/v1/playback/active:
     get:
       operationId: listActivePlayback
@@ -451,35 +424,6 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/PlaybackDiagnosticsResponse'
-  /admin/v1/workers:
-    get:
-      operationId: listWorkers
-      summary: List registered stateless compute workers and probed hardware matrices
-      responses:
-        '200':
-          description: Active worker pool
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/WorkersResponse'
-  /admin/v1/workers/{workerId}:
-    delete:
-      operationId: evictWorker
-      summary: Mark a remote worker draining (?drain=true) or evict it from the active pool
-      parameters:
-        - name: workerId
-          in: path
-          required: true
-          schema:
-            type: string
-        - name: drain
-          in: query
-          schema:
-            type: boolean
-            default: false
-      responses:
-        '204':
-          description: Worker drained or evicted
   /admin/v1/metadata/providers:
     get:
       operationId: listMetadataProviders
@@ -1167,35 +1111,6 @@ paths:
                 $ref: '#/components/schemas/ErrorEnvelope'
         '503':
           description: Media diagnostics unavailable
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorEnvelope'
-  /admin/v1/security/rotate-keys:
-    post:
-      operationId: rotateSecurityKeys
-      summary: Atomically rotate media capability ticket and/or mutual-HMAC worker/peer key rings without downtime
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/RotateKeysRequest'
-      responses:
-        '200':
-          description: Key ring rotation applied; returns active epoch metadata with zero secret material
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/RotateKeysResponse'
-        '400':
-          description: Missing or invalid key ring specification
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorEnvelope'
-        '503':
-          description: Key rotation target not configured on this node
           content:
             application/json:
               schema:

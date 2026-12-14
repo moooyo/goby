@@ -445,7 +445,7 @@ export function App() {
     };
 
     const client = new RealtimeEventClient({
-      getUrl: () => api.getEventsWebSocketUrl(),
+      getUrl: () => api.getEventsUrl(),
       onEvent: (event) => {
         if (event.type === 'catalog_changed') {
           scheduleRefresh(true);

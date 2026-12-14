@@ -521,12 +521,6 @@ func restoreOneTableFromReaderTx(ctx context.Context, tx pgx.Tx, table string, r
 	ident := pgx.Identifier{table}.Sanitize()
 	insertSQL := fmt.Sprintf(`INSERT INTO %s SELECT * FROM json_populate_recordset(NULL::%s, $1::json)`, ident, ident)
 
-	// Source cluster XIDs are meaningless on a restored cluster. Assign the
-	// local transaction to all restored account states, never replay old XIDs.
-	if table == "users" {
-		insertSQL = `INSERT INTO users SELECT u.* FROM jsonb_array_elements($1::jsonb) AS src(row_data)
-		CROSS JOIN LATERAL jsonb_populate_record(NULL::users, row_data || jsonb_build_object('auth_state_txid',pg_current_xact_id()::text)) AS u`
-	}
 	br := bufio.NewReaderSize(r, 64*1024)
 	var batchBuf bytes.Buffer
 	batchRows := 0

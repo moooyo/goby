@@ -143,14 +143,12 @@ func TestPG17TwoNodeE2EAndRealFFmpeg(t *testing.T) {
 	}
 
 	ticketSecret := strings.Repeat("t", 32)
-	workerSecret := strings.Repeat("w", 32)
 	cfgA := Config{
 		NodeID:             "pg-node-a",
 		ListenAddr:         "127.0.0.1:0",
 		EnableEmby:         true,
 		DatabaseURL:        dbURL,
 		TicketSecret:       ticketSecret,
-		WorkerSharedSecret: workerSecret,
 		MediaRoot:          mediaRoot,
 		BlobDir:            blobDir,
 		SegCacheMaxMB:      64,
@@ -169,17 +167,8 @@ func TestPG17TwoNodeE2EAndRealFFmpeg(t *testing.T) {
 	}
 	defer func() { _ = nodeB.Close(context.Background()) }()
 
-	// Start background bus/helper/playstate loops (HTTP served via httptest).
+	// Start background helper/playstate loops (HTTP served via httptest).
 	for _, nd := range []*Node{nodeA, nodeB} {
-		if pb, ok := nd.eventBus.(*bus.PGBus); ok {
-			w0, err := pb.CurrentWatermark(ctx)
-			if err != nil {
-				t.Fatalf("CurrentWatermark: %v", err)
-			}
-			if err := pb.StartFrom(ctx, w0); err != nil {
-				t.Fatalf("StartFrom: %v", err)
-			}
-		}
 		nd.helperRuntime.Start(ctx)
 	}
 	nodeA.playstate.Start(ctx)
@@ -468,46 +457,7 @@ func TestPG17ArchHardeningVerification(t *testing.T) {
 	adminPool := resetCleanRoomDB(t, ctx, dbURL)
 	defer adminPool.Close()
 
-	// 1. PGBus outbox + NodeID preservation across two nodes.
-	busA, err := bus.NewPGBus(ctx, adminPool, "pg-node-a")
-	if err != nil {
-		t.Fatalf("NewPGBus A: %v", err)
-	}
-	defer func() { _ = busA.Close() }()
-	busB, err := bus.NewPGBus(ctx, adminPool, "pg-node-b")
-	if err != nil {
-		t.Fatalf("NewPGBus B: %v", err)
-	}
-	defer func() { _ = busB.Close() }()
-
-	gotCh := make(chan bus.Event, 4)
-	unsub := busB.Subscribe(bus.TopicPlaystate, func(_ context.Context, ev bus.Event) {
-		gotCh <- ev
-	})
-	defer unsub()
-	time.Sleep(150 * time.Millisecond)
-
-	if err := busA.Publish(ctx, bus.TopicPlaystate, map[string]int64{"library_id": 77}); err != nil {
-		t.Fatalf("busA.Publish: %v", err)
-	}
-	select {
-	case ev := <-gotCh:
-		if ev.NodeID != "pg-node-a" {
-			t.Fatalf("expected preserved NodeID=pg-node-a, got %q", ev.NodeID)
-		}
-		if ev.Seq <= 0 {
-			t.Fatalf("expected durable outbox Seq > 0, got %d", ev.Seq)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for PGBus event on node B")
-	}
-
-	var outboxCount int
-	if err := adminPool.QueryRow(ctx, "SELECT count(*) FROM cluster_events").Scan(&outboxCount); err != nil || outboxCount < 1 {
-		t.Fatalf("expected cluster_events row recorded, count=%d err=%v", outboxCount, err)
-	}
-
-	// 2. Multi-library canonical_key isolation + WalkStream ingest.
+	// 1. Multi-library canonical_key isolation + WalkStream ingest.
 	root1 := t.TempDir()
 	root2 := t.TempDir()
 	mp4Bytes := buildSyntheticMP4(t)
@@ -535,6 +485,8 @@ func TestPG17ArchHardeningVerification(t *testing.T) {
 	}
 	defer func() { _ = be2.Close() }()
 
+	busA := bus.NewMemoryBus("pg-node-a")
+	defer func() { _ = busA.Close() }()
 	scanner := ingest.NewScanner(ingest.NewPGRepository(adminPool), jobs.NewPGQueue(adminPool), busA, nil, ingest.ScannerConfig{})
 	if _, err := scanner.ScanLibrary(ctx, ingest.LibraryTarget{LibraryID: lib1ID, Kind: "movie", Backend: be1}); err != nil {
 		t.Fatalf("scan lib1: %v", err)
@@ -853,7 +805,6 @@ func TestPG17ScaleBenchmarks(t *testing.T) {
 		EnableEmby:         true,
 		DatabaseURL:        dbURL,
 		TicketSecret:       strings.Repeat("b", 32),
-		WorkerSharedSecret: strings.Repeat("w", 32),
 		MediaRoot:          scanRoot,
 		BlobDir:            t.TempDir(),
 		SegCacheMaxMB:      256,

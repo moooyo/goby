@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"net"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,33 +13,26 @@ import (
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
-	"github.com/moooyo/goby/internal/kernel/workerwire"
-	"github.com/moooyo/goby/internal/platform/netguard"
 )
 
 // HelperRuntimeConfig configures local resident Rust helper pool construction,
-// startup hardware probing, and hybrid remote+local transcode runner assembly.
+// startup hardware probing, and local transcode runner assembly.
 type HelperRuntimeConfig struct {
 	DatasetGeneration string
-	// BackgroundOnly avoids hardware probing and interactive pools on ingest nodes.
-	BackgroundOnly   bool
-	DisableHelpers   bool
-	NodeID           string
-	HelperBin        string
-	CPUHelperBin     string
-	FontHelperBin    string
-	HelperArgs       []string
-	HWBackend        string
-	HWDevice         string
-	LocalHardware    *ffmpeg.HardwareMatrix
-	GPUCacheDir      string
-	WarmPoolSize     int
-	MaxJobsPerHelper int
-	TranscodeRunner  BackendRunner
-	Workers          *WorkerRegistry
-	WorkerAuth       *workerwire.Authenticator
-	Now              func() time.Time
-	Logger           *slog.Logger
+	NodeID            string
+	HelperBin         string
+	CPUHelperBin      string
+	FontHelperBin     string
+	HelperArgs        []string
+	HWBackend         string
+	HWDevice          string
+	LocalHardware     *ffmpeg.HardwareMatrix
+	GPUCacheDir       string
+	WarmPoolSize      int
+	MaxJobsPerHelper  int
+	TranscodeRunner   BackendRunner
+	Now               func() time.Time
+	Logger            *slog.Logger
 }
 
 // HelperRuntime holds the five latency- and dependency-isolated resident Rust
@@ -108,11 +99,6 @@ func BuildHelperPoolsAndRunner(cfg HelperRuntimeConfig) *HelperRuntime {
 	cpuHelperBin := ResolveSiblingHelperBin(cfg.CPUHelperBin, helperBin, "goby-cpu-helper", cfg.HelperArgs)
 	fontHelperBin := ResolveSiblingHelperBin(cfg.FontHelperBin, helperBin, "goby-font-helper", cfg.HelperArgs)
 
-	if cfg.DisableHelpers {
-		helperBin, cpuHelperBin, fontHelperBin = "", "", ""
-	} else if cfg.BackgroundOnly {
-		helperBin, fontHelperBin = "", ""
-	}
 	var (
 		localHW         ffmpeg.HardwareMatrix
 		localSWEncoders []string
@@ -189,37 +175,35 @@ func BuildHelperPoolsAndRunner(cfg HelperRuntimeConfig) *HelperRuntime {
 			})
 		}
 		if cpuHelperBin != "" {
-			if !cfg.BackgroundOnly {
-				// Dedicated elastic CPU pool for interactive audio_cmaf transcoding.
-				audioPool = gpupool.New(gpupool.Config{
-					HelperBin:        cpuHelperBin,
-					HelperArgs:       argsFor(cpuHelperBin),
-					Lane:             helperwire.LaneInteractive,
-					PoolSize:         4,
-					MinWarmProcs:     0,
-					IdleReapTimeout:  60 * time.Second,
-					MaxJobsPerHelper: cfg.MaxJobsPerHelper,
-					AcquireWait:      3 * time.Second,
-					CacheDir:         resolvedCacheDir,
-					Hardware:         swHW,
-					Logger:           cfg.Logger,
-				})
-				// Dedicated elastic CPU pool for interactive low-latency resize_image
-				// and playback L3-miss build_index so batch scans/BIF never head-of-line block UI or playback.
-				fastCPUPool = gpupool.New(gpupool.Config{
-					HelperBin:        cpuHelperBin,
-					HelperArgs:       argsFor(cpuHelperBin),
-					Lane:             helperwire.LaneInteractive,
-					PoolSize:         4,
-					MinWarmProcs:     0,
-					IdleReapTimeout:  60 * time.Second,
-					MaxJobsPerHelper: cfg.MaxJobsPerHelper,
-					AcquireWait:      3 * time.Second,
-					CacheDir:         resolvedCacheDir,
-					Hardware:         swHW,
-					Logger:           cfg.Logger,
-				})
-			}
+			// Dedicated elastic CPU pool for interactive audio_cmaf transcoding.
+			audioPool = gpupool.New(gpupool.Config{
+				HelperBin:        cpuHelperBin,
+				HelperArgs:       argsFor(cpuHelperBin),
+				Lane:             helperwire.LaneInteractive,
+				PoolSize:         4,
+				MinWarmProcs:     0,
+				IdleReapTimeout:  60 * time.Second,
+				MaxJobsPerHelper: cfg.MaxJobsPerHelper,
+				AcquireWait:      3 * time.Second,
+				CacheDir:         resolvedCacheDir,
+				Hardware:         swHW,
+				Logger:           cfg.Logger,
+			})
+			// Dedicated elastic CPU pool for interactive low-latency resize_image
+			// and playback L3-miss build_index so batch scans/BIF never head-of-line block UI or playback.
+			fastCPUPool = gpupool.New(gpupool.Config{
+				HelperBin:        cpuHelperBin,
+				HelperArgs:       argsFor(cpuHelperBin),
+				Lane:             helperwire.LaneInteractive,
+				PoolSize:         4,
+				MinWarmProcs:     0,
+				IdleReapTimeout:  60 * time.Second,
+				MaxJobsPerHelper: cfg.MaxJobsPerHelper,
+				AcquireWait:      3 * time.Second,
+				CacheDir:         resolvedCacheDir,
+				Hardware:         swHW,
+				Logger:           cfg.Logger,
+			})
 			// Background batch pool for probe, ingest build_index, extract_subs, build_bif, detect_markers.
 			bgPool = gpupool.New(gpupool.Config{
 				HelperBin:        cpuHelperBin,
@@ -255,45 +239,10 @@ func BuildHelperPoolsAndRunner(cfg HelperRuntimeConfig) *HelperRuntime {
 
 	tcRunner := cfg.TranscodeRunner
 	if tcRunner == nil {
-		localExec := &HelperPoolRunner{
+		tcRunner = &HelperPoolRunner{
 			Pool:      warmPool,
 			AudioPool: audioPool,
 			Hardware:  localHW,
-		}
-		if cfg.WorkerAuth != nil {
-			workerClient := &http.Client{
-				Transport: &http.Transport{
-					Proxy: http.ProxyFromEnvironment,
-					DialContext: netguard.NewSafeDialContext(&net.Dialer{
-						Timeout:   5 * time.Second,
-						KeepAlive: 30 * time.Second,
-					}, netguard.Options{
-						AllowLoopback: true,
-						AllowPrivate:  true,
-					}),
-					ForceAttemptHTTP2:     true,
-					MaxIdleConns:          128,
-					MaxIdleConnsPerHost:   32,
-					IdleConnTimeout:       90 * time.Second,
-					TLSHandshakeTimeout:   10 * time.Second,
-					ResponseHeaderTimeout: 30 * time.Second,
-					ExpectContinueTimeout: 1 * time.Second,
-				},
-				CheckRedirect: netguard.DisableRedirects,
-			}
-			tcRunner = &HybridRunner{
-				Remote: &RemoteWorkerRunner{
-					DatasetGeneration: cfg.DatasetGeneration,
-					Registry:          cfg.Workers,
-					Auth:              cfg.WorkerAuth,
-					CallerID:          cfg.NodeID,
-					Client:            workerClient,
-					Now:               cfg.Now,
-				},
-				Local: localExec,
-			}
-		} else {
-			tcRunner = localExec
 		}
 	}
 

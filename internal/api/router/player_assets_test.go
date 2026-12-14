@@ -16,7 +16,7 @@ func TestPlaybackWorkersReachUIWithCompatibilityAdapterEnabled(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(dir, "player", "wasm"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	files := map[string]string{"/index.html": "text/html", "/wasm/goby_audio.wasm": "application/wasm", "/wasm/goby_audio.mjs": "text/javascript", "/goby-range-sw.js": "text/javascript"}
+	files := map[string]string{"/index.html": "text/html", "/wasm/goby_audio.wasm": "application/wasm", "/wasm/goby_audio.mjs": "text/javascript"}
 	for path := range files {
 		if err := os.WriteFile(filepath.Join(dir, "player", path), []byte(path), 0600); err != nil {
 			t.Fatal(err)

@@ -785,7 +785,7 @@ export class GobyNativeClient {
     );
   }
 
-  getEventsWebSocketUrl(locationOrigin?: string): string | null {
+  getEventsUrl(locationOrigin?: string): string | null {
     if (!this.token) {
       return null;
     }
@@ -796,11 +796,8 @@ export class GobyNativeClient {
     if (!origin) {
       return null;
     }
-    const wsOrigin = origin
-      .replace(/^https:\/\//i, 'wss://')
-      .replace(/^http:\/\//i, 'ws://')
-      .replace(/\/+$/, '');
-    return `${wsOrigin}/api/v1/events?access_token=${encodeURIComponent(this.token)}`;
+    const httpOrigin = origin.replace(/\/+$/, '');
+    return `${httpOrigin}/api/v1/events?access_token=${encodeURIComponent(this.token)}`;
   }
 
   protected async request<T>(

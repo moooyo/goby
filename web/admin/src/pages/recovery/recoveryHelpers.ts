@@ -120,7 +120,7 @@ export interface LiveReadinessFinding {
   readonly severity: ReadinessFindingSeverity;
   readonly title: string;
   readonly detail: string;
-  readonly actionSection?: 'playback' | 'workers' | 'libraries' | 'diagnostics';
+  readonly actionSection?: 'playback' | 'libraries' | 'diagnostics';
   readonly actionLabel?: string;
 }
 
@@ -580,20 +580,6 @@ export function evaluateLiveReadiness(
           : 'Snapshots remain transactionally consistent while streaming, though playstate written after snapshot start will not be included.',
       actionSection: 'playback',
       actionLabel: 'Open Active Playback',
-    });
-  }
-
-  if (readiness.active_workers > 0) {
-    findings.push({
-      id: 'active-workers',
-      severity: mode === 'restore' ? 'warn' : 'ok',
-      title: `${readiness.active_workers} active remote compute worker${readiness.active_workers === 1 ? '' : 's'}`,
-      detail:
-        mode === 'restore'
-          ? 'Drain and stop all goby-worker nodes before running goby restore so stale transcode callbacks cannot race.'
-          : 'Remote workers do not hold persistent database state.',
-      actionSection: mode === 'restore' ? 'workers' : undefined,
-      actionLabel: mode === 'restore' ? 'Open Compute Workers' : undefined,
     });
   }
 

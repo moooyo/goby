@@ -43,13 +43,10 @@ type LibraryCountKey struct {
 	Kind      string
 }
 
-// TxEventPublisher is implemented by *bus.PGBus for publishing durable cluster
-// events atomically inside an existing PostgreSQL transaction.
+// TxEventPublisher is an optional interface for publishing events inside a PG tx.
 type TxEventPublisher interface {
 	PublishTx(ctx context.Context, tx pgx.Tx, topic bus.Topic, payload any) (int64, error)
 }
-
-var _ TxEventPublisher = (*bus.PGBus)(nil)
 
 type txExecer interface {
 	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)

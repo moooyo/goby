@@ -12,19 +12,16 @@ import (
 
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/collections"
-	"github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/ticket"
-	"github.com/moooyo/goby/internal/kernel/workerwire"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/bus"
 )
 
 const (
-	maxJSONBodyBytes   = 1 << 20 // 1 MiB
-	maxWorkerBodyBytes = 1 << 20 // 1 MiB
+	maxJSONBodyBytes = 1 << 20 // 1 MiB
 )
 
 // Config wires protocol-neutral core services into the native /api/v1 HTTP edge.
@@ -41,8 +38,6 @@ type Config struct {
 	EventBus                  bus.Bus
 	WSPingInterval            time.Duration
 	WSReadTimeout             time.Duration
-	Workers                   *compute.WorkerRegistry
-	WorkerAuth                *workerwire.Authenticator
 	Diagnostics               *playback.DecisionLog
 	ReleaseSession            func(sessionID int64)
 	ReleaseSessionIntent      func(playbackID, intentRevision int64)
@@ -65,8 +60,6 @@ type Handler struct {
 	mediaPlane                *mediaplane.Service
 	curator                   MediaCurator
 	events                    *eventHub
-	workers                   *compute.WorkerRegistry
-	workerAuth                *workerwire.Authenticator
 	diagnostics               *playback.DecisionLog
 	releaseSession            func(sessionID int64)
 	releaseSessionIntent      func(playbackID, intentRevision int64)
@@ -133,8 +126,6 @@ func NewHandler(cfg Config) *Handler {
 		mediaPlane:                cfg.MediaPlane,
 		curator:                   cfg.Curator,
 		events:                    newEventHub(cfg.EventBus, nowFn, cfg.WSPingInterval, cfg.WSReadTimeout),
-		workers:                   cfg.Workers,
-		workerAuth:                cfg.WorkerAuth,
 		diagnostics:               cfg.Diagnostics,
 		releaseSession:            cfg.ReleaseSession,
 		releaseSessionIntent:      cfg.ReleaseSessionIntent,
@@ -220,11 +211,6 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/playback/stop", h.withAuth(h.handlePlaybackStop))
 	mux.HandleFunc("POST /api/v1/items/{itemId}/watched", h.withAuth(h.handleSetWatched))
 	mux.HandleFunc("POST /api/v1/items/{itemId}/favorite", h.withAuth(h.handleSetFavorite))
-
-	// Remote Worker Fleet Control (mutual HMAC-SHA256 via workerwire.Authenticator)
-	mux.HandleFunc("POST /api/v1/workers/register", h.handleWorkerRegister)
-	mux.HandleFunc("POST /api/v1/workers/heartbeat", h.handleWorkerHeartbeat)
-	mux.HandleFunc("DELETE /api/v1/workers/{workerId}", h.handleWorkerDelete)
 
 	return mux
 }

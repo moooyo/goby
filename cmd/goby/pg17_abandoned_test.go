@@ -67,18 +67,6 @@ func TestPG17AbandonedPlayback(t *testing.T) {
 	if _, err := tx.Exec(ctx, `UPDATE playback_active_leases SET expires_at=now()+interval '1 hour' WHERE playback_id=1`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(ctx, `INSERT INTO revocations(scope,target_id,expires_at) SELECT 'user',i,now()-interval '1 hour' FROM generate_series(1,1002) i;
-	INSERT INTO revocations(scope,target_id,expires_at) VALUES('user',1003,now()+interval '1 hour')`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tx.Exec(ctx, `SELECT id FROM revocations WHERE target_id=1 FOR UPDATE`); err != nil {
-		t.Fatal(err)
-	}
-	for _, want := range []int64{1000, 1, 0} {
-		if n, err := ids.PruneRevocations(ctx, now); err != nil || n != want {
-			t.Fatalf("bounded expiry: %d want %d %v", n, want, err)
-		}
-	}
 	if _, err := ids.PruneExpiredSessions(ctx, now); err != nil {
 		t.Fatal(err)
 	}
@@ -105,9 +93,6 @@ func TestPG17AbandonedPlayback(t *testing.T) {
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if n, err := ids.PruneRevocations(ctx, now); err != nil || n != 1 {
-		t.Fatalf("skipped row: %d %v", n, err)
-	}
 	if n, err := store.PruneAbandonedLeases(ctx); err != nil || n != 0 {
 		t.Fatalf("lost recovered lease: %d %v", n, err)
 	}
@@ -115,7 +100,7 @@ func TestPG17AbandonedPlayback(t *testing.T) {
 		t.Fatalf("late stop: %v", err)
 	}
 	var ok bool
-	if err := db.QueryRow(ctx, `SELECT (SELECT array_agg(playback_id ORDER BY playback_id) FROM playback_active_leases)=ARRAY[1,2051,$1::bigint]::bigint[] AND NOT EXISTS(SELECT FROM user_item_state) AND NOT EXISTS(SELECT FROM playback_terminal_receipts) AND (SELECT count(*) FROM playback_events)=1 AND (SELECT count(*) FROM revocations WHERE target_id=1003)=1`, req.PlaybackID).Scan(&ok); err != nil || !ok {
+	if err := db.QueryRow(ctx, `SELECT (SELECT array_agg(playback_id ORDER BY playback_id) FROM playback_active_leases)=ARRAY[1,2051,$1::bigint]::bigint[] AND NOT EXISTS(SELECT FROM user_item_state) AND NOT EXISTS(SELECT FROM playback_terminal_receipts) AND (SELECT count(*) FROM playback_events)=1`, req.PlaybackID).Scan(&ok); err != nil || !ok {
 		t.Fatalf("post-cleanup state: %v %v", ok, err)
 	}
 

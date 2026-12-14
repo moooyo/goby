@@ -5,93 +5,18 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/core/ingest"
 	"github.com/moooyo/goby/internal/core/jobs"
-	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
-
-func TestDynamicServerVideoCodecsReflectsLateWorkerRegistration(t *testing.T) {
-	ctx := context.Background()
-	evBus := bus.NewMemoryBus("codec-test")
-	defer func() { _ = evBus.Close() }()
-
-	workerRepo := compute.NewMemoryWorkerRepo()
-	cfg := Config{
-		NodeID:             "node-codecs",
-		TicketSecret:       "0123456789abcdef0123456789abcdef-codecs",
-		WorkerSharedSecret: "0123456789abcdef0123456789abcdef-worker",
-		ListenAddr:         "",
-		EnableEmby:         false,
-	}
-
-	node, err := NewNode(cfg, Dependencies{
-		Bus:        evBus,
-		WorkerRepo: workerRepo,
-		LocalHardware: &ffmpeg.HardwareMatrix{
-			Backend: ffmpeg.BackendSoftware,
-		},
-	})
-	if err != nil {
-		t.Fatalf("NewNode: %v", err)
-	}
-	defer func() { _ = node.Close(ctx) }()
-
-	// Startup with no local ffmpeg and no workers -> empty codec list (nil).
-	if got := node.codecProvider.Codecs(); len(got) != 0 {
-		t.Fatalf("initial dynamic codecs = %v, want empty", got)
-	}
-
-	// Register a GPU worker AFTER node startup (simulating goby-worker starting after goby).
-	if err := node.workers.Heartbeat(ctx, compute.WorkerRecord{
-		WorkerID:     "gpu-late-1",
-		AdvertiseURL: "http://gpu-late-1:8098",
-		EncodeSlots:  4,
-		FreeSlots:    4,
-		Capabilities: ffmpeg.HardwareMatrix{
-			Backend: ffmpeg.BackendVAAPI,
-			Encode: []ffmpeg.CodecCap{
-				{Codec: "h264", MaxBitDepth: 8},
-				{Codec: "hevc", MaxBitDepth: 10},
-				{Codec: "av1", MaxBitDepth: 10},
-			},
-		},
-	}); err != nil {
-		t.Fatalf("workers.Heartbeat: %v", err)
-	}
-
-	// Dynamic provider must reflect newly registered GPU worker codecs immediately without restart!
-	want := []string{"h264", "hevc", "av1"}
-	deadline := time.Now().Add(2 * time.Second)
-	for !slices.Equal(node.codecProvider.Codecs(), want) && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if got := node.codecProvider.Codecs(); !slices.Equal(got, want) {
-		t.Fatalf("dynamic codecs after late worker join = %v, want %v", got, want)
-	}
-
-	// Drain the GPU worker: dynamic provider must drop its codecs immediately.
-	if err := node.workers.MarkDraining(ctx, "gpu-late-1", true); err != nil {
-		t.Fatalf("MarkDraining: %v", err)
-	}
-	deadline = time.Now().Add(2 * time.Second)
-	for len(node.codecProvider.Codecs()) != 0 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if got := node.codecProvider.Codecs(); len(got) != 0 {
-		t.Fatalf("dynamic codecs after worker drain = %v, want empty", got)
-	}
-}
 
 type trackingAssetResolver struct {
 	mu           sync.Mutex

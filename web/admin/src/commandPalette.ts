@@ -65,14 +65,6 @@ export function buildAdminCommands(theme: 'dark' | 'light'): readonly CommandPal
       action: { kind: 'section', section: 'playback' },
     },
     {
-      id: 'nav:workers',
-      label: 'Compute Workers',
-      hint: 'Remote GPU fleet, slots & drain mode',
-      group: 'Navigate',
-      keywords: ['gpu', 'worker', 'cluster', 'drain', 'vaapi', 'nvenc'],
-      action: { kind: 'section', section: 'workers' },
-    },
-    {
       id: 'nav:recovery',
       label: 'Backup & Offline Restore',
       hint: 'Coordinated PG17 + CAS CLI runbooks & rollback',

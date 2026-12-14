@@ -3,7 +3,6 @@ import { AdminApiError, formatBitrate, formatDurationMs } from '../api/adminClie
 import type {
   ActiveStream,
   AdminClient,
-  BufferingPolicy,
   PlaybackDecisionTrace,
   PlaybackDiagnosticsResponse,
 } from '../api/adminClient';
@@ -127,28 +126,6 @@ export function PlaybackPage({
   const [tierFilter, setTierFilter] = useState<PlaybackTierFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const hasLoadedRef = useRef(false);
-  const [policy, setPolicy] = useState<BufferingPolicy | null>(null);
-  const [savingPolicy, setSavingPolicy] = useState(false);
-  const [policyError, setPolicyError] = useState('');
-  const policyRevision = useRef(0);
-
-  async function savePolicy(change: Partial<BufferingPolicy>) {
-    if (!policy || savingPolicy) return;
-    setSavingPolicy(true);
-    setPolicyError('');
-    policyRevision.current++;
-    try {
-      const saved = await client.setBufferingPolicy({ ...policy, ...change });
-      setPolicy(saved);
-      pushToast('ok', saved.enabled ? `Up to ${saved.max_parallel_downloads} video downloads per playback.` : 'Single video download enforced.');
-    } catch (err) {
-      if (err instanceof AdminApiError && err.status === 401) onUnauthorized();
-      else setPolicyError('Could not save the buffering policy. Refresh to check the current setting.');
-    } finally {
-      policyRevision.current++;
-      setSavingPolicy(false);
-    }
-  }
 
   const tierCounts = useMemo(() => countStreamsByTier(streams), [streams]);
   const filteredStreams = useMemo(
@@ -168,30 +145,18 @@ export function PlaybackPage({
         setError(null);
       }
       try {
-        const revision = policyRevision.current;
-        const [activeSettled, diagSettled, policySettled] = await Promise.allSettled([
+        const [activeSettled, diagSettled] = await Promise.allSettled([
           client.listActivePlayback(),
           client.getPlaybackDiagnostics(50),
-          client.getBufferingPolicy(),
         ]);
 
-        if ([activeSettled, diagSettled, policySettled].some((result) =>
+        if ([activeSettled, diagSettled].some((result) =>
           result.status === 'rejected' && result.reason instanceof AdminApiError && result.reason.status === 401,
         )) {
           onUnauthorized();
           return;
         }
 
-        // An in-flight refresh must not revert a newer administrative change.
-        if (revision === policyRevision.current && revision % 2 === 0) {
-          if (policySettled.status === 'fulfilled') {
-            setPolicy(policySettled.value);
-            setPolicyError('');
-          } else {
-            setPolicyError('Buffering policy unavailable. Refresh to try again.');
-            setPolicy(null);
-          }
-        }
         if (activeSettled.status === 'fulfilled') {
           hasLoadedRef.current = true;
           setStreams(activeSettled.value.streams);
@@ -334,36 +299,6 @@ export function PlaybackPage({
 
       {error && <div className="alert alert-err" role="alert">{error}</div>}
       {notice && <div className="alert alert-ok" role="status">{notice}</div>}
-
-      <section className="panel" aria-label="Video buffering policy">
-        <div className="panel-header">
-          <div>
-            <h2 className="panel-title">Parallel video buffering</h2>
-            <p className="panel-subtitle">
-              Limit simultaneous video downloads per playback. Turning this off enforces one download
-              without changing saved preferences. In-flight requests can finish.
-            </p>
-          </div>
-          <div className="page-actions">
-            <label className="checkbox-row">
-              <input type="checkbox" role="switch" aria-label="Allow parallel video buffering"
-                checked={policy?.enabled ?? false} disabled={!policy || savingPolicy}
-                onChange={(event) => void savePolicy({ enabled: event.target.checked })} />
-              <span>{savingPolicy ? 'Saving…' : !policy ? '—' : policy.enabled ? 'Allowed' : 'Single only'}</span>
-            </label>
-            <label className="checkbox-row">
-              <span>Maximum downloads</span>
-              <select className="input" value={policy?.max_parallel_downloads ?? ''}
-                disabled={!policy?.enabled || savingPolicy}
-                onChange={(event) => void savePolicy({ max_parallel_downloads: Number(event.target.value) })}>
-                {!policy && <option value="">—</option>}
-                {[2, 3, 4].map((n) => <option key={n} value={n}>{n}</option>)}
-              </select>
-            </label>
-          </div>
-        </div>
-        {policyError && <div className="alert alert-err" role="alert">{policyError}</div>}
-      </section>
 
       <div className="panel">
         <div className="panel-header">

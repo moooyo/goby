@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/coder/websocket"
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/catalog/catalogtest"
 	"github.com/moooyo/goby/internal/core/identity"
@@ -23,142 +22,7 @@ import (
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/storage"
-	"github.com/moooyo/goby/internal/platform/wshub"
 )
-
-func TestEmbyWebSocketLiveUserDataAndLibraryChangedPush(t *testing.T) {
-	env := newP4EmbyEnv(t)
-	srv := httptest.NewServer(env.handler)
-	defer srv.Close()
-
-	wsBase := "ws" + strings.TrimPrefix(srv.URL, "http")
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	// Alice has libraries {1, 2}; Bob has library {1} only.
-	aliceConn, _, err := websocket.Dial(ctx, wsBase+"/embywebsocket?api_key="+env.aliceToken, nil)
-	if err != nil {
-		t.Fatalf("dial alice ws: %v", err)
-	}
-	defer func() { _ = aliceConn.Close(websocket.StatusNormalClosure, "") }()
-
-	bobConn, _, err := websocket.Dial(ctx, wsBase+"/socket", &websocket.DialOptions{
-		HTTPHeader: http.Header{"X-Emby-Token": []string{env.bobToken}},
-	})
-	if err != nil {
-		t.Fatalf("dial bob ws: %v", err)
-	}
-	defer func() { _ = bobConn.Close(websocket.StatusNormalClosure, "") }()
-
-	// 1. Publish bus.TopicPlaystate for Alice -> Alice receives UserDataChanged; Bob does not.
-	psState := playstate.ItemState{
-		UserID:         env.alicePrincipal.User.ID,
-		ItemID:         101,
-		Watched:        true,
-		PositionMS:     45_000,
-		PlayCount:      2,
-		Favorite:       true,
-		LastPlayedUnix: 1700000999000,
-	}
-	if err := env.eventBus.Publish(ctx, bus.TopicPlaystate, psState); err != nil {
-		t.Fatalf("publish TopicPlaystate: %v", err)
-	}
-
-	msgType, raw, err := aliceConn.Read(ctx)
-	if err != nil {
-		t.Fatalf("alice Read UserDataChanged: %v", err)
-	}
-	if msgType != websocket.MessageText {
-		t.Fatalf("alice message type = %v, want MessageText", msgType)
-	}
-	var udPush struct {
-		MessageType string                  `json:"MessageType"`
-		Data        embyUserDataChangedData `json:"Data"`
-	}
-	if err := json.Unmarshal(raw, &udPush); err != nil {
-		t.Fatalf("unmarshal UserDataChanged: %v", err)
-	}
-	if udPush.MessageType != "UserDataChanged" {
-		t.Fatalf("MessageType = %q, want UserDataChanged", udPush.MessageType)
-	}
-	if udPush.Data.UserID != idcodec.EncodeHex32(env.alicePrincipal.User.ID) || len(udPush.Data.UserDataList) != 1 {
-		t.Fatalf("unexpected UserDataChanged payload: %+v", udPush.Data)
-	}
-	gotUD := udPush.Data.UserDataList[0]
-	if gotUD.ItemID != idcodec.EncodeHex32(101) || !gotUD.Played || !gotUD.IsFavorite ||
-		gotUD.PlayCount != 2 || gotUD.PlaybackPositionTicks != 45_000*TicksPerMillisecond {
-		t.Fatalf("unexpected UserDataList[0]: %+v", gotUD)
-	}
-
-	// 2. Post-projection catalog batch for Library 1 -> both Alice and Bob receive LibraryChanged.
-	env.adapter.NotifyCatalogProjected(catalog.CatalogProjectionBatch{
-		Libraries: []catalog.LibraryProjectionDelta{
-			{
-				LibraryID:       1,
-				UpsertedItemIDs: []int64{101, 102},
-			},
-		},
-	})
-
-	for name, conn := range map[string]*websocket.Conn{"alice": aliceConn, "bob": bobConn} {
-		_, payload, err := conn.Read(ctx)
-		if err != nil {
-			t.Fatalf("%s Read LibraryChanged(lib1): %v", name, err)
-		}
-		var libPush struct {
-			MessageType string                 `json:"MessageType"`
-			Data        embyLibraryChangedData `json:"Data"`
-		}
-		if err := json.Unmarshal(payload, &libPush); err != nil {
-			t.Fatalf("%s unmarshal LibraryChanged: %v", name, err)
-		}
-		if libPush.MessageType != "LibraryChanged" {
-			t.Fatalf("%s MessageType = %q, want LibraryChanged (payload=%s)", name, libPush.MessageType, string(payload))
-		}
-		if len(libPush.Data.ItemsUpdated) != 2 || len(libPush.Data.ItemsAdded) != 2 ||
-			len(libPush.Data.CollectionFolders) != 1 || libPush.Data.CollectionFolders[0] != idcodec.EncodeHex32(1) {
-			t.Fatalf("%s unexpected LibraryChanged(lib1): %+v", name, libPush.Data)
-		}
-	}
-
-	// 3. Post-projection catalog batch for Library 2 -> Alice receives it, Bob MUST NOT (RBAC).
-	// Also verify InitialCatchUp batches are suppressed.
-	env.adapter.NotifyCatalogProjected(catalog.CatalogProjectionBatch{
-		InitialCatchUp: true,
-		Libraries: []catalog.LibraryProjectionDelta{
-			{LibraryID: 1, UpsertedItemIDs: []int64{999}},
-		},
-	})
-	env.adapter.NotifyCatalogProjected(catalog.CatalogProjectionBatch{
-		Libraries: []catalog.LibraryProjectionDelta{
-			{
-				LibraryID:       2,
-				UpsertedItemIDs: []int64{203},
-			},
-		},
-	})
-
-	_, aliceLib2, err := aliceConn.Read(ctx)
-	if err != nil {
-		t.Fatalf("alice Read LibraryChanged(lib2): %v", err)
-	}
-	var lib2Push struct {
-		MessageType string                 `json:"MessageType"`
-		Data        embyLibraryChangedData `json:"Data"`
-	}
-	if err := json.Unmarshal(aliceLib2, &lib2Push); err != nil {
-		t.Fatalf("unmarshal alice LibraryChanged(lib2): %v", err)
-	}
-	if lib2Push.MessageType != "LibraryChanged" || len(lib2Push.Data.ItemsUpdated) != 1 || lib2Push.Data.ItemsUpdated[0] != idcodec.EncodeHex32(203) {
-		t.Fatalf("unexpected alice LibraryChanged(lib2): %+v", lib2Push)
-	}
-
-	bobWaitCtx, bobCancel := context.WithTimeout(ctx, 120*time.Millisecond)
-	defer bobCancel()
-	if _, leaked, err := bobConn.Read(bobWaitCtx); err == nil {
-		t.Fatalf("Bob received unauthorized LibraryChanged for Library 2: %s", string(leaked))
-	}
-}
 
 func TestEmbyTrickplayBIFAndDirectDownloadRoutes(t *testing.T) {
 	ctx := context.Background()
@@ -317,7 +181,6 @@ func TestEmbyTrickplayBIFAndDirectDownloadRoutes(t *testing.T) {
 		Identity:   idSvc,
 		Catalog:    catSvc,
 		MediaPlane: mpSvc,
-		Bus:        evBus,
 		Now:        clock,
 	})
 	h := adapter.Handler()
@@ -604,7 +467,6 @@ func TestEmbyTrickplayBIFRejectsStalePolicyVersionAndNilIdentity(t *testing.T) {
 		Identity:   idSvc,
 		Catalog:    catSvc,
 		MediaPlane: mp,
-		Bus:        evBus,
 		Now:        clock,
 	})
 	t.Cleanup(func() { _ = adapter.Close() })
@@ -657,142 +519,3 @@ func TestEmbyTrickplayBIFRejectsStalePolicyVersionAndNilIdentity(t *testing.T) {
 	}
 }
 
-func TestEmbyWebSocketNonBlockingPushDropsSlowClient(t *testing.T) {
-	env := newP4EmbyEnv(t)
-	srv := httptest.NewServer(env.handler)
-	defer srv.Close()
-
-	wsBase := "ws" + strings.TrimPrefix(srv.URL, "http")
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	// Connect a healthy client that reads pushed frames.
-	healthyConn, _, err := websocket.Dial(ctx, wsBase+"/embywebsocket?api_key="+env.aliceToken, nil)
-	if err != nil {
-		t.Fatalf("dial healthy ws: %v", err)
-	}
-	defer func() { _ = healthyConn.CloseNow() }()
-
-	// Dial returns on HTTP 101, before the server necessarily registers the
-	// socket. Establish readiness before measuring fan-out, without sleeping.
-	if err := healthyConn.Write(ctx, websocket.MessageText, []byte(`{"MessageType":"KeepAlive","MessageId":"ready"}`)); err != nil {
-		t.Fatal(err)
-	}
-	_, ack, err := healthyConn.Read(ctx)
-	var ready embyWSOutbound
-	if err != nil || json.Unmarshal(ack, &ready) != nil || ready.MessageType != "KeepAlive" || ready.MessageID != "ready" {
-		t.Fatalf("expected healthy socket readiness acknowledgement: %v", err)
-	}
-
-	// Register a simulated stalled client whose outbound queue is completely full
-	// and has no writer draining it.
-	slowConn := wshub.NewConn(nil, wsOutboundQueueCap, wsWriteTimeout)
-	slowWC := &wsConn{
-		conn:      slowConn,
-		sessionID: env.alicePrincipal.SessionID,
-		userID:    env.alicePrincipal.User.ID,
-		access:    userAccessFromUser(env.alicePrincipal.User),
-	}
-	for range wsOutboundQueueCap {
-		if !slowConn.TrySend([]byte(`{"MessageType":"KeepAlive"}`)) {
-			t.Fatal("expected prefill TrySend to succeed")
-		}
-	}
-	if !env.adapter.registerWS(slowWC) {
-		t.Fatal("registerWS(slowWC) returned false")
-	}
-	defer env.adapter.unregisterWS(slowWC)
-
-	// Push fan-out must complete immediately without blocking for wsWriteTimeout (5s).
-	start := time.Now()
-	env.adapter.pushUserDataChanged(playstate.ItemState{
-		UserID:     env.alicePrincipal.User.ID,
-		ItemID:     101,
-		PositionMS: 12_345,
-		Watched:    false,
-	})
-	env.adapter.pushPlaystateCommand(env.alicePrincipal.SessionID, "Pause", nil, env.alicePrincipal.User.ID)
-	env.adapter.pushLibraryChanged(catalogDeltaBusMsg{LibraryID: 1, ItemID: 101, Upserted: 1})
-	elapsed := time.Since(start)
-	if elapsed > 500*time.Millisecond {
-		t.Fatalf("event-bus WebSocket fan-out stalled for %v on slow client, want non-blocking (<500ms)", elapsed)
-	}
-
-	// Slow client must have been closed via CloseNow().
-	select {
-	case <-slowConn.Done():
-	default:
-		t.Fatal("expected stalled wsConn to be closed when outbound queue overflowed")
-	}
-
-	// Healthy client must still receive its UserDataChanged push promptly.
-	_, raw, err := healthyConn.Read(ctx)
-	if err != nil {
-		t.Fatalf("healthy client read: %v", err)
-	}
-	var msg embyWSOutbound
-	if err := json.Unmarshal(raw, &msg); err != nil {
-		t.Fatalf("unmarshal pushed frame: %v", err)
-	}
-	if msg.MessageType != "UserDataChanged" {
-		t.Fatalf("healthy client got MessageType=%q, want UserDataChanged", msg.MessageType)
-	}
-}
-
-func TestEmbyWebSocketRejectsCrossSchemeOrigin(t *testing.T) {
-	if wshub.SameOriginHost("http", "example.com", "https", "example.com") {
-		t.Fatal("SameOriginHost accepted http Origin against https request (implicit ports)")
-	}
-	if wshub.SameOriginHost("https", "example.com", "http", "example.com") {
-		t.Fatal("SameOriginHost accepted https Origin against http request (implicit ports)")
-	}
-	if wshub.SameOriginHost("http", "example.com:8096", "https", "example.com:8096") {
-		t.Fatal("SameOriginHost accepted http Origin against https request (explicit matching port)")
-	}
-	if !wshub.SameOriginHost("https", "example.com", "https", "example.com:443") {
-		t.Fatal("SameOriginHost rejected equivalent https Origin with default port 443")
-	}
-
-	env := newP4EmbyEnv(t)
-	env.adapter.trustedProxies = wshub.NewTrustedProxySet([]string{"192.0.2.0/24"})
-
-	// HTTP Origin against an HTTPS (X-Forwarded-Proto: https from trusted proxy) upgrade request MUST be rejected with 403.
-	req := httptest.NewRequest(http.MethodGet, "/embywebsocket?api_key="+env.aliceToken, nil)
-	req.RemoteAddr = "192.0.2.10:1234"
-	req.Host = "media.example.com"
-	req.Header.Set("Origin", "http://media.example.com")
-	req.Header.Set("X-Forwarded-Proto", "https")
-	req.Header.Set("Connection", "Upgrade")
-	req.Header.Set("Upgrade", "websocket")
-	rec := httptest.NewRecorder()
-	env.handler.ServeHTTP(rec, req)
-	if rec.Code != http.StatusForbidden {
-		t.Fatalf("cross-scheme http Origin against https request status = %d, want 403 (body=%s)", rec.Code, rec.Body.String())
-	}
-
-	// HTTPS Origin against plain HTTP with spoofed X-Forwarded-Proto from untrusted peer MUST be rejected with 403.
-	reqSpoof := httptest.NewRequest(http.MethodGet, "/embywebsocket?api_key="+env.aliceToken, nil)
-	reqSpoof.RemoteAddr = "203.0.113.9:1234"
-	reqSpoof.Host = "media.example.com"
-	reqSpoof.Header.Set("Origin", "https://media.example.com")
-	reqSpoof.Header.Set("X-Forwarded-Proto", "https")
-	reqSpoof.Header.Set("Connection", "Upgrade")
-	reqSpoof.Header.Set("Upgrade", "websocket")
-	recSpoof := httptest.NewRecorder()
-	env.handler.ServeHTTP(recSpoof, reqSpoof)
-	if recSpoof.Code != http.StatusForbidden {
-		t.Fatalf("spoofed X-Forwarded-Proto status = %d, want 403 (body=%s)", recSpoof.Code, recSpoof.Body.String())
-	}
-
-	// HTTPS Origin against plain HTTP upgrade request MUST also be rejected with 403.
-	req2 := httptest.NewRequest(http.MethodGet, "/embywebsocket?api_key="+env.aliceToken, nil)
-	req2.Host = "media.example.com"
-	req2.Header.Set("Origin", "https://media.example.com")
-	req2.Header.Set("Connection", "Upgrade")
-	req2.Header.Set("Upgrade", "websocket")
-	rec2 := httptest.NewRecorder()
-	env.handler.ServeHTTP(rec2, req2)
-	if rec2.Code != http.StatusForbidden {
-		t.Fatalf("cross-scheme https Origin against http request status = %d, want 403 (body=%s)", rec2.Code, rec2.Body.String())
-	}
-}

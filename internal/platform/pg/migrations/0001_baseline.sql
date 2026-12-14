@@ -26,17 +26,9 @@ CREATE TABLE IF NOT EXISTS users (
     ui_prefs            JSONB NOT NULL DEFAULT '{}'::jsonb,
     policy_version      INTEGER NOT NULL DEFAULT 1,
     auth_gen            BIGINT NOT NULL DEFAULT 1,
-    auth_state_txid     xid8 NOT NULL DEFAULT pg_current_xact_id(),
     created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at          TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-
--- Covering partial index supporting both full cold/recovery scans and
--- incremental MVCC-fenced (auth_state_txid >= prev_xmin) reconciliation.
-CREATE INDEX IF NOT EXISTS users_reconcile_txid_idx
-    ON users (auth_state_txid, id)
-    INCLUDE (auth_gen, disabled, policy_version)
-    WHERE disabled OR auth_gen <> 1 OR policy_version <> 1;
 
 -- Bounded keyset pagination for case-insensitive username prefix search.
 CREATE INDEX IF NOT EXISTS users_username_lower_id_idx
@@ -76,18 +68,6 @@ CREATE INDEX IF NOT EXISTS auth_sessions_user_active_idx
 
 CREATE INDEX IF NOT EXISTS auth_sessions_expires_idx
     ON auth_sessions (expires_at);
-
-CREATE TABLE IF NOT EXISTS revocations (
-    id         BIGSERIAL PRIMARY KEY,
-    scope      TEXT NOT NULL CHECK (scope IN ('user', 'session', 'policy')),
-    target_id  BIGINT NOT NULL,
-    min_epoch  INTEGER NOT NULL DEFAULT 0,
-    expires_at TIMESTAMPTZ NOT NULL,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-
-CREATE INDEX IF NOT EXISTS revocations_active_idx
-    ON revocations (expires_at, scope, target_id);
 
 -- ============================================================================
 -- B. Libraries
@@ -650,63 +630,8 @@ CREATE INDEX IF NOT EXISTS jobs_updated_idx
     ON jobs (updated_at DESC, id DESC);
 
 -- ============================================================================
--- H. Cluster HA, Compute Registry, Audit Logs & Playback Events
+-- H. Audit Logs & Playback Events
 -- ============================================================================
-
-CREATE TABLE IF NOT EXISTS cluster_events (
-    seq        BIGSERIAL PRIMARY KEY,
-    txid       xid8 NOT NULL DEFAULT pg_current_xact_id(),
-    topic      TEXT NOT NULL,
-    node_id    TEXT NOT NULL DEFAULT '',
-    payload    JSONB NOT NULL DEFAULT '{}'::jsonb,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-
-CREATE INDEX IF NOT EXISTS cluster_events_created_idx
-    ON cluster_events (created_at);
-
-CREATE INDEX IF NOT EXISTS cluster_events_txid_seq_idx
-    ON cluster_events (txid, seq);
-
-CREATE TABLE IF NOT EXISTS cluster_events_state (
-    id          SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
-    pruned_txid xid8 NOT NULL DEFAULT '0'::xid8,
-    pruned_seq  BIGINT NOT NULL DEFAULT 0,
-    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-INSERT INTO cluster_events_state (id) VALUES (1) ON CONFLICT (id) DO NOTHING;
-
-CREATE TABLE IF NOT EXISTS goby_security_key_rings (
-    kind           TEXT PRIMARY KEY,
-    active_epoch   INTEGER NOT NULL,
-    active_key     BYTEA NOT NULL,
-    previous_epoch INTEGER,
-    previous_key   BYTEA,
-    updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-
-CREATE TABLE IF NOT EXISTS playback_buffering_policy (
-    id                         SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
-    parallel_downloads_enabled BOOLEAN NOT NULL DEFAULT TRUE,
-    max_parallel_downloads     SMALLINT NOT NULL DEFAULT 4 CHECK (max_parallel_downloads BETWEEN 2 AND 4),
-    revision                   BIGINT NOT NULL DEFAULT 1 CHECK (revision >= 1),
-    updated_at                 TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-
-CREATE TABLE IF NOT EXISTS compute_workers (
-    worker_id         TEXT PRIMARY KEY,
-    advertise_url     TEXT NOT NULL,
-    capabilities      JSONB NOT NULL DEFAULT '{}'::jsonb,
-    encode_slots      INTEGER NOT NULL DEFAULT 1 CHECK (encode_slots >= 0),
-    free_slots        INTEGER NOT NULL DEFAULT 1 CHECK (free_slots >= 0),
-    ewma_load         REAL NOT NULL DEFAULT 0,
-    draining          BOOLEAN NOT NULL DEFAULT FALSE,
-    last_heartbeat_at TIMESTAMPTZ NOT NULL DEFAULT now()
-) WITH (fillfactor = 50);
-
-CREATE INDEX IF NOT EXISTS compute_workers_heartbeat_idx
-    ON compute_workers (last_heartbeat_at DESC)
-    WHERE NOT draining;
 
 CREATE TABLE IF NOT EXISTS playback_events (
     id            BIGSERIAL PRIMARY KEY,

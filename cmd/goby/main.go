@@ -64,22 +64,6 @@ func main() {
 		"enable_emby", cfg.EnableEmby,
 	)
 
-	sighupCh := make(chan os.Signal, 1)
-	signal.Notify(sighupCh, syscall.SIGHUP)
-	defer signal.Stop(sighupCh)
-	go func() {
-		for {
-			select {
-			case <-sigCtx.Done():
-				return
-			case <-sighupCh:
-				if err := node.ReloadKeysFromFiles(); err != nil {
-					logger.Error("key reload on SIGHUP failed", "node_id", cfg.NodeID, "err", err)
-				}
-			}
-		}
-	}()
-
 	<-sigCtx.Done()
 	logger.Info("shutdown signal received; draining goby node", "node_id", cfg.NodeID)
 

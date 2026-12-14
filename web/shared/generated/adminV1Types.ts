@@ -791,23 +791,6 @@ export interface AdminV1Operations {
       204: void;
     };
   };
-  /** Read the server-wide parallel video download policy */
-  getBufferingPolicy: {
-    method: 'GET';
-    path: '/admin/v1/playback/buffering';
-    responses: {
-      200: BufferingPolicy;
-    };
-  };
-  /** Configure the maximum simultaneous video downloads per playback */
-  setBufferingPolicy: {
-    method: 'PUT';
-    path: '/admin/v1/playback/buffering';
-    requestBody: BufferingPolicy;
-    responses: {
-      200: BufferingPolicy;
-    };
-  };
   /** List active playback observations across the cluster */
   listActivePlayback: {
     method: 'GET';
@@ -836,28 +819,6 @@ export interface AdminV1Operations {
     };
     responses: {
       200: PlaybackDiagnosticsResponse;
-    };
-  };
-  /** List registered stateless compute workers and probed hardware matrices */
-  listWorkers: {
-    method: 'GET';
-    path: '/admin/v1/workers';
-    responses: {
-      200: WorkersResponse;
-    };
-  };
-  /** Mark a remote worker draining (?drain=true) or evict it from the active pool */
-  evictWorker: {
-    method: 'DELETE';
-    path: '/admin/v1/workers/{workerId}';
-    pathParams: {
-      workerId: string;
-    };
-    queryParams: {
-      drain?: boolean;
-    };
-    responses: {
-      204: void;
     };
   };
   /** List registered built-in and out-of-process HTTP metadata providers */
@@ -1147,17 +1108,6 @@ export interface AdminV1Operations {
       503: ErrorEnvelope;
     };
   };
-  /** Atomically rotate media capability ticket and/or mutual-HMAC worker/peer key rings without downtime */
-  rotateSecurityKeys: {
-    method: 'POST';
-    path: '/admin/v1/security/rotate-keys';
-    requestBody: RotateKeysRequest;
-    responses: {
-      200: RotateKeysResponse;
-      400: ErrorEnvelope;
-      503: ErrorEnvelope;
-    };
-  };
   /** Read-only cluster readiness telemetry for the Backup & Offline Restore Wizard (never executes backup or restore online) */
   getRecoveryReadiness: {
     method: 'GET';
@@ -1196,13 +1146,9 @@ export interface AdminV1Routes {
   'POST /admin/v1/users/{userId}/password': AdminV1Operations['resetUserPassword'];
   'GET /admin/v1/users/{userId}/sessions': AdminV1Operations['listUserSessions'];
   'DELETE /admin/v1/sessions/{sessionId}': AdminV1Operations['revokeSession'];
-  'GET /admin/v1/playback/buffering': AdminV1Operations['getBufferingPolicy'];
-  'PUT /admin/v1/playback/buffering': AdminV1Operations['setBufferingPolicy'];
   'GET /admin/v1/playback/active': AdminV1Operations['listActivePlayback'];
   'POST /admin/v1/playback/active/{sessionId}/stop': AdminV1Operations['stopActivePlaybackSession'];
   'GET /admin/v1/playback/diagnostics': AdminV1Operations['getPlaybackDiagnostics'];
-  'GET /admin/v1/workers': AdminV1Operations['listWorkers'];
-  'DELETE /admin/v1/workers/{workerId}': AdminV1Operations['evictWorker'];
   'GET /admin/v1/metadata/providers': AdminV1Operations['listMetadataProviders'];
   'GET /admin/v1/metadata/search': AdminV1Operations['searchMetadataCandidates'];
   'GET /admin/v1/items/{itemId}/metadata': AdminV1Operations['getItemMetadata'];
@@ -1224,7 +1170,6 @@ export interface AdminV1Routes {
   'POST /admin/v1/libraries/{libraryId}/reprobe': AdminV1Operations['reprobeLibraryAssets'];
   'POST /admin/v1/items/{itemId}/rescrape': AdminV1Operations['rescrapeCatalogItem'];
   'POST /admin/v1/items/{itemId}/reimport-sidecars': AdminV1Operations['reimportCatalogItemSidecars'];
-  'POST /admin/v1/security/rotate-keys': AdminV1Operations['rotateSecurityKeys'];
   'GET /admin/v1/recovery/readiness': AdminV1Operations['getRecoveryReadiness'];
   'GET /admin/v1/metrics': AdminV1Operations['getAdminMetrics'];
 }

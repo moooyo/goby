@@ -384,8 +384,8 @@ export class PlayerApiClient {
     return this.sdk.getTrickplayBifUrl(assetId, ticket);
   }
 
-  getEventsWebSocketUrl(locationOrigin?: string): string | null {
-    return this.sdk.getEventsWebSocketUrl(locationOrigin);
+  getEventsUrl(locationOrigin?: string): string | null {
+    return this.sdk.getEventsUrl(locationOrigin);
   }
 
   async changePassword(

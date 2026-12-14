@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strconv"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -62,11 +61,11 @@ func (r *PGRepository) CreateUser(ctx context.Context, user User) (User, error) 
 		INSERT INTO users (
 			username, password_hash, role, disabled, max_parental_rating,
 			blocked_tags, max_bitrate_bps, max_active_sessions, allow_transcode,
-			allow_download, ui_prefs, policy_version, auth_gen, auth_state_txid, created_at, updated_at
+			allow_download, ui_prefs, policy_version, auth_gen, created_at, updated_at
 		) VALUES (
 			$1, $2, $3, $4, $5,
 			$6, $7, $8, $9,
-			$10, $11, $12, $13, pg_current_xact_id(), $14, $15
+			$10, $11, $12, $13, $14, $15
 		)
 		RETURNING id, policy_version, auth_gen, created_at, updated_at`,
 		out.Username,
@@ -219,126 +218,10 @@ func (r *PGRepository) ListUserAuthStates(ctx context.Context) ([]UserAuthState,
 	return out, nil
 }
 
-// The initial enabled state cannot reject any positive generation or policy
-// version. After an initial full pass captures the MVCC snapshot xmin
-// watermark, subsequent passes scan only rows whose auth_state_txid is at or
-// above the prior xmin (guaranteeing zero missed concurrent uncommitted writes)
-// plus any local explicit user revocations that may need clearing. If xmin ever
-// regresses (e.g. after a cluster restore), it falls back to a full pass
-// immediately. Keep the full-list API independent.
-func (r *PGRepository) reconcileStates(ctx context.Context, cache *RevocationCache, full bool) (uint64, bool, error) {
-	recheck := cache.explicitUserIDs()
-	prevWatermark, hasPrev := cache.reconcileCursor()
-	if !full && hasPrev && prevWatermark > 0 {
-		xmin, gotXmin, err := r.visitReconcileStates(ctx, cache.LoadUserAuthStates, true, prevWatermark, recheck)
-		if err != nil {
-			return 0, false, err
-		}
-		if gotXmin && xmin >= prevWatermark {
-			return xmin, true, nil
-		}
-		// XID regression (or missing snapshot xmin): reset and run a full pass.
-		cache.resetReconcileCursor()
-	}
-	xmin, gotXmin, err := r.visitReconcileStates(ctx, cache.LoadUserAuthStates, false, 0, recheck)
-	if err != nil {
-		return 0, false, err
-	}
-	return xmin, gotXmin && xmin > 0, nil
-}
-
-func (r *PGRepository) visitReconcileStates(
-	ctx context.Context,
-	visit func([]UserAuthState),
-	incremental bool,
-	prevWatermark uint64,
-	recheck []int64,
-) (uint64, bool, error) {
-	if r == nil || r.pool == nil {
-		return 0, false, errors.New("identity: nil pg pool")
-	}
-
-	const snapPrefix = `WITH snap AS (
-		SELECT pg_snapshot_xmin(pg_current_snapshot())::text AS xmin
-	)
-	SELECT snap.xmin, 0::bigint AS id, 0::bigint AS auth_gen, false AS disabled, 0::int AS policy_version
-	FROM snap
-	UNION ALL `
-
-	var (
-		query string
-		args  []any
-	)
-	if incremental {
-		args = append(args, strconv.FormatUint(prevWatermark, 10))
-		query = snapPrefix + `SELECT ''::text, u.id, u.auth_gen, u.disabled, u.policy_version
-			FROM users u
-			WHERE u.auth_state_txid >= $1::text::xid8
-			  AND (u.disabled OR u.auth_gen <> 1 OR u.policy_version <> 1)`
-		if len(recheck) > 0 {
-			args = append(args, recheck)
-			query += ` UNION ALL
-			SELECT ''::text, u.id, u.auth_gen, u.disabled, u.policy_version
-			FROM users u
-			WHERE u.id = ANY($2::bigint[])`
-		}
-	} else {
-		query = snapPrefix + `SELECT ''::text, u.id, u.auth_gen, u.disabled, u.policy_version
-			FROM users u
-			WHERE u.disabled OR u.auth_gen <> 1 OR u.policy_version <> 1`
-		if len(recheck) > 0 {
-			args = append(args, recheck)
-			query += ` UNION ALL
-			SELECT ''::text, u.id, u.auth_gen, u.disabled, u.policy_version
-			FROM users u
-			WHERE u.id = ANY($1::bigint[])
-			  AND NOT u.disabled AND u.auth_gen = 1 AND u.policy_version = 1`
-		}
-	}
-
-	rows, err := r.pool.Query(ctx, query, args...)
-	if err != nil {
-		return 0, false, mapPGError(err)
-	}
-	defer rows.Close()
-
-	var (
-		xminText string
-		st       UserAuthState
-		xmin     uint64
-		gotXmin  bool
-		batch    []UserAuthState
-	)
-	dest := []any{&xminText, &st.UserID, &st.AuthGen, &st.Disabled, &st.PolicyVersion}
-	for rows.Next() {
-		if err := rows.Scan(dest...); err != nil {
-			return 0, false, err
-		}
-		if st.UserID == 0 && xminText != "" {
-			parsed, err := strconv.ParseUint(xminText, 10, 64)
-			if err != nil {
-				return 0, false, fmt.Errorf("identity: parse reconcile snapshot xmin %q: %w", xminText, err)
-			}
-			xmin = parsed
-			gotXmin = true
-			continue
-		}
-		if batch == nil {
-			batch = make([]UserAuthState, 0, 1024)
-		}
-		batch = append(batch, st)
-		if len(batch) == cap(batch) {
-			visit(batch)
-			batch = batch[:0]
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return 0, false, err
-	}
-	if len(batch) > 0 {
-		visit(batch)
-	}
-	return xmin, gotXmin, nil
+// loadStartupAuthStates loads all exceptional user auth states (disabled or
+// rotated auth_gen/policy_version) once at single-instance startup.
+func (r *PGRepository) loadStartupAuthStates(ctx context.Context, visit func([]UserAuthState)) error {
+	return r.visitAuthStates(ctx, visit, `SELECT id, auth_gen, disabled, policy_version FROM users WHERE disabled OR auth_gen <> 1 OR policy_version <> 1`)
 }
 
 // Even a dense population needs only one bounded scratch slice. Each batch
@@ -421,7 +304,6 @@ func (r *PGRepository) UpdateUserPolicy(ctx context.Context, userID int64, updat
 			ui_prefs = $9,
 			policy_version = policy_version + 1,
 			auth_gen = auth_gen + 1,
-			auth_state_txid = pg_current_xact_id(),
 			updated_at = $10
 		WHERE id = $1
 		RETURNING policy_version, auth_gen, updated_at`,
@@ -512,7 +394,7 @@ func (r *PGRepository) UpdatePasswordHash(ctx context.Context, userID int64, pas
 	var st UserAuthState
 	err := r.pool.QueryRow(ctx, `
 		UPDATE users
-		SET password_hash = $2, auth_gen = auth_gen + 1, auth_state_txid = pg_current_xact_id(), updated_at = $3
+		SET password_hash = $2, auth_gen = auth_gen + 1, updated_at = $3
 		WHERE id = $1
 		RETURNING id, auth_gen, disabled, policy_version`,
 		userID, passwordHash, now.UTC(),
@@ -530,7 +412,7 @@ func (r *PGRepository) SetUserDisabled(ctx context.Context, userID int64, disabl
 	var st UserAuthState
 	err := r.pool.QueryRow(ctx, `
 		UPDATE users
-		SET disabled = $2, auth_gen = auth_gen + 1, auth_state_txid = pg_current_xact_id(), updated_at = $3
+		SET disabled = $2, auth_gen = auth_gen + 1, updated_at = $3
 		WHERE id = $1
 		RETURNING id, auth_gen, disabled, policy_version`,
 		userID, disabled, now.UTC(),
@@ -771,77 +653,6 @@ func (r *PGRepository) RevokeSession(ctx context.Context, sessionID int64, revok
 		return ErrNotFound
 	}
 	return nil
-}
-
-func (r *PGRepository) RecordRevocation(ctx context.Context, entry RevocationEntry) error {
-	if r == nil || r.pool == nil {
-		return errors.New("identity: nil pg pool")
-	}
-	_, err := r.pool.Exec(ctx, `
-		INSERT INTO revocations (scope, target_id, min_epoch, expires_at)
-		VALUES ($1, $2, $3, $4)`,
-		string(entry.Scope),
-		entry.TargetID,
-		entry.MinEpoch,
-		entry.ExpiresAt.UTC(),
-	)
-	return mapPGError(err)
-}
-
-func (r *PGRepository) DeleteUserRevocations(ctx context.Context, userID int64) error {
-	if r == nil || r.pool == nil {
-		return errors.New("identity: nil pg pool")
-	}
-	_, err := r.pool.Exec(ctx, `
-		DELETE FROM revocations
-		WHERE scope = $1 AND target_id = $2`,
-		string(RevocationUser),
-		userID,
-	)
-	return mapPGError(err)
-}
-
-func (r *PGRepository) ListActiveRevocations(ctx context.Context, now time.Time) ([]RevocationEntry, error) {
-	if r == nil || r.pool == nil {
-		return nil, errors.New("identity: nil pg pool")
-	}
-	rows, err := r.pool.Query(ctx, `
-		SELECT scope, target_id, min_epoch, expires_at
-		FROM revocations
-		WHERE expires_at > $1
-		ORDER BY id ASC`,
-		now.UTC(),
-	)
-	if err != nil {
-		return nil, mapPGError(err)
-	}
-	defer rows.Close()
-
-	entries := make([]RevocationEntry, 0)
-	for rows.Next() {
-		var (
-			scopeStr string
-			e        RevocationEntry
-		)
-		if err := rows.Scan(&scopeStr, &e.TargetID, &e.MinEpoch, &e.ExpiresAt); err != nil {
-			return nil, err
-		}
-		e.Scope = RevocationScope(scopeStr)
-		entries = append(entries, e)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return entries, nil
-}
-
-// Each sweep takes at most one batch per table. Multiple nodes can work on a
-// backlog without waiting on another sweeper or a row in use by a live write.
-func (r *PGRepository) PruneRevocations(ctx context.Context, now time.Time) (int64, error) {
-	return r.pruneExpired(ctx, `WITH expired AS (
-		SELECT id FROM revocations WHERE expires_at <= $1
-		ORDER BY expires_at LIMIT $2 FOR UPDATE SKIP LOCKED
-	) DELETE FROM revocations r USING expired e WHERE r.id=e.id`, now)
 }
 
 func (r *PGRepository) PruneExpiredSessions(ctx context.Context, now time.Time) (int64, error) {

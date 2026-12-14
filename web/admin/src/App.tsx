@@ -23,7 +23,6 @@ import { PlaybackPage } from './pages/PlaybackPage';
 import { RecoveryPage } from './pages/RecoveryPage';
 import { SetupPage } from './pages/SetupPage';
 import { UsersPage } from './pages/UsersPage';
-import { WorkersPage } from './pages/WorkersPage';
 
 type SetupState = 'checking' | 'setup' | 'ready';
 
@@ -67,7 +66,6 @@ export function App() {
   const [librariesTick, setLibrariesTick] = useState(0);
   const [diagnosticsTick, setDiagnosticsTick] = useState(0);
   const [playbackTick, setPlaybackTick] = useState(0);
-  const [workersTick, setWorkersTick] = useState(0);
   const [recoveryTick, setRecoveryTick] = useState(0);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [activeStreamCount, setActiveStreamCount] = useState(0);
@@ -242,7 +240,6 @@ export function App() {
       libraries: false,
       diagnostics: false,
       playback: false,
-      workers: false,
       recovery: false,
     };
 
@@ -266,10 +263,6 @@ export function App() {
           pending.playback = false;
           setPlaybackTick((v) => v + 1);
         }
-        if (pending.workers) {
-          pending.workers = false;
-          setWorkersTick((v) => v + 1);
-        }
         if (pending.recovery) {
           pending.recovery = false;
           setRecoveryTick((v) => v + 1);
@@ -278,7 +271,7 @@ export function App() {
     };
 
     const rt = new AdminRealtimeClient({
-      getUrl: () => client.getEventsWebSocketUrl(),
+      getUrl: () => client.getEventsUrl(),
       onStatusChange: setRealtimeStatus,
       onSessionRevoked: handleUnauthorized,
       onEvent: (ev) => {
@@ -294,12 +287,6 @@ export function App() {
           case 'live_sessions_changed':
           case 'playstate_changed':
             pending.playback = true;
-            pending.overview = true;
-            pending.recovery = true;
-            scheduleFlush();
-            break;
-          case 'workers_changed':
-            pending.workers = true;
             pending.overview = true;
             pending.recovery = true;
             scheduleFlush();
@@ -528,14 +515,6 @@ export function App() {
             client={client}
             realtimeTick={playbackTick}
             onInspectItem={handleNavigateToMetadata}
-            onUnauthorized={handleUnauthorized}
-          />
-        )}
-        {section === 'workers' && (
-          <WorkersPage
-            client={client}
-            realtimeTick={workersTick}
-            realtimeStatus={realtimeStatus}
             onUnauthorized={handleUnauthorized}
           />
         )}

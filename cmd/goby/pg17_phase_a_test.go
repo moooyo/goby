@@ -259,11 +259,7 @@ func TestPG17UnifiedCatalogOutboxProjectorE2E(t *testing.T) {
 	storageCache := storage.NewConfinedCache(mediaDir)
 	defer storageCache.Close()
 
-	// Peer node B listens via PGBus and runs the unified outbox projector (no Tantivy).
-	busB, err := bus.NewPGBus(ctx, pools.DirectPool(), "peer-node-b")
-	if err != nil {
-		t.Fatalf("NewPGBus B: %v", err)
-	}
+	busB := bus.NewMemoryBus("peer-node-b")
 	defer func() { _ = busB.Close() }()
 
 	assetResolverB := media.NewPGAssetResolver(fg, storageCache)

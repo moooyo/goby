@@ -795,7 +795,6 @@ func TestPG17TwoPhaseColdScanAndOnDemandRustProbe(t *testing.T) {
 		ListenAddr:         "127.0.0.1:0",
 		DatabaseURL:        dbURL,
 		TicketSecret:       strings.Repeat("t", 32),
-		WorkerSharedSecret: strings.Repeat("w", 32),
 		MediaRoot:          mediaRoot,
 		BlobDir:            blobDir,
 		HelperBin:          helperBin,

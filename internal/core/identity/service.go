@@ -30,12 +30,9 @@ const (
 	// capability ticket is covered until natural expiration.
 	DefaultRevocationTTL = ticket.MaxTTL + time.Minute
 
-	// DefaultTokenCacheTTL bounds how long a resolved session may remain in the
-	// in-memory tokenCache before mandatory revalidation against the authoritative
-	// repository. It MUST remain strictly shorter than DefaultRevocationTTL so a
-	// peer node can never resurrect a revoked or disabled session after a
-	// revocation entry expires.
-	DefaultTokenCacheTTL = 5 * time.Minute
+	// DefaultTokenCacheTTL bounds how long a resolved session remains in the
+	// in-process token LRU before revalidation (evicted synchronously on logout/disable).
+	DefaultTokenCacheTTL = 60 * time.Second
 
 	// DefaultRevocationPruneInterval is the default period between background
 	// sweeps that purge expired revocation entries from memory and storage.
@@ -85,11 +82,6 @@ type Repository interface {
 	CountActiveSessions(ctx context.Context, userID int64, now time.Time) (int, error)
 	TouchSession(ctx context.Context, sessionID int64, seenAt time.Time) error
 	RevokeSession(ctx context.Context, sessionID int64, revokedAt time.Time) error
-
-	RecordRevocation(ctx context.Context, entry RevocationEntry) error
-	DeleteUserRevocations(ctx context.Context, userID int64) error
-	ListActiveRevocations(ctx context.Context, now time.Time) ([]RevocationEntry, error)
-	PruneRevocations(ctx context.Context, now time.Time) (int64, error)
 }
 
 // SessionPruner is an optional extension implemented by repositories that
@@ -255,18 +247,9 @@ func NewService(repo Repository, eventBus bus.Bus, opts ...Option) *Service {
 				s.tokens.DeleteUser(entry.TargetID)
 			}
 		})
-		unsubEpoch := s.bus.Subscribe(bus.TopicEpochReset, func(evCtx context.Context, _ bus.Event) {
-			if evCtx == nil {
-				evCtx = context.Background()
-			}
-			warmCtx, cancel := context.WithTimeout(evCtx, 10*time.Second)
-			defer cancel()
-			_ = s.WarmRevocationsFull(warmCtx)
-		})
 		s.unsub = func() {
 			unsubRev()
 			unsubTokenRefresh()
-			unsubEpoch()
 		}
 	}
 	return s
@@ -343,29 +326,25 @@ func (s *Service) FlushPendingTouches(ctx context.Context) int {
 	return flushed
 }
 
-// PruneExpired purges expired revocation entries from both the in-memory
-// RevocationCache and durable repository storage, and prunes expired
-// auth_sessions rows in bounded batches when supported by the repository.
+// PruneExpired purges expired revocation entries from the in-memory
+// RevocationCache and prunes expired auth_sessions rows in bounded batches.
 func (s *Service) PruneExpired(ctx context.Context) (memPruned int, dbPruned int64, err error) {
 	now := s.now().UTC()
 	memPruned = s.revocations.PruneExpired(now)
 	if s.repo == nil {
 		return memPruned, 0, nil
 	}
-	revPruned, revErr := s.repo.PruneRevocations(ctx, now)
-	dbPruned += revPruned
 	var sessErr error
 	if sp, ok := s.repo.(SessionPruner); ok {
 		var sessPruned int64
 		sessPruned, sessErr = sp.PruneExpiredSessions(ctx, now)
 		dbPruned += sessPruned
 	}
-	return memPruned, dbPruned, errors.Join(revErr, sessErr)
+	return memPruned, dbPruned, sessErr
 }
 
 // StartPruneLoop runs periodic PruneExpired sweeps and async coalesced
 // TouchSession batch flushes until ctx is canceled or Close is called.
-// Calling StartPruneLoop multiple times is idempotent.
 func (s *Service) StartPruneLoop(ctx context.Context, interval time.Duration) {
 	if interval <= 0 {
 		interval = DefaultRevocationPruneInterval
@@ -388,27 +367,10 @@ func (s *Service) StartPruneLoop(ctx context.Context, interval time.Duration) {
 	s.pruneWG.Add(2)
 	s.pruneMu.Unlock()
 
-	// Enable the fail-closed freshness fuse automatically when running against
-	// a real PostgreSQL repository unless explicitly overridden via options.
 	if s.revocationStalenessSet {
 		s.revocations.SetMaxStaleness(s.revocationMaxStaleness)
-	} else if _, isPG := s.repo.(*PGRepository); isPG {
-		s.revocations.SetMaxStaleness(DefaultRevocationMaxStaleness)
 	}
 
-	const (
-		// defaultRevocationReconcileInterval is the safety-net interval at which
-		// each node reconciles RevocationCache against authoritative storage in case
-		// a cluster bus event was dropped during transient backpressure or partition.
-		defaultRevocationReconcileInterval = 30 * time.Second
-		// defaultFullReconcileEvery periodically runs a full authoritative scan
-		// (every 30 ticks = 15m) as a backstop against out-of-band SQL edits or
-		// backup restores that bypassed auth_state_txid updates.
-		defaultFullReconcileEvery = 30
-		reconcileTimeout          = 5 * time.Second
-	)
-
-	// A saturated background pool must not delay the periodic freshness check.
 	go func() {
 		defer s.pruneWG.Done()
 		sweep := time.NewTimer(interval)
@@ -433,26 +395,12 @@ func (s *Service) StartPruneLoop(ctx context.Context, interval time.Duration) {
 		defer s.pruneWG.Done()
 		touchTicker := time.NewTicker(touchInterval)
 		defer touchTicker.Stop()
-		reconcileTicker := time.NewTicker(defaultRevocationReconcileInterval)
-		defer reconcileTicker.Stop()
-		reconcileTicks := 0
 		for {
 			select {
 			case <-loopCtx.Done():
 				return
 			case <-touchTicker.C:
 				_ = s.FlushPendingTouches(loopCtx)
-			case <-reconcileTicker.C:
-				reconcileTicks++
-				rctx, rcancel := context.WithTimeout(loopCtx, reconcileTimeout)
-				if reconcileTicks >= defaultFullReconcileEvery {
-					if err := s.WarmRevocationsFull(rctx); err == nil {
-						reconcileTicks = 0
-					}
-				} else {
-					_ = s.WarmRevocations(rctx)
-				}
-				rcancel()
 			}
 		}
 	}()
@@ -464,48 +412,30 @@ func (s *Service) RevocationCache() *RevocationCache {
 	return s.revocations
 }
 
-type authStateReconciler interface {
-	reconcileStates(ctx context.Context, cache *RevocationCache, full bool) (nextWatermark uint64, hasWatermark bool, err error)
+type startupAuthStateLoader interface {
+	loadStartupAuthStates(ctx context.Context, visit func([]UserAuthState)) error
 }
 
-// WarmRevocations loads both authoritative monotonic UserAuthState snapshots
-// (users.auth_gen, disabled, policy_version) and active TTL-bounded session
-// revocations into memory. Once an initial full pass succeeds, supporting
-// repositories reconcile subsequent passes incrementally behind the MVCC
-// snapshot xmin fence while preserving monotonic merges and automatic fallback
-// to full recovery on XID regression.
+// WarmRevocations loads exceptional UserAuthState snapshots into the in-memory
+// RevocationCache at single-instance startup.
 func (s *Service) WarmRevocations(ctx context.Context) error {
-	return s.warmRevocations(ctx, false)
+	return s.warmRevocations(ctx)
 }
 
-// WarmRevocationsFull resets any incremental reconciliation watermark and
-// performs a full authoritative reconciliation of UserAuthState snapshots and
-// active TTL-bounded revocations (used on TopicEpochReset and explicit recovery).
+// WarmRevocationsFull reloads exceptional UserAuthState snapshots into memory.
 func (s *Service) WarmRevocationsFull(ctx context.Context) error {
-	return s.warmRevocations(ctx, true)
+	return s.warmRevocations(ctx)
 }
 
-func (s *Service) warmRevocations(ctx context.Context, full bool) error {
+func (s *Service) warmRevocations(ctx context.Context) error {
 	if s.repo == nil {
 		return nil
 	}
 	s.reconcileMu.Lock()
 	defer s.reconcileMu.Unlock()
 
-	if full {
-		// Clear the incremental watermark up front so an interrupted recovery
-		// pass cannot leave a stale watermark in place for the next tick.
-		s.revocations.resetReconcileCursor()
-	}
-
-	var (
-		nextWatermark uint64
-		hasWatermark  bool
-	)
-	if repo, ok := s.repo.(authStateReconciler); ok {
-		var err error
-		nextWatermark, hasWatermark, err = repo.reconcileStates(ctx, s.revocations, full)
-		if err != nil {
+	if loader, ok := s.repo.(startupAuthStateLoader); ok {
+		if err := loader.loadStartupAuthStates(ctx, s.revocations.LoadUserAuthStates); err != nil {
 			return err
 		}
 	} else {
@@ -514,15 +444,6 @@ func (s *Service) warmRevocations(ctx context.Context, full bool) error {
 			return err
 		}
 		s.revocations.LoadUserAuthStates(states)
-	}
-
-	entries, err := s.repo.ListActiveRevocations(ctx, s.now().UTC())
-	if err != nil {
-		return err
-	}
-	s.revocations.LoadSnapshot(entries)
-	if hasWatermark {
-		s.revocations.setReconcileCursor(nextWatermark)
 	}
 	s.revocations.MarkReconciled(s.now().UTC())
 	return nil
@@ -674,17 +595,12 @@ func (s *Service) EnableUser(ctx context.Context, userID int64) error {
 	if err != nil {
 		return err
 	}
-	if err := s.repo.DeleteUserRevocations(ctx, userID); err != nil {
-		return err
-	}
 	s.revocations.ClearUser(userID)
 	return s.broadcastUserAuthState(ctx, RevocationUser, st)
 }
 
 // DeleteUser removes the user account, invalidates all existing tickets and
-// sessions via an incremented disabled UserAuthState broadcast plus a durable
-// user-scoped revocation entry (covering cold restarts while tickets remain
-// within TTL), and returns ErrNotFound if userID does not exist.
+// sessions in memory, and returns ErrNotFound if userID does not exist.
 func (s *Service) DeleteUser(ctx context.Context, userID int64) error {
 	if userID <= 0 {
 		return ErrNotFound
@@ -694,14 +610,11 @@ func (s *Service) DeleteUser(ctx context.Context, userID int64) error {
 	if err != nil {
 		return err
 	}
-	entry := RevocationEntry{
+	s.revocations.Record(RevocationEntry{
 		Scope:     RevocationUser,
 		TargetID:  userID,
 		ExpiresAt: now.Add(s.revocationTTL),
-	}
-	if err := s.repo.RecordRevocation(ctx, entry); err != nil {
-		return err
-	}
+	})
 	return s.broadcastUserAuthState(ctx, RevocationUser, st)
 }
 
@@ -1097,10 +1010,6 @@ func (s *Service) broadcastUserAuthState(ctx context.Context, scope RevocationSc
 }
 
 func (s *Service) recordAndBroadcastRevocation(ctx context.Context, entry RevocationEntry) error {
-	if err := s.repo.RecordRevocation(ctx, entry); err != nil {
-		return err
-	}
-	// Apply locally right away so read-your-writes holds even without a bus.
 	s.revocations.Record(entry)
 	if s.bus != nil {
 		if err := s.bus.Publish(ctx, bus.TopicRevocation, entry); err != nil {

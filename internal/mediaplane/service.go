@@ -14,7 +14,6 @@ import (
 
 	"github.com/moooyo/goby/internal/core/media"
 	"github.com/moooyo/goby/internal/core/playback"
-	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/cmaf/hls"
 	"github.com/moooyo/goby/internal/kernel/singleflight"
@@ -217,7 +216,8 @@ type MediaIndexBuilder = media.MediaIndexBuilder
 // Config configures a protocol-neutral mediaplane Service.
 type Config struct {
 	Diagnostics                     *playback.DecisionLog
-	BufferingPolicy                 *playstate.BufferingPolicy
+	MaxDownloadsPerUser             int   // defaults to DefaultMaxDownloadsPerUser (4)
+	MaxBandwidthBytesPerSec         int64 // 0 disables per-user bandwidth throttling
 	Signer                          *ticket.Signer
 	Revocations                     RevocationChecker
 	Assets                          AssetResolver
@@ -245,8 +245,10 @@ type Config struct {
 // with zero HTTP 302 redirects, or mounted at /media/v1/ via Handler().
 type Service struct {
 	diagnostics         *playback.DecisionLog
-	buffering           *playstate.BufferingPolicy
+	maxDownloads        int
+	maxBandwidthBps     int64
 	downloads           downloadLimiter
+	bandwidth           bandwidthLimiter
 	originSizes         singleflight.Group[originSizeKey, int64]
 	signer              *ticket.Signer
 	revocations         RevocationChecker
@@ -314,11 +316,16 @@ func NewService(cfg Config) (*Service, error) {
 	if capacity := segStore.Stats().MaxBytes; capacity > 0 {
 		admission = min(admission, capacity)
 	}
+	maxDownloads := cfg.MaxDownloadsPerUser
+	if maxDownloads <= 0 {
+		maxDownloads = DefaultMaxDownloadsPerUser
+	}
 	return &Service{
 		remuxAdmissionLimit: admission,
 		originSizes:         singleflight.Group[originSizeKey, int64]{Timeout: time.Minute},
 		diagnostics:         cfg.Diagnostics,
-		buffering:           cfg.BufferingPolicy,
+		maxDownloads:        maxDownloads,
+		maxBandwidthBps:     max(0, cfg.MaxBandwidthBytesPerSec),
 		signer:              cfg.Signer,
 		revocations:         cfg.Revocations,
 		assets:              cfg.Assets,

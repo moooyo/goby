@@ -405,12 +405,6 @@ test('AdminClient covers library scan, playback, worker drain/evict, metadata co
   assert.equal(active.total, 1);
   assert.equal(active.streams[0].position_ms, 95_000);
 
-  await client.listWorkers();
-  await client.deleteWorker('gpu-worker 01', { drain: true });
-  await client.deleteWorker('gpu-worker-02');
-  assert.equal(calls[3].url, '/admin/v1/workers/gpu-worker%2001?drain=true');
-  assert.equal(calls[4].url, '/admin/v1/workers/gpu-worker-02');
-
   await client.getItemMetadata(500);
   await client.updateItemMetadata(500, {
     metadata: { format: 'goby.meta.v1', version: 1, kind: 'movie', title: 'Updated' },
@@ -421,19 +415,19 @@ test('AdminClient covers library scan, playback, worker drain/evict, metadata co
   await client.importItemMetadata(500, 'emby_nfo', '<movie><title>NFO</title></movie>');
   await client.importItemMetadata(500, 'plex', '{"title":"Plex"}');
 
-  assert.equal(calls[7].url, '/admin/v1/items/500/metadata/import?format=goby');
-  assert.equal(calls[7].headers['Content-Type'], 'application/json; charset=utf-8');
-  assert.equal(calls[8].url, '/admin/v1/items/500/metadata/import?format=emby_nfo');
-  assert.equal(calls[8].headers['Content-Type'], 'application/xml; charset=utf-8');
-  assert.equal(calls[9].url, '/admin/v1/items/500/metadata/import?format=plex');
-  assert.equal(calls[9].headers['Content-Type'], 'application/json; charset=utf-8');
+  assert.equal(calls[4].url, '/admin/v1/items/500/metadata/import?format=goby');
+  assert.equal(calls[4].headers['Content-Type'], 'application/json; charset=utf-8');
+  assert.equal(calls[5].url, '/admin/v1/items/500/metadata/import?format=emby_nfo');
+  assert.equal(calls[5].headers['Content-Type'], 'application/xml; charset=utf-8');
+  assert.equal(calls[6].url, '/admin/v1/items/500/metadata/import?format=plex');
+  assert.equal(calls[6].headers['Content-Type'], 'application/json; charset=utf-8');
 
   const expGoby = await client.exportItemMetadata(500, 'goby');
   const expNfo = await client.exportItemMetadata(500, 'emby_nfo');
   const expPlex = await client.exportItemMetadata(500, 'plex');
-  assert.equal(calls[10].url, '/admin/v1/items/500/metadata/export?format=goby');
-  assert.equal(calls[11].url, '/admin/v1/items/500/metadata/export?format=emby_nfo');
-  assert.equal(calls[12].url, '/admin/v1/items/500/metadata/export?format=plex');
+  assert.equal(calls[7].url, '/admin/v1/items/500/metadata/export?format=goby');
+  assert.equal(calls[8].url, '/admin/v1/items/500/metadata/export?format=emby_nfo');
+  assert.equal(calls[9].url, '/admin/v1/items/500/metadata/export?format=plex');
   assert.ok(expGoby.body.includes('goby.meta.v1'));
   assert.ok(expNfo.body.includes('<movie>'));
   assert.ok(expPlex.contentType.includes('application/json'));
@@ -998,21 +992,6 @@ test('AdminClient covers listJobs filters, library metadata export/download, cat
 
   await client.searchMetadataCandidates('Matrix', { language: 'zh-CN' });
   assert.ok(calls[4].url.includes('language=zh-CN'));
-
-  const rotated = await client.rotateSecurityKeys({
-    ticket_keys: ' 2:secret-ticket-key-aaaaaaaaaaaaaaaaaaaa ',
-    worker_keys: ' 3:secret-worker-key-bbbbbbbbbbbbbbbbbbbb ',
-  });
-  assert.equal(rotated.ticket_active_epoch, 2);
-  assert.equal(rotated.worker_active_epoch, 3);
-  assert.deepEqual(JSON.parse(calls[5].body ?? '{}'), {
-    ticket_keys: '2:secret-ticket-key-aaaaaaaaaaaaaaaaaaaa',
-    worker_keys: '3:secret-worker-key-bbbbbbbbbbbbbbbbbbbb',
-  });
-  await assert.rejects(
-    () => client.rotateSecurityKeys({ ticket_keys: '  ', worker_keys: '' }),
-    (err: unknown) => err instanceof AdminApiError && err.status === 400,
-  );
 });
 
 test('AdminClient.listUsers serializes cursor pagination and search query params', async () => {

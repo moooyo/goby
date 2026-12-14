@@ -750,7 +750,6 @@ func TestNodeExtendedOpenMetricsAndEpochResetCounter(t *testing.T) {
 		MetricsToken:       "ext-node-scrape-token",
 		TicketSecret:       strings.Repeat("e", 32),
 		InternalURL:        "http://10.0.0.1:8096",
-		WorkerSharedSecret: strings.Repeat("w", 32),
 	}, Dependencies{
 		Bus:      evBus,
 		JobQueue: jobQueue,
@@ -759,17 +758,6 @@ func TestNodeExtendedOpenMetricsAndEpochResetCounter(t *testing.T) {
 		t.Fatalf("NewNode: %v", err)
 	}
 	defer func() { _ = node.Close(ctx) }()
-
-	// Publish a bus epoch reset event and confirm the atomic counter increments.
-	if err := evBus.Publish(ctx, bus.TopicEpochReset, map[string]string{"reason": "test"}); err != nil {
-		t.Fatalf("Publish TopicEpochReset: %v", err)
-	}
-
-	// Wait briefly for in-memory bus async delivery if any.
-	deadline := time.Now().Add(2 * time.Second)
-	for node.busEpochResets.Load() < 1 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
 
 	req := httptest.NewRequest(http.MethodGet, "/admin/v1/metrics", nil)
 	req.Header.Set("Authorization", "Bearer ext-node-scrape-token")
@@ -789,7 +777,6 @@ func TestNodeExtendedOpenMetricsAndEpochResetCounter(t *testing.T) {
 		"goby_jobs_running 0\n",
 		"goby_jobs_failed 0\n",
 		"goby_identity_revocation_stale 0\n",
-		"goby_bus_epoch_resets_total 1\n",
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("node metrics output missing %q:\n%s", want, body)

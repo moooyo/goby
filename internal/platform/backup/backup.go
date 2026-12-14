@@ -45,7 +45,6 @@ var ErrDatabaseNotEmpty = errors.New("restore: target database is not empty (pas
 var backupPersistentTables = []string{
 	"users",
 	"auth_sessions",
-	"revocations",
 	"libraries",
 	"user_library_grants",
 	"catalog_items",
@@ -70,21 +69,17 @@ var backupPersistentTables = []string{
 	"library_item_counts",
 	"playback_events",
 	"audit_logs",
-	"playback_buffering_policy",
 }
 
 // backupOptionalTables lists lazily created persistent tables that are backed
 // up when present in PostgreSQL.
-var backupOptionalTables = []string{
-	"goby_security_key_rings",
-}
+var backupOptionalTables = []string{}
 
 // backupSerialIDTables lists every persistent table whose id column is backed
 // by a PostgreSQL IDENTITY or BIGSERIAL sequence.
 var backupSerialIDTables = []string{
 	"users",
 	"auth_sessions",
-	"revocations",
 	"libraries",
 	"catalog_items",
 	"media_versions",

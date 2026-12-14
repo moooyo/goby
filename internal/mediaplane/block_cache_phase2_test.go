@@ -15,7 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/segcache"
 	"github.com/moooyo/goby/internal/platform/storage"
@@ -785,15 +784,9 @@ func TestPOSIXDirectPreservesSeekableSendfileAndDownloadPolicy(t *testing.T) {
 	}
 	defer func() { _ = posix.Close() }()
 
-	policy, err := playstate.NewBufferingPolicy(t.Context(), nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer policy.Close()
-
 	svc, err := NewService(Config{
-		Signer:          newTestSigner(t),
-		BufferingPolicy: policy,
+		Signer:              newTestSigner(t),
+		MaxDownloadsPerUser: 4,
 		Assets: &mapAssetResolver{
 			backend: posix,
 			assets: map[int64]AssetMeta{

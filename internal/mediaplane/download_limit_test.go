@@ -8,12 +8,10 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
-// Hold the actual HTTP handler inside a partial response, not just at admission.
 type heldRange struct {
 	*httptest.ResponseRecorder
 	started, resume, done chan struct{}
@@ -25,18 +23,13 @@ func (w *heldRange) Write(data []byte) (int, error) {
 	return w.ResponseRecorder.Write(data)
 }
 
-func TestDownloadPolicyOnLiveHTTPRanges(t *testing.T) {
+func TestDownloadLimitOnLiveHTTPRanges(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		policy, err := playstate.NewBufferingPolicy(t.Context(), nil, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer policy.Close()
 		backend, err := storage.NewMemoryBackendFromMap(map[string][]byte{"a.mp4": []byte("0123456789")})
 		if err != nil {
 			t.Fatal(err)
 		}
-		s, err := NewService(Config{BufferingPolicy: policy, Signer: newTestSigner(t), Assets: &mapAssetResolver{
+		s, err := NewService(Config{MaxDownloadsPerUser: 2, Signer: newTestSigner(t), Assets: &mapAssetResolver{
 			assets: map[int64]AssetMeta{7: {AssetID: 7, LibraryID: 1, RelPath: "a.mp4", FileSize: 10, Container: "mp4", MediaRevision: 1}}, backend: backend,
 		}})
 		if err != nil {
@@ -82,61 +75,37 @@ func TestDownloadPolicyOnLiveHTTPRanges(t *testing.T) {
 			}
 		}
 		path := url(8, false)
-		var active [4]*heldRange
-		for i := range active {
-			active[i] = begin(t.Context(), path)
-			check(active[i], "4")
-		}
+		a0 := begin(t.Context(), path)
+		check(a0, "2")
+		a1 := begin(t.Context(), path)
+		check(a1, "2")
 		next := begin(t.Context(), path)
 		check(next, "")
-		if err := policy.Update(t.Context(), playstate.BufferingSettings{Enabled: true, MaxParallelDownloads: 3}); err != nil {
-			t.Fatal(err)
-		}
-		finish(active[0])
-		check(next, "")
-		finish(active[1])
-		check(next, "3")
-		third := next
-		next = begin(t.Context(), path)
-		check(next, "")
-		if err := policy.Update(t.Context(), playstate.BufferingSettings{Enabled: true, MaxParallelDownloads: 2}); err != nil {
-			t.Fatal(err)
-		}
-		finish(active[2])
-		check(next, "")
-		finish(third)
+		finish(a0)
 		check(next, "2")
-		second := next
-		next = begin(t.Context(), path)
-		check(next, "")
-		if err := policy.Update(t.Context(), playstate.BufferingSettings{Enabled: false, MaxParallelDownloads: 2}); err != nil {
-			t.Fatal(err)
-		}
-		finish(second)
-		check(next, "")
-		finish(active[3])
-		check(next, "1")
-		// A worker can still read the input while the output lane is occupied.
+
+		// A worker source read bypasses user download lanes.
 		source := begin(t.Context(), url(8, true))
 		finish(source)
+
 		other := begin(t.Context(), url(9, false))
-		check(other, "1")
+		check(other, "2")
 		finish(other)
+
 		ctx, cancel := context.WithCancel(t.Context())
 		queued := begin(ctx, path)
 		check(queued, "")
 		cancel()
 		<-queued.done
+
 		head := httptest.NewRecorder()
 		h.ServeHTTP(head, httptest.NewRequest(http.MethodHead, path, nil))
-		if head.Header().Get(parallelLimitHeader) != "1" || head.Code != 200 {
+		if head.Header().Get(parallelLimitHeader) != "2" || head.Code != 200 {
 			t.Fatalf("HEAD: %d", head.Code)
 		}
-		last := begin(t.Context(), path)
-		check(last, "")
+
+		finish(a1)
 		finish(next)
-		check(last, "1")
-		finish(last)
 		for i := range s.downloads.shards {
 			if len(s.downloads.shards[i].lanes) != 0 {
 				t.Fatal("download lanes leaked after completion")

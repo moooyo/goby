@@ -13,8 +13,6 @@ import (
 	"github.com/moooyo/goby/internal/core/metadata"
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
-	"github.com/moooyo/goby/internal/kernel/ticket"
-	"github.com/moooyo/goby/internal/kernel/workerwire"
 	"github.com/moooyo/goby/internal/platform/pg"
 )
 
@@ -28,11 +26,8 @@ const (
 	minSecretBytes               = 32
 )
 
-// Config holds runtime settings for a homogeneous stateless goby-next node.
-// All nodes in a cluster run identical binaries and configuration shapes,
-// sharing PostgreSQL 17, event bus, segment cache, blob CAS, and signing keys.
+// Config holds runtime settings for the single-instance goby server.
 type Config struct {
-	Role                   nodeRole
 	PlaybackRollout        playback.Rollout
 	NodeID                 string
 	ListenAddr             string
@@ -50,11 +45,7 @@ type Config struct {
 	PGBackgroundConns      int32
 	PGSimpleProtocol       bool
 	TicketSecret           string
-	TicketKeys             string
-	TicketKeysFile         string
-	WorkerSharedSecret     string
-	WorkerSharedKeys       string
-	WorkerKeysFile         string
+	TicketPreviousSecret   string
 	MediaRoot              string
 	FontDir                string
 	BlobDir                string
@@ -62,6 +53,8 @@ type Config struct {
 	OriginInFlightMB       int32
 	OriginRequests         int
 	RemuxInFlightMB        int32
+	MaxDownloadsPerUser    int
+	MaxBandwidthMBps       int
 	SegCacheSpillDir       string
 	SearchBin              string
 	SearchIndexDir         string
@@ -188,20 +181,6 @@ func (p *envParser) durationMaxSec(key string, maxSec int) time.Duration {
 	return d
 }
 
-func (p *envParser) keyRing(keysEnv, fileEnv string) (string, string) {
-	keys := p.getenv(keysEnv)
-	file := strings.TrimSpace(p.getenv(fileEnv))
-	if p.err == nil && strings.TrimSpace(keys) == "" && file != "" {
-		raw, err := identity.ReadKeyRingFile(file)
-		if err != nil {
-			p.err = fmt.Errorf("config: read %s %q: %w", fileEnv, file, err)
-			return "", file
-		}
-		keys = raw
-	}
-	return keys, file
-}
-
 // LoadConfigFromEnv reads goby-next configuration from process environment variables.
 func LoadConfigFromEnv() (Config, error) {
 	return LoadConfig(os.Getenv)
@@ -224,8 +203,6 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	}
 
 	databaseURL := p.str("GOBY_DATABASE_URL", "")
-	ticketKeys, ticketKeysFile := p.keyRing("GOBY_TICKET_KEYS", "GOBY_TICKET_KEYS_FILE")
-	workerSharedKeys, workerKeysFile := p.keyRing("GOBY_WORKER_SHARED_KEYS", "GOBY_WORKER_KEYS_FILE")
 
 	var trustedProxies []string
 	if raw := p.str("GOBY_TRUSTED_PROXIES", ""); p.err == nil && raw != "" {
@@ -237,7 +214,6 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	}
 
 	cfg := Config{
-		Role:         nodeRole(p.lower("GOBY_NODE_ROLE", string(roleAll))),
 		NodeID:       nodeID,
 		ListenAddr:   p.str("GOBY_LISTEN", defaultListenAddr),
 		LogLevel:     p.lower("GOBY_LOG_LEVEL", defaultLogLevel),
@@ -259,17 +235,15 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		PGBackgroundConns:      p.posInt32("GOBY_PG_BG_CONNS", pg.DefaultBackgroundConns),
 		PGSimpleProtocol:       p.boolVal("GOBY_PG_SIMPLE_PROTOCOL", false),
 		TicketSecret:           getenv("GOBY_TICKET_SECRET"),
-		TicketKeys:             ticketKeys,
-		TicketKeysFile:         ticketKeysFile,
-		WorkerSharedSecret:     getenv("GOBY_WORKER_SHARED_SECRET"),
-		WorkerSharedKeys:       workerSharedKeys,
-		WorkerKeysFile:         workerKeysFile,
+		TicketPreviousSecret:   getenv("GOBY_TICKET_PREVIOUS_SECRET"),
 		MediaRoot:              p.str("GOBY_MEDIA_ROOT", ""),
 		FontDir:                p.str("GOBY_FONT_DIR", ""),
 		BlobDir:                p.str("GOBY_BLOB_DIR", ""),
 		OriginInFlightMB:       p.posInt32("GOBY_ORIGIN_INFLIGHT_MB", 0),
 		OriginRequests:         p.posInt("GOBY_ORIGIN_REQUESTS", 0),
 		RemuxInFlightMB:        p.posInt32("GOBY_REMUX_INFLIGHT_MB", 0),
+		MaxDownloadsPerUser:    p.intRange("GOBY_MAX_DOWNLOADS_PER_USER", 4, 1, 32),
+		MaxBandwidthMBps:       p.intRange("GOBY_MAX_BANDWIDTH_MBPS_PER_USER", 0, 0, 10000),
 		SegCacheMaxMB:          p.posInt("GOBY_SEGCACHE_MAX_MB", defaultSegCacheMaxMB),
 		SegCacheSpillDir:       p.str("GOBY_SEGCACHE_SPILL_DIR", ""),
 		SearchBin:              p.str("GOBY_SEARCH_BIN", ""),
@@ -310,22 +284,12 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		return Config{}, p.err
 	}
 	if cfg.AutoSecrets {
-		res, err := identity.EnsureAutoSecrets(identity.AutoSecretsInput{
-			SecretsFile:        cfg.SecretsFile,
-			BlobDir:            cfg.BlobDir,
-			TicketSecret:       cfg.TicketSecret,
-			TicketKeys:         cfg.TicketKeys,
-			TicketKeysFile:     cfg.TicketKeysFile,
-			WorkerSharedSecret: cfg.WorkerSharedSecret,
-			WorkerSharedKeys:   cfg.WorkerSharedKeys,
-			WorkerKeysFile:     cfg.WorkerKeysFile,
-		})
+		sec, secFile, err := identity.EnsureAutoTicketSecret(cfg.SecretsFile, cfg.BlobDir, cfg.TicketSecret)
 		if err != nil {
 			return Config{}, err
 		}
-		cfg.SecretsFile = res.SecretsFile
-		cfg.TicketSecret = res.TicketSecret
-		cfg.WorkerSharedSecret = res.WorkerSharedSecret
+		cfg.SecretsFile = secFile
+		cfg.TicketSecret = sec
 	}
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
@@ -335,9 +299,6 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 
 // Validate checks general node configuration invariants.
 func (c Config) Validate() error {
-	if !c.Role.valid() {
-		return errors.New("config: invalid GOBY_NODE_ROLE; expected all, api, delivery, index, ingest or maintenance")
-	}
 	if strings.TrimSpace(c.NodeID) == "" {
 		return errors.New("config: GOBY_NODE_ID must not be empty")
 	}
@@ -356,18 +317,8 @@ func (c Config) Validate() error {
 	if c.TicketSecret != "" && len(c.TicketSecret) < minSecretBytes {
 		return fmt.Errorf("config: GOBY_TICKET_SECRET must be at least %d bytes", minSecretBytes)
 	}
-	if strings.TrimSpace(c.TicketKeys) != "" {
-		if _, err := ticket.ParseKeyRing(c.TicketKeys, ""); err != nil {
-			return fmt.Errorf("config: invalid GOBY_TICKET_KEYS: %w", err)
-		}
-	}
-	if c.WorkerSharedSecret != "" && len(c.WorkerSharedSecret) < minSecretBytes {
-		return fmt.Errorf("config: GOBY_WORKER_SHARED_SECRET must be at least %d bytes", minSecretBytes)
-	}
-	if strings.TrimSpace(c.WorkerSharedKeys) != "" {
-		if _, err := workerwire.ParseKeyRing(c.WorkerSharedKeys, ""); err != nil {
-			return fmt.Errorf("config: invalid GOBY_WORKER_SHARED_KEYS: %w", err)
-		}
+	if c.TicketPreviousSecret != "" && len(c.TicketPreviousSecret) < minSecretBytes {
+		return fmt.Errorf("config: GOBY_TICKET_PREVIOUS_SECRET must be at least %d bytes", minSecretBytes)
 	}
 	switch strings.ToLower(strings.TrimSpace(c.HWBackend)) {
 	case "", ffmpeg.BackendSoftware, ffmpeg.BackendVAAPI, ffmpeg.BackendNVENC, ffmpeg.BackendCUDA, ffmpeg.BackendQSV, ffmpeg.BackendVulkan, ffmpeg.BackendVideoToolbox:
@@ -393,8 +344,6 @@ func (c Config) Validate() error {
 	}
 	for _, f := range []struct{ env, val string }{
 		{"GOBY_NODE_ID", c.NodeID},
-		{"GOBY_TICKET_KEYS_FILE", c.TicketKeysFile},
-		{"GOBY_WORKER_KEYS_FILE", c.WorkerKeysFile},
 		{"GOBY_HW_DEVICE", c.HWDevice},
 		{"GOBY_HELPER_BIN", c.HelperBin},
 		{"GOBY_CPU_HELPER_BIN", c.CPUHelperBin},
@@ -427,24 +376,13 @@ func (c Config) ValidateForPG() error {
 	if strings.TrimSpace(c.DatabaseURL) == "" {
 		return errors.New("config: GOBY_DATABASE_URL is required")
 	}
-	ticketKeys, err := identity.ResolveKeyRingSource(c.TicketKeys, c.TicketKeysFile)
-	if err != nil {
-		return fmt.Errorf("config: read GOBY_TICKET_KEYS_FILE: %w", err)
-	}
-	if _, err := ticket.ParseKeyRing(ticketKeys, c.TicketSecret); err != nil {
-		return fmt.Errorf("config: GOBY_TICKET_KEYS, GOBY_TICKET_KEYS_FILE, or GOBY_TICKET_SECRET (>=%d bytes) is required: %w", minSecretBytes, err)
+	if _, err := identity.BuildTicketSigner(c.TicketSecret, c.TicketPreviousSecret); err != nil {
+		return fmt.Errorf("config: GOBY_TICKET_SECRET (>=%d bytes) is required: %w", minSecretBytes, err)
 	}
 	return nil
 }
 
 func (c Config) withDefaults() Config {
-	if c.Role == "" {
-		c.Role = roleAll
-	}
-	if !c.Role.api() {
-		c.EnableEmby = false
-		c.ServeUI = false
-	}
 	if strings.TrimSpace(c.NodeID) == "" {
 		c.NodeID = "goby-node"
 	}

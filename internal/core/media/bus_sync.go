@@ -156,11 +156,6 @@ func SubscribeCatalogSync(cfg CatalogSyncConfig) func() {
 	if cfg.EventBus == nil || cfg.Catalog == nil {
 		return func() {}
 	}
-	logger := cfg.Logger
-	if logger == nil {
-		logger = slog.New(slog.NewJSONHandler(io.Discard, nil))
-	}
-	assetInv, _ := cfg.AssetResolver.(AssetCacheInvalidator)
 
 	unsubWakeup := func() {}
 	if !cfg.OutboxDriven {
@@ -208,30 +203,7 @@ func SubscribeCatalogSync(cfg CatalogSyncConfig) func() {
 		})
 	}
 
-	unsubEpoch := cfg.EventBus.Subscribe(bus.TopicEpochReset, func(evCtx context.Context, ev bus.Event) {
-		if cfg.EpochResets != nil {
-			cfg.EpochResets.Add(1)
-		}
-		logger.Warn("event bus epoch reset received; reloading full catalog snapshot and security key rings",
-			"node_id", cfg.NodeID,
-			"payload", string(ev.Payload),
-		)
-		cfg.Catalog.Index().InvalidateAllUsers()
-		if assetInv != nil {
-			assetInv.InvalidateAll()
-		}
-		if err := cfg.Catalog.RefreshAll(evCtx); err != nil {
-			logger.Warn("catalog epoch-reset full refresh failed", "node_id", cfg.NodeID, "err", err)
-		}
-		if cfg.OnEpochReset != nil {
-			if err := cfg.OnEpochReset(evCtx); err != nil {
-				logger.Warn("security key ring epoch-reset reload failed", "node_id", cfg.NodeID, "err", err)
-			}
-		}
-	})
-
 	return func() {
 		unsubWakeup()
-		unsubEpoch()
 	}
 }

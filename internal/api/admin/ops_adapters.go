@@ -14,8 +14,6 @@ import (
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/jobs"
-	"github.com/moooyo/goby/internal/kernel/ticket"
-	"github.com/moooyo/goby/internal/kernel/workerwire"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/obs"
 	"github.com/moooyo/goby/internal/platform/search"
@@ -157,71 +155,6 @@ func (a indexBlobStatsAdapter) IndexBlobStats() IndexBlobStatsSnapshot {
 		Misses:  st.BlobMisses,
 		Corrupt: st.BlobCorrupt,
 	}
-}
-
-// --- Adapter: identity.KeyRingManager -> KeyRotator ---
-
-type keyRotatorAdapter struct {
-	manager    *identity.KeyRingManager
-	signer     *ticket.Signer
-	workerAuth *workerwire.Authenticator
-}
-
-var _ KeyRotator = (*keyRotatorAdapter)(nil)
-
-// NewKeyRotator adapts a KeyRingManager (with optional fallback direct signer
-// and worker authenticator) to the adminapi KeyRotator interface.
-func NewKeyRotator(mgr *identity.KeyRingManager, signer *ticket.Signer, workerAuth *workerwire.Authenticator) KeyRotator {
-	return &keyRotatorAdapter{
-		manager:    mgr,
-		signer:     signer,
-		workerAuth: workerAuth,
-	}
-}
-
-func (a *keyRotatorAdapter) RotateTicketKeys(ring ticket.KeyRing) error {
-	if a.manager != nil {
-		return a.manager.RotateTicketKeys(ring)
-	}
-	if a.signer == nil {
-		return ErrKeyRingNotConfigured
-	}
-	return a.signer.Rotate(ring)
-}
-
-func (a *keyRotatorAdapter) RotateTicketKeysContext(ctx context.Context, ring ticket.KeyRing) error {
-	if a.manager != nil {
-		return a.manager.RotateTicketKeysContext(ctx, ring)
-	}
-	return a.RotateTicketKeys(ring)
-}
-
-func (a *keyRotatorAdapter) RotateWorkerKeys(ring workerwire.KeyRing) error {
-	if a.manager != nil {
-		return a.manager.RotateWorkerKeys(ring)
-	}
-	if a.workerAuth == nil {
-		return ErrKeyRingNotConfigured
-	}
-	return a.workerAuth.Rotate(ring)
-}
-
-func (a *keyRotatorAdapter) RotateWorkerKeysContext(ctx context.Context, ring workerwire.KeyRing) error {
-	if a.manager != nil {
-		return a.manager.RotateWorkerKeysContext(ctx, ring)
-	}
-	return a.RotateWorkerKeys(ring)
-}
-
-func (a *keyRotatorAdapter) KeyRingStatus() KeyRingStatus {
-	var st KeyRingStatus
-	if a.signer != nil {
-		st.TicketActiveEpoch, st.TicketKeyCount = a.signer.KeyRingStats()
-	}
-	if a.workerAuth != nil {
-		st.WorkerActiveEpoch, st.WorkerKeyCount = a.workerAuth.KeyRingStats()
-	}
-	return st
 }
 
 // --- Adapter: RestartCountingSearchEngine ---

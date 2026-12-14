@@ -8,7 +8,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
@@ -38,21 +37,13 @@ func (r *originalResolver) BackendForURI(uri string) (storage.Backend, error) {
 
 func TestOriginalChecksRevisionAfterDownloadAdmission(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		policy, err := playstate.NewBufferingPolicy(t.Context(), nil, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer policy.Close()
-		if err := policy.Update(t.Context(), playstate.BufferingSettings{Enabled: false, MaxParallelDownloads: 2}); err != nil {
-			t.Fatal(err)
-		}
 		backend, err := storage.NewMemoryBackendFromMap(map[string][]byte{"test.mp4": []byte("abcdefgh")})
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer backend.Close()
 		r := &originalResolver{backend: backend, revision: 1}
-		svc, err := NewService(Config{Signer: newTestSigner(t), Assets: r, BufferingPolicy: policy})
+		svc, err := NewService(Config{Signer: newTestSigner(t), Assets: r, MaxDownloadsPerUser: 1})
 		if err != nil {
 			t.Fatal(err)
 		}

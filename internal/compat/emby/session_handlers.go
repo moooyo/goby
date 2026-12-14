@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"slices"
-	"strconv"
 	"strings"
 
 	"github.com/moooyo/goby/internal/core/catalog"
@@ -332,7 +330,6 @@ func (a *Adapter) collectAuthorizedSessions(ctx context.Context, principal ident
 				dto.Client = principal.ClientName
 				dto.DeviceID = principal.DeviceID
 			}
-			a.applyRemoteCaps(&dto, st.SessionID)
 			if a.catalog != nil && st.ItemID > 0 {
 				if summary, err := a.catalog.GetItemSummary(ctx, access, st.ItemID); err == nil {
 					itemDto := a.toBaseItemDtoFromSummary(&summary, requestedFields{})
@@ -343,186 +340,17 @@ func (a *Adapter) collectAuthorizedSessions(ctx context.Context, principal ident
 		}
 	}
 
-	// Include Emby sessions registered with remote-control capabilities even when idle.
-	a.remoteMu.RLock()
-	for sid, rc := range a.remoteCaps {
-		if a.isRemoteCapExpired(rc, now) {
-			continue
-		}
-		if _, already := seen[sid]; already {
-			continue
-		}
-		if !principal.User.IsAdmin() && rc.UserID != principal.User.ID {
-			continue
-		}
-		out = append(out, sessionInfoDto{
-			ID:                    idcodec.EncodeHex32(rc.SessionID),
-			UserID:                idcodec.EncodeHex32(rc.UserID),
-			Client:                rc.Client,
-			DeviceID:              rc.DeviceID,
-			DeviceName:            rc.DeviceName,
-			ServerID:              a.serverID,
-			SupportsRemoteControl: rc.SupportsMediaControl,
-			PlayableMediaTypes:    slices.Clone(rc.PlayableMediaTypes),
-			SupportedCommands:     slices.Clone(rc.SupportedCommands),
-			LastActivityDate:      formatUnixTimestamp(rc.UpdatedAtUnix),
-		})
-	}
-	a.remoteMu.RUnlock()
-
 	return out
 }
 
-func (a *Adapter) applyRemoteCaps(dto *sessionInfoDto, sessionID int64) {
-	now := a.now().UTC()
-	a.remoteMu.RLock()
-	rc, ok := a.remoteCaps[sessionID]
-	a.remoteMu.RUnlock()
-	if !ok || a.isRemoteCapExpired(rc, now) {
-		return
-	}
-	dto.SupportsRemoteControl = rc.SupportsMediaControl
-	if len(rc.PlayableMediaTypes) > 0 {
-		dto.PlayableMediaTypes = slices.Clone(rc.PlayableMediaTypes)
-	}
-	if len(rc.SupportedCommands) > 0 {
-		dto.SupportedCommands = slices.Clone(rc.SupportedCommands)
-	}
-	if rc.Client != "" {
-		dto.Client = rc.Client
-	}
-	if rc.DeviceID != "" {
-		dto.DeviceID = rc.DeviceID
-	}
-	if rc.DeviceName != "" {
-		dto.DeviceName = rc.DeviceName
-	}
-}
-
 // POST /emby/Sessions/Capabilities & /emby/Sessions/Capabilities/Full
-func (a *Adapter) handlePostCapabilities(w http.ResponseWriter, r *http.Request) {
-	principal, _ := principalFromContext(r.Context())
-	var req capabilitiesRequest
-	if err := decodeEmbyJSON(w, r, &req, true); err != nil {
-		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
-			writeEmbyError(w, http.StatusRequestEntityTooLarge, "request body too large")
-			return
-		}
-	}
-	hdr := extractClientHeader(r)
-	now := a.now().UTC()
-	caps := sessionCapabilities{
-		SessionID:            principal.SessionID,
-		UserID:               principal.User.ID,
-		Client:               firstNonEmpty(hdr.Client, principal.ClientName),
-		DeviceID:             firstNonEmpty(hdr.DeviceID, principal.DeviceID),
-		DeviceName:           firstNonEmpty(hdr.Device, principal.ClientName),
-		SupportsMediaControl: req.SupportsMediaControl,
-		PlayableMediaTypes:   req.PlayableMediaTypes,
-		SupportedCommands:    req.SupportedCommands,
-		UpdatedAtUnix:        now.Unix(),
-		updatedAt:            now,
-	}
-
-	a.putRemoteCaps(caps)
-
-	if a.eventBus != nil {
-		_ = a.eventBus.Publish(r.Context(), topicEmbyRemoteControl, remoteControlBusMsg{
-			Kind:         "capabilities",
-			Capabilities: &caps,
-		})
-	}
+func (a *Adapter) handlePostCapabilities(w http.ResponseWriter, _ *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
 // POST /emby/Sessions/{sessionId}/Playing/{command}
-func (a *Adapter) handleRemotePlayCommand(w http.ResponseWriter, r *http.Request) {
-	principal, ok := principalFromContext(r.Context())
-	if !ok {
-		writeEmbyError(w, http.StatusUnauthorized, "unauthorized")
-		return
-	}
-	sessionID, err := idcodec.ParseFlexibleID(r.PathValue("sessionId"))
-	if err != nil {
-		writeEmbyError(w, http.StatusBadRequest, "invalid sessionId")
-		return
-	}
-	command := strings.TrimSpace(r.PathValue("command"))
-	if command == "" {
-		writeEmbyError(w, http.StatusBadRequest, "missing command")
-		return
-	}
-	if !a.canControlSession(principal, sessionID) {
-		writeEmbyError(w, http.StatusForbidden, "cannot control another user's session")
-		return
-	}
-
-	var seekTicks *int64
-	if rawSeek := strings.TrimSpace(queryParam(r.URL.Query(), "SeekPositionTicks")); rawSeek != "" {
-		if v, err := strconv.ParseInt(rawSeek, 10, 64); err == nil && v >= 0 {
-			seekTicks = &v
-		}
-	}
-	if seekTicks == nil && r.Body != nil {
-		var body struct {
-			SeekPositionTicks *int64 `json:"SeekPositionTicks"`
-		}
-		if err := decodeEmbyJSON(w, r, &body, true); err != nil {
-			var maxErr *http.MaxBytesError
-			if errors.As(err, &maxErr) {
-				writeEmbyError(w, http.StatusRequestEntityTooLarge, "request body too large")
-				return
-			}
-		} else if body.SeekPositionTicks != nil && *body.SeekPositionTicks >= 0 {
-			seekTicks = body.SeekPositionTicks
-		}
-	}
-
-	if a.eventBus != nil {
-		_ = a.eventBus.Publish(r.Context(), topicEmbyRemoteControl, remoteControlBusMsg{
-			Kind:              "command",
-			SessionID:         sessionID,
-			Command:           command,
-			SeekPositionTicks: seekTicks,
-			ControllingUserID: principal.User.ID,
-		})
-	} else {
-		a.pushPlaystateCommand(sessionID, command, seekTicks, principal.User.ID)
-	}
-	w.WriteHeader(http.StatusNoContent)
-}
-
-func (a *Adapter) canControlSession(principal identity.Principal, sessionID int64) bool {
-	if principal.User.IsAdmin() {
-		return true
-	}
-	if sessionID <= 0 || principal.User.ID <= 0 {
-		return false
-	}
-	if a.playstate != nil {
-		if stream, ok := a.playstate.GetPlaybackInstance(sessionID, a.now().UTC()); ok {
-			return stream.UserID == principal.User.ID
-		}
-	}
-	if sessionID == principal.SessionID {
-		return true
-	}
-	now := a.now().UTC()
-	a.remoteMu.RLock()
-	rc, ok := a.remoteCaps[sessionID]
-	a.remoteMu.RUnlock()
-	if ok && !a.isRemoteCapExpired(rc, now) && rc.UserID == principal.User.ID {
-		return true
-	}
-	if a.playstate != nil {
-		for _, st := range a.playstate.ActiveStreams(a.now().UTC()) {
-			if st.SessionID == sessionID && st.UserID == principal.User.ID {
-				return true
-			}
-		}
-	}
-	return false
+func (a *Adapter) handleRemotePlayCommand(w http.ResponseWriter, _ *http.Request) {
+	writeEmbyError(w, http.StatusNotImplemented, "remote control commands are not supported")
 }
 
 // --- Helper Functions ---

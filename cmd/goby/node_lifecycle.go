@@ -15,7 +15,6 @@ import (
 	"github.com/moooyo/goby/internal/api/router"
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/collections"
-	"github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/ingest"
 	"github.com/moooyo/goby/internal/core/jobs"
@@ -67,10 +66,7 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read dataset generation: %w", err)
 	}
-	eventBus, err := bus.NewPGBusDeferred(directPool, cfg.NodeID)
-	if err != nil {
-		return nil, fmt.Errorf("goby-next: start event bus: %w", err)
-	}
+	eventBus := bus.NewMemoryBus(cfg.NodeID)
 	addCleanup(func() { _ = eventBus.Close() })
 
 	blobStore, s3c, err := blob.BuildStore(blob.StoreConfig{
@@ -112,7 +108,6 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 		SegmentS3Client:   s3c,
 		SegmentS3Prefix:   cfg.S3Prefix,
 		DatasetGeneration: generation,
-		KeyRingStore:      identity.NewPGSecurityKeyStore(pools.Foreground),
 		IdentityRepo:      identity.NewPGRepositoryWithMaintenance(pools.Foreground, pools.Background),
 		IdentityOpts:      []identity.Option{identity.WithRequireAuthGen(true)},
 		CatalogRepo:       catalog.NewPGRepository(pools.Foreground),
@@ -122,7 +117,6 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 		MetadataRepo:      metadata.NewPGRepository(pools.Background),
 		IngestRepo:        ingest.NewPGRepository(pools.Background),
 		JobQueue:          jobs.NewPGQueue(pools.Background),
-		WorkerRepo:        compute.NewPGWorkerRepo(pools.Foreground),
 		AssetResolver:     assetResolver,
 		LibraryTargetResolver: func(resolveCtx context.Context, libraryID int64) (ingest.LibraryTarget, error) {
 			return media.ResolveLibraryTarget(resolveCtx, pools.Background, storageReg, libraryID)
@@ -150,9 +144,6 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 		node.ticketSigner.SetRequireAuthGen(true)
 	}
 	ok = true
-	if !node.cfg.Role.api() {
-		return node, nil
-	}
 	if err := applyEnvBootstrap(ctx, cfg, node, setupLock, libAdmin); err != nil {
 		_ = node.Close(context.Background())
 		return nil, err
@@ -175,25 +166,6 @@ func (n *Node) Start(ctx context.Context) error {
 	n.started = true
 	n.mu.Unlock()
 
-	var (
-		stateStream bus.StateStream
-		watermark   bus.Watermark
-	)
-	if ss, ok := n.eventBus.(bus.StateStream); ok {
-		stateStream = ss
-		var err error
-		watermark, err = stateStream.CurrentWatermark(ctx)
-		if err != nil {
-			return fmt.Errorf("goby-next: capture event bus watermark: %w", err)
-		}
-	}
-
-	if err := n.keyManager.SyncFromStore(ctx, false); err != nil {
-		return fmt.Errorf("goby-next: load persisted key rings: %w", err)
-	}
-	if err := n.buffering.Reload(ctx); err != nil {
-		return fmt.Errorf("goby-next: reload buffering policy: %w", err)
-	}
 	if err := n.identity.WarmRevocations(ctx); err != nil {
 		return fmt.Errorf("goby-next: warm revocations: %w", err)
 	}
@@ -205,12 +177,6 @@ func (n *Node) Start(ctx context.Context) error {
 		return fmt.Errorf("goby-next: initial catalog refresh: %w", err)
 	}
 
-	if stateStream != nil {
-		if err := stateStream.StartFrom(ctx, watermark); err != nil {
-			return fmt.Errorf("goby-next: start event bus from watermark: %w", err)
-		}
-	}
-
 	if n.embyAdapter != nil {
 		if err := n.embyAdapter.Start(ctx); err != nil {
 			return fmt.Errorf("goby-next: start emby adapter: %w", err)
@@ -219,17 +185,8 @@ func (n *Node) Start(ctx context.Context) error {
 
 	n.helperRuntime.Start(ctx)
 	n.searchRuntime.Start(ctx)
-	switch n.cfg.Role {
-	case roleAll, roleAPI:
-		n.playstate.Start(ctx)
-	case roleIndex:
-		n.playstate.StartObserver(ctx)
-	case roleMaintenance:
-		n.playstate.StartRetention(ctx)
-	}
-	if n.cfg.Role.runsJobs() {
-		n.jobsRunner.Start(ctx)
-	}
+	n.playstate.Start(ctx)
+	n.jobsRunner.Start(ctx)
 	n.startPeriodicJobs(ctx)
 
 	if addr := strings.TrimSpace(n.cfg.ListenAddr); addr != "" {
@@ -302,12 +259,8 @@ func (n *Node) Close(ctx context.Context) error {
 
 	if started {
 		n.stopPeriodicJobs()
-		if n.cfg.Role.runsJobs() {
-			n.jobsRunner.Stop()
-		}
-		if n.cfg.Role.api() || n.cfg.Role == roleIndex || n.cfg.Role == roleMaintenance {
-			n.playstate.Stop()
-		}
+		n.jobsRunner.Stop()
+		n.playstate.Stop()
 	}
 	if n.scheduler != nil {
 		addErr(n.scheduler.Close())
@@ -319,16 +272,12 @@ func (n *Node) Close(ctx context.Context) error {
 	if n.codecProvider != nil {
 		n.codecProvider.Close()
 	}
-	if n.workers != nil {
-		addErr(n.workers.Close())
-	}
 	if n.apiV1 != nil {
 		addErr(n.apiV1.Close())
 	}
 	if n.embyAdapter != nil {
 		addErr(n.embyAdapter.Close())
 	}
-	n.buffering.Close()
 	if n.unsubCatalog != nil {
 		n.unsubCatalog()
 	}
@@ -348,9 +297,8 @@ func (n *Node) Close(ctx context.Context) error {
 }
 
 func (n *Node) startPeriodicJobs(ctx context.Context) {
-	runBlobGC := n.cfg.Role.acceptsJob(jobs.KindBlobGC) && n.blobs != nil && n.hasBlobGC && n.jobsRunner != nil
-	runKeySync := n.keyManager.HasKeyStore()
-	if !runBlobGC && !runKeySync {
+	runBlobGC := n.blobs != nil && n.hasBlobGC && n.jobsRunner != nil
+	if !runBlobGC {
 		return
 	}
 
@@ -364,14 +312,6 @@ func (n *Node) startPeriodicJobs(ctx context.Context) {
 		go func() {
 			defer n.bgWG.Done()
 			handlers.RunPeriodicBlobGC(bgCtx, n.jobsRunner, n.blobGCInterval, n.logger, n.cfg.NodeID)
-		}()
-	}
-
-	if runKeySync {
-		n.bgWG.Add(1)
-		go func() {
-			defer n.bgWG.Done()
-			n.keyManager.RunSyncLoop(bgCtx)
 		}()
 	}
 }

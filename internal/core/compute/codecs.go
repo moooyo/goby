@@ -6,112 +6,35 @@ import (
 	"slices"
 	"sort"
 	"strings"
-	"sync"
-	"time"
 
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
-	"github.com/moooyo/goby/internal/platform/bus"
 )
 
-const defaultServerVideoCodecsTTL = 5 * time.Second
-
-// ServerVideoCodecProvider dynamically unions local probed encoders (software +
-// local GPU hardware) with live healthy remote compute_workers encode
-// capabilities, caching briefly and invalidating immediately on TopicWorkerState
-// so GPU workers that start AFTER goby are immediately visible to PlaybackPlanner.
+// ServerVideoCodecProvider returns the canonical local video encode codecs
+// probed from the local Rust media helper (software + local GPU hardware).
 type ServerVideoCodecProvider struct {
 	localCodecs []string
-	registry    *WorkerRegistry
-	now         func() time.Time
-	ttl         time.Duration
-
-	mu       sync.Mutex
-	cached   []string
-	cachedAt time.Time
-	unsub    func()
 }
 
-// NewServerVideoCodecProvider constructs a ServerVideoCodecProvider subscribed
-// to bus.TopicWorkerState for immediate cache invalidation when workers join or drain.
+// NewServerVideoCodecProvider constructs a local ServerVideoCodecProvider.
 func NewServerVideoCodecProvider(
 	localSWEncoders []string,
 	localHW ffmpeg.HardwareMatrix,
-	registry *WorkerRegistry,
-	eventBus bus.Bus,
-	now func() time.Time,
 ) *ServerVideoCodecProvider {
-	if now == nil {
-		now = func() time.Time { return time.Now().UTC() }
-	}
-	baseLocal := MergeHardwareEncodeCodecs(localSWEncoders, localHW)
-	p := &ServerVideoCodecProvider{
-		localCodecs: baseLocal,
-		registry:    registry,
-		now:         now,
-		ttl:         defaultServerVideoCodecsTTL,
-	}
-	if eventBus != nil {
-		p.unsub = eventBus.Subscribe(bus.TopicWorkerState, func(context.Context, bus.Event) {
-			p.Invalidate()
-		})
-	}
-	return p
-}
-
-// Invalidate clears the cached cluster codec union so the next Codecs() call
-// queries live worker capabilities immediately.
-func (p *ServerVideoCodecProvider) Invalidate() {
-	if p == nil {
-		return
-	}
-	p.mu.Lock()
-	p.cachedAt = time.Time{}
-	p.mu.Unlock()
-}
-
-// Close detaches the bus.TopicWorkerState subscription cleanly.
-func (p *ServerVideoCodecProvider) Close() {
-	if p == nil {
-		return
-	}
-	p.mu.Lock()
-	unsub := p.unsub
-	p.unsub = nil
-	p.mu.Unlock()
-	if unsub != nil {
-		unsub()
+	return &ServerVideoCodecProvider{
+		localCodecs: MergeVideoCodecs(MergeHardwareEncodeCodecs(localSWEncoders, localHW)),
 	}
 }
 
-// Codecs returns the live canonical union of local and healthy remote worker
-// video encode codecs.
+// Close is a no-op retained for lifecycle symmetry.
+func (p *ServerVideoCodecProvider) Close() {}
+
+// Codecs returns the local video encode codecs.
 func (p *ServerVideoCodecProvider) Codecs() []string {
-	if p == nil {
+	if p == nil || len(p.localCodecs) == 0 {
 		return nil
 	}
-	now := p.now()
-	p.mu.Lock()
-	if !p.cachedAt.IsZero() && now.Sub(p.cachedAt) < p.ttl {
-		out := append([]string(nil), p.cached...)
-		p.mu.Unlock()
-		return out
-	}
-	p.mu.Unlock()
-
-	var clusterCodecs []string
-	if p.registry != nil {
-		qCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		clusterCodecs = p.registry.ClusterVideoCodecs(qCtx)
-		cancel()
-	}
-	merged := MergeVideoCodecs(p.localCodecs, clusterCodecs)
-
-	p.mu.Lock()
-	p.cached = merged
-	p.cachedAt = p.now()
-	out := append([]string(nil), merged...)
-	p.mu.Unlock()
-	return out
+	return append([]string(nil), p.localCodecs...)
 }
 
 // MergeHardwareEncodeCodecs appends verified hardware encode codecs from hw
@@ -130,16 +53,10 @@ func MergeHardwareEncodeCodecs(swCodecs []string, hw ffmpeg.HardwareMatrix) []st
 	return merged
 }
 
-// ProbeServerVideoCodecs returns the canonical union of locally compiled Rust
-// media engine video encoders and active remote compute workers' verified
-// hardware encoders.
-func ProbeServerVideoCodecs(ctx context.Context, helperBin string, registry *WorkerRegistry) []string {
+// ProbeServerVideoCodecs returns locally compiled Rust media engine video encoders.
+func ProbeServerVideoCodecs(ctx context.Context, helperBin string) []string {
 	_, localCodecs := ProbeHardwareWithEncoders(ctx, helperBin, ffmpeg.BackendSoftware, "")
-	var clusterCodecs []string
-	if registry != nil {
-		clusterCodecs = registry.ClusterVideoCodecs(ctx)
-	}
-	return MergeVideoCodecs(localCodecs, clusterCodecs)
+	return MergeVideoCodecs(localCodecs)
 }
 
 // MergeVideoCodecs normalizes codec aliases and returns a deterministic union

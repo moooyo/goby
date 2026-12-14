@@ -2045,13 +2045,6 @@ func (sy *SearchSyncer) Start(parentCtx context.Context) {
 			}
 			sy.signalWake()
 		})
-		sy.unsubEpoch = sy.eventBus.Subscribe(bus.TopicEpochReset, func(_ context.Context, _ bus.Event) {
-			sy.markPendingNow()
-			sy.mu.Lock()
-			sy.verifyLibs = true
-			sy.mu.Unlock()
-			sy.signalImmediateWake()
-		})
 	}
 
 	// Goroutine 1: Independent cache/media invalidation consumer + safe outbox pruner.

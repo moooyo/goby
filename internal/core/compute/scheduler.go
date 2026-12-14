@@ -458,30 +458,14 @@ func (s *Scheduler) FetchSegment(ctx context.Context, rawReq SegmentRequest) ([]
 	return nil, errPeerPreempted
 }
 
-// One retry budget per requested segment, shared across peer, owner and
-// buffered retries. A stream already written to the caller cannot be spliced.
+// segmentFailover tracks per-request retry state.
 type segmentFailover struct {
-	first    error
-	attempts int
+	first error
 }
 
-func (f *segmentFailover) take(err error) bool {
-	if f.attempts >= 2 || !isRemoteUnreachableError(err) {
-		return false
-	}
-	if f.first == nil {
-		f.first = err
-	}
-	f.attempts++
-	return true
-}
+func (f *segmentFailover) take(error) bool { return false }
 
-func (f *segmentFailover) cause(err error) error {
-	if f.first != nil && errors.Is(err, ErrNoMatchingWorker) {
-		return f.first
-	}
-	return err
-}
+func (f *segmentFailover) cause(err error) error { return err }
 
 // StreamSegment streams the requested CMAF init (-1) or media (>=0) segment to
 // writeChunk as raw fMP4 bytes. Warm cache hits invoke writeChunk once with
@@ -781,14 +765,6 @@ func (s *Scheduler) streamSegment(
 					return false, wrote, waitErr
 				}
 				return false, wrote, io.ErrUnexpectedEOF
-			}
-			if isRemoteUnreachableError(waitErr) {
-				if !failover.take(waitErr) {
-					return false, 0, waitErr
-				}
-				if err := waitForExit(peer, nil); err != nil {
-					return false, 0, err
-				}
 			}
 			// Peer ended before emitting any chunk; retry cleanly.
 			continue

@@ -152,8 +152,6 @@ func mapComputeError(err error) error {
 		return fmt.Errorf("%w: %w", mediaplane.ErrRequestPreempted, err)
 	case errors.Is(err, corecompute.ErrStreamIdle):
 		return fmt.Errorf("%w: %w", mediaplane.ErrStreamIdle, err)
-	case errors.Is(err, corecompute.ErrNoMatchingWorker):
-		return fmt.Errorf("%w: %w", mediaplane.ErrWorkerUnavailable, err)
 	default:
 		return err
 	}

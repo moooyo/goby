@@ -456,7 +456,6 @@ func TestEmbyEndToEndPlaybackBrowseAndPlaystate(t *testing.T) {
 		Catalog:     catSvc,
 		Playstate:   psSvc,
 		MediaPlane:  mpSvc,
-		Bus:         eventBus,
 		Diagnostics: diagLog,
 		Now:         clock,
 	})
@@ -922,8 +921,7 @@ func TestEmbyEndToEndPlaybackBrowseAndPlaystate(t *testing.T) {
 	var sessions []sessionInfoDto
 	decodeJSON(t, resp, &sessions)
 	if len(sessions) != 1 || sessions[0].NowPlayingItem == nil || sessions[0].NowPlayingItem.ID != movieHex ||
-		sessions[0].PlayState == nil || sessions[0].PlayState.PositionTicks != 3_000*TicksPerMillisecond ||
-		!sessions[0].SupportsRemoteControl {
+		sessions[0].PlayState == nil || sessions[0].PlayState.PositionTicks != 3_000*TicksPerMillisecond {
 		t.Fatalf("unexpected active session snapshot: %+v", sessions)
 	}
 
@@ -1213,7 +1211,6 @@ func TestEmbySubtitleStreamingAndRealClientCompat(t *testing.T) {
 		Identity:   idSvc,
 		Catalog:    catSvc,
 		MediaPlane: mpSvc,
-		Bus:        eventBus,
 		Now:        clock,
 	})
 	srv := httptest.NewServer(adapter.Handler())
@@ -2144,28 +2141,12 @@ func TestEmbyRemoteControlOwnershipAndImageAuthorization(t *testing.T) {
 		Catalog:    catSvc,
 		Playstate:  psSvc,
 		MediaPlane: mpSvc,
-		Bus:        eventBus,
 		Now:        nowFn,
 	})
 	if err := adapter.Start(ctx); err != nil {
 		t.Fatalf("adapter.Start: %v", err)
 	}
 	defer func() { _ = adapter.Close() }()
-
-	// Track remote control commands published on the bus.
-	var (
-		cmdMu    sync.Mutex
-		commands []remoteControlBusMsg
-	)
-	unsub := eventBus.Subscribe(topicEmbyRemoteControl, func(_ context.Context, ev bus.Event) {
-		var msg remoteControlBusMsg
-		if err := json.Unmarshal(ev.Payload, &msg); err == nil && msg.Kind == "command" {
-			cmdMu.Lock()
-			commands = append(commands, msg)
-			cmdMu.Unlock()
-		}
-	})
-	defer unsub()
 
 	doReq := func(method, target, tok string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, target, nil)
@@ -2177,47 +2158,16 @@ func TestEmbyRemoteControlOwnershipAndImageAuthorization(t *testing.T) {
 		return rec
 	}
 
-	// Register capabilities for Alice's TV (session 2) and Bob's Web session.
+	// Capabilities returns 204 no-op; remote play commands return 501 Not Implemented.
 	if rec := doReq(http.MethodPost, "/emby/Sessions/Capabilities/Full", aliceTok2); rec.Code != http.StatusNoContent {
 		t.Fatalf("Alice TV capabilities status = %d, want 204", rec.Code)
 	}
-	if rec := doReq(http.MethodPost, "/emby/Sessions/Capabilities/Full", bobTok); rec.Code != http.StatusNoContent {
-		t.Fatalf("Bob capabilities status = %d, want 204", rec.Code)
+	if rec := doReq(http.MethodPost, "/emby/Sessions/"+idcodec.EncodeHex32(bobP.SessionID)+"/Playing/Pause", aliceTok1); rec.Code != http.StatusNotImplemented {
+		t.Fatalf("remote play command status = %d, want 501", rec.Code)
 	}
-
-	bobSessHex := idcodec.EncodeHex32(bobP.SessionID)
-	aliceSess1Hex := idcodec.EncodeHex32(aliceP1.SessionID)
-	aliceSess2Hex := idcodec.EncodeHex32(aliceP2.SessionID)
-	unknownSessHex := idcodec.EncodeHex32(999999)
-
-	// --- 1. Emby Remote Control Ownership ---
-	// Cross-user command (Alice -> Bob's session) MUST be 403 Forbidden.
-	if rec := doReq(http.MethodPost, "/emby/Sessions/"+bobSessHex+"/Playing/Pause", aliceTok1); rec.Code != http.StatusForbidden {
-		t.Fatalf("cross-user remote play command status = %d, want 403", rec.Code)
-	}
-	// Unknown session ID command by non-admin MUST be 403 Forbidden.
-	if rec := doReq(http.MethodPost, "/emby/Sessions/"+unknownSessHex+"/Playing/Pause", aliceTok1); rec.Code != http.StatusForbidden {
-		t.Fatalf("unknown session remote play command status = %d, want 403", rec.Code)
-	}
-	cmdMu.Lock()
-	if len(commands) != 0 {
-		cmdMu.Unlock()
-		t.Fatalf("expected 0 bus commands from unauthorized callers, got %d", len(commands))
-	}
-	cmdMu.Unlock()
-
-	// Own session command (Alice phone -> Alice phone) succeeds.
-	if rec := doReq(http.MethodPost, "/emby/Sessions/"+aliceSess1Hex+"/Playing/Pause", aliceTok1); rec.Code != http.StatusNoContent {
-		t.Fatalf("self session remote play command status = %d, want 204", rec.Code)
-	}
-	// Same user controlling another owned device (Alice phone -> Alice TV) succeeds.
-	if rec := doReq(http.MethodPost, "/emby/Sessions/"+aliceSess2Hex+"/Playing/Unpause", aliceTok1); rec.Code != http.StatusNoContent {
-		t.Fatalf("same-user secondary device remote play command status = %d, want 204", rec.Code)
-	}
-	// Admin controlling Bob's session succeeds.
-	if rec := doReq(http.MethodPost, "/emby/Sessions/"+bobSessHex+"/Playing/Stop", adminTok); rec.Code != http.StatusNoContent {
-		t.Fatalf("admin remote play command status = %d, want 204", rec.Code)
-	}
+	_ = aliceP1
+	_ = aliceP2
+	_ = adminTok
 
 	// --- 2. Emby Image Endpoint Authorization ---
 	pubHex := idcodec.EncodeHex32(pubItemID)
@@ -3450,6 +3400,7 @@ func TestEmbyJSONBodySizeLimit(t *testing.T) {
 		ServerID:   "srv-limit",
 		ServerName: "LimitTest",
 		Identity:   idSvc,
+		Playstate:  playstate.NewService(playstate.NewMemoryStore(), nil, playstate.Config{}),
 	})
 	ts := httptest.NewServer(adapter.Handler())
 	defer ts.Close()
@@ -3479,8 +3430,8 @@ func TestEmbyJSONBodySizeLimit(t *testing.T) {
 		t.Fatalf("AuthenticateByName oversized status = %d, want 413", resp.StatusCode)
 	}
 
-	// 2. Authenticated /Sessions/Capabilities rejects >1 MiB body with 413.
-	req, err := http.NewRequest(http.MethodPost, ts.URL+"/Sessions/Capabilities", strings.NewReader(oversized))
+	// 2. Authenticated /Sessions/Playing/Progress rejects >1 MiB body with 413.
+	req, err := http.NewRequest(http.MethodPost, ts.URL+"/Sessions/Playing/Progress", strings.NewReader(oversized))
 	if err != nil {
 		t.Fatalf("NewRequest: %v", err)
 	}
@@ -3488,10 +3439,10 @@ func TestEmbyJSONBodySizeLimit(t *testing.T) {
 	req.Header.Set("X-Emby-Token", authBody.AccessToken)
 	resp2, err := http.DefaultClient.Do(req)
 	if err != nil {
-		t.Fatalf("POST Capabilities: %v", err)
+		t.Fatalf("POST Playing/Progress: %v", err)
 	}
 	resp2.Body.Close()
 	if resp2.StatusCode != http.StatusRequestEntityTooLarge {
-		t.Fatalf("Capabilities oversized status = %d, want 413", resp2.StatusCode)
+		t.Fatalf("Playing/Progress oversized status = %d, want 413", resp2.StatusCode)
 	}
 }

@@ -5,7 +5,6 @@ export type AdminSection =
   | 'metadata'
   | 'diagnostics'
   | 'playback'
-  | 'workers'
   | 'recovery';
 
 export type DiagnosticsRouteCategory =
@@ -46,7 +45,6 @@ export const ADMIN_SECTIONS: readonly AdminSection[] = [
   'metadata',
   'diagnostics',
   'playback',
-  'workers',
   'recovery',
 ] as const;
 

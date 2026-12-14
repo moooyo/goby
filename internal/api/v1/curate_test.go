@@ -6,12 +6,9 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/coder/websocket"
 
 	apiv1 "github.com/moooyo/goby/internal/api/v1"
 	"github.com/moooyo/goby/internal/core/catalog"
@@ -197,11 +194,10 @@ func TestAdminOnlyMarkersAndExternalSubtitleUpload(t *testing.T) {
 	}
 }
 
-func TestAdminOnlyWebSocketTelemetrySignals(t *testing.T) {
+func TestAdminOnlySSETelemetrySignals(t *testing.T) {
 	env := setupTestEnv(t)
 	srv := httptest.NewServer(env.mux)
-	defer srv.Close()
-	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/v1/events"
+	t.Cleanup(srv.Close)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -223,34 +219,21 @@ func TestAdminOnlyWebSocketTelemetrySignals(t *testing.T) {
 		t.Fatalf("auth alice: %v", err)
 	}
 
-	adminConn, _, err := websocket.Dial(ctx, wsURL+"?access_token="+adminTok, nil)
-	if err != nil {
-		t.Fatalf("dial admin ws: %v", err)
-	}
-	defer func() { _ = adminConn.Close(websocket.StatusNormalClosure, "") }()
-	adminR := startEventReader(t, adminConn)
-
-	userConn, _, err := websocket.Dial(ctx, wsURL+"?access_token="+aliceTok, nil)
-	if err != nil {
-		t.Fatalf("dial user ws: %v", err)
-	}
-	defer func() { _ = userConn.Close(websocket.StatusNormalClosure, "") }()
-	userR := startEventReader(t, userConn)
+	adminR := dialSSE(t, srv.URL+"/api/v1/events?access_token="+adminTok, "")
+	userR := dialSSE(t, srv.URL+"/api/v1/events?access_token="+aliceTok, "")
 
 	_ = adminR.next(t, 2*time.Second)
 	_ = userR.next(t, 2*time.Second)
 
-	// Publish cluster telemetry topics: admin receives all 3, standard user receives NONE!
+	// Publish telemetry topics: admin receives both, standard user receives NONE.
 	_ = env.bus.Publish(ctx, bus.TopicLiveSession, map[string]any{"session_id": 1})
-	_ = env.bus.Publish(ctx, bus.TopicWorkerState, map[string]any{"worker_id": "w1"})
 	_ = env.bus.Publish(ctx, bus.TopicJobsWakeup, map[string]any{"jobs_enqueued": 1})
 
 	got := []apiv1.RealtimeEventType{
 		adminR.next(t, 2*time.Second).Type,
 		adminR.next(t, 2*time.Second).Type,
-		adminR.next(t, 2*time.Second).Type,
 	}
-	if got[0] != apiv1.EventTypeLiveSessionsChanged || got[1] != apiv1.EventTypeWorkersChanged || got[2] != apiv1.EventTypeJobsChanged {
+	if got[0] != apiv1.EventTypeLiveSessionsChanged || got[1] != apiv1.EventTypeJobsChanged {
 		t.Fatalf("admin telemetry events = %v", got)
 	}
 	userR.expectNone(t, 150*time.Millisecond)

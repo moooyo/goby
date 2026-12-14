@@ -4,40 +4,32 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
-
-	"github.com/coder/websocket"
 
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/platform/bus"
-	"github.com/moooyo/goby/internal/platform/wshub"
 )
 
 const (
-	defaultEventsPingInterval = wshub.DefaultPingInterval
-	defaultEventsReadTimeout  = wshub.DefaultReadTimeout
-	defaultEventsWriteTimeout = wshub.DefaultWriteTimeout
-	eventsMaxInboundBytes     = 64 * 1024
-	eventsOutboundQueueCap    = wshub.DefaultQueueCap
+	defaultEventsPingInterval = 30 * time.Second
+	eventsOutboundQueueCap    = 64
 )
 
-// RealtimeEventType enumerates native /api/v1/events WebSocket event discriminators.
+// RealtimeEventType enumerates native /api/v1/events SSE event discriminators.
 type RealtimeEventType string
 
 const (
 	EventTypeConnected           RealtimeEventType = "connected"
-	EventTypePong                RealtimeEventType = "pong"
 	EventTypeCatalogChanged      RealtimeEventType = "catalog_changed"
 	EventTypePlaystateChanged    RealtimeEventType = "playstate_changed"
 	EventTypeSessionRevoked      RealtimeEventType = "session_revoked"
 	EventTypeLiveSessionsChanged RealtimeEventType = "live_sessions_changed"
-	EventTypeWorkersChanged      RealtimeEventType = "workers_changed"
 	EventTypeJobsChanged         RealtimeEventType = "jobs_changed"
 )
 
@@ -61,10 +53,6 @@ type RealtimeEvent struct {
 	Reason         string            `json:"reason,omitempty"`
 }
 
-type eventsInboundMsg struct {
-	Type string `json:"type"`
-}
-
 type catalogDeltaBusPayload struct {
 	LibraryID     int64           `json:"library_id"`
 	ItemID        int64           `json:"item_id"`
@@ -76,75 +64,68 @@ type catalogDeltaBusPayload struct {
 	Reason        string          `json:"reason"`
 }
 
-type eventWSConn struct {
-	conn      *wshub.Conn
+type sseClient struct {
 	sessionID int64
 	userID    int64
 	isAdmin   bool
 	access    catalog.UserAccess
+	ch        chan []byte
+	done      chan struct{}
+	closeOnce sync.Once
+}
+
+func (c *sseClient) trySend(raw []byte) {
+	select {
+	case <-c.done:
+	case c.ch <- raw:
+	default:
+	}
+}
+
+func (c *sseClient) close() {
+	c.closeOnce.Do(func() { close(c.done) })
 }
 
 type eventHub struct {
-	eventBus       bus.Bus
-	now            func() time.Time
-	pingInterval   time.Duration
-	readTimeout    time.Duration
-	trustedProxies atomic.Pointer[wshub.TrustedProxySet]
-	hub            *wshub.Hub[*eventWSConn]
+	eventBus     bus.Bus
+	now          func() time.Time
+	pingInterval time.Duration
+
+	mu      sync.RWMutex
+	closed  bool
+	clients map[*sseClient]struct{}
 
 	unsubMu          sync.Mutex
 	unsubPlaystate   func()
 	unsubRevocation  func()
 	unsubLiveSession func()
-	unsubWorkerState func()
 	unsubJobsWakeup  func()
 }
 
-func newEventHub(eventBus bus.Bus, nowFn func() time.Time, pingInterval, readTimeout time.Duration) *eventHub {
+func newEventHub(eventBus bus.Bus, nowFn func() time.Time, pingInterval, _ time.Duration) *eventHub {
 	if nowFn == nil {
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
 	if pingInterval <= 0 {
 		pingInterval = defaultEventsPingInterval
 	}
-	if readTimeout <= 0 {
-		readTimeout = defaultEventsReadTimeout
-	}
 	hub := &eventHub{
 		eventBus:     eventBus,
 		now:          nowFn,
 		pingInterval: pingInterval,
-		readTimeout:  readTimeout,
-		hub:          wshub.NewHub[*eventWSConn](),
+		clients:      make(map[*sseClient]struct{}),
 	}
-	hub.trustedProxies.Store(wshub.NewTrustedProxySet(nil))
 	if eventBus != nil {
 		hub.subscribeBus()
 	}
 	return hub
 }
 
-func (hub *eventHub) setTrustedProxies(entries []string) {
-	hub.trustedProxies.Store(wshub.NewTrustedProxySet(entries))
-}
+// SetTrustedProxies is a no-op retained for Handler wiring compatibility.
+func (h *Handler) SetTrustedProxies(_ []string) {}
 
-func (hub *eventHub) validateOrigin(r *http.Request) error {
-	return hub.trustedProxies.Load().ValidateOrigin(r)
-}
-
-// SetTrustedProxies configures the trusted reverse-proxy IPs/CIDRs authorized
-// to supply X-Forwarded-Proto when validating WebSocket upgrade origins.
-func (h *Handler) SetTrustedProxies(entries []string) {
-	if h == nil || h.events == nil {
-		return
-	}
-	h.events.setTrustedProxies(entries)
-}
-
-// NotifyCatalogProjected pushes post-projection catalog.changed events to
-// authorized local WebSocket clients strictly after the outbox projector has
-// committed Tantivy and invalidated local caches. Initial cold-start / full-reset
-// batches are suppressed so startup never floods connected clients.
+// NotifyCatalogProjected pushes post-projection catalog_changed events to
+// authorized connected SSE clients.
 func (h *Handler) NotifyCatalogProjected(batch catalog.CatalogProjectionBatch) {
 	if h == nil || h.events == nil || batch.InitialCatchUp || batch.FullReset {
 		return
@@ -174,6 +155,47 @@ func (h *Handler) NotifyCatalogProjected(batch catalog.CatalogProjectionBatch) {
 			Reason:    batch.Reason,
 		})
 	}
+}
+
+func (hub *eventHub) register(c *sseClient) bool {
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	if hub.closed {
+		return false
+	}
+	hub.clients[c] = struct{}{}
+	return true
+}
+
+func (hub *eventHub) unregister(c *sseClient) {
+	hub.mu.Lock()
+	delete(hub.clients, c)
+	hub.mu.Unlock()
+}
+
+func (hub *eventHub) match(pred func(*sseClient) bool) []*sseClient {
+	hub.mu.RLock()
+	defer hub.mu.RUnlock()
+	var out []*sseClient
+	for c := range hub.clients {
+		if pred(c) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func (hub *eventHub) removeMatching(pred func(*sseClient) bool) []*sseClient {
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	var out []*sseClient
+	for c := range hub.clients {
+		if pred(c) {
+			delete(hub.clients, c)
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 func (hub *eventHub) subscribeBus() {
@@ -214,9 +236,6 @@ func (hub *eventHub) subscribeBus() {
 	hub.unsubLiveSession = hub.eventBus.Subscribe(bus.TopicLiveSession, func(_ context.Context, _ bus.Event) {
 		hub.pushAdminSignal(EventTypeLiveSessionsChanged)
 	})
-	hub.unsubWorkerState = hub.eventBus.Subscribe(bus.TopicWorkerState, func(_ context.Context, _ bus.Event) {
-		hub.pushAdminSignal(EventTypeWorkersChanged)
-	})
 	hub.unsubJobsWakeup = hub.eventBus.Subscribe(bus.TopicJobsWakeup, func(_ context.Context, _ bus.Event) {
 		hub.pushAdminSignal(EventTypeJobsChanged)
 	})
@@ -227,36 +246,28 @@ func (hub *eventHub) Close() error {
 		return nil
 	}
 	hub.unsubMu.Lock()
-	unsubPS := hub.unsubPlaystate
-	unsubRev := hub.unsubRevocation
-	unsubLive := hub.unsubLiveSession
-	unsubWorker := hub.unsubWorkerState
-	unsubJobs := hub.unsubJobsWakeup
+	unsubs := []func(){hub.unsubPlaystate, hub.unsubRevocation, hub.unsubLiveSession, hub.unsubJobsWakeup}
 	hub.unsubPlaystate = nil
 	hub.unsubRevocation = nil
 	hub.unsubLiveSession = nil
-	hub.unsubWorkerState = nil
 	hub.unsubJobsWakeup = nil
 	hub.unsubMu.Unlock()
-
-	if unsubPS != nil {
-		unsubPS()
-	}
-	if unsubRev != nil {
-		unsubRev()
-	}
-	if unsubLive != nil {
-		unsubLive()
-	}
-	if unsubWorker != nil {
-		unsubWorker()
-	}
-	if unsubJobs != nil {
-		unsubJobs()
+	for _, fn := range unsubs {
+		if fn != nil {
+			fn()
+		}
 	}
 
-	for _, wc := range hub.hub.CloseAll() {
-		wc.conn.Close(websocket.StatusGoingAway, "server shutting down")
+	hub.mu.Lock()
+	hub.closed = true
+	clients := make([]*sseClient, 0, len(hub.clients))
+	for c := range hub.clients {
+		clients = append(clients, c)
+		delete(hub.clients, c)
+	}
+	hub.mu.Unlock()
+	for _, c := range clients {
+		c.close()
 	}
 	return nil
 }
@@ -265,7 +276,6 @@ func (hub *eventHub) pushCatalogChanged(delta catalogDeltaBusPayload) {
 	if delta.AssetOnly {
 		return
 	}
-
 	libraryDeleted := false
 	if len(delta.Deleted) > 0 {
 		var b bool
@@ -290,19 +300,18 @@ func (hub *eventHub) pushCatalogChanged(delta catalogDeltaBusPayload) {
 	for _, id := range delta.ItemIDs {
 		addItem(id)
 	}
-
 	if delta.LibraryID <= 0 && len(itemIDs) == 0 && !libraryDeleted {
 		return
 	}
 
-	targets := hub.hub.Match(func(wc *eventWSConn) bool {
-		return delta.LibraryID <= 0 || wc.access.AllowsLibrary(delta.LibraryID)
+	targets := hub.match(func(c *sseClient) bool {
+		return delta.LibraryID <= 0 || c.access.AllowsLibrary(delta.LibraryID)
 	})
 	if len(targets) == 0 {
 		return
 	}
 
-	ev := RealtimeEvent{
+	raw, err := json.Marshal(RealtimeEvent{
 		Type:           EventTypeCatalogChanged,
 		TimestampMS:    hub.now().UnixMilli(),
 		LibraryID:      delta.LibraryID,
@@ -312,13 +321,12 @@ func (hub *eventHub) pushCatalogChanged(delta catalogDeltaBusPayload) {
 		Upserted:       delta.Upserted,
 		MarkedMissing:  delta.MarkedMissing,
 		Reason:         strings.TrimSpace(delta.Reason),
-	}
-	raw, err := json.Marshal(ev)
+	})
 	if err != nil {
 		return
 	}
-	for _, wc := range targets {
-		wc.conn.TrySend(raw)
+	for _, c := range targets {
+		c.trySend(raw)
 	}
 }
 
@@ -326,10 +334,7 @@ func (hub *eventHub) pushPlaystateChanged(st playstate.ItemState) {
 	if st.UserID <= 0 || st.ItemID <= 0 {
 		return
 	}
-
-	targets := hub.hub.Match(func(wc *eventWSConn) bool {
-		return wc.userID == st.UserID
-	})
+	targets := hub.match(func(c *sseClient) bool { return c.userID == st.UserID })
 	if len(targets) == 0 {
 		return
 	}
@@ -343,8 +348,7 @@ func (hub *eventHub) pushPlaystateChanged(st playstate.ItemState) {
 		v := st.LastPlayedUnix
 		lastPlayed = &v
 	}
-
-	ev := RealtimeEvent{
+	raw, err := json.Marshal(RealtimeEvent{
 		Type:           EventTypePlaystateChanged,
 		TimestampMS:    hub.now().UnixMilli(),
 		ItemID:         st.ItemID,
@@ -353,13 +357,12 @@ func (hub *eventHub) pushPlaystateChanged(st playstate.ItemState) {
 		Favorite:       &favorite,
 		PlayCount:      &playCount,
 		LastPlayedUnix: lastPlayed,
-	}
-	raw, err := json.Marshal(ev)
+	})
 	if err != nil {
 		return
 	}
-	for _, wc := range targets {
-		wc.conn.TrySend(raw)
+	for _, c := range targets {
+		c.trySend(raw)
 	}
 }
 
@@ -367,7 +370,7 @@ func (hub *eventHub) revokeSession(sessionID int64, reason string) {
 	if hub == nil || sessionID <= 0 {
 		return
 	}
-	targets := hub.hub.RemoveSession(sessionID)
+	targets := hub.removeMatching(func(c *sseClient) bool { return c.sessionID == sessionID })
 	if len(targets) == 0 {
 		return
 	}
@@ -377,8 +380,9 @@ func (hub *eventHub) revokeSession(sessionID int64, reason string) {
 		SessionID:   sessionID,
 		Reason:      reason,
 	})
-	for _, wc := range targets {
-		wc.conn.TrySendAndClose(raw, websocket.StatusPolicyViolation, reason)
+	for _, c := range targets {
+		c.trySend(raw)
+		c.close()
 	}
 }
 
@@ -386,9 +390,7 @@ func (hub *eventHub) revokeUser(userID int64, reason string) {
 	if hub == nil || userID <= 0 {
 		return
 	}
-	targets := hub.hub.RemoveMatching(func(wc *eventWSConn) bool {
-		return wc.userID == userID
-	})
+	targets := hub.removeMatching(func(c *sseClient) bool { return c.userID == userID })
 	if len(targets) == 0 {
 		return
 	}
@@ -397,17 +399,14 @@ func (hub *eventHub) revokeUser(userID int64, reason string) {
 		TimestampMS: hub.now().UnixMilli(),
 		Reason:      reason,
 	})
-	for _, wc := range targets {
-		wc.conn.TrySendAndClose(raw, websocket.StatusPolicyViolation, reason)
+	for _, c := range targets {
+		c.trySend(raw)
+		c.close()
 	}
 }
 
-// pushAdminSignal fans out lightweight cluster telemetry wakeups strictly to
-// authenticated administrator connections (never to standard playback users).
 func (hub *eventHub) pushAdminSignal(eventType RealtimeEventType) {
-	targets := hub.hub.Match(func(wc *eventWSConn) bool {
-		return wc.isAdmin
-	})
+	targets := hub.match(func(c *sseClient) bool { return c.isAdmin })
 	if len(targets) == 0 {
 		return
 	}
@@ -418,20 +417,26 @@ func (hub *eventHub) pushAdminSignal(eventType RealtimeEventType) {
 	if err != nil {
 		return
 	}
-	for _, wc := range targets {
-		wc.conn.TrySend(raw)
+	for _, c := range targets {
+		c.trySend(raw)
 	}
 }
 
-// handleEvents upgrades GET /api/v1/events to an RFC 6455 WebSocket stream
-// delivering RBAC-filtered catalog, playstate, and session revocation events.
+func extractEventsToken(r *http.Request) (string, bool) {
+	if tok, ok := extractBearerToken(r.Header.Get("Authorization")); ok {
+		return tok, true
+	}
+	if q := strings.TrimSpace(r.URL.Query().Get("access_token")); q != "" {
+		return q, true
+	}
+	return "", false
+}
+
+// handleEvents serves GET /api/v1/events as a standard HTTP Server-Sent Events
+// (text/event-stream) feed delivering RBAC-filtered refresh hints.
 func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
 	if h.identity == nil {
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "identity service unavailable")
-		return
-	}
-	if err := h.events.validateOrigin(r); err != nil {
-		writeError(w, http.StatusForbidden, "forbidden_origin", "cross-origin WebSocket connection rejected")
 		return
 	}
 	tok, ok := extractEventsToken(r)
@@ -441,107 +446,79 @@ func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	principal, err := h.identity.ResolveToken(r.Context(), tok)
 	if err != nil {
-		switch {
-		case errors.Is(err, identity.ErrDisabled):
+		if errors.Is(err, identity.ErrDisabled) {
 			writeError(w, http.StatusForbidden, "user_disabled", "user account is disabled")
-		case errors.Is(err, identity.ErrUnauthorized):
-			writeError(w, http.StatusUnauthorized, "unauthorized", "invalid or expired session token")
-		default:
-			writeError(w, http.StatusInternalServerError, "internal_error", "authentication failed")
+			return
 		}
+		writeError(w, http.StatusUnauthorized, "unauthorized", "invalid or expired session token")
 		return
 	}
 
-	rawConn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-		InsecureSkipVerify: true, // Origin already validated by wshub.TrustedProxySet.ValidateOrigin.
-	})
-	if err != nil {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeError(w, http.StatusInternalServerError, "streaming_unsupported", "response writer does not support streaming")
 		return
 	}
-	rawConn.SetReadLimit(eventsMaxInboundBytes)
 
-	wc := &eventWSConn{
-		conn:      wshub.NewConn(rawConn, eventsOutboundQueueCap, defaultEventsWriteTimeout),
+	client := &sseClient{
 		sessionID: principal.SessionID,
 		userID:    principal.User.ID,
 		isAdmin:   principal.User.IsAdmin(),
 		access:    userAccessFromPrincipal(principal),
+		ch:        make(chan []byte, eventsOutboundQueueCap),
+		done:      make(chan struct{}),
 	}
-
-	if !h.events.hub.Register(wc.sessionID, wc) {
-		wc.conn.Close(websocket.StatusGoingAway, "server shutting down")
+	if !h.events.register(client) {
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "server shutting down")
 		return
 	}
-	defer func() {
-		h.events.hub.Unregister(wc.sessionID, wc)
-		wc.conn.Close(websocket.StatusNormalClosure, "")
-	}()
+	defer h.events.unregister(client)
 
-	// Enqueue initial connected handshake event.
-	if hello, err := json.Marshal(RealtimeEvent{
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache, no-store")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+
+	connectedRaw, _ := json.Marshal(RealtimeEvent{
 		Type:        EventTypeConnected,
 		TimestampMS: h.now().UnixMilli(),
 		SessionID:   principal.SessionID,
-	}); err == nil {
-		wc.conn.TrySend(hello)
+	})
+	if _, err := fmt.Fprintf(w, "data: %s\n\n", connectedRaw); err != nil {
+		return
 	}
+	flusher.Flush()
 
-	h.serveEventsLoop(r.Context(), wc)
-}
+	pingTicker := time.NewTicker(h.events.pingInterval)
+	defer pingTicker.Stop()
 
-func (h *Handler) serveEventsLoop(parentCtx context.Context, wc *eventWSConn) {
-	connCtx, cancel := context.WithCancel(parentCtx)
-
-	writerDone := make(chan struct{})
-	go func() {
-		defer close(writerDone)
-		wc.conn.RunWriteLoop(connCtx)
-	}()
-
-	pingDone := make(chan struct{})
-	go func() {
-		defer close(pingDone)
-		wc.conn.RunPingLoop(connCtx, h.events.pingInterval, h.events.readTimeout)
-	}()
-
-	defer func() {
-		cancel()
-		wc.conn.Close(websocket.StatusNormalClosure, "")
-		<-pingDone
-		<-writerDone
-	}()
-
+	ctx := r.Context()
 	for {
-		msgType, payload, err := wc.conn.Read(connCtx)
-		if err != nil {
+		select {
+		case <-ctx.Done():
 			return
-		}
-		if msgType != websocket.MessageText || len(payload) == 0 {
-			continue
-		}
-		var msg eventsInboundMsg
-		if err := json.Unmarshal(payload, &msg); err != nil {
-			continue
-		}
-		if strings.EqualFold(strings.TrimSpace(msg.Type), "ping") {
-			if pong, err := json.Marshal(RealtimeEvent{
-				Type:        EventTypePong,
-				TimestampMS: h.now().UnixMilli(),
-			}); err == nil {
-				wc.conn.TrySend(pong)
+		case raw := <-client.ch:
+			if _, err := fmt.Fprintf(w, "data: %s\n\n", raw); err != nil {
+				return
 			}
+			flusher.Flush()
+		case <-client.done:
+			// Drain any final session_revoked message queued immediately before close.
+			for {
+				select {
+				case raw := <-client.ch:
+					_, _ = fmt.Fprintf(w, "data: %s\n\n", raw)
+					flusher.Flush()
+				default:
+					return
+				}
+			}
+		case <-pingTicker.C:
+			if _, err := fmt.Fprint(w, ": ping\n\n"); err != nil {
+				return
+			}
+			flusher.Flush()
 		}
 	}
-}
-
-// extractEventsToken reads the bearer token from the Authorization header first,
-// falling back to the ?access_token= query parameter for browser WebSocket upgrades.
-func extractEventsToken(r *http.Request) (string, bool) {
-	if tok, ok := extractBearerToken(r.Header.Get("Authorization")); ok {
-		return tok, true
-	}
-	if tok := strings.TrimSpace(r.URL.Query().Get("access_token")); tok != "" {
-		return tok, true
-	}
-	return "", false
 }

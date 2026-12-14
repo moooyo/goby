@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { buildAdminCommands, filterAdminCommands } from './commandPalette.ts';
 
-test('buildAdminCommands exposes all 8 sections, diagnostics shortcuts, and theme toggle', () => {
+test('buildAdminCommands exposes all 7 sections, diagnostics shortcuts, and theme toggle', () => {
   const darkCmds = buildAdminCommands('dark');
   const sections = darkCmds
     .filter((c) => c.action.kind === 'section')
@@ -14,7 +14,6 @@ test('buildAdminCommands exposes all 8 sections, diagnostics shortcuts, and them
     'metadata',
     'diagnostics',
     'playback',
-    'workers',
     'recovery',
   ]);
   const themeCmd = darkCmds.find((c) => c.action.kind === 'toggle_theme');
@@ -30,10 +29,6 @@ test('buildAdminCommands exposes all 8 sections, diagnostics shortcuts, and them
 test('filterAdminCommands matches multi-token queries across label, hint, and keywords', () => {
   const cmds = buildAdminCommands('dark');
   assert.equal(filterAdminCommands(cmds, '').length, cmds.length);
-
-  const gpuHits = filterAdminCommands(cmds, 'gpu drain');
-  assert.equal(gpuHits.length, 1);
-  assert.equal(gpuHits[0]?.id, 'nav:workers');
 
   const probeHits = filterAdminCommands(cmds, 'failed probe');
   assert.equal(probeHits.length, 1);

@@ -547,25 +547,6 @@ func TestRestoreChecksAllBackedUpTablesForExistingData(t *testing.T) {
 			t.Fatalf("checkRestoreTargetEmpty(entities, force=true) = %v, want nil", err)
 		}
 	})
-
-	t.Run("zero_users_zero_libraries_nonempty_security_key_rings", func(t *testing.T) {
-		fq := &fakeRestoreQuerier{
-			existingOptional: map[string]bool{"goby_security_key_rings": true},
-			nonEmptyTables:   map[string]bool{"goby_security_key_rings": true},
-		}
-		target := pgRestoreTargetState{q: fq}
-		hasData, err := target.HasExistingData(ctx)
-		if err != nil || !hasData {
-			t.Fatalf("HasExistingData(goby_security_key_rings) = (%v, %v), want (true, nil)", hasData, err)
-		}
-		err = checkRestoreTargetEmpty(ctx, target, false)
-		if !errors.Is(err, ErrDatabaseNotEmpty) || !strings.Contains(err.Error(), "goby_security_key_rings") {
-			t.Fatalf("checkRestoreTargetEmpty(goby_security_key_rings, force=false) = %v, want ErrDatabaseNotEmpty naming goby_security_key_rings", err)
-		}
-		if err := checkRestoreTargetEmpty(ctx, target, true); err != nil {
-			t.Fatalf("checkRestoreTargetEmpty(goby_security_key_rings, force=true) = %v, want nil", err)
-		}
-	})
 }
 
 func TestRestoreSearchIndexCursorReset(t *testing.T) {

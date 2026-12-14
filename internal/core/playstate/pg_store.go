@@ -25,14 +25,11 @@ const (
 	pgDeadlockMaxRetries          = 2
 )
 
-// TxEventPublisher is an optional interface implemented by *bus.PGBus for
-// publishing durable cluster events atomically inside an existing PostgreSQL
-// transaction.
+// TxEventPublisher is an optional interface for publishing events inside an
+// existing PostgreSQL transaction.
 type TxEventPublisher interface {
 	PublishTx(ctx context.Context, tx pgx.Tx, topic bus.Topic, payload any) (int64, error)
 }
-
-var _ TxEventPublisher = (*bus.PGBus)(nil)
 
 const (
 	pgUpsertBatchSQL = `

@@ -10,7 +10,6 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/moooyo/goby/internal/compat"
@@ -22,8 +21,6 @@ import (
 	"github.com/moooyo/goby/internal/kernel/idcodec"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
-	"github.com/moooyo/goby/internal/platform/bus"
-	"github.com/moooyo/goby/internal/platform/wshub"
 )
 
 const (
@@ -36,16 +33,6 @@ const (
 	// TicksPerMillisecond converts canonical millisecond timestamps/durations to
 	// Emby's 100-nanosecond tick unit (1 ms = 10,000 ticks) exclusively at the edge.
 	TicksPerMillisecond int64 = 10_000
-
-	// topicEmbyRemoteControl keeps Emby-specific remote-control capabilities and
-	// playback commands strictly inside internal/compat/emby over the event bus.
-	topicEmbyRemoteControl bus.Topic = "goby_emby_remote_control"
-
-	// remoteCapsMaxEntries bounds per-node Emby remote-control capability cache size.
-	remoteCapsMaxEntries = 16384
-	// remoteCapsTTL expires stale remote-control capability registrations after 24 hours.
-	remoteCapsTTL           = 24 * time.Hour
-	remoteCapsPruneInterval = time.Minute
 
 	// maxEmbyJSONBodyBytes caps JSON request bodies accepted by Emby compatibility
 	// endpoints (including unauthenticated /Users/AuthenticateByName) to prevent OOM DoS.
@@ -95,7 +82,6 @@ type Config struct {
 	Collections      *collections.Service
 	Playstate        *playstate.Service
 	MediaPlane       *mediaplane.Service
-	Bus              bus.Bus
 	Diagnostics      *playback.DecisionLog
 	ReleaseSession   func(sessionID int64)
 	Now              func() time.Time
@@ -120,56 +106,15 @@ type Adapter struct {
 	collections    *collections.Service
 	playstate      *playstate.Service
 	mediaPlane     *mediaplane.Service
-	eventBus       bus.Bus
 	diagnostics    *playback.DecisionLog
 	releaseSession func(sessionID int64)
 	playbackFacade *playback.SessionFacade
 	now            func() time.Time
 
 	handler http.Handler
-
-	// Emby-local remote-control capability and command tracking (never enters Core).
-	remoteMu            sync.RWMutex
-	remoteCaps          map[int64]sessionCapabilities
-	remoteCapsMax       int
-	remoteCapsTTL       time.Duration
-	remoteCapsLastPrune time.Time
-
-	// Active RFC 6455 WebSocket connections keyed by auth session ID.
-	wsHub          *wshub.Hub[*wsConn]
-	trustedProxies *wshub.TrustedProxySet
-	wsPingInterval time.Duration
-	wsReadTimeout  time.Duration
-
-	busMu           sync.Mutex
-	unsubRC         func()
-	unsubRevocation func()
-	unsubPlaystate  func()
 }
 
 var _ compat.Adapter = (*Adapter)(nil)
-
-type sessionCapabilities struct {
-	SessionID            int64    `json:"session_id"`
-	UserID               int64    `json:"user_id"`
-	Client               string   `json:"client,omitempty"`
-	DeviceID             string   `json:"device_id,omitempty"`
-	DeviceName           string   `json:"device_name,omitempty"`
-	SupportsMediaControl bool     `json:"supports_media_control"`
-	PlayableMediaTypes   []string `json:"playable_media_types,omitempty"`
-	SupportedCommands    []string `json:"supported_commands,omitempty"`
-	UpdatedAtUnix        int64    `json:"updated_at_unix"`
-	updatedAt            time.Time
-}
-
-type remoteControlBusMsg struct {
-	Kind              string               `json:"kind"` // "capabilities" | "command" | "logout"
-	Capabilities      *sessionCapabilities `json:"capabilities,omitempty"`
-	SessionID         int64                `json:"session_id,omitempty"`
-	Command           string               `json:"command,omitempty"`
-	SeekPositionTicks *int64               `json:"seek_position_ticks,omitempty"`
-	ControllingUserID int64                `json:"controlling_user_id,omitempty"`
-}
 
 // NewAdapter constructs an Emby consumption protocol adapter.
 func NewAdapter(cfg Config) *Adapter {
@@ -219,13 +164,9 @@ func NewAdapter(cfg Config) *Adapter {
 		collections:               cfg.Collections,
 		playstate:                 cfg.Playstate,
 		mediaPlane:                cfg.MediaPlane,
-		eventBus:                  cfg.Bus,
 		diagnostics:               cfg.Diagnostics,
 		releaseSession:            cfg.ReleaseSession,
 		now:                       nowFn,
-		remoteCaps:                make(map[int64]sessionCapabilities),
-		wsHub:                     wshub.NewHub[*wsConn](),
-		trustedProxies:            wshub.NewTrustedProxySet(cfg.TrustedProxies),
 	}
 	var ticketMinter playback.TicketMinter
 	if cfg.MediaPlane != nil {
@@ -266,234 +207,11 @@ func (a *Adapter) DefaultListenAddr() string { return a.listenAddr }
 // /media/v1/ ticketed delivery when MediaPlane is configured).
 func (a *Adapter) Handler() http.Handler { return a.handler }
 
-// Start attaches Emby-local event-bus subscriptions for remote-control signaling
-// and cross-node session logout/revocation cleanup.
-func (a *Adapter) Start(_ context.Context) error {
-	if a.eventBus == nil {
-		return nil
-	}
-	a.busMu.Lock()
-	defer a.busMu.Unlock()
-	if a.unsubRC != nil {
-		return nil
-	}
-	a.unsubRC = a.eventBus.Subscribe(topicEmbyRemoteControl, func(_ context.Context, ev bus.Event) {
-		var msg remoteControlBusMsg
-		if err := json.Unmarshal(ev.Payload, &msg); err != nil {
-			return
-		}
-		switch msg.Kind {
-		case "capabilities":
-			if msg.Capabilities != nil && msg.Capabilities.SessionID > 0 {
-				a.putRemoteCaps(*msg.Capabilities)
-			}
-		case "command":
-			if msg.SessionID > 0 && msg.Command != "" {
-				a.pushPlaystateCommand(msg.SessionID, msg.Command, msg.SeekPositionTicks, msg.ControllingUserID)
-			}
-		case "logout":
-			if msg.SessionID > 0 {
-				a.cleanupSession(msg.SessionID)
-			}
-		}
-	})
-	a.unsubRevocation = a.eventBus.Subscribe(bus.TopicRevocation, func(_ context.Context, ev bus.Event) {
-		if len(ev.Payload) == 0 {
-			return
-		}
-		var entry identity.RevocationEntry
-		if err := json.Unmarshal(ev.Payload, &entry); err != nil || entry.Clear || entry.RefreshTokenOnly {
-			return
-		}
-		switch {
-		case entry.Scope == identity.RevocationSession && entry.TargetID > 0:
-			a.cleanupSession(entry.TargetID)
-		case entry.AuthState != nil && entry.AuthState.Disabled && entry.AuthState.UserID > 0:
-			a.cleanupUserSessions(entry.AuthState.UserID)
-		case entry.Scope == identity.RevocationPolicy && entry.TargetID > 0:
-			a.cleanupUserSessions(entry.TargetID)
-		case entry.Scope == identity.RevocationUser && entry.AuthState == nil && entry.TargetID > 0:
-			a.cleanupUserSessions(entry.TargetID)
-		}
-	})
-	a.unsubPlaystate = a.eventBus.Subscribe(bus.TopicPlaystate, func(_ context.Context, ev bus.Event) {
-		if len(ev.Payload) == 0 {
-			return
-		}
-		var st playstate.ItemState
-		if err := json.Unmarshal(ev.Payload, &st); err != nil {
-			return
-		}
-		a.pushUserDataChanged(st)
-	})
-	return nil
-}
+// Start is a no-op for the stateless single-instance Emby adapter.
+func (a *Adapter) Start(_ context.Context) error { return nil }
 
-// NotifyCatalogProjected pushes post-projection LibraryChanged notifications to
-// authorized local Emby WebSocket clients strictly after the outbox projector
-// commits Tantivy and refreshes local caches.
-func (a *Adapter) NotifyCatalogProjected(batch catalog.CatalogProjectionBatch) {
-	if a == nil || batch.InitialCatchUp || batch.FullReset {
-		return
-	}
-	for _, lib := range batch.Libraries {
-		itemIDs := make([]int64, 0, len(lib.UpsertedItemIDs)+len(lib.DeletedItemIDs)+len(lib.InvalidatedItems))
-		itemIDs = append(itemIDs, lib.UpsertedItemIDs...)
-		itemIDs = append(itemIDs, lib.DeletedItemIDs...)
-		itemIDs = append(itemIDs, lib.InvalidatedItems...)
-		if lib.AssetOnly && len(itemIDs) == 0 {
-			continue
-		}
-		a.pushLibraryChanged(catalogDeltaBusMsg{
-			LibraryID: lib.LibraryID,
-			ItemIDs:   itemIDs,
-			Upserted:  len(lib.UpsertedItemIDs),
-		})
-	}
-}
-
-// Close detaches any event-bus subscriptions and closes open WebSocket connections.
-func (a *Adapter) Close() error {
-	a.busMu.Lock()
-	unsubRC := a.unsubRC
-	unsubRev := a.unsubRevocation
-	unsubPS := a.unsubPlaystate
-	a.unsubRC = nil
-	a.unsubRevocation = nil
-	a.unsubPlaystate = nil
-	a.busMu.Unlock()
-	if unsubRC != nil {
-		unsubRC()
-	}
-	if unsubRev != nil {
-		unsubRev()
-	}
-	if unsubPS != nil {
-		unsubPS()
-	}
-	a.closeAllWS()
-	return nil
-}
-
-func (a *Adapter) effectiveRemoteCapsMax() int {
-	if a.remoteCapsMax > 0 {
-		return a.remoteCapsMax
-	}
-	return remoteCapsMaxEntries
-}
-
-func (a *Adapter) effectiveRemoteCapsTTL() time.Duration {
-	if a.remoteCapsTTL > 0 {
-		return a.remoteCapsTTL
-	}
-	return remoteCapsTTL
-}
-
-func (a *Adapter) remoteCapTimestamp(rc sessionCapabilities) time.Time {
-	if !rc.updatedAt.IsZero() {
-		return rc.updatedAt
-	}
-	if rc.UpdatedAtUnix > 0 {
-		return time.Unix(rc.UpdatedAtUnix, 0).UTC()
-	}
-	return time.Time{}
-}
-
-func (a *Adapter) isRemoteCapExpired(rc sessionCapabilities, now time.Time) bool {
-	ts := a.remoteCapTimestamp(rc)
-	if ts.IsZero() {
-		return false
-	}
-	return now.Sub(ts) >= a.effectiveRemoteCapsTTL()
-}
-
-func (a *Adapter) pruneRemoteCapsLocked(now time.Time) {
-	ttl := a.effectiveRemoteCapsTTL()
-	for sid, rc := range a.remoteCaps {
-		ts := a.remoteCapTimestamp(rc)
-		if !ts.IsZero() && now.Sub(ts) >= ttl {
-			delete(a.remoteCaps, sid)
-		}
-	}
-	a.remoteCapsLastPrune = now
-}
-
-func (a *Adapter) putRemoteCaps(caps sessionCapabilities) {
-	if caps.SessionID <= 0 {
-		return
-	}
-	now := a.now().UTC()
-	if caps.updatedAt.IsZero() {
-		if caps.UpdatedAtUnix > 0 {
-			caps.updatedAt = time.Unix(caps.UpdatedAtUnix, 0).UTC()
-		} else {
-			caps.updatedAt = now
-		}
-	}
-	caps.UpdatedAtUnix = caps.updatedAt.Unix()
-
-	maxEntries := a.effectiveRemoteCapsMax()
-
-	a.remoteMu.Lock()
-	defer a.remoteMu.Unlock()
-
-	if a.remoteCaps == nil {
-		a.remoteCaps = make(map[int64]sessionCapabilities)
-	}
-	if len(a.remoteCaps) >= maxEntries || a.remoteCapsLastPrune.IsZero() || now.Sub(a.remoteCapsLastPrune) >= remoteCapsPruneInterval {
-		a.pruneRemoteCapsLocked(now)
-	}
-
-	if _, exists := a.remoteCaps[caps.SessionID]; !exists {
-		for len(a.remoteCaps) >= maxEntries {
-			var (
-				oldestSID  int64
-				oldestTime time.Time
-				haveOldest bool
-			)
-			for sid, rc := range a.remoteCaps {
-				ts := a.remoteCapTimestamp(rc)
-				if !haveOldest || ts.Before(oldestTime) || (ts.Equal(oldestTime) && sid < oldestSID) {
-					oldestSID = sid
-					oldestTime = ts
-					haveOldest = true
-				}
-			}
-			if !haveOldest {
-				break
-			}
-			delete(a.remoteCaps, oldestSID)
-		}
-	}
-
-	a.remoteCaps[caps.SessionID] = caps
-}
-
-func (a *Adapter) cleanupSession(sessionID int64) {
-	if sessionID <= 0 {
-		return
-	}
-	a.remoteMu.Lock()
-	delete(a.remoteCaps, sessionID)
-	a.remoteMu.Unlock()
-
-	a.closeSessionWS(sessionID)
-}
-
-func (a *Adapter) cleanupUserSessions(userID int64) {
-	if userID <= 0 {
-		return
-	}
-	a.remoteMu.Lock()
-	for sid, rc := range a.remoteCaps {
-		if rc.UserID == userID {
-			delete(a.remoteCaps, sid)
-		}
-	}
-	a.remoteMu.Unlock()
-
-	a.closeUserWS(userID)
-}
+// Close is a no-op for the stateless single-instance Emby adapter.
+func (a *Adapter) Close() error { return nil }
 
 func (a *Adapter) buildHandler() http.Handler {
 	mux := http.NewServeMux()
@@ -887,13 +605,6 @@ func (a *Adapter) handleSessionLogout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	a.cleanupSession(principal.SessionID)
-	if a.eventBus != nil {
-		_ = a.eventBus.Publish(r.Context(), topicEmbyRemoteControl, remoteControlBusMsg{
-			Kind:      "logout",
-			SessionID: principal.SessionID,
-		})
-	}
 	a.playbackFacade.ReleaseLogin(r.Context(), principal.User.ID, principal.SessionID)
 	w.WriteHeader(http.StatusNoContent)
 }

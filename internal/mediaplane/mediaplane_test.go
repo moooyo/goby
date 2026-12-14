@@ -399,8 +399,8 @@ func TestTier1PureGoCMAFRemuxZeroFFmpeg(t *testing.T) {
 	// 4. Video seg/0.m4s.
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/media/v1/assets/101/remux/video/seg/0.m4s?ticket="+tok, nil))
-	if got := rec.Header().Get(parallelLimitHeader); got != "1" {
-		t.Fatalf("unconfigured remux must advertise a single lane, got %q", got)
+	if got := rec.Header().Get(parallelLimitHeader); got != "4" {
+		t.Fatalf("default remux must advertise DefaultMaxDownloadsPerUser=4, got %q", got)
 	}
 	if rec.Code != http.StatusOK {
 		t.Fatalf("video/seg/0.m4s failed: %d %s", rec.Code, rec.Body.String())
