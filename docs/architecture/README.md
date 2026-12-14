@@ -11,6 +11,7 @@ This is the current design for the implementation at `e62d2b43`. It replaces the
 | What runs where, what must agree across replicas, and what survives a failure? | [Runtime, ownership and consistency](clean-room-architecture-rfc.md) |
 | How does a file become a searchable item? What is preserved on rename, deletion or restore? | [Library, storage and recovery](library-and-storage.md) |
 | What is a play, where does the time come from, and who may cancel work? | [Playback, delivery and compute](playback.md) |
+| What is the simplified single-instance target architecture? | [Target architecture](target-architecture.md) |
 | Which workload limits are measured and what remains open? | [Capacity evidence](../benchmarks/execution-boundaries.md) and [engineering handoff](../handoff.md) |
 
 ## System model

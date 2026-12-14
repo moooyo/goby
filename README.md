@@ -9,6 +9,7 @@ Start with the [current architecture](docs/architecture/README.md). It describes
 - [Runtime, ownership and consistency](docs/architecture/clean-room-architecture-rfc.md) — roles, process boundaries, transaction ownership and recovery after missed events.
 - [Library, storage and recovery](docs/architecture/library-and-storage.md) — items, editions, source reconciliation, projections, backup and garbage collection.
 - [Playback, delivery and compute](docs/architecture/playback.md) — source selection, time coordinates, buffering, shared execution and progress.
+- [Target architecture](docs/architecture/target-architecture.md) — simplified single-instance target blueprint (consolidation roadmap).
 - [Native and Media API](docs/api/v1-openapi.yaml) and [Admin API](docs/api/admin-v1-openapi.yaml) — public contracts.
 - [Capacity measurements](docs/benchmarks/execution-boundaries.md) — tested loads, regressions and qualification limits.
 - [Decision archive](docs/history/README.md) — prior RFCs and verification records, for historical context only.
