@@ -1,0 +1,70 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  csvToList,
+  describeMediaVersion,
+  formatConfidencePercent,
+  formatExternalIds,
+  listToCsv,
+  parsePositiveIdList,
+} from './pages/metadata/metadataHelpers.ts';
+
+test('parsePositiveIdList deduplicates positive IDs and rejects invalid tokens', () => {
+  assert.deepEqual(parsePositiveIdList(' 11, 12  11, 42 '), [11, 12, 42]);
+  assert.equal(parsePositiveIdList(''), null);
+  assert.equal(parsePositiveIdList('10, -2'), null);
+  assert.equal(parsePositiveIdList('10, abc'), null);
+  assert.equal(parsePositiveIdList('0'), null);
+});
+
+test('formatConfidencePercent normalizes [0..1] and [0..100] scores into badge tiers', () => {
+  assert.deepEqual(formatConfidencePercent(0.94), { label: '94% match', badgeClass: 'badge-ok' });
+  assert.deepEqual(formatConfidencePercent(62), { label: '62% match', badgeClass: 'badge-warn' });
+  assert.deepEqual(formatConfidencePercent(0.35), { label: '35% match', badgeClass: 'badge-neutral' });
+  assert.equal(formatConfidencePercent(0), null);
+  assert.equal(formatConfidencePercent(undefined), null);
+});
+
+test('listToCsv, csvToList, and formatExternalIds format cleanly', () => {
+  assert.equal(listToCsv(['Sci-Fi', 'Adventure']), 'Sci-Fi, Adventure');
+  assert.deepEqual(csvToList(' Sci-Fi , , Adventure '), ['Sci-Fi', 'Adventure']);
+  assert.equal(formatExternalIds({ tmdb: '438631', imdb: 'tt1160419' }), 'imdb=tt1160419\ntmdb=438631');
+  assert.equal(formatExternalIds(undefined), '');
+});
+
+test('describeMediaVersion formats HDR/DV streams, audio channels, bitrate, and multi-part suffix', () => {
+  const hdr = describeMediaVersion({
+    id: 301,
+    label: '4K HDR Remux',
+    is_default: true,
+    assets: [
+      {
+        id: 1,
+        rel_path: 'Movies/Dune.mkv',
+        container: 'mkv',
+        file_size: 40 * 1024 * 1024 * 1024,
+        bitrate_bps: 60_000_000,
+        streams: [
+          { kind: 'video', codec: 'hevc', width: 3840, height: 2160, bit_depth: 10, color_transfer: 'smpte2084' },
+          { kind: 'audio', codec: 'truehd', channels: 8 },
+        ],
+      },
+      {
+        id: 2,
+        rel_path: 'Movies/Dune.part2.mkv',
+        container: 'mkv',
+        file_size: 1000,
+        bitrate_bps: 0,
+        streams: [],
+      },
+    ],
+  });
+  assert.ok(hdr.summary.includes('3840×2160 · HEVC · 10-bit · HDR'));
+  assert.ok(hdr.summary.includes('TRUEHD 8ch'));
+  assert.ok(hdr.summary.includes('(+1 part)'));
+  assert.equal(hdr.filePath, 'Movies/Dune.mkv');
+
+  const empty = describeMediaVersion({ id: 302, label: 'Empty', is_default: false, assets: [] });
+  assert.equal(empty.summary, 'No probed media asset');
+  assert.equal(empty.filePath, '—');
+});
