@@ -15,6 +15,13 @@ export interface JassubRendererProxy {
   addFonts(fontOrUrls: Array<Uint8Array | string>): Promise<boolean>;
 }
 
+export interface JassubManualRenderData {
+  readonly mediaTime: number;
+  readonly expectedDisplayTime: number;
+  readonly width: number;
+  readonly height: number;
+}
+
 export interface JassubInstanceLike {
   readonly ready: Promise<void>;
   readonly renderer?: JassubRendererProxy;
@@ -22,6 +29,7 @@ export interface JassubInstanceLike {
   readonly _canvas?: HTMLCanvasElement;
   timeOffset?: number;
   resize(forceRepaint?: boolean, renderWidth?: number, renderHeight?: number): Promise<void>;
+  manualRender?(data: JassubManualRenderData, repaint?: boolean): Promise<void>;
   destroy(): Promise<void>;
 }
 
@@ -30,6 +38,8 @@ export interface JassubConstructorOptions {
   readonly canvas?: HTMLCanvasElement;
   readonly subContent: string;
   readonly timeOffset?: number;
+  readonly prescaleFactor?: number;
+  readonly maxRenderHeight?: number;
   readonly workerUrl: string;
   readonly wasmUrl: string;
   readonly modernWasmUrl: string;

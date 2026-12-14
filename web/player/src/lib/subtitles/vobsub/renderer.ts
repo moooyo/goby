@@ -1,6 +1,17 @@
-// Overlay Canvas renderer for DVD VobSub (GVOB) bitmap subtitles.
+// Overlay Canvas renderer for DVD VobSub (GVOB) bitmap subtitles using unified
+// VideoFrameSync frame-accurate timing and WebGL GPU bitmap compositing.
 
-import { computeVideoContentRect, type SubtitleVideoFitMode } from '../pgs/renderer.ts';
+import { VideoFrameSync, type VideoFrameSyncEvent } from '../frameSync.ts';
+import {
+  GpuSubtitleCompositor,
+  type GpuCompositorBackend,
+  type SubtitleBitmapItem,
+} from '../gpuCompositor.ts';
+import {
+  computeVideoContentRect,
+  type SubtitleVideoFitMode,
+  type VideoContentRect,
+} from '../pgs/renderer.ts';
 import {
   decodeVobSubCueRgba,
   findVobSubCueIndexAtTime,
@@ -8,17 +19,6 @@ import {
   type VobSubCue,
   type VobSubTrack,
 } from './parser.ts';
-
-interface VideoFrameCallbackMetadataLike {
-  readonly mediaTime?: number;
-}
-
-type VideoWithFrameCallback = HTMLVideoElement & {
-  requestVideoFrameCallback?: (
-    callback: (now: DOMHighResTimeStamp, metadata: VideoFrameCallbackMetadataLike) => void,
-  ) => number;
-  cancelVideoFrameCallback?: (handle: number) => void;
-};
 
 export interface VobSubCanvasRendererOptions {
   readonly video: HTMLVideoElement;
@@ -29,20 +29,16 @@ export interface VobSubCanvasRendererOptions {
 }
 
 export class VobSubCanvasRenderer {
-  private readonly video: VideoWithFrameCallback;
+  private readonly video: HTMLVideoElement;
   private readonly canvas: HTMLCanvasElement;
   private readonly url: string;
   private readonly abortController = new AbortController();
 
   private timeOffsetMs = 0;
   private videoFit: SubtitleVideoFitMode = 'contain';
-  private ctx: CanvasRenderingContext2D | null = null;
-  private offscreenCanvas: HTMLCanvasElement | null = null;
-  private offscreenCtx: CanvasRenderingContext2D | null = null;
+  private compositor: GpuSubtitleCompositor | null = null;
+  private frameSync: VideoFrameSync | null = null;
   private track: VobSubTrack | null = null;
-  private resizeObserver: ResizeObserver | null = null;
-  private rvfcId: number | null = null;
-  private rafId: number | null = null;
   private disposed = false;
 
   // Deduplication and layout cache to avoid per-frame forced layout reflows and redundant redraws.
@@ -65,7 +61,7 @@ export class VobSubCanvasRenderer {
   private cachedDpr = 1;
 
   constructor(options: VobSubCanvasRendererOptions) {
-    this.video = options.video as VideoWithFrameCallback;
+    this.video = options.video;
     this.canvas = options.canvas;
     this.url = options.url;
     this.timeOffsetMs = Number.isFinite(options.timeOffsetMs) ? Math.round(options.timeOffsetMs!) : 0;
@@ -73,10 +69,15 @@ export class VobSubCanvasRenderer {
     this.canvas.style.pointerEvents = 'none';
   }
 
+  /** Active GPU/Canvas compositor backend once loaded, or null before load / after dispose. */
+  get backend(): GpuCompositorBackend | null {
+    return this.compositor?.backend ?? null;
+  }
+
   setVideoFit(fit: SubtitleVideoFitMode): void {
     if (this.videoFit === fit) return;
     this.videoFit = fit;
-    this.render(true);
+    this.requestRepaint(true);
   }
 
   /**
@@ -87,21 +88,19 @@ export class VobSubCanvasRenderer {
     const next = Number.isFinite(offsetMs) ? Math.round(offsetMs) : 0;
     if (this.timeOffsetMs === next) return;
     this.timeOffsetMs = next;
-    this.render(true);
+    this.requestRepaint(true);
   }
 
   /**
    * Fetches the `GVOB` binary stream, parses its VobSub SPU cues, and attaches
-   * playback and layout observers to render synchronized bitmap subtitles.
+   * frame-accurate playback and layout observers to render synchronized bitmap subtitles.
    */
   async load(): Promise<void> {
-    const ctx =
-      this.canvas.getContext('2d', { alpha: true, desynchronized: true }) ??
-      this.canvas.getContext('2d');
-    if (!ctx) {
-      throw new Error('Unable to acquire 2D canvas context for VobSub subtitles');
-    }
-    this.ctx = ctx;
+    this.compositor = new GpuSubtitleCompositor({
+      canvas: this.canvas,
+      onContextLost: () => this.requestRepaint(true),
+      onContextRestored: () => this.requestRepaint(true),
+    });
 
     let resp: Response;
     try {
@@ -135,167 +134,47 @@ export class VobSubCanvasRenderer {
     }
 
     this.track = parseGvob(buffer);
-    this.attachListeners();
-    this.render(true);
-
-    if (!this.video.paused && !this.video.ended) {
-      this.startSyncLoop();
-    }
+    this.frameSync = new VideoFrameSync({
+      video: this.video,
+      observeElements: [this.video, this.canvas],
+      onFrame: this.handleFrameSync,
+    });
+    this.frameSync.start();
+    this.frameSync.requestImmediateRender({ force: true, layoutChanged: true });
   }
 
   /**
-   * Detaches all listeners/observers, aborts any in-flight fetch, and clears the overlay canvas.
+   * Detaches all listeners/observers, aborts any in-flight fetch, releases GPU
+   * textures, and clears the overlay canvas.
    */
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
     this.abortController.abort();
-    this.stopSyncLoop();
-    this.detachListeners();
 
-    if (this.ctx && this.canvas.width > 0 && this.canvas.height > 0) {
-      this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
-    }
-    // Shrink backing stores to 0x0 to release GPU framebuffer memory when disposed.
-    this.canvas.width = 0;
-    this.canvas.height = 0;
-    if (this.offscreenCanvas) {
-      this.offscreenCanvas.width = 0;
-      this.offscreenCanvas.height = 0;
-    }
+    this.frameSync?.stop();
+    this.frameSync = null;
+
+    this.compositor?.dispose();
+    this.compositor = null;
 
     this.track = null;
-    this.ctx = null;
-    this.offscreenCtx = null;
-    this.offscreenCanvas = null;
   }
 
-  private readonly onMediaSync = (): void => {
-    this.render(false);
+  private readonly handleFrameSync = (event: VideoFrameSyncEvent): void => {
+    if (event.layoutChanged) {
+      this.layoutDirty = true;
+    }
+    this.render(event.force, event.mediaTimeSec);
   };
 
-  private readonly onLayoutChange = (): void => {
-    this.layoutDirty = true;
-    this.render(true);
-  };
-
-  private readonly onPlay = (): void => {
-    this.render(false);
-    this.startSyncLoop();
-  };
-
-  private readonly onPauseOrEnded = (): void => {
-    this.stopSyncLoop();
-    this.render(false);
-  };
-
-  private attachListeners(): void {
-    this.video.addEventListener('timeupdate', this.onMediaSync);
-    this.video.addEventListener('seeked', this.onMediaSync);
-    this.video.addEventListener('loadedmetadata', this.onLayoutChange);
-    this.video.addEventListener('resize', this.onLayoutChange);
-    this.video.addEventListener('play', this.onPlay);
-    this.video.addEventListener('pause', this.onPauseOrEnded);
-    this.video.addEventListener('ended', this.onPauseOrEnded);
-
-    if (typeof window !== 'undefined') {
-      window.addEventListener('resize', this.onLayoutChange);
-    }
-
-    if (typeof ResizeObserver === 'function') {
-      this.resizeObserver = new ResizeObserver(() => {
-        this.layoutDirty = true;
-        this.render(true);
-      });
-      this.resizeObserver.observe(this.video);
-      if ((this.canvas as unknown) !== (this.video as unknown)) {
-        this.resizeObserver.observe(this.canvas);
-      }
-    }
-  }
-
-  private detachListeners(): void {
-    this.video.removeEventListener('timeupdate', this.onMediaSync);
-    this.video.removeEventListener('seeked', this.onMediaSync);
-    this.video.removeEventListener('loadedmetadata', this.onLayoutChange);
-    this.video.removeEventListener('resize', this.onLayoutChange);
-    this.video.removeEventListener('play', this.onPlay);
-    this.video.removeEventListener('pause', this.onPauseOrEnded);
-    this.video.removeEventListener('ended', this.onPauseOrEnded);
-
-    if (typeof window !== 'undefined') {
-      window.removeEventListener('resize', this.onLayoutChange);
-    }
-
-    if (this.resizeObserver) {
-      this.resizeObserver.disconnect();
-      this.resizeObserver = null;
-    }
-  }
-
-  private startSyncLoop(): void {
+  private requestRepaint(force: boolean): void {
     if (this.disposed) return;
-
-    if (typeof this.video.requestVideoFrameCallback === 'function') {
-      if (this.rvfcId !== null) return;
-      const onFrame = (
-        _now: DOMHighResTimeStamp,
-        metadata: VideoFrameCallbackMetadataLike,
-      ): void => {
-        this.rvfcId = null;
-        if (this.disposed) return;
-        const mediaSec =
-          typeof metadata?.mediaTime === 'number' && Number.isFinite(metadata.mediaTime)
-            ? metadata.mediaTime
-            : this.video.currentTime;
-        this.render(false, mediaSec);
-        if (!this.video.paused && !this.video.ended && this.video.requestVideoFrameCallback) {
-          this.rvfcId = this.video.requestVideoFrameCallback(onFrame);
-        }
-      };
-      this.rvfcId = this.video.requestVideoFrameCallback(onFrame);
-      return;
+    if (this.frameSync) {
+      this.frameSync.requestImmediateRender({ force });
+    } else {
+      this.render(force);
     }
-
-    if (this.rafId !== null || typeof requestAnimationFrame !== 'function') {
-      return;
-    }
-    const tick = (): void => {
-      this.rafId = null;
-      if (this.disposed || this.video.paused || this.video.ended) {
-        return;
-      }
-      this.render(false);
-      this.rafId = requestAnimationFrame(tick);
-    };
-    this.rafId = requestAnimationFrame(tick);
-  }
-
-  private stopSyncLoop(): void {
-    if (this.rvfcId !== null && typeof this.video.cancelVideoFrameCallback === 'function') {
-      this.video.cancelVideoFrameCallback(this.rvfcId);
-    }
-    this.rvfcId = null;
-
-    if (this.rafId !== null && typeof cancelAnimationFrame === 'function') {
-      cancelAnimationFrame(this.rafId);
-    }
-    this.rafId = null;
-  }
-
-  private ensureOffscreenContext(width: number, height: number): CanvasRenderingContext2D | null {
-    if (!this.offscreenCanvas) {
-      this.offscreenCanvas = document.createElement('canvas');
-      this.offscreenCtx = this.offscreenCanvas.getContext('2d');
-    }
-    if (!this.offscreenCanvas || !this.offscreenCtx) {
-      return null;
-    }
-    if (this.offscreenCanvas.width !== width || this.offscreenCanvas.height !== height) {
-      this.offscreenCanvas.width = width;
-      this.offscreenCanvas.height = height;
-    }
-    return this.offscreenCtx;
   }
 
   private measureLayout(): boolean {
@@ -322,7 +201,7 @@ export class VobSubCanvasRenderer {
   }
 
   private render(force: boolean, mediaTimeSec?: number): void {
-    if (this.disposed || !this.track || !this.ctx) return;
+    if (this.disposed || !this.track || !this.compositor) return;
 
     const currentSec =
       mediaTimeSec !== undefined && Number.isFinite(mediaTimeSec)
@@ -384,13 +263,6 @@ export class VobSubCanvasRenderer {
       return;
     }
 
-    if (this.canvas.width !== backingW || this.canvas.height !== backingH) {
-      this.canvas.width = backingW;
-      this.canvas.height = backingH;
-    } else {
-      this.ctx.clearRect(0, 0, backingW, backingH);
-    }
-
     this.lastCueIdx = cueIdx;
     this.lastBackingW = backingW;
     this.lastBackingH = backingH;
@@ -401,33 +273,42 @@ export class VobSubCanvasRenderer {
     this.lastVideoW = videoW;
     this.lastVideoH = videoH;
 
+    const backingContentRect: VideoContentRect = {
+      x: contentRect.x * dpr,
+      y: contentRect.y * dpr,
+      width: contentRect.width * dpr,
+      height: contentRect.height * dpr,
+    };
+
     if (!cue || contentRect.width <= 0 || contentRect.height <= 0) {
+      this.compositor.render([], backingContentRect, backingW, backingH);
       return;
     }
 
-    const vobW = this.track.canvasWidth > 0 ? this.track.canvasWidth : intrinsicW;
-    const vobH = this.track.canvasHeight > 0 ? this.track.canvasHeight : intrinsicH;
-    const scaleX = (contentRect.width * dpr) / vobW;
-    const scaleY = (contentRect.height * dpr) / vobH;
-    const originX = contentRect.x * dpr;
-    const originY = contentRect.y * dpr;
+    const track = this.track;
+    const vobW = track.canvasWidth > 0 ? track.canvasWidth : intrinsicW;
+    const vobH = track.canvasHeight > 0 ? track.canvasHeight : intrinsicH;
 
-    const offCtx = this.ensureOffscreenContext(cue.width, cue.height);
-    if (!offCtx || !this.offscreenCanvas) return;
+    const item: SubtitleBitmapItem = {
+      cacheKey: cue,
+      sourceWidth: cue.width,
+      sourceHeight: cue.height,
+      x: cue.x,
+      y: cue.y,
+      subtitleSpaceWidth: vobW,
+      subtitleSpaceHeight: vobH,
+      decodeSource: () => {
+        const rgba = decodeVobSubCueRgba(cue, track.paletteRgb);
+        if (rgba.length !== cue.width * cue.height * 4) return null;
+        return {
+          kind: 'rgba',
+          data: rgba,
+          width: cue.width,
+          height: cue.height,
+        };
+      },
+    };
 
-    const rgba = decodeVobSubCueRgba(cue, this.track.paletteRgb);
-    if (rgba.length !== cue.width * cue.height * 4) return;
-
-    const imageData = new ImageData(rgba, cue.width, cue.height);
-    offCtx.putImageData(imageData, 0, 0);
-
-    this.ctx.imageSmoothingEnabled = true;
-    this.ctx.imageSmoothingQuality = 'high';
-
-    const dx = originX + cue.x * scaleX;
-    const dy = originY + cue.y * scaleY;
-    const dw = cue.width * scaleX;
-    const dh = cue.height * scaleY;
-    this.ctx.drawImage(this.offscreenCanvas, 0, 0, cue.width, cue.height, dx, dy, dw, dh);
+    this.compositor.render([item], backingContentRect, backingW, backingH);
   }
 }

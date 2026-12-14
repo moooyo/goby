@@ -550,6 +550,130 @@ test('AssSubtitleAdapter separates transient network errors from permanent circu
   permanentAdapter.destroy();
 });
 
+test('AssSubtitleAdapter tracks rVFC mediaTime, snaps paused seeks via manualRender, and applies DPR videoFit resize', async () => {
+  const resizeCalls: Array<{ force?: boolean; w?: number; h?: number }> = [];
+  const manualCalls: Array<{ mediaTime: number; width: number; height: number; repaint?: boolean }> = [];
+  const listeners = new Map<string, Set<() => void>>();
+  let rvfcCb: ((now: number, meta: { mediaTime: number; width?: number; height?: number }) => void) | null =
+    null;
+  let canceledHandle: number | null = null;
+
+  const fakeCanvas = {
+    style: { width: '', height: '', left: '', top: '' },
+    remove() {},
+  } as unknown as HTMLCanvasElement;
+
+  const fakeInstance: JassubInstanceLike = {
+    ready: Promise.resolve(),
+    timeOffset: 0,
+    async resize(force?: boolean, w?: number, h?: number) {
+      resizeCalls.push({ force, w, h });
+    },
+    async manualRender(data, repaint) {
+      manualCalls.push({
+        mediaTime: data.mediaTime,
+        width: data.width,
+        height: data.height,
+        repaint,
+      });
+    },
+    async destroy() {},
+  };
+
+  const videoState = { currentTime: 12.0, paused: false, ended: false };
+  const fakeVideo = {
+    textTracks: [],
+    videoWidth: 1920,
+    videoHeight: 1080,
+    clientWidth: 1000,
+    clientHeight: 1000,
+    offsetLeft: 0,
+    offsetTop: 0,
+    get currentTime() {
+      return videoState.currentTime;
+    },
+    get paused() {
+      return videoState.paused;
+    },
+    get ended() {
+      return videoState.ended;
+    },
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 1000, height: 1000 }),
+    addEventListener: (ev: string, fn: () => void) => {
+      if (!listeners.has(ev)) listeners.set(ev, new Set());
+      listeners.get(ev)!.add(fn);
+    },
+    removeEventListener: (ev: string, fn: () => void) => {
+      listeners.get(ev)?.delete(fn);
+    },
+    requestVideoFrameCallback: (
+      cb: (now: number, meta: { mediaTime: number; width?: number; height?: number }) => void,
+    ) => {
+      rvfcCb = cb;
+      return 91;
+    },
+    cancelVideoFrameCallback: (handle: number) => {
+      canceledHandle = handle;
+      rvfcCb = null;
+    },
+  } as unknown as HTMLVideoElement;
+
+  const adapter = new AssSubtitleAdapter(
+    { kind: 'ass', origin: 'local', content: '[Script Info]\n', fontUrls: [] },
+    {
+      loadRuntime: async () => ({
+        createInstance: (opts) => {
+          fakeInstance.timeOffset = opts.timeOffset;
+          return fakeInstance;
+        },
+        assets: (await dummyJassubRuntime()).assets,
+      }),
+      mountCanvas: () => fakeCanvas,
+    },
+  );
+
+  const harness = makeMountContext({ video: fakeVideo, offsetMs: 0, videoFit: 'contain' });
+  adapter.mount(harness.ctx);
+  await flushMicrotasks();
+
+  // Steady-state playing rVFC tracks exact presented mediaTime WITHOUT calling manualRender
+  // redundantly (JASSUB's own internal rVFC loop already renders playback frames).
+  assert.ok(rvfcCb);
+  (rvfcCb as (now: number, meta: { mediaTime: number }) => void)(16, { mediaTime: 12.0417 });
+  await flushMicrotasks();
+  assert.equal(manualCalls.length, 0);
+
+  // Live offset change uses exact tracked mediaTime (12.0417) via manualRender + DPR resize.
+  adapter.setOffset(250);
+  await flushMicrotasks();
+  assert.equal(fakeInstance.timeOffset, -0.25);
+  assert.equal(manualCalls.length, 1);
+  assert.equal(manualCalls[0]!.mediaTime, 12.0417);
+  assert.equal(manualCalls[0]!.repaint, true);
+  assert.equal(resizeCalls.length, 1);
+  assert.equal(resizeCalls[0]!.w, 1000);
+  assert.equal(resizeCalls[0]!.h, 563); // 16:9 letterboxed in 1000x1000 at DPR=1
+
+  // Paused seek snaps immediately via manualRender and refines on one-shot rVFC.
+  videoState.paused = true;
+  for (const fn of listeners.get('pause') ?? []) fn();
+  videoState.currentTime = 30.0;
+  for (const fn of listeners.get('seeked') ?? []) fn();
+  await flushMicrotasks();
+  assert.ok(manualCalls.some((c) => c.mediaTime === 30.0 && c.repaint === true));
+
+  // Switching to videoFit='cover' resizes with cover dimensions and aligns canvas CSS box.
+  adapter.update({ videoFit: 'cover' });
+  await flushMicrotasks();
+  const lastResize = resizeCalls[resizeCalls.length - 1]!;
+  assert.equal(lastResize.h, 1000);
+  assert.ok((lastResize.w ?? 0) > 1770);
+  assert.equal(fakeCanvas.style.height, '1000px');
+
+  adapter.destroy();
+  assert.equal(canceledHandle, 91);
+});
+
 test('PgsSubtitleAdapter drives PgsCanvasRenderer lifecycle, offset, videoFit, and fallback', async () => {
   let receivedOpts: PgsCanvasRendererOptions | null = null;
   const offsets: number[] = [];

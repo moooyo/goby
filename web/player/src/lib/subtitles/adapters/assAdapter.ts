@@ -1,7 +1,14 @@
 // JASSUB ASS/SSA subtitle adapter: manages fresh OffscreenCanvas mounting,
-// embedded font URLs, live time offset, resize, and permanent circuit-breaker fallback.
+// embedded font URLs, frame-accurate rVFC mediaTime tracking & paused-seek sync,
+// crisp DPR / videoFit sizing, live time offset, and permanent circuit-breaker fallback.
 
 import type { JassubInstanceLike, JassubRuntimeBundle } from '../ass/jassubRuntime.ts';
+import { VideoFrameSync, type VideoFrameSyncEvent } from '../frameSync.ts';
+import {
+  computeVideoContentRect,
+  type SubtitleVideoFitMode,
+  type VideoContentRect,
+} from '../pgs/renderer.ts';
 import { disableClientASS } from '../subtitleCapabilities.ts';
 import {
   isTransientSubtitleFetchError,
@@ -10,6 +17,8 @@ import {
   type SubtitleAdapterMountContext,
   type SubtitleAdapterUpdateState,
 } from './types.ts';
+
+const MAX_ASS_RENDER_HEIGHT = 2160;
 
 export interface AssSubtitleAdapterDeps {
   readonly loadRuntime: () => Promise<JassubRuntimeBundle>;
@@ -47,7 +56,13 @@ export class AssSubtitleAdapter implements SubtitleAdapter {
 
   private instance: JassubInstanceLike | null = null;
   private mountedCanvas: HTMLCanvasElement | undefined;
+  private video: HTMLVideoElement | null = null;
+  private frameSync: VideoFrameSync | null = null;
   private offsetMs = 0;
+  private videoFit: SubtitleVideoFitMode = 'contain';
+  private lastPresentedMediaTimeSec: number | null = null;
+  private lastFrameWidth = 0;
+  private lastFrameHeight = 0;
   private destroyed = false;
 
   constructor(source: AssSubtitleSource, deps: AssSubtitleAdapterDeps) {
@@ -60,7 +75,9 @@ export class AssSubtitleAdapter implements SubtitleAdapter {
 
   mount(ctx: SubtitleAdapterMountContext): void {
     if (this.destroyed) return;
+    this.video = ctx.video;
     this.offsetMs = ctx.offsetMs;
+    this.videoFit = ctx.videoFit;
     ctx.onVttBlobUrlChange('');
 
     void (async () => {
@@ -89,6 +106,8 @@ export class AssSubtitleAdapter implements SubtitleAdapter {
           canvas: mountedCanvas,
           subContent: scriptText,
           timeOffset: -(this.offsetMs / 1000),
+          prescaleFactor: 1.0,
+          maxRenderHeight: MAX_ASS_RENDER_HEIGHT,
           workerUrl: bundle.assets.workerUrl,
           wasmUrl: bundle.assets.wasmUrl,
           modernWasmUrl: bundle.assets.modernWasmUrl,
@@ -103,6 +122,21 @@ export class AssSubtitleAdapter implements SubtitleAdapter {
         });
         this.instance = instance;
         await instance.ready;
+        if (this.isAborted() || this.instance !== instance) return;
+
+        // Track exact presented frame PTS via VideoFrameSync without duplicating
+        // JASSUB's internal playback rVFC loop; snap immediately on paused scrubs
+        // and seeks where JASSUB's own loop may hold a stale _lastDemandTime.
+        this.frameSync = new VideoFrameSync({
+          video: ctx.video,
+          listenWindowResize: false,
+          onFrame: this.handleFrameSync,
+        });
+        this.frameSync.start();
+
+        if (this.videoFit !== 'contain') {
+          this.resize(true);
+        }
       } catch (err) {
         if (this.isAborted()) return;
         if (this.source.origin === 'local') {
@@ -138,6 +172,7 @@ export class AssSubtitleAdapter implements SubtitleAdapter {
       this.setOffset(state.offsetMs);
     }
     if (state.videoFit !== undefined) {
+      this.videoFit = state.videoFit;
       this.resize(true);
     }
   }
@@ -149,18 +184,30 @@ export class AssSubtitleAdapter implements SubtitleAdapter {
     if (!inst) return;
     inst.timeOffset = -(offsetMs / 1000);
     this.resize(true);
+    const mediaTime = this.resolveCurrentMediaTimeSec();
+    if (mediaTime !== null) {
+      this.triggerManualRender(inst, mediaTime, true);
+    }
   }
 
   resize(forceRepaint = true): void {
     if (this.destroyed) return;
     const inst = this.instance;
     if (!inst) return;
+    const geom = this.computeDprRenderGeometry();
     void inst.ready
       .then(() => {
-        if (!this.destroyed && this.instance === inst) {
-          return inst.resize(forceRepaint);
+        if (this.destroyed || this.instance !== inst) {
+          return undefined;
         }
-        return undefined;
+        if (geom) {
+          return inst.resize(forceRepaint, geom.renderWidth, geom.renderHeight).then(() => {
+            if (!this.destroyed && this.instance === inst && this.videoFit !== 'contain') {
+              this.applyCanvasBoxStyle(geom.contentRect);
+            }
+          });
+        }
+        return inst.resize(forceRepaint);
       })
       .catch(() => undefined);
   }
@@ -169,6 +216,12 @@ export class AssSubtitleAdapter implements SubtitleAdapter {
     if (this.destroyed) return;
     this.destroyed = true;
     this.abortController.abort();
+    this.frameSync?.stop();
+    this.frameSync = null;
+    this.video = null;
+    this.lastPresentedMediaTimeSec = null;
+    this.lastFrameWidth = 0;
+    this.lastFrameHeight = 0;
     const inst = this.instance;
     this.instance = null;
     if (inst) {
@@ -176,6 +229,144 @@ export class AssSubtitleAdapter implements SubtitleAdapter {
     }
     this.mountedCanvas?.remove();
     this.mountedCanvas = undefined;
+  }
+
+  private readonly handleFrameSync = (event: VideoFrameSyncEvent): void => {
+    if (this.destroyed || !this.instance || !this.video) return;
+
+    if (event.frameWidth && event.frameHeight) {
+      this.lastFrameWidth = event.frameWidth;
+      this.lastFrameHeight = event.frameHeight;
+    }
+
+    if (event.frameAccurate) {
+      this.lastPresentedMediaTimeSec = event.mediaTimeSec;
+    }
+
+    if (event.layoutChanged) {
+      this.resize(true);
+      return;
+    }
+
+    // While actively playing without a seek/force event, JASSUB's internal rVFC
+    // loop already drives per-frame rendering; avoid redundant worker draws.
+    if (!this.video.paused && !this.video.ended && !event.force) {
+      return;
+    }
+
+    // Snap immediately on paused scrubs, seeked events, or post-seek rVFC frames.
+    this.triggerManualRender(
+      this.instance,
+      event.mediaTimeSec,
+      true,
+      event.expectedDisplayTime,
+    );
+  };
+
+  private resolveCurrentMediaTimeSec(): number | null {
+    if (
+      this.lastPresentedMediaTimeSec !== null &&
+      Number.isFinite(this.lastPresentedMediaTimeSec)
+    ) {
+      return this.lastPresentedMediaTimeSec;
+    }
+    const t = this.video?.currentTime;
+    return typeof t === 'number' && Number.isFinite(t) ? t : null;
+  }
+
+  private triggerManualRender(
+    inst: JassubInstanceLike,
+    mediaTimeSec: number,
+    repaint: boolean,
+    expectedDisplayTime?: number,
+  ): void {
+    if (typeof inst.manualRender !== 'function') return;
+    const width = this.video?.videoWidth || this.lastFrameWidth || 0;
+    const height = this.video?.videoHeight || this.lastFrameHeight || 0;
+    if (width <= 0 || height <= 0) return;
+
+    const displayTime =
+      expectedDisplayTime ??
+      (typeof performance !== 'undefined' && typeof performance.now === 'function'
+        ? performance.now()
+        : Date.now());
+
+    void inst.ready
+      .then(() => {
+        if (!this.destroyed && this.instance === inst && typeof inst.manualRender === 'function') {
+          return inst.manualRender(
+            {
+              mediaTime: mediaTimeSec,
+              expectedDisplayTime: displayTime,
+              width,
+              height,
+            },
+            repaint,
+          );
+        }
+        return undefined;
+      })
+      .catch(() => undefined);
+  }
+
+  private computeDprRenderGeometry(): {
+    readonly renderWidth: number;
+    readonly renderHeight: number;
+    readonly contentRect: VideoContentRect;
+  } | null {
+    const video = this.video;
+    if (
+      !video ||
+      typeof video.getBoundingClientRect !== 'function' ||
+      !video.videoWidth ||
+      !video.videoHeight
+    ) {
+      return null;
+    }
+    const videoRect = video.getBoundingClientRect();
+    const boxW = videoRect.width || video.clientWidth || 0;
+    const boxH = videoRect.height || video.clientHeight || 0;
+    if (boxW <= 0 || boxH <= 0) {
+      return null;
+    }
+
+    const contentRect = computeVideoContentRect({
+      videoBoxWidth: boxW,
+      videoBoxHeight: boxH,
+      intrinsicWidth: video.videoWidth,
+      intrinsicHeight: video.videoHeight,
+      offsetX: video.offsetLeft || 0,
+      offsetY: video.offsetTop || 0,
+      videoFit: this.videoFit,
+    });
+    if (contentRect.width <= 0 || contentRect.height <= 0) {
+      return null;
+    }
+
+    const rawDpr = typeof window !== 'undefined' ? window.devicePixelRatio : 1;
+    const dpr = Number.isFinite(rawDpr) && rawDpr > 0 ? Math.min(rawDpr, 2) : 1;
+    let renderW = contentRect.width * dpr;
+    let renderH = contentRect.height * dpr;
+    if (renderH > MAX_ASS_RENDER_HEIGHT) {
+      const scale = MAX_ASS_RENDER_HEIGHT / renderH;
+      renderW *= scale;
+      renderH = MAX_ASS_RENDER_HEIGHT;
+    }
+
+    return {
+      renderWidth: Math.max(1, Math.round(renderW)),
+      renderHeight: Math.max(1, Math.round(renderH)),
+      contentRect,
+    };
+  }
+
+  private applyCanvasBoxStyle(contentRect: VideoContentRect): void {
+    const canvas = this.mountedCanvas;
+    if (!canvas || !canvas.style) return;
+    canvas.style.width = `${Math.round(contentRect.width)}px`;
+    canvas.style.height = `${Math.round(contentRect.height)}px`;
+    canvas.style.left = `${contentRect.x}px`;
+    canvas.style.top = `${contentRect.y}px`;
   }
 
   private isAborted(): boolean {
