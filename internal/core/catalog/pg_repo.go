@@ -282,7 +282,7 @@ func (r *PGRepository) GetItemDetails(ctx context.Context, itemIDs []int64) (map
 			ON co.item_id = ci.id AND co.scheme = l.default_ordering_scheme
 		LEFT JOIN catalog_metadata cm
 			ON cm.item_id = ci.id
-		WHERE ci.id = ANY($1::bigint[]) AND ci.deleted_at IS NULL
+		WHERE ci.id = ANY($1::bigint[]) AND ci.deleted_at IS NULL AND l.deleted_at IS NULL
 	`
 
 	const versionsQ = `

@@ -175,7 +175,24 @@ func (s *Service) Search(ctx context.Context, access UserAccess, query string, k
 // stream, remux/subtitle delivery) use this to stay strictly zero-DB-RTT on
 // DetailCache hits.
 func (s *Service) GetDetailStatic(ctx context.Context, access UserAccess, itemID int64) (*ItemDetail, error) {
-	return s.authorizedDetail(ctx, access, itemID, true)
+	if s.repo == nil {
+		return nil, ErrNotFound
+	}
+	detail, hit := s.detailCache.snapshot(itemID)
+	var err error
+	if !hit {
+		detail, err = s.loadDetailSingleflight(ctx, itemID)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !access.AllowsItem(&detail.ItemSummary) || !access.AllowsTags(detail.Tags) {
+		return nil, ErrForbidden
+	}
+	if hit {
+		return cloneItemDetail(detail), nil
+	}
+	return detail, nil
 }
 
 // DeliveryAsset is an immutable projection without streams, attachments or user state.
@@ -188,9 +205,27 @@ type DeliveryAsset struct {
 // VisitDeliveryAssets checks the same policy as GetDetailStatic but exposes
 // only scalar values. A repeated Range needs no copy of the media tree.
 func (s *Service) VisitDeliveryAssets(ctx context.Context, access UserAccess, itemID int64, visit func(DeliveryAsset) bool) error {
-	detail, err := s.authorizedDetail(ctx, access, itemID, false)
+	if s.repo == nil || itemID <= 0 {
+		return ErrNotFound
+	}
+	snapshot, err := s.deliveryFor(ctx, itemID)
 	if err != nil {
 		return err
+	}
+	if route := snapshot.route; route != nil {
+		if !access.AllowsItem(&route.policy) {
+			return ErrForbidden
+		}
+		for _, asset := range route.assets {
+			if !visit(asset) {
+				break
+			}
+		}
+		return nil
+	}
+	detail := snapshot.detail
+	if !access.AllowsItem(&detail.ItemSummary) || !access.AllowsTags(detail.Tags) {
+		return ErrForbidden
 	}
 	for i := range detail.Versions {
 		version := &detail.Versions[i]
@@ -202,27 +237,6 @@ func (s *Service) VisitDeliveryAssets(ctx context.Context, access UserAccess, it
 		}
 	}
 	return nil
-}
-
-func (s *Service) authorizedDetail(ctx context.Context, access UserAccess, itemID int64, cloneHit bool) (*ItemDetail, error) {
-	if s.repo == nil {
-		return nil, ErrNotFound
-	}
-	detail, hit := s.detailCache.snapshot(itemID)
-	if !hit {
-		var err error
-		detail, err = s.loadDetailSingleflight(ctx, itemID)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if !access.AllowsItem(&detail.ItemSummary) || !access.AllowsTags(detail.Tags) {
-		return nil, ErrForbidden
-	}
-	if hit && cloneHit {
-		return cloneItemDetail(detail), nil
-	}
-	return detail, nil
 }
 
 // GetDetail performs on-demand ItemDetail hydration backed by a bounded sharded

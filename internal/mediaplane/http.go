@@ -60,7 +60,7 @@ func (s *Service) Handler() http.Handler {
 
 var errPlanChanged = errors.New("mediaplane: incompatible playback grid")
 
-func (s *Service) authorizeAssetRequest(r *http.Request) (ticket.Claims, int64, error) {
+func (s *Service) authorizeAssetScope(r *http.Request) (ticket.Claims, int64, error) {
 	claims, err := s.AuthorizeRequest(r)
 	if err != nil {
 		return ticket.Claims{}, 0, err
@@ -74,6 +74,14 @@ func (s *Service) authorizeAssetRequest(r *http.Request) (ticket.Claims, int64, 
 	}
 	if claims.AssetID != assetID {
 		return ticket.Claims{}, 0, ErrForbidden
+	}
+	return claims, assetID, nil
+}
+
+func (s *Service) authorizeAssetRequest(r *http.Request) (ticket.Claims, int64, error) {
+	claims, assetID, err := s.authorizeAssetScope(r)
+	if err != nil {
+		return ticket.Claims{}, 0, err
 	}
 	if claims.MediaRevision > 0 && s.assets != nil {
 		if meta, rErr := s.resolveAssetMeta(r.Context(), assetID); rErr == nil {
@@ -92,7 +100,7 @@ func (s *Service) observeRoute(r *http.Request, claims ticket.Claims, video, aud
 }
 
 func (s *Service) handleDirect(w http.ResponseWriter, r *http.Request) {
-	claims, assetID, err := s.authorizeAssetRequest(r)
+	claims, assetID, err := s.authorizeAssetScope(r)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -111,7 +119,7 @@ func (s *Service) handleDirect(w http.ResponseWriter, r *http.Request) {
 		}
 		defer release()
 	}
-	if err := s.ServeDirect(r.Context(), w, r, assetID); err != nil {
+	if err := s.serveOriginal(r.Context(), w, r, assetID, claims, false); err != nil {
 		writeError(w, err)
 	} else {
 		s.observeRoute(r, claims, "file", "")
@@ -119,7 +127,7 @@ func (s *Service) handleDirect(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) handleDownload(w http.ResponseWriter, r *http.Request) {
-	claims, assetID, err := s.authorizeAssetRequest(r)
+	claims, assetID, err := s.authorizeAssetScope(r)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -128,7 +136,7 @@ func (s *Service) handleDownload(w http.ResponseWriter, r *http.Request) {
 		writeError(w, ErrForbidden)
 		return
 	}
-	if err := s.ServeDownload(r.Context(), w, r, assetID); err != nil {
+	if err := s.serveOriginal(r.Context(), w, r, assetID, claims, true); err != nil {
 		writeError(w, err)
 	}
 }

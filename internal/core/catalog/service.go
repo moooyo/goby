@@ -88,6 +88,7 @@ type Service struct {
 	cachedLibs       []LibraryView
 	cachedLibsLoaded bool
 
+	deliveryFlight singleflight.Group[deliveryFlightKey, deliverySnapshot]
 	detailFlightMu sync.Mutex
 	detailInflight map[int64]*detailLoadCall
 }
@@ -113,6 +114,7 @@ func NewService(idx *Index, repo Repository) *Service {
 		homeCache:      newUserHomeCache(defaultHomeCacheCap),
 		homeFlight:     singleflight.New[homeFlightKey, HomeResult](singleflightLoadTimeout),
 		sectionFlight:  singleflight.New[homeFlightKey, []ItemSummary](singleflightLoadTimeout),
+		deliveryFlight: singleflight.Group[deliveryFlightKey, deliverySnapshot]{Timeout: singleflightLoadTimeout},
 		detailInflight: make(map[int64]*detailLoadCall),
 	}
 }

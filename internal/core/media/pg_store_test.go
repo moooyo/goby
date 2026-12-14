@@ -68,6 +68,44 @@ func TestPGAssetResolverEpochFenceTTLAndTrueLRU(t *testing.T) {
 	}
 }
 
+func TestDirectMetaCannotPoisonFullAssetOrRefreshItsTTL(t *testing.T) {
+	r := NewPGAssetResolver(nil, nil)
+	now := time.Now()
+	r.SetClock(func() time.Time { return now })
+	r.SetTTL(time.Minute)
+	address := AssetMeta{AssetID: 17, LibraryID: 2, RelPath: "movie.mp4", MediaRevision: 1}
+	putDirect := func() {
+		sh := r.shard(17)
+		sh.mu.Lock()
+		r.putCachedLocked(sh, 17, address, now, true)
+		sh.mu.Unlock()
+	}
+	putDirect()
+	if _, _, ok := r.getCached(17); ok {
+		t.Fatal("direct-only snapshot exposed as full technical metadata")
+	}
+	if meta, _, ok := r.lookup(17, true); !ok || meta.RelPath != address.RelPath {
+		t.Fatal("direct snapshot not reusable")
+	}
+	full := address
+	full.Video = &VideoTrackMeta{Codec: "h264"}
+	r.putCached(17, full)
+	now = now.Add(45 * time.Second)
+	putDirect()
+	if m, _, ok := r.getCached(17); !ok || m.Video == nil || r.Stats().CachedItems != 1 {
+		t.Fatal("late direct load displaced full metadata")
+	}
+	now = now.Add(20 * time.Second)
+	if _, _, ok := r.lookup(17, true); ok {
+		t.Fatal("late direct load extended full metadata TTL")
+	}
+	putDirect()
+	r.InvalidateAll()
+	if _, _, ok := r.lookup(17, true); ok {
+		t.Fatal("direct snapshot survived reset")
+	}
+}
+
 func TestPGAssetResolverBoundedEvictionUnderRepeatedInvalidateInsert(t *testing.T) {
 	r := NewPGAssetResolver(nil, nil)
 

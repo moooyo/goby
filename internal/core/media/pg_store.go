@@ -35,11 +35,18 @@ type AssetCacheStats struct {
 	CachedItems      int
 }
 
+type assetFlightKey struct {
+	assetID int64
+	epoch   uint64
+	direct  bool
+}
+
 type cachedAssetEntry struct {
-	assetID  int64
-	meta     AssetMeta
-	storedAt time.Time
-	el       *list.Element
+	directOnly bool
+	assetID    int64
+	meta       AssetMeta
+	storedAt   time.Time
+	el         *list.Element
 }
 
 type assetCacheShard struct {
@@ -58,7 +65,7 @@ type PGAssetResolver struct {
 	storage storage.BackendOpener
 	ttl     time.Duration
 	now     func() time.Time
-	flight  *singleflight.Group[int64, AssetMeta]
+	flight  *singleflight.Group[assetFlightKey, AssetMeta]
 	shards  [assetCacheShards]assetCacheShard
 }
 
@@ -69,7 +76,7 @@ func NewPGAssetResolver(pool *pgxpool.Pool, storageOpener storage.BackendOpener)
 		storage: storageOpener,
 		ttl:     defaultAssetCacheTTL,
 		now:     time.Now,
-		flight:  singleflight.New[int64, AssetMeta](defaultAssetFlightTimeout),
+		flight:  singleflight.New[assetFlightKey, AssetMeta](defaultAssetFlightTimeout),
 	}
 	for i := range r.shards {
 		r.shards[i].items = make(map[int64]*cachedAssetEntry, 64)
@@ -133,13 +140,17 @@ func (r *PGAssetResolver) shard(assetID int64) *assetCacheShard {
 }
 
 func (r *PGAssetResolver) getCached(assetID int64) (AssetMeta, uint64, bool) {
+	return r.lookup(assetID, false)
+}
+
+func (r *PGAssetResolver) lookup(assetID int64, direct bool) (AssetMeta, uint64, bool) {
 	sh := r.shard(assetID)
 	now := r.nowFn()
 	ttl := r.effectiveTTL()
 
 	sh.mu.Lock()
 	epoch := sh.epoch
-	if ent, ok := sh.items[assetID]; ok {
+	if ent, ok := sh.items[assetID]; ok && (direct || !ent.directOnly) {
 		if ttl > 0 && !ent.storedAt.IsZero() && now.Sub(ent.storedAt) > ttl {
 			if sh.order != nil && ent.el != nil {
 				sh.order.Remove(ent.el)
@@ -166,7 +177,7 @@ func (r *PGAssetResolver) putCached(assetID int64, meta AssetMeta) {
 	}
 	sh := r.shard(assetID)
 	sh.mu.Lock()
-	r.putCachedLocked(sh, assetID, meta, r.nowFn())
+	r.putCachedLocked(sh, assetID, meta, r.nowFn(), false)
 	sh.mu.Unlock()
 }
 
@@ -177,12 +188,12 @@ func (r *PGAssetResolver) putCachedIfEpoch(assetID int64, expectEpoch uint64, me
 	sh := r.shard(assetID)
 	sh.mu.Lock()
 	if sh.epoch == expectEpoch {
-		r.putCachedLocked(sh, assetID, meta, r.nowFn())
+		r.putCachedLocked(sh, assetID, meta, r.nowFn(), false)
 	}
 	sh.mu.Unlock()
 }
 
-func (r *PGAssetResolver) putCachedLocked(sh *assetCacheShard, assetID int64, meta AssetMeta, now time.Time) {
+func (r *PGAssetResolver) putCachedLocked(sh *assetCacheShard, assetID int64, meta AssetMeta, now time.Time, directOnly bool) {
 	if sh.items == nil {
 		sh.items = make(map[int64]*cachedAssetEntry, 64)
 	}
@@ -190,6 +201,11 @@ func (r *PGAssetResolver) putCachedLocked(sh *assetCacheShard, assetID int64, me
 		sh.order = list.New()
 	}
 	if existing, exists := sh.items[assetID]; exists {
+		// A late direct load never downgrades full technical metadata.
+		if directOnly {
+			return
+		}
+		existing.directOnly = false
 		existing.meta = meta
 		existing.storedAt = now
 		if existing.el != nil {
@@ -209,9 +225,10 @@ func (r *PGAssetResolver) putCachedLocked(sh *assetCacheShard, assetID int64, me
 		delete(sh.items, evict.assetID)
 	}
 	ent := &cachedAssetEntry{
-		assetID:  assetID,
-		meta:     meta,
-		storedAt: now,
+		directOnly: directOnly,
+		assetID:    assetID,
+		meta:       meta,
+		storedAt:   now,
 	}
 	ent.el = sh.order.PushFront(ent)
 	sh.items[assetID] = ent
@@ -292,21 +309,47 @@ func (r *PGAssetResolver) BackendForURI(storageURI string) (storage.Backend, err
 // ResolveAssetMeta returns pure AssetMeta (including StorageURI) from memory
 // cache or PostgreSQL without opening or touching any storage backend.
 func (r *PGAssetResolver) ResolveAssetMeta(ctx context.Context, assetID int64) (AssetMeta, error) {
-	if r == nil || r.pool == nil {
+	return r.resolveMeta(ctx, assetID, false)
+}
+
+// ResolveDirectMeta loads only fields used by original-file responses. The
+// existing LRU can upgrade this entry in place for remux or subtitles later.
+func (r *PGAssetResolver) ResolveDirectMeta(ctx context.Context, assetID int64) (AssetMeta, error) {
+	return r.resolveMeta(ctx, assetID, true)
+}
+
+func (r *PGAssetResolver) resolveMeta(ctx context.Context, assetID int64, direct bool) (AssetMeta, error) {
+	if r == nil || r.pool == nil || assetID <= 0 {
 		return AssetMeta{}, ErrAssetNotFound
 	}
-	if meta, _, ok := r.getCached(assetID); ok {
+	meta, startEpoch, ok := r.lookup(assetID, direct)
+	if ok {
 		return meta, nil
 	}
-
 	load := func(loadCtx context.Context) (AssetMeta, error) {
-		if meta, _, ok := r.getCached(assetID); ok {
+		if meta, _, ok := r.lookup(assetID, direct); ok {
 			return meta, nil
 		}
-		sh := r.shard(assetID)
-		sh.mu.Lock()
-		startEpoch := sh.epoch
-		sh.mu.Unlock()
+		if direct {
+			var m AssetMeta
+			err := r.pool.QueryRow(loadCtx, `
+				SELECT ma.id, ma.library_id, ma.rel_path, ma.mtime_ns, ma.container, ma.media_revision, l.storage_uri
+				FROM media_assets ma JOIN libraries l ON l.id=ma.library_id AND l.deleted_at IS NULL
+				WHERE ma.id=$1 AND ma.status='active'`, assetID).Scan(&m.AssetID, &m.LibraryID, &m.RelPath, &m.MtimeNS, &m.Container, &m.MediaRevision, &m.StorageURI)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return AssetMeta{}, ErrAssetNotFound
+			}
+			if err != nil {
+				return AssetMeta{}, err
+			}
+			sh := r.shard(assetID)
+			sh.mu.Lock()
+			if sh.epoch == startEpoch {
+				r.putCachedLocked(sh, assetID, m, r.nowFn(), true)
+			}
+			sh.mu.Unlock()
+			return m, nil
+		}
 
 		var batch pgx.Batch
 		batch.Queue(`
@@ -471,7 +514,7 @@ func (r *PGAssetResolver) ResolveAssetMeta(ctx context.Context, assetID int64) (
 	}
 
 	if r.flight != nil {
-		return r.flight.Do(ctx, assetID, load)
+		return r.flight.Do(ctx, assetFlightKey{assetID, startEpoch, direct}, load)
 	}
 	return load(ctx)
 }
@@ -534,7 +577,7 @@ func (r *PGAssetResolver) ResolveAssetLibraryID(ctx context.Context, assetID int
 	if r == nil || r.pool == nil || assetID <= 0 {
 		return 0, false
 	}
-	if meta, _, ok := r.getCached(assetID); ok && meta.LibraryID > 0 {
+	if meta, _, ok := r.lookup(assetID, true); ok && meta.LibraryID > 0 {
 		return meta.LibraryID, true
 	}
 

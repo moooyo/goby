@@ -18,7 +18,8 @@ const (
 type detailCacheEntry struct {
 	itemID    int64
 	libraryID int64
-	detail    *ItemDetail // immutable once stored
+	detail    *ItemDetail         // immutable once stored
+	delivery  *deliveryProjection // only while full detail is cold
 	storedAt  time.Time
 	estBytes  int64
 	elem      *list.Element
@@ -125,28 +126,32 @@ func (c *detailCache) Get(itemID int64) (*ItemDetail, bool) {
 // snapshot never exposes the cached tree outside catalog. The tree stays
 // immutable even after eviction; callers may read it after dropping sh.mu.
 func (c *detailCache) snapshot(itemID int64) (*ItemDetail, bool) {
+	detail, _, _ := c.lookup(itemID)
+	return detail, detail != nil
+}
+
+// Both projections share one LRU entry, TTL and invalidation epoch. A narrow
+// hit is never a hit for a caller that needs the complete media tree.
+func (c *detailCache) lookup(itemID int64) (*ItemDetail, *deliveryProjection, uint64) {
 	if c == nil || itemID <= 0 {
-		return nil, false
+		return nil, nil, 0
 	}
 	now := c.now()
 	sh := c.shard(itemID)
 	sh.mu.Lock()
-	ent, ok := sh.items[itemID]
-	if !ok {
-		sh.mu.Unlock()
-		return nil, false
+	defer sh.mu.Unlock()
+	ent := sh.items[itemID]
+	if ent == nil {
+		return nil, nil, sh.epoch
 	}
 	if c.ttl > 0 && now.Sub(ent.storedAt) >= c.ttl {
 		delete(sh.items, itemID)
 		sh.lru.Remove(ent.elem)
 		c.estBytes.Add(-ent.estBytes)
-		sh.mu.Unlock()
-		return nil, false
+		return nil, nil, sh.epoch
 	}
 	sh.lru.MoveToFront(ent.elem)
-	immutable := ent.detail
-	sh.mu.Unlock()
-	return immutable, true
+	return ent.detail, ent.delivery, sh.epoch
 }
 
 // GetSummary returns a lightweight copy of the cached ItemSummary without
@@ -181,25 +186,43 @@ func (c *detailCache) setInternal(detail *ItemDetail, expectedEpoch uint64, chec
 		stored = cloneItemDetail(detail)
 		stored.UserState = UserItemSummary{} // UserState is always overlaid per-user on read.
 	}
-	est := estimateItemDetailBytes(stored)
-	now := c.now()
+	c.publish(&detailCacheEntry{itemID: stored.ID, libraryID: stored.LibraryID, detail: stored,
+		estBytes: estimateItemDetailBytes(stored)}, expectedEpoch, checkEpoch)
+}
 
-	sh := c.shard(stored.ID)
+func (c *detailCache) publishDelivery(itemID int64, route *deliveryProjection, epoch uint64) {
+	if c == nil || route == nil || itemID <= 0 {
+		return
+	}
+	est := int64(unsafe.Sizeof(detailCacheEntry{}) + unsafe.Sizeof(*route) + 64)
+	est += int64(cap(route.assets)) * int64(unsafe.Sizeof(DeliveryAsset{}))
+	for _, a := range route.assets {
+		est += int64(len(a.RelPath) + len(a.Container))
+	}
+	for _, tag := range route.policy.Tags {
+		est += 16 + int64(len(tag))
+	}
+	c.publish(&detailCacheEntry{itemID: itemID, libraryID: route.policy.LibraryID, delivery: route, estBytes: est}, epoch, true)
+}
+
+func (c *detailCache) publish(ent *detailCacheEntry, expectedEpoch uint64, checkEpoch bool) {
+	ent.storedAt = c.now()
+	sh := c.shard(ent.itemID)
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
-
 	if checkEpoch && sh.epoch != expectedEpoch {
 		return
 	}
-
-	if ent, ok := sh.items[stored.ID]; ok {
-		delta := est - ent.estBytes
-		ent.libraryID = stored.LibraryID
-		ent.detail = stored
-		ent.storedAt = now
-		ent.estBytes = est
+	if old := sh.items[ent.itemID]; old != nil {
+		// A late delivery lookup must never downgrade a full load or extend its TTL.
+		if ent.delivery != nil {
+			return
+		}
+		ent.elem = old.elem
+		ent.elem.Value = ent
+		sh.items[ent.itemID] = ent
 		sh.lru.MoveToFront(ent.elem)
-		c.estBytes.Add(delta)
+		c.estBytes.Add(ent.estBytes - old.estBytes)
 		return
 	}
 	for len(sh.items) >= sh.cap {
@@ -212,16 +235,9 @@ func (c *detailCache) setInternal(detail *ItemDetail, expectedEpoch uint64, chec
 		sh.lru.Remove(back)
 		c.estBytes.Add(-old.estBytes)
 	}
-	ent := &detailCacheEntry{
-		itemID:    stored.ID,
-		libraryID: stored.LibraryID,
-		detail:    stored,
-		storedAt:  now,
-		estBytes:  est,
-	}
 	ent.elem = sh.lru.PushFront(ent)
-	sh.items[stored.ID] = ent
-	c.estBytes.Add(est)
+	sh.items[ent.itemID] = ent
+	c.estBytes.Add(ent.estBytes)
 }
 
 func (c *detailCache) InvalidateItem(itemID int64) {

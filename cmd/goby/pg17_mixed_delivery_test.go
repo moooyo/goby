@@ -299,24 +299,30 @@ func (s *mixedProjectionStore) FetchSearchDocsByItemIDs(ctx context.Context, ids
 }
 
 func mixedHTTPRange(ctx context.Context, client *http.Client, url, token string, media, buf []byte, off int) error {
-	end := off + len(buf) - 1
+	return checkHTTPRange(ctx, client, url, token, media[off:off+len(buf)-1], buf, off, len(media))
+}
+
+func checkHTTPRange(ctx context.Context, client *http.Client, url, token string, expected, buf []byte, off, size int) error {
+	end := off + len(expected)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("X-Emby-Token", token)
+	if token != "" {
+		req.Header.Set("X-Emby-Token", token)
+	}
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", off, end-1))
 	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		return fmt.Errorf("range transport failed (%T)", err)
 	}
 	defer resp.Body.Close()
-	want := fmt.Sprintf("bytes %d-%d/%d", off, end-1, len(media))
+	want := fmt.Sprintf("bytes %d-%d/%d", off, end-1, size)
 	if resp.StatusCode != 206 || resp.Header.Get("Content-Range") != want {
 		return fmt.Errorf("range %s: status=%d header=%q", want, resp.StatusCode, resp.Header.Get("Content-Range"))
 	}
 	n, err := io.ReadFull(resp.Body, buf)
-	if err != io.ErrUnexpectedEOF || n != end-off || !bytes.Equal(buf[:n], media[off:end]) {
+	if err != io.ErrUnexpectedEOF || n != end-off || !bytes.Equal(buf[:n], expected) {
 		return fmt.Errorf("range %s: bad body length=%d err=%v", want, n, err)
 	}
 	return nil

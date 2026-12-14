@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
@@ -22,9 +23,62 @@ import (
 // a confined *os.File), http.ServeContent receives *os.File directly so net/http
 // preserves kernel sendfile(2) zero-copy for both full and bounded HTTP 206 ranges.
 func (s *Service) ServeDirect(ctx context.Context, w http.ResponseWriter, r *http.Request, assetID int64) error {
-	asset, backend, err := s.resolveAsset(ctx, assetID)
+	return s.serveOriginal(ctx, w, r, assetID, ticket.Claims{}, false)
+}
+
+// ServeDownload serves the original asset bytes as an RFC 5987 attachment with
+// zero-copy HTTP Range / sendfile(2) support.
+func (s *Service) ServeDownload(ctx context.Context, w http.ResponseWriter, r *http.Request, assetID int64) error {
+	return s.serveOriginal(ctx, w, r, assetID, ticket.Claims{}, true)
+}
+
+type directResolver interface {
+	storage.BackendOpener
+	ResolveDirectMeta(context.Context, int64) (AssetMeta, error)
+}
+
+// Direct and download routes use the same snapshot for revision validation,
+// file name, storage location and response headers. Resolve after admission:
+// a waiting range must not reuse a revision checked before queueing.
+func (s *Service) serveOriginal(ctx context.Context, w http.ResponseWriter, r *http.Request, assetID int64, claims ticket.Claims, download bool) error {
+	if assetID <= 0 {
+		return ErrInvalidRequest
+	}
+	var asset AssetMeta
+	var backend storage.Backend
+	var err error
+	resolver, projected := s.assets.(directResolver)
+	if projected {
+		asset, err = resolver.ResolveDirectMeta(ctx, assetID)
+	} else {
+		asset, backend, err = s.resolveAsset(ctx, assetID)
+	}
 	if err != nil {
 		return err
+	}
+	if asset.RelPath == "" || asset.AssetID != assetID {
+		return ErrAssetNotFound
+	}
+	if err := validateTicketAssetRevision(claims, asset); err != nil {
+		return err
+	}
+	if projected {
+		backend, err = resolver.BackendForURI(asset.StorageURI)
+		if err != nil {
+			return mapStorageError(err)
+		}
+		if backend == nil {
+			return ErrAssetNotFound
+		}
+	}
+	if download {
+		name := path.Base(asset.RelPath)
+		if name == "" || name == "." || name == "/" {
+			name = fmt.Sprintf("media-%d", assetID)
+		}
+		w.Header().Set("Content-Disposition", formatAttachmentDisposition(name))
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Cache-Control", "private, no-store")
 	}
 
 	var (
@@ -77,23 +131,6 @@ func (s *Service) ServeDirect(ctx context.Context, w http.ResponseWriter, r *htt
 	name := path.Base(asset.RelPath)
 	http.ServeContent(w, r, name, modTime, rs)
 	return nil
-}
-
-// ServeDownload serves the original asset bytes as an RFC 5987 attachment with
-// zero-copy HTTP Range / sendfile(2) support.
-func (s *Service) ServeDownload(ctx context.Context, w http.ResponseWriter, r *http.Request, assetID int64) error {
-	asset, err := s.resolveAssetMeta(ctx, assetID)
-	if err != nil {
-		return err
-	}
-	name := path.Base(asset.RelPath)
-	if name == "" || name == "." || name == "/" {
-		name = fmt.Sprintf("media-%d", assetID)
-	}
-	w.Header().Set("Content-Disposition", formatAttachmentDisposition(name))
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Cache-Control", "private, no-store")
-	return s.ServeDirect(ctx, w, r, assetID)
 }
 
 func formatAttachmentDisposition(filename string) string {
