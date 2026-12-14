@@ -374,10 +374,12 @@ func (p *Pool) runJobWithFDs(
 				goto handleCancel
 			}
 			if res.err != nil {
-				// If the helper closed outW cleanly with EOF before emitting any
-				// bytes, stay in the loop so its OpErr (including FallbackOK) or
-				// crash EOF on respCh is observed instead of canceling.
-				if outputHitEOF.Load() && !emittedAny.Load() && !ctrlDone {
+				// If the helper already delivered its terminal control frame
+				// (OpErr/OpDone), or closed outW cleanly with EOF before emitting
+				// any bytes (e.g. right before sending OpErr{FallbackOK: true}),
+				// stay in the loop so normal completion returns helperErrPay
+				// (including FallbackError) without misrouting into handleCancel.
+				if ctrlDone || (outputHitEOF.Load() && !emittedAny.Load()) {
 					continue
 				}
 				goto handleCancel

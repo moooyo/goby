@@ -725,6 +725,37 @@ func TestPoolFallbackWhenHelperAbsentOrDeclines(t *testing.T) {
 			t.Fatalf("expected warm helper retained after FallbackOK, got %+v", st)
 		}
 	})
+
+	t.Run("FallbackOK arriving before consumer EOF error still returns ErrFallbackRequired", func(t *testing.T) {
+		pool, _ := newMockPool(t, 1, 256, false, time.Second)
+		err := pool.RunJob(context.Background(), helperwire.JobStartPayload{
+			JobID:            "fallback-ctrl-first",
+			Mode:             "window_cmaf",
+			InputMode:        "range_url",
+			InputURL:         "http://127.0.0.1:9999/media.mkv",
+			VideoStreamIndex: 0,
+			AudioStreamIndex: -1,
+			VideoCodec:       "h264",
+			SourceCodec:      "h264",
+		}, nil, func(r io.Reader) (bool, error) {
+			var buf [16]byte
+			_, rerr := r.Read(buf[:])
+			// Delay returning the consumer EOF error so OpErr{FallbackOK: true}
+			// is guaranteed to be processed first (ctrlDone=true before consumeDone).
+			time.Sleep(25 * time.Millisecond)
+			if rerr == nil {
+				rerr = io.EOF
+			}
+			return false, fmt.Errorf("read cmaf init: %w", rerr)
+		})
+		if !errors.Is(err, ErrFallbackRequired) {
+			t.Fatalf("err = %v, want ErrFallbackRequired", err)
+		}
+		st := pool.Stats()
+		if st.FallbackJobs != 1 || st.WarmReady != 1 || st.Respawns != 0 {
+			t.Fatalf("expected warm helper retained after ctrl-first FallbackOK, got %+v", st)
+		}
+	})
 }
 
 func TestDualLaneEngineIsolation(t *testing.T) {
