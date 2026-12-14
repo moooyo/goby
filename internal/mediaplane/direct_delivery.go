@@ -37,6 +37,29 @@ type directResolver interface {
 	ResolveDirectMeta(context.Context, int64) (AssetMeta, error)
 }
 
+// Share only overlapping remote size probes. The backend instance is part of
+// the key so a replaced mount never joins the previous instance's operation.
+// Do not cache a completed Stat or share a seek cursor between responses.
+type originSizeKey struct {
+	backend  storage.Backend
+	assetID  int64
+	revision int32
+	path     string
+}
+
+func (s *Service) originSize(ctx context.Context, backend storage.Backend, asset AssetMeta) (int64, error) {
+	stat := func(work context.Context) (int64, error) {
+		st, err := backend.Stat(work, asset.RelPath)
+		return st.Size, err
+	}
+	switch backend.(type) {
+	case *storage.WebDAVBackend, *storage.S3Backend:
+		return s.originSizes.Do(ctx, originSizeKey{backend, asset.AssetID, asset.MediaRevision, asset.RelPath}, stat)
+	default:
+		return stat(ctx)
+	}
+}
+
 // Direct and download routes use the same snapshot for revision validation,
 // file name, storage location and response headers. Resolve after admission:
 // a waiting range must not reuse a revision checked before queueing.
@@ -93,12 +116,12 @@ func (s *Service) serveOriginal(ctx context.Context, w http.ResponseWriter, r *h
 		}
 		rs, closer, size = rsc, rsc, sz
 	} else if s.blockCache != nil {
-		st, statErr := backend.Stat(ctx, asset.RelPath)
+		sz, statErr := s.originSize(ctx, backend, asset)
 		if statErr != nil {
 			return mapStorageError(statErr)
 		}
-		bcra := s.blockCache.WrapReaderAt(ctx, asset.AssetID, asset.MediaRevision, st.Size, backend, asset.RelPath)
-		closer, size = bcra, st.Size
+		bcra := s.blockCache.WrapReaderAt(ctx, asset.AssetID, asset.MediaRevision, sz, backend, asset.RelPath)
+		closer, size = bcra, sz
 		var reader io.ReaderAt = bcra
 		if probe := directProbe(bcra, r); probe != nil {
 			reader = probe

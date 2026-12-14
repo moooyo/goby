@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -575,6 +576,14 @@ func (r *PGRepository) loadExistingAssetBindingsTx(
 	for start := 0; start < len(sortedPaths); start += maxBulkUnnestRows {
 		chunk := sortedPaths[start:min(start+maxBulkUnnestRows, len(sortedPaths))]
 		rows, err := tx.Query(ctx, `
+			WITH locked AS MATERIALIZED (
+				SELECT a.id, a.rel_path, a.version_id, a.part_index, a.source_key
+				FROM media_assets a
+				WHERE a.library_id = $1
+				  AND a.rel_path = ANY($2::text[])
+				ORDER BY a.id ASC
+				FOR UPDATE
+			)
 			SELECT
 				a.id,
 				a.rel_path,
@@ -593,15 +602,12 @@ func (r *PGRepository) loadExistingAssetBindingsTx(
 					(SELECT jsonb_object_agg(e.provider, e.ext_id) FROM catalog_item_external_ids e WHERE e.item_id = ci.id),
 					'{}'::jsonb
 				)::text
-			FROM media_assets a
+			FROM locked a
 			LEFT JOIN media_versions v ON v.id = a.version_id
 			LEFT JOIN catalog_items ci ON ci.id = v.item_id
 			LEFT JOIN catalog_orderings co ON co.item_id = ci.id AND co.scheme = 'aired'
 			LEFT JOIN catalog_items p ON p.id = co.parent_id
-			WHERE a.library_id = $1
-			  AND a.rel_path = ANY($2::text[])
-			ORDER BY a.id ASC
-			FOR UPDATE OF a`,
+			ORDER BY a.id ASC`,
 			libraryID, chunk,
 		)
 		if err != nil {
@@ -778,7 +784,9 @@ func (r *PGRepository) upsertAssetsBulkTx(
 		}
 	}
 
-	// 2. Bulk UNNEST persist Stage-1 external IDs (normal + non-conflicting preserved items).
+	// 2-4. Pipeline external IDs, catalog_orderings, and media_versions into a
+	// single pgx.Batch round-trip whenever possible while preserving strict
+	// deterministic lock order (external_ids -> catalog_metadata -> orderings -> versions).
 	extByItem := resolveBulkExternalIDs(graph.externalIDsByKey, itemIDByKey)
 	for _, pw := range preservedAssets {
 		if affectedItemIDs != nil && pw.Binding.ItemID > 0 {
@@ -788,25 +796,17 @@ func (r *PGRepository) upsertAssetsBulkTx(
 			extByItem = mergeExternalIDsByItem(extByItem, pw.Binding.ItemID, pw.Asset.Parsed.ExternalIDs)
 		}
 	}
-	if len(extByItem) > 0 {
-		if err := r.bulkUpsertItemExternalIDs(ctx, tx, extByItem); err != nil {
-			return nil, err
-		}
+
+	var orderings []bulkCatalogOrdering
+	if len(graph.entries) > 0 {
+		orderings = resolveBulkCatalogOrderings(graph.orderingSpecs, itemIDByKey)
 	}
 
-	if len(graph.entries) > 0 {
-		// 3. Bulk UNNEST upsert all catalog_orderings (seasons, episodes, tracks).
-		if orderings := resolveBulkCatalogOrderings(graph.orderingSpecs, itemIDByKey); len(orderings) > 0 {
-			if err := r.bulkUpsertCatalogOrderings(ctx, tx, orderings); err != nil {
-				return nil, err
-			}
-		}
-
-		// 4. Bulk lookup (only for pre-existing leaf items) + UNNEST insert media_versions.
-		versionIDByKey, err = r.bulkEnsureMediaVersions(ctx, tx, graph.entries, itemIDByKey, insertedByKey)
-		if err != nil {
-			return nil, err
-		}
+	versionIDByKey, err = r.pipelinePostItemWritesTx(
+		ctx, tx, extByItem, orderings, graph.entries, itemIDByKey, insertedByKey,
+	)
+	if err != nil {
+		return nil, err
 	}
 
 	// 5. Bulk UNNEST upsert all physical media_assets (normal + preserved) in deterministic rel_path order.
@@ -918,11 +918,9 @@ func (r *PGRepository) upsertAssetsBulkTx(
 	}
 	queueBulkContainerChapters(pgBatch, chapCols)
 
-	if err := execPGXBatchTx(ctx, tx, pgBatch); err != nil {
-		return nil, err
-	}
-
-	// 7. Refresh container_item_counts once for all touched series, seasons, and albums.
+	// 7. Collect UpsertedRecords and pipeline container_item_counts refresh into
+	//    the same pgx.Batch round-trip (depends only on catalog_items and
+	//    catalog_orderings written in steps 1-3).
 	var touchedContainers []int64
 	records := make([]UpsertedRecord, 0, len(graph.entries)+len(preservedAssets))
 	for _, e := range graph.entries {
@@ -972,9 +970,11 @@ func (r *PGRepository) upsertAssetsBulkTx(
 		})
 	}
 	if len(touchedContainers) > 0 {
-		if err := r.refreshContainerItemCountsTx(ctx, tx, touchedContainers); err != nil {
-			return nil, err
-		}
+		queueRefreshContainerItemCounts(pgBatch, touchedContainers)
+	}
+
+	if err := execPGXBatchTx(ctx, tx, pgBatch); err != nil {
+		return nil, err
 	}
 
 	return records, nil
@@ -1030,12 +1030,16 @@ func (r *PGRepository) bulkUpsertCatalogItems(
 				sort_title   = COALESCE(NULLIF(catalog_items.sort_title, ''), EXCLUDED.sort_title),
 				release_year = COALESCE(catalog_items.release_year, EXCLUDED.release_year),
 				updated_at   = now()
+			WHERE (catalog_items.title = '' AND EXCLUDED.title <> '')
+			   OR (catalog_items.sort_title = '' AND EXCLUDED.sort_title <> '')
+			   OR (catalog_items.release_year IS NULL AND EXCLUDED.release_year IS NOT NULL)
 			RETURNING canonical_key, kind, id, (xmax = 0)`,
 			libraryID, kinds, canonicalKeys, titles, sortTitles, years,
 		)
 		if err != nil {
 			return nil, nil, err
 		}
+		returnedCount := 0
 		for rows.Next() {
 			var ck, kind string
 			var id int64
@@ -1044,6 +1048,7 @@ func (r *PGRepository) bulkUpsertCatalogItems(
 				rows.Close()
 				return nil, nil, err
 			}
+			returnedCount++
 			idByKey[ck] = id
 			insertedByKey[ck] = inserted
 			if affectedItemIDs != nil && id > 0 {
@@ -1056,6 +1061,47 @@ func (r *PGRepository) bulkUpsertCatalogItems(
 		rows.Close()
 		if err := rows.Err(); err != nil {
 			return nil, nil, err
+		}
+
+		// When existing items matched without needing any column update, the filtered
+		// DO UPDATE skipped heap/index writes; resolve their IDs via a read-only lookup.
+		if returnedCount < n {
+			missingKeys := make([]string, 0, n-returnedCount)
+			for _, ck := range canonicalKeys {
+				if _, ok := idByKey[ck]; !ok {
+					missingKeys = append(missingKeys, ck)
+				}
+			}
+			if len(missingKeys) > 0 {
+				exRows, err := tx.Query(ctx, `
+					SELECT canonical_key, id
+					FROM catalog_items
+					WHERE library_id = $1
+					  AND deleted_at IS NULL
+					  AND canonical_key = ANY($2::text[])`,
+					libraryID, missingKeys,
+				)
+				if err != nil {
+					return nil, nil, err
+				}
+				for exRows.Next() {
+					var ck string
+					var id int64
+					if err := exRows.Scan(&ck, &id); err != nil {
+						exRows.Close()
+						return nil, nil, err
+					}
+					idByKey[ck] = id
+					insertedByKey[ck] = false
+					if affectedItemIDs != nil && id > 0 {
+						*affectedItemIDs = append(*affectedItemIDs, id)
+					}
+				}
+				exRows.Close()
+				if err := exRows.Err(); err != nil {
+					return nil, nil, err
+				}
+			}
 		}
 	}
 
@@ -1081,15 +1127,7 @@ func mergeExternalIDsByItem(dst map[int64]map[string]string, itemID int64, raw m
 	return dst
 }
 
-// bulkUpsertItemExternalIDs persists Stage-1 provider IDs for multiple items in
-// deterministic (item_id ASC, provider ASC) lock order into both
-// catalog_item_external_ids and catalog_metadata.external_ids JSONB (using
-// text-cast JSON for pgx SimpleProtocol safety).
-func (r *PGRepository) bulkUpsertItemExternalIDs(
-	ctx context.Context,
-	tx pgx.Tx,
-	extByItem map[int64]map[string]string,
-) error {
+func queueBulkItemExternalIDs(pgBatch *pgx.Batch, extByItem map[int64]map[string]string) error {
 	if len(extByItem) == 0 {
 		return nil
 	}
@@ -1140,44 +1178,38 @@ func (r *PGRepository) bulkUpsertItemExternalIDs(
 
 	for start := 0; start < len(pairItemIDs); start += maxBulkUnnestRows {
 		end := min(start+maxBulkUnnestRows, len(pairItemIDs))
-		if _, err := tx.Exec(ctx, `
+		pgBatch.Queue(`
 			INSERT INTO catalog_item_external_ids (item_id, provider, ext_id)
 			SELECT iid, p, e
 			FROM unnest($1::bigint[], $2::text[], $3::text[]) AS u(iid, p, e)
 			ON CONFLICT (item_id, provider) DO UPDATE SET
-				ext_id = EXCLUDED.ext_id`,
+				ext_id = EXCLUDED.ext_id
+			WHERE catalog_item_external_ids.ext_id IS DISTINCT FROM EXCLUDED.ext_id`,
 			pairItemIDs[start:end], providers[start:end], extIDs[start:end],
-		); err != nil {
-			return err
-		}
+		)
 	}
 
 	for start := 0; start < len(metaItemIDs); start += maxBulkUnnestRows {
 		end := min(start+maxBulkUnnestRows, len(metaItemIDs))
-		if _, err := tx.Exec(ctx, `
+		pgBatch.Queue(`
 			INSERT INTO catalog_metadata (item_id, external_ids, updated_at)
 			SELECT iid, ext::jsonb, now()
 			FROM unnest($1::bigint[], $2::text[]) AS u(iid, ext)
 			ON CONFLICT (item_id) DO UPDATE SET
 				external_ids = COALESCE(catalog_metadata.external_ids, '{}'::jsonb) || EXCLUDED.external_ids,
-				updated_at   = now()`,
+				updated_at   = now()
+			WHERE COALESCE(catalog_metadata.external_ids, '{}'::jsonb)
+				IS DISTINCT FROM (COALESCE(catalog_metadata.external_ids, '{}'::jsonb) || EXCLUDED.external_ids)`,
 			metaItemIDs[start:end], metaJSONs[start:end],
-		); err != nil {
-			return err
-		}
+		)
 	}
 	return nil
 }
 
-func (r *PGRepository) bulkUpsertCatalogOrderings(
-	ctx context.Context,
-	tx pgx.Tx,
-	orderings []bulkCatalogOrdering,
-) error {
+func queueBulkCatalogOrderings(pgBatch *pgx.Batch, orderings []bulkCatalogOrdering) {
 	if len(orderings) == 0 {
-		return nil
+		return
 	}
-
 	for start := 0; start < len(orderings); start += maxBulkUnnestRows {
 		chunk := orderings[start:min(start+maxBulkUnnestRows, len(orderings))]
 		n := len(chunk)
@@ -1196,7 +1228,7 @@ func (r *PGRepository) bulkUpsertCatalogOrderings(
 			itemNums[i] = o.ItemNum
 		}
 
-		if _, err := tx.Exec(ctx, `
+		pgBatch.Queue(`
 			INSERT INTO catalog_orderings (item_id, scheme, parent_id, series_id, group_num, item_num)
 			SELECT iid, sch, pid, sid, gn, inum
 			FROM unnest(
@@ -1206,80 +1238,29 @@ func (r *PGRepository) bulkUpsertCatalogOrderings(
 				parent_id = EXCLUDED.parent_id,
 				series_id = EXCLUDED.series_id,
 				group_num = EXCLUDED.group_num,
-				item_num  = EXCLUDED.item_num`,
+				item_num  = EXCLUDED.item_num
+			WHERE catalog_orderings.parent_id IS DISTINCT FROM EXCLUDED.parent_id
+			   OR catalog_orderings.series_id IS DISTINCT FROM EXCLUDED.series_id
+			   OR catalog_orderings.group_num IS DISTINCT FROM EXCLUDED.group_num
+			   OR catalog_orderings.item_num  IS DISTINCT FROM EXCLUDED.item_num`,
 			itemIDs, schemes, parentIDs, seriesIDs, groupNums, itemNums,
-		); err != nil {
-			return err
-		}
+		)
 	}
-	return nil
 }
 
-func (r *PGRepository) bulkEnsureMediaVersions(
-	ctx context.Context,
-	tx pgx.Tx,
+type pendingMediaVersion struct {
+	itemID    int64
+	label     string
+	isDefault bool
+}
+
+func collectPendingMediaVersions(
 	entries []bulkLogicalEntry,
 	itemIDByKey map[string]int64,
-	insertedByKey map[string]bool,
-) (map[versionCacheKey]int64, error) {
-	existingVer := make(map[versionCacheKey]int64, len(entries))
-	itemsWithAnyVer := make(map[int64]bool, len(entries))
-
-	// Only query pre-existing media_versions for leaf items that already existed
-	// prior to this transaction; freshly inserted items (xmax = 0) have none.
-	seenPreExisting := make(map[int64]struct{})
-	var preExistingItemIDs []int64
-	for _, e := range entries {
-		if insertedByKey[e.ItemKey] {
-			continue
-		}
-		iid := itemIDByKey[e.ItemKey]
-		if iid <= 0 {
-			continue
-		}
-		if _, dup := seenPreExisting[iid]; dup {
-			continue
-		}
-		seenPreExisting[iid] = struct{}{}
-		preExistingItemIDs = append(preExistingItemIDs, iid)
-	}
-	if len(preExistingItemIDs) > 0 {
-		sort.Slice(preExistingItemIDs, func(i, j int) bool { return preExistingItemIDs[i] < preExistingItemIDs[j] })
-		for start := 0; start < len(preExistingItemIDs); start += maxBulkUnnestRows {
-			end := min(start+maxBulkUnnestRows, len(preExistingItemIDs))
-			vRows, err := tx.Query(ctx, `
-				SELECT item_id, label, min(id)
-				FROM media_versions
-				WHERE item_id = ANY($1::bigint[])
-				GROUP BY item_id, label`,
-				preExistingItemIDs[start:end],
-			)
-			if err != nil {
-				return nil, err
-			}
-			for vRows.Next() {
-				var iid, vid int64
-				var lbl string
-				if err := vRows.Scan(&iid, &lbl, &vid); err != nil {
-					vRows.Close()
-					return nil, err
-				}
-				existingVer[versionCacheKey{itemID: iid, label: lbl}] = vid
-				itemsWithAnyVer[iid] = true
-			}
-			vRows.Close()
-			if err := vRows.Err(); err != nil {
-				return nil, err
-			}
-		}
-	}
-
-	type pendingVersion struct {
-		itemID    int64
-		label     string
-		isDefault bool
-	}
-	var insVersions []pendingVersion
+	existingVer map[versionCacheKey]int64,
+	itemsWithAnyVer map[int64]bool,
+) []pendingMediaVersion {
+	var insVersions []pendingMediaVersion
 	queuedVer := make(map[versionCacheKey]struct{}, len(entries))
 	for _, e := range entries {
 		iid := itemIDByKey[e.ItemKey]
@@ -1296,56 +1277,123 @@ func (r *PGRepository) bulkEnsureMediaVersions(
 		queuedVer[key] = struct{}{}
 		isDef := !itemsWithAnyVer[iid]
 		itemsWithAnyVer[iid] = true
-		insVersions = append(insVersions, pendingVersion{
+		insVersions = append(insVersions, pendingMediaVersion{
 			itemID:    iid,
 			label:     e.VersionLabel,
 			isDefault: isDef,
 		})
 	}
-	if len(insVersions) > 0 {
+	if len(insVersions) > 1 {
 		sort.Slice(insVersions, func(i, j int) bool {
 			if insVersions[i].itemID != insVersions[j].itemID {
 				return insVersions[i].itemID < insVersions[j].itemID
 			}
 			return insVersions[i].label < insVersions[j].label
 		})
-		for start := 0; start < len(insVersions); start += maxBulkUnnestRows {
-			chunk := insVersions[start:min(start+maxBulkUnnestRows, len(insVersions))]
-			insItemIDs := make([]int64, len(chunk))
-			insLabels := make([]string, len(chunk))
-			insDefaults := make([]bool, len(chunk))
-			for i, pv := range chunk {
-				insItemIDs[i] = pv.itemID
-				insLabels[i] = pv.label
-				insDefaults[i] = pv.isDefault
-			}
-			ivRows, err := tx.Query(ctx, `
-				INSERT INTO media_versions (item_id, label, is_default)
-				SELECT iid, lbl, is_def
-				FROM unnest($1::bigint[], $2::text[], $3::boolean[]) AS u(iid, lbl, is_def)
-				ON CONFLICT (item_id, label) DO UPDATE SET label = EXCLUDED.label
-				RETURNING item_id, label, id`,
-				insItemIDs, insLabels, insDefaults,
-			)
-			if err != nil {
-				return nil, err
-			}
-			for ivRows.Next() {
-				var iid, vid int64
-				var lbl string
-				if err := ivRows.Scan(&iid, &lbl, &vid); err != nil {
-					ivRows.Close()
-					return nil, err
-				}
-				existingVer[versionCacheKey{itemID: iid, label: lbl}] = vid
-			}
-			ivRows.Close()
-			if err := ivRows.Err(); err != nil {
-				return nil, err
-			}
+	}
+	return insVersions
+}
+
+func queueInsertMediaVersions(pgBatch *pgx.Batch, insVersions []pendingMediaVersion, readVersions func(pgx.Rows) error) {
+	for start := 0; start < len(insVersions); start += maxBulkUnnestRows {
+		chunk := insVersions[start:min(start+maxBulkUnnestRows, len(insVersions))]
+		insItemIDs := make([]int64, len(chunk))
+		insLabels := make([]string, len(chunk))
+		insDefaults := make([]bool, len(chunk))
+		for i, pv := range chunk {
+			insItemIDs[i] = pv.itemID
+			insLabels[i] = pv.label
+			insDefaults[i] = pv.isDefault
 		}
+		pgBatch.Queue(`
+			INSERT INTO media_versions (item_id, label, is_default)
+			SELECT iid, lbl, is_def
+			FROM unnest($1::bigint[], $2::text[], $3::boolean[]) AS u(iid, lbl, is_def)
+			ON CONFLICT (item_id, label) DO UPDATE SET label = EXCLUDED.label
+			RETURNING item_id, label, id`,
+			insItemIDs, insLabels, insDefaults,
+		).Query(readVersions)
+	}
+}
+
+// pipelinePostItemWritesTx pipelines Stage-1 external IDs, catalog_orderings,
+// and media_versions into a single pgx.Batch round-trip for cold batches (and
+// at most two round-trips when pre-existing leaf items require new versions).
+func (r *PGRepository) pipelinePostItemWritesTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	extByItem map[int64]map[string]string,
+	orderings []bulkCatalogOrdering,
+	entries []bulkLogicalEntry,
+	itemIDByKey map[string]int64,
+	insertedByKey map[string]bool,
+) (map[versionCacheKey]int64, error) {
+	pgBatch := &pgx.Batch{}
+	if err := queueBulkItemExternalIDs(pgBatch, extByItem); err != nil {
+		return nil, err
+	}
+	queueBulkCatalogOrderings(pgBatch, orderings)
+
+	if len(entries) == 0 {
+		if err := execPGXBatchTx(ctx, tx, pgBatch); err != nil {
+			return nil, err
+		}
+		return nil, nil
 	}
 
+	existingVer := make(map[versionCacheKey]int64, len(entries))
+	itemsWithAnyVer := make(map[int64]bool, len(entries))
+
+	seenPreExisting := make(map[int64]struct{})
+	var preExistingItemIDs []int64
+	for _, e := range entries {
+		if insertedByKey[e.ItemKey] {
+			continue
+		}
+		iid := itemIDByKey[e.ItemKey]
+		if iid <= 0 {
+			continue
+		}
+		if _, dup := seenPreExisting[iid]; dup {
+			continue
+		}
+		seenPreExisting[iid] = struct{}{}
+		preExistingItemIDs = append(preExistingItemIDs, iid)
+	}
+
+	// Both SELECT and INSERT RETURNING yield (item_id, label, id). Bind the
+	// consumer to each queued query; no separate count of preceding writes.
+	readVersions := func(rows pgx.Rows) error {
+		for rows.Next() {
+			var k versionCacheKey
+			var id int64
+			if err := rows.Scan(&k.itemID, &k.label, &id); err != nil {
+				return err
+			}
+			existingVer[k] = id
+			itemsWithAnyVer[k.itemID] = true
+		}
+		return rows.Err()
+	}
+	if len(preExistingItemIDs) > 0 {
+		slices.Sort(preExistingItemIDs)
+		for start := 0; start < len(preExistingItemIDs); start += maxBulkUnnestRows {
+			end := min(start+maxBulkUnnestRows, len(preExistingItemIDs))
+			pgBatch.Queue(`SELECT item_id, label, min(id) FROM media_versions
+				WHERE item_id = ANY($1::bigint[]) GROUP BY item_id, label`, preExistingItemIDs[start:end]).Query(readVersions)
+		}
+		if err := tx.SendBatch(ctx, pgBatch).Close(); err != nil {
+			return nil, err
+		}
+		pgBatch = &pgx.Batch{}
+	}
+	insVersions := collectPendingMediaVersions(entries, itemIDByKey, existingVer, itemsWithAnyVer)
+	queueInsertMediaVersions(pgBatch, insVersions, readVersions)
+	if pgBatch.Len() > 0 {
+		if err := tx.SendBatch(ctx, pgBatch).Close(); err != nil {
+			return nil, err
+		}
+	}
 	return existingVer, nil
 }
 
@@ -1507,7 +1555,10 @@ func queueBulkPlayableSegments(pgBatch *pgx.Batch, segments []bulkPlayableSegmen
 			ON CONFLICT (version_id, part_index) DO UPDATE SET
 				asset_id = EXCLUDED.asset_id,
 				start_ms = EXCLUDED.start_ms,
-				end_ms   = EXCLUDED.end_ms`,
+				end_ms   = EXCLUDED.end_ms
+			WHERE playable_segments.asset_id IS DISTINCT FROM EXCLUDED.asset_id
+			   OR playable_segments.start_ms IS DISTINCT FROM EXCLUDED.start_ms
+			   OR playable_segments.end_ms   IS DISTINCT FROM EXCLUDED.end_ms`,
 			segVerIDs, segParts, segAssetIDs, segStarts, segEnds,
 		)
 	}
@@ -1657,8 +1708,43 @@ type bulkMediaStreamColumns struct {
 	blobKeys       []string
 }
 
+func (cols *bulkMediaStreamColumns) reserve(n int) {
+	if n <= 0 {
+		return
+	}
+	cols.assetIDs = make([]int64, 0, n)
+	cols.indices = make([]int, 0, n)
+	cols.kinds = make([]string, 0, n)
+	cols.codecs = make([]string, 0, n)
+	cols.profiles = make([]string, 0, n)
+	cols.codecLevels = make([]int, 0, n)
+	cols.bitDepths = make([]int16, 0, n)
+	cols.chromas = make([]string, 0, n)
+	cols.widths = make([]int, 0, n)
+	cols.heights = make([]int, 0, n)
+	cols.bitrates = make([]int64, 0, n)
+	cols.frameRates = make([]float32, 0, n)
+	cols.interlaced = make([]bool, 0, n)
+	cols.colorSpaces = make([]string, 0, n)
+	cols.colorTransfers = make([]string, 0, n)
+	cols.dvProfiles = make([]int16, 0, n)
+	cols.channels = make([]int16, 0, n)
+	cols.channelLayouts = make([]string, 0, n)
+	cols.sampleRates = make([]int, 0, n)
+	cols.languages = make([]string, 0, n)
+	cols.titles = make([]string, 0, n)
+	cols.isDefaults = make([]bool, 0, n)
+	cols.isForced = make([]bool, 0, n)
+	cols.isExternal = make([]bool, 0, n)
+	cols.blobKeys = make([]string, 0, n)
+}
+
 func (cols *bulkMediaStreamColumns) appendEmbeddedStreams(assetID int64, streams []probe.StreamFacts) int {
-	seenIdxPos := make(map[int]int, len(streams))
+	if len(streams) == 0 {
+		return -1
+	}
+	basePos := len(cols.assetIDs)
+	var seenIdxPos map[int]int
 	maxIdx := -1
 	for si, st := range streams {
 		if st.Kind != probe.KindVideo && st.Kind != probe.KindAudio && st.Kind != probe.KindSubtitle {
@@ -1668,40 +1754,57 @@ func (cols *bulkMediaStreamColumns) appendEmbeddedStreams(assetID int64, streams
 		if idx < 0 {
 			idx = si
 		}
-		if idx > maxIdx {
-			maxIdx = idx
-		}
 		codec := st.Codec
 		if codec == "" {
 			codec = "unknown"
 		}
-		if pos, dup := seenIdxPos[idx]; dup {
-			cols.kinds[pos] = string(st.Kind)
-			cols.codecs[pos] = codec
-			cols.profiles[pos] = st.Profile
-			cols.codecLevels[pos] = max(st.CodecLevel, 0)
-			cols.bitDepths[pos] = int16(st.BitDepth)
-			cols.chromas[pos] = st.Chroma
-			cols.widths[pos] = st.Width
-			cols.heights[pos] = st.Height
-			cols.bitrates[pos] = max(st.BitrateBPS, int64(0))
-			cols.frameRates[pos] = max(st.FrameRate, float32(0))
-			cols.interlaced[pos] = st.Interlaced
-			cols.colorSpaces[pos] = st.ColorSpace
-			cols.colorTransfers[pos] = st.ColorTransfer
-			cols.dvProfiles[pos] = int16(st.DVProfile)
-			cols.channels[pos] = int16(st.Channels)
-			cols.channelLayouts[pos] = st.ChannelLayout
-			cols.sampleRates[pos] = st.SampleRate
-			cols.languages[pos] = st.Language
-			cols.titles[pos] = st.Title
-			cols.isDefaults[pos] = st.IsDefault
-			cols.isForced[pos] = st.IsForced
-			cols.isExternal[pos] = false
-			cols.blobKeys[pos] = ""
+
+		// Fast path: stream indices are normally strictly ascending (0, 1, 2, ...),
+		// so idx > maxIdx guarantees uniqueness without allocating a per-asset map.
+		dupPos := -1
+		if idx <= maxIdx {
+			if seenIdxPos == nil {
+				seenIdxPos = make(map[int]int, len(streams))
+				for p := basePos; p < len(cols.assetIDs); p++ {
+					seenIdxPos[cols.indices[p]] = p
+				}
+			}
+			if pos, dup := seenIdxPos[idx]; dup {
+				dupPos = pos
+			}
+		} else {
+			maxIdx = idx
+		}
+
+		if dupPos >= 0 {
+			cols.kinds[dupPos] = string(st.Kind)
+			cols.codecs[dupPos] = codec
+			cols.profiles[dupPos] = st.Profile
+			cols.codecLevels[dupPos] = max(st.CodecLevel, 0)
+			cols.bitDepths[dupPos] = int16(st.BitDepth)
+			cols.chromas[dupPos] = st.Chroma
+			cols.widths[dupPos] = st.Width
+			cols.heights[dupPos] = st.Height
+			cols.bitrates[dupPos] = max(st.BitrateBPS, int64(0))
+			cols.frameRates[dupPos] = max(st.FrameRate, float32(0))
+			cols.interlaced[dupPos] = st.Interlaced
+			cols.colorSpaces[dupPos] = st.ColorSpace
+			cols.colorTransfers[dupPos] = st.ColorTransfer
+			cols.dvProfiles[dupPos] = int16(st.DVProfile)
+			cols.channels[dupPos] = int16(st.Channels)
+			cols.channelLayouts[dupPos] = st.ChannelLayout
+			cols.sampleRates[dupPos] = st.SampleRate
+			cols.languages[dupPos] = st.Language
+			cols.titles[dupPos] = st.Title
+			cols.isDefaults[dupPos] = st.IsDefault
+			cols.isForced[dupPos] = st.IsForced
+			cols.isExternal[dupPos] = false
+			cols.blobKeys[dupPos] = ""
 			continue
 		}
-		seenIdxPos[idx] = len(cols.assetIDs)
+		if seenIdxPos != nil {
+			seenIdxPos[idx] = len(cols.assetIDs)
+		}
 		cols.assetIDs = append(cols.assetIDs, assetID)
 		cols.indices = append(cols.indices, idx)
 		cols.kinds = append(cols.kinds, string(st.Kind))
@@ -1773,15 +1876,23 @@ func buildBulkMediaStreamColumns(
 	var cols bulkMediaStreamColumns
 	allAssetIDs := make([]int64, len(assets))
 	anyUpdated := false
+	totalEst := 0
 	for i, a := range assets {
-		aid := assetIDByPath[a.RelPath]
-		allAssetIDs[i] = aid
+		allAssetIDs[i] = assetIDByPath[a.RelPath]
 		if revByPath[a.RelPath] > 1 {
 			anyUpdated = true
 		}
+		totalEst += len(a.Facts.Streams) + len(a.SidecarSubtitles)
+	}
+	if totalEst == 0 {
+		return cols, allAssetIDs, anyUpdated
+	}
+	cols.reserve(totalEst)
+	for i, a := range assets {
 		if len(a.Facts.Streams) == 0 && len(a.SidecarSubtitles) == 0 {
 			continue
 		}
+		aid := allAssetIDs[i]
 		maxIdx := cols.appendEmbeddedStreams(aid, a.Facts.Streams)
 		nextExternalIdx := maxIdx + 1
 		for _, subPath := range a.SidecarSubtitles {
@@ -1802,6 +1913,7 @@ func buildProbedMediaStreamColumns(
 	externalStreams []preservedExternalStream,
 ) bulkMediaStreamColumns {
 	var cols bulkMediaStreamColumns
+	cols.reserve(len(streams) + len(externalStreams))
 	maxIdx := cols.appendEmbeddedStreams(assetID, streams)
 	nextExtIdx := maxIdx + 1
 	for _, es := range externalStreams {
@@ -1819,6 +1931,13 @@ type bulkChapterColumns struct {
 }
 
 func buildBulkChapterColumns(assets []ScannedAsset, assetIDByPath map[string]int64) bulkChapterColumns {
+	totalChaps := 0
+	for _, a := range assets {
+		totalChaps += len(a.Facts.Chapters)
+	}
+	if totalChaps == 0 {
+		return bulkChapterColumns{}
+	}
 	type chapRow struct {
 		assetID int64
 		startMS int64
@@ -1829,8 +1948,8 @@ func buildBulkChapterColumns(assets []ScannedAsset, assetIDByPath map[string]int
 		assetID int64
 		startMS int64
 	}
-	var rows []chapRow
-	seen := make(map[chapKey]int)
+	rows := make([]chapRow, 0, totalChaps)
+	seen := make(map[chapKey]int, totalChaps)
 	for _, a := range assets {
 		if len(a.Facts.Chapters) == 0 {
 			continue
@@ -1873,13 +1992,13 @@ func buildBulkChapterColumns(assets []ScannedAsset, assetIDByPath map[string]int
 	return cols
 }
 
-func (r *PGRepository) refreshContainerItemCountsTx(ctx context.Context, tx pgx.Tx, rawContainerIDs []int64) error {
-	if len(rawContainerIDs) == 0 {
+func dedupSortedPositiveIDs(raw []int64) []int64 {
+	if len(raw) == 0 {
 		return nil
 	}
-	seen := make(map[int64]struct{}, len(rawContainerIDs))
-	ids := make([]int64, 0, len(rawContainerIDs))
-	for _, id := range rawContainerIDs {
+	seen := make(map[int64]struct{}, len(raw))
+	ids := make([]int64, 0, len(raw))
+	for _, id := range raw {
 		if id <= 0 {
 			continue
 		}
@@ -1889,76 +2008,93 @@ func (r *PGRepository) refreshContainerItemCountsTx(ctx context.Context, tx pgx.
 		seen[id] = struct{}{}
 		ids = append(ids, id)
 	}
+	if len(ids) > 1 {
+		sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	}
+	return ids
+}
+
+const advisoryLockContainerCountsSQL = `
+	WITH ordered AS MATERIALIZED (
+		SELECT cid
+		FROM unnest($1::bigint[]) AS cid
+		ORDER BY cid ASC
+	)
+	SELECT pg_advisory_xact_lock(
+		hashtextextended('goby_container_counts:' || cid::text, 0)
+	)
+	FROM ordered`
+
+const refreshContainerCountsSQL = `
+	WITH target_ids AS (
+		SELECT cid FROM unnest($1::bigint[]) AS cid
+	),
+	edges AS (
+		SELECT co.parent_id AS container_id, co.scheme, co.item_id, COALESCE(ci.parental_rating, 0) AS parental_rating
+		FROM catalog_orderings co
+		JOIN target_ids t ON t.cid = co.parent_id
+		JOIN catalog_items ci ON ci.id = co.item_id
+		WHERE ci.deleted_at IS NULL
+		  AND ci.kind IN ('movie', 'episode', 'track', 'other')
+		UNION ALL
+		SELECT co.series_id AS container_id, co.scheme, co.item_id, COALESCE(ci.parental_rating, 0) AS parental_rating
+		FROM catalog_orderings co
+		JOIN target_ids t ON t.cid = co.series_id
+		JOIN catalog_items ci ON ci.id = co.item_id
+		WHERE co.series_id IS DISTINCT FROM co.parent_id
+		  AND ci.deleted_at IS NULL
+		  AND ci.kind IN ('movie', 'episode', 'track', 'other')
+	),
+	agg AS (
+		SELECT
+			e.container_id,
+			e.scheme,
+			COUNT(*)::integer AS total_count,
+			COALESCE(MAX(e.parental_rating), 0)::smallint AS max_parental_rating
+		FROM edges e
+		GROUP BY e.container_id, e.scheme
+		ORDER BY e.container_id ASC, e.scheme ASC
+	),
+	prune_empty AS (
+		DELETE FROM container_item_counts cic
+		WHERE cic.container_id = ANY($1::bigint[])
+		  AND NOT EXISTS (
+			  SELECT 1
+			  FROM agg a
+			  WHERE a.container_id = cic.container_id
+			    AND a.scheme = cic.scheme
+		  )
+	)
+	INSERT INTO container_item_counts (container_id, scheme, total_count, max_parental_rating, updated_at)
+	SELECT container_id, scheme, total_count, max_parental_rating, now()
+	FROM agg
+	ON CONFLICT (container_id, scheme) DO UPDATE SET
+		total_count         = EXCLUDED.total_count,
+		max_parental_rating = EXCLUDED.max_parental_rating,
+		updated_at          = now()
+	WHERE container_item_counts.total_count IS DISTINCT FROM EXCLUDED.total_count
+	   OR container_item_counts.max_parental_rating IS DISTINCT FROM EXCLUDED.max_parental_rating`
+
+// queueRefreshContainerItemCounts appends advisory locking (in strict ascending
+// container_id order) and container_item_counts recomputation to pgBatch.
+func queueRefreshContainerItemCounts(pgBatch *pgx.Batch, rawContainerIDs []int64) {
+	ids := dedupSortedPositiveIDs(rawContainerIDs)
+	if len(ids) == 0 {
+		return
+	}
+	// Serialize concurrent READ COMMITTED scan batches touching the same containers
+	// in strict ascending container_id lock order to prevent lost updates and deadlocks.
+	pgBatch.Queue(advisoryLockContainerCountsSQL, ids)
+	pgBatch.Queue(refreshContainerCountsSQL, ids)
+}
+
+func (r *PGRepository) refreshContainerItemCountsTx(ctx context.Context, tx pgx.Tx, rawContainerIDs []int64) error {
+	ids := dedupSortedPositiveIDs(rawContainerIDs)
 	if len(ids) == 0 {
 		return nil
 	}
-	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
-
-	// Serialize concurrent READ COMMITTED scan batches touching the same containers
-	// in strict ascending container_id lock order to prevent lost updates and deadlocks.
-	if _, err := tx.Exec(ctx, `
-		WITH ordered AS MATERIALIZED (
-			SELECT cid
-			FROM unnest($1::bigint[]) AS cid
-			ORDER BY cid ASC
-		)
-		SELECT pg_advisory_xact_lock(
-			hashtextextended('goby_container_counts:' || cid::text, 0)
-		)
-		FROM ordered`,
-		ids,
-	); err != nil {
-		return err
-	}
-
-	_, err := tx.Exec(ctx, `
-		WITH target_ids AS (
-			SELECT DISTINCT cid FROM unnest($1::bigint[]) AS cid
-		),
-		edges AS (
-			SELECT co.parent_id AS container_id, co.scheme, co.item_id
-			FROM catalog_orderings co
-			JOIN target_ids t ON t.cid = co.parent_id
-			JOIN catalog_items ci ON ci.id = co.item_id
-			WHERE ci.deleted_at IS NULL
-			  AND ci.kind IN ('movie', 'episode', 'track', 'other')
-			UNION
-			SELECT co.series_id AS container_id, co.scheme, co.item_id
-			FROM catalog_orderings co
-			JOIN target_ids t ON t.cid = co.series_id
-			JOIN catalog_items ci ON ci.id = co.item_id
-			WHERE ci.deleted_at IS NULL
-			  AND ci.kind IN ('movie', 'episode', 'track', 'other')
-		),
-		agg AS (
-			SELECT
-				e.container_id,
-				e.scheme,
-				COUNT(e.item_id)::integer AS total_count,
-				COALESCE(MAX(COALESCE(ci.parental_rating, 0)), 0)::smallint AS max_parental_rating
-			FROM edges e
-			JOIN catalog_items ci ON ci.id = e.item_id
-			GROUP BY e.container_id, e.scheme
-			ORDER BY e.container_id ASC, e.scheme ASC
-		),
-		prune_empty AS (
-			DELETE FROM container_item_counts cic
-			WHERE cic.container_id = ANY($1::bigint[])
-			  AND NOT EXISTS (
-				  SELECT 1
-				  FROM agg a
-				  WHERE a.container_id = cic.container_id
-				    AND a.scheme = cic.scheme
-			  )
-		)
-		INSERT INTO container_item_counts (container_id, scheme, total_count, max_parental_rating, updated_at)
-		SELECT container_id, scheme, total_count, max_parental_rating, now()
-		FROM agg
-		ON CONFLICT (container_id, scheme) DO UPDATE SET
-			total_count         = EXCLUDED.total_count,
-			max_parental_rating = EXCLUDED.max_parental_rating,
-			updated_at          = now()`,
-		ids,
-	)
-	return err
+	pgBatch := &pgx.Batch{}
+	pgBatch.Queue(advisoryLockContainerCountsSQL, ids)
+	pgBatch.Queue(refreshContainerCountsSQL, ids)
+	return execPGXBatchTx(ctx, tx, pgBatch)
 }

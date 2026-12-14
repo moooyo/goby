@@ -441,40 +441,55 @@ func markMissingAssetsTx(ctx context.Context, tx pgx.Tx, libraryID int64, relPat
 		return 0, nil, nil, nil
 	}
 	var (
-		markedCount int
-		itemIDs     []int64
-		assetIDs    []int64
+		totalMarked int
+		allItemIDs  []int64
+		allAssetIDs []int64
 	)
-	err := tx.QueryRow(ctx, `
-		WITH updated AS (
-			UPDATE media_assets
-			SET status = 'missing', updated_at = now()
-			WHERE library_id = $1
-			  AND status = 'active'
-			  AND rel_path = ANY($2::text[])
-			RETURNING id, version_id
-		),
-		affected AS (
-			SELECT mv.item_id
-			FROM updated u
-			JOIN media_versions mv ON mv.id = u.version_id
-			WHERE u.version_id IS NOT NULL
-			UNION
-			SELECT mv.item_id
-			FROM updated u
-			JOIN playable_segments ps ON ps.asset_id = u.id
-			JOIN media_versions mv ON mv.id = ps.version_id
+	for start := 0; start < len(relPaths); start += maxBulkUnnestRows {
+		chunk := relPaths[start:min(start+maxBulkUnnestRows, len(relPaths))]
+		var (
+			markedCount int
+			itemIDs     []int64
+			assetIDs    []int64
 		)
-		SELECT
-			(SELECT COUNT(*)::int FROM updated),
-			COALESCE(ARRAY(SELECT item_id FROM affected WHERE item_id > 0 ORDER BY item_id ASC), '{}'::bigint[]),
-			COALESCE(ARRAY(SELECT id FROM updated WHERE id > 0 ORDER BY id ASC), '{}'::bigint[])`,
-		libraryID, relPaths,
-	).Scan(&markedCount, &itemIDs, &assetIDs)
-	if err != nil {
-		return 0, nil, nil, err
+		err := tx.QueryRow(ctx, `
+			WITH updated AS (
+				UPDATE media_assets
+				SET status = 'missing', updated_at = now()
+				WHERE library_id = $1
+				  AND status = 'active'
+				  AND rel_path = ANY($2::text[])
+				RETURNING id, version_id
+			),
+			affected AS (
+				SELECT mv.item_id
+				FROM updated u
+				JOIN media_versions mv ON mv.id = u.version_id
+				WHERE u.version_id IS NOT NULL
+				UNION
+				SELECT mv.item_id
+				FROM updated u
+				JOIN playable_segments ps ON ps.asset_id = u.id
+				JOIN media_versions mv ON mv.id = ps.version_id
+			)
+			SELECT
+				(SELECT COUNT(*)::int FROM updated),
+				COALESCE(ARRAY(SELECT item_id FROM affected WHERE item_id > 0 ORDER BY item_id ASC), '{}'::bigint[]),
+				COALESCE(ARRAY(SELECT id FROM updated WHERE id > 0 ORDER BY id ASC), '{}'::bigint[])`,
+			libraryID, chunk,
+		).Scan(&markedCount, &itemIDs, &assetIDs)
+		if err != nil {
+			return 0, nil, nil, err
+		}
+		totalMarked += markedCount
+		allItemIDs = append(allItemIDs, itemIDs...)
+		allAssetIDs = append(allAssetIDs, assetIDs...)
 	}
-	return markedCount, itemIDs, assetIDs, nil
+	if len(relPaths) > maxBulkUnnestRows {
+		allItemIDs = dedupSortedPositiveIDs(allItemIDs)
+		allAssetIDs = dedupSortedPositiveIDs(allAssetIDs)
+	}
+	return totalMarked, allItemIDs, allAssetIDs, nil
 }
 
 // MarkMissing transitions active media_assets at relPaths to status='missing'
@@ -556,67 +571,69 @@ func (r *PGRepository) RelocateAssets(ctx context.Context, libraryID int64, move
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	rows, err := tx.Query(ctx, `
-		WITH prev AS (
-			SELECT a.id, a.status AS old_status
-			FROM media_assets a
-			JOIN unnest($2::bigint[]) AS u(asset_id) ON a.id = u.asset_id
-			WHERE a.library_id = $1
-			ORDER BY a.id ASC
-			FOR UPDATE
-		),
-		updated AS (
-			UPDATE media_assets AS a
-			SET rel_path   = u.new_rel_path,
-			    mtime_ns   = u.mtime_ns,
-			    etag       = u.etag,
-			    source_key = COALESCE(NULLIF(u.source_key, ''), a.source_key),
-			    status     = 'active',
-			    updated_at = now()
-			FROM unnest($2::bigint[], $3::text[], $4::bigint[], $5::text[], $6::text[]) AS u(asset_id, new_rel_path, mtime_ns, etag, source_key)
-			JOIN prev p ON p.id = u.asset_id
-			WHERE a.id = u.asset_id
-			  AND a.library_id = $1
-			RETURNING a.id AS asset_id, a.version_id, a.rel_path, a.media_revision, (p.old_status <> 'active') AS status_changed
-		),
-		affected AS (
-			SELECT v.item_id, v.id AS version_id, u.asset_id, u.rel_path, u.media_revision, u.status_changed
-			FROM updated u
-			JOIN media_versions v ON v.id = u.version_id
-			UNION
-			SELECT v.item_id, v.id AS version_id, u.asset_id, u.rel_path, u.media_revision, u.status_changed
-			FROM updated u
-			JOIN playable_segments ps ON ps.asset_id = u.asset_id
-			JOIN media_versions v ON v.id = ps.version_id
-		)
-		SELECT item_id, version_id, asset_id, rel_path, media_revision, status_changed
-		FROM affected
-		ORDER BY asset_id ASC, version_id ASC, item_id ASC`,
-		libraryID, assetIDs, newPaths, mtimes, etags, sourceKeys,
-	)
-	if err != nil {
-		return nil, err
-	}
-
 	records := make([]UpsertedRecord, 0, len(sortedMoves))
 	var outboxItemIDs []int64
-	for rows.Next() {
-		var (
-			rec           UpsertedRecord
-			statusChanged bool
+	for start := 0; start < len(sortedMoves); start += maxBulkUnnestRows {
+		end := min(start+maxBulkUnnestRows, len(sortedMoves))
+		rows, err := tx.Query(ctx, `
+			WITH prev AS (
+				SELECT a.id, a.status AS old_status
+				FROM media_assets a
+				JOIN unnest($2::bigint[]) AS u(asset_id) ON a.id = u.asset_id
+				WHERE a.library_id = $1
+				ORDER BY a.id ASC
+				FOR UPDATE
+			),
+			updated AS (
+				UPDATE media_assets AS a
+				SET rel_path   = u.new_rel_path,
+				    mtime_ns   = u.mtime_ns,
+				    etag       = u.etag,
+				    source_key = COALESCE(NULLIF(u.source_key, ''), a.source_key),
+				    status     = 'active',
+				    updated_at = now()
+				FROM unnest($2::bigint[], $3::text[], $4::bigint[], $5::text[], $6::text[]) AS u(asset_id, new_rel_path, mtime_ns, etag, source_key)
+				JOIN prev p ON p.id = u.asset_id
+				WHERE a.id = u.asset_id
+				  AND a.library_id = $1
+				RETURNING a.id AS asset_id, a.version_id, a.rel_path, a.media_revision, (p.old_status <> 'active') AS status_changed
+			),
+			affected AS (
+				SELECT v.item_id, v.id AS version_id, u.asset_id, u.rel_path, u.media_revision, u.status_changed
+				FROM updated u
+				JOIN media_versions v ON v.id = u.version_id
+				UNION
+				SELECT v.item_id, v.id AS version_id, u.asset_id, u.rel_path, u.media_revision, u.status_changed
+				FROM updated u
+				JOIN playable_segments ps ON ps.asset_id = u.asset_id
+				JOIN media_versions v ON v.id = ps.version_id
+			)
+			SELECT item_id, version_id, asset_id, rel_path, media_revision, status_changed
+			FROM affected
+			ORDER BY asset_id ASC, version_id ASC, item_id ASC`,
+			libraryID, assetIDs[start:end], newPaths[start:end], mtimes[start:end], etags[start:end], sourceKeys[start:end],
 		)
-		if err := rows.Scan(&rec.ItemID, &rec.VersionID, &rec.AssetID, &rec.RelPath, &rec.MediaRevision, &statusChanged); err != nil {
-			rows.Close()
+		if err != nil {
 			return nil, err
 		}
-		records = append(records, rec)
-		if statusChanged && rec.ItemID > 0 {
-			outboxItemIDs = append(outboxItemIDs, rec.ItemID)
+		for rows.Next() {
+			var (
+				rec           UpsertedRecord
+				statusChanged bool
+			)
+			if err := rows.Scan(&rec.ItemID, &rec.VersionID, &rec.AssetID, &rec.RelPath, &rec.MediaRevision, &statusChanged); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			records = append(records, rec)
+			if statusChanged && rec.ItemID > 0 {
+				outboxItemIDs = append(outboxItemIDs, rec.ItemID)
+			}
 		}
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return nil, err
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
 	}
 
 	relocatedAssetIDs := make([]int64, 0, len(records))
@@ -656,7 +673,7 @@ func (r *PGRepository) RelocateAssets(ctx context.Context, libraryID int64, move
 }
 
 // UpdateSidecarDigests persists deterministic sidecar digests for unchanged media
-// assets in a single bulk UNNEST statement so subsequent rescans skip duplicate
+// assets in bounded bulk UNNEST statements so subsequent rescans skip duplicate
 // metadata_import / subtitle_extract jobs.
 func (r *PGRepository) UpdateSidecarDigests(ctx context.Context, libraryID int64, updates []SidecarDigestUpdate) error {
 	if r == nil || r.pool == nil {
@@ -666,15 +683,20 @@ func (r *PGRepository) UpdateSidecarDigests(ctx context.Context, libraryID int64
 		return nil
 	}
 	assetIDs, digests := prepareSidecarDigestColumns(updates)
-	_, err := r.pool.Exec(ctx, `
-		UPDATE media_assets AS a
-		SET sidecar_digest = u.digest,
-		    updated_at = now()
-		FROM unnest($2::bigint[], $3::text[]) AS u(asset_id, digest)
-		WHERE a.id = u.asset_id AND a.library_id = $1`,
-		libraryID, assetIDs, digests,
-	)
-	return err
+	for start := 0; start < len(assetIDs); start += maxBulkUnnestRows {
+		end := min(start+maxBulkUnnestRows, len(assetIDs))
+		if _, err := r.pool.Exec(ctx, `
+			UPDATE media_assets AS a
+			SET sidecar_digest = u.digest,
+			    updated_at = now()
+			FROM unnest($2::bigint[], $3::text[]) AS u(asset_id, digest)
+			WHERE a.id = u.asset_id AND a.library_id = $1`,
+			libraryID, assetIDs[start:end], digests[start:end],
+		); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // UpdateSidecarDigestsWithQueue atomically persists sidecar digests and enqueues
@@ -705,14 +727,19 @@ func (r *PGRepository) UpdateSidecarDigestsWithQueue(
 
 	if len(updates) > 0 {
 		assetIDs, digests := prepareSidecarDigestColumns(updates)
-		if _, err := tx.Exec(ctx, `
-			UPDATE media_assets AS a
-			SET sidecar_digest = u.digest,
-			    updated_at = now()
-			FROM unnest($2::bigint[], $3::text[]) AS u(asset_id, digest)
-			WHERE a.id = u.asset_id AND a.library_id = $1`,
-			libraryID, assetIDs, digests,
-		); err != nil {
+		pgBatch := &pgx.Batch{}
+		for start := 0; start < len(assetIDs); start += maxBulkUnnestRows {
+			end := min(start+maxBulkUnnestRows, len(assetIDs))
+			pgBatch.Queue(`
+				UPDATE media_assets AS a
+				SET sidecar_digest = u.digest,
+				    updated_at = now()
+				FROM unnest($2::bigint[], $3::text[]) AS u(asset_id, digest)
+				WHERE a.id = u.asset_id AND a.library_id = $1`,
+				libraryID, assetIDs[start:end], digests[start:end],
+			)
+		}
+		if err := execPGXBatchTx(ctx, tx, pgBatch); err != nil {
 			return 0, err
 		}
 	}

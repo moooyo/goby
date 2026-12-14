@@ -5,7 +5,9 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"hash"
 	"io"
+	"sync"
 )
 
 // FingerprintWindowBytes is the size of each sampled window (head, middle, tail)
@@ -14,6 +16,19 @@ import (
 const FingerprintWindowBytes = 64 << 10 // 64 KiB
 
 const fingerprintPrefix = "pf1:"
+
+type fingerprintScratch struct {
+	buf     [FingerprintWindowBytes]byte
+	sizeBuf [8]byte
+	sum     [sha256.Size]byte
+	h       hash.Hash
+}
+
+var fingerprintScratchPool = sync.Pool{
+	New: func() any {
+		return &fingerprintScratch{h: sha256.New()}
+	},
+}
 
 // ComputeFingerprint computes a deterministic fast partial content fingerprint
 // over size (8-byte big-endian) and up to three 64 KiB windows:
@@ -27,10 +42,12 @@ func ComputeFingerprint(ra io.ReaderAt, size int64) (string, error) {
 		return "", errors.New("ingest: negative file size for fingerprint")
 	}
 
-	h := sha256.New()
-	var sizeBuf [8]byte
-	binary.BigEndian.PutUint64(sizeBuf[:], uint64(size))
-	_, _ = h.Write(sizeBuf[:])
+	sc := fingerprintScratchPool.Get().(*fingerprintScratch)
+	sc.h.Reset()
+	defer fingerprintScratchPool.Put(sc)
+
+	binary.BigEndian.PutUint64(sc.sizeBuf[:], uint64(size))
+	_, _ = sc.h.Write(sc.sizeBuf[:])
 
 	if size > 0 {
 		if ra == nil {
@@ -38,17 +55,17 @@ func ComputeFingerprint(ra io.ReaderAt, size int64) (string, error) {
 		}
 
 		winSize := min(size, int64(FingerprintWindowBytes))
-		buf := make([]byte, winSize)
+		buf := sc.buf[:winSize]
 
 		// Head window: [0, min(64 KiB, size))
-		if err := hashWindow(h, ra, buf[:winSize], 0); err != nil {
+		if err := hashWindow(sc.h, ra, buf, 0); err != nil {
 			return "", err
 		}
 
 		// Middle window: [size/2 - 32 KiB, size/2 + 32 KiB) when size > 128 KiB
 		if size > 2*FingerprintWindowBytes {
 			midOff := size/2 - FingerprintWindowBytes/2
-			if err := hashWindow(h, ra, buf, midOff); err != nil {
+			if err := hashWindow(sc.h, ra, buf, midOff); err != nil {
 				return "", err
 			}
 		}
@@ -56,15 +73,17 @@ func ComputeFingerprint(ra io.ReaderAt, size int64) (string, error) {
 		// Tail window: [size - 64 KiB, size) when size > 64 KiB
 		if size > FingerprintWindowBytes {
 			tailOff := size - FingerprintWindowBytes
-			if err := hashWindow(h, ra, buf, tailOff); err != nil {
+			if err := hashWindow(sc.h, ra, buf, tailOff); err != nil {
 				return "", err
 			}
 		}
 	}
 
-	var sum [sha256.Size]byte
-	h.Sum(sum[:0])
-	return fingerprintPrefix + hex.EncodeToString(sum[:16]), nil
+	sc.h.Sum(sc.sum[:0])
+	var out [len(fingerprintPrefix) + 32]byte
+	copy(out[:len(fingerprintPrefix)], fingerprintPrefix)
+	hex.Encode(out[len(fingerprintPrefix):], sc.sum[:16])
+	return string(out[:]), nil
 }
 
 func hashWindow(dst io.Writer, ra io.ReaderAt, buf []byte, off int64) error {

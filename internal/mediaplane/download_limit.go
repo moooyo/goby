@@ -32,75 +32,86 @@ type downloadLane struct {
 
 // Only a small amount of state lives for the duration of overlapping reads.
 // Audio, initialization and subtitles must not queue behind a paused video.
-type downloadLimiter struct {
+type downloadLimiter struct{ shards [32]downloadShard }
+
+type downloadShard struct {
 	mu    sync.Mutex
-	lanes map[downloadKey]*downloadLane
+	lanes map[downloadKey]downloadLane
+}
+
+func (d *downloadLimiter) shard(key downloadKey) *downloadShard {
+	h := uint64(key.user)*0x9e3779b97f4a7c15 ^ uint64(key.playback)*0xbf58476d1ce4e5b9
+	return &d.shards[h>>59]
 }
 
 func (s *Service) admitDownload(w http.ResponseWriter, r *http.Request, claims ticket.Claims) (func(), error) {
-	w.Header().Set(parallelLimitHeader, strconv.Itoa(s.ParallelLimit()))
 	if r.Method == http.MethodHead {
+		w.Header().Set(parallelLimitHeader, strconv.Itoa(s.ParallelLimit()))
 		return func() {}, nil
 	}
 	key := downloadKey{claims.UserID, claims.PlaybackSession()}
-	if err := s.downloads.acquire(r.Context(), key, s.ParallelLimit); err != nil {
+	err := s.downloads.acquire(r.Context(), key, s.ParallelLimit)
+	w.Header().Set(parallelLimitHeader, strconv.Itoa(s.ParallelLimit()))
+	if err != nil {
 		return nil, err
 	}
-	w.Header().Set(parallelLimitHeader, strconv.Itoa(s.ParallelLimit()))
 	return func() { s.downloads.release(key) }, nil
 }
 
 func (d *downloadLimiter) acquire(ctx context.Context, key downloadKey, limit func() int) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.lanes == nil {
-		d.lanes = make(map[downloadKey]*downloadLane)
+	sh := d.shard(key)
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	if sh.lanes == nil {
+		sh.lanes = make(map[downloadKey]downloadLane)
 	}
-	lane := d.lanes[key]
-	if lane == nil {
-		lane = &downloadLane{}
-		d.lanes[key] = lane
-	}
+	lane := sh.lanes[key]
 	for {
 		if err := ctx.Err(); err != nil {
-			if lane.active == 0 && lane.waiting == 0 {
-				delete(d.lanes, key)
-			}
+			sh.store(key, lane)
 			return err
 		}
 		if lane.active < limit() {
 			lane.active++
+			sh.lanes[key] = lane
 			return nil
 		}
-		// Allow a full browser window to drain after a runtime downgrade.
 		if lane.waiting >= 4 {
 			return ErrPoolExhausted
 		}
 		if lane.changed == nil {
 			lane.changed = make(chan struct{})
 		}
-		changed := lane.changed
 		lane.waiting++
-		d.mu.Unlock()
+		sh.lanes[key] = lane
+		sh.mu.Unlock()
 		select {
 		case <-ctx.Done():
-		case <-changed:
+		case <-lane.changed:
 		}
-		d.mu.Lock()
+		sh.mu.Lock()
+		lane = sh.lanes[key]
 		lane.waiting--
 	}
 }
 
+func (sh *downloadShard) store(key downloadKey, lane downloadLane) {
+	if lane.active == 0 && lane.waiting == 0 {
+		delete(sh.lanes, key)
+	} else {
+		sh.lanes[key] = lane
+	}
+}
+
 func (d *downloadLimiter) release(key downloadKey) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	lane := d.lanes[key]
+	sh := d.shard(key)
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	lane := sh.lanes[key]
 	lane.active--
 	if lane.changed != nil {
 		close(lane.changed)
 		lane.changed = nil
 	}
-	if lane.active == 0 && lane.waiting == 0 {
-		delete(d.lanes, key)
-	}
+	sh.store(key, lane)
 }

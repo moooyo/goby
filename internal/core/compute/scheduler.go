@@ -406,13 +406,14 @@ func NewScheduler(runner BackendRunner, cache segcache.Store, cfg SchedulerConfi
 // advancing sequential streams smoothly, or preempting same-session obsolete
 // streams on seek while reusing the session's already-held pool slot.
 func (s *Scheduler) FetchSegment(ctx context.Context, rawReq SegmentRequest) ([]byte, error) {
-	const maxPeerPreemptRetries = 4
-	for attempt := 0; attempt < maxPeerPreemptRetries; attempt++ {
+	const maxFetchRetries = 4
+	var failover segmentFailover
+	for attempt := 0; attempt < maxFetchRetries; attempt++ {
 		var (
 			chunks [][]byte
 			total  int
 		)
-		_, _, err := s.StreamSegment(ctx, rawReq, func(chunk []byte) error {
+		_, _, err := s.streamSegment(ctx, rawReq, func(chunk []byte) error {
 			if len(chunk) == 0 {
 				return nil
 			}
@@ -421,12 +422,19 @@ func (s *Scheduler) FetchSegment(ctx context.Context, rawReq SegmentRequest) ([]
 			chunks = append(chunks, cp)
 			total += len(cp)
 			return nil
-		})
-		if errors.Is(err, errPeerPreempted) && ctx.Err() == nil && attempt+1 < maxPeerPreemptRetries {
-			continue
+		}, nil, &failover)
+		if ctx.Err() == nil && attempt+1 < maxFetchRetries {
+			if errors.Is(err, errPeerPreempted) {
+				continue
+			}
+			// Only a private buffer can discard a partial segment. Zero-byte
+			// failures already used this same budget inside streamSegment.
+			if total > 0 && failover.take(err) {
+				continue
+			}
 		}
 		if err != nil {
-			return nil, err
+			return nil, failover.cause(err)
 		}
 		if len(chunks) == 1 {
 			return chunks[0], nil
@@ -438,6 +446,31 @@ func (s *Scheduler) FetchSegment(ctx context.Context, rawReq SegmentRequest) ([]
 		return out, nil
 	}
 	return nil, errPeerPreempted
+}
+
+// One retry budget per requested segment, shared across peer, owner and
+// buffered retries. A stream already written to the caller cannot be spliced.
+type segmentFailover struct {
+	first    error
+	attempts int
+}
+
+func (f *segmentFailover) take(err error) bool {
+	if f.attempts >= 2 || !isRemoteUnreachableError(err) {
+		return false
+	}
+	if f.first == nil {
+		f.first = err
+	}
+	f.attempts++
+	return true
+}
+
+func (f *segmentFailover) cause(err error) error {
+	if f.first != nil && errors.Is(err, ErrNoMatchingWorker) {
+		return f.first
+	}
+	return err
 }
 
 // StreamSegment streams the requested CMAF init (-1) or media (>=0) segment to
@@ -453,7 +486,7 @@ func (s *Scheduler) StreamSegment(
 	if writeChunk == nil {
 		return false, 0, fmt.Errorf("%w: writeChunk callback is required", ErrUnsupportedInput)
 	}
-	return s.streamSegment(ctx, rawReq, writeChunk, nil)
+	return s.streamSegment(ctx, rawReq, writeChunk, nil, &segmentFailover{})
 }
 
 // StreamSegmentFrames streams the requested CMAF init (-1) or media (>=0)
@@ -467,7 +500,7 @@ func (s *Scheduler) StreamSegmentFrames(
 	if writePart == nil {
 		return false, 0, fmt.Errorf("%w: writePart callback is required", ErrUnsupportedInput)
 	}
-	return s.streamSegment(ctx, rawReq, nil, writePart)
+	return s.streamSegment(ctx, rawReq, nil, writePart, &segmentFailover{})
 }
 
 // ObserveCachedSegment updates committed media-segment demand for a warm cache
@@ -507,6 +540,7 @@ func (s *Scheduler) streamSegment(
 	rawReq SegmentRequest,
 	writeChunk SegmentChunkSink,
 	writePart SegmentPartSink,
+	failover *segmentFailover,
 ) (fromCache bool, totalBytes int, err error) {
 	req, err := rawReq.normalized()
 	if err != nil {
@@ -542,6 +576,18 @@ func (s *Scheduler) streamSegment(
 		busyDeadline         time.Time
 		busyBackoff          = 25 * time.Millisecond
 	)
+	waitForExit := func(st *activeStream, gen <-chan struct{}) error {
+		select {
+		case <-st.done:
+			return nil
+		case <-gen:
+			return ErrPreempted
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-s.baseCtx.Done():
+			return ErrSchedulerClosed
+		}
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return false, 0, err
@@ -602,8 +648,14 @@ func (s *Scheduler) streamSegment(
 				if ok {
 					return false, wrote, nil
 				}
+				if wrote == 0 && failover.take(waitErr) {
+					if err := waitForExit(st, nil); err != nil {
+						return false, 0, err
+					}
+					continue
+				}
 				if waitErr != nil {
-					return false, wrote, waitErr
+					return false, wrote, failover.cause(waitErr)
 				}
 				if wrote > 0 {
 					return false, wrote, io.ErrUnexpectedEOF
@@ -720,8 +772,15 @@ func (s *Scheduler) streamSegment(
 				}
 				return false, wrote, io.ErrUnexpectedEOF
 			}
-			// Peer was preempted, failed, or ended before emitting any chunk; retry cleanly.
-			_ = waitErr
+			if isRemoteUnreachableError(waitErr) {
+				if !failover.take(waitErr) {
+					return false, 0, waitErr
+				}
+				if err := waitForExit(peer, nil); err != nil {
+					return false, 0, err
+				}
+			}
+			// Peer ended before emitting any chunk; retry cleanly.
 			continue
 		}
 		if peerPendingCh := s.findCoveringPendingStartLocked(sKey, req.SegmentIndex, sess); peerPendingCh != nil {
@@ -973,6 +1032,12 @@ func (s *Scheduler) streamSegment(
 				abortPending()
 				return false, 0, ErrSchedulerClosed
 			}
+			if cerr := ctx.Err(); cerr != nil {
+				s.releaseSlotLocked(false)
+				s.mu.Unlock()
+				abortPending()
+				return false, 0, cerr
+			}
 			if sess.gen != myGen || (req.SessionID > 0 && req.IntentRevision > 0 && s.isStaleLocalIntentLocked(req.SessionID, lane, req.IntentRevision)) {
 				s.releaseSlotLocked(false)
 				s.mu.Unlock()
@@ -1001,6 +1066,11 @@ func (s *Scheduler) streamSegment(
 			s.mu.Unlock()
 			abortPending()
 			return false, 0, ErrSchedulerClosed
+		}
+		if cerr := ctx.Err(); cerr != nil {
+			s.mu.Unlock()
+			abortPending()
+			return false, 0, cerr
 		}
 		if sess.gen != myGen || (req.SessionID > 0 && req.IntentRevision > 0 && s.isStaleLocalIntentLocked(req.SessionID, lane, req.IntentRevision)) {
 			s.mu.Unlock()
@@ -1041,6 +1111,11 @@ func (s *Scheduler) streamSegment(
 				abortPending()
 				return false, 0, ErrSchedulerClosed
 			}
+			if cerr := ctx.Err(); cerr != nil {
+				s.mu.Unlock()
+				abortPending()
+				return false, 0, cerr
+			}
 			if sess.gen != myGen || (req.SessionID > 0 && req.IntentRevision > 0 && s.isStaleLocalIntentLocked(req.SessionID, lane, req.IntentRevision)) {
 				s.mu.Unlock()
 				abortPending()
@@ -1062,6 +1137,7 @@ func (s *Scheduler) streamSegment(
 			sess.holdsSlot = false
 			st.holdsSlot = true
 			st.slotOwner = sess
+			st.retainSlotOnExit = true
 		}
 		subRef := s.subscribeToStreamLocked(sess, st, sess.id, lane, req.SegmentIndex, req.IntentRevision)
 		sess.stream = st
@@ -1088,36 +1164,30 @@ func (s *Scheduler) streamSegment(
 		if ok {
 			return false, wrote, nil
 		}
+		if wrote == 0 && failover.take(waitErr) {
+			if err := waitForExit(st, myGenCh); err != nil {
+				return false, 0, err
+			}
+			continue
+		}
 		if wrote == 0 && errors.Is(waitErr, ErrPoolBusy) {
 			if busyDeadline.IsZero() {
 				busyDeadline = time.Now().Add(s.cfg.QueueTimeout)
 			}
 			if remaining := time.Until(busyDeadline); remaining > 0 {
 				wait := min(busyBackoff, remaining)
-				notifyCh := s.cacheNotifyCh()
-				timer := time.NewTimer(wait)
-				select {
-				case <-notifyCh:
-					timer.Stop()
-				case <-timer.C:
-				case <-myGenCh:
-					timer.Stop()
-					return false, 0, ErrPreempted
-				case <-ctx.Done():
-					timer.Stop()
-					return false, 0, ctx.Err()
-				case <-s.baseCtx.Done():
-					timer.Stop()
-					return false, 0, ErrSchedulerClosed
+				if berr := s.waitBusyBackoff(ctx, myGenCh, sKey, key, wait); berr != nil {
+					return false, 0, berr
 				}
 				if busyBackoff < 150*time.Millisecond {
 					busyBackoff *= 2
 				}
 				continue
 			}
+			s.poolBusyRejects.Add(1)
 		}
 		if waitErr != nil {
-			return false, wrote, waitErr
+			return false, wrote, failover.cause(waitErr)
 		}
 		return false, wrote, io.ErrUnexpectedEOF
 	}
@@ -1195,7 +1265,7 @@ func (s *Scheduler) releaseSession(sessionID int64, intentRevision int64) {
 		}
 		if sess.teardownStream != nil {
 			if sess.teardownStream.slotOwner == sess {
-				sess.teardownStream.slotOwner = nil
+				sess.teardownStream.retainSlotOnExit = false
 			}
 			oldStreams = append(oldStreams, sess.teardownStream)
 		}
@@ -1262,7 +1332,7 @@ func (s *Scheduler) DetachSessionLane(sessionID int64, trackOrLane string, inten
 		}
 		if sess.teardownStream != nil {
 			if sess.teardownStream.slotOwner == sess {
-				sess.teardownStream.slotOwner = nil
+				sess.teardownStream.retainSlotOnExit = false
 			}
 			oldStreams = append(oldStreams, sess.teardownStream)
 		}

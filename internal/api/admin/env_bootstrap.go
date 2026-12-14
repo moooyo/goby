@@ -47,11 +47,11 @@ func ApplyEnvBootstrap(ctx context.Context, cfg EnvBootstrapConfig) error {
 	}
 
 	run := func(lockCtx context.Context) error {
-		existing, err := cfg.Identity.ListUsers(lockCtx)
+		existing, err := cfg.Identity.HasAnyUser(lockCtx)
 		if err != nil {
 			return err
 		}
-		if len(existing) > 0 {
+		if existing {
 			return nil
 		}
 

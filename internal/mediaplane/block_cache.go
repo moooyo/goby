@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -22,10 +23,15 @@ const (
 	// DefaultBlockCacheMaxBytes is the default total unified LRU memory budget (128 MiB).
 	DefaultBlockCacheMaxBytes int64 = 128 << 20
 
-	defaultBlockLoadTimeout     = 30 * time.Second
-	defaultBlockPrefetchWorkers = 4
-	maxPrefetchBlocksPerCall    = 4
+	defaultBlockLoadTimeout       = 30 * time.Second
+	defaultBlockPrefetchWorkers   = 4
+	maxPrefetchBlocksPerCall      = 4
+	maxForegroundLoadsForPrefetch = 2 * defaultBlockPrefetchWorkers
+	maxCancelBufPoolEntries       = 4
+	maxConsecutiveEmptyReads      = 100
 )
+
+var errBlockReaderClosed = errors.New("mediaplane: reader closed")
 
 type blockCacheKey struct {
 	assetID    int64
@@ -36,7 +42,14 @@ type blockCacheKey struct {
 	probeBytes int32
 }
 
+// A reader retains only this indirection between calls. Clearing it on
+// eviction prevents thousands of slow readers from pinning one block each.
+type blockHint struct {
+	current atomic.Pointer[blockCacheEntry]
+}
+
 type blockCacheEntry struct {
+	hint *blockHint
 	key  blockCacheKey
 	data []byte
 }
@@ -65,9 +78,11 @@ type BlockReadAheadCache struct {
 	items            map[blockCacheKey]*list.Element
 	lru              *list.List
 	prefetchInFlight map[blockCacheKey]struct{}
+	fgInFlight       map[blockCacheKey]int
 
-	flights     *singleflight.Group[blockCacheKey, []byte]
+	flights     *singleflight.Group[blockCacheKey, *blockCacheEntry]
 	prefetchSem chan struct{}
+	cancelBufs  chan []byte
 
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -75,6 +90,7 @@ type BlockReadAheadCache struct {
 	closeOnce sync.Once
 	wg        sync.WaitGroup
 
+	fgLoading  atomic.Int64
 	hits       atomic.Uint64
 	misses     atomic.Uint64
 	evictions  atomic.Uint64
@@ -96,6 +112,7 @@ func NewBlockReadAheadCache(blockSize, maxBytes int64) *BlockReadAheadCache {
 	if maxBytes < blockSize {
 		maxBytes = blockSize
 	}
+	poolCap := int(min(int64(maxCancelBufPoolEntries), max(int64(1), (maxBytes/blockSize)/2)))
 	ctx, cancel := context.WithCancel(context.Background())
 	return &BlockReadAheadCache{
 		blockSize:        blockSize,
@@ -103,10 +120,51 @@ func NewBlockReadAheadCache(blockSize, maxBytes int64) *BlockReadAheadCache {
 		items:            make(map[blockCacheKey]*list.Element),
 		lru:              list.New(),
 		prefetchInFlight: make(map[blockCacheKey]struct{}, defaultBlockPrefetchWorkers),
-		flights:          singleflight.New[blockCacheKey, []byte](defaultBlockLoadTimeout),
+		fgInFlight:       make(map[blockCacheKey]int),
+		flights:          singleflight.New[blockCacheKey, *blockCacheEntry](defaultBlockLoadTimeout),
 		prefetchSem:      make(chan struct{}, defaultBlockPrefetchWorkers),
+		cancelBufs:       make(chan []byte, poolCap),
 		ctx:              ctx,
 		cancel:           cancel,
+	}
+}
+
+func (c *BlockReadAheadCache) acquireBlockBuf(blkLen int64) []byte {
+	if blkLen == c.blockSize {
+		select {
+		case buf := <-c.cancelBufs:
+			if int64(cap(buf)) == blkLen {
+				return buf[:blkLen]
+			}
+		default:
+		}
+	}
+	return make([]byte, blkLen)
+}
+
+// releaseBlockBuf recycles a full-block scratch buffer that failed, was
+// cancelled, or was trimmed before publication. Buffers published into the LRU
+// or returned to callers must never be released back to cancelBufs.
+func (c *BlockReadAheadCache) releaseBlockBuf(buf []byte) {
+	if int64(cap(buf)) != c.blockSize || c.closed.Load() {
+		return
+	}
+	select {
+	case c.cancelBufs <- buf[:c.blockSize]:
+		if c.closed.Load() {
+			c.drainCancelBufs()
+		}
+	default:
+	}
+}
+
+func (c *BlockReadAheadCache) drainCancelBufs() {
+	for {
+		select {
+		case <-c.cancelBufs:
+		default:
+			return
+		}
 	}
 }
 
@@ -149,10 +207,15 @@ func (c *BlockReadAheadCache) Close() error {
 		c.mu.Unlock()
 		c.cancel()
 		c.wg.Wait()
+		c.drainCancelBufs()
 		c.mu.Lock()
 		c.usedBytes = 0
+		for _, el := range c.items {
+			el.Value.(*blockCacheEntry).hint.current.Store(nil)
+		}
 		c.items = make(map[blockCacheKey]*list.Element)
 		c.prefetchInFlight = make(map[blockCacheKey]struct{}, defaultBlockPrefetchWorkers)
+		c.fgInFlight = make(map[blockCacheKey]int)
 		c.lru.Init()
 		c.mu.Unlock()
 	})
@@ -171,13 +234,20 @@ func makeBlockKey(assetID int64, mediaRev int32, relPath string, blockIndex int6
 	return k
 }
 
-func (c *BlockReadAheadCache) get(key blockCacheKey) ([]byte, bool) {
+func (c *BlockReadAheadCache) getEntry(key blockCacheKey) (*blockCacheEntry, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if el, ok := c.items[key]; ok {
 		c.lru.MoveToFront(el)
 		c.hits.Add(1)
-		return el.Value.(*blockCacheEntry).data, true
+		return el.Value.(*blockCacheEntry), true
+	}
+	return nil, false
+}
+
+func (c *BlockReadAheadCache) get(key blockCacheKey) ([]byte, bool) {
+	if ent, ok := c.getEntry(key); ok {
+		return ent.data, true
 	}
 	return nil, false
 }
@@ -187,23 +257,36 @@ func (c *BlockReadAheadCache) put(key blockCacheKey, data []byte) {
 	if n <= 0 || n > c.maxBytes || c.closed.Load() {
 		return
 	}
+	c.putEntry(&blockCacheEntry{key: key, data: data})
+}
+
+func (c *BlockReadAheadCache) putEntry(ent *blockCacheEntry) {
+	n := int64(len(ent.data))
+	if n <= 0 || n > c.maxBytes || c.closed.Load() {
+		return
+	}
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed.Load() {
 		return
 	}
-	if el, ok := c.items[key]; ok {
+	ent.hint = &blockHint{}
+	ent.hint.current.Store(ent)
+	if el, ok := c.items[ent.key]; ok {
 		old := el.Value.(*blockCacheEntry)
+		old.hint.current.Store(nil)
 		c.usedBytes -= int64(len(old.data))
-		old.data = data
+		// Replace the element value with a new immutable entry so readers
+		// holding an atomic pointer to the prior entry never observe a data race.
+		el.Value = ent
 		c.usedBytes += n
 		c.lru.MoveToFront(el)
 		c.evictLocked()
 		return
 	}
-	el := c.lru.PushFront(&blockCacheEntry{key: key, data: data})
-	c.items[key] = el
+	el := c.lru.PushFront(ent)
+	c.items[ent.key] = el
 	c.usedBytes += n
 	c.evictLocked()
 }
@@ -215,11 +298,123 @@ func (c *BlockReadAheadCache) evictLocked() {
 			break
 		}
 		ent := victim.Value.(*blockCacheEntry)
+		ent.hint.current.Store(nil)
 		c.usedBytes -= int64(len(ent.data))
 		delete(c.items, ent.key)
 		c.lru.Remove(victim)
 		c.evictions.Add(1)
 	}
+}
+
+func (c *BlockReadAheadCache) resolveBlockBounds(key blockCacheKey, fileSize int64) (blkStart, blkLen int64, ok bool) {
+	if key.probeBytes > 0 {
+		blkStart = key.blockIndex
+		blkLen = int64(key.probeBytes)
+	} else {
+		if key.blockIndex < 0 || key.blockIndex > math.MaxInt64/c.blockSize {
+			return 0, 0, false
+		}
+		blkStart = key.blockIndex * c.blockSize
+		blkLen = c.blockSize
+	}
+	if blkStart < 0 || blkLen <= 0 {
+		return 0, 0, false
+	}
+	if fileSize > 0 {
+		if blkStart >= fileSize {
+			return 0, 0, false
+		}
+		if blkLen > fileSize-blkStart {
+			blkLen = fileSize - blkStart
+		}
+	}
+	blkLen = min(blkLen, math.MaxInt64-blkStart)
+	return blkStart, blkLen, blkLen > 0
+}
+
+func readFullContext(ctx context.Context, r io.Reader, buf []byte) (int, error) {
+	var (
+		total      int
+		emptyReads int
+	)
+	for total < len(buf) {
+		if err := ctx.Err(); err != nil {
+			return total, err
+		}
+		n, err := r.Read(buf[total:])
+		total += n
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				if total == 0 {
+					return 0, io.EOF
+				}
+				if total < len(buf) {
+					return total, io.ErrUnexpectedEOF
+				}
+				return total, nil
+			}
+			return total, err
+		}
+		if n == 0 {
+			emptyReads++
+			if emptyReads >= maxConsecutiveEmptyReads {
+				return total, io.ErrNoProgress
+			}
+			continue
+		}
+		emptyReads = 0
+	}
+	return total, nil
+}
+
+func (c *BlockReadAheadCache) loadRangeBlock(
+	loadCtx context.Context,
+	backend storage.Backend,
+	relPath string,
+	blkStart, blkLen int64,
+) ([]byte, error) {
+	if err := loadCtx.Err(); err != nil {
+		return nil, err
+	}
+	rc, err := backend.OpenRange(loadCtx, relPath, blkStart, blkLen)
+	if err != nil {
+		return nil, mapStorageError(err)
+	}
+	// Exactly one side owns Close: either cancellation or normal return.
+	// In particular a departing waiter does not own the shared read.
+	stopCancel := context.AfterFunc(loadCtx, func() { _ = rc.Close() })
+	defer func() {
+		if stopCancel() {
+			_ = rc.Close()
+		}
+	}()
+	if err := loadCtx.Err(); err != nil {
+		return nil, err
+	}
+
+	buf := c.acquireBlockBuf(blkLen)
+	n, readErr := readFullContext(loadCtx, rc, buf)
+	if err := loadCtx.Err(); err != nil {
+		c.releaseBlockBuf(buf)
+		return nil, err
+	}
+	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+		c.releaseBlockBuf(buf)
+		return nil, readErr
+	}
+	if n == 0 {
+		c.releaseBlockBuf(buf)
+		return nil, nil
+	}
+	if n < len(buf) {
+		// Trim short tail reads (e.g. unknown fileSize) so small blocks do not
+		// pin full-block backing arrays in LRU memory.
+		trimmed := make([]byte, n)
+		copy(trimmed, buf[:n])
+		c.releaseBlockBuf(buf)
+		return trimmed, nil
+	}
+	return buf, nil
 }
 
 func (c *BlockReadAheadCache) getOrLoadBlock(
@@ -229,27 +424,13 @@ func (c *BlockReadAheadCache) getOrLoadBlock(
 	relPath string,
 	fileSize int64,
 ) ([]byte, error) {
-	return c.getOrLoadBlockWith(ctx, key, fileSize, func(loadCtx context.Context, blkStart, blkLen int64) ([]byte, error) {
-		rc, err := backend.OpenRange(loadCtx, relPath, blkStart, blkLen)
-		if err != nil {
-			return nil, mapStorageError(err)
-		}
-		defer func() { _ = rc.Close() }()
-
-		buf := make([]byte, blkLen)
-		n, readErr := io.ReadFull(rc, buf)
-		if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
-			return nil, readErr
-		}
-		if n > 0 && n < len(buf) {
-			// Trim short tail reads (e.g. unknown fileSize) so small blocks do not
-			// pin full-block backing arrays in LRU memory.
-			trimmed := make([]byte, n)
-			copy(trimmed, buf[:n])
-			return trimmed, nil
-		}
-		return buf[:n], nil
+	ent, err := c.getOrLoadBlockEntry(ctx, key, fileSize, false, func(loadCtx context.Context, blkStart, blkLen int64) ([]byte, error) {
+		return c.loadRangeBlock(loadCtx, backend, relPath, blkStart, blkLen)
 	})
+	if err != nil || ent == nil {
+		return nil, err
+	}
+	return ent.data, nil
 }
 
 func (c *BlockReadAheadCache) getOrLoadBlockWith(
@@ -258,35 +439,72 @@ func (c *BlockReadAheadCache) getOrLoadBlockWith(
 	fileSize int64,
 	load func(loadCtx context.Context, blkStart, blkLen int64) ([]byte, error),
 ) ([]byte, error) {
-	if data, ok := c.get(key); ok {
-		return data, nil
+	ent, err := c.getOrLoadBlockEntry(ctx, key, fileSize, false, load)
+	if err != nil || ent == nil {
+		return nil, err
 	}
-	return c.flights.Do(ctx, key, func(loadCtx context.Context) ([]byte, error) {
-		if data, ok := c.get(key); ok {
-			return data, nil
+	return ent.data, nil
+}
+
+func (c *BlockReadAheadCache) getOrLoadBlockEntry(
+	ctx context.Context,
+	key blockCacheKey,
+	fileSize int64,
+	isPrefetch bool,
+	load func(loadCtx context.Context, blkStart, blkLen int64) ([]byte, error),
+) (*blockCacheEntry, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	if ent, ok := c.getEntry(key); ok {
+		return ent, nil
+	}
+	if !isPrefetch {
+		c.fgLoading.Add(1)
+		c.mu.Lock()
+		c.fgInFlight[key]++
+		c.mu.Unlock()
+		defer func() {
+			c.fgLoading.Add(-1)
+			c.mu.Lock()
+			if n := c.fgInFlight[key] - 1; n <= 0 {
+				delete(c.fgInFlight, key)
+			} else {
+				c.fgInFlight[key] = n
+			}
+			c.mu.Unlock()
+		}()
+	}
+	return c.flights.Do(ctx, key, func(loadCtx context.Context) (*blockCacheEntry, error) {
+		if ent, ok := c.getEntry(key); ok {
+			return ent, nil
+		}
+		if err := loadCtx.Err(); err != nil {
+			return nil, err
 		}
 		c.misses.Add(1)
-		blkStart, blkLen := key.blockIndex, int64(key.probeBytes)
-		if blkLen == 0 {
-			blkStart, blkLen = key.blockIndex*c.blockSize, c.blockSize
-		}
-		if fileSize > 0 && blkLen > fileSize-blkStart {
-			blkLen = fileSize - blkStart
-		}
-		if blkLen <= 0 {
+		blkStart, blkLen, ok := c.resolveBlockBounds(key, fileSize)
+		if !ok {
 			return nil, nil
 		}
 		data, err := load(loadCtx, blkStart, blkLen)
 		if err != nil {
 			return nil, err
 		}
+		if err := loadCtx.Err(); err != nil {
+			// Do not admit abandoned seek blocks into the LRU after all waiters cancelled.
+			return nil, err
+		}
 		if fileSize > 0 && int64(len(data)) != blkLen {
 			return nil, io.ErrUnexpectedEOF
 		}
+		ent := &blockCacheEntry{key: key, data: data}
 		if len(data) > 0 {
-			c.put(key, data)
+			c.putEntry(ent)
 		}
-		return data, nil
+		return ent, nil
 	})
 }
 
@@ -356,21 +574,29 @@ func (c *BlockReadAheadCache) PrefetchRange(
 	if ctx != nil && ctx.Err() != nil {
 		return
 	}
-	if size > 0 {
-		if offset >= size {
-			return
-		}
-		if length > size-offset {
-			length = size - offset
-		}
+	// Shed speculative background prefetch while foreground cold reads/seeks are
+	// already saturating origin I/O so active seeks keep full bandwidth and LRU room.
+	if c.fgLoading.Load() >= maxForegroundLoadsForPrefetch {
+		return
 	}
+	// Bound the exclusive end even for unknown sizes, including one-byte
+	// blocks near MaxInt64. A loop ending on MaxInt64 would wrap on ++.
+	if size <= 0 {
+		size = math.MaxInt64
+	}
+	if offset >= size {
+		return
+	}
+	length = min(length, size-offset)
+	maxBlocks := min(int64(maxPrefetchBlocksPerCall), max(int64(1), c.maxBytes/c.blockSize/2))
 	firstBlock := offset / c.blockSize
+	length = min(length, maxBlocks*c.blockSize-offset%c.blockSize)
 	lastBlock := (offset + length - 1) / c.blockSize
-	if lastBlock-firstBlock+1 > maxPrefetchBlocksPerCall {
-		lastBlock = firstBlock + maxPrefetchBlocksPerCall - 1
-	}
 
 	for blk := firstBlock; blk <= lastBlock; blk++ {
+		if c.fgLoading.Load() >= maxForegroundLoadsForPrefetch {
+			return
+		}
 		key := makeBlockKey(assetID, mediaRevision, relPath, blk)
 		// Serialize worker admission with Close: no positive Add after Wait.
 		c.mu.Lock()
@@ -379,6 +605,13 @@ func (c *BlockReadAheadCache) PrefetchRange(
 			return
 		}
 		if _, ok := c.items[key]; ok {
+			c.mu.Unlock()
+			continue
+		}
+		// Skip blocks already loading for foreground readers so background
+		// prefetch neither consumes a worker slot nor pins a foreground
+		// singleflight against cancellation during rapid seeks.
+		if c.fgInFlight[key] > 0 {
 			c.mu.Unlock()
 			continue
 		}
@@ -406,7 +639,9 @@ func (c *BlockReadAheadCache) PrefetchRange(
 			}()
 			pCtx, cancel := context.WithTimeout(c.ctx, defaultBlockLoadTimeout)
 			defer cancel()
-			_, _ = c.getOrLoadBlock(pCtx, k, backend, relPath, size)
+			_, _ = c.getOrLoadBlockEntry(pCtx, k, size, true, func(loadCtx context.Context, blkStart, blkLen int64) ([]byte, error) {
+				return c.loadRangeBlock(loadCtx, backend, relPath, blkStart, blkLen)
+			})
 		}(key)
 	}
 }
@@ -421,11 +656,15 @@ type BlockCachedReaderAt struct {
 	mediaRevision       int32
 	relPath             string
 	size                int64
+	lazySize            atomic.Int64
 	useLazyOpenReaderAt bool
+	lastBlock           atomic.Pointer[blockHint]
+	closedAtom          atomic.Bool
 
-	mu     sync.Mutex
-	closed bool
-	lazyRA storage.ReaderAtCloser
+	mu         sync.Mutex
+	closed     bool
+	lazyRA     storage.ReaderAtCloser
+	lazyActive int
 }
 
 var (
@@ -434,64 +673,139 @@ var (
 	_ cmaf.SpanReaderAt = (*BlockCachedReaderAt)(nil)
 )
 
-func (r *BlockCachedReaderAt) ensureLazyReaderAt(ctx context.Context) (storage.ReaderAtCloser, error) {
+func (r *BlockCachedReaderAt) fileSize() int64 {
+	if r.size > 0 {
+		return r.size
+	}
+	return r.lazySize.Load()
+}
+
+func (r *BlockCachedReaderAt) acquireLazyReaderAt(ctx context.Context) (storage.ReaderAtCloser, func(), error) {
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
-		return nil, errors.New("mediaplane: reader closed")
+		return nil, nil, errBlockReaderClosed
 	}
 	if r.lazyRA != nil {
 		ra := r.lazyRA
+		r.lazyActive++
 		r.mu.Unlock()
-		return ra, nil
+		return ra, r.releaseLazyReaderAt, nil
 	}
 	r.mu.Unlock()
 
 	ra, sz, err := r.backend.OpenReaderAt(ctx, r.relPath)
 	if err != nil {
-		return nil, mapStorageError(err)
+		return nil, nil, mapStorageError(err)
 	}
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
 		_ = ra.Close()
-		return nil, errors.New("mediaplane: reader closed")
+		return nil, nil, errBlockReaderClosed
 	}
 	if r.lazyRA != nil {
 		existing := r.lazyRA
+		r.lazyActive++
 		r.mu.Unlock()
 		_ = ra.Close()
-		return existing, nil
+		return existing, r.releaseLazyReaderAt, nil
 	}
 	r.lazyRA = ra
+	r.lazyActive++
 	if r.size <= 0 && sz > 0 {
-		r.size = sz
+		r.lazySize.Store(sz)
 	}
 	r.mu.Unlock()
-	return ra, nil
+	return ra, r.releaseLazyReaderAt, nil
+}
+
+func (r *BlockCachedReaderAt) releaseLazyReaderAt() {
+	r.mu.Lock()
+	r.lazyActive--
+	var toClose storage.ReaderAtCloser
+	if r.closed && r.lazyActive == 0 && r.lazyRA != nil {
+		toClose = r.lazyRA
+		r.lazyRA = nil
+	}
+	r.mu.Unlock()
+	if toClose != nil {
+		_ = toClose.Close()
+	}
+}
+
+func (r *BlockCachedReaderAt) loadLazyOrRangeBlock(loadCtx context.Context, blkStart, blkLen int64) ([]byte, error) {
+	if err := loadCtx.Err(); err != nil {
+		return nil, err
+	}
+	ra, release, err := r.acquireLazyReaderAt(loadCtx)
+	if err != nil {
+		if errors.Is(err, errBlockReaderClosed) && loadCtx.Err() == nil {
+			// Leader closed after cancelling while another coalesced waiter
+			// still needs this singleflight block; fall back to OpenRange.
+			return r.cache.loadRangeBlock(loadCtx, r.backend, r.relPath, blkStart, blkLen)
+		}
+		return nil, err
+	}
+	defer release()
+
+	if err := loadCtx.Err(); err != nil {
+		return nil, err
+	}
+	buf := r.cache.acquireBlockBuf(blkLen)
+	n, readErr := ra.ReadAt(buf, blkStart)
+	if err := loadCtx.Err(); err != nil {
+		r.cache.releaseBlockBuf(buf)
+		return nil, err
+	}
+	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+		r.cache.releaseBlockBuf(buf)
+		return nil, readErr
+	}
+	if n == 0 {
+		r.cache.releaseBlockBuf(buf)
+		return nil, nil
+	}
+	if n < len(buf) {
+		trimmed := make([]byte, n)
+		copy(trimmed, buf[:n])
+		r.cache.releaseBlockBuf(buf)
+		return trimmed, nil
+	}
+	return buf, nil
 }
 
 func (r *BlockCachedReaderAt) loadBlock(key blockCacheKey) ([]byte, error) {
-	if !r.useLazyOpenReaderAt {
-		return r.cache.getOrLoadBlock(r.ctx, key, r.backend, r.relPath, r.size)
+	if err := r.ctx.Err(); err != nil {
+		return nil, err
 	}
-	return r.cache.getOrLoadBlockWith(r.ctx, key, r.size, func(loadCtx context.Context, blkStart, blkLen int64) ([]byte, error) {
-		ra, err := r.ensureLazyReaderAt(loadCtx)
-		if err != nil {
-			return nil, err
+	if hint := r.lastBlock.Load(); hint != nil {
+		if last := hint.current.Load(); last != nil && last.key == key {
+			r.cache.hits.Add(1)
+			return last.data, nil
 		}
-		buf := make([]byte, blkLen)
-		n, readErr := ra.ReadAt(buf, blkStart)
-		if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
-			return nil, readErr
-		}
-		if n > 0 && n < len(buf) {
-			trimmed := make([]byte, n)
-			copy(trimmed, buf[:n])
-			return trimmed, nil
-		}
-		return buf[:n], nil
-	})
+	}
+	sz := r.fileSize()
+	var (
+		ent *blockCacheEntry
+		err error
+	)
+	if !r.useLazyOpenReaderAt {
+		ent, err = r.cache.getOrLoadBlockEntry(r.ctx, key, sz, false, func(loadCtx context.Context, blkStart, blkLen int64) ([]byte, error) {
+			return r.cache.loadRangeBlock(loadCtx, r.backend, r.relPath, blkStart, blkLen)
+		})
+	} else {
+		ent, err = r.cache.getOrLoadBlockEntry(r.ctx, key, sz, false, func(loadCtx context.Context, blkStart, blkLen int64) ([]byte, error) {
+			return r.loadLazyOrRangeBlock(loadCtx, blkStart, blkLen)
+		})
+	}
+	if err != nil || ent == nil {
+		return nil, err
+	}
+	if !r.closedAtom.Load() {
+		r.lastBlock.Store(ent.hint)
+	}
+	return ent.data, nil
 }
 
 // ReadAt reads len(p) bytes starting at off from aligned cached blocks.
@@ -499,21 +813,31 @@ func (r *BlockCachedReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
 	if off < 0 {
 		return 0, errors.New("mediaplane: negative ReadAt offset")
 	}
-	if r.size > 0 && off >= r.size {
+	sz := r.fileSize()
+	if sz > 0 && off >= sz {
 		return 0, io.EOF
 	}
 
 	want := int64(len(p))
-	if r.size > 0 && off+want > r.size {
-		want = r.size - off
+	if sz > 0 && want > sz-off {
+		want = sz - off
+	}
+	if off > math.MaxInt64-(want-1) {
+		return 0, errors.New("mediaplane: ReadAt offset overflow")
 	}
 
 	var copied int64
 	bs := r.cache.blockSize
 	for copied < want {
+		if err := r.ctx.Err(); err != nil {
+			return int(copied), err
+		}
 		curOff := off + copied
 		blkIdx := curOff / bs
 		inBlk := curOff % bs
@@ -546,50 +870,80 @@ func (r *BlockCachedReaderAt) ReadSpan(off, length int64) ([]byte, error) {
 	if length <= 0 {
 		return nil, nil
 	}
+	if err := r.ctx.Err(); err != nil {
+		return nil, err
+	}
 	if off < 0 {
 		return nil, errors.New("mediaplane: negative ReadSpan offset")
 	}
-	if r.size > 0 && off >= r.size {
+	sz := r.fileSize()
+	if sz > 0 && off >= sz {
 		return nil, io.EOF
 	}
 
 	want := length
-	if r.size > 0 && off+want > r.size {
-		want = r.size - off
+	if sz > 0 && want > sz-off {
+		want = sz - off
+	}
+	if off > math.MaxInt64-(want-1) {
+		return nil, errors.New("mediaplane: ReadSpan offset overflow")
 	}
 
 	bs := r.cache.blockSize
 	firstBlk := off / bs
-	lastBlk := (off + want - 1) / bs
+	lastBlk := (off + (want - 1)) / bs
+	firstKey := makeBlockKey(r.assetID, r.mediaRevision, r.relPath, firstBlk)
+	firstData, err := r.loadBlock(firstKey)
+	if err != nil {
+		return nil, err
+	}
+	inBlk := off % bs
+	if inBlk >= int64(len(firstData)) {
+		return nil, io.EOF
+	}
 	if firstBlk == lastBlk {
-		key := makeBlockKey(r.assetID, r.mediaRevision, r.relPath, firstBlk)
+		end := inBlk + want
+		if end > int64(len(firstData)) {
+			return firstData[inBlk:], io.EOF
+		}
+		if want < length {
+			return firstData[inBlk:end], io.EOF
+		}
+		return firstData[inBlk:end], nil
+	}
+
+	// Allocate the multi-block assembly buffer only after the first block
+	// succeeds so cancelled seeks do not allocate multi-MiB buffers up front.
+	buf := make([]byte, want)
+	copied := int64(copy(buf, firstData[inBlk:]))
+	if copied < want && inBlk+copied < bs {
+		return buf[:copied], io.EOF
+	}
+	for copied < want {
+		if err := r.ctx.Err(); err != nil {
+			return nil, err
+		}
+		curOff := off + copied
+		blkIdx := curOff / bs
+		blkOff := curOff % bs
+		key := makeBlockKey(r.assetID, r.mediaRevision, r.relPath, blkIdx)
 		blkData, err := r.loadBlock(key)
 		if err != nil {
 			return nil, err
 		}
-		inBlk := off % bs
-		if inBlk >= int64(len(blkData)) {
-			return nil, io.EOF
+		if blkOff >= int64(len(blkData)) {
+			break
 		}
-		end := inBlk + want
-		if end > int64(len(blkData)) {
-			return blkData[inBlk:], io.EOF
+		n := copy(buf[copied:want], blkData[blkOff:])
+		copied += int64(n)
+		if n == 0 {
+			break
 		}
-		if want < length {
-			return blkData[inBlk:end], io.EOF
-		}
-		return blkData[inBlk:end], nil
 	}
-
-	buf := make([]byte, want)
-	n, err := r.ReadAt(buf, off)
-	if err != nil && !errors.Is(err, io.EOF) {
-		return nil, err
+	if copied < length {
+		return buf[:copied], io.EOF
 	}
-	if int64(n) < length {
-		return buf[:n], io.EOF
-	}
-	return buf[:n], nil
+	return buf[:copied], nil
 }
 
 // Prefetch schedules bounded non-blocking background read-ahead for the aligned
@@ -598,7 +952,7 @@ func (r *BlockCachedReaderAt) Prefetch(ctx context.Context, offset, length int64
 	if r == nil || r.cache == nil {
 		return
 	}
-	r.cache.PrefetchRange(ctx, r.assetID, r.mediaRevision, r.size, r.backend, r.relPath, offset, length)
+	r.cache.PrefetchRange(ctx, r.assetID, r.mediaRevision, r.fileSize(), r.backend, r.relPath, offset, length)
 }
 
 // Close releases per-reader state (without evicting shared blocks from cache).
@@ -606,10 +960,15 @@ func (r *BlockCachedReaderAt) Close() error {
 	if r == nil {
 		return nil
 	}
+	r.closedAtom.Store(true)
+	r.lastBlock.Store(nil)
 	r.mu.Lock()
 	r.closed = true
-	ra := r.lazyRA
-	r.lazyRA = nil
+	var ra storage.ReaderAtCloser
+	if r.lazyActive == 0 {
+		ra = r.lazyRA
+		r.lazyRA = nil
+	}
 	r.mu.Unlock()
 	if ra != nil {
 		return ra.Close()

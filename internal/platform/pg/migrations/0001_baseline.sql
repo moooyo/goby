@@ -30,6 +30,11 @@ CREATE TABLE IF NOT EXISTS users (
     updated_at          TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- Only departures from the initial state can impose a newer revocation floor.
+CREATE INDEX IF NOT EXISTS users_reconcile_idx ON users (id)
+    INCLUDE (auth_gen, disabled, policy_version)
+    WHERE disabled OR auth_gen <> 1 OR policy_version <> 1;
+
 CREATE TABLE IF NOT EXISTS user_library_grants (
     user_id     BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     library_id  BIGINT NOT NULL,

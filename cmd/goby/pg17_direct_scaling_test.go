@@ -17,8 +17,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/moooyo/goby/internal/core/ingest"
 	"github.com/moooyo/goby/internal/kernel/idcodec"
 	"github.com/moooyo/goby/internal/kernel/ticket"
+	"github.com/moooyo/goby/internal/platform/storage"
 )
 
 // TestPG17DirectScaling resets a disposable cluster. Each viewer reads a
@@ -32,7 +34,7 @@ func TestPG17DirectScaling(t *testing.T) {
 	if err != nil || n < 32 || n > 1024 || n%32 != 0 {
 		t.Fatal("expected 32..1024 viewers in multiples of 32")
 	}
-	const block = 64 << 10
+	block := 64 << 10
 	seed, err := os.ReadFile(os.Getenv("GOBY_DIRECT_MP4"))
 	if err != nil || len(seed) < 4*block || len(seed) > 2<<20 || string(seed[4:8]) != "ftyp" {
 		t.Fatal("provide a generated MP4 of 256 KiB to 2 MiB")
@@ -51,6 +53,25 @@ func TestPG17DirectScaling(t *testing.T) {
 	hotRanges := 4
 	if os.Getenv("GOBY_DIRECT_STEADY") == "1" {
 		hotRanges = 32
+	}
+	// A paced arm issues fixed-size requests per viewer, with
+	// staggered starts and absolute deadlines. Count late responses rather
+	// than hiding queueing by sleeping a fixed time after each response.
+	var period time.Duration
+	paced := os.Getenv("GOBY_DIRECT_HZ") != ""
+	if paced {
+		hz, err := strconv.Atoi(os.Getenv("GOBY_DIRECT_HZ"))
+		if err != nil || hz < 1 || hz > 32 {
+			t.Fatal("GOBY_DIRECT_HZ must be 1..32")
+		}
+		if os.Getenv("GOBY_DIRECT_LARGE_RANGE") == "1" {
+			block = 256 << 10
+			if len(seed) < 2*block || hz > 8 {
+				t.Fatal("256 KiB ranges require at least 512 KiB of media and at most 8 Hz")
+			}
+		}
+		period = time.Second / time.Duration(hz)
+		hotRanges = 10 * hz
 	}
 	countSQL := os.Getenv("GOBY_DIRECT_SQL_STATS") == "1"
 	if countSQL {
@@ -81,7 +102,38 @@ func TestPG17DirectScaling(t *testing.T) {
 		exec(`INSERT INTO auth_sessions(id,user_id,device_id,token_hash,protocol,expires_at) VALUES ($1,$1,$2,$3,'emby',now()+interval '1 day')`, i+1, strconv.Itoa(i), sha256Bytes([]byte(tokens[i])))
 	}
 	exec(`ANALYZE users,auth_sessions,catalog_items,catalog_metadata,media_versions,media_assets,media_streams,media_attachments,media_markers`)
-	for _, protocol := range []string{"emby", "native", "negotiated"} {
+	protocols := []string{"emby", "native", "negotiated"}
+	var scan *ingest.LibraryTarget
+	if os.Getenv("GOBY_DIRECT_SCAN") == "1" {
+		if !paced {
+			t.Fatal("scan overlap requires GOBY_DIRECT_HZ")
+		}
+		protocols = []string{"native"}
+		dir := filepath.Join(root, "incoming")
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		exec(`INSERT INTO libraries(id,name,kind,storage_uri) VALUES(2,'Incoming','movie',$1)`, dir)
+		exec(`SELECT setval(pg_get_serial_sequence('catalog_items','id'), $1),
+		 setval(pg_get_serial_sequence('media_versions','id'), $1),
+		 setval(pg_get_serial_sequence('media_assets','id'), $1)`, n)
+		// Distinct synthetic prefixes for discovery only. Phase 2 is queued,
+		// not executed by this benchmark; no claim about probe throughput.
+		prefix := slices.Clone(seed[:64<<10])
+		for i := range 4096 {
+			binary.BigEndian.PutUint64(prefix[len(prefix)-8:], uint64(i+1))
+			if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("Incoming %06d (2025).mp4", i)), prefix, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		be, err := storage.NewPOSIXBackend(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer be.Close()
+		scan = &ingest.LibraryTarget{LibraryID: 2, Kind: "movie", Backend: be}
+	}
+	for _, protocol := range protocols {
 		t.Run(protocol, func(t *testing.T) {
 			node, err := NewPGNode(ctx, Config{NodeID: "test", DatabaseURL: dsn, EnableEmby: true, MediaRoot: root, LogLevel: "warn", BlobDir: t.TempDir(), SearchIndexDir: t.TempDir(), TicketSecret: rand.Text() + rand.Text(), WorkerSharedSecret: rand.Text() + rand.Text(), SegCacheMaxMB: 16})
 			if err != nil {
@@ -91,7 +143,7 @@ func TestPG17DirectScaling(t *testing.T) {
 			srv := httptest.NewServer(node.Handler())
 			defer srv.Close()
 			workers := min(n, 128)
-			if os.Getenv("GOBY_DIRECT_BURST") == "1" {
+			if paced || os.Getenv("GOBY_DIRECT_BURST") == "1" {
 				workers = n
 			}
 			client := srv.Client()
@@ -138,6 +190,7 @@ func TestPG17DirectScaling(t *testing.T) {
 				var wg, ready sync.WaitGroup
 				ready.Add(workers)
 				gate := make(chan struct{})
+				var start time.Time
 				for w := range workers {
 					wg.Go(func() {
 						buf := make([]byte, block+1)
@@ -157,7 +210,17 @@ func TestPG17DirectScaling(t *testing.T) {
 								if protocol == "emby" {
 									tok = tokens[i]
 								}
+								var target time.Time
+								if paced && phase == "hot" {
+									target = start.Add(period*time.Duration(j) + period*time.Duration(i)/time.Duration(n))
+									if delay := time.Until(target); delay > 0 {
+										time.Sleep(delay)
+									}
+								}
 								t0 := time.Now()
+								if !target.IsZero() {
+									t0 = target
+								}
 								if protocol == "negotiated" && phase == "cold" {
 									var err error
 									urls[i], plays[i], err = directPlan(ctx, client, srv.URL, tokens[i], int64(i+1))
@@ -175,9 +238,23 @@ func TestPG17DirectScaling(t *testing.T) {
 						}
 					})
 				}
+				if scan != nil && phase == "hot" {
+					wg.Go(func() {
+						<-gate
+						for pass := range 2 {
+							started := time.Now()
+							stats, err := node.scanner.ScanLibrary(ctx, *scan)
+							t.Logf("SCAN pass=%d upserts=%d unchanged=%d errors=%d wall_us=%d", pass, stats.Upserted, stats.UnchangedSkipped, stats.Errors, time.Since(started).Microseconds())
+							if err != nil || stats.Errors != 0 || stats.MarkedMissing != 0 || (pass == 0 && stats.Upserted != 4096) || (pass == 1 && stats.UnchangedSkipped != 4096) {
+								t.Errorf("scan pass %d: %v", pass, err)
+								return
+							}
+						}
+					})
+				}
 				ready.Wait()
 				end := benchCPUPhase(t, label)
-				start := time.Now()
+				start = time.Now()
 				close(gate)
 				wg.Wait()
 				wall := time.Since(start)
@@ -186,6 +263,15 @@ func TestPG17DirectScaling(t *testing.T) {
 					t.FailNow()
 				}
 				slices.Sort(lats)
+				if paced && phase == "hot" {
+					late := 0
+					for _, us := range lats {
+						if us > period.Microseconds() {
+							late++
+						}
+					}
+					t.Logf("PACED viewers=%d bytes=%d late=%d total=%d period_us=%d block=%d", n, int64(len(lats))*int64(block), late, len(lats), period.Microseconds(), block)
+				}
 				var selects, trackReads int64
 				if countSQL {
 					if err := db.QueryRow(ctx, `SELECT coalesce(sum(calls),0)::bigint,coalesce(sum(calls) FILTER(WHERE query ~* 'media_streams|media_attachments|media_markers'),0)::bigint FROM pg_stat_statements WHERE dbid=(SELECT oid FROM pg_database WHERE datname=current_database()) AND query !~ 'pg_stat_statements' AND query ~* '^\s*(SELECT|WITH)'`).Scan(&selects, &trackReads); err != nil {

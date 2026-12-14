@@ -4044,3 +4044,198 @@ func TestScannerPreservesManualSplitMergeAndBlocksWorkHijack(t *testing.T) {
 		t.Fatal("expected merged item binding to be preserved when source item was deleted")
 	}
 }
+
+func TestSidecarIndexLargeBucketAndFastDigestEquivalence(t *testing.T) {
+	idx := newSidecarIndex()
+	// Parent series metadata and season poster.
+	idx.addMetadata("Show (2024)/tvshow.nfo", 512, 100)
+	idx.addMetadata("Show (2024)/series.goby.json", 640, 110)
+	idx.addArtwork("Show (2024)/poster.jpg", 4096, 120)
+	idx.addArtwork("Show (2024)/season01-poster.png", 4096, 130)
+
+	// Populate > sidecarIndexMapThreshold entries in one season directory to exercise indexed maps.
+	dir := "Show (2024)/Season 01"
+	idx.addMetadata(dir+"/season.nfo", 256, 200)
+	idx.addMetadata(dir+"/movie.nfo", 300, 205)
+	idx.addArtwork(dir+"/poster.jpg", 2048, 210)
+	idx.addArtwork(dir+"/backdrop.webp", 8192, 220)
+
+	var mediaPaths []string
+	for i := 1; i <= 20; i++ {
+		stem := fmt.Sprintf("%s/Show.2024.S01E%02d", dir, i)
+		mediaPaths = append(mediaPaths, stem+".mkv")
+		idx.addSubtitle(stem+".en.srt", int64(1000+i), int64(300+i))
+		idx.addSubtitle(stem+".zh.forced.ass", int64(2000+i), int64(400+i))
+		idx.addMetadata(stem+".nfo", int64(500+i), int64(500+i))
+		idx.addArtwork(stem+"-poster.jpg", int64(3000+i), int64(600+i))
+		idx.addArtwork(stem+"-fanart.png", int64(4000+i), int64(700+i))
+	}
+	// Edge case: media stem equals shared filename stem ("movie").
+	mediaPaths = append(mediaPaths, dir+"/movie.mkv")
+
+	idx.finalize()
+	if !idx.dirSubtitles[dir].indexed || !idx.dirMetadata[dir].indexed || !idx.dirArtwork[dir].indexed {
+		t.Fatal("expected large directory buckets to build stem lookup maps")
+	}
+
+	sc := newSidecarScratch()
+	for _, mp := range mediaPaths {
+		meta, posters, backdrops, _, metaDigest := idx.matchMediaSidecars(mp)
+		subs, _, subDigest := idx.matchSubtitles(mp)
+		combined := formatCombinedSidecarDigest(metaDigest, subDigest)
+		if !idx.combinedDigestMatches(mp, combined, sc) {
+			t.Fatalf("combinedDigestMatches returned false for %s (digest=%q)", mp, combined)
+		}
+		if idx.combinedDigestMatches(mp, combined+"x", sc) {
+			t.Fatalf("combinedDigestMatches falsely matched mutated digest for %s", mp)
+		}
+		if mp == dir+"/movie.mkv" {
+			// movie.nfo should rank 10 (exact stem match) ahead of season.nfo (25) and parent series.goby.json (50) / tvshow.nfo (55).
+			if len(meta) < 4 || meta[0] != dir+"/movie.nfo" || meta[1] != dir+"/season.nfo" {
+				t.Fatalf("unexpected movie.mkv metadata rank order: %v", meta)
+			}
+		} else {
+			if len(subs) != 2 {
+				t.Fatalf("expected 2 subtitles for %s, got %v", mp, subs)
+			}
+			if len(posters) != 2 || !strings.HasSuffix(posters[0], "-poster.jpg") {
+				t.Fatalf("unexpected posters for %s: %v", mp, posters)
+			}
+			if len(backdrops) != 2 || !strings.HasSuffix(backdrops[0], "-fanart.png") {
+				t.Fatalf("unexpected backdrops for %s: %v", mp, backdrops)
+			}
+		}
+	}
+
+	sMeta, sPosters, _ := idx.matchSeasonSidecars(mediaPaths[0], 1)
+	if len(sMeta) != 1 || sMeta[0] != dir+"/season.nfo" {
+		t.Fatalf("unexpected season metadata: %v", sMeta)
+	}
+	if len(sPosters) != 2 || sPosters[0] != "Show (2024)/season01-poster.png" {
+		t.Fatalf("unexpected season posters: %v", sPosters)
+	}
+}
+
+func TestScannerLargeFlatDirDeletionSidecarMultiVersionMultiPart(t *testing.T) {
+	ctx := context.Background()
+	mem := storage.NewMemoryBackend()
+	t0 := time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC).UnixNano()
+
+	// Create 270 movie files in a single flat directory (> 256 to trigger parallel attach
+	// and > 8 to trigger indexed sidecar buckets), including multi-version and multi-part.
+	const totalSingle = 266
+	for i := 1; i <= totalSingle; i++ {
+		stem := fmt.Sprintf("FlatMovies/Feature %03d (2020)", i)
+		_ = mem.Put(stem+".mkv", []byte(fmt.Sprintf("video-payload-%03d", i)), t0, "")
+		_ = mem.Put(stem+".en.srt", []byte("1\n00:00:01,000 --> 00:00:02,000\nhi\n"), t0, "")
+		_ = mem.Put(stem+".nfo", []byte("<movie><title>Feature</title></movie>"), t0, "")
+	}
+	// Multi-version work where only the 4K file has a local sidecar.
+	_ = mem.Put("FlatMovies/MultiVer (2024) - 4K.mkv", []byte("mv-4k-payload"), t0, "")
+	_ = mem.Put("FlatMovies/MultiVer (2024) - 4K.nfo", []byte("<movie><title>MultiVer</title></movie>"), t0, "")
+	_ = mem.Put("FlatMovies/MultiVer (2024) - 1080p.mkv", []byte("mv-1080p-payload"), t0, "")
+	// Multi-part work (CD1 + CD2).
+	_ = mem.Put("FlatMovies/MultiPart (2023) - CD1.mkv", []byte("mp-cd1-payload"), t0, "")
+	_ = mem.Put("FlatMovies/MultiPart (2023) - CD2.mkv", []byte("mp-cd2-payload"), t0, "")
+
+	repo := newMemoryRepo()
+	q := jobs.NewMemoryQueue()
+	scanner := NewScanner(repo, q, nil, nil, ScannerConfig{Workers: 4, BatchSize: 64})
+	target := LibraryTarget{LibraryID: 1, Kind: LibraryKindMovie, Backend: mem}
+
+	// 1. Cold scan.
+	stCold, err := scanner.ScanLibrary(ctx, target)
+	if err != nil {
+		t.Fatalf("cold ScanLibrary: %v", err)
+	}
+	if stCold.Upserted != totalSingle+4 {
+		t.Fatalf("cold Upserted = %d, want %d", stCold.Upserted, totalSingle+4)
+	}
+	// Verify MultiVer did not enqueue a redundant metadata_scrape alongside sidecar_import.
+	recentJobs, err := q.ListRecent(ctx, 2000, "", "")
+	if err != nil {
+		t.Fatalf("ListRecent: %v", err)
+	}
+	mvSidecar, mvScrape := 0, 0
+	for _, j := range recentJobs {
+		if j.ResourceKey == "lib:1:work:movie:multiver:2024" {
+			if j.Kind == jobs.KindSidecarImport {
+				mvSidecar++
+			}
+			if j.Kind == jobs.KindMetadataScrape {
+				mvScrape++
+			}
+		}
+	}
+	if mvSidecar != 1 || mvScrape != 0 {
+		t.Fatalf("MultiVer metadata jobs: sidecar=%d scrape=%d, want (1, 0)", mvSidecar, mvScrape)
+	}
+
+	// 2. Warm rescan must skip all files and enqueue zero jobs.
+	stWarm, err := scanner.ScanLibrary(ctx, target)
+	if err != nil {
+		t.Fatalf("warm ScanLibrary: %v", err)
+	}
+	if stWarm.UnchangedSkipped != totalSingle+4 || stWarm.JobsEnqueued != 0 || stWarm.Upserted != 0 {
+		t.Fatalf("unexpected warm stats: %+v", stWarm)
+	}
+
+	// 3. Modify one sidecar and delete two media files -> sidecar job enqueued + deletion detected.
+	_ = mem.Put("FlatMovies/Feature 001 (2020).en.srt", []byte("1\n00:00:01,000 --> 00:00:03,000\nupdated\n"), t0+5000, "")
+	_ = mem.Delete("FlatMovies/Feature 002 (2020).mkv")
+	_ = mem.Delete("FlatMovies/MultiPart (2023) - CD2.mkv")
+
+	stDelta, err := scanner.ScanLibrary(ctx, target)
+	if err != nil {
+		t.Fatalf("delta ScanLibrary: %v", err)
+	}
+	if stDelta.MarkedMissing != 2 || stDelta.JobsEnqueued != 1 || stDelta.UnchangedSkipped != totalSingle+2 {
+		t.Fatalf("unexpected delta stats: %+v", stDelta)
+	}
+}
+
+func TestBulkMediaStreamColumnsOutOfOrderAndDuplicateIndices(t *testing.T) {
+	assets := []ScannedAsset{
+		{
+			RelPath: "a.mkv",
+			Facts: probe.AssetFacts{
+				Streams: []probe.StreamFacts{
+					{Index: 0, Kind: probe.KindVideo, Codec: "h264", Width: 1920, Height: 1080},
+					{Index: 2, Kind: probe.KindSubtitle, Codec: "subrip", Language: "eng"},
+					{Index: 1, Kind: probe.KindAudio, Codec: "aac", Channels: 2},
+					{Index: 2, Kind: probe.KindSubtitle, Codec: "ass", Language: "jpn"}, // duplicate overrides previous index 2
+				},
+			},
+			SidecarSubtitles: []string{"a.en.srt"},
+		},
+	}
+	cols, allIDs, anyUpdated := buildBulkMediaStreamColumns(
+		assets,
+		map[string]int64{"a.mkv": 42},
+		map[string]int32{"a.mkv": 2},
+	)
+	if !anyUpdated || len(allIDs) != 1 || allIDs[0] != 42 {
+		t.Fatalf("unexpected metadata: allIDs=%v anyUpdated=%v", allIDs, anyUpdated)
+	}
+	if len(cols.assetIDs) != 4 {
+		t.Fatalf("len(cols.assetIDs) = %d, want 4 (3 deduplicated embedded + 1 external)", len(cols.assetIDs))
+	}
+	// Index 2 (at position 1) must have been overwritten to ass / jpn.
+	if cols.indices[1] != 2 || cols.codecs[1] != "ass" || cols.languages[1] != "jpn" {
+		t.Fatalf("duplicate stream index override failed: idx=%d codec=%q lang=%q", cols.indices[1], cols.codecs[1], cols.languages[1])
+	}
+	// External subtitle must follow max embedded index (2 + 1 = 3).
+	if cols.indices[3] != 3 || !cols.isExternal[3] {
+		t.Fatalf("external stream index = %d isExternal = %v, want (3, true)", cols.indices[3], cols.isExternal[3])
+	}
+}
+
+func TestUnicodeFoldedSeasonMarkers(t *testing.T) {
+	// Go's case-insensitive episode patterns accept the Unicode long s.
+	if got := ParsePath("mixed", "电影 ſ01E02.mkv"); got.Kind != "episode" || got.SeasonNumber != 1 || got.EpisodeNumber != 2 {
+		t.Fatalf("season marker: %+v", got)
+	}
+	if season, ok := seasonFromDirs([]string{"ſeason 02"}); !ok || season != 2 {
+		t.Fatalf("season directory: %d %v", season, ok)
+	}
+}

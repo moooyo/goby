@@ -64,20 +64,22 @@ type streamSubscription struct {
 }
 
 type activeStream struct {
-	sessionID        int64
-	streamKey        streamIdentity
-	startSeg         int
-	jumpStart        bool // immutable after registration; only yield speculative work
-	isContinuousSeek bool // immutable after registration; repeated jump eligible to yield lookahead
+	sessionID         int64
+	streamKey         streamIdentity
+	startSeg          int
+	jumpStart         bool // immutable after registration; only yield speculative work
+	isContinuousSeek  bool // immutable after registration; repeated jump eligible to yield lookahead
+	startedAsPrefetch bool // immutable after registration; gates speculative prefetch yield check without locking
 
 	ctx    context.Context
 	cancel context.CancelFunc
 	done   chan struct{}
 
 	// Slot ownership fields are guarded exclusively by Scheduler.mu.
-	holdsSlot   bool
-	holdsBgSlot bool
-	slotOwner   *sessionState
+	holdsSlot        bool
+	holdsBgSlot      bool
+	slotOwner        *sessionState
+	retainSlotOnExit bool
 
 	mu            sync.Mutex
 	cursor        int
@@ -89,6 +91,7 @@ type activeStream struct {
 	ownerAttached bool
 	isPrefetch    bool
 	trimmed       bool
+	finished      bool
 	subs          map[uint64]streamSubscription
 	nextSubID     uint64
 	preempted     bool
@@ -316,7 +319,7 @@ func (st *activeStream) covers(segIdx int, maxForwardSkip int) bool {
 
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	if st.preempted || st.trimmed {
+	if st.preempted || st.trimmed || st.finished {
 		return false
 	}
 	if segIdx == -1 {
@@ -501,7 +504,19 @@ func (s *Scheduler) subscribeToStreamLocked(
 	return ref
 }
 
-func (s *Scheduler) unsubscribeFromStream(sess *sessionState, ref *sessionSubRef) {
+func sessionHasSubsOnStreamLocked(sess *sessionState, st *activeStream) bool {
+	if sess == nil || len(sess.subs) == 0 {
+		return false
+	}
+	for ref := range sess.subs {
+		if ref.st == st {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Scheduler) unsubscribeFromStream(sess *sessionState, ref *sessionSubRef, detachOwner bool) {
 	if ref == nil {
 		return
 	}
@@ -510,6 +525,10 @@ func (s *Scheduler) unsubscribeFromStream(sess *sessionState, ref *sessionSubRef
 		delete(sess.subs, ref)
 	}
 	shouldCancel := ref.st.removeSubscriber(ref.subID)
+	if detachOwner && sess != nil && sess.stream == ref.st && sess.pendingCount == 0 && !sessionHasSubsOnStreamLocked(sess, ref.st) {
+		s.detachSessionStreamLocked(sess, false, false)
+		shouldCancel = false
+	}
 	if sess != nil {
 		s.maybeReleaseSlotLocked(sess)
 	}
@@ -559,8 +578,9 @@ func (s *Scheduler) detachSessionStreamLocked(sess *sessionState, preserveSlotFo
 	if shouldCancel {
 		if preserveSlotForSeek && st.slotOwner == sess {
 			sess.teardownStream = st
+			st.retainSlotOnExit = true
 		} else if st.slotOwner == sess {
-			st.slotOwner = nil
+			st.retainSlotOnExit = false
 		}
 		st.cancel()
 		if countPreemption {
@@ -570,7 +590,7 @@ func (s *Scheduler) detachSessionStreamLocked(sess *sessionState, preserveSlotFo
 	}
 
 	if st.slotOwner == sess {
-		st.slotOwner = nil
+		st.retainSlotOnExit = false
 	}
 	return nil
 }
@@ -667,7 +687,11 @@ func (s *Scheduler) streamFromActive(
 	writeChunk SegmentChunkSink,
 	writePart SegmentPartSink,
 ) (wroteBytes int, ok bool, err error) {
-	defer s.unsubscribeFromStream(sess, ref)
+	var writeFailed bool
+	defer func() {
+		detachOwner := sess != nil && (sess.id < 0 || (!ok && (ctx.Err() != nil || writeFailed)))
+		s.unsubscribeFromStream(sess, ref, detachOwner)
+	}()
 
 	var subCancelCh <-chan struct{}
 	if ref != nil {
@@ -679,6 +703,7 @@ func (s *Scheduler) streamFromActive(
 		if data, cerr := segcache.LocalStore(s.cache).Get(ctx, key); cerr == nil {
 			wrote, werr := deliverCachedSegment(key.Index, data, writeChunk, writePart)
 			if werr != nil {
+				writeFailed = true
 				return wrote, false, werr
 			}
 			return wrote, true, nil
@@ -704,6 +729,7 @@ func (s *Scheduler) streamFromActive(
 				continue
 			}
 			if werr := deliverInFlightPart(part, writeChunk, writePart); werr != nil {
+				writeFailed = true
 				return wroteBytes, false, werr
 			}
 			wroteBytes += len(part.data)
@@ -741,6 +767,7 @@ func (s *Scheduler) streamFromActive(
 					continue
 				}
 				if werr := deliverInFlightPart(part, writeChunk, writePart); werr != nil {
+					writeFailed = true
 					return wroteBytes, false, werr
 				}
 				wroteBytes += len(part.data)
@@ -752,6 +779,7 @@ func (s *Scheduler) streamFromActive(
 				if data, cerr := segcache.LocalStore(s.cache).Get(ctx, key); cerr == nil {
 					wrote, werr := deliverCachedSegment(key.Index, data, writeChunk, writePart)
 					if werr != nil {
+						writeFailed = true
 						return wrote, false, werr
 					}
 					return wrote, true, nil
@@ -824,7 +852,7 @@ func (s *Scheduler) observeCachedDemand(req SegmentRequest, sKey streamIdentity)
 			sess.genCh = make(chan struct{})
 			s.clearPendingStartLocked(sess, nil)
 			if sess.teardownStream != nil && sess.teardownStream.slotOwner == sess {
-				sess.teardownStream.slotOwner = nil
+				sess.teardownStream.retainSlotOnExit = false
 			}
 			retired = true
 		}
@@ -950,7 +978,7 @@ func (s *Scheduler) retireObsoleteSessionLocked(
 			s.clearPendingStartLocked(sess, nil)
 			s.detachSessionStreamLocked(sess, false, true)
 			if sess.teardownStream != nil && sess.teardownStream.slotOwner == sess {
-				sess.teardownStream.slotOwner = nil
+				sess.teardownStream.retainSlotOnExit = false
 			}
 		}
 		if len(s.detachObsoleteSubsLocked(sess, targetKey, targetSeg, intentRev)) > 0 {

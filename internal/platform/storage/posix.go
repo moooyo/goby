@@ -65,12 +65,12 @@ type POSIXBackend struct {
 	onWalkStat  func(relPath string) // optional unit-test hook invoked before walk root.Stat calls
 	rootOpens   atomic.Int64
 
-	mu        sync.Mutex
-	cur       *rootHandle
-	idleTTL   time.Duration
-	idleTimer *time.Timer
-	idleGen   uint64
-	closed    bool
+	mu           sync.Mutex
+	cur          *rootHandle
+	idleTTL      time.Duration
+	idleTimer    *time.Timer
+	idleDeadline time.Time
+	closed       bool
 }
 
 // NewPOSIXBackend constructs a lazy, strictly read-only, symlink-confined
@@ -116,6 +116,7 @@ func (b *POSIXBackend) SetIdleTTL(d time.Duration) {
 	}
 	b.mu.Lock()
 	b.idleTTL = d
+	b.stopIdleTimerLocked()
 	if b.cur != nil && b.cur.refs == 0 && !b.closed {
 		b.scheduleIdleCloseLocked(b.cur)
 	}
@@ -150,7 +151,6 @@ func (b *POSIXBackend) acquireRoot() (*rootHandle, error) {
 		return nil, fs.ErrClosed
 	}
 	if b.cur != nil {
-		b.stopIdleTimerLocked()
 		b.cur.refs++
 		return b.cur, nil
 	}
@@ -222,34 +222,47 @@ func (b *POSIXBackend) releaseRoot(h *rootHandle, ioErr error) {
 }
 
 func (b *POSIXBackend) stopIdleTimerLocked() {
-	b.idleGen++
 	if b.idleTimer != nil {
 		b.idleTimer.Stop()
 		b.idleTimer = nil
 	}
 }
 
+// Move the deadline, not the timer, on the hot open/close path. A timer
+// that fires during a read is retired; the final release arms the next one.
 func (b *POSIXBackend) scheduleIdleCloseLocked(h *rootHandle) {
-	b.stopIdleTimerLocked()
 	ttl := b.idleTTL
 	if ttl <= 0 {
 		ttl = defaultPOSIXIdleTTL
 	}
-	gen := b.idleGen
-	b.idleTimer = time.AfterFunc(ttl, func() {
-		var toClose *os.Root
+	b.idleDeadline = time.Now().Add(ttl)
+	if b.idleTimer != nil {
+		return
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(ttl, func() {
 		b.mu.Lock()
-		if b.idleGen == gen && b.cur == h && h.refs <= 0 {
-			h.retired = true
-			b.cur = nil
+		if b.idleTimer != timer || b.cur != h {
+			b.mu.Unlock()
+			return
+		}
+		if h.refs > 0 {
 			b.idleTimer = nil
-			toClose = h.root
+			b.mu.Unlock()
+			return
 		}
+		if left := time.Until(b.idleDeadline); left > 0 {
+			timer.Reset(left)
+			b.mu.Unlock()
+			return
+		}
+		h.retired = true
+		b.cur = nil
+		b.idleTimer = nil
 		b.mu.Unlock()
-		if toClose != nil {
-			_ = toClose.Close()
-		}
+		_ = h.root.Close()
 	})
+	b.idleTimer = timer
 }
 
 func isStaleMountError(err error) bool {
@@ -804,7 +817,7 @@ func (w *posixWalker) readDir(dirRel string, ancestors []fs.FileInfo) dirReadRes
 			if w.cursor != "" && childPath <= w.cursor && canPruneDir(childPath+"/", w.cursor) {
 				continue
 			}
-			info, err := w.backend.statPathWithRoot(w.root,childPath)
+			info, err := w.backend.statPathWithRoot(w.root, childPath)
 			if err != nil {
 				if isSkippableWalkError(err) {
 					continue
@@ -859,7 +872,7 @@ func (w *posixWalker) readDir(dirRel string, ancestors []fs.FileInfo) dirReadRes
 			if err := w.ctx.Err(); err != nil {
 				return dirReadResult{err: err}
 			}
-			info, err := w.backend.statPathWithRoot(w.root,items[i].relPath)
+			info, err := w.backend.statPathWithRoot(w.root, items[i].relPath)
 			if err != nil {
 				if isSkippableWalkError(err) {
 					items[i].skip = true
@@ -943,7 +956,7 @@ func (w *posixWalker) walkDir(
 				fut := &statFuture{done: make(chan struct{})}
 				rel := item.relPath
 				if !w.trySubmit(func() {
-					fut.info, fut.err = w.backend.statPathWithRoot(w.root,rel)
+					fut.info, fut.err = w.backend.statPathWithRoot(w.root, rel)
 					close(fut.done)
 				}) {
 					return
@@ -1001,7 +1014,7 @@ func (w *posixWalker) walkDir(
 				info = fut.info
 			} else {
 				var err error
-				info, err = w.backend.statPathWithRoot(w.root,item.relPath)
+				info, err = w.backend.statPathWithRoot(w.root, item.relPath)
 				if err != nil {
 					if isSkippableWalkError(err) {
 						continue

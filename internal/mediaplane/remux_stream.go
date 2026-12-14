@@ -119,8 +119,12 @@ func (s *Service) openRemuxReaderAt(
 		return wrapContextReaderAt(ctx, ra), cmaf.DefaultCoalescePolicy(), func() { _ = ra.Close() }, nil
 	}
 	if s.blockCache != nil {
+		// BlockReadAheadCache already coalesces origin I/O into aligned multi-MiB
+		// blocks; keep sample coalescing bounded to DefaultCoalescePolicy so
+		// interleaved MP4 audio/video seeks do not copy multi-MiB gaps of
+		// unrelated track bytes into transient buffers.
 		bcra := s.blockCache.WrapLazyReaderAt(ctx, asset.AssetID, asset.MediaRevision, asset.FileSize, backend, asset.RelPath)
-		return wrapContextReaderAt(ctx, bcra), cmaf.RemoteCoalescePolicy(), func() { _ = bcra.Close() }, nil
+		return wrapContextReaderAt(ctx, bcra), cmaf.DefaultCoalescePolicy(), func() { _ = bcra.Close() }, nil
 	}
 	ra, _, openErr := backend.OpenReaderAt(ctx, asset.RelPath)
 	if openErr != nil {

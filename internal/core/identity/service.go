@@ -383,7 +383,7 @@ func (s *Service) StartPruneLoop(ctx context.Context, interval time.Duration) {
 	}
 	loopCtx, cancel := context.WithCancel(ctx)
 	s.pruneCancel = cancel
-	s.pruneWG.Add(1)
+	s.pruneWG.Add(2)
 	s.pruneMu.Unlock()
 
 	// Enable the fail-closed freshness fuse automatically when running against
@@ -402,10 +402,29 @@ func (s *Service) StartPruneLoop(ctx context.Context, interval time.Duration) {
 		reconcileTimeout                   = 5 * time.Second
 	)
 
+	// A saturated background pool must not delay the periodic freshness check.
 	go func() {
 		defer s.pruneWG.Done()
-		pruneTicker := time.NewTicker(interval)
-		defer pruneTicker.Stop()
+		sweep := time.NewTimer(interval)
+		defer sweep.Stop()
+		for {
+			select {
+			case <-loopCtx.Done():
+				return
+			case <-sweep.C:
+				job, done := context.WithTimeout(loopCtx, 5*time.Second)
+				_, removed, err := s.PruneExpired(job)
+				done()
+				delay := interval
+				if err == nil && removed >= sessionPruneBatchLimit {
+					delay = min(time.Second, interval)
+				}
+				sweep.Reset(delay)
+			}
+		}
+	}()
+	go func() {
+		defer s.pruneWG.Done()
 		touchTicker := time.NewTicker(touchInterval)
 		defer touchTicker.Stop()
 		reconcileTicker := time.NewTicker(defaultRevocationReconcileInterval)
@@ -414,8 +433,6 @@ func (s *Service) StartPruneLoop(ctx context.Context, interval time.Duration) {
 			select {
 			case <-loopCtx.Done():
 				return
-			case <-pruneTicker.C:
-				_, _, _ = s.PruneExpired(loopCtx)
 			case <-touchTicker.C:
 				_ = s.FlushPendingTouches(loopCtx)
 			case <-reconcileTicker.C:
@@ -440,11 +457,19 @@ func (s *Service) WarmRevocations(ctx context.Context) error {
 	if s.repo == nil {
 		return nil
 	}
-	states, err := s.repo.ListUserAuthStates(ctx)
-	if err != nil {
-		return err
+	if repo, ok := s.repo.(interface {
+		reconcileStates(context.Context, *RevocationCache) error
+	}); ok {
+		if err := repo.reconcileStates(ctx, s.revocations); err != nil {
+			return err
+		}
+	} else {
+		states, err := s.repo.ListUserAuthStates(ctx)
+		if err != nil {
+			return err
+		}
+		s.revocations.LoadUserAuthStates(states)
 	}
-	s.revocations.LoadUserAuthStates(states)
 
 	entries, err := s.repo.ListActiveRevocations(ctx, s.now().UTC())
 	if err != nil {

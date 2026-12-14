@@ -315,8 +315,11 @@ func TestSetupStatusUsesFastExistenceCheck(t *testing.T) {
 	if !st.Initialized {
 		t.Fatal("expected initialized=true after user exists")
 	}
-	if repo.hasAnyCalls.Load() != 2 {
-		t.Fatalf("HasAnyUser calls = %d, want 2", repo.hasAnyCalls.Load())
+	if err := ApplyEnvBootstrap(t.Context(), EnvBootstrapConfig{Identity: idSvc, AdminUser: "already-initialized", AdminPassword: "unused-value"}); err != nil {
+		t.Fatal(err)
+	}
+	if repo.hasAnyCalls.Load() != 3 {
+		t.Fatalf("HasAnyUser calls = %d, want 3", repo.hasAnyCalls.Load())
 	}
 	if repo.listCalls.Load() != 0 {
 		t.Fatalf("setup/status must not full-scan ListUsers, got %d calls", repo.listCalls.Load())

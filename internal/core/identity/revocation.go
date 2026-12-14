@@ -186,6 +186,16 @@ func (c *RevocationCache) ApplyUserAuthState(st UserAuthState) {
 	c.mu.Unlock()
 }
 
+func (c *RevocationCache) explicitUserIDs() []int64 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	ids := make([]int64, 0, len(c.users))
+	for id := range c.users {
+		ids = append(ids, id)
+	}
+	return ids
+}
+
 // LoadUserAuthStates merges a batch of authoritative UserAuthState snapshots
 // (for example on node startup or TopicEpochReset) using the same monotonic rules.
 // When a user's merged authoritative state is enabled (!Disabled), any stale

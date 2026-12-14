@@ -418,8 +418,13 @@ func (r *WorkerRegistry) Heartbeat(ctx context.Context, rec WorkerRecord) error 
 	now := r.nowTime()
 	r.mu.Lock()
 	r.cacheEpoch++
-	if existing, ok := r.workersCache[normalized.WorkerID]; ok && existing.Draining {
-		normalized.Draining = true
+	if existing, ok := r.workersCache[normalized.WorkerID]; ok {
+		if existing.Draining {
+			normalized.Draining = true
+		}
+		if existing.AdvertiseURL != "" && existing.AdvertiseURL != normalized.AdvertiseURL {
+			delete(r.backoffUntil, normalized.WorkerID)
+		}
 	}
 	if r.cacheValid {
 		r.upsertCacheEntryLocked(normalized, now)
@@ -533,6 +538,7 @@ func (r *WorkerRegistry) MarkWorkerDrainingLocal(workerID string) {
 		return
 	}
 	r.mu.Lock()
+	r.cacheEpoch++
 	if rec, ok := r.workersCache[workerID]; ok {
 		rec.Draining = true
 		rec.FreeSlots = 0
@@ -840,6 +846,9 @@ func (r *WorkerRegistry) handleWorkerStateEvent(_ context.Context, ev bus.Event)
 		}
 		if rec, ok := r.workersCache[workerID]; ok {
 			if url := strings.TrimSpace(we.AdvertiseURL); url != "" {
+				if rec.AdvertiseURL != "" && rec.AdvertiseURL != url {
+					delete(r.backoffUntil, workerID)
+				}
 				rec.AdvertiseURL = url
 			}
 			if we.Capabilities != nil {

@@ -41,16 +41,16 @@ func collectJobSyncAcks(records []UpsertedRecord) []JobSyncAck {
 	return acks
 }
 
-func recordTouchedItemIDs(records []UpsertedRecord, touchedItemIDs map[int64]struct{}) {
+func recordTouchedItemIDs(records []UpsertedRecord, touchedItemIDs *touchedItemSet) {
+	if touchedItemIDs == nil || touchedItemIDs.overflow {
+		return
+	}
 	for _, rec := range records {
-		if rec.ItemID > 0 {
-			touchedItemIDs[rec.ItemID] = struct{}{}
-		}
-		if rec.SeriesID > 0 {
-			touchedItemIDs[rec.SeriesID] = struct{}{}
-		}
-		if rec.SeasonID > 0 {
-			touchedItemIDs[rec.SeasonID] = struct{}{}
+		touchedItemIDs.add(rec.ItemID)
+		touchedItemIDs.add(rec.SeriesID)
+		touchedItemIDs.add(rec.SeasonID)
+		if touchedItemIDs.overflow {
+			return
 		}
 	}
 }
@@ -63,7 +63,7 @@ func (s *Scanner) probeAndUpsert(
 	enqueuedParents map[string]struct{},
 	workHasSidecar map[string]bool,
 	stats *ScanStats,
-	touchedItemIDs map[int64]struct{},
+	touchedItemIDs *touchedItemSet,
 ) error {
 	workerCount := min(s.cfg.Workers, len(tasks))
 	if workerCount < 1 {
@@ -267,7 +267,12 @@ func (s *Scanner) probeAndUpsert(
 }
 
 func (s *Scanner) probeOne(ctx context.Context, target LibraryTarget, task probeTask) probeResult {
-	parsed := ParsePath(target.Kind, task.relPath)
+	var parsed ParsedMedia
+	if task.parsed != nil {
+		parsed = *task.parsed
+	} else {
+		parsed = ParsePath(target.Kind, task.relPath)
+	}
 
 	fingerprint := task.fingerprint
 	if fingerprint == "" {
@@ -345,7 +350,7 @@ func (s *Scanner) upsertBatchAndBuildJobs(
 	enqueuedParents map[string]struct{},
 	workHasSidecar map[string]bool,
 	stats *ScanStats,
-	touchedItemIDs map[int64]struct{},
+	touchedItemIDs *touchedItemSet,
 ) ([]jobs.EnqueueRequest, []JobSyncAck, error) {
 	if len(assets) == 0 {
 		return nil, nil, nil
@@ -379,9 +384,21 @@ func (s *Scanner) buildBatchJobs(
 	batchParents map[string]struct{},
 	workHasSidecar map[string]bool,
 ) []jobs.EnqueueRequest {
-	recsByPath := make(map[string][]UpsertedRecord, len(records))
+	primaryByPath := make(map[string]UpsertedRecord, len(records))
+	var multiByPath map[string][]UpsertedRecord
 	for _, rec := range records {
-		recsByPath[rec.RelPath] = append(recsByPath[rec.RelPath], rec)
+		if prev, exists := primaryByPath[rec.RelPath]; exists {
+			if multiByPath == nil {
+				multiByPath = make(map[string][]UpsertedRecord)
+			}
+			if len(multiByPath[rec.RelPath]) == 0 {
+				multiByPath[rec.RelPath] = []UpsertedRecord{prev, rec}
+			} else {
+				multiByPath[rec.RelPath] = append(multiByPath[rec.RelPath], rec)
+			}
+			continue
+		}
+		primaryByPath[rec.RelPath] = rec
 	}
 
 	seenParent := func(key string) bool {
@@ -396,10 +413,17 @@ func (s *Scanner) buildBatchJobs(
 	}
 
 	pendingJobs := make([]jobs.EnqueueRequest, 0, len(assets)*2)
+	var singleRec [1]UpsertedRecord
 	for _, asset := range assets {
-		recs := recsByPath[asset.RelPath]
-		if len(recs) == 0 {
-			recs = []UpsertedRecord{{}}
+		var recs []UpsertedRecord
+		if multi := multiByPath[asset.RelPath]; len(multi) > 0 {
+			recs = multi
+		} else if primary, ok := primaryByPath[asset.RelPath]; ok {
+			singleRec[0] = primary
+			recs = singleRec[:]
+		} else {
+			singleRec[0] = UpsertedRecord{}
+			recs = singleRec[:]
 		}
 		primaryRec := recs[0]
 		rev := asset.MediaRevision

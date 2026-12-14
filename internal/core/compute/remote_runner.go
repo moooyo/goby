@@ -295,7 +295,7 @@ func (r *RemoteWorkerRunner) RunStreamFrames(ctx context.Context, rawReq Segment
 		emittedAny, retryable, attemptErr := r.runCandidateStream(
 			ctx, req, worker, startSeg, startMS, useAudioSchedule, windowSegs, windowMS, emitPart,
 		)
-		if attemptErr == nil || emittedAny {
+		if attemptErr == nil || errors.Is(attemptErr, errBatchComplete) {
 			r.pinWorker(affinityKey, worker.WorkerID)
 			if preferredWorkerID != "" {
 				if worker.WorkerID == preferredWorkerID {
@@ -305,6 +305,12 @@ func (r *RemoteWorkerRunner) RunStreamFrames(ctx context.Context, rawReq Segment
 				}
 			} else {
 				r.affinityMisses.Add(1)
+			}
+			return attemptErr
+		}
+		if emittedAny {
+			if isRemoteUnreachableError(attemptErr) {
+				r.unpinWorker(affinityKey, worker.WorkerID)
 			}
 			return attemptErr
 		}
@@ -324,11 +330,11 @@ func (r *RemoteWorkerRunner) RunStreamFrames(ctx context.Context, rawReq Segment
 		}
 	}
 
-	if lastErr != nil {
-		return lastErr
-	}
 	if sawBusy {
 		return ErrPoolBusy
+	}
+	if lastErr != nil {
+		return lastErr
 	}
 	return ErrNoMatchingWorker
 }
@@ -513,9 +519,15 @@ func (r *RemoteWorkerRunner) runCandidateStream(
 		}
 	}
 
+	releaseSlotHint := false
 	switch {
 	case resp.StatusCode == http.StatusOK:
-		defer r.Registry.ReleaseWorkerSlotHint(worker.WorkerID)
+		releaseSlotHint = true
+		defer func() {
+			if releaseSlotHint {
+				r.Registry.ReleaseWorkerSlotHint(worker.WorkerID)
+			}
+		}()
 	case resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusTooManyRequests:
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		reason := strings.ToLower(strings.TrimSpace(resp.Header.Get(workerwire.HeaderWorkerReason)))
@@ -554,6 +566,7 @@ func (r *RemoteWorkerRunner) runCandidateStream(
 	}
 
 	if !strings.HasPrefix(resp.Header.Get("Content-Type"), mediaframe.ContentType) {
+		releaseSlotHint = false
 		r.Registry.MarkWorkerUnhealthy(worker.WorkerID, r.unhealthyBackoff())
 		ctErr := fmt.Errorf("compute: remote worker %q returned unsupported Content-Type %q (want %s)", worker.WorkerID, resp.Header.Get("Content-Type"), mediaframe.ContentType)
 		return false, true, remoteUnreachableError{err: ctErr}
@@ -583,12 +596,13 @@ func (r *RemoteWorkerRunner) runCandidateStream(
 	if isDeterministicInputErrorMessage(mfErr.Error()) {
 		return emittedAny, false, fmt.Errorf("%w: remote worker %q stream error: %v", ErrUnsupportedInput, worker.WorkerID, mfErr)
 	}
+	releaseSlotHint = false
 	r.Registry.MarkWorkerUnhealthy(worker.WorkerID, r.unhealthyBackoff())
 	wrapped := fmt.Errorf("compute: remote worker %q mediaframe stream error: %w", worker.WorkerID, mfErr)
 	if !emittedAny {
 		return false, true, remoteUnreachableError{err: wrapped}
 	}
-	return true, false, wrapped
+	return true, false, remoteUnreachableError{err: wrapped}
 }
 
 // StreamKeyForRequest returns the canonical per-stream identity key used to

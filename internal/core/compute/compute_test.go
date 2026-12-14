@@ -4935,14 +4935,12 @@ func TestSchedulerPrefetchSkipsCachedPrefixAndClampsAtNextCachedIsland(t *testin
 		}
 	}
 
-	// Wait until background prefetch populates seg 5 into segcache.
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, cerr := cache.Get(ctx, req.CacheKey(5)); cerr == nil {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	// The cache is populated inside emit, before the runner increments its
+	// counter. Wait for the prefetch to exit before checking exact counts.
+	waitForCondition(t, 2*time.Second, "gap prefetch completion", func() bool {
+		_, err := cache.Get(ctx, req.CacheKey(5))
+		return err == nil && sched.Stats().UsedSlots == 0
+	})
 	if data, cerr := cache.Get(ctx, req.CacheKey(5)); cerr != nil || string(data) != "seg-5" {
 		t.Fatalf("expected gap-seeking prefetch to populate seg 5, got data=%q err=%v", string(data), cerr)
 	}

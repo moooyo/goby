@@ -283,7 +283,7 @@ func (s *Scheduler) handleSeekPreemptEvent(_ context.Context, ev bus.Event) {
 			s.clearPendingStartLocked(sess, nil)
 			s.detachSessionStreamLocked(sess, false, true)
 			if sess.teardownStream != nil && sess.teardownStream.slotOwner == sess {
-				sess.teardownStream.slotOwner = nil
+				sess.teardownStream.retainSlotOnExit = false
 			}
 			s.detachAllSubsLocked(sess)
 			s.maybeReleaseSlotLocked(sess)
@@ -318,7 +318,7 @@ func (s *Scheduler) handleSeekPreemptEvent(_ context.Context, ev bus.Event) {
 			s.clearPendingStartLocked(sess, nil)
 			s.detachSessionStreamLocked(sess, false, true)
 			if sess.teardownStream != nil && sess.teardownStream.slotOwner == sess {
-				sess.teardownStream.slotOwner = nil
+				sess.teardownStream.retainSlotOnExit = false
 			}
 			s.detachAllSubsLocked(sess)
 			s.maybeReleaseSlotLocked(sess)
@@ -511,10 +511,7 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 		curBatch = int(st.batchSize.Load())
 		if curBatch > 0 {
 			if segIdx+1 < st.startSeg+curBatch && s.fgWaiters.Load() > 0 {
-				if st.isPrefetch && s.yieldSpeculativeLookahead(st, segIdx, true) {
-					return errBatchComplete
-				}
-				if (st.jumpStart || st.isContinuousSeek) && s.yieldSpeculativeLookahead(st, segIdx, false) {
+				if (st.startedAsPrefetch || st.jumpStart || st.isContinuousSeek) && s.yieldSpeculativeLookahead(st, segIdx) {
 					return errBatchComplete
 				}
 			}
@@ -592,7 +589,7 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 // A foreground viewer may queue while a jump, continuous seek, or background
 // prefetch/materialization stream is encoding. Shrink coverage atomically with
 // subscriber admission so we never cut off an already-subscribed peer.
-func (s *Scheduler) yieldSpeculativeLookahead(st *activeStream, segIdx int, isBg bool) bool {
+func (s *Scheduler) yieldSpeculativeLookahead(st *activeStream, segIdx int) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.fgWaiters.Load() == 0 {
@@ -600,6 +597,10 @@ func (s *Scheduler) yieldSpeculativeLookahead(st *activeStream, segIdx int, isBg
 	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
+	isBg := st.isPrefetch
+	if !isBg && !st.jumpStart && !st.isContinuousSeek {
+		return false
+	}
 	if st.hasUnemittedSubscriberLocked() {
 		return false
 	}
@@ -617,6 +618,7 @@ func (s *Scheduler) yieldSpeculativeLookahead(st *activeStream, segIdx int, isBg
 
 func (s *Scheduler) finishStream(st *activeStream, runErr error) {
 	st.mu.Lock()
+	st.finished = true
 	st.err = runErr
 	finalSegErr := runErr
 	if st.preempted {
@@ -650,7 +652,9 @@ func (s *Scheduler) finishStream(st *activeStream, runErr error) {
 		}
 	}
 	owner := st.slotOwner
+	retainSlot := st.retainSlotOnExit
 	st.slotOwner = nil
+	st.retainSlotOnExit = false
 	if owner != nil {
 		if owner.stream == st {
 			owner.stream = nil
@@ -663,7 +667,7 @@ func (s *Scheduler) finishStream(st *activeStream, runErr error) {
 		st.holdsSlot = false
 		isBg := st.holdsBgSlot
 		st.holdsBgSlot = false
-		if owner != nil && !s.closed && owner.pendingCount > 0 && !owner.holdsSlot && !isBg && !s.shouldYieldReusedSlotLocked() {
+		if owner != nil && retainSlot && !s.closed && owner.pendingCount > 0 && !owner.holdsSlot && !isBg && !s.shouldYieldReusedSlotLocked() {
 			owner.holdsSlot = true
 		} else {
 			s.releaseSlotLocked(isBg)
@@ -1003,20 +1007,16 @@ func (s *Scheduler) maybePrefetchNextBatch(req SegmentRequest, sKey streamIdenti
 
 	prefetchReq := cloneRequestForSegment(req, nextStart)
 	go func() {
+		resetMark := true
 		defer func() {
 			<-s.prefetchSem
-			cleanupPrefetch(false)
+			cleanupPrefetch(resetMark)
 		}()
 
 		if pfCtx.Err() != nil {
 			return
 		}
 		if !s.acquirePrefetchSlot() {
-			s.mu.Lock()
-			if curBT := s.sessionBatches[k]; curBT == origBT && curBT.prefetchedStart == nextStart {
-				curBT.prefetchedStart = -1
-			}
-			s.mu.Unlock()
 			return
 		}
 		slotReleased := false
@@ -1030,6 +1030,7 @@ func (s *Scheduler) maybePrefetchNextBatch(req SegmentRequest, sKey streamIdenti
 
 		// Re-check cache and active streams after acquiring slot to avoid duplicate work.
 		if segcache.Resident(s.cache, nextKey) {
+			resetMark = false
 			return
 		}
 		pfCacheLimit := s.defaultBatchSize()
@@ -1038,9 +1039,13 @@ func (s *Scheduler) maybePrefetchNextBatch(req SegmentRequest, sKey streamIdenti
 		}
 
 		s.mu.Lock()
+		hasPeer := s.findCoveringPeerLocked(sKey, nextStart, nil) != nil
 		if s.closed || pfCtx.Err() != nil || s.hasForegroundWaitersLocked() || s.sessionBatches[k] != origBT ||
 			(req.IntentRevision > 0 && s.isStaleLocalIntentLocked(req.SessionID, lane, req.IntentRevision)) ||
-			s.findCoveringPeerLocked(sKey, nextStart, nil) != nil {
+			hasPeer {
+			if hasPeer {
+				resetMark = false
+			}
 			s.mu.Unlock()
 			return
 		}
@@ -1051,6 +1056,7 @@ func (s *Scheduler) maybePrefetchNextBatch(req SegmentRequest, sKey streamIdenti
 			}
 		}
 		st := newActiveStream(s.baseCtx, req.SessionID, sKey, nextStart)
+		st.startedAsPrefetch = true
 		st.isPrefetch = true
 		st.holdsSlot = true
 		st.holdsBgSlot = true
@@ -1075,6 +1081,9 @@ func (s *Scheduler) maybePrefetchNextBatch(req SegmentRequest, sKey streamIdenti
 		s.mu.Unlock()
 
 		runErr := s.runStreamCore(st, prefetchReq)
+		if runErr == nil || segcache.Resident(s.cache, nextKey) {
+			resetMark = false
+		}
 		s.finishStream(st, runErr)
 	}()
 }
@@ -1255,16 +1264,65 @@ func (s *Scheduler) clampBatchAgainstPeersLocked(sKey streamIdentity, startSeg i
 	return limit
 }
 
+// waitBusyBackoff waits up to wait before retrying after a backend ErrPoolBusy
+// rejection while still waking early if key becomes warm in local segcache or
+// a covering peer stream launches. Unrelated cacheNotify events (such as other
+// sessions retrying) do not break the backoff timer, preventing busy-spin storms.
+func (s *Scheduler) waitBusyBackoff(
+	ctx context.Context,
+	preemptCh <-chan struct{},
+	sKey streamIdentity,
+	key segcache.SegmentKey,
+	wait time.Duration,
+) error {
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+
+	_, hasResident := segcache.LocalStore(s.cache).(interface {
+		Resident(segcache.SegmentKey) bool
+	})
+	for {
+		notifyCh := s.cacheNotifyCh()
+		if hasResident {
+			if segcache.Resident(s.cache, key) {
+				return nil
+			}
+		} else if _, cerr := segcache.LocalStore(s.cache).Get(ctx, key); cerr == nil {
+			return nil
+		}
+		s.mu.RLock()
+		hasPeer := !s.closed && s.findCoveringPeerLocked(sKey, key.Index, nil) != nil
+		s.mu.RUnlock()
+		if hasPeer {
+			return nil
+		}
+
+		select {
+		case <-notifyCh:
+			continue
+		case <-timer.C:
+			return nil
+		case <-preemptCh:
+			return ErrPreempted
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-s.baseCtx.Done():
+			return ErrSchedulerClosed
+		}
+	}
+}
+
 // maybeReleaseSlotLocked returns the session's compute slot to the fair slot
-// arbiter only when neither an active stream, an exclusive teardown stream, nor
-// any pending seek/start goroutine remains. Caller must hold s.mu.
+// arbiter once neither an active stream nor any pending seek/start goroutine
+// remains, and removes the session entry once any draining teardownStream and
+// active subscriptions have also exited. Caller must hold s.mu.
 func (s *Scheduler) maybeReleaseSlotLocked(sess *sessionState) {
-	if sess.stream == nil && sess.teardownStream == nil && sess.pendingCount == 0 {
+	if sess.stream == nil && sess.pendingCount == 0 {
 		if sess.holdsSlot {
 			sess.holdsSlot = false
 			s.releaseSlotLocked(false)
 		}
-		if len(sess.subs) == 0 && s.sessions[sess.laneKey] == sess {
+		if sess.teardownStream == nil && len(sess.subs) == 0 && s.sessions[sess.laneKey] == sess {
 			delete(s.sessions, sess.laneKey)
 			if st, ok := s.intentStates[sess.laneKey]; ok {
 				s.setIntentStateLocked(sess.laneKey, st)

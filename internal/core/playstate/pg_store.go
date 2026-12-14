@@ -932,7 +932,8 @@ var (
 
 // PGStore persists playstate batches using bulk UNNEST into user_item_state.
 type PGStore struct {
-	pool *pgxpool.Pool
+	pool        *pgxpool.Pool
+	maintenance *pgxpool.Pool
 
 	txPubMu sync.RWMutex
 	txPub   TxEventPublisher
@@ -951,7 +952,13 @@ type PGStore struct {
 
 // NewPGStore returns a PostgreSQL 17 playstate store.
 func NewPGStore(pool *pgxpool.Pool) *PGStore {
-	return &PGStore{pool: pool}
+	return NewPGStoreWithMaintenance(pool, pool)
+}
+
+// NewPGStoreWithMaintenance keeps telemetry and retention off the admission,
+// progress and durable stop pool. Both pools must address the same database.
+func NewPGStoreWithMaintenance(pool, maintenance *pgxpool.Pool) *PGStore {
+	return &PGStore{pool: pool, maintenance: maintenance}
 }
 
 // SetTxPublisher configures an optional transactional bus publisher (e.g. *bus.PGBus)
@@ -1662,7 +1669,7 @@ func (p *PGStore) flushPlaybackEvents(ctx context.Context, batch []PlaybackEvent
 		copy(cp, batch)
 		return p.telemetryFlushFn(ctx, cp)
 	}
-	if p.pool == nil {
+	if p.maintenance == nil {
 		return nil
 	}
 	n := len(batch)
@@ -1692,7 +1699,7 @@ func (p *PGStore) flushPlaybackEvents(ctx context.Context, batch []PlaybackEvent
 		playbackIDs[i] = max(ev.PlaybackID, 0)
 		stopReasons[i] = ev.StopReason
 	}
-	_, err := p.pool.Exec(ctx, pgInsertPlaybackEventBatchSQL,
+	_, err := p.maintenance.Exec(ctx, pgInsertPlaybackEventBatchSQL,
 		userIDs, itemIDs, assetIDs, sessionIDs, eventKinds,
 		posMS, durMS, clientNames, deviceIDs, deliveryTiers,
 		playbackIDs, stopReasons,
@@ -1708,7 +1715,7 @@ func (p *PGStore) RecordPlaybackEvent(ctx context.Context, ev PlaybackEvent) err
 	if p == nil || ev.UserID <= 0 || ev.ItemID <= 0 || ev.EventKind == "" {
 		return nil
 	}
-	if p.pool == nil && p.telemetryFlushFn == nil {
+	if p.maintenance == nil && p.telemetryFlushFn == nil {
 		return nil
 	}
 
@@ -1726,7 +1733,7 @@ func (p *PGStore) RecordPlaybackEvent(ctx context.Context, ev PlaybackEvent) err
 	if p.telemetryFlushFn != nil {
 		return p.telemetryFlushFn(ctx, []PlaybackEvent{ev})
 	}
-	_, err := p.pool.Exec(ctx, pgInsertPlaybackEventSQL,
+	_, err := p.maintenance.Exec(ctx, pgInsertPlaybackEventSQL,
 		ev.UserID,
 		ev.ItemID,
 		ev.AssetID,

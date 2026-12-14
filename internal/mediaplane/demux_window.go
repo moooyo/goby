@@ -349,6 +349,16 @@ func (s *Service) openDemuxWindowStream(
 	return s.streamDemuxWindow(ctx, asset, backend, cached, true, audioPos, startMS, windowMS)
 }
 
+type cancelPipeReader struct {
+	*io.PipeReader
+	cancel context.CancelFunc
+}
+
+func (r *cancelPipeReader) Close() error {
+	r.cancel()
+	return r.PipeReader.Close()
+}
+
 func (s *Service) streamMKVRawWindow(
 	ctx context.Context,
 	asset AssetMeta,
@@ -369,20 +379,22 @@ func (s *Service) streamMKVRawWindow(
 		return nil, 0, err
 	}
 
+	pipeCtx, cancelPipe := context.WithCancel(ctx)
 	var (
 		ra      io.ReaderAt
 		closeRA func()
 	)
 	if s.blockCache != nil {
-		bcra := s.newMKVReaderAt(ctx, backend, asset)
-		ra = bcra
+		bcra := s.newMKVReaderAt(pipeCtx, backend, asset)
+		ra = wrapContextReaderAt(pipeCtx, bcra)
 		closeRA = func() { _ = bcra.Close() }
 	} else {
-		rac, _, openErr := backend.OpenReaderAt(ctx, asset.RelPath)
+		rac, _, openErr := backend.OpenReaderAt(pipeCtx, asset.RelPath)
 		if openErr != nil {
+			cancelPipe()
 			return nil, 0, mapStorageError(openErr)
 		}
-		ra = rac
+		ra = wrapContextReaderAt(pipeCtx, rac)
 		closeRA = func() { _ = rac.Close() }
 	}
 
@@ -390,24 +402,25 @@ func (s *Service) streamMKVRawWindow(
 	done := make(chan struct{})
 	go func() {
 		select {
-		case <-ctx.Done():
-			_ = pw.CloseWithError(ctx.Err())
+		case <-pipeCtx.Done():
+			_ = pw.CloseWithError(pipeCtx.Err())
 		case <-done:
 		}
 	}()
 
 	go func() {
+		defer cancelPipe()
 		defer close(done)
 		defer closeRA()
 
-		if wErr := cmaf.WriteMKVRawWindowWithExtraCues(ctx, ra, cached.index, startMS, endMS, extraLeadingCues, pw); wErr != nil {
+		if wErr := cmaf.WriteMKVRawWindowWithExtraCues(pipeCtx, ra, cached.index, startMS, endMS, extraLeadingCues, pw); wErr != nil {
 			_ = pw.CloseWithError(wErr)
 			return
 		}
 		_ = pw.Close()
 	}()
 
-	return pr, span.PreRollMS, nil
+	return &cancelPipeReader{PipeReader: pr, cancel: cancelPipe}, span.PreRollMS, nil
 }
 
 func (s *Service) streamDemuxWindow(
@@ -455,6 +468,7 @@ func (s *Service) streamDemuxWindow(
 		return nil, 0, err
 	}
 
+	pipeCtx, cancelPipe := context.WithCancel(ctx)
 	var (
 		ra      io.ReaderAt
 		closeRA func()
@@ -466,16 +480,16 @@ func (s *Service) streamDemuxWindow(
 		isRemoteBackend = true
 	}
 	if isRemoteBackend && s.blockCache != nil {
-		bcra := s.blockCache.WrapReaderAt(ctx, asset.AssetID, asset.MediaRevision, asset.FileSize, backend, asset.RelPath)
-		ra = bcra
+		bcra := s.blockCache.WrapReaderAt(pipeCtx, asset.AssetID, asset.MediaRevision, asset.FileSize, backend, asset.RelPath)
+		ra = wrapContextReaderAt(pipeCtx, bcra)
 		closeRA = func() { _ = bcra.Close() }
-		policy = cmaf.RemoteCoalescePolicy()
 	} else {
-		rac, _, openErr := backend.OpenReaderAt(ctx, asset.RelPath)
+		rac, _, openErr := backend.OpenReaderAt(pipeCtx, asset.RelPath)
 		if openErr != nil {
+			cancelPipe()
 			return nil, 0, mapStorageError(openErr)
 		}
-		ra = rac
+		ra = wrapContextReaderAt(pipeCtx, rac)
 		closeRA = func() { _ = rac.Close() }
 	}
 
@@ -483,13 +497,14 @@ func (s *Service) streamDemuxWindow(
 	done := make(chan struct{})
 	go func() {
 		select {
-		case <-ctx.Done():
-			_ = pw.CloseWithError(ctx.Err())
+		case <-pipeCtx.Done():
+			_ = pw.CloseWithError(pipeCtx.Err())
 		case <-done:
 		}
 	}()
 
 	go func() {
+		defer cancelPipe()
 		defer close(done)
 		defer closeRA()
 
@@ -500,7 +515,7 @@ func (s *Service) streamDemuxWindow(
 
 		seq := uint32(1)
 		for _, seg := range selected {
-			if err := ctx.Err(); err != nil {
+			if err := pipeCtx.Err(); err != nil {
 				_ = pw.CloseWithError(err)
 				return
 			}
@@ -539,5 +554,5 @@ func (s *Service) streamDemuxWindow(
 		_ = pw.Close()
 	}()
 
-	return pr, preRollMS, nil
+	return &cancelPipeReader{PipeReader: pr, cancel: cancelPipe}, preRollMS, nil
 }

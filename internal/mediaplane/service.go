@@ -17,6 +17,7 @@ import (
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/cmaf/hls"
+	"github.com/moooyo/goby/internal/kernel/singleflight"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/segcache"
@@ -243,6 +244,7 @@ type Service struct {
 	diagnostics         *playback.DecisionLog
 	buffering           *playstate.BufferingPolicy
 	downloads           downloadLimiter
+	originSizes         singleflight.Group[originSizeKey, int64]
 	signer              *ticket.Signer
 	revocations         RevocationChecker
 	assets              AssetResolver
@@ -310,6 +312,7 @@ func NewService(cfg Config) (*Service, error) {
 	}
 	return &Service{
 		remuxAdmissionLimit: admission,
+		originSizes:         singleflight.Group[originSizeKey, int64]{Timeout: time.Minute},
 		diagnostics:         cfg.Diagnostics,
 		buffering:           cfg.BufferingPolicy,
 		signer:              cfg.Signer,

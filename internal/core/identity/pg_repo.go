@@ -17,12 +17,19 @@ import (
 // PGRepository persists identity, library grants, sessions, and revocations
 // against the RFC v1.2 PostgreSQL 17 schema.
 type PGRepository struct {
-	pool *pgxpool.Pool
+	pool        *pgxpool.Pool
+	maintenance *pgxpool.Pool
 }
 
 // NewPGRepository creates a PostgreSQL-backed Repository using pool.
 func NewPGRepository(pool *pgxpool.Pool) *PGRepository {
-	return &PGRepository{pool: pool}
+	return NewPGRepositoryWithMaintenance(pool, pool)
+}
+
+// NewPGRepositoryWithMaintenance isolates expiry sweeps from foreground
+// operations, including freshness reconciliation. Use the same database.
+func NewPGRepositoryWithMaintenance(pool, maintenance *pgxpool.Pool) *PGRepository {
+	return &PGRepository{pool: pool, maintenance: maintenance}
 }
 
 func (r *PGRepository) CreateUser(ctx context.Context, user User) (User, error) {
@@ -203,30 +210,63 @@ func (r *PGRepository) ListUsers(ctx context.Context) ([]User, error) {
 }
 
 func (r *PGRepository) ListUserAuthStates(ctx context.Context) ([]UserAuthState, error) {
-	if r == nil || r.pool == nil {
-		return nil, errors.New("identity: nil pg pool")
-	}
-	rows, err := r.pool.Query(ctx, `
-		SELECT id, auth_gen, disabled, policy_version
-		FROM users
-		ORDER BY id ASC`)
-	if err != nil {
-		return nil, mapPGError(err)
-	}
-	defer rows.Close()
-
 	out := make([]UserAuthState, 0)
-	for rows.Next() {
-		var st UserAuthState
-		if err := rows.Scan(&st.UserID, &st.AuthGen, &st.Disabled, &st.PolicyVersion); err != nil {
-			return nil, err
-		}
-		out = append(out, st)
-	}
-	if err := rows.Err(); err != nil {
+	err := r.visitAuthStates(ctx, func(batch []UserAuthState) { out = append(out, batch...) }, `SELECT id, auth_gen, disabled, policy_version FROM users ORDER BY id`)
+	if err != nil {
 		return nil, err
 	}
 	return out, nil
+}
+
+// The initial enabled state cannot reject any positive generation or policy
+// version. Re-read explicit user revocations too, so an authoritative enabled
+// row can still clear a stale entry. Keep the full-list API independent.
+func (r *PGRepository) reconcileStates(ctx context.Context, cache *RevocationCache) error {
+	const changed = `SELECT id, auth_gen, disabled, policy_version FROM users
+		WHERE disabled OR auth_gen <> 1 OR policy_version <> 1`
+	recheck := cache.explicitUserIDs()
+	if len(recheck) == 0 {
+		return r.visitAuthStates(ctx, cache.LoadUserAuthStates, changed)
+	}
+	return r.visitAuthStates(ctx, cache.LoadUserAuthStates, changed+` UNION ALL
+		SELECT id, auth_gen, disabled, policy_version FROM users WHERE id=ANY($1::bigint[])
+		AND NOT disabled AND auth_gen=1 AND policy_version=1`, recheck)
+}
+
+// Even a dense population needs only one bounded scratch slice. Each batch
+// merges monotonically; only the service marks a complete pass as fresh.
+func (r *PGRepository) visitAuthStates(ctx context.Context, visit func([]UserAuthState), query string, args ...any) error {
+	if r == nil || r.pool == nil {
+		return errors.New("identity: nil pg pool")
+	}
+	rows, err := r.pool.Query(ctx, query, args...)
+	if err != nil {
+		return mapPGError(err)
+	}
+	defer rows.Close()
+	var st UserAuthState
+	dest := []any{&st.UserID, &st.AuthGen, &st.Disabled, &st.PolicyVersion}
+	var batch []UserAuthState
+	for rows.Next() {
+		if err := rows.Scan(dest...); err != nil {
+			return err
+		}
+		if batch == nil {
+			batch = make([]UserAuthState, 0, 1024)
+		}
+		batch = append(batch, st)
+		if len(batch) == cap(batch) {
+			visit(batch)
+			batch = batch[:0]
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(batch) > 0 {
+		visit(batch)
+	}
+	return nil
 }
 
 func (r *PGRepository) UpdateUserPolicy(ctx context.Context, userID int64, update PolicyUpdate, now time.Time) (User, error) {
@@ -686,33 +726,27 @@ func (r *PGRepository) ListActiveRevocations(ctx context.Context, now time.Time)
 	return entries, nil
 }
 
+// Each sweep takes at most one batch per table. Multiple nodes can work on a
+// backlog without waiting on another sweeper or a row in use by a live write.
 func (r *PGRepository) PruneRevocations(ctx context.Context, now time.Time) (int64, error) {
-	if r == nil || r.pool == nil {
-		return 0, errors.New("identity: nil pg pool")
-	}
-	tag, err := r.pool.Exec(ctx, `DELETE FROM revocations WHERE expires_at <= $1`, now.UTC())
-	if err != nil {
-		return 0, mapPGError(err)
-	}
-	return tag.RowsAffected(), nil
+	return r.pruneExpired(ctx, `WITH expired AS (
+		SELECT id FROM revocations WHERE expires_at <= $1
+		ORDER BY expires_at LIMIT $2 FOR UPDATE SKIP LOCKED
+	) DELETE FROM revocations r USING expired e WHERE r.id=e.id`, now)
 }
 
-// PruneExpiredSessions deletes up to sessionPruneBatchLimit expired auth_sessions
-// rows using the auth_sessions_expires_idx index so the sessions table stays bounded.
 func (r *PGRepository) PruneExpiredSessions(ctx context.Context, now time.Time) (int64, error) {
-	if r == nil || r.pool == nil {
+	return r.pruneExpired(ctx, `WITH expired AS (
+		SELECT id FROM auth_sessions WHERE expires_at < $1
+		ORDER BY expires_at LIMIT $2 FOR UPDATE SKIP LOCKED
+	) DELETE FROM auth_sessions s USING expired e WHERE s.id=e.id`, now)
+}
+
+func (r *PGRepository) pruneExpired(ctx context.Context, query string, now time.Time) (int64, error) {
+	if r == nil || r.maintenance == nil {
 		return 0, errors.New("identity: nil pg pool")
 	}
-	tag, err := r.pool.Exec(ctx, `
-		DELETE FROM auth_sessions
-		WHERE id IN (
-			SELECT id
-			FROM auth_sessions
-			WHERE expires_at < $1
-			LIMIT $2
-		)`,
-		now.UTC(), sessionPruneBatchLimit,
-	)
+	tag, err := r.maintenance.Exec(ctx, query, now.UTC(), sessionPruneBatchLimit)
 	if err != nil {
 		return 0, mapPGError(err)
 	}

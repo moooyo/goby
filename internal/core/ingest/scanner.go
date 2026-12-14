@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path"
 	"sort"
 	"strings"
 	"sync"
@@ -370,11 +369,49 @@ type probeTask struct {
 	relPath          string
 	nextRevision     int32
 	fingerprint      string
+	parsed           *ParsedMedia // only for tasks already parsed to group sidecars
 	sidecarSubtitles []string
 	sidecarMetadata  []string
 	sidecarPosters   []string
 	sidecarBackdrops []string
 	sidecarDigest    string
+}
+
+type touchedItemSet struct {
+	ids      map[int64]struct{}
+	overflow bool
+}
+
+func (t *touchedItemSet) add(id int64) {
+	if id <= 0 || t.overflow {
+		return
+	}
+	if _, ok := t.ids[id]; ok {
+		return
+	}
+	if len(t.ids) >= maxTargetedDeltaItemIDs {
+		t.overflow = true
+		t.ids = nil
+		return
+	}
+	if t.ids == nil {
+		t.ids = make(map[int64]struct{}, 8)
+	}
+	t.ids[id] = struct{}{}
+}
+
+func sortProbeTasksIfNeeded(tasks []probeTask) {
+	if len(tasks) <= 1 {
+		return
+	}
+	for i := 1; i < len(tasks); i++ {
+		if tasks[i].relPath < tasks[i-1].relPath {
+			sort.Slice(tasks, func(a, b int) bool {
+				return tasks[a].relPath < tasks[b].relPath
+			})
+			return
+		}
+	}
 }
 
 type probeResult struct {
@@ -506,7 +543,10 @@ func (s *Scanner) ScanLibrary(ctx context.Context, target LibraryTarget) (ScanSt
 
 	seenMedia := make(map[string]struct{}, len(existing))
 	changedTasks := make([]probeTask, 0)
-	unchangedMedia := make([]unchangedMediaFile, 0)
+	var unchangedMedia []string
+	if s.queue != nil && len(existing) > 0 {
+		unchangedMedia = make([]string, 0, len(existing))
+	}
 	sidecars := newSidecarIndex()
 
 	visitEntry := func(entry storage.FileEntry) error {
@@ -526,7 +566,9 @@ func (s *Scanner) ScanLibrary(ctx context.Context, target LibraryTarget) (ScanSt
 				needsJobRecovery := s.queue != nil && tracksJobs && prev.JobsRevision < prev.MediaRevision
 				if !needsJobRecovery {
 					stats.UnchangedSkipped++
-					unchangedMedia = append(unchangedMedia, unchangedMediaFile{relPath: rel, existing: prev})
+					if s.queue != nil {
+						unchangedMedia = append(unchangedMedia, rel)
+					}
 					return nil
 				}
 				nextRev := prev.MediaRevision + 1
@@ -552,16 +594,13 @@ func (s *Scanner) ScanLibrary(ctx context.Context, target LibraryTarget) (ScanSt
 			})
 
 		case IsSubtitleSidecar(rel):
-			dir := path.Dir(rel)
-			sidecars.dirSubtitles[dir] = append(sidecars.dirSubtitles[dir], sidecarFile{relPath: rel, size: entry.Size, mtimeNS: entry.MtimeNS})
+			sidecars.addSubtitle(rel, entry.Size, entry.MtimeNS)
 
 		case IsMetadataSidecar(rel):
-			dir := path.Dir(rel)
-			sidecars.dirMetadata[dir] = append(sidecars.dirMetadata[dir], sidecarFile{relPath: rel, size: entry.Size, mtimeNS: entry.MtimeNS})
+			sidecars.addMetadata(rel, entry.Size, entry.MtimeNS)
 
 		case IsArtworkSidecar(rel):
-			dir := path.Dir(rel)
-			sidecars.dirArtwork[dir] = append(sidecars.dirArtwork[dir], sidecarFile{relPath: rel, size: entry.Size, mtimeNS: entry.MtimeNS})
+			sidecars.addArtwork(rel, entry.Size, entry.MtimeNS)
 		}
 		return nil
 	}
@@ -608,7 +647,10 @@ func (s *Scanner) ScanLibrary(ctx context.Context, target LibraryTarget) (ScanSt
 		}
 	}
 
-	touchedItemIDs := make(map[int64]struct{})
+	sidecars.finalize()
+	sortProbeTasksIfNeeded(changedTasks)
+
+	var touchedItemIDs touchedItemSet
 	relocatedOldPaths := make(map[string]struct{})
 
 	// Phase 1.5: Parallel fingerprint-based move/rename relocation (preserves asset_id,
@@ -753,7 +795,7 @@ func (s *Scanner) ScanLibrary(ctx context.Context, target LibraryTarget) (ScanSt
 			}
 
 			var relocations []RelocateRequest
-			remainingTasks := make([]probeTask, 0, len(changedTasks))
+			remainingTasks := changedTasks[:0]
 			for idx, task := range changedTasks {
 				if pos, isCand := candPosByTask[idx]; isCand {
 					out := outcomes[pos]
@@ -809,6 +851,7 @@ func (s *Scanner) ScanLibrary(ctx context.Context, target LibraryTarget) (ScanSt
 				}
 				remainingTasks = append(remainingTasks, task)
 			}
+			clear(changedTasks[len(remainingTasks):])
 			changedTasks = remainingTasks
 
 			if len(relocations) > 0 {
@@ -818,9 +861,7 @@ func (s *Scanner) ScanLibrary(ctx context.Context, target LibraryTarget) (ScanSt
 				}
 				stats.Relocated += len(relocRecords)
 				for _, rec := range relocRecords {
-					if rec.ItemID > 0 {
-						touchedItemIDs[rec.ItemID] = struct{}{}
-					}
+					touchedItemIDs.add(rec.ItemID)
 				}
 			}
 		}
@@ -831,14 +872,50 @@ func (s *Scanner) ScanLibrary(ctx context.Context, target LibraryTarget) (ScanSt
 	// canonical works have local sidecars across all versions/parts so multi-version
 	// works never enqueue both sidecar_import and metadata_scrape.
 	workHasSidecar := make(map[string]bool)
-	for i := range changedTasks {
-		var subDigest, metaDigest string
-		changedTasks[i].sidecarSubtitles, _, subDigest = sidecars.matchSubtitles(changedTasks[i].relPath)
-		changedTasks[i].sidecarMetadata, changedTasks[i].sidecarPosters, changedTasks[i].sidecarBackdrops, _, metaDigest = sidecars.matchMediaSidecars(changedTasks[i].relPath)
-		changedTasks[i].sidecarDigest = formatCombinedSidecarDigest(metaDigest, subDigest)
-		if len(changedTasks[i].sidecarMetadata) > 0 || len(changedTasks[i].sidecarPosters) > 0 || len(changedTasks[i].sidecarBackdrops) > 0 {
-			parsed := ParsePath(target.Kind, changedTasks[i].relPath)
-			workHasSidecar[parsed.CanonicalKey] = true
+	if !sidecars.isEmpty() && len(changedTasks) > 0 {
+		attachRange := func(start, end int, localHasSidecar map[string]bool) {
+			sc := newSidecarScratch()
+			for i := start; i < end; i++ {
+				if ctx.Err() != nil {
+					return
+				}
+				var subDigest, metaDigest string
+				changedTasks[i].sidecarSubtitles, _, subDigest = sidecars.matchSubtitlesWithScratch(changedTasks[i].relPath, sc)
+				changedTasks[i].sidecarMetadata, changedTasks[i].sidecarPosters, changedTasks[i].sidecarBackdrops, _, metaDigest = sidecars.matchMediaSidecarsWithScratch(changedTasks[i].relPath, sc)
+				changedTasks[i].sidecarDigest = formatCombinedSidecarDigest(metaDigest, subDigest)
+				if len(changedTasks[i].sidecarMetadata) > 0 || len(changedTasks[i].sidecarPosters) > 0 || len(changedTasks[i].sidecarBackdrops) > 0 {
+					parsed := ParsePath(target.Kind, changedTasks[i].relPath)
+					changedTasks[i].parsed = &parsed
+					localHasSidecar[parsed.CanonicalKey] = true
+				}
+			}
+		}
+		if len(changedTasks) >= 256 && s.cfg.Workers > 1 {
+			workerCount := min(s.cfg.Workers, (len(changedTasks)+127)/128)
+			localMaps := make([]map[string]bool, workerCount)
+			chunkSize := (len(changedTasks) + workerCount - 1) / workerCount
+			var attWG sync.WaitGroup
+			for w := 0; w < workerCount; w++ {
+				start := w * chunkSize
+				if start >= len(changedTasks) {
+					break
+				}
+				end := min(start+chunkSize, len(changedTasks))
+				localMaps[w] = make(map[string]bool)
+				attWG.Add(1)
+				go func(st, en int, m map[string]bool) {
+					defer attWG.Done()
+					attachRange(st, en, m)
+				}(start, end, localMaps[w])
+			}
+			attWG.Wait()
+			for _, m := range localMaps {
+				for k := range m {
+					workHasSidecar[k] = true
+				}
+			}
+		} else {
+			attachRange(0, len(changedTasks), workHasSidecar)
 		}
 	}
 
@@ -846,7 +923,7 @@ func (s *Scanner) ScanLibrary(ctx context.Context, target LibraryTarget) (ScanSt
 	// and batched MVCC upserts with single-file error tolerance.
 	enqueuedParents := make(map[string]struct{})
 	if len(changedTasks) > 0 {
-		if err := s.probeAndUpsert(ctx, target, changedTasks, sidecars, enqueuedParents, workHasSidecar, &stats, touchedItemIDs); err != nil {
+		if err := s.probeAndUpsert(ctx, target, changedTasks, sidecars, enqueuedParents, workHasSidecar, &stats, &touchedItemIDs); err != nil {
 			return stats, err
 		}
 	}
@@ -859,37 +936,60 @@ func (s *Scanner) ScanLibrary(ctx context.Context, target LibraryTarget) (ScanSt
 	if s.queue != nil && len(unchangedMedia) > 0 {
 		var sidecarJobs []jobs.EnqueueRequest
 		var digestUpdates []SidecarDigestUpdate
-		for _, u := range unchangedMedia {
-			if u.existing.ItemID <= 0 {
+		var sc *sidecarScratch
+		if !sidecars.isEmpty() {
+			sc = newSidecarScratch()
+		}
+		for _, rel := range unchangedMedia {
+			if err := ctx.Err(); err != nil {
+				return stats, err
+			}
+			prev := existing[rel]
+			if prev.ItemID <= 0 {
 				continue
 			}
-			// A single-file prefix scan does not list sibling sidecars in path.Dir(u.relPath);
+			// A single-file prefix scan does not list sibling sidecars in path.Dir(rel);
 			// never overwrite the persisted sidecar_digest from an incomplete directory listing.
-			if cleanPrefix != "" && cleanPrefix == u.relPath {
+			if cleanPrefix != "" && cleanPrefix == rel {
 				continue
 			}
-			metaPaths, posterPaths, backdropPaths, maxMetaMtime, metaDigest := sidecars.matchMediaSidecars(u.relPath)
-			subPaths, maxSubMtime, subDigest := sidecars.matchSubtitles(u.relPath)
+			if sidecars.isEmpty() {
+				if prev.SidecarDigest == "" {
+					continue
+				}
+				if prev.AssetID > 0 {
+					digestUpdates = append(digestUpdates, SidecarDigestUpdate{
+						AssetID:       prev.AssetID,
+						SidecarDigest: "",
+					})
+				}
+				continue
+			}
+			if sidecars.combinedDigestMatches(rel, prev.SidecarDigest, sc) {
+				continue
+			}
+			metaPaths, posterPaths, backdropPaths, maxMetaMtime, metaDigest := sidecars.matchMediaSidecarsWithScratch(rel, sc)
+			subPaths, maxSubMtime, subDigest := sidecars.matchSubtitlesWithScratch(rel, sc)
 			currentDigest := formatCombinedSidecarDigest(metaDigest, subDigest)
-			if currentDigest == u.existing.SidecarDigest {
+			if currentDigest == prev.SidecarDigest {
 				continue
 			}
 
-			prevMetaDigest, prevSubDigest, hasPrevDigest := parseCombinedSidecarDigest(u.existing.SidecarDigest)
-			metaChanged := (hasPrevDigest && metaDigest != prevMetaDigest) || (!hasPrevDigest && maxMetaMtime > u.existing.MtimeNS)
+			prevMetaDigest, prevSubDigest, hasPrevDigest := parseCombinedSidecarDigest(prev.SidecarDigest)
+			metaChanged := (hasPrevDigest && metaDigest != prevMetaDigest) || (!hasPrevDigest && maxMetaMtime > prev.MtimeNS)
 			if metaChanged && (len(metaPaths) > 0 || len(posterPaths) > 0 || len(backdropPaths) > 0) {
-				parsed := ParsePath(target.Kind, u.relPath)
-				metaKey := fmt.Sprintf("lib:%d:item:%d:sidecar:%s", target.LibraryID, u.existing.ItemID, metaDigest)
+				parsed := ParsePath(target.Kind, rel)
+				metaKey := fmt.Sprintf("lib:%d:item:%d:sidecar:%s", target.LibraryID, prev.ItemID, metaDigest)
 				sidecarJobs = append(sidecarJobs, jobs.EnqueueRequest{
 					Kind:        jobs.KindSidecarImport,
 					ResourceKey: metaKey,
 					Priority:    priorityMetadataImport,
 					Payload: MetadataImportPayload{
 						LibraryID:         target.LibraryID,
-						ItemID:            u.existing.ItemID,
+						ItemID:            prev.ItemID,
 						CanonicalKey:      parsed.CanonicalKey,
 						Kind:              parsed.Kind,
-						RelPath:           u.relPath,
+						RelPath:           rel,
 						SidecarMetadata:   metaPaths,
 						SidecarPosters:    posterPaths,
 						SidecarBackdrops:  backdropPaths,
@@ -903,31 +1003,31 @@ func (s *Scanner) ScanLibrary(ctx context.Context, target LibraryTarget) (ScanSt
 				})
 			}
 
-			subChanged := (hasPrevDigest && subDigest != prevSubDigest) || (!hasPrevDigest && maxSubMtime > u.existing.MtimeNS)
+			subChanged := (hasPrevDigest && subDigest != prevSubDigest) || (!hasPrevDigest && maxSubMtime > prev.MtimeNS)
 			if subChanged && len(subPaths) > 0 {
-				rev := u.existing.MediaRevision
+				rev := prev.MediaRevision
 				if rev < 1 {
 					rev = 1
 				}
-				subKey := fmt.Sprintf("lib:%d:asset:%s:sub:%s", target.LibraryID, u.relPath, subDigest)
+				subKey := fmt.Sprintf("lib:%d:asset:%s:sub:%s", target.LibraryID, rel, subDigest)
 				sidecarJobs = append(sidecarJobs, jobs.EnqueueRequest{
 					Kind:        jobs.KindSubtitleExtract,
 					ResourceKey: subKey,
 					Priority:    prioritySubtitleExtract,
 					Payload: SubtitleExtractPayload{
 						LibraryID:        target.LibraryID,
-						ItemID:           u.existing.ItemID,
-						AssetID:          u.existing.AssetID,
-						RelPath:          u.relPath,
+						ItemID:           prev.ItemID,
+						AssetID:          prev.AssetID,
+						RelPath:          rel,
 						MediaRevision:    rev,
 						SidecarSubtitles: subPaths,
 					},
 				})
 			}
 
-			if u.existing.AssetID > 0 {
+			if prev.AssetID > 0 {
 				digestUpdates = append(digestUpdates, SidecarDigestUpdate{
-					AssetID:       u.existing.AssetID,
+					AssetID:       prev.AssetID,
 					SidecarDigest: currentDigest,
 				})
 			}
@@ -983,9 +1083,9 @@ func (s *Scanner) ScanLibrary(ctx context.Context, target LibraryTarget) (ScanSt
 		}
 	}
 
-	if len(touchedItemIDs) > 0 && len(touchedItemIDs) <= maxTargetedDeltaItemIDs {
-		stats.ItemIDs = make([]int64, 0, len(touchedItemIDs))
-		for id := range touchedItemIDs {
+	if !touchedItemIDs.overflow && len(touchedItemIDs.ids) > 0 {
+		stats.ItemIDs = make([]int64, 0, len(touchedItemIDs.ids))
+		for id := range touchedItemIDs.ids {
 			stats.ItemIDs = append(stats.ItemIDs, id)
 		}
 		sort.Slice(stats.ItemIDs, func(i, j int) bool { return stats.ItemIDs[i] < stats.ItemIDs[j] })

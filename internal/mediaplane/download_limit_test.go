@@ -137,8 +137,10 @@ func TestDownloadPolicyOnLiveHTTPRanges(t *testing.T) {
 		finish(next)
 		check(last, "1")
 		finish(last)
-		if len(s.downloads.lanes) != 0 {
-			t.Fatal("download lanes leaked after completion")
+		for i := range s.downloads.shards {
+			if len(s.downloads.shards[i].lanes) != 0 {
+				t.Fatal("download lanes leaked after completion")
+			}
 		}
 	})
 }
