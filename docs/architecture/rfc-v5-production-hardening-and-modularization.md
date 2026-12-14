@@ -4,6 +4,7 @@
 - **Status**: Implemented — Waves 1–3 Delivered on `main` (Supersedes RFC v4.0)
 - **Date**: 2026-12-14
 - **Related**:
+  - [Hot-Plane / Cold-Origin Decoupling Specification](rfc-cold-origin-decoupling.md)
   - [First-Principles Consolidation Specification (RFC v4.0)](rfc-v4-first-principles-consolidation.md)
   - [Orthogonal Convergence Specification (RFC v3.0)](rfc-v3-orthogonal-convergence.md)
   - [Clean-Room Architecture Specification (RFC v2.0)](clean-room-architecture-rfc.md)
