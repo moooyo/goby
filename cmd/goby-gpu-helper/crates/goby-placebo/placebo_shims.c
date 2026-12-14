@@ -300,10 +300,8 @@ static int goby_pl_frame_from_vaapi(
     sw_proxy.hw_frames_ctx = NULL;
 
     memset(out, 0, sizeof(*out));
-    if (!pl_frame_from_avframe(out, &sw_proxy)) {
-        return -2;
-    }
-    if (num_planes != out->num_planes) {
+    pl_frame_from_avframe(out, &sw_proxy);
+    if (out->num_planes <= 0 || num_planes != out->num_planes) {
         return -3;
     }
     for (int i = 0; i < num_planes; i++) {
