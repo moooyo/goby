@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/kernel/workerwire"
 )
 
@@ -47,6 +48,7 @@ func main() {
 			helperBin = found
 		}
 	}
+	cpuHelperBin := compute.ResolveSiblingHelperBin(cfg.CPUHelperBin, helperBin, "goby-cpu-helper", nil)
 
 	probeCtx, probeCancel := context.WithTimeout(context.Background(), startupProbeTimeout)
 	hw := ProbeHardware(probeCtx, helperBin, cfg.HWBackend, cfg.HWDevice)
@@ -82,6 +84,7 @@ func main() {
 
 	warmPool := NewWarmPoolExecutor(WarmPoolConfig{
 		HelperBin:        helperBin,
+		CPUHelperBin:     cpuHelperBin,
 		PoolSize:         cfg.EncodeSlots,
 		MaxJobsPerHelper: cfg.MaxJobsPerHelper,
 		CacheDir:         resolvedCacheDir,
@@ -89,10 +92,10 @@ func main() {
 		Logger:           logger,
 	})
 	warmPool.SetWarmupResult(warmupRes)
-	if helperBin != "" {
+	if helperBin != "" || cpuHelperBin != "" {
 		startCtx, startCancel := context.WithTimeout(context.Background(), startupWarmupTimeout)
 		if startErr := warmPool.Start(startCtx); startErr != nil {
-			logger.Error("resident Rust media engine pool failed to start", "helper_bin", helperBin, "err", startErr)
+			logger.Error("resident Rust media engine pool failed to start", "helper_bin", helperBin, "cpu_helper_bin", cpuHelperBin, "err", startErr)
 		}
 		startCancel()
 	} else {
@@ -103,6 +106,8 @@ func main() {
 		"worker_id", cfg.WorkerID,
 		"enabled", st.Enabled,
 		"helper_bin", helperBin,
+		"cpu_helper_bin", cpuHelperBin,
+		"dedicated_audio_pool", warmPool.HasDedicatedAudioPool(),
 		"pool_size", st.PoolSize,
 		"warm_ready", st.WarmReady,
 		"shaders_warmed", st.ShadersWarmed,

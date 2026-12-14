@@ -40,6 +40,7 @@ type Config struct {
 	HWBackend         string
 	HWDevice          string
 	HelperBin         string
+	CPUHelperBin      string
 	GPUCacheDir       string
 	MaxJobsPerHelper  int
 }
@@ -148,6 +149,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		HWBackend:         hwBackend,
 		HWDevice:          strings.TrimSpace(getenv("GOBY_WORKER_HW_DEVICE")),
 		HelperBin:         strings.TrimSpace(getenv("GOBY_WORKER_HELPER_BIN")),
+		CPUHelperBin:      strings.TrimSpace(getenv("GOBY_WORKER_CPU_HELPER_BIN")),
 		GPUCacheDir:       gpuCacheDir,
 		MaxJobsPerHelper:  maxJobsPerHelper,
 	}
@@ -208,6 +210,9 @@ func (c Config) Validate() error {
 	}
 	if strings.ContainsAny(c.HelperBin, "\x00\r\n") {
 		return errors.New("config: GOBY_WORKER_HELPER_BIN contains control characters")
+	}
+	if strings.ContainsAny(c.CPUHelperBin, "\x00\r\n") {
+		return errors.New("config: GOBY_WORKER_CPU_HELPER_BIN contains control characters")
 	}
 	if strings.ContainsAny(c.GPUCacheDir, "\x00\r\n") {
 		return errors.New("config: GOBY_WORKER_GPU_CACHE_DIR contains control characters")

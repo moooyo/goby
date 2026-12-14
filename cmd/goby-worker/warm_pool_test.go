@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
@@ -200,6 +201,14 @@ func runTestWarmHelperProcess() int {
 				}); err != nil {
 					return 6
 				}
+
+			case strings.HasPrefix(job.JobID, "preemit-crash-always-"):
+				// Crash abruptly before writing any mediaframe bytes.
+				return 139
+
+			case strings.HasPrefix(job.JobID, "preemit-crash-once-") && !strings.Contains(job.JobID, "-r"):
+				// Crash on the initial attempt before emitting any output; retry (-rN) succeeds.
+				return 139
 
 			case strings.HasPrefix(job.JobID, "crash-"):
 				// Emit an init chunk then crash abruptly mid-job.
@@ -1413,10 +1422,11 @@ func TestWarmPoolDemuxStreamPreCheckPreservesInputBeforeFallback(t *testing.T) {
 		mutate func(*ffmpeg.WindowTranscodeSpec)
 	}{
 		{
-			name: "bitmap PGS burn-in",
+			name: "Dolby Vision PreserveHDR without Vulkan",
 			mutate: func(s *ffmpeg.WindowTranscodeSpec) {
-				s.BurnSubtitleCodec = "pgs"
-				s.BurnSubtitleStreamIndex = 3
+				s.SourceHDR = ffmpeg.HDRDolbyVision
+				s.PreserveHDR = true
+				s.VideoCodec = "hevc"
 			},
 		},
 		{
@@ -1602,6 +1612,253 @@ func TestWarmPoolRecoversFullSlotsAfterFiveTransientStartupFailures(t *testing.T
 	}
 	if frames != 4 {
 		t.Fatalf("follow-up job emitted %d frames, want 4", frames)
+	}
+}
+
+func TestWarmPoolDedicatedCPUAudioPoolDoesNotConsumeGPUSlots(t *testing.T) {
+	tmpDir := t.TempDir()
+	logPath := filepath.Join(tmpDir, "helper-jobs.log")
+	t.Setenv(envWantWarmHelper, "1")
+	t.Setenv(envWarmHelperLog, logPath)
+
+	pool := NewWarmPoolExecutor(WarmPoolConfig{
+		HelperBin:        os.Args[0],
+		HelperArgs:       []string{"-test.run=^TestWarmHelperSubprocess$", "--"},
+		CPUHelperBin:     os.Args[0],
+		CPUHelperArgs:    []string{"-test.run=^TestWarmHelperSubprocess$", "--"},
+		PoolSize:         1,
+		AudioPoolSize:    2,
+		MaxJobsPerHelper: 256,
+		StartupTimeout:   5 * time.Second,
+		CancelTimeout:    1 * time.Second,
+		CacheDir:         filepath.Join(tmpDir, "gpu-cache"),
+		Hardware:         ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+		Logger:           testLogger(),
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := pool.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() {
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer closeCancel()
+		_ = pool.Close(closeCtx)
+	})
+
+	if !pool.HasDedicatedAudioPool() {
+		t.Fatal("expected HasDedicatedAudioPool() == true")
+	}
+
+	// Run one video job on the GPU pool and one audio job on the dedicated CPU AudioPool.
+	if err := pool.ExecuteWindowMediaFrames(ctx, makeWindowJob("gpu-vid-1", inputModeRangeURL, 0, 2), nil, func(mediaframe.Header, []byte) error {
+		return nil
+	}); err != nil {
+		t.Fatalf("video job failed: %v", err)
+	}
+	gpuPID := pool.LastHelperPID()
+
+	audioJob := workerwire.WindowJobHeader{
+		JobID:          "cpu-aud-1",
+		Mode:           modeAudioCMAF,
+		InputMode:      inputModeRangeURL,
+		SourceRangeURL: "http://127.0.0.1:8096/media/v1/assets/1/direct?ticket=t",
+		StartSegment:   0,
+		WindowSegments: 2,
+		AudioSpec: &ffmpeg.AudioTranscodeSpec{
+			Input:             "http://127.0.0.1:8096/media/v1/assets/1/direct?ticket=t",
+			AudioStreamIndex:  1,
+			AudioCodec:        "aac",
+			Channels:          2,
+			BitrateBPS:        128_000,
+			SegmentDurationMS: 2000,
+		},
+	}
+	var audioFrames int
+	if err := pool.ExecuteWindowMediaFrames(ctx, audioJob, nil, func(mediaframe.Header, []byte) error {
+		audioFrames++
+		return nil
+	}); err != nil {
+		t.Fatalf("audio job failed: %v", err)
+	}
+	if audioFrames == 0 {
+		t.Fatal("expected audio job to emit frames")
+	}
+
+	audioPID := pool.LastAudioHelperPID()
+	if audioPID == 0 || audioPID == gpuPID {
+		t.Fatalf("expected dedicated CPU audio helper PID distinct from GPU PID %d, got %d", gpuPID, audioPID)
+	}
+	if got := pool.Stats().JobsServed; got != 1 {
+		t.Fatalf("GPU pool JobsServed = %d, want 1 (audio job must not touch GPU pool)", got)
+	}
+	audStats := pool.AudioStats()
+	if audStats == nil || audStats.JobsServed != 1 {
+		t.Fatalf("CPU audio pool stats = %+v, want JobsServed=1", audStats)
+	}
+
+	// Verify WorkerServer isolates audio_cmaf slots from GPU EncodeSlots so audio
+	// runs even when the single GPU video slot is occupied.
+	auth, err := workerwire.NewAuthenticator([]byte(testSharedSecret))
+	if err != nil {
+		t.Fatalf("NewAuthenticator: %v", err)
+	}
+	cfg := Config{
+		WorkerID:          "worker-audio-iso",
+		ListenAddr:        ":8098",
+		SharedSecret:      testSharedSecret,
+		EncodeSlots:       1,
+		HeartbeatInterval: time.Second,
+		DrainTimeout:      time.Second,
+		HWBackend:         ffmpeg.BackendSoftware,
+	}
+	srv := NewWorkerServer(cfg, auth, ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}, pool, testLogger())
+
+	// Saturate the single GPU video slot.
+	relGPU, ok := srv.tryAcquireSlotWithGrace(ctx, modeWindowCMAF, 0)
+	if !ok {
+		t.Fatal("failed to acquire GPU slot")
+	}
+	defer relGPU()
+	if srv.FreeSlots() != 0 {
+		t.Fatalf("FreeSlots while GPU slot busy = %d, want 0", srv.FreeSlots())
+	}
+
+	// Audio job must still succeed via HTTP without being blocked by the busy GPU slot.
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	now := time.Now().UTC()
+	req := signedTranscodeRequest(t, auth, ts.URL+"/worker/v1/transcode/window", "edge-1", audioJob, nil, now)
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatalf("audio request while GPU busy: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("audio status while GPU busy = %d, want 200", resp.StatusCode)
+	}
+
+	// /healthz must report AudioPool stats alongside WarmPool.
+	hResp, err := ts.Client().Get(ts.URL + "/healthz")
+	if err != nil {
+		t.Fatalf("GET /healthz: %v", err)
+	}
+	defer hResp.Body.Close()
+	var health HealthResponse
+	if err := json.NewDecoder(hResp.Body).Decode(&health); err != nil {
+		t.Fatalf("decode /healthz: %v", err)
+	}
+	if health.AudioPool == nil || !health.AudioPool.Enabled || health.AudioPool.JobsServed < 2 {
+		t.Fatalf("unexpected /healthz audio_pool: %+v", health.AudioPool)
+	}
+}
+
+func TestWarmPoolCrashRetryAndPoisonAssetCircuitBreaker(t *testing.T) {
+	tmpDir := t.TempDir()
+	logPath := filepath.Join(tmpDir, "helper-jobs.log")
+	t.Setenv(envWantWarmHelper, "1")
+	t.Setenv(envWarmHelperLog, logPath)
+
+	pool := NewWarmPoolExecutor(WarmPoolConfig{
+		HelperBin:          os.Args[0],
+		HelperArgs:         []string{"-test.run=^TestWarmHelperSubprocess$", "--"},
+		PoolSize:           1,
+		MaxJobsPerHelper:   256,
+		StartupTimeout:     5 * time.Second,
+		CancelTimeout:      1 * time.Second,
+		RespawnBaseBackoff: 5 * time.Millisecond,
+		RespawnMaxBackoff:  20 * time.Millisecond,
+		CacheDir:           filepath.Join(tmpDir, "gpu-cache"),
+		Hardware:           ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+		Logger:             testLogger(),
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := pool.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() {
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer closeCancel()
+		_ = pool.Close(closeCtx)
+	})
+
+	// 1. Pre-emission crash on range_url retries once transparently and succeeds.
+	retryJob := makeWindowJob("preemit-crash-once-1", inputModeRangeURL, 0, 2)
+	retryJob.AssetID = 7001
+	retryJob.MediaRevision = 1
+	var retryFrames int
+	if err := pool.ExecuteWindowMediaFrames(ctx, retryJob, nil, func(mediaframe.Header, []byte) error {
+		retryFrames++
+		return nil
+	}); err != nil {
+		t.Fatalf("expected transparent retry after pre-emission crash, got err=%v", err)
+	}
+	if retryFrames == 0 {
+		t.Fatal("expected frames after transparent crash retry")
+	}
+
+	// 2. Repeated crashes on the same (AssetID, MediaRevision) trip the 2-strike
+	//    poison-asset circuit breaker and fast-fail subsequent requests.
+	poisonJob := makeWindowJob("preemit-crash-always-1", inputModeRangeURL, 0, 2)
+	poisonJob.AssetID = 9009
+	poisonJob.MediaRevision = 3
+	if err := pool.ExecuteWindowMediaFrames(ctx, poisonJob, nil, func(mediaframe.Header, []byte) error {
+		return nil
+	}); err == nil {
+		t.Fatal("expected error from permanently crashing helper job")
+	}
+	respawnsBefore := pool.Stats().Respawns
+
+	// Subsequent request for the same poisoned asset must be rejected immediately
+	// with ErrUnsupportedInput without crashing another helper.
+	nextErr := pool.ExecuteWindowMediaFrames(ctx, poisonJob, nil, func(mediaframe.Header, []byte) error {
+		return nil
+	})
+	if !errors.Is(nextErr, compute.ErrUnsupportedInput) || !strings.Contains(nextErr.Error(), "poison-asset") {
+		t.Fatalf("expected poison-asset ErrUnsupportedInput, got %v", nextErr)
+	}
+	if got := pool.Stats().Respawns; got != respawnsBefore {
+		t.Fatalf("poisoned asset triggered extra helper respawn: before=%d after=%d", respawnsBefore, got)
+	}
+}
+
+func TestBuildHelperJobStartPayloadPreservesCustomGridDuration(t *testing.T) {
+	swHW := ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}
+
+	winJob := makeWindowJob("custom-grid-win", inputModeRangeURL, 2, 4)
+	winJob.WindowSpec.GridDurationMS = 6000
+	winPayload, err := buildHelperJobStartPayload(winJob, swHW)
+	if err != nil {
+		t.Fatalf("buildHelperJobStartPayload(win): %v", err)
+	}
+	if winPayload.GridDurationMS != 6000 {
+		t.Fatalf("window GridDurationMS = %d, want 6000", winPayload.GridDurationMS)
+	}
+
+	audJob := workerwire.WindowJobHeader{
+		JobID:          "custom-grid-aud",
+		Mode:           modeAudioCMAF,
+		InputMode:      inputModeRangeURL,
+		SourceRangeURL: "http://127.0.0.1:8096/media/v1/assets/1/direct?ticket=t",
+		StartSegment:   1,
+		WindowSegments: 3,
+		AudioSpec: &ffmpeg.AudioTranscodeSpec{
+			Input:             "http://127.0.0.1:8096/media/v1/assets/1/direct?ticket=t",
+			AudioStreamIndex:  1,
+			AudioCodec:        "aac",
+			Channels:          2,
+			SegmentDurationMS: 2000,
+		},
+	}
+	audPayload, err := buildHelperJobStartPayload(audJob, swHW)
+	if err != nil {
+		t.Fatalf("buildHelperJobStartPayload(aud): %v", err)
+	}
+	if audPayload.GridDurationMS != 2000 {
+		t.Fatalf("audio GridDurationMS = %d, want 2000", audPayload.GridDurationMS)
 	}
 }
 

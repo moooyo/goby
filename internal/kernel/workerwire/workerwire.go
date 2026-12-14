@@ -72,6 +72,8 @@ type SegmentWindow struct {
 type WindowJobHeader struct {
 	JobID              string                      `json:"job_id"`
 	SessionID          int64                       `json:"session_id,omitempty"`
+	AssetID            int64                       `json:"asset_id,omitempty"`
+	MediaRevision      int32                       `json:"media_revision,omitempty"`
 	StreamKey          string                      `json:"stream_key,omitempty"`
 	Mode               string                      `json:"mode"`       // "window_cmaf" | "audio_cmaf"
 	InputMode          string                      `json:"input_mode"` // "demux_stream" | "range_url"

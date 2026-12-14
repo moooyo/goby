@@ -347,6 +347,8 @@ func (r *RemoteWorkerRunner) runCandidateStream(
 	jobHdr := workerwire.WindowJobHeader{
 		JobID:          fmt.Sprintf("s%d-a%d-g%d-%d", req.SessionID, req.AssetID, startSeg, r.jobSeq.Add(1)),
 		SessionID:      req.SessionID,
+		AssetID:        req.AssetID,
+		MediaRevision:  req.MediaRevision,
 		StreamKey:      StreamKeyForRequest(req),
 		Mode:           req.Mode,
 		StartSegment:   startSeg,

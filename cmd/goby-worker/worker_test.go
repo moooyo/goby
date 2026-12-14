@@ -2387,9 +2387,9 @@ func TestWorkerBurnSubtitleBodyPreambleLargeASS(t *testing.T) {
 		t.Fatalf("bad hash status=%d, want 400", resp3.StatusCode)
 	}
 
-	// 4. WarmPool helperSupportsJob must accept inline text BurnSubtitleData jobs
-	//    (which ExecuteWindow materializes into BurnSubtitlePath for Rust video.rs),
-	//    while still declining unsupported bitmap overlay BurnSubtitleCodec jobs.
+	// 4. WarmPool helperSupportsJob must match local HelperPoolRunner parity:
+	//    accept inline text BurnSubtitleData and Rust-supported bitmap subtitles
+	//    (PGS/VobSub/DVBSub), while declining unsupported bitmap codecs (e.g. xsub).
 	if !helperSupportsJob(gotJob, ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}, nil) {
 		t.Fatal("helperSupportsJob returned false for inline text BurnSubtitleData job, want true")
 	}
@@ -2400,8 +2400,18 @@ func TestWorkerBurnSubtitleBodyPreambleLargeASS(t *testing.T) {
 	bitmapSpec.BurnSubtitleCodec = "pgs"
 	bitmapSpec.BurnSubtitleStreamIndex = 3
 	bitmapJob.WindowSpec = &bitmapSpec
-	if helperSupportsJob(bitmapJob, ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}, nil) {
-		t.Fatal("helperSupportsJob returned true for bitmap PGS BurnSubtitleCodec job, want false")
+	if !helperSupportsJob(bitmapJob, ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}, nil) {
+		t.Fatal("helperSupportsJob returned false for Rust-supported bitmap PGS BurnSubtitleCodec job, want true")
+	}
+	unsupportedBitmapJob := gotJob
+	unsupportedBitmapSpec := *gotJob.WindowSpec
+	unsupportedBitmapSpec.BurnSubtitleData = nil
+	unsupportedBitmapSpec.BurnSubtitleExt = ""
+	unsupportedBitmapSpec.BurnSubtitleCodec = "xsub"
+	unsupportedBitmapSpec.BurnSubtitleStreamIndex = 3
+	unsupportedBitmapJob.WindowSpec = &unsupportedBitmapSpec
+	if helperSupportsJob(unsupportedBitmapJob, ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}, nil) {
+		t.Fatal("helperSupportsJob returned true for unsupported bitmap xsub BurnSubtitleCodec job, want false")
 	}
 }
 

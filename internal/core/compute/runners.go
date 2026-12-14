@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -15,6 +14,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
+	"github.com/moooyo/goby/internal/kernel/helperwire"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
 )
 
@@ -160,9 +160,22 @@ type HelperPoolRunner struct {
 	PoisonTTL     time.Duration // defaults to 5m
 	Now           func() time.Time
 
-	jobSeq   atomic.Uint64
-	poisonMu sync.Mutex
-	poison   map[poisonAssetKey]poisonAssetEntry
+	jobSeq atomic.Uint64
+	poison PoisonAssetTracker
+}
+
+func (r *HelperPoolRunner) executor() HelperExecutor {
+	if r == nil {
+		return HelperExecutor{}
+	}
+	return HelperExecutor{
+		Pool:      r.Pool,
+		AudioPool: r.AudioPool,
+		Hardware:  r.Hardware,
+		PoisonTTL: r.PoisonTTL,
+		Now:       r.Now,
+		Poison:    &r.poison,
+	}
 }
 
 // BatchSize returns the short-batch segment count produced per local helper
@@ -179,13 +192,8 @@ func (r *HelperPoolRunner) BatchSize() int {
 }
 
 func (r *HelperPoolRunner) poolForMode(mode string) *gpupool.Pool {
-	if r == nil {
-		return nil
-	}
-	if mode == ModeAudioCMAF && r.AudioPool != nil && r.AudioPool.Enabled() {
-		return r.AudioPool
-	}
-	return r.Pool
+	exec := r.executor()
+	return exec.PoolForMode(mode)
 }
 
 var (
@@ -195,96 +203,6 @@ var (
 	_ BatchRunner   = (*RemoteWorkerRunner)(nil)
 	_ BackendRunner = (*HybridRunner)(nil)
 )
-
-func (r *HelperPoolRunner) poisonNow() time.Time {
-	if r != nil && r.Now != nil {
-		return r.Now()
-	}
-	return time.Now()
-}
-
-func (r *HelperPoolRunner) poisonTTL() time.Duration {
-	if r != nil && r.PoisonTTL > 0 {
-		return r.PoisonTTL
-	}
-	return defaultPoisonAssetTTL
-}
-
-func (r *HelperPoolRunner) isPoisonedAsset(assetID int64, mediaRev int32) bool {
-	if r == nil || assetID <= 0 {
-		return false
-	}
-	key := poisonAssetKey{assetID: assetID, mediaRev: mediaRev}
-	now := r.poisonNow()
-	ttl := r.poisonTTL()
-	r.poisonMu.Lock()
-	defer r.poisonMu.Unlock()
-	if r.poison == nil {
-		return false
-	}
-	entry, ok := r.poison[key]
-	if !ok {
-		return false
-	}
-	if now.Sub(entry.lastCrash) > ttl {
-		delete(r.poison, key)
-		return false
-	}
-	return entry.strikes >= poisonAssetStrikeLimit
-}
-
-func (r *HelperPoolRunner) recordAssetCrash(assetID int64, mediaRev int32) int {
-	if r == nil || assetID <= 0 {
-		return 1
-	}
-	key := poisonAssetKey{assetID: assetID, mediaRev: mediaRev}
-	now := r.poisonNow()
-	ttl := r.poisonTTL()
-	r.poisonMu.Lock()
-	defer r.poisonMu.Unlock()
-	if r.poison == nil {
-		r.poison = make(map[poisonAssetKey]poisonAssetEntry, 16)
-	}
-	entry := r.poison[key]
-	if now.Sub(entry.lastCrash) > ttl {
-		entry.strikes = 0
-	}
-	entry.strikes++
-	entry.lastCrash = now
-
-	if _, exists := r.poison[key]; !exists && len(r.poison) >= maxPoisonAssetEntries {
-		var oldestKey poisonAssetKey
-		var oldestTime time.Time
-		hasOldest := false
-		for k, v := range r.poison {
-			if now.Sub(v.lastCrash) > ttl {
-				delete(r.poison, k)
-				continue
-			}
-			if !hasOldest || v.lastCrash.Before(oldestTime) {
-				oldestKey = k
-				oldestTime = v.lastCrash
-				hasOldest = true
-			}
-		}
-		if len(r.poison) >= maxPoisonAssetEntries && hasOldest {
-			delete(r.poison, oldestKey)
-		}
-	}
-	r.poison[key] = entry
-	return entry.strikes
-}
-
-func (r *HelperPoolRunner) clearAssetStrikes(assetID int64, mediaRev int32) {
-	if r == nil || assetID <= 0 {
-		return
-	}
-	r.poisonMu.Lock()
-	if r.poison != nil {
-		delete(r.poison, poisonAssetKey{assetID: assetID, mediaRev: mediaRev})
-	}
-	r.poisonMu.Unlock()
-}
 
 func resolveHelperInput(req SegmentRequest, specInput string) (mode, url string, ok bool) {
 	if req.DemuxWindowReader != nil {
@@ -317,7 +235,8 @@ func (r *HelperPoolRunner) runFallbackFrames(ctx context.Context, rawReq Segment
 // RunStreamFrames executes one continuous local Rust helper transcode stream,
 // preserving verbatim mediaframe.v1 Header metadata on every emitted part.
 func (r *HelperPoolRunner) RunStreamFrames(ctx context.Context, rawReq SegmentRequest, emitPart func(segIndex int, hdr mediaframe.Header, payload []byte, isFinal bool) error) error {
-	targetPool := r.poolForMode(rawReq.Mode)
+	exec := r.executor()
+	targetPool := exec.PoolForMode(rawReq.Mode)
 	if r == nil || targetPool == nil || !targetPool.Enabled() {
 		return r.runFallbackFrames(ctx, rawReq, emitPart)
 	}
@@ -325,11 +244,11 @@ func (r *HelperPoolRunner) RunStreamFrames(ctx context.Context, rawReq SegmentRe
 	if err != nil {
 		return err
 	}
-	targetPool = r.poolForMode(req.Mode)
+	targetPool = exec.PoolForMode(req.Mode)
 	if targetPool == nil || !targetPool.Enabled() {
 		return r.runFallbackFrames(ctx, rawReq, emitPart)
 	}
-	if r.isPoisonedAsset(req.AssetID, req.MediaRevision) {
+	if exec.IsPoisonedAsset(req.AssetID, req.MediaRevision) {
 		return fmt.Errorf("%w: asset %d rev %d blocked by poison-asset circuit breaker after repeated helper crashes",
 			ErrUnsupportedInput, req.AssetID, req.MediaRevision)
 	}
@@ -367,7 +286,7 @@ func (r *HelperPoolRunner) RunStreamFrames(ctx context.Context, rawReq SegmentRe
 		}
 		s := *req.WindowSpec
 		if s.BurnSubtitlePath == "" && len(s.BurnSubtitleData) > 0 {
-			tmpPath, mErr := writeEphemeralBurnSubtitle(s.BurnSubtitleData, s.BurnSubtitleExt)
+			tmpPath, mErr := WriteEphemeralBurnSubtitle(s.BurnSubtitleData, s.BurnSubtitleExt)
 			if mErr != nil {
 				return fmt.Errorf("compute: materialize inline burn subtitle: %w", mErr)
 			}
@@ -397,8 +316,11 @@ func (r *HelperPoolRunner) RunStreamFrames(ctx context.Context, rawReq SegmentRe
 	if useAudioSchedule {
 		audioSchedule = req.SegmentSchedule[startSeg:]
 	}
+	nextJobID := func() string {
+		return fmt.Sprintf("helper-s%d-a%d-g%d-%d", req.SessionID, req.AssetID, startSeg, r.jobSeq.Add(1))
+	}
 	basePayload, durMS, chunked, err := BuildHelperPayload(HelperPayloadInput{
-		JobID:            fmt.Sprintf("helper-s%d-a%d-g%d-%d", req.SessionID, req.AssetID, startSeg, r.jobSeq.Add(1)),
+		JobID:            nextJobID(),
 		StreamKey:        StreamKeyForRequest(req),
 		Mode:             req.Mode,
 		InputMode:        inputMode,
@@ -420,13 +342,6 @@ func (r *HelperPoolRunner) RunStreamFrames(ctx context.Context, rawReq SegmentRe
 	if winSpec != nil && winSpec.Hardware.Backend != "" {
 		effectiveHW = winSpec.Hardware
 	}
-	if !gpupool.HelperSupportsJob(basePayload, effectiveHW, nil) {
-		targetPool.RecordFallback()
-		if r.Fallback != nil {
-			return r.runFallbackFrames(ctx, rawReq, emitPart)
-		}
-		return fmt.Errorf("%w: goby-gpu-helper does not support requested transcode pipeline", ErrUnsupportedInput)
-	}
 
 	maxSegs := r.BatchSize()
 	if req.MaxBatchSegments > 0 && (maxSegs == 0 || req.MaxBatchSegments < maxSegs) {
@@ -434,134 +349,67 @@ func (r *HelperPoolRunner) RunStreamFrames(ctx context.Context, rawReq SegmentRe
 	}
 	setActiveBatchSize(ctx, maxSegs)
 
-	for attempt := 0; attempt < 2; attempt++ {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		payload := basePayload
-		if attempt > 0 {
-			payload.JobID = fmt.Sprintf("helper-s%d-a%d-g%d-%d", req.SessionID, req.AssetID, startSeg, r.jobSeq.Add(1))
-		}
-
-		var (
-			inputReader io.Reader
-			cleanupIn   func()
-		)
-		if req.DemuxWindowReader != nil {
-			demuxWinMS := durMS
-			if demuxWinMS <= 0 && maxSegs > 0 {
-				demuxWinMS = int64(maxSegs) * gridMS
-				if useAudioSchedule {
-					endIdx := min(len(req.SegmentSchedule), startSeg+maxSegs+2)
-					if schedWinMS := req.SegmentSchedule[endIdx-1].EndMS - startMS; schedWinMS > demuxWinMS {
-						demuxWinMS = schedWinMS
+	execErr := exec.Execute(ctx, HelperExecRequest{
+		Payload:       basePayload,
+		EffectiveHW:   effectiveHW,
+		AssetID:       req.AssetID,
+		MediaRevision: req.MediaRevision,
+		ConsumeOpts: MediaFrameConsumeOptions{
+			Chunked:     chunked,
+			MaxSegments: maxSegs,
+		},
+		CanRetryInput: true,
+		HasFallback:   r.Fallback != nil,
+		NextJobID:     nextJobID,
+		OpenInput: func(openCtx context.Context, _ int, payload *helperwire.JobStartPayload) (io.Reader, func(), error) {
+			if req.DemuxWindowReader != nil {
+				demuxWinMS := durMS
+				if demuxWinMS <= 0 && maxSegs > 0 {
+					demuxWinMS = int64(maxSegs) * gridMS
+					if useAudioSchedule {
+						endIdx := min(len(req.SegmentSchedule), startSeg+maxSegs+2)
+						if schedWinMS := req.SegmentSchedule[endIdx-1].EndMS - startMS; schedWinMS > demuxWinMS {
+							demuxWinMS = schedWinMS
+						}
 					}
 				}
-			}
-			rc, preRollMS, derr := req.DemuxWindowReader(ctx, payload.StartMS, demuxWinMS)
-			if derr != nil {
-				return fmt.Errorf("compute: open demux window stream: %w", derr)
-			}
-			inputReader = rc
-			cleanupIn = func() { _ = rc.Close() }
-			payload.InputMode = InputModeDemuxStream
-			payload.InputURL = ""
-			payload.PreRollMS = max(int64(0), preRollMS)
-			if req.DemuxInputFormat != "" {
-				payload.InputFormat = req.DemuxInputFormat
-			}
-			if req.DemuxRemapped {
-				if payload.Mode == ModeWindowCMAF {
-					payload.VideoStreamIndex = 0
-					if payload.AudioStreamIndex >= 0 {
-						payload.AudioStreamIndex = 1
-					}
-				} else if payload.Mode == ModeAudioCMAF {
-					payload.AudioStreamIndex = 0
+				rc, preRollMS, derr := req.DemuxWindowReader(openCtx, payload.StartMS, demuxWinMS)
+				if derr != nil {
+					return nil, nil, fmt.Errorf("compute: open demux window stream: %w", derr)
 				}
+				payload.InputMode = InputModeDemuxStream
+				payload.InputURL = ""
+				payload.PreRollMS = max(int64(0), preRollMS)
+				if req.DemuxInputFormat != "" {
+					payload.InputFormat = req.DemuxInputFormat
+				}
+				if req.DemuxRemapped {
+					if payload.Mode == ModeWindowCMAF {
+						payload.VideoStreamIndex = 0
+						if payload.AudioStreamIndex >= 0 {
+							payload.AudioStreamIndex = 1
+						}
+					} else if payload.Mode == ModeAudioCMAF {
+						payload.AudioStreamIndex = 0
+					}
+				}
+				return rc, func() { _ = rc.Close() }, nil
 			}
-		} else if req.OpenLocalFile != nil {
-			f, ferr := req.OpenLocalFile(ctx)
-			if ferr != nil {
-				return fmt.Errorf("compute: open confined local file: %w", ferr)
+			if req.OpenLocalFile != nil {
+				f, ferr := req.OpenLocalFile(openCtx)
+				if ferr != nil {
+					return nil, nil, fmt.Errorf("compute: open confined local file: %w", ferr)
+				}
+				payload.InputMode = "fd"
+				payload.InputURL = ""
+				return f, func() { _ = f.Close() }, nil
 			}
-			inputReader = f
-			cleanupIn = func() { _ = f.Close() }
-			payload.InputMode = "fd"
-			payload.InputURL = ""
-		}
-
-		emittedAny := false
-		runErr := targetPool.RunJob(ctx, payload, inputReader, func(outR io.Reader) (bool, error) {
-			return ConsumeMediaFrameStreamParts(outR, MediaFrameConsumeOptions{
-				Chunked:     chunked,
-				MaxSegments: maxSegs,
-			}, func(segIndex int, hdr mediaframe.Header, data []byte, isFinal bool) error {
-				emittedAny = true
-				return emitPart(segIndex, hdr, data, isFinal)
-			})
-		})
-		if cleanupIn != nil {
-			cleanupIn()
-		}
-
-		if runErr == nil {
-			r.clearAssetStrikes(req.AssetID, req.MediaRevision)
-			return nil
-		}
-		if errors.Is(runErr, gpupool.ErrFallbackRequired) {
-			if r.Fallback == nil && strings.Contains(runErr.Error(), "no idle warm helper") {
-				return fmt.Errorf("%w: %v", ErrPoolBusy, runErr)
-			}
-			if r.Fallback != nil && !emittedAny {
-				return r.runFallbackFrames(ctx, rawReq, emitPart)
-			}
-			return runErr
-		}
-		if ctx.Err() == nil && isHelperCrashError(runErr) {
-			strikes := r.recordAssetCrash(req.AssetID, req.MediaRevision)
-			if !emittedAny && attempt == 0 && strikes < poisonAssetStrikeLimit {
-				continue
-			}
-		}
-		return runErr
+			return nil, nil, nil
+		},
+		Emit: emitPart,
+	})
+	if errors.Is(execErr, ErrHelperDeclined) {
+		return r.runFallbackFrames(ctx, rawReq, emitPart)
 	}
-	return errors.New("compute: helper retry loop exhausted")
-}
-
-func writeEphemeralBurnSubtitle(data []byte, ext string) (string, error) {
-	if len(data) == 0 {
-		return "", nil
-	}
-	if len(data) > ffmpeg.MaxInlineBurnSubtitleBytes {
-		return "", fmt.Errorf("subtitle data exceeds %d byte cap", ffmpeg.MaxInlineBurnSubtitleBytes)
-	}
-	cleanExt := ".srt"
-	switch strings.ToLower(strings.TrimPrefix(strings.TrimSpace(ext), ".")) {
-	case "ass":
-		cleanExt = ".ass"
-	case "ssa":
-		cleanExt = ".ssa"
-	case "vtt", "webvtt":
-		cleanExt = ".vtt"
-	case "srt", "subrip", "":
-		cleanExt = ".srt"
-	default:
-		return "", fmt.Errorf("unsupported inline burn subtitle extension %q", ext)
-	}
-	f, err := os.CreateTemp("", "goby-burn-sub-*"+cleanExt)
-	if err != nil {
-		return "", err
-	}
-	name := f.Name()
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		_ = os.Remove(name)
-		return "", err
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(name)
-		return "", err
-	}
-	return name, nil
+	return execErr
 }

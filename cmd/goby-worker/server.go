@@ -12,7 +12,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -70,10 +69,17 @@ type HealthResponse struct {
 	FreeSlots   int            `json:"free_slots"`
 	Draining    bool           `json:"draining"`
 	WarmPool    *WarmPoolStats `json:"warm_pool,omitempty"`
+	AudioPool   *WarmPoolStats `json:"audio_pool,omitempty"`
 }
 
 type warmPoolStatsProvider interface {
 	Stats() WarmPoolStats
+}
+
+type audioPoolProvider interface {
+	HasDedicatedAudioPool() bool
+	AudioPoolSize() int
+	AudioStats() *WarmPoolStats
 }
 
 // WorkerServer serves the stateless worker HTTP API using stdlib net/http.
@@ -85,11 +91,12 @@ type WorkerServer struct {
 	logger   *slog.Logger
 	nowFunc  func() time.Time
 
-	slots    chan struct{}
-	drainMu  sync.RWMutex
-	draining atomic.Bool
-	inflight atomic.Int64
-	wg       sync.WaitGroup
+	slots      chan struct{}
+	audioSlots chan struct{}
+	drainMu    sync.RWMutex
+	draining   atomic.Bool
+	inflight   atomic.Int64
+	wg         sync.WaitGroup
 
 	ewmaMu   sync.Mutex
 	ewmaLoad float64
@@ -99,7 +106,9 @@ type WorkerServer struct {
 	activeBySess map[string]map[uint64]activeWorkerJob
 }
 
-// NewWorkerServer constructs a WorkerServer with a bounded encode slot semaphore.
+// NewWorkerServer constructs a WorkerServer with a bounded encode slot semaphore
+// and an optional isolated CPU audio slot semaphore when executor runs a dedicated
+// CPU AudioPool.
 func NewWorkerServer(
 	cfg Config,
 	auth *workerwire.Authenticator,
@@ -113,6 +122,7 @@ func NewWorkerServer(
 	if executor == nil {
 		executor = NewWarmPoolExecutor(WarmPoolConfig{
 			HelperBin:        cfg.HelperBin,
+			CPUHelperBin:     cfg.CPUHelperBin,
 			PoolSize:         cfg.EncodeSlots,
 			MaxJobsPerHelper: cfg.MaxJobsPerHelper,
 			CacheDir:         cfg.GPUCacheDir,
@@ -124,6 +134,14 @@ func NewWorkerServer(
 	if slotCount <= 0 {
 		slotCount = defaultEncodeSlots
 	}
+	var audioSlots chan struct{}
+	if ap, ok := executor.(audioPoolProvider); ok && ap.HasDedicatedAudioPool() {
+		audioCap := ap.AudioPoolSize()
+		if audioCap <= 0 {
+			audioCap = defaultWorkerAudioPoolSize
+		}
+		audioSlots = make(chan struct{}, audioCap)
+	}
 	return &WorkerServer{
 		cfg:          cfg,
 		auth:         auth,
@@ -132,6 +150,7 @@ func NewWorkerServer(
 		logger:       logger,
 		nowFunc:      time.Now,
 		slots:        make(chan struct{}, slotCount),
+		audioSlots:   audioSlots,
 		activeBySess: make(map[string]map[uint64]activeWorkerJob),
 	}
 }
@@ -283,7 +302,29 @@ func (s *WorkerServer) registerActiveSessionJob(job workerwire.WindowJobHeader, 
 	}
 }
 
-func (s *WorkerServer) tryAcquireSlotWithGrace(ctx context.Context, grace time.Duration) (release func(), ok bool) {
+func (s *WorkerServer) tryAcquireSlotWithGrace(ctx context.Context, mode string, grace time.Duration) (release func(), ok bool) {
+	useAudioPool := mode == modeAudioCMAF && s.audioSlots != nil
+	targetSlots := s.slots
+	if useAudioPool {
+		targetSlots = s.audioSlots
+	}
+
+	makeRelease := func() func() {
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				if !useAudioPool {
+					s.inflight.Add(-1)
+				}
+				<-targetSlots
+				if !useAudioPool {
+					s.recordUtilizationSample()
+				}
+				s.wg.Done()
+			})
+		}
+	}
+
 	acquireOnce := func() (func(), bool) {
 		s.drainMu.RLock()
 		if s.draining.Load() {
@@ -291,20 +332,16 @@ func (s *WorkerServer) tryAcquireSlotWithGrace(ctx context.Context, grace time.D
 			return nil, false
 		}
 		select {
-		case s.slots <- struct{}{}:
+		case targetSlots <- struct{}{}:
 			s.wg.Add(1)
-			s.inflight.Add(1)
+			if !useAudioPool {
+				s.inflight.Add(1)
+			}
 			s.drainMu.RUnlock()
-			s.recordUtilizationSample()
-			var once sync.Once
-			return func() {
-				once.Do(func() {
-					s.inflight.Add(-1)
-					<-s.slots
-					s.recordUtilizationSample()
-					s.wg.Done()
-				})
-			}, true
+			if !useAudioPool {
+				s.recordUtilizationSample()
+			}
+			return makeRelease(), true
 		default:
 			s.drainMu.RUnlock()
 			return nil, false
@@ -321,26 +358,22 @@ func (s *WorkerServer) tryAcquireSlotWithGrace(ctx context.Context, grace time.D
 	timer := time.NewTimer(grace)
 	defer timer.Stop()
 	select {
-	case s.slots <- struct{}{}:
+	case targetSlots <- struct{}{}:
 		s.drainMu.RLock()
 		if s.draining.Load() {
-			<-s.slots
+			<-targetSlots
 			s.drainMu.RUnlock()
 			return nil, false
 		}
 		s.wg.Add(1)
-		s.inflight.Add(1)
+		if !useAudioPool {
+			s.inflight.Add(1)
+		}
 		s.drainMu.RUnlock()
-		s.recordUtilizationSample()
-		var once sync.Once
-		return func() {
-			once.Do(func() {
-				s.inflight.Add(-1)
-				<-s.slots
-				s.recordUtilizationSample()
-				s.wg.Done()
-			})
-		}, true
+		if !useAudioPool {
+			s.recordUtilizationSample()
+		}
+		return makeRelease(), true
 	case <-timer.C:
 		return nil, false
 	case <-ctx.Done():
@@ -364,6 +397,9 @@ func (s *WorkerServer) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	if provider, ok := s.executor.(warmPoolStatsProvider); ok {
 		st := provider.Stats()
 		resp.WarmPool = &st
+	}
+	if ap, ok := s.executor.(audioPoolProvider); ok {
+		resp.AudioPool = ap.AudioStats()
 	}
 	if draining {
 		status = http.StatusServiceUnavailable
@@ -409,7 +445,7 @@ func (s *WorkerServer) handleTranscodeWindow(w http.ResponseWriter, r *http.Requ
 	if hadSameSession {
 		slotGrace = sameSessionSlotGrace
 	}
-	release, acquired := s.tryAcquireSlotWithGrace(r.Context(), slotGrace)
+	release, acquired := s.tryAcquireSlotWithGrace(r.Context(), job.Mode, slotGrace)
 	if !acquired {
 		w.Header().Set("Retry-After", retryAfterSeconds)
 		w.Header().Set(workerwire.HeaderWorkerFreeSlots, "0")
@@ -504,6 +540,13 @@ func (s *WorkerServer) handleTranscodeWindow(w http.ResponseWriter, r *http.Requ
 				"duration_ms", time.Since(jobStart).Milliseconds(),
 				"err", execErr,
 			)
+			if errors.Is(execErr, compute.ErrPoolBusy) {
+				w.Header().Set("Retry-After", retryAfterSeconds)
+				w.Header().Set(workerwire.HeaderWorkerFreeSlots, strconv.Itoa(s.FreeSlots()))
+				w.Header().Set(workerwire.HeaderWorkerReason, workerwire.WorkerReasonSlotsBusy)
+				writeJSONError(w, http.StatusServiceUnavailable, execErr.Error())
+				return
+			}
 			writeJSONError(w, http.StatusBadGateway, execErr.Error())
 			return
 		}
@@ -642,31 +685,35 @@ func cmafConsumeOptions(job workerwire.WindowJobHeader) compute.MediaFrameConsum
 	return opts
 }
 
+func forwardMediaFramePart(segIndex int, hdr mediaframe.Header, data []byte, isFinal bool, emit MediaFrameEmitter) error {
+	if segIndex < 0 {
+		hdr.Type = mediaframe.TypeInit
+		hdr.SegIndex = mediaframe.NoSegment
+		hdr.PartIndex = mediaframe.NoPart
+		return emit(hdr, data)
+	}
+	if hdr.Type == mediaframe.TypeSegDone || (isFinal && len(data) == 0) {
+		hdr.Type = mediaframe.TypeSegDone
+		hdr.SegIndex = uint32(segIndex)
+		hdr.PartIndex = mediaframe.NoPart
+		return emit(hdr, nil)
+	}
+	if hdr.Type != mediaframe.TypePart {
+		hdr.Type = mediaframe.TypePart
+		hdr.SegIndex = uint32(segIndex)
+	}
+	if isFinal {
+		hdr.Flags |= mediaframe.FlagFinalPart
+	}
+	return emit(hdr, data)
+}
+
 // runCMAFPipelineMediaFrames consumes structured 32-byte mediaframe.v1 output
 // directly from goby-gpu-helper and forwards each verbatim frame to emit with
 // zero intermediate re-framing.
 func runCMAFPipelineMediaFrames(r io.Reader, job workerwire.WindowJobHeader, emit MediaFrameEmitter) (windowReached bool, streamErr error) {
 	return compute.ConsumeMediaFrameStreamParts(r, cmafConsumeOptions(job), func(segIndex int, hdr mediaframe.Header, data []byte, isFinal bool) error {
-		if segIndex < 0 {
-			hdr.Type = mediaframe.TypeInit
-			hdr.SegIndex = mediaframe.NoSegment
-			hdr.PartIndex = mediaframe.NoPart
-			return emit(hdr, data)
-		}
-		if hdr.Type == mediaframe.TypeSegDone || (isFinal && len(data) == 0) {
-			hdr.Type = mediaframe.TypeSegDone
-			hdr.SegIndex = uint32(segIndex)
-			hdr.PartIndex = mediaframe.NoPart
-			return emit(hdr, nil)
-		}
-		if hdr.Type != mediaframe.TypePart {
-			hdr.Type = mediaframe.TypePart
-			hdr.SegIndex = uint32(segIndex)
-		}
-		if isFinal {
-			hdr.Flags |= mediaframe.FlagFinalPart
-		}
-		return emit(hdr, data)
+		return forwardMediaFramePart(segIndex, hdr, data, isFinal, emit)
 	})
 }
 
@@ -861,41 +908,4 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 
 func writeJSONError(w http.ResponseWriter, status int, message string) {
 	writeJSON(w, status, map[string]string{"error": message})
-}
-
-func writeEphemeralBurnSubtitle(data []byte, ext string) (string, error) {
-	if len(data) == 0 {
-		return "", nil
-	}
-	if len(data) > ffmpeg.MaxInlineBurnSubtitleBytes {
-		return "", fmt.Errorf("subtitle data exceeds %d byte cap", ffmpeg.MaxInlineBurnSubtitleBytes)
-	}
-	cleanExt := ".srt"
-	switch strings.ToLower(strings.TrimPrefix(strings.TrimSpace(ext), ".")) {
-	case "ass":
-		cleanExt = ".ass"
-	case "ssa":
-		cleanExt = ".ssa"
-	case "vtt", "webvtt":
-		cleanExt = ".vtt"
-	case "srt", "subrip", "":
-		cleanExt = ".srt"
-	default:
-		return "", fmt.Errorf("unsupported inline burn subtitle extension %q", ext)
-	}
-	f, err := os.CreateTemp("", "goby-burn-sub-*"+cleanExt)
-	if err != nil {
-		return "", err
-	}
-	name := f.Name()
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		_ = os.Remove(name)
-		return "", err
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(name)
-		return "", err
-	}
-	return name, nil
 }
