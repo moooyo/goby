@@ -1,98 +1,43 @@
-import {
-  useCallback,
-  useMemo,
-  type Dispatch,
-  type MutableRefObject,
-  type SetStateAction,
-} from 'react';
+import { useCallback, useMemo, type Dispatch, type SetStateAction } from 'react';
 import type { IconName } from '../../components/Icons';
-import type {
-  ItemDetail,
-  PlaybackSessionResponse,
-  RenditionInfo,
-  SubtitleTrackDTO,
-} from '../../lib/api.ts';
+import type { SubtitleTrackDTO } from '../../lib/api.ts';
 import { formatSubtitleLabel } from '../../lib/format.ts';
-import type { NativeMediaFramePlayer } from '../../lib/mediaframe/msePlayer.ts';
 import { isWasmAudioActiveForSession } from '../../lib/playerStats.ts';
-import { saveLocalPlaybackPrefs } from '../../lib/preferences.ts';
-import {
-  buildQualityOptions,
-  extractSourceVideoMeta,
-  resolveSubtitleSwitchAction,
-  type HlsLevelSummary,
-  type QualityCap,
-} from '../../lib/quality.ts';
+import { buildQualityOptions, extractSourceVideoMeta } from '../../lib/quality.ts';
 import { listSecondarySubtitleCandidates } from '../../lib/subtitles/dualSubtitle.ts';
 import type { LocalSubtitleTrack } from '../../lib/subtitles/localSubtitle.ts';
-import { detectSubtitleCapabilities } from '../../lib/subtitles/subtitleCapabilities.ts';
-import { rememberTrackChoice } from '../../lib/trackMemory.ts';
+import type { PlayerController, PlayerState } from './playerStore.ts';
 
 export interface UsePlayerTracksAndQualityOptions {
-  itemId: number;
-  item: ItemDetail | null;
-  session: PlaybackSessionResponse | null;
-  renditionLadder: readonly RenditionInfo[];
-  hlsLevels: readonly HlsLevelSummary[];
-  activeHlsLevelIdx: number;
-  setActiveHlsLevelIdx: Dispatch<SetStateAction<number>>;
-  videoHeightPx: number;
-  qualityCap: QualityCap | null;
-  setQualityCap: Dispatch<SetStateAction<QualityCap | null>>;
-  selectedQualityId: string;
-  setSelectedQualityId: Dispatch<SetStateAction<string>>;
-  selectedAudioIdx: number | undefined;
-  setSelectedAudioIdx: Dispatch<SetStateAction<number | undefined>>;
-  setNegotiatedAudioIdx: Dispatch<SetStateAction<number | undefined>>;
-  selectedSubIdx: number;
-  setSelectedSubIdx: Dispatch<SetStateAction<number>>;
-  secondarySubIdx: number;
-  setSecondarySubIdx: Dispatch<SetStateAction<number>>;
-  setShowSubTune: Dispatch<SetStateAction<boolean>>;
+  controller: PlayerController;
+  state: PlayerState;
   setLocalSubtitle: Dispatch<SetStateAction<LocalSubtitleTrack | null>>;
-  setRenegotiateNonce: Dispatch<SetStateAction<number>>;
-  subPreferenceTouchedRef: MutableRefObject<boolean>;
-  userAudioTouchedRef: MutableRefObject<boolean>;
-  userSubTouchedRef: MutableRefObject<boolean>;
-  nativePlayerRef: MutableRefObject<NativeMediaFramePlayer | null>;
-  resumeTargetMsRef: MutableRefObject<number | undefined>;
-  latestPosMsRef: MutableRefObject<number>;
+  setShowSubTune: Dispatch<SetStateAction<boolean>>;
   flashHud: (label: string, icon?: IconName) => void;
   onNotify: (message: string) => void;
 }
 
 export function usePlayerTracksAndQuality({
-  itemId,
-  item,
-  session,
-  renditionLadder,
-  hlsLevels,
-  activeHlsLevelIdx,
-  setActiveHlsLevelIdx,
-  videoHeightPx,
-  qualityCap,
-  setQualityCap,
-  selectedQualityId,
-  setSelectedQualityId,
-  selectedAudioIdx,
-  setSelectedAudioIdx,
-  setNegotiatedAudioIdx,
-  selectedSubIdx,
-  setSelectedSubIdx,
-  secondarySubIdx,
-  setSecondarySubIdx,
-  setShowSubTune,
+  controller,
+  state,
   setLocalSubtitle,
-  setRenegotiateNonce,
-  subPreferenceTouchedRef,
-  userAudioTouchedRef,
-  userSubTouchedRef,
-  nativePlayerRef,
-  resumeTargetMsRef,
-  latestPosMsRef,
+  setShowSubTune,
   flashHud,
   onNotify,
 }: UsePlayerTracksAndQualityOptions) {
+  const {
+    item,
+    session,
+    renditionLadder,
+    hlsLevels,
+    activeHlsLevelIdx,
+    videoHeightPx,
+    qualityCap,
+    selectedQualityId,
+    selectedAudioIdx,
+    selectedSubIdx,
+  } = state;
+
   const sourceVideoMeta = useMemo(
     () => extractSourceVideoMeta(item, session?.asset_id),
     [item, session?.asset_id],
@@ -149,72 +94,20 @@ export function usePlayerTracksAndQuality({
 
   const handleSubtitleChange = useCallback(
     (nextIdx: number) => {
-      subPreferenceTouchedRef.current = true;
-      userSubTouchedRef.current = true;
       setLocalSubtitle(null);
-      setSelectedSubIdx(nextIdx);
-      if (nextIdx < 0) {
-        rememberTrackChoice({
-          itemId,
-          seriesId: item?.series_id,
-          subtitle: { off: true },
-        });
-      } else {
-        const chosen = session?.subtitle_tracks.find((t) => t.index === nextIdx);
-        if (chosen) {
-          rememberTrackChoice({
-            itemId,
-            seriesId: item?.series_id,
-            subtitle: {
-              off: false,
-              language: chosen.language,
-              title: chosen.title,
-              is_forced: chosen.is_forced,
-              codec: chosen.codec,
-            },
-          });
-        }
-      }
-      if (nextIdx >= 0 && nextIdx === secondarySubIdx) {
-        setSecondarySubIdx(-1);
-      }
       if (nextIdx < 0) {
         setShowSubTune(false);
       }
-      const subCaps = detectSubtitleCapabilities();
-      const decision = resolveSubtitleSwitchAction({
-        nextIdx,
-        session,
-        clientAssEnabled: subCaps.ass,
-        clientPgsEnabled: subCaps.pgs,
-        clientVobSubEnabled: subCaps.vobsub,
-      });
-      if (decision.mode === 'renegotiate') {
-        resumeTargetMsRef.current = latestPosMsRef.current;
-        setRenegotiateNonce((n) => n + 1);
-        if (decision.reason === 'server_burn_in' || decision.reason === 'missing_external_url') {
+      const result = controller.selectSubtitleTrack(nextIdx);
+      if (result.mode === 'renegotiate') {
+        if (result.reason === 'server_burn_in' || result.reason === 'missing_external_url') {
           onNotify('Enabling server-rendered subtitles…');
         } else {
           onNotify('Updating subtitle stream…');
         }
       }
     },
-    [
-      itemId,
-      item?.series_id,
-      secondarySubIdx,
-      session,
-      onNotify,
-      subPreferenceTouchedRef,
-      userSubTouchedRef,
-      setLocalSubtitle,
-      setSelectedSubIdx,
-      setSecondarySubIdx,
-      setShowSubTune,
-      setRenegotiateNonce,
-      resumeTargetMsRef,
-      latestPosMsRef,
-    ],
+    [controller, setLocalSubtitle, setShowSubTune, onNotify],
   );
 
   const cycleSubtitles = useCallback(() => {
@@ -239,41 +132,12 @@ export function usePlayerTracksAndQuality({
 
   const handleAudioChange = useCallback(
     (nextIdx: number) => {
-      userAudioTouchedRef.current = true;
-      setSelectedAudioIdx(nextIdx);
-      const track = session?.audio_tracks.find((t) => t.index === nextIdx);
-      if (track) {
-        rememberTrackChoice({
-          itemId,
-          seriesId: item?.series_id,
-          audio: {
-            language: track.language,
-            title: track.title,
-            codec: track.codec,
-            channels: track.channels,
-          },
-        });
+      const result = controller.selectAudioTrack(nextIdx);
+      if (result.mode === 'hot_switch') {
+        onNotify(`Audio: ${result.label}`);
       }
-      if (nativePlayerRef.current?.selectAudioTrack(nextIdx)) {
-        const label = track?.title || track?.language?.toUpperCase() || `Track ${nextIdx}`;
-        onNotify(`Audio: ${label}`);
-        return;
-      }
-      resumeTargetMsRef.current = latestPosMsRef.current;
-      setNegotiatedAudioIdx(nextIdx);
     },
-    [
-      itemId,
-      item?.series_id,
-      session,
-      userAudioTouchedRef,
-      setSelectedAudioIdx,
-      setNegotiatedAudioIdx,
-      nativePlayerRef,
-      resumeTargetMsRef,
-      latestPosMsRef,
-      onNotify,
-    ],
+    [controller, onNotify],
   );
 
   const handleQualityChange = useCallback(
@@ -281,56 +145,18 @@ export function usePlayerTracksAndQuality({
       const opt = qualityOptions.find((o) => o.id === nextId);
       if (!opt) return;
 
-      if (nextId === 'auto') {
-        setSelectedQualityId('auto');
-        saveLocalPlaybackPrefs({ qualityCap: 'auto' });
-        if (qualityCap !== null) {
-          resumeTargetMsRef.current = latestPosMsRef.current;
-          setQualityCap(null);
-          onNotify('Quality: Auto');
-          return;
-        }
-        if (nativePlayerRef.current) {
-          nativePlayerRef.current.selectVideoVariant('auto');
-        }
+      const result = controller.selectQualityOption(opt);
+      if (opt.id === 'auto') {
         onNotify('Quality: Auto');
         return;
       }
-
-      if (opt.id.startsWith('rung:')) {
-        saveLocalPlaybackPrefs({ qualityCap: opt.id });
+      if (result.mode === 'instant') {
+        onNotify(`Quality: ${result.label}`);
+        return;
       }
-
-      if (opt.hlsLevelIndex !== undefined && nativePlayerRef.current) {
-        if (nativePlayerRef.current.selectVideoVariant(opt.hlsLevelIndex)) {
-          setActiveHlsLevelIdx(opt.hlsLevelIndex);
-          setSelectedQualityId(opt.id);
-          onNotify(`Quality: ${opt.label}`);
-          return;
-        }
-      }
-
-      resumeTargetMsRef.current = latestPosMsRef.current;
-      setSelectedQualityId(opt.id);
-      setQualityCap({
-        id: opt.id,
-        width: opt.width ?? 0,
-        height: opt.height ?? 0,
-        bitrateBps: opt.bitrateBps ?? 0,
-      });
-      onNotify(`Switching quality to ${opt.label}…`);
+      onNotify(`Switching quality to ${result.label}…`);
     },
-    [
-      qualityOptions,
-      qualityCap,
-      onNotify,
-      nativePlayerRef,
-      setSelectedQualityId,
-      setQualityCap,
-      setActiveHlsLevelIdx,
-      resumeTargetMsRef,
-      latestPosMsRef,
-    ],
+    [controller, qualityOptions, onNotify],
   );
 
   return {

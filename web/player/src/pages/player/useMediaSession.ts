@@ -1,4 +1,4 @@
-import { useEffect, useRef, type MutableRefObject, type RefObject } from 'react';
+import { useEffect, useRef, type RefObject } from 'react';
 import type { ItemDetail, ItemSummary } from '../../lib/api.ts';
 import {
   buildMediaSessionMetadata,
@@ -11,7 +11,7 @@ export interface UseMediaSessionOptions {
   readonly item: ItemDetail | null;
   readonly artworkUrl: string;
   readonly videoRef: RefObject<HTMLVideoElement | null>;
-  readonly latestPosMsRef: MutableRefObject<number>;
+  readonly getLatestPositionMs: () => number;
   readonly paused: boolean;
   readonly durationMs: number;
   readonly playbackRate: number;
@@ -41,7 +41,7 @@ export function useMediaSession({
   item,
   artworkUrl,
   videoRef,
-  latestPosMsRef,
+  getLatestPositionMs,
   paused,
   durationMs,
   playbackRate,
@@ -98,8 +98,8 @@ export function useMediaSession({
     const ms = getNavigatorMediaSession();
     if (!ms) return;
     ms.playbackState = paused ? 'paused' : 'playing';
-    syncMediaSessionPosition(ms, durationMs, latestPosMsRef.current, playbackRate);
-  }, [itemId, paused, durationMs, playbackRate, latestPosMsRef]);
+    syncMediaSessionPosition(ms, durationMs, getLatestPositionMs(), playbackRate);
+  }, [itemId, paused, durationMs, playbackRate, getLatestPositionMs]);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -109,7 +109,7 @@ export function useMediaSession({
     const syncFromVideo = () => {
       const posMs = Number.isFinite(video.currentTime)
         ? Math.max(0, Math.round(video.currentTime * 1000))
-        : latestPosMsRef.current;
+        : getLatestPositionMs();
       const durMs =
         Number.isFinite(video.duration) && video.duration > 0
           ? Math.round(video.duration * 1000)
@@ -133,7 +133,7 @@ export function useMediaSession({
       video.removeEventListener('ratechange', syncFromVideo);
       video.removeEventListener('durationchange', syncFromVideo);
     };
-  }, [videoRef, latestPosMsRef, durationMs, playbackRate]);
+  }, [videoRef, getLatestPositionMs, durationMs, playbackRate]);
 
   // Register action handlers & clean up on unmount.
   const canPrev = Boolean(previousEpisode && hasOnPlayItem && onPreviousEpisode);

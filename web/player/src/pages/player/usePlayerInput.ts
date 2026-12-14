@@ -4,7 +4,6 @@ import {
   useRef,
   type Dispatch,
   type MouseEvent as ReactMouseEvent,
-  type MutableRefObject,
   type PointerEvent as ReactPointerEvent,
   type RefObject,
   type SetStateAction,
@@ -24,9 +23,11 @@ import {
   resolveLongPressBoostRate,
 } from '../../lib/videoFit.ts';
 import type { IconName } from '../../components/Icons';
+import type { PlayerController } from './playerStore.ts';
 import { DOUBLE_CLICK_DELAY_MS, DOUBLE_TAP_WINDOW_MS } from './types.ts';
 
 export interface UsePlayerInputOptions {
+  controller: PlayerController;
   subTuneAnchorRef: RefObject<HTMLDivElement | null>;
   showShortcuts: boolean;
   setShowShortcuts: Dispatch<SetStateAction<boolean>>;
@@ -39,12 +40,7 @@ export interface UsePlayerInputOptions {
   setShowSubTune: Dispatch<SetStateAction<boolean>>;
   showMobileSheet: boolean;
   setShowMobileSheet: Dispatch<SetStateAction<boolean>>;
-  subtitleOffsetMs: number;
-  setSubtitleOffsetMs: Dispatch<SetStateAction<number>>;
   effectiveDurationMs: number;
-  volumeRef: MutableRefObject<number>;
-  mutedRef: MutableRefObject<boolean>;
-  playbackRateRef: MutableRefObject<number>;
   pipSupported: boolean;
   activeMarker: MarkerDTO | undefined;
   upNextVisible?: boolean;
@@ -72,6 +68,7 @@ export interface UsePlayerInputOptions {
 }
 
 export function usePlayerInput({
+  controller,
   subTuneAnchorRef,
   showShortcuts,
   setShowShortcuts,
@@ -84,12 +81,7 @@ export function usePlayerInput({
   setShowSubTune,
   showMobileSheet,
   setShowMobileSheet,
-  subtitleOffsetMs,
-  setSubtitleOffsetMs,
   effectiveDurationMs,
-  volumeRef,
-  mutedRef,
-  playbackRateRef,
   pipSupported,
   activeMarker,
   upNextVisible = false,
@@ -123,8 +115,6 @@ export function usePlayerInput({
   const longPressOriginRef = useRef<{ x: number; y: number } | null>(null);
   const longPressActiveRef = useRef<boolean>(false);
   const suppressNextClickRef = useRef<boolean>(false);
-  const subtitleOffsetMsRef = useRef<number>(subtitleOffsetMs);
-  subtitleOffsetMsRef.current = subtitleOffsetMs;
 
   const endLongPressBoost = useCallback(() => {
     if (longPressTimerRef.current !== null) {
@@ -234,17 +224,13 @@ export function usePlayerInput({
           break;
         case '[': {
           event.preventDefault();
-          const next = Math.max(-30_000, subtitleOffsetMsRef.current - 100);
-          subtitleOffsetMsRef.current = next;
-          setSubtitleOffsetMs(next);
+          const next = controller.adjustSubtitleOffsetMs(-100);
           flashHud(`Subtitles ${formatSubtitleOffsetMs(next)}`, 'subtitles');
           break;
         }
         case ']': {
           event.preventDefault();
-          const next = Math.min(30_000, subtitleOffsetMsRef.current + 100);
-          subtitleOffsetMsRef.current = next;
-          setSubtitleOffsetMs(next);
+          const next = controller.adjustSubtitleOffsetMs(100);
           flashHud(`Subtitles ${formatSubtitleOffsetMs(next)}`, 'subtitles');
           break;
         }
@@ -260,21 +246,25 @@ export function usePlayerInput({
           event.preventDefault();
           seekByMs(10_000, true);
           break;
-        case 'ArrowUp':
+        case 'ArrowUp': {
           event.preventDefault();
-          updateVolume((mutedRef.current ? 0 : volumeRef.current) + 0.05, true);
+          const snap = controller.getSnapshot();
+          updateVolume((snap.muted ? 0 : snap.volume) + 0.05, true);
           break;
-        case 'ArrowDown':
+        }
+        case 'ArrowDown': {
           event.preventDefault();
-          updateVolume((mutedRef.current ? 0 : volumeRef.current) - 0.05, true);
+          const snap = controller.getSnapshot();
+          updateVolume((snap.muted ? 0 : snap.volume) - 0.05, true);
           break;
+        }
         case '<':
           event.preventDefault();
-          updatePlaybackRate(stepPlaybackSpeed(playbackRateRef.current, -1), true);
+          updatePlaybackRate(stepPlaybackSpeed(controller.getSnapshot().playbackRate, -1), true);
           break;
         case '>':
           event.preventDefault();
-          updatePlaybackRate(stepPlaybackSpeed(playbackRateRef.current, 1), true);
+          updatePlaybackRate(stepPlaybackSpeed(controller.getSnapshot().playbackRate, 1), true);
           break;
         case 'm':
         case 'M':
@@ -357,6 +347,7 @@ export function usePlayerInput({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    controller,
     showShortcuts,
     setShowShortcuts,
     showStats,
@@ -368,7 +359,6 @@ export function usePlayerInput({
     setShowSubTune,
     showMobileSheet,
     setShowMobileSheet,
-    setSubtitleOffsetMs,
     handleExit,
     wakeChrome,
     effectiveDurationMs,
@@ -377,10 +367,7 @@ export function usePlayerInput({
     togglePlayPause,
     seekByMs,
     updateVolume,
-    volumeRef,
-    mutedRef,
     updatePlaybackRate,
-    playbackRateRef,
     toggleMute,
     toggleNightAudio,
     cycleSubtitles,
@@ -426,10 +413,10 @@ export function usePlayerInput({
         if (isVideoPaused()) return;
         longPressActiveRef.current = true;
         suppressNextClickRef.current = true;
-        onTemporarySpeedChange(resolveLongPressBoostRate(playbackRateRef.current));
+        onTemporarySpeedChange(resolveLongPressBoostRate(controller.getSnapshot().playbackRate));
       }, LONG_PRESS_SPEED_DELAY_MS);
     },
-    [showShortcuts, showMobileSheet, isVideoPaused, endLongPressBoost, onTemporarySpeedChange, playbackRateRef],
+    [showShortcuts, showMobileSheet, isVideoPaused, endLongPressBoost, onTemporarySpeedChange, controller],
   );
 
   const handleVideoPointerMove = useCallback(

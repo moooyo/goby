@@ -1,21 +1,12 @@
-import {
-  useCallback,
-  useEffect,
-  useRef,
-  useState,
-  type Dispatch,
-  type MutableRefObject,
-  type RefObject,
-  type SetStateAction,
-} from 'react';
+import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
 import type { IconName } from '../../components/Icons';
 import { VideoAudioEnhancer, type AudioEnhanceMode } from '../../lib/audioEnhancer.ts';
 import { msToSeconds, secondsToMs } from '../../lib/format.ts';
 import { togglePlayerFullscreen, type FullscreenVideoLike } from '../../lib/fullscreen.ts';
-import { saveLocalPlaybackPrefs } from '../../lib/preferences.ts';
 import { formatPlaybackSpeedLabel } from '../../lib/upNext.ts';
 import { formatVideoFitLabel, nextVideoFitMode, type VideoFitMode } from '../../lib/videoFit.ts';
 import type { LocalSubtitleTrack } from '../../lib/subtitles/localSubtitle.ts';
+import type { PlayerController } from './playerStore.ts';
 
 interface DocumentPipApi {
   window?: Window | null;
@@ -29,18 +20,10 @@ type SafariPipVideo = HTMLVideoElement & {
 };
 
 export interface UsePlayerTransportOptions {
+  controller: PlayerController;
   stageRef: RefObject<HTMLDivElement | null>;
   viewportRef?: RefObject<HTMLDivElement | null>;
   videoRef: RefObject<HTMLVideoElement | null>;
-  latestPosMsRef: MutableRefObject<number>;
-  latestDurMsRef: MutableRefObject<number>;
-  mutedRef: MutableRefObject<boolean>;
-  playbackRateRef: MutableRefObject<number>;
-  onPositionMs: (ms: number) => void;
-  setVolume: Dispatch<SetStateAction<number>>;
-  setMuted: Dispatch<SetStateAction<boolean>>;
-  setPlaybackRate: Dispatch<SetStateAction<number>>;
-  setIsPip?: Dispatch<SetStateAction<boolean>>;
   hasCustomSubtitleOverlay?: boolean;
   vttBlobUrl: string;
   selectedSubIdx: number;
@@ -50,18 +33,10 @@ export interface UsePlayerTransportOptions {
 }
 
 export function usePlayerTransport({
+  controller,
   stageRef,
   viewportRef,
   videoRef,
-  latestPosMsRef,
-  latestDurMsRef,
-  mutedRef,
-  playbackRateRef,
-  onPositionMs,
-  setVolume,
-  setMuted,
-  setPlaybackRate,
-  setIsPip,
   hasCustomSubtitleOverlay = false,
   vttBlobUrl,
   selectedSubIdx,
@@ -97,8 +72,8 @@ export function usePlayerTransport({
       }
     }
     docPipWindowRef.current = null;
-    setIsPip?.(false);
-  }, [viewportRef, setIsPip]);
+    controller.setPip(false);
+  }, [viewportRef, controller]);
 
   useEffect(() => {
     return () => {
@@ -172,30 +147,24 @@ export function usePlayerTransport({
       const maxSec =
         Number.isFinite(video.duration) && video.duration > 0
           ? video.duration
-          : msToSeconds(latestDurMsRef.current);
+          : msToSeconds(controller.getLatestDurationMs());
       const nextSec = Math.max(
         0,
         Math.min(maxSec || Number.MAX_SAFE_INTEGER, video.currentTime + deltaMs / 1000),
       );
       video.currentTime = nextSec;
-      const nextMs = secondsToMs(nextSec);
-      onPositionMs(nextMs);
-      latestPosMsRef.current = nextMs;
+      controller.recordPositionMs(secondsToMs(nextSec));
       if (showHud) {
         const sec = Math.round(deltaMs / 1000);
         flashHud(sec > 0 ? `+${sec}s` : `${sec}s`, sec > 0 ? 'skipForward' : 'restart');
       }
     },
-    [videoRef, flashHud, latestDurMsRef, latestPosMsRef, onPositionMs],
+    [videoRef, controller, flashHud],
   );
 
   const updateVolume = useCallback(
     (nextVol: number, showHud = false) => {
-      const clamped = Math.round(Math.min(1, Math.max(0, nextVol)) * 100) / 100;
-      const nextMuted = clamped === 0;
-      setVolume(clamped);
-      setMuted(nextMuted);
-      saveLocalPlaybackPrefs({ volume: clamped, muted: nextMuted });
+      const { volume: clamped, muted: nextMuted } = controller.setVolume(nextVol);
       if (videoRef.current) {
         videoRef.current.volume = clamped;
         videoRef.current.muted = nextMuted;
@@ -207,37 +176,31 @@ export function usePlayerTransport({
         );
       }
     },
-    [videoRef, flashHud, setVolume, setMuted],
+    [videoRef, controller, flashHud],
   );
 
   const toggleMute = useCallback(
     (showHud = false) => {
       const video = videoRef.current;
-      const nextMuted = !(video ? video.muted : mutedRef.current);
+      const snap = controller.getSnapshot();
+      const { muted: nextMuted, volume: nextVolume } = controller.toggleMute(
+        video ? video.muted : snap.muted,
+        video ? video.volume : snap.volume,
+      );
       if (video) {
         video.muted = nextMuted;
-        if (!nextMuted && video.volume === 0) {
-          video.volume = 0.5;
-          setVolume(0.5);
-          saveLocalPlaybackPrefs({ volume: 0.5, muted: false });
-        } else {
-          saveLocalPlaybackPrefs({ muted: nextMuted });
-        }
-      } else {
-        saveLocalPlaybackPrefs({ muted: nextMuted });
+        video.volume = nextVolume;
       }
-      setMuted(nextMuted);
       if (showHud) {
         flashHud(nextMuted ? 'Muted' : 'Unmuted', nextMuted ? 'mute' : 'volume');
       }
     },
-    [videoRef, mutedRef, flashHud, setVolume, setMuted],
+    [videoRef, controller, flashHud],
   );
 
   const updatePlaybackRate = useCallback(
     (nextRate: number, showHud = false) => {
-      setPlaybackRate(nextRate);
-      saveLocalPlaybackPrefs({ playbackRate: nextRate });
+      controller.updatePlaybackRate(nextRate);
       if (videoRef.current) {
         videoRef.current.playbackRate = nextRate;
       }
@@ -245,7 +208,7 @@ export function usePlayerTransport({
         flashHud(`Speed ${formatPlaybackSpeedLabel(nextRate)}`);
       }
     },
-    [videoRef, flashHud, setPlaybackRate],
+    [videoRef, controller, flashHud],
   );
 
   const toggleFullscreen = useCallback(() => {
@@ -280,8 +243,14 @@ export function usePlayerTransport({
       void (async () => {
         try {
           const pipWin = await docPip.requestWindow({
-            width: Math.min(640, Math.max(360, video.videoWidth ? Math.round(video.videoWidth / 3) : 520)),
-            height: Math.min(360, Math.max(202, video.videoHeight ? Math.round(video.videoHeight / 3) : 292)),
+            width: Math.min(
+              640,
+              Math.max(360, video.videoWidth ? Math.round(video.videoWidth / 3) : 520),
+            ),
+            height: Math.min(
+              360,
+              Math.max(202, video.videoHeight ? Math.round(video.videoHeight / 3) : 292),
+            ),
           });
           // Copy stylesheets so subtitle canvas/overlay positioning remains intact in PiP.
           for (const sheet of Array.from(document.styleSheets)) {
@@ -312,7 +281,7 @@ export function usePlayerTransport({
           docPipPlaceholderRef.current = placeholder;
           docPipWindowRef.current = pipWin;
           pipWin.document.body.appendChild(viewport);
-          setIsPip?.(true);
+          controller.setPip(true);
 
           pipWin.addEventListener(
             'pagehide',
@@ -323,7 +292,10 @@ export function usePlayerTransport({
           );
         } catch {
           // Fallback to standard video PiP if Document PiP is blocked.
-          if (document.pictureInPictureEnabled && typeof video.requestPictureInPicture === 'function') {
+          if (
+            document.pictureInPictureEnabled &&
+            typeof video.requestPictureInPicture === 'function'
+          ) {
             void video.requestPictureInPicture().catch(() => undefined);
           }
         }
@@ -355,9 +327,9 @@ export function usePlayerTransport({
       const nextMode =
         video.webkitPresentationMode === 'picture-in-picture' ? 'inline' : 'picture-in-picture';
       video.webkitSetPresentationMode(nextMode);
-      setIsPip?.(nextMode === 'picture-in-picture');
+      controller.setPip(nextMode === 'picture-in-picture');
     }
-  }, [videoRef, viewportRef, hasCustomSubtitleOverlay, restoreDocPip, setIsPip, onNotify]);
+  }, [videoRef, viewportRef, hasCustomSubtitleOverlay, restoreDocPip, controller, onNotify]);
 
   const toggleNightAudio = useCallback(() => {
     const next: AudioEnhanceMode = nightAudioModeRef.current === 'night' ? 'off' : 'night';
@@ -388,9 +360,9 @@ export function usePlayerTransport({
       setLongPressBoostRate(boostRate);
       const v = videoRef.current;
       if (!v) return;
-      v.playbackRate = boostRate ?? playbackRateRef.current;
+      v.playbackRate = boostRate ?? controller.getSnapshot().playbackRate;
     },
-    [videoRef, playbackRateRef],
+    [videoRef, controller],
   );
 
   const isVideoPaused = useCallback(() => {
