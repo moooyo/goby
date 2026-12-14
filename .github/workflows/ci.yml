@@ -116,19 +116,24 @@ jobs:
             -f lavfi -i sine=frequency=440:sample_rate=48000:duration=5 -c:v mpeg4 -b:v 850k \
             -threads 2 -g 48 -c:a aac -movflags +faststart "$GOBY_DIRECT_MP4"
           go test -mod=readonly -v -count=1 -timeout 8m \
-            -run '^(TestRustHDR10SubtitleBurnIn_EndToEnd|TestPG17ReviewedEdition|TestPG17DeliveryPointAndBatchParity|TestPG17PlaybackInstanceReceipts|TestPG17PlaybackTransitions|TestPG17ConcurrentAdmissionBatch|TestPG17SearchProjectionPageBoundaries|TestPG17TwoNodeE2EAndRealFFmpeg|TestPG17GridCost|TestPG17MixedDelivery|TestPG17DirectScaling|TestPG17TantivySearchAndFacetParity|TestPG17SearchOutboxHardDeletesAndLibraryOps|TestPG17SearchOutboxOutOfOrderTxIDNoSkip|TestWave1RealFFmpegMKVIdxV2RawWindowAndSubtitles|TestRealRustHelperFontSubsetEndToEnd)$' \
+            -run '^(TestRustHDR10SubtitleBurnIn_EndToEnd|TestPG17ReviewedEdition|TestPG17DeliveryPointAndBatchParity|TestPG17PlaybackInstanceReceipts|TestPG17PlaybackTransitions|TestPG17ConcurrentAdmissionBatch|TestPG17SearchProjectionPageBoundaries|TestPG17TwoNodeE2EAndRealFFmpeg|TestPG17GridCost|TestPG17MixedDelivery|TestPG17DirectScaling|TestPG17CoreBoundaries|TestPG17ScopedHomeRefresh|TestPG17TantivySearchAndFacetParity|TestPG17SearchOutboxHardDeletesAndLibraryOps|TestPG17SearchOutboxOutOfOrderTxIDNoSkip|TestWave1RealFFmpegMKVIdxV2RawWindowAndSubtitles|TestRealRustHelperFontSubsetEndToEnd)$' \
             ./cmd/goby | tee /tmp/pg17-helper-e2e.log
           if grep -q -- '--- SKIP:' /tmp/pg17-helper-e2e.log; then
             echo "Required PG17/helper E2E test skipped unexpectedly." >&2
             exit 1
           fi
-          test "$(grep -c '^--- PASS:' /tmp/pg17-helper-e2e.log)" -eq 16
+          test "$(grep -c '^--- PASS:' /tmp/pg17-helper-e2e.log)" -eq 18
           grep -q 'Real FFmpeg Tier 2 Audio-Only CMAF verified:' /tmp/pg17-helper-e2e.log
           grep -q 'Real FFmpeg Tier 3 4s-Grid CMAF verified:' /tmp/pg17-helper-e2e.log
           go test -mod=readonly -p 1 -v -count=1 -timeout 5m \
             -run '^(TestPG17RestoreSchedulesDurableRebuildJobsAndIsolatesGenerations|TestPG17BackupRestoreRoundTrip|TestPG17BufferingPolicyDurableClusterSyncAndEpochReset)$' \
             ./internal/platform/backup ./internal/core/playstate | tee /tmp/pg17-recovery.log
           test "$(grep -c '^--- PASS:' /tmp/pg17-recovery.log)" -eq 3
+          GOBY_PG17_TEST_URL="${GOBY_PG17_TEST_URL}&default_query_exec_mode=simple_protocol" \
+            go test -mod=readonly -v -count=1 -timeout 5m \
+            -run '^(TestPG17Wave0Hardening|TestPG17CoreBoundaries|TestPG17ScopedHomeRefresh|TestPG17DeliveryPointAndBatchParity)$' \
+            ./cmd/goby | tee /tmp/pg17-simple.log
+          test "$(grep -c '^--- PASS:' /tmp/pg17-simple.log)" -eq 4
 
   web-frontends:
     runs-on: ubuntu-latest

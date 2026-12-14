@@ -57,6 +57,12 @@ type LongTailCapableRepository interface {
 	SupportsLongTail() bool
 }
 
+type detailLoadKey struct {
+	itemID int64
+	epoch  uint64
+	level  detailLevel
+}
+
 type detailLoadCall struct {
 	done   chan struct{}
 	detail *ItemDetail // immutable canonical detail (UserState cleared)
@@ -87,10 +93,11 @@ type Service struct {
 	libsMu           sync.RWMutex
 	cachedLibs       []LibraryView
 	cachedLibsLoaded bool
+	libsEpoch        uint64
 
 	deliveryFlight singleflight.Group[deliveryFlightKey, deliverySnapshot]
 	detailFlightMu sync.Mutex
-	detailInflight map[int64]*detailLoadCall
+	detailInflight map[detailLoadKey]*detailLoadCall
 }
 
 // SetEventBus attaches a cluster event bus so in-memory test deployments receive
@@ -115,7 +122,7 @@ func NewService(idx *Index, repo Repository) *Service {
 		homeFlight:     singleflight.New[homeFlightKey, HomeResult](singleflightLoadTimeout),
 		sectionFlight:  singleflight.New[homeFlightKey, []ItemSummary](singleflightLoadTimeout),
 		deliveryFlight: singleflight.Group[deliveryFlightKey, deliverySnapshot]{Timeout: singleflightLoadTimeout},
-		detailInflight: make(map[int64]*detailLoadCall),
+		detailInflight: make(map[detailLoadKey]*detailLoadCall),
 	}
 }
 
@@ -244,14 +251,19 @@ func (s *Service) refreshCachedLibraries(ctx context.Context) ([]LibraryView, er
 	if s.repo == nil {
 		return nil, nil
 	}
+	s.libsMu.RLock()
+	epoch := s.libsEpoch
+	s.libsMu.RUnlock()
 	libs, err := s.repo.ListLibraries(ctx)
 	if err != nil {
 		return nil, err
 	}
 	cp := slices.Clone(libs)
 	s.libsMu.Lock()
-	s.cachedLibs = cp
-	s.cachedLibsLoaded = true
+	if epoch == s.libsEpoch {
+		s.cachedLibs = cp
+		s.cachedLibsLoaded = true
+	}
 	s.libsMu.Unlock()
 	return slices.Clone(cp), nil
 }
@@ -292,35 +304,37 @@ func (s *Service) collectAllowedLibIDsPG(ctx context.Context, access UserAccess,
 	return dst, nil
 }
 
-// RefreshAll refreshes library navigation views and invalidates DetailCache.
+// Invalidate before I/O: a failed refresh or a late read from before a
+// restore must not keep serving the old dataset from local caches.
+func (s *Service) invalidateNavigation() {
+	s.libsMu.Lock()
+	s.libsEpoch++
+	s.cachedLibs = nil
+	s.cachedLibsLoaded = false
+	s.libsMu.Unlock()
+}
+
 func (s *Service) RefreshAll(ctx context.Context) error {
-	if s.repo == nil {
-		return nil
+	if repo, ok := s.repo.(interface{ resetHomeLatest() }); ok {
+		repo.resetHomeLatest()
 	}
-	if _, err := s.refreshCachedLibraries(ctx); err != nil {
-		return err
-	}
+	s.invalidateNavigation()
 	if s.detailCache != nil {
 		s.detailCache.InvalidateAll()
 	}
 	s.bumpGlobalCatalogGen()
-	return nil
+	_, err := s.refreshCachedLibraries(ctx)
+	return err
 }
 
-// RefreshLibrary refreshes library navigation metadata and invalidates
-// DetailCache entries belonging to libraryID.
 func (s *Service) RefreshLibrary(ctx context.Context, libraryID int64) error {
+	s.invalidateNavigation()
+	s.InvalidateLibraryDetails(libraryID)
 	if s.repo == nil {
 		return ErrNotFound
 	}
-	if _, err := s.refreshCachedLibraries(ctx); err != nil {
-		return err
-	}
-	if s.detailCache != nil {
-		s.detailCache.InvalidateLibrary(libraryID)
-	}
-	s.bumpLibraryCatalogGen(libraryID)
-	return nil
+	_, err := s.refreshCachedLibraries(ctx)
+	return err
 }
 
 // RemoveLibrary removes a deleted library from cached navigation views and
@@ -330,6 +344,7 @@ func (s *Service) RemoveLibrary(libraryID int64) {
 		return
 	}
 	s.libsMu.Lock()
+	s.libsEpoch++
 	if len(s.cachedLibs) > 0 {
 		filtered := s.cachedLibs[:0]
 		for _, lib := range s.cachedLibs {
@@ -348,12 +363,10 @@ func (s *Service) RemoveLibrary(libraryID int64) {
 
 // RefreshItems invalidates cached ItemDetails for itemIDs and advances the
 // library catalog generation so cached Home views refresh on the next read.
-func (s *Service) RefreshItems(_ context.Context, libraryID int64, itemIDs []int64) error {
+func (s *Service) RefreshItems(_ context.Context, libraryID int64, groups ...[]int64) error {
 	if s.detailCache != nil {
-		for _, id := range itemIDs {
-			if id > 0 {
-				s.detailCache.InvalidateItem(id)
-			}
+		for _, ids := range groups {
+			s.detailCache.invalidateItems(ids)
 		}
 	}
 	s.bumpLibraryCatalogGen(libraryID)

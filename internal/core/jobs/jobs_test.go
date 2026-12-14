@@ -260,6 +260,7 @@ func TestRunnerLeaseLossCancelsJobContext(t *testing.T) {
 
 	// Simulate lease loss: another node took ownership of the running job.
 	q.mu.Lock()
+	owner := q.jobs[id].LeaseOwner
 	q.jobs[id].LeaseOwner = "other-node-w0"
 	q.mu.Unlock()
 
@@ -271,13 +272,13 @@ func TestRunnerLeaseLossCancelsJobContext(t *testing.T) {
 	}
 
 	// Verify MemoryQueue returns ErrLeaseLost to the displaced worker and preserves new owner's state.
-	if err := q.ExtendLease(ctx, id, "node-lease-w0", time.Second); !errors.Is(err, ErrLeaseLost) {
+	if err := q.ExtendLease(ctx, id, owner, time.Second); !errors.Is(err, ErrLeaseLost) {
 		t.Fatalf("ExtendLease(displaced worker) = %v, want ErrLeaseLost", err)
 	}
-	if err := q.Complete(ctx, id, "node-lease-w0"); !errors.Is(err, ErrLeaseLost) {
+	if err := q.Complete(ctx, id, owner); !errors.Is(err, ErrLeaseLost) {
 		t.Fatalf("Complete(displaced worker) = %v, want ErrLeaseLost", err)
 	}
-	if err := q.Fail(ctx, id, "node-lease-w0", "err", time.Second); !errors.Is(err, ErrLeaseLost) {
+	if err := q.Fail(ctx, id, owner, "err", time.Second); !errors.Is(err, ErrLeaseLost) {
 		t.Fatalf("Fail(displaced worker) = %v, want ErrLeaseLost", err)
 	}
 

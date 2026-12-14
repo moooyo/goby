@@ -18,11 +18,9 @@ var (
 	_ BatchEnqueuer   = (*PGQueue)(nil)
 	_ TxBatchEnqueuer = (*PGQueue)(nil)
 	_ PrunableQueue   = (*PGQueue)(nil)
-	_ PayloadUpdater  = (*PGQueue)(nil)
 	_ Queue           = (*MemoryQueue)(nil)
 	_ BatchEnqueuer   = (*MemoryQueue)(nil)
 	_ PrunableQueue   = (*MemoryQueue)(nil)
-	_ PayloadUpdater  = (*MemoryQueue)(nil)
 )
 
 const (
@@ -73,12 +71,12 @@ const (
 		UPDATE jobs
 		SET lease_until = now() + ($3::double precision * interval '1 second'),
 		    updated_at = now()
-		WHERE id = $1 AND state = 'running' AND lease_owner = $2`
+		WHERE id = $1 AND state = 'running' AND lease_owner = $2 AND lease_until > now()`
 
 	pgCompleteSQL = `
 		UPDATE jobs
 		SET state = 'done', lease_owner = '', lease_until = NULL, updated_at = now()
-		WHERE id = $1 AND state = 'running' AND lease_owner = $2`
+		WHERE id = $1 AND state = 'running' AND lease_owner = $2 AND lease_until > now()`
 
 	pgReleaseSQL = `
 		UPDATE jobs j
@@ -105,12 +103,12 @@ const (
 		    lease_owner = '',
 		    lease_until = NULL,
 		    updated_at = now()
-		WHERE j.id = $1 AND j.state = 'running' AND j.lease_owner = $2`
+		WHERE j.id = $1 AND j.state = 'running' AND j.lease_owner = $2 AND j.lease_until > now()`
 
 	pgReleaseSupersededSQL = `
 		UPDATE jobs
 		SET state = 'done', lease_owner = '', lease_until = NULL, updated_at = now()
-		WHERE id = $1 AND state = 'running' AND lease_owner = $2`
+		WHERE id = $1 AND state = 'running' AND lease_owner = $2 AND lease_until > now()`
 
 	pgFailSQL = `
 		UPDATE jobs j
@@ -140,12 +138,12 @@ const (
 		    lease_until = NULL,
 		    last_error = $3,
 		    updated_at = now()
-		WHERE j.id = $1 AND j.state = 'running' AND j.lease_owner = $2`
+		WHERE j.id = $1 AND j.state = 'running' AND j.lease_owner = $2 AND j.lease_until > now()`
 
 	pgFailSupersededSQL = `
 		UPDATE jobs
 		SET state = 'failed', lease_owner = '', lease_until = NULL, last_error = $3, updated_at = now()
-		WHERE id = $1 AND state = 'running' AND lease_owner = $2`
+		WHERE id = $1 AND state = 'running' AND lease_owner = $2 AND lease_until > now()`
 
 	pgReclaimExpiredSQL = `
 		WITH locked AS (
@@ -567,21 +565,19 @@ func (q *PGQueue) ListRecent(ctx context.Context, limit int, state JobState, kin
 	return out, nil
 }
 
-// UpdatePayload updates the JSONB payload column for jobID using text-cast JSON
-// for pgx SimpleProtocol safety.
-func (q *PGQueue) UpdatePayload(ctx context.Context, jobID int64, payload any) error {
-	raw, err := json.Marshal(payload)
+// Publish the result and terminal state under the same lease check. A
+// delayed export cannot overwrite a replacement worker's input or output.
+func (q *PGQueue) CompleteWithResult(ctx context.Context, jobID int64, workerID string, result json.RawMessage) error {
+	tag, err := q.pool.Exec(ctx, `UPDATE jobs
+		SET payload=$3::jsonb, state='done', lease_owner='', lease_until=NULL, updated_at=now()
+		WHERE id=$1 AND state='running' AND lease_owner=$2 AND lease_until > now()`, jobID, workerID, string(result))
 	if err != nil {
 		return err
 	}
-	_, err = q.pool.Exec(ctx, `
-		UPDATE jobs
-		SET payload    = $2::jsonb,
-		    updated_at = now()
-		WHERE id = $1`,
-		jobID, string(raw),
-	)
-	return err
+	if tag.RowsAffected() == 0 {
+		return ErrLeaseLost
+	}
+	return nil
 }
 
 // CountByState returns the current counts of queued, running, and failed jobs.
@@ -721,6 +717,7 @@ func (m *MemoryQueue) ClaimNext(_ context.Context, workerID string, kinds []stri
 	picked.LeaseUntil = now.Add(lease)
 	picked.UpdatedAt = now
 	cp := *picked
+	cp.Payload = append(json.RawMessage(nil), picked.Payload...)
 	return &cp, nil
 }
 
@@ -742,10 +739,10 @@ func (m *MemoryQueue) ExtendLease(_ context.Context, jobID int64, workerID strin
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	j := m.jobs[jobID]
-	if j == nil || j.State != StateRunning || j.LeaseOwner != workerID {
+	now := time.Now().UTC()
+	if j == nil || j.State != StateRunning || j.LeaseOwner != workerID || !j.LeaseUntil.After(now) {
 		return ErrLeaseLost
 	}
-	now := time.Now().UTC()
 	j.LeaseUntil = now.Add(lease)
 	j.UpdatedAt = now
 	return nil
@@ -755,13 +752,14 @@ func (m *MemoryQueue) Complete(_ context.Context, jobID int64, workerID string) 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	j := m.jobs[jobID]
-	if j == nil || j.State != StateRunning || j.LeaseOwner != workerID {
+	now := time.Now().UTC()
+	if j == nil || j.State != StateRunning || j.LeaseOwner != workerID || !j.LeaseUntil.After(now) {
 		return ErrLeaseLost
 	}
 	j.State = StateDone
 	j.LeaseOwner = ""
 	j.LeaseUntil = time.Time{}
-	j.UpdatedAt = time.Now().UTC()
+	j.UpdatedAt = now
 	return nil
 }
 
@@ -779,7 +777,8 @@ func (m *MemoryQueue) Release(_ context.Context, jobID int64, workerID string) e
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	j := m.jobs[jobID]
-	if j == nil || j.State != StateRunning || j.LeaseOwner != workerID {
+	now := time.Now().UTC()
+	if j == nil || j.State != StateRunning || j.LeaseOwner != workerID || !j.LeaseUntil.After(now) {
 		return ErrLeaseLost
 	}
 	if m.hasQueuedDuplicateLocked(j.Kind, j.ResourceKey, j.ID) {
@@ -792,7 +791,7 @@ func (m *MemoryQueue) Release(_ context.Context, jobID int64, workerID string) e
 	}
 	j.LeaseOwner = ""
 	j.LeaseUntil = time.Time{}
-	j.UpdatedAt = time.Now().UTC()
+	j.UpdatedAt = now
 	return nil
 }
 
@@ -800,19 +799,20 @@ func (m *MemoryQueue) Fail(_ context.Context, jobID int64, workerID string, errM
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	j := m.jobs[jobID]
-	if j == nil || j.State != StateRunning || j.LeaseOwner != workerID {
+	now := time.Now().UTC()
+	if j == nil || j.State != StateRunning || j.LeaseOwner != workerID || !j.LeaseUntil.After(now) {
 		return ErrLeaseLost
 	}
 	if retryAfter < 0 || j.Attempts >= j.MaxAttempts || m.hasQueuedDuplicateLocked(j.Kind, j.ResourceKey, j.ID) {
 		j.State = StateFailed
 	} else {
 		j.State = StateQueued
-		j.RunAfter = time.Now().UTC().Add(retryAfter)
+		j.RunAfter = now.Add(retryAfter)
 	}
 	j.LeaseOwner = ""
 	j.LeaseUntil = time.Time{}
 	j.LastError = errMsg
-	j.UpdatedAt = time.Now().UTC()
+	j.UpdatedAt = now
 	return nil
 }
 
@@ -907,18 +907,19 @@ func (m *MemoryQueue) ListRecent(_ context.Context, limit int, state JobState, k
 	return out, nil
 }
 
-// UpdatePayload updates the persisted JSON payload on jobID in memory.
-func (m *MemoryQueue) UpdatePayload(_ context.Context, jobID int64, payload any) error {
-	raw, err := json.Marshal(payload)
-	if err != nil {
-		return err
-	}
+func (m *MemoryQueue) CompleteWithResult(_ context.Context, jobID int64, workerID string, result json.RawMessage) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if j, ok := m.jobs[jobID]; ok {
-		j.Payload = raw
-		j.UpdatedAt = time.Now().UTC()
+	j := m.jobs[jobID]
+	now := time.Now().UTC()
+	if j == nil || j.State != StateRunning || j.LeaseOwner != workerID || !j.LeaseUntil.After(now) {
+		return ErrLeaseLost
 	}
+	if !json.Valid(result) {
+		return errors.New("jobs: invalid result JSON")
+	}
+	j.Payload = append(json.RawMessage(nil), result...)
+	j.State, j.LeaseOwner, j.LeaseUntil, j.UpdatedAt = StateDone, "", time.Time{}, now
 	return nil
 }
 

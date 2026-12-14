@@ -428,10 +428,11 @@ func saveTx(
 		studios,
 		genres,
 		tags,
-		extJSON,
-		ratingsJSON,
-		artworkJSON,
-		extraJSON,
+		// Simple protocol encodes []byte as bytea, not JSON text.
+		string(extJSON),
+		string(ratingsJSON),
+		string(artworkJSON),
+		string(extraJSON),
 		locksArr,
 	).Scan(&metaUpdatedAt)
 	if err != nil {
@@ -442,7 +443,7 @@ func saveTx(
 		return StoredMetadata{}, err
 	}
 
-	renamedItemIDs, err := syncItemEntitiesTx(ctx, tx, itemID, prepared.Entities)
+	references, err := syncItemEntitiesTx(ctx, tx, itemID, prepared.Entities)
 	if err != nil {
 		return StoredMetadata{}, err
 	}
@@ -475,22 +476,22 @@ func saveTx(
 		}
 	}
 
-	if deletedAt == nil {
-		outboxItemIDs := make([]int64, 0, 1+len(renamedItemIDs))
-		outboxItemIDs = append(outboxItemIDs, itemID)
-		outboxItemIDs = append(outboxItemIDs, renamedItemIDs...)
-		if err := pg.RecordSearchOutboxTx(ctx, tx, pg.SearchOutboxUpsert, libraryID, outboxItemIDs); err != nil {
-			return StoredMetadata{}, fmt.Errorf("metadata: record search outbox %d: %w", itemID, err)
+	op := pg.SearchOutboxUpsert
+	if deletedAt != nil {
+		op = pg.SearchOutboxDelete
+	}
+	ids := []int64{itemID}
+	for _, refs := range references {
+		if refs.libraryID == libraryID && op == pg.SearchOutboxUpsert {
+			ids = append(ids, refs.itemIDs...)
+			continue
 		}
-	} else {
-		if err := pg.RecordSearchOutboxTx(ctx, tx, pg.SearchOutboxDelete, libraryID, []int64{itemID}); err != nil {
-			return StoredMetadata{}, fmt.Errorf("metadata: record search outbox delete %d: %w", itemID, err)
+		if err := pg.RecordSearchOutboxTx(ctx, tx, pg.SearchOutboxUpsert, refs.libraryID, refs.itemIDs); err != nil {
+			return StoredMetadata{}, fmt.Errorf("metadata: record renamed entities in library %d: %w", refs.libraryID, err)
 		}
-		if len(renamedItemIDs) > 0 {
-			if err := pg.RecordSearchOutboxTx(ctx, tx, pg.SearchOutboxUpsert, 0, renamedItemIDs); err != nil {
-				return StoredMetadata{}, fmt.Errorf("metadata: record search outbox renamed entities %d: %w", itemID, err)
-			}
-		}
+	}
+	if err := pg.RecordSearchOutboxTx(ctx, tx, op, libraryID, ids); err != nil {
+		return StoredMetadata{}, fmt.Errorf("metadata: record search outbox %d: %w", itemID, err)
 	}
 
 	updatedAt := metaUpdatedAt

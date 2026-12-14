@@ -46,20 +46,37 @@ func homeLatestCacheKey(sortedLibs []int64, limit int) string {
 	return b.String()
 }
 
-func (r *PGRepository) getHomeLatestCache(key string) *homeLatestCacheEntry {
+// Outbox cursors can repeat across restored datasets. Partition both cached
+// pages and in-flight reads by the local reset epoch, not just the cursor.
+func (r *PGRepository) resetHomeLatest() {
+	r.homeLatestMu.Lock()
+	r.homeLatestEpoch++
+	clear(r.homeLatestCache)
+	r.homeLatestMu.Unlock()
+}
+
+func (r *PGRepository) latestKey(libs []int64, limit int) latestFlightKey {
+	key := latestFlightKey{scope: homeLatestCacheKey(libs, limit)}
+	r.homeLatestMu.RLock()
+	key.epoch = r.homeLatestEpoch
+	r.homeLatestMu.RUnlock()
+	return key
+}
+
+func (r *PGRepository) getHomeLatestCache(key latestFlightKey) *homeLatestCacheEntry {
 	r.homeLatestMu.RLock()
 	defer r.homeLatestMu.RUnlock()
-	if r.homeLatestCache == nil {
+	if key.epoch != r.homeLatestEpoch {
 		return nil
 	}
-	entry := r.homeLatestCache[key]
+	entry := r.homeLatestCache[key.scope]
 	if entry == nil || time.Since(entry.cachedAt) >= homeLatestCacheTTL {
 		return nil
 	}
 	return entry
 }
 
-func (r *PGRepository) storeHomeLatestCache(key string, version SearchOutboxCursor, items []ItemSummary, hasSeries bool) {
+func (r *PGRepository) storeHomeLatestCache(key latestFlightKey, items []ItemSummary, hasSeries bool) {
 	staticItems := cloneItemSummaries(items)
 	ids := make([]int64, len(items))
 	hasContainers := false
@@ -71,7 +88,7 @@ func (r *PGRepository) storeHomeLatestCache(key string, version SearchOutboxCurs
 		}
 	}
 	entry := &homeLatestCacheEntry{
-		version:       version,
+		version:       key.version,
 		items:         staticItems,
 		itemIDs:       ids,
 		hasContainers: hasContainers,
@@ -80,15 +97,18 @@ func (r *PGRepository) storeHomeLatestCache(key string, version SearchOutboxCurs
 	}
 	r.homeLatestMu.Lock()
 	defer r.homeLatestMu.Unlock()
+	if key.epoch != r.homeLatestEpoch {
+		return
+	}
 	if r.homeLatestCache == nil {
 		r.homeLatestCache = make(map[string]*homeLatestCacheEntry)
 	}
 	if len(r.homeLatestCache) >= homeLatestCacheMaxKeys {
-		if _, exists := r.homeLatestCache[key]; !exists {
+		if _, exists := r.homeLatestCache[key.scope]; !exists {
 			clear(r.homeLatestCache)
 		}
 	}
-	r.homeLatestCache[key] = entry
+	r.homeLatestCache[key.scope] = entry
 }
 
 const latestVersionAndSeriesSQL = `
@@ -113,6 +133,7 @@ const latestVersionAndSeriesSQL = `
 			COALESCE((SELECT SUM(item_count) FROM library_item_counts WHERE library_id = ANY($1::bigint[]) AND kind = 'series'), 0)::int`
 
 type latestFlightKey struct {
+	epoch   uint64
 	scope   string
 	version SearchOutboxCursor
 }
@@ -120,10 +141,9 @@ type latestFlightKey struct {
 // Coalesce static top-N work only after each caller checks the exact access
 // scope and the settled outbox version. A concurrent uncommitted change must
 // not get cached. User state and container rollups never enter the flight.
-func (r *PGRepository) latestAtVersion(ctx context.Context, access UserAccess, libs []int64, limit int, version SearchOutboxCursor, hasSeries bool) ([]ItemSummary, error) {
-	key := latestFlightKey{scope: homeLatestCacheKey(libs, limit), version: version}
+func (r *PGRepository) latestAtVersion(ctx context.Context, access UserAccess, libs []int64, limit int, key latestFlightKey, hasSeries bool) ([]ItemSummary, error) {
 	items, err, shared := r.latestFlight.DoShared(ctx, key, func(work context.Context) ([]ItemSummary, error) {
-		if entry := r.getHomeLatestCache(key.scope); entry != nil && entry.version == version {
+		if entry := r.getHomeLatestCache(key); entry != nil && entry.version == key.version {
 			return cloneItemSummaries(entry.items), nil
 		}
 		staticAccess := access
@@ -132,7 +152,7 @@ func (r *PGRepository) latestAtVersion(ctx context.Context, access UserAccess, l
 		if err != nil {
 			return nil, err
 		}
-		r.storeHomeLatestCache(key.scope, version, page, hasSeries)
+		r.storeHomeLatestCache(key, page, hasSeries)
 		return page, nil
 	})
 	if err != nil {
@@ -175,11 +195,11 @@ func (r *PGRepository) QueryHomeFallback(
 
 	canCacheLatest := !access.HasItemFilters() && limit <= 100
 	var (
-		cacheKey     string
+		cacheKey     latestFlightKey
 		cachedLatest *homeLatestCacheEntry
 	)
 	if canCacheLatest {
-		cacheKey = homeLatestCacheKey(allowedLibs, limit)
+		cacheKey = r.latestKey(allowedLibs, limit)
 		if entry := r.getHomeLatestCache(cacheKey); entry != nil && !entry.hasContainers {
 			cachedLatest = entry
 		}
@@ -407,7 +427,8 @@ func (r *PGRepository) QueryHomeFallback(
 			if parseErr != nil {
 				return nil, nil, nil, parseErr
 			}
-			latest, err = r.latestAtVersion(ctx, access, allowedLibs, limit, version, seriesCount > 0)
+			cacheKey.version = version
+			latest, err = r.latestAtVersion(ctx, access, allowedLibs, limit, cacheKey, seriesCount > 0)
 		}
 		if err != nil {
 			return nil, nil, nil, err
@@ -477,6 +498,7 @@ func (r *PGRepository) QueryHomeLatest(ctx context.Context, access UserAccess, l
 	}
 	if !access.HasItemFilters() && limit <= 100 {
 		slices.Sort(allowedLibs)
+		key := r.latestKey(allowedLibs, limit)
 		var txid string
 		var seq int64
 		var unsettled bool
@@ -489,7 +511,8 @@ func (r *PGRepository) QueryHomeLatest(ctx context.Context, access UserAccess, l
 			if err != nil {
 				return nil, err
 			}
-			return r.latestAtVersion(ctx, access, allowedLibs, limit, version, seriesCount > 0)
+			key.version = version
+			return r.latestAtVersion(ctx, access, allowedLibs, limit, key, seriesCount > 0)
 		}
 	}
 	return r.queryHomeLatest(ctx, access, allowedLibs, limit)

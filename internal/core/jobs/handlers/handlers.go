@@ -653,30 +653,30 @@ func RegisterAll(deps Deps) {
 		return deps.Analyzer.RunMediaAnalysis(ctx, payload, deps.TargetResolver, deps.ExternalSubtitleStore)
 	})
 
-	deps.Runner.Register(jobs.KindMetadataExport, func(ctx context.Context, job jobs.Job) error {
+	deps.Runner.RegisterResult(jobs.KindMetadataExport, func(ctx context.Context, job jobs.Job) (json.RawMessage, error) {
 		var payload MetadataExportPayload
 		if len(job.Payload) > 0 {
 			if err := json.Unmarshal(job.Payload, &payload); err != nil {
-				return fmt.Errorf("jobs: decode metadata_export payload: %w", err)
+				return nil, fmt.Errorf("jobs: decode metadata_export payload: %w", err)
 			}
 		}
 		if payload.LibraryID <= 0 {
-			return errors.New("jobs: metadata_export requires positive library_id")
+			return nil, errors.New("jobs: metadata_export requires positive library_id")
 		}
 		if deps.Metadata == nil || deps.Blobs == nil {
-			return errors.New("jobs: metadata export dependencies unavailable")
+			return nil, errors.New("jobs: metadata export dependencies unavailable")
 		}
 		codec := strings.ToLower(strings.TrimSpace(payload.Codec))
 		if codec == "" {
 			codec = "goby"
 		}
 		if _, ok := deps.Metadata.Registry().Get(codec); !ok {
-			return fmt.Errorf("jobs: %w: %q", metacodec.ErrUnknownCodec, codec)
+			return nil, fmt.Errorf("jobs: %w: %q", metacodec.ErrUnknownCodec, codec)
 		}
 
 		tmpFile, err := os.CreateTemp("", "goby-meta-export-*.tar.gz")
 		if err != nil {
-			return fmt.Errorf("jobs: create metadata export temp file: %w", err)
+			return nil, fmt.Errorf("jobs: create metadata export temp file: %w", err)
 		}
 		tmpPath := tmpFile.Name()
 		defer func() {
@@ -686,15 +686,15 @@ func RegisterAll(deps Deps) {
 
 		bw := &BoundedFileWriter{W: tmpFile, Limit: MaxMetadataExportBytes}
 		if err := deps.Metadata.ExportLibraryArchive(ctx, payload.LibraryID, codec, bw); err != nil {
-			return fmt.Errorf("jobs: export metadata archive for library %d: %w", payload.LibraryID, err)
+			return nil, fmt.Errorf("jobs: export metadata archive for library %d: %w", payload.LibraryID, err)
 		}
 		if _, err := tmpFile.Seek(0, io.SeekStart); err != nil {
-			return fmt.Errorf("jobs: rewind metadata export temp file: %w", err)
+			return nil, fmt.Errorf("jobs: rewind metadata export temp file: %w", err)
 		}
 
 		blobKey, sizeBytes, err := deps.Blobs.Put(ctx, tmpFile)
 		if err != nil {
-			return fmt.Errorf("jobs: store metadata export blob for library %d: %w", payload.LibraryID, err)
+			return nil, fmt.Errorf("jobs: store metadata export blob for library %d: %w", payload.LibraryID, err)
 		}
 
 		resultPayload := MetadataExportPayload{
@@ -704,10 +704,7 @@ func RegisterAll(deps Deps) {
 			SizeBytes:  sizeBytes,
 			ExportedAt: nowFn().UTC().Format(time.RFC3339),
 		}
-		if err := deps.Runner.UpdatePayload(ctx, job.ID, resultPayload); err != nil {
-			return fmt.Errorf("jobs: persist metadata export result on job %d: %w", job.ID, err)
-		}
-		return nil
+		return json.Marshal(resultPayload)
 	})
 }
 

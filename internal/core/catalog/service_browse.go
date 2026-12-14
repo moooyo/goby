@@ -77,33 +77,26 @@ func (s *Service) SeriesDrillDown(ctx context.Context, access UserAccess, series
 	return nil, ErrNotFound
 }
 
-// GetItemStaticSummary returns the static ItemSummary (for RBAC and DurationMS
-// checks on high-frequency playback heartbeats/stops) directly from detailCache
-// with zero PostgreSQL round trips on warm items, without loading UserState.
+// GetItemStaticSummary includes logical duration but never a viewer overlay.
 func (s *Service) GetItemStaticSummary(ctx context.Context, access UserAccess, itemID int64) (ItemSummary, error) {
 	if itemID <= 0 {
 		return ItemSummary{}, ErrNotFound
 	}
-	if s.detailCache != nil {
-		if cached, ok := s.detailCache.GetSummary(itemID); ok {
-			if !access.AllowsItem(&cached) || !access.AllowsTags(cached.Tags) {
-				return ItemSummary{}, ErrForbidden
-			}
-			return cached, nil
-		}
-		if s.repo != nil {
-			loaded, err := s.loadDetailSingleflight(ctx, itemID)
-			if err != nil {
-				return ItemSummary{}, err
-			}
-			it := loaded.ItemSummary
-			if !access.AllowsItem(&it) || !access.AllowsTags(it.Tags) {
-				return ItemSummary{}, ErrForbidden
-			}
-			return it, nil
+	if s.detailCache == nil || s.repo == nil {
+		return s.GetItemSummary(ctx, access, itemID)
+	}
+	detail, _, _ := s.detailCache.lookupLevel(itemID, sourceDetail)
+	if detail == nil {
+		var err error
+		detail, err = s.loadSnapshot(ctx, itemID, sourceDetail)
+		if err != nil {
+			return ItemSummary{}, err
 		}
 	}
-	return s.GetItemSummary(ctx, access, itemID)
+	if !access.AllowsItem(&detail.ItemSummary) || !access.AllowsTags(detail.Tags) {
+		return ItemSummary{}, ErrForbidden
+	}
+	return copyStaticSummary(detail), nil
 }
 
 // GetItemSummary returns a single item's compact summary with live UserState.
@@ -171,28 +164,42 @@ func (s *Service) Search(ctx context.Context, access UserAccess, query string, k
 
 // GetDetailStatic returns the cached, RBAC-checked static ItemDetail (metadata,
 // versions, assets, streams, subtitles, chapters) WITHOUT loading per-user
-// playstate from PostgreSQL. Hot playback/delivery paths (PlaybackInfo, direct
-// stream, remux/subtitle delivery) use this to stay strictly zero-DB-RTT on
-// DetailCache hits.
+// playstate. Playback and delivery request narrower projections instead.
 func (s *Service) GetDetailStatic(ctx context.Context, access UserAccess, itemID int64) (*ItemDetail, error) {
-	if s.repo == nil {
+	return s.authorizedSnapshot(ctx, access, itemID, fullDetail)
+}
+
+// PlaybackSources returns only the information needed to evaluate sources.
+func (s *Service) PlaybackSources(ctx context.Context, access UserAccess, itemID int64) (*ItemDetail, error) {
+	return s.authorizedSnapshot(ctx, access, itemID, sourceDetail)
+}
+
+// Presentation returns technical sources, attachments and timeline markers.
+// Resume state is always joined outside the shared snapshot.
+func (s *Service) Presentation(ctx context.Context, access UserAccess, itemID int64, resume bool) (*ItemDetail, error) {
+	detail, err := s.authorizedSnapshot(ctx, access, itemID, presentationDetail)
+	if err != nil || !resume {
+		return detail, err
+	}
+	return s.withViewerState(ctx, access, detail)
+}
+
+func (s *Service) authorizedSnapshot(ctx context.Context, access UserAccess, itemID int64, level detailLevel) (*ItemDetail, error) {
+	if s.repo == nil || itemID <= 0 {
 		return nil, ErrNotFound
 	}
-	detail, hit := s.detailCache.snapshot(itemID)
-	var err error
-	if !hit {
-		detail, err = s.loadDetailSingleflight(ctx, itemID)
-	}
-	if err != nil {
-		return nil, err
+	detail, _, _ := s.detailCache.lookupLevel(itemID, level)
+	if detail == nil {
+		var err error
+		detail, err = s.loadSnapshot(ctx, itemID, level)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if !access.AllowsItem(&detail.ItemSummary) || !access.AllowsTags(detail.Tags) {
 		return nil, ErrForbidden
 	}
-	if hit {
-		return cloneItemDetail(detail), nil
-	}
-	return detail, nil
+	return cloneDetailLevel(detail, level), nil
 }
 
 // DeliveryAsset is an immutable projection without streams, attachments or user state.
@@ -202,20 +209,38 @@ type DeliveryAsset struct {
 	IsDefault          bool
 }
 
+// CheckItemAccess never promotes a route hit to a track or display lookup.
+func (s *Service) CheckItemAccess(ctx context.Context, access UserAccess, itemID int64) error {
+	_, err := s.authorizedDelivery(ctx, access, itemID)
+	return err
+}
+
+func (s *Service) authorizedDelivery(ctx context.Context, access UserAccess, itemID int64) (deliverySnapshot, error) {
+	if s.repo == nil || itemID <= 0 {
+		return deliverySnapshot{}, ErrNotFound
+	}
+	snapshot, err := s.deliveryFor(ctx, itemID)
+	if err != nil {
+		return deliverySnapshot{}, err
+	}
+	if route := snapshot.route; route != nil {
+		if !access.AllowsItem(&route.policy) {
+			return deliverySnapshot{}, ErrForbidden
+		}
+	} else if d := snapshot.detail; !access.AllowsItem(&d.ItemSummary) || !access.AllowsTags(d.Tags) {
+		return deliverySnapshot{}, ErrForbidden
+	}
+	return snapshot, nil
+}
+
 // VisitDeliveryAssets checks the same policy as GetDetailStatic but exposes
 // only scalar values. A repeated Range needs no copy of the media tree.
 func (s *Service) VisitDeliveryAssets(ctx context.Context, access UserAccess, itemID int64, visit func(DeliveryAsset) bool) error {
-	if s.repo == nil || itemID <= 0 {
-		return ErrNotFound
-	}
-	snapshot, err := s.deliveryFor(ctx, itemID)
+	snapshot, err := s.authorizedDelivery(ctx, access, itemID)
 	if err != nil {
 		return err
 	}
 	if route := snapshot.route; route != nil {
-		if !access.AllowsItem(&route.policy) {
-			return ErrForbidden
-		}
 		for _, asset := range route.assets {
 			if !visit(asset) {
 				break
@@ -224,9 +249,6 @@ func (s *Service) VisitDeliveryAssets(ctx context.Context, access UserAccess, it
 		return nil
 	}
 	detail := snapshot.detail
-	if !access.AllowsItem(&detail.ItemSummary) || !access.AllowsTags(detail.Tags) {
-		return ErrForbidden
-	}
 	for i := range detail.Versions {
 		version := &detail.Versions[i]
 		for j := range version.Assets {
@@ -249,6 +271,12 @@ func (s *Service) GetDetail(ctx context.Context, access UserAccess, itemID int64
 		return nil, err
 	}
 
+	return s.withViewerState(ctx, access, detail)
+}
+
+func (s *Service) withViewerState(ctx context.Context, access UserAccess, detail *ItemDetail) (*ItemDetail, error) {
+	itemID := detail.ID
+	var err error
 	if access.UserID != 0 {
 		if leaf, ok := s.repo.(interface {
 			loadPlayableState(context.Context, int64, int64) (UserItemSummary, error)
@@ -272,25 +300,37 @@ func (s *Service) GetDetail(ctx context.Context, access UserAccess, itemID int64
 }
 
 func (s *Service) loadDetailSingleflight(ctx context.Context, itemID int64) (*ItemDetail, error) {
-	s.detailFlightMu.Lock()
-	if s.detailCache != nil {
-		if cached, ok := s.detailCache.Get(itemID); ok {
-			s.detailFlightMu.Unlock()
-			return cached, nil
-		}
+	detail, err := s.loadSnapshot(ctx, itemID, fullDetail)
+	if err != nil {
+		return nil, err
 	}
-	call, joining := s.detailInflight[itemID]
+	return cloneItemDetail(detail), nil
+}
+
+// loadSnapshot returns immutable data. A new generation must not join a load
+// that started before the item, library or dataset was invalidated.
+func (s *Service) loadSnapshot(ctx context.Context, itemID int64, level detailLevel) (*ItemDetail, error) {
+	repo, projected := s.repo.(interface {
+		loadDetail(context.Context, int64, detailLevel) (*ItemDetail, error)
+	})
+	if !projected {
+		level = fullDetail
+	}
+	s.detailFlightMu.Lock()
+	cached, _, epoch := s.detailCache.lookupLevel(itemID, level)
+	if cached != nil {
+		s.detailFlightMu.Unlock()
+		return cached, nil
+	}
+	key := detailLoadKey{itemID, epoch, level}
+	call, joining := s.detailInflight[key]
 	if !joining {
 		if err := ctx.Err(); err != nil {
 			s.detailFlightMu.Unlock()
 			return nil, err
 		}
-		var shardEpoch uint64
-		if s.detailCache != nil {
-			shardEpoch = s.detailCache.ShardEpoch(itemID)
-		}
 		call = &detailLoadCall{done: make(chan struct{})}
-		s.detailInflight[itemID] = call
+		s.detailInflight[key] = call
 		s.detailFlightMu.Unlock()
 
 		loadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), singleflightLoadTimeout)
@@ -300,8 +340,8 @@ func (s *Service) loadDetailSingleflight(ctx context.Context, itemID int64) (*It
 			var loadErr error
 			defer func() {
 				s.detailFlightMu.Lock()
-				if s.detailInflight[itemID] == c {
-					delete(s.detailInflight, itemID)
+				if s.detailInflight[key] == c {
+					delete(s.detailInflight, key)
 				}
 				c.detail = canonical
 				c.err = loadErr
@@ -309,17 +349,26 @@ func (s *Service) loadDetailSingleflight(ctx context.Context, itemID int64) (*It
 				s.detailFlightMu.Unlock()
 			}()
 
-			loaded, err := s.repo.GetItemDetail(loadCtx, itemID)
+			var loaded *ItemDetail
+			var err error
+			if projected {
+				loaded, err = repo.loadDetail(loadCtx, itemID, level)
+			} else {
+				loaded, err = s.repo.GetItemDetail(loadCtx, itemID)
+			}
 			if err == nil && loaded == nil {
 				err = ErrNotFound
 			}
 			loadErr = err
 			if err == nil {
 				normalizeDetailTags(loaded)
-				canonical = cloneItemDetail(loaded)
+				canonical = loaded
+				if !projected {
+					canonical = cloneItemDetail(loaded)
+				}
 				canonical.UserState = UserItemSummary{}
 				if s.detailCache != nil {
-					s.detailCache.SetImmutableIfEpoch(canonical, shardEpoch)
+					s.detailCache.publishDetail(canonical, level, epoch, true)
 				}
 			}
 		}(call)
@@ -335,7 +384,7 @@ func (s *Service) loadDetailSingleflight(ctx context.Context, itemID int64) (*It
 		if call.detail == nil {
 			return nil, ErrNotFound
 		}
-		return cloneItemDetail(call.detail), nil
+		return call.detail, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
@@ -352,7 +401,6 @@ func normalizeDetailTags(det *ItemDetail) {
 func (s *Service) fetchBatchDetailsToCache(
 	ctx context.Context,
 	misses []int64,
-	_ map[int64]uint64,
 ) (map[int64]*ItemDetail, error) {
 	batchRepo, ok := s.repo.(BatchDetailRepository)
 	if !ok || len(misses) == 0 {
@@ -383,22 +431,18 @@ func (s *Service) fetchBatchDetailsToCache(
 		return nil, err
 	}
 	for _, id := range misses {
-		if s.detailCache != nil {
-			if cached, hit := s.detailCache.Get(id); hit {
-				out[id] = cached
-				continue
-			}
+		cached, _, shardEpoch := s.detailCache.lookupLevel(id, fullDetail)
+		if cached != nil {
+			out[id] = cloneItemDetail(cached)
+			continue
 		}
-		if existing, joining := s.detailInflight[id]; joining {
+		key := detailLoadKey{id, shardEpoch, fullDetail}
+		if existing, joining := s.detailInflight[key]; joining {
 			waitCalls = append(waitCalls, waitDetailCall{id: id, call: existing})
 			continue
 		}
-		var shardEpoch uint64
-		if s.detailCache != nil {
-			shardEpoch = s.detailCache.ShardEpoch(id)
-		}
 		call := &detailLoadCall{done: make(chan struct{})}
-		s.detailInflight[id] = call
+		s.detailInflight[key] = call
 		owned = append(owned, ownedDetailCall{id: id, call: call, epoch: shardEpoch})
 		ownedIDs = append(ownedIDs, id)
 	}
@@ -418,8 +462,9 @@ func (s *Service) fetchBatchDetailsToCache(
 				}
 				s.detailFlightMu.Lock()
 				for _, item := range owned {
-					if s.detailInflight[item.id] == item.call {
-						delete(s.detailInflight, item.id)
+					key := detailLoadKey{item.id, item.epoch, fullDetail}
+					if s.detailInflight[key] == item.call {
+						delete(s.detailInflight, key)
 					}
 					if batchErr != nil {
 						item.call.err = batchErr
@@ -439,18 +484,16 @@ func (s *Service) fetchBatchDetailsToCache(
 				return
 			}
 			canonicals = make(map[int64]*ItemDetail, len(fetched))
-			epochByID := make(map[int64]uint64, len(owned))
 			for _, item := range owned {
-				epochByID[item.id] = item.epoch
-			}
-			for id, det := range fetched {
+				det, ok := fetched[item.id]
+				if !ok {
+					continue
+				}
 				normalizeDetailTags(&det)
 				canonical := cloneItemDetail(&det)
 				canonical.UserState = UserItemSummary{}
-				if s.detailCache != nil {
-					s.detailCache.SetImmutableIfEpoch(canonical, epochByID[id])
-				}
-				canonicals[id] = canonical
+				s.detailCache.SetImmutableIfEpoch(canonical, item.epoch)
+				canonicals[item.id] = canonical
 			}
 		}()
 	}
@@ -513,17 +556,12 @@ func (s *Service) GetDetails(ctx context.Context, access UserAccess, itemIDs []i
 
 	raw := make(map[int64]*ItemDetail, len(uniqueIDs))
 	var misses []int64
-	var missEpochs map[int64]uint64
 	for _, id := range uniqueIDs {
 		if s.detailCache != nil {
 			if cached, ok := s.detailCache.Get(id); ok {
 				raw[id] = cached
 				continue
 			}
-			if missEpochs == nil {
-				missEpochs = make(map[int64]uint64, len(uniqueIDs))
-			}
-			missEpochs[id] = s.detailCache.ShardEpoch(id)
 		}
 		misses = append(misses, id)
 	}
@@ -539,7 +577,7 @@ func (s *Service) GetDetails(ctx context.Context, access UserAccess, itemIDs []i
 		}
 	} else if len(misses) > 1 {
 		if _, ok := s.repo.(BatchDetailRepository); ok {
-			fetched, err := s.fetchBatchDetailsToCache(ctx, misses, missEpochs)
+			fetched, err := s.fetchBatchDetailsToCache(ctx, misses)
 			if err != nil {
 				return nil, err
 			}

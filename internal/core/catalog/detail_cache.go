@@ -3,6 +3,7 @@ package catalog
 import (
 	"container/list"
 	"maps"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -15,7 +16,19 @@ const (
 	defaultDetailCacheTTL = 10 * time.Minute
 )
 
+// Every level contains all fields required by lower levels. Only fullDetail
+// is eligible for generic item detail APIs. All levels share one cache budget.
+type detailLevel uint8
+
+const (
+	routeDetail        detailLevel = iota
+	sourceDetail                   // summary, versions, parts, assets and streams
+	presentationDetail             // also chapters and attachments
+	fullDetail                     // also display metadata and entity credits
+)
+
 type detailCacheEntry struct {
+	level     detailLevel
 	itemID    int64
 	libraryID int64
 	detail    *ItemDetail         // immutable once stored
@@ -75,11 +88,15 @@ func newDetailCacheWithOptions(totalCap int, ttl time.Duration, now func() time.
 }
 
 func (c *detailCache) shard(itemID int64) *detailCacheShard {
+	return &c.shards[detailShardIndex(itemID)]
+}
+
+func detailShardIndex(itemID int64) uint64 {
 	h := uint64(itemID)
 	h ^= h >> 33
 	h *= 0xff51afd7ed558ccd
 	h ^= h >> 33
-	return &c.shards[h&(detailCacheShards-1)]
+	return h & (detailCacheShards - 1)
 }
 
 func (c *detailCache) EstimatedBytes() int64 {
@@ -126,13 +143,17 @@ func (c *detailCache) Get(itemID int64) (*ItemDetail, bool) {
 // snapshot never exposes the cached tree outside catalog. The tree stays
 // immutable even after eviction; callers may read it after dropping sh.mu.
 func (c *detailCache) snapshot(itemID int64) (*ItemDetail, bool) {
-	detail, _, _ := c.lookup(itemID)
+	detail, _, _ := c.lookupLevel(itemID, fullDetail)
 	return detail, detail != nil
 }
 
-// Both projections share one LRU entry, TTL and invalidation epoch. A narrow
+// All projections share one LRU entry, TTL and invalidation epoch. A narrow
 // hit is never a hit for a caller that needs the complete media tree.
 func (c *detailCache) lookup(itemID int64) (*ItemDetail, *deliveryProjection, uint64) {
+	return c.lookupLevel(itemID, routeDetail)
+}
+
+func (c *detailCache) lookupLevel(itemID int64, level detailLevel) (*ItemDetail, *deliveryProjection, uint64) {
 	if c == nil || itemID <= 0 {
 		return nil, nil, 0
 	}
@@ -150,19 +171,27 @@ func (c *detailCache) lookup(itemID int64) (*ItemDetail, *deliveryProjection, ui
 		c.estBytes.Add(-ent.estBytes)
 		return nil, nil, sh.epoch
 	}
+	if ent.level < level {
+		return nil, nil, sh.epoch
+	}
 	sh.lru.MoveToFront(ent.elem)
 	return ent.detail, ent.delivery, sh.epoch
 }
 
 // GetSummary returns a lightweight copy of the cached ItemSummary without
-// deep-cloning versions, assets, streams, entities, or markers. Used by hot
-// playback progress/heartbeat RBAC checks to avoid PostgreSQL round trips.
+// deep-cloning versions, assets, streams, entities, or markers.
 func (c *detailCache) GetSummary(itemID int64) (ItemSummary, bool) {
-	detail, ok := c.snapshot(itemID)
-	if !ok {
+	detail, _, _ := c.lookupLevel(itemID, sourceDetail)
+	if detail == nil {
 		return ItemSummary{}, false
 	}
-	return detail.ItemSummary, true
+	return copyStaticSummary(detail), true
+}
+
+func copyStaticSummary(detail *ItemDetail) ItemSummary {
+	it := detail.ItemSummary
+	it.Tags = slices.Clone(it.Tags)
+	return it
 }
 
 func (c *detailCache) Set(detail *ItemDetail) {
@@ -186,7 +215,11 @@ func (c *detailCache) setInternal(detail *ItemDetail, expectedEpoch uint64, chec
 		stored = cloneItemDetail(detail)
 		stored.UserState = UserItemSummary{} // UserState is always overlaid per-user on read.
 	}
-	c.publish(&detailCacheEntry{itemID: stored.ID, libraryID: stored.LibraryID, detail: stored,
+	c.publishDetail(stored, fullDetail, expectedEpoch, checkEpoch)
+}
+
+func (c *detailCache) publishDetail(stored *ItemDetail, level detailLevel, expectedEpoch uint64, checkEpoch bool) {
+	c.publish(&detailCacheEntry{level: level, itemID: stored.ID, libraryID: stored.LibraryID, detail: stored,
 		estBytes: estimateItemDetailBytes(stored)}, expectedEpoch, checkEpoch)
 }
 
@@ -214,8 +247,8 @@ func (c *detailCache) publish(ent *detailCacheEntry, expectedEpoch uint64, check
 		return
 	}
 	if old := sh.items[ent.itemID]; old != nil {
-		// A late delivery lookup must never downgrade a full load or extend its TTL.
-		if ent.delivery != nil {
+		// A late narrow lookup cannot downgrade a richer entry or extend its TTL.
+		if ent.level < old.level || ent.level == routeDetail {
 			return
 		}
 		ent.elem = old.elem
@@ -241,16 +274,54 @@ func (c *detailCache) publish(ent *detailCacheEntry, expectedEpoch uint64, check
 }
 
 func (c *detailCache) InvalidateItem(itemID int64) {
-	if c == nil || itemID <= 0 {
+	if c != nil && itemID > 0 {
+		c.invalidateShard(c.shard(itemID), []int64{itemID})
+	}
+}
+
+// Avoid an unbounded deduplication map and one lock round trip per ID
+// during scans. Only hold a shard for a small fixed group of lookups.
+func (c *detailCache) invalidateItems(ids []int64) {
+	if len(ids) < detailCacheShards {
+		for _, id := range ids {
+			c.InvalidateItem(id)
+		}
 		return
 	}
-	sh := c.shard(itemID)
+	var buckets [detailCacheShards][32]int64
+	var counts [detailCacheShards]int
+	for _, id := range ids {
+		if id <= 0 {
+			continue
+		}
+		i := detailShardIndex(id)
+		buckets[i][counts[i]] = id
+		counts[i]++
+		if counts[i] == len(buckets[i]) {
+			c.invalidateShard(&c.shards[i], buckets[i][:])
+			counts[i] = 0
+		}
+	}
+	for i, n := range counts {
+		if n != 0 {
+			c.invalidateShard(&c.shards[i], buckets[i][:n])
+		}
+	}
+}
+
+func (c *detailCache) invalidateShard(sh *detailCacheShard, ids []int64) {
 	sh.mu.Lock()
 	sh.epoch++
-	if ent, ok := sh.items[itemID]; ok {
-		delete(sh.items, itemID)
-		sh.lru.Remove(ent.elem)
-		c.estBytes.Add(-ent.estBytes)
+	var freed int64
+	for _, id := range ids {
+		if ent := sh.items[id]; ent != nil {
+			delete(sh.items, id)
+			sh.lru.Remove(ent.elem)
+			freed += ent.estBytes
+		}
+	}
+	if freed > 0 {
+		c.estBytes.Add(-freed)
 	}
 	sh.mu.Unlock()
 }
@@ -304,8 +375,19 @@ func (c *detailCache) InvalidateAll() {
 // It batches all []string slices and nested MediaVersion sub-slices into
 // contiguous slab allocations with 3-index cap isolation to minimize heap churn.
 func cloneItemDetail(src *ItemDetail) *ItemDetail {
+	return cloneDetailLevel(src, fullDetail)
+}
+
+func cloneDetailLevel(src *ItemDetail, level detailLevel) *ItemDetail {
 	if src == nil {
 		return nil
+	}
+	if level < fullDetail {
+		view := ItemDetail{ItemSummary: src.ItemSummary, Tags: src.Tags, Versions: src.Versions}
+		if level >= presentationDetail {
+			view.Markers = src.Markers
+		}
+		src = &view
 	}
 	cp := *src
 
@@ -374,7 +456,9 @@ func cloneItemDetail(src *ItemDetail) *ItemDetail {
 			totalSegs += len(v.Segments)
 			for j := range v.Assets {
 				totalStreams += len(v.Assets[j].Streams)
-				totalAttach += len(v.Assets[j].Attachments)
+				if level >= presentationDetail {
+					totalAttach += len(v.Assets[j].Attachments)
+				}
 			}
 		}
 
@@ -413,7 +497,9 @@ func cloneItemDetail(src *ItemDetail) *ItemDetail {
 					} else if a.Streams != nil {
 						aCopy.Streams = []MediaStream{}
 					}
-					if an := len(a.Attachments); an > 0 {
+					if level < presentationDetail {
+						aCopy.Attachments = nil
+					} else if an := len(a.Attachments); an > 0 {
 						copy(attachBuf[attOff:attOff+an], a.Attachments)
 						aCopy.Attachments = attachBuf[attOff : attOff+an : attOff+an]
 						attOff += an

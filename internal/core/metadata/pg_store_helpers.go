@@ -170,7 +170,12 @@ func prepareEntitiesForSync(entities []metacodec.EntityRef) []preparedEntity {
 	return out
 }
 
-func syncItemEntitiesTx(ctx context.Context, tx pgx.Tx, itemID int64, entities []metacodec.EntityRef) ([]int64, error) {
+type libraryReferences struct {
+	libraryID int64
+	itemIDs   []int64
+}
+
+func syncItemEntitiesTx(ctx context.Context, tx pgx.Tx, itemID int64, entities []metacodec.EntityRef) ([]libraryReferences, error) {
 	if _, err := tx.Exec(ctx, `DELETE FROM item_entities WHERE item_id = $1`, itemID); err != nil {
 		return nil, fmt.Errorf("metadata: clear item_entities %d: %w", itemID, err)
 	}
@@ -280,37 +285,24 @@ func syncItemEntitiesTx(ctx context.Context, tx pgx.Tx, itemID int64, entities [
 		return nil, fmt.Errorf("metadata: bulk insert item_entities for item %d: %w", itemID, err)
 	}
 
-	// If any existing entity's display name changed, collect all other catalog_items
-	// referencing those entities so the caller's coalesced search_outbox row reindexes them.
+	// An entity may be shared by items in several libraries. Do not label all
+	// references with the library of the item that triggered the rename.
 	if len(renamedEntityIDs) == 0 {
 		return nil, nil
 	}
-	refRows, err := tx.Query(ctx, `
-		SELECT DISTINCT item_id
-		FROM item_entities
-		WHERE entity_id = ANY($1::bigint[])
-		  AND item_id <> $2
-		ORDER BY item_id ASC`,
-		renamedEntityIDs, itemID,
-	)
+	rows, err := tx.Query(ctx, `
+		SELECT ci.library_id, array_agg(DISTINCT ie.item_id ORDER BY ie.item_id)
+		FROM item_entities ie JOIN catalog_items ci ON ci.id = ie.item_id
+		WHERE ie.entity_id = ANY($1::bigint[]) AND ie.item_id <> $2
+		GROUP BY ci.library_id ORDER BY ci.library_id`, renamedEntityIDs, itemID)
 	if err != nil {
 		return nil, fmt.Errorf("metadata: load items referencing renamed entities: %w", err)
 	}
-	defer refRows.Close()
-	var affected []int64
-	for refRows.Next() {
-		var id int64
-		if err := refRows.Scan(&id); err != nil {
-			return nil, fmt.Errorf("metadata: scan renamed-entity item_id: %w", err)
-		}
-		if id > 0 {
-			affected = append(affected, id)
-		}
-	}
-	if err := refRows.Err(); err != nil {
-		return nil, fmt.Errorf("metadata: iterate renamed-entity item_ids: %w", err)
-	}
-	return affected, nil
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (libraryReferences, error) {
+		var refs libraryReferences
+		err := row.Scan(&refs.libraryID, &refs.itemIDs)
+		return refs, err
+	})
 }
 
 type rowScanner interface {

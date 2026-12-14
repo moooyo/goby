@@ -713,7 +713,7 @@ func (h *Handler) handlePlaybackProgress(w http.ResponseWriter, r *http.Request,
 	}
 	if h.catalog != nil {
 		access := userAccessFromPrincipal(principal)
-		if _, err := h.catalog.GetItemStaticSummary(r.Context(), access, req.ItemID); err != nil {
+		if err := h.catalog.CheckItemAccess(r.Context(), access, req.ItemID); err != nil {
 			writeCatalogError(w, err)
 			return
 		}
@@ -767,7 +767,7 @@ func (h *Handler) handlePlaybackStop(w http.ResponseWriter, r *http.Request, pri
 		writePlaybackInstanceError(w, playstate.ErrInvalidStopReason)
 		return
 	}
-	if _, err = h.catalog.GetItemStaticSummary(r.Context(), userAccessFromPrincipal(principal), req.ItemID); err != nil {
+	if err = h.catalog.CheckItemAccess(r.Context(), userAccessFromPrincipal(principal), req.ItemID); err != nil {
 		writeCatalogError(w, err)
 		return
 	}

@@ -58,7 +58,7 @@ func (a *Adapter) handlePlaybackHeartbeat(w http.ResponseWriter, r *http.Request
 
 	if a.catalog != nil {
 		access := userAccessFromUser(principal.User)
-		if _, err := a.catalog.GetItemStaticSummary(r.Context(), access, itemID); err != nil {
+		if err := a.catalog.CheckItemAccess(r.Context(), access, itemID); err != nil {
 			writeCatalogError(w, err)
 			return
 		}
@@ -126,7 +126,7 @@ func (a *Adapter) handleSessionPlayingStopped(w http.ResponseWriter, r *http.Req
 			writeEmbyError(w, http.StatusBadRequest, "invalid PlaySessionId")
 			return
 		}
-		if _, err := a.catalog.GetItemStaticSummary(r.Context(), userAccessFromUser(principal.User), itemID); err != nil {
+		if err := a.catalog.CheckItemAccess(r.Context(), userAccessFromUser(principal.User), itemID); err != nil {
 			writeCatalogError(w, err)
 			return
 		}

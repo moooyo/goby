@@ -33,10 +33,8 @@ type CatalogSyncConfig struct {
 	Logger        *slog.Logger
 }
 
-// ApplyCatalogProjection applies one committed search_outbox projection batch
-// strictly AFTER Tantivy has committed, invalidating DetailCache, AssetCache,
-// user playstate overlays, and CQRS library/item shards before notifying local
-// WebSocket hubs (skipped on initial cold-start / full-reset catch-ups).
+// ApplyCatalogProjection invalidates caches for committed database changes.
+// Only the search-visible consumer notifies clients after Tantivy commits.
 func ApplyCatalogProjection(ctx context.Context, cfg CatalogSyncConfig, batch catalog.CatalogProjectionBatch) {
 	if cfg.Catalog == nil || batch.IsEmpty() {
 		return
@@ -84,22 +82,6 @@ func ApplyCatalogProjection(ctx context.Context, cfg CatalogSyncConfig, batch ca
 			continue
 		}
 
-		for _, id := range lib.UpsertedItemIDs {
-			if id > 0 {
-				cfg.Catalog.InvalidateDetail(id)
-			}
-		}
-		for _, id := range lib.DeletedItemIDs {
-			if id > 0 {
-				cfg.Catalog.InvalidateDetail(id)
-			}
-		}
-		for _, id := range lib.InvalidatedItems {
-			if id > 0 {
-				cfg.Catalog.InvalidateDetail(id)
-			}
-		}
-
 		if assetInv != nil && len(lib.AssetIDs) == 0 {
 			if lib.LibraryID > 0 {
 				assetInv.InvalidateLibrary(lib.LibraryID)
@@ -108,20 +90,20 @@ func ApplyCatalogProjection(ctx context.Context, cfg CatalogSyncConfig, batch ca
 			}
 		}
 
+		// Item changes are scoped to their library. A missing scope still
+		// advances the global generation. Do not first invalidate every home
+		// once per item, then repeat the same detail evictions in RefreshItems.
+		hasTargets := len(lib.UpsertedItemIDs)+len(lib.DeletedItemIDs)+len(lib.InvalidatedItems) > 0
+		if hasTargets && (lib.LibraryID > 0 || lib.AssetOnly) && !lib.Reindexed && !lib.LibraryOnly {
+			if err := cfg.Catalog.RefreshItems(ctx, lib.LibraryID, lib.UpsertedItemIDs, lib.DeletedItemIDs, lib.InvalidatedItems); err != nil {
+				logger.Warn("catalog incremental refresh failed", "node_id", cfg.NodeID, "library_id", lib.LibraryID, "err", err)
+			}
+			continue
+		}
 		if lib.AssetOnly {
 			continue
 		}
-
 		if lib.LibraryID > 0 {
-			if !lib.Reindexed && !lib.LibraryOnly {
-				targetIDs := mergeUniquePositiveIDs(lib.UpsertedItemIDs, lib.DeletedItemIDs)
-				if len(targetIDs) > 0 {
-					if err := cfg.Catalog.RefreshItems(ctx, lib.LibraryID, targetIDs); err != nil && !errors.Is(err, catalog.ErrNotFound) {
-						logger.Warn("catalog incremental refresh failed", "node_id", cfg.NodeID, "library_id", lib.LibraryID, "err", err)
-					}
-					continue
-				}
-			}
 			if err := cfg.Catalog.RefreshLibrary(ctx, lib.LibraryID); err != nil {
 				if errors.Is(err, catalog.ErrNotFound) {
 					cfg.Catalog.RemoveLibrary(lib.LibraryID)
@@ -137,7 +119,7 @@ func ApplyCatalogProjection(ctx context.Context, cfg CatalogSyncConfig, batch ca
 		}
 	}
 
-	if !batch.InitialCatchUp && cfg.OnProjected != nil {
+	if !batch.CacheOnly && !batch.InitialCatchUp && cfg.OnProjected != nil {
 		cfg.OnProjected(batch)
 	}
 }

@@ -286,7 +286,6 @@ func (s *Service) overlayWriteThroughResume(
 	}
 
 	var coldIDs []int64
-	var coldEpochs map[int64]uint64
 	for itemID, d := range deltas {
 		if _, already := seen[itemID]; already {
 			continue
@@ -310,16 +309,12 @@ func (s *Service) overlayWriteThroughResume(
 				}
 				continue
 			}
-			if coldEpochs == nil {
-				coldEpochs = make(map[int64]uint64)
-			}
-			coldEpochs[itemID] = s.detailCache.ShardEpoch(itemID)
 		}
 		coldIDs = append(coldIDs, itemID)
 	}
 	if len(coldIDs) > 0 {
 		if _, ok := s.repo.(BatchDetailRepository); ok {
-			if fetched, err := s.fetchBatchDetailsToCache(ctx, coldIDs, coldEpochs); err == nil {
+			if fetched, err := s.fetchBatchDetailsToCache(ctx, coldIDs); err == nil {
 				for _, itemID := range coldIDs {
 					det := fetched[itemID]
 					if det == nil || !access.AllowsItem(&det.ItemSummary) || !access.AllowsTags(det.Tags) || !det.Kind.IsPlayable() {

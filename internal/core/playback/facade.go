@@ -158,7 +158,7 @@ func (f *SessionFacade) probePendingForPlayback(
 	access catalog.UserAccess,
 	itemID int64,
 	detail *catalog.ItemDetail,
-	withPlaystate bool,
+	reload func(context.Context, catalog.UserAccess, int64) (*catalog.ItemDetail, error),
 	versionID, assetID int64,
 ) *catalog.ItemDetail {
 	if !hasPendingProbeAssetForTarget(detail, versionID, assetID) {
@@ -169,15 +169,7 @@ func (f *SessionFacade) probePendingForPlayback(
 		return detail
 	}
 	f.catalog.InvalidateDetail(itemID)
-	var (
-		reloaded *catalog.ItemDetail
-		err      error
-	)
-	if withPlaystate {
-		reloaded, err = f.catalog.GetDetail(ctx, access, itemID)
-	} else {
-		reloaded, err = f.catalog.GetDetailStatic(ctx, access, itemID)
-	}
+	reloaded, err := reload(ctx, access, itemID)
 	if err == nil && reloaded != nil {
 		return reloaded
 	}
@@ -348,9 +340,8 @@ func (f *SessionFacade) PlanSingle(ctx context.Context, req SingleSessionRequest
 	// An explicit logical position supersedes resume state, including zero.
 	// Static hydration still checks library, rating and tag restrictions.
 	withPlaystate := req.StartPositionMS == nil || *req.StartPositionMS < 0
-	load := f.catalog.GetDetailStatic
-	if withPlaystate {
-		load = f.catalog.GetDetail
+	load := func(ctx context.Context, access catalog.UserAccess, id int64) (*catalog.ItemDetail, error) {
+		return f.catalog.Presentation(ctx, access, id, withPlaystate)
 	}
 	detail, err := load(ctx, req.Access, req.ItemID)
 	if err != nil {
@@ -359,7 +350,7 @@ func (f *SessionFacade) PlanSingle(ctx context.Context, req SingleSessionRequest
 	if !detail.Kind.IsPlayable() {
 		return nil, ErrNotPlayable
 	}
-	detail = f.probePendingForPlayback(ctx, req.Access, req.ItemID, detail, withPlaystate, req.VersionID, req.AssetID)
+	detail = f.probePendingForPlayback(ctx, req.Access, req.ItemID, detail, load, req.VersionID, req.AssetID)
 
 	allowTranscode := clampAllowTranscode(req.Principal.User.AllowTranscode, req.AllowTranscode)
 	if src, err := f.planOrderedVersion(req, detail, allowTranscode); src != nil || err != nil {
@@ -497,11 +488,11 @@ func (f *SessionFacade) PlanAllSources(ctx context.Context, req AllSourcesReques
 		}
 	}
 
-	detail, err := f.catalog.GetDetailStatic(ctx, req.Access, req.ItemID)
+	detail, err := f.catalog.PlaybackSources(ctx, req.Access, req.ItemID)
 	if err != nil {
 		return nil, err
 	}
-	detail = f.probePendingForPlayback(ctx, req.Access, req.ItemID, detail, false, 0, req.RequestedAssetID)
+	detail = f.probePendingForPlayback(ctx, req.Access, req.ItemID, detail, f.catalog.PlaybackSources, 0, req.RequestedAssetID)
 
 	allowTranscode := clampAllowTranscode(req.Principal.User.AllowTranscode, req.AllowTranscode)
 

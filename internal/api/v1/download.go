@@ -57,7 +57,7 @@ func (h *Handler) handleItemDownload(w http.ResponseWriter, r *http.Request, pri
 	}
 
 	access := userAccessFromPrincipal(principal)
-	detail, err := h.catalog.GetDetailStatic(r.Context(), access, itemID)
+	detail, err := h.catalog.PlaybackSources(r.Context(), access, itemID)
 	if err != nil {
 		writeCatalogError(w, err)
 		return

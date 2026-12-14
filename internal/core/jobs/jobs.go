@@ -2,6 +2,7 @@ package jobs
 
 import (
 	"context"
+	crand "crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -92,6 +93,7 @@ type Queue interface {
 	ClaimNext(ctx context.Context, workerID string, kinds []string, lease time.Duration) (*Job, error)
 	ExtendLease(ctx context.Context, jobID int64, workerID string, lease time.Duration) error
 	Complete(ctx context.Context, jobID int64, workerID string) error
+	CompleteWithResult(ctx context.Context, jobID int64, workerID string, result json.RawMessage) error
 	Release(ctx context.Context, jobID int64, workerID string) error
 	Fail(ctx context.Context, jobID int64, workerID string, errMsg string, retryAfter time.Duration) error
 	ReclaimExpired(ctx context.Context) (int64, error)
@@ -105,13 +107,6 @@ type PrunableQueue interface {
 	PruneFinished(ctx context.Context, olderThan time.Duration) (int64, error)
 }
 
-// PayloadUpdater is an optional extension implemented by queues that support
-// persisting updated JSON payload/result metadata on a job (such as an exported
-// blob_key retrievable via GET /admin/v1/jobs).
-type PayloadUpdater interface {
-	UpdatePayload(ctx context.Context, jobID int64, payload any) error
-}
-
 const defaultFinishedRetention = 24 * time.Hour
 
 // shutdownReleaseTimeout bounds final Complete/Release calls during Runner.Stop.
@@ -119,6 +114,10 @@ var shutdownReleaseTimeout = 5 * time.Second
 
 // Handler executes a single claimed job.
 type Handler func(ctx context.Context, job Job) error
+
+// ResultHandler returns a replacement payload for atomic publication on success.
+// Nil preserves the original input. Failed attempts never publish a result.
+type ResultHandler func(ctx context.Context, job Job) (json.RawMessage, error)
 
 // RunnerConfig controls the event-driven homogeneous background job runner.
 type RunnerConfig struct {
@@ -143,7 +142,7 @@ type Runner struct {
 	cfg      RunnerConfig
 
 	mu       sync.RWMutex
-	handlers map[string]Handler
+	handlers map[string]ResultHandler
 
 	claiming atomic.Int32 // workers in ClaimNext or executing a job
 	wakeup   chan struct{}
@@ -178,13 +177,19 @@ func NewRunner(queue Queue, eventBus bus.Bus, cfg RunnerConfig) *Runner {
 		queue:    queue,
 		eventBus: eventBus,
 		cfg:      cfg,
-		handlers: make(map[string]Handler),
+		handlers: make(map[string]ResultHandler),
 		wakeup:   make(chan struct{}, cfg.Concurrency),
 	}
 }
 
 // Register binds a handler to a job kind.
 func (r *Runner) Register(kind string, h Handler) {
+	r.RegisterResult(kind, func(ctx context.Context, job Job) (json.RawMessage, error) {
+		return nil, h(ctx, job)
+	})
+}
+
+func (r *Runner) RegisterResult(kind string, h ResultHandler) {
 	r.mu.Lock()
 	r.handlers[kind] = h
 	r.mu.Unlock()
@@ -197,19 +202,6 @@ func (r *Runner) ListRecent(ctx context.Context, limit int, state JobState, kind
 		return nil, errors.New("jobs: nil queue")
 	}
 	return r.queue.ListRecent(ctx, limit, state, kind)
-}
-
-// UpdatePayload persists an updated JSON payload on jobID when the underlying
-// queue implements PayloadUpdater.
-func (r *Runner) UpdatePayload(ctx context.Context, jobID int64, payload any) error {
-	if r == nil || r.queue == nil {
-		return errors.New("jobs: nil queue")
-	}
-	updater, ok := r.queue.(PayloadUpdater)
-	if !ok {
-		return nil
-	}
-	return updater.UpdatePayload(ctx, jobID, payload)
 }
 
 // Enqueue persists a job and publishes a wakeup notification so an idle node
@@ -278,7 +270,9 @@ func (r *Runner) Start(ctx context.Context) {
 
 	r.signalAll()
 	for i := 0; i < r.cfg.Concurrency; i++ {
-		workerID := fmt.Sprintf("%s-w%d", r.cfg.NodeID, i)
+		// A restarted process can overlap an expired worker with the same
+		// configured node and slot. Give each worker lifetime a unique owner.
+		workerID := fmt.Sprintf("%s-w%d-%s", r.cfg.NodeID, i, crand.Text())
 		r.wg.Add(1)
 		go r.workerLoop(runCtx, workerID)
 	}
@@ -365,7 +359,7 @@ func (r *Runner) registeredKinds() []string {
 	return kinds
 }
 
-func (r *Runner) lookupHandler(kind string) (Handler, bool) {
+func (r *Runner) lookupHandler(kind string) (ResultHandler, bool) {
 	r.mu.RLock()
 	h, ok := r.handlers[kind]
 	r.mu.RUnlock()
@@ -539,7 +533,7 @@ func (r *Runner) executeOne(ctx context.Context, workerID string, job Job) {
 		}
 	}()
 
-	err := h(jobCtx, job)
+	result, err := h(jobCtx, job)
 	stopLease()
 	renewWG.Wait()
 
@@ -552,7 +546,13 @@ func (r *Runner) executeOne(ctx context.Context, workerID string, job Job) {
 		if ctx.Err() != nil {
 			compCtx, compCancel = context.WithTimeout(context.Background(), shutdownReleaseTimeout)
 		}
-		if cErr := r.queue.Complete(compCtx, job.ID, workerID); cErr != nil {
+		var cErr error
+		if result == nil {
+			cErr = r.queue.Complete(compCtx, job.ID, workerID)
+		} else {
+			cErr = r.queue.CompleteWithResult(compCtx, job.ID, workerID, result)
+		}
+		if cErr != nil {
 			r.logWarn("jobs: complete job failed", "job_id", job.ID, "kind", job.Kind, "worker_id", workerID, "err", cErr)
 		}
 		if compCancel != nil {
