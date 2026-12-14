@@ -4,6 +4,7 @@ Goby is a high-performance, protocol-neutral Linux media server built around thr
 
 ## Architecture
 
+- [Capability-Driven Playback and Media Asset Architecture (RFC v6.0, accepted for implementation)](docs/architecture/rfc-v6-capability-driven-playback.md)
 - [Production Hardening & Modularization Specification (RFC v5.0)](docs/architecture/rfc-v5-production-hardening-and-modularization.md)
 - [Direct `libplacebo` GPU Video Pipeline Specification (Step 1)](docs/architecture/rfc-direct-libplacebo-pipeline.md)
 - [Hot-Plane / Cold-Origin Decoupling Specification](docs/architecture/rfc-cold-origin-decoupling.md)
