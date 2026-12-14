@@ -1,0 +1,329 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  BufferBudget,
+  isQuotaExceededError,
+  SourceBufferQueue,
+  toAppendArrayBuffer,
+  type SourceBufferQueueHost,
+} from './sourceBufferQueue.ts';
+
+class MockTimeRanges implements TimeRanges {
+  private readonly ranges: Array<[number, number]>;
+
+  constructor(ranges: Array<[number, number]>) {
+    this.ranges = ranges;
+  }
+
+  get length(): number {
+    return this.ranges.length;
+  }
+
+  start(index: number): number {
+    return this.ranges[index]![0];
+  }
+
+  end(index: number): number {
+    return this.ranges[index]![1];
+  }
+}
+
+class MockSourceBuffer extends EventTarget {
+  mode: AppendMode = 'segments';
+  updating = false;
+  ranges: Array<[number, number]> = [];
+  log: string[] = [];
+  appended: ArrayBuffer[] = [];
+  failNextAppendWithQuotaCount = 0;
+
+  get buffered(): TimeRanges {
+    return new MockTimeRanges(this.ranges);
+  }
+
+  abort(): void {
+    this.log.push('abort');
+  }
+
+  changeType(mimeType: string): void {
+    this.log.push(`changeType:${mimeType}`);
+  }
+
+  remove(start: number, end: number): void {
+    this.log.push(`remove:${start.toFixed(2)}-${end.toFixed(2)}`);
+    const next: Array<[number, number]> = [];
+    for (const [rs, re] of this.ranges) {
+      if (re <= start || rs >= end) {
+        next.push([rs, re]);
+      } else {
+        if (rs < start) next.push([rs, start]);
+        if (re > end) next.push([end, re]);
+      }
+    }
+    this.ranges = next;
+    this.updating = true;
+    queueMicrotask(() => {
+      this.updating = false;
+      this.dispatchEvent(new Event('updateend'));
+    });
+  }
+
+  appendBuffer(data: BufferSource): void {
+    if (this.failNextAppendWithQuotaCount > 0) {
+      this.failNextAppendWithQuotaCount -= 1;
+      throw new DOMException('quota exceeded', 'QuotaExceededError');
+    }
+    const ab =
+      data instanceof ArrayBuffer
+        ? data
+        : (data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer);
+    this.appended.push(ab);
+    this.log.push(`append:${ab.byteLength}`);
+    this.updating = true;
+    queueMicrotask(() => {
+      this.updating = false;
+      this.dispatchEvent(new Event('updateend'));
+    });
+  }
+}
+
+function makeHost(overrides: Partial<SourceBufferQueueHost> = {}): {
+  host: SourceBufferQueueHost;
+  state: {
+    destroyed: boolean;
+    readyState: ReadyState | null;
+    currentTime: number;
+    streamingAllowed: boolean;
+    fatalErrors: string[];
+    forwardStarts: number;
+    forwardRewinds: number[];
+    afterUpdateEnds: number;
+  };
+} {
+  const state = {
+    destroyed: false,
+    readyState: 'open' as ReadyState | null,
+    currentTime: 0,
+    streamingAllowed: true,
+    fatalErrors: [] as string[],
+    forwardStarts: 0,
+    forwardRewinds: [] as number[],
+    afterUpdateEnds: 0,
+  };
+  const host: SourceBufferQueueHost = {
+    budget: new BufferBudget('standard'),
+    isDestroyed: () => state.destroyed,
+    getMediaSourceReadyState: () => state.readyState,
+    getCurrentTime: () => state.currentTime,
+    isStreamingAllowed: () => state.streamingAllowed,
+    evictSiblingTracksBehind: () => false,
+    onForwardEvictionStarted: () => {
+      state.forwardStarts += 1;
+    },
+    onForwardEvictionRewind: (_q, cutoff) => {
+      state.forwardRewinds.push(cutoff);
+    },
+    onAfterUpdateEnd: () => {
+      state.afterUpdateEnds += 1;
+    },
+    onFatalError: (msg) => {
+      state.fatalErrors.push(msg);
+    },
+    ...overrides,
+  };
+  return { host, state };
+}
+
+test('BufferBudget uses tighter windows on ManagedMediaSource and shrinks to floor on quota pressure', () => {
+  const mms = new BufferBudget('managed');
+  assert.equal(mms.evictBehindSec, 15);
+  assert.equal(mms.bufferAheadSec, 24);
+  assert.equal(mms.resumeBufferAheadSec, 12);
+
+  const std = new BufferBudget('standard');
+  assert.equal(std.evictBehindSec, 30);
+  assert.equal(std.bufferAheadSec, 45);
+  assert.equal(std.resumeBufferAheadSec, 20);
+
+  for (let i = 0; i < 10; i += 1) {
+    std.shrinkOnQuotaExceeded();
+  }
+  assert.equal(std.bufferAheadSec, 8);
+  assert.equal(std.resumeBufferAheadSec, 4);
+});
+
+test('toAppendArrayBuffer avoids copying full-buffer Uint8Array and slices sub-views safely', () => {
+  const full = new Uint8Array([1, 2, 3, 4]);
+  assert.equal(toAppendArrayBuffer(full), full.buffer);
+
+  const sub = full.subarray(1, 3);
+  const sliced = toAppendArrayBuffer(sub);
+  assert.notEqual(sliced, full.buffer);
+  assert.deepEqual(Array.from(new Uint8Array(sliced)), [2, 3]);
+});
+
+test('isQuotaExceededError matches DOMException and duck-typed errors only', () => {
+  assert.equal(isQuotaExceededError(new DOMException('full', 'QuotaExceededError')), true);
+  assert.equal(isQuotaExceededError({ name: 'QuotaExceededError' }), true);
+  assert.equal(isQuotaExceededError(new DOMException('abort', 'AbortError')), false);
+  assert.equal(isQuotaExceededError(null), false);
+});
+
+test('SourceBufferQueue serializes queued abort, disjoint remove, forward remove, changeType, and appends', async () => {
+  const sb = new MockSourceBuffer();
+  sb.ranges = [
+    [0, 20],
+    [100, 130],
+    [300, 320],
+  ];
+  const { host } = makeHost();
+  const queue = new SourceBufferQueue({
+    kind: 'video',
+    mimeType: 'video/mp4; codecs="avc1.640028"',
+    sourceBuffer: sb as unknown as SourceBuffer,
+    host,
+  });
+
+  // Simulate an active append in flight when restart runs so abort must be queued.
+  sb.updating = true;
+  queue.resetForRestart({
+    nextMimeType: 'video/mp4; codecs="hvc1.1.6.L120.B0"',
+    trackChanged: true,
+    removeForwardFromSec: 112,
+    removeForwardEndSec: 140,
+    evictDisjointAroundSec: 110,
+  });
+  queue.enqueueAppend(new Uint8Array([1, 2, 3]), true);
+  queue.enqueueAppend(new Uint8Array([4, 5, 6, 7]), false);
+
+  // Complete the synthetic prior update to trigger the serialized chain.
+  sb.updating = false;
+  sb.dispatchEvent(new Event('updateend'));
+
+  await new Promise((r) => setTimeout(r, 25));
+
+  assert.equal(queue.getMimeType(), 'video/mp4; codecs="hvc1.1.6.L120.B0"');
+  assert.equal(queue.hasInitAppended(), true);
+  assert.equal(queue.isIdle(), true);
+  assert.deepEqual(sb.log, [
+    'abort',
+    'remove:0.00-20.00',
+    'remove:300.00-320.00',
+    'remove:112.00-130.10',
+    'changeType:video/mp4; codecs="hvc1.1.6.L120.B0"',
+    'append:3',
+    'append:4',
+  ]);
+  queue.destroy();
+});
+
+test('SourceBufferQueue QuotaExceededError shrinks budget, evicts behind/sibling/forward, and exhausts cleanly', async () => {
+  // 1. Sibling behind eviction triggers short retry timer and succeeds.
+  const sb1 = new MockSourceBuffer();
+  let siblingEvictions = 0;
+  const h1 = makeHost({
+    evictSiblingTracksBehind: () => {
+      siblingEvictions += 1;
+      return true;
+    },
+  });
+  const q1 = new SourceBufferQueue({
+    kind: 'video',
+    mimeType: 'video/mp4; codecs="avc1.640028"',
+    sourceBuffer: sb1 as unknown as SourceBuffer,
+    host: h1.host,
+    siblingEvictRetryDelayMs: 10,
+  });
+  sb1.failNextAppendWithQuotaCount = 1;
+  q1.enqueueAppend(new Uint8Array(8), false);
+  await new Promise((r) => setTimeout(r, 35));
+  assert.equal(siblingEvictions, 1);
+  assert.equal(sb1.appended.length, 1);
+  assert.ok(h1.host.budget.bufferAheadSec < 45);
+  q1.destroy();
+
+  // 2. Forward eviction (when behind-buffer is empty) notifies start immediately,
+  // drops queued appends, and rewinds on updateend.
+  const sb2 = new MockSourceBuffer();
+  sb2.ranges = [[12, 40]];
+  sb2.failNextAppendWithQuotaCount = 1;
+  const h2 = makeHost();
+  h2.state.currentTime = 12;
+  const q2 = new SourceBufferQueue({
+    kind: 'video',
+    mimeType: 'video/mp4; codecs="avc1.640028"',
+    sourceBuffer: sb2 as unknown as SourceBuffer,
+    host: h2.host,
+  });
+  q2.enqueueAppend(new Uint8Array(16), false);
+  assert.equal(h2.state.forwardStarts, 1);
+  assert.equal(q2.getPendingOpCount(), 0);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(h2.state.forwardRewinds, [18]);
+  q2.destroy();
+
+  // 3. Exceeding maxQuotaRetries surfaces fatal error.
+  const sb3 = new MockSourceBuffer();
+  sb3.failNextAppendWithQuotaCount = 5;
+  const h3 = makeHost();
+  const q3 = new SourceBufferQueue({
+    kind: 'video',
+    mimeType: 'video/mp4; codecs="avc1.640028"',
+    sourceBuffer: sb3 as unknown as SourceBuffer,
+    host: h3.host,
+    maxQuotaRetries: 2,
+    quotaRetryDelayMs: 5,
+  });
+  q3.enqueueAppend(new Uint8Array(4), false);
+  await new Promise((r) => setTimeout(r, 40));
+  assert.deepEqual(h3.state.fatalErrors, ['SourceBuffer quota exceeded']);
+  q3.destroy();
+});
+
+test('SourceBufferQueue waitForBudget honors ManagedMediaSource streaming toggle and forward hysteresis', async () => {
+  const sb = new MockSourceBuffer();
+  sb.ranges = [[0, 30]];
+  const { host, state } = makeHost({
+    budget: new BufferBudget('managed', {
+      evictBehindSec: 15,
+      bufferAheadSec: 24,
+      resumeBufferAheadSec: 12,
+    }),
+  });
+  state.currentTime = 0;
+  const queue = new SourceBufferQueue({
+    kind: 'video',
+    mimeType: 'video/mp4; codecs="avc1.640028"',
+    sourceBuffer: sb as unknown as SourceBuffer,
+    host,
+  });
+
+  const ac = new AbortController();
+  let woke = false;
+  const waitPromise = queue.waitForBudget(() => false, ac.signal).then(() => {
+    woke = true;
+  });
+
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(woke, false, '30s ahead >= 24s bufferAheadSec must pause pulling');
+
+  // Advancing to 15s leaves 15s ahead (>= 12s resumeBufferAheadSec): still paused by hysteresis.
+  state.currentTime = 15;
+  queue.onTimeUpdate(15);
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(woke, false);
+
+  // Pause ManagedMediaSource streaming while dropping below resume threshold: must stay paused.
+  state.streamingAllowed = false;
+  state.currentTime = 20;
+  queue.onTimeUpdate(20);
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(woke, false);
+
+  // Re-enabling MMS streaming and waking backpressure unblocks immediately.
+  state.streamingAllowed = true;
+  queue.wakeBackpressure();
+  await waitPromise;
+  assert.equal(woke, true);
+
+  queue.destroy();
+});
