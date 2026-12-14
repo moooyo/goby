@@ -1615,109 +1615,7 @@ func TestScannerCatalogDeltaEventIncludesItemIDsForSmallScans(t *testing.T) {
 	}
 }
 
-func TestPartitionBulkAssetsTVEligibility(t *testing.T) {
-	mkEp := func(relPath string) ScannedAsset {
-		return ScannedAsset{
-			RelPath: relPath,
-			Parsed:  ParsePath(LibraryKindTV, relPath),
-		}
-	}
-
-	epAndorS1E1 := mkEp("Andor (2022)/Season 1/Andor - S01E01 - Kassa.mkv")
-	epAndorS1E2 := mkEp("Andor (2022)/Season 1/Andor - S01E02 - That Would Be Me.mkv")
-	epAndorS2E1 := mkEp("Andor (2022)/Season 2/Andor - S02E01 - One Year Later.mkv")
-	epSevS1E1 := mkEp("Severance (2022)/Season 1/Severance - S01E01 - Good News About Hell.mkv")
-
-	// 1. Valid multi-series / multi-season batch routes entirely to tvEpisodes.
-	validBatch := []ScannedAsset{epAndorS1E1, epAndorS1E2, epAndorS2E1, epSevS1E1}
-	movies, eps, rem := partitionBulkAssets(validBatch)
-	if len(movies) != 0 || len(eps) != len(validBatch) || len(rem) != 0 {
-		t.Fatalf("valid TV batch partition = (%d movies, %d eps, %d rem), want (0, %d, 0)",
-			len(movies), len(eps), len(rem), len(validBatch))
-	}
-
-	// 2. Episode without explicit season (HasSeason=false, SeasonCanonicalKey="") is eligible.
-	noSeasonEp := ScannedAsset{
-		RelPath: "MiniSeries/MiniSeries - Ep 01.mkv",
-		Parsed: ParsedMedia{
-			Kind:               ItemKindEpisode,
-			CanonicalKey:       "episode:miniseries:e01",
-			Title:              "Part One",
-			SeriesTitle:        "MiniSeries",
-			SeriesCanonicalKey: "series:miniseries",
-			HasSeason:          false,
-			SeasonCanonicalKey: "",
-			EpisodeNumber:      1,
-		},
-	}
-	movies, eps, rem = partitionBulkAssets([]ScannedAsset{epAndorS1E1, noSeasonEp})
-	if len(movies) != 0 || len(eps) != 2 || len(rem) != 0 {
-		t.Fatalf("seasonless TV batch partition = (%d movies, %d eps, %d rem), want (0, 2, 0)",
-			len(movies), len(eps), len(rem))
-	}
-
-	// 3. Single episode or empty batch routes to remainder.
-	if m, e, r := partitionBulkAssets(nil); len(m) != 0 || len(e) != 0 || len(r) != 0 {
-		t.Fatalf("nil batch partition = (%d, %d, %d), want (0, 0, 0)", len(m), len(e), len(r))
-	}
-	if m, e, r := partitionBulkAssets([]ScannedAsset{epAndorS1E1}); len(m) != 0 || len(e) != 0 || len(r) != 1 {
-		t.Fatalf("singleton batch partition = (%d, %d, %d), want (0, 0, 1)", len(m), len(e), len(r))
-	}
-
-	// 4. Duplicate episode CanonicalKey (e.g. multi-version 4K + 1080p) routes to remainder.
-	epAndorS1E1Alt := mkEp("Andor (2022)/Season 1/Andor - S01E01 - Kassa [4K].mkv")
-	if epAndorS1E1.Parsed.CanonicalKey != epAndorS1E1Alt.Parsed.CanonicalKey {
-		t.Fatalf("expected matching canonical keys for multi-version episode: %q vs %q",
-			epAndorS1E1.Parsed.CanonicalKey, epAndorS1E1Alt.Parsed.CanonicalKey)
-	}
-	if _, e, r := partitionBulkAssets([]ScannedAsset{epAndorS1E1, epAndorS1E1Alt}); len(e) != 0 || len(r) != 2 {
-		t.Fatalf("duplicate CanonicalKey partition = (%d eps, %d rem), want (0, 2)", len(e), len(r))
-	}
-
-	// 5. Duplicate non-empty RelPath routes to remainder.
-	dupPath := epAndorS1E2
-	dupPath.RelPath = epAndorS1E1.RelPath
-	if _, e, r := partitionBulkAssets([]ScannedAsset{epAndorS1E1, dupPath}); len(e) != 0 || len(r) != 2 {
-		t.Fatalf("duplicate RelPath partition = (%d eps, %d rem), want (0, 2)", len(e), len(r))
-	}
-
-	// 6. Missing SeriesCanonicalKey or CanonicalKey routes to remainder.
-	noSeriesKey := epAndorS1E2
-	noSeriesKey.Parsed.SeriesCanonicalKey = ""
-	if _, e, r := partitionBulkAssets([]ScannedAsset{epAndorS1E1, noSeriesKey}); len(e) != 0 || len(r) != 2 {
-		t.Fatalf("empty SeriesCanonicalKey partition = (%d eps, %d rem), want (0, 2)", len(e), len(r))
-	}
-	noEpKey := epAndorS1E2
-	noEpKey.Parsed.CanonicalKey = ""
-	if _, e, r := partitionBulkAssets([]ScannedAsset{epAndorS1E1, noEpKey}); len(e) != 0 || len(r) != 2 {
-		t.Fatalf("empty CanonicalKey partition = (%d eps, %d rem), want (0, 2)", len(e), len(r))
-	}
-
-	// 7. Container chapters are supported by bulk UNNEST (media_markers).
-	withChapter := epAndorS1E2
-	withChapter.Facts.Chapters = []probe.ChapterFacts{{StartMS: 0, EndMS: 60_000, Title: "Intro"}}
-	if _, e, r := partitionBulkAssets([]ScannedAsset{epAndorS1E1, withChapter}); len(e) != 2 || len(r) != 0 {
-		t.Fatalf("chapter TV batch partition = (%d eps, %d rem), want (2, 0)", len(e), len(r))
-	}
-
-	// 8. Sidecar subtitles are supported by bulk UNNEST (external media_streams).
-	withSidecar := epAndorS1E2
-	withSidecar.SidecarSubtitles = []string{"Andor (2022)/Season 1/Andor - S01E02 - That Would Be Me.en.srt"}
-	if _, e, r := partitionBulkAssets([]ScannedAsset{epAndorS1E1, withSidecar}); len(e) != 2 || len(r) != 0 {
-		t.Fatalf("sidecar TV batch partition = (%d eps, %d rem), want (2, 0)", len(e), len(r))
-	}
-
-	// 9. Mixed 1 movie + 1 episode demotes both singletons to remainder.
-	movie := ScannedAsset{
-		RelPath: "Dune (2024)/Dune (2024).mkv",
-		Parsed:  ParsePath(LibraryKindMovie, "Dune (2024)/Dune (2024).mkv"),
-	}
-	if m, e, r := partitionBulkAssets([]ScannedAsset{epAndorS1E1, movie}); len(m) != 0 || len(e) != 0 || len(r) != 2 {
-		t.Fatalf("mixed singleton batch partition = (%d movies, %d eps, %d rem), want (0, 0, 2)", len(m), len(e), len(r))
-	}
-}
-
-func TestTVBulkHierarchyDeduplicationAndOrdering(t *testing.T) {
+func TestUnifiedBulkGraphTVHierarchyAndOrdering(t *testing.T) {
 	// Deliberately construct an unsorted multi-series, multi-season batch that
 	// includes:
 	//  - multiple episodes sharing series and seasons
@@ -1830,11 +1728,29 @@ func TestTVBulkHierarchyDeduplicationAndOrdering(t *testing.T) {
 		},
 	}
 
-	if m, e, r := partitionBulkAssets(assets); len(m) != 0 || len(e) != len(assets) || len(r) != 0 {
-		t.Fatalf("expected all %d assets to partition into tvEpisodes, got (%d, %d, %d)", len(assets), len(m), len(e), len(r))
+	graph := buildIngestBatchGraph(assets)
+
+	// Partition items by level and verify strict (Level ASC, CanonicalKey ASC) lock order.
+	for i := 1; i < len(graph.items); i++ {
+		prev, cur := graph.items[i-1], graph.items[i]
+		if prev.Level > cur.Level || (prev.Level == cur.Level && prev.CanonicalKey >= cur.CanonicalKey) {
+			t.Fatalf("graph.items not strictly sorted at %d: prev=%+v cur=%+v", i, prev, cur)
+		}
 	}
 
-	series, seasons, episodes := buildTVBulkHierarchyItems(assets)
+	var series, seasons, episodes []bulkCatalogItem
+	for _, it := range graph.items {
+		switch it.Kind {
+		case ItemKindSeries:
+			series = append(series, it)
+		case ItemKindSeason:
+			seasons = append(seasons, it)
+		case ItemKindEpisode:
+			episodes = append(episodes, it)
+		default:
+			t.Fatalf("unexpected kind %q in TV batch", it.Kind)
+		}
+	}
 
 	// Series must be deduplicated to 3 and strictly sorted by CanonicalKey ASC.
 	if len(series) != 3 {
@@ -1842,8 +1758,8 @@ func TestTVBulkHierarchyDeduplicationAndOrdering(t *testing.T) {
 	}
 	wantSeriesKeys := []string{"series:andor:2022", "series:mini", "series:severance:2022"}
 	for i, want := range wantSeriesKeys {
-		if series[i].CanonicalKey != want {
-			t.Fatalf("series[%d].CanonicalKey = %q, want %q", i, series[i].CanonicalKey, want)
+		if series[i].CanonicalKey != want || series[i].Level != catalogLevelRoot {
+			t.Fatalf("series[%d] = %+v, want key=%q level=%d", i, series[i], want, catalogLevelRoot)
 		}
 	}
 	// Verify Andor was enriched with explicit title and release year from later episode.
@@ -1861,8 +1777,8 @@ func TestTVBulkHierarchyDeduplicationAndOrdering(t *testing.T) {
 	}
 	wantSeasonKeys := []string{"season:andor:2022:s01", "season:andor:2022:s02", "season:severance:2022:s01"}
 	for i, want := range wantSeasonKeys {
-		if seasons[i].CanonicalKey != want {
-			t.Fatalf("seasons[%d].CanonicalKey = %q, want %q", i, seasons[i].CanonicalKey, want)
+		if seasons[i].CanonicalKey != want || seasons[i].Level != catalogLevelSub {
+			t.Fatalf("seasons[%d] = %+v, want key=%q level=%d", i, seasons[i], want, catalogLevelSub)
 		}
 		if seasons[i].ReleaseYear != 0 {
 			t.Fatalf("seasons[%d].ReleaseYear = %d, want 0", i, seasons[i].ReleaseYear)
@@ -1876,24 +1792,15 @@ func TestTVBulkHierarchyDeduplicationAndOrdering(t *testing.T) {
 	if len(episodes) != 6 {
 		t.Fatalf("episodes count = %d, want 6", len(episodes))
 	}
-	for i := 1; i < len(episodes); i++ {
-		if episodes[i-1].CanonicalKey >= episodes[i].CanonicalKey {
-			t.Fatalf("episodes not strictly sorted at %d: %q >= %q", i, episodes[i-1].CanonicalKey, episodes[i].CanonicalKey)
-		}
-	}
 
-	// Assign synthetic DB IDs and verify Season and Episode ordering rows.
-	seriesIDs := map[string]int64{
-		"series:andor:2022":     100,
-		"series:mini":           200,
-		"series:severance:2022": 300,
-	}
-	seasonIDs := map[string]int64{
-		"season:andor:2022:s01":     1010,
-		"season:andor:2022:s02":     1020,
-		"season:severance:2022:s01": 3010,
-	}
-	epIDs := map[string]int64{
+	// Assign synthetic DB IDs and verify unified Season + Episode ordering rows.
+	itemIDByKey := map[string]int64{
+		"series:andor:2022":             100,
+		"series:mini":                   200,
+		"series:severance:2022":         300,
+		"season:andor:2022:s01":         1010,
+		"season:andor:2022:s02":         1020,
+		"season:severance:2022:s01":     3010,
 		"episode:andor:2022:s01e01":     10101,
 		"episode:andor:2022:s01e02":     10102,
 		"episode:andor:2022:s02e01":     10201,
@@ -1902,63 +1809,365 @@ func TestTVBulkHierarchyDeduplicationAndOrdering(t *testing.T) {
 		"episode:severance:2022:s01e02": 30102,
 	}
 
-	// Season orderings:
-	// - season:andor:2022:s01 (id=1010) has 2 distinct schemes: "aired" and "dvd"
-	// - season:andor:2022:s02 (id=1020) has "aired"
-	// - season:severance:2022:s01 (id=3010) has 2 episodes both "aired" -> deduplicated to 1 row
-	// Total = 4 rows, strictly sorted by (ItemID ASC, Scheme ASC).
-	seasonOrds := buildTVSeasonOrderings(assets, seriesIDs, seasonIDs)
-	if len(seasonOrds) != 4 {
-		t.Fatalf("seasonOrderings count = %d, want 4 (%+v)", len(seasonOrds), seasonOrds)
+	// Total orderings = 4 season rows + 6 episode rows = 10 rows, strictly sorted by (ItemID ASC, Scheme ASC).
+	allOrds := resolveBulkCatalogOrderings(graph.orderingSpecs, itemIDByKey)
+	if len(allOrds) != 10 {
+		t.Fatalf("resolved orderings count = %d, want 10 (%+v)", len(allOrds), allOrds)
 	}
-	for i := 1; i < len(seasonOrds); i++ {
-		prev, cur := seasonOrds[i-1], seasonOrds[i]
+	for i := 1; i < len(allOrds); i++ {
+		prev, cur := allOrds[i-1], allOrds[i]
 		if prev.ItemID > cur.ItemID || (prev.ItemID == cur.ItemID && prev.Scheme >= cur.Scheme) {
-			t.Fatalf("seasonOrderings not strictly sorted at %d: prev=%+v cur=%+v", i, prev, cur)
+			t.Fatalf("orderings not strictly sorted at %d: prev=%+v cur=%+v", i, prev, cur)
 		}
-	}
-	if seasonOrds[0].ItemID != 1010 || seasonOrds[0].Scheme != "aired" ||
-		*seasonOrds[0].ParentID != 100 || *seasonOrds[0].SeriesID != 100 ||
-		seasonOrds[0].GroupNum != 1 || seasonOrds[0].ItemNum != 1 {
-		t.Fatalf("unexpected seasonOrds[0]: %+v", seasonOrds[0])
-	}
-	if seasonOrds[1].ItemID != 1010 || seasonOrds[1].Scheme != "dvd" {
-		t.Fatalf("unexpected seasonOrds[1]: %+v", seasonOrds[1])
-	}
-	if seasonOrds[2].ItemID != 1020 || seasonOrds[2].GroupNum != 2 || seasonOrds[2].ItemNum != 2 {
-		t.Fatalf("unexpected seasonOrds[2]: %+v", seasonOrds[2])
-	}
-	if seasonOrds[3].ItemID != 3010 || *seasonOrds[3].ParentID != 300 || *seasonOrds[3].SeriesID != 300 {
-		t.Fatalf("unexpected seasonOrds[3]: %+v", seasonOrds[3])
 	}
 
-	// Episode orderings: 6 rows, strictly sorted by (ItemID ASC, Scheme ASC).
-	epOrds := buildTVEpisodeOrderings(assets, seriesIDs, seasonIDs, epIDs)
-	if len(epOrds) != 6 {
-		t.Fatalf("epOrderings count = %d, want 6 (%+v)", len(epOrds), epOrds)
+	type ordLookup struct {
+		id     int64
+		scheme string
 	}
-	for i := 1; i < len(epOrds); i++ {
-		prev, cur := epOrds[i-1], epOrds[i]
-		if prev.ItemID > cur.ItemID || (prev.ItemID == cur.ItemID && prev.Scheme >= cur.Scheme) {
-			t.Fatalf("epOrderings not strictly sorted at %d: prev=%+v cur=%+v", i, prev, cur)
-		}
+	ordMap := make(map[ordLookup]bulkCatalogOrdering, len(allOrds))
+	for _, o := range allOrds {
+		ordMap[ordLookup{id: o.ItemID, scheme: o.Scheme}] = o
 	}
-	// Verify normal episode parents to season, and seasonless episode parents directly to series.
-	epOrdByID := make(map[int64]bulkCatalogOrdering, len(epOrds))
-	for _, o := range epOrds {
-		epOrdByID[o.ItemID] = o
+
+	// Verify season orderings (including dual schemes aired + dvd on season 1010).
+	if o, ok := ordMap[ordLookup{1010, "aired"}]; !ok || o.ParentID == nil || *o.ParentID != 100 || o.SeriesID == nil || *o.SeriesID != 100 || o.GroupNum != 1 || o.ItemNum != 1 {
+		t.Fatalf("unexpected season 1010 aired ordering: %+v", o)
 	}
-	if o := epOrdByID[10101]; o.ParentID == nil || *o.ParentID != 1010 || o.SeriesID == nil || *o.SeriesID != 100 || o.GroupNum != 1 || o.ItemNum != 1 || o.Scheme != "aired" {
+	if _, ok := ordMap[ordLookup{1010, "dvd"}]; !ok {
+		t.Fatal("missing season 1010 dvd ordering")
+	}
+	if o, ok := ordMap[ordLookup{1020, "aired"}]; !ok || o.GroupNum != 2 || o.ItemNum != 2 {
+		t.Fatalf("unexpected season 1020 ordering: %+v", o)
+	}
+	if o, ok := ordMap[ordLookup{3010, "aired"}]; !ok || o.ParentID == nil || *o.ParentID != 300 || o.SeriesID == nil || *o.SeriesID != 300 {
+		t.Fatalf("unexpected season 3010 ordering: %+v", o)
+	}
+
+	// Verify episode orderings (normal episode parents to season; seasonless episode parents directly to series).
+	if o := ordMap[ordLookup{10101, "aired"}]; o.ParentID == nil || *o.ParentID != 1010 || o.SeriesID == nil || *o.SeriesID != 100 || o.GroupNum != 1 || o.ItemNum != 1 {
 		t.Fatalf("unexpected Andor S01E01 ordering: %+v", o)
 	}
-	if o := epOrdByID[10102]; o.ParentID == nil || *o.ParentID != 1010 || o.SeriesID == nil || *o.SeriesID != 100 || o.GroupNum != 1 || o.ItemNum != 2 || o.Scheme != "dvd" {
+	if o := ordMap[ordLookup{10102, "dvd"}]; o.ParentID == nil || *o.ParentID != 1010 || o.SeriesID == nil || *o.SeriesID != 100 || o.GroupNum != 1 || o.ItemNum != 2 {
 		t.Fatalf("unexpected Andor S01E02 ordering: %+v", o)
 	}
-	if o := epOrdByID[20001]; o.ParentID == nil || *o.ParentID != 200 || o.SeriesID == nil || *o.SeriesID != 200 || o.GroupNum != 0 || o.ItemNum != 1 {
+	if o := ordMap[ordLookup{20001, "aired"}]; o.ParentID == nil || *o.ParentID != 200 || o.SeriesID == nil || *o.SeriesID != 200 || o.GroupNum != 0 || o.ItemNum != 1 {
 		t.Fatalf("seasonless episode must parent directly to series (200): got %+v", o)
 	}
-	if o := epOrdByID[30102]; o.ParentID == nil || *o.ParentID != 3010 || o.SeriesID == nil || *o.SeriesID != 300 || o.Scheme != "aired" || o.GroupNum != 1 || o.ItemNum != 2 {
+	if o := ordMap[ordLookup{30102, "aired"}]; o.ParentID == nil || *o.ParentID != 3010 || o.SeriesID == nil || *o.SeriesID != 300 || o.GroupNum != 1 || o.ItemNum != 2 {
 		t.Fatalf("unexpected Severance S01E02 ordering: %+v", o)
+	}
+}
+
+func TestUnifiedBulkGraphAllMediaShapesAndColumns(t *testing.T) {
+	// Empty input produces an empty graph safely.
+	if empty := buildIngestBatchGraph(nil); len(empty.items) != 0 || len(empty.entries) != 0 || len(empty.physicalAssets) != 0 {
+		t.Fatalf("expected empty graph for nil input, got %+v", empty)
+	}
+
+	// Construct one mixed batch exercising every supported shape:
+	//  1. Flat movie with external IDs, streams, sidecar subtitle, and chapters
+	//  2. Multi-version movie (4K + 1080p) with merged external IDs
+	//  3. Multi-part movie (CD1 + CD2) sharing item & version
+	//  4. TV episode with series + season and external IDs (must attach to series)
+	//  5. TV episode without series or season and external IDs (must attach to episode, NULL parent/series)
+	//  6. Multi-episode TV file (S01E02-E03) with chapter-aligned slices
+	//  7. Music album with 2 tracks (DiscNumber/TrackNumber ordering, track external IDs, Album -> SeriesKey)
+	movieFlat := ScannedAsset{
+		RelPath: "Movies/Arrival (2016)/Arrival (2016) [tmdbid=329865].mkv",
+		Parsed:  ParsePath(LibraryKindMovie, "Movies/Arrival (2016)/Arrival (2016) [tmdbid=329865].mkv"),
+		Facts: probe.AssetFacts{
+			Container:  "mkv",
+			DurationMS: 6_960_000,
+			Streams: []probe.StreamFacts{
+				{Index: 0, Kind: probe.KindVideo, Codec: "hevc", Width: 3840, Height: 2160},
+				{Index: 1, Kind: probe.KindAudio, Codec: "aac", Channels: 6, SampleRate: 48000, Language: "eng"},
+			},
+			Chapters: []probe.ChapterFacts{
+				{StartMS: 0, EndMS: 600_000, Title: "Opening"},
+				{StartMS: 600_000, EndMS: 1_200_000, Title: "First Contact"},
+				// Duplicate start_ms overwrites previous entry deterministically.
+				{StartMS: 600_000, EndMS: 1_250_000, Title: "First Contact (Revised)"},
+			},
+		},
+		SidecarSubtitles: []string{"Movies/Arrival (2016)/Arrival (2016) [tmdbid=329865].en.srt"},
+	}
+
+	movieV4K := ScannedAsset{
+		RelPath: "Movies/Dune (2024)/Dune (2024) [tmdbid=693134] - 4K.mkv",
+		Parsed:  ParsePath(LibraryKindMovie, "Movies/Dune (2024)/Dune (2024) [tmdbid=693134] - 4K.mkv"),
+		Facts:   probe.AssetFacts{Container: "mkv", DurationMS: 9_960_000},
+	}
+	movieV1080 := ScannedAsset{
+		RelPath: "Movies/Dune (2024)/Dune (2024) [tmdbid=693134] [imdbid=TT15239678] - 1080p.mp4",
+		Parsed:  ParsePath(LibraryKindMovie, "Movies/Dune (2024)/Dune (2024) [tmdbid=693134] [imdbid=TT15239678] - 1080p.mp4"),
+		Facts:   probe.AssetFacts{Container: "mp4", DurationMS: 9_960_000},
+	}
+
+	part1 := ScannedAsset{
+		RelPath: "Movies/Matrix (1999)/Matrix (1999) - CD1.mp4",
+		Parsed:  ParsePath(LibraryKindMovie, "Movies/Matrix (1999)/Matrix (1999) - CD1.mp4"),
+		Facts:   probe.AssetFacts{Container: "mp4", DurationMS: 4_000_000},
+	}
+	part2 := ScannedAsset{
+		RelPath: "Movies/Matrix (1999)/Matrix (1999) - CD2.mp4",
+		Parsed:  ParsePath(LibraryKindMovie, "Movies/Matrix (1999)/Matrix (1999) - CD2.mp4"),
+		Facts:   probe.AssetFacts{Container: "mp4", DurationMS: 4_200_000},
+	}
+
+	tvSingle := ScannedAsset{
+		RelPath: "TV/Andor (2022) {tvdb-393189}/Season 1/Andor - S01E01 - Kassa.mkv",
+		Parsed:  ParsePath(LibraryKindTV, "TV/Andor (2022) {tvdb-393189}/Season 1/Andor - S01E01 - Kassa.mkv"),
+		Facts:   probe.AssetFacts{Container: "mkv", DurationMS: 2_520_000},
+	}
+	tvMulti := ScannedAsset{
+		RelPath: "TV/Andor (2022) {tvdb-393189}/Season 1/Andor - S01E02-E03 - Double Feature.mkv",
+		Parsed:  ParsePath(LibraryKindTV, "TV/Andor (2022) {tvdb-393189}/Season 1/Andor - S01E02-E03 - Double Feature.mkv"),
+		Facts: probe.AssetFacts{
+			Container:  "mkv",
+			DurationMS: 5_000_000,
+			Chapters: []probe.ChapterFacts{
+				{StartMS: 0, EndMS: 2_400_000, Title: "Part 1"},
+				{StartMS: 2_400_000, EndMS: 5_000_000, Title: "Part 2"},
+			},
+		},
+	}
+	tvOrphan := ScannedAsset{
+		RelPath: "TV/Standalone/Special.mkv",
+		Parsed: ParsedMedia{
+			Kind:          ItemKindEpisode,
+			CanonicalKey:  "episode:standalone:e01",
+			Title:         "Standalone Special",
+			SeasonNumber:  0,
+			EpisodeNumber: 1,
+			ExternalIDs:   map[string]string{"tmdb": "999001"},
+		},
+		Facts: probe.AssetFacts{Container: "mkv", DurationMS: 1_800_000},
+	}
+
+	track1 := ScannedAsset{
+		RelPath: "Music/Daft Punk/Discovery/01 - One More Time.flac",
+		Parsed: ParsedMedia{
+			Kind:              ItemKindTrack,
+			CanonicalKey:      "track:daft:discovery:1:1",
+			Title:             "One More Time",
+			SortTitle:         "one more time",
+			AlbumCanonicalKey: "album:daft:discovery",
+			AlbumTitle:        "Discovery",
+			AlbumSortTitle:    "discovery",
+			DiscNumber:        1,
+			TrackNumber:       1,
+			ReleaseYear:       2001,
+			ExternalIDs:       map[string]string{"musicbrainz": "mb-track-1"},
+		},
+		Facts: probe.AssetFacts{Container: "flac", DurationMS: 320_000},
+	}
+	track2 := ScannedAsset{
+		RelPath: "Music/Daft Punk/Discovery/02 - Aerodynamic.flac",
+		Parsed: ParsedMedia{
+			Kind:              ItemKindTrack,
+			CanonicalKey:      "track:daft:discovery:1:2",
+			Title:             "Aerodynamic",
+			SortTitle:         "aerodynamic",
+			AlbumCanonicalKey: "album:daft:discovery",
+			AlbumTitle:        "Discovery",
+			AlbumSortTitle:    "discovery",
+			DiscNumber:        1,
+			TrackNumber:       2,
+			ReleaseYear:       2001,
+		},
+		Facts: probe.AssetFacts{Container: "flac", DurationMS: 212_000},
+	}
+
+	graph := buildIngestBatchGraph([]ScannedAsset{
+		track2, movieV4K, tvMulti, part2, movieFlat, tvOrphan, movieV1080, track1, tvSingle, part1,
+	})
+
+	// 10 physical files -> 10 physicalAssets sorted strictly by RelPath ASC.
+	if len(graph.physicalAssets) != 10 {
+		t.Fatalf("physicalAssets = %d, want 10", len(graph.physicalAssets))
+	}
+	for i := 1; i < len(graph.physicalAssets); i++ {
+		if graph.physicalAssets[i-1].Asset.RelPath >= graph.physicalAssets[i].Asset.RelPath {
+			t.Fatalf("physicalAssets not sorted by RelPath ASC at %d: %q >= %q",
+				i, graph.physicalAssets[i-1].Asset.RelPath, graph.physicalAssets[i].Asset.RelPath)
+		}
+	}
+
+	// 10 physical files where tvMulti expands to 2 episodes -> 11 logical entries.
+	if len(graph.entries) != 11 {
+		t.Fatalf("logical entries = %d, want 11", len(graph.entries))
+	}
+
+	// Verify catalog items count & level ordering:
+	//   Root (level 0): 1 album (album:daft:discovery) + 1 series (series:ext:tvdb:393189) = 2
+	//   Sub  (level 1): 1 season (season:ext:tvdb:393189:s01) = 1
+	//   Leaf (level 2): 3 movies (arrival, dune, matrix) + 4 episodes (s01e01, s01e02, s01e03, standalone) + 2 tracks = 9
+	//   Total = 12 unique catalog_items.
+	if len(graph.items) != 12 {
+		t.Fatalf("graph.items = %d, want 12 (%+v)", len(graph.items), graph.items)
+	}
+	itemIDByKey := make(map[string]int64, len(graph.items))
+	for i, it := range graph.items {
+		itemIDByKey[it.CanonicalKey] = int64(1000 + i)
+		if i > 0 {
+			prev := graph.items[i-1]
+			if prev.Level > it.Level || (prev.Level == it.Level && prev.CanonicalKey >= it.CanonicalKey) {
+				t.Fatalf("items not sorted by (Level, CanonicalKey) at %d: prev=%+v cur=%+v", i, prev, it)
+			}
+		}
+	}
+
+	// Verify external IDs target & merging:
+	//  - Dune movie merges tmdb=693134 + imdb=tt15239678 (lowercased!)
+	//  - Andor episode attaches tvdb=393189 to series item (NOT episode)
+	//  - Standalone orphan episode attaches tmdb=999001 to episode item itself
+	//  - Music track attaches musicbrainz=mb-track-1 to track item
+	extByItem := resolveBulkExternalIDs(graph.externalIDsByKey, itemIDByKey)
+	duneID := itemIDByKey[movieV4K.Parsed.CanonicalKey]
+	if extByItem[duneID]["tmdb"] != "693134" || extByItem[duneID]["imdb"] != "tt15239678" {
+		t.Fatalf("Dune merged external IDs = %v, want tmdb=693134 imdb=tt15239678", extByItem[duneID])
+	}
+	andorSeriesID := itemIDByKey[tvSingle.Parsed.SeriesCanonicalKey]
+	if extByItem[andorSeriesID]["tvdb"] != "393189" {
+		t.Fatalf("Andor series external IDs = %v, want tvdb=393189", extByItem[andorSeriesID])
+	}
+	if _, onEp := extByItem[itemIDByKey[tvSingle.Parsed.CanonicalKey]]; onEp {
+		t.Fatal("TV episode with series should attach external IDs to series, not episode")
+	}
+	if extByItem[itemIDByKey["episode:standalone:e01"]]["tmdb"] != "999001" {
+		t.Fatalf("standalone episode external IDs = %v, want tmdb=999001", extByItem[itemIDByKey["episode:standalone:e01"]])
+	}
+	if extByItem[itemIDByKey["track:daft:discovery:1:1"]]["musicbrainz"] != "mb-track-1" {
+		t.Fatalf("track external IDs = %v, want musicbrainz=mb-track-1", extByItem[itemIDByKey["track:daft:discovery:1:1"]])
+	}
+
+	// Verify catalog_orderings cover season (1), episodes (4, incl. orphan with NULL parent/series), and music tracks (2) = 7 rows.
+	orderings := resolveBulkCatalogOrderings(graph.orderingSpecs, itemIDByKey)
+	if len(orderings) != 7 {
+		t.Fatalf("orderings = %d, want 7 (%+v)", len(orderings), orderings)
+	}
+	ordByItem := make(map[int64]bulkCatalogOrdering, len(orderings))
+	for _, o := range orderings {
+		ordByItem[o.ItemID] = o
+	}
+	if o := ordByItem[itemIDByKey["episode:standalone:e01"]]; o.ParentID != nil || o.SeriesID != nil || o.ItemNum != 1 {
+		t.Fatalf("orphan episode ordering should have nil parent/series: %+v", o)
+	}
+	albumID := itemIDByKey["album:daft:discovery"]
+	if o := ordByItem[itemIDByKey["track:daft:discovery:1:2"]]; o.ParentID == nil || *o.ParentID != albumID || o.SeriesID == nil || *o.SeriesID != albumID || o.GroupNum != 1 || o.ItemNum != 2 {
+		t.Fatalf("track 2 ordering = %+v, want parent/series=%d disc=1 track=2", o, albumID)
+	}
+
+	// Verify playable_segments across multi-episode (chapter slices, part_index=0),
+	// multi-part (part_index=1 & 2 on same version), and multi-version (distinct versions).
+	versionIDByKey := make(map[versionCacheKey]int64)
+	nextVerID := int64(2000)
+	for _, e := range graph.entries {
+		vk := versionCacheKey{itemID: itemIDByKey[e.ItemKey], label: e.VersionLabel}
+		if _, ok := versionIDByKey[vk]; !ok {
+			nextVerID++
+			versionIDByKey[vk] = nextVerID
+		}
+	}
+	// Matrix CD1 + CD2 share 1 version; Dune 4K + 1080p get 2 distinct versions.
+	matrixID := itemIDByKey[part1.Parsed.CanonicalKey]
+	if len(versionIDByKey) != 10 {
+		t.Fatalf("distinct versions = %d, want 10 (11 entries minus 1 shared Matrix version)", len(versionIDByKey))
+	}
+	if versionIDByKey[versionCacheKey{itemID: duneID, label: "4K"}] == versionIDByKey[versionCacheKey{itemID: duneID, label: "1080p"}] {
+		t.Fatal("multi-version Dune must resolve to two distinct version IDs")
+	}
+
+	assetIDByPath := make(map[string]int64, len(graph.physicalAssets))
+	revByPath := make(map[string]int32, len(graph.physicalAssets))
+	physAssets := make([]ScannedAsset, len(graph.physicalAssets))
+	for i, pa := range graph.physicalAssets {
+		assetIDByPath[pa.Asset.RelPath] = int64(3000 + i)
+		revByPath[pa.Asset.RelPath] = 1
+		physAssets[i] = pa.Asset
+	}
+
+	segs := buildBulkPlayableSegments(graph.entries, itemIDByKey, versionIDByKey, assetIDByPath)
+	if len(segs) != 11 {
+		t.Fatalf("playable_segments = %d, want 11", len(segs))
+	}
+	for i := 1; i < len(segs); i++ {
+		if segs[i-1].VersionID > segs[i].VersionID ||
+			(segs[i-1].VersionID == segs[i].VersionID && segs[i-1].PartIndex >= segs[i].PartIndex) {
+			t.Fatalf("playable_segments not sorted by (VersionID, PartIndex) at %d: %+v >= %+v", i, segs[i-1], segs[i])
+		}
+	}
+	// Multi-episode S01E02 & S01E03 share the same physical asset ID with chapter-aligned non-overlapping windows.
+	ep2Key := ExpandMultiEpisodeParsed(tvMulti.Parsed, 2).CanonicalKey
+	ep3Key := ExpandMultiEpisodeParsed(tvMulti.Parsed, 3).CanonicalKey
+	ep2Ver := versionIDByKey[versionCacheKey{itemID: itemIDByKey[ep2Key], label: DefaultVersionLabel}]
+	ep3Ver := versionIDByKey[versionCacheKey{itemID: itemIDByKey[ep3Key], label: DefaultVersionLabel}]
+	multiAssetID := assetIDByPath[tvMulti.RelPath]
+	var ep2Seg, ep3Seg bulkPlayableSegment
+	var matrixParts []int
+	matrixVer := versionIDByKey[versionCacheKey{itemID: matrixID, label: DefaultVersionLabel}]
+	for _, s := range segs {
+		switch s.VersionID {
+		case ep2Ver:
+			ep2Seg = s
+		case ep3Ver:
+			ep3Seg = s
+		case matrixVer:
+			matrixParts = append(matrixParts, s.PartIndex)
+		}
+	}
+	if ep2Seg.AssetID != multiAssetID || ep2Seg.PartIndex != 0 || ep2Seg.StartMS != 0 || ep2Seg.EndMS != 2_400_000 {
+		t.Fatalf("unexpected multi-ep E02 segment: %+v", ep2Seg)
+	}
+	if ep3Seg.AssetID != multiAssetID || ep3Seg.PartIndex != 0 || ep3Seg.StartMS != 2_400_000 || ep3Seg.EndMS != 5_000_000 {
+		t.Fatalf("unexpected multi-ep E03 segment: %+v", ep3Seg)
+	}
+	if !slices.Equal(matrixParts, []int{1, 2}) {
+		t.Fatalf("multi-part Matrix segment part indices = %v, want [1 2]", matrixParts)
+	}
+
+	// Verify streams (2 embedded + 1 external sidecar on Arrival) and chapters (2 deduped on Arrival + 2 on tvMulti = 4).
+	streamCols, _, _ := buildBulkMediaStreamColumns(physAssets, assetIDByPath, revByPath)
+	if len(streamCols.assetIDs) != 3 || len(streamCols.blobKeys) != 3 {
+		t.Fatalf("streamCols len = %d (blobKeys=%d), want 3", len(streamCols.assetIDs), len(streamCols.blobKeys))
+	}
+	if !streamCols.isExternal[2] || streamCols.indices[2] != 2 || streamCols.languages[2] != "en" {
+		t.Fatalf("unexpected external sidecar stream row: idx=%d ext=%v lang=%q", streamCols.indices[2], streamCols.isExternal[2], streamCols.languages[2])
+	}
+
+	// Verify buildProbedMediaStreamColumns preserves external blob_key and re-indexes past embedded streams.
+	probedCols := buildProbedMediaStreamColumns(
+		999,
+		[]probe.StreamFacts{{Index: 0, Kind: probe.KindVideo, Codec: "hevc"}, {Index: 2, Kind: probe.KindAudio, Codec: "eac3"}},
+		[]preservedExternalStream{{kind: "subtitle", codec: "ass", language: "zh", title: "Chinese", isForced: true, blobKey: "subs/999/zh.ass"}},
+	)
+	if len(probedCols.assetIDs) != 3 || probedCols.indices[2] != 3 || !probedCols.isExternal[2] || probedCols.blobKeys[2] != "subs/999/zh.ass" {
+		t.Fatalf("unexpected probedCols external stream: indices=%v ext=%v blobKeys=%v", probedCols.indices, probedCols.isExternal, probedCols.blobKeys)
+	}
+
+	chapCols := buildBulkChapterColumns(physAssets, assetIDByPath)
+	if len(chapCols.assetIDs) != 4 {
+		t.Fatalf("chapCols len = %d, want 4", len(chapCols.assetIDs))
+	}
+	arrivalAssetID := assetIDByPath[movieFlat.RelPath]
+	foundRevised := false
+	for i := range chapCols.assetIDs {
+		if chapCols.assetIDs[i] == arrivalAssetID && chapCols.startMS[i] == 600_000 {
+			if chapCols.endMS[i] != 1_250_000 || chapCols.titles[i] != "First Contact (Revised)" {
+				t.Fatalf("duplicate chapter start_ms not overwritten: end=%d title=%q", chapCols.endMS[i], chapCols.titles[i])
+			}
+			foundRevised = true
+		}
+	}
+	if !foundRevised {
+		t.Fatal("missing Arrival revised chapter at 600_000ms")
+	}
+
+	// Verify duplicate RelPath in a single batch is safely deduplicated in physicalAssets.
+	dupGraph := buildIngestBatchGraph([]ScannedAsset{movieFlat, movieFlat})
+	if len(dupGraph.physicalAssets) != 1 {
+		t.Fatalf("duplicate RelPath physicalAssets = %d, want 1", len(dupGraph.physicalAssets))
 	}
 }
 
@@ -2305,7 +2514,7 @@ func TestScannerParallelRelocationAndSidecarChangeDetection(t *testing.T) {
 }
 
 func TestMultiEpisodeSpanSliceComputationAndExpansion(t *testing.T) {
-	// 1. ParsePath extracts S01E01-E02 multi-episode span and bulk TV upsert excludes it.
+	// 1. ParsePath extracts S01E01-E02 multi-episode span and unified bulk graph expands it natively.
 	parsed := ParsePath(LibraryKindTV, "My Show/Season 01/My.Show.S01E01-E02.mkv")
 	if parsed.Kind != ItemKindEpisode || parsed.SeasonNumber != 1 || parsed.EpisodeNumber != 1 || parsed.EndEpisodeNumber != 2 {
 		t.Fatalf("unexpected parsed multi-episode: %+v", parsed)
@@ -2315,11 +2524,18 @@ func TestMultiEpisodeSpanSliceComputationAndExpansion(t *testing.T) {
 	}
 
 	single := ParsePath(LibraryKindTV, "My Show/Season 01/My.Show.S01E03.mkv")
-	if _, eps, rem := partitionBulkAssets([]ScannedAsset{
-		{RelPath: parsed.RelPath, Parsed: parsed},
-		{RelPath: single.RelPath, Parsed: single},
-	}); len(eps) != 0 || len(rem) != 2 {
-		t.Fatalf("partitionBulkAssets must exclude multi-episode assets, got (%d eps, %d rem)", len(eps), len(rem))
+	graph := buildIngestBatchGraph([]ScannedAsset{
+		{RelPath: parsed.RelPath, Parsed: parsed, Facts: probe.AssetFacts{DurationMS: 5_400_000}},
+		{RelPath: single.RelPath, Parsed: single, Facts: probe.AssetFacts{DurationMS: 2_700_000}},
+	})
+	if len(graph.physicalAssets) != 2 || len(graph.entries) != 3 {
+		t.Fatalf("unified bulk graph for multi-ep + single = (%d physical, %d entries), want (2, 3)",
+			len(graph.physicalAssets), len(graph.entries))
+	}
+	if graph.entries[0].RelPath != parsed.RelPath || graph.entries[1].RelPath != parsed.RelPath ||
+		graph.entries[0].EpisodeNumber != 1 || graph.entries[1].EpisodeNumber != 2 ||
+		graph.entries[0].SegmentEndMS != 2_700_000 || graph.entries[1].SegmentStartMS != 2_700_000 {
+		t.Fatalf("unexpected expanded multi-episode graph entries: %+v", graph.entries[:2])
 	}
 
 	// 2. Span capping: <= maxMultiEpisodeSpan allowed, > maxMultiEpisodeSpan clamped to 1.
@@ -2635,24 +2851,28 @@ func TestExternalIDCanonicalMatchingAndPersistence(t *testing.T) {
 	}
 }
 
-func TestPartitionBulkAssetsMixedAndMultiVersion(t *testing.T) {
+func TestUnifiedBulkGraphMixedAndMultiVersion(t *testing.T) {
 	m1 := ScannedAsset{RelPath: "m1.mkv", Parsed: ParsedMedia{Kind: ItemKindMovie, CanonicalKey: "movie:m1"}}
 	m2 := ScannedAsset{RelPath: "m2.mkv", Parsed: ParsedMedia{Kind: ItemKindMovie, CanonicalKey: "movie:m2"}}
-	mv1 := ScannedAsset{RelPath: "mv-1080p.mkv", Parsed: ParsedMedia{Kind: ItemKindMovie, CanonicalKey: "movie:dup"}}
-	mv2 := ScannedAsset{RelPath: "mv-4k.mkv", Parsed: ParsedMedia{Kind: ItemKindMovie, CanonicalKey: "movie:dup"}}
+	mv1 := ScannedAsset{RelPath: "mv-1080p.mkv", Parsed: ParsedMedia{Kind: ItemKindMovie, CanonicalKey: "movie:dup", VersionLabel: "1080p"}}
+	mv2 := ScannedAsset{RelPath: "mv-4k.mkv", Parsed: ParsedMedia{Kind: ItemKindMovie, CanonicalKey: "movie:dup", VersionLabel: "4K"}}
 	ep1 := ScannedAsset{RelPath: "s1e1.mkv", Parsed: ParsedMedia{Kind: ItemKindEpisode, CanonicalKey: "ep:s:1:1", SeriesCanonicalKey: "series:s", SeasonNumber: 1, EpisodeNumber: 1}}
 	ep2 := ScannedAsset{RelPath: "s1e2.mkv", Parsed: ParsedMedia{Kind: ItemKindEpisode, CanonicalKey: "ep:s:1:2", SeriesCanonicalKey: "series:s", SeasonNumber: 1, EpisodeNumber: 2}}
 	epMulti := ScannedAsset{RelPath: "s1e3e4.mkv", Parsed: ParsedMedia{Kind: ItemKindEpisode, CanonicalKey: "ep:s:1:3", SeriesCanonicalKey: "series:s", SeasonNumber: 1, EpisodeNumber: 3, EndEpisodeNumber: 4}}
 
-	movies, eps, rem := partitionBulkAssets([]ScannedAsset{m1, m2, mv1, mv2, ep1, ep2, epMulti})
-	if len(movies) != 2 || len(eps) != 2 || len(rem) != 3 {
-		t.Fatalf("partitionBulkAssets counts = (%d movies, %d eps, %d rem), want (2, 2, 3)", len(movies), len(eps), len(rem))
+	graph := buildIngestBatchGraph([]ScannedAsset{m1, m2, mv1, mv2, ep1, ep2, epMulti})
+	// 7 physical files, 8 logical entries (epMulti expands to ep 3 & 4),
+	// 8 catalog items (1 series + 3 unique movies + 4 episodes).
+	if len(graph.physicalAssets) != 7 || len(graph.entries) != 8 || len(graph.items) != 8 {
+		t.Fatalf("unified graph counts = (%d phys, %d entries, %d items), want (7, 8, 8)",
+			len(graph.physicalAssets), len(graph.entries), len(graph.items))
 	}
 
-	// Single unique movie alongside 2 episodes folds the singleton movie into remainder.
-	movies2, eps2, rem2 := partitionBulkAssets([]ScannedAsset{m1, ep1, ep2})
-	if len(movies2) != 0 || len(eps2) != 2 || len(rem2) != 1 {
-		t.Fatalf("singleton partition counts = (%d, %d, %d), want (0, 2, 1)", len(movies2), len(eps2), len(rem2))
+	// Single unique movie alongside 2 episodes also flows cleanly through the same unified graph.
+	graph2 := buildIngestBatchGraph([]ScannedAsset{m1, ep1, ep2})
+	if len(graph2.physicalAssets) != 3 || len(graph2.entries) != 3 || len(graph2.items) != 4 {
+		t.Fatalf("mixed singleton graph counts = (%d phys, %d entries, %d items), want (3, 3, 4)",
+			len(graph2.physicalAssets), len(graph2.entries), len(graph2.items))
 	}
 }
 

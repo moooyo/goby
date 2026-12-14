@@ -8,14 +8,44 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/moooyo/goby/internal/kernel/probe"
 	"github.com/moooyo/goby/internal/platform/pg"
 )
 
+// maxBulkUnnestRows bounds per-statement UNNEST array sizes so even unusually
+// large direct UpsertBatch calls stay bounded in parameter count and memory
+// while normal Scanner batches (default 512 assets) flush in one RTT per table.
+const maxBulkUnnestRows = 4096
+
+type catalogItemLevel uint8
+
+const (
+	catalogLevelRoot catalogItemLevel = 0 // series, album
+	catalogLevelSub  catalogItemLevel = 1 // season
+	catalogLevelLeaf catalogItemLevel = 2 // movie, episode, track, other
+)
+
 type bulkCatalogItem struct {
+	Level        catalogItemLevel
+	Kind         string
 	CanonicalKey string
 	Title        string
 	SortTitle    string
 	ReleaseYear  int16
+}
+
+type bulkOrderingSpec struct {
+	ItemKey   string
+	Scheme    string
+	ParentKey string
+	SeriesKey string
+	GroupNum  int
+	ItemNum   int
+}
+
+type orderingSpecKey struct {
+	itemKey string
+	scheme  string
 }
 
 type bulkCatalogOrdering struct {
@@ -27,408 +57,545 @@ type bulkCatalogOrdering struct {
 	ItemNum  int
 }
 
-type orderingKey struct {
-	itemID int64
-	scheme string
+type bulkPlayableSegment struct {
+	VersionID int64
+	PartIndex int
+	AssetID   int64
+	StartMS   int64
+	EndMS     int64
 }
 
-// partitionBulkAssets splits a sorted batch into disjoint homogeneous bulk
-// slices (flat movies and single-episode TV assets with unique canonical keys
-// and paths) plus any remainder (multi-version duplicates, multi-episode files,
-// music tracks, or singletons) so mixed libraries still execute bulk UNNEST.
-func partitionBulkAssets(assets []ScannedAsset) (flatMovies, tvEpisodes, remainder []ScannedAsset) {
-	if len(assets) < 2 {
-		return nil, nil, assets
-	}
-	keyCounts := make(map[string]int, len(assets))
-	pathCounts := make(map[string]int, len(assets))
-	for _, a := range assets {
-		if a.Parsed.CanonicalKey != "" {
-			keyCounts[a.Parsed.CanonicalKey]++
-		}
-		if a.RelPath != "" {
-			pathCounts[a.RelPath]++
-		}
-	}
-	for _, a := range assets {
-		uniqueKey := a.Parsed.CanonicalKey != "" && keyCounts[a.Parsed.CanonicalKey] == 1
-		uniquePath := a.RelPath == "" || pathCounts[a.RelPath] == 1
-		if uniqueKey && uniquePath {
-			switch a.Parsed.Kind {
-			case ItemKindMovie:
-				flatMovies = append(flatMovies, a)
-				continue
-			case ItemKindEpisode:
-				if a.Parsed.SeriesCanonicalKey != "" && a.Parsed.EndEpisodeNumber <= a.Parsed.EpisodeNumber {
-					tvEpisodes = append(tvEpisodes, a)
-					continue
-				}
-			}
-		}
-		remainder = append(remainder, a)
-	}
-	if len(flatMovies) == 1 {
-		remainder = append(remainder, flatMovies[0])
-		flatMovies = nil
-	}
-	if len(tvEpisodes) == 1 {
-		remainder = append(remainder, tvEpisodes[0])
-		tvEpisodes = nil
-	}
-	return flatMovies, tvEpisodes, remainder
+type bulkLogicalEntry struct {
+	RelPath        string
+	ItemKey        string
+	SeriesKey      string
+	SeasonKey      string
+	VersionLabel   string
+	PartIndex      int
+	SegmentStartMS int64
+	SegmentEndMS   int64
+	EpisodeNumber  int
 }
 
-// hasEpisodeSeason matches upsertHierarchy's exact condition for creating a
-// season catalog_item and parenting the episode under it.
-func hasEpisodeSeason(p ParsedMedia) bool {
-	return p.SeasonCanonicalKey != ""
+type bulkPhysicalAsset struct {
+	Asset               ScannedAsset
+	PrimaryItemKey      string
+	PrimaryVersionLabel string
 }
 
-// buildTVBulkHierarchyItems deduplicates unique series and seasons and returns
-// deterministically sorted (by CanonicalKey ASC) bulkCatalogItem slices so
-// concurrent workers scanning overlapping series/seasons lock rows in the same
-// order and never deadlock.
-func buildTVBulkHierarchyItems(assets []ScannedAsset) (series, seasons, episodes []bulkCatalogItem) {
-	seriesByKey := make(map[string]bulkCatalogItem)
-	seriesHasExplicitTitle := make(map[string]bool)
-	seasonByKey := make(map[string]bulkCatalogItem)
-	episodes = make([]bulkCatalogItem, 0, len(assets))
+type ingestBatchGraph struct {
+	items            []bulkCatalogItem
+	orderingSpecs    []bulkOrderingSpec
+	externalIDsByKey map[string]map[string]string
+	physicalAssets   []bulkPhysicalAsset
+	entries          []bulkLogicalEntry
+}
 
-	for _, a := range assets {
-		p := a.Parsed
+// buildIngestBatchGraph constructs the complete, deduplicated, deterministically
+// sorted persistence graph for any IngestBatch (flat movies, TV episodes with or
+// without seasons, music albums/tracks, multi-episode files, multi-part files,
+// multi-version items, external IDs, streams, and chapters).
+func buildIngestBatchGraph(assets []ScannedAsset) ingestBatchGraph {
+	if len(assets) == 0 {
+		return ingestBatchGraph{}
+	}
 
-		// Series (deduplicated by SeriesCanonicalKey).
-		sTitle := p.SeriesTitle
-		explicitTitle := sTitle != ""
-		if sTitle == "" {
-			sTitle = p.Title
+	// Process assets in deterministic canonical order to eliminate cross-transaction
+	// row-lock inversion when multiple batches execute concurrently.
+	sorted := make([]ScannedAsset, len(assets))
+	copy(sorted, assets)
+	sort.Slice(sorted, func(i, j int) bool {
+		if sorted[i].Parsed.CanonicalKey != sorted[j].Parsed.CanonicalKey {
+			return sorted[i].Parsed.CanonicalKey < sorted[j].Parsed.CanonicalKey
 		}
-		if sTitle == "" {
-			sTitle = p.SeriesCanonicalKey
-		}
-		sSort := p.SeriesSortTitle
-		if sSort == "" {
-			sSort = makeSortTitle(sTitle)
-		}
-		if existing, ok := seriesByKey[p.SeriesCanonicalKey]; ok {
-			if !seriesHasExplicitTitle[p.SeriesCanonicalKey] && explicitTitle {
-				existing.Title = sTitle
-				existing.SortTitle = sSort
-				seriesHasExplicitTitle[p.SeriesCanonicalKey] = true
-			}
-			if existing.ReleaseYear == 0 && p.ReleaseYear > 0 {
-				existing.ReleaseYear = p.ReleaseYear
-			}
-			seriesByKey[p.SeriesCanonicalKey] = existing
-		} else {
-			seriesByKey[p.SeriesCanonicalKey] = bulkCatalogItem{
-				CanonicalKey: p.SeriesCanonicalKey,
-				Title:        sTitle,
-				SortTitle:    sSort,
-				ReleaseYear:  p.ReleaseYear,
-			}
-			seriesHasExplicitTitle[p.SeriesCanonicalKey] = explicitTitle
-		}
+		return sorted[i].RelPath < sorted[j].RelPath
+	})
 
-		// Season (deduplicated by SeasonCanonicalKey when present).
-		if hasEpisodeSeason(p) {
-			if _, ok := seasonByKey[p.SeasonCanonicalKey]; !ok {
-				seasonTitle := p.SeasonTitle
-				if seasonTitle == "" {
-					seasonTitle = fmt.Sprintf("Season %d", p.SeasonNumber)
+	itemsByKey := make(map[string]bulkCatalogItem, len(sorted))
+	itemHasExplicitTitle := make(map[string]bool, len(sorted))
+	orderingSpecsByKey := make(map[orderingSpecKey]bulkOrderingSpec)
+	var extByKey map[string]map[string]string
+	physByPath := make(map[string]int, len(sorted))
+	physList := make([]bulkPhysicalAsset, 0, len(sorted))
+	entries := make([]bulkLogicalEntry, 0, len(sorted))
+
+	addItem := func(level catalogItemLevel, kind, key, rawTitle, fallbackTitle, rawSort string, explicitTitle bool, year int16) {
+		title := rawTitle
+		if title == "" {
+			title = fallbackTitle
+		}
+		if title == "" {
+			title = key
+		}
+		sortTitle := rawSort
+		if sortTitle == "" {
+			sortTitle = makeSortTitle(title)
+		}
+		if existing, ok := itemsByKey[key]; ok {
+			if !itemHasExplicitTitle[key] && explicitTitle {
+				existing.Title = title
+				existing.SortTitle = sortTitle
+				itemHasExplicitTitle[key] = true
+			}
+			if existing.ReleaseYear == 0 && year > 0 {
+				existing.ReleaseYear = year
+			}
+			itemsByKey[key] = existing
+			return
+		}
+		itemsByKey[key] = bulkCatalogItem{
+			Level:        level,
+			Kind:         kind,
+			CanonicalKey: key,
+			Title:        title,
+			SortTitle:    sortTitle,
+			ReleaseYear:  year,
+		}
+		itemHasExplicitTitle[key] = explicitTitle
+	}
+
+	addOrdering := func(itemKey, scheme, parentKey, seriesKey string, groupNum, itemNum int) {
+		k := orderingSpecKey{itemKey: itemKey, scheme: scheme}
+		if _, dup := orderingSpecsByKey[k]; dup {
+			return
+		}
+		orderingSpecsByKey[k] = bulkOrderingSpec{
+			ItemKey:   itemKey,
+			Scheme:    scheme,
+			ParentKey: parentKey,
+			SeriesKey: seriesKey,
+			GroupNum:  groupNum,
+			ItemNum:   itemNum,
+		}
+	}
+
+	addExternalIDs := func(targetKey string, raw map[string]string) {
+		norm := normalizeExternalIDs(raw)
+		if len(norm) == 0 {
+			return
+		}
+		if extByKey == nil {
+			extByKey = make(map[string]map[string]string)
+		}
+		cur := extByKey[targetKey]
+		if cur == nil {
+			extByKey[targetKey] = norm
+			return
+		}
+		for p, id := range norm {
+			cur[p] = id
+		}
+	}
+
+	addHierarchy := func(p ParsedMedia) (seriesKey, seasonKey string) {
+		scheme := normalizeOrderingScheme(p.OrderingScheme)
+		switch p.Kind {
+		case ItemKindEpisode:
+			if p.SeriesCanonicalKey != "" {
+				addItem(
+					catalogLevelRoot, ItemKindSeries, p.SeriesCanonicalKey,
+					p.SeriesTitle, p.Title, p.SeriesSortTitle, p.SeriesTitle != "", p.ReleaseYear,
+				)
+				seriesKey = p.SeriesCanonicalKey
+			}
+			if p.SeasonCanonicalKey != "" {
+				seasonFallback := fmt.Sprintf("Season %d", p.SeasonNumber)
+				seasonSort := fmt.Sprintf("Season %04d", p.SeasonNumber)
+				addItem(
+					catalogLevelSub, ItemKindSeason, p.SeasonCanonicalKey,
+					p.SeasonTitle, seasonFallback, seasonSort, p.SeasonTitle != "", 0,
+				)
+				seasonKey = p.SeasonCanonicalKey
+				addOrdering(p.SeasonCanonicalKey, scheme, seriesKey, seriesKey, p.SeasonNumber, p.SeasonNumber)
+			}
+			addItem(
+				catalogLevelLeaf, ItemKindEpisode, p.CanonicalKey,
+				p.Title, p.CanonicalKey, p.SortTitle, p.Title != "", p.ReleaseYear,
+			)
+			epParent := seasonKey
+			if epParent == "" {
+				epParent = seriesKey
+			}
+			addOrdering(p.CanonicalKey, scheme, epParent, seriesKey, p.SeasonNumber, p.EpisodeNumber)
+			if len(p.ExternalIDs) > 0 {
+				targetKey := seriesKey
+				if targetKey == "" {
+					targetKey = p.CanonicalKey
 				}
-				seasonByKey[p.SeasonCanonicalKey] = bulkCatalogItem{
-					CanonicalKey: p.SeasonCanonicalKey,
-					Title:        seasonTitle,
-					SortTitle:    fmt.Sprintf("Season %04d", p.SeasonNumber),
-					ReleaseYear:  0,
-				}
+				addExternalIDs(targetKey, p.ExternalIDs)
 			}
+			return seriesKey, seasonKey
+
+		case ItemKindTrack:
+			if p.AlbumCanonicalKey != "" {
+				addItem(
+					catalogLevelRoot, ItemKindAlbum, p.AlbumCanonicalKey,
+					p.AlbumTitle, p.Title, p.AlbumSortTitle, p.AlbumTitle != "", p.ReleaseYear,
+				)
+				seriesKey = p.AlbumCanonicalKey
+			}
+			addItem(
+				catalogLevelLeaf, ItemKindTrack, p.CanonicalKey,
+				p.Title, p.CanonicalKey, p.SortTitle, p.Title != "", p.ReleaseYear,
+			)
+			if seriesKey != "" {
+				addOrdering(p.CanonicalKey, scheme, seriesKey, seriesKey, p.DiscNumber, p.TrackNumber)
+			}
+			if len(p.ExternalIDs) > 0 {
+				addExternalIDs(p.CanonicalKey, p.ExternalIDs)
+			}
+			return seriesKey, ""
+
+		default:
+			kind := normalizeCatalogKind(p.Kind)
+			addItem(
+				catalogLevelLeaf, kind, p.CanonicalKey,
+				p.Title, p.CanonicalKey, p.SortTitle, p.Title != "", p.ReleaseYear,
+			)
+			if len(p.ExternalIDs) > 0 {
+				addExternalIDs(p.CanonicalKey, p.ExternalIDs)
+			}
+			return "", ""
+		}
+	}
+
+	registerPhysicalAsset := func(asset ScannedAsset, primaryItemKey, primaryVersionLabel string) {
+		pa := bulkPhysicalAsset{
+			Asset:               asset,
+			PrimaryItemKey:      primaryItemKey,
+			PrimaryVersionLabel: primaryVersionLabel,
+		}
+		if idx, exists := physByPath[asset.RelPath]; exists {
+			physList[idx] = pa
+			return
+		}
+		physByPath[asset.RelPath] = len(physList)
+		physList = append(physList, pa)
+	}
+
+	for _, asset := range sorted {
+		label := asset.Parsed.VersionLabel
+		if label == "" {
+			label = DefaultVersionLabel
 		}
 
-		// Episode.
-		epTitle := p.Title
-		if epTitle == "" {
-			epTitle = p.CanonicalKey
+		if span := MultiEpisodeSpan(asset.Parsed); span > 1 {
+			slices := ComputeMultiEpisodeSlices(asset.Facts.DurationMS, asset.Facts.Chapters, span)
+			for i := 0; i < span; i++ {
+				ep := asset.Parsed.EpisodeNumber + i
+				epParsed := ExpandMultiEpisodeParsed(asset.Parsed, ep)
+				seriesKey, seasonKey := addHierarchy(epParsed)
+				if i == 0 {
+					registerPhysicalAsset(asset, epParsed.CanonicalKey, label)
+				}
+				entries = append(entries, bulkLogicalEntry{
+					RelPath:        asset.RelPath,
+					ItemKey:        epParsed.CanonicalKey,
+					SeriesKey:      seriesKey,
+					SeasonKey:      seasonKey,
+					VersionLabel:   label,
+					PartIndex:      0,
+					SegmentStartMS: slices[i].StartMS,
+					SegmentEndMS:   slices[i].EndMS,
+					EpisodeNumber:  ep,
+				})
+			}
+			continue
 		}
-		epSort := p.SortTitle
-		if epSort == "" {
-			epSort = makeSortTitle(epTitle)
-		}
-		episodes = append(episodes, bulkCatalogItem{
-			CanonicalKey: p.CanonicalKey,
-			Title:        epTitle,
-			SortTitle:    epSort,
-			ReleaseYear:  p.ReleaseYear,
+
+		seriesKey, seasonKey := addHierarchy(asset.Parsed)
+		registerPhysicalAsset(asset, asset.Parsed.CanonicalKey, label)
+		entries = append(entries, bulkLogicalEntry{
+			RelPath:        asset.RelPath,
+			ItemKey:        asset.Parsed.CanonicalKey,
+			SeriesKey:      seriesKey,
+			SeasonKey:      seasonKey,
+			VersionLabel:   label,
+			PartIndex:      max(asset.Parsed.PartIndex, 0),
+			SegmentStartMS: 0,
+			SegmentEndMS:   max(asset.Facts.DurationMS, int64(0)),
+			EpisodeNumber:  asset.Parsed.EpisodeNumber,
 		})
 	}
 
-	series = make([]bulkCatalogItem, 0, len(seriesByKey))
-	for _, it := range seriesByKey {
-		series = append(series, it)
+	items := make([]bulkCatalogItem, 0, len(itemsByKey))
+	for _, it := range itemsByKey {
+		items = append(items, it)
 	}
-	sort.Slice(series, func(i, j int) bool {
-		return series[i].CanonicalKey < series[j].CanonicalKey
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].Level != items[j].Level {
+			return items[i].Level < items[j].Level
+		}
+		return items[i].CanonicalKey < items[j].CanonicalKey
 	})
 
-	seasons = make([]bulkCatalogItem, 0, len(seasonByKey))
-	for _, it := range seasonByKey {
-		seasons = append(seasons, it)
+	orderingSpecs := make([]bulkOrderingSpec, 0, len(orderingSpecsByKey))
+	for _, spec := range orderingSpecsByKey {
+		orderingSpecs = append(orderingSpecs, spec)
 	}
-	sort.Slice(seasons, func(i, j int) bool {
-		return seasons[i].CanonicalKey < seasons[j].CanonicalKey
+	sort.Slice(orderingSpecs, func(i, j int) bool {
+		if orderingSpecs[i].ItemKey != orderingSpecs[j].ItemKey {
+			return orderingSpecs[i].ItemKey < orderingSpecs[j].ItemKey
+		}
+		return orderingSpecs[i].Scheme < orderingSpecs[j].Scheme
 	})
 
-	sort.Slice(episodes, func(i, j int) bool {
-		return episodes[i].CanonicalKey < episodes[j].CanonicalKey
+	sort.Slice(physList, func(i, j int) bool {
+		return physList[i].Asset.RelPath < physList[j].Asset.RelPath
 	})
 
-	return series, seasons, episodes
+	return ingestBatchGraph{
+		items:            items,
+		orderingSpecs:    orderingSpecs,
+		externalIDsByKey: extByKey,
+		physicalAssets:   physList,
+		entries:          entries,
+	}
 }
 
-// buildTVSeasonOrderings builds deduplicated (by seasonItemID, scheme) and
-// deterministically sorted season catalog_orderings rows matching
-// upsertHierarchy's exact semantics (group_num = seasonNum, item_num = seasonNum).
-func buildTVSeasonOrderings(
-	assets []ScannedAsset,
-	seriesIDs map[string]int64,
-	seasonIDs map[string]int64,
+// resolveBulkCatalogOrderings maps canonical-key ordering specs to resolved
+// database IDs, sorted strictly by (ItemID ASC, Scheme ASC) for deadlock-free
+// PK lock ordering.
+func resolveBulkCatalogOrderings(
+	specs []bulkOrderingSpec,
+	itemIDByKey map[string]int64,
 ) []bulkCatalogOrdering {
-	seen := make(map[orderingKey]struct{})
-	orderings := make([]bulkCatalogOrdering, 0, len(seasonIDs))
-	for _, a := range assets {
-		p := a.Parsed
-		if !hasEpisodeSeason(p) {
+	if len(specs) == 0 {
+		return nil
+	}
+	out := make([]bulkCatalogOrdering, 0, len(specs))
+	for _, spec := range specs {
+		itemID := itemIDByKey[spec.ItemKey]
+		if itemID <= 0 {
 			continue
 		}
-		seasonID := seasonIDs[p.SeasonCanonicalKey]
-		if seasonID == 0 {
-			continue
-		}
-		scheme := normalizeOrderingScheme(p.OrderingScheme)
-		key := orderingKey{itemID: seasonID, scheme: scheme}
-		if _, dup := seen[key]; dup {
-			continue
-		}
-		seen[key] = struct{}{}
-
 		var parentPtr, seriesPtr *int64
-		if sid := seriesIDs[p.SeriesCanonicalKey]; sid > 0 {
-			s := sid
-			parentPtr = &s
-			seriesPtr = &s
+		if spec.ParentKey != "" {
+			if pid := itemIDByKey[spec.ParentKey]; pid > 0 {
+				p := pid
+				parentPtr = &p
+			}
 		}
-		orderings = append(orderings, bulkCatalogOrdering{
-			ItemID:   seasonID,
-			Scheme:   scheme,
+		if spec.SeriesKey != "" {
+			if sid := itemIDByKey[spec.SeriesKey]; sid > 0 {
+				s := sid
+				seriesPtr = &s
+			}
+		}
+		out = append(out, bulkCatalogOrdering{
+			ItemID:   itemID,
+			Scheme:   spec.Scheme,
 			ParentID: parentPtr,
 			SeriesID: seriesPtr,
-			GroupNum: p.SeasonNumber,
-			ItemNum:  p.SeasonNumber,
+			GroupNum: spec.GroupNum,
+			ItemNum:  spec.ItemNum,
 		})
 	}
-
-	sort.Slice(orderings, func(i, j int) bool {
-		if orderings[i].ItemID != orderings[j].ItemID {
-			return orderings[i].ItemID < orderings[j].ItemID
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].ItemID != out[j].ItemID {
+			return out[i].ItemID < out[j].ItemID
 		}
-		return orderings[i].Scheme < orderings[j].Scheme
+		return out[i].Scheme < out[j].Scheme
 	})
-	return orderings
+	return out
 }
 
-// buildTVEpisodeOrderings builds deduplicated (by epItemID, scheme) and
-// deterministically sorted episode catalog_orderings rows. Episodes without an
-// explicit season parent directly to their series, matching upsertHierarchy.
-func buildTVEpisodeOrderings(
-	assets []ScannedAsset,
-	seriesIDs map[string]int64,
-	seasonIDs map[string]int64,
-	epIDs map[string]int64,
-) []bulkCatalogOrdering {
-	seen := make(map[orderingKey]struct{}, len(assets))
-	orderings := make([]bulkCatalogOrdering, 0, len(assets))
-	for _, a := range assets {
-		p := a.Parsed
-		epID := epIDs[p.CanonicalKey]
-		if epID == 0 {
-			continue
-		}
-		scheme := normalizeOrderingScheme(p.OrderingScheme)
-		key := orderingKey{itemID: epID, scheme: scheme}
-		if _, dup := seen[key]; dup {
-			continue
-		}
-		seen[key] = struct{}{}
-
-		seriesID := seriesIDs[p.SeriesCanonicalKey]
-		var seasonID int64
-		if hasEpisodeSeason(p) {
-			seasonID = seasonIDs[p.SeasonCanonicalKey]
-		}
-		var parentPtr, seriesPtr *int64
-		if seasonID > 0 {
-			parent := seasonID
-			parentPtr = &parent
-		} else if seriesID > 0 {
-			parent := seriesID
-			parentPtr = &parent
-		}
-		if seriesID > 0 {
-			s := seriesID
-			seriesPtr = &s
-		}
-		orderings = append(orderings, bulkCatalogOrdering{
-			ItemID:   epID,
-			Scheme:   scheme,
-			ParentID: parentPtr,
-			SeriesID: seriesPtr,
-			GroupNum: p.SeasonNumber,
-			ItemNum:  p.EpisodeNumber,
-		})
+func resolveBulkExternalIDs(
+	extByKey map[string]map[string]string,
+	itemIDByKey map[string]int64,
+) map[int64]map[string]string {
+	if len(extByKey) == 0 {
+		return nil
 	}
-
-	sort.Slice(orderings, func(i, j int) bool {
-		if orderings[i].ItemID != orderings[j].ItemID {
-			return orderings[i].ItemID < orderings[j].ItemID
+	var out map[int64]map[string]string
+	for key, ext := range extByKey {
+		if iid := itemIDByKey[key]; iid > 0 {
+			out = mergeExternalIDsByItem(out, iid, ext)
 		}
-		return orderings[i].Scheme < orderings[j].Scheme
-	})
-	return orderings
+	}
+	return out
 }
 
-func (r *PGRepository) upsertFlatMovieBatchBulk(
+// buildBulkPlayableSegments resolves and normalizes deduplicated playable_segments
+// rows sorted strictly by (VersionID ASC, PartIndex ASC) for deterministic PK
+// lock ordering.
+func buildBulkPlayableSegments(
+	entries []bulkLogicalEntry,
+	itemIDByKey map[string]int64,
+	versionIDByKey map[versionCacheKey]int64,
+	assetIDByPath map[string]int64,
+) []bulkPlayableSegment {
+	if len(entries) == 0 {
+		return nil
+	}
+	type segKey struct {
+		versionID int64
+		partIndex int
+	}
+	segPos := make(map[segKey]int, len(entries))
+	segs := make([]bulkPlayableSegment, 0, len(entries))
+	for _, e := range entries {
+		iid := itemIDByKey[e.ItemKey]
+		vid := versionIDByKey[versionCacheKey{itemID: iid, label: e.VersionLabel}]
+		aid := assetIDByPath[e.RelPath]
+		if vid <= 0 || aid <= 0 {
+			continue
+		}
+		partIndex := max(e.PartIndex, 0)
+		startMS := max(e.SegmentStartMS, int64(0))
+		endMS := e.SegmentEndMS
+		if endMS < 0 || (endMS > 0 && endMS <= startMS) {
+			endMS = 0
+		}
+		row := bulkPlayableSegment{
+			VersionID: vid,
+			PartIndex: partIndex,
+			AssetID:   aid,
+			StartMS:   startMS,
+			EndMS:     endMS,
+		}
+		k := segKey{versionID: vid, partIndex: partIndex}
+		if pos, dup := segPos[k]; dup {
+			segs[pos] = row
+			continue
+		}
+		segPos[k] = len(segs)
+		segs = append(segs, row)
+	}
+	sort.Slice(segs, func(i, j int) bool {
+		if segs[i].VersionID != segs[j].VersionID {
+			return segs[i].VersionID < segs[j].VersionID
+		}
+		return segs[i].PartIndex < segs[j].PartIndex
+	})
+	return segs
+}
+
+// upsertGraphBulkTx flushes the entire ingestBatchGraph in bounded bulk UNNEST
+// statements within tx, preserving strict deterministic lock ordering across
+// all tables and returning one UpsertedRecord per logical entry.
+func (r *PGRepository) upsertGraphBulkTx(
 	ctx context.Context,
 	tx pgx.Tx,
 	libraryID int64,
-	assets []ScannedAsset,
+	graph ingestBatchGraph,
 	countDeltas map[pg.LibraryCountKey]int,
 	affectedItemIDs *[]int64,
 ) ([]UpsertedRecord, error) {
-	movieItems := make([]bulkCatalogItem, len(assets))
-	for i, a := range assets {
-		movieItems[i] = bulkCatalogItem{
-			CanonicalKey: a.Parsed.CanonicalKey,
-			Title:        a.Parsed.Title,
-			SortTitle:    a.Parsed.SortTitle,
-			ReleaseYear:  a.Parsed.ReleaseYear,
-		}
+	if len(graph.entries) == 0 {
+		return nil, nil
 	}
-	sort.Slice(movieItems, func(i, j int) bool {
-		return movieItems[i].CanonicalKey < movieItems[j].CanonicalKey
-	})
 
-	// 1. Bulk UNNEST upsert movie catalog_items.
-	itemIDsByKey, allNewItems, err := r.bulkUpsertCatalogItems(ctx, tx, libraryID, ItemKindMovie, movieItems, countDeltas, affectedItemIDs)
+	// 1. Bulk UNNEST upsert all catalog_items across levels (root -> sub -> leaf).
+	itemIDByKey, insertedByKey, err := r.bulkUpsertCatalogItems(ctx, tx, libraryID, graph.items, countDeltas, affectedItemIDs)
 	if err != nil {
 		return nil, err
 	}
 
-	itemIDs := make([]int64, len(assets))
-	var extByItem map[int64]map[string]string
-	for i, a := range assets {
-		itemIDs[i] = itemIDsByKey[a.Parsed.CanonicalKey]
-		if len(a.Parsed.ExternalIDs) > 0 && itemIDs[i] > 0 {
-			extByItem = mergeExternalIDsByItem(extByItem, itemIDs[i], a.Parsed.ExternalIDs)
-		}
-	}
-	if len(extByItem) > 0 {
+	// 2. Bulk UNNEST persist Stage-1 external IDs (when present).
+	if extByItem := resolveBulkExternalIDs(graph.externalIDsByKey, itemIDByKey); len(extByItem) > 0 {
 		if err := r.bulkUpsertItemExternalIDs(ctx, tx, extByItem); err != nil {
 			return nil, err
 		}
 	}
 
-	// 2. Shared bulk media_versions, media_assets, and media_streams persistence.
-	return r.bulkPersistMediaForItems(ctx, tx, libraryID, assets, itemIDs, allNewItems)
-}
-
-func (r *PGRepository) upsertTVEpisodeBatchBulk(
-	ctx context.Context,
-	tx pgx.Tx,
-	libraryID int64,
-	assets []ScannedAsset,
-	countDeltas map[pg.LibraryCountKey]int,
-	affectedItemIDs *[]int64,
-) ([]UpsertedRecord, error) {
-	seriesItems, seasonItems, epItems := buildTVBulkHierarchyItems(assets)
-
-	// 1. Bulk UNNEST upsert unique Series catalog_items.
-	seriesIDs, _, err := r.bulkUpsertCatalogItems(ctx, tx, libraryID, ItemKindSeries, seriesItems, countDeltas, affectedItemIDs)
-	if err != nil {
-		return nil, err
-	}
-
-	// 1.5. Bulk UNNEST persist Stage-1 series external IDs (when present).
-	var seriesExtByItem map[int64]map[string]string
-	for _, a := range assets {
-		if len(a.Parsed.ExternalIDs) > 0 {
-			if sid := seriesIDs[a.Parsed.SeriesCanonicalKey]; sid > 0 {
-				seriesExtByItem = mergeExternalIDsByItem(seriesExtByItem, sid, a.Parsed.ExternalIDs)
-			}
-		}
-	}
-	if len(seriesExtByItem) > 0 {
-		if err := r.bulkUpsertItemExternalIDs(ctx, tx, seriesExtByItem); err != nil {
+	// 3. Bulk UNNEST upsert all catalog_orderings (seasons, episodes, tracks).
+	if orderings := resolveBulkCatalogOrderings(graph.orderingSpecs, itemIDByKey); len(orderings) > 0 {
+		if err := r.bulkUpsertCatalogOrderings(ctx, tx, orderings); err != nil {
 			return nil, err
 		}
 	}
 
-	// 2. Bulk UNNEST upsert unique Season catalog_items (when present).
-	seasonIDs, _, err := r.bulkUpsertCatalogItems(ctx, tx, libraryID, ItemKindSeason, seasonItems, countDeltas, affectedItemIDs)
+	// 4. Bulk lookup (only for pre-existing leaf items) + UNNEST insert media_versions.
+	versionIDByKey, err := r.bulkEnsureMediaVersions(ctx, tx, graph.entries, itemIDByKey, insertedByKey)
 	if err != nil {
 		return nil, err
 	}
 
-	// 3. Bulk UNNEST upsert deduplicated Season catalog_orderings.
-	seasonOrderings := buildTVSeasonOrderings(assets, seriesIDs, seasonIDs)
-	if err := r.bulkUpsertCatalogOrderings(ctx, tx, seasonOrderings); err != nil {
-		return nil, err
-	}
-
-	// 4. Bulk UNNEST upsert Episode catalog_items.
-	epIDsByKey, allNewEpisodes, err := r.bulkUpsertCatalogItems(ctx, tx, libraryID, ItemKindEpisode, epItems, countDeltas, affectedItemIDs)
+	// 5. Bulk UNNEST upsert physical media_assets in deterministic rel_path order.
+	assetIDByPath, revByPath, existingAssetIDs, err := r.bulkUpsertMediaAssets(ctx, tx, libraryID, graph.physicalAssets, itemIDByKey, versionIDByKey)
 	if err != nil {
 		return nil, err
 	}
 
-	// 5. Bulk UNNEST upsert Episode catalog_orderings.
-	epOrderings := buildTVEpisodeOrderings(assets, seriesIDs, seasonIDs, epIDsByKey)
-	if err := r.bulkUpsertCatalogOrderings(ctx, tx, epOrderings); err != nil {
+	// 6. Pipeline playable_segments, media_streams, and media_markers writes in one
+	//    tx.SendBatch, skipping DELETE scans for freshly inserted assets (xmax = 0).
+	pgBatch := &pgx.Batch{}
+
+	segments := buildBulkPlayableSegments(graph.entries, itemIDByKey, versionIDByKey, assetIDByPath)
+	queueBulkPlayableSegments(pgBatch, segments)
+
+	// Build stream and chapter columns in ascending asset_id order.
+	orderedPhys := make([]ScannedAsset, len(graph.physicalAssets))
+	for i, pa := range graph.physicalAssets {
+		orderedPhys[i] = pa.Asset
+	}
+	sort.Slice(orderedPhys, func(i, j int) bool {
+		return assetIDByPath[orderedPhys[i].RelPath] < assetIDByPath[orderedPhys[j].RelPath]
+	})
+
+	streamCols, _, _ := buildBulkMediaStreamColumns(orderedPhys, assetIDByPath, revByPath)
+	if len(existingAssetIDs) > 0 {
+		for start := 0; start < len(existingAssetIDs); start += maxBulkUnnestRows {
+			end := min(start+maxBulkUnnestRows, len(existingAssetIDs))
+			pgBatch.Queue(`DELETE FROM media_streams WHERE asset_id = ANY($1::bigint[])`, existingAssetIDs[start:end])
+		}
+	}
+	queueBulkMediaStreams(pgBatch, streamCols)
+
+	chapCols := buildBulkChapterColumns(orderedPhys, assetIDByPath)
+	if len(existingAssetIDs) > 0 {
+		for start := 0; start < len(existingAssetIDs); start += maxBulkUnnestRows {
+			end := min(start+maxBulkUnnestRows, len(existingAssetIDs))
+			pgBatch.Queue(`
+				DELETE FROM media_markers
+				WHERE asset_id = ANY($1::bigint[]) AND kind = 'chapter' AND source = 'container'`,
+				existingAssetIDs[start:end],
+			)
+		}
+	}
+	queueBulkContainerChapters(pgBatch, chapCols)
+
+	if err := execPGXBatchTx(ctx, tx, pgBatch); err != nil {
 		return nil, err
 	}
 
-	// 6. Refresh container_item_counts for affected seasons and series in canonical order.
-	containerIDs := make([]int64, 0, len(seriesIDs)+len(seasonIDs))
-	for _, id := range seriesIDs {
-		if id > 0 {
-			containerIDs = append(containerIDs, id)
+	// 7. Refresh container_item_counts once for all touched series, seasons, and albums.
+	var touchedContainers []int64
+	records := make([]UpsertedRecord, len(graph.entries))
+	for i, e := range graph.entries {
+		itemID := itemIDByKey[e.ItemKey]
+		var seriesID, seasonID int64
+		if e.SeriesKey != "" {
+			seriesID = itemIDByKey[e.SeriesKey]
+			if seriesID > 0 {
+				touchedContainers = append(touchedContainers, seriesID)
+			}
+		}
+		if e.SeasonKey != "" {
+			seasonID = itemIDByKey[e.SeasonKey]
+			if seasonID > 0 {
+				touchedContainers = append(touchedContainers, seasonID)
+			}
+		}
+		records[i] = UpsertedRecord{
+			ItemID:        itemID,
+			SeriesID:      seriesID,
+			SeasonID:      seasonID,
+			VersionID:     versionIDByKey[versionCacheKey{itemID: itemID, label: e.VersionLabel}],
+			AssetID:       assetIDByPath[e.RelPath],
+			RelPath:       e.RelPath,
+			MediaRevision: revByPath[e.RelPath],
+			CanonicalKey:  e.ItemKey,
+			EpisodeNumber: e.EpisodeNumber,
 		}
 	}
-	for _, id := range seasonIDs {
-		if id > 0 {
-			containerIDs = append(containerIDs, id)
+	if len(touchedContainers) > 0 {
+		if err := r.refreshContainerItemCountsTx(ctx, tx, touchedContainers); err != nil {
+			return nil, err
 		}
-	}
-	if err := r.refreshContainerItemCountsTx(ctx, tx, containerIDs); err != nil {
-		return nil, err
 	}
 
-	// 7. Shared bulk media_versions, media_assets, media_streams (incl. sidecar subs),
-	//    and media_markers (container chapters) persistence.
-	itemIDs := make([]int64, len(assets))
-	for i, a := range assets {
-		itemIDs[i] = epIDsByKey[a.Parsed.CanonicalKey]
-	}
-	records, err := r.bulkPersistMediaForItems(ctx, tx, libraryID, assets, itemIDs, allNewEpisodes)
-	if err != nil {
-		return nil, err
-	}
-	for i, a := range assets {
-		records[i].SeriesID = seriesIDs[a.Parsed.SeriesCanonicalKey]
-		if hasEpisodeSeason(a.Parsed) {
-			records[i].SeasonID = seasonIDs[a.Parsed.SeasonCanonicalKey]
-		}
-	}
 	return records, nil
 }
 
@@ -436,82 +603,82 @@ func (r *PGRepository) bulkUpsertCatalogItems(
 	ctx context.Context,
 	tx pgx.Tx,
 	libraryID int64,
-	kind string,
 	items []bulkCatalogItem,
 	countDeltas map[pg.LibraryCountKey]int,
 	affectedItemIDs *[]int64,
-) (map[string]int64, bool, error) {
+) (map[string]int64, map[string]bool, error) {
 	idByKey := make(map[string]int64, len(items))
+	insertedByKey := make(map[string]bool, len(items))
 	if len(items) == 0 {
-		return idByKey, true, nil
+		return idByKey, insertedByKey, nil
 	}
 
-	n := len(items)
-	canonicalKeys := make([]string, n)
-	titles := make([]string, n)
-	sortTitles := make([]string, n)
-	years := make([]*int16, n)
-	for i, it := range items {
-		title := it.Title
-		if title == "" {
-			title = it.CanonicalKey
+	for start := 0; start < len(items); start += maxBulkUnnestRows {
+		chunk := items[start:min(start+maxBulkUnnestRows, len(items))]
+		n := len(chunk)
+		kinds := make([]string, n)
+		canonicalKeys := make([]string, n)
+		titles := make([]string, n)
+		sortTitles := make([]string, n)
+		years := make([]*int16, n)
+		for i, it := range chunk {
+			title := it.Title
+			if title == "" {
+				title = it.CanonicalKey
+			}
+			sortTitle := it.SortTitle
+			if sortTitle == "" {
+				sortTitle = makeSortTitle(title)
+			}
+			kinds[i] = normalizeCatalogKind(it.Kind)
+			canonicalKeys[i] = it.CanonicalKey
+			titles[i] = title
+			sortTitles[i] = sortTitle
+			if it.ReleaseYear > 0 {
+				y := it.ReleaseYear
+				years[i] = &y
+			}
 		}
-		sortTitle := it.SortTitle
-		if sortTitle == "" {
-			sortTitle = makeSortTitle(title)
+
+		rows, err := tx.Query(ctx, `
+			INSERT INTO catalog_items (library_id, kind, canonical_key, title, sort_title, release_year)
+			SELECT $1, k, ck, t, st, ry
+			FROM unnest($2::text[], $3::text[], $4::text[], $5::text[], $6::smallint[]) AS u(k, ck, t, st, ry)
+			ON CONFLICT (library_id, canonical_key) WHERE deleted_at IS NULL DO UPDATE SET
+				title        = COALESCE(NULLIF(catalog_items.title, ''), EXCLUDED.title),
+				sort_title   = COALESCE(NULLIF(catalog_items.sort_title, ''), EXCLUDED.sort_title),
+				release_year = COALESCE(catalog_items.release_year, EXCLUDED.release_year),
+				updated_at   = now()
+			RETURNING canonical_key, kind, id, (xmax = 0)`,
+			libraryID, kinds, canonicalKeys, titles, sortTitles, years,
+		)
+		if err != nil {
+			return nil, nil, err
 		}
-		canonicalKeys[i] = it.CanonicalKey
-		titles[i] = title
-		sortTitles[i] = sortTitle
-		if it.ReleaseYear > 0 {
-			y := it.ReleaseYear
-			years[i] = &y
+		for rows.Next() {
+			var ck, kind string
+			var id int64
+			var inserted bool
+			if err := rows.Scan(&ck, &kind, &id, &inserted); err != nil {
+				rows.Close()
+				return nil, nil, err
+			}
+			idByKey[ck] = id
+			insertedByKey[ck] = inserted
+			if affectedItemIDs != nil && id > 0 {
+				*affectedItemIDs = append(*affectedItemIDs, id)
+			}
+			if inserted && countDeltas != nil {
+				countDeltas[pg.LibraryCountKey{LibraryID: libraryID, Kind: kind}]++
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, nil, err
 		}
 	}
 
-	rows, err := tx.Query(ctx, `
-		INSERT INTO catalog_items (library_id, kind, canonical_key, title, sort_title, release_year)
-		SELECT $1, $2, ck, t, st, ry
-		FROM unnest($3::text[], $4::text[], $5::text[], $6::smallint[]) AS u(ck, t, st, ry)
-		ON CONFLICT (library_id, canonical_key) WHERE deleted_at IS NULL DO UPDATE SET
-			title        = COALESCE(NULLIF(catalog_items.title, ''), EXCLUDED.title),
-			sort_title   = COALESCE(NULLIF(catalog_items.sort_title, ''), EXCLUDED.sort_title),
-			release_year = COALESCE(catalog_items.release_year, EXCLUDED.release_year),
-			updated_at   = now()
-		RETURNING canonical_key, id, (xmax = 0)`,
-		libraryID, kind, canonicalKeys, titles, sortTitles, years,
-	)
-	if err != nil {
-		return nil, false, err
-	}
-	allNew := true
-	insertedCount := 0
-	for rows.Next() {
-		var ck string
-		var id int64
-		var inserted bool
-		if err := rows.Scan(&ck, &id, &inserted); err != nil {
-			rows.Close()
-			return nil, false, err
-		}
-		idByKey[ck] = id
-		if affectedItemIDs != nil && id > 0 {
-			*affectedItemIDs = append(*affectedItemIDs, id)
-		}
-		if inserted {
-			insertedCount++
-		} else {
-			allNew = false
-		}
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return nil, false, err
-	}
-	if insertedCount > 0 && countDeltas != nil {
-		countDeltas[pg.LibraryCountKey{LibraryID: libraryID, Kind: kind}] += insertedCount
-	}
-	return idByKey, allNew, nil
+	return idByKey, insertedByKey, nil
 }
 
 func mergeExternalIDsByItem(dst map[int64]map[string]string, itemID int64, raw map[string]string) map[int64]map[string]string {
@@ -590,27 +757,35 @@ func (r *PGRepository) bulkUpsertItemExternalIDs(
 		return nil
 	}
 
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO catalog_item_external_ids (item_id, provider, ext_id)
-		SELECT iid, p, e
-		FROM unnest($1::bigint[], $2::text[], $3::text[]) AS u(iid, p, e)
-		ON CONFLICT (item_id, provider) DO UPDATE SET
-			ext_id = EXCLUDED.ext_id`,
-		pairItemIDs, providers, extIDs,
-	); err != nil {
-		return err
+	for start := 0; start < len(pairItemIDs); start += maxBulkUnnestRows {
+		end := min(start+maxBulkUnnestRows, len(pairItemIDs))
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO catalog_item_external_ids (item_id, provider, ext_id)
+			SELECT iid, p, e
+			FROM unnest($1::bigint[], $2::text[], $3::text[]) AS u(iid, p, e)
+			ON CONFLICT (item_id, provider) DO UPDATE SET
+				ext_id = EXCLUDED.ext_id`,
+			pairItemIDs[start:end], providers[start:end], extIDs[start:end],
+		); err != nil {
+			return err
+		}
 	}
 
-	_, err := tx.Exec(ctx, `
-		INSERT INTO catalog_metadata (item_id, external_ids, updated_at)
-		SELECT iid, ext::jsonb, now()
-		FROM unnest($1::bigint[], $2::text[]) AS u(iid, ext)
-		ON CONFLICT (item_id) DO UPDATE SET
-			external_ids = COALESCE(catalog_metadata.external_ids, '{}'::jsonb) || EXCLUDED.external_ids,
-			updated_at   = now()`,
-		metaItemIDs, metaJSONs,
-	)
-	return err
+	for start := 0; start < len(metaItemIDs); start += maxBulkUnnestRows {
+		end := min(start+maxBulkUnnestRows, len(metaItemIDs))
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO catalog_metadata (item_id, external_ids, updated_at)
+			SELECT iid, ext::jsonb, now()
+			FROM unnest($1::bigint[], $2::text[]) AS u(iid, ext)
+			ON CONFLICT (item_id) DO UPDATE SET
+				external_ids = COALESCE(catalog_metadata.external_ids, '{}'::jsonb) || EXCLUDED.external_ids,
+				updated_at   = now()`,
+			metaItemIDs[start:end], metaJSONs[start:end],
+		); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (r *PGRepository) bulkUpsertCatalogOrderings(
@@ -622,91 +797,99 @@ func (r *PGRepository) bulkUpsertCatalogOrderings(
 		return nil
 	}
 
-	n := len(orderings)
-	itemIDs := make([]int64, n)
-	schemes := make([]string, n)
-	parentIDs := make([]*int64, n)
-	seriesIDs := make([]*int64, n)
-	groupNums := make([]int, n)
-	itemNums := make([]int, n)
-	for i, o := range orderings {
-		itemIDs[i] = o.ItemID
-		schemes[i] = o.Scheme
-		parentIDs[i] = o.ParentID
-		seriesIDs[i] = o.SeriesID
-		groupNums[i] = o.GroupNum
-		itemNums[i] = o.ItemNum
-	}
+	for start := 0; start < len(orderings); start += maxBulkUnnestRows {
+		chunk := orderings[start:min(start+maxBulkUnnestRows, len(orderings))]
+		n := len(chunk)
+		itemIDs := make([]int64, n)
+		schemes := make([]string, n)
+		parentIDs := make([]*int64, n)
+		seriesIDs := make([]*int64, n)
+		groupNums := make([]int, n)
+		itemNums := make([]int, n)
+		for i, o := range chunk {
+			itemIDs[i] = o.ItemID
+			schemes[i] = o.Scheme
+			parentIDs[i] = o.ParentID
+			seriesIDs[i] = o.SeriesID
+			groupNums[i] = o.GroupNum
+			itemNums[i] = o.ItemNum
+		}
 
-	_, err := tx.Exec(ctx, `
-		INSERT INTO catalog_orderings (item_id, scheme, parent_id, series_id, group_num, item_num)
-		SELECT iid, sch, pid, sid, gn, inum
-		FROM unnest(
-			$1::bigint[], $2::text[], $3::bigint[], $4::bigint[], $5::integer[], $6::integer[]
-		) AS u(iid, sch, pid, sid, gn, inum)
-		ON CONFLICT (item_id, scheme) DO UPDATE SET
-			parent_id = EXCLUDED.parent_id,
-			series_id = EXCLUDED.series_id,
-			group_num = EXCLUDED.group_num,
-			item_num  = EXCLUDED.item_num`,
-		itemIDs, schemes, parentIDs, seriesIDs, groupNums, itemNums,
-	)
-	return err
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO catalog_orderings (item_id, scheme, parent_id, series_id, group_num, item_num)
+			SELECT iid, sch, pid, sid, gn, inum
+			FROM unnest(
+				$1::bigint[], $2::text[], $3::bigint[], $4::bigint[], $5::integer[], $6::integer[]
+			) AS u(iid, sch, pid, sid, gn, inum)
+			ON CONFLICT (item_id, scheme) DO UPDATE SET
+				parent_id = EXCLUDED.parent_id,
+				series_id = EXCLUDED.series_id,
+				group_num = EXCLUDED.group_num,
+				item_num  = EXCLUDED.item_num`,
+			itemIDs, schemes, parentIDs, seriesIDs, groupNums, itemNums,
+		); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-// bulkPersistMediaForItems persists media_versions, media_assets,
-// playable_segments, media_streams, and media_markers in bulk UNNEST statements
-// for both flat movies and TV episodes. When allNewItems is true (cold scans),
-// it skips the pre-existing media_versions lookup; when all upserted media_assets
-// are newly inserted (xmax = 0), it skips redundant DELETE scans on media_streams
-// and media_markers; and it pipelines trailing writes in a single tx.SendBatch.
-func (r *PGRepository) bulkPersistMediaForItems(
+func (r *PGRepository) bulkEnsureMediaVersions(
 	ctx context.Context,
 	tx pgx.Tx,
-	libraryID int64,
-	assets []ScannedAsset,
-	itemIDs []int64,
-	allNewItems bool,
-) ([]UpsertedRecord, error) {
-	n := len(assets)
-	labels := make([]string, n)
-	for i, a := range assets {
-		lbl := a.Parsed.VersionLabel
-		if lbl == "" {
-			lbl = DefaultVersionLabel
-		}
-		labels[i] = lbl
-	}
+	entries []bulkLogicalEntry,
+	itemIDByKey map[string]int64,
+	insertedByKey map[string]bool,
+) (map[versionCacheKey]int64, error) {
+	existingVer := make(map[versionCacheKey]int64, len(entries))
+	itemsWithAnyVer := make(map[int64]bool, len(entries))
 
-	// 1. Bulk lookup existing media_versions (skipped when all catalog_items were
-	//    freshly inserted in this transaction), then bulk insert missing ones.
-	versionIDs := make([]int64, n)
-	existingVer := make(map[versionCacheKey]int64, n)
-	itemsWithAnyVer := make(map[int64]bool, n)
-	if !allNewItems {
-		vRows, err := tx.Query(ctx, `
-			SELECT item_id, label, min(id)
-			FROM media_versions
-			WHERE item_id = ANY($1::bigint[])
-			GROUP BY item_id, label`,
-			itemIDs,
-		)
-		if err != nil {
-			return nil, err
+	// Only query pre-existing media_versions for leaf items that already existed
+	// prior to this transaction; freshly inserted items (xmax = 0) have none.
+	seenPreExisting := make(map[int64]struct{})
+	var preExistingItemIDs []int64
+	for _, e := range entries {
+		if insertedByKey[e.ItemKey] {
+			continue
 		}
-		for vRows.Next() {
-			var iid, vid int64
-			var lbl string
-			if err := vRows.Scan(&iid, &lbl, &vid); err != nil {
-				vRows.Close()
+		iid := itemIDByKey[e.ItemKey]
+		if iid <= 0 {
+			continue
+		}
+		if _, dup := seenPreExisting[iid]; dup {
+			continue
+		}
+		seenPreExisting[iid] = struct{}{}
+		preExistingItemIDs = append(preExistingItemIDs, iid)
+	}
+	if len(preExistingItemIDs) > 0 {
+		sort.Slice(preExistingItemIDs, func(i, j int) bool { return preExistingItemIDs[i] < preExistingItemIDs[j] })
+		for start := 0; start < len(preExistingItemIDs); start += maxBulkUnnestRows {
+			end := min(start+maxBulkUnnestRows, len(preExistingItemIDs))
+			vRows, err := tx.Query(ctx, `
+				SELECT item_id, label, min(id)
+				FROM media_versions
+				WHERE item_id = ANY($1::bigint[])
+				GROUP BY item_id, label`,
+				preExistingItemIDs[start:end],
+			)
+			if err != nil {
 				return nil, err
 			}
-			existingVer[versionCacheKey{itemID: iid, label: lbl}] = vid
-			itemsWithAnyVer[iid] = true
-		}
-		vRows.Close()
-		if err := vRows.Err(); err != nil {
-			return nil, err
+			for vRows.Next() {
+				var iid, vid int64
+				var lbl string
+				if err := vRows.Scan(&iid, &lbl, &vid); err != nil {
+					vRows.Close()
+					return nil, err
+				}
+				existingVer[versionCacheKey{itemID: iid, label: lbl}] = vid
+				itemsWithAnyVer[iid] = true
+			}
+			vRows.Close()
+			if err := vRows.Err(); err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -716,22 +899,25 @@ func (r *PGRepository) bulkPersistMediaForItems(
 		isDefault bool
 	}
 	var insVersions []pendingVersion
-	queuedVer := make(map[versionCacheKey]struct{}, n)
-	for i := 0; i < n; i++ {
-		key := versionCacheKey{itemID: itemIDs[i], label: labels[i]}
-		if vid, ok := existingVer[key]; ok {
-			versionIDs[i] = vid
+	queuedVer := make(map[versionCacheKey]struct{}, len(entries))
+	for _, e := range entries {
+		iid := itemIDByKey[e.ItemKey]
+		if iid <= 0 {
+			continue
+		}
+		key := versionCacheKey{itemID: iid, label: e.VersionLabel}
+		if _, ok := existingVer[key]; ok {
 			continue
 		}
 		if _, dup := queuedVer[key]; dup {
 			continue
 		}
 		queuedVer[key] = struct{}{}
-		isDef := !itemsWithAnyVer[itemIDs[i]]
-		itemsWithAnyVer[itemIDs[i]] = true
+		isDef := !itemsWithAnyVer[iid]
+		itemsWithAnyVer[iid] = true
 		insVersions = append(insVersions, pendingVersion{
-			itemID:    itemIDs[i],
-			label:     labels[i],
+			itemID:    iid,
+			label:     e.VersionLabel,
 			isDefault: isDef,
 		})
 	}
@@ -742,280 +928,300 @@ func (r *PGRepository) bulkPersistMediaForItems(
 			}
 			return insVersions[i].label < insVersions[j].label
 		})
-		insItemIDs := make([]int64, len(insVersions))
-		insLabels := make([]string, len(insVersions))
-		insDefaults := make([]bool, len(insVersions))
-		for i, pv := range insVersions {
-			insItemIDs[i] = pv.itemID
-			insLabels[i] = pv.label
-			insDefaults[i] = pv.isDefault
-		}
-		ivRows, err := tx.Query(ctx, `
-			INSERT INTO media_versions (item_id, label, is_default)
-			SELECT iid, lbl, is_def
-			FROM unnest($1::bigint[], $2::text[], $3::boolean[]) AS u(iid, lbl, is_def)
-			ON CONFLICT (item_id, label) DO UPDATE SET label = EXCLUDED.label
-			RETURNING item_id, label, id`,
-			insItemIDs, insLabels, insDefaults,
-		)
-		if err != nil {
-			return nil, err
-		}
-		for ivRows.Next() {
-			var iid, vid int64
-			var lbl string
-			if err := ivRows.Scan(&iid, &lbl, &vid); err != nil {
-				ivRows.Close()
+		for start := 0; start < len(insVersions); start += maxBulkUnnestRows {
+			chunk := insVersions[start:min(start+maxBulkUnnestRows, len(insVersions))]
+			insItemIDs := make([]int64, len(chunk))
+			insLabels := make([]string, len(chunk))
+			insDefaults := make([]bool, len(chunk))
+			for i, pv := range chunk {
+				insItemIDs[i] = pv.itemID
+				insLabels[i] = pv.label
+				insDefaults[i] = pv.isDefault
+			}
+			ivRows, err := tx.Query(ctx, `
+				INSERT INTO media_versions (item_id, label, is_default)
+				SELECT iid, lbl, is_def
+				FROM unnest($1::bigint[], $2::text[], $3::boolean[]) AS u(iid, lbl, is_def)
+				ON CONFLICT (item_id, label) DO UPDATE SET label = EXCLUDED.label
+				RETURNING item_id, label, id`,
+				insItemIDs, insLabels, insDefaults,
+			)
+			if err != nil {
 				return nil, err
 			}
-			existingVer[versionCacheKey{itemID: iid, label: lbl}] = vid
-		}
-		ivRows.Close()
-		if err := ivRows.Err(); err != nil {
-			return nil, err
-		}
-		for i := 0; i < n; i++ {
-			if versionIDs[i] == 0 {
-				versionIDs[i] = existingVer[versionCacheKey{itemID: itemIDs[i], label: labels[i]}]
+			for ivRows.Next() {
+				var iid, vid int64
+				var lbl string
+				if err := ivRows.Scan(&iid, &lbl, &vid); err != nil {
+					ivRows.Close()
+					return nil, err
+				}
+				existingVer[versionCacheKey{itemID: iid, label: lbl}] = vid
+			}
+			ivRows.Close()
+			if err := ivRows.Err(); err != nil {
+				return nil, err
 			}
 		}
 	}
 
-	// 2. Bulk UNNEST upsert media_assets in deterministic rel_path order.
-	assetOrder := make([]int, n)
-	for i := range assetOrder {
-		assetOrder[i] = i
-	}
-	sort.Slice(assetOrder, func(i, j int) bool {
-		return assets[assetOrder[i]].RelPath < assets[assetOrder[j]].RelPath
-	})
+	return existingVer, nil
+}
 
-	orderedVerIDs := make([]int64, n)
-	partIdx := make([]int, n)
-	relPaths := make([]string, n)
-	fileSizes := make([]int64, n)
-	mtimes := make([]int64, n)
-	fps := make([]string, n)
-	containers := make([]string, n)
-	durations := make([]int64, n)
-	bitrates := make([]int64, n)
-	revs := make([]int32, n)
-	probeSrcs := make([]string, n)
-	sidecarDigests := make([]string, n)
-	for outIdx, srcIdx := range assetOrder {
-		a := assets[srcIdx]
-		orderedVerIDs[outIdx] = versionIDs[srcIdx]
-		partIdx[outIdx] = a.Parsed.PartIndex
-		relPaths[outIdx] = a.RelPath
-		fileSizes[outIdx] = max(a.FileSize, int64(0))
-		mtimes[outIdx] = a.MtimeNS
-		fps[outIdx] = a.Fingerprint
-		container := a.Facts.Container
-		if container == "" {
-			container = ContainerHint(a.RelPath)
-		}
-		containers[outIdx] = container
-		durations[outIdx] = max(a.Facts.DurationMS, int64(0))
-		bitrates[outIdx] = max(a.Facts.BitrateBPS, int64(0))
-		rev := a.MediaRevision
-		if rev < 1 {
-			rev = 1
-		}
-		revs[outIdx] = rev
-		probeSrcs[outIdx] = normalizeProbeSource(a.Facts.ProbeSource)
-		sidecarDigests[outIdx] = a.SidecarDigest
-	}
+func (r *PGRepository) bulkUpsertMediaAssets(
+	ctx context.Context,
+	tx pgx.Tx,
+	libraryID int64,
+	physicalAssets []bulkPhysicalAsset,
+	itemIDByKey map[string]int64,
+	versionIDByKey map[versionCacheKey]int64,
+) (map[string]int64, map[string]int32, []int64, error) {
+	assetIDByPath := make(map[string]int64, len(physicalAssets))
+	revByPath := make(map[string]int32, len(physicalAssets))
+	var existingAssetIDs []int64
 
-	assetIDByPath := make(map[string]int64, n)
-	revByPath := make(map[string]int32, n)
-	anyExistingAsset := false
-	aRows, err := tx.Query(ctx, `
-		INSERT INTO media_assets (
-			version_id, part_index, library_id, rel_path, file_size, mtime_ns,
-			fingerprint, container, duration_ms, bitrate_bps, media_revision, status, probe_source, sidecar_digest, updated_at
+	for start := 0; start < len(physicalAssets); start += maxBulkUnnestRows {
+		chunk := physicalAssets[start:min(start+maxBulkUnnestRows, len(physicalAssets))]
+		n := len(chunk)
+		verIDs := make([]int64, n)
+		partIdx := make([]int, n)
+		relPaths := make([]string, n)
+		fileSizes := make([]int64, n)
+		mtimes := make([]int64, n)
+		fps := make([]string, n)
+		containers := make([]string, n)
+		durations := make([]int64, n)
+		bitrates := make([]int64, n)
+		revs := make([]int32, n)
+		probeSrcs := make([]string, n)
+		sidecarDigests := make([]string, n)
+
+		for i, pa := range chunk {
+			a := pa.Asset
+			iid := itemIDByKey[pa.PrimaryItemKey]
+			verIDs[i] = versionIDByKey[versionCacheKey{itemID: iid, label: pa.PrimaryVersionLabel}]
+			partIdx[i] = a.Parsed.PartIndex
+			relPaths[i] = a.RelPath
+			fileSizes[i] = max(a.FileSize, int64(0))
+			mtimes[i] = a.MtimeNS
+			fps[i] = a.Fingerprint
+			container := a.Facts.Container
+			if container == "" {
+				container = ContainerHint(a.RelPath)
+			}
+			containers[i] = container
+			durations[i] = max(a.Facts.DurationMS, int64(0))
+			bitrates[i] = max(a.Facts.BitrateBPS, int64(0))
+			rev := a.MediaRevision
+			if rev < 1 {
+				rev = 1
+			}
+			revs[i] = rev
+			probeSrcs[i] = normalizeProbeSource(a.Facts.ProbeSource)
+			sidecarDigests[i] = a.SidecarDigest
+		}
+
+		aRows, err := tx.Query(ctx, `
+			INSERT INTO media_assets (
+				version_id, part_index, library_id, rel_path, file_size, mtime_ns,
+				fingerprint, container, duration_ms, bitrate_bps, media_revision, status, probe_source, sidecar_digest, updated_at
+			)
+			SELECT vid, pi, $1, rp, fs, mt, fp, c, dur, br, rev, 'active', ps, sd, now()
+			FROM unnest(
+				$2::bigint[], $3::integer[], $4::text[], $5::bigint[], $6::bigint[],
+				$7::text[], $8::text[], $9::bigint[], $10::bigint[], $11::integer[], $12::text[], $13::text[]
+			) AS u(vid, pi, rp, fs, mt, fp, c, dur, br, rev, ps, sd)
+			ON CONFLICT (library_id, rel_path) DO UPDATE SET
+				version_id     = EXCLUDED.version_id,
+				part_index     = EXCLUDED.part_index,
+				file_size      = EXCLUDED.file_size,
+				mtime_ns       = EXCLUDED.mtime_ns,
+				fingerprint    = EXCLUDED.fingerprint,
+				container      = EXCLUDED.container,
+				duration_ms    = EXCLUDED.duration_ms,
+				bitrate_bps    = EXCLUDED.bitrate_bps,
+				media_revision = GREATEST(media_assets.media_revision + 1, EXCLUDED.media_revision),
+				index_blob_key = '',
+				index_version  = 0,
+				status         = 'active',
+				probe_source   = EXCLUDED.probe_source,
+				sidecar_digest = EXCLUDED.sidecar_digest,
+				updated_at     = now()
+			RETURNING rel_path, id, media_revision, (xmax = 0)`,
+			libraryID, verIDs, partIdx, relPaths, fileSizes, mtimes,
+			fps, containers, durations, bitrates, revs, probeSrcs, sidecarDigests,
 		)
-		SELECT vid, pi, $1, rp, fs, mt, fp, c, dur, br, rev, 'active', ps, sd, now()
-		FROM unnest(
-			$2::bigint[], $3::integer[], $4::text[], $5::bigint[], $6::bigint[],
-			$7::text[], $8::text[], $9::bigint[], $10::bigint[], $11::integer[], $12::text[], $13::text[]
-		) AS u(vid, pi, rp, fs, mt, fp, c, dur, br, rev, ps, sd)
-		ON CONFLICT (library_id, rel_path) DO UPDATE SET
-			version_id     = EXCLUDED.version_id,
-			part_index     = EXCLUDED.part_index,
-			file_size      = EXCLUDED.file_size,
-			mtime_ns       = EXCLUDED.mtime_ns,
-			fingerprint    = EXCLUDED.fingerprint,
-			container      = EXCLUDED.container,
-			duration_ms    = EXCLUDED.duration_ms,
-			bitrate_bps    = EXCLUDED.bitrate_bps,
-			media_revision = GREATEST(media_assets.media_revision + 1, EXCLUDED.media_revision),
-			index_blob_key = '',
-			index_version  = 0,
-			status         = 'active',
-			probe_source   = EXCLUDED.probe_source,
-			sidecar_digest = EXCLUDED.sidecar_digest,
-			updated_at     = now()
-		RETURNING rel_path, id, media_revision, (xmax = 0)`,
-		libraryID, orderedVerIDs, partIdx, relPaths, fileSizes, mtimes,
-		fps, containers, durations, bitrates, revs, probeSrcs, sidecarDigests,
-	)
-	if err != nil {
-		return nil, err
-	}
-	for aRows.Next() {
-		var rp string
-		var aid int64
-		var rev int32
-		var inserted bool
-		if err := aRows.Scan(&rp, &aid, &rev, &inserted); err != nil {
-			aRows.Close()
-			return nil, err
+		if err != nil {
+			return nil, nil, nil, err
 		}
-		assetIDByPath[rp] = aid
-		revByPath[rp] = rev
-		if !inserted {
-			anyExistingAsset = true
+		for aRows.Next() {
+			var rp string
+			var aid int64
+			var rev int32
+			var inserted bool
+			if err := aRows.Scan(&rp, &aid, &rev, &inserted); err != nil {
+				aRows.Close()
+				return nil, nil, nil, err
+			}
+			assetIDByPath[rp] = aid
+			revByPath[rp] = rev
+			if !inserted || rev > 1 {
+				existingAssetIDs = append(existingAssetIDs, aid)
+			}
 		}
-	}
-	aRows.Close()
-	if err := aRows.Err(); err != nil {
-		return nil, err
+		aRows.Close()
+		if err := aRows.Err(); err != nil {
+			return nil, nil, nil, err
+		}
 	}
 
-	// 2.5 - 4. Pipeline playable_segments, media_streams, and media_markers writes
-	// in a single tx.SendBatch (1 RTT instead of 3-5 sequential round-trips), and
-	// skip redundant DELETE scans when all assets were freshly inserted (xmax = 0).
-	pgBatch := &pgx.Batch{}
+	sort.Slice(existingAssetIDs, func(i, j int) bool { return existingAssetIDs[i] < existingAssetIDs[j] })
+	return assetIDByPath, revByPath, existingAssetIDs, nil
+}
 
-	type bulkSegRow struct {
-		versionID int64
-		partIndex int
-		assetID   int64
-		endMS     int64
-	}
-	segRows := make([]bulkSegRow, 0, n)
-	type segKey struct {
-		versionID int64
-		partIndex int
-	}
-	seenSeg := make(map[segKey]struct{}, n)
-	for i := 0; i < n; i++ {
-		pi := max(partIdx[i], 0)
-		k := segKey{versionID: orderedVerIDs[i], partIndex: pi}
-		if _, dup := seenSeg[k]; dup {
-			continue
-		}
-		seenSeg[k] = struct{}{}
-		segRows = append(segRows, bulkSegRow{
-			versionID: orderedVerIDs[i],
-			partIndex: pi,
-			assetID:   assetIDByPath[relPaths[i]],
-			endMS:     max(durations[i], int64(0)),
-		})
-	}
-	sort.Slice(segRows, func(i, j int) bool {
-		if segRows[i].versionID != segRows[j].versionID {
-			return segRows[i].versionID < segRows[j].versionID
-		}
-		return segRows[i].partIndex < segRows[j].partIndex
-	})
-	if len(segRows) > 0 {
-		segVerIDs := make([]int64, len(segRows))
-		segParts := make([]int, len(segRows))
-		segAssetIDs := make([]int64, len(segRows))
-		segEnds := make([]int64, len(segRows))
-		for i, sr := range segRows {
-			segVerIDs[i] = sr.versionID
-			segParts[i] = sr.partIndex
-			segAssetIDs[i] = sr.assetID
-			segEnds[i] = sr.endMS
+func queueBulkPlayableSegments(pgBatch *pgx.Batch, segments []bulkPlayableSegment) {
+	for start := 0; start < len(segments); start += maxBulkUnnestRows {
+		chunk := segments[start:min(start+maxBulkUnnestRows, len(segments))]
+		n := len(chunk)
+		segVerIDs := make([]int64, n)
+		segParts := make([]int, n)
+		segAssetIDs := make([]int64, n)
+		segStarts := make([]int64, n)
+		segEnds := make([]int64, n)
+		for i, sr := range chunk {
+			segVerIDs[i] = sr.VersionID
+			segParts[i] = sr.PartIndex
+			segAssetIDs[i] = sr.AssetID
+			segStarts[i] = sr.StartMS
+			segEnds[i] = sr.EndMS
 		}
 		pgBatch.Queue(`
 			INSERT INTO playable_segments (version_id, part_index, asset_id, start_ms, end_ms)
-			SELECT vid, pi, aid, 0, ems
-			FROM unnest($1::bigint[], $2::integer[], $3::bigint[], $4::bigint[]) AS u(vid, pi, aid, ems)
+			SELECT vid, pi, aid, sms, ems
+			FROM unnest($1::bigint[], $2::integer[], $3::bigint[], $4::bigint[], $5::bigint[]) AS u(vid, pi, aid, sms, ems)
 			ON CONFLICT (version_id, part_index) DO UPDATE SET
 				asset_id = EXCLUDED.asset_id,
 				start_ms = EXCLUDED.start_ms,
 				end_ms   = EXCLUDED.end_ms`,
-			segVerIDs, segParts, segAssetIDs, segEnds,
+			segVerIDs, segParts, segAssetIDs, segStarts, segEnds,
 		)
 	}
+}
 
-	cols, allAssetIDs, anyUpdated := buildBulkMediaStreamColumns(assets, assetIDByPath, revByPath)
-	sort.Slice(allAssetIDs, func(i, j int) bool { return allAssetIDs[i] < allAssetIDs[j] })
-	needDeleteExisting := anyExistingAsset || anyUpdated
-	if needDeleteExisting {
-		pgBatch.Queue(`DELETE FROM media_streams WHERE asset_id = ANY($1::bigint[])`, allAssetIDs)
-	}
-	if len(cols.assetIDs) > 0 {
-		pgBatch.Queue(`
-			INSERT INTO media_streams (
-				asset_id, stream_index, kind, codec, profile, codec_level, bit_depth, chroma,
-				width, height, bitrate_bps, frame_rate, is_interlaced, color_space, color_transfer, dv_profile, channels,
-				channel_layout, sample_rate, language, title, is_default, is_forced, is_external, blob_key
-			)
-			SELECT aid, idx, k, c, pr, lvl, bd, chm, w, h, bps, fps, intl, cs, ct, dv, ch, cl, sr, lang, ttl, def, frc, ext, ''
-			FROM unnest(
-				$1::bigint[], $2::integer[], $3::text[], $4::text[], $5::text[],
-				$6::integer[], $7::smallint[], $8::text[], $9::integer[], $10::integer[],
-				$11::bigint[], $12::real[], $13::boolean[], $14::text[], $15::text[],
-				$16::smallint[], $17::smallint[], $18::text[], $19::integer[], $20::text[],
-				$21::text[], $22::boolean[], $23::boolean[], $24::boolean[]
-			) AS u(aid, idx, k, c, pr, lvl, bd, chm, w, h, bps, fps, intl, cs, ct, dv, ch, cl, sr, lang, ttl, def, frc, ext)`,
-			cols.assetIDs, cols.indices, cols.kinds, cols.codecs, cols.profiles,
-			cols.codecLevels, cols.bitDepths, cols.chromas, cols.widths, cols.heights,
-			cols.bitrates, cols.frameRates, cols.interlaced, cols.colorSpaces, cols.colorTransfers,
-			cols.dvProfiles, cols.channels, cols.channelLayouts, cols.sampleRates, cols.languages,
-			cols.titles, cols.isDefaults, cols.isForced, cols.isExternal,
+const bulkInsertMediaStreamsSQL = `
+	INSERT INTO media_streams (
+		asset_id, stream_index, kind, codec, profile, codec_level, bit_depth, chroma,
+		width, height, bitrate_bps, frame_rate, is_interlaced, color_space, color_transfer, dv_profile,
+		channels, channel_layout, sample_rate, language, title,
+		is_default, is_forced, is_external, blob_key
+	)
+	SELECT aid, idx, k, c, pr, lvl, bd, chm, w, h, bps, fps, intl, cs, ct, dv, ch, cl, sr, lang, ttl, def, frc, ext, bk
+	FROM unnest(
+		$1::bigint[], $2::integer[], $3::text[], $4::text[], $5::text[],
+		$6::integer[], $7::smallint[], $8::text[], $9::integer[], $10::integer[],
+		$11::bigint[], $12::real[], $13::boolean[], $14::text[], $15::text[],
+		$16::smallint[], $17::smallint[], $18::text[], $19::integer[], $20::text[],
+		$21::text[], $22::boolean[], $23::boolean[], $24::boolean[], $25::text[]
+	) AS u(aid, idx, k, c, pr, lvl, bd, chm, w, h, bps, fps, intl, cs, ct, dv, ch, cl, sr, lang, ttl, def, frc, ext, bk)
+	ON CONFLICT (asset_id, stream_index) DO UPDATE SET
+		kind           = EXCLUDED.kind,
+		codec          = EXCLUDED.codec,
+		profile        = EXCLUDED.profile,
+		codec_level    = EXCLUDED.codec_level,
+		bit_depth      = EXCLUDED.bit_depth,
+		chroma         = EXCLUDED.chroma,
+		width          = EXCLUDED.width,
+		height         = EXCLUDED.height,
+		bitrate_bps    = EXCLUDED.bitrate_bps,
+		frame_rate     = EXCLUDED.frame_rate,
+		is_interlaced  = EXCLUDED.is_interlaced,
+		color_space    = EXCLUDED.color_space,
+		color_transfer = EXCLUDED.color_transfer,
+		dv_profile     = EXCLUDED.dv_profile,
+		channels       = EXCLUDED.channels,
+		channel_layout = EXCLUDED.channel_layout,
+		sample_rate    = EXCLUDED.sample_rate,
+		language       = EXCLUDED.language,
+		title          = EXCLUDED.title,
+		is_default     = EXCLUDED.is_default,
+		is_forced      = EXCLUDED.is_forced,
+		is_external    = EXCLUDED.is_external,
+		blob_key       = EXCLUDED.blob_key`
+
+func queueBulkMediaStreams(pgBatch *pgx.Batch, cols bulkMediaStreamColumns) {
+	for start := 0; start < len(cols.assetIDs); start += maxBulkUnnestRows {
+		end := min(start+maxBulkUnnestRows, len(cols.assetIDs))
+		pgBatch.Queue(bulkInsertMediaStreamsSQL,
+			cols.assetIDs[start:end], cols.indices[start:end], cols.kinds[start:end], cols.codecs[start:end], cols.profiles[start:end],
+			cols.codecLevels[start:end], cols.bitDepths[start:end], cols.chromas[start:end], cols.widths[start:end], cols.heights[start:end],
+			cols.bitrates[start:end], cols.frameRates[start:end], cols.interlaced[start:end], cols.colorSpaces[start:end], cols.colorTransfers[start:end],
+			cols.dvProfiles[start:end], cols.channels[start:end], cols.channelLayouts[start:end], cols.sampleRates[start:end], cols.languages[start:end],
+			cols.titles[start:end], cols.isDefaults[start:end], cols.isForced[start:end], cols.isExternal[start:end], cols.blobKeys[start:end],
 		)
 	}
+}
 
-	chapCols := buildBulkChapterColumns(assets, assetIDByPath)
-	if needDeleteExisting {
+func execPGXBatchTx(ctx context.Context, tx pgx.Tx, pgBatch *pgx.Batch) error {
+	if pgBatch.Len() == 0 {
+		return nil
+	}
+	br := tx.SendBatch(ctx, pgBatch)
+	for i := 0; i < pgBatch.Len(); i++ {
+		if _, err := br.Exec(); err != nil {
+			_ = br.Close()
+			return err
+		}
+	}
+	return br.Close()
+}
+
+func (r *PGRepository) bulkInsertMediaStreamsTx(ctx context.Context, tx pgx.Tx, cols bulkMediaStreamColumns) error {
+	if len(cols.assetIDs) == 0 {
+		return nil
+	}
+	pgBatch := &pgx.Batch{}
+	queueBulkMediaStreams(pgBatch, cols)
+	return execPGXBatchTx(ctx, tx, pgBatch)
+}
+
+const bulkUpsertContainerChaptersSQL = `
+	INSERT INTO media_markers (asset_id, kind, start_ms, end_ms, title, source)
+	SELECT aid, 'chapter', sms, ems, ttl, 'container'
+	FROM unnest($1::bigint[], $2::bigint[], $3::bigint[], $4::text[]) AS u(aid, sms, ems, ttl)
+	ON CONFLICT (asset_id, kind, start_ms) DO UPDATE SET
+		end_ms = EXCLUDED.end_ms,
+		title  = EXCLUDED.title,
+		source = EXCLUDED.source`
+
+func queueBulkContainerChapters(pgBatch *pgx.Batch, chapCols bulkChapterColumns) {
+	for start := 0; start < len(chapCols.assetIDs); start += maxBulkUnnestRows {
+		end := min(start+maxBulkUnnestRows, len(chapCols.assetIDs))
+		pgBatch.Queue(bulkUpsertContainerChaptersSQL,
+			chapCols.assetIDs[start:end], chapCols.startMS[start:end], chapCols.endMS[start:end], chapCols.titles[start:end],
+		)
+	}
+}
+
+func (r *PGRepository) replaceContainerMarkersBulkTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	assetIDs []int64,
+	chapCols bulkChapterColumns,
+) error {
+	if len(assetIDs) == 0 && len(chapCols.assetIDs) == 0 {
+		return nil
+	}
+	pgBatch := &pgx.Batch{}
+	for start := 0; start < len(assetIDs); start += maxBulkUnnestRows {
+		end := min(start+maxBulkUnnestRows, len(assetIDs))
 		pgBatch.Queue(`
 			DELETE FROM media_markers
 			WHERE asset_id = ANY($1::bigint[]) AND kind = 'chapter' AND source = 'container'`,
-			allAssetIDs,
+			assetIDs[start:end],
 		)
 	}
-	if len(chapCols.assetIDs) > 0 {
-		pgBatch.Queue(`
-			INSERT INTO media_markers (asset_id, kind, start_ms, end_ms, title, source)
-			SELECT aid, 'chapter', sms, ems, ttl, 'container'
-			FROM unnest($1::bigint[], $2::bigint[], $3::bigint[], $4::text[]) AS u(aid, sms, ems, ttl)
-			ON CONFLICT (asset_id, kind, start_ms) DO UPDATE SET
-				end_ms = EXCLUDED.end_ms,
-				title  = EXCLUDED.title,
-				source = EXCLUDED.source`,
-			chapCols.assetIDs, chapCols.startMS, chapCols.endMS, chapCols.titles,
-		)
-	}
-
-	if pgBatch.Len() > 0 {
-		br := tx.SendBatch(ctx, pgBatch)
-		for i := 0; i < pgBatch.Len(); i++ {
-			if _, err := br.Exec(); err != nil {
-				_ = br.Close()
-				return nil, err
-			}
-		}
-		if err := br.Close(); err != nil {
-			return nil, err
-		}
-	}
-
-	records := make([]UpsertedRecord, n)
-	for i, a := range assets {
-		records[i] = UpsertedRecord{
-			ItemID:        itemIDs[i],
-			VersionID:     versionIDs[i],
-			AssetID:       assetIDByPath[a.RelPath],
-			RelPath:       a.RelPath,
-			MediaRevision: revByPath[a.RelPath],
-		}
-	}
-	return records, nil
+	queueBulkContainerChapters(pgBatch, chapCols)
+	return execPGXBatchTx(ctx, tx, pgBatch)
 }
 
 type bulkMediaStreamColumns struct {
@@ -1043,6 +1249,115 @@ type bulkMediaStreamColumns struct {
 	isDefaults     []bool
 	isForced       []bool
 	isExternal     []bool
+	blobKeys       []string
+}
+
+func (cols *bulkMediaStreamColumns) appendEmbeddedStreams(assetID int64, streams []probe.StreamFacts) int {
+	seenIdxPos := make(map[int]int, len(streams))
+	maxIdx := -1
+	for si, st := range streams {
+		if st.Kind != probe.KindVideo && st.Kind != probe.KindAudio && st.Kind != probe.KindSubtitle {
+			continue
+		}
+		idx := st.Index
+		if idx < 0 {
+			idx = si
+		}
+		if idx > maxIdx {
+			maxIdx = idx
+		}
+		codec := st.Codec
+		if codec == "" {
+			codec = "unknown"
+		}
+		if pos, dup := seenIdxPos[idx]; dup {
+			cols.kinds[pos] = string(st.Kind)
+			cols.codecs[pos] = codec
+			cols.profiles[pos] = st.Profile
+			cols.codecLevels[pos] = max(st.CodecLevel, 0)
+			cols.bitDepths[pos] = int16(st.BitDepth)
+			cols.chromas[pos] = st.Chroma
+			cols.widths[pos] = st.Width
+			cols.heights[pos] = st.Height
+			cols.bitrates[pos] = max(st.BitrateBPS, int64(0))
+			cols.frameRates[pos] = max(st.FrameRate, float32(0))
+			cols.interlaced[pos] = st.Interlaced
+			cols.colorSpaces[pos] = st.ColorSpace
+			cols.colorTransfers[pos] = st.ColorTransfer
+			cols.dvProfiles[pos] = int16(st.DVProfile)
+			cols.channels[pos] = int16(st.Channels)
+			cols.channelLayouts[pos] = st.ChannelLayout
+			cols.sampleRates[pos] = st.SampleRate
+			cols.languages[pos] = st.Language
+			cols.titles[pos] = st.Title
+			cols.isDefaults[pos] = st.IsDefault
+			cols.isForced[pos] = st.IsForced
+			cols.isExternal[pos] = false
+			cols.blobKeys[pos] = ""
+			continue
+		}
+		seenIdxPos[idx] = len(cols.assetIDs)
+		cols.assetIDs = append(cols.assetIDs, assetID)
+		cols.indices = append(cols.indices, idx)
+		cols.kinds = append(cols.kinds, string(st.Kind))
+		cols.codecs = append(cols.codecs, codec)
+		cols.profiles = append(cols.profiles, st.Profile)
+		cols.codecLevels = append(cols.codecLevels, max(st.CodecLevel, 0))
+		cols.bitDepths = append(cols.bitDepths, int16(st.BitDepth))
+		cols.chromas = append(cols.chromas, st.Chroma)
+		cols.widths = append(cols.widths, st.Width)
+		cols.heights = append(cols.heights, st.Height)
+		cols.bitrates = append(cols.bitrates, max(st.BitrateBPS, int64(0)))
+		cols.frameRates = append(cols.frameRates, max(st.FrameRate, float32(0)))
+		cols.interlaced = append(cols.interlaced, st.Interlaced)
+		cols.colorSpaces = append(cols.colorSpaces, st.ColorSpace)
+		cols.colorTransfers = append(cols.colorTransfers, st.ColorTransfer)
+		cols.dvProfiles = append(cols.dvProfiles, int16(st.DVProfile))
+		cols.channels = append(cols.channels, int16(st.Channels))
+		cols.channelLayouts = append(cols.channelLayouts, st.ChannelLayout)
+		cols.sampleRates = append(cols.sampleRates, st.SampleRate)
+		cols.languages = append(cols.languages, st.Language)
+		cols.titles = append(cols.titles, st.Title)
+		cols.isDefaults = append(cols.isDefaults, st.IsDefault)
+		cols.isForced = append(cols.isForced, st.IsForced)
+		cols.isExternal = append(cols.isExternal, false)
+		cols.blobKeys = append(cols.blobKeys, "")
+	}
+	return maxIdx
+}
+
+func (cols *bulkMediaStreamColumns) appendExternalStream(
+	assetID int64,
+	idx int,
+	kind, codec, language, title string,
+	isDefault, isForced bool,
+	blobKey string,
+) {
+	cols.assetIDs = append(cols.assetIDs, assetID)
+	cols.indices = append(cols.indices, idx)
+	cols.kinds = append(cols.kinds, kind)
+	cols.codecs = append(cols.codecs, codec)
+	cols.profiles = append(cols.profiles, "")
+	cols.codecLevels = append(cols.codecLevels, 0)
+	cols.bitDepths = append(cols.bitDepths, 0)
+	cols.chromas = append(cols.chromas, "")
+	cols.widths = append(cols.widths, 0)
+	cols.heights = append(cols.heights, 0)
+	cols.bitrates = append(cols.bitrates, 0)
+	cols.frameRates = append(cols.frameRates, 0)
+	cols.interlaced = append(cols.interlaced, false)
+	cols.colorSpaces = append(cols.colorSpaces, "")
+	cols.colorTransfers = append(cols.colorTransfers, "")
+	cols.dvProfiles = append(cols.dvProfiles, 0)
+	cols.channels = append(cols.channels, 0)
+	cols.channelLayouts = append(cols.channelLayouts, "")
+	cols.sampleRates = append(cols.sampleRates, 0)
+	cols.languages = append(cols.languages, language)
+	cols.titles = append(cols.titles, title)
+	cols.isDefaults = append(cols.isDefaults, isDefault)
+	cols.isForced = append(cols.isForced, isForced)
+	cols.isExternal = append(cols.isExternal, true)
+	cols.blobKeys = append(cols.blobKeys, blobKey)
 }
 
 func buildBulkMediaStreamColumns(
@@ -1062,108 +1377,33 @@ func buildBulkMediaStreamColumns(
 		if len(a.Facts.Streams) == 0 && len(a.SidecarSubtitles) == 0 {
 			continue
 		}
-		seenIdxPos := make(map[int]int, len(a.Facts.Streams))
-		maxIdx := -1
-		for si, st := range a.Facts.Streams {
-			if st.Kind != "video" && st.Kind != "audio" && st.Kind != "subtitle" {
-				continue
-			}
-			idx := st.Index
-			if idx < 0 {
-				idx = si
-			}
-			if idx > maxIdx {
-				maxIdx = idx
-			}
-			codec := st.Codec
-			if codec == "" {
-				codec = "unknown"
-			}
-			if pos, dup := seenIdxPos[idx]; dup {
-				cols.kinds[pos] = string(st.Kind)
-				cols.codecs[pos] = codec
-				cols.profiles[pos] = st.Profile
-				cols.codecLevels[pos] = max(st.CodecLevel, 0)
-				cols.bitDepths[pos] = int16(st.BitDepth)
-				cols.chromas[pos] = st.Chroma
-				cols.widths[pos] = st.Width
-				cols.heights[pos] = st.Height
-				cols.bitrates[pos] = max(st.BitrateBPS, int64(0))
-				cols.frameRates[pos] = max(st.FrameRate, float32(0))
-				cols.interlaced[pos] = st.Interlaced
-				cols.colorSpaces[pos] = st.ColorSpace
-				cols.colorTransfers[pos] = st.ColorTransfer
-				cols.dvProfiles[pos] = int16(st.DVProfile)
-				cols.channels[pos] = int16(st.Channels)
-				cols.channelLayouts[pos] = st.ChannelLayout
-				cols.sampleRates[pos] = st.SampleRate
-				cols.languages[pos] = st.Language
-				cols.titles[pos] = st.Title
-				cols.isDefaults[pos] = st.IsDefault
-				cols.isForced[pos] = st.IsForced
-				cols.isExternal[pos] = false
-				continue
-			}
-			seenIdxPos[idx] = len(cols.assetIDs)
-			cols.assetIDs = append(cols.assetIDs, aid)
-			cols.indices = append(cols.indices, idx)
-			cols.kinds = append(cols.kinds, string(st.Kind))
-			cols.codecs = append(cols.codecs, codec)
-			cols.profiles = append(cols.profiles, st.Profile)
-			cols.codecLevels = append(cols.codecLevels, max(st.CodecLevel, 0))
-			cols.bitDepths = append(cols.bitDepths, int16(st.BitDepth))
-			cols.chromas = append(cols.chromas, st.Chroma)
-			cols.widths = append(cols.widths, st.Width)
-			cols.heights = append(cols.heights, st.Height)
-			cols.bitrates = append(cols.bitrates, max(st.BitrateBPS, int64(0)))
-			cols.frameRates = append(cols.frameRates, max(st.FrameRate, float32(0)))
-			cols.interlaced = append(cols.interlaced, st.Interlaced)
-			cols.colorSpaces = append(cols.colorSpaces, st.ColorSpace)
-			cols.colorTransfers = append(cols.colorTransfers, st.ColorTransfer)
-			cols.dvProfiles = append(cols.dvProfiles, int16(st.DVProfile))
-			cols.channels = append(cols.channels, int16(st.Channels))
-			cols.channelLayouts = append(cols.channelLayouts, st.ChannelLayout)
-			cols.sampleRates = append(cols.sampleRates, st.SampleRate)
-			cols.languages = append(cols.languages, st.Language)
-			cols.titles = append(cols.titles, st.Title)
-			cols.isDefaults = append(cols.isDefaults, st.IsDefault)
-			cols.isForced = append(cols.isForced, st.IsForced)
-			cols.isExternal = append(cols.isExternal, false)
-		}
+		maxIdx := cols.appendEmbeddedStreams(aid, a.Facts.Streams)
 		nextExternalIdx := maxIdx + 1
 		for _, subPath := range a.SidecarSubtitles {
 			info, ok := ParseSubtitleSidecar(a.RelPath, subPath)
 			if !ok {
 				continue
 			}
-			cols.assetIDs = append(cols.assetIDs, aid)
-			cols.indices = append(cols.indices, nextExternalIdx)
-			cols.kinds = append(cols.kinds, "subtitle")
-			cols.codecs = append(cols.codecs, info.Codec)
-			cols.profiles = append(cols.profiles, "")
-			cols.codecLevels = append(cols.codecLevels, 0)
-			cols.bitDepths = append(cols.bitDepths, 0)
-			cols.chromas = append(cols.chromas, "")
-			cols.widths = append(cols.widths, 0)
-			cols.heights = append(cols.heights, 0)
-			cols.bitrates = append(cols.bitrates, 0)
-			cols.frameRates = append(cols.frameRates, 0)
-			cols.interlaced = append(cols.interlaced, false)
-			cols.colorSpaces = append(cols.colorSpaces, "")
-			cols.colorTransfers = append(cols.colorTransfers, "")
-			cols.dvProfiles = append(cols.dvProfiles, 0)
-			cols.channels = append(cols.channels, 0)
-			cols.channelLayouts = append(cols.channelLayouts, "")
-			cols.sampleRates = append(cols.sampleRates, 0)
-			cols.languages = append(cols.languages, info.Language)
-			cols.titles = append(cols.titles, info.Title)
-			cols.isDefaults = append(cols.isDefaults, info.IsDefault)
-			cols.isForced = append(cols.isForced, info.IsForced)
-			cols.isExternal = append(cols.isExternal, true)
+			cols.appendExternalStream(aid, nextExternalIdx, "subtitle", info.Codec, info.Language, info.Title, info.IsDefault, info.IsForced, "")
 			nextExternalIdx++
 		}
 	}
 	return cols, allAssetIDs, anyUpdated
+}
+
+func buildProbedMediaStreamColumns(
+	assetID int64,
+	streams []probe.StreamFacts,
+	externalStreams []preservedExternalStream,
+) bulkMediaStreamColumns {
+	var cols bulkMediaStreamColumns
+	maxIdx := cols.appendEmbeddedStreams(assetID, streams)
+	nextExtIdx := maxIdx + 1
+	for _, es := range externalStreams {
+		cols.appendExternalStream(assetID, nextExtIdx, es.kind, es.codec, es.language, es.title, es.isDefault, es.isForced, es.blobKey)
+		nextExtIdx++
+	}
+	return cols
 }
 
 type bulkChapterColumns struct {
