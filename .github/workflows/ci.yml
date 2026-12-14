@@ -103,13 +103,13 @@ jobs:
         run: |
           set -o pipefail
           go test -mod=readonly -v -count=1 -timeout 8m \
-            -run '^(TestRustHDR10SubtitleBurnIn_EndToEnd|TestPG17ReviewedEdition|TestPG17DeliveryPointAndBatchParity|TestPG17PlaybackInstanceReceipts|TestPG17ConcurrentAdmissionBatch|TestPG17SearchProjectionPageBoundaries|TestPG17TwoNodeE2EAndRealFFmpeg|TestPG17GridCost|TestPG17TantivySearchAndFacetParity|TestPG17SearchOutboxHardDeletesAndLibraryOps|TestPG17SearchOutboxOutOfOrderTxIDNoSkip|TestWave1RealFFmpegMKVIdxV2RawWindowAndSubtitles|TestRealRustHelperFontSubsetEndToEnd)$' \
+            -run '^(TestRustHDR10SubtitleBurnIn_EndToEnd|TestPG17ReviewedEdition|TestPG17DeliveryPointAndBatchParity|TestPG17PlaybackInstanceReceipts|TestPG17PlaybackTransitions|TestPG17ConcurrentAdmissionBatch|TestPG17SearchProjectionPageBoundaries|TestPG17TwoNodeE2EAndRealFFmpeg|TestPG17GridCost|TestPG17TantivySearchAndFacetParity|TestPG17SearchOutboxHardDeletesAndLibraryOps|TestPG17SearchOutboxOutOfOrderTxIDNoSkip|TestWave1RealFFmpegMKVIdxV2RawWindowAndSubtitles|TestRealRustHelperFontSubsetEndToEnd)$' \
             ./cmd/goby | tee /tmp/pg17-helper-e2e.log
           if grep -q -- '--- SKIP:' /tmp/pg17-helper-e2e.log; then
             echo "Required PG17/helper E2E test skipped unexpectedly." >&2
             exit 1
           fi
-          test "$(grep -c '^--- PASS:' /tmp/pg17-helper-e2e.log)" -eq 13
+          test "$(grep -c '^--- PASS:' /tmp/pg17-helper-e2e.log)" -eq 14
           grep -q 'Real FFmpeg Tier 2 Audio-Only CMAF verified:' /tmp/pg17-helper-e2e.log
           grep -q 'Real FFmpeg Tier 3 4s-Grid CMAF verified:' /tmp/pg17-helper-e2e.log
           go test -mod=readonly -p 1 -v -count=1 -timeout 5m \

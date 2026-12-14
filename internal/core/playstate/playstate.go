@@ -228,6 +228,9 @@ type Service struct {
 	activeMu      sync.RWMutex
 	active        map[streamKey]ActiveStream
 	activeByUser  map[int64]map[streamKey]struct{} // O(user-active) index (RFC v6.0 E11)
+	dirtyLeases   map[int64]struct{}               // local playback IDs changed since the last flush
+	oldestActive  int64                            // conservative lower bound on active UpdatedAt
+	flushGate     chan struct{}                    // serializes snapshots and retries, not heartbeat ingestion
 	lastBroadcast map[streamKey]liveBroadcastState
 
 	livePubCh chan liveSessionMessage
@@ -272,6 +275,8 @@ func NewService(store Store, eventBus bus.Bus, cfg Config) *Service {
 		localReceipts:   make(map[int64]TerminalReceipt),
 		active:          make(map[streamKey]ActiveStream),
 		activeByUser:    make(map[int64]map[streamKey]struct{}),
+		dirtyLeases:     make(map[int64]struct{}),
+		flushGate:       make(chan struct{}, 1),
 		lastBroadcast:   make(map[streamKey]liveBroadcastState),
 		livePubCh:       make(chan liveSessionMessage, livePublishQueueSize),
 	}
@@ -351,7 +356,7 @@ func (s *Service) Start(ctx context.Context) {
 					ts = time.Now().UTC().UnixMilli()
 				}
 				s.markTerminal(msg.Stream.PlaybackID, ts)
-				s.purgePendingForPlayback(msg.Stream.PlaybackID)
+				s.purgePendingForPlayback(msg.Stream)
 			}
 			s.activeMu.Lock()
 			if msg.Remove || msg.Terminal {
@@ -1109,9 +1114,7 @@ validate:
 		s.pendingProgress[uiKey] = delta
 		accepted = true
 	case !hasCrit || delta.LastPlayedUnix > critTS:
-		if !hasPending ||
-			delta.LastPlayedUnix >= curPending.LastPlayedUnix ||
-			(curPending.PlaybackID == delta.PlaybackID && delta.EventSeq > curPending.EventSeq) {
+		if !hasPending || !progressPrecedes(delta, curPending) {
 			s.pendingProgress[uiKey] = delta
 			accepted = true
 		}
@@ -1128,6 +1131,15 @@ validate:
 		IntentRevision: stream.IntentRevision,
 		OwnerVersion:   ownerVer,
 	}
+}
+
+// Compare sequences only within one playback. Unsequenced updates and ties
+// use the observation clock. On an exact tie prefer the newly queued report.
+func progressPrecedes(a, b ProgressDelta) bool {
+	if a.PlaybackID > 0 && a.PlaybackID == b.PlaybackID && a.EventSeq > 0 && b.EventSeq > 0 && a.EventSeq != b.EventSeq {
+		return a.EventSeq < b.EventSeq
+	}
+	return a.LastPlayedUnix < b.LastPlayedUnix
 }
 
 // StopPlayback commits a durable terminal playback transition atomically with
@@ -1201,7 +1213,24 @@ func (s *Service) StopPlayback(ctx context.Context, req StopPlaybackRequest) (St
 
 	var res StopPlaybackResult
 	if pis, ok := s.store.(PlaybackInstanceStore); ok {
-		res, err = pis.CommitPlaybackStop(ctx, req, wasPresented, tracked.OwnerVersion)
+		// A local or peer fence is a hint, not proof: receipts expire. Only
+		// a matching durable outcome can skip the locking stop transaction.
+		// Keep the common reconciliation and peer notification below.
+		if !hadTracked && s.isTerminal(req.PlaybackID) {
+			receipt, found, readErr := pis.GetTerminalReceipt(ctx, req.PlaybackID)
+			if readErr != nil {
+				return StopPlaybackResult{}, readErr
+			}
+			if found {
+				if receipt.UserID != req.UserID || receipt.ItemID != req.ItemID || !authSessionMatches(receipt.AuthSessionID, req.AuthSessionID) {
+					return StopPlaybackResult{}, ErrPlaybackMismatch
+				}
+				res = StopPlaybackResult{State: receipt.ResultState, Receipt: receipt, Deduplicated: true}
+			}
+		}
+		if !res.Deduplicated {
+			res, err = pis.CommitPlaybackStop(ctx, req, wasPresented, tracked.OwnerVersion)
+		}
 		if err != nil {
 			return StopPlaybackResult{}, err
 		}
@@ -1830,6 +1859,14 @@ func (s *Service) ClearActiveStream(ctx context.Context, sessionID int64) bool {
 // (falling back to read-merge + UpsertBatch only for custom stores without
 // ProgressStore) and extends active local playback leases in PG.
 func (s *Service) Flush(ctx context.Context) error {
+	// A concurrent drain must not commit a newer snapshot and then have
+	// its predecessor overwrite an unsequenced pause or retry an older one.
+	select {
+	case s.flushGate <- struct{}{}:
+		defer func() { <-s.flushGate }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 	s.pendingMu.Lock()
 	var deltas []ProgressDelta
 	if len(s.pendingProgress) > 0 {
@@ -1889,7 +1926,7 @@ func (s *Service) Flush(ctx context.Context) error {
 				if critTS, hasCrit := s.lastCritical[k]; hasCrit && d.LastPlayedUnix <= critTS {
 					continue
 				}
-				if cur, newer := s.pendingProgress[k]; !newer || d.LastPlayedUnix > cur.LastPlayedUnix {
+				if cur, queued := s.pendingProgress[k]; !queued || progressPrecedes(cur, d) {
 					s.pendingProgress[k] = d
 				}
 			}
@@ -1897,39 +1934,68 @@ func (s *Service) Flush(ctx context.Context) error {
 		}
 	}
 
-	// Best-effort batched lease renewal and state/revision sync for active local v6 playback instances.
-	// Expiry is derived from each stream's last observed heartbeat UpdatedAt so idle streams
-	// are never artificially kept alive across flushes.
 	if pis, ok := s.store.(PlaybackInstanceStore); ok {
-		leaseTTL := s.effectiveLeaseTTL()
-		var updates []LeaseHeartbeatUpdate
-		s.activeMu.RLock()
-		for k, st := range s.active {
-			if k.playback && st.NodeID == s.cfg.NodeID && st.UpdatedAt > 0 {
-				updates = append(updates, LeaseHeartbeatUpdate{
-					PlaybackID:     st.PlaybackID,
-					State:          st.State,
-					EventSeq:       st.EventSeq,
-					IntentRevision: st.IntentRevision,
-					PlanRevision:   st.PlanRevision,
-					ExpiresAt:      time.Unix(st.UpdatedAt, 0).UTC().Add(leaseTTL),
-				})
-			}
-		}
-		s.activeMu.RUnlock()
-		if len(updates) > 0 {
-			if err := pis.RenewPlaybackLeases(ctx, updates); err != nil {
-				flushErr = errors.Join(flushErr, err)
-			}
+		if err := s.flushLeases(ctx, pis); err != nil {
+			flushErr = errors.Join(flushErr, err)
 		}
 	}
-
 	return flushErr
+}
+
+// Detach dirty IDs before I/O. A newer heartbeat can enqueue the same ID
+// while this snapshot is in flight. Never acknowledge that newer report.
+func (s *Service) flushLeases(ctx context.Context, store PlaybackInstanceStore) error {
+	ttl := s.effectiveLeaseTTL()
+	s.activeMu.Lock()
+	if len(s.dirtyLeases) == 0 {
+		s.activeMu.Unlock()
+		return nil
+	}
+	updates := make([]LeaseHeartbeatUpdate, 0, len(s.dirtyLeases))
+	for id := range s.dirtyLeases {
+		st := s.active[streamKey{playback: true, id: id}]
+		updates = append(updates, LeaseHeartbeatUpdate{
+			PlaybackID:     id,
+			State:          st.State,
+			EventSeq:       st.EventSeq,
+			IntentRevision: st.IntentRevision,
+			PlanRevision:   st.PlanRevision,
+			ExpiresAt:      time.Unix(st.UpdatedAt, 0).UTC().Add(ttl),
+		})
+	}
+	clear(s.dirtyLeases)
+	s.activeMu.Unlock()
+	if err := store.RenewPlaybackLeases(ctx, updates); err != nil {
+		// Retry the current local observation, not a stale snapshot. Stop,
+		// expiry and peer takeover all remove the obligation to renew here.
+		s.activeMu.Lock()
+		for _, u := range updates {
+			if st, ok := s.active[streamKey{playback: true, id: u.PlaybackID}]; ok && st.NodeID == s.cfg.NodeID && st.UpdatedAt > 0 {
+				s.dirtyLeases[u.PlaybackID] = struct{}{}
+			}
+		}
+		s.activeMu.Unlock()
+		return err
+	}
+	return nil
 }
 
 // Caller must hold s.activeMu.
 func (s *Service) setActiveLocked(key streamKey, stream ActiveStream) {
-	if prev, existed := s.active[key]; existed && prev.UserID > 0 && prev.UserID != stream.UserID {
+	prev, existed := s.active[key]
+	if len(s.active) == 0 || stream.UpdatedAt < s.oldestActive {
+		s.oldestActive = stream.UpdatedAt
+	}
+	if key.playback {
+		if stream.NodeID != s.cfg.NodeID || stream.UpdatedAt <= 0 {
+			delete(s.dirtyLeases, key.id)
+		} else if !existed || stream.NodeID != prev.NodeID || stream.UpdatedAt != prev.UpdatedAt ||
+			stream.State != prev.State || stream.EventSeq != prev.EventSeq ||
+			stream.IntentRevision != prev.IntentRevision || stream.PlanRevision != prev.PlanRevision {
+			s.dirtyLeases[key.id] = struct{}{}
+		}
+	}
+	if existed && prev.UserID > 0 && prev.UserID != stream.UserID {
 		if set := s.activeByUser[prev.UserID]; set != nil {
 			delete(set, key)
 			if len(set) == 0 {
@@ -1938,7 +2004,7 @@ func (s *Service) setActiveLocked(key streamKey, stream ActiveStream) {
 		}
 	}
 	s.active[key] = stream
-	if stream.UserID > 0 {
+	if stream.UserID > 0 && (!existed || prev.UserID != stream.UserID) {
 		set := s.activeByUser[stream.UserID]
 		if set == nil {
 			set = make(map[streamKey]struct{})
@@ -1952,6 +2018,9 @@ func (s *Service) setActiveLocked(key streamKey, stream ActiveStream) {
 func (s *Service) deleteActiveLocked(key streamKey) (ActiveStream, bool) {
 	prev, existed := s.active[key]
 	delete(s.active, key)
+	if key.playback {
+		delete(s.dirtyLeases, key.id)
+	}
 	delete(s.lastBroadcast, key)
 	if existed && prev.UserID > 0 {
 		if set := s.activeByUser[prev.UserID]; set != nil {
@@ -1999,17 +2068,15 @@ func (s *Service) markTerminal(playbackID, ts int64) {
 	s.terminalFence[playbackID] = ts
 }
 
-func (s *Service) purgePendingForPlayback(playbackID int64) {
-	if playbackID <= 0 {
-		return
-	}
+func (s *Service) purgePendingForPlayback(stream ActiveStream) {
 	s.pendingMu.Lock()
-	for k, v := range s.pendingProgress {
-		if v.PlaybackID == playbackID {
-			delete(s.pendingProgress, k)
-		}
+	defer s.pendingMu.Unlock()
+	// Terminal announcements include the user/item key. A different tab
+	// may already own the same item, so match the exact playback as well.
+	k := userItemKey{userID: stream.UserID, itemID: stream.ItemID}
+	if d, ok := s.pendingProgress[k]; ok && d.PlaybackID == stream.PlaybackID {
+		delete(s.pendingProgress, k)
 	}
-	s.pendingMu.Unlock()
 }
 
 func (s *Service) loadCurrent(ctx context.Context, userID, itemID int64) (ItemState, error) {
@@ -2277,12 +2344,20 @@ func (s *Service) publishLiveSession(ctx context.Context, msg liveSessionMessage
 func (s *Service) pruneActive(now time.Time) {
 	cutoff := now.Add(-s.cfg.ActiveTTL).Unix()
 	s.activeMu.Lock()
+	defer s.activeMu.Unlock()
+	if len(s.active) == 0 || s.oldestActive >= cutoff {
+		return
+	}
+	var oldest int64
+	found := false
 	for k, st := range s.active {
 		if st.UpdatedAt < cutoff {
 			s.deleteActiveLocked(k)
+		} else if !found || st.UpdatedAt < oldest {
+			oldest, found = st.UpdatedAt, true
 		}
 	}
-	s.activeMu.Unlock()
+	s.oldestActive = oldest
 }
 
 func firstPositive(a, b int64) int64 {

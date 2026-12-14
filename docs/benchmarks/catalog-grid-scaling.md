@@ -64,4 +64,4 @@ Linux Go microbenchmark at four CPUs, fixed test clock, median of three runs per
 | 1,024 | 33,458 → 290 | 180,352 → 0 | 6,879 → 38 |
 | 8,192 | 303,381 → 276 | 1,442,484 → 0 | 56,246 → 37 |
 
-The empty-overlay control did not improve. The high-cardinality rows are stress cases, not an estimate of normal viewing history. The next measurements should vary access policies, edits, sorting and history distributions concurrently with playback, rather than infer playback capacity from these browse-only tests.
+The empty-overlay control did not improve. The high-cardinality rows are stress cases, not an estimate of normal viewing history. The next measurements should vary access policies, edits, sorting and history distributions concurrently with playback, rather than infer playback capacity from these browse-only tests. The [playback state pressure report](playback-state-pressure.md) separately measures independent playback instances and concurrent catalog projection reads.

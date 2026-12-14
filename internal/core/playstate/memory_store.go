@@ -671,7 +671,8 @@ func (m *MemoryStore) RenewPlaybackLeases(_ context.Context, updates []LeaseHear
 			if !u.ExpiresAt.IsZero() && u.ExpiresAt.After(cur.expiresAt) {
 				cur.expiresAt = u.ExpiresAt
 			}
-			if u.State.IsActive() && (cur.state == PlaybackStatePlanned || u.State != PlaybackStatePlanned) {
+			if u.EventSeq >= cur.lastEventSeq && u.IntentRevision >= cur.intentRevision && u.PlanRevision >= cur.planRevision &&
+				u.State.IsActive() && (cur.state == PlaybackStatePlanned || u.State != PlaybackStatePlanned) {
 				cur.state = u.State
 			}
 			if u.EventSeq > cur.lastEventSeq {
