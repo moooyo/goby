@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::ffi::{c_int, c_void, CStr};
+use std::ffi::{c_int, c_void};
 use std::path::Path;
 use std::ptr;
 use std::time::Duration;
@@ -7,8 +7,7 @@ use std::time::Duration;
 use goby_audio::{AudioSessionCache, AudioSessionKey, CachedAudioSession};
 use goby_helper_wire::HelloPayload;
 use goby_libav::{
-    av_err_eagain, av_err_eof, av_err_string, ffi, libav_version_string, rational,
-    to_cstring, AvBufferRef, AvDict, AvFilterGraph, AvFrame,
+    av_err_string, ffi, libav_version_string, to_cstring, AvBufferRef, AvDict, AvFrame,
 };
 
 use crate::session::{CachedStreamSession, StreamSessionKey};
@@ -908,310 +907,6 @@ fn save_cached_hw_probe(cache_dir: &Path, fingerprint: &str, output: &HardwarePr
     }
 }
 
-/// Computes `(min_y, max_y, variance)` over an 8-bit luma plane.
-pub fn compute_luma_stats(plane: &[u8], linesize: usize, width: usize, height: usize) -> (u8, u8, f64) {
-    if width == 0 || height == 0 || linesize < width {
-        return (0, 0, 0.0);
-    }
-    let needed = (height - 1).saturating_mul(linesize).saturating_add(width);
-    if plane.len() < needed {
-        return (0, 0, 0.0);
-    }
-    let mut min_y = u8::MAX;
-    let mut max_y = u8::MIN;
-    let mut sum = 0f64;
-    let mut sum_sq = 0f64;
-    let count = (width * height) as f64;
-    for r in 0..height {
-        let row = &plane[r * linesize..r * linesize + width];
-        for &px in row {
-            if px < min_y {
-                min_y = px;
-            }
-            if px > max_y {
-                max_y = px;
-            }
-            let v = f64::from(px);
-            sum += v;
-            sum_sq += v * v;
-        }
-    }
-    let mean = sum / count;
-    let var = (sum_sq / count - mean * mean).max(0.0);
-    (min_y, max_y, var)
-}
-
-/// Returns true when an 8-bit luma plane has genuine non-blank pixel variation,
-/// rejecting all-zero/all-16 black or flat corrupted GPU output frames.
-pub fn is_non_blank_luma(plane: &[u8], linesize: usize, width: usize, height: usize) -> bool {
-    let (min_y, max_y, var) = compute_luma_stats(plane, linesize, width, height);
-    max_y.saturating_sub(min_y) >= 8 && var >= 4.0
-}
-
-unsafe fn fill_test_pattern_nv12(frame: *mut ffi::AVFrame, width: i32, height: i32) {
-    let w = width as usize;
-    let h = height as usize;
-    let y_ls = (*frame).linesize[0] as usize;
-    let uv_ls = (*frame).linesize[1] as usize;
-    if !(*frame).data[0].is_null() && y_ls >= w {
-        for r in 0..h {
-            let row = std::slice::from_raw_parts_mut((*frame).data[0].add(r * y_ls), w);
-            for (c, px) in row.iter_mut().enumerate() {
-                *px = (32 + ((r * 3 + c * 2) % 180)) as u8;
-            }
-        }
-    }
-    if !(*frame).data[1].is_null() && uv_ls >= w {
-        for r in 0..(h / 2) {
-            let row = std::slice::from_raw_parts_mut((*frame).data[1].add(r * uv_ls), w);
-            row.fill(128);
-        }
-    }
-}
-
-unsafe fn fill_test_pattern_p010(frame: *mut ffi::AVFrame, width: i32, height: i32) {
-    let w = width as usize;
-    let h = height as usize;
-    let y_ls = (*frame).linesize[0] as usize;
-    let uv_ls = (*frame).linesize[1] as usize;
-    if !(*frame).data[0].is_null() && y_ls >= w * 2 {
-        for r in 0..h {
-            let row = std::slice::from_raw_parts_mut((*frame).data[0].add(r * y_ls), w * 2);
-            for c in 0..w {
-                let y10 = (128 + ((r * 8 + c * 4) % 700)) as u16;
-                let le = (y10 << 6).to_le_bytes();
-                row[c * 2] = le[0];
-                row[c * 2 + 1] = le[1];
-            }
-        }
-    }
-    if !(*frame).data[1].is_null() && uv_ls >= w * 2 {
-        let neutral = (512u16 << 6).to_le_bytes();
-        for r in 0..(h / 2) {
-            let row = std::slice::from_raw_parts_mut((*frame).data[1].add(r * uv_ls), w * 2);
-            for c in 0..w {
-                row[c * 2] = neutral[0];
-                row[c * 2 + 1] = neutral[1];
-            }
-        }
-    }
-}
-
-/// Runs a 1-frame 64x64 filtergraph micro-probe in-process and verifies that at
-/// least one output frame is produced with non-blank luma variance.
-fn run_one_frame_filter_micro_probe(
-    hw: &PersistentHwState,
-    filter_descr: &str,
-    in_pix_fmt: ffi::AVPixelFormat,
-    hdr_pq: bool,
-    interlaced: bool,
-    use_vulkan: bool,
-) -> bool {
-    const W: i32 = 64;
-    const H: i32 = 64;
-
-    let Some(mut graph) = AvFilterGraph::alloc() else {
-        return false;
-    };
-    let (Some(mut in_frame), Some(mut out_frame)) = (AvFrame::alloc(), AvFrame::alloc()) else {
-        return false;
-    };
-    let (Some(buf_name), Some(sink_name), Some(in_label), Some(out_label), Some(descr_cstr)) = (
-        to_cstring("buffer"),
-        to_cstring("buffersink"),
-        to_cstring("in"),
-        to_cstring("out"),
-        to_cstring(filter_descr),
-    ) else {
-        return false;
-    };
-
-    unsafe {
-        (*graph.as_mut_ptr()).nb_threads = 1;
-        let buffersrc = ffi::avfilter_get_by_name(buf_name.as_ptr());
-        let buffersink = ffi::avfilter_get_by_name(sink_name.as_ptr());
-        if buffersrc.is_null() || buffersink.is_null() {
-            return false;
-        }
-        let src_ctx =
-            ffi::avfilter_graph_alloc_filter(graph.as_mut_ptr(), buffersrc, in_label.as_ptr());
-        if src_ctx.is_null() {
-            return false;
-        }
-        let par = ffi::av_buffersrc_parameters_alloc();
-        if par.is_null() {
-            return false;
-        }
-        (*par).format = in_pix_fmt as c_int;
-        (*par).time_base = rational(1, 30);
-        (*par).width = W;
-        (*par).height = H;
-        (*par).sample_aspect_ratio = rational(1, 1);
-        (*par).frame_rate = rational(30, 1);
-        let cs = if hdr_pq {
-            ffi::AVCOL_SPC_BT2020_NCL
-        } else {
-            ffi::AVCOL_SPC_BT709
-        };
-        ffi::goby_buffersrc_set_color(par, cs, ffi::AVCOL_RANGE_MPEG);
-        let set_rc = ffi::av_buffersrc_parameters_set(src_ctx, par);
-        ffi::av_free(par as *mut c_void);
-        if set_rc < 0 || ffi::avfilter_init_str(src_ctx, ptr::null()) < 0 {
-            return false;
-        }
-
-        let mut sink_ctx: *mut ffi::AVFilterContext = ptr::null_mut();
-        if ffi::avfilter_graph_create_filter(
-            &mut sink_ctx,
-            buffersink,
-            out_label.as_ptr(),
-            ptr::null(),
-            ptr::null_mut(),
-            graph.as_mut_ptr(),
-        ) < 0
-        {
-            return false;
-        }
-
-        let mut outputs = ffi::avfilter_inout_alloc();
-        let mut inputs = ffi::avfilter_inout_alloc();
-        if outputs.is_null() || inputs.is_null() {
-            ffi::avfilter_inout_free(&mut inputs);
-            ffi::avfilter_inout_free(&mut outputs);
-            return false;
-        }
-        (*outputs).name = ffi::av_strdup(in_label.as_ptr());
-        (*outputs).filter_ctx = src_ctx;
-        (*outputs).pad_idx = 0;
-        (*outputs).next = ptr::null_mut();
-        (*inputs).name = ffi::av_strdup(out_label.as_ptr());
-        (*inputs).filter_ctx = sink_ctx;
-        (*inputs).pad_idx = 0;
-        (*inputs).next = ptr::null_mut();
-
-        let parse_rc = ffi::avfilter_graph_parse_ptr(
-            graph.as_mut_ptr(),
-            descr_cstr.as_ptr(),
-            &mut inputs,
-            &mut outputs,
-            ptr::null_mut(),
-        );
-        ffi::avfilter_inout_free(&mut inputs);
-        ffi::avfilter_inout_free(&mut outputs);
-        if parse_rc < 0 {
-            return false;
-        }
-
-        let nb_filters = (*graph.as_mut_ptr()).nb_filters;
-        let filters = (*graph.as_mut_ptr()).filters;
-        let mut seen_libplacebo = false;
-        for i in 0..nb_filters {
-            let fc = *filters.add(i as usize);
-            let fname = if !(*fc).filter.is_null() && !(*(*fc).filter).name.is_null() {
-                CStr::from_ptr((*(*fc).filter).name).to_str().unwrap_or("")
-            } else {
-                ""
-            };
-            if fname == "libplacebo" {
-                seen_libplacebo = true;
-            }
-            let dev = if use_vulkan
-                && hw.vulkan_ctx.is_some()
-                && (fname == "libplacebo" || (fname == "hwmap" && !seen_libplacebo))
-            {
-                hw.vulkan_ctx.as_ref()
-            } else {
-                hw.hw_device_ctx.as_ref()
-            };
-            if let Some(dev_ref) = dev {
-                ffi::av_buffer_unref(&mut (*fc).hw_device_ctx);
-                (*fc).hw_device_ctx = ffi::av_buffer_ref(dev_ref.as_ptr());
-            }
-        }
-
-        if ffi::avfilter_graph_config(graph.as_mut_ptr(), ptr::null_mut()) < 0 {
-            return false;
-        }
-
-        let fp = in_frame.as_mut_ptr();
-        (*fp).format = in_pix_fmt as c_int;
-        (*fp).width = W;
-        (*fp).height = H;
-        (*fp).pts = 0;
-        (*fp).color_range = ffi::AVCOL_RANGE_MPEG;
-        if hdr_pq {
-            (*fp).color_primaries = ffi::AVCOL_PRI_BT2020;
-            (*fp).color_trc = ffi::AVCOL_TRC_SMPTE2084;
-            (*fp).colorspace = ffi::AVCOL_SPC_BT2020_NCL;
-        } else {
-            (*fp).color_primaries = ffi::AVCOL_PRI_BT709;
-            (*fp).color_trc = ffi::AVCOL_TRC_BT709;
-            (*fp).colorspace = ffi::AVCOL_SPC_BT709;
-        }
-        if interlaced {
-            (*fp).flags |= ffi::AV_FRAME_FLAG_INTERLACED as c_int;
-        }
-        if ffi::av_frame_get_buffer(fp, 32) < 0 {
-            return false;
-        }
-        if in_pix_fmt == ffi::AV_PIX_FMT_P010LE {
-            fill_test_pattern_p010(fp, W, H);
-        } else {
-            fill_test_pattern_nv12(fp, W, H);
-        }
-
-        if ffi::av_buffersrc_add_frame_flags(src_ctx, fp, ffi::AV_BUFFERSRC_FLAG_PUSH as c_int) < 0 {
-            return false;
-        }
-        let _ = ffi::av_buffersrc_add_frame_flags(src_ctx, ptr::null_mut(), 0);
-
-        let eagain = av_err_eagain();
-        let eof = av_err_eof();
-        for _ in 0..4 {
-            let rc = ffi::av_buffersink_get_frame(sink_ctx, out_frame.as_mut_ptr());
-            if rc == eagain || rc == eof || rc < 0 {
-                break;
-            }
-            let ofp = out_frame.as_ptr();
-            let ow = (*ofp).width as usize;
-            let oh = (*ofp).height as usize;
-            let ls = (*ofp).linesize[0];
-            let valid = ow >= (W as usize)
-                && oh >= (H as usize)
-                && ls >= W
-                && !(*ofp).data[0].is_null()
-                && {
-                    let ls_usize = ls as usize;
-                    let slice = std::slice::from_raw_parts((*ofp).data[0], ls_usize * oh);
-                    is_non_blank_luma(slice, ls_usize, ow, oh)
-                };
-            out_frame.unref();
-            if valid {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn micro_probe_deinterlace_vaapi(hw: &PersistentHwState, vendor_id: &str, device_id: &str) -> bool {
-    if hw.hw_device_type != ffi::AV_HWDEVICE_TYPE_VAAPI
-        || hw.hw_device_ctx.is_none()
-        || !has_av_filter("deinterlace_vaapi")
-        || is_known_bad_amd_vaapi_quirk(vendor_id, device_id)
-    {
-        return false;
-    }
-    run_one_frame_filter_micro_probe(
-        hw,
-        "format=nv12,hwupload,deinterlace_vaapi=mode=default,hwdownload,format=nv12",
-        ffi::AV_PIX_FMT_NV12,
-        false,
-        true,
-        false,
-    )
-}
-
 fn detect_gpu_vendor_sysfs(backend: &str, device_path: &str) -> String {
     if backend.eq_ignore_ascii_case("nvenc") || backend.eq_ignore_ascii_case("cuda") {
         return "nvidia".to_string();
@@ -1453,23 +1148,14 @@ pub fn probe_hardware_matrix(requested_backend: &str, requested_device: &str) ->
     }
 
     let has_direct_placebo = hw.pl_ctx.is_some();
-    let has_libplacebo =
-        has_direct_placebo || (hw.vulkan_ctx.is_some() && has_av_filter("libplacebo"));
-    let has_yadif_vk =
-        has_direct_placebo || (hw.vulkan_ctx.is_some() && has_av_filter("yadif_vulkan"));
     let is_cuda_backend = backend_norm == "nvenc" || backend_norm == "cuda";
-    let deint_vaapi = if backend_norm == "vaapi" {
-        micro_probe_deinterlace_vaapi(&hw, &vendor_id, &device_id)
-    } else {
-        false
-    };
     let filters = ProbeFilterCap {
-        scale_vaapi: backend_norm == "vaapi" && (has_direct_placebo || has_av_filter("scale_vaapi")),
-        deinterlace_vaapi: deint_vaapi,
-        vulkan_libplacebo: has_libplacebo,
-        vulkan_yadif: has_yadif_vk,
-        scale_cuda: is_cuda_backend && (has_direct_placebo || has_av_filter("scale_cuda")),
-        tonemap_cuda: is_cuda_backend && has_av_filter("tonemap_cuda"),
+        scale_vaapi: backend_norm == "vaapi" && has_direct_placebo,
+        deinterlace_vaapi: false,
+        vulkan_libplacebo: has_direct_placebo,
+        vulkan_yadif: has_direct_placebo,
+        scale_cuda: is_cuda_backend && has_direct_placebo,
+        tonemap_cuda: false,
         scale_qsv: backend_norm == "qsv" && has_av_filter("scale_qsv"),
     };
 
@@ -1559,26 +1245,6 @@ mod tests {
         assert!(!is_known_bad_amd_vaapi_quirk("0x8086", "0x56a0")); // Intel Arc
         assert!(!is_known_bad_amd_vaapi_quirk("0x8086", "0x150e")); // non-AMD vendor
         assert!(!is_known_bad_amd_vaapi_quirk("", ""));
-    }
-
-    #[test]
-    fn luma_variance_check_rejects_blank_and_accepts_patterned_frames() {
-        let blank_zero = vec![0u8; 64 * 64];
-        assert!(!is_non_blank_luma(&blank_zero, 64, 64, 64));
-
-        let blank_tv_black = vec![16u8; 64 * 64];
-        assert!(!is_non_blank_luma(&blank_tv_black, 64, 64, 64));
-
-        let mut patterned = vec![0u8; 64 * 64];
-        for r in 0..64 {
-            for c in 0..64 {
-                patterned[r * 64 + c] = (32 + ((r * 3 + c * 2) % 180)) as u8;
-            }
-        }
-        assert!(is_non_blank_luma(&patterned, 64, 64, 64));
-
-        // Short buffer safely returns false instead of panicking.
-        assert!(!is_non_blank_luma(&patterned[..100], 64, 64, 64));
     }
 
     #[test]

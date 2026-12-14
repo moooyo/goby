@@ -1,4 +1,4 @@
-use std::ffi::{c_void, CStr};
+use std::ffi::c_void;
 use std::ptr;
 
 use goby_helper_wire::{JobResult, JobStartPayload};
@@ -22,7 +22,7 @@ pub fn is_hlg_source(hdr: &str) -> bool {
 
 /// Reports whether a Dolby Vision job carries an HDR10-compatible base layer
 /// (Profile 7 or Profile 8.1) that can preserve 10-bit HDR10 or fall back to
-/// software PQ tone-mapping when Vulkan `libplacebo` is unavailable.
+/// software PQ tone-mapping when direct Vulkan `libplacebo` is unavailable.
 /// Profile 5 (IPTPQc2) and unknown Profile 0 always return false.
 pub fn is_hdr10_compat_dolby_vision(job: &JobStartPayload) -> bool {
     if !is_dolby_vision_source(&job.source_hdr) {
@@ -52,55 +52,8 @@ pub fn should_preserve_hdr(job: &JobStartPayload) -> bool {
     true
 }
 
-pub fn can_run_vulkan_hdr(job: &JobStartPayload, hw: &PersistentHwState) -> bool {
-    if !is_hdr_source(&job.source_hdr) {
-        return false;
-    }
-    if should_preserve_hdr(job) {
-        return false;
-    }
-    if job.source_interlaced {
-        return false;
-    }
-    if hw.vulkan_ctx.is_none() {
-        return false;
-    }
-    if !job.filter_backend.eq_ignore_ascii_case("vulkan") {
-        return false;
-    }
-    has_av_filter_named("libplacebo")
-}
-
-/// Reports whether NVIDIA zero-copy `tonemap_cuda` can tone-map an HDR10/HLG
-/// (non-Dolby-Vision) stream directly in CUDA VRAM without PCIe round-trips.
-pub fn can_run_cuda_hdr(job: &JobStartPayload, hw: &PersistentHwState) -> bool {
-    if !is_hdr_source(&job.source_hdr) || is_dolby_vision_source(&job.source_hdr) {
-        return false;
-    }
-    if should_preserve_hdr(job) || job.source_interlaced {
-        return false;
-    }
-    if !job.burn_subtitle_path.is_empty() || has_bitmap_subtitle_burn(job) {
-        return false;
-    }
-    if !(job.encode_backend.eq_ignore_ascii_case("nvenc")
-        || job.encode_backend.eq_ignore_ascii_case("cuda"))
-    {
-        return false;
-    }
-    if !(job.filter_backend.eq_ignore_ascii_case("cuda")
-        || job.filter_backend.eq_ignore_ascii_case("nvenc"))
-    {
-        return false;
-    }
-    if hw.hw_device_type != ffi::AV_HWDEVICE_TYPE_CUDA || hw.hw_device_ctx.is_none() {
-        return false;
-    }
-    has_av_filter_named("tonemap_cuda")
-}
-
 /// Reports whether Intel QSV `vpp_qsv=tonemap=1` can tone-map a non-Dolby-Vision
-/// HDR10/HLG stream in QSV VRAM when Vulkan `libplacebo` is not selected.
+/// HDR10/HLG stream on non-Vulkan QSV fallback hosts.
 pub fn can_run_qsv_hdr(job: &JobStartPayload, hw: &PersistentHwState) -> bool {
     if !is_hdr_source(&job.source_hdr) || is_dolby_vision_source(&job.source_hdr) {
         return false;
@@ -126,7 +79,8 @@ pub fn has_unsupported_filter_graph(fg: &str, allow_vulkan_hdr: bool) -> bool {
     if fg.is_empty() {
         return false;
     }
-    if !allow_vulkan_hdr && fg.contains("libplacebo") {
+    let lower = fg.to_ascii_lowercase();
+    if lower.contains("libplacebo") && !allow_vulkan_hdr {
         return true;
     }
     false
@@ -136,10 +90,9 @@ fn escape_ffmpeg_filter_path(path: &str) -> String {
     let mut out = String::with_capacity(path.len() + 8);
     for ch in path.chars() {
         match ch {
-            '\\' | ':' | '\'' | '[' | ']' | ',' | ';' => {
-                out.push('\\');
-                out.push(ch);
-            }
+            '\\' => out.push_str("\\\\"),
+            ':' => out.push_str("\\:"),
+            '\'' => out.push_str("\\'"),
             _ => out.push(ch),
         }
     }
@@ -175,9 +128,6 @@ fn build_text_subtitle_filter(job: &JobStartPayload) -> String {
         format!("subtitles=filename='{}'", escaped)
     }
 }
-
-const LIBPLACEBO_PEAK_DETECT_OPTS: &str =
-    "peak_detect=1:scene_threshold_low=1.0:scene_threshold_high=3.0";
 
 fn build_sw_hdr_tonemap_chain_with_caps(
     source_hdr: &str,
@@ -226,26 +176,20 @@ fn build_sw_hdr_tonemap_chain(
 }
 
 pub fn deinterlace_filter_for_backend(filter_backend: &str, decode_backend: &str) -> &'static str {
-    // Only use zero-copy deinterlace_vaapi when filter_backend explicitly opted
-    // into "vaapi" (meaning the startup 1-frame micro-probe verified it safe).
-    if filter_backend.eq_ignore_ascii_case("vaapi") {
-        return "deinterlace_vaapi=mode=default";
-    }
     let fb = if !filter_backend.is_empty() && !filter_backend.eq_ignore_ascii_case("software") {
         filter_backend
     } else {
         decode_backend
     };
-    if fb.eq_ignore_ascii_case("cuda") || fb.eq_ignore_ascii_case("nvenc") {
-        "yadif_cuda=mode=0:parity=-1:deint=1"
-    } else if fb.eq_ignore_ascii_case("qsv") {
+    if fb.eq_ignore_ascii_case("qsv") {
         "vpp_qsv=deinterlace=2"
     } else {
-        // Safe CPU bwdif for software, videotoolbox, and unverified vaapi (AMD gfx1150).
         "bwdif=mode=0:parity=-1:deint=1"
     }
 }
 
+/// Configures a minimal fallback `AVFilterGraph` for non-Vulkan CPU hosts,
+/// QSV/VideoToolbox fallback paths, or explicit custom `filter_graph` overrides.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn configure_filter_graph(
     hw: &PersistentHwState,
@@ -260,7 +204,6 @@ pub(super) fn configure_filter_graph(
     color_space: ffi::AVColorSpace,
     color_range: ffi::AVColorRange,
     frame_hw_frames: *mut ffi::AVBufferRef,
-    use_vulkan_hdr: bool,
 ) -> Result<(AvFilterGraph, *mut ffi::AVFilterContext, *mut ffi::AVFilterContext), JobResult> {
     let mut graph = AvFilterGraph::alloc()
         .ok_or_else(|| JobResult::error("oom", false, "failed to allocate AVFilterGraph"))?;
@@ -305,7 +248,6 @@ pub(super) fn configure_filter_graph(
         (*par).sample_aspect_ratio = src_sar;
         (*par).frame_rate = src_fr;
         ffi::goby_buffersrc_set_color(par, color_space, color_range);
-        // Borrowed pointer: av_buffersrc_parameters_set creates its own av_buffer_ref.
         (*par).hw_frames_ctx = frame_hw_frames;
         let rc = ffi::av_buffersrc_parameters_set(src_ctx, par);
         ffi::av_free(par as *mut c_void);
@@ -417,66 +359,12 @@ pub(super) fn configure_filter_graph(
         ));
     }
 
-    // Attach persistent GPU device contexts per filter node (zero device re-open).
-    // For Vulkan HDR graphs:
-    //   - VA-API -> Vulkan: single forward hwmap + libplacebo bind to vulkan_ctx;
-    //     post-libplacebo reverse hwmap / hwupload bind to hw_device_ctx.
-    //   - QSV -> VA-API -> Vulkan: first forward hwmap binds to vaapi_parent_ctx,
-    //     second forward hwmap + libplacebo bind to vulkan_ctx, and post-libplacebo
-    //     hwupload binds to hw_device_ctx (QSV).
-    unsafe {
-        let nb_filters = (*graph.as_mut_ptr()).nb_filters;
-        let filters = (*graph.as_mut_ptr()).filters;
-        let mut hwmaps_before_placebo = 0usize;
-        for i in 0..nb_filters {
-            let fc = *filters.add(i as usize);
-            let fname = if !(*fc).filter.is_null() && !(*(*fc).filter).name.is_null() {
-                CStr::from_ptr((*(*fc).filter).name).to_str().unwrap_or("")
-            } else {
-                ""
-            };
-            if fname == "libplacebo" {
-                break;
-            }
-            if fname == "hwmap" {
-                hwmaps_before_placebo += 1;
-            }
-        }
-        let qsv_two_stage_hwmap = use_vulkan_hdr
-            && hw.hw_device_type == ffi::AV_HWDEVICE_TYPE_QSV
-            && hw.vaapi_parent_ctx.is_some()
-            && hwmaps_before_placebo >= 2;
-
-        let mut seen_libplacebo = false;
-        let mut hwmap_idx = 0usize;
-        for i in 0..nb_filters {
-            let fc = *filters.add(i as usize);
-            let fname = if !(*fc).filter.is_null() && !(*(*fc).filter).name.is_null() {
-                CStr::from_ptr((*(*fc).filter).name).to_str().unwrap_or("")
-            } else {
-                ""
-            };
-            if fname == "libplacebo" {
-                seen_libplacebo = true;
-            }
-            let dev = if use_vulkan_hdr && hw.vulkan_ctx.is_some() && fname == "libplacebo" {
-                hw.vulkan_ctx.as_ref()
-            } else if use_vulkan_hdr
-                && hw.vulkan_ctx.is_some()
-                && fname == "hwmap"
-                && !seen_libplacebo
-            {
-                let cur_idx = hwmap_idx;
-                hwmap_idx += 1;
-                if qsv_two_stage_hwmap && cur_idx == 0 {
-                    hw.vaapi_parent_ctx.as_ref()
-                } else {
-                    hw.vulkan_ctx.as_ref()
-                }
-            } else {
-                hw.hw_device_ctx.as_ref()
-            };
-            if let Some(dev_ref) = dev {
+    if let Some(ref dev_ref) = hw.hw_device_ctx {
+        unsafe {
+            let nb_filters = (*graph.as_mut_ptr()).nb_filters;
+            let filters = (*graph.as_mut_ptr()).filters;
+            for i in 0..nb_filters {
+                let fc = *filters.add(i as usize);
                 ffi::av_buffer_unref(&mut (*fc).hw_device_ctx);
                 (*fc).hw_device_ctx = ffi::av_buffer_ref(dev_ref.as_ptr());
             }
@@ -499,24 +387,17 @@ pub(super) fn configure_filter_graph(
     Ok((graph, src_ctx, sink_ctx))
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-pub(super) struct HdrFilterCapabilities {
-    pub use_vulkan_hdr: bool,
-    pub use_cuda_hdr: bool,
-    pub use_qsv_hdr: bool,
-    pub has_qsv_vaapi_parent: bool,
-}
-
-#[cfg(test)]
+/// Builds a minimal fallback `AVFilterGraph` string for hosts without Vulkan
+/// `libplacebo` (CPU software fallback, Intel QSV, macOS VideoToolbox, or an
+/// explicit custom `job.filter_graph`).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn build_filter_descr(
+pub(super) fn build_fallback_filter_descr(
     job: &JobStartPayload,
     decoded_hw: bool,
     frame_fmt: ffi::AVPixelFormat,
     src_sw_fmt: ffi::AVPixelFormat,
     use_hw_encode: bool,
-    use_vulkan_hdr: bool,
-    _legacy_reverse_hwmap: bool,
+    use_qsv_hdr: bool,
     need_scale: bool,
     target_w: i32,
     target_h: i32,
@@ -524,80 +405,21 @@ pub(super) fn build_filter_descr(
     dst_hw_fmt: &str,
     dst_sw_fmt: &str,
 ) -> String {
-    build_filter_descr_ex(
-        job,
-        decoded_hw,
-        frame_fmt,
-        src_sw_fmt,
-        use_hw_encode,
-        HdrFilterCapabilities {
-            use_vulkan_hdr,
-            use_cuda_hdr: false,
-            use_qsv_hdr: false,
-            has_qsv_vaapi_parent: false,
-        },
-        need_scale,
-        target_w,
-        target_h,
-        dst_depth,
-        dst_hw_fmt,
-        dst_sw_fmt,
-    )
-}
+    if !job.filter_graph.trim().is_empty() {
+        return job.filter_graph.trim().to_string();
+    }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn build_filter_descr_ex(
-    job: &JobStartPayload,
-    decoded_hw: bool,
-    frame_fmt: ffi::AVPixelFormat,
-    src_sw_fmt: ffi::AVPixelFormat,
-    use_hw_encode: bool,
-    caps: HdrFilterCapabilities,
-    need_scale: bool,
-    target_w: i32,
-    target_h: i32,
-    dst_depth: i32,
-    dst_hw_fmt: &str,
-    dst_sw_fmt: &str,
-) -> String {
-    let effective_vulkan_hdr = caps.use_vulkan_hdr;
-    let effective_cuda_hdr = caps.use_cuda_hdr;
-    let effective_qsv_hdr = caps.use_qsv_hdr;
-    let need_sw_hdr = is_hdr_source(&job.source_hdr)
-        && !should_preserve_hdr(job)
-        && !effective_vulkan_hdr
-        && !effective_cuda_hdr
-        && !effective_qsv_hdr;
+    let need_sw_hdr =
+        is_hdr_source(&job.source_hdr) && !should_preserve_hdr(job) && !use_qsv_hdr;
     let need_burn_sub = !job.burn_subtitle_path.is_empty();
-    let effective_interlaced = job.source_interlaced;
     let want_sw = if dst_depth == 10 {
         ffi::AV_PIX_FMT_P010LE
     } else {
         ffi::AV_PIX_FMT_NV12
     };
 
-    // NVIDIA zero-copy CUDA HDR10/HLG -> SDR tone-mapping without PCIe round-trips.
-    if effective_cuda_hdr && use_hw_encode && !need_burn_sub {
-        let scale_suffix = if need_scale {
-            format!(",scale_cuda=w={}:h={}:format={}", target_w, target_h, dst_hw_fmt)
-        } else {
-            String::new()
-        };
-        if decoded_hw && frame_fmt == ffi::AV_PIX_FMT_CUDA {
-            return format!(
-                "tonemap_cuda=tonemap=bt2390:format={}:desat=0{},{}",
-                dst_hw_fmt, scale_suffix, HDR_SIDEDATA_STRIP
-            );
-        } else if !decoded_hw {
-            return format!(
-                "hwupload_cuda,tonemap_cuda=tonemap=bt2390:format={}:desat=0{},{}",
-                dst_hw_fmt, scale_suffix, HDR_SIDEDATA_STRIP
-            );
-        }
-    }
-
-    // Intel QSV zero-copy vpp_qsv HDR10/HLG -> SDR tone-mapping when selected.
-    if effective_qsv_hdr
+    // Intel QSV zero-copy fallback (non-Vulkan QSV hosts).
+    if use_qsv_hdr
         && decoded_hw
         && frame_fmt == ffi::AV_PIX_FMT_QSV
         && use_hw_encode
@@ -614,378 +436,89 @@ pub(super) fn build_filter_descr_ex(
         );
     }
 
-    // Vulkan libplacebo HDR->SDR tone-mapping MUST run BEFORE text subtitle
-    // burn-in so subtitles are composited onto BT.709 SDR frames rather than
-    // skipping tone-mapping altogether.
-    if effective_vulkan_hdr {
-        // Persistent Vulkan libplacebo HDR->SDR BT.2390 tone-mapping + fused GPU scale.
-        // Forward 'hwmap' and 'libplacebo' bind to persistent vulkan_ctx (with QSV
-        // first mapping via vaapi_parent_ctx when available) while post-libplacebo
-        // reverse hwmap / hwupload bind to persistent hw_device_ctx.
-        let lp_fmt = if use_hw_encode { dst_hw_fmt } else { dst_sw_fmt };
-        let apply_dv = if is_dolby_vision_source(&job.source_hdr) {
-            1
-        } else {
-            0
-        };
-        let scale_part = if target_w > 0 && target_h > 0 {
-            format!("w={}:h={}:", target_w, target_h)
-        } else {
-            String::new()
-        };
-        let sub_part = if need_burn_sub {
-            format!(",{},format={}", build_text_subtitle_filter(job), lp_fmt)
-        } else {
-            String::new()
-        };
-        let upload_part = if use_hw_encode
-            && (job.encode_backend.eq_ignore_ascii_case("vaapi")
-                || job.encode_backend.eq_ignore_ascii_case("qsv"))
-        {
-            ",hwupload=extra_hw_frames=64"
-        } else {
-            ""
-        };
-
-        if decoded_hw && frame_fmt == ffi::AV_PIX_FMT_VAAPI {
-            return format!(
-                "hwmap,libplacebo={}format={}:colorspace=bt709:color_primaries=bt709:\
-                color_trc=bt709:range=tv:apply_dolbyvision={}:tonemapping=bt.2390:{},\
-                hwdownload,format={},{}{}{}",
-                scale_part,
-                lp_fmt,
-                apply_dv,
-                LIBPLACEBO_PEAK_DETECT_OPTS,
-                lp_fmt,
-                HDR_SIDEDATA_STRIP,
-                sub_part,
-                upload_part
-            );
-        } else if decoded_hw
-            && frame_fmt == ffi::AV_PIX_FMT_QSV
-            && caps.has_qsv_vaapi_parent
-        {
-            return format!(
-                "hwmap=derive_device=vaapi,hwmap=derive_device=vulkan,\
-                libplacebo={}format={}:colorspace=bt709:color_primaries=bt709:\
-                color_trc=bt709:range=tv:apply_dolbyvision={}:tonemapping=bt.2390:{},\
-                hwdownload,format={},{}{}{}",
-                scale_part,
-                lp_fmt,
-                apply_dv,
-                LIBPLACEBO_PEAK_DETECT_OPTS,
-                lp_fmt,
-                HDR_SIDEDATA_STRIP,
-                sub_part,
-                upload_part
-            );
-        } else if decoded_hw {
-            let dl_fmt = pix_fmt_name(src_sw_fmt).unwrap_or_else(|| "p010le".to_string());
-            return format!(
-                "hwdownload,format={},libplacebo={}format={}:colorspace=bt709:color_primaries=bt709:\
-                color_trc=bt709:range=tv:apply_dolbyvision={}:tonemapping=bt.2390:{},\
-                format={},{}{}{}",
-                dl_fmt,
-                scale_part,
-                lp_fmt,
-                apply_dv,
-                LIBPLACEBO_PEAK_DETECT_OPTS,
-                lp_fmt,
-                HDR_SIDEDATA_STRIP,
-                sub_part,
-                upload_part
-            );
-        } else {
-            return format!(
-                "libplacebo={}format={}:colorspace=bt709:color_primaries=bt709:\
-                color_trc=bt709:range=tv:apply_dolbyvision={}:tonemapping=bt.2390:{},\
-                format={},{}{}{}",
-                scale_part,
-                lp_fmt,
-                apply_dv,
-                LIBPLACEBO_PEAK_DETECT_OPTS,
-                lp_fmt,
-                HDR_SIDEDATA_STRIP,
-                sub_part,
-                upload_part
-            );
-        }
-    }
-
-    if need_sw_hdr || need_burn_sub {
-        let mut chain: Vec<String> = Vec::new();
-        if decoded_hw {
-            let dl_fmt = pix_fmt_name(src_sw_fmt).unwrap_or_else(|| {
-                if need_sw_hdr {
-                    "p010le".to_string()
-                } else {
-                    "nv12".to_string()
-                }
-            });
-            chain.push(format!("hwdownload,format={}", dl_fmt));
-        }
-        if effective_interlaced {
-            chain.push(deinterlace_filter_for_backend("software", "software").to_string());
-        }
-        if need_sw_hdr {
-            chain.push(build_sw_hdr_tonemap_chain(
-                &job.source_hdr,
-                need_scale,
-                target_w,
-                target_h,
-                if use_hw_encode { dst_hw_fmt } else { dst_sw_fmt },
-            ));
-        } else if need_scale {
-            chain.push(format!("scale=w={}:h={}", target_w, target_h));
-        }
-        if need_burn_sub {
-            chain.push(build_text_subtitle_filter(job));
-        }
-        if use_hw_encode {
-            chain.push(format!("format={}", dst_hw_fmt));
-            if job.encode_backend.eq_ignore_ascii_case("vaapi")
-                || job.encode_backend.eq_ignore_ascii_case("qsv")
-            {
-                chain.push("hwupload=extra_hw_frames=64".to_string());
-            }
-        } else if !need_sw_hdr {
-            chain.push(format!("format={}", dst_sw_fmt));
-        }
-        return chain.join(",");
-    }
-
-    if decoded_hw
-        && frame_fmt == ffi::AV_PIX_FMT_VAAPI
-        && use_hw_encode
-        && job.encode_backend.eq_ignore_ascii_case("vaapi")
-    {
-        if effective_interlaced {
-            if job.filter_backend.eq_ignore_ascii_case("vaapi") {
-                // Zero-copy VA-API VPP deinterlace (only selected when startup micro-probe verified it safe).
-                let deint = deinterlace_filter_for_backend("vaapi", "vaapi");
-                if need_scale {
-                    format!(
-                        "{},scale_vaapi=w={}:h={}:format={}",
-                        deint, target_w, target_h, dst_hw_fmt
-                    )
-                } else if src_sw_fmt != want_sw {
-                    format!("{},scale_vaapi=format={}", deint, dst_hw_fmt)
-                } else {
-                    deint.to_string()
-                }
-            } else {
-                // Unverified VA-API (e.g. AMD gfx1150): download to CPU bwdif
-                // and re-upload to VA-API for hardware scaling and encoding.
-                let dl_fmt = pix_fmt_name(src_sw_fmt).unwrap_or_else(|| "nv12".to_string());
-                let deint = deinterlace_filter_for_backend("software", "vaapi");
-                if need_scale {
-                    format!(
-                        "hwdownload,format={},{},format={},hwupload=extra_hw_frames=64,scale_vaapi=w={}:h={}:format={}",
-                        dl_fmt, deint, dst_hw_fmt, target_w, target_h, dst_hw_fmt
-                    )
-                } else {
-                    format!(
-                        "hwdownload,format={},{},format={},hwupload=extra_hw_frames=64",
-                        dl_fmt, deint, dst_hw_fmt
-                    )
-                }
-            }
-        } else {
-            // 100% zero-copy GPU VA-API decode -> scale_vaapi -> VA-API encode.
-            if need_scale {
-                format!(
-                    "scale_vaapi=w={}:h={}:format={}",
-                    target_w, target_h, dst_hw_fmt
-                )
-            } else if src_sw_fmt != want_sw {
-                format!("scale_vaapi=format={}", dst_hw_fmt)
-            } else {
-                "null".to_string()
-            }
-        }
-    } else if !decoded_hw && use_hw_encode && job.encode_backend.eq_ignore_ascii_case("vaapi") {
-        let deint_prefix = if effective_interlaced {
-            format!("{},", deinterlace_filter_for_backend("software", "software"))
-        } else {
-            String::new()
-        };
-        if need_scale {
-            format!(
-                "{}format={},hwupload=extra_hw_frames=64,scale_vaapi=w={}:h={}:format={}",
-                deint_prefix, dst_hw_fmt, target_w, target_h, dst_hw_fmt
-            )
-        } else {
-            format!("{}format={},hwupload=extra_hw_frames=64", deint_prefix, dst_hw_fmt)
-        }
-    } else if decoded_hw
-        && frame_fmt == ffi::AV_PIX_FMT_CUDA
-        && use_hw_encode
-        && (job.encode_backend.eq_ignore_ascii_case("nvenc")
-            || job.encode_backend.eq_ignore_ascii_case("cuda"))
-    {
-        if effective_interlaced {
-            let deint = deinterlace_filter_for_backend(&job.filter_backend, "cuda");
-            if need_scale {
-                format!(
-                    "{},scale_cuda=w={}:h={}:format={}",
-                    deint, target_w, target_h, dst_hw_fmt
-                )
-            } else if src_sw_fmt != want_sw {
-                format!("{},scale_cuda=format={}", deint, dst_hw_fmt)
-            } else {
-                deint.to_string()
-            }
-        } else if need_scale {
-            format!(
-                "scale_cuda=w={}:h={}:format={}",
-                target_w, target_h, dst_hw_fmt
-            )
-        } else if src_sw_fmt != want_sw {
-            format!("scale_cuda=format={}", dst_hw_fmt)
-        } else {
-            "null".to_string()
-        }
-    } else if !decoded_hw
-        && use_hw_encode
-        && (job.encode_backend.eq_ignore_ascii_case("nvenc")
-            || job.encode_backend.eq_ignore_ascii_case("cuda"))
-    {
-        let deint_prefix = if effective_interlaced {
-            format!("{},", deinterlace_filter_for_backend("software", "software"))
-        } else {
-            String::new()
-        };
-        if need_scale {
-            format!(
-                "{}scale=w={}:h={},format={}",
-                deint_prefix, target_w, target_h, dst_hw_fmt
-            )
-        } else {
-            format!("{}format={}", deint_prefix, dst_hw_fmt)
-        }
-    } else if decoded_hw
+    if !need_sw_hdr
+        && !need_burn_sub
+        && decoded_hw
         && frame_fmt == ffi::AV_PIX_FMT_QSV
         && use_hw_encode
         && job.encode_backend.eq_ignore_ascii_case("qsv")
     {
-        if effective_interlaced {
+        if job.source_interlaced {
             let deint = deinterlace_filter_for_backend(&job.filter_backend, "qsv");
-            if need_scale {
-                format!(
-                    "{},scale_qsv=w={}:h={}:format={}",
-                    deint, target_w, target_h, dst_hw_fmt
-                )
+            return if need_scale {
+                format!("{},scale_qsv=w={}:h={}:format={}", deint, target_w, target_h, dst_hw_fmt)
             } else if src_sw_fmt != want_sw {
                 format!("{},vpp_qsv=format={}", deint, dst_hw_fmt)
             } else {
                 deint.to_string()
-            }
-        } else if need_scale {
-            format!(
-                "scale_qsv=w={}:h={}:format={}",
-                target_w, target_h, dst_hw_fmt
-            )
+            };
+        }
+        return if need_scale {
+            format!("scale_qsv=w={}:h={}:format={}", target_w, target_h, dst_hw_fmt)
         } else if src_sw_fmt != want_sw {
             format!("vpp_qsv=format={}", dst_hw_fmt)
         } else {
             "null".to_string()
-        }
-    } else if !decoded_hw && use_hw_encode && job.encode_backend.eq_ignore_ascii_case("qsv") {
-        let deint_prefix = if effective_interlaced {
-            format!("{},", deinterlace_filter_for_backend("software", "software"))
-        } else {
-            String::new()
         };
-        if need_scale {
-            format!(
-                "{}scale=w={}:h={},format={},hwupload=extra_hw_frames=64",
-                deint_prefix, target_w, target_h, dst_hw_fmt
-            )
-        } else {
-            format!(
-                "{}format={},hwupload=extra_hw_frames=64",
-                deint_prefix, dst_hw_fmt
-            )
-        }
-    } else if decoded_hw
+    }
+
+    // macOS VideoToolbox zero-copy passthrough when no scale/deint/format change is needed.
+    if !need_sw_hdr
+        && !need_burn_sub
+        && !job.source_interlaced
+        && !need_scale
+        && decoded_hw
         && frame_fmt == ffi::AV_PIX_FMT_VIDEOTOOLBOX
         && use_hw_encode
         && job.encode_backend.eq_ignore_ascii_case("videotoolbox")
+        && src_sw_fmt == want_sw
     {
-        if !effective_interlaced && !need_scale && src_sw_fmt == want_sw {
-            "null".to_string()
-        } else {
-            let dl_fmt = pix_fmt_name(src_sw_fmt).unwrap_or_else(|| "nv12".to_string());
-            let deint_part = if effective_interlaced {
-                format!(
-                    ",{}",
-                    deinterlace_filter_for_backend("videotoolbox", "videotoolbox")
-                )
-            } else {
-                String::new()
-            };
-            if need_scale {
-                format!(
-                    "hwdownload,format={}{},scale=w={}:h={},format={}",
-                    dl_fmt, deint_part, target_w, target_h, dst_hw_fmt
-                )
-            } else {
-                format!("hwdownload,format={}{},format={}", dl_fmt, deint_part, dst_hw_fmt)
-            }
-        }
-    } else if !decoded_hw
-        && use_hw_encode
-        && job.encode_backend.eq_ignore_ascii_case("videotoolbox")
-    {
-        let deint_prefix = if effective_interlaced {
-            format!(
-                "{},",
-                deinterlace_filter_for_backend("videotoolbox", "videotoolbox")
-            )
-        } else {
-            String::new()
-        };
-        if need_scale {
-            format!(
-                "{}scale=w={}:h={},format={}",
-                deint_prefix, target_w, target_h, dst_hw_fmt
-            )
-        } else {
-            format!("{}format={}", deint_prefix, dst_hw_fmt)
-        }
-    } else if decoded_hw && !use_hw_encode {
-        let dl_fmt = pix_fmt_name(src_sw_fmt).unwrap_or_else(|| "nv12".to_string());
-        let deint_part = if effective_interlaced {
-            format!(",{}", deinterlace_filter_for_backend("software", "software"))
-        } else {
-            String::new()
-        };
-        if need_scale {
-            format!(
-                "hwdownload,format={}{},scale=w={}:h={},format={}",
-                dl_fmt, deint_part, target_w, target_h, dst_sw_fmt
-            )
-        } else {
-            format!(
-                "hwdownload,format={}{},format={}",
-                dl_fmt, deint_part, dst_sw_fmt
-            )
-        }
-    } else {
-        let deint_prefix = if effective_interlaced {
-            format!("{},", deinterlace_filter_for_backend("software", "software"))
-        } else {
-            String::new()
-        };
-        if need_scale {
-            format!(
-                "{}scale=w={}:h={},format={}",
-                deint_prefix, target_w, target_h, dst_sw_fmt
-            )
-        } else {
-            format!("{}format={}", deint_prefix, dst_sw_fmt)
-        }
+        return "null".to_string();
     }
+
+    // Minimal CPU fallback chain (also handles VideoToolbox / QSV / VA-API fallback upload).
+    let mut chain: Vec<String> = Vec::new();
+    if decoded_hw {
+        let dl_fmt = pix_fmt_name(src_sw_fmt).unwrap_or_else(|| {
+            if need_sw_hdr {
+                "p010le".to_string()
+            } else {
+                "nv12".to_string()
+            }
+        });
+        chain.push(format!("hwdownload,format={}", dl_fmt));
+    }
+    if job.source_interlaced {
+        chain.push(deinterlace_filter_for_backend("software", "software").to_string());
+    }
+    let out_fmt = if use_hw_encode { dst_hw_fmt } else { dst_sw_fmt };
+    if need_sw_hdr {
+        chain.push(build_sw_hdr_tonemap_chain(
+            &job.source_hdr,
+            need_scale,
+            target_w,
+            target_h,
+            out_fmt,
+        ));
+    } else if need_scale {
+        chain.push(format!("scale=w={}:h={}", target_w, target_h));
+    }
+    if need_burn_sub {
+        chain.push(build_text_subtitle_filter(job));
+    }
+    if use_hw_encode {
+        if !need_sw_hdr || need_burn_sub {
+            chain.push(format!("format={}", dst_hw_fmt));
+        }
+        if job.encode_backend.eq_ignore_ascii_case("vaapi")
+            || job.encode_backend.eq_ignore_ascii_case("qsv")
+        {
+            chain.push("hwupload=extra_hw_frames=64".to_string());
+        }
+    } else if !need_sw_hdr || need_burn_sub {
+        chain.push(format!("format={}", dst_sw_fmt));
+    }
+    chain.join(",")
 }
 
 #[cfg(test)]
@@ -993,427 +526,109 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hdr10_vaapi_with_text_subtitle_burn_runs_libplacebo_before_subtitles() {
-        let job = JobStartPayload {
-            source_hdr: "hdr10".to_string(),
-            video_codec: "h264".to_string(),
-            decode_backend: "vaapi".to_string(),
-            filter_backend: "vulkan".to_string(),
-            encode_backend: "vaapi".to_string(),
-            burn_subtitle_path: "/tmp/sub.ass".to_string(),
-            burn_subtitle_fonts_dir: "/tmp/fonts".to_string(),
-            ..Default::default()
-        };
-
-        // Even when reverse_hwmap is true, text subtitle burn-in must download
-        // post-libplacebo SDR frames to CPU before subtitles= and re-upload.
-        let fg = build_filter_descr(
-            &job,
-            true,
-            ffi::AV_PIX_FMT_VAAPI,
-            ffi::AV_PIX_FMT_P010LE,
-            true,
-            true,
-            true,
-            true,
-            1920,
-            1080,
-            8,
-            "nv12",
-            "yuv420p",
-        );
-
-        let lp_pos = fg.find("libplacebo=").expect("must include libplacebo");
-        let dl_pos = fg.find("hwdownload,format=nv12").expect("must download SDR frame");
-        let sub_pos = fg.find("subtitles=filename='/tmp/sub.ass':fontsdir='/tmp/fonts'").expect("must include subtitles=");
-        let up_pos = fg.find("hwupload=extra_hw_frames=64").expect("must re-upload to vaapi");
-
-        assert!(lp_pos < dl_pos, "libplacebo must precede hwdownload: {}", fg);
-        assert!(dl_pos < sub_pos, "hwdownload must precede subtitles=: {}", fg);
-        assert!(sub_pos < up_pos, "subtitles= must precede hwupload: {}", fg);
-        assert!(!fg.contains("reverse=1"), "must not use reverse hwmap when burning text subtitles: {}", fg);
-    }
-
-    #[test]
-    fn dovi_cuda_and_sw_with_text_subtitle_burn_run_libplacebo_before_subtitles() {
-        // Dolby Vision decodes in SW (!decoded_hw) to preserve RPU side data.
-        let dovi_nvenc_job = JobStartPayload {
-            source_hdr: "dolbyvision".to_string(),
-            video_codec: "h264".to_string(),
-            filter_backend: "vulkan".to_string(),
-            encode_backend: "nvenc".to_string(),
-            burn_subtitle_path: "/tmp/ep1.srt".to_string(),
-            ..Default::default()
-        };
-        let fg_nvenc = build_filter_descr(
-            &dovi_nvenc_job,
-            false,
-            ffi::AV_PIX_FMT_YUV420P10LE,
-            ffi::AV_PIX_FMT_YUV420P10LE,
-            true,
-            true,
-            false,
-            true,
-            1920,
-            1080,
-            8,
-            "nv12",
-            "yuv420p",
-        );
-        let lp_pos = fg_nvenc.find("libplacebo=").expect("nvenc must include libplacebo");
-        let sub_pos = fg_nvenc.find("subtitles=filename='/tmp/ep1.srt'").expect("nvenc must include subtitles=");
-        assert!(lp_pos < sub_pos, "libplacebo must precede subtitles=: {}", fg_nvenc);
-        assert!(fg_nvenc.contains("apply_dolbyvision=1"), "must enable apply_dolbyvision=1: {}", fg_nvenc);
-        assert!(fg_nvenc.ends_with(",format=nv12"), "nvenc expects CPU nv12 output without hwupload: {}", fg_nvenc);
-        assert!(!fg_nvenc.contains("hwupload"));
-
-        // Software encode path for DoVi + text subtitle burn-in.
-        let dovi_sw_job = JobStartPayload {
-            source_hdr: "dolbyvision".to_string(),
-            video_codec: "h264".to_string(),
-            filter_backend: "vulkan".to_string(),
-            encode_backend: "software".to_string(),
-            burn_subtitle_path: "/tmp/ep1.srt".to_string(),
-            ..Default::default()
-        };
-        let fg_sw = build_filter_descr(
-            &dovi_sw_job,
-            false,
-            ffi::AV_PIX_FMT_YUV420P10LE,
-            ffi::AV_PIX_FMT_YUV420P10LE,
-            false,
-            true,
-            false,
-            false,
-            0,
-            0,
-            8,
-            "nv12",
-            "yuv420p",
-        );
-        let sw_lp = fg_sw.find("libplacebo=").expect("sw must include libplacebo");
-        let sw_sub = fg_sw.find("subtitles=filename='/tmp/ep1.srt'").expect("sw must include subtitles=");
-        assert!(sw_lp < sw_sub, "libplacebo must precede subtitles= for SW encode: {}", fg_sw);
-        assert!(fg_sw.contains("apply_dolbyvision=1"));
-        assert!(fg_sw.ends_with(",format=yuv420p"), "sw encode must output yuv420p: {}", fg_sw);
-    }
-
-    #[test]
-    fn cuda_qsv_and_vt_same_res_p010le_to_nv12_emit_format_conversion_instead_of_null() {
-        // CUDA same-res 10-bit P010LE -> 8-bit NV12 must emit scale_cuda=format=nv12.
-        let cuda_job = JobStartPayload {
-            decode_backend: "cuda".to_string(),
-            filter_backend: "cuda".to_string(),
-            encode_backend: "nvenc".to_string(),
-            ..Default::default()
-        };
-        let cuda_p010 = build_filter_descr(
-            &cuda_job,
-            true,
-            ffi::AV_PIX_FMT_CUDA,
-            ffi::AV_PIX_FMT_P010LE,
-            true,
-            false,
-            false,
-            false,
-            0,
-            0,
-            8,
-            "nv12",
-            "yuv420p",
-        );
-        assert_eq!(cuda_p010, "scale_cuda=format=nv12");
-
-        // CUDA same-res NV12 -> NV12 keeps zero-copy "null" passthrough.
-        let cuda_nv12 = build_filter_descr(
-            &cuda_job,
-            true,
-            ffi::AV_PIX_FMT_CUDA,
-            ffi::AV_PIX_FMT_NV12,
-            true,
-            false,
-            false,
-            false,
-            0,
-            0,
-            8,
-            "nv12",
-            "yuv420p",
-        );
-        assert_eq!(cuda_nv12, "null");
-
-        // CUDA interlaced same-res P010LE -> NV12 appends scale_cuda=format=nv12.
-        let mut cuda_interlaced = cuda_job.clone();
-        cuda_interlaced.source_interlaced = true;
-        let cuda_int_p010 = build_filter_descr(
-            &cuda_interlaced,
-            true,
-            ffi::AV_PIX_FMT_CUDA,
-            ffi::AV_PIX_FMT_P010LE,
-            true,
-            false,
-            false,
-            false,
-            0,
-            0,
-            8,
-            "nv12",
-            "yuv420p",
-        );
-        assert_eq!(
-            cuda_int_p010,
-            "yadif_cuda=mode=0:parity=-1:deint=1,scale_cuda=format=nv12"
-        );
-
-        // QSV same-res 10-bit P010LE -> 8-bit NV12 must emit vpp_qsv=format=nv12.
-        let qsv_job = JobStartPayload {
-            decode_backend: "qsv".to_string(),
-            filter_backend: "qsv".to_string(),
-            encode_backend: "qsv".to_string(),
-            ..Default::default()
-        };
-        let qsv_p010 = build_filter_descr(
-            &qsv_job,
-            true,
-            ffi::AV_PIX_FMT_QSV,
-            ffi::AV_PIX_FMT_P010LE,
-            true,
-            false,
-            false,
-            false,
-            0,
-            0,
-            8,
-            "nv12",
-            "yuv420p",
-        );
-        assert_eq!(qsv_p010, "vpp_qsv=format=nv12");
-
-        // QSV same-res NV12 -> NV12 keeps zero-copy "null" passthrough.
-        let qsv_nv12 = build_filter_descr(
-            &qsv_job,
-            true,
-            ffi::AV_PIX_FMT_QSV,
-            ffi::AV_PIX_FMT_NV12,
-            true,
-            false,
-            false,
-            false,
-            0,
-            0,
-            8,
-            "nv12",
-            "yuv420p",
-        );
-        assert_eq!(qsv_nv12, "null");
-
-        // QSV interlaced same-res P010LE -> NV12 appends vpp_qsv=format=nv12.
-        let mut qsv_interlaced = qsv_job.clone();
-        qsv_interlaced.source_interlaced = true;
-        let qsv_int_p010 = build_filter_descr(
-            &qsv_interlaced,
-            true,
-            ffi::AV_PIX_FMT_QSV,
-            ffi::AV_PIX_FMT_P010LE,
-            true,
-            false,
-            false,
-            false,
-            0,
-            0,
-            8,
-            "nv12",
-            "yuv420p",
-        );
-        assert_eq!(qsv_int_p010, "vpp_qsv=deinterlace=2,vpp_qsv=format=nv12");
-
-        // VideoToolbox same-res 10-bit P010LE -> 8-bit NV12 must convert instead of "null".
-        let vt_job = JobStartPayload {
-            decode_backend: "videotoolbox".to_string(),
-            encode_backend: "videotoolbox".to_string(),
-            ..Default::default()
-        };
-        let vt_p010 = build_filter_descr(
-            &vt_job,
-            true,
-            ffi::AV_PIX_FMT_VIDEOTOOLBOX,
-            ffi::AV_PIX_FMT_P010LE,
-            true,
-            false,
-            false,
-            false,
-            0,
-            0,
-            8,
-            "nv12",
-            "yuv420p",
-        );
-        assert_eq!(vt_p010, "hwdownload,format=p010le,format=nv12");
-    }
-
-    #[test]
-    fn libplacebo_enables_dynamic_peak_detection_and_qsv_two_stage_hwmap() {
-        let qsv_hdr_job = JobStartPayload {
-            source_hdr: "hdr10".to_string(),
-            video_codec: "h264".to_string(),
-            decode_backend: "qsv".to_string(),
-            filter_backend: "vulkan".to_string(),
-            encode_backend: "qsv".to_string(),
-            ..Default::default()
-        };
-        let fg = build_filter_descr_ex(
-            &qsv_hdr_job,
-            true,
-            ffi::AV_PIX_FMT_QSV,
-            ffi::AV_PIX_FMT_P010LE,
-            true,
-            HdrFilterCapabilities {
-                use_vulkan_hdr: true,
-                has_qsv_vaapi_parent: true,
-                ..Default::default()
-            },
-            true,
-            1920,
-            1080,
-            8,
-            "nv12",
-            "yuv420p",
-        );
-        assert!(
-            fg.starts_with("hwmap=derive_device=vaapi,hwmap=derive_device=vulkan,libplacebo="),
-            "QSV with VA-API parent must derive VA-API -> Vulkan: {}",
-            fg
-        );
-        assert!(
-            fg.contains("peak_detect=1:scene_threshold_low=1.0:scene_threshold_high=3.0"),
-            "libplacebo must enable dynamic peak detection: {}",
-            fg
-        );
-        assert!(!fg.contains("peak_detect=0"));
-    }
-
-    #[test]
-    fn nvidia_tonemap_cuda_and_qsv_vpp_tonemap_stay_zero_copy() {
-        let nv_job = JobStartPayload {
-            source_hdr: "hdr10".to_string(),
-            video_codec: "h264".to_string(),
-            decode_backend: "cuda".to_string(),
-            filter_backend: "cuda".to_string(),
-            encode_backend: "nvenc".to_string(),
-            ..Default::default()
-        };
-        let fg_scaled = build_filter_descr_ex(
-            &nv_job,
-            true,
-            ffi::AV_PIX_FMT_CUDA,
-            ffi::AV_PIX_FMT_P010LE,
-            true,
-            HdrFilterCapabilities {
-                use_cuda_hdr: true,
-                ..Default::default()
-            },
-            true,
-            1920,
-            1080,
-            8,
-            "nv12",
-            "yuv420p",
-        );
-        assert!(fg_scaled.starts_with(
-            "tonemap_cuda=tonemap=bt2390:format=nv12:desat=0,scale_cuda=w=1920:h=1080:format=nv12,"
-        ));
-        assert!(!fg_scaled.contains("hwdownload"));
-        assert!(!fg_scaled.contains("hwupload"));
-
-        let fg_same = build_filter_descr_ex(
-            &nv_job,
-            true,
-            ffi::AV_PIX_FMT_CUDA,
-            ffi::AV_PIX_FMT_P010LE,
-            true,
-            HdrFilterCapabilities {
-                use_cuda_hdr: true,
-                ..Default::default()
-            },
-            false,
-            0,
-            0,
-            8,
-            "nv12",
-            "yuv420p",
-        );
-        assert!(fg_same.starts_with("tonemap_cuda=tonemap=bt2390:format=nv12:desat=0,"));
-        assert!(!fg_same.contains("scale_cuda"));
-
-        let qsv_job = JobStartPayload {
-            source_hdr: "hdr10".to_string(),
-            video_codec: "h264".to_string(),
-            decode_backend: "qsv".to_string(),
-            filter_backend: "qsv".to_string(),
-            encode_backend: "qsv".to_string(),
-            ..Default::default()
-        };
-        let fg_qsv = build_filter_descr_ex(
-            &qsv_job,
-            true,
-            ffi::AV_PIX_FMT_QSV,
-            ffi::AV_PIX_FMT_P010LE,
-            true,
-            HdrFilterCapabilities {
-                use_qsv_hdr: true,
-                ..Default::default()
-            },
-            true,
-            1920,
-            1080,
-            8,
-            "nv12",
-            "yuv420p",
-        );
-        assert!(fg_qsv.starts_with(
-            "vpp_qsv=tonemap=1:format=nv12,scale_qsv=w=1920:h=1080:format=nv12,"
-        ));
-    }
-
-    #[test]
     fn sw_hdr_tonemap_chain_sets_explicit_zscale_color_tags_for_pq_and_hlg() {
-        let pq = build_sw_hdr_tonemap_chain_with_caps("hdr10", true, 1920, 1080, "yuv420p", true);
-        assert!(pq.contains("zscale=pin=bt2020:min=bt2020nc:tin=smpte2084:t=linear:npl=100"));
-        assert!(pq.contains("tonemap=hable:desat=0"));
-        assert!(pq.contains("zscale=t=bt709:m=bt709:r=tv"));
+        let pq = build_sw_hdr_tonemap_chain_with_caps("hdr10", true, 1280, 720, "yuv420p", true);
+        assert!(pq.starts_with("scale=w=1280:h=720,zscale=pin=bt2020:min=bt2020nc:tin=smpte2084:t=linear:npl=100"));
+        assert!(pq.contains("tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p"));
+        assert!(pq.contains("sidedata=mode=delete:type=MASTERING_DISPLAY_METADATA"));
 
         let hlg = build_sw_hdr_tonemap_chain_with_caps("hlg", false, 0, 0, "nv12", true);
-        assert!(hlg.contains("zscale=pin=bt2020:min=bt2020nc:tin=arib-std-b67:t=linear:npl=100"));
-        assert!(!hlg.contains("scale=w="));
+        assert!(hlg.starts_with("zscale=pin=bt2020:min=bt2020nc:tin=arib-std-b67:t=linear:npl=100"));
+        assert!(hlg.contains("format=nv12,sidedata=mode=delete:type=MASTERING_DISPLAY_METADATA"));
 
-        // DoVi Profile 8.1 software fallback uses PQ (smpte2084) base layer tags.
-        let dv81 = build_sw_hdr_tonemap_chain_with_caps("dolbyvision", false, 0, 0, "yuv420p", true);
-        assert!(dv81.contains("zscale=pin=bt2020:min=bt2020nc:tin=smpte2084:t=linear:npl=100"));
+        let fallback = build_sw_hdr_tonemap_chain_with_caps("hdr10", true, 640, 360, "yuv420p", false);
+        assert!(fallback.starts_with("scale=w=640:h=360,format=yuv420p,sidedata=mode=delete:"));
     }
 
     #[test]
     fn dovi_profile_preserve_and_compat_rules_distinguish_p5_from_p7_and_p81() {
-        let mk = |profile, compat| JobStartPayload {
+        let make = |profile: i32, bl_compat: i32| JobStartPayload {
             source_hdr: "dolbyvision".to_string(),
             dv_profile: profile,
-            dv_bl_compat_id: compat,
+            dv_bl_compat_id: bl_compat,
             preserve_hdr: true,
             video_codec: "hevc".to_string(),
             ..Default::default()
         };
-        assert!(!is_hdr10_compat_dolby_vision(&mk(5, 0)));
-        assert!(!should_preserve_hdr(&mk(5, 0)));
 
-        assert!(!is_hdr10_compat_dolby_vision(&mk(0, 0)));
-        assert!(!should_preserve_hdr(&mk(0, 0)));
+        assert!(!is_hdr10_compat_dolby_vision(&make(5, 0)));
+        assert!(!should_preserve_hdr(&make(5, 0)));
+        assert!(!is_hdr10_compat_dolby_vision(&make(0, 0)));
+        assert!(!should_preserve_hdr(&make(0, 0)));
+        assert!(is_hdr10_compat_dolby_vision(&make(8, 1)));
+        assert!(should_preserve_hdr(&make(8, 1)));
+        assert!(is_hdr10_compat_dolby_vision(&make(7, 6)));
+        assert!(should_preserve_hdr(&make(7, 6)));
+        assert!(is_hdr10_compat_dolby_vision(&make(8, 0)));
+        assert!(should_preserve_hdr(&make(8, 0)));
+    }
 
-        assert!(is_hdr10_compat_dolby_vision(&mk(7, 6)));
-        assert!(should_preserve_hdr(&mk(7, 6)));
+    #[test]
+    fn qsv_and_vt_fallback_filter_descr_preserve_zero_copy_and_format_conversion() {
+        let qsv_job = JobStartPayload {
+            decode_backend: "qsv".to_string(),
+            filter_backend: "qsv".to_string(),
+            encode_backend: "qsv".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            build_fallback_filter_descr(
+                &qsv_job, true, ffi::AV_PIX_FMT_QSV, ffi::AV_PIX_FMT_P010LE,
+                true, false, false, 0, 0, 8, "nv12", "yuv420p",
+            ),
+            "vpp_qsv=format=nv12"
+        );
+        assert_eq!(
+            build_fallback_filter_descr(
+                &qsv_job, true, ffi::AV_PIX_FMT_QSV, ffi::AV_PIX_FMT_NV12,
+                true, false, false, 0, 0, 8, "nv12", "yuv420p",
+            ),
+            "null"
+        );
+        let qsv_hdr = build_fallback_filter_descr(
+            &JobStartPayload {
+                source_hdr: "hdr10".to_string(),
+                ..qsv_job.clone()
+            },
+            true, ffi::AV_PIX_FMT_QSV, ffi::AV_PIX_FMT_P010LE,
+            true, true, true, 1920, 1080, 8, "nv12", "yuv420p",
+        );
+        assert!(qsv_hdr.starts_with("vpp_qsv=tonemap=1:format=nv12,scale_qsv=w=1920:h=1080:format=nv12,"));
 
-        assert!(is_hdr10_compat_dolby_vision(&mk(8, 1)));
-        assert!(should_preserve_hdr(&mk(8, 1)));
+        let vt_job = JobStartPayload {
+            decode_backend: "videotoolbox".to_string(),
+            filter_backend: "software".to_string(),
+            encode_backend: "videotoolbox".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            build_fallback_filter_descr(
+                &vt_job, true, ffi::AV_PIX_FMT_VIDEOTOOLBOX, ffi::AV_PIX_FMT_NV12,
+                true, false, false, 0, 0, 8, "nv12", "yuv420p",
+            ),
+            "null"
+        );
+        assert_eq!(
+            build_fallback_filter_descr(
+                &vt_job, true, ffi::AV_PIX_FMT_VIDEOTOOLBOX, ffi::AV_PIX_FMT_P010LE,
+                true, false, false, 0, 0, 8, "nv12", "yuv420p",
+            ),
+            "hwdownload,format=p010le,format=nv12"
+        );
+    }
 
-        assert!(is_hdr10_compat_dolby_vision(&mk(8, 0)));
-        assert!(should_preserve_hdr(&mk(8, 0)));
+    #[test]
+    fn custom_filter_graph_override_passes_through_verbatim() {
+        let job = JobStartPayload {
+            filter_graph: "scale=640:360,format=yuv420p".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            build_fallback_filter_descr(
+                &job, false, ffi::AV_PIX_FMT_YUV420P, ffi::AV_PIX_FMT_YUV420P,
+                false, false, false, 0, 0, 8, "nv12", "yuv420p",
+            ),
+            "scale=640:360,format=yuv420p"
+        );
     }
 }

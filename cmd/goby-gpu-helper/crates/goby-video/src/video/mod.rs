@@ -12,7 +12,7 @@ mod tests {
 
     use super::encoder::{resolve_video_encoder_name, VideoEncPipe};
     use super::filters::{
-        build_filter_descr, deinterlace_filter_for_backend, should_preserve_hdr,
+        build_fallback_filter_descr, deinterlace_filter_for_backend, should_preserve_hdr,
     };
     use super::pipeline::{resolve_chunk_duration_ms, resolve_first_chunk_duration_ms};
     use goby_helper_wire::JobStartPayload;
@@ -68,15 +68,7 @@ mod tests {
     }
 
     #[test]
-    fn deinterlace_filter_for_backend_covers_all_vendors() {
-        assert_eq!(
-            deinterlace_filter_for_backend("cuda", "cuda"),
-            "yadif_cuda=mode=0:parity=-1:deint=1"
-        );
-        assert_eq!(
-            deinterlace_filter_for_backend("software", "cuda"),
-            "yadif_cuda=mode=0:parity=-1:deint=1"
-        );
+    fn fallback_deinterlace_filter_selects_qsv_or_cpu_bwdif() {
         assert_eq!(
             deinterlace_filter_for_backend("qsv", "qsv"),
             "vpp_qsv=deinterlace=2"
@@ -84,14 +76,6 @@ mod tests {
         assert_eq!(
             deinterlace_filter_for_backend("", "qsv"),
             "vpp_qsv=deinterlace=2"
-        );
-        assert_eq!(
-            deinterlace_filter_for_backend("vaapi", "vaapi"),
-            "deinterlace_vaapi=mode=default"
-        );
-        assert_eq!(
-            deinterlace_filter_for_backend("software", "vaapi"),
-            "bwdif=mode=0:parity=-1:deint=1"
         );
         assert_eq!(
             deinterlace_filter_for_backend("videotoolbox", "videotoolbox"),
@@ -104,34 +88,7 @@ mod tests {
     }
 
     #[test]
-    fn interlaced_and_videotoolbox_filter_descr_match_pixel_formats() {
-        let cuda_job = JobStartPayload {
-            source_interlaced: true,
-            decode_backend: "cuda".to_string(),
-            filter_backend: "cuda".to_string(),
-            encode_backend: "nvenc".to_string(),
-            ..Default::default()
-        };
-        let cuda_fg = build_filter_descr(
-            &cuda_job,
-            true,
-            ffi::AV_PIX_FMT_CUDA,
-            ffi::AV_PIX_FMT_NV12,
-            true,
-            false,
-            false,
-            true,
-            1280,
-            720,
-            8,
-            "nv12",
-            "yuv420p",
-        );
-        assert_eq!(
-            cuda_fg,
-            "yadif_cuda=mode=0:parity=-1:deint=1,scale_cuda=w=1280:h=720:format=nv12"
-        );
-
+    fn fallback_filter_descr_covers_qsv_videotoolbox_and_cpu_subtitles() {
         let qsv_job = JobStartPayload {
             source_interlaced: true,
             decode_backend: "qsv".to_string(),
@@ -139,100 +96,23 @@ mod tests {
             encode_backend: "qsv".to_string(),
             ..Default::default()
         };
-        let qsv_fg = build_filter_descr(
-            &qsv_job,
-            true,
-            ffi::AV_PIX_FMT_QSV,
-            ffi::AV_PIX_FMT_NV12,
-            true,
-            false,
-            false,
-            false,
-            0,
-            0,
-            8,
-            "nv12",
-            "yuv420p",
-        );
-        assert_eq!(qsv_fg, "vpp_qsv=deinterlace=2");
-
-        // Unverified VA-API (e.g. AMD gfx1150 -> filter_backend="software") falls back to safe CPU bwdif.
-        let vaapi_sw_deint_job = JobStartPayload {
-            source_interlaced: true,
-            decode_backend: "vaapi".to_string(),
-            filter_backend: "software".to_string(),
-            encode_backend: "vaapi".to_string(),
-            ..Default::default()
-        };
-        let vaapi_sw_fg = build_filter_descr(
-            &vaapi_sw_deint_job,
-            true,
-            ffi::AV_PIX_FMT_VAAPI,
-            ffi::AV_PIX_FMT_NV12,
-            true,
-            false,
-            false,
-            true,
-            1280,
-            720,
-            8,
-            "nv12",
-            "yuv420p",
-        );
-        assert!(vaapi_sw_fg.starts_with("hwdownload,format=nv12,bwdif=mode=0:parity=-1:deint=1,"));
-        assert!(vaapi_sw_fg.contains("hwupload=extra_hw_frames=64,scale_vaapi=w=1280:h=720:format=nv12"));
-        assert!(!vaapi_sw_fg.contains("deinterlace_vaapi"));
-
-        // Verified VA-API (filter_backend="vaapi") stays 100% zero-copy via deinterlace_vaapi.
-        let vaapi_hw_deint_job = JobStartPayload {
-            source_interlaced: true,
-            decode_backend: "vaapi".to_string(),
-            filter_backend: "vaapi".to_string(),
-            encode_backend: "vaapi".to_string(),
-            ..Default::default()
-        };
-        let vaapi_hw_fg = build_filter_descr(
-            &vaapi_hw_deint_job,
-            true,
-            ffi::AV_PIX_FMT_VAAPI,
-            ffi::AV_PIX_FMT_NV12,
-            true,
-            false,
-            false,
-            true,
-            1280,
-            720,
-            8,
-            "nv12",
-            "yuv420p",
-        );
         assert_eq!(
-            vaapi_hw_fg,
-            "deinterlace_vaapi=mode=default,scale_vaapi=w=1280:h=720:format=nv12"
+            build_fallback_filter_descr(
+                &qsv_job,
+                true,
+                ffi::AV_PIX_FMT_QSV,
+                ffi::AV_PIX_FMT_NV12,
+                true,
+                false,
+                false,
+                0,
+                0,
+                8,
+                "nv12",
+                "yuv420p",
+            ),
+            "vpp_qsv=deinterlace=2"
         );
-
-        let vt_job = JobStartPayload {
-            source_interlaced: false,
-            decode_backend: "videotoolbox".to_string(),
-            encode_backend: "videotoolbox".to_string(),
-            ..Default::default()
-        };
-        let vt_passthru = build_filter_descr(
-            &vt_job,
-            true,
-            ffi::AV_PIX_FMT_VIDEOTOOLBOX,
-            ffi::AV_PIX_FMT_NV12,
-            true,
-            false,
-            false,
-            false,
-            0,
-            0,
-            8,
-            "nv12",
-            "yuv420p",
-        );
-        assert_eq!(vt_passthru, "null");
 
         let vt_interlaced = JobStartPayload {
             source_interlaced: true,
@@ -240,24 +120,68 @@ mod tests {
             encode_backend: "videotoolbox".to_string(),
             ..Default::default()
         };
-        let vt_fg = build_filter_descr(
-            &vt_interlaced,
-            true,
-            ffi::AV_PIX_FMT_VIDEOTOOLBOX,
-            ffi::AV_PIX_FMT_NV12,
-            true,
-            false,
-            false,
-            true,
-            1280,
-            720,
-            8,
-            "nv12",
-            "yuv420p",
-        );
         assert_eq!(
-            vt_fg,
+            build_fallback_filter_descr(
+                &vt_interlaced,
+                true,
+                ffi::AV_PIX_FMT_VIDEOTOOLBOX,
+                ffi::AV_PIX_FMT_NV12,
+                true,
+                false,
+                true,
+                1280,
+                720,
+                8,
+                "nv12",
+                "yuv420p",
+            ),
             "hwdownload,format=nv12,bwdif=mode=0:parity=-1:deint=1,scale=w=1280:h=720,format=nv12"
+        );
+
+        let ass_job = JobStartPayload {
+            burn_subtitle_path: "/tmp/sub:1/ep'01.ass".to_string(),
+            burn_subtitle_fonts_dir: "/tmp/fonts:1/a'42".to_string(),
+            encode_backend: "vaapi".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            build_fallback_filter_descr(
+                &ass_job,
+                false,
+                ffi::AV_PIX_FMT_YUV420P,
+                ffi::AV_PIX_FMT_YUV420P,
+                true,
+                false,
+                true,
+                1280,
+                720,
+                8,
+                "nv12",
+                "yuv420p",
+            ),
+            "scale=w=1280:h=720,subtitles=filename='/tmp/sub\\:1/ep\\'01.ass':fontsdir='/tmp/fonts\\:1/a\\'42',format=nv12,hwupload=extra_hw_frames=64"
+        );
+
+        let srt_job = JobStartPayload {
+            burn_subtitle_path: "/tmp/sub.srt".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            build_fallback_filter_descr(
+                &srt_job,
+                false,
+                ffi::AV_PIX_FMT_YUV420P,
+                ffi::AV_PIX_FMT_YUV420P,
+                false,
+                false,
+                false,
+                0,
+                0,
+                8,
+                "nv12",
+                "yuv420p",
+            ),
+            "subtitles=filename='/tmp/sub.srt',format=yuv420p"
         );
     }
 
@@ -276,127 +200,19 @@ mod tests {
 
         job.video_codec = "hevc".to_string();
         job.source_hdr = "dolbyvision".to_string();
-        assert!(!should_preserve_hdr(&job)); // unknown DV profile 0 stays conservative
+        assert!(!should_preserve_hdr(&job));
 
         job.dv_profile = 5;
         job.dv_bl_compat_id = 0;
-        assert!(!should_preserve_hdr(&job)); // Profile 5 rejected
+        assert!(!should_preserve_hdr(&job));
 
         job.dv_profile = 8;
         job.dv_bl_compat_id = 1;
-        assert!(should_preserve_hdr(&job)); // Profile 8.1 allowed
+        assert!(should_preserve_hdr(&job));
 
         job.dv_profile = 7;
         job.dv_bl_compat_id = 6;
-        assert!(should_preserve_hdr(&job)); // Profile 7 allowed
-    }
-
-    #[test]
-    fn vulkan_hdr_fallback_filter_descr_uses_safe_download_upload_without_reverse_hwmap() {
-        let job = JobStartPayload {
-            source_hdr: "hdr10".to_string(),
-            video_codec: "h264".to_string(),
-            encode_backend: "vaapi".to_string(),
-            filter_backend: "vulkan".to_string(),
-            ..Default::default()
-        };
-
-        let safe_fallback = build_filter_descr(
-            &job,
-            true,
-            ffi::AV_PIX_FMT_VAAPI,
-            ffi::AV_PIX_FMT_P010LE,
-            true,
-            true,
-            false,
-            true,
-            1920,
-            1080,
-            8,
-            "nv12",
-            "yuv420p",
-        );
-        assert!(!safe_fallback.contains("reverse=1"));
-        assert!(safe_fallback.contains("hwdownload,format=nv12"));
-        assert!(safe_fallback.contains("hwupload=extra_hw_frames=64"));
-    }
-
-    #[test]
-    fn subtitle_burn_filter_descr_supports_fontsdir_and_bitmap_sw_dec_hw_enc() {
-        let ass_job = JobStartPayload {
-            burn_subtitle_path: "/tmp/sub:1/ep'01.ass".to_string(),
-            burn_subtitle_fonts_dir: "/tmp/fonts:1/a'42".to_string(),
-            encode_backend: "vaapi".to_string(),
-            ..Default::default()
-        };
-        let ass_fg = build_filter_descr(
-            &ass_job,
-            false,
-            ffi::AV_PIX_FMT_YUV420P,
-            ffi::AV_PIX_FMT_YUV420P,
-            true,
-            false,
-            false,
-            true,
-            1280,
-            720,
-            8,
-            "nv12",
-            "yuv420p",
-        );
-        assert_eq!(
-            ass_fg,
-            "scale=w=1280:h=720,subtitles=filename='/tmp/sub\\:1/ep\\'01.ass':fontsdir='/tmp/fonts\\:1/a\\'42',format=nv12,hwupload=extra_hw_frames=64"
-        );
-
-        let srt_job = JobStartPayload {
-            burn_subtitle_path: "/tmp/sub.srt".to_string(),
-            ..Default::default()
-        };
-        let srt_fg = build_filter_descr(
-            &srt_job,
-            false,
-            ffi::AV_PIX_FMT_YUV420P,
-            ffi::AV_PIX_FMT_YUV420P,
-            false,
-            false,
-            false,
-            false,
-            0,
-            0,
-            8,
-            "nv12",
-            "yuv420p",
-        );
-        assert_eq!(srt_fg, "subtitles=filename='/tmp/sub.srt',format=yuv420p");
-
-        // Bitmap subtitle burn-in forces SW decode (!decoded_hw) while keeping HW encode via hwupload.
-        let pgs_vaapi_job = JobStartPayload {
-            burn_subtitle_codec: "pgs".to_string(),
-            burn_subtitle_stream_index: Some(2),
-            encode_backend: "vaapi".to_string(),
-            ..Default::default()
-        };
-        let pgs_vaapi_fg = build_filter_descr(
-            &pgs_vaapi_job,
-            false,
-            ffi::AV_PIX_FMT_YUV420P,
-            ffi::AV_PIX_FMT_YUV420P,
-            true,
-            false,
-            false,
-            true,
-            1280,
-            720,
-            8,
-            "nv12",
-            "yuv420p",
-        );
-        assert_eq!(
-            pgs_vaapi_fg,
-            "format=nv12,hwupload=extra_hw_frames=64,scale_vaapi=w=1280:h=720:format=nv12"
-        );
-        assert!(!pgs_vaapi_fg.contains("subtitles="));
+        assert!(should_preserve_hdr(&job));
     }
 
     #[test]
@@ -407,17 +223,12 @@ mod tests {
         assert!(!vp.try_reset_drained_encoder());
         assert!(vp.enc_drained);
 
-        // Open a lightweight software video encoder (mpeg4 / libx264) and verify
-        // try_reset_drained_encoder clears enc_drained strictly when the codec
-        // advertises AV_CODEC_CAP_ENCODER_FLUSH.
-        let codec = ["mpeg4", "libx264"]
-            .iter()
-            .find_map(|name| {
-                let c = to_cstring(name)?;
-                let p = unsafe { ffi::avcodec_find_encoder_by_name(c.as_ptr()) };
-                if p.is_null() { None } else { Some(p) }
-            });
-        let Some(enc) = codec else {
+        let codec = ["mpeg4", "libx264"].iter().find_map(|name| {
+            let c = to_cstring(name)?;
+            let p = unsafe { ffi::avcodec_find_encoder_by_name(c.as_ptr()) };
+            if p.is_null() { None } else { Some((*name, p)) }
+        });
+        let Some((name, enc)) = codec else {
             return;
         };
         let mut enc_ctx = AvCodecCtx::alloc(enc).expect("alloc video enc ctx");
@@ -432,8 +243,10 @@ mod tests {
         };
         assert!(open_rc >= 0, "open test video encoder failed: {}", open_rc);
 
-        let supports_flush = unsafe { goby_libav::codec_supports_encoder_flush(enc_ctx.as_ptr()) };
+        let supports_flush =
+            name != "libx264" && unsafe { goby_libav::codec_supports_encoder_flush(enc_ctx.as_ptr()) };
         vp.enc_ctx = Some(enc_ctx);
+        vp.enc_name = name;
         vp.enc_drained = true;
         let reset_ok = vp.try_reset_drained_encoder();
         assert_eq!(reset_ok, supports_flush);

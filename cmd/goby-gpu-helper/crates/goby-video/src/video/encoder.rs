@@ -15,9 +15,8 @@ use crate::session::CachedPlaceboVideoState;
 use super::bitmap_sub::BitmapSubtitleBurner;
 
 use super::filters::{
-    build_filter_descr_ex, can_run_cuda_hdr, can_run_qsv_hdr, can_run_vulkan_hdr,
-    configure_filter_graph, is_hdr_source, is_hlg_source, should_preserve_hdr,
-    HdrFilterCapabilities,
+    build_fallback_filter_descr, can_run_qsv_hdr, configure_filter_graph, is_hdr_source,
+    is_hlg_source, should_preserve_hdr,
 };
 use super::pipeline::{resolve_chunk_duration_ms, resolve_first_chunk_duration_ms};
 
@@ -322,7 +321,7 @@ pub(super) struct VideoEncPipe<'a> {
     placebo_ass: Option<AssOverlayRenderer>,
     src_tb: ffi::AVRational,
     pub(super) enc_ctx: Option<AvCodecCtx>,
-    enc_name: &'static str,
+    pub(super) enc_name: &'static str,
     enc_use_hw: bool,
     enc_epoch_base: i64,
     enc_out_origin: i64,
@@ -706,22 +705,14 @@ impl<'a> VideoEncPipe<'a> {
             self.placebo_bmp_cache.clear();
             self.placebo_ass = None;
 
-            let use_vulkan_hdr = can_run_vulkan_hdr(job, self.hw);
-            let use_cuda_hdr = !use_vulkan_hdr && can_run_cuda_hdr(job, self.hw);
-            let use_qsv_hdr = !use_vulkan_hdr && !use_cuda_hdr && can_run_qsv_hdr(job, self.hw);
-
-            let filter_descr = build_filter_descr_ex(
+            let use_qsv_hdr = can_run_qsv_hdr(job, self.hw);
+            let filter_descr = build_fallback_filter_descr(
                 job,
                 decoded_hw,
                 frame_fmt as ffi::AVPixelFormat,
                 src_sw_fmt,
                 use_hw_encode,
-                HdrFilterCapabilities {
-                    use_vulkan_hdr,
-                    use_cuda_hdr,
-                    use_qsv_hdr,
-                    has_qsv_vaapi_parent: self.hw.vaapi_parent_ctx.is_some(),
-                },
+                use_qsv_hdr,
                 need_scale,
                 target_w,
                 target_h,
@@ -744,7 +735,6 @@ impl<'a> VideoEncPipe<'a> {
                 color_space,
                 color_range,
                 frame_hw_frames,
-                use_vulkan_hdr,
             )?;
 
             self.owned_graph = Some(graph);

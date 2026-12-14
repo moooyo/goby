@@ -17,8 +17,8 @@ use crate::session::{CachedStreamSession, StreamSessionKey};
 use super::bitmap_sub::BitmapSubtitleBurner;
 use super::encoder::{can_use_direct_placebo_pipeline, resolve_video_encoder_name, VideoEncPipe};
 use super::filters::{
-    can_run_vulkan_hdr, has_bitmap_subtitle_burn, has_unsupported_filter_graph,
-    is_dolby_vision_source, is_hdr10_compat_dolby_vision, should_preserve_hdr,
+    has_bitmap_subtitle_burn, has_unsupported_filter_graph, is_dolby_vision_source,
+    is_hdr10_compat_dolby_vision, should_preserve_hdr,
 };
 
 pub fn resolve_chunk_duration_ms(grid_ms: i64, chunk_ms: i64) -> i64 {
@@ -85,7 +85,7 @@ pub fn run_window_cmaf(
     }
     let preserve_hdr = should_preserve_hdr(job);
     let direct_placebo_eligible = can_use_direct_placebo_pipeline(job, hw);
-    let allow_vk_hdr = can_run_vulkan_hdr(job, hw) || direct_placebo_eligible;
+    let allow_vk_hdr = direct_placebo_eligible;
     if is_dolby_vision_source(&job.source_hdr)
         && !preserve_hdr
         && !allow_vk_hdr
