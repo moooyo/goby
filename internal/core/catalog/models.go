@@ -310,8 +310,8 @@ func (a UserAccess) AllowsTags(tags []string) bool {
 }
 
 // HomeResult aggregates home-screen sections in a protocol-neutral shape.
-// Both Resume and NextUp populate UserState.LastPlayedUnix so protocol adapters
-// such as compat/plex can O(k)-merge them into a unified Continue Watching hub.
+// Both Resume and NextUp populate UserState.LastPlayedUnix so edge callers can
+// O(k)-merge them into a unified Continue Watching shelf.
 type HomeResult struct {
 	Views  []LibraryView `json:"views"`
 	Resume []ItemSummary `json:"resume"`

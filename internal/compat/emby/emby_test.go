@@ -2138,7 +2138,6 @@ func TestEmbyRemoteControlOwnershipAndImageAuthorization(t *testing.T) {
 		Catalog:    catSvc,
 		Playstate:  psSvc,
 		MediaPlane: mpSvc,
-		Blobs:      blobStore,
 		Bus:        eventBus,
 		Now:        nowFn,
 	})
@@ -2371,7 +2370,6 @@ func TestEmbyBlobTicketPreAuthNoIdentityLookupAndNilIdentityFailClosed(t *testin
 		Identity:   idSvc,
 		Catalog:    catSvc,
 		MediaPlane: mpSvc,
-		Blobs:      blobStore,
 		Now:        func() time.Time { return now },
 	})
 	h := adapter.Handler()
@@ -2413,7 +2411,6 @@ func TestEmbyBlobTicketPreAuthNoIdentityLookupAndNilIdentityFailClosed(t *testin
 		Identity:   nil,
 		Catalog:    catSvc,
 		MediaPlane: mpSvc,
-		Blobs:      blobStore,
 		Now:        func() time.Time { return now },
 	})
 	nilRec := httptest.NewRecorder()
@@ -2540,7 +2537,6 @@ func TestEmbyBlobTicketPreAuthNoCatalogLookupAndCrossObjectReplay(t *testing.T) 
 		Identity:   idSvc,
 		Catalog:    catSvc,
 		MediaPlane: mpSvc,
-		Blobs:      blobStore,
 		Now:        func() time.Time { return now },
 	})
 	h := adapter.Handler()

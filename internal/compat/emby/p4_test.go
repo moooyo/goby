@@ -322,7 +322,6 @@ func newP4EmbyEnv(t *testing.T) *p4EmbyEnv {
 		Catalog:    catSvc,
 		Playstate:  psSvc,
 		MediaPlane: mpSvc,
-		Blobs:      blobStore,
 		Bus:        evBus,
 		ReleaseSession: func(sessionID int64) {
 			env.releasedMu.Lock()

@@ -22,7 +22,6 @@ import (
 	"github.com/moooyo/goby/internal/kernel/idcodec"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
-	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/wshub"
 )
@@ -95,7 +94,6 @@ type Config struct {
 	Collections      *collections.Service
 	Playstate      *playstate.Service
 	MediaPlane     *mediaplane.Service
-	Blobs          blob.Store
 	Bus            bus.Bus
 	Diagnostics    *playback.DecisionLog
 	ReleaseSession func(sessionID int64)
@@ -121,7 +119,6 @@ type Adapter struct {
 	collections    *collections.Service
 	playstate      *playstate.Service
 	mediaPlane     *mediaplane.Service
-	blobs          blob.Store
 	eventBus       bus.Bus
 	diagnostics    *playback.DecisionLog
 	releaseSession func(sessionID int64)
@@ -221,7 +218,6 @@ func NewAdapter(cfg Config) *Adapter {
 		collections:               cfg.Collections,
 		playstate:         cfg.Playstate,
 		mediaPlane:        cfg.MediaPlane,
-		blobs:             cfg.Blobs,
 		eventBus:          cfg.Bus,
 		diagnostics:       cfg.Diagnostics,
 		releaseSession:    cfg.ReleaseSession,

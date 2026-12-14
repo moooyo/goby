@@ -71,7 +71,8 @@ func walkProductionGoFiles(t *testing.T, root string, fn func(relPath string, fs
 }
 
 // TestPackageIsolationBoundaries enforces clean-room package layering rules
-// so lower layers (platform, core) never import higher transport or domain layers.
+// so lower layers (kernel, platform, core, mediaplane, api) never import
+// higher transport or compat adapter layers.
 func TestPackageIsolationBoundaries(t *testing.T) {
 	root := repoRoot(t)
 
@@ -79,6 +80,17 @@ func TestPackageIsolationBoundaries(t *testing.T) {
 		pkgPrefix string
 		forbidden []string
 	}{
+		{
+			// Kernel packages are pure stdlib/domain primitives with zero higher-layer dependencies.
+			pkgPrefix: "internal/kernel",
+			forbidden: []string{
+				modulePath + "/internal/platform",
+				modulePath + "/internal/core",
+				modulePath + "/internal/mediaplane",
+				modulePath + "/internal/api",
+				modulePath + "/internal/compat",
+			},
+		},
 		{
 			// Platform substrates must remain independent of core domain logic, HTTP edges, and compat adapters.
 			pkgPrefix: "internal/platform",
@@ -95,6 +107,21 @@ func TestPackageIsolationBoundaries(t *testing.T) {
 			forbidden: []string{
 				modulePath + "/internal/mediaplane",
 				modulePath + "/internal/api",
+				modulePath + "/internal/compat",
+			},
+		},
+		{
+			// MediaPlane delivery must remain protocol-neutral and never depend on HTTP API edges or compat adapters.
+			pkgPrefix: "internal/mediaplane",
+			forbidden: []string{
+				modulePath + "/internal/api",
+				modulePath + "/internal/compat",
+			},
+		},
+		{
+			// Native API and router packages must never import concrete compat adapters directly.
+			pkgPrefix: "internal/api",
+			forbidden: []string{
 				modulePath + "/internal/compat",
 			},
 		},
@@ -116,6 +143,60 @@ func TestPackageIsolationBoundaries(t *testing.T) {
 				}
 			}
 		}
+	})
+}
+
+// TestCompatAdapterOneWayBoundary enforces Route B strict one-way outer-edge
+// isolation for internal/compat/... adapters:
+//   - Only explicitly allowlisted internal Service / MediaPlane / Kernel / Bus /
+//     WSHub contracts may be imported (no direct DB, PG repository, storage,
+//     blob store, segcache, search, ingest, jobs, compute, metadata, or admin API access).
+//   - Direct SQL/pgx driver imports and concrete PGRepository references are forbidden.
+func TestCompatAdapterOneWayBoundary(t *testing.T) {
+	root := repoRoot(t)
+
+	allowedInternal := map[string]bool{
+		modulePath + "/internal/compat":           true,
+		modulePath + "/internal/core/catalog":     true,
+		modulePath + "/internal/core/collections": true,
+		modulePath + "/internal/core/identity":    true,
+		modulePath + "/internal/core/playback":    true,
+		modulePath + "/internal/core/playstate":   true,
+		modulePath + "/internal/mediaplane":       true,
+		modulePath + "/internal/kernel/idcodec":   true,
+		modulePath + "/internal/kernel/subtitle":  true,
+		modulePath + "/internal/kernel/ticket":    true,
+		modulePath + "/internal/platform/bus":     true,
+		modulePath + "/internal/platform/wshub":   true,
+	}
+
+	walkProductionGoFiles(t, root, func(relPath string, fset *token.FileSet, file *ast.File) {
+		if !strings.HasPrefix(relPath, "internal/compat/") {
+			return
+		}
+		for _, imp := range file.Imports {
+			impPath := strings.Trim(imp.Path.Value, `"`)
+			if impPath == "database/sql" || strings.HasPrefix(impPath, "github.com/jackc/pgx") {
+				pos := fset.Position(imp.Pos())
+				t.Errorf("%s:%d: compat adapter must not import database driver %s directly", relPath, pos.Line, impPath)
+			}
+			if strings.HasPrefix(impPath, modulePath+"/internal/") && !allowedInternal[impPath] {
+				pos := fset.Position(imp.Pos())
+				t.Errorf("%s:%d: compat adapter import %s is outside Route B one-way allowlist", relPath, pos.Line, impPath)
+			}
+		}
+		ast.Inspect(file, func(n ast.Node) bool {
+			sel, ok := n.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			name := sel.Sel.Name
+			if strings.Contains(name, "PGRepository") || strings.HasPrefix(name, "NewPGRepository") {
+				pos := fset.Position(sel.Pos())
+				t.Errorf("%s:%d: compat adapter must consume Service contracts, not concrete %s", relPath, pos.Line, name)
+			}
+			return true
+		})
 	})
 }
 

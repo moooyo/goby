@@ -267,7 +267,6 @@ func TestEmbyP1ConsumptionGapsAndMaxActiveSessions(t *testing.T) {
 		Catalog:          catSvc,
 		Playstate:        psSvc,
 		MediaPlane:       mpSvc,
-		Blobs:            blobStore,
 		Now:              nowFn,
 	})
 	h := adapter.Handler()

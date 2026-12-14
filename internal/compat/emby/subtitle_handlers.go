@@ -1,10 +1,8 @@
 package emby
 
 import (
-	"bytes"
 	"context"
 	"errors"
-	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -15,7 +13,6 @@ import (
 	"github.com/moooyo/goby/internal/kernel/subtitle"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
-	"github.com/moooyo/goby/internal/platform/blob"
 )
 
 const (
@@ -26,7 +23,7 @@ const (
 // GET/HEAD /emby/Videos/{itemId}/{mediaSourceId}/Subtitles/{index}/Stream.{format}
 // GET/HEAD /emby/Videos/{itemId}/{mediaSourceId}/Subtitles/{index}/{startPosTicks}/Stream.{format}
 func (a *Adapter) handleVideoSubtitle(w http.ResponseWriter, r *http.Request) {
-	if a.catalog == nil || (a.blobs == nil && a.mediaPlane == nil) {
+	if a.catalog == nil || a.mediaPlane == nil {
 		writeEmbyError(w, http.StatusServiceUnavailable, "subtitle service unavailable")
 		return
 	}
@@ -285,54 +282,10 @@ func extractBlobTicketPrefix(tok string) (string, bool) {
 }
 
 func (a *Adapter) readBlobBytes(ctx context.Context, blobKey string) ([]byte, error) {
-	if a.blobs != nil {
-		rc, _, err := a.blobs.Get(ctx, blobKey)
-		if err != nil {
-			if errors.Is(err, blob.ErrNotFound) {
-				return nil, mediaplane.ErrBlobNotFound
-			}
-			if errors.Is(err, blob.ErrInvalidKey) {
-				return nil, mediaplane.ErrInvalidRequest
-			}
-			return nil, err
-		}
-		defer func() { _ = rc.Close() }()
-		return io.ReadAll(io.LimitReader(rc, maxSubtitleBytes))
+	if a.mediaPlane == nil {
+		return nil, mediaplane.ErrBlobNotFound
 	}
-	if a.mediaPlane != nil {
-		capWriter := &blobCaptureWriter{header: make(http.Header)}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "/media/v1/blobs/"+blobKey, nil)
-		if err != nil {
-			return nil, err
-		}
-		if err := a.mediaPlane.ServeBlob(ctx, capWriter, req, blobKey); err != nil {
-			return nil, err
-		}
-		return capWriter.buf.Bytes(), nil
-	}
-	return nil, mediaplane.ErrBlobNotFound
-}
-
-type blobCaptureWriter struct {
-	header http.Header
-	status int
-	buf    bytes.Buffer
-}
-
-func (w *blobCaptureWriter) Header() http.Header { return w.header }
-
-func (w *blobCaptureWriter) WriteHeader(statusCode int) {
-	w.status = statusCode
-}
-
-func (w *blobCaptureWriter) Write(p []byte) (int, error) {
-	if w.status == 0 {
-		w.status = http.StatusOK
-	}
-	if w.buf.Len()+len(p) > maxSubtitleBytes {
-		return 0, errors.New("subtitle blob exceeds size limit")
-	}
-	return w.buf.Write(p)
+	return a.mediaPlane.ReadBlob(ctx, blobKey, maxSubtitleBytes)
 }
 
 func findSubtitleStream(versions []catalog.MediaVersion, assetID int64, streamIndex int) (catalog.MediaStream, bool) {

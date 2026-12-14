@@ -317,7 +317,6 @@ func TestEmbyTrickplayBIFAndDirectDownloadRoutes(t *testing.T) {
 		Identity:   idSvc,
 		Catalog:    catSvc,
 		MediaPlane: mpSvc,
-		Blobs:      blobStore,
 		Bus:        evBus,
 		Now:        clock,
 	})
@@ -605,7 +604,6 @@ func TestEmbyTrickplayBIFRejectsStalePolicyVersionAndNilIdentity(t *testing.T) {
 		Identity:   idSvc,
 		Catalog:    catSvc,
 		MediaPlane: mp,
-		Blobs:      blobStore,
 		Bus:        evBus,
 		Now:        clock,
 	})
@@ -649,7 +647,6 @@ func TestEmbyTrickplayBIFRejectsStalePolicyVersionAndNilIdentity(t *testing.T) {
 	noIDAdapter := NewAdapter(Config{
 		Catalog:    catSvc,
 		MediaPlane: mp,
-		Blobs:      blobStore,
 		Now:        clock,
 	})
 	t.Cleanup(func() { _ = noIDAdapter.Close() })

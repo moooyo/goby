@@ -262,12 +262,8 @@ func ClassifyRouteGroup(path, defaultGroup string) string {
 		return "/admin/v1"
 	case path == "/media/v1" || strings.HasPrefix(path, "/media/v1/"):
 		return "/media/v1"
-	case strings.HasPrefix(path, "/internal/v1/"):
-		return "/internal"
 	case path == "/emby" || strings.HasPrefix(path, "/emby/"):
 		return "/emby"
-	case path == "/plex" || strings.HasPrefix(path, "/plex/"):
-		return "/plex"
 	default:
 		if defaultGroup != "" {
 			return defaultGroup
@@ -327,18 +323,6 @@ func IsStreamingOrWebSocketPath(path string) bool {
 				if strings.HasPrefix(after, "stream") {
 					return true
 				}
-			}
-		}
-	}
-	// /library/parts/{assetId}/file* or /library/parts/{assetId}/{partId}/file* (with optional /plex prefix)
-	plexPath := lower
-	if trimmed, ok := strings.CutPrefix(plexPath, "/plex"); ok {
-		plexPath = trimmed
-	}
-	if rest, ok := strings.CutPrefix(plexPath, "/library/parts/"); ok {
-		if idx := strings.LastIndexByte(rest, '/'); idx >= 0 {
-			if strings.HasPrefix(rest[idx+1:], "file") {
-				return true
 			}
 		}
 	}

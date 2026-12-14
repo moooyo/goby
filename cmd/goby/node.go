@@ -518,7 +518,6 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 			Collections:               collectionsSvc,
 			Playstate:                 playstateSvc,
 			MediaPlane:                mediaPlaneSvc,
-			Blobs:                     blobs,
 			Bus:                       eventBus,
 			Diagnostics:               diagnostics,
 			ReleaseSession:            scheduler.ReleaseSession,

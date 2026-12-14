@@ -177,6 +177,35 @@ func (s *Service) ServeBlob(ctx context.Context, w http.ResponseWriter, r *http.
 	return nil
 }
 
+// ReadBlob reads a content-addressed blob into memory up to maxBytes through
+// MediaPlane's blob ownership boundary (used by in-process protocol adapters
+// such as compat/emby for on-the-fly subtitle conversion without directly
+// depending on internal/platform/blob).
+func (s *Service) ReadBlob(ctx context.Context, blobKey string, maxBytes int64) ([]byte, error) {
+	if !blob.IsValidKey(blobKey) {
+		return nil, fmt.Errorf("%w: invalid blob key", ErrInvalidRequest)
+	}
+	if s.blobs == nil {
+		return nil, ErrBlobNotFound
+	}
+	rc, _, err := s.blobs.Get(ctx, blobKey)
+	if err != nil {
+		return nil, mapBlobError(err)
+	}
+	defer func() { _ = rc.Close() }()
+	if maxBytes > 0 {
+		data, err := io.ReadAll(io.LimitReader(rc, maxBytes+1))
+		if err != nil {
+			return nil, err
+		}
+		if int64(len(data)) > maxBytes {
+			return nil, fmt.Errorf("%w: blob exceeds %d byte limit", ErrInvalidRequest, maxBytes)
+		}
+		return data, nil
+	}
+	return io.ReadAll(rc)
+}
+
 // ServeTrickplayBIF serves an asset's precomputed trickplay.bif attachment from
 // BlobStore with immutable caching and Content-Type: application/x-bif. Returns
 // ErrBlobNotFound (HTTP 404) when trickplay thumbnails have not yet been generated.
