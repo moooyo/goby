@@ -122,11 +122,8 @@ func (s *Service) serveOriginal(ctx context.Context, w http.ResponseWriter, r *h
 		}
 		bcra := s.blockCache.WrapReaderAt(ctx, asset.AssetID, asset.MediaRevision, sz, backend, asset.RelPath)
 		closer, size = bcra, sz
-		var reader io.ReaderAt = bcra
-		if probe := directProbe(bcra, r); probe != nil {
-			reader = probe
-		}
-		rs = io.NewSectionReader(reader, 0, size)
+		applyDirectRangeHint(bcra, r, download)
+		rs = io.NewSectionReader(bcra, 0, size)
 	} else {
 		ra, sz, openErr := backend.OpenReaderAt(ctx, asset.RelPath)
 		if openErr != nil {

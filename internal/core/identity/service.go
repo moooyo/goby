@@ -202,6 +202,8 @@ type Service struct {
 	touchMu        sync.Mutex
 	pendingTouches map[int64]time.Time
 
+	reconcileMu sync.Mutex
+
 	unsubOnce sync.Once
 	unsub     func()
 
@@ -259,7 +261,7 @@ func NewService(repo Repository, eventBus bus.Bus, opts ...Option) *Service {
 			}
 			warmCtx, cancel := context.WithTimeout(evCtx, 10*time.Second)
 			defer cancel()
-			_ = s.WarmRevocations(warmCtx)
+			_ = s.WarmRevocationsFull(warmCtx)
 		})
 		s.unsub = func() {
 			unsubRev()
@@ -399,7 +401,11 @@ func (s *Service) StartPruneLoop(ctx context.Context, interval time.Duration) {
 		// each node reconciles RevocationCache against authoritative storage in case
 		// a cluster bus event was dropped during transient backpressure or partition.
 		defaultRevocationReconcileInterval = 30 * time.Second
-		reconcileTimeout                   = 5 * time.Second
+		// defaultFullReconcileEvery periodically runs a full authoritative scan
+		// (every 30 ticks = 15m) as a backstop against out-of-band SQL edits or
+		// backup restores that bypassed auth_state_txid updates.
+		defaultFullReconcileEvery = 30
+		reconcileTimeout          = 5 * time.Second
 	)
 
 	// A saturated background pool must not delay the periodic freshness check.
@@ -429,6 +435,7 @@ func (s *Service) StartPruneLoop(ctx context.Context, interval time.Duration) {
 		defer touchTicker.Stop()
 		reconcileTicker := time.NewTicker(defaultRevocationReconcileInterval)
 		defer reconcileTicker.Stop()
+		reconcileTicks := 0
 		for {
 			select {
 			case <-loopCtx.Done():
@@ -436,8 +443,15 @@ func (s *Service) StartPruneLoop(ctx context.Context, interval time.Duration) {
 			case <-touchTicker.C:
 				_ = s.FlushPendingTouches(loopCtx)
 			case <-reconcileTicker.C:
+				reconcileTicks++
 				rctx, rcancel := context.WithTimeout(loopCtx, reconcileTimeout)
-				_ = s.WarmRevocations(rctx)
+				if reconcileTicks >= defaultFullReconcileEvery {
+					if err := s.WarmRevocationsFull(rctx); err == nil {
+						reconcileTicks = 0
+					}
+				} else {
+					_ = s.WarmRevocations(rctx)
+				}
 				rcancel()
 			}
 		}
@@ -450,17 +464,48 @@ func (s *Service) RevocationCache() *RevocationCache {
 	return s.revocations
 }
 
+type authStateReconciler interface {
+	reconcileStates(ctx context.Context, cache *RevocationCache, full bool) (nextWatermark uint64, hasWatermark bool, err error)
+}
+
 // WarmRevocations loads both authoritative monotonic UserAuthState snapshots
 // (users.auth_gen, disabled, policy_version) and active TTL-bounded session
-// revocations into memory.
+// revocations into memory. Once an initial full pass succeeds, supporting
+// repositories reconcile subsequent passes incrementally behind the MVCC
+// snapshot xmin fence while preserving monotonic merges and automatic fallback
+// to full recovery on XID regression.
 func (s *Service) WarmRevocations(ctx context.Context) error {
+	return s.warmRevocations(ctx, false)
+}
+
+// WarmRevocationsFull resets any incremental reconciliation watermark and
+// performs a full authoritative reconciliation of UserAuthState snapshots and
+// active TTL-bounded revocations (used on TopicEpochReset and explicit recovery).
+func (s *Service) WarmRevocationsFull(ctx context.Context) error {
+	return s.warmRevocations(ctx, true)
+}
+
+func (s *Service) warmRevocations(ctx context.Context, full bool) error {
 	if s.repo == nil {
 		return nil
 	}
-	if repo, ok := s.repo.(interface {
-		reconcileStates(context.Context, *RevocationCache) error
-	}); ok {
-		if err := repo.reconcileStates(ctx, s.revocations); err != nil {
+	s.reconcileMu.Lock()
+	defer s.reconcileMu.Unlock()
+
+	if full {
+		// Clear the incremental watermark up front so an interrupted recovery
+		// pass cannot leave a stale watermark in place for the next tick.
+		s.revocations.resetReconcileCursor()
+	}
+
+	var (
+		nextWatermark uint64
+		hasWatermark  bool
+	)
+	if repo, ok := s.repo.(authStateReconciler); ok {
+		var err error
+		nextWatermark, hasWatermark, err = repo.reconcileStates(ctx, s.revocations, full)
+		if err != nil {
 			return err
 		}
 	} else {
@@ -476,6 +521,9 @@ func (s *Service) WarmRevocations(ctx context.Context) error {
 		return err
 	}
 	s.revocations.LoadSnapshot(entries)
+	if hasWatermark {
+		s.revocations.setReconcileCursor(nextWatermark)
+	}
 	s.revocations.MarkReconciled(s.now().UTC())
 	return nil
 }

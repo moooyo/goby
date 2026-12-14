@@ -310,6 +310,49 @@ func (s *Service) OnProgressDelta(hook ProgressDeltaHook) {
 	s.hookMu.Unlock()
 }
 
+// StartObserver consumes committed overlays without replicating the full live
+// session set, flushing progress or running maintenance on a search-only node.
+func (s *Service) StartObserver(ctx context.Context) {
+	if s.eventBus == nil {
+		return
+	}
+	work, cancel := context.WithCancel(ctx)
+	s.cancel = cancel
+	unsub := s.eventBus.Subscribe(bus.TopicPlaystate, s.observePeerState)
+	s.wg.Go(func() { <-work.Done(); unsub() })
+}
+
+// StartRetention runs only the durable cleanup loop on a maintenance node.
+func (s *Service) StartRetention(ctx context.Context) {
+	work, cancel := context.WithCancel(ctx)
+	s.cancel = cancel
+	s.wg.Add(1)
+	go s.runReceiptRetention(work)
+}
+
+func (s *Service) observePeerState(_ context.Context, ev bus.Event) {
+	if ev.NodeID == s.cfg.NodeID {
+		return
+	}
+	var st ItemState
+	if err := json.Unmarshal(ev.Payload, &st); err == nil && st.UserID > 0 && st.ItemID > 0 {
+		if st.TerminalPlaybackID > 0 {
+			ts := st.EventUnixMS
+			if ts <= 0 {
+				ts = time.Now().UTC().UnixMilli()
+			}
+			s.markTerminal(st.TerminalPlaybackID, ts)
+			s.activeMu.Lock()
+			s.deleteActiveLocked(streamKey{playback: true, id: st.TerminalPlaybackID})
+			s.activeMu.Unlock()
+		}
+		if !s.recordPeerCritical(st) {
+			return
+		}
+		s.emitLocalHooks(st)
+	}
+}
+
 // Start launches background batch flushing and cross-node bus listeners.
 func (s *Service) Start(ctx context.Context) {
 	runCtx, cancel := context.WithCancel(ctx)
@@ -324,28 +367,7 @@ func (s *Service) Start(ctx context.Context) {
 
 	var unsubPS, unsubLive func()
 	if s.eventBus != nil {
-		unsubPS = s.eventBus.Subscribe(bus.TopicPlaystate, func(_ context.Context, ev bus.Event) {
-			if ev.NodeID == s.cfg.NodeID {
-				return
-			}
-			var st ItemState
-			if err := json.Unmarshal(ev.Payload, &st); err == nil && st.UserID > 0 && st.ItemID > 0 {
-				if st.TerminalPlaybackID > 0 {
-					ts := st.EventUnixMS
-					if ts <= 0 {
-						ts = time.Now().UTC().UnixMilli()
-					}
-					s.markTerminal(st.TerminalPlaybackID, ts)
-					s.activeMu.Lock()
-					s.deleteActiveLocked(streamKey{playback: true, id: st.TerminalPlaybackID})
-					s.activeMu.Unlock()
-				}
-				if !s.recordPeerCritical(st) {
-					return
-				}
-				s.emitLocalHooks(st)
-			}
-		})
+		unsubPS = s.eventBus.Subscribe(bus.TopicPlaystate, s.observePeerState)
 		unsubLive = s.eventBus.Subscribe(bus.TopicLiveSession, func(_ context.Context, ev bus.Event) {
 			var msg liveSessionMessage
 			if err := json.Unmarshal(ev.Payload, &msg); err != nil {

@@ -131,7 +131,7 @@ func TestDirectOriginLargeOffsets(t *testing.T) {
 	if rec := directRead(t, svc, "GET", "bytes=50000000000-50000000001", ""); rec.Code != 416 {
 		t.Fatal("expected 416")
 	}
-	if o.gets.Load() != 2 || o.transferred.Load() != 192<<10 {
+	if o.gets.Load() != 2 || o.transferred.Load() != (128<<10)+325 {
 		t.Fatalf("suffix not shared or extra GET: %d/%d", o.gets.Load(), o.transferred.Load())
 	}
 	for i := range 40 {

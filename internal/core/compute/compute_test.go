@@ -4282,19 +4282,19 @@ func TestRemoteWorkerRunnerSessionAffinityAndFailover(t *testing.T) {
 		Client:   srvA.Client(),
 	}
 
-	dispatch := func(sessionID int64, seg int) string {
+	dispatchAsset := func(sessionID, assetID int64, seg int) string {
 		t.Helper()
 		var gotWorker string
 		req := SegmentRequest{
 			SessionID:      sessionID,
-			AssetID:        500,
+			AssetID:        assetID,
 			MediaRevision:  1,
 			ProfileHash:    "720p-h264",
 			Track:          "muxed",
 			SegmentIndex:   seg,
 			GridDurationMS: 4000,
 			Mode:           ModeWindowCMAF,
-			SourceRangeURL: "http://edge/media/500/direct",
+			SourceRangeURL: fmt.Sprintf("http://edge/media/%d/direct", assetID),
 			WindowSpec:     &ffmpeg.WindowTranscodeSpec{VideoCodec: "h264", AudioCodec: "aac"},
 		}
 		err := testRunStream(ctx, runner, req, func(idx int, data []byte) error {
@@ -4304,9 +4304,12 @@ func TestRemoteWorkerRunnerSessionAffinityAndFailover(t *testing.T) {
 			return nil
 		})
 		if err != nil {
-			t.Fatalf("RunStream(s=%d, seg=%d): %v", sessionID, seg, err)
+			t.Fatalf("RunStream(s=%d, a=%d, seg=%d): %v", sessionID, assetID, seg, err)
 		}
 		return gotWorker
+	}
+	dispatch := func(sessionID int64, seg int) string {
+		return dispatchAsset(sessionID, 500, seg)
 	}
 
 	// 1. Session 101 runs 5 consecutive seeks/batches and MUST stick to its first worker.
@@ -4321,12 +4324,17 @@ func TestRemoteWorkerRunnerSessionAffinityAndFailover(t *testing.T) {
 		t.Fatalf("unexpected affinity stats after 5 pinned runs: %+v", st)
 	}
 
-	// 2. Distinct sessions 102 and 103 spread across the remaining healthy workers.
-	w102 := dispatch(102, 0)
-	w103 := dispatch(103, 0)
-	distinct := map[string]struct{}{pinned: {}, w102: {}, w103: {}}
+	// 2. A cold request from another session for the same asset/revision/spec/window
+	//    converges onto the same producer, while distinct assets spread across healthy workers.
+	if sameWin := dispatch(102, 0); sameWin != pinned {
+		t.Fatalf("cold request for same asset/window routed to %q, want %q", sameWin, pinned)
+	}
+	distinct := map[string]struct{}{pinned: {}}
+	for i := int64(1); i <= 12; i++ {
+		distinct[dispatchAsset(200+i, 500+i, 0)] = struct{}{}
+	}
 	if len(distinct) < 2 {
-		t.Fatalf("expected distinct sessions to spread across workers, got s101=%s s102=%s s103=%s", pinned, w102, w103)
+		t.Fatalf("expected distinct assets to spread across workers, got %v", distinct)
 	}
 
 	// 3. When session 101's pinned worker enters draining, failover transparently

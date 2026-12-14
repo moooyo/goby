@@ -22,8 +22,8 @@ func TestPG17StateCost(t *testing.T) {
 		t.Skip("requires isolated PostgreSQL 17")
 	}
 	n, err := strconv.Atoi(os.Getenv("GOBY_STATE_VIEWERS"))
-	if err != nil || n < 32 || n > 16384 || n%32 != 0 {
-		t.Fatal("expected 32..16384 viewers in multiples of 32")
+	if err != nil || n < 32 || n > 100000 || n%32 != 0 {
+		t.Fatal("expected 32..100000 viewers in multiples of 32")
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Minute)
 	defer cancel()
@@ -37,7 +37,7 @@ func TestPG17StateCost(t *testing.T) {
 		}
 	}
 	exec(`INSERT INTO libraries(id,name,kind,storage_uri) VALUES(1,'Test','movie','file:///tmp/test')`)
-	exec(`INSERT INTO catalog_items(id,library_id,kind,title,sort_title) SELECT i,1,'movie','title-'||i,'title-'||i FROM generate_series(1,20000)i`)
+	exec(`INSERT INTO catalog_items(id,library_id,kind,title,sort_title) SELECT i,1,'movie','title-'||i,'title-'||i FROM generate_series(1,$1::int)i`, max(20000, n))
 	exec(`INSERT INTO users(id,username,password_hash,role) SELECT i,'viewer-'||i,'unused','user' FROM generate_series(1,$1::int)i`, n)
 	exec(`ANALYZE catalog_items, users`)
 	pools, err := pg.Open(ctx, pg.DefaultConfig(url))

@@ -84,6 +84,7 @@ type audioPoolProvider interface {
 
 // WorkerServer serves the stateless worker HTTP API using stdlib net/http.
 type WorkerServer struct {
+	windows  [4]windowBucket
 	cfg      Config
 	auth     *workerwire.Authenticator
 	hw       ffmpeg.HardwareMatrix
@@ -515,10 +516,51 @@ func (s *WorkerServer) handleTranscodeWindow(w http.ResponseWriter, r *http.Requ
 		headersWritten = true
 	}
 
-	mfw := mediaframe.NewWriter(w)
-
+	var output io.Writer = w
+	var capture *windowBucket
+	if key, eligible := windowIdentity(job); eligible {
+		bucket := &s.windows[int(key[0])%len(s.windows)]
+		hit, filling, unlock := bucket.begin(key, s.nowFunc())
+		if unlock != nil {
+			defer unlock()
+		}
+		if hit != nil {
+			writeStreamHeaders()
+			_, _ = w.Write(hit)
+			return
+		}
+		if filling {
+			capture = bucket
+			output = io.MultiWriter(w, capture)
+		}
+	}
+	mfw := mediaframe.NewWriter(output)
+	completed := 0
+	var sawInit, sawPart bool
 	jobStart := time.Now()
 	emitMF := func(hdr mediaframe.Header, payload []byte) error {
+		if capture != nil {
+			switch hdr.Type {
+			case mediaframe.TypeInit:
+				sawInit = len(payload) > 0
+			case mediaframe.TypePart, mediaframe.TypeSegDone:
+				if !sawInit || int(hdr.SegIndex) != job.StartSegment+completed {
+					capture.overflow = true
+				}
+				if hdr.Type == mediaframe.TypePart && len(payload) > 0 {
+					sawPart = true
+				}
+				if hdr.Type == mediaframe.TypeSegDone || hdr.IsFinalPart() {
+					if !sawPart {
+						capture.overflow = true
+					}
+					completed++
+					sawPart = false
+				}
+			default:
+				capture.overflow = true
+			}
+		}
 		writeStreamHeaders()
 		if err := mfw.WriteFrame(hdr, payload); err != nil {
 			return err
@@ -573,7 +615,7 @@ func (s *WorkerServer) handleTranscodeWindow(w http.ResponseWriter, r *http.Requ
 	}
 
 	writeStreamHeaders()
-	_ = mfw.WriteFrame(mediaframe.Header{
+	eosErr := mfw.WriteFrame(mediaframe.Header{
 		Type:      mediaframe.TypeEOS,
 		Flags:     mediaframe.FlagFinalPart,
 		SegIndex:  mediaframe.NoSegment,
@@ -581,6 +623,9 @@ func (s *WorkerServer) handleTranscodeWindow(w http.ResponseWriter, r *http.Requ
 	}, nil)
 	if flusher != nil {
 		flusher.Flush()
+	}
+	if capture != nil && !capture.overflow && eosErr == nil && jobCtx.Err() == nil && !sawPart && completed == job.WindowSegments {
+		capture.expires = s.nowFunc().Add(30 * time.Second)
 	}
 	s.logger.Info("transcode window job completed",
 		"request_id", reqID,

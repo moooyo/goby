@@ -3,6 +3,7 @@ package ingest
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -430,12 +431,16 @@ func TestPG17Wave1AScopedPrefixETagDurableJobsAndCuration(t *testing.T) {
 	}
 
 	// 2. Prefix query boundary accuracy (Dune vs Dune Extended / Dune0 / Dune_2) + DB ETag persistence.
-	scoped, err := repo.LoadExistingAssetsByPrefix(ctx, libID, "Dune")
+	page, err := repo.LoadExistingAssetsPage(ctx, libID, "Dune", "", 3)
+	scoped := make(map[string]ExistingAsset)
+	for _, row := range page.Assets {
+		scoped[row.RelPath] = row
+	}
 	if err != nil {
-		t.Fatalf("LoadExistingAssetsByPrefix(Dune): %v", err)
+		t.Fatalf("LoadExistingAssetsPage(Dune): %v", err)
 	}
 	if len(scoped) != 2 {
-		t.Fatalf("LoadExistingAssetsByPrefix(Dune) returned %d rows (%+v), want exactly 2", len(scoped), scoped)
+		t.Fatalf("LoadExistingAssetsPage(Dune) returned %d rows (%+v), want exactly 2", len(scoped), scoped)
 	}
 	if scoped["Dune/Dune (2021) - 4K.mkv"].ETag != `"etag-4k-v1"` {
 		t.Fatalf("loaded ETag = %q, want %q", scoped["Dune/Dune (2021) - 4K.mkv"].ETag, `"etag-4k-v1"`)
@@ -447,8 +452,8 @@ func TestPG17Wave1AScopedPrefixETagDurableJobsAndCuration(t *testing.T) {
 	if err != nil || stETag.Upserted != 1 || stETag.UnchangedSkipped != 1 {
 		t.Fatalf("ETag-only change prefix scan: stats=%+v err=%v", stETag, err)
 	}
-	scopedAfter, err := repo.LoadExistingAssetsByPrefix(ctx, libID, "Dune/Dune (2021) - 4K.mkv")
-	if err != nil || len(scopedAfter) != 1 || scopedAfter["Dune/Dune (2021) - 4K.mkv"].ETag != `"etag-4k-v2"` {
+	scopedAfter, err := repo.LoadExistingAssetsPage(ctx, libID, "Dune/Dune (2021) - 4K.mkv", "", 2)
+	if err != nil || len(scopedAfter.Assets) != 1 || scopedAfter.Assets[0].ETag != `"etag-4k-v2"` {
 		t.Fatalf("single-file prefix reload after ETag change = (%+v, %v)", scopedAfter, err)
 	}
 
@@ -595,5 +600,219 @@ func TestPG17Wave1AScopedPrefixETagDurableJobsAndCuration(t *testing.T) {
 	_ = direct.QueryRow(ctx, `SELECT count(*) FROM catalog_items WHERE library_id = $1 AND canonical_key = 'movie:zero:2021' AND deleted_at IS NULL`, libID).Scan(&zombieCount)
 	if zombieCount != 0 {
 		t.Fatalf("deleted merged source item was recreated as zombie: count=%d", zombieCount)
+	}
+}
+
+func TestPG17PartitionedIncrementalScanResumeAndDelta(t *testing.T) {
+	dbURL := strings.TrimSpace(os.Getenv("GOBY_PG17_TEST_URL"))
+	if dbURL == "" {
+		t.Skip("set GOBY_PG17_TEST_URL to run real PG17 partitioned incremental ingest tests")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	pools, err := pg.Open(ctx, pg.DefaultConfig(dbURL))
+	if err != nil {
+		t.Fatalf("pg.Open: %v", err)
+	}
+	defer pools.Close()
+
+	direct := pools.DirectPool()
+	if err := pg.Migrate(ctx, direct); err != nil {
+		t.Fatalf("pg.Migrate: %v", err)
+	}
+
+	if _, err := direct.Exec(ctx, `
+		TRUNCATE TABLE
+			jobs,
+			search_outbox,
+			library_item_counts,
+			container_item_counts,
+			media_markers,
+			media_streams,
+			playable_segments,
+			media_assets,
+			media_versions,
+			catalog_orderings,
+			catalog_item_external_ids,
+			catalog_metadata,
+			catalog_items,
+			libraries
+		RESTART IDENTITY CASCADE`); err != nil {
+		t.Fatalf("truncate tables: %v", err)
+	}
+
+	var libID int64
+	if err := direct.QueryRow(ctx, `INSERT INTO libraries (name, kind, storage_uri) VALUES ('PagedMixed', 'mixed', '/media/paged') RETURNING id`).Scan(&libID); err != nil {
+		t.Fatalf("insert lib: %v", err)
+	}
+
+	repo := NewPGRepository(direct)
+	pgQueue := jobs.NewPGQueue(direct)
+	scanner := NewScanner(repo, pgQueue, nil, nil, ScannerConfig{
+		Workers:       4,
+		BatchSize:     2,
+		PartitionSize: 3,
+		DBPageSize:    3,
+	})
+
+	t0 := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC).UnixNano()
+	mem := storage.NewMemoryBackend()
+	for i := 1; i <= 6; i++ {
+		dir := fmt.Sprintf("Movies/Film %02d (2022)", i)
+		_ = mem.Put(fmt.Sprintf("%s/Film %02d (2022).mkv", dir, i), []byte(fmt.Sprintf("pg-film-%02d-unique", i)), t0, fmt.Sprintf(`"f-%02d"`, i))
+		_ = mem.Put(dir+"/movie.nfo", []byte("<movie><title>Film</title></movie>"), t0, "")
+	}
+	_ = mem.Put("Movies/MultiPart (2021)/MultiPart (2021) - CD1.mkv", []byte("pg-mp-cd1"), t0, `"mp1"`)
+	_ = mem.Put("Movies/MultiPart (2021)/MultiPart (2021) - CD2.mkv", []byte("pg-mp-cd2"), t0, `"mp2"`)
+	_ = mem.Put("TV/Andor (2022)/Season 01/Andor - S01E01.mkv", []byte("pg-andor-e1"), t0, `"tv1"`)
+	_ = mem.Put("TV/Andor (2022)/Season 01/Andor - S01E02-E03.mkv", []byte("pg-andor-e23-unique"), t0, `"tv2"`)
+	_ = mem.Put("TV/Andor (2022)/tvshow.nfo", []byte("<tvshow><title>Andor</title></tvshow>"), t0, "")
+	_ = mem.Put("Z_Archive/Late (2020)/Late (2020).mkv", []byte("pg-late-unique"), t0, `"z1"`)
+
+	const totalFiles = 11
+
+	// 1. Interrupt cold scan mid-way -> Partition 1 commits & persists libraries.scan_cursor; 0 false missing.
+	intBackend := &interruptingBackend{Backend: mem, failAfter: 8, failErr: context.Canceled}
+	stInt, err := scanner.ScanLibrary(ctx, LibraryTarget{LibraryID: libID, Kind: LibraryKindMixed, Backend: intBackend})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled on interrupted PG17 scan, got %v", err)
+	}
+	if stInt.Upserted < 3 || stInt.MarkedMissing != 0 || stInt.CompleteEnumeration {
+		t.Fatalf("unexpected interrupted PG17 stats: %+v", stInt)
+	}
+	savedCursor, err := repo.LoadScanCursor(ctx, libID)
+	if err != nil || savedCursor == "" {
+		t.Fatalf("expected persisted libraries.scan_cursor after interruption, got %q err=%v", savedCursor, err)
+	}
+
+	// Move Film 01 (before cursor) to Z_Moved/ across the interruption crash.
+	var film01AssetID int64
+	if err := direct.QueryRow(ctx, `SELECT id FROM media_assets WHERE library_id = $1 AND rel_path = 'Movies/Film 01 (2022)/Film 01 (2022).mkv'`, libID).Scan(&film01AssetID); err != nil {
+		t.Fatalf("query Film 01 asset id: %v", err)
+	}
+	_ = mem.Delete("Movies/Film 01 (2022)/Film 01 (2022).mkv")
+	_ = mem.Put("Z_Moved/Film 01 (2022)/Film 01 (2022).mkv", []byte("pg-film-01-unique"), t0+1000, `"f-01-moved"`)
+
+	// 2. Resume scan -> skips committed prefix, relocates Film 01 preserving id, clears scan_cursor, marks 0 missing.
+	stResume, err := scanner.ScanLibrary(ctx, LibraryTarget{LibraryID: libID, Kind: LibraryKindMixed, Backend: mem})
+	if err != nil {
+		t.Fatalf("resume PG17 scan: %v", err)
+	}
+	if !stResume.Resumed || stResume.CompleteEnumeration || stResume.MarkedMissing != 0 || stResume.Relocated != 1 {
+		t.Fatalf("unexpected PG17 resume stats: %+v", stResume)
+	}
+	if cur, err := repo.LoadScanCursor(ctx, libID); err != nil || cur != "" {
+		t.Fatalf("expected cleared libraries.scan_cursor after resume, got %q err=%v", cur, err)
+	}
+	var movedFilm01ID int64
+	if err := direct.QueryRow(ctx, `SELECT id FROM media_assets WHERE library_id = $1 AND rel_path = 'Z_Moved/Film 01 (2022)/Film 01 (2022).mkv'`, libID).Scan(&movedFilm01ID); err != nil || movedFilm01ID != film01AssetID {
+		t.Fatalf("Film 01 asset_id not preserved across PG17 resume: got %d want %d err=%v", movedFilm01ID, film01AssetID, err)
+	}
+
+	// 3. Verify keyset pagination directly against PostgreSQL 17 COLLATE "C" index.
+	var pagedPaths []string
+	after := ""
+	pageCount := 0
+	for {
+		p, err := repo.LoadExistingAssetsPage(ctx, libID, "", after, 3)
+		if err != nil {
+			t.Fatalf("LoadExistingAssetsPage(after=%q): %v", after, err)
+		}
+		pageCount++
+		if len(p.Assets) > 3 {
+			t.Fatalf("page exceeded limit 3: got %d", len(p.Assets))
+		}
+		for _, a := range p.Assets {
+			if len(pagedPaths) > 0 && a.RelPath <= pagedPaths[len(pagedPaths)-1] {
+				t.Fatalf("out-of-order keyset page row %q after %q", a.RelPath, pagedPaths[len(pagedPaths)-1])
+			}
+			pagedPaths = append(pagedPaths, a.RelPath)
+		}
+		if p.Done {
+			break
+		}
+		after = p.NextCursor
+	}
+	if len(pagedPaths) != totalFiles || pageCount < 4 {
+		t.Fatalf("keyset pagination returned %d rows across %d pages, want %d rows >=4 pages", len(pagedPaths), pageCount, totalFiles)
+	}
+
+	// 4. Complete warm scan -> 0 upserted, 0 jobs, CompleteEnumeration=true.
+	stWarm, err := scanner.ScanLibrary(ctx, LibraryTarget{LibraryID: libID, Kind: LibraryKindMixed, Backend: mem})
+	if err != nil {
+		t.Fatalf("warm PG17 scan: %v", err)
+	}
+	if !stWarm.CompleteEnumeration || stWarm.UnchangedSkipped != totalFiles || stWarm.JobsEnqueued != 0 || stWarm.MarkedMissing != 0 {
+		t.Fatalf("unexpected warm PG17 stats: %+v", stWarm)
+	}
+
+	// 5. Backward cross-partition move (Z_Archive/Late -> A_Early/Late) + genuine deletion of Film 02.
+	var lateID int64
+	_ = direct.QueryRow(ctx, `SELECT id FROM media_assets WHERE library_id = $1 AND rel_path = 'Z_Archive/Late (2020)/Late (2020).mkv'`, libID).Scan(&lateID)
+	_ = mem.Delete("Z_Archive/Late (2020)/Late (2020).mkv")
+	_ = mem.Put("A_Early/Late (2020)/Late (2020).mkv", []byte("pg-late-unique"), t0+2000, `"z2"`)
+	_ = mem.Delete("Movies/Film 02 (2022)/Film 02 (2022).mkv")
+
+	stFullDelta, err := scanner.ScanLibrary(ctx, LibraryTarget{LibraryID: libID, Kind: LibraryKindMixed, Backend: mem})
+	if err != nil {
+		t.Fatalf("cross-partition move + delete PG17 scan: %v", err)
+	}
+	if !stFullDelta.CompleteEnumeration || stFullDelta.Relocated != 1 || stFullDelta.MarkedMissing != 1 {
+		t.Fatalf("unexpected cross-partition PG17 stats: %+v", stFullDelta)
+	}
+	var relocatedLateID int64
+	if err := direct.QueryRow(ctx, `SELECT id FROM media_assets WHERE library_id = $1 AND rel_path = 'A_Early/Late (2020)/Late (2020).mkv'`, libID).Scan(&relocatedLateID); err != nil || relocatedLateID != lateID {
+		t.Fatalf("backward move lost asset_id in PG17: got %d want %d err=%v", relocatedLateID, lateID, err)
+	}
+
+	// 6. ScanDelta trusted incremental input against real PG17:
+	//    - cross-dir move of multi-episode Andor S01E02-E03
+	//    - sidecar edit on TV/Andor/tvshow.nfo
+	//    - stale delete of existing Film 03 ignored
+	//    - deleted directory Movies/MultiPart (2021) marks both CD1 + CD2 missing
+	var andor23ID int64
+	_ = direct.QueryRow(ctx, `SELECT id FROM media_assets WHERE library_id = $1 AND rel_path = 'TV/Andor (2022)/Season 01/Andor - S01E02-E03.mkv'`, libID).Scan(&andor23ID)
+	_ = mem.Delete("TV/Andor (2022)/Season 01/Andor - S01E02-E03.mkv")
+	_ = mem.Put("TV/Andor (2022)/Season 02/Andor - S01E02-E03.mkv", []byte("pg-andor-e23-unique"), t0+3000, `"tv2-moved"`)
+	_ = mem.Put("TV/Andor (2022)/tvshow.nfo", []byte("<tvshow><title>Andor Updated</title></tvshow>"), t0+3000, "")
+	_ = mem.Delete("Movies/MultiPart (2021)/MultiPart (2021) - CD1.mkv")
+	_ = mem.Delete("Movies/MultiPart (2021)/MultiPart (2021) - CD2.mkv")
+
+	stDelta, err := scanner.ScanDelta(ctx, DeltaTarget{
+		LibraryID: libID,
+		Kind:      LibraryKindMixed,
+		Backend:   mem,
+		ChangedPaths: []string{
+			"TV/Andor (2022)/Season 02/Andor - S01E02-E03.mkv",
+			"TV/Andor (2022)/tvshow.nfo",
+		},
+		DeletedPaths: []string{
+			"TV/Andor (2022)/Season 01/Andor - S01E02-E03.mkv",
+			"Movies/Film 03 (2022)/Film 03 (2022).mkv", // still exists -> must NOT be marked missing
+			"Movies/MultiPart (2021)",                  // deleted dir -> 2 parts marked missing
+		},
+	})
+	if err != nil {
+		t.Fatalf("ScanDelta PG17: %v", err)
+	}
+	if stDelta.Relocated != 2 || stDelta.MarkedMissing != 2 || stDelta.JobsEnqueued < 1 {
+		// Note: multi-episode RelocateAssets returns 2 UpsertedRecord rows (one per covered episode).
+		t.Fatalf("unexpected ScanDelta PG17 stats (want Relocated=2 MarkedMissing=2 Jobs>=1): %+v", stDelta)
+	}
+	var movedAndorID int64
+	if err := direct.QueryRow(ctx, `SELECT id FROM media_assets WHERE library_id = $1 AND rel_path = 'TV/Andor (2022)/Season 02/Andor - S01E02-E03.mkv'`, libID).Scan(&movedAndorID); err != nil || movedAndorID != andor23ID {
+		t.Fatalf("ScanDelta multi-ep move lost asset_id in PG17: got %d want %d err=%v", movedAndorID, andor23ID, err)
+	}
+	var film03Status string
+	_ = direct.QueryRow(ctx, `SELECT status FROM media_assets WHERE library_id = $1 AND rel_path = 'Movies/Film 03 (2022)/Film 03 (2022).mkv'`, libID).Scan(&film03Status)
+	if film03Status != "active" {
+		t.Fatalf("stale delete marked existing Film 03 as %q", film03Status)
+	}
+	var mpMissing int
+	_ = direct.QueryRow(ctx, `SELECT count(*) FROM media_assets WHERE library_id = $1 AND rel_path LIKE 'Movies/MultiPart (2021)/%' AND status = 'missing'`, libID).Scan(&mpMissing)
+	if mpMissing != 2 {
+		t.Fatalf("deleted multi-part directory missing count = %d, want 2", mpMissing)
 	}
 }

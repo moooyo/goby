@@ -78,6 +78,7 @@ type Dependencies struct {
 	Prober                ingest.Prober
 	LibraryTargetResolver media.LibraryTargetResolver
 	LiveBlobKeyLister     media.LiveBlobKeyLister
+	RunBlobGC             func(context.Context, time.Time, time.Duration) error
 	ExternalSubtitleStore media.ExternalSubtitleStore
 	MediaIndexStore       media.MediaIndexStore
 	MediaIndexBuilder     media.MediaIndexBuilder
@@ -135,7 +136,7 @@ type Node struct {
 	primaryHandler http.Handler
 
 	unsubCatalog   func()
-	liveBlobLister media.LiveBlobKeyLister
+	hasBlobGC      bool
 	blobGCInterval time.Duration
 
 	mu         sync.Mutex
@@ -233,15 +234,16 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	catalogSvc.SetEventBus(eventBus)
 
 	searchRuntime := catalog.NewSearchRuntime(catalog.SearchRuntimeConfig{
-		NodeID:      cfg.NodeID,
-		BinPath:     cfg.SearchBin,
-		IndexDir:    cfg.SearchIndexDir,
-		BlobDir:     cfg.BlobDir,
-		SearchStore: deps.SearchCatalogRepo,
-		CatalogRepo: deps.CatalogRepo,
-		EventBus:    eventBus,
-		Catalog:     catalogSvc,
-		Logger:      logger,
+		DisableSearchClient: !cfg.Role.projectsSearch(),
+		NodeID:              cfg.NodeID,
+		BinPath:             cfg.SearchBin,
+		IndexDir:            cfg.SearchIndexDir,
+		BlobDir:             cfg.BlobDir,
+		SearchStore:         deps.SearchCatalogRepo,
+		CatalogRepo:         deps.CatalogRepo,
+		EventBus:            eventBus,
+		Catalog:             catalogSvc,
+		Logger:              logger,
 	})
 
 	collectionsRepo := deps.CollectionsRepo
@@ -309,22 +311,25 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	addCleanup(func() { _ = workers.Close() })
 
 	helperRT := compute.BuildHelperPoolsAndRunner(compute.HelperRuntimeConfig{
-		NodeID:           cfg.NodeID,
-		HelperBin:        cfg.HelperBin,
-		CPUHelperBin:     cfg.CPUHelperBin,
-		FontHelperBin:    cfg.FontHelperBin,
-		HelperArgs:       cfg.HelperArgs,
-		HWBackend:        cfg.HWBackend,
-		HWDevice:         cfg.HWDevice,
-		LocalHardware:    deps.LocalHardware,
-		GPUCacheDir:      cfg.GPUCacheDir,
-		WarmPoolSize:     cfg.WarmPoolSize,
-		MaxJobsPerHelper: cfg.MaxJobsPerHelper,
-		TranscodeRunner:  deps.TranscodeRunner,
-		Workers:          workers,
-		WorkerAuth:       workerAuth,
-		Now:              nowFn,
-		Logger:           logger,
+		DatasetGeneration: deps.DatasetGeneration,
+		BackgroundOnly:    cfg.Role == roleIngest,
+		DisableHelpers:    cfg.Role == roleIndex || cfg.Role == roleMaintenance,
+		NodeID:            cfg.NodeID,
+		HelperBin:         cfg.HelperBin,
+		CPUHelperBin:      cfg.CPUHelperBin,
+		FontHelperBin:     cfg.FontHelperBin,
+		HelperArgs:        cfg.HelperArgs,
+		HWBackend:         cfg.HWBackend,
+		HWDevice:          cfg.HWDevice,
+		LocalHardware:     deps.LocalHardware,
+		GPUCacheDir:       cfg.GPUCacheDir,
+		WarmPoolSize:      cfg.WarmPoolSize,
+		MaxJobsPerHelper:  cfg.MaxJobsPerHelper,
+		TranscodeRunner:   deps.TranscodeRunner,
+		Workers:           workers,
+		WorkerAuth:        workerAuth,
+		Now:               nowFn,
+		Logger:            logger,
 	})
 	schedCfg := deps.SchedulerConfig
 	if schedCfg.MaxPoolSlots <= 0 && cfg.MaxPoolSlots > 0 {
@@ -376,11 +381,19 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	scanner := ingest.NewScanner(deps.IngestRepo, jobQueue, eventBus, mediaProber, ingest.ScannerConfig{})
 
 	jobsCfg := deps.JobsConfig
+	governor := obs.NewGovernor(deps.Pools, jobsCfg.ClaimLimit)
+	jobsCfg.ClaimLimit = governor.Limit
+	if cfg.Role != roleAll {
+		filter := jobsCfg.AcceptKind
+		jobsCfg.AcceptKind = func(kind string) bool { return cfg.Role.acceptsJob(kind) && (filter == nil || filter(kind)) }
+	}
 	if jobsCfg.NodeID == "" {
 		jobsCfg.NodeID = cfg.NodeID
 	}
-	if jobsCfg.PlaybackPressure == nil {
-		jobsCfg.PlaybackPressure = scheduler.PlaybackPressure
+	var mediaPlaneSvc *mediaplane.Service
+	priorPressure := jobsCfg.PlaybackPressure
+	jobsCfg.PlaybackPressure = func() bool {
+		return scheduler.PlaybackPressure() || mediaPlaneSvc.IOPressure() || (priorPressure != nil && priorPressure())
 	}
 	jobsRunner := jobs.NewRunner(jobQueue, eventBus, jobsCfg)
 
@@ -392,17 +405,20 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	}
 	addCleanup(buffering.Close)
 	diagnostics := playback.NewDecisionLog(256)
-	mediaPlaneSvc, err := mediaplane.NewService(mediaplane.Config{
-		Diagnostics:     diagnostics,
-		BufferingPolicy: buffering,
-		Signer:          signer,
-		Revocations:     identitySvc.RevocationCache(),
-		Assets:          deps.AssetResolver,
-		Segments:        segments,
-		Blobs:           blobs,
-		SharedFonts:     sharedFonts,
-		Transcoder:      transcodeAdapter,
-		GridDurationMS:  cfg.TranscodeGridMS,
+	mediaPlaneSvc, err = mediaplane.NewService(mediaplane.Config{
+		BlockCacheMaxInFlightBytes:      int64(cfg.OriginInFlightMB) << 20,
+		BlockCacheMaxForegroundRequests: cfg.OriginRequests,
+		MediaInFlightMaxBytes:           int64(cfg.RemuxInFlightMB) << 20,
+		Diagnostics:                     diagnostics,
+		BufferingPolicy:                 buffering,
+		Signer:                          signer,
+		Revocations:                     identitySvc.RevocationCache(),
+		Assets:                          deps.AssetResolver,
+		Segments:                        segments,
+		Blobs:                           blobs,
+		SharedFonts:                     sharedFonts,
+		Transcoder:                      transcodeAdapter,
+		GridDurationMS:                  cfg.TranscodeGridMS,
 		OnIndexMiss: handlers.OnIndexMiss(handlers.Deps{
 			Runner: jobsRunner, Logger: logger, NodeID: cfg.NodeID, Blobs: blobs, MediaIndexStore: deps.MediaIndexStore,
 			AssetResolver: deps.AssetResolver, Catalog: catalogSvc, EventBus: eventBus,
@@ -412,6 +428,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	if err != nil {
 		return nil, fmt.Errorf("goby-next: init mediaplane: %w", err)
 	}
+	addCleanup(func() { _ = mediaPlaneSvc.Close() })
 	if helperRT.FastCPUPool != nil {
 		fastPool := helperRT.FastCPUPool
 		mediaPlaneSvc.SetExternalResizer(func(rctx context.Context, src []byte, width, height, quality int, format string) ([]byte, string, error) {
@@ -471,6 +488,20 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 
 	httpStats := obs.NewHTTPMetrics()
 	pgPoolStats, healthChecker, mediaDiag := buildPGAdminProviders(deps, jobsRunner, eventBus)
+	if cfg.Role == roleIndex {
+		check := healthChecker
+		healthChecker = func(ctx context.Context) error {
+			if check != nil {
+				if err := check(ctx); err != nil {
+					return err
+				}
+			}
+			if searchRuntime.Client == nil || !searchRuntime.Status().SearchReady {
+				return fmt.Errorf("search index not ready")
+			}
+			return nil
+		}
+	}
 
 	keyStore := deps.KeyRingStore
 	if keyStore == nil && deps.Pools != nil && deps.Pools.Foreground != nil {
@@ -557,7 +588,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		Identity:       identitySvc,
 		Admin:          adminAPIHandler.Routes(),
 		APIV1:          apiV1Handler.Routes(),
-		Media:          mediaPlaneSvc.Handler(),
+		Media:          governor.Media(mediaPlaneSvc.Handler()),
 		Emby:           embyHandler,
 		HTTPStats:      httpStats,
 		Logger:         logger,
@@ -612,8 +643,8 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		buffering:      buffering,
 		apiV1:          apiV1Handler,
 		embyAdapter:    embyAdapter,
-		primaryHandler: primaryHandler,
-		liveBlobLister: deps.LiveBlobKeyLister,
+		primaryHandler: cfg.Role.routes(primaryHandler),
+		hasBlobGC:      deps.RunBlobGC != nil || deps.LiveBlobKeyLister != nil,
 		blobGCInterval: deps.BlobGCInterval,
 	}
 
@@ -678,6 +709,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		IndexBuilder:          bgIndexBuilder,
 		TargetResolver:        deps.LibraryTargetResolver,
 		LiveBlobLister:        deps.LiveBlobKeyLister,
+		RunBlobGC:             deps.RunBlobGC,
 		ExternalSubtitleStore: deps.ExternalSubtitleStore,
 		MediaIndexStore:       deps.MediaIndexStore,
 		AssetItemIDResolver:   pipelines.AssetItemIDResolver,

@@ -156,7 +156,7 @@ func (s *S3Store) PinKeys(ctx context.Context, keys []string, ttl time.Duration)
 }
 
 // PinnedKeys reads active pin manifests under <prefix>/pins/ and deletes
-// expired or malformed pin objects for crash-safe cleanup.
+// expired pin objects for crash-safe cleanup.
 func (s *S3Store) PinnedKeys(ctx context.Context, now time.Time) (map[string]struct{}, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -166,10 +166,8 @@ func (s *S3Store) PinnedKeys(ctx context.Context, now time.Time) (map[string]str
 	} else {
 		now = now.UTC()
 	}
-	var (
-		pinned      map[string]struct{}
-		expiredKeys []string
-	)
+	pinned := make(map[string]struct{})
+	var expiredKeys []string
 	err := s.client.ListObjectsV2(ctx, s.pinsPrefix(), func(obj s3client.ObjectInfo) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -186,23 +184,13 @@ func (s *S3Store) PinnedKeys(ctx context.Context, now time.Time) (map[string]str
 			}
 			return gerr
 		}
-		raw, rerr := io.ReadAll(io.LimitReader(rc, 64<<20))
+		expired, err := readSweepPin(rc, now, pinned)
 		_ = rc.Close()
-		if rerr != nil {
-			return rerr
+		if err != nil {
+			return err
 		}
-		var payload gcPinPayload
-		if jerr := json.Unmarshal(raw, &payload); jerr != nil || !payload.ExpiresAt.After(now) {
+		if expired && len(expiredKeys) < 1024 {
 			expiredKeys = append(expiredKeys, relKey)
-			return nil
-		}
-		if pinned == nil {
-			pinned = make(map[string]struct{}, len(payload.Keys))
-		}
-		for _, k := range payload.Keys {
-			if IsValidKey(k) {
-				pinned[k] = struct{}{}
-			}
 		}
 		return nil
 	})

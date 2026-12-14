@@ -47,11 +47,13 @@ type RevocationCache struct {
 	// requireAuthGen enforces non-zero Claims.AuthGen on user-scoped tickets.
 	requireAuthGen atomic.Bool
 
-	mu         sync.RWMutex
-	userStates map[int64]UserAuthState
-	users      map[int64]int64
-	sessions   map[int64]int64
-	policies   map[int64]policyRevocation
+	mu                   sync.RWMutex
+	userStates           map[int64]UserAuthState
+	users                map[int64]int64
+	sessions             map[int64]int64
+	policies             map[int64]policyRevocation
+	reconcileWatermark   uint64
+	reconcileWatermarkOK bool
 }
 
 // NewRevocationCache allocates an empty RevocationCache.
@@ -194,6 +196,36 @@ func (c *RevocationCache) explicitUserIDs() []int64 {
 		ids = append(ids, id)
 	}
 	return ids
+}
+
+func (c *RevocationCache) reconcileCursor() (uint64, bool) {
+	if c == nil {
+		return 0, false
+	}
+	c.mu.RLock()
+	wm, ok := c.reconcileWatermark, c.reconcileWatermarkOK
+	c.mu.RUnlock()
+	return wm, ok
+}
+
+func (c *RevocationCache) setReconcileCursor(xid uint64) {
+	if c == nil || xid == 0 {
+		return
+	}
+	c.mu.Lock()
+	c.reconcileWatermark = xid
+	c.reconcileWatermarkOK = true
+	c.mu.Unlock()
+}
+
+func (c *RevocationCache) resetReconcileCursor() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.reconcileWatermark = 0
+	c.reconcileWatermarkOK = false
+	c.mu.Unlock()
 }
 
 // LoadUserAuthStates merges a batch of authoritative UserAuthState snapshots

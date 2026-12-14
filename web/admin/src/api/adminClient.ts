@@ -156,6 +156,10 @@ export type {
 
 export type AdminUser = User;
 export type UserRole = AdminUser['role'];
+export type UserStatusFilter = NonNullable<
+  AdminV1Operations['listUsers']['queryParams']['status']
+>;
+export type ListUsersOptions = AdminV1Operations['listUsers']['queryParams'];
 export type UpdateUserPolicyRequest = UpdatePolicyRequest;
 export type UserSession = UserSessionSummary;
 export type LibraryKind = LibrarySummary['kind'];
@@ -424,8 +428,30 @@ export class AdminClient {
     return this.requestJson<HealthResponse>('GET', '/healthz', undefined, false);
   }
 
-  async listUsers(): Promise<UsersResponse> {
-    return this.requestJson<UsersResponse>('GET', '/admin/v1/users');
+  async listUsers(options?: ListUsersOptions): Promise<UsersResponse> {
+    const params = new URLSearchParams();
+    const q = options?.q?.trim();
+    if (q) {
+      params.set('q', q);
+    }
+    if (options?.role) {
+      params.set('role', options.role);
+    }
+    if (options?.status) {
+      params.set('status', options.status);
+    }
+    if (options?.limit !== undefined && Number.isFinite(options.limit) && options.limit > 0) {
+      params.set('limit', String(Math.floor(options.limit)));
+    }
+    const cursor = options?.cursor?.trim();
+    if (cursor) {
+      params.set('cursor', cursor);
+    }
+    const qs = params.toString();
+    return this.requestJson<UsersResponse>(
+      'GET',
+      qs ? `/admin/v1/users?${qs}` : '/admin/v1/users',
+    );
   }
 
   async createUser(req: CreateUserRequest): Promise<AdminUser> {

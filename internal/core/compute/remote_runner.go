@@ -25,18 +25,19 @@ import (
 // stateless goby-worker nodes selected from WorkerRegistry over mutual HMAC-SHA256
 // authenticated HTTP streaming with worker-owned slot admission and ranked failover.
 type RemoteWorkerRunner struct {
-	Registry         *WorkerRegistry
-	Auth             *workerwire.Authenticator
-	CallerID         string
-	Client           *http.Client
-	BatchSegments    int // short-batch size per dispatch; defaults to DefaultRemoteBatchSegments (4)
-	WindowSegments   int // optional fallback when BatchSegments == 0
-	RequireHardware  bool
-	MaxAttempts      int           // max candidate HTTP dispatch attempts; defaults to 3
-	UnhealthyBackoff time.Duration // local backoff duration on transport/5xx error; defaults to 15s
-	BusyBackoff      time.Duration // short local cooldown on 503 slots_busy; defaults to 500ms
-	AffinityTTL      time.Duration // session->worker pin TTL; defaults to 5m (negative disables pinning)
-	Now              func() time.Time
+	DatasetGeneration string
+	Registry          *WorkerRegistry
+	Auth              *workerwire.Authenticator
+	CallerID          string
+	Client            *http.Client
+	BatchSegments     int // short-batch size per dispatch; defaults to DefaultRemoteBatchSegments (4)
+	WindowSegments    int // optional fallback when BatchSegments == 0
+	RequireHardware   bool
+	MaxAttempts       int           // max candidate HTTP dispatch attempts; defaults to 3
+	UnhealthyBackoff  time.Duration // local backoff duration on transport/5xx error; defaults to 15s
+	BusyBackoff       time.Duration // short local cooldown on 503 slots_busy; defaults to 500ms
+	AffinityTTL       time.Duration // session->worker pin TTL; defaults to 5m (negative disables pinning)
+	Now               func() time.Time
 
 	jobSeq           atomic.Uint64
 	affinityMu       sync.Mutex
@@ -253,6 +254,7 @@ func (r *RemoteWorkerRunner) RunStreamFrames(ctx context.Context, rawReq Segment
 	affinityKey := remoteAffinityKey(req)
 	preferredWorkerID := r.lookupPinnedWorker(affinityKey)
 	capReq.PreferredWorkerID = preferredWorkerID
+	capReq.ReuseKey = RemoteReuseKeyForRequest(req, r.BatchSize())
 
 	candidates, err := r.Registry.SelectCandidates(ctx, capReq)
 	if err != nil {
@@ -351,14 +353,15 @@ func (r *RemoteWorkerRunner) runCandidateStream(
 	emitPart func(segIndex int, hdr mediaframe.Header, payload []byte, isFinal bool) error,
 ) (emittedAny bool, retryable bool, err error) {
 	jobHdr := workerwire.WindowJobHeader{
-		JobID:          fmt.Sprintf("s%d-a%d-g%d-%d", req.SessionID, req.AssetID, startSeg, r.jobSeq.Add(1)),
-		SessionID:      req.SessionID,
-		AssetID:        req.AssetID,
-		MediaRevision:  req.MediaRevision,
-		StreamKey:      StreamKeyForRequest(req),
-		Mode:           req.Mode,
-		StartSegment:   startSeg,
-		WindowSegments: windowSegs,
+		DatasetGeneration: r.DatasetGeneration,
+		JobID:             fmt.Sprintf("s%d-a%d-g%d-%d", req.SessionID, req.AssetID, startSeg, r.jobSeq.Add(1)),
+		SessionID:         req.SessionID,
+		AssetID:           req.AssetID,
+		MediaRevision:     req.MediaRevision,
+		StreamKey:         StreamKeyForRequest(req),
+		Mode:              req.Mode,
+		StartSegment:      startSeg,
+		WindowSegments:    windowSegs,
 	}
 	if useAudioSchedule {
 		endIdx := min(len(req.SegmentSchedule), startSeg+windowSegs+2)
@@ -613,6 +616,114 @@ func StreamKeyForRequest(req SegmentRequest) string {
 		return ""
 	}
 	return fmt.Sprintf("a%d:r%d:%s:%s:%s", req.AssetID, req.MediaRevision, req.ProfileHash, req.Track, req.Timeline())
+}
+
+// RemoteReuseKeyForRequest computes the canonical cross-node producer routing
+// key for cold remote worker selection across independent server nodes. Requests
+// targeting the same asset, media revision, normalized transcode specification,
+// and aligned segment window hash to the same key regardless of session ID,
+// caller node ID, or per-node input transport (demux_stream vs range_url).
+// This enables best-effort cross-node producer locality without claiming
+// cross-node exactly-once execution.
+func RemoteReuseKeyForRequest(req SegmentRequest, batchSize int) string {
+	if req.AssetID <= 0 {
+		return ""
+	}
+	track := strings.TrimSpace(req.Track)
+	if track == "" {
+		track = "muxed"
+	}
+	gridMS := req.GridDurationMS
+	if gridMS <= 0 {
+		gridMS = defaultGridDurationMS
+	}
+	winSize := batchSize
+	if winSize <= 0 {
+		winSize = DefaultRemoteBatchSegments
+	}
+	startSeg := req.SegmentIndex
+	if startSeg < 0 {
+		startSeg = 0
+	}
+	windowIdx := startSeg / winSize
+
+	h := sha256.New()
+	writeField := func(v string) {
+		_, _ = h.Write([]byte(v))
+		_, _ = h.Write([]byte{0})
+	}
+	writeInt := func(v int64) {
+		var buf [24]byte
+		_, _ = h.Write(strconv.AppendInt(buf[:0], v, 10))
+		_, _ = h.Write([]byte{0})
+	}
+	writeBool := func(v bool) {
+		if v {
+			_, _ = h.Write([]byte{'1', 0})
+		} else {
+			_, _ = h.Write([]byte{'0', 0})
+		}
+	}
+
+	writeField("v1")
+	writeInt(req.AssetID)
+	writeInt(int64(req.MediaRevision))
+	writeField(req.Mode)
+	writeField(req.ProfileHash)
+	writeField(track)
+	writeField(req.Timeline().String())
+	writeInt(int64(winSize))
+	writeInt(int64(windowIdx))
+
+	switch req.Mode {
+	case ModeWindowCMAF:
+		if ws := req.WindowSpec; ws != nil {
+			specGrid := ws.GridDurationMS
+			if specGrid <= 0 {
+				specGrid = gridMS
+			}
+			writeInt(int64(ws.VideoStreamIndex))
+			writeInt(int64(ws.AudioStreamIndex))
+			writeInt(specGrid)
+			writeInt(ws.ChunkDurationMS)
+			writeField(canonicalVideoCodec(ws.VideoCodec))
+			writeInt(int64(ws.TargetWidth))
+			writeInt(int64(ws.TargetHeight))
+			writeInt(ws.VideoBitrateBPS)
+			writeInt(int64(ws.TargetBitDepth))
+			writeField(normalizeHDRLabel(ws.SourceHDR))
+			writeBool(ws.PreserveHDR)
+			writeField(strings.ToLower(strings.TrimSpace(ws.AudioCodec)))
+			writeInt(int64(ws.AudioChannels))
+			writeInt(ws.AudioBitrateBPS)
+			writeInt(int64(ws.AudioSampleRate))
+			writeInt(int64(ws.BurnSubtitleStreamIndex))
+			writeField(strings.ToLower(strings.TrimSpace(ws.BurnSubtitleCodec)))
+			writeField(strings.ToLower(strings.TrimSpace(ws.BurnSubtitleExt)))
+			if len(ws.BurnSubtitleData) > 0 {
+				subSum := sha256.Sum256(ws.BurnSubtitleData)
+				_, _ = h.Write(subSum[:])
+				_, _ = h.Write([]byte{0})
+			}
+		}
+	case ModeAudioCMAF:
+		if as := req.AudioSpec; as != nil {
+			segDur := as.SegmentDurationMS
+			if segDur <= 0 {
+				segDur = gridMS
+			}
+			writeInt(int64(as.AudioStreamIndex))
+			writeField(strings.ToLower(strings.TrimSpace(as.AudioCodec)))
+			writeInt(int64(as.Channels))
+			writeInt(as.BitrateBPS)
+			writeInt(int64(as.SampleRate))
+			writeInt(segDur)
+		}
+	}
+
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	return hex.EncodeToString(sum[:])
 }
 
 // HybridRunner dispatches transcode streams to healthy remote goby-worker nodes

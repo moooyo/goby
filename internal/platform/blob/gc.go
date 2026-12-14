@@ -37,6 +37,10 @@ type minGracePeriodProvider interface {
 // When gracePeriod <= 0, DefaultGCGracePeriod (7 days) is enforced.
 // When now is zero, time.Now().UTC() is used.
 func MarkAndSweep(ctx context.Context, store Store, liveKeys map[string]struct{}, now time.Time, gracePeriod time.Duration) (GCResult, error) {
+	return sweep(ctx, store, func(key string) (bool, error) { _, live := liveKeys[key]; return live, nil }, now, gracePeriod)
+}
+
+func sweep(ctx context.Context, store Store, contains func(string) (bool, error), now time.Time, gracePeriod time.Duration) (GCResult, error) {
 	if store == nil {
 		return GCResult{}, errors.New("blob: nil store")
 	}
@@ -75,7 +79,11 @@ func MarkAndSweep(ctx context.Context, store Store, liveKeys map[string]struct{}
 		}
 		res.Scanned++
 
-		if _, live := liveKeys[info.Key]; live {
+		live, err := contains(info.Key)
+		if err != nil {
+			return err
+		}
+		if live {
 			res.LiveRetained++
 			return nil
 		}

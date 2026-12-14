@@ -1,9 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  advanceUsersPage,
+  currentUsersCursor,
   formatTimestamp,
+  hasActiveUserFilters,
+  initialUsersPaginationState,
   parseCsvStrings,
   ratingPresetValue,
+  retreatUsersPage,
   toggleLibraryId,
   userToPolicyDraft,
 } from './pages/users/usersHelpers.ts';
@@ -67,4 +72,38 @@ test('toggleLibraryId, parseCsvStrings, ratingPresetValue, and formatTimestamp h
   assert.equal(ratingPresetValue('16'), '__custom__');
   assert.equal(formatTimestamp(''), '—');
   assert.equal(formatTimestamp('not-a-date'), 'not-a-date');
+});
+
+test('Users cursor pagination helpers track forward/backward navigation and filters cleanly', () => {
+  const p0 = initialUsersPaginationState();
+  assert.equal(p0.pageIndex, 0);
+  assert.equal(currentUsersCursor(p0), '');
+  assert.deepEqual(retreatUsersPage(p0), p0);
+
+  // Empty nextCursor does not advance.
+  assert.deepEqual(advanceUsersPage(p0, '   '), p0);
+
+  const p1 = advanceUsersPage(p0, 'cursor-1');
+  assert.equal(p1.pageIndex, 1);
+  assert.equal(currentUsersCursor(p1), 'cursor-1');
+
+  const p2 = advanceUsersPage(p1, 'cursor-2');
+  assert.equal(p2.pageIndex, 2);
+  assert.equal(currentUsersCursor(p2), 'cursor-2');
+
+  const back1 = retreatUsersPage(p2);
+  assert.equal(back1.pageIndex, 1);
+  assert.equal(currentUsersCursor(back1), 'cursor-1');
+
+  // Advancing again after retreating overwrites stale forward cursors cleanly.
+  const p2Fresh = advanceUsersPage(back1, 'cursor-2-fresh');
+  assert.equal(p2Fresh.pageIndex, 2);
+  assert.equal(currentUsersCursor(p2Fresh), 'cursor-2-fresh');
+  assert.deepEqual(p2Fresh.cursorStack, ['', 'cursor-1', 'cursor-2-fresh']);
+
+  assert.equal(hasActiveUserFilters('', '', ''), false);
+  assert.equal(hasActiveUserFilters('   ', '', ''), false);
+  assert.equal(hasActiveUserFilters('ali', '', ''), true);
+  assert.equal(hasActiveUserFilters('', 'admin', ''), true);
+  assert.equal(hasActiveUserFilters('', '', 'disabled'), true);
 });

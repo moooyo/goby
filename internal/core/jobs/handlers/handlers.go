@@ -65,6 +65,7 @@ type Deps struct {
 	IndexBuilder          media.MediaIndexBuilder
 	TargetResolver        media.LibraryTargetResolver
 	LiveBlobLister        media.LiveBlobKeyLister
+	RunBlobGC             func(context.Context, time.Time, time.Duration) error
 	ExternalSubtitleStore media.ExternalSubtitleStore
 	MediaIndexStore       media.MediaIndexStore
 	AssetItemIDResolver   media.AssetItemIDResolver
@@ -249,6 +250,7 @@ func RegisterAll(deps Deps) {
 			}
 			target.Prefix = cleanPrefix
 		}
+		target.ResetCursor = payload.Force
 		stats, err := deps.Scanner.ScanLibrary(ctx, target)
 		if err != nil {
 			return err
@@ -388,7 +390,7 @@ func RegisterAll(deps Deps) {
 	})
 
 	deps.Runner.Register(jobs.KindBlobGC, func(ctx context.Context, job jobs.Job) error {
-		if deps.Blobs == nil || deps.LiveBlobLister == nil {
+		if deps.Blobs == nil || (deps.RunBlobGC == nil && deps.LiveBlobLister == nil) {
 			return nil
 		}
 		var payload struct {
@@ -402,6 +404,9 @@ func RegisterAll(deps Deps) {
 		grace := blob.DefaultGCGracePeriod
 		if payload.GracePeriodSeconds > 0 {
 			grace = time.Duration(payload.GracePeriodSeconds) * time.Second
+		}
+		if deps.RunBlobGC != nil {
+			return deps.RunBlobGC(ctx, nowFn().UTC(), grace)
 		}
 		liveKeys, err := deps.LiveBlobLister(ctx)
 		if err != nil {

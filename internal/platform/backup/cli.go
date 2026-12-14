@@ -25,6 +25,7 @@ func RunBackupCLI(args []string) int {
 
 	fs := flag.NewFlagSet("backup", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
+	basePath := fs.String("base", "", "verified full archive for a differential backup")
 
 	var (
 		outPath      string
@@ -78,6 +79,7 @@ func RunBackupCLI(args []string) int {
 
 	res, err := Backup(sigCtx, pool, blobStore, BackupOptions{
 		OutPath:      outPath,
+		BasePath:     strings.TrimSpace(*basePath),
 		IncludeBlobs: includeBlobs,
 		Logger:       logger,
 	})
@@ -95,6 +97,7 @@ func RunBackupCLI(args []string) int {
 		"tables", len(res.Manifest.Tables),
 		"rows", res.TotalRows,
 		"blobs", len(res.Manifest.Blobs),
+		"reused_blobs", len(res.Manifest.BaseKeys),
 		"blob_bytes", res.BlobBytes,
 	)
 	return 0
@@ -106,6 +109,7 @@ func RunRestoreCLI(args []string) int {
 
 	fs := flag.NewFlagSet("restore", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
+	basePath := fs.String("base", "", "verified full archive for a differential backup")
 
 	var (
 		inPath         string
@@ -161,6 +165,7 @@ func RunRestoreCLI(args []string) int {
 
 	res, err := Restore(sigCtx, pool, blobStore, RestoreOptions{
 		InPath:         inPath,
+		BasePath:       strings.TrimSpace(*basePath),
 		Force:          force,
 		SearchIndexDir: searchIndexDir,
 		Logger:         logger,
@@ -271,12 +276,13 @@ func RunVerifyCLI(args []string) int {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	fs := flag.NewFlagSet("verify-backup", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
+	basePath := fs.String("base", "", "verified full archive for a differential backup")
 	path := fs.String("in", "", "backup archive")
 	if fs.Parse(args) != nil || fs.NArg() != 0 || strings.TrimSpace(*path) == "" {
-		logger.Error("usage: goby verify-backup --in <archive>")
+		logger.Error("usage: goby verify-backup --in <archive> [--base <full-archive>]")
 		return 1
 	}
-	result, err := VerifyArchive(*path)
+	result, err := VerifyArchiveWithBase(*path, strings.TrimSpace(*basePath))
 	if err != nil {
 		logger.Error("archive verification failed", "err", err)
 		return 1

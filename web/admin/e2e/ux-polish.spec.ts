@@ -1202,10 +1202,48 @@ async function installAdminMocks(page: Page): Promise<Harness> {
 
     // Users & Sessions
     if (method === 'GET' && pathname === '/admin/v1/users') {
+      const q = (searchParams.q ?? '').trim().toLowerCase();
+      const role = (searchParams.role ?? '').trim().toLowerCase();
+      const status = (searchParams.status ?? '').trim().toLowerCase();
+      const rawLimit = Number.parseInt(searchParams.limit ?? '50', 10);
+      const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 200) : 50;
+      const cursor = (searchParams.cursor ?? '').trim();
+
+      let filtered = [...state.users];
+      if (role === 'admin' || role === 'user') {
+        filtered = filtered.filter((u) => u.role === role);
+      }
+      if (status === 'active') {
+        filtered = filtered.filter((u) => !u.disabled);
+      } else if (status === 'disabled') {
+        filtered = filtered.filter((u) => u.disabled);
+      }
+      if (q) {
+        filtered = filtered.filter((u) => u.username.toLowerCase().startsWith(q));
+        filtered.sort((a, b) => {
+          const cmp = a.username.toLowerCase().localeCompare(b.username.toLowerCase());
+          return cmp !== 0 ? cmp : a.id - b.id;
+        });
+      } else {
+        filtered.sort((a, b) => a.id - b.id);
+      }
+      if (cursor) {
+        const startIdx = filtered.findIndex((u) => String(u.id) === cursor);
+        filtered = startIdx >= 0 ? filtered.slice(startIdx + 1) : [];
+      }
+      const hasMore = filtered.length > limit;
+      const pageUsers = hasMore ? filtered.slice(0, limit) : filtered;
+      const nextCursor = hasMore ? String(pageUsers[pageUsers.length - 1].id) : undefined;
       await route.fulfill({
         status: 200,
         contentType: 'application/json',
-        body: JSON.stringify({ users: state.users, total: state.users.length }),
+        body: JSON.stringify({
+          users: pageUsers,
+          total: pageUsers.length,
+          limit,
+          has_more: hasMore,
+          ...(nextCursor ? { next_cursor: nextCursor } : {}),
+        }),
       });
       return;
     }
@@ -1910,6 +1948,28 @@ test.describe('Goby Admin UX Polish E2E (Hermetic Chromium)', () => {
 
     expect(harness.pageErrors).toEqual([]);
     expect(harness.legacyRequests).toEqual([]);
+  });
+
+  test('directory pagination resets the cursor when the username prefix changes', async ({ page }) => {
+    const { state } = await installAdminMocks(page);
+    for (let id = 3; id <= 55; id++) {
+      state.users.push({ ...state.users[1], id, username: `viewer-${id}` });
+    }
+    await signIn(page);
+    await page.getByRole('button', { name: /Users & RBAC/i }).click();
+    const nav = page.getByRole('navigation', { name: 'Users pagination' });
+    await expect(nav).toContainText('Page 1 · Showing 50');
+    await nav.getByRole('button', { name: 'Next' }).click();
+    await expect(nav).toContainText('Page 2 · Showing 5');
+    await expect(page.getByText('viewer-55', { exact: true })).toBeVisible();
+    await nav.getByRole('button', { name: 'Previous' }).click();
+    await expect(nav).toContainText('Page 1 · Showing 50');
+    await nav.getByRole('button', { name: 'Next' }).click();
+    await expect(nav).toContainText('Page 2 · Showing 5');
+    await page.getByLabel('Search Username').fill('VIEWER-4');
+    await expect(nav).toContainText('Page 1 · Showing 11');
+    await expect(nav.getByRole('button', { name: 'Next' })).toBeDisabled();
+    await expect(page.getByText('viewer-55', { exact: true })).toHaveCount(0);
   });
 
   test('4. Users Mbps/parental presets & destructive ConfirmDialogs on Users and Workers (1440x1000)', async ({

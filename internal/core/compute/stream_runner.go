@@ -410,6 +410,7 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 	runCtx := withBatchModeRecorder(st.ctx, &st.batchSize)
 
 	recordedBatch := false
+	segStart := s.nowTime()
 	emitPart := func(segIdx int, hdr mediaframe.Header, chunk []byte, isFinal bool) error {
 		if err := st.ctx.Err(); err != nil {
 			return err
@@ -496,6 +497,11 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 		seg.mu.Unlock()
 
 		st.recordEmit(segIdx)
+		if segIdx >= 0 {
+			now := s.nowTime()
+			s.recordSegCost(req.Mode, now.Sub(segStart))
+			segStart = now
+		}
 
 		// If the initiating owner detached while other subscribers kept this
 		// producer alive, finish only demanded segments and trim unneeded lookahead.
@@ -556,6 +562,7 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 				return errBatchComplete
 			}
 			if segIdx < st.getCursor()+s.cfg.LookaheadSegments {
+				segStart = s.nowTime()
 				return nil
 			}
 			if s.cfg.IdleTimeout > 0 {
@@ -1120,21 +1127,24 @@ func cloneRequestForSegment(req SegmentRequest, targetSeg int) SegmentRequest {
 	return cp
 }
 
-// acquireSlotForSegment acquires a pool slot through the weighted fair arbiter
-// while keeping the waiter's FIFO queue position across cacheNotify wakeups so
-// peers filling segcache or starting a covering stream wake waiters immediately
-// without barging or priority inversion.
+// acquireSlotForSegment acquires a pool slot through the bounded deadline- and
+// cost-aware fair arbiter while keeping the waiter's queue entry across
+// cacheNotify wakeups so peers filling segcache or starting a covering stream
+// wake waiters immediately without barging or priority inversion.
 func (s *Scheduler) acquireSlotForSegment(
 	ctx context.Context,
 	preemptCh <-chan struct{},
+	sess *sessionState,
+	req SegmentRequest,
 	sKey streamIdentity,
 	key segcache.SegmentKey,
 	cls slotClass,
+	seqContinuation bool,
 ) (cachedData []byte, peerReady bool, acquired bool, err error) {
 	// At a cold burst the fair queues are still empty. Give already-runnable
-	// sequential requests one turn before an isolated jump can take a slot.
+	// sequential requests one turn before a jump/scrub can take a slot.
 	// Never sleep, hold a slot or disturb the order of existing waiters.
-	if cls == slotClassSeek && s.fgWaiters.Load() == 0 {
+	if (cls == slotClassSeek || cls == slotClassContinuousSeek) && s.fgWaiters.Load() == 0 {
 		runtime.Gosched()
 	}
 	s.mu.Lock()
@@ -1146,7 +1156,9 @@ func (s *Scheduler) acquireSlotForSegment(
 		s.mu.Unlock()
 		return nil, false, true, nil
 	}
-	w := s.enqueueSlotWaiterLocked(cls)
+	now := s.nowTime()
+	spec := s.buildSlotDemandSpecLocked(ctx, sess, req, cls, seqContinuation, now)
+	w := s.enqueueSlotWaiterLocked(spec, now)
 	s.mu.Unlock()
 
 	timer := time.NewTimer(s.cfg.QueueTimeout)
@@ -1220,15 +1232,22 @@ func (s *Scheduler) findCoveringPeerLocked(sKey streamIdentity, segIdx int, excl
 	return nil
 }
 
-func (s *Scheduler) findCoveringPendingStartLocked(sKey streamIdentity, segIdx int, exclude *sessionState) chan struct{} {
+func (s *Scheduler) findCoveringPendingStartSessionLocked(sKey streamIdentity, segIdx int, exclude *sessionState) *sessionState {
 	maxSkip := s.crossSessionForwardSkip()
 	for peerSess := range s.pendingByStream[sKey] {
 		if peerSess == exclude || peerSess.pendingStartCh == nil {
 			continue
 		}
 		if pendingStartCovers(peerSess.pendingStreamKey, peerSess.pendingStartSeg, sKey, segIdx, maxSkip) {
-			return peerSess.pendingStartCh
+			return peerSess
 		}
+	}
+	return nil
+}
+
+func (s *Scheduler) findCoveringPendingStartLocked(sKey streamIdentity, segIdx int, exclude *sessionState) chan struct{} {
+	if peerSess := s.findCoveringPendingStartSessionLocked(sKey, segIdx, exclude); peerSess != nil {
+		return peerSess.pendingStartCh
 	}
 	return nil
 }

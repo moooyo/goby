@@ -32,6 +32,7 @@ const (
 // All nodes in a cluster run identical binaries and configuration shapes,
 // sharing PostgreSQL 17, event bus, segment cache, blob CAS, and signing keys.
 type Config struct {
+	Role                   nodeRole
 	PlaybackRollout        playback.Rollout
 	NodeID                 string
 	ListenAddr             string
@@ -58,6 +59,9 @@ type Config struct {
 	FontDir                string
 	BlobDir                string
 	SegCacheMaxMB          int
+	OriginInFlightMB       int32
+	OriginRequests         int
+	RemuxInFlightMB        int32
 	SegCacheSpillDir       string
 	SearchBin              string
 	SearchIndexDir         string
@@ -233,6 +237,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	}
 
 	cfg := Config{
+		Role:         nodeRole(p.lower("GOBY_NODE_ROLE", string(roleAll))),
 		NodeID:       nodeID,
 		ListenAddr:   p.str("GOBY_LISTEN", defaultListenAddr),
 		LogLevel:     p.lower("GOBY_LOG_LEVEL", defaultLogLevel),
@@ -262,6 +267,9 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		MediaRoot:              p.str("GOBY_MEDIA_ROOT", ""),
 		FontDir:                p.str("GOBY_FONT_DIR", ""),
 		BlobDir:                p.str("GOBY_BLOB_DIR", ""),
+		OriginInFlightMB:       p.posInt32("GOBY_ORIGIN_INFLIGHT_MB", 0),
+		OriginRequests:         p.posInt("GOBY_ORIGIN_REQUESTS", 0),
+		RemuxInFlightMB:        p.posInt32("GOBY_REMUX_INFLIGHT_MB", 0),
 		SegCacheMaxMB:          p.posInt("GOBY_SEGCACHE_MAX_MB", defaultSegCacheMaxMB),
 		SegCacheSpillDir:       p.str("GOBY_SEGCACHE_SPILL_DIR", ""),
 		SearchBin:              p.str("GOBY_SEARCH_BIN", ""),
@@ -327,6 +335,9 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 
 // Validate checks general node configuration invariants.
 func (c Config) Validate() error {
+	if !c.Role.valid() {
+		return errors.New("config: invalid GOBY_NODE_ROLE; expected all, api, delivery, index, ingest or maintenance")
+	}
 	if strings.TrimSpace(c.NodeID) == "" {
 		return errors.New("config: GOBY_NODE_ID must not be empty")
 	}
@@ -427,6 +438,13 @@ func (c Config) ValidateForPG() error {
 }
 
 func (c Config) withDefaults() Config {
+	if c.Role == "" {
+		c.Role = roleAll
+	}
+	if !c.Role.api() {
+		c.EnableEmby = false
+		c.ServeUI = false
+	}
 	if strings.TrimSpace(c.NodeID) == "" {
 		c.NodeID = "goby-node"
 	}

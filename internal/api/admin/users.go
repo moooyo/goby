@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/moooyo/goby/internal/core/identity"
@@ -11,8 +13,11 @@ import (
 
 // UsersResponse is returned by GET /admin/v1/users.
 type UsersResponse struct {
-	Users []identity.User `json:"users"`
-	Total int             `json:"total"`
+	Users      []identity.User `json:"users"`
+	Total      int             `json:"total"`
+	Limit      int             `json:"limit"`
+	HasMore    bool            `json:"has_more"`
+	NextCursor string          `json:"next_cursor,omitempty"`
 }
 
 // CreateUserRequest is the payload for POST /admin/v1/users.
@@ -68,17 +73,67 @@ type UserSessionsResponse struct {
 }
 
 func (h *Handler) handleListUsers(w http.ResponseWriter, r *http.Request, _ identity.Principal) {
-	users, err := h.identity.ListUsers(r.Context())
+	q := r.URL.Query()
+	filter := identity.ListUsersFilter{
+		Query:  strings.TrimSpace(q.Get("q")),
+		Cursor: strings.TrimSpace(q.Get("cursor")),
+		Limit:  identity.DefaultListUsersLimit,
+	}
+
+	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
+		parsed, err := strconv.Atoi(rawLimit)
+		if err != nil || parsed <= 0 {
+			writeError(w, http.StatusBadRequest, "invalid_request", "limit must be a positive integer")
+			return
+		}
+		if parsed > identity.MaxListUsersLimit {
+			parsed = identity.MaxListUsersLimit
+		}
+		filter.Limit = parsed
+	}
+
+	if rawRole := strings.TrimSpace(q.Get("role")); rawRole != "" {
+		role := identity.Role(strings.ToLower(rawRole))
+		if !role.Valid() {
+			writeError(w, http.StatusBadRequest, "invalid_request", "role must be admin or user")
+			return
+		}
+		filter.Role = role
+	}
+
+	if rawStatus := strings.TrimSpace(q.Get("status")); rawStatus != "" {
+		switch strings.ToLower(rawStatus) {
+		case "active":
+			disabled := false
+			filter.Disabled = &disabled
+		case "disabled":
+			disabled := true
+			filter.Disabled = &disabled
+		default:
+			writeError(w, http.StatusBadRequest, "invalid_request", "status must be active or disabled")
+			return
+		}
+	}
+
+	page, err := h.identity.ListUsersPage(r.Context(), filter)
 	if err != nil {
+		if errors.Is(err, identity.ErrInvalidCursor) {
+			writeError(w, http.StatusBadRequest, "invalid_request", "invalid pagination cursor")
+			return
+		}
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to list users")
 		return
 	}
+	users := page.Users
 	if users == nil {
 		users = []identity.User{}
 	}
 	writeJSON(w, http.StatusOK, UsersResponse{
-		Users: users,
-		Total: len(users),
+		Users:      users,
+		Total:      len(users),
+		Limit:      page.Limit,
+		HasMore:    page.HasMore,
+		NextCursor: page.NextCursor,
 	})
 }
 

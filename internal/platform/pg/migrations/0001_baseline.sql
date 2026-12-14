@@ -26,14 +26,30 @@ CREATE TABLE IF NOT EXISTS users (
     ui_prefs            JSONB NOT NULL DEFAULT '{}'::jsonb,
     policy_version      INTEGER NOT NULL DEFAULT 1,
     auth_gen            BIGINT NOT NULL DEFAULT 1,
+    auth_state_txid     xid8 NOT NULL DEFAULT pg_current_xact_id(),
     created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at          TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- Only departures from the initial state can impose a newer revocation floor.
-CREATE INDEX IF NOT EXISTS users_reconcile_idx ON users (id)
+-- Covering partial index supporting both full cold/recovery scans and
+-- incremental MVCC-fenced (auth_state_txid >= prev_xmin) reconciliation.
+CREATE INDEX IF NOT EXISTS users_reconcile_txid_idx
+    ON users (auth_state_txid, id)
     INCLUDE (auth_gen, disabled, policy_version)
     WHERE disabled OR auth_gen <> 1 OR policy_version <> 1;
+
+-- Bounded keyset pagination for case-insensitive username prefix search.
+CREATE INDEX IF NOT EXISTS users_username_lower_id_idx
+    ON users (lower(username) COLLATE "C", id);
+
+-- Small partial indexes keep selective role/status cursor pages bounded on large user tables.
+CREATE INDEX IF NOT EXISTS users_admin_id_idx
+    ON users (id)
+    WHERE role = 'admin';
+
+CREATE INDEX IF NOT EXISTS users_disabled_id_idx
+    ON users (id)
+    WHERE disabled;
 
 CREATE TABLE IF NOT EXISTS user_library_grants (
     user_id     BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,

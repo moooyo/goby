@@ -187,7 +187,8 @@ func BenchmarkBlockCacheLargeOffsetContinuousSeek(b *testing.B) {
 
 		const off = int64(40<<30) + 16384
 		warmRA := cache.WrapReaderAt(context.Background(), 1, 1, fileSize, backend, "64g.mkv")
-		if _, err := warmRA.ReadSpan(off, 4096); err != nil {
+		// Warm the entire measured span, independent of the origin page size.
+		if _, err := warmRA.ReadSpan(off, 256*4096); err != nil {
 			b.Fatal(err)
 		}
 		_ = warmRA.Close()

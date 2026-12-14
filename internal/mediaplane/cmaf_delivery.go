@@ -288,8 +288,8 @@ func (s *Service) ServeRemuxSegment(ctx context.Context, w http.ResponseWriter, 
 	}
 
 	admissionLimit := s.remuxAdmissionLimit
-	useCached, knownExceeds := s.shouldUseCachedRemuxPath(cached.index, isVideo, audioPos, segSpec, admissionLimit)
-	if !useCached {
+	useCached, knownExceeds, estBytes := s.shouldUseCachedRemuxPath(cached.index, isVideo, audioPos, segSpec, admissionLimit)
+	if !useCached || !s.mediaInFlight.tryReserve(estBytes) {
 		return s.serveRemuxSegmentStreaming(ctx, w, r, remuxStreamParams{
 			asset:          asset,
 			cached:         cached,
@@ -308,6 +308,7 @@ func (s *Service) ServeRemuxSegment(ctx context.Context, w http.ResponseWriter, 
 			knownExceeds:   knownExceeds,
 		})
 	}
+	defer s.mediaInFlight.release(estBytes)
 
 	cacheHit := true
 	var computedBackend storage.Backend
@@ -412,8 +413,8 @@ func (s *Service) ServeRemuxRawAudioSegment(ctx context.Context, w http.Response
 	}
 
 	admissionLimit := s.remuxAdmissionLimit
-	useCached, knownExceeds := s.shouldUseCachedRawAudioPath(cached.index, audioPos, segSpec, admissionLimit)
-	if !useCached {
+	useCached, knownExceeds, estBytes := s.shouldUseCachedRawAudioPath(cached.index, audioPos, segSpec, admissionLimit)
+	if !useCached || !s.mediaInFlight.tryReserve(estBytes) {
 		return s.serveRemuxRawAudioStreaming(ctx, w, r, remuxRawAudioStreamParams{
 			asset:          asset,
 			cached:         cached,
@@ -430,6 +431,7 @@ func (s *Service) ServeRemuxRawAudioSegment(ctx context.Context, w http.Response
 			knownExceeds:   knownExceeds,
 		})
 	}
+	defer s.mediaInFlight.release(estBytes)
 
 	cacheHit := true
 	var computedBackend storage.Backend

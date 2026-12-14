@@ -70,6 +70,7 @@ type SegmentWindow struct {
 // length-prefixed binary burn-in subtitle preamble (EncodeBurnSubtitlePreamble)
 // followed immediately by the demux stream bytes (if InputMode == "demux_stream").
 type WindowJobHeader struct {
+	DatasetGeneration  string                      `json:"dataset_generation,omitempty"`
 	JobID              string                      `json:"job_id"`
 	SessionID          int64                       `json:"session_id,omitempty"`
 	AssetID            int64                       `json:"asset_id,omitempty"`

@@ -425,8 +425,8 @@ type stubIngestRepoForJobTest struct {
 	nextID int64
 }
 
-func (r *stubIngestRepoForJobTest) LoadExistingAssets(context.Context, int64) (map[string]ingest.ExistingAsset, error) {
-	return map[string]ingest.ExistingAsset{}, nil
+func (r *stubIngestRepoForJobTest) LoadExistingAssetsPage(context.Context, int64, string, string, int) (ingest.ExistingAssetPage, error) {
+	return ingest.ExistingAssetPage{Done: true}, nil
 }
 
 func (r *stubIngestRepoForJobTest) UpsertBatch(_ context.Context, _ int64, batch ingest.IngestBatch) ([]ingest.UpsertedRecord, error) {
@@ -711,10 +711,10 @@ func TestBuildMediaIndexJobOnMissSelfHealBlobGCAndColdNode(t *testing.T) {
 	}
 
 	node1, err := NewNode(baseCfg, Dependencies{
-		Now:             nowFn,
-		Bus:             evBus,
-		Blobs:           blobStore,
-		JobQueue:        jobQueue,
+		Now:               nowFn,
+		Bus:               evBus,
+		Blobs:             blobStore,
+		JobQueue:          jobQueue,
 		AssetResolver:     resolverStore,
 		MediaIndexStore:   resolverStore,
 		MediaIndexBuilder: testGoMediaIndexBuilder{},
@@ -756,7 +756,7 @@ func TestBuildMediaIndexJobOnMissSelfHealBlobGCAndColdNode(t *testing.T) {
 		persistedKey = resolverStore.assets[assetID].IndexBlobKey
 		persistedVer = resolverStore.assets[assetID].IndexVersion
 		resolverStore.mu.RUnlock()
-		if persistedKey != "" && resolverStore.invalidated.Load()>0 {
+		if persistedKey != "" && resolverStore.invalidated.Load() > 0 {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
@@ -815,7 +815,9 @@ func TestBuildMediaIndexJobOnMissSelfHealBlobGCAndColdNode(t *testing.T) {
 
 	// 3. Spin up a brand-new cold Node2 (empty L1 cache) sharing BlobStore + resolverStore.
 	// Reset storage open counter and verify master.m3u8, main.m3u8, and init.mp4 require 0 source opens!
-	if opens:=counting.opens.Swap(0);opens!=1 {t.Fatalf("foreground plus repair opened the source %d times, want 1",opens)}
+	if opens := counting.opens.Swap(0); opens != 1 {
+		t.Fatalf("foreground plus repair opened the source %d times, want 1", opens)
+	}
 	node2Cfg := baseCfg
 	node2Cfg.NodeID = "node-2"
 	node2, err := NewNode(node2Cfg, Dependencies{

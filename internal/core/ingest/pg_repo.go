@@ -115,6 +115,8 @@ var (
 	_ Repository                    = (*PGRepository)(nil)
 	_ RelocationRepository          = (*PGRepository)(nil)
 	_ ScopedAssetRepository         = (*PGRepository)(nil)
+	_ PagedAssetRepository          = (*PGRepository)(nil)
+	_ ScanCheckpointRepository      = (*PGRepository)(nil)
 	_ JobSyncRepository             = (*PGRepository)(nil)
 	_ AtomicJobRepository           = (*PGRepository)(nil)
 	_ SidecarDigestRepository       = (*PGRepository)(nil)
@@ -133,81 +135,168 @@ func NewPGRepository(pool *pgxpool.Pool) *PGRepository {
 	return &PGRepository{pool: pool}
 }
 
-func scanExistingAssetRows(rows pgx.Rows) (map[string]ExistingAsset, error) {
-	existing := make(map[string]ExistingAsset)
+func scanExistingAssetSlice(rows pgx.Rows, limit int) (ExistingAssetPage, error) {
+	capHint := min(limit, 256)
+	if capHint < 0 {
+		capHint = 0
+	}
+	assets := make([]ExistingAsset, 0, capHint)
 	for rows.Next() {
 		var a ExistingAsset
 		if err := rows.Scan(
 			&a.AssetID, &a.ItemID, &a.RelPath, &a.FileSize, &a.MtimeNS, &a.ETag,
 			&a.MediaRevision, &a.JobsRevision, &a.Fingerprint, &a.Status, &a.SidecarDigest,
 		); err != nil {
-			return nil, err
+			return ExistingAssetPage{}, err
 		}
-		existing[a.RelPath] = a
+		assets = append(assets, a)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return ExistingAssetPage{}, err
 	}
-	return existing, nil
+	if len(assets) > limit {
+		assets = assets[:limit]
+		return ExistingAssetPage{
+			Assets:     assets,
+			NextCursor: assets[len(assets)-1].RelPath,
+			Done:       false,
+		}, nil
+	}
+	return ExistingAssetPage{
+		Assets: assets,
+		Done:   true,
+	}, nil
 }
 
-// LoadExistingAssets loads active media_assets (and missing assets with a
-// non-empty fingerprint for cross-scan rename relocation) for libraryID keyed
-// by rel_path so Scanner can skip unchanged files and match moves in O(1).
-func (r *PGRepository) LoadExistingAssets(ctx context.Context, libraryID int64) (map[string]ExistingAsset, error) {
+// LoadExistingAssetsPage streams persisted media_assets in strict UTF-8 lexical
+// order (rel_path COLLATE "C") using keyset pagination over
+// media_assets_lib_rel_path_c_idx so large scans hold only one bounded page.
+func (r *PGRepository) LoadExistingAssetsPage(
+	ctx context.Context,
+	libraryID int64,
+	prefix, afterRelPath string,
+	limit int,
+) (ExistingAssetPage, error) {
 	if r == nil || r.pool == nil {
-		return nil, errors.New("ingest: nil pg pool")
+		return ExistingAssetPage{}, errors.New("ingest: nil pg pool")
 	}
-
-	rows, err := r.pool.Query(ctx, `
-		SELECT a.id, COALESCE(v.item_id, 0), a.rel_path, a.file_size, a.mtime_ns, a.etag,
-		       a.media_revision, a.jobs_revision, a.fingerprint, a.status, a.sidecar_digest
-		FROM media_assets a
-		LEFT JOIN media_versions v ON v.id = a.version_id
-		WHERE a.library_id = $1
-		  AND (a.status = 'active' OR (a.status = 'missing' AND a.fingerprint <> ''))`,
-		libraryID,
-	)
-	if err != nil {
-		return nil, err
+	if limit <= 0 {
+		limit = defaultScanDBPageSize
 	}
-	defer rows.Close()
-	return scanExistingAssetRows(rows)
-}
-
-// LoadExistingAssetsByPrefix loads only media_assets matching prefix (exact path
-// or subdirectory children) using the byte-ordered (library_id, rel_path COLLATE "C")
-// index so prefix-scoped scans keep memory proportional to the prefix instead of
-// the full library.
-func (r *PGRepository) LoadExistingAssetsByPrefix(ctx context.Context, libraryID int64, prefix string) (map[string]ExistingAsset, error) {
-	if r == nil || r.pool == nil {
-		return nil, errors.New("ingest: nil pg pool")
-	}
+	fetchLimit := limit + 1
 	cleanPrefix := normalizeRelPath(prefix)
-	if cleanPrefix == "" {
-		return r.LoadExistingAssets(ctx, libraryID)
-	}
-	rangeLow := cleanPrefix + "/"
-	rangeHigh := cleanPrefix + "0"
+	after := normalizeRelPath(afterRelPath)
 
-	rows, err := r.pool.Query(ctx, `
-		SELECT a.id, COALESCE(v.item_id, 0), a.rel_path, a.file_size, a.mtime_ns, a.etag,
-		       a.media_revision, a.jobs_revision, a.fingerprint, a.status, a.sidecar_digest
-		FROM media_assets a
-		LEFT JOIN media_versions v ON v.id = a.version_id
-		WHERE a.library_id = $1
-		  AND (
-		      a.rel_path COLLATE "C" = $2
-		      OR (a.rel_path COLLATE "C" >= $3 AND a.rel_path COLLATE "C" < $4)
-		  )
-		  AND (a.status = 'active' OR (a.status = 'missing' AND a.fingerprint <> ''))`,
-		libraryID, cleanPrefix, rangeLow, rangeHigh,
+	var (
+		rows pgx.Rows
+		err  error
 	)
+	switch {
+	case cleanPrefix == "" && after == "":
+		rows, err = r.pool.Query(ctx, `
+			SELECT a.id, COALESCE(v.item_id, 0), a.rel_path, a.file_size, a.mtime_ns, a.etag,
+			       a.media_revision, a.jobs_revision, a.fingerprint, a.status, a.sidecar_digest
+			FROM media_assets a
+			LEFT JOIN media_versions v ON v.id = a.version_id
+			WHERE a.library_id = $1
+			  AND (a.status = 'active' OR (a.status = 'missing' AND a.fingerprint <> ''))
+			ORDER BY a.rel_path COLLATE "C" ASC
+			LIMIT $2`,
+			libraryID, fetchLimit,
+		)
+	case cleanPrefix == "" && after != "":
+		rows, err = r.pool.Query(ctx, `
+			SELECT a.id, COALESCE(v.item_id, 0), a.rel_path, a.file_size, a.mtime_ns, a.etag,
+			       a.media_revision, a.jobs_revision, a.fingerprint, a.status, a.sidecar_digest
+			FROM media_assets a
+			LEFT JOIN media_versions v ON v.id = a.version_id
+			WHERE a.library_id = $1
+			  AND a.rel_path COLLATE "C" > $2
+			  AND (a.status = 'active' OR (a.status = 'missing' AND a.fingerprint <> ''))
+			ORDER BY a.rel_path COLLATE "C" ASC
+			LIMIT $3`,
+			libraryID, after, fetchLimit,
+		)
+	case cleanPrefix != "" && after == "":
+		rangeLow := cleanPrefix + "/"
+		rangeHigh := cleanPrefix + "0"
+		rows, err = r.pool.Query(ctx, `
+			SELECT a.id, COALESCE(v.item_id, 0), a.rel_path, a.file_size, a.mtime_ns, a.etag,
+			       a.media_revision, a.jobs_revision, a.fingerprint, a.status, a.sidecar_digest
+			FROM media_assets a
+			LEFT JOIN media_versions v ON v.id = a.version_id
+			WHERE a.library_id = $1
+			  AND (
+			      a.rel_path COLLATE "C" = $2
+			      OR (a.rel_path COLLATE "C" >= $3 AND a.rel_path COLLATE "C" < $4)
+			  )
+			  AND (a.status = 'active' OR (a.status = 'missing' AND a.fingerprint <> ''))
+			ORDER BY a.rel_path COLLATE "C" ASC
+			LIMIT $5`,
+			libraryID, cleanPrefix, rangeLow, rangeHigh, fetchLimit,
+		)
+	default:
+		rangeLow := cleanPrefix + "/"
+		rangeHigh := cleanPrefix + "0"
+		rows, err = r.pool.Query(ctx, `
+			SELECT a.id, COALESCE(v.item_id, 0), a.rel_path, a.file_size, a.mtime_ns, a.etag,
+			       a.media_revision, a.jobs_revision, a.fingerprint, a.status, a.sidecar_digest
+			FROM media_assets a
+			LEFT JOIN media_versions v ON v.id = a.version_id
+			WHERE a.library_id = $1
+			  AND (
+			      a.rel_path COLLATE "C" = $2
+			      OR (a.rel_path COLLATE "C" >= $3 AND a.rel_path COLLATE "C" < $4)
+			  )
+			  AND a.rel_path COLLATE "C" > $5
+			  AND (a.status = 'active' OR (a.status = 'missing' AND a.fingerprint <> ''))
+			ORDER BY a.rel_path COLLATE "C" ASC
+			LIMIT $6`,
+			libraryID, cleanPrefix, rangeLow, rangeHigh, after, fetchLimit,
+		)
+	}
 	if err != nil {
-		return nil, err
+		return ExistingAssetPage{}, err
 	}
 	defer rows.Close()
-	return scanExistingAssetRows(rows)
+	return scanExistingAssetSlice(rows, limit)
+}
+
+// LoadScanCursor reads the persisted safe lexical scan checkpoint for libraryID
+// from libraries.scan_cursor.
+func (r *PGRepository) LoadScanCursor(ctx context.Context, libraryID int64) (string, error) {
+	if r == nil || r.pool == nil {
+		return "", errors.New("ingest: nil pg pool")
+	}
+	var cursor string
+	err := r.pool.QueryRow(ctx, `
+		SELECT scan_cursor
+		FROM libraries
+		WHERE id = $1 AND deleted_at IS NULL`,
+		libraryID,
+	).Scan(&cursor)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return cursor, nil
+}
+
+// SaveScanCursor persists (or clears when empty) libraries.scan_cursor for libraryID.
+func (r *PGRepository) SaveScanCursor(ctx context.Context, libraryID int64, cursor string) error {
+	if r == nil || r.pool == nil {
+		return errors.New("ingest: nil pg pool")
+	}
+	_, err := r.pool.Exec(ctx, `
+		UPDATE libraries
+		SET scan_cursor = $2,
+		    updated_at  = now()
+		WHERE id = $1 AND deleted_at IS NULL`,
+		libraryID, cursor,
+	)
+	return err
 }
 
 // LoadRelocationCandidates resolves cross-directory move/rename candidates in

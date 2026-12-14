@@ -31,8 +31,8 @@ func TestPG17DirectScaling(t *testing.T) {
 		t.Skip("requires a disposable PG17 and generated MP4")
 	}
 	n, err := strconv.Atoi(os.Getenv("GOBY_DIRECT_VIEWERS"))
-	if err != nil || n < 32 || n > 1024 || n%32 != 0 {
-		t.Fatal("expected 32..1024 viewers in multiples of 32")
+	if err != nil || n < 32 || n > 4096 || n%32 != 0 {
+		t.Fatal("expected 32..4096 viewers in multiples of 32")
 	}
 	block := 64 << 10
 	seed, err := os.ReadFile(os.Getenv("GOBY_DIRECT_MP4"))

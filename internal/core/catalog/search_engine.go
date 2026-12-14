@@ -144,13 +144,20 @@ func (b CatalogProjectionBatch) IsEmpty() bool {
 		len(b.AffectedUserIDs) == 0
 }
 
+// Limit the cache and notification summary independently of document indexing.
+// Large catch-ups retain library scope rather than unbounded per-item sets.
+const maxProjectionKeys = 8192
+
 type projectionAccumulator struct {
-	byLib  map[int64]*libDeltaBuilder
-	assets map[int64]struct{}
-	users  map[int64]struct{}
+	keys     int
+	allUsers bool
+	byLib    map[int64]*libDeltaBuilder
+	assets   map[int64]struct{}
+	users    map[int64]struct{}
 }
 
 type libDeltaBuilder struct {
+	coarse      bool
 	libraryID   int64
 	deleted     bool
 	reindexed   bool
@@ -189,24 +196,41 @@ func (a *projectionAccumulator) lib(libraryID int64) *libDeltaBuilder {
 }
 
 func (a *projectionAccumulator) recordEntry(e SearchOutboxEntry) {
-	for _, uid := range e.AffectedUserIDs {
-		if uid > 0 {
-			a.users[uid] = struct{}{}
+	if !a.allUsers {
+		for _, uid := range e.AffectedUserIDs {
+			if uid > 0 {
+				a.users[uid] = struct{}{}
+			}
+			if len(a.users) > maxProjectionKeys {
+				a.users = nil
+				a.allUsers = true
+				break
+			}
 		}
 	}
-	for _, aid := range e.AssetIDs {
-		if aid > 0 {
-			a.assets[aid] = struct{}{}
-		}
-	}
-
 	lb := a.lib(e.LibraryID)
+	if e.Op == SearchOutboxOpDeleteLibrary && e.LibraryID > 0 {
+		lb.deleted = true
+	}
+	if lb.coarse {
+		return
+	}
+	if len(e.ItemIDs)+len(e.AssetIDs) > maxProjectionKeys-a.keys {
+		// This delta subsumes all prior item IDs in this library. Continue
+		// applying every raw entry to the search engine in transaction order.
+		lb.coarse = true
+		lb.hasCatalog = true
+		lb.libraryOnly = true
+		lb.assets, lb.upserted, lb.deletedIDs, lb.invalidated = nil, nil, nil, nil
+		return
+	}
+	before := len(lb.assets) + len(lb.upserted) + len(lb.deletedIDs) + len(lb.invalidated)
 	for _, aid := range e.AssetIDs {
 		if aid > 0 {
 			lb.assets[aid] = struct{}{}
+			a.assets[aid] = struct{}{}
 		}
 	}
-
 	switch e.Op {
 	case SearchOutboxOpUpsertItem:
 		lb.hasCatalog = true
@@ -245,6 +269,7 @@ func (a *projectionAccumulator) recordEntry(e SearchOutboxEntry) {
 			lb.hasCatalog = true
 		}
 	}
+	a.keys += len(lb.assets) + len(lb.upserted) + len(lb.deletedIDs) + len(lb.invalidated) - before
 }
 
 func (a *projectionAccumulator) recordDeletedLibrary(libraryID int64) {
@@ -270,10 +295,11 @@ func sortedKeysInt64(m map[int64]struct{}) []int64 {
 
 func (a *projectionAccumulator) build(fullReset, initialCatchUp bool) CatalogProjectionBatch {
 	batch := CatalogProjectionBatch{
-		FullReset:       fullReset,
-		InitialCatchUp:  initialCatchUp,
-		AssetIDs:        sortedKeysInt64(a.assets),
-		AffectedUserIDs: sortedKeysInt64(a.users),
+		FullReset:          fullReset,
+		InvalidateAllUsers: a.allUsers,
+		InitialCatchUp:     initialCatchUp,
+		AssetIDs:           sortedKeysInt64(a.assets),
+		AffectedUserIDs:    sortedKeysInt64(a.users),
 	}
 	if len(a.byLib) > 0 {
 		libIDs := make([]int64, 0, len(a.byLib))

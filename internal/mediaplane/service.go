@@ -216,25 +216,28 @@ type MediaIndexBuilder = media.MediaIndexBuilder
 
 // Config configures a protocol-neutral mediaplane Service.
 type Config struct {
-	Diagnostics         *playback.DecisionLog
-	BufferingPolicy     *playstate.BufferingPolicy
-	Signer              *ticket.Signer
-	Revocations         RevocationChecker
-	Assets              AssetResolver
-	Segments            segcache.Store
-	ImageL2Cache        segcache.Store // optional dedicated L2 image cache; defaults to an isolated bounded RingStore
-	ImageL2MaxBytes     int64          // defaults to 64 MiB when ImageL2Cache is nil
-	Blobs               blob.Store
-	SharedFonts         *SharedFontLibrary // optional read-only operator font directory (GOBY_FONT_DIR)
-	Transcoder          TranscodeProvider
-	IndexCacheMaxItems  int
-	IndexCacheMaxBytes  int64
-	BlockCacheBlockSize int64 // aligned read-ahead block size (default 2 MiB, max 8 MiB)
-	BlockCacheMaxBytes  int64 // total unified BlockReadAheadCache LRU budget (default 128 MiB)
-	GridDurationMS      int64
-	IndexBuilder        MediaIndexBuilder
-	OnIndexMiss         func(ctx context.Context, asset AssetMeta, raw []byte)
-	Now                 func() time.Time
+	Diagnostics                     *playback.DecisionLog
+	BufferingPolicy                 *playstate.BufferingPolicy
+	Signer                          *ticket.Signer
+	Revocations                     RevocationChecker
+	Assets                          AssetResolver
+	Segments                        segcache.Store
+	ImageL2Cache                    segcache.Store // optional dedicated L2 image cache; defaults to an isolated bounded RingStore
+	ImageL2MaxBytes                 int64          // defaults to 64 MiB when ImageL2Cache is nil
+	Blobs                           blob.Store
+	SharedFonts                     *SharedFontLibrary // optional read-only operator font directory (GOBY_FONT_DIR)
+	Transcoder                      TranscodeProvider
+	IndexCacheMaxItems              int
+	IndexCacheMaxBytes              int64
+	BlockCacheBlockSize             int64 // max aligned read-ahead extent size (default 2 MiB, max 8 MiB)
+	BlockCacheMaxBytes              int64 // total unified BlockReadAheadCache SLRU budget (default 128 MiB)
+	BlockCacheMaxInFlightBytes      int64 // max concurrent in-flight origin read bytes (default 32 MiB)
+	BlockCacheMaxForegroundRequests int   // max concurrent foreground origin storage requests (default 16)
+	MediaInFlightMaxBytes           int64 // max concurrent in-flight remux/assembly media bytes (default 64 MiB)
+	GridDurationMS                  int64
+	IndexBuilder                    MediaIndexBuilder
+	OnIndexMiss                     func(ctx context.Context, asset AssetMeta, raw []byte)
+	Now                             func() time.Time
 }
 
 // Service implements Goby's unified 4-tier CMAF media delivery plane. It can be
@@ -258,6 +261,7 @@ type Service struct {
 	now                 func() time.Time
 	indexCache          *mediaIndexCache
 	blockCache          *BlockReadAheadCache
+	mediaInFlight       *mediaMemoryBudget
 	imaging             *imageService
 	fonts               *fontService
 	pgs                 *pgsStreamService
@@ -326,13 +330,19 @@ func NewService(cfg Config) (*Service, error) {
 		gridMS:              gridMS,
 		now:                 nowFn,
 		indexCache:          newMediaIndexCache(cfg.IndexCacheMaxItems, cfg.IndexCacheMaxBytes),
-		blockCache:          NewBlockReadAheadCache(cfg.BlockCacheBlockSize, cfg.BlockCacheMaxBytes),
-		imaging:             newImageService(defaultImageCacheEntries, defaultImageCacheBytes),
-		fonts:               newFontService(),
-		pgs:                 newPGSStreamService(),
-		indexBuilder:        cfg.IndexBuilder,
-		onIndexMiss:         cfg.OnIndexMiss,
-		onIndexMissSem:      make(chan struct{}, 4),
+		blockCache: NewBlockReadAheadCacheWithOptions(BlockCacheOptions{
+			BlockSize:             cfg.BlockCacheBlockSize,
+			MaxBytes:              cfg.BlockCacheMaxBytes,
+			MaxInFlightBytes:      cfg.BlockCacheMaxInFlightBytes,
+			MaxForegroundRequests: cfg.BlockCacheMaxForegroundRequests,
+		}),
+		mediaInFlight:  newMediaMemoryBudget(cfg.MediaInFlightMaxBytes),
+		imaging:        newImageService(defaultImageCacheEntries, defaultImageCacheBytes),
+		fonts:          newFontService(),
+		pgs:            newPGSStreamService(),
+		indexBuilder:   cfg.IndexBuilder,
+		onIndexMiss:    cfg.OnIndexMiss,
+		onIndexMissSem: make(chan struct{}, 4),
 	}, nil
 }
 
@@ -351,6 +361,17 @@ func (s *Service) BlockCache() *BlockReadAheadCache {
 		return nil
 	}
 	return s.blockCache
+}
+
+// IOPressure reports whether foreground media I/O or in-flight media memory
+// is currently under contention (queued foreground waiters or saturated
+// foreground I/O request/byte budgets). Idle readers and background prefetch
+// alone return false. Lock-free, allocation-free, and safe on a nil *Service.
+func (s *Service) IOPressure() bool {
+	if s == nil {
+		return false
+	}
+	return s.blockCache.IOPressure() || s.mediaInFlight.underPressure()
 }
 
 // Close stops background block prefetch workers and releases cached buffers.

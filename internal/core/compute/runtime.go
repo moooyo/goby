@@ -22,6 +22,10 @@ import (
 // HelperRuntimeConfig configures local resident Rust helper pool construction,
 // startup hardware probing, and hybrid remote+local transcode runner assembly.
 type HelperRuntimeConfig struct {
+	DatasetGeneration string
+	// BackgroundOnly avoids hardware probing and interactive pools on ingest nodes.
+	BackgroundOnly   bool
+	DisableHelpers   bool
 	NodeID           string
 	HelperBin        string
 	CPUHelperBin     string
@@ -104,6 +108,11 @@ func BuildHelperPoolsAndRunner(cfg HelperRuntimeConfig) *HelperRuntime {
 	cpuHelperBin := ResolveSiblingHelperBin(cfg.CPUHelperBin, helperBin, "goby-cpu-helper", cfg.HelperArgs)
 	fontHelperBin := ResolveSiblingHelperBin(cfg.FontHelperBin, helperBin, "goby-font-helper", cfg.HelperArgs)
 
+	if cfg.DisableHelpers {
+		helperBin, cpuHelperBin, fontHelperBin = "", "", ""
+	} else if cfg.BackgroundOnly {
+		helperBin, fontHelperBin = "", ""
+	}
 	var (
 		localHW         ffmpeg.HardwareMatrix
 		localSWEncoders []string
@@ -180,35 +189,37 @@ func BuildHelperPoolsAndRunner(cfg HelperRuntimeConfig) *HelperRuntime {
 			})
 		}
 		if cpuHelperBin != "" {
-			// Dedicated elastic CPU pool for interactive audio_cmaf transcoding.
-			audioPool = gpupool.New(gpupool.Config{
-				HelperBin:        cpuHelperBin,
-				HelperArgs:       argsFor(cpuHelperBin),
-				Lane:             helperwire.LaneInteractive,
-				PoolSize:         4,
-				MinWarmProcs:     0,
-				IdleReapTimeout:  60 * time.Second,
-				MaxJobsPerHelper: cfg.MaxJobsPerHelper,
-				AcquireWait:      3 * time.Second,
-				CacheDir:         resolvedCacheDir,
-				Hardware:         swHW,
-				Logger:           cfg.Logger,
-			})
-			// Dedicated elastic CPU pool for interactive low-latency resize_image
-			// and playback L3-miss build_index so batch scans/BIF never head-of-line block UI or playback.
-			fastCPUPool = gpupool.New(gpupool.Config{
-				HelperBin:        cpuHelperBin,
-				HelperArgs:       argsFor(cpuHelperBin),
-				Lane:             helperwire.LaneInteractive,
-				PoolSize:         4,
-				MinWarmProcs:     0,
-				IdleReapTimeout:  60 * time.Second,
-				MaxJobsPerHelper: cfg.MaxJobsPerHelper,
-				AcquireWait:      3 * time.Second,
-				CacheDir:         resolvedCacheDir,
-				Hardware:         swHW,
-				Logger:           cfg.Logger,
-			})
+			if !cfg.BackgroundOnly {
+				// Dedicated elastic CPU pool for interactive audio_cmaf transcoding.
+				audioPool = gpupool.New(gpupool.Config{
+					HelperBin:        cpuHelperBin,
+					HelperArgs:       argsFor(cpuHelperBin),
+					Lane:             helperwire.LaneInteractive,
+					PoolSize:         4,
+					MinWarmProcs:     0,
+					IdleReapTimeout:  60 * time.Second,
+					MaxJobsPerHelper: cfg.MaxJobsPerHelper,
+					AcquireWait:      3 * time.Second,
+					CacheDir:         resolvedCacheDir,
+					Hardware:         swHW,
+					Logger:           cfg.Logger,
+				})
+				// Dedicated elastic CPU pool for interactive low-latency resize_image
+				// and playback L3-miss build_index so batch scans/BIF never head-of-line block UI or playback.
+				fastCPUPool = gpupool.New(gpupool.Config{
+					HelperBin:        cpuHelperBin,
+					HelperArgs:       argsFor(cpuHelperBin),
+					Lane:             helperwire.LaneInteractive,
+					PoolSize:         4,
+					MinWarmProcs:     0,
+					IdleReapTimeout:  60 * time.Second,
+					MaxJobsPerHelper: cfg.MaxJobsPerHelper,
+					AcquireWait:      3 * time.Second,
+					CacheDir:         resolvedCacheDir,
+					Hardware:         swHW,
+					Logger:           cfg.Logger,
+				})
+			}
 			// Background batch pool for probe, ingest build_index, extract_subs, build_bif, detect_markers.
 			bgPool = gpupool.New(gpupool.Config{
 				HelperBin:        cpuHelperBin,
@@ -272,11 +283,12 @@ func BuildHelperPoolsAndRunner(cfg HelperRuntimeConfig) *HelperRuntime {
 			}
 			tcRunner = &HybridRunner{
 				Remote: &RemoteWorkerRunner{
-					Registry: cfg.Workers,
-					Auth:     cfg.WorkerAuth,
-					CallerID: cfg.NodeID,
-					Client:   workerClient,
-					Now:      cfg.Now,
+					DatasetGeneration: cfg.DatasetGeneration,
+					Registry:          cfg.Workers,
+					Auth:              cfg.WorkerAuth,
+					CallerID:          cfg.NodeID,
+					Client:            workerClient,
+					Now:               cfg.Now,
 				},
 				Local: localExec,
 			}

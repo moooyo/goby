@@ -2,6 +2,8 @@ package compute
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -90,6 +92,13 @@ type CapabilityRequirement struct {
 	// worker when it is healthy, non-draining, not busy-cooled, matches the
 	// top capability tier, and has available slot headroom.
 	PreferredWorkerID string
+	// ReuseKey optionally steers cold requests from independent server nodes for
+	// the same asset, revision, transcode spec, and segment window toward the
+	// same eligible producer worker via deterministic rendezvous (HRW) ranking,
+	// while preserving capability tiers, capacity availability (FreeSlots > 0),
+	// and ranked failover. This is best-effort producer affinity and does not
+	// guarantee cross-node exactly-once execution.
+	ReuseKey string
 }
 
 // CapabilityRequirementFromPlan derives a remote worker CapabilityRequirement
@@ -653,8 +662,12 @@ func (r *WorkerRegistry) ListActive(ctx context.Context) ([]WorkerRecord, error)
 
 // SelectCandidates returns all eligible healthy, non-draining, non-backed-off,
 // non-busy-cooled remote workers matching req, ranked by capability match score,
-// highest free-slot headroom, and lowest EWMA load, with round-robin tie-breaking
-// spread across equal-tier workers with available slots.
+// highest free-slot headroom, and lowest EWMA load. When req.ReuseKey is set,
+// equal-tier ties are broken deterministically via rendezvous (HRW) hashing so
+// independent server nodes steer cold requests for the same asset, revision,
+// transcode spec, and segment window toward the same available producer while
+// preserving capacity ranking, spillover, and failover. When req.ReuseKey is
+// empty, equal-tier ties use atomic round-robin rotation.
 func (r *WorkerRegistry) SelectCandidates(ctx context.Context, req CapabilityRequirement) ([]WorkerRecord, error) {
 	workers, err := r.ListActive(ctx)
 	if err != nil {
@@ -662,9 +675,11 @@ func (r *WorkerRegistry) SelectCandidates(ctx context.Context, req CapabilityReq
 	}
 
 	now := r.nowTime()
+	reuseKey := strings.TrimSpace(req.ReuseKey)
 	type scored struct {
 		rec   WorkerRecord
 		score int
+		hrw   uint64
 	}
 	candidates := make([]scored, 0, len(workers))
 	sawBusyMatch := false
@@ -683,7 +698,11 @@ func (r *WorkerRegistry) SelectCandidates(ctx context.Context, req CapabilityReq
 			sawBusyMatch = true
 			continue
 		}
-		candidates = append(candidates, scored{rec: w, score: score})
+		var hrw uint64
+		if reuseKey != "" {
+			hrw = rendezvousScore(reuseKey, w.WorkerID)
+		}
+		candidates = append(candidates, scored{rec: w, score: score, hrw: hrw})
 	}
 	if len(candidates) == 0 {
 		if sawBusyMatch {
@@ -698,6 +717,18 @@ func (r *WorkerRegistry) SelectCandidates(ctx context.Context, req CapabilityReq
 		}
 		if candidates[i].rec.FreeSlots != candidates[j].rec.FreeSlots {
 			return candidates[i].rec.FreeSlots > candidates[j].rec.FreeSlots
+		}
+		if reuseKey != "" {
+			// Quantize EWMA load into coarse 0.25 bands when ReuseKey is active
+			// so minor floating-point heartbeat jitter between equally free
+			// workers does not break cross-node producer convergence, while
+			// genuinely hot workers still yield to cool peers.
+			if bi, bj := ewmaLoadBucket(candidates[i].rec.EWMALoad), ewmaLoadBucket(candidates[j].rec.EWMALoad); bi != bj {
+				return bi < bj
+			}
+			if candidates[i].hrw != candidates[j].hrw {
+				return candidates[i].hrw > candidates[j].hrw
+			}
 		}
 		if candidates[i].rec.EWMALoad != candidates[j].rec.EWMALoad {
 			return candidates[i].rec.EWMALoad < candidates[j].rec.EWMALoad
@@ -728,33 +759,35 @@ func (r *WorkerRegistry) SelectCandidates(ctx context.Context, req CapabilityReq
 		}
 	}
 
-	// Apply light atomic round-robin tie-breaking rotation across contiguous
-	// equal-tier groups with FreeSlots > 0 so concurrent requests across multiple
-	// goby nodes do not herd onto the lexicographically-first worker ID between heartbeats.
-	// Keep index 0 fixed when PreferredWorkerID was promoted for session affinity.
-	startIdx := 0
-	if promotedPreferred {
-		startIdx = 1
-	}
-	for start := startIdx; start < len(candidates); {
-		end := start + 1
-		for end < len(candidates) &&
-			candidates[end].score == candidates[start].score &&
-			candidates[end].rec.FreeSlots == candidates[start].rec.FreeSlots &&
-			candidates[end].rec.EWMALoad == candidates[start].rec.EWMALoad {
-			end++
+	// Apply light atomic round-robin tie-breaking rotation only when no
+	// deterministic cross-node ReuseKey was provided, so callers without a
+	// content-addressed key still spread across equal-tier workers while
+	// content-addressed cold requests converge across server nodes.
+	if reuseKey == "" {
+		startIdx := 0
+		if promotedPreferred {
+			startIdx = 1
 		}
-		groupLen := end - start
-		if groupLen > 1 && candidates[start].rec.FreeSlots > 0 {
-			offset := int((r.rrSeq.Add(1) - 1) % uint64(groupLen))
-			if offset > 0 {
-				rotated := make([]scored, groupLen)
-				copy(rotated, candidates[start+offset:end])
-				copy(rotated[groupLen-offset:], candidates[start:start+offset])
-				copy(candidates[start:end], rotated)
+		for start := startIdx; start < len(candidates); {
+			end := start + 1
+			for end < len(candidates) &&
+				candidates[end].score == candidates[start].score &&
+				candidates[end].rec.FreeSlots == candidates[start].rec.FreeSlots &&
+				candidates[end].rec.EWMALoad == candidates[start].rec.EWMALoad {
+				end++
 			}
+			groupLen := end - start
+			if groupLen > 1 && candidates[start].rec.FreeSlots > 0 {
+				offset := int((r.rrSeq.Add(1) - 1) % uint64(groupLen))
+				if offset > 0 {
+					rotated := make([]scored, groupLen)
+					copy(rotated, candidates[start+offset:end])
+					copy(rotated[groupLen-offset:], candidates[start:start+offset])
+					copy(candidates[start:end], rotated)
+				}
+			}
+			start = end
 		}
-		start = end
 	}
 
 	out := make([]WorkerRecord, len(candidates))
@@ -762,6 +795,29 @@ func (r *WorkerRegistry) SelectCandidates(ctx context.Context, req CapabilityReq
 		out[i] = candidates[i].rec
 	}
 	return out, nil
+}
+
+func ewmaLoadBucket(load float32) int {
+	if load <= 0 {
+		return 0
+	}
+	return int(load * 4)
+}
+
+func rendezvousScore(reuseKey, workerID string) uint64 {
+	var stackBuf [256]byte
+	need := len(reuseKey) + 1 + len(workerID)
+	var buf []byte
+	if need <= len(stackBuf) {
+		buf = stackBuf[:need]
+	} else {
+		buf = make([]byte, need)
+	}
+	n := copy(buf, reuseKey)
+	buf[n] = 0
+	copy(buf[n+1:], workerID)
+	sum := sha256.Sum256(buf)
+	return binary.BigEndian.Uint64(sum[:8])
 }
 
 // SelectWorker chooses the best healthy, non-draining remote worker matching

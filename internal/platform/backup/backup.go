@@ -24,6 +24,7 @@ import (
 )
 
 const (
+	BackupModeDifferential = "differential" // full metadata, changed CAS objects relative to one full archive
 	// BackupFormatV1 identifies the goby consistent snapshot archive format.
 	BackupFormatV1 = "goby.backup.v1"
 
@@ -130,6 +131,7 @@ type BackupBlobManifest struct {
 
 // BackupManifest is stored as manifest.json inside every goby.backup.v1 archive.
 type BackupManifest struct {
+	BaseKeys           []string              `json:"base_keys,omitempty"`
 	Format             string                `json:"format"`
 	Mode               string                `json:"mode,omitempty"`
 	DatasetGeneration  string                `json:"dataset_generation,omitempty"`
@@ -142,6 +144,7 @@ type BackupManifest struct {
 
 // BackupOptions configures a consistent snapshot backup.
 type BackupOptions struct {
+	BasePath     string // optional verified full archive for differential CAS export
 	OutPath      string
 	IncludeBlobs bool
 	PinTTL       time.Duration
@@ -159,6 +162,7 @@ type BackupResult struct {
 
 // RestoreOptions configures a verified snapshot restore.
 type RestoreOptions struct {
+	BasePath       string
 	InPath         string
 	Force          bool
 	SearchIndexDir string
@@ -192,6 +196,22 @@ func Backup(ctx context.Context, pool *pgxpool.Pool, blobStore blob.Store, opts 
 	}
 	if opts.IncludeBlobs && blobStore == nil {
 		return BackupResult{}, errors.New("backup: nil blob store with IncludeBlobs=true")
+	}
+	var base *verifiedBackupArchive
+	if opts.BasePath != "" {
+		if !opts.IncludeBlobs {
+			return BackupResult{}, errors.New("backup: --base requires blob export")
+		}
+		if info, err := os.Stat(opts.BasePath); err != nil {
+			return BackupResult{}, err
+		} else if dst, err := os.Stat(outPath); err == nil && os.SameFile(info, dst) {
+			return BackupResult{}, errors.New("backup: output must not replace its base")
+		}
+		var err error
+		base, err = verifiedFullBase(opts.BasePath)
+		if err != nil {
+			return BackupResult{}, err
+		}
 	}
 	logger := opts.Logger
 	if logger == nil {
@@ -297,7 +317,26 @@ func Backup(ctx context.Context, pool *pgxpool.Pool, blobStore blob.Store, opts 
 		if err != nil {
 			return BackupResult{}, fmt.Errorf("backup: list referenced blobs: %w", err)
 		}
-		// Pin every referenced blob against concurrent GC BEFORE releasing the
+		if base != nil {
+			if base.Manifest.DatasetGeneration != manifest.DatasetGeneration {
+				return BackupResult{}, errors.New("backup: base dataset generation mismatch")
+			}
+			manifest.Mode = BackupModeDifferential
+			available := make(map[string]struct{}, len(base.Manifest.Blobs))
+			for _, obj := range base.Manifest.Blobs {
+				available[obj.Key] = struct{}{}
+			}
+			delta := blobRefs[:0]
+			for _, ref := range blobRefs {
+				if _, ok := available[ref.Key]; ok {
+					manifest.BaseKeys = append(manifest.BaseKeys, ref.Key)
+				} else {
+					delta = append(delta, ref)
+				}
+			}
+			blobRefs = delta
+		}
+		// Pin every exported blob against concurrent GC BEFORE releasing the
 		// PostgreSQL snapshot transaction so a concurrent MarkAndSweep cannot
 		// delete an unreferenced aged blob while export is streaming.
 		pinHandle, err = pinReferencedBlobs(ctx, blobStore, blobRefs, opts.PinTTL)
@@ -340,6 +379,9 @@ func Backup(ctx context.Context, pool *pgxpool.Pool, blobStore blob.Store, opts 
 	}
 	manifestBytes = append(manifestBytes, '\n')
 
+	if len(manifestBytes) > maxBackupManifestBytes {
+		return BackupResult{}, fmt.Errorf("backup: manifest exceeds %d bytes", maxBackupManifestBytes)
+	}
 	if err := tw.WriteHeader(&tar.Header{
 		Name:     "manifest.json",
 		Mode:     0o600,

@@ -1015,6 +1015,38 @@ test('AdminClient covers listJobs filters, library metadata export/download, cat
   );
 });
 
+test('AdminClient.listUsers serializes cursor pagination and search query params', async () => {
+  const { fetchImpl, calls } = createMockFetch(() => ({
+    body: {
+      users: [],
+      total: 0,
+      limit: 25,
+      has_more: true,
+      next_cursor: 'aToyNQ',
+    },
+  }));
+  const client = new AdminClient('', fetchImpl);
+  client.setSession('adm-token');
+
+  const page = await client.listUsers({
+    q: '  alice  ',
+    role: 'user',
+    status: 'disabled',
+    limit: 25,
+    cursor: 'aToxMA',
+  });
+  assert.equal(
+    calls[0].url,
+    '/admin/v1/users?q=alice&role=user&status=disabled&limit=25&cursor=aToxMA',
+  );
+  assert.equal(page.limit, 25);
+  assert.equal(page.has_more, true);
+  assert.equal(page.next_cursor, 'aToyNQ');
+
+  await client.listUsers({ q: '   ', cursor: '  ' });
+  assert.equal(calls[1].url, '/admin/v1/users');
+});
+
 test('evaluateHealthAlerts maps OpenMetrics gauges/counters into ok/warn/err health alerts', () => {
   const degradedMetrics = parseOpenMetrics(
     [

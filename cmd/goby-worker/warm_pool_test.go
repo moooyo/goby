@@ -1427,6 +1427,36 @@ func TestRealC11HelperBinaryEndToEnd(t *testing.T) {
 	}
 	t.Logf("Real Rust goby-gpu-helper E2E verified on resident PID %d: job1(init=%dB segs=%d) job2(init=%dB segs=%d) stats=%+v",
 		residentPID, len(j1Init), j1Segs, len(j2Init), j2Segs, st)
+	// Two independent callers request the same completed range window.
+	auth, err := workerwire.NewAuthenticator([]byte(testSharedSecret))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := NewWorkerServer(testConfig(1), auth, hw, pool, testLogger())
+	job1.DatasetGeneration, job1.StreamKey = "test-dataset", "video"
+	job1.AssetID, job1.MediaRevision = 1, 1
+	var first []byte
+	for i, caller := range []string{"edge-a", "edge-b"} {
+		job1.SessionID, job1.JobID = int64(i+1), caller
+		job1.SourceRangeURL = fileSrv.URL + "/clip.mp4?edge=" + caller
+		job1.WindowSpec.Input = job1.SourceRangeURL
+		r := signedTranscodeRequest(t, auth, "http://worker/worker/v1/transcode/window", caller, job1, nil, time.Now().UTC())
+		w := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(w, r)
+		if w.Code != 200 || len(readAllFrames(t, bytes.NewReader(w.Body.Bytes()))) < 3 {
+			t.Fatalf("%s: bad window: %d", caller, w.Code)
+		}
+		if i == 0 {
+			first = w.Body.Bytes()
+		} else if !bytes.Equal(first, w.Body.Bytes()) {
+			t.Fatal("reused window differed")
+		}
+	}
+	if got := pool.Stats().JobsServed; got != 3 {
+		t.Fatalf("expected one additional software encode for two callers, jobs=%d", got)
+	}
+	t.Logf("Shared worker window: two callers, one additional software encode, %d bytes each", len(first))
+
 }
 
 func TestWarmPoolDemuxStreamPreCheckPreservesInputBeforeFallback(t *testing.T) {
@@ -1882,5 +1912,3 @@ func TestBuildHelperJobStartPayloadPreservesCustomGridDuration(t *testing.T) {
 		t.Fatalf("audio GridDurationMS = %d, want 2000", audPayload.GridDurationMS)
 	}
 }
-
-

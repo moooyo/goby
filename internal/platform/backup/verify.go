@@ -93,6 +93,7 @@ type verifiedBlobFile struct {
 }
 
 type verifiedBackupArchive struct {
+	Inherited           []BackupBlobManifest
 	Manifest            BackupManifest
 	EffectiveMode       string
 	TableStreamOrder    []string
@@ -120,7 +121,12 @@ type VerifyResult struct {
 // VerifyArchive performs full read-only checksum, manifest, path, and blob
 // reference-closure verification of a backup archive without mutating any state.
 func VerifyArchive(archivePath string) (VerifyResult, error) {
-	v, err := verifyBackupArchive(archivePath)
+	return VerifyArchiveWithBase(archivePath, "")
+}
+
+// VerifyArchiveWithBase verifies both archives and the combined object closure.
+func VerifyArchiveWithBase(archivePath, basePath string) (VerifyResult, error) {
+	v, err := verifyWithBase(archivePath, basePath)
 	if err != nil {
 		return VerifyResult{}, err
 	}
@@ -136,11 +142,37 @@ func VerifyArchive(archivePath string) (VerifyResult, error) {
 	}, nil
 }
 
-// verifyBackupArchive reads the entire .tar.gz archive in O(1) memory, rejecting
+func verifiedFullBase(path string) (*verifiedBackupArchive, error) {
+	v, err := verifyBackupArchive(path)
+	if err != nil {
+		return nil, fmt.Errorf("backup: verify base: %w", err)
+	}
+	if v.EffectiveMode != BackupModeFull || v.Manifest.Degraded || len(v.Manifest.MissingRebuildable) != 0 || v.Manifest.DatasetGeneration == "" {
+		return nil, errors.New("backup: base must be a complete full archive")
+	}
+	return v, nil
+}
+
+func verifyWithBase(path, basePath string) (*verifiedBackupArchive, error) {
+	if basePath == "" {
+		return verifyBackupArchive(path)
+	}
+	base, err := verifiedFullBase(basePath)
+	if err != nil {
+		return nil, err
+	}
+	return verifyParts(path, base)
+}
+
+// verifyBackupArchive streams payloads, retaining manifest and reference metadata, rejecting
 // path traversal, unknown or duplicate entries, invalid JSON rows, format
 // mismatches, table/blob SHA-256 or count discrepancies, and missing required
 // blob reference coverage before any state is mutated.
 func verifyBackupArchive(archivePath string) (*verifiedBackupArchive, error) {
+	return verifyParts(archivePath, nil)
+}
+
+func verifyParts(archivePath string, base *verifiedBackupArchive) (*verifiedBackupArchive, error) {
 	f, err := os.Open(archivePath)
 	if err != nil {
 		return nil, fmt.Errorf("restore: open archive: %w", err)
@@ -230,7 +262,17 @@ func verifyBackupArchive(archivePath string) (*verifiedBackupArchive, error) {
 	}
 
 	effectiveMode := strings.TrimSpace(manifest.Mode)
+	if effectiveMode != BackupModeDifferential && (base != nil || len(manifest.BaseKeys) > 0) {
+		return nil, errors.New("restore: unexpected base for standalone archive")
+	}
 	switch effectiveMode {
+	case BackupModeDifferential:
+		if base == nil {
+			return nil, errors.New("restore: differential archive requires --base")
+		}
+		if manifest.DatasetGeneration != base.Manifest.DatasetGeneration {
+			return nil, errors.New("restore: base dataset generation mismatch")
+		}
 	case "", BackupModeFull:
 		effectiveMode = BackupModeFull
 	case BackupModeMetadataOnly:
@@ -308,6 +350,28 @@ func verifyBackupArchive(archivePath string) (*verifiedBackupArchive, error) {
 		}
 	}
 
+	var inherited []BackupBlobManifest
+	if base != nil {
+		available := make(map[string]BackupBlobManifest, len(base.Manifest.Blobs))
+		for _, bm := range base.Manifest.Blobs {
+			available[bm.Key] = bm
+		}
+		for _, key := range manifest.BaseKeys {
+			bm, ok := available[key]
+			if !ok {
+				return nil, fmt.Errorf("restore: missing base blob %q", key)
+			}
+			if _, dup := manifestBlobs[key]; dup {
+				return nil, fmt.Errorf("restore: duplicate base key %q", key)
+			}
+			if _, referenced := refAcc.byKey[key]; !referenced {
+				return nil, fmt.Errorf("restore: unreferenced base key %q", key)
+			}
+			manifestBlobs[key] = struct{}{}
+			inherited = append(inherited, bm)
+			totalBlobBytes += bm.Size
+		}
+	}
 	// Validate declared missing rebuildable blobs.
 	declaredMissing := make(map[string]BackupMissingBlob, len(manifest.MissingRebuildable))
 	for _, mb := range manifest.MissingRebuildable {
@@ -341,14 +405,14 @@ func verifyBackupArchive(archivePath string) (*verifiedBackupArchive, error) {
 				missingReqDesc = append(missingReqDesc, fmt.Sprintf("%s (%s; cannot downgrade required blob to missing_rebuildable)", ref.Key, strings.Join(ref.Sources, ",")))
 				continue
 			}
-			if effectiveMode == BackupModeFull {
+			if effectiveMode != BackupModeMetadataOnly {
 				if _, ok := manifestBlobs[ref.Key]; !ok {
 					missingReqDesc = append(missingReqDesc, fmt.Sprintf("%s (%s)", ref.Key, strings.Join(ref.Sources, ",")))
 				}
 			}
 		} else {
 			rebuildableRefs = append(rebuildableRefs, ref)
-			if effectiveMode == BackupModeFull {
+			if effectiveMode != BackupModeMetadataOnly {
 				if _, ok := manifestBlobs[ref.Key]; !ok {
 					if _, declared := declaredMissing[ref.Key]; !declared {
 						undeclaredReb = append(undeclaredReb, fmt.Sprintf("%s (%s)", ref.Key, strings.Join(ref.Sources, ",")))
@@ -377,6 +441,7 @@ func verifyBackupArchive(archivePath string) (*verifiedBackupArchive, error) {
 
 	return &verifiedBackupArchive{
 		Manifest:            *manifest,
+		Inherited:           inherited,
 		EffectiveMode:       effectiveMode,
 		TableStreamOrder:    tableStreamOrder,
 		InCanonicalOrder:    inOrder,

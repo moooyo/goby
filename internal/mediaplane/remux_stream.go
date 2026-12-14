@@ -58,9 +58,9 @@ func (s *Service) shouldUseCachedRemuxPath(
 	audioPos int,
 	segSpec cmaf.SegmentSpec,
 	admissionLimit int64,
-) (useCached bool, knownExceeds bool) {
+) (useCached bool, knownExceeds bool, estBytes int64) {
 	if s.segments == nil || admissionLimit <= 0 {
-		return false, true
+		return false, true, 0
 	}
 	var (
 		est int64
@@ -72,17 +72,17 @@ func (s *Service) shouldUseCachedRemuxPath(
 		est, ok = idx.EstimateAudioSegmentBytes(audioPos, segSpec)
 	}
 	if ok {
-		return est <= admissionLimit, est > admissionLimit
+		return est <= admissionLimit, est > admissionLimit, est
 	}
 	if idx.Container == "mkv" {
 		if _, spanLen, hasSpan := idx.SegmentByteRange(segSpec); hasSpan && spanLen > 0 {
 			safeSpan := (admissionLimit * 3) / 4
 			if safeSpan > 0 && spanLen <= safeSpan {
-				return true, false
+				return true, false, spanLen
 			}
 		}
 	}
-	return false, false
+	return false, false, 0
 }
 
 func (s *Service) shouldUseCachedRawAudioPath(
@@ -90,22 +90,22 @@ func (s *Service) shouldUseCachedRawAudioPath(
 	audioPos int,
 	segSpec cmaf.SegmentSpec,
 	admissionLimit int64,
-) (useCached bool, knownExceeds bool) {
+) (useCached bool, knownExceeds bool, estBytes int64) {
 	if s.segments == nil || admissionLimit <= 0 {
-		return false, true
+		return false, true, 0
 	}
 	if est, ok := idx.EstimateRawAudioSegmentBytes(audioPos, segSpec); ok {
-		return est <= admissionLimit, est > admissionLimit
+		return est <= admissionLimit, est > admissionLimit, est
 	}
 	if idx.Container == "mkv" {
 		if _, spanLen, hasSpan := idx.SegmentByteRange(segSpec); hasSpan && spanLen > 0 {
 			safeSpan := (admissionLimit * 3) / 4
 			if safeSpan > 0 && spanLen <= safeSpan {
-				return true, false
+				return true, false, spanLen
 			}
 		}
 	}
-	return false, false
+	return false, false, 0
 }
 
 func (s *Service) openRemuxReaderAt(
@@ -210,7 +210,13 @@ func (s *Service) serveRemuxSegmentStreaming(
 	flusher, _ := w.(http.Flusher)
 	headersWritten := false
 	shouldPutCache := s.segments != nil && p.admissionLimit > 0 && !p.knownExceeds
-	var cacheBuf []byte
+	var (
+		cacheBuf           []byte
+		reservedCacheBytes int64
+	)
+	defer func() {
+		s.mediaInFlight.release(reservedCacheBytes)
+	}()
 
 	_, streamErr := streamFn(func(frag []byte, meta cmaf.FragmentMeta) error {
 		if err := ctx.Err(); err != nil {
@@ -223,18 +229,24 @@ func (s *Service) serveRemuxSegmentStreaming(
 			shouldPutCache = false
 		}
 		if shouldPutCache {
-			if int64(len(frag)) > p.admissionLimit-int64(len(cacheBuf)) {
+			fragLen := int64(len(frag))
+			if fragLen > p.admissionLimit-int64(len(cacheBuf)) || !s.mediaInFlight.tryReserve(fragLen) {
+				s.mediaInFlight.release(reservedCacheBytes)
+				reservedCacheBytes = 0
 				shouldPutCache = false
 				cacheBuf = nil
-			} else if cacheBuf == nil && (meta.SegmentEstimatedBytes == 0 || meta.SegmentEstimatedBytes == int64(len(frag))) {
-				// A single-fragment segment is already a private, serialized
-				// buffer. Publish only after the whole stream succeeds.
-				cacheBuf = frag
 			} else {
-				if cacheBuf == nil && meta.SegmentEstimatedBytes > 0 && meta.SegmentEstimatedBytes <= p.admissionLimit {
-					cacheBuf = make([]byte, 0, int(meta.SegmentEstimatedBytes))
+				reservedCacheBytes += fragLen
+				if cacheBuf == nil && (meta.SegmentEstimatedBytes == 0 || meta.SegmentEstimatedBytes == fragLen) {
+					// A single-fragment segment is already a private, serialized
+					// buffer. Publish only after the whole stream succeeds.
+					cacheBuf = frag
+				} else {
+					if cacheBuf == nil && meta.SegmentEstimatedBytes > 0 && meta.SegmentEstimatedBytes <= p.admissionLimit {
+						cacheBuf = make([]byte, 0, int(meta.SegmentEstimatedBytes))
+					}
+					cacheBuf = append(cacheBuf, frag...)
 				}
-				cacheBuf = append(cacheBuf, frag...)
 			}
 		}
 		if !headersWritten {
@@ -334,7 +346,13 @@ func (s *Service) serveRemuxRawAudioStreaming(
 	flusher, _ := w.(http.Flusher)
 	headersWritten := false
 	shouldPutCache := s.segments != nil && p.admissionLimit > 0 && !p.knownExceeds
-	var cacheBuf []byte
+	var (
+		cacheBuf           []byte
+		reservedCacheBytes int64
+	)
+	defer func() {
+		s.mediaInFlight.release(reservedCacheBytes)
+	}()
 
 	_, streamErr := p.cached.index.StreamRawAudioSegmentWithPolicy(ra, p.audioPos, p.segSpec, policy, func(chunk []byte, totalBytes int64) error {
 		if err := ctx.Err(); err != nil {
@@ -347,10 +365,14 @@ func (s *Service) serveRemuxRawAudioStreaming(
 			shouldPutCache = false
 		}
 		if shouldPutCache {
-			if int64(len(chunk)) > p.admissionLimit-int64(len(cacheBuf)) {
+			chunkLen := int64(len(chunk))
+			if chunkLen > p.admissionLimit-int64(len(cacheBuf)) || !s.mediaInFlight.tryReserve(chunkLen) {
+				s.mediaInFlight.release(reservedCacheBytes)
+				reservedCacheBytes = 0
 				shouldPutCache = false
 				cacheBuf = nil
 			} else {
+				reservedCacheBytes += chunkLen
 				if cacheBuf == nil && totalBytes > 0 && totalBytes <= p.admissionLimit {
 					cacheBuf = make([]byte, 0, int(totalBytes))
 				}

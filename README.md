@@ -14,6 +14,7 @@ Goby is a high-performance, protocol-neutral Linux media server built around thr
 - [Unified 32-Byte Media Framing Protocol (`mediaframe.v1`)](docs/architecture/rfc-mediaframe-v1.md)
 - [Embedded Node-Local Rust Tantivy Search & Facet Offload](docs/architecture/rfc-tantivy-search.md)
 - [Clean-Room PostgreSQL 17 & Scale Benchmarks](docs/benchmarks/clean-room-scale-benchmark.md)
+- [Execution boundaries, role isolation and capacity measurements](docs/benchmarks/execution-boundaries.md)
 - [Native API v1 & MediaPlane v1 OpenAPI](docs/api/v1-openapi.yaml)
 - [Admin API v1 OpenAPI](docs/api/admin-v1-openapi.yaml)
 

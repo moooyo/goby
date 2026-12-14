@@ -56,6 +56,9 @@ export interface User {
 export interface UsersResponse {
   users: User[];
   total: number;
+  limit: number;
+  has_more: boolean;
+  next_cursor?: string;
 }
 
 export interface CreateUserRequest {
@@ -692,12 +695,20 @@ export interface AdminV1Operations {
       200: JobsResponse;
     };
   };
-  /** List all managed users and normalized RBAC policies */
+  /** List a bounded cursor-paginated page of managed users and normalized RBAC policies */
   listUsers: {
     method: 'GET';
     path: '/admin/v1/users';
+    queryParams: {
+      q?: string;
+      role?: 'admin' | 'user';
+      status?: 'active' | 'disabled';
+      limit?: number;
+      cursor?: string;
+    };
     responses: {
       200: UsersResponse;
+      400: ErrorEnvelope;
     };
   };
   /** Create a managed user with normalized RBAC settings */

@@ -418,10 +418,12 @@ type sessionState struct {
 
 	// In-flight start tracking so concurrent cold-start requests for the same
 	// session and stream (e.g., init.mp4 + seg/0.m4s) coalesce instead of
-	// preempting each other.
+	// preempting each other, and coalesced peer demand updates waiter urgency.
 	pendingStreamKey streamIdentity
 	pendingStartSeg  int
 	pendingStartCh   chan struct{}
+	pendingDemand    int
+	waiter           *slotWaiter
 }
 
 type sessionStreamKey struct {
@@ -894,12 +896,15 @@ func (s *Scheduler) setPendingStartLocked(sess *sessionState, sKey streamIdentit
 	sess.pendingStartSeg = startSeg
 	sess.pendingStartCh = ch
 	if ch != nil {
+		sess.pendingDemand = 1
 		m := s.pendingByStream[sKey]
 		if m == nil {
 			m = make(map[*sessionState]struct{})
 			s.pendingByStream[sKey] = m
 		}
 		m[sess] = struct{}{}
+	} else {
+		sess.pendingDemand = 0
 	}
 }
 
@@ -921,6 +926,7 @@ func (s *Scheduler) clearPendingStartLocked(sess *sessionState, expectedCh chan 
 	}
 	close(sess.pendingStartCh)
 	sess.pendingStartCh = nil
+	sess.pendingDemand = 0
 }
 
 func (s *Scheduler) newPeerDetachEventLocked(

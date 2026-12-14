@@ -127,8 +127,9 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 		LibraryTargetResolver: func(resolveCtx context.Context, libraryID int64) (ingest.LibraryTarget, error) {
 			return media.ResolveLibraryTarget(resolveCtx, pools.Background, storageReg, libraryID)
 		},
-		LiveBlobKeyLister: func(listCtx context.Context) (map[string]struct{}, error) {
-			return blob.ListPGLiveBlobKeys(listCtx, pools.Background)
+		RunBlobGC: func(gcCtx context.Context, now time.Time, grace time.Duration) error {
+			_, err := blob.MarkAndSweepPG(gcCtx, pools.Background, blobStore, now, grace)
+			return err
 		},
 		ExternalSubtitleStore: media.NewPGExternalSubtitleStore(pools.Background),
 		MediaIndexStore:       media.NewPGMediaIndexStore(pools.Background),
@@ -149,6 +150,9 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 		node.ticketSigner.SetRequireAuthGen(true)
 	}
 	ok = true
+	if !node.cfg.Role.api() {
+		return node, nil
+	}
 	if err := applyEnvBootstrap(ctx, cfg, node, setupLock, libAdmin); err != nil {
 		_ = node.Close(context.Background())
 		return nil, err
@@ -215,8 +219,17 @@ func (n *Node) Start(ctx context.Context) error {
 
 	n.helperRuntime.Start(ctx)
 	n.searchRuntime.Start(ctx)
-	n.playstate.Start(ctx)
-	n.jobsRunner.Start(ctx)
+	switch n.cfg.Role {
+	case roleAll, roleAPI:
+		n.playstate.Start(ctx)
+	case roleIndex:
+		n.playstate.StartObserver(ctx)
+	case roleMaintenance:
+		n.playstate.StartRetention(ctx)
+	}
+	if n.cfg.Role.runsJobs() {
+		n.jobsRunner.Start(ctx)
+	}
 	n.startPeriodicJobs(ctx)
 
 	if addr := strings.TrimSpace(n.cfg.ListenAddr); addr != "" {
@@ -289,12 +302,17 @@ func (n *Node) Close(ctx context.Context) error {
 
 	if started {
 		n.stopPeriodicJobs()
-		n.jobsRunner.Stop()
-		n.playstate.Stop()
+		if n.cfg.Role.runsJobs() {
+			n.jobsRunner.Stop()
+		}
+		if n.cfg.Role.api() || n.cfg.Role == roleIndex || n.cfg.Role == roleMaintenance {
+			n.playstate.Stop()
+		}
 	}
 	if n.scheduler != nil {
 		addErr(n.scheduler.Close())
 	}
+	addErr(n.mediaPlane.Close())
 	addErr(n.segStack.Close(ctx))
 	addErr(n.searchRuntime.Close(ctx))
 	addErr(n.helperRuntime.Close(ctx))
@@ -330,7 +348,7 @@ func (n *Node) Close(ctx context.Context) error {
 }
 
 func (n *Node) startPeriodicJobs(ctx context.Context) {
-	runBlobGC := n.blobs != nil && n.liveBlobLister != nil && n.jobsRunner != nil
+	runBlobGC := n.cfg.Role.acceptsJob(jobs.KindBlobGC) && n.blobs != nil && n.hasBlobGC && n.jobsRunner != nil
 	runKeySync := n.keyManager.HasKeyStore()
 	if !runBlobGC && !runKeySync {
 		return

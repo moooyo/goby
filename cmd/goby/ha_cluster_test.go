@@ -1346,11 +1346,11 @@ type countingIngestRepo struct {
 	onLoad func(libraryID int64)
 }
 
-func (r *countingIngestRepo) LoadExistingAssets(_ context.Context, libraryID int64) (map[string]ingest.ExistingAsset, error) {
+func (r *countingIngestRepo) LoadExistingAssetsPage(_ context.Context, libraryID int64, prefix, after string, limit int) (ingest.ExistingAssetPage, error) {
 	if r.onLoad != nil {
 		r.onLoad(libraryID)
 	}
-	return map[string]ingest.ExistingAsset{}, nil
+	return ingest.ExistingAssetPage{Done: true}, nil
 }
 
 func (r *countingIngestRepo) UpsertBatch(_ context.Context, _ int64, _ ingest.IngestBatch) ([]ingest.UpsertedRecord, error) {
@@ -1564,22 +1564,23 @@ func makeTestMP4Asset(assetID, verID, libID int64, relPath string, size int64) c
 
 // ingest.Repository implementation
 
-func (s *memCatalogStore) LoadExistingAssets(_ context.Context, libraryID int64) (map[string]ingest.ExistingAsset, error) {
+func (s *memCatalogStore) LoadExistingAssetsPage(_ context.Context, libraryID int64, prefix, after string, limit int) (ingest.ExistingAssetPage, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	out := make(map[string]ingest.ExistingAsset)
+	var out []ingest.ExistingAsset
 	for _, a := range s.assets {
-		if a.LibraryID == libraryID && a.Status == "active" {
-			out[a.RelPath] = ingest.ExistingAsset{
+		if a.LibraryID == libraryID && a.Status == "active" && a.RelPath > after && (prefix == "" || a.RelPath == prefix || strings.HasPrefix(a.RelPath, prefix+"/")) {
+			out = append(out, ingest.ExistingAsset{
 				AssetID:       a.ID,
 				RelPath:       a.RelPath,
 				FileSize:      a.FileSize,
 				MtimeNS:       a.MtimeNS,
 				MediaRevision: a.MediaRevision,
-			}
+			})
 		}
 	}
-	return out, nil
+	sort.Slice(out, func(i, j int) bool { return out[i].RelPath < out[j].RelPath })
+	return ingest.ExistingAssetPage{Assets: out[:min(len(out), limit)], Done: len(out) <= limit}, nil
 }
 
 func (s *memCatalogStore) UpsertBatch(_ context.Context, libraryID int64, batch ingest.IngestBatch) ([]ingest.UpsertedRecord, error) {

@@ -121,6 +121,10 @@ type ResultHandler func(ctx context.Context, job Job) (json.RawMessage, error)
 
 // RunnerConfig controls the event-driven homogeneous background job runner.
 type RunnerConfig struct {
+	// AcceptKind restricts claims, never enqueues; other roles share the durable queue.
+	AcceptKind func(string) bool
+	// ClaimLimit is sampled before taking a lease. At least one worker can progress.
+	ClaimLimit  func(int) int
 	NodeID      string
 	Concurrency int
 	// PlaybackPressure is sampled before claiming work, never while holding
@@ -354,6 +358,9 @@ func (r *Runner) registeredKinds() []string {
 	defer r.mu.RUnlock()
 	kinds := make([]string, 0, len(r.handlers))
 	for k := range r.handlers {
+		if r.cfg.AcceptKind != nil && !r.cfg.AcceptKind(k) {
+			continue
+		}
 		kinds = append(kinds, k)
 	}
 	return kinds
@@ -422,11 +429,21 @@ func (r *Runner) reserveClaim() bool {
 	if r.claiming.CompareAndSwap(0, 1) {
 		return true
 	}
+	limit := r.cfg.Concurrency
 	if r.cfg.PlaybackPressure != nil && r.cfg.PlaybackPressure() {
-		return false
+		limit = 1
+	} else if r.cfg.ClaimLimit != nil {
+		limit = max(1, min(limit, r.cfg.ClaimLimit(limit)))
 	}
-	r.claiming.Add(1)
-	return true
+	for {
+		active := r.claiming.Load()
+		if int(active) >= limit {
+			return false
+		}
+		if r.claiming.CompareAndSwap(active, active+1) {
+			return true
+		}
+	}
 }
 
 func (r *Runner) workerLoop(ctx context.Context, workerID string) {

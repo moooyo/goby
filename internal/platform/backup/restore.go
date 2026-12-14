@@ -135,12 +135,12 @@ func Restore(ctx context.Context, pool *pgxpool.Pool, blobStore blob.Store, opts
 
 	// Phase 1: Full read-only verification of manifest, paths, all SHA-256 checksums,
 	// and archive blob reference closure.
-	verified, err := verifyBackupArchive(inPath)
+	verified, err := verifyWithBase(inPath, opts.BasePath)
 	if err != nil {
 		return RestoreResult{}, err
 	}
 
-	if len(verified.Manifest.Blobs) > 0 && blobStore == nil {
+	if len(verified.Manifest.Blobs)+len(verified.Inherited) > 0 && blobStore == nil {
 		return RestoreResult{}, errors.New("restore: archive contains blobs but blob store is nil")
 	}
 
@@ -167,11 +167,18 @@ func Restore(ctx context.Context, pool *pgxpool.Pool, blobStore blob.Store, opts
 
 	// Phase 2: Restore blobs write-before-commit so every DB reference resolves immediately.
 	blobsRestored := 0
-	if len(verified.Manifest.Blobs) > 0 {
-		blobsRestored, err = restoreBlobsFromArchive(ctx, inPath, blobStore, verified.Manifest.Blobs)
+	if len(verified.Inherited) > 0 {
+		blobsRestored, err = restoreBlobsFromArchive(ctx, opts.BasePath, blobStore, verified.Inherited, true)
 		if err != nil {
 			return RestoreResult{}, err
 		}
+	}
+	if len(verified.Manifest.Blobs) > 0 {
+		n, err := restoreBlobsFromArchive(ctx, inPath, blobStore, verified.Manifest.Blobs, false)
+		if err != nil {
+			return RestoreResult{}, err
+		}
+		blobsRestored += n
 	}
 
 	// Compute the authoritative set of missing rebuildable blobs against the
@@ -307,7 +314,7 @@ func Restore(ctx context.Context, pool *pgxpool.Pool, blobStore blob.Store, opts
 	}, nil
 }
 
-func restoreBlobsFromArchive(ctx context.Context, archivePath string, blobStore blob.Store, manifestBlobs []BackupBlobManifest) (int, error) {
+func restoreBlobsFromArchive(ctx context.Context, archivePath string, blobStore blob.Store, manifestBlobs []BackupBlobManifest, subset bool) (int, error) {
 	expected := make(map[string]BackupBlobManifest, len(manifestBlobs))
 	for _, bm := range manifestBlobs {
 		expected[bm.Key] = bm
@@ -343,6 +350,9 @@ func restoreBlobsFromArchive(ctx context.Context, archivePath string, blobStore 
 			continue
 		}
 		exp, ok := expected[parsed.BlobKey]
+		if !ok && subset {
+			continue
+		}
 		if !ok {
 			return restored, fmt.Errorf("restore: unexpected blob %q during restore", parsed.BlobKey)
 		}
@@ -354,6 +364,7 @@ func restoreBlobsFromArchive(ctx context.Context, archivePath string, blobStore 
 			return restored, fmt.Errorf("restore: blob %s store mismatch: got key=%s size=%d want key=%s size=%d",
 				parsed.BlobKey, gotKey, gotSize, exp.Key, exp.Size)
 		}
+		delete(expected, parsed.BlobKey)
 		restored++
 	}
 	if restored != len(manifestBlobs) {
@@ -510,6 +521,12 @@ func restoreOneTableFromReaderTx(ctx context.Context, tx pgx.Tx, table string, r
 	ident := pgx.Identifier{table}.Sanitize()
 	insertSQL := fmt.Sprintf(`INSERT INTO %s SELECT * FROM json_populate_recordset(NULL::%s, $1::json)`, ident, ident)
 
+	// Source cluster XIDs are meaningless on a restored cluster. Assign the
+	// local transaction to all restored account states, never replay old XIDs.
+	if table == "users" {
+		insertSQL = `INSERT INTO users SELECT u.* FROM jsonb_array_elements($1::jsonb) AS src(row_data)
+		CROSS JOIN LATERAL jsonb_populate_record(NULL::users, row_data || jsonb_build_object('auth_state_txid',pg_current_xact_id()::text)) AS u`
+	}
 	br := bufio.NewReaderSize(r, 64*1024)
 	var batchBuf bytes.Buffer
 	batchRows := 0

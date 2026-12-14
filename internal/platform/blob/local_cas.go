@@ -475,7 +475,7 @@ func (c *LocalCAS) PinKeys(ctx context.Context, keys []string, ttl time.Duration
 }
 
 // PinnedKeys returns all keys currently protected by unexpired pin files under
-// <root>/.pins and removes any expired or corrupt pin files left behind by
+// <root>/.pins and removes expired pin files left behind by
 // crashed processes.
 func (c *LocalCAS) PinnedKeys(ctx context.Context, now time.Time) (map[string]struct{}, error) {
 	if err := ctx.Err(); err != nil {
@@ -497,7 +497,7 @@ func (c *LocalCAS) loadAndSweepPinsLocked(now time.Time) (map[string]struct{}, e
 		}
 		return nil, fmt.Errorf("blob: read pins dir: %w", err)
 	}
-	var pinned map[string]struct{}
+	pinned := make(map[string]struct{})
 	for _, entry := range entries {
 		if entry.IsDir() {
 			continue
@@ -513,25 +513,20 @@ func (c *LocalCAS) loadAndSweepPinsLocked(now time.Time) (map[string]struct{}, e
 		if !strings.HasPrefix(name, "pin-") || !strings.HasSuffix(name, ".json") {
 			continue
 		}
-		raw, rerr := os.ReadFile(full)
-		if rerr != nil {
-			if errors.Is(rerr, os.ErrNotExist) {
-				continue
-			}
-			return nil, fmt.Errorf("blob: read pin file %s: %w", name, rerr)
-		}
-		var payload gcPinPayload
-		if jerr := json.Unmarshal(raw, &payload); jerr != nil || !payload.ExpiresAt.After(now) {
-			_ = os.Remove(full)
+		f, err := os.Open(full)
+		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
-		if pinned == nil {
-			pinned = make(map[string]struct{}, len(payload.Keys))
+		if err != nil {
+			return nil, err
 		}
-		for _, k := range payload.Keys {
-			if IsValidKey(k) {
-				pinned[k] = struct{}{}
-			}
+		expired, err := readSweepPin(f, now, pinned)
+		_ = f.Close()
+		if err != nil {
+			return nil, fmt.Errorf("blob: read pin file %s: %w", name, err)
+		}
+		if expired {
+			_ = os.Remove(full)
 		}
 	}
 	return pinned, nil
@@ -550,8 +545,8 @@ func (c *LocalCAS) deleteIfOlderThanAndUnpinned(ctx context.Context, key string,
 	defer mu.Unlock()
 
 	c.pinMu.Lock()
+	defer c.pinMu.Unlock()
 	pinned, err := c.loadAndSweepPinsLocked(now.UTC())
-	c.pinMu.Unlock()
 	if err != nil {
 		return false, false, err
 	}

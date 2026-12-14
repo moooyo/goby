@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -39,12 +40,17 @@ func newBenchStorageBackend(entries []storage.FileEntry, payloadSize int) *bench
 	for i := range payload {
 		payload[i] = byte((i*31 + 17) & 0xff)
 	}
-	byPath := make(map[string]storage.FileEntry, len(entries))
-	for _, e := range entries {
+	sorted := make([]storage.FileEntry, len(entries))
+	copy(sorted, entries)
+	slices.SortFunc(sorted, func(a, b storage.FileEntry) int {
+		return strings.Compare(a.RelPath, b.RelPath)
+	})
+	byPath := make(map[string]storage.FileEntry, len(sorted))
+	for _, e := range sorted {
 		byPath[e.RelPath] = e
 	}
 	return &benchStorageBackend{
-		entries: entries,
+		entries: sorted,
 		byPath:  byPath,
 		payload: payload,
 	}
@@ -108,15 +114,9 @@ func (b *benchStorageBackend) Close() error { return nil }
 // benchNoopRepo implements Repository, RelocationRepository, SidecarDigestRepository,
 // and JobSyncRepository with minimal overhead to isolate Scanner CPU/memory costs.
 type benchNoopRepo struct {
-	existing map[string]ExistingAsset
-	nextID   atomic.Int64
-}
-
-func (r *benchNoopRepo) LoadExistingAssets(_ context.Context, _ int64) (map[string]ExistingAsset, error) {
-	if r.existing == nil {
-		return map[string]ExistingAsset{}, nil
-	}
-	return r.existing, nil
+	sortedExisting []ExistingAsset
+	cursor         string
+	nextID         atomic.Int64
 }
 
 func (r *benchNoopRepo) UpsertBatch(_ context.Context, _ int64, batch IngestBatch) ([]UpsertedRecord, error) {
@@ -155,6 +155,59 @@ func (r *benchNoopRepo) UpdateSidecarDigests(_ context.Context, _ int64, _ []Sid
 }
 
 func (r *benchNoopRepo) MarkJobsSynced(_ context.Context, _ int64, _ []JobSyncAck) error {
+	return nil
+}
+
+func newBenchPagedRepo(captured map[string]ExistingAsset) *benchNoopRepo {
+	sorted := make([]ExistingAsset, 0, len(captured))
+	for _, a := range captured {
+		sorted = append(sorted, a)
+	}
+	slices.SortFunc(sorted, func(a, b ExistingAsset) int {
+		return strings.Compare(a.RelPath, b.RelPath)
+	})
+	return &benchNoopRepo{sortedExisting: sorted}
+}
+
+func (r *benchNoopRepo) LoadExistingAssetsPage(_ context.Context, _ int64, prefix, afterRelPath string, limit int) (ExistingAssetPage, error) {
+	if limit <= 0 {
+		limit = defaultScanDBPageSize
+	}
+	startIdx := 0
+	if afterRelPath != "" {
+		idx, found := slices.BinarySearchFunc(r.sortedExisting, afterRelPath, func(a ExistingAsset, target string) int {
+			return strings.Compare(a.RelPath, target)
+		})
+		if found {
+			idx++
+		}
+		startIdx = idx
+	}
+	out := make([]ExistingAsset, 0, min(limit, len(r.sortedExisting)-startIdx))
+	for i := startIdx; i < len(r.sortedExisting); i++ {
+		a := r.sortedExisting[i]
+		if prefix != "" && !matchesRelPathPrefix(a.RelPath, prefix) {
+			continue
+		}
+		out = append(out, a)
+		if len(out) == limit {
+			done := i+1 >= len(r.sortedExisting)
+			var next string
+			if !done {
+				next = a.RelPath
+			}
+			return ExistingAssetPage{Assets: out, NextCursor: next, Done: done}, nil
+		}
+	}
+	return ExistingAssetPage{Assets: out, Done: true}, nil
+}
+
+func (r *benchNoopRepo) LoadScanCursor(_ context.Context, _ int64) (string, error) {
+	return r.cursor, nil
+}
+
+func (r *benchNoopRepo) SaveScanCursor(_ context.Context, _ int64, cursor string) error {
+	r.cursor = cursor
 	return nil
 }
 
@@ -304,17 +357,17 @@ func BenchmarkScanLibraryColdLargeTV(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		repo := &benchNoopRepo{}
 		q := &benchNoopQueue{}
-		scanner := NewScanner(repo, q, nil, nil, ScannerConfig{Workers: 8, BatchSize: 512})
+		scanner := NewScanner(repo, q, nil, nil, ScannerConfig{Workers: 8, BatchSize: 512, PartitionSize: 1024, DBPageSize: 1024})
 		st, err := scanner.ScanLibrary(ctx, LibraryTarget{
 			LibraryID: 1,
 			Kind:      LibraryKindTV,
 			Backend:   backend,
 		})
 		if err != nil {
-			b.Fatalf("ScanLibrary: %v", err)
+			b.Fatalf("ScanLibrary partitioned cold: %v", err)
 		}
-		if st.Upserted != 4000 {
-			b.Fatalf("Upserted = %d, want 4000", st.Upserted)
+		if st.Upserted != 4000 || !st.CompleteEnumeration {
+			b.Fatalf("unexpected partitioned cold stats: %+v", st)
 		}
 	}
 }
@@ -331,23 +384,23 @@ func BenchmarkScanLibraryWarmLargeTV(b *testing.B) {
 	if _, err := seedScanner.ScanLibrary(ctx, LibraryTarget{LibraryID: 1, Kind: LibraryKindTV, Backend: backend}); err != nil {
 		b.Fatalf("seed scan: %v", err)
 	}
+	paged := newBenchPagedRepo(capRepo.captured)
 
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		repo := &benchNoopRepo{existing: capRepo.captured}
 		q := &benchNoopQueue{}
-		scanner := NewScanner(repo, q, nil, nil, ScannerConfig{Workers: 8, BatchSize: 512})
+		scanner := NewScanner(paged, q, nil, nil, ScannerConfig{Workers: 8, BatchSize: 512, PartitionSize: 1024, DBPageSize: 1024})
 		st, err := scanner.ScanLibrary(ctx, LibraryTarget{
 			LibraryID: 1,
 			Kind:      LibraryKindTV,
 			Backend:   backend,
 		})
 		if err != nil {
-			b.Fatalf("ScanLibrary warm: %v", err)
+			b.Fatalf("ScanLibrary partitioned warm: %v", err)
 		}
-		if st.UnchangedSkipped != 4000 || st.JobsEnqueued != 0 {
-			b.Fatalf("unexpected warm stats: %+v", st)
+		if st.UnchangedSkipped != 4000 || st.JobsEnqueued != 0 || !st.CompleteEnumeration {
+			b.Fatalf("unexpected partitioned warm stats: %+v", st)
 		}
 	}
 }
@@ -365,10 +418,10 @@ func BenchmarkScanLibraryWarmFlatDirWithSidecars(b *testing.B) {
 		b.Fatalf("seed scan: %v", err)
 	}
 
+	repo := newBenchPagedRepo(capRepo.captured)
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		repo := &benchNoopRepo{existing: capRepo.captured}
 		q := &benchNoopQueue{}
 		scanner := NewScanner(repo, q, nil, nil, ScannerConfig{Workers: 8, BatchSize: 512})
 		st, err := scanner.ScanLibrary(ctx, LibraryTarget{

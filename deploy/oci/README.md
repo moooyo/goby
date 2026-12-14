@@ -54,6 +54,25 @@ docker buildx build --platform linux/amd64,linux/arm64 \
 - x86_64-only Intel QSV packages (`intel-media-va-driver`, `libvpl2`, `libmfx-gen1.2`) are guarded by `ARG TARGETARCH` and automatically skipped on `arm64` builds.
 - `deploy/oci/seccomp.amd.json` includes `"SCMP_ARCH_AARCH64"` alongside x86 architectures so confined GPU/container profiles load cleanly on ARM64 Linux hosts.
 
+## Work placement and storage budgets
+
+Single-node deployments use `GOBY_NODE_ROLE=all` by default. For a split deployment, pass the variable into each **server container**, not just the Compose interpolation environment. Assign unique node IDs, a shared PostgreSQL primary, matching signing configuration, the same media and CAS namespace, and separate local search and segment-cache directories. Start an API-capable node first for bootstrap. The role controls placement, not authorization.
+
+| Role | Routes and work |
+| --- | --- |
+| `all` | Default API, optional UI and Emby, media, local search and all jobs. |
+| `api` | Full HTTP surface and local search, including Emby if enabled. Enqueues but does not claim jobs. |
+| `delivery` | `/media/v1/` only; no local search index or live playback replication. Keep each asset on one delivery replica for local download admission. |
+| `index` | Native GET/HEAD search and library item lists, local Tantivy projection and durable playstate overlay. Health stays unavailable until search is ready. |
+| `ingest` | Scan, probe, metadata import, index and derived-media jobs. |
+| `maintenance` | Metadata exports, blob GC and playback retention. |
+
+All roles expose `/healthz`. The last two expose no application routes. Without `all`, keep both job roles running. Route `/api/v1/search` and `/api/v1/libraries/{id}/items` at ingress if using dedicated index replicas; the API does not forward queries. Do not split Emby paths this way. `goby-worker` remains a separate compute process. Use the same release across roles and workers. See [execution boundaries](../../docs/benchmarks/execution-boundaries.md) for test scope and limits.
+
+Per server, `GOBY_ORIGIN_INFLIGHT_MB` (32 MiB), `GOBY_ORIGIN_REQUESTS` (16 foreground origin reads) and `GOBY_REMUX_INFLIGHT_MB` (64 MiB) accept positive integers. These are not total process memory limits or client parallel-download settings. Provision writable local temporary space for scan spills and GC marks (32 bytes per live CAS key plus filesystem overhead). GC fails closed on unreadable marks, malformed protection records or more than 65,536 distinct live pins; retry after active backups complete. Do not remove live pins to force collection.
+
+**Pre-GA schema boundary:** the new baseline requires `users.auth_state_txid` and the associated indexes. Do not roll this binary onto a previously initialized schema. Preserve the old database and CAS, rehearse a logical restore onto an isolated fresh baseline, then use an offline cutover. Restore stamps account-state rows with local transaction IDs. Restoring changes the dataset generation; take a new full backup before creating differentials.
+
 ## Multi-Node HA with Standalone Frontends & Reverse Proxy / TLS
 
 ### Multi-Container Compose (Split Frontends + Worker Pool)
@@ -202,6 +221,18 @@ docker compose -f deploy/oci/compose.single-node.yaml run --rm \
 
 - `goby backup` reads `GOBY_DATABASE_URL` and `GOBY_BLOB_DIR` (or explicit `--database-url` / `--blob-dir` flags) and captures a consistent `REPEATABLE READ` PostgreSQL snapshot alongside referenced CAS blobs (`--include-blobs=true` by default) and SHA-256 manifest checksums (`goby.backup.v1`).
 - Keep a separate encrypted copy of `/var/lib/goby/blobs/.goby-secrets.json` (or your `GOBY_TICKET_KEYS` / `GOBY_WORKER_SHARED_KEYS`) if you want existing client media tickets to remain valid immediately after restore.
+
+### Differential CAS backups
+
+Keep a complete, non-degraded full archive from the same dataset generation. Using the same mounts and database settings as above, run:
+
+```bash
+goby backup --out /backups/full.tar.gz
+goby backup --base /backups/full.tar.gz --out /backups/delta.tar.gz
+goby verify-backup --base /backups/full.tar.gz --in /backups/delta.tar.gz
+```
+
+Retain both files. For an **empty, offline** target following the restore procedure below, use `goby restore --base /backups/full.tar.gz --in /backups/delta.tar.gz`. Each differential contains a complete current logical table snapshot and only the referenced CAS objects absent from the base. Verification reads the full base and checks combined reference coverage before restore writes. Objects referenced only by the old snapshot are not restored. This is not WAL replay or a chain of differentials. The 64 MiB manifest limit still applies; verification retains object and reference metadata in memory.
 
 ### Verifying an archive
 

@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -63,6 +64,28 @@ func TestPG17Population(t *testing.T) {
 		runtime.ReadMemStats(&after)
 		t.Logf("POP phase=%s users=%d states=%d history=%d alloc=%d wall_us=%d", phase, n, svc.RevocationCache().UserStateLen(), depth*64, after.TotalAlloc-before.TotalAlloc, elapsed.Microseconds())
 	}
+	// The list endpoint must not load unrelated accounts or their grants.
+	for _, prefix := range []string{"", "ViEwEr-9"} {
+		filter := identity.ListUsersFilter{Query: prefix, Limit: 50}
+		seen := map[int64]bool{}
+		stop := benchCPUPhase(t, "directory")
+		start := time.Now()
+		for range 10 {
+			page, err := svc.ListUsersPage(ctx, filter)
+			if err != nil || len(page.Users) != filter.Limit || !page.HasMore || page.NextCursor == "" {
+				t.Fatalf("page size=%d more=%t %v", len(page.Users), page.HasMore, err)
+			}
+			for _, user := range page.Users {
+				if seen[user.ID] || !strings.HasPrefix(user.Username, strings.ToLower(prefix)) {
+					t.Fatalf("wrong directory result %d", user.ID)
+				}
+				seen[user.ID] = true
+			}
+			filter.Cursor = page.NextCursor
+		}
+		stop()
+		t.Logf("DIRECTORY filtered=%t pages=10 rows=%d wall_us=%d", prefix != "", len(seen), time.Since(start).Microseconds())
+	}
 	if dense {
 		if got := svc.RevocationCache().UserStateLen(); got != n {
 			t.Fatalf("dense snapshot: %d", got)
@@ -85,10 +108,28 @@ func TestPG17Population(t *testing.T) {
 	check(3, false)
 	cache.Record(identity.RevocationEntry{Scope: identity.RevocationUser, TargetID: 4, ExpiresAt: time.Now().Add(time.Hour)})
 	check(4, true)
-	exec(`UPDATE users SET auth_gen=2 WHERE id=3`)
+	// The older transaction commits after the next reconciliation snapshot.
+	// Advancing to the highest observed XID would silently skip its update.
+	late, err := db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer late.Rollback(ctx)
+	if _, err := late.Exec(ctx, `UPDATE users SET auth_gen=2,auth_state_txid=pg_current_xact_id() WHERE id=5`); err != nil {
+		t.Fatal(err)
+	}
+	exec(`UPDATE users SET auth_gen=2,auth_state_txid=pg_current_xact_id() WHERE id=3`)
 	if err := svc.WarmRevocations(ctx); err != nil {
 		t.Fatal(err)
 	}
 	check(3, true)
 	check(4, false)
+	check(5, false)
+	if err := late.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.WarmRevocations(ctx); err != nil {
+		t.Fatal(err)
+	}
+	check(5, true)
 }

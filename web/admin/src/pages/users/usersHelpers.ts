@@ -64,6 +64,53 @@ export function formatTimestamp(iso: string): string {
   return new Date(parsed).toLocaleString();
 }
 
+export const DEFAULT_USERS_PAGE_SIZE = 50;
+export const USERS_PAGE_SIZE_OPTIONS = [25, 50, 100] as const;
+
+export interface UsersPaginationState {
+  cursorStack: string[];
+  pageIndex: number;
+}
+
+export function initialUsersPaginationState(): UsersPaginationState {
+  return { cursorStack: [''], pageIndex: 0 };
+}
+
+export function currentUsersCursor(state: UsersPaginationState): string {
+  return state.cursorStack[state.pageIndex] ?? '';
+}
+
+export function advanceUsersPage(
+  state: UsersPaginationState,
+  nextCursor: string,
+): UsersPaginationState {
+  const trimmed = nextCursor.trim();
+  if (!trimmed) {
+    return state;
+  }
+  const nextIndex = state.pageIndex + 1;
+  const nextStack = state.cursorStack.slice(0, nextIndex);
+  nextStack.push(trimmed);
+  return {
+    cursorStack: nextStack,
+    pageIndex: nextIndex,
+  };
+}
+
+export function retreatUsersPage(state: UsersPaginationState): UsersPaginationState {
+  if (state.pageIndex <= 0) {
+    return state;
+  }
+  return {
+    cursorStack: state.cursorStack,
+    pageIndex: state.pageIndex - 1,
+  };
+}
+
+export function hasActiveUserFilters(query: string, role: string, status: string): boolean {
+  return query.trim().length > 0 || role.trim().length > 0 || status.trim().length > 0;
+}
+
 export function ratingPresetValue(raw: string): string {
   const trimmed = raw.trim();
   if (PARENTAL_RATING_PRESETS.some((p) => p.value === trimmed)) {

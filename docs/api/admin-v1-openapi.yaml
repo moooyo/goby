@@ -199,14 +199,50 @@ paths:
   /admin/v1/users:
     get:
       operationId: listUsers
-      summary: List all managed users and normalized RBAC policies
+      summary: List a bounded cursor-paginated page of managed users and normalized RBAC policies
+      parameters:
+        - name: q
+          in: query
+          description: Optional case-insensitive username prefix filter
+          schema:
+            type: string
+        - name: role
+          in: query
+          description: Optional role filter
+          schema:
+            type: string
+            enum: [admin, user]
+        - name: status
+          in: query
+          description: Optional account status filter
+          schema:
+            type: string
+            enum: [active, disabled]
+        - name: limit
+          in: query
+          description: Maximum number of users to return (default 50, max 200)
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+        - name: cursor
+          in: query
+          description: Opaque pagination cursor returned as next_cursor by the previous page
+          schema:
+            type: string
       responses:
         '200':
-          description: User list
+          description: Bounded user page
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/UsersResponse'
+        '400':
+          description: Invalid query filter, limit, or pagination cursor
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
     post:
       operationId: createUser
       summary: Create a managed user with normalized RBAC settings
@@ -1328,7 +1364,7 @@ components:
           format: date-time
     UsersResponse:
       type: object
-      required: [users, total]
+      required: [users, total, limit, has_more]
       properties:
         users:
           type: array
@@ -1336,6 +1372,12 @@ components:
             $ref: '#/components/schemas/User'
         total:
           type: integer
+        limit:
+          type: integer
+        has_more:
+          type: boolean
+        next_cursor:
+          type: string
     CreateUserRequest:
       type: object
       required: [username, password]

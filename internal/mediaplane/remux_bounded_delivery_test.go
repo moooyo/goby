@@ -1490,20 +1490,24 @@ func TestRemuxBoundedDelivery_MidStreamFailureAbortsHTTPNeverFalseEOS(t *testing
 }
 
 type conditionalFailMKVRA struct {
-	base      *mpVirtualMKVRA
-	armAt     int64
-	failAfter int64
-	failErr   error
-	armed     atomic.Bool
+	base       *mpVirtualMKVRA
+	armAt      int64
+	failAfter  int64
+	failErr    error
+	reachedEnd atomic.Bool
+	armed      atomic.Bool
 }
 
 func (c *conditionalFailMKVRA) ReadAt(p []byte, off int64) (int, error) {
 	if c.armed.Load() && off >= c.failAfter {
 		return 0, c.failErr
 	}
+	if c.reachedEnd.Load() && off < c.failAfter {
+		c.armed.Store(true)
+	}
 	n, err := c.base.ReadAt(p, off)
 	if off+int64(n) >= c.armAt {
-		c.armed.Store(true)
+		c.reachedEnd.Store(true)
 	}
 	return n, err
 }

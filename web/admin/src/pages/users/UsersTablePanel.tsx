@@ -1,13 +1,26 @@
 import { Fragment } from 'react';
 import { formatBitrate, formatParentalRatingLabel } from '../../api/adminClient';
-import type { AdminUser, LibrarySummary, UserSession } from '../../api/adminClient';
-import { formatTimestamp } from './usersHelpers';
+import type {
+  AdminUser,
+  LibrarySummary,
+  UserRole,
+  UserSession,
+  UserStatusFilter,
+} from '../../api/adminClient';
+import { formatTimestamp, USERS_PAGE_SIZE_OPTIONS } from './usersHelpers';
 
 export interface UsersTablePanelProps {
   users: AdminUser[];
   libraries: LibrarySummary[];
   currentUserId: number;
   loading: boolean;
+  searchInput: string;
+  roleFilter: UserRole | '';
+  statusFilter: UserStatusFilter | '';
+  pageSize: number;
+  pageIndex: number;
+  hasMore: boolean;
+  hasFilters: boolean;
   editingUserId: number | null;
   resetPasswordUserId: number | null;
   expandedSessionsUserId: number | null;
@@ -15,6 +28,14 @@ export interface UsersTablePanelProps {
   loadingSessionsUserId: number | null;
   revokingSessionId: number | null;
   togglingUserId: number | null;
+  onSearchInputChange: (nextValue: string) => void;
+  onRoleFilterChange: (nextValue: UserRole | '') => void;
+  onStatusFilterChange: (nextValue: UserStatusFilter | '') => void;
+  onPageSizeChange: (nextSize: number) => void;
+  onClearFilters: () => void;
+  onFirstPage: () => void;
+  onPrevPage: () => void;
+  onNextPage: () => void;
   onStartEditPolicy: (user: AdminUser) => void;
   onStartResetPassword: (user: AdminUser) => void;
   onToggleSessionsPanel: (userId: number) => void;
@@ -46,6 +67,13 @@ export function UsersTablePanel({
   libraries,
   currentUserId,
   loading,
+  searchInput,
+  roleFilter,
+  statusFilter,
+  pageSize,
+  pageIndex,
+  hasMore,
+  hasFilters,
   editingUserId,
   resetPasswordUserId,
   expandedSessionsUserId,
@@ -53,6 +81,14 @@ export function UsersTablePanel({
   loadingSessionsUserId,
   revokingSessionId,
   togglingUserId,
+  onSearchInputChange,
+  onRoleFilterChange,
+  onStatusFilterChange,
+  onPageSizeChange,
+  onClearFilters,
+  onFirstPage,
+  onPrevPage,
+  onNextPage,
   onStartEditPolicy,
   onStartResetPassword,
   onToggleSessionsPanel,
@@ -61,22 +97,100 @@ export function UsersTablePanel({
   onEnableUser,
   onRequestDisableUser,
 }: UsersTablePanelProps) {
+  const pageNumber = pageIndex + 1;
+  const showPagination = pageIndex > 0 || hasMore || users.length > 0;
+  const titleSuffix =
+    pageIndex === 0 && !hasMore
+      ? `(${users.length})`
+      : `(Page ${pageNumber} · ${users.length} shown${hasMore ? '+' : ''})`;
+
   return (
     <div className="panel">
       <div className="panel-header">
         <div>
-          <h2 className="panel-title">Managed Users ({users.length})</h2>
+          <h2 className="panel-title">Managed Users {titleSuffix}</h2>
           <p className="panel-subtitle">
-            Edit RBAC policies, inspect active sessions, reset passwords, or disable/re-enable
-            accounts.
+            Server-paginated RBAC directory. Filter by username prefix, role, or account status.
           </p>
+        </div>
+        {hasFilters && (
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            onClick={onClearFilters}
+            disabled={loading}
+          >
+            Clear Filters
+          </button>
+        )}
+      </div>
+
+      <div className="diag-filters-bar">
+        <div className="field diag-filter-search">
+          <label htmlFor="users-search-input">Search Username</label>
+          <input
+            id="users-search-input"
+            type="search"
+            className="search-input diag-search-box"
+            placeholder="Filter by username prefix..."
+            value={searchInput}
+            onChange={(e) => onSearchInputChange(e.target.value)}
+          />
+        </div>
+
+        <div className="field diag-filter-field">
+          <label htmlFor="users-role-filter">Role</label>
+          <select
+            id="users-role-filter"
+            value={roleFilter}
+            onChange={(e) => onRoleFilterChange(e.target.value as UserRole | '')}
+          >
+            <option value="">All Roles</option>
+            <option value="admin">Admin</option>
+            <option value="user">User</option>
+          </select>
+        </div>
+
+        <div className="field diag-filter-field">
+          <label htmlFor="users-status-filter">Status</label>
+          <select
+            id="users-status-filter"
+            value={statusFilter}
+            onChange={(e) => onStatusFilterChange(e.target.value as UserStatusFilter | '')}
+          >
+            <option value="">All Statuses</option>
+            <option value="active">Active</option>
+            <option value="disabled">Disabled</option>
+          </select>
+        </div>
+
+        <div className="field diag-filter-field">
+          <label htmlFor="users-limit-select">Page Size</label>
+          <select
+            id="users-limit-select"
+            value={String(pageSize)}
+            onChange={(e) => {
+              const parsed = Number.parseInt(e.target.value, 10);
+              if (Number.isFinite(parsed) && parsed > 0) {
+                onPageSizeChange(parsed);
+              }
+            }}
+          >
+            {USERS_PAGE_SIZE_OPTIONS.map((size) => (
+              <option key={size} value={String(size)}>
+                {size} per page
+              </option>
+            ))}
+          </select>
         </div>
       </div>
 
       {loading && users.length === 0 ? (
         <div className="empty-state">Loading users...</div>
       ) : users.length === 0 ? (
-        <div className="empty-state">No users returned.</div>
+        <div className="empty-state">
+          {hasFilters ? 'No users match the current search or filter.' : 'No users returned.'}
+        </div>
       ) : (
         <div className="table-wrap">
           <table className="data-table">
@@ -293,6 +407,43 @@ export function UsersTablePanel({
               })}
             </tbody>
           </table>
+        </div>
+      )}
+
+      {showPagination && (
+        <div className="diag-pagination" role="navigation" aria-label="Users pagination">
+          <span className="muted-mono">
+            Page {pageNumber} · Showing {users.length} user(s)
+            {hasMore ? ' · More available' : ' · End of results'}
+          </span>
+          <div className="action-row">
+            {pageIndex > 1 && (
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                disabled={loading}
+                onClick={onFirstPage}
+              >
+                First
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              disabled={pageIndex === 0 || loading}
+              onClick={onPrevPage}
+            >
+              Previous
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              disabled={!hasMore || loading}
+              onClick={onNextPage}
+            >
+              Next
+            </button>
+          </div>
         </div>
       )}
     </div>

@@ -6,77 +6,65 @@ import (
 	"strings"
 )
 
-// Keep ServeContent authoritative for conditional requests and range parsing.
-// A single bounded or suffix probe is only an I/O hint. Round to 64 KiB so
-// tiny probes cannot fill the cache with millions of entries. A tail probe
-// uses a full quantum ending at EOF. Sequential requests retain large blocks.
-const probeQuantum int64 = 64 << 10
-
-type probeReader struct {
-	*BlockCachedReaderAt
-	start, end int64
-}
-
-func directProbe(reader *BlockCachedReaderAt, r *http.Request) *probeReader {
-	if r == nil || r.Method != http.MethodGet || r.Header.Get("If-Range") != "" || reader.size <= reader.cache.blockSize || reader.cache.blockSize <= 4*probeQuantum {
-		return nil
+// applyDirectRangeHint attaches an HTTP Range I/O hint to a BlockCachedReaderAt
+// while leaving http.ServeContent authoritative for conditional requests,
+// If-Range validation, multipart ranges, HEAD responses, and 416 handling.
+//
+// Full GETs and open-ended ranges (bytes=N-) stream sequentially in full
+// aligned extents. Single bounded and suffix ranges size origin reads smoothly
+// to the exact aligned pages covering [start, end) without a fixed probe-size
+// cliff, and automatically ramp up when consecutive requests advance
+// sequentially across the file.
+func applyDirectRangeHint(reader *BlockCachedReaderAt, r *http.Request, download bool) {
+	if reader == nil || reader.size <= 0 {
+		return
 	}
-	value, ok := strings.CutPrefix(r.Header.Get("Range"), "bytes=")
-	if !ok {
-		return nil
+	if download {
+		reader.setNoPromote(true)
 	}
-	first, last, ok := strings.Cut(value, "-")
+	if r == nil || r.Method != http.MethodGet {
+		return
+	}
+	rawRange := strings.TrimSpace(r.Header.Get("Range"))
+	if rawRange == "" || r.Header.Get("If-Range") != "" {
+		reader.setRangeHint(0, reader.size, true)
+		return
+	}
+	value, ok := strings.CutPrefix(rawRange, "bytes=")
 	if !ok {
-		return nil
+		return
+	}
+	if strings.Contains(value, ",") {
+		// Multipart ranges: keep per-subrange demand tight without forcing full blocks.
+		return
+	}
+	first, last, ok := strings.Cut(strings.TrimSpace(value), "-")
+	if !ok {
+		return
+	}
+	first = strings.TrimSpace(first)
+	last = strings.TrimSpace(last)
+	if first == "" {
+		tail, err := strconv.ParseInt(last, 10, 64)
+		if err != nil || tail <= 0 {
+			return
+		}
+		start := max(int64(0), reader.size-tail)
+		reader.setRangeHint(start, reader.size, false)
+		return
+	}
+	start, err := strconv.ParseInt(first, 10, 64)
+	if err != nil || start < 0 || start >= reader.size {
+		return
+	}
+	if last == "" {
+		reader.setRangeHint(start, reader.size, true)
+		return
 	}
 	tail, err := strconv.ParseInt(last, 10, 64)
-	if err != nil || tail < 0 {
-		return nil
+	if err != nil || tail < start {
+		return
 	}
-	var start, end int64
-	if first == "" {
-		if tail == 0 || tail > reader.size {
-			return nil
-		}
-		start, end = reader.size-tail, reader.size
-	} else {
-		start, err = strconv.ParseInt(first, 10, 64)
-		if err != nil || start < 0 || start >= reader.size || tail < start {
-			return nil
-		}
-		end = min(tail, reader.size-1) + 1
-	}
-	if end-start > 2*probeQuantum {
-		return nil
-	}
-	return &probeReader{reader, start, end}
-}
-
-func (r *probeReader) ReadAt(p []byte, off int64) (int, error) {
-	if off < r.start || off >= r.end || int64(len(p)) > r.end-off || len(p) == 0 {
-		return r.BlockCachedReaderAt.ReadAt(p, off)
-	}
-	// Never replace a resident full block with a redundant origin request.
-	bs := r.cache.blockSize
-	if data, ok := r.cache.get(makeBlockKey(r.assetID, r.mediaRevision, r.relPath, off/bs)); ok && off%bs < int64(len(data)) {
-		n := copy(p, data[off%bs:])
-		if n == len(p) {
-			return n, nil
-		}
-		if off%bs+int64(n) == bs {
-			if next, ok := r.cache.get(makeBlockKey(r.assetID, r.mediaRevision, r.relPath, off/bs+1)); ok && len(next) >= len(p)-n {
-				return n + copy(p[n:], next), nil
-			}
-		}
-	}
-	start := r.start - r.start%probeQuantum
-	length := ((r.end - start + probeQuantum - 1) / probeQuantum) * probeQuantum
-	start = min(start, r.size-length)
-	key := makeBlockKey(r.assetID, r.mediaRevision, r.relPath, start)
-	key.probeBytes = int32(length)
-	data, err := r.loadBlock(key)
-	if err != nil {
-		return 0, err
-	}
-	return copy(p, data[off-start:]), nil
+	end := min(tail, reader.size-1) + 1
+	reader.setRangeHint(start, end, false)
 }

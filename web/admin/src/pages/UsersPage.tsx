@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { AdminApiError } from '../api/adminClient';
 import type {
@@ -6,7 +6,9 @@ import type {
   AdminUser,
   LibrarySummary,
   UpdateUserPolicyRequest,
+  UserRole,
   UserSession,
+  UserStatusFilter,
 } from '../api/adminClient';
 import { useToast } from '../components/ToastStack';
 import { buildUserPolicyUpdateRequest } from '../lib/adminHelpers';
@@ -16,8 +18,20 @@ import { UserEditPolicyPanel } from './users/UserEditPolicyPanel';
 import { UserManualRevokePanel } from './users/UserManualRevokePanel';
 import { UserResetPasswordPanel } from './users/UserResetPasswordPanel';
 import { UsersTablePanel } from './users/UsersTablePanel';
-import { userToPolicyDraft } from './users/usersHelpers';
-import type { PendingUserConfirm, PolicyDraft } from './users/usersHelpers';
+import {
+  advanceUsersPage,
+  currentUsersCursor,
+  DEFAULT_USERS_PAGE_SIZE,
+  hasActiveUserFilters,
+  initialUsersPaginationState,
+  retreatUsersPage,
+  userToPolicyDraft,
+} from './users/usersHelpers';
+import type {
+  PendingUserConfirm,
+  PolicyDraft,
+  UsersPaginationState,
+} from './users/usersHelpers';
 
 export interface UsersPageProps {
   client: AdminClient;
@@ -33,6 +47,17 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+
+  // Server-side search, filters, and cursor pagination state
+  const [searchInput, setSearchInput] = useState('');
+  const [debouncedQuery, setDebouncedQuery] = useState('');
+  const [roleFilter, setRoleFilter] = useState<UserRole | ''>('');
+  const [statusFilter, setStatusFilter] = useState<UserStatusFilter | ''>('');
+  const [pageSize, setPageSize] = useState<number>(DEFAULT_USERS_PAGE_SIZE);
+  const [pagination, setPagination] = useState<UsersPaginationState>(initialUsersPaginationState);
+  const [hasMore, setHasMore] = useState(false);
+  const [nextCursor, setNextCursor] = useState('');
+  const usersReqSeqRef = useRef(0);
 
   // Selected user policy editor
   const [editingUser, setEditingUser] = useState<AdminUser | null>(null);
@@ -79,56 +104,130 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
     [pushToast],
   );
 
-  const loadData = useCallback(async () => {
-    setLoading(true);
-    setError(null);
+  // Debounce username prefix search input and reset cursor to page 1 on query changes.
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      const next = searchInput.trim();
+      setDebouncedQuery((prev) => {
+        if (prev === next) {
+          return prev;
+        }
+        setPagination(initialUsersPaginationState());
+        setExpandedSessionsUserId(null);
+        return next;
+      });
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [searchInput]);
+
+  const activeCursor = currentUsersCursor(pagination);
+
+  const loadLibraries = useCallback(async () => {
     setLibrariesError(null);
     try {
-      const [usersSettled, libsSettled] = await Promise.allSettled([
-        client.listUsers(),
-        client.listLibraries(),
-      ]);
-
-      if (
-        (usersSettled.status === 'rejected' &&
-          usersSettled.reason instanceof AdminApiError &&
-          usersSettled.reason.status === 401) ||
-        (libsSettled.status === 'rejected' &&
-          libsSettled.reason instanceof AdminApiError &&
-          libsSettled.reason.status === 401)
-      ) {
+      const res = await client.listLibraries();
+      setLibraries(res.libraries);
+    } catch (err: unknown) {
+      if (err instanceof AdminApiError && err.status === 401) {
         onUnauthorized();
         return;
       }
-
-      if (usersSettled.status === 'fulfilled') {
-        setUsers(usersSettled.value.users);
-      } else {
-        setError(
-          usersSettled.reason instanceof Error
-            ? usersSettled.reason.message
-            : 'Failed to load users.',
-        );
-      }
-
-      if (libsSettled.status === 'fulfilled') {
-        setLibraries(libsSettled.value.libraries);
-        setLibrariesError(null);
-      } else {
-        setLibrariesError(
-          libsSettled.reason instanceof Error
-            ? libsSettled.reason.message
-            : 'Failed to load libraries.',
-        );
-      }
-    } finally {
-      setLoading(false);
+      setLibrariesError(err instanceof Error ? err.message : 'Failed to load libraries.');
     }
   }, [client, onUnauthorized]);
 
+  const loadUsersPage = useCallback(
+    async (opts?: { silent?: boolean }) => {
+      const reqSeq = ++usersReqSeqRef.current;
+      if (!opts?.silent) {
+        setLoading(true);
+        setError(null);
+      }
+      try {
+        const res = await client.listUsers({
+          q: debouncedQuery || undefined,
+          role: roleFilter || undefined,
+          status: statusFilter || undefined,
+          limit: pageSize,
+          cursor: activeCursor || undefined,
+        });
+        if (reqSeq !== usersReqSeqRef.current) {
+          return;
+        }
+        const pageUsers = res.users ?? [];
+        if (pageUsers.length === 0 && pagination.pageIndex > 0) {
+          // Current page emptied after a mutation/filter change; step back cleanly.
+          setPagination((prev) => retreatUsersPage(prev));
+          return;
+        }
+        setUsers(pageUsers);
+        setHasMore(Boolean(res.has_more));
+        setNextCursor(res.next_cursor ?? '');
+      } catch (err: unknown) {
+        if (reqSeq !== usersReqSeqRef.current) {
+          return;
+        }
+        if (err instanceof AdminApiError && err.status === 401) {
+          onUnauthorized();
+          return;
+        }
+        setError(err instanceof Error ? err.message : 'Failed to load users.');
+      } finally {
+        if (reqSeq === usersReqSeqRef.current && !opts?.silent) {
+          setLoading(false);
+        }
+      }
+    },
+    [
+      activeCursor,
+      client,
+      debouncedQuery,
+      onUnauthorized,
+      pageSize,
+      pagination.pageIndex,
+      roleFilter,
+      statusFilter,
+    ],
+  );
+
   useEffect(() => {
-    void loadData();
-  }, [loadData]);
+    void loadLibraries();
+  }, [loadLibraries]);
+
+  useEffect(() => {
+    void loadUsersPage();
+  }, [loadUsersPage]);
+
+  const handleRefreshAll = useCallback(async () => {
+    await Promise.all([loadUsersPage(), loadLibraries()]);
+  }, [loadLibraries, loadUsersPage]);
+
+  function handleRoleFilterChange(next: UserRole | '') {
+    setRoleFilter(next);
+    setPagination(initialUsersPaginationState());
+    setExpandedSessionsUserId(null);
+  }
+
+  function handleStatusFilterChange(next: UserStatusFilter | '') {
+    setStatusFilter(next);
+    setPagination(initialUsersPaginationState());
+    setExpandedSessionsUserId(null);
+  }
+
+  function handlePageSizeChange(nextSize: number) {
+    setPageSize(nextSize);
+    setPagination(initialUsersPaginationState());
+    setExpandedSessionsUserId(null);
+  }
+
+  function handleClearFilters() {
+    setSearchInput('');
+    setDebouncedQuery('');
+    setRoleFilter('');
+    setStatusFilter('');
+    setPagination(initialUsersPaginationState());
+    setExpandedSessionsUserId(null);
+  }
 
   const loadUserSessions = useCallback(
     async (userId: number) => {
@@ -218,6 +317,7 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
         `Reset password for "${targetUser.username}" (#${targetUser.id}) and revoked all active sessions.`,
         true,
       );
+      await loadUsersPage({ silent: true });
     } catch (err: unknown) {
       if (err instanceof AdminApiError && err.status === 401) {
         onUnauthorized();
@@ -257,6 +357,7 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
         `Updated RBAC policy for "${updated.username}" (policy_version=${updated.policy_version}).`,
         true,
       );
+      await loadUsersPage({ silent: true });
     } catch (err: unknown) {
       if (err instanceof AdminApiError && err.status === 401) {
         onUnauthorized();
@@ -312,6 +413,7 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
         `Disabled user "${user.username}" (#${user.id}) and broadcast cross-node revocation.`,
         true,
       );
+      await loadUsersPage({ silent: true });
     } catch (err: unknown) {
       if (err instanceof AdminApiError && err.status === 401) {
         onUnauthorized();
@@ -336,6 +438,7 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
         setEditingUser((prev) => (prev ? { ...prev, disabled: false } : prev));
       }
       reportNotice(`Re-enabled user "${user.username}" (#${user.id}).`, true);
+      await loadUsersPage({ silent: true });
     } catch (err: unknown) {
       if (err instanceof AdminApiError && err.status === 401) {
         onUnauthorized();
@@ -384,6 +487,8 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
     savingPolicy ||
     resettingPassword;
 
+  const filtersActive = hasActiveUserFilters(searchInput, roleFilter, statusFilter);
+
   return (
     <section className="page">
       <header className="page-header">
@@ -398,7 +503,7 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
           <button
             type="button"
             className="btn btn-ghost"
-            onClick={() => void loadData()}
+            onClick={() => void handleRefreshAll()}
             disabled={loading}
           >
             {loading ? 'Refreshing...' : 'Refresh'}
@@ -422,6 +527,13 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
         libraries={libraries}
         currentUserId={currentUserId}
         loading={loading}
+        searchInput={searchInput}
+        roleFilter={roleFilter}
+        statusFilter={statusFilter}
+        pageSize={pageSize}
+        pageIndex={pagination.pageIndex}
+        hasMore={hasMore}
+        hasFilters={filtersActive}
         editingUserId={editingUser?.id ?? null}
         resetPasswordUserId={resetPasswordUser?.id ?? null}
         expandedSessionsUserId={expandedSessionsUserId}
@@ -429,6 +541,26 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
         loadingSessionsUserId={loadingSessionsUserId}
         revokingSessionId={revokingSessionId}
         togglingUserId={togglingUserId}
+        onSearchInputChange={setSearchInput}
+        onRoleFilterChange={handleRoleFilterChange}
+        onStatusFilterChange={handleStatusFilterChange}
+        onPageSizeChange={handlePageSizeChange}
+        onClearFilters={handleClearFilters}
+        onFirstPage={() => {
+          setPagination(initialUsersPaginationState());
+          setExpandedSessionsUserId(null);
+        }}
+        onPrevPage={() => {
+          setPagination((prev) => retreatUsersPage(prev));
+          setExpandedSessionsUserId(null);
+        }}
+        onNextPage={() => {
+          if (!hasMore || !nextCursor) {
+            return;
+          }
+          setPagination((prev) => advanceUsersPage(prev, nextCursor));
+          setExpandedSessionsUserId(null);
+        }}
         onStartEditPolicy={startEditPolicy}
         onStartResetPassword={startResetPassword}
         onToggleSessionsPanel={toggleSessionsPanel}
@@ -475,8 +607,8 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
           libraries={libraries}
           librariesError={librariesError}
           onUserCreated={(created) => {
-            setUsers((prev) => [...prev, created]);
             reportNotice(`Created user "${created.username}" (ID #${created.id}).`, true);
+            void loadUsersPage({ silent: true });
           }}
           onError={reportError}
           onClearNotice={() => setNotice(null)}
