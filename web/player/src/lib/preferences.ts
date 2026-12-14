@@ -3,6 +3,7 @@
 export interface UserPlaybackPrefs {
   preferred_audio_lang: string; // '' = auto, otherwise ISO 639-2 code e.g. 'eng', 'zho', 'jpn'
   preferred_sub_lang: string;   // '' = auto, 'off' = disable, otherwise ISO 639-2 code
+  parallel_downloads: number;
   auto_play_next: boolean;
   auto_skip_intro: boolean;
   auto_skip_credits: boolean;
@@ -15,6 +16,7 @@ export interface UserPlaybackPrefs {
 export const DEFAULT_USER_PREFS: UserPlaybackPrefs = {
   preferred_audio_lang: '',
   preferred_sub_lang: '',
+  parallel_downloads: 1,
   auto_play_next: true,
   auto_skip_intro: false,
   auto_skip_credits: false,
@@ -63,6 +65,7 @@ export function parseUserPrefs(raw: Record<string, unknown> | undefined | null):
       typeof raw.preferred_audio_lang === 'string' ? raw.preferred_audio_lang.trim().toLowerCase() : '',
     preferred_sub_lang:
       typeof raw.preferred_sub_lang === 'string' ? raw.preferred_sub_lang.trim().toLowerCase() : '',
+    parallel_downloads: Math.round(clampNumber(raw.parallel_downloads, 1, 1, 4)),
     auto_play_next:
       typeof raw.auto_play_next === 'boolean' ? raw.auto_play_next : DEFAULT_USER_PREFS.auto_play_next,
     auto_skip_intro:
@@ -105,6 +108,9 @@ export function toUiPrefsPatch(prefs: Partial<UserPlaybackPrefs>): Record<string
   }
   if (prefs.preferred_sub_lang !== undefined) {
     out.preferred_sub_lang = prefs.preferred_sub_lang.trim().toLowerCase();
+  }
+  if (typeof prefs.parallel_downloads === 'number' && Number.isFinite(prefs.parallel_downloads)) {
+    out.parallel_downloads = Math.round(clampNumber(prefs.parallel_downloads, 1, 1, 4));
   }
   if (typeof prefs.auto_play_next === 'boolean') {
     out.auto_play_next = prefs.auto_play_next;

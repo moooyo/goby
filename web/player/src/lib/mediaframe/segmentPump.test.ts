@@ -8,6 +8,7 @@ import {
   pumpTrackSegments,
   SegmentFetchStore,
   type SegmentPumpSample,
+  type SegmentPumpContext,
 } from './segmentPump.ts';
 
 function makeBox(fourcc: string, body: Uint8Array): Uint8Array {
@@ -952,4 +953,92 @@ test('E9: whole-buffer wasm_raw prefetch handoff keeps abort connected through b
   } finally {
     globalThis.fetch = origFetch;
   }
+});
+
+
+function parallelPump(signal: AbortSignal, appended: number[], overrides: Partial<SegmentPumpContext> = {}) {
+  return pumpTrackSegments({
+    manifest: { duration_ms: 24000, grid_duration_ms: 4000 },
+    track: {
+      codec: 'avc1.640028', init_url: '/init.mp4',
+      segment_url_template: '/remux/video/seg/{index}.m4s',
+      seek_url_template: '/remux/video/seg/at.m4s?from_ms={ms}',
+    },
+    fromMs: 0, signal, store: new SegmentFetchStore(), resolveUrl: (url) => url,
+    isActive: () => !signal.aborted, isInitSent: () => true, markInitSent: () => {},
+    waitForBufferBudget: async () => {}, downloadWidth: () => 3,
+    enqueueAppend: (bytes) => appended.push(bytes[8]!),
+    getWasmAudioDecoder: () => assert.fail('unexpected audio'),
+    onEndOfStream: () => {}, onFatalError: (msg) => assert.fail(msg),
+    retryBackoffMs: [0], ...overrides,
+  });
+}
+
+function segmentHeaders(index: number, count: number) {
+  return { 'X-Goby-Seg-Index': String(index), 'X-Goby-Seg-Count': String(count) };
+}
+
+test('parallel reads overlap slow bodies but append in order from the resolved seek index', async (t) => {
+  const appended: number[] = [];
+  const calls: number[] = [];
+  let finish!: () => void;
+  let ended = 0;
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    const idx = url.includes('at.m4s?from_ms=5000') ? 2 : Number(url.split('/').pop()!.split('.')[0]);
+    calls.push(idx);
+    if (idx === 2) return new Response(new ReadableStream({ start(c) {
+      c.enqueue(makeFrag(2));
+      finish = () => { c.enqueue(makeFrag(20)); c.close(); };
+    } }), { headers: segmentHeaders(idx, 6) });
+    return makeChunkedResponse([makeFrag(idx)], segmentHeaders(idx, 6));
+  });
+  const done = parallelPump(new AbortController().signal, appended, { fromMs: 5000, onEndOfStream: () => ended++ });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(calls, [2, 3, 4]);
+  assert.deepEqual(appended, [2], 'first fragment should not wait for other responses');
+  finish();
+  await done;
+  assert.deepEqual(calls, [2, 3, 4, 5]);
+  assert.deepEqual(appended, [2, 20, 3, 4, 5]);
+  assert.equal(ended, 1);
+});
+
+test('seek cancels active and queued bodies including a handed-off response', async (t) => {
+  const ac = new AbortController();
+  const cancelled: number[] = [];
+  const appended: number[] = [];
+  let index = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    const i = index++;
+    if (!i) return makeChunkedResponse([makeFrag(i)], segmentHeaders(i, 6));
+    return new Response(new ReadableStream({
+      start(c) { c.enqueue(makeFrag(i)); }, cancel() { cancelled.push(i); },
+    }), { headers: segmentHeaders(i, 6) });
+  });
+  const done = parallelPump(ac.signal, appended);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(appended, [0, 1]);
+  ac.abort();
+  await done;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(cancelled.sort(), [1, 2, 3]);
+});
+
+test('failed speculative request is retried in sequence; missing segment is fatal, never EOS', async (t) => {
+  const appended: number[] = [];
+  const calls: number[] = [];
+  const errors: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    const i = Number(url.split('/').pop()!.split('.')[0]);
+    calls.push(i);
+    if (i === 1 && calls.filter((n) => n === 1).length === 1) throw new TypeError('offline');
+    if (i === 2) return new Response(null, { status: 404 });
+    return makeChunkedResponse([makeFrag(i)], segmentHeaders(i, 4));
+  });
+  await parallelPump(new AbortController().signal, appended, {
+    onEndOfStream: () => assert.fail('unexpected EOS'), onFatalError: (msg) => errors.push(msg),
+  });
+  assert.deepEqual(appended, [0, 1]);
+  assert.deepEqual(errors, ['CMAF segment HTTP 404']);
+  assert.equal(calls.filter((n) => n === 1).length, 2);
 });

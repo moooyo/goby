@@ -460,6 +460,7 @@ test('segmented pull fetches init.mp4 once, pulls immutable {index}.m4s segments
   URL.revokeObjectURL = () => undefined;
 
   const requestedUrls: string[] = [];
+  let previousDelivered = true;
   globalThis.fetch = (async (input: string | URL | Request) => {
     const urlStr = String(input);
     requestedUrls.push(urlStr);
@@ -469,12 +470,23 @@ test('segmented pull fetches init.mp4 once, pulls immutable {index}.m4s segments
     const match = /\/seg\/(\d+)\.m4s/.exec(urlStr);
     assert.ok(match, `unexpected segment URL ${urlStr}`);
     const segIdx = Number(match[1]);
-    return makeStreamResponse(makeCmafFragment(segIdx), {
+    assert.equal(previousDelivered, true, 'transcode requests must never overlap');
+    previousDelivered = false;
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        setTimeout(() => {
+          previousDelivered = true;
+          controller.enqueue(makeCmafFragment(segIdx));
+          controller.close();
+        }, 5);
+      },
+    });
+    return new Response(body, { headers: {
       'X-Goby-Cache': 'HIT',
       'X-Goby-Seg-Index': String(segIdx),
       'X-Goby-Seg-Count': '3',
       'X-Goby-Seg-End-MS': String((segIdx + 1) * 4000),
-    });
+    } });
   }) as typeof fetch;
 
   try {
@@ -493,6 +505,7 @@ test('segmented pull fetches init.mp4 once, pulls immutable {index}.m4s segments
       {
         video: video as unknown as HTMLVideoElement,
         manifest,
+        parallelDownloads: 4,
         resolveUrl: (p) => `http://localhost${p}`,
       },
       engine,

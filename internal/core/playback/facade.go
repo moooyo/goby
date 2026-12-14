@@ -653,7 +653,11 @@ func (f *SessionFacade) planCandidate(
 	}
 	plan, err := Plan(input)
 	shadowTier := DeliveryTier("")
-	if err == nil && f.rollout.PreferWebRemux && plan.Tier == TierDirectPlay && clientCap.RequireAudioSelection && slices.Contains(clientCap.Containers, "cmaf") {
+	// Prefer independent requests only if the alternative is a pure remux.
+	// A buffering preference must never turn direct playback into a transcode.
+	preferRemux := (f.rollout.PreferWebRemux && clientCap.RequireAudioSelection) ||
+		(clientCap.PreferParallelBuffering && desc.Video != nil)
+	if err == nil && preferRemux && plan.Tier == TierDirectPlay && slices.Contains(clientCap.Containers, "cmaf") {
 		input.Client.PreferCMAFHLS = true
 		if remux, e := Plan(input); e == nil && remux.Tier == TierCMAFRemux {
 			shadowTier = plan.Tier

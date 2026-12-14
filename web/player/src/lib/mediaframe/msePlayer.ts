@@ -81,6 +81,7 @@ export interface NativeMediaFramePlayerOptions {
   manifest: NativeStreamManifestDTO;
   resolveUrl: (rawPath: string) => string;
   startSec?: number;
+  parallelDownloads?: number;
   initialAudioTrackIdx?: number;
   onReady?: () => void;
   onVideoVariantChanged?: (variant: NativeStreamVideoVariantDTO, index: number) => void;
@@ -163,6 +164,7 @@ export class NativeMediaFramePlayer {
   private readonly manifest: TimelineManifestDTO;
   private readonly resolveUrl: (rawPath: string) => string;
   private readonly startSec: number;
+  private readonly parallelDownloads: number;
   private readonly leadSec: number;
   private readonly elementDurationSec: number;
   private readonly onReady?: () => void;
@@ -201,6 +203,7 @@ export class NativeMediaFramePlayer {
     this.manifest = opts.manifest as TimelineManifestDTO;
     this.resolveUrl = opts.resolveUrl;
     this.startSec = Math.max(0, opts.startSec ?? 0);
+    this.parallelDownloads = opts.parallelDownloads ?? 1;
     const prerollMs = this.manifest.preroll_ms;
     this.leadSec =
       typeof prerollMs === 'number' && Number.isFinite(prerollMs) && prerollMs > 0
@@ -905,6 +908,17 @@ export class NativeMediaFramePlayer {
       enqueueAppend: (data, isInit) => tp.queue.enqueueAppend(data, isInit),
       getWasmAudioDecoder: () => this.getWasmAudioDecoder(),
       knownSegmentCount: tp.knownSegCount,
+      // A future transcode request is a seek to the server scheduler. Only
+      // independently remuxed video can be fetched out of playback order.
+      downloadWidth: this.parallelDownloads > 1 && tp.kind === 'video' &&
+        tp.track.segment_url_template.includes('/remux/video/seg/{index}.m4s')
+        ? () => {
+            if (!this.mmsStreamingAllowed) return 1;
+            const seconds = this.budget.bufferAheadSec - tp.queue.getBufferedAheadSec();
+            const slots = Math.floor(seconds * 1000 / (this.manifest.grid_duration_ms || 4000));
+            return Math.max(1, Math.min(this.parallelDownloads, slots));
+          }
+        : undefined,
       onSegmentCompleted: (info) => {
         if (!isActive()) return;
         if (info.segCount !== null && info.segCount > 0) {

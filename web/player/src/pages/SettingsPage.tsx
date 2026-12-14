@@ -194,6 +194,25 @@ export function SettingsPage({ session, onBack, onNotify }: SettingsPageProps) {
               </label>
             </div>
 
+            <label className="settings-field">
+              <span>Parallel video buffering</span>
+              <select
+                aria-label="Parallel video buffering"
+                aria-describedby="parallel-buffering-help"
+                value={prefs.parallel_downloads}
+                onChange={(e) => setPrefs((p) => ({ ...p, parallel_downloads: Number(e.target.value) }))}
+              >
+                <option value={1}>Off — 1 download</option>
+                <option value={2}>2 downloads</option>
+                <option value={3}>3 downloads</option>
+                <option value={4}>4 downloads</option>
+              </select>
+              <small id="parallel-buffering-help">
+                Try 2 if a single download is slow. Applies to compatible video from the next playback.
+                More downloads may use extra data when seeking. Server-transcoded video stays sequential.
+              </small>
+            </label>
+
             <div className="settings-toggles">
               <label className="settings-checkbox">
                 <input

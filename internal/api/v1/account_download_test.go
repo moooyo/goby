@@ -38,6 +38,7 @@ func TestSelfServicePreferencesSessionsAndPasswordChange(t *testing.T) {
 	prefRec := doJSON(t, env.mux, http.MethodPatch, "/api/v1/auth/me/preferences", aliceTok1, map[string]any{
 		"ui_prefs": map[string]any{
 			"preferred_audio_lang": "jpn",
+			"parallel_downloads":   3,
 			"preferred_sub_lang":   "zho",
 			"auto_skip_intro":      true,
 			"subtitle_font_scale":  1.25,
@@ -63,7 +64,7 @@ func TestSelfServicePreferencesSessionsAndPasswordChange(t *testing.T) {
 	if err := json.Unmarshal(meRec.Body.Bytes(), &meAfter); err != nil {
 		t.Fatalf("unmarshal meAfter: %v", err)
 	}
-	if meAfter.User.UIPrefs["preferred_sub_lang"] != "zho" {
+	if meAfter.User.UIPrefs["preferred_sub_lang"] != "zho" || meAfter.User.UIPrefs["parallel_downloads"] != float64(3) {
 		t.Fatalf("GET /auth/me did not return updated ui_prefs: %+v", meAfter.User.UIPrefs)
 	}
 

@@ -258,6 +258,7 @@ export interface ClientCapability {
   client_vtt?: boolean;
   client_wasm_audio_codecs?: string[];
   prefer_cmaf_hls?: boolean;
+  prefer_parallel_buffering?: boolean;
   require_audio_selection?: boolean;
 }
 

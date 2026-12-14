@@ -27,6 +27,7 @@ test('parseUserPrefs normalizes and clamps user ui_prefs safely', () => {
     subtitle_brightness: 0.2,
   });
   assert.deepEqual(parsed, {
+    parallel_downloads: 1,
     preferred_audio_lang: 'jpn',
     preferred_sub_lang: 'zho',
     auto_play_next: false,
@@ -163,4 +164,12 @@ test('loadLocalPlaybackPrefs and saveLocalPlaybackPrefs persist and clamp UI pla
   // Malformed JSON falls back safely to defaults.
   map.set('goby.player.local.prefs.v1', '{not-json');
   assert.deepEqual(loadLocalPlaybackPrefs(storage), DEFAULT_LOCAL_PLAYBACK_PREFS);
+});
+
+
+test('parallel buffering is opt-in and bounded on save and reload', () => {
+  assert.equal(parseUserPrefs({}).parallel_downloads, 1);
+  assert.equal(parseUserPrefs({ parallel_downloads: 99 }).parallel_downloads, 4);
+  assert.equal(parseUserPrefs({ parallel_downloads: -1 }).parallel_downloads, 1);
+  assert.equal(parseUserPrefs(toUiPrefsPatch({ parallel_downloads: 3 })).parallel_downloads, 3);
 });

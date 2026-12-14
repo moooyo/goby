@@ -1132,3 +1132,13 @@ test('plan mismatch refresh is bounded and retains the playback instance', async
   assert.equal(h.sessionCalls.length, 2);
   c.dispose();
 });
+
+
+test('parallel buffering requests optional remux, not forced conversion', async () => {
+  const h = createHarness({ prefs: { ...DEFAULT_USER_PREFS, parallel_downloads: 3 } });
+  h.controller.loadMedia({ itemId: 101, restart: false });
+  await flushMicrotasks();
+  assert.equal(h.sessionCalls[0]!.req.client.prefer_parallel_buffering, true);
+  assert.equal(h.sessionCalls[0]!.req.force_transcode, undefined);
+  h.controller.dispose();
+});

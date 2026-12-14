@@ -54,12 +54,14 @@ test.describe('Settings, Subtitle Sync, Authorized Download & Admin-Only Curatio
       await adminPage.locator('.user-pill').click();
       await expect(adminPage.getByRole('heading', { name: /Account & Playback Settings/i })).toBeVisible();
 
+      await adminPage.getByLabel('Parallel video buffering').selectOption('3');
       await adminPage.getByLabel('Preferred Subtitle Language').selectOption('zho');
       await adminPage.getByLabel('Automatically skip Intro markers').check();
       await adminPage.getByRole('button', { name: /Save Preferences/i }).click();
       await expect(adminPage.locator('.toast')).toContainText(/Preferences saved/i);
 
       await adminPage.reload({ waitUntil: 'networkidle' });
+      await expect(adminPage.getByLabel('Parallel video buffering')).toHaveValue('3');
       await expect(adminPage.getByLabel('Preferred Subtitle Language')).toHaveValue('zho');
       await expect(adminPage.getByLabel('Automatically skip Intro markers')).toBeChecked();
 

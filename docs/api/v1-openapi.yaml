@@ -1614,6 +1614,9 @@ components:
           type: boolean
         prefer_cmaf_hls:
           type: boolean
+        prefer_parallel_buffering:
+          type: boolean
+          description: Prefer independent video segments over native file playback only when remuxing without conversion is possible.
         require_audio_selection:
           type: boolean
     PlaybackSessionRequest:

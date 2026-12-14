@@ -91,6 +91,8 @@ export interface PlaybackClientCapability {
   client_vobsub?: boolean;
   client_vtt?: boolean;
   prefer_cmaf_hls?: boolean;
+  /** Prefer independent video segments over native file playback only when remuxing without conversion is possible. */
+  prefer_parallel_buffering?: boolean;
   require_audio_selection?: boolean;
 }
 

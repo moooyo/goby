@@ -1,4 +1,5 @@
 import type { NativeStreamTrackDTO } from '../../../../shared/nativeSdk.ts';
+import { DownloadWindow } from './downloadWindow.ts';
 import { CmafFrameError, CmafFragmentFramer } from './cmafFramer.ts';
 import {
   buildSegmentUrl,
@@ -295,6 +296,8 @@ export interface SegmentPumpContext {
   readonly getWasmAudioDecoder: () => WasmAudioDecoder;
   /** Optional authoritative segment count learned earlier on this track. */
   readonly knownSegmentCount?: number | null;
+  /** Includes the current segment. Only enabled for independent video remux requests. */
+  readonly downloadWidth?: () => number;
   /**
    * Invoked after each non-WASM segment finishes reading with `bytes > 0`.
    * Return `true` when ABR triggered a variant switch and this pump should exit.
@@ -465,6 +468,17 @@ async function ensureTrackInit(ctx: SegmentPumpContext): Promise<boolean> {
  * and offline wait recovery.
  */
 export async function pumpTrackSegments(ctx: SegmentPumpContext): Promise<void> {
+  const ahead = ctx.downloadWidth && !ctx.track.wasm_raw &&
+    typeof TransformStream === 'function' && typeof ByteLengthQueuingStrategy === 'function'
+    ? new DownloadWindow(ctx.signal) : undefined;
+  try {
+    await runSegmentPump(ctx, ahead);
+  } finally {
+    ahead?.close();
+  }
+}
+
+async function runSegmentPump(ctx: SegmentPumpContext, ahead?: DownloadWindow): Promise<void> {
   const initPos = computeInitialPullPosition(
     ctx.manifest,
     ctx.track,
@@ -489,6 +503,7 @@ export async function pumpTrackSegments(ctx: SegmentPumpContext): Promise<void> 
   let segIdx = initPos.segIdx;
   let pendingSeekMs: number | null = initPos.pendingSeekMs;
   let segRetries = 0;
+  let parallelFailed = false;
   let wasmFirstInEpoch = true;
   let hasReceivedAnySegment = false;
   let lastSegEndMs: number | null = null;
@@ -530,7 +545,8 @@ export async function pumpTrackSegments(ctx: SegmentPumpContext): Promise<void> 
       // while keeping SourceBuffer.appendBuffer strictly ordered (init first).
       const fetchStartedAt = performance.now();
       const initPromise = ensureTrackInit(ctx);
-      const segPromise = ctx.store.fetchSegment(url, segAc.signal);
+      const queued = pendingSeekMs === null ? ahead?.take(segIdx, segAc.signal) : undefined;
+      const segPromise = queued ?? ctx.store.fetchSegment(url, segAc.signal);
       segPromise.catch(() => undefined);
 
       const initReady = await initPromise;
@@ -597,6 +613,18 @@ export async function pumpTrackSegments(ctx: SegmentPumpContext): Promise<void> 
         knownTotalSegs = meta.segCount;
       }
 
+      if (ahead && ctx.downloadWidth && authoritativeTotalSegs !== null && meta.segIdx !== null) {
+        // The time-based alias may resolve to a different index than the grid estimate.
+        // Never speculate past an unknown end or trust a mismatched numbered response.
+        if ((pendingSeekMs === null && meta.segIdx !== segIdx) || meta.segIdx >= authoritativeTotalSegs) {
+          ctx.onFatalError('Unexpected CMAF segment index', { deterministic: true });
+          return;
+        }
+        const width = parallelFailed ? 1 : Math.min(4, Math.max(1, Math.floor(ctx.downloadWidth())));
+        ahead.fill(meta.segIdx, authoritativeTotalSegs, width, (index) =>
+          buildSegmentUrl(ctx.track, index, null, ctx.resolveUrl),
+        );
+      }
       if (ctx.track.wasm_raw) {
         const rawBuf = await readResponseBytesAbortable(resp, segAc.signal);
         ctx.store.releaseResponse(resp);
@@ -789,7 +817,8 @@ export async function pumpTrackSegments(ctx: SegmentPumpContext): Promise<void> 
           : ctx.manifest.grid_duration_ms > 0
             ? ctx.manifest.grid_duration_ms
             : undefined;
-      const switched = ctx.onSegmentSample?.({
+      // Draining an already buffered response is not a network throughput sample.
+      const switched = !queued && ctx.onSegmentSample?.({
         bytes: segBytes,
         transferMs,
         cached: meta.cached,
@@ -809,8 +838,12 @@ export async function pumpTrackSegments(ctx: SegmentPumpContext): Promise<void> 
         return;
       }
     } catch (err) {
+      // A proxy that dislikes concurrent requests must not trigger a retry
+      // storm. Resume sequentially until a new seek or track epoch.
+      parallelFailed = true;
+      ahead?.cancel();
+      segAc.abort();
       if (activeResp && !respReleased) {
-        segAc.abort();
         ctx.store.abortResponse(activeResp);
         respReleased = true;
       }
@@ -836,6 +869,7 @@ export async function pumpTrackSegments(ctx: SegmentPumpContext): Promise<void> 
       await sleepAbortable(delayMs, ctx.signal);
     } finally {
       detachSegAbort();
+      if (!respReleased) segAc.abort();
       if (activeResp && !respReleased) {
         ctx.store.abortResponse(activeResp);
       }

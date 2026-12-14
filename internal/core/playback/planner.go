@@ -66,22 +66,23 @@ type CodecConstraint struct {
 // ClientCapability is the protocol-neutral playback negotiation input
 // (replacing Emby's DeviceProfile inside Core).
 type ClientCapability struct {
-	Containers            []string // e.g. "mp4", "mkv", "webm", "cmaf"
-	VideoCodecs           []string // e.g. "h264", "hevc", "av1"
-	AudioCodecs           []string // e.g. "aac", "opus", "ac3", "eac3", "flac"
-	MaxWidth              int
-	MaxHeight             int
-	MaxBitrateBPS         int64
-	MaxAudioChannels      int
-	SupportsHDR           bool
-	SupportsDV            bool
-	Supports10Bit         bool
-	ClientASS             bool     // e.g. JASSUB WASM or native ASS renderer
-	ClientPGS             bool     // client-side bitmap PGS decoder
-	ClientVobSub          bool     // client-side bitmap DVD VobSub decoder
-	ClientVTT             bool     // standard WebVTT / SRT external text subtitles
-	ClientWasmAudioCodecs []string // e.g. "truehd", "mlp", "dts", "ac3", "eac3" decoded client-side via WASM->FLAC CMAF
-	PreferCMAFHLS         bool
+	Containers              []string // e.g. "mp4", "mkv", "webm", "cmaf"
+	VideoCodecs             []string // e.g. "h264", "hevc", "av1"
+	AudioCodecs             []string // e.g. "aac", "opus", "ac3", "eac3", "flac"
+	MaxWidth                int
+	MaxHeight               int
+	MaxBitrateBPS           int64
+	MaxAudioChannels        int
+	SupportsHDR             bool
+	SupportsDV              bool
+	Supports10Bit           bool
+	ClientASS               bool     // e.g. JASSUB WASM or native ASS renderer
+	ClientPGS               bool     // client-side bitmap PGS decoder
+	ClientVobSub            bool     // client-side bitmap DVD VobSub decoder
+	ClientVTT               bool     // standard WebVTT / SRT external text subtitles
+	ClientWasmAudioCodecs   []string // e.g. "truehd", "mlp", "dts", "ac3", "eac3" decoded client-side via WASM->FLAC CMAF
+	PreferCMAFHLS           bool
+	PreferParallelBuffering bool
 	// RequireAudioSelection forbids Direct Play on multi-audio assets (including
 	// zero-transcode fallback) when the receiver cannot reliably select among
 	// embedded audio tracks in native file playback (e.g. Chrome without audioTracks).

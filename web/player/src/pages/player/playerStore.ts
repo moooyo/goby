@@ -1349,6 +1349,9 @@ export class PlayerController {
     });
 
     if (this.directFailed) capability.prefer_cmaf_hls = true;
+    if (this.prefs.parallel_downloads > 1 && this.deps.supportsMseHls()) {
+      capability.prefer_parallel_buffering = true;
+    }
     if (this.rejectedWasm.size && capability.client_wasm_audio_codecs) {
       capability.client_wasm_audio_codecs = capability.client_wasm_audio_codecs.filter((name) => !this.rejectedWasm.has(name));
     }

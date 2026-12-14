@@ -678,6 +678,11 @@ function createMockBackend(opts: MockFixtureOptions = {}) {
         return;
       }
 
+      if (method === 'GET' && path === '/api/v1/auth/me/sessions') {
+        await json(200, { sessions: [] });
+        return;
+      }
+
       if (method === 'PATCH' && path === '/api/v1/auth/me/preferences') {
         const payload = (req.postDataJSON() ?? {}) as { ui_prefs?: Record<string, unknown> };
         const patch = payload.ui_prefs ?? {};
@@ -1449,4 +1454,25 @@ test.describe('Player UX Polish E2E (Hermetic Chromium)', () => {
 
     guard.assertClean();
   });
+});
+
+
+test('parallel video buffering persists and is requested on the next playback', async ({ page }) => {
+  const mock = createMockBackend();
+  const guard = await mock.install(page);
+  await signIn(page);
+  await page.locator('.user-pill').click();
+  const width = page.getByLabel('Parallel video buffering');
+  await expect(width).toHaveValue('1');
+  await width.selectOption('3');
+  await page.getByRole('button', { name: 'Save Preferences' }).click();
+  await expect(page.locator('.toast')).toContainText('Preferences saved');
+  await page.reload();
+  await expect(width).toHaveValue('3');
+  await page.setViewportSize({ width: 375, height: 812 });
+  await assertNoHorizontalOverflow(page, 'Buffer settings');
+  const request = page.waitForRequest((r) => r.url().endsWith('/api/v1/playback/sessions'));
+  await page.goto(`${PLAYER_URL}/#/play/101`);
+  expect((await request).postDataJSON().client.prefer_parallel_buffering).toBe(true);
+  guard.assertClean();
 });

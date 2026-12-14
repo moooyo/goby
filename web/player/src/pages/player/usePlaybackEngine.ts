@@ -160,6 +160,7 @@ export function usePlaybackEngine({
           manifest: session.native_stream,
           resolveUrl: (raw) => api.resolveMediaUrl(raw),
           startSec,
+          parallelDownloads: prefs.parallel_downloads,
           initialAudioTrackIdx,
           onReady: () => {
             controller.handleAttachReady(attachEpoch, nativePlayer?.getVideoVariants());

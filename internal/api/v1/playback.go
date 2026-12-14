@@ -21,45 +21,47 @@ import (
 // ClientCapability is the protocol-neutral JSON wire form of playback.ClientCapability.
 // UnmarshalJSON accepts both snake_case native JSON and Go-marshaled playback.ClientCapability.
 type ClientCapability struct {
-	RequireAudioSelection bool     `json:"require_audio_selection,omitempty"`
-	Containers            []string `json:"containers,omitempty"`
-	VideoCodecs           []string `json:"video_codecs,omitempty"`
-	AudioCodecs           []string `json:"audio_codecs,omitempty"`
-	MaxWidth              int      `json:"max_width,omitempty"`
-	MaxHeight             int      `json:"max_height,omitempty"`
-	MaxBitrateBPS         int64    `json:"max_bitrate_bps,omitempty"`
-	MaxAudioChannels      int      `json:"max_audio_channels,omitempty"`
-	SupportsHDR           bool     `json:"supports_hdr,omitempty"`
-	SupportsDV            bool     `json:"supports_dv,omitempty"`
-	Supports10Bit         bool     `json:"supports_10bit,omitempty"`
-	ClientASS             bool     `json:"client_ass,omitempty"`
-	ClientPGS             bool     `json:"client_pgs,omitempty"`
-	ClientVobSub          bool     `json:"client_vobsub,omitempty"`
-	ClientVTT             bool     `json:"client_vtt,omitempty"`
-	ClientWasmAudioCodecs []string `json:"client_wasm_audio_codecs,omitempty"`
-	PreferCMAFHLS         bool     `json:"prefer_cmaf_hls,omitempty"`
+	PreferParallelBuffering bool     `json:"prefer_parallel_buffering,omitempty"`
+	RequireAudioSelection   bool     `json:"require_audio_selection,omitempty"`
+	Containers              []string `json:"containers,omitempty"`
+	VideoCodecs             []string `json:"video_codecs,omitempty"`
+	AudioCodecs             []string `json:"audio_codecs,omitempty"`
+	MaxWidth                int      `json:"max_width,omitempty"`
+	MaxHeight               int      `json:"max_height,omitempty"`
+	MaxBitrateBPS           int64    `json:"max_bitrate_bps,omitempty"`
+	MaxAudioChannels        int      `json:"max_audio_channels,omitempty"`
+	SupportsHDR             bool     `json:"supports_hdr,omitempty"`
+	SupportsDV              bool     `json:"supports_dv,omitempty"`
+	Supports10Bit           bool     `json:"supports_10bit,omitempty"`
+	ClientASS               bool     `json:"client_ass,omitempty"`
+	ClientPGS               bool     `json:"client_pgs,omitempty"`
+	ClientVobSub            bool     `json:"client_vobsub,omitempty"`
+	ClientVTT               bool     `json:"client_vtt,omitempty"`
+	ClientWasmAudioCodecs   []string `json:"client_wasm_audio_codecs,omitempty"`
+	PreferCMAFHLS           bool     `json:"prefer_cmaf_hls,omitempty"`
 }
 
 // ToCore converts ClientCapability into playback.ClientCapability.
 func (c ClientCapability) ToCore() playback.ClientCapability {
 	return playback.ClientCapability{
-		RequireAudioSelection: c.RequireAudioSelection,
-		Containers:            c.Containers,
-		VideoCodecs:           c.VideoCodecs,
-		AudioCodecs:           c.AudioCodecs,
-		MaxWidth:              c.MaxWidth,
-		MaxHeight:             c.MaxHeight,
-		MaxBitrateBPS:         c.MaxBitrateBPS,
-		MaxAudioChannels:      c.MaxAudioChannels,
-		SupportsHDR:           c.SupportsHDR,
-		SupportsDV:            c.SupportsDV,
-		Supports10Bit:         c.Supports10Bit,
-		ClientASS:             c.ClientASS,
-		ClientPGS:             c.ClientPGS,
-		ClientVobSub:          c.ClientVobSub,
-		ClientVTT:             c.ClientVTT,
-		ClientWasmAudioCodecs: c.ClientWasmAudioCodecs,
-		PreferCMAFHLS:         c.PreferCMAFHLS,
+		PreferParallelBuffering: c.PreferParallelBuffering,
+		RequireAudioSelection:   c.RequireAudioSelection,
+		Containers:              c.Containers,
+		VideoCodecs:             c.VideoCodecs,
+		AudioCodecs:             c.AudioCodecs,
+		MaxWidth:                c.MaxWidth,
+		MaxHeight:               c.MaxHeight,
+		MaxBitrateBPS:           c.MaxBitrateBPS,
+		MaxAudioChannels:        c.MaxAudioChannels,
+		SupportsHDR:             c.SupportsHDR,
+		SupportsDV:              c.SupportsDV,
+		Supports10Bit:           c.Supports10Bit,
+		ClientASS:               c.ClientASS,
+		ClientPGS:               c.ClientPGS,
+		ClientVobSub:            c.ClientVobSub,
+		ClientVTT:               c.ClientVTT,
+		ClientWasmAudioCodecs:   c.ClientWasmAudioCodecs,
+		PreferCMAFHLS:           c.PreferCMAFHLS,
 	}
 }
 
@@ -107,6 +109,7 @@ func (c *ClientCapability) UnmarshalJSON(data []byte) error {
 	if len(merged.ClientWasmAudioCodecs) == 0 && len(core.ClientWasmAudioCodecs) > 0 {
 		merged.ClientWasmAudioCodecs = core.ClientWasmAudioCodecs
 	}
+	merged.PreferParallelBuffering = merged.PreferParallelBuffering || core.PreferParallelBuffering
 	merged.PreferCMAFHLS = merged.PreferCMAFHLS || core.PreferCMAFHLS
 	merged.RequireAudioSelection = merged.RequireAudioSelection || core.RequireAudioSelection
 	*c = merged
