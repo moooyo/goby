@@ -165,7 +165,7 @@ func TestPG17TwoNodeE2EAndRealFFmpeg(t *testing.T) {
 	}
 	defer func() { _ = nodeB.Close(context.Background()) }()
 
-	// Start background bus/playstate/jobs loops (HTTP served via httptest).
+	// Start background bus/helper/playstate loops (HTTP served via httptest).
 	for _, nd := range []*Node{nodeA, nodeB} {
 		if pb, ok := nd.eventBus.(*bus.PGBus); ok {
 			w0, err := pb.CurrentWatermark(ctx)
@@ -176,6 +176,7 @@ func TestPG17TwoNodeE2EAndRealFFmpeg(t *testing.T) {
 				t.Fatalf("StartFrom: %v", err)
 			}
 		}
+		nd.helperRuntime.Start(ctx)
 	}
 	nodeA.playstate.Start(ctx)
 	nodeB.playstate.Start(ctx)

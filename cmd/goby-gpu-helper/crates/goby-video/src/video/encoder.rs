@@ -667,7 +667,8 @@ impl<'a> VideoEncPipe<'a> {
             } else {
                 4_000_000
             };
-            let sw_crf_mode = !use_hw_encode && (enc_name == "libx264" || enc_name == "libx265");
+            let sw_crf_mode = !use_hw_encode
+                && (enc_name == "libx264" || enc_name == "libx265" || enc_name == "libsvtav1");
             (*ctx).bit_rate = if sw_crf_mode { 0 } else { bitrate };
             (*ctx).rc_max_rate = bitrate;
             let bufsize = bitrate.saturating_mul(2);
@@ -737,6 +738,7 @@ impl<'a> VideoEncPipe<'a> {
                 }
                 "libsvtav1" => {
                     vopts.set("preset", "10");
+                    vopts.set("crf", "30");
                     vopts.set("svtav1-params", "tune=0:enable-overlays=0");
                 }
                 "libaom-av1" => {

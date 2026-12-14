@@ -20,9 +20,23 @@ import (
 	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/core/metadata"
 	"github.com/moooyo/goby/internal/kernel/metacodec"
+	"github.com/moooyo/goby/internal/kernel/probe"
 	"github.com/moooyo/goby/internal/platform/pg"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
+
+type pg17StaticProber struct{}
+
+func (pg17StaticProber) Probe(_ context.Context, _ storage.Backend, _ string) (probe.AssetFacts, error) {
+	return probe.AssetFacts{
+		Container:   "mp4",
+		DurationMS:  4000,
+		ProbeSource: probe.SourceRust,
+		Streams: []probe.StreamFacts{
+			{Index: 0, Kind: probe.KindVideo, Codec: "h264", Width: 1920, Height: 1080, IsDefault: true},
+		},
+	}, nil
+}
 
 // TestPG17PlayableSegmentsAndIdentityGraph verifies P3-2 end-to-end against real PostgreSQL 17:
 //  1. Idempotent migrations v1..v4 (playable_segments + catalog_item_external_ids).
@@ -90,7 +104,7 @@ func TestPG17PlayableSegmentsAndIdentityGraph(t *testing.T) {
 	defer func() { _ = tvBackend.Close() }()
 
 	ingestRepo := ingest.NewPGRepository(pool)
-	scanner := ingest.NewScanner(ingestRepo, nil, nil, nil, ingest.ScannerConfig{Workers: 2, BatchSize: 16})
+	scanner := ingest.NewScanner(ingestRepo, nil, nil, pg17StaticProber{}, ingest.ScannerConfig{Workers: 2, BatchSize: 16, SyncProbe: true})
 	scanStats, err := scanner.ScanLibrary(ctx, ingest.LibraryTarget{
 		LibraryID: tvLibID,
 		Kind:      ingest.LibraryKindTV,
