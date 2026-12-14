@@ -38,14 +38,8 @@ type AssetCacheStats struct {
 type cachedAssetEntry struct {
 	assetID  int64
 	meta     AssetMeta
-	backend  storage.Backend
 	storedAt time.Time
 	el       *list.Element
-}
-
-type resolvedAssetResult struct {
-	meta    AssetMeta
-	backend storage.Backend
 }
 
 type assetCacheShard struct {
@@ -57,23 +51,25 @@ type assetCacheShard struct {
 
 // PGAssetResolver resolves active media assets from PostgreSQL with a 16-shard
 // epoch-fenced true-LRU cache, TTL expiration, and singleflight coalescing.
+// ResolveAssetMeta serves purely from PostgreSQL and memory without opening any
+// storage backend; ResolveAsset / BackendForURI open storage lazily on demand.
 type PGAssetResolver struct {
 	pool    *pgxpool.Pool
-	storage *storage.ConfinedCache
+	storage storage.BackendOpener
 	ttl     time.Duration
 	now     func() time.Time
-	flight  *singleflight.Group[int64, resolvedAssetResult]
+	flight  *singleflight.Group[int64, AssetMeta]
 	shards  [assetCacheShards]assetCacheShard
 }
 
-// NewPGAssetResolver constructs a PGAssetResolver backed by pool and storageCache.
-func NewPGAssetResolver(pool *pgxpool.Pool, storageCache *storage.ConfinedCache) *PGAssetResolver {
+// NewPGAssetResolver constructs a PGAssetResolver backed by pool and storageOpener.
+func NewPGAssetResolver(pool *pgxpool.Pool, storageOpener storage.BackendOpener) *PGAssetResolver {
 	r := &PGAssetResolver{
 		pool:    pool,
-		storage: storageCache,
+		storage: storageOpener,
 		ttl:     defaultAssetCacheTTL,
 		now:     time.Now,
-		flight:  singleflight.New[int64, resolvedAssetResult](defaultAssetFlightTimeout),
+		flight:  singleflight.New[int64, AssetMeta](defaultAssetFlightTimeout),
 	}
 	for i := range r.shards {
 		r.shards[i].items = make(map[int64]*cachedAssetEntry, 64)
@@ -136,7 +132,7 @@ func (r *PGAssetResolver) shard(assetID int64) *assetCacheShard {
 	return &r.shards[h&(assetCacheShards-1)]
 }
 
-func (r *PGAssetResolver) getCached(assetID int64) (AssetMeta, storage.Backend, uint64, bool) {
+func (r *PGAssetResolver) getCached(assetID int64) (AssetMeta, uint64, bool) {
 	sh := r.shard(assetID)
 	now := r.nowFn()
 	ttl := r.effectiveTTL()
@@ -151,42 +147,42 @@ func (r *PGAssetResolver) getCached(assetID int64) (AssetMeta, storage.Backend, 
 			}
 			delete(sh.items, assetID)
 			sh.mu.Unlock()
-			return AssetMeta{}, nil, epoch, false
+			return AssetMeta{}, epoch, false
 		}
 		if sh.order != nil && ent.el != nil {
 			sh.order.MoveToFront(ent.el)
 		}
-		meta, backend := ent.meta, ent.backend
+		meta := ent.meta
 		sh.mu.Unlock()
-		return meta, backend, epoch, true
+		return meta, epoch, true
 	}
 	sh.mu.Unlock()
-	return AssetMeta{}, nil, epoch, false
+	return AssetMeta{}, epoch, false
 }
 
-func (r *PGAssetResolver) putCached(assetID int64, meta AssetMeta, backend storage.Backend) {
+func (r *PGAssetResolver) putCached(assetID int64, meta AssetMeta) {
 	if r == nil || assetID <= 0 {
 		return
 	}
 	sh := r.shard(assetID)
 	sh.mu.Lock()
-	r.putCachedLocked(sh, assetID, meta, backend, r.nowFn())
+	r.putCachedLocked(sh, assetID, meta, r.nowFn())
 	sh.mu.Unlock()
 }
 
-func (r *PGAssetResolver) putCachedIfEpoch(assetID int64, expectEpoch uint64, meta AssetMeta, backend storage.Backend) {
+func (r *PGAssetResolver) putCachedIfEpoch(assetID int64, expectEpoch uint64, meta AssetMeta) {
 	if r == nil || assetID <= 0 {
 		return
 	}
 	sh := r.shard(assetID)
 	sh.mu.Lock()
 	if sh.epoch == expectEpoch {
-		r.putCachedLocked(sh, assetID, meta, backend, r.nowFn())
+		r.putCachedLocked(sh, assetID, meta, r.nowFn())
 	}
 	sh.mu.Unlock()
 }
 
-func (r *PGAssetResolver) putCachedLocked(sh *assetCacheShard, assetID int64, meta AssetMeta, backend storage.Backend, now time.Time) {
+func (r *PGAssetResolver) putCachedLocked(sh *assetCacheShard, assetID int64, meta AssetMeta, now time.Time) {
 	if sh.items == nil {
 		sh.items = make(map[int64]*cachedAssetEntry, 64)
 	}
@@ -195,7 +191,6 @@ func (r *PGAssetResolver) putCachedLocked(sh *assetCacheShard, assetID int64, me
 	}
 	if existing, exists := sh.items[assetID]; exists {
 		existing.meta = meta
-		existing.backend = backend
 		existing.storedAt = now
 		if existing.el != nil {
 			sh.order.MoveToFront(existing.el)
@@ -216,7 +211,6 @@ func (r *PGAssetResolver) putCachedLocked(sh *assetCacheShard, assetID int64, me
 	ent := &cachedAssetEntry{
 		assetID:  assetID,
 		meta:     meta,
-		backend:  backend,
 		storedAt: now,
 	}
 	ent.el = sh.order.PushFront(ent)
@@ -280,20 +274,34 @@ func (r *PGAssetResolver) InvalidateAll() {
 	}
 }
 
-var _ AssetResolver = (*PGAssetResolver)(nil)
+var (
+	_ AssetResolver         = (*PGAssetResolver)(nil)
+	_ AssetMetaResolver     = (*PGAssetResolver)(nil)
+	_ storage.BackendOpener = (*PGAssetResolver)(nil)
+)
 
-// ResolveAsset returns the AssetMeta and read-only storage.Backend for assetID.
-func (r *PGAssetResolver) ResolveAsset(ctx context.Context, assetID int64) (AssetMeta, storage.Backend, error) {
+// BackendForURI opens (or returns a cached) read-only storage.Backend for
+// storageURI without touching PostgreSQL.
+func (r *PGAssetResolver) BackendForURI(storageURI string) (storage.Backend, error) {
+	if r == nil || r.storage == nil {
+		return nil, ErrAssetNotFound
+	}
+	return r.storage.BackendForURI(storageURI)
+}
+
+// ResolveAssetMeta returns pure AssetMeta (including StorageURI) from memory
+// cache or PostgreSQL without opening or touching any storage backend.
+func (r *PGAssetResolver) ResolveAssetMeta(ctx context.Context, assetID int64) (AssetMeta, error) {
 	if r == nil || r.pool == nil {
-		return AssetMeta{}, nil, ErrAssetNotFound
+		return AssetMeta{}, ErrAssetNotFound
 	}
-	if meta, backend, _, ok := r.getCached(assetID); ok {
-		return meta, backend, nil
+	if meta, _, ok := r.getCached(assetID); ok {
+		return meta, nil
 	}
 
-	load := func(loadCtx context.Context) (resolvedAssetResult, error) {
-		if meta, backend, _, ok := r.getCached(assetID); ok {
-			return resolvedAssetResult{meta: meta, backend: backend}, nil
+	load := func(loadCtx context.Context) (AssetMeta, error) {
+		if meta, _, ok := r.getCached(assetID); ok {
+			return meta, nil
 		}
 		sh := r.shard(assetID)
 		sh.mu.Lock()
@@ -338,10 +346,7 @@ func (r *PGAssetResolver) ResolveAsset(ctx context.Context, assetID int64) (Asse
 		br := r.pool.SendBatch(loadCtx, &batch)
 		defer func() { _ = br.Close() }()
 
-		var (
-			meta       AssetMeta
-			storageURI string
-		)
+		var meta AssetMeta
 		err := br.QueryRow().Scan(
 			&meta.AssetID,
 			&meta.ItemID,
@@ -355,18 +360,18 @@ func (r *PGAssetResolver) ResolveAsset(ctx context.Context, assetID int64) (Asse
 			&meta.ProbeSource,
 			&meta.IndexBlobKey,
 			&meta.IndexVersion,
-			&storageURI,
+			&meta.StorageURI,
 		)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
-				return resolvedAssetResult{}, ErrAssetNotFound
+				return AssetMeta{}, ErrAssetNotFound
 			}
-			return resolvedAssetResult{}, err
+			return AssetMeta{}, err
 		}
 
 		rows, err := br.Query()
 		if err != nil {
-			return resolvedAssetResult{}, err
+			return AssetMeta{}, err
 		}
 		for rows.Next() {
 			var (
@@ -396,7 +401,7 @@ func (r *PGAssetResolver) ResolveAsset(ctx context.Context, assetID int64) (Asse
 				&language, &title, &channels, &isDefault, &isForced, &isExternal, &blobKey,
 			); err != nil {
 				rows.Close()
-				return resolvedAssetResult{}, err
+				return AssetMeta{}, err
 			}
 			switch strings.ToLower(strings.TrimSpace(kind)) {
 			case "video":
@@ -439,43 +444,52 @@ func (r *PGAssetResolver) ResolveAsset(ctx context.Context, assetID int64) (Asse
 		}
 		if err := rows.Err(); err != nil {
 			rows.Close()
-			return resolvedAssetResult{}, err
+			return AssetMeta{}, err
 		}
 		rows.Close()
 
 		attRows, err := br.Query()
 		if err != nil {
-			return resolvedAssetResult{}, err
+			return AssetMeta{}, err
 		}
 		for attRows.Next() {
 			var att AttachmentMeta
 			if err := attRows.Scan(&att.Filename, &att.MimeType, &att.BlobKey); err != nil {
 				attRows.Close()
-				return resolvedAssetResult{}, err
+				return AssetMeta{}, err
 			}
 			meta.Attachments = append(meta.Attachments, att)
 		}
 		if err := attRows.Err(); err != nil {
 			attRows.Close()
-			return resolvedAssetResult{}, err
+			return AssetMeta{}, err
 		}
 		attRows.Close()
 
-		backend, err := r.storage.BackendForURI(storageURI)
-		if err != nil {
-			return resolvedAssetResult{}, err
-		}
-
-		r.putCachedIfEpoch(assetID, startEpoch, meta, backend)
-		return resolvedAssetResult{meta: meta, backend: backend}, nil
+		r.putCachedIfEpoch(assetID, startEpoch, meta)
+		return meta, nil
 	}
 
 	if r.flight != nil {
-		res, err := r.flight.Do(ctx, assetID, load)
-		return res.meta, res.backend, err
+		return r.flight.Do(ctx, assetID, load)
 	}
-	res, err := load(ctx)
-	return res.meta, res.backend, err
+	return load(ctx)
+}
+
+// ResolveAsset returns the AssetMeta and read-only storage.Backend for assetID.
+func (r *PGAssetResolver) ResolveAsset(ctx context.Context, assetID int64) (AssetMeta, storage.Backend, error) {
+	meta, err := r.ResolveAssetMeta(ctx, assetID)
+	if err != nil {
+		return AssetMeta{}, nil, err
+	}
+	if r.storage == nil {
+		return AssetMeta{}, nil, ErrAssetNotFound
+	}
+	backend, err := r.storage.BackendForURI(meta.StorageURI)
+	if err != nil {
+		return AssetMeta{}, nil, err
+	}
+	return meta, backend, nil
 }
 
 // ResolveAssetItemIDs returns all distinct catalog item IDs referencing assetID
@@ -520,7 +534,7 @@ func (r *PGAssetResolver) ResolveAssetLibraryID(ctx context.Context, assetID int
 	if r == nil || r.pool == nil || assetID <= 0 {
 		return 0, false
 	}
-	if meta, _, _, ok := r.getCached(assetID); ok && meta.LibraryID > 0 {
+	if meta, _, ok := r.getCached(assetID); ok && meta.LibraryID > 0 {
 		return meta.LibraryID, true
 	}
 
@@ -536,7 +550,7 @@ func (r *PGAssetResolver) ResolveAssetItemID(ctx context.Context, assetID int64)
 	if r == nil || r.pool == nil || assetID <= 0 {
 		return 0, false
 	}
-	if meta, _, _, ok := r.getCached(assetID); ok && meta.ItemID > 0 {
+	if meta, _, ok := r.getCached(assetID); ok && meta.ItemID > 0 {
 		return meta.ItemID, true
 	}
 
@@ -570,11 +584,11 @@ func (r *PGAssetResolver) ResolveLibraryTarget(ctx context.Context, libraryID in
 }
 
 // ResolveLibraryTarget queries PostgreSQL for libraryID's kind and storage_uri
-// and opens its confined POSIX storage backend.
+// and resolves its read-only storage backend through storageOpener.
 func ResolveLibraryTarget(
 	ctx context.Context,
 	pool *pgxpool.Pool,
-	storageCache *storage.ConfinedCache,
+	storageOpener storage.BackendOpener,
 	libraryID int64,
 ) (ingest.LibraryTarget, error) {
 	var (
@@ -592,7 +606,7 @@ func ResolveLibraryTarget(
 		}
 		return ingest.LibraryTarget{}, err
 	}
-	backend, err := storageCache.BackendForURI(storageURI)
+	backend, err := storageOpener.BackendForURI(storageURI)
 	if err != nil {
 		return ingest.LibraryTarget{}, err
 	}

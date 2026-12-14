@@ -505,7 +505,7 @@ func TestPostRescrapeItem(t *testing.T) {
 			LibraryID: 4,
 			RelPath:   "Movies/Arrival (2016)/Arrival.mkv",
 			JobID:     8801,
-			Kind:      jobs.KindMetadataImport,
+			Kind:      jobs.KindMetadataScrape,
 			Enqueued:  true,
 		},
 	}
@@ -523,7 +523,7 @@ func TestPostRescrapeItem(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
 		t.Fatalf("decode response: %v", err)
 	}
-	if got.JobID != 8801 || !got.Enqueued || got.Kind != jobs.KindMetadataImport || got.RelPath != "Movies/Arrival (2016)/Arrival.mkv" {
+	if got.JobID != 8801 || !got.Enqueued || got.Kind != jobs.KindMetadataScrape || got.RelPath != "Movies/Arrival (2016)/Arrival.mkv" {
 		t.Fatalf("unexpected response: %+v", got)
 	}
 	logText := env.auditBuf.String()

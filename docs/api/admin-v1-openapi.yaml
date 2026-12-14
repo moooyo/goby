@@ -1013,7 +1013,7 @@ paths:
   /admin/v1/items/{itemId}/rescrape:
     post:
       operationId: rescrapeCatalogItem
-      summary: Enqueue a background metadata_import job (sidecar discovery + online scraper fallback) for a catalog item
+      summary: Enqueue a background metadata_scrape job (pure online scraper, zero media storage access) for a catalog item
       parameters:
         - name: itemId
           in: path

@@ -339,9 +339,9 @@ func TestNodeAutoTMDBFallbackAndExternalSubtitleDeliveryE2E(t *testing.T) {
 		t.Fatalf("CreateUser: %v", err)
 	}
 
-	// Enqueue both KindMetadataImport (no NFO -> auto TMDB fallback) and KindSubtitleExtract (sidecar .srt + .ass).
+	// Enqueue both KindMetadataScrape (pure online TMDB scrape, zero disk I/O) and KindSubtitleExtract (sidecar .srt + .ass).
 	if _, _, err := memQueue.Enqueue(ctx, jobs.EnqueueRequest{
-		Kind:        jobs.KindMetadataImport,
+		Kind:        jobs.KindMetadataScrape,
 		ResourceKey: "meta:101",
 		Payload: ingest.MetadataImportPayload{
 			LibraryID: 1,
@@ -350,7 +350,7 @@ func TestNodeAutoTMDBFallbackAndExternalSubtitleDeliveryE2E(t *testing.T) {
 			RelPath:   mediaRel,
 		},
 	}); err != nil {
-		t.Fatalf("enqueue metadata_import: %v", err)
+		t.Fatalf("enqueue metadata_scrape: %v", err)
 	}
 	if _, _, err := memQueue.Enqueue(ctx, jobs.EnqueueRequest{
 		Kind:        jobs.KindSubtitleExtract,

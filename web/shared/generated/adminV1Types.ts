@@ -994,7 +994,7 @@ export interface AdminV1Operations {
       503: ErrorEnvelope;
     };
   };
-  /** Enqueue a background metadata_import job (sidecar discovery + online scraper fallback) for a catalog item */
+  /** Enqueue a background metadata_scrape job (pure online scraper, zero media storage access) for a catalog item */
   rescrapeCatalogItem: {
     method: 'POST';
     path: '/admin/v1/items/{itemId}/rescrape';

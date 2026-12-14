@@ -265,11 +265,11 @@ func TestBlockReadAheadCache_MP4CrossTrackVideoAudioSharing(t *testing.T) {
 	ctx := context.Background()
 
 	// Warm index first so we measure only Tier 1 Remux segment reads.
-	asset, backend, err := svc.resolveAsset(ctx, 7001)
+	asset, err := svc.resolveAssetMeta(ctx, 7001)
 	if err != nil {
 		t.Fatalf("resolveAsset: %v", err)
 	}
-	if _, err := svc.getOrLoadIndex(ctx, asset, backend); err != nil {
+	if _, err := svc.getOrLoadIndex(ctx, asset); err != nil {
 		t.Fatalf("getOrLoadIndex: %v", err)
 	}
 

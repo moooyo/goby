@@ -189,7 +189,7 @@ func (a *mediaDiagnosticsAdminAdapter) RescrapeItem(
 		CanonicalKey:      target.CanonicalKey,
 		Kind:              target.Kind,
 		RelPath:           target.RelPath,
-		SidecarHintsKnown: false,
+		SidecarHintsKnown: true,
 		ReleaseYear:       target.ReleaseYear,
 	}
 	if target.Kind == ingest.ItemKindSeries {
@@ -197,7 +197,7 @@ func (a *mediaDiagnosticsAdminAdapter) RescrapeItem(
 	}
 
 	jobID, inserted, err := a.jobsRunner.Enqueue(ctx, jobs.EnqueueRequest{
-		Kind:        jobs.KindMetadataImport,
+		Kind:        jobs.KindMetadataScrape,
 		ResourceKey: fmt.Sprintf("rescrape:item:%d", target.ItemID),
 		Priority:    priorityRescrapeItem,
 		Payload:     payload,
@@ -211,7 +211,7 @@ func (a *mediaDiagnosticsAdminAdapter) RescrapeItem(
 		LibraryID: target.LibraryID,
 		RelPath:   target.RelPath,
 		JobID:     jobID,
-		Kind:      jobs.KindMetadataImport,
+		Kind:      jobs.KindMetadataScrape,
 		Enqueued:  inserted,
 	}, nil
 }

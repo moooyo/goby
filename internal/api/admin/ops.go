@@ -881,6 +881,10 @@ func (h *Handler) handleMetrics(w http.ResponseWriter, r *http.Request, _ identi
 	sb.WriteString("# TYPE goby_go_gc_cycles_total counter\n")
 	fmt.Fprintf(&sb, "goby_go_gc_cycles_total %d\n", gcCycles)
 
+	sb.WriteString("# HELP goby_storage_posix_root_opens_total Total lazy POSIX media root descriptor opens.\n")
+	sb.WriteString("# TYPE goby_storage_posix_root_opens_total counter\n")
+	fmt.Fprintf(&sb, "goby_storage_posix_root_opens_total %d\n", storage.POSIXRootOpens())
+
 	sb.WriteString("# EOF\n")
 
 	w.Header().Set("Content-Type", openMetricsContentType)

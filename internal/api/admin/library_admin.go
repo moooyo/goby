@@ -51,7 +51,7 @@ func (a *libraryAdminAdapter) CreateLibrary(ctx context.Context, input CreateLib
 	if a == nil || a.store == nil {
 		return LibrarySummary{}, errors.New("library admin: nil store")
 	}
-	if _, err := storage.ResolveStorageDir(a.mediaRoot, input.StorageURI); err != nil {
+	if _, err := storage.ValidateStorageURI(a.mediaRoot, input.StorageURI); err != nil {
 		return LibrarySummary{}, fmt.Errorf("%w: %v", ErrInvalidStorageURI, err)
 	}
 	rec, err := a.store.CreateLibraryRecord(ctx, input.Name, input.Kind, input.StorageURI)

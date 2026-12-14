@@ -18,6 +18,7 @@ func (s *Scanner) probeAndUpsert(
 	tasks []probeTask,
 	sidecars *sidecarIndex,
 	enqueuedParents map[string]struct{},
+	workHasSidecar map[string]bool,
 	stats *ScanStats,
 	touchedItemIDs map[int64]struct{},
 ) error {
@@ -94,7 +95,7 @@ func (s *Scanner) probeAndUpsert(
 			if flushErr != nil || workerCtx.Err() != nil {
 				continue
 			}
-			pendingJobs, err := s.upsertBatchAndBuildJobs(ctx, target.LibraryID, batch, sidecars, enqueuedParents, stats, touchedItemIDs)
+			pendingJobs, err := s.upsertBatchAndBuildJobs(ctx, target.LibraryID, batch, sidecars, enqueuedParents, workHasSidecar, stats, touchedItemIDs)
 			if err != nil {
 				flushErr = err
 				cancelWorkers()
@@ -248,12 +249,20 @@ func (s *Scanner) probeOne(ctx context.Context, target LibraryTarget, task probe
 	}
 }
 
+func metadataJobKindForHints(meta, posters, backdrops []string) string {
+	if len(meta) > 0 || len(posters) > 0 || len(backdrops) > 0 {
+		return jobs.KindSidecarImport
+	}
+	return jobs.KindMetadataScrape
+}
+
 func (s *Scanner) upsertBatchAndBuildJobs(
 	ctx context.Context,
 	libraryID int64,
 	assets []ScannedAsset,
 	sidecars *sidecarIndex,
 	enqueuedParents map[string]struct{},
+	workHasSidecar map[string]bool,
 	stats *ScanStats,
 	touchedItemIDs map[int64]struct{},
 ) ([]jobs.EnqueueRequest, error) {
@@ -309,7 +318,7 @@ func (s *Scanner) upsertBatchAndBuildJobs(
 					enqueuedParents[seriesKey] = struct{}{}
 					sMeta, sPosters, sBackdrops := sidecars.matchSeriesSidecars(asset.RelPath)
 					pendingJobs = append(pendingJobs, jobs.EnqueueRequest{
-						Kind:        jobs.KindMetadataImport,
+						Kind:        metadataJobKindForHints(sMeta, sPosters, sBackdrops),
 						ResourceKey: seriesKey,
 						Priority:    prioritySeriesMetadataImport,
 						Payload: MetadataImportPayload{
@@ -336,7 +345,7 @@ func (s *Scanner) upsertBatchAndBuildJobs(
 					enqueuedParents[seasonKey] = struct{}{}
 					snMeta, snPosters, snBackdrops := sidecars.matchSeasonSidecars(asset.RelPath, asset.Parsed.SeasonNumber)
 					pendingJobs = append(pendingJobs, jobs.EnqueueRequest{
-						Kind:        jobs.KindMetadataImport,
+						Kind:        metadataJobKindForHints(snMeta, snPosters, snBackdrops),
 						ResourceKey: seasonKey,
 						Priority:    prioritySeasonMetadataImport,
 						Payload: MetadataImportPayload{
@@ -371,8 +380,14 @@ func (s *Scanner) upsertBatchAndBuildJobs(
 				epNum = asset.Parsed.EpisodeNumber
 			}
 			metaKey := fmt.Sprintf("lib:%d:work:%s", libraryID, canonicalKey)
+			hasLocalSidecars := len(asset.SidecarMetadata) > 0 || len(asset.SidecarPosters) > 0 || len(asset.SidecarBackdrops) > 0
+			if !hasLocalSidecars && workHasSidecar[canonicalKey] {
+				// Another version/part of this canonical work has local sidecars and
+				// will enqueue KindSidecarImport; skip redundant KindMetadataScrape.
+				continue
+			}
 			pendingJobs = append(pendingJobs, jobs.EnqueueRequest{
-				Kind:        jobs.KindMetadataImport,
+				Kind:        metadataJobKindForHints(asset.SidecarMetadata, asset.SidecarPosters, asset.SidecarBackdrops),
 				ResourceKey: metaKey,
 				Priority:    priorityMetadataImport,
 				Payload: MetadataImportPayload{

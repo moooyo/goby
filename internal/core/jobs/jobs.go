@@ -18,6 +18,24 @@ import (
 // when the calling worker no longer owns the active lease on the job.
 var ErrLeaseLost = errors.New("jobs: lease lost")
 
+// ErrPermanent marks a deterministic, non-retryable job failure so Runner
+// immediately transitions the job to StateFailed instead of scheduling future
+// wake-up retries against sleeping media storage.
+var ErrPermanent = errors.New("jobs: permanent failure")
+
+// NoRetry is passed to Queue.Fail to mark a job permanently failed regardless
+// of remaining attempts.
+const NoRetry = time.Duration(-1)
+
+// PermanentError wraps err with ErrPermanent so Runner marks the job failed
+// immediately without scheduling retries.
+func PermanentError(err error) error {
+	if err == nil || errors.Is(err, ErrPermanent) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", ErrPermanent, err)
+}
+
 // JobState represents the persisted lifecycle state of a distributed background job.
 type JobState string
 
@@ -31,7 +49,8 @@ const (
 // Common job kinds across homogeneous goby nodes.
 const (
 	KindLibraryScan     = "library_scan"
-	KindMetadataImport  = "metadata_import"
+	KindSidecarImport   = "sidecar_import"
+	KindMetadataScrape  = "metadata_scrape"
 	KindMetadataExport  = "metadata_export"
 	KindSubtitleExtract = "subtitle_extract"
 	KindBuildMediaIndex = "build_media_index"
@@ -524,7 +543,10 @@ func (r *Runner) executeOne(ctx context.Context, workerID string, job Job) {
 		return
 	}
 	backoff := r.cfg.RetryBaseDelay * time.Duration(1<<min(job.Attempts, 5))
-	if fErr := r.queue.Fail(ctx, job.ID, workerID, err.Error(), backoff); fErr != nil {
+	if errors.Is(err, ErrPermanent) {
+		backoff = NoRetry
+	}
+	if fErr := r.queue.Fail(ctx, job.ID, workerID, err.Error(), backoff); fErr != nil && !errors.Is(fErr, ErrLeaseLost) {
 		r.logWarn("jobs: fail job error", "job_id", job.ID, "kind", job.Kind, "worker_id", workerID, "err", fErr)
 	}
 }

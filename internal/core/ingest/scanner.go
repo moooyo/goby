@@ -150,7 +150,8 @@ type CatalogDeltaEvent struct {
 	ItemIDs       []int64 `json:"item_ids,omitempty"`
 }
 
-// MetadataImportPayload is the job payload enqueued for jobs.KindMetadataImport.
+// MetadataImportPayload is the job payload enqueued for jobs.KindSidecarImport
+// (local sidecar discovery/import) and jobs.KindMetadataScrape (pure online scrape).
 type MetadataImportPayload struct {
 	LibraryID         int64             `json:"library_id"`
 	ItemID            int64             `json:"item_id,omitempty"`
@@ -627,19 +628,26 @@ func (s *Scanner) ScanLibrary(ctx context.Context, target LibraryTarget) (ScanSt
 	}
 
 	// Attach matching local sidecar subtitles, metadata, artwork hints, and
-	// deterministic sidecar digest to each changed media file.
+	// deterministic sidecar digest to each changed media file. Track which
+	// canonical works have local sidecars across all versions/parts so multi-version
+	// works never enqueue both sidecar_import and metadata_scrape.
+	workHasSidecar := make(map[string]bool)
 	for i := range changedTasks {
 		var subDigest, metaDigest string
 		changedTasks[i].sidecarSubtitles, _, subDigest = sidecars.matchSubtitles(changedTasks[i].relPath)
 		changedTasks[i].sidecarMetadata, changedTasks[i].sidecarPosters, changedTasks[i].sidecarBackdrops, _, metaDigest = sidecars.matchMediaSidecars(changedTasks[i].relPath)
 		changedTasks[i].sidecarDigest = formatCombinedSidecarDigest(metaDigest, subDigest)
+		if len(changedTasks[i].sidecarMetadata) > 0 || len(changedTasks[i].sidecarPosters) > 0 || len(changedTasks[i].sidecarBackdrops) > 0 {
+			parsed := ParsePath(target.Kind, changedTasks[i].relPath)
+			workHasSidecar[parsed.CanonicalKey] = true
+		}
 	}
 
 	// Phase 2: Bounded worker pool probing (pure-Go probe first, optional fallback)
 	// and batched MVCC upserts with single-file error tolerance.
 	enqueuedParents := make(map[string]struct{})
 	if len(changedTasks) > 0 {
-		if err := s.probeAndUpsert(ctx, target, changedTasks, sidecars, enqueuedParents, &stats, touchedItemIDs); err != nil {
+		if err := s.probeAndUpsert(ctx, target, changedTasks, sidecars, enqueuedParents, workHasSidecar, &stats, touchedItemIDs); err != nil {
 			return stats, err
 		}
 	}
@@ -669,7 +677,7 @@ func (s *Scanner) ScanLibrary(ctx context.Context, target LibraryTarget) (ScanSt
 				parsed := ParsePath(target.Kind, u.relPath)
 				metaKey := fmt.Sprintf("lib:%d:work:%s:sidecar:%s", target.LibraryID, parsed.CanonicalKey, metaDigest)
 				sidecarJobs = append(sidecarJobs, jobs.EnqueueRequest{
-					Kind:        jobs.KindMetadataImport,
+					Kind:        jobs.KindSidecarImport,
 					ResourceKey: metaKey,
 					Priority:    priorityMetadataImport,
 					Payload: MetadataImportPayload{

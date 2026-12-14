@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/moooyo/goby/internal/core/catalog"
@@ -42,6 +43,7 @@ type FacadeConfig struct {
 	GridDurationMS            int64
 	TicketTTL                 time.Duration
 	Now                       func() time.Time
+	OnDemandProber            func(ctx context.Context, detail *catalog.ItemDetail) bool
 }
 
 // SessionFacade is the single protocol-neutral orchestrator for playback session
@@ -59,6 +61,9 @@ type SessionFacade struct {
 	gridDurationMS            int64
 	ticketTTL                 time.Duration
 	now                       func() time.Time
+
+	probeMu        sync.RWMutex
+	onDemandProber func(ctx context.Context, detail *catalog.ItemDetail) bool
 }
 
 // NewSessionFacade constructs a SessionFacade with sensible defaults.
@@ -82,7 +87,76 @@ func NewSessionFacade(cfg FacadeConfig) *SessionFacade {
 		gridDurationMS:            cfg.GridDurationMS,
 		ticketTTL:                 ttl,
 		now:                       nowFn,
+		onDemandProber:            cfg.OnDemandProber,
 	}
+}
+
+// SetOnDemandProber registers an optional playback-boundary fallback prober
+// invoked only when a playback session/PlaybackInfo request targets an item
+// with active assets still in probe_source='pending'. Pure catalog browsing
+// never triggers origin media probing.
+func (f *SessionFacade) SetOnDemandProber(fn func(ctx context.Context, detail *catalog.ItemDetail) bool) {
+	if f == nil {
+		return
+	}
+	f.probeMu.Lock()
+	f.onDemandProber = fn
+	f.probeMu.Unlock()
+}
+
+func (f *SessionFacade) getOnDemandProber() func(ctx context.Context, detail *catalog.ItemDetail) bool {
+	if f == nil {
+		return nil
+	}
+	f.probeMu.RLock()
+	fn := f.onDemandProber
+	f.probeMu.RUnlock()
+	return fn
+}
+
+func hasPendingProbeAsset(detail *catalog.ItemDetail) bool {
+	if detail == nil {
+		return false
+	}
+	for i := range detail.Versions {
+		for j := range detail.Versions[i].Assets {
+			a := &detail.Versions[i].Assets[j]
+			if a.Status == "active" && a.ProbeSource == "pending" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (f *SessionFacade) probePendingForPlayback(
+	ctx context.Context,
+	access catalog.UserAccess,
+	itemID int64,
+	detail *catalog.ItemDetail,
+	withPlaystate bool,
+) *catalog.ItemDetail {
+	if !hasPendingProbeAsset(detail) {
+		return detail
+	}
+	prober := f.getOnDemandProber()
+	if prober == nil || !prober(ctx, detail) {
+		return detail
+	}
+	f.catalog.InvalidateDetail(itemID)
+	var (
+		reloaded *catalog.ItemDetail
+		err      error
+	)
+	if withPlaystate {
+		reloaded, err = f.catalog.GetDetail(ctx, access, itemID)
+	} else {
+		reloaded, err = f.catalog.GetDetailStatic(ctx, access, itemID)
+	}
+	if err == nil && reloaded != nil {
+		return reloaded
+	}
+	return detail
 }
 
 // SingleSessionRequest requests planning and ticket minting for one chosen asset
@@ -193,6 +267,7 @@ func (f *SessionFacade) PlanSingle(ctx context.Context, req SingleSessionRequest
 	if !detail.Kind.IsPlayable() {
 		return nil, ErrNotPlayable
 	}
+	detail = f.probePendingForPlayback(ctx, req.Access, req.ItemID, detail, true)
 
 	asset, versionLabel, segStartMS, segEndMS, hasSubWindow, ok := SelectPlayableAssetWithWindow(detail, req.VersionID, req.AssetID)
 	if !ok {
@@ -231,6 +306,7 @@ func (f *SessionFacade) PlanAllSources(ctx context.Context, req AllSourcesReques
 	if err != nil {
 		return nil, err
 	}
+	detail = f.probePendingForPlayback(ctx, req.Access, req.ItemID, detail, false)
 
 	allowTranscode := req.Principal.User.AllowTranscode
 	if req.AllowTranscode != nil {

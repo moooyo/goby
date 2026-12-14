@@ -12,20 +12,20 @@ func TestPGAssetResolverEpochFenceTTLAndTrueLRU(t *testing.T) {
 	r.SetClock(func() time.Time { return now })
 
 	// 1. Epoch fence: concurrent invalidation prevents stale writeback.
-	_, _, startEpoch, ok := r.getCached(42)
+	_, startEpoch, ok := r.getCached(42)
 	if ok {
 		t.Fatal("expected cold miss for asset 42")
 	}
 	r.InvalidateAsset(42)
-	r.putCachedIfEpoch(42, startEpoch, AssetMeta{AssetID: 42, LibraryID: 1, RelPath: "stale.mkv"}, nil)
-	if _, _, _, hit := r.getCached(42); hit {
+	r.putCachedIfEpoch(42, startEpoch, AssetMeta{AssetID: 42, LibraryID: 1, RelPath: "stale.mkv"})
+	if _, _, hit := r.getCached(42); hit {
 		t.Fatal("epoch fence failed: stale asset written after InvalidateAsset")
 	}
 
 	// Matching epoch writes cleanly.
-	_, _, freshEpoch, _ := r.getCached(42)
-	r.putCachedIfEpoch(42, freshEpoch, AssetMeta{AssetID: 42, LibraryID: 1, RelPath: "fresh.mkv"}, nil)
-	got, _, _, hit := r.getCached(42)
+	_, freshEpoch, _ := r.getCached(42)
+	r.putCachedIfEpoch(42, freshEpoch, AssetMeta{AssetID: 42, LibraryID: 1, RelPath: "fresh.mkv"})
+	got, _, hit := r.getCached(42)
 	if !hit || got.RelPath != "fresh.mkv" {
 		t.Fatalf("getCached(42) = (%+v, hit=%v), want fresh.mkv", got, hit)
 	}
@@ -35,7 +35,7 @@ func TestPGAssetResolverEpochFenceTTLAndTrueLRU(t *testing.T) {
 
 	// 2. TTL expiration evicts aged entries.
 	now = now.Add(6 * time.Minute)
-	if _, _, _, hit := r.getCached(42); hit {
+	if _, _, hit := r.getCached(42); hit {
 		t.Fatal("expected TTL expiration after 6m > 5m")
 	}
 
@@ -51,19 +51,19 @@ func TestPGAssetResolverEpochFenceTTLAndTrueLRU(t *testing.T) {
 	coldID := sameShardIDs[1]
 	for i := 0; i < assetCachePerShard; i++ {
 		id := sameShardIDs[i]
-		r.putCached(id, AssetMeta{AssetID: id, LibraryID: 1}, nil)
+		r.putCached(id, AssetMeta{AssetID: id, LibraryID: 1})
 	}
 	// Touch hotID (oldest inserted) -> moves to front.
-	if _, _, _, hit := r.getCached(hotID); !hit {
+	if _, _, hit := r.getCached(hotID); !hit {
 		t.Fatalf("expected hit on hotID=%d before eviction", hotID)
 	}
 	// Insert one more entry into the full shard -> must evict coldID, NOT hotID.
 	extraID := sameShardIDs[assetCachePerShard]
-	r.putCached(extraID, AssetMeta{AssetID: extraID, LibraryID: 1}, nil)
-	if _, _, _, hit := r.getCached(hotID); !hit {
+	r.putCached(extraID, AssetMeta{AssetID: extraID, LibraryID: 1})
+	if _, _, hit := r.getCached(hotID); !hit {
 		t.Fatalf("true LRU failed: touched hotID=%d was evicted", hotID)
 	}
-	if _, _, _, hit := r.getCached(coldID); hit {
+	if _, _, hit := r.getCached(coldID); hit {
 		t.Fatalf("true LRU failed: untouched coldID=%d should have been evicted", coldID)
 	}
 }
@@ -86,7 +86,7 @@ func TestPGAssetResolverBoundedEvictionUnderRepeatedInvalidateInsert(t *testing.
 			r.putCached(id, AssetMeta{
 				AssetID:   id,
 				LibraryID: int64(1 + (idx % 3)),
-			}, nil)
+			})
 			if idx%2 == 0 {
 				r.InvalidateAsset(id)
 			}
@@ -108,7 +108,7 @@ func TestPGAssetResolverBoundedEvictionUnderRepeatedInvalidateInsert(t *testing.
 
 	// Fill shard past capacity without invalidating and verify strict cap enforcement.
 	for _, id := range sameShardIDs {
-		r.putCached(id, AssetMeta{AssetID: id, LibraryID: 9}, nil)
+		r.putCached(id, AssetMeta{AssetID: id, LibraryID: 9})
 	}
 	targetShard.mu.Lock()
 	itemsLen := len(targetShard.items)

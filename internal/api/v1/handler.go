@@ -143,6 +143,22 @@ func NewHandler(cfg Config) *Handler {
 	}
 }
 
+// SetOnDemandProber attaches a playback-boundary fallback prober invoked only
+// when starting playback on an asset still in probe_source='pending'.
+func (h *Handler) SetOnDemandProber(fn func(ctx context.Context, detail *catalog.ItemDetail) bool) {
+	if h != nil && h.playbackFacade != nil {
+		h.playbackFacade.SetOnDemandProber(fn)
+	}
+}
+
+// PlaybackFacade returns the handler's underlying playback SessionFacade.
+func (h *Handler) PlaybackFacade() *playback.SessionFacade {
+	if h == nil {
+		return nil
+	}
+	return h.playbackFacade
+}
+
 // Close detaches event-bus subscriptions and cleanly closes open WebSocket connections.
 func (h *Handler) Close() error {
 	if h == nil || h.events == nil {

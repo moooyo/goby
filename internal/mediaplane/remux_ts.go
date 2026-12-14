@@ -41,11 +41,11 @@ func ParseTSSegmentIndex(segment string) (int, error) {
 // ServeRemuxTSMaster implements Tier 1 Pure-Go Zero-Transcode MPEG-TS HLS v3
 // master.m3u8 generation reusing the precomputed goby.idx.v1 index cache.
 func (s *Service) ServeRemuxTSMaster(ctx context.Context, w http.ResponseWriter, r *http.Request, assetID int64, rawQuery string) error {
-	asset, backend, err := s.resolveAsset(ctx, assetID)
+	asset, err := s.resolveAssetMeta(ctx, assetID)
 	if err != nil {
 		return err
 	}
-	cached, err := s.getOrLoadIndex(ctx, asset, backend)
+	cached, err := s.getOrLoadIndex(ctx, asset)
 	if err != nil {
 		return err
 	}
@@ -86,11 +86,11 @@ func (s *Service) ServeRemuxTSMaster(ctx context.Context, w http.ResponseWriter,
 // ServeRemuxTSPlaylist implements Tier 1 Pure-Go Zero-Transcode MPEG-TS HLS v3
 // VOD media playlist generation referencing seg/{i}.ts segments.
 func (s *Service) ServeRemuxTSPlaylist(ctx context.Context, w http.ResponseWriter, r *http.Request, assetID int64, audioTrack, rawQuery string) error {
-	asset, backend, err := s.resolveAsset(ctx, assetID)
+	asset, err := s.resolveAssetMeta(ctx, assetID)
 	if err != nil {
 		return err
 	}
-	cached, err := s.getOrLoadIndex(ctx, asset, backend)
+	cached, err := s.getOrLoadIndex(ctx, asset)
 	if err != nil {
 		return err
 	}
@@ -126,11 +126,11 @@ func (s *Service) ServeRemuxTSSegment(ctx context.Context, w http.ResponseWriter
 	if segIdx < 0 {
 		return ErrInvalidSegment
 	}
-	asset, backend, err := s.resolveAsset(ctx, assetID)
+	asset, err := s.resolveAssetMeta(ctx, assetID)
 	if err != nil {
 		return err
 	}
-	cached, err := s.getOrLoadIndex(ctx, asset, backend)
+	cached, err := s.getOrLoadIndex(ctx, asset)
 	if err != nil {
 		return err
 	}
@@ -160,6 +160,10 @@ func (s *Service) ServeRemuxTSSegment(ctx context.Context, w http.ResponseWriter
 		Index:         physicalIdx,
 	}
 	data, err := s.segments.GetOrCompute(ctx, key, func(computeCtx context.Context) ([]byte, error) {
+		backend, beErr := s.resolveBackend(computeCtx, asset)
+		if beErr != nil {
+			return nil, beErr
+		}
 		var ra io.ReaderAt
 		if s.blockCache != nil {
 			var bcra *BlockCachedReaderAt
@@ -316,11 +320,11 @@ func (s *Service) ServeHybridTSMaster(ctx context.Context, w http.ResponseWriter
 	if !isValidProfileHash(profile) {
 		return ErrInvalidRequest
 	}
-	asset, backend, err := s.resolveAsset(ctx, assetID)
+	asset, err := s.resolveAssetMeta(ctx, assetID)
 	if err != nil {
 		return err
 	}
-	cached, err := s.getOrLoadIndex(ctx, asset, backend)
+	cached, err := s.getOrLoadIndex(ctx, asset)
 	if err != nil {
 		return err
 	}
@@ -373,11 +377,11 @@ func (s *Service) ServeHybridTSPlaylist(ctx context.Context, w http.ResponseWrit
 			return err
 		}
 	}
-	asset, backend, err := s.resolveAsset(ctx, assetID)
+	asset, err := s.resolveAssetMeta(ctx, assetID)
 	if err != nil {
 		return err
 	}
-	cached, err := s.getOrLoadIndex(ctx, asset, backend)
+	cached, err := s.getOrLoadIndex(ctx, asset)
 	if err != nil {
 		return err
 	}
@@ -419,14 +423,14 @@ func (s *Service) ServeHybridTSSegment(
 	if segIdx < 0 {
 		return ErrInvalidSegment
 	}
-	asset, backend, err := s.resolveAsset(ctx, assetID)
+	asset, err := s.resolveAssetMeta(ctx, assetID)
 	if err != nil {
 		return err
 	}
 	if err := validateTicketAssetRevision(claims, asset); err != nil {
 		return err
 	}
-	cached, err := s.getOrLoadIndex(ctx, asset, backend)
+	cached, err := s.getOrLoadIndex(ctx, asset)
 	if err != nil {
 		return err
 	}
@@ -462,6 +466,10 @@ func (s *Service) ServeHybridTSSegment(
 		Index:         physicalIdx,
 	}
 	data, err := s.segments.GetOrCompute(ctx, tsKey, func(computeCtx context.Context) ([]byte, error) {
+		backend, beErr := s.resolveBackend(computeCtx, asset)
+		if beErr != nil {
+			return nil, beErr
+		}
 		var ra io.ReaderAt
 		if s.blockCache != nil {
 			var bcra *BlockCachedReaderAt
@@ -524,7 +532,7 @@ func (s *Service) ServeTranscodeTSMaster(ctx context.Context, w http.ResponseWri
 	if !isValidProfileHash(profile) {
 		return ErrInvalidRequest
 	}
-	asset, _, err := s.resolveAsset(ctx, assetID)
+	asset, err := s.resolveAssetMeta(ctx, assetID)
 	if err != nil {
 		return err
 	}
@@ -568,7 +576,7 @@ func (s *Service) ServeTranscodeTSPlaylist(ctx context.Context, w http.ResponseW
 			return err
 		}
 	}
-	asset, _, err := s.resolveAsset(ctx, assetID)
+	asset, err := s.resolveAssetMeta(ctx, assetID)
 	if err != nil {
 		return err
 	}
@@ -610,7 +618,7 @@ func (s *Service) ServeTranscodeTSSegment(
 	if segIdx < 0 {
 		return ErrInvalidSegment
 	}
-	asset, backend, err := s.resolveAsset(ctx, assetID)
+	asset, err := s.resolveAssetMeta(ctx, assetID)
 	if err != nil {
 		return err
 	}
@@ -651,6 +659,10 @@ func (s *Service) ServeTranscodeTSSegment(
 		Index:         segIdx,
 	}
 	data, err := s.segments.GetOrCompute(ctx, tsKey, func(computeCtx context.Context) ([]byte, error) {
+		backend, beErr := s.resolveBackend(computeCtx, asset)
+		if beErr != nil {
+			return nil, beErr
+		}
 		vInit, vSeg, vErr := s.fetchTranscodeVideoCMAFPair(computeCtx, claims, asset, backend, profile, win, segIdx, startMS, durMS)
 		if vErr != nil {
 			return nil, vErr
@@ -799,7 +811,7 @@ func (s *Service) fetchTranscodeVideoCMAFPair(
 			}
 			needsEmbeddedSub := specPtr != nil && specPtr.BurnSubtitleIdx >= 0 && !isExternalSubtitleIndex(asset, specPtr.BurnSubtitleIdx)
 			if isCMAFIndexableContainer(asset.Container, asset.RelPath) && (!needsEmbeddedSub || isMKVContainer(asset.Container, asset.RelPath)) {
-				if cached, idxErr := s.getOrLoadIndex(computeCtx, asset, backend); idxErr == nil && cached.index.VideoTrack != nil && len(cached.segments) > 0 {
+				if cached, idxErr := s.getOrLoadIndex(computeCtx, asset); idxErr == nil && cached.index.VideoTrack != nil && len(cached.segments) > 0 {
 					s.attachDemuxWindowReader(&req, cached, asset, backend, true, -1, needsEmbeddedSub)
 				}
 			}

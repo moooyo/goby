@@ -13,16 +13,15 @@ import (
 	"github.com/moooyo/goby/internal/kernel/cmaf/hls"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/segcache"
-	"github.com/moooyo/goby/internal/platform/storage"
 )
 
 // ServeRemuxMaster implements Tier 1 Pure-Go CMAF Remux master.m3u8 generation.
 func (s *Service) ServeRemuxMaster(ctx context.Context, w http.ResponseWriter, r *http.Request, assetID int64, rawQuery string) error {
-	asset, backend, err := s.resolveAsset(ctx, assetID)
+	asset, err := s.resolveAssetMeta(ctx, assetID)
 	if err != nil {
 		return err
 	}
-	cached, err := s.getOrLoadIndex(ctx, asset, backend)
+	cached, err := s.getOrLoadIndex(ctx, asset)
 	if err != nil {
 		if errors.Is(err, cmaf.ErrUnsupported) && s.transcoder != nil && asset.DurationMS > 0 {
 			if rc, ok := requestClaimsFromContext(ctx); ok && !rc.AllowTranscode {
@@ -105,11 +104,11 @@ func (s *Service) ServeRemuxMaster(ctx context.Context, w http.ResponseWriter, r
 
 // ServeRemuxPlaylist implements Tier 1 Pure-Go CMAF Remux natural-GOP media playlist generation.
 func (s *Service) ServeRemuxPlaylist(ctx context.Context, w http.ResponseWriter, r *http.Request, assetID int64, track, rawQuery string) error {
-	asset, backend, err := s.resolveAsset(ctx, assetID)
+	asset, err := s.resolveAssetMeta(ctx, assetID)
 	if err != nil {
 		return err
 	}
-	cached, err := s.getOrLoadIndex(ctx, asset, backend)
+	cached, err := s.getOrLoadIndex(ctx, asset)
 	if err != nil {
 		if errors.Is(err, cmaf.ErrUnsupported) && s.transcoder != nil && asset.DurationMS > 0 {
 			if rc, ok := requestClaimsFromContext(ctx); ok && !rc.AllowTranscode {
@@ -150,11 +149,11 @@ func (s *Service) ServeRemuxPlaylist(ctx context.Context, w http.ResponseWriter,
 
 // ServeRemuxInit implements Tier 1 Pure-Go CMAF Remux init.mp4 generation via segcache.Store.
 func (s *Service) ServeRemuxInit(ctx context.Context, w http.ResponseWriter, r *http.Request, assetID int64, track string) error {
-	asset, backend, err := s.resolveAsset(ctx, assetID)
+	asset, err := s.resolveAssetMeta(ctx, assetID)
 	if err != nil {
 		return err
 	}
-	cached, err := s.getOrLoadIndex(ctx, asset, backend)
+	cached, err := s.getOrLoadIndex(ctx, asset)
 	if err != nil {
 		return err
 	}
@@ -209,11 +208,11 @@ func (s *Service) ServeHybridMaster(ctx context.Context, w http.ResponseWriter, 
 	if !isValidProfileHash(profile) {
 		return ErrInvalidRequest
 	}
-	asset, backend, err := s.resolveAsset(ctx, assetID)
+	asset, err := s.resolveAssetMeta(ctx, assetID)
 	if err != nil {
 		return err
 	}
-	cached, err := s.getOrLoadIndex(ctx, asset, backend)
+	cached, err := s.getOrLoadIndex(ctx, asset)
 	if err != nil {
 		if errors.Is(err, cmaf.ErrUnsupported) && s.transcoder != nil && asset.DurationMS > 0 {
 			if rc, ok := requestClaimsFromContext(ctx); ok && !rc.AllowTranscode {
@@ -299,7 +298,7 @@ func (s *Service) ServeHybridAudioPlaylist(ctx context.Context, w http.ResponseW
 	if _, _, err := parseHybridAudioTrack(track); err != nil {
 		return err
 	}
-	asset, backend, err := s.resolveAsset(ctx, assetID)
+	asset, err := s.resolveAssetMeta(ctx, assetID)
 	if err != nil {
 		return err
 	}
@@ -309,7 +308,7 @@ func (s *Service) ServeHybridAudioPlaylist(ctx context.Context, w http.ResponseW
 	}
 	tq := ticketQueryOnly(rawQuery)
 
-	cached, idxErr := s.getOrLoadIndex(ctx, asset, backend)
+	cached, idxErr := s.getOrLoadIndex(ctx, asset)
 	if idxErr == nil && len(cached.segments) > 0 {
 		win := resolveMediaWindow(ctx, nil, max(cached.index.DurationMS, asset.DurationMS))
 		segments, _ := sliceWindowSegments(cached.segments, win)
@@ -378,7 +377,7 @@ func (s *Service) ServeTranscodeMaster(ctx context.Context, w http.ResponseWrite
 	if !isValidProfileHash(profile) {
 		return ErrInvalidRequest
 	}
-	asset, backend, err := s.resolveAsset(ctx, assetID)
+	asset, err := s.resolveAssetMeta(ctx, assetID)
 	if err != nil {
 		return err
 	}
@@ -386,16 +385,16 @@ func (s *Service) ServeTranscodeMaster(ctx context.Context, w http.ResponseWrite
 	if win.durationMS <= 0 {
 		return ErrInvalidRequest
 	}
-	return s.serveTranscodeMaster(ctx, w, r, asset, backend, profile, rawQuery, "video/main.m3u8")
+	return s.serveTranscodeMaster(ctx, w, r, asset, true, profile, rawQuery, "video/main.m3u8")
 }
 
-func (s *Service) serveTranscodeMaster(ctx context.Context, w http.ResponseWriter, r *http.Request, asset AssetMeta, backend storage.Backend, profile, rawQuery, primaryURI string) error {
+func (s *Service) serveTranscodeMaster(ctx context.Context, w http.ResponseWriter, r *http.Request, asset AssetMeta, tryIndex bool, profile, rawQuery, primaryURI string) error {
 	if _, err := parseStartMSQuery(rawQuery); err != nil {
 		return err
 	}
 
 	meta := resolveTranscodeMasterMeta(s, profile, asset)
-	audioRenditions := s.buildTranscodeAudioRenditions(ctx, r, asset, backend, meta, rawQuery)
+	audioRenditions := s.buildTranscodeAudioRenditions(ctx, r, asset, tryIndex, meta, rawQuery)
 	subRenditions := buildMasterSubtitleRenditions(r, asset, meta.burnSubtitleIdx)
 
 	primaryVideoCodec := buildTranscodeRFC6381Codecs(meta.vcodec, "", meta.width, meta.height, meta.bitDepth, false)
@@ -478,7 +477,7 @@ func (s *Service) buildTranscodeAudioRenditions(
 	ctx context.Context,
 	r *http.Request,
 	asset AssetMeta,
-	backend storage.Backend,
+	tryIndex bool,
 	meta transcodeMasterMeta,
 	rawQuery string,
 ) []hls.AudioRendition {
@@ -510,8 +509,8 @@ func (s *Service) buildTranscodeAudioRenditions(
 	// Tier 1 Pure-Go audio remux (zero FFmpeg) while incompatible tracks route to
 	// Tier 2 Audio-Only CMAF transcode.
 	var cached *cachedMediaIndex
-	if backend != nil && isCMAFIndexableContainer(asset.Container, asset.RelPath) {
-		if c, idxErr := s.getOrLoadIndex(ctx, asset, backend); idxErr == nil && c != nil && c.index != nil {
+	if tryIndex && isCMAFIndexableContainer(asset.Container, asset.RelPath) {
+		if c, idxErr := s.getOrLoadIndex(ctx, asset); idxErr == nil && c != nil && c.index != nil {
 			cached = c
 		}
 	}
@@ -627,7 +626,7 @@ func (s *Service) serveFallbackTranscodeMaster(ctx context.Context, w http.Respo
 		}
 	}
 	w.Header().Set("X-Goby-Fallback-Tier", string(playback.TierWindowTranscode))
-	return s.serveTranscodeMaster(ctx, w, r, asset, nil, fallbackProfile, effQuery, primaryURI)
+	return s.serveTranscodeMaster(ctx, w, r, asset, false, fallbackProfile, effQuery, primaryURI)
 }
 
 // serveFallbackTranscodePlaylist seamlessly transitions a Tier 1 remux media
@@ -868,7 +867,7 @@ func (s *Service) ServeTranscodePlaylist(ctx context.Context, w http.ResponseWri
 	if !isValidProfileHash(profile) {
 		return ErrInvalidRequest
 	}
-	asset, _, err := s.resolveAsset(ctx, assetID)
+	asset, err := s.resolveAssetMeta(ctx, assetID)
 	if err != nil {
 		return err
 	}

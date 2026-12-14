@@ -382,6 +382,16 @@ func (q *PGQueue) Release(ctx context.Context, jobID int64, workerID string) err
 // Fail records an error and either requeues with PostgreSQL server-side backoff
 // or transitions to failed. Returns ErrLeaseLost if workerID no longer owns the lease.
 func (q *PGQueue) Fail(ctx context.Context, jobID int64, workerID string, errMsg string, retryAfter time.Duration) error {
+	if retryAfter < 0 {
+		tag, err := q.pool.Exec(ctx, pgFailSupersededSQL, jobID, workerID, errMsg)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrLeaseLost
+		}
+		return nil
+	}
 	tag, err := q.pool.Exec(ctx, pgFailSQL,
 		jobID, workerID, errMsg, nonNegativeSeconds(retryAfter),
 	)
@@ -711,7 +721,7 @@ func (m *MemoryQueue) Fail(_ context.Context, jobID int64, workerID string, errM
 	if j == nil || j.State != StateRunning || j.LeaseOwner != workerID {
 		return ErrLeaseLost
 	}
-	if j.Attempts >= j.MaxAttempts || m.hasQueuedDuplicateLocked(j.Kind, j.ResourceKey, j.ID) {
+	if retryAfter < 0 || j.Attempts >= j.MaxAttempts || m.hasQueuedDuplicateLocked(j.Kind, j.ResourceKey, j.ID) {
 		j.State = StateFailed
 	} else {
 		j.State = StateQueued

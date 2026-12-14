@@ -19,7 +19,6 @@ import (
 	"github.com/moooyo/goby/internal/kernel/subtitle"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/segcache"
-	"github.com/moooyo/goby/internal/platform/storage"
 )
 
 const (
@@ -206,10 +205,9 @@ func buildSyntheticLivePGSManifest(durationMS int64, windowMS int64) subtitle.PG
 func (s *Service) resolveMKVPGSTrack(
 	ctx context.Context,
 	asset AssetMeta,
-	backend storage.Backend,
 	sub SubtitleMeta,
 ) (*cachedMediaIndex, cmaf.SubtitleTrack, error) {
-	cached, err := s.getOrLoadIndex(ctx, asset, backend)
+	cached, err := s.getOrLoadIndex(ctx, asset)
 	if err != nil {
 		if errors.Is(err, cmaf.ErrUnsupported) {
 			return nil, cmaf.SubtitleTrack{}, ErrTrackNotFound
@@ -235,7 +233,7 @@ func (s *Service) ServePGSManifest(
 	assetID int64,
 	track string,
 ) error {
-	asset, backend, err := s.resolveAsset(ctx, assetID)
+	asset, err := s.resolveAssetMeta(ctx, assetID)
 	if err != nil {
 		return err
 	}
@@ -268,7 +266,7 @@ func (s *Service) ServePGSManifest(
 			w.WriteHeader(http.StatusNotModified)
 			return nil
 		}
-		cached, _, rErr := s.resolveMKVPGSTrack(ctx, asset, backend, *sub)
+		cached, _, rErr := s.resolveMKVPGSTrack(ctx, asset, *sub)
 		if rErr != nil {
 			return rErr
 		}
@@ -321,7 +319,7 @@ func (s *Service) ServePGSWindow(
 		return ErrInvalidSegment
 	}
 
-	asset, backend, err := s.resolveAsset(ctx, assetID)
+	asset, err := s.resolveAssetMeta(ctx, assetID)
 	if err != nil {
 		return err
 	}
@@ -391,7 +389,7 @@ func (s *Service) ServePGSWindow(
 			}
 		}
 	} else {
-		cached, subTrack, rErr := s.resolveMKVPGSTrack(ctx, asset, backend, *sub)
+		cached, subTrack, rErr := s.resolveMKVPGSTrack(ctx, asset, *sub)
 		if rErr != nil {
 			return rErr
 		}
@@ -434,6 +432,10 @@ func (s *Service) ServePGSWindow(
 					if raw, gErr := s.imageL2.Get(fctx, l2Key); gErr == nil && len(raw) >= 1 && raw[0] == 1 {
 						return raw[1:], nil
 					}
+				}
+				backend, beErr := s.resolveBackend(fctx, asset)
+				if beErr != nil {
+					return nil, beErr
 				}
 				var ra io.ReaderAt
 				if s.blockCache != nil {

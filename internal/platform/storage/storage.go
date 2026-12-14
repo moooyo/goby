@@ -61,6 +61,12 @@ type SeekableOpener interface {
 	OpenSeekable(ctx context.Context, relPath string) (ReadSeekCloser, int64, error)
 }
 
+// BackendOpener resolves a library storage URI into a cached, read-only Backend.
+// Satisfied by both *BackendRegistry and *ConfinedCache.
+type BackendOpener interface {
+	BackendForURI(storageURI string) (Backend, error)
+}
+
 // Backend defines the read-only media storage primitives shared across POSIX,
 // in-memory, and future remote object/network backends (S3, WebDAV).
 type Backend interface {

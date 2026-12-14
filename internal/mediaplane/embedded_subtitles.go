@@ -25,14 +25,14 @@ func (s *Service) ExtractEmbeddedSubtitle(
 	if streamIndex < 0 {
 		return nil, "", ErrInvalidRequest
 	}
-	asset, backend, err := s.resolveAsset(ctx, assetID)
+	asset, err := s.resolveAssetMeta(ctx, assetID)
 	if err != nil {
 		return nil, "", err
 	}
 	if !isMKVContainer(asset.Container, asset.RelPath) {
 		return nil, "", ErrTrackNotFound
 	}
-	cached, err := s.getOrLoadIndex(ctx, asset, backend)
+	cached, err := s.getOrLoadIndex(ctx, asset)
 	if err != nil {
 		if errors.Is(err, cmaf.ErrUnsupported) {
 			return nil, "", ErrTrackNotFound
@@ -66,6 +66,10 @@ func (s *Service) ExtractEmbeddedSubtitle(
 	}
 
 	compute := func(computeCtx context.Context) ([]byte, error) {
+		backend, beErr := s.resolveBackend(computeCtx, asset)
+		if beErr != nil {
+			return nil, beErr
+		}
 		var ra io.ReaderAt
 		if s.blockCache != nil {
 			bcra := s.newMKVReaderAt(computeCtx, backend, asset)

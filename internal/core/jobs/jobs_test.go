@@ -370,7 +370,7 @@ func TestRunnerParallelWorkerWakeupOnBatchEnqueue(t *testing.T) {
 		release := make(chan struct{})
 		var completed atomic.Int32
 
-		r.Register(KindMetadataImport, func(ctx context.Context, _ Job) error {
+		r.Register(KindMetadataScrape, func(ctx context.Context, _ Job) error {
 			if inFlight.Add(1) == workers {
 				close(allRunning)
 			}
@@ -401,7 +401,7 @@ func TestRunnerParallelWorkerWakeupOnBatchEnqueue(t *testing.T) {
 		reqs := make([]EnqueueRequest, workers)
 		for i := 0; i < workers; i++ {
 			reqs[i] = EnqueueRequest{
-				Kind:        KindMetadataImport,
+				Kind:        KindMetadataScrape,
 				ResourceKey: fmt.Sprintf("item:%d", i+1),
 			}
 		}
@@ -455,7 +455,7 @@ func TestMemoryQueueListRecentFiltersAndOrdering(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Enqueue 1: %v", err)
 	}
-	id2, _, err := q.Enqueue(ctx, EnqueueRequest{Kind: KindMetadataImport, ResourceKey: "item:10", MaxAttempts: 1})
+	id2, _, err := q.Enqueue(ctx, EnqueueRequest{Kind: KindMetadataScrape, ResourceKey: "item:10", MaxAttempts: 1})
 	if err != nil {
 		t.Fatalf("Enqueue 2: %v", err)
 	}
@@ -472,7 +472,7 @@ func TestMemoryQueueListRecentFiltersAndOrdering(t *testing.T) {
 	if err := q.Complete(ctx, j1.ID, "w1"); err != nil {
 		t.Fatalf("Complete 1: %v", err)
 	}
-	j2, err := q.ClaimNext(ctx, "w1", []string{KindMetadataImport}, time.Minute)
+	j2, err := q.ClaimNext(ctx, "w1", []string{KindMetadataScrape}, time.Minute)
 	if err != nil || j2 == nil || j2.ID != id2 {
 		t.Fatalf("ClaimNext 2: j=%v err=%v", j2, err)
 	}
@@ -657,6 +657,59 @@ func TestMaintenanceReclaimPublishesBusWakeup(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for bus.TopicJobsWakeup after ReclaimExpired")
+	}
+}
+
+func TestRunnerPermanentErrorSkipsRetries(t *testing.T) {
+	ctx := context.Background()
+	q := NewMemoryQueue()
+	b := bus.NewMemoryBus("node-perm")
+	defer b.Close()
+
+	var attempts atomic.Int32
+	doneCh := make(chan struct{}, 1)
+
+	r := NewRunner(q, b, RunnerConfig{
+		NodeID:           "node-perm",
+		Concurrency:      1,
+		FallbackInterval: 10 * time.Millisecond,
+		RetryBaseDelay:   10 * time.Millisecond,
+	})
+	r.Register(KindBuildMediaIndex, func(_ context.Context, _ Job) error {
+		attempts.Add(1)
+		select {
+		case doneCh <- struct{}{}:
+		default:
+		}
+		return PermanentError(errors.New("corrupt container header"))
+	})
+	r.Start(ctx)
+	defer r.Stop()
+
+	id, ok, err := r.Enqueue(ctx, EnqueueRequest{
+		Kind:        KindBuildMediaIndex,
+		ResourceKey: "asset:corrupt",
+		MaxAttempts: 5,
+	})
+	if err != nil || !ok {
+		t.Fatalf("Enqueue: ok=%v err=%v", ok, err)
+	}
+
+	select {
+	case <-doneCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for permanent-failure job execution")
+	}
+
+	// Wait past several retry intervals to prove the runner never re-runs it.
+	time.Sleep(120 * time.Millisecond)
+
+	if got := attempts.Load(); got != 1 {
+		t.Fatalf("permanent-error job ran %d times, want exactly 1", got)
+	}
+	failed, err := q.ListRecent(ctx, 10, StateFailed, KindBuildMediaIndex)
+	if err != nil || len(failed) != 1 || failed[0].ID != id {
+		t.Fatalf("expected job %d in StateFailed, got %+v err=%v", id, failed, err)
 	}
 }
 

@@ -129,7 +129,7 @@ func (s *Service) ServeSubtitlePlaylist(
 	if err != nil {
 		return err
 	}
-	asset, _, err := s.resolveAsset(ctx, assetID)
+	asset, err := s.resolveAssetMeta(ctx, assetID)
 	if err != nil {
 		return err
 	}
@@ -177,7 +177,7 @@ func (s *Service) ServeSubtitleVTT(
 	if err != nil {
 		return err
 	}
-	asset, _, err := s.resolveAsset(ctx, assetID)
+	asset, err := s.resolveAssetMeta(ctx, assetID)
 	if err != nil {
 		return err
 	}

@@ -1149,7 +1149,7 @@ test('AdminClient covers media diagnostics, asset/library reprobe, and item resc
           library_id: 5,
           rel_path: 'Movies/Unmatched.mkv',
           job_id: 802,
-          kind: 'metadata_import',
+          kind: 'metadata_scrape',
           enqueued: true,
         },
       };

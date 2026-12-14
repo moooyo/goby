@@ -82,7 +82,7 @@ func (s *Service) BuildTranscodeRequest(ctx context.Context, p InternalTranscode
 			startMS  = p.StartMS
 			durMS    = p.DurationMS
 		)
-		if idxCached, idxErr := s.getOrLoadIndex(ctx, asset, backend); idxErr == nil && len(idxCached.segments) > 0 {
+		if idxCached, idxErr := s.getOrLoadIndex(ctx, asset); idxErr == nil && len(idxCached.segments) > 0 {
 			cached = idxCached
 			schedule = idxCached.segments
 			if p.SegmentIndex >= 0 {
@@ -164,7 +164,7 @@ func (s *Service) BuildTranscodeRequest(ctx context.Context, p InternalTranscode
 		}
 		needsEmbeddedSub := specPtr != nil && specPtr.BurnSubtitleIdx >= 0 && !isExternalSubtitleIndex(asset, specPtr.BurnSubtitleIdx)
 		if isCMAFIndexableContainer(asset.Container, asset.RelPath) && (!needsEmbeddedSub || isMKVContainer(asset.Container, asset.RelPath)) {
-			if cached, idxErr := s.getOrLoadIndex(ctx, asset, backend); idxErr == nil && cached.index.VideoTrack != nil && len(cached.segments) > 0 {
+			if cached, idxErr := s.getOrLoadIndex(ctx, asset); idxErr == nil && cached.index.VideoTrack != nil && len(cached.segments) > 0 {
 				s.attachDemuxWindowReader(&req, cached, asset, backend, true, audioIdx, needsEmbeddedSub)
 			}
 		}
@@ -331,7 +331,7 @@ func (s *Service) openDemuxWindowStream(
 	if !isCMAFIndexableContainer(asset.Container, asset.RelPath) {
 		return nil, 0, cmaf.ErrUnsupported
 	}
-	cached, err := s.getOrLoadIndex(ctx, asset, backend)
+	cached, err := s.getOrLoadIndex(ctx, asset)
 	if err != nil {
 		return nil, 0, err
 	}

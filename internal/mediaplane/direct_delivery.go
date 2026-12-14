@@ -79,7 +79,7 @@ func (s *Service) ServeDirect(ctx context.Context, w http.ResponseWriter, r *htt
 // ServeDownload serves the original asset bytes as an RFC 5987 attachment with
 // zero-copy HTTP Range / sendfile(2) support.
 func (s *Service) ServeDownload(ctx context.Context, w http.ResponseWriter, r *http.Request, assetID int64) error {
-	asset, _, err := s.resolveAsset(ctx, assetID)
+	asset, err := s.resolveAssetMeta(ctx, assetID)
 	if err != nil {
 		return err
 	}
@@ -205,7 +205,7 @@ func (s *Service) ServeBlob(ctx context.Context, w http.ResponseWriter, r *http.
 // BlobStore with immutable caching and Content-Type: application/x-bif. Returns
 // ErrBlobNotFound (HTTP 404) when trickplay thumbnails have not yet been generated.
 func (s *Service) ServeTrickplayBIF(ctx context.Context, w http.ResponseWriter, r *http.Request, assetID int64) error {
-	asset, _, err := s.resolveAsset(ctx, assetID)
+	asset, err := s.resolveAssetMeta(ctx, assetID)
 	if err != nil {
 		return err
 	}

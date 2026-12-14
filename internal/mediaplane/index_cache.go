@@ -40,7 +40,7 @@ func (s *Service) gridSlotBounds(durationMS int64, segIndex int) (startMS, durMS
 	return startMS, durMS, nil
 }
 
-func (s *Service) getOrLoadIndex(ctx context.Context, asset AssetMeta, backend storage.Backend) (*cachedMediaIndex, error) {
+func (s *Service) getOrLoadIndex(ctx context.Context, asset AssetMeta) (*cachedMediaIndex, error) {
 	key := indexCacheKey{assetID: asset.AssetID, mediaRev: asset.MediaRevision}
 	return s.indexCache.getOrLoad(ctx, key, func(loadCtx context.Context) (*cachedMediaIndex, error) {
 		videoIdx, audioIdxs := ResolveIndexTrackSelection(asset)
@@ -60,6 +60,10 @@ func (s *Service) getOrLoadIndex(ctx context.Context, asset AssetMeta, backend s
 		s.indexBlobMisses.Add(1)
 		if s.indexBuilder == nil {
 			return nil, cmaf.ErrFallback{Reason: "index_builder_unavailable"}
+		}
+		backend, beErr := s.resolveBackend(loadCtx, asset)
+		if beErr != nil {
+			return nil, beErr
 		}
 		raw, buildErr := s.indexBuilder.BuildMediaIndex(
 			loadCtx,

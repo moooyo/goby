@@ -161,7 +161,17 @@ func TestCleanRoomArchitectureGuardrails(t *testing.T) {
 				}
 			}
 
-			// 6. Core DAG constraints.
+			// 6. Core DAG & hot-plane cold-origin constraints.
+			if pkgDir == "internal/core/catalog" || strings.HasPrefix(pkgDir, "internal/core/catalog/") ||
+				pkgDir == "internal/core/playstate" || strings.HasPrefix(pkgDir, "internal/core/playstate/") ||
+				pkgDir == "internal/core/collections" || strings.HasPrefix(pkgDir, "internal/core/collections/") ||
+				pkgDir == "internal/core/identity" || strings.HasPrefix(pkgDir, "internal/core/identity/") ||
+				pkgDir == "internal/core/playback" || strings.HasPrefix(pkgDir, "internal/core/playback/") ||
+				pkgDir == "internal/platform/backup" || strings.HasPrefix(pkgDir, "internal/platform/backup/") {
+				if strings.HasPrefix(imp, modulePath+"/internal/platform/storage") {
+					t.Errorf("%s (hot-plane package) imports %q; hot-plane read/control packages must never touch media storage", relPath, imp)
+				}
+			}
 			if pkgDir == "internal/core/playback" || strings.HasPrefix(pkgDir, "internal/core/playback/") {
 				if imp == "database/sql" ||
 					strings.HasPrefix(imp, "github.com/jackc/pgx") ||

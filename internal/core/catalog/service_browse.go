@@ -190,15 +190,6 @@ func (s *Service) GetDetailStatic(ctx context.Context, access UserAccess, itemID
 	if !access.AllowsItem(&detail.ItemSummary) || !access.AllowsTags(detail.Tags) {
 		return nil, ErrForbidden
 	}
-
-	if hasPendingProbeAsset(detail) {
-		if prober := s.getOnDemandProber(); prober != nil && prober(ctx, detail) {
-			s.InvalidateDetail(itemID)
-			if reloaded, rerr := s.loadDetailSingleflight(ctx, itemID); rerr == nil && reloaded != nil {
-				detail = reloaded
-			}
-		}
-	}
 	return detail, nil
 }
 

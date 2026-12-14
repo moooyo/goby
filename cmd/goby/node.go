@@ -105,7 +105,7 @@ type Node struct {
 	ownsPools    bool
 	eventBus     bus.Bus
 	ownsBus      bool
-	ownedStorage *storage.ConfinedCache
+	ownedStorage *storage.BackendRegistry
 
 	blobs         blob.Store
 	segments      segcache.Store
@@ -683,7 +683,10 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		Now:            nowFn,
 	}))
 	if mediaProber != nil && probeRepo != nil {
-		catalogSvc.SetOnDemandProber(pipelines.Analyzer.OnDemandProbeItem)
+		apiV1Handler.SetOnDemandProber(pipelines.Analyzer.OnDemandProbeItem)
+		if embyAdapter != nil {
+			embyAdapter.SetOnDemandProber(pipelines.Analyzer.OnDemandProbeItem)
+		}
 	}
 
 	syncCfg := media.CatalogSyncConfig{

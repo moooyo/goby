@@ -367,6 +367,51 @@ func (s *Service) LookupTranscodeSpec(profileHash string) (TranscodeSpec, bool) 
 
 // --- Internal helpers ---
 
+func (s *Service) resolveAssetMeta(ctx context.Context, assetID int64) (AssetMeta, error) {
+	if assetID <= 0 {
+		return AssetMeta{}, ErrInvalidRequest
+	}
+	if s.assets == nil {
+		return AssetMeta{}, ErrAssetNotFound
+	}
+	if metaResolver, ok := s.assets.(media.AssetMetaResolver); ok {
+		meta, err := metaResolver.ResolveAssetMeta(ctx, assetID)
+		if err != nil {
+			if errors.Is(err, storage.ErrNotFound) || errors.Is(err, ErrAssetNotFound) {
+				return AssetMeta{}, ErrAssetNotFound
+			}
+			return AssetMeta{}, err
+		}
+		if meta.RelPath == "" {
+			return AssetMeta{}, ErrAssetNotFound
+		}
+		return meta, nil
+	}
+	meta, _, err := s.resolveAsset(ctx, assetID)
+	return meta, err
+}
+
+func (s *Service) resolveBackend(ctx context.Context, asset AssetMeta) (storage.Backend, error) {
+	if s.assets == nil {
+		return nil, ErrAssetNotFound
+	}
+	if opener, ok := s.assets.(storage.BackendOpener); ok && asset.StorageURI != "" {
+		backend, err := opener.BackendForURI(asset.StorageURI)
+		if err != nil {
+			if errors.Is(err, storage.ErrNotFound) || errors.Is(err, ErrAssetNotFound) {
+				return nil, ErrAssetNotFound
+			}
+			return nil, err
+		}
+		if backend == nil {
+			return nil, ErrAssetNotFound
+		}
+		return backend, nil
+	}
+	_, backend, err := s.resolveAsset(ctx, asset.AssetID)
+	return backend, err
+}
+
 func (s *Service) resolveAsset(ctx context.Context, assetID int64) (AssetMeta, storage.Backend, error) {
 	if assetID <= 0 {
 		return AssetMeta{}, nil, ErrInvalidRequest

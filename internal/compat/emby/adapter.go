@@ -253,6 +253,14 @@ func NewAdapter(cfg Config) *Adapter {
 // Name returns the unique protocol adapter name ("emby").
 func (a *Adapter) Name() string { return "emby" }
 
+// SetOnDemandProber attaches a playback-boundary fallback prober invoked only
+// when Emby PlaybackInfo targets an asset still in probe_source='pending'.
+func (a *Adapter) SetOnDemandProber(fn func(ctx context.Context, detail *catalog.ItemDetail) bool) {
+	if a != nil && a.playbackFacade != nil {
+		a.playbackFacade.SetOnDemandProber(fn)
+	}
+}
+
 // DefaultListenAddr returns the default HTTP bind address (":8096").
 func (a *Adapter) DefaultListenAddr() string { return a.listenAddr }
 

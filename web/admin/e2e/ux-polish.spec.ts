@@ -1001,7 +1001,7 @@ async function installAdminMocks(page: Page): Promise<Harness> {
           library_id: 1,
           rel_path: 'Sci-Fi/Dune (2021)/Dune.2021.Unmatched.Rip.mkv',
           job_id: 618,
-          kind: 'metadata_import',
+          kind: 'metadata_scrape',
           enqueued: true,
         }),
       });

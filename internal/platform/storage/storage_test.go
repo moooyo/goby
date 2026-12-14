@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"slices"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -1133,5 +1134,117 @@ func TestPOSIXBackendFilteredStreamWalkerSkipsStatAndPreservesOrder(t *testing.T
 	b.SetWalkWorkers(0)
 	if w := b.effectiveWalkWorkers(); w != defaultWalkWorkers {
 		t.Fatalf("effectiveWalkWorkers after SetWalkWorkers(0) = %d, want %d", w, defaultWalkWorkers)
+	}
+}
+
+func TestPOSIXBackendLazyOpenIdleCloseAndSelfHeal(t *testing.T) {
+	mediaRoot := t.TempDir()
+	outsideDir := t.TempDir()
+	moviesDir := filepath.Join(mediaRoot, "movies")
+	if err := os.MkdirAll(moviesDir, 0o755); err != nil {
+		t.Fatalf("mkdir movies: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(moviesDir, "demo.mkv"), []byte("hello-nas-sleep"), 0o644); err != nil {
+		t.Fatalf("write demo.mkv: %v", err)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(mediaRoot, "escape_link")); err != nil {
+		t.Fatalf("symlink escape_link: %v", err)
+	}
+
+	// 1. ValidateStorageURI and ConfinedCache.BackendForURI perform ZERO filesystem syscalls:
+	//    non-existent subpaths inside mediaRoot succeed lexically, while escapes fail immediately.
+	if _, err := ValidateStorageURI(mediaRoot, "unmounted_nas/movies"); err != nil {
+		t.Fatalf("ValidateStorageURI(unmounted_nas/movies) unexpected error: %v", err)
+	}
+	if _, err := ValidateStorageURI(mediaRoot, "/etc"); !errors.Is(err, ErrOutsideRoot) {
+		t.Fatalf("ValidateStorageURI(/etc) err = %v, want ErrOutsideRoot", err)
+	}
+	if _, err := ValidateStorageURI(mediaRoot, "s3://media-bucket/movies"); err != nil {
+		t.Fatalf("ValidateStorageURI(s3://) unexpected error: %v", err)
+	}
+	if _, err := ValidateStorageURI(mediaRoot, "ftp://bad.host/movies"); !errors.Is(err, ErrInvalidPath) {
+		t.Fatalf("ValidateStorageURI(ftp://) err = %v, want ErrInvalidPath", err)
+	}
+
+	cache := NewConfinedCache(mediaRoot)
+	cache.SetIdleTTL(40 * time.Millisecond)
+	defer cache.Close()
+
+	// Escaping symlink passes lexical check but MUST be rejected lazily at first I/O.
+	escBE, err := cache.BackendForURI("escape_link")
+	if err != nil {
+		t.Fatalf("BackendForURI(escape_link) lexical construction failed: %v", err)
+	}
+	if pb := escBE.(*POSIXBackend); pb.IsRootOpen() || pb.RootOpenCount() != 0 {
+		t.Fatalf("BackendForURI opened root eagerly: open=%v count=%d", pb.IsRootOpen(), pb.RootOpenCount())
+	}
+	if _, err := escBE.Stat(context.Background(), "any.mkv"); !errors.Is(err, ErrOutsideRoot) {
+		t.Fatalf("Stat on escaping symlink err = %v, want ErrOutsideRoot", err)
+	}
+
+	// 2. Legitimate backend stays completely cold (0 opens, 0 FDs) until real I/O occurs.
+	be, err := cache.BackendForURI("movies")
+	if err != nil {
+		t.Fatalf("BackendForURI(movies): %v", err)
+	}
+	pb := be.(*POSIXBackend)
+	if pb.IsRootOpen() || pb.RootOpenCount() != 0 {
+		t.Fatalf("expected cold backend before I/O: open=%v count=%d", pb.IsRootOpen(), pb.RootOpenCount())
+	}
+
+	ctx := context.Background()
+	st, err := pb.Stat(ctx, "demo.mkv")
+	if err != nil || st.Size != int64(len("hello-nas-sleep")) {
+		t.Fatalf("Stat(demo.mkv) = (%+v, %v)", st, err)
+	}
+	if !pb.IsRootOpen() || pb.RootOpenCount() != 1 {
+		t.Fatalf("expected 1 open after Stat: open=%v count=%d", pb.IsRootOpen(), pb.RootOpenCount())
+	}
+
+	// Subsequent warm I/O reuses the same os.Root without reopening.
+	rc, err := pb.OpenRange(ctx, "demo.mkv", 0, 5)
+	if err != nil {
+		t.Fatalf("OpenRange: %v", err)
+	}
+	got, _ := io.ReadAll(rc)
+	_ = rc.Close()
+	if string(got) != "hello" {
+		t.Fatalf("OpenRange got %q, want %q", string(got), "hello")
+	}
+	if pb.RootOpenCount() != 1 {
+		t.Fatalf("expected warm root reuse (count=1), got %d", pb.RootOpenCount())
+	}
+
+	// 3. Idle-TTL automatically closes os.Root so NAS / autofs volumes have 0 open dir FDs.
+	deadline := time.Now().Add(time.Second)
+	for pb.IsRootOpen() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if pb.IsRootOpen() {
+		t.Fatal("expected POSIXBackend os.Root to close automatically after idleTTL")
+	}
+
+	// 4. Subsequent I/O seamlessly re-opens os.Root.
+	if _, err := pb.Stat(ctx, "demo.mkv"); err != nil {
+		t.Fatalf("Stat after idle close: %v", err)
+	}
+	if !pb.IsRootOpen() || pb.RootOpenCount() != 2 {
+		t.Fatalf("expected lazy reopen (open=true, count=2), got open=%v count=%d", pb.IsRootOpen(), pb.RootOpenCount())
+	}
+
+	// 5. Stale mount error (ESTALE) immediately retires and closes the current rootHandle.
+	h, err := pb.acquireRoot()
+	if err != nil {
+		t.Fatalf("acquireRoot: %v", err)
+	}
+	pb.releaseRoot(h, syscall.ESTALE)
+	if pb.IsRootOpen() {
+		t.Fatal("expected ESTALE error to evict and close stale os.Root immediately")
+	}
+	if _, err := pb.Stat(ctx, "demo.mkv"); err != nil {
+		t.Fatalf("Stat after ESTALE self-heal: %v", err)
+	}
+	if pb.RootOpenCount() != 3 {
+		t.Fatalf("expected fresh reopen after ESTALE (count=3), got %d", pb.RootOpenCount())
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path"
 	"path/filepath"
@@ -14,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
+	"time"
 )
 
 var (
@@ -21,41 +24,242 @@ var (
 	_ StreamWalker         = (*POSIXBackend)(nil)
 	_ FilteredStreamWalker = (*POSIXBackend)(nil)
 	_ SeekableOpener       = (*POSIXBackend)(nil)
+
+	posixRootOpens atomic.Int64
 )
 
 const (
 	defaultWalkWorkers  = 8
 	defaultWalkPrefetch = 16
+	defaultPOSIXIdleTTL = 60 * time.Second
 )
 
 var errWalkPageFull = errors.New("storage: walk page full")
 
+// POSIXRootOpens returns the cumulative number of lazy os.OpenRoot transitions
+// across all POSIXBackend instances in the process.
+func POSIXRootOpens() int64 {
+	return posixRootOpens.Load()
+}
+
+type rootHandle struct {
+	root     *os.Root
+	resolved string
+	refs     int
+	retired  bool
+}
+
 // POSIXBackend implements Backend over a local directory tree confined by
 // Go's stdlib os.Root so symbolic links can never escape the media root.
 // All operations are strictly read-only.
+//
+// The underlying os.Root directory descriptor is opened lazily on the first
+// physical I/O operation and automatically closed after idleTTL of inactivity
+// once all in-flight operations finish, allowing mounted NAS / autofs volumes
+// to spin down or unmount cleanly and self-healing across stale mounts.
 type POSIXBackend struct {
 	rootDir     string
-	root        *os.Root
+	mediaRoot   string
+	rawURI      string
 	walkWorkers atomic.Int32
 	onWalkStat  func(relPath string) // optional unit-test hook invoked before walk root.Stat calls
-	closeOnce   sync.Once
-	closeErr    error
+	rootOpens   atomic.Int64
+
+	mu        sync.Mutex
+	cur       *rootHandle
+	idleTTL   time.Duration
+	idleTimer *time.Timer
+	idleGen   uint64
+	closed    bool
 }
 
-// NewPOSIXBackend opens rootDir with os.OpenRoot for strictly read-only,
-// symlink-confined media access.
+// NewPOSIXBackend constructs a lazy, strictly read-only, symlink-confined
+// POSIXBackend for rootDir without issuing any filesystem syscalls until the
+// first I/O call.
 func NewPOSIXBackend(rootDir string) (*POSIXBackend, error) {
-	if rootDir == "" {
+	cleaned := strings.TrimSpace(rootDir)
+	if cleaned == "" {
 		return nil, fmt.Errorf("%w: empty root directory", ErrInvalidPath)
 	}
-	root, err := os.OpenRoot(rootDir)
+	return &POSIXBackend{
+		rootDir: filepath.Clean(cleaned),
+		idleTTL: defaultPOSIXIdleTTL,
+	}, nil
+}
+
+// NewConfinedPOSIXBackend constructs a lazy POSIXBackend whose directory is
+// lexically validated against mediaRoot immediately (zero syscalls) and
+// physically symlink-verified via ResolveStorageDir every time os.OpenRoot is
+// lazily acquired.
+func NewConfinedPOSIXBackend(mediaRoot, storageURI string) (*POSIXBackend, error) {
+	dir, err := validateLocalStorageDir(mediaRoot, storageURI)
+	if err != nil {
+		return nil, err
+	}
+	return &POSIXBackend{
+		rootDir:   dir,
+		mediaRoot: strings.TrimSpace(mediaRoot),
+		rawURI:    strings.TrimSpace(storageURI),
+		idleTTL:   defaultPOSIXIdleTTL,
+	}, nil
+}
+
+// SetIdleTTL overrides the inactivity duration after which the underlying
+// os.Root descriptor is automatically closed. Passing <= 0 restores the
+// default (60s).
+func (b *POSIXBackend) SetIdleTTL(d time.Duration) {
+	if b == nil {
+		return
+	}
+	if d <= 0 {
+		d = defaultPOSIXIdleTTL
+	}
+	b.mu.Lock()
+	b.idleTTL = d
+	if b.cur != nil && b.cur.refs == 0 && !b.closed {
+		b.scheduleIdleCloseLocked(b.cur)
+	}
+	b.mu.Unlock()
+}
+
+// IsRootOpen reports whether this backend currently holds an open os.Root
+// directory descriptor.
+func (b *POSIXBackend) IsRootOpen() bool {
+	if b == nil {
+		return false
+	}
+	b.mu.Lock()
+	open := b.cur != nil
+	b.mu.Unlock()
+	return open
+}
+
+// RootOpenCount returns how many times this backend lazily opened os.Root.
+func (b *POSIXBackend) RootOpenCount() int64 {
+	if b == nil {
+		return 0
+	}
+	return b.rootOpens.Load()
+}
+
+func (b *POSIXBackend) acquireRoot() (*rootHandle, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if b.closed {
+		return nil, fs.ErrClosed
+	}
+	if b.cur != nil {
+		b.stopIdleTimerLocked()
+		b.cur.refs++
+		return b.cur, nil
+	}
+
+	openDir := b.rootDir
+	if b.mediaRoot != "" {
+		resolved, err := ResolveStorageDir(b.mediaRoot, b.rawURI)
+		if err != nil {
+			return nil, err
+		}
+		openDir = resolved
+	}
+	root, err := os.OpenRoot(openDir)
 	if err != nil {
 		return nil, mapPOSIXError(err)
 	}
-	return &POSIXBackend{
-		rootDir: rootDir,
-		root:    root,
-	}, nil
+
+	resolvedDir := openDir
+	if abs, absErr := filepath.Abs(openDir); absErr == nil {
+		if realDir, evalErr := filepath.EvalSymlinks(abs); evalErr == nil {
+			resolvedDir = realDir
+		} else {
+			resolvedDir = abs
+		}
+	}
+
+	h := &rootHandle{
+		root:     root,
+		resolved: resolvedDir,
+		refs:     1,
+	}
+	b.cur = h
+	b.rootOpens.Add(1)
+	posixRootOpens.Add(1)
+	slog.Debug("storage: lazily opened posix media root", "dir", openDir)
+	return h, nil
+}
+
+func (b *POSIXBackend) releaseRoot(h *rootHandle, ioErr error) {
+	if h == nil {
+		return
+	}
+	var toClose *os.Root
+	b.mu.Lock()
+	h.refs--
+	if isStaleMountError(ioErr) && b.cur == h {
+		h.retired = true
+		b.cur = nil
+		b.stopIdleTimerLocked()
+	}
+	if h.retired {
+		if h.refs <= 0 {
+			toClose = h.root
+		}
+	} else if b.cur == h && h.refs <= 0 {
+		if b.closed {
+			h.retired = true
+			b.cur = nil
+			toClose = h.root
+		} else {
+			b.scheduleIdleCloseLocked(h)
+		}
+	}
+	b.mu.Unlock()
+
+	if toClose != nil {
+		_ = toClose.Close()
+	}
+}
+
+func (b *POSIXBackend) stopIdleTimerLocked() {
+	b.idleGen++
+	if b.idleTimer != nil {
+		b.idleTimer.Stop()
+		b.idleTimer = nil
+	}
+}
+
+func (b *POSIXBackend) scheduleIdleCloseLocked(h *rootHandle) {
+	b.stopIdleTimerLocked()
+	ttl := b.idleTTL
+	if ttl <= 0 {
+		ttl = defaultPOSIXIdleTTL
+	}
+	gen := b.idleGen
+	b.idleTimer = time.AfterFunc(ttl, func() {
+		var toClose *os.Root
+		b.mu.Lock()
+		if b.idleGen == gen && b.cur == h && h.refs <= 0 {
+			h.retired = true
+			b.cur = nil
+			b.idleTimer = nil
+			toClose = h.root
+		}
+		b.mu.Unlock()
+		if toClose != nil {
+			_ = toClose.Close()
+		}
+	})
+}
+
+func isStaleMountError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, syscall.ESTALE) ||
+		errors.Is(err, syscall.EIO) ||
+		errors.Is(err, syscall.ENOTCONN) ||
+		errors.Is(err, syscall.EBADF)
 }
 
 // SetWalkWorkers configures the default concurrent directory/stat worker count
@@ -81,11 +285,11 @@ func (b *POSIXBackend) effectiveWalkWorkers() int {
 	return defaultWalkWorkers
 }
 
-func (b *POSIXBackend) statPath(relPath string) (fs.FileInfo, error) {
+func (b *POSIXBackend) statPathWithRoot(root *os.Root, relPath string) (fs.FileInfo, error) {
 	if b.onWalkStat != nil {
 		b.onWalkStat(relPath)
 	}
-	return b.root.Stat(relPath)
+	return root.Stat(relPath)
 }
 
 // RootDir returns the root directory path passed to NewPOSIXBackend.
@@ -99,30 +303,28 @@ func (b *POSIXBackend) RootDir() string {
 // the storage root directory. Any symlink or traversal escaping RootDir is
 // rejected with ErrOutsideRoot.
 func (b *POSIXBackend) ConfinedPath(relPath string) (string, error) {
-	if b == nil || b.root == nil {
+	if b == nil {
 		return "", fmt.Errorf("%w: nil POSIX backend", ErrInvalidPath)
 	}
 	clean, err := CleanRelPath(relPath)
 	if err != nil {
 		return "", err
 	}
-	info, err := b.root.Stat(clean)
+
+	h, err := b.acquireRoot()
 	if err != nil {
-		return "", mapPOSIXError(err)
+		return "", err
+	}
+	info, statErr := h.root.Stat(clean)
+	b.releaseRoot(h, statErr)
+	if statErr != nil {
+		return "", mapPOSIXError(statErr)
 	}
 	if info.IsDir() {
 		return "", fmt.Errorf("%w: %q is a directory", ErrInvalidPath, clean)
 	}
 
-	rootAbs, err := filepath.Abs(b.rootDir)
-	if err != nil {
-		return "", mapPOSIXError(err)
-	}
-	rootReal, err := filepath.EvalSymlinks(rootAbs)
-	if err != nil {
-		return "", mapPOSIXError(err)
-	}
-
+	rootReal := h.resolved
 	joined := filepath.Join(rootReal, filepath.FromSlash(clean))
 	targetReal, err := filepath.EvalSymlinks(joined)
 	if err != nil {
@@ -138,15 +340,31 @@ func (b *POSIXBackend) ConfinedPath(relPath string) (string, error) {
 	return targetReal, nil
 }
 
-// Close releases the underlying os.Root file descriptor. It is safe to call
-// multiple times.
+// Close releases the underlying os.Root file descriptor and cancels any pending
+// idle timer. It is safe to call multiple times.
 func (b *POSIXBackend) Close() error {
-	b.closeOnce.Do(func() {
-		if b.root != nil {
-			b.closeErr = b.root.Close()
+	if b == nil {
+		return nil
+	}
+	var toClose *os.Root
+	b.mu.Lock()
+	if !b.closed {
+		b.closed = true
+		b.stopIdleTimerLocked()
+		if b.cur != nil {
+			h := b.cur
+			h.retired = true
+			b.cur = nil
+			if h.refs <= 0 {
+				toClose = h.root
+			}
 		}
-	})
-	return b.closeErr
+	}
+	b.mu.Unlock()
+	if toClose != nil {
+		return toClose.Close()
+	}
+	return nil
 }
 
 // Stat returns file or directory metadata for relPath within the root.
@@ -158,9 +376,14 @@ func (b *POSIXBackend) Stat(ctx context.Context, relPath string) (FileEntry, err
 	if err != nil {
 		return FileEntry{}, err
 	}
-	info, err := b.root.Stat(clean)
+	h, err := b.acquireRoot()
 	if err != nil {
-		return FileEntry{}, mapPOSIXError(err)
+		return FileEntry{}, err
+	}
+	info, statErr := h.root.Stat(clean)
+	b.releaseRoot(h, statErr)
+	if statErr != nil {
+		return FileEntry{}, mapPOSIXError(statErr)
 	}
 	return fileEntryFromInfo(clean, info), nil
 }
@@ -179,9 +402,14 @@ func (b *POSIXBackend) OpenRange(ctx context.Context, relPath string, offset, le
 		return nil, fmt.Errorf("%w: negative offset %d", ErrInvalidPath, offset)
 	}
 
-	f, err := b.root.Open(clean)
+	h, err := b.acquireRoot()
 	if err != nil {
-		return nil, mapPOSIXError(err)
+		return nil, err
+	}
+	f, openErr := h.root.Open(clean)
+	b.releaseRoot(h, openErr)
+	if openErr != nil {
+		return nil, mapPOSIXError(openErr)
 	}
 	info, err := f.Stat()
 	if err != nil {
@@ -222,9 +450,14 @@ func (b *POSIXBackend) openConfinedFile(ctx context.Context, relPath string) (*o
 		return nil, 0, err
 	}
 
-	f, err := b.root.Open(clean)
+	h, err := b.acquireRoot()
 	if err != nil {
-		return nil, 0, mapPOSIXError(err)
+		return nil, 0, err
+	}
+	f, openErr := h.root.Open(clean)
+	b.releaseRoot(h, openErr)
+	if openErr != nil {
+		return nil, 0, mapPOSIXError(openErr)
 	}
 	info, err := f.Stat()
 	if err != nil {
@@ -253,7 +486,7 @@ func (b *POSIXBackend) OpenSeekable(ctx context.Context, relPath string) (ReadSe
 // Walk enumerates regular files beneath prefix in deterministic UTF-8 lexical
 // order of RelPath, skipping symlinks that escape the root, dangle, or form
 // directory cycles.
-func (b *POSIXBackend) Walk(ctx context.Context, prefix, cursor string, pageSize int) (WalkPage, error) {
+func (b *POSIXBackend) Walk(ctx context.Context, prefix, cursor string, pageSize int) (page WalkPage, retErr error) {
 	if err := ctx.Err(); err != nil {
 		return WalkPage{}, err
 	}
@@ -264,8 +497,14 @@ func (b *POSIXBackend) Walk(ctx context.Context, prefix, cursor string, pageSize
 		return WalkPage{}, err
 	}
 
+	h, err := b.acquireRoot()
+	if err != nil {
+		return WalkPage{}, err
+	}
+	defer func() { b.releaseRoot(h, retErr) }()
+
 	if cleanPrefix != "" {
-		info, err := b.root.Stat(cleanPrefix)
+		info, err := h.root.Stat(cleanPrefix)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return WalkPage{Done: true}, nil
@@ -289,7 +528,7 @@ func (b *POSIXBackend) Walk(ctx context.Context, prefix, cursor string, pageSize
 	if prefetchCap < 1 {
 		prefetchCap = 1
 	}
-	walker := newPOSIXWalker(ctx, b, cursor, workers, prefetchCap, prefetchCap, nil)
+	walker := newPOSIXWalker(ctx, b, h.root, cursor, workers, prefetchCap, prefetchCap, nil)
 	defer walker.close()
 
 	err = walker.walkDir(cleanPrefix, nil, nil, func(entry FileEntry) error {
@@ -335,7 +574,7 @@ func (b *POSIXBackend) WalkStreamFiltered(
 	prefix string,
 	opts WalkOptions,
 	fn func(FileEntry) error,
-) error {
+) (retErr error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -348,8 +587,14 @@ func (b *POSIXBackend) WalkStreamFiltered(
 		return err
 	}
 
+	h, err := b.acquireRoot()
+	if err != nil {
+		return err
+	}
+	defer func() { b.releaseRoot(h, retErr) }()
+
 	if cleanPrefix != "" {
-		info, err := b.statPath(cleanPrefix)
+		info, err := b.statPathWithRoot(h.root, cleanPrefix)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return nil
@@ -372,7 +617,7 @@ func (b *POSIXBackend) WalkStreamFiltered(
 		workers = b.effectiveWalkWorkers()
 	}
 	prefetchCap := min(defaultWalkPrefetch, max(workers*2, 1))
-	walker := newPOSIXWalker(ctx, b, "", workers, prefetchCap, prefetchCap, opts.NameFilter)
+	walker := newPOSIXWalker(ctx, b, h.root, "", workers, prefetchCap, prefetchCap, opts.NameFilter)
 	defer walker.close()
 
 	return walker.walkDir(cleanPrefix, nil, nil, fn)
@@ -407,6 +652,7 @@ type statFuture struct {
 
 type posixWalker struct {
 	backend       *POSIXBackend
+	root          *os.Root
 	ctx           context.Context
 	cancel        context.CancelFunc
 	cursor        string
@@ -420,6 +666,7 @@ type posixWalker struct {
 func newPOSIXWalker(
 	ctx context.Context,
 	backend *POSIXBackend,
+	root *os.Root,
 	cursor string,
 	workers int,
 	prefetchCap int,
@@ -432,6 +679,7 @@ func newPOSIXWalker(
 	walkCtx, cancel := context.WithCancel(ctx)
 	w := &posixWalker{
 		backend:       backend,
+		root:          root,
 		ctx:           walkCtx,
 		cancel:        cancel,
 		cursor:        cursor,
@@ -483,7 +731,7 @@ func (w *posixWalker) readDir(dirRel string, ancestors []fs.FileInfo) dirReadRes
 		openPath = dirRel
 	}
 
-	dirFile, err := w.backend.root.Open(openPath)
+	dirFile, err := w.root.Open(openPath)
 	if err != nil {
 		if dirRel != "" && isSkippableWalkError(err) {
 			return dirReadResult{}
@@ -556,7 +804,7 @@ func (w *posixWalker) readDir(dirRel string, ancestors []fs.FileInfo) dirReadRes
 			if w.cursor != "" && childPath <= w.cursor && canPruneDir(childPath+"/", w.cursor) {
 				continue
 			}
-			info, err := w.backend.statPath(childPath)
+			info, err := w.backend.statPathWithRoot(w.root,childPath)
 			if err != nil {
 				if isSkippableWalkError(err) {
 					continue
@@ -611,7 +859,7 @@ func (w *posixWalker) readDir(dirRel string, ancestors []fs.FileInfo) dirReadRes
 			if err := w.ctx.Err(); err != nil {
 				return dirReadResult{err: err}
 			}
-			info, err := w.backend.statPath(items[i].relPath)
+			info, err := w.backend.statPathWithRoot(w.root,items[i].relPath)
 			if err != nil {
 				if isSkippableWalkError(err) {
 					items[i].skip = true
@@ -695,7 +943,7 @@ func (w *posixWalker) walkDir(
 				fut := &statFuture{done: make(chan struct{})}
 				rel := item.relPath
 				if !w.trySubmit(func() {
-					fut.info, fut.err = w.backend.statPath(rel)
+					fut.info, fut.err = w.backend.statPathWithRoot(w.root,rel)
 					close(fut.done)
 				}) {
 					return
@@ -753,7 +1001,7 @@ func (w *posixWalker) walkDir(
 				info = fut.info
 			} else {
 				var err error
-				info, err = w.backend.statPath(item.relPath)
+				info, err = w.backend.statPathWithRoot(w.root,item.relPath)
 				if err != nil {
 					if isSkippableWalkError(err) {
 						continue

@@ -4,6 +4,12 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
+)
+
+var (
+	_ BackendOpener = (*BackendRegistry)(nil)
+	_ BackendOpener = (*ConfinedCache)(nil)
 )
 
 const (
@@ -119,6 +125,13 @@ func (r *BackendRegistry) BackendForURI(storageURI string) (Backend, error) {
 	}
 	r.byURI[raw] = b
 	return b, nil
+}
+
+// SetIdleTTL configures the idle close TTL on the underlying POSIX ConfinedCache.
+func (r *BackendRegistry) SetIdleTTL(d time.Duration) {
+	if r != nil && r.confined != nil {
+		r.confined.SetIdleTTL(d)
+	}
 }
 
 // Close closes and evicts all cached remote backends and the owned ConfinedCache.

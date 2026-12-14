@@ -134,12 +134,12 @@ func TestNodeMediaDiagnosticsAdapterActions(t *testing.T) {
 		t.Fatalf("unexpected ReprobeLibrary response: %+v", lResp)
 	}
 
-	// 3. RescrapeItem enqueues metadata_import with SidecarHintsKnown=false and SeriesTitle set.
+	// 3. RescrapeItem enqueues pure online metadata_scrape (zero media storage access) with SeriesTitle set.
 	rResp, err := adapter.RescrapeItem(ctx, 88)
 	if err != nil {
 		t.Fatalf("RescrapeItem: %v", err)
 	}
-	if rResp.ItemID != 88 || !rResp.Enqueued || rResp.Kind != jobs.KindMetadataImport {
+	if rResp.ItemID != 88 || !rResp.Enqueued || rResp.Kind != jobs.KindMetadataScrape {
 		t.Fatalf("unexpected RescrapeItem response: %+v", rResp)
 	}
 
@@ -148,19 +148,19 @@ func TestNodeMediaDiagnosticsAdapterActions(t *testing.T) {
 		t.Fatalf("ListRecent: %v", err)
 	}
 	if len(queued) != 4 {
-		t.Fatalf("expected 4 queued jobs (3 build_media_index + 1 metadata_import), got %d", len(queued))
+		t.Fatalf("expected 4 queued jobs (3 build_media_index + 1 metadata_scrape), got %d", len(queued))
 	}
 
 	foundRescrape := false
 	foundAsset55 := false
 	for _, j := range queued {
 		switch j.Kind {
-		case jobs.KindMetadataImport:
+		case jobs.KindMetadataScrape:
 			var p ingest.MetadataImportPayload
 			if err := json.Unmarshal(j.Payload, &p); err != nil {
-				t.Fatalf("unmarshal metadata_import payload: %v", err)
+				t.Fatalf("unmarshal metadata_scrape payload: %v", err)
 			}
-			if p.ItemID == 88 && !p.SidecarHintsKnown && p.SeriesTitle == "Dark" && p.ReleaseYear == 2017 && p.RelPath == "TV/Dark/Season 01/S01E01.mkv" {
+			if p.ItemID == 88 && p.SidecarHintsKnown && p.SeriesTitle == "Dark" && p.ReleaseYear == 2017 && p.RelPath == "TV/Dark/Season 01/S01E01.mkv" {
 				foundRescrape = true
 			}
 		case jobs.KindBuildMediaIndex:
@@ -174,7 +174,7 @@ func TestNodeMediaDiagnosticsAdapterActions(t *testing.T) {
 		}
 	}
 	if !foundRescrape {
-		t.Fatalf("did not find expected metadata_import payload in queued jobs")
+		t.Fatalf("did not find expected metadata_scrape payload in queued jobs")
 	}
 	if !foundAsset55 {
 		t.Fatalf("did not find expected build_media_index payload for asset 55")

@@ -161,7 +161,7 @@ func RunPeriodicBlobGC(ctx context.Context, runner *jobs.Runner, interval time.D
 	}
 }
 
-// RegisterAll registers all 7 homogeneous background job handlers on deps.Runner.
+// RegisterAll registers all homogeneous background job handlers on deps.Runner.
 func RegisterAll(deps Deps) {
 	if deps.Runner == nil {
 		return
@@ -169,6 +169,43 @@ func RegisterAll(deps Deps) {
 	nowFn := deps.Now
 	if nowFn == nil {
 		nowFn = func() time.Time { return time.Now().UTC() }
+	}
+
+	runOnlineScrape := func(ctx context.Context, payload ingest.MetadataImportPayload, libraryKindHint string) error {
+		if strings.TrimSpace(deps.TMDBAPIKey) == "" || deps.Metadata == nil {
+			return nil
+		}
+		hintKind := strings.TrimSpace(libraryKindHint)
+		if hintKind == "" {
+			hintKind = libraryKindFromItemKind(payload.Kind)
+		}
+		parsed := ingest.ParsePath(hintKind, payload.RelPath)
+		req := BuildTMDBScrapeRequest(payload, parsed, deps.TMDBLanguage)
+		if existing, getErr := deps.Metadata.Get(ctx, payload.ItemID); getErr == nil {
+			if req.Title == "" {
+				req.Title = existing.Canonical.Title
+			}
+			if req.ReleaseYear == 0 {
+				req.ReleaseYear = existing.Canonical.ReleaseYear
+			}
+			if len(existing.Canonical.ExternalIDs) > 0 {
+				if req.ExternalIDs == nil {
+					req.ExternalIDs = make(map[string]string, len(existing.Canonical.ExternalIDs))
+				}
+				for k, v := range existing.Canonical.ExternalIDs {
+					if _, exists := req.ExternalIDs[k]; !exists && v != "" {
+						req.ExternalIDs[k] = v
+					}
+				}
+			}
+		}
+		if _, scrapeErr := deps.Metadata.RunScraper(ctx, payload.ItemID, "tmdb", req); scrapeErr != nil {
+			if errors.Is(scrapeErr, metadata.ErrNotFound) {
+				return nil
+			}
+			return scrapeErr
+		}
+		return nil
 	}
 
 	deps.Runner.Register(jobs.KindLibraryScan, func(ctx context.Context, job jobs.Job) error {
@@ -179,11 +216,11 @@ func RegisterAll(deps Deps) {
 		}
 		if len(job.Payload) > 0 {
 			if err := json.Unmarshal(job.Payload, &payload); err != nil {
-				return fmt.Errorf("jobs: decode library_scan payload: %w", err)
+				return jobs.PermanentError(fmt.Errorf("jobs: decode library_scan payload: %w", err))
 			}
 		}
 		if payload.LibraryID <= 0 {
-			return errors.New("jobs: library_scan requires positive library_id")
+			return jobs.PermanentError(errors.New("jobs: library_scan requires positive library_id"))
 		}
 		if deps.TargetResolver == nil {
 			return errors.New("jobs: library target resolver not configured")
@@ -195,7 +232,7 @@ func RegisterAll(deps Deps) {
 		if rawPrefix := strings.TrimSpace(payload.Prefix); rawPrefix != "" {
 			cleanPrefix, err := storage.CleanRelPath(rawPrefix)
 			if err != nil {
-				return fmt.Errorf("jobs: invalid library_scan prefix %q: %w", rawPrefix, err)
+				return jobs.PermanentError(fmt.Errorf("jobs: invalid library_scan prefix %q: %w", rawPrefix, err))
 			}
 			target.Prefix = cleanPrefix
 		}
@@ -214,19 +251,15 @@ func RegisterAll(deps Deps) {
 		return nil
 	})
 
-	deps.Runner.Register(jobs.KindMetadataImport, func(ctx context.Context, job jobs.Job) error {
+	deps.Runner.Register(jobs.KindSidecarImport, func(ctx context.Context, job jobs.Job) error {
 		var payload ingest.MetadataImportPayload
 		if len(job.Payload) > 0 {
 			if err := json.Unmarshal(job.Payload, &payload); err != nil {
-				return fmt.Errorf("jobs: decode metadata_import payload: %w", err)
+				return jobs.PermanentError(fmt.Errorf("jobs: decode sidecar_import payload: %w", err))
 			}
 		}
 		if payload.ItemID <= 0 || payload.RelPath == "" || deps.TargetResolver == nil {
 			return nil
-		}
-		target, err := deps.TargetResolver(ctx, payload.LibraryID)
-		if err != nil {
-			return err
 		}
 		hints := metadata.SidecarHints{
 			Known:         payload.SidecarHintsKnown,
@@ -234,43 +267,35 @@ func RegisterAll(deps Deps) {
 			PosterPaths:   payload.SidecarPosters,
 			BackdropPaths: payload.SidecarBackdrops,
 		}
+		// Fast path: when scanner confirmed zero adjacent sidecars exist, skip
+		// storage entirely and delegate directly to pure online scraping.
+		if hints.Known && len(hints.MetadataPaths) == 0 && len(hints.PosterPaths) == 0 && len(hints.BackdropPaths) == 0 {
+			return runOnlineScrape(ctx, payload, "")
+		}
+		target, err := deps.TargetResolver(ctx, payload.LibraryID)
+		if err != nil {
+			return err
+		}
 		if _, err := deps.Metadata.ImportSidecarWithHints(ctx, payload.ItemID, target.Backend, payload.RelPath, hints); err != nil {
 			if !errors.Is(err, metadata.ErrNotFound) {
 				return err
 			}
-			// No adjacent .goby.json / .nfo / artwork sidecars: automatically fall back
-			// to the built-in TMDB online scraper when configured.
-			if strings.TrimSpace(deps.TMDBAPIKey) == "" {
-				return nil
-			}
-			parsed := ingest.ParsePath(target.Kind, payload.RelPath)
-			req := BuildTMDBScrapeRequest(payload, parsed, deps.TMDBLanguage)
-			if existing, getErr := deps.Metadata.Get(ctx, payload.ItemID); getErr == nil {
-				if req.Title == "" {
-					req.Title = existing.Canonical.Title
-				}
-				if req.ReleaseYear == 0 {
-					req.ReleaseYear = existing.Canonical.ReleaseYear
-				}
-				if len(existing.Canonical.ExternalIDs) > 0 {
-					if req.ExternalIDs == nil {
-						req.ExternalIDs = make(map[string]string, len(existing.Canonical.ExternalIDs))
-					}
-					for k, v := range existing.Canonical.ExternalIDs {
-						if _, exists := req.ExternalIDs[k]; !exists && v != "" {
-							req.ExternalIDs[k] = v
-						}
-					}
-				}
-			}
-			if _, scrapeErr := deps.Metadata.RunScraper(ctx, payload.ItemID, "tmdb", req); scrapeErr != nil {
-				if errors.Is(scrapeErr, metadata.ErrNotFound) {
-					return nil
-				}
-				return scrapeErr
-			}
+			return runOnlineScrape(ctx, payload, target.Kind)
 		}
 		return nil
+	})
+
+	deps.Runner.Register(jobs.KindMetadataScrape, func(ctx context.Context, job jobs.Job) error {
+		var payload ingest.MetadataImportPayload
+		if len(job.Payload) > 0 {
+			if err := json.Unmarshal(job.Payload, &payload); err != nil {
+				return jobs.PermanentError(fmt.Errorf("jobs: decode metadata_scrape payload: %w", err))
+			}
+		}
+		if payload.ItemID <= 0 {
+			return nil
+		}
+		return runOnlineScrape(ctx, payload, "")
 	})
 
 	deps.Runner.Register(jobs.KindSubtitleExtract, func(ctx context.Context, job jobs.Job) error {
@@ -378,12 +403,16 @@ func RegisterAll(deps Deps) {
 		}
 
 		// Phase 2 authoritative Rust media probe (+ fused goby.idx.v2 build in
-		// one helper IPC round-trip when backed by the warm Rust pool).
+		// one helper IPC round-trip when backed by the warm Rust pool), followed
+		// immediately by inline embedded subtitle/font extraction so all origin
+		// reads for this asset complete within a single disk wake-up window.
 		var (
 			probedChapters        []probe.ChapterFacts
 			alreadyProbed         bool
 			fusedIndexBlob        []byte
 			fusedIndexUnsupported bool
+			inlineSubIndices      []int
+			inlineSubItemID       int64
 		)
 		if deps.Analyzer != nil && (asset.ProbeSource == probe.SourcePending || (asset.ProbeSource == "" && asset.Video == nil && len(asset.AudioTracks) == 0)) {
 			probeRes, probeErr := deps.Analyzer.EnsureAssetProbedEx(
@@ -396,6 +425,7 @@ func RegisterAll(deps Deps) {
 				backend,
 				media.DefaultRustProbeLimit,
 				true,
+				false,
 			)
 			if probeErr != nil && deps.Logger != nil {
 				deps.Logger.Warn("background rust media probe failed",
@@ -409,12 +439,35 @@ func RegisterAll(deps Deps) {
 				probedChapters = probeRes.Facts.Chapters
 				fusedIndexBlob = probeRes.IndexBlob
 				fusedIndexUnsupported = probeRes.IndexUnsupported
+				inlineSubIndices = probeRes.EmbeddedSubIndices
+				inlineSubItemID = probeRes.PrimaryItemID
 				if refreshed, refreshedBE, rerr := deps.AssetResolver.ResolveAsset(ctx, payload.AssetID); rerr == nil {
 					asset = refreshed
 					if refreshedBE != nil {
 						backend = refreshedBE
 					}
 				}
+			}
+		}
+
+		if len(inlineSubIndices) > 0 && deps.Subtitles != nil && deps.ExternalSubtitleStore != nil {
+			const maxSubtitleBytes = 8 << 20
+			subPayload := ingest.SubtitleExtractPayload{
+				LibraryID:             asset.LibraryID,
+				ItemID:                inlineSubItemID,
+				AssetID:               asset.AssetID,
+				RelPath:               asset.RelPath,
+				MediaRevision:         asset.MediaRevision,
+				EmbeddedStreamIndices: inlineSubIndices,
+			}
+			if embUpdated, embErr := deps.Subtitles.ExtractEmbeddedSubtitles(ctx, backend, subPayload, deps.ExternalSubtitleStore, maxSubtitleBytes); embErr != nil && deps.Logger != nil {
+				deps.Logger.Warn("inline embedded subtitle extraction failed",
+					"asset_id", asset.AssetID,
+					"rel_path", asset.RelPath,
+					"err", embErr,
+				)
+			} else if embUpdated {
+				InvalidateAssetAndItems(ctx, deps.AssetResolver, deps.Catalog, deps.EventBus, asset.AssetID, asset.LibraryID, inlineSubItemID, "subtitle_extract")
 			}
 		}
 
@@ -650,6 +703,17 @@ func BuildTMDBScrapeRequest(payload ingest.MetadataImportPayload, parsed ingest.
 	}
 
 	return req
+}
+
+func libraryKindFromItemKind(kind string) string {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case ingest.ItemKindSeries, ingest.ItemKindSeason, ingest.ItemKindEpisode:
+		return ingest.LibraryKindTV
+	case ingest.ItemKindAlbum, ingest.ItemKindTrack:
+		return ingest.LibraryKindMusic
+	default:
+		return ingest.LibraryKindMovie
+	}
 }
 
 func resolveAssetItemID(

@@ -31,6 +31,7 @@ type AssetMeta struct {
 	AssetID       int64
 	ItemID        int64
 	LibraryID     int64
+	StorageURI    string
 	RelPath       string
 	FileSize      int64
 	MtimeNS       int64
@@ -91,6 +92,13 @@ type SubtitleMeta struct {
 	IsExternal bool
 	BlobKey    string
 	RelPath    string
+}
+
+// AssetMetaResolver resolves an asset ID into its pure technical metadata
+// (PostgreSQL / in-memory cache only) without touching or opening any physical
+// storage backend.
+type AssetMetaResolver interface {
+	ResolveAssetMeta(ctx context.Context, assetID int64) (AssetMeta, error)
 }
 
 // AssetResolver resolves an asset ID into its technical metadata and read-only

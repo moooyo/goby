@@ -39,10 +39,12 @@ type AnalysisPayload struct {
 // ProbeFlightResult carries the coalesced outcome of a singleflight probe
 // (and optional fused goby.idx.v2 build) for one asset.
 type ProbeFlightResult struct {
-	Facts            probe.AssetFacts
-	Updated          bool
-	IndexBlob        []byte
-	IndexUnsupported bool
+	Facts              probe.AssetFacts
+	Updated            bool
+	IndexBlob          []byte
+	IndexUnsupported   bool
+	EmbeddedSubIndices []int
+	PrimaryItemID      int64
 }
 
 // AnalyzerConfig configures an Analyzer coordinating on-demand probing,
@@ -328,13 +330,17 @@ func (a *Analyzer) EnsureAssetProbed(
 	backend storage.Backend,
 	timeout time.Duration,
 ) (probe.AssetFacts, bool, error) {
-	res, err := a.EnsureAssetProbedEx(ctx, assetID, libraryID, relPath, 0, mediaRevision, backend, timeout, false)
+	res, err := a.EnsureAssetProbedEx(ctx, assetID, libraryID, relPath, 0, mediaRevision, backend, timeout, false, true)
 	return res.Facts, res.Updated, err
 }
 
 // EnsureAssetProbedEx runs singleflight-coalesced probing and, when wantIndex
 // is true against a resident *RustMediaProber, fuses libavformat probing and
 // goby.idx.v2 index building into a single Rust helper IPC round-trip.
+// When enqueueEmbeddedSubs is true (playback on-demand path), discovered
+// embedded text subtitle tracks are enqueued asynchronously as KindSubtitleExtract;
+// when false (background KindBuildMediaIndex), callers extract them inline in
+// the same wake-up window using ProbeFlightResult.EmbeddedSubIndices.
 func (a *Analyzer) EnsureAssetProbedEx(
 	ctx context.Context,
 	assetID int64,
@@ -345,6 +351,7 @@ func (a *Analyzer) EnsureAssetProbedEx(
 	backend storage.Backend,
 	timeout time.Duration,
 	wantIndex bool,
+	enqueueEmbeddedSubs bool,
 ) (ProbeFlightResult, error) {
 	if a == nil || assetID <= 0 || backend == nil || a.mediaProber == nil || a.probeRepo == nil {
 		return ProbeFlightResult{}, nil
@@ -405,7 +412,14 @@ func (a *Analyzer) EnsureAssetProbedEx(
 		if uerr != nil {
 			return ProbeFlightResult{}, uerr
 		}
+		var (
+			embeddedSubIndices []int
+			primaryItemID      int64
+		)
 		if updated {
+			if len(itemIDs) > 0 {
+				primaryItemID = itemIDs[0]
+			}
 			if len(facts.Chapters) > 0 {
 				_ = a.replaceContainerChapters(flightCtx, assetID, facts.Chapters, nil)
 			}
@@ -426,45 +440,40 @@ func (a *Analyzer) EnsureAssetProbedEx(
 					"reason":     "rust_probe",
 				})
 			}
-			if a.jobsRunner != nil {
-				isMKV := isMKVRelPathOrContainer(facts.Container, relPath)
-				var embeddedSubIndices []int
-				for _, st := range facts.Streams {
-					if st.Kind == probe.KindSubtitle {
-						if isMKV && isPGSSubtitleCodec(st.Codec) {
-							continue
-						}
-						embeddedSubIndices = append(embeddedSubIndices, st.Index)
+			isMKV := isMKVRelPathOrContainer(facts.Container, relPath)
+			for _, st := range facts.Streams {
+				if st.Kind == probe.KindSubtitle {
+					if isMKV && isPGSSubtitleCodec(st.Codec) {
+						continue
 					}
+					embeddedSubIndices = append(embeddedSubIndices, st.Index)
 				}
-				if len(embeddedSubIndices) > 0 {
-					var primaryItemID int64
-					if len(itemIDs) > 0 {
-						primaryItemID = itemIDs[0]
-					}
-					enqCtx, enqCancel := context.WithTimeout(context.Background(), 5*time.Second)
-					_, _, _ = a.jobsRunner.Enqueue(enqCtx, jobs.EnqueueRequest{
-						Kind:        jobs.KindSubtitleExtract,
-						ResourceKey: fmt.Sprintf("lib:%d:asset:%s:rev:%d:embedded", libraryID, relPath, mediaRevision),
-						Priority:    140,
-						Payload: ingest.SubtitleExtractPayload{
-							LibraryID:             libraryID,
-							ItemID:                primaryItemID,
-							AssetID:               assetID,
-							RelPath:               relPath,
-							MediaRevision:         mediaRevision,
-							EmbeddedStreamIndices: embeddedSubIndices,
-						},
-					})
-					enqCancel()
-				}
+			}
+			if enqueueEmbeddedSubs && a.jobsRunner != nil && len(embeddedSubIndices) > 0 {
+				enqCtx, enqCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				_, _, _ = a.jobsRunner.Enqueue(enqCtx, jobs.EnqueueRequest{
+					Kind:        jobs.KindSubtitleExtract,
+					ResourceKey: fmt.Sprintf("lib:%d:asset:%s:rev:%d:embedded", libraryID, relPath, mediaRevision),
+					Priority:    140,
+					Payload: ingest.SubtitleExtractPayload{
+						LibraryID:             libraryID,
+						ItemID:                primaryItemID,
+						AssetID:               assetID,
+						RelPath:               relPath,
+						MediaRevision:         mediaRevision,
+						EmbeddedStreamIndices: embeddedSubIndices,
+					},
+				})
+				enqCancel()
 			}
 		}
 		return ProbeFlightResult{
-			Facts:            facts,
-			Updated:          updated,
-			IndexBlob:        indexBlob,
-			IndexUnsupported: indexUnsupported,
+			Facts:              facts,
+			Updated:            updated,
+			IndexBlob:          indexBlob,
+			IndexUnsupported:   indexUnsupported,
+			EmbeddedSubIndices: embeddedSubIndices,
+			PrimaryItemID:      primaryItemID,
 		}, nil
 	}
 

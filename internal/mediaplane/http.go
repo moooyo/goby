@@ -86,7 +86,7 @@ func (s *Service) authorizeAssetRequest(r *http.Request) (ticket.Claims, int64, 
 		return ticket.Claims{}, 0, ErrForbidden
 	}
 	if claims.MediaRevision > 0 && s.assets != nil {
-		if meta, _, rErr := s.resolveAsset(r.Context(), assetID); rErr == nil {
+		if meta, rErr := s.resolveAssetMeta(r.Context(), assetID); rErr == nil {
 			if revErr := validateTicketAssetRevision(claims, meta); revErr != nil {
 				return ticket.Claims{}, 0, revErr
 			}

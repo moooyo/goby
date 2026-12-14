@@ -18,13 +18,22 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/moooyo/goby/internal/core/catalog"
+	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/ingest"
 	"github.com/moooyo/goby/internal/core/media"
+	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
 	"github.com/moooyo/goby/internal/kernel/probe"
+	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
+
+type noopTicketMinter struct{}
+
+func (noopTicketMinter) MintAssetTicket(_ ticket.Claims, _ time.Duration) (string, string, error) {
+	return "tok", "", nil
+}
 
 const (
 	envWantRustProbeMock = "GO_WANT_RUST_PROBE_MOCK"
@@ -625,23 +634,56 @@ func TestOnDemandProbeSingleflightAndCorruptFailure(t *testing.T) {
 			return ingest.LibraryTarget{LibraryID: libID, Kind: ingest.LibraryKindMovie, Backend: mem}, nil
 		},
 	})
-	catSvc.SetOnDemandProber(analyzer.OnDemandProbeItem)
+	facade := playback.NewSessionFacade(playback.FacadeConfig{
+		Catalog:        catSvc,
+		Tickets:        noopTicketMinter{},
+		OnDemandProber: analyzer.OnDemandProbeItem,
+	})
 
 	access := catalog.UserAccess{UserID: 1, AllLibraries: true}
+	principal := identity.Principal{
+		SessionID: 1,
+		User:      identity.User{ID: 1, AllowTranscode: true},
+	}
+	client := playback.ClientCapability{
+		Containers:  []string{"mp4", "mkv"},
+		VideoCodecs: []string{"hevc", "h264"},
+		AudioCodecs: []string{"aac"},
+		MaxWidth:    3840,
+		MaxHeight:   2160,
+	}
 
-	// 1. 8 concurrent GetDetailStatic callers on pending item 101 must coalesce into 1 Probe call.
+	// 0. Pure catalog browsing (GetDetailStatic) must NEVER trigger origin probing.
+	dBrowse, err := catSvc.GetDetailStatic(context.Background(), access, 101)
+	if err != nil {
+		t.Fatalf("browse GetDetailStatic: %v", err)
+	}
+	if dBrowse.Versions[0].Assets[0].ProbeSource != probe.SourcePending {
+		t.Fatalf("browse GetDetailStatic mutated ProbeSource = %q, want %q", dBrowse.Versions[0].Assets[0].ProbeSource, probe.SourcePending)
+	}
+	if got := goodCalls.Load(); got != 0 {
+		t.Fatalf("browse GetDetailStatic triggered %d origin probes, want 0", got)
+	}
+
+	// 1. 8 concurrent playback-startup callers on pending item 101 must coalesce into 1 Probe call.
 	var wg sync.WaitGroup
 	errs := make(chan error, 8)
 	for range 8 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			d, err := catSvc.GetDetailStatic(context.Background(), access, 101)
+			planned, err := facade.PlanAllSources(context.Background(), playback.AllSourcesRequest{
+				Protocol:  "v1",
+				Principal: principal,
+				Access:    access,
+				ItemID:    101,
+				Client:    client,
+			})
 			if err != nil {
 				errs <- err
 				return
 			}
-			a := d.Versions[0].Assets[0]
+			a := planned.Detail.Versions[0].Assets[0]
 			if a.ProbeSource != probe.SourceRust || a.DurationMS != 123_000 || len(a.Streams) != 1 || a.Streams[0].Codec != "hevc" {
 				errs <- fmt.Errorf("unexpected probed asset: %+v", a)
 			}
@@ -657,14 +699,27 @@ func TestOnDemandProbeSingleflightAndCorruptFailure(t *testing.T) {
 	}
 
 	// Follow-up warm read must hit DetailCache with zero additional probes.
-	if _, err := catSvc.GetDetailStatic(context.Background(), access, 101); err != nil {
-		t.Fatalf("warm GetDetailStatic: %v", err)
+	if _, err := facade.PlanAllSources(context.Background(), playback.AllSourcesRequest{
+		Protocol:  "v1",
+		Principal: principal,
+		Access:    access,
+		ItemID:    101,
+		Client:    client,
+	}); err != nil {
+		t.Fatalf("warm PlanAllSources: %v", err)
 	}
 	if got := goodCalls.Load(); got != 1 {
 		t.Fatalf("warm read triggered redundant probe: calls=%d", got)
 	}
 
 	// 2. Deterministic corrupt error transitions probe_source -> 'failed' and never re-probes.
+	_, _ = facade.PlanAllSources(context.Background(), playback.AllSourcesRequest{
+		Protocol:  "v1",
+		Principal: principal,
+		Access:    access,
+		ItemID:    102,
+		Client:    client,
+	})
 	dCorrupt, err := catSvc.GetDetailStatic(context.Background(), access, 102)
 	if err != nil {
 		t.Fatalf("corrupt GetDetailStatic 1: %v", err)
@@ -672,9 +727,13 @@ func TestOnDemandProbeSingleflightAndCorruptFailure(t *testing.T) {
 	if dCorrupt.Versions[0].Assets[0].ProbeSource != probe.SourceFailed {
 		t.Fatalf("corrupt ProbeSource = %q, want %q", dCorrupt.Versions[0].Assets[0].ProbeSource, probe.SourceFailed)
 	}
-	if _, err := catSvc.GetDetailStatic(context.Background(), access, 102); err != nil {
-		t.Fatalf("corrupt GetDetailStatic 2: %v", err)
-	}
+	_, _ = facade.PlanAllSources(context.Background(), playback.AllSourcesRequest{
+		Protocol:  "v1",
+		Principal: principal,
+		Access:    access,
+		ItemID:    102,
+		Client:    client,
+	})
 	if got := corruptCalls.Load(); got != 1 {
 		t.Fatalf("corrupt asset must be probed once then marked failed, got %d calls", got)
 	}
@@ -791,21 +850,45 @@ func TestPG17TwoPhaseColdScanAndOnDemandRustProbe(t *testing.T) {
 		t.Fatalf("pre probe_source = %q, want %q", preSrc, probe.SourcePending)
 	}
 
-	// On-demand concurrent GetDetailStatic triggers Rust probe.rs, populates video+audio,
-	// preserves external sidecar subtitle without stream_index collision, and backfills end_ms.
+	// Pure browsing GetDetailStatic must leave probe_source='pending' untouched.
 	access := catalog.UserAccess{UserID: 1, AllLibraries: true}
+	if dBrowse, err := node.catalog.GetDetailStatic(ctx, access, goodItemID); err != nil {
+		t.Fatalf("browse GetDetailStatic: %v", err)
+	} else if dBrowse.Versions[0].Assets[0].ProbeSource != probe.SourcePending {
+		t.Fatalf("browse GetDetailStatic mutated ProbeSource=%q, want pending", dBrowse.Versions[0].Assets[0].ProbeSource)
+	}
+
+	// On-demand concurrent playback startup triggers Rust probe.rs, populates video+audio,
+	// preserves external sidecar subtitle without stream_index collision, and backfills end_ms.
+	principal := identity.Principal{
+		SessionID: 1,
+		User:      identity.User{ID: 1, AllowTranscode: true},
+	}
+	client := playback.ClientCapability{
+		Containers:  []string{"mp4", "mkv"},
+		VideoCodecs: []string{"h264", "mpeg4"},
+		AudioCodecs: []string{"aac"},
+		MaxWidth:    1920,
+		MaxHeight:   1080,
+	}
 	var wg sync.WaitGroup
 	errs := make(chan error, 8)
 	for range 8 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			d, err := node.catalog.GetDetailStatic(ctx, access, goodItemID)
+			planned, err := node.apiV1.PlaybackFacade().PlanAllSources(ctx, playback.AllSourcesRequest{
+				Protocol:  "v1",
+				Principal: principal,
+				Access:    access,
+				ItemID:    goodItemID,
+				Client:    client,
+			})
 			if err != nil {
 				errs <- err
 				return
 			}
-			a := d.Versions[0].Assets[0]
+			a := planned.Detail.Versions[0].Assets[0]
 			if a.ProbeSource != probe.SourceRust || a.DurationMS < 3500 {
 				errs <- fmt.Errorf("unexpected on-demand probed asset: src=%q dur=%d", a.ProbeSource, a.DurationMS)
 				return
@@ -845,7 +928,14 @@ func TestPG17TwoPhaseColdScanAndOnDemandRustProbe(t *testing.T) {
 		t.Fatalf("playable_segments.end_ms = %d, want >= 3500 after Rust probe backfill", segEndMS)
 	}
 
-	// Corrupt AVI transitions to probe_source='failed'.
+	// Corrupt AVI transitions to probe_source='failed' on playback attempt.
+	_, _ = node.apiV1.PlaybackFacade().PlanAllSources(ctx, playback.AllSourcesRequest{
+		Protocol:  "v1",
+		Principal: principal,
+		Access:    access,
+		ItemID:    corruptItemID,
+		Client:    client,
+	})
 	dCorrupt, err := node.catalog.GetDetailStatic(ctx, access, corruptItemID)
 	if err != nil {
 		t.Fatalf("GetDetailStatic corrupt: %v", err)

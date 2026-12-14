@@ -899,7 +899,7 @@ func TestScannerColdWarmDeltaAndMultiVersion(t *testing.T) {
 
 	var metaJobs, subJobs, idxJobs int
 	for {
-		j, err := queue.ClaimNext(ctx, "test-worker", []string{jobs.KindMetadataImport, jobs.KindSubtitleExtract, jobs.KindBuildMediaIndex}, time.Minute)
+		j, err := queue.ClaimNext(ctx, "test-worker", []string{jobs.KindSidecarImport, jobs.KindMetadataScrape, jobs.KindSubtitleExtract, jobs.KindBuildMediaIndex}, time.Minute)
 		if err != nil {
 			t.Fatalf("ClaimNext: %v", err)
 		}
@@ -907,7 +907,7 @@ func TestScannerColdWarmDeltaAndMultiVersion(t *testing.T) {
 			break
 		}
 		switch j.Kind {
-		case jobs.KindMetadataImport:
+		case jobs.KindSidecarImport, jobs.KindMetadataScrape:
 			metaJobs++
 		case jobs.KindSubtitleExtract:
 			subJobs++
@@ -1378,7 +1378,7 @@ func TestScannerRelocatesRenamedAndMovedAssetPreservingAssetID(t *testing.T) {
 
 	// Drain initial jobs and clear delta events before moving the file.
 	for {
-		j, err := queue.ClaimNext(ctx, "worker-1", []string{jobs.KindMetadataImport, jobs.KindSubtitleExtract, jobs.KindBuildMediaIndex}, time.Minute)
+		j, err := queue.ClaimNext(ctx, "worker-1", []string{jobs.KindSidecarImport, jobs.KindMetadataScrape, jobs.KindSubtitleExtract, jobs.KindBuildMediaIndex}, time.Minute)
 		if err != nil {
 			t.Fatalf("ClaimNext: %v", err)
 		}
@@ -2235,7 +2235,7 @@ func TestScannerParallelRelocationAndSidecarChangeDetection(t *testing.T) {
 	// Inspect claimed jobs: series, season, and 2 episodes with SidecarHintsKnown=true.
 	jobsByKind := make(map[string][]MetadataImportPayload)
 	for {
-		j, err := queue.ClaimNext(ctx, "w1", []string{jobs.KindMetadataImport}, time.Minute)
+		j, err := queue.ClaimNext(ctx, "w1", []string{jobs.KindSidecarImport, jobs.KindMetadataScrape}, time.Minute)
 		if err != nil || j == nil {
 			break
 		}
@@ -2271,7 +2271,7 @@ func TestScannerParallelRelocationAndSidecarChangeDetection(t *testing.T) {
 	if sidecarStats.UnchangedSkipped != 2 || sidecarStats.Upserted != 0 || sidecarStats.JobsEnqueued != 1 {
 		t.Fatalf("expected 2 unchanged, 0 upserts, 1 sidecar re-import job, got %+v", sidecarStats)
 	}
-	j, err := queue.ClaimNext(ctx, "w1", []string{jobs.KindMetadataImport}, time.Minute)
+	j, err := queue.ClaimNext(ctx, "w1", []string{jobs.KindSidecarImport}, time.Minute)
 	if err != nil || j == nil {
 		t.Fatalf("expected sidecar metadata job, got j=%v err=%v", j, err)
 	}
@@ -2406,12 +2406,12 @@ func TestScannerSidecarDigestPreventsInfiniteRescanStorm(t *testing.T) {
 
 	drainAll := func() (metaCnt, subCnt int) {
 		for {
-			j, err := queue.ClaimNext(ctx, "w1", []string{jobs.KindMetadataImport, jobs.KindSubtitleExtract, jobs.KindBuildMediaIndex}, time.Minute)
+			j, err := queue.ClaimNext(ctx, "w1", []string{jobs.KindSidecarImport, jobs.KindMetadataScrape, jobs.KindSubtitleExtract, jobs.KindBuildMediaIndex}, time.Minute)
 			if err != nil || j == nil {
 				break
 			}
 			switch j.Kind {
-			case jobs.KindMetadataImport:
+			case jobs.KindSidecarImport, jobs.KindMetadataScrape:
 				metaCnt++
 			case jobs.KindSubtitleExtract:
 				subCnt++
@@ -2719,7 +2719,7 @@ func TestScannerFilteredStreamWalkerSkipsIrrelevantFiles(t *testing.T) {
 	}
 
 	// Verify metadata job received NFO, goby.json, poster, and fanart hints.
-	j, err := queue.ClaimNext(ctx, "w1", []string{jobs.KindMetadataImport}, time.Minute)
+	j, err := queue.ClaimNext(ctx, "w1", []string{jobs.KindSidecarImport}, time.Minute)
 	if err != nil || j == nil {
 		t.Fatalf("expected metadata_import job, got j=%v err=%v", j, err)
 	}

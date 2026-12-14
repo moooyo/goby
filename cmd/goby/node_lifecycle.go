@@ -97,9 +97,19 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 		return nil, fmt.Errorf("goby-next: %w", err)
 	}
 
-	storageCache := storage.NewConfinedCache(cfg.MediaRoot)
-	addCleanup(storageCache.Close)
-	assetResolver := media.NewPGAssetResolver(pools.Foreground, storageCache)
+	storageReg := storage.NewBackendRegistry(storage.RegistryConfig{
+		MediaRoot: cfg.MediaRoot,
+		S3Defaults: storage.S3Config{
+			Endpoint:        cfg.S3Endpoint,
+			Region:          cfg.S3Region,
+			AccessKeyID:     cfg.S3AccessKey,
+			SecretAccessKey: cfg.S3SecretKey,
+			SessionToken:    cfg.S3SessionToken,
+			UsePathStyle:    cfg.S3PathStyle,
+		},
+	})
+	addCleanup(storageReg.Close)
+	assetResolver := media.NewPGAssetResolver(pools.Foreground, storageReg)
 	libAdmin := adminapi.NewLibraryAdmin(catalog.NewPGRepository(pools.Foreground), eventBus, cfg.MediaRoot)
 	setupLock := newPGSetupLock(pools)
 
@@ -129,7 +139,7 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 		WorkerRepo:        compute.NewPGWorkerRepo(pools.Foreground),
 		AssetResolver:     assetResolver,
 		LibraryTargetResolver: func(resolveCtx context.Context, libraryID int64) (ingest.LibraryTarget, error) {
-			return media.ResolveLibraryTarget(resolveCtx, pools.Background, storageCache, libraryID)
+			return media.ResolveLibraryTarget(resolveCtx, pools.Background, storageReg, libraryID)
 		},
 		LiveBlobKeyLister: func(listCtx context.Context) (map[string]struct{}, error) {
 			return blob.ListPGLiveBlobKeys(listCtx, pools.Background)
@@ -148,7 +158,7 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 	}
 	node.ownsPools = true
 	node.ownsBus = true
-	node.ownedStorage = storageCache
+	node.ownedStorage = storageReg
 	if node.ticketSigner != nil {
 		node.ticketSigner.SetRequireAuthGen(true)
 	}

@@ -1161,8 +1161,8 @@ func TestAdminOperationalEndpointsMetricsTokenAndAuditLog(t *testing.T) {
 	jobQ := jobs.NewMemoryQueue()
 	jobRunner := jobs.NewRunner(jobQ, evBus, jobs.RunnerConfig{NodeID: "admin-p4-node"})
 	_, _, _ = jobQ.Enqueue(ctx, jobs.EnqueueRequest{Kind: jobs.KindLibraryScan, ResourceKey: "library:1"})
-	jFailID, _, _ := jobQ.Enqueue(ctx, jobs.EnqueueRequest{Kind: jobs.KindMetadataImport, ResourceKey: "item:99", MaxAttempts: 1})
-	claimed, _ := jobQ.ClaimNext(ctx, "w1", []string{jobs.KindMetadataImport}, time.Minute)
+	jFailID, _, _ := jobQ.Enqueue(ctx, jobs.EnqueueRequest{Kind: jobs.KindMetadataScrape, ResourceKey: "item:99", MaxAttempts: 1})
+	claimed, _ := jobQ.ClaimNext(ctx, "w1", []string{jobs.KindMetadataScrape}, time.Minute)
 	_ = jobQ.Fail(ctx, claimed.ID, "w1", "scraper error", time.Second)
 	_ = jFailID
 
@@ -1320,7 +1320,7 @@ func TestAdminOperationalEndpointsMetricsTokenAndAuditLog(t *testing.T) {
 	}
 
 	// 6. GET /admin/v1/jobs filters by state and kind.
-	rec = doReq(http.MethodGet, "/admin/v1/jobs?limit=10&state=failed&kind=metadata_import", adminTok, nil)
+	rec = doReq(http.MethodGet, "/admin/v1/jobs?limit=10&state=failed&kind=metadata_scrape", adminTok, nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET jobs status=%d body=%s", rec.Code, rec.Body.String())
 	}

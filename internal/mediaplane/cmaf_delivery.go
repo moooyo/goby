@@ -116,7 +116,7 @@ type transcodedCMAFSegmentParams struct {
 	segIndex     int
 	segCount     int
 	segEndMS     int64
-	buildReq     func(context.Context) TranscodeRequest
+	buildReq     func(context.Context) (TranscodeRequest, error)
 }
 
 // serveTranscodedCMAFSegment unifies Tier 2 Hybrid Audio and Tier 3 Windowed
@@ -144,7 +144,10 @@ func (s *Service) serveTranscodedCMAFSegment(
 	// Cold miss progressive streaming path for media segments when supported by transcoder.
 	mfProg, hasMF := s.transcoder.(MediaFrameTranscodeProvider)
 	if hasMF && p.segIndex >= 0 && (r == nil || r.Method != http.MethodHead) {
-		req := p.buildReq(ctx)
+		req, reqErr := p.buildReq(ctx)
+		if reqErr != nil {
+			return reqErr
+		}
 		flusher, _ := w.(http.Flusher)
 		headersWritten := false
 		cacher, hasCacher := s.transcoder.(segmentCachingTranscoder)
@@ -203,7 +206,11 @@ func (s *Service) serveTranscodedCMAFSegment(
 		if s.transcoder == nil {
 			return nil, ErrNoTranscoder
 		}
-		return s.transcoder.EnsureSegment(computeCtx, p.buildReq(computeCtx))
+		req, reqErr := p.buildReq(computeCtx)
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		return s.transcoder.EnsureSegment(computeCtx, req)
 	})
 	if err != nil {
 		return err
@@ -224,11 +231,11 @@ func (s *Service) ServeRemuxSegment(ctx context.Context, w http.ResponseWriter, 
 	if segIndex < 0 && segIndex != seekByTimeSegmentIndex {
 		return ErrInvalidSegment
 	}
-	asset, backend, err := s.resolveAsset(ctx, assetID)
+	asset, err := s.resolveAssetMeta(ctx, assetID)
 	if err != nil {
 		return err
 	}
-	cached, err := s.getOrLoadIndex(ctx, asset, backend)
+	cached, err := s.getOrLoadIndex(ctx, asset)
 	if err != nil {
 		return err
 	}
@@ -264,8 +271,14 @@ func (s *Service) ServeRemuxSegment(ctx context.Context, w http.ResponseWriter, 
 		Index:         physicalIdx,
 	}
 	cacheHit := true
+	var computedBackend storage.Backend
 	data, err := s.segments.GetOrCompute(ctx, key, func(computeCtx context.Context) ([]byte, error) {
 		cacheHit = false
+		backend, beErr := s.resolveBackend(computeCtx, asset)
+		if beErr != nil {
+			return nil, beErr
+		}
+		computedBackend = backend
 		seq := uint32(physicalIdx + 1)
 		if cached.index.Container == "mkv" && s.blockCache != nil {
 			ra := s.newMKVReaderAt(computeCtx, backend, asset)
@@ -300,9 +313,9 @@ func (s *Service) ServeRemuxSegment(ctx context.Context, w http.ResponseWriter, 
 
 	// Trigger non-blocking background prefetch for seg N+1 when serving a cold
 	// segment so sequential video/audio playback hits warm aligned blocks.
-	if !cacheHit && s.blockCache != nil && physicalIdx+1 < len(cached.segments) {
+	if !cacheHit && computedBackend != nil && s.blockCache != nil && physicalIdx+1 < len(cached.segments) {
 		if nextOff, nextLen, ok := cached.index.SegmentByteRange(cached.segments[physicalIdx+1]); ok {
-			s.blockCache.PrefetchRange(ctx, asset.AssetID, asset.MediaRevision, asset.FileSize, backend, asset.RelPath, nextOff, nextLen)
+			s.blockCache.PrefetchRange(ctx, asset.AssetID, asset.MediaRevision, asset.FileSize, computedBackend, asset.RelPath, nextOff, nextLen)
 		}
 	}
 
@@ -331,11 +344,11 @@ func (s *Service) ServeRemuxRawAudioSegment(ctx context.Context, w http.Response
 	if segIndex < 0 && segIndex != seekByTimeSegmentIndex {
 		return ErrInvalidSegment
 	}
-	asset, backend, err := s.resolveAsset(ctx, assetID)
+	asset, err := s.resolveAssetMeta(ctx, assetID)
 	if err != nil {
 		return err
 	}
-	cached, err := s.getOrLoadIndex(ctx, asset, backend)
+	cached, err := s.getOrLoadIndex(ctx, asset)
 	if err != nil {
 		return err
 	}
@@ -371,8 +384,14 @@ func (s *Service) ServeRemuxRawAudioSegment(ctx context.Context, w http.Response
 		Index:         physicalIdx,
 	}
 	cacheHit := true
+	var computedBackend storage.Backend
 	data, err := s.segments.GetOrCompute(ctx, key, func(computeCtx context.Context) ([]byte, error) {
 		cacheHit = false
+		backend, beErr := s.resolveBackend(computeCtx, asset)
+		if beErr != nil {
+			return nil, beErr
+		}
+		computedBackend = backend
 		if cached.index.Container == "mkv" && s.blockCache != nil {
 			ra := s.newMKVReaderAt(computeCtx, backend, asset)
 			defer func() { _ = ra.Close() }()
@@ -394,9 +413,9 @@ func (s *Service) ServeRemuxRawAudioSegment(ctx context.Context, w http.Response
 		return err
 	}
 
-	if !cacheHit && s.blockCache != nil && physicalIdx+1 < len(cached.segments) {
+	if !cacheHit && computedBackend != nil && s.blockCache != nil && physicalIdx+1 < len(cached.segments) {
 		if nextOff, nextLen, ok := cached.index.SegmentByteRange(cached.segments[physicalIdx+1]); ok {
-			s.blockCache.PrefetchRange(ctx, asset.AssetID, asset.MediaRevision, asset.FileSize, backend, asset.RelPath, nextOff, nextLen)
+			s.blockCache.PrefetchRange(ctx, asset.AssetID, asset.MediaRevision, asset.FileSize, computedBackend, asset.RelPath, nextOff, nextLen)
 		}
 	}
 
@@ -436,7 +455,7 @@ func (s *Service) ServeHybridAudioSegment(
 	if err != nil {
 		return err
 	}
-	asset, backend, err := s.resolveAsset(ctx, assetID)
+	asset, err := s.resolveAssetMeta(ctx, assetID)
 	if err != nil {
 		return err
 	}
@@ -462,7 +481,7 @@ func (s *Service) ServeHybridAudioSegment(
 		reqSegIndex = segIndex
 		isSeekAlias = segIndex == seekByTimeSegmentIndex
 	)
-	if idxCached, idxErr := s.getOrLoadIndex(ctx, asset, backend); idxErr == nil && len(idxCached.segments) > 0 {
+	if idxCached, idxErr := s.getOrLoadIndex(ctx, asset); idxErr == nil && len(idxCached.segments) > 0 {
 		cached = idxCached
 		schedule = idxCached.segments
 		win := resolveMediaWindow(ctx, &claims, max(idxCached.index.DurationMS, asset.DurationMS))
@@ -536,7 +555,11 @@ func (s *Service) ServeHybridAudioSegment(
 		segIndex:     segIndex,
 		segCount:     segCount,
 		segEndMS:     relEndMS,
-		buildReq: func(computeCtx context.Context) TranscodeRequest {
+		buildReq: func(computeCtx context.Context) (TranscodeRequest, error) {
+			backend, beErr := s.resolveBackend(computeCtx, asset)
+			if beErr != nil {
+				return TranscodeRequest{}, beErr
+			}
 			var specPtr *TranscodeSpec
 			if spec, ok := s.LookupTranscodeSpec(profile); ok {
 				specCopy := spec
@@ -560,7 +583,7 @@ func (s *Service) ServeHybridAudioSegment(
 			if cached != nil && isCMAFIndexableContainer(asset.Container, asset.RelPath) {
 				s.attachDemuxWindowReader(&req, cached, asset, backend, false, audioIdx, false)
 			}
-			return req
+			return req, nil
 		},
 	})
 }
@@ -586,7 +609,7 @@ func (s *Service) ServeTranscodeSegment(
 	if segIndex < -1 && segIndex != seekByTimeSegmentIndex {
 		return ErrInvalidSegment
 	}
-	asset, backend, err := s.resolveAsset(ctx, assetID)
+	asset, err := s.resolveAssetMeta(ctx, assetID)
 	if err != nil {
 		return err
 	}
@@ -639,8 +662,12 @@ func (s *Service) ServeTranscodeSegment(
 		segIndex:     segIndex,
 		segCount:     segCount,
 		segEndMS:     relEndMS,
-		buildReq: func(computeCtx context.Context) TranscodeRequest {
-			return s.buildTranscodeVideoRequest(computeCtx, asset, backend, claims, profile, trackKey, segIndex, startMS, durMS)
+		buildReq: func(computeCtx context.Context) (TranscodeRequest, error) {
+			backend, beErr := s.resolveBackend(computeCtx, asset)
+			if beErr != nil {
+				return TranscodeRequest{}, beErr
+			}
+			return s.buildTranscodeVideoRequest(computeCtx, asset, backend, claims, profile, trackKey, segIndex, startMS, durMS), nil
 		},
 	})
 }
@@ -678,7 +705,7 @@ func (s *Service) buildTranscodeVideoRequest(
 	}
 	needsEmbeddedSub := specPtr != nil && specPtr.BurnSubtitleIdx >= 0 && !isExternalSubtitleIndex(asset, specPtr.BurnSubtitleIdx)
 	if backend != nil && isCMAFIndexableContainer(asset.Container, asset.RelPath) && (!needsEmbeddedSub || isMKVContainer(asset.Container, asset.RelPath)) {
-		if cached, idxErr := s.getOrLoadIndex(ctx, asset, backend); idxErr == nil && cached.index.VideoTrack != nil && len(cached.segments) > 0 {
+		if cached, idxErr := s.getOrLoadIndex(ctx, asset); idxErr == nil && cached.index.VideoTrack != nil && len(cached.segments) > 0 {
 			s.attachDemuxWindowReader(&req, cached, asset, backend, true, -1, needsEmbeddedSub)
 		}
 	}

@@ -44,8 +44,9 @@ export const JOB_STATES: ReadonlyArray<{ value: '' | JobState; label: string }> 
 
 export const STANDARD_JOB_KINDS: readonly string[] = [
   'library_scan',
+  'sidecar_import',
+  'metadata_scrape',
   'metadata_export',
-  'metadata_import',
   'subtitle_extract',
   'build_media_index',
   'media_analysis',
