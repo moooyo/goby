@@ -1,8 +1,8 @@
 # RFC: `mediaframe.v1` — Unified 32-Byte Structured Media Frame Protocol
 
-- **Status**: Implemented Exclusively as Internal Rust <-> Go <-> Worker Wire IPC Protocol (`main`; external browser delivery unified onto standard Chunked CMAF in `75f11ec7`, zero-delay `TYPE_PART` + `TYPE_SEG_DONE` and verbatim `h2c` worker transport delivered in RFC v4.0, and VOD LL-HLS + `"GP"` `SegmentBundle` cache wrapper retired in RFC v5.0 Wave 1 `5afc4e27`)
+- **Status**: Implemented Exclusively as Internal Rust <-> Go <-> Worker Wire IPC Protocol (`main`; external browser delivery unified onto standard Chunked CMAF in `75f11ec7`, zero-delay `TYPE_PART` + `TYPE_SEG_DONE` and verbatim `h2c` worker transport delivered in RFC v4.0, VOD LL-HLS + `"GP"` `SegmentBundle` retired in RFC v5.0 `5afc4e27`, and P2P mesh + MPEG-TS output delivery retired in `e1d2df05` / `402e3aa7`)
 - **Date**: 2026-12-12 (Updated 2026-12-14)
-- **Scope**: Internal Rust media helpers (`goby-gpu-helper` / `goby-cpu-helper` via `crates/goby-mediaframe`) <-> Go (`goby` / `goby-worker`). `segcache` stores raw immutable fMP4 bytes directly (`init.mp4` + `{N}.m4s`); external clients consume standard Chunked CMAF / VOD HLS / MPEG-TS.
+- **Scope**: Internal Rust media helpers (`goby-gpu-helper` / `goby-cpu-helper` via `crates/goby-mediaframe`) <-> Go (`goby` / `goby-worker`). `segcache` stores raw immutable fMP4 bytes directly (`init.mp4` + `{N}.m4s`); external clients consume standard Chunked CMAF / VOD HLS (fMP4).
 - **Related**:
   - [Production Hardening & Modularization Specification (RFC v5.0)](rfc-v5-production-hardening-and-modularization.md)
   - [First-Principles Consolidation Specification (RFC v4.0)](rfc-v4-first-principles-consolidation.md)
@@ -33,7 +33,7 @@ Prior to `mediaframe.v1`, Goby's media compute and delivery path re-parsed and r
 4. **Uniform Internal Compute Transport**: The same framed wire protocol feeds:
    - Local Go `gpupool` consumers over anonymous `SOCK_SEQPACKET` + `SCM_RIGHTS` output pipe FDs.
    - Remote `goby-worker` -> `goby` compute-owner `h2c` responses (verbatim `mediaframe.v1` body, retiring `workerwire.SegmentFrame` double-wrapping).
-   - Go `compute.Scheduler` and `mediaplane` progressive Chunked CMAF (`init.mp4` + `{N}.m4s`) delivery, raw fMP4 `segcache` commits, and standard VOD HLS / MPEG-TS compatibility endpoints.
+   - Go `compute.Scheduler` and `mediaplane` progressive Chunked CMAF (`init.mp4` + `{N}.m4s`) delivery, raw fMP4 `segcache` commits, and standard VOD HLS (fMP4) compatibility endpoints.
 5. **Strict `1 Process = 1 Fault Domain` Isolation (RFC v3.0–v5.0)**: Although Phase 4 originally prototyped multi-session sharding (`1..8` sessions per helper process via `SharedHwDevice` and `GOBY_HELPER_SESSIONS`), Goby subsequently converged on strict `1 Process = 1 Fault Domain` (`SingleSlotDispatcher` in `crates/goby-helper-wire/src/dispatch.rs`) across three modular binaries (`goby-gpu-helper`, `goby-cpu-helper`, and zero-libav `goby-font-helper`) managed by five latency-isolated Go pools (`WarmPool`, `AudioPool`, `FastCPUPool`, `BGPool`, `FontPool`). A crash or hang in untrusted C `libav*` or GPU driver code terminates at most one isolated helper process without affecting sibling streams.
 
 ---
@@ -119,15 +119,15 @@ flowchart LR
 
   subgraph Go["Plane 1: Go Control & Zero-Copy MediaPlane"]
     SCHED["compute.Scheduler / goby-worker\nConsume 32B mediaframe.v1 (Zero Reparse)"]
-    CACHE["segcache (L1 -> LAN Peer -> S3 L2)\nStores Raw Immutable fMP4 Bytes (init.mp4 / {N}.m4s)"]
+    CACHE["segcache (L1 -> Shared S3 L2)\nStores Raw Immutable fMP4 Bytes (init.mp4 / {N}.m4s)"]
     CMAF["Standard Chunked CMAF\nGET /media/v1/.../init.mp4 & {N}.m4s"]
-    HLS["Compat VOD HLS / MPEG-TS\nStandard .m3u8 + Raw fMP4 / TS Segments"]
+    HLS["Compat VOD HLS (fMP4)\nStandard .m3u8 + Raw fMP4 Segments"]
     SCHED --> CACHE
   end
 
   subgraph Client["External Clients (Zero Custom Wire Protocol)"]
     MSE["web/player\nNative MSE / ManagedMediaSource\n(Chunked CMAF · zero hls.js)"]
-    COMPAT["iOS < 17.1 / AirPlay / Emby Clients\nStandard VOD HLS / MPEG-TS"]
+    COMPAT["iOS < 17.1 / AirPlay / Emby Clients\nStandard VOD HLS (fMP4)"]
   end
 
   MUX -->|"SCM_RIGHTS pipe FD / h2c"| SCHED
@@ -149,7 +149,7 @@ flowchart LR
 - **External Delivery Endpoints**:
   - External clients never speak `mediaframe.v1`; the legacy `/media/v1/assets/{assetId}/stream` endpoint was retired in `75f11ec7`.
   - Native `web/player` and modern Emby clients consume standard Chunked CMAF (`init.mp4`, progressive chunked `{N}.m4s`, and `at.m4s?from_ms=` for variable-GOP seeks), sharing identical raw fMP4 cache keys across all clients.
-  - Legacy clients consume standard VOD HLS (`.m3u8` backed by raw fMP4 segments) or MPEG-TS remux/transcode endpoints.
+  - Fallback clients (iOS < 17.1, AirPlay, Emby HLS) consume standard VOD HLS (`.m3u8` backed by the same raw fMP4 segments). MPEG-TS output delivery was retired in `402e3aa7`.
 
 ---
 

@@ -1,7 +1,7 @@
 # Goby Architecture Specification (RFC v4.0): First-Principles Consolidation
 
 - **Title**: Hardware-Orthogonal Short-Batch Compute, Provable Cache Coherence, Honest Multi-Node HA, and Lean Composition
-- **Status**: Implemented — Phases A–D Delivered on `main` (Supersedes RFC v3.0 Convergence Plan)
+- **Status**: Historical Baseline — Implemented Phases A–D on `main` (Superseded by [RFC v5.0 & Post-v5.0 Simplification](rfc-v5-production-hardening-and-modularization.md), which later retired P2P `PeerStore`/Compute Owner mesh, MPEG-TS output delivery, NATS bus, `ServeProgressive`, and `goby_cqrs_*` metrics)
 - **Date**: 2026-12-13
 - **Related**:
   - [Orthogonal Convergence Specification (RFC v3.0)](rfc-v3-orthogonal-convergence.md)

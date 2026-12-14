@@ -1,7 +1,7 @@
 # Goby Architecture Specification (RFC v5.0): Zero-Trigger Truth, Modular Media Workspace, Multi-Backend Storage & Multi-Vendor GPU Hardening
 
 - **Title**: Zero-Trigger Transactional Truth, Modular 3-Binary Rust Media Workspace, Multi-Backend Storage & Multi-Vendor GPU/Dolby Vision Hardening
-- **Status**: Implemented — Waves 1–3 Delivered on `main` (Supersedes RFC v4.0)
+- **Status**: Implemented — Waves 1–3 & Post-v5.0 First-Principles Simplification Delivered on `main` (Supersedes RFC v4.0)
 - **Date**: 2026-12-14
 - **Related**:
   - [Hot-Plane / Cold-Origin Decoupling Specification](rfc-cold-origin-decoupling.md)
@@ -47,7 +47,7 @@ flowchart LR
   subgraph Go["Go Control & Zero-Copy Delivery Plane (CGO_ENABLED=0 · cmd/goby <= 2k LOC)"]
     STOR["BackendRegistry (POSIX / S3 / WebDAV)\n+ BlockReadAheadCache (2–8 MiB Aligned · Async seg N+1)"]
     PROXY["Loopback Ephemeral Range Proxy\n(127.0.0.1 · Per-Job Scoped Token)"]
-    REMUX["Pure-Go Tier 1 CMAF / MPEG-TS Remux\nRaw fMP4 segcache (L1 -> LAN Peer -> S3 L2)"]
+    REMUX["Pure-Go Tier 1 CMAF Remux\nRaw fMP4 segcache (L1 -> Shared S3 L2)\nEdge Proxy Asset-Affinity Hashing"]
     POOLS["5 Latency-Isolated Helper Pools\nWarmPool · AudioPool · FastCPUPool · BGPool · FontPool"]
   end
 
@@ -129,7 +129,7 @@ Wave 2 removed all database-side trigger logic, decomposed the Rust engine into 
 | `crates/goby-video` | Library | Multi-vendor GPU `hw.rs`, `libplacebo` filters, ASS & bitmap burn-in, `CachedStreamSession` |
 | `crates/goby-cpu-jobs` | Library | `probe`, `build_bif`, `extract_subs`, `detect_markers`, SIMD `resize_image` |
 | `crates/goby-font-subset` | Library | HarfBuzz + WOFF2 C/C++ shims for ASS font subsetting (zero `libav*`) |
-| `bins/goby-gpu-helper` | Binary (~863 KB) | Interactive GPU/video transcoding (`window_cmaf`, `progressive`, hardware probe/warmup) |
+| `bins/goby-gpu-helper` | Binary (~863 KB) | Interactive GPU/video transcoding (`window_cmaf`, hardware probe/warmup) |
 | `bins/goby-cpu-helper` | Binary (~1.2 MB) | Audio transcoding + `goby-index` + all CPU media jobs (zero GPU/VRAM device init) |
 | `bins/goby-font-helper` | Binary (~639 KB) | Zero-libav ASS font subsetting (`subset_font`) |
 
@@ -197,8 +197,33 @@ Wave 3 generalizes Goby's read-only media plane beyond local POSIX mounts and co
 
 ### 6.2 Explicit Deferrals
 
-The following items were evaluated during RFC v5.0 and intentionally deferred:
+The following items were evaluated and intentionally deferred:
 
-1. **Optional MPEG-TS Retirement**: MPEG-TS Tier 1/3 delivery remains intact (and opt-in) pending a formal deprecation decision for legacy 2016–2018 Samsung Tizen and LG webOS TVs that cannot play fMP4/CMAF HLS streams.
-2. **Native `libmpv` Companion Client**: Bit-exact Dolby Vision Profile 7 FEL and lossless TrueHD/DTS-HD Atmos Direct Play exceed browser MSE/ManagedMediaSource capabilities and belong in a future native companion client rather than server-side workarounds.
-3. **Continuous `cargo-fuzz` CI Runner**: Extracting `goby-index` and `goby-mediaframe` into `#![forbid(unsafe_code)]`, zero-libav crates makes them directly fuzzable; standing up a dedicated continuous fuzzing runner is deferred until post-GA CI capacity is allocated.
+1. **Continuous `cargo-fuzz` CI Runner**: Extracting `goby-index` and `goby-mediaframe` into `#![forbid(unsafe_code)]`, zero-libav crates makes them directly fuzzable; standing up a dedicated continuous fuzzing runner is deferred until post-GA CI capacity is allocated.
+
+*(Note: MPEG-TS output delivery was subsequently retired in Post-v5.0 Simplification below; first-party playback remains strictly `web/player` with no native companion client.)*
+
+---
+
+## 7. Post-v5.0 First-Principles Simplification & Frontend Modularization
+
+Following Waves 1–3, a first-principles audit retired five layers of structural redundancy and modularized `web/player`, removing **~15k net backend LOC** while preserving every performance and correctness invariant:
+
+1. **Inter-Node P2P Mesh Retirement (`e1d2df05`, `-7,611` net LOC)**:
+   - Removed `internal/platform/cluster` (`Ring` + PG `cluster_nodes` lease table), `segcache.PeerStore`, `mediaplane/compute.Router`, `/internal/v1/*` peer endpoints, the dedicated `GOBY_INTERNAL_LISTEN_ADDR` listener, `GOBY_PEER_URLS`, `GOBY_ALLOW_SHARED_FS_BLOBS`, and P2P metrics (`goby_segcache_peer_hits_total`, `goby_compute_owner_*`, `goby_cluster_peers_active`).
+   - Segment caching simplifies to **`L1 RingStore -> Shared S3 L2 TieredStore`**, while multi-replica cache/session locality moves to the edge reverse proxy via asset-affinity hashing (`deploy/oci/Caddyfile.example` `lb_policy header X-Goby-Asset-Id` over `/media/v1/assets/{assetId}/*`). `GOBY_INTERNAL_URL` remains strictly for remote `goby-worker` signed HTTP Range callbacks.
+2. **MPEG-TS Output Delivery Retirement (`402e3aa7`, `-5,700` net LOC)**:
+   - Removed `internal/kernel/mpegts`, `internal/mediaplane/remux_ts.go`, all 9 `/remux-ts/`, `/hybrid-ts/`, and `/transcode-ts/` MediaPlane & OpenAPI routes, Emby `remux-ts` sub-muxing, and `PreferMPEGTS` / `DeliveryContainer` planner branches.
+   - All segmented delivery converges unconditionally on standard CMAF/fMP4; source `.ts`/`.m2ts` file ingest, probing, Direct Play MIME detection, and FFmpeg input decoding remain intact.
+3. **Single Event Bus (`pg_outbox`) & Honest Catalog Metrics (`aff9ea8d`, `-1,643` net LOC)**:
+   - Removed `internal/platform/bus/nats_bus.go`, `factory.go`, `GOBY_BUS_BACKEND`, `GOBY_NATS_*`, and `nats.go` dependencies; cross-node sync runs exclusively over PostgreSQL 17 `pg_outbox`.
+   - Replaced the 8 permanently-zero legacy `goby_cqrs_*` shard metrics and dead `IndexStats` fields with live `goby_catalog_cached_users`, `goby_catalog_user_state_bytes`, and `goby_catalog_detail_cache_bytes`.
+4. **Single-Stream `ServeProgressive` Retirement (`ad327f3c`, `-860` net LOC)**:
+   - Removed `ffmpeg.ProgressiveSpec`, `mediaplane.ServeProgressive`, `Scheduler.AcquireDirectSlot`, and the Rust `"progressive"` / `output_container` code paths across Go and `cmd/goby-gpu-helper`. Emby `stream.{container}` serves Direct Play and returns `501 Not Implemented` when progressive transcoding (`Static=false`) is requested.
+5. **Unified Bulk `UNNEST` Ingest & Strict Tantivy Fail-Fast (`66a106f2`, `6c58aecc`, `7bc6ed92`)**:
+   - Consolidated `internal/core/ingest` dual row-by-row + bulk SQL paths into a single declarative graph builder + bounded bulk `UNNEST` pipeline covering movies, TV hierarchies, music albums/tracks, multi-episode slices, multi-part, and multi-version items in deterministic lock order.
+   - Tightened `catalog.Service` so `Search` and static-facet `QueryLongTail` fail fast with `ErrSearchUnavailable` or the Tantivy error whenever Tantivy is attached (zero silent fallback), and deduplicated `QueryLibraryFallback` into `buildLongTailQuery`.
+6. **`web/player` Architectural Modularization (`9145ba38`, `1866f000`, plus CSS & Subtitle Adapter split)**:
+   - Extracted a React-free `PlayerController` explicit state machine (`web/player/src/pages/player/playerStore.ts`) consumed via `useSyncExternalStore`, cutting `usePlaybackEngine` from 819 -> 228 LOC (29 -> 9 options) and `usePlayerTracksAndQuality` from 349 -> 174 LOC.
+   - Decomposed `web/player/src/lib/mediaframe/msePlayer.ts` (1,673 -> 782 LOC) into an acyclic module graph: `seekCoordinator.ts` -> `sourceBufferQueue.ts` & `segmentPump.ts` -> `msePlayer.ts`.
+   - Modularized `web/player/src/styles.css` into ordered domain CSS partials and unified VTT / ASS (`jassub`) / PGS / VobSub rendering behind a single `SubtitleAdapter` lifecycle contract.

@@ -5,6 +5,7 @@ Goby is a high-performance, protocol-neutral Linux media server built around thr
 ## Architecture
 
 - [Production Hardening & Modularization Specification (RFC v5.0)](docs/architecture/rfc-v5-production-hardening-and-modularization.md)
+- [Hot-Plane / Cold-Origin Decoupling Specification](docs/architecture/rfc-cold-origin-decoupling.md)
 - [First-Principles Consolidation Specification (RFC v4.0)](docs/architecture/rfc-v4-first-principles-consolidation.md)
 - [Orthogonal Convergence Specification (RFC v3.0)](docs/architecture/rfc-v3-orthogonal-convergence.md)
 - [Clean-Room Architecture Specification (RFC v2.0)](docs/architecture/clean-room-architecture-rfc.md)

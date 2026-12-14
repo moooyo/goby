@@ -1,7 +1,7 @@
 # RFC: Embedded Node-Local Tantivy Search & Facet Offload (Route B)
 
-- **Status**: Implemented (`main`)
-- **Date**: 2026-12-13
+- **Status**: Implemented (`main`; `GOBY_SEARCH_BACKEND` and PG search fallback subsequently retired — Tantivy is the sole production search & static multi-facet engine, with fail-fast `ErrSearchUnavailable` semantics locked in `7bc6ed92`)
+- **Date**: 2026-12-13 (Updated 2026-12-14)
 - **Scope**: `internal/core/catalog`, `cmd/goby-search` (resident Rust Tantivy binary), PostgreSQL 17 Schema Cleanup (`0020`, `0021`)
 - **Related**:
   - [Clean-Room Architecture Specification (RFC v2.0)](clean-room-architecture-rfc.md)
@@ -183,3 +183,4 @@ With Tantivy set as the default `CatalogSearch` backend (`GOBY_SEARCH_BACKEND=ta
 | **Phase 2: `cmd/goby-search` + Shadow Parity** | **Delivered (`main`)** — Built pure-Rust `goby-search` (Tantivy + `socketpair` fd 3) + Go `platform/search.Client` + `SearchSyncer` behind `GOBY_SEARCH_BACKEND=tantivy\|pg`. | Full parity suite (`pg17_tantivy_test.go`): CJK bigram accuracy, ASCII prefix/token ranking, multi-facet `LongTailFilter` (genres + years + tags + entity + codec + height + watched/unwatched + favorite), RBAC (`AllowedLibraries`, `MaxParentalRating`, `BlockedTags`). |
 | **Phase 3: `test-env` Scale & Combined CPU Benchmark** | **Delivered (`main`)** — Verified 50k-item × 100-user catalog + ingest + concurrent playback benchmarks comparing combined `goby` + `goby-search` + PG17 CPU and RAM (see `docs/benchmarks/clean-room-scale-benchmark.md`). | Combined PG17 + Goby CPU dropped during 50k ingest and concurrent browse+playback; p99 search/multi-facet grid < 5 ms; zero PG primary saturation under mixed workload. |
 | **Phase 4: Default Cutover & PG Schema Diet** | **Delivered (`main`)** — Made `tantivy` the default `GOBY_SEARCH_BACKEND`; shipped clean-room migrations `0020` (retiring posting tables, regex triggers, and GIN/BM25 indexes; adding `search_seq`) and `0021` (moving `user_container_state` maintenance into Go). | Full PG17 integration suite on `test-env` (`TestPG17*`), restart cursor-resume & cold-index rebuild tests, zero regressions on all 4 core performance north stars. |
+| **Phase 5: Single-Engine Convergence** | **Delivered (`main`, `7bc6ed92`)** — Retired `GOBY_SEARCH_BACKEND` toggle and PG full-text/static-facet search fallback (`archlint`-enforced); tightened fail-fast routing when Tantivy is attached and deduplicated PG browse SQL into `buildLongTailQuery`. | `./scripts/verify-arch.sh`, `TestSearchAndStaticFacetFailFastWithoutPGFallback`, and real PG17 catalog tests green. |
