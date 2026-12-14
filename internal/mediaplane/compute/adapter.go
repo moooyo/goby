@@ -35,7 +35,7 @@ func (e poolBusyError) PoolExhausted() bool    { return true }
 func (e poolBusyError) RetryAfterSeconds() int { return e.retryAfterSec }
 
 // AdapterConfig configures an Adapter bridging compute.Scheduler (and optional
-// consistent-hash peer Router + resident warmPool) to mediaplane.TranscodeProvider.
+// resident warmPool) to mediaplane.TranscodeProvider.
 type AdapterConfig struct {
 	Scheduler       *corecompute.Scheduler
 	Blobs           blob.Store
@@ -44,7 +44,6 @@ type AdapterConfig struct {
 	InternalURL     string
 	Signer          *ticket.Signer
 	Now             func() time.Time
-	ComputeRouter   *Router
 	Logger          *slog.Logger
 	LocalHardware   ffmpeg.HardwareMatrix
 	BurnSubDir      string
@@ -54,18 +53,17 @@ type AdapterConfig struct {
 
 // Adapter implements mediaplane.TranscodeProvider and
 // mediaplane.MediaFrameTranscodeProvider on top of compute.Scheduler,
-// consistent-hash peer compute routing, burn-in subtitle/font tmpfs caching,
-// and direct progressive streaming via the resident Rust media engine pool.
+// burn-in subtitle/font tmpfs caching, and direct progressive streaming via
+// the resident Rust media engine pool.
 type Adapter struct {
-	scheduler     *corecompute.Scheduler
-	blobs         blob.Store
-	sharedFonts   *mediaplane.SharedFontLibrary
-	warmPool      *gpupool.Pool
-	internalURL   string
-	signer        *ticket.Signer
-	now           func() time.Time
-	computeRouter *Router
-	logger        *slog.Logger
+	scheduler   *corecompute.Scheduler
+	blobs       blob.Store
+	sharedFonts *mediaplane.SharedFontLibrary
+	warmPool    *gpupool.Pool
+	internalURL string
+	signer      *ticket.Signer
+	now         func() time.Time
+	logger      *slog.Logger
 
 	burnSubDir      string
 	burnSubMaxBytes int64
@@ -90,21 +88,12 @@ func NewAdapter(cfg AdapterConfig) *Adapter {
 		internalURL:     cfg.InternalURL,
 		signer:          cfg.Signer,
 		now:             cfg.Now,
-		computeRouter:   cfg.ComputeRouter,
 		logger:          cfg.Logger,
 		burnSubDir:      cfg.BurnSubDir,
 		burnSubMaxBytes: cfg.BurnSubMaxBytes,
 		burnSubMaxFiles: cfg.BurnSubMaxFiles,
 		localHW:         cfg.LocalHardware,
 	}
-}
-
-// SetComputeRouter attaches a consistent-hash peer Router to the adapter.
-func (a *Adapter) SetComputeRouter(r *Router) {
-	if a == nil {
-		return
-	}
-	a.computeRouter = r
 }
 
 // CachesSegments reports that compute.Scheduler already writes emitted segments
@@ -130,44 +119,8 @@ func (a *Adapter) getLocalHardware() ffmpeg.HardwareMatrix {
 	return hw
 }
 
-// EnsureSegment produces or fetches a transcoded segment, routing to the
-// stream's consistent-hash Compute Owner when cluster routing is active.
+// EnsureSegment produces or fetches a transcoded segment via the node's compute.Scheduler.
 func (a *Adapter) EnsureSegment(ctx context.Context, req mediaplane.TranscodeRequest) ([]byte, error) {
-	if a.scheduler == nil {
-		return nil, mediaplane.ErrNoTranscoder
-	}
-	if a.computeRouter != nil {
-		return a.computeRouter.RouteOrLocal(ctx, req)
-	}
-	return a.ensureSegmentLocal(ctx, req)
-}
-
-// StreamSegmentFrames streams verbatim mediaframe.v1 parts for a transcoded
-// segment, routing through the consistent-hash Compute Owner when active.
-func (a *Adapter) StreamSegmentFrames(
-	ctx context.Context,
-	req mediaplane.TranscodeRequest,
-	writePart func(hdr mediaframe.Header, payload []byte) error,
-) (bool, error) {
-	if a.scheduler == nil {
-		return false, mediaplane.ErrNoTranscoder
-	}
-	if a.computeRouter != nil {
-		streamKey := OwnerKey(req.Asset.AssetID, req.Asset.MediaRevision, req.ProfileHash, req.Track)
-		return a.computeRouter.RouteOrLocalMediaFrames(
-			ctx,
-			streamKey,
-			req,
-			func(lctx context.Context, onPart func(mediaframe.Header, []byte) error) (bool, error) {
-				return a.StreamSegmentFramesLocal(lctx, req, onPart)
-			},
-			writePart,
-		)
-	}
-	return a.StreamSegmentFramesLocal(ctx, req, writePart)
-}
-
-func (a *Adapter) ensureSegmentLocal(ctx context.Context, req mediaplane.TranscodeRequest) ([]byte, error) {
 	if a.scheduler == nil {
 		return nil, mediaplane.ErrNoTranscoder
 	}
@@ -182,9 +135,9 @@ func (a *Adapter) ensureSegmentLocal(ctx context.Context, req mediaplane.Transco
 	return data, nil
 }
 
-// StreamSegmentFramesLocal executes a segment transcode directly on the local
-// compute.Scheduler without peer forwarding.
-func (a *Adapter) StreamSegmentFramesLocal(
+// StreamSegmentFrames streams verbatim mediaframe.v1 parts for a transcoded
+// segment directly via the node's compute.Scheduler.
+func (a *Adapter) StreamSegmentFrames(
 	ctx context.Context,
 	req mediaplane.TranscodeRequest,
 	writePart func(hdr mediaframe.Header, payload []byte) error,

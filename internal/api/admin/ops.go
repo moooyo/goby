@@ -26,18 +26,17 @@ import (
 
 const openMetricsContentType = "application/openmetrics-text; version=1.0.0; charset=utf-8"
 
-// ExtendedOpsMetricsSnapshot captures point-in-time search sync, cluster peer,
+// ExtendedOpsMetricsSnapshot captures point-in-time search sync,
 // background job queue, revocation freshness, and event-bus epoch reset telemetry.
 type ExtendedOpsMetricsSnapshot struct {
-	SearchReady        bool
-	SearchLastSeq      int64
-	SearchRestarts     int64
-	ClusterPeersActive int
-	JobsQueued         int64
-	JobsRunning        int64
-	JobsFailed         int64
-	RevocationStale    bool
-	BusEpochResets     int64
+	SearchReady     bool
+	SearchLastSeq   int64
+	SearchRestarts  int64
+	JobsQueued      int64
+	JobsRunning     int64
+	JobsFailed      int64
+	RevocationStale bool
+	BusEpochResets  int64
 }
 
 // ExtendedOpsMetricsProvider exposes extended operational telemetry for
@@ -605,10 +604,6 @@ func (h *Handler) handleMetrics(w http.ResponseWriter, r *http.Request, _ identi
 	sb.WriteString("# TYPE goby_segcache_l2_writes_total counter\n")
 	fmt.Fprintf(&sb, "goby_segcache_l2_writes_total %d\n", cacheStats.L2Writes)
 
-	sb.WriteString("# HELP goby_segcache_peer_hits_total Total cluster peer segment cache hits.\n")
-	sb.WriteString("# TYPE goby_segcache_peer_hits_total counter\n")
-	fmt.Fprintf(&sb, "goby_segcache_peer_hits_total %d\n", cacheStats.PeerHits)
-
 	if h.schedulerStats != nil {
 		sched := h.schedulerStats.Stats()
 		sb.WriteString("# HELP goby_scheduler_active_sessions Current number of active transcode scheduler sessions.\n")
@@ -785,21 +780,6 @@ func (h *Handler) handleMetrics(w http.ResponseWriter, r *http.Request, _ identi
 		fmt.Fprintf(&sb, "goby_index_blob_corrupt_total %d\n", idxStats.Corrupt)
 	}
 
-	if h.computeRouterStats != nil {
-		crStats := h.computeRouterStats.ComputeRouterStats()
-		sb.WriteString("# HELP goby_compute_owner_forwarded_total Total segment compute requests forwarded to a remote consistent-hash owner.\n")
-		sb.WriteString("# TYPE goby_compute_owner_forwarded_total counter\n")
-		fmt.Fprintf(&sb, "goby_compute_owner_forwarded_total %d\n", crStats.Forwarded)
-
-		sb.WriteString("# HELP goby_compute_owner_failovers_total Total segment compute requests failed over after primary owner error or open circuit.\n")
-		sb.WriteString("# TYPE goby_compute_owner_failovers_total counter\n")
-		fmt.Fprintf(&sb, "goby_compute_owner_failovers_total %d\n", crStats.Failovers)
-
-		sb.WriteString("# HELP goby_compute_owner_local_total Total segment compute requests executed locally on this node.\n")
-		sb.WriteString("# TYPE goby_compute_owner_local_total counter\n")
-		fmt.Fprintf(&sb, "goby_compute_owner_local_total %d\n", crStats.Local)
-	}
-
 	if extProvider := h.extendedOpsMetrics(); extProvider != nil {
 		ext := extProvider.ExtendedOpsMetrics()
 		searchReady := 0
@@ -822,10 +802,6 @@ func (h *Handler) handleMetrics(w http.ResponseWriter, r *http.Request, _ identi
 		sb.WriteString("# HELP goby_search_restarts_total Total automatic goby-search subprocess restarts.\n")
 		sb.WriteString("# TYPE goby_search_restarts_total counter\n")
 		fmt.Fprintf(&sb, "goby_search_restarts_total %d\n", ext.SearchRestarts)
-
-		sb.WriteString("# HELP goby_cluster_peers_active Number of active cluster peers currently in the consistent-hash ring.\n")
-		sb.WriteString("# TYPE goby_cluster_peers_active gauge\n")
-		fmt.Fprintf(&sb, "goby_cluster_peers_active %d\n", ext.ClusterPeersActive)
 
 		sb.WriteString("# HELP goby_jobs_queued Number of queued background jobs.\n")
 		sb.WriteString("# TYPE goby_jobs_queued gauge\n")

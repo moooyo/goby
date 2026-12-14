@@ -58,7 +58,7 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 		"collections", "collection_entries", "collection_shares",
 		"catalog_metadata", "entities", "item_entities",
 		"user_item_state", "container_item_counts", "user_container_state",
-		"jobs", "cluster_events", "cluster_nodes", "compute_workers",
+		"jobs", "cluster_events", "compute_workers",
 		"playback_events", "audit_logs",
 	}
 	for _, tbl := range required {
@@ -117,7 +117,6 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 		"CREATE INDEX IF NOT EXISTS cluster_events_created_idx",
 		"CREATE INDEX IF NOT EXISTS cluster_events_txid_seq_idx",
 		"CREATE TABLE IF NOT EXISTS cluster_events_state",
-		"CREATE INDEX IF NOT EXISTS cluster_nodes_lease_until_idx",
 		"CREATE INDEX IF NOT EXISTS playback_events_user_created_idx",
 		"CREATE INDEX IF NOT EXISTS playback_events_item_created_idx",
 		"CREATE INDEX IF NOT EXISTS audit_logs_created_idx",

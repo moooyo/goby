@@ -32,13 +32,27 @@ import (
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/kernel/workerwire"
 	"github.com/moooyo/goby/internal/mediaplane"
-	mpcompute "github.com/moooyo/goby/internal/mediaplane/compute"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/segcache"
 	"github.com/moooyo/goby/internal/platform/storage"
 	"golang.org/x/crypto/bcrypt"
 )
+
+const testClusterWorkerSecret = "goby-p1-1-cluster-worker-hmac-secret-32b!"
+
+type staticAssetResolver struct {
+	assets  map[int64]mediaplane.AssetMeta
+	backend storage.Backend
+}
+
+func (r *staticAssetResolver) ResolveAsset(_ context.Context, assetID int64) (mediaplane.AssetMeta, storage.Backend, error) {
+	meta, ok := r.assets[assetID]
+	if !ok {
+		return mediaplane.AssetMeta{}, nil, mediaplane.ErrAssetNotFound
+	}
+	return meta, r.backend, nil
+}
 
 const (
 	chaosSeedLo uint64 = 0x60b7c4a0
@@ -163,7 +177,7 @@ func (r *chaosProgressiveChunkRunner) RunStreamFrames(
 	return nil
 }
 
-func TestChaosDST_MultiNodeComputeOwnerCrashAndNonStickyLB(t *testing.T) {
+func TestChaosDST_MultiNodeCrashAndNonStickyLB(t *testing.T) {
 	rng := newChaosRNG(t, 0x01)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -241,15 +255,17 @@ func TestChaosDST_MultiNodeComputeOwnerCrashAndNonStickyLB(t *testing.T) {
 			maxSegIndex:   numSegs - 1,
 			chunkDelay:    2 * time.Millisecond,
 			triggerSegIdx: 2,
-			midFlightCh:   midFlightCh,
-			midFlightOnce: &midFlightOnce,
+		}
+		if i == 0 {
+			runners[i].midFlightCh = midFlightCh
+			runners[i].midFlightOnce = &midFlightOnce
+			runners[i].holdOnTrigger = true
 		}
 		node, err := NewNode(Config{
 			NodeID:             nodeID,
 			TicketSecret:       testTicketSecret,
 			WorkerSharedSecret: testClusterWorkerSecret,
 			InternalURL:        peerURLs[i],
-			PeerURLs:           peerURLs,
 			TranscodeGridMS:    gridMS,
 			SegCacheMaxMB:      16,
 		}, Dependencies{
@@ -287,17 +303,8 @@ func TestChaosDST_MultiNodeComputeOwnerCrashAndNonStickyLB(t *testing.T) {
 		}
 	})
 
-	ownerKey := mpcompute.OwnerKey(assetID, mediaRev, profileHash, track)
-	owners := nodes[0].ComputeRing().OwnersForKey(ownerKey, 3)
-	if len(owners) != 3 {
-		t.Fatalf("expected 3 ring owners, got %v", owners)
-	}
-	urlToIdx := map[string]int{peerURLs[0]: 0, peerURLs[1]: 1, peerURLs[2]: 2}
-	primaryIdx := urlToIdx[owners[0]]
-	backupIdx := urlToIdx[owners[1]]
-	thirdIdx := urlToIdx[owners[2]]
-	runners[primaryIdx].holdOnTrigger = true
-	surviving := []int{backupIdx, thirdIdx}
+	primaryIdx := 0
+	surviving := []int{1, 2}
 
 	// Mint 12 distinct session tickets valid across all 3 homogeneous nodes.
 	tokens := make([]string, numClients)

@@ -3,7 +3,6 @@ package main
 import (
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/moooyo/goby/internal/platform/storage"
@@ -47,46 +46,17 @@ func BenchmarkPGStorageCacheBackendForURI(b *testing.B) {
 	})
 }
 
-func TestConfigValidateForPGHAFailFastAndNATSReplicas(t *testing.T) {
-	base := (Config{
-		NodeID:             "node-1",
-		DatabaseURL:        "postgres://goby:pass@127.0.0.1:5432/goby",
-		TicketSecret:       strings.Repeat("k", 32),
-		WorkerSharedSecret: strings.Repeat("w", 32),
-		InternalURL:        "http://10.0.0.1:8096",
-		PeerURLs:           []string{"http://10.0.0.2:8096"},
-	}).withDefaults()
-	if err := base.ValidateForPG(); err == nil || !strings.Contains(err.Error(), "GOBY_ALLOW_SHARED_FS_BLOBS") {
-		t.Fatalf("expected ValidateForPG HA blob fail-fast error, got %v", err)
-	}
-
-	withS3 := base
-	withS3.S3Endpoint = "http://minio:9000"
-	withS3.S3Bucket = "goby-blobs"
-	if err := withS3.ValidateForPG(); err != nil {
-		t.Fatalf("ValidateForPG with S3 failed: %v", err)
-	}
-
-	withSharedFS := base
-	withSharedFS.AllowSharedFSBlobs = true
-	if err := withSharedFS.ValidateForPG(); err != nil {
-		t.Fatalf("ValidateForPG with AllowSharedFSBlobs failed: %v", err)
-	}
-
+func TestConfigLoadNATSReplicas(t *testing.T) {
 	cfg, err := LoadConfig(func(k string) string {
-		switch k {
-		case "GOBY_NATS_REPLICAS":
+		if k == "GOBY_NATS_REPLICAS" {
 			return "3"
-		case "GOBY_ALLOW_SHARED_FS_BLOBS":
-			return "true"
-		default:
-			return ""
 		}
+		return ""
 	})
 	if err != nil {
 		t.Fatalf("LoadConfig: %v", err)
 	}
-	if cfg.NATSReplicas != 3 || !cfg.AllowSharedFSBlobs {
-		t.Fatalf("got NATSReplicas=%d AllowSharedFSBlobs=%v, want (3, true)", cfg.NATSReplicas, cfg.AllowSharedFSBlobs)
+	if cfg.NATSReplicas != 3 {
+		t.Fatalf("got NATSReplicas=%d, want 3", cfg.NATSReplicas)
 	}
 }

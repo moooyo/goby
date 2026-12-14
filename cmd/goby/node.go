@@ -35,7 +35,6 @@ import (
 	mpcompute "github.com/moooyo/goby/internal/mediaplane/compute"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/bus"
-	"github.com/moooyo/goby/internal/platform/cluster"
 	"github.com/moooyo/goby/internal/platform/obs"
 	"github.com/moooyo/goby/internal/platform/pg"
 	"github.com/moooyo/goby/internal/platform/s3client"
@@ -56,12 +55,9 @@ type Dependencies struct {
 	Segments          segcache.Store
 	SegmentS3Client   *s3client.Client
 	SegmentS3Prefix   string
-	TicketSigner      *ticket.Signer
-	WorkerAuth        *workerwire.Authenticator
-	KeyRingStore      identity.SecurityKeyStore
-	ComputeRing       *cluster.Ring
-	ClusterLeaseStore cluster.LeaseStore
-	ComputeHTTPClient *http.Client
+	TicketSigner    *ticket.Signer
+	WorkerAuth      *workerwire.Authenticator
+	KeyRingStore    identity.SecurityKeyStore
 
 	IdentityRepo      identity.Repository
 	IdentityOpts      []identity.Option
@@ -113,9 +109,6 @@ type Node struct {
 	ticketSigner  *ticket.Signer
 	workerAuth    *workerwire.Authenticator
 	keyManager    *identity.KeyRingManager
-	computeRing   *cluster.Ring
-	leaseManager  *cluster.LeaseManager
-	computeRouter *mpcompute.Router
 	codecProvider *compute.ServerVideoCodecProvider
 	helperRuntime *compute.HelperRuntime
 	localHW       ffmpeg.HardwareMatrix
@@ -137,23 +130,20 @@ type Node struct {
 	apiV1       *apiv1.Handler
 	embyAdapter *emby.Adapter
 
-	primaryHandler  http.Handler
-	internalHandler http.Handler
+	primaryHandler http.Handler
 
 	unsubCatalog   func()
 	liveBlobLister media.LiveBlobKeyLister
 	blobGCInterval time.Duration
 
-	mu          sync.Mutex
-	started     bool
-	closed      bool
-	bgCancel    context.CancelFunc
-	bgWG        sync.WaitGroup
-	primaryLn   net.Listener
-	internalLn  net.Listener
-	primarySrv  *http.Server
-	internalSrv *http.Server
-	srvWG       sync.WaitGroup
+	mu         sync.Mutex
+	started    bool
+	closed     bool
+	bgCancel   context.CancelFunc
+	bgWG       sync.WaitGroup
+	primaryLn  net.Listener
+	primarySrv *http.Server
+	srvWG      sync.WaitGroup
 }
 
 // NewNode constructs a homogeneous stateless Node from cfg and injected deps.
@@ -214,52 +204,19 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		}
 	}
 
-	enableClusterMesh := workerAuth != nil && cfg.InternalURL != "" &&
-		(len(cfg.PeerURLs) > 0 || deps.ClusterLeaseStore != nil || deps.ComputeRing != nil)
-
-	computeRing := deps.ComputeRing
-	if computeRing == nil && enableClusterMesh {
-		computeRing = cluster.NewRing(cluster.RingConfig{
-			SelfURL:  cfg.InternalURL,
-			PeerURLs: cfg.PeerURLs,
-			Now:      nowFn,
-		})
-	}
-
 	segStack, err := segcache.BuildStack(segcache.StackConfig{
-		Base:           deps.Segments,
-		MaxBytes:       int64(cfg.SegCacheMaxMB) << 20,
-		SpillDir:       cfg.SegCacheSpillDir,
-		NodeID:         cfg.NodeID,
-		EnablePeerMesh: enableClusterMesh,
-		Ring:           computeRing,
-		SelfURL:        cfg.InternalURL,
-		PeerURLs:       cfg.PeerURLs,
-		Auth:           workerAuth,
-		HTTPClient:     deps.ComputeHTTPClient,
-		S3Client:       deps.SegmentS3Client,
-		S3Prefix:       deps.SegmentS3Prefix,
-		Now:            nowFn,
+		Base:     deps.Segments,
+		MaxBytes: int64(cfg.SegCacheMaxMB) << 20,
+		SpillDir: cfg.SegCacheSpillDir,
+		NodeID:   cfg.NodeID,
+		S3Client: deps.SegmentS3Client,
+		S3Prefix: deps.SegmentS3Prefix,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("goby-next: %w", err)
 	}
 	addCleanup(func() { _ = segStack.Close(context.Background()) })
 	segments := segStack.Store
-	peerSegHandler := segStack.PeerHandler
-
-	var leaseManager *cluster.LeaseManager
-	if deps.ClusterLeaseStore != nil && computeRing != nil && cfg.InternalURL != "" {
-		leaseManager, err = cluster.NewLeaseManager(deps.ClusterLeaseStore, computeRing, cluster.LeaseConfig{
-			NodeID:         cfg.NodeID,
-			InternalURL:    cfg.InternalURL,
-			StaticPeerURLs: cfg.PeerURLs,
-			Logger:         logger,
-		})
-		if err != nil {
-			return nil, fmt.Errorf("goby-next: init cluster lease manager: %w", err)
-		}
-	}
 
 	identityRepo := deps.IdentityRepo
 	if identityRepo == nil {
@@ -406,26 +363,6 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		LocalHardware: helperRT.LocalHW,
 	})
 
-	var (
-		cRouter            *mpcompute.Router
-		peerComputeHandler http.Handler
-	)
-	if workerAuth != nil {
-		cRouter = mpcompute.NewRouter(mpcompute.RouterConfig{
-			Ring:              computeRing,
-			Auth:              workerAuth,
-			NodeID:            cfg.NodeID,
-			HTTPClient:        deps.ComputeHTTPClient,
-			ForwardTimeout:    mpcompute.DefaultForwardTimeout,
-			Segments:          segments,
-			Adapter:           transcodeAdapter,
-			LocalMediaFrameFn: transcodeAdapter.StreamSegmentFramesLocal,
-			Now:               nowFn,
-		})
-		transcodeAdapter.SetComputeRouter(cRouter)
-		peerComputeHandler = http.HandlerFunc(cRouter.ServeInternalComputeSegment)
-	}
-
 	jobQueue := deps.JobQueue
 	if jobQueue == nil {
 		jobQueue = jobs.NewMemoryQueue()
@@ -457,9 +394,6 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	})
 	if err != nil {
 		return nil, fmt.Errorf("goby-next: init mediaplane: %w", err)
-	}
-	if cRouter != nil {
-		cRouter.SetMediaPlane(mediaPlaneSvc)
 	}
 	if helperRT.FastCPUPool != nil {
 		fastPool := helperRT.FastCPUPool
@@ -562,10 +496,9 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		SchedulerStats:     scheduler,
 		CatalogStats:       adminapi.NewCatalogMetricsProvider(catalogSvc),
 		HTTPMetrics:        adminapi.NewHTTPMetricsProvider(httpStats),
-		PGPoolStats:        pgPoolStats,
-		IndexBlobStats:     adminapi.NewIndexBlobStatsProvider(mediaPlaneSvc),
-		ComputeRouterStats: adminapi.NewComputeRouterStatsProvider(cRouter),
-		KeyRotator:         adminapi.NewKeyRotator(keyManager, signer, workerAuth),
+		PGPoolStats:      pgPoolStats,
+		IndexBlobStats:   adminapi.NewIndexBlobStatsProvider(mediaPlaneSvc),
+		KeyRotator:       adminapi.NewKeyRotator(keyManager, signer, workerAuth),
 		Diagnostics:        diagnostics,
 		MediaDiagnostics:   mediaDiag,
 		HealthChecker:      healthChecker,
@@ -596,22 +529,19 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		embyHandler = embyAdapter.Handler()
 	}
 
-	primaryHandler, internalHandler := router.AssembleHandlers(router.AssemblyConfig{
-		EnableEmby:         cfg.EnableEmby,
-		ServeUI:            cfg.ServeUI,
-		UIDir:              cfg.UIDir,
-		InternalListenAddr: cfg.InternalListenAddr,
-		MetricsToken:       cfg.MetricsToken,
-		TrustedProxies:     cfg.TrustedProxies,
-		Identity:           identitySvc,
-		Admin:              adminAPIHandler.Routes(),
-		APIV1:              apiV1Handler.Routes(),
-		Media:              mediaPlaneSvc.Handler(),
-		PeerSegment:        peerSegHandler,
-		PeerCompute:        peerComputeHandler,
-		Emby:               embyHandler,
-		HTTPStats:          httpStats,
-		Logger:             logger,
+	primaryHandler := router.AssembleHandlers(router.AssemblyConfig{
+		EnableEmby:     cfg.EnableEmby,
+		ServeUI:        cfg.ServeUI,
+		UIDir:          cfg.UIDir,
+		MetricsToken:   cfg.MetricsToken,
+		TrustedProxies: cfg.TrustedProxies,
+		Identity:       identitySvc,
+		Admin:          adminAPIHandler.Routes(),
+		APIV1:          apiV1Handler.Routes(),
+		Media:          mediaPlaneSvc.Handler(),
+		Emby:           embyHandler,
+		HTTPStats:      httpStats,
+		Logger:         logger,
 	})
 
 	pCfg := media.PipelinesConfig{
@@ -642,40 +572,35 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		blobs:           blobs,
 		segments:        segments,
 		segStack:        segStack,
-		ticketSigner:    signer,
-		workerAuth:      workerAuth,
-		keyManager:      keyManager,
-		computeRing:     computeRing,
-		leaseManager:    leaseManager,
-		computeRouter:   cRouter,
-		codecProvider:   codecProvider,
-		helperRuntime:   helperRT,
-		localHW:         helperRT.LocalHW,
-		warmPool:        helperRT.WarmPool,
-		bgPool:          helperRT.BGPool,
-		searchRuntime:   searchRuntime,
-		identity:        identitySvc,
-		catalog:         catalogSvc,
-		playstate:       playstateSvc,
-		metadata:        metadataSvc,
-		scanner:         scanner,
-		jobsRunner:      jobsRunner,
-		workers:         workers,
-		scheduler:       scheduler,
-		mediaPlane:      mediaPlaneSvc,
-		apiV1:           apiV1Handler,
-		embyAdapter:     embyAdapter,
-		primaryHandler:  primaryHandler,
-		internalHandler: internalHandler,
-		liveBlobLister:  deps.LiveBlobKeyLister,
-		blobGCInterval:  deps.BlobGCInterval,
+		ticketSigner:   signer,
+		workerAuth:     workerAuth,
+		keyManager:     keyManager,
+		codecProvider:  codecProvider,
+		helperRuntime:  helperRT,
+		localHW:        helperRT.LocalHW,
+		warmPool:       helperRT.WarmPool,
+		bgPool:         helperRT.BGPool,
+		searchRuntime:  searchRuntime,
+		identity:       identitySvc,
+		catalog:        catalogSvc,
+		playstate:      playstateSvc,
+		metadata:       metadataSvc,
+		scanner:        scanner,
+		jobsRunner:     jobsRunner,
+		workers:        workers,
+		scheduler:      scheduler,
+		mediaPlane:     mediaPlaneSvc,
+		apiV1:          apiV1Handler,
+		embyAdapter:    embyAdapter,
+		primaryHandler: primaryHandler,
+		liveBlobLister: deps.LiveBlobKeyLister,
+		blobGCInterval: deps.BlobGCInterval,
 	}
 
 	adminAPIHandler.SetExtendedOpsMetrics(adminapi.NewExtendedOpsMetricsCollector(adminapi.ExtendedOpsMetricsConfig{
 		SearchClient:   searchRuntime.Client,
 		SearchSyncer:   searchRuntime.Syncer,
 		SearchRestarts: searchRuntime.Restarts,
-		ComputeRing:    computeRing,
 		Identity:       identitySvc,
 		BusEpochResets: &n.busEpochResets,
 		JobQueue:       jobQueue,
@@ -796,11 +721,6 @@ func buildPGAdminProviders(
 // /api/v1/*, /media/v1/*, and (when EnableEmby is true) the Emby adapter.
 func (n *Node) Handler() http.Handler { return n.primaryHandler }
 
-// InternalHandler returns the dedicated internal peer-to-peer HTTP handler
-// mounting /internal/v1/segments/* and /internal/v1/compute/segment when
-// InternalListenAddr is configured, or nil in single-listener setups.
-func (n *Node) InternalHandler() http.Handler { return n.internalHandler }
-
 // PrimaryAddr returns the bound TCP address of the primary HTTP listener after Start,
 // or empty string if no HTTP listener is running.
 func (n *Node) PrimaryAddr() string {
@@ -810,17 +730,6 @@ func (n *Node) PrimaryAddr() string {
 		return ""
 	}
 	return n.primaryLn.Addr().String()
-}
-
-// InternalAddr returns the bound TCP address of the dedicated internal HTTP
-// listener after Start, or empty string if no internal listener is running.
-func (n *Node) InternalAddr() string {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if n.internalLn == nil {
-		return ""
-	}
-	return n.internalLn.Addr().String()
 }
 
 // Identity returns the node's protocol-neutral identity service.
@@ -843,9 +752,6 @@ func (n *Node) MediaPlane() *mediaplane.Service { return n.mediaPlane }
 
 // Scheduler returns the node's compute scheduler.
 func (n *Node) Scheduler() *compute.Scheduler { return n.scheduler }
-
-// ComputeRing returns the node's consistent-hash cluster ring when configured, or nil.
-func (n *Node) ComputeRing() *cluster.Ring { return n.computeRing }
 
 // LocalHardware returns the probed local GPU hardware matrix for single-node
 // hardware transcoding (or a software matrix when GPU acceleration is disabled).

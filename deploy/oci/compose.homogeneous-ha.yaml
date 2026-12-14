@@ -103,12 +103,8 @@ services:
       GOBY_MAX_POOL_SLOTS: ${GOBY_MAX_POOL_SLOTS:-}
       GOBY_QUEUE_TIMEOUT: ${GOBY_QUEUE_TIMEOUT:-}
       GOBY_TRANSCODE_GRID_MS: ${GOBY_TRANSCODE_GRID_MS:-4000}
-      # Multi-replica HA with LAN Peer-Fetch and Compute Owner routing discovers peers
-      # dynamically via PostgreSQL cluster_nodes leases when each replica advertises a
-      # unique addressable GOBY_INTERNAL_URL (e.g. per-pod IP/DNS or dedicated services).
-      # GOBY_PEER_URLS is optional and merged with dynamic leases when set.
+      # Internal URL advertised to remote goby-worker nodes for signed HTTP Range callbacks.
       GOBY_INTERNAL_URL: ${GOBY_INTERNAL_URL:-http://goby:8096}
-      GOBY_PEER_URLS: ${GOBY_PEER_URLS:-}
       GOBY_S3_ENDPOINT: ${GOBY_S3_ENDPOINT:-}
       GOBY_S3_REGION: ${GOBY_S3_REGION:-us-east-1}
       GOBY_S3_BUCKET: ${GOBY_S3_BUCKET:-}

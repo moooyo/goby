@@ -24,7 +24,6 @@ import (
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/reqid"
 	"github.com/moooyo/goby/internal/platform/bus"
-	"github.com/moooyo/goby/internal/platform/cluster"
 	"github.com/moooyo/goby/internal/platform/obs"
 )
 
@@ -739,10 +738,6 @@ func TestNodeExtendedOpenMetricsAndEpochResetCounter(t *testing.T) {
 	evBus := bus.NewMemoryBus("node-ext-1")
 	defer func() { _ = evBus.Close() }()
 
-	ring := cluster.NewRing(cluster.RingConfig{
-		SelfURL:  "http://10.0.0.1:8096",
-		PeerURLs: []string{"http://10.0.0.2:8096", "http://10.0.0.3:8096"},
-	})
 	jobQueue := jobs.NewMemoryQueue()
 	if _, _, err := jobQueue.Enqueue(ctx, jobs.EnqueueRequest{
 		Kind:        jobs.KindLibraryScan,
@@ -759,9 +754,8 @@ func TestNodeExtendedOpenMetricsAndEpochResetCounter(t *testing.T) {
 		InternalURL:        "http://10.0.0.1:8096",
 		WorkerSharedSecret: strings.Repeat("w", 32),
 	}, Dependencies{
-		Bus:         evBus,
-		ComputeRing: ring,
-		JobQueue:    jobQueue,
+		Bus:      evBus,
+		JobQueue: jobQueue,
 	})
 	if err != nil {
 		t.Fatalf("NewNode: %v", err)
@@ -793,7 +787,6 @@ func TestNodeExtendedOpenMetricsAndEpochResetCounter(t *testing.T) {
 		"goby_search_ready 0\n",
 		"goby_search_last_seq 0\n",
 		"goby_search_restarts_total 0\n",
-		"goby_cluster_peers_active 3\n",
 		"goby_jobs_queued 1\n",
 		"goby_jobs_running 0\n",
 		"goby_jobs_failed 0\n",

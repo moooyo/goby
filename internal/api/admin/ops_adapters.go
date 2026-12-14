@@ -17,8 +17,6 @@ import (
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/kernel/workerwire"
 	"github.com/moooyo/goby/internal/mediaplane"
-	mpcompute "github.com/moooyo/goby/internal/mediaplane/compute"
-	"github.com/moooyo/goby/internal/platform/cluster"
 	"github.com/moooyo/goby/internal/platform/obs"
 	"github.com/moooyo/goby/internal/platform/search"
 )
@@ -161,29 +159,6 @@ func (a indexBlobStatsAdapter) IndexBlobStats() IndexBlobStatsSnapshot {
 	}
 }
 
-// --- Adapter: mpcompute.Router -> ComputeRouterStatsProvider ---
-
-type computeRouterStatsAdapter struct {
-	router *mpcompute.Router
-}
-
-// NewComputeRouterStatsProvider wraps a *mpcompute.Router as a ComputeRouterStatsProvider.
-func NewComputeRouterStatsProvider(router *mpcompute.Router) ComputeRouterStatsProvider {
-	return computeRouterStatsAdapter{router: router}
-}
-
-func (a computeRouterStatsAdapter) ComputeRouterStats() ComputeRouterStatsSnapshot {
-	if a.router == nil {
-		return ComputeRouterStatsSnapshot{}
-	}
-	st := a.router.Stats()
-	return ComputeRouterStatsSnapshot{
-		Forwarded: st.Forwarded,
-		Failovers: st.Failovers,
-		Local:     st.Local,
-	}
-}
-
 // --- Adapter: identity.KeyRingManager -> KeyRotator ---
 
 type keyRotatorAdapter struct {
@@ -293,7 +268,6 @@ type ExtendedOpsMetricsConfig struct {
 	SearchClient   *search.Client
 	SearchSyncer   *catalog.SearchSyncer
 	SearchRestarts *atomic.Int64
-	ComputeRing    *cluster.Ring
 	Identity       *identity.Service
 	BusEpochResets *atomic.Int64
 	JobQueue       jobs.Queue
@@ -305,7 +279,6 @@ type extendedOpsMetricsCollector struct {
 	searchClient   *search.Client
 	searchSyncer   *catalog.SearchSyncer
 	searchRestarts *atomic.Int64
-	computeRing    *cluster.Ring
 	identity       *identity.Service
 	busEpochResets *atomic.Int64
 	jobQueue       jobs.Queue
@@ -320,13 +293,12 @@ type extendedOpsMetricsCollector struct {
 }
 
 // NewExtendedOpsMetricsCollector constructs an ExtendedOpsMetricsProvider that
-// aggregates search, cluster peer, revocation, event-bus, and job queue stats.
+// aggregates search, revocation, event-bus, and job queue stats.
 func NewExtendedOpsMetricsCollector(cfg ExtendedOpsMetricsConfig) ExtendedOpsMetricsProvider {
 	return &extendedOpsMetricsCollector{
 		searchClient:   cfg.SearchClient,
 		searchSyncer:   cfg.SearchSyncer,
 		searchRestarts: cfg.SearchRestarts,
-		computeRing:    cfg.ComputeRing,
 		identity:       cfg.Identity,
 		busEpochResets: cfg.BusEpochResets,
 		jobQueue:       cfg.JobQueue,
@@ -353,9 +325,6 @@ func (a *extendedOpsMetricsCollector) ExtendedOpsMetrics() ExtendedOpsMetricsSna
 	}
 	if a.searchRestarts != nil {
 		snap.SearchRestarts = a.searchRestarts.Load()
-	}
-	if a.computeRing != nil {
-		snap.ClusterPeersActive = len(a.computeRing.Peers())
 	}
 	if a.identity != nil {
 		if rev := a.identity.RevocationCache(); rev != nil {

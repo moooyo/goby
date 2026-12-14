@@ -41,7 +41,6 @@ import (
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/bus"
-	"github.com/moooyo/goby/internal/platform/cluster"
 	"github.com/moooyo/goby/internal/platform/segcache"
 	"github.com/moooyo/goby/internal/platform/storage"
 	"golang.org/x/crypto/bcrypt"
@@ -1072,48 +1071,6 @@ func (s *memSecurityKeyStore) SaveKeyRing(_ context.Context, ring identity.Persi
 	return nil
 }
 
-type haTestLeaseStore struct {
-	mu     sync.Mutex
-	leases map[string]cluster.PeerLease
-}
-
-func newHATestLeaseStore() *haTestLeaseStore {
-	return &haTestLeaseStore{leases: make(map[string]cluster.PeerLease)}
-}
-
-func (s *haTestLeaseStore) UpsertLease(_ context.Context, nodeID, internalURL string, ttl time.Duration) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	now := time.Now().UTC()
-	s.leases[nodeID] = cluster.PeerLease{
-		NodeID:          nodeID,
-		InternalURL:     cluster.NormalizePeerURL(internalURL),
-		LastHeartbeatAt: now,
-		LeaseUntil:      now.Add(ttl),
-	}
-	return nil
-}
-
-func (s *haTestLeaseStore) ListActivePeers(_ context.Context) ([]cluster.PeerLease, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	now := time.Now().UTC()
-	var out []cluster.PeerLease
-	for _, l := range s.leases {
-		if l.LeaseUntil.After(now) {
-			out = append(out, l)
-		}
-	}
-	return out, nil
-}
-
-func (s *haTestLeaseStore) DeleteLease(_ context.Context, nodeID string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.leases, nodeID)
-	return nil
-}
-
 func TestHAClusterAtomicKeyRotationAcrossNodes(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -1376,61 +1333,6 @@ func TestHAClusterRejectsStaleKeyEpochRotation(t *testing.T) {
 	}
 	if gotEp, gotCnt := nodeA.ticketSigner.KeyRingStats(); gotEp != 5 || gotCnt != 1 {
 		t.Fatalf("ticketSigner after epoch 5 rotation: epoch=%d count=%d, want (5, 1)", gotEp, gotCnt)
-	}
-}
-
-func TestHAClusterDuplicateInternalURLFailFast(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	leaseStore := newHATestLeaseStore()
-	sharedBus := bus.NewMemoryBus("dup-url-bus")
-	defer func() { _ = sharedBus.Close() }()
-
-	idRepo := identity.NewMemoryRepository()
-	psStore := playstate.NewMemoryStore()
-	metaRepo := metadata.NewMemoryRepository()
-	catStore := newMemCatalogStore(psStore, metaRepo)
-
-	workerSecret := "shared-worker-secret-for-dup-url-test-32b!"
-	makeNode := func(nodeID, internalURL string) *Node {
-		t.Helper()
-		n, err := NewNode(Config{
-			NodeID:             nodeID,
-			EnableEmby:         false,
-			TicketSecret:       testTicketSecret,
-			WorkerSharedSecret: workerSecret,
-			InternalURL:        internalURL,
-			SegCacheMaxMB:      16,
-		}, Dependencies{
-			Bus:               sharedBus,
-			ClusterLeaseStore: leaseStore,
-			IdentityRepo:      idRepo,
-			CatalogRepo:       catStore,
-			PlaystateStore:    psStore,
-			MetadataRepo:      metaRepo,
-			IngestRepo:        catStore,
-			JobQueue:          jobs.NewMemoryQueue(),
-			AssetResolver:     catStore,
-		})
-		if err != nil {
-			t.Fatalf("NewNode(%s): %v", nodeID, err)
-		}
-		return n
-	}
-
-	nodeA := makeNode("goby-1", "http://goby-dup:8096")
-	if err := nodeA.Start(ctx); err != nil {
-		t.Fatalf("nodeA.Start: %v", err)
-	}
-	defer func() { _ = nodeA.Close(context.Background()) }()
-
-	// Misconfigured Node B advertising the exact same GOBY_INTERNAL_URL must fail fast!
-	nodeB := makeNode("goby-2", "http://goby-dup:8096/")
-	err := nodeB.Start(ctx)
-	if !errors.Is(err, cluster.ErrDuplicateInternalURL) {
-		_ = nodeB.Close(context.Background())
-		t.Fatalf("nodeB.Start with duplicate GOBY_INTERNAL_URL = %v, want ErrDuplicateInternalURL", err)
 	}
 }
 

@@ -25,7 +25,6 @@ import (
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/bus"
-	"github.com/moooyo/goby/internal/platform/cluster"
 	"github.com/moooyo/goby/internal/platform/pg"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
@@ -113,11 +112,6 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 	libAdmin := adminapi.NewLibraryAdmin(catalog.NewPGRepository(pools.Foreground), eventBus, cfg.MediaRoot)
 	setupLock := newPGSetupLock(pools)
 
-	var leaseStore cluster.LeaseStore
-	if strings.TrimSpace(cfg.InternalURL) != "" {
-		leaseStore = cluster.NewPGLeaseStore(pools.Foreground)
-	}
-
 	deps := Dependencies{
 		Logger:            logger,
 		Pools:             pools,
@@ -126,7 +120,6 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 		SegmentS3Client:   s3c,
 		SegmentS3Prefix:   cfg.S3Prefix,
 		KeyRingStore:      identity.NewPGSecurityKeyStore(pools.Foreground),
-		ClusterLeaseStore: leaseStore,
 		IdentityRepo:      identity.NewPGRepository(pools.Foreground),
 		IdentityOpts:      []identity.Option{identity.WithRequireAuthGen(true)},
 		CatalogRepo:       catalog.NewPGRepository(pools.Foreground),
@@ -241,24 +234,6 @@ func (n *Node) Start(ctx context.Context) error {
 		n.mu.Unlock()
 	}
 
-	if addr := strings.TrimSpace(n.cfg.InternalListenAddr); n.internalHandler != nil && addr != "" {
-		ln, srv, err := n.startHTTPListener("internal", addr, n.internalHandler)
-		if err != nil {
-			_ = n.Close(context.Background())
-			return err
-		}
-		n.mu.Lock()
-		n.internalLn, n.internalSrv = ln, srv
-		n.mu.Unlock()
-	}
-
-	if n.leaseManager != nil {
-		if err := n.leaseManager.Start(ctx); err != nil {
-			_ = n.Close(context.Background())
-			return fmt.Errorf("goby-next: start cluster lease manager: %w", err)
-		}
-	}
-
 	return nil
 }
 
@@ -299,7 +274,6 @@ func (n *Node) Close(ctx context.Context) error {
 	}
 	n.closed = true
 	primarySrv := n.primarySrv
-	internalSrv := n.internalSrv
 	started := n.started
 	n.mu.Unlock()
 
@@ -309,15 +283,10 @@ func (n *Node) Close(ctx context.Context) error {
 			errs = append(errs, err)
 		}
 	}
-	if n.leaseManager != nil {
-		addErr(n.leaseManager.Close(ctx))
-	}
-	for _, srv := range []*http.Server{primarySrv, internalSrv} {
-		if srv != nil {
-			if err := srv.Shutdown(ctx); err != nil {
-				_ = srv.Close()
-				errs = append(errs, err)
-			}
+	if primarySrv != nil {
+		if err := primarySrv.Shutdown(ctx); err != nil {
+			_ = primarySrv.Close()
+			errs = append(errs, err)
 		}
 	}
 	n.srvWG.Wait()

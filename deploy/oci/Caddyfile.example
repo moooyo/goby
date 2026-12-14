@@ -51,8 +51,35 @@
 		respond 404
 	}
 
-	# Stateless Goby backend replicas (native API, MediaPlane CMAF/Range, Emby compat —
-	# both /emby/* and bare Emby client paths — and WebSockets).
+	# Asset-affinity routing for MediaPlane segment/remux/transcode streams:
+	# hashing by assetId routes all segments of a movie/episode to the same Goby
+	# replica so local L1 SegCache, BlockReadAheadCache, IndexCache, and GPU
+	# CachedStreamSession stay hot without inter-node P2P forwarding. On failover
+	# or scale-out, the new replica falls back seamlessly to shared S3 L2.
+	# (In Nginx use `hash $asset_id consistent;`; in Envoy use Maglev on X-Goby-Asset-Id.)
+	@goby_media_asset path_regexp goby_media_asset ^/media/v1/assets/([^/]+)/
+	handle @goby_media_asset {
+		request_header X-Goby-Asset-Id {re.goby_media_asset.1}
+		reverse_proxy {
+			dynamic a {$GOBY_UPSTREAM_HOST:goby} {$GOBY_UPSTREAM_PORT:8096} {
+				refresh 10s
+			}
+			lb_policy header X-Goby-Asset-Id
+			fail_duration 15s
+			max_fails 3
+			unhealthy_status 5xx
+			flush_interval -1
+			header_up X-Real-IP {remote_host}
+			transport http {
+				dial_timeout 5s
+				read_timeout 3600s
+				write_timeout 3600s
+			}
+		}
+	}
+
+	# Stateless Goby backend replicas (native API, non-asset MediaPlane routes,
+	# Emby compat — both /emby/* and bare Emby client paths — and WebSockets).
 	# Caddy v2 automatically passes WebSocket Upgrade/Connection headers on reverse_proxy.
 	@goby_backend path_regexp goby_backend (?i)^/(api/v1|media/v1|emby|embywebsocket|socket|healthz|system|users|items|videos|shows|sessions|audio|search|branding|mediasegments|episode|collections|playlists|genres|persons|studios|displaypreferences)(/|$)
 	handle @goby_backend {

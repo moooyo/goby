@@ -18,51 +18,8 @@ import (
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/bus"
-	"github.com/moooyo/goby/internal/platform/cluster"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
-
-type fakeClusterLeaseStore struct {
-	mu     sync.Mutex
-	leases map[string]cluster.PeerLease
-}
-
-func newFakeClusterLeaseStore() *fakeClusterLeaseStore {
-	return &fakeClusterLeaseStore{leases: make(map[string]cluster.PeerLease)}
-}
-
-func (s *fakeClusterLeaseStore) UpsertLease(_ context.Context, nodeID, internalURL string, ttl time.Duration) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	now := time.Now().UTC()
-	s.leases[nodeID] = cluster.PeerLease{
-		NodeID:          nodeID,
-		InternalURL:     cluster.NormalizePeerURL(internalURL),
-		LastHeartbeatAt: now,
-		LeaseUntil:      now.Add(ttl),
-	}
-	return nil
-}
-
-func (s *fakeClusterLeaseStore) ListActivePeers(_ context.Context) ([]cluster.PeerLease, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	now := time.Now().UTC()
-	out := make([]cluster.PeerLease, 0, len(s.leases))
-	for _, l := range s.leases {
-		if l.LeaseUntil.After(now) {
-			out = append(out, l)
-		}
-	}
-	return out, nil
-}
-
-func (s *fakeClusterLeaseStore) DeleteLease(_ context.Context, nodeID string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.leases, nodeID)
-	return nil
-}
 
 func TestDynamicServerVideoCodecsReflectsLateWorkerRegistration(t *testing.T) {
 	ctx := context.Background()
@@ -276,66 +233,5 @@ func TestBuildMediaIndexBroadcastsCatalogDeltaToPeerAssetCache(t *testing.T) {
 	deltaMu.Unlock()
 	if gotEvents == 0 || !sawAssetOnly {
 		t.Fatalf("expected TopicCatalogWakeup with asset_only=true, got %+v", deltaPayloads)
-	}
-}
-
-func TestNodeDynamicClusterLeaseDiscoveryWithoutStaticPeerURLs(t *testing.T) {
-	ctx := context.Background()
-	leaseStore := newFakeClusterLeaseStore()
-
-	baseCfg := Config{
-		TicketSecret:       "0123456789abcdef0123456789abcdef-lease-ticket",
-		WorkerSharedSecret: "0123456789abcdef0123456789abcdef-lease-worker",
-		ListenAddr:         "",
-		EnableEmby:         false,
-		PeerURLs:           nil, // intentionally empty: pure dynamic discovery!
-	}
-
-	cfgA := baseCfg
-	cfgA.NodeID = "replica-a"
-	cfgA.InternalURL = "http://replica-a:8096"
-	nodeA, err := NewNode(cfgA, Dependencies{ClusterLeaseStore: leaseStore})
-	if err != nil {
-		t.Fatalf("NewNode A: %v", err)
-	}
-	defer func() { _ = nodeA.Close(ctx) }()
-
-	cfgB := baseCfg
-	cfgB.NodeID = "replica-b"
-	cfgB.InternalURL = "http://replica-b:8096"
-	nodeB, err := NewNode(cfgB, Dependencies{ClusterLeaseStore: leaseStore})
-	if err != nil {
-		t.Fatalf("NewNode B: %v", err)
-	}
-
-	if err := nodeA.Start(ctx); err != nil {
-		t.Fatalf("nodeA.Start: %v", err)
-	}
-	if err := nodeB.Start(ctx); err != nil {
-		t.Fatalf("nodeB.Start: %v", err)
-	}
-
-	// Node B's Start SyncOnce must already see both replica-a and replica-b!
-	wantBoth := []string{"http://replica-a:8096", "http://replica-b:8096"}
-	if got := nodeB.ComputeRing().Peers(); !slices.Equal(got, wantBoth) {
-		t.Fatalf("nodeB ring peers = %v, want %v", got, wantBoth)
-	}
-	if err := nodeA.leaseManager.SyncOnce(ctx); err != nil {
-		t.Fatalf("nodeA SyncOnce: %v", err)
-	}
-	if got := nodeA.ComputeRing().Peers(); !slices.Equal(got, wantBoth) {
-		t.Fatalf("nodeA ring peers = %v, want %v", got, wantBoth)
-	}
-
-	// Closing nodeB removes its lease row cleanly.
-	if err := nodeB.Close(ctx); err != nil {
-		t.Fatalf("nodeB.Close: %v", err)
-	}
-	if err := nodeA.leaseManager.SyncOnce(ctx); err != nil {
-		t.Fatalf("nodeA SyncOnce after nodeB close: %v", err)
-	}
-	wantOnlyA := []string{"http://replica-a:8096"}
-	if got := nodeA.ComputeRing().Peers(); !slices.Equal(got, wantOnlyA) {
-		t.Fatalf("nodeA ring peers after nodeB close = %v, want %v", got, wantOnlyA)
 	}
 }

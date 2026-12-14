@@ -577,16 +577,6 @@ CREATE TABLE IF NOT EXISTS cluster_events_state (
 );
 INSERT INTO cluster_events_state (id) VALUES (1) ON CONFLICT (id) DO NOTHING;
 
-CREATE TABLE IF NOT EXISTS cluster_nodes (
-    node_id           TEXT PRIMARY KEY,
-    internal_url      TEXT NOT NULL,
-    last_heartbeat_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    lease_until       TIMESTAMPTZ NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS cluster_nodes_lease_until_idx
-    ON cluster_nodes (lease_until);
-
 CREATE TABLE IF NOT EXISTS goby_security_key_rings (
     kind           TEXT PRIMARY KEY,
     active_epoch   INTEGER NOT NULL,

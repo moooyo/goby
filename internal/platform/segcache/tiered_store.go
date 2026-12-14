@@ -27,10 +27,6 @@ const (
 
 var _ Store = (*TieredStore)(nil)
 
-type localPutter interface {
-	PutLocal(ctx context.Context, key SegmentKey, data []byte) error
-}
-
 type prefixKey struct {
 	assetID       int64
 	mediaRevision int32
@@ -49,12 +45,10 @@ type tieredUploadTask struct {
 	data   []byte
 }
 
-// TieredStore combines a fast L1 Store (a local RingStore or a PeerStore
-// wrapping RingStore for L1 RingStore -> LAN Peer -> S3 L2 lookup order)
-// with a shared S3/MinIO L2 object store so homogeneous cluster nodes reuse
-// immutable CMAF segments without duplicate FFmpeg transcoding. L2 write-through
-// uploads run asynchronously on a bounded worker pool so S3 latency never
-// stalls hot segment delivery.
+// TieredStore combines a fast local L1 Store (RingStore) with a shared S3/MinIO
+// L2 object store so homogeneous cluster nodes reuse immutable CMAF segments
+// without duplicate transcoding. L2 write-through uploads run asynchronously on
+// a bounded worker pool so S3 latency never stalls hot segment delivery.
 type TieredStore struct {
 	l1     Store
 	s3     *s3client.Client
@@ -75,9 +69,8 @@ type TieredStore struct {
 	l2Writes atomic.Int64
 }
 
-// NewTieredStore creates a tiered segment store backed by l1 (a local RingStore
-// or a PeerStore wrapping RingStore) and s3 (shared S3/MinIO). When l1 is nil,
-// a default 256 MiB RingStore is created.
+// NewTieredStore creates a tiered segment store backed by l1 (local RingStore)
+// and s3 (shared S3/MinIO). When l1 is nil, a default 256 MiB RingStore is created.
 func NewTieredStore(l1 Store, s3 *s3client.Client, prefix string) (*TieredStore, error) {
 	if s3 == nil {
 		return nil, errors.New("segcache: s3 client is required")
@@ -107,10 +100,8 @@ func NewTieredStore(l1 Store, s3 *s3client.Client, prefix string) (*TieredStore,
 	return st, nil
 }
 
-// Get checks L1 first (local RingStore and, when wrapping PeerStore, the LAN
-// owner peer). On L1 miss, it fetches from L2 S3, backfills strictly the local
-// store on hit (via PutLocal when supported to avoid redundant peer replication),
-// and maps s3client.ErrNotFound to ErrNotFound.
+// Get checks local L1 first. On L1 miss, it fetches from L2 S3, backfills L1
+// on hit, and maps s3client.ErrNotFound to ErrNotFound.
 func (s *TieredStore) Get(ctx context.Context, key SegmentKey) ([]byte, error) {
 	if data, err := s.l1.Get(ctx, key); err == nil {
 		return data, nil
@@ -122,16 +113,8 @@ func (s *TieredStore) Get(ctx context.Context, key SegmentKey) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	s.backfillL1(ctx, key, data)
-	return data, nil
-}
-
-func (s *TieredStore) backfillL1(ctx context.Context, key SegmentKey, data []byte) {
-	if lp, ok := s.l1.(localPutter); ok {
-		_ = lp.PutLocal(ctx, key, data)
-		return
-	}
 	_ = s.l1.Put(ctx, key, data)
+	return data, nil
 }
 
 // Put stores an immutable segment in L1 and enqueues an asynchronous bounded

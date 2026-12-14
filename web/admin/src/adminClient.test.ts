@@ -1029,7 +1029,6 @@ test('evaluateHealthAlerts maps OpenMetrics gauges/counters into ok/warn/err hea
       'goby_scheduler_pool_busy_rejects_total 5',
       'goby_scheduler_used_slots 4',
       'goby_scheduler_max_slots 4',
-      'goby_cluster_peers_active 3',
       'goby_go_heap_alloc_bytes 104857600',
       'goby_go_goroutines 128',
     ].join('\n'),
@@ -1041,8 +1040,6 @@ test('evaluateHealthAlerts maps OpenMetrics gauges/counters into ok/warn/err hea
   assert.equal(byId.get('search')?.severity, 'err');
   assert.equal(byId.get('revocation')?.severity, 'err');
   assert.equal(byId.get('scheduler')?.severity, 'warn');
-  assert.equal(byId.get('peers')?.severity, 'ok');
-  assert.equal(byId.get('peers')?.value, '3 peers');
   assert.equal(byId.get('go_runtime')?.severity, 'ok');
 
   const healthyMetrics = parseOpenMetrics(

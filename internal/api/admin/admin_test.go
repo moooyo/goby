@@ -854,7 +854,6 @@ func TestAdminPlaybackDiagnosticsAndExpandedOpenMetrics(t *testing.T) {
 			SpillFiles: 1,
 			L2Hits:     4,
 			L2Writes:   6,
-			PeerHits:   5,
 		}},
 		Diagnostics: diagLog,
 		SchedulerStats: stubSchedulerStats{stats: compute.SchedulerStats{
@@ -921,7 +920,6 @@ func TestAdminPlaybackDiagnosticsAndExpandedOpenMetrics(t *testing.T) {
 	expected := []string{
 		"goby_segcache_l2_hits_total 4",
 		"goby_segcache_l2_writes_total 6",
-		"goby_segcache_peer_hits_total 5",
 		"goby_scheduler_active_sessions 3",
 		"goby_scheduler_active_streams 4",
 		"goby_scheduler_used_slots 2",
@@ -2125,15 +2123,14 @@ func TestMetricsRendersSpillBytesAndExtendedOpsMetrics(t *testing.T) {
 	})
 	handler.SetExtendedOpsMetrics(staticExtendedOpsMetricsProvider{
 		snap: adminapi.ExtendedOpsMetricsSnapshot{
-			SearchReady:        true,
-			SearchLastSeq:      4291,
-			SearchRestarts:     2,
-			ClusterPeersActive: 3,
-			JobsQueued:         7,
-			JobsRunning:        2,
-			JobsFailed:         1,
-			RevocationStale:    true,
-			BusEpochResets:     5,
+			SearchReady:     true,
+			SearchLastSeq:   4291,
+			SearchRestarts:  2,
+			JobsQueued:      7,
+			JobsRunning:     2,
+			JobsFailed:      1,
+			RevocationStale: true,
+			BusEpochResets:  5,
 		},
 	})
 
@@ -2153,7 +2150,6 @@ func TestMetricsRendersSpillBytesAndExtendedOpsMetrics(t *testing.T) {
 		"goby_search_ready 1\n",
 		"goby_search_last_seq 4291\n",
 		"goby_search_restarts_total 2\n",
-		"goby_cluster_peers_active 3\n",
 		"goby_jobs_queued 7\n",
 		"goby_jobs_running 2\n",
 		"goby_jobs_failed 1\n",

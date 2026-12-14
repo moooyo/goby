@@ -611,59 +611,6 @@ func TestLoadConfigSpecializedHelperBins(t *testing.T) {
 	}
 }
 
-func TestInternalListenAddrIsolatesPeerRoutesFromPublicHandler(t *testing.T) {
-	ctx := context.Background()
-	cfg := Config{
-		NodeID:             "iso-node",
-		ListenAddr:         "127.0.0.1:0",
-		InternalListenAddr: "127.0.0.1:0",
-		InternalURL:        "http://127.0.0.1:18096",
-		PeerURLs:           []string{"http://127.0.0.1:18097"},
-		TicketSecret:       strings.Repeat("t", 32),
-		WorkerSharedSecret: strings.Repeat("w", 32),
-		EnableEmby:         false,
-	}
-	node, err := NewNode(cfg, Dependencies{})
-	if err != nil {
-		t.Fatalf("NewNode: %v", err)
-	}
-	if err := node.Start(ctx); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	defer func() { _ = node.Close(context.Background()) }()
-
-	if node.PrimaryAddr() == "" || node.InternalAddr() == "" {
-		t.Fatalf("expected both primary (%q) and internal (%q) listeners bound", node.PrimaryAddr(), node.InternalAddr())
-	}
-	if node.PrimaryAddr() == node.InternalAddr() {
-		t.Fatalf("primary and internal addresses collided: %q", node.PrimaryAddr())
-	}
-
-	// Internal peer routes MUST NOT be exposed on the public primary listener (404).
-	for _, p := range []string{"/internal/v1/segments/1/1/p/v/0", "/internal/v1/compute/segment"} {
-		resp, err := http.Get("http://" + node.PrimaryAddr() + p)
-		if err != nil {
-			t.Fatalf("public GET %s: %v", p, err)
-		}
-		_ = resp.Body.Close()
-		if resp.StatusCode != http.StatusNotFound {
-			t.Fatalf("public listener %s status = %d, want 404 (isolated)", p, resp.StatusCode)
-		}
-	}
-
-	// Dedicated internal listener MUST mount them and enforce HMAC auth (401 without signature).
-	for _, p := range []string{"/internal/v1/segments/1/1/p/v/0", "/internal/v1/compute/segment"} {
-		resp, err := http.Get("http://" + node.InternalAddr() + p)
-		if err != nil {
-			t.Fatalf("internal GET %s: %v", p, err)
-		}
-		_ = resp.Body.Close()
-		if resp.StatusCode != http.StatusUnauthorized {
-			t.Fatalf("internal listener %s status = %d, want 401", p, resp.StatusCode)
-		}
-	}
-}
-
 func TestNodeTopicEpochResetRefreshesCatalogAndRevocations(t *testing.T) {
 	ctx := context.Background()
 	psStore := playstate.NewMemoryStore()

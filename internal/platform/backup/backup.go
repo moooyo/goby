@@ -41,7 +41,7 @@ var ErrDatabaseNotEmpty = errors.New("restore: target database is not empty (pas
 // backupPersistentTables lists all persistent application tables from
 // 0001_baseline.sql in strict foreign-key parent-before-child order.
 // Ephemeral/runtime-only tables (goby_schema_migrations, search_outbox, jobs,
-// cluster_events, cluster_nodes, compute_workers) are intentionally excluded.
+// cluster_events, compute_workers) are intentionally excluded.
 var backupPersistentTables = []string{
 	"users",
 	"auth_sessions",

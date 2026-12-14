@@ -5,8 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -14,13 +12,10 @@ import (
 
 	"github.com/moooyo/goby/internal/core/media"
 	"github.com/moooyo/goby/internal/core/metadata"
-	"github.com/moooyo/goby/internal/kernel/workerwire"
 	"github.com/moooyo/goby/internal/mediaplane"
 	mpcompute "github.com/moooyo/goby/internal/mediaplane/compute"
 	"github.com/moooyo/goby/internal/platform/blob"
-	"github.com/moooyo/goby/internal/platform/cluster"
 	"github.com/moooyo/goby/internal/platform/netguard"
-	"github.com/moooyo/goby/internal/platform/segcache"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
@@ -302,61 +297,7 @@ func TestMaterializeBurnSubtitleBoundedLRUEviction(t *testing.T) {
 }
 
 func TestSecuritySSRFConfinementBoundaries(t *testing.T) {
-	ctx := context.Background()
-
-	// 1. Default compute router HTTP client blocks cloud IMDS and disables redirects.
-	computeClient := mpcompute.NewDefaultHTTPClient()
-	if _, err := computeClient.Get("http://169.254.169.254/latest/meta-data/"); !errors.Is(err, netguard.ErrBlockedAddress) {
-		t.Fatalf("compute HTTP client Get(IMDS) = %v, want ErrBlockedAddress", err)
-	}
-	if _, err := computeClient.Get("http://[::ffff:169.254.169.254]/latest/meta-data/"); !errors.Is(err, netguard.ErrBlockedAddress) {
-		t.Fatalf("compute HTTP client Get(IPv4-mapped IMDS) = %v, want ErrBlockedAddress", err)
-	}
-
-	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, "http://169.254.169.254/latest/meta-data/", http.StatusFound)
-	}))
-	defer redirSrv.Close()
-
-	resp, err := computeClient.Get(redirSrv.URL)
-	if err != nil {
-		t.Fatalf("computeClient.Get(redirect): %v", err)
-	}
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusFound {
-		t.Fatalf("expected compute HTTP client to refuse redirect (302), got %d", resp.StatusCode)
-	}
-
-	// 2. PeerStore refuses to dial IMDS even if an attacker injects 169.254.169.254 into ring.
-	auth, err := workerwire.NewAuthenticator([]byte("0123456789abcdef0123456789abcdef-ssrf-test-secret"))
-	if err != nil {
-		t.Fatalf("NewAuthenticator: %v", err)
-	}
-	imdsRing := cluster.NewRing(cluster.RingConfig{
-		SelfURL:  "http://127.0.0.1:18096",
-		PeerURLs: []string{"http://169.254.169.254"},
-	})
-	ps, err := segcache.NewPeerStore(nil, segcache.PeerConfig{
-		Ring:    imdsRing,
-		SelfURL: "http://127.0.0.1:18096",
-		Auth:    auth,
-		NodeID:  "ssrf-node",
-	})
-	if err != nil {
-		t.Fatalf("NewPeerStore: %v", err)
-	}
-	// Find a key owned by 169.254.169.254 and confirm Get fails cleanly without reaching IMDS.
-	for assetID := int64(1); assetID < 1000; assetID++ {
-		k := segcache.SegmentKey{AssetID: assetID, MediaRevision: 1, ProfileHash: "p", Track: "video", Index: 0}
-		if ps.OwnerURL(k) == "http://169.254.169.254" {
-			if _, getErr := ps.Get(ctx, k); !errors.Is(getErr, segcache.ErrNotFound) {
-				t.Fatalf("PeerStore.Get(IMDS owner) = %v, want ErrNotFound", getErr)
-			}
-			break
-		}
-	}
-
-	// 3. Metadata external providers strictly block IMDS and private LAN IPs.
+	// Metadata external providers strictly block IMDS and private LAN IPs.
 	if _, err := metadata.NewHTTPProvider(metadata.HTTPProviderConfig{
 		Name:    "imds-provider",
 		BaseURL: "http://169.254.169.254/latest/meta-data",

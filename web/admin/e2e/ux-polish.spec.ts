@@ -246,7 +246,6 @@ const DEGRADED_OPENMETRICS = [
   'goby_scheduler_pool_busy_rejects_total 0',
   'goby_scheduler_used_slots 1',
   'goby_scheduler_max_slots 4',
-  'goby_cluster_peers_active 2',
   'goby_go_heap_alloc_bytes 134217728',
   'goby_go_goroutines 86',
   'goby_segcache_hits_total 940',

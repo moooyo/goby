@@ -1225,17 +1225,6 @@ export function evaluateHealthAlerts(
     });
   }
 
-  if (byName.has('goby_cluster_peers_active')) {
-    const peers = byName.get('goby_cluster_peers_active') ?? 0;
-    alerts.push({
-      id: 'peers',
-      label: 'Cluster Ring',
-      severity: 'ok',
-      value: peers <= 1 ? 'Single Node' : `${peers} peers`,
-      detail: `${peers} active peer(s) in consistent-hash ring`,
-    });
-  }
-
   if (byName.has('goby_go_heap_alloc_bytes') || byName.has('goby_go_goroutines')) {
     const heapBytes = byName.get('goby_go_heap_alloc_bytes') ?? 0;
     const goroutines = byName.get('goby_go_goroutines') ?? 0;

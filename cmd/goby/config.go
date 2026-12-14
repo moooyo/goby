@@ -34,7 +34,6 @@ const (
 type Config struct {
 	NodeID                 string
 	ListenAddr             string
-	InternalListenAddr     string
 	LogLevel               string
 	MetricsToken           string
 	WebhookToken           string
@@ -53,7 +52,6 @@ type Config struct {
 	NATSToken              string
 	NATSStream             string
 	NATSReplicas           int
-	AllowSharedFSBlobs     bool
 	TicketSecret           string
 	TicketKeys             string
 	TicketKeysFile         string
@@ -80,7 +78,6 @@ type Config struct {
 	GPUCacheDir            string
 	TranscodeGridMS        int64
 	InternalURL            string
-	PeerURLs               []string
 	S3Endpoint             string
 	S3Region               string
 	S3Bucket               string
@@ -226,15 +223,6 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		}
 	}
 
-	var peerURLs []string
-	if raw := p.str("GOBY_PEER_URLS", ""); raw != "" {
-		for part := range strings.SplitSeq(raw, ",") {
-			if u := strings.TrimRight(strings.TrimSpace(part), "/"); u != "" {
-				peerURLs = append(peerURLs, u)
-			}
-		}
-	}
-
 	databaseURL := p.str("GOBY_DATABASE_URL", "")
 	ticketKeys, ticketKeysFile := p.keyRing("GOBY_TICKET_KEYS", "GOBY_TICKET_KEYS_FILE")
 	workerSharedKeys, workerKeysFile := p.keyRing("GOBY_WORKER_SHARED_KEYS", "GOBY_WORKER_KEYS_FILE")
@@ -251,7 +239,6 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	cfg := Config{
 		NodeID:                 nodeID,
 		ListenAddr:             p.str("GOBY_LISTEN", defaultListenAddr),
-		InternalListenAddr:     p.str("GOBY_INTERNAL_LISTEN_ADDR", ""),
 		LogLevel:               p.lower("GOBY_LOG_LEVEL", defaultLogLevel),
 		MetricsToken:           p.str("GOBY_METRICS_TOKEN", ""),
 		WebhookToken:           p.str("GOBY_WEBHOOK_TOKEN", ""),
@@ -270,7 +257,6 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		NATSToken:              p.str("GOBY_NATS_TOKEN", ""),
 		NATSStream:             p.str("GOBY_NATS_STREAM", bus.DefaultNATSStream),
 		NATSReplicas:           p.intRange("GOBY_NATS_REPLICAS", 0, 1, 5),
-		AllowSharedFSBlobs:     p.boolVal("GOBY_ALLOW_SHARED_FS_BLOBS", false),
 		TicketSecret:           getenv("GOBY_TICKET_SECRET"),
 		TicketKeys:             ticketKeys,
 		TicketKeysFile:         ticketKeysFile,
@@ -296,7 +282,6 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		GPUCacheDir:            p.str("GOBY_GPU_CACHE_DIR", ""),
 		TranscodeGridMS:        p.posInt64("GOBY_TRANSCODE_GRID_MS", defaultTranscodeGridMS),
 		InternalURL:            strings.TrimRight(p.str("GOBY_INTERNAL_URL", ""), "/"),
-		PeerURLs:               peerURLs,
 		S3Endpoint:             p.str("GOBY_S3_ENDPOINT", ""),
 		S3Region:               p.str("GOBY_S3_REGION", ""),
 		S3Bucket:               p.str("GOBY_S3_BUCKET", ""),
@@ -409,7 +394,6 @@ func (c Config) Validate() error {
 		{"GOBY_FONT_HELPER_BIN", c.FontHelperBin},
 		{"GOBY_GPU_CACHE_DIR", c.GPUCacheDir},
 		{"GOBY_FONT_DIR", c.FontDir},
-		{"GOBY_INTERNAL_LISTEN_ADDR", c.InternalListenAddr},
 		{"GOBY_METRICS_TOKEN", c.MetricsToken},
 		{"GOBY_WEBHOOK_TOKEN", c.WebhookToken},
 		{"GOBY_UI_DIR", c.UIDir},
@@ -452,10 +436,6 @@ func (c Config) ValidateForPG() error {
 	}
 	if _, err := ticket.ParseKeyRing(ticketKeys, c.TicketSecret); err != nil {
 		return fmt.Errorf("config: GOBY_TICKET_KEYS, GOBY_TICKET_KEYS_FILE, or GOBY_TICKET_SECRET (>=%d bytes) is required: %w", minSecretBytes, err)
-	}
-	hasS3 := strings.TrimSpace(c.S3Endpoint) != "" && strings.TrimSpace(c.S3Bucket) != ""
-	if len(c.PeerURLs) > 0 && !hasS3 && !c.AllowSharedFSBlobs {
-		return errors.New("config: multi-node HA (GOBY_PEER_URLS) requires shared S3 storage (GOBY_S3_ENDPOINT + GOBY_S3_BUCKET) or explicit GOBY_ALLOW_SHARED_FS_BLOBS=true")
 	}
 	return nil
 }

@@ -191,18 +191,6 @@ type IndexBlobStatsProvider interface {
 	IndexBlobStats() IndexBlobStatsSnapshot
 }
 
-// ComputeRouterStatsSnapshot captures consistent-hash compute owner routing counters.
-type ComputeRouterStatsSnapshot struct {
-	Forwarded uint64
-	Failovers uint64
-	Local     uint64
-}
-
-// ComputeRouterStatsProvider exposes compute owner routing telemetry for OpenMetrics rendering.
-type ComputeRouterStatsProvider interface {
-	ComputeRouterStats() ComputeRouterStatsSnapshot
-}
-
 // Config wires core services and clean interfaces into the /admin/v1 HTTP edge.
 type Config struct {
 	NodeID              string
@@ -229,7 +217,6 @@ type Config struct {
 	HTTPMetrics         HTTPMetricsProvider
 	PGPoolStats         PGPoolStatsProvider
 	IndexBlobStats      IndexBlobStatsProvider
-	ComputeRouterStats  ComputeRouterStatsProvider
 	KeyRotator          KeyRotator
 	HealthChecker       func(ctx context.Context) error
 	Now                 func() time.Time
@@ -262,7 +249,6 @@ type Handler struct {
 	httpMetrics         HTTPMetricsProvider
 	pgPoolStats         PGPoolStatsProvider
 	indexBlobStats      IndexBlobStatsProvider
-	computeRouterStats  ComputeRouterStatsProvider
 	keyRotator          KeyRotator
 	healthChecker       func(ctx context.Context) error
 	now                 func() time.Time
@@ -309,7 +295,6 @@ func NewHandler(cfg Config) *Handler {
 		httpMetrics:         cfg.HTTPMetrics,
 		pgPoolStats:         cfg.PGPoolStats,
 		indexBlobStats:      cfg.IndexBlobStats,
-		computeRouterStats:  cfg.ComputeRouterStats,
 		keyRotator:          cfg.KeyRotator,
 		healthChecker:       cfg.HealthChecker,
 		now:                 nowFn,

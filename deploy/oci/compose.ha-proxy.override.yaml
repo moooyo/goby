@@ -6,11 +6,12 @@
 #     -f deploy/oci/compose.ha-proxy.override.yaml up -d --build
 #
 # HA Addressing & Proxy Notes:
-#   - Each homogeneous Goby replica MUST advertise a distinct, peer-reachable
-#     GOBY_INTERNAL_URL (here http://goby-1:8096 and http://goby-2:8096 on
-#     goby-internal). Duplicate GOBY_INTERNAL_URL values across active nodes fail
-#     fast at startup so PeerStore and Compute Owner routing are never silently
-#     disabled.
+#   - Caddyfile.example hashes /media/v1/assets/{assetId}/* onto a consistent Goby
+#     replica so local L1 SegCache, BlockReadAheadCache, IndexCache, and GPU
+#     CachedStreamSession stay warm with zero inter-node P2P forwarding; shared S3
+#     L2 provides cross-replica cache reuse during rolling deploys and failover.
+#   - Each replica advertises its internal address via GOBY_INTERNAL_URL for
+#     optional remote goby-worker signed Range callbacks.
 #   - Both replicas attach the "goby" DNS alias on goby-edge so Caddy's default
 #     `dynamic a goby 8096` upstream balances across both replicas automatically,
 #     and GOBY_UPSTREAMS is also populated for static upstream configurations.
@@ -90,7 +91,6 @@ services:
       GOBY_QUEUE_TIMEOUT: ${GOBY_QUEUE_TIMEOUT:-}
       GOBY_TRANSCODE_GRID_MS: ${GOBY_TRANSCODE_GRID_MS:-4000}
       GOBY_INTERNAL_URL: ${GOBY_NODE_2_INTERNAL_URL:-http://goby-2:8096}
-      GOBY_PEER_URLS: ${GOBY_PEER_URLS:-}
       GOBY_TRUSTED_PROXIES: ${GOBY_TRUSTED_PROXIES:-127.0.0.1/32,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
       GOBY_S3_ENDPOINT: ${GOBY_S3_ENDPOINT:-}
       GOBY_S3_REGION: ${GOBY_S3_REGION:-us-east-1}

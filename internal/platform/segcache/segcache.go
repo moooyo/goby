@@ -47,27 +47,8 @@ func (k SegmentKey) String() string {
 	return fmt.Sprintf("a%d_r%d_%s_%s_%d", k.AssetID, k.MediaRevision, k.ProfileHash, k.Track, k.Index)
 }
 
-// StreamOwnerKey returns the canonical consistent-hash ownership key shared
-// between PeerStore and computeRouter so Compute Owner == Segment Owner.
-func StreamOwnerKey(key SegmentKey) string {
-	if key.AssetID > 0 {
-		return fmt.Sprintf("stream:%d:%d:%s:%s", key.AssetID, key.MediaRevision, key.ProfileHash, key.Track)
-	}
-	raw := key.String()
-	if idx := strings.Index(raw, "/seg/"); idx > 0 {
-		return raw[:idx]
-	}
-	if idx := strings.Index(raw, "/init"); idx > 0 {
-		return raw[:idx]
-	}
-	if idx := strings.LastIndexByte(raw, '_'); idx > 0 {
-		return raw[:idx]
-	}
-	return raw
-}
-
-// Store is the shared segment cache substrate (RAM ring + optional NVMe spill on
-// single-node; S3/MinIO or consistent-hashed memory ring on HA clusters).
+// Store is the shared segment cache substrate (local L1 RAM ring + optional
+// NVMe spill, optionally wrapped with a shared S3/MinIO L2 TieredStore in HA).
 // Slices returned by Get and GetOrCompute are immutable and read-only; callers
 // must not mutate their contents.
 type Store interface {
@@ -90,7 +71,6 @@ type Stats struct {
 	SpillBytes int64
 	L2Hits     int64
 	L2Writes   int64
-	PeerHits   int64
 }
 
 // Config configures a RingStore's in-memory ring and optional NVMe spillover budget.

@@ -554,7 +554,7 @@ export function OverviewPage({
               disabled={rotatingKeys}
             />
             <span className="muted-mono">
-              Include the previous epoch during rollout so in-flight workers and peers keep verifying.
+              Include the previous epoch during rollout so in-flight workers keep verifying.
             </span>
           </div>
 
