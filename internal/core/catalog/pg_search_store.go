@@ -19,12 +19,13 @@ var (
 
 const searchOutboxPruneBatchLimit = 5000
 
+// Keep the asset lookups parameterized by version even before autoanalyze.
+// OFFSET 0 prevents PostgreSQL from flattening each correlated lookup into a
+// full hash join per item. Duplicate asset links cannot affect DISTINCT/MAX.
 const searchDocFromJoinsSQL = `
-FROM catalog_items ci
-JOIN libraries l ON l.id = ci.library_id
 LEFT JOIN catalog_orderings co
 	ON co.item_id = ci.id
-   AND co.scheme = COALESCE(NULLIF(l.default_ordering_scheme, ''), 'aired')
+   AND co.scheme = ci.ordering_scheme
 LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id
 LEFT JOIN LATERAL (
 	SELECT vps.duration_ms
@@ -45,19 +46,19 @@ LEFT JOIN LATERAL (
 	SELECT
 		ARRAY_AGG(DISTINCT lower(ms.codec)) FILTER (WHERE ms.codec IS NOT NULL AND ms.codec <> '') AS codecs,
 		COALESCE(MAX(ms.height), 0)::integer AS max_height
-	FROM (
-		SELECT ps.asset_id
-		FROM media_versions mv
-		JOIN playable_segments ps ON ps.version_id = mv.id
-		WHERE mv.item_id = ci.id
-		UNION
-		SELECT ma.id AS asset_id
-		FROM media_versions mv
-		JOIN media_assets ma ON ma.version_id = mv.id
-		WHERE mv.item_id = ci.id
+	FROM media_versions mv
+	CROSS JOIN LATERAL (
+		SELECT ps.asset_id FROM playable_segments ps WHERE ps.version_id = mv.id
+		UNION ALL
+		SELECT a.id FROM media_assets a WHERE a.version_id = mv.id AND a.status = 'active'
 	) va
-	JOIN media_assets ma ON ma.id = va.asset_id AND ma.status = 'active'
-	JOIN media_streams ms ON ms.asset_id = ma.id AND ms.kind = 'video'
+	CROSS JOIN LATERAL (
+		SELECT ma.id FROM media_assets ma WHERE ma.id = va.asset_id AND ma.status = 'active' LIMIT 1
+	) ma
+	CROSS JOIN LATERAL (
+		SELECT codec, height FROM media_streams WHERE asset_id = ma.id AND kind = 'video' OFFSET 0
+	) ms
+	WHERE mv.item_id = ci.id
 ) vid ON TRUE
 `
 
@@ -88,29 +89,24 @@ const searchDocSelectColsSQL = `
 	COALESCE(vid.max_height, 0)
 `
 
-const searchDocsByIDsSQL = `SELECT ` + searchDocSelectColsSQL + searchDocFromJoinsSQL + `
-WHERE ci.id = ANY($1::bigint[])
-  AND ci.deleted_at IS NULL
-  AND l.deleted_at IS NULL
-ORDER BY ci.id ASC
-`
+// Page live items before evaluating duration, entity and video projections.
+// The library check must precede LIMIT: otherwise a page of deleted libraries
+// could look like the end of the catalog and truncate the cold rebuild.
+const searchDocPageSQL = `WITH page AS MATERIALIZED (
+	SELECT c.id, c.library_id, c.kind, c.title, c.sort_title, c.original_title,
+	       c.release_year, c.premiere_date, c.added_at, c.community_rating, c.parental_rating,
+	       COALESCE(NULLIF(l.default_ordering_scheme, ''), 'aired') AS ordering_scheme
+	FROM catalog_items c
+	JOIN libraries l ON l.id = c.library_id AND l.deleted_at IS NULL
+	WHERE c.deleted_at IS NULL AND `
 
-const searchDocsPageAllSQL = `SELECT ` + searchDocSelectColsSQL + searchDocFromJoinsSQL + `
-WHERE ci.id > $1
-  AND ci.deleted_at IS NULL
-  AND l.deleted_at IS NULL
-ORDER BY ci.id ASC
-LIMIT $2
-`
+const searchDocProjectionSQL = `
+)
+SELECT ` + searchDocSelectColsSQL + ` FROM page ci ` + searchDocFromJoinsSQL + ` ORDER BY ci.id ASC`
 
-const searchDocsPageByLibrarySQL = `SELECT ` + searchDocSelectColsSQL + searchDocFromJoinsSQL + `
-WHERE ci.library_id = $1
-  AND ci.id > $2
-  AND ci.deleted_at IS NULL
-  AND l.deleted_at IS NULL
-ORDER BY ci.id ASC
-LIMIT $3
-`
+const searchDocsByIDsSQL = searchDocPageSQL + `c.id = ANY($1::bigint[])` + searchDocProjectionSQL
+const searchDocsPageAllSQL = searchDocPageSQL + `c.id > $1 ORDER BY c.id LIMIT $2` + searchDocProjectionSQL
+const searchDocsPageByLibrarySQL = searchDocPageSQL + `c.library_id = $1 AND c.id > $2 ORDER BY c.id LIMIT $3` + searchDocProjectionSQL
 
 func floorDivInt64(a, b int64) int64 {
 	q := a / b

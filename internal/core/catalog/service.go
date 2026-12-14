@@ -81,9 +81,8 @@ type Service struct {
 	userPlaystateGen  [playstateGenBuckets]atomic.Uint64
 	playstateAllGen   atomic.Uint64
 
-	homeFlight   *singleflight.Group[homeFlightKey, HomeResult]
-	resumeFlight *singleflight.Group[homeFlightKey, []ItemSummary]
-	nextUpFlight *singleflight.Group[homeFlightKey, []ItemSummary]
+	homeFlight    *singleflight.Group[homeFlightKey, HomeResult]
+	sectionFlight *singleflight.Group[homeFlightKey, []ItemSummary]
 
 	libsMu           sync.RWMutex
 	cachedLibs       []LibraryView
@@ -113,8 +112,7 @@ func NewService(idx *Index, repo Repository) *Service {
 		detailCache:    idx.detailCache,
 		homeCache:      newUserHomeCache(defaultHomeCacheCap),
 		homeFlight:     singleflight.New[homeFlightKey, HomeResult](singleflightLoadTimeout),
-		resumeFlight:   singleflight.New[homeFlightKey, []ItemSummary](singleflightLoadTimeout),
-		nextUpFlight:   singleflight.New[homeFlightKey, []ItemSummary](singleflightLoadTimeout),
+		sectionFlight:  singleflight.New[homeFlightKey, []ItemSummary](singleflightLoadTimeout),
 		detailInflight: make(map[int64]*detailLoadCall),
 	}
 }
@@ -387,12 +385,21 @@ func (s *Service) overlayWriteThroughList(userID int64, items []ItemSummary) {
 }
 
 func (s *Service) overlayWriteThroughItem(userID int64, it *ItemSummary) {
-	deltas := s.index.getWriteThroughDeltas(userID)
-	if len(deltas) == 0 || it == nil {
+	if it == nil || userID == 0 {
 		return
 	}
-	if d, ok := deltas[it.ID]; ok {
-		applyWriteThroughDelta(it, d)
+	// Point reads must not clone or scan the user's entire recent history.
+	sh := s.index.userShard(userID)
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	if u := sh.users[userID]; u != nil {
+		if d, ok := u.deltas[it.ID]; ok {
+			if !d.expiresAt.IsZero() && !s.index.now().Before(d.expiresAt) {
+				delete(u.deltas, it.ID)
+				return
+			}
+			applyWriteThroughDelta(it, d)
+		}
 	}
 }
 

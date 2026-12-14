@@ -719,3 +719,35 @@ func TestParallelBufferingPrefersRemuxWithoutForcingConversion(t *testing.T) {
 		}
 	}
 }
+
+type countedResumeRepo struct {
+	stubCatalogRepo
+	reads int
+}
+
+func (r *countedResumeRepo) LoadUserItemStates(context.Context, int64, []int64) (map[int64]catalog.UserItemSummary, error) {
+	r.reads++
+	return map[int64]catalog.UserItemSummary{5: {PositionMS: 9100}}, nil
+}
+
+func TestExplicitPlaybackPositionSkipsOnlyResumeLookup(t *testing.T) {
+	asset := mkTestAsset(11, 1, "mp4", "h264", 1280, 720, 8, 300000, nil, nil)
+	repo := &countedResumeRepo{stubCatalogRepo: stubCatalogRepo{details: map[int64]*catalog.ItemDetail{5: {ItemSummary: catalog.ItemSummary{ID: 5, LibraryID: 1, Kind: catalog.KindMovie}, Versions: []catalog.MediaVersion{{ID: 1, ItemID: 5, Assets: []catalog.MediaAsset{asset}}}}}}}
+	f := NewSessionFacade(FacadeConfig{Catalog: catalog.NewService(nil, repo), Tickets: &stubTicketMinter{}})
+	req := SingleSessionRequest{Protocol: "native", Principal: identity.Principal{SessionID: 1, User: identity.User{ID: 1}}, Access: catalog.UserAccess{UserID: 1, AllLibraries: true}, ItemID: 5, Client: ClientCapability{Containers: []string{"mp4"}, VideoCodecs: []string{"h264"}}}
+	for _, pos := range []int64{0, 1234} {
+		req.StartPositionMS = &pos
+		if _, err := f.PlanSingle(t.Context(), req); err != nil || repo.reads != 0 {
+			t.Fatalf("explicit %d: reads=%d err=%v", pos, repo.reads, err)
+		}
+	}
+	req.Access.AllLibraries = false
+	if _, err := f.PlanSingle(t.Context(), req); !errors.Is(err, catalog.ErrForbidden) {
+		t.Fatalf("grant check: %v", err)
+	}
+	req.Access.AllLibraries = true
+	req.StartPositionMS = nil
+	if src, err := f.PlanSingle(t.Context(), req); err != nil || repo.reads != 1 || src.Detail.UserState.PositionMS != 9100 {
+		t.Fatalf("resume reads=%d err=%v", repo.reads, err)
+	}
+}

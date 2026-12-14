@@ -874,7 +874,7 @@ func TestHomePGCacheSingleflightCoalescing(t *testing.T) {
 		repo := newHomeCacheTestRepo()
 		svc := NewService(NewIndex(DefaultIndexConfig()), repo)
 		repo.onQueryHomeResume = func() {
-			waitCoalesced(svc.resumeFlight.Coalesced, workers-1)
+			waitCoalesced(svc.sectionFlight.Coalesced, workers-1)
 		}
 
 		acc := UserAccess{UserID: 1, AllLibraries: true}
@@ -911,7 +911,7 @@ func TestHomePGCacheSingleflightCoalescing(t *testing.T) {
 		repo := newHomeCacheTestRepo()
 		svc := NewService(NewIndex(DefaultIndexConfig()), repo)
 		repo.onQueryHomeNextUp = func() {
-			waitCoalesced(svc.nextUpFlight.Coalesced, workers-1)
+			waitCoalesced(svc.sectionFlight.Coalesced, workers-1)
 		}
 
 		acc := UserAccess{UserID: 1, AllLibraries: true}
@@ -1085,4 +1085,44 @@ func TestGetDetailsSingleflightCoalescing(t *testing.T) {
 			t.Fatalf("expected 1 coalesced batch GetItemDetails call, got %d", got)
 		}
 	})
+}
+
+func TestLatestShelfFencesAndIsolation(t *testing.T) {
+	repo := newHomeCacheTestRepo()
+	svc := NewService(nil, repo)
+	access := UserAccess{UserID: 1, AllLibraries: true}
+	load := func(a UserAccess, limit int, calls int64) []ItemSummary {
+		t.Helper()
+		got, err := svc.HomeLatest(t.Context(), a, limit)
+		if err != nil || len(got) == 0 || repo.homeLatestCalls.Load() != calls {
+			t.Fatalf("Latest returned %d items, calls=%d want=%d err=%v", len(got), repo.homeLatestCalls.Load(), calls, err)
+		}
+		return got
+	}
+	items := load(access, 10, 1)
+	items[0].Tags[0] = "changed"
+	items[0].UserState.Watched = true
+	if got := load(access, 10, 1); got[0].Tags[0] != "sci-fi" || got[0].UserState.Watched {
+		t.Fatal("cached data mutated")
+	}
+	other := UserAccess{UserID: 2, AllLibraries: true}
+	load(other, 10, 2)
+	svc.ApplyPlaystate(1, 101, UserItemSummary{Watched: true, PlayCount: 1, LastPlayedUnix: 10000})
+	if !load(access, 10, 3)[0].UserState.Watched || load(other, 10, 3)[0].UserState.Watched {
+		t.Fatal("playstate leaked between users")
+	}
+	svc.InvalidateLibraryDetails(1)
+	load(access, 10, 4)
+	limited := UserAccess{UserID: 1, AllowedLibraries: map[int64]struct{}{2: {}}}
+	if got := load(limited, 10, 5); len(got) != 1 || got[0].LibraryID != 2 {
+		t.Fatal("library grant changed without filtering")
+	}
+	access.BlockedTags = []string{"mature"}
+	for _, n := range []int64{6, 7} {
+		if len(load(access, 10, n)) != 2 {
+			t.Fatal("blocked tag bypassed")
+		}
+	}
+	load(other, 101, 8)
+	load(other, 101, 9)
 }

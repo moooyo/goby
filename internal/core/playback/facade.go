@@ -345,14 +345,21 @@ func (f *SessionFacade) PlanSingle(ctx context.Context, req SingleSessionRequest
 		}
 	}
 
-	detail, err := f.catalog.GetDetail(ctx, req.Access, req.ItemID)
+	// An explicit logical position supersedes resume state, including zero.
+	// Static hydration still checks library, rating and tag restrictions.
+	withPlaystate := req.StartPositionMS == nil || *req.StartPositionMS < 0
+	load := f.catalog.GetDetailStatic
+	if withPlaystate {
+		load = f.catalog.GetDetail
+	}
+	detail, err := load(ctx, req.Access, req.ItemID)
 	if err != nil {
 		return nil, err
 	}
 	if !detail.Kind.IsPlayable() {
 		return nil, ErrNotPlayable
 	}
-	detail = f.probePendingForPlayback(ctx, req.Access, req.ItemID, detail, true, req.VersionID, req.AssetID)
+	detail = f.probePendingForPlayback(ctx, req.Access, req.ItemID, detail, withPlaystate, req.VersionID, req.AssetID)
 
 	allowTranscode := clampAllowTranscode(req.Principal.User.AllowTranscode, req.AllowTranscode)
 	if src, err := f.planOrderedVersion(req, detail, allowTranscode); src != nil || err != nil {

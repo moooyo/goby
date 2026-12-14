@@ -21,6 +21,7 @@ const (
 	homeKindFull   homeCacheKind = 1
 	homeKindResume homeCacheKind = 2
 	homeKindNextUp homeCacheKind = 3
+	homeKindLatest homeCacheKind = 4
 )
 
 type homeCacheKey struct {
@@ -125,7 +126,11 @@ func cloneItemSummaries(src []ItemSummary) []ItemSummary {
 	if len(src) == 0 {
 		return nil
 	}
-	return append([]ItemSummary(nil), src...)
+	out := slices.Clone(src)
+	for i := range out {
+		out[i].Tags = slices.Clone(out[i].Tags)
+	}
+	return out
 }
 
 func cloneLibraryViews(src []LibraryView) []LibraryView {

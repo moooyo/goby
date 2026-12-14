@@ -2161,7 +2161,7 @@ func TestSearchSyncerOutboxFloorTriggersRebuildOnlyWhenBehind(t *testing.T) {
 
 	// Verify searchDocFromJoinsSQL traverses playable_segments for video codecs/height,
 	// and baseline SQL defines search_outbox_state + array-coalesced item_ids with zero triggers.
-	if !strings.Contains(searchDocFromJoinsSQL, "JOIN playable_segments ps ON ps.version_id = mv.id") {
+	if !strings.Contains(searchDocFromJoinsSQL, "FROM playable_segments ps WHERE ps.version_id = mv.id") || !strings.Contains(searchDocFromJoinsSQL, "ma.id = va.asset_id") {
 		t.Fatalf("searchDocFromJoinsSQL missing playable_segments video join:\n%s", searchDocFromJoinsSQL)
 	}
 	migBytes, err := os.ReadFile(filepath.Join("..", "..", "platform", "pg", "migrations", "0001_baseline.sql"))

@@ -911,10 +911,17 @@ func TestPG17ScaleBenchmarks(t *testing.T) {
 		warmWall.Seconds(), float64(warmSkipped)/warmWall.Seconds(), warmSkipped, warmProbed)
 
 	// -------------------------------------------------------------------------
-	// Benchmark 2: ~50,000 items and 5,000 registered users: CQRS Home,
+	// Benchmark 2: ~50,000 items and configurable registered users: CQRS Home,
 	// Grid Browse, Drill-Down, and Search Concurrency against real PG17!
 	// -------------------------------------------------------------------------
-	// Expand catalog in PG17 to 50,000 items + 5,000 users + 200,000 user_item_state rows.
+	// Hold the active cohort and 200,000 history rows fixed while scaling users.
+	registered := 5000
+	if value := os.Getenv("GOBY_BENCH_USERS"); value != "" {
+		registered, err = strconv.Atoi(value)
+		if err != nil || registered < 200 || registered > 500000 {
+			t.Fatal("invalid registered user count (200-500000)")
+		}
+	}
 	if _, err := adminPool.Exec(ctx, `
 		INSERT INTO catalog_items (library_id, kind, title, sort_title, release_year, community_rating)
 		SELECT $1, 'movie',
@@ -934,8 +941,8 @@ func TestPG17ScaleBenchmarks(t *testing.T) {
 	if _, err := adminPool.Exec(ctx, `
 		INSERT INTO users (username, password_hash, role, allow_transcode)
 		SELECT 'user_' || g, '$2a$10$aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'user', true
-		FROM generate_series(1, 5000) g`); err != nil {
-		t.Fatalf("seed 5000 users: %v", err)
+		FROM generate_series(1, $1::integer) g`, registered); err != nil {
+		t.Fatalf("seed registered users: %v", err)
 	}
 	if _, err := adminPool.Exec(ctx, `
 		INSERT INTO user_library_grants (user_id, library_id)
@@ -943,19 +950,7 @@ func TestPG17ScaleBenchmarks(t *testing.T) {
 		t.Fatalf("seed grants: %v", err)
 	}
 
-	// Pick 200 active users and seed 200,000 user_item_state rows (50 in-progress + 950 watched each).
-	var itemIDs []int64
-	rows, err := adminPool.Query(ctx, "SELECT id FROM catalog_items WHERE kind IN ('movie','episode') ORDER BY id LIMIT 1000")
-	if err != nil {
-		t.Fatalf("select item ids: %v", err)
-	}
-	for rows.Next() {
-		var id int64
-		_ = rows.Scan(&id)
-		itemIDs = append(itemIDs, id)
-	}
-	rows.Close()
-
+	// Ten in progress and 990 watched per active account.
 	var userIDs []int64
 	urows, err := adminPool.Query(ctx, "SELECT id FROM users ORDER BY id LIMIT 200")
 	if err != nil {
@@ -983,6 +978,7 @@ func TestPG17ScaleBenchmarks(t *testing.T) {
 	}
 
 	// Warm sharded CQRS index from real PG17.
+	endPhase = benchCPUPhase(t, "project")
 	tWarm := time.Now()
 	if err := node.catalog.RefreshAll(ctx); err != nil {
 		t.Fatalf("RefreshAll 50k: %v", err)
@@ -993,6 +989,19 @@ func TestPG17ScaleBenchmarks(t *testing.T) {
 		t.Fatal(err)
 	}
 	cqrsWarmWall := time.Since(tWarm)
+	endPhase()
+
+	// Optional steady-state control: the faster the cold build, the less time
+	// autovacuum has to discover freshly seeded distributions before browsing.
+	if os.Getenv("GOBY_BENCH_ANALYZE") == "1" {
+		endPhase = benchCPUPhase(t, "analyze")
+		if _, err := adminPool.Exec(ctx, `ANALYZE catalog_items, libraries, media_versions, media_assets,
+			playable_segments, media_streams, catalog_metadata, catalog_orderings, users,
+			user_library_grants, user_item_state, user_container_state, container_item_counts`); err != nil {
+			t.Fatal(err)
+		}
+		endPhase()
+	}
 
 	// Mint 200 real Emby/Native sessions for concurrent benchmarking.
 	tokens := make([]string, len(userIDs))
@@ -1017,6 +1026,7 @@ func TestPG17ScaleBenchmarks(t *testing.T) {
 	_ = adminPool.QueryRow(ctx, "SELECT count(*) FROM catalog_items").Scan(&totalItems)
 
 	// Run 100-worker x 5s Emby Home/Grid/Search concurrency benchmark.
+	endPhase = benchCPUPhase(t, "emby_shelves")
 	embyHomeRPS, embyHomeP50, embyHomeP99 := runHTTPBench(t, 100, 5*time.Second, func(workerID int, seq int) *http.Request {
 		uIdx := (workerID + seq) % len(tokens)
 		var path string
@@ -1037,6 +1047,8 @@ func TestPG17ScaleBenchmarks(t *testing.T) {
 		return req
 	})
 
+	endPhase()
+	endPhase = benchCPUPhase(t, "home_search")
 	nativeHomeRPS, nativeHomeP50, nativeHomeP99 := runHTTPBench(t, 100, 5*time.Second, func(workerID int, seq int) *http.Request {
 		uIdx := (workerID + seq) % len(tokens)
 		var path string
@@ -1050,8 +1062,9 @@ func TestPG17ScaleBenchmarks(t *testing.T) {
 		return req
 	})
 
-	fmt.Printf("BENCH2_CATALOG items=%d users=5000 cqrs_warm=%.3fs emby_home_grid_rps=%.1f p50=%.2fms p99=%.2fms native_home_search_rps=%.1f p50=%.2fms p99=%.2fms\n",
-		totalItems, cqrsWarmWall.Seconds(), embyHomeRPS, embyHomeP50, embyHomeP99, nativeHomeRPS, nativeHomeP50, nativeHomeP99)
+	endPhase()
+	fmt.Printf("BENCH2_CATALOG items=%d users=%d cqrs_warm=%.3fs emby_home_grid_rps=%.1f p50=%.2fms p99=%.2fms native_home_search_rps=%.1f p50=%.2fms p99=%.2fms\n",
+		totalItems, registered, cqrsWarmWall.Seconds(), embyHomeRPS, embyHomeP50, embyHomeP99, nativeHomeRPS, nativeHomeP50, nativeHomeP99)
 
 	// -------------------------------------------------------------------------
 	// Benchmark 3: 100-Concurrency Pure-Go CMAF Remux Hot Segment Delivery
@@ -1066,6 +1079,7 @@ func TestPG17ScaleBenchmarks(t *testing.T) {
 	// Independent viewers must not share the same playback ticket: otherwise
 	// this measures the per-instance limiter, not multi-user capacity.
 	const viewers = 100
+	playbackIDs := make([]string, viewers)
 	segmentURLs := make([]string, viewers)
 	seekURLs := make([]string, viewers)
 	endPhase = benchCPUPhase(t, "negotiate")
@@ -1078,6 +1092,7 @@ func TestPG17ScaleBenchmarks(t *testing.T) {
 			},
 		})
 		prefix := fmt.Sprintf("%s/media/v1/assets/%d/remux/video/seg/", srv.URL, int64(pb["asset_id"].(float64)))
+		playbackIDs[i] = pb["playback_id"].(string)
 		segmentURLs[i] = prefix + "0.m4s?ticket=" + pb["ticket"].(string)
 		seekURLs[i] = prefix + "at.m4s?ticket=" + pb["ticket"].(string) + "&from_ms="
 		if i == 0 {
@@ -1085,7 +1100,7 @@ func TestPG17ScaleBenchmarks(t *testing.T) {
 			mustGetOK(t, segmentURLs[i])
 		}
 	}
-	fmt.Printf("BENCH2_START registered=5000 independent_viewers=%d negotiation_wall_ms=%d\n", viewers, time.Since(startViews).Milliseconds())
+	fmt.Printf("BENCH2_START registered=%d independent_viewers=%d negotiation_wall_ms=%d\n", registered, viewers, time.Since(startViews).Milliseconds())
 	endPhase()
 
 	// Keep catalog work fixed while allowing a longer media sampling window.
@@ -1151,6 +1166,68 @@ func TestPG17ScaleBenchmarks(t *testing.T) {
 		runtime.ReadMemStats(&ms)
 		fmt.Printf("BENCH4_CONT_SEEK concurrency=100 rps=%.1f p50=%.2fms p99=%.2fms errors=%d heap_alloc_mib=%.1f\n",
 			seekRPS, seekP50, seekP99, seekErrors.Load(), float64(ms.HeapAlloc)/(1024*1024))
+	}
+	if os.Getenv("GOBY_BENCH_CONTROL") == "1" {
+		benchControlPlane(t, srv.URL, tokens[:viewers], playbackIDs, playableItemID)
+	}
+}
+
+// Separate repeated queries from a high-cardinality control. Keep the workload
+// after the media phases so extra planned leases cannot distort the original test.
+func benchControlPlane(t *testing.T, origin string, tokens, playbackIDs []string, itemID int64) {
+	t.Helper()
+	const rounds = 3
+	for _, phase := range []string{"home", "search_hot", "search_varied", "start", "replan"} {
+		attempts := 50
+		if phase == "start" || phase == "replan" {
+			attempts = 5
+		}
+		for round := range rounds {
+			// Report the first post-seek refill separately from longer warm rounds.
+			label := phase
+			if phase == "home" {
+				if round == 0 {
+					label = "home_refill"
+				} else {
+					attempts = 500
+				}
+			}
+			t.Setenv("GOBY_BENCH_REQUESTS_PER_VIEWER", strconv.Itoa(attempts))
+			end := benchCPUPhase(t, label)
+			rps, p50, p99 := runHTTPBench(t, len(tokens), 0, func(worker, seq int) *http.Request {
+				var req *http.Request
+				switch phase {
+				case "start", "replan":
+					payload := map[string]any{"item_id": itemID, "client": map[string]any{
+						"containers": []string{"mp4", "cmaf"}, "video_codecs": []string{"h264", "hevc", "av1"},
+						"audio_codecs": []string{"aac", "opus"}, "prefer_cmaf_hls": true,
+					}}
+					if phase == "replan" {
+						payload["playback_id"] = playbackIDs[worker]
+						payload["start_position_ms"] = (seq + 1) * 1000
+						payload["intent_revision"] = 2 + round*attempts + seq
+					} else {
+						payload["create_op_id"] = fmt.Sprintf("bench-%d-%d-%d", round, worker, seq)
+					}
+					body, _ := json.Marshal(payload)
+					req, _ = http.NewRequest(http.MethodPost, origin+"/api/v1/playback/sessions", bytes.NewReader(body))
+					req.Header.Set("Content-Type", "application/json")
+				default:
+					path := "/api/v1/home?limit=16"
+					if phase == "search_hot" {
+						path = "/api/v1/search?q=星际&limit=24"
+					}
+					if phase == "search_varied" {
+						path = "/api/v1/search?limit=24&q=" + strconv.Itoa(10000+seq*len(tokens)+worker)
+					}
+					req, _ = http.NewRequest(http.MethodGet, origin+path, nil)
+				}
+				req.Header.Set("Authorization", "Bearer "+tokens[worker])
+				return req
+			})
+			end()
+			fmt.Printf("BENCH_CONTROL phase=%s round=%d requests=%d rps=%.1f p50=%.2fms p99=%.2fms\n", label, round+1, len(tokens)*attempts, rps, p50, p99)
+		}
 	}
 }
 

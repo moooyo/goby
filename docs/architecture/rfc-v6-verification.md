@@ -43,7 +43,7 @@ The [pre-GA baseline](../../internal/platform/pg/migrations/0001_baseline.sql) d
 
 ## Remaining work before full release
 
-- Repeat matched-load tests with independent variation of registered users, long media and history. Investigate the single-run negotiation and native browse regressions; compare with a contemporary independent Emby server. Include stalled and failed views, remote worker CPU, presented-frame tails, bystander stalls and wasted bytes.
+- The [control-plane follow-up](../benchmarks/rfc-v6-control-plane.md) isolates negotiation, home, search and catalog projection at 5,000 and 50,000 registered users. Repeat with independently varied history and long media, and compare with a contemporary independent Emby server. Include stalled and failed views, remote worker CPU, presented-frame tails, bystander stalls and wasted bytes.
 - Qualify real Safari/iOS MMS, multichannel audio beyond the stereo controls, GPU subtitle timing, representative third-party Emby clients, and local/remote hardware parity with the vendor and authentic Dolby Vision matrix. Playwright WebKit is not a device. The current WASM conversion is not 24-bit passthrough.
 - Rehearse an actual populated schema transition before any non-disposable cutover. The two-node retained-volume and rollback drills were same-schema tests. Edition review and one-step undo are not a general split/merge conflict queue.
 - Validate plan-to-hardware traces and per-route costs before widening rollout. An intent revision orders negotiations, not every buffered seek under one ticket. Equal-revision cross-node hints with ambiguous order preserve the current viewer until idle expiry.

@@ -669,7 +669,8 @@ const (
 			intent_revision, plan_revision, last_event_seq,
 			state, node_id, expires_at, created_at, updated_at
 		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 0, $11, $12, $13, now(), now())`
+		VALUES ($3, $1, $4, $2, $5, $6, $7, (` + pgNextOwnerVersionSQL + `), $8, $9, 0, $10, $11, $12, now(), now())
+		RETURNING owner_version`
 
 	pgUpdateActiveLeaseSQL = `
 		UPDATE playback_active_leases
@@ -687,9 +688,10 @@ const (
 	pgConfirmLeasePresentedSQL = `
 		UPDATE playback_active_leases
 		SET state = 'presenting',
-			owner_version = $2,
+			owner_version = (` + pgNextOwnerVersionSQL + `),
 			updated_at = now()
-		WHERE playback_id = $1`
+		WHERE user_id = $1 AND item_id = $2 AND playback_id = $3
+		RETURNING owner_version`
 
 	pgRenewActiveLeasesSQL = `
 		UPDATE playback_active_leases pal
@@ -1557,6 +1559,18 @@ func (p *PGStore) Get(ctx context.Context, userID, itemID int64) (ItemState, boo
 	return st, true, nil
 }
 
+func checkAdmissionReceipt(row pgx.Row) error {
+	var marker int
+	err := row.Scan(&marker)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return ErrPlaybackTerminal
+}
+
 // AdmitPlaybackLease atomically reserves or renegotiates a per-user active
 // playback lease in PostgreSQL, enforcing MaxActiveSessions across all cluster
 // nodes, deduplicating CreateOpID/pre-minted ID retries, persisting
@@ -1583,25 +1597,6 @@ func (p *PGStore) AdmitPlaybackLease(ctx context.Context, req AdmitPlaybackReque
 		return AdmitPlaybackResult{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-
-	if _, err := tx.Exec(ctx, pgLockUserAdmissionSQL, req.UserID); err != nil {
-		return AdmitPlaybackResult{}, err
-	}
-	if _, err := tx.Exec(ctx, pgPruneExpiredUserLeasesSQL, req.UserID, nowUTC); err != nil {
-		return AdmitPlaybackResult{}, err
-	}
-
-	checkTerminal := func(pid int64) (bool, error) {
-		var marker int
-		err := tx.QueryRow(ctx, pgCheckTerminalReceiptExistsSQL, pid).Scan(&marker)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return false, nil
-		}
-		if err != nil {
-			return false, err
-		}
-		return true, nil
-	}
 
 	type pgLeaseRow struct {
 		playbackID        int64
@@ -1677,66 +1672,52 @@ func (p *PGStore) AdmitPlaybackLease(ctx context.Context, req AdmitPlaybackReque
 		}, nil
 	}
 
-	// 1. Explicit renegotiation/renewal of an existing active PlaybackID.
-	if req.Renegotiate {
-		if req.PlaybackID <= 0 {
-			return AdmitPlaybackResult{}, ErrInvalidPlaybackID
-		}
-		terminal, err := checkTerminal(req.PlaybackID)
-		if err != nil {
-			return AdmitPlaybackResult{}, err
-		}
-		if terminal {
-			return AdmitPlaybackResult{}, ErrPlaybackTerminal
-		}
-		existing, found, err := scanLease(tx.QueryRow(ctx, pgGetLeaseByPlaybackIDSQL, req.PlaybackID))
-		if err != nil {
-			return AdmitPlaybackResult{}, err
-		}
-		if !found {
-			return AdmitPlaybackResult{}, ErrPlaybackNotFound
-		}
-		return updateExistingLease(existing, true, false)
+	if req.Renegotiate && req.PlaybackID <= 0 {
+		return AdmitPlaybackResult{}, ErrInvalidPlaybackID
 	}
 
-	// 2. Fresh admission with pre-minted PlaybackID.
+	// Pipeline independent statements, not the transaction boundary. Under
+	// READ COMMITTED each statement after the advisory lock gets a fresh
+	// snapshot, including a competing admission that committed while waiting.
+	var batch pgx.Batch
+	batch.Queue(pgLockUserAdmissionSQL, req.UserID)
+	batch.Queue(pgPruneExpiredUserLeasesSQL, req.UserID, nowUTC)
+	var byID, byOp pgLeaseRow
+	var activeCount int
 	if req.PlaybackID > 0 {
-		terminal, err := checkTerminal(req.PlaybackID)
-		if err != nil {
-			return AdmitPlaybackResult{}, err
-		}
-		if terminal {
-			return AdmitPlaybackResult{}, ErrPlaybackTerminal
-		}
-		existing, found, err := scanLease(tx.QueryRow(ctx, pgGetLeaseByPlaybackIDSQL, req.PlaybackID))
-		if err != nil {
-			return AdmitPlaybackResult{}, err
-		}
-		if found {
-			return updateExistingLease(existing, false, true)
-		}
+		batch.Queue(pgCheckTerminalReceiptExistsSQL, req.PlaybackID).QueryRow(checkAdmissionReceipt)
+		batch.Queue(pgGetLeaseByPlaybackIDSQL, req.PlaybackID).QueryRow(func(row pgx.Row) error {
+			var err error
+			byID, _, err = scanLease(row)
+			return err
+		})
 	}
-
-	// 3. Idempotent create retry via CreateOpID (never consumes a second slot).
-	if createOpID != "" {
-		existing, found, err := scanLease(tx.QueryRow(ctx, pgGetLeaseByCreateOpSQL, req.UserID, createOpID, nowUTC))
-		if err != nil {
-			return AdmitPlaybackResult{}, err
-		}
-		if found {
-			return updateExistingLease(existing, false, true)
-		}
+	if !req.Renegotiate && createOpID != "" {
+		batch.Queue(pgGetLeaseByCreateOpSQL, req.UserID, createOpID, nowUTC).QueryRow(func(row pgx.Row) error {
+			var err error
+			byOp, _, err = scanLease(row)
+			return err
+		})
 	}
-
-	// 4. Enforce strict cross-node per-user active cap.
-	if req.MaxActiveSessions > 0 {
-		var activeCount int
-		if err := tx.QueryRow(ctx, pgCountUserActiveLeasesSQL, req.UserID, nowUTC).Scan(&activeCount); err != nil {
-			return AdmitPlaybackResult{}, err
-		}
-		if activeCount >= req.MaxActiveSessions {
-			return AdmitPlaybackResult{}, ErrConcurrencyLimit
-		}
+	if !req.Renegotiate && req.MaxActiveSessions > 0 {
+		batch.Queue(pgCountUserActiveLeasesSQL, req.UserID, nowUTC).QueryRow(func(row pgx.Row) error {
+			return row.Scan(&activeCount)
+		})
+	}
+	if err := tx.SendBatch(ctx, &batch).Close(); err != nil {
+		return AdmitPlaybackResult{}, err
+	}
+	if byID.playbackID != 0 {
+		return updateExistingLease(byID, req.Renegotiate, !req.Renegotiate)
+	}
+	if req.Renegotiate {
+		return AdmitPlaybackResult{}, ErrPlaybackNotFound
+	}
+	if byOp.playbackID != 0 {
+		return updateExistingLease(byOp, false, true)
+	}
+	if req.MaxActiveSessions > 0 && activeCount >= req.MaxActiveSessions {
+		return AdmitPlaybackResult{}, ErrConcurrencyLimit
 	}
 
 	pid := req.PlaybackID
@@ -1746,12 +1727,11 @@ func (p *PGStore) AdmitPlaybackLease(ctx context.Context, req AdmitPlaybackReque
 			if gErr != nil {
 				return AdmitPlaybackResult{}, gErr
 			}
-			term, tErr := checkTerminal(candidate)
-			if tErr != nil {
-				return AdmitPlaybackResult{}, tErr
-			}
-			if term {
-				continue
+			if err := checkAdmissionReceipt(tx.QueryRow(ctx, pgCheckTerminalReceiptExistsSQL, candidate)); err != nil {
+				if errors.Is(err, ErrPlaybackTerminal) {
+					continue
+				}
+				return AdmitPlaybackResult{}, err
 			}
 			_, exists, eErr := scanLease(tx.QueryRow(ctx, pgGetLeaseByPlaybackIDSQL, candidate))
 			if eErr != nil {
@@ -1768,16 +1748,13 @@ func (p *PGStore) AdmitPlaybackLease(ctx context.Context, req AdmitPlaybackReque
 	}
 
 	var ownerVer int64
-	if err := tx.QueryRow(ctx, pgNextOwnerVersionSQL, req.UserID, req.ItemID).Scan(&ownerVer); err != nil {
-		return AdmitPlaybackResult{}, err
-	}
 	intentRev := max(req.IntentRevision, 0)
 	planRev := max(req.PlanRevision, 1)
-	if _, err := tx.Exec(ctx, pgInsertActiveLeaseSQL,
-		pid, req.UserID, req.AuthSessionID, req.ItemID, req.AssetID,
-		logicalDur, createOpID, ownerVer, intentRev, planRev,
+	if err := tx.QueryRow(ctx, pgInsertActiveLeaseSQL,
+		req.UserID, req.ItemID, pid, req.AuthSessionID, req.AssetID,
+		logicalDur, createOpID, intentRev, planRev,
 		string(PlaybackStatePlanned), req.NodeID, expUTC,
-	); err != nil {
+	).Scan(&ownerVer); err != nil {
 		return AdmitPlaybackResult{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -1869,42 +1846,33 @@ func (p *PGStore) ConfirmPlaybackPresented(ctx context.Context, playbackID, auth
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if _, err := tx.Exec(ctx, pgLockUserAdmissionSQL, userID); err != nil {
-		return 0, err
-	}
-
-	var marker int
-	if err := tx.QueryRow(ctx, pgCheckTerminalReceiptExistsSQL, playbackID).Scan(&marker); err == nil {
-		return 0, ErrPlaybackTerminal
-	} else if !errors.Is(err, pgx.ErrNoRows) {
-		return 0, err
-	}
-
-	var (
-		gotPID, gotUID, gotAuth, gotItem, gotAsset, gotDur, curOwnerVer, intentRev, planRev, lastSeq int64
-		stateStr, nodeID                                                                             string
-		expAt                                                                                        time.Time
-	)
-	if err := tx.QueryRow(ctx, pgGetLeaseByPlaybackIDSQL, playbackID).Scan(
-		&gotPID, &gotUID, &gotAuth, &gotItem, &gotAsset,
-		&gotDur, &curOwnerVer, &intentRev, &planRev, &lastSeq,
-		&stateStr, &nodeID, &expAt,
-	); err != nil {
+	// The resume owner is not established until presentation. Keep the lock
+	// and checks in separate statements so a waiter sees the previous owner.
+	var batch pgx.Batch
+	batch.Queue(pgLockUserAdmissionSQL, userID)
+	batch.Queue(pgCheckTerminalReceiptExistsSQL, playbackID).QueryRow(checkAdmissionReceipt)
+	var ownerVer int64
+	var state string
+	batch.Queue(`SELECT user_id, item_id, auth_session_id, owner_version, state
+		FROM playback_active_leases WHERE playback_id=$1 FOR UPDATE`, playbackID).QueryRow(func(row pgx.Row) error {
+		var uid, item, auth int64
+		err := row.Scan(&uid, &item, &auth, &ownerVer, &state)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return 0, ErrPlaybackNotFound
+			return ErrPlaybackNotFound
 		}
+		if err != nil {
+			return err
+		}
+		if uid != userID || item != itemID || !authSessionMatches(auth, authSessionID) {
+			return ErrPlaybackMismatch
+		}
+		return nil
+	})
+	if err := tx.SendBatch(ctx, &batch).Close(); err != nil {
 		return 0, err
 	}
-	if gotUID != userID || gotItem != itemID || !authSessionMatches(gotAuth, authSessionID) {
-		return 0, ErrPlaybackMismatch
-	}
-
-	ownerVer := curOwnerVer
-	if PlaybackState(stateStr) == PlaybackStatePlanned {
-		if err := tx.QueryRow(ctx, pgNextOwnerVersionSQL, userID, itemID).Scan(&ownerVer); err != nil {
-			return 0, err
-		}
-		if _, err := tx.Exec(ctx, pgConfirmLeasePresentedSQL, playbackID, ownerVer); err != nil {
+	if PlaybackState(state) == PlaybackStatePlanned {
+		if err := tx.QueryRow(ctx, pgConfirmLeasePresentedSQL, userID, itemID, playbackID).Scan(&ownerVer); err != nil {
 			return 0, err
 		}
 	}

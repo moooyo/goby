@@ -11,6 +11,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/moooyo/goby/internal/kernel/singleflight"
 )
 
 var (
@@ -144,13 +146,14 @@ func buildCountedPageWithUserTail(userArg string, includeRollup bool) string {
 type PGRepository struct {
 	pool *pgxpool.Pool
 
+	latestFlight    singleflight.Group[latestFlightKey, []ItemSummary]
 	homeLatestMu    sync.RWMutex
 	homeLatestCache map[string]*homeLatestCacheEntry
 }
 
 // NewPGRepository constructs a PostgreSQL 17 catalog repository using pool.
 func NewPGRepository(pool *pgxpool.Pool) *PGRepository {
-	return &PGRepository{pool: pool}
+	return &PGRepository{pool: pool, latestFlight: singleflight.Group[latestFlightKey, []ItemSummary]{Timeout: singleflightLoadTimeout}}
 }
 
 // SupportsLongTail reports that PGRepository executes full multi-facet SQL queries.
@@ -711,6 +714,28 @@ func (r *PGRepository) GetItemDetails(ctx context.Context, itemIDs []int64) (map
 		out[id] = *det
 	}
 	return out, nil
+}
+
+// loadPlayableState skips container rollups for an already authorized leaf.
+// The primary key covers a single user's progress, favorite and watched state.
+func (r *PGRepository) loadPlayableState(ctx context.Context, userID, itemID int64) (UserItemSummary, error) {
+	var st UserItemSummary
+	if err := r.ensurePool(); err != nil {
+		return st, err
+	}
+	var last *time.Time
+	err := r.pool.QueryRow(ctx, `SELECT watched, position_ms, play_count, favorite, last_played_at
+		FROM user_item_state WHERE user_id=$1 AND item_id=$2`, userID, itemID).Scan(&st.Watched, &st.PositionMS, &st.PlayCount, &st.Favorite, &last)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return UserItemSummary{}, nil
+	}
+	if err != nil {
+		return UserItemSummary{}, fmt.Errorf("catalog: load playable state: %w", err)
+	}
+	if last != nil {
+		st.LastPlayedUnix = last.UnixMilli()
+	}
+	return st, nil
 }
 
 // LoadUserItemStates fetches live user playstate and sparse container rollups

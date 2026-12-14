@@ -60,12 +60,11 @@ func (r *PGRepository) getHomeLatestCache(key string) *homeLatestCacheEntry {
 }
 
 func (r *PGRepository) storeHomeLatestCache(key string, version SearchOutboxCursor, items []ItemSummary, hasSeries bool) {
-	staticItems := make([]ItemSummary, len(items))
+	staticItems := cloneItemSummaries(items)
 	ids := make([]int64, len(items))
 	hasContainers := false
 	for i, it := range items {
-		it.UserState = UserItemSummary{}
-		staticItems[i] = it
+		staticItems[i].UserState = UserItemSummary{}
 		ids[i] = it.ID
 		if it.Kind.IsContainer() {
 			hasContainers = true
@@ -90,6 +89,62 @@ func (r *PGRepository) storeHomeLatestCache(key string, version SearchOutboxCurs
 		}
 	}
 	r.homeLatestCache[key] = entry
+}
+
+const latestVersionAndSeriesSQL = `
+		WITH wm AS (
+			SELECT txid, seq
+			FROM search_outbox
+			WHERE txid < pg_snapshot_xmin(pg_current_snapshot())
+			  AND op <> 5
+			ORDER BY txid DESC, seq DESC
+			LIMIT 1
+		)
+		SELECT
+			COALESCE((SELECT txid::text FROM wm), '0'),
+			COALESCE((SELECT seq FROM wm), 0)::bigint,
+			EXISTS (
+				SELECT 1
+				FROM search_outbox
+				WHERE txid >= pg_snapshot_xmin(pg_current_snapshot())
+				  AND op <> 5
+				LIMIT 1
+			),
+			COALESCE((SELECT SUM(item_count) FROM library_item_counts WHERE library_id = ANY($1::bigint[]) AND kind = 'series'), 0)::int`
+
+type latestFlightKey struct {
+	scope   string
+	version SearchOutboxCursor
+}
+
+// Coalesce static top-N work only after each caller checks the exact access
+// scope and the settled outbox version. A concurrent uncommitted change must
+// not get cached. User state and container rollups never enter the flight.
+func (r *PGRepository) latestAtVersion(ctx context.Context, access UserAccess, libs []int64, limit int, version SearchOutboxCursor, hasSeries bool) ([]ItemSummary, error) {
+	key := latestFlightKey{scope: homeLatestCacheKey(libs, limit), version: version}
+	items, err, shared := r.latestFlight.DoShared(ctx, key, func(work context.Context) ([]ItemSummary, error) {
+		if entry := r.getHomeLatestCache(key.scope); entry != nil && entry.version == version {
+			return cloneItemSummaries(entry.items), nil
+		}
+		staticAccess := access
+		staticAccess.UserID = 0
+		page, err := r.queryHomeLatest(work, staticAccess, libs, limit)
+		if err != nil {
+			return nil, err
+		}
+		r.storeHomeLatestCache(key.scope, version, page, hasSeries)
+		return page, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if shared {
+		items = cloneItemSummaries(items)
+	}
+	if err := r.LoadUserStatesForSummaries(ctx, access.UserID, items); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 // QueryHomeFallback serves Home Resume, NextUp, and Latest sections directly from
@@ -118,7 +173,7 @@ func (r *PGRepository) QueryHomeFallback(
 	}
 	slices.Sort(allowedLibs)
 
-	canCacheLatest := !access.HasItemFilters()
+	canCacheLatest := !access.HasItemFilters() && limit <= 100
 	var (
 		cacheKey     string
 		cachedLatest *homeLatestCacheEntry
@@ -177,26 +232,6 @@ func (r *PGRepository) QueryHomeFallback(
 			uis.last_played_at
 		FROM (SELECT 1) _anchor
 		LEFT JOIN user_item_state uis ON uis.user_id = $1 AND uis.item_id = ANY($2::bigint[])`
-	const latestVersionAndSeriesSQL = `
-		WITH wm AS (
-			SELECT txid, seq
-			FROM search_outbox
-			WHERE txid < pg_snapshot_xmin(pg_current_snapshot())
-			  AND op <> 5
-			ORDER BY txid DESC, seq DESC
-			LIMIT 1
-		)
-		SELECT
-			COALESCE((SELECT txid::text FROM wm), '0'),
-			COALESCE((SELECT seq FROM wm), 0)::bigint,
-			EXISTS (
-				SELECT 1
-				FROM search_outbox
-				WHERE txid >= pg_snapshot_xmin(pg_current_snapshot())
-				  AND op <> 5
-				LIMIT 1
-			),
-			COALESCE((SELECT SUM(item_count) FROM library_item_counts WHERE library_id = ANY($1::bigint[]) AND kind = 'series'), 0)::int`
 
 	if useLatestFastPath {
 		if hasUser && len(cachedLatest.itemIDs) > 0 {
@@ -209,9 +244,10 @@ func (r *PGRepository) QueryHomeFallback(
 		// commit landing between statements never gets pinned under a newer watermark.
 		if canCacheLatest {
 			batch.Queue(latestVersionAndSeriesSQL, allowedLibs)
+		} else {
+			latestSQL, latestArgs := buildHomeLatestQuery(access, allowedLibs, limit)
+			batch.Queue(latestSQL, latestArgs...)
 		}
-		latestSQL, latestArgs := buildHomeLatestQuery(access, allowedLibs, limit)
-		batch.Queue(latestSQL, latestArgs...)
 	}
 
 	br := r.pool.SendBatch(ctx, batch)
@@ -312,8 +348,7 @@ func (r *PGRepository) QueryHomeFallback(
 			rows.Close()
 			curVer, parseErr := parseHomeLatestVersion(curTxidText, curSeq)
 			if parseErr == nil && !hasUnsettled && curVer == cachedLatest.version {
-				latest = make([]ItemSummary, len(cachedLatest.items))
-				copy(latest, cachedLatest.items)
+				latest = cloneItemSummaries(cachedLatest.items)
 				for i := range latest {
 					if st, ok := states[latest[i].ID]; ok {
 						latest[i].UserState = st
@@ -334,63 +369,50 @@ func (r *PGRepository) QueryHomeFallback(
 			}
 			curVer, parseErr := parseHomeLatestVersion(curTxidText, curSeq)
 			if parseErr == nil && !hasUnsettled && curVer == cachedLatest.version {
-				latest = make([]ItemSummary, len(cachedLatest.items))
-				copy(latest, cachedLatest.items)
+				latest = cloneItemSummaries(cachedLatest.items)
 			} else {
 				needLatestRefetch = true
 			}
 		}
-	} else {
-		var (
-			curTxidText  string
-			curSeq       int64
-			hasUnsettled bool
-			seriesCount  int
-			verErr       error
-		)
-		if canCacheLatest {
-			verErr = br.QueryRow().Scan(&curTxidText, &curSeq, &hasUnsettled, &seriesCount)
-		}
+	} else if !canCacheLatest {
 		latest, err = scanRows("latest")
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		if canCacheLatest && verErr == nil && !hasUnsettled {
-			if curVer, parseErr := parseHomeLatestVersion(curTxidText, curSeq); parseErr == nil {
-				r.storeHomeLatestCache(cacheKey, curVer, latest, seriesCount > 0)
-			}
+	}
+	var txid string
+	var seq int64
+	var unsettled bool
+	var seriesCount int
+	cold := canCacheLatest && !useLatestFastPath
+	if cold {
+		if err := br.QueryRow().Scan(&txid, &seq, &unsettled, &seriesCount); err != nil {
+			return nil, nil, nil, err
 		}
 	}
-
+	// Release the pooled connection before waiting for a shared load.
 	if err := br.Close(); err != nil {
 		return nil, nil, nil, fmt.Errorf("catalog: home fallback batch close: %w", err)
 	}
-
 	if needLatestRefetch {
-		var (
-			freshTxidText string
-			freshSeq      int64
-			hasUnsettled  bool
-			seriesCount   int
-		)
-		verErr := r.pool.QueryRow(ctx, latestVersionAndSeriesSQL, allowedLibs).Scan(&freshTxidText, &freshSeq, &hasUnsettled, &seriesCount)
-		latest, err = r.queryHomeLatest(ctx, access, allowedLibs, limit)
+		if err := r.pool.QueryRow(ctx, latestVersionAndSeriesSQL, allowedLibs).Scan(&txid, &seq, &unsettled, &seriesCount); err != nil {
+			return nil, nil, nil, err
+		}
+	}
+	if cold || needLatestRefetch {
+		if unsettled {
+			latest, err = r.queryHomeLatest(ctx, access, allowedLibs, limit)
+		} else {
+			version, parseErr := parseHomeLatestVersion(txid, seq)
+			if parseErr != nil {
+				return nil, nil, nil, parseErr
+			}
+			latest, err = r.latestAtVersion(ctx, access, allowedLibs, limit, version, seriesCount > 0)
+		}
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		if verErr == nil {
-			if !hasUnsettled {
-				if freshVer, parseErr := parseHomeLatestVersion(freshTxidText, freshSeq); parseErr == nil {
-					r.storeHomeLatestCache(cacheKey, freshVer, latest, seriesCount > 0)
-				}
-			}
-			if hasUser && !runNextUpInBatch && (seriesCount > 0 || hasUnsettled) {
-				nextUp, err = r.queryHomeNextUp(ctx, access, allowedLibs, limit)
-				if err != nil {
-					return nil, nil, nil, err
-				}
-			}
-		} else if hasUser && !runNextUpInBatch {
+		if hasUser && !runNextUpInBatch && (seriesCount > 0 || unsettled) {
 			nextUp, err = r.queryHomeNextUp(ctx, access, allowedLibs, limit)
 			if err != nil {
 				return nil, nil, nil, err
@@ -452,6 +474,23 @@ func (r *PGRepository) QueryHomeLatest(ctx context.Context, access UserAccess, l
 	}
 	if limit <= 0 {
 		limit = 20
+	}
+	if !access.HasItemFilters() && limit <= 100 {
+		slices.Sort(allowedLibs)
+		var txid string
+		var seq int64
+		var unsettled bool
+		var seriesCount int
+		if err := r.pool.QueryRow(ctx, latestVersionAndSeriesSQL, allowedLibs).Scan(&txid, &seq, &unsettled, &seriesCount); err != nil {
+			return nil, err
+		}
+		if !unsettled {
+			version, err := parseHomeLatestVersion(txid, seq)
+			if err != nil {
+				return nil, err
+			}
+			return r.latestAtVersion(ctx, access, allowedLibs, limit, version, seriesCount > 0)
+		}
 	}
 	return r.queryHomeLatest(ctx, access, allowedLibs, limit)
 }
@@ -588,7 +627,10 @@ func buildHomeResumeQuery(access UserAccess, libraryIDs []int64, limit int) (str
 			`+noRollupSelectColsSQL+`
 		FROM page p
 		JOIN libraries l ON l.id = p.library_id
-		LEFT JOIN catalog_orderings co ON co.item_id = p.id AND co.scheme = l.default_ordering_scheme
+		LEFT JOIN LATERAL (
+			SELECT series_id, parent_id, group_num, item_num FROM catalog_orderings
+			WHERE item_id = p.id AND scheme = l.default_ordering_scheme LIMIT 1
+		) co ON TRUE
 		LEFT JOIN catalog_metadata cm ON cm.item_id = p.id
 		LEFT JOIN page_durations dur ON dur.item_id = p.id
 		ORDER BY p.rn ASC

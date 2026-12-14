@@ -673,6 +673,17 @@ func TestEmbyWebSocketNonBlockingPushDropsSlowClient(t *testing.T) {
 	}
 	defer func() { _ = healthyConn.CloseNow() }()
 
+	// Dial returns on HTTP 101, before the server necessarily registers the
+	// socket. Establish readiness before measuring fan-out, without sleeping.
+	if err := healthyConn.Write(ctx, websocket.MessageText, []byte(`{"MessageType":"KeepAlive","MessageId":"ready"}`)); err != nil {
+		t.Fatal(err)
+	}
+	_, ack, err := healthyConn.Read(ctx)
+	var ready embyWSOutbound
+	if err != nil || json.Unmarshal(ack, &ready) != nil || ready.MessageType != "KeepAlive" || ready.MessageID != "ready" {
+		t.Fatalf("expected healthy socket readiness acknowledgement: %v", err)
+	}
+
 	// Register a simulated stalled client whose outbound queue is completely full
 	// and has no writer draining it.
 	slowConn := wshub.NewConn(nil, wsOutboundQueueCap, wsWriteTimeout)

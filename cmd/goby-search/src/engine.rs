@@ -400,28 +400,30 @@ impl SearchReader {
         let searcher = self.reader.searcher();
         let top_docs = searcher.search(&final_query, &TopDocs::with_limit(limit))?;
 
-        let mut scored: Vec<(Score, String, i64, DocAddress)> = Vec::with_capacity(top_docs.len());
+        // Every returned hit needs its stored projection. Read it once and use
+        // that same projection for tie-breaking instead of opening two fast
+        // fields and decoding a dictionary ordinal for each matching document.
+        let mut summaries = Vec::with_capacity(top_docs.len());
+        let mut order = Vec::with_capacity(top_docs.len());
         for (score, addr) in top_docs {
-            let seg = searcher.segment_reader(addr.segment_ord);
-            let item_id = read_u64_fast(seg, "item_id", addr.doc_id) as i64;
-            let sort_key = read_bytes_fast(seg, "sort_title_key", addr.doc_id);
-            scored.push((score, sort_key, item_id, addr));
+            let summary = load_stored_summary(&searcher, self.fields.summary_json, addr)
+                .ok_or_else(|| {
+                    tantivy::TantivyError::SystemError("missing stored search summary".into())
+                })?;
+            let key = sort_title_key(&summary.sort_title, &summary.title);
+            order.push((score, key, summary.id, summaries.len()));
+            summaries.push(Some(summary));
         }
-        scored.sort_by(|a, b| {
+        order.sort_unstable_by(|a, b| {
             b.0.partial_cmp(&a.0)
                 .unwrap_or(Ordering::Equal)
                 .then_with(|| a.1.cmp(&b.1))
                 .then_with(|| a.2.cmp(&b.2))
         });
-
-        let mut ids = Vec::with_capacity(scored.len().min(limit));
-        let mut summaries = Vec::with_capacity(scored.len().min(limit));
-        for (_, _, id, addr) in scored.into_iter().take(limit) {
-            ids.push(id);
-            if let Some(sum) = load_stored_summary(&searcher, self.fields.summary_json, addr) {
-                summaries.push(sum);
-            }
-        }
+        let (ids, summaries) = order
+            .into_iter()
+            .map(|(_, _, id, idx)| (id, summaries[idx].take().expect("unique hit index")))
+            .unzip();
         Ok((ids, summaries))
     }
 
@@ -671,12 +673,7 @@ fn to_tantivy_doc(fields: Fields, d: &SearchDocument) -> TantivyDocument {
         doc.add_text(fields.search_extra, &extra_parts.join(" "));
     }
 
-    let sort_src = if d.sort_title.trim().is_empty() {
-        &d.title
-    } else {
-        &d.sort_title
-    };
-    let sort_key = sort_src.to_lowercase();
+    let sort_key = sort_title_key(&d.sort_title, &d.title);
     doc.add_bytes(fields.sort_title_key, sort_key.as_bytes());
     doc.add_text(fields.name_initial, &name_initial_key(&sort_key));
 
@@ -1546,22 +1543,12 @@ impl SegmentCollector for GridSegmentCollector {
     }
 }
 
-fn read_u64_fast(seg: &SegmentReader, name: &str, doc: DocId) -> u64 {
-    seg.fast_fields()
-        .u64(name)
-        .ok()
-        .and_then(|c| c.first(doc))
-        .unwrap_or(0)
-}
-
-fn read_bytes_fast(seg: &SegmentReader, name: &str, doc: DocId) -> String {
-    let mut buf = Vec::new();
-    if let Ok(Some(bc)) = seg.fast_fields().bytes(name) {
-        if let Some(ord) = bc.ords().first(doc) {
-            let _ = bc.ord_to_bytes(ord, &mut buf);
-        }
+fn sort_title_key(sort_title: &str, title: &str) -> String {
+    if sort_title.trim().is_empty() {
+        title.to_lowercase()
+    } else {
+        sort_title.to_lowercase()
     }
-    String::from_utf8_lossy(&buf).into_owned()
 }
 
 #[cfg(test)]
@@ -1661,6 +1648,29 @@ mod tests {
         assert_eq!(total_desc, 6);
         // Sorted desc: [(echo,6), (delta,1), (charlie,3), (bravo,4), ...]
         assert_eq!(ids_desc, vec![6, 1, 3, 4]);
+    }
+
+    #[test]
+    fn search_ties_preserve_sort_key_id_and_summary_alignment() {
+        let (reader, mut writer) = open_engine(None, 16).expect("open_engine");
+        for (id, sort_title) in [(3, "Z"), (2, "ALPHA"), (4, "  "), (1, "alpha")] {
+            let mut doc = make_doc(id, "Identical");
+            doc.sort_title = sort_title.into();
+            writer.upsert_batch(&[doc], true).expect("index");
+        }
+        let (ids, summaries) = reader
+            .search(&SearchRequest {
+                q: "identical".into(),
+                access: AccessFilter {
+                    all_libraries: true,
+                    ..Default::default()
+                },
+                kinds: vec![],
+                limit: 10,
+            })
+            .expect("search");
+        assert_eq!(ids, vec![1, 2, 4, 3]);
+        assert_eq!(ids, summaries.iter().map(|s| s.id).collect::<Vec<_>>());
     }
 
     #[test]

@@ -137,15 +137,10 @@ func (s *Service) Search(ctx context.Context, access UserAccess, query string, k
 		return nil, nil
 	}
 
-	libs, err := s.getLibrariesPG(ctx)
+	var buf [16]int64
+	libIDs, err := s.collectAllowedLibIDsPG(ctx, access, buf[:0])
 	if err != nil {
 		return nil, err
-	}
-	var libIDs []int64
-	for _, lib := range libs {
-		if access.AllowsLibrary(lib.ID) {
-			libIDs = append(libIDs, lib.ID)
-		}
 	}
 	if len(libIDs) == 0 {
 		return nil, nil
@@ -214,7 +209,14 @@ func (s *Service) GetDetail(ctx context.Context, access UserAccess, itemID int64
 	}
 
 	if access.UserID != 0 {
-		if ptLoader, ok := s.repo.(UserItemStatePointLoader); ok {
+		if leaf, ok := s.repo.(interface {
+			loadPlayableState(context.Context, int64, int64) (UserItemSummary, error)
+		}); ok && detail.Kind.IsPlayable() {
+			detail.UserState, err = leaf.loadPlayableState(ctx, access.UserID, itemID)
+			if err != nil {
+				return nil, err
+			}
+		} else if ptLoader, ok := s.repo.(UserItemStatePointLoader); ok {
 			states, err := ptLoader.LoadUserItemStates(ctx, access.UserID, []int64{itemID})
 			if err != nil {
 				return nil, err

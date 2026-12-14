@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/metadata"
 	"github.com/moooyo/goby/internal/kernel/metacodec"
@@ -199,6 +201,96 @@ func TestPG17TantivySearchAndFacetParity(t *testing.T) {
 		AllowedLibraries:  map[int64]struct{}{libMovies: {}, libAnime: {}},
 		MaxParentalRating: &maxKid,
 		BlockedTags:       []string{"nsfw"},
+	}
+
+	// A static Latest shelf may be reused but its watched/favorite state and
+	// nested tags must not escape to a second user or a restricted view.
+	var otherUser int64
+	if err := pool.QueryRow(ctx, `INSERT INTO users(username,password_hash,role) VALUES ('second','hash','user') RETURNING id`).Scan(&otherUser); err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range []catalog.UserAccess{allAccess, {UserID: otherUser, AllLibraries: true}, kidAccess} {
+		latest, err := tantivySvc.HomeLatest(ctx, a, 16)
+		if err != nil {
+			t.Fatal(err)
+		}
+		seen := false
+		for _, it := range latest {
+			if !a.AllowsItem(&it) {
+				t.Fatal("latest bypassed filters")
+			}
+			if it.ID != ids[0] {
+				continue
+			}
+			seen = true
+			if it.UserState.Watched != (a.UserID == userID) || it.UserState.Favorite != (a.UserID == userID) || !slices.Contains(it.Tags, "space") {
+				t.Fatalf("latest state or tags leaked: %+v", it)
+			}
+			it.Tags[0] = "mutated"
+		}
+		if !seen {
+			t.Fatal("latest missing authorized movie")
+		}
+	}
+
+	// With a single connection there is no spare slot to mask a batch that
+	// waits for a shared Latest query before returning its connection.
+	cfg := pool.Config()
+	cfg.MaxConns = 1
+	cfg.MinConns = 0
+	one, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer one.Close()
+	limited := catalog.NewPGRepository(one)
+	readHome := func(a catalog.UserAccess, want string) {
+		t.Helper()
+		readCtx, stop := context.WithTimeout(ctx, 3*time.Second)
+		defer stop()
+		_, _, latest, err := limited.QueryHomeFallback(readCtx, a, []int64{libMovies}, 16)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, it := range latest {
+			if it.LibraryID != libMovies {
+				t.Fatalf("unexpected library: %d", it.LibraryID)
+			}
+			if it.ID == ids[0] {
+				if it.Title != want || it.UserState.Favorite != (a.UserID == userID) {
+					t.Fatalf("home refresh crossed users or versions: %+v", it)
+				}
+				return
+			}
+		}
+		t.Fatal("home omitted expected item")
+	}
+	readHome(allAccess, seeds[0].title)
+	otherAccess := catalog.UserAccess{UserID: otherUser, AllLibraries: true}
+	readHome(otherAccess, seeds[0].title)
+	rename := func(title string) {
+		t.Helper()
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback(ctx)
+		if _, err := tx.Exec(ctx, `UPDATE catalog_items SET title=$2 WHERE id=$1`, ids[0], title); err != nil {
+			t.Fatal(err)
+		}
+		if err := pg.RecordSearchOutboxTx(ctx, tx, pg.SearchOutboxUpsert, libMovies, []int64{ids[0]}); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rename("Fresh title")
+	readHome(otherAccess, "Fresh title")
+	rename(seeds[0].title)
+	readHome(allAccess, seeds[0].title)
+	if _, err := syncer.CatchUp(ctx); err != nil {
+		t.Fatal(err)
 	}
 
 	// 1. ASCII prefix & word search + verify stored static ItemSummary fields (zero static PG JOIN).
@@ -949,5 +1041,50 @@ func TestPG17SearchOutboxOutOfOrderTxIDNoSkip(t *testing.T) {
 	hitsBAfter, err := tantivySvc.Search(ctx, allAccess, "NebulaTxBHidden", nil, 10)
 	if err != nil || len(hitsBAfter) != 1 || hitsBAfter[0].ID != itemBID {
 		t.Fatalf("Search(TxB) after CatchUp #2 = %+v (err=%v), want item %d", hitsBAfter, err, itemBID)
+	}
+}
+
+// An inactive library at a page boundary must never terminate a cold rebuild.
+// The same asset may be linked both directly and via an ordered segment.
+func TestPG17SearchProjectionPageBoundaries(t *testing.T) {
+	ctx := t.Context()
+	pool := resetCleanRoomDB(t, ctx, requirePG17TestURL(t))
+	defer pool.Close()
+	_, err := pool.Exec(ctx, `
+		INSERT INTO libraries(name,kind,storage_uri,deleted_at) VALUES
+			('Deleted','movie','file:///tmp/deleted',now()),('Live','movie','file:///tmp/live',NULL),('Other','movie','file:///tmp/other',NULL);
+		INSERT INTO catalog_items(library_id,kind,canonical_key,title,sort_title) VALUES
+			(1,'movie','hidden','Hidden','hidden'),(2,'movie','first','First','first'),
+			(3,'movie','other','Other','other'),(2,'movie','deleted','Deleted','deleted'),(2,'movie','last','Last','last');
+		UPDATE catalog_items SET deleted_at=now() WHERE id=4;
+		INSERT INTO media_versions(item_id,is_default) VALUES (2,true);
+		INSERT INTO media_assets(version_id,library_id,rel_path,file_size,mtime_ns,duration_ms,status) VALUES
+			(1,2,'first.mp4',100,1,10000,'active'),(NULL,2,'part2.mp4',100,1,5000,'active'),(1,2,'missing.mp4',100,1,7000,'missing');
+		INSERT INTO playable_segments(version_id,asset_id,part_index,start_ms,end_ms) VALUES
+			(1,1,1,0,9000),(1,2,2,0,4000),(1,3,3,0,5000);
+		INSERT INTO media_streams(asset_id,stream_index,kind,codec,height) VALUES
+			(1,0,'video','H264',720),(2,0,'video','hevc',1080),(3,0,'video','av1',2160);`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := catalog.NewPGRepository(pool)
+	page, cursor, err := repo.FetchSearchDocsPage(ctx, 0, 0, 2)
+	if err != nil || len(page) != 2 || page[0].ItemID != 2 || page[1].ItemID != 3 || cursor != 3 {
+		t.Fatalf("first page=%+v cursor=%d err=%v", page, cursor, err)
+	}
+	if page[0].DurationMS != 13000 || page[0].MaxHeight != 1080 || !slices.Equal(page[0].VideoCodecs, []string{"h264", "hevc"}) {
+		t.Fatalf("incorrect linked asset projection: %+v", page[0])
+	}
+	last, end, err := repo.FetchSearchDocsPage(ctx, 0, cursor, 2)
+	if err != nil || len(last) != 1 || end != 5 || last[0].ItemID != 5 {
+		t.Fatalf("last=%+v end=%d err=%v", last, end, err)
+	}
+	local, _, err := repo.FetchSearchDocsPage(ctx, 2, 0, 2)
+	if err != nil || len(local) != 2 || local[0].ItemID != 2 || local[1].ItemID != 5 {
+		t.Fatalf("library page=%+v err=%v", local, err)
+	}
+	byID, missing, err := repo.FetchSearchDocsByItemIDs(ctx, []int64{1, 2, 4, 5})
+	if err != nil || len(byID) != 2 || !slices.Equal(missing, []int64{1, 4}) || byID[0].DurationMS != page[0].DurationMS || !slices.Equal(byID[0].VideoCodecs, page[0].VideoCodecs) {
+		t.Fatalf("by id=%+v missing=%v err=%v", byID, missing, err)
 	}
 }

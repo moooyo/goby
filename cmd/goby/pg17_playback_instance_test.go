@@ -2,8 +2,12 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/playstate"
@@ -71,6 +75,17 @@ func TestPG17PlaybackInstanceReceipts(t *testing.T) {
 		t.Fatalf("late progress changed terminal state: %+v %v", state, err)
 	}
 
+	closed := req
+	closed.PlaybackID = lease.PlaybackID
+	closed.Renegotiate = true
+	closed.CreateOpID = ""
+	if _, err := store.AdmitPlaybackLease(ctx, closed, now.Add(time.Minute)); !errors.Is(err, playstate.ErrPlaybackTerminal) {
+		t.Fatalf("renewed terminal lease: %v", err)
+	}
+	if _, err := store.ConfirmPlaybackPresented(ctx, lease.PlaybackID, req.AuthSessionID, user, item, now); !errors.Is(err, playstate.ErrPlaybackTerminal) {
+		t.Fatalf("presented terminal lease: %v", err)
+	}
+
 	if n, err := store.PruneTerminalReceipts(ctx, now.Add(playstate.TerminalReceiptRetention)); err != nil || n != 0 {
 		t.Fatalf("premature prune: %d %v", n, err)
 	}
@@ -118,5 +133,114 @@ func TestPG17ReviewedEdition(t *testing.T) {
 	}
 	if _, err := svc.UpdateEdition(ctx, item, version, 2, "", true); !errors.Is(err, catalog.ErrEditionConflict) {
 		t.Fatalf("repeated undo: %v", err)
+	}
+}
+
+// Real competing transactions must take their admission snapshots after the
+// lock. Run both protocols because their batch execution differs in pgx.
+func TestPG17ConcurrentAdmissionBatch(t *testing.T) {
+	ctx := t.Context()
+	dsn := requirePG17TestURL(t)
+	pool := resetCleanRoomDB(t, ctx, dsn)
+	defer pool.Close()
+	var item int64
+	if err := pool.QueryRow(ctx, `WITH lib AS (INSERT INTO libraries(name,kind,storage_uri) VALUES ('Demo','movie','file:///tmp/demo') RETURNING id)
+		INSERT INTO catalog_items(library_id,kind,canonical_key,title,sort_title) SELECT id,'movie','demo','Demo','demo' FROM lib RETURNING id`).Scan(&item); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []pgx.QueryExecMode{pgx.QueryExecModeCacheStatement, pgx.QueryExecModeSimpleProtocol} {
+		t.Run(mode.String(), func(t *testing.T) {
+			cfg, err := pgxpool.ParseConfig(dsn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.ConnConfig.DefaultQueryExecMode = mode
+			cfg.MaxConns = 8
+			clients, err := pgxpool.NewWithConfig(ctx, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer clients.Close()
+			var uid int64
+			if err := pool.QueryRow(ctx, `INSERT INTO users(username,password_hash,role) VALUES ($1,'test','user') RETURNING id`, fmt.Sprintf("viewer%d", mode)).Scan(&uid); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := pool.Exec(ctx, `INSERT INTO user_item_state(user_id,item_id,position_ms,play_count,favorite,last_played_at,resume_owner_version) VALUES ($1,$2,3100,2,true,to_timestamp(1000),45)`, uid, item); err != nil {
+				t.Fatal(err)
+			}
+			cat := catalog.NewService(nil, catalog.NewPGRepository(clients))
+			detail, err := cat.GetDetail(ctx, catalog.UserAccess{UserID: uid, AllLibraries: true}, item)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := (catalog.UserItemSummary{PositionMS: 3100, PlayCount: 2, Favorite: true, LastPlayedUnix: 1000000}); detail.UserState != want {
+				t.Fatalf("state=%+v want=%+v", detail.UserState, want)
+			}
+			store := playstate.NewPGStore(clients)
+			now := time.Now().UTC()
+			req := playstate.AdmitPlaybackRequest{UserID: uid, ItemID: item, AuthSessionID: 1, AssetID: 2, MaxActiveSessions: 2, IntentRevision: 1, Now: now}
+			type outcome struct {
+				res playstate.AdmitPlaybackResult
+				err error
+			}
+			const workers = 16
+			results := make(chan outcome, workers)
+			start := make(chan struct{})
+			for i := range workers {
+				r := req
+				r.PlaybackID = 100*uid + int64(i) + 1
+				r.CreateOpID = fmt.Sprintf("op-%d", i)
+				go func() {
+					<-start
+					res, err := store.AdmitPlaybackLease(ctx, r, now.Add(time.Minute))
+					results <- outcome{res, err}
+				}()
+			}
+			close(start)
+			var winner int64
+			versions := map[int64]int{}
+			for range workers {
+				got := <-results
+				if errors.Is(got.err, playstate.ErrConcurrencyLimit) {
+					continue
+				}
+				if got.err != nil {
+					t.Fatal(got.err)
+				}
+				versions[got.res.OwnerVersion]++
+				winner = got.res.PlaybackID
+			}
+			if len(versions) != 2 || versions[46] != 1 || versions[47] != 1 {
+				t.Fatalf("cap or owner sequence lost: %v", versions)
+			}
+			req.PlaybackID = 100*uid + 88
+			req.CreateOpID = fmt.Sprintf("op-%d", winner-100*uid-1)
+			retry, err := store.AdmitPlaybackLease(ctx, req, now.Add(time.Minute))
+			if err != nil || !retry.Deduplicated || retry.PlaybackID != winner {
+				t.Fatalf("retry at cap: %+v %v", retry, err)
+			}
+			req.PlaybackID, req.CreateOpID, req.Renegotiate, req.IntentRevision = winner, "", true, 3
+			if r, err := store.AdmitPlaybackLease(ctx, req, now.Add(time.Minute)); err != nil || r.PlanRevision != 2 || r.IntentRevision != 3 {
+				t.Fatalf("replan: %+v %v", r, err)
+			}
+			req.IntentRevision = 2
+			if _, err := store.AdmitPlaybackLease(ctx, req, now.Add(time.Minute)); !errors.Is(err, playstate.ErrStaleIntentRevision) {
+				t.Fatalf("stale intent: %v", err)
+			}
+			if _, err := store.ConfirmPlaybackPresented(ctx, winner, 99, uid, item, now); !errors.Is(err, playstate.ErrPlaybackMismatch) {
+				t.Fatalf("wrong login claimed resume: %v", err)
+			}
+			for range 2 {
+				if owner, err := store.ConfirmPlaybackPresented(ctx, winner, 1, uid, item, now); err != nil || owner != 48 {
+					t.Fatalf("first presentation owner=%d err=%v", owner, err)
+				}
+			}
+			req.Now = now.Add(2 * time.Minute)
+			req.Renegotiate = false
+			req.PlaybackID = 100*uid + 99
+			if r, err := store.AdmitPlaybackLease(ctx, req, req.Now.Add(time.Minute)); err != nil || r.OwnerVersion != 46 {
+				t.Fatalf("expiration: %+v %v", r, err)
+			}
+		})
 	}
 }

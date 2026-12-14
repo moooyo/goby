@@ -3,16 +3,20 @@ package search
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/moooyo/goby/internal/kernel/singleflight"
 )
 
 const (
@@ -80,6 +84,11 @@ type Config struct {
 	Logger            *slog.Logger
 }
 
+type queryKey struct {
+	generation, revision uint64
+	op, query            string
+}
+
 type callResult struct {
 	resp wireResponse
 	err  error
@@ -114,8 +123,10 @@ type Client struct {
 	pending   map[uint64]chan callResult
 	brokenErr error
 
-	seq   atomic.Uint64
-	ready atomic.Bool
+	revision atomic.Uint64
+	reads    singleflight.Group[queryKey, wireResponse]
+	seq      atomic.Uint64
+	ready    atomic.Bool
 }
 
 // NewClient constructs a resident Tantivy Client. Call Start before issuing queries.
@@ -147,6 +158,7 @@ func NewClient(cfg Config) *Client {
 	}
 	return &Client{
 		cfg:       cfg,
+		reads:     singleflight.Group[queryKey, wireResponse]{Timeout: defaultRequestTimeout},
 		logger:    logger,
 		onRestart: cfg.OnRestart,
 		restartCh: make(chan struct{}, 1),
@@ -504,13 +516,32 @@ func (c *Client) Commit(ctx context.Context) error {
 	return err
 }
 
+// Coalesce only simultaneous static reads. Use the exact wire query, including
+// every access filter, rather than a hash or a user ID. No result survives the
+// flight; the catalog overlays each caller's playback state independently.
+func (c *Client) readStatic(ctx context.Context, op string, query any) (wireResponse, error) {
+	payload, err := json.Marshal(query)
+	if err != nil {
+		return wireResponse{}, err
+	}
+	key := queryKey{generation: c.generation.Load(), revision: c.revision.Load(), op: op, query: string(payload)}
+	resp, err, shared := c.reads.DoShared(ctx, key, func(work context.Context) (wireResponse, error) {
+		// Own the serialized request: a canceled caller can immediately reuse its slices.
+		return c.call(work, wireRequest{Op: op, Query: json.RawMessage(payload)})
+	})
+	if shared && err == nil {
+		resp.Summaries = slices.Clone(resp.Summaries)
+		for i := range resp.Summaries {
+			resp.Summaries[i].Tags = slices.Clone(resp.Summaries[i].Tags)
+		}
+	}
+	return resp, err
+}
+
 // Search executes full-text / CJK bigram / prefix search and returns stored
 // static Summary projections directly from Tantivy (zero PG static JOINs).
 func (c *Client) Search(ctx context.Context, q SearchQuery) ([]Summary, error) {
-	resp, err := c.call(ctx, wireRequest{
-		Op:    "search",
-		Query: q,
-	})
+	resp, err := c.readStatic(ctx, "search", q)
 	if err != nil {
 		return nil, err
 	}
@@ -520,10 +551,14 @@ func (c *Client) Search(ctx context.Context, q SearchQuery) ([]Summary, error) {
 // QueryGrid executes multi-facet filtering, sorting, and pagination, returning
 // stored static Summary projections and the exact total match count.
 func (c *Client) QueryGrid(ctx context.Context, q GridQuery) ([]Summary, int, error) {
-	resp, err := c.call(ctx, wireRequest{
-		Op:    "query_grid",
-		Query: q,
-	})
+	// Sparse watched/favorite sets can be large and are user-specific.
+	var resp wireResponse
+	var err error
+	if q.IncludeIDs != nil || len(q.ExcludeIDs) != 0 {
+		resp, err = c.call(ctx, wireRequest{Op: "query_grid", Query: q})
+	} else {
+		resp, err = c.readStatic(ctx, "query_grid", q)
+	}
 	if err != nil {
 		return nil, 0, err
 	}
@@ -573,6 +608,11 @@ func (c *Client) call(ctx context.Context, req wireRequest) (wireResponse, error
 	c.lifeMu.Unlock()
 	if !started {
 		return wireResponse{}, errors.New("search: client not started")
+	}
+	// Even an interrupted commit may have reloaded the reader. Never let a
+	// subsequent read join a request issued before that visibility boundary.
+	if req.Commit || req.Op == "commit" || req.Op == "reset" {
+		defer c.revision.Add(1)
 	}
 	return c.callRaw(ctx, req)
 }
