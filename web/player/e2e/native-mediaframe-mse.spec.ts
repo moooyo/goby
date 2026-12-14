@@ -28,8 +28,15 @@ test.describe('Unified Standard Chunked CMAF MSE player E2E (zero hls.js, ABR & 
     const hlsPlaylistRequests: string[] = [];
     const legacyStreamRequests: string[] = [];
     const cmafRequests: CmafReq[] = [];
+    const cmafFinishedSegs: CmafReq[] = [];
     let sessionPostCount = 0;
     let cmafErrorStatuses = 0;
+    let cmafPreempted409 = 0;
+
+    const segTrackBase = (pathname: string): string => {
+      const idx = pathname.indexOf('/seg/');
+      return idx >= 0 ? pathname.slice(0, idx) : pathname;
+    };
 
     page.on('pageerror', (err) => {
       pageErrors.push(err.message);
@@ -60,11 +67,33 @@ test.describe('Unified Standard Chunked CMAF MSE player E2E (zero hls.js, ABR & 
       try {
         const u = new URL(res.url());
         if (classifyCmafPath(u.pathname) && res.status() >= 400) {
-          cmafErrorStatuses += 1;
+          if (res.status() === 409) {
+            // 409 Conflict ("request preempted") is the server's expected compute-lane
+            // preemption response when a new seek/switch request overtakes an aborted
+            // in-flight Tier 3 transcode request on loopback.
+            cmafPreempted409 += 1;
+          } else {
+            cmafErrorStatuses += 1;
+          }
         }
       } catch {
         // Ignore non-HTTP URLs.
       }
+    });
+
+    page.on('requestfinished', (req) => {
+      void (async () => {
+        try {
+          const u = new URL(req.url());
+          const classified = classifyCmafPath(u.pathname);
+          if (!classified || !u.pathname.endsWith('.m4s')) return;
+          const res = await req.response();
+          if (!res || res.status() !== 200) return;
+          cmafFinishedSegs.push(classified);
+        } catch {
+          // Ignore non-HTTP or aborted requests.
+        }
+      })();
     });
 
     // 1. Sign in and open scanned dual-audio item.
@@ -117,20 +146,37 @@ test.describe('Unified Standard Chunked CMAF MSE player E2E (zero hls.js, ABR & 
     const lowerVariant = qualityValues.find((v) => v !== 'auto' && v.includes('480'));
     expect(lowerVariant).toBeTruthy();
 
-    const videoCountBeforeAbr = cmafRequests.filter((r) => r.isVideo).length;
+    const prevVideoBase =
+      [...cmafFinishedSegs]
+        .reverse()
+        .find((r) => r.isVideo)
+        ?.pathname ?? '';
+    const prevVideoBasePrefix = prevVideoBase ? segTrackBase(prevVideoBase) : '';
+    const videoSegCountBeforeAbr = cmafFinishedSegs.filter((r) => r.isVideo).length;
     await qualitySelect.selectOption(lowerVariant!);
 
     await expect
-      .poll(() => cmafRequests.filter((r) => r.isVideo).length, {
-        timeout: 10_000,
-        message: 'Expected native MSE player to fetch new CMAF video variant init+segments on manual ABR switch',
-      })
-      .toBeGreaterThan(videoCountBeforeAbr);
+      .poll(
+        () => {
+          const videoSegs = cmafFinishedSegs.filter((r) => r.isVideo);
+          if (videoSegs.length <= videoSegCountBeforeAbr) return false;
+          const after = videoSegs.slice(videoSegCountBeforeAbr);
+          return prevVideoBasePrefix
+            ? after.some((r) => segTrackBase(r.pathname) !== prevVideoBasePrefix)
+            : after.length > 0;
+        },
+        {
+          timeout: 10_000,
+          message:
+            'Expected native MSE player to receive completed 200 CMAF video segment from switched variant',
+        },
+      )
+      .toBe(true);
 
     await page.waitForFunction(
       () => {
         const v = document.querySelector('video');
-        return Boolean(v && v.readyState >= 2 && v.videoHeight > 0 && !v.error);
+        return Boolean(v && v.readyState >= 2 && v.videoHeight > 0 && v.videoHeight <= 480 && !v.error);
       },
       { timeout: 10_000 },
     );
@@ -146,15 +192,32 @@ test.describe('Unified Standard Chunked CMAF MSE player E2E (zero hls.js, ABR & 
     const curAudioVal = await audioSelect.inputValue();
     const nextAudioVal = audioOptionValues.find((v) => v !== curAudioVal)!;
 
-    const audioCountBeforeSwitch = cmafRequests.filter((r) => r.isAudio).length;
+    const prevAudioBase =
+      [...cmafFinishedSegs]
+        .reverse()
+        .find((r) => r.isAudio)
+        ?.pathname ?? '';
+    const prevAudioBasePrefix = prevAudioBase ? segTrackBase(prevAudioBase) : '';
+    const audioSegCountBeforeSwitch = cmafFinishedSegs.filter((r) => r.isAudio).length;
     await audioSelect.selectOption(nextAudioVal);
 
     await expect
-      .poll(() => cmafRequests.filter((r) => r.isAudio).length, {
-        timeout: 10_000,
-        message: 'Expected native MSE player to hot-switch audio track via standard CMAF audio URLs',
-      })
-      .toBeGreaterThan(audioCountBeforeSwitch);
+      .poll(
+        () => {
+          const audioSegs = cmafFinishedSegs.filter((r) => r.isAudio);
+          if (audioSegs.length <= audioSegCountBeforeSwitch) return false;
+          const after = audioSegs.slice(audioSegCountBeforeSwitch);
+          return prevAudioBasePrefix
+            ? after.some((r) => segTrackBase(r.pathname) !== prevAudioBasePrefix)
+            : after.length > 0;
+        },
+        {
+          timeout: 10_000,
+          message:
+            'Expected native MSE player to receive completed 200 CMAF audio segment from switched track',
+        },
+      )
+      .toBe(true);
 
     await page.waitForFunction(
       () => {
@@ -166,17 +229,15 @@ test.describe('Unified Standard Chunked CMAF MSE player E2E (zero hls.js, ABR & 
     expect(sessionPostCount).toBe(1);
 
     // 5. Seek forward via +10s button and verify zero errors.
-    const reqsBeforeSeek = cmafRequests.length;
+    const timeBeforeSeek = await page.evaluate(() => document.querySelector('video')?.currentTime ?? 0);
     await page.getByRole('button', { name: '+10s' }).click();
-    await expect
-      .poll(() => cmafRequests.length, { timeout: 10_000 })
-      .toBeGreaterThan(reqsBeforeSeek);
 
     await page.waitForFunction(
-      () => {
+      (minTime: number) => {
         const v = document.querySelector('video');
-        return Boolean(v && !v.seeking && v.readyState >= 2 && v.currentTime >= 8 && !v.error);
+        return Boolean(v && !v.seeking && v.readyState >= 2 && v.currentTime >= minTime && !v.error);
       },
+      Math.max(8, timeBeforeSeek + 5),
       { timeout: 10_000 },
     );
 
@@ -192,7 +253,8 @@ test.describe('Unified Standard Chunked CMAF MSE player E2E (zero hls.js, ABR & 
 
     console.log(
       `NATIVE_MSE_E2E_METRICS sessions=${sessionPostCount} cmaf_reqs=${cmafRequests.length} ` +
-        `hls_m3u8=${hlsPlaylistRequests.length} final_res=${finalState.width}x${finalState.height} ` +
+        `cmaf_409=${cmafPreempted409} hls_m3u8=${hlsPlaylistRequests.length} ` +
+        `final_res=${finalState.width}x${finalState.height} ` +
         `final_time=${finalState.currentTime.toFixed(2)}s page_errors=${pageErrors.length}`,
     );
 
