@@ -656,6 +656,9 @@ func (h *HybridRunner) RunStreamFrames(ctx context.Context, req SegmentRequest, 
 	localBatch := 0
 	if br, ok := h.Local.(BatchRunner); ok {
 		localBatch = br.BatchSize()
+		if req.MaxBatchSegments > 0 && (localBatch == 0 || req.MaxBatchSegments < localBatch) {
+			localBatch = req.MaxBatchSegments
+		}
 	}
 	setActiveBatchSize(ctx, localBatch)
 	localReq := req

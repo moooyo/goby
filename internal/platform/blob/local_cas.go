@@ -1,6 +1,7 @@
 package blob
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -151,16 +152,66 @@ func (c *LocalCAS) blobPath(key string) string {
 	return filepath.Join(c.root, key[0:2], key[2:4], key)
 }
 
+// refreshLocked extends GC protection on a complete duplicate. A missing,
+// truncated or unrefreshable object must go through atomic publication.
+// The caller holds the shard lock shared with DeleteIfOlderThan.
+func (c *LocalCAS) refreshLocked(dst string, size int64) bool {
+	fi, err := os.Stat(dst)
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() != size {
+		return false
+	}
+	ts := c.now()
+	return os.Chtimes(dst, ts, ts) == nil
+}
+
 // Put streams r into a staging file under <root>/.tmp, computes its SHA-256 digest
 // while enforcing MaxBlobBytes, fsyncs and closes the staging file, and atomically
 // renames it into its 2-level sharded path (or drops the staging file if an identical
 // blob is already present).
+//
+// For *bytes.Reader inputs (used by in-memory media attachments such as subtitles,
+// fonts, and BIFs), Put first computes the bounded SHA-256 digest on a value copy
+// of the reader and checks for an existing committed blob under the per-shard lock,
+// avoiding temp-file writes and fsync on duplicates and reusing the precomputed
+// digest when staging new blobs.
 func (c *LocalCAS) Put(ctx context.Context, r io.Reader) (string, int64, error) {
 	if err := ctx.Err(); err != nil {
 		return "", 0, err
 	}
 	if r == nil {
 		return "", 0, errors.New("blob: nil reader")
+	}
+
+	hasher := sha256.New()
+	var key string
+	var precomputedSize int64
+	if br, ok := r.(*bytes.Reader); ok {
+		if br == nil {
+			return "", 0, errors.New("blob: nil reader")
+		}
+		if int64(br.Len()) > c.maxBlobBytes {
+			return "", 0, ErrTooLarge
+		}
+		probe := *br
+		written, err := copyWithContextAndLimit(ctx, hasher, &probe, c.maxBlobBytes)
+		if err != nil {
+			return "", 0, err
+		}
+		if err := ctx.Err(); err != nil {
+			return "", 0, err
+		}
+		key = hex.EncodeToString(hasher.Sum(nil))
+		mu := &c.shardMu[shardIndex(key)]
+		mu.Lock()
+		deduped := c.refreshLocked(c.blobPath(key), written)
+		mu.Unlock()
+		if deduped {
+			// Advance original reader to match the consumed probe cursor.
+			*br = probe
+			return key, written, nil
+		}
+
+		precomputedSize = written
 	}
 
 	tmpFile, err := os.CreateTemp(c.tmpDir, "put-*")
@@ -179,10 +230,16 @@ func (c *LocalCAS) Put(ctx context.Context, r io.Reader) (string, int64, error) 
 		}
 	}()
 
-	hasher := sha256.New()
-	written, err := copyWithContextAndLimit(ctx, io.MultiWriter(tmpFile, hasher), r, c.maxBlobBytes)
+	var dstW io.Writer = tmpFile
+	if key == "" {
+		dstW = io.MultiWriter(tmpFile, hasher)
+	}
+	written, err := copyWithContextAndLimit(ctx, dstW, r, c.maxBlobBytes)
 	if err != nil {
 		return "", 0, err
+	}
+	if key != "" && written != precomputedSize {
+		return "", 0, fmt.Errorf("blob: reader size changed during put: got %d, want %d", written, precomputedSize)
 	}
 	if err := ctx.Err(); err != nil {
 		return "", 0, err
@@ -195,7 +252,9 @@ func (c *LocalCAS) Put(ctx context.Context, r io.Reader) (string, int64, error) 
 		return "", 0, fmt.Errorf("blob: close temp file: %w", err)
 	}
 
-	key := hex.EncodeToString(hasher.Sum(nil))
+	if key == "" {
+		key = hex.EncodeToString(hasher.Sum(nil))
+	}
 	dst := c.blobPath(key)
 	shardDir := filepath.Dir(dst)
 
@@ -206,14 +265,9 @@ func (c *LocalCAS) Put(ctx context.Context, r io.Reader) (string, int64, error) 
 	mu.Lock()
 	defer mu.Unlock()
 
-	// Deduplicate if an identical blob already exists, refreshing its mtime so
-	// concurrent Mark-and-Sweep GC treats this re-referenced blob as in-flight.
-	if fi, err := os.Stat(dst); err == nil && fi.Mode().IsRegular() && fi.Size() == written {
-		ts := c.now()
-		if err := os.Chtimes(dst, ts, ts); err == nil {
-			return key, written, nil
-		}
-		// If the blob vanished concurrently (e.g., deleted externally), fall through and commit.
+	// Another writer may have committed while the file was staged.
+	if c.refreshLocked(dst, written) {
+		return key, written, nil
 	}
 
 	if err := os.MkdirAll(shardDir, 0o750); err != nil {

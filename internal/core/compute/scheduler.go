@@ -74,6 +74,7 @@ var (
 
 // SegmentRequest describes a deterministic CMAF init (-1) or media (>=0) segment request.
 type SegmentRequest struct {
+	SeekByTime      bool // time-addressed foreground demand; does not change cache keys
 	SessionID       int64
 	IntentRevision  int64 // monotonic per playback instance; 0 for unversioned callers
 	AssetID         int64
@@ -171,6 +172,9 @@ func (r SegmentRequest) normalized() (SegmentRequest, error) {
 	if r.GridDurationMS <= 0 {
 		r.GridDurationMS = defaultGridDurationMS
 	}
+	if r.SegmentIndex < 0 {
+		r.SeekByTime = false
+	}
 	return r, nil
 }
 
@@ -228,10 +232,21 @@ type peerSeqKey struct {
 // lane) independently of sessionState lifetime so removing an idle sessionState
 // entry never resets intent monotonicity.
 type laneIntentState struct {
-	intentRev  int64
-	stoppedRev int64
-	lastNodeID string
-	history    *list.Element
+	lastJumpAt    time.Time // cold, time-addressed starts only; bounded by intent history
+	lastJumpIndex int
+	intentRev     int64
+	stoppedRev    int64
+	lastNodeID    string
+	history       *list.Element
+}
+
+// Allow enough time to finish a software segment between jumps. Unlike
+// SeekBurstWindow (request debounce), this window bounds speculative work.
+func (st *laneIntentState) noteJump(now time.Time, index int) bool {
+	const window = 4 * time.Second
+	repeated := !st.lastJumpAt.IsZero() && now.Sub(st.lastJumpAt) < window && st.lastJumpIndex != index
+	st.lastJumpAt, st.lastJumpIndex = now, index
+	return repeated
 }
 
 // SchedulerStats captures point-in-time scheduler utilization and event counters.
@@ -275,6 +290,7 @@ type Scheduler struct {
 	pendingByStream map[streamIdentity]map[*sessionState]struct{}
 	starting        map[segcache.SegmentKey]chan struct{}
 	sessionBatches  map[sessionStreamKey]*batchTracker
+	batchLanes      map[sessionLaneKey]map[streamIdentity]struct{}
 	peerSeenSeq     map[peerSeqKey]uint64
 	intentStates    map[sessionLaneKey]laneIntentState
 	intentHistory   list.List
@@ -356,6 +372,7 @@ func NewScheduler(runner BackendRunner, cache segcache.Store, cfg SchedulerConfi
 		pendingByStream: make(map[streamIdentity]map[*sessionState]struct{}),
 		starting:        make(map[segcache.SegmentKey]chan struct{}),
 		sessionBatches:  make(map[sessionStreamKey]*batchTracker),
+		batchLanes:      make(map[sessionLaneKey]map[streamIdentity]struct{}),
 		peerSeenSeq:     make(map[peerSeqKey]uint64),
 		intentStates:    make(map[sessionLaneKey]laneIntentState),
 	}
@@ -974,10 +991,25 @@ func (s *Scheduler) streamSegment(
 		if startReq.SegmentIndex < 0 {
 			startReq.SegmentIndex = 0
 		}
-		// Snapshot cache hits outside s.mu in a single pass right before launch,
-		// then refine against in-flight peers under s.mu without doing I/O under lock.
+		// The first cold alias often starts a normal viewing run. Limit only
+		// repeated jumps on the same lane, not a producer already shared by
+		// other viewers. Unversioned demands have no reliable intent history.
+		if startReq.SeekByTime && s.defaultBatchSize() > 1 {
+			limit := true
+			if req.SessionID > 0 && req.IntentRevision > 0 {
+				state := s.intentStates[sess.laneKey]
+				limit = state.noteJump(time.Now(), req.SegmentIndex)
+				s.intentStates[sess.laneKey] = state
+			}
+			if limit {
+				startReq.MaxBatchSegments = 1
+			} else {
+				startReq.SeekByTime = false // record the normal prefetch window
+			}
+		}
+		// Probe the cache outside s.mu, then refine against in-flight peers.
 		var cacheLimit int
-		if b := s.defaultBatchSize(); b > 1 {
+		if b := s.effectiveBatchSize(startReq); b > 1 {
 			s.mu.Unlock()
 			cacheLimit = s.probeCacheBoundary(ctx, startReq, startReq.SegmentIndex, b)
 			s.mu.Lock()
@@ -1122,7 +1154,9 @@ func (s *Scheduler) releaseSession(sessionID int64, intentRevision int64) {
 			s.setIntentStateLocked(lKey, st)
 		}
 		appliedAny = true
-		s.cancelSessionPrefetchesForLaneLocked(sessionID, lane)
+		if canceledPF := s.cancelSessionPrefetchesForLaneLocked(sessionID, lane); len(canceledPF) > 0 {
+			oldStreams = append(oldStreams, canceledPF...)
+		}
 		sess, ok := s.sessions[lKey]
 		if !ok {
 			continue
@@ -1189,8 +1223,10 @@ func (s *Scheduler) DetachSessionLane(sessionID int64, trackOrLane string, inten
 		}
 		s.recordLocalIntentLocked(sessionID, lane, intentRevision)
 	}
-	s.cancelSessionPrefetchesForLaneLocked(sessionID, lane)
 	var oldStreams []*activeStream
+	if canceledPF := s.cancelSessionPrefetchesForLaneLocked(sessionID, lane); len(canceledPF) > 0 {
+		oldStreams = append(oldStreams, canceledPF...)
+	}
 	if sess, ok := s.sessions[lKey]; ok {
 		sess.gen++
 		close(sess.genCh)
@@ -1266,6 +1302,7 @@ func (s *Scheduler) Close() error {
 		}
 		delete(s.sessionBatches, k)
 	}
+	clear(s.batchLanes)
 	s.mu.Unlock()
 
 	if unsub != nil {

@@ -88,6 +88,7 @@ type InternalTranscodeParams struct {
 // TranscodeRequest describes one on-demand Tier 2 (audio_cmaf) or Tier 3
 // (window_cmaf) CMAF init or media segment generation request.
 type TranscodeRequest struct {
+	SeekByTime        bool   // explicit time jump, not part of the output identity
 	Mode              string // "audio_cmaf" | "window_cmaf"
 	Asset             AssetMeta
 	Backend           storage.Backend

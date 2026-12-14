@@ -32,6 +32,8 @@ type blockCacheKey struct {
 	mediaRev   int32
 	relPath    string // populated only when assetID == 0 to avoid test collisions
 	blockIndex int64
+	// Nonzero only for small direct probes, where blockIndex is a byte offset.
+	probeBytes int32
 }
 
 type blockCacheEntry struct {
@@ -79,7 +81,7 @@ type BlockReadAheadCache struct {
 }
 
 // NewBlockReadAheadCache creates a BlockReadAheadCache with fixed aligned block
-// size (default 2 MiB, capped at 8 MiB) and total byte budget (default 64 MiB).
+// size (default 2 MiB, capped at 8 MiB) and total byte budget (default 128 MiB).
 func NewBlockReadAheadCache(blockSize, maxBytes int64) *BlockReadAheadCache {
 	if blockSize <= 0 {
 		blockSize = DefaultBlockCacheBlockSize
@@ -140,7 +142,9 @@ func (c *BlockReadAheadCache) Close() error {
 		return nil
 	}
 	c.closeOnce.Do(func() {
+		c.mu.Lock()
 		c.closed.Store(true)
+		c.mu.Unlock()
 		c.cancel()
 		c.wg.Wait()
 		c.mu.Lock()
@@ -173,13 +177,6 @@ func (c *BlockReadAheadCache) get(key blockCacheKey) ([]byte, bool) {
 		return el.Value.(*blockCacheEntry).data, true
 	}
 	return nil, false
-}
-
-func (c *BlockReadAheadCache) has(key blockCacheKey) bool {
-	c.mu.Lock()
-	_, ok := c.items[key]
-	c.mu.Unlock()
-	return ok
 }
 
 func (c *BlockReadAheadCache) put(key blockCacheKey, data []byte) {
@@ -259,9 +256,11 @@ func (c *BlockReadAheadCache) getOrLoadBlockWith(
 			return data, nil
 		}
 		c.misses.Add(1)
-		blkStart := key.blockIndex * c.blockSize
-		blkLen := c.blockSize
-		if fileSize > 0 && blkStart+blkLen > fileSize {
+		blkStart, blkLen := key.blockIndex, int64(key.probeBytes)
+		if blkLen == 0 {
+			blkStart, blkLen = key.blockIndex*c.blockSize, c.blockSize
+		}
+		if fileSize > 0 && blkLen > fileSize-blkStart {
 			blkLen = fileSize - blkStart
 		}
 		if blkLen <= 0 {
@@ -270,6 +269,9 @@ func (c *BlockReadAheadCache) getOrLoadBlockWith(
 		data, err := load(loadCtx, blkStart, blkLen)
 		if err != nil {
 			return nil, err
+		}
+		if fileSize > 0 && int64(len(data)) != blkLen {
+			return nil, io.ErrUnexpectedEOF
 		}
 		if len(data) > 0 {
 			c.put(key, data)
@@ -348,7 +350,7 @@ func (c *BlockReadAheadCache) PrefetchRange(
 		if offset >= size {
 			return
 		}
-		if offset+length > size {
+		if length > size-offset {
 			length = size - offset
 		}
 	}
@@ -359,25 +361,26 @@ func (c *BlockReadAheadCache) PrefetchRange(
 	}
 
 	for blk := firstBlock; blk <= lastBlock; blk++ {
+		key := makeBlockKey(assetID, mediaRevision, relPath, blk)
+		// Serialize worker admission with Close: no positive Add after Wait.
+		c.mu.Lock()
 		if c.closed.Load() {
+			c.mu.Unlock()
 			return
 		}
-		key := makeBlockKey(assetID, mediaRevision, relPath, blk)
-		if c.has(key) {
+		if _, ok := c.items[key]; ok {
+			c.mu.Unlock()
 			continue
 		}
 		select {
 		case c.prefetchSem <- struct{}{}:
+			c.wg.Add(1)
+			c.mu.Unlock()
 		default:
-			// Prefetch workers saturated; skip cleanly without blocking caller.
-			return
-		}
-		if c.closed.Load() {
-			<-c.prefetchSem
+			c.mu.Unlock()
 			return
 		}
 		c.prefetches.Add(1)
-		c.wg.Add(1)
 		go func(k blockCacheKey) {
 			defer c.wg.Done()
 			defer func() { <-c.prefetchSem }()

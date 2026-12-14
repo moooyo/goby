@@ -187,6 +187,7 @@ func (a *Adapter) BuildSegmentRequest(ctx context.Context, req mediaplane.Transc
 		totalDurMS = req.Asset.DurationMS - req.Claims.SegmentStartMS
 	}
 	segReq := corecompute.SegmentRequest{
+		SeekByTime:      req.SeekByTime,
 		SessionID:       req.Claims.PlaybackSession(),
 		IntentRevision:  req.Claims.IntentRevision,
 		AssetID:         req.Asset.AssetID,

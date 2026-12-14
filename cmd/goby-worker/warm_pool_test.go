@@ -217,6 +217,21 @@ func runTestWarmHelperProcess() int {
 					fw := mediaframe.NewWriter(outFD)
 					_ = fw.WriteFrame(mediaframe.Header{Type: mediaframe.TypeInit, Flags: mediaframe.FlagVideo, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, initSeg)
 				}
+				// The control socket can close before the consumer reads the
+				// data pipe. In the recovery test, crash only after the parent
+				// confirms delivery, or a valid pre-output retry kills slot 2.
+				if path := os.Getenv(envWarmHelperAttemptFile); path != "" {
+					deadline := time.Now().Add(3 * time.Second)
+					for {
+						if _, err := os.Stat(path + ".init"); err == nil {
+							break
+						}
+						if time.Now().After(deadline) {
+							return 43
+						}
+						time.Sleep(time.Millisecond)
+					}
+				}
 				closeJobFDs()
 				return 42
 
@@ -1572,10 +1587,16 @@ func TestWarmPoolRecoversFullSlotsAfterFiveTransientStartupFailures(t *testing.T
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := pool.ExecuteWindowMediaFrames(ctx, makeWindowJob("crash-gpu-reset", inputModeRangeURL, 0, 2), nil, func(mediaframe.Header, []byte) error {
-		return nil
+	if err := pool.ExecuteWindowMediaFrames(ctx, makeWindowJob("crash-gpu-reset", inputModeRangeURL, 0, 2), nil, func(h mediaframe.Header, data []byte) error {
+		if h.Type != mediaframe.TypeInit || len(data) == 0 {
+			return errors.New("expected init from helper before crash")
+		}
+		return os.WriteFile(attemptFile+".init", nil, 0o600)
 	}); err == nil {
 		t.Fatal("expected error from crashed helper")
+	}
+	if _, err := os.Stat(attemptFile + ".init"); err != nil {
+		t.Fatal("helper crashed before init delivery")
 	}
 
 	// Pool must keep retrying with exponential backoff past the old 3-retry limit

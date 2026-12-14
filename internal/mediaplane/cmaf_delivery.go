@@ -186,7 +186,7 @@ func (s *Service) serveTranscodedCMAFSegment(
 			panic(http.ErrAbortHandler)
 		}
 		if shouldPutCache && len(cacheBuf) > 0 {
-			_ = s.segments.Put(partPutCtx, p.key, cacheBuf)
+			_ = segcache.PutOwned(partPutCtx, s.segments, p.key, cacheBuf)
 		}
 		if !headersWritten {
 			setCMAFSegmentHeaders(w, "MISS", p.segIndex, p.segCount, p.segEndMS)
@@ -624,6 +624,7 @@ func (s *Service) ServeHybridAudioSegment(
 				specPtr = &specCopy
 			}
 			req := TranscodeRequest{
+				SeekByTime:      isSeekAlias,
 				Mode:            TranscodeModeAudioCMAF,
 				Asset:           asset,
 				Backend:         backend,
@@ -727,7 +728,9 @@ func (s *Service) ServeTranscodeSegment(
 			if beErr != nil {
 				return TranscodeRequest{}, beErr
 			}
-			return s.buildTranscodeVideoRequest(computeCtx, asset, backend, claims, profile, trackKey, segIndex, startMS, durMS), nil
+			req := s.buildTranscodeVideoRequest(computeCtx, asset, backend, claims, profile, trackKey, segIndex, startMS, durMS)
+			req.SeekByTime = isSeekAlias
+			return req, nil
 		},
 	})
 }

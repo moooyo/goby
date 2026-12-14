@@ -222,6 +222,10 @@ func (s *Service) serveRemuxSegmentStreaming(
 			if int64(len(frag)) > p.admissionLimit-int64(len(cacheBuf)) {
 				shouldPutCache = false
 				cacheBuf = nil
+			} else if cacheBuf == nil && (meta.SegmentEstimatedBytes == 0 || meta.SegmentEstimatedBytes == int64(len(frag))) {
+				// A single-fragment segment is already a private, serialized
+				// buffer. Publish only after the whole stream succeeds.
+				cacheBuf = frag
 			} else {
 				if cacheBuf == nil && meta.SegmentEstimatedBytes > 0 && meta.SegmentEstimatedBytes <= p.admissionLimit {
 					cacheBuf = make([]byte, 0, int(meta.SegmentEstimatedBytes))
@@ -257,7 +261,7 @@ func (s *Service) serveRemuxSegmentStreaming(
 		return cmaf.ErrFallback{Reason: "segment_empty"}
 	}
 	if shouldPutCache && len(cacheBuf) > 0 {
-		_ = s.segments.Put(context.WithoutCancel(ctx), p.key, cacheBuf)
+		_ = segcache.PutOwned(context.WithoutCancel(ctx), s.segments, p.key, cacheBuf)
 	}
 
 	if s.blockCache != nil && p.segIndex+1 < p.segCount && !p.isSeekAlias && r != nil && r.Method == http.MethodGet {
@@ -375,7 +379,7 @@ func (s *Service) serveRemuxRawAudioStreaming(
 		return cmaf.ErrFallback{Reason: "segment_empty"}
 	}
 	if shouldPutCache && len(cacheBuf) > 0 {
-		_ = s.segments.Put(context.WithoutCancel(ctx), p.key, cacheBuf)
+		_ = segcache.PutOwned(context.WithoutCancel(ctx), s.segments, p.key, cacheBuf)
 	}
 
 	if s.blockCache != nil && p.segIndex+1 < p.segCount && !p.isSeekAlias && r != nil && r.Method == http.MethodGet {

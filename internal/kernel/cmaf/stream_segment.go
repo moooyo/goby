@@ -104,7 +104,8 @@ func (idx *MultiAudioIndex) EstimateRawAudioSegmentBytes(audioPos int, seg Segme
 
 // StreamVideoMediaSegmentWithBudget demuxes, normalizes, and emits bounded
 // atomic single-track (track_ID = 1) CMAF fragments progressively via emit
-// without holding the entire segment's sample payloads in memory.
+// without holding the entire segment's sample payloads in memory. Each emitted
+// fragment has its own backing array; emit may retain it for immutable caching.
 //
 // Container offsets, MKV B-frame reorder depth, and per-box limits are
 // validated before emit is invoked for fragment 0 so deterministic packaging
@@ -145,7 +146,8 @@ func (idx *MultiAudioIndex) StreamVideoMediaSegmentWithBudget(
 
 // StreamAudioMediaSegmentWithBudget demuxes, normalizes, and emits bounded
 // atomic single-track (track_ID = 1) CMAF audio fragments progressively via
-// emit without materializing the full segment in memory.
+// emit without materializing the full segment in memory. As for video, each
+// emitted fragment has its own backing array and may be retained.
 func (idx *MultiAudioIndex) StreamAudioMediaSegmentWithBudget(
 	r io.ReaderAt,
 	audioPos int,

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"sync"
 	"time"
 )
 
@@ -164,10 +165,19 @@ func IsValidKey(key string) bool {
 	return true
 }
 
+var copyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 32*1024)
+		return &b
+	},
+}
+
 // copyWithContextAndLimit copies src into dst while checking ctx cancellation and
 // enforcing a hard maxBytes ceiling.
 func copyWithContextAndLimit(ctx context.Context, dst io.Writer, src io.Reader, maxBytes int64) (int64, error) {
-	buf := make([]byte, 32*1024)
+	bufPtr := copyBufPool.Get().(*[]byte)
+	defer copyBufPool.Put(bufPtr)
+	buf := *bufPtr
 	var total int64
 	for {
 		if err := ctx.Err(); err != nil {

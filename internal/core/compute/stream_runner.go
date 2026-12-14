@@ -476,6 +476,7 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 			seg.totalSize += len(chunk)
 		}
 		var completeBytes []byte
+		assembled := len(seg.parts) > 1
 		switch len(seg.parts) {
 		case 0:
 		case 1:
@@ -497,7 +498,15 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 
 		key := req.CacheKey(segIdx)
 		if len(completeBytes) > 0 {
-			if err := s.cache.Put(context.WithoutCancel(st.ctx), key, completeBytes); err != nil {
+			putCtx := context.WithoutCancel(st.ctx)
+			var err error
+			if assembled {
+				err = segcache.PutOwned(putCtx, s.cache, key, completeBytes)
+			} else {
+				// A single part still aliases the runner and live subscribers.
+				err = s.cache.Put(putCtx, key, completeBytes)
+			}
+			if err != nil {
 				return err
 			}
 			s.mu.Lock()
@@ -526,10 +535,12 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 
 		curBatch = int(st.batchSize.Load())
 		if curBatch > 0 {
-			if !recordedBatch && req.SessionID > 0 {
+			if !recordedBatch && req.SessionID > 0 && !req.SeekByTime {
 				recordedBatch = true
 				s.mu.Lock()
-				s.recordBatchWindowLocked(req.SessionID, st.streamKey, st.startSeg, curBatch, req.IntentRevision)
+				if st.isAttachedOwner() {
+					s.recordBatchWindowLocked(req.SessionID, st.streamKey, st.startSeg, curBatch, req.IntentRevision)
+				}
 				s.mu.Unlock()
 			}
 			// Short-batch mode: stop early if the very next segment in the batch
@@ -655,6 +666,38 @@ func (s *Scheduler) finishStream(st *activeStream, runErr error) {
 	close(st.done)
 }
 
+// Cancellation is on the seek path. Index only the affected session/lane,
+// not every viewer in the process. Both mutations require s.mu.
+func (s *Scheduler) addBatchLocked(k sessionStreamKey, bt *batchTracker) bool {
+	if _, exists := s.sessionBatches[k]; !exists && len(s.sessionBatches) >= maxSessionBatchTrackers {
+		for old, tracker := range s.sessionBatches {
+			if len(tracker.cancels) == 0 {
+				s.removeBatchLocked(old)
+				break
+			}
+		}
+		if len(s.sessionBatches) >= maxSessionBatchTrackers {
+			return false
+		}
+	}
+	lane := sessionLaneKey{sessionID: k.sessionID, lane: sessionLaneForTrack(k.streamKey.track)}
+	if s.batchLanes[lane] == nil {
+		s.batchLanes[lane] = make(map[streamIdentity]struct{})
+	}
+	s.batchLanes[lane][k.streamKey] = struct{}{}
+	s.sessionBatches[k] = bt
+	return true
+}
+
+func (s *Scheduler) removeBatchLocked(k sessionStreamKey) {
+	delete(s.sessionBatches, k)
+	lane := sessionLaneKey{sessionID: k.sessionID, lane: sessionLaneForTrack(k.streamKey.track)}
+	delete(s.batchLanes[lane], k.streamKey)
+	if len(s.batchLanes[lane]) == 0 {
+		delete(s.batchLanes, lane)
+	}
+}
+
 func (s *Scheduler) recordBatchWindowLocked(sessionID int64, sKey streamIdentity, batchStart, batchLen int, intentRev int64) {
 	if sessionID <= 0 || batchLen <= 0 || s.closed {
 		return
@@ -662,22 +705,14 @@ func (s *Scheduler) recordBatchWindowLocked(sessionID int64, sKey streamIdentity
 	k := sessionStreamKey{sessionID: sessionID, streamKey: sKey}
 	bt := s.sessionBatches[k]
 	if bt == nil {
-		if len(s.sessionBatches) >= maxSessionBatchTrackers {
-			for evictKey, evictBT := range s.sessionBatches {
-				if len(evictBT.cancels) == 0 {
-					delete(s.sessionBatches, evictKey)
-					break
-				}
-			}
-		}
 		bt = &batchTracker{
 			batchStart:      batchStart,
 			batchLen:        batchLen,
 			prefetchedStart: -1,
 			intentRev:       intentRev,
-			cancels:         make(map[uint64]context.CancelFunc),
+			cancels:         make(map[uint64]func() *activeStream),
 		}
-		s.sessionBatches[k] = bt
+		s.addBatchLocked(k, bt)
 		return
 	}
 	if intentRev > 0 && bt.intentRev > intentRev {
@@ -685,6 +720,7 @@ func (s *Scheduler) recordBatchWindowLocked(sessionID int64, sKey streamIdentity
 	}
 	if intentRev > bt.intentRev {
 		bt.intentRev = intentRev
+		bt.windowGen++
 	}
 	if batchStart != bt.batchStart {
 		// Only overwrite batchStart when advancing to a non-prefetched cold/seek batch,
@@ -692,39 +728,35 @@ func (s *Scheduler) recordBatchWindowLocked(sessionID int64, sKey streamIdentity
 		if bt.prefetchedStart != batchStart {
 			bt.batchStart = batchStart
 			bt.prefetchedStart = -1
+			bt.windowGen++
 		}
 	}
-	bt.batchLen = batchLen
-}
-
-func (s *Scheduler) cancelSessionPrefetchesLocked(sessionID int64) {
-	if sessionID <= 0 {
-		return
-	}
-	for k, bt := range s.sessionBatches {
-		if k.sessionID != sessionID {
-			continue
-		}
-		for _, cancelFn := range bt.cancels {
-			cancelFn()
-		}
-		delete(s.sessionBatches, k)
+	if bt.batchLen != batchLen {
+		bt.batchLen = batchLen
+		bt.windowGen++
 	}
 }
 
-func (s *Scheduler) cancelSessionPrefetchesForLaneLocked(sessionID int64, lane string) {
+func (s *Scheduler) cancelSessionPrefetchesForLaneLocked(sessionID int64, lane string) []*activeStream {
 	if sessionID <= 0 {
-		return
+		return nil
 	}
-	for k, bt := range s.sessionBatches {
-		if k.sessionID != sessionID || sessionLaneForTrack(k.streamKey.track) != lane {
+	var canceled []*activeStream
+	for stream := range s.batchLanes[sessionLaneKey{sessionID: sessionID, lane: lane}] {
+		k := sessionStreamKey{sessionID: sessionID, streamKey: stream}
+		bt := s.sessionBatches[k]
+		if bt == nil {
+			s.removeBatchLocked(k)
 			continue
 		}
 		for _, cancelFn := range bt.cancels {
-			cancelFn()
+			if st := cancelFn(); st != nil {
+				canceled = append(canceled, st)
+			}
 		}
-		delete(s.sessionBatches, k)
+		s.removeBatchLocked(k)
 	}
+	return canceled
 }
 
 func (s *Scheduler) cancelObsoleteSessionPrefetchesLocked(sessionID int64, lane string, sKey streamIdentity, targetSeg int, intentRev int64) bool {
@@ -732,8 +764,11 @@ func (s *Scheduler) cancelObsoleteSessionPrefetchesLocked(sessionID int64, lane 
 		return false
 	}
 	canceledAny := false
-	for k, bt := range s.sessionBatches {
-		if k.sessionID != sessionID || sessionLaneForTrack(k.streamKey.track) != lane {
+	for stream := range s.batchLanes[sessionLaneKey{sessionID: sessionID, lane: lane}] {
+		k := sessionStreamKey{sessionID: sessionID, streamKey: stream}
+		bt := s.sessionBatches[k]
+		if bt == nil {
+			s.removeBatchLocked(k)
 			continue
 		}
 		if intentRev > 0 && bt.intentRev > intentRev {
@@ -747,7 +782,7 @@ func (s *Scheduler) cancelObsoleteSessionPrefetchesLocked(sessionID int64, lane 
 			cancelFn()
 			canceledAny = true
 		}
-		delete(s.sessionBatches, k)
+		s.removeBatchLocked(k)
 	}
 	return canceledAny
 }
@@ -756,8 +791,11 @@ func (s *Scheduler) cancelSessionPrefetchesByKeyLocked(sessionID int64, lane str
 	if sessionID <= 0 {
 		return
 	}
-	for k, bt := range s.sessionBatches {
-		if k.sessionID != sessionID || sessionLaneForTrack(k.streamKey.track) != lane {
+	for stream := range s.batchLanes[sessionLaneKey{sessionID: sessionID, lane: lane}] {
+		k := sessionStreamKey{sessionID: sessionID, streamKey: stream}
+		bt := s.sessionBatches[k]
+		if bt == nil {
+			s.removeBatchLocked(k)
 			continue
 		}
 		if intentRev > 0 && bt.intentRev > intentRev {
@@ -770,12 +808,12 @@ func (s *Scheduler) cancelSessionPrefetchesByKeyLocked(sessionID int64, lane str
 		for _, cancelFn := range bt.cancels {
 			cancelFn()
 		}
-		delete(s.sessionBatches, k)
+		s.removeBatchLocked(k)
 	}
 }
 
 func (s *Scheduler) maybePrefetchNextBatch(req SegmentRequest, sKey streamIdentity) {
-	if req.SessionID <= 0 || req.SegmentIndex < 0 {
+	if req.SeekByTime || req.SessionID <= 0 || req.SegmentIndex < 0 {
 		return
 	}
 
@@ -814,11 +852,15 @@ func (s *Scheduler) maybePrefetchNextBatch(req SegmentRequest, sKey streamIdenti
 			batchLen:        bLen,
 			prefetchedStart: -1,
 			intentRev:       req.IntentRevision,
-			cancels:         make(map[uint64]context.CancelFunc),
+			cancels:         make(map[uint64]func() *activeStream),
 		}
-		s.sessionBatches[k] = bt
+		if !s.addBatchLocked(k, bt) {
+			s.mu.Unlock()
+			return
+		}
 	} else if req.IntentRevision > bt.intentRev {
 		bt.intentRev = req.IntentRevision
+		bt.windowGen++
 	}
 	batchLen := bt.batchLen
 	if batchLen <= 0 {
@@ -834,9 +876,11 @@ func (s *Scheduler) maybePrefetchNextBatch(req SegmentRequest, sKey streamIdenti
 		}
 		bt.batchStart = req.SegmentIndex
 		bt.prefetchedStart = -1
+		bt.windowGen++
 	} else if req.SegmentIndex >= bt.batchStart+batchLen {
 		if req.SegmentIndex < bt.batchStart+2*batchLen {
 			bt.batchStart += batchLen
+			bt.windowGen++
 		} else {
 			for id, cancelFn := range bt.cancels {
 				cancelFn()
@@ -844,6 +888,7 @@ func (s *Scheduler) maybePrefetchNextBatch(req SegmentRequest, sKey streamIdenti
 			}
 			bt.batchStart = req.SegmentIndex
 			bt.prefetchedStart = -1
+			bt.windowGen++
 		}
 	}
 
@@ -853,6 +898,10 @@ func (s *Scheduler) maybePrefetchNextBatch(req SegmentRequest, sKey streamIdenti
 		return
 	}
 
+	origBT := bt
+	origBatchStart := bt.batchStart
+	origIntentRev := bt.intentRev
+	origWindowGen := bt.windowGen
 	nextStart := bt.batchStart + batchLen
 	windowEnd := nextStart + batchLen
 	if len(req.SegmentSchedule) > 0 {
@@ -885,7 +934,7 @@ func (s *Scheduler) maybePrefetchNextBatch(req SegmentRequest, sKey streamIdenti
 		return
 	}
 	bt = s.sessionBatches[k]
-	if bt == nil || bt.prefetchedStart == nextStart {
+	if bt != origBT || bt.windowGen != origWindowGen || bt.batchStart != origBatchStart || bt.batchLen != batchLen || bt.intentRev != origIntentRev || bt.prefetchedStart == nextStart {
 		s.mu.Unlock()
 		return
 	}
@@ -906,13 +955,20 @@ func (s *Scheduler) maybePrefetchNextBatch(req SegmentRequest, sKey streamIdenti
 	s.prefetchSeq++
 	pfID := s.prefetchSeq
 	bt.prefetchedStart = nextStart
-	bt.cancels[pfID] = pfCancel
+	bt.cancels[pfID] = func() *activeStream {
+		pfCancel()
+		return nil
+	}
+	// Account for the reservation before Close can begin waiting. Even a
+	// cache hit or a rejected permit must retire the reservation.
+	s.wg.Add(1)
 	s.mu.Unlock()
 
 	cleanupPrefetch := func(resetMark bool) {
+		defer s.wg.Done()
 		pfCancel()
 		s.mu.Lock()
-		if curBT := s.sessionBatches[k]; curBT != nil {
+		if curBT := s.sessionBatches[k]; curBT == origBT {
 			delete(curBT.cancels, pfID)
 			if resetMark && curBT.prefetchedStart == nextStart {
 				curBT.prefetchedStart = -1
@@ -935,18 +991,18 @@ func (s *Scheduler) maybePrefetchNextBatch(req SegmentRequest, sKey streamIdenti
 	}
 
 	prefetchReq := cloneRequestForSegment(req, nextStart)
-
-	s.wg.Add(1)
 	go func() {
 		defer func() {
 			<-s.prefetchSem
 			cleanupPrefetch(false)
-			s.wg.Done()
 		}()
 
+		if pfCtx.Err() != nil {
+			return
+		}
 		if !s.acquirePrefetchSlot() {
 			s.mu.Lock()
-			if curBT := s.sessionBatches[k]; curBT != nil && curBT.prefetchedStart == nextStart {
+			if curBT := s.sessionBatches[k]; curBT == origBT && curBT.prefetchedStart == nextStart {
 				curBT.prefetchedStart = -1
 			}
 			s.mu.Unlock()
@@ -971,7 +1027,7 @@ func (s *Scheduler) maybePrefetchNextBatch(req SegmentRequest, sKey streamIdenti
 		}
 
 		s.mu.Lock()
-		if s.closed || pfCtx.Err() != nil ||
+		if s.closed || pfCtx.Err() != nil || s.sessionBatches[k] != origBT ||
 			(req.IntentRevision > 0 && s.isStaleLocalIntentLocked(req.SessionID, lane, req.IntentRevision)) ||
 			s.findCoveringPeerLocked(sKey, nextStart, nil) != nil {
 			s.mu.Unlock()
@@ -987,13 +1043,13 @@ func (s *Scheduler) maybePrefetchNextBatch(req SegmentRequest, sKey streamIdenti
 		st.isPrefetch = true
 		st.holdsSlot = true
 		slotReleased = true
-		if curBT := s.sessionBatches[k]; curBT != nil {
-			curBT.cancels[pfID] = func() {
-				pfCancel()
-				if st.detachPrefetch() {
-					st.cancel()
-				}
+		origBT.cancels[pfID] = func() *activeStream {
+			pfCancel()
+			if st.detachPrefetch() {
+				st.cancel()
+				return st
 			}
+			return nil
 		}
 		if b := s.effectiveBatchSize(prefetchReq); b > 0 {
 			st.batchSize.Store(int32(b))

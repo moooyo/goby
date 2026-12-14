@@ -865,3 +865,344 @@ func TestGCPinningProtectsBlobsAndCleansUpExpiredPins(t *testing.T) {
 		}
 	})
 }
+
+type cancelAfterNContext struct {
+	context.Context
+	limit int
+	calls int
+}
+
+func (c *cancelAfterNContext) Err() error {
+	c.calls++
+	if c.calls > c.limit {
+		return context.Canceled
+	}
+	return nil
+}
+
+func TestLocalCASPutBytesReaderDedupSkipsTempFileAndPreservesSemantics(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	base := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	curNow := base
+
+	cas, err := blob.NewLocalCAS(root, blob.WithClock(func() time.Time { return curNow }))
+	if err != nil {
+		t.Fatalf("NewLocalCAS: %v", err)
+	}
+
+	payload := bytes.Repeat([]byte("embedded-ass-font-and-subtitle-data-"), 4096) // ~144 KiB
+	wantKey := sha256Hex(payload)
+	key, size, err := cas.Put(ctx, bytes.NewReader(payload))
+	if err != nil {
+		t.Fatalf("seed Put: %v", err)
+	}
+	if key != wantKey || size != int64(len(payload)) {
+		t.Fatalf("seed Put = (%q, %d), want (%q, %d)", key, size, wantKey, len(payload))
+	}
+
+	// Age the committed blob so mtime refresh is directly observable.
+	blobPath := filepath.Join(root, key[0:2], key[2:4], key)
+	oldTime := base.Add(-48 * time.Hour)
+	if err := os.Chtimes(blobPath, oldTime, oldTime); err != nil {
+		t.Fatalf("Chtimes old: %v", err)
+	}
+
+	// Remove .tmp so any temp-file staging attempt fails deterministically
+	// (even when tests run as root).
+	tmpDir := filepath.Join(root, ".tmp")
+	if err := os.RemoveAll(tmpDir); err != nil {
+		t.Fatalf("RemoveAll(.tmp): %v", err)
+	}
+	t.Cleanup(func() {
+		_ = os.MkdirAll(tmpDir, 0o750)
+	})
+
+	// Duplicate *bytes.Reader must succeed without touching .tmp, refresh mtime,
+	// and consume the reader to EOF.
+	curNow = base.Add(1 * time.Hour)
+	br := bytes.NewReader(payload)
+	gotKey, gotSize, err := cas.Put(ctx, br)
+	if err != nil {
+		t.Fatalf("duplicate *bytes.Reader Put failed (should not touch .tmp): %v", err)
+	}
+	if gotKey != wantKey || gotSize != int64(len(payload)) {
+		t.Fatalf("Put = (%q, %d), want (%q, %d)", gotKey, gotSize, wantKey, len(payload))
+	}
+	if br.Len() != 0 {
+		t.Fatalf("bytes.Reader not fully consumed: remaining = %d, want 0", br.Len())
+	}
+	info, err := cas.Stat(ctx, wantKey)
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	if !info.ModTime.Equal(curNow) {
+		t.Fatalf("ModTime = %v, want refreshed %v", info.ModTime, curNow)
+	}
+
+	// Streaming path must still require .tmp staging (preserving streaming path).
+	if _, _, err := cas.Put(ctx, struct{ io.Reader }{bytes.NewReader(payload)}); err == nil {
+		t.Fatal("expected streaming Put to fail when .tmp is absent")
+	}
+
+	// New *bytes.Reader blob must fail cleanly when .tmp is absent without committing.
+	newPayload := []byte("brand-new-blob-requiring-staging")
+	if _, _, err := cas.Put(ctx, bytes.NewReader(newPayload)); err == nil {
+		t.Fatal("expected new *bytes.Reader Put to fail when .tmp is absent")
+	}
+	if _, err := cas.Stat(ctx, sha256Hex(newPayload)); !errors.Is(err, blob.ErrNotFound) {
+		t.Fatalf("new blob should not exist after failed staging, Stat err = %v", err)
+	}
+}
+
+func TestLocalCASPutBytesReaderPartialCursorSeekAndFallback(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	base := time.Date(2026, 12, 15, 11, 0, 0, 0, time.UTC)
+	curNow := base
+
+	cas, err := blob.NewLocalCAS(root, blob.WithClock(func() time.Time { return curNow }))
+	if err != nil {
+		t.Fatalf("NewLocalCAS: %v", err)
+	}
+
+	prefix := []byte("PREFIX:")
+	suffix := []byte("actual-attachment-payload-bytes")
+	full := append(append([]byte(nil), prefix...), suffix...)
+	wantKey := sha256Hex(suffix)
+
+	// 1. Partially consumed *bytes.Reader (new blob) -> stores only suffix, consumes to EOF.
+	br1 := bytes.NewReader(full)
+	discard := make([]byte, len(prefix))
+	if _, err := io.ReadFull(br1, discard); err != nil {
+		t.Fatalf("ReadFull(br1): %v", err)
+	}
+	key, size, err := cas.Put(ctx, br1)
+	if err != nil {
+		t.Fatalf("Put partial bytes.Reader (new): %v", err)
+	}
+	if key != wantKey || size != int64(len(suffix)) || br1.Len() != 0 {
+		t.Fatalf("partial bytes.Reader (new) = (%q, %d, rem=%d), want (%q, %d, rem=0)", key, size, br1.Len(), wantKey, len(suffix))
+	}
+
+	// 2. Partially consumed *bytes.Reader (dedup hit) -> refreshes mtime, consumes to EOF.
+	curNow = base.Add(15 * time.Minute)
+	br2 := bytes.NewReader(full)
+	if _, err := io.ReadFull(br2, discard); err != nil {
+		t.Fatalf("ReadFull(br2): %v", err)
+	}
+	key2, size2, err := cas.Put(ctx, br2)
+	if err != nil {
+		t.Fatalf("Put partial bytes.Reader (dedup): %v", err)
+	}
+	if key2 != wantKey || size2 != int64(len(suffix)) || br2.Len() != 0 {
+		t.Fatalf("partial bytes.Reader (dedup) = (%q, %d, rem=%d), want (%q, %d, rem=0)", key2, size2, br2.Len(), wantKey, len(suffix))
+	}
+	info, err := cas.Stat(ctx, wantKey)
+	if err != nil || !info.ModTime.Equal(curNow) {
+		t.Fatalf("Stat after dedup = (%+v, %v), want ModTime %v", info, err, curNow)
+	}
+
+	// 3. Seeked past EOF -> empty blob, both new and dedup.
+	pastEOF := bytes.NewReader(full)
+	if _, err := pastEOF.Seek(int64(len(full)+50), io.SeekStart); err != nil {
+		t.Fatalf("Seek past EOF: %v", err)
+	}
+	emptyKey, emptySize, err := cas.Put(ctx, pastEOF)
+	if err != nil {
+		t.Fatalf("Put seeked past EOF: %v", err)
+	}
+	if emptyKey != sha256Hex(nil) || emptySize != 0 || pastEOF.Len() != 0 {
+		t.Fatalf("seeked past EOF = (%q, %d, rem=%d), want (%q, 0, rem=0)", emptyKey, emptySize, pastEOF.Len(), sha256Hex(nil))
+	}
+
+	// 4. Corrupt/truncated existing file on disk -> fast path sees size mismatch and falls back to staging + atomic replace.
+	blobPath := filepath.Join(root, wantKey[0:2], wantKey[2:4], wantKey)
+	if err := os.WriteFile(blobPath, []byte("bad"), 0o600); err != nil {
+		t.Fatalf("corrupt existing blob: %v", err)
+	}
+	repairedKey, repairedSize, err := cas.Put(ctx, bytes.NewReader(suffix))
+	if err != nil {
+		t.Fatalf("Put fallback repair: %v", err)
+	}
+	if repairedKey != wantKey || repairedSize != int64(len(suffix)) {
+		t.Fatalf("repaired = (%q, %d), want (%q, %d)", repairedKey, repairedSize, wantKey, len(suffix))
+	}
+	raw, err := os.ReadFile(blobPath)
+	if err != nil || !bytes.Equal(raw, suffix) {
+		t.Fatalf("repaired content = (%q, %v), want %q", raw, err, suffix)
+	}
+
+	// 5. Typed-nil *bytes.Reader and untyped nil return error without panicking.
+	var nilBR *bytes.Reader
+	for _, nr := range []io.Reader{nil, nilBR} {
+		if _, _, err := cas.Put(ctx, nr); err == nil {
+			t.Fatalf("expected error for nil reader %T", nr)
+		}
+	}
+}
+
+func TestLocalCASPutBytesReaderLimitsAndMidStreamCancel(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	const limit int64 = 128
+
+	cas, err := blob.NewLocalCAS(root, blob.WithMaxBlobBytes(limit))
+	if err != nil {
+		t.Fatalf("NewLocalCAS: %v", err)
+	}
+
+	exact := bytes.Repeat([]byte("e"), int(limit))
+	oversize := bytes.Repeat([]byte("o"), int(limit)+1)
+
+	readers := []struct {
+		name  string
+		makeR func([]byte) io.Reader
+	}{
+		{"bytes_reader", func(b []byte) io.Reader { return bytes.NewReader(b) }},
+		{"stream_reader", func(b []byte) io.Reader { return struct{ io.Reader }{bytes.NewReader(b)} }},
+	}
+	for _, tc := range readers {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, sz, err := cas.Put(ctx, tc.makeR(exact)); err != nil || sz != limit {
+				t.Fatalf("exact Put = (%d, %v), want (%d, nil)", sz, err, limit)
+			}
+			if _, _, err := cas.Put(ctx, tc.makeR(oversize)); !errors.Is(err, blob.ErrTooLarge) {
+				t.Fatalf("oversize Put err = %v, want ErrTooLarge", err)
+			}
+			// Pre-canceled context takes precedence over ErrTooLarge.
+			canceled, cancel := context.WithCancel(ctx)
+			cancel()
+			if _, _, err := cas.Put(canceled, tc.makeR(oversize)); !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled oversize Put err = %v, want context.Canceled", err)
+			}
+		})
+	}
+
+	// Deterministic mid-operation cancellation across ctx.Err() checkpoints
+	// during both probe hashing and staging write.
+	cancelRoot := t.TempDir()
+	cancelCAS, err := blob.NewLocalCAS(cancelRoot)
+	if err != nil {
+		t.Fatalf("NewLocalCAS(cancel): %v", err)
+	}
+	large := bytes.Repeat([]byte("chunk-cancel-payload-"), 12000) // ~252 KiB (multiple 32 KiB reads)
+
+	for _, tc := range readers {
+		t.Run("mid_cancel_"+tc.name, func(t *testing.T) {
+			sawCancel := false
+			for checkLimit := 1; checkLimit <= 20; checkLimit++ {
+				unique := append([]byte(fmt.Sprintf("%s%08d", tc.name, checkLimit)), large...)
+				wantKey := sha256Hex(unique)
+				cctx := &cancelAfterNContext{Context: context.Background(), limit: checkLimit}
+				_, _, err := cancelCAS.Put(cctx, tc.makeR(unique))
+				if err != nil {
+					if !errors.Is(err, context.Canceled) {
+						t.Fatalf("checkLimit=%d err = %v, want context.Canceled", checkLimit, err)
+					}
+					sawCancel = true
+					if _, serr := cancelCAS.Stat(ctx, wantKey); !errors.Is(serr, blob.ErrNotFound) {
+						t.Fatalf("checkLimit=%d canceled blob should not be committed, Stat err = %v", checkLimit, serr)
+					}
+				}
+				entries, rerr := os.ReadDir(filepath.Join(cancelRoot, ".tmp"))
+				if rerr != nil {
+					t.Fatalf("ReadDir(.tmp): %v", rerr)
+				}
+				if len(entries) != 0 {
+					t.Fatalf("checkLimit=%d leaked %d files in .tmp", checkLimit, len(entries))
+				}
+			}
+			if !sawCancel {
+				t.Fatalf("expected at least one mid-operation cancellation for %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestLocalCASPutBytesReaderConcurrentGCFallbackRace(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	gcNow := time.Now().UTC()
+
+	cas, err := blob.NewLocalCAS(root, blob.WithClock(func() time.Time { return gcNow }), blob.WithMinGracePeriod(0))
+	if err != nil {
+		t.Fatalf("NewLocalCAS: %v", err)
+	}
+
+	payload := bytes.Repeat([]byte("shared-font-race-payload-"), 2048) // ~50 KiB
+	key, _, err := cas.Put(ctx, bytes.NewReader(payload))
+	if err != nil {
+		t.Fatalf("seed Put: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	errCh := make(chan error, 16)
+
+	for w := 0; w < 4; w++ {
+		w := w
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				gotKey, gotSize, perr := cas.Put(ctx, bytes.NewReader(payload))
+				if perr != nil {
+					errCh <- fmt.Errorf("worker %d Put: %w", w, perr)
+					return
+				}
+				if gotKey != key || gotSize != int64(len(payload)) {
+					errCh <- fmt.Errorf("worker %d Put mismatch: (%q, %d)", w, gotKey, gotSize)
+					return
+				}
+			}
+		}()
+	}
+
+	// Concurrently delete and run MarkAndSweep while workers exercise both
+	// fast-path dedup and fallback temp-file staging+commit.
+	for i := 0; i < 16; i++ {
+		if err := cas.Delete(ctx, key); err != nil && !errors.Is(err, blob.ErrNotFound) {
+			close(stop)
+			wg.Wait()
+			t.Fatalf("Delete iter %d: %v", i, err)
+		}
+		if _, err := blob.MarkAndSweep(ctx, cas, map[string]struct{}{}, gcNow.Add(time.Hour), time.Millisecond); err != nil {
+			close(stop)
+			wg.Wait()
+			t.Fatalf("MarkAndSweep iter %d: %v", i, err)
+		}
+	}
+
+	close(stop)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	if _, _, err := cas.Put(ctx, bytes.NewReader(payload)); err != nil {
+		t.Fatalf("final Put: %v", err)
+	}
+	rc, sz, err := cas.Get(ctx, key)
+	if err != nil {
+		t.Fatalf("final Get: %v", err)
+	}
+	got, err := io.ReadAll(rc)
+	_ = rc.Close()
+	if err != nil || sz != int64(len(payload)) || !bytes.Equal(got, payload) {
+		t.Fatalf("final content mismatch: size=%d err=%v", sz, err)
+	}
+	entries, err := os.ReadDir(filepath.Join(root, ".tmp"))
+	if err != nil {
+		t.Fatalf("ReadDir(.tmp): %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected empty .tmp after concurrent race, found %d files", len(entries))
+	}
+}

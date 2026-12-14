@@ -147,7 +147,7 @@ impl MediaFrameMuxSink {
         }
     }
 
-    fn resolve_seg_index(&self, start_us: i64) -> u32 {
+    fn resolve_seg_index(&self, start_us: i64, is_idr: bool) -> u32 {
         if !self.cfg.schedule.is_empty() {
             for (i, slot) in self.cfg.schedule.iter().enumerate() {
                 let end_us = slot.end_ms.saturating_mul(1000);
@@ -159,7 +159,26 @@ impl MediaFrameMuxSink {
             }
         }
         let grid_us = self.cfg.grid_duration_ms.max(1000) * 1000;
-        (start_us.max(0) / grid_us) as u32
+        let slot = (start_us.max(0) / grid_us) as u32;
+        if self.cfg.track_flags & FLAG_VIDEO == 0 {
+            return slot;
+        }
+        // The encoder forces a closed GOP at each grid boundary, but rebasing
+        // the first DTS to the seek anchor can shift the next IDR slightly
+        // before the boundary. Never split the GOP at a later non-IDR part.
+        let Some(current) = self.current_seg else {
+            return slot.max(self.cfg.start_segment);
+        };
+        // Allow one frame at 12 fps; an unrelated mid-grid IDR stays in place.
+        // Do not change tfdt, advance on a non-IDR early, or move backwards
+        // if a very short next part still falls before the nominal boundary.
+        if is_idr && slot == current {
+            let next_grid_us = (i64::from(current) + 1).saturating_mul(grid_us);
+            if next_grid_us.saturating_sub(start_us) <= 83_334 {
+                return current.saturating_add(1);
+            }
+        }
+        current.max(slot)
     }
 
     /// Feeds raw fMP4 bytes from libavformat and writes completed mediaframe.v1
@@ -283,7 +302,7 @@ impl MediaFrameMuxSink {
                             raw_us
                         };
 
-                        let seg_index = self.resolve_seg_index(start_us);
+                        let seg_index = self.resolve_seg_index(start_us, meta.is_idr);
 
                         if self.current_seg != Some(seg_index) {
                             if let Some(prev_seg) = self.current_seg {
@@ -834,6 +853,38 @@ mod tests {
         );
         assert_eq!(all[5].start_us, 4_000_000);
         assert_eq!(all[5].duration_us, 500_000);
+    }
+
+    #[test]
+    fn early_grid_idr_starts_the_next_video_segment_without_retiming() {
+        let mut sink = MediaFrameMuxSink::new(MediaFrameConfig {
+            stream_epoch: 1,
+            grid_duration_ms: 4000,
+            anchor_start_ms: 96_000,
+            start_sequence: 0,
+            start_segment: 24,
+            schedule: Vec::new(),
+            track_flags: FLAG_VIDEO,
+        });
+        let mut wire = Vec::new();
+        let mdat = make_box(b"mdat", b"sample");
+        for (ticks, sync) in [(0, true), (180_000, true), (355_500, false)] {
+            sink.push_bytes(&make_moof(ticks, 900, sync), &mut wire).unwrap();
+            sink.push_bytes(&mdat, &mut wire).unwrap();
+            assert_eq!(sink.current_seg, Some(24));
+        }
+        wire.clear();
+        sink.push_bytes(&make_moof(358_176, 45_000, true), &mut wire).unwrap();
+        sink.push_bytes(&mdat, &mut wire).unwrap();
+        assert_eq!(wire[2] & 0x0f, TYPE_SEG_DONE);
+        assert_eq!(sink.current_seg, Some(25));
+        assert_eq!(sink.current_seg_start_us, 99_979_733);
+        assert_eq!(wire[HEADER_SIZE + 2] & 0x0f, TYPE_PART);
+        assert_ne!(wire[HEADER_SIZE + 3] & FLAG_IDR, 0);
+        assert_eq!(sink.resolve_seg_index(99_990_000, false), 25);
+        assert_eq!(sink.resolve_seg_index(100_479_733, false), 25);
+        sink.cfg.track_flags = FLAG_AUDIO;
+        assert_eq!(sink.resolve_seg_index(99_979_733, true), 24);
     }
 
     #[test]

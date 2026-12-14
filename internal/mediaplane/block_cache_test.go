@@ -169,6 +169,28 @@ func TestBlockReadAheadCache_SingleflightAndEviction(t *testing.T) {
 	}
 }
 
+func TestBlockReadAheadCacheConcurrentCloseAndPrefetch(t *testing.T) {
+	mem, err := storage.NewMemoryBackendFromMap(map[string][]byte{"clip": make([]byte, 4096)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mem.Close()
+	for range 50 {
+		cache := NewBlockReadAheadCache(1024, 4096)
+		var group sync.WaitGroup
+		for id := range 8 {
+			group.Go(func() { cache.PrefetchRange(t.Context(), int64(id+1), 1, 4096, mem, "clip", 0, 4096) })
+		}
+		if err := cache.Close(); err != nil {
+			t.Fatal(err)
+		}
+		group.Wait()
+		if s := cache.Stats(); s.Entries != 0 || len(cache.prefetchSem) != 0 {
+			t.Fatalf("prefetch survived shutdown: %+v", s)
+		}
+	}
+}
+
 func TestBlockReadAheadCache_AsyncPrefetch(t *testing.T) {
 	t.Parallel()
 

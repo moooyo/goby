@@ -120,7 +120,7 @@ type mpVirtualMP4RA struct {
 	maxOffRead   atomic.Int64
 }
 
-func buildVirtualMP4Asset(t *testing.T, segFrameCounts []int, segFrameSizes []uint32, segDursMS []int64) (*mpVirtualMP4RA, []byte, int64) {
+func buildVirtualMP4Asset(t testing.TB, segFrameCounts []int, segFrameSizes []uint32, segDursMS []int64) (*mpVirtualMP4RA, []byte, int64) {
 	t.Helper()
 	const (
 		baseOff   int64  = 4096

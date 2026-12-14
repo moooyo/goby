@@ -152,10 +152,16 @@ func (s *TieredStore) Put(ctx context.Context, key SegmentKey, data []byte) erro
 		return errors.New("segcache: empty segment")
 	}
 	gen := s.nextGen()
-	if err := s.l1.Put(ctx, key, data); err != nil {
+	cp := make([]byte, len(data))
+	copy(cp, data)
+	return s.putOwned(ctx, key, cp, gen)
+}
+
+func (s *TieredStore) putOwned(ctx context.Context, key SegmentKey, data []byte, gen uint64) error {
+	if err := PutOwned(ctx, s.l1, key, data); err != nil {
 		return err
 	}
-	s.enqueueL2Upload(key, data, gen)
+	s.enqueueL2Upload(key, data, gen, true)
 	return nil
 }
 
@@ -176,7 +182,7 @@ func (s *TieredStore) GetOrCompute(ctx context.Context, key SegmentKey, compute 
 		if err != nil || len(data) == 0 {
 			return data, err
 		}
-		s.enqueueL2Upload(key, data, gen)
+		s.enqueueL2Upload(key, data, gen, false)
 		return data, nil
 	})
 }
@@ -319,7 +325,7 @@ func (s *TieredStore) finishUploadLocked(keyStr string, size int) {
 	}
 }
 
-func (s *TieredStore) enqueueL2Upload(key SegmentKey, data []byte, gen uint64) {
+func (s *TieredStore) enqueueL2Upload(key SegmentKey, data []byte, gen uint64, owned bool) {
 	if s.closed.Load() || len(data) == 0 {
 		return
 	}
@@ -338,9 +344,10 @@ func (s *TieredStore) enqueueL2Upload(key SegmentKey, data []byte, gen uint64) {
 		s.pendingMu.Unlock()
 		return
 	}
-	cp := make([]byte, len(data))
-	copy(cp, data)
-	task := tieredUploadTask{key: key, keyStr: k, prefix: pk, gen: gen, data: cp}
+	if !owned {
+		data = bytes.Clone(data)
+	}
+	task := tieredUploadTask{key: key, keyStr: k, prefix: pk, gen: gen, data: data}
 	select {
 	case s.uploadCh <- task:
 		s.pending[k] = struct{}{}

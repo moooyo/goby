@@ -7,6 +7,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash/maphash"
+	"math/bits"
 	"os"
 	"path/filepath"
 	"strings"
@@ -156,6 +158,7 @@ type ringShard struct {
 	items       map[SegmentKey]*ringEntry
 	ramLRU      *list.List // strictly stateInRAM entries; front=MRU, back=LRU
 	oldestTouch atomic.Uint64
+	hits        atomic.Int64
 }
 
 func (sh *ringShard) updateOldestTouchLocked() {
@@ -167,29 +170,15 @@ func (sh *ringShard) updateOldestTouchLocked() {
 	sh.oldestTouch.Store(back.Value.(*ringEntry).touchSeq)
 }
 
+// Shard selection is process-local. The complete SegmentKey remains the
+// lookup key; persistent spill and shared L2 identities are unchanged.
+var ringShardSeed = maphash.MakeSeed()
+
 func ringShardIndex(key SegmentKey) int {
-	const (
-		offset64 = 14695981039346656037
-		prime64  = 1099511628211
-	)
-	var h uint64 = offset64
-	h ^= uint64(key.AssetID)
-	h *= prime64
-	h ^= uint64(uint32(key.MediaRevision))
-	h *= prime64
-	h ^= uint64(key.Index)
-	h *= prime64
-	for i := 0; i < len(key.ProfileHash); i++ {
-		h ^= uint64(key.ProfileHash[i])
-		h *= prime64
-	}
-	h ^= 0xff
-	h *= prime64
-	for i := 0; i < len(key.Track); i++ {
-		h ^= uint64(key.Track[i])
-		h *= prime64
-	}
-	return int((h ^ (h >> 32)) & (ringShardCount - 1))
+	h := maphash.String(ringShardSeed, key.ProfileHash)
+	h ^= maphash.String(ringShardSeed, key.Track)
+	h ^= uint64(key.AssetID)*0x9e3779b97f4a7c15 + uint64(key.Index)*0xbf58476d1ce4e5b9
+	return int(h >> (64 - bits.TrailingZeros64(ringShardCount)))
 }
 
 // RingStore implements a 64-shard, zero-copy bounded LRU in-memory segment cache
@@ -211,7 +200,6 @@ type RingStore struct {
 	touchSeq  atomic.Uint64
 	usedBytes atomic.Int64
 	entries   atomic.Int64
-	hits      atomic.Int64
 	misses    atomic.Int64
 
 	// Dedicated spill LRU & async spill worker (isolated from RAM LRU lists).
@@ -420,12 +408,15 @@ func (s *RingStore) get(key SegmentKey, residentOnly bool) ([]byte, error) {
 	case stateInRAM:
 		entry.touchSeq = s.touchSeq.Add(1)
 		if entry.ramEl != nil {
+			wasOldest := entry.ramEl == sh.ramLRU.Back()
 			sh.ramLRU.MoveToFront(entry.ramEl)
-			sh.updateOldestTouchLocked()
+			if wasOldest {
+				sh.updateOldestTouchLocked()
+			}
 		}
 		out := entry.data
 		sh.mu.Unlock()
-		s.hits.Add(1)
+		sh.hits.Add(1)
 		return out, nil
 	case stateSpilling:
 		// Segment bytes remain resident in memory until the async spill worker
@@ -437,7 +428,7 @@ func (s *RingStore) get(key SegmentKey, residentOnly bool) ([]byte, error) {
 		}
 		out := entry.data
 		sh.mu.Unlock()
-		s.hits.Add(1)
+		sh.hits.Add(1)
 		return out, nil
 	case stateSpilled:
 		spillPath := entry.spillPath
@@ -462,7 +453,7 @@ func (s *RingStore) get(key SegmentKey, residentOnly bool) ([]byte, error) {
 			s.spillLRU.MoveToFront(entry.spillEl)
 		}
 		s.spillMu.Unlock()
-		s.hits.Add(1)
+		sh.hits.Add(1)
 		return raw, nil
 	default:
 		sh.mu.Unlock()
@@ -481,6 +472,22 @@ func (s *RingStore) Put(_ context.Context, key SegmentKey, data []byte) error {
 	cp := make([]byte, len(data))
 	copy(cp, data)
 	return s.putOwned(key, cp)
+}
+
+// PutOwned transfers a freshly assembled, immutable segment. The caller must
+// never mutate or recycle its backing array, including after an error. Keep
+// the ordinary copy for overallocated buffers so LRU accounting stays exact,
+// and for wrappers that may need to observe Put.
+func PutOwned(ctx context.Context, store Store, key SegmentKey, data []byte) error {
+	if len(data) != 0 && len(data) == cap(data) {
+		switch s := store.(type) {
+		case *RingStore:
+			return s.putOwned(key, data)
+		case *TieredStore:
+			return s.putOwned(ctx, key, data, s.nextGen())
+		}
+	}
+	return store.Put(ctx, key, data)
 }
 
 // putOwned only receives a private copy which is never returned for mutation.
@@ -594,8 +601,12 @@ func (s *RingStore) Stats() Stats {
 	spillBytes := s.spillBytes
 	s.spillMu.Unlock()
 
+	var hits int64
+	for i := range s.shards {
+		hits += s.shards[i].hits.Load()
+	}
 	return Stats{
-		Hits:       s.hits.Load(),
+		Hits:       hits,
 		Misses:     s.misses.Load(),
 		Coalesced:  s.flights.Coalesced(),
 		Entries:    int(s.entries.Load()),

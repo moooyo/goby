@@ -190,6 +190,13 @@ func (st *activeStream) detachPrefetch() bool {
 	return shouldCancel
 }
 
+func (st *activeStream) isAttachedOwner() bool {
+	st.mu.Lock()
+	attached := st.ownerAttached && !st.isPrefetch
+	st.mu.Unlock()
+	return attached
+}
+
 func (st *activeStream) shouldTrimAfterEmit(segIdx int) bool {
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -420,7 +427,8 @@ type batchTracker struct {
 	batchLen        int
 	prefetchedStart int
 	intentRev       int64
-	cancels         map[uint64]context.CancelFunc
+	windowGen       uint64
+	cancels         map[uint64]func() *activeStream
 }
 
 func deliverCachedSegment(segIdx int, data []byte, writeChunk SegmentChunkSink, writePart SegmentPartSink) (int, error) {
