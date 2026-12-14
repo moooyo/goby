@@ -26,21 +26,11 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("GET /media/v1/assets/{assetId}/remux/{track}/init.mp4", s.handleRemuxInit)
 	mux.HandleFunc("GET /media/v1/assets/{assetId}/remux/{track}/seg/{segment}", s.handleRemuxSegment)
 
-	// Tier 1: Pure-Go Zero-Transcode MPEG-TS Remux (legacy TV HLS v3)
-	mux.HandleFunc("GET /media/v1/assets/{assetId}/remux-ts/master.m3u8", s.handleRemuxTSMaster)
-	mux.HandleFunc("GET /media/v1/assets/{assetId}/remux-ts/{track}/main.m3u8", s.handleRemuxTSPlaylist)
-	mux.HandleFunc("GET /media/v1/assets/{assetId}/remux-ts/{track}/seg/{segment}", s.handleRemuxTSSegment)
-
 	// Tier 2: Demuxed Hybrid (Pure-Go video + Audio-only transcode)
 	mux.HandleFunc("GET /media/v1/assets/{assetId}/hybrid/{profile}/master.m3u8", s.handleHybridMaster)
 	mux.HandleFunc("GET /media/v1/assets/{assetId}/hybrid/{profile}/audio/{track}/main.m3u8", s.handleHybridAudioPlaylist)
 	mux.HandleFunc("GET /media/v1/assets/{assetId}/hybrid/{profile}/audio/{track}/init.mp4", s.handleHybridAudioInit)
 	mux.HandleFunc("GET /media/v1/assets/{assetId}/hybrid/{profile}/audio/{track}/seg/{segment}", s.handleHybridAudioSegment)
-
-	// Tier 2: Demuxed Hybrid MPEG-TS (Pure-Go video + transcoded audio muxed to TS for legacy TVs)
-	mux.HandleFunc("GET /media/v1/assets/{assetId}/hybrid-ts/{profile}/master.m3u8", s.handleHybridTSMaster)
-	mux.HandleFunc("GET /media/v1/assets/{assetId}/hybrid-ts/{profile}/{track}/main.m3u8", s.handleHybridTSPlaylist)
-	mux.HandleFunc("GET /media/v1/assets/{assetId}/hybrid-ts/{profile}/{track}/seg/{segment}", s.handleHybridTSSegment)
 
 	// Tier 3: Windowed Deterministic Transcode (decoupled video-only track + audio/subtitle groups)
 	mux.HandleFunc("GET /media/v1/assets/{assetId}/transcode/{profile}/master.m3u8", s.handleTranscodeMaster)
@@ -50,11 +40,6 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("GET /media/v1/assets/{assetId}/transcode/{profile}/video/main.m3u8", s.handleTranscodePlaylist)
 	mux.HandleFunc("GET /media/v1/assets/{assetId}/transcode/{profile}/video/init.mp4", s.handleTranscodeInit)
 	mux.HandleFunc("GET /media/v1/assets/{assetId}/transcode/{profile}/video/seg/{segment}", s.handleTranscodeSegment)
-
-	// Tier 3: Windowed Deterministic Transcode MPEG-TS (shared CMAF segcache muxed to TS for legacy TVs)
-	mux.HandleFunc("GET /media/v1/assets/{assetId}/transcode-ts/{profile}/master.m3u8", s.handleTranscodeTSMaster)
-	mux.HandleFunc("GET /media/v1/assets/{assetId}/transcode-ts/{profile}/{track}/main.m3u8", s.handleTranscodeTSPlaylist)
-	mux.HandleFunc("GET /media/v1/assets/{assetId}/transcode-ts/{profile}/{track}/seg/{segment}", s.handleTranscodeTSSegment)
 
 	// WebVTT HLS subtitle playlists, subsetted ASS fonts & chunked PGS streaming
 	mux.HandleFunc("GET /media/v1/assets/{assetId}/sub/{track}/main.m3u8", s.handleSubtitlePlaylist)
@@ -188,46 +173,6 @@ func (s *Service) handleRemuxSegment(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Service) handleRemuxTSMaster(w http.ResponseWriter, r *http.Request) {
-	claims, assetID, err := s.authorizeAssetRequest(r)
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	if err := s.ServeRemuxTSMaster(withRequestClaims(r.Context(), claims), w, r, assetID, r.URL.RawQuery); err != nil {
-		writeError(w, err)
-	}
-}
-
-func (s *Service) handleRemuxTSPlaylist(w http.ResponseWriter, r *http.Request) {
-	claims, assetID, err := s.authorizeAssetRequest(r)
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	track := r.PathValue("track")
-	if err := s.ServeRemuxTSPlaylist(withRequestClaims(r.Context(), claims), w, r, assetID, track, r.URL.RawQuery); err != nil {
-		writeError(w, err)
-	}
-}
-
-func (s *Service) handleRemuxTSSegment(w http.ResponseWriter, r *http.Request) {
-	claims, assetID, err := s.authorizeAssetRequest(r)
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	track := r.PathValue("track")
-	segIdx, err := ParseTSSegmentIndex(r.PathValue("segment"))
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	if err := s.ServeRemuxTSSegment(withRequestClaims(r.Context(), claims), w, r, assetID, track, segIdx); err != nil {
-		writeError(w, err)
-	}
-}
-
 func (s *Service) handleHybridMaster(w http.ResponseWriter, r *http.Request) {
 	claims, assetID, err := s.authorizeAssetRequest(r)
 	if err != nil {
@@ -350,108 +295,6 @@ func (s *Service) handleTranscodeSegment(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if err := s.ServeTranscodeSegment(withRequestClaims(r.Context(), claims), w, r, claims, assetID, profile, segIdx); err != nil {
-		writeError(w, err)
-	}
-}
-
-func (s *Service) handleHybridTSMaster(w http.ResponseWriter, r *http.Request) {
-	claims, assetID, err := s.authorizeAssetRequest(r)
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	profile := r.PathValue("profile")
-	if err := s.authorizeTranscodeProfile(claims, profile); err != nil {
-		writeError(w, err)
-		return
-	}
-	if err := s.ServeHybridTSMaster(withRequestClaims(r.Context(), claims), w, r, assetID, profile, r.URL.RawQuery); err != nil {
-		writeError(w, err)
-	}
-}
-
-func (s *Service) handleHybridTSPlaylist(w http.ResponseWriter, r *http.Request) {
-	claims, assetID, err := s.authorizeAssetRequest(r)
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	profile := r.PathValue("profile")
-	if err := s.authorizeTranscodeProfile(claims, profile); err != nil {
-		writeError(w, err)
-		return
-	}
-	track := r.PathValue("track")
-	if err := s.ServeHybridTSPlaylist(withRequestClaims(r.Context(), claims), w, r, assetID, profile, track, r.URL.RawQuery); err != nil {
-		writeError(w, err)
-	}
-}
-
-func (s *Service) handleHybridTSSegment(w http.ResponseWriter, r *http.Request) {
-	claims, assetID, err := s.authorizeAssetRequest(r)
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	profile := r.PathValue("profile")
-	track := r.PathValue("track")
-	segIdx, err := ParseTSSegmentIndex(r.PathValue("segment"))
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	if err := s.ServeHybridTSSegment(withRequestClaims(r.Context(), claims), w, r, claims, assetID, profile, track, segIdx); err != nil {
-		writeError(w, err)
-	}
-}
-
-func (s *Service) handleTranscodeTSMaster(w http.ResponseWriter, r *http.Request) {
-	claims, assetID, err := s.authorizeAssetRequest(r)
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	profile := r.PathValue("profile")
-	if err := s.authorizeTranscodeProfile(claims, profile); err != nil {
-		writeError(w, err)
-		return
-	}
-	if err := s.ServeTranscodeTSMaster(withRequestClaims(r.Context(), claims), w, r, assetID, profile, r.URL.RawQuery); err != nil {
-		writeError(w, err)
-	}
-}
-
-func (s *Service) handleTranscodeTSPlaylist(w http.ResponseWriter, r *http.Request) {
-	claims, assetID, err := s.authorizeAssetRequest(r)
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	profile := r.PathValue("profile")
-	if err := s.authorizeTranscodeProfile(claims, profile); err != nil {
-		writeError(w, err)
-		return
-	}
-	track := r.PathValue("track")
-	if err := s.ServeTranscodeTSPlaylist(withRequestClaims(r.Context(), claims), w, r, assetID, profile, track, r.URL.RawQuery); err != nil {
-		writeError(w, err)
-	}
-}
-
-func (s *Service) handleTranscodeTSSegment(w http.ResponseWriter, r *http.Request) {
-	claims, assetID, err := s.authorizeAssetRequest(r)
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	profile := r.PathValue("profile")
-	track := r.PathValue("track")
-	segIdx, err := ParseTSSegmentIndex(r.PathValue("segment"))
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	if err := s.ServeTranscodeTSSegment(withRequestClaims(r.Context(), claims), w, r, claims, assetID, profile, track, segIdx); err != nil {
 		writeError(w, err)
 	}
 }

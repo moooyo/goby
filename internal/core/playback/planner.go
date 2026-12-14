@@ -4,9 +4,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-
-	"github.com/moooyo/goby/internal/kernel/cmaf"
-	"github.com/moooyo/goby/internal/kernel/mpegts"
 )
 
 // DefaultGridDurationMS is the default deterministic transcode segment grid duration.
@@ -20,12 +17,6 @@ const (
 	TierCMAFRemux       DeliveryTier = "cmaf_remux"
 	TierDemuxedHybrid   DeliveryTier = "demuxed_hybrid"
 	TierWindowTranscode DeliveryTier = "window_transcode"
-)
-
-// Segmented delivery container identifiers for HLS tiers.
-const (
-	ContainerCMAF   = "cmaf"
-	ContainerMPEGTS = "mpegts"
 )
 
 // SubtitleDelivery describes how a selected subtitle track is delivered.
@@ -75,7 +66,6 @@ type ClientCapability struct {
 	ClientVTT             bool     // standard WebVTT / SRT external text subtitles
 	ClientWasmAudioCodecs []string // e.g. "truehd", "mlp", "dts", "ac3", "eac3" decoded client-side via WASM->FLAC CMAF
 	PreferCMAFHLS         bool
-	PreferMPEGTS          bool
 
 	DirectPlayProfiles []ContainerProfile
 	VideoConstraints   map[string]CodecConstraint // keyed by normalized codec name, e.g. "h264", "hevc", "av1"
@@ -288,10 +278,9 @@ func roundEvenRatio(num, den int64) int {
 
 // MediaPlan is the deterministic playback decision produced by Plan.
 type MediaPlan struct {
-	Tier              DeliveryTier
-	DeliveryContainer string
-	ProfileHash       string
-	AudioProfileHash  string
+	Tier             DeliveryTier
+	ProfileHash      string
+	AudioProfileHash string
 	GridDurationMS    int64
 	SelectedAudioIdx  int
 	SelectedSubIdx    int
@@ -361,27 +350,9 @@ func Plan(req PlanRequest) (MediaPlan, error) {
 		return plan, nil
 	}
 
-	// Tier 1: Pure-Go Zero-Transcode Remux (MPEG-TS for legacy TS-only TVs, or CMAF fMP4).
-	if !req.ForceTranscode && client.PreferMPEGTS {
-		if videoOK && audioOK && isCMAFIndexable(asset.Container) && isMPEGTSVideoCodec(video) && isMPEGTSAudioCodec(audio) {
-			plan.Tier = TierCMAFRemux
-			plan.DeliveryContainer = ContainerMPEGTS
-			plan.ProfileHash = "remux-ts"
-			if video != nil {
-				plan.TargetVideoCodec = normalize(video.Codec)
-				plan.TargetWidth = video.Width
-				plan.TargetHeight = video.Height
-				plan.TargetBitDepth = resolvedBitDepth(video.BitDepth)
-			}
-			if audio != nil {
-				plan.TargetAudioCodec = normalize(audio.Codec)
-				plan.TargetChannels = audio.Channels
-			}
-			return plan, nil
-		}
-	} else if !req.ForceTranscode && videoOK && cmafContainerOK && ((audioOK && isCMAFAudioCodec(audio)) || (audio != nil && !audioOK && clientSupportsWasmAudioCodec(client, audio.Codec) && isRawAudioWasmCodec(audio))) {
+	// Tier 1: Pure-Go Zero-Transcode CMAF fMP4 Remux.
+	if !req.ForceTranscode && videoOK && cmafContainerOK && ((audioOK && isCMAFAudioCodec(audio)) || (audio != nil && !audioOK && clientSupportsWasmAudioCodec(client, audio.Codec) && isRawAudioWasmCodec(audio))) {
 		plan.Tier = TierCMAFRemux
-		plan.DeliveryContainer = ContainerCMAF
 		plan.ProfileHash = "cmaf-remux"
 		if video != nil {
 			plan.TargetVideoCodec = normalize(video.Codec)
@@ -423,11 +394,6 @@ func Plan(req PlanRequest) (MediaPlan, error) {
 			targetCh = maxCh
 		}
 		plan.Tier = TierWindowTranscode
-		if client.PreferMPEGTS && mpegts.SupportsAudioCodec(cmaf.Codec(targetAudio)) {
-			plan.DeliveryContainer = ContainerMPEGTS
-		} else {
-			plan.DeliveryContainer = ContainerCMAF
-		}
 		plan.TargetVideoCodec = ""
 		plan.TargetWidth = 0
 		plan.TargetHeight = 0
@@ -458,11 +424,6 @@ func Plan(req PlanRequest) (MediaPlan, error) {
 			targetCh = maxCh
 		}
 		plan.Tier = TierDemuxedHybrid
-		if client.PreferMPEGTS && isMPEGTSVideoCodec(video) && mpegts.SupportsAudioCodec(cmaf.Codec(targetAudio)) {
-			plan.DeliveryContainer = ContainerMPEGTS
-		} else {
-			plan.DeliveryContainer = ContainerCMAF
-		}
 		if video != nil {
 			plan.TargetVideoCodec = normalize(video.Codec)
 			plan.TargetWidth = video.Width
@@ -525,11 +486,6 @@ func Plan(req PlanRequest) (MediaPlan, error) {
 	}
 
 	plan.Tier = TierWindowTranscode
-	if client.PreferMPEGTS && mpegts.SupportsVideoCodec(cmaf.Codec(targetVideo)) && (audio == nil || mpegts.SupportsAudioCodec(cmaf.Codec(targetAudio))) {
-		plan.DeliveryContainer = ContainerMPEGTS
-	} else {
-		plan.DeliveryContainer = ContainerCMAF
-	}
 	plan.TargetVideoCodec = targetVideo
 	plan.TargetAudioCodec = targetAudio
 	plan.TargetWidth = targetW
@@ -664,28 +620,13 @@ func planZeroTranscodePassthrough(
 		}
 	}
 
-	// Tier 1: Pure-Go Zero-Transcode Remux (MPEG-TS or CMAF).
-	if client.PreferMPEGTS {
-		if isCMAFIndexable(asset.Container) && isMPEGTSVideoCodec(video) {
-			audio, ok := pickZeroTranscodeAudio(asset.AudioStreams, req.PreferredAudioIdx, client, func(a *AudioStream) bool {
-				return isMPEGTSAudioCodec(a)
-			})
-			if ok {
-				plan.Tier = TierCMAFRemux
-				plan.DeliveryContainer = ContainerMPEGTS
-				plan.ProfileHash = "remux-ts"
-				fillVideoMeta(&plan)
-				fillAudioMeta(&plan, audio)
-				return plan, true
-			}
-		}
-	} else if isCMAFIndexable(asset.Container) && isCMAFVideoCodec(video) {
+	// Tier 1: Pure-Go Zero-Transcode CMAF Remux.
+	if isCMAFIndexable(asset.Container) && isCMAFVideoCodec(video) {
 		audio, ok := pickZeroTranscodeAudio(asset.AudioStreams, req.PreferredAudioIdx, client, func(a *AudioStream) bool {
 			return isCMAFAudioCodec(a)
 		})
 		if ok {
 			plan.Tier = TierCMAFRemux
-			plan.DeliveryContainer = ContainerCMAF
 			plan.ProfileHash = "cmaf-remux"
 			fillVideoMeta(&plan)
 			fillAudioMeta(&plan, audio)
@@ -693,7 +634,6 @@ func planZeroTranscodePassthrough(
 		}
 		if wasmAudio, wasmOK := pickZeroTranscodeWasmAudio(asset.AudioStreams, req.PreferredAudioIdx, client); wasmOK {
 			plan.Tier = TierCMAFRemux
-			plan.DeliveryContainer = ContainerCMAF
 			plan.ProfileHash = "cmaf-remux"
 			plan.ClientWasmAudio = true
 			fillVideoMeta(&plan)
@@ -1146,25 +1086,8 @@ func isCMAFAudioCodec(a *AudioStream) bool {
 	}
 }
 
-func isMPEGTSVideoCodec(v *VideoStream) bool {
-	if v == nil {
-		return true
-	}
-	return mpegts.SupportsVideoCodec(cmaf.Codec(normalize(v.Codec)))
-}
-
-func isMPEGTSAudioCodec(a *AudioStream) bool {
-	if a == nil {
-		return true
-	}
-	return mpegts.SupportsAudioCodec(cmaf.Codec(normalize(a.Codec)))
-}
-
 func pickTargetVideoCodec(c ClientCapability, serverCodecs []string) string {
 	candidates := []string{"hevc", "h264", "av1"}
-	if c.PreferMPEGTS {
-		candidates = []string{"hevc", "h264"}
-	}
 	for _, want := range candidates {
 		if clientSupportsVideoCodec(c, want) && (len(serverCodecs) == 0 || hasCodec(serverCodecs, want)) {
 			return want
@@ -1175,16 +1098,10 @@ func pickTargetVideoCodec(c ClientCapability, serverCodecs []string) string {
 			return want
 		}
 	}
-	if c.PreferMPEGTS {
-		return "h264"
-	}
 	return "h264"
 }
 
 func pickTargetAudioCodec(c ClientCapability) string {
-	if c.PreferMPEGTS {
-		return "aac"
-	}
 	for _, want := range []string{"aac", "opus"} {
 		if clientSupportsAudioCodec(c, want) {
 			return want

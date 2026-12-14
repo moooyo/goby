@@ -22,7 +22,6 @@ import (
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
-	"github.com/moooyo/goby/internal/kernel/mpegts"
 	"github.com/moooyo/goby/internal/platform/segcache"
 )
 
@@ -728,7 +727,7 @@ func TestMediaQualityRegressionGate(t *testing.T) {
 	// strictly inside t.TempDir().
 	fixtureDir := t.TempDir()
 	sdrFixturePath := filepath.Join(fixtureDir, "sdr_8s_640x360_24fps.mp4")
-	fixtureVideoCodec, fixtureAudioCodec := env.synthesizeSDRFixtureMP4(t, ctx, sdrFixturePath, 8)
+	fixtureVideoCodec, _ := env.synthesizeSDRFixtureMP4(t, ctx, sdrFixturePath, 8)
 
 	t.Run("PerceptualSSIMAndPSNR_Chunked4sCMAF", func(t *testing.T) {
 		runnerVCodec, ok := env.selectRunnerVideoCodec()
@@ -1132,49 +1131,6 @@ func TestMediaQualityRegressionGate(t *testing.T) {
 		if t3DriftMS >= 45.0 {
 			t.Fatalf("Tier 3 reassembled A/V sync offset %.2fms exceeds 45ms bound (video=%.4fs audio=%.4fs)",
 				t3DriftMS, t3VidStart, seg0AudStart)
-		}
-
-		// --- Pure-Go MPEG-TS (when H.264 + AAC fixture is available) ---
-		if fixtureVideoCodec == "h264" && fixtureAudioCodec == "aac" {
-			var combinedTS bytes.Buffer
-			for segIdx := 0; segIdx < 2; segIdx++ {
-				vTrack, verr := rtIdx.ReadVideoSegment(f, segs[segIdx])
-				if verr != nil {
-					t.Fatalf("ReadVideoSegment(%d) for MPEG-TS: %v", segIdx, verr)
-				}
-				aTrack, aerr := rtIdx.ReadAudioSegment(f, 0, segs[segIdx])
-				if aerr != nil {
-					t.Fatalf("ReadAudioSegment(%d) for MPEG-TS: %v", segIdx, aerr)
-				}
-				tsBytes, merr := mpegts.BuildSegment(rtIdx.VideoTrack, &vTrack, &rtIdx.AudioTracks[0].Config, &aTrack)
-				if merr != nil {
-					t.Fatalf("mpegts.BuildSegment(%d): %v", segIdx, merr)
-				}
-				segTSPath := filepath.Join(workDir, fmt.Sprintf("tier1_seg%d.ts", segIdx))
-				if err := os.WriteFile(segTSPath, tsBytes, 0o600); err != nil {
-					t.Fatalf("write %s: %v", segTSPath, err)
-				}
-				env.assertFFmpegCleanDecode(t, ctx, "mpegts", segTSPath)
-
-				tsProbe := env.ffprobeJSON(t, ctx, "mpegts", segTSPath, "-show_packets")
-				tsVStart, _ := assertMonotonicDTS(t, fmt.Sprintf("MPEG-TS-Seg%d-Video", segIdx), tsProbe.Packets, "video")
-				tsAStart, _ := assertMonotonicDTS(t, fmt.Sprintf("MPEG-TS-Seg%d-Audio", segIdx), tsProbe.Packets, "audio")
-				tsDriftMS := math.Abs(tsVStart-tsAStart) * 1000.0
-				t.Logf("Pure-Go MPEG-TS seg/%d: av_drift=%.2fms", segIdx, tsDriftMS)
-				if tsDriftMS >= 45.0 {
-					t.Fatalf("MPEG-TS seg/%d A/V drift %.2fms exceeds 45ms bound (video=%.4fs audio=%.4fs)",
-						segIdx, tsDriftMS, tsVStart, tsAStart)
-				}
-				combinedTS.Write(tsBytes)
-			}
-			combinedTSPath := filepath.Join(workDir, "tier1_combined.ts")
-			if err := os.WriteFile(combinedTSPath, combinedTS.Bytes(), 0o600); err != nil {
-				t.Fatalf("write combined.ts: %v", err)
-			}
-			env.assertFFmpegCleanDecode(t, ctx, "mpegts", combinedTSPath)
-		} else {
-			t.Logf("Skipping Pure-Go MPEG-TS sub-check because SDR fixture used %s/%s instead of h264/aac",
-				fixtureVideoCodec, fixtureAudioCodec)
 		}
 	})
 

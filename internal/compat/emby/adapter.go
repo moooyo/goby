@@ -591,29 +591,18 @@ func (a *Adapter) buildHandler() http.Handler {
 	mux.Handle("POST /emby/sessions/capabilities/full", a.requireAuth(a.handlePostCapabilities))
 	mux.Handle("POST /emby/sessions/{sessionId}/playing/{command}", a.requireAuth(a.handleRemotePlayCommand))
 
-	// Dedicated sub-mux for in-process zero-transcode MPEG-TS HLS delivery so
-	// /emby/videos/{itemId}/remux-ts/{track}/seg/{segment} does not collide with
-	// /emby/videos/{itemId}/{mediaSourceId}/subtitles/{index}/{streamFile} in ServeMux.
-	remuxTSMux := http.NewServeMux()
-	remuxTSMux.HandleFunc("GET /emby/videos/{itemId}/remux-ts/master.m3u8", a.handleVideoRemuxTSMaster)
-	remuxTSMux.HandleFunc("HEAD /emby/videos/{itemId}/remux-ts/master.m3u8", a.handleVideoRemuxTSMaster)
-	remuxTSMux.HandleFunc("GET /emby/videos/{itemId}/remux-ts/{track}/main.m3u8", a.handleVideoRemuxTSPlaylist)
-	remuxTSMux.HandleFunc("HEAD /emby/videos/{itemId}/remux-ts/{track}/main.m3u8", a.handleVideoRemuxTSPlaylist)
-	remuxTSMux.HandleFunc("GET /emby/videos/{itemId}/remux-ts/{track}/seg/{segment}", a.handleVideoRemuxTSSegment)
-	remuxTSMux.HandleFunc("HEAD /emby/videos/{itemId}/remux-ts/{track}/seg/{segment}", a.handleVideoRemuxTSSegment)
-
 	var mpHandler http.Handler
 	if a.mediaPlane != nil {
 		mpHandler = a.mediaPlane.Handler()
 	}
 
-	return canonicalizeEmbyPath(mux, remuxTSMux, mpHandler)
+	return canonicalizeEmbyPath(mux, mpHandler)
 }
 
 // canonicalizeEmbyPath routes /media/v1/* directly to the stateless mediaplane
 // handler (preserving exact path casing and skipping Emby auth), and normalizes
 // both /emby/... and bare /... Emby paths in arbitrary casing to lowercase /emby/...
-func canonicalizeEmbyPath(embyMux, remuxTSMux, mediaPlaneHandler http.Handler) http.Handler {
+func canonicalizeEmbyPath(embyMux, mediaPlaneHandler http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origPath := r.URL.Path
 		if strings.HasPrefix(origPath, "/media/v1/") {
@@ -626,12 +615,8 @@ func canonicalizeEmbyPath(embyMux, remuxTSMux, mediaPlaneHandler http.Handler) h
 		}
 
 		canon := normalizeEmbyPath(origPath)
-		targetMux := embyMux
-		if remuxTSMux != nil && strings.HasPrefix(canon, "/emby/videos/") && strings.Contains(canon, "/remux-ts/") {
-			targetMux = remuxTSMux
-		}
 		if canon == origPath {
-			targetMux.ServeHTTP(w, r)
+			embyMux.ServeHTTP(w, r)
 			return
 		}
 		r2 := r.Clone(r.Context())
@@ -639,7 +624,7 @@ func canonicalizeEmbyPath(embyMux, remuxTSMux, mediaPlaneHandler http.Handler) h
 		u.Path = canon
 		u.RawPath = ""
 		r2.URL = &u
-		targetMux.ServeHTTP(w, r2)
+		embyMux.ServeHTTP(w, r2)
 	})
 }
 

@@ -11,9 +11,6 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/core/playback"
-	"github.com/moooyo/goby/internal/kernel/cmaf"
-	"github.com/moooyo/goby/internal/kernel/cmaf/cmaftest"
-	"github.com/moooyo/goby/internal/kernel/mpegts"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/segcache"
@@ -315,15 +312,7 @@ func TestWave2PlayableSegmentsWindowAcrossAllTiers(t *testing.T) {
 		t.Fatalf("expected Ep2 Remux seg/0.m4s tfdt >= 28000ms (offset to Ep2 window), got (%d, %v)", tfdt, ok)
 	}
 
-	// 4. Tier 1 MPEG-TS Remux playlist for [30000ms, 60000ms) slices to the exact same 8 segments!
-	recTSPl := httptest.NewRecorder()
-	handler.ServeHTTP(recTSPl, httptest.NewRequest(http.MethodGet,
-		"/media/v1/assets/9601/remux-ts/audio-1/main.m3u8?ticket="+ep2Tok, nil))
-	if recTSPl.Code != http.StatusOK || strings.Count(recTSPl.Body.String(), "#EXTINF:") != 8 {
-		t.Fatalf("GET Remux-TS ep2 playlist status=%d body=%s", recTSPl.Code, recTSPl.Body.String())
-	}
-
-	// 5. Tier 2 Hybrid Audio playlist & segment for [30000ms, 60000ms) slices natural-GOP & offsets startMS!
+	// 4. Tier 2 Hybrid Audio playlist & segment for [30000ms, 60000ms) slices natural-GOP & offsets startMS!
 	recHybPl := httptest.NewRecorder()
 	handler.ServeHTTP(recHybPl, httptest.NewRequest(http.MethodGet,
 		"/media/v1/assets/9601/hybrid/audio-aac-c2-an/audio/audio-1/main.m3u8?ticket="+ep2Tok, nil))
@@ -331,134 +320,11 @@ func TestWave2PlayableSegmentsWindowAcrossAllTiers(t *testing.T) {
 		t.Fatalf("GET Hybrid ep2 audio playlist status=%d body=%s", recHybPl.Code, recHybPl.Body.String())
 	}
 
-	// 6. WebVTT subtitle for Ep2 shifts 00:00:35.000 -> 00:00:05.000!
+	// 5. WebVTT subtitle for Ep2 shifts 00:00:35.000 -> 00:00:05.000!
 	recSubVTT := httptest.NewRecorder()
 	handler.ServeHTTP(recSubVTT, httptest.NewRequest(http.MethodGet,
 		"/media/v1/assets/9601/sub/2/sub.vtt?ticket="+ep2Tok, nil))
 	if recSubVTT.Code != http.StatusOK || !strings.Contains(recSubVTT.Body.String(), "00:00:05.000 --> 00:00:08.000") {
 		t.Fatalf("expected Ep2 WebVTT cues shifted by -30s to 00:00:05.000, got (%d, %q)", recSubVTT.Code, recSubVTT.Body.String())
 	}
-}
-
-func TestWave2PureGoMPEGTSFinalMuxingFromSharedCMAFSegcache(t *testing.T) {
-	// Build synthetic CMAF video + audio init & media segments using kernel/cmaf,
-	// feed them through a stub TranscodeProvider, and verify Tier 3 transcode-ts
-	// muxes valid 188-byte MPEG-TS packets in pure Go while populating shared CMAF segcache!
-	mp4Bytes, built := buildMultiGOPSyntheticAVMP4Fixture(2, 4, 512, 128)
-	idx, err := cmaftest.UnmarshalBuiltIndex(built)
-	if err != nil {
-		t.Fatalf("UnmarshalBuiltIndex: %v", err)
-	}
-	vInit, err := idx.BuildVideoInitSegment()
-	if err != nil {
-		t.Fatalf("BuildVideoInitSegment: %v", err)
-	}
-	vSeg0, err := idx.BuildVideoMediaSegment(bytes.NewReader(mp4Bytes), 1, idx.Segments(4000)[0])
-	if err != nil {
-		t.Fatalf("BuildVideoMediaSegment: %v", err)
-	}
-	aInit, err := idx.BuildAudioInitSegment(0)
-	if err != nil {
-		t.Fatalf("BuildAudioInitSegment: %v", err)
-	}
-	aSeg0, err := idx.BuildAudioMediaSegment(bytes.NewReader(mp4Bytes), 0, 1, idx.Segments(4000)[0])
-	if err != nil {
-		t.Fatalf("BuildAudioMediaSegment: %v", err)
-	}
-
-	// Verify standalone mpegts.ExtractFMP4Track round-trip.
-	vCfg, vTrk, err := mpegts.ExtractFMP4Track(vInit, vSeg0)
-	if err != nil || vCfg.Codec != cmaf.CodecH264 || len(vTrk.Samples) == 0 {
-		t.Fatalf("ExtractFMP4Track(video) = (%+v, len=%d, %v)", vCfg, len(vTrk.Samples), err)
-	}
-	aCfg, aTrk, err := mpegts.ExtractFMP4Track(aInit, aSeg0)
-	if err != nil || aCfg.Codec != cmaf.CodecAAC || len(aTrk.Samples) == 0 {
-		t.Fatalf("ExtractFMP4Track(audio) = (%+v, len=%d, %v)", aCfg, len(aTrk.Samples), err)
-	}
-
-	memStore, _ := storage.NewMemoryBackendFromMap(map[string][]byte{"movies/ts-test.mp4": mp4Bytes})
-	defer func() { _ = memStore.Close() }()
-
-	cmafTC := &cmafStubTranscoder{vInit: vInit, vSeg: vSeg0, aInit: aInit, aSeg: aSeg0}
-	svc, err := NewService(Config{
-		Signer:       newTestSigner(t),
-		Transcoder:   cmafTC,
-		IndexBuilder: testGoMediaIndexBuilder{},
-		Assets: &mapAssetResolver{
-			assets: map[int64]AssetMeta{
-				9701: {
-					AssetID:       9701,
-					LibraryID:     1,
-					RelPath:       "movies/ts-test.mp4",
-					FileSize:      int64(len(mp4Bytes)),
-					Container:     "mp4",
-					DurationMS:    8_000,
-					MediaRevision: 1,
-					Video:         &VideoTrackMeta{Index: 0, Codec: "h264", Width: 1920, Height: 1080, BitDepth: 8},
-					AudioTracks:   []TrackMeta{{Index: 1, Codec: "aac", Language: "eng", Channels: 2, IsDefault: true}},
-				},
-			},
-			backend: memStore,
-		},
-	})
-	if err != nil {
-		t.Fatalf("NewService: %v", err)
-	}
-
-	handler := svc.Handler()
-	tok, _, _ := svc.MintAssetTicket(ticket.Claims{UserID: 1, SessionID: 1, AssetID: 9701, MediaRevision: 1, AllowTranscode: true}, time.Hour)
-	profile := "1080p-h264-none-1920x1080-b8000-c0-d8-tm0-an-sn"
-
-	// Tier 3 transcode-ts master + playlist + segment.
-	recMaster := httptest.NewRecorder()
-	handler.ServeHTTP(recMaster, httptest.NewRequest(http.MethodGet,
-		fmt.Sprintf("/media/v1/assets/9701/transcode-ts/%s/master.m3u8?ticket=%s", profile, tok), nil))
-	if recMaster.Code != http.StatusOK || !strings.Contains(recMaster.Body.String(), "audio-1/main.m3u8") {
-		t.Fatalf("transcode-ts master status=%d body=%s", recMaster.Code, recMaster.Body.String())
-	}
-
-	recSeg := httptest.NewRecorder()
-	handler.ServeHTTP(recSeg, httptest.NewRequest(http.MethodGet,
-		fmt.Sprintf("/media/v1/assets/9701/transcode-ts/%s/audio-1/seg/0.ts?ticket=%s", profile, tok), nil))
-	if recSeg.Code != http.StatusOK {
-		t.Fatalf("transcode-ts seg/0.ts status=%d body=%s", recSeg.Code, recSeg.Body.String())
-	}
-	tsBytes := recSeg.Body.Bytes()
-	if len(tsBytes) == 0 || len(tsBytes)%mpegts.PacketSize != 0 || tsBytes[0] != mpegts.SyncByte {
-		t.Fatalf("invalid MPEG-TS output from transcode-ts: len=%d first=0x%x", len(tsBytes), tsBytes[0])
-	}
-
-	// Tier 2 hybrid-ts segment (Pure-Go source video + CMAF transcoded audio muxed to TS).
-	recHybSeg := httptest.NewRecorder()
-	handler.ServeHTTP(recHybSeg, httptest.NewRequest(http.MethodGet,
-		fmt.Sprintf("/media/v1/assets/9701/hybrid-ts/audio-aac-c2-an/audio-1/seg/0.ts?ticket=%s", tok), nil))
-	if recHybSeg.Code != http.StatusOK {
-		t.Fatalf("hybrid-ts seg/0.ts status=%d body=%s", recHybSeg.Code, recHybSeg.Body.String())
-	}
-	hybTS := recHybSeg.Body.Bytes()
-	if len(hybTS) == 0 || len(hybTS)%mpegts.PacketSize != 0 || hybTS[0] != mpegts.SyncByte {
-		t.Fatalf("invalid MPEG-TS output from hybrid-ts: len=%d first=0x%x", len(hybTS), hybTS[0])
-	}
-}
-
-type cmafStubTranscoder struct {
-	vInit, vSeg []byte
-	aInit, aSeg []byte
-}
-
-func (c *cmafStubTranscoder) EnsureSegment(_ context.Context, req TranscodeRequest) ([]byte, error) {
-	if req.Mode == TranscodeModeAudioCMAF {
-		if req.SegmentIndex == -1 {
-			return c.aInit, nil
-		}
-		return c.aSeg, nil
-	}
-	if req.SegmentIndex == -1 {
-		return c.vInit, nil
-	}
-	return c.vSeg, nil
-}
-
-func (c *cmafStubTranscoder) ServeProgressive(_ context.Context, _ http.ResponseWriter, _ *http.Request, _ ProgressiveRequest) error {
-	return nil
 }

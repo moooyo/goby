@@ -204,9 +204,7 @@ func translateDeviceProfile(dp *embyDeviceProfile, req playbackInfoRequest) play
 		cap.AudioCodecs = appendUnique(cap.AudioCodecs, audioCodecs...)
 	}
 
-	// Fallback to TranscodingProfiles when DirectPlayProfiles omit video/audio codecs,
-	// and detect legacy TS-only HLS clients (e.g. Samsung Tizen, older webOS, Roku).
-	var hasTSHLS, hasCMAFHLS bool
+	// Fallback to TranscodingProfiles when DirectPlayProfiles omit video/audio codecs.
 	for _, tp := range dp.TranscodingProfiles {
 		if tp.Type != "" && !strings.EqualFold(tp.Type, "Video") {
 			continue
@@ -220,22 +218,9 @@ func translateDeviceProfile(dp *embyDeviceProfile, req playbackInfoRequest) play
 		if int(tp.MaxAudioChannels) > 0 && (cap.MaxAudioChannels == 0 || int(tp.MaxAudioChannels) < cap.MaxAudioChannels) {
 			cap.MaxAudioChannels = int(tp.MaxAudioChannels)
 		}
-		if strings.EqualFold(tp.Protocol, "hls") {
-			if videoDPCount == 0 {
-				cap.PreferCMAFHLS = true
-			}
-			for _, c := range appendSplitLower(nil, tp.Container) {
-				switch c {
-				case "ts", "mpegts":
-					hasTSHLS = true
-				case "mp4", "fmp4", "cmaf", "m4s":
-					hasCMAFHLS = true
-				}
-			}
+		if strings.EqualFold(tp.Protocol, "hls") && videoDPCount == 0 {
+			cap.PreferCMAFHLS = true
 		}
-	}
-	if hasTSHLS && !hasCMAFHLS {
-		cap.PreferMPEGTS = true
 	}
 
 	if req.EnableDirectPlay != nil && !*req.EnableDirectPlay {

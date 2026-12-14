@@ -795,42 +795,6 @@ export interface V1Operations {
       200: unknown;
     };
   };
-  /** Tier 1 Pure-Go MPEG-TS Remux HLS v3 master playlist (zero FFmpeg) */
-  serveRemuxTSMaster: {
-    method: 'GET';
-    path: '/media/v1/assets/{assetId}/remux-ts/master.m3u8';
-    pathParams: {
-      assetId: number;
-    };
-    responses: {
-      200: unknown;
-    };
-  };
-  /** Tier 1 Pure-Go MPEG-TS Remux HLS v3 VOD media playlist */
-  serveRemuxTSPlaylist: {
-    method: 'GET';
-    path: '/media/v1/assets/{assetId}/remux-ts/{track}/main.m3u8';
-    pathParams: {
-      assetId: number;
-      track: string;
-    };
-    responses: {
-      200: unknown;
-    };
-  };
-  /** Tier 1 Pure-Go MPEG-TS Remux media segment (.ts) */
-  serveRemuxTSSegment: {
-    method: 'GET';
-    path: '/media/v1/assets/{assetId}/remux-ts/{track}/seg/{segment}';
-    pathParams: {
-      assetId: number;
-      track: string;
-      segment: string;
-    };
-    responses: {
-      200: unknown;
-    };
-  };
   /** Tier 2 Demuxed Hybrid master playlist (Pure-Go video copy + audio-only transcode) */
   serveHybridMaster: {
     method: 'GET';
@@ -873,45 +837,6 @@ export interface V1Operations {
   serveHybridAudioSegment: {
     method: 'GET';
     path: '/media/v1/assets/{assetId}/hybrid/{profile}/audio/{track}/seg/{segment}';
-    pathParams: {
-      assetId: number;
-      profile: string;
-      track: string;
-      segment: string;
-    };
-    responses: {
-      200: unknown;
-    };
-  };
-  /** Tier 2 demuxed hybrid HLS v3 MPEG-TS master playlist for legacy TS-only TVs */
-  serveHybridTSMaster: {
-    method: 'GET';
-    path: '/media/v1/assets/{assetId}/hybrid-ts/{profile}/master.m3u8';
-    pathParams: {
-      assetId: number;
-      profile: string;
-    };
-    responses: {
-      200: unknown;
-    };
-  };
-  /** Tier 2 demuxed hybrid HLS v3 MPEG-TS media playlist */
-  serveHybridTSPlaylist: {
-    method: 'GET';
-    path: '/media/v1/assets/{assetId}/hybrid-ts/{profile}/{track}/main.m3u8';
-    pathParams: {
-      assetId: number;
-      profile: string;
-      track: string;
-    };
-    responses: {
-      200: unknown;
-    };
-  };
-  /** Tier 2 demuxed hybrid MPEG-TS segment muxed in pure Go from shared CMAF segcache */
-  serveHybridTSSegment: {
-    method: 'GET';
-    path: '/media/v1/assets/{assetId}/hybrid-ts/{profile}/{track}/seg/{segment}';
     pathParams: {
       assetId: number;
       profile: string;
@@ -1002,45 +927,6 @@ export interface V1Operations {
     pathParams: {
       assetId: number;
       profile: string;
-      segment: string;
-    };
-    responses: {
-      200: unknown;
-    };
-  };
-  /** Tier 3 windowed transcode HLS v3 MPEG-TS master playlist for legacy TS-only TVs */
-  serveTranscodeTSMaster: {
-    method: 'GET';
-    path: '/media/v1/assets/{assetId}/transcode-ts/{profile}/master.m3u8';
-    pathParams: {
-      assetId: number;
-      profile: string;
-    };
-    responses: {
-      200: unknown;
-    };
-  };
-  /** Tier 3 windowed transcode HLS v3 MPEG-TS media playlist */
-  serveTranscodeTSPlaylist: {
-    method: 'GET';
-    path: '/media/v1/assets/{assetId}/transcode-ts/{profile}/{track}/main.m3u8';
-    pathParams: {
-      assetId: number;
-      profile: string;
-      track: string;
-    };
-    responses: {
-      200: unknown;
-    };
-  };
-  /** Tier 3 windowed transcode MPEG-TS segment muxed in pure Go from shared CMAF segcache */
-  serveTranscodeTSSegment: {
-    method: 'GET';
-    path: '/media/v1/assets/{assetId}/transcode-ts/{profile}/{track}/seg/{segment}';
-    pathParams: {
-      assetId: number;
-      profile: string;
-      track: string;
       segment: string;
     };
     responses: {
@@ -1219,16 +1105,10 @@ export interface V1Routes {
   'GET /media/v1/assets/{assetId}/remux/{track}/main.m3u8': V1Operations['serveRemuxTrackPlaylist'];
   'GET /media/v1/assets/{assetId}/remux/{track}/init.mp4': V1Operations['serveRemuxTrackInit'];
   'GET /media/v1/assets/{assetId}/remux/{track}/seg/{segment}': V1Operations['serveRemuxTrackSegment'];
-  'GET /media/v1/assets/{assetId}/remux-ts/master.m3u8': V1Operations['serveRemuxTSMaster'];
-  'GET /media/v1/assets/{assetId}/remux-ts/{track}/main.m3u8': V1Operations['serveRemuxTSPlaylist'];
-  'GET /media/v1/assets/{assetId}/remux-ts/{track}/seg/{segment}': V1Operations['serveRemuxTSSegment'];
   'GET /media/v1/assets/{assetId}/hybrid/{profile}/master.m3u8': V1Operations['serveHybridMaster'];
   'GET /media/v1/assets/{assetId}/hybrid/{profile}/audio/{track}/main.m3u8': V1Operations['serveHybridAudioPlaylist'];
   'GET /media/v1/assets/{assetId}/hybrid/{profile}/audio/{track}/init.mp4': V1Operations['serveHybridAudioInit'];
   'GET /media/v1/assets/{assetId}/hybrid/{profile}/audio/{track}/seg/{segment}': V1Operations['serveHybridAudioSegment'];
-  'GET /media/v1/assets/{assetId}/hybrid-ts/{profile}/master.m3u8': V1Operations['serveHybridTSMaster'];
-  'GET /media/v1/assets/{assetId}/hybrid-ts/{profile}/{track}/main.m3u8': V1Operations['serveHybridTSPlaylist'];
-  'GET /media/v1/assets/{assetId}/hybrid-ts/{profile}/{track}/seg/{segment}': V1Operations['serveHybridTSSegment'];
   'GET /media/v1/assets/{assetId}/transcode/{profile}/master.m3u8': V1Operations['serveTranscodeMaster'];
   'GET /media/v1/assets/{assetId}/transcode/{profile}/main.m3u8': V1Operations['serveTranscodePlaylist'];
   'GET /media/v1/assets/{assetId}/transcode/{profile}/init.mp4': V1Operations['serveTranscodeInit'];
@@ -1236,9 +1116,6 @@ export interface V1Routes {
   'GET /media/v1/assets/{assetId}/transcode/{profile}/video/main.m3u8': V1Operations['serveTranscodeVideoPlaylist'];
   'GET /media/v1/assets/{assetId}/transcode/{profile}/video/init.mp4': V1Operations['serveTranscodeVideoInit'];
   'GET /media/v1/assets/{assetId}/transcode/{profile}/video/seg/{segment}': V1Operations['serveTranscodeVideoSegment'];
-  'GET /media/v1/assets/{assetId}/transcode-ts/{profile}/master.m3u8': V1Operations['serveTranscodeTSMaster'];
-  'GET /media/v1/assets/{assetId}/transcode-ts/{profile}/{track}/main.m3u8': V1Operations['serveTranscodeTSPlaylist'];
-  'GET /media/v1/assets/{assetId}/transcode-ts/{profile}/{track}/seg/{segment}': V1Operations['serveTranscodeTSSegment'];
   'GET /media/v1/assets/{assetId}/sub/{track}/main.m3u8': V1Operations['serveSubtitlePlaylist'];
   'GET /media/v1/assets/{assetId}/sub/{track}/sub.vtt': V1Operations['serveSubtitleVTT'];
   'GET /media/v1/assets/{assetId}/sub/{track}/fonts/{blobKey}': V1Operations['serveSubtitleFont'];

@@ -99,12 +99,6 @@ func (a *Adapter) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 		PreferredAudioIdx: req.AudioStreamIndex,
 		PreferredSubIdx:   req.SubtitleStreamIndex,
 		AllowTranscode:    &allowTranscode,
-		AllowedPrefixFn: func(detItemID, _ int64, plan playback.MediaPlan) string {
-			if plan.Tier == playback.TierCMAFRemux && plan.DeliveryContainer == playback.ContainerMPEGTS {
-				return fmt.Sprintf("/emby/videos/%s/remux-ts/", strings.ToLower(idcodec.EncodeHex32(detItemID)))
-			}
-			return ""
-		},
 	})
 	if err != nil {
 		switch {
@@ -188,80 +182,38 @@ func buildPlannedMediaSource(
 		ms.DirectStreamURL = fmt.Sprintf("/media/v1/assets/%d/direct?%s=%s", asset.ID, ticket.QueryParam, escapedTok)
 
 	case playback.TierCMAFRemux:
-		if plan.DeliveryContainer == playback.ContainerMPEGTS {
-			itemHex := idcodec.EncodeHex32(itemID)
-			assetHex := idcodec.EncodeHex32(asset.ID)
-			tsURL := fmt.Sprintf("/emby/Videos/%s/remux-ts/master.m3u8?MediaSourceId=%s&%s=%s%s",
-				itemHex, assetHex, ticket.QueryParam, escapedTok, startParam)
-			if plan.SelectedAudioIdx >= 0 {
-				tsURL += fmt.Sprintf("&AudioStreamIndex=%d", plan.SelectedAudioIdx)
-			}
-			ms.SupportsDirectPlay = false
-			ms.SupportsDirectStream = true
-			ms.SupportsTranscoding = true
-			ms.DirectStreamURL = tsURL
-			ms.TranscodingURL = tsURL
-			ms.TranscodingSubProtocol = "hls"
-			ms.TranscodingContainer = "ts"
-		} else {
-			remuxURL := fmt.Sprintf("/media/v1/assets/%d/remux/master.m3u8?%s=%s%s", asset.ID, ticket.QueryParam, escapedTok, startParam)
-			ms.SupportsDirectPlay = false
-			ms.SupportsDirectStream = true
-			ms.SupportsTranscoding = true
-			ms.DirectStreamURL = remuxURL
-			ms.TranscodingURL = remuxURL
-			ms.TranscodingSubProtocol = "hls"
-			ms.TranscodingContainer = "mp4"
-		}
+		remuxURL := fmt.Sprintf("/media/v1/assets/%d/remux/master.m3u8?%s=%s%s", asset.ID, ticket.QueryParam, escapedTok, startParam)
+		ms.SupportsDirectPlay = false
+		ms.SupportsDirectStream = true
+		ms.SupportsTranscoding = true
+		ms.DirectStreamURL = remuxURL
+		ms.TranscodingURL = remuxURL
+		ms.TranscodingSubProtocol = "hls"
+		ms.TranscodingContainer = "mp4"
 
 	case playback.TierDemuxedHybrid:
-		if plan.DeliveryContainer == playback.ContainerMPEGTS {
-			hybridTSURL := fmt.Sprintf("/media/v1/assets/%d/hybrid-ts/%s/master.m3u8?%s=%s%s",
-				asset.ID, url.PathEscape(plan.ProfileHash), ticket.QueryParam, escapedTok, startParam)
-			if plan.SelectedAudioIdx >= 0 {
-				hybridTSURL += fmt.Sprintf("&AudioStreamIndex=%d", plan.SelectedAudioIdx)
-			}
-			ms.SupportsDirectPlay = false
-			ms.SupportsDirectStream = true
-			ms.SupportsTranscoding = true
-			ms.TranscodingURL = hybridTSURL
-			ms.TranscodingSubProtocol = "hls"
-			ms.TranscodingContainer = "ts"
-		} else {
-			hybridURL := fmt.Sprintf("/media/v1/assets/%d/hybrid/%s/master.m3u8?%s=%s%s",
-				asset.ID, url.PathEscape(plan.ProfileHash), ticket.QueryParam, escapedTok, startParam)
-			ms.SupportsDirectPlay = false
-			ms.SupportsDirectStream = true
-			ms.SupportsTranscoding = true
-			ms.TranscodingURL = hybridURL
-			ms.TranscodingSubProtocol = "hls"
-			ms.TranscodingContainer = "mp4"
-		}
+		hybridURL := fmt.Sprintf("/media/v1/assets/%d/hybrid/%s/master.m3u8?%s=%s%s",
+			asset.ID, url.PathEscape(plan.ProfileHash), ticket.QueryParam, escapedTok, startParam)
+		ms.SupportsDirectPlay = false
+		ms.SupportsDirectStream = true
+		ms.SupportsTranscoding = true
+		ms.TranscodingURL = hybridURL
+		ms.TranscodingSubProtocol = "hls"
+		ms.TranscodingContainer = "mp4"
 
 	default: // playback.TierWindowTranscode
 		audioParam := ""
 		if plan.AudioProfileHash != "" {
 			audioParam = "&audio_profile=" + url.QueryEscape(plan.AudioProfileHash)
 		}
-		if plan.DeliveryContainer == playback.ContainerMPEGTS {
-			transcodeTSURL := fmt.Sprintf("/media/v1/assets/%d/transcode-ts/%s/master.m3u8?%s=%s%s%s",
-				asset.ID, url.PathEscape(plan.ProfileHash), ticket.QueryParam, escapedTok, startParam, audioParam)
-			ms.SupportsDirectPlay = false
-			ms.SupportsDirectStream = false
-			ms.SupportsTranscoding = true
-			ms.TranscodingURL = transcodeTSURL
-			ms.TranscodingSubProtocol = "hls"
-			ms.TranscodingContainer = "ts"
-		} else {
-			transcodeURL := fmt.Sprintf("/media/v1/assets/%d/transcode/%s/master.m3u8?%s=%s%s%s",
-				asset.ID, url.PathEscape(plan.ProfileHash), ticket.QueryParam, escapedTok, startParam, audioParam)
-			ms.SupportsDirectPlay = false
-			ms.SupportsDirectStream = false
-			ms.SupportsTranscoding = true
-			ms.TranscodingURL = transcodeURL
-			ms.TranscodingSubProtocol = "hls"
-			ms.TranscodingContainer = "mp4"
-		}
+		transcodeURL := fmt.Sprintf("/media/v1/assets/%d/transcode/%s/master.m3u8?%s=%s%s%s",
+			asset.ID, url.PathEscape(plan.ProfileHash), ticket.QueryParam, escapedTok, startParam, audioParam)
+		ms.SupportsDirectPlay = false
+		ms.SupportsDirectStream = false
+		ms.SupportsTranscoding = true
+		ms.TranscodingURL = transcodeURL
+		ms.TranscodingSubProtocol = "hls"
+		ms.TranscodingContainer = "mp4"
 	}
 
 	return ms
@@ -511,151 +463,6 @@ func (a *Adapter) handleAudioStream(w http.ResponseWriter, r *http.Request) {
 	if err := a.mediaPlane.ServeDirect(r.Context(), w, r, assetID); err != nil {
 		writeMediaPlaneError(w, err)
 	}
-}
-
-// GET/HEAD /emby/Videos/{itemId}/remux-ts/master.m3u8
-func (a *Adapter) handleVideoRemuxTSMaster(w http.ResponseWriter, r *http.Request) {
-	assetID, claims, hasClaims, status, msg := a.resolveEmbyRemuxTSAsset(r)
-	if status != 0 {
-		writeEmbyError(w, status, msg)
-		return
-	}
-	ctx := r.Context()
-	if hasClaims {
-		ctx = mediaplane.WithTicketClaims(ctx, claims)
-	}
-	if err := a.mediaPlane.ServeRemuxTSMaster(ctx, w, r, assetID, r.URL.RawQuery); err != nil {
-		writeMediaPlaneError(w, err)
-	}
-}
-
-// GET/HEAD /emby/Videos/{itemId}/remux-ts/{track}/main.m3u8
-func (a *Adapter) handleVideoRemuxTSPlaylist(w http.ResponseWriter, r *http.Request) {
-	assetID, claims, hasClaims, status, msg := a.resolveEmbyRemuxTSAsset(r)
-	if status != 0 {
-		writeEmbyError(w, status, msg)
-		return
-	}
-	ctx := r.Context()
-	if hasClaims {
-		ctx = mediaplane.WithTicketClaims(ctx, claims)
-	}
-	track := r.PathValue("track")
-	if err := a.mediaPlane.ServeRemuxTSPlaylist(ctx, w, r, assetID, track, r.URL.RawQuery); err != nil {
-		writeMediaPlaneError(w, err)
-	}
-}
-
-// GET/HEAD /emby/Videos/{itemId}/remux-ts/{track}/seg/{segment}
-func (a *Adapter) handleVideoRemuxTSSegment(w http.ResponseWriter, r *http.Request) {
-	assetID, claims, hasClaims, status, msg := a.resolveEmbyRemuxTSAsset(r)
-	if status != 0 {
-		writeEmbyError(w, status, msg)
-		return
-	}
-	ctx := r.Context()
-	if hasClaims {
-		ctx = mediaplane.WithTicketClaims(ctx, claims)
-	}
-	track := r.PathValue("track")
-	segIdx, err := mediaplane.ParseTSSegmentIndex(r.PathValue("segment"))
-	if err != nil {
-		writeMediaPlaneError(w, err)
-		return
-	}
-	if err := a.mediaPlane.ServeRemuxTSSegment(ctx, w, r, assetID, track, segIdx); err != nil {
-		writeMediaPlaneError(w, err)
-	}
-}
-
-func (a *Adapter) resolveEmbyRemuxTSAsset(r *http.Request) (int64, ticket.Claims, bool, int, string) {
-	if a.catalog == nil || a.mediaPlane == nil || a.identity == nil {
-		return 0, ticket.Claims{}, false, http.StatusServiceUnavailable, "media service unavailable"
-	}
-	itemID, err := idcodec.ParseFlexibleID(r.PathValue("itemId"))
-	if err != nil {
-		return 0, ticket.Claims{}, false, http.StatusBadRequest, "invalid itemId"
-	}
-
-	if ticket.ExtractQueryParam(r.URL.RawQuery, ticket.QueryParam) != "" {
-		claims, err := a.mediaPlane.AuthorizeRequest(r)
-		if err != nil {
-			if errors.Is(err, mediaplane.ErrForbidden) {
-				return 0, ticket.Claims{}, false, http.StatusForbidden, "ticket scope mismatch"
-			}
-			return 0, ticket.Claims{}, false, http.StatusUnauthorized, "invalid or expired ticket"
-		}
-		u, err := a.identity.GetUser(r.Context(), claims.UserID)
-		if err != nil {
-			return 0, ticket.Claims{}, false, http.StatusUnauthorized, "invalid ticket user"
-		}
-		if u.Disabled {
-			return 0, ticket.Claims{}, false, http.StatusForbidden, "user account disabled"
-		}
-		if claims.PolicyVersion < u.PolicyVersion {
-			return 0, ticket.Claims{}, false, http.StatusUnauthorized, "stale ticket policy"
-		}
-		detail, err := a.catalog.GetDetailStatic(r.Context(), userAccessFromUser(u), itemID)
-		if err != nil {
-			if errors.Is(err, catalog.ErrForbidden) {
-				return 0, ticket.Claims{}, false, http.StatusForbidden, "access denied"
-			}
-			if errors.Is(err, catalog.ErrNotFound) {
-				return 0, ticket.Claims{}, false, http.StatusNotFound, "item not found"
-			}
-			return 0, ticket.Claims{}, false, http.StatusInternalServerError, "catalog error"
-		}
-		if !detailContainsAsset(detail.Versions, claims.AssetID) {
-			return 0, ticket.Claims{}, false, http.StatusForbidden, "asset does not belong to item"
-		}
-		if rawMSID := strings.TrimSpace(queryParam(r.URL.Query(), "MediaSourceId")); rawMSID != "" {
-			if reqAssetID, parseErr := idcodec.ParseFlexibleID(rawMSID); parseErr == nil && reqAssetID > 0 && reqAssetID != claims.AssetID {
-				return 0, ticket.Claims{}, false, http.StatusForbidden, "ticket asset mismatch"
-			}
-		}
-		return claims.AssetID, claims, true, 0, ""
-	}
-
-	tok := extractEmbyToken(r)
-	if tok == "" {
-		return 0, ticket.Claims{}, false, http.StatusUnauthorized, "missing authentication token"
-	}
-	p, err := a.identity.ResolveToken(r.Context(), tok)
-	if err != nil {
-		if errors.Is(err, identity.ErrDisabled) {
-			return 0, ticket.Claims{}, false, http.StatusForbidden, "user account disabled"
-		}
-		return 0, ticket.Claims{}, false, http.StatusUnauthorized, "invalid or expired token"
-	}
-	detail, err := a.catalog.GetDetailStatic(r.Context(), userAccessFromUser(p.User), itemID)
-	if err != nil {
-		if errors.Is(err, catalog.ErrForbidden) {
-			return 0, ticket.Claims{}, false, http.StatusForbidden, "access denied"
-		}
-		if errors.Is(err, catalog.ErrNotFound) {
-			return 0, ticket.Claims{}, false, http.StatusNotFound, "item not found"
-		}
-		return 0, ticket.Claims{}, false, http.StatusInternalServerError, "catalog error"
-	}
-	assetID := selectAssetID(detail.Versions, queryParam(r.URL.Query(), "MediaSourceId"))
-	if assetID <= 0 {
-		return 0, ticket.Claims{}, false, http.StatusNotFound, "no playable asset found"
-	}
-	return assetID, ticket.Claims{}, false, 0, ""
-}
-
-func detailContainsAsset(versions []catalog.MediaVersion, assetID int64) bool {
-	if assetID <= 0 {
-		return false
-	}
-	for _, v := range versions {
-		for _, a := range v.Assets {
-			if a.ID == assetID {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // DELETE /emby/Videos/ActiveEncodings

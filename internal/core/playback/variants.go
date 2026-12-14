@@ -115,13 +115,13 @@ func SelectedAudioRFC6381Codec(desc AssetDescriptor, plan MediaPlan) string {
 
 // BuildVideoVariantLadder computes the ordered list of playable video variants
 // (primary rendition plus lower authorized ABR ladder rungs for Tier 3 window
-// transcoding) for a CMAF playback plan. Returns nil for audio-only assets,
-// Direct Play, or MPEG-TS delivery.
+// transcoding) for a CMAF playback plan. Returns nil for audio-only assets or
+// Direct Play.
 func BuildVideoVariantLadder(desc AssetDescriptor, plan MediaPlan) []VideoVariantSpec {
 	if desc.Video == nil || strings.TrimSpace(plan.TargetVideoCodec) == "" {
 		return nil
 	}
-	if plan.Tier == TierDirectPlay || plan.DeliveryContainer == ContainerMPEGTS {
+	if plan.Tier == TierDirectPlay {
 		return nil
 	}
 

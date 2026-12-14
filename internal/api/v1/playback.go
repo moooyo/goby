@@ -37,7 +37,6 @@ type ClientCapability struct {
 	ClientVTT             bool     `json:"client_vtt,omitempty"`
 	ClientWasmAudioCodecs []string `json:"client_wasm_audio_codecs,omitempty"`
 	PreferCMAFHLS         bool     `json:"prefer_cmaf_hls,omitempty"`
-	PreferMPEGTS          bool     `json:"prefer_mpegts,omitempty"`
 }
 
 // ToCore converts ClientCapability into playback.ClientCapability.
@@ -59,7 +58,6 @@ func (c ClientCapability) ToCore() playback.ClientCapability {
 		ClientVTT:             c.ClientVTT,
 		ClientWasmAudioCodecs: c.ClientWasmAudioCodecs,
 		PreferCMAFHLS:         c.PreferCMAFHLS,
-		PreferMPEGTS:          c.PreferMPEGTS,
 	}
 }
 
@@ -108,7 +106,6 @@ func (c *ClientCapability) UnmarshalJSON(data []byte) error {
 		merged.ClientWasmAudioCodecs = core.ClientWasmAudioCodecs
 	}
 	merged.PreferCMAFHLS = merged.PreferCMAFHLS || core.PreferCMAFHLS
-	merged.PreferMPEGTS = merged.PreferMPEGTS || core.PreferMPEGTS
 	*c = merged
 	return nil
 }
@@ -725,29 +722,20 @@ func buildStreamURL(assetID int64, plan playback.MediaPlan, signedTicket string)
 	case playback.TierDirectPlay:
 		return fmt.Sprintf("/media/v1/assets/%d/direct?%s", assetID, q)
 	case playback.TierCMAFRemux:
-		if plan.DeliveryContainer == playback.ContainerMPEGTS {
-			return fmt.Sprintf("/media/v1/assets/%d/remux-ts/master.m3u8?%s", assetID, q)
-		}
 		return fmt.Sprintf("/media/v1/assets/%d/remux/master.m3u8?%s", assetID, q)
 	case playback.TierDemuxedHybrid:
-		if plan.DeliveryContainer == playback.ContainerMPEGTS {
-			return fmt.Sprintf("/media/v1/assets/%d/hybrid-ts/%s/master.m3u8?%s", assetID, url.PathEscape(plan.ProfileHash), q)
-		}
 		return fmt.Sprintf("/media/v1/assets/%d/hybrid/%s/master.m3u8?%s", assetID, url.PathEscape(plan.ProfileHash), q)
 	default:
 		extra := ""
 		if plan.AudioProfileHash != "" {
 			extra = "&audio_profile=" + url.QueryEscape(plan.AudioProfileHash)
 		}
-		if plan.DeliveryContainer == playback.ContainerMPEGTS {
-			return fmt.Sprintf("/media/v1/assets/%d/transcode-ts/%s/master.m3u8?%s%s", assetID, url.PathEscape(plan.ProfileHash), q, extra)
-		}
 		return fmt.Sprintf("/media/v1/assets/%d/transcode/%s/master.m3u8?%s%s", assetID, url.PathEscape(plan.ProfileHash), q, extra)
 	}
 }
 
 func buildNativeStreamManifest(asset catalog.MediaAsset, plan playback.MediaPlan, client playback.ClientCapability, signedTicket string, durationMS int64) *NativeStreamManifestDTO {
-	if plan.Tier == playback.TierDirectPlay || plan.DeliveryContainer == playback.ContainerMPEGTS {
+	if plan.Tier == playback.TierDirectPlay {
 		return nil
 	}
 	if plan.Tier != playback.TierCMAFRemux && plan.Tier != playback.TierDemuxedHybrid && plan.Tier != playback.TierWindowTranscode {

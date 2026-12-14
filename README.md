@@ -1,6 +1,6 @@
 # Goby
 
-Goby is a high-performance, protocol-neutral Linux media server built around three single-responsibility planes — a `CGO_ENABLED=0` Go control and zero-copy delivery plane, isolated memory-safe Rust media (`goby-gpu-helper`, `goby-cpu-helper`, `goby-font-helper`) and search (`goby-search` / Tantivy) processes, and zero-trigger PostgreSQL 17 + multi-backend read-only media storage (POSIX / S3 / WebDAV) & content-addressed object storage — featuring first-class Native (`/api/v1`, `/admin/v1`, `/media/v1` standard Chunked CMAF for native MSE / Safari `ManagedMediaSource` streaming backed by internal `mediaframe.v1` IPC) and Emby playback compatibility, pure-Go CMAF/fMP4 and MPEG-TS media kernels, and standalone React frontends (`web/player` and `web/admin`).
+Goby is a high-performance, protocol-neutral Linux media server built around three single-responsibility planes — a `CGO_ENABLED=0` Go control and zero-copy delivery plane, isolated memory-safe Rust media (`goby-gpu-helper`, `goby-cpu-helper`, `goby-font-helper`) and search (`goby-search` / Tantivy) processes, and zero-trigger PostgreSQL 17 + multi-backend read-only media storage (POSIX / S3 / WebDAV) & content-addressed object storage — featuring first-class Native (`/api/v1`, `/admin/v1`, `/media/v1` standard Chunked CMAF for native MSE / Safari `ManagedMediaSource` streaming backed by internal `mediaframe.v1` IPC) and Emby playback compatibility, a pure-Go CMAF/fMP4 media kernel, and standalone React frontends (`web/player` and `web/admin`).
 
 ## Architecture
 
