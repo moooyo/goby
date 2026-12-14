@@ -35,12 +35,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libavfilter-dev \
       libavutil-dev \
       libswresample-dev \
+      libplacebo-dev \
+      libvulkan-dev \
+      libdrm-dev \
     && rm -rf /var/lib/apt/lists/*
 COPY cmd/goby-gpu-helper ./cmd/goby-gpu-helper
 RUN mkdir -p /out \
     && cd cmd/goby-gpu-helper \
-    && cargo build --release --locked --bin goby-gpu-helper \
-    && cp target/release/goby-gpu-helper /out/goby-gpu-helper
+    && cargo build --release --locked --bin goby-gpu-helper --bin goby-cpu-helper \
+    && cp target/release/goby-gpu-helper /out/goby-gpu-helper \
+    && cp target/release/goby-cpu-helper /out/goby-cpu-helper
 
 FROM debian:trixie-slim AS runtime-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -50,12 +54,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libavfilter10 \
       libavutil59 \
       libswresample5 \
+      libplacebo349 \
       libvulkan1 \
     && rm -rf /var/lib/apt/lists/* /usr/share/doc/* /usr/share/man/* /usr/share/info/* /usr/share/locale/* \
     && groupadd -g 10001 goby && useradd -u 10001 -g 10001 -M -s /usr/sbin/nologin goby \
     && install -d -o 10001 -g 10001 /var/cache/goby-gpu
 COPY --from=builder /out/goby-worker /usr/local/bin/goby-worker
 COPY --from=helper-builder /out/goby-gpu-helper /usr/local/bin/goby-gpu-helper
+COPY --from=helper-builder /out/goby-cpu-helper /usr/local/bin/goby-cpu-helper
 ENV XDG_CACHE_HOME=/tmp
 USER 10001:10001
 EXPOSE 8098

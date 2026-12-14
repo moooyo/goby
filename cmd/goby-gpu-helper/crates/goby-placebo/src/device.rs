@@ -1,0 +1,292 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::ptr;
+
+use crate::ffi;
+
+pub const DEFAULT_CACHE_MAX_OBJECT_BYTES: usize = 4 * 1024 * 1024;
+pub const DEFAULT_CACHE_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+
+/// RAII wrapper over `pl_log`.
+pub struct PlLog {
+    raw: ffi::pl_log,
+}
+
+impl PlLog {
+    pub fn new(level: ffi::pl_log_level) -> Result<Self, String> {
+        let raw = unsafe { ffi::goby_pl_log_create(level as i32) };
+        if raw.is_null() {
+            return Err("pl_log_create returned null".to_string());
+        }
+        Ok(Self { raw })
+    }
+
+    pub fn as_raw(&self) -> ffi::pl_log {
+        self.raw
+    }
+}
+
+impl Drop for PlLog {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe { ffi::pl_log_destroy(&mut self.raw) };
+        }
+    }
+}
+
+/// RAII wrapper over `pl_cache` supporting atomic on-disk persistence.
+pub struct PlCache {
+    raw: ffi::pl_cache,
+    path: Option<PathBuf>,
+    dirty: bool,
+}
+
+impl PlCache {
+    pub fn new(max_object_bytes: usize, max_total_bytes: usize) -> Result<Self, String> {
+        let raw = unsafe { ffi::goby_pl_cache_create(max_object_bytes, max_total_bytes) };
+        if raw.is_null() {
+            return Err("pl_cache_create returned null".to_string());
+        }
+        Ok(Self {
+            raw,
+            path: None,
+            dirty: false,
+        })
+    }
+
+    pub fn as_raw(&self) -> ffi::pl_cache {
+        self.raw
+    }
+
+    pub fn set_path(&mut self, path: PathBuf) {
+        self.path = Some(path);
+    }
+
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    /// Loads serialized `pl_cache` entries from `path` if the file exists.
+    pub fn load_from_file(&mut self, path: &Path) -> Result<bool, String> {
+        self.path = Some(path.to_path_buf());
+        let data = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(format!("read pl_cache '{}': {}", path.display(), err)),
+        };
+        if data.is_empty() {
+            return Ok(false);
+        }
+        let ok = unsafe { ffi::goby_pl_cache_load_buf(self.raw, data.as_ptr(), data.len()) != 0 };
+        Ok(ok)
+    }
+
+    /// Atomically serializes `pl_cache` to `path` via `.tmp.<pid>` + `rename`.
+    pub fn save_to_file(&mut self, path: &Path) -> Result<usize, String> {
+        let needed = unsafe { ffi::goby_pl_cache_save_buf(self.raw, ptr::null_mut(), 0) };
+        let mut buf = vec![0u8; needed];
+        let written = if needed > 0 {
+            unsafe { ffi::goby_pl_cache_save_buf(self.raw, buf.as_mut_ptr(), buf.len()) }
+        } else {
+            0
+        };
+        buf.truncate(written);
+
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    format!("create pl_cache dir '{}': {}", parent.display(), e)
+                })?;
+            }
+        }
+        let tmp_name = format!(
+            "{}.tmp.{}",
+            path.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("pl_cache"),
+            std::process::id()
+        );
+        let tmp_path = path.with_file_name(tmp_name);
+        fs::write(&tmp_path, &buf)
+            .map_err(|e| format!("write pl_cache tmp '{}': {}", tmp_path.display(), e))?;
+        fs::rename(&tmp_path, path)
+            .map_err(|e| format!("rename pl_cache '{}' -> '{}': {}", tmp_path.display(), path.display(), e))?;
+        self.path = Some(path.to_path_buf());
+        self.dirty = false;
+        Ok(written)
+    }
+
+    pub fn save_if_dirty(&mut self) -> Result<Option<usize>, String> {
+        if !self.dirty {
+            return Ok(None);
+        }
+        let Some(path) = self.path.clone() else {
+            return Ok(None);
+        };
+        self.save_to_file(&path).map(Some)
+    }
+}
+
+impl Drop for PlCache {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe { ffi::pl_cache_destroy(&mut self.raw) };
+        }
+    }
+}
+
+/// RAII wrapper over `pl_vulkan` (owned standalone or imported from FFmpeg's `AVVulkanDeviceContext`).
+pub struct PlVulkan {
+    raw: ffi::pl_vulkan,
+}
+
+impl PlVulkan {
+    pub fn create_headless(log: &PlLog, allow_software: bool) -> Result<Self, String> {
+        let raw = unsafe {
+            ffi::goby_pl_vulkan_create_headless(log.as_raw(), i32::from(allow_software))
+        };
+        if raw.is_null() {
+            return Err("pl_vulkan_create returned null".to_string());
+        }
+        Ok(Self { raw })
+    }
+
+    /// Borrows an existing FFmpeg `AVBufferRef` wrapping `AVHWDeviceContext`
+    /// (`AV_HWDEVICE_TYPE_VULKAN`). Caller must ensure `vk_dev_ref` outlives
+    /// this `PlVulkan` instance.
+    ///
+    /// # Safety
+    /// `vk_dev_ref` must be a valid non-null `AVBufferRef` pointing to a live
+    /// `AVHWDeviceContext` of type `AV_HWDEVICE_TYPE_VULKAN` that remains valid
+    /// until this `PlVulkan` is dropped.
+    pub unsafe fn import_from_av_vulkan_ctx(
+        log: &PlLog,
+        vk_dev_ref: *const ffi::AVBufferRef,
+    ) -> Result<Self, String> {
+        if vk_dev_ref.is_null() {
+            return Err("null AVBufferRef passed to pl_vulkan_import".to_string());
+        }
+        let raw = ffi::goby_pl_vulkan_import_av_ctx(log.as_raw(), vk_dev_ref);
+        if raw.is_null() {
+            return Err("pl_vulkan_import failed for AVVulkanDeviceContext".to_string());
+        }
+        Ok(Self { raw })
+    }
+
+    pub fn gpu(&self) -> ffi::pl_gpu {
+        unsafe { ffi::goby_pl_vulkan_gpu(self.raw) }
+    }
+}
+
+impl Drop for PlVulkan {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe { ffi::pl_vulkan_destroy(&mut self.raw) };
+        }
+    }
+}
+
+/// Process-wide GPU rendering context owning `pl_renderer` -> `pl_cache` ->
+/// `pl_vulkan` -> `pl_log` in strict top-to-bottom Rust `Drop` order.
+pub struct PlGpuContext {
+    renderer: ffi::pl_renderer,
+    cache: PlCache,
+    vulkan: PlVulkan,
+    _log: PlLog,
+}
+
+impl PlGpuContext {
+    pub fn new_headless(
+        allow_software: bool,
+        cache_path: Option<&Path>,
+    ) -> Result<Self, String> {
+        let log = PlLog::new(ffi::PL_LOG_WARN)?;
+        let vulkan = PlVulkan::create_headless(&log, allow_software)?;
+        Self::from_parts(log, vulkan, cache_path)
+    }
+
+    /// # Safety
+    /// `vk_dev_ref` must outlive the returned `PlGpuContext` (enforced by field
+    /// declaration order in `PersistentHwState`).
+    pub unsafe fn import_from_av_vulkan_ctx(
+        vk_dev_ref: *const ffi::AVBufferRef,
+        cache_path: Option<&Path>,
+    ) -> Result<Self, String> {
+        let log = PlLog::new(ffi::PL_LOG_WARN)?;
+        let vulkan = PlVulkan::import_from_av_vulkan_ctx(&log, vk_dev_ref)?;
+        Self::from_parts(log, vulkan, cache_path)
+    }
+
+    fn from_parts(
+        log: PlLog,
+        vulkan: PlVulkan,
+        cache_path: Option<&Path>,
+    ) -> Result<Self, String> {
+        let mut cache = PlCache::new(
+            DEFAULT_CACHE_MAX_OBJECT_BYTES,
+            DEFAULT_CACHE_MAX_TOTAL_BYTES,
+        )?;
+        if let Some(path) = cache_path {
+            let _ = cache.load_from_file(path);
+        }
+        let gpu = vulkan.gpu();
+        if gpu.is_null() {
+            return Err("pl_vulkan has null pl_gpu".to_string());
+        }
+        unsafe {
+            ffi::pl_gpu_set_cache(gpu, cache.as_raw());
+        }
+        let renderer = unsafe { ffi::pl_renderer_create(log.as_raw(), gpu) };
+        if renderer.is_null() {
+            return Err("pl_renderer_create returned null".to_string());
+        }
+        Ok(Self {
+            renderer,
+            cache,
+            vulkan,
+            _log: log,
+        })
+    }
+
+    pub fn renderer(&self) -> ffi::pl_renderer {
+        self.renderer
+    }
+
+    pub fn gpu(&self) -> ffi::pl_gpu {
+        self.vulkan.gpu()
+    }
+
+    /// Resets `pl_renderer` temporal state (peak-detection rolling average and
+    /// deinterlace history) on seek in O(1) without destroying the context.
+    pub fn flush_cache(&mut self) {
+        if !self.renderer.is_null() {
+            unsafe { ffi::pl_renderer_flush_cache(self.renderer) };
+        }
+    }
+
+    pub fn mark_cache_dirty(&mut self) {
+        self.cache.mark_dirty();
+    }
+
+    pub fn save_cache_if_dirty(&mut self) -> Result<Option<usize>, String> {
+        self.cache.save_if_dirty()
+    }
+}
+
+impl Drop for PlGpuContext {
+    fn drop(&mut self) {
+        let _ = self.cache.save_if_dirty();
+        if !self.renderer.is_null() {
+            unsafe { ffi::pl_renderer_destroy(&mut self.renderer) };
+        }
+        // Detach cache from pl_gpu before cache drops.
+        let gpu = self.vulkan.gpu();
+        if !gpu.is_null() {
+            unsafe { ffi::pl_gpu_set_cache(gpu, ptr::null_mut()) };
+        }
+    }
+}

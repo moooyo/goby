@@ -63,6 +63,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libavfilter-dev \
       libavutil-dev \
       libswresample-dev \
+      libplacebo-dev \
+      libvulkan-dev \
+      libdrm-dev \
       libharfbuzz-dev \
       libwoff-dev \
     && rm -rf /var/lib/apt/lists/*
@@ -86,6 +89,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libavfilter10 \
       libavutil59 \
       libswresample5 \
+      libplacebo349 \
       libvulkan1 \
       libharfbuzz-subset0 \
       libwoff1 \

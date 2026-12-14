@@ -96,6 +96,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "goby-placebo"
+version = "0.1.0"
+dependencies = [
+ "goby-libav",
+]
+
+[[package]]
 name = "goby-video"
 version = "0.1.0"
 dependencies = [

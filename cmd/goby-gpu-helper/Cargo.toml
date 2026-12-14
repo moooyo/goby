@@ -5,6 +5,7 @@ members = [
     "crates/goby-mediaframe",
     "crates/goby-index",
     "crates/goby-libav",
+    "crates/goby-placebo",
     "crates/goby-audio",
     "crates/goby-video",
     "crates/goby-cpu-jobs",
@@ -29,6 +30,7 @@ goby-helper-wire = { path = "crates/goby-helper-wire" }
 goby-mediaframe = { path = "crates/goby-mediaframe" }
 goby-index = { path = "crates/goby-index" }
 goby-libav = { path = "crates/goby-libav" }
+goby-placebo = { path = "crates/goby-placebo" }
 goby-audio = { path = "crates/goby-audio" }
 goby-video = { path = "crates/goby-video" }
 goby-cpu-jobs = { path = "crates/goby-cpu-jobs" }
