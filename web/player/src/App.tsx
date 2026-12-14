@@ -82,7 +82,7 @@ type Route =
   | { page: 'item'; id: number; seasonId?: number }
   | { page: 'search'; query?: string }
   | { page: 'settings' }
-  | { page: 'play'; id: number; restart?: boolean; assetId?: number };
+  | { page: 'play'; id: number; restart?: boolean; assetId?: number; versionId?: number };
 
 function parsePositiveId(raw: string | undefined): number | null {
   if (!raw) return null;
@@ -114,7 +114,8 @@ function readRoute(): Route {
   if (page === 'play') {
     const id = parsePositiveId(rawId);
     const assetId = parsePositiveId(params?.get('asset') ?? undefined) ?? undefined;
-    if (id) return { page: 'play', id, restart: flag === 'restart', assetId };
+    const versionId = assetId ? undefined : parsePositiveId(params?.get('version') ?? undefined) ?? undefined;
+    if (id) return { page: 'play', id, restart: flag === 'restart', assetId, versionId };
   }
   if (page === 'search') {
     return queryPart ? { page: 'search', query: queryPart } : { page: 'search' };
@@ -143,7 +144,7 @@ function routeToHash(route: Route): string {
       return '#/settings';
     case 'play': {
       const base = `#/play/${route.id}${route.restart ? '/restart' : ''}`;
-      return route.assetId ? `${base}?asset=${route.assetId}` : base;
+      return route.assetId ? `${base}?asset=${route.assetId}` : route.versionId ? `${base}?version=${route.versionId}` : base;
     }
   }
 }
@@ -552,8 +553,8 @@ export function App() {
   );
 
   const playById = useCallback(
-    (itemId: number, restart = false, assetId?: number) => {
-      navigate({ page: 'play', id: itemId, restart, assetId });
+    (itemId: number, restart = false, assetId?: number, versionId?: number) => {
+      navigate({ page: 'play', id: itemId, restart, assetId, versionId });
     },
     [navigate],
   );
@@ -754,6 +755,7 @@ export function App() {
               key="player-page"
               itemId={route.id}
               assetId={route.assetId}
+              versionId={route.versionId}
               restart={route.restart}
               prefs={userPrefs}
               onUpdatePrefs={updateUserPrefs}

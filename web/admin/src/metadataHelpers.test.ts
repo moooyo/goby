@@ -34,6 +34,7 @@ test('listToCsv, csvToList, and formatExternalIds format cleanly', () => {
 
 test('describeMediaVersion formats HDR/DV streams, audio channels, bitrate, and multi-part suffix', () => {
   const hdr = describeMediaVersion({
+    edition_key: '', edition_revision: 0, can_undo_edition: false,
     id: 301,
     item_id: 42,
     label: '4K HDR Remux',
@@ -87,6 +88,7 @@ test('describeMediaVersion formats HDR/DV streams, audio channels, bitrate, and 
   assert.equal(hdr.filePath, 'Movies/Dune.mkv');
 
   const empty = describeMediaVersion({
+    edition_key: '', edition_revision: 0, can_undo_edition: false,
     id: 302,
     item_id: 42,
     label: 'Empty',

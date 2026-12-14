@@ -850,6 +850,32 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
+  /admin/v1/items/{itemId}/edition:
+    put:
+      operationId: updateEdition
+      summary: Assign a reviewed edition group or undo the last change at the expected revision
+      parameters:
+        - name: itemId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EditionUpdate'
+      responses:
+        '200':
+          description: Saved edition
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EditionState'
+        '409':
+          description: Outdated revision, moved version, unchanged key or undo unavailable
   /admin/v1/items/{itemId}/split:
     post:
       operationId: splitCatalogItemVersion
@@ -1134,6 +1160,29 @@ paths:
                 $ref: '#/components/schemas/ErrorEnvelope'
         '503':
           description: Key rotation target not configured on this node
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /admin/v1/recovery/readiness:
+    get:
+      operationId: getRecoveryReadiness
+      summary: Read-only cluster readiness telemetry for the Backup & Offline Restore Wizard (never executes backup or restore online)
+      responses:
+        '200':
+          description: Live non-secret recovery readiness snapshot
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RecoveryReadinessResponse'
+        '401':
+          description: Missing or invalid administrator bearer token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '403':
+          description: Administrator privileges required
           content:
             application/json:
               schema:
@@ -1595,6 +1644,16 @@ components:
       type: object
       required: [timestamp, protocol, user_id, session_id, item_id, asset_id, tier, profile_hash, subtitle_delivery, plan_duration_us]
       properties:
+        playback_id:
+          type: string
+        intent_revision:
+          type: integer
+        observed_video_route:
+          type: string
+        observed_audio_route:
+          type: string
+        presented:
+          type: boolean
         shadow_asset_id:
           type: integer
           format: int64
@@ -1983,6 +2042,32 @@ components:
         library_id:
           type: integer
           format: int64
+    EditionState:
+      type: object
+      required: [edition_key, edition_revision, can_undo_edition]
+      properties:
+        edition_key:
+          type: string
+        edition_revision:
+          type: integer
+        can_undo_edition:
+          type: boolean
+    EditionUpdate:
+      type: object
+      required: [version_id, edition_revision]
+      properties:
+        version_id:
+          type: integer
+          format: int64
+        edition_revision:
+          type: integer
+          minimum: 0
+        edition_key:
+          type: string
+          maxLength: 80
+          description: Set a group within this item, or an empty string for automatic matching. Omit for undo.
+        undo:
+          type: boolean
     SplitVersionRequest:
       type: object
       required: [version_id]
@@ -2094,6 +2179,96 @@ components:
           format: uint32
         worker_key_count:
           type: integer
+    RecoverySearchStatus:
+      type: object
+      required: [available, ready, rebuilding, degraded, last_seq, visibility_lag_seconds]
+      properties:
+        available:
+          type: boolean
+        ready:
+          type: boolean
+        rebuilding:
+          type: boolean
+        degraded:
+          type: boolean
+        last_seq:
+          type: integer
+          format: int64
+        visibility_lag_seconds:
+          type: number
+    RecoveryKeyRingSummary:
+      type: object
+      required: [configured, ticket_active_epoch, ticket_key_count, worker_active_epoch, worker_key_count]
+      properties:
+        configured:
+          type: boolean
+        ticket_active_epoch:
+          type: integer
+          format: uint32
+        ticket_key_count:
+          type: integer
+        worker_active_epoch:
+          type: integer
+          format: uint32
+        worker_key_count:
+          type: integer
+    RecoveryReadinessResponse:
+      type: object
+      required:
+        - node_id
+        - checked_at
+        - health_status
+        - online_restore_supported
+        - backup_format
+        - blob_store_configured
+        - active_streams
+        - active_workers
+        - jobs_queued
+        - jobs_running
+        - jobs_failed
+        - libraries_count
+        - users_count
+        - revocation_stale
+        - search
+        - key_ring
+      properties:
+        node_id:
+          type: string
+        checked_at:
+          type: string
+          format: date-time
+        health_status:
+          type: string
+          enum: [ok, unavailable]
+        online_restore_supported:
+          type: boolean
+        backup_format:
+          type: string
+        blob_store_configured:
+          type: boolean
+        active_streams:
+          type: integer
+        active_workers:
+          type: integer
+        jobs_queued:
+          type: integer
+          format: int64
+        jobs_running:
+          type: integer
+          format: int64
+        jobs_failed:
+          type: integer
+          format: int64
+        libraries_count:
+          type: integer
+        users_count:
+          type: integer
+        revocation_stale:
+          type: boolean
+        search:
+          $ref: '#/components/schemas/RecoverySearchStatus'
+        key_ring:
+          $ref: '#/components/schemas/RecoveryKeyRingSummary'
     MediaDiagnosticsSummary:
       type: object
       required: [unmatched_items, missing_artwork_items, probe_failed_assets, probe_pending_assets, missing_assets, orphan_assets, duplicate_groups]

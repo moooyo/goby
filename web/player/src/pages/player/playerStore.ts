@@ -63,6 +63,7 @@ export type PlaybackPhase =
 export interface PlayerMediaTarget {
   readonly itemId: number;
   readonly assetId?: number;
+  readonly versionId?: number;
   readonly restart: boolean;
 }
 
@@ -257,9 +258,16 @@ function createInitialState(localPrefs: LocalPlaybackPrefs): PlayerState {
   };
 }
 
+// A new media element must start inside its half-open interval. In particular,
+// dragging to the very end from another file must not restart the final file.
+export function initialPartPositionMs(session: PlaybackSessionResponse): number {
+  const local = Math.max(0, session.position_ms - (session.part_offset_ms ?? 0));
+  return session.part_duration_ms ? Math.min(local, session.part_duration_ms - 1) : local;
+}
+
 function formatAssetKey(target: PlayerMediaTarget | null): string {
   if (!target) return '';
-  return `${target.itemId}:${target.assetId ?? 0}`;
+  return `${target.itemId}:${target.assetId ?? 0}:${target.versionId ?? 0}`;
 }
 
 /**
@@ -312,6 +320,7 @@ export class PlayerController {
   private intentRevision = 0;
   private eventSeq = 0;
   private presented = false;
+  private presentedEpoch = -1;
   private directFailed = false;
   private planRefreshUsed = false;
   private rejectedWasm = new Set<string>();
@@ -350,17 +359,45 @@ export class PlayerController {
   readonly getLatestDurationMs = (): number => this.latestDurMs;
 
   toPresentationMs(elementSec: number): number {
-    const logical = secondsToMs(elementSec) - (this.activeSession?.native_stream?.preroll_ms ?? 0);
-    return Math.max(0, Math.min(logical, this.latestDurMs || Number.MAX_SAFE_INTEGER));
+    const local = Math.max(0, secondsToMs(elementSec) - (this.activeSession?.native_stream?.preroll_ms ?? 0));
+    const length = this.activeSession?.part_duration_ms ?? (this.latestDurMs || Number.MAX_SAFE_INTEGER);
+    return (this.activeSession?.part_offset_ms ?? 0) + Math.min(local, length);
   }
 
   toElementSec(logicalMs: number): number {
-    const position = Math.min(this.latestDurMs || Number.MAX_SAFE_INTEGER, Math.max(0, logicalMs));
+    const length = this.activeSession?.part_duration_ms ?? (this.latestDurMs || Number.MAX_SAFE_INTEGER);
+    const position = Math.min(length, Math.max(0, logicalMs - (this.activeSession?.part_offset_ms ?? 0)));
     return (position + (this.activeSession?.native_stream?.preroll_ms ?? 0)) / 1000;
   }
 
+  isCurrentPart(logicalMs: number): boolean {
+    const session = this.activeSession;
+    if (!session?.part_duration_ms) return true;
+    const offset = session.part_offset_ms ?? 0;
+    return logicalMs >= offset && (logicalMs < offset + session.part_duration_ms ||
+      (logicalMs === session.duration_ms && offset + session.part_duration_ms === session.duration_ms));
+  }
+
+  seekPresentation(video: Pick<HTMLVideoElement, 'currentTime'>, targetMs: number): void {
+    if (!Number.isFinite(targetMs)) return;
+    const position = Math.min(this.latestDurMs || Number.MAX_SAFE_INTEGER, Math.max(0, Math.round(targetMs)));
+    if (!this.isCurrentPart(position) || (this.state.phase === 'negotiating' && this.activeSession?.part_version_id)) {
+      this.switchPart(position);
+      return;
+    }
+    video.currentTime = this.toElementSec(position);
+    this.recordPositionMs(position);
+  }
+
+  private switchPart(position: number): void {
+    this.resumeTargetMs = position;
+    this.directFailed = false;
+    this.recordPositionMs(position);
+    this.startNegotiation(true);
+  }
+
   toSourceMs(logicalMs: number): number {
-    return logicalMs + (this.activeSession?.source_start_ms ?? 0);
+    return logicalMs - (this.activeSession?.part_offset_ms ?? 0) + (this.activeSession?.source_start_ms ?? 0);
   }
 
   getResumeTargetMs(): number | undefined {
@@ -980,8 +1017,9 @@ export class PlayerController {
 
   confirmPresentation(epoch: number): void {
     const session = this.activeSession;
-    if (!session || this.stopped || this.presented || this.state.sessionEpoch !== epoch ||
+    if (!session || this.stopped || this.presentedEpoch === epoch || this.state.sessionEpoch !== epoch ||
         this.state.sessionAttachedEpoch !== epoch || this.state.error) return;
+    this.presentedEpoch = epoch;
     this.presented = true;
     void this.deps.api.reportProgress({ ...this.nextEvent(session), paused: false }).catch(() => undefined);
   }
@@ -1043,7 +1081,7 @@ export class PlayerController {
   }
 
   onVideoTimeUpdate(positionMs: number): void {
-    if (!this.scrubTracker.isDragging()) {
+    if (this.state.phase !== 'negotiating' && !this.scrubTracker.isDragging()) {
       this.recordPositionMs(positionMs);
     }
   }
@@ -1096,16 +1134,22 @@ export class PlayerController {
   }
 
   onVideoEnded(elementTimeSec?: number): void {
-    if (this.stopped || !this.activeSession) return;
+    if (this.stopped || !this.activeSession || this.state.sessionAttachedEpoch !== this.state.sessionEpoch) return;
     this.clearBuffering();
     const duration = this.activeSession.duration_ms;
+    const length = this.activeSession.part_duration_ms ?? duration;
+    const end = (this.activeSession.part_offset_ms ?? 0) + length;
     const last = elementTimeSec === undefined ? this.latestPosMs : this.toPresentationMs(elementTimeSec);
-    const tolerance = Math.min(500, Math.ceil(duration * 0.02));
-    if (this.state.error || !duration || last + tolerance < duration ||
-        (this.observedDurationMs > 0 && this.observedDurationMs + tolerance < duration)) {
+    const tolerance = Math.min(500, Math.ceil(length * 0.02));
+    if (this.state.error || !length || last + tolerance < end ||
+        (this.observedDurationMs > 0 && this.observedDurationMs + tolerance < length)) {
       this.recordPositionMs(last);
       this.setError(this.state.error || 'Playback ended before the expected end of this item.');
       this.sendStopOnce();
+      return;
+    }
+    if (end < duration) {
+      this.switchPart(end);
       return;
     }
     this.patchState({ paused: true, ended: true });
@@ -1367,18 +1411,23 @@ export class PlayerController {
     });
 
     const forceTranscode = this.isForceTranscodeActive();
+    const versionId = this.activeSession?.part_version_id ?? target.versionId;
+    const crossing = this.activeSession?.part_version_id && this.resumeTargetMs !== undefined &&
+      !this.isCurrentPart(this.resumeTargetMs);
 
     void this.deps.api
       .startPlaybackSession(
         {
           item_id: target.itemId,
-          selection: target.assetId ? 'asset' : 'auto',
+          selection: target.assetId ? 'asset' : versionId ? 'version' : 'auto',
+          version_id: versionId,
           require_subtitle: this.userSubTouched && preferredSubIdx !== undefined && preferredSubIdx >= 0,
           create_op_id: this.activeSession ? undefined : this.createOp,
           playback_id: this.activeSession?.playback_id,
           intent_revision: intent,
           asset_id: target.assetId,
-          preferred_audio_idx: this.state.negotiatedAudioIdx,
+          track_source_asset_id: crossing ? this.activeSession?.asset_id : undefined,
+          preferred_audio_idx: crossing ? this.state.selectedAudioIdx : this.state.negotiatedAudioIdx,
           preferred_sub_idx: preferredSubIdx,
           start_position_ms: this.resumeTargetMs,
           force_transcode: forceTranscode || undefined,
@@ -1407,6 +1456,10 @@ export class PlayerController {
     sessionEpoch: number,
   ): void {
     // Preference resolution below may immediately issue another plan request.
+    if (resp.part_version_id && this.activeSession && this.activeSession.asset_id !== resp.asset_id) {
+      this.patchState({ selectedAudioIdx: resp.selected_audio_idx, negotiatedAudioIdx: resp.selected_audio_idx,
+        selectedSubIdx: resp.selected_sub_idx, secondarySubIdx: -1 });
+    }
     this.activeSession = resp;
     this.intentRevision = Math.max(this.intentRevision, resp.intent_revision);
     let preferredHotAudioIdx: number | undefined;

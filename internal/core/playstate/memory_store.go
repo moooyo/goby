@@ -158,7 +158,8 @@ func (m *MemoryStore) UpsertProgressBatch(_ context.Context, deltas []ProgressDe
 		}
 		// Durable terminal fence: closed playback instances cannot mutate progress.
 		if d.PlaybackID > 0 {
-			if _, closed := m.receipts[d.PlaybackID]; closed {
+			lease, live := m.leases[d.PlaybackID]
+			if !live || lease.userID != d.UserID || lease.itemID != d.ItemID || lease.ownerVersion != d.OwnerVersion {
 				continue
 			}
 		}

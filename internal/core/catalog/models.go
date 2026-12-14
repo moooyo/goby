@@ -182,6 +182,7 @@ type PlayableSegment struct {
 
 // MediaVersion represents one playable edition/quality variant of a catalog item.
 type MediaVersion struct {
+	EditionState
 	ID        int64             `json:"id"`
 	ItemID    int64             `json:"item_id"`
 	Label     string            `json:"label"`

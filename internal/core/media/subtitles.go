@@ -95,7 +95,7 @@ func (p *SubtitlePipeline) ExtractEmbeddedSubtitles(
 	subStore ExternalSubtitleStore,
 	maxSubtitleBytes int,
 ) (bool, error) {
-	if p == nil || p.blobs == nil || len(payload.EmbeddedStreamIndices) == 0 || payload.RelPath == "" || backend == nil {
+	if p == nil || p.blobs == nil || (len(payload.EmbeddedStreamIndices) == 0 && len(payload.RequiredAttachments) == 0) || payload.RelPath == "" || backend == nil {
 		return false, nil
 	}
 	embStore, ok := subStore.(EmbeddedSubtitleStore)
@@ -114,6 +114,9 @@ func (p *SubtitlePipeline) ExtractEmbeddedSubtitles(
 	}
 	rustSubs, rustFonts, rustErr := RunExtractSubtitles(ctx, p.bgPool, backend, payload.RelPath, payload.EmbeddedStreamIndices, true)
 	if rustErr != nil {
+		if payload.RestoreRequired {
+			return false, rustErr
+		}
 		if p.logger != nil {
 			p.logger.Warn("rust embedded subtitle extraction failed",
 				"asset_id", payload.AssetID,
@@ -122,6 +125,35 @@ func (p *SubtitlePipeline) ExtractEmbeddedSubtitles(
 			)
 		}
 		return false, nil
+	}
+	if payload.RestoreRequired {
+		if len(payload.RequiredAttachments) > 0 {
+			if _, ok := subStore.(MediaAttachmentStore); !ok && p.attachmentStore == nil {
+				return false, fmt.Errorf("restore: no attachment store for asset %d", payload.AssetID)
+			}
+			names := make(map[string]bool, len(rustFonts))
+			for _, f := range rustFonts {
+				if len(f.Data) != 0 {
+					names[f.Filename] = true
+				}
+			}
+			for _, name := range payload.RequiredAttachments {
+				if !names[name] {
+					return false, fmt.Errorf("restore: missing attachment %q on asset %d", name, payload.AssetID)
+				}
+			}
+		}
+		found := make(map[int]bool, len(rustSubs))
+		for _, sub := range rustSubs {
+			if len(sub.Data) > 0 {
+				found[int(sub.StreamIndex)] = true
+			}
+		}
+		for _, idx := range payload.EmbeddedStreamIndices {
+			if !found[idx] {
+				return false, fmt.Errorf("restore: missing subtitle stream %d on asset %d", idx, payload.AssetID)
+			}
+		}
 	}
 	updated := false
 	codecUpdater, hasCodecUpdater := subStore.(EmbeddedSubtitleCodecUpdater)

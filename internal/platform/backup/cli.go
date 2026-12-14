@@ -177,6 +177,7 @@ func RunRestoreCLI(args []string) int {
 		"dataset_generation", res.DatasetGeneration,
 		"degraded", res.Degraded,
 		"missing_rebuildable", len(res.MissingRebuildable),
+		"rebuild_jobs_scheduled", res.RebuildJobsScheduled,
 		"tables", len(res.Manifest.Tables),
 		"rows", res.TotalRows,
 		"blobs", res.BlobsRestored,
@@ -262,4 +263,24 @@ func openBackupBlobStore(getenv func(string) string, blobDirOverride string) (bl
 		dir = filepath.Join(os.TempDir(), "goby-blobs")
 	}
 	return blob.NewLocalCAS(dir)
+}
+
+// RunVerifyCLI validates the archive and its reference closure without opening
+// any database or destination store. A degraded archive is reported distinctly.
+func RunVerifyCLI(args []string) int {
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	fs := flag.NewFlagSet("verify-backup", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	path := fs.String("in", "", "backup archive")
+	if fs.Parse(args) != nil || fs.NArg() != 0 || strings.TrimSpace(*path) == "" {
+		logger.Error("usage: goby verify-backup --in <archive>")
+		return 1
+	}
+	result, err := VerifyArchive(*path)
+	if err != nil {
+		logger.Error("archive verification failed", "err", err)
+		return 1
+	}
+	logger.Info("archive verified", "format", result.Manifest.Format, "mode", result.Mode, "rows", result.TotalRows, "required", result.RequiredBlobCount, "rebuildable", result.RebuildableBlobCount, "degraded", result.Degraded, "missing_rebuildable", len(result.MissingRebuildable))
+	return 0
 }

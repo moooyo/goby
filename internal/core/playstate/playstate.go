@@ -302,6 +302,8 @@ func (s *Service) Start(ctx context.Context) {
 	runCtx, cancel := context.WithCancel(ctx)
 	s.cancel = cancel
 	s.running.Store(true)
+	s.wg.Add(1)
+	go s.runReceiptRetention(runCtx)
 
 	if tb, ok := s.store.(TelemetryBatcher); ok {
 		tb.StartTelemetry(runCtx)

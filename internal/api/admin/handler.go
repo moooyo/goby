@@ -331,6 +331,7 @@ func (h *Handler) Routes() http.Handler {
 
 	// Transactional identity graph merge & split
 	mux.HandleFunc("POST /admin/v1/items/merge", h.requireAdmin(h.handleMergeItems))
+	mux.HandleFunc("PUT /admin/v1/items/{itemId}/edition", h.requireAdmin(h.handleEdition))
 	mux.HandleFunc("POST /admin/v1/items/{itemId}/split", h.requireAdmin(h.handleSplitVersion))
 
 	// Playback observation & remote compute fleet
@@ -365,6 +366,9 @@ func (h *Handler) Routes() http.Handler {
 
 	// Zero-downtime live key rotation
 	mux.HandleFunc("POST /admin/v1/security/rotate-keys", h.requireAdmin(h.handleRotateKeys))
+
+	// Read-only backup & offline restore readiness telemetry (never executes CLI or online restore)
+	mux.HandleFunc("GET /admin/v1/recovery/readiness", h.requireAdmin(h.handleRecoveryReadiness))
 
 	// Compact OpenMetrics runtime telemetry (admin session OR static metrics scrape token)
 	mux.HandleFunc("GET /admin/v1/metrics", h.requireAdminOrMetricsToken(h.handleMetrics))

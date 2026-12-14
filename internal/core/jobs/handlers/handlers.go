@@ -314,6 +314,22 @@ func RegisterAll(deps Deps) {
 		return runOnlineScrape(ctx, payload, "")
 	})
 
+	// Restored jobs refer to an immutable revision, never a replacement at
+	// the same path. Missing execution dependencies must not report success.
+	checkRestoredAsset := func(ctx context.Context, id int64, revision int32, path string) error {
+		if deps.AssetResolver == nil {
+			return errors.New("restore: no asset resolver")
+		}
+		asset, _, err := deps.AssetResolver.ResolveAsset(ctx, id)
+		if err != nil {
+			return err
+		}
+		if asset.MediaRevision != revision || asset.RelPath != path {
+			return jobs.PermanentError(fmt.Errorf("restore: asset %d changed before rebuild", id))
+		}
+		return nil
+	}
+
 	deps.Runner.Register(jobs.KindSubtitleExtract, func(ctx context.Context, job jobs.Job) error {
 		const maxSubtitleBytes = 8 << 20
 		var payload ingest.SubtitleExtractPayload
@@ -323,10 +339,18 @@ func RegisterAll(deps Deps) {
 			}
 		}
 		if payload.AssetID <= 0 || deps.TargetResolver == nil || deps.Blobs == nil || deps.Subtitles == nil {
+			if payload.RestoreRequired {
+				return errors.New("jobs: restored subtitle extraction unavailable")
+			}
 			return nil
 		}
-		if len(payload.SidecarSubtitles) == 0 && len(payload.EmbeddedStreamIndices) == 0 {
+		if len(payload.SidecarSubtitles) == 0 && len(payload.EmbeddedStreamIndices) == 0 && len(payload.RequiredAttachments) == 0 {
 			return nil
+		}
+		if payload.RestoreRequired {
+			if err := checkRestoredAsset(ctx, payload.AssetID, payload.MediaRevision, payload.RelPath); err != nil {
+				return err
+			}
 		}
 		target, err := deps.TargetResolver(ctx, payload.LibraryID)
 		if err != nil {
@@ -342,6 +366,9 @@ func RegisterAll(deps Deps) {
 			return err
 		}
 
+		if payload.RestoreRequired && !embeddedUpdated {
+			return errors.New("jobs: restored extraction produced no assets")
+		}
 		if (sidecarUpdated || embeddedUpdated) && deps.EventBus != nil && payload.LibraryID > 0 {
 			itemID := payload.ItemID
 			if itemID <= 0 {
@@ -392,22 +419,28 @@ func RegisterAll(deps Deps) {
 			}
 		}
 		if payload.AssetID <= 0 || deps.Blobs == nil || deps.AssetResolver == nil {
+			if payload.RestoreRequired {
+				return errors.New("restore: no media index dependencies")
+			}
 			return nil
 		}
 
 		asset, backend, err := deps.AssetResolver.ResolveAsset(ctx, payload.AssetID)
 		if err != nil {
-			if errors.Is(err, media.ErrAssetNotFound) {
+			if !payload.RestoreRequired && errors.Is(err, media.ErrAssetNotFound) {
 				return nil
 			}
 			return err
+		}
+		if payload.RestoreRequired && (asset.MediaRevision != payload.MediaRevision || asset.RelPath != payload.RelPath || backend == nil || deps.MediaIndexStore == nil) {
+			return fmt.Errorf("restore: media index target %d changed or unavailable", payload.AssetID)
 		}
 		if payload.MediaRevision > 0 && asset.MediaRevision < payload.MediaRevision {
 			if inv, ok := deps.AssetResolver.(interface{ InvalidateAsset(int64) }); ok {
 				inv.InvalidateAsset(payload.AssetID)
 				asset, backend, err = deps.AssetResolver.ResolveAsset(ctx, payload.AssetID)
 				if err != nil {
-					if errors.Is(err, media.ErrAssetNotFound) {
+					if !payload.RestoreRequired && errors.Is(err, media.ErrAssetNotFound) {
 						return nil
 					}
 					return err
@@ -513,6 +546,9 @@ func RegisterAll(deps Deps) {
 		}
 
 		if !media.IsCMAFIndexableContainer(asset.Container, asset.RelPath) {
+			if payload.RestoreRequired {
+				return cmaf.ErrUnsupported
+			}
 			if markersUpdated {
 				InvalidateAssetAndItems(ctx, deps.AssetResolver, deps.Catalog, deps.EventBus, asset.AssetID, asset.LibraryID, asset.ItemID, "build_media_index")
 			}
@@ -540,10 +576,16 @@ func RegisterAll(deps Deps) {
 		case len(fusedIndexBlob) > 0:
 			raw = fusedIndexBlob
 		case fusedIndexUnsupported:
+			if payload.RestoreRequired {
+				return cmaf.ErrUnsupported
+			}
 			publishMarkersIfUpdated()
 			return nil
 		default:
 			if deps.IndexBuilder == nil {
+				if payload.RestoreRequired {
+					return media.ErrIndexBuilderUnavailable
+				}
 				publishMarkersIfUpdated()
 				return nil
 			}
@@ -558,6 +600,9 @@ func RegisterAll(deps Deps) {
 				audioIdxs,
 			)
 			if buildErr != nil {
+				if payload.RestoreRequired {
+					return buildErr
+				}
 				if errors.Is(buildErr, storage.ErrNotFound) {
 					return nil
 				}
@@ -569,6 +614,9 @@ func RegisterAll(deps Deps) {
 			}
 		}
 
+		if payload.RestoreRequired && len(raw) == 0 {
+			return fmt.Errorf("restore: empty index for asset %d", asset.AssetID)
+		}
 		blobKey, _, err := deps.Blobs.Put(ctx, bytes.NewReader(raw))
 		if err != nil {
 			return fmt.Errorf("jobs: store media index blob for asset %d: %w", asset.AssetID, err)
@@ -589,6 +637,14 @@ func RegisterAll(deps Deps) {
 		if len(job.Payload) > 0 {
 			if err := json.Unmarshal(job.Payload, &payload); err != nil {
 				return fmt.Errorf("jobs: decode media_analysis payload: %w", err)
+			}
+		}
+		if payload.RestoreRequired {
+			if deps.Blobs == nil || deps.Analyzer == nil {
+				return errors.New("restore: trickplay dependencies unavailable")
+			}
+			if err := checkRestoredAsset(ctx, payload.AssetID, payload.MediaRevision, payload.RelPath); err != nil {
+				return err
 			}
 		}
 		if payload.AssetID <= 0 || deps.Blobs == nil || deps.Analyzer == nil {

@@ -152,19 +152,20 @@ type CapabilitiesResponse struct {
 
 // CreatePlaybackSessionRequest is the 1-RTT playback bootstrap request.
 type CreatePlaybackSessionRequest struct {
-	RequireSubtitle   bool             `json:"require_subtitle,omitempty"`
-	Selection         string           `json:"selection,omitempty"`
-	PlaybackID        string           `json:"playback_id,omitempty"`
-	CreateOpID        string           `json:"create_op_id,omitempty"`
-	IntentRevision    int64            `json:"intent_revision,omitempty"`
-	ItemID            int64            `json:"item_id"`
-	VersionID         int64            `json:"version_id,omitempty"`
-	AssetID           int64            `json:"asset_id,omitempty"`
-	PreferredAudioIdx *int             `json:"preferred_audio_idx,omitempty"`
-	PreferredSubIdx   *int             `json:"preferred_sub_idx,omitempty"`
-	StartPositionMS   *int64           `json:"start_position_ms,omitempty"`
-	ForceTranscode    bool             `json:"force_transcode,omitempty"`
-	Client            ClientCapability `json:"client"`
+	TrackSourceAssetID int64            `json:"track_source_asset_id,omitempty"`
+	RequireSubtitle    bool             `json:"require_subtitle,omitempty"`
+	Selection          string           `json:"selection,omitempty"`
+	PlaybackID         string           `json:"playback_id,omitempty"`
+	CreateOpID         string           `json:"create_op_id,omitempty"`
+	IntentRevision     int64            `json:"intent_revision,omitempty"`
+	ItemID             int64            `json:"item_id"`
+	VersionID          int64            `json:"version_id,omitempty"`
+	AssetID            int64            `json:"asset_id,omitempty"`
+	PreferredAudioIdx  *int             `json:"preferred_audio_idx,omitempty"`
+	PreferredSubIdx    *int             `json:"preferred_sub_idx,omitempty"`
+	StartPositionMS    *int64           `json:"start_position_ms,omitempty"`
+	ForceTranscode     bool             `json:"force_transcode,omitempty"`
+	Client             ClientCapability `json:"client"`
 }
 
 // AudioTrackDTO describes a selectable audio stream in a playback session.
@@ -261,6 +262,9 @@ type NativeStreamManifestDTO struct {
 
 // PlaybackSessionResponse is returned by POST /api/v1/playback/sessions.
 type PlaybackSessionResponse struct {
+	PartVersionID    int64                     `json:"part_version_id,omitempty"`
+	PartOffsetMS     int64                     `json:"part_offset_ms,omitempty"`
+	PartDurationMS   int64                     `json:"part_duration_ms,omitempty"`
 	ParallelLimit    int                       `json:"parallel_limit"`
 	PlaybackID       string                    `json:"playback_id"`
 	IntentRevision   int64                     `json:"intent_revision"`
@@ -409,7 +413,7 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 
 	now := h.now().UTC()
 	access := userAccessFromPrincipal(principal)
-	if req.IntentRevision < 0 || req.VersionID < 0 || req.AssetID < 0 || len(req.CreateOpID) > 128 || (req.PlaybackID != "" && (req.IntentRevision <= 0 || req.CreateOpID != "")) {
+	if req.TrackSourceAssetID < 0 || (req.TrackSourceAssetID > 0 && (req.PlaybackID == "" || req.VersionID == 0 || req.AssetID != 0)) || req.IntentRevision < 0 || req.VersionID < 0 || req.AssetID < 0 || len(req.CreateOpID) > 128 || (req.PlaybackID != "" && (req.IntentRevision <= 0 || req.CreateOpID != "")) {
 		writeError(w, http.StatusBadRequest, "invalid_request", "invalid playback identity or revision")
 		return
 	}
@@ -442,7 +446,10 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 		req.Client.PreferParallelBuffering = false
 	}
 	planned, err := h.playbackFacade.PlanSingle(r.Context(), playback.SingleSessionRequest{
-		PlaybackID: id, SelectionMode: selection, SkipConcurrencyCheck: h.playstate != nil,
+		TrackSourceAssetID: req.TrackSourceAssetID,
+		StartPositionMS:    req.StartPositionMS,
+		IntentRevision:     max(1, req.IntentRevision),
+		PlaybackID:         id, SelectionMode: selection, SkipConcurrencyCheck: h.playstate != nil,
 		Protocol:          "native",
 		Principal:         principal,
 		Access:            access,
@@ -467,6 +474,8 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 			writeError(w, http.StatusTooManyRequests, "concurrency_limit", "maximum concurrent playback sessions reached")
 		case errors.Is(err, playback.ErrNotPlayable):
 			writeError(w, http.StatusUnprocessableEntity, "not_playable", "catalog item is not directly playable")
+		case errors.Is(err, playback.ErrIncompletePresentation):
+			writeError(w, http.StatusUnprocessableEntity, "incomplete_presentation", err.Error())
 		case errors.Is(err, playback.ErrAssetNotFound):
 			writeError(w, http.StatusNotFound, "asset_not_found", "no playable media asset found for item")
 		case errors.Is(err, playback.ErrTranscodeDisallowed):
@@ -502,6 +511,12 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 		durationMS = detail.DurationMS
 	}
 
+	partDuration := durationMS
+	var part playback.PresentationPart
+	if planned.Part != nil {
+		part = *planned.Part
+		durationMS, partDuration = part.TotalMS, part.DurationMS
+	}
 	if durationMS > 0 {
 		positionMS = min(positionMS, durationMS)
 	}
@@ -628,12 +643,18 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 		if m.AssetID != 0 && m.AssetID != asset.ID {
 			continue
 		}
-		if hasSubWindow {
+		if hasSubWindow && (planned.Part == nil || m.AssetID != 0) {
 			if m.StartMS >= segEndMS || (m.EndMS > 0 && m.EndMS <= segStartMS) || (m.EndMS == 0 && m.StartMS < segStartMS) {
 				continue
 			}
 			m.StartMS = max(0, m.StartMS-segStartMS)
 			m.EndMS = max(0, min(m.EndMS, segEndMS)-segStartMS)
+		}
+		if planned.Part != nil && m.AssetID != 0 {
+			m.StartMS += part.OffsetMS
+			if m.EndMS > 0 {
+				m.EndMS += part.OffsetMS
+			}
 		}
 		markers = append(markers, MarkerDTO{
 			Kind:    m.Kind,
@@ -644,7 +665,7 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 		})
 	}
 
-	nativeStream := buildNativeStreamManifest(asset, plan, req.Client.ToCore(), tok, durationMS)
+	nativeStream := buildNativeStreamManifest(asset, plan, req.Client.ToCore(), tok, partDuration)
 	if nativeStream != nil && hasSubWindow {
 		if !remuxWindow {
 			anchor = segStartMS
@@ -652,6 +673,7 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 		nativeStream.setWindowAnchor(segStartMS, anchor)
 	}
 	writeJSON(w, http.StatusOK, PlaybackSessionResponse{
+		PartVersionID: part.VersionID, PartOffsetMS: part.OffsetMS, PartDurationMS: part.DurationMS,
 		ParallelLimit: parallelLimit,
 		PlaybackID:    playstate.FormatPlaybackID(admission.PlaybackID), IntentRevision: admission.IntentRevision, PlanRevision: admission.PlanRevision,
 		SourceStartMS:    segStartMS,
@@ -718,6 +740,9 @@ func (h *Handler) handlePlaybackProgress(w http.ResponseWriter, r *http.Request,
 		writeError(w, http.StatusConflict, "stale_playback", string(result.RejectReason))
 		return
 	}
+	if result.Accepted && *req.Presented {
+		h.diagnostics.Observe(id, req.IntentRevision, req.AssetID, "", "", true)
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -754,8 +779,12 @@ func (h *Handler) handlePlaybackStop(w http.ResponseWriter, r *http.Request, pri
 		writePlaybackInstanceError(w, err)
 		return
 	}
-	if h.releaseSession != nil && !result.Deduplicated {
-		h.releaseSession(id)
+	if !result.Deduplicated {
+		if h.releaseSessionIntent != nil {
+			h.releaseSessionIntent(id, result.Receipt.IntentRevision)
+		} else if h.releaseSession != nil {
+			h.releaseSession(id)
+		}
 	}
 	writeJSON(w, http.StatusOK, playstateResponseFromCore(result.State))
 }

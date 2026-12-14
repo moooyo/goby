@@ -30,10 +30,12 @@ const (
 
 // AnalysisPayload is the JSON payload for jobs.KindMediaAnalysis.
 type AnalysisPayload struct {
-	AssetID    int64  `json:"asset_id"`
-	LibraryID  int64  `json:"library_id,omitempty"`
-	RelPath    string `json:"rel_path,omitempty"`
-	IntervalMS uint32 `json:"interval_ms,omitempty"`
+	RestoreRequired bool   `json:"restore_required,omitempty"`
+	MediaRevision   int32  `json:"media_revision,omitempty"`
+	AssetID         int64  `json:"asset_id"`
+	LibraryID       int64  `json:"library_id,omitempty"`
+	RelPath         string `json:"rel_path,omitempty"`
+	IntervalMS      uint32 `json:"interval_ms,omitempty"`
 }
 
 // ProbeFlightResult carries the coalesced outcome of a singleflight probe
@@ -191,7 +193,7 @@ func (a *Analyzer) RunMediaAnalysis(
 	} else if a.assetResolver != nil {
 		meta, b, err := a.assetResolver.ResolveAsset(ctx, payload.AssetID)
 		if err != nil {
-			if errors.Is(err, ErrAssetNotFound) {
+			if !payload.RestoreRequired && errors.Is(err, ErrAssetNotFound) {
 				return nil
 			}
 			return err
@@ -205,6 +207,9 @@ func (a *Analyzer) RunMediaAnalysis(
 		}
 	}
 	if backend == nil || relPath == "" {
+		if payload.RestoreRequired {
+			return fmt.Errorf("restore: trickplay input unavailable for asset %d", payload.AssetID)
+		}
 		return nil
 	}
 
@@ -223,6 +228,10 @@ func (a *Analyzer) RunMediaAnalysis(
 		)
 	}
 
+	_, hasStore := subStore.(MediaAttachmentStore)
+	if payload.RestoreRequired && (len(bifBytes) == 0 || a.blobs == nil || (!hasStore && a.attachmentStore == nil)) {
+		return fmt.Errorf("restore: no trickplay output for asset %d", payload.AssetID)
+	}
 	updated := false
 	if len(bifBytes) > 0 && a.blobs != nil {
 		blobKey, _, err := a.blobs.Put(ctx, bytes.NewReader(bifBytes))

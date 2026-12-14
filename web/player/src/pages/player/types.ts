@@ -15,6 +15,7 @@ export const DOUBLE_TAP_WINDOW_MS = 270;
 export interface PlayerPageProps {
   itemId: number;
   assetId?: number;
+  versionId?: number;
   restart?: boolean;
   prefs?: UserPlaybackPrefs;
   onUpdatePrefs?: (patch: Partial<UserPlaybackPrefs>) => Promise<void>;

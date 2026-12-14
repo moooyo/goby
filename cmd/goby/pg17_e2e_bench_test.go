@@ -752,6 +752,39 @@ func TestPG17ArchHardeningVerification(t *testing.T) {
 	}
 }
 
+// Optional cgroup v2 counters for a disposable two-container benchmark. The
+// server cgroup includes the HTTP driver, search and local helper processes.
+// Report deltas separately so setup and catalog work cannot mask media costs.
+func benchCPUPhase(t *testing.T, name string) func() {
+	t.Helper()
+	pgStat := os.Getenv("GOBY_BENCH_PG_CPU_STAT")
+	if pgStat == "" {
+		return func() {}
+	}
+	read := func(path string) int64 {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for line := range strings.SplitSeq(string(raw), "\n") {
+			if value, ok := strings.CutPrefix(line, "usage_usec "); ok {
+				n, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return n
+			}
+		}
+		t.Fatalf("missing cgroup usage_usec: %s", path)
+		return 0
+	}
+	const localStat = "/sys/fs/cgroup/cpu.stat"
+	local, pg := read(localStat), read(pgStat)
+	return func() {
+		fmt.Printf("BENCH_CPU phase=%s server_and_driver_us=%d pg_us=%d\n", name, read(localStat)-local, read(pgStat)-pg)
+	}
+}
+
 // TestPG17ScaleBenchmarks runs the 4 core scale benchmarks against real
 // PostgreSQL 17 and local synthetic fixtures (zero NAS access) when
 // GOBY_RUN_SCALE_BENCH=1 and GOBY_PG17_TEST_URL are set.
@@ -770,7 +803,16 @@ func TestPG17ScaleBenchmarks(t *testing.T) {
 	// Benchmark 1: 10,000-Item Cold Scan & Warm Rescan (local ext4 synthetic MP4s)
 	// -------------------------------------------------------------------------
 	scanRoot := t.TempDir()
-	sampleMP4 := buildSyntheticMP4(t)
+	var sampleMP4 []byte
+	if path := os.Getenv("GOBY_BENCH_LOCAL_MP4"); path != "" {
+		var err error
+		sampleMP4, err = os.ReadFile(path)
+		if err != nil || len(sampleMP4) == 0 || len(sampleMP4) > 1<<20 {
+			t.Fatalf("expected a local benchmark fixture up to 1 MiB: size=%d err=%v", len(sampleMP4), err)
+		}
+	} else {
+		sampleMP4 = buildSyntheticMP4(t)
+	}
 	// Create 2,500 Movies (in folders) + 150 Series x 2 Seasons x 25 Episodes = 7,500 Episodes = 10,000 media files!
 	for i := 0; i < 2500; i++ {
 		dir := filepath.Join(scanRoot, "Movies", fmt.Sprintf("Movie %04d (2024)", i))
@@ -829,6 +871,7 @@ func TestPG17ScaleBenchmarks(t *testing.T) {
 	defer tvBE.Close()
 
 	// Cold Scan (parallel across both libraries via concurrent MVCC!).
+	endPhase := benchCPUPhase(t, "register")
 	t0 := time.Now()
 	coldResults, err := node.scanner.ScanLibraries(ctx, []ingest.LibraryTarget{
 		{LibraryID: movieLibID, Kind: "movie", Backend: movieBE},
@@ -838,13 +881,16 @@ func TestPG17ScaleBenchmarks(t *testing.T) {
 		t.Fatalf("Cold ScanLibraries: %v", err)
 	}
 	coldWall := time.Since(t0)
-	var coldPending, coldUpserted int
+	endPhase()
+	var coldPending, coldProbed, coldUpserted int
 	for _, st := range coldResults {
-		coldPending += st.PendingProbe + st.Probed
+		coldPending += st.PendingProbe
+		coldProbed += st.Probed
 		coldUpserted += st.Upserted
 	}
 
 	// Warm Rescan (0 changes).
+	endPhase = benchCPUPhase(t, "rescan")
 	t1 := time.Now()
 	warmResults, err := node.scanner.ScanLibraries(ctx, []ingest.LibraryTarget{
 		{LibraryID: movieLibID, Kind: "movie", Backend: movieBE},
@@ -854,17 +900,18 @@ func TestPG17ScaleBenchmarks(t *testing.T) {
 		t.Fatalf("Warm ScanLibraries: %v", err)
 	}
 	warmWall := time.Since(t1)
+	endPhase()
 	var warmSkipped, warmProbed int
 	for _, st := range warmResults {
 		warmSkipped += st.UnchangedSkipped
 		warmProbed += st.Probed + st.PendingProbe
 	}
-	fmt.Printf("BENCH1_SCAN cold_wall=%.3fs cold_files_per_s=%.1f pending_probes=%d upserted=%d warm_wall=%.3fs warm_files_per_s=%.1f warm_skipped=%d warm_probed=%d\n",
-		coldWall.Seconds(), float64(coldUpserted)/coldWall.Seconds(), coldPending, coldUpserted,
+	fmt.Printf("BENCH1_SCAN cold_wall=%.3fs cold_files_per_s=%.1f pending_probes=%d completed_probes=%d upserted=%d warm_wall=%.3fs warm_files_per_s=%.1f warm_skipped=%d warm_probed=%d\n",
+		coldWall.Seconds(), float64(coldUpserted)/coldWall.Seconds(), coldPending, coldProbed, coldUpserted,
 		warmWall.Seconds(), float64(warmSkipped)/warmWall.Seconds(), warmSkipped, warmProbed)
 
 	// -------------------------------------------------------------------------
-	// Benchmark 2: 50,000-Item x 2,000-User (plus 5,000 total users) CQRS Home,
+	// Benchmark 2: ~50,000 items and 5,000 registered users: CQRS Home,
 	// Grid Browse, Drill-Down, and Search Concurrency against real PG17!
 	// -------------------------------------------------------------------------
 	// Expand catalog in PG17 to 50,000 items + 5,000 users + 200,000 user_item_state rows.
@@ -1016,29 +1063,51 @@ func TestPG17ScaleBenchmarks(t *testing.T) {
 		WHERE a.status = 'active' ORDER BY a.id LIMIT 1`).Scan(&playableItemID); err != nil {
 		t.Fatalf("find playable item: %v", err)
 	}
-	pb := pgTestPostJSON(t, srv.URL+"/api/v1/playback/sessions", tokens[0], map[string]any{
-		"item_id": playableItemID,
-		"client": map[string]any{
-			"containers":      []string{"mp4"},
-			"video_codecs":    []string{"h264", "hevc", "av1"},
-			"audio_codecs":    []string{"aac", "opus"},
-			"prefer_cmaf_hls": true,
-		},
-	})
-	masterURL := pb["stream_url"].(string)
-	// Warm init + seg0 once.
-	rawMaster := mustGetOK(t, srv.URL+masterURL)
-	_ = rawMaster
-	playAssetID := int64(pb["asset_id"].(float64))
-	tokStr := pb["ticket"].(string)
-	seg0URL := fmt.Sprintf("/media/v1/assets/%d/remux/video/seg/0.m4s?ticket=%s", playAssetID, tokStr)
-	_ = mustGetOK(t, srv.URL+seg0URL)
+	// Independent viewers must not share the same playback ticket: otherwise
+	// this measures the per-instance limiter, not multi-user capacity.
+	const viewers = 100
+	segmentURLs := make([]string, viewers)
+	seekURLs := make([]string, viewers)
+	endPhase = benchCPUPhase(t, "negotiate")
+	startViews := time.Now()
+	for i := range segmentURLs {
+		pb := pgTestPostJSON(t, srv.URL+"/api/v1/playback/sessions", tokens[i], map[string]any{
+			"item_id": playableItemID, "client": map[string]any{
+				"containers": []string{"mp4", "cmaf"}, "video_codecs": []string{"h264", "hevc", "av1"},
+				"audio_codecs": []string{"aac", "opus"}, "prefer_cmaf_hls": true,
+			},
+		})
+		prefix := fmt.Sprintf("%s/media/v1/assets/%d/remux/video/seg/", srv.URL, int64(pb["asset_id"].(float64)))
+		segmentURLs[i] = prefix + "0.m4s?ticket=" + pb["ticket"].(string)
+		seekURLs[i] = prefix + "at.m4s?ticket=" + pb["ticket"].(string) + "&from_ms="
+		if i == 0 {
+			mustGetOK(t, srv.URL+pb["stream_url"].(string))
+			mustGetOK(t, segmentURLs[i])
+		}
+	}
+	fmt.Printf("BENCH2_START registered=5000 independent_viewers=%d negotiation_wall_ms=%d\n", viewers, time.Since(startViews).Milliseconds())
+	endPhase()
 
-	cmafRPS, cmafP50, cmafP99 := runHTTPBench(t, 100, 4*time.Second, func(workerID int, seq int) *http.Request {
-		req, _ := http.NewRequest(http.MethodGet, srv.URL+seg0URL, nil)
-		return req
-	})
-	fmt.Printf("BENCH3_CMAF_DELIVERY concurrency=100 rps=%.1f p50=%.2fms p99=%.2fms\n", cmafRPS, cmafP50, cmafP99)
+	// Keep catalog work fixed while allowing a longer media sampling window.
+	if n := os.Getenv("GOBY_BENCH_MEDIA_REQUESTS_PER_VIEWER"); n != "" {
+		t.Setenv("GOBY_BENCH_REQUESTS_PER_VIEWER", n)
+	}
+	rounds := 1
+	if value := os.Getenv("GOBY_BENCH_MEDIA_ROUNDS"); value != "" {
+		rounds, err = strconv.Atoi(value)
+		if err != nil || rounds < 1 || rounds > 10 {
+			t.Fatal("invalid media rounds (1-10)")
+		}
+	}
+	for range rounds {
+		endPhase = benchCPUPhase(t, "remux")
+		cmafRPS, cmafP50, cmafP99 := runHTTPBench(t, 100, 4*time.Second, func(workerID int, seq int) *http.Request {
+			req, _ := http.NewRequest(http.MethodGet, segmentURLs[workerID], nil)
+			return req
+		})
+		fmt.Printf("BENCH3_CMAF_DELIVERY concurrency=100 rps=%.1f p50=%.2fms p99=%.2fms\n", cmafRPS, cmafP50, cmafP99)
+		endPhase()
+	}
 
 	// -------------------------------------------------------------------------
 	// Benchmark 4: 100-Concurrency Continuous Seek (Emby Progress Write-Through
@@ -1050,36 +1119,39 @@ func TestPG17ScaleBenchmarks(t *testing.T) {
 		info := pgTestPostEmby(t, srv.URL+"/emby/Items/"+playHexID+"/PlaybackInfo", tokens[i], map[string]any{"DeviceProfile": map[string]any{"DirectPlayProfiles": []map[string]string{{"Type": "Video", "Container": "mp4", "VideoCodec": "av1,h264", "AudioCodec": "aac"}}}})
 		playIDs[i] = info["PlaySessionId"].(string)
 	}
-	var seekErrors atomic.Int64
-	seekRPS, seekP50, seekP99 := runHTTPBenchWithErrs(t, 100, 4*time.Second, &seekErrors, func(workerID int, seq int) *http.Request {
-		if seq%2 == 0 {
-			uIdx := workerID % len(tokens)
-			posTicks := int64((1 + (seq*3+workerID)%7) * 10_000_000)
-			body, _ := json.Marshal(map[string]any{
-				"ItemId":        playHexID,
-				"PositionTicks": posTicks,
-				"PlaySessionId": playIDs[workerID],
-			})
-			req, _ := http.NewRequest(http.MethodPost, srv.URL+"/emby/Sessions/Playing/Progress", bytes.NewReader(body))
-			req.Header.Set("Content-Type", "application/json")
-			req.Header.Set("X-Emby-Token", tokens[uIdx])
+	for range rounds {
+		endPhase = benchCPUPhase(t, "seek")
+		var seekErrors atomic.Int64
+		seekRPS, seekP50, seekP99 := runHTTPBenchWithErrs(t, 100, 4*time.Second, &seekErrors, func(workerID int, seq int) *http.Request {
+			if seq%2 == 0 {
+				uIdx := workerID % len(tokens)
+				posTicks := int64((1 + (seq*3+workerID)%7) * 10_000_000)
+				body, _ := json.Marshal(map[string]any{
+					"ItemId":        playHexID,
+					"PositionTicks": posTicks,
+					"PlaySessionId": playIDs[workerID],
+				})
+				req, _ := http.NewRequest(http.MethodPost, srv.URL+"/emby/Sessions/Playing/Progress", bytes.NewReader(body))
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("X-Emby-Token", tokens[uIdx])
+				return req
+			}
+			fromMS := ((seq-1)*3+workerID)%7*1000 + 1000
+			req, _ := http.NewRequest(http.MethodGet, seekURLs[workerID]+strconv.Itoa(fromMS), nil)
 			return req
+		})
+		if seekErrors.Load() != 0 {
+			t.Errorf("continuous seek errors: %d", seekErrors.Load())
 		}
-		fromMS := ((seq-1)*3+workerID)%7*1000 + 1000
-		path := fmt.Sprintf("/media/v1/assets/%d/remux/video/seg/at.m4s?from_ms=%d&ticket=%s", playAssetID, fromMS, tokStr)
-		req, _ := http.NewRequest(http.MethodGet, srv.URL+path, nil)
-		return req
-	})
-	if seekErrors.Load() != 0 {
-		t.Errorf("continuous seek errors: %d", seekErrors.Load())
+		if err := node.playstate.Flush(ctx); err != nil {
+			t.Fatalf("playstate flush: %v", err)
+		}
+		endPhase()
+		var ms runtime.MemStats
+		runtime.ReadMemStats(&ms)
+		fmt.Printf("BENCH4_CONT_SEEK concurrency=100 rps=%.1f p50=%.2fms p99=%.2fms errors=%d heap_alloc_mib=%.1f\n",
+			seekRPS, seekP50, seekP99, seekErrors.Load(), float64(ms.HeapAlloc)/(1024*1024))
 	}
-	if err := node.playstate.Flush(ctx); err != nil {
-		t.Fatalf("playstate flush: %v", err)
-	}
-	var ms runtime.MemStats
-	runtime.ReadMemStats(&ms)
-	fmt.Printf("BENCH4_CONT_SEEK concurrency=100 rps=%.1f p50=%.2fms p99=%.2fms errors=%d heap_alloc_mib=%.1f\n",
-		seekRPS, seekP50, seekP99, seekErrors.Load(), float64(ms.HeapAlloc)/(1024*1024))
 }
 
 func runHTTPBench(t *testing.T, workers int, dur time.Duration, makeReq func(workerID, seq int) *http.Request) (rps, p50ms, p99ms float64) {
@@ -1102,6 +1174,11 @@ func runHTTPBenchWithErrs(t *testing.T, workers int, dur time.Duration, errs *at
 	client := &http.Client{Transport: transport, Timeout: 10 * time.Second}
 	defer transport.CloseIdleConnections()
 
+	// For matched work, use exactly the same number of attempts on each build.
+	attempts, err := strconv.Atoi(os.Getenv("GOBY_BENCH_REQUESTS_PER_VIEWER"))
+	if os.Getenv("GOBY_BENCH_REQUESTS_PER_VIEWER") != "" && (err != nil || attempts < 1 || attempts > 5000) {
+		t.Fatal("invalid requests per viewer (1-5000)")
+	}
 	deadline := time.Now().Add(dur)
 	var total atomic.Int64
 	latCh := make(chan []int64, workers)
@@ -1114,7 +1191,7 @@ func runHTTPBenchWithErrs(t *testing.T, workers int, dur time.Duration, errs *at
 			defer wg.Done()
 			lats := make([]int64, 0, 2048)
 			seq := 0
-			for time.Now().Before(deadline) {
+			for (attempts == 0 && time.Now().Before(deadline)) || seq < attempts {
 				req := makeReq(id, seq)
 				seq++
 				t0 := time.Now()
@@ -1123,9 +1200,9 @@ func runHTTPBenchWithErrs(t *testing.T, workers int, dur time.Duration, errs *at
 					errs.Add(1)
 					continue
 				}
-				_, _ = io.Copy(io.Discard, resp.Body)
+				_, readErr := io.Copy(io.Discard, resp.Body)
 				resp.Body.Close()
-				if resp.StatusCode >= 400 {
+				if readErr != nil || resp.StatusCode >= 400 {
 					errs.Add(1)
 					continue
 				}
@@ -1198,7 +1275,7 @@ func pgTestGetJSON(t *testing.T, u, bearer string) map[string]any {
 	req.Header.Set("Authorization", "Bearer "+bearer)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		t.Fatalf("GET %s: %v", u, err)
+		t.Fatalf("GET %s failed", strings.SplitN(u, "?", 2)[0])
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(resp.Body)
@@ -1258,12 +1335,12 @@ func mustGetOK(t *testing.T, u string) []byte {
 	t.Helper()
 	resp, err := http.Get(u)
 	if err != nil {
-		t.Fatalf("GET %s: %v", u, err)
+		t.Fatalf("GET %s failed", strings.SplitN(u, "?", 2)[0])
 	}
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("GET %s status=%d body=%s", u, resp.StatusCode, string(b))
+		t.Fatalf("GET %s status=%d body=%s", strings.SplitN(u, "?", 2)[0], resp.StatusCode, string(b))
 	}
 	return b
 }

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -299,6 +300,30 @@ func formatDatasetGeneration(epoch int32, key []byte) string {
 	return fmt.Sprintf("g%d-%s", epoch, hex.EncodeToString(key))
 }
 
+func parseDatasetGenerationEpoch(gen string) int32 {
+	gen = strings.TrimSpace(gen)
+	if !strings.HasPrefix(gen, "g") {
+		return 0
+	}
+	dash := strings.IndexByte(gen, '-')
+	if dash <= 1 || dash == len(gen)-1 {
+		return 0
+	}
+	v, err := strconv.ParseInt(gen[1:dash], 10, 32)
+	if err != nil || v <= 0 {
+		return 0
+	}
+	return int32(v)
+}
+
+func nextDatasetGenerationEpoch(prevEpoch, restoredEpoch, manifestEpoch int32) int32 {
+	nextEpoch := max(prevEpoch, restoredEpoch, manifestEpoch) + 1
+	if nextEpoch <= 0 {
+		return 1
+	}
+	return nextEpoch
+}
+
 func loadDatasetGenerationRow(ctx context.Context, q interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }) (int32, string, error) {
@@ -370,15 +395,13 @@ func LoadDatasetGeneration(ctx context.Context, pool *pgxpool.Pool) (string, err
 // generation token inside the Restore commit transaction so every replica
 // detects the restore and invalidates obsolete search indexes and delivery
 // namespaces.
-func assignFreshDatasetGenerationTx(ctx context.Context, tx pgx.Tx, prevEpoch int32) (string, error) {
+func assignFreshDatasetGenerationTx(ctx context.Context, tx pgx.Tx, prevEpoch int32, manifestGen string) (string, error) {
 	restoredEpoch, _, err := loadDatasetGenerationRow(ctx, tx)
 	if err != nil {
 		return "", fmt.Errorf("restore: load restored dataset generation: %w", err)
 	}
-	nextEpoch := max(prevEpoch, restoredEpoch) + 1
-	if nextEpoch <= 0 {
-		nextEpoch = 1
-	}
+	manifestEpoch := parseDatasetGenerationEpoch(manifestGen)
+	nextEpoch := nextDatasetGenerationEpoch(prevEpoch, restoredEpoch, manifestEpoch)
 	var raw [16]byte
 	if _, err := rand.Read(raw[:]); err != nil {
 		return "", fmt.Errorf("restore: generate dataset generation id: %w", err)

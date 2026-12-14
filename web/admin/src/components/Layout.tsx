@@ -34,6 +34,7 @@ const NAV_ITEMS: ReadonlyArray<{ id: AdminSection; label: string; hint: string }
   { id: 'diagnostics', label: 'Media Health', hint: 'Unmatched, probes & missing' },
   { id: 'playback', label: 'Active Playback', hint: 'Live streams & diagnostics' },
   { id: 'workers', label: 'Compute Workers', hint: 'Hardware fleet & drain' },
+  { id: 'recovery', label: 'Backup & Restore', hint: 'Offline CLI runbook' },
 ];
 
 function detectMobileViewport(): boolean {

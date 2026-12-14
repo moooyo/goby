@@ -56,6 +56,7 @@ const SecondarySubtitleOverlay = memo(function SecondarySubtitleOverlay({
 export function PlayerPage({
   itemId,
   assetId,
+  versionId,
   restart = false,
   prefs = DEFAULT_USER_PREFS,
   onUpdatePrefs,
@@ -72,7 +73,7 @@ export function PlayerPage({
   const scrubberTrackRef = useRef<HTMLDivElement>(null);
   const subTuneAnchorRef = useRef<HTMLDivElement>(null);
 
-  const mediaKey = `${itemId}:${assetId ?? 0}:${restart ? 'restart' : 'resume'}`;
+  const mediaKey = `${itemId}:${assetId ?? 0}:${versionId ?? 0}:${restart ? 'restart' : 'resume'}`;
   const [trackedMediaKey, setTrackedMediaKey] = useState(mediaKey);
 
   // Pure UI / modal state local to the page shell.
@@ -140,6 +141,7 @@ export function PlayerPage({
   const { controller, state, meter } = usePlaybackEngine({
     itemId,
     assetId,
+    versionId,
     restart,
     prefs,
     videoRef,
@@ -183,7 +185,7 @@ export function PlayerPage({
     session,
     selectedSubIdx,
     localSubtitle,
-    subtitleOffsetMs: subtitleOffsetMs + (session?.native_stream?.preroll_ms ?? 0) - (localSubtitle ? 0 : session?.source_start_ms ?? 0),
+    subtitleOffsetMs: subtitleOffsetMs + (session?.native_stream?.preroll_ms ?? 0) - (localSubtitle ? session?.part_offset_ms ?? 0 : session?.source_start_ms ?? 0),
     subBottomOffset,
     onNotify,
     onFallbackRenegotiate: controller.requestRenegotiate,
@@ -193,9 +195,7 @@ export function PlayerPage({
     (targetMs: number) => {
       const video = videoRef.current;
       if (!video) return;
-      const safeMs = Math.max(0, targetMs);
-      video.currentTime = controller.toElementSec(safeMs);
-      controller.recordPositionMs(safeMs);
+      controller.seekPresentation(video, targetMs);
     },
     [controller],
   );
@@ -432,7 +432,7 @@ export function PlayerPage({
     artworkUrl: mediaArtworkUrl,
     videoRef,
     getLatestPositionMs: controller.getLatestPositionMs,
-    prerollMs: session?.native_stream?.preroll_ms ?? 0,
+    prerollMs: (session?.native_stream?.preroll_ms ?? 0) - (session?.part_offset_ms ?? 0),
     paused,
     durationMs: effectiveDurationMs,
     playbackRate,

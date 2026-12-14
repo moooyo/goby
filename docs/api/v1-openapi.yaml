@@ -1652,6 +1652,10 @@ components:
         intent_revision:
           type: integer
           format: int64
+        track_source_asset_id:
+          type: integer
+          format: int64
+          description: Map track choices from the previous physical part of this version during renegotiation.
         preferred_audio_idx:
           type: integer
           format: int64
@@ -1777,6 +1781,18 @@ components:
         grid_duration_ms:
           type: integer
           format: int64
+        part_version_id:
+          type: integer
+          format: int64
+          description: Ordered version to pin when seeking or advancing to another part.
+        part_offset_ms:
+          type: integer
+          format: int64
+          description: Start of the current part in the presentation (zero if omitted).
+        part_duration_ms:
+          type: integer
+          format: int64
+          description: Current part length. Position and duration remain relative to the whole presentation.
         source_start_ms:
           type: integer
           format: int64

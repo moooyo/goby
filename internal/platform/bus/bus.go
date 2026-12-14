@@ -12,12 +12,12 @@ import (
 type Topic string
 
 const (
-	TopicRevocation    Topic = "goby_revocation"
-	TopicCatalogWakeup Topic = "goby_catalog_wakeup"
-	TopicPlaystate     Topic = "goby_playstate"
-	TopicJobsWakeup    Topic = "goby_jobs_wakeup"
-	TopicLiveSession   Topic = "goby_live_session"
-	TopicWorkerState   Topic = "goby_worker_state"
+	TopicRevocation        Topic = "goby_revocation"
+	TopicCatalogWakeup     Topic = "goby_catalog_wakeup"
+	TopicPlaystate         Topic = "goby_playstate"
+	TopicJobsWakeup        Topic = "goby_jobs_wakeup"
+	TopicLiveSession       Topic = "goby_live_session"
+	TopicWorkerState       Topic = "goby_worker_state"
 	TopicSeekPreempt       Topic = "seek.preempt"
 	TopicKeyRotation       Topic = "security.key_rotation"
 	TopicPlaybackBuffering Topic = "playback.buffering"
@@ -64,6 +64,36 @@ type EpochResetPayload struct {
 	Reason  string `json:"reason"`
 	FromSeq int64  `json:"from_seq"`
 	ToSeq   int64  `json:"to_seq"`
+}
+
+// SeekPreemptOp identifies the explicit operation scope of a TopicSeekPreempt
+// control message.
+type SeekPreemptOp string
+
+const (
+	// SeekPreemptOpSeek announces a new active stream or seek demand on a single
+	// playback lane targeting (StreamKey, TargetSegment).
+	SeekPreemptOpSeek SeekPreemptOp = "seek"
+	// SeekPreemptOpDetach announces a lane-scoped demand detachment (for example
+	// a cached jump, cross-user coalescing retirement, or explicit lane detach)
+	// without affecting sibling lanes.
+	SeekPreemptOpDetach SeekPreemptOp = "detach"
+	// SeekPreemptOpStopAll announces an instance-wide termination across all lanes.
+	SeekPreemptOpStopAll SeekPreemptOp = "stop_all"
+)
+
+// SeekPreemptPayload is the cross-node ephemeral control payload published on
+// TopicSeekPreempt to order playback demand transitions across origin nodes by
+// playback instance, intent revision, lane, and operation scope.
+type SeekPreemptPayload struct {
+	NodeID         string        `json:"node_id"`
+	SessionID      int64         `json:"session_id"`
+	IntentRevision int64         `json:"intent_revision,omitempty"`
+	Op             SeekPreemptOp `json:"op"`
+	Lane           string        `json:"lane,omitempty"`
+	StreamKey      string        `json:"stream_key,omitempty"`
+	TargetSegment  int           `json:"target_segment,omitempty"`
+	Seq            uint64        `json:"seq,omitempty"`
 }
 
 // Watermark identifies a monotonic position in a durable state stream using

@@ -672,6 +672,10 @@ func TestRolloutComparesHotCandidatesWithoutMintingShadowTickets(t *testing.T) {
 		audio        TrackAction
 	}{
 		{Rollout{ShadowPreferredSource: true, PreferWebRemux: true, DisableAudioReuse: true}, 11, TierWindowTranscode, TierCMAFRemux, TrackActionTranscode},
+		// Change exactly one switch at a time from the deployment defaults.
+		{Rollout{PreferWebRemux: true, DisableAudioReuse: true}, 12, TierCMAFRemux, TierDirectPlay, TrackActionCopy},
+		{Rollout{ShadowPreferredSource: true, DisableAudioReuse: true}, 11, TierWindowTranscode, TierDirectPlay, TrackActionTranscode},
+		{Rollout{ShadowPreferredSource: true, PreferWebRemux: true}, 11, TierWindowTranscode, TierCMAFRemux, TrackActionCopy},
 		{Rollout{ShadowPreferredSource: true}, 11, TierWindowTranscode, TierDirectPlay, TrackActionCopy},
 		{Rollout{PreferWebRemux: true}, 12, TierCMAFRemux, TierDirectPlay, TrackActionCopy},
 		{Rollout{}, 12, TierDirectPlay, "", TrackActionDirect},

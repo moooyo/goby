@@ -325,6 +325,7 @@ export interface MarkerDTO {
 }
 
 export interface PlaybackSessionRequest {
+  track_source_asset_id?: number;
   selection?: 'auto' | 'version' | 'asset';
   playback_id?: string;
   create_op_id?: string;
@@ -392,6 +393,9 @@ export interface PlaybackSessionResponse {
   playback_id: string;
   intent_revision: number;
   plan_revision: number;
+  part_version_id?: number;
+  part_offset_ms?: number;
+  part_duration_ms?: number;
   source_start_ms?: number;
   session_id: number;
   item_id: number;

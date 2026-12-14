@@ -1111,3 +1111,15 @@ test('browser-cache replay after a seek does not register as fresh network bytes
     assert.equal(probes, round === 1 ? 0 : 3);
   }
 });
+
+test('an entire raw audio epoch without decoded frames is a deterministic failure, not EOS', async (t) => {
+  t.mock.method(globalThis, 'fetch', async () => makeChunkedResponse([new Uint8Array([1])], segmentHeaders(0, 1)));
+  const errors: string[] = [];
+  await parallelPump(new AbortController().signal, [], {
+    track: { codec: 'fLaC', init_url: '', segment_url_template: '/raw/{index}.gbra', wasm_raw: true },
+    getWasmAudioDecoder: () => ({ transcode: async () => ({}), destroy() {}, reset() {} }),
+    onEndOfStream: () => assert.fail('empty audio epoch completed'),
+    onFatalError: (message, detail) => { assert.equal(detail?.code, 'wasm_decode_failed'); errors.push(message); },
+  });
+  assert.deepEqual(errors, ['WASM audio decoder produced no frames']);
+});

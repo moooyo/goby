@@ -12,7 +12,6 @@ export default defineConfig({
   use: {
     baseURL: process.env.GOBY_PLAYER_URL ?? 'http://127.0.0.1:18080',
     headless: true,
-    channel: process.env.GOBY_BROWSER_CHANNEL,
     viewport: { width: 1440, height: 900 },
     reducedMotion: 'reduce',
     screenshot: 'only-on-failure',
@@ -20,5 +19,11 @@ export default defineConfig({
     trace: 'off',
     video: 'off',
   },
-  projects: [{ name: 'chromium', use: { ...devices['Desktop Chrome'], viewport: { width: 1440, height: 900 } } }],
+  projects: [
+    { name: 'chromium', use: { ...devices['Desktop Chrome'], channel: process.env.GOBY_BROWSER_CHANNEL, viewport: { width: 1440, height: 900 } } },
+    ...(process.env.GOBY_CROSS_BROWSER === '1' ? [
+      { name: 'firefox', use: { ...devices['Desktop Firefox'] } },
+      { name: 'webkit', use: { ...devices['Desktop Safari'] } },
+    ] : []),
+  ],
 });

@@ -183,9 +183,9 @@ func TestTraceFromPlan(t *testing.T) {
 func TestDecisionLogConcurrentRace(t *testing.T) {
 	log := NewDecisionLog(32)
 	const (
-		writers    = 8
-		perWriter  = 100
-		readers    = 4
+		writers   = 8
+		perWriter = 100
+		readers   = 4
 	)
 
 	var wg sync.WaitGroup
@@ -240,5 +240,25 @@ func TestDecisionLogConcurrentRace(t *testing.T) {
 	}
 	if got := len(log.Recent(0)); got != 32 {
 		t.Fatalf("buffered count = %d, want 32", got)
+	}
+}
+
+func TestNodeLocalDeliveryObservationsDoNotCrossIntentsOrEviction(t *testing.T) {
+	log := NewDecisionLog(2)
+	for _, rev := range []int64{1, 2} {
+		log.Record(DecisionTrace{PlaybackID: 12, AssetID: 42, IntentRevision: rev})
+	}
+	log.Observe(12, 2, 42, "remux", "", false)
+	log.Observe(12, 2, 42, "", "raw audio", false)
+	log.Observe(12, 1, 42, "file", "", true)
+	log.Observe(12, 2, 99, "transcode", "", true)
+	traces := log.Recent(2)
+	if traces[0].VideoRoute != "remux" || traces[0].AudioRoute != "raw audio" || traces[0].Presented || !traces[1].Presented {
+		t.Fatalf("misattributed trace: %+v", traces)
+	}
+	log.Record(DecisionTrace{PlaybackID: 13, AssetID: 42, IntentRevision: 1})
+	log.Observe(12, 1, 42, "transcode", "", true)
+	if log.Recent(1)[0].VideoRoute != "" || len(log.byInstance) != 2 {
+		t.Fatal("expired observation mutated a new slot")
 	}
 }

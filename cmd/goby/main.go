@@ -21,6 +21,8 @@ func main() {
 		switch os.Args[1] {
 		case "backup":
 			os.Exit(backup.RunBackupCLI(os.Args[2:]))
+		case "verify-backup":
+			os.Exit(backup.RunVerifyCLI(os.Args[2:]))
 		case "restore":
 			os.Exit(backup.RunRestoreCLI(os.Args[2:]))
 		}

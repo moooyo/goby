@@ -253,6 +253,12 @@ int goby_audio_transcode_gbra(
         if (!dec) return -4;
         ctx->dec_ctx = avcodec_alloc_context3(dec);
         if (!ctx->dec_ctx) return -5;
+        // GBRA bypasses libavformat. TrueHD needs the source channel count
+        // before parsing the first major sync, not the requested mixdown.
+        if (cid == AV_CODEC_ID_TRUEHD) {
+            if (src_channels == 0 || src_channels > 16) return -6;
+            av_channel_layout_default(&ctx->dec_ctx->ch_layout, src_channels);
+        }
         if (codec_cfg && cfg_len > 0) {
             ctx->dec_ctx->extradata = (uint8_t *)av_mallocz((size_t)cfg_len + AV_INPUT_BUFFER_PADDING_SIZE);
             if (!ctx->dec_ctx->extradata) return -6;

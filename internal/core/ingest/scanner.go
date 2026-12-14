@@ -232,6 +232,8 @@ type MetadataImportPayload struct {
 
 // SubtitleExtractPayload is the job payload enqueued for jobs.KindSubtitleExtract.
 type SubtitleExtractPayload struct {
+	RequiredAttachments   []string `json:"required_attachments,omitempty"`
+	RestoreRequired       bool     `json:"restore_required,omitempty"`
 	LibraryID             int64    `json:"library_id"`
 	ItemID                int64    `json:"item_id,omitempty"`
 	AssetID               int64    `json:"asset_id,omitempty"`
@@ -243,10 +245,11 @@ type SubtitleExtractPayload struct {
 
 // BuildMediaIndexPayload is the job payload enqueued for jobs.KindBuildMediaIndex.
 type BuildMediaIndexPayload struct {
-	LibraryID     int64  `json:"library_id"`
-	AssetID       int64  `json:"asset_id"`
-	RelPath       string `json:"rel_path"`
-	MediaRevision int32  `json:"media_revision"`
+	RestoreRequired bool   `json:"restore_required,omitempty"`
+	LibraryID       int64  `json:"library_id"`
+	AssetID         int64  `json:"asset_id"`
+	RelPath         string `json:"rel_path"`
+	MediaRevision   int32  `json:"media_revision"`
 }
 
 // ScannerConfig tunes worker concurrency, transaction batch size, and Walk pagination.

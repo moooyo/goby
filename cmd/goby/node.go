@@ -388,7 +388,9 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		return nil, fmt.Errorf("init playback buffering policy: %w", err)
 	}
 	addCleanup(buffering.Close)
+	diagnostics := playback.NewDecisionLog(256)
 	mediaPlaneSvc, err := mediaplane.NewService(mediaplane.Config{
+		Diagnostics:     diagnostics,
 		BufferingPolicy: buffering,
 		Signer:          signer,
 		Revocations:     identitySvc.RevocationCache(),
@@ -431,7 +433,6 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		bgIndexBuilder = media.NewRustMediaIndexBuilder(helperRT.BGPool)
 	}
 
-	diagnostics := playback.NewDecisionLog(256)
 	codecProvider := compute.NewServerVideoCodecProvider(helperRT.LocalSWEncoders, helperRT.LocalHW, workers, eventBus, nowFn)
 	loginRLCfg := identity.DefaultLoginRateLimiterConfig()
 	loginRLCfg.TrustedProxies = cfg.TrustedProxies
@@ -458,6 +459,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		WorkerAuth:                workerAuth,
 		Diagnostics:               diagnostics,
 		ReleaseSession:            scheduler.ReleaseSession,
+		ReleaseSessionIntent:      scheduler.ReleaseSessionIntent,
 		ServerVideoCodecsProvider: codecProvider.Codecs,
 		GridDurationMS:            cfg.TranscodeGridMS,
 		Now:                       nowFn,

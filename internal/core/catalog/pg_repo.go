@@ -283,7 +283,7 @@ func (r *PGRepository) GetItemDetails(ctx context.Context, itemIDs []int64) (map
 	`
 
 	const versionsQ = `
-		SELECT id, item_id, label, is_default
+		SELECT id, item_id, label, is_default, edition_key, edition_revision, previous_edition_key IS NOT NULL
 		FROM media_versions
 		WHERE item_id = ANY($1::bigint[])
 		ORDER BY item_id ASC, is_default DESC, id ASC
@@ -484,7 +484,7 @@ func (r *PGRepository) GetItemDetails(ctx context.Context, itemIDs []int64) (map
 	}
 	for vRows.Next() {
 		var mv MediaVersion
-		if err := vRows.Scan(&mv.ID, &mv.ItemID, &mv.Label, &mv.IsDefault); err != nil {
+		if err := vRows.Scan(&mv.ID, &mv.ItemID, &mv.Label, &mv.IsDefault, &mv.Key, &mv.Revision, &mv.CanUndo); err != nil {
 			vRows.Close()
 			return nil, fmt.Errorf("catalog: scan media_version: %w", err)
 		}

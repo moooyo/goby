@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { buildAdminCommands, filterAdminCommands } from './commandPalette.ts';
 
-test('buildAdminCommands exposes all 7 sections, diagnostics shortcuts, and theme toggle', () => {
+test('buildAdminCommands exposes all 8 sections, diagnostics shortcuts, and theme toggle', () => {
   const darkCmds = buildAdminCommands('dark');
   const sections = darkCmds
     .filter((c) => c.action.kind === 'section')
@@ -15,6 +15,7 @@ test('buildAdminCommands exposes all 7 sections, diagnostics shortcuts, and them
     'diagnostics',
     'playback',
     'workers',
+    'recovery',
   ]);
   const themeCmd = darkCmds.find((c) => c.action.kind === 'toggle_theme');
   assert.equal(themeCmd?.label, 'Switch to Light Theme');
@@ -37,6 +38,10 @@ test('filterAdminCommands matches multi-token queries across label, hint, and ke
   const probeHits = filterAdminCommands(cmds, 'failed probe');
   assert.equal(probeHits.length, 1);
   assert.equal(probeHits[0]?.id, 'diag:probe_failed');
+
+  const recoveryHits = filterAdminCommands(cmds, 'offline restore');
+  assert.equal(recoveryHits.length, 1);
+  assert.equal(recoveryHits[0]?.id, 'nav:recovery');
 
   assert.equal(filterAdminCommands(cmds, 'nonexistent-xyz').length, 0);
 });

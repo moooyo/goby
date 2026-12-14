@@ -105,6 +105,8 @@ export interface PlaybackSessionRequest {
   playback_id?: string;
   create_op_id?: string;
   intent_revision?: number;
+  /** Map track choices from the previous physical part of this version during renegotiation. */
+  track_source_asset_id?: number;
   preferred_audio_idx?: number;
   require_subtitle?: boolean;
   preferred_sub_idx?: number;
@@ -162,6 +164,12 @@ export interface PlaybackSessionResponse {
   duration_ms: number;
   position_ms?: number;
   grid_duration_ms?: number;
+  /** Ordered version to pin when seeking or advancing to another part. */
+  part_version_id?: number;
+  /** Start of the current part in the presentation (zero if omitted). */
+  part_offset_ms?: number;
+  /** Current part length. Position and duration remain relative to the whole presentation. */
+  part_duration_ms?: number;
   source_start_ms?: number;
   selected_audio_idx?: number;
   selected_sub_idx?: number;

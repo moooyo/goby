@@ -34,7 +34,13 @@ In **Player → Settings → Parallel video buffering**, choose from one (defaul
 - Independent remux video segments can download ahead. Live video encoding stays sequential in the player. Audio, initialization, subtitles and internal worker input reads do not consume the viewer's video slots.
 - The controls show continuous playable seconds at the playhead and a rolling media payload rate, not the encoded bitrate. Browser-managed playback without observable bytes shows no rate. A measured stream that stops downloading drops to zero.
 
-The pre-GA database baseline requires `playback_buffering_policy.max_parallel_downloads`. Review the [schema deployment notes](docs/architecture/rfc-v6-verification.md) before using an existing database.
+## Versions and recovery
+
+An ordered multi-file version plays as one timeline in Web Player. Selecting a version keeps that timeline; selecting a physical asset pins just that file. In Admin metadata, assign the same edition group only to equivalent cuts of one item. Grouping does not override duration, track, window or playback-policy checks. A stale edit is rejected; the latest change can be undone once.
+
+**Admin → Backup & Offline Restore** shows live readiness and generates commands, not an online restore. Run `goby verify-backup --in <archive>` before stopping writers. See the [offline runbook](deploy/oci/README.md#coordinated-backup--restore-runbook-goby-backup--goby-restore) for required CAS objects, rebuilds and rollback.
+
+The pre-GA baseline requires `playback_buffering_policy.max_parallel_downloads` and the edition fields in `media_versions`. It does not upgrade old populated databases. Review the [schema deployment notes](docs/architecture/rfc-v6-verification.md#offline-transition-and-rollback) before deploying.
 
 ## Verification
 

@@ -158,13 +158,14 @@ type FragmentTrackMeta struct {
 // FragmentMeta describes one emitted atomic CMAF fragment (styp+moof+mdat for
 // Index == 0, or moof+mdat for Index > 0).
 type FragmentMeta struct {
-	Index          int
-	SequenceNumber uint32
-	MoofBytes      int
-	MdatBytes      int
-	TotalBytes     int
-	StartsWithSync bool
-	Tracks         []FragmentTrackMeta
+	Index                 int
+	SequenceNumber        uint32
+	MoofBytes             int
+	MdatBytes             int
+	TotalBytes            int
+	SegmentEstimatedBytes int64
+	StartsWithSync        bool
+	Tracks                []FragmentTrackMeta
 }
 
 // SegmentBuildResult summarizes a completed multi-fragment CMAF media segment build.

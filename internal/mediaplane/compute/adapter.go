@@ -95,13 +95,14 @@ func (a *Adapter) CachesSegments() bool {
 	return a.scheduler != nil
 }
 
-// ObserveCachedSegment forwards demand without opening a source or preparing a worker request.
-func (a *Adapter) ObserveCachedSegment(sessionID int64, key segcache.SegmentKey, mode string, schedule []cmaf.SegmentSpec) {
+// ObserveCachedSegmentIntent forwards versioned cached-segment demand to the
+// compute Scheduler without performing cache, origin, or worker I/O.
+func (a *Adapter) ObserveCachedSegmentIntent(sessionID int64, intentRevision int64, key segcache.SegmentKey, mode string, schedule []cmaf.SegmentSpec) {
 	if a.scheduler == nil {
 		return
 	}
 	a.scheduler.ObserveCachedSegment(corecompute.SegmentRequest{
-		SessionID: sessionID, AssetID: key.AssetID, MediaRevision: key.MediaRevision, ProfileHash: key.ProfileHash, Track: key.Track, SegmentIndex: key.Index,
+		SessionID: sessionID, IntentRevision: intentRevision, AssetID: key.AssetID, MediaRevision: key.MediaRevision, ProfileHash: key.ProfileHash, Track: key.Track, SegmentIndex: key.Index,
 		GridDurationMS: key.Timeline.GridMS, Mode: mode, SegmentSchedule: schedule,
 	})
 }
@@ -187,6 +188,7 @@ func (a *Adapter) BuildSegmentRequest(ctx context.Context, req mediaplane.Transc
 	}
 	segReq := corecompute.SegmentRequest{
 		SessionID:       req.Claims.PlaybackSession(),
+		IntentRevision:  req.Claims.IntentRevision,
 		AssetID:         req.Asset.AssetID,
 		MediaRevision:   req.Asset.MediaRevision,
 		ProfileHash:     req.ProfileHash,

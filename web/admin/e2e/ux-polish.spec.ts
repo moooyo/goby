@@ -107,6 +107,9 @@ interface MockState {
       id: number;
       item_id: number;
       label: string;
+      edition_key: string;
+      edition_revision: number;
+      can_undo_edition: boolean;
       is_default: boolean;
       assets: Array<{
         id: number;
@@ -451,6 +454,7 @@ function createInitialState(): MockState {
       42: [
         {
           id: 301,
+          edition_key: '', edition_revision: 0, can_undo_edition: false,
           item_id: 42,
           label: '4K HDR Remux',
           is_default: true,
@@ -491,6 +495,7 @@ function createInitialState(): MockState {
         },
         {
           id: 302,
+          edition_key: 'Theatrical', edition_revision: 1, can_undo_edition: true,
           item_id: 42,
           label: '1080p SDR BluRay',
           is_default: false,
@@ -831,6 +836,49 @@ async function installAdminMocks(page: Page): Promise<Harness> {
           ticket_key_count: 2,
           worker_active_epoch: 3,
           worker_key_count: 2,
+        }),
+      });
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/admin/v1/recovery/readiness') {
+      const queued = state.jobs.filter((j) => j.state === 'queued').length;
+      const running = state.jobs.filter((j) => j.state === 'running').length;
+      const failed = state.jobs.filter((j) => j.state === 'failed').length;
+      const activeWorkers = state.workers.filter((w) => !w.draining).length;
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          node_id: 'goby-e2e-node',
+          checked_at: '2026-12-15T12:00:00Z',
+          health_status: 'ok',
+          online_restore_supported: false,
+          backup_format: 'goby.backup.v1',
+          blob_store_configured: true,
+          active_streams: state.streams.length,
+          active_workers: activeWorkers,
+          jobs_queued: queued,
+          jobs_running: running,
+          jobs_failed: failed,
+          libraries_count: state.libraries.length,
+          users_count: state.users.length,
+          revocation_stale: false,
+          search: {
+            available: true,
+            ready: true,
+            rebuilding: false,
+            degraded: false,
+            last_seq: 4201,
+            visibility_lag_seconds: 0.12,
+          },
+          key_ring: {
+            configured: true,
+            ticket_active_epoch: 2,
+            ticket_key_count: 2,
+            worker_active_epoch: 1,
+            worker_key_count: 1,
+          },
         }),
       });
       return;
@@ -1406,6 +1454,16 @@ async function installAdminMocks(page: Page): Promise<Harness> {
       return;
     }
 
+    if (method === 'PUT' && pathname === '/admin/v1/items/42/edition') {
+      const change = body as { version_id: number; edition_key?: string; edition_revision: number; undo?: boolean };
+      const version = state.itemVersions[42]!.find((v) => v.id === change.version_id)!;
+      if (version.edition_revision !== change.edition_revision) return route.fulfill({ status: 409 });
+      version.edition_revision++;
+      version.edition_key = change.undo ? '' : change.edition_key!;
+      version.can_undo_edition = !change.undo;
+      return route.fulfill({ json: { edition_key: version.edition_key, edition_revision: version.edition_revision,
+        can_undo_edition: version.can_undo_edition } });
+    }
     const splitMatch = /^\/admin\/v1\/items\/(\d+)\/split$/.exec(pathname);
     if (method === 'POST' && splitMatch) {
       const sourceItemId = Number.parseInt(splitMatch[1], 10);
@@ -2296,4 +2354,119 @@ test('failed buffering policy write keeps the confirmed value and permits retry'
   await expect(maximum).toHaveValue('4');
   await maximum.selectOption('2');
   await expect(maximum).toHaveValue('2');
+});
+
+
+test('edition matching previews alternatives, persists and undoes at the saved revision', async ({ page }) => {
+  const harness = await installAdminMocks(page);
+  await signIn(page, '#/metadata/42');
+  const field = page.getByLabel('Edition group');
+  await field.fill('Theatrical');
+  await expect(page.getByText('Possible alternatives: 1080p SDR BluRay.')).toBeVisible();
+  await page.getByRole('button', { name: 'Save edition' }).click();
+  const undo = page.getByRole('button', { name: 'Undo edition change' });
+  await expect(undo).toBeEnabled();
+  await page.reload();
+  await signIn(page, '#/metadata/42');
+  await expect(field).toHaveValue('Theatrical');
+  await undo.click();
+  await expect(field).toHaveValue('');
+  expect(harness.findRequests('PUT', '/admin/v1/items/42/edition').map((r) => r.body)).toEqual([
+    { version_id: 301, edition_revision: 0, edition_key: 'Theatrical' },
+    { version_id: 301, edition_revision: 1, undo: true },
+  ]);
+});
+
+test('backup and offline restore wizard separates live telemetry from manual CLI runbooks', async ({
+  page,
+}) => {
+  const harness = await installAdminMocks(page);
+  await signIn(page, '#/backup');
+
+  // Hash alias #/backup resolves to Backup & Offline Restore wizard.
+  await expect(page.getByRole('heading', { name: 'Backup & Offline Restore' })).toBeVisible();
+  await expect(page.getByTestId('offline-only-badge')).toContainText('Offline CLI Only');
+  await expect(page.getByTestId('recovery-policy-banner')).toContainText(
+    'Online restore execution is disabled by design',
+  );
+
+  // Live Server Telemetry panel displays real server facts from GET /admin/v1/recovery/readiness.
+  const livePanel = page.getByTestId('recovery-live-telemetry');
+  await expect(livePanel).toContainText('LIVE SERVER TELEMETRY');
+  await expect(livePanel).toContainText('goby-e2e-node');
+  await expect(livePanel).toContainText('goby.backup.v1');
+  await expect(livePanel).toContainText('T#2 (2)');
+  await expect(livePanel).toContainText('seq 4201');
+
+  // Manual checklist starts unmarked and toggling notes never issues server requests.
+  const requestCountBeforeNotes = harness.requests.length;
+  await expect(page.getByTestId('manual-notes-counter')).toContainText('Local notes: 0 / 5 marked');
+  await page.getByLabel(/Reviewed live server telemetry/i).check();
+  await expect(page.getByTestId('manual-notes-counter')).toContainText('Local notes: 1 / 5 marked');
+  expect(harness.requests.length).toBe(requestCountBeforeNotes);
+
+  // Archive tag validation rejects paths/shell characters and never leaks them into commands.
+  const tagInput = page.locator('#recovery-archive-tag');
+  await tagInput.fill('../etc; $(whoami)');
+  await expect(tagInput).toHaveAttribute('aria-invalid', 'true');
+  await expect(page.locator('#recovery-archive-tag-help')).toContainText(/no paths/i);
+
+  await page.getByRole('button', { name: /Show all steps/i }).click();
+  const backupCmd = page.getByTestId('command-block-cmd-backup-run');
+  await expect(backupCmd).toContainText('compose.single-node.yaml run --rm');
+  await expect(backupCmd).not.toContainText('whoami');
+  await expect(backupCmd).not.toContainText('--database-url');
+
+  // Safe tag and metadata-only scope update the generated backup CLI command.
+  await tagInput.fill('pre-v6');
+  await expect(tagInput).toHaveAttribute('aria-invalid', 'false');
+  await page.locator('#recovery-backup-scope').selectOption('metadata_only');
+  await expect(backupCmd).toContainText('/backups/goby-backup-pre-v6.tar.gz --include-blobs=false');
+
+  // Switch to Multi-Node HA Compose and Offline Restore workflow.
+  await page.getByRole('radio', { name: /Multi-Node HA Compose/i }).click();
+  await page.getByRole('tab', { name: /Offline Restore/i }).click();
+
+  await expect(page.getByTestId('recovery-live-findings')).toContainText(
+    'currently online and serving traffic',
+  );
+  await expect(page.getByTestId('command-block-cmd-restore-stop')).toContainText(
+    '--env-file deploy/oci/.env -f deploy/oci/compose.homogeneous-ha.yaml stop goby goby-worker',
+  );
+
+  // Target database state controls --force flag cleanly.
+  const restoreCmd = page.getByTestId('command-block-cmd-restore-run').locator('pre code');
+  await expect(restoreCmd).toContainText('goby restore --in /backups/goby-backup-pre-v6.tar.gz');
+  await expect(restoreCmd).not.toContainText('--force');
+
+  await page.locator('#recovery-target-state').selectOption('overwrite');
+  await expect(restoreCmd).toContainText('--force');
+
+  // Rollback panel reflects the active scenario and pre-restore safety archive tag.
+  const rollbackPanel = page.getByTestId('recovery-rollback-panel');
+  await expect(rollbackPanel).toContainText('Offline Rollback Procedure');
+  await expect(rollbackPanel).toContainText('goby-pre-restore-pre-v6.tar.gz --force');
+
+  // Switch to Standalone Binary scenario and ensure zero credentials are generated.
+  await page.getByRole('radio', { name: /Standalone Binary/i }).click();
+  await expect(restoreCmd).toContainText(
+    'goby restore --in ./backups/goby-backup-pre-v6.tar.gz --force',
+  );
+  await expect(restoreCmd).not.toContainText('--database-url');
+
+  // Mobile viewport check: zero horizontal overflow.
+  await page.setViewportSize({ width: 390, height: 844 });
+  const overflow = await page.evaluate(
+    () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+  );
+  expect(overflow).toBeLessThanOrEqual(1);
+
+  // Confirm only read-only GET /admin/v1/recovery/readiness was called — zero online restore calls.
+  const recoveryReqs = harness.requests.filter((r) => r.pathname.includes('/recovery'));
+  expect(recoveryReqs.length).toBeGreaterThanOrEqual(1);
+  expect(recoveryReqs.every((r) => r.method === 'GET' && r.pathname === '/admin/v1/recovery/readiness')).toBe(
+    true,
+  );
+  expect(harness.pageErrors).toEqual([]);
+  expect(harness.legacyRequests).toEqual([]);
 });

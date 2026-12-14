@@ -1220,7 +1220,7 @@ func TestG4_StalePeerOrderingAndSharedProducerProtection(t *testing.T) {
 			sched.handleSeekPreemptEvent(ctx, bus.Event{Topic: bus.TopicSeekPreempt, Payload: b})
 		}
 		publish(seekPreemptEvent{
-			NodeID: "node-b", SessionID: 142, Lane: "video", StreamKey: sKeyStr, TargetSegment: 50, Seq: 2,
+			Op: bus.SeekPreemptOpSeek, NodeID: "node-b", SessionID: 142, Lane: "video", StreamKey: sKeyStr, TargetSegment: 50, Seq: 2,
 		})
 
 		// Start local stream at seg 50 on node-a.
@@ -1232,13 +1232,13 @@ func TestG4_StalePeerOrderingAndSharedProducerProtection(t *testing.T) {
 		// Stale seek (Seq=1), duplicate seek (Seq=2), and stale StopAll (Seq=1)
 		// from node-b MUST all be rejected before mutating state.
 		publish(seekPreemptEvent{
-			NodeID: "node-b", SessionID: 142, Lane: "video", StreamKey: sKeyStr, TargetSegment: 10, Seq: 1,
+			Op: bus.SeekPreemptOpSeek, NodeID: "node-b", SessionID: 142, Lane: "video", StreamKey: sKeyStr, TargetSegment: 10, Seq: 1,
 		})
 		publish(seekPreemptEvent{
-			NodeID: "node-b", SessionID: 142, Lane: "video", StreamKey: sKeyStr, TargetSegment: 90, Seq: 2,
+			Op: bus.SeekPreemptOpSeek, NodeID: "node-b", SessionID: 142, Lane: "video", StreamKey: sKeyStr, TargetSegment: 90, Seq: 2,
 		})
 		publish(seekPreemptEvent{
-			NodeID: "node-b", SessionID: 142, Seq: 1, StopAll: true,
+			NodeID: "node-b", SessionID: 142, Seq: 1, Op: bus.SeekPreemptOpStopAll,
 		})
 
 		st := sched.Stats()
@@ -1248,7 +1248,7 @@ func TestG4_StalePeerOrderingAndSharedProducerProtection(t *testing.T) {
 
 		// A strictly newer StopAll (Seq=3) MUST be accepted and retire the stream.
 		publish(seekPreemptEvent{
-			NodeID: "node-b", SessionID: 142, Seq: 3, StopAll: true,
+			NodeID: "node-b", SessionID: 142, Seq: 3, Op: bus.SeekPreemptOpStopAll,
 		})
 		waitForCondition(t, 2*time.Second, "newer peer StopAll retires stream", func() bool {
 			st := sched.Stats()

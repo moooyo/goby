@@ -167,14 +167,16 @@ type RestoreOptions struct {
 
 // RestoreResult summarizes a completed restore.
 type RestoreResult struct {
-	Manifest           BackupManifest
-	TotalRows          int64
-	BlobsRestored      int
-	BlobBytes          int64
-	SearchCursorReset  bool
-	DatasetGeneration  string
-	Degraded           bool
-	MissingRebuildable []BackupMissingBlob
+	Manifest             BackupManifest
+	TotalRows            int64
+	BlobsRestored        int
+	BlobBytes            int64
+	SearchCursorReset    bool
+	DatasetGeneration    string
+	Degraded             bool
+	MissingRebuildable   []BackupMissingBlob
+	RebuildJobsScheduled int
+	ScheduledRebuildJobs []RestoreScheduledJob
 }
 
 // Backup captures a single-transaction REPEATABLE READ READ ONLY MVCC snapshot

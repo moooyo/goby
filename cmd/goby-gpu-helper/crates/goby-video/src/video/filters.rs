@@ -504,7 +504,23 @@ pub(super) fn build_fallback_filter_descr(
         chain.push(format!("scale=w={}:h={}", target_w, target_h));
     }
     if need_burn_sub {
-        chain.push(build_text_subtitle_filter(job));
+        let text = build_text_subtitle_filter(job);
+        if should_preserve_hdr(job) && !is_hlg_source(&job.source_hdr) {
+            // libass paints SDR values. Painting white directly into a PQ frame
+            // would signal 10,000 nits. Convert only the transparent text layer
+            // at 203-nit reference white, leaving the original HDR video intact.
+            chain.push(format!(
+                "format=yuv420p10le,split[video][canvas];\
+                 [canvas]format=yuva420p10le,lutyuv=y=64:u=512:v=512:a=0,\
+                 setparams=colorspace=bt709:range=limited,{text}:alpha=1,\
+                 unpremultiply=inplace=1,\
+                 zscale=pin=bt709:min=bt709:tin=iec61966-2-1:rin=tv:\
+                 p=bt2020:m=bt2020nc:t=smpte2084:r=tv:npl=203,format=yuva420p10le[ink];\
+                 [video][ink]overlay=format=yuv420p10:alpha=straight"
+            ));
+        } else {
+            chain.push(text);
+        }
     }
     if use_hw_encode {
         if !need_sw_hdr || need_burn_sub {
@@ -524,6 +540,31 @@ pub(super) fn build_fallback_filter_descr(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pq_text_fallback_converts_only_the_subtitle_layer() {
+        let mut job = JobStartPayload {
+            burn_subtitle_path: "/tmp/pq.ass".to_string(),
+            video_codec: "hevc".to_string(),
+            source_hdr: "hdr10".to_string(),
+            preserve_hdr: true,
+            ..Default::default()
+        };
+        let graph = |job: &JobStartPayload| {
+            build_fallback_filter_descr(
+                job, false, ffi::AV_PIX_FMT_YUV420P10LE, ffi::AV_PIX_FMT_YUV420P10LE,
+                false, false, false, 0, 0, 10, "p010le", "yuv420p10le",
+            )
+        };
+        let pq = graph(&job);
+        assert!(pq.contains("split[video][canvas]"));
+        assert!(pq.contains("t=smpte2084:r=tv:npl=203"));
+        assert!(pq.contains("[video][ink]overlay=format=yuv420p10:alpha=straight"));
+        job.source_hdr = "hlg".to_string();
+        assert!(!graph(&job).contains("smpte2084"));
+        job.burn_subtitle_path.clear();
+        assert!(!graph(&job).contains("overlay"));
+    }
 
     #[test]
     fn sw_hdr_tonemap_chain_sets_explicit_zscale_color_tags_for_pq_and_hlg() {

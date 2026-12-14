@@ -20,7 +20,7 @@ interface DetailPageProps {
   onBack: () => void;
   onSeasonChange?: (itemId: number, seasonId: number | null) => void;
   onOpenItem: (item: ItemSummary) => void;
-  onPlayItem: (itemId: number, restart?: boolean, assetId?: number) => void;
+  onPlayItem: (itemId: number, restart?: boolean, assetId?: number, versionId?: number) => void;
   onPlayTracks?: (tracks: readonly ItemSummary[], startIndex?: number) => void;
   onEnqueueTrack?: (track: ItemSummary) => void;
   onStateChanged: () => void;
@@ -356,7 +356,10 @@ export function DetailPage({
         showListPicker={showListPicker}
         onToggleListPicker={() => setShowListPicker((v) => !v)}
         onCloseListPicker={() => setShowListPicker(false)}
-        onPlayItem={onPlayItem}
+        onPlayItem={(id, restart, pinnedAsset) => {
+          if (id === detail.id && selectedVersionId) onPlayItem(id, restart, undefined, selectedVersionId);
+          else onPlayItem(id, restart, pinnedAsset);
+        }}
         onPlayTracks={onPlayTracks}
         onEnqueueTrack={onEnqueueTrack}
         onToggleWatched={() => void toggleWatched()}

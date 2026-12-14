@@ -386,10 +386,31 @@ func sweepOrphanSpillFiles(dir string) error {
 // Get retrieves a cached segment from RAM (zero-copy immutable slice) or
 // optional NVMe spill. Callers must treat the returned slice as read-only.
 func (s *RingStore) Get(_ context.Context, key SegmentKey) ([]byte, error) {
+	return s.get(key, false)
+}
+
+// GetResident reads immutable bytes in a single shard critical section. A
+// failed probe is not a cache miss: normal lookup may still hit disk or L2.
+func GetResident(store Store, key SegmentKey) ([]byte, bool) {
+	local, ok := LocalStore(store).(interface {
+		get(SegmentKey, bool) ([]byte, error)
+	})
+	if !ok {
+		return nil, false
+	}
+	data, err := local.get(key, true)
+	return data, err == nil
+}
+
+func (s *RingStore) get(key SegmentKey, residentOnly bool) ([]byte, error) {
 	sh := &s.shards[ringShardIndex(key)]
 
 	sh.mu.Lock()
 	entry, ok := sh.items[key]
+	if residentOnly && (!ok || len(entry.data) == 0) {
+		sh.mu.Unlock()
+		return nil, ErrNotFound
+	}
 	if !ok {
 		sh.mu.Unlock()
 		s.misses.Add(1)

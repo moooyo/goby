@@ -187,11 +187,14 @@ scrape_configs:
 
 Goby provides built-in `goby backup` and `goby restore` subcommands for coordinated PostgreSQL 17 logical snapshots and SHA-256 CAS `BlobStore` archives (artwork, extracted subtitles, trickplay BIFs, and metadata). Media source files under `/media` remain read-only and are never duplicated in backups.
 
+Admin → Backup & Offline Restore reads the current node’s health, search and job status and generates CLI examples. Checklist marks are local notes, not permission to proceed. Use the actual Compose override files on every host, including additional replicas such as `goby-2`. Keep a matching copy of the previous binaries, database, CAS and secrets outside the restore target. Rehearse on an isolated target first. The pre-GA baseline is not a schema upgrade.
+
 ### Creating a Backup
 
 ```bash
 # Single-node Compose example: snapshot PG17 + CAS blobs into a host backup directory
 mkdir -p ./backups
+# Give the container UID (10001) write access to this directory only.
 docker compose -f deploy/oci/compose.single-node.yaml run --rm \
   -v "$(pwd)/backups:/backups" \
   goby backup --out /backups/goby-backup-$(date -u +%Y%m%dT%H%M%SZ).tar.gz
@@ -199,6 +202,16 @@ docker compose -f deploy/oci/compose.single-node.yaml run --rm \
 
 - `goby backup` reads `GOBY_DATABASE_URL` and `GOBY_BLOB_DIR` (or explicit `--database-url` / `--blob-dir` flags) and captures a consistent `REPEATABLE READ` PostgreSQL snapshot alongside referenced CAS blobs (`--include-blobs=true` by default) and SHA-256 manifest checksums (`goby.backup.v1`).
 - Keep a separate encrypted copy of `/var/lib/goby/blobs/.goby-secrets.json` (or your `GOBY_TICKET_KEYS` / `GOBY_WORKER_SHARED_KEYS`) if you want existing client media tickets to remain valid immediately after restore.
+
+### Verifying an archive
+
+```bash
+docker compose -f deploy/oci/compose.single-node.yaml run --rm --no-deps \
+  -v "$(pwd)/backups:/backups:ro" \
+  goby verify-backup --in /backups/goby-backup-YYYYMMDDTHHMMSSZ.tar.gz
+```
+
+Verification checks the archive without opening a database. It cannot verify the target CAS. A metadata-only backup (`--include-blobs=false`) needs all required objects already present there. Restore aborts if required objects are missing. Missing derived objects cause a degraded result with durable jobs in the same transaction as the new dataset generation. The number of jobs need not match the object count: subtitles and fonts on one asset share extraction work. CAS writes are outside the database transaction.
 
 ### Restoring from a Backup
 
@@ -217,4 +230,4 @@ docker compose -f deploy/oci/compose.single-node.yaml run --rm \
    docker compose -f deploy/oci/compose.single-node.yaml up -d goby
    curl -fsS http://127.0.0.1:8096/healthz
    ```
-   On startup, the node-local Tantivy search index (`goby-search`) automatically reconciles from PostgreSQL `search_outbox` without requiring search index files in the backup archive.
+   Keep ingress drained. Each replica must recognize the new dataset generation, rebuild its local Tantivy index from PostgreSQL and report search ready, even with an old index volume. Check `missing_rebuildable`, `rebuild_jobs_scheduled`, job failures and actual CAS coverage. Verify grants, editions, history, buffering policy and playback before admitting traffic. If validation fails, stop all writers again and revert to the preserved matching binaries and storage. Reconcile intervening writes before switching back.

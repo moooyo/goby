@@ -85,7 +85,8 @@ func isExplicitWebUIPath(p string) bool {
 		return true
 	}
 	switch p {
-	case "/index.html", "/favicon.ico", "/favicon.svg", "/manifest.webmanifest":
+	case "/index.html", "/favicon.ico", "/favicon.svg", "/manifest.webmanifest",
+		"/goby-range-sw.js", "/wasm/goby_audio.mjs", "/wasm/goby_audio.wasm":
 		return true
 	}
 	return false

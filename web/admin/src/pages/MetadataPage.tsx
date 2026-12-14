@@ -1,3 +1,4 @@
+import { EditionPanel } from './metadata/EditionPanel';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AdminApiError } from '../api/adminClient';
 import type {
@@ -514,6 +515,14 @@ export function MetadataPage({
             }
             onArtworkValidationError={(msg) => reportError(msg, true)}
           />
+
+          {loadedVersions.length > 0 && (
+            <EditionPanel key={loadedDoc.item_id} client={client} itemId={loadedDoc.item_id}
+              versions={loadedVersions} onUnauthorized={onUnauthorized}
+              onSaved={(id, saved) => setLoadedItemDetail((item) => item?.id === loadedDoc.item_id ? {
+                ...item, versions: item.versions?.map((v) => v.id === id ? { ...v, ...saved } : v),
+              } : item)} />
+          )}
 
           <MetadataFieldsEditorPanel
             client={client}

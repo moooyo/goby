@@ -56,23 +56,187 @@ func (s *Scheduler) nextPeerEventSeq() uint64 {
 	return s.peerEventSeq.Add(1)
 }
 
-func (s *Scheduler) acceptPeerEventLocked(nodeID string, sessionID int64, lane string, seq uint64) bool {
-	k := peerSeqKey{nodeID: nodeID, sessionID: sessionID, lane: lane}
-	prev := s.peerSeenSeq[k]
+func (s *Scheduler) isStaleLocalIntent(sessionID int64, lane string, intentRev int64) bool {
+	if sessionID <= 0 || intentRev <= 0 {
+		return false
+	}
+	s.mu.RLock()
+	stale := s.isStaleLocalIntentLocked(sessionID, lane, intentRev)
+	s.mu.RUnlock()
+	return stale
+}
+
+func (s *Scheduler) maxSessionIntentRevLocked(sessionID int64) int64 {
+	v := s.intentStates[sessionLaneKey{sessionID: sessionID, lane: "video"}].intentRev
+	a := s.intentStates[sessionLaneKey{sessionID: sessionID, lane: "audio"}].intentRev
+	return max(v, a)
+}
+
+func (s *Scheduler) isStaleLocalIntentLocked(sessionID int64, lane string, intentRev int64) bool {
+	if sessionID <= 0 || intentRev <= 0 {
+		return false
+	}
+	st, ok := s.intentStates[sessionLaneKey{sessionID: sessionID, lane: lane}]
+	if !ok {
+		return false
+	}
+	if st.intentRev > 0 && intentRev < st.intentRev {
+		return true
+	}
+	if st.stoppedRev > 0 && intentRev <= st.stoppedRev {
+		return true
+	}
+	return false
+}
+
+// Keep an LRU of historical lanes instead of scanning every viewer under mu
+// on each admission. A lane may become active after being queued; unqueue it
+// lazily and put it back only when its session is released. Live sessions
+// never lose their ordering fence even if they alone exceed the history cap.
+func (s *Scheduler) setIntentStateLocked(key sessionLaneKey, st laneIntentState) {
+	st.history = s.intentStates[key].history
+	if st.history != nil {
+		s.intentHistory.MoveToBack(st.history)
+	} else if s.sessions[key] == nil {
+		st.history = s.intentHistory.PushBack(key)
+	}
+	s.intentStates[key] = st
+	for len(s.intentStates) > maxIntentStateEntries && s.intentHistory.Len() > 1 {
+		old := s.intentHistory.Remove(s.intentHistory.Front()).(sessionLaneKey)
+		if s.sessions[old] == nil {
+			delete(s.intentStates, old)
+		} else {
+			active := s.intentStates[old]
+			active.history = nil
+			s.intentStates[old] = active
+		}
+	}
+}
+
+func (s *Scheduler) recordLocalIntentLocked(sessionID int64, lane string, intentRev int64) bool {
+	if sessionID <= 0 || intentRev <= 0 {
+		return false
+	}
+	k := sessionLaneKey{sessionID: sessionID, lane: lane}
+	prev := s.intentStates[k]
+	advanced := intentRev > prev.intentRev
+	if advanced {
+		prev.intentRev = intentRev
+	}
+	prev.lastNodeID = s.nodeID
+	s.setIntentStateLocked(k, prev)
+	return advanced
+}
+
+func (s *Scheduler) isPeerSeqFreshLocked(nodeID string, sessionID int64, lane string, seq uint64) bool {
+	prev := s.peerSeenSeq[peerSeqKey{nodeID: nodeID, sessionID: sessionID, lane: lane}]
 	if seq == 0 {
 		return prev == 0
 	}
-	if seq <= prev {
-		return false
-	}
-	if len(s.peerSeenSeq) >= maxPeerSeenEntries {
+	return seq > prev
+}
+
+func (s *Scheduler) commitPeerSeqLocked(nodeID string, sessionID int64, lane string, seq uint64) {
+	k := peerSeqKey{nodeID: nodeID, sessionID: sessionID, lane: lane}
+	if _, exists := s.peerSeenSeq[k]; !exists && len(s.peerSeenSeq) >= maxPeerSeenEntries {
 		for evictKey := range s.peerSeenSeq {
 			delete(s.peerSeenSeq, evictKey)
 			break
 		}
 	}
 	s.peerSeenSeq[k] = seq
-	return true
+}
+
+// acceptPeerIntentLocked orders an incoming cross-node control event by
+// playback instance, intent revision, lane, and operation scope alongside
+// per-sender sequence monotonicity. Stale, duplicate, or ambiguous events are
+// rejected before mutating any scheduler state.
+func (s *Scheduler) acceptPeerIntentLocked(
+	pe seekPreemptEvent,
+	op bus.SeekPreemptOp,
+	lane string,
+	sess *sessionState,
+) bool {
+	if !s.isPeerSeqFreshLocked(pe.NodeID, pe.SessionID, lane, pe.Seq) {
+		return false
+	}
+
+	lKey := sessionLaneKey{sessionID: pe.SessionID, lane: lane}
+	state := s.intentStates[lKey]
+	hasPeerRev := pe.IntentRevision > 0
+	hasLocalRev := state.intentRev > 0
+
+	switch {
+	case hasPeerRev && hasLocalRev:
+		if pe.IntentRevision < state.intentRev {
+			return false
+		}
+		if pe.IntentRevision == state.intentRev {
+			if op == bus.SeekPreemptOpStopAll {
+				if state.stoppedRev >= pe.IntentRevision {
+					return false
+				}
+				state.stoppedRev = pe.IntentRevision
+				state.lastNodeID = pe.NodeID
+				s.setIntentStateLocked(lKey, state)
+				s.commitPeerSeqLocked(pe.NodeID, pe.SessionID, lane, pe.Seq)
+				return true
+			}
+			if state.stoppedRev >= pe.IntentRevision {
+				return false
+			}
+			if state.lastNodeID == pe.NodeID {
+				s.setIntentStateLocked(lKey, state)
+				s.commitPeerSeqLocked(pe.NodeID, pe.SessionID, lane, pe.Seq)
+				return true
+			}
+			// Different origin nodes emitting the same intent revision have
+			// ambiguous causal order: preserve the current valid local consumer
+			// and let bounded idle leases expire genuinely abandoned demand.
+			if sess != nil && sess.intentRev < pe.IntentRevision {
+				s.commitPeerSeqLocked(pe.NodeID, pe.SessionID, lane, pe.Seq)
+				return true
+			}
+			return false
+		}
+		state.intentRev = pe.IntentRevision
+		if op == bus.SeekPreemptOpStopAll {
+			state.stoppedRev = pe.IntentRevision
+		}
+		state.lastNodeID = pe.NodeID
+		s.setIntentStateLocked(lKey, state)
+		s.commitPeerSeqLocked(pe.NodeID, pe.SessionID, lane, pe.Seq)
+		return true
+
+	case hasPeerRev && !hasLocalRev:
+		state.intentRev = pe.IntentRevision
+		if op == bus.SeekPreemptOpStopAll {
+			state.stoppedRev = pe.IntentRevision
+		}
+		state.lastNodeID = pe.NodeID
+		s.setIntentStateLocked(lKey, state)
+		s.commitPeerSeqLocked(pe.NodeID, pe.SessionID, lane, pe.Seq)
+		return true
+
+	case !hasPeerRev && hasLocalRev:
+		if op != bus.SeekPreemptOpStopAll {
+			return false
+		}
+		if state.intentRev > state.stoppedRev {
+			state.stoppedRev = state.intentRev
+		}
+		state.lastNodeID = pe.NodeID
+		s.setIntentStateLocked(lKey, state)
+		s.commitPeerSeqLocked(pe.NodeID, pe.SessionID, lane, pe.Seq)
+		return true
+
+	default:
+		if op != bus.SeekPreemptOpStopAll && sess != nil && (len(sess.subs) > 0 || sess.pendingCount > 0) {
+			return false
+		}
+		s.commitPeerSeqLocked(pe.NodeID, pe.SessionID, lane, pe.Seq)
+		return true
+	}
 }
 
 func (s *Scheduler) handleSeekPreemptEvent(_ context.Context, ev bus.Event) {
@@ -83,12 +247,14 @@ func (s *Scheduler) handleSeekPreemptEvent(_ context.Context, ev bus.Event) {
 	if err := json.Unmarshal(ev.Payload, &pe); err != nil {
 		return
 	}
-	if pe.SessionID <= 0 || pe.NodeID == "" || pe.NodeID == s.nodeID {
+	if pe.SessionID <= 0 || pe.NodeID == "" || pe.NodeID == s.nodeID || pe.IntentRevision < 0 {
 		return
 	}
-	seq := pe.Seq
-	if seq == 0 {
-		seq = pe.Gen
+	op := pe.Op
+	switch op {
+	case bus.SeekPreemptOpSeek, bus.SeekPreemptOpDetach, bus.SeekPreemptOpStopAll:
+	default:
+		return
 	}
 
 	s.mu.Lock()
@@ -96,13 +262,17 @@ func (s *Scheduler) handleSeekPreemptEvent(_ context.Context, ev bus.Event) {
 		s.mu.Unlock()
 		return
 	}
-	if pe.StopAll {
+	if op == bus.SeekPreemptOpStopAll {
+		if pe.IntentRevision > 0 && s.maxSessionIntentRevLocked(pe.SessionID) > pe.IntentRevision {
+			s.mu.Unlock()
+			return
+		}
 		for _, lane := range []string{"video", "audio"} {
-			if !s.acceptPeerEventLocked(pe.NodeID, pe.SessionID, lane, seq) {
+			sess := s.sessions[sessionLaneKey{sessionID: pe.SessionID, lane: lane}]
+			if !s.acceptPeerIntentLocked(pe, op, lane, sess) {
 				continue
 			}
 			s.cancelSessionPrefetchesForLaneLocked(pe.SessionID, lane)
-			sess := s.sessions[sessionLaneKey{sessionID: pe.SessionID, lane: lane}]
 			if sess == nil {
 				continue
 			}
@@ -125,34 +295,65 @@ func (s *Scheduler) handleSeekPreemptEvent(_ context.Context, ev bus.Event) {
 	if lane == "" {
 		lane = sessionLaneForStreamKey(pe.StreamKey)
 	}
-	if !s.acceptPeerEventLocked(pe.NodeID, pe.SessionID, lane, seq) {
+	if lane != "video" && lane != "audio" {
+		s.mu.Unlock()
+		return
+	}
+	sess := s.sessions[sessionLaneKey{sessionID: pe.SessionID, lane: lane}]
+	if !s.acceptPeerIntentLocked(pe, op, lane, sess) {
 		s.mu.Unlock()
 		return
 	}
 
-	s.cancelSessionPrefetchesByKeyLocked(pe.SessionID, lane, pe.StreamKey, pe.TargetSegment)
+	// Whole-lane detach (no replacement StreamKey) detaches all demand on this
+	// lane while leaving sibling lanes and shared producers with other
+	// subscribers intact.
+	if op == bus.SeekPreemptOpDetach && pe.StreamKey == "" {
+		s.cancelSessionPrefetchesForLaneLocked(pe.SessionID, lane)
+		if sess != nil {
+			sess.gen++
+			close(sess.genCh)
+			sess.genCh = make(chan struct{})
+			s.clearPendingStartLocked(sess, nil)
+			s.detachSessionStreamLocked(sess, false, true)
+			if sess.teardownStream != nil && sess.teardownStream.slotOwner == sess {
+				sess.teardownStream.slotOwner = nil
+			}
+			s.detachAllSubsLocked(sess)
+			s.maybeReleaseSlotLocked(sess)
+		}
+		s.mu.Unlock()
+		return
+	}
 
-	sess := s.sessions[sessionLaneKey{sessionID: pe.SessionID, lane: lane}]
+	s.cancelSessionPrefetchesByKeyLocked(pe.SessionID, lane, pe.StreamKey, pe.TargetSegment, pe.IntentRevision)
+
 	if sess == nil {
 		s.mu.Unlock()
 		return
 	}
 
+	newerIntent := pe.IntentRevision > 0 && sess.intentRev < pe.IntentRevision
 	preemptStream := false
 	if sess.stream != nil {
 		if sess.stream.streamKey.String() != pe.StreamKey ||
-			!sess.stream.covers(pe.TargetSegment, s.cfg.MaxForwardSkipSegments) {
+			!sess.stream.covers(pe.TargetSegment, s.cfg.MaxForwardSkipSegments) ||
+			(op == bus.SeekPreemptOpSeek && newerIntent) {
 			preemptStream = true
 		}
 	}
 	preemptPending := false
 	if sess.pendingStartCh != nil {
 		if sess.pendingStreamKey.String() != pe.StreamKey ||
-			(pe.TargetSegment >= 0 && (pe.TargetSegment < sess.pendingStartSeg || pe.TargetSegment > sess.pendingStartSeg+s.cfg.MaxForwardSkipSegments)) {
+			(pe.TargetSegment >= 0 && (pe.TargetSegment < sess.pendingStartSeg || pe.TargetSegment > sess.pendingStartSeg+s.cfg.MaxForwardSkipSegments)) ||
+			newerIntent {
 			preemptPending = true
 		}
 	}
-	detachedSubs := s.detachObsoleteSubsByKeyLocked(sess, pe.StreamKey, pe.TargetSegment)
+	detachedSubs := s.detachObsoleteSubsByKeyLocked(sess, pe.StreamKey, pe.TargetSegment, pe.IntentRevision)
+	if pe.IntentRevision > sess.intentRev {
+		sess.intentRev = pe.IntentRevision
+	}
 	if !preemptStream && !preemptPending && len(detachedSubs) == 0 {
 		s.mu.Unlock()
 		return
@@ -328,7 +529,7 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 			if !recordedBatch && req.SessionID > 0 {
 				recordedBatch = true
 				s.mu.Lock()
-				s.recordBatchWindowLocked(req.SessionID, st.streamKey, st.startSeg, curBatch)
+				s.recordBatchWindowLocked(req.SessionID, st.streamKey, st.startSeg, curBatch, req.IntentRevision)
 				s.mu.Unlock()
 			}
 			// Short-batch mode: stop early if the very next segment in the batch
@@ -454,7 +655,7 @@ func (s *Scheduler) finishStream(st *activeStream, runErr error) {
 	close(st.done)
 }
 
-func (s *Scheduler) recordBatchWindowLocked(sessionID int64, sKey streamIdentity, batchStart, batchLen int) {
+func (s *Scheduler) recordBatchWindowLocked(sessionID int64, sKey streamIdentity, batchStart, batchLen int, intentRev int64) {
 	if sessionID <= 0 || batchLen <= 0 || s.closed {
 		return
 	}
@@ -473,10 +674,17 @@ func (s *Scheduler) recordBatchWindowLocked(sessionID int64, sKey streamIdentity
 			batchStart:      batchStart,
 			batchLen:        batchLen,
 			prefetchedStart: -1,
+			intentRev:       intentRev,
 			cancels:         make(map[uint64]context.CancelFunc),
 		}
 		s.sessionBatches[k] = bt
 		return
+	}
+	if intentRev > 0 && bt.intentRev > intentRev {
+		return
+	}
+	if intentRev > bt.intentRev {
+		bt.intentRev = intentRev
 	}
 	if batchStart != bt.batchStart {
 		// Only overwrite batchStart when advancing to a non-prefetched cold/seek batch,
@@ -519,7 +727,7 @@ func (s *Scheduler) cancelSessionPrefetchesForLaneLocked(sessionID int64, lane s
 	}
 }
 
-func (s *Scheduler) cancelObsoleteSessionPrefetchesLocked(sessionID int64, lane string, sKey streamIdentity, targetSeg int) bool {
+func (s *Scheduler) cancelObsoleteSessionPrefetchesLocked(sessionID int64, lane string, sKey streamIdentity, targetSeg int, intentRev int64) bool {
 	if sessionID <= 0 {
 		return false
 	}
@@ -528,7 +736,11 @@ func (s *Scheduler) cancelObsoleteSessionPrefetchesLocked(sessionID int64, lane 
 		if k.sessionID != sessionID || sessionLaneForTrack(k.streamKey.track) != lane {
 			continue
 		}
-		if k.streamKey == sKey && targetSeg >= bt.batchStart && targetSeg < bt.batchStart+2*bt.batchLen {
+		if intentRev > 0 && bt.intentRev > intentRev {
+			continue
+		}
+		olderIntent := intentRev > 0 && bt.intentRev < intentRev
+		if !olderIntent && k.streamKey == sKey && targetSeg >= bt.batchStart && targetSeg < bt.batchStart+2*bt.batchLen {
 			continue
 		}
 		for _, cancelFn := range bt.cancels {
@@ -540,7 +752,7 @@ func (s *Scheduler) cancelObsoleteSessionPrefetchesLocked(sessionID int64, lane 
 	return canceledAny
 }
 
-func (s *Scheduler) cancelSessionPrefetchesByKeyLocked(sessionID int64, lane string, streamKeyStr string, targetSeg int) {
+func (s *Scheduler) cancelSessionPrefetchesByKeyLocked(sessionID int64, lane string, streamKeyStr string, targetSeg int, intentRev int64) {
 	if sessionID <= 0 {
 		return
 	}
@@ -548,7 +760,11 @@ func (s *Scheduler) cancelSessionPrefetchesByKeyLocked(sessionID int64, lane str
 		if k.sessionID != sessionID || sessionLaneForTrack(k.streamKey.track) != lane {
 			continue
 		}
-		if k.streamKey.String() == streamKeyStr && targetSeg >= bt.batchStart && targetSeg < bt.batchStart+2*bt.batchLen {
+		if intentRev > 0 && bt.intentRev > intentRev {
+			continue
+		}
+		olderIntent := intentRev > 0 && bt.intentRev < intentRev
+		if !olderIntent && k.streamKey.String() == streamKeyStr && targetSeg >= bt.batchStart && targetSeg < bt.batchStart+2*bt.batchLen {
 			continue
 		}
 		for _, cancelFn := range bt.cancels {
@@ -563,9 +779,10 @@ func (s *Scheduler) maybePrefetchNextBatch(req SegmentRequest, sKey streamIdenti
 		return
 	}
 
+	lane := sessionLaneForTrack(req.Track)
 	k := sessionStreamKey{sessionID: req.SessionID, streamKey: sKey}
 	s.mu.RLock()
-	if s.closed {
+	if s.closed || (req.IntentRevision > 0 && s.isStaleLocalIntentLocked(req.SessionID, lane, req.IntentRevision)) {
 		s.mu.RUnlock()
 		return
 	}
@@ -581,7 +798,7 @@ func (s *Scheduler) maybePrefetchNextBatch(req SegmentRequest, sKey streamIdenti
 	s.mu.RUnlock()
 
 	s.mu.Lock()
-	if s.closed {
+	if s.closed || (req.IntentRevision > 0 && s.isStaleLocalIntentLocked(req.SessionID, lane, req.IntentRevision)) {
 		s.mu.Unlock()
 		return
 	}
@@ -596,9 +813,12 @@ func (s *Scheduler) maybePrefetchNextBatch(req SegmentRequest, sKey streamIdenti
 			batchStart:      (req.SegmentIndex / bLen) * bLen,
 			batchLen:        bLen,
 			prefetchedStart: -1,
+			intentRev:       req.IntentRevision,
 			cancels:         make(map[uint64]context.CancelFunc),
 		}
 		s.sessionBatches[k] = bt
+	} else if req.IntentRevision > bt.intentRev {
+		bt.intentRev = req.IntentRevision
 	}
 	batchLen := bt.batchLen
 	if batchLen <= 0 {
@@ -660,7 +880,7 @@ func (s *Scheduler) maybePrefetchNextBatch(req SegmentRequest, sKey streamIdenti
 	}
 
 	s.mu.Lock()
-	if s.closed {
+	if s.closed || (req.IntentRevision > 0 && s.isStaleLocalIntentLocked(req.SessionID, lane, req.IntentRevision)) {
 		s.mu.Unlock()
 		return
 	}
@@ -751,7 +971,9 @@ func (s *Scheduler) maybePrefetchNextBatch(req SegmentRequest, sKey streamIdenti
 		}
 
 		s.mu.Lock()
-		if s.closed || pfCtx.Err() != nil || s.findCoveringPeerLocked(sKey, nextStart, nil) != nil {
+		if s.closed || pfCtx.Err() != nil ||
+			(req.IntentRevision > 0 && s.isStaleLocalIntentLocked(req.SessionID, lane, req.IntentRevision)) ||
+			s.findCoveringPeerLocked(sKey, nextStart, nil) != nil {
 			s.mu.Unlock()
 			return
 		}
@@ -967,6 +1189,9 @@ func (s *Scheduler) maybeReleaseSlotLocked(sess *sessionState) {
 		}
 		if len(sess.subs) == 0 && s.sessions[sess.laneKey] == sess {
 			delete(s.sessions, sess.laneKey)
+			if st, ok := s.intentStates[sess.laneKey]; ok {
+				s.setIntentStateLocked(sess.laneKey, st)
+			}
 		}
 	}
 }

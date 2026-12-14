@@ -226,21 +226,13 @@ func (idx *MultiAudioIndex) ReadTrackSegment(r io.ReaderAt, containerTrackIdx in
 
 // BuildVideoMediaSegment reads and muxes a single video-only media segment (track_ID = 1).
 func (idx *MultiAudioIndex) BuildVideoMediaSegment(r io.ReaderAt, seq uint32, seg SegmentSpec) ([]byte, error) {
-	tr, err := idx.ReadVideoSegment(r, seg)
-	if err != nil {
-		return nil, err
-	}
-	return BuildSingleTrackMediaSegment(seq, tr)
+	return idx.BuildVideoMediaSegmentWithPolicy(r, seq, seg, DefaultCoalescePolicy())
 }
 
 // BuildAudioMediaSegment reads and muxes a single audio-only media segment (track_ID = 1)
 // for the audio track at 0-based position audioPos within idx.AudioTracks.
 func (idx *MultiAudioIndex) BuildAudioMediaSegment(r io.ReaderAt, audioPos int, seq uint32, seg SegmentSpec) ([]byte, error) {
-	tr, err := idx.ReadAudioSegment(r, audioPos, seg)
-	if err != nil {
-		return nil, err
-	}
-	return BuildSingleTrackMediaSegment(seq, tr)
+	return idx.BuildAudioMediaSegmentWithPolicy(r, audioPos, seq, seg, DefaultCoalescePolicy())
 }
 
 func (idx *MultiAudioIndex) readMP4VideoSegment(r io.ReaderAt, seg SegmentSpec) (SegmentTrack, error) {

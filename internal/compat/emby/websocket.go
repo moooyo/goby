@@ -123,6 +123,13 @@ func (a *Adapter) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		wc.conn.Close(websocket.StatusNormalClosure, "")
 	}()
 
+	// The client can log out on another node as soon as Accept writes 101.
+	// Recheck after registration: an earlier logout is visible to identity,
+	// and a later one can already remove this connection from the hub.
+	current, err := a.identity.ResolveToken(r.Context(), extractEmbyToken(r))
+	if err != nil || current.SessionID != principal.SessionID || current.User.ID != principal.User.ID {
+		return
+	}
 	a.serveWSLoop(r.Context(), r, principal, wc)
 }
 

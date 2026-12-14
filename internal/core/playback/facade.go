@@ -18,13 +18,14 @@ import (
 // Domain errors returned by SessionFacade so protocol edges map them cleanly
 // to Native /api/v1 or Emby HTTP responses without duplicating business logic.
 var (
-	ErrServiceUnavailable  = errors.New("playback: services unavailable")
-	ErrConcurrencyLimit    = errors.New("playback: maximum concurrent sessions reached")
-	ErrNotPlayable         = errors.New("playback: catalog item is not directly playable")
-	ErrAssetNotFound       = errors.New("playback: no playable media asset found for item")
-	ErrTranscodeDisallowed = errors.New("playback: transcoding is disallowed for user")
-	ErrUnplayableProfile   = errors.New("playback: no playable delivery profile")
-	ErrTicketSignFailed    = errors.New("playback: failed to sign media ticket")
+	ErrServiceUnavailable     = errors.New("playback: services unavailable")
+	ErrConcurrencyLimit       = errors.New("playback: maximum concurrent sessions reached")
+	ErrNotPlayable            = errors.New("playback: catalog item is not directly playable")
+	ErrIncompletePresentation = errors.New("playback: ordered version has missing or invalid parts")
+	ErrAssetNotFound          = errors.New("playback: no playable media asset found for item")
+	ErrTranscodeDisallowed    = errors.New("playback: transcoding is disallowed for user")
+	ErrUnplayableProfile      = errors.New("playback: no playable delivery profile")
+	ErrTicketSignFailed       = errors.New("playback: failed to sign media ticket")
 )
 
 // TicketMinter signs decision-bound media capability tickets (implemented by *mediaplane.Service).
@@ -204,20 +205,23 @@ type RejectedSource struct {
 // SingleSessionRequest requests planning and ticket minting for one chosen asset
 // of an item (used by Native POST /api/v1/playback/sessions).
 type SingleSessionRequest struct {
-	Protocol          string
-	Principal         identity.Principal
-	Access            catalog.UserAccess
-	ItemID            int64
-	VersionID         int64
-	AssetID           int64
-	PlaybackID        int64
-	SelectionMode     SelectionMode // "" defaults to SelectionPinned when VersionID/AssetID > 0, else SelectionAuto
-	Client            ClientCapability
-	PreferredAudioIdx *int
-	PreferredSubIdx   *int
-	RequireSubtitle   bool
-	AllowTranscode    *bool // nil uses principal.User.AllowTranscode; may only narrow policy, never broaden it
-	ForceTranscode    bool  // skips Tier 0/1/2 (e.g., cue-less MKV fallback after HTTP 422)
+	TrackSourceAssetID int64
+	StartPositionMS    *int64
+	IntentRevision     int64
+	Protocol           string
+	Principal          identity.Principal
+	Access             catalog.UserAccess
+	ItemID             int64
+	VersionID          int64
+	AssetID            int64
+	PlaybackID         int64
+	SelectionMode      SelectionMode // "" defaults to SelectionPinned when VersionID/AssetID > 0, else SelectionAuto
+	Client             ClientCapability
+	PreferredAudioIdx  *int
+	PreferredSubIdx    *int
+	RequireSubtitle    bool
+	AllowTranscode     *bool // nil uses principal.User.AllowTranscode; may only narrow policy, never broaden it
+	ForceTranscode     bool  // skips Tier 0/1/2 (e.g., cue-less MKV fallback after HTTP 422)
 	// SkipConcurrencyCheck bypasses the in-memory pre-planning concurrency check
 	// when the caller performs atomic durable admission after planning.
 	SkipConcurrencyCheck bool
@@ -244,6 +248,7 @@ type AllSourcesRequest struct {
 
 // PlannedSource represents one planned and ticket-signed playable media source.
 type PlannedSource struct {
+	Part         *PresentationPart
 	Detail       *catalog.ItemDetail
 	VersionLabel string
 	Asset        catalog.MediaAsset
@@ -350,6 +355,9 @@ func (f *SessionFacade) PlanSingle(ctx context.Context, req SingleSessionRequest
 	detail = f.probePendingForPlayback(ctx, req.Access, req.ItemID, detail, true, req.VersionID, req.AssetID)
 
 	allowTranscode := clampAllowTranscode(req.Principal.User.AllowTranscode, req.AllowTranscode)
+	if src, err := f.planOrderedVersion(req, detail, allowTranscode); src != nil || err != nil {
+		return src, err
+	}
 	pinned := req.SelectionMode == SelectionPinned || req.AssetID > 0 || req.VersionID > 0
 	if pinned {
 		asset, versionLabel, segStartMS, segEndMS, hasSubWindow, ok := SelectPlayableAssetWithWindow(detail, req.VersionID, req.AssetID)
@@ -357,7 +365,7 @@ func (f *SessionFacade) PlanSingle(ctx context.Context, req SingleSessionRequest
 			return nil, ErrAssetNotFound
 		}
 		src, err := f.planAndMintSource(
-			req.Protocol, req.Principal, req.PlaybackID, detail, versionLabel, asset,
+			req.Protocol, req.Principal, req.PlaybackID, req.IntentRevision, detail, versionLabel, asset,
 			segStartMS, segEndMS, hasSubWindow,
 			req.Client, req.PreferredAudioIdx, req.PreferredSubIdx, req.RequireSubtitle,
 			allowTranscode, req.ForceTranscode, req.AllowedPrefixFn, now,
@@ -456,7 +464,7 @@ func (f *SessionFacade) PlanSingle(ctx context.Context, req SingleSessionRequest
 		best.planned.shadowTier = proposed.planned.plan.Tier
 	}
 	src, err := f.mintPlannedSource(
-		req.Protocol, req.Principal, req.PlaybackID, detail, best.cand.version.Label,
+		req.Protocol, req.Principal, req.PlaybackID, req.IntentRevision, detail, best.cand.version.Label,
 		best.planned, best.cand.segStartMS, best.cand.segEndMS, best.cand.hasSubWindow,
 		allowTranscode, req.AllowedPrefixFn, now,
 	)
@@ -521,7 +529,7 @@ func (f *SessionFacade) PlanAllSources(ctx context.Context, req AllSourcesReques
 				return nil, planErr
 			}
 			src, mintErr := f.mintPlannedSource(
-				req.Protocol, req.Principal, req.PlaybackID, detail, version.Label,
+				req.Protocol, req.Principal, req.PlaybackID, 0, detail, version.Label,
 				planned, segStartMS, segEndMS, hasSubWindow,
 				allowTranscode, req.AllowedPrefixFn, now,
 			)
@@ -693,7 +701,7 @@ func (f *SessionFacade) planCandidate(
 func (f *SessionFacade) mintPlannedSource(
 	protocol string,
 	principal identity.Principal,
-	playbackID int64,
+	playbackID, intentRevision int64,
 	detail *catalog.ItemDetail,
 	versionLabel string,
 	planned plannedCandidate,
@@ -705,6 +713,8 @@ func (f *SessionFacade) mintPlannedSource(
 ) (PlannedSource, error) {
 	if f.diagnostics != nil {
 		trace := TraceFromPlan(protocol, principal.User.ID, principal.SessionID, detail.ID, planned.desc, planned.plan, planned.planDur, now)
+		trace.PlaybackID = playbackID
+		trace.IntentRevision = intentRevision
 		trace.ShadowAssetID = planned.shadowAssetID
 		trace.ShadowTier = planned.shadowTier
 		f.diagnostics.Record(trace)
@@ -717,6 +727,7 @@ func (f *SessionFacade) mintPlannedSource(
 	claims := BuildTicketClaims(principal, planned.effectiveAsset.ID, planned.effectiveAsset.MediaRevision, planned.plan, allowTranscode, allowedPrefix)
 	if playbackID > 0 {
 		claims.PlaybackID = playbackID
+		claims.IntentRevision = intentRevision
 	}
 	if hasSubWindow {
 		claims.SegmentStartMS = segStartMS
@@ -745,7 +756,7 @@ func (f *SessionFacade) mintPlannedSource(
 func (f *SessionFacade) planAndMintSource(
 	protocol string,
 	principal identity.Principal,
-	playbackID int64,
+	playbackID, intentRevision int64,
 	detail *catalog.ItemDetail,
 	versionLabel string,
 	asset catalog.MediaAsset,
@@ -769,7 +780,7 @@ func (f *SessionFacade) planAndMintSource(
 		return PlannedSource{}, err
 	}
 	return f.mintPlannedSource(
-		protocol, principal, playbackID, detail, versionLabel,
+		protocol, principal, playbackID, intentRevision, detail, versionLabel,
 		planned, segStartMS, segEndMS, hasSubWindow,
 		allowTranscode, allowedPrefixFn, now,
 	)
@@ -867,10 +878,11 @@ func resolveEquivalentCandidate(
 		return nil, nil, "window_mismatch", false
 	}
 
-	// 3. Edition / cut signature from version label must match strictly (fail-closed
-	// on unknown tokens so distinct cuts like Director's Cut / Extended / Commentary
-	// are never treated as interchangeable).
-	if editionSignature(primary.version.Label) != editionSignature(alt.version.Label) {
+	// Explicit edition groups are item-local. One-sided grouping must never
+	// silently mix a reviewed edition with a guessed one. All subsequent
+	// duration, track and policy checks still apply.
+	if primary.version.Key != alt.version.Key || (primary.version.Key == "" &&
+		editionSignature(primary.version.Label) != editionSignature(alt.version.Label)) {
 		return nil, nil, "edition_mismatch", false
 	}
 

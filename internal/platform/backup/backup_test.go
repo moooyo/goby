@@ -14,11 +14,13 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/moooyo/goby/internal/platform/blob"
@@ -235,6 +237,9 @@ func TestRestoreVerifyValidAndTamperDetection(t *testing.T) {
 			{Name: "blobs/" + blobKey, Body: blobData},
 			{Name: "manifest.json", Body: manifestBytes},
 		})
+		if RunVerifyCLI([]string{"--in", p}) != 0 {
+			t.Fatal("read-only CLI rejected valid archive")
+		}
 		v, err := verifyBackupArchive(p)
 		if err != nil {
 			t.Fatalf("verifyBackupArchive(valid): %v", err)
@@ -251,6 +256,9 @@ func TestRestoreVerifyValidAndTamperDetection(t *testing.T) {
 			{Name: "blobs/" + blobKey, Body: blobData},
 			{Name: "manifest.json", Body: manifestBytes},
 		})
+		if RunVerifyCLI([]string{"--in", p}) == 0 {
+			t.Fatal("read-only CLI accepted tampered archive")
+		}
 		_, err := verifyBackupArchive(p)
 		if err == nil || !strings.Contains(err.Error(), "SHA-256 mismatch") {
 			t.Fatalf("expected SHA-256 mismatch error, got %v", err)
@@ -1712,5 +1720,665 @@ func TestPG17BackupIncompleteFailsDegradedRebuildableAndRestoreDatasetGeneration
 		Force:  false,
 	}); err != nil {
 		t.Fatalf("Restore into fresh DB with auto-seeded dataset_generation (Force=false): %v", err)
+	}
+}
+
+func TestPlanRestoreRebuildJobsCoversAllRemediationKindsAndMergesPerAsset(t *testing.T) {
+	idxKey1 := sha256Hex([]byte("missing-idx-1"))
+	bifKey1 := sha256Hex([]byte("missing-bif-1"))
+	subKey1A := sha256Hex([]byte("missing-sub-1a"))
+	subKey1B := sha256Hex([]byte("missing-sub-1b"))
+	sharedFontKey := sha256Hex([]byte("missing-shared-font"))
+	orphanIdxKey := sha256Hex([]byte("missing-orphan-idx"))
+	uncoveredKey := sha256Hex([]byte("uncovered-missing-key"))
+
+	t.Run("empty_missing_returns_no_jobs", func(t *testing.T) {
+		specs, summaries, err := planRestoreRebuildJobs(nil, restoreRebuildObligationRows{})
+		if err != nil || len(specs) != 0 || len(summaries) != 0 {
+			t.Fatalf("planRestoreRebuildJobs(nil) = (%d, %d, %v), want (0, 0, nil)", len(specs), len(summaries), err)
+		}
+	})
+
+	t.Run("all_four_remediations_merged_per_asset_and_shared_key_across_assets", func(t *testing.T) {
+		missing := []BackupMissingBlob{
+			{Key: idxKey1, Remediation: RemediationRebuildMediaIndex},
+			{Key: bifKey1, Remediation: RemediationRebuildTrickplay},
+			{Key: subKey1A, Remediation: RemediationExtractEmbeddedSubtitle},
+			{Key: subKey1B, Remediation: RemediationExtractEmbeddedSubtitle},
+			{Key: sharedFontKey, Remediation: RemediationExtractMediaAttachments},
+			{Key: orphanIdxKey, Remediation: RemediationRebuildMediaIndex},
+		}
+		rows := restoreRebuildObligationRows{
+			MediaIndexes: []restoreIndexObligation{
+				{AssetID: 10, LibraryID: 1, RelPath: "Alpha.mkv", MediaRevision: 2, BlobKey: idxKey1},
+				{AssetID: 30, LibraryID: 2, RelPath: "Orphan.mp4", MediaRevision: 1, BlobKey: orphanIdxKey},
+			},
+			Trickplays: []restoreTrickplayObligation{
+				{AssetID: 10, LibraryID: 1, RelPath: "Alpha.mkv", MediaRevision: 2, BlobKey: bifKey1},
+			},
+			EmbeddedSubs: []restoreEmbeddedSubObligation{
+				{AssetID: 10, LibraryID: 1, ItemID: 100, RelPath: "Alpha.mkv", MediaRevision: 2, StreamIndex: 4, BlobKey: subKey1B},
+				{AssetID: 10, LibraryID: 1, ItemID: 100, RelPath: "Alpha.mkv", MediaRevision: 2, StreamIndex: 2, BlobKey: subKey1A},
+			},
+			MediaAttachments: []restoreAttachmentObligation{
+				{AssetID: 10, LibraryID: 1, ItemID: 100, RelPath: "Alpha.mkv", MediaRevision: 2, Filename: "shared.ttf", BlobKey: sharedFontKey},
+				// Asset 20 shares the same font key and has no embedded subtitle streams (and version_id IS NULL -> item_id=0).
+				{AssetID: 20, LibraryID: 1, ItemID: 0, RelPath: "Beta.mkv", MediaRevision: 3, Filename: "shared.ttf", BlobKey: sharedFontKey},
+			},
+		}
+
+		specs, summaries, err := planRestoreRebuildJobs(missing, rows)
+		if err != nil {
+			t.Fatalf("planRestoreRebuildJobs: %v", err)
+		}
+		// Expected 5 jobs:
+		//   1. subtitle_extract asset:10:rev:2 (streams [2,4] + required attachment shared.ttf)
+		//   2. subtitle_extract asset:20:rev:3 (required attachment shared.ttf)
+		//   3. build_media_index asset:10:rev:2
+		//   4. build_media_index asset:30:rev:1
+		//   5. media_analysis asset:10:rev:2
+		if len(specs) != 5 || len(summaries) != 5 {
+			t.Fatalf("got %d specs / %d summaries, want 5: %+v", len(specs), len(summaries), summaries)
+		}
+
+		byKey := make(map[string]restoreJobSpec, len(specs))
+		for _, sp := range specs {
+			byKey[sp.Kind+"|"+sp.ResourceKey] = sp
+		}
+
+		sub10, ok := byKey[restoreJobKindSubtitleExtract+"|asset:10:rev:2"]
+		if !ok {
+			t.Fatalf("missing merged subtitle_extract job for asset 10: %+v", summaries)
+		}
+		if sub10.Priority != restorePrioritySubtitleExtract {
+			t.Fatalf("sub10 priority = %d, want %d", sub10.Priority, restorePrioritySubtitleExtract)
+		}
+		var sub10Payload restoreSubtitleExtractPayload
+		if err := json.Unmarshal([]byte(sub10.PayloadJSON), &sub10Payload); err != nil {
+			t.Fatalf("unmarshal sub10 payload: %v", err)
+		}
+		if sub10Payload.LibraryID != 1 || sub10Payload.ItemID != 100 || sub10Payload.AssetID != 10 ||
+			sub10Payload.RelPath != "Alpha.mkv" || sub10Payload.MediaRevision != 2 ||
+			!slices.Equal(sub10Payload.EmbeddedStreamIndices, []int{2, 4}) || !slices.Equal(sub10Payload.RequiredAttachments, []string{"shared.ttf"}) {
+			t.Fatalf("unexpected sub10 payload: %+v", sub10Payload)
+		}
+		if !slices.Equal(sub10.Summary.Remediations, []string{RemediationExtractEmbeddedSubtitle, RemediationExtractMediaAttachments}) {
+			t.Fatalf("sub10 remediations = %v", sub10.Summary.Remediations)
+		}
+
+		sub20, ok := byKey[restoreJobKindSubtitleExtract+"|asset:20:rev:3"]
+		if !ok {
+			t.Fatalf("missing attachment-only subtitle_extract job for asset 20: %+v", summaries)
+		}
+		var sub20Payload restoreSubtitleExtractPayload
+		if err := json.Unmarshal([]byte(sub20.PayloadJSON), &sub20Payload); err != nil {
+			t.Fatalf("unmarshal sub20 payload: %v", err)
+		}
+		if sub20Payload.LibraryID != 1 || sub20Payload.ItemID != 0 || sub20Payload.AssetID != 20 ||
+			sub20Payload.RelPath != "Beta.mkv" || sub20Payload.MediaRevision != 3 ||
+			len(sub20Payload.EmbeddedStreamIndices) != 0 || !slices.Equal(sub20Payload.RequiredAttachments, []string{"shared.ttf"}) {
+			t.Fatalf("unexpected sub20 payload: %+v", sub20Payload)
+		}
+
+		idx10, ok := byKey[restoreJobKindBuildMediaIndex+"|asset:10:rev:2"]
+		if !ok {
+			t.Fatalf("missing build_media_index job for asset 10")
+		}
+		var idx10Payload restoreBuildMediaIndexPayload
+		if err := json.Unmarshal([]byte(idx10.PayloadJSON), &idx10Payload); err != nil {
+			t.Fatalf("unmarshal idx10 payload: %v", err)
+		}
+		if idx10Payload.LibraryID != 1 || idx10Payload.AssetID != 10 || idx10Payload.RelPath != "Alpha.mkv" || idx10Payload.MediaRevision != 2 {
+			t.Fatalf("unexpected idx10 payload: %+v", idx10Payload)
+		}
+
+		if _, ok := byKey[restoreJobKindBuildMediaIndex+"|asset:30:rev:1"]; !ok {
+			t.Fatalf("missing build_media_index job for orphan asset 30")
+		}
+
+		bif10, ok := byKey[restoreJobKindMediaAnalysis+"|asset:10:rev:2"]
+		if !ok {
+			t.Fatalf("missing media_analysis job for asset 10")
+		}
+		var bif10Payload restoreMediaAnalysisPayload
+		if err := json.Unmarshal([]byte(bif10.PayloadJSON), &bif10Payload); err != nil {
+			t.Fatalf("unmarshal bif10 payload: %v", err)
+		}
+		if bif10Payload.AssetID != 10 || bif10Payload.LibraryID != 1 || bif10Payload.RelPath != "Alpha.mkv" {
+			t.Fatalf("unexpected bif10 payload: %+v", bif10Payload)
+		}
+	})
+
+	t.Run("uncovered_missing_blob_returns_error", func(t *testing.T) {
+		missing := []BackupMissingBlob{
+			{Key: idxKey1, Remediation: RemediationRebuildMediaIndex},
+			{Key: uncoveredKey, Remediation: RemediationRebuildTrickplay},
+		}
+		rows := restoreRebuildObligationRows{
+			MediaIndexes: []restoreIndexObligation{
+				{AssetID: 10, LibraryID: 1, RelPath: "Alpha.mkv", MediaRevision: 2, BlobKey: idxKey1},
+			},
+		}
+		if _, _, err := planRestoreRebuildJobs(missing, rows); err == nil || !strings.Contains(err.Error(), uncoveredKey) {
+			t.Fatalf("expected uncovered key error naming %s, got %v", uncoveredKey, err)
+		}
+	})
+}
+
+type fakeRestoreJobExecer struct {
+	calls     int
+	batchLens []int
+	lastSQL   string
+	dropOne   bool
+	err       error
+}
+
+func (f *fakeRestoreJobExecer) Exec(_ context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	f.calls++
+	f.lastSQL = sql
+	if f.err != nil {
+		return pgconn.CommandTag{}, f.err
+	}
+	kinds := args[0].([]string)
+	f.batchLens = append(f.batchLens, len(kinds))
+	n := len(kinds)
+	if f.dropOne && n > 0 {
+		n--
+	}
+	return pgconn.NewCommandTag(fmt.Sprintf("INSERT 0 %d", n)), nil
+}
+
+func TestEnqueueRestoreRebuildJobsBatchingAndCountVerification(t *testing.T) {
+	ctx := context.Background()
+
+	if n, err := enqueueRestoreRebuildJobsExec(ctx, nil, nil); err != nil || n != 0 {
+		t.Fatalf("empty specs: got (%d, %v), want (0, nil)", n, err)
+	}
+	if _, err := enqueueRestoreRebuildJobsExec(ctx, nil, []restoreJobSpec{{
+		Kind:        restoreJobKindBuildMediaIndex,
+		ResourceKey: "asset:1:rev:1",
+		Priority:    restorePriorityBuildMediaIndex,
+		PayloadJSON: `{"asset_id":1}`,
+	}}); err == nil {
+		t.Fatal("expected error for nil execer")
+	}
+
+	// Chunking across maxRestoreJobBatchRows.
+	total := maxRestoreJobBatchRows + 7
+	specs := make([]restoreJobSpec, total)
+	for i := range total {
+		specs[i] = restoreJobSpec{
+			Kind:        restoreJobKindBuildMediaIndex,
+			ResourceKey: fmt.Sprintf("asset:%d:rev:1", i+1),
+			Priority:    restorePriorityBuildMediaIndex,
+			PayloadJSON: fmt.Sprintf(`{"library_id":1,"asset_id":%d,"rel_path":"f%d.mkv","media_revision":1}`, i+1, i+1),
+			MaxAttempts: restoreDefaultJobMaxAttempts,
+		}
+	}
+	fx := &fakeRestoreJobExecer{}
+	got, err := enqueueRestoreRebuildJobsExec(ctx, fx, specs)
+	if err != nil {
+		t.Fatalf("enqueueRestoreRebuildJobsExec(chunked): %v", err)
+	}
+	if got != total || fx.calls != 2 || !slices.Equal(fx.batchLens, []int{maxRestoreJobBatchRows, 7}) {
+		t.Fatalf("unexpected chunking result: got=%d calls=%d batchLens=%v", got, fx.calls, fx.batchLens)
+	}
+	if !strings.Contains(fx.lastSQL, "ON CONFLICT (kind, resource_key) WHERE state = 'queued'") {
+		t.Fatalf("expected queued dedup clause in SQL, got %s", fx.lastSQL)
+	}
+
+	// Short RowsAffected must fail rather than silently dropping an obligation.
+	fxDrop := &fakeRestoreJobExecer{dropOne: true}
+	if _, err := enqueueRestoreRebuildJobsExec(ctx, fxDrop, specs[:3]); err == nil || !strings.Contains(err.Error(), "enqueued 2 rebuild jobs, want 3") {
+		t.Fatalf("expected short enqueue count error, got %v", err)
+	}
+
+	// Exec error propagates.
+	sentinel := errors.New("pg write failed")
+	fxErr := &fakeRestoreJobExecer{err: sentinel}
+	if _, err := enqueueRestoreRebuildJobsExec(ctx, fxErr, specs[:1]); !errors.Is(err, sentinel) {
+		t.Fatalf("expected sentinel exec error, got %v", err)
+	}
+}
+
+func TestDatasetGenerationEpochParsingAndMonotonicAdvancement(t *testing.T) {
+	parseCases := []struct {
+		in   string
+		want int32
+	}{
+		{"g1-0123456789abcdef0123456789abcdef", 1},
+		{"g42-abcdef", 42},
+		{"", 0},
+		{"g0-abcdef", 0},
+		{"g-abcdef", 0},
+		{"x1-abcdef", 0},
+		{"g12-", 0},
+		{"g12", 0},
+	}
+	for _, tc := range parseCases {
+		if got := parseDatasetGenerationEpoch(tc.in); got != tc.want {
+			t.Errorf("parseDatasetGenerationEpoch(%q) = %d, want %d", tc.in, got, tc.want)
+		}
+	}
+
+	// Restoring an older snapshot (g1) onto a higher-generation DB (g5) must
+	// advance strictly to g6 rather than regressing to g2.
+	if got := nextDatasetGenerationEpoch(5, 1, 1); got != 6 {
+		t.Fatalf("nextDatasetGenerationEpoch(5, 1, 1) = %d, want 6", got)
+	}
+	// Restoring an archive whose manifest carried g7 (even when key rings table
+	// was absent) onto a fresh DB (g1) must advance strictly to g8.
+	if got := nextDatasetGenerationEpoch(1, 0, 7); got != 8 {
+		t.Fatalf("nextDatasetGenerationEpoch(1, 0, 7) = %d, want 8", got)
+	}
+	// Brand-new DB + archive without generation starts at epoch 1.
+	if got := nextDatasetGenerationEpoch(0, 0, 0); got != 1 {
+		t.Fatalf("nextDatasetGenerationEpoch(0, 0, 0) = %d, want 1", got)
+	}
+}
+
+// TestPG17RestoreSchedulesDurableRebuildJobsAndIsolatesGenerations exercises
+// RFC v6 G9 end-to-end against real PostgreSQL 17:
+//   - Durable transactional scheduling of existing jobs for every missing
+//     rebuildable blob category (media index, trickplay BIF, embedded subtitles,
+//     non-trickplay attachments/fonts, including shared keys across assets and
+//     merged per-asset subtitle_extract payloads) across both degraded full and
+//     metadata-only restores.
+//   - Retained old dataset generation and repeated restore isolation: wiping
+//     stale pre-restore jobs/leases/outbox/cluster_events, preserving strict
+//     monotonic dataset generation advancement even when restoring an older
+//     snapshot onto a higher-epoch database, and cleanly isolating repeated
+//     restores of the same snapshot.
+func TestPG17RestoreSchedulesDurableRebuildJobsAndIsolatesGenerations(t *testing.T) {
+	dbURL := requirePG17TestURL(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	pool := resetCleanRoomDB(t, ctx, dbURL)
+	defer pool.Close()
+
+	genInitial, err := LoadDatasetGeneration(ctx, pool)
+	if err != nil {
+		t.Fatalf("LoadDatasetGeneration: %v", err)
+	}
+
+	srcBlobs, err := blob.NewLocalCAS(t.TempDir(), blob.WithMinGracePeriod(0))
+	if err != nil {
+		t.Fatalf("NewLocalCAS(src): %v", err)
+	}
+	putBlob := func(payload string) string {
+		t.Helper()
+		k, _, err := srcBlobs.Put(ctx, strings.NewReader(payload))
+		if err != nil {
+			t.Fatalf("Put: %v", err)
+		}
+		return k
+	}
+
+	posterKey := putBlob("required-custom-poster")
+	extSubKey := putBlob("1\n00:00:01,000 --> 00:00:02,000\nExternal\n")
+	idx1Key := putBlob("asset1-index-blob")
+	bif1Key := putBlob("asset1-trickplay-bif")
+	embSub2Key := putBlob("asset1-embedded-sub-stream2")
+	embSub3Key := putBlob("asset1-embedded-sub-stream3")
+	sharedFontKey := putBlob("shared-ass-font-ttf-bytes")
+	idx2Key := putBlob("asset2-present-index-blob")
+	idx3Key := putBlob("asset3-complete-index-blob")
+
+	var userID, libID int64
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO users (username, password_hash, role)
+		VALUES ('dana', '$2a$04$hashdana', 'user')
+		RETURNING id
+	`).Scan(&userID); err != nil {
+		t.Fatalf("insert user: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO libraries (name, kind, storage_uri)
+		VALUES ('Movies', 'movie', '/media/movies')
+		RETURNING id
+	`).Scan(&libID); err != nil {
+		t.Fatalf("insert library: %v", err)
+	}
+
+	insertAsset := func(canonKey, title, relPath, idxKey string, mediaRev int32) (int64, int64) {
+		t.Helper()
+		var itemID, verID, assetID int64
+		if err := pool.QueryRow(ctx, `
+			INSERT INTO catalog_items (library_id, kind, canonical_key, title, sort_title)
+			VALUES ($1, 'movie', $2, $3, lower($3))
+			RETURNING id
+		`, libID, canonKey, title).Scan(&itemID); err != nil {
+			t.Fatalf("insert item %s: %v", title, err)
+		}
+		if err := pool.QueryRow(ctx, `
+			INSERT INTO media_versions (item_id, label, is_default)
+			VALUES ($1, 'default', TRUE)
+			RETURNING id
+		`, itemID).Scan(&verID); err != nil {
+			t.Fatalf("insert version %s: %v", title, err)
+		}
+		if err := pool.QueryRow(ctx, `
+			INSERT INTO media_assets (version_id, library_id, rel_path, file_size, mtime_ns, container, duration_ms, index_blob_key, index_version, media_revision)
+			VALUES ($1, $2, $3, 4096, 1000, 'matroska', 90000, $4, 1, $5)
+			RETURNING id
+		`, verID, libID, relPath, idxKey, mediaRev).Scan(&assetID); err != nil {
+			t.Fatalf("insert asset %s: %v", relPath, err)
+		}
+		return itemID, assetID
+	}
+
+	// Asset 1: has all 4 rebuildable artifact types + required poster & external sub.
+	item1ID, asset1ID := insertAsset("movie:alpha", "Alpha", "Alpha.mkv", idx1Key, 2)
+	// Asset 2: shares the font attachment key with Asset 1, has no embedded subtitle streams, present index.
+	_, asset2ID := insertAsset("movie:beta", "Beta", "Beta.mkv", idx2Key, 1)
+	// Asset 3: completely intact (all blobs present).
+	_, asset3ID := insertAsset("movie:gamma", "Gamma", "Gamma.mkv", idx3Key, 3)
+
+	artJSON, _ := json.Marshal(map[string]string{"poster": posterKey})
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO catalog_metadata (item_id, overview, artwork)
+		VALUES ($1, 'Alpha overview', $2::jsonb)
+	`, item1ID, string(artJSON)); err != nil {
+		t.Fatalf("insert catalog_metadata: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO media_streams (asset_id, stream_index, kind, codec, is_external, blob_key)
+		VALUES
+			($1, 2, 'subtitle', 'ass', FALSE, $2),
+			($1, 3, 'subtitle', 'srt', FALSE, $3),
+			($1, 100, 'subtitle', 'srt', TRUE, $4)
+	`, asset1ID, embSub2Key, embSub3Key, extSubKey); err != nil {
+		t.Fatalf("insert media_streams: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO media_attachments (asset_id, filename, mime_type, blob_key)
+		VALUES
+			($1, 'trickplay.bif', 'application/x-bif', $2),
+			($1, 'shared.ttf', 'font/ttf', $3),
+			($4, 'shared.ttf', 'font/ttf', $3)
+	`, asset1ID, bif1Key, sharedFontKey, asset2ID); err != nil {
+		t.Fatalf("insert media_attachments: %v", err)
+	}
+
+	// Capture clean full snapshot A and metadata-only snapshot A.
+	cleanFullPath := filepath.Join(t.TempDir(), "snap-a-clean.tar.gz")
+	if _, err := Backup(ctx, pool, srcBlobs, BackupOptions{OutPath: cleanFullPath, IncludeBlobs: true}); err != nil {
+		t.Fatalf("Backup(clean full): %v", err)
+	}
+	metaOnlyPath := filepath.Join(t.TempDir(), "snap-a-meta.tar.gz")
+	if _, err := Backup(ctx, pool, nil, BackupOptions{OutPath: metaOnlyPath, IncludeBlobs: false}); err != nil {
+		t.Fatalf("Backup(metadata_only): %v", err)
+	}
+
+	// Delete 5 rebuildable blobs (covering all 4 remediation kinds + shared font) and take degraded full snapshot A.
+	for _, k := range []string{idx1Key, bif1Key, embSub2Key, embSub3Key, sharedFontKey} {
+		if err := srcBlobs.Delete(ctx, k); err != nil {
+			t.Fatalf("Delete rebuildable blob %s: %v", k, err)
+		}
+	}
+	degradedFullPath := filepath.Join(t.TempDir(), "snap-a-degraded.tar.gz")
+	degradedBackup, err := Backup(ctx, pool, srcBlobs, BackupOptions{OutPath: degradedFullPath, IncludeBlobs: true})
+	if err != nil {
+		t.Fatalf("Backup(degraded full): %v", err)
+	}
+	if !degradedBackup.Manifest.Degraded || len(degradedBackup.Manifest.MissingRebuildable) != 5 {
+		t.Fatalf("unexpected degraded backup manifest: %+v", degradedBackup.Manifest)
+	}
+
+	// Mutate DB with newer-generation state: extra item B, stale jobs (including
+	// a colliding queued build_media_index resource_key), stale search_outbox,
+	// stale cluster_events, stale playback_active_leases, and a higher retained
+	// dataset generation epoch (g5-...) plus retained sync.seq/sync.gen.
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO catalog_items (library_id, kind, canonical_key, title, sort_title)
+		VALUES ($1, 'movie', 'movie:delta', 'Delta', 'delta')
+	`, libID); err != nil {
+		t.Fatalf("insert item B: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO jobs (kind, resource_key, priority, state, payload)
+		VALUES
+			('library_scan', 'library:999', 50, 'queued', '{"stale_item_b":true}'::jsonb),
+			('build_media_index', $1, 130, 'queued', '{"stale_payload":true}'::jsonb),
+			('media_analysis', 'asset:stale', 140, 'running', '{}'::jsonb),
+			('subtitle_extract', 'asset:failed', 120, 'failed', '{}'::jsonb)
+	`, formatAssetRevisionResourceKey(asset1ID, 2)); err != nil {
+		t.Fatalf("seed stale jobs: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO search_outbox (op, library_id) VALUES (4, $1)`, libID); err != nil {
+		t.Fatalf("seed stale search_outbox: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO cluster_events (topic, node_id) VALUES ('jobs.wakeup', 'old-node')`); err != nil {
+		t.Fatalf("seed stale cluster_events: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO playback_active_leases (playback_id, user_id, item_id, expires_at)
+		VALUES (9001, $1, $2, now() + interval '1 hour')
+	`, userID, item1ID); err != nil {
+		t.Fatalf("seed stale playback_active_leases: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		UPDATE goby_security_key_rings
+		SET active_epoch = 5, active_key = $2, updated_at = now()
+		WHERE kind = $1
+	`, DatasetGenerationKeyKind, bytes.Repeat([]byte{0x55}, 16)); err != nil {
+		t.Fatalf("advance retained dataset generation to g5: %v", err)
+	}
+
+	searchDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(searchDir, "sync.seq"), []byte("100:5\n"), 0o644); err != nil {
+		t.Fatalf("write sync.seq: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(searchDir, "sync.gen"), []byte("g5-55555555555555555555555555555555\n"), 0o644); err != nil {
+		t.Fatalf("write sync.gen: %v", err)
+	}
+
+	assertScheduledJobsInDB := func(t *testing.T) {
+		t.Helper()
+		type dbJob struct {
+			kind        string
+			resourceKey string
+			priority    int16
+			state       string
+			payload     string
+		}
+		rows, err := pool.Query(ctx, `SELECT kind, resource_key, priority, state, payload::text FROM jobs ORDER BY kind, resource_key`)
+		if err != nil {
+			t.Fatalf("query jobs: %v", err)
+		}
+		defer rows.Close()
+		got := make(map[string]dbJob)
+		total := 0
+		for rows.Next() {
+			var j dbJob
+			if err := rows.Scan(&j.kind, &j.resourceKey, &j.priority, &j.state, &j.payload); err != nil {
+				t.Fatalf("scan job: %v", err)
+			}
+			total++
+			got[j.kind+"|"+j.resourceKey] = j
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("iterate jobs: %v", err)
+		}
+		if total != 4 {
+			t.Fatalf("jobs table has %d rows, want 4 (stale jobs must be wiped and exact obligations scheduled): %+v", total, got)
+		}
+
+		// Asset 1 build_media_index (must NOT contain stale_payload).
+		jIdx1, ok := got[restoreJobKindBuildMediaIndex+"|"+formatAssetRevisionResourceKey(asset1ID, 2)]
+		if !ok || jIdx1.state != "queued" || jIdx1.priority != restorePriorityBuildMediaIndex {
+			t.Fatalf("missing/invalid asset1 build_media_index job: %+v", jIdx1)
+		}
+		var idxPayload restoreBuildMediaIndexPayload
+		if err := json.Unmarshal([]byte(jIdx1.payload), &idxPayload); err != nil {
+			t.Fatalf("unmarshal asset1 build_media_index payload: %v", err)
+		}
+		if !idxPayload.RestoreRequired || strings.Contains(jIdx1.payload, "stale_payload") || idxPayload.AssetID != asset1ID || idxPayload.LibraryID != libID || idxPayload.RelPath != "Alpha.mkv" || idxPayload.MediaRevision != 2 {
+			t.Fatalf("unexpected asset1 build_media_index payload: %s", jIdx1.payload)
+		}
+
+		// Asset 1 media_analysis (trickplay BIF).
+		jBif1, ok := got[restoreJobKindMediaAnalysis+"|"+formatAssetRevisionResourceKey(asset1ID, 2)]
+		if !ok || jBif1.state != "queued" || jBif1.priority != restorePriorityMediaAnalysis {
+			t.Fatalf("missing/invalid asset1 media_analysis job: %+v", jBif1)
+		}
+		var bifPayload restoreMediaAnalysisPayload
+		if err := json.Unmarshal([]byte(jBif1.payload), &bifPayload); err != nil {
+			t.Fatalf("unmarshal asset1 media_analysis payload: %v", err)
+		}
+		if !bifPayload.RestoreRequired || bifPayload.MediaRevision != 2 || bifPayload.AssetID != asset1ID || bifPayload.LibraryID != libID || bifPayload.RelPath != "Alpha.mkv" {
+			t.Fatalf("unexpected asset1 media_analysis payload: %s", jBif1.payload)
+		}
+
+		// Asset 1 merged subtitle_extract (embedded streams [2, 3] + required attachment shared.ttf).
+		jSub1, ok := got[restoreJobKindSubtitleExtract+"|"+formatAssetRevisionResourceKey(asset1ID, 2)]
+		if !ok || jSub1.state != "queued" || jSub1.priority != restorePrioritySubtitleExtract {
+			t.Fatalf("missing/invalid asset1 subtitle_extract job: %+v", jSub1)
+		}
+		var sub1Payload restoreSubtitleExtractPayload
+		if err := json.Unmarshal([]byte(jSub1.payload), &sub1Payload); err != nil {
+			t.Fatalf("unmarshal asset1 subtitle_extract payload: %v", err)
+		}
+		if !sub1Payload.RestoreRequired || sub1Payload.AssetID != asset1ID || sub1Payload.ItemID != item1ID || sub1Payload.LibraryID != libID ||
+			sub1Payload.RelPath != "Alpha.mkv" || sub1Payload.MediaRevision != 2 ||
+			!slices.Equal(sub1Payload.EmbeddedStreamIndices, []int{2, 3}) || !slices.Equal(sub1Payload.RequiredAttachments, []string{"shared.ttf"}) {
+			t.Fatalf("unexpected asset1 subtitle_extract payload: %s", jSub1.payload)
+		}
+
+		// Asset 2 attachment-only subtitle_extract (shared font key, zero embedded streams).
+		jSub2, ok := got[restoreJobKindSubtitleExtract+"|"+formatAssetRevisionResourceKey(asset2ID, 1)]
+		if !ok || jSub2.state != "queued" || jSub2.priority != restorePrioritySubtitleExtract {
+			t.Fatalf("missing/invalid asset2 subtitle_extract job: %+v", jSub2)
+		}
+		var sub2Payload restoreSubtitleExtractPayload
+		if err := json.Unmarshal([]byte(jSub2.payload), &sub2Payload); err != nil {
+			t.Fatalf("unmarshal asset2 subtitle_extract payload: %v", err)
+		}
+		if sub2Payload.AssetID != asset2ID || sub2Payload.LibraryID != libID ||
+			sub2Payload.RelPath != "Beta.mkv" || sub2Payload.MediaRevision != 1 ||
+			len(sub2Payload.EmbeddedStreamIndices) != 0 || !slices.Equal(sub2Payload.RequiredAttachments, []string{"shared.ttf"}) {
+			t.Fatalf("unexpected asset2 subtitle_extract payload: %s", jSub2.payload)
+		}
+
+		// Asset 3 (intact) must have zero scheduled jobs.
+		for k := range got {
+			if strings.Contains(k, fmt.Sprintf("asset:%d:", asset3ID)) {
+				t.Fatalf("intact asset 3 unexpectedly received rebuild job %s", k)
+			}
+		}
+	}
+
+	// 1. Restore degraded full Snapshot A onto the higher-epoch DB -> epoch advances to g6-*,
+	//    stale jobs/leases/outbox/cluster_events wiped, exact 4 rebuild jobs persisted.
+	dstBlobs1, err := blob.NewLocalCAS(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalCAS(dst1): %v", err)
+	}
+	res1, err := Restore(ctx, pool, dstBlobs1, RestoreOptions{
+		InPath:         degradedFullPath,
+		Force:          true,
+		SearchIndexDir: searchDir,
+	})
+	if err != nil {
+		t.Fatalf("Restore(degraded full #1): %v", err)
+	}
+	if !res1.Degraded || len(res1.MissingRebuildable) != 5 || res1.RebuildJobsScheduled != 4 || !res1.SearchCursorReset {
+		t.Fatalf("unexpected degraded restore #1 result: %+v", res1)
+	}
+	if !strings.HasPrefix(res1.DatasetGeneration, "g6-") || res1.DatasetGeneration == genInitial {
+		t.Fatalf("expected DatasetGeneration g6-* advancing past retained g5, got %q", res1.DatasetGeneration)
+	}
+	assertScheduledJobsInDB(t)
+
+	for _, tbl := range []string{"search_outbox", "cluster_events", "playback_active_leases"} {
+		var cnt int
+		if err := pool.QueryRow(ctx, fmt.Sprintf(`SELECT COUNT(*) FROM %s`, tbl)).Scan(&cnt); err != nil || cnt != 0 {
+			t.Fatalf("table %s count after restore = (%d, %v), want (0, nil)", tbl, cnt, err)
+		}
+	}
+	var restoredItems int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM catalog_items`).Scan(&restoredItems); err != nil || restoredItems != 3 {
+		t.Fatalf("catalog_items count = (%d, %v), want (3, nil) (Delta must be absent)", restoredItems, err)
+	}
+
+	// 2. Mutate job state and perform a repeated restore of the SAME degraded archive ->
+	//    dataset generation advances monotonically to g7-* and jobs are freshly reset to exact 4 queued rows.
+	if _, err := pool.Exec(ctx, `UPDATE jobs SET state = 'running', lease_owner = 'old-worker' WHERE kind = 'build_media_index'`); err != nil {
+		t.Fatalf("mutate job state: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO jobs (kind, resource_key, state) VALUES ('blob_gc', 'global', 'queued')`); err != nil {
+		t.Fatalf("insert extra job before repeated restore: %v", err)
+	}
+	dstBlobs2, err := blob.NewLocalCAS(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalCAS(dst2): %v", err)
+	}
+	res2, err := Restore(ctx, pool, dstBlobs2, RestoreOptions{
+		InPath: degradedFullPath,
+		Force:  true,
+	})
+	if err != nil {
+		t.Fatalf("Restore(degraded full #2): %v", err)
+	}
+	if !strings.HasPrefix(res2.DatasetGeneration, "g7-") || res2.DatasetGeneration == res1.DatasetGeneration {
+		t.Fatalf("expected distinct g7-* on repeated restore, got %q (prev %q)", res2.DatasetGeneration, res1.DatasetGeneration)
+	}
+	if !res2.Degraded || res2.RebuildJobsScheduled != 4 {
+		t.Fatalf("unexpected repeated restore result: %+v", res2)
+	}
+	assertScheduledJobsInDB(t)
+
+	// 3. Metadata-only restore against a target blob store that contains only the
+	//    required blobs + intact asset 2/3 index blobs -> advances to g8-* and schedules
+	//    the exact same 4 durable rebuild jobs.
+	metaTargetBlobs := blob.NewMemoryStore()
+	for _, payload := range []string{
+		"required-custom-poster",
+		"1\n00:00:01,000 --> 00:00:02,000\nExternal\n",
+		"asset2-present-index-blob",
+		"asset3-complete-index-blob",
+	} {
+		if _, _, err := metaTargetBlobs.Put(ctx, strings.NewReader(payload)); err != nil {
+			t.Fatalf("seed metaTargetBlobs: %v", err)
+		}
+	}
+	res3, err := Restore(ctx, pool, metaTargetBlobs, RestoreOptions{
+		InPath: metaOnlyPath,
+		Force:  true,
+	})
+	if err != nil {
+		t.Fatalf("Restore(metadata_only): %v", err)
+	}
+	if !strings.HasPrefix(res3.DatasetGeneration, "g8-") || res3.DatasetGeneration == res2.DatasetGeneration {
+		t.Fatalf("expected distinct g8-* on metadata_only restore, got %q", res3.DatasetGeneration)
+	}
+	if !res3.Degraded || len(res3.MissingRebuildable) != 5 || res3.RebuildJobsScheduled != 4 {
+		t.Fatalf("unexpected metadata_only restore result: %+v", res3)
+	}
+	assertScheduledJobsInDB(t)
+
+	// 4. Clean full restore into fresh store -> advances to g9-*, Degraded=false,
+	//    and wipes all prior rebuild jobs (0 rows in jobs).
+	dstBlobsClean, err := blob.NewLocalCAS(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalCAS(dstClean): %v", err)
+	}
+	res4, err := Restore(ctx, pool, dstBlobsClean, RestoreOptions{
+		InPath: cleanFullPath,
+		Force:  true,
+	})
+	if err != nil {
+		t.Fatalf("Restore(clean full): %v", err)
+	}
+	if !strings.HasPrefix(res4.DatasetGeneration, "g9-") || res4.DatasetGeneration == res3.DatasetGeneration {
+		t.Fatalf("expected distinct g9-* on clean restore, got %q", res4.DatasetGeneration)
+	}
+	if res4.Degraded || len(res4.MissingRebuildable) != 0 || res4.RebuildJobsScheduled != 0 {
+		t.Fatalf("unexpected clean restore result: %+v", res4)
+	}
+	var cleanJobsCount int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM jobs`).Scan(&cleanJobsCount); err != nil || cleanJobsCount != 0 {
+		t.Fatalf("jobs count after clean restore = (%d, %v), want (0, nil)", cleanJobsCount, err)
 	}
 }

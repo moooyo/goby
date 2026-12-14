@@ -8,12 +8,13 @@ import {
   detectNativeMseEngine,
 } from '../../lib/mediaframe/msePlayer.ts';
 import type { UserPlaybackPrefs } from '../../lib/preferences.ts';
-import { PlayerController, type PlayerState } from './playerStore.ts';
+import { initialPartPositionMs, PlayerController, type PlayerState } from './playerStore.ts';
 import { isHlsStream } from './types.ts';
 
 export interface UsePlaybackEngineOptions {
   itemId: number;
   assetId?: number;
+  versionId?: number;
   restart: boolean;
   prefs: UserPlaybackPrefs;
   videoRef: RefObject<HTMLVideoElement | null>;
@@ -32,6 +33,7 @@ export interface UsePlaybackEngineResult {
 export function usePlaybackEngine({
   itemId,
   assetId,
+  versionId,
   restart,
   prefs,
   videoRef,
@@ -79,8 +81,8 @@ export function usePlaybackEngine({
 
   // Bootstrap item metadata and 1-RTT playback session whenever target changes.
   useEffect(() => {
-    controller.loadMedia({ itemId, assetId, restart });
-  }, [controller, itemId, assetId, restart]);
+    controller.loadMedia({ itemId, assetId, versionId, restart });
+  }, [controller, itemId, assetId, versionId, restart]);
 
   // Attach Direct Play, native mediaframe.v1 MSE/ManagedMediaSource, or native Safari HLS to <video>.
   const { session, sessionAttachedEpoch } = state;
@@ -95,7 +97,7 @@ export function usePlaybackEngine({
     const range = new AbortController();
     const width = effectiveDownloads(prefs.parallel_downloads, session.parallel_limit);
     let nativePlayer: NativeMediaFramePlayer | null = null;
-    const startSec = msToSeconds(session.position_ms);
+    const startSec = msToSeconds(initialPartPositionMs(session));
 
     // Restore persisted audio/rate preferences on element attach.
     const snap = controller.getSnapshot();
@@ -131,7 +133,7 @@ export function usePlaybackEngine({
         !nativeOwnsInitialSeek &&
         startSec > 0 &&
         Number.isFinite(video.duration) &&
-        startSec < video.duration - 1
+        startSec < video.duration
       ) {
         video.currentTime = startSec;
       }

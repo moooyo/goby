@@ -200,6 +200,11 @@ export interface PlaybackDecisionSummary {
 }
 
 export interface PlaybackDecisionTrace {
+  playback_id?: string;
+  intent_revision?: number;
+  observed_video_route?: string;
+  observed_audio_route?: string;
+  presented?: boolean;
   shadow_asset_id?: number;
   shadow_tier?: string;
   video_action?: string;
@@ -384,6 +389,20 @@ export interface MergeItemsResult {
   library_id: number;
 }
 
+export interface EditionState {
+  edition_key: string;
+  edition_revision: number;
+  can_undo_edition: boolean;
+}
+
+export interface EditionUpdate {
+  version_id: number;
+  edition_revision: number;
+  /** Set a group within this item, or an empty string for automatic matching. Omit for undo. */
+  edition_key?: string;
+  undo?: boolean;
+}
+
 export interface SplitVersionRequest {
   version_id: number;
   title?: string;
@@ -440,6 +459,42 @@ export interface RotateKeysResponse {
   ticket_key_count: number;
   worker_active_epoch: number;
   worker_key_count: number;
+}
+
+export interface RecoverySearchStatus {
+  available: boolean;
+  ready: boolean;
+  rebuilding: boolean;
+  degraded: boolean;
+  last_seq: number;
+  visibility_lag_seconds: number;
+}
+
+export interface RecoveryKeyRingSummary {
+  configured: boolean;
+  ticket_active_epoch: number;
+  ticket_key_count: number;
+  worker_active_epoch: number;
+  worker_key_count: number;
+}
+
+export interface RecoveryReadinessResponse {
+  node_id: string;
+  checked_at: string;
+  health_status: 'ok' | 'unavailable';
+  online_restore_supported: boolean;
+  backup_format: string;
+  blob_store_configured: boolean;
+  active_streams: number;
+  active_workers: number;
+  jobs_queued: number;
+  jobs_running: number;
+  jobs_failed: number;
+  libraries_count: number;
+  users_count: number;
+  revocation_stale: boolean;
+  search: RecoverySearchStatus;
+  key_ring: RecoveryKeyRingSummary;
 }
 
 export interface MediaDiagnosticsSummary {
@@ -974,6 +1029,19 @@ export interface AdminV1Operations {
       404: ErrorEnvelope;
     };
   };
+  /** Assign a reviewed edition group or undo the last change at the expected revision */
+  updateEdition: {
+    method: 'PUT';
+    path: '/admin/v1/items/{itemId}/edition';
+    pathParams: {
+      itemId: number;
+    };
+    requestBody: EditionUpdate;
+    responses: {
+      200: EditionState;
+      409: unknown;
+    };
+  };
   /** Transactionally split a media version into a new catalog item while preserving orderings and copying user playstates losslessly */
   splitCatalogItemVersion: {
     method: 'POST';
@@ -1079,6 +1147,16 @@ export interface AdminV1Operations {
       503: ErrorEnvelope;
     };
   };
+  /** Read-only cluster readiness telemetry for the Backup & Offline Restore Wizard (never executes backup or restore online) */
+  getRecoveryReadiness: {
+    method: 'GET';
+    path: '/admin/v1/recovery/readiness';
+    responses: {
+      200: RecoveryReadinessResponse;
+      401: ErrorEnvelope;
+      403: ErrorEnvelope;
+    };
+  };
   /** OpenMetrics 1.0.0 runtime telemetry (HTTP, PG pools, CQRS, segcache, scheduler, playback, Go runtime) */
   getAdminMetrics: {
     method: 'GET';
@@ -1128,6 +1206,7 @@ export interface AdminV1Routes {
   'GET /admin/v1/metadata/exports/{blobKey}': AdminV1Operations['downloadMetadataExport'];
   'POST /admin/v1/webhooks/ingest': AdminV1Operations['webhookIngest'];
   'POST /admin/v1/items/merge': AdminV1Operations['mergeCatalogItems'];
+  'PUT /admin/v1/items/{itemId}/edition': AdminV1Operations['updateEdition'];
   'POST /admin/v1/items/{itemId}/split': AdminV1Operations['splitCatalogItemVersion'];
   'GET /admin/v1/diagnostics/media': AdminV1Operations['getMediaDiagnostics'];
   'POST /admin/v1/assets/{assetId}/reprobe': AdminV1Operations['reprobeMediaAsset'];
@@ -1135,6 +1214,7 @@ export interface AdminV1Routes {
   'POST /admin/v1/items/{itemId}/rescrape': AdminV1Operations['rescrapeCatalogItem'];
   'POST /admin/v1/items/{itemId}/reimport-sidecars': AdminV1Operations['reimportCatalogItemSidecars'];
   'POST /admin/v1/security/rotate-keys': AdminV1Operations['rotateSecurityKeys'];
+  'GET /admin/v1/recovery/readiness': AdminV1Operations['getRecoveryReadiness'];
   'GET /admin/v1/metrics': AdminV1Operations['getAdminMetrics'];
 }
 

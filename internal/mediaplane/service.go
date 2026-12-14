@@ -215,6 +215,7 @@ type MediaIndexBuilder = media.MediaIndexBuilder
 
 // Config configures a protocol-neutral mediaplane Service.
 type Config struct {
+	Diagnostics         *playback.DecisionLog
 	BufferingPolicy     *playstate.BufferingPolicy
 	Signer              *ticket.Signer
 	Revocations         RevocationChecker
@@ -239,23 +240,25 @@ type Config struct {
 // invoked directly in-process by protocol adapters (compat/emby, compat/plex)
 // with zero HTTP 302 redirects, or mounted at /media/v1/ via Handler().
 type Service struct {
-	buffering   *playstate.BufferingPolicy
-	downloads   downloadLimiter
-	signer      *ticket.Signer
-	revocations RevocationChecker
-	assets      AssetResolver
-	segments    segcache.Store
-	imageL2     segcache.Store
-	blobs       blob.Store
-	sharedFonts *SharedFontLibrary
-	transcoder  TranscodeProvider
-	gridMS      int64
-	now         func() time.Time
-	indexCache  *mediaIndexCache
-	blockCache  *BlockReadAheadCache
-	imaging     *imageService
-	fonts       *fontService
-	pgs         *pgsStreamService
+	diagnostics         *playback.DecisionLog
+	buffering           *playstate.BufferingPolicy
+	downloads           downloadLimiter
+	signer              *ticket.Signer
+	revocations         RevocationChecker
+	assets              AssetResolver
+	segments            segcache.Store
+	remuxAdmissionLimit int64
+	imageL2             segcache.Store
+	blobs               blob.Store
+	sharedFonts         *SharedFontLibrary
+	transcoder          TranscodeProvider
+	gridMS              int64
+	now                 func() time.Time
+	indexCache          *mediaIndexCache
+	blockCache          *BlockReadAheadCache
+	imaging             *imageService
+	fonts               *fontService
+	pgs                 *pgsStreamService
 
 	onIndexMiss      func(ctx context.Context, asset AssetMeta, raw []byte)
 	onIndexMissSem   chan struct{}
@@ -299,26 +302,34 @@ func NewService(cfg Config) (*Service, error) {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	// Cache capacity is fixed at construction. Do not lock the spill LRU on
+	// every cold segment to retrieve an invariant.
+	admission := int64(segcache.MaxCacheableSegmentBytes)
+	if capacity := segStore.Stats().MaxBytes; capacity > 0 {
+		admission = min(admission, capacity)
+	}
 	return &Service{
-		buffering:      cfg.BufferingPolicy,
-		signer:         cfg.Signer,
-		revocations:    cfg.Revocations,
-		assets:         cfg.Assets,
-		segments:       segStore,
-		imageL2:        imageL2,
-		blobs:          cfg.Blobs,
-		sharedFonts:    cfg.SharedFonts,
-		transcoder:     cfg.Transcoder,
-		gridMS:         gridMS,
-		now:            nowFn,
-		indexCache:     newMediaIndexCache(cfg.IndexCacheMaxItems, cfg.IndexCacheMaxBytes),
-		blockCache:     NewBlockReadAheadCache(cfg.BlockCacheBlockSize, cfg.BlockCacheMaxBytes),
-		imaging:        newImageService(defaultImageCacheEntries, defaultImageCacheBytes),
-		fonts:          newFontService(),
-		pgs:            newPGSStreamService(),
-		indexBuilder:   cfg.IndexBuilder,
-		onIndexMiss:    cfg.OnIndexMiss,
-		onIndexMissSem: make(chan struct{}, 4),
+		remuxAdmissionLimit: admission,
+		diagnostics:         cfg.Diagnostics,
+		buffering:           cfg.BufferingPolicy,
+		signer:              cfg.Signer,
+		revocations:         cfg.Revocations,
+		assets:              cfg.Assets,
+		segments:            segStore,
+		imageL2:             imageL2,
+		blobs:               cfg.Blobs,
+		sharedFonts:         cfg.SharedFonts,
+		transcoder:          cfg.Transcoder,
+		gridMS:              gridMS,
+		now:                 nowFn,
+		indexCache:          newMediaIndexCache(cfg.IndexCacheMaxItems, cfg.IndexCacheMaxBytes),
+		blockCache:          NewBlockReadAheadCache(cfg.BlockCacheBlockSize, cfg.BlockCacheMaxBytes),
+		imaging:             newImageService(defaultImageCacheEntries, defaultImageCacheBytes),
+		fonts:               newFontService(),
+		pgs:                 newPGSStreamService(),
+		indexBuilder:        cfg.IndexBuilder,
+		onIndexMiss:         cfg.OnIndexMiss,
+		onIndexMissSem:      make(chan struct{}, 4),
 	}, nil
 }
 

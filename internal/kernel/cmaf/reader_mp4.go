@@ -519,22 +519,36 @@ func (idx *MultiAudioIndex) BuildAudioMediaSegmentWithPolicy(r io.ReaderAt, audi
 // media segment (track_ID = 1) using policy for MP4 read coalescing and budget
 // for bounded multi-fragment packaging.
 func (idx *MultiAudioIndex) BuildVideoMediaSegmentWithBudget(r io.ReaderAt, seq uint32, seg SegmentSpec, policy CoalescePolicy, budget FragmentBudget) ([]byte, error) {
-	tr, err := idx.ReadVideoSegmentWithPolicy(r, seg, policy)
+	var out []byte
+	_, err := idx.StreamVideoMediaSegmentWithBudget(r, seq, seg, policy, budget, func(frag []byte, meta FragmentMeta) error {
+		if out == nil && meta.SegmentEstimatedBytes > 0 {
+			out = make([]byte, 0, int(meta.SegmentEstimatedBytes))
+		}
+		out = append(out, frag...)
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	return BuildSingleTrackMediaSegmentWithBudget(seq, tr, budget)
+	return out, nil
 }
 
 // BuildAudioMediaSegmentWithBudget reads and muxes a single audio-only CMAF
 // media segment (track_ID = 1) using policy for MP4 read coalescing and budget
 // for bounded multi-fragment packaging.
 func (idx *MultiAudioIndex) BuildAudioMediaSegmentWithBudget(r io.ReaderAt, audioPos int, seq uint32, seg SegmentSpec, policy CoalescePolicy, budget FragmentBudget) ([]byte, error) {
-	tr, err := idx.ReadAudioSegmentWithPolicy(r, audioPos, seg, policy)
+	var out []byte
+	_, err := idx.StreamAudioMediaSegmentWithBudget(r, audioPos, seq, seg, policy, budget, func(frag []byte, meta FragmentMeta) error {
+		if out == nil && meta.SegmentEstimatedBytes > 0 {
+			out = make([]byte, 0, int(meta.SegmentEstimatedBytes))
+		}
+		out = append(out, frag...)
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	return BuildSingleTrackMediaSegmentWithBudget(seq, tr, budget)
+	return out, nil
 }
 
 func (idx *MultiAudioIndex) readMP4VideoSegmentWithPolicy(r io.ReaderAt, seg SegmentSpec, policy CoalescePolicy) (SegmentTrack, error) {

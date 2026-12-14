@@ -3,6 +3,7 @@ package cmaf
 import (
 	"bufio"
 	"encoding/binary"
+	"errors"
 	"io"
 	"math"
 	"sort"
@@ -231,11 +232,17 @@ const (
 	mkvVideoDone
 )
 
-func readMKVTrackSegment(m *mkvMultiAudioIndex, durationMS int64, r io.ReaderAt, seg SegmentSpec, video, audio *mkvTrackInfo) ([]SegmentTrack, error) {
-	if m == nil || len(m.cues) == 0 {
-		return nil, ErrFallback{Reason: "mkv_not_indexed"}
-	}
+type mkvSegmentScanBounds struct {
+	startCue           int
+	endCue             int
+	isLastSeg          bool
+	startClusterOffset int64
+	endClusterOffset   int64
+	scanStartCue       int
+	scanEndOffset      int64
+}
 
+func resolveMKVSegmentScanBounds(m *mkvMultiAudioIndex, durationMS int64, seg SegmentSpec, hasAudio bool) mkvSegmentScanBounds {
 	startCue := 0
 	if seg.StartCueIndex > 0 && seg.StartCueIndex < len(m.cues) {
 		startCue = seg.StartCueIndex
@@ -279,7 +286,7 @@ func readMKVTrackSegment(m *mkvMultiAudioIndex, durationMS int64, r io.ReaderAt,
 	}
 
 	scanStartCue := startCue
-	if audio != nil && scanStartCue > 0 {
+	if hasAudio && scanStartCue > 0 {
 		scanStartCue--
 	}
 
@@ -287,6 +294,29 @@ func readMKVTrackSegment(m *mkvMultiAudioIndex, durationMS int64, r io.ReaderAt,
 	if !isLastSeg && endCue+1 < len(m.cues) {
 		scanEndOffset = m.cues[endCue+1].clusterOffset
 	}
+
+	return mkvSegmentScanBounds{
+		startCue:           startCue,
+		endCue:             endCue,
+		isLastSeg:          isLastSeg,
+		startClusterOffset: startClusterOffset,
+		endClusterOffset:   endClusterOffset,
+		scanStartCue:       scanStartCue,
+		scanEndOffset:      scanEndOffset,
+	}
+}
+
+func readMKVTrackSegment(m *mkvMultiAudioIndex, durationMS int64, r io.ReaderAt, seg SegmentSpec, video, audio *mkvTrackInfo) ([]SegmentTrack, error) {
+	if m == nil || len(m.cues) == 0 {
+		return nil, ErrFallback{Reason: "mkv_not_indexed"}
+	}
+
+	bounds := resolveMKVSegmentScanBounds(m, durationMS, seg, audio != nil)
+	isLastSeg := bounds.isLastSeg
+	startClusterOffset := bounds.startClusterOffset
+	endClusterOffset := bounds.endClusterOffset
+	scanStartCue := bounds.scanStartCue
+	scanEndOffset := bounds.scanEndOffset
 
 	var videoFrames []mkvRawVideoFrame
 	var audioFrames []mkvRawAudioFrame
@@ -528,8 +558,12 @@ func walkMKVClusterSpanStreaming(
 		} else {
 			var hdrLen int
 			var ok bool
+			var hdrErr error
 			clusterOffset = spanStart + relOff
-			elID, elSize, hdrLen, unknown, ok = readEBMLHeaderFromBufio(br)
+			elID, elSize, hdrLen, unknown, ok, hdrErr = readEBMLHeaderFromBufio(br)
+			if hdrErr != nil {
+				return false, hdrErr
+			}
 			if !ok {
 				break
 			}
@@ -538,7 +572,10 @@ func walkMKVClusterSpanStreaming(
 		if elID != mkvIDCluster {
 			if (elID == mkvIDVoid || elID == mkvIDCRC32) && !unknown && elSize >= 0 {
 				if err := discardN(br, elSize); err != nil {
-					break
+					if errors.Is(err, io.EOF) {
+						break
+					}
+					return false, err
 				}
 				relOff += elSize
 				continue
@@ -559,8 +596,14 @@ func walkMKVClusterSpanStreaming(
 				break
 			}
 			childOff := spanStart + relOff
-			cid, csz, chl, cunk, ok := readEBMLHeaderFromBufio(br)
+			cid, csz, chl, cunk, ok, hdrErr := readEBMLHeaderFromBufio(br)
+			if hdrErr != nil {
+				return false, hdrErr
+			}
 			if !ok {
+				if !unknown && consumed < elSize {
+					return false, io.ErrUnexpectedEOF
+				}
 				break
 			}
 			relOff += int64(chl)
@@ -1159,10 +1202,16 @@ func ebmlUint(data []byte) (uint64, bool) {
 	return v, true
 }
 
-func readEBMLHeaderFromBufio(br *bufio.Reader) (id uint32, size int64, hdrLen int, unknown bool, ok bool) {
+func readEBMLHeaderFromBufio(br *bufio.Reader) (id uint32, size int64, hdrLen int, unknown bool, ok bool, err error) {
 	b0, err := br.ReadByte()
-	if err != nil || b0 == 0 {
-		return 0, 0, 0, false, false
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			return 0, 0, 0, false, false, nil
+		}
+		return 0, 0, 0, false, false, err
+	}
+	if b0 == 0 {
+		return 0, 0, 0, false, false, nil
 	}
 	mask := byte(0x80)
 	idLen := 1
@@ -1171,20 +1220,29 @@ func readEBMLHeaderFromBufio(br *bufio.Reader) (id uint32, size int64, hdrLen in
 		idLen++
 	}
 	if idLen > 4 {
-		return 0, 0, 0, false, false
+		return 0, 0, 0, false, false, nil
 	}
 	id = uint32(b0)
 	for i := 1; i < idLen; i++ {
 		b, err := br.ReadByte()
 		if err != nil {
-			return 0, 0, 0, false, false
+			if errors.Is(err, io.EOF) {
+				return 0, 0, 0, false, false, io.ErrUnexpectedEOF
+			}
+			return 0, 0, 0, false, false, err
 		}
 		id = (id << 8) | uint32(b)
 	}
 
 	s0, err := br.ReadByte()
-	if err != nil || s0 == 0 {
-		return 0, 0, 0, false, false
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			return 0, 0, 0, false, false, io.ErrUnexpectedEOF
+		}
+		return 0, 0, 0, false, false, err
+	}
+	if s0 == 0 {
+		return 0, 0, 0, false, false, nil
 	}
 	smask := byte(0x80)
 	sizeLen := 1
@@ -1193,25 +1251,28 @@ func readEBMLHeaderFromBufio(br *bufio.Reader) (id uint32, size int64, hdrLen in
 		sizeLen++
 	}
 	if sizeLen > 8 {
-		return 0, 0, 0, false, false
+		return 0, 0, 0, false, false, nil
 	}
 	val := uint64(s0 & (smask - 1))
 	allOnes := uint64(smask - 1)
 	for i := 1; i < sizeLen; i++ {
 		b, err := br.ReadByte()
 		if err != nil {
-			return 0, 0, 0, false, false
+			if errors.Is(err, io.EOF) {
+				return 0, 0, 0, false, false, io.ErrUnexpectedEOF
+			}
+			return 0, 0, 0, false, false, err
 		}
 		val = (val << 8) | uint64(b)
 		allOnes = (allOnes << 8) | 0xFF
 	}
 	if val == allOnes {
-		return id, -1, idLen + sizeLen, true, true
+		return id, -1, idLen + sizeLen, true, true, nil
 	}
 	if val > math.MaxInt64 {
-		return 0, 0, 0, false, false
+		return 0, 0, 0, false, false, nil
 	}
-	return id, int64(val), idLen + sizeLen, false, true
+	return id, int64(val), idLen + sizeLen, false, true, nil
 }
 
 func discardN(br *bufio.Reader, n int64) error {

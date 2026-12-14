@@ -43,6 +43,9 @@ import type {
   PlaybackDecisionSummary,
   PlaybackDecisionTrace,
   PlaybackDiagnosticsResponse,
+  RecoveryKeyRingSummary,
+  RecoveryReadinessResponse,
+  RecoverySearchStatus,
   ReimportSidecarsResponse,
   ReprobeAssetResponse,
   ReprobeLibraryRequest,
@@ -55,6 +58,8 @@ import type {
   ScanLibraryResponse,
   ScrapeMetadataRequest,
   SetupStatusResponse,
+  EditionState,
+  EditionUpdate,
   SplitVersionRequest,
   SplitVersionResult,
   UnlockMetadataFieldsRequest,
@@ -114,6 +119,9 @@ export type {
   PlaybackDecisionSummary,
   PlaybackDecisionTrace,
   PlaybackDiagnosticsResponse,
+  RecoveryKeyRingSummary,
+  RecoveryReadinessResponse,
+  RecoverySearchStatus,
   ReimportSidecarsResponse,
   ReprobeAssetResponse,
   ReprobeLibraryRequest,
@@ -126,6 +134,8 @@ export type {
   ScanLibraryResponse,
   ScrapeMetadataRequest,
   SetupStatusResponse,
+  EditionState,
+  EditionUpdate,
   SplitVersionRequest,
   SplitVersionResult,
   UnlockMetadataFieldsRequest,
@@ -244,7 +254,7 @@ export interface CatalogMediaAsset {
   streams?: CatalogMediaStream[];
 }
 
-export interface CatalogMediaVersion {
+export interface CatalogMediaVersion extends EditionState {
   id: number;
   item_id: number;
   label: string;
@@ -810,6 +820,10 @@ export class AdminClient {
     });
   }
 
+  async updateEdition(itemId: number, change: EditionUpdate): Promise<EditionState> {
+    return this.requestJson('PUT', `/admin/v1/items/${encodeId(itemId)}/edition`, change);
+  }
+
   async splitVersion(itemId: number, req: SplitVersionRequest): Promise<SplitVersionResponse> {
     const encodedItemId = encodeId(itemId);
     encodeId(req.version_id);
@@ -940,6 +954,13 @@ export class AdminClient {
       'POST',
       '/admin/v1/security/rotate-keys',
       payload,
+    );
+  }
+
+  async getRecoveryReadiness(): Promise<RecoveryReadinessResponse> {
+    return this.requestJson<RecoveryReadinessResponse>(
+      'GET',
+      '/admin/v1/recovery/readiness',
     );
   }
 

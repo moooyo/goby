@@ -1967,7 +1967,7 @@ Dialogue: 0,0:00:04.50,0:00:07.00,Default,,0,0,0,,{\p1\c&HFFFFFF&\bord0\shad0\an
 
 		ymaxActive := probeFrameYMax(t, ctx, env.ffmpegBin, outMP4, "1.5")
 		ymaxCleared := probeFrameYMax(t, ctx, env.ffmpegBin, outMP4, "3.5")
-		t.Logf("HDR10->SDR PGS GPU burn-in verified: active(1.5s) YMAX=%.1f, cleared(3.5s) YMAX=%.1f", ymaxActive, ymaxCleared)
+		t.Logf("HDR10->SDR PGS burn-in samples: active(1.5s) YMAX=%.1f, cleared(3.5s) YMAX=%.1f", ymaxActive, ymaxCleared)
 		if ymaxActive < 200 {
 			t.Fatalf("expected bright SDR PGS white box at 1.5s (YMAX >= 200), got %.1f", ymaxActive)
 		}
@@ -2043,11 +2043,11 @@ Dialogue: 0,0:00:04.50,0:00:07.00,Default,,0,0,0,,{\p1\c&HFFFFFF&\bord0\shad0\an
 			}
 		}
 
-		// In 10-bit PQ limited-range Y ([64..940]), sRGB 203-nit reference white maps near ~555
+		// In 10-bit PQ limited-range Y ([64..940]), sRGB 203-nit reference white maps near 573
 		// (never blinding 10,000-nit max ~940 and never blank ~64).
 		ymaxActive := probeFrameYMax(t, ctx, env.ffmpegBin, outMP4, "1.5")
 		ymaxCleared := probeFrameYMax(t, ctx, env.ffmpegBin, outMP4, "3.5")
-		t.Logf("PreserveHDR 10-bit PQ + ASS GPU burn-in verified: active(1.5s) YMAX10=%.1f, cleared(3.5s) YMAX10=%.1f", ymaxActive, ymaxCleared)
+		t.Logf("PreserveHDR 10-bit PQ + ASS burn-in samples: active(1.5s) YMAX10=%.1f, cleared(3.5s) YMAX10=%.1f", ymaxActive, ymaxCleared)
 		if ymaxActive < 380 || ymaxActive > 760 {
 			t.Fatalf("expected 203-nit PQ-mapped ASS white box in [380, 760] (10-bit Y), got %.1f", ymaxActive)
 		}

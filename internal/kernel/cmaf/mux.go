@@ -691,6 +691,11 @@ func planMediaSegmentFragments(
 		})
 	}
 
+	for i := range metas {
+		metas[i].SegmentEstimatedBytes = totalSegBytes
+		planned[i].meta.SegmentEstimatedBytes = totalSegBytes
+	}
+
 	result := SegmentBuildResult{
 		FragmentCount:      len(planned),
 		TotalBytes:         int(totalSegBytes),

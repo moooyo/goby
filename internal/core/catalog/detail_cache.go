@@ -479,7 +479,7 @@ func estimateItemDetailBytes(d *ItemDetail) int64 {
 		total += 40 + int64(len(k))
 	}
 	for _, v := range d.Versions {
-		total += int64(unsafe.Sizeof(MediaVersion{})) + int64(len(v.Label))
+		total += int64(unsafe.Sizeof(MediaVersion{})) + int64(len(v.Label)+len(v.Key))
 		for _, a := range v.Assets {
 			total += int64(unsafe.Sizeof(MediaAsset{})) +
 				int64(len(a.RelPath)+len(a.Fingerprint)+len(a.Container)+len(a.Status)+len(a.ProbeSource))

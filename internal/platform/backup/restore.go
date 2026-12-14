@@ -144,14 +144,12 @@ func Restore(ctx context.Context, pool *pgxpool.Pool, blobStore blob.Store, opts
 		return RestoreResult{}, errors.New("restore: archive contains blobs but blob store is nil")
 	}
 
-	var missingRebuildable []BackupMissingBlob
+	// Fail fast for metadata-only restores before mutating schema or blobs
+	// when any required referenced blob is missing from the target store.
 	if verified.EffectiveMode == BackupModeMetadataOnly {
-		missingRebuildable, err = verifyTargetBlobCoverage(ctx, blobStore, verified.RequiredBlobRefs, verified.RebuildableBlobRefs)
-		if err != nil {
+		if _, err := verifyTargetBlobCoverage(ctx, blobStore, verified.RequiredBlobRefs, nil); err != nil {
 			return RestoreResult{}, err
 		}
-	} else if len(verified.Manifest.MissingRebuildable) > 0 {
-		missingRebuildable = append([]BackupMissingBlob(nil), verified.Manifest.MissingRebuildable...)
 	}
 
 	// Ensure baseline schema (and security key rings table for dataset generation).
@@ -174,9 +172,14 @@ func Restore(ctx context.Context, pool *pgxpool.Pool, blobStore blob.Store, opts
 		if err != nil {
 			return RestoreResult{}, err
 		}
-		if _, err := verifyTargetBlobCoverage(ctx, blobStore, verified.RequiredBlobRefs, nil); err != nil {
-			return RestoreResult{}, err
-		}
+	}
+
+	// Compute the authoritative set of missing rebuildable blobs against the
+	// target store after Phase 2 blob writes (covering both degraded full
+	// archives and metadata-only archives) and re-verify required blobs.
+	missingRebuildable, err := verifyTargetBlobCoverage(ctx, blobStore, verified.RequiredBlobRefs, verified.RebuildableBlobRefs)
+	if err != nil {
+		return RestoreResult{}, err
 	}
 
 	// Phase 3: Restore all PostgreSQL tables atomically inside a single transaction.
@@ -238,6 +241,17 @@ func Restore(ctx context.Context, pool *pgxpool.Pool, blobStore blob.Store, opts
 		}
 	}
 
+	// Clear ephemeral background jobs so pre-restore or prior-generation jobs
+	// never execute against the restored dataset, then transactionally enqueue
+	// durable rebuild jobs for every missing rebuildable blob obligation.
+	if _, err := tx.Exec(ctx, `TRUNCATE TABLE jobs RESTART IDENTITY`); err != nil {
+		return RestoreResult{}, fmt.Errorf("restore: clear jobs: %w", err)
+	}
+	scheduledJobs, err := scheduleRestoreRebuildJobsTx(ctx, tx, missingRebuildable)
+	if err != nil {
+		return RestoreResult{}, err
+	}
+
 	// Ensure search_outbox is empty and reset the pruned floor watermark;
 	// every replica detects the new dataset generation and cold-rebuilds cleanly.
 	if _, err := tx.Exec(ctx, `TRUNCATE TABLE search_outbox RESTART IDENTITY`); err != nil {
@@ -265,7 +279,7 @@ func Restore(ctx context.Context, pool *pgxpool.Pool, blobStore blob.Store, opts
 		return RestoreResult{}, fmt.Errorf("restore: reset cluster_events_state: %w", err)
 	}
 
-	datasetGen, err := assignFreshDatasetGenerationTx(ctx, tx, prevDatasetEpoch)
+	datasetGen, err := assignFreshDatasetGenerationTx(ctx, tx, prevDatasetEpoch, verified.Manifest.DatasetGeneration)
 	if err != nil {
 		return RestoreResult{}, err
 	}
@@ -280,14 +294,16 @@ func Restore(ctx context.Context, pool *pgxpool.Pool, blobStore blob.Store, opts
 	}
 
 	return RestoreResult{
-		Manifest:           verified.Manifest,
-		TotalRows:          verified.TotalRows,
-		BlobsRestored:      blobsRestored,
-		BlobBytes:          verified.TotalBlobBytes,
-		SearchCursorReset:  cursorReset,
-		DatasetGeneration:  datasetGen,
-		Degraded:           verified.Manifest.Degraded || len(missingRebuildable) > 0,
-		MissingRebuildable: missingRebuildable,
+		Manifest:             verified.Manifest,
+		TotalRows:            verified.TotalRows,
+		BlobsRestored:        blobsRestored,
+		BlobBytes:            verified.TotalBlobBytes,
+		SearchCursorReset:    cursorReset,
+		DatasetGeneration:    datasetGen,
+		Degraded:             len(missingRebuildable) > 0,
+		MissingRebuildable:   missingRebuildable,
+		RebuildJobsScheduled: len(scheduledJobs),
+		ScheduledRebuildJobs: scheduledJobs,
 	}, nil
 }
 

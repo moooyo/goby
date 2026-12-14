@@ -670,10 +670,13 @@ async function runSegmentPump(ctx: SegmentPumpContext, ahead?: DownloadWindow): 
           ctx.markInitSent();
           ctx.enqueueAppend(decoded.initSegment, true);
         }
-        if (decoded.mediaSegment && decoded.mediaSegment.byteLength > 0) {
+        if (decoded.mediaSegment?.byteLength) {
           ctx.enqueueAppend(decoded.mediaSegment);
+          hasReceivedAnySegment = true;
+        } else if (isLastSeg && !hasReceivedAnySegment) {
+          ctx.onFatalError('WASM audio decoder produced no frames', { code: 'wasm_decode_failed', deterministic: true });
+          return;
         }
-        hasReceivedAnySegment = true;
         if (meta.segEndMs !== null) {
           lastSegEndMs = meta.segEndMs;
         }

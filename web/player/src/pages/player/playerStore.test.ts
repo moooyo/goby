@@ -14,6 +14,7 @@ import { DEFAULT_USER_PREFS } from '../../lib/preferences.ts';
 import type { QualityOption } from '../../lib/quality.ts';
 import type { TrackMemoryEntry } from '../../lib/trackMemory.ts';
 import {
+  initialPartPositionMs,
   PlayerController,
   type NativePlayerHandle,
   type PlayerApiLike,
@@ -1141,4 +1142,71 @@ test('parallel buffering requests optional remux, not forced conversion', async 
   assert.equal(h.sessionCalls[0]!.req.client.prefer_parallel_buffering, true);
   assert.equal(h.sessionCalls[0]!.req.force_transcode, undefined);
   h.controller.dispose();
+});
+
+
+test('ordered parts share one viewing, support reverse seeks and stop only at the final boundary', async () => {
+  const h = createHarness({ apiOverrides: {
+    startPlaybackSession: async (req) => {
+      h.sessionCalls.push({ req });
+      const pos = req.start_position_ms ?? 9000;
+      const last = pos >= 8000;
+      return makeSession({ position_ms: pos, duration_ms: 12000, asset_id: last ? 502 : 501,
+        part_version_id: 701, part_offset_ms: last ? 8000 : 0, part_duration_ms: last ? 4000 : 8000,
+        source_start_ms: last ? 1000 : 0, intent_revision: req.intent_revision, plan_revision: h.sessionCalls.length });
+    },
+  } });
+  const c = h.controller;
+  c.loadMedia({ itemId: 101, restart: false });
+  await flushMicrotasks();
+  assert.equal(c.toElementSec(9000), 1);
+  assert.equal(c.toPresentationMs(1), 9000);
+  assert.equal(c.toSourceMs(9000), 2000);
+  c.onVideoPlaying();
+  c.confirmPresentation(c.getSnapshot().sessionEpoch);
+  const video = { currentTime: 1 };
+  c.seekPresentation(video, 7000);
+  assert.equal(video.currentTime, 1);
+  await flushMicrotasks();
+  assert.equal(h.sessionCalls[1]!.req.version_id, 701);
+  assert.equal(h.sessionCalls[1]!.req.track_source_asset_id, 502);
+  assert.equal(h.sessionCalls[1]!.req.playback_id, '1200000000000');
+  assert.equal(c.getSnapshot().session?.asset_id, 501);
+  c.onVideoDurationChange(8000);
+  c.onVideoEnded(8);
+  c.onVideoEnded(8);
+  await flushMicrotasks();
+  assert.equal(h.sessionCalls.length, 3);
+  assert.equal(h.sessionCalls[2]!.req.start_position_ms, 8000);
+  assert.equal(h.sessionCalls[2]!.req.intent_revision, 3);
+  assert.equal(h.stopCalls.length, 0);
+  assert.equal(c.getSnapshot().ended, false);
+  c.onVideoDurationChange(4000);
+  c.onVideoEnded(4);
+  assert.equal(c.getSnapshot().ended, true);
+  assert.deepEqual(h.stopCalls, [{ item_id: 101, position_ms: 12000, duration_ms: 12000 }]);
+  c.dispose();
+});
+
+test('a truncated non-final part does not advance to the next file', async () => {
+  const h = createHarness({ apiOverrides: { startPlaybackSession: async (req) => {
+    h.sessionCalls.push({ req });
+    return makeSession({ part_version_id: 701, part_duration_ms: 8000, position_ms: 0, duration_ms: 12000 });
+  } } });
+  h.controller.loadMedia({ itemId: 101, restart: true });
+  await flushMicrotasks();
+  h.controller.onVideoDurationChange(5600);
+  h.controller.onVideoEnded(5.6);
+  assert.equal(h.controller.getSnapshot().phase, 'error');
+  assert.equal(h.sessionCalls.length, 1);
+  assert.equal(h.stopCalls[0]?.position_ms, 5600);
+  h.controller.dispose();
+});
+
+test('cross-part initial seeks stay inside the last file, including the exact end', () => {
+  const session = makeSession({ part_version_id: 701, part_offset_ms: 8000, part_duration_ms: 4000, duration_ms: 12000 });
+  assert.equal(initialPartPositionMs({ ...session, position_ms: 8000 }), 0);
+  assert.equal(initialPartPositionMs({ ...session, position_ms: 9100 }), 1100);
+  assert.equal(initialPartPositionMs({ ...session, position_ms: 12000 }), 3999);
+  assert.equal(initialPartPositionMs(makeSession({ position_ms: 1000 })), 1000);
 });

@@ -46,3 +46,26 @@ func (s *Service) HasAnyUser(ctx context.Context) (bool, error) {
 	}
 	return len(users) > 0, nil
 }
+
+// CountUsers provides a recovery baseline without loading account records or grants.
+func (s *Service) CountUsers(ctx context.Context) (int, error) {
+	if counter, ok := s.repo.(interface {
+		CountUsers(context.Context) (int, error)
+	}); ok {
+		return counter.CountUsers(ctx)
+	}
+	users, err := s.repo.ListUsers(ctx)
+	return len(users), err
+}
+
+func (r *PGRepository) CountUsers(ctx context.Context) (int, error) {
+	var count int
+	err := r.pool.QueryRow(ctx, `SELECT count(*) FROM users`).Scan(&count)
+	return count, err
+}
+
+func (r *MemoryRepository) CountUsers(context.Context) (int, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return len(r.usersByID), nil
+}

@@ -566,6 +566,7 @@ export function PlaybackPage({
                     </td>
                     <td className="mono">
                       #{trace.user_id} / #{trace.session_id}
+                      {trace.playback_id && <div className="muted-mono">Viewing {trace.playback_id} · Intent {trace.intent_revision ?? '—'}</div>}
                     </td>
                     <td>
                       <span className={`badge ${tierBadgeClass(trace.tier)}`}>
@@ -574,6 +575,10 @@ export function PlaybackPage({
                     </td>
                     <td className="mono">
                       {formatTraceMediaSummary(trace)}
+                      {trace.playback_id && <div className="muted-mono">
+                        Observed here: video {trace.observed_video_route ?? '—'} · audio {trace.observed_audio_route ?? '—'}
+                        {trace.presented ? ' · Presentation reported' : ''}
+                      </div>}
                       {trace.video_action && <div className="muted-mono">
                         Video: {trace.video_action} · Audio: {trace.audio_action ?? 'none'}
                         {trace.has_sub_window ? ' · Window' : ''}

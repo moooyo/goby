@@ -667,6 +667,9 @@ func TestRingStoreStateSpillingServesRAMHits(t *testing.T) {
 	}
 	sh.mu.Unlock()
 
+	if _, hit := GetResident(store, k0); hit || store.Stats().Misses != 0 || store.Stats().Hits != 1 {
+		t.Fatal("resident probe read spilled data or changed hit statistics")
+	}
 	gotAfter, err := store.Get(ctx, k0)
 	if err != nil || !bytes.Equal(gotAfter, payload0) {
 		t.Fatalf("Get(k0) after processSpillTask failed: err=%v len=%d", err, len(gotAfter))
@@ -752,4 +755,3 @@ func TestRingStore64ShardZeroCopyImmutableAndConcurrentRace(t *testing.T) {
 		t.Fatalf("UsedBytes %d exceeded MaxBytes %d", st.UsedBytes, 32<<10)
 	}
 }
-

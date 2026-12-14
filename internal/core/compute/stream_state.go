@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
+	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/segcache"
 )
 
@@ -57,6 +58,7 @@ type streamSubscription struct {
 	id        uint64
 	sessionID int64
 	lane      string
+	intentRev int64
 	segIdx    int
 	cancelCh  chan struct{}
 }
@@ -111,7 +113,7 @@ func newActiveStream(parent context.Context, sessionID int64, key streamIdentity
 	}
 }
 
-func (st *activeStream) addSubscriber(sessionID int64, lane string, segIdx int, cancelCh chan struct{}) uint64 {
+func (st *activeStream) addSubscriber(sessionID int64, lane string, segIdx int, intentRev int64, cancelCh chan struct{}) uint64 {
 	st.mu.Lock()
 	st.nextSubID++
 	id := st.nextSubID
@@ -119,6 +121,7 @@ func (st *activeStream) addSubscriber(sessionID int64, lane string, segIdx int, 
 		id:        id,
 		sessionID: sessionID,
 		lane:      lane,
+		intentRev: intentRev,
 		segIdx:    segIdx,
 		cancelCh:  cancelCh,
 	}
@@ -378,16 +381,18 @@ func sessionLaneForStreamKey(streamKey string) string {
 }
 
 type sessionSubRef struct {
-	st       *activeStream
-	subID    uint64
-	segIdx   int
-	cancelCh chan struct{}
-	closed   bool
+	st        *activeStream
+	subID     uint64
+	segIdx    int
+	intentRev int64
+	cancelCh  chan struct{}
+	closed    bool
 }
 
 type sessionState struct {
 	id             int64
 	laneKey        sessionLaneKey
+	intentRev      int64
 	holdsSlot      bool
 	gen            uint64
 	genCh          chan struct{}
@@ -414,6 +419,7 @@ type batchTracker struct {
 	batchStart      int
 	batchLen        int
 	prefetchedStart int
+	intentRev       int64
 	cancels         map[uint64]context.CancelFunc
 }
 
@@ -463,14 +469,16 @@ func (s *Scheduler) subscribeToStreamLocked(
 	sessionID int64,
 	lane string,
 	segIdx int,
+	intentRev int64,
 ) *sessionSubRef {
 	cancelCh := make(chan struct{})
-	subID := st.addSubscriber(sessionID, lane, segIdx, cancelCh)
+	subID := st.addSubscriber(sessionID, lane, segIdx, intentRev, cancelCh)
 	ref := &sessionSubRef{
-		st:       st,
-		subID:    subID,
-		segIdx:   segIdx,
-		cancelCh: cancelCh,
+		st:        st,
+		subID:     subID,
+		segIdx:    segIdx,
+		intentRev: intentRev,
+		cancelCh:  cancelCh,
 	}
 	if sess != nil {
 		if sess.subs == nil {
@@ -584,13 +592,17 @@ func (s *Scheduler) isSubCompatible(ref *sessionSubRef, targetKey streamIdentity
 	return ref.st.covers(targetSeg, s.cfg.MaxForwardSkipSegments)
 }
 
-func (s *Scheduler) detachObsoleteSubsLocked(sess *sessionState, targetKey streamIdentity, targetSeg int) []*activeStream {
+func (s *Scheduler) detachObsoleteSubsLocked(sess *sessionState, targetKey streamIdentity, targetSeg int, targetIntentRev int64) []*activeStream {
 	if sess == nil || len(sess.subs) == 0 {
 		return nil
 	}
 	var canceled []*activeStream
 	for ref := range sess.subs {
-		if s.isSubCompatible(ref, targetKey, targetSeg) {
+		if targetIntentRev > 0 && ref.intentRev > targetIntentRev {
+			continue
+		}
+		olderIntent := targetIntentRev > 0 && ref.intentRev < targetIntentRev
+		if !olderIntent && s.isSubCompatible(ref, targetKey, targetSeg) {
 			continue
 		}
 		delete(sess.subs, ref)
@@ -606,13 +618,17 @@ func (s *Scheduler) detachObsoleteSubsLocked(sess *sessionState, targetKey strea
 	return canceled
 }
 
-func (s *Scheduler) detachObsoleteSubsByKeyLocked(sess *sessionState, targetKeyStr string, targetSeg int) []*activeStream {
+func (s *Scheduler) detachObsoleteSubsByKeyLocked(sess *sessionState, targetKeyStr string, targetSeg int, targetIntentRev int64) []*activeStream {
 	if sess == nil || len(sess.subs) == 0 {
 		return nil
 	}
 	var canceled []*activeStream
 	for ref := range sess.subs {
-		compatible := ref.st.streamKey.String() == targetKeyStr &&
+		if targetIntentRev > 0 && ref.intentRev > targetIntentRev {
+			continue
+		}
+		olderIntent := targetIntentRev > 0 && ref.intentRev < targetIntentRev
+		compatible := !olderIntent && targetKeyStr != "" && ref.st.streamKey.String() == targetKeyStr &&
 			(ref.segIdx == targetSeg || ref.segIdx < 0 || targetSeg < 0 || ref.st.covers(targetSeg, s.cfg.MaxForwardSkipSegments))
 		if compatible {
 			continue
@@ -765,10 +781,19 @@ func (s *Scheduler) observeCachedDemand(req SegmentRequest, sKey streamIdentity)
 		s.mu.Unlock()
 		return
 	}
+	if req.IntentRevision > 0 && s.isStaleLocalIntentLocked(req.SessionID, lane, req.IntentRevision) {
+		s.mu.Unlock()
+		return
+	}
+	intentAdvanced := req.IntentRevision > 0 && s.recordLocalIntentLocked(req.SessionID, lane, req.IntentRevision)
+
 	sess := s.sessions[sessionLaneKey{sessionID: req.SessionID, lane: lane}]
 	retired := false
 
 	if sess != nil {
+		if req.IntentRevision > sess.intentRev {
+			sess.intentRev = req.IntentRevision
+		}
 		if sess.stream != nil {
 			if sess.stream.streamKey == sKey {
 				if !sess.stream.advanceCursorIfInWindow(req.SegmentIndex, s.cfg.LookaheadSegments) {
@@ -790,7 +815,7 @@ func (s *Scheduler) observeCachedDemand(req SegmentRequest, sKey streamIdentity)
 			}
 			retired = true
 		}
-		if len(s.detachObsoleteSubsLocked(sess, sKey, req.SegmentIndex)) > 0 {
+		if len(s.detachObsoleteSubsLocked(sess, sKey, req.SegmentIndex, req.IntentRevision)) > 0 {
 			retired = true
 		}
 		if retired {
@@ -798,23 +823,12 @@ func (s *Scheduler) observeCachedDemand(req SegmentRequest, sKey streamIdentity)
 		}
 	}
 
-	if s.cancelObsoleteSessionPrefetchesLocked(req.SessionID, lane, sKey, req.SegmentIndex) {
+	if s.cancelObsoleteSessionPrefetchesLocked(req.SessionID, lane, sKey, req.SegmentIndex, req.IntentRevision) {
 		retired = true
 	}
 
-	if retired {
-		ev := seekPreemptEvent{
-			NodeID:        s.nodeID,
-			SessionID:     req.SessionID,
-			Lane:          lane,
-			StreamKey:     sKey.String(),
-			TargetSegment: req.SegmentIndex,
-			Seq:           s.nextPeerEventSeq(),
-		}
-		if sess != nil {
-			ev.Gen = sess.gen
-		}
-		preemptEv = &ev
+	if retired || intentAdvanced {
+		preemptEv = s.newPeerDetachEventLocked(req.SessionID, lane, req.IntentRevision, sKey, req.SegmentIndex)
 	}
 	s.mu.Unlock()
 
@@ -868,47 +882,78 @@ func (s *Scheduler) clearPendingStartLocked(sess *sessionState, expectedCh chan 
 	sess.pendingStartCh = nil
 }
 
-// retireObsoleteSessionLocked detaches any obsolete active stream, pending
-// seek, or obsolete subscriptions owned by sess before coalescing onto a peer's
-// in-flight computation. Caller must hold s.mu.
-func (s *Scheduler) retireObsoleteSessionLocked(sess *sessionState, targetKey streamIdentity, targetSeg int) *seekPreemptEvent {
-	if sess == nil {
+func (s *Scheduler) newPeerDetachEventLocked(
+	sessionID int64,
+	lane string,
+	intentRev int64,
+	targetKey streamIdentity,
+	targetSeg int,
+) *seekPreemptEvent {
+	if sessionID <= 0 {
 		return nil
-	}
-	retired := sess.stream != nil || sess.pendingCount > 0 || sess.pendingStartCh != nil
-	if retired {
-		sess.gen++
-		close(sess.genCh)
-		sess.genCh = make(chan struct{})
-		s.clearPendingStartLocked(sess, nil)
-		s.detachSessionStreamLocked(sess, false, true)
-		if sess.teardownStream != nil && sess.teardownStream.slotOwner == sess {
-			sess.teardownStream.slotOwner = nil
-		}
-	}
-	if len(s.detachObsoleteSubsLocked(sess, targetKey, targetSeg)) > 0 {
-		retired = true
 	}
 	normSeg := targetSeg
 	if normSeg < 0 {
 		normSeg = 0
 	}
-	if sess.id > 0 && s.cancelObsoleteSessionPrefetchesLocked(sess.id, sess.laneKey.lane, targetKey, normSeg) {
+	return &seekPreemptEvent{
+		NodeID:         s.nodeID,
+		SessionID:      sessionID,
+		IntentRevision: intentRev,
+		Op:             bus.SeekPreemptOpDetach,
+		Lane:           lane,
+		StreamKey:      targetKey.String(),
+		TargetSegment:  normSeg,
+		Seq:            s.nextPeerEventSeq(),
+	}
+}
+
+// retireObsoleteSessionLocked detaches any obsolete active stream, pending
+// seek, or obsolete subscriptions owned by sess before coalescing onto a peer's
+// in-flight computation. Caller must hold s.mu.
+func (s *Scheduler) retireObsoleteSessionLocked(
+	sess *sessionState,
+	sessionID int64,
+	lane string,
+	targetKey streamIdentity,
+	targetSeg int,
+	intentRev int64,
+	intentAdvanced bool,
+) *seekPreemptEvent {
+	normSeg := targetSeg
+	if normSeg < 0 {
+		normSeg = 0
+	}
+	retired := false
+	if sess != nil {
+		if intentRev > sess.intentRev {
+			sess.intentRev = intentRev
+		}
+		if sess.stream != nil || sess.pendingCount > 0 || sess.pendingStartCh != nil {
+			retired = true
+			sess.gen++
+			close(sess.genCh)
+			sess.genCh = make(chan struct{})
+			s.clearPendingStartLocked(sess, nil)
+			s.detachSessionStreamLocked(sess, false, true)
+			if sess.teardownStream != nil && sess.teardownStream.slotOwner == sess {
+				sess.teardownStream.slotOwner = nil
+			}
+		}
+		if len(s.detachObsoleteSubsLocked(sess, targetKey, targetSeg, intentRev)) > 0 {
+			retired = true
+		}
+		if sess.id > 0 && s.cancelObsoleteSessionPrefetchesLocked(sess.id, sess.laneKey.lane, targetKey, normSeg, intentRev) {
+			retired = true
+		}
+		s.maybeReleaseSlotLocked(sess)
+	} else if sessionID > 0 && s.cancelObsoleteSessionPrefetchesLocked(sessionID, lane, targetKey, normSeg, intentRev) {
 		retired = true
 	}
-	s.maybeReleaseSlotLocked(sess)
-	if !retired || sess.id <= 0 {
+	if (!retired && !intentAdvanced) || sessionID <= 0 {
 		return nil
 	}
-	return &seekPreemptEvent{
-		NodeID:        s.nodeID,
-		SessionID:     sess.id,
-		Lane:          sess.laneKey.lane,
-		StreamKey:     targetKey.String(),
-		TargetSegment: normSeg,
-		Gen:           sess.gen,
-		Seq:           s.nextPeerEventSeq(),
-	}
+	return s.newPeerDetachEventLocked(sessionID, lane, intentRev, targetKey, normSeg)
 }
 
 func (s *Scheduler) notifyCacheUpdateLocked() {

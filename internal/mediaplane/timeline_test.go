@@ -67,10 +67,12 @@ func TestSharedCacheSeparatesGridSchedules(t *testing.T) {
 type hotObserver struct {
 	timeMarker
 	sessions []int64
+	intent   int64
 }
 
-func (o *hotObserver) ObserveCachedSegment(id int64, _ segcache.SegmentKey, _ string, _ []cmaf.SegmentSpec) {
+func (o *hotObserver) ObserveCachedSegmentIntent(id, intent int64, _ segcache.SegmentKey, _ string, _ []cmaf.SegmentSpec) {
 	o.sessions = append(o.sessions, id)
+	o.intent = intent
 }
 
 func TestWarmSegmentOnlyCommitsUserDemand(t *testing.T) {
@@ -96,12 +98,12 @@ func TestWarmSegmentOnlyCommitsUserDemand(t *testing.T) {
 		r := httptest.NewRequest(tc.method, "/", nil)
 		r.Header.Set("Sec-Purpose", tc.purpose)
 		w := httptest.NewRecorder()
-		err := svc.serveTranscodedCMAFSegment(r.Context(), w, r, transcodedCMAFSegmentParams{sessionID: 1234, mode: TranscodeModeWindowCMAF, key: key, segIndex: tc.index, buildReq: func(context.Context) (TranscodeRequest, error) { panic("warm demand touched origin") }})
+		err := svc.serveTranscodedCMAFSegment(r.Context(), w, r, transcodedCMAFSegmentParams{sessionID: 1234, intentRevision: 7, mode: TranscodeModeWindowCMAF, key: key, segIndex: tc.index, buildReq: func(context.Context) (TranscodeRequest, error) { panic("warm demand touched origin") }})
 		if err != nil || w.Header().Get(headerGobyCache) != "HIT" {
 			t.Fatalf("warm hit: %v", err)
 		}
 	}
-	if len(observer.sessions) != 1 || observer.sessions[0] != 1234 {
+	if len(observer.sessions) != 1 || observer.sessions[0] != 1234 || observer.intent != 7 {
 		t.Fatalf("unexpected demand %+v", observer.sessions)
 	}
 }

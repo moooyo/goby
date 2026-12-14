@@ -12,6 +12,11 @@ const DefaultDecisionLogCapacity = 256
 // DecisionTrace captures a structured, protocol-neutral audit record of one
 // playback.Plan decision for diagnostics and observability.
 type DecisionTrace struct {
+	PlaybackID       int64            `json:"playback_id,string,omitempty"`
+	IntentRevision   int64            `json:"intent_revision,omitempty"`
+	VideoRoute       string           `json:"observed_video_route,omitempty"`
+	AudioRoute       string           `json:"observed_audio_route,omitempty"`
+	Presented        bool             `json:"presented,omitempty"`
 	ShadowAssetID    int64            `json:"shadow_asset_id,omitempty"`
 	ShadowTier       DeliveryTier     `json:"shadow_tier,omitempty"`
 	VideoAction      TrackAction      `json:"video_action,omitempty"`
@@ -51,16 +56,22 @@ type DecisionSummary struct {
 	ByReason   map[string]int64 `json:"by_reason"`
 }
 
-// DecisionLog is a thread-safe bounded ring buffer retaining recent playback
-// decision traces alongside cumulative tier and transcode reason counters.
+type decisionKey struct{ playbackID, intent, assetID int64 }
+
+func (t DecisionTrace) key() decisionKey {
+	return decisionKey{t.PlaybackID, t.IntentRevision, t.AssetID}
+}
+
+// DecisionLog bounds both planning traces and their execution lookup index.
 type DecisionLog struct {
-	mu       sync.RWMutex
-	ring     []DecisionTrace
-	head     int
-	count    int
-	total    int64
-	byTier   map[string]int64
-	byReason map[string]int64
+	byInstance map[decisionKey]int
+	mu         sync.RWMutex
+	ring       []DecisionTrace
+	head       int
+	count      int
+	total      int64
+	byTier     map[string]int64
+	byReason   map[string]int64
 }
 
 // NewDecisionLog creates a DecisionLog retaining up to capacity recent traces.
@@ -90,6 +101,15 @@ func (l *DecisionLog) Record(trace DecisionTrace) {
 		capN = DefaultDecisionLogCapacity
 		l.ring = make([]DecisionTrace, capN)
 	}
+	if old := l.ring[l.head]; old.PlaybackID > 0 && l.byInstance[old.key()] == l.head {
+		delete(l.byInstance, old.key())
+	}
+	if trace.PlaybackID > 0 {
+		if l.byInstance == nil {
+			l.byInstance = make(map[decisionKey]int)
+		}
+		l.byInstance[trace.key()] = l.head
+	}
 	l.ring[l.head] = trace
 	l.head = (l.head + 1) % capN
 	if l.count < capN {
@@ -109,6 +129,43 @@ func (l *DecisionLog) Record(trace DecisionTrace) {
 	if trace.TranscodeReason != "" {
 		l.byReason[trace.TranscodeReason]++
 	}
+}
+
+// Observe records only what this node witnessed. A served route does not
+// establish hardware execution, nor does it prove the client presented a frame.
+func (l *DecisionLog) Observe(playbackID, intent, assetID int64, video, audio string, presented bool) {
+	if l == nil || playbackID <= 0 {
+		return
+	}
+	key := decisionKey{playbackID, intent, assetID}
+	// A steady stream repeats the same observation for every segment. Avoid
+	// serializing those reads behind an exclusive lock or writing the ring.
+	l.mu.RLock()
+	idx, ok := l.byInstance[key]
+	if !ok {
+		l.mu.RUnlock()
+		return
+	}
+	trace := &l.ring[idx]
+	changed := (video != "" && trace.VideoRoute != video) || (audio != "" && trace.AudioRoute != audio) || (presented && !trace.Presented)
+	l.mu.RUnlock()
+	if !changed {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	idx, ok = l.byInstance[key]
+	if !ok {
+		return
+	}
+	t := &l.ring[idx]
+	if video != "" {
+		t.VideoRoute = video
+	}
+	if audio != "" {
+		t.AudioRoute = audio
+	}
+	t.Presented = t.Presented || presented
 }
 
 // Recent returns up to limit most recent traces in newest-first order.

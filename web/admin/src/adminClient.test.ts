@@ -1282,6 +1282,60 @@ test('AdminClient covers uploadItemArtwork and deleteItemArtwork endpoints', asy
   assert.equal(calls[1].url, '/admin/v1/items/42/artwork/poster');
 });
 
+test('AdminClient fetches read-only GET /admin/v1/recovery/readiness', async () => {
+  const { fetchImpl, calls } = createMockFetch((call) => {
+    if (call.method === 'GET' && call.url === '/admin/v1/recovery/readiness') {
+      return {
+        body: {
+          node_id: 'goby-node-1',
+          checked_at: '2026-12-15T12:00:00Z',
+          health_status: 'ok',
+          online_restore_supported: false,
+          backup_format: 'goby.backup.v1',
+          blob_store_configured: true,
+          active_streams: 2,
+          active_workers: 1,
+          jobs_queued: 0,
+          jobs_running: 1,
+          jobs_failed: 0,
+          libraries_count: 3,
+          users_count: 5,
+          revocation_stale: false,
+          search: {
+            available: true,
+            ready: true,
+            rebuilding: false,
+            degraded: false,
+            last_seq: 1024,
+            visibility_lag_seconds: 0.15,
+          },
+          key_ring: {
+            configured: true,
+            ticket_active_epoch: 2,
+            ticket_key_count: 2,
+            worker_active_epoch: 1,
+            worker_key_count: 1,
+          },
+        },
+      };
+    }
+    return { status: 404 };
+  });
+
+  const client = new AdminClient('', fetchImpl);
+  client.setSession('adm-token');
+
+  const readiness = await client.getRecoveryReadiness();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].method, 'GET');
+  assert.equal(calls[0].url, '/admin/v1/recovery/readiness');
+  assert.equal(calls[0].headers.Authorization, 'Bearer adm-token');
+  assert.equal(readiness.online_restore_supported, false);
+  assert.equal(readiness.backup_format, 'goby.backup.v1');
+  assert.equal(readiness.search.last_seq, 1024);
+  assert.equal(readiness.key_ring.ticket_active_epoch, 2);
+});
+
 test('web/admin/src contains zero browser-storage secret writes and zero legacy protocol leakage', () => {
   const srcRoot = dirname(fileURLToPath(import.meta.url));
   const files: string[] = [];

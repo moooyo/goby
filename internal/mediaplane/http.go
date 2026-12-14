@@ -85,6 +85,12 @@ func (s *Service) authorizeAssetRequest(r *http.Request) (ticket.Claims, int64, 
 	return claims, assetID, nil
 }
 
+func (s *Service) observeRoute(r *http.Request, claims ticket.Claims, video, audio string) {
+	if r.Method == http.MethodGet && !claims.WorkerSource && r.Context().Err() == nil {
+		s.diagnostics.Observe(claims.PlaybackID, claims.IntentRevision, claims.AssetID, video, audio, false)
+	}
+}
+
 func (s *Service) handleDirect(w http.ResponseWriter, r *http.Request) {
 	claims, assetID, err := s.authorizeAssetRequest(r)
 	if err != nil {
@@ -107,6 +113,8 @@ func (s *Service) handleDirect(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.ServeDirect(r.Context(), w, r, assetID); err != nil {
 		writeError(w, err)
+	} else {
+		s.observeRoute(r, claims, "file", "")
 	}
 }
 
@@ -175,6 +183,8 @@ func (s *Service) handleRemuxSegment(w http.ResponseWriter, r *http.Request) {
 		}
 		if err := s.ServeRemuxRawAudioSegment(withRequestClaims(r.Context(), claims), w, r, assetID, track, segIdx); err != nil {
 			writeError(w, err)
+		} else {
+			s.observeRoute(r, claims, "", "raw audio")
 		}
 		return
 	}
@@ -193,6 +203,12 @@ func (s *Service) handleRemuxSegment(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.ServeRemuxSegment(withRequestClaims(r.Context(), claims), w, r, assetID, track, segIdx); err != nil {
 		writeError(w, err)
+	} else {
+		if track == "video" {
+			s.observeRoute(r, claims, "remux", "")
+		} else {
+			s.observeRoute(r, claims, "", "remux")
+		}
 	}
 }
 
@@ -257,6 +273,8 @@ func (s *Service) handleHybridAudioSegment(w http.ResponseWriter, r *http.Reques
 	}
 	if err := s.ServeHybridAudioSegment(withRequestClaims(r.Context(), claims), w, r, claims, assetID, profile, track, segIdx); err != nil {
 		writeError(w, err)
+	} else {
+		s.observeRoute(r, claims, "", "transcode")
 	}
 }
 
@@ -325,6 +343,8 @@ func (s *Service) handleTranscodeSegment(w http.ResponseWriter, r *http.Request)
 	defer release()
 	if err := s.ServeTranscodeSegment(withRequestClaims(r.Context(), claims), w, r, claims, assetID, profile, segIdx); err != nil {
 		writeError(w, err)
+	} else {
+		s.observeRoute(r, claims, "transcode", "")
 	}
 }
 

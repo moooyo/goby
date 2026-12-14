@@ -48,6 +48,7 @@ type Claims struct {
 	UserID         int64  `json:"u"`
 	SessionID      int64  `json:"s"`
 	PlaybackID     int64  `json:"pi,omitempty"`
+	IntentRevision int64  `json:"ir,omitempty"`
 	GridMS         int64  `json:"gm,omitempty"`
 	FixedAudioGrid bool   `json:"fg,omitempty"`
 	AssetID        int64  `json:"a"`
@@ -393,7 +394,7 @@ func IsValidPrefix(prefix string) bool {
 }
 
 func isValidGrantClaims(c Claims) bool {
-	if c.PlaybackID < 0 || c.GridMS < 0 || c.AuthGen < 0 || c.MaxVideoWidth < 0 || c.MaxVideoHeight < 0 || c.MaxBitrateBPS < 0 {
+	if c.PlaybackID < 0 || c.IntentRevision < 0 || c.GridMS < 0 || c.AuthGen < 0 || c.MaxVideoWidth < 0 || c.MaxVideoHeight < 0 || c.MaxBitrateBPS < 0 {
 		return false
 	}
 	if c.SegmentStartMS < 0 || c.SegmentEndMS < 0 {

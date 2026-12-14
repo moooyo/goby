@@ -93,20 +93,21 @@ func (s *Service) resolveGridSeekSegmentIndex(durationMS, fromMS int64) int {
 }
 
 type cachedDemandObserver interface {
-	ObserveCachedSegment(sessionID int64, key segcache.SegmentKey, mode string, schedule []cmaf.SegmentSpec)
+	ObserveCachedSegmentIntent(sessionID, intentRevision int64, key segcache.SegmentKey, mode string, schedule []cmaf.SegmentSpec)
 }
 
 type transcodedCMAFSegmentParams struct {
-	sessionID    int64
-	mode         string
-	schedule     []cmaf.SegmentSpec
-	key          segcache.SegmentKey
-	contentType  string
-	cacheControl string
-	segIndex     int
-	segCount     int
-	segEndMS     int64
-	buildReq     func(context.Context) (TranscodeRequest, error)
+	sessionID      int64
+	intentRevision int64
+	mode           string
+	schedule       []cmaf.SegmentSpec
+	key            segcache.SegmentKey
+	contentType    string
+	cacheControl   string
+	segIndex       int
+	segCount       int
+	segEndMS       int64
+	buildReq       func(context.Context) (TranscodeRequest, error)
 }
 
 // serveTranscodedCMAFSegment unifies Tier 2 Hybrid Audio and Tier 3 Windowed
@@ -126,7 +127,7 @@ func (s *Service) serveTranscodedCMAFSegment(
 	if s.segments != nil {
 		if data, hitErr := s.segments.Get(ctx, p.key); hitErr == nil {
 			if observer, ok := s.transcoder.(cachedDemandObserver); ok && p.sessionID > 0 && p.segIndex >= 0 && r != nil && r.Method == http.MethodGet && ctx.Err() == nil && r.Header.Get("Purpose") != "prefetch" && r.Header.Get("Sec-Purpose") != "prefetch" {
-				observer.ObserveCachedSegment(p.sessionID, p.key, p.mode, p.schedule)
+				observer.ObserveCachedSegmentIntent(p.sessionID, p.intentRevision, p.key, p.mode, p.schedule)
 			}
 			setCMAFSegmentHeaders(w, "HIT", p.segIndex, p.segCount, p.segEndMS)
 			writeBytesResponse(w, r, p.contentType, p.cacheControl, data)
@@ -268,6 +269,46 @@ func (s *Service) ServeRemuxSegment(ctx context.Context, w http.ResponseWriter, 
 		Track:         canonicalTrack,
 		Index:         physicalIdx,
 	}
+	ct := contentTypeISOSegment
+	if !isVideo {
+		ct = contentTypeMP4Audio
+	}
+	cc := cacheControlImmutable
+	if isSeekAlias {
+		cc = cacheControlNoStore
+	}
+	relEndMS := max(min(segments[segIndex].EndMS, win.endMS)-win.startMS, int64(0))
+
+	// Warm L1 RAM fast path: bypass admission stats locks and sample-table
+	// estimation on hot hits without issuing any remote L2 lookup on misses.
+	if data, hit := segcache.GetResident(s.segments, key); hit {
+		setCMAFSegmentHeaders(w, "HIT", segIndex, len(segments), relEndMS)
+		writeBytesResponse(w, r, ct, cc, data)
+		return nil
+	}
+
+	admissionLimit := s.remuxAdmissionLimit
+	useCached, knownExceeds := s.shouldUseCachedRemuxPath(cached.index, isVideo, audioPos, segSpec, admissionLimit)
+	if !useCached {
+		return s.serveRemuxSegmentStreaming(ctx, w, r, remuxStreamParams{
+			asset:          asset,
+			cached:         cached,
+			key:            key,
+			isVideo:        isVideo,
+			audioPos:       audioPos,
+			segSpec:        segSpec,
+			physicalIdx:    physicalIdx,
+			segIndex:       segIndex,
+			segCount:       len(segments),
+			relEndMS:       relEndMS,
+			isSeekAlias:    isSeekAlias,
+			contentType:    ct,
+			cacheControl:   cc,
+			admissionLimit: admissionLimit,
+			knownExceeds:   knownExceeds,
+		})
+	}
+
 	cacheHit := true
 	var computedBackend storage.Backend
 	data, err := s.segments.GetOrCompute(ctx, key, func(computeCtx context.Context) ([]byte, error) {
@@ -277,33 +318,16 @@ func (s *Service) ServeRemuxSegment(ctx context.Context, w http.ResponseWriter, 
 			return nil, beErr
 		}
 		computedBackend = backend
-		seq := uint32(physicalIdx + 1)
-		if cached.index.Container == "mkv" && s.blockCache != nil {
-			ra := s.newMKVReaderAt(computeCtx, backend, asset)
-			defer func() { _ = ra.Close() }()
-			if isVideo {
-				return cached.index.BuildVideoMediaSegment(ra, seq, segSpec)
-			}
-			return cached.index.BuildAudioMediaSegment(ra, audioPos, seq, segSpec)
-		}
-		if s.blockCache != nil {
-			bcra := s.blockCache.WrapLazyReaderAt(computeCtx, asset.AssetID, asset.MediaRevision, asset.FileSize, backend, asset.RelPath)
-			defer func() { _ = bcra.Close() }()
-			policy := cmaf.RemoteCoalescePolicy()
-			if isVideo {
-				return cached.index.BuildVideoMediaSegmentWithPolicy(bcra, seq, segSpec, policy)
-			}
-			return cached.index.BuildAudioMediaSegmentWithPolicy(bcra, audioPos, seq, segSpec, policy)
-		}
-		ra, _, openErr := backend.OpenReaderAt(computeCtx, asset.RelPath)
+		ra, policy, closeRA, openErr := s.openRemuxReaderAt(computeCtx, backend, asset, cached.index.Container)
 		if openErr != nil {
-			return nil, mapStorageError(openErr)
+			return nil, openErr
 		}
-		defer func() { _ = ra.Close() }()
+		defer closeRA()
+		seq := uint32(physicalIdx + 1)
 		if isVideo {
-			return cached.index.BuildVideoMediaSegment(ra, seq, segSpec)
+			return cached.index.BuildVideoMediaSegmentWithPolicy(ra, seq, segSpec, policy)
 		}
-		return cached.index.BuildAudioMediaSegment(ra, audioPos, seq, segSpec)
+		return cached.index.BuildAudioMediaSegmentWithPolicy(ra, audioPos, seq, segSpec, policy)
 	})
 	if err != nil {
 		return err
@@ -317,19 +341,10 @@ func (s *Service) ServeRemuxSegment(ctx context.Context, w http.ResponseWriter, 
 		}
 	}
 
-	ct := contentTypeISOSegment
-	if !isVideo {
-		ct = contentTypeMP4Audio
-	}
-	cc := cacheControlImmutable
-	if isSeekAlias {
-		cc = cacheControlNoStore
-	}
 	status := "HIT"
 	if !cacheHit {
 		status = "MISS"
 	}
-	relEndMS := max(min(segments[segIndex].EndMS, win.endMS)-win.startMS, int64(0))
 	setCMAFSegmentHeaders(w, status, segIndex, len(segments), relEndMS)
 	writeBytesResponse(w, r, ct, cc, data)
 	return nil
@@ -382,6 +397,40 @@ func (s *Service) ServeRemuxRawAudioSegment(ctx context.Context, w http.Response
 		Track:         canonicalTrack,
 		Index:         physicalIdx,
 	}
+	cc := cacheControlImmutable
+	if isSeekAlias {
+		cc = cacheControlNoStore
+	}
+	relEndMS := max(int64(0), min(segments[segIndex].EndMS, win.endMS)-win.startMS)
+
+	// Warm L1 RAM fast path: serve resident GBRA segments with zero stats locks
+	// or sample-table scanning and zero remote L2 lookups on misses.
+	if data, hit := segcache.GetResident(s.segments, key); hit {
+		setCMAFSegmentHeaders(w, "HIT", segIndex, len(segments), relEndMS)
+		writeBytesResponse(w, r, "application/vnd.goby.raw-audio", cc, data)
+		return nil
+	}
+
+	admissionLimit := s.remuxAdmissionLimit
+	useCached, knownExceeds := s.shouldUseCachedRawAudioPath(cached.index, audioPos, segSpec, admissionLimit)
+	if !useCached {
+		return s.serveRemuxRawAudioStreaming(ctx, w, r, remuxRawAudioStreamParams{
+			asset:          asset,
+			cached:         cached,
+			key:            key,
+			audioPos:       audioPos,
+			segSpec:        segSpec,
+			physicalIdx:    physicalIdx,
+			segIndex:       segIndex,
+			segCount:       len(segments),
+			relEndMS:       relEndMS,
+			isSeekAlias:    isSeekAlias,
+			cacheControl:   cc,
+			admissionLimit: admissionLimit,
+			knownExceeds:   knownExceeds,
+		})
+	}
+
 	cacheHit := true
 	var computedBackend storage.Backend
 	data, err := s.segments.GetOrCompute(ctx, key, func(computeCtx context.Context) ([]byte, error) {
@@ -391,22 +440,12 @@ func (s *Service) ServeRemuxRawAudioSegment(ctx context.Context, w http.Response
 			return nil, beErr
 		}
 		computedBackend = backend
-		if cached.index.Container == "mkv" && s.blockCache != nil {
-			ra := s.newMKVReaderAt(computeCtx, backend, asset)
-			defer func() { _ = ra.Close() }()
-			return cached.index.BuildRawAudioSegment(ra, audioPos, segSpec)
-		}
-		if s.blockCache != nil {
-			bcra := s.blockCache.WrapLazyReaderAt(computeCtx, asset.AssetID, asset.MediaRevision, asset.FileSize, backend, asset.RelPath)
-			defer func() { _ = bcra.Close() }()
-			return cached.index.BuildRawAudioSegmentWithPolicy(bcra, audioPos, segSpec, cmaf.RemoteCoalescePolicy())
-		}
-		ra, _, openErr := backend.OpenReaderAt(computeCtx, asset.RelPath)
+		ra, policy, closeRA, openErr := s.openRemuxReaderAt(computeCtx, backend, asset, cached.index.Container)
 		if openErr != nil {
-			return nil, mapStorageError(openErr)
+			return nil, openErr
 		}
-		defer func() { _ = ra.Close() }()
-		return cached.index.BuildRawAudioSegment(ra, audioPos, segSpec)
+		defer closeRA()
+		return cached.index.BuildRawAudioSegmentWithPolicy(ra, audioPos, segSpec, policy)
 	})
 	if err != nil {
 		return err
@@ -418,15 +457,10 @@ func (s *Service) ServeRemuxRawAudioSegment(ctx context.Context, w http.Response
 		}
 	}
 
-	cc := cacheControlImmutable
-	if isSeekAlias {
-		cc = cacheControlNoStore
-	}
 	status := "HIT"
 	if !cacheHit {
 		status = "MISS"
 	}
-	relEndMS := max(int64(0), min(segments[segIndex].EndMS, win.endMS)-win.startMS)
 	setCMAFSegmentHeaders(w, status, segIndex, len(segments), relEndMS)
 	writeBytesResponse(w, r, "application/vnd.goby.raw-audio", cc, data)
 	return nil
@@ -572,7 +606,7 @@ func (s *Service) ServeHybridAudioSegment(
 	}
 
 	return s.serveTranscodedCMAFSegment(ctx, w, r, transcodedCMAFSegmentParams{
-		sessionID: claims.PlaybackSession(), mode: TranscodeModeAudioCMAF, schedule: schedule,
+		sessionID: claims.PlaybackSession(), intentRevision: claims.IntentRevision, mode: TranscodeModeAudioCMAF, schedule: schedule,
 		key:          key,
 		contentType:  contentTypeMP4Audio,
 		cacheControl: cc,
@@ -681,7 +715,7 @@ func (s *Service) ServeTranscodeSegment(
 	}
 
 	return s.serveTranscodedCMAFSegment(ctx, w, r, transcodedCMAFSegmentParams{
-		sessionID: claims.PlaybackSession(), mode: TranscodeModeWindowCMAF,
+		sessionID: claims.PlaybackSession(), intentRevision: claims.IntentRevision, mode: TranscodeModeWindowCMAF,
 		key:          key,
 		contentType:  ct,
 		cacheControl: cc,

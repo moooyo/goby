@@ -143,9 +143,7 @@ export function usePlayerTransport({
     (deltaMs: number, showHud = false) => {
       const video = videoRef.current;
       if (!video) return;
-      const nextSec = controller.toElementSec(controller.toPresentationMs(video.currentTime) + deltaMs);
-      video.currentTime = nextSec;
-      controller.recordPositionMs(controller.toPresentationMs(nextSec));
+      controller.seekPresentation(video, controller.toPresentationMs(video.currentTime) + deltaMs);
       if (showHud) {
         const sec = Math.round(deltaMs / 1000);
         flashHud(sec > 0 ? `+${sec}s` : `${sec}s`, sec > 0 ? 'skipForward' : 'restart');
