@@ -78,6 +78,26 @@ export function resolveNativeFallbackAction(params: {
   };
 }
 
+export function shouldRefreshExpiredPlaybackSession(params: {
+  readonly httpStatus?: number;
+  readonly expiresAtUnixMs?: number;
+  readonly alreadyRefreshed: boolean;
+  readonly nowMs?: number;
+}): boolean {
+  if (params.alreadyRefreshed) return false;
+  if (params.httpStatus !== 401 && params.httpStatus !== 403) return false;
+  if (
+    typeof params.expiresAtUnixMs !== 'number' ||
+    !Number.isFinite(params.expiresAtUnixMs) ||
+    params.expiresAtUnixMs <= 0
+  ) {
+    return false;
+  }
+  const now = params.nowMs ?? Date.now();
+  // Refresh transparently when the signed media ticket has expired (with 5s clock skew margin).
+  return now >= params.expiresAtUnixMs - 5_000;
+}
+
 /**
  * Computes the next resume target when retrying or renegotiating a playback session.
  * Retrying a failed initial session start preserves `currentResumeTargetMs` (typically

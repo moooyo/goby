@@ -1,7 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { NativeStreamVideoVariantDTO } from '../../../../shared/nativeSdk.ts';
-import { ThroughputAbrController } from './abr.ts';
+import {
+  clearPersistedAbrBandwidth,
+  loadPersistedAbrBandwidthBps,
+  savePersistedAbrBandwidthBps,
+  ThroughputAbrController,
+} from './abr.ts';
 
 const LADDER: NativeStreamVideoVariantDTO[] = [
   { id: '1080p-8m', label: '1080p-8m', width: 1920, height: 1080, bitrate_bps: 8_000_000, codec: 'avc1.640028', init_url: '/v0/init.mp4', segment_url_template: '/v0/seg/{index}.m4s' },
@@ -70,4 +75,42 @@ test('ABR ignores cold encoder-paced samples and sub-25ms kernel-buffer spikes, 
   assert.ok(abr.getEstimatedBandwidthBps() < 3_000_000);
   assert.equal(abr.chooseVariant(LADDER, 0, 8.0, 5000), 0); // streak 1
   assert.equal(abr.chooseVariant(LADDER, 0, 8.0, 6000), 2); // streak 2 -> 480p
+});
+
+test('ABR aggregates fast-LAN sub-25ms cached bursts so downgraded streams can recover upward', () => {
+  const abr = new ThroughputAbrController();
+  // Downgrade first on slow transfers (~2 Mbps).
+  for (let i = 0; i < 4; i += 1) {
+    abr.recordSample(250_000, 1000, { cached: true });
+  }
+  assert.equal(abr.chooseVariant(LADDER, 0, 8.0, 1000), 0);
+  assert.equal(abr.chooseVariant(LADDER, 0, 8.0, 2000), 2);
+  abr.markSwitched(2000);
+
+  // Subsequent fast-LAN hits finish in 10ms each (each < 25ms minSampleMs).
+  // Aggregating across consecutive hits must pull EWMA back up and step up after cooldown.
+  for (let i = 0; i < 12; i += 1) {
+    abr.recordSample(1_500_000, 10, { cached: true });
+  }
+  assert.ok(abr.getEstimatedBandwidthBps() > 15_000_000);
+  assert.equal(abr.chooseVariant(LADDER, 2, 14.0, 12_000), 1);
+});
+
+test('ABR persisted EWMA decays over time and seeds new instances cleanly', () => {
+  clearPersistedAbrBandwidth();
+  const t0 = 1_700_000_000_000;
+  savePersistedAbrBandwidthBps(40_000_000, t0);
+  assert.equal(loadPersistedAbrBandwidthBps(t0), 40_000_000);
+  const after15m = loadPersistedAbrBandwidthBps(t0 + 15 * 60_000);
+  assert.ok(after15m > 30_000_000 && after15m < 36_000_000);
+  assert.equal(loadPersistedAbrBandwidthBps(t0 + 61 * 60_000), 0);
+
+  const abr = new ThroughputAbrController();
+  abr.seedBandwidthBps(25_000_000);
+  assert.equal(abr.getEstimatedBandwidthBps(), 25_000_000);
+  // Seeded samples=1 still requires at least 1 live sample before switching.
+  assert.equal(abr.chooseVariant(LADDER, 2, 14.0, 20_000), 2);
+  abr.recordSample(3_000_000, 1000, { cached: true });
+  assert.equal(abr.chooseVariant(LADDER, 2, 14.0, 20_000), 1);
+  clearPersistedAbrBandwidth();
 });

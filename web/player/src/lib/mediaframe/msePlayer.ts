@@ -4,7 +4,11 @@ import type {
   NativeStreamTrackDTO,
   NativeStreamVideoVariantDTO,
 } from '../../../../shared/nativeSdk.ts';
-import { ThroughputAbrController } from './abr.ts';
+import {
+  loadPersistedAbrBandwidthBps,
+  savePersistedAbrBandwidthBps,
+  ThroughputAbrController,
+} from './abr.ts';
 import { CmafFrameError, CmafFragmentFramer } from './cmafFramer.ts';
 import {
   acquireSharedWasmAudioDecoder,
@@ -47,8 +51,10 @@ export interface NativeMediaFramePlayerOptions {
   onVideoVariantChanged?: (variant: NativeStreamVideoVariantDTO, index: number) => void;
   onAudioTrackChanged?: (track: NativeStreamAudioTrackDTO) => void;
   onFallback?: (reason: string, detail?: NativeFallbackDetail) => void;
-  onError?: (message: string) => void;
+  onError?: (message: string, detail?: NativeFallbackDetail) => void;
   wasmAudioDecoder?: WasmAudioDecoder;
+  /** Optional debounce window (ms) for coalescing rapid consecutive unbuffered seeks. */
+  rapidSeekDebounceMs?: number;
 }
 
 function trackMimeType(kind: 'video' | 'audio', codec: string): string {
@@ -172,16 +178,20 @@ export class NativeMediaFramePlayer {
   private static readonly MAX_GAP_JUMP_SEC = 1.5;
   private static readonly GAP_JUMP_NUDGE_SEC = 0.01;
   private static readonly GAP_JUMP_COOLDOWN_MS = 500;
+  private static readonly RAPID_SEEK_BURST_WINDOW_MS = 180;
+  private static readonly DEFAULT_RAPID_SEEK_DEBOUNCE_MS = 90;
+  private static readonly ONLINE_WAIT_TIMEOUT_MS = 30_000;
 
   private readonly video: HTMLVideoElement;
   private readonly manifest: NativeStreamManifestDTO;
   private readonly resolveUrl: (rawPath: string) => string;
   private readonly startSec: number;
+  private readonly rapidSeekDebounceMs: number;
   private readonly onReady?: () => void;
   private readonly onVideoVariantChanged?: (variant: NativeStreamVideoVariantDTO, index: number) => void;
   private readonly onAudioTrackChanged?: (track: NativeStreamAudioTrackDTO) => void;
   private readonly onFallback?: (reason: string, detail?: NativeFallbackDetail) => void;
-  private readonly onError?: (message: string) => void;
+  private readonly onError?: (message: string, detail?: NativeFallbackDetail) => void;
   private wasmAudio: WasmAudioDecoder | null = null;
   private readonly usesPooledWasmAudio: boolean;
   private readonly engine: DetectedMseEngine;
@@ -207,6 +217,9 @@ export class NativeMediaFramePlayer {
   private lastGapJumpAtMs = -Infinity;
   private stallPendingGapCheck = false;
   private mmsStreamingAllowed = true;
+  private lastUnbufferedSeekAtMs = -Infinity;
+  private seekDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private pendingDebouncedSeekSec: number | null = null;
 
   // Tighter buffer bounds for ManagedMediaSource (iOS Safari memory budget).
   // bufferAheadSec shrinks dynamically under QuotaExceededError pressure.
@@ -219,6 +232,10 @@ export class NativeMediaFramePlayer {
     this.manifest = opts.manifest;
     this.resolveUrl = opts.resolveUrl;
     this.startSec = Math.max(0, opts.startSec ?? 0);
+    this.rapidSeekDebounceMs = Math.max(
+      0,
+      opts.rapidSeekDebounceMs ?? NativeMediaFramePlayer.DEFAULT_RAPID_SEEK_DEBOUNCE_MS,
+    );
     this.onReady = opts.onReady;
     this.onVideoVariantChanged = opts.onVideoVariantChanged;
     this.onAudioTrackChanged = opts.onAudioTrackChanged;
@@ -260,6 +277,14 @@ export class NativeMediaFramePlayer {
       this.evictBehindSec = 30;
       this.bufferAheadSec = 45;
       this.resumeBufferAheadSec = 20;
+    }
+
+    // Seed ABR with decayed cross-episode EWMA when running in a browser session.
+    if (typeof sessionStorage !== 'undefined') {
+      const persistedBps = loadPersistedAbrBandwidthBps();
+      if (persistedBps > 0) {
+        this.abr.seedBandwidthBps(persistedBps);
+      }
     }
   }
 
@@ -470,6 +495,11 @@ export class NativeMediaFramePlayer {
     this.pendingInitialSeekSec = null;
     this.lastGapJumpTarget = null;
     this.stallPendingGapCheck = false;
+    this.pendingDebouncedSeekSec = null;
+    if (this.seekDebounceTimer !== null) {
+      clearTimeout(this.seekDebounceTimer);
+      this.seekDebounceTimer = null;
+    }
     this.abortAllPrefetches();
 
     this.video.removeEventListener('seeking', this.handleVideoSeeking);
@@ -510,6 +540,8 @@ export class NativeMediaFramePlayer {
 
     if (this.engine.kind === 'managed') {
       this.video.srcObject = null;
+      // Restore remote playback so AirPlay works if caller falls back to native Safari HLS.
+      this.video.disableRemotePlayback = false;
     }
     if (this.objectUrl) {
       URL.revokeObjectURL(this.objectUrl);
@@ -534,7 +566,7 @@ export class NativeMediaFramePlayer {
     return this.wasmAudio;
   }
 
-  private applyVideoVariantIndex(idx: number): boolean {
+  private applyVideoVariantIndex(idx: number, isAutoUpgrade = false): boolean {
     const variant = this.videoVariants[idx];
     const videoPipeline = this.tracks.find((t) => t.kind === 'video');
     if (!variant || !videoPipeline) return false;
@@ -548,8 +580,13 @@ export class NativeMediaFramePlayer {
     this.activeVideoVariantIdx = idx;
     this.abr.markSwitched(performance.now());
     const nowSec = Math.max(0, this.video.currentTime);
-    // Keep ~0.4s ahead so playback glides seamlessly into the new rung's IDR.
-    const replaceFromSec = nowSec + 0.4;
+    const aheadSec = this.bufferedAheadSec(videoPipeline);
+    // On conservative ABR upgrades, preserve a 1.2s-3.5s buffered cushion and
+    // transition cleanly at the upcoming boundary instead of flushing at +0.4s.
+    const replaceFromSec = isAutoUpgrade
+      ? nowSec + Math.min(3.5, Math.max(1.2, aheadSec - 0.5))
+      : nowSec + 0.4;
+    const pullFromSec = isAutoUpgrade ? replaceFromSec : nowSec;
     this.restartSingleTrack(
       videoPipeline,
       {
@@ -559,7 +596,7 @@ export class NativeMediaFramePlayer {
         seek_url_template: variant.seek_url_template,
       },
       nextMime,
-      Math.round(nowSec * 1000),
+      Math.round(pullFromSec * 1000),
       replaceFromSec,
     );
     this.onVideoVariantChanged?.(variant, idx);
@@ -830,15 +867,60 @@ export class NativeMediaFramePlayer {
     this.lastGapJumpTarget = null;
     this.stallPendingGapCheck = false;
     if (this.isTimeBufferedInAllTracks(targetSec)) {
+      if (this.seekDebounceTimer !== null) {
+        clearTimeout(this.seekDebounceTimer);
+        this.seekDebounceTimer = null;
+        this.pendingDebouncedSeekSec = null;
+      }
       return;
     }
+
+    const nowMs = performance.now();
+    const isRapidBurst =
+      this.rapidSeekDebounceMs > 0 &&
+      (this.seekDebounceTimer !== null ||
+        nowMs - this.lastUnbufferedSeekAtMs < NativeMediaFramePlayer.RAPID_SEEK_BURST_WINDOW_MS);
+    this.lastUnbufferedSeekAtMs = nowMs;
+
+    if (isRapidBurst) {
+      // Abort in-flight requests immediately so rapid keyboard/skip taps do not
+      // pile up redundant server transcode/remux starts, then coalesce onto the final target.
+      this.pendingDebouncedSeekSec = targetSec;
+      for (const tp of this.tracks) {
+        tp.epoch += 1;
+        tp.abortController?.abort();
+        tp.abortController = null;
+      }
+      if (this.seekDebounceTimer !== null) {
+        clearTimeout(this.seekDebounceTimer);
+      }
+      this.seekDebounceTimer = setTimeout(() => {
+        this.seekDebounceTimer = null;
+        const finalTarget = this.pendingDebouncedSeekSec;
+        this.pendingDebouncedSeekSec = null;
+        if (this.destroyed || finalTarget === null) return;
+        if (this.isTimeBufferedInAllTracks(finalTarget)) return;
+        this.commitUnbufferedSeek(finalTarget);
+      }, this.rapidSeekDebounceMs);
+      return;
+    }
+
+    this.commitUnbufferedSeek(targetSec);
+  };
+
+  private commitUnbufferedSeek(targetSec: number): void {
     // Check for small leading PTS/IDR gaps on updateend even when seeking while paused.
     this.stallPendingGapCheck = true;
     const targetMs = Math.max(0, Math.round(targetSec * 1000));
-    for (const tp of this.tracks) {
-      this.restartSingleTrack(tp, tp.track, tp.mimeType, targetMs, null);
+    const hasWasmAudio = this.tracks.some((t) => Boolean(t.track.wasm_raw));
+    if (hasWasmAudio) {
+      // Bump worker epoch so queued stale GBRA transcodes are skipped immediately.
+      this.wasmAudio?.reset();
     }
-  };
+    for (const tp of this.tracks) {
+      this.restartSingleTrack(tp, tp.track, tp.mimeType, targetMs, null, targetSec);
+    }
+  }
 
   private handleVideoTimeUpdate = (): void => {
     if (this.destroyed) return;
@@ -884,6 +966,7 @@ export class NativeMediaFramePlayer {
     nextMimeType: string,
     fromMs: number,
     removeForwardFromSec: number | null,
+    evictDisjointAroundSec: number | null = null,
   ): void {
     const trackChanged =
       nextMimeType !== tp.mimeType ||
@@ -908,11 +991,32 @@ export class NativeMediaFramePlayer {
     tp.pausedForForwardBuffer = false;
     this.wakeTrackBackpressure(tp);
 
-    if (this.mediaSource?.readyState === 'open' && !tp.sourceBuffer.updating) {
-      try {
-        tp.sourceBuffer.abort();
-      } catch {
-        // Safe to ignore when SourceBuffer has no active append.
+    if (this.mediaSource?.readyState === 'open') {
+      if (!tp.sourceBuffer.updating) {
+        try {
+          tp.sourceBuffer.abort();
+        } catch {
+          // Safe to ignore when SourceBuffer has no active append.
+        }
+      } else {
+        // Queue abort so stale segment-parser state is flushed as soon as the
+        // in-progress SourceBuffer update finishes (critical on Safari MSE).
+        tp.ops.push({ kind: 'abort' });
+      }
+    }
+
+    if (evictDisjointAroundSec !== null) {
+      // Evict distant buffered islands outside the new seek window to prevent
+      // fragmented SourceBuffer memory accumulation across long-video seeks.
+      const keepStart = Math.max(0, evictDisjointAroundSec - this.evictBehindSec);
+      const keepEnd = evictDisjointAroundSec + this.bufferAheadSec;
+      const br = tp.sourceBuffer.buffered;
+      for (let i = 0; i < br.length; i += 1) {
+        const rs = br.start(i);
+        const re = br.end(i);
+        if (re < keepStart - 0.5 || rs > keepEnd + 0.5) {
+          tp.ops.push({ kind: 'remove', start: rs, end: re });
+        }
       }
     }
 
@@ -1039,6 +1143,38 @@ export class NativeMediaFramePlayer {
     });
   }
 
+  private waitForOnline(signal: AbortSignal): Promise<void> {
+    if (
+      signal.aborted ||
+      typeof window === 'undefined' ||
+      typeof navigator === 'undefined' ||
+      navigator.onLine !== false
+    ) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      const cleanup = () => {
+        clearTimeout(timer);
+        window.removeEventListener('online', onOnline);
+        signal.removeEventListener('abort', onAbort);
+      };
+      const onOnline = () => {
+        cleanup();
+        resolve();
+      };
+      const onAbort = () => {
+        cleanup();
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        cleanup();
+        resolve();
+      }, NativeMediaFramePlayer.ONLINE_WAIT_TIMEOUT_MS);
+      window.addEventListener('online', onOnline, { once: true });
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+
   private evaluateVideoAbr(
     tp: TrackPipeline,
     segBytes: number,
@@ -1049,6 +1185,12 @@ export class NativeMediaFramePlayer {
     if (tp.kind !== 'video') return false;
     if (segBytes > 0 && transferMs > 0) {
       this.abr.recordSample(segBytes, transferMs, { cached });
+      if (cached && typeof sessionStorage !== 'undefined') {
+        const est = this.abr.getEstimatedBandwidthBps();
+        if (est > 0) {
+          savePersistedAbrBandwidthBps(est);
+        }
+      }
     }
     // Cold server-side transcode misses are paced by encoder speed rather than
     // client bandwidth; never trigger ABR variant switches on MISS segments so
@@ -1062,7 +1204,8 @@ export class NativeMediaFramePlayer {
         nowMs,
       );
       if (targetIdx !== this.activeVideoVariantIdx) {
-        this.applyVideoVariantIndex(targetIdx);
+        const isAutoUpgrade = targetIdx < this.activeVideoVariantIdx;
+        this.applyVideoVariantIndex(targetIdx, isAutoUpgrade);
         return true;
       }
     }
@@ -1153,6 +1296,7 @@ export class NativeMediaFramePlayer {
             reset: wasmFirstInEpoch,
             flushEof: isLastSeg,
             needInit: !tp.initSent,
+            transferInput: true,
           });
           wasmFirstInEpoch = false;
           if (this.destroyed || myEpoch !== tp.epoch || signal.aborted) return;
@@ -1260,6 +1404,14 @@ export class NativeMediaFramePlayer {
         if (signal.aborted || this.destroyed || myEpoch !== tp.epoch) return;
         if (err instanceof Error && err.name === 'AbortError') return;
 
+        // If the browser reports offline (brief Wi-Fi/cellular handoff), wait for
+        // the 'online' event before burning the bounded retry budget.
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          await this.waitForOnline(signal);
+          if (signal.aborted || this.destroyed || myEpoch !== tp.epoch) return;
+          continue;
+        }
+
         segRetries += 1;
         const msg = err instanceof Error ? err.message : 'CMAF stream read failed';
         if (segRetries > NativeMediaFramePlayer.MAX_SEGMENT_RETRIES) {
@@ -1360,6 +1512,26 @@ export class NativeMediaFramePlayer {
           const nowSec = this.video.currentTime;
           if (this.evictBehind(tp, nowSec, 1)) {
             return; // Wait for updateend from remove().
+          }
+          // On iOS ManagedMediaSource, video and audio share a single memory pool:
+          // if the failing track has nothing behind to evict, trim sibling tracks too.
+          let evictedSibling = false;
+          for (const other of this.tracks) {
+            if (other !== tp && this.evictBehind(other, nowSec, 1)) {
+              evictedSibling = true;
+            }
+          }
+          if (evictedSibling) {
+            const retryEpoch = tp.epoch;
+            if (tp.quotaRetryTimer !== null) {
+              clearTimeout(tp.quotaRetryTimer);
+            }
+            tp.quotaRetryTimer = setTimeout(() => {
+              tp.quotaRetryTimer = null;
+              if (this.destroyed || tp.epoch !== retryEpoch) return;
+              this.drainOps(tp);
+            }, 50);
+            return;
           }
           const forwardEvictCutoff = this.evictForward(tp, nowSec, 6);
           if (forwardEvictCutoff !== null) {
@@ -1497,6 +1669,9 @@ export class NativeMediaFramePlayer {
       this.onFallback(reason, detail);
       return;
     }
-    this.onError?.(reason);
+    // Tear down all active track pipelines before surfacing a fatal error so the
+    // healthy sibling track does not keep downloading behind the error screen.
+    this.destroy();
+    this.onError?.(reason, detail);
   }
 }

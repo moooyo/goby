@@ -31,6 +31,7 @@ export type WasmAudioWorkerRequest =
   | {
       readonly id: number;
       readonly kind: 'transcode';
+      readonly epoch?: number;
       readonly gbra: ArrayBuffer;
       readonly sequenceNumber: number;
       readonly targetChannels: number;
@@ -47,6 +48,7 @@ export type WasmAudioWorkerRequest =
   | {
       readonly id: number;
       readonly kind: 'reset';
+      readonly epoch?: number;
     }
   | {
       readonly id: number;
@@ -69,6 +71,29 @@ export type WasmAudioWorkerResponse =
 let modPromise: Promise<GobyAudioWasmModule> | null = null;
 let modInstance: GobyAudioWasmModule | null = null;
 let audioCtxPtr = 0;
+let scratchPtr = 0;
+let scratchCap = 0;
+let latestEpoch = 0;
+let serialQueue: Promise<void> = Promise.resolve();
+
+function ensureScratchBuffer(mod: GobyAudioWasmModule, neededBytes: number): number {
+  if (scratchPtr && scratchCap >= neededBytes) {
+    return scratchPtr;
+  }
+  if (scratchPtr) {
+    mod._free(scratchPtr);
+    scratchPtr = 0;
+    scratchCap = 0;
+  }
+  const allocSize = Math.max(neededBytes, 64 * 1024);
+  const ptr = mod._malloc(allocSize);
+  if (!ptr) {
+    throw new Error('WASM malloc failed for GBRA segment');
+  }
+  scratchPtr = ptr;
+  scratchCap = allocSize;
+  return ptr;
+}
 
 async function ensureModule(moduleUrl = '/wasm/goby_audio.mjs'): Promise<GobyAudioWasmModule> {
   if (modInstance) return modInstance;
@@ -111,34 +136,41 @@ function handleRequest(req: WasmAudioWorkerRequest): Promise<{
     return Promise.resolve({ resp: { id: req.id, ok: true }, transfer: [] });
   }
   if (req.kind === 'destroy') {
-    if (modInstance && audioCtxPtr) {
-      modInstance._goby_audio_destroy(audioCtxPtr);
-      audioCtxPtr = 0;
+    if (modInstance) {
+      if (scratchPtr) {
+        modInstance._free(scratchPtr);
+        scratchPtr = 0;
+        scratchCap = 0;
+      }
+      if (audioCtxPtr) {
+        modInstance._goby_audio_destroy(audioCtxPtr);
+        audioCtxPtr = 0;
+      }
     }
+    return Promise.resolve({ resp: { id: req.id, ok: true }, transfer: [] });
+  }
+
+  // Drop superseded transcode requests queued before a seek/reset epoch bump.
+  if (req.epoch !== undefined && req.epoch < latestEpoch) {
     return Promise.resolve({ resp: { id: req.id, ok: true }, transfer: [] });
   }
 
   return (async () => {
     const mod = await ensureModule(req.wasmModuleUrl ?? '/wasm/goby_audio.mjs');
+    if (req.epoch !== undefined && req.epoch < latestEpoch) {
+      return { resp: { id: req.id, ok: true }, transfer: [] };
+    }
     const input = new Uint8Array(req.gbra);
-    const inPtr = mod._malloc(input.byteLength);
-    if (!inPtr) {
-      throw new Error('WASM malloc failed for GBRA segment');
-    }
-    let outLen = 0;
-    try {
-      mod.HEAPU8.set(input, inPtr);
-      outLen = mod._goby_audio_transcode_gbra(
-        audioCtxPtr,
-        inPtr,
-        input.byteLength,
-        req.targetChannels,
-        req.reset ? 1 : 0,
-        req.flushEof ? 1 : 0,
-      );
-    } finally {
-      mod._free(inPtr);
-    }
+    const inPtr = ensureScratchBuffer(mod, input.byteLength);
+    mod.HEAPU8.set(input, inPtr);
+    const outLen = mod._goby_audio_transcode_gbra(
+      audioCtxPtr,
+      inPtr,
+      input.byteLength,
+      req.targetChannels,
+      req.reset ? 1 : 0,
+      req.flushEof ? 1 : 0,
+    );
     if (outLen < 0) {
       throw new Error(`WASM audio transcode failed (code ${outLen})`);
     }
@@ -147,9 +179,11 @@ function handleRequest(req: WasmAudioWorkerRequest): Promise<{
       return { resp: { id: req.id, ok: true }, transfer: [] };
     }
 
-    // Copy out of WASM linear memory before any subsequent growth invalidates views.
-    const gbfoBytes = mod.HEAPU8.slice(outPtr, outPtr + outLen);
-    const parsed = parseGbfoResult(gbfoBytes);
+    // Parse directly from a zero-copy subarray view; buildFlacInitSegment and
+    // buildFlacMediaSegment synchronously copy bytes into fresh output buffers
+    // before any subsequent WASM call can grow or mutate linear memory.
+    const gbfoView = mod.HEAPU8.subarray(outPtr, outPtr + outLen);
+    const parsed = parseGbfoResult(gbfoView);
 
     const transfer: Transferable[] = [];
     let initBuf: ArrayBuffer | undefined;
@@ -187,12 +221,17 @@ function handleRequest(req: WasmAudioWorkerRequest): Promise<{
   })();
 }
 
-// Worker global message dispatch.
+// Worker global message dispatch — strictly serialized against the single shared
+// WASM audioCtxPtr so rapid seeks/resets can never interleave transcode calls.
 if (typeof self !== 'undefined' && typeof (self as unknown as Worker).postMessage === 'function') {
   const workerSelf = self as unknown as Worker;
   workerSelf.onmessage = (ev: MessageEvent<WasmAudioWorkerRequest>) => {
     const req = ev.data;
-    handleRequest(req)
+    if (req.kind === 'reset' && req.epoch !== undefined && req.epoch > latestEpoch) {
+      latestEpoch = req.epoch;
+    }
+    serialQueue = serialQueue
+      .then(() => handleRequest(req))
       .then(({ resp, transfer }) => {
         workerSelf.postMessage(resp, transfer);
       })

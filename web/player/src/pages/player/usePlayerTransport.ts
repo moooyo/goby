@@ -55,6 +55,10 @@ export function usePlayerTransport({
   const [videoFit, setVideoFit] = useState<VideoFitMode>('contain');
   const [longPressBoostRate, setLongPressBoostRate] = useState<number | null>(null);
   const [nightAudioMode, setNightAudioMode] = useState<AudioEnhanceMode>('off');
+  const videoFitRef = useRef<VideoFitMode>(videoFit);
+  videoFitRef.current = videoFit;
+  const nightAudioModeRef = useRef<AudioEnhanceMode>(nightAudioMode);
+  nightAudioModeRef.current = nightAudioMode;
   const audioEnhancerRef = useRef<VideoAudioEnhancer | null>(null);
 
   useEffect(() => {
@@ -206,27 +210,27 @@ export function usePlayerTransport({
   }, [videoRef]);
 
   const toggleNightAudio = useCallback(() => {
-    setNightAudioMode((prev) => {
-      const next: AudioEnhanceMode = prev === 'night' ? 'off' : 'night';
-      if (!audioEnhancerRef.current) {
-        audioEnhancerRef.current = new VideoAudioEnhancer();
-      }
-      const ok = audioEnhancerRef.current.apply(videoRef.current, next);
-      if (!ok && next === 'night') {
-        onNotify('Night Audio is unavailable in this browser.');
-        return 'off';
-      }
-      flashHud(next === 'night' ? 'Night Audio: On' : 'Night Audio: Off', 'audio');
-      return next;
-    });
+    const next: AudioEnhanceMode = nightAudioModeRef.current === 'night' ? 'off' : 'night';
+    if (!audioEnhancerRef.current) {
+      audioEnhancerRef.current = new VideoAudioEnhancer();
+    }
+    const ok = audioEnhancerRef.current.apply(videoRef.current, next);
+    if (!ok && next === 'night') {
+      nightAudioModeRef.current = 'off';
+      setNightAudioMode('off');
+      onNotify('Night Audio is unavailable in this browser.');
+      return;
+    }
+    nightAudioModeRef.current = next;
+    setNightAudioMode(next);
+    flashHud(next === 'night' ? 'Night Audio: On' : 'Night Audio: Off', 'audio');
   }, [videoRef, flashHud, onNotify]);
 
   const cycleVideoFit = useCallback(() => {
-    setVideoFit((prev) => {
-      const next = nextVideoFitMode(prev);
-      flashHud(`Zoom: ${formatVideoFitLabel(next)}`, 'fullscreen');
-      return next;
-    });
+    const next = nextVideoFitMode(videoFitRef.current);
+    videoFitRef.current = next;
+    setVideoFit(next);
+    flashHud(`Zoom: ${formatVideoFitLabel(next)}`, 'fullscreen');
   }, [flashHud]);
 
   const handleTemporarySpeedChange = useCallback(

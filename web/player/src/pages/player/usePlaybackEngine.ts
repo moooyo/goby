@@ -40,6 +40,7 @@ import {
   resolveInitialSubtitlePreference,
   resolveNativeFallbackAction,
   resolveRequestedSubIdx,
+  shouldRefreshExpiredPlaybackSession,
 } from '../../lib/playbackHelpers.ts';
 import { detectSubtitleCapabilities } from '../../lib/subtitles/subtitleCapabilities.ts';
 import { HEARTBEAT_INTERVAL_MS, isHlsStream } from './types.ts';
@@ -140,6 +141,7 @@ export function usePlaybackEngine({
   const latestDurMsRef = useRef(0);
   const resumeTargetMsRef = useRef<number | undefined>(restart ? 0 : undefined);
   const activeSessionRef = useRef<PlaybackSessionResponse | null>(null);
+  const ticketRefreshedSessionIdRef = useRef<number | null>(null);
   const stoppedRef = useRef(false);
   const unloadFlushedRef = useRef(false);
   const onAssetResetRef = useRef(onAssetReset);
@@ -652,6 +654,19 @@ export function usePlaybackEngine({
               nativePlayerRef.current = null;
             }
             nativePlayer = null;
+            if (
+              shouldRefreshExpiredPlaybackSession({
+                httpStatus: detail?.httpStatus,
+                expiresAtUnixMs: session.expires_at_unix_ms,
+                alreadyRefreshed: ticketRefreshedSessionIdRef.current === session.session_id,
+              })
+            ) {
+              ticketRefreshedSessionIdRef.current = session.session_id;
+              resumeTargetMsRef.current =
+                latestPosMsRef.current > 0 ? latestPosMsRef.current : session.position_ms;
+              setRenegotiateNonce((n) => n + 1);
+              return;
+            }
             // Unindexable Tier 1/2 assets (e.g., cue-less MKVs) return HTTP 422 on
             // /remux/.../init.mp4; transparently renegotiate once onto Tier 3 transcode.
             // Only fall back to native HLS when the browser actually supports it;
@@ -675,7 +690,24 @@ export function usePlaybackEngine({
             }
             setError(action.message);
           },
-          onError: (msg) => {
+          onError: (msg, detail) => {
+            if (nativePlayerRef.current === nativePlayer) {
+              nativePlayerRef.current = null;
+            }
+            nativePlayer = null;
+            if (
+              shouldRefreshExpiredPlaybackSession({
+                httpStatus: detail?.httpStatus,
+                expiresAtUnixMs: session.expires_at_unix_ms,
+                alreadyRefreshed: ticketRefreshedSessionIdRef.current === session.session_id,
+              })
+            ) {
+              ticketRefreshedSessionIdRef.current = session.session_id;
+              resumeTargetMsRef.current =
+                latestPosMsRef.current > 0 ? latestPosMsRef.current : session.position_ms;
+              setRenegotiateNonce((n) => n + 1);
+              return;
+            }
             setError(`Playback error (${msg}).`);
           },
         },

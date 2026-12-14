@@ -22,31 +22,42 @@ function makeMockAudioContext() {
     ...({ _name: name } as object),
   });
 
+  const rampedParams: Array<{ name: string; target: number; tc: number }> = [];
+  const mkParam = (name: string) => ({
+    value: 0,
+    setTargetAtTime(target: number, _startTime: number, tc: number) {
+      rampedParams.push({ name, target, tc });
+    },
+  });
+
   const voiceEq = {
     ...mkNode('eq'),
     type: 'lowpass' as BiquadFilterType,
-    frequency: { value: 0 },
-    Q: { value: 0 },
-    gain: { value: 0 },
+    frequency: mkParam('freq'),
+    Q: mkParam('Q'),
+    gain: mkParam('eqGain'),
   };
   const comp = {
     ...mkNode('comp'),
-    threshold: { value: 0 },
-    knee: { value: 0 },
-    ratio: { value: 0 },
-    attack: { value: 0 },
-    release: { value: 0 },
+    threshold: mkParam('threshold'),
+    knee: mkParam('knee'),
+    ratio: mkParam('ratio'),
+    attack: mkParam('attack'),
+    release: mkParam('release'),
   };
   const gain = {
     ...mkNode('gain'),
-    gain: { value: 0 },
+    gain: mkParam('makeup'),
   };
 
+  let resumeCount = 0;
   const ctx: AudioContextLike = {
     state: 'suspended',
+    currentTime: 1.25,
     destination: mkNode('dest'),
     async resume() {
       resumed = true;
+      resumeCount += 1;
       ctx.state = 'running';
     },
     async close() {
@@ -64,12 +75,14 @@ function makeMockAudioContext() {
     comp,
     gain,
     connections,
+    rampedParams,
     wasResumed: () => resumed,
+    getResumeCount: () => resumeCount,
     wasClosed: () => closed,
   };
 }
 
-test('VideoAudioEnhancer stays lazy when off, applies night preset when enabled, and bypasses cleanly when disabled', () => {
+test('VideoAudioEnhancer stays lazy when off, applies night preset smoothly, true-bypasses when off, and recovers iOS interrupted state on play', () => {
   let created = 0;
   const mock = makeMockAudioContext();
   const enhancer = new VideoAudioEnhancer(() => {
@@ -77,12 +90,23 @@ test('VideoAudioEnhancer stays lazy when off, applies night preset when enabled,
     return mock.ctx;
   });
 
+  const videoListeners = new Map<string, Set<() => void>>();
+  const fakeVideo = {
+    addEventListener(ev: string, fn: () => void) {
+      if (!videoListeners.has(ev)) videoListeners.set(ev, new Set());
+      videoListeners.get(ev)!.add(fn);
+    },
+    removeEventListener(ev: string, fn: () => void) {
+      videoListeners.get(ev)?.delete(fn);
+    },
+  } as unknown as HTMLMediaElement;
+
   // Off before ever enabling does NOT construct an AudioContext.
-  assert.equal(enhancer.apply({} as HTMLMediaElement, 'off'), true);
+  assert.equal(enhancer.apply(fakeVideo, 'off'), true);
   assert.equal(created, 0);
 
-  // Enabling night mode wires src->eq->comp->gain->dest and resumes AudioContext.
-  assert.equal(enhancer.apply({} as HTMLMediaElement, 'night'), true);
+  // Enabling night mode wires src->eq->comp->gain->dest, ramps params, and resumes AudioContext.
+  assert.equal(enhancer.apply(fakeVideo, 'night'), true);
   assert.equal(created, 1);
   assert.deepEqual(mock.connections, ['src->eq', 'eq->comp', 'comp->gain', 'gain->dest']);
   assert.equal(mock.voiceEq.type, 'peaking');
@@ -90,14 +114,28 @@ test('VideoAudioEnhancer stays lazy when off, applies night preset when enabled,
   assert.equal(mock.comp.ratio.value, NIGHT_AUDIO_PRESET.compRatio);
   assert.equal(mock.gain.gain.value, NIGHT_AUDIO_PRESET.makeupGain);
   assert.equal(mock.wasResumed(), true);
+  assert.ok(mock.rampedParams.some((p) => p.name === 'makeup' && p.target === NIGHT_AUDIO_PRESET.makeupGain));
 
-  // Turning back off switches cleanly to unity bypass without rebuilding graph.
-  assert.equal(enhancer.apply({} as HTMLMediaElement, 'off'), true);
+  // Turning back off rewires true bypass src->dest to avoid DynamicsCompressor lookahead/DSP overhead.
+  assert.equal(enhancer.apply(fakeVideo, 'off'), true);
   assert.equal(created, 1);
+  assert.equal(mock.connections[mock.connections.length - 1], 'src->dest');
   assert.equal(mock.voiceEq.gain.value, BYPASS_AUDIO_PRESET.voiceGainDb);
   assert.equal(mock.comp.ratio.value, BYPASS_AUDIO_PRESET.compRatio);
   assert.equal(mock.gain.gain.value, BYPASS_AUDIO_PRESET.makeupGain);
 
+  // Turning back on rewires src->eq without rebuilding AudioContext.
+  assert.equal(enhancer.apply(fakeVideo, 'night'), true);
+  assert.equal(mock.connections[mock.connections.length - 1], 'src->eq');
+
+  // iOS Safari 'interrupted' state resumes automatically when <video> fires 'play'.
+  mock.ctx.state = 'interrupted';
+  const beforeResumes = mock.getResumeCount();
+  for (const fn of videoListeners.get('play') ?? []) fn();
+  assert.equal(mock.getResumeCount(), beforeResumes + 1);
+  assert.equal(mock.ctx.state, 'running');
+
   enhancer.destroy();
   assert.equal(mock.wasClosed(), true);
+  assert.equal(videoListeners.get('play')?.size ?? 0, 0);
 });

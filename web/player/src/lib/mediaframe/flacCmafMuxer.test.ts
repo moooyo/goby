@@ -61,3 +61,33 @@ test('parseGbfoResult + buildFlacInitSegment + buildFlacMediaSegment produce val
   assert.deepEqual(seg.subarray(moofLen + 8, moofLen + 8 + f0.byteLength), f0);
   assert.deepEqual(seg.subarray(moofLen + 8 + f0.byteLength), f1);
 });
+
+test('buildFlacInitSegment writes 0 in AudioSampleEntry samplerate for >65535Hz (96kHz/192kHz) tracks', () => {
+  const streaminfo = new Uint8Array(34).fill(0x22);
+  const init96k = buildFlacInitSegment(96_000, 6, 24, streaminfo);
+  const view = new DataView(init96k.buffer, init96k.byteOffset, init96k.byteLength);
+
+  // Locate 'fLaC' box inside moov and inspect AudioSampleEntry offset +8+24 (16.16 samplerate).
+  let flacBoxOff = -1;
+  for (let i = 4; i < init96k.byteLength - 4; i += 1) {
+    if (readFourCC(init96k, i) === 'fLaC') {
+      flacBoxOff = i - 4;
+      break;
+    }
+  }
+  assert.ok(flacBoxOff > 0, 'expected fLaC AudioSampleEntry box');
+  assert.equal(view.getUint32(flacBoxOff + 8 + 24, false), 0);
+
+  // 48kHz still encodes 48000 << 16 in 16.16 fixed point.
+  const init48k = buildFlacInitSegment(48_000, 2, 16, streaminfo);
+  const view48 = new DataView(init48k.buffer, init48k.byteOffset, init48k.byteLength);
+  let flac48Off = -1;
+  for (let i = 4; i < init48k.byteLength - 4; i += 1) {
+    if (readFourCC(init48k, i) === 'fLaC') {
+      flac48Off = i - 4;
+      break;
+    }
+  }
+  assert.ok(flac48Off > 0);
+  assert.equal(view48.getUint32(flac48Off + 8 + 24, false), (48_000 << 16) >>> 0);
+});

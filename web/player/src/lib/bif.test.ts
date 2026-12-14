@@ -126,6 +126,45 @@ test('BifThumbnailCache lazily creates, reuses, and revokes blob object URLs', (
   }
 });
 
+test('BifThumbnailCache enforces bounded LRU eviction and revokes evicted blob URLs', () => {
+  const archive = parseBif(
+    buildSyntheticBif(1000, [
+      new Uint8Array([0xff, 0xd8, 1]),
+      new Uint8Array([0xff, 0xd8, 2]),
+      new Uint8Array([0xff, 0xd8, 3]),
+    ]),
+  );
+
+  const origCreate = URL.createObjectURL;
+  const origRevoke = URL.revokeObjectURL;
+  let seq = 0;
+  const revoked: string[] = [];
+  URL.createObjectURL = () => `blob:bif-lru-${seq++}`;
+  URL.revokeObjectURL = (url: string) => {
+    revoked.push(url);
+  };
+
+  try {
+    const cache = new BifThumbnailCache(archive, 2);
+    const u0 = cache.getUrlAtMs(0);
+    const u1 = cache.getUrlAtMs(1000);
+    // Touch u0 so u1 becomes least-recently-used.
+    assert.equal(cache.getUrlAtMs(0), u0);
+    const u2 = cache.getUrlAtMs(2000);
+
+    assert.equal(cache.cachedUrlCount, 2);
+    assert.deepEqual(revoked, [u1]);
+    assert.notEqual(u2, u0);
+
+    cache.dispose();
+    assert.equal(cache.cachedUrlCount, 0);
+    assert.deepEqual(revoked, [u1, u0, u2]);
+  } finally {
+    URL.createObjectURL = origCreate;
+    URL.revokeObjectURL = origRevoke;
+  }
+});
+
 test('extractChapterMarkers filters and sorts chapters and findActiveChapter resolves current chapter', () => {
   const chapters = extractChapterMarkers([
     { kind: 'intro', start_ms: 0, end_ms: 90_000, title: 'Opening' },

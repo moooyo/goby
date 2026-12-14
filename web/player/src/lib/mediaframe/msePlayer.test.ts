@@ -1510,3 +1510,178 @@ test('initialAudioTrackIdx starts directly on preferred hot-switch audio track a
     URL.revokeObjectURL = origRevokeObjectURL;
   }
 });
+
+test('rapid unbuffered seeks coalesce onto the final target and evict distant disjoint SourceBuffer islands', async () => {
+  const origFetch = globalThis.fetch;
+  const origCreateObjectURL = URL.createObjectURL;
+  const origRevokeObjectURL = URL.revokeObjectURL;
+
+  URL.createObjectURL = () => 'blob:mock-rapid-seek';
+  URL.revokeObjectURL = () => undefined;
+
+  const requestedSegs: number[] = [];
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const urlStr = String(input);
+    if (urlStr.includes('/init.mp4')) {
+      return makeStreamResponse(makeInitSegment(14));
+    }
+    const match = /\/seg\/(\d+)\.m4s/.exec(urlStr);
+    const segIdx = match ? Number(match[1]) : 0;
+    requestedSegs.push(segIdx);
+    return makeStreamResponse(makeCmafFragment(0x40 + (segIdx & 0x3f)), {
+      'X-Goby-Cache': 'HIT',
+      'X-Goby-Seg-Index': String(segIdx),
+      'X-Goby-Seg-Count': '200',
+    });
+  }) as typeof fetch;
+
+  try {
+    const video = new MockVideoElement();
+    const { engine, getMediaSource } = makeEngine();
+    const manifest: NativeStreamManifestDTO = {
+      duration_ms: 800_000,
+      grid_duration_ms: 4000,
+      video: {
+        codec: 'avc1.640028',
+        init_url: '/media/v1/assets/7/transcode/1080p/init.mp4?ticket=t',
+        segment_url_template: '/media/v1/assets/7/transcode/1080p/seg/{index}.m4s?ticket=t',
+      },
+    };
+    const player = new NativeMediaFramePlayer(
+      {
+        video: video as unknown as HTMLVideoElement,
+        manifest,
+        resolveUrl: (p) => `http://localhost${p}`,
+        rapidSeekDebounceMs: 40,
+      },
+      engine,
+    );
+
+    player.attach();
+    const ms = getMediaSource();
+    ms.triggerSourceOpen();
+    const sb = ms.sourceBuffers[0]!;
+    await waitFor(() => sb.appendedChunks.length >= 2);
+    // Simulate a distant buffered island at [400s, 420s] and full ahead buffer near 0s.
+    sb.ranges = [[0, 60], [400, 420]];
+    requestedSegs.length = 0;
+
+    // First seek fires immediately (seg 25 = 100s); rapid follow-ups (120s, 140s, 160s)
+    // coalesce onto only 160s (seg 40), skipping intermediate 120s (30) and 140s (35).
+    video.currentTime = 100;
+    video.dispatchEvent(new Event('seeking'));
+    video.currentTime = 120;
+    video.dispatchEvent(new Event('seeking'));
+    video.currentTime = 140;
+    video.dispatchEvent(new Event('seeking'));
+    video.currentTime = 160;
+    video.dispatchEvent(new Event('seeking'));
+
+    await waitFor(() => requestedSegs.includes(40), 2000);
+    assert.equal(requestedSegs.includes(30), false, `intermediate seg 30 should be coalesced, got ${JSON.stringify(requestedSegs)}`);
+    assert.equal(requestedSegs.includes(35), false, `intermediate seg 35 should be coalesced, got ${JSON.stringify(requestedSegs)}`);
+    // Distant [400, 420] island outside [160 - 30, 160 + 45] must be evicted!
+    assert.ok(
+      sb.removedRanges.some(([s, e]) => s <= 400 && e >= 420),
+      `expected disjoint island [400, 420] eviction, got ${JSON.stringify(sb.removedRanges)}`,
+    );
+    player.destroy();
+  } finally {
+    globalThis.fetch = origFetch;
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
+  }
+});
+
+test('ManagedMediaSource destroy resets disableRemotePlayback and mid-playback fatal error destroys sibling track', async () => {
+  const origFetch = globalThis.fetch;
+  const origCreateObjectURL = URL.createObjectURL;
+  const origRevokeObjectURL = URL.revokeObjectURL;
+
+  URL.createObjectURL = () => 'blob:mock-mms-fatal';
+  URL.revokeObjectURL = () => undefined;
+
+  let audioAborted = false;
+  let errorDetailStatus: number | undefined;
+  let errorMsg: string | null = null;
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const urlStr = String(input);
+    if (urlStr.includes('/init.mp4')) {
+      return makeStreamResponse(makeInitSegment(15));
+    }
+    if (urlStr.includes('/video/seg/0.m4s')) {
+      return makeStreamResponse(makeCmafFragment(0x50), {
+        'X-Goby-Seg-Index': '0',
+        'X-Goby-Seg-Count': '3',
+      });
+    }
+    if (urlStr.includes('/video/seg/1.m4s')) {
+      return new Response('expired ticket', { status: 403 });
+    }
+    // Audio segment stays open until aborted by fatal video error teardown.
+    return await new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => {
+        audioAborted = true;
+        reject(new DOMException('Aborted', 'AbortError'));
+      });
+    });
+  }) as typeof fetch;
+
+  try {
+    const video = new MockVideoElement();
+    let createdMs: MockMediaSource | null = null;
+    class ManagedMock extends MockMediaSource {
+      streaming = true;
+      constructor() {
+        super();
+        createdMs = this;
+      }
+    }
+    const engine: DetectedMseEngine = {
+      kind: 'managed',
+      ctor: ManagedMock as unknown as typeof MediaSource,
+    };
+    const manifest: NativeStreamManifestDTO = {
+      duration_ms: 12_000,
+      grid_duration_ms: 4000,
+      video: {
+        codec: 'avc1.640028',
+        init_url: '/media/v1/assets/8/video/init.mp4?ticket=t',
+        segment_url_template: '/media/v1/assets/8/video/seg/{index}.m4s?ticket=t',
+      },
+      audio: {
+        codec: 'mp4a.40.2',
+        init_url: '/media/v1/assets/8/audio/init.mp4?ticket=t',
+        segment_url_template: '/media/v1/assets/8/audio/seg/{index}.m4s?ticket=t',
+      },
+    };
+    const player = new NativeMediaFramePlayer(
+      {
+        video: video as unknown as HTMLVideoElement,
+        manifest,
+        resolveUrl: (p) => `http://localhost${p}`,
+        onError: (msg, detail) => {
+          errorMsg = msg;
+          errorDetailStatus = detail?.httpStatus;
+        },
+      },
+      engine,
+    );
+
+    player.attach();
+    assert.equal(video.disableRemotePlayback, true);
+    // Simulate first frame played so 403 triggers fatal onError instead of pre-frame fallback.
+    video.dispatchEvent(new Event('playing'));
+    createdMs!.triggerSourceOpen();
+
+    await waitFor(() => errorMsg !== null, 2000);
+    assert.equal(errorDetailStatus, 403);
+    assert.equal(audioAborted, true, 'sibling audio track fetch must be aborted on fatal error');
+    assert.equal(video.disableRemotePlayback, false, 'destroy must restore disableRemotePlayback for AirPlay fallback');
+  } finally {
+    globalThis.fetch = origFetch;
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
+  }
+});

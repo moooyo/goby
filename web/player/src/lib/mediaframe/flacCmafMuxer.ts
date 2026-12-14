@@ -101,12 +101,6 @@ function u32be(v: number): Uint8Array {
   return b;
 }
 
-function u64be(v: bigint): Uint8Array {
-  const b = new Uint8Array(8);
-  new DataView(b.buffer).setBigUint64(0, v, false);
-  return b;
-}
-
 /**
  * Builds an ISO-BMFF CMAF audio-only init segment (`ftyp` + `moov`) for an
  * MSE `audio/mp4; codecs="fLaC"` SourceBuffer using the 34-byte FLAC STREAMINFO.
@@ -176,7 +170,9 @@ export function buildFlacInitSegment(
   aseView.setUint16(6, 1, false); // data_reference_index = 1
   aseView.setUint16(16, channels, false);
   aseView.setUint16(18, bitsPerSample || 16, false);
-  aseView.setUint32(24, (sampleRate & 0xffff) << 16, false); // 16.16 fixed point
+  // ISO-BMFF-FLAC: AudioSampleEntry samplerate is 16.16 fixed point; write 0 when
+  // sampleRate > 65535 (e.g. 96kHz/192kHz) so decoders read the 20-bit STREAMINFO rate.
+  aseView.setUint32(24, sampleRate <= 0xffff ? (sampleRate << 16) >>> 0 : 0, false);
   const flacEntry = box('fLaC', ase, dfla);
 
   const stsd = fullBox('stsd', 0, 0, u32be(1), flacEntry);
@@ -199,52 +195,112 @@ export function buildFlacInitSegment(
 /**
  * Builds one CMAF media segment (`moof` + `mdat`) carrying encoded FLAC frames
  * aligned to `baseSamplePts` in the audio sample-rate timescale.
+ *
+ * Allocates a single output buffer for `moof + mdat` to avoid intermediate
+ * placeholder boxes and multi-MB concatenation copies.
  */
 export function buildFlacMediaSegment(
   sequenceNumber: number,
   baseSamplePts: bigint,
   rawFrames: readonly GbfoFlacFrame[],
 ): Uint8Array {
-  const frames = rawFrames.filter((f) => f.data.byteLength > 0 && f.nbSamples > 0);
-  if (frames.length === 0) {
+  let validCount = 0;
+  let totalPayloadBytes = 0;
+  for (let i = 0; i < rawFrames.length; i += 1) {
+    const f = rawFrames[i]!;
+    if (f.data.byteLength > 0 && f.nbSamples > 0) {
+      validCount += 1;
+      totalPayloadBytes += f.data.byteLength;
+    }
+  }
+  if (validCount === 0) {
     return new Uint8Array(0);
   }
-  const mfhd = fullBox('mfhd', 0, 0, u32be(sequenceNumber));
-  // tfhd flags = 0x020000 (default-base-is-moof)
-  const tfhd = fullBox('tfhd', 0, 0x020000, u32be(1));
-  // tfdt v1 (64-bit baseMediaDecodeTime)
-  const tfdt = fullBox('tfdt', 1, 0, u64be(baseSamplePts));
 
-  // trun flags = 0x000001 (data-offset) | 0x000100 (sample-duration) | 0x000200 (sample-size)
-  const trunEntries = new Uint8Array(frames.length * 8);
-  const trunView = new DataView(trunEntries.buffer);
-  let totalPayloadBytes = 0;
-  for (let i = 0; i < frames.length; i += 1) {
-    const f = frames[i]!;
-    trunView.setUint32(i * 8, f.nbSamples >>> 0, false);
-    trunView.setUint32(i * 8 + 4, f.data.byteLength >>> 0, false);
-    totalPayloadBytes += f.data.byteLength;
-  }
-
-  // Compute exact data_offset = moofSize + 8 (mdat header)
-  const trunPlaceholder = fullBox('trun', 0, 0x000301, u32be(frames.length), u32be(0), trunEntries);
-  const trafSize = 8 + tfhd.byteLength + tfdt.byteLength + trunPlaceholder.byteLength;
-  const moofSize = 8 + mfhd.byteLength + trafSize;
+  // Exact ISO-BMFF box sizes:
+  // mfhd: 8(hdr) + 4(ver/flags) + 4(seq) = 16
+  // tfhd: 8(hdr) + 4(ver/flags) + 4(track_id) = 16
+  // tfdt v1: 8(hdr) + 4(ver/flags) + 8(baseMediaDecodeTime) = 20
+  // trun: 8(hdr) + 4(ver/flags) + 4(count) + 4(data_offset) + validCount * 8
+  const mfhdSize = 16;
+  const tfhdSize = 16;
+  const tfdtSize = 20;
+  const trunSize = 20 + validCount * 8;
+  const trafSize = 8 + tfhdSize + tfdtSize + trunSize;
+  const moofSize = 8 + mfhdSize + trafSize;
+  const mdatSize = 8 + totalPayloadBytes;
   const dataOffset = moofSize + 8;
 
-  const trun = fullBox('trun', 0, 0x000301, u32be(frames.length), u32be(dataOffset), trunEntries);
-  const traf = box('traf', tfhd, tfdt, trun);
-  const moof = box('moof', mfhd, traf);
+  const out = new Uint8Array(moofSize + mdatSize);
+  const view = new DataView(out.buffer);
+  let off = 0;
 
-  const mdat = new Uint8Array(8 + totalPayloadBytes);
-  const mdatView = new DataView(mdat.buffer);
-  mdatView.setUint32(0, mdat.byteLength, false);
-  mdat.set(ascii4('mdat'), 4);
-  let off = 8;
-  for (const f of frames) {
-    mdat.set(f.data, off);
-    off += f.data.byteLength;
+  const writeTag = (tag: string, at: number) => {
+    out[at] = tag.charCodeAt(0);
+    out[at + 1] = tag.charCodeAt(1);
+    out[at + 2] = tag.charCodeAt(2);
+    out[at + 3] = tag.charCodeAt(3);
+  };
+
+  // moof
+  view.setUint32(off, moofSize, false);
+  writeTag('moof', off + 4);
+  off += 8;
+
+  // mfhd v0
+  view.setUint32(off, mfhdSize, false);
+  writeTag('mfhd', off + 4);
+  view.setUint32(off + 8, 0, false);
+  view.setUint32(off + 12, sequenceNumber >>> 0, false);
+  off += mfhdSize;
+
+  // traf
+  view.setUint32(off, trafSize, false);
+  writeTag('traf', off + 4);
+  off += 8;
+
+  // tfhd v0, flags = 0x020000 (default-base-is-moof)
+  view.setUint32(off, tfhdSize, false);
+  writeTag('tfhd', off + 4);
+  view.setUint32(off + 8, 0x020000, false);
+  view.setUint32(off + 12, 1, false); // track_ID = 1
+  off += tfhdSize;
+
+  // tfdt v1 (64-bit baseMediaDecodeTime)
+  view.setUint32(off, tfdtSize, false);
+  writeTag('tfdt', off + 4);
+  view.setUint32(off + 8, 0x01000000, false); // version=1, flags=0
+  view.setBigUint64(off + 12, baseSamplePts, false);
+  off += tfdtSize;
+
+  // trun v0, flags = 0x000301 (data-offset | sample-duration | sample-size)
+  view.setUint32(off, trunSize, false);
+  writeTag('trun', off + 4);
+  view.setUint32(off + 8, 0x000301, false);
+  view.setUint32(off + 12, validCount >>> 0, false);
+  view.setUint32(off + 16, dataOffset >>> 0, false);
+  off += 20;
+
+  for (let i = 0; i < rawFrames.length; i += 1) {
+    const f = rawFrames[i]!;
+    if (f.data.byteLength > 0 && f.nbSamples > 0) {
+      view.setUint32(off, f.nbSamples >>> 0, false);
+      view.setUint32(off + 4, f.data.byteLength >>> 0, false);
+      off += 8;
+    }
   }
 
-  return concatBytes([moof, mdat]);
+  // mdat
+  view.setUint32(off, mdatSize, false);
+  writeTag('mdat', off + 4);
+  off += 8;
+  for (let i = 0; i < rawFrames.length; i += 1) {
+    const f = rawFrames[i]!;
+    if (f.data.byteLength > 0 && f.nbSamples > 0) {
+      out.set(f.data, off);
+      off += f.data.byteLength;
+    }
+  }
+
+  return out;
 }

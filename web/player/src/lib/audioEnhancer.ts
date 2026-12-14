@@ -46,6 +46,7 @@ export function presetForAudioMode(mode: AudioEnhanceMode): NightAudioPreset {
 
 export interface AudioParamLike {
   value: number;
+  setTargetAtTime?(target: number, startTime: number, timeConstant: number): unknown;
 }
 
 export interface AudioNodeLike {
@@ -74,6 +75,7 @@ export interface GainNodeLike extends AudioNodeLike {
 
 export interface AudioContextLike {
   state: string;
+  currentTime?: number;
   destination: AudioNodeLike;
   resume(): Promise<void>;
   close(): Promise<void>;
@@ -83,14 +85,40 @@ export interface AudioContextLike {
   createGain(): GainNodeLike;
 }
 
+const PARAM_RAMP_TIME_CONSTANT_SEC = 0.015;
+
+function setAudioParamSmooth(param: AudioParamLike, value: number, currentTime?: number): void {
+  if (
+    typeof param.setTargetAtTime === 'function' &&
+    typeof currentTime === 'number' &&
+    Number.isFinite(currentTime)
+  ) {
+    param.setTargetAtTime(value, currentTime, PARAM_RAMP_TIME_CONSTANT_SEC);
+  }
+  param.value = value;
+}
+
+function isContextResumable(state: string): boolean {
+  // Handle both standard 'suspended' and iOS/Safari 'interrupted' AudioContext states.
+  return state === 'suspended' || state === 'interrupted';
+}
+
 export class VideoAudioEnhancer {
   private ctx: AudioContextLike | null = null;
+  private videoEl: HTMLMediaElement | null = null;
   private source: AudioNodeLike | null = null;
   private voiceEq: BiquadFilterNodeLike | null = null;
   private compressor: DynamicsCompressorNodeLike | null = null;
   private makeup: GainNodeLike | null = null;
+  private isBypassWired = false;
   private mode: AudioEnhanceMode = 'off';
   private readonly createContext: () => AudioContextLike | null;
+
+  private readonly onVideoPlay = (): void => {
+    if (this.ctx && isContextResumable(this.ctx.state)) {
+      void this.ctx.resume().catch(() => undefined);
+    }
+  };
 
   constructor(createContext?: () => AudioContextLike | null) {
     this.createContext =
@@ -131,39 +159,70 @@ export class VideoAudioEnhancer {
         compressor.connect(makeup);
         makeup.connect(ctx.destination);
         this.ctx = ctx;
+        this.videoEl = video;
         this.source = source;
         this.voiceEq = voiceEq;
         this.compressor = compressor;
         this.makeup = makeup;
+        this.isBypassWired = false;
+        if (typeof video.addEventListener === 'function') {
+          video.addEventListener('play', this.onVideoPlay);
+        }
       } catch {
         void ctx.close().catch(() => undefined);
         return false;
       }
     }
 
+    // True bypass when 'off': wire source directly to destination so DynamicsCompressorNode's
+    // ~6ms lookahead latency and per-block DSP CPU cost are eliminated when disabled.
+    if (this.ctx && this.source && this.voiceEq) {
+      if (mode === 'off' && !this.isBypassWired) {
+        try {
+          this.source.disconnect?.();
+          this.source.connect(this.ctx.destination);
+          this.isBypassWired = true;
+        } catch {
+          // Keep existing wiring if disconnect is unsupported.
+        }
+      } else if (mode === 'night' && this.isBypassWired) {
+        try {
+          this.source.disconnect?.();
+          this.source.connect(this.voiceEq);
+          this.isBypassWired = false;
+        } catch {
+          // Keep existing wiring if disconnect is unsupported.
+        }
+      }
+    }
+
     const p = presetForAudioMode(mode);
+    const now = this.ctx?.currentTime;
     if (this.voiceEq) {
-      this.voiceEq.frequency.value = p.voiceFreqHz;
-      this.voiceEq.Q.value = p.voiceQ;
-      this.voiceEq.gain.value = p.voiceGainDb;
+      setAudioParamSmooth(this.voiceEq.frequency, p.voiceFreqHz, now);
+      setAudioParamSmooth(this.voiceEq.Q, p.voiceQ, now);
+      setAudioParamSmooth(this.voiceEq.gain, p.voiceGainDb, now);
     }
     if (this.compressor) {
-      this.compressor.threshold.value = p.compThresholdDb;
-      this.compressor.knee.value = p.compKneeDb;
-      this.compressor.ratio.value = p.compRatio;
-      this.compressor.attack.value = p.compAttackSec;
-      this.compressor.release.value = p.compReleaseSec;
+      setAudioParamSmooth(this.compressor.threshold, p.compThresholdDb, now);
+      setAudioParamSmooth(this.compressor.knee, p.compKneeDb, now);
+      setAudioParamSmooth(this.compressor.ratio, p.compRatio, now);
+      setAudioParamSmooth(this.compressor.attack, p.compAttackSec, now);
+      setAudioParamSmooth(this.compressor.release, p.compReleaseSec, now);
     }
     if (this.makeup) {
-      this.makeup.gain.value = p.makeupGain;
+      setAudioParamSmooth(this.makeup.gain, p.makeupGain, now);
     }
-    if (this.ctx && this.ctx.state === 'suspended') {
+    if (this.ctx && isContextResumable(this.ctx.state)) {
       void this.ctx.resume().catch(() => undefined);
     }
     return true;
   }
 
   destroy(): void {
+    if (this.videoEl && typeof this.videoEl.removeEventListener === 'function') {
+      this.videoEl.removeEventListener('play', this.onVideoPlay);
+    }
     try {
       this.source?.disconnect?.();
       this.voiceEq?.disconnect?.();
@@ -176,10 +235,12 @@ export class VideoAudioEnhancer {
       void this.ctx.close().catch(() => undefined);
     }
     this.ctx = null;
+    this.videoEl = null;
     this.source = null;
     this.voiceEq = null;
     this.compressor = null;
     this.makeup = null;
+    this.isBypassWired = false;
     this.mode = 'off';
   }
 }

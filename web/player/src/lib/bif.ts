@@ -129,26 +129,50 @@ export function findBifFrameAtMs(archive: BifArchive, positionMs: number): BifFr
   return frames[lo] ?? null;
 }
 
+export const BIF_DEFAULT_MAX_CACHED_URLS = 96;
+
 /**
- * Lazily materializes and caches JPEG object URLs for BIF frames and revokes them on dispose.
+ * Lazily materializes and caches JPEG object URLs for BIF frames with bounded
+ * LRU eviction (revoking evicted URLs immediately) and revokes all on dispose.
  */
 export class BifThumbnailCache {
   private readonly archive: BifArchive;
+  private readonly maxCachedUrls: number;
   private readonly urls = new Map<number, string>();
 
-  constructor(archive: BifArchive) {
+  constructor(archive: BifArchive, maxCachedUrls = BIF_DEFAULT_MAX_CACHED_URLS) {
     this.archive = archive;
+    this.maxCachedUrls = Math.max(1, Math.floor(maxCachedUrls));
   }
 
   get frameCount(): number {
     return this.archive.frames.length;
   }
 
+  get cachedUrlCount(): number {
+    return this.urls.size;
+  }
+
   getUrlAtMs(positionMs: number): string | null {
     const frame = findBifFrameAtMs(this.archive, positionMs);
     if (!frame || frame.length === 0) return null;
     const cached = this.urls.get(frame.index);
-    if (cached) return cached;
+    if (cached) {
+      // Refresh LRU recency order.
+      this.urls.delete(frame.index);
+      this.urls.set(frame.index, cached);
+      return cached;
+    }
+
+    while (this.urls.size >= this.maxCachedUrls) {
+      const oldestKey = this.urls.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldestUrl = this.urls.get(oldestKey);
+      this.urls.delete(oldestKey);
+      if (oldestUrl) {
+        URL.revokeObjectURL(oldestUrl);
+      }
+    }
 
     const copy = new Uint8Array(frame.data.byteLength);
     copy.set(frame.data);

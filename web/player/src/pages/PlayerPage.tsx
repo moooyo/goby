@@ -166,6 +166,7 @@ export function PlayerPage({
   const userAudioTouchedRef = useRef(false);
   const userSubTouchedRef = useRef(false);
   const bufferingTimerRef = useRef<number | null>(null);
+  const seekedProgressTimerRef = useRef<number | null>(null);
 
   volumeRef.current = volume;
   mutedRef.current = muted;
@@ -207,6 +208,10 @@ export function PlayerPage({
       if (bufferingTimerRef.current !== null) {
         window.clearTimeout(bufferingTimerRef.current);
         bufferingTimerRef.current = null;
+      }
+      if (seekedProgressTimerRef.current !== null) {
+        window.clearTimeout(seekedProgressTimerRef.current);
+        seekedProgressTimerRef.current = null;
       }
     };
   }, [mediaKey]);
@@ -444,6 +449,7 @@ export function PlayerPage({
     chapters,
     activeChapter,
     updateScrubPreviewFromClientX,
+    clearPendingScrubHover,
     commitActiveScrub,
     handleScrubChange,
   } = useScrubPreview({
@@ -504,6 +510,7 @@ export function PlayerPage({
     setShowSubTune,
     showMobileSheet,
     setShowMobileSheet,
+    subtitleOffsetMs,
     setSubtitleOffsetMs,
     effectiveDurationMs,
     volumeRef,
@@ -629,10 +636,11 @@ export function PlayerPage({
     [updatePlaybackRate],
   );
   const handleScrubTrackPointerLeave = useCallback(() => {
+    clearPendingScrubHover();
     if (!scrubTrackerRef.current.isDragging()) {
       setScrubPreview(null);
     }
-  }, [scrubTrackerRef]);
+  }, [clearPendingScrubHover, scrubTrackerRef]);
   const handleScrubPointerDown = useCallback(
     (currentMs: number) => {
       ensureBifLoaded();
@@ -766,15 +774,23 @@ export function PlayerPage({
               setEnded(false);
             }
             if (session) {
-              void api
-                .reportProgress({
-                  item_id: session.item_id,
-                  asset_id: session.asset_id,
-                  tier: session.tier,
-                  position_ms: ms,
-                  paused: e.currentTarget.paused,
-                })
-                .catch(() => undefined);
+              const targetSession = session;
+              const isPaused = e.currentTarget.paused;
+              if (seekedProgressTimerRef.current !== null) {
+                window.clearTimeout(seekedProgressTimerRef.current);
+              }
+              seekedProgressTimerRef.current = window.setTimeout(() => {
+                seekedProgressTimerRef.current = null;
+                void api
+                  .reportProgress({
+                    item_id: targetSession.item_id,
+                    asset_id: targetSession.asset_id,
+                    tier: targetSession.tier,
+                    position_ms: latestPosMsRef.current,
+                    paused: videoRef.current?.paused ?? isPaused,
+                  })
+                  .catch(() => undefined);
+              }, 350);
             }
           }}
           onEnded={() => {

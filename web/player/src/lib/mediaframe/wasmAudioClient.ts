@@ -6,6 +6,11 @@ export interface WasmAudioTranscodeOptions {
   readonly reset: boolean;
   readonly flushEof: boolean;
   readonly needInit: boolean;
+  /**
+   * When true and `gbra` spans its full backing ArrayBuffer, transfer it directly
+   * to the Worker without an intermediate copy.
+   */
+  readonly transferInput?: boolean;
 }
 
 export interface WasmAudioTranscodeResult {
@@ -27,6 +32,7 @@ export interface WasmAudioDecoder {
 export class WasmAudioWorkerClient implements WasmAudioDecoder {
   private worker: Worker | null = null;
   private nextId = 1;
+  private epoch = 0;
   private pending = new Map<
     number,
     {
@@ -108,11 +114,20 @@ export class WasmAudioWorkerClient implements WasmAudioDecoder {
     const id = this.nextId;
     this.nextId += 1;
 
-    // Copy into an owned ArrayBuffer so Transferable zero-copy handoff never detaches caller slices.
-    const owned = gbra.slice().buffer as ArrayBuffer;
+    // Zero-copy transfer when caller hands over an owned full-buffer Uint8Array;
+    // otherwise copy into an owned ArrayBuffer so caller slices are never detached.
+    const canTransferDirectly =
+      Boolean(opts.transferInput) &&
+      gbra.byteOffset === 0 &&
+      gbra.byteLength === gbra.buffer.byteLength &&
+      gbra.buffer instanceof ArrayBuffer;
+    const owned = canTransferDirectly
+      ? (gbra.buffer as ArrayBuffer)
+      : (gbra.slice().buffer as ArrayBuffer);
     const req: WasmAudioWorkerRequest = {
       id,
       kind: 'transcode',
+      epoch: this.epoch,
       gbra: owned,
       sequenceNumber: opts.sequenceNumber,
       targetChannels: opts.targetChannels,
@@ -129,10 +144,11 @@ export class WasmAudioWorkerClient implements WasmAudioDecoder {
   }
 
   reset(): void {
+    this.epoch += 1;
     if (!this.worker || this.destroyed) return;
     const id = this.nextId;
     this.nextId += 1;
-    this.worker.postMessage({ id, kind: 'reset' } satisfies WasmAudioWorkerRequest);
+    this.worker.postMessage({ id, kind: 'reset', epoch: this.epoch } satisfies WasmAudioWorkerRequest);
   }
 
   destroy(): void {

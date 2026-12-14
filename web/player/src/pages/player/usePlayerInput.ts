@@ -39,6 +39,7 @@ export interface UsePlayerInputOptions {
   setShowSubTune: Dispatch<SetStateAction<boolean>>;
   showMobileSheet: boolean;
   setShowMobileSheet: Dispatch<SetStateAction<boolean>>;
+  subtitleOffsetMs: number;
   setSubtitleOffsetMs: Dispatch<SetStateAction<number>>;
   effectiveDurationMs: number;
   volumeRef: MutableRefObject<number>;
@@ -82,6 +83,7 @@ export function usePlayerInput({
   setShowSubTune,
   showMobileSheet,
   setShowMobileSheet,
+  subtitleOffsetMs,
   setSubtitleOffsetMs,
   effectiveDurationMs,
   volumeRef,
@@ -119,6 +121,8 @@ export function usePlayerInput({
   const longPressOriginRef = useRef<{ x: number; y: number } | null>(null);
   const longPressActiveRef = useRef<boolean>(false);
   const suppressNextClickRef = useRef<boolean>(false);
+  const subtitleOffsetMsRef = useRef<number>(subtitleOffsetMs);
+  subtitleOffsetMsRef.current = subtitleOffsetMs;
 
   const endLongPressBoost = useCallback(() => {
     if (longPressTimerRef.current !== null) {
@@ -223,24 +227,22 @@ export function usePlayerInput({
           event.preventDefault();
           togglePlayPause(true);
           break;
-        case '[':
+        case '[': {
           event.preventDefault();
-          setSubtitleOffsetMs((prev) => {
-            const next = Math.max(-30_000, prev - 100);
-            const label = formatSubtitleOffsetMs(next);
-            flashHud(`Subtitles ${label}`, 'subtitles');
-            return next;
-          });
+          const next = Math.max(-30_000, subtitleOffsetMsRef.current - 100);
+          subtitleOffsetMsRef.current = next;
+          setSubtitleOffsetMs(next);
+          flashHud(`Subtitles ${formatSubtitleOffsetMs(next)}`, 'subtitles');
           break;
-        case ']':
+        }
+        case ']': {
           event.preventDefault();
-          setSubtitleOffsetMs((prev) => {
-            const next = Math.min(30_000, prev + 100);
-            const label = formatSubtitleOffsetMs(next);
-            flashHud(`Subtitles ${label}`, 'subtitles');
-            return next;
-          });
+          const next = Math.min(30_000, subtitleOffsetMsRef.current + 100);
+          subtitleOffsetMsRef.current = next;
+          setSubtitleOffsetMs(next);
+          flashHud(`Subtitles ${formatSubtitleOffsetMs(next)}`, 'subtitles');
           break;
+        }
         case 'ArrowLeft':
         case 'j':
         case 'J':

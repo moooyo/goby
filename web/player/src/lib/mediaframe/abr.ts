@@ -10,6 +10,69 @@ export interface AbrControllerConfig {
   readonly minSampleMs?: number;
 }
 
+const MAX_FAST_SAMPLE_BPS = 200_000_000; // 200 Mbps conservative cap for fast-LAN bursts
+const FAST_BATCH_MIN_BYTES = 2 * 1024 * 1024;
+const PERSISTED_ABR_KEY = 'goby.player.abr.ewma.v1';
+const PERSISTED_ABR_HALF_LIFE_MS = 15 * 60_000;
+const PERSISTED_ABR_MAX_AGE_MS = 60 * 60_000;
+
+let memoryPersistedAbr: { bps: number; savedAtMs: number } | null = null;
+
+export function savePersistedAbrBandwidthBps(bps: number, nowMs = Date.now()): void {
+  if (!Number.isFinite(bps) || bps <= 0) return;
+  const clamped = Math.min(MAX_FAST_SAMPLE_BPS, Math.round(bps));
+  memoryPersistedAbr = { bps: clamped, savedAtMs: nowMs };
+  if (typeof sessionStorage === 'undefined') return;
+  try {
+    sessionStorage.setItem(
+      PERSISTED_ABR_KEY,
+      JSON.stringify({ bps: clamped, savedAtMs: nowMs }),
+    );
+  } catch {
+    // Ignore restricted/private-mode storage errors.
+  }
+}
+
+export function loadPersistedAbrBandwidthBps(nowMs = Date.now()): number {
+  let entry = memoryPersistedAbr;
+  if (!entry && typeof sessionStorage !== 'undefined') {
+    try {
+      const raw = sessionStorage.getItem(PERSISTED_ABR_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as { bps?: unknown; savedAtMs?: unknown };
+        if (
+          typeof parsed.bps === 'number' &&
+          Number.isFinite(parsed.bps) &&
+          parsed.bps > 0 &&
+          typeof parsed.savedAtMs === 'number' &&
+          Number.isFinite(parsed.savedAtMs)
+        ) {
+          entry = { bps: parsed.bps, savedAtMs: parsed.savedAtMs };
+          memoryPersistedAbr = entry;
+        }
+      }
+    } catch {
+      // Ignore malformed storage payload.
+    }
+  }
+  if (!entry) return 0;
+  const ageMs = Math.max(0, nowMs - entry.savedAtMs);
+  if (ageMs > PERSISTED_ABR_MAX_AGE_MS) return 0;
+  // Exponentially decay stale estimates slightly toward a conservative floor.
+  const decay = Math.pow(0.85, ageMs / PERSISTED_ABR_HALF_LIFE_MS);
+  return Math.round(entry.bps * decay);
+}
+
+export function clearPersistedAbrBandwidth(): void {
+  memoryPersistedAbr = null;
+  if (typeof sessionStorage === 'undefined') return;
+  try {
+    sessionStorage.removeItem(PERSISTED_ABR_KEY);
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
 export interface AbrSampleOptions {
   /**
    * True when the transfer was served from warm cache (MediaFrameFlag.Cached)
@@ -37,6 +100,9 @@ export class ThroughputAbrController {
   private samples = 0;
   private lowThroughputStreak = 0;
   private lastSwitchMs = -Infinity;
+  private fastBatchBytes = 0;
+  private fastBatchMs = 0;
+  private fastBatchCount = 0;
 
   constructor(cfg: AbrControllerConfig = {}) {
     this.alpha = cfg.ewmaAlpha ?? 0.35;
@@ -48,12 +114,52 @@ export class ThroughputAbrController {
     this.minSampleMs = cfg.minSampleMs ?? 25;
   }
 
+  /**
+   * Seeds an initial bandwidth estimate (e.g. from a previous episode) while
+   * keeping `samples = 1` so at least one live measurement is required before
+   * switching variants.
+   */
+  seedBandwidthBps(bps: number): void {
+    if (this.samples > 0 || !Number.isFinite(bps) || bps <= 0) return;
+    this.ewmaBps = Math.min(MAX_FAST_SAMPLE_BPS, bps);
+    this.samples = 1;
+  }
+
   recordSample(bytes: number, elapsedMs: number, opts?: AbrSampleOptions): void {
-    if (bytes < 4096 || elapsedMs < this.minSampleMs) return;
+    if (bytes < 4096 || elapsedMs <= 0) return;
+    const cached = opts?.cached ?? true;
+
+    if (elapsedMs < this.minSampleMs) {
+      // Aggregate sub-25ms fast-LAN hits across consecutive segments instead of
+      // dropping them forever (so ABR can recover upward on fast local networks
+      // while still rejecting isolated single-segment kernel-buffer spikes).
+      if (!cached) return;
+      this.fastBatchBytes += bytes;
+      this.fastBatchMs += elapsedMs;
+      this.fastBatchCount += 1;
+      if (
+        this.fastBatchMs >= this.minSampleMs ||
+        (this.fastBatchCount >= 2 && this.fastBatchBytes >= FAST_BATCH_MIN_BYTES)
+      ) {
+        const aggBps = Math.min(
+          MAX_FAST_SAMPLE_BPS,
+          (this.fastBatchBytes * 8 * 1000) / Math.max(this.fastBatchMs, 1),
+        );
+        this.fastBatchBytes = 0;
+        this.fastBatchMs = 0;
+        this.fastBatchCount = 0;
+        this.applyCachedSample(aggBps);
+      }
+      return;
+    }
+
+    this.fastBatchBytes = 0;
+    this.fastBatchMs = 0;
+    this.fastBatchCount = 0;
+
     const instantBps = (bytes * 8 * 1000) / elapsedMs;
     if (!Number.isFinite(instantBps) || instantBps <= 0) return;
 
-    const cached = opts?.cached ?? true;
     if (!cached) {
       // Cold server-side transcodes are paced by the encoder, not the client's
       // network link. Never seed or drag EWMA downward from encoder pacing;
@@ -65,6 +171,10 @@ export class ThroughputAbrController {
       return;
     }
 
+    this.applyCachedSample(instantBps);
+  }
+
+  private applyCachedSample(instantBps: number): void {
     if (this.samples === 0) {
       this.ewmaBps = instantBps;
     } else {
@@ -87,6 +197,9 @@ export class ThroughputAbrController {
     this.samples = 0;
     this.lowThroughputStreak = 0;
     this.lastSwitchMs = -Infinity;
+    this.fastBatchBytes = 0;
+    this.fastBatchMs = 0;
+    this.fastBatchCount = 0;
   }
 
   /**

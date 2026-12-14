@@ -6,8 +6,19 @@
 // immediately to the decoder while preserving strict box boundaries.
 
 const MAX_BOX_BYTES = 32 * 1024 * 1024;
+const MAX_RETAINED_BUF_BYTES = 4 * 1024 * 1024;
 const FOURCC_MOOF = 0x6d6f6f66; // 'moof'
 const FOURCC_MDAT = 0x6d646174; // 'mdat'
+
+function readUint32BE(buf: Uint8Array, offset: number): number {
+  return (
+    ((buf[offset]! << 24) |
+      (buf[offset + 1]! << 16) |
+      (buf[offset + 2]! << 8) |
+      buf[offset + 3]!) >>>
+    0
+  );
+}
 
 export class CmafFrameError extends Error {
   constructor(message: string) {
@@ -18,19 +29,29 @@ export class CmafFrameError extends Error {
 
 /**
  * Incremental streaming ISO BMFF fragment framer over HTTP chunked CMAF bodies.
+ *
+ * Tracks pending `[styp/sidx...] + moof + mdat` spans by buffer offset so each
+ * emitted fragment requires only a single `Uint8Array.slice()` instead of per-box
+ * slices followed by concatenation.
  */
 export class CmafFragmentFramer {
   private buf: Uint8Array = new Uint8Array(0);
-  private head = 0;
+  // Start of the current unemitted fragment (leading styp/sidx/moof boxes).
+  private fragStart = 0;
+  // Cursor of the next unparsed box header (fragStart <= scanPos <= tail).
+  private scanPos = 0;
+  // End of valid received bytes in `buf`.
   private tail = 0;
-  private pendingBoxes: Uint8Array[] = [];
   private sawMoof = false;
 
   reset(): void {
-    this.head = 0;
+    this.fragStart = 0;
+    this.scanPos = 0;
     this.tail = 0;
-    this.pendingBoxes.length = 0;
     this.sawMoof = false;
+    if (this.buf.byteLength > MAX_RETAINED_BUF_BYTES) {
+      this.buf = new Uint8Array(0);
+    }
   }
 
   /**
@@ -43,16 +64,15 @@ export class CmafFragmentFramer {
     }
 
     const out: Uint8Array[] = [];
-    while (this.tail - this.head >= 8) {
-      const view = new DataView(this.buf.buffer, this.buf.byteOffset + this.head, this.tail - this.head);
-      const size32 = view.getUint32(0, false);
-      const boxType = view.getUint32(4, false);
+    while (this.tail - this.scanPos >= 8) {
+      const size32 = readUint32BE(this.buf, this.scanPos);
+      const boxType = readUint32BE(this.buf, this.scanPos + 4);
 
       let boxSize = size32;
       if (size32 === 1) {
-        if (this.tail - this.head < 16) break;
-        const hi = view.getUint32(8, false);
-        const lo = view.getUint32(12, false);
+        if (this.tail - this.scanPos < 16) break;
+        const hi = readUint32BE(this.buf, this.scanPos + 8);
+        const lo = readUint32BE(this.buf, this.scanPos + 12);
         boxSize = hi * 0x100000000 + lo;
         if (boxSize < 16) {
           throw new CmafFrameError(`Invalid 64-bit ISO BMFF box size ${boxSize}`);
@@ -66,38 +86,39 @@ export class CmafFragmentFramer {
       if (boxSize > MAX_BOX_BYTES) {
         throw new CmafFrameError(`ISO BMFF box size ${boxSize} exceeds ${MAX_BOX_BYTES} byte cap`);
       }
-      if (this.tail - this.head < boxSize) {
+      if (this.tail - this.scanPos < boxSize) {
         break;
       }
 
-      const box = this.buf.slice(this.head, this.head + boxSize);
-      this.head += boxSize;
+      const boxEnd = this.scanPos + boxSize;
 
       if (boxType === FOURCC_MOOF) {
         // If a previous moof had no mdat (unusual), flush it first.
-        if (this.sawMoof && this.pendingBoxes.length > 0) {
-          out.push(concatBoxes(this.pendingBoxes));
-          this.pendingBoxes.length = 0;
+        if (this.sawMoof && this.scanPos > this.fragStart) {
+          out.push(this.buf.slice(this.fragStart, this.scanPos));
+          this.fragStart = this.scanPos;
         }
-        this.pendingBoxes.push(box);
+        this.scanPos = boxEnd;
         this.sawMoof = true;
       } else if (boxType === FOURCC_MDAT && this.sawMoof) {
-        this.pendingBoxes.push(box);
-        out.push(concatBoxes(this.pendingBoxes));
-        this.pendingBoxes.length = 0;
+        this.scanPos = boxEnd;
+        out.push(this.buf.slice(this.fragStart, this.scanPos));
+        this.fragStart = this.scanPos;
         this.sawMoof = false;
       } else {
-        this.pendingBoxes.push(box);
+        this.scanPos = boxEnd;
       }
     }
 
-    if (this.head === this.tail) {
-      this.head = 0;
+    if (this.fragStart === this.tail) {
+      this.fragStart = 0;
+      this.scanPos = 0;
       this.tail = 0;
-    } else if (this.head > 0 && this.head >= this.buf.byteLength / 2) {
-      this.buf.copyWithin(0, this.head, this.tail);
-      this.tail -= this.head;
-      this.head = 0;
+    } else if (this.fragStart > 0 && this.fragStart >= this.buf.byteLength / 2) {
+      this.buf.copyWithin(0, this.fragStart, this.tail);
+      this.scanPos -= this.fragStart;
+      this.tail -= this.fragStart;
+      this.fragStart = 0;
     }
 
     return out;
@@ -108,22 +129,24 @@ export class CmafFragmentFramer {
    * or moof without mdat was truncated mid-transfer so the caller can retry.
    */
   finish(): Uint8Array[] {
-    if (this.tail > this.head) {
-      throw new CmafFrameError(`Truncated ISO BMFF box (${this.tail - this.head} trailing bytes)`);
+    if (this.tail > this.scanPos) {
+      throw new CmafFrameError(`Truncated ISO BMFF box (${this.tail - this.scanPos} trailing bytes)`);
     }
     if (this.sawMoof) {
       throw new CmafFrameError('Truncated CMAF fragment: moof without matching mdat');
     }
-    if (this.pendingBoxes.length === 0) {
+    if (this.scanPos <= this.fragStart) {
       return [];
     }
-    const trailing = concatBoxes(this.pendingBoxes);
-    this.pendingBoxes.length = 0;
+    const trailing = this.buf.slice(this.fragStart, this.scanPos);
+    this.fragStart = 0;
+    this.scanPos = 0;
+    this.tail = 0;
     return [trailing];
   }
 
   private append(chunk: Uint8Array): void {
-    const avail = this.tail - this.head;
+    const avail = this.tail - this.fragStart;
     const needed = avail + chunk.byteLength;
     if (needed > this.buf.byteLength) {
       let nextCap = Math.max(4096, this.buf.byteLength * 2);
@@ -132,32 +155,21 @@ export class CmafFragmentFramer {
       }
       const next = new Uint8Array(nextCap);
       if (avail > 0) {
-        next.set(this.buf.subarray(this.head, this.tail), 0);
+        next.set(this.buf.subarray(this.fragStart, this.tail), 0);
       }
       this.buf = next;
-      this.head = 0;
+      this.scanPos -= this.fragStart;
+      this.fragStart = 0;
       this.tail = avail;
     } else if (this.tail + chunk.byteLength > this.buf.byteLength) {
       if (avail > 0) {
-        this.buf.copyWithin(0, this.head, this.tail);
+        this.buf.copyWithin(0, this.fragStart, this.tail);
       }
-      this.head = 0;
+      this.scanPos -= this.fragStart;
+      this.fragStart = 0;
       this.tail = avail;
     }
     this.buf.set(chunk, this.tail);
     this.tail += chunk.byteLength;
   }
-}
-
-function concatBoxes(boxes: Uint8Array[]): Uint8Array {
-  if (boxes.length === 1) return boxes[0];
-  let total = 0;
-  for (const b of boxes) total += b.byteLength;
-  const out = new Uint8Array(total);
-  let off = 0;
-  for (const b of boxes) {
-    out.set(b, off);
-    off += b.byteLength;
-  }
-  return out;
 }

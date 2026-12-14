@@ -7,6 +7,7 @@ import {
   resolveInitialSubtitlePreference,
   resolveNativeFallbackAction,
   resolveRequestedSubIdx,
+  shouldRefreshExpiredPlaybackSession,
 } from './playbackHelpers.ts';
 
 function makeSession(overrides: Partial<PlaybackSessionResponse> = {}): PlaybackSessionResponse {
@@ -335,5 +336,54 @@ test('resolveInitialSubtitlePreference handles Always Off burn-in override and p
       clientVobSubEnabled: true,
     }),
     { nextSubIdx: 2, markTouched: true, shouldRenegotiate: true },
+  );
+});
+
+test('shouldRefreshExpiredPlaybackSession detects expired 401/403 tickets once and ignores non-expired or non-auth errors', () => {
+  const now = 1_700_000_100_000;
+  assert.equal(
+    shouldRefreshExpiredPlaybackSession({
+      httpStatus: 403,
+      expiresAtUnixMs: now - 1000,
+      alreadyRefreshed: false,
+      nowMs: now,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldRefreshExpiredPlaybackSession({
+      httpStatus: 401,
+      expiresAtUnixMs: now + 3_000,
+      alreadyRefreshed: false,
+      nowMs: now,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldRefreshExpiredPlaybackSession({
+      httpStatus: 403,
+      expiresAtUnixMs: now - 1000,
+      alreadyRefreshed: true,
+      nowMs: now,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldRefreshExpiredPlaybackSession({
+      httpStatus: 403,
+      expiresAtUnixMs: now + 60_000,
+      alreadyRefreshed: false,
+      nowMs: now,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldRefreshExpiredPlaybackSession({
+      httpStatus: 500,
+      expiresAtUnixMs: now - 1000,
+      alreadyRefreshed: false,
+      nowMs: now,
+    }),
+    false,
   );
 });
