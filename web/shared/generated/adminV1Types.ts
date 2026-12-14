@@ -163,7 +163,10 @@ export interface JobsResponse {
 }
 
 export interface BufferingPolicy {
+  /** When disabled, enforce one video download per playback. */
   enabled: boolean;
+  /** Maximum downloads per playback when enabled. Retained while disabled. */
+  max_parallel_downloads: number;
 }
 
 export interface ActiveStream {
@@ -730,7 +733,7 @@ export interface AdminV1Operations {
       200: BufferingPolicy;
     };
   };
-  /** Allow up to four video downloads or enforce one per playback */
+  /** Configure the maximum simultaneous video downloads per playback */
   setBufferingPolicy: {
     method: 'PUT';
     path: '/admin/v1/playback/buffering';

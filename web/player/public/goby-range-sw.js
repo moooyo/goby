@@ -131,9 +131,11 @@ function clampWidth(value) {
 // Never let a late response from before a downgrade widen the window again.
 function observeLimit(session, headers) {
   const raw = headers.get('X-Goby-Parallel-Limit');
-  if (session.width === 1 || raw === null || raw === '4') return;
-  session.width = 1;
-  for (const stream of session.activeStreams) stream.cancelAhead();
+  if (raw === null) return;
+  const limit = /^[1-4]$/.test(raw) ? Number(raw) : 1;
+  if (limit >= session.width) return;
+  session.width = limit;
+  for (const stream of session.activeStreams) stream.trimAhead(limit - 1);
 }
 
 function parseByteRange(header) {
@@ -306,16 +308,20 @@ async function handleSessionFetch(request, upstreamUrl, session) {
   let reader;
   let output;
   let finished = false;
-  function cancelAhead() {
-    for (const entry of pending.values()) entry.controller.abort();
-    pending.clear();
+  function trimAhead(keep) {
+    // Map insertion order is byte order; preserve the closest ranges.
+    for (const [start, entry] of pending) {
+      if (keep-- > 0) continue;
+      pending.delete(start);
+      entry.controller.abort();
+    }
   }
   function finish(error) {
     if (finished) return;
     finished = true;
     request.signal?.removeEventListener('abort', abort);
     session.activeStreams.delete(handle);
-    cancelAhead();
+    trimAhead(0);
     if (error) {
       current.abort();
       reader?.cancel().catch(() => {});
@@ -324,7 +330,7 @@ async function handleSessionFetch(request, upstreamUrl, session) {
     flushSessionBytes(session);
   }
   function abort() { finish(new Error('Direct range cancelled')); }
-  const handle = { abort, cancelAhead };
+  const handle = { abort, trimAhead };
   session.activeStreams.add(handle);
   request.signal?.addEventListener('abort', abort, { once: true });
   if (request.signal?.aborted) abort();

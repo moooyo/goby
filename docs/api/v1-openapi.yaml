@@ -668,7 +668,9 @@ paths:
                 properties:
                   parallel_limit:
                     type: integer
-                    description: Maximum concurrent video downloads per playback (1 or 4).
+                    minimum: 1
+                    maximum: 4
+                    description: Maximum concurrent video downloads per playback (1–4).
   /api/v1/playback/sessions:
     post:
       operationId: createPlaybackSession
@@ -1739,6 +1741,8 @@ components:
       properties:
         parallel_limit:
           type: integer
+          minimum: 1
+          maximum: 4
           description: Authoritative upper bound on video concurrency for this viewing.
         session_id:
           type: integer

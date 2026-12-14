@@ -1490,7 +1490,8 @@ test('server policy caps a saved multi-download setting without replacing it', a
   const mock = createMockBackend();
   mock.state.user.ui_prefs.parallel_downloads = 4;
   await mock.install(page);
-  await page.route('**/api/v1/playback/capabilities', (route) => route.fulfill({ json: { parallel_limit: 1 } }));
+  let limit = 1;
+  await page.route('**/api/v1/playback/capabilities', (route) => route.fulfill({ json: { parallel_limit: limit } }));
   await signIn(page);
   await page.locator('.user-pill').click();
   const field = page.getByLabel('Parallel video buffering');
@@ -1500,6 +1501,16 @@ test('server policy caps a saved multi-download setting without replacing it', a
   await page.getByRole('button', { name: 'Save Preferences' }).click();
   await expect(page.locator('.toast')).toContainText('Preferences saved');
   expect(mock.state.user.ui_prefs.parallel_downloads).toBe(4);
+  for (limit of [2, 3]) {
+    await page.reload();
+    await expect(field).toBeEnabled();
+    await expect(field).toHaveValue(String(limit));
+    await expect(field.locator('option')).toHaveCount(limit);
+    await expect(page.getByText(/Your preference of 4 is retained/)).toBeVisible();
+    await page.getByRole('button', { name: 'Save Preferences' }).click();
+    await expect(page.locator('.toast')).toContainText('Preferences saved');
+    expect(mock.state.user.ui_prefs.parallel_downloads).toBe(4);
+  }
   await page.unroute('**/api/v1/playback/capabilities');
   await page.reload();
   await expect(field).toBeEnabled();

@@ -89,13 +89,31 @@ func TestDownloadPolicyOnLiveHTTPRanges(t *testing.T) {
 		}
 		next := begin(t.Context(), path)
 		check(next, "")
-		if err := policy.SetEnabled(t.Context(), false); err != nil {
+		if err := policy.Update(t.Context(), playstate.BufferingSettings{Enabled: true, MaxParallelDownloads: 3}); err != nil {
 			t.Fatal(err)
 		}
-		for _, w := range active[:3] {
-			finish(w)
-			check(next, "")
+		finish(active[0])
+		check(next, "")
+		finish(active[1])
+		check(next, "3")
+		third := next
+		next = begin(t.Context(), path)
+		check(next, "")
+		if err := policy.Update(t.Context(), playstate.BufferingSettings{Enabled: true, MaxParallelDownloads: 2}); err != nil {
+			t.Fatal(err)
 		}
+		finish(active[2])
+		check(next, "")
+		finish(third)
+		check(next, "2")
+		second := next
+		next = begin(t.Context(), path)
+		check(next, "")
+		if err := policy.Update(t.Context(), playstate.BufferingSettings{Enabled: false, MaxParallelDownloads: 2}); err != nil {
+			t.Fatal(err)
+		}
+		finish(second)
+		check(next, "")
 		finish(active[3])
 		check(next, "1")
 		// A worker can still read the input while the output lane is occupied.

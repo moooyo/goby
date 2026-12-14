@@ -1064,6 +1064,34 @@ test('runtime server downgrade retires future reads without aborting ordered pla
   assert.deepEqual(appended, [0, 1, 2, 3, 4, 5]);
 });
 
+test('a lower parallel cap keeps the nearest queued segment and ignores late higher limits', async (t) => {
+  const appended: number[] = [];
+  const requests: number[] = [];
+  let release!: () => void;
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    const i = Number(url.split('/').pop()!.split('.')[0]);
+    requests.push(i);
+    const headers = { ...segmentHeaders(i, 6), 'X-Goby-Parallel-Limit': i === 1 ? '2' : '4' };
+    if (i !== 0) return makeChunkedResponse([makeFrag(i)], headers);
+    return new Response(new ReadableStream({ start(c) {
+      c.enqueue(makeFrag(i));
+      release = () => c.close();
+    } }), { headers });
+  });
+  const done = parallelPump(new AbortController().signal, appended, {
+    downloadWidth: () => 4,
+    waitForBufferBudget: async () => {
+      if (appended.length >= 2) assert.ok(requests.at(-1)! <= appended.length, 'only one segment ahead');
+    },
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(requests, [0, 1, 2, 3]);
+  release();
+  await done;
+  assert.deepEqual(appended, [0, 1, 2, 3, 4, 5]);
+  assert.deepEqual(requests, [0, 1, 2, 3, 2, 3, 4, 5]);
+});
+
 test('browser-cache replay after a seek does not register as fresh network bytes', async (t) => {
   const store = new SegmentFetchStore();
   let probes = 0;

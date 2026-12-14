@@ -21,8 +21,12 @@ test('aggregate overlapping transfers over wall time, then expire old bytes', ()
 });
 
 test('parallelism requires both player opt-in and affirmative server permission', () => {
-  for (const limit of [undefined, NaN, 0, 1, 2, 9]) assert.equal(effectiveDownloads(4, limit), 1);
+  for (const limit of [undefined, NaN, 0, 1, 2.5, 9]) assert.equal(effectiveDownloads(4, limit), 1);
   for (const preference of [NaN, 0, 1, 1.5]) assert.equal(effectiveDownloads(preference, 4), 1);
-  assert.equal(effectiveDownloads(3, 4), 3);
+  for (const limit of [1, 2, 3, 4]) {
+    for (const preference of [1, 2, 3, 4]) {
+      assert.equal(effectiveDownloads(preference, limit), Math.min(preference, limit));
+    }
+  }
   assert.equal(effectiveDownloads(9, 4), 4);
 });

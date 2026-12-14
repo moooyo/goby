@@ -1,22 +1,20 @@
 package adminapi
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 
 	"github.com/moooyo/goby/internal/core/identity"
+	"github.com/moooyo/goby/internal/core/playstate"
 )
 
 const playbackBufferingAuditAction = "playback.buffering_update"
 
-// PlaybackBufferingResponse is returned by GET and PUT /admin/v1/playback/buffering.
-type PlaybackBufferingResponse struct {
-	Enabled bool `json:"enabled"`
-}
-
 // UpdatePlaybackBufferingRequest is the JSON payload for PUT /admin/v1/playback/buffering.
 type UpdatePlaybackBufferingRequest struct {
-	Enabled *bool `json:"enabled"`
+	Enabled              *bool `json:"enabled"`
+	MaxParallelDownloads int   `json:"max_parallel_downloads"`
 }
 
 func (h *Handler) handleGetPlaybackBuffering(w http.ResponseWriter, _ *http.Request, _ identity.Principal) {
@@ -24,9 +22,7 @@ func (h *Handler) handleGetPlaybackBuffering(w http.ResponseWriter, _ *http.Requ
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "playback buffering policy unavailable")
 		return
 	}
-	writeJSON(w, http.StatusOK, PlaybackBufferingResponse{
-		Enabled: h.bufferingPolicy.Enabled(),
-	})
+	writeJSON(w, http.StatusOK, h.bufferingPolicy.Settings())
 }
 
 func (h *Handler) handlePutPlaybackBuffering(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
@@ -48,15 +44,19 @@ func (h *Handler) handlePutPlaybackBuffering(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	target := fmt.Sprintf("playback:buffering:enabled=%t", *req.Enabled)
-	if err := h.bufferingPolicy.SetEnabled(r.Context(), *req.Enabled); err != nil {
+	settings := playstate.BufferingSettings{Enabled: *req.Enabled, MaxParallelDownloads: req.MaxParallelDownloads}
+	target := fmt.Sprintf("playback:buffering:enabled=%t:max=%d", settings.Enabled, settings.MaxParallelDownloads)
+	if err := h.bufferingPolicy.Update(r.Context(), settings); err != nil {
+		if errors.Is(err, playstate.ErrInvalidBufferingLimit) {
+			writeError(w, http.StatusBadRequest, "invalid_request", "max_parallel_downloads must be an integer between 2 and 4")
+			h.audit(w, r, principal, playbackBufferingAuditAction, target, http.StatusBadRequest)
+			return
+		}
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to update playback buffering policy")
 		h.audit(w, r, principal, playbackBufferingAuditAction, target, http.StatusInternalServerError)
 		return
 	}
 
-	writeJSON(w, http.StatusOK, PlaybackBufferingResponse{
-		Enabled: h.bufferingPolicy.Enabled(),
-	})
+	writeJSON(w, http.StatusOK, h.bufferingPolicy.Settings())
 	h.audit(w, r, principal, playbackBufferingAuditAction, target, http.StatusOK)
 }

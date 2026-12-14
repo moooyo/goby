@@ -662,7 +662,7 @@ interface Harness {
 
 async function installAdminMocks(page: Page): Promise<Harness> {
   const state = createInitialState();
-  let parallel = true;
+  let policy = { enabled: true, max_parallel_downloads: 4 };
   const requests: RecordedRequest[] = [];
   const pageErrors: string[] = [];
   const legacyRequests: string[] = [];
@@ -838,8 +838,8 @@ async function installAdminMocks(page: Page): Promise<Harness> {
 
     // Playback
     if (pathname === '/admin/v1/playback/buffering' && (method === 'GET' || method === 'PUT')) {
-      if (method === 'PUT') parallel = (body as { enabled: boolean }).enabled;
-      await route.fulfill({ json: { enabled: parallel } });
+      if (method === 'PUT') policy = body as typeof policy;
+      await route.fulfill({ json: policy });
       return;
     }
     if (method === 'GET' && pathname === '/admin/v1/playback/active') {
@@ -2256,19 +2256,31 @@ test.describe('Goby Admin UX Polish E2E (Hermetic Chromium)', () => {
 });
 
 
-test('playback policy can disable and re-enable parallel downloads', async ({ page }) => {
+test('playback maximum survives refresh, disable and re-enable', async ({ page }) => {
   const harness = await installAdminMocks(page);
   await signIn(page, '#/playback');
   const control = page.getByRole('switch', { name: 'Allow parallel video buffering' });
+  const maximum = page.getByLabel('Maximum downloads');
   await expect(control).toBeChecked();
+  await expect(maximum).toHaveValue('4');
+  await maximum.selectOption('3');
+  await expect(maximum).toHaveValue('3');
   await control.click();
-  await expect(control).not.toBeChecked();
-  await page.getByRole('button', { name: 'Refresh', exact: true }).click();
   await expect(page.getByText('Single only', { exact: true })).toBeVisible();
+  await expect(maximum).toBeDisabled();
+  await page.getByRole('button', { name: 'Refresh', exact: true }).click();
+  await expect(maximum).toHaveValue('3');
   await control.click();
-  await expect(control).toBeChecked();
+  await expect(maximum).toBeEnabled();
+  await expect(maximum).toHaveValue('3');
+  await page.setViewportSize({ width: 375, height: 812 });
+  await maximum.selectOption('2');
+  await expect(maximum).toHaveValue('2');
   expect(harness.findRequests('PUT', '/admin/v1/playback/buffering').map((r) => r.body))
-    .toEqual([{ enabled: false }, { enabled: true }]);
+    .toEqual([
+      { enabled: true, max_parallel_downloads: 3 }, { enabled: false, max_parallel_downloads: 3 },
+      { enabled: true, max_parallel_downloads: 3 }, { enabled: true, max_parallel_downloads: 2 },
+    ]);
 });
 
 test('failed buffering policy write keeps the confirmed value and permits retry', async ({ page }) => {
@@ -2277,9 +2289,11 @@ test('failed buffering policy write keeps the confirmed value and permits retry'
   const control = page.getByRole('switch', { name: 'Allow parallel video buffering' });
   await expect(control).toBeChecked();
   await page.route('**/admin/v1/playback/buffering', (route) => route.fulfill({ status: 503 }), { times: 1 });
-  await control.click();
+  const maximum = page.getByLabel('Maximum downloads');
+  await maximum.selectOption('2');
   await expect(page.getByText(/Could not save the buffering policy/)).toBeVisible();
   await expect(control).toBeChecked();
-  await control.click();
-  await expect(control).not.toBeChecked();
+  await expect(maximum).toHaveValue('4');
+  await maximum.selectOption('2');
+  await expect(maximum).toHaveValue('2');
 });

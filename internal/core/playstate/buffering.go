@@ -21,22 +21,37 @@ const (
 )
 
 var (
+	ErrInvalidBufferingLimit      = errors.New("playstate: maximum parallel downloads must be between 2 and 4")
 	ErrBufferingPolicyUnavailable = errors.New("playstate: buffering policy unavailable")
 	ErrBufferingPolicyClosed      = errors.New("playstate: buffering policy closed")
 )
 
+// BufferingSettings retains the configured ceiling while parallelism is disabled.
+type BufferingSettings struct {
+	Enabled              bool `json:"enabled"`
+	MaxParallelDownloads int  `json:"max_parallel_downloads"`
+}
+
+func (s BufferingSettings) valid() bool {
+	return s.MaxParallelDownloads >= 2 && s.MaxParallelDownloads <= BufferingLimitParallel
+}
+
+func defaultBufferingSettings() BufferingSettings {
+	return BufferingSettings{Enabled: true, MaxParallelDownloads: BufferingLimitParallel}
+}
+
 type bufferingPolicyEvent struct {
-	Enabled  *bool `json:"enabled"`
+	BufferingSettings
 	Revision int64 `json:"revision"`
 }
 
-type loadBuffering func(context.Context) (enabled bool, revision int64, found bool, err error)
-type saveBuffering func(context.Context, bool) (enabled bool, revision int64, err error)
+type loadBuffering func(context.Context) (BufferingSettings, int64, error)
+type saveBuffering func(context.Context, BufferingSettings) (int64, error)
 
 // BufferingPolicy serializes rare administrative writes and reloads, never media
 // reads. An unconfigured server allows opt-in; failed reloads enforce one lane.
 type BufferingPolicy struct {
-	enabled  atomic.Bool
+	settings atomic.Pointer[BufferingSettings]
 	mu       sync.Mutex
 	revision int64
 	closed   bool
@@ -53,30 +68,31 @@ func NewBufferingPolicy(ctx context.Context, pool *pgxpool.Pool, b bus.Bus) (*Bu
 	if pool == nil {
 		return newBufferingPolicy(ctx, b, nil, nil)
 	}
-	load := func(ctx context.Context) (bool, int64, bool, error) {
-		var enabled bool
+	load := func(ctx context.Context) (BufferingSettings, int64, error) {
+		var settings BufferingSettings
 		var revision int64
-		err := pool.QueryRow(ctx, `SELECT parallel_downloads_enabled, revision FROM playback_buffering_policy WHERE id = 1`).Scan(&enabled, &revision)
+		err := pool.QueryRow(ctx, `SELECT parallel_downloads_enabled, max_parallel_downloads, revision FROM playback_buffering_policy WHERE id = 1`).Scan(&settings.Enabled, &settings.MaxParallelDownloads, &revision)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return true, 0, false, nil
+			return defaultBufferingSettings(), 0, nil
 		}
-		return enabled, revision, true, err
+		return settings, revision, err
 	}
 	pgBus, _ := b.(*bus.PGBus)
-	save := func(ctx context.Context, enabled bool) (bool, int64, error) {
+	save := func(ctx context.Context, settings BufferingSettings) (int64, error) {
 		var revision int64
 		err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
 			err := tx.QueryRow(ctx, `
-				INSERT INTO playback_buffering_policy (id, parallel_downloads_enabled) VALUES (1, $1)
+				INSERT INTO playback_buffering_policy (id, parallel_downloads_enabled, max_parallel_downloads) VALUES (1, $1, $2)
 				ON CONFLICT (id) DO UPDATE SET parallel_downloads_enabled = EXCLUDED.parallel_downloads_enabled,
+					max_parallel_downloads = EXCLUDED.max_parallel_downloads,
 					revision = playback_buffering_policy.revision + 1, updated_at = now()
-				RETURNING revision`, enabled).Scan(&revision)
+				RETURNING revision`, settings.Enabled, settings.MaxParallelDownloads).Scan(&revision)
 			if err == nil && pgBus != nil {
-				_, err = pgBus.PublishTx(ctx, tx, bus.TopicPlaybackBuffering, bufferingPolicyEvent{&enabled, revision})
+				_, err = pgBus.PublishTx(ctx, tx, bus.TopicPlaybackBuffering, bufferingPolicyEvent{settings, revision})
 			}
 			return err
 		})
-		return enabled, revision, err
+		return revision, err
 	}
 	return newBufferingPolicy(ctx, b, load, save)
 }
@@ -86,7 +102,8 @@ func newBufferingPolicy(ctx context.Context, b bus.Bus, load loadBuffering, save
 	if _, ok := b.(*bus.PGBus); ok && save != nil {
 		p.publish = nil
 	}
-	p.enabled.Store(true)
+	defaults := defaultBufferingSettings()
+	p.settings.Store(&defaults)
 	if load != nil {
 		p.retry = make(chan struct{}, 1)
 	}
@@ -108,18 +125,35 @@ func newBufferingPolicy(ctx context.Context, b bus.Bus, load loadBuffering, save
 	return p, nil
 }
 
-func (p *BufferingPolicy) Enabled() bool { return p != nil && p.enabled.Load() }
+func (p *BufferingPolicy) Settings() BufferingSettings {
+	if p != nil {
+		if current := p.settings.Load(); current != nil {
+			return *current
+		}
+	}
+	return BufferingSettings{MaxParallelDownloads: BufferingLimitParallel}
+}
 
 func (p *BufferingPolicy) Limit() int {
-	if p.Enabled() {
-		return BufferingLimitParallel
+	s := p.Settings()
+	if s.Enabled {
+		return s.MaxParallelDownloads
 	}
 	return BufferingLimitSerial
 }
 
-func (p *BufferingPolicy) SetEnabled(ctx context.Context, enabled bool) error {
+func (p *BufferingPolicy) failClosed() {
+	s := p.Settings()
+	s.Enabled = false
+	p.settings.Store(&s)
+}
+
+func (p *BufferingPolicy) Update(ctx context.Context, settings BufferingSettings) error {
 	if p == nil {
 		return ErrBufferingPolicyUnavailable
+	}
+	if !settings.valid() {
+		return ErrInvalidBufferingLimit
 	}
 	p.mu.Lock()
 	if p.closed {
@@ -129,18 +163,18 @@ func (p *BufferingPolicy) SetEnabled(ctx context.Context, enabled bool) error {
 	rev := p.revision + 1
 	if p.save != nil {
 		var err error
-		enabled, rev, err = p.save(ctx, enabled)
+		rev, err = p.save(ctx, settings)
 		if err != nil {
 			p.mu.Unlock()
 			return err
 		}
 	}
 	p.revision = rev
-	p.enabled.Store(enabled)
+	p.settings.Store(&settings)
 	p.mu.Unlock()
 	// MemoryBus invokes subscribers synchronously, including this node.
 	if p.publish != nil {
-		return p.publish.Publish(ctx, bus.TopicPlaybackBuffering, bufferingPolicyEvent{&enabled, rev})
+		return p.publish.Publish(ctx, bus.TopicPlaybackBuffering, bufferingPolicyEvent{settings, rev})
 	}
 	return nil
 }
@@ -158,10 +192,10 @@ func (p *BufferingPolicy) onUpdate(ctx context.Context, ev bus.Event) {
 	if p.closed {
 		return
 	}
-	if json.Unmarshal(ev.Payload, &event) != nil || event.Enabled == nil || event.Revision < 1 {
-		p.enabled.Store(false)
+	if json.Unmarshal(ev.Payload, &event) != nil || !event.valid() || event.Revision < 1 {
+		p.failClosed()
 	} else if event.Revision > p.revision {
-		p.enabled.Store(*event.Enabled)
+		p.settings.Store(&event.BufferingSettings)
 		p.revision = event.Revision
 	}
 }
@@ -178,9 +212,12 @@ func (p *BufferingPolicy) Reload(ctx context.Context) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	enabled, rev, found, err := p.load(ctx)
+	settings, rev, err := p.load(ctx)
+	if err == nil && !settings.valid() {
+		err = ErrInvalidBufferingLimit
+	}
 	if err != nil {
-		p.enabled.Store(false)
+		p.failClosed()
 		select {
 		case p.retry <- struct{}{}:
 		default:
@@ -188,7 +225,7 @@ func (p *BufferingPolicy) Reload(ctx context.Context) error {
 		return err
 	}
 	p.revision = rev
-	p.enabled.Store(!found || enabled)
+	p.settings.Store(&settings)
 	return nil
 }
 

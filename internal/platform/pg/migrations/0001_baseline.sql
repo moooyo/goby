@@ -664,6 +664,7 @@ CREATE TABLE IF NOT EXISTS goby_security_key_rings (
 CREATE TABLE IF NOT EXISTS playback_buffering_policy (
     id                         SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
     parallel_downloads_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    max_parallel_downloads     SMALLINT NOT NULL DEFAULT 4 CHECK (max_parallel_downloads BETWEEN 2 AND 4),
     revision                   BIGINT NOT NULL DEFAULT 1 CHECK (revision >= 1),
     updated_at                 TIMESTAMPTZ NOT NULL DEFAULT now()
 );

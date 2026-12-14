@@ -358,7 +358,7 @@ paths:
                 $ref: '#/components/schemas/BufferingPolicy'
     put:
       operationId: setBufferingPolicy
-      summary: Allow up to four video downloads or enforce one per playback
+      summary: Configure the maximum simultaneous video downloads per playback
       requestBody:
         required: true
         content:
@@ -1505,10 +1505,17 @@ components:
           type: integer
     BufferingPolicy:
       type: object
-      required: [enabled]
+      required: [enabled, max_parallel_downloads]
       properties:
         enabled:
           type: boolean
+          description: When disabled, enforce one video download per playback.
+        max_parallel_downloads:
+          type: integer
+          minimum: 2
+          maximum: 4
+          default: 4
+          description: Maximum downloads per playback when enabled. Retained while disabled.
     ActiveStream:
       type: object
       required: [session_id, user_id, item_id, asset_id, tier, position_ms, paused, node_id, updated_at]

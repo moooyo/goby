@@ -157,11 +157,11 @@ func TestPlaybackBufferingAuthRequired(t *testing.T) {
 		want   int
 	}{
 		{name: "get_unauthenticated", method: http.MethodGet, token: "", want: http.StatusUnauthorized},
-		{name: "put_unauthenticated", method: http.MethodPut, token: "", body: `{"enabled":false}`, want: http.StatusUnauthorized},
+		{name: "put_unauthenticated", method: http.MethodPut, token: "", body: `{"enabled":false,"max_parallel_downloads":3}`, want: http.StatusUnauthorized},
 		{name: "get_non_admin", method: http.MethodGet, token: env.userToken, want: http.StatusForbidden},
-		{name: "put_non_admin", method: http.MethodPut, token: env.userToken, body: `{"enabled":false}`, want: http.StatusForbidden},
+		{name: "put_non_admin", method: http.MethodPut, token: env.userToken, body: `{"enabled":false,"max_parallel_downloads":3}`, want: http.StatusForbidden},
 		{name: "get_invalid_token", method: http.MethodGet, token: "bogus-token", want: http.StatusUnauthorized},
-		{name: "put_invalid_token", method: http.MethodPut, token: "bogus-token", body: `{"enabled":false}`, want: http.StatusUnauthorized},
+		{name: "put_invalid_token", method: http.MethodPut, token: "bogus-token", body: `{"enabled":false,"max_parallel_downloads":3}`, want: http.StatusUnauthorized},
 	}
 
 	for _, tc := range cases {
@@ -186,7 +186,7 @@ func TestPlaybackBufferingUnavailableWhenUnconfigured(t *testing.T) {
 		t.Fatalf("GET unconfigured status = %d, want 503", getRec.Code)
 	}
 
-	putRec := doBufferingReq(t, env.routes, http.MethodPut, env.adminToken, `{"enabled":false}`)
+	putRec := doBufferingReq(t, env.routes, http.MethodPut, env.adminToken, `{"enabled":false,"max_parallel_downloads":3}`)
 	if putRec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("PUT unconfigured status = %d, want 503", putRec.Code)
 	}
@@ -200,40 +200,40 @@ func TestPlaybackBufferingUnavailableWhenUnconfigured(t *testing.T) {
 func TestPlaybackBufferingGetPutAuditAndClusterSync(t *testing.T) {
 	env := setupBufferingEnv(t, true)
 
-	// 1. Default GET returns {"enabled":true}.
+	// 1. Default GET allows up to four downloads.
 	rec := doBufferingReq(t, env.routes, http.MethodGet, env.adminToken, "")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("initial GET status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
 	}
-	if strings.TrimSpace(rec.Body.String()) != `{"enabled":true}` {
-		t.Fatalf("initial GET body = %s, want {\"enabled\":true}", rec.Body.String())
+	if strings.TrimSpace(rec.Body.String()) != `{"enabled":true,"max_parallel_downloads":4}` {
+		t.Fatalf("initial GET body = %s, want enabled with maximum 4", rec.Body.String())
 	}
 
-	// 2. PUT {"enabled":false} updates primary and peer policy and emits audit log.
-	rec = doBufferingReq(t, env.routes, http.MethodPut, env.adminToken, `{"enabled":false}`)
+	// 2. Disabling with a maximum of three updates primary and peer policy and emits audit log.
+	rec = doBufferingReq(t, env.routes, http.MethodPut, env.adminToken, `{"enabled":false,"max_parallel_downloads":3}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("PUT false status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
 	}
-	if strings.TrimSpace(rec.Body.String()) != `{"enabled":false}` {
-		t.Fatalf("PUT false body = %s, want {\"enabled\":false}", rec.Body.String())
+	if strings.TrimSpace(rec.Body.String()) != `{"enabled":false,"max_parallel_downloads":3}` {
+		t.Fatalf("PUT false body = %s, want disabled with maximum 3", rec.Body.String())
 	}
 	if env.policy.Limit() != playstate.BufferingLimitSerial || env.peerPolicy.Limit() != playstate.BufferingLimitSerial {
 		t.Fatalf("after PUT false limits: primary=%d peer=%d, want 1/1", env.policy.Limit(), env.peerPolicy.Limit())
 	}
 
-	// 3. Subsequent GET reflects {"enabled":false}.
+	// 3. Subsequent GET retains the configured ceiling.
 	rec = doBufferingReq(t, env.routes, http.MethodGet, env.adminToken, "")
-	if rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != `{"enabled":false}` {
-		t.Fatalf("GET after disable = (%d, %s), want (200, {\"enabled\":false})", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != `{"enabled":false,"max_parallel_downloads":3}` {
+		t.Fatalf("GET after disable = (%d, %s), want disabled with maximum 3", rec.Code, rec.Body.String())
 	}
 
-	// 4. PUT {"enabled":true} re-enables across cluster.
-	rec = doBufferingReq(t, env.routes, http.MethodPut, env.adminToken, `{"enabled":true}`)
-	if rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != `{"enabled":true}` {
-		t.Fatalf("PUT true = (%d, %s), want (200, {\"enabled\":true})", rec.Code, rec.Body.String())
+	// 4. Re-enable at three downloads across cluster.
+	rec = doBufferingReq(t, env.routes, http.MethodPut, env.adminToken, `{"enabled":true,"max_parallel_downloads":3}`)
+	if rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != `{"enabled":true,"max_parallel_downloads":3}` {
+		t.Fatalf("PUT true = (%d, %s), want enabled with maximum 3", rec.Code, rec.Body.String())
 	}
-	if env.policy.Limit() != playstate.BufferingLimitParallel || env.peerPolicy.Limit() != playstate.BufferingLimitParallel {
-		t.Fatalf("after PUT true limits: primary=%d peer=%d, want 4/4", env.policy.Limit(), env.peerPolicy.Limit())
+	if env.policy.Limit() != 3 || env.peerPolicy.Limit() != 3 {
+		t.Fatalf("after PUT true limits: primary=%d peer=%d, want 3/3", env.policy.Limit(), env.peerPolicy.Limit())
 	}
 
 	// 5. Verify structured audit entries for both PUT mutations.
@@ -243,13 +243,13 @@ func TestPlaybackBufferingGetPutAuditAndClusterSync(t *testing.T) {
 	}
 	if entries[0]["action"] != "playback.buffering_update" ||
 		entries[0]["actor_username"] != "admin" ||
-		entries[0]["target"] != "playback:buffering:enabled=false" ||
+		entries[0]["target"] != "playback:buffering:enabled=false:max=3" ||
 		entries[0]["status"] != float64(http.StatusOK) ||
 		entries[0]["request_id"] != "req-buffering-test" {
 		t.Fatalf("unexpected first audit entry: %+v", entries[0])
 	}
 	if entries[1]["action"] != "playback.buffering_update" ||
-		entries[1]["target"] != "playback:buffering:enabled=true" ||
+		entries[1]["target"] != "playback:buffering:enabled=true:max=3" ||
 		entries[1]["status"] != float64(http.StatusOK) {
 		t.Fatalf("unexpected second audit entry: %+v", entries[1])
 	}
@@ -263,7 +263,14 @@ func TestPlaybackBufferingPutValidationAndErrorAudit(t *testing.T) {
 		body string
 	}{
 		{name: "empty_body", body: ""},
-		{name: "missing_enabled", body: `{}`},
+		{name: "missing_enabled", body: `{"max_parallel_downloads":2}`},
+		{name: "missing_max", body: `{"enabled":true}`},
+		{name: "null_max", body: `{"enabled":true,"max_parallel_downloads":null}`},
+		{name: "too_low", body: `{"enabled":true,"max_parallel_downloads":1}`},
+		{name: "too_high", body: `{"enabled":true,"max_parallel_downloads":5}`},
+		{name: "invalid_disabled_max", body: `{"enabled":false,"max_parallel_downloads":0}`},
+		{name: "fractional", body: `{"enabled":true,"max_parallel_downloads":2.5}`},
+		{name: "string_max", body: `{"enabled":true,"max_parallel_downloads":"3"}`},
 		{name: "null_enabled", body: `{"enabled":null}`},
 		{name: "string_enabled", body: `{"enabled":"true"}`},
 		{name: "number_enabled", body: `{"enabled":1}`},
@@ -292,7 +299,7 @@ func TestPlaybackBufferingPutValidationAndErrorAudit(t *testing.T) {
 	// Closed policy surfaces 500 Internal Server Error and audits the failure.
 	env.policy.Close()
 	env.auditBuf.Reset()
-	rec := doBufferingReq(t, env.routes, http.MethodPut, env.adminToken, `{"enabled":false}`)
+	rec := doBufferingReq(t, env.routes, http.MethodPut, env.adminToken, `{"enabled":false,"max_parallel_downloads":3}`)
 	if rec.Code != http.StatusInternalServerError {
 		t.Fatalf("PUT on closed policy status = %d, want 500 (body=%s)", rec.Code, rec.Body.String())
 	}

@@ -48,6 +48,6 @@ export class DownloadMeter {
 }
 
 export function effectiveDownloads(preference: number, limit?: number): number {
-  if (limit !== 4 || !Number.isInteger(preference)) return 1;
-  return Math.min(4, Math.max(1, preference));
+  if (limit === undefined || !Number.isInteger(limit) || limit < 1 || limit > 4 || !Number.isInteger(preference)) return 1;
+  return Math.min(limit, Math.max(1, preference));
 }

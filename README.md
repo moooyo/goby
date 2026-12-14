@@ -26,15 +26,15 @@ All backend and frontend services ship as independent, hardened rootless OCI ima
 
 ## Video buffering
 
-In **Admin → Playback → Parallel video buffering**, allow up to four concurrent video downloads per playback (default) or enforce one. The switch is persisted, audited and propagated to replicas. Active requests can finish; subsequent admissions use the new limit, including requests with an existing ticket. The concurrency counter is local to the serving node. In HA, keep the [asset-affinity route](deploy/oci/Caddyfile.example) so requests for one file reach the same node. A round-robin balancer does not provide a shared counter.
+In **Admin → Playback → Parallel video buffering**, set **Maximum downloads** to 2, 3 or 4 (default) per playback. Turning off parallel buffering enforces one download without forgetting the configured maximum. Both settings are persisted, audited and propagated to replicas. Active requests can finish; subsequent admissions use the new limit, including requests with an existing ticket. The concurrency counter is local to the serving node. In HA, keep the [asset-affinity route](deploy/oci/Caddyfile.example) so requests for one file reach the same node. A round-robin balancer does not provide a shared counter.
 
-In **Player → Settings → Parallel video buffering**, choose one (default) to four requests. The preference applies on the next playback and survives a server override. Parallelism helps when individual requests are throttled, not when the link itself is saturated. Seeking may discard extra data.
+In **Player → Settings → Parallel video buffering**, choose from one (default) up to the server limit. The player uses the lower of the saved preference and the server limit. Lowering the limit takes effect for new requests; raising it restores the saved preference on the next playback. Parallelism helps when individual requests are throttled, not when the link itself is saturated. Seeking may discard extra data.
 
 - Native direct play uses validated 2 MiB byte ranges on the same origin over HTTPS or localhost, with a Service Worker at `/goby-range-sw.js`. If the bridge is unavailable, playback can use ordinary native delivery or compatible remux without forcing a transcode.
 - Independent remux video segments can download ahead. Live video encoding stays sequential in the player. Audio, initialization, subtitles and internal worker input reads do not consume the viewer's video slots.
 - The controls show continuous playable seconds at the playhead and a rolling media payload rate, not the encoded bitrate. Browser-managed playback without observable bytes shows no rate. A measured stream that stops downloading drops to zero.
 
-This feature adds `playback_buffering_policy` to the pre-GA database baseline. Review the [schema deployment notes](docs/architecture/rfc-v6-verification.md) before using an existing database.
+The pre-GA database baseline requires `playback_buffering_policy.max_parallel_downloads`. Review the [schema deployment notes](docs/architecture/rfc-v6-verification.md) before using an existing database.
 
 ## Verification
 

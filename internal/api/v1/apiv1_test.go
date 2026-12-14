@@ -642,7 +642,7 @@ func TestEndToEndNativeLoginBrowsePlaybackAndPlaystateRYW(t *testing.T) {
 	}
 
 	// The switch overrides client preference even after capabilities were read.
-	if err := env.buffering.SetEnabled(t.Context(), false); err != nil {
+	if err := env.buffering.Update(t.Context(), playstate.BufferingSettings{Enabled: false, MaxParallelDownloads: 3}); err != nil {
 		t.Fatal(err)
 	}
 	subIdx := 2

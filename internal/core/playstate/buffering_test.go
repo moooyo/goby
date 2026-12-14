@@ -21,11 +21,11 @@ func TestBufferingPolicyNilFailSafe(t *testing.T) {
 	if got := p.Limit(); got != BufferingLimitSerial {
 		t.Fatalf("nil Limit() = %d, want %d", got, BufferingLimitSerial)
 	}
-	if p.Enabled() {
+	if p.Settings().Enabled {
 		t.Fatal("nil Enabled() = true, want false")
 	}
-	if err := p.SetEnabled(context.Background(), true); !errors.Is(err, ErrBufferingPolicyUnavailable) {
-		t.Fatalf("nil SetEnabled() = %v, want ErrBufferingPolicyUnavailable", err)
+	if err := p.Update(context.Background(), BufferingSettings{Enabled: true, MaxParallelDownloads: 4}); !errors.Is(err, ErrBufferingPolicyUnavailable) {
+		t.Fatalf("nil Update() = %v, want ErrBufferingPolicyUnavailable", err)
 	}
 	// Close must be a safe no-op.
 	p.Close()
@@ -48,15 +48,15 @@ func TestBufferingPolicyMemoryModeAndBusSync(t *testing.T) {
 	}
 	defer nodeB.Close()
 
-	if nodeA.Limit() != BufferingLimitParallel || !nodeA.Enabled() {
-		t.Fatalf("default nodeA state: Limit=%d Enabled=%v, want 4/true", nodeA.Limit(), nodeA.Enabled())
+	if nodeA.Limit() != BufferingLimitParallel || !nodeA.Settings().Enabled {
+		t.Fatalf("default nodeA state: Limit=%d Enabled=%v, want 4/true", nodeA.Limit(), nodeA.Settings().Enabled)
 	}
-	if nodeB.Limit() != BufferingLimitParallel || !nodeB.Enabled() {
-		t.Fatalf("default nodeB state: Limit=%d Enabled=%v, want 4/true", nodeB.Limit(), nodeB.Enabled())
+	if nodeB.Limit() != BufferingLimitParallel || !nodeB.Settings().Enabled {
+		t.Fatalf("default nodeB state: Limit=%d Enabled=%v, want 4/true", nodeB.Limit(), nodeB.Settings().Enabled)
 	}
 
-	if err := nodeA.SetEnabled(ctx, false); err != nil {
-		t.Fatalf("nodeA.SetEnabled(false): %v", err)
+	if err := nodeA.Update(ctx, BufferingSettings{Enabled: false, MaxParallelDownloads: 4}); err != nil {
+		t.Fatalf("nodeA.Update(false): %v", err)
 	}
 	if nodeA.Limit() != BufferingLimitSerial || nodeB.Limit() != BufferingLimitSerial {
 		t.Fatalf("after disable: nodeA=%d nodeB=%d, want 1/1", nodeA.Limit(), nodeB.Limit())
@@ -64,7 +64,7 @@ func TestBufferingPolicyMemoryModeAndBusSync(t *testing.T) {
 
 	// Out-of-order stale revision must not regress newer state.
 	if err := mb.Publish(ctx, bus.TopicPlaybackBuffering, map[string]any{
-		"enabled":  true,
+		"enabled": true, "max_parallel_downloads": 2,
 		"revision": 1,
 	}); err != nil {
 		t.Fatalf("Publish stale event: %v", err)
@@ -74,8 +74,8 @@ func TestBufferingPolicyMemoryModeAndBusSync(t *testing.T) {
 	}
 
 	// Node B re-enables; Node A converges immediately.
-	if err := nodeB.SetEnabled(ctx, true); err != nil {
-		t.Fatalf("nodeB.SetEnabled(true): %v", err)
+	if err := nodeB.Update(ctx, BufferingSettings{Enabled: true, MaxParallelDownloads: 4}); err != nil {
+		t.Fatalf("nodeB.Update(true): %v", err)
 	}
 	if nodeA.Limit() != BufferingLimitParallel || nodeB.Limit() != BufferingLimitParallel {
 		t.Fatalf("after enable: nodeA=%d nodeB=%d, want 4/4", nodeA.Limit(), nodeB.Limit())
@@ -89,14 +89,14 @@ func TestBufferingPolicyMemoryModeAndBusSync(t *testing.T) {
 		t.Fatalf("corrupt payload did not fail safe: nodeA=%d nodeB=%d, want 1/1", nodeA.Limit(), nodeB.Limit())
 	}
 
-	// Close detaches subscription and rejects subsequent SetEnabled calls.
+	// Close detaches subscription and rejects subsequent Update calls.
 	nodeB.Close()
 	nodeB.Close() // idempotent
-	if err := nodeB.SetEnabled(ctx, true); !errors.Is(err, ErrBufferingPolicyClosed) {
-		t.Fatalf("closed SetEnabled() = %v, want ErrBufferingPolicyClosed", err)
+	if err := nodeB.Update(ctx, BufferingSettings{Enabled: true, MaxParallelDownloads: 4}); !errors.Is(err, ErrBufferingPolicyClosed) {
+		t.Fatalf("closed Update() = %v, want ErrBufferingPolicyClosed", err)
 	}
-	if err := nodeA.SetEnabled(ctx, true); err != nil {
-		t.Fatalf("nodeA.SetEnabled(true): %v", err)
+	if err := nodeA.Update(ctx, BufferingSettings{Enabled: true, MaxParallelDownloads: 4}); err != nil {
+		t.Fatalf("nodeA.Update(true): %v", err)
 	}
 	if nodeA.Limit() != BufferingLimitParallel {
 		t.Fatalf("nodeA.Limit() = %d, want 4", nodeA.Limit())
@@ -114,32 +114,35 @@ func TestBufferingPolicyStoreNoPerSegmentSQLAndEpochRefresh(t *testing.T) {
 	var (
 		mu          sync.Mutex
 		dbFound     = false
-		dbEnabled   = true
+		dbSettings  = defaultBufferingSettings()
 		dbRev       int64
 		loadErr     error
 		saveErr     error
 		loadCounter atomic.Int64
 	)
 
-	loadFn := func(_ context.Context) (bool, int64, bool, error) {
+	loadFn := func(_ context.Context) (BufferingSettings, int64, error) {
 		loadCounter.Add(1)
 		mu.Lock()
 		defer mu.Unlock()
 		if loadErr != nil {
-			return false, 0, false, loadErr
+			return BufferingSettings{}, 0, loadErr
 		}
-		return dbEnabled, dbRev, dbFound, nil
+		if !dbFound {
+			return defaultBufferingSettings(), 0, nil
+		}
+		return dbSettings, dbRev, nil
 	}
-	saveFn := func(_ context.Context, enabled bool) (bool, int64, error) {
+	saveFn := func(_ context.Context, settings BufferingSettings) (int64, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		if saveErr != nil {
-			return false, 0, saveErr
+			return 0, saveErr
 		}
 		dbFound = true
-		dbEnabled = enabled
+		dbSettings = settings
 		dbRev++
-		return dbEnabled, dbRev, nil
+		return dbRev, nil
 	}
 
 	p, err := newBufferingPolicy(ctx, mb, loadFn, saveFn)
@@ -171,19 +174,19 @@ func TestBufferingPolicyStoreNoPerSegmentSQLAndEpochRefresh(t *testing.T) {
 	mu.Lock()
 	saveErr = errors.New("db write failed")
 	mu.Unlock()
-	if err := p.SetEnabled(ctx, false); err == nil {
-		t.Fatal("SetEnabled expected error on save failure, got nil")
+	if err := p.Update(ctx, BufferingSettings{Enabled: false, MaxParallelDownloads: 4}); err == nil {
+		t.Fatal("Update expected error on save failure, got nil")
 	}
 	if p.Limit() != BufferingLimitParallel {
-		t.Fatalf("failed SetEnabled mutated Limit() = %d, want 4", p.Limit())
+		t.Fatalf("failed Update mutated Limit() = %d, want 4", p.Limit())
 	}
 
 	// Successful save persists and updates local state.
 	mu.Lock()
 	saveErr = nil
 	mu.Unlock()
-	if err := p.SetEnabled(ctx, false); err != nil {
-		t.Fatalf("SetEnabled(false): %v", err)
+	if err := p.Update(ctx, BufferingSettings{Enabled: false, MaxParallelDownloads: 4}); err != nil {
+		t.Fatalf("Update(false): %v", err)
 	}
 	if p.Limit() != BufferingLimitSerial {
 		t.Fatalf("Limit() after disable = %d, want 1", p.Limit())
@@ -193,7 +196,7 @@ func TestBufferingPolicyStoreNoPerSegmentSQLAndEpochRefresh(t *testing.T) {
 	// (including a lower revision such as after a backup restore).
 	mu.Lock()
 	dbFound = true
-	dbEnabled = true
+	dbSettings = defaultBufferingSettings()
 	dbRev = 1
 	mu.Unlock()
 	if err := mb.Publish(ctx, bus.TopicEpochReset, bus.EpochResetPayload{
@@ -220,7 +223,7 @@ func TestBufferingPolicyStoreNoPerSegmentSQLAndEpochRefresh(t *testing.T) {
 
 	mu.Lock()
 	loadErr = nil
-	dbEnabled = true
+	dbSettings = defaultBufferingSettings()
 	dbRev = 5
 	mu.Unlock()
 
@@ -236,8 +239,8 @@ func TestBufferingPolicyStoreNoPerSegmentSQLAndEpochRefresh(t *testing.T) {
 	}
 
 	// Row deletion followed by TopicEpochReset restores default enabled (4).
-	if err := p.SetEnabled(ctx, false); err != nil {
-		t.Fatalf("SetEnabled(false): %v", err)
+	if err := p.Update(ctx, BufferingSettings{Enabled: false, MaxParallelDownloads: 4}); err != nil {
+		t.Fatalf("Update(false): %v", err)
 	}
 	if p.Limit() != BufferingLimitSerial {
 		t.Fatalf("Limit() = %d, want 1", p.Limit())
@@ -263,9 +266,9 @@ func TestBufferingPolicyInitLoadErrorCleansUpSubscription(t *testing.T) {
 
 	var calls atomic.Int32
 	_, err := newBufferingPolicy(ctx, mb,
-		func(_ context.Context) (bool, int64, bool, error) {
+		func(_ context.Context) (BufferingSettings, int64, error) {
 			calls.Add(1)
-			return false, 0, false, errors.New("connection refused")
+			return BufferingSettings{}, 0, errors.New("connection refused")
 		},
 		nil,
 	)
@@ -285,22 +288,22 @@ func TestBufferingPolicyConcurrentAccessRace(t *testing.T) {
 	defer func() { _ = mb.Close() }()
 
 	var (
-		mu      sync.Mutex
-		enabled = true
-		rev     int64
+		mu       sync.Mutex
+		settings = defaultBufferingSettings()
+		rev      int64
 	)
 	p, err := newBufferingPolicy(ctx, mb,
-		func(_ context.Context) (bool, int64, bool, error) {
+		func(_ context.Context) (BufferingSettings, int64, error) {
 			mu.Lock()
 			defer mu.Unlock()
-			return enabled, rev, rev > 0, nil
+			return settings, rev, nil
 		},
-		func(_ context.Context, en bool) (bool, int64, error) {
+		func(_ context.Context, next BufferingSettings) (int64, error) {
 			mu.Lock()
 			defer mu.Unlock()
-			enabled = en
+			settings = next
 			rev++
-			return enabled, rev, nil
+			return rev, nil
 		},
 	)
 	if err != nil {
@@ -315,11 +318,11 @@ func TestBufferingPolicyConcurrentAccessRace(t *testing.T) {
 			defer wg.Done()
 			for j := range 50 {
 				lim := p.Limit()
-				if lim != BufferingLimitSerial && lim != BufferingLimitParallel {
+				if lim != BufferingLimitSerial && lim != 2 && lim != BufferingLimitParallel {
 					t.Errorf("invalid Limit() = %d", lim)
 				}
 				if id == 0 {
-					_ = p.SetEnabled(ctx, j%2 == 0)
+					_ = p.Update(ctx, BufferingSettings{Enabled: j%2 == 0, MaxParallelDownloads: 2 + j%2})
 				} else if id == 1 && j%5 == 0 {
 					_ = mb.Publish(ctx, bus.TopicEpochReset, bus.EpochResetPayload{Reason: "race"})
 				}
@@ -407,8 +410,8 @@ func TestPG17BufferingPolicyDurableClusterSyncAndEpochReset(t *testing.T) {
 	}
 
 	// Mutating on node A persists to PG17 and propagates to node B over PGBus.
-	if err := policyA.SetEnabled(ctx, false); err != nil {
-		t.Fatalf("policyA.SetEnabled(false): %v", err)
+	if err := policyA.Update(ctx, BufferingSettings{Enabled: false, MaxParallelDownloads: 3}); err != nil {
+		t.Fatalf("policyA.Update(false): %v", err)
 	}
 	if policyA.Limit() != BufferingLimitSerial {
 		t.Fatalf("policyA.Limit() = %d, want 1", policyA.Limit())
@@ -433,7 +436,7 @@ func TestPG17BufferingPolicyDurableClusterSyncAndEpochReset(t *testing.T) {
 		t.Fatalf("NewBufferingPolicy(coldRestart): %v", err)
 	}
 	defer coldRestart.Close()
-	if coldRestart.Limit() != BufferingLimitSerial {
+	if coldRestart.Settings().MaxParallelDownloads != 3 || coldRestart.Limit() != BufferingLimitSerial {
 		t.Fatalf("coldRestart.Limit() = %d, want 1", coldRestart.Limit())
 	}
 
@@ -450,5 +453,12 @@ func TestPG17BufferingPolicyDurableClusterSyncAndEpochReset(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Publish(TopicEpochReset): %v", err)
 	}
-	waitForLimit(policyB, BufferingLimitParallel, "node-b after TopicEpochReset")
+	waitForLimit(policyB, 3, "node-b after TopicEpochReset")
+	if err := policyB.Update(ctx, BufferingSettings{Enabled: true, MaxParallelDownloads: 2}); err != nil {
+		t.Fatal(err)
+	}
+	waitForLimit(policyA, 2, "node-a after lowering maximum")
+	if err := coldRestart.Reload(ctx); err != nil || coldRestart.Limit() != 2 {
+		t.Fatalf("persisted maximum: %v, err=%v", coldRestart.Settings(), err)
+	}
 }

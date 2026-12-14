@@ -49,7 +49,7 @@ export class DownloadWindow {
   private readonly media: MediaFetch;
 
   private readonly onBytes?: (bytes: number) => void;
-  private disabled = false;
+  private serverLimit = 4;
 
   constructor(signal: AbortSignal, media: MediaFetch, onBytes?: (bytes: number) => void) {
     this.media = media;
@@ -59,9 +59,9 @@ export class DownloadWindow {
   }
 
   fill(current: number, count: number, width: number, resolve: (index: number) => string): void {
-    if (this.parent.aborted || this.disabled) return;
+    if (this.parent.aborted || this.serverLimit === 1) return;
     if (!Number.isSafeInteger(current) || !Number.isSafeInteger(count)) return;
-    const end = Math.min(count, current + width);
+    const end = Math.min(count, current + Math.min(width, this.serverLimit));
     for (const [index, entry] of this.pending) {
       // A shrinking forward budget stops new work, not already paid-for bytes.
       if (index <= current || index >= count) {
@@ -80,9 +80,18 @@ export class DownloadWindow {
   }
 
   observePolicy(response: Response): void {
-    if (response.headers.get('X-Goby-Parallel-Limit') === '1') {
-      this.disabled = true;
-      this.cancel();
+    const raw = response.headers.get('X-Goby-Parallel-Limit');
+    if (raw === null) return;
+    const limit = /^[1-4]$/.test(raw) ? Number(raw) : 1;
+    if (limit >= this.serverLimit) return;
+    this.serverLimit = limit;
+    // Entries are inserted in playback order. Keep the nearest requests and
+    // reserve one slot for the current body, which is not in this map.
+    let keep = limit - 1;
+    for (const [index, entry] of this.pending) {
+      if (keep-- > 0) continue;
+      this.pending.delete(index);
+      entry.controller.abort();
     }
   }
 

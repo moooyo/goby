@@ -1209,8 +1209,8 @@ func TestPG17BackupRestoreRoundTrip(t *testing.T) {
 		t.Fatalf("insert audit_log: %v", err)
 	}
 	if _, err := pool.Exec(ctx, `
-		INSERT INTO playback_buffering_policy (id, parallel_downloads_enabled, revision, updated_at)
-		VALUES (1, FALSE, 3, now())
+		INSERT INTO playback_buffering_policy (id, parallel_downloads_enabled, max_parallel_downloads, revision, updated_at)
+		VALUES (1, FALSE, 2, 3, now())
 	`); err != nil {
 		t.Fatalf("insert playback_buffering_policy: %v", err)
 	}
@@ -1349,17 +1349,18 @@ func TestPG17BackupRestoreRoundTrip(t *testing.T) {
 
 	var (
 		gotParallelEnabled bool
+		gotMaxParallel     int
 		gotPolicyRev       int64
 	)
 	if err := pool.QueryRow(ctx, `
-		SELECT parallel_downloads_enabled, revision
+		SELECT parallel_downloads_enabled, max_parallel_downloads, revision
 		FROM playback_buffering_policy
 		WHERE id = 1
-	`).Scan(&gotParallelEnabled, &gotPolicyRev); err != nil {
+	`).Scan(&gotParallelEnabled, &gotMaxParallel, &gotPolicyRev); err != nil {
 		t.Fatalf("query restored playback_buffering_policy: %v", err)
 	}
-	if gotParallelEnabled || gotPolicyRev != 3 {
-		t.Fatalf("restored playback_buffering_policy mismatch: enabled=%v rev=%d, want enabled=false rev=3", gotParallelEnabled, gotPolicyRev)
+	if gotParallelEnabled || gotMaxParallel != 2 || gotPolicyRev != 3 {
+		t.Fatalf("restored playback_buffering_policy mismatch: enabled=%v max=%d rev=%d, want enabled=false max=2 rev=3", gotParallelEnabled, gotMaxParallel, gotPolicyRev)
 	}
 
 	// 6. Verify every live blob byte in dstBlobs matches original content.

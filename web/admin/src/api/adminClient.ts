@@ -76,6 +76,7 @@ import type {
 
 export type {
   ActivePlaybackResponse,
+  BufferingPolicy,
   ActiveStream,
   AdminV1OperationId,
   AdminV1Operations,
@@ -568,8 +569,8 @@ export class AdminClient {
     return this.requestJson('GET', '/admin/v1/playback/buffering');
   }
 
-  async setBufferingPolicy(enabled: boolean): Promise<BufferingPolicy> {
-    return this.requestJson('PUT', '/admin/v1/playback/buffering', { enabled });
+  async setBufferingPolicy(policy: BufferingPolicy): Promise<BufferingPolicy> {
+    return this.requestJson('PUT', '/admin/v1/playback/buffering', policy);
   }
 
   async listActivePlayback(): Promise<ActivePlaybackResponse> {

@@ -7,6 +7,7 @@ import {
   toUiPrefsPatch,
   type UserPlaybackPrefs,
 } from '../lib/preferences.ts';
+import { effectiveDownloads } from '../lib/downloadMeter.ts';
 import { Icon } from '../components/Icons';
 
 interface SettingsPageProps {
@@ -26,13 +27,13 @@ export function SettingsPage({ session, onBack, onNotify }: SettingsPageProps) {
     parseUserPrefs(session.user.ui_prefs as Record<string, unknown> | undefined),
   );
   const [savingPrefs, setSavingPrefs] = useState(false);
-  const [parallelAllowed, setParallelAllowed] = useState<boolean | null>(null);
+  const [parallelLimit, setParallelLimit] = useState<number | null>(null);
   useEffect(() => {
     const controller = new AbortController();
     void api.getPlaybackCapabilities(controller.signal).then((caps) => {
-      if (!controller.signal.aborted) setParallelAllowed(caps.parallel_limit === 4);
+      if (!controller.signal.aborted) setParallelLimit(effectiveDownloads(4, caps.parallel_limit));
     }).catch(() => {
-      if (!controller.signal.aborted) setParallelAllowed(false);
+      if (!controller.signal.aborted) setParallelLimit(1);
     });
     return () => controller.abort();
   }, [session.sessionId]);
@@ -209,19 +210,24 @@ export function SettingsPage({ session, onBack, onNotify }: SettingsPageProps) {
               <select
                 aria-label="Parallel video buffering"
                 aria-describedby="parallel-buffering-help"
-                disabled={!parallelAllowed}
-                value={parallelAllowed ? prefs.parallel_downloads : 1}
+                disabled={parallelLimit === null || parallelLimit === 1}
+                value={effectiveDownloads(prefs.parallel_downloads, parallelLimit ?? 1)}
                 onChange={(e) => setPrefs((p) => ({ ...p, parallel_downloads: Number(e.target.value) }))}
               >
                 <option value={1}>Off — 1 download</option>
-                <option value={2}>2 downloads</option>
-                <option value={3}>3 downloads</option>
-                <option value={4}>4 downloads</option>
+                {[2, 3, 4].filter((n) => n <= (parallelLimit ?? 1)).map((n) => (
+                  <option key={n} value={n}>{n} downloads</option>
+                ))}
               </select>
               <small id="parallel-buffering-help">
-                {parallelAllowed === null ? 'Checking server policy…' : parallelAllowed
-                  ? 'Try 2 if a single download is slow. Available for compatible direct files over HTTPS and segmented video. Seeking may use extra data. Transcoded video stays sequential.'
-                  : 'Only one video download is available on this server. Your saved preference is unchanged.'}
+                {parallelLimit === null ? 'Checking server policy…' : parallelLimit === 1
+                  ? 'Only one video download is available on this server. Your saved preference is unchanged.'
+                  : <>
+                      Server limit: {parallelLimit} downloads per playback.{' '}
+                      {prefs.parallel_downloads > parallelLimit && `Your preference of ${prefs.parallel_downloads} is retained. `}
+                      Compatible direct files over HTTPS and segmented video can use parallel downloads.
+                      Seeking may use extra data. Transcoded video stays sequential.
+                    </>}
               </small>
             </label>
 

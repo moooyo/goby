@@ -154,8 +154,8 @@ test('bounded parallel remux downloads fill the same playable range faster under
     await packageVideo(page, dir);
     const expected = ['init.mp4', '0.m4s', '1.m4s', '2.m4s']
       .reduce((n, file) => n + readFileSync(resolve(dir, file)).length, 0);
-    for (const width of [1, 3, 4]) {
-      limit = width === 4 ? 1 : 4;
+    for (const [width, cap] of [[1, 4], [3, 4], [4, 3], [4, 2], [4, 1]] as const) {
+      limit = cap;
       peak = 0;
       requests.length = 0;
       await page.reload();
@@ -239,7 +239,7 @@ test('native video decodes and seeks across parallel file ranges under the serve
     free.write('free', 4);
     file = Buffer.concat([readFileSync(resolve(dir, 'init.mp4')), free,
       ...[0, 1, 2].map((i) => readFileSync(resolve(dir, `${i}.m4s`)))]);
-    for (limit of [4, 1]) {
+    for (limit of [4, 3, 2, 1]) {
       peak = requested = 0;
       // A browser skips free boxes, so verify exact byte accounting with an
       // explicit full read, independently of the native demuxer's seek pattern.

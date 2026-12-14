@@ -655,6 +655,37 @@ test('X-Goby-Parallel-Limit: 1 keeps concurrency at 1 initially and dynamically 
   }
 });
 
+test('a live four-to-two downgrade keeps the nearest range despite stale higher headers', async () => {
+  const data = makePatternBuffer(6 * CHUNK_SIZE);
+  let index = 0;
+  const server = makeRangeServer(data, {
+    parallelLimit: () => index++ === 1 ? '2' : '4', sliceSize: 256 * 1024, sliceDelayMs: 2,
+  });
+  const harness = createSwHarness(server.fetchImpl);
+  const sw = createConnectedSwContainer(harness);
+  const ac = new AbortController();
+  await withMockBrowserEnv({ serviceWorker: sw }, async () => {
+    try {
+      const src = await prepareDirectRange('/media/v1/assets/9/direct', 4, ac.signal, () => {});
+      const response = await harness.dispatchFetch(`${ORIGIN}${src}`, { headers: { Range: 'bytes=0-' } })!;
+      const reader = response.body!.getReader();
+      let received = 0;
+      while (received < CHUNK_SIZE) received += (await reader.read()).value!.byteLength;
+      const next = await reader.read();
+      received += next.value!.byteLength;
+      const indices = () => server.getStats().requestedRanges.map(([start]) => start / CHUNK_SIZE);
+      assert.deepEqual(indices(), [0, 1, 2, 3, 2]);
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        received += value.byteLength;
+      }
+      assert.equal(received, data.length);
+      assert.deepEqual(indices(), [0, 1, 2, 3, 2, 3, 4, 5]);
+    } finally { ac.abort(); }
+  });
+});
+
 test('validates ETag, total size, Content-Range, Content-Length, and falls back when ETag is weak/missing', async () => {
   const data = makePatternBuffer(3 * CHUNK_SIZE);
 
