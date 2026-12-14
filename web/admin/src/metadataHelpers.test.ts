@@ -35,26 +35,48 @@ test('listToCsv, csvToList, and formatExternalIds format cleanly', () => {
 test('describeMediaVersion formats HDR/DV streams, audio channels, bitrate, and multi-part suffix', () => {
   const hdr = describeMediaVersion({
     id: 301,
+    item_id: 42,
     label: '4K HDR Remux',
     is_default: true,
     assets: [
       {
         id: 1,
+        version_id: 301,
+        part_index: 0,
+        library_id: 1,
         rel_path: 'Movies/Dune.mkv',
         container: 'mkv',
         file_size: 40 * 1024 * 1024 * 1024,
+        duration_ms: 9_300_000,
         bitrate_bps: 60_000_000,
+        status: 'ready',
+        probe_source: 'ffprobe',
         streams: [
-          { kind: 'video', codec: 'hevc', width: 3840, height: 2160, bit_depth: 10, color_transfer: 'smpte2084' },
-          { kind: 'audio', codec: 'truehd', channels: 8 },
+          {
+            asset_id: 1,
+            stream_index: 0,
+            kind: 'video',
+            codec: 'hevc',
+            width: 3840,
+            height: 2160,
+            bit_depth: 10,
+            color_transfer: 'smpte2084',
+          },
+          { asset_id: 1, stream_index: 1, kind: 'audio', codec: 'truehd', channels: 8 },
         ],
       },
       {
         id: 2,
+        version_id: 301,
+        part_index: 1,
+        library_id: 1,
         rel_path: 'Movies/Dune.part2.mkv',
         container: 'mkv',
         file_size: 1000,
+        duration_ms: 1000,
         bitrate_bps: 0,
+        status: 'ready',
+        probe_source: 'ffprobe',
         streams: [],
       },
     ],
@@ -64,7 +86,13 @@ test('describeMediaVersion formats HDR/DV streams, audio channels, bitrate, and 
   assert.ok(hdr.summary.includes('(+1 part)'));
   assert.equal(hdr.filePath, 'Movies/Dune.mkv');
 
-  const empty = describeMediaVersion({ id: 302, label: 'Empty', is_default: false, assets: [] });
+  const empty = describeMediaVersion({
+    id: 302,
+    item_id: 42,
+    label: 'Empty',
+    is_default: false,
+    assets: [],
+  });
   assert.equal(empty.summary, 'No probed media asset');
   assert.equal(empty.filePath, '—');
 });

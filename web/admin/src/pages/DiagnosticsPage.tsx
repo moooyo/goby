@@ -1,24 +1,33 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  AdminApiError,
-  formatBytes,
-  parentDirPrefix,
-} from '../api/adminClient';
+import { AdminApiError, parentDirPrefix } from '../api/adminClient';
 import type {
   AdminClient,
   LibrarySummary,
   MediaDiagnosticEntry,
   MediaDiagnosticsCategory,
   MediaDiagnosticsReport,
-  MediaDiagnosticsSummary,
   MediaDuplicateGroup,
-  MediaDuplicateItem,
   ReprobeLibraryScope,
 } from '../api/adminClient';
-import { ConfirmDialog } from '../components/ConfirmDialog';
 import { useToast } from '../components/ToastStack';
 import type { AdminRealtimeStatus } from '../lib/events';
-import { formatAdminHash } from '../router';
+import { DiagnosticsConfirmDialogs } from './diagnostics/DiagnosticsConfirmDialogs';
+import { DiagnosticsDuplicatesList } from './diagnostics/DiagnosticsDuplicatesList';
+import { DiagnosticsFiltersPanel } from './diagnostics/DiagnosticsFiltersPanel';
+import { DiagnosticsMetadataTable } from './diagnostics/DiagnosticsMetadataTable';
+import { DiagnosticsMissingFilesTable } from './diagnostics/DiagnosticsMissingFilesTable';
+import { DiagnosticsProbeTable } from './diagnostics/DiagnosticsProbeTable';
+import {
+  CATEGORY_TABS,
+  computePagination,
+  duplicateGroupKey,
+  EMPTY_SUMMARY,
+  PAGE_LIMIT,
+  parsePositiveIntFilter,
+  rescanActionKey,
+  resolveDuplicateTargetId,
+} from './diagnostics/diagnosticsHelpers';
+import type { PendingBatchReprobe, PendingMergeConfirm } from './diagnostics/diagnosticsHelpers';
 
 export interface DiagnosticsPageProps {
   client: AdminClient;
@@ -30,150 +39,6 @@ export interface DiagnosticsPageProps {
   realtimeStatus?: AdminRealtimeStatus;
   onOpenMetadata: (itemId: number) => void;
   onUnauthorized: () => void;
-}
-
-const PAGE_LIMIT = 50;
-
-const KIND_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
-  { value: '', label: 'All Kinds' },
-  { value: 'movie', label: 'movie' },
-  { value: 'series', label: 'series' },
-  { value: 'episode', label: 'episode' },
-  { value: 'album', label: 'album' },
-  { value: 'track', label: 'track' },
-  { value: 'other', label: 'other' },
-];
-
-interface CategoryMeta {
-  id: MediaDiagnosticsCategory;
-  label: string;
-  summaryKey: keyof MediaDiagnosticsSummary;
-  toneWhenNonZero: 'warn' | 'err';
-  emptyMessage: string;
-}
-
-const CATEGORY_TABS: ReadonlyArray<CategoryMeta> = [
-  {
-    id: 'unmatched',
-    label: 'Unmatched',
-    summaryKey: 'unmatched_items',
-    toneWhenNonZero: 'warn',
-    emptyMessage: 'No unmatched items found — everything in this view looks healthy!',
-  },
-  {
-    id: 'missing_artwork',
-    label: 'Missing Poster',
-    summaryKey: 'missing_artwork_items',
-    toneWhenNonZero: 'warn',
-    emptyMessage: 'No items missing posters — artwork looks healthy in this view!',
-  },
-  {
-    id: 'probe_failed',
-    label: 'Probe Failed',
-    summaryKey: 'probe_failed_assets',
-    toneWhenNonZero: 'err',
-    emptyMessage: 'No failed probes found — all scanned media probed cleanly!',
-  },
-  {
-    id: 'probe_pending',
-    label: 'Probe Pending',
-    summaryKey: 'probe_pending_assets',
-    toneWhenNonZero: 'warn',
-    emptyMessage: 'No pending probes in this view — the probe queue is caught up!',
-  },
-  {
-    id: 'missing_files',
-    label: 'Missing Files',
-    summaryKey: 'missing_assets',
-    toneWhenNonZero: 'err',
-    emptyMessage: 'No missing files detected — all indexed media paths are reachable!',
-  },
-  {
-    id: 'duplicates',
-    label: 'Duplicates',
-    summaryKey: 'duplicate_groups',
-    toneWhenNonZero: 'warn',
-    emptyMessage: 'No duplicate groups detected — catalog items are cleanly deduplicated!',
-  },
-];
-
-const EMPTY_SUMMARY: MediaDiagnosticsSummary = {
-  unmatched_items: 0,
-  missing_artwork_items: 0,
-  probe_failed_assets: 0,
-  probe_pending_assets: 0,
-  missing_assets: 0,
-  orphan_assets: 0,
-  duplicate_groups: 0,
-};
-
-function duplicateGroupKey(group: MediaDuplicateGroup): string {
-  return `${group.library_id}:${group.kind}:${group.match_type}:${group.match_key}`;
-}
-
-function pickDefaultDuplicateTarget(items: MediaDuplicateItem[]): number {
-  if (items.length === 0) {
-    return 0;
-  }
-  let best = items[0];
-  for (let i = 1; i < items.length; i++) {
-    const candidate = items[i];
-    if (candidate.version_count !== best.version_count) {
-      if (candidate.version_count > best.version_count) {
-        best = candidate;
-      }
-      continue;
-    }
-    if (candidate.has_poster !== best.has_poster) {
-      if (candidate.has_poster) {
-        best = candidate;
-      }
-      continue;
-    }
-    if (candidate.asset_count > best.asset_count) {
-      best = candidate;
-    }
-  }
-  return best.item_id;
-}
-
-function formatLastSeen(iso: string): string {
-  if (!iso) {
-    return '—';
-  }
-  const parsed = Date.parse(iso);
-  if (!Number.isFinite(parsed)) {
-    return iso;
-  }
-  return new Date(parsed).toLocaleString();
-}
-
-function formatIssueLabel(issue: string): string {
-  return issue.replace(/_/g, ' ');
-}
-
-function probeStateBadgeClass(state: string): string {
-  const normalized = state.toLowerCase();
-  if (normalized.includes('fail') || normalized.includes('err')) {
-    return 'badge-err';
-  }
-  if (normalized.includes('pend')) {
-    return 'badge-warn';
-  }
-  return 'badge-neutral';
-}
-
-interface PendingBatchReprobe {
-  libraryId: number;
-  libraryName: string;
-  scope: ReprobeLibraryScope;
-}
-
-interface PendingMergeConfirm {
-  groupKey: string;
-  group: MediaDuplicateGroup;
-  targetItem: MediaDuplicateItem;
-  sourceItems: MediaDuplicateItem[];
 }
 
 export function DiagnosticsPage({
@@ -290,13 +155,7 @@ export function DiagnosticsPage({
     void loadLibraries();
   }, [loadLibraries, librariesTick]);
 
-  const parsedLibraryId = useMemo(() => {
-    if (!libraryFilter) {
-      return undefined;
-    }
-    const parsed = Number.parseInt(libraryFilter, 10);
-    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
-  }, [libraryFilter]);
+  const parsedLibraryId = useMemo(() => parsePositiveIntFilter(libraryFilter), [libraryFilter]);
 
   const loadDiagnostics = useCallback(
     async (opts: { silent?: boolean } = {}) => {
@@ -376,13 +235,10 @@ export function DiagnosticsPage({
   const refreshBusy = initialLoading || manualRefreshing;
 
   // Resolve target library for contextual batch re-probe bar
-  const effectiveBatchLibraryId = useMemo(() => {
-    if (parsedLibraryId !== undefined) {
-      return parsedLibraryId;
-    }
-    const parsed = Number.parseInt(batchLibraryId, 10);
-    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
-  }, [parsedLibraryId, batchLibraryId]);
+  const effectiveBatchLibraryId = useMemo(
+    () => parsedLibraryId ?? parsePositiveIntFilter(batchLibraryId),
+    [parsedLibraryId, batchLibraryId],
+  );
 
   const effectiveBatchLibrary = useMemo(
     () => libraries.find((l) => l.id === effectiveBatchLibraryId) ?? null,
@@ -460,7 +316,7 @@ export function DiagnosticsPage({
 
   async function executeRescanEntry(entry: MediaDiagnosticEntry) {
     const prefix = parentDirPrefix(entry.rel_path ?? '');
-    const key = `rescan:${entry.library_id}:${entry.asset_id ?? entry.rel_path ?? ''}`;
+    const key = rescanActionKey(entry);
     markBusy(key);
     try {
       const res = await client.triggerLibraryScan(entry.library_id, {
@@ -535,18 +391,9 @@ export function DiagnosticsPage({
     }
   }
 
-  function getGroupTargetId(group: MediaDuplicateGroup): number {
-    const key = duplicateGroupKey(group);
-    const chosen = selectedTargets[key];
-    if (chosen !== undefined && group.items.some((item) => item.item_id === chosen)) {
-      return chosen;
-    }
-    return pickDefaultDuplicateTarget(group.items);
-  }
-
   function handleRequestMergeGroup(group: MediaDuplicateGroup) {
     const key = duplicateGroupKey(group);
-    const targetId = getGroupTargetId(group);
+    const targetId = resolveDuplicateTargetId(group, selectedTargets);
     const targetItem = group.items.find((item) => item.item_id === targetId) ?? group.items[0];
     if (!targetItem) {
       return;
@@ -591,33 +438,11 @@ export function DiagnosticsPage({
     }
   }
 
-  function renderItemAnchor(itemId: number | undefined, title: string | undefined) {
-    if (itemId && itemId > 0) {
-      return (
-        <a
-          href={formatAdminHash('metadata', itemId)}
-          className="item-link"
-          onClick={(e) => {
-            e.preventDefault();
-            onOpenMetadata(itemId);
-          }}
-        >
-          {title || `Item #${itemId}`}
-        </a>
-      );
-    }
-    return <span className="muted-mono">{title || 'Unlinked asset'}</span>;
-  }
-
   const totalCount = report?.total ?? 0;
-  const pageLimit = report?.limit && report.limit > 0 ? report.limit : PAGE_LIMIT;
   const currentCount =
     category === 'duplicates' ? (report?.duplicates.length ?? 0) : (report?.items.length ?? 0);
-  const rangeStart = totalCount === 0 || currentCount === 0 ? 0 : offset + 1;
-  const rangeEnd = totalCount === 0 || currentCount === 0 ? 0 : Math.min(offset + currentCount, totalCount);
-  const showPagination = totalCount > pageLimit || offset > 0;
-  const hasPrevPage = offset > 0;
-  const hasNextPage = offset + pageLimit < totalCount;
+  const { pageLimit, rangeStart, rangeEnd, showPagination, hasPrevPage, hasNextPage } =
+    computePagination(totalCount, report?.limit, currentCount, offset);
 
   const showBatchReprobeBar = category === 'probe_failed' || category === 'probe_pending';
 
@@ -648,73 +473,18 @@ export function DiagnosticsPage({
         </div>
       </header>
 
-      <div className="panel">
-        <div className="diag-filters-bar">
-          <div className="field diag-filter-field">
-            <label htmlFor="diag-library-filter">Library</label>
-            <select
-              id="diag-library-filter"
-              value={libraryFilter}
-              onChange={(e) => handleLibraryChange(e.target.value)}
-            >
-              <option value="">All Libraries</option>
-              {libraries.map((lib) => (
-                <option key={lib.id} value={String(lib.id)}>
-                  {lib.name} ({lib.kind})
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div className="field diag-filter-field">
-            <label htmlFor="diag-kind-filter">Media Kind</label>
-            <select
-              id="diag-kind-filter"
-              value={kindFilter}
-              onChange={(e) => handleKindChange(e.target.value)}
-            >
-              {KIND_OPTIONS.map((opt) => (
-                <option key={opt.value || 'all'} value={opt.value}>
-                  {opt.label}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div className="field diag-filter-search">
-            <label htmlFor="diag-search-input">Search Title or Path</label>
-            <input
-              id="diag-search-input"
-              type="search"
-              className="search-input diag-search-box"
-              placeholder="Filter by title or rel_path..."
-              value={searchInput}
-              onChange={(e) => setSearchInput(e.target.value)}
-            />
-          </div>
-        </div>
-
-        <div className="diag-tab-grid" role="tablist" aria-label="Media diagnostic categories">
-          {CATEGORY_TABS.map((tab) => {
-            const count = summary[tab.summaryKey];
-            const isActive = category === tab.id;
-            const toneClass = count > 0 ? `is-${tab.toneWhenNonZero}` : 'is-ok';
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                role="tab"
-                aria-selected={isActive}
-                className={`diag-tab-card ${toneClass}${isActive ? ' is-active' : ''}`}
-                onClick={() => handleSelectCategory(tab.id)}
-              >
-                <span className="diag-tab-label">{tab.label}</span>
-                <span className="diag-tab-count">{count}</span>
-              </button>
-            );
-          })}
-        </div>
-      </div>
+      <DiagnosticsFiltersPanel
+        libraries={libraries}
+        libraryFilter={libraryFilter}
+        kindFilter={kindFilter}
+        searchInput={searchInput}
+        category={category}
+        summary={summary}
+        onLibraryChange={handleLibraryChange}
+        onKindChange={handleKindChange}
+        onSearchInputChange={setSearchInput}
+        onSelectCategory={handleSelectCategory}
+      />
 
       {summary.orphan_assets > 0 && (
         <div className="alert alert-warn diag-error-banner" role="status">
@@ -802,360 +572,48 @@ export function DiagnosticsPage({
           <div className="empty-state">Loading media health diagnostics...</div>
         ) : category === 'duplicates' ? (
           report && report.duplicates.length > 0 ? (
-            <div className="diag-dup-list">
-              {report.duplicates.map((group) => {
-                const groupKey = duplicateGroupKey(group);
-                const targetId = getGroupTargetId(group);
-                const sourceIds = group.items
-                  .filter((item) => item.item_id !== targetId)
-                  .map((item) => item.item_id);
-                return (
-                  <article key={groupKey} className="diag-dup-card">
-                    <div className="diag-dup-header">
-                      <div className="tag-row">
-                        <span
-                          className={`badge ${
-                            group.match_type === 'external_id' ? 'badge-acc' : 'badge-warn'
-                          }`}
-                        >
-                          {group.match_type === 'external_id' ? 'External ID' : 'Title + Year'}
-                        </span>
-                        <code className="diag-match-key">{group.match_key}</code>
-                      </div>
-                      <div className="tag-row">
-                        <span className="badge badge-neutral">{group.library_name}</span>
-                        <span className="badge badge-neutral">{group.kind}</span>
-                      </div>
-                    </div>
-
-                    <div className="diag-dup-items">
-                      {group.items.map((item) => {
-                        const isTarget = item.item_id === targetId;
-                        return (
-                          <div
-                            key={item.item_id}
-                            className={`diag-dup-item${isTarget ? ' is-target' : ''}`}
-                          >
-                            <label className="diag-dup-radio">
-                              <input
-                                type="radio"
-                                name={`dup-target-${groupKey}`}
-                                checked={isTarget}
-                                onChange={() =>
-                                  setSelectedTargets((prev) => ({
-                                    ...prev,
-                                    [groupKey]: item.item_id,
-                                  }))
-                                }
-                              />
-                              <span className="diag-dup-radio-label">
-                                {isTarget ? 'Keep (Target)' : 'Merge'}
-                              </span>
-                            </label>
-
-                            <div className="diag-dup-item-body">
-                              <div className="diag-dup-item-title">
-                                <span className="muted-mono">#{item.item_id}</span>
-                                <strong>{item.title}</strong>
-                                {item.release_year ? (
-                                  <span className="muted-mono">({item.release_year})</span>
-                                ) : null}
-                                <span className="badge badge-neutral">
-                                  {item.version_count} ver · {item.asset_count} asset
-                                </span>
-                                <span
-                                  className={`badge ${
-                                    item.has_poster ? 'badge-ok' : 'badge-warn'
-                                  }`}
-                                >
-                                  {item.has_poster ? 'Poster' : 'No poster'}
-                                </span>
-                              </div>
-                              {item.rel_path && (
-                                <div className="muted-mono diag-path-text">{item.rel_path}</div>
-                              )}
-                            </div>
-
-                            <a
-                              href={formatAdminHash('metadata', item.item_id)}
-                              className="item-link diag-dup-inspect"
-                              onClick={(e) => {
-                                e.preventDefault();
-                                onOpenMetadata(item.item_id);
-                              }}
-                            >
-                              Metadata
-                            </a>
-                          </div>
-                        );
-                      })}
-                    </div>
-
-                    <div className="diag-dup-footer">
-                      <span className="muted-mono">
-                        Target: #{targetId} · Sources:{' '}
-                        {sourceIds.map((id) => `#${id}`).join(', ') || 'none'}
-                      </span>
-                      <button
-                        type="button"
-                        className="btn btn-danger btn-sm"
-                        disabled={sourceIds.length === 0 || merging}
-                        onClick={() => handleRequestMergeGroup(group)}
-                      >
-                        Merge into Target
-                      </button>
-                    </div>
-                  </article>
-                );
-              })}
-            </div>
+            <DiagnosticsDuplicatesList
+              duplicates={report.duplicates}
+              selectedTargets={selectedTargets}
+              merging={merging}
+              onSelectTarget={(groupKey, itemId) =>
+                setSelectedTargets((prev) => ({ ...prev, [groupKey]: itemId }))
+              }
+              onOpenMetadata={onOpenMetadata}
+              onRequestMergeGroup={handleRequestMergeGroup}
+            />
           ) : (
             <div className="empty-state diag-empty-healthy">{activeTabMeta.emptyMessage}</div>
           )
         ) : report && report.items.length > 0 ? (
           <div className="table-wrap">
             {(category === 'unmatched' || category === 'missing_artwork') && (
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>Title</th>
-                    <th>Path</th>
-                    <th>Metadata Signals</th>
-                    <th>Actions</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {report.items.map((entry, idx) => {
-                    const rowKey = `meta-${entry.item_id ?? idx}-${entry.asset_id ?? idx}`;
-                    const scrapeBusy = busyActionKeys.has(`rescrape:${entry.item_id}`);
-                    return (
-                      <tr key={rowKey}>
-                        <td>
-                          <div className="diag-title-cell">
-                            <div className="diag-title-main">
-                              <strong>{entry.title || `Item #${entry.item_id ?? '?'}`}</strong>
-                              {entry.release_year ? (
-                                <span className="muted-mono"> ({entry.release_year})</span>
-                              ) : null}
-                            </div>
-                            <div className="tag-row">
-                              {entry.kind && (
-                                <span className="badge badge-neutral">{entry.kind}</span>
-                              )}
-                              <span className="badge badge-acc">{entry.library_name}</span>
-                            </div>
-                          </div>
-                        </td>
-                        <td className="mono diag-path-cell">{entry.rel_path || '—'}</td>
-                        <td>
-                          <div className="tag-row">
-                            <span
-                              className={`badge ${
-                                entry.external_id_count > 0 ? 'badge-ok' : 'badge-warn'
-                              }`}
-                            >
-                              {entry.external_id_count} ext ID{entry.external_id_count === 1 ? '' : 's'}
-                            </span>
-                            <span
-                              className={`badge ${entry.has_poster ? 'badge-ok' : 'badge-warn'}`}
-                            >
-                              {entry.has_poster ? 'Poster' : 'No poster'}
-                            </span>
-                            <span
-                              className={`badge ${
-                                entry.has_overview ? 'badge-ok' : 'badge-neutral'
-                              }`}
-                            >
-                              {entry.has_overview ? 'Overview' : 'No overview'}
-                            </span>
-                            {entry.issues.map((issue) => (
-                              <span key={issue} className="badge badge-err">
-                                {formatIssueLabel(issue)}
-                              </span>
-                            ))}
-                          </div>
-                        </td>
-                        <td>
-                          <div className="action-row">
-                            <button
-                              type="button"
-                              className="btn btn-primary btn-sm"
-                              disabled={!entry.item_id || entry.item_id <= 0}
-                              onClick={() => entry.item_id && onOpenMetadata(entry.item_id)}
-                            >
-                              Identify
-                            </button>
-                            <button
-                              type="button"
-                              className="btn btn-ghost btn-sm"
-                              disabled={!entry.item_id || entry.item_id <= 0 || scrapeBusy}
-                              onClick={() => void handleAutoScrape(entry)}
-                            >
-                              {scrapeBusy ? 'Queuing...' : 'Auto-Scrape'}
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
+              <DiagnosticsMetadataTable
+                items={report.items}
+                busyActionKeys={busyActionKeys}
+                onOpenMetadata={onOpenMetadata}
+                onAutoScrape={(entry) => void handleAutoScrape(entry)}
+              />
             )}
 
             {(category === 'probe_failed' || category === 'probe_pending') && (
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>Item</th>
-                    <th>Library</th>
-                    <th>File Path</th>
-                    <th>{category === 'probe_failed' ? 'Probe State & Failure Details' : 'Probe State'}</th>
-                    <th>Actions</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {report.items.map((entry, idx) => {
-                    const rowKey = `probe-${entry.asset_id ?? idx}-${entry.item_id ?? idx}`;
-                    const reprobeBusy = busyActionKeys.has(`reprobe:${entry.asset_id}`);
-                    const stateText =
-                      entry.probe_source ||
-                      (category === 'probe_failed' ? 'failed' : 'pending');
-                    return (
-                      <tr key={rowKey}>
-                        <td>
-                          <div className="diag-title-cell">
-                            {renderItemAnchor(entry.item_id, entry.title)}
-                            {entry.asset_id ? (
-                              <span className="muted-mono">asset #{entry.asset_id}</span>
-                            ) : null}
-                          </div>
-                        </td>
-                        <td>
-                          <span className="badge badge-acc">{entry.library_name}</span>
-                        </td>
-                        <td className="diag-path-cell">
-                          <div className="mono diag-path-text">{entry.rel_path || '—'}</div>
-                          {entry.file_size !== undefined && entry.file_size > 0 && (
-                            <div className="muted-mono">{formatBytes(entry.file_size)}</div>
-                          )}
-                        </td>
-                        <td>
-                          <div className="diag-title-cell">
-                            <div className="tag-row">
-                              <span className={`badge ${probeStateBadgeClass(stateText)}`}>
-                                {stateText}
-                              </span>
-                              {entry.status && entry.status !== 'active' && (
-                                <span className="badge badge-neutral">{entry.status}</span>
-                              )}
-                              {entry.issues.map((issue) => (
-                                <span key={issue} className="badge badge-err">
-                                  {formatIssueLabel(issue)}
-                                </span>
-                              ))}
-                            </div>
-                            {category === 'probe_failed' && (
-                              <span className="muted-mono">
-                                {entry.issues.length > 0
-                                  ? 'Check Background Jobs in Libraries for full probe stderr.'
-                                  : 'Probe failed — inspect Background Jobs in Libraries for error logs.'}
-                              </span>
-                            )}
-                          </div>
-                        </td>
-                        <td>
-                          <div className="action-row">
-                            <button
-                              type="button"
-                              className="btn btn-primary btn-sm"
-                              disabled={!entry.asset_id || entry.asset_id <= 0 || reprobeBusy}
-                              onClick={() => void handleReprobeAsset(entry)}
-                            >
-                              {reprobeBusy ? 'Queuing...' : 'Re-probe'}
-                            </button>
-                            {category === 'probe_failed' && (
-                              <a
-                                href="#/libraries"
-                                className="btn btn-ghost btn-sm"
-                                onClick={(e) => {
-                                  e.preventDefault();
-                                  handleOpenLibraries();
-                                }}
-                              >
-                                View Jobs
-                              </a>
-                            )}
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
+              <DiagnosticsProbeTable
+                category={category}
+                items={report.items}
+                busyActionKeys={busyActionKeys}
+                onOpenMetadata={onOpenMetadata}
+                onReprobeAsset={(entry) => void handleReprobeAsset(entry)}
+                onOpenLibraries={handleOpenLibraries}
+              />
             )}
 
             {category === 'missing_files' && (
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>Item</th>
-                    <th>Library</th>
-                    <th>Missing Path</th>
-                    <th>Last Seen</th>
-                    <th>Actions</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {report.items.map((entry, idx) => {
-                    const rowKey = `missing-${entry.asset_id ?? idx}-${entry.rel_path ?? idx}`;
-                    const rescanKey = `rescan:${entry.library_id}:${entry.asset_id ?? entry.rel_path ?? ''}`;
-                    const rescanBusy = busyActionKeys.has(rescanKey);
-                    const isRootLevel = parentDirPrefix(entry.rel_path ?? '') === '';
-                    return (
-                      <tr key={rowKey}>
-                        <td>
-                          <div className="diag-title-cell">
-                            {renderItemAnchor(entry.item_id, entry.title)}
-                            {entry.asset_id ? (
-                              <span className="muted-mono">asset #{entry.asset_id}</span>
-                            ) : null}
-                          </div>
-                        </td>
-                        <td>
-                          <span className="badge badge-acc">{entry.library_name}</span>
-                        </td>
-                        <td className="mono diag-path-cell">{entry.rel_path || '—'}</td>
-                        <td className="muted-mono">{formatLastSeen(entry.updated_at)}</td>
-                        <td>
-                          <div className="action-row">
-                            <button
-                              type="button"
-                              className="btn btn-primary btn-sm"
-                              disabled={rescanBusy}
-                              onClick={() => handleRequestRescan(entry)}
-                            >
-                              {rescanBusy
-                                ? 'Scanning...'
-                                : isRootLevel
-                                  ? 'Rescan Library'
-                                  : 'Rescan Folder'}
-                            </button>
-                            {entry.item_id && entry.item_id > 0 ? (
-                              <button
-                                type="button"
-                                className="btn btn-ghost btn-sm"
-                                onClick={() => onOpenMetadata(entry.item_id!)}
-                              >
-                                Metadata
-                              </button>
-                            ) : null}
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
+              <DiagnosticsMissingFilesTable
+                items={report.items}
+                busyActionKeys={busyActionKeys}
+                onOpenMetadata={onOpenMetadata}
+                onRequestRescan={handleRequestRescan}
+              />
             )}
           </div>
         ) : (
@@ -1189,94 +647,19 @@ export function DiagnosticsPage({
         )}
       </div>
 
-      <ConfirmDialog
-        open={pendingBatchReprobe !== null}
-        title={
-          pendingBatchReprobe?.scope === 'failed'
-            ? `Re-probe All Failed Assets in "${pendingBatchReprobe?.libraryName ?? ''}"`
-            : `Re-probe All Pending Assets in "${pendingBatchReprobe?.libraryName ?? ''}"`
-        }
-        description={
-          pendingBatchReprobe ? (
-            <p style={{ margin: 0 }}>
-              Reset matching <strong>{pendingBatchReprobe.scope}</strong> active assets in library{' '}
-              <strong>{pendingBatchReprobe.libraryName}</strong> (#{pendingBatchReprobe.libraryId})
-              and enqueue background Rust probe and index build jobs?
-            </p>
-          ) : null
-        }
-        confirmLabel={
-          pendingBatchReprobe?.scope === 'failed'
-            ? 'Confirm Re-probe Failed'
-            : 'Confirm Re-probe Pending'
-        }
-        variant="primary"
-        busy={batchReprobing}
-        onConfirm={() => void handleConfirmBatchReprobe()}
-        onCancel={() => setPendingBatchReprobe(null)}
-      />
-
-      <ConfirmDialog
-        open={pendingRootRescan !== null}
-        title={
-          pendingRootRescan
-            ? `Force Full Rescan of Library "${pendingRootRescan.library_name}"?`
-            : 'Force Full Library Rescan?'
-        }
-        description={
-          pendingRootRescan ? (
-            <p style={{ margin: 0 }}>
-              <code>{pendingRootRescan.rel_path || '(library root)'}</code> sits at the root of{' '}
-              <strong>{pendingRootRescan.library_name}</strong> (no parent subfolder prefix).
-              Confirming will enqueue a <strong>forced full-library scan</strong> across the entire
-              library.
-            </p>
-          ) : null
-        }
-        confirmLabel="Rescan Full Library"
-        variant="danger"
-        busy={
-          pendingRootRescan !== null &&
-          busyActionKeys.has(
-            `rescan:${pendingRootRescan.library_id}:${pendingRootRescan.asset_id ?? pendingRootRescan.rel_path ?? ''}`,
-          )
-        }
-        onConfirm={() => {
-          if (pendingRootRescan) {
-            void executeRescanEntry(pendingRootRescan);
-          }
-        }}
-        onCancel={() => setPendingRootRescan(null)}
-      />
-
-      <ConfirmDialog
-        open={pendingMerge !== null}
-        title={
-          pendingMerge
-            ? `Merge Duplicate Group into #${pendingMerge.targetItem.item_id}`
-            : 'Merge Duplicate Items'
-        }
-        description={
-          pendingMerge ? (
-            <>
-              <p style={{ margin: '0 0 8px' }}>
-                Keep <strong>{pendingMerge.targetItem.title}</strong> (
-                <code>#{pendingMerge.targetItem.item_id}</code>) and losslessly merge{' '}
-                <strong>{pendingMerge.sourceItems.length}</strong> duplicate item(s):{' '}
-                {pendingMerge.sourceItems.map((s) => `#${s.item_id} (${s.title})`).join(', ')}.
-              </p>
-              <p style={{ margin: 0 }}>
-                All media versions, playstates, collections, and external IDs from the merged items
-                will be moved into the target item.
-              </p>
-            </>
-          ) : null
-        }
-        confirmLabel="Confirm Merge"
-        variant="danger"
-        busy={merging}
-        onConfirm={() => void handleConfirmMerge()}
-        onCancel={() => setPendingMerge(null)}
+      <DiagnosticsConfirmDialogs
+        pendingBatchReprobe={pendingBatchReprobe}
+        batchReprobing={batchReprobing}
+        onConfirmBatchReprobe={() => void handleConfirmBatchReprobe()}
+        onCancelBatchReprobe={() => setPendingBatchReprobe(null)}
+        pendingRootRescan={pendingRootRescan}
+        busyActionKeys={busyActionKeys}
+        onConfirmRootRescan={(entry) => void executeRescanEntry(entry)}
+        onCancelRootRescan={() => setPendingRootRescan(null)}
+        pendingMerge={pendingMerge}
+        merging={merging}
+        onConfirmMerge={() => void handleConfirmMerge()}
+        onCancelMerge={() => setPendingMerge(null)}
       />
     </section>
   );
