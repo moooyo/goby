@@ -93,7 +93,7 @@ type Service struct {
 	detailInflight map[int64]*detailLoadCall
 }
 
-// SetEventBus attaches a cluster event bus so non-PG/NATS deployments receive
+// SetEventBus attaches a cluster event bus so in-memory test deployments receive
 // ephemeral TopicCatalogWakeup signals after identity mutations.
 func (s *Service) SetEventBus(b bus.Bus) {
 	if s != nil {

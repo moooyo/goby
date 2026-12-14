@@ -1021,8 +1021,6 @@ test('evaluateHealthAlerts maps OpenMetrics gauges/counters into ok/warn/err hea
       'goby_jobs_queued 4',
       'goby_jobs_running 1',
       'goby_jobs_failed 2',
-      'goby_cqrs_loaded_shards 3',
-      'goby_cqrs_degraded_shards 1',
       'goby_search_ready 0',
       'goby_search_restarts_total 2',
       'goby_identity_revocation_stale 1',
@@ -1036,7 +1034,6 @@ test('evaluateHealthAlerts maps OpenMetrics gauges/counters into ok/warn/err hea
   const alerts = evaluateHealthAlerts(degradedMetrics, { status: 'ok', node_id: 'node-1' });
   const byId = new Map(alerts.map((a) => [a.id, a]));
   assert.equal(byId.get('jobs')?.severity, 'err');
-  assert.equal(byId.get('cqrs')?.severity, 'err');
   assert.equal(byId.get('search')?.severity, 'err');
   assert.equal(byId.get('revocation')?.severity, 'err');
   assert.equal(byId.get('scheduler')?.severity, 'warn');
@@ -1045,7 +1042,6 @@ test('evaluateHealthAlerts maps OpenMetrics gauges/counters into ok/warn/err hea
   const healthyMetrics = parseOpenMetrics(
     [
       'goby_jobs_failed 0',
-      'goby_cqrs_degraded_shards 0',
       'goby_search_ready 1',
       'goby_identity_revocation_stale 0',
       'goby_scheduler_pool_busy_rejects_total 0',

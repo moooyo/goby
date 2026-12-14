@@ -150,18 +150,9 @@ GOBY_PG_BG_CONNS=8
 GOBY_PG_SIMPLE_PROTOCOL=true
 ```
 
-## Pluggable Cross-Node StateStream Backends (`GOBY_BUS_BACKEND`)
+## Cross-Node Event Bus
 
-Goby selects its cross-node event bus with a single environment switch (`GOBY_BUS_BACKEND`) without changing any core domain logic:
-
-- **`pg_outbox` (default)**: Dual-channel PostgreSQL outbox v2 (`cluster_events` + tiny `<160B` `pg_notify` pointer envelopes for durable state; zero-table `pg_notify` for ephemeral signals). Zero extra infrastructure required.
-- **`nats`**: Routes durable state topics (`goby.state.>`) through NATS 2.x JetStream (stream auto-provisioned idempotently, default `GOBY_STATE`) and ephemeral signals (`goby.signal.>`) through zero-persistence NATS Core:
-  ```env
-  GOBY_BUS_BACKEND=nats
-  GOBY_NATS_URL=nats://nats.internal:4222
-  GOBY_NATS_TOKEN=<shared-nats-token>
-  GOBY_NATS_STREAM=GOBY_STATE
-  ```
+Homogeneous replicas synchronize revocations, playstate, key rotations, and ephemeral signals over PostgreSQL 17's dual-channel outbox (`cluster_events` + compact `<160B` `pg_notify` pointer envelopes for durable state; pure `pg_notify` for ephemeral wakeups) with zero extra broker infrastructure.
 
 ## Zero-Downtime HMAC Key Rotation & Prometheus Scraping
 

@@ -110,7 +110,7 @@ func TestGetDetailCacheHitAndDeltaInvalidation(t *testing.T) {
 
 	// Verify DetailCacheBytes is reported in Service.Stats().
 	st := svc.Stats()
-	if st.DetailCacheBytes <= 0 || st.TotalMemoryBytes != st.MemoryBytes+st.UserStateBytes+st.DetailCacheBytes {
+	if st.DetailCacheBytes <= 0 || st.TotalMemoryBytes != st.UserStateBytes+st.DetailCacheBytes {
 		t.Fatalf("unexpected Stats memory accounting: %+v", st)
 	}
 

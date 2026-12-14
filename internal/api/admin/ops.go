@@ -633,37 +633,17 @@ func (h *Handler) handleMetrics(w http.ResponseWriter, r *http.Request, _ identi
 
 	if h.catalogStats != nil {
 		cat := h.catalogStats.CatalogMetrics()
-		sb.WriteString("# HELP goby_cqrs_loaded_shards Number of CQRS catalog library shards loaded in memory.\n")
-		sb.WriteString("# TYPE goby_cqrs_loaded_shards gauge\n")
-		fmt.Fprintf(&sb, "goby_cqrs_loaded_shards %d\n", cat.LoadedShards)
+		sb.WriteString("# HELP goby_catalog_cached_users Number of user playstate overlays cached in memory.\n")
+		sb.WriteString("# TYPE goby_catalog_cached_users gauge\n")
+		fmt.Fprintf(&sb, "goby_catalog_cached_users %d\n", cat.CachedUsers)
 
-		sb.WriteString("# HELP goby_cqrs_degraded_shards Number of CQRS catalog library shards in degraded fallback mode.\n")
-		sb.WriteString("# TYPE goby_cqrs_degraded_shards gauge\n")
-		fmt.Fprintf(&sb, "goby_cqrs_degraded_shards %d\n", cat.DegradedShards)
+		sb.WriteString("# HELP goby_catalog_user_state_bytes Estimated memory bytes occupied by cached user playstate overlays.\n")
+		sb.WriteString("# TYPE goby_catalog_user_state_bytes gauge\n")
+		fmt.Fprintf(&sb, "goby_catalog_user_state_bytes %d\n", cat.UserStateBytes)
 
-		sb.WriteString("# HELP goby_cqrs_items_total Current total items indexed across loaded CQRS shards.\n")
-		sb.WriteString("# TYPE goby_cqrs_items_total gauge\n")
-		fmt.Fprintf(&sb, "goby_cqrs_items_total %d\n", cat.TotalItems)
-
-		sb.WriteString("# HELP goby_cqrs_memory_bytes Estimated memory bytes occupied by loaded CQRS catalog shards.\n")
-		sb.WriteString("# TYPE goby_cqrs_memory_bytes gauge\n")
-		fmt.Fprintf(&sb, "goby_cqrs_memory_bytes %d\n", cat.MemoryBytes)
-
-		sb.WriteString("# HELP goby_cqrs_max_memory_bytes Configured memory budget in bytes for CQRS catalog shards.\n")
-		sb.WriteString("# TYPE goby_cqrs_max_memory_bytes gauge\n")
-		fmt.Fprintf(&sb, "goby_cqrs_max_memory_bytes %d\n", cat.MaxMemoryBytes)
-
-		sb.WriteString("# HELP goby_cqrs_cached_users Number of user state overlays cached in memory.\n")
-		sb.WriteString("# TYPE goby_cqrs_cached_users gauge\n")
-		fmt.Fprintf(&sb, "goby_cqrs_cached_users %d\n", cat.CachedUsers)
-
-		sb.WriteString("# HELP goby_cqrs_patches_total Total incremental CQRS shard patch operations applied.\n")
-		sb.WriteString("# TYPE goby_cqrs_patches_total counter\n")
-		fmt.Fprintf(&sb, "goby_cqrs_patches_total %d\n", cat.PatchCount)
-
-		sb.WriteString("# HELP goby_cqrs_rebuilds_total Total full CQRS shard rebuild operations executed.\n")
-		sb.WriteString("# TYPE goby_cqrs_rebuilds_total counter\n")
-		fmt.Fprintf(&sb, "goby_cqrs_rebuilds_total %d\n", cat.RebuildCount)
+		sb.WriteString("# HELP goby_catalog_detail_cache_bytes Estimated memory bytes occupied by the item detail cache.\n")
+		sb.WriteString("# TYPE goby_catalog_detail_cache_bytes gauge\n")
+		fmt.Fprintf(&sb, "goby_catalog_detail_cache_bytes %d\n", cat.DetailCacheBytes)
 	}
 
 	if h.diagnostics != nil {

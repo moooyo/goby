@@ -1608,11 +1608,8 @@ func TestChaosDST_CatalogConcurrentMutationsEvictionAndHeartbeats(t *testing.T) 
 		t.Fatal(err)
 	}
 
-	// Invariant: bounded 64-shard user overlay LRU (MaxCachedUsers=16) and zero legacy shards.
+	// Invariant: bounded 64-shard user overlay LRU (MaxCachedUsers=16).
 	afterStats := idx.Stats()
-	if afterStats.LoadedShards != 0 || afterStats.DegradedShards != 0 {
-		t.Fatalf("expected 0 legacy shards in PG-direct mode, got %+v", afterStats)
-	}
 	if afterStats.CachedUsers > 16 {
 		t.Fatalf("user overlay LRU exceeded MaxCachedUsers=16: got %d", afterStats.CachedUsers)
 	}

@@ -563,9 +563,6 @@ func TestPG17ArchHardeningVerification(t *testing.T) {
 	if err := catSvc.RefreshAll(ctx); err != nil {
 		t.Fatalf("RefreshAll: %v", err)
 	}
-	if st := tinyIdx.Stats(); st.LoadedShards != 0 || st.TotalItems != 0 {
-		t.Fatalf("expected PG17 single-source-of-truth mode to load 0 heap shards, got %+v", st)
-	}
 	home, err := catSvc.Home(ctx, catalog.UserAccess{UserID: userID, AllowedLibraries: map[int64]struct{}{lib1ID: {}, lib2ID: {}}}, 10)
 	if err != nil {
 		t.Fatalf("PG-direct Home(): %v", err)
@@ -729,9 +726,6 @@ func TestPG17ArchHardeningVerification(t *testing.T) {
 	}
 	if err := normSvc.RefreshItems(ctx, lib1ID, []int64{item1ID}); err != nil {
 		t.Fatalf("RefreshItems: %v", err)
-	}
-	if st := normSvc.Stats(); st.LoadedShards != 0 || st.TotalItems != 0 {
-		t.Fatalf("expected PG17 single-source-of-truth mode to keep 0 heap shards, got %+v", st)
 	}
 	sum, err := normSvc.GetItemSummary(ctx, catalog.UserAccess{UserID: userID, AllowedLibraries: map[int64]struct{}{lib1ID: {}}}, item1ID)
 	if err != nil || sum.Title != "Dune: Part One" {

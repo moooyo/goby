@@ -1275,8 +1275,8 @@ func TestServicePGDirectSingleSourceOfTruth(t *testing.T) {
 	if err := svc.RefreshItems(ctx, 1, []int64{101}); err != nil {
 		t.Fatalf("RefreshItems: %v", err)
 	}
-	if st := svc.Stats(); st.LoadedShards != 0 || st.TotalItems != 0 {
-		t.Fatalf("expected 0 Go-heap shards/items in PG-direct mode, got %+v", st)
+	if st := svc.Stats(); st.CachedUsers != 0 {
+		t.Fatalf("expected 0 cached users before playstate writes, got %+v", st)
 	}
 
 	// 2. Direct PG queries for Home, BrowseLibrary, Search, GetItemSummary, AlbumDrillDown.

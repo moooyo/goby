@@ -238,8 +238,6 @@ const DEGRADED_OPENMETRICS = [
   'goby_jobs_failed 3',
   'goby_jobs_queued 2',
   'goby_jobs_running 1',
-  'goby_cqrs_loaded_shards 4',
-  'goby_cqrs_degraded_shards 1',
   'goby_search_ready 0',
   'goby_search_restarts_total 2',
   'goby_identity_revocation_stale 0',

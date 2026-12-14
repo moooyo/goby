@@ -433,45 +433,6 @@ func TestPGBusStartFromWatermarkReplaysStrictlyAfterW0(t *testing.T) {
 	}
 }
 
-func TestParseBackendKindAndBusConfigValidation(t *testing.T) {
-	cases := []struct {
-		raw  string
-		want BackendKind
-	}{
-		{"", BackendPGOutbox},
-		{"pg_outbox", BackendPGOutbox},
-		{"PG_OUTBOX", BackendPGOutbox},
-		{"nats", BackendNATS},
-		{"NATS", BackendNATS},
-	}
-	for _, tc := range cases {
-		got, err := ParseBackendKind(tc.raw)
-		if err != nil {
-			t.Fatalf("ParseBackendKind(%q): %v", tc.raw, err)
-		}
-		if got != tc.want {
-			t.Fatalf("ParseBackendKind(%q) = %q, want %q", tc.raw, got, tc.want)
-		}
-	}
-
-	if _, err := ParseBackendKind("redis"); err == nil {
-		t.Fatal("expected error for unsupported backend redis")
-	}
-	if _, err := ParseBackendKind("pg_wal"); err == nil {
-		t.Fatal("expected error for removed backend pg_wal")
-	}
-
-	if err := (BusConfig{Backend: BackendPGOutbox, NodeID: "n1"}).Validate(); err == nil {
-		t.Fatal("expected pg_outbox without PGPool to fail validation")
-	}
-	if err := (BusConfig{Backend: BackendNATS, NodeID: "n1"}).Validate(); err == nil {
-		t.Fatal("expected nats without NATSURL to fail validation")
-	}
-	if err := (BusConfig{Backend: BackendNATS, NodeID: "n1", NATSURL: "nats://127.0.0.1:4222"}).Validate(); err != nil {
-		t.Fatalf("valid nats BusConfig failed validation: %v", err)
-	}
-}
-
 type busParityHarness struct {
 	name             string
 	bus              Bus
@@ -655,44 +616,6 @@ func TestBusBackendContractParity(t *testing.T) {
 				pgBus.emitEpochReset(ctx, "outbox_purged", 1, 100)
 			},
 			durableWriteCnt: func() int { return int(outboxCnt.Load()) },
-		})
-	})
-
-	t.Run("NATSBus_JetStreamAndCore", func(t *testing.T) {
-		var (
-			jsMu    sync.Mutex
-			jsSeq   uint64
-			jsCount atomic.Int32
-			nb      *NATSBus
-		)
-		nb = &NATSBus{
-			cfg:   NATSConfig{NodeID: "parity-nats", Stream: DefaultNATSStream},
-			local: NewMemoryBus("parity-nats"),
-			publishDurableFn: func(_ context.Context, subject string, payload []byte) (uint64, error) {
-				jsMu.Lock()
-				jsSeq++
-				seq := jsSeq
-				jsMu.Unlock()
-				jsCount.Add(1)
-				nb.deliverDurablePayload(subject, payload, seq)
-				return seq, nil
-			},
-			publishCoreFn: func(subject string, payload []byte) error {
-				nb.deliverCorePayload(subject, payload)
-				return nil
-			},
-		}
-		runBusContractSuite(t, busParityHarness{
-			name: "NATSBus",
-			bus:  nb,
-			emitDurable: func(ctx context.Context, topic Topic, payload any) error {
-				return nb.Publish(ctx, topic, payload)
-			},
-			triggerReset: func(_ context.Context) {
-				nb.enqueueEpochReset("jetstream_purged", 3, 999)
-			},
-			durableWriteCnt:  func() int { return int(jsCount.Load()) },
-			supportsCloseErr: true,
 		})
 	})
 }

@@ -62,22 +62,9 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 		return nil, fmt.Errorf("goby-next: migrate postgres schema: %w", err)
 	}
 
-	backendKind, err := bus.ParseBackendKind(cfg.BusBackend)
+	eventBus, err := bus.NewPGBusDeferred(directPool, cfg.NodeID)
 	if err != nil {
-		return nil, fmt.Errorf("goby-next: parse event bus backend: %w", err)
-	}
-	eventBus, err := bus.NewDeferred(ctx, bus.BusConfig{
-		Backend:           backendKind,
-		NodeID:            cfg.NodeID,
-		PGPool:            directPool,
-		DirectDatabaseURL: cfg.pgConfig().EffectiveDirectURL(),
-		NATSURL:           cfg.NATSURL,
-		NATSToken:         cfg.NATSToken,
-		NATSStream:        cfg.NATSStream,
-		NATSReplicas:      cfg.NATSReplicas,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("goby-next: start event bus (%s): %w", backendKind, err)
+		return nil, fmt.Errorf("goby-next: start event bus: %w", err)
 	}
 	addCleanup(func() { _ = eventBus.Close() })
 

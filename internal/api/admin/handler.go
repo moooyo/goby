@@ -119,20 +119,15 @@ type SchedulerStatsProvider interface {
 	Stats() compute.SchedulerStats
 }
 
-// CatalogMetricsSnapshot captures point-in-time CQRS catalog shard and cache
-// telemetry without coupling adminapi directly to internal/core/catalog.
+// CatalogMetricsSnapshot captures point-in-time catalog cache telemetry
+// without coupling adminapi directly to internal/core/catalog.
 type CatalogMetricsSnapshot struct {
-	LoadedShards   int
-	DegradedShards int
-	TotalItems     int
-	MemoryBytes    int64
-	MaxMemoryBytes int64
-	CachedUsers    int
-	PatchCount     int64
-	RebuildCount   int64
+	CachedUsers      int
+	UserStateBytes   int64
+	DetailCacheBytes int64
 }
 
-// CatalogStatsProvider exposes CQRS catalog telemetry for OpenMetrics rendering.
+// CatalogStatsProvider exposes catalog cache telemetry for OpenMetrics rendering.
 type CatalogStatsProvider interface {
 	CatalogMetrics() CatalogMetricsSnapshot
 }

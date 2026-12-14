@@ -28,7 +28,7 @@ const (
 // Catalog mutations are persisted transactionally in search_outbox instead and
 // signal peers via the ephemeral TopicCatalogWakeup channel.
 // Ephemeral signaling topics (catalog wakeups, job wakeups, live sessions,
-// worker heartbeats, seek preemption) use pure pg_notify / NATS Core with zero
+// worker heartbeats, seek preemption) use pure pg_notify with zero
 // cluster_events writes.
 func IsDurableTopic(t Topic) bool {
 	switch t {
@@ -39,9 +39,9 @@ func IsDurableTopic(t Topic) bool {
 	}
 }
 
-// PublishCatalogWakeup emits an ephemeral TopicCatalogWakeup signal on non-PG
-// buses (NATSBus / MemoryBus) after a catalog or asset mutation. On PGBus it is
-// a no-op because PostgreSQL transactional outbox writers already emit
+// PublishCatalogWakeup emits an ephemeral TopicCatalogWakeup signal on
+// in-memory test buses after a catalog or asset mutation. On PGBus it is a
+// no-op because PostgreSQL transactional outbox writers already emit
 // pg_notify('goby_bus', '{"topic":"goby_catalog_wakeup"}') atomically inside
 // the mutating transaction.
 func PublishCatalogWakeup(ctx context.Context, b Bus, hint any) error {
@@ -65,9 +65,9 @@ type EpochResetPayload struct {
 	ToSeq   int64  `json:"to_seq"`
 }
 
-// Watermark identifies a monotonic position in a durable state stream.
-// PGBus uses composite PostgreSQL MVCC (TxID, Seq) strictly behind
-// pg_snapshot_xmin(pg_current_snapshot()); NATSBus uses Seq (with TxID == 0).
+// Watermark identifies a monotonic position in a durable state stream using
+// composite PostgreSQL MVCC (TxID, Seq) strictly behind
+// pg_snapshot_xmin(pg_current_snapshot()).
 type Watermark struct {
 	TxID uint64 `json:"txid,omitempty"`
 	Seq  int64  `json:"seq,omitempty"`
@@ -106,19 +106,18 @@ func (e Event) Watermark() Watermark {
 // Handler consumes events from a subscribed topic.
 type Handler func(ctx context.Context, ev Event)
 
-// Bus abstracts cross-node pub/sub so homogeneous goby nodes can run over
-// PostgreSQL LISTEN/NOTIFY outbox by default or NATS Core + JetStream on
-// very large clusters.
+// Bus abstracts cross-node pub/sub over the PostgreSQL LISTEN/NOTIFY outbox
+// (and in-memory test buses).
 type Bus interface {
 	Publish(ctx context.Context, topic Topic, payload any) error
 	Subscribe(topic Topic, handler Handler) (unsubscribe func())
 	Close() error
 }
 
-// StateStream is an optional extension of Bus implemented by durable streaming
-// backends (PGBus, NATSBus) that support capturing a startup watermark W0
-// before loading initial state snapshots and then starting ordered delivery
-// strictly after W0 with zero missed events.
+// StateStream is an optional extension of Bus implemented by PGBus that
+// supports capturing a startup watermark W0 before loading initial state
+// snapshots and then starting ordered delivery strictly after W0 with zero
+// missed events.
 type StateStream interface {
 	Bus
 	CurrentWatermark(ctx context.Context) (Watermark, error)

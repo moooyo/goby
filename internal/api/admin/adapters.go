@@ -30,14 +30,9 @@ func (a catalogMetricsAdapter) CatalogMetrics() CatalogMetricsSnapshot {
 	}
 	st := a.svc.Stats()
 	return CatalogMetricsSnapshot{
-		LoadedShards:   st.LoadedShards,
-		DegradedShards: st.DegradedShards,
-		TotalItems:     st.TotalItems,
-		MemoryBytes:    st.MemoryBytes,
-		MaxMemoryBytes: st.MaxMemoryBytes,
-		CachedUsers:    st.CachedUsers,
-		PatchCount:     st.PatchCount,
-		RebuildCount:   st.RebuildCount,
+		CachedUsers:      st.CachedUsers,
+		UserStateBytes:   st.UserStateBytes,
+		DetailCacheBytes: st.DetailCacheBytes,
 	}
 }
 

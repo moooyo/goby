@@ -45,18 +45,3 @@ func BenchmarkPGStorageCacheBackendForURI(b *testing.B) {
 		})
 	})
 }
-
-func TestConfigLoadNATSReplicas(t *testing.T) {
-	cfg, err := LoadConfig(func(k string) string {
-		if k == "GOBY_NATS_REPLICAS" {
-			return "3"
-		}
-		return ""
-	})
-	if err != nil {
-		t.Fatalf("LoadConfig: %v", err)
-	}
-	if cfg.NATSReplicas != 3 {
-		t.Fatalf("got NATSReplicas=%d, want 3", cfg.NATSReplicas)
-	}
-}

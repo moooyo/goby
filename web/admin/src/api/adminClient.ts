@@ -1166,21 +1166,6 @@ export function evaluateHealthAlerts(
     });
   }
 
-  if (byName.has('goby_cqrs_degraded_shards')) {
-    const degraded = byName.get('goby_cqrs_degraded_shards') ?? 0;
-    const loaded = byName.get('goby_cqrs_loaded_shards');
-    alerts.push({
-      id: 'cqrs',
-      label: 'CQRS Shards',
-      severity: degraded > 0 ? 'err' : 'ok',
-      value: degraded > 0 ? `${degraded} degraded` : 'Healthy',
-      detail:
-        loaded !== undefined
-          ? `${loaded} loaded · ${degraded} degraded`
-          : `${degraded} degraded fallback shards`,
-    });
-  }
-
   if (byName.has('goby_search_ready')) {
     const ready = (byName.get('goby_search_ready') ?? 0) >= 1;
     const restarts = byName.get('goby_search_restarts_total') ?? 0;

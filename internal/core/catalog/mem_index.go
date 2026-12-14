@@ -32,22 +32,13 @@ type IndexConfig struct {
 	MaxCachedUsers int
 }
 
-// IndexStats reports live operational metrics for Index and DetailCache.
-// Legacy shard fields remain zero in PG-direct mode for metrics contract stability.
+// IndexStats reports live operational metrics for the user playstate overlay
+// and DetailCache.
 type IndexStats struct {
-	LoadedShards      int
-	CoreOnlyShards    int
-	DegradedShards    int
-	TotalItems        int
-	MemoryBytes       int64
-	SearchMemoryBytes int64
-	UserStateBytes    int64
-	DetailCacheBytes  int64
-	TotalMemoryBytes  int64
-	MaxMemoryBytes    int64
-	CachedUsers       int
-	PatchCount        int64
-	RebuildCount      int64
+	CachedUsers      int
+	UserStateBytes   int64
+	DetailCacheBytes int64
+	TotalMemoryBytes int64
 }
 
 // DefaultIndexConfig returns default settings for Index.
@@ -159,9 +150,7 @@ func (idx *Index) pruneExpiredDeltasLocked(u *userEntry, now time.Time) {
 
 // Stats returns live operational metrics for Index and DetailCache.
 func (idx *Index) Stats() IndexStats {
-	st := IndexStats{
-		MaxMemoryBytes: idx.cfg.MaxMemoryBytes,
-	}
+	var st IndexStats
 
 	var cachedUsers int
 	var userBytes int64

@@ -14,7 +14,6 @@ import (
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/kernel/workerwire"
-	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/pg"
 )
 
@@ -47,11 +46,6 @@ type Config struct {
 	PGForegroundConns      int32
 	PGBackgroundConns      int32
 	PGSimpleProtocol       bool
-	BusBackend             string
-	NATSURL                string
-	NATSToken              string
-	NATSStream             string
-	NATSReplicas           int
 	TicketSecret           string
 	TicketKeys             string
 	TicketKeysFile         string
@@ -252,11 +246,6 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		PGForegroundConns:      p.posInt32("GOBY_PG_FG_CONNS", pg.DefaultForegroundConns),
 		PGBackgroundConns:      p.posInt32("GOBY_PG_BG_CONNS", pg.DefaultBackgroundConns),
 		PGSimpleProtocol:       p.boolVal("GOBY_PG_SIMPLE_PROTOCOL", false),
-		BusBackend:             p.lower("GOBY_BUS_BACKEND", string(bus.BackendPGOutbox)),
-		NATSURL:                p.str("GOBY_NATS_URL", ""),
-		NATSToken:              p.str("GOBY_NATS_TOKEN", ""),
-		NATSStream:             p.str("GOBY_NATS_STREAM", bus.DefaultNATSStream),
-		NATSReplicas:           p.intRange("GOBY_NATS_REPLICAS", 0, 1, 5),
 		TicketSecret:           getenv("GOBY_TICKET_SECRET"),
 		TicketKeys:             ticketKeys,
 		TicketKeysFile:         ticketKeysFile,
@@ -398,21 +387,11 @@ func (c Config) Validate() error {
 		{"GOBY_WEBHOOK_TOKEN", c.WebhookToken},
 		{"GOBY_UI_DIR", c.UIDir},
 		{"GOBY_SECRETS_FILE", c.SecretsFile},
-		{"GOBY_NATS_URL", c.NATSURL},
-		{"GOBY_NATS_TOKEN", c.NATSToken},
-		{"GOBY_NATS_STREAM", c.NATSStream},
 		{"GOBY_METADATA_PROVIDERS", c.MetadataProviders},
 	} {
 		if strings.ContainsAny(f.val, "\x00\r\n") {
 			return fmt.Errorf("config: %s contains control characters", f.env)
 		}
-	}
-	busKind, err := bus.ParseBackendKind(c.BusBackend)
-	if err != nil {
-		return fmt.Errorf("config: invalid GOBY_BUS_BACKEND: %w", err)
-	}
-	if busKind == bus.BackendNATS && strings.TrimSpace(c.NATSURL) == "" {
-		return errors.New("config: GOBY_NATS_URL is required when GOBY_BUS_BACKEND=nats")
 	}
 	if strings.TrimSpace(c.MetadataProviders) != "" {
 		if _, err := metadata.ParseProviderSpecs(c.MetadataProviders); err != nil {
@@ -461,12 +440,6 @@ func (c Config) withDefaults() Config {
 	}
 	if strings.TrimSpace(c.LogLevel) == "" {
 		c.LogLevel = defaultLogLevel
-	}
-	if strings.TrimSpace(c.BusBackend) == "" {
-		c.BusBackend = string(bus.BackendPGOutbox)
-	}
-	if strings.TrimSpace(c.NATSStream) == "" {
-		c.NATSStream = bus.DefaultNATSStream
 	}
 	return c
 }
