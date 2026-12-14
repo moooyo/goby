@@ -1,69 +1,34 @@
-import {
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type CSSProperties,
-} from 'react';
-import { api, type SubtitleTrackDTO } from '../lib/api.ts';
-import { extractChapterMarkers, findActiveChapter } from '../lib/bif.ts';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { api } from '../lib/api.ts';
 import { formatSubtitleLabel, msToSeconds, secondsToMs } from '../lib/format.ts';
-import {
-  buildQualityOptions,
-  DEFAULT_RENDITION_LADDER,
-  extractSourceVideoMeta,
-  resolveSubtitleSwitchAction,
-  type QualityCap,
-} from '../lib/quality.ts';
-import { formatPlaybackSpeedLabel } from '../lib/upNext.ts';
-import { detectSubtitleCapabilities } from '../lib/subtitles/subtitleCapabilities.ts';
-import {
-  DEFAULT_USER_PREFS,
-  loadLocalPlaybackPrefs,
-  saveLocalPlaybackPrefs,
-  type UserPlaybackPrefs,
-} from '../lib/preferences.ts';
-import {
-  computeRetryResumeTargetMs,
-  formatVideoMediaError,
-} from '../lib/playbackHelpers.ts';
+import { DEFAULT_RENDITION_LADDER, type QualityCap } from '../lib/quality.ts';
+import { DEFAULT_USER_PREFS, loadLocalPlaybackPrefs } from '../lib/preferences.ts';
+import { computeRetryResumeTargetMs, formatVideoMediaError } from '../lib/playbackHelpers.ts';
+import { formatVideoFitShortBadge } from '../lib/videoFit.ts';
+import { Icon, type IconName } from '../components/Icons';
 import {
   BUFFERING_DEBOUNCE_MS,
-  INLINE_PREFS_DEBOUNCE_MS,
   resolveStoredQualityCap,
   type PlayerPageProps,
   type ScrubPreviewState,
 } from './player/types.ts';
+import { useLocalSubtitleDrop } from './player/useLocalSubtitleDrop.ts';
+import { useMediaSession } from './player/useMediaSession.ts';
 import { usePlaybackEngine } from './player/usePlaybackEngine.ts';
-import { useSubtitleRenderer } from './player/useSubtitleRenderer.ts';
-import { useUpNextAndMarkers } from './player/useUpNextAndMarkers.ts';
 import { usePlayerChrome } from './player/usePlayerChrome.ts';
 import { usePlayerInput } from './player/usePlayerInput.ts';
-import { useMediaSession } from './player/useMediaSession.ts';
-import { isWasmAudioActiveForSession } from '../lib/playerStats.ts';
-import {
-  formatVideoFitLabel,
-  formatVideoFitShortBadge,
-  nextVideoFitMode,
-  type VideoFitMode,
-} from '../lib/videoFit.ts';
-import {
-  detectLocalSubtitleExtension,
-  parseLocalSubtitleText,
-  type LocalSubtitleTrack,
-} from '../lib/subtitles/localSubtitle.ts';
-import { listSecondarySubtitleCandidates } from '../lib/subtitles/dualSubtitle.ts';
-import { VideoAudioEnhancer, type AudioEnhanceMode } from '../lib/audioEnhancer.ts';
-import { rememberTrackChoice } from '../lib/trackMemory.ts';
-import { togglePlayerFullscreen, type FullscreenVideoLike } from '../lib/fullscreen.ts';
+import { usePlayerTracksAndQuality } from './player/usePlayerTracksAndQuality.ts';
+import { usePlayerTransport } from './player/usePlayerTransport.ts';
+import { useScrubPreview } from './player/useScrubPreview.ts';
 import { useSecondarySubtitle } from './player/useSecondarySubtitle.ts';
-import { PlayerEpisodeDrawer } from './player/PlayerEpisodeDrawer.tsx';
-import { PlayerStatsOverlay } from './player/PlayerStatsOverlay.tsx';
-import { PlayerOverlays } from './player/PlayerOverlays.tsx';
-import { PlayerTopBar } from './player/PlayerTopBar.tsx';
+import { useSubtitlePrefs } from './player/useSubtitlePrefs.ts';
+import { useSubtitleRenderer } from './player/useSubtitleRenderer.ts';
+import { useUpNextAndMarkers } from './player/useUpNextAndMarkers.ts';
 import { PlayerControlsBar } from './player/PlayerControlsBar.tsx';
-import { Icon } from '../components/Icons';
+import { PlayerEpisodeDrawer } from './player/PlayerEpisodeDrawer.tsx';
+import { PlayerOverlays } from './player/PlayerOverlays.tsx';
+import { PlayerStatsOverlay } from './player/PlayerStatsOverlay.tsx';
+import { PlayerTopBar } from './player/PlayerTopBar.tsx';
 
 export function PlayerPage({
   itemId,
@@ -102,34 +67,19 @@ export function PlayerPage({
   const [positionMs, setPositionMs] = useState(0);
   const [durationMs, setDurationMs] = useState(0);
 
-  // Local immediate subtitle style preview synced from user preferences and debounced on write.
-  const [subFontScale, setSubFontScale] = useState<number>(prefs.subtitle_font_scale);
-  const [subBgOpacity, setSubBgOpacity] = useState<number>(prefs.subtitle_bg_opacity);
-  const [subBottomOffset, setSubBottomOffset] = useState<number>(prefs.subtitle_bottom_offset);
-  const [subBrightness, setSubBrightness] = useState<number>(prefs.subtitle_brightness);
-
-  // Overlays and controls hover/focus state.
   const [hoveringControls, setHoveringControls] = useState(false);
   const [controlsFocused, setControlsFocused] = useState(false);
   const [showShortcuts, setShowShortcuts] = useState(false);
   const [showStats, setShowStats] = useState(false);
   const [showEpisodes, setShowEpisodes] = useState(false);
-  const [localSubtitle, setLocalSubtitle] = useState<LocalSubtitleTrack | null>(null);
-  const [isDraggingSubtitle, setIsDraggingSubtitle] = useState(false);
-  const dragDepthRef = useRef(0);
-  const localSubInputRef = useRef<HTMLInputElement | null>(null);
-  const [videoFit, setVideoFit] = useState<VideoFitMode>('contain');
-  const [longPressBoostRate, setLongPressBoostRate] = useState<number | null>(null);
   const [showMobileSheet, setShowMobileSheet] = useState(false);
+  const [showSubTune, setShowSubTune] = useState(false);
 
   const [selectedAudioIdx, setSelectedAudioIdx] = useState<number | undefined>(undefined);
   const [negotiatedAudioIdx, setNegotiatedAudioIdx] = useState<number | undefined>(undefined);
   const [selectedSubIdx, setSelectedSubIdx] = useState<number>(-1);
   const [secondarySubIdx, setSecondarySubIdx] = useState<number>(-1);
-  const [nightAudioMode, setNightAudioMode] = useState<AudioEnhanceMode>('off');
-  const audioEnhancerRef = useRef<VideoAudioEnhancer | null>(null);
   const [subtitleOffsetMs, setSubtitleOffsetMs] = useState<number>(0);
-  const [showSubTune, setShowSubTune] = useState<boolean>(false);
   const [renegotiateNonce, setRenegotiateNonce] = useState(0);
 
   const [qualityCap, setQualityCap] = useState<QualityCap | null>(initialQualityCap);
@@ -138,6 +88,18 @@ export function PlayerPage({
   );
   const [scrubPreview, setScrubPreview] = useState<ScrubPreviewState | null>(null);
   const [scrubbingMs, setScrubbingMs] = useState<number | null>(null);
+
+  const flashHudRef = useRef<(label: string, icon?: IconName) => void>(() => undefined);
+  const {
+    localSubtitle,
+    setLocalSubtitle,
+    isDraggingSubtitle,
+    localSubInputRef,
+    loadLocalSubtitleFile,
+    clearLocalSubtitle,
+    pickLocalSubtitle,
+    dragHandlers,
+  } = useLocalSubtitleDrop({ flashHudRef, onNotify });
 
   // Reset per-episode UI state synchronously when switching episodes so PlayerPage
   // never needs to remount (preserving active fullscreen across Up Next transitions).
@@ -170,55 +132,25 @@ export function PlayerPage({
   const userAudioTouchedRef = useRef(false);
   const userSubTouchedRef = useRef(false);
   const bufferingTimerRef = useRef<number | null>(null);
-  const prefsDebounceTimerRef = useRef<number | null>(null);
-  const pendingPrefsPatchRef = useRef<Partial<UserPlaybackPrefs>>({});
-  const onUpdatePrefsRef = useRef(onUpdatePrefs);
 
   volumeRef.current = volume;
   mutedRef.current = muted;
   playbackRateRef.current = playbackRate;
-  onUpdatePrefsRef.current = onUpdatePrefs;
 
   const pipSupported = typeof document !== 'undefined' && Boolean(document.pictureInPictureEnabled);
 
-  // Sync local mirror states whenever persisted user preferences update externally.
-  useEffect(() => {
-    setSubFontScale(prefs.subtitle_font_scale);
-    setSubBgOpacity(prefs.subtitle_bg_opacity);
-    setSubBottomOffset(prefs.subtitle_bottom_offset);
-    setSubBrightness(prefs.subtitle_brightness);
-  }, [
-    prefs.subtitle_font_scale,
-    prefs.subtitle_bg_opacity,
-    prefs.subtitle_bottom_offset,
-    prefs.subtitle_brightness,
-  ]);
-
-  const flushDebouncedPrefs = useCallback(() => {
-    if (prefsDebounceTimerRef.current !== null) {
-      window.clearTimeout(prefsDebounceTimerRef.current);
-      prefsDebounceTimerRef.current = null;
-    }
-    const patch = pendingPrefsPatchRef.current;
-    if (Object.keys(patch).length === 0) return;
-    pendingPrefsPatchRef.current = {};
-    if (onUpdatePrefsRef.current) {
-      void onUpdatePrefsRef.current(patch).catch(() => undefined);
-    }
-  }, []);
-
-  const scheduleDebouncedPrefsPatch = useCallback(
-    (patch: Partial<UserPlaybackPrefs>) => {
-      pendingPrefsPatchRef.current = { ...pendingPrefsPatchRef.current, ...patch };
-      if (prefsDebounceTimerRef.current !== null) {
-        window.clearTimeout(prefsDebounceTimerRef.current);
-      }
-      prefsDebounceTimerRef.current = window.setTimeout(() => {
-        flushDebouncedPrefs();
-      }, INLINE_PREFS_DEBOUNCE_MS);
-    },
-    [flushDebouncedPrefs],
-  );
+  const {
+    subFontScale,
+    subBgOpacity,
+    subBottomOffset,
+    subBrightness,
+    flushDebouncedPrefs,
+    handleInlineSubFontScale,
+    handleInlineSubBgOpacity,
+    handleInlineSubBottomOffset,
+    handleInlineSubBrightness,
+    playerStageStyle,
+  } = useSubtitlePrefs({ prefs, onUpdatePrefs });
 
   const clearBuffering = useCallback(() => {
     if (bufferingTimerRef.current !== null) {
@@ -386,207 +318,84 @@ export function PlayerPage({
 
   const { hudFeedback, flashHud, isChromeHidden, wakeChrome, toggleChromeIdleOnTap } =
     usePlayerChrome(canAutoHide);
+  flashHudRef.current = flashHud;
 
-  const handleExit = useCallback(() => {
-    flushDebouncedPrefs();
-    sendStopOnce();
-    onExit();
-  }, [flushDebouncedPrefs, sendStopOnce, onExit]);
+  const {
+    videoFit,
+    nightAudioMode,
+    longPressBoostRate,
+    togglePlayPause,
+    seekByMs,
+    updateVolume,
+    toggleMute,
+    updatePlaybackRate,
+    toggleFullscreen,
+    togglePip,
+    toggleNightAudio,
+    cycleVideoFit,
+    handleTemporarySpeedChange,
+    isVideoPaused,
+  } = usePlayerTransport({
+    stageRef,
+    videoRef,
+    latestPosMsRef,
+    latestDurMsRef,
+    mutedRef,
+    playbackRateRef,
+    setPositionMs,
+    setVolume,
+    setMuted,
+    setPlaybackRate,
+    vttBlobUrl,
+    selectedSubIdx,
+    localSubtitle,
+    flashHud,
+    onNotify,
+  });
 
-  const togglePlayPause = useCallback(
-    (showHud = false) => {
-      const video = videoRef.current;
-      if (!video) return;
-      if (video.paused) {
-        if (showHud) flashHud('Play', 'play');
-        void video.play().catch(() => undefined);
-      } else {
-        if (showHud) flashHud('Paused', 'pause');
-        video.pause();
-      }
-    },
-    [flashHud],
-  );
-
-  const seekByMs = useCallback(
-    (deltaMs: number, showHud = false) => {
-      const video = videoRef.current;
-      if (!video) return;
-      const maxSec =
-        Number.isFinite(video.duration) && video.duration > 0
-          ? video.duration
-          : msToSeconds(latestDurMsRef.current);
-      const nextSec = Math.max(
-        0,
-        Math.min(maxSec || Number.MAX_SAFE_INTEGER, video.currentTime + deltaMs / 1000),
-      );
-      video.currentTime = nextSec;
-      const nextMs = secondsToMs(nextSec);
-      setPositionMs(nextMs);
-      latestPosMsRef.current = nextMs;
-      if (showHud) {
-        const sec = Math.round(deltaMs / 1000);
-        flashHud(sec > 0 ? `+${sec}s` : `${sec}s`, sec > 0 ? 'skipForward' : 'restart');
-      }
-    },
-    [flashHud, latestDurMsRef, latestPosMsRef],
-  );
-
-  const updateVolume = useCallback(
-    (nextVol: number, showHud = false) => {
-      const clamped = Math.round(Math.min(1, Math.max(0, nextVol)) * 100) / 100;
-      const nextMuted = clamped === 0;
-      setVolume(clamped);
-      setMuted(nextMuted);
-      saveLocalPlaybackPrefs({ volume: clamped, muted: nextMuted });
-      if (videoRef.current) {
-        videoRef.current.volume = clamped;
-        videoRef.current.muted = nextMuted;
-      }
-      if (showHud) {
-        flashHud(
-          nextMuted ? 'Muted' : `Volume ${Math.round(clamped * 100)}%`,
-          nextMuted ? 'mute' : 'volume',
-        );
-      }
-    },
-    [flashHud],
-  );
-
-  const toggleMute = useCallback(
-    (showHud = false) => {
-      const video = videoRef.current;
-      const nextMuted = !(video ? video.muted : mutedRef.current);
-      if (video) {
-        video.muted = nextMuted;
-        if (!nextMuted && video.volume === 0) {
-          video.volume = 0.5;
-          setVolume(0.5);
-          saveLocalPlaybackPrefs({ volume: 0.5, muted: false });
-        } else {
-          saveLocalPlaybackPrefs({ muted: nextMuted });
-        }
-      } else {
-        saveLocalPlaybackPrefs({ muted: nextMuted });
-      }
-      setMuted(nextMuted);
-      if (showHud) {
-        flashHud(nextMuted ? 'Muted' : 'Unmuted', nextMuted ? 'mute' : 'volume');
-      }
-    },
-    [flashHud],
-  );
-
-  const updatePlaybackRate = useCallback(
-    (nextRate: number, showHud = false) => {
-      setPlaybackRate(nextRate);
-      saveLocalPlaybackPrefs({ playbackRate: nextRate });
-      if (videoRef.current) {
-        videoRef.current.playbackRate = nextRate;
-      }
-      if (showHud) {
-        flashHud(`Speed ${formatPlaybackSpeedLabel(nextRate)}`);
-      }
-    },
-    [flashHud],
-  );
-
-  const toggleFullscreen = useCallback(() => {
-    const outcome = togglePlayerFullscreen(
-      typeof document !== 'undefined' ? document : null,
-      stageRef.current,
-      videoRef.current as (HTMLVideoElement & FullscreenVideoLike) | null,
-    );
-    if (outcome === 'entered_ios_video' && !vttBlobUrl && (selectedSubIdx >= 0 || localSubtitle)) {
-      onNotify('iOS native fullscreen hides custom ASS/bitmap overlays; use a VTT/SRT track if needed.');
-    }
-  }, [vttBlobUrl, selectedSubIdx, localSubtitle, onNotify]);
-
-  // Keep native WebVTT tracks visible when iOS Safari enters native video fullscreen.
-  useEffect(() => {
-    const video = videoRef.current;
-    if (!video) return;
-    const onWebkitBeginFullscreen = () => {
-      if (video.textTracks && video.textTracks.length > 0 && vttBlobUrl) {
-        for (let i = 0; i < video.textTracks.length; i += 1) {
-          const tt = video.textTracks[i];
-          if (tt) {
-            tt.mode = 'showing';
-          }
-        }
-      }
-    };
-    video.addEventListener('webkitbeginfullscreen', onWebkitBeginFullscreen);
-    return () => {
-      video.removeEventListener('webkitbeginfullscreen', onWebkitBeginFullscreen);
-    };
-  }, [vttBlobUrl]);
-
-  const togglePip = useCallback(() => {
-    const video = videoRef.current;
-    if (!video || !document.pictureInPictureEnabled) return;
-    if (document.pictureInPictureElement) {
-      void document.exitPictureInPicture().catch(() => undefined);
-    } else if (typeof video.requestPictureInPicture === 'function') {
-      void video.requestPictureInPicture().catch(() => undefined);
-    }
-  }, []);
-
-  const triggerSkipActiveMarker = useCallback(() => {
-    if (!activeMarker) return;
-    seekToMs(activeMarker.end_ms);
-    const label = activeMarker.title || (activeMarker.kind === 'credits' ? 'Credits' : 'Intro');
-    flashHud(`Skipped ${label}`, 'skipForward');
-  }, [activeMarker, seekToMs, flashHud]);
-
-  const sourceVideoMeta = useMemo(
-    () => extractSourceVideoMeta(item, session?.asset_id),
-    [item, session?.asset_id],
-  );
-
-  const qualityOptions = useMemo(
-    () =>
-      buildQualityOptions({
-        ladder: renditionLadder,
-        source: sourceVideoMeta,
-        session,
-        hlsLevels,
-        activeHlsLevelIdx,
-        hasManualCap: qualityCap !== null,
-      }),
-    [renditionLadder, sourceVideoMeta, session, hlsLevels, activeHlsLevelIdx, qualityCap],
-  );
-
-  const activeQualityOptionId = useMemo(() => {
-    if (qualityOptions.some((o) => o.id === selectedQualityId)) {
-      return selectedQualityId;
-    }
-    return 'auto';
-  }, [qualityOptions, selectedQualityId]);
-
-  const activeSubtitleTrack: SubtitleTrackDTO | undefined = useMemo(
-    () =>
-      selectedSubIdx >= 0
-        ? session?.subtitle_tracks.find((t) => t.index === selectedSubIdx)
-        : undefined,
-    [session, selectedSubIdx],
-  );
-
-  const activeHeightBadge = useMemo(() => {
-    if (activeHlsLevelIdx >= 0) {
-      const lvl = hlsLevels.find((l) => l.index === activeHlsLevelIdx);
-      if (lvl?.height && lvl.height > 0) return `${lvl.height}p`;
-    }
-    if (videoHeightPx > 0) return `${videoHeightPx}p`;
-    if (qualityCap?.height && qualityCap.height > 0) return `${qualityCap.height}p`;
-    if (sourceVideoMeta?.height && sourceVideoMeta.height > 0) return `${sourceVideoMeta.height}p`;
-    return '';
-  }, [activeHlsLevelIdx, hlsLevels, videoHeightPx, qualityCap, sourceVideoMeta]);
-
-  const secondarySubCandidates = useMemo(
-    () => listSecondarySubtitleCandidates(session?.subtitle_tracks, selectedSubIdx),
-    [session?.subtitle_tracks, selectedSubIdx],
-  );
+  const {
+    qualityOptions,
+    activeQualityOptionId,
+    activeSubtitleTrack,
+    activeHeightBadge,
+    secondarySubCandidates,
+    wasmAudioActive,
+    handleSubtitleChange,
+    cycleSubtitles,
+    handleAudioChange,
+    handleQualityChange,
+  } = usePlayerTracksAndQuality({
+    itemId,
+    item,
+    session,
+    renditionLadder,
+    hlsLevels,
+    activeHlsLevelIdx,
+    setActiveHlsLevelIdx,
+    videoHeightPx,
+    qualityCap,
+    setQualityCap,
+    selectedQualityId,
+    setSelectedQualityId,
+    selectedAudioIdx,
+    setSelectedAudioIdx,
+    setNegotiatedAudioIdx,
+    selectedSubIdx,
+    setSelectedSubIdx,
+    secondarySubIdx,
+    setSecondarySubIdx,
+    setShowSubTune,
+    setLocalSubtitle,
+    setRenegotiateNonce,
+    subPreferenceTouchedRef,
+    userAudioTouchedRef,
+    userSubTouchedRef,
+    nativePlayerRef,
+    resumeTargetMsRef,
+    latestPosMsRef,
+    flashHud,
+    onNotify,
+  });
 
   const secondarySubLines = useSecondarySubtitle({
     session,
@@ -595,181 +404,41 @@ export function PlayerPage({
     subtitleOffsetMs,
   });
 
-  useEffect(() => {
-    return () => {
-      audioEnhancerRef.current?.destroy();
-      audioEnhancerRef.current = null;
-    };
-  }, []);
-
-  const toggleNightAudio = useCallback(() => {
-    setNightAudioMode((prev) => {
-      const next: AudioEnhanceMode = prev === 'night' ? 'off' : 'night';
-      if (!audioEnhancerRef.current) {
-        audioEnhancerRef.current = new VideoAudioEnhancer();
-      }
-      const ok = audioEnhancerRef.current.apply(videoRef.current, next);
-      if (!ok && next === 'night') {
-        onNotify('Night Audio is unavailable in this browser.');
-        return 'off';
-      }
-      flashHud(next === 'night' ? 'Night Audio: On' : 'Night Audio: Off', 'audio');
-      return next;
-    });
-  }, [flashHud, onNotify]);
-
-  const handleSubtitleChange = useCallback(
-    (nextIdx: number) => {
-      subPreferenceTouchedRef.current = true;
-      userSubTouchedRef.current = true;
-      setLocalSubtitle(null);
-      setSelectedSubIdx(nextIdx);
-      if (nextIdx < 0) {
-        rememberTrackChoice({
-          itemId,
-          seriesId: item?.series_id,
-          subtitle: { off: true },
-        });
-      } else {
-        const chosen = session?.subtitle_tracks.find((t) => t.index === nextIdx);
-        if (chosen) {
-          rememberTrackChoice({
-            itemId,
-            seriesId: item?.series_id,
-            subtitle: {
-              off: false,
-              language: chosen.language,
-              title: chosen.title,
-              is_forced: chosen.is_forced,
-              codec: chosen.codec,
-            },
-          });
-        }
-      }
-      if (nextIdx >= 0 && nextIdx === secondarySubIdx) {
-        setSecondarySubIdx(-1);
-      }
-      if (nextIdx < 0) {
-        setShowSubTune(false);
-      }
-      const subCaps = detectSubtitleCapabilities();
-      const decision = resolveSubtitleSwitchAction({
-        nextIdx,
-        session,
-        clientAssEnabled: subCaps.ass,
-        clientPgsEnabled: subCaps.pgs,
-        clientVobSubEnabled: subCaps.vobsub,
-      });
-      if (decision.mode === 'renegotiate') {
-        resumeTargetMsRef.current = latestPosMsRef.current;
-        setRenegotiateNonce((n) => n + 1);
-        if (decision.reason === 'server_burn_in' || decision.reason === 'missing_external_url') {
-          onNotify('Enabling server-rendered subtitles…');
-        } else {
-          onNotify('Updating subtitle stream…');
-        }
-      }
-    },
-    [itemId, item?.series_id, secondarySubIdx, session, onNotify, resumeTargetMsRef, latestPosMsRef],
-  );
-
-  const cycleSubtitles = useCallback(() => {
-    const tracks = session?.subtitle_tracks;
-    if (!tracks || tracks.length === 0) return;
-    if (selectedSubIdx < 0) {
-      const first = tracks[0]!;
-      handleSubtitleChange(first.index);
-      flashHud(`Subtitles: ${formatSubtitleLabel(first)}`, 'subtitles');
-      return;
-    }
-    const curPos = tracks.findIndex((t) => t.index === selectedSubIdx);
-    if (curPos < 0 || curPos === tracks.length - 1) {
-      handleSubtitleChange(-1);
-      flashHud('Subtitles Off', 'subtitles');
-      return;
-    }
-    const next = tracks[curPos + 1]!;
-    handleSubtitleChange(next.index);
-    const label = formatSubtitleLabel(next);
-    flashHud(`Subtitles: ${label}`, 'subtitles');
-  }, [session, selectedSubIdx, handleSubtitleChange, flashHud]);
-
-  const handleQualityChange = useCallback(
-    (nextId: string) => {
-      const opt = qualityOptions.find((o) => o.id === nextId);
-      if (!opt) return;
-
-      if (nextId === 'auto') {
-        setSelectedQualityId('auto');
-        saveLocalPlaybackPrefs({ qualityCap: 'auto' });
-        if (qualityCap !== null) {
-          resumeTargetMsRef.current = latestPosMsRef.current;
-          setQualityCap(null);
-          onNotify('Quality: Auto');
-          return;
-        }
-        if (nativePlayerRef.current) {
-          nativePlayerRef.current.selectVideoVariant('auto');
-        }
-        onNotify('Quality: Auto');
-        return;
-      }
-
-      if (opt.id.startsWith('rung:')) {
-        saveLocalPlaybackPrefs({ qualityCap: opt.id });
-      }
-
-      if (opt.hlsLevelIndex !== undefined && nativePlayerRef.current) {
-        if (nativePlayerRef.current.selectVideoVariant(opt.hlsLevelIndex)) {
-          setActiveHlsLevelIdx(opt.hlsLevelIndex);
-          setSelectedQualityId(opt.id);
-          onNotify(`Quality: ${opt.label}`);
-          return;
-        }
-      }
-
-      resumeTargetMsRef.current = latestPosMsRef.current;
-      setSelectedQualityId(opt.id);
-      setQualityCap({
-        id: opt.id,
-        width: opt.width ?? 0,
-        height: opt.height ?? 0,
-        bitrateBps: opt.bitrateBps ?? 0,
-      });
-      onNotify(`Switching quality to ${opt.label}…`);
-    },
-    [
-      qualityOptions,
-      qualityCap,
-      onNotify,
-      nativePlayerRef,
-      setActiveHlsLevelIdx,
-      resumeTargetMsRef,
-      latestPosMsRef,
-    ],
-  );
-
   const effectiveDurationMs = Math.max(durationMs, session?.duration_ms ?? 0, 1);
 
-  const cycleVideoFit = useCallback(() => {
-    setVideoFit((prev) => {
-      const next = nextVideoFitMode(prev);
-      flashHud(`Zoom: ${formatVideoFitLabel(next)}`, 'fullscreen');
-      return next;
-    });
-  }, [flashHud]);
+  const {
+    chapters,
+    activeChapter,
+    updateScrubPreviewFromClientX,
+    commitActiveScrub,
+    handleScrubChange,
+  } = useScrubPreview({
+    scrubberTrackRef,
+    markers: session?.markers,
+    positionMs,
+    effectiveDurationMs,
+    bifReadyNonce,
+    bifCacheRef,
+    scrubTrackerRef,
+    scrubPreview,
+    setScrubPreview,
+    setScrubbingMs,
+    ensureBifLoaded,
+    seekToMs,
+  });
 
-  const handleTemporarySpeedChange = useCallback((boostRate: number | null) => {
-    setLongPressBoostRate(boostRate);
-    const v = videoRef.current;
-    if (!v) return;
-    v.playbackRate = boostRate ?? playbackRateRef.current;
-  }, [videoRef, playbackRateRef]);
+  const handleExit = useCallback(() => {
+    flushDebouncedPrefs();
+    sendStopOnce();
+    onExit();
+  }, [flushDebouncedPrefs, sendStopOnce, onExit]);
 
-  const isVideoPaused = useCallback(() => {
-    const v = videoRef.current;
-    return !v || v.paused;
-  }, [videoRef]);
+  const triggerSkipActiveMarker = useCallback(() => {
+    if (!activeMarker) return;
+    seekToMs(activeMarker.end_ms);
+    const label = activeMarker.title || (activeMarker.kind === 'credits' ? 'Credits' : 'Intro');
+    flashHud(`Skipped ${label}`, 'skipForward');
+  }, [activeMarker, seekToMs, flashHud]);
 
   const hasEpisodes = Boolean(seriesEpisodes.length > 1 && onPlayItem);
 
@@ -782,21 +451,6 @@ export function PlayerPage({
       onPlayItem(episodeId, false);
     },
     [onPlayItem, flushDebouncedPrefs, sendStopOnce],
-  );
-
-  const loadLocalSubtitleFile = useCallback(
-    async (file: File) => {
-      try {
-        const text = await file.text();
-        const parsed = parseLocalSubtitleText(file.name, text, file.size);
-        setLocalSubtitle(parsed);
-        flashHud(`Local Sub: ${parsed.label}`, 'subtitles');
-        onNotify(`Loaded local subtitle: ${parsed.filename}`);
-      } catch (err) {
-        onNotify(err instanceof Error ? err.message : 'Unable to load subtitle file.');
-      }
-    },
-    [flashHud, onNotify],
   );
 
   const {
@@ -884,11 +538,6 @@ export function PlayerPage({
     onNextEpisode: handlePlayNextEpisode,
   });
 
-  const wasmAudioActive = useMemo(
-    () => isWasmAudioActiveForSession(session, selectedAudioIdx),
-    [session, selectedAudioIdx],
-  );
-
   async function handleToggleWatched() {
     if (!item) return;
     try {
@@ -917,80 +566,6 @@ export function PlayerPage({
     }
   }
 
-  function handleAudioChange(nextIdx: number) {
-    userAudioTouchedRef.current = true;
-    setSelectedAudioIdx(nextIdx);
-    const track = session?.audio_tracks.find((t) => t.index === nextIdx);
-    if (track) {
-      rememberTrackChoice({
-        itemId,
-        seriesId: item?.series_id,
-        audio: {
-          language: track.language,
-          title: track.title,
-          codec: track.codec,
-          channels: track.channels,
-        },
-      });
-    }
-    if (nativePlayerRef.current?.selectAudioTrack(nextIdx)) {
-      const label = track?.title || track?.language?.toUpperCase() || `Track ${nextIdx}`;
-      onNotify(`Audio: ${label}`);
-      return;
-    }
-    resumeTargetMsRef.current = latestPosMsRef.current;
-    setNegotiatedAudioIdx(nextIdx);
-  }
-
-  const chapters = useMemo(
-    () => extractChapterMarkers(session?.markers),
-    [session?.markers],
-  );
-
-  const activeChapter = useMemo(
-    () => findActiveChapter(chapters, positionMs),
-    [chapters, positionMs],
-  );
-
-  // Refresh active hover thumbnail once a lazy BIF fetch finishes.
-  useEffect(() => {
-    if (bifReadyNonce === 0) return;
-    setScrubPreview((prev) => {
-      if (!prev) return prev;
-      const thumbUrl = bifCacheRef.current?.getUrlAtMs(prev.ms) ?? null;
-      return thumbUrl === prev.thumbUrl ? prev : { ...prev, thumbUrl };
-    });
-  }, [bifReadyNonce, bifCacheRef]);
-
-  const updateScrubPreviewFromClientX = useCallback(
-    (clientX: number) => {
-      const track = scrubberTrackRef.current;
-      if (!track) return;
-      const rect = track.getBoundingClientRect();
-      if (rect.width <= 0) return;
-      ensureBifLoaded();
-      const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-      const hoverMs = Math.round(ratio * effectiveDurationMs);
-      const thumbUrl = bifCacheRef.current?.getUrlAtMs(hoverMs) ?? null;
-      const hoverChapter = findActiveChapter(chapters, hoverMs);
-      setScrubPreview({
-        ms: hoverMs,
-        ratio,
-        thumbUrl,
-        chapterTitle: hoverChapter?.title,
-      });
-    },
-    [ensureBifLoaded, effectiveDurationMs, chapters, bifCacheRef],
-  );
-
-  const commitActiveScrub = useCallback(() => {
-    const targetMs = scrubTrackerRef.current.commitPointerDrag();
-    setScrubbingMs(null);
-    if (targetMs !== null) {
-      seekToMs(targetMs);
-    }
-  }, [seekToMs, scrubTrackerRef]);
-
   const handleAdjustSubtitleOffsetMs = useCallback((delta: number) => {
     setSubtitleOffsetMs((v) => Math.max(-30_000, Math.min(30_000, v + delta)));
   }, []);
@@ -999,34 +574,7 @@ export function PlayerPage({
     setSubtitleOffsetMs(0);
   }, []);
 
-  const handleInlineSubFontScale = (next: number) => {
-    setSubFontScale(next);
-    scheduleDebouncedPrefsPatch({ subtitle_font_scale: next });
-  };
-
-  const handleInlineSubBgOpacity = (next: number) => {
-    setSubBgOpacity(next);
-    scheduleDebouncedPrefsPatch({ subtitle_bg_opacity: next });
-  };
-
-  const handleInlineSubBottomOffset = (next: number) => {
-    setSubBottomOffset(next);
-    scheduleDebouncedPrefsPatch({ subtitle_bottom_offset: next });
-  };
-
-  const handleInlineSubBrightness = (next: number) => {
-    setSubBrightness(next);
-    scheduleDebouncedPrefsPatch({ subtitle_brightness: next });
-  };
-
   const displayedPositionMs = scrubbingMs ?? positionMs;
-
-  const playerStageStyle = {
-    '--goby-sub-scale': String(subFontScale),
-    '--goby-sub-bg-alpha': String(subBgOpacity),
-    '--goby-sub-bottom': `${subBottomOffset}%`,
-    '--goby-sub-brightness': String(subBrightness),
-  } as CSSProperties;
 
   return (
     <div
@@ -1043,36 +591,7 @@ export function PlayerPage({
           wakeChrome();
         }
       }}
-      onDragEnter={(e) => {
-        if (!e.dataTransfer?.types?.includes('Files')) return;
-        e.preventDefault();
-        dragDepthRef.current += 1;
-        setIsDraggingSubtitle(true);
-      }}
-      onDragOver={(e) => {
-        if (!e.dataTransfer?.types?.includes('Files')) return;
-        e.preventDefault();
-        e.dataTransfer.dropEffect = 'copy';
-      }}
-      onDragLeave={(e) => {
-        if (!e.dataTransfer?.types?.includes('Files')) return;
-        e.preventDefault();
-        dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
-        if (dragDepthRef.current === 0) {
-          setIsDraggingSubtitle(false);
-        }
-      }}
-      onDrop={(e) => {
-        if (!e.dataTransfer?.files?.length) return;
-        e.preventDefault();
-        dragDepthRef.current = 0;
-        setIsDraggingSubtitle(false);
-        const files = Array.from(e.dataTransfer.files);
-        const subFile = files.find((f) => detectLocalSubtitleExtension(f.name) !== null) ?? files[0];
-        if (subFile) {
-          void loadLocalSubtitleFile(subFile);
-        }
-      }}
+      {...dragHandlers}
     >
       <input
         ref={localSubInputRef}
@@ -1196,8 +715,18 @@ export function PlayerPage({
           )}
         </video>
 
-        <canvas ref={assCanvasRef} className="player-ass-canvas" data-subtitle-layer="ass" aria-hidden="true" />
-        <canvas ref={pgsCanvasRef} className="player-ass-canvas" data-subtitle-layer="bitmap" aria-hidden="true" />
+        <canvas
+          ref={assCanvasRef}
+          className="player-ass-canvas"
+          data-subtitle-layer="ass"
+          aria-hidden="true"
+        />
+        <canvas
+          ref={pgsCanvasRef}
+          className="player-ass-canvas"
+          data-subtitle-layer="bitmap"
+          aria-hidden="true"
+        />
         {secondarySubLines.length > 0 && (
           <div className="player-secondary-sub" data-testid="player-secondary-sub" aria-live="off">
             {secondarySubLines.map((line, i) => (
@@ -1261,8 +790,13 @@ export function PlayerPage({
           isPip={isPip}
           onTogglePip={togglePip}
         />
+
         {longPressBoostRate !== null && (
-          <div className="player-speed-boost-pill" data-testid="player-speed-boost-pill" aria-live="polite">
+          <div
+            className="player-speed-boost-pill"
+            data-testid="player-speed-boost-pill"
+            aria-live="polite"
+          >
             <Icon name="skipForward" size={14} />
             <span>{longPressBoostRate}× Speed</span>
           </div>
@@ -1318,11 +852,8 @@ export function PlayerPage({
         onExit={handleExit}
         onToggleNightAudio={toggleNightAudio}
         onCycleVideoFit={cycleVideoFit}
-        onPickLocalSubtitle={() => localSubInputRef.current?.click()}
-        onClearLocalSubtitle={() => {
-          setLocalSubtitle(null);
-          flashHud('Local subtitle cleared', 'subtitles');
-        }}
+        onPickLocalSubtitle={pickLocalSubtitle}
+        onClearLocalSubtitle={clearLocalSubtitle}
         onToggleEpisodes={() => setShowEpisodes((v) => !v)}
         onToggleStats={() => setShowStats((v) => !v)}
         onToggleShortcuts={() => setShowShortcuts((v) => !v)}
@@ -1386,24 +917,7 @@ export function PlayerPage({
           setScrubPreview(null);
         }}
         onScrubBlur={commitActiveScrub}
-        onScrubChange={(nextMs) => {
-          const immediateTarget = scrubTrackerRef.current.handleChange(nextMs);
-          if (immediateTarget !== null) {
-            seekToMs(immediateTarget);
-          } else {
-            setScrubbingMs(nextMs);
-          }
-          const thumbUrl = bifCacheRef.current?.getUrlAtMs(nextMs) ?? null;
-          const ch = findActiveChapter(chapters, nextMs);
-          if (scrubPreview || scrubTrackerRef.current.isDragging()) {
-            setScrubPreview({
-              ms: nextMs,
-              ratio: Math.max(0, Math.min(1, nextMs / effectiveDurationMs)),
-              thumbUrl,
-              chapterTitle: ch?.title,
-            });
-          }
-        }}
+        onScrubChange={handleScrubChange}
         onTogglePlayPause={() => togglePlayPause(false)}
         onSeekByMs={(deltaMs) => seekByMs(deltaMs, true)}
         onToggleMute={() => toggleMute(false)}

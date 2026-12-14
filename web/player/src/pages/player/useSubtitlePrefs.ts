@@ -1,0 +1,110 @@
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
+import type { UserPlaybackPrefs } from '../../lib/preferences.ts';
+import { INLINE_PREFS_DEBOUNCE_MS } from './types.ts';
+
+export interface UseSubtitlePrefsOptions {
+  prefs: UserPlaybackPrefs;
+  onUpdatePrefs?: (patch: Partial<UserPlaybackPrefs>) => Promise<void> | void;
+}
+
+export function useSubtitlePrefs({ prefs, onUpdatePrefs }: UseSubtitlePrefsOptions) {
+  const [subFontScale, setSubFontScale] = useState<number>(prefs.subtitle_font_scale);
+  const [subBgOpacity, setSubBgOpacity] = useState<number>(prefs.subtitle_bg_opacity);
+  const [subBottomOffset, setSubBottomOffset] = useState<number>(prefs.subtitle_bottom_offset);
+  const [subBrightness, setSubBrightness] = useState<number>(prefs.subtitle_brightness);
+
+  const prefsDebounceTimerRef = useRef<number | null>(null);
+  const pendingPrefsPatchRef = useRef<Partial<UserPlaybackPrefs>>({});
+  const onUpdatePrefsRef = useRef(onUpdatePrefs);
+  onUpdatePrefsRef.current = onUpdatePrefs;
+
+  useEffect(() => {
+    setSubFontScale(prefs.subtitle_font_scale);
+    setSubBgOpacity(prefs.subtitle_bg_opacity);
+    setSubBottomOffset(prefs.subtitle_bottom_offset);
+    setSubBrightness(prefs.subtitle_brightness);
+  }, [
+    prefs.subtitle_font_scale,
+    prefs.subtitle_bg_opacity,
+    prefs.subtitle_bottom_offset,
+    prefs.subtitle_brightness,
+  ]);
+
+  const flushDebouncedPrefs = useCallback(() => {
+    if (prefsDebounceTimerRef.current !== null) {
+      window.clearTimeout(prefsDebounceTimerRef.current);
+      prefsDebounceTimerRef.current = null;
+    }
+    const patch = pendingPrefsPatchRef.current;
+    if (Object.keys(patch).length === 0) return;
+    pendingPrefsPatchRef.current = {};
+    if (onUpdatePrefsRef.current) {
+      void onUpdatePrefsRef.current(patch)?.catch?.(() => undefined);
+    }
+  }, []);
+
+  const scheduleDebouncedPrefsPatch = useCallback(
+    (patch: Partial<UserPlaybackPrefs>) => {
+      pendingPrefsPatchRef.current = { ...pendingPrefsPatchRef.current, ...patch };
+      if (prefsDebounceTimerRef.current !== null) {
+        window.clearTimeout(prefsDebounceTimerRef.current);
+      }
+      prefsDebounceTimerRef.current = window.setTimeout(() => {
+        flushDebouncedPrefs();
+      }, INLINE_PREFS_DEBOUNCE_MS);
+    },
+    [flushDebouncedPrefs],
+  );
+
+  const handleInlineSubFontScale = useCallback(
+    (next: number) => {
+      setSubFontScale(next);
+      scheduleDebouncedPrefsPatch({ subtitle_font_scale: next });
+    },
+    [scheduleDebouncedPrefsPatch],
+  );
+
+  const handleInlineSubBgOpacity = useCallback(
+    (next: number) => {
+      setSubBgOpacity(next);
+      scheduleDebouncedPrefsPatch({ subtitle_bg_opacity: next });
+    },
+    [scheduleDebouncedPrefsPatch],
+  );
+
+  const handleInlineSubBottomOffset = useCallback(
+    (next: number) => {
+      setSubBottomOffset(next);
+      scheduleDebouncedPrefsPatch({ subtitle_bottom_offset: next });
+    },
+    [scheduleDebouncedPrefsPatch],
+  );
+
+  const handleInlineSubBrightness = useCallback(
+    (next: number) => {
+      setSubBrightness(next);
+      scheduleDebouncedPrefsPatch({ subtitle_brightness: next });
+    },
+    [scheduleDebouncedPrefsPatch],
+  );
+
+  const playerStageStyle = {
+    '--goby-sub-scale': String(subFontScale),
+    '--goby-sub-bg-alpha': String(subBgOpacity),
+    '--goby-sub-bottom': `${subBottomOffset}%`,
+    '--goby-sub-brightness': String(subBrightness),
+  } as CSSProperties;
+
+  return {
+    subFontScale,
+    subBgOpacity,
+    subBottomOffset,
+    subBrightness,
+    flushDebouncedPrefs,
+    handleInlineSubFontScale,
+    handleInlineSubBgOpacity,
+    handleInlineSubBottomOffset,
+    handleInlineSubBrightness,
+    playerStageStyle,
+  };
+}
