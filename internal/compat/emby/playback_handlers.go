@@ -332,94 +332,15 @@ func (a *Adapter) handleVideoStream(w http.ResponseWriter, r *http.Request) {
 	if wantBitrate <= 0 {
 		wantBitrate = queryInt64(q, "VideoBitRate", 0)
 	}
-	needsProgressive := staticParam == "false" ||
+	needsTranscode := staticParam == "false" ||
 		(!isOriginal && staticParam != "true" && (wantVideoCodec != "" || wantAudioCodec != "" || wantBitrate > 0))
-
-	if !needsProgressive {
-		// Direct in-process zero-copy delegation (NO HTTP 302 redirect).
-		if err := a.mediaPlane.ServeDirect(r.Context(), w, r, assetID); err != nil {
-			writeMediaPlaneError(w, err)
-		}
+	if needsTranscode {
+		writeEmbyError(w, http.StatusNotImplemented, "progressive transcoding is unsupported; use HLS transcoding")
 		return
 	}
 
-	if !principal.User.AllowTranscode {
-		writeEmbyError(w, http.StatusForbidden, "transcoding disallowed for user")
-		return
-	}
-
-	container := ""
-	if ext, ok := strings.CutPrefix(streamFile, "stream."); ok && ext != "" {
-		container = strings.ToLower(strings.TrimSpace(ext))
-	}
-	if container == "" {
-		container = strings.ToLower(strings.TrimSpace(queryParam(q, "Container")))
-	}
-	if container == "" {
-		container = "mp4"
-	}
-
-	audioIdx := -1
-	if p := queryIntPtr(q, "AudioStreamIndex"); p != nil && *p >= 0 {
-		audioIdx = *p
-	}
-
-	vcodec := normalizeEmbyCodec(wantVideoCodec)
-	if vcodec == "" {
-		vcodec = "h264"
-	}
-	acodec := normalizeEmbyCodec(wantAudioCodec)
-	if acodec == "" {
-		acodec = "aac"
-	}
-	targetW := queryInt(q, "MaxWidth", 0)
-	if targetW <= 0 {
-		targetW = queryInt(q, "Width", 0)
-	}
-	targetH := queryInt(q, "MaxHeight", 0)
-	if targetH <= 0 {
-		targetH = queryInt(q, "Height", 0)
-	}
-	targetBitrate := wantBitrate
-	if principal.User.MaxBitrateBPS > 0 && (targetBitrate <= 0 || principal.User.MaxBitrateBPS < targetBitrate) {
-		targetBitrate = principal.User.MaxBitrateBPS
-	}
-	audioCh := queryInt(q, "MaxAudioChannels", 0)
-	if audioCh <= 0 {
-		audioCh = queryInt(q, "AudioChannels", 2)
-	}
-	profileHash := playback.EncodeProfileToken(playback.ProfileSpec{
-		Label:            "prog",
-		VideoCodec:       vcodec,
-		AudioCodec:       acodec,
-		TargetWidth:      targetW,
-		TargetHeight:     targetH,
-		VideoBitrateBPS:  targetBitrate,
-		AudioChannels:    audioCh,
-		TargetBitDepth:   8,
-		SelectedAudioIdx: audioIdx,
-		BurnSubtitleIdx:  -1,
-	})
-
-	startMS := ticksToMS(queryInt64(q, "StartTimeTicks", 0))
-	claims := ticket.Claims{
-		UserID:         principal.User.ID,
-		SessionID:      principal.SessionID,
-		AssetID:        assetID,
-		PolicyVersion:  principal.User.PolicyVersion,
-		AuthGen:        principal.User.AuthGen,
-		AllowTranscode: true,
-		MaxVideoWidth:  targetW,
-		MaxVideoHeight: targetH,
-		MaxBitrateBPS:  targetBitrate,
-	}
-	progReq := mediaplane.ProgressiveRequest{
-		ProfileHash:   profileHash,
-		AudioTrackIdx: audioIdx,
-		StartMS:       startMS,
-		Container:     container,
-	}
-	if err := a.mediaPlane.ServeProgressive(r.Context(), w, r, claims, assetID, progReq); err != nil {
+	// Direct in-process zero-copy delegation (NO HTTP 302 redirect).
+	if err := a.mediaPlane.ServeDirect(r.Context(), w, r, assetID); err != nil {
 		writeMediaPlaneError(w, err)
 	}
 }
@@ -454,9 +375,14 @@ func (a *Adapter) handleAudioStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	assetID := selectAssetID(detail.Versions, queryParam(r.URL.Query(), "MediaSourceId"))
+	q := r.URL.Query()
+	assetID := selectAssetID(detail.Versions, queryParam(q, "MediaSourceId"))
 	if assetID <= 0 {
 		writeEmbyError(w, http.StatusNotFound, "no playable asset found")
+		return
+	}
+	if strings.EqualFold(strings.TrimSpace(queryParam(q, "Static")), "false") {
+		writeEmbyError(w, http.StatusNotImplemented, "progressive transcoding is unsupported; use HLS transcoding")
 		return
 	}
 

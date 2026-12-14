@@ -927,76 +927,10 @@ func (r singleAssetResolver) ResolveAsset(_ context.Context, assetID int64) (med
 	return r.asset, r.backend, nil
 }
 
-func TestProgressiveSlotGovernanceHardwarePropagationAndClusterCodecs(t *testing.T) {
+func TestProbeServerVideoCodecsClusterUnion(t *testing.T) {
 	ctx := context.Background()
-	ring, err := segcache.NewRingStore(4<<20, "")
-	if err != nil {
-		t.Fatalf("NewRingStore: %v", err)
-	}
-	sched, err := compute.NewScheduler(
-		staticRunnerFunc(func(context.Context, compute.SegmentRequest, func(int, []byte) error) error { return nil }),
-		ring,
-		compute.SchedulerConfig{
-			MaxPoolSlots: 1,
-			QueueTimeout: 30 * time.Millisecond,
-		},
-	)
-	if err != nil {
-		t.Fatalf("NewScheduler: %v", err)
-	}
-	defer sched.Close()
 
-	adapter := mpcompute.NewAdapter(mpcompute.AdapterConfig{
-		Scheduler: sched,
-	})
-
-	// 1. Saturate the single pool slot -> ServeProgressive must return poolBusyError (503).
-	release, err := sched.AcquireDirectSlot(ctx)
-	if err != nil {
-		t.Fatalf("AcquireDirectSlot: %v", err)
-	}
-	defer release()
-
-	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodGet, "/progressive", nil)
-	progErr := adapter.ServeProgressive(ctx, rec, req, mediaplane.ProgressiveRequest{
-		Asset:       mediaplane.AssetMeta{AssetID: 1, RelPath: "movie.mkv"},
-		ProfileHash: "1080p-h264",
-		Container:   "mp4",
-	})
-	if !errors.Is(progErr, compute.ErrPoolBusy) {
-		t.Fatalf("expected ErrPoolBusy when progressive pool saturated, got %v", progErr)
-	}
-	var pe interface{ PoolExhausted() bool }
-	if !errors.As(progErr, &pe) || !pe.PoolExhausted() {
-		t.Fatalf("expected ServeProgressive error to implement PoolExhausted() for HTTP 503 mapping, got %T", progErr)
-	}
-
-	// 2. Local hardware matrix propagates into ProgressiveSpec.Hardware and FFmpeg args.
-	vaapiHW := ffmpeg.HardwareMatrix{
-		Backend:    ffmpeg.BackendVAAPI,
-		Vendor:     ffmpeg.VendorAMD,
-		DevicePath: "/dev/dri/renderD128",
-		Decode:     []ffmpeg.CodecCap{{Codec: "hevc", MaxBitDepth: 10, Chroma: []string{ffmpeg.Chroma420}}},
-		Encode:     []ffmpeg.CodecCap{{Codec: "h264", MaxBitDepth: 8}},
-		Filters:    ffmpeg.FilterCap{ScaleVAAPI: true},
-	}
-	adapter.SetLocalHardware(vaapiHW)
-	spec := adapter.BuildProgressiveSpec("/tmp/demo.mkv", "mp4", mediaplane.ProgressiveRequest{
-		Asset: mediaplane.AssetMeta{
-			AssetID: 1,
-			RelPath: "demo.mkv",
-			Video:   &mediaplane.VideoTrackMeta{Index: 0, Codec: "hevc", BitDepth: 10, Chroma: ffmpeg.Chroma420},
-		},
-		AudioTrackIdx: 1,
-		ProfileHash:   "1080p-h264",
-		Container:     "mp4",
-	})
-	if spec.Hardware.Backend != ffmpeg.BackendVAAPI || spec.Hardware.DevicePath != "/dev/dri/renderD128" {
-		t.Fatalf("expected localHW propagated into ProgressiveSpec.Hardware, got %+v", spec.Hardware)
-	}
-
-	// 3. probeServerVideoCodecs unions active remote GPU workers with local encoders
+	// ProbeServerVideoCodecs unions active remote GPU workers with local encoders
 	// even when local ffmpeg binary is unavailable.
 	reg := compute.NewWorkerRegistry(compute.NewMemoryWorkerRepo(), nil, time.Minute)
 	defer reg.Close()

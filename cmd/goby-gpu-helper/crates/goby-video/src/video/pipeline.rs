@@ -49,32 +49,21 @@ pub fn resolve_first_chunk_duration_ms(chunk_ms: i64) -> i64 {
     }
 }
 
-fn write_output_header(
-    ofmt: *mut ffi::AVFormatContext,
-    container: &str,
-    chunk_ms: i64,
-) -> c_int {
+fn write_output_header(ofmt: *mut ffi::AVFormatContext, chunk_ms: i64) -> c_int {
     let mut mux_opts = AvDict::new();
-    let is_mp4 = container.is_empty() || container.eq_ignore_ascii_case("mp4");
-    if is_mp4 {
-        if chunk_ms > 0 {
-            mux_opts.set(
-                "movflags",
-                "frag_custom+empty_moov+default_base_moof+frag_discont",
-            );
-            unsafe {
-                (*ofmt).flush_packets = 1;
-            }
-        } else {
-            mux_opts.set(
-                "movflags",
-                "frag_keyframe+empty_moov+delay_moov+default_base_moof+frag_discont",
-            );
-        }
-    } else {
+    if chunk_ms > 0 {
+        mux_opts.set(
+            "movflags",
+            "frag_custom+empty_moov+default_base_moof+frag_discont",
+        );
         unsafe {
             (*ofmt).flush_packets = 1;
         }
+    } else {
+        mux_opts.set(
+            "movflags",
+            "frag_keyframe+empty_moov+delay_moov+default_base_moof+frag_discont",
+        );
     }
     unsafe { ffi::avformat_write_header(ofmt, mux_opts.as_mut_ptr_ptr()) }
 }
@@ -179,18 +168,11 @@ pub fn run_window_cmaf(
         );
     }
 
-    let output_fmt = match job.output_container.trim().to_ascii_lowercase().as_str() {
-        "mkv" | "matroska" => "matroska",
-        "webm" => "webm",
-        _ => "mp4",
-    };
-    let session_key = StreamSessionKey::from_job(job, in_file.as_ref(), output_fmt);
+    let session_key = StreamSessionKey::from_job(job, in_file.as_ref());
 
-    let framing = if output_fmt == "mp4"
-        && !job.mode.eq_ignore_ascii_case("progressive")
-        && !job
-            .output_framing
-            .eq_ignore_ascii_case(goby_mediaframe::FRAMING_RAW_FMP4)
+    let framing = if !job
+        .output_framing
+        .eq_ignore_ascii_case(goby_mediaframe::FRAMING_RAW_FMP4)
     {
         let grid_ms = if job.grid_duration_ms > 0 {
             job.grid_duration_ms
@@ -215,7 +197,7 @@ pub fn run_window_cmaf(
         None
     };
 
-    let mut ofmt = match AvFormatOutput::open_container_framed(output_fmt, out_file, cancel, framing) {
+    let mut ofmt = match AvFormatOutput::open_cmaf_framed(out_file, cancel, framing) {
         Ok(o) => o,
         Err(res) => return res,
     };
@@ -251,8 +233,7 @@ pub fn run_window_cmaf(
                         unsafe {
                             ffi::avcodec_flush_buffers(sess.vdec_ctx.as_mut_ptr());
                         }
-                        let herr =
-                            write_output_header(ofmt.as_mut_ptr(), output_fmt, vp.chunk_ms);
+                        let herr = write_output_header(ofmt.as_mut_ptr(), vp.chunk_ms);
                         if herr >= 0 {
                             ofmt.flush_pb();
                             header_written = true;
@@ -421,7 +402,6 @@ pub fn run_window_cmaf(
     let res = run_window_cmaf_body(
         job,
         hw,
-        output_fmt,
         enc_name,
         use_hw_encode,
         allow_vk_hdr,
@@ -581,7 +561,6 @@ impl HdrTonemapPreBlend {
 #[allow(clippy::too_many_arguments)]
 fn composite_and_encode_frame(
     job: &JobStartPayload,
-    output_fmt: &str,
     enc_name: &'static str,
     use_hw_encode: bool,
     ifmt: &mut AvFormatInput,
@@ -612,7 +591,7 @@ fn composite_and_encode_frame(
             enc_name,
             use_hw_encode,
         )?;
-        let herr = write_output_header(ofmt.as_mut_ptr(), output_fmt, vp.chunk_ms);
+        let herr = write_output_header(ofmt.as_mut_ptr(), vp.chunk_ms);
         if herr < 0 {
             if cancel.is_canceled_or_shutdown() {
                 return Err(JobResult::canceled(vp.encoded_frames));
@@ -685,7 +664,6 @@ fn drain_tonemap_pipe(
     tm_frame: &mut AvFrame,
     fallback_frame_us: i64,
     job: &JobStartPayload,
-    output_fmt: &str,
     enc_name: &'static str,
     use_hw_encode: bool,
     ifmt: &mut AvFormatInput,
@@ -738,7 +716,6 @@ fn drain_tonemap_pipe(
 
         let res = composite_and_encode_frame(
             job,
-            output_fmt,
             enc_name,
             use_hw_encode,
             ifmt,
@@ -770,7 +747,6 @@ fn drain_tonemap_pipe(
 fn run_window_cmaf_body(
     job: &JobStartPayload,
     hw: &PersistentHwState,
-    output_fmt: &str,
     enc_name: &'static str,
     use_hw_encode: bool,
     allow_vk_hdr: bool,
@@ -1025,7 +1001,6 @@ fn run_window_cmaf_body(
                             tm_frame.as_mut().unwrap(),
                             frame_us,
                             job,
-                            output_fmt,
                             enc_name,
                             use_hw_encode,
                             ifmt,
@@ -1049,7 +1024,6 @@ fn run_window_cmaf_body(
                     } else {
                         let res = composite_and_encode_frame(
                             job,
-                            output_fmt,
                             enc_name,
                             use_hw_encode,
                             ifmt,
@@ -1221,7 +1195,6 @@ fn run_window_cmaf_body(
                     tm_frame.as_mut().unwrap(),
                     frame_us,
                     job,
-                    output_fmt,
                     enc_name,
                     use_hw_encode,
                     ifmt,
@@ -1251,7 +1224,6 @@ fn run_window_cmaf_body(
                 let was_init = vp.initialized;
                 let res = composite_and_encode_frame(
                     job,
-                    output_fmt,
                     enc_name,
                     use_hw_encode,
                     ifmt,
@@ -1296,7 +1268,6 @@ fn run_window_cmaf_body(
                 tm_frame.as_mut().unwrap(),
                 nopts,
                 job,
-                output_fmt,
                 enc_name,
                 use_hw_encode,
                 ifmt,

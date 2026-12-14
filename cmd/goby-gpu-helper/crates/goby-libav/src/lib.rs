@@ -863,17 +863,8 @@ impl AvFormatOutput {
         cancel: &Arc<CancelState>,
         framing: Option<goby_mediaframe::MediaFrameConfig>,
     ) -> Result<Self, JobResult> {
-        Self::open_container_framed("mp4", out_file, cancel, framing)
-    }
-
-    pub fn open_container_framed(
-        format_name: &str,
-        out_file: File,
-        cancel: &Arc<CancelState>,
-        framing: Option<goby_mediaframe::MediaFrameConfig>,
-    ) -> Result<Self, JobResult> {
         let mut ofmt: *mut ffi::AVFormatContext = ptr::null_mut();
-        let fmt_cstr = CString::new(format_name).unwrap_or_else(|_| CString::new("mp4").unwrap());
+        let fmt_cstr = CString::new("mp4").unwrap();
         let err = unsafe {
             ffi::avformat_alloc_output_context2(
                 &mut ofmt,
@@ -886,7 +877,7 @@ impl AvFormatOutput {
             return Err(JobResult::error(
                 "mux_init_failed",
                 true,
-                format!("alloc {} output failed: {}", format_name, av_err_string(err)),
+                format!("alloc mp4 output failed: {}", av_err_string(err)),
             ));
         }
 

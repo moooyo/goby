@@ -55,7 +55,7 @@ impl HelperHandler for GpuHelperHandler {
                     "audio_cmaf" => {
                         goby_audio::run_audio_cmaf(&job, &self.hw.audio_cache, in_file, out_file, cancel)
                     }
-                    "window_cmaf" | "progressive" => {
+                    "window_cmaf" => {
                         run_window_cmaf(&job, &self.hw, in_file, out_file, cancel)
                     }
                     other => JobResult::error(

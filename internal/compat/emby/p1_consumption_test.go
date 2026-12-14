@@ -13,14 +13,12 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/catalog/catalogtest"
 	"github.com/moooyo/goby/internal/core/identity"
-	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/idcodec"
 	"github.com/moooyo/goby/internal/kernel/ticket"
@@ -55,29 +53,6 @@ func (r *p1EntityCatalogRepo) ListEntities(_ context.Context, _ catalog.UserAcce
 	}
 	end := min(offset+limit, total)
 	return all[offset:end], total, nil
-}
-
-type p1ProgressiveTranscoder struct {
-	mu       sync.Mutex
-	calls    int
-	lastReq  mediaplane.ProgressiveRequest
-	response []byte
-}
-
-func (p *p1ProgressiveTranscoder) EnsureSegment(_ context.Context, _ mediaplane.TranscodeRequest) ([]byte, error) {
-	return nil, mediaplane.ErrNoTranscoder
-}
-
-func (p *p1ProgressiveTranscoder) ServeProgressive(_ context.Context, w http.ResponseWriter, _ *http.Request, req mediaplane.ProgressiveRequest) error {
-	p.mu.Lock()
-	p.calls++
-	p.lastReq = req
-	resp := p.response
-	p.mu.Unlock()
-	w.Header().Set("Content-Type", "video/mp4")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(resp)
-	return nil
 }
 
 func encodeTestPNG(t *testing.T) []byte {
@@ -263,7 +238,6 @@ func TestEmbyP1ConsumptionGapsAndMaxActiveSessions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewSigner: %v", err)
 	}
-	progTranscoder := &p1ProgressiveTranscoder{response: []byte("PROGRESSIVE-MP4-STREAM")}
 	mpSvc, err := mediaplane.NewService(mediaplane.Config{
 		Signer: signer,
 		Assets: &testAssetResolver{
@@ -273,9 +247,8 @@ func TestEmbyP1ConsumptionGapsAndMaxActiveSessions(t *testing.T) {
 				601: {AssetID: 601, ItemID: 201, LibraryID: 2, RelPath: "track01.flac", FileSize: int64(len(audioBytes)), Container: "flac", ContentType: "audio/flac"},
 			},
 		},
-		Blobs:      blobStore,
-		Transcoder: progTranscoder,
-		Now:        nowFn,
+		Blobs: blobStore,
+		Now:   nowFn,
 	})
 	if err != nil {
 		t.Fatalf("mediaplane.NewService: %v", err)
@@ -320,32 +293,19 @@ func TestEmbyP1ConsumptionGapsAndMaxActiveSessions(t *testing.T) {
 		return rec
 	}
 
-	// 1. Video stream: default / Static=true uses ServeDirect; Static=false invokes ServeProgressive with StartTimeTicks -> StartMS.
+	// 1. Video stream: default / Static=true uses ServeDirect; Static=false returns 501 (use HLS transcoding).
 	movieHex := idcodec.EncodeHex32(100)
 	directRec := doReq(http.MethodGet, "/emby/Videos/"+movieHex+"/stream.mp4?Static=true", tok1, nil)
 	if directRec.Code != http.StatusOK || !bytes.Equal(directRec.Body.Bytes(), movieBytes) {
 		t.Fatalf("Static=true stream status=%d body=%q", directRec.Code, directRec.Body.String())
 	}
-	if progTranscoder.calls != 0 {
-		t.Fatalf("expected 0 progressive calls for Static=true, got %d", progTranscoder.calls)
-	}
 
 	progRec := doReq(http.MethodGet, "/emby/Videos/"+movieHex+"/stream.mp4?Static=false&StartTimeTicks=150000000&VideoCodec=h264&AudioCodec=aac&MaxStreamingBitrate=4000000&AudioStreamIndex=1", tok1, nil)
-	if progRec.Code != http.StatusOK || progRec.Body.String() != "PROGRESSIVE-MP4-STREAM" {
-		t.Fatalf("Static=false progressive status=%d body=%q", progRec.Code, progRec.Body.String())
-	}
-	if progTranscoder.calls != 1 {
-		t.Fatalf("expected 1 progressive call, got %d", progTranscoder.calls)
-	}
-	if progTranscoder.lastReq.StartMS != 15_000 || progTranscoder.lastReq.Container != "mp4" || progTranscoder.lastReq.AudioTrackIdx != 1 {
-		t.Fatalf("unexpected ProgressiveRequest: %+v", progTranscoder.lastReq)
-	}
-	decoded, ok := playback.DecodeProfileToken(progTranscoder.lastReq.ProfileHash)
-	if !ok || decoded.VideoCodec != "h264" || decoded.AudioCodec != "aac" || decoded.VideoBitrateBPS != 4_000_000 {
-		t.Fatalf("unexpected decoded ProfileHash %q: %+v (ok=%v)", progTranscoder.lastReq.ProfileHash, decoded, ok)
+	if progRec.Code != http.StatusNotImplemented {
+		t.Fatalf("Static=false video stream status=%d, want 501 (body=%q)", progRec.Code, progRec.Body.String())
 	}
 
-	// 2. Audio routes: /stream, /stream.flac, /universal all stream direct audio bytes.
+	// 2. Audio routes: /stream, /stream.flac, /universal stream direct audio bytes; Static=false returns 501.
 	trackHex := idcodec.EncodeHex32(201)
 	for _, p := range []string{
 		"/emby/Audio/" + trackHex + "/stream",
@@ -356,6 +316,10 @@ func TestEmbyP1ConsumptionGapsAndMaxActiveSessions(t *testing.T) {
 		if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), audioBytes) {
 			t.Fatalf("GET %s status=%d body=%q", p, rec.Code, rec.Body.String())
 		}
+	}
+	audioProgRec := doReq(http.MethodGet, "/emby/Audio/"+trackHex+"/stream.flac?Static=false", tok1, nil)
+	if audioProgRec.Code != http.StatusNotImplemented {
+		t.Fatalf("Static=false audio stream status=%d, want 501 (body=%q)", audioProgRec.Code, audioProgRec.Body.String())
 	}
 
 	// 3. KindAlbum drill-down returns ordered tracks.

@@ -2824,59 +2824,6 @@ func TestCrossNodeSeekPreemptionReleasesPeerSlot(t *testing.T) {
 	}
 }
 
-func TestSchedulerAcquireDirectSlotGovernance(t *testing.T) {
-	ctx := context.Background()
-	cache, err := segcache.NewRingStore(4<<20, "")
-	if err != nil {
-		t.Fatalf("NewRingStore: %v", err)
-	}
-	sched, err := NewScheduler(newSyntheticStreamRunner(4, time.Millisecond), cache, SchedulerConfig{
-		MaxPoolSlots: 2,
-		QueueTimeout: 40 * time.Millisecond,
-	})
-	if err != nil {
-		t.Fatalf("NewScheduler: %v", err)
-	}
-	defer sched.Close()
-
-	rel1, err := sched.AcquireDirectSlot(ctx)
-	if err != nil {
-		t.Fatalf("AcquireDirectSlot 1: %v", err)
-	}
-	rel2, err := sched.AcquireDirectSlot(ctx)
-	if err != nil {
-		t.Fatalf("AcquireDirectSlot 2: %v", err)
-	}
-	if st := sched.Stats(); st.UsedSlots != 2 {
-		t.Fatalf("expected UsedSlots=2, got %+v", st)
-	}
-
-	// Pool is saturated: 3rd direct slot must fail with ErrPoolBusy.
-	if _, err := sched.AcquireDirectSlot(ctx); !errors.Is(err, ErrPoolBusy) {
-		t.Fatalf("expected ErrPoolBusy on saturated direct slot pool, got %v", err)
-	}
-	if st := sched.Stats(); st.PoolBusyRejects != 1 {
-		t.Fatalf("expected PoolBusyRejects=1, got %+v", st)
-	}
-
-	// Double-calling release must be idempotent and only free 1 slot.
-	rel1()
-	rel1()
-	if st := sched.Stats(); st.UsedSlots != 1 {
-		t.Fatalf("expected UsedSlots=1 after idempotent double release, got %+v", st)
-	}
-
-	rel3, err := sched.AcquireDirectSlot(ctx)
-	if err != nil {
-		t.Fatalf("AcquireDirectSlot 3 after release: %v", err)
-	}
-	rel2()
-	rel3()
-	if st := sched.Stats(); st.UsedSlots != 0 {
-		t.Fatalf("expected UsedSlots=0 after releasing all slots, got %+v", st)
-	}
-}
-
 type gatedProgressiveRunner struct {
 	starts      atomic.Int64
 	chunk0      []byte
@@ -4877,10 +4824,8 @@ func TestSchedulerCrossSessionPendingStartCoalescesInitAndSeg0(t *testing.T) {
 	defer sched.Close()
 
 	ctx := context.Background()
-	releaseBlocker, err := sched.AcquireDirectSlot(ctx)
-	if err != nil {
-		t.Fatalf("AcquireDirectSlot: %v", err)
-	}
+	sched.poolSem <- struct{}{}
+	releaseBlocker := func() { <-sched.poolSem }
 
 	baseReq := SegmentRequest{
 		AssetID:        503,
@@ -5166,11 +5111,8 @@ func TestSchedulerAcquireSlotWakesImmediatelyOnCacheFill(t *testing.T) {
 
 	ctx := context.Background()
 	// Hold the only pool slot for the entire test so queued waiters can NEVER win a slot.
-	releaseBlocker, err := sched.AcquireDirectSlot(ctx)
-	if err != nil {
-		t.Fatalf("AcquireDirectSlot: %v", err)
-	}
-	defer releaseBlocker()
+	sched.poolSem <- struct{}{}
+	defer func() { <-sched.poolSem }()
 
 	req := SegmentRequest{
 		SessionID:      6001,

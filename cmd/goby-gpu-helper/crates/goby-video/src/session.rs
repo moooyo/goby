@@ -43,11 +43,11 @@ impl StreamSessionKey {
     /// Returns `Some(key)` when `job` is eligible for resident stateful
     /// `CachedStreamSession` reuse (local seekable CMAF VOD transcode with a
     /// non-empty `stream_key`, non-interlaced, and no absolute-time subtitle burn-in).
-    pub fn from_job(job: &JobStartPayload, in_file: Option<&File>, output_fmt: &str) -> Option<Self> {
+    pub fn from_job(job: &JobStartPayload, in_file: Option<&File>) -> Option<Self> {
         if job.stream_key.is_empty() {
             return None;
         }
-        if output_fmt != "mp4" || !job.mode.eq_ignore_ascii_case("window_cmaf") {
+        if !job.mode.eq_ignore_ascii_case("window_cmaf") {
             return None;
         }
         let is_local_or_fd = job.input_mode.eq_ignore_ascii_case("local_file")
@@ -197,46 +197,48 @@ mod tests {
     #[test]
     fn stream_session_key_eligibility_and_equality() {
         let mut job = sample_job();
-        let k1 = StreamSessionKey::from_job(&job, None, "mp4").expect("eligible");
+        let k1 = StreamSessionKey::from_job(&job, None).expect("eligible");
         job.start_ms = 24000;
         job.job_id = "j2".to_string();
-        let k2 = StreamSessionKey::from_job(&job, None, "mp4").expect("eligible");
+        let k2 = StreamSessionKey::from_job(&job, None).expect("eligible");
         assert_eq!(k1, k2, "start_ms and job_id must not bust session key");
 
         // Changing target resolution must bust the key.
         job.target_height = 1080;
-        let k3 = StreamSessionKey::from_job(&job, None, "mp4").expect("eligible");
+        let k3 = StreamSessionKey::from_job(&job, None).expect("eligible");
         assert_ne!(k1, k3);
 
-        // Ineligible modes: progressive, empty stream_key, interlaced, subtitle burn-in, remote URL.
+        // Ineligible modes: non-window_cmaf, empty stream_key, interlaced, subtitle burn-in, remote URL.
         let mut bad = sample_job();
-        assert!(StreamSessionKey::from_job(&bad, None, "matroska").is_none());
+        bad.mode = "audio_cmaf".to_string();
+        assert!(StreamSessionKey::from_job(&bad, None).is_none());
+        bad.mode = "window_cmaf".to_string();
         bad.stream_key.clear();
-        assert!(StreamSessionKey::from_job(&bad, None, "mp4").is_none());
+        assert!(StreamSessionKey::from_job(&bad, None).is_none());
 
         let mut bad2 = sample_job();
         bad2.source_interlaced = true;
-        assert!(StreamSessionKey::from_job(&bad2, None, "mp4").is_none());
+        assert!(StreamSessionKey::from_job(&bad2, None).is_none());
 
         let mut bad3 = sample_job();
         bad3.burn_subtitle_path = "/tmp/sub.srt".to_string();
-        assert!(StreamSessionKey::from_job(&bad3, None, "mp4").is_none());
+        assert!(StreamSessionKey::from_job(&bad3, None).is_none());
 
         let mut bad4 = sample_job();
         bad4.input_mode = "demux_stream".to_string();
-        assert!(StreamSessionKey::from_job(&bad4, None, "mp4").is_none());
+        assert!(StreamSessionKey::from_job(&bad4, None).is_none());
 
         // Pure os.Root FD passing ("fd") is eligible when backed by a regular file,
         // and rejected if no file descriptor is attached.
         let mut fd_job = sample_job();
         fd_job.input_mode = "fd".to_string();
         fd_job.input_url.clear();
-        assert!(StreamSessionKey::from_job(&fd_job, None, "mp4").is_none());
+        assert!(StreamSessionKey::from_job(&fd_job, None).is_none());
         let tmp_path =
             std::env::temp_dir().join(format!("goby-session-fd-test-{}.bin", std::process::id()));
         std::fs::write(&tmp_path, b"test-media").expect("write temp media");
         let tmp_file = File::open(&tmp_path).expect("open temp media");
-        let fd_key = StreamSessionKey::from_job(&fd_job, Some(&tmp_file), "mp4")
+        let fd_key = StreamSessionKey::from_job(&fd_job, Some(&tmp_file))
             .expect("fd mode with regular File must be session-eligible");
         assert!(fd_key.file_id.is_some());
         drop(tmp_file);

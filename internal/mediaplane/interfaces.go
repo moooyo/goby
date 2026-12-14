@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"net/http"
 	"time"
 
 	"github.com/moooyo/goby/internal/core/media"
@@ -106,22 +105,9 @@ type TranscodeRequest struct {
 	DemuxInputFormat  string // e.g. "mp4" when DemuxWindowReader produces fMP4
 }
 
-// ProgressiveRequest describes a protocol-neutral progressive transcode stream
-// starting at an arbitrary millisecond offset (StartMS).
-type ProgressiveRequest struct {
-	Asset         AssetMeta
-	Backend       storage.Backend
-	Claims        ticket.Claims
-	ProfileHash   string
-	AudioTrackIdx int
-	StartMS       int64
-	Container     string
-}
-
 // TranscodeProvider decouples mediaplane from core/compute via dependency inversion.
 type TranscodeProvider interface {
 	EnsureSegment(ctx context.Context, req TranscodeRequest) ([]byte, error)
-	ServeProgressive(ctx context.Context, w http.ResponseWriter, r *http.Request, req ProgressiveRequest) error
 }
 
 // MediaFrameTranscodeProvider is optionally implemented by TranscodeProvider

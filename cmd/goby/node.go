@@ -352,15 +352,13 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	}
 
 	transcodeAdapter := mpcompute.NewAdapter(mpcompute.AdapterConfig{
-		Scheduler:     scheduler,
-		Blobs:         blobs,
-		SharedFonts:   sharedFonts,
-		WarmPool:      helperRT.WarmPool,
-		InternalURL:   cfg.InternalURL,
-		Signer:        signer,
-		Now:           nowFn,
-		Logger:        logger,
-		LocalHardware: helperRT.LocalHW,
+		Scheduler:   scheduler,
+		Blobs:       blobs,
+		SharedFonts: sharedFonts,
+		InternalURL: cfg.InternalURL,
+		Signer:      signer,
+		Now:         nowFn,
+		Logger:      logger,
 	})
 
 	jobQueue := deps.JobQueue

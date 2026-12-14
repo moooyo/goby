@@ -221,17 +221,6 @@ func TestSpecValidation(t *testing.T) {
 		t.Fatalf("WindowTranscodeSpec with BackendVideoToolbox failed: %v", err)
 	}
 
-	if err := (ProgressiveSpec{
-		Input:            "/media/movie.mkv",
-		Container:        "mp4",
-		VideoStreamIndex: 0,
-		AudioStreamIndex: -1,
-		VideoCodec:       "h264",
-		Hardware:         HardwareMatrix{Backend: BackendVideoToolbox},
-	}).Validate(); err != nil {
-		t.Fatalf("ProgressiveSpec with BackendVideoToolbox failed: %v", err)
-	}
-
 	if err := (WindowTranscodeSpec{
 		Input:            "/media/dovi.mkv",
 		VideoStreamIndex: 0,

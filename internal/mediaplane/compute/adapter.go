@@ -8,13 +8,11 @@ import (
 	"net/url"
 	"os"
 	"strings"
-	"sync"
 	"time"
 
 	corecompute "github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
-	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
@@ -34,32 +32,28 @@ func (e poolBusyError) Unwrap() error          { return e.err }
 func (e poolBusyError) PoolExhausted() bool    { return true }
 func (e poolBusyError) RetryAfterSeconds() int { return e.retryAfterSec }
 
-// AdapterConfig configures an Adapter bridging compute.Scheduler (and optional
-// resident warmPool) to mediaplane.TranscodeProvider.
+// AdapterConfig configures an Adapter bridging compute.Scheduler to
+// mediaplane.TranscodeProvider.
 type AdapterConfig struct {
 	Scheduler       *corecompute.Scheduler
 	Blobs           blob.Store
 	SharedFonts     *mediaplane.SharedFontLibrary
-	WarmPool        *gpupool.Pool
 	InternalURL     string
 	Signer          *ticket.Signer
 	Now             func() time.Time
 	Logger          *slog.Logger
-	LocalHardware   ffmpeg.HardwareMatrix
 	BurnSubDir      string
 	BurnSubMaxBytes int64
 	BurnSubMaxFiles int
 }
 
 // Adapter implements mediaplane.TranscodeProvider and
-// mediaplane.MediaFrameTranscodeProvider on top of compute.Scheduler,
-// burn-in subtitle/font tmpfs caching, and direct progressive streaming via
-// the resident Rust media engine pool.
+// mediaplane.MediaFrameTranscodeProvider on top of compute.Scheduler and
+// burn-in subtitle/font tmpfs caching.
 type Adapter struct {
 	scheduler   *corecompute.Scheduler
 	blobs       blob.Store
 	sharedFonts *mediaplane.SharedFontLibrary
-	warmPool    *gpupool.Pool
 	internalURL string
 	signer      *ticket.Signer
 	now         func() time.Time
@@ -68,9 +62,6 @@ type Adapter struct {
 	burnSubDir      string
 	burnSubMaxBytes int64
 	burnSubMaxFiles int
-
-	hwMu    sync.RWMutex
-	localHW ffmpeg.HardwareMatrix
 }
 
 var (
@@ -84,7 +75,6 @@ func NewAdapter(cfg AdapterConfig) *Adapter {
 		scheduler:       cfg.Scheduler,
 		blobs:           cfg.Blobs,
 		sharedFonts:     cfg.SharedFonts,
-		warmPool:        cfg.WarmPool,
 		internalURL:     cfg.InternalURL,
 		signer:          cfg.Signer,
 		now:             cfg.Now,
@@ -92,7 +82,6 @@ func NewAdapter(cfg AdapterConfig) *Adapter {
 		burnSubDir:      cfg.BurnSubDir,
 		burnSubMaxBytes: cfg.BurnSubMaxBytes,
 		burnSubMaxFiles: cfg.BurnSubMaxFiles,
-		localHW:         cfg.LocalHardware,
 	}
 }
 
@@ -102,21 +91,6 @@ func NewAdapter(cfg AdapterConfig) *Adapter {
 // duplicate L1/S3 Put writes).
 func (a *Adapter) CachesSegments() bool {
 	return a.scheduler != nil
-}
-
-// SetLocalHardware configures the local node's probed hardware acceleration
-// matrix for direct progressive transcode streams.
-func (a *Adapter) SetLocalHardware(hw ffmpeg.HardwareMatrix) {
-	a.hwMu.Lock()
-	a.localHW = hw
-	a.hwMu.Unlock()
-}
-
-func (a *Adapter) getLocalHardware() ffmpeg.HardwareMatrix {
-	a.hwMu.RLock()
-	hw := a.localHW
-	a.hwMu.RUnlock()
-	return hw
 }
 
 // EnsureSegment produces or fetches a transcoded segment via the node's compute.Scheduler.

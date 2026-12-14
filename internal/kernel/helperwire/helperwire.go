@@ -188,7 +188,6 @@ type JobStartPayload struct {
 	BurnSubtitleFontsDir    string `json:"burn_subtitle_fonts_dir,omitempty"`
 	BurnSubtitleCodec       string `json:"burn_subtitle_codec,omitempty"`
 	BurnSubtitleStreamIndex *int   `json:"burn_subtitle_stream_index,omitempty"`
-	OutputContainer         string `json:"output_container,omitempty"`
 	// OutputFraming selects the output byte format emitted on the out fd:
 	// "" or "mediaframe.v1" (default) emits 32-byte framed CMAF parts;
 	// "raw_fmp4" opts out into unframed fMP4 (used for variable-schedule audio alignment).

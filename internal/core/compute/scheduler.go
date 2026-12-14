@@ -950,39 +950,6 @@ func (s *Scheduler) ReleaseSession(sessionID int64) {
 	}
 }
 
-// AcquireDirectSlot reserves one compute slot from the shared hardware/transcode
-// pool for a direct non-windowed stream (such as progressive transcoding).
-// Callers must invoke the returned release function when the stream ends.
-func (s *Scheduler) AcquireDirectSlot(ctx context.Context) (func(), error) {
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return nil, ErrSchedulerClosed
-	}
-	s.mu.Unlock()
-
-	acquired, err := s.acquireSlot(ctx, nil)
-	if !acquired {
-		return nil, err
-	}
-
-	s.mu.Lock()
-	if s.closed {
-		<-s.poolSem
-		s.mu.Unlock()
-		return nil, ErrSchedulerClosed
-	}
-	s.mu.Unlock()
-
-	var once sync.Once
-	release := func() {
-		once.Do(func() {
-			<-s.poolSem
-		})
-	}
-	return release, nil
-}
-
 // Close cancels all active streams, detaches bus subscriptions, waits for every
 // runner goroutine to exit, and releases all compute pool slots.
 func (s *Scheduler) Close() error {

@@ -69,13 +69,6 @@ func (m *mockTranscodeProvider) EnsureSegment(_ context.Context, req TranscodeRe
 		tag, req.Mode, req.ProfileHash, req.Track, req.SegmentIndex, req.StartMS, req.DurationMS)), nil
 }
 
-func (m *mockTranscodeProvider) ServeProgressive(_ context.Context, w http.ResponseWriter, _ *http.Request, req ProgressiveRequest) error {
-	w.Header().Set("Content-Type", "video/mp4")
-	w.WriteHeader(http.StatusOK)
-	_, err := fmt.Fprintf(w, "progressive:%s:%d", req.ProfileHash, req.StartMS)
-	return err
-}
-
 func (m *mockTranscodeProvider) callCount() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -2598,11 +2591,6 @@ func (m *selfCachingTranscoder) EnsureSegment(ctx context.Context, req Transcode
 	return data, nil
 }
 
-func (m *selfCachingTranscoder) ServeProgressive(_ context.Context, w http.ResponseWriter, _ *http.Request, _ ProgressiveRequest) error {
-	w.WriteHeader(http.StatusOK)
-	return nil
-}
-
 func TestSelfCachingTranscoderSinglePutZeroDoubleUpload(t *testing.T) {
 	memStore, err := storage.NewMemoryBackendFromMap(map[string][]byte{
 		"movies/test.ts": []byte("dummy-mpegts-payload"),
@@ -2712,10 +2700,6 @@ type stubProgressiveTranscoder struct {
 
 func (s *stubProgressiveTranscoder) EnsureSegment(_ context.Context, _ TranscodeRequest) ([]byte, error) {
 	return []byte("fallback-full"), nil
-}
-
-func (s *stubProgressiveTranscoder) ServeProgressive(_ context.Context, _ http.ResponseWriter, _ *http.Request, _ ProgressiveRequest) error {
-	return nil
 }
 
 func (s *stubProgressiveTranscoder) StreamSegmentFrames(ctx context.Context, req TranscodeRequest, writePart func(mediaframe.Header, []byte) error) (bool, error) {

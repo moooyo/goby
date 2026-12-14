@@ -1,13 +1,10 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -482,9 +479,7 @@ func TestNodeTranscodePureOSRootFDPassing(t *testing.T) {
 	defer func() { _ = node.Close(context.Background()) }()
 
 	adapter := mpcompute.NewAdapter(mpcompute.AdapterConfig{
-		Scheduler:     node.Scheduler(),
-		WarmPool:      node.warmPool,
-		LocalHardware: hw,
+		Scheduler: node.Scheduler(),
 	})
 
 	asset := mediaplane.AssetMeta{
@@ -496,22 +491,7 @@ func TestNodeTranscodePureOSRootFDPassing(t *testing.T) {
 		Video:         &mediaplane.VideoTrackMeta{Index: 0, Codec: "h264", Width: 1280, Height: 720, BitDepth: 8},
 	}
 
-	// 1. Progressive transcode passes confined os.Root *os.File via SCM_RIGHTS (input_mode=fd, empty input_url).
-	rec := httptest.NewRecorder()
-	if err := adapter.ServeProgressive(ctx, rec, httptest.NewRequest(http.MethodGet, "/direct", nil), mediaplane.ProgressiveRequest{
-		Asset:         asset,
-		Backend:       posixBackend,
-		ProfileHash:   "720p-h264",
-		AudioTrackIdx: -1,
-		Container:     "mp4",
-	}); err != nil {
-		t.Fatalf("ServeProgressive(os.Root fd): %v", err)
-	}
-	if rec.Code != http.StatusOK || rec.Body.Len() == 0 {
-		t.Fatalf("ServeProgressive response = (%d, %d bytes)", rec.Code, rec.Body.Len())
-	}
-
-	// 2. Windowed CMAF transcode via StreamSegmentFrames also passes confined os.Root *os.File via SCM_RIGHTS!
+	// Windowed CMAF transcode via StreamSegmentFrames passes confined os.Root *os.File via SCM_RIGHTS.
 	var gotParts int
 	if _, err := adapter.StreamSegmentFrames(ctx, mediaplane.TranscodeRequest{
 		Mode:          mediaplane.TranscodeModeWindowCMAF,
@@ -541,92 +521,7 @@ func TestNodeTranscodePureOSRootFDPassing(t *testing.T) {
 		t.Fatalf("read helper log: %v", err)
 	}
 	logText := string(rawLog)
-	if !strings.Contains(logText, `mode=progressive framing=raw_fmp4 input_mode=fd input_url="" has_in_fd=true`) {
-		t.Fatalf("progressive job did not use pure os.Root FD passing:\n%s", logText)
-	}
 	if !strings.Contains(logText, `mode=window_cmaf framing=mediaframe.v1 input_mode=fd input_url="" has_in_fd=true`) {
 		t.Fatalf("window_cmaf job did not use pure os.Root FD passing:\n%s", logText)
-	}
-}
-
-func TestServeProgressiveUsesRawFMP4Framing(t *testing.T) {
-	tmpDir := t.TempDir()
-	logPath := filepath.Join(tmpDir, "progressive-helper.log")
-	mediaDir := filepath.Join(tmpDir, "media")
-	if err := os.MkdirAll(mediaDir, 0o755); err != nil {
-		t.Fatalf("MkdirAll mediaDir: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(mediaDir, "movie.mkv"), []byte("synthetic"), 0o644); err != nil {
-		t.Fatalf("WriteFile movie.mkv: %v", err)
-	}
-	backend, err := storage.NewPOSIXBackend(mediaDir)
-	if err != nil {
-		t.Fatalf("NewPOSIXBackend: %v", err)
-	}
-	defer func() { _ = backend.Close() }()
-
-	t.Setenv(envWantNodeWarmHelper, "1")
-	t.Setenv(envNodeWarmHelperLog, logPath)
-
-	hw := ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}
-	pool := gpupool.New(gpupool.Config{
-		HelperBin:      os.Args[0],
-		HelperArgs:     []string{"-test.run=^TestNodeWarmHelperSubprocess$", "--"},
-		PoolSize:       1,
-		StartupTimeout: 5 * time.Second,
-		CancelTimeout:  time.Second,
-		CacheDir:       filepath.Join(tmpDir, "gpu-cache"),
-		Hardware:       hw,
-	})
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if err := pool.Start(ctx); err != nil {
-		t.Fatalf("pool.Start: %v", err)
-	}
-	defer func() { _ = pool.Close(context.Background()) }()
-
-	adapter := mpcompute.NewAdapter(mpcompute.AdapterConfig{
-		WarmPool:      pool,
-		LocalHardware: hw,
-	})
-	rec := httptest.NewRecorder()
-	httpReq := httptest.NewRequest(http.MethodGet, "/media/v1/assets/88/progressive", nil)
-	err = adapter.ServeProgressive(ctx, rec, httpReq, mediaplane.ProgressiveRequest{
-		Asset: mediaplane.AssetMeta{
-			AssetID: 88,
-			RelPath: "movie.mkv",
-			Video:   &mediaplane.VideoTrackMeta{Index: 0, Codec: "h264", Width: 1280, Height: 720, BitDepth: 8},
-		},
-		Backend:       backend,
-		Container:     "mp4",
-		ProfileHash:   "h264_720p",
-		AudioTrackIdx: -1,
-	})
-	if err != nil {
-		t.Fatalf("ServeProgressive: %v", err)
-	}
-	if rec.Code != http.StatusOK {
-		t.Fatalf("ServeProgressive status = %d, want 200", rec.Code)
-	}
-	if ct := rec.Header().Get("Content-Type"); ct != "video/mp4" {
-		t.Fatalf("Content-Type = %q, want video/mp4", ct)
-	}
-	body := rec.Body.Bytes()
-	if len(body) < 8 {
-		t.Fatalf("expected non-empty fMP4 body, got %d bytes", len(body))
-	}
-	if bytes.HasPrefix(body, []byte("GMF1")) {
-		t.Fatalf("ServeProgressive leaked mediaframe.v1 binary header into video/mp4 stream")
-	}
-	if string(body[4:8]) != "ftyp" {
-		t.Fatalf("expected raw fMP4 starting with ftyp box at offset 4..8, got %q", string(body[4:8]))
-	}
-
-	rawLog, err := os.ReadFile(logPath)
-	if err != nil {
-		t.Fatalf("read helper log: %v", err)
-	}
-	if !strings.Contains(string(rawLog), "mode=progressive framing=raw_fmp4") {
-		t.Fatalf("expected helper to receive mode=progressive framing=raw_fmp4, got log:\n%s", string(rawLog))
 	}
 }

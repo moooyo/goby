@@ -32,10 +32,6 @@ func (t *progressiveChunkFlushingTranscoder) EnsureSegment(_ context.Context, re
 	return out, nil
 }
 
-func (t *progressiveChunkFlushingTranscoder) ServeProgressive(_ context.Context, _ http.ResponseWriter, _ *http.Request, _ ProgressiveRequest) error {
-	return nil
-}
-
 func (t *progressiveChunkFlushingTranscoder) StreamSegmentFrames(
 	_ context.Context,
 	req TranscodeRequest,

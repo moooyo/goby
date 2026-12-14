@@ -12,7 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
@@ -118,29 +117,6 @@ func formatAttachmentDisposition(filename string) string {
 	}
 	encoded := url.PathEscape(cleaned)
 	return fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`, fallback, encoded)
-}
-
-// ServeProgressive delegates a protocol-neutral progressive transcode fallback
-// stream (with millisecond StartMS) to the configured TranscodeProvider.
-func (s *Service) ServeProgressive(
-	ctx context.Context,
-	w http.ResponseWriter,
-	r *http.Request,
-	claims ticket.Claims,
-	assetID int64,
-	req ProgressiveRequest,
-) error {
-	if s.transcoder == nil {
-		return ErrNoTranscoder
-	}
-	asset, backend, err := s.resolveAsset(ctx, assetID)
-	if err != nil {
-		return err
-	}
-	req.Asset = asset
-	req.Backend = backend
-	req.Claims = claims
-	return s.transcoder.ServeProgressive(ctx, w, r, req)
 }
 
 // ServeBlob serves immutable content-addressed blobs (artwork, extracted

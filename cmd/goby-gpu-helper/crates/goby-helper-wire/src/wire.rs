@@ -232,8 +232,6 @@ pub struct JobStartPayload {
     #[serde(default)]
     pub burn_subtitle_stream_index: Option<i32>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub output_container: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub output_framing: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub stream_epoch: u32,

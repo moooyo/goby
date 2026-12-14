@@ -582,7 +582,7 @@ func HelperSupportsJob(payload helperwire.JobStartPayload, hw ffmpeg.HardwareMat
 		ac := strings.ToLower(strings.TrimSpace(payload.AudioCodec))
 		return ac == "aac" || ac == "opus" || ac == "libopus"
 
-	case "window_cmaf", "progressive":
+	case "window_cmaf":
 		fg := payload.FilterGraph
 		if strings.Contains(fg, "overlay=") {
 			return false
