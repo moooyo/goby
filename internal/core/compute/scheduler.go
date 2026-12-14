@@ -61,6 +61,12 @@ var (
 	ErrSchedulerClosed = errors.New("compute: scheduler closed")
 	// ErrStreamIdle indicates a paused stream timed out without playback cursor progress.
 	ErrStreamIdle error = streamIdleError("compute: active stream idle timeout")
+	// errPeerPreempted signals that a cross-user coalesced peer stream was
+	// preempted by its owner's seek after emitting partial chunks. It wraps
+	// io.ErrUnexpectedEOF (NOT ErrPreempted) so innocent bystander sessions are
+	// never misclassified as self-preempted and buffered FetchSegment callers
+	// can cleanly discard partial bytes and retry.
+	errPeerPreempted = fmt.Errorf("compute: coalesced peer stream preempted: %w", io.ErrUnexpectedEOF)
 )
 
 // SegmentRequest describes a deterministic CMAF init (-1) or media (>=0) segment request.
@@ -336,31 +342,38 @@ func NewScheduler(runner BackendRunner, cache segcache.Store, cfg SchedulerConfi
 // advancing sequential streams smoothly, or preempting same-session obsolete
 // streams on seek while reusing the session's already-held pool slot.
 func (s *Scheduler) FetchSegment(ctx context.Context, rawReq SegmentRequest) ([]byte, error) {
-	var (
-		chunks [][]byte
-		total  int
-	)
-	_, _, err := s.StreamSegment(ctx, rawReq, func(chunk []byte) error {
-		if len(chunk) == 0 {
+	const maxPeerPreemptRetries = 4
+	for attempt := 0; attempt < maxPeerPreemptRetries; attempt++ {
+		var (
+			chunks [][]byte
+			total  int
+		)
+		_, _, err := s.StreamSegment(ctx, rawReq, func(chunk []byte) error {
+			if len(chunk) == 0 {
+				return nil
+			}
+			cp := make([]byte, len(chunk))
+			copy(cp, chunk)
+			chunks = append(chunks, cp)
+			total += len(cp)
 			return nil
+		})
+		if errors.Is(err, errPeerPreempted) && ctx.Err() == nil && attempt+1 < maxPeerPreemptRetries {
+			continue
 		}
-		cp := make([]byte, len(chunk))
-		copy(cp, chunk)
-		chunks = append(chunks, cp)
-		total += len(cp)
-		return nil
-	})
-	if err != nil {
-		return nil, err
+		if err != nil {
+			return nil, err
+		}
+		if len(chunks) == 1 {
+			return chunks[0], nil
+		}
+		out := make([]byte, 0, total)
+		for _, c := range chunks {
+			out = append(out, c...)
+		}
+		return out, nil
 	}
-	if len(chunks) == 1 {
-		return chunks[0], nil
-	}
-	out := make([]byte, 0, total)
-	for _, c := range chunks {
-		out = append(out, c...)
-	}
-	return out, nil
+	return nil, errPeerPreempted
 }
 
 // StreamSegment streams the requested CMAF init (-1) or media (>=0) segment to
@@ -538,6 +551,9 @@ func (s *Scheduler) streamSegment(
 				return false, wrote, ctx.Err()
 			}
 			if wrote > 0 {
+				if errors.Is(waitErr, ErrPreempted) {
+					return false, wrote, errPeerPreempted
+				}
 				if waitErr != nil {
 					return false, wrote, waitErr
 				}
