@@ -175,6 +175,7 @@ type testEnv struct {
 	catSvc           *catalog.Service
 	psSvc            *playstate.Service
 	mpSvc            *mediaplane.Service
+	buffering        *playstate.BufferingPolicy
 	workers          *compute.WorkerRegistry
 	workerAuth       *workerwire.Authenticator
 	diagnostics      *playback.DecisionLog
@@ -401,13 +402,19 @@ func setupTestEnv(t *testing.T) *testEnv {
 			},
 		},
 	}
+	buffering, err := playstate.NewBufferingPolicy(t.Context(), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(buffering.Close)
 	mpSvc, err := mediaplane.NewService(mediaplane.Config{
-		Signer:      signer,
-		Revocations: idSvc.RevocationCache(),
-		Assets:      resolver,
-		Segments:    segStore,
-		Blobs:       blobStore,
-		Now:         nowFn,
+		BufferingPolicy: buffering,
+		Signer:          signer,
+		Revocations:     idSvc.RevocationCache(),
+		Assets:          resolver,
+		Segments:        segStore,
+		Blobs:           blobStore,
+		Now:             nowFn,
 	})
 	if err != nil {
 		t.Fatalf("mediaplane.NewService: %v", err)
@@ -430,6 +437,7 @@ func setupTestEnv(t *testing.T) *testEnv {
 		catSvc:          catSvc,
 		psSvc:           psSvc,
 		mpSvc:           mpSvc,
+		buffering:       buffering,
 		workers:         workers,
 		workerAuth:      workerAuth,
 		diagnostics:     diagnostics,
@@ -629,22 +637,27 @@ func TestEndToEndNativeLoginBrowsePlaybackAndPlaystateRYW(t *testing.T) {
 	if err := json.Unmarshal(capRec.Body.Bytes(), &caps); err != nil {
 		t.Fatalf("decode capabilities: %v", err)
 	}
-	if caps.MediaBasePath != "/media/v1" || caps.TicketQueryParam != "ticket" || caps.GridDurationMS != 4000 {
+	if caps.ParallelLimit != 4 || caps.MediaBasePath != "/media/v1" || caps.TicketQueryParam != "ticket" || caps.GridDurationMS != 4000 {
 		t.Fatalf("unexpected capabilities: %+v", caps)
 	}
 
+	// The switch overrides client preference even after capabilities were read.
+	if err := env.buffering.SetEnabled(t.Context(), false); err != nil {
+		t.Fatal(err)
+	}
 	subIdx := 2
 	sessRec := doJSON(t, env.mux, http.MethodPost, "/api/v1/playback/sessions", tok, map[string]any{
 		"item_id":           101,
 		"preferred_sub_idx": subIdx,
 		"client": playback.ClientCapability{
-			Containers:    []string{"mp4", "mkv"},
-			VideoCodecs:   []string{"h264", "hevc"},
-			AudioCodecs:   []string{"aac", "opus"},
-			MaxWidth:      1920,
-			MaxHeight:     1080,
-			MaxBitrateBPS: 20_000_000,
-			ClientVTT:     true,
+			PreferParallelBuffering: true,
+			Containers:              []string{"mp4", "mkv", "cmaf"},
+			VideoCodecs:             []string{"h264", "hevc"},
+			AudioCodecs:             []string{"aac", "opus"},
+			MaxWidth:                1920,
+			MaxHeight:               1080,
+			MaxBitrateBPS:           20_000_000,
+			ClientVTT:               true,
 		},
 	})
 	if sessRec.Code != http.StatusOK {
@@ -654,7 +667,7 @@ func TestEndToEndNativeLoginBrowsePlaybackAndPlaystateRYW(t *testing.T) {
 	if err := json.Unmarshal(sessRec.Body.Bytes(), &sessResp); err != nil {
 		t.Fatalf("decode playback session: %v", err)
 	}
-	if sessResp.Tier != playback.TierDirectPlay {
+	if sessResp.ParallelLimit != 1 || sessResp.Tier != playback.TierDirectPlay {
 		t.Fatalf("expected tier direct_play, got %s", sessResp.Tier)
 	}
 	if !strings.HasPrefix(sessResp.StreamURL, "/media/v1/assets/501/direct?ticket=") {

@@ -187,6 +187,9 @@ func (n *Node) Start(ctx context.Context) error {
 	if err := n.keyManager.SyncFromStore(ctx, false); err != nil {
 		return fmt.Errorf("goby-next: load persisted key rings: %w", err)
 	}
+	if err := n.buffering.Reload(ctx); err != nil {
+		return fmt.Errorf("goby-next: reload buffering policy: %w", err)
+	}
 	if err := n.identity.WarmRevocations(ctx); err != nil {
 		return fmt.Errorf("goby-next: warm revocations: %w", err)
 	}
@@ -307,6 +310,7 @@ func (n *Node) Close(ctx context.Context) error {
 	if n.embyAdapter != nil {
 		addErr(n.embyAdapter.Close())
 	}
+	n.buffering.Close()
 	if n.unsubCatalog != nil {
 		n.unsubCatalog()
 	}

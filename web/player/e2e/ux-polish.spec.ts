@@ -596,7 +596,8 @@ function createMockBackend(opts: MockFixtureOptions = {}) {
       // Keep native realtime event socket accepted without backend dependency.
     });
 
-    await page.route('**/media/v1/**', async (route) => {
+    // The direct bridge fetches media in a Service Worker, outside page routes.
+    await page.context().route('**/media/v1/**', async (route) => {
       const url = new URL(route.request().url());
       if (url.pathname.endsWith('.vtt')) {
         await route.fulfill({
@@ -865,6 +866,7 @@ function createMockBackend(opts: MockFixtureOptions = {}) {
       if (method === 'GET' && path === '/api/v1/playback/capabilities') {
         await json(200, {
           api_version: 'v1',
+          parallel_limit: 4,
           media_base_path: '/media/v1',
           ticket_query_param: 'ticket',
           ticket_max_ttl_ms: 3600_000,
@@ -922,6 +924,7 @@ function createMockBackend(opts: MockFixtureOptions = {}) {
         await json(200, {
           playback_id: '801', intent_revision: 1, plan_revision: 1,
           session_id: 801,
+          parallel_limit: 4,
           item_id: itemId,
           asset_id: 501,
           media_revision: 1,
@@ -1231,6 +1234,7 @@ test.describe('Player UX Polish E2E (Hermetic Chromium)', () => {
 
     await expect(shell).toBeVisible();
     await expect(page.locator('.player-title strong')).toHaveText('Solar Drift');
+    await expect(page.getByTestId('buffer-status')).toHaveText(/↓ [0-9.]+ (?:[kM]?B)\/s · [0-9.]+ s buffered/);
     await expect(page.locator('.skip-marker-btn')).toContainText('Skip Opening');
 
     // Verify full-bleed 100vh/100dvh layout with overlaid topbar & controls and uncapped video.
@@ -1360,6 +1364,7 @@ test.describe('Player UX Polish E2E (Hermetic Chromium)', () => {
 
     await page.reload();
     await expect(page.locator('.player-title strong')).toHaveText('Solar Drift');
+    await expect(page.getByTestId('buffer-status')).toHaveText(/↓ [0-9.]+ (?:[kM]?B)\/s · [0-9.]+ s buffered/);
     await expect(page.getByLabel('Volume', { exact: true })).toHaveValue('0.65');
     await expect(page.getByLabel('Playback speed')).toHaveValue('1.5');
 
@@ -1427,6 +1432,7 @@ test.describe('Player UX Polish E2E (Hermetic Chromium)', () => {
     await page.goto(`${PLAYER_URL}/#/play/101`);
     await expect(page.locator('.player-shell')).toBeVisible();
     await expect(page.locator('.player-title strong')).toHaveText('Solar Drift');
+    await expect(page.getByTestId('buffer-status')).toHaveText(/↓ [0-9.]+ (?:[kM]?B)\/s · [0-9.]+ s buffered/);
     await expect(page.locator('.player-bar__secondary')).toBeHidden();
 
     const sheetToggle = page.getByRole('button', { name: 'Playback settings and tracks' });
@@ -1473,6 +1479,29 @@ test('parallel video buffering persists and is requested on the next playback', 
   await assertNoHorizontalOverflow(page, 'Buffer settings');
   const request = page.waitForRequest((r) => r.url().endsWith('/api/v1/playback/sessions'));
   await page.goto(`${PLAYER_URL}/#/play/101`);
-  expect((await request).postDataJSON().client.prefer_parallel_buffering).toBe(true);
+  expect((await request).postDataJSON().client).toMatchObject({
+    prefer_parallel_buffering: true, supports_direct_ranges: true,
+  });
   guard.assertClean();
+});
+
+
+test('server policy caps a saved multi-download setting without replacing it', async ({ page }) => {
+  const mock = createMockBackend();
+  mock.state.user.ui_prefs.parallel_downloads = 4;
+  await mock.install(page);
+  await page.route('**/api/v1/playback/capabilities', (route) => route.fulfill({ json: { parallel_limit: 1 } }));
+  await signIn(page);
+  await page.locator('.user-pill').click();
+  const field = page.getByLabel('Parallel video buffering');
+  await expect(field).toBeDisabled();
+  await expect(field).toHaveValue('1');
+  await expect(page.getByText(/Only one video download/)).toBeVisible();
+  await page.getByRole('button', { name: 'Save Preferences' }).click();
+  await expect(page.locator('.toast')).toContainText('Preferences saved');
+  expect(mock.state.user.ui_prefs.parallel_downloads).toBe(4);
+  await page.unroute('**/api/v1/playback/capabilities');
+  await page.reload();
+  await expect(field).toBeEnabled();
+  await expect(field).toHaveValue('4');
 });

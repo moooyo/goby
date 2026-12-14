@@ -206,6 +206,7 @@ type Config struct {
 	SetupLock           SetupLock
 	SegmentStats        SegmentStatsProvider
 	Diagnostics         *playback.DecisionLog
+	BufferingPolicy     *playstate.BufferingPolicy
 	MediaDiagnostics    MediaDiagnosticsAdmin
 	SchedulerStats      SchedulerStatsProvider
 	CatalogStats        CatalogStatsProvider
@@ -238,6 +239,7 @@ type Handler struct {
 	setupLock           SetupLock
 	segmentStats        SegmentStatsProvider
 	diagnostics         *playback.DecisionLog
+	bufferingPolicy     *playstate.BufferingPolicy
 	mediaDiagnostics    MediaDiagnosticsAdmin
 	schedulerStats      SchedulerStatsProvider
 	catalogStats        CatalogStatsProvider
@@ -284,6 +286,7 @@ func NewHandler(cfg Config) *Handler {
 		setupLock:           cfg.SetupLock,
 		segmentStats:        cfg.SegmentStats,
 		diagnostics:         cfg.Diagnostics,
+		bufferingPolicy:     cfg.BufferingPolicy,
 		mediaDiagnostics:    cfg.MediaDiagnostics,
 		schedulerStats:      cfg.SchedulerStats,
 		catalogStats:        cfg.CatalogStats,
@@ -334,6 +337,8 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("GET /admin/v1/playback/active", h.requireAdmin(h.handleActivePlayback))
 	mux.HandleFunc("POST /admin/v1/playback/active/{sessionId}/stop", h.requireAdmin(h.handleStopActivePlayback))
 	mux.HandleFunc("GET /admin/v1/playback/diagnostics", h.requireAdmin(h.handlePlaybackDiagnostics))
+	mux.HandleFunc("GET /admin/v1/playback/buffering", h.requireAdmin(h.handleGetPlaybackBuffering))
+	mux.HandleFunc("PUT /admin/v1/playback/buffering", h.requireAdmin(h.handlePutPlaybackBuffering))
 	mux.HandleFunc("GET /admin/v1/workers", h.requireAdmin(h.handleListWorkers))
 	mux.HandleFunc("DELETE /admin/v1/workers/{workerId}", h.requireAdmin(h.handleDeleteWorker))
 

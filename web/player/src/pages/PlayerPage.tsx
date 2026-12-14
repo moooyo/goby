@@ -137,7 +137,7 @@ export function PlayerPage({
     setScrubPreview(null);
   }, []);
 
-  const { controller, state } = usePlaybackEngine({
+  const { controller, state, meter } = usePlaybackEngine({
     itemId,
     assetId,
     restart,
@@ -750,6 +750,7 @@ export function PlayerPage({
         />
 
         <PlayerStatsOverlay
+          meter={meter}
           open={showStats}
           videoRef={videoRef}
           session={session}
@@ -788,6 +789,8 @@ export function PlayerPage({
       />
 
       <PlayerControlsBar
+        meter={meter}
+        buffering={buffering}
         scrubberTrackRef={scrubberTrackRef}
         subTuneAnchorRef={subTuneAnchorRef}
         videoRef={videoRef}

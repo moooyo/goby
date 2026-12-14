@@ -24,6 +24,18 @@ All backend and frontend services ship as independent, hardened rootless OCI ima
 - [OCI deployment guide](deploy/oci/README.md)
 - [Homogeneous single-node / HA Compose stack](deploy/oci/compose.homogeneous-ha.yaml)
 
+## Video buffering
+
+In **Admin → Playback → Parallel video buffering**, allow up to four concurrent video downloads per playback (default) or enforce one. The switch is persisted, audited and propagated to replicas. Active requests can finish; subsequent admissions use the new limit, including requests with an existing ticket. The concurrency counter is local to the serving node. In HA, keep the [asset-affinity route](deploy/oci/Caddyfile.example) so requests for one file reach the same node. A round-robin balancer does not provide a shared counter.
+
+In **Player → Settings → Parallel video buffering**, choose one (default) to four requests. The preference applies on the next playback and survives a server override. Parallelism helps when individual requests are throttled, not when the link itself is saturated. Seeking may discard extra data.
+
+- Native direct play uses validated 2 MiB byte ranges on the same origin over HTTPS or localhost, with a Service Worker at `/goby-range-sw.js`. If the bridge is unavailable, playback can use ordinary native delivery or compatible remux without forcing a transcode.
+- Independent remux video segments can download ahead. Live video encoding stays sequential in the player. Audio, initialization, subtitles and internal worker input reads do not consume the viewer's video slots.
+- The controls show continuous playable seconds at the playhead and a rolling media payload rate, not the encoded bitrate. Browser-managed playback without observable bytes shows no rate. A measured stream that stops downloading drops to zero.
+
+This feature adds `playback_buffering_policy` to the pre-GA database baseline. Review the [schema deployment notes](docs/architecture/rfc-v6-verification.md) before using an existing database.
+
 ## Verification
 
 ```bash

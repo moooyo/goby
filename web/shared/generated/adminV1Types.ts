@@ -162,6 +162,10 @@ export interface JobsResponse {
   total: number;
 }
 
+export interface BufferingPolicy {
+  enabled: boolean;
+}
+
 export interface ActiveStream {
   playback_id?: string;
   state?: 'planned' | 'presenting' | 'paused' | 'seeking' | 'recovering' | 'terminal';
@@ -718,6 +722,23 @@ export interface AdminV1Operations {
       204: void;
     };
   };
+  /** Read the server-wide parallel video download policy */
+  getBufferingPolicy: {
+    method: 'GET';
+    path: '/admin/v1/playback/buffering';
+    responses: {
+      200: BufferingPolicy;
+    };
+  };
+  /** Allow up to four video downloads or enforce one per playback */
+  setBufferingPolicy: {
+    method: 'PUT';
+    path: '/admin/v1/playback/buffering';
+    requestBody: BufferingPolicy;
+    responses: {
+      200: BufferingPolicy;
+    };
+  };
   /** List active playback observations across the cluster */
   listActivePlayback: {
     method: 'GET';
@@ -1083,6 +1104,8 @@ export interface AdminV1Routes {
   'POST /admin/v1/users/{userId}/password': AdminV1Operations['resetUserPassword'];
   'GET /admin/v1/users/{userId}/sessions': AdminV1Operations['listUserSessions'];
   'DELETE /admin/v1/sessions/{sessionId}': AdminV1Operations['revokeSession'];
+  'GET /admin/v1/playback/buffering': AdminV1Operations['getBufferingPolicy'];
+  'PUT /admin/v1/playback/buffering': AdminV1Operations['setBufferingPolicy'];
   'GET /admin/v1/playback/active': AdminV1Operations['listActivePlayback'];
   'POST /admin/v1/playback/active/{sessionId}/stop': AdminV1Operations['stopActivePlaybackSession'];
   'GET /admin/v1/playback/diagnostics': AdminV1Operations['getPlaybackDiagnostics'];

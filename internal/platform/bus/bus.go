@@ -18,9 +18,10 @@ const (
 	TopicJobsWakeup    Topic = "goby_jobs_wakeup"
 	TopicLiveSession   Topic = "goby_live_session"
 	TopicWorkerState   Topic = "goby_worker_state"
-	TopicSeekPreempt   Topic = "seek.preempt"
-	TopicKeyRotation   Topic = "security.key_rotation"
-	TopicEpochReset    Topic = "goby_epoch_reset"
+	TopicSeekPreempt       Topic = "seek.preempt"
+	TopicKeyRotation       Topic = "security.key_rotation"
+	TopicPlaybackBuffering Topic = "playback.buffering"
+	TopicEpochReset        Topic = "goby_epoch_reset"
 )
 
 // IsDurableTopic reports whether t carries durable cluster state that must be
@@ -32,7 +33,7 @@ const (
 // cluster_events writes.
 func IsDurableTopic(t Topic) bool {
 	switch t {
-	case TopicRevocation, TopicPlaystate, TopicKeyRotation:
+	case TopicRevocation, TopicPlaystate, TopicKeyRotation, TopicPlaybackBuffering:
 		return true
 	default:
 		return false

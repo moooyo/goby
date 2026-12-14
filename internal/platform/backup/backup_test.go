@@ -1208,6 +1208,12 @@ func TestPG17BackupRestoreRoundTrip(t *testing.T) {
 	`, adminID, libID); err != nil {
 		t.Fatalf("insert audit_log: %v", err)
 	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO playback_buffering_policy (id, parallel_downloads_enabled, revision, updated_at)
+		VALUES (1, FALSE, 3, now())
+	`); err != nil {
+		t.Fatalf("insert playback_buffering_policy: %v", err)
+	}
 
 	activeKeyBytes := bytes.Repeat([]byte{0xab}, 32)
 	prevKeyBytes := bytes.Repeat([]byte{0xcd}, 32)
@@ -1339,6 +1345,21 @@ func TestPG17BackupRestoreRoundTrip(t *testing.T) {
 	}
 	if gotActiveEpoch != 2 || !bytes.Equal(gotActiveKey, activeKeyBytes) || gotPrevEpoch == nil || *gotPrevEpoch != 1 || !bytes.Equal(gotPrevKey, prevKeyBytes) {
 		t.Fatalf("restored key ring mismatch: active_epoch=%d prev_epoch=%v", gotActiveEpoch, gotPrevEpoch)
+	}
+
+	var (
+		gotParallelEnabled bool
+		gotPolicyRev       int64
+	)
+	if err := pool.QueryRow(ctx, `
+		SELECT parallel_downloads_enabled, revision
+		FROM playback_buffering_policy
+		WHERE id = 1
+	`).Scan(&gotParallelEnabled, &gotPolicyRev); err != nil {
+		t.Fatalf("query restored playback_buffering_policy: %v", err)
+	}
+	if gotParallelEnabled || gotPolicyRev != 3 {
+		t.Fatalf("restored playback_buffering_policy mismatch: enabled=%v rev=%d, want enabled=false rev=3", gotParallelEnabled, gotPolicyRev)
 	}
 
 	// 6. Verify every live blob byte in dstBlobs matches original content.

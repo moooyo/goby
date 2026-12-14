@@ -5,6 +5,8 @@ import type { QualityOption } from '../../lib/quality.ts';
 import { formatPlaybackSpeedLabel, PLAYBACK_SPEED_OPTIONS } from '../../lib/upNext.ts';
 import { formatSubtitleOffsetMs } from '../../lib/preferences.ts';
 import { Icon } from '../../components/Icons';
+import type { DownloadMeter } from '../../lib/downloadMeter.ts';
+import { computeBufferAheadSec } from '../../lib/playerStats.ts';
 import type { PlaybackClock } from './playbackClock.ts';
 import { blurOnPointerClick, type ScrubPreviewState } from './types.ts';
 
@@ -70,16 +72,7 @@ const PlayerScrubber = memo(function PlayerScrubber({
         return;
       }
       const nowSec = video.currentTime;
-      let endSec = 0;
-      for (let i = 0; i < br.length; i += 1) {
-        if (nowSec >= br.start(i) - 0.5 && nowSec <= br.end(i)) {
-          endSec = br.end(i);
-          break;
-        }
-      }
-      if (endSec === 0) {
-        endSec = br.end(br.length - 1);
-      }
+      const endSec = nowSec + computeBufferAheadSec(br, nowSec);
       const pct = Math.max(0, Math.min(100, Math.round(((endSec * 1000 - prerollMs) / effectiveDurationMs) * 1000) / 10));
       setBufferedPct((prev) => (Math.abs(prev - pct) < 0.2 ? prev : pct));
     };
@@ -220,7 +213,30 @@ const PlayerScrubber = memo(function PlayerScrubber({
   );
 });
 
+// Keep periodic sampling local to this label. Neither time updates nor network
+// chunks should trigger full-page renders while the controls are hidden.
+function BufferStatus({ videoRef, meter, buffering }: Pick<PlayerControlsBarProps, 'videoRef' | 'meter' | 'buffering'>) {
+  const [text, setText] = useState('');
+  useEffect(() => {
+    const update = () => {
+      const video = videoRef?.current;
+      if (!video) return;
+      const ahead = computeBufferAheadSec(video.buffered, video.currentTime);
+      const label = meter.label();
+      setText(`${label === '—' ? '' : `↓ ${label} · `}${ahead.toFixed(1)} s buffered`);
+    };
+    update();
+    const timer = window.setInterval(update, 500);
+    return () => window.clearInterval(timer);
+  }, [videoRef, meter]);
+  return <span className="player-buffer-status" data-testid="buffer-status">
+    {buffering && 'Buffering · '}{text}
+  </span>;
+}
+
 export interface PlayerControlsBarProps {
+  meter: DownloadMeter;
+  buffering: boolean;
   scrubberTrackRef: RefObject<HTMLDivElement | null>;
   subTuneAnchorRef: RefObject<HTMLDivElement | null>;
   videoRef?: RefObject<HTMLVideoElement | null>;
@@ -288,6 +304,8 @@ export interface PlayerControlsBarProps {
 }
 
 export const PlayerControlsBar = memo(function PlayerControlsBar({
+  meter,
+  buffering,
   scrubberTrackRef,
   subTuneAnchorRef,
   videoRef,
@@ -360,6 +378,7 @@ export const PlayerControlsBar = memo(function PlayerControlsBar({
       onPointerLeave={() => onHoverChange(false)}
       onFocus={onWakeChrome}
     >
+      {!isChromeHidden && session && <BufferStatus videoRef={videoRef} meter={meter} buffering={buffering} />}
       <PlayerScrubber
         scrubberTrackRef={scrubberTrackRef}
         videoRef={videoRef}

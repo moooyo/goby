@@ -148,6 +148,18 @@
   }
 }
 
+.player-buffer-status {
+  position: absolute;
+  top: 4px;
+  left: max(20px, env(safe-area-inset-left));
+  color: #eee;
+  font-size: 12px;
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
+  text-shadow: 0 1px 3px #000;
+  pointer-events: none;
+}
+
 .player-scrubber {
   display: flex;
   align-items: center;

@@ -82,6 +82,7 @@ export interface NativeMediaFramePlayerOptions {
   resolveUrl: (rawPath: string) => string;
   startSec?: number;
   parallelDownloads?: number;
+  onBytes?: (bytes: number) => void;
   initialAudioTrackIdx?: number;
   onReady?: () => void;
   onVideoVariantChanged?: (variant: NativeStreamVideoVariantDTO, index: number) => void;
@@ -165,6 +166,7 @@ export class NativeMediaFramePlayer {
   private readonly resolveUrl: (rawPath: string) => string;
   private readonly startSec: number;
   private readonly parallelDownloads: number;
+  private readonly onBytes?: (bytes: number) => void;
   private readonly leadSec: number;
   private readonly elementDurationSec: number;
   private readonly onReady?: () => void;
@@ -204,6 +206,7 @@ export class NativeMediaFramePlayer {
     this.resolveUrl = opts.resolveUrl;
     this.startSec = Math.max(0, opts.startSec ?? 0);
     this.parallelDownloads = opts.parallelDownloads ?? 1;
+    this.onBytes = opts.onBytes;
     const prerollMs = this.manifest.preroll_ms;
     this.leadSec =
       typeof prerollMs === 'number' && Number.isFinite(prerollMs) && prerollMs > 0
@@ -908,6 +911,7 @@ export class NativeMediaFramePlayer {
       enqueueAppend: (data, isInit) => tp.queue.enqueueAppend(data, isInit),
       getWasmAudioDecoder: () => this.getWasmAudioDecoder(),
       knownSegmentCount: tp.knownSegCount,
+      onBytes: this.onBytes,
       // A future transcode request is a seek to the server scheduler. Only
       // independently remuxed video can be fetched out of playback order.
       downloadWidth: this.parallelDownloads > 1 && tp.kind === 'video' &&

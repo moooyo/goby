@@ -1,5 +1,7 @@
-import { useEffect, useRef, useSyncExternalStore, type RefObject } from 'react';
+import { useEffect, useMemo, useRef, useSyncExternalStore, type RefObject } from 'react';
 import { api } from '../../lib/api.ts';
+import { DownloadMeter, effectiveDownloads } from '../../lib/downloadMeter.ts';
+import { prepareDirectRange } from '../../lib/directRange.ts';
 import { msToSeconds } from '../../lib/format.ts';
 import {
   NativeMediaFramePlayer,
@@ -24,6 +26,7 @@ export interface UsePlaybackEngineOptions {
 export interface UsePlaybackEngineResult {
   readonly controller: PlayerController;
   readonly state: PlayerState;
+  readonly meter: DownloadMeter;
 }
 
 export function usePlaybackEngine({
@@ -81,6 +84,7 @@ export function usePlaybackEngine({
 
   // Attach Direct Play, native mediaframe.v1 MSE/ManagedMediaSource, or native Safari HLS to <video>.
   const { session, sessionAttachedEpoch } = state;
+  const meter = useMemo(() => new DownloadMeter(), [sessionAttachedEpoch, session]);
   useEffect(() => {
     const video = videoRef.current;
     if (!video || !session || sessionAttachedEpoch !== controller.getSnapshot().sessionEpoch) {
@@ -88,6 +92,8 @@ export function usePlaybackEngine({
     }
 
     const attachEpoch = sessionAttachedEpoch;
+    const range = new AbortController();
+    const width = effectiveDownloads(prefs.parallel_downloads, session.parallel_limit);
     let nativePlayer: NativeMediaFramePlayer | null = null;
     const startSec = msToSeconds(session.position_ms);
 
@@ -145,8 +151,17 @@ export function usePlaybackEngine({
         return;
       }
       video.addEventListener('loadedmetadata', onLoadedMetadata, { once: true });
-      video.src = resolvedUrl;
-      void video.play().catch(() => undefined);
+      const play = (url: string) => {
+        if (range.signal.aborted || controller.getSnapshot().sessionEpoch !== attachEpoch) return;
+        video.src = url;
+        void video.play().catch(() => undefined);
+      };
+      if (useHls) {
+        play(resolvedUrl);
+      } else {
+        void prepareDirectRange(resolvedUrl, width, range.signal, meter.record)
+          .then(play, () => play(resolvedUrl));
+      }
     };
 
     const nativeEngine = useHls ? detectNativeMseEngine(session.native_stream) : null;
@@ -160,7 +175,8 @@ export function usePlaybackEngine({
           manifest: session.native_stream,
           resolveUrl: (raw) => api.resolveMediaUrl(raw),
           startSec,
-          parallelDownloads: prefs.parallel_downloads,
+          parallelDownloads: width,
+          onBytes: meter.record,
           initialAudioTrackIdx,
           onReady: () => {
             controller.handleAttachReady(attachEpoch, nativePlayer?.getVideoVariants());
@@ -201,6 +217,7 @@ export function usePlaybackEngine({
     }
 
     return () => {
+      range.abort();
       video.removeEventListener('playing', onPlaying);
       if (frame !== undefined) video.cancelVideoFrameCallback(frame);
       video.removeEventListener('loadedmetadata', onLoadedMetadata);
@@ -213,7 +230,7 @@ export function usePlaybackEngine({
       video.removeAttribute('src');
       video.load();
     };
-  }, [controller, videoRef, session, sessionAttachedEpoch]);
+  }, [controller, videoRef, session, sessionAttachedEpoch, meter]);
 
   // Keep HTMLVideoElement playbackRate synced with selected playback speed.
   useEffect(() => {
@@ -237,5 +254,5 @@ export function usePlaybackEngine({
     };
   }, [pipSupported, videoRef, controller]);
 
-  return { controller, state };
+  return { controller, state, meter };
 }

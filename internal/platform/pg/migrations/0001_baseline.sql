@@ -661,6 +661,13 @@ CREATE TABLE IF NOT EXISTS goby_security_key_rings (
     updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+CREATE TABLE IF NOT EXISTS playback_buffering_policy (
+    id                         SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+    parallel_downloads_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    revision                   BIGINT NOT NULL DEFAULT 1 CHECK (revision >= 1),
+    updated_at                 TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 CREATE TABLE IF NOT EXISTS compute_workers (
     worker_id         TEXT PRIMARY KEY,
     advertise_url     TEXT NOT NULL,

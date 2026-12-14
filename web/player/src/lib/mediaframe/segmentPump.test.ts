@@ -992,14 +992,19 @@ test('parallel reads overlap slow bodies but append in order from the resolved s
     } }), { headers: segmentHeaders(idx, 6) });
     return makeChunkedResponse([makeFrag(idx)], segmentHeaders(idx, 6));
   });
-  const done = parallelPump(new AbortController().signal, appended, { fromMs: 5000, onEndOfStream: () => ended++ });
+  let received = 0;
+  const done = parallelPump(new AbortController().signal, appended, {
+    fromMs: 5000, onEndOfStream: () => ended++, onBytes: (n) => { received += n; },
+  });
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(calls, [2, 3, 4]);
+  assert.equal(received, 3 * makeFrag(0).length, 'count speculative bytes before append');
   assert.deepEqual(appended, [2], 'first fragment should not wait for other responses');
   finish();
   await done;
   assert.deepEqual(calls, [2, 3, 4, 5]);
   assert.deepEqual(appended, [2, 20, 3, 4, 5]);
+  assert.equal(received, 5 * makeFrag(0).length, 'draining queued bytes must not double-count');
   assert.equal(ended, 1);
 });
 
@@ -1041,4 +1046,40 @@ test('failed speculative request is retried in sequence; missing segment is fata
   assert.deepEqual(appended, [0, 1]);
   assert.deepEqual(errors, ['CMAF segment HTTP 404']);
   assert.equal(calls.filter((n) => n === 1).length, 2);
+});
+
+test('runtime server downgrade retires future reads without aborting ordered playback', async (t) => {
+  const appended: number[] = [];
+  const speculative: number[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    const i = Number(url.split('/').pop()!.split('.')[0]);
+    if (init.priority === 'low') speculative.push(i);
+    if (i === 2) await new Promise((done) => setImmediate(done));
+    return makeChunkedResponse([makeFrag(i)], {
+      ...segmentHeaders(i, 6), 'X-Goby-Parallel-Limit': i === 1 ? '1' : '4',
+    });
+  });
+  await parallelPump(new AbortController().signal, appended);
+  assert.deepEqual(speculative, [1, 2]);
+  assert.deepEqual(appended, [0, 1, 2, 3, 4, 5]);
+});
+
+test('browser-cache replay after a seek does not register as fresh network bytes', async (t) => {
+  const store = new SegmentFetchStore();
+  let probes = 0;
+  let bytes = 0;
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    if (init.cache === 'only-if-cached') probes++;
+    const i = Number(url.split('/').pop()!.split('.')[0]);
+    return makeChunkedResponse([makeFrag(i)], {
+      ...segmentHeaders(i, 3), 'Cache-Control': 'private, max-age=31536000, immutable', 'X-Goby-Cache': 'HIT',
+    });
+  });
+  for (let round = 1; round <= 2; round++) {
+    const appended: number[] = [];
+    await parallelPump(new AbortController().signal, appended, { store, onBytes: (n) => { bytes += n; } });
+    assert.deepEqual(appended, [0, 1, 2]);
+    assert.equal(bytes, 3 * makeFrag(0).length);
+    assert.equal(probes, round === 1 ? 0 : 3);
+  }
 });

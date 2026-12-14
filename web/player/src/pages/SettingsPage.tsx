@@ -26,6 +26,16 @@ export function SettingsPage({ session, onBack, onNotify }: SettingsPageProps) {
     parseUserPrefs(session.user.ui_prefs as Record<string, unknown> | undefined),
   );
   const [savingPrefs, setSavingPrefs] = useState(false);
+  const [parallelAllowed, setParallelAllowed] = useState<boolean | null>(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    void api.getPlaybackCapabilities(controller.signal).then((caps) => {
+      if (!controller.signal.aborted) setParallelAllowed(caps.parallel_limit === 4);
+    }).catch(() => {
+      if (!controller.signal.aborted) setParallelAllowed(false);
+    });
+    return () => controller.abort();
+  }, [session.sessionId]);
 
   const [sessions, setSessions] = useState<UserSessionItem[]>([]);
   const [sessionsLoading, setSessionsLoading] = useState(true);
@@ -199,7 +209,8 @@ export function SettingsPage({ session, onBack, onNotify }: SettingsPageProps) {
               <select
                 aria-label="Parallel video buffering"
                 aria-describedby="parallel-buffering-help"
-                value={prefs.parallel_downloads}
+                disabled={!parallelAllowed}
+                value={parallelAllowed ? prefs.parallel_downloads : 1}
                 onChange={(e) => setPrefs((p) => ({ ...p, parallel_downloads: Number(e.target.value) }))}
               >
                 <option value={1}>Off — 1 download</option>
@@ -208,8 +219,9 @@ export function SettingsPage({ session, onBack, onNotify }: SettingsPageProps) {
                 <option value={4}>4 downloads</option>
               </select>
               <small id="parallel-buffering-help">
-                Try 2 if a single download is slow. Applies to compatible video from the next playback.
-                More downloads may use extra data when seeking. Server-transcoded video stays sequential.
+                {parallelAllowed === null ? 'Checking server policy…' : parallelAllowed
+                  ? 'Try 2 if a single download is slow. Available for compatible direct files over HTTPS and segmented video. Seeking may use extra data. Transcoded video stays sequential.'
+                  : 'Only one video download is available on this server. Your saved preference is unchanged.'}
               </small>
             </label>
 

@@ -240,7 +240,7 @@ const DEGRADED_OPENMETRICS = [
   'goby_jobs_running 1',
   'goby_search_ready 0',
   'goby_search_restarts_total 2',
-  'goby_identity_revocation_stale 0',
+  'goby_identity_revocation_stale 1',
   'goby_scheduler_pool_busy_rejects_total 0',
   'goby_scheduler_used_slots 1',
   'goby_scheduler_max_slots 4',
@@ -662,6 +662,7 @@ interface Harness {
 
 async function installAdminMocks(page: Page): Promise<Harness> {
   const state = createInitialState();
+  let parallel = true;
   const requests: RecordedRequest[] = [];
   const pageErrors: string[] = [];
   const legacyRequests: string[] = [];
@@ -836,6 +837,11 @@ async function installAdminMocks(page: Page): Promise<Harness> {
     }
 
     // Playback
+    if (pathname === '/admin/v1/playback/buffering' && (method === 'GET' || method === 'PUT')) {
+      if (method === 'PUT') parallel = (body as { enabled: boolean }).enabled;
+      await route.fulfill({ json: { enabled: parallel } });
+      return;
+    }
     if (method === 'GET' && pathname === '/admin/v1/playback/active') {
       await route.fulfill({
         status: 200,
@@ -1510,11 +1516,11 @@ test.describe('Goby Admin UX Polish E2E (Hermetic Chromium)', () => {
     await expect(jobsCard).toBeVisible();
     await expect(jobsCard).toContainText('3 failed');
 
-    const cqrsCard = alertsPanel.locator('.health-alert-card.is-err', {
-      hasText: 'CQRS Shards',
+    const revocationCard = alertsPanel.locator('.health-alert-card.is-err', {
+      hasText: 'Revocation Cache',
     });
-    await expect(cqrsCard).toBeVisible();
-    await expect(cqrsCard).toContainText('1 degraded');
+    await expect(revocationCard).toBeVisible();
+    await expect(revocationCard).toContainText('Stale');
 
     const searchCard = alertsPanel.locator('.health-alert-card.is-err', {
       hasText: 'Search Index',
@@ -2247,4 +2253,33 @@ test.describe('Goby Admin UX Polish E2E (Hermetic Chromium)', () => {
     expect(harness.pageErrors).toEqual([]);
     expect(harness.legacyRequests).toEqual([]);
   });
+});
+
+
+test('playback policy can disable and re-enable parallel downloads', async ({ page }) => {
+  const harness = await installAdminMocks(page);
+  await signIn(page, '#/playback');
+  const control = page.getByRole('switch', { name: 'Allow parallel video buffering' });
+  await expect(control).toBeChecked();
+  await control.click();
+  await expect(control).not.toBeChecked();
+  await page.getByRole('button', { name: 'Refresh', exact: true }).click();
+  await expect(page.getByText('Single only', { exact: true })).toBeVisible();
+  await control.click();
+  await expect(control).toBeChecked();
+  expect(harness.findRequests('PUT', '/admin/v1/playback/buffering').map((r) => r.body))
+    .toEqual([{ enabled: false }, { enabled: true }]);
+});
+
+test('failed buffering policy write keeps the confirmed value and permits retry', async ({ page }) => {
+  await installAdminMocks(page);
+  await signIn(page, '#/playback');
+  const control = page.getByRole('switch', { name: 'Allow parallel video buffering' });
+  await expect(control).toBeChecked();
+  await page.route('**/admin/v1/playback/buffering', (route) => route.fulfill({ status: 503 }), { times: 1 });
+  await control.click();
+  await expect(page.getByText(/Could not save the buffering policy/)).toBeVisible();
+  await expect(control).toBeChecked();
+  await control.click();
+  await expect(control).not.toBeChecked();
 });

@@ -678,6 +678,12 @@ func TestSchedulerTranscodeAdapterSpecDemuxAndBurnSubtitle(t *testing.T) {
 		t.Fatalf("expected SourceRangeURL fallback, got url=%q input=%q", got3.SourceRangeURL, got3.WindowSpec.Input)
 	}
 
+	_, sourceToken, _ := strings.Cut(got3.SourceRangeURL, "?ticket=")
+	sourceClaims, err := signer.VerifyPath(sourceToken, "/media/v1/assets/803/direct", time.Now())
+	if err != nil || !sourceClaims.WorkerSource || sourceClaims.AllowDownload || sourceClaims.AllowTranscode {
+		t.Fatalf("expected a source-only worker grant: %v", err)
+	}
+
 	// 4. Raw Matroska DemuxWindowReader preserves DemuxInputFormat="matroska", DemuxRemapped=false
 	//    (original container stream indices), and stays enabled even for bitmap PGS burn-in.
 	_, err = adapterWithRange.EnsureSegment(ctx, mediaplane.TranscodeRequest{

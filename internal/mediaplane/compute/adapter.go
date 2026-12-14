@@ -212,6 +212,8 @@ func (a *Adapter) BuildSegmentRequest(ctx context.Context, req mediaplane.Transc
 		claims.MediaRevision = req.Asset.MediaRevision
 		claims.AllowedPrefix = fmt.Sprintf("/media/v1/assets/%d/", req.Asset.AssetID)
 		claims.AllowDirect = true
+		claims.WorkerSource = true
+		claims.AllowDownload = false
 		claims.AllowTranscode = false
 		if tok, _, err := a.signer.Sign(claims, now, ticket.InternalTTL); err == nil {
 			segReq.SourceRangeURL = fmt.Sprintf("%s/media/v1/assets/%d/direct?%s=%s",

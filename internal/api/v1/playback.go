@@ -21,6 +21,7 @@ import (
 // ClientCapability is the protocol-neutral JSON wire form of playback.ClientCapability.
 // UnmarshalJSON accepts both snake_case native JSON and Go-marshaled playback.ClientCapability.
 type ClientCapability struct {
+	SupportsDirectRanges    bool     `json:"supports_direct_ranges,omitempty"`
 	PreferParallelBuffering bool     `json:"prefer_parallel_buffering,omitempty"`
 	RequireAudioSelection   bool     `json:"require_audio_selection,omitempty"`
 	Containers              []string `json:"containers,omitempty"`
@@ -44,6 +45,7 @@ type ClientCapability struct {
 // ToCore converts ClientCapability into playback.ClientCapability.
 func (c ClientCapability) ToCore() playback.ClientCapability {
 	return playback.ClientCapability{
+		SupportsDirectRanges:    c.SupportsDirectRanges,
 		PreferParallelBuffering: c.PreferParallelBuffering,
 		RequireAudioSelection:   c.RequireAudioSelection,
 		Containers:              c.Containers,
@@ -109,6 +111,7 @@ func (c *ClientCapability) UnmarshalJSON(data []byte) error {
 	if len(merged.ClientWasmAudioCodecs) == 0 && len(core.ClientWasmAudioCodecs) > 0 {
 		merged.ClientWasmAudioCodecs = core.ClientWasmAudioCodecs
 	}
+	merged.SupportsDirectRanges = merged.SupportsDirectRanges || core.SupportsDirectRanges
 	merged.PreferParallelBuffering = merged.PreferParallelBuffering || core.PreferParallelBuffering
 	merged.PreferCMAFHLS = merged.PreferCMAFHLS || core.PreferCMAFHLS
 	merged.RequireAudioSelection = merged.RequireAudioSelection || core.RequireAudioSelection
@@ -136,6 +139,7 @@ type CapabilityFeatures struct {
 
 // CapabilitiesResponse is returned by GET /api/v1/playback/capabilities.
 type CapabilitiesResponse struct {
+	ParallelLimit    int                     `json:"parallel_limit"`
 	APIVersion       string                  `json:"api_version"`
 	MediaBasePath    string                  `json:"media_base_path"`
 	TicketQueryParam string                  `json:"ticket_query_param"`
@@ -257,6 +261,7 @@ type NativeStreamManifestDTO struct {
 
 // PlaybackSessionResponse is returned by POST /api/v1/playback/sessions.
 type PlaybackSessionResponse struct {
+	ParallelLimit    int                       `json:"parallel_limit"`
 	PlaybackID       string                    `json:"playback_id"`
 	IntentRevision   int64                     `json:"intent_revision"`
 	PlanRevision     int64                     `json:"plan_revision"`
@@ -367,6 +372,7 @@ func (h *Handler) handlePlaybackCapabilities(w http.ResponseWriter, _ *http.Requ
 		}
 	}
 	writeJSON(w, http.StatusOK, CapabilitiesResponse{
+		ParallelLimit:    h.mediaPlane.ParallelLimit(),
 		APIVersion:       "v1",
 		MediaBasePath:    "/media/v1",
 		TicketQueryParam: ticket.QueryParam,
@@ -430,6 +436,10 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 	if h.playstate == nil && (principal.User.MaxActiveSessions > 0 || req.PlaybackID != "") {
 		writePlaybackInstanceError(w, playstate.ErrAdmissionUnavailable)
 		return
+	}
+	parallelLimit := h.mediaPlane.ParallelLimit()
+	if parallelLimit == 1 {
+		req.Client.PreferParallelBuffering = false
 	}
 	planned, err := h.playbackFacade.PlanSingle(r.Context(), playback.SingleSessionRequest{
 		PlaybackID: id, SelectionMode: selection, SkipConcurrencyCheck: h.playstate != nil,
@@ -642,7 +652,8 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 		nativeStream.setWindowAnchor(segStartMS, anchor)
 	}
 	writeJSON(w, http.StatusOK, PlaybackSessionResponse{
-		PlaybackID: playstate.FormatPlaybackID(admission.PlaybackID), IntentRevision: admission.IntentRevision, PlanRevision: admission.PlanRevision,
+		ParallelLimit: parallelLimit,
+		PlaybackID:    playstate.FormatPlaybackID(admission.PlaybackID), IntentRevision: admission.IntentRevision, PlanRevision: admission.PlanRevision,
 		SourceStartMS:    segStartMS,
 		SessionID:        principal.SessionID,
 		ItemID:           detail.ID,

@@ -58,6 +58,7 @@ type Claims struct {
 	KeyEpoch       uint32 `json:"k"`
 	ExpiresUnix    int64  `json:"e"`
 	AllowDirect    bool   `json:"ad,omitempty"`
+	WorkerSource   bool   `json:"ws,omitempty"` // Internal source read, not a viewer download.
 	AllowTranscode bool   `json:"at,omitempty"`
 	AllowDownload  bool   `json:"dl,omitempty"`
 	MaxVideoWidth  int    `json:"mw,omitempty"`

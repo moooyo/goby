@@ -295,7 +295,7 @@ test.describe('Client-side Subtitles Browser E2E (ASS WOFF2 Subset + Chunked PGS
       // Keep WS quietly open so RealtimeEventClient does not retry during test.
     });
 
-    await page.route('**/*', async (route) => {
+    await page.context().route('**/*', async (route) => {
       const url = new URL(route.request().url());
       const p = url.pathname;
 
@@ -449,8 +449,7 @@ test.describe('Client-side Subtitles Browser E2E (ASS WOFF2 Subset + Chunked PGS
           `canvas.player-ass-canvas[data-subtitle-layer="${targetLayer}"]`,
         ) as HTMLCanvasElement | null;
         if (!c || c.width === 0 || c.height === 0) return 0;
-        // Blit via a scratch 2D canvas so both OffscreenCanvas-transferred (JASSUB)
-        // and standard 2D overlay canvases (PGS/VobSub) can be inspected pixel-for-pixel.
+        // Read the ASS or bitmap canvas independently of the video background.
         const scratch = document.createElement('canvas');
         scratch.width = c.width;
         scratch.height = c.height;
@@ -467,6 +466,15 @@ test.describe('Client-side Subtitles Browser E2E (ASS WOFF2 Subset + Chunked PGS
 
     // Pre-seed authenticated session and navigate straight to player hash route.
     await page.addInitScript(() => {
+      // Chrome discards WebGL pixels after compositing. Keep only this test's
+      // bitmap framebuffer readable for asynchronous alpha assertions.
+      const getContext = HTMLCanvasElement.prototype.getContext;
+      HTMLCanvasElement.prototype.getContext = function (this: HTMLCanvasElement, kind: string, options?: object) {
+        if (this.dataset.subtitleLayer === 'bitmap' && kind.startsWith('webgl')) {
+          options = { ...options, preserveDrawingBuffer: true };
+        }
+        return Reflect.apply(getContext, this, [kind, options]);
+      } as typeof getContext;
       window.localStorage.setItem(
         'goby.player.native.session.v1',
         JSON.stringify({

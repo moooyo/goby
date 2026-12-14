@@ -661,6 +661,14 @@ paths:
       responses:
         '200':
           description: Server capabilities
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  parallel_limit:
+                    type: integer
+                    description: Maximum concurrent video downloads per playback (1 or 4).
   /api/v1/playback/sessions:
     post:
       operationId: createPlaybackSession
@@ -1614,9 +1622,12 @@ components:
           type: boolean
         prefer_cmaf_hls:
           type: boolean
+        supports_direct_ranges:
+          type: boolean
+          description: The browser can parallelize a native file using validated single byte ranges.
         prefer_parallel_buffering:
           type: boolean
-          description: Prefer independent video segments over native file playback only when remuxing without conversion is possible.
+          description: Prefer parallel file ranges or independent video segments without forcing conversion.
         require_audio_selection:
           type: boolean
     PlaybackSessionRequest:
@@ -1726,6 +1737,9 @@ components:
       type: object
       required: [playback_id, intent_revision, plan_revision, item_id, asset_id, duration_ms, tier, ticket, stream_url]
       properties:
+        parallel_limit:
+          type: integer
+          description: Authoritative upper bound on video concurrency for this viewing.
         session_id:
           type: integer
           format: int64

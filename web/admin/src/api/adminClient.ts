@@ -5,6 +5,7 @@
 
 import type {
   ActivePlaybackResponse,
+  BufferingPolicy,
   ActiveStream,
   AdminV1OperationId,
   AdminV1Operations,
@@ -561,6 +562,14 @@ export class AdminClient {
     const filename = match?.[1] ? match[1].replace(/^"+|"+$/g, '').trim() || fallbackName : fallbackName;
     const blob = await resp.blob();
     return { blob, filename, contentType };
+  }
+
+  async getBufferingPolicy(): Promise<BufferingPolicy> {
+    return this.requestJson('GET', '/admin/v1/playback/buffering');
+  }
+
+  async setBufferingPolicy(enabled: boolean): Promise<BufferingPolicy> {
+    return this.requestJson('PUT', '/admin/v1/playback/buffering', { enabled });
   }
 
   async listActivePlayback(): Promise<ActivePlaybackResponse> {

@@ -83,6 +83,7 @@ type ClientCapability struct {
 	ClientWasmAudioCodecs   []string // e.g. "truehd", "mlp", "dts", "ac3", "eac3" decoded client-side via WASM->FLAC CMAF
 	PreferCMAFHLS           bool
 	PreferParallelBuffering bool
+	SupportsDirectRanges    bool
 	// RequireAudioSelection forbids Direct Play on multi-audio assets (including
 	// zero-transcode fallback) when the receiver cannot reliably select among
 	// embedded audio tracks in native file playback (e.g. Chrome without audioTracks).

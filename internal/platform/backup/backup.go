@@ -69,6 +69,7 @@ var backupPersistentTables = []string{
 	"library_item_counts",
 	"playback_events",
 	"audit_logs",
+	"playback_buffering_policy",
 }
 
 // backupOptionalTables lists lazily created persistent tables that are backed

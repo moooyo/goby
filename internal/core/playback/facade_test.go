@@ -697,15 +697,18 @@ func TestParallelBufferingPrefersRemuxWithoutForcingConversion(t *testing.T) {
 	audio := []catalog.MediaStream{{StreamIndex: 1, Kind: "audio", Codec: "aac", Channels: 2, IsDefault: true}}
 	f := NewSessionFacade(FacadeConfig{})
 	for _, tc := range []struct {
-		container      string
-		enabled, allow bool
-		want           DeliveryTier
+		container              string
+		enabled, allow, ranges bool
+		want                   DeliveryTier
 	}{
-		{"mp4", false, true, TierDirectPlay}, {"mp4", true, true, TierCMAFRemux}, {"mp4", true, false, TierCMAFRemux},
-		{"avi", true, true, TierDirectPlay},
+		{"mp4", false, true, false, TierDirectPlay},
+		{"mp4", true, true, false, TierCMAFRemux},
+		{"mp4", true, false, false, TierCMAFRemux},
+		{"mp4", true, false, true, TierDirectPlay},
+		{"avi", true, true, false, TierDirectPlay},
 	} {
 		asset := mkTestAsset(11, 1, tc.container, "h264", 1280, 720, 8, 300000, audio, nil)
-		client := ClientCapability{Containers: []string{tc.container, "cmaf"}, VideoCodecs: []string{"h264"}, AudioCodecs: []string{"aac"}, PreferParallelBuffering: tc.enabled}
+		client := ClientCapability{Containers: []string{tc.container, "cmaf"}, VideoCodecs: []string{"h264"}, AudioCodecs: []string{"aac"}, PreferParallelBuffering: tc.enabled, SupportsDirectRanges: tc.ranges}
 		got, err := f.planCandidate(identity.Principal{}, asset, 0, 0, false, client, nil, nil, false, tc.allow, false)
 		if err != nil || got.plan.Tier != tc.want {
 			t.Errorf("%+v got %s: %v", tc, got.plan.Tier, err)

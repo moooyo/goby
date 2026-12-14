@@ -345,6 +345,33 @@ paths:
       responses:
         '204':
           description: Session revoked
+  /admin/v1/playback/buffering:
+    get:
+      operationId: getBufferingPolicy
+      summary: Read the server-wide parallel video download policy
+      responses:
+        '200':
+          description: Current policy
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BufferingPolicy'
+    put:
+      operationId: setBufferingPolicy
+      summary: Allow up to four video downloads or enforce one per playback
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BufferingPolicy'
+      responses:
+        '200':
+          description: Saved policy
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BufferingPolicy'
   /admin/v1/playback/active:
     get:
       operationId: listActivePlayback
@@ -1476,6 +1503,12 @@ components:
             $ref: '#/components/schemas/JobSummary'
         total:
           type: integer
+    BufferingPolicy:
+      type: object
+      required: [enabled]
+      properties:
+        enabled:
+          type: boolean
     ActiveStream:
       type: object
       required: [session_id, user_id, item_id, asset_id, tier, position_ms, paused, node_id, updated_at]

@@ -1,5 +1,5 @@
 import type { NativeStreamTrackDTO } from '../../../../shared/nativeSdk.ts';
-import { DownloadWindow } from './downloadWindow.ts';
+import { DownloadWindow, MediaFetch } from './downloadWindow.ts';
 import { CmafFrameError, CmafFragmentFramer } from './cmafFramer.ts';
 import {
   buildSegmentUrl,
@@ -76,6 +76,7 @@ interface ActiveHandoff {
  * response-body consumption.
  */
 export class SegmentFetchStore {
+  readonly media = new MediaFetch();
   private readonly initCache = new Map<string, Uint8Array>();
   private readonly prefetchedInit = new Map<string, PrefetchedFetch>();
   private readonly prefetchedSeg = new Map<string, PrefetchedFetch>();
@@ -155,7 +156,7 @@ export class SegmentFetchStore {
   private startPrefetch(cache: Map<string, PrefetchedFetch>, url: string): void {
     if (cache.has(url)) return;
     const controller = new AbortController();
-    const promise = fetch(url, { signal: controller.signal, credentials: 'omit' });
+    const promise = this.media.get(url, controller.signal);
     // Prevent unhandled rejection if destroyed or aborted before consumption.
     promise.catch(() => undefined);
     cache.set(url, { controller, promise });
@@ -168,7 +169,7 @@ export class SegmentFetchStore {
   ): Promise<Response> {
     const prefetched = cache.get(url);
     if (!prefetched) {
-      return fetch(url, { signal, credentials: 'omit' });
+      return this.media.get(url, signal);
     }
     cache.delete(url);
     if (signal.aborted) {
@@ -298,6 +299,7 @@ export interface SegmentPumpContext {
   readonly knownSegmentCount?: number | null;
   /** Includes the current segment. Only enabled for independent video remux requests. */
   readonly downloadWidth?: () => number;
+  readonly onBytes?: (bytes: number) => void;
   /**
    * Invoked after each non-WASM segment finishes reading with `bytes > 0`.
    * Return `true` when ABR triggered a variant switch and this pump should exit.
@@ -338,6 +340,7 @@ function createLinkedAbortController(parent: AbortSignal): {
 async function readResponseBytesAbortable(
   resp: Response,
   signal: AbortSignal,
+  onBytes?: (bytes: number) => void,
 ): Promise<Uint8Array> {
   if (signal.aborted) {
     void resp.body?.cancel().catch(() => undefined);
@@ -348,6 +351,7 @@ async function readResponseBytesAbortable(
     if (signal.aborted) {
       throw new DOMException('Aborted', 'AbortError');
     }
+    onBytes?.(ab.byteLength);
     return new Uint8Array(ab);
   }
 
@@ -368,6 +372,7 @@ async function readResponseBytesAbortable(
         break;
       }
       if (value && value.byteLength > 0) {
+        onBytes?.(value.byteLength);
         chunks.push(value);
         totalBytes += value.byteLength;
       }
@@ -440,7 +445,7 @@ async function ensureTrackInit(ctx: SegmentPumpContext): Promise<boolean> {
       }
       throw new RetryableSegmentError(`CMAF init HTTP ${resp.status}`);
     }
-    const buf = await readResponseBytesAbortable(resp, initAc.signal);
+    const buf = await readResponseBytesAbortable(resp, initAc.signal, ctx.store.media.fromBrowserCache(resp) ? undefined : ctx.onBytes);
     ctx.store.releaseResponse(resp);
     consumed = true;
     if (!ctx.isActive() || ctx.signal.aborted) return false;
@@ -470,7 +475,7 @@ async function ensureTrackInit(ctx: SegmentPumpContext): Promise<boolean> {
 export async function pumpTrackSegments(ctx: SegmentPumpContext): Promise<void> {
   const ahead = ctx.downloadWidth && !ctx.track.wasm_raw &&
     typeof TransformStream === 'function' && typeof ByteLengthQueuingStrategy === 'function'
-    ? new DownloadWindow(ctx.signal) : undefined;
+    ? new DownloadWindow(ctx.signal, ctx.store.media, ctx.onBytes) : undefined;
   try {
     await runSegmentPump(ctx, ahead);
   } finally {
@@ -607,6 +612,9 @@ async function runSegmentPump(ctx: SegmentPumpContext, ahead?: DownloadWindow): 
         throw new RetryableSegmentError(`CMAF segment HTTP ${resp.status}`);
       }
 
+      const local = ctx.store.media.fromBrowserCache(resp);
+      const countBytes = queued || local ? undefined : ctx.onBytes;
+      ahead?.observePolicy(resp);
       const meta = parseSegmentResponseHeaders(resp.headers);
       if (meta.segCount !== null && meta.segCount > 0) {
         authoritativeTotalSegs = meta.segCount;
@@ -626,7 +634,7 @@ async function runSegmentPump(ctx: SegmentPumpContext, ahead?: DownloadWindow): 
         );
       }
       if (ctx.track.wasm_raw) {
-        const rawBuf = await readResponseBytesAbortable(resp, segAc.signal);
+        const rawBuf = await readResponseBytesAbortable(resp, segAc.signal, countBytes);
         ctx.store.releaseResponse(resp);
         respReleased = true;
         if (!ctx.isActive() || ctx.signal.aborted) return;
@@ -716,6 +724,7 @@ async function runSegmentPump(ctx: SegmentPumpContext, ahead?: DownloadWindow): 
             firstChunkAt = readEnd;
           }
           lastChunkAt = readEnd;
+          countBytes?.(value.byteLength);
           segBytes += value.byteLength;
 
           let fragments: Uint8Array[];
@@ -818,7 +827,7 @@ async function runSegmentPump(ctx: SegmentPumpContext, ahead?: DownloadWindow): 
             ? ctx.manifest.grid_duration_ms
             : undefined;
       // Draining an already buffered response is not a network throughput sample.
-      const switched = !queued && ctx.onSegmentSample?.({
+      const switched = !local && !queued && ctx.onSegmentSample?.({
         bytes: segBytes,
         transferMs,
         cached: meta.cached,

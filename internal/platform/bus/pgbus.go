@@ -104,7 +104,8 @@ func (c *mvccCursor) Accept(wm Watermark) bool {
 
 // PGBus bridges Bus across homogeneous goby nodes via dual-channel PostgreSQL
 // LISTEN/NOTIFY backed by an MVCC-fenced (txid, seq) cluster_events log:
-//   - Durable state topics (TopicRevocation, TopicPlaystate, TopicKeyRotation)
+//   - Durable state topics (TopicRevocation, TopicPlaystate, TopicKeyRotation,
+//     TopicPlaybackBuffering)
 //     persist arbitrary-sized JSON payloads in cluster_events, wake peers with
 //     a tiny (<160 byte) pg_notify ref, and drain strictly behind
 //     pg_snapshot_xmin(pg_current_snapshot()) in ascending (txid, seq) order.
@@ -354,7 +355,8 @@ func (b *PGBus) PublishTx(ctx context.Context, tx pgx.Tx, topic Topic, payload a
 }
 
 // Publish emits an event over the dual-channel PostgreSQL bus:
-//   - Durable topics (TopicRevocation, TopicPlaystate, TopicKeyRotation) write
+//   - Durable topics (TopicRevocation, TopicPlaystate, TopicKeyRotation,
+//     TopicPlaybackBuffering) write
 //     full JSON payloads of any size into cluster_events and send a tiny seq
 //     pointer envelope over pg_notify in the same transaction.
 //   - Ephemeral topics (TopicCatalogWakeup, TopicJobsWakeup, TopicLiveSession,

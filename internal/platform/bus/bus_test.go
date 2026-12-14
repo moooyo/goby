@@ -196,7 +196,7 @@ func TestIsUndefinedTableErr(t *testing.T) {
 }
 
 func TestIsDurableTopicClassification(t *testing.T) {
-	durable := []Topic{TopicRevocation, TopicPlaystate, TopicKeyRotation}
+	durable := []Topic{TopicRevocation, TopicPlaystate, TopicKeyRotation, TopicPlaybackBuffering}
 	for _, topic := range durable {
 		if !IsDurableTopic(topic) {
 			t.Errorf("IsDurableTopic(%q) = false, want true", topic)
@@ -447,7 +447,7 @@ func runBusContractSuite(t *testing.T, h busParityHarness) {
 	ctx := context.Background()
 
 	// 1. Durable state topics deliver faithfully.
-	durableTopics := []Topic{TopicRevocation, TopicPlaystate, TopicKeyRotation}
+	durableTopics := []Topic{TopicRevocation, TopicPlaystate, TopicKeyRotation, TopicPlaybackBuffering}
 	durableCh := make(chan Event, len(durableTopics)*2)
 	var unsubs []func()
 	for _, topic := range durableTopics {
@@ -464,6 +464,9 @@ func runBusContractSuite(t *testing.T, h busParityHarness) {
 	}
 	if err := h.emitDurable(ctx, TopicPlaystate, map[string]any{"UserID": 5, "ItemID": 101, "Watched": true}); err != nil {
 		t.Fatalf("[%s] emitDurable(TopicPlaystate): %v", h.name, err)
+	}
+	if err := h.emitDurable(ctx, TopicPlaybackBuffering, map[string]any{"enabled": false, "revision": 1}); err != nil {
+		t.Fatalf("[%s] emitDurable(TopicPlaybackBuffering): %v", h.name, err)
 	}
 
 	gotDurable := make(map[Topic]Event)

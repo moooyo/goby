@@ -126,6 +126,27 @@ export function PlaybackPage({
   const [tierFilter, setTierFilter] = useState<PlaybackTierFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const hasLoadedRef = useRef(false);
+  const [parallel, setParallel] = useState<boolean | null>(null);
+  const [savingPolicy, setSavingPolicy] = useState(false);
+  const [policyError, setPolicyError] = useState('');
+  const policyRevision = useRef(0);
+
+  async function savePolicy(enabled: boolean) {
+    setSavingPolicy(true);
+    setPolicyError('');
+    policyRevision.current++;
+    try {
+      const saved = await client.setBufferingPolicy(enabled);
+      setParallel(saved.enabled);
+      pushToast('ok', saved.enabled ? 'Parallel buffering allowed.' : 'Single video download enforced.');
+    } catch (err) {
+      if (err instanceof AdminApiError && err.status === 401) onUnauthorized();
+      else setPolicyError('Could not save the buffering policy. Refresh to check the current setting.');
+    } finally {
+      policyRevision.current++;
+      setSavingPolicy(false);
+    }
+  }
 
   const tierCounts = useMemo(() => countStreamsByTier(streams), [streams]);
   const filteredStreams = useMemo(
@@ -145,23 +166,30 @@ export function PlaybackPage({
         setError(null);
       }
       try {
-        const [activeSettled, diagSettled] = await Promise.allSettled([
+        const revision = policyRevision.current;
+        const [activeSettled, diagSettled, policySettled] = await Promise.allSettled([
           client.listActivePlayback(),
           client.getPlaybackDiagnostics(50),
+          client.getBufferingPolicy(),
         ]);
 
-        if (
-          (activeSettled.status === 'rejected' &&
-            activeSettled.reason instanceof AdminApiError &&
-            activeSettled.reason.status === 401) ||
-          (diagSettled.status === 'rejected' &&
-            diagSettled.reason instanceof AdminApiError &&
-            diagSettled.reason.status === 401)
-        ) {
+        if ([activeSettled, diagSettled, policySettled].some((result) =>
+          result.status === 'rejected' && result.reason instanceof AdminApiError && result.reason.status === 401,
+        )) {
           onUnauthorized();
           return;
         }
 
+        // An in-flight refresh must not revert a newer administrative change.
+        if (revision === policyRevision.current && revision % 2 === 0) {
+          if (policySettled.status === 'fulfilled') {
+            setParallel(policySettled.value.enabled);
+            setPolicyError('');
+          } else {
+            setPolicyError('Buffering policy unavailable. Refresh to try again.');
+            setParallel(null);
+          }
+        }
         if (activeSettled.status === 'fulfilled') {
           hasLoadedRef.current = true;
           setStreams(activeSettled.value.streams);
@@ -304,6 +332,25 @@ export function PlaybackPage({
 
       {error && <div className="alert alert-err" role="alert">{error}</div>}
       {notice && <div className="alert alert-ok" role="status">{notice}</div>}
+
+      <section className="panel" aria-label="Video buffering policy">
+        <div className="panel-header">
+          <div>
+            <h2 className="panel-title">Parallel video buffering</h2>
+            <p className="panel-subtitle">
+              Allow up to four simultaneous video downloads per playback. Turn off to enforce one,
+              regardless of saved player preferences. In-flight requests can finish.
+            </p>
+          </div>
+          <label className="checkbox-row">
+            <input type="checkbox" role="switch" aria-label="Allow parallel video buffering"
+              checked={parallel === true} disabled={parallel === null || savingPolicy}
+              onChange={(event) => void savePolicy(event.target.checked)} />
+            <span>{savingPolicy ? 'Saving…' : parallel === null ? '—' : parallel ? 'Allowed' : 'Single only'}</span>
+          </label>
+        </div>
+        {policyError && <div className="alert alert-err" role="alert">{policyError}</div>}
+      </section>
 
       <div className="panel">
         <div className="panel-header">

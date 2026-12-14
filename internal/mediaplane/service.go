@@ -14,6 +14,7 @@ import (
 
 	"github.com/moooyo/goby/internal/core/media"
 	"github.com/moooyo/goby/internal/core/playback"
+	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/cmaf/hls"
 	"github.com/moooyo/goby/internal/kernel/ticket"
@@ -214,6 +215,7 @@ type MediaIndexBuilder = media.MediaIndexBuilder
 
 // Config configures a protocol-neutral mediaplane Service.
 type Config struct {
+	BufferingPolicy     *playstate.BufferingPolicy
 	Signer              *ticket.Signer
 	Revocations         RevocationChecker
 	Assets              AssetResolver
@@ -237,6 +239,8 @@ type Config struct {
 // invoked directly in-process by protocol adapters (compat/emby, compat/plex)
 // with zero HTTP 302 redirects, or mounted at /media/v1/ via Handler().
 type Service struct {
+	buffering   *playstate.BufferingPolicy
+	downloads   downloadLimiter
 	signer      *ticket.Signer
 	revocations RevocationChecker
 	assets      AssetResolver
@@ -296,6 +300,7 @@ func NewService(cfg Config) (*Service, error) {
 		nowFn = time.Now
 	}
 	return &Service{
+		buffering:      cfg.BufferingPolicy,
 		signer:         cfg.Signer,
 		revocations:    cfg.Revocations,
 		assets:         cfg.Assets,

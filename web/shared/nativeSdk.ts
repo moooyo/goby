@@ -259,6 +259,7 @@ export interface ClientCapability {
   client_wasm_audio_codecs?: string[];
   prefer_cmaf_hls?: boolean;
   prefer_parallel_buffering?: boolean;
+  supports_direct_ranges?: boolean;
   require_audio_selection?: boolean;
 }
 
@@ -279,6 +280,7 @@ export interface CapabilityFeatures {
 }
 
 export interface CapabilitiesResponse {
+  parallel_limit?: number;
   api_version: string;
   media_base_path: string;
   ticket_query_param: string;
@@ -386,6 +388,7 @@ export interface NativeStreamManifestDTO {
 }
 
 export interface PlaybackSessionResponse {
+  parallel_limit?: number;
   playback_id: string;
   intent_revision: number;
   plan_revision: number;

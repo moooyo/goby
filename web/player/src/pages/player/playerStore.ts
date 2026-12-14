@@ -8,6 +8,7 @@ import {
 } from '../../lib/api.ts';
 import { BifThumbnailCache, parseBif } from '../../lib/bif.ts';
 import { buildClientCapability } from '../../lib/capabilities.ts';
+import { supportsDirectRanges } from '../../lib/directRange.ts';
 import { secondsToMs } from '../../lib/format.ts';
 import { detectNativeMseEngine } from '../../lib/mediaframe/msePlayer.ts';
 import {
@@ -1349,8 +1350,12 @@ export class PlayerController {
     });
 
     if (this.directFailed) capability.prefer_cmaf_hls = true;
-    if (this.prefs.parallel_downloads > 1 && this.deps.supportsMseHls()) {
-      capability.prefer_parallel_buffering = true;
+    if (this.prefs.parallel_downloads > 1) {
+      const ranges = supportsDirectRanges();
+      if (ranges || this.deps.supportsMseHls()) {
+        capability.prefer_parallel_buffering = true;
+        capability.supports_direct_ranges = ranges;
+      }
     }
     if (this.rejectedWasm.size && capability.client_wasm_audio_codecs) {
       capability.client_wasm_audio_codecs = capability.client_wasm_audio_codecs.filter((name) => !this.rejectedWasm.has(name));

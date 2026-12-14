@@ -655,8 +655,11 @@ func (f *SessionFacade) planCandidate(
 	shadowTier := DeliveryTier("")
 	// Prefer independent requests only if the alternative is a pure remux.
 	// A buffering preference must never turn direct playback into a transcode.
-	preferRemux := (f.rollout.PreferWebRemux && clientCap.RequireAudioSelection) ||
-		(clientCap.PreferParallelBuffering && desc.Video != nil)
+	preferRemux := f.rollout.PreferWebRemux && clientCap.RequireAudioSelection
+	if clientCap.PreferParallelBuffering && desc.Video != nil {
+		// A supported native Range bridge can parallelize a direct file without remuxing.
+		preferRemux = !clientCap.SupportsDirectRanges
+	}
 	if err == nil && preferRemux && plan.Tier == TierDirectPlay && slices.Contains(clientCap.Containers, "cmaf") {
 		input.Client.PreferCMAFHLS = true
 		if remux, e := Plan(input); e == nil && remux.Tier == TierCMAFRemux {

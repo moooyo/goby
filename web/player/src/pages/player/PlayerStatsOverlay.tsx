@@ -4,11 +4,13 @@ import {
   probeVideoHardwareDecode,
   type HardwareDecodeReport,
 } from '../../lib/hardwareDecode.ts';
+import type { DownloadMeter } from '../../lib/downloadMeter.ts';
 import { collectPlaybackStats, type PlaybackStatsSnapshot } from '../../lib/playerStats.ts';
 import { Icon } from '../../components/Icons';
 import { blurOnPointerClick } from './types.ts';
 
 export interface PlayerStatsOverlayProps {
+  readonly meter: DownloadMeter;
   readonly open: boolean;
   readonly videoRef: RefObject<HTMLVideoElement | null>;
   readonly session: PlaybackSessionResponse | null;
@@ -20,6 +22,7 @@ export interface PlayerStatsOverlayProps {
 
 export const PlayerStatsOverlay = memo(function PlayerStatsOverlay({
   open,
+  meter,
   videoRef,
   session,
   selectedAudioIdx,
@@ -143,6 +146,8 @@ export const PlayerStatsOverlay = memo(function PlayerStatsOverlay({
         <dd>{stats.subtitleLabel}</dd>
         <dt>Bitrate</dt>
         <dd>{stats.bitrateLabel} · {stats.playbackRateLabel}</dd>
+        <dt>Download</dt>
+        <dd>{meter.label()}</dd>
         <dt>Buffer</dt>
         <dd>{stats.bufferAheadLabel}</dd>
         <dt>Frames</dt>

@@ -91,7 +91,9 @@ export interface PlaybackClientCapability {
   client_vobsub?: boolean;
   client_vtt?: boolean;
   prefer_cmaf_hls?: boolean;
-  /** Prefer independent video segments over native file playback only when remuxing without conversion is possible. */
+  /** The browser can parallelize a native file using validated single byte ranges. */
+  supports_direct_ranges?: boolean;
+  /** Prefer parallel file ranges or independent video segments without forcing conversion. */
   prefer_parallel_buffering?: boolean;
   require_audio_selection?: boolean;
 }
@@ -146,6 +148,8 @@ export interface PlaybackMarker {
 }
 
 export interface PlaybackSessionResponse {
+  /** Authoritative upper bound on video concurrency for this viewing. */
+  parallel_limit?: number;
   session_id?: number;
   playback_id: string;
   intent_revision: number;
@@ -742,7 +746,9 @@ export interface V1Operations {
     method: 'GET';
     path: '/api/v1/playback/capabilities';
     responses: {
-      200: unknown;
+      200: {
+        parallel_limit?: number;
+      };
     };
   };
   /** 1-RTT playback negotiation across Tier 0/1/2/3 returning signed /media/v1 URLs */

@@ -125,6 +125,7 @@ type Node struct {
 	workers       *compute.WorkerRegistry
 	scheduler     *compute.Scheduler
 	mediaPlane    *mediaplane.Service
+	buffering     *playstate.BufferingPolicy
 
 	busEpochResets atomic.Int64
 
@@ -380,15 +381,23 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	}
 	jobsRunner := jobs.NewRunner(jobQueue, eventBus, jobsCfg)
 
+	policyCtx, cancelPolicy := context.WithTimeout(context.Background(), 10*time.Second)
+	buffering, err := playstate.NewBufferingPolicy(policyCtx, deps.Pools.DirectPool(), eventBus)
+	cancelPolicy()
+	if err != nil {
+		return nil, fmt.Errorf("init playback buffering policy: %w", err)
+	}
+	addCleanup(buffering.Close)
 	mediaPlaneSvc, err := mediaplane.NewService(mediaplane.Config{
-		Signer:         signer,
-		Revocations:    identitySvc.RevocationCache(),
-		Assets:         deps.AssetResolver,
-		Segments:       segments,
-		Blobs:          blobs,
-		SharedFonts:    sharedFonts,
-		Transcoder:     transcodeAdapter,
-		GridDurationMS: cfg.TranscodeGridMS,
+		BufferingPolicy: buffering,
+		Signer:          signer,
+		Revocations:     identitySvc.RevocationCache(),
+		Assets:          deps.AssetResolver,
+		Segments:        segments,
+		Blobs:           blobs,
+		SharedFonts:     sharedFonts,
+		Transcoder:      transcodeAdapter,
+		GridDurationMS:  cfg.TranscodeGridMS,
 		OnIndexMiss: handlers.OnIndexMiss(handlers.Deps{
 			Runner: jobsRunner, Logger: logger, NodeID: cfg.NodeID, Blobs: blobs, MediaIndexStore: deps.MediaIndexStore,
 			AssetResolver: deps.AssetResolver, Catalog: catalogSvc, EventBus: eventBus,
@@ -474,19 +483,20 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	})
 
 	adminAPIHandler := adminapi.NewHandler(adminapi.Config{
-		NodeID:        cfg.NodeID,
-		Logger:        logger,
-		MetricsToken:  cfg.MetricsToken,
-		WebhookToken:  cfg.WebhookToken,
-		Identity:      identitySvc,
-		Playstate:     playstateSvc,
-		Workers:       workers,
-		Jobs:          jobsRunner,
-		JobsQueue:     jobQueue,
-		Metadata:      adminapi.NewMetadataAdmin(metadataSvc),
-		ExportBlobs:   blobs,
-		IdentityGraph: adminapi.NewIdentityGraphAdmin(catalogSvc),
-		Libraries:     deps.LibraryAdmin,
+		BufferingPolicy: buffering,
+		NodeID:          cfg.NodeID,
+		Logger:          logger,
+		MetricsToken:    cfg.MetricsToken,
+		WebhookToken:    cfg.WebhookToken,
+		Identity:        identitySvc,
+		Playstate:       playstateSvc,
+		Workers:         workers,
+		Jobs:            jobsRunner,
+		JobsQueue:       jobQueue,
+		Metadata:        adminapi.NewMetadataAdmin(metadataSvc),
+		ExportBlobs:     blobs,
+		IdentityGraph:   adminapi.NewIdentityGraphAdmin(catalogSvc),
+		Libraries:       deps.LibraryAdmin,
 		OnLibraryDeleted: func(libraryID int64) {
 			catalogSvc.RemoveLibrary(libraryID)
 		},
@@ -594,6 +604,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		workers:        workers,
 		scheduler:      scheduler,
 		mediaPlane:     mediaPlaneSvc,
+		buffering:      buffering,
 		apiV1:          apiV1Handler,
 		embyAdapter:    embyAdapter,
 		primaryHandler: primaryHandler,
