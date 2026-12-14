@@ -7,7 +7,22 @@ export default defineConfig({
   plugins: [react()],
   base: '/',
   optimizeDeps: { exclude: ['jassub'] },
-  build: { outDir: 'dist', assetsInlineLimit: 0 },
+  build: {
+    outDir: 'dist',
+    assetsInlineLimit: 0,
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            {
+              name: 'react-vendor',
+              test: /node_modules[\\/](react|react-dom|scheduler)[\\/]/,
+            },
+          ],
+        },
+      },
+    },
+  },
   server: {
     port: 5174,
     strictPort: true,

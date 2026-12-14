@@ -1,4 +1,14 @@
-import { Component, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import {
+  Component,
+  Suspense,
+  lazy,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
 import {
   api,
   type ItemSummary,
@@ -19,15 +29,51 @@ import {
   serializeItemSeasonQuery,
 } from './lib/routeQuery.ts';
 import { Icon } from './components/Icons';
-import { MusicPlayerBar } from './components/MusicPlayerBar';
-import { LoginPage } from './pages/LoginPage';
-import { HomePage } from './pages/HomePage';
-import { LibraryPage } from './pages/LibraryPage';
-import { DetailPage } from './pages/DetailPage';
-import { SearchPage } from './pages/SearchPage';
-import { PlayerPage } from './pages/PlayerPage';
-import { CollectionsPage } from './pages/CollectionsPage';
-import { SettingsPage } from './pages/SettingsPage';
+
+const MusicPlayerBar = lazy(() =>
+  import('./components/MusicPlayerBar').then((m) => ({ default: m.MusicPlayerBar })),
+);
+const LoginPage = lazy(() =>
+  import('./pages/LoginPage').then((m) => ({ default: m.LoginPage })),
+);
+const HomePage = lazy(() =>
+  import('./pages/HomePage').then((m) => ({ default: m.HomePage })),
+);
+const LibraryPage = lazy(() =>
+  import('./pages/LibraryPage').then((m) => ({ default: m.LibraryPage })),
+);
+const DetailPage = lazy(() =>
+  import('./pages/DetailPage').then((m) => ({ default: m.DetailPage })),
+);
+const SearchPage = lazy(() =>
+  import('./pages/SearchPage').then((m) => ({ default: m.SearchPage })),
+);
+const PlayerPage = lazy(() =>
+  import('./pages/PlayerPage').then((m) => ({ default: m.PlayerPage })),
+);
+const CollectionsPage = lazy(() =>
+  import('./pages/CollectionsPage').then((m) => ({ default: m.CollectionsPage })),
+);
+const SettingsPage = lazy(() =>
+  import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage })),
+);
+
+function RouteLoadingFallback({ fullScreen = false }: { fullScreen?: boolean }) {
+  if (fullScreen) {
+    return (
+      <section className="player-shell" aria-busy="true" aria-label="Loading player">
+        <div className="page-state">
+          <span className="spinner" />
+        </div>
+      </section>
+    );
+  }
+  return (
+    <section className="page-state" aria-busy="true" aria-label="Loading page">
+      <span className="spinner" />
+    </section>
+  );
+}
 
 type Route =
   | { page: 'home' }
@@ -515,12 +561,14 @@ export function App() {
   if (!session) {
     return (
       <ErrorBoundary>
-        <LoginPage
-          onAuthenticated={(next) => {
-            setSession(next);
-            navigate({ page: 'home' });
-          }}
-        />
+        <Suspense fallback={<RouteLoadingFallback />}>
+          <LoginPage
+            onAuthenticated={(next) => {
+              setSession(next);
+              navigate({ page: 'home' });
+            }}
+          />
+        </Suspense>
         {toast && (
           <div className="toast" role="status">
             {toast}
@@ -633,98 +681,104 @@ export function App() {
           hasVisibleMusicBar ? 'app-main--has-music-bar' : ''
         }`}
       >
-        {route.page === 'home' && (
-          <HomePage
-            revision={revision}
-            onViewsLoaded={setViews}
-            onOpenLibrary={openLibrary}
-            onOpenItem={openItem}
-            onPlayItem={playSummary}
-          />
-        )}
+        <Suspense fallback={<RouteLoadingFallback fullScreen={route.page === 'play'} />}>
+          {route.page === 'home' && (
+            <HomePage
+              revision={revision}
+              onViewsLoaded={setViews}
+              onOpenLibrary={openLibrary}
+              onOpenItem={openItem}
+              onPlayItem={playSummary}
+            />
+          )}
 
-        {route.page === 'library' && (
-          <LibraryPage
-            libraryId={route.id}
-            library={activeLibrary}
-            routeQuery={route.query}
-            revision={revision}
-            onQueryChange={replaceLibraryQuery}
-            onOpenItem={openItem}
-            onPlayItem={playSummary}
-          />
-        )}
+          {route.page === 'library' && (
+            <LibraryPage
+              libraryId={route.id}
+              library={activeLibrary}
+              routeQuery={route.query}
+              revision={revision}
+              onQueryChange={replaceLibraryQuery}
+              onOpenItem={openItem}
+              onPlayItem={playSummary}
+            />
+          )}
 
-        {route.page === 'collections' && (
-          <CollectionsPage
-            collectionId={route.id}
-            currentUserId={session.user.id}
-            isAdmin={session.user.role === 'admin'}
-            revision={revision}
-            onOpenCollection={(id) => navigate({ page: 'collections', id })}
-            onBackToList={() => navigate({ page: 'collections' })}
-            onOpenItem={openItem}
-            onPlayItem={playSummary}
-            onNotify={notify}
-          />
-        )}
+          {route.page === 'collections' && (
+            <CollectionsPage
+              collectionId={route.id}
+              currentUserId={session.user.id}
+              isAdmin={session.user.role === 'admin'}
+              revision={revision}
+              onOpenCollection={(id) => navigate({ page: 'collections', id })}
+              onBackToList={() => navigate({ page: 'collections' })}
+              onOpenItem={openItem}
+              onPlayItem={playSummary}
+              onNotify={notify}
+            />
+          )}
 
-        {route.page === 'item' && (
-          <DetailPage
-            itemId={route.id}
-            initialSeasonId={route.seasonId}
-            revision={revision}
-            allowDownload={Boolean(session.user.allow_download)}
-            isAdmin={session.user.role === 'admin'}
-            onBack={goBack}
-            onSeasonChange={replaceItemSeason}
-            onOpenItem={openItem}
-            onPlayItem={playById}
-            onPlayTracks={playTracks}
-            onEnqueueTrack={enqueueTrack}
-            onStateChanged={bumpRevision}
-            onNotify={notify}
-          />
-        )}
+          {route.page === 'item' && (
+            <DetailPage
+              itemId={route.id}
+              initialSeasonId={route.seasonId}
+              revision={revision}
+              allowDownload={Boolean(session.user.allow_download)}
+              isAdmin={session.user.role === 'admin'}
+              onBack={goBack}
+              onSeasonChange={replaceItemSeason}
+              onOpenItem={openItem}
+              onPlayItem={playById}
+              onPlayTracks={playTracks}
+              onEnqueueTrack={enqueueTrack}
+              onStateChanged={bumpRevision}
+              onNotify={notify}
+            />
+          )}
 
-        {route.page === 'search' && (
-          <SearchPage
-            routeQuery={route.query}
-            onQueryChange={replaceSearchQuery}
-            onOpenItem={openItem}
-            onPlayItem={playSummary}
-          />
-        )}
+          {route.page === 'search' && (
+            <SearchPage
+              routeQuery={route.query}
+              onQueryChange={replaceSearchQuery}
+              onOpenItem={openItem}
+              onPlayItem={playSummary}
+            />
+          )}
 
-        {route.page === 'settings' && (
-          <SettingsPage session={session} onBack={goBack} onNotify={notify} />
-        )}
+          {route.page === 'settings' && (
+            <SettingsPage session={session} onBack={goBack} onNotify={notify} />
+          )}
 
-        {route.page === 'play' && (
-          <PlayerPage
-            key="player-page"
-            itemId={route.id}
-            assetId={route.assetId}
-            restart={route.restart}
-            prefs={userPrefs}
-            onUpdatePrefs={updateUserPrefs}
-            onExit={goBack}
-            onPlayItem={playById}
-            onStateChanged={bumpRevision}
-            onNotify={notify}
-          />
-        )}
+          {route.page === 'play' && (
+            <PlayerPage
+              key="player-page"
+              itemId={route.id}
+              assetId={route.assetId}
+              restart={route.restart}
+              prefs={userPrefs}
+              onUpdatePrefs={updateUserPrefs}
+              onExit={goBack}
+              onPlayItem={playById}
+              onStateChanged={bumpRevision}
+              onNotify={notify}
+            />
+          )}
+        </Suspense>
       </main>
 
-      <MusicPlayerBar
-        queue={audioQueue}
-        suspended={route.page === 'play'}
-        onChangeQueue={setAudioQueue}
-        onClearQueue={() => setAudioQueue(EMPTY_AUDIO_QUEUE)}
-        onOpenItem={openItem}
-        onStateChanged={bumpRevision}
-        onNotify={notify}
-      />
+      {audioQueue.items.length > 0 && (
+        <Suspense fallback={null}>
+          <MusicPlayerBar
+            queue={audioQueue}
+            suspended={route.page === 'play'}
+            onChangeQueue={setAudioQueue}
+            onClearQueue={() => setAudioQueue(EMPTY_AUDIO_QUEUE)}
+            onOpenItem={openItem}
+            onStateChanged={bumpRevision}
+            onNotify={notify}
+          />
+        </Suspense>
+      )}
 
       {toast && (
         <div
