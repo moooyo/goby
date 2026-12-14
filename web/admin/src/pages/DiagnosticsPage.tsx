@@ -293,6 +293,28 @@ export function DiagnosticsPage({
     }
   }
 
+  async function handleReimportSidecars(entry: MediaDiagnosticEntry) {
+    if (!entry.item_id || entry.item_id <= 0) {
+      return;
+    }
+    const key = `sidecar:${entry.item_id}`;
+    markBusy(key);
+    try {
+      const res = await client.reimportItemSidecars(entry.item_id);
+      const label = entry.title ? `"${entry.title}"` : `item #${entry.item_id}`;
+      pushToast('ok', `Queued local sidecar import job #${res.job_id} for ${label}.`);
+      void loadDiagnostics({ silent: true });
+    } catch (err: unknown) {
+      if (err instanceof AdminApiError && err.status === 401) {
+        onUnauthorized();
+        return;
+      }
+      pushToast('err', err instanceof Error ? err.message : 'Failed to enqueue local sidecar import.');
+    } finally {
+      clearBusy(key);
+    }
+  }
+
   async function handleReprobeAsset(entry: MediaDiagnosticEntry) {
     if (!entry.asset_id || entry.asset_id <= 0) {
       return;
@@ -593,6 +615,7 @@ export function DiagnosticsPage({
                 busyActionKeys={busyActionKeys}
                 onOpenMetadata={onOpenMetadata}
                 onAutoScrape={(entry) => void handleAutoScrape(entry)}
+                onReimportSidecars={(entry) => void handleReimportSidecars(entry)}
               />
             )}
 

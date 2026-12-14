@@ -280,6 +280,9 @@ func RegisterAll(deps Deps) {
 			if !errors.Is(err, metadata.ErrNotFound) {
 				return err
 			}
+			if payload.SidecarOnly {
+				return nil
+			}
 			return runOnlineScrape(ctx, payload, target.Kind)
 		}
 		return nil

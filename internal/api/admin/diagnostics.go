@@ -138,13 +138,25 @@ type RescrapeItemResponse struct {
 	Enqueued  bool   `json:"enqueued"`
 }
 
-// MediaDiagnosticsAdmin abstracts media health inspection, probe retry, and item rescrape
-// orchestration without coupling adminapi to SQL or concrete storage implementations.
+// ReimportSidecarsResponse is returned by POST /admin/v1/items/{itemId}/reimport-sidecars (202 Accepted).
+type ReimportSidecarsResponse struct {
+	ItemID    int64  `json:"item_id"`
+	LibraryID int64  `json:"library_id"`
+	RelPath   string `json:"rel_path,omitempty"`
+	JobID     int64  `json:"job_id"`
+	Kind      string `json:"kind"`
+	Enqueued  bool   `json:"enqueued"`
+}
+
+// MediaDiagnosticsAdmin abstracts media health inspection, probe retry, online
+// item rescrape, and explicit local sidecar re-import orchestration without
+// coupling adminapi to SQL or concrete storage implementations.
 type MediaDiagnosticsAdmin interface {
 	QueryMediaDiagnostics(ctx context.Context, filter MediaDiagnosticsFilter) (MediaDiagnosticsReport, error)
 	ReprobeAsset(ctx context.Context, assetID int64) (ReprobeAssetResponse, error)
 	ReprobeLibrary(ctx context.Context, libraryID int64, scope string, limit int) (ReprobeLibraryResponse, error)
 	RescrapeItem(ctx context.Context, itemID int64) (RescrapeItemResponse, error)
+	ReimportItemSidecars(ctx context.Context, itemID int64) (ReimportSidecarsResponse, error)
 }
 
 func (h *Handler) handleMediaDiagnostics(w http.ResponseWriter, r *http.Request, _ identity.Principal) {
@@ -355,6 +367,31 @@ func (h *Handler) handleRescrapeItem(w http.ResponseWriter, r *http.Request, pri
 
 	writeJSON(w, http.StatusAccepted, resp)
 	h.audit(w, r, principal, "item.rescrape", target, http.StatusAccepted)
+}
+
+func (h *Handler) handleReimportItemSidecars(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+	if h.mediaDiagnostics == nil {
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "media diagnostics unavailable")
+		h.audit(w, r, principal, "item.reimport_sidecars", "", http.StatusServiceUnavailable)
+		return
+	}
+	itemID, ok := parsePositiveID(r.PathValue("itemId"))
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid_request", "invalid itemId")
+		h.audit(w, r, principal, "item.reimport_sidecars", "", http.StatusBadRequest)
+		return
+	}
+	target := fmt.Sprintf("item:%d", itemID)
+
+	resp, err := h.mediaDiagnostics.ReimportItemSidecars(r.Context(), itemID)
+	if err != nil {
+		status := writeMediaDiagnosticsError(w, err, "failed to enqueue local sidecar re-import")
+		h.audit(w, r, principal, "item.reimport_sidecars", target, status)
+		return
+	}
+
+	writeJSON(w, http.StatusAccepted, resp)
+	h.audit(w, r, principal, "item.reimport_sidecars", target, http.StatusAccepted)
 }
 
 func writeMediaDiagnosticsError(w http.ResponseWriter, err error, fallbackMsg string) int {

@@ -143,15 +143,25 @@ func TestNodeMediaDiagnosticsAdapterActions(t *testing.T) {
 		t.Fatalf("unexpected RescrapeItem response: %+v", rResp)
 	}
 
+	// 3b. ReimportItemSidecars explicitly enqueues sidecar_import with SidecarHintsKnown=false and SidecarOnly=true.
+	scResp, err := adapter.ReimportItemSidecars(ctx, 88)
+	if err != nil {
+		t.Fatalf("ReimportItemSidecars: %v", err)
+	}
+	if scResp.ItemID != 88 || !scResp.Enqueued || scResp.Kind != jobs.KindSidecarImport {
+		t.Fatalf("unexpected ReimportItemSidecars response: %+v", scResp)
+	}
+
 	queued, err := q.ListRecent(ctx, 20, jobs.StateQueued, "")
 	if err != nil {
 		t.Fatalf("ListRecent: %v", err)
 	}
-	if len(queued) != 4 {
-		t.Fatalf("expected 4 queued jobs (3 build_media_index + 1 metadata_scrape), got %d", len(queued))
+	if len(queued) != 5 {
+		t.Fatalf("expected 5 queued jobs (3 build_media_index + 1 metadata_scrape + 1 sidecar_import), got %d", len(queued))
 	}
 
 	foundRescrape := false
+	foundSidecar := false
 	foundAsset55 := false
 	for _, j := range queued {
 		switch j.Kind {
@@ -162,6 +172,14 @@ func TestNodeMediaDiagnosticsAdapterActions(t *testing.T) {
 			}
 			if p.ItemID == 88 && p.SidecarHintsKnown && p.SeriesTitle == "Dark" && p.ReleaseYear == 2017 && p.RelPath == "TV/Dark/Season 01/S01E01.mkv" {
 				foundRescrape = true
+			}
+		case jobs.KindSidecarImport:
+			var p ingest.MetadataImportPayload
+			if err := json.Unmarshal(j.Payload, &p); err != nil {
+				t.Fatalf("unmarshal sidecar_import payload: %v", err)
+			}
+			if p.ItemID == 88 && !p.SidecarHintsKnown && p.SidecarOnly && p.SeriesTitle == "Dark" && p.RelPath == "TV/Dark/Season 01/S01E01.mkv" {
+				foundSidecar = true
 			}
 		case jobs.KindBuildMediaIndex:
 			var p ingest.BuildMediaIndexPayload
@@ -175,6 +193,9 @@ func TestNodeMediaDiagnosticsAdapterActions(t *testing.T) {
 	}
 	if !foundRescrape {
 		t.Fatalf("did not find expected metadata_scrape payload in queued jobs")
+	}
+	if !foundSidecar {
+		t.Fatalf("did not find expected sidecar_import payload in queued jobs")
 	}
 	if !foundAsset55 {
 		t.Fatalf("did not find expected build_media_index payload for asset 55")
@@ -203,9 +224,20 @@ func TestNodeMediaDiagnosticsAdapterActions(t *testing.T) {
 	if _, err := adapter.ReprobeLibrary(ctx, 999, "failed", 10); !errors.Is(err, adminapi.ErrDiagnosticTargetNotFound) {
 		t.Fatalf("expected ErrDiagnosticTargetNotFound, got %v", err)
 	}
+	// Empty rel_path rejects local sidecar re-import cleanly.
+	origRelPath := store.rescrapeTarget.RelPath
+	store.rescrapeTarget.RelPath = ""
+	if _, err := adapter.ReimportItemSidecars(ctx, 88); !errors.Is(err, adminapi.ErrInvalidMediaDiagnosticsRequest) {
+		t.Fatalf("expected ErrInvalidMediaDiagnosticsRequest for empty rel_path, got %v", err)
+	}
+	store.rescrapeTarget.RelPath = origRelPath
+
 	store.rescrapeErr = catalog.ErrNotFound
 	if _, err := adapter.RescrapeItem(ctx, 999); !errors.Is(err, adminapi.ErrDiagnosticTargetNotFound) {
 		t.Fatalf("expected ErrDiagnosticTargetNotFound, got %v", err)
+	}
+	if _, err := adapter.ReimportItemSidecars(ctx, 999); !errors.Is(err, adminapi.ErrDiagnosticTargetNotFound) {
+		t.Fatalf("expected ErrDiagnosticTargetNotFound for ReimportItemSidecars, got %v", err)
 	}
 
 	// 5. QueryMediaDiagnostics report conversion preserves summary and slices.

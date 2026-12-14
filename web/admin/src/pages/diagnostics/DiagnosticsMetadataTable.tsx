@@ -6,6 +6,7 @@ export interface DiagnosticsMetadataTableProps {
   busyActionKeys: ReadonlySet<string>;
   onOpenMetadata: (itemId: number) => void;
   onAutoScrape: (entry: MediaDiagnosticEntry) => void;
+  onReimportSidecars: (entry: MediaDiagnosticEntry) => void;
 }
 
 export function DiagnosticsMetadataTable({
@@ -13,6 +14,7 @@ export function DiagnosticsMetadataTable({
   busyActionKeys,
   onOpenMetadata,
   onAutoScrape,
+  onReimportSidecars,
 }: DiagnosticsMetadataTableProps) {
   return (
     <table className="data-table">
@@ -28,6 +30,7 @@ export function DiagnosticsMetadataTable({
         {items.map((entry, idx) => {
           const rowKey = `meta-${entry.item_id ?? idx}-${entry.asset_id ?? idx}`;
           const scrapeBusy = busyActionKeys.has(`rescrape:${entry.item_id}`);
+          const sidecarBusy = busyActionKeys.has(`sidecar:${entry.item_id}`);
           return (
             <tr key={rowKey}>
               <td>
@@ -86,6 +89,15 @@ export function DiagnosticsMetadataTable({
                     onClick={() => onAutoScrape(entry)}
                   >
                     {scrapeBusy ? 'Queuing...' : 'Auto-Scrape'}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    title="Re-read local .nfo / .goby.json / artwork sidecars from media storage"
+                    disabled={!entry.item_id || entry.item_id <= 0 || !entry.rel_path || sidecarBusy}
+                    onClick={() => onReimportSidecars(entry)}
+                  >
+                    {sidecarBusy ? 'Queuing...' : 'Read Sidecars'}
                   </button>
                 </div>
               </td>

@@ -1046,6 +1046,42 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
+  /admin/v1/items/{itemId}/reimport-sidecars:
+    post:
+      operationId: reimportCatalogItemSidecars
+      summary: Enqueue a background sidecar_import job to explicitly re-read local sidecar metadata and artwork from media storage
+      parameters:
+        - name: itemId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '202':
+          description: Local sidecar re-import job queued
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReimportSidecarsResponse'
+        '400':
+          description: Invalid itemId or item has no associated media file path
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '404':
+          description: Catalog item not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '503':
+          description: Media diagnostics unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
   /admin/v1/security/rotate-keys:
     post:
       operationId: rotateSecurityKeys
@@ -2161,6 +2197,25 @@ components:
         kind:
           type: string
     RescrapeItemResponse:
+      type: object
+      required: [item_id, library_id, job_id, kind, enqueued]
+      properties:
+        item_id:
+          type: integer
+          format: int64
+        library_id:
+          type: integer
+          format: int64
+        rel_path:
+          type: string
+        job_id:
+          type: integer
+          format: int64
+        kind:
+          type: string
+        enqueued:
+          type: boolean
+    ReimportSidecarsResponse:
       type: object
       required: [item_id, library_id, job_id, kind, enqueued]
       properties:

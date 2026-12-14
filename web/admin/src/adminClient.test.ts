@@ -1154,6 +1154,19 @@ test('AdminClient covers media diagnostics, asset/library reprobe, and item resc
         },
       };
     }
+    if (call.method === 'POST' && call.url === '/admin/v1/items/42/reimport-sidecars') {
+      return {
+        status: 202,
+        body: {
+          item_id: 42,
+          library_id: 5,
+          rel_path: 'Movies/Unmatched.mkv',
+          job_id: 803,
+          kind: 'sidecar_import',
+          enqueued: true,
+        },
+      };
+    }
     return { status: 404 };
   });
 
@@ -1195,6 +1208,12 @@ test('AdminClient covers media diagnostics, asset/library reprobe, and item resc
   assert.equal(calls[4].method, 'POST');
   assert.equal(calls[4].url, '/admin/v1/items/42/rescrape');
 
+  const itemSidecar = await client.reimportItemSidecars(42);
+  assert.equal(itemSidecar.job_id, 803);
+  assert.equal(itemSidecar.kind, 'sidecar_import');
+  assert.equal(calls[5].method, 'POST');
+  assert.equal(calls[5].url, '/admin/v1/items/42/reimport-sidecars');
+
   await assert.rejects(
     () => client.getMediaDiagnostics({ libraryId: 0 }),
     (err: unknown) => err instanceof AdminApiError && err.status === 400,
@@ -1211,7 +1230,11 @@ test('AdminClient covers media diagnostics, asset/library reprobe, and item resc
     () => client.rescrapeItem(0),
     (err: unknown) => err instanceof AdminApiError && err.status === 400,
   );
-  assert.equal(calls.length, 5);
+  await assert.rejects(
+    () => client.reimportItemSidecars(0),
+    (err: unknown) => err instanceof AdminApiError && err.status === 400,
+  );
+  assert.equal(calls.length, 6);
 });
 
 test('AdminClient covers uploadItemArtwork and deleteItemArtwork endpoints', async () => {

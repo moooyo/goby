@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/catalog/diagnostics"
@@ -212,6 +213,55 @@ func (a *mediaDiagnosticsAdminAdapter) RescrapeItem(
 		RelPath:   target.RelPath,
 		JobID:     jobID,
 		Kind:      jobs.KindMetadataScrape,
+		Enqueued:  inserted,
+	}, nil
+}
+
+func (a *mediaDiagnosticsAdminAdapter) ReimportItemSidecars(
+	ctx context.Context,
+	itemID int64,
+) (ReimportSidecarsResponse, error) {
+	if a.jobsRunner == nil {
+		return ReimportSidecarsResponse{}, errors.New("diagnostics: job runner unavailable")
+	}
+	target, err := a.store.GetItemRescrapeTarget(ctx, itemID)
+	if err != nil {
+		return ReimportSidecarsResponse{}, mapDiagnosticsError(err)
+	}
+	if strings.TrimSpace(target.RelPath) == "" {
+		return ReimportSidecarsResponse{}, fmt.Errorf("%w: item %d has no media file path for local sidecar import", ErrInvalidMediaDiagnosticsRequest, itemID)
+	}
+
+	payload := ingest.MetadataImportPayload{
+		LibraryID:         target.LibraryID,
+		ItemID:            target.ItemID,
+		CanonicalKey:      target.CanonicalKey,
+		Kind:              target.Kind,
+		RelPath:           target.RelPath,
+		SidecarHintsKnown: false,
+		SidecarOnly:       true,
+		ReleaseYear:       target.ReleaseYear,
+	}
+	if target.Kind == ingest.ItemKindSeries {
+		payload.SeriesTitle = target.Title
+	}
+
+	jobID, inserted, err := a.jobsRunner.Enqueue(ctx, jobs.EnqueueRequest{
+		Kind:        jobs.KindSidecarImport,
+		ResourceKey: fmt.Sprintf("sidecar:item:%d", target.ItemID),
+		Priority:    priorityRescrapeItem,
+		Payload:     payload,
+	})
+	if err != nil {
+		return ReimportSidecarsResponse{}, fmt.Errorf("diagnostics: enqueue sidecar re-import for item %d: %w", itemID, err)
+	}
+
+	return ReimportSidecarsResponse{
+		ItemID:    target.ItemID,
+		LibraryID: target.LibraryID,
+		RelPath:   target.RelPath,
+		JobID:     jobID,
+		Kind:      jobs.KindSidecarImport,
 		Enqueued:  inserted,
 	}, nil
 }

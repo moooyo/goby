@@ -162,6 +162,7 @@ type MetadataImportPayload struct {
 	SidecarPosters    []string          `json:"sidecar_posters,omitempty"`
 	SidecarBackdrops  []string          `json:"sidecar_backdrops,omitempty"`
 	SidecarHintsKnown bool              `json:"sidecar_hints_known,omitempty"`
+	SidecarOnly       bool              `json:"sidecar_only,omitempty"`
 	ExternalIDs       map[string]string `json:"external_ids,omitempty"`
 	SeriesTitle       string            `json:"series_title,omitempty"`
 	ReleaseYear       int               `json:"release_year,omitempty"`

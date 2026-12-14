@@ -513,6 +513,15 @@ export interface RescrapeItemResponse {
   enqueued: boolean;
 }
 
+export interface ReimportSidecarsResponse {
+  item_id: number;
+  library_id: number;
+  rel_path?: string;
+  job_id: number;
+  kind: string;
+  enqueued: boolean;
+}
+
 export interface AdminV1Operations {
   /** Liveness and readiness check */
   getHealthz: {
@@ -1008,6 +1017,20 @@ export interface AdminV1Operations {
       503: ErrorEnvelope;
     };
   };
+  /** Enqueue a background sidecar_import job to explicitly re-read local sidecar metadata and artwork from media storage */
+  reimportCatalogItemSidecars: {
+    method: 'POST';
+    path: '/admin/v1/items/{itemId}/reimport-sidecars';
+    pathParams: {
+      itemId: number;
+    };
+    responses: {
+      202: ReimportSidecarsResponse;
+      400: ErrorEnvelope;
+      404: ErrorEnvelope;
+      503: ErrorEnvelope;
+    };
+  };
   /** Atomically rotate media capability ticket and/or mutual-HMAC worker/peer key rings without downtime */
   rotateSecurityKeys: {
     method: 'POST';
@@ -1071,6 +1094,7 @@ export interface AdminV1Routes {
   'POST /admin/v1/assets/{assetId}/reprobe': AdminV1Operations['reprobeMediaAsset'];
   'POST /admin/v1/libraries/{libraryId}/reprobe': AdminV1Operations['reprobeLibraryAssets'];
   'POST /admin/v1/items/{itemId}/rescrape': AdminV1Operations['rescrapeCatalogItem'];
+  'POST /admin/v1/items/{itemId}/reimport-sidecars': AdminV1Operations['reimportCatalogItemSidecars'];
   'POST /admin/v1/security/rotate-keys': AdminV1Operations['rotateSecurityKeys'];
   'GET /admin/v1/metrics': AdminV1Operations['getAdminMetrics'];
 }

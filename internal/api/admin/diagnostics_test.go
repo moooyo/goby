@@ -36,9 +36,12 @@ type stubMediaDiagnosticsAdmin struct {
 	reprobeLibLimit  int
 	reprobeLibResp   adminapi.ReprobeLibraryResponse
 	reprobeLibErr    error
-	rescrapeItemID   int64
-	rescrapeItemResp adminapi.RescrapeItemResponse
-	rescrapeItemErr  error
+	rescrapeItemID      int64
+	rescrapeItemResp    adminapi.RescrapeItemResponse
+	rescrapeItemErr     error
+	reimportItemID      int64
+	reimportSidecarResp adminapi.ReimportSidecarsResponse
+	reimportSidecarErr  error
 }
 
 func (s *stubMediaDiagnosticsAdmin) QueryMediaDiagnostics(_ context.Context, filter adminapi.MediaDiagnosticsFilter) (adminapi.MediaDiagnosticsReport, error) {
@@ -81,6 +84,16 @@ func (s *stubMediaDiagnosticsAdmin) RescrapeItem(_ context.Context, itemID int64
 		return adminapi.RescrapeItemResponse{}, s.rescrapeItemErr
 	}
 	return s.rescrapeItemResp, nil
+}
+
+func (s *stubMediaDiagnosticsAdmin) ReimportItemSidecars(_ context.Context, itemID int64) (adminapi.ReimportSidecarsResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reimportItemID = itemID
+	if s.reimportSidecarErr != nil {
+		return adminapi.ReimportSidecarsResponse{}, s.reimportSidecarErr
+	}
+	return s.reimportSidecarResp, nil
 }
 
 type diagTestEnv struct {
@@ -179,6 +192,7 @@ func TestMediaDiagnosticsAuthEnforcement(t *testing.T) {
 		{http.MethodPost, "/admin/v1/assets/10/reprobe"},
 		{http.MethodPost, "/admin/v1/libraries/2/reprobe"},
 		{http.MethodPost, "/admin/v1/items/5/rescrape"},
+		{http.MethodPost, "/admin/v1/items/5/reimport-sidecars"},
 	}
 
 	for _, ep := range endpoints {
@@ -209,6 +223,7 @@ func TestMediaDiagnosticsServiceUnavailableWhenNil(t *testing.T) {
 		{http.MethodPost, "/admin/v1/assets/10/reprobe", "asset.reprobe"},
 		{http.MethodPost, "/admin/v1/libraries/2/reprobe", "library.reprobe"},
 		{http.MethodPost, "/admin/v1/items/5/rescrape", "item.rescrape"},
+		{http.MethodPost, "/admin/v1/items/5/reimport-sidecars", "item.reimport_sidecars"},
 	}
 
 	for _, ep := range endpoints {
@@ -542,6 +557,62 @@ func TestPostRescrapeItem(t *testing.T) {
 	// Not found -> 404
 	stub.rescrapeItemErr = adminapi.ErrDiagnosticTargetNotFound
 	rec = doDiagReq(t, env.routes, http.MethodPost, "/admin/v1/items/404/rescrape", env.adminToken, "")
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404, got %d (%s)", rec.Code, rec.Body.String())
+	}
+}
+
+func TestPostReimportItemSidecars(t *testing.T) {
+	stub := &stubMediaDiagnosticsAdmin{
+		reimportSidecarResp: adminapi.ReimportSidecarsResponse{
+			ItemID:    99,
+			LibraryID: 4,
+			RelPath:   "Movies/Arrival (2016)/Arrival.mkv",
+			JobID:     8802,
+			Kind:      jobs.KindSidecarImport,
+			Enqueued:  true,
+		},
+	}
+	env := setupMediaDiagnosticsEnv(t, stub)
+
+	// Success -> 202 + audit
+	rec := doDiagReq(t, env.routes, http.MethodPost, "/admin/v1/items/99/reimport-sidecars", env.adminToken, "")
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if stub.reimportItemID != 99 {
+		t.Fatalf("expected itemID=99, got %d", stub.reimportItemID)
+	}
+	var got adminapi.ReimportSidecarsResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if got.JobID != 8802 || !got.Enqueued || got.Kind != jobs.KindSidecarImport || got.RelPath != "Movies/Arrival (2016)/Arrival.mkv" {
+		t.Fatalf("unexpected response: %+v", got)
+	}
+	logText := env.auditBuf.String()
+	if !strings.Contains(logText, `"action":"item.reimport_sidecars"`) || !strings.Contains(logText, `"target":"item:99"`) || !strings.Contains(logText, `"status":202`) {
+		t.Fatalf("expected item.reimport_sidecars audit log, got: %s", logText)
+	}
+
+	// Invalid itemId -> 400
+	for _, bad := range []string{"/admin/v1/items/0/reimport-sidecars", "/admin/v1/items/-1/reimport-sidecars", "/admin/v1/items/bad/reimport-sidecars"} {
+		rec = doDiagReq(t, env.routes, http.MethodPost, bad, env.adminToken, "")
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s: expected 400, got %d", bad, rec.Code)
+		}
+	}
+
+	// Missing media path -> 400
+	stub.reimportSidecarErr = adminapi.ErrInvalidMediaDiagnosticsRequest
+	rec = doDiagReq(t, env.routes, http.MethodPost, "/admin/v1/items/100/reimport-sidecars", env.adminToken, "")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for item without media path, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// Not found -> 404
+	stub.reimportSidecarErr = adminapi.ErrDiagnosticTargetNotFound
+	rec = doDiagReq(t, env.routes, http.MethodPost, "/admin/v1/items/404/reimport-sidecars", env.adminToken, "")
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("expected 404, got %d (%s)", rec.Code, rec.Body.String())
 	}

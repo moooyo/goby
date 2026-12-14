@@ -42,6 +42,7 @@ import type {
   PlaybackDecisionSummary,
   PlaybackDecisionTrace,
   PlaybackDiagnosticsResponse,
+  ReimportSidecarsResponse,
   ReprobeAssetResponse,
   ReprobeLibraryRequest,
   ReprobeLibraryResponse,
@@ -111,6 +112,7 @@ export type {
   PlaybackDecisionSummary,
   PlaybackDecisionTrace,
   PlaybackDiagnosticsResponse,
+  ReimportSidecarsResponse,
   ReprobeAssetResponse,
   ReprobeLibraryRequest,
   ReprobeLibraryResponse,
@@ -897,6 +899,13 @@ export class AdminClient {
     return this.requestJson<RescrapeItemResponse>(
       'POST',
       `/admin/v1/items/${encodeId(itemId)}/rescrape`,
+    );
+  }
+
+  async reimportItemSidecars(itemId: number): Promise<ReimportSidecarsResponse> {
+    return this.requestJson<ReimportSidecarsResponse>(
+      'POST',
+      `/admin/v1/items/${encodeId(itemId)}/reimport-sidecars`,
     );
   }
 

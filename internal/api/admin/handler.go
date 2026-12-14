@@ -371,11 +371,12 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("POST /admin/v1/libraries/{libraryId}/metadata/export", h.requireAdmin(h.handleEnqueueLibraryMetadataExport))
 	mux.HandleFunc("GET /admin/v1/metadata/exports/{blobKey}", h.requireAdmin(h.handleDownloadMetadataExport))
 
-	// Media diagnostics, probe retry & item rescrape
+	// Media diagnostics, probe retry, online rescrape & local sidecar re-import
 	mux.HandleFunc("GET /admin/v1/diagnostics/media", h.requireAdmin(h.handleMediaDiagnostics))
 	mux.HandleFunc("POST /admin/v1/assets/{assetId}/reprobe", h.requireAdmin(h.handleReprobeAsset))
 	mux.HandleFunc("POST /admin/v1/libraries/{libraryId}/reprobe", h.requireAdmin(h.handleReprobeLibrary))
 	mux.HandleFunc("POST /admin/v1/items/{itemId}/rescrape", h.requireAdmin(h.handleRescrapeItem))
+	mux.HandleFunc("POST /admin/v1/items/{itemId}/reimport-sidecars", h.requireAdmin(h.handleReimportItemSidecars))
 
 	// Zero-downtime live key rotation
 	mux.HandleFunc("POST /admin/v1/security/rotate-keys", h.requireAdmin(h.handleRotateKeys))
