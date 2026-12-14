@@ -187,6 +187,31 @@ func (a *metadataAdminAdapter) UnlockMetadataFields(
 	return toAdminMetadataDocument(stored), nil
 }
 
+func (a *metadataAdminAdapter) UploadItemArtwork(
+	ctx context.Context,
+	itemID int64,
+	slot string,
+	data []byte,
+) (MetadataDocument, error) {
+	stored, err := a.svc.UploadArtwork(ctx, itemID, slot, data)
+	if err != nil {
+		return MetadataDocument{}, mapMetadataAdminError(err)
+	}
+	return toAdminMetadataDocument(stored), nil
+}
+
+func (a *metadataAdminAdapter) DeleteItemArtwork(
+	ctx context.Context,
+	itemID int64,
+	slot string,
+) (MetadataDocument, error) {
+	stored, err := a.svc.DeleteArtwork(ctx, itemID, slot)
+	if err != nil {
+		return MetadataDocument{}, mapMetadataAdminError(err)
+	}
+	return toAdminMetadataDocument(stored), nil
+}
+
 func toAdminMetadataDocument(stored metadata.StoredMetadata) MetadataDocument {
 	locks := stored.LockedFields
 	if locks == nil {
@@ -208,6 +233,15 @@ func mapMetadataAdminError(err error) error {
 	}
 	if errors.Is(err, metadata.ErrUnknownProvider) {
 		return fmt.Errorf("%w: %v", ErrUnknownMetadataProvider, err)
+	}
+	if errors.Is(err, metadata.ErrInvalidArtworkSlot) {
+		return fmt.Errorf("%w: %v", ErrInvalidArtworkSlot, err)
+	}
+	if errors.Is(err, metadata.ErrInvalidImage) {
+		return fmt.Errorf("%w: %v", ErrInvalidArtworkImage, err)
+	}
+	if errors.Is(err, metadata.ErrArtworkTooLarge) {
+		return fmt.Errorf("%w: %v", ErrArtworkTooLarge, err)
 	}
 	return err
 }

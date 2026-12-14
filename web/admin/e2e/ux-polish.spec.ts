@@ -19,6 +19,7 @@ interface RecordedRequest {
 
 interface MockState {
   metricsText: string;
+  itemArtwork?: Record<number, Record<string, string>>;
   libraries: Array<{
     id: number;
     name: string;
@@ -766,6 +767,15 @@ async function installAdminMocks(page: Page): Promise<Harness> {
     const itemMatch = /^\/api\/v1\/items\/(\d+)$/.exec(pathname);
     if (method === 'GET' && itemMatch) {
       const itemId = Number.parseInt(itemMatch[1], 10);
+      const art = state.itemArtwork?.[itemId];
+      const posterUrl =
+        art && 'poster' in art
+          ? art.poster || undefined
+          : `/api/v1/blobs/poster-${itemId}.png`;
+      const backdropUrl =
+        art && 'backdrop' in art
+          ? art.backdrop || undefined
+          : `/api/v1/blobs/backdrop-${itemId}.png`;
       await route.fulfill({
         status: 200,
         contentType: 'application/json',
@@ -776,8 +786,8 @@ async function installAdminMocks(page: Page): Promise<Harness> {
           title: itemId === 42 ? 'Dune' : `Catalog Item #${itemId}`,
           release_year: 2021,
           duration_ms: 9_300_000,
-          poster_url: `/api/v1/blobs/poster-${itemId}.png`,
-          backdrop_url: `/api/v1/blobs/backdrop-${itemId}.png`,
+          poster_url: posterUrl,
+          backdrop_url: backdropUrl,
           overview: 'Paul Atreides travels to the most dangerous planet in the universe.',
           versions: state.itemVersions[itemId] ?? [],
         }),
@@ -1341,6 +1351,58 @@ async function installAdminMocks(page: Page): Promise<Harness> {
       return;
     }
 
+    const artworkMatch = /^\/admin\/v1\/items\/(\d+)\/artwork\/([a-z]+)$/.exec(pathname);
+    if ((method === 'POST' || method === 'DELETE') && artworkMatch) {
+      const itemId = Number.parseInt(artworkMatch[1], 10);
+      const slot = artworkMatch[2];
+      if (!state.itemArtwork) {
+        state.itemArtwork = {};
+      }
+      if (!state.itemArtwork[itemId]) {
+        state.itemArtwork[itemId] = {
+          poster: `/api/v1/blobs/poster-${itemId}.png`,
+          backdrop: `/api/v1/blobs/backdrop-${itemId}.png`,
+        };
+      }
+      const nextArtworkMap: Record<string, string> = {};
+      if (method === 'POST') {
+        state.itemArtwork[itemId][slot] = `/api/v1/blobs/custom-${slot}-${itemId}.png`;
+      } else {
+        state.itemArtwork[itemId][slot] = '';
+      }
+      for (const [k, v] of Object.entries(state.itemArtwork[itemId])) {
+        if (v) nextArtworkMap[k] = `${k}000000000000`;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          item_id: itemId,
+          metadata: {
+            format: 'goby.meta.v1',
+            version: 1,
+            kind: 'movie',
+            title: itemId === 42 ? 'Dune' : `Catalog Item #${itemId}`,
+            sort_title: 'Dune',
+            original_title: 'Dune',
+            tagline: 'Beyond fear, destiny awaits.',
+            overview: 'Paul Atreides travels to the most dangerous planet in the universe.',
+            release_year: 2021,
+            premiere_date: '2021-10-22',
+            parental_rating: 'PG-13',
+            community_rating: 8.1,
+            genres: ['Sci-Fi', 'Adventure'],
+            tags: ['imax', 'hdr'],
+            studios: ['Legendary Pictures'],
+            external_ids: { tmdb: '438631', imdb: 'tt1160419' },
+            artwork: Object.keys(nextArtworkMap).length > 0 ? nextArtworkMap : undefined,
+          },
+          locked_fields: ['title', 'artwork'],
+        }),
+      });
+      return;
+    }
+
     const splitMatch = /^\/admin\/v1\/items\/(\d+)\/split$/.exec(pathname);
     if (method === 'POST' && splitMatch) {
       const sourceItemId = Number.parseInt(splitMatch[1], 10);
@@ -1659,6 +1721,32 @@ test.describe('Goby Admin UX Polish E2E (Hermetic Chromium)', () => {
     await expect(artworkPanel).toContainText('4K HDR Remux');
     await expect(artworkPanel).toContainText('1080p SDR BluRay');
     await expect(artworkPanel).toContainText('3840×2160 · HEVC · 10-bit · HDR');
+
+    // Upload custom PNG poster via ItemArtworkManager -> locks artwork & updates preview.
+    const posterInput = page.getByLabel('Upload poster image');
+    const uploadRespPromise = page.waitForResponse(
+      (res) => res.url().includes('/admin/v1/items/42/artwork/poster') && res.request().method() === 'POST',
+    );
+    await posterInput.setInputFiles({
+      name: 'custom-poster.png',
+      mimeType: 'image/png',
+      buffer: TINY_PNG_BUFFER,
+    });
+    expect((await uploadRespPromise).status()).toBe(200);
+    await expect(page.getByTestId('artwork-manager')).toContainText('artwork locked');
+
+    // Remove poster via guarded ConfirmDialog -> clears poster preview.
+    const posterSlot = page.getByTestId('artwork-slot-poster');
+    await posterSlot.getByRole('button', { name: /^Remove$/i }).click();
+    const removeArtDialog = page.getByRole('dialog');
+    await expect(removeArtDialog).toBeVisible();
+    await expect(removeArtDialog).toContainText('Remove poster Artwork from Item #42');
+    const delArtRespPromise = page.waitForResponse(
+      (res) => res.url().includes('/admin/v1/items/42/artwork/poster') && res.request().method() === 'DELETE',
+    );
+    await removeArtDialog.getByRole('button', { name: /^Remove Artwork$/i }).click();
+    expect((await delArtRespPromise).status()).toBe(200);
+    await expect(posterSlot).toContainText('No Poster');
 
     // Verify Split Version lists actual media versions and opens ConfirmDialog before splitting.
     const splitSelect = page.locator('#split-version-select');

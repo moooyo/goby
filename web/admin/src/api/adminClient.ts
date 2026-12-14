@@ -156,6 +156,7 @@ export type CanonicalKind = Exclude<CanonicalMetadata['kind'], ''>;
 export type MetadataFormat = NonNullable<
   AdminV1Operations['exportItemMetadata']['queryParams']['format']
 >;
+export type ArtworkSlot = AdminV1Operations['uploadItemArtwork']['pathParams']['slot'];
 export type MediaDiagnosticsCategory = MediaDiagnosticsReport['category'];
 export type ReprobeLibraryScope = NonNullable<ReprobeLibraryRequest['scope']>;
 
@@ -750,6 +751,35 @@ export class AdminClient {
     );
   }
 
+  async uploadItemArtwork(
+    itemId: number,
+    slot: ArtworkSlot,
+    file: Blob,
+    contentType?: string,
+  ): Promise<MetadataDocument> {
+    const cleanSlot = slot.trim().toLowerCase() as ArtworkSlot;
+    const headers: Record<string, string> = {
+      Accept: 'application/json',
+      'Content-Type': contentType || file.type || 'application/octet-stream',
+    };
+    const resp = await this.rawFetch(
+      'POST',
+      `/admin/v1/items/${encodeId(itemId)}/artwork/${encodeURIComponent(cleanSlot)}`,
+      headers,
+      file,
+      true,
+    );
+    return (await resp.json()) as MetadataDocument;
+  }
+
+  async deleteItemArtwork(itemId: number, slot: ArtworkSlot): Promise<MetadataDocument> {
+    const cleanSlot = slot.trim().toLowerCase() as ArtworkSlot;
+    return this.requestJson<MetadataDocument>(
+      'DELETE',
+      `/admin/v1/items/${encodeId(itemId)}/artwork/${encodeURIComponent(cleanSlot)}`,
+    );
+  }
+
   async mergeItems(req: MergeItemsRequest): Promise<MergeItemsResponse> {
     encodeId(req.target_item_id);
     if (!Array.isArray(req.source_item_ids) || req.source_item_ids.length === 0) {
@@ -954,7 +984,7 @@ export class AdminClient {
     method: string,
     path: string,
     headers: Record<string, string>,
-    body: string | undefined,
+    body: BodyInit | undefined,
     requireAuth: boolean,
   ): Promise<Response> {
     const finalHeaders: Record<string, string> = { ...headers };

@@ -1092,6 +1092,129 @@ pre,
   padding: 4px;
 }
 
+.artwork-manager {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.artwork-manager__header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.artwork-manager__label {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--ink2);
+}
+
+.artwork-slots-grid {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+
+.artwork-slot {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 10px;
+  border: 1px dashed var(--line2);
+  background: var(--s2);
+  max-width: 100%;
+  min-width: 0;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.artwork-slot--drag {
+  border-color: var(--acc);
+  background: rgba(229, 160, 13, 0.08);
+}
+
+.artwork-slot__preview {
+  border-radius: 7px;
+  overflow: hidden;
+  border: 1px solid var(--line2);
+  background: var(--s1);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  max-width: 100%;
+}
+
+.artwork-slot__preview--poster {
+  width: 112px;
+  height: 168px;
+}
+
+.artwork-slot__preview--backdrop {
+  width: min(224px, 100%);
+  aspect-ratio: 16 / 9;
+}
+
+.artwork-slot__img,
+.artwork-slot__preview .item-poster-thumb,
+.artwork-slot__preview .item-backdrop-thumb {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  border: none;
+  border-radius: 0;
+}
+
+.artwork-slot__empty {
+  width: 100%;
+  height: 100%;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.artwork-slot__drop-hint {
+  font-size: 10px;
+  opacity: 0.72;
+}
+
+.artwork-slot__meta {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.artwork-slot__title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.artwork-slot__key {
+  font-size: 11px;
+  color: var(--ink3);
+}
+
+.artwork-slot__hint {
+  font-size: 11px;
+  color: var(--ink3);
+}
+
+.artwork-slot__actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 4px;
+}
+
 .item-preview-meta {
   flex: 1 1 320px;
   min-width: 0;

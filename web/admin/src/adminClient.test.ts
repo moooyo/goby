@@ -1214,6 +1214,58 @@ test('AdminClient covers media diagnostics, asset/library reprobe, and item resc
   assert.equal(calls.length, 5);
 });
 
+test('AdminClient covers uploadItemArtwork and deleteItemArtwork endpoints', async () => {
+  const { fetchImpl, calls } = createMockFetch((call) => {
+    if (call.method === 'POST' && call.url === '/admin/v1/items/42/artwork/poster') {
+      return {
+        body: {
+          item_id: 42,
+          metadata: {
+            format: 'goby.meta.v1',
+            version: 1,
+            kind: 'movie',
+            title: 'Dune',
+            artwork: { poster: 'a'.repeat(64) },
+          },
+          locked_fields: ['artwork'],
+        },
+      };
+    }
+    if (call.method === 'DELETE' && call.url === '/admin/v1/items/42/artwork/poster') {
+      return {
+        body: {
+          item_id: 42,
+          metadata: {
+            format: 'goby.meta.v1',
+            version: 1,
+            kind: 'movie',
+            title: 'Dune',
+          },
+          locked_fields: ['artwork'],
+        },
+      };
+    }
+    return { status: 404 };
+  });
+
+  const client = new AdminClient('', fetchImpl);
+  client.setSession('adm-token');
+
+  const pngBlob = new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], { type: 'image/png' });
+  const uploaded = await client.uploadItemArtwork(42, 'poster', pngBlob);
+  assert.equal(uploaded.metadata.artwork?.poster, 'a'.repeat(64));
+  assert.deepEqual(uploaded.locked_fields, ['artwork']);
+  assert.equal(calls[0].method, 'POST');
+  assert.equal(calls[0].url, '/admin/v1/items/42/artwork/poster');
+  assert.equal(calls[0].headers['Content-Type'], 'image/png');
+  assert.equal(calls[0].headers.Authorization, 'Bearer adm-token');
+
+  const deleted = await client.deleteItemArtwork(42, 'poster');
+  assert.equal(deleted.metadata.artwork, undefined);
+  assert.equal(calls[1].method, 'DELETE');
+  assert.equal(calls[1].url, '/admin/v1/items/42/artwork/poster');
+});
+
 test('web/admin/src contains zero browser-storage secret writes and zero legacy protocol leakage', () => {
   const srcRoot = dirname(fileURLToPath(import.meta.url));
   const files: string[] = [];

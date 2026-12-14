@@ -1308,6 +1308,20 @@ test.describe('Player UX Polish E2E (Hermetic Chromium)', () => {
     expect(mock.state.prefsPatches.length).toBe(patchCountBefore + 1);
     expect(mock.state.prefsPatches[patchCountBefore]).toEqual({ subtitle_bottom_offset: 12 });
 
+    // Adjust HDR Brightness slider -> updates --goby-sub-brightness live and debounces PATCH.
+    const brightnessSlider = page.getByLabel('Inline subtitle brightness');
+    await expect(brightnessSlider).toHaveValue('1');
+    const brightPatchBefore = mock.state.prefsPatches.length;
+    await brightnessSlider.fill('0.75');
+    await expect(subDialog).toContainText('HDR Brightness (75%)');
+    expect(
+      await shell.evaluate((el) => (el as HTMLElement).style.getPropertyValue('--goby-sub-brightness')),
+    ).toBe('0.75');
+    await expect
+      .poll(() => mock.state.prefsPatches.length, { timeout: 2_000 })
+      .toBe(brightPatchBefore + 1);
+    expect(mock.state.prefsPatches[brightPatchBefore]).toEqual({ subtitle_brightness: 0.75 });
+
     // Confirm generated WebVTT track reflects both the +100ms sync nudge and lifted bottom offset (96 - 12 = 84%).
     const trackVttText = await page.evaluate(async () => {
       const trackEl = document.querySelector('video track') as HTMLTrackElement | null;

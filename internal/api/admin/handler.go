@@ -27,8 +27,9 @@ import (
 )
 
 const (
-	maxJSONBodyBytes   = 1 << 20        // 1 MiB for admin JSON commands
-	maxImportBodyBytes = (4 << 20) + 16 // slightly above metacodec 4 MiB cap so codec reports ErrPayloadTooLarge
+	maxJSONBodyBytes      = 1 << 20        // 1 MiB for admin JSON commands
+	maxImportBodyBytes    = (4 << 20) + 16 // slightly above metacodec 4 MiB cap so codec reports ErrPayloadTooLarge
+	maxArtworkUploadBytes = 32 << 20       // 32 MiB cap for uploaded poster/backdrop/logo artwork
 )
 
 var (
@@ -36,6 +37,12 @@ var (
 	ErrMetadataNotFound = errors.New("adminapi: metadata not found")
 	// ErrUnknownMetadataProvider indicates the requested metadata provider is not registered.
 	ErrUnknownMetadataProvider = errors.New("adminapi: unknown metadata provider")
+	// ErrInvalidArtworkSlot indicates an unsupported artwork slot was requested.
+	ErrInvalidArtworkSlot = errors.New("adminapi: invalid artwork slot")
+	// ErrInvalidArtworkImage indicates uploaded artwork bytes failed image validation.
+	ErrInvalidArtworkImage = errors.New("adminapi: invalid artwork image")
+	// ErrArtworkTooLarge indicates an uploaded artwork image exceeds the maximum size.
+	ErrArtworkTooLarge = errors.New("adminapi: artwork payload too large")
 	// ErrKeyRingNotConfigured indicates the requested signing or auth key ring is not active on this node.
 	ErrKeyRingNotConfigured = identity.ErrKeyRingNotConfigured
 )
@@ -96,6 +103,8 @@ type MetadataAdmin interface {
 	SearchMetadata(ctx context.Context, provider string, req MetadataSearchRequest) ([]MetadataCandidate, error)
 	ScrapeMetadata(ctx context.Context, itemID int64, provider, externalID string, unlockAll bool) (MetadataDocument, error)
 	UnlockMetadataFields(ctx context.Context, itemID int64, fields []string, unlockAll bool) (MetadataDocument, error)
+	UploadItemArtwork(ctx context.Context, itemID int64, slot string, data []byte) (MetadataDocument, error)
+	DeleteItemArtwork(ctx context.Context, itemID int64, slot string) (MetadataDocument, error)
 }
 
 // SegmentStatsProvider exposes segment cache counters for OpenMetrics rendering.
@@ -357,6 +366,8 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("POST /admin/v1/items/{itemId}/metadata/unlock", h.requireAdmin(h.handleUnlockMetadataFields))
 	mux.HandleFunc("POST /admin/v1/items/{itemId}/metadata/import", h.requireAdmin(h.handleImportMetadata))
 	mux.HandleFunc("GET /admin/v1/items/{itemId}/metadata/export", h.requireAdmin(h.handleExportMetadata))
+	mux.HandleFunc("POST /admin/v1/items/{itemId}/artwork/{slot}", h.requireAdmin(h.handleUploadItemArtwork))
+	mux.HandleFunc("DELETE /admin/v1/items/{itemId}/artwork/{slot}", h.requireAdmin(h.handleDeleteItemArtwork))
 	mux.HandleFunc("POST /admin/v1/libraries/{libraryId}/metadata/export", h.requireAdmin(h.handleEnqueueLibraryMetadataExport))
 	mux.HandleFunc("GET /admin/v1/metadata/exports/{blobKey}", h.requireAdmin(h.handleDownloadMetadataExport))
 

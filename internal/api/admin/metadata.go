@@ -323,6 +323,136 @@ func (h *Handler) handleExportMetadata(w http.ResponseWriter, r *http.Request, p
 	h.audit(w, r, principal, "metadata.export", target, http.StatusOK)
 }
 
+func (h *Handler) handleUploadItemArtwork(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+	if h.metadata == nil {
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "metadata service unavailable")
+		h.audit(w, r, principal, "metadata.artwork_upload", "", http.StatusServiceUnavailable)
+		return
+	}
+	itemID, ok := parsePositiveID(r.PathValue("itemId"))
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid_request", "invalid itemId")
+		h.audit(w, r, principal, "metadata.artwork_upload", "", http.StatusBadRequest)
+		return
+	}
+	slot := strings.ToLower(strings.TrimSpace(r.PathValue("slot")))
+	target := fmt.Sprintf("item:%d:artwork:%s", itemID, slot)
+	if !isSupportedArtworkSlot(slot) {
+		writeError(w, http.StatusBadRequest, "invalid_request", fmt.Sprintf("unsupported artwork slot %q", slot))
+		h.audit(w, r, principal, "metadata.artwork_upload", target, http.StatusBadRequest)
+		return
+	}
+
+	data, status, errCode, errMsg := readArtworkUploadBody(w, r)
+	if status != 0 {
+		writeError(w, status, errCode, errMsg)
+		h.audit(w, r, principal, "metadata.artwork_upload", target, status)
+		return
+	}
+
+	doc, err := h.metadata.UploadItemArtwork(r.Context(), itemID, slot, data)
+	if err != nil {
+		errStatus := writeMetadataError(w, err)
+		h.audit(w, r, principal, "metadata.artwork_upload", target, errStatus)
+		return
+	}
+	if doc.LockedFields == nil {
+		doc.LockedFields = []string{}
+	}
+	writeJSON(w, http.StatusOK, doc)
+	h.audit(w, r, principal, "metadata.artwork_upload", target, http.StatusOK)
+}
+
+func (h *Handler) handleDeleteItemArtwork(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+	if h.metadata == nil {
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "metadata service unavailable")
+		h.audit(w, r, principal, "metadata.artwork_delete", "", http.StatusServiceUnavailable)
+		return
+	}
+	itemID, ok := parsePositiveID(r.PathValue("itemId"))
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid_request", "invalid itemId")
+		h.audit(w, r, principal, "metadata.artwork_delete", "", http.StatusBadRequest)
+		return
+	}
+	slot := strings.ToLower(strings.TrimSpace(r.PathValue("slot")))
+	target := fmt.Sprintf("item:%d:artwork:%s", itemID, slot)
+	if !isSupportedArtworkSlot(slot) {
+		writeError(w, http.StatusBadRequest, "invalid_request", fmt.Sprintf("unsupported artwork slot %q", slot))
+		h.audit(w, r, principal, "metadata.artwork_delete", target, http.StatusBadRequest)
+		return
+	}
+
+	doc, err := h.metadata.DeleteItemArtwork(r.Context(), itemID, slot)
+	if err != nil {
+		errStatus := writeMetadataError(w, err)
+		h.audit(w, r, principal, "metadata.artwork_delete", target, errStatus)
+		return
+	}
+	if doc.LockedFields == nil {
+		doc.LockedFields = []string{}
+	}
+	writeJSON(w, http.StatusOK, doc)
+	h.audit(w, r, principal, "metadata.artwork_delete", target, http.StatusOK)
+}
+
+func readArtworkUploadBody(w http.ResponseWriter, r *http.Request) ([]byte, int, string, string) {
+	if r.Body == nil {
+		return nil, http.StatusBadRequest, "invalid_image", "artwork image payload is required"
+	}
+	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	if strings.HasPrefix(ct, "multipart/form-data") {
+		r.Body = http.MaxBytesReader(w, r.Body, maxArtworkUploadBytes+(64<<10))
+		if err := r.ParseMultipartForm(4 << 20); err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				return nil, http.StatusRequestEntityTooLarge, "payload_too_large", "artwork image exceeds 32 MiB limit"
+			}
+			return nil, http.StatusBadRequest, "invalid_request", "invalid multipart artwork payload"
+		}
+		if r.MultipartForm != nil {
+			defer func() { _ = r.MultipartForm.RemoveAll() }()
+		}
+		file, _, err := r.FormFile("file")
+		if err != nil {
+			return nil, http.StatusBadRequest, "invalid_request", "multipart field \"file\" is required"
+		}
+		defer func() { _ = file.Close() }()
+		data, err := io.ReadAll(io.LimitReader(file, maxArtworkUploadBytes+1))
+		if err != nil {
+			return nil, http.StatusBadRequest, "invalid_request", "failed to read artwork upload"
+		}
+		if int64(len(data)) > maxArtworkUploadBytes {
+			return nil, http.StatusRequestEntityTooLarge, "payload_too_large", "artwork image exceeds 32 MiB limit"
+		}
+		if len(data) == 0 {
+			return nil, http.StatusBadRequest, "invalid_image", "artwork image payload is empty"
+		}
+		return data, 0, "", ""
+	}
+
+	data, err := io.ReadAll(io.LimitReader(r.Body, maxArtworkUploadBytes+1))
+	if err != nil {
+		return nil, http.StatusBadRequest, "invalid_request", "failed to read artwork upload"
+	}
+	if int64(len(data)) > maxArtworkUploadBytes {
+		return nil, http.StatusRequestEntityTooLarge, "payload_too_large", "artwork image exceeds 32 MiB limit"
+	}
+	if len(data) == 0 {
+		return nil, http.StatusBadRequest, "invalid_image", "artwork image payload is empty"
+	}
+	return data, 0, "", ""
+}
+
+func isSupportedArtworkSlot(slot string) bool {
+	switch slot {
+	case "poster", "backdrop", "logo", "thumb", "banner", "clearart":
+		return true
+	default:
+		return false
+	}
+}
+
 func (h *Handler) handleEnqueueLibraryMetadataExport(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
 	if h.jobs == nil {
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "job runner unavailable")
@@ -460,7 +590,13 @@ func writeMetadataError(w http.ResponseWriter, err error) int {
 	case errors.Is(err, ErrUnknownMetadataProvider):
 		writeError(w, http.StatusBadRequest, "unknown_provider", err.Error())
 		return http.StatusBadRequest
-	case errors.Is(err, metacodec.ErrPayloadTooLarge):
+	case errors.Is(err, ErrInvalidArtworkSlot):
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return http.StatusBadRequest
+	case errors.Is(err, ErrInvalidArtworkImage):
+		writeError(w, http.StatusBadRequest, "invalid_image", err.Error())
+		return http.StatusBadRequest
+	case errors.Is(err, ErrArtworkTooLarge), errors.Is(err, metacodec.ErrPayloadTooLarge):
 		writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", err.Error())
 		return http.StatusRequestEntityTooLarge
 	case errors.Is(err, metacodec.ErrUnknownCodec),

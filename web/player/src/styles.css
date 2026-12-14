@@ -1320,6 +1320,7 @@ p {
   will-change: transform;
   transform: translateZ(0);
   contain: layout style paint;
+  filter: brightness(var(--goby-sub-brightness, 1));
 }
 
 .player-hud-feedback {
@@ -2189,7 +2190,7 @@ button.user-pill.is-active {
 .player-video::cue {
   font-size: calc(1.15em * var(--goby-sub-scale, 1));
   background-color: rgba(0, 0, 0, var(--goby-sub-bg-alpha, 0.72));
-  color: #ffffff;
+  color: hsl(0 0% calc(var(--goby-sub-brightness, 1) * 100%));
   text-shadow: 0 1px 3px rgba(0, 0, 0, 0.85);
 }
 
@@ -3075,6 +3076,7 @@ button.user-pill.is-active {
   gap: 4px;
   text-align: center;
   pointer-events: none;
+  filter: brightness(var(--goby-sub-brightness, 1));
 }
 
 .player-secondary-sub__line {

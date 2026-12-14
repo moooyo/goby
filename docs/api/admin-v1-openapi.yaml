@@ -625,6 +625,83 @@ paths:
       responses:
         '200':
           description: Encoded metadata document
+  /admin/v1/items/{itemId}/artwork/{slot}:
+    post:
+      operationId: uploadItemArtwork
+      summary: Upload a custom JPEG, PNG, or WebP artwork image for an item slot and lock artwork
+      parameters:
+        - name: itemId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+        - name: slot
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [poster, backdrop, logo, thumb, banner, clearart]
+      responses:
+        '200':
+          description: Artwork uploaded and metadata updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MetadataDocument'
+        '400':
+          description: Invalid itemId, unsupported artwork slot, or invalid image bytes
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '404':
+          description: Catalog item metadata not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '413':
+          description: Artwork payload exceeds 32 MiB limit
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+    delete:
+      operationId: deleteItemArtwork
+      summary: Remove an item's artwork slot binding and lock artwork
+      parameters:
+        - name: itemId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+        - name: slot
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [poster, backdrop, logo, thumb, banner, clearart]
+      responses:
+        '200':
+          description: Artwork removed and metadata updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MetadataDocument'
+        '400':
+          description: Invalid itemId or unsupported artwork slot
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '404':
+          description: Catalog item metadata not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
   /admin/v1/libraries/{libraryId}/metadata/export:
     post:
       operationId: enqueueLibraryMetadataExport

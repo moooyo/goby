@@ -9,6 +9,7 @@ import {
 } from '../api/adminClient';
 import type {
   AdminClient,
+  ArtworkSlot,
   CanonicalKind,
   CanonicalMetadata,
   CatalogItemDetail,
@@ -21,6 +22,7 @@ import type {
   SplitVersionResponse,
 } from '../api/adminClient';
 import { ConfirmDialog } from '../components/ConfirmDialog';
+import { ItemArtworkManager } from '../components/ItemArtworkManager';
 import { useToast } from '../components/ToastStack';
 import { parseExternalIdsStrict } from '../lib/adminHelpers';
 
@@ -57,7 +59,8 @@ type PendingMetadataConfirm =
       lockedCount: number;
     }
   | { kind: 'merge'; targetId: number; sourceIds: number[] }
-  | { kind: 'split'; sourceItemId: number; versionId: number; title?: string };
+  | { kind: 'split'; sourceItemId: number; versionId: number; title?: string }
+  | { kind: 'delete_artwork'; itemId: number; slot: ArtworkSlot };
 
 function listToCsv(values?: string[]): string {
   return (values ?? []).join(', ');
@@ -175,8 +178,7 @@ export function MetadataPage({
   const [itemIdInput, setItemIdInput] = useState(initialItemId ? String(initialItemId) : '');
   const [loadedDoc, setLoadedDoc] = useState<MetadataDocument | null>(null);
   const [loadedItemDetail, setLoadedItemDetail] = useState<CatalogItemDetail | null>(null);
-  const [posterBroken, setPosterBroken] = useState(false);
-  const [backdropBroken, setBackdropBroken] = useState(false);
+  const [artworkBusySlot, setArtworkBusySlot] = useState<ArtworkSlot | null>(null);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -307,8 +309,7 @@ export function MetadataPage({
       setLoading(true);
       setError(null);
       setNotice(null);
-      setPosterBroken(false);
-      setBackdropBroken(false);
+      setArtworkBusySlot(null);
       // Reset per-item transient state immediately so Movie A's state can never leak into Movie B.
       setReidCandidates([]);
       setReidHasSearched(false);
@@ -604,8 +605,6 @@ export function MetadataPage({
             return;
           }
           setLoadedItemDetail(det);
-          setPosterBroken(false);
-          setBackdropBroken(false);
         })
         .catch(() => {});
       const msg = `Applied match "${cand.title}" (${cand.provider}:${cand.external_id}) to item #${updated.item_id} (${updated.locked_fields.length} locked fields).`;
@@ -970,9 +969,95 @@ export function MetadataPage({
     }
   }
 
+  async function executeUploadArtwork(itemId: number, slot: ArtworkSlot, file: File) {
+    const seqAtStart = requestSeqRef.current;
+    setArtworkBusySlot(slot);
+    setError(null);
+    setNotice(null);
+    try {
+      const updated = await client.uploadItemArtwork(itemId, slot, file);
+      if (seqAtStart !== requestSeqRef.current) {
+        return;
+      }
+      hydrateEditor(updated);
+      try {
+        const det = await client.getCatalogItem(updated.item_id);
+        if (seqAtStart === requestSeqRef.current) {
+          setLoadedItemDetail(det);
+        }
+      } catch {
+        // Keep metadata state even if catalog detail refresh fails transiently.
+      }
+      const msg = `Uploaded custom ${slot} artwork for item #${updated.item_id} (artwork field locked).`;
+      setNotice(msg);
+      pushToast('ok', msg);
+    } catch (err: unknown) {
+      if (seqAtStart !== requestSeqRef.current) {
+        return;
+      }
+      if (err instanceof AdminApiError && err.status === 401) {
+        onUnauthorized();
+        return;
+      }
+      const msg = err instanceof Error ? err.message : `Failed to upload ${slot} artwork.`;
+      setError(msg);
+      pushToast('err', msg);
+    } finally {
+      if (seqAtStart === requestSeqRef.current) {
+        setArtworkBusySlot(null);
+      }
+    }
+  }
+
+  async function executeDeleteArtwork(itemId: number, slot: ArtworkSlot) {
+    const seqAtStart = requestSeqRef.current;
+    setArtworkBusySlot(slot);
+    setError(null);
+    setNotice(null);
+    try {
+      const updated = await client.deleteItemArtwork(itemId, slot);
+      if (seqAtStart !== requestSeqRef.current) {
+        return;
+      }
+      hydrateEditor(updated);
+      setPendingConfirm(null);
+      try {
+        const det = await client.getCatalogItem(updated.item_id);
+        if (seqAtStart === requestSeqRef.current) {
+          setLoadedItemDetail(det);
+        }
+      } catch {
+        // Ignore transient detail refresh errors.
+      }
+      const msg = `Removed ${slot} artwork from item #${updated.item_id}.`;
+      setNotice(msg);
+      pushToast('ok', msg);
+    } catch (err: unknown) {
+      if (seqAtStart !== requestSeqRef.current) {
+        return;
+      }
+      if (err instanceof AdminApiError && err.status === 401) {
+        onUnauthorized();
+        return;
+      }
+      const msg = err instanceof Error ? err.message : `Failed to remove ${slot} artwork.`;
+      setError(msg);
+      pushToast('err', msg);
+      setPendingConfirm(null);
+    } finally {
+      if (seqAtStart === requestSeqRef.current) {
+        setArtworkBusySlot(null);
+      }
+    }
+  }
+
   const posterUrl = loadedItemDetail?.poster_url || loadedItemDetail?.artwork_urls?.poster;
   const backdropUrl = loadedItemDetail?.backdrop_url || loadedItemDetail?.artwork_urls?.backdrop;
-  const confirmBusy = unlocking || merging || splitting || reidApplyingKey !== null;
+  const artworkLocked = Boolean(
+    loadedDoc?.locked_fields.some((f) => f.trim().toLowerCase() === 'artwork'),
+  );
+  const confirmBusy =
+    unlocking || merging || splitting || reidApplyingKey !== null || artworkBusySlot !== null;
   const itemIdInputDiffers =
     loadedDoc !== null && itemIdInput.trim() !== String(loadedDoc.item_id);
 
@@ -1115,29 +1200,27 @@ export function MetadataPage({
           </div>
 
           <div className="item-preview-card">
-            <div className="item-preview-artwork">
-              {posterUrl && !posterBroken ? (
-                <img
-                  src={posterUrl}
-                  alt={loadedDoc.metadata.title || `Item #${loadedDoc.item_id}`}
-                  className="item-poster-thumb"
-                  onError={() => setPosterBroken(true)}
-                />
-              ) : (
-                <div className="poster-placeholder item-poster-thumb" aria-label="No poster">
-                  No Poster
-                </div>
-              )}
-
-              {backdropUrl && !backdropBroken && (
-                <img
-                  src={backdropUrl}
-                  alt="Backdrop preview"
-                  className="item-backdrop-thumb"
-                  onError={() => setBackdropBroken(true)}
-                />
-              )}
-            </div>
+            <ItemArtworkManager
+              itemId={loadedDoc.item_id}
+              itemTitle={loadedDoc.metadata.title || loadedItemDetail?.title || `Item #${loadedDoc.item_id}`}
+              posterUrl={posterUrl}
+              backdropUrl={backdropUrl}
+              artworkMap={loadedDoc.metadata.artwork}
+              artworkLocked={artworkLocked}
+              busySlot={artworkBusySlot}
+              onUpload={(slot, file) => void executeUploadArtwork(loadedDoc.item_id, slot, file)}
+              onRequestDelete={(slot) =>
+                setPendingConfirm({
+                  kind: 'delete_artwork',
+                  itemId: loadedDoc.item_id,
+                  slot,
+                })
+              }
+              onValidationError={(msg) => {
+                setError(msg);
+                pushToast('err', msg);
+              }}
+            />
 
             <div className="item-preview-meta">
               <div className="item-preview-heading">
@@ -1989,7 +2072,9 @@ export function MetadataPage({
                 ? `Confirm Lossless Merge into Item #${pendingConfirm.targetId}?`
                 : pendingConfirm?.kind === 'split'
                   ? `Split Version #${pendingConfirm.versionId} Off Item #${pendingConfirm.sourceItemId}?`
-                  : ''
+                  : pendingConfirm?.kind === 'delete_artwork'
+                    ? `Remove ${pendingConfirm.slot} Artwork from Item #${pendingConfirm.itemId}?`
+                    : ''
         }
         description={
           pendingConfirm?.kind === 'unlock_all' ? (
@@ -2043,6 +2128,12 @@ export function MetadataPage({
               ) : null}
               . User playstates will be copied losslessly.
             </>
+          ) : pendingConfirm?.kind === 'delete_artwork' ? (
+            <>
+              The <code>{pendingConfirm.slot}</code> artwork binding will be cleared from item{' '}
+              <code>#{pendingConfirm.itemId}</code>. The <code>artwork</code> field remains locked
+              so background scrapes do not overwrite your choice until you unlock it.
+            </>
           ) : null
         }
         confirmLabel={
@@ -2054,7 +2145,9 @@ export function MetadataPage({
                 : 'Apply Match'
               : pendingConfirm?.kind === 'merge'
                 ? 'Confirm Merge'
-                : 'Confirm Split'
+                : pendingConfirm?.kind === 'delete_artwork'
+                  ? 'Remove Artwork'
+                  : 'Confirm Split'
         }
         variant={
           pendingConfirm?.kind === 'apply_match' && !pendingConfirm.unlockAll
@@ -2082,6 +2175,8 @@ export function MetadataPage({
               pendingConfirm.versionId,
               pendingConfirm.title,
             );
+          } else if (pendingConfirm.kind === 'delete_artwork') {
+            void executeDeleteArtwork(pendingConfirm.itemId, pendingConfirm.slot);
           }
         }}
         onCancel={() => setPendingConfirm(null)}

@@ -55,6 +55,8 @@ import {
 } from '../lib/subtitles/localSubtitle.ts';
 import { listSecondarySubtitleCandidates } from '../lib/subtitles/dualSubtitle.ts';
 import { VideoAudioEnhancer, type AudioEnhanceMode } from '../lib/audioEnhancer.ts';
+import { rememberTrackChoice } from '../lib/trackMemory.ts';
+import { togglePlayerFullscreen, type FullscreenVideoLike } from '../lib/fullscreen.ts';
 import { useSecondarySubtitle } from './player/useSecondarySubtitle.ts';
 import { PlayerEpisodeDrawer } from './player/PlayerEpisodeDrawer.tsx';
 import { PlayerStatsOverlay } from './player/PlayerStatsOverlay.tsx';
@@ -104,6 +106,7 @@ export function PlayerPage({
   const [subFontScale, setSubFontScale] = useState<number>(prefs.subtitle_font_scale);
   const [subBgOpacity, setSubBgOpacity] = useState<number>(prefs.subtitle_bg_opacity);
   const [subBottomOffset, setSubBottomOffset] = useState<number>(prefs.subtitle_bottom_offset);
+  const [subBrightness, setSubBrightness] = useState<number>(prefs.subtitle_brightness);
 
   // Overlays and controls hover/focus state.
   const [hoveringControls, setHoveringControls] = useState(false);
@@ -164,6 +167,8 @@ export function PlayerPage({
   const mutedRef = useRef<boolean>(muted);
   const playbackRateRef = useRef<number>(playbackRate);
   const subPreferenceTouchedRef = useRef(false);
+  const userAudioTouchedRef = useRef(false);
+  const userSubTouchedRef = useRef(false);
   const bufferingTimerRef = useRef<number | null>(null);
   const prefsDebounceTimerRef = useRef<number | null>(null);
   const pendingPrefsPatchRef = useRef<Partial<UserPlaybackPrefs>>({});
@@ -181,10 +186,12 @@ export function PlayerPage({
     setSubFontScale(prefs.subtitle_font_scale);
     setSubBgOpacity(prefs.subtitle_bg_opacity);
     setSubBottomOffset(prefs.subtitle_bottom_offset);
+    setSubBrightness(prefs.subtitle_brightness);
   }, [
     prefs.subtitle_font_scale,
     prefs.subtitle_bg_opacity,
     prefs.subtitle_bottom_offset,
+    prefs.subtitle_brightness,
   ]);
 
   const flushDebouncedPrefs = useCallback(() => {
@@ -288,6 +295,8 @@ export function PlayerPage({
     selectedSubIdx,
     setSelectedSubIdx,
     subPreferenceTouchedRef,
+    userAudioTouchedRef,
+    userSubTouchedRef,
     renegotiateNonce,
     setRenegotiateNonce,
     setPositionMs,
@@ -483,14 +492,35 @@ export function PlayerPage({
   );
 
   const toggleFullscreen = useCallback(() => {
-    const el = stageRef.current;
-    if (!el) return;
-    if (document.fullscreenElement) {
-      void document.exitFullscreen().catch(() => undefined);
-    } else {
-      void el.requestFullscreen?.().catch(() => undefined);
+    const outcome = togglePlayerFullscreen(
+      typeof document !== 'undefined' ? document : null,
+      stageRef.current,
+      videoRef.current as (HTMLVideoElement & FullscreenVideoLike) | null,
+    );
+    if (outcome === 'entered_ios_video' && !vttBlobUrl && (selectedSubIdx >= 0 || localSubtitle)) {
+      onNotify('iOS native fullscreen hides custom ASS/bitmap overlays; use a VTT/SRT track if needed.');
     }
-  }, []);
+  }, [vttBlobUrl, selectedSubIdx, localSubtitle, onNotify]);
+
+  // Keep native WebVTT tracks visible when iOS Safari enters native video fullscreen.
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    const onWebkitBeginFullscreen = () => {
+      if (video.textTracks && video.textTracks.length > 0 && vttBlobUrl) {
+        for (let i = 0; i < video.textTracks.length; i += 1) {
+          const tt = video.textTracks[i];
+          if (tt) {
+            tt.mode = 'showing';
+          }
+        }
+      }
+    };
+    video.addEventListener('webkitbeginfullscreen', onWebkitBeginFullscreen);
+    return () => {
+      video.removeEventListener('webkitbeginfullscreen', onWebkitBeginFullscreen);
+    };
+  }, [vttBlobUrl]);
 
   const togglePip = useCallback(() => {
     const video = videoRef.current;
@@ -591,8 +621,31 @@ export function PlayerPage({
   const handleSubtitleChange = useCallback(
     (nextIdx: number) => {
       subPreferenceTouchedRef.current = true;
+      userSubTouchedRef.current = true;
       setLocalSubtitle(null);
       setSelectedSubIdx(nextIdx);
+      if (nextIdx < 0) {
+        rememberTrackChoice({
+          itemId,
+          seriesId: item?.series_id,
+          subtitle: { off: true },
+        });
+      } else {
+        const chosen = session?.subtitle_tracks.find((t) => t.index === nextIdx);
+        if (chosen) {
+          rememberTrackChoice({
+            itemId,
+            seriesId: item?.series_id,
+            subtitle: {
+              off: false,
+              language: chosen.language,
+              title: chosen.title,
+              is_forced: chosen.is_forced,
+              codec: chosen.codec,
+            },
+          });
+        }
+      }
       if (nextIdx >= 0 && nextIdx === secondarySubIdx) {
         setSecondarySubIdx(-1);
       }
@@ -617,7 +670,7 @@ export function PlayerPage({
         }
       }
     },
-    [session, onNotify, resumeTargetMsRef, latestPosMsRef],
+    [itemId, item?.series_id, secondarySubIdx, session, onNotify, resumeTargetMsRef, latestPosMsRef],
   );
 
   const cycleSubtitles = useCallback(() => {
@@ -865,9 +918,22 @@ export function PlayerPage({
   }
 
   function handleAudioChange(nextIdx: number) {
+    userAudioTouchedRef.current = true;
     setSelectedAudioIdx(nextIdx);
+    const track = session?.audio_tracks.find((t) => t.index === nextIdx);
+    if (track) {
+      rememberTrackChoice({
+        itemId,
+        seriesId: item?.series_id,
+        audio: {
+          language: track.language,
+          title: track.title,
+          codec: track.codec,
+          channels: track.channels,
+        },
+      });
+    }
     if (nativePlayerRef.current?.selectAudioTrack(nextIdx)) {
-      const track = session?.audio_tracks.find((t) => t.index === nextIdx);
       const label = track?.title || track?.language?.toUpperCase() || `Track ${nextIdx}`;
       onNotify(`Audio: ${label}`);
       return;
@@ -948,12 +1014,18 @@ export function PlayerPage({
     scheduleDebouncedPrefsPatch({ subtitle_bottom_offset: next });
   };
 
+  const handleInlineSubBrightness = (next: number) => {
+    setSubBrightness(next);
+    scheduleDebouncedPrefsPatch({ subtitle_brightness: next });
+  };
+
   const displayedPositionMs = scrubbingMs ?? positionMs;
 
   const playerStageStyle = {
     '--goby-sub-scale': String(subFontScale),
     '--goby-sub-bg-alpha': String(subBgOpacity),
     '--goby-sub-bottom': `${subBottomOffset}%`,
+    '--goby-sub-brightness': String(subBrightness),
   } as CSSProperties;
 
   return (
@@ -1175,9 +1247,11 @@ export function PlayerPage({
           subFontScale={subFontScale}
           subBgOpacity={subBgOpacity}
           subBottomOffset={subBottomOffset}
+          subBrightness={subBrightness}
           onSubFontScaleChange={handleInlineSubFontScale}
           onSubBgOpacityChange={handleInlineSubBgOpacity}
           onSubBottomOffsetChange={handleInlineSubBottomOffset}
+          onSubBrightnessChange={handleInlineSubBrightness}
           playbackRate={playbackRate}
           onPlaybackRateChange={(rate) => updatePlaybackRate(rate, true)}
           chapters={chapters}
@@ -1288,6 +1362,7 @@ export function PlayerPage({
         subFontScale={subFontScale}
         subBgOpacity={subBgOpacity}
         subBottomOffset={subBottomOffset}
+        subBrightness={subBrightness}
         playbackRate={playbackRate}
         showMobileSheet={showMobileSheet}
         pipSupported={pipSupported}
@@ -1345,6 +1420,7 @@ export function PlayerPage({
         onSubFontScaleChange={handleInlineSubFontScale}
         onSubBgOpacityChange={handleInlineSubBgOpacity}
         onSubBottomOffsetChange={handleInlineSubBottomOffset}
+        onSubBrightnessChange={handleInlineSubBrightness}
         onPlaybackRateChange={(rate) => updatePlaybackRate(rate, true)}
         onToggleMobileSheet={() => setShowMobileSheet((v) => !v)}
         onTogglePip={togglePip}

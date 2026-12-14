@@ -7,8 +7,10 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -20,6 +22,7 @@ import (
 	"github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/jobs"
+	"github.com/moooyo/goby/internal/core/metadata"
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
@@ -229,6 +232,61 @@ func (m *memMetadataAdmin) UnlockMetadataFields(_ context.Context, itemID int64,
 			}
 		}
 		cur.LockedFields = remaining
+	}
+	m.docs[itemID] = cur
+	return adminapi.MetadataDocument{
+		ItemID:       cur.ItemID,
+		Metadata:     cur.Metadata.Clone(),
+		LockedFields: append([]string(nil), cur.LockedFields...),
+	}, nil
+}
+
+func (m *memMetadataAdmin) UploadItemArtwork(_ context.Context, itemID int64, slot string, data []byte) (adminapi.MetadataDocument, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, err := metadata.DetectImageFormat(data); err != nil {
+		return adminapi.MetadataDocument{}, adminapi.ErrInvalidArtworkImage
+	}
+	cur, exists := m.docs[itemID]
+	if !exists {
+		return adminapi.MetadataDocument{}, adminapi.ErrMetadataNotFound
+	}
+	normSlot, ok := metadata.NormalizeArtworkSlot(slot)
+	if !ok {
+		return adminapi.MetadataDocument{}, adminapi.ErrInvalidArtworkSlot
+	}
+	if cur.Metadata.Artwork == nil {
+		cur.Metadata.Artwork = make(map[string]string)
+	}
+	cur.Metadata.Artwork[normSlot] = "blob-" + normSlot
+	if !slices.Contains(cur.LockedFields, "artwork") {
+		cur.LockedFields = append(cur.LockedFields, "artwork")
+	}
+	m.docs[itemID] = cur
+	return adminapi.MetadataDocument{
+		ItemID:       cur.ItemID,
+		Metadata:     cur.Metadata.Clone(),
+		LockedFields: append([]string(nil), cur.LockedFields...),
+	}, nil
+}
+
+func (m *memMetadataAdmin) DeleteItemArtwork(_ context.Context, itemID int64, slot string) (adminapi.MetadataDocument, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cur, exists := m.docs[itemID]
+	if !exists {
+		return adminapi.MetadataDocument{}, adminapi.ErrMetadataNotFound
+	}
+	normSlot, ok := metadata.NormalizeArtworkSlot(slot)
+	if !ok {
+		return adminapi.MetadataDocument{}, adminapi.ErrInvalidArtworkSlot
+	}
+	delete(cur.Metadata.Artwork, normSlot)
+	if len(cur.Metadata.Artwork) == 0 {
+		cur.Metadata.Artwork = nil
+	}
+	if !slices.Contains(cur.LockedFields, "artwork") {
+		cur.LockedFields = append(cur.LockedFields, "artwork")
 	}
 	m.docs[itemID] = cur
 	return adminapi.MetadataDocument{
@@ -2116,5 +2174,112 @@ func TestMetricsRendersSpillBytesAndExtendedOpsMetrics(t *testing.T) {
 	}
 	if strings.Contains(recCleared.Body.String(), "goby_search_ready") {
 		t.Fatalf("expected extended metrics omitted after clearing provider:\n%s", recCleared.Body.String())
+	}
+}
+
+func TestAdminItemArtworkUploadAndDelete(t *testing.T) {
+	env := setupAdminEnv(t)
+	env.metaAdmin.seed(501, metacodec.CanonicalMetadata{
+		Version: metacodec.FormatVersion,
+		Kind:    "movie",
+		Title:   "Dune",
+	}, nil)
+
+	pngBytes := []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D}
+	jpegBytes := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10}
+
+	// 1. Raw PNG upload to poster slot succeeds and locks artwork.
+	req := httptest.NewRequest(http.MethodPost, "/admin/v1/items/501/artwork/poster", bytes.NewReader(pngBytes))
+	req.Header.Set("Authorization", "Bearer "+env.adminToken)
+	req.Header.Set("Content-Type", "image/png")
+	rec := httptest.NewRecorder()
+	env.routes.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("raw poster upload status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var doc adminapi.MetadataDocument
+	if err := json.Unmarshal(rec.Body.Bytes(), &doc); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if doc.Metadata.Artwork["poster"] == "" {
+		t.Fatalf("expected poster blob key in response: %+v", doc)
+	}
+	if !slices.Contains(doc.LockedFields, "artwork") {
+		t.Fatalf("expected artwork lock in response: %+v", doc.LockedFields)
+	}
+
+	// 2. Multipart JPEG upload to backdrop slot succeeds.
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	part, err := mw.CreateFormFile("file", "backdrop.jpg")
+	if err != nil {
+		t.Fatalf("CreateFormFile: %v", err)
+	}
+	if _, err := part.Write(jpegBytes); err != nil {
+		t.Fatalf("write part: %v", err)
+	}
+	if err := mw.Close(); err != nil {
+		t.Fatalf("close multipart: %v", err)
+	}
+	mpReq := httptest.NewRequest(http.MethodPost, "/admin/v1/items/501/artwork/backdrop", &body)
+	mpReq.Header.Set("Authorization", "Bearer "+env.adminToken)
+	mpReq.Header.Set("Content-Type", mw.FormDataContentType())
+	mpRec := httptest.NewRecorder()
+	env.routes.ServeHTTP(mpRec, mpReq)
+	if mpRec.Code != http.StatusOK {
+		t.Fatalf("multipart backdrop upload status=%d body=%s", mpRec.Code, mpRec.Body.String())
+	}
+	var mpDoc adminapi.MetadataDocument
+	if err := json.Unmarshal(mpRec.Body.Bytes(), &mpDoc); err != nil {
+		t.Fatalf("decode multipart response: %v", err)
+	}
+	if mpDoc.Metadata.Artwork["backdrop"] == "" || mpDoc.Metadata.Artwork["poster"] == "" {
+		t.Fatalf("expected both poster and backdrop set, got %+v", mpDoc.Metadata.Artwork)
+	}
+
+	// 3. Invalid image bytes -> 400 invalid_image.
+	badReq := httptest.NewRequest(http.MethodPost, "/admin/v1/items/501/artwork/poster", strings.NewReader("not-an-image"))
+	badReq.Header.Set("Authorization", "Bearer "+env.adminToken)
+	badRec := httptest.NewRecorder()
+	env.routes.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid image status=%d want 400 body=%s", badRec.Code, badRec.Body.String())
+	}
+
+	// 4. Unsupported slot -> 400.
+	slotReq := httptest.NewRequest(http.MethodPost, "/admin/v1/items/501/artwork/invalidslot", bytes.NewReader(pngBytes))
+	slotReq.Header.Set("Authorization", "Bearer "+env.adminToken)
+	slotRec := httptest.NewRecorder()
+	env.routes.ServeHTTP(slotRec, slotReq)
+	if slotRec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid slot status=%d want 400 body=%s", slotRec.Code, slotRec.Body.String())
+	}
+
+	// 5. Delete poster -> 200 and poster cleared while backdrop remains.
+	delReq := httptest.NewRequest(http.MethodDelete, "/admin/v1/items/501/artwork/poster", nil)
+	delReq.Header.Set("Authorization", "Bearer "+env.adminToken)
+	delRec := httptest.NewRecorder()
+	env.routes.ServeHTTP(delRec, delReq)
+	if delRec.Code != http.StatusOK {
+		t.Fatalf("delete poster status=%d body=%s", delRec.Code, delRec.Body.String())
+	}
+	var delDoc adminapi.MetadataDocument
+	if err := json.Unmarshal(delRec.Body.Bytes(), &delDoc); err != nil {
+		t.Fatalf("decode delete response: %v", err)
+	}
+	if _, ok := delDoc.Metadata.Artwork["poster"]; ok {
+		t.Fatalf("expected poster removed, got %+v", delDoc.Metadata.Artwork)
+	}
+	if delDoc.Metadata.Artwork["backdrop"] == "" {
+		t.Fatalf("expected backdrop preserved, got %+v", delDoc.Metadata.Artwork)
+	}
+
+	// 6. Non-admin token forbidden -> 403.
+	userReq := httptest.NewRequest(http.MethodDelete, "/admin/v1/items/501/artwork/backdrop", nil)
+	userReq.Header.Set("Authorization", "Bearer "+env.userToken)
+	userRec := httptest.NewRecorder()
+	env.routes.ServeHTTP(userRec, userReq)
+	if userRec.Code != http.StatusForbidden {
+		t.Fatalf("non-admin artwork delete status=%d want 403", userRec.Code)
 	}
 }

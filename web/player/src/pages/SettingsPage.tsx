@@ -276,6 +276,21 @@ export function SettingsPage({ session, onBack, onNotify }: SettingsPageProps) {
                     }
                   />
                 </label>
+
+                <label className="settings-field">
+                  <span>HDR Brightness ({Math.round(prefs.subtitle_brightness * 100)}%)</span>
+                  <input
+                    type="range"
+                    aria-label="Subtitle brightness"
+                    min={0.5}
+                    max={1}
+                    step={0.05}
+                    value={prefs.subtitle_brightness}
+                    onChange={(e) =>
+                      setPrefs((p) => ({ ...p, subtitle_brightness: Number(e.target.value) }))
+                    }
+                  />
+                </label>
               </div>
 
               <div
@@ -287,6 +302,7 @@ export function SettingsPage({ session, onBack, onNotify }: SettingsPageProps) {
                   style={{
                     fontSize: `${Math.round(16 * prefs.subtitle_font_scale)}px`,
                     backgroundColor: `rgba(0, 0, 0, ${prefs.subtitle_bg_opacity})`,
+                    color: `hsl(0 0% ${Math.round(prefs.subtitle_brightness * 100)}%)`,
                   }}
                 >
                   Sample subtitle line · 示例字幕样式预览

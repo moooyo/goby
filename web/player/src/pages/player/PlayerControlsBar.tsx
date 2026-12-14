@@ -33,6 +33,7 @@ export interface PlayerControlsBarProps {
   subFontScale: number;
   subBgOpacity: number;
   subBottomOffset: number;
+  subBrightness: number;
   playbackRate: number;
   showMobileSheet: boolean;
   pipSupported: boolean;
@@ -62,6 +63,7 @@ export interface PlayerControlsBarProps {
   onSubFontScaleChange: (next: number) => void;
   onSubBgOpacityChange: (next: number) => void;
   onSubBottomOffsetChange: (next: number) => void;
+  onSubBrightnessChange: (next: number) => void;
   onPlaybackRateChange: (nextRate: number) => void;
   onToggleMobileSheet: () => void;
   onTogglePip: () => void;
@@ -94,6 +96,7 @@ export function PlayerControlsBar({
   subFontScale,
   subBgOpacity,
   subBottomOffset,
+  subBrightness,
   playbackRate,
   showMobileSheet,
   pipSupported,
@@ -123,6 +126,7 @@ export function PlayerControlsBar({
   onSubFontScaleChange,
   onSubBgOpacityChange,
   onSubBottomOffsetChange,
+  onSubBrightnessChange,
   onPlaybackRateChange,
   onToggleMobileSheet,
   onTogglePip,
@@ -469,6 +473,18 @@ export function PlayerControlsBar({
                                 step={1}
                                 value={subBottomOffset}
                                 onChange={(e) => onSubBottomOffsetChange(Number(e.target.value))}
+                              />
+                            </label>
+                            <label className="subtitle-tune-popover__slider">
+                              <span>HDR Brightness ({Math.round(subBrightness * 100)}%)</span>
+                              <input
+                                type="range"
+                                aria-label="Inline subtitle brightness"
+                                min={0.5}
+                                max={1}
+                                step={0.05}
+                                value={subBrightness}
+                                onChange={(e) => onSubBrightnessChange(Number(e.target.value))}
                               />
                             </label>
                           </div>

@@ -9,6 +9,7 @@ export interface UserPlaybackPrefs {
   subtitle_font_scale: number;     // 0.75 .. 1.75
   subtitle_bg_opacity: number;     // 0 .. 1
   subtitle_bottom_offset: number;  // 0 .. 16 (percentage / vh lift)
+  subtitle_brightness: number;     // 0.5 .. 1 (HDR / OLED luminance dimming)
 }
 
 export const DEFAULT_USER_PREFS: UserPlaybackPrefs = {
@@ -20,6 +21,7 @@ export const DEFAULT_USER_PREFS: UserPlaybackPrefs = {
   subtitle_font_scale: 1,
   subtitle_bg_opacity: 0.72,
   subtitle_bottom_offset: 4,
+  subtitle_brightness: 1,
 };
 
 export interface LanguageOption {
@@ -87,6 +89,12 @@ export function parseUserPrefs(raw: Record<string, unknown> | undefined | null):
       0,
       16,
     ),
+    subtitle_brightness: clampNumber(
+      raw.subtitle_brightness,
+      DEFAULT_USER_PREFS.subtitle_brightness,
+      0.5,
+      1,
+    ),
   };
 }
 
@@ -115,6 +123,9 @@ export function toUiPrefsPatch(prefs: Partial<UserPlaybackPrefs>): Record<string
   }
   if (typeof prefs.subtitle_bottom_offset === 'number' && Number.isFinite(prefs.subtitle_bottom_offset)) {
     out.subtitle_bottom_offset = Math.round(clampNumber(prefs.subtitle_bottom_offset, 4, 0, 16));
+  }
+  if (typeof prefs.subtitle_brightness === 'number' && Number.isFinite(prefs.subtitle_brightness)) {
+    out.subtitle_brightness = Math.round(clampNumber(prefs.subtitle_brightness, 1, 0.5, 1) * 100) / 100;
   }
   return out;
 }

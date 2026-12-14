@@ -101,9 +101,11 @@ export interface PlayerOverlaysProps {
   subFontScale: number;
   subBgOpacity: number;
   subBottomOffset: number;
+  subBrightness: number;
   onSubFontScaleChange: (next: number) => void;
   onSubBgOpacityChange: (next: number) => void;
   onSubBottomOffsetChange: (next: number) => void;
+  onSubBrightnessChange: (next: number) => void;
   playbackRate: number;
   onPlaybackRateChange: (nextRate: number) => void;
   chapters: readonly MarkerDTO[];
@@ -153,9 +155,11 @@ export function PlayerOverlays({
   subFontScale,
   subBgOpacity,
   subBottomOffset,
+  subBrightness,
   onSubFontScaleChange,
   onSubBgOpacityChange,
   onSubBottomOffsetChange,
+  onSubBrightnessChange,
   playbackRate,
   onPlaybackRateChange,
   chapters,
@@ -494,6 +498,17 @@ export function PlayerOverlays({
                           step={1}
                           value={subBottomOffset}
                           onChange={(e) => onSubBottomOffsetChange(Number(e.target.value))}
+                        />
+                      </label>
+                      <label className="subtitle-tune-popover__slider">
+                        <span>HDR Brightness ({Math.round(subBrightness * 100)}%)</span>
+                        <input
+                          type="range"
+                          min={0.5}
+                          max={1}
+                          step={0.05}
+                          value={subBrightness}
+                          onChange={(e) => onSubBrightnessChange(Number(e.target.value))}
                         />
                       </label>
                     </div>

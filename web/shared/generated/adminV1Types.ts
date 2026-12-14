@@ -851,6 +851,35 @@ export interface AdminV1Operations {
       200: unknown;
     };
   };
+  /** Upload a custom JPEG, PNG, or WebP artwork image for an item slot and lock artwork */
+  uploadItemArtwork: {
+    method: 'POST';
+    path: '/admin/v1/items/{itemId}/artwork/{slot}';
+    pathParams: {
+      itemId: number;
+      slot: 'poster' | 'backdrop' | 'logo' | 'thumb' | 'banner' | 'clearart';
+    };
+    responses: {
+      200: MetadataDocument;
+      400: ErrorEnvelope;
+      404: ErrorEnvelope;
+      413: ErrorEnvelope;
+    };
+  };
+  /** Remove an item's artwork slot binding and lock artwork */
+  deleteItemArtwork: {
+    method: 'DELETE';
+    path: '/admin/v1/items/{itemId}/artwork/{slot}';
+    pathParams: {
+      itemId: number;
+      slot: 'poster' | 'backdrop' | 'logo' | 'thumb' | 'banner' | 'clearart';
+    };
+    responses: {
+      200: MetadataDocument;
+      400: ErrorEnvelope;
+      404: ErrorEnvelope;
+    };
+  };
   /** Enqueue a background O(1)-RAM streaming metadata export job producing a .tar.gz archive in BlobStore */
   enqueueLibraryMetadataExport: {
     method: 'POST';
@@ -1031,6 +1060,8 @@ export interface AdminV1Routes {
   'POST /admin/v1/items/{itemId}/metadata/unlock': AdminV1Operations['unlockItemMetadataFields'];
   'POST /admin/v1/items/{itemId}/metadata/import': AdminV1Operations['importItemMetadata'];
   'GET /admin/v1/items/{itemId}/metadata/export': AdminV1Operations['exportItemMetadata'];
+  'POST /admin/v1/items/{itemId}/artwork/{slot}': AdminV1Operations['uploadItemArtwork'];
+  'DELETE /admin/v1/items/{itemId}/artwork/{slot}': AdminV1Operations['deleteItemArtwork'];
   'POST /admin/v1/libraries/{libraryId}/metadata/export': AdminV1Operations['enqueueLibraryMetadataExport'];
   'GET /admin/v1/metadata/exports/{blobKey}': AdminV1Operations['downloadMetadataExport'];
   'POST /admin/v1/webhooks/ingest': AdminV1Operations['webhookIngest'];

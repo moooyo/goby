@@ -25,11 +25,17 @@ import {
 import { msToSeconds, secondsToMs } from '../../lib/format.ts';
 import {
   DEFAULT_RENDITION_LADDER,
+  resolveSubtitleSwitchAction,
   type HlsLevelSummary,
   type QualityCap,
 } from '../../lib/quality.ts';
 import { resolveNextEpisode } from '../../lib/upNext.ts';
 import { matchPreferredTrackIndex, type UserPlaybackPrefs } from '../../lib/preferences.ts';
+import {
+  loadRememberedTrackChoice,
+  matchRememberedAudioTrack,
+  matchRememberedSubtitleTrack,
+} from '../../lib/trackMemory.ts';
 import {
   resolveInitialSubtitlePreference,
   resolveNativeFallbackAction,
@@ -57,6 +63,8 @@ export interface UsePlaybackEngineOptions {
   selectedSubIdx: number;
   setSelectedSubIdx: Dispatch<SetStateAction<number>>;
   subPreferenceTouchedRef: MutableRefObject<boolean>;
+  userAudioTouchedRef: MutableRefObject<boolean>;
+  userSubTouchedRef: MutableRefObject<boolean>;
   renegotiateNonce: number;
   setRenegotiateNonce: Dispatch<SetStateAction<number>>;
   setPositionMs: Dispatch<SetStateAction<number>>;
@@ -87,6 +95,8 @@ export function usePlaybackEngine({
   selectedSubIdx,
   setSelectedSubIdx,
   subPreferenceTouchedRef,
+  userAudioTouchedRef,
+  userSubTouchedRef,
   renegotiateNonce,
   setRenegotiateNonce,
   setPositionMs,
@@ -117,6 +127,8 @@ export function usePlaybackEngine({
 
   const sessionMediaKeyRef = useRef<string>(mediaTargetKey);
   const prefTracksAppliedRef = useRef<boolean>(false);
+  const seriesMemoryAppliedRef = useRef<boolean>(false);
+  const itemSeriesIdRef = useRef<number | undefined>(undefined);
   const nativePlayerRef = useRef<NativeMediaFramePlayer | null>(null);
   const scrubTrackerRef = useRef<ScrubCommitTracker>(new ScrubCommitTracker());
   const bifCacheRef = useRef<BifThumbnailCache | null>(null);
@@ -166,13 +178,17 @@ export function usePlaybackEngine({
   // Load item metadata for title + watched/favorite header buttons + source dimensions.
   useEffect(() => {
     const controller = new AbortController();
+    itemSeriesIdRef.current = undefined;
     setItem(null);
     setNextEpisode(null);
     setSeriesEpisodes([]);
     setEnded(false);
     api
       .getItem(itemId, controller.signal)
-      .then((detail) => setItem(detail))
+      .then((detail) => {
+        itemSeriesIdRef.current = detail.series_id;
+        setItem(detail);
+      })
       .catch(() => undefined);
     return () => controller.abort();
   }, [itemId, setEnded]);
@@ -206,7 +222,10 @@ export function usePlaybackEngine({
       sendStopOnce();
       sessionMediaKeyRef.current = mediaTargetKey;
       prefTracksAppliedRef.current = false;
+      seriesMemoryAppliedRef.current = false;
       subPreferenceTouchedRef.current = false;
+      userAudioTouchedRef.current = false;
+      userSubTouchedRef.current = false;
       resumeTargetMsRef.current = restart ? 0 : undefined;
       latestPosMsRef.current = 0;
       latestDurMsRef.current = 0;
@@ -270,8 +289,15 @@ export function usePlaybackEngine({
         }
         if (!prefTracksAppliedRef.current) {
           prefTracksAppliedRef.current = true;
+          const knownSeriesId = itemSeriesIdRef.current;
+          if (knownSeriesId) {
+            seriesMemoryAppliedRef.current = true;
+          }
+          const remembered = loadRememberedTrackChoice(itemId, knownSeriesId);
           let audioChanged = false;
-          const prefAudio = matchPreferredTrackIndex(resp.audio_tracks, prefs.preferred_audio_lang);
+          const prefAudio =
+            matchRememberedAudioTrack(resp.audio_tracks, remembered?.audio) ??
+            matchPreferredTrackIndex(resp.audio_tracks, prefs.preferred_audio_lang);
           if (prefAudio !== undefined && prefAudio !== resp.selected_audio_idx) {
             audioChanged = true;
             setSelectedAudioIdx(prefAudio);
@@ -280,24 +306,48 @@ export function usePlaybackEngine({
           }
           if (!subPreferenceTouchedRef.current) {
             const subCaps = detectSubtitleCapabilities();
-            const subDecision = resolveInitialSubtitlePreference({
-              session: resp,
-              preferredSubLang: prefs.preferred_sub_lang,
-              currentSelectedSubIdx: effectiveSelectedSubIdx,
-              clientAssEnabled: subCaps.ass,
-              clientPgsEnabled: subCaps.pgs,
-              clientVobSubEnabled: subCaps.vobsub,
-            });
-            if (subDecision.markTouched) {
+            const rememberedSub = matchRememberedSubtitleTrack(
+              resp.subtitle_tracks,
+              remembered?.subtitle,
+            );
+            if (rememberedSub !== undefined) {
               subPreferenceTouchedRef.current = true;
-            }
-            if (subDecision.nextSubIdx !== effectiveSelectedSubIdx) {
-              setSelectedSubIdx(subDecision.nextSubIdx);
-            }
-            if (subDecision.shouldRenegotiate) {
-              resumeTargetMsRef.current = resp.position_ms;
-              if (!audioChanged) {
-                setRenegotiateNonce((n) => n + 1);
+              if (rememberedSub !== effectiveSelectedSubIdx) {
+                setSelectedSubIdx(rememberedSub);
+              }
+              const switchDecision = resolveSubtitleSwitchAction({
+                nextIdx: rememberedSub,
+                session: resp,
+                clientAssEnabled: subCaps.ass,
+                clientPgsEnabled: subCaps.pgs,
+                clientVobSubEnabled: subCaps.vobsub,
+              });
+              if (switchDecision.mode === 'renegotiate') {
+                resumeTargetMsRef.current = resp.position_ms;
+                if (!audioChanged) {
+                  setRenegotiateNonce((n) => n + 1);
+                }
+              }
+            } else {
+              const subDecision = resolveInitialSubtitlePreference({
+                session: resp,
+                preferredSubLang: prefs.preferred_sub_lang,
+                currentSelectedSubIdx: effectiveSelectedSubIdx,
+                clientAssEnabled: subCaps.ass,
+                clientPgsEnabled: subCaps.pgs,
+                clientVobSubEnabled: subCaps.vobsub,
+              });
+              if (subDecision.markTouched) {
+                subPreferenceTouchedRef.current = true;
+              }
+              if (subDecision.nextSubIdx !== effectiveSelectedSubIdx) {
+                setSelectedSubIdx(subDecision.nextSubIdx);
+              }
+              if (subDecision.shouldRenegotiate) {
+                resumeTargetMsRef.current = resp.position_ms;
+                if (!audioChanged) {
+                  setRenegotiateNonce((n) => n + 1);
+                }
               }
             }
           }
@@ -324,6 +374,52 @@ export function usePlaybackEngine({
     // Only re-negotiate when itemId, assetId, restart, negotiated audio track, quality cap, forceTranscode fallback, or explicit renegotiation changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [itemId, assetId, restart, negotiatedAudioIdx, qualityCap, forceTranscode, renegotiateNonce]);
+
+  // Apply series-level track memory if item detail (carrying series_id) resolves after playback bootstrap.
+  useEffect(() => {
+    const seriesId = item?.series_id;
+    if (!seriesId || !session || session.item_id !== itemId || seriesMemoryAppliedRef.current) {
+      return;
+    }
+    seriesMemoryAppliedRef.current = true;
+    const remembered = loadRememberedTrackChoice(itemId, seriesId);
+    if (!remembered) return;
+
+    let audioRenegotiated = false;
+    if (!userAudioTouchedRef.current && remembered.audio) {
+      const memAudio = matchRememberedAudioTrack(session.audio_tracks, remembered.audio);
+      const currentAudio = selectedAudioIdx ?? session.selected_audio_idx;
+      if (memAudio !== undefined && memAudio !== currentAudio) {
+        setSelectedAudioIdx(memAudio);
+        if (!nativePlayerRef.current?.selectAudioTrack(memAudio)) {
+          audioRenegotiated = true;
+          resumeTargetMsRef.current = latestPosMsRef.current;
+          setNegotiatedAudioIdx(memAudio);
+        }
+      }
+    }
+
+    if (!userSubTouchedRef.current && remembered.subtitle) {
+      const memSub = matchRememberedSubtitleTrack(session.subtitle_tracks, remembered.subtitle);
+      if (memSub !== undefined && memSub !== selectedSubIdx) {
+        subPreferenceTouchedRef.current = true;
+        setSelectedSubIdx(memSub);
+        const subCaps = detectSubtitleCapabilities();
+        const switchDecision = resolveSubtitleSwitchAction({
+          nextIdx: memSub,
+          session,
+          clientAssEnabled: subCaps.ass,
+          clientPgsEnabled: subCaps.pgs,
+          clientVobSubEnabled: subCaps.vobsub,
+        });
+        if (switchDecision.mode === 'renegotiate' && !audioRenegotiated) {
+          resumeTargetMsRef.current = latestPosMsRef.current;
+          setRenegotiateNonce((n) => n + 1);
+        }
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [item?.series_id, session, itemId]);
 
   // Flush playback position via keepalive fetch when closing/reloading the browser tab.
   useEffect(() => {
