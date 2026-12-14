@@ -96,11 +96,10 @@ type Message struct {
 	Result json.RawMessage `json:"result,omitempty"`
 
 	// Hello / Ready shared fields
-	HWBackend               string `json:"hw_backend,omitempty"`
-	HWDevice                string `json:"hw_device,omitempty"`
-	CacheDir                string `json:"cache_dir,omitempty"`
-	VAAPIVulkanReverseHWMap bool   `json:"vaapi_vulkan_reverse_hwmap,omitempty"`
-	MaxConcurrentJobs       int    `json:"max_concurrent_jobs,omitempty"`
+	HWBackend         string `json:"hw_backend,omitempty"`
+	HWDevice          string `json:"hw_device,omitempty"`
+	CacheDir          string `json:"cache_dir,omitempty"`
+	MaxConcurrentJobs int    `json:"max_concurrent_jobs,omitempty"`
 
 	// Ready fields
 	PID           int      `json:"pid,omitempty"`
@@ -120,13 +119,12 @@ type Message struct {
 
 // HelloPayload initializes a resident helper's persistent GPU device context once at startup.
 type HelloPayload struct {
-	Op                      string `json:"op,omitempty"`
-	Lane                    string `json:"lane,omitempty"`
-	HWBackend               string `json:"hw_backend"`
-	HWDevice                string `json:"hw_device,omitempty"`
-	CacheDir                string `json:"cache_dir,omitempty"`
-	VAAPIVulkanReverseHWMap bool   `json:"vaapi_vulkan_reverse_hwmap,omitempty"`
-	MaxConcurrentJobs       int    `json:"max_concurrent_jobs,omitempty"`
+	Op                string `json:"op,omitempty"`
+	Lane              string `json:"lane,omitempty"`
+	HWBackend         string `json:"hw_backend"`
+	HWDevice          string `json:"hw_device,omitempty"`
+	CacheDir          string `json:"cache_dir,omitempty"`
+	MaxConcurrentJobs int    `json:"max_concurrent_jobs,omitempty"`
 }
 
 // ReadyPayload is emitted by the helper once its persistent GPU/libav context is warm.
@@ -178,7 +176,6 @@ type JobStartPayload struct {
 	SourceHDR               string `json:"source_hdr,omitempty"`
 	SourceInterlaced        bool   `json:"source_interlaced,omitempty"`
 	PreserveHDR             bool   `json:"preserve_hdr,omitempty"`
-	VAAPIVulkanReverseHWMap bool   `json:"vaapi_vulkan_reverse_hwmap,omitempty"`
 	DecodeBackend           string `json:"decode_backend,omitempty"`
 	FilterBackend           string `json:"filter_backend,omitempty"`
 	EncodeBackend           string `json:"encode_backend,omitempty"`

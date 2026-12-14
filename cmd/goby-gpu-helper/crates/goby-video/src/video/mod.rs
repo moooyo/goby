@@ -16,8 +16,8 @@ mod tests {
     };
     use super::pipeline::{resolve_chunk_duration_ms, resolve_first_chunk_duration_ms};
     use goby_helper_wire::JobStartPayload;
-    use goby_libav::{av_nopts, ffi, rational, to_cstring, AvCodecCtx, AvFilterGraph};
-    use crate::hw::{PersistentHwState, VideoGraphKey};
+    use goby_libav::{ffi, rational, to_cstring, AvCodecCtx};
+    use crate::hw::PersistentHwState;
 
     #[test]
     fn chunk_duration_resolution_matches_grid_rules() {
@@ -292,7 +292,7 @@ mod tests {
     }
 
     #[test]
-    fn vulkan_hdr_filter_descr_honors_vaapi_reverse_hwmap_flag() {
+    fn vulkan_hdr_fallback_filter_descr_uses_safe_download_upload_without_reverse_hwmap() {
         let job = JobStartPayload {
             source_hdr: "hdr10".to_string(),
             video_codec: "h264".to_string(),
@@ -300,25 +300,6 @@ mod tests {
             filter_backend: "vulkan".to_string(),
             ..Default::default()
         };
-
-        let zero_copy = build_filter_descr(
-            &job,
-            true,
-            ffi::AV_PIX_FMT_VAAPI,
-            ffi::AV_PIX_FMT_P010LE,
-            true,
-            true,
-            true,
-            true,
-            1920,
-            1080,
-            8,
-            "nv12",
-            "yuv420p",
-        );
-        assert!(zero_copy.contains("hwmap=derive_device=vaapi:reverse=1"));
-        assert!(!zero_copy.contains("hwdownload"));
-        assert!(!zero_copy.contains("hwupload"));
 
         let safe_fallback = build_filter_descr(
             &job,
@@ -416,79 +397,6 @@ mod tests {
             "format=nv12,hwupload=extra_hw_frames=64,scale_vaapi=w=1280:h=720:format=nv12"
         );
         assert!(!pgs_vaapi_fg.contains("subtitles="));
-    }
-
-    #[test]
-    fn cached_vgraph_matches_requires_matching_non_empty_stream_key() {
-        use crate::hw::CachedVideoGraph;
-
-        let graph = AvFilterGraph::alloc().expect("alloc filter graph");
-        let base_key = VideoGraphKey {
-            stream_key: "a10:r1:h264_1080p:video".to_string(),
-            hw_frames_data: 0x1000,
-            filter_descr: "scale_vaapi=w=1920:h=1080:format=nv12".to_string(),
-            width: 3840,
-            height: 2160,
-            format: ffi::AV_PIX_FMT_VAAPI as i32,
-            sw_format: ffi::AV_PIX_FMT_NV12,
-            color_space: ffi::AVCOL_SPC_BT709,
-            color_range: ffi::AVCOL_RANGE_MPEG,
-            color_primaries: ffi::AVCOL_PRI_BT709,
-            color_trc: ffi::AVCOL_TRC_BT709,
-            tb_num: 1,
-            tb_den: 90000,
-            sar_num: 1,
-            sar_den: 1,
-            fr_num: 24,
-            fr_den: 1,
-            use_vulkan_hdr: false,
-            preserve_hdr: false,
-            vaapi_vulkan_reverse_hwmap: false,
-            source_interlaced: false,
-            threads: 2,
-        };
-        let cached = CachedVideoGraph {
-            _graph: graph,
-            src_ctx: ptr::null_mut(),
-            sink_ctx: ptr::null_mut(),
-            stream_key: base_key.stream_key.clone(),
-            hw_frames_data: base_key.hw_frames_data,
-            filter_descr: base_key.filter_descr.clone(),
-            width: base_key.width,
-            height: base_key.height,
-            format: base_key.format,
-            sw_format: base_key.sw_format,
-            color_space: base_key.color_space,
-            color_range: base_key.color_range,
-            color_primaries: base_key.color_primaries,
-            color_trc: base_key.color_trc,
-            tb_num: base_key.tb_num,
-            tb_den: base_key.tb_den,
-            sar_num: base_key.sar_num,
-            sar_den: base_key.sar_den,
-            fr_num: base_key.fr_num,
-            fr_den: base_key.fr_den,
-            use_vulkan_hdr: base_key.use_vulkan_hdr,
-            preserve_hdr: base_key.preserve_hdr,
-            vaapi_vulkan_reverse_hwmap: base_key.vaapi_vulkan_reverse_hwmap,
-            source_interlaced: base_key.source_interlaced,
-            threads: base_key.threads,
-            last_pushed_pts: av_nopts(),
-        };
-
-        assert!(cached.matches(&base_key));
-
-        let mut other_movie = base_key.clone();
-        other_movie.stream_key = "a99:r1:h264_1080p:video".to_string();
-        assert!(!cached.matches(&other_movie));
-
-        let mut empty_key = base_key.clone();
-        empty_key.stream_key = String::new();
-        assert!(!cached.matches(&empty_key));
-
-        let mut interlaced_key = base_key.clone();
-        interlaced_key.source_interlaced = true;
-        assert!(!cached.matches(&interlaced_key));
     }
 
     #[test]

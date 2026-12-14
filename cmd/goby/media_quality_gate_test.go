@@ -1680,3 +1680,456 @@ Dialogue: 0,0:00:00.50,0:00:03.00,Default,,0,0,0,,{\p1\c&HFFFFFF&\bord0\shad0\an
 		t.Fatalf("expected cleared black frame after ASS cue at 3.5s (YMAX <= 40), got %.1f", ymaxCleared)
 	}
 }
+
+func probeFrameYMax(t *testing.T, ctx context.Context, ffmpegBin, mp4Path, atSec string) float64 {
+	t.Helper()
+	c := exec.CommandContext(ctx, ffmpegBin,
+		"-hide_banner", "-loglevel", "info",
+		"-ss", atSec, "-i", mp4Path, "-frames:v", "1",
+		"-vf", "signalstats,metadata=print:file=-",
+		"-f", "null", "-",
+	)
+	raw, err := c.CombinedOutput()
+	if err != nil {
+		t.Fatalf("signalstats at %s failed: %v\n%s", atSec, err, string(raw))
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if idx := strings.Index(line, "lavfi.signalstats.YMAX="); idx >= 0 {
+			vStr := strings.TrimSpace(line[idx+len("lavfi.signalstats.YMAX="):])
+			var v float64
+			if _, err := fmt.Sscanf(vStr, "%f", &v); err == nil {
+				return v
+			}
+		}
+	}
+	t.Fatalf("YMAX not found in signalstats at %s:\n%s", atSec, string(raw))
+	return 0
+}
+
+func findSystemTrueTypeFontsDir() string {
+	candidates := []string{
+		"/usr/share/fonts/truetype/dejavu",
+		"/usr/share/fonts/truetype/liberation",
+		"/usr/share/fonts/truetype",
+		"/usr/share/fonts",
+		"/Library/Fonts",
+		"/System/Library/Fonts",
+	}
+	for _, dir := range candidates {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			lower := strings.ToLower(e.Name())
+			if strings.HasSuffix(lower, ".ttf") || strings.HasSuffix(lower, ".otf") {
+				return dir
+			}
+		}
+	}
+	return ""
+}
+
+func TestRustSRTAndWebVTTSubtitleBurnIn_EndToEnd(t *testing.T) {
+	env := probeMQEnv(t)
+	if !env.encoders["libx264"] {
+		t.Skip("libx264 not available; skipping SRT/WebVTT subtitle burn-in E2E")
+	}
+	fontsDir := findSystemTrueTypeFontsDir()
+	if fontsDir == "" {
+		t.Skip("no system TrueType/OpenType fonts directory found; skipping SRT/WebVTT glyph burn-in E2E")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	dir := t.TempDir()
+	mkvPath := filepath.Join(dir, "black_for_srt_vtt.mkv")
+	cmd := exec.CommandContext(ctx, env.ffmpegBin,
+		"-y", "-hide_banner", "-loglevel", "error",
+		"-f", "lavfi", "-i", "color=c=black:s=640x360:r=24:d=4",
+		"-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "ultrafast",
+		mkvPath,
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("mux black_for_srt_vtt.mkv failed: %v\n%s", err, string(out))
+	}
+
+	srtPath := filepath.Join(dir, "sample.srt")
+	srtContent := "1\r\n00:00:00,500 --> 00:00:03,000\r\n<b>GOBY SRT SUBTITLE</b>\r\n<i>Direct libplacebo GPU overlay</i>\r\n"
+	if err := os.WriteFile(srtPath, []byte(srtContent), 0o600); err != nil {
+		t.Fatalf("write sample.srt: %v", err)
+	}
+
+	vttPath := filepath.Join(dir, "sample.vtt")
+	vttContent := "WEBVTT\n\nNOTE synthetic WebVTT test\n\n00:00.500 --> 00:03.000\nGOBY WEBVTT SUBTITLE\nDirect libass R8 atlas\n"
+	if err := os.WriteFile(vttPath, []byte(vttContent), 0o600); err != nil {
+		t.Fatalf("write sample.vtt: %v", err)
+	}
+
+	runner := newMQHelperRunner(t, ctx)
+
+	for _, tc := range []struct {
+		name    string
+		subPath string
+		assetID int64
+	}{
+		{name: "SRT", subPath: srtPath, assetID: 9210},
+		{name: "WebVTT", subPath: vttPath, assetID: 9211},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var initSeg, seg0 []byte
+			err := runMQProgressive(ctx, runner, compute.SegmentRequest{
+				SessionID:      tc.assetID,
+				AssetID:        tc.assetID,
+				MediaRevision:  1,
+				ProfileHash:    "text-burn-" + strings.ToLower(tc.name),
+				Track:          "video",
+				SegmentIndex:   0,
+				GridDurationMS: 4000,
+				Mode:           compute.ModeWindowCMAF,
+				WindowSpec: &ffmpeg.WindowTranscodeSpec{
+					Input:                mkvPath,
+					VideoStreamIndex:     0,
+					AudioStreamIndex:     -1,
+					GridDurationMS:       4000,
+					ChunkDurationMS:      500,
+					VideoCodec:           "h264",
+					TargetWidth:          640,
+					TargetHeight:         360,
+					VideoBitrateBPS:      2_000_000,
+					BurnSubtitlePath:     tc.subPath,
+					BurnSubtitleFontsDir: fontsDir,
+					Threads:              2,
+				},
+			}, func(segIdx int, chunk []byte, _ bool) error {
+				if segIdx == -1 {
+					initSeg = append(initSeg, chunk...)
+				} else if segIdx == 0 {
+					seg0 = append(seg0, chunk...)
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("%s burn-in RunStreamProgressive failed: %v", tc.name, err)
+			}
+			if len(initSeg) == 0 || len(seg0) == 0 {
+				t.Fatalf("%s empty output: init=%d seg0=%d", tc.name, len(initSeg), len(seg0))
+			}
+
+			outMP4 := filepath.Join(dir, "burned_"+strings.ToLower(tc.name)+".mp4")
+			if err := os.WriteFile(outMP4, append(append([]byte(nil), initSeg...), seg0...), 0o600); err != nil {
+				t.Fatalf("write %s: %v", outMP4, err)
+			}
+
+			ymaxActive := probeFrameYMax(t, ctx, env.ffmpegBin, outMP4, "1.5")
+			ymaxCleared := probeFrameYMax(t, ctx, env.ffmpegBin, outMP4, "3.5")
+			t.Logf("%s GPU subtitle burn-in verified (fontsDir=%s): active(1.5s) YMAX=%.1f, cleared(3.5s) YMAX=%.1f",
+				tc.name, fontsDir, ymaxActive, ymaxCleared)
+			if ymaxActive < 150 {
+				t.Fatalf("%s expected bright burned-in text glyphs at 1.5s (YMAX >= 150), got %.1f", tc.name, ymaxActive)
+			}
+			if ymaxCleared > 40 {
+				t.Fatalf("%s expected cleared black frame at 3.5s (YMAX <= 40), got %.1f", tc.name, ymaxCleared)
+			}
+		})
+	}
+}
+
+func TestRustHDR10SubtitleBurnIn_EndToEnd(t *testing.T) {
+	env := probeMQEnv(t)
+	if !env.encoders["libx264"] || !env.encoders["libx265"] {
+		t.Skip("libx264/libx265 not available; skipping HDR10 subtitle burn-in E2E")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+
+	dir := t.TempDir()
+	supPath := filepath.Join(dir, "hdr_box.sup")
+	if err := os.WriteFile(supPath, makeSyntheticPGSBoxSUP(320, 180, 100, 60, 120, 60), 0o600); err != nil {
+		t.Fatalf("write hdr_box.sup: %v", err)
+	}
+
+	// Synthesize a 4-second 10-bit HDR10 (BT.2020 + PQ SMPTE2084) dark video with PGS subtitle stream.
+	hdrPgsMKV := filepath.Join(dir, "hdr10_with_pgs.mkv")
+	cmd := exec.CommandContext(ctx, env.ffmpegBin,
+		"-y", "-hide_banner", "-loglevel", "error",
+		"-f", "lavfi", "-i", "color=c=black:s=320x180:r=24:d=4",
+		"-f", "sup", "-i", supPath,
+		"-map", "0:v:0", "-map", "1:s:0",
+		"-c:v", "libx265", "-pix_fmt", "yuv420p10le", "-preset", "ultrafast",
+		"-color_primaries", "bt2020", "-color_trc", "smpte2084", "-colorspace", "bt2020nc",
+		"-x265-params", "hdr-opt=1:repeat-headers=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc",
+		"-c:s", "copy",
+		hdrPgsMKV,
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("mux hdr10_with_pgs.mkv failed: %v\n%s", err, string(out))
+	}
+
+	// Also synthesize an 8-second black video + two-cue ASS file for consecutive seek session reuse.
+	seekMKV := filepath.Join(dir, "black_8s_seek.mkv")
+	cmd8 := exec.CommandContext(ctx, env.ffmpegBin,
+		"-y", "-hide_banner", "-loglevel", "error",
+		"-f", "lavfi", "-i", "color=c=black:s=320x180:r=24:d=8",
+		"-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "ultrafast",
+		seekMKV,
+	)
+	if out, err := cmd8.CombinedOutput(); err != nil {
+		t.Fatalf("mux black_8s_seek.mkv failed: %v\n%s", err, string(out))
+	}
+
+	assPath := filepath.Join(dir, "hdr_overlay.ass")
+	assContent := `[Script Info]
+ScriptType: v4.00+
+PlayResX: 320
+PlayResY: 180
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Sans,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.50,0:00:03.00,Default,,0,0,0,,{\p1\c&HFFFFFF&\bord0\shad0\an7\pos(80,50)}m 0 0 l 160 0 l 160 80 l 0 80
+Dialogue: 0,0:00:04.50,0:00:07.00,Default,,0,0,0,,{\p1\c&HFFFFFF&\bord0\shad0\an7\pos(80,50)}m 0 0 l 160 0 l 160 80 l 0 80
+`
+	if err := os.WriteFile(assPath, []byte(assContent), 0o600); err != nil {
+		t.Fatalf("write hdr_overlay.ass: %v", err)
+	}
+
+	runner := newMQHelperRunner(t, ctx)
+
+	t.Run("HDR10ToSDR_PGSBitmapBurnIn", func(t *testing.T) {
+		var initSeg, seg0 []byte
+		err := runMQProgressive(ctx, runner, compute.SegmentRequest{
+			SessionID:      2020,
+			AssetID:        9220,
+			MediaRevision:  1,
+			ProfileHash:    "hdr10-sdr-pgs-e2e",
+			Track:          "video",
+			SegmentIndex:   0,
+			GridDurationMS: 4000,
+			Mode:           compute.ModeWindowCMAF,
+			WindowSpec: &ffmpeg.WindowTranscodeSpec{
+				Input:                   hdrPgsMKV,
+				VideoStreamIndex:        0,
+				AudioStreamIndex:        -1,
+				GridDurationMS:          4000,
+				ChunkDurationMS:         500,
+				VideoCodec:              "h264",
+				SourceCodec:             "hevc",
+				SourceBitDepth:          10,
+				SourceHDR:               "hdr10",
+				PreserveHDR:             false,
+				TargetWidth:             320,
+				TargetHeight:            180,
+				TargetBitDepth:          8,
+				VideoBitrateBPS:         1_500_000,
+				BurnSubtitleCodec:       "pgs",
+				BurnSubtitleStreamIndex: 1,
+				Threads:                 2,
+			},
+		}, func(segIdx int, chunk []byte, _ bool) error {
+			if segIdx == -1 {
+				initSeg = append(initSeg, chunk...)
+			} else if segIdx == 0 {
+				seg0 = append(seg0, chunk...)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("HDR10->SDR PGS burn-in failed: %v", err)
+		}
+		outMP4 := filepath.Join(dir, "hdr10_to_sdr_pgs.mp4")
+		if err := os.WriteFile(outMP4, append(append([]byte(nil), initSeg...), seg0...), 0o600); err != nil {
+			t.Fatalf("write %s: %v", outMP4, err)
+		}
+
+		// Verify SDR BT.709 color tagging and crisp PGS white box composited in single GPU pass.
+		probeOut, err := exec.CommandContext(ctx, env.ffprobeBin,
+			"-v", "error", "-select_streams", "v:0",
+			"-show_entries", "stream=codec_name,pix_fmt,color_primaries,color_transfer,color_space",
+			"-of", "default=noprint_wrappers=1",
+			outMP4,
+		).CombinedOutput()
+		if err != nil {
+			t.Fatalf("ffprobe hdr10_to_sdr_pgs.mp4 failed: %v\n%s", err, string(probeOut))
+		}
+		probeStr := string(probeOut)
+		if !strings.Contains(probeStr, "pix_fmt=yuv420p") || strings.Contains(probeStr, "smpte2084") {
+			t.Fatalf("expected 8-bit SDR output after HDR10->SDR tone-map, got:\n%s", probeStr)
+		}
+
+		ymaxActive := probeFrameYMax(t, ctx, env.ffmpegBin, outMP4, "1.5")
+		ymaxCleared := probeFrameYMax(t, ctx, env.ffmpegBin, outMP4, "3.5")
+		t.Logf("HDR10->SDR PGS GPU burn-in verified: active(1.5s) YMAX=%.1f, cleared(3.5s) YMAX=%.1f", ymaxActive, ymaxCleared)
+		if ymaxActive < 200 {
+			t.Fatalf("expected bright SDR PGS white box at 1.5s (YMAX >= 200), got %.1f", ymaxActive)
+		}
+		if ymaxCleared > 40 {
+			t.Fatalf("expected black cleared frame at 3.5s (YMAX <= 40), got %.1f", ymaxCleared)
+		}
+	})
+
+	t.Run("PreserveHDR_10BitHEVC_ASSBurnIn", func(t *testing.T) {
+		var initSeg, seg0 []byte
+		err := runMQProgressive(ctx, runner, compute.SegmentRequest{
+			SessionID:      2021,
+			AssetID:        9221,
+			MediaRevision:  1,
+			ProfileHash:    "preserve-hdr-ass-e2e",
+			Track:          "video",
+			SegmentIndex:   0,
+			GridDurationMS: 4000,
+			Mode:           compute.ModeWindowCMAF,
+			WindowSpec: &ffmpeg.WindowTranscodeSpec{
+				Input:            hdrPgsMKV,
+				VideoStreamIndex: 0,
+				AudioStreamIndex: -1,
+				GridDurationMS:   4000,
+				ChunkDurationMS:  500,
+				VideoCodec:       "hevc",
+				SourceCodec:      "hevc",
+				SourceBitDepth:   10,
+				SourceHDR:        "hdr10",
+				PreserveHDR:      true,
+				TargetWidth:      320,
+				TargetHeight:     180,
+				TargetBitDepth:   10,
+				VideoBitrateBPS:  2_500_000,
+				BurnSubtitlePath: assPath,
+				Threads:          2,
+			},
+		}, func(segIdx int, chunk []byte, _ bool) error {
+			if segIdx == -1 {
+				initSeg = append(initSeg, chunk...)
+			} else if segIdx == 0 {
+				seg0 = append(seg0, chunk...)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("PreserveHDR 10-bit HEVC + ASS burn-in failed: %v", err)
+		}
+		outMP4 := filepath.Join(dir, "preserve_hdr_ass.mp4")
+		if err := os.WriteFile(outMP4, append(append([]byte(nil), initSeg...), seg0...), 0o600); err != nil {
+			t.Fatalf("write %s: %v", outMP4, err)
+		}
+
+		probeOut, err := exec.CommandContext(ctx, env.ffprobeBin,
+			"-v", "error", "-select_streams", "v:0",
+			"-show_entries", "stream=codec_name,pix_fmt,color_primaries,color_transfer,color_space",
+			"-of", "default=noprint_wrappers=1",
+			outMP4,
+		).CombinedOutput()
+		if err != nil {
+			t.Fatalf("ffprobe preserve_hdr_ass.mp4 failed: %v\n%s", err, string(probeOut))
+		}
+		probeStr := string(probeOut)
+		for _, want := range []string{
+			"codec_name=hevc",
+			"pix_fmt=yuv420p10le",
+			"color_primaries=bt2020",
+			"color_transfer=smpte2084",
+			"color_space=bt2020nc",
+		} {
+			if !strings.Contains(probeStr, want) {
+				t.Fatalf("PreserveHDR output missing %q:\n%s", want, probeStr)
+			}
+		}
+
+		// In 10-bit PQ limited-range Y ([64..940]), sRGB 203-nit reference white maps near ~555
+		// (never blinding 10,000-nit max ~940 and never blank ~64).
+		ymaxActive := probeFrameYMax(t, ctx, env.ffmpegBin, outMP4, "1.5")
+		ymaxCleared := probeFrameYMax(t, ctx, env.ffmpegBin, outMP4, "3.5")
+		t.Logf("PreserveHDR 10-bit PQ + ASS GPU burn-in verified: active(1.5s) YMAX10=%.1f, cleared(3.5s) YMAX10=%.1f", ymaxActive, ymaxCleared)
+		if ymaxActive < 380 || ymaxActive > 760 {
+			t.Fatalf("expected 203-nit PQ-mapped ASS white box in [380, 760] (10-bit Y), got %.1f", ymaxActive)
+		}
+		if ymaxCleared > 120 {
+			t.Fatalf("expected PQ black frame after ASS cue at 3.5s (10-bit YMAX <= 120), got %.1f", ymaxCleared)
+		}
+	})
+
+	t.Run("ConsecutiveSeek_SessionReuse_ASSBurnIn", func(t *testing.T) {
+		errStop := errors.New("ass-seek-seg-complete")
+		runSeg := func(segIdx int, startMS int64, stopOnFinal bool, tag string) string {
+			var initSeg, segBytes []byte
+			rerr := runMQProgressive(ctx, runner, compute.SegmentRequest{
+				SessionID:      2022,
+				AssetID:        9222,
+				MediaRevision:  1,
+				ProfileHash:    "ass-seek-reuse",
+				Track:          "video",
+				SegmentIndex:   segIdx,
+				GridDurationMS: 4000,
+				Mode:           compute.ModeWindowCMAF,
+				WindowSpec: &ffmpeg.WindowTranscodeSpec{
+					Input:            seekMKV,
+					VideoStreamIndex: 0,
+					AudioStreamIndex: -1,
+					StartMS:          startMS,
+					DurationMS:       4000,
+					GridDurationMS:   4000,
+					ChunkDurationMS:  500,
+					VideoCodec:       "h264",
+					TargetWidth:      320,
+					TargetHeight:     180,
+					VideoBitrateBPS:  1_500_000,
+					BurnSubtitlePath: assPath,
+					Threads:          2,
+				},
+			}, func(s int, chunk []byte, isFinal bool) error {
+				if s == -1 {
+					initSeg = append(initSeg, chunk...)
+				} else if s == segIdx {
+					segBytes = append(segBytes, chunk...)
+					if stopOnFinal && isFinal {
+						return errStop
+					}
+				}
+				return nil
+			})
+			if rerr != nil && !errors.Is(rerr, errStop) {
+				t.Fatalf("seek %s seg %d (startMS=%d) failed: %v", tag, segIdx, startMS, rerr)
+			}
+			if len(initSeg) == 0 || len(segBytes) == 0 {
+				t.Fatalf("seek %s seg %d empty output: init=%d seg=%d", tag, segIdx, len(initSeg), len(segBytes))
+			}
+			p := filepath.Join(dir, fmt.Sprintf("ass_seek_%s_seg%d.mp4", tag, segIdx))
+			if err := os.WriteFile(p, append(append([]byte(nil), initSeg...), segBytes...), 0o600); err != nil {
+				t.Fatalf("write %s: %v", p, err)
+			}
+			return p
+		}
+
+		// 1. Mid-window cancel/seek: seg1 stops on final chunk before EOF drain so
+		//    CachedStreamSession stays warm (reusing demuxer, decoder, encoder, and AssOverlayRenderer),
+		//    then seek backwards to seg0 in-place.
+		seg1Warm := runSeg(1, 4000, true, "warm")
+		seg0Warm := runSeg(0, 0, false, "warm")
+		// 2. Post-EOF natural completion followed by another seek back to seg1.
+		seg1AfterEOF := runSeg(1, 4000, false, "after_eof")
+
+		for _, tc := range []struct {
+			name string
+			path string
+		}{
+			{"seg1_warm", seg1Warm},
+			{"seg0_warm_reused", seg0Warm},
+			{"seg1_after_eof", seg1AfterEOF},
+		} {
+			yActive := probeFrameYMax(t, ctx, env.ffmpegBin, tc.path, "1.5")
+			yCleared := probeFrameYMax(t, ctx, env.ffmpegBin, tc.path, "3.5")
+			t.Logf("ASS seek %s verified: active(1.5s)=%.1f, cleared(3.5s)=%.1f", tc.name, yActive, yCleared)
+			if yActive < 200 || yCleared > 40 {
+				t.Fatalf("unexpected ASS seek luma for %s: active=%.1f cleared=%.1f", tc.name, yActive, yCleared)
+			}
+		}
+	})
+}

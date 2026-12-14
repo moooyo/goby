@@ -355,15 +355,19 @@ pub trait HelperHandler {
 fn execute_pending<H: HelperHandler>(
     pending: PendingJob,
     handler: &mut H,
+    idle_ttl: Duration,
+    dispatcher: &SingleSlotDispatcher,
     ctrl_writer: &Arc<SocketControlWriter>,
 ) {
     let cancel = &pending.cancel;
     let t0 = Instant::now();
     let req_id = pending.id;
+    let stream_key = pending.stream_key;
 
     let (in_file, out_file) = match split_job_fds(pending.fds, pending.files) {
         Ok(pair) => pair,
         Err(msg) => {
+            dispatcher.finish_job(req_id, &stream_key);
             emit_job_error(ctrl_writer, req_id, "", "invalid_request", &msg, false);
             return;
         }
@@ -372,6 +376,8 @@ fn execute_pending<H: HelperHandler>(
     if cancel.is_canceled_or_shutdown() {
         drop(in_file);
         drop(out_file);
+        handler.after_job(idle_ttl);
+        dispatcher.finish_job(req_id, &stream_key);
         emit_job_done(
             ctrl_writer,
             req_id,
@@ -386,6 +392,11 @@ fn execute_pending<H: HelperHandler>(
 
     let (job_id, res, result_json) =
         handler.execute(&pending.kind, pending.spec, in_file, out_file, cancel);
+
+    // Run post-job maintenance and mark the slot idle BEFORE emitting OpDone/OpErr
+    // so the Go host never races a back-to-back seek into `busy: worker slot busy`.
+    handler.after_job(idle_ttl);
+    dispatcher.finish_job(req_id, &stream_key);
 
     let elapsed_ms = t0.elapsed().as_millis() as i64;
     if res.canceled || cancel.is_canceled() {
@@ -567,11 +578,7 @@ where
                 while let Some(pending) = disp.take_job_with_idle_eviction(idle_ttl, || {
                     handler.on_idle();
                 }) {
-                    let job_id = pending.id;
-                    let stream_key = pending.stream_key.clone();
-                    execute_pending(pending, &mut handler, &cw);
-                    handler.after_job(idle_ttl);
-                    disp.finish_job(job_id, &stream_key);
+                    execute_pending(pending, &mut handler, idle_ttl, &disp, &cw);
                 }
                 drop(handler);
             }) {

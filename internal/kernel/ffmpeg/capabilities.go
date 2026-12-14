@@ -47,19 +47,16 @@ type CodecCap struct {
 }
 
 // FilterCap describes verified GPU filter capabilities obtained via startup
-// micro-probes. In particular, AMD radeonsi VA-API VPP deinterlacing is known
-// to fail on gfx1150, so DeinterlaceVAAPI must remain false unless verified.
-// Similarly, VAAPIVulkanReverseHWMap must only be true when a real micro-probe
-// confirms non-blank output through Vulkan libplacebo -> reverse VA-API hwmap.
+// probes. Under the direct libplacebo pipeline (RFC Phase 4), VulkanLibplacebo
+// and VulkanYadif reflect a live Vulkan PlGpuContext.
 type FilterCap struct {
-	ScaleVAAPI              bool `json:"scale_vaapi"`
-	DeinterlaceVAAPI        bool `json:"deinterlace_vaapi"`
-	VulkanLibplacebo        bool `json:"vulkan_libplacebo"`
-	VulkanYadif             bool `json:"vulkan_yadif"`
-	VAAPIVulkanReverseHWMap bool `json:"vaapi_vulkan_reverse_hwmap"`
-	ScaleCUDA               bool `json:"scale_cuda"`
-	TonemapCUDA             bool `json:"tonemap_cuda,omitempty"`
-	ScaleQSV                bool `json:"scale_qsv"`
+	ScaleVAAPI       bool `json:"scale_vaapi"`
+	DeinterlaceVAAPI bool `json:"deinterlace_vaapi"`
+	VulkanLibplacebo bool `json:"vulkan_libplacebo"`
+	VulkanYadif      bool `json:"vulkan_yadif"`
+	ScaleCUDA        bool `json:"scale_cuda"`
+	TonemapCUDA      bool `json:"tonemap_cuda,omitempty"`
+	ScaleQSV         bool `json:"scale_qsv"`
 }
 
 // HardwareMatrix captures the verified hardware decode, encode, and filter

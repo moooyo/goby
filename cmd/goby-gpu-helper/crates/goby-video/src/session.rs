@@ -4,12 +4,27 @@ use std::ptr;
 use goby_audio::{AudioPipe, FileIdentity};
 use goby_helper_wire::JobStartPayload;
 use goby_libav::{ffi, AvCodecCtx, AvFormatInput};
+use goby_placebo::{AssOverlayRenderer, RenderRequest};
 
-use crate::hw::{CachedVideoGraph, HwDecodeOpaque};
+use crate::hw::HwDecodeOpaque;
+
+/// Warm direct `libplacebo` video rendering state preserved inside
+/// `CachedStreamSession` across consecutive seeks, replacing the legacy
+/// 26-field `CachedVideoGraph` and 22-field `VideoGraphKey`.
+pub struct CachedPlaceboVideoState {
+    pub req: RenderRequest,
+    pub dst_w: i32,
+    pub dst_h: i32,
+    pub dst_sw_fmt: ffi::AVPixelFormat,
+    pub dst_sar: ffi::AVRational,
+    pub dst_is_hw: bool,
+    pub ass: Option<AssOverlayRenderer>,
+}
 
 /// Exact matching key for a resident stateful `CachedStreamSession`.
-/// Every field that changes demuxer, decoder, filter graph, video encoder, or
-/// audio pipeline configuration is included so mismatched jobs always rebuild cleanly.
+/// Every field that changes demuxer, decoder, render target, video encoder,
+/// subtitle overlay, or audio pipeline configuration is included so mismatched
+/// jobs always rebuild cleanly.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamSessionKey {
     pub stream_key: String,
@@ -30,7 +45,6 @@ pub struct StreamSessionKey {
     pub source_bit_depth: i32,
     pub source_hdr: String,
     pub preserve_hdr: bool,
-    pub vaapi_vulkan_reverse_hwmap: bool,
     pub decode_backend: String,
     pub filter_backend: String,
     pub encode_backend: String,
@@ -105,7 +119,6 @@ impl StreamSessionKey {
             source_bit_depth: job.source_bit_depth,
             source_hdr: job.source_hdr.to_ascii_lowercase(),
             preserve_hdr: job.preserve_hdr,
-            vaapi_vulkan_reverse_hwmap: job.vaapi_vulkan_reverse_hwmap,
             decode_backend: job.decode_backend.to_ascii_lowercase(),
             filter_backend: job.filter_backend.to_ascii_lowercase(),
             encode_backend: job.encode_backend.to_ascii_lowercase(),
@@ -125,23 +138,26 @@ impl StreamSessionKey {
 }
 
 /// Resident stateful transcode session kept warm inside `PersistentHwState`
-/// across consecutive seeks for the same stream.
+/// across consecutive seeks for the same stream on the direct `libplacebo`
+/// pipeline.
 ///
 /// Reuses the already-opened seekable demuxer (`AvFormatInput`), video decoder
-/// (`vdec_ctx`), configured filter graph (`vgraph`), video encoder (`venc_ctx`),
-/// and audio pipeline (`audio`) so seeks perform an in-place `av_seek_frame` +
-/// `avcodec_flush_buffers` + monotonic encoder PTS epoch jump with zero
+/// (`vdec_ctx`), direct `libplacebo` render parameters & `AssOverlayRenderer`
+/// (`placebo`), video encoder (`venc_ctx`), and audio pipeline (`audio`) so
+/// seeks perform an in-place `av_seek_frame` + `avcodec_flush_buffers` +
+/// `pl_renderer_flush_cache` + monotonic encoder PTS epoch jump with zero
 /// `avformat_open_input` or `avcodec_open2` overhead.
 ///
-/// Field declaration order enforces safe libav teardown: encoders and filter
-/// graphs drop before decoders and `ifmt`, and `_vdec_opaque` drops last.
+/// Field declaration order enforces safe libav & libplacebo teardown:
+/// `placebo` (including `AssOverlayRenderer` `pl_tex` on `hw.pl_ctx`) and
+/// `venc_ctx` drop before decoders and `ifmt`, and `_vdec_opaque` drops last.
 pub struct CachedStreamSession {
     pub key: StreamSessionKey,
+    pub placebo: Option<CachedPlaceboVideoState>,
     pub venc_ctx: Option<AvCodecCtx>,
     pub venc_last_internal_pts: i64,
     pub venc_name: &'static str,
     pub venc_use_hw: bool,
-    pub vgraph: Option<CachedVideoGraph>,
     pub dec_frames_epoch: u64,
     pub audio: AudioPipe,
     pub vdec_ctx: AvCodecCtx,
@@ -159,7 +175,7 @@ impl CachedStreamSession {
             && self.dec_frames_epoch == current_dec_epoch
             && self.ifmt.is_seekable()
             && !self.in_vstream.is_null()
-            && self.vgraph.is_some()
+            && self.placebo.is_some()
             && self.venc_ctx.is_some()
             && self.audio.can_reuse_for_session()
     }
@@ -243,7 +259,7 @@ mod tests {
         assert!(StreamSessionKey::from_job(&bad2, None).is_none());
         assert!(
             StreamSessionKey::from_job_with_options(&bad2, None, true).is_some(),
-            "interlaced stream must be session-eligible when direct placebo BWDIF reuse is enabled"
+            "interlaced stream must be session-eligible when direct placebo reuse is enabled"
         );
 
         let mut bad3 = sample_job();

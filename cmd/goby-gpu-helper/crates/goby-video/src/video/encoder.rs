@@ -4,12 +4,13 @@ use std::ptr;
 use goby_helper_wire::{CancelState, JobResult, JobStartPayload};
 use goby_libav::{
     av_err_eagain, av_err_eof, av_err_exit, av_err_string, av_inv_q, av_nopts, ffi, mktag_hvc1,
-    rational, to_cstring, AvBufferRef, AvCodecCtx, AvDict, AvFilterGraph, AvFrame, AvPacket,
+    rational, to_cstring, AvBufferRef, AvCodecCtx, AvDict, AvFilterGraph, AvPacket,
 };
 use goby_placebo::{
     AssOverlayRenderer, GpuBitmapOverlayCache, PipelineMode, PlaceboPreset, RenderRequest,
 };
-use crate::hw::{CachedVideoGraph, PersistentHwState, VideoGraphKey};
+use crate::hw::PersistentHwState;
+use crate::session::CachedPlaceboVideoState;
 
 use super::bitmap_sub::BitmapSubtitleBurner;
 
@@ -306,7 +307,6 @@ unsafe fn stamp_preserve_hdr_color(
 pub(super) struct VideoEncPipe<'a> {
     hw: &'a PersistentHwState,
     owned_graph: Option<AvFilterGraph>,
-    checked_out_graph: Option<CachedVideoGraph>,
     init_dec_frames_epoch: u64,
     pub(super) src_ctx: *mut ffi::AVFilterContext,
     sink_ctx: *mut ffi::AVFilterContext,
@@ -321,8 +321,6 @@ pub(super) struct VideoEncPipe<'a> {
     placebo_bmp_cache: GpuBitmapOverlayCache,
     placebo_ass: Option<AssOverlayRenderer>,
     src_tb: ffi::AVRational,
-    pts_offset: i64,
-    pts_offset_set: bool,
     pub(super) enc_ctx: Option<AvCodecCtx>,
     enc_name: &'static str,
     enc_use_hw: bool,
@@ -349,7 +347,6 @@ impl<'a> VideoEncPipe<'a> {
         Self {
             hw,
             owned_graph: None,
-            checked_out_graph: None,
             init_dec_frames_epoch: 0,
             src_ctx: ptr::null_mut(),
             sink_ctx: ptr::null_mut(),
@@ -364,8 +361,6 @@ impl<'a> VideoEncPipe<'a> {
             placebo_bmp_cache: GpuBitmapOverlayCache::new(),
             placebo_ass: None,
             src_tb: rational(0, 1),
-            pts_offset: 0,
-            pts_offset_set: false,
             enc_ctx: None,
             enc_name: "",
             enc_use_hw: false,
@@ -394,7 +389,7 @@ impl<'a> VideoEncPipe<'a> {
         job: &JobStartPayload,
         in_vstream: *mut ffi::AVStream,
         out_stream: *mut ffi::AVStream,
-        vgraph: CachedVideoGraph,
+        placebo: CachedPlaceboVideoState,
         mut enc_ctx: AvCodecCtx,
         dec_frames_epoch: u64,
         venc_last_internal_pts: i64,
@@ -423,16 +418,21 @@ impl<'a> VideoEncPipe<'a> {
         self.chunk_ms = resolve_chunk_duration_ms(self.grid_ms, job.chunk_duration_ms);
         self.first_chunk_ms = resolve_first_chunk_duration_ms(self.chunk_ms);
         self.first_chunk_flushed = false;
-        self.src_ctx = vgraph.src_ctx;
-        self.sink_ctx = vgraph.sink_ctx;
-        self.checked_out_graph = Some(vgraph);
+        self.src_ctx = ptr::null_mut();
+        self.sink_ctx = ptr::null_mut();
         self.owned_graph = None;
         self.init_dec_frames_epoch = dec_frames_epoch;
         self.filter_failed = false;
-        self.use_direct_placebo = false;
+        self.use_direct_placebo = true;
+        self.placebo_req = placebo.req;
+        self.placebo_dst_w = placebo.dst_w;
+        self.placebo_dst_h = placebo.dst_h;
+        self.placebo_dst_sw_fmt = placebo.dst_sw_fmt;
+        self.placebo_dst_sar = placebo.dst_sar;
+        self.placebo_dst_is_vaapi = placebo.dst_is_hw;
+        self.placebo_bmp_cache.clear();
+        self.placebo_ass = placebo.ass;
         self.src_tb = unsafe { (*in_vstream).time_base };
-        self.pts_offset = 0;
-        self.pts_offset_set = false;
         self.enc_ctx = Some(enc_ctx);
         self.enc_name = venc_name;
         self.enc_use_hw = venc_use_hw;
@@ -448,47 +448,37 @@ impl<'a> VideoEncPipe<'a> {
         self.encoded_frames = 0;
         self.next_chunk_flush_us = nopts;
         self.has_unflushed_video = false;
+        self.hw.flush_placebo_cache();
     }
 
     pub(super) fn take_for_session(
         &mut self,
-    ) -> Option<(CachedVideoGraph, AvCodecCtx, u64, i64, &'static str, bool)> {
+    ) -> Option<(CachedPlaceboVideoState, AvCodecCtx, u64, i64, &'static str, bool)> {
         if !self.initialized
+            || !self.use_direct_placebo
             || self.filter_failed
             || self.enc_drained
             || self.hw.dec_frames_epoch() != self.init_dec_frames_epoch
         {
             return None;
         }
-        let g = self.checked_out_graph.as_ref()?;
-        if g.sink_ctx.is_null() {
-            return None;
-        }
-        let mut drained = false;
-        if let Some(mut tmp) = AvFrame::alloc() {
-            let eagain = av_err_eagain();
-            for _ in 0..32 {
-                let rc = unsafe { ffi::av_buffersink_get_frame(g.sink_ctx, tmp.as_mut_ptr()) };
-                tmp.unref();
-                if rc == eagain {
-                    drained = true;
-                    break;
-                }
-                if rc < 0 {
-                    break;
-                }
-            }
-        }
-        if !drained {
-            return None;
-        }
-        let graph = self.checked_out_graph.take()?;
         let enc_ctx = self.enc_ctx.take()?;
+        let placebo = CachedPlaceboVideoState {
+            req: self.placebo_req,
+            dst_w: self.placebo_dst_w,
+            dst_h: self.placebo_dst_h,
+            dst_sw_fmt: self.placebo_dst_sw_fmt,
+            dst_sar: self.placebo_dst_sar,
+            dst_is_hw: self.placebo_dst_is_vaapi,
+            ass: self.placebo_ass.take(),
+        };
+        self.placebo_bmp_cache.clear();
         self.src_ctx = ptr::null_mut();
         self.sink_ctx = ptr::null_mut();
+        self.use_direct_placebo = false;
         self.initialized = false;
         Some((
-            graph,
+            placebo,
             enc_ctx,
             self.init_dec_frames_epoch,
             self.enc_last_internal_pts,
@@ -506,9 +496,15 @@ impl<'a> VideoEncPipe<'a> {
     }
 
     /// Resets a drained video encoder with `avcodec_flush_buffers` when the codec
-    /// advertises `AV_CODEC_CAP_ENCODER_FLUSH`, clearing `enc_drained` so
-    /// consecutive deterministic VOD batches reuse the warm `CachedStreamSession`.
+    /// advertises `AV_CODEC_CAP_ENCODER_FLUSH` and supports safe post-EOF reuse.
+    /// Note: FFmpeg's `libx264` wrapper advertises `AV_CODEC_CAP_ENCODER_FLUSH`
+    /// but can return `AVERROR_EXTERNAL` on the first frame after an EOF flush,
+    /// so drained `libx264` contexts are rebuilt cleanly on the next window
+    /// (interactive mid-window seeks never drain to EOF and still reuse warm).
     pub(super) fn try_reset_drained_encoder(&mut self) -> bool {
+        if self.enc_name == "libx264" {
+            return false;
+        }
         let Some(ref mut enc) = self.enc_ctx else {
             return false;
         };
@@ -579,7 +575,7 @@ impl<'a> VideoEncPipe<'a> {
         let need_scale = target_w > 0 && target_h > 0 && (target_w != frame_w || target_h != frame_h);
         self.init_dec_frames_epoch = self.hw.dec_frames_epoch();
 
-        let (src_tb, src_sar, src_fr, color_space, color_range, color_primaries, color_trc) = unsafe {
+        let (src_tb, src_sar, src_fr, color_space, color_range) = unsafe {
             let f = &*first_frame;
             let par = &*(*in_vstream).codecpar;
             (
@@ -596,22 +592,10 @@ impl<'a> VideoEncPipe<'a> {
                 } else {
                     par.color_range
                 },
-                if f.color_primaries != ffi::AVCOL_PRI_UNSPECIFIED {
-                    f.color_primaries
-                } else {
-                    par.color_primaries
-                },
-                if f.color_trc != ffi::AVCOL_TRC_UNSPECIFIED {
-                    f.color_trc
-                } else {
-                    par.color_trc
-                },
             )
         };
 
         self.src_tb = src_tb;
-        self.pts_offset = 0;
-        self.pts_offset_set = false;
         self.filter_failed = false;
 
         let frame_fmt_ok_for_placebo = !decoded_hw
@@ -699,12 +683,8 @@ impl<'a> VideoEncPipe<'a> {
             }
         }
 
-        let mut graph_cacheable = false;
-        let mut pending_graph_key: Option<VideoGraphKey> = None;
-
         if direct_placebo_active {
             self.owned_graph = None;
-            self.checked_out_graph = None;
             self.src_ctx = ptr::null_mut();
             self.sink_ctx = ptr::null_mut();
             self.use_direct_placebo = true;
@@ -729,8 +709,6 @@ impl<'a> VideoEncPipe<'a> {
             let use_vulkan_hdr = can_run_vulkan_hdr(job, self.hw);
             let use_cuda_hdr = !use_vulkan_hdr && can_run_cuda_hdr(job, self.hw);
             let use_qsv_hdr = !use_vulkan_hdr && !use_cuda_hdr && can_run_qsv_hdr(job, self.hw);
-            let use_reverse_hwmap =
-                job.vaapi_vulkan_reverse_hwmap || self.hw.vaapi_vulkan_reverse_hwmap;
 
             let filter_descr = build_filter_descr_ex(
                 job,
@@ -742,7 +720,6 @@ impl<'a> VideoEncPipe<'a> {
                     use_vulkan_hdr,
                     use_cuda_hdr,
                     use_qsv_hdr,
-                    use_reverse_hwmap,
                     has_qsv_vaapi_parent: self.hw.vaapi_parent_ctx.is_some(),
                 },
                 need_scale,
@@ -753,107 +730,26 @@ impl<'a> VideoEncPipe<'a> {
                 dst_sw_fmt,
             );
 
-            let hw_frames_data = unsafe {
-                if !frame_hw_frames.is_null() {
-                    (*frame_hw_frames).data as usize
-                } else {
-                    0
-                }
-            };
-            let hw_frames_cacheable = !decoded_hw
-                || self
-                    .hw
-                    .cached_dec_frames_data_addr()
-                    .map(|addr| addr == hw_frames_data && hw_frames_data != 0)
-                    .unwrap_or(false);
-            // Scope cached AVFilterGraph reuse strictly to consecutive jobs/seeks
-            // sharing the same non-empty stream_key on progressive sources. Never
-            // cache stateful temporal deinterlace graphs (bwdif/yadif_cuda/vpp_qsv)
-            // across seeks, or buffered tail frames from t1 would leak into t2.
-            graph_cacheable = hw_frames_cacheable
-                && !job.stream_key.is_empty()
-                && !job.source_interlaced
-                && job.burn_subtitle_path.is_empty()
-                && job.burn_subtitle_codec.trim().is_empty();
             let graph_threads = if job.threads > 0 { job.threads } else { 2 };
-
-            {
-                let should_inval = self
-                    .hw
-                    .cached_vgraph
-                    .borrow()
-                    .as_ref()
-                    .map(|g| g.last_pushed_pts != nopts && g.last_pushed_pts > (i64::MAX / 4))
-                    .unwrap_or(false);
-                if should_inval {
-                    self.hw.invalidate_vgraph();
-                }
-            }
-
-            let graph_key = VideoGraphKey {
-                stream_key: job.stream_key.clone(),
-                hw_frames_data,
-                filter_descr: filter_descr.clone(),
-                width: frame_w,
-                height: frame_h,
-                format: frame_fmt,
-                sw_format: src_sw_fmt,
+            let (graph, src_ctx, sink_ctx) = configure_filter_graph(
+                self.hw,
+                &filter_descr,
+                graph_threads,
+                frame_fmt,
+                src_tb,
+                frame_w,
+                frame_h,
+                src_sar,
+                src_fr,
                 color_space,
                 color_range,
-                color_primaries,
-                color_trc,
-                tb_num: src_tb.num,
-                tb_den: src_tb.den,
-                sar_num: src_sar.num,
-                sar_den: src_sar.den,
-                fr_num: src_fr.num,
-                fr_den: src_fr.den,
+                frame_hw_frames,
                 use_vulkan_hdr,
-                preserve_hdr,
-                vaapi_vulkan_reverse_hwmap: use_reverse_hwmap,
-                source_interlaced: job.source_interlaced,
-                threads: graph_threads,
-            };
+            )?;
 
-            let cached_hit = if graph_cacheable {
-                self.hw.checkout_matching_vgraph(&graph_key)
-            } else {
-                None
-            };
-
-            if let Some(g) = cached_hit {
-                // Exclusively own the resident AVFilterGraph for this job (zero UAF even if
-                // hw_get_format replaces the decoder surface pool mid-stream).
-                self.src_ctx = g.src_ctx;
-                self.sink_ctx = g.sink_ctx;
-                self.owned_graph = None;
-                self.checked_out_graph = Some(g);
-            } else {
-                // Drop any previous stream's cached filter graph cleanly before rebuilding.
-                self.hw.invalidate_vgraph();
-
-                let (graph, src_ctx, sink_ctx) = configure_filter_graph(
-                    self.hw,
-                    &filter_descr,
-                    graph_threads,
-                    frame_fmt,
-                    src_tb,
-                    frame_w,
-                    frame_h,
-                    src_sar,
-                    src_fr,
-                    color_space,
-                    color_range,
-                    frame_hw_frames,
-                    use_vulkan_hdr,
-                )?;
-
-                self.owned_graph = Some(graph);
-                self.checked_out_graph = None;
-                self.src_ctx = src_ctx;
-                self.sink_ctx = sink_ctx;
-            }
-            pending_graph_key = Some(graph_key);
+            self.owned_graph = Some(graph);
+            self.src_ctx = src_ctx;
+            self.sink_ctx = sink_ctx;
         }
 
         // Open video encoder reusing persistent hw_device_ctx & output hw_frames_ctx.
@@ -1119,53 +1015,11 @@ impl<'a> VideoEncPipe<'a> {
         self.enc_last_internal_pts = 0;
         self.enc_drained = false;
 
-        if graph_cacheable {
-            if let (Some(graph), Some(graph_key)) =
-                (self.owned_graph.take(), pending_graph_key.take())
-            {
-                self.checked_out_graph = Some(PersistentHwState::new_cached_vgraph(
-                    graph,
-                    self.src_ctx,
-                    self.sink_ctx,
-                    graph_key,
-                ));
-            }
-        }
-
         self.initialized = true;
         Ok(())
     }
 
     pub(super) fn push_frame_to_graph(&mut self, frame: *mut ffi::AVFrame) -> c_int {
-        let nopts = av_nopts();
-        let frame_pts = unsafe { (*frame).pts };
-        if let Some(ref mut g) = self.checked_out_graph {
-            if frame_pts != nopts {
-                if !self.pts_offset_set {
-                    self.pts_offset_set = true;
-                    let last_pushed = g.last_pushed_pts;
-                    if last_pushed != nopts && frame_pts <= last_pushed {
-                        let mut step = 1i64;
-                        if self.src_tb.num > 0 && self.src_tb.den > 0 {
-                            step = unsafe {
-                                ffi::av_rescale_q(1, rational(1, 1), self.src_tb).max(1)
-                            };
-                        }
-                        self.pts_offset = (last_pushed + step) - frame_pts;
-                    } else {
-                        self.pts_offset = 0;
-                    }
-                }
-                let adjusted_pts = frame_pts + self.pts_offset;
-                unsafe {
-                    (*frame).pts = adjusted_pts;
-                }
-                if g.last_pushed_pts == nopts || adjusted_pts > g.last_pushed_pts {
-                    g.last_pushed_pts = adjusted_pts;
-                }
-            }
-        }
-
         let err = unsafe {
             ffi::av_buffersrc_add_frame_flags(
                 self.src_ctx,
@@ -1660,7 +1514,6 @@ impl<'a> VideoEncPipe<'a> {
         }
         let eagain = av_err_eagain();
         let eof = av_err_eof();
-        let nopts = av_nopts();
         let sink_tb = unsafe { ffi::av_buffersink_get_time_base(self.sink_ctx) };
 
         loop {
@@ -1669,26 +1522,11 @@ impl<'a> VideoEncPipe<'a> {
             }
             let err = unsafe { ffi::av_buffersink_get_frame(self.sink_ctx, filt_frame) };
             if err == eagain || err == eof {
-                if err == eof && !self.owns_graph() {
-                    self.filter_failed = true;
-                }
                 return 0;
             }
             if err < 0 {
                 self.filter_failed = true;
                 return err;
-            }
-
-            unsafe {
-                if self.pts_offset != 0 && (*filt_frame).pts != nopts {
-                    let off_sink = if sink_tb.num == self.src_tb.num && sink_tb.den == self.src_tb.den
-                    {
-                        self.pts_offset
-                    } else {
-                        ffi::av_rescale_q(self.pts_offset, self.src_tb, sink_tb)
-                    };
-                    (*filt_frame).pts -= off_sink;
-                }
             }
 
             let rc = self.encode_and_mux_frame(
@@ -1713,33 +1551,8 @@ impl<'a> VideoEncPipe<'a> {
 impl Drop for VideoEncPipe<'_> {
     fn drop(&mut self) {
         self.owned_graph = None;
-        if let Some(g) = self.checked_out_graph.take() {
-            let epoch_ok = self.hw.dec_frames_epoch() == self.init_dec_frames_epoch;
-            let mut can_return = !self.filter_failed && epoch_ok && !g.sink_ctx.is_null();
-            if can_return {
-                let mut drained = false;
-                if let Some(mut tmp) = AvFrame::alloc() {
-                    let eagain = av_err_eagain();
-                    for _ in 0..32 {
-                        let rc = unsafe {
-                            ffi::av_buffersink_get_frame(g.sink_ctx, tmp.as_mut_ptr())
-                        };
-                        tmp.unref();
-                        if rc == eagain {
-                            drained = true;
-                            break;
-                        }
-                        if rc < 0 {
-                            break;
-                        }
-                    }
-                }
-                can_return = drained;
-            }
-            if can_return {
-                self.hw.return_cached_vgraph(g);
-            }
-        }
+        self.placebo_ass = None;
+        self.placebo_bmp_cache.clear();
         self.src_ctx = ptr::null_mut();
         self.sink_ctx = ptr::null_mut();
         self.enc_ctx = None;

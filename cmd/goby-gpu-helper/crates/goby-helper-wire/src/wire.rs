@@ -89,8 +89,6 @@ pub struct HelloPayload {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub cache_dir: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub vaapi_vulkan_reverse_hwmap: bool,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub lane: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub max_concurrent_jobs: u32,
@@ -211,8 +209,6 @@ pub struct JobStartPayload {
     pub source_interlaced: bool,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub preserve_hdr: bool,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub vaapi_vulkan_reverse_hwmap: bool,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub decode_backend: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]

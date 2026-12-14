@@ -84,10 +84,11 @@ mod tests {
 
     #[test]
     fn pipeline_mode_and_preset_parsing() {
-        assert_eq!(PipelineMode::parse(""), PipelineMode::AvFilter);
-        assert_eq!(PipelineMode::parse("avfilter"), PipelineMode::AvFilter);
+        assert_eq!(PipelineMode::parse(""), PipelineMode::Placebo);
         assert_eq!(PipelineMode::parse("placebo"), PipelineMode::Placebo);
         assert_eq!(PipelineMode::parse("LIBPLACEBO"), PipelineMode::Placebo);
+        assert_eq!(PipelineMode::parse("avfilter"), PipelineMode::AvFilter);
+        assert_eq!(PipelineMode::parse("legacy"), PipelineMode::AvFilter);
 
         assert_eq!(PlaceboPreset::parse(""), PlaceboPreset::Balanced);
         assert_eq!(PlaceboPreset::parse("fast"), PlaceboPreset::Fast);

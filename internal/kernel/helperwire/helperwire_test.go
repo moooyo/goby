@@ -84,12 +84,11 @@ func TestSocketPairTaggedEnvelopeRoundTrip(t *testing.T) {
 
 	// 1. Hello
 	wantHello := Message{
-		Op:                      OpHello,
-		Lane:                    LaneInteractive,
-		HWBackend:               "vaapi",
-		HWDevice:                "/dev/dri/renderD128",
-		CacheDir:                "/tmp/goby-gpu-cache",
-		VAAPIVulkanReverseHWMap: true,
+		Op:        OpHello,
+		Lane:      LaneInteractive,
+		HWBackend: "vaapi",
+		HWDevice:  "/dev/dri/renderD128",
+		CacheDir:  "/tmp/goby-gpu-cache",
 	}
 	if err := parent.Send(wantHello); err != nil {
 		t.Fatalf("Send hello: %v", err)
@@ -106,8 +105,7 @@ func TestSocketPairTaggedEnvelopeRoundTrip(t *testing.T) {
 		t.Fatalf("unmarshal hello: %v", err)
 	}
 	if gotHello.Op != OpHello || gotHello.Lane != LaneInteractive ||
-		gotHello.HWBackend != "vaapi" || gotHello.HWDevice != "/dev/dri/renderD128" ||
-		!gotHello.VAAPIVulkanReverseHWMap {
+		gotHello.HWBackend != "vaapi" || gotHello.HWDevice != "/dev/dri/renderD128" {
 		t.Fatalf("got hello %+v, want %+v", gotHello, wantHello)
 	}
 

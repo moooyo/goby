@@ -1,7 +1,8 @@
 use std::env;
 
 /// Selects the active video processing backend via `GOBY_VIDEO_PIPELINE`.
-/// Defaults to `AvFilter` during RFC Phases 1-3 until Phase 4 default cutover.
+/// Defaults to `Placebo` (direct `libplacebo` GPU pipeline, RFC Phase 4).
+/// Set `GOBY_VIDEO_PIPELINE=avfilter` to force the legacy CPU/fallback `AVFilterGraph`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PipelineMode {
     AvFilter,
@@ -11,15 +12,15 @@ pub enum PipelineMode {
 impl PipelineMode {
     pub fn parse(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "placebo" | "libplacebo" | "direct" => Self::Placebo,
-            _ => Self::AvFilter,
+            "avfilter" | "legacy" => Self::AvFilter,
+            _ => Self::Placebo,
         }
     }
 
     pub fn from_env() -> Self {
         env::var("GOBY_VIDEO_PIPELINE")
             .map(|v| Self::parse(&v))
-            .unwrap_or(Self::AvFilter)
+            .unwrap_or(Self::Placebo)
     }
 
     /// Explicit opt-in flag (`GOBY_PLACEBO_ALLOW_SW_VULKAN=1|true`) permitting

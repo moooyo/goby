@@ -1,7 +1,7 @@
 # Goby Architecture Specification (RFC): Direct `libplacebo` GPU Video Pipeline (Step 1) & Native Vulkan Video Evolution Path
 
 - **Title**: Replacing `AVFilterGraph` with Direct `libplacebo` GPU Frame Processing in `goby-gpu-helper` (Step 1 of Two-Step Video Pipeline Evolution)
-- **Status**: Proposed — Architecture & Implementation Plan (Builds on RFC v5.0)
+- **Status**: Implemented (Phases 1–4 Default Cutover Complete; Step 2 Native Vulkan Video Deferred Pending Driver Graduation Criteria)
 - **Date**: 2026-12-14
 - **Related**:
   - [Production Hardening & Modularization Specification (RFC v5.0)](rfc-v5-production-hardening-and-modularization.md)

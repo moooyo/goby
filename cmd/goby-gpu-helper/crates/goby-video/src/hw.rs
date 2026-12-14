@@ -7,7 +7,7 @@ use std::time::Duration;
 use goby_audio::{AudioSessionCache, AudioSessionKey, CachedAudioSession};
 use goby_helper_wire::HelloPayload;
 use goby_libav::{
-    av_err_eagain, av_err_eof, av_err_string, av_nopts, ffi, libav_version_string, rational,
+    av_err_eagain, av_err_eof, av_err_string, ffi, libav_version_string, rational,
     to_cstring, AvBufferRef, AvDict, AvFilterGraph, AvFrame,
 };
 
@@ -21,95 +21,6 @@ pub struct CachedDecHwFrames {
     pub height: i32,
 }
 
-pub struct CachedVideoGraph {
-    pub _graph: AvFilterGraph,
-    pub src_ctx: *mut ffi::AVFilterContext,
-    pub sink_ctx: *mut ffi::AVFilterContext,
-    pub stream_key: String,
-    pub hw_frames_data: usize,
-    pub filter_descr: String,
-    pub width: i32,
-    pub height: i32,
-    pub format: i32,
-    pub sw_format: ffi::AVPixelFormat,
-    pub color_space: ffi::AVColorSpace,
-    pub color_range: ffi::AVColorRange,
-    pub color_primaries: ffi::AVColorPrimaries,
-    pub color_trc: ffi::AVColorTransferCharacteristic,
-    pub tb_num: i32,
-    pub tb_den: i32,
-    pub sar_num: i32,
-    pub sar_den: i32,
-    pub fr_num: i32,
-    pub fr_den: i32,
-    pub use_vulkan_hdr: bool,
-    pub preserve_hdr: bool,
-    pub vaapi_vulkan_reverse_hwmap: bool,
-    pub source_interlaced: bool,
-    pub threads: i32,
-    pub last_pushed_pts: i64,
-}
-
-#[derive(Debug, Clone)]
-pub struct VideoGraphKey {
-    pub stream_key: String,
-    pub hw_frames_data: usize,
-    pub filter_descr: String,
-    pub width: i32,
-    pub height: i32,
-    pub format: i32,
-    pub sw_format: ffi::AVPixelFormat,
-    pub color_space: ffi::AVColorSpace,
-    pub color_range: ffi::AVColorRange,
-    pub color_primaries: ffi::AVColorPrimaries,
-    pub color_trc: ffi::AVColorTransferCharacteristic,
-    pub tb_num: i32,
-    pub tb_den: i32,
-    pub sar_num: i32,
-    pub sar_den: i32,
-    pub fr_num: i32,
-    pub fr_den: i32,
-    pub use_vulkan_hdr: bool,
-    pub preserve_hdr: bool,
-    pub vaapi_vulkan_reverse_hwmap: bool,
-    pub source_interlaced: bool,
-    pub threads: i32,
-}
-
-impl CachedVideoGraph {
-    /// Matches a cached `AVFilterGraph` strictly for the same non-empty
-    /// `stream_key` and identical frame/filter parameters. Different movies,
-    /// tracks, or empty `stream_key` values always force a clean rebuild.
-    pub fn matches(&self, key: &VideoGraphKey) -> bool {
-        !self.stream_key.is_empty()
-            && !key.stream_key.is_empty()
-            && !self.source_interlaced
-            && !key.source_interlaced
-            && self.stream_key == key.stream_key
-            && self.hw_frames_data == key.hw_frames_data
-            && self.width == key.width
-            && self.height == key.height
-            && self.format == key.format
-            && self.sw_format == key.sw_format
-            && self.color_space == key.color_space
-            && self.color_range == key.color_range
-            && self.color_primaries == key.color_primaries
-            && self.color_trc == key.color_trc
-            && self.tb_num == key.tb_num
-            && self.tb_den == key.tb_den
-            && self.sar_num == key.sar_num
-            && self.sar_den == key.sar_den
-            && self.fr_num == key.fr_num
-            && self.fr_den == key.fr_den
-            && self.use_vulkan_hdr == key.use_vulkan_hdr
-            && self.preserve_hdr == key.preserve_hdr
-            && self.vaapi_vulkan_reverse_hwmap == key.vaapi_vulkan_reverse_hwmap
-            && self.source_interlaced == key.source_interlaced
-            && self.threads == key.threads
-            && self.filter_descr == key.filter_descr
-    }
-}
-
 /// Persistent GPU device contexts & caches kept warm in resident helper memory
 /// across consecutive seek/transcode jobs.
 ///
@@ -117,15 +28,13 @@ impl CachedVideoGraph {
 /// Fault Domain`, zero `Send`/`Sync` sharing); `RefCell` permits safe
 /// synchronous borrowing inside libavcodec's `hw_get_format` callback.
 ///
-/// Drop order matters: `cached_stream`, `audio_cache`, `cached_vgraph`,
-/// `pl_output_pool`, `cached_dec_hw_frames`, and `pl_ctx` hold libav/Vulkan
-/// references into `vulkan_ctx`, `hw_device_ctx`, and `vaapi_parent_ctx`, and
-/// therefore MUST be declared before the device contexts (`vaapi_parent_ctx`
-/// drops last).
+/// Drop order matters: `cached_stream`, `audio_cache`, `pl_output_pool`,
+/// `cached_dec_hw_frames`, and `pl_ctx` hold libav/Vulkan references into
+/// `vulkan_ctx`, `hw_device_ctx`, and `vaapi_parent_ctx`, and therefore MUST
+/// be declared before the device contexts (`vaapi_parent_ctx` drops last).
 pub struct PersistentHwState {
     pub cached_stream: RefCell<Option<CachedStreamSession>>,
     pub audio_cache: AudioSessionCache,
-    pub cached_vgraph: RefCell<Option<CachedVideoGraph>>,
     pub pl_output_pool: RefCell<Option<goby_placebo::OutputSurfacePool>>,
     pub cached_dec_hw_frames: RefCell<Option<CachedDecHwFrames>>,
     pub pl_ctx: Option<goby_placebo::PlGpuContext>,
@@ -136,7 +45,6 @@ pub struct PersistentHwState {
     pub hw_context_warm: bool,
     pub hw_backend: String,
     pub hw_device: String,
-    pub vaapi_vulkan_reverse_hwmap: bool,
     pub qsv_low_power: bool,
     pub dec_frames_epoch: Cell<u64>,
 }
@@ -152,7 +60,6 @@ impl PersistentHwState {
         Self {
             cached_stream: RefCell::new(None),
             audio_cache: AudioSessionCache::new(),
-            cached_vgraph: RefCell::new(None),
             pl_output_pool: RefCell::new(None),
             cached_dec_hw_frames: RefCell::new(None),
             pl_ctx: None,
@@ -163,7 +70,6 @@ impl PersistentHwState {
             hw_context_warm: false,
             hw_backend: "software".to_string(),
             hw_device: String::new(),
-            vaapi_vulkan_reverse_hwmap: false,
             qsv_low_power: false,
             dec_frames_epoch: Cell::new(0),
         }
@@ -210,10 +116,6 @@ impl PersistentHwState {
 
     pub fn evict_expired_audio_session(&self, ttl: Duration) {
         self.audio_cache.evict_expired(ttl);
-    }
-
-    pub fn invalidate_vgraph(&self) {
-        self.cached_vgraph.borrow_mut().take();
     }
 
     pub fn invalidate_pl_output_pool(&self) {
@@ -340,7 +242,6 @@ impl PersistentHwState {
     pub fn release_persistent_caches(&self) {
         self.invalidate_stream_session();
         self.invalidate_audio_session();
-        self.invalidate_vgraph();
         self.invalidate_pl_output_pool();
         self.invalidate_dec_hw_frames();
         if let Some(ref ctx) = self.pl_ctx {
@@ -352,7 +253,6 @@ impl PersistentHwState {
     pub fn has_persistent_caches(&self) -> bool {
         self.cached_stream.borrow().is_some()
             || self.audio_cache.is_populated()
-            || self.cached_vgraph.borrow().is_some()
             || self.pl_output_pool.borrow().is_some()
             || self.cached_dec_hw_frames.borrow().is_some()
     }
@@ -442,7 +342,6 @@ impl PersistentHwState {
         if hello.lane.eq_ignore_ascii_case("background") {
             self.hw_backend = "software".to_string();
             self.hw_device.clear();
-            self.vaapi_vulkan_reverse_hwmap = false;
             self.hw_device_type = ffi::AV_HWDEVICE_TYPE_NONE;
             self.hw_context_warm = false;
             return;
@@ -454,7 +353,6 @@ impl PersistentHwState {
             "software".to_string()
         };
         self.hw_device = hello.hw_device.clone();
-        self.vaapi_vulkan_reverse_hwmap = hello.vaapi_vulkan_reverse_hwmap;
 
         let req_type = parse_hw_backend_type(&self.hw_backend);
         if req_type == ffi::AV_HWDEVICE_TYPE_NONE {
@@ -694,12 +592,8 @@ impl PersistentHwState {
             return;
         };
 
-        // New decoder surface pool: bump epoch and drop any idle cached filter graph.
-        // Active jobs hold exclusive RAII ownership of their checked-out graph, so
-        // this can never free a graph currently in use by VideoEncPipe.
         self.dec_frames_epoch
             .set(self.dec_frames_epoch.get().wrapping_add(1));
-        self.invalidate_vgraph();
         ffi::av_buffer_unref(&mut (*ctx).hw_frames_ctx);
         (*ctx).hw_frames_ctx = ffi::av_buffer_ref(owned_ref.as_ptr());
 
@@ -714,71 +608,6 @@ impl PersistentHwState {
 
     pub fn dec_frames_epoch(&self) -> u64 {
         self.dec_frames_epoch.get()
-    }
-
-    pub fn cached_dec_frames_data_addr(&self) -> Option<usize> {
-        self.cached_dec_hw_frames
-            .borrow()
-            .as_ref()
-            .map(|c| c.frames_ctx.data_addr())
-    }
-
-    /// Checks out a matching cached filter graph by moving ownership out of
-    /// `PersistentHwState`. Any non-matching idle graph is discarded.
-    pub fn checkout_matching_vgraph(&self, key: &VideoGraphKey) -> Option<CachedVideoGraph> {
-        let mut slot = self.cached_vgraph.borrow_mut();
-        let matches = slot
-            .as_ref()
-            .map(|g| g.matches(key) && !g.src_ctx.is_null() && !g.sink_ctx.is_null())
-            .unwrap_or(false);
-        if matches {
-            slot.take()
-        } else {
-            slot.take();
-            None
-        }
-    }
-
-    /// Returns a checked-out filter graph to `PersistentHwState` once the job
-    /// completes cleanly and the decoder frame pool epoch has not changed.
-    pub fn return_cached_vgraph(&self, graph: CachedVideoGraph) {
-        *self.cached_vgraph.borrow_mut() = Some(graph);
-    }
-
-    pub fn new_cached_vgraph(
-        graph: AvFilterGraph,
-        src_ctx: *mut ffi::AVFilterContext,
-        sink_ctx: *mut ffi::AVFilterContext,
-        key: VideoGraphKey,
-    ) -> CachedVideoGraph {
-        CachedVideoGraph {
-            _graph: graph,
-            src_ctx,
-            sink_ctx,
-            stream_key: key.stream_key,
-            hw_frames_data: key.hw_frames_data,
-            filter_descr: key.filter_descr,
-            width: key.width,
-            height: key.height,
-            format: key.format,
-            sw_format: key.sw_format,
-            color_space: key.color_space,
-            color_range: key.color_range,
-            color_primaries: key.color_primaries,
-            color_trc: key.color_trc,
-            tb_num: key.tb_num,
-            tb_den: key.tb_den,
-            sar_num: key.sar_num,
-            sar_den: key.sar_den,
-            fr_num: key.fr_num,
-            fr_den: key.fr_den,
-            use_vulkan_hdr: key.use_vulkan_hdr,
-            preserve_hdr: key.preserve_hdr,
-            vaapi_vulkan_reverse_hwmap: key.vaapi_vulkan_reverse_hwmap,
-            source_interlaced: key.source_interlaced,
-            threads: key.threads,
-            last_pushed_pts: av_nopts(),
-        }
     }
 }
 
@@ -879,8 +708,6 @@ pub struct ProbeFilterCap {
     pub vulkan_libplacebo: bool,
     #[serde(default)]
     pub vulkan_yadif: bool,
-    #[serde(default)]
-    pub vaapi_vulkan_reverse_hwmap: bool,
     #[serde(default)]
     pub scale_cuda: bool,
     #[serde(default, skip_serializing_if = "is_false_bool")]
@@ -1385,47 +1212,6 @@ fn micro_probe_deinterlace_vaapi(hw: &PersistentHwState, vendor_id: &str, device
     )
 }
 
-fn micro_probe_vaapi_vulkan_reverse_hwmap(
-    hw: &PersistentHwState,
-    vendor_id: &str,
-    device_id: &str,
-) -> bool {
-    if hw.hw_device_type != ffi::AV_HWDEVICE_TYPE_VAAPI
-        || hw.hw_device_ctx.is_none()
-        || hw.vulkan_ctx.is_none()
-        || !has_av_filter("libplacebo")
-        || is_known_bad_amd_vaapi_quirk(vendor_id, device_id)
-    {
-        return false;
-    }
-    run_one_frame_filter_micro_probe(
-        hw,
-        "format=p010le,hwupload,hwmap,libplacebo=w=64:h=64:format=nv12:colorspace=bt709:\
-        color_primaries=bt709:color_trc=bt709:range=tv:tonemapping=bt.2390:peak_detect=0,\
-        hwmap=derive_device=vaapi:reverse=1,hwdownload,format=nv12",
-        ffi::AV_PIX_FMT_P010LE,
-        true,
-        false,
-        true,
-    )
-}
-
-fn micro_probe_warmup_libplacebo(hw: &PersistentHwState) -> bool {
-    if hw.vulkan_ctx.is_none() || !has_av_filter("libplacebo") {
-        return false;
-    }
-    run_one_frame_filter_micro_probe(
-        hw,
-        "libplacebo=w=64:h=64:format=nv12:colorspace=bt709:color_primaries=bt709:\
-        color_trc=bt709:range=tv:tonemapping=bt.2390:peak_detect=1:\
-        scene_threshold_low=1.0:scene_threshold_high=3.0,format=nv12",
-        ffi::AV_PIX_FMT_P010LE,
-        true,
-        false,
-        true,
-    )
-}
-
 fn detect_gpu_vendor_sysfs(backend: &str, device_path: &str) -> String {
     if backend.eq_ignore_ascii_case("nvenc") || backend.eq_ignore_ascii_case("cuda") {
         return "nvidia".to_string();
@@ -1618,7 +1404,6 @@ pub fn probe_hardware_matrix(requested_backend: &str, requested_device: &str) ->
         hw_backend: backend_norm.clone(),
         hw_device: resolved_device.clone(),
         cache_dir: String::new(),
-        vaapi_vulkan_reverse_hwmap: false,
         lane: "interactive".to_string(),
         max_concurrent_jobs: 1,
     };
@@ -1667,26 +1452,23 @@ pub fn probe_hardware_matrix(requested_backend: &str, requested_device: &str) ->
         }
     }
 
-    let has_libplacebo = hw.vulkan_ctx.is_some() && has_av_filter("libplacebo");
-    let has_yadif_vk = hw.vulkan_ctx.is_some() && has_av_filter("yadif_vulkan");
+    let has_direct_placebo = hw.pl_ctx.is_some();
+    let has_libplacebo =
+        has_direct_placebo || (hw.vulkan_ctx.is_some() && has_av_filter("libplacebo"));
+    let has_yadif_vk =
+        has_direct_placebo || (hw.vulkan_ctx.is_some() && has_av_filter("yadif_vulkan"));
     let is_cuda_backend = backend_norm == "nvenc" || backend_norm == "cuda";
     let deint_vaapi = if backend_norm == "vaapi" {
         micro_probe_deinterlace_vaapi(&hw, &vendor_id, &device_id)
     } else {
         false
     };
-    let rev_hwmap = if backend_norm == "vaapi" && has_libplacebo {
-        micro_probe_vaapi_vulkan_reverse_hwmap(&hw, &vendor_id, &device_id)
-    } else {
-        false
-    };
     let filters = ProbeFilterCap {
-        scale_vaapi: backend_norm == "vaapi" && has_av_filter("scale_vaapi"),
+        scale_vaapi: backend_norm == "vaapi" && (has_direct_placebo || has_av_filter("scale_vaapi")),
         deinterlace_vaapi: deint_vaapi,
         vulkan_libplacebo: has_libplacebo,
         vulkan_yadif: has_yadif_vk,
-        vaapi_vulkan_reverse_hwmap: rev_hwmap,
-        scale_cuda: is_cuda_backend && has_av_filter("scale_cuda"),
+        scale_cuda: is_cuda_backend && (has_direct_placebo || has_av_filter("scale_cuda")),
         tonemap_cuda: is_cuda_backend && has_av_filter("tonemap_cuda"),
         scale_qsv: backend_norm == "qsv" && has_av_filter("scale_qsv"),
     };
@@ -1737,7 +1519,6 @@ pub fn warmup_gpu_caches(requested_backend: &str, requested_device: &str, cache_
         },
         hw_device: requested_device.trim().to_string(),
         cache_dir: cache_dir.trim().to_string(),
-        vaapi_vulkan_reverse_hwmap: false,
         lane: "interactive".to_string(),
         max_concurrent_jobs: 1,
     };
@@ -1761,9 +1542,6 @@ pub fn warmup_gpu_caches(requested_backend: &str, requested_device: &str, cache_
         if micro_probe_hw_encoder(&hw, enc_name, ffi::AV_PIX_FMT_NV12) {
             warmed += 1;
         }
-    }
-    if hw.pl_ctx.is_none() && micro_probe_warmup_libplacebo(&hw) {
-        warmed += 1;
     }
     warmed
 }
@@ -1860,7 +1638,6 @@ mod tests {
                 deinterlace_vaapi: true,
                 vulkan_libplacebo: true,
                 vulkan_yadif: false,
-                vaapi_vulkan_reverse_hwmap: true,
                 scale_cuda: false,
                 tonemap_cuda: false,
                 scale_qsv: false,

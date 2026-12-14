@@ -654,13 +654,12 @@ func (p *Pool) spawnHelper(ctx context.Context) (*warmHelper, error) {
 		xdgCacheDir = filepath.Join(p.cacheDir, "xdg_cache")
 	}
 	hello := helperwire.Message{
-		Op:                      helperwire.OpHello,
-		Lane:                    p.cfg.Lane,
-		HWBackend:               p.cfg.Hardware.Backend,
-		HWDevice:                p.cfg.Hardware.DevicePath,
-		CacheDir:                xdgCacheDir,
-		VAAPIVulkanReverseHWMap: p.cfg.Hardware.Filters.VAAPIVulkanReverseHWMap,
-		MaxConcurrentJobs:       1,
+		Op:                helperwire.OpHello,
+		Lane:              p.cfg.Lane,
+		HWBackend:         p.cfg.Hardware.Backend,
+		HWDevice:          p.cfg.Hardware.DevicePath,
+		CacheDir:          xdgCacheDir,
+		MaxConcurrentJobs: 1,
 	}
 	if err := h.conn.Send(hello); err != nil {
 		h.kill()

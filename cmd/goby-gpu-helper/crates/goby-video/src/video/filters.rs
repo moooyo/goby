@@ -163,14 +163,6 @@ pub(super) fn has_bitmap_subtitle_burn(job: &JobStartPayload) -> bool {
     !job.burn_subtitle_codec.trim().is_empty() && job.burn_subtitle_stream_index.unwrap_or(-1) >= 0
 }
 
-/// Reports whether HDR->SDR tone-mapping must run in a dedicated pre-blend
-/// filter graph before `BitmapSubtitleBurner::composite_onto_frame`, ensuring
-/// BT.709 SDR subtitle pixels are blended onto tone-mapped SDR frames rather
-/// than raw 10-bit PQ/HLG/Dolby Vision pixels.
-pub(super) fn should_tonemap_before_bitmap_burn(job: &JobStartPayload) -> bool {
-    has_bitmap_subtitle_burn(job) && is_hdr_source(&job.source_hdr) && !should_preserve_hdr(job)
-}
-
 fn build_text_subtitle_filter(job: &JobStartPayload) -> String {
     let escaped = escape_ffmpeg_filter_path(&job.burn_subtitle_path);
     if !job.burn_subtitle_fonts_dir.is_empty() {
@@ -231,59 +223,6 @@ fn build_sw_hdr_tonemap_chain(
         dst_sw_fmt,
         has_av_filter_named("zscale") && has_av_filter_named("tonemap"),
     )
-}
-
-/// Builds the pre-blend HDR->SDR tone-mapping filter graph that leaves SDR
-/// BT.709 frames in CPU memory (`dst_cpu_fmt`) so `BitmapSubtitleBurner` can
-/// alpha-blend PGS/VobSub/DVB subtitles onto SDR pixels before upload/encoding.
-pub(super) fn build_hdr_tonemap_cpu_filter_descr(
-    job: &JobStartPayload,
-    use_vulkan_hdr: bool,
-    need_scale: bool,
-    target_w: i32,
-    target_h: i32,
-    dst_cpu_fmt: &str,
-) -> String {
-    if use_vulkan_hdr {
-        let apply_dv = if is_dolby_vision_source(&job.source_hdr) {
-            1
-        } else {
-            0
-        };
-        let scale_part = if target_w > 0 && target_h > 0 {
-            format!("w={}:h={}:", target_w, target_h)
-        } else {
-            String::new()
-        };
-        format!(
-            "libplacebo={}format={}:colorspace=bt709:color_primaries=bt709:\
-            color_trc=bt709:range=tv:apply_dolbyvision={}:tonemapping=bt.2390:{},\
-            format={},{}",
-            scale_part,
-            dst_cpu_fmt,
-            apply_dv,
-            LIBPLACEBO_PEAK_DETECT_OPTS,
-            dst_cpu_fmt,
-            HDR_SIDEDATA_STRIP
-        )
-    } else {
-        let deint_prefix = if job.source_interlaced {
-            format!("{},", deinterlace_filter_for_backend("software", "software"))
-        } else {
-            String::new()
-        };
-        format!(
-            "{}{}",
-            deint_prefix,
-            build_sw_hdr_tonemap_chain(
-                &job.source_hdr,
-                need_scale,
-                target_w,
-                target_h,
-                dst_cpu_fmt
-            )
-        )
-    }
 }
 
 pub fn deinterlace_filter_for_backend(filter_backend: &str, decode_backend: &str) -> &'static str {
@@ -565,7 +504,6 @@ pub(super) struct HdrFilterCapabilities {
     pub use_vulkan_hdr: bool,
     pub use_cuda_hdr: bool,
     pub use_qsv_hdr: bool,
-    pub use_reverse_hwmap: bool,
     pub has_qsv_vaapi_parent: bool,
 }
 
@@ -578,7 +516,7 @@ pub(super) fn build_filter_descr(
     src_sw_fmt: ffi::AVPixelFormat,
     use_hw_encode: bool,
     use_vulkan_hdr: bool,
-    use_reverse_hwmap: bool,
+    _legacy_reverse_hwmap: bool,
     need_scale: bool,
     target_w: i32,
     target_h: i32,
@@ -596,7 +534,6 @@ pub(super) fn build_filter_descr(
             use_vulkan_hdr,
             use_cuda_hdr: false,
             use_qsv_hdr: false,
-            use_reverse_hwmap,
             has_qsv_vaapi_parent: false,
         },
         need_scale,
@@ -623,23 +560,16 @@ pub(super) fn build_filter_descr_ex(
     dst_hw_fmt: &str,
     dst_sw_fmt: &str,
 ) -> String {
-    // When bitmap subtitle burn-in is active on an HDR->SDR job, pipeline.rs
-    // runs the HDR->SDR tone-map graph BEFORE BitmapSubtitleBurner so BT.709
-    // SDR subtitles are blended onto SDR frames instead of raw PQ/HLG/DoVi.
-    // The post-blend VideoEncPipe graph therefore only formats/uploads the
-    // already tone-mapped (and deinterlaced, if applicable) SDR CPU frames.
-    let pre_tonemapped_for_bitmap = should_tonemap_before_bitmap_burn(job);
-    let effective_vulkan_hdr = caps.use_vulkan_hdr && !pre_tonemapped_for_bitmap;
-    let effective_cuda_hdr = caps.use_cuda_hdr && !pre_tonemapped_for_bitmap;
-    let effective_qsv_hdr = caps.use_qsv_hdr && !pre_tonemapped_for_bitmap;
+    let effective_vulkan_hdr = caps.use_vulkan_hdr;
+    let effective_cuda_hdr = caps.use_cuda_hdr;
+    let effective_qsv_hdr = caps.use_qsv_hdr;
     let need_sw_hdr = is_hdr_source(&job.source_hdr)
         && !should_preserve_hdr(job)
         && !effective_vulkan_hdr
         && !effective_cuda_hdr
-        && !effective_qsv_hdr
-        && !pre_tonemapped_for_bitmap;
+        && !effective_qsv_hdr;
     let need_burn_sub = !job.burn_subtitle_path.is_empty();
-    let effective_interlaced = job.source_interlaced && !pre_tonemapped_for_bitmap;
+    let effective_interlaced = job.source_interlaced;
     let want_sw = if dst_depth == 10 {
         ffi::AV_PIX_FMT_P010LE
     } else {
@@ -718,32 +648,19 @@ pub(super) fn build_filter_descr_ex(
         };
 
         if decoded_hw && frame_fmt == ffi::AV_PIX_FMT_VAAPI {
-            if caps.use_reverse_hwmap
-                && use_hw_encode
-                && !need_burn_sub
-                && job.encode_backend.eq_ignore_ascii_case("vaapi")
-            {
-                return format!(
-                    "hwmap,libplacebo={}format={}:colorspace=bt709:color_primaries=bt709:\
-                    color_trc=bt709:range=tv:apply_dolbyvision={}:tonemapping=bt.2390:{},\
-                    {},hwmap=derive_device=vaapi:reverse=1",
-                    scale_part, lp_fmt, apply_dv, LIBPLACEBO_PEAK_DETECT_OPTS, HDR_SIDEDATA_STRIP
-                );
-            } else {
-                return format!(
-                    "hwmap,libplacebo={}format={}:colorspace=bt709:color_primaries=bt709:\
-                    color_trc=bt709:range=tv:apply_dolbyvision={}:tonemapping=bt.2390:{},\
-                    hwdownload,format={},{}{}{}",
-                    scale_part,
-                    lp_fmt,
-                    apply_dv,
-                    LIBPLACEBO_PEAK_DETECT_OPTS,
-                    lp_fmt,
-                    HDR_SIDEDATA_STRIP,
-                    sub_part,
-                    upload_part
-                );
-            }
+            return format!(
+                "hwmap,libplacebo={}format={}:colorspace=bt709:color_primaries=bt709:\
+                color_trc=bt709:range=tv:apply_dolbyvision={}:tonemapping=bt.2390:{},\
+                hwdownload,format={},{}{}{}",
+                scale_part,
+                lp_fmt,
+                apply_dv,
+                LIBPLACEBO_PEAK_DETECT_OPTS,
+                lp_fmt,
+                HDR_SIDEDATA_STRIP,
+                sub_part,
+                upload_part
+            );
         } else if decoded_hw
             && frame_fmt == ffi::AV_PIX_FMT_QSV
             && caps.has_qsv_vaapi_parent
@@ -1179,72 +1096,6 @@ mod tests {
         assert!(sw_lp < sw_sub, "libplacebo must precede subtitles= for SW encode: {}", fg_sw);
         assert!(fg_sw.contains("apply_dolbyvision=1"));
         assert!(fg_sw.ends_with(",format=yuv420p"), "sw encode must output yuv420p: {}", fg_sw);
-    }
-
-    #[test]
-    fn hdr_bitmap_subtitle_burn_splits_tonemap_before_blend_and_upload_after() {
-        let pgs_hdr_job = JobStartPayload {
-            source_hdr: "hdr10".to_string(),
-            video_codec: "h264".to_string(),
-            filter_backend: "vulkan".to_string(),
-            encode_backend: "vaapi".to_string(),
-            burn_subtitle_codec: "pgs".to_string(),
-            burn_subtitle_stream_index: Some(2),
-            ..Default::default()
-        };
-        assert!(should_tonemap_before_bitmap_burn(&pgs_hdr_job));
-
-        // Pre-blend graph tone-maps to CPU nv12 SDR without uploading to VA-API.
-        let pre = build_hdr_tonemap_cpu_filter_descr(&pgs_hdr_job, true, true, 1920, 1080, "nv12");
-        assert!(pre.contains("libplacebo=w=1920:h=1080:format=nv12:"));
-        assert!(pre.contains("apply_dolbyvision=0"));
-        assert!(pre.contains("sidedata=mode=delete:type=MASTERING_DISPLAY_METADATA"));
-        assert!(!pre.contains("hwupload"));
-        assert!(!pre.contains("reverse=1"));
-
-        // Post-blend graph only uploads the blended SDR nv12 frame to VA-API.
-        let post = build_filter_descr(
-            &pgs_hdr_job,
-            false,
-            ffi::AV_PIX_FMT_NV12,
-            ffi::AV_PIX_FMT_NV12,
-            true,
-            true,
-            true,
-            false,
-            1920,
-            1080,
-            8,
-            "nv12",
-            "yuv420p",
-        );
-        assert_eq!(post, "format=nv12,hwupload=extra_hw_frames=64");
-        assert!(!post.contains("libplacebo"));
-
-        // Dolby Vision + PGS sets apply_dolbyvision=1 in the pre-blend graph.
-        let mut dovi_pgs = pgs_hdr_job.clone();
-        dovi_pgs.source_hdr = "dolbyvision".to_string();
-        assert!(should_tonemap_before_bitmap_burn(&dovi_pgs));
-        let pre_dv = build_hdr_tonemap_cpu_filter_descr(&dovi_pgs, true, false, 0, 0, "nv12");
-        assert!(pre_dv.contains("apply_dolbyvision=1"));
-
-        // SDR + PGS and HDR preserve + PGS do NOT trigger pre-blend tone-mapping.
-        let sdr_pgs = JobStartPayload {
-            burn_subtitle_codec: "pgs".to_string(),
-            burn_subtitle_stream_index: Some(2),
-            ..Default::default()
-        };
-        assert!(!should_tonemap_before_bitmap_burn(&sdr_pgs));
-
-        let preserve_pgs = JobStartPayload {
-            source_hdr: "hdr10".to_string(),
-            preserve_hdr: true,
-            video_codec: "hevc".to_string(),
-            burn_subtitle_codec: "pgs".to_string(),
-            burn_subtitle_stream_index: Some(2),
-            ..Default::default()
-        };
-        assert!(!should_tonemap_before_bitmap_burn(&preserve_pgs));
     }
 
     #[test]

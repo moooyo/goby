@@ -122,8 +122,8 @@ func runNodeWarmHelperProcess() int {
 				_ = conn.Send(helperwire.Message{Op: helperwire.OpErr, ID: msg.ID, Code: "bad_job", Message: err.Error()})
 				continue
 			}
-			appendLog(fmt.Sprintf("JOB pid=%d mode=%s framing=%s input_mode=%s input_url=%q has_in_fd=%v stream_key=%s reverse_hwmap=%v",
-				os.Getpid(), job.Mode, job.OutputFraming, job.InputMode, job.InputURL, inFD != nil, job.StreamKey, job.VAAPIVulkanReverseHWMap))
+			appendLog(fmt.Sprintf("JOB pid=%d mode=%s framing=%s input_mode=%s input_url=%q has_in_fd=%v stream_key=%s",
+				os.Getpid(), job.Mode, job.OutputFraming, job.InputMode, job.InputURL, inFD != nil, job.StreamKey))
 
 			if inFD != nil {
 				_, _ = io.Copy(io.Discard, inFD)
@@ -278,9 +278,8 @@ func TestSingleNodeWarmPoolWiringAndFallback(t *testing.T) {
 		Decode:     []ffmpeg.CodecCap{{Codec: "h264", MaxBitDepth: 8, Chroma: []string{ffmpeg.Chroma420}}},
 		Encode:     []ffmpeg.CodecCap{{Codec: "h264", MaxBitDepth: 8, Chroma: []string{ffmpeg.Chroma420}}},
 		Filters: ffmpeg.FilterCap{
-			ScaleVAAPI:              true,
-			VulkanLibplacebo:        true,
-			VAAPIVulkanReverseHWMap: true,
+			ScaleVAAPI:       true,
+			VulkanLibplacebo: true,
 		},
 	}
 
@@ -345,8 +344,7 @@ func TestSingleNodeWarmPoolWiringAndFallback(t *testing.T) {
 	}
 	logText := string(rawLog)
 	if !strings.Contains(logText, "input_mode=local_file") ||
-		!strings.Contains(logText, "stream_key=a55:r3:h264_1080p:video") ||
-		!strings.Contains(logText, "reverse_hwmap=true") {
+		!strings.Contains(logText, "stream_key=a55:r3:h264_1080p:video") {
 		t.Fatalf("unexpected helper log:\n%s", logText)
 	}
 

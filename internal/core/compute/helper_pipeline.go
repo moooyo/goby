@@ -57,17 +57,16 @@ func BuildHelperPayload(
 	}
 
 	payload = helperwire.JobStartPayload{
-		JobID:                   in.JobID,
-		StreamKey:               in.StreamKey,
-		Mode:                    in.Mode,
-		InputMode:               in.InputMode,
-		InputURL:                in.InputURL,
-		VideoStreamIndex:        -1,
-		AudioStreamIndex:        -1,
-		VAAPIVulkanReverseHWMap: defaultHW.Filters.VAAPIVulkanReverseHWMap,
-		OutputFraming:           helperwire.FramingMediaFrameV1,
-		StartSegment:            max(0, in.StartSegment),
-		SegmentSchedule:         wireSchedule,
+		JobID:            in.JobID,
+		StreamKey:        in.StreamKey,
+		Mode:             in.Mode,
+		InputMode:        in.InputMode,
+		InputURL:         in.InputURL,
+		VideoStreamIndex: -1,
+		AudioStreamIndex: -1,
+		OutputFraming:    helperwire.FramingMediaFrameV1,
+		StartSegment:     max(0, in.StartSegment),
+		SegmentSchedule:  wireSchedule,
 	}
 
 	switch in.Mode {
@@ -127,7 +126,6 @@ func BuildHelperPayload(
 		payload.SourceHDR = s.SourceHDR
 		payload.SourceInterlaced = s.SourceInterlaced
 		payload.PreserveHDR = s.PreserveHDR
-		payload.VAAPIVulkanReverseHWMap = hw.Filters.VAAPIVulkanReverseHWMap
 		payload.DecodeBackend = sel.Decode
 		payload.FilterBackend = sel.Filter
 		payload.EncodeBackend = sel.Encode

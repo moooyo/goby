@@ -71,7 +71,7 @@ func runGPUPoolMockHelper() int {
 			_ = f.Close()
 		}
 	}
-	appendLog(fmt.Sprintf("HELLO pid=%d lane=%s reverse_hwmap=%v max_jobs=%d", os.Getpid(), hello.Lane, hello.VAAPIVulkanReverseHWMap, hello.MaxConcurrentJobs))
+	appendLog(fmt.Sprintf("HELLO pid=%d lane=%s max_jobs=%d", os.Getpid(), hello.Lane, hello.MaxConcurrentJobs))
 
 	if err := conn.Send(helperwire.Message{
 		Op:                helperwire.OpReady,
@@ -207,8 +207,8 @@ func runGPUPoolMockHelper() int {
 				})
 				continue
 			}
-			appendLog(fmt.Sprintf("JOB id=%s pid=%d lane=%s stream_key=%s reverse_hwmap=%v has_in=%v",
-				job.JobID, os.Getpid(), hello.Lane, job.StreamKey, job.VAAPIVulkanReverseHWMap, inFD != nil))
+			appendLog(fmt.Sprintf("JOB id=%s pid=%d lane=%s stream_key=%s has_in=%v",
+				job.JobID, os.Getpid(), hello.Lane, job.StreamKey, inFD != nil))
 
 			switch {
 			case job.JobID == "crash":
@@ -400,16 +400,15 @@ func runGPUPoolMockHelper() int {
 	return 0
 }
 
-func testVAAPIMatrix(reverseHWMap bool) ffmpeg.HardwareMatrix {
+func testVAAPIMatrix(_ bool) ffmpeg.HardwareMatrix {
 	return ffmpeg.HardwareMatrix{
 		Backend:    ffmpeg.BackendVAAPI,
 		DevicePath: "/dev/dri/renderD128",
 		Decode:     []ffmpeg.CodecCap{{Codec: "h264", MaxBitDepth: 8, Chroma: []string{ffmpeg.Chroma420}}},
 		Encode:     []ffmpeg.CodecCap{{Codec: "h264", MaxBitDepth: 8, Chroma: []string{ffmpeg.Chroma420}}},
 		Filters: ffmpeg.FilterCap{
-			ScaleVAAPI:              true,
-			VulkanLibplacebo:        true,
-			VAAPIVulkanReverseHWMap: reverseHWMap,
+			ScaleVAAPI:       true,
+			VulkanLibplacebo: true,
 		},
 	}
 }
@@ -460,17 +459,16 @@ func TestPoolExecutionStreamKeyAndReverseHWMapPropagation(t *testing.T) {
 	for i, streamKey := range []string{"asset:10:rev:1:h264:v", "asset:10:rev:1:h264:v", "asset:99:rev:2:h264:v"} {
 		jobID := fmt.Sprintf("job-%d", i)
 		payload := helperwire.JobStartPayload{
-			JobID:                   jobID,
-			StreamKey:               streamKey,
-			Mode:                    "window_cmaf",
-			InputMode:               "demux_stream",
-			VideoStreamIndex:        0,
-			AudioStreamIndex:        -1,
-			VideoCodec:              "h264",
-			SourceCodec:             "h264",
-			SourceBitDepth:          8,
-			TargetBitDepth:          8,
-			VAAPIVulkanReverseHWMap: true,
+			JobID:            jobID,
+			StreamKey:        streamKey,
+			Mode:             "window_cmaf",
+			InputMode:        "demux_stream",
+			VideoStreamIndex: 0,
+			AudioStreamIndex: -1,
+			VideoCodec:       "h264",
+			SourceCodec:      "h264",
+			SourceBitDepth:   8,
+			TargetBitDepth:   8,
 		}
 
 		var gotOut []byte
@@ -496,8 +494,8 @@ func TestPoolExecutionStreamKeyAndReverseHWMapPropagation(t *testing.T) {
 		t.Fatalf("read mock log: %v", err)
 	}
 	logText := string(rawLog)
-	if !strings.Contains(logText, "HELLO pid=") || !strings.Contains(logText, "lane=interactive") || !strings.Contains(logText, "reverse_hwmap=true") {
-		t.Fatalf("expected OpHello with lane=interactive & reverse_hwmap=true in log:\n%s", logText)
+	if !strings.Contains(logText, "HELLO pid=") || !strings.Contains(logText, "lane=interactive") {
+		t.Fatalf("expected OpHello with lane=interactive in log:\n%s", logText)
 	}
 	if !strings.Contains(logText, "stream_key=asset:10:rev:1:h264:v") || !strings.Contains(logText, "stream_key=asset:99:rev:2:h264:v") {
 		t.Fatalf("expected propagated stream_key entries in log:\n%s", logText)
