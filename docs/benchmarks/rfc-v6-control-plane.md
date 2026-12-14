@@ -1,6 +1,6 @@
 # RFC v6: catalog and playback CPU
 
-2026-12-15 · Baseline `93d2cd71` · [Prior measurements](../architecture/rfc-v6-release-evidence.md)
+2026-12-15 · Baseline `93d2cd71` · [Prior measurements](../history/rfc-v6-release-evidence.md)
 
 ## Scope and method
 

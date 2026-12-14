@@ -1,22 +1,17 @@
 # Goby
 
-Goby is a high-performance, protocol-neutral Linux media server built around three single-responsibility planes — a `CGO_ENABLED=0` Go control and zero-copy delivery plane, isolated memory-safe Rust media (`goby-gpu-helper`, `goby-cpu-helper`, `goby-font-helper`) and search (`goby-search` / Tantivy) processes, and zero-trigger PostgreSQL 17 + multi-backend read-only media storage (POSIX / S3 / WebDAV) & content-addressed object storage — featuring first-class Native (`/api/v1`, `/admin/v1`, `/media/v1` standard Chunked CMAF for native MSE / Safari `ManagedMediaSource` streaming backed by internal `mediaframe.v1` IPC) and Emby playback compatibility, a pure-Go CMAF/fMP4 media kernel, and standalone React frontends (`web/player` and `web/admin`).
+Goby is a Linux media server for Web Player, Web Admin and third-party Emby-compatible clients. One server can manage a library, plan playback and deliver media. Larger deployments can place search, delivery, ingestion, maintenance and media compute on separate nodes. First-party clients use Goby's own APIs.
 
 ## Architecture
 
-- [Capability-Driven Playback and Media Asset Architecture (RFC v6.0, accepted for implementation)](docs/architecture/rfc-v6-capability-driven-playback.md)
-- [Production Hardening & Modularization Specification (RFC v5.0)](docs/architecture/rfc-v5-production-hardening-and-modularization.md)
-- [Direct `libplacebo` GPU Video Pipeline Specification (Step 1)](docs/architecture/rfc-direct-libplacebo-pipeline.md)
-- [Hot-Plane / Cold-Origin Decoupling Specification](docs/architecture/rfc-cold-origin-decoupling.md)
-- [First-Principles Consolidation Specification (RFC v4.0)](docs/architecture/rfc-v4-first-principles-consolidation.md)
-- [Orthogonal Convergence Specification (RFC v3.0)](docs/architecture/rfc-v3-orthogonal-convergence.md)
-- [Clean-Room Architecture Specification (RFC v2.0)](docs/architecture/clean-room-architecture-rfc.md)
-- [Unified 32-Byte Media Framing Protocol (`mediaframe.v1`)](docs/architecture/rfc-mediaframe-v1.md)
-- [Embedded Node-Local Rust Tantivy Search & Facet Offload](docs/architecture/rfc-tantivy-search.md)
-- [Clean-Room PostgreSQL 17 & Scale Benchmarks](docs/benchmarks/clean-room-scale-benchmark.md)
-- [Execution boundaries, role isolation and capacity measurements](docs/benchmarks/execution-boundaries.md)
-- [Native API v1 & MediaPlane v1 OpenAPI](docs/api/v1-openapi.yaml)
-- [Admin API v1 OpenAPI](docs/api/admin-v1-openapi.yaml)
+Start with the [current architecture](docs/architecture/README.md). It describes the running system, not a sequence of proposals.
+
+- [Runtime, ownership and consistency](docs/architecture/clean-room-architecture-rfc.md) — roles, process boundaries, transaction ownership and recovery after missed events.
+- [Library, storage and recovery](docs/architecture/library-and-storage.md) — items, editions, source reconciliation, projections, backup and garbage collection.
+- [Playback, delivery and compute](docs/architecture/playback.md) — source selection, time coordinates, buffering, shared execution and progress.
+- [Native and Media API](docs/api/v1-openapi.yaml) and [Admin API](docs/api/admin-v1-openapi.yaml) — public contracts.
+- [Capacity measurements](docs/benchmarks/execution-boundaries.md) — tested loads, regressions and qualification limits.
+- [Decision archive](docs/history/README.md) — prior RFCs and verification records, for historical context only.
 
 ## Deployment
 
@@ -41,7 +36,7 @@ An ordered multi-file version plays as one timeline in Web Player. Selecting a v
 
 **Admin → Backup & Offline Restore** shows live readiness and generates commands, not an online restore. Run `goby verify-backup --in <archive>` before stopping writers. See the [offline runbook](deploy/oci/README.md#coordinated-backup--restore-runbook-goby-backup--goby-restore) for required CAS objects, rebuilds and rollback.
 
-The pre-GA baseline requires `playback_buffering_policy.max_parallel_downloads` and the edition fields in `media_versions`. It does not upgrade old populated databases. Review the [schema deployment notes](docs/architecture/rfc-v6-verification.md#offline-transition-and-rollback) before deploying.
+The pre-GA schema is a fresh-install baseline, not an in-place upgrade. Keep matching binaries, database and CAS together. Review the [schema and recovery boundary](docs/architecture/library-and-storage.md#schema-and-operational-boundary) before deploying to a populated installation.
 
 ## Verification
 
