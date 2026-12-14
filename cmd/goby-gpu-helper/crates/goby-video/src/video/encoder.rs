@@ -208,13 +208,10 @@ pub(crate) fn is_job_eligible_for_direct_placebo(
     has_pl_ctx: bool,
     has_vaapi_device: bool,
     has_vaapi_interop: bool,
+    has_cuda_device: bool,
     job: &JobStartPayload,
 ) -> bool {
     if mode != PipelineMode::Placebo || !has_pl_ctx {
-        return false;
-    }
-    // Interlaced GPU deinterlacing moves in RFC Phase 2.
-    if job.source_interlaced {
         return false;
     }
     // Text (libass) and bitmap (PGS/VobSub) GPU subtitle overlays move in RFC Phase 3.
@@ -232,14 +229,22 @@ pub(crate) fn is_job_eligible_for_direct_placebo(
     let enc_is_sw =
         job.encode_backend.is_empty() || job.encode_backend.eq_ignore_ascii_case("software");
     let enc_is_vaapi = job.encode_backend.eq_ignore_ascii_case("vaapi");
-    if !enc_is_sw && !(enc_is_vaapi && has_vaapi_device && has_vaapi_interop) {
+    let enc_is_cuda = job.encode_backend.eq_ignore_ascii_case("cuda")
+        || job.encode_backend.eq_ignore_ascii_case("nvenc");
+    if !enc_is_sw
+        && !(enc_is_vaapi && has_vaapi_device && has_vaapi_interop)
+        && !(enc_is_cuda && has_cuda_device)
+    {
         return false;
     }
     let dec_is_sw =
         job.decode_backend.is_empty() || job.decode_backend.eq_ignore_ascii_case("software");
     let dec_is_vaapi = job.decode_backend.eq_ignore_ascii_case("vaapi") && has_vaapi_interop;
+    let dec_is_cuda = (job.decode_backend.eq_ignore_ascii_case("cuda")
+        || job.decode_backend.eq_ignore_ascii_case("nvdec"))
+        && has_cuda_device;
     let dec_is_vulkan = job.decode_backend.eq_ignore_ascii_case("vulkan");
-    if !dec_is_sw && !dec_is_vaapi && !dec_is_vulkan {
+    if !dec_is_sw && !dec_is_vaapi && !dec_is_cuda && !dec_is_vulkan {
         return false;
     }
     true
@@ -251,11 +256,14 @@ pub(crate) fn is_job_eligible_for_direct_placebo(
 pub fn can_use_direct_placebo_pipeline(job: &JobStartPayload, hw: &PersistentHwState) -> bool {
     let has_vaapi_device =
         hw.hw_device_type == ffi::AV_HWDEVICE_TYPE_VAAPI && hw.hw_device_ctx.is_some();
+    let has_cuda_device =
+        hw.hw_device_type == ffi::AV_HWDEVICE_TYPE_CUDA && hw.hw_device_ctx.is_some();
     is_job_eligible_for_direct_placebo(
         PipelineMode::from_env(),
         hw.pl_ctx.is_some(),
         has_vaapi_device,
         goby_placebo::ffi::has_vaapi(),
+        has_cuda_device,
         job,
     )
 }
@@ -623,19 +631,23 @@ impl<'a> VideoEncPipe<'a> {
         let mut direct_placebo_active = false;
         if want_direct_placebo && direct_out_w > 0 && direct_out_h > 0 {
             if use_hw_encode {
-                match self.hw.ensure_vaapi_output_pool(
-                    direct_sw_fmt,
-                    direct_out_w,
-                    direct_out_h,
-                    16,
-                ) {
+                let pool_res = if job.encode_backend.eq_ignore_ascii_case("cuda")
+                    || job.encode_backend.eq_ignore_ascii_case("nvenc")
+                {
+                    self.hw
+                        .ensure_cuda_output_pool(direct_sw_fmt, direct_out_w, direct_out_h, 16)
+                } else {
+                    self.hw
+                        .ensure_vaapi_output_pool(direct_sw_fmt, direct_out_w, direct_out_h, 16)
+                };
+                match pool_res {
                     Ok(frames_ref) => {
                         placebo_hw_frames = Some(frames_ref);
                         direct_placebo_active = true;
                     }
                     Err(err) => {
                         eprintln!(
-                            "goby-gpu-helper: direct libplacebo VA-API output pool failed ({}); falling back to avfilter",
+                            "goby-gpu-helper: direct libplacebo HW output pool failed ({}); falling back to avfilter",
                             err
                         );
                     }
@@ -657,7 +669,7 @@ impl<'a> VideoEncPipe<'a> {
             self.placebo_req = RenderRequest {
                 preset: PlaceboPreset::from_env(),
                 preserve_hdr,
-                deinterlace: false,
+                deinterlace: job.source_interlaced,
             };
             self.placebo_dst_w = direct_out_w;
             self.placebo_dst_h = direct_out_h;
@@ -1743,12 +1755,14 @@ mod tests {
             false,
             false,
             true,
+            false,
             &base_sw_job
         ));
 
         // AvFilter mode (default) -> always false even when pl_ctx is present.
         assert!(!is_job_eligible_for_direct_placebo(
             PipelineMode::AvFilter,
+            true,
             true,
             true,
             true,
@@ -1759,6 +1773,7 @@ mod tests {
         assert!(is_job_eligible_for_direct_placebo(
             PipelineMode::Placebo,
             true,
+            false,
             false,
             false,
             &base_sw_job
@@ -1772,6 +1787,7 @@ mod tests {
             true,
             false,
             false,
+            false,
             &job_10bit
         ));
 
@@ -1783,17 +1799,19 @@ mod tests {
             true,
             true,
             true,
+            true,
             &job_12bit
         ));
 
-        // Interlaced source -> rejected (moves in Phase 2).
+        // Interlaced source -> eligible in Phase 2 via GPU PL_DEINTERLACE_BWDIF.
         let mut interlaced = base_sw_job.clone();
         interlaced.source_interlaced = true;
-        assert!(!is_job_eligible_for_direct_placebo(
+        assert!(is_job_eligible_for_direct_placebo(
             PipelineMode::Placebo,
             true,
             true,
             true,
+            false,
             &interlaced
         ));
 
@@ -1802,6 +1820,7 @@ mod tests {
         text_sub.burn_subtitle_path = "/tmp/ep01.ass".to_string();
         assert!(!is_job_eligible_for_direct_placebo(
             PipelineMode::Placebo,
+            true,
             true,
             true,
             true,
@@ -1816,6 +1835,7 @@ mod tests {
             true,
             true,
             true,
+            true,
             &bmp_sub
         ));
 
@@ -1824,6 +1844,7 @@ mod tests {
         custom_fg.filter_graph = "scale=640:360".to_string();
         assert!(!is_job_eligible_for_direct_placebo(
             PipelineMode::Placebo,
+            true,
             true,
             true,
             true,
@@ -1845,6 +1866,7 @@ mod tests {
             true,
             true,
             true,
+            false,
             &vaapi_job
         ));
         assert!(!is_job_eligible_for_direct_placebo(
@@ -1852,24 +1874,36 @@ mod tests {
             true,
             false,
             true,
+            false,
             &vaapi_job
         ));
         assert!(!is_job_eligible_for_direct_placebo(
             PipelineMode::Placebo,
             true,
             true,
+            false,
             false,
             &vaapi_job
         ));
 
-        // CUDA/QSV backends stay on AVFilterGraph until Phase 2.
+        // NVIDIA CUDA / NVENC jobs -> eligible in Phase 2 when CUDA device is present.
         let mut cuda_job = base_sw_job.clone();
+        cuda_job.decode_backend = "cuda".to_string();
         cuda_job.encode_backend = "nvenc".to_string();
+        assert!(is_job_eligible_for_direct_placebo(
+            PipelineMode::Placebo,
+            true,
+            false,
+            false,
+            true,
+            &cuda_job
+        ));
         assert!(!is_job_eligible_for_direct_placebo(
             PipelineMode::Placebo,
             true,
             true,
             true,
+            false,
             &cuda_job
         ));
     }

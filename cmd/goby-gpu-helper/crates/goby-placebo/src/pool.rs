@@ -89,6 +89,52 @@ impl OutputSurfacePool {
         })
     }
 
+    /// Allocates a CUDA `AVHWFramesContext` output pool (`NV12` or `P010LE`)
+    /// owned by CUDA for NVENC encoding via zero-copy Vulkan interop.
+    pub fn new_cuda(
+        cuda_dev_ref: &AvBufferRef,
+        sw_format: av_ffi::AVPixelFormat,
+        width: i32,
+        height: i32,
+        pool_size: usize,
+    ) -> Result<Self, String> {
+        if width <= 0 || height <= 0 {
+            return Err(format!(
+                "invalid CUDA output pool dimensions {}x{}",
+                width, height
+            ));
+        }
+        let capacity = pool_size.max(4);
+        let raw = unsafe {
+            ffi::goby_pl_cuda_create_output_frames(
+                cuda_dev_ref.as_ptr().cast::<ffi::AVBufferRef>(),
+                sw_format as c_int,
+                width,
+                height,
+                capacity as c_int,
+            )
+        };
+        let frames_ctx = AvBufferRef::from_raw(raw.cast::<av_ffi::AVBufferRef>()).ok_or_else(
+            || {
+                format!(
+                    "goby_pl_cuda_create_output_frames failed for {}x{} sw_fmt={}",
+                    width, height, sw_format as i32
+                )
+            },
+        )?;
+        Ok(Self {
+            key: OutputPoolKey {
+                hw_type: av_ffi::AV_HWDEVICE_TYPE_CUDA as i32,
+                sw_format: sw_format as i32,
+                width,
+                height,
+            },
+            capacity,
+            next_slot: 0,
+            hw_frames_ctx: Some(frames_ctx),
+        })
+    }
+
     pub fn key(&self) -> OutputPoolKey {
         self.key
     }

@@ -56,6 +56,7 @@ pub unsafe fn render_avframe(
         dst.cast::<ffi::AVFrame>(),
         req.preset.as_ffi(),
         i32::from(req.preserve_hdr),
+        i32::from(req.deinterlace),
     );
     if rc != 0 {
         return Err(format!("goby_pl_render_avframe failed with status {}", rc));
@@ -68,8 +69,10 @@ pub unsafe fn render_avframe(
 /// (`goby_pl_render_vaapi_to_vaapi`) and `<libplacebo/utils/libav.h>`
 /// (`goby_pl_render_avframe`) based on the pixel formats of `src` and `dst`.
 ///
-/// Supports VA-API <-> VA-API, VA-API -> SW, SW -> VA-API, Vulkan <-> SW/VA-API,
-/// and SW <-> SW in a single `pl_renderer` pass.
+/// Supports VA-API <-> VA-API, CUDA <-> CUDA (via Vulkan AVVkFrame with SW
+/// fallback), VA-API/CUDA -> SW, SW -> VA-API/CUDA, Vulkan <-> SW/VA-API,
+/// and SW <-> SW in a single `pl_renderer` pass, including GPU BWDIF
+/// deinterlacing when `req.deinterlace` is true.
 ///
 /// # Safety
 /// `src` and `dst` must be valid initialized `AVFrame` pointers backed by
@@ -93,6 +96,7 @@ pub unsafe fn render_frame_auto(
             dst.cast::<ffi::AVFrame>(),
             req.preset.as_ffi(),
             i32::from(req.preserve_hdr),
+            i32::from(req.deinterlace),
         )
     } else {
         ffi::goby_pl_render_avframe(
@@ -102,6 +106,7 @@ pub unsafe fn render_frame_auto(
             dst.cast::<ffi::AVFrame>(),
             req.preset.as_ffi(),
             i32::from(req.preserve_hdr),
+            i32::from(req.deinterlace),
         )
     };
     if rc != 0 {

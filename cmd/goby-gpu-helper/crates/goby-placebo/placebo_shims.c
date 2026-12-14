@@ -493,17 +493,47 @@ cleanup:
 #endif
 }
 
+struct AVBufferRef *goby_pl_cuda_create_output_frames(
+    struct AVBufferRef *cuda_dev_ref,
+    int sw_pix_fmt,
+    int width,
+    int height,
+    int pool_size
+) {
+    if (!cuda_dev_ref || width <= 0 || height <= 0) {
+        return NULL;
+    }
+    AVBufferRef *frames_ref = av_hwframe_ctx_alloc(cuda_dev_ref);
+    if (!frames_ref) {
+        return NULL;
+    }
+    AVHWFramesContext *fc = (AVHWFramesContext *)frames_ref->data;
+    fc->format = AV_PIX_FMT_CUDA;
+    fc->sw_format = (enum AVPixelFormat)sw_pix_fmt;
+    fc->width = width;
+    fc->height = height;
+    fc->initial_pool_size = (pool_size > 0) ? pool_size : 16;
+    if (av_hwframe_ctx_init(frames_ref) < 0) {
+        av_buffer_unref(&frames_ref);
+        return NULL;
+    }
+    return frames_ref;
+}
+
 static void goby_pl_init_render_params(
     struct pl_render_params *render_params,
     struct pl_color_map_params *color_map,
     struct pl_peak_detect_params *peak_detect,
+    struct pl_deinterlace_params *deint_params,
     int preset,
-    int preserve_hdr
+    int preserve_hdr,
+    int deinterlace
 ) {
     *render_params =
         (preset == GOBY_PL_PRESET_FAST) ? pl_render_fast_params : pl_render_default_params;
     *color_map = pl_color_map_default_params;
     *peak_detect = pl_peak_detect_default_params;
+    *deint_params = pl_deinterlace_default_params;
 
     color_map->tone_mapping_function = &pl_tone_map_bt2390;
     color_map->gamut_mapping = &pl_gamut_map_perceptual;
@@ -513,6 +543,10 @@ static void goby_pl_init_render_params(
 
     render_params->color_map_params = color_map;
     render_params->peak_detect_params = preserve_hdr ? NULL : peak_detect;
+    if (deinterlace != 0) {
+        deint_params->algo = PL_DEINTERLACE_YADIF;
+        render_params->deinterlace_params = deint_params;
+    }
 
     if (preset == GOBY_PL_PRESET_BALANCED) {
         render_params->upscaler = &pl_filter_spline36;
@@ -530,6 +564,7 @@ static int goby_pl_render_internal(
     struct AVFrame *dst,
     int preset,
     int preserve_hdr,
+    int deinterlace,
     int allow_vaapi
 ) {
     if (!rr || !gpu || !src || !dst) {
@@ -544,7 +579,10 @@ static int goby_pl_render_internal(
     bool dst_mapped = false;
     bool dst_recreated = false;
     bool dst_is_vaapi = false;
+    bool dst_cuda_sw_upload = false;
     AVFrame *drm_src = NULL;
+    AVFrame *cuda_mapped_src = NULL;
+    AVFrame *cuda_mapped_dst = NULL;
     int rc = 0;
 
     if (src->format == AV_PIX_FMT_VAAPI) {
@@ -590,6 +628,51 @@ static int goby_pl_render_internal(
         (void)allow_vaapi;
         return -2;
 #endif
+    } else if (src->format == AV_PIX_FMT_CUDA) {
+        /* Prefer zero-copy CUDA -> Vulkan AVVkFrame mapping on the shared
+         * VkDevice; fall back cleanly to av_hwframe_transfer_data if the host
+         * CUDA driver lacks Vulkan external memory interop. */
+        cuda_mapped_src = av_frame_alloc();
+        if (!cuda_mapped_src) {
+            rc = -2;
+            goto cleanup;
+        }
+        cuda_mapped_src->format = AV_PIX_FMT_VULKAN;
+        if (av_hwframe_map(cuda_mapped_src, src, AV_HWFRAME_MAP_READ) == 0 &&
+            av_frame_copy_props(cuda_mapped_src, src) >= 0) {
+            struct pl_avframe_params map_src = {
+                .frame = cuda_mapped_src,
+                .tex = src_tex,
+                .map_dovi = true,
+            };
+            if (pl_map_avframe_ex(gpu, &src_frame, &map_src)) {
+                src_mapped = true;
+            } else {
+                for (int i = 0; i < 4; i++) {
+                    pl_tex_destroy(gpu, &src_tex[i]);
+                }
+                av_frame_unref(cuda_mapped_src);
+            }
+        } else {
+            av_frame_unref(cuda_mapped_src);
+        }
+        if (!src_mapped) {
+            if (av_hwframe_transfer_data(cuda_mapped_src, src, 0) < 0 ||
+                av_frame_copy_props(cuda_mapped_src, src) < 0) {
+                rc = -2;
+                goto cleanup;
+            }
+            struct pl_avframe_params map_src = {
+                .frame = cuda_mapped_src,
+                .tex = src_tex,
+                .map_dovi = true,
+            };
+            if (!pl_map_avframe_ex(gpu, &src_frame, &map_src)) {
+                rc = -2;
+                goto cleanup;
+            }
+            src_mapped = true;
+        }
     } else {
         struct pl_avframe_params map_src = {
             .frame = (AVFrame *)src,
@@ -601,6 +684,14 @@ static int goby_pl_render_internal(
             goto cleanup;
         }
         src_mapped = true;
+    }
+
+    if (deinterlace != 0) {
+        if (src->flags & AV_FRAME_FLAG_TOP_FIELD_FIRST) {
+            src_frame.first_field = PL_FIELD_TOP;
+        } else {
+            src_frame.first_field = PL_FIELD_BOTTOM;
+        }
     }
 
     if (dst->format == AV_PIX_FMT_VAAPI) {
@@ -621,6 +712,47 @@ static int goby_pl_render_internal(
         rc = -3;
         goto cleanup;
 #endif
+    } else if (dst->format == AV_PIX_FMT_CUDA) {
+        cuda_mapped_dst = av_frame_alloc();
+        if (!cuda_mapped_dst) {
+            rc = -3;
+            goto cleanup;
+        }
+        cuda_mapped_dst->format = AV_PIX_FMT_VULKAN;
+        if (av_hwframe_map(cuda_mapped_dst, dst, AV_HWFRAME_MAP_WRITE) == 0) {
+            struct pl_avframe_params map_dst = {
+                .frame = cuda_mapped_dst,
+                .tex = dst_tex,
+                .map_dovi = false,
+            };
+            if (pl_map_avframe_ex(gpu, &dst_frame, &map_dst)) {
+                dst_mapped = true;
+            } else {
+                for (int i = 0; i < 4; i++) {
+                    pl_tex_destroy(gpu, &dst_tex[i]);
+                }
+                av_frame_unref(cuda_mapped_dst);
+            }
+        } else {
+            av_frame_unref(cuda_mapped_dst);
+        }
+        if (!dst_mapped) {
+            if (!dst->hw_frames_ctx || !dst->hw_frames_ctx->data) {
+                rc = -3;
+                goto cleanup;
+            }
+            const AVHWFramesContext *fc = (const AVHWFramesContext *)dst->hw_frames_ctx->data;
+            cuda_mapped_dst->format = (int)fc->sw_format;
+            cuda_mapped_dst->width = dst->width;
+            cuda_mapped_dst->height = dst->height;
+            if (av_frame_get_buffer(cuda_mapped_dst, 32) < 0 ||
+                !pl_frame_recreate_from_avframe(gpu, &dst_frame, dst_tex, cuda_mapped_dst)) {
+                rc = -3;
+                goto cleanup;
+            }
+            dst_recreated = true;
+            dst_cuda_sw_upload = true;
+        }
     } else if (dst->format == AV_PIX_FMT_VULKAN) {
         struct pl_avframe_params map_dst = {
             .frame = dst,
@@ -644,43 +776,57 @@ static int goby_pl_render_internal(
         dst_recreated = true;
     }
 
-    if (!preserve_hdr) {
+    bool src_is_hdr = pl_color_space_is_hdr(&src_frame.color) || src_frame.repr.dovi != NULL;
+    bool do_tonemap = src_is_hdr && !preserve_hdr;
+
+    if (do_tonemap) {
         dst_frame.color = pl_color_space_bt709;
         dst_frame.repr.sys = PL_COLOR_SYSTEM_BT_709;
         dst_frame.repr.levels = PL_COLOR_LEVELS_LIMITED;
     } else {
-        if (dst_frame.color.primaries == PL_COLOR_PRIM_UNKNOWN) {
-            dst_frame.color.primaries = src_frame.color.primaries;
-        }
-        if (dst_frame.color.transfer == PL_COLOR_TRC_UNKNOWN) {
-            dst_frame.color.transfer = src_frame.color.transfer;
-        }
-        if (dst_frame.repr.sys == PL_COLOR_SYSTEM_UNKNOWN) {
-            dst_frame.repr.sys = src_frame.repr.sys;
-        }
-        if (dst_frame.repr.levels == PL_COLOR_LEVELS_UNKNOWN) {
-            dst_frame.repr.levels = PL_COLOR_LEVELS_LIMITED;
-        }
+        /* Preserve source SDR color matrix/range/transfer (e.g. untagged BT.601
+         * vs BT.709) or HDR10/HLG BT.2020 color space on PreserveHDR so SDR
+         * transcodes never suffer spurious BT.601->BT.709 chroma shifts. */
+        dst_frame.color = src_frame.color;
+        dst_frame.repr.sys = src_frame.repr.sys;
+        dst_frame.repr.levels = src_frame.repr.levels;
+        dst_frame.repr.dovi = NULL;
     }
 
     struct pl_render_params render_params;
     struct pl_color_map_params color_map;
     struct pl_peak_detect_params peak_detect;
-    goby_pl_init_render_params(&render_params, &color_map, &peak_detect, preset, preserve_hdr);
+    struct pl_deinterlace_params deint_params;
+    goby_pl_init_render_params(
+        &render_params, &color_map, &peak_detect, &deint_params, preset, do_tonemap ? 0 : 1, deinterlace
+    );
 
     bool ok = pl_render_image(rr, &src_frame, &dst_frame, &render_params);
     if (ok && dst_is_vaapi) {
         pl_gpu_finish(gpu);
     }
     if (ok && dst_recreated) {
-        ok = pl_download_avframe(gpu, &dst_frame, dst);
+        AVFrame *dl_target = dst_cuda_sw_upload ? cuda_mapped_dst : dst;
+        ok = pl_download_avframe(gpu, &dst_frame, dl_target);
+        if (ok && dst_cuda_sw_upload) {
+            ok = av_hwframe_transfer_data(dst, cuda_mapped_dst, 0) >= 0;
+        }
     }
     if (ok) {
-        if (!preserve_hdr) {
+        if (do_tonemap) {
             goby_pl_strip_hdr_side_data(dst);
+            pl_avframe_set_color(dst, dst_frame.color);
+            pl_avframe_set_repr(dst, dst_frame.repr);
+        } else if (src_is_hdr) {
+            pl_avframe_set_color(dst, dst_frame.color);
+            pl_avframe_set_repr(dst, dst_frame.repr);
+        } else {
+            /* Keep source SDR color metadata verbatim on non-HDR frames. */
+            dst->color_primaries = src->color_primaries;
+            dst->color_trc = src->color_trc;
+            dst->colorspace = src->colorspace;
+            dst->color_range = src->color_range;
         }
-        pl_avframe_set_color(dst, dst_frame.color);
-        pl_avframe_set_repr(dst, dst_frame.repr);
     } else {
         rc = -4;
     }
@@ -696,6 +842,12 @@ cleanup:
         pl_tex_destroy(gpu, &dst_tex[i]);
         pl_tex_destroy(gpu, &src_tex[i]);
     }
+    if (cuda_mapped_dst) {
+        av_frame_free(&cuda_mapped_dst);
+    }
+    if (cuda_mapped_src) {
+        av_frame_free(&cuda_mapped_src);
+    }
     if (drm_src) {
         av_frame_free(&drm_src);
     }
@@ -708,9 +860,10 @@ int goby_pl_render_avframe(
     const struct AVFrame *src,
     struct AVFrame *dst,
     int preset,
-    int preserve_hdr
+    int preserve_hdr,
+    int deinterlace
 ) {
-    return goby_pl_render_internal(rr, gpu, src, dst, preset, preserve_hdr, 0);
+    return goby_pl_render_internal(rr, gpu, src, dst, preset, preserve_hdr, deinterlace, 0);
 }
 
 int goby_pl_render_vaapi_to_vaapi(
@@ -719,9 +872,10 @@ int goby_pl_render_vaapi_to_vaapi(
     const struct AVFrame *src,
     struct AVFrame *dst,
     int preset,
-    int preserve_hdr
+    int preserve_hdr,
+    int deinterlace
 ) {
-    return goby_pl_render_internal(rr, gpu, src, dst, preset, preserve_hdr, 1);
+    return goby_pl_render_internal(rr, gpu, src, dst, preset, preserve_hdr, deinterlace, 1);
 }
 
 static int goby_pl_check_sw_luma(const struct AVFrame *frame) {

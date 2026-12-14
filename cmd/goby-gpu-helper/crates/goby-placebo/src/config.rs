@@ -21,6 +21,15 @@ impl PipelineMode {
             .map(|v| Self::parse(&v))
             .unwrap_or(Self::AvFilter)
     }
+
+    /// Explicit opt-in flag (`GOBY_PLACEBO_ALLOW_SW_VULKAN=1|true`) permitting
+    /// software Vulkan ICDs (such as Mesa Lavapipe) for headless CI quality-gate
+    /// verification. Always defaults to `false` in production.
+    pub fn allow_sw_vulkan_from_env() -> bool {
+        env::var("GOBY_PLACEBO_ALLOW_SW_VULKAN")
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false)
+    }
 }
 
 /// Selects the `pl_renderer` scaling preset via `GOBY_PLACEBO_PRESET`.

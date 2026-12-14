@@ -273,6 +273,56 @@ impl PersistentHwState {
         Ok(frames_ref)
     }
 
+    /// Ensures `pl_output_pool` holds a CUDA `AVHWFramesContext` pool matching
+    /// `(sw_format, width, height)` for NVENC encoding via zero-copy Vulkan interop.
+    pub fn ensure_cuda_output_pool(
+        &self,
+        sw_format: ffi::AVPixelFormat,
+        width: i32,
+        height: i32,
+        pool_size: usize,
+    ) -> Result<AvBufferRef, String> {
+        let cuda_dev = if self.hw_device_type == ffi::AV_HWDEVICE_TYPE_CUDA {
+            self.hw_device_ctx.as_ref()
+        } else {
+            None
+        }
+        .ok_or_else(|| "no CUDA device context available for placebo output pool".to_string())?;
+
+        let key = goby_placebo::OutputPoolKey {
+            hw_type: ffi::AV_HWDEVICE_TYPE_CUDA as i32,
+            sw_format: sw_format as i32,
+            width,
+            height,
+        };
+        let mut slot = self.pl_output_pool.borrow_mut();
+        if let Some(ref existing) = *slot {
+            if existing.matches(&key) {
+                if let Some(frames_ref) = existing.hw_frames_ctx().and_then(|r| r.try_clone()) {
+                    return Ok(frames_ref);
+                }
+            }
+        }
+        slot.take();
+
+        let pool = goby_placebo::OutputSurfacePool::new_cuda(
+            cuda_dev, sw_format, width, height, pool_size,
+        )?;
+        let frames_ref = pool
+            .hw_frames_ctx()
+            .and_then(|r| r.try_clone())
+            .ok_or_else(|| "CUDA OutputSurfacePool missing AVHWFramesContext".to_string())?;
+        *slot = Some(pool);
+        Ok(frames_ref)
+    }
+
+    /// Flushes dirty `pl_cache` entries to disk when the helper goes idle.
+    pub fn on_idle(&self) {
+        if let Some(ref ctx) = self.pl_ctx {
+            let _ = ctx.save_cache_if_dirty();
+        }
+    }
+
     /// Allocates a fresh pooled VA-API `AvFrame` from the active `pl_output_pool`.
     pub fn alloc_placebo_vaapi_output_frame(&self) -> Result<AvFrame, String> {
         let mut slot = self.pl_output_pool.borrow_mut();
@@ -338,6 +388,7 @@ impl PersistentHwState {
             Path::new(&dir).join(format!("pl_cache.{}.bin", fp))
         });
 
+        let allow_sw = goby_placebo::PipelineMode::allow_sw_vulkan_from_env();
         let pl_res = if let Some(ref vk_ctx) = self.vulkan_ctx {
             unsafe {
                 goby_placebo::PlGpuContext::import_from_av_vulkan_ctx(
@@ -350,10 +401,10 @@ impl PersistentHwState {
                     "goby-gpu-helper: pl_vulkan_import failed ({}); retrying headless pl_vulkan",
                     import_err
                 );
-                goby_placebo::PlGpuContext::new_headless(false, cache_path.as_deref())
+                goby_placebo::PlGpuContext::new_headless(allow_sw, cache_path.as_deref())
             })
         } else {
-            goby_placebo::PlGpuContext::new_headless(false, cache_path.as_deref())
+            goby_placebo::PlGpuContext::new_headless(allow_sw, cache_path.as_deref())
         };
 
         match pl_res {
@@ -1670,12 +1721,20 @@ pub fn probe_hardware_matrix(requested_backend: &str, requested_device: &str) ->
 /// HDR seek never stalls on shader compilation.
 pub fn warmup_gpu_caches(requested_backend: &str, requested_device: &str, cache_dir: &str) -> i32 {
     let backend_norm = requested_backend.trim().to_ascii_lowercase();
-    if backend_norm.is_empty() || backend_norm == "software" || backend_norm == "cpu" {
+    let allow_sw_placebo = goby_placebo::PipelineMode::from_env() == goby_placebo::PipelineMode::Placebo
+        && goby_placebo::PipelineMode::allow_sw_vulkan_from_env();
+    if (backend_norm.is_empty() || backend_norm == "software" || backend_norm == "cpu")
+        && !allow_sw_placebo
+    {
         return 0;
     }
     let mut hw = PersistentHwState::new();
     let hello = HelloPayload {
-        hw_backend: backend_norm.clone(),
+        hw_backend: if backend_norm.is_empty() {
+            "software".to_string()
+        } else {
+            backend_norm.clone()
+        },
         hw_device: requested_device.trim().to_string(),
         cache_dir: cache_dir.trim().to_string(),
         vaapi_vulkan_reverse_hwmap: false,
@@ -1683,16 +1742,27 @@ pub fn warmup_gpu_caches(requested_backend: &str, requested_device: &str, cache_
         max_concurrent_jobs: 1,
     };
     hw.init(&hello);
-    if !hw.hw_context_warm {
-        return 0;
-    }
     let mut warmed = 0;
+    if let Some(ref pl_ctx) = hw.pl_ctx {
+        match goby_placebo::warmup_passes(pl_ctx) {
+            Ok(n) => warmed += n,
+            Err(err) => {
+                eprintln!(
+                    "goby-gpu-helper: direct libplacebo warmup passes failed: {}",
+                    err
+                );
+            }
+        }
+    }
+    if !hw.hw_context_warm {
+        return warmed;
+    }
     if let Some(enc_name) = hw_encoder_name(&backend_norm, "h264") {
         if micro_probe_hw_encoder(&hw, enc_name, ffi::AV_PIX_FMT_NV12) {
             warmed += 1;
         }
     }
-    if micro_probe_warmup_libplacebo(&hw) {
+    if hw.pl_ctx.is_none() && micro_probe_warmup_libplacebo(&hw) {
         warmed += 1;
     }
     warmed

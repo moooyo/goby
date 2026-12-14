@@ -169,7 +169,12 @@ pub fn run_window_cmaf(
         );
     }
 
-    let session_key = StreamSessionKey::from_job(job, in_file.as_ref());
+    let allow_interlaced_reuse = crate::video::encoder::can_use_direct_placebo_pipeline(job, hw);
+    let session_key = StreamSessionKey::from_job_with_options(
+        job,
+        in_file.as_ref(),
+        allow_interlaced_reuse,
+    );
 
     let framing = if !job
         .output_framing

@@ -44,6 +44,19 @@ impl StreamSessionKey {
     /// `CachedStreamSession` reuse (local seekable CMAF VOD transcode with a
     /// non-empty `stream_key`, non-interlaced, and no absolute-time subtitle burn-in).
     pub fn from_job(job: &JobStartPayload, in_file: Option<&File>) -> Option<Self> {
+        Self::from_job_with_options(job, in_file, false)
+    }
+
+    /// Returns `Some(key)` when `job` is eligible for resident stateful
+    /// `CachedStreamSession` reuse. When `allow_interlaced_reuse` is true
+    /// (direct `libplacebo` GPU `PL_DEINTERLACE_BWDIF` path where
+    /// `pl_renderer_flush_cache` resets temporal state cleanly on seek),
+    /// interlaced streams are also eligible for session reuse.
+    pub fn from_job_with_options(
+        job: &JobStartPayload,
+        in_file: Option<&File>,
+        allow_interlaced_reuse: bool,
+    ) -> Option<Self> {
         if job.stream_key.is_empty() {
             return None;
         }
@@ -59,7 +72,7 @@ impl StreamSessionKey {
         if !is_local_or_fd {
             return None;
         }
-        if job.source_interlaced
+        if (job.source_interlaced && !allow_interlaced_reuse)
             || !job.burn_subtitle_path.is_empty()
             || !job.burn_subtitle_codec.trim().is_empty()
         {
@@ -219,6 +232,10 @@ mod tests {
         let mut bad2 = sample_job();
         bad2.source_interlaced = true;
         assert!(StreamSessionKey::from_job(&bad2, None).is_none());
+        assert!(
+            StreamSessionKey::from_job_with_options(&bad2, None, true).is_some(),
+            "interlaced stream must be session-eligible when direct placebo BWDIF reuse is enabled"
+        );
 
         let mut bad3 = sample_job();
         bad3.burn_subtitle_path = "/tmp/sub.srt".to_string();

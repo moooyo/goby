@@ -4,6 +4,7 @@ pub mod ffi;
 pub mod interop;
 pub mod overlay;
 pub mod pool;
+pub mod probe;
 
 pub use config::{OutputPoolKey, PipelineMode, PlaceboPreset, RenderRequest};
 pub use device::{
@@ -15,6 +16,7 @@ pub use interop::{
 };
 pub use overlay::{BitmapOverlayCue, GpuBitmapOverlayCache, OverlayRect};
 pub use pool::OutputSurfacePool;
+pub use probe::warmup_passes;
 
 #[cfg(test)]
 mod tests {

@@ -84,6 +84,7 @@ impl HelperHandler for GpuHelperHandler {
 
     fn after_job(&mut self, idle_ttl: Duration) {
         self.hw.evict_expired_audio_session(idle_ttl);
+        self.hw.on_idle();
     }
 }
 
