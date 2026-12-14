@@ -1560,3 +1560,123 @@ func TestRustPGSBitmapSubtitleBurnIn_EndToEnd(t *testing.T) {
 		t.Fatalf("expected PGS clear-screen black frame at 3.5s (YMAX <= 40), got %.1f", ymaxCleared)
 	}
 }
+
+func TestRustTextSubtitleBurnIn_EndToEnd(t *testing.T) {
+	env := probeMQEnv(t)
+	if !env.encoders["libx264"] {
+		t.Skip("libx264 not available; skipping ASS text subtitle burn-in E2E")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	dir := t.TempDir()
+	mkvPath := filepath.Join(dir, "black_for_ass.mkv")
+	cmd := exec.CommandContext(ctx, env.ffmpegBin,
+		"-y", "-hide_banner", "-loglevel", "error",
+		"-f", "lavfi", "-i", "color=c=black:s=320x180:r=24:d=4",
+		"-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "ultrafast",
+		mkvPath,
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("mux black_for_ass.mkv failed: %v\n%s", err, string(out))
+	}
+
+	// Use an ASS vector drawing (\p1) white box active on [0.5s, 3.0s] so libass
+	// renders deterministic R8 glyph bitmaps without depending on installed fonts.
+	assPath := filepath.Join(dir, "overlay.ass")
+	assContent := `[Script Info]
+ScriptType: v4.00+
+PlayResX: 320
+PlayResY: 180
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Sans,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.50,0:00:03.00,Default,,0,0,0,,{\p1\c&HFFFFFF&\bord0\shad0\an7\pos(80,50)}m 0 0 l 160 0 l 160 80 l 0 80
+`
+	if err := os.WriteFile(assPath, []byte(assContent), 0o600); err != nil {
+		t.Fatalf("write overlay.ass: %v", err)
+	}
+
+	runner := newMQHelperRunner(t, ctx)
+	var initSeg, seg0 []byte
+	err := runMQProgressive(ctx, runner, compute.SegmentRequest{
+		SessionID:      2002,
+		AssetID:        9202,
+		MediaRevision:  1,
+		ProfileHash:    "ass-burn-e2e",
+		Track:          "video",
+		SegmentIndex:   0,
+		GridDurationMS: 4000,
+		Mode:           compute.ModeWindowCMAF,
+		WindowSpec: &ffmpeg.WindowTranscodeSpec{
+			Input:            mkvPath,
+			VideoStreamIndex: 0,
+			AudioStreamIndex: -1,
+			GridDurationMS:   4000,
+			ChunkDurationMS:  500,
+			VideoCodec:       "h264",
+			TargetWidth:      320,
+			TargetHeight:     180,
+			VideoBitrateBPS:  1_500_000,
+			BurnSubtitlePath: assPath,
+			Threads:          2,
+		},
+	}, func(segIdx int, chunk []byte, _ bool) error {
+		if segIdx == -1 {
+			initSeg = append(initSeg, chunk...)
+		} else if segIdx == 0 {
+			seg0 = append(seg0, chunk...)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("ASS burn-in RunStreamProgressive failed: %v", err)
+	}
+	if len(initSeg) == 0 || len(seg0) == 0 {
+		t.Fatalf("empty output: init=%d seg0=%d", len(initSeg), len(seg0))
+	}
+
+	outMP4 := filepath.Join(dir, "burned_ass_seg0.mp4")
+	if err := os.WriteFile(outMP4, append(append([]byte(nil), initSeg...), seg0...), 0o600); err != nil {
+		t.Fatalf("write burned_ass_seg0.mp4: %v", err)
+	}
+
+	probeYMax := func(atSec string) float64 {
+		c := exec.CommandContext(ctx, env.ffmpegBin,
+			"-hide_banner", "-loglevel", "info",
+			"-ss", atSec, "-i", outMP4, "-frames:v", "1",
+			"-vf", "signalstats,metadata=print:file=-",
+			"-f", "null", "-",
+		)
+		raw, err := c.CombinedOutput()
+		if err != nil {
+			t.Fatalf("signalstats at %s failed: %v\n%s", atSec, err, string(raw))
+		}
+		for _, line := range strings.Split(string(raw), "\n") {
+			if idx := strings.Index(line, "lavfi.signalstats.YMAX="); idx >= 0 {
+				vStr := strings.TrimSpace(line[idx+len("lavfi.signalstats.YMAX="):])
+				var v float64
+				if _, err := fmt.Sscanf(vStr, "%f", &v); err == nil {
+					return v
+				}
+			}
+		}
+		t.Fatalf("YMAX not found in signalstats at %s:\n%s", atSec, string(raw))
+		return 0
+	}
+
+	ymaxActive := probeYMax("1.5")
+	ymaxCleared := probeYMax("3.5")
+	t.Logf("ASS text subtitle burn-in verified: active(1.5s) YMAX=%.1f, cleared(3.5s) YMAX=%.1f", ymaxActive, ymaxCleared)
+	if ymaxActive < 200 {
+		t.Fatalf("expected burned-in bright white ASS overlay at 1.5s (YMAX >= 200), got %.1f", ymaxActive)
+	}
+	if ymaxCleared > 40 {
+		t.Fatalf("expected cleared black frame after ASS cue at 3.5s (YMAX <= 40), got %.1f", ymaxCleared)
+	}
+}

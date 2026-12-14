@@ -85,8 +85,8 @@ pub fn run_window_cmaf(
         );
     }
     let preserve_hdr = should_preserve_hdr(job);
-    let allow_vk_hdr =
-        can_run_vulkan_hdr(job, hw) || can_use_direct_placebo_pipeline(job, hw);
+    let direct_placebo_eligible = can_use_direct_placebo_pipeline(job, hw);
+    let allow_vk_hdr = can_run_vulkan_hdr(job, hw) || direct_placebo_eligible;
     if is_dolby_vision_source(&job.source_hdr)
         && !preserve_hdr
         && !allow_vk_hdr
@@ -127,10 +127,12 @@ pub fn run_window_cmaf(
             );
         }
     }
-    // Force software video decode for bitmap subtitle burn-in so decoded frames
-    // are immediately CPU-writable YUV without extra HW download round-trips,
-    // while keeping hardware encode (`use_hw_encode`) intact via `hwupload`.
-    let want_hw_decode = !burn_bitmap && is_hw_backend_name(&job.decode_backend);
+    // Under legacy AVFilterGraph, force software video decode for bitmap subtitle
+    // burn-in so decoded frames are CPU-writable YUV without HW download round-trips.
+    // Under direct libplacebo (RFC Phase 3), bitmap subtitles composite directly on
+    // GPU via PL_OVERLAY_NORMAL so hardware video decode stays enabled end-to-end.
+    let want_hw_decode =
+        (!burn_bitmap || direct_placebo_eligible) && is_hw_backend_name(&job.decode_backend);
     let dec_hw_type = parse_hw_backend_type(&job.decode_backend);
     if want_hw_decode && (hw.hw_device_ctx.is_none() || dec_hw_type != hw.hw_device_type) {
         return JobResult::error(
@@ -169,11 +171,10 @@ pub fn run_window_cmaf(
         );
     }
 
-    let allow_interlaced_reuse = crate::video::encoder::can_use_direct_placebo_pipeline(job, hw);
     let session_key = StreamSessionKey::from_job_with_options(
         job,
         in_file.as_ref(),
-        allow_interlaced_reuse,
+        direct_placebo_eligible,
     );
 
     let framing = if !job
@@ -625,16 +626,20 @@ fn composite_and_encode_frame(
         }
     }
 
-    if let Some(burner) = sub_burner {
-        if frame_us != nopts {
-            burner.composite_onto_frame(frame, frame_us);
+    if !vp.uses_direct_placebo() {
+        if let Some(burner) = sub_burner {
+            if frame_us != nopts {
+                burner.composite_onto_frame(frame, frame_us);
+            }
         }
     }
 
     vp.push_and_encode_frame(
         job,
         ofmt.as_mut_ptr(),
+        sub_burner,
         frame,
+        frame_us,
         vfilt_frame,
         venc_pkt,
         target_start_us,
@@ -762,7 +767,10 @@ fn run_window_cmaf_body(
     } else {
         None
     };
-    let tonemap_before_bitmap = sub_burner.is_some() && should_tonemap_before_bitmap_burn(job);
+    let direct_placebo_eligible = can_use_direct_placebo_pipeline(job, hw);
+    let tonemap_before_bitmap = sub_burner.is_some()
+        && !direct_placebo_eligible
+        && should_tonemap_before_bitmap_burn(job);
     let mut tm_pipe: Option<HdrTonemapPreBlend> = None;
     let mut tm_frame: Option<AvFrame> = if tonemap_before_bitmap {
         match AvFrame::alloc() {

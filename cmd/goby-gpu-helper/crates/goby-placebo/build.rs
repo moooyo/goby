@@ -4,6 +4,7 @@ use std::process::Command;
 
 const PLACEBO_PKGS: &[&str] = &["libplacebo", "libavutil"];
 const VAAPI_PKGS: &[&str] = &["libva", "libdrm"];
+const LIBASS_PKGS: &[&str] = &["libass"];
 
 fn run_pkg_config(flag: &str, pkgs: &[&str]) -> Vec<String> {
     let output = Command::new("pkg-config")
@@ -70,6 +71,17 @@ fn main() {
         libs.extend(va_libs);
     } else {
         cflags.push("-DGOBY_PL_HAVE_VAAPI=0".to_string());
+    }
+
+    if let (Some(ass_cflags), Some(ass_libs)) = (
+        try_pkg_config("--cflags", LIBASS_PKGS),
+        try_pkg_config("--libs", LIBASS_PKGS),
+    ) {
+        cflags.extend(ass_cflags);
+        cflags.push("-DGOBY_PL_HAVE_LIBASS=1".to_string());
+        libs.extend(ass_libs);
+    } else {
+        cflags.push("-DGOBY_PL_HAVE_LIBASS=0".to_string());
     }
 
     // 1. Compile C11 libplacebo + libav interop shims (PL_LIBAV_IMPLEMENTATION).

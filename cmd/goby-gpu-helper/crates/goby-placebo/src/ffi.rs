@@ -35,3 +35,8 @@ pub fn has_vulkan() -> bool {
 pub fn has_vaapi() -> bool {
     unsafe { goby_pl_has_vaapi() != 0 }
 }
+
+/// Reports whether `goby-placebo` was built with direct `libass` GPU subtitle support.
+pub fn has_libass() -> bool {
+    unsafe { goby_pl_has_libass() != 0 }
+}

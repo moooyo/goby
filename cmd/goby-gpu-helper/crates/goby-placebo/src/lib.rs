@@ -12,9 +12,13 @@ pub use device::{
     DEFAULT_CACHE_MAX_TOTAL_BYTES,
 };
 pub use interop::{
-    check_non_blank_luma, render_avframe, render_frame_auto, strip_hdr_side_data, FrameMappingKind,
+    check_non_blank_luma, render_avframe, render_frame_auto, render_frame_with_overlays,
+    strip_hdr_side_data, FrameMappingKind,
 };
-pub use overlay::{BitmapOverlayCue, GpuBitmapOverlayCache, OverlayRect};
+pub use overlay::{
+    srt_or_vtt_to_ass, AssOverlayRenderer, BitmapOverlayCue, BitmapOverlayRectRef,
+    GpuBitmapOverlayCache, OverlayRect,
+};
 pub use pool::OutputSurfacePool;
 pub use probe::warmup_passes;
 
@@ -235,5 +239,21 @@ mod tests {
             }
             assert!(check_non_blank_luma(p010.as_ptr()));
         }
+    }
+
+    #[test]
+    fn srt_and_vtt_conversion_produces_valid_ass_dialogues() {
+        let srt = "\u{feff}1\r\n00:00:01,250 --> 00:00:03,500\r\n<i>Hello</i> <b>World</b>\r\nSecond line\r\n\r\n2\r\n00:01:02,000 --> 00:01:05,100\r\nNext cue\r\n";
+        let ass = srt_or_vtt_to_ass(srt, 1280, 720);
+        assert!(ass.contains("[Script Info]"));
+        assert!(ass.contains("PlayResX: 1280"));
+        assert!(ass.contains("PlayResY: 720"));
+        assert!(ass.contains("Dialogue: 0,0:00:01.25,0:00:03.50,Default,,0,0,0,,{\\i1}Hello{\\i0} {\\b1}World{\\b0}\\NSecond line"));
+        assert!(ass.contains("Dialogue: 0,0:01:02.00,0:01:05.10,Default,,0,0,0,,Next cue"));
+
+        let vtt = "WEBVTT\n\nNOTE ignore me\n\n00:02.500 --> 00:04.750 align:middle\nWebVTT line\n";
+        let ass_vtt = srt_or_vtt_to_ass(vtt, 1920, 1080);
+        assert!(!ass_vtt.contains("ignore me"));
+        assert!(ass_vtt.contains("Dialogue: 0,0:00:02.50,0:00:04.75,Default,,0,0,0,,WebVTT line"));
     }
 }

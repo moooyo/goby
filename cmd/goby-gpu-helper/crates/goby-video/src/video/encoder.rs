@@ -6,8 +6,12 @@ use goby_libav::{
     av_err_eagain, av_err_eof, av_err_exit, av_err_string, av_inv_q, av_nopts, ffi, mktag_hvc1,
     rational, to_cstring, AvBufferRef, AvCodecCtx, AvDict, AvFilterGraph, AvFrame, AvPacket,
 };
-use goby_placebo::{PipelineMode, PlaceboPreset, RenderRequest};
+use goby_placebo::{
+    AssOverlayRenderer, GpuBitmapOverlayCache, PipelineMode, PlaceboPreset, RenderRequest,
+};
 use crate::hw::{CachedVideoGraph, PersistentHwState, VideoGraphKey};
+
+use super::bitmap_sub::BitmapSubtitleBurner;
 
 use super::filters::{
     build_filter_descr_ex, can_run_cuda_hdr, can_run_qsv_hdr, can_run_vulkan_hdr,
@@ -209,13 +213,14 @@ pub(crate) fn is_job_eligible_for_direct_placebo(
     has_vaapi_device: bool,
     has_vaapi_interop: bool,
     has_cuda_device: bool,
+    has_libass: bool,
     job: &JobStartPayload,
 ) -> bool {
     if mode != PipelineMode::Placebo || !has_pl_ctx {
         return false;
     }
-    // Text (libass) and bitmap (PGS/VobSub) GPU subtitle overlays move in RFC Phase 3.
-    if !job.burn_subtitle_path.is_empty() || !job.burn_subtitle_codec.trim().is_empty() {
+    // Text subtitle burn-in runs via direct libass GPU overlays (PL_OVERLAY_MONOCHROME).
+    if !job.burn_subtitle_path.is_empty() && !has_libass {
         return false;
     }
     // Explicit custom FFmpeg filter_graph strings remain on AVFilterGraph.
@@ -264,6 +269,7 @@ pub fn can_use_direct_placebo_pipeline(job: &JobStartPayload, hw: &PersistentHwS
         has_vaapi_device,
         goby_placebo::ffi::has_vaapi(),
         has_cuda_device,
+        goby_placebo::ffi::has_libass(),
         job,
     )
 }
@@ -312,6 +318,8 @@ pub(super) struct VideoEncPipe<'a> {
     placebo_dst_sw_fmt: ffi::AVPixelFormat,
     placebo_dst_sar: ffi::AVRational,
     placebo_dst_is_vaapi: bool,
+    placebo_bmp_cache: GpuBitmapOverlayCache,
+    placebo_ass: Option<AssOverlayRenderer>,
     src_tb: ffi::AVRational,
     pts_offset: i64,
     pts_offset_set: bool,
@@ -353,6 +361,8 @@ impl<'a> VideoEncPipe<'a> {
             placebo_dst_sw_fmt: ffi::AV_PIX_FMT_NONE,
             placebo_dst_sar: rational(1, 1),
             placebo_dst_is_vaapi: false,
+            placebo_bmp_cache: GpuBitmapOverlayCache::new(),
+            placebo_ass: None,
             src_tb: rational(0, 1),
             pts_offset: 0,
             pts_offset_set: false,
@@ -491,6 +501,10 @@ impl<'a> VideoEncPipe<'a> {
         self.owned_graph.is_some()
     }
 
+    pub(super) fn uses_direct_placebo(&self) -> bool {
+        self.use_direct_placebo
+    }
+
     /// Resets a drained video encoder with `avcodec_flush_buffers` when the codec
     /// advertises `AV_CODEC_CAP_ENCODER_FLUSH`, clearing `enc_drained` so
     /// consecutive deterministic VOD batches reuse the warm `CachedStreamSession`.
@@ -602,6 +616,7 @@ impl<'a> VideoEncPipe<'a> {
 
         let frame_fmt_ok_for_placebo = !decoded_hw
             || frame_fmt == (ffi::AV_PIX_FMT_VAAPI as c_int)
+            || frame_fmt == (ffi::AV_PIX_FMT_CUDA as c_int)
             || frame_fmt == (ffi::AV_PIX_FMT_VULKAN as c_int);
         let want_direct_placebo =
             frame_fmt_ok_for_placebo && can_use_direct_placebo_pipeline(job, self.hw);
@@ -657,6 +672,33 @@ impl<'a> VideoEncPipe<'a> {
             }
         }
 
+        let mut placebo_ass_renderer: Option<AssOverlayRenderer> = None;
+        if direct_placebo_active && !job.burn_subtitle_path.is_empty() {
+            match self.hw.pl_ctx.as_ref().ok_or_else(|| "pl_ctx missing".to_string()).and_then(
+                |pl_ctx| {
+                    AssOverlayRenderer::from_path(
+                        pl_ctx,
+                        &job.burn_subtitle_path,
+                        &job.burn_subtitle_fonts_dir,
+                        direct_out_w,
+                        direct_out_h,
+                    )
+                },
+            ) {
+                Ok(ass) => {
+                    placebo_ass_renderer = Some(ass);
+                }
+                Err(err) => {
+                    eprintln!(
+                        "goby-gpu-helper: direct libplacebo libass init failed ({}); falling back to avfilter",
+                        err
+                    );
+                    direct_placebo_active = false;
+                    placebo_hw_frames = None;
+                }
+            }
+        }
+
         let mut graph_cacheable = false;
         let mut pending_graph_key: Option<VideoGraphKey> = None;
 
@@ -676,9 +718,13 @@ impl<'a> VideoEncPipe<'a> {
             self.placebo_dst_sw_fmt = direct_sw_fmt;
             self.placebo_dst_sar = direct_sar;
             self.placebo_dst_is_vaapi = use_hw_encode;
+            self.placebo_bmp_cache.clear();
+            self.placebo_ass = placebo_ass_renderer;
             self.hw.flush_placebo_cache();
         } else {
             self.use_direct_placebo = false;
+            self.placebo_bmp_cache.clear();
+            self.placebo_ass = None;
 
             let use_vulkan_hdr = can_run_vulkan_hdr(job, self.hw);
             let use_cuda_hdr = !use_vulkan_hdr && can_run_cuda_hdr(job, self.hw);
@@ -1355,7 +1401,9 @@ impl<'a> VideoEncPipe<'a> {
         &mut self,
         job: &JobStartPayload,
         ofmt: *mut ffi::AVFormatContext,
+        sub_burner: Option<&BitmapSubtitleBurner>,
         in_frame: *mut ffi::AVFrame,
+        frame_us: i64,
         filt_frame: *mut ffi::AVFrame,
         enc_pkt: *mut ffi::AVPacket,
         target_start_us: i64,
@@ -1376,6 +1424,35 @@ impl<'a> VideoEncPipe<'a> {
             ));
         };
 
+        let nopts = av_nopts();
+        let has_bmp = if let Some(burner) = sub_burner {
+            if frame_us != nopts {
+                if let Some((cue_id, cw, ch, rects)) = burner.active_gpu_cue(frame_us) {
+                    if let Err(err) =
+                        self.placebo_bmp_cache
+                            .sync_cue(pl_ctx, cue_id, cw, ch, &rects)
+                    {
+                        self.filter_failed = true;
+                        return Err(JobResult::error("filter_failed", true, err));
+                    }
+                    true
+                } else {
+                    self.placebo_bmp_cache.clear();
+                    false
+                }
+            } else {
+                self.placebo_bmp_cache.clear();
+                false
+            }
+        } else {
+            false
+        };
+        let frame_ms = if frame_us != nopts {
+            frame_us.max(0) / 1000
+        } else {
+            job.start_ms.max(0)
+        };
+
         let eerr = if self.placebo_dst_is_vaapi {
             let mut hw_dst = match self.hw.alloc_placebo_vaapi_output_frame() {
                 Ok(f) => f,
@@ -1392,8 +1469,21 @@ impl<'a> VideoEncPipe<'a> {
                     stamp_preserve_hdr_color(job, in_frame, dst_ptr);
                 }
             }
+            let bmp_opt = if has_bmp {
+                Some(&mut self.placebo_bmp_cache)
+            } else {
+                None
+            };
             if let Err(err) = unsafe {
-                goby_placebo::render_frame_auto(pl_ctx, in_frame, dst_ptr, &self.placebo_req)
+                goby_placebo::render_frame_with_overlays(
+                    pl_ctx,
+                    in_frame,
+                    dst_ptr,
+                    &self.placebo_req,
+                    bmp_opt,
+                    self.placebo_ass.as_mut(),
+                    frame_ms,
+                )
             } {
                 self.filter_failed = true;
                 return Err(JobResult::error("filter_failed", true, err));
@@ -1436,8 +1526,21 @@ impl<'a> VideoEncPipe<'a> {
                     stamp_preserve_hdr_color(job, in_frame, filt_frame);
                 }
             }
+            let bmp_opt = if has_bmp {
+                Some(&mut self.placebo_bmp_cache)
+            } else {
+                None
+            };
             if let Err(err) = unsafe {
-                goby_placebo::render_frame_auto(pl_ctx, in_frame, filt_frame, &self.placebo_req)
+                goby_placebo::render_frame_with_overlays(
+                    pl_ctx,
+                    in_frame,
+                    filt_frame,
+                    &self.placebo_req,
+                    bmp_opt,
+                    self.placebo_ass.as_mut(),
+                    frame_ms,
+                )
             } {
                 unsafe { ffi::av_frame_unref(filt_frame) };
                 self.filter_failed = true;
@@ -1478,7 +1581,9 @@ impl<'a> VideoEncPipe<'a> {
         &mut self,
         job: &JobStartPayload,
         ofmt: *mut ffi::AVFormatContext,
+        sub_burner: Option<&BitmapSubtitleBurner>,
         in_frame: *mut ffi::AVFrame,
+        frame_us: i64,
         filt_frame: *mut ffi::AVFrame,
         enc_pkt: *mut ffi::AVPacket,
         target_start_us: i64,
@@ -1491,7 +1596,9 @@ impl<'a> VideoEncPipe<'a> {
             return self.push_frame_placebo(
                 job,
                 ofmt,
+                sub_burner,
                 in_frame,
+                frame_us,
                 filt_frame,
                 enc_pkt,
                 target_start_us,
@@ -1756,12 +1863,14 @@ mod tests {
             false,
             true,
             false,
+            true,
             &base_sw_job
         ));
 
         // AvFilter mode (default) -> always false even when pl_ctx is present.
         assert!(!is_job_eligible_for_direct_placebo(
             PipelineMode::AvFilter,
+            true,
             true,
             true,
             true,
@@ -1773,6 +1882,7 @@ mod tests {
         assert!(is_job_eligible_for_direct_placebo(
             PipelineMode::Placebo,
             true,
+            false,
             false,
             false,
             false,
@@ -1788,6 +1898,7 @@ mod tests {
             false,
             false,
             false,
+            false,
             &job_10bit
         ));
 
@@ -1800,10 +1911,11 @@ mod tests {
             true,
             true,
             true,
+            true,
             &job_12bit
         ));
 
-        // Interlaced source -> eligible in Phase 2 via GPU PL_DEINTERLACE_BWDIF.
+        // Interlaced source -> eligible in Phase 2 via GPU PL_DEINTERLACE_YADIF.
         let mut interlaced = base_sw_job.clone();
         interlaced.source_interlaced = true;
         assert!(is_job_eligible_for_direct_placebo(
@@ -1812,30 +1924,42 @@ mod tests {
             true,
             true,
             false,
+            false,
             &interlaced
         ));
 
-        // Text subtitle burn-in -> rejected (moves in Phase 3).
+        // Text subtitle burn-in -> eligible in Phase 3 when libass is compiled in, rejected without it.
         let mut text_sub = base_sw_job.clone();
         text_sub.burn_subtitle_path = "/tmp/ep01.ass".to_string();
-        assert!(!is_job_eligible_for_direct_placebo(
+        assert!(is_job_eligible_for_direct_placebo(
             PipelineMode::Placebo,
+            true,
             true,
             true,
             true,
             true,
             &text_sub
         ));
-
-        // Bitmap subtitle burn-in -> rejected (moves in Phase 3).
-        let mut bmp_sub = base_sw_job.clone();
-        bmp_sub.burn_subtitle_codec = "pgs".to_string();
         assert!(!is_job_eligible_for_direct_placebo(
             PipelineMode::Placebo,
             true,
             true,
             true,
             true,
+            false,
+            &text_sub
+        ));
+
+        // Bitmap subtitle burn-in -> eligible in Phase 3 via PL_OVERLAY_NORMAL RGBA atlas.
+        let mut bmp_sub = base_sw_job.clone();
+        bmp_sub.burn_subtitle_codec = "pgs".to_string();
+        assert!(is_job_eligible_for_direct_placebo(
+            PipelineMode::Placebo,
+            true,
+            true,
+            true,
+            true,
+            false,
             &bmp_sub
         ));
 
@@ -1844,6 +1968,7 @@ mod tests {
         custom_fg.filter_graph = "scale=640:360".to_string();
         assert!(!is_job_eligible_for_direct_placebo(
             PipelineMode::Placebo,
+            true,
             true,
             true,
             true,
@@ -1867,6 +1992,7 @@ mod tests {
             true,
             true,
             false,
+            true,
             &vaapi_job
         ));
         assert!(!is_job_eligible_for_direct_placebo(
@@ -1875,6 +2001,7 @@ mod tests {
             false,
             true,
             false,
+            true,
             &vaapi_job
         ));
         assert!(!is_job_eligible_for_direct_placebo(
@@ -1883,6 +2010,7 @@ mod tests {
             true,
             false,
             false,
+            true,
             &vaapi_job
         ));
 
@@ -1896,6 +2024,7 @@ mod tests {
             false,
             false,
             true,
+            true,
             &cuda_job
         ));
         assert!(!is_job_eligible_for_direct_placebo(
@@ -1904,6 +2033,7 @@ mod tests {
             true,
             true,
             false,
+            true,
             &cuda_job
         ));
     }

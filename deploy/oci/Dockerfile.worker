@@ -39,6 +39,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libvulkan-dev \
       libdrm-dev \
       libva-dev \
+      libass-dev \
     && rm -rf /var/lib/apt/lists/*
 COPY cmd/goby-gpu-helper ./cmd/goby-gpu-helper
 RUN mkdir -p /out \
@@ -56,6 +57,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libavutil59 \
       libswresample5 \
       libplacebo349 \
+      libass9 \
       libvulkan1 \
     && rm -rf /var/lib/apt/lists/* /usr/share/doc/* /usr/share/man/* /usr/share/info/* /usr/share/locale/* \
     && groupadd -g 10001 goby && useradd -u 10001 -g 10001 -M -s /usr/sbin/nologin goby \

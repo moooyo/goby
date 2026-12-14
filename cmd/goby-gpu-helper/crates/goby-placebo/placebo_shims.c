@@ -2,6 +2,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <libavutil/buffer.h>
@@ -30,6 +31,10 @@
 #include <libavutil/hwcontext_vaapi.h>
 #endif
 
+#if defined(GOBY_PL_HAVE_LIBASS) && GOBY_PL_HAVE_LIBASS
+#include <ass/ass.h>
+#endif
+
 #include "placebo_shims.h"
 
 int goby_pl_api_ver(void) {
@@ -52,6 +57,562 @@ int goby_pl_has_vaapi(void) {
 #if defined(GOBY_PL_HAVE_VAAPI) && GOBY_PL_HAVE_VAAPI && defined(PL_HAVE_VULKAN) && PL_HAVE_VULKAN
     return 1;
 #else
+    return 0;
+#endif
+}
+
+int goby_pl_has_libass(void) {
+#if defined(GOBY_PL_HAVE_LIBASS) && GOBY_PL_HAVE_LIBASS
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+/* ============================================================================
+ * Phase 3: GPU Subtitle Overlays (PGS/VobSub RGBA Atlas + Direct libass R8)
+ * ============================================================================ */
+
+struct goby_pl_bitmap_cache {
+    uint64_t cue_id;
+    int has_cue;
+    int canvas_w;
+    int canvas_h;
+    pl_tex tex;
+    int tex_w;
+    int tex_h;
+    struct pl_overlay_part *parts;
+    int num_parts;
+    int cap_parts;
+    /* Original unscaled canvas rects stored parallel to parts so rescaling to
+     * any dst_w x dst_h happens in O(num_parts) without re-uploading tex. */
+    struct pl_rect2df *canvas_dsts;
+};
+
+struct goby_pl_bitmap_cache *goby_pl_bitmap_cache_create(void) {
+    return (struct goby_pl_bitmap_cache *)calloc(1, sizeof(struct goby_pl_bitmap_cache));
+}
+
+void goby_pl_bitmap_cache_destroy(struct goby_pl_bitmap_cache **cache, pl_gpu gpu) {
+    if (!cache || !*cache) {
+        return;
+    }
+    struct goby_pl_bitmap_cache *c = *cache;
+    if (gpu && c->tex) {
+        pl_tex_destroy(gpu, &c->tex);
+    }
+    free(c->parts);
+    free(c->canvas_dsts);
+    free(c);
+    *cache = NULL;
+}
+
+void goby_pl_bitmap_cache_clear(struct goby_pl_bitmap_cache *cache) {
+    if (!cache) {
+        return;
+    }
+    cache->has_cue = 0;
+    cache->num_parts = 0;
+}
+
+static int goby_pl_ensure_overlay_tex(
+    pl_gpu gpu,
+    pl_tex *tex,
+    int *cur_w,
+    int *cur_h,
+    int need_w,
+    int need_h,
+    int comps
+) {
+    if (need_w <= 0 || need_h <= 0) {
+        return -1;
+    }
+    if (*tex && *cur_w >= need_w && *cur_h >= need_h) {
+        return 0;
+    }
+    int alloc_w = (*cur_w > 0) ? *cur_w : 256;
+    int alloc_h = (*cur_h > 0) ? *cur_h : 128;
+    while (alloc_w < need_w) {
+        alloc_w *= 2;
+    }
+    while (alloc_h < need_h) {
+        alloc_h *= 2;
+    }
+    pl_fmt fmt = pl_find_fmt(gpu, PL_FMT_UNORM, comps, 8, 8, PL_FMT_CAP_SAMPLEABLE);
+    if (!fmt) {
+        return -2;
+    }
+    if (*tex) {
+        pl_tex_destroy(gpu, tex);
+    }
+    struct pl_tex_params tp = {
+        .w = alloc_w,
+        .h = alloc_h,
+        .format = fmt,
+        .sampleable = true,
+        .host_writable = true,
+    };
+    *tex = pl_tex_create(gpu, &tp);
+    if (!*tex) {
+        *cur_w = 0;
+        *cur_h = 0;
+        return -3;
+    }
+    *cur_w = alloc_w;
+    *cur_h = alloc_h;
+    return 0;
+}
+
+int goby_pl_bitmap_cache_update(
+    struct goby_pl_bitmap_cache *cache,
+    pl_gpu gpu,
+    uint64_t cue_id,
+    int canvas_w,
+    int canvas_h,
+    const struct goby_pl_bitmap_rect *rects,
+    int num_rects
+) {
+    if (!cache || !gpu) {
+        return -1;
+    }
+    if (num_rects <= 0 || !rects) {
+        goby_pl_bitmap_cache_clear(cache);
+        return 0;
+    }
+    if (cache->has_cue && cache->cue_id == cue_id && cache->num_parts > 0) {
+        return 0;
+    }
+
+    int atlas_w = 0;
+    int atlas_h = 0;
+    int valid_count = 0;
+    for (int i = 0; i < num_rects; i++) {
+        if (rects[i].w <= 0 || rects[i].h <= 0 || !rects[i].rgba) {
+            continue;
+        }
+        if (rects[i].w > atlas_w) {
+            atlas_w = rects[i].w;
+        }
+        atlas_h += rects[i].h;
+        valid_count++;
+    }
+    if (valid_count == 0) {
+        goby_pl_bitmap_cache_clear(cache);
+        return 0;
+    }
+
+    if (goby_pl_ensure_overlay_tex(gpu, &cache->tex, &cache->tex_w, &cache->tex_h, atlas_w, atlas_h, 4) != 0) {
+        return -2;
+    }
+
+    if (valid_count > cache->cap_parts) {
+        struct pl_overlay_part *np = (struct pl_overlay_part *)realloc(
+            cache->parts, (size_t)valid_count * sizeof(struct pl_overlay_part)
+        );
+        struct pl_rect2df *nd = (struct pl_rect2df *)realloc(
+            cache->canvas_dsts, (size_t)valid_count * sizeof(struct pl_rect2df)
+        );
+        if (!np || !nd) {
+            if (np) cache->parts = np;
+            if (nd) cache->canvas_dsts = nd;
+            return -3;
+        }
+        cache->parts = np;
+        cache->canvas_dsts = nd;
+        cache->cap_parts = valid_count;
+    }
+
+    int cur_y = 0;
+    int out_idx = 0;
+    for (int i = 0; i < num_rects; i++) {
+        const struct goby_pl_bitmap_rect *r = &rects[i];
+        if (r->w <= 0 || r->h <= 0 || !r->rgba) {
+            continue;
+        }
+        struct pl_tex_transfer_params up = {
+            .tex = cache->tex,
+            .rc = { .x0 = 0, .y0 = cur_y, .x1 = r->w, .y1 = cur_y + r->h },
+            .row_pitch = (size_t)r->w * 4u,
+            .ptr = (void *)r->rgba,
+        };
+        if (!pl_tex_upload(gpu, &up)) {
+            goby_pl_bitmap_cache_clear(cache);
+            return -4;
+        }
+        memset(&cache->parts[out_idx], 0, sizeof(cache->parts[out_idx]));
+        cache->parts[out_idx].src = (struct pl_rect2df){
+            .x0 = 0.0f,
+            .y0 = (float)cur_y,
+            .x1 = (float)r->w,
+            .y1 = (float)(cur_y + r->h),
+        };
+        cache->canvas_dsts[out_idx] = (struct pl_rect2df){
+            .x0 = (float)r->x,
+            .y0 = (float)r->y,
+            .x1 = (float)(r->x + r->w),
+            .y1 = (float)(r->y + r->h),
+        };
+        cur_y += r->h;
+        out_idx++;
+    }
+
+    cache->cue_id = cue_id;
+    cache->has_cue = 1;
+    cache->canvas_w = canvas_w;
+    cache->canvas_h = canvas_h;
+    cache->num_parts = out_idx;
+    return 0;
+}
+
+static int goby_pl_bitmap_prepare_overlay(
+    struct goby_pl_bitmap_cache *cache,
+    int dst_w,
+    int dst_h,
+    struct pl_overlay *out_ov
+) {
+    if (!cache || !cache->has_cue || !cache->tex || cache->num_parts <= 0 || dst_w <= 0 || dst_h <= 0) {
+        return 0;
+    }
+    float sx = (cache->canvas_w > 0) ? ((float)dst_w / (float)cache->canvas_w) : 1.0f;
+    float sy = (cache->canvas_h > 0) ? ((float)dst_h / (float)cache->canvas_h) : 1.0f;
+    for (int i = 0; i < cache->num_parts; i++) {
+        cache->parts[i].dst = (struct pl_rect2df){
+            .x0 = cache->canvas_dsts[i].x0 * sx,
+            .y0 = cache->canvas_dsts[i].y0 * sy,
+            .x1 = cache->canvas_dsts[i].x1 * sx,
+            .y1 = cache->canvas_dsts[i].y1 * sy,
+        };
+    }
+    memset(out_ov, 0, sizeof(*out_ov));
+    out_ov->tex = cache->tex;
+    out_ov->mode = PL_OVERLAY_NORMAL;
+    out_ov->repr.sys = PL_COLOR_SYSTEM_RGB;
+    out_ov->repr.levels = PL_COLOR_LEVELS_FULL;
+    out_ov->repr.alpha = PL_ALPHA_INDEPENDENT;
+    out_ov->repr.bits.sample_depth = 8;
+    out_ov->repr.bits.color_depth = 8;
+    out_ov->color = pl_color_space_srgb;
+    out_ov->parts = cache->parts;
+    out_ov->num_parts = cache->num_parts;
+    return 1;
+}
+
+#if defined(GOBY_PL_HAVE_LIBASS) && GOBY_PL_HAVE_LIBASS
+static void goby_pl_ass_silent_msg_cb(int level, const char *fmt, va_list args, void *data) {
+    (void)level;
+    (void)fmt;
+    (void)args;
+    (void)data;
+}
+
+struct goby_pl_ass_ctx {
+    ASS_Library *lib;
+    ASS_Renderer *renderer;
+    ASS_Track *track;
+    int frame_w;
+    int frame_h;
+    pl_tex tex;
+    int tex_w;
+    int tex_h;
+    struct pl_overlay_part *parts;
+    int num_parts;
+    int cap_parts;
+    int has_rendered;
+};
+
+static struct goby_pl_ass_ctx *goby_pl_ass_init_common(
+    const char *fonts_dir,
+    int frame_w,
+    int frame_h
+) {
+    if (frame_w <= 0 || frame_h <= 0) {
+        return NULL;
+    }
+    struct goby_pl_ass_ctx *c = (struct goby_pl_ass_ctx *)calloc(1, sizeof(struct goby_pl_ass_ctx));
+    if (!c) {
+        return NULL;
+    }
+    c->lib = ass_library_init();
+    if (!c->lib) {
+        free(c);
+        return NULL;
+    }
+    ass_set_message_cb(c->lib, goby_pl_ass_silent_msg_cb, NULL);
+    ass_set_extract_fonts(c->lib, 1);
+    if (fonts_dir && fonts_dir[0] != '\0') {
+        ass_set_fonts_dir(c->lib, fonts_dir);
+    }
+    c->renderer = ass_renderer_init(c->lib);
+    if (!c->renderer) {
+        ass_library_done(c->lib);
+        free(c);
+        return NULL;
+    }
+    ass_set_frame_size(c->renderer, frame_w, frame_h);
+    ass_set_storage_size(c->renderer, frame_w, frame_h);
+    ass_set_fonts(c->renderer, NULL, "sans-serif", ASS_FONTPROVIDER_AUTODETECT, NULL, 1);
+    c->frame_w = frame_w;
+    c->frame_h = frame_h;
+    return c;
+}
+#endif
+
+struct goby_pl_ass_ctx *goby_pl_ass_create_from_file(
+    const char *sub_path,
+    const char *fonts_dir,
+    int frame_w,
+    int frame_h
+) {
+#if defined(GOBY_PL_HAVE_LIBASS) && GOBY_PL_HAVE_LIBASS
+    if (!sub_path || sub_path[0] == '\0') {
+        return NULL;
+    }
+    struct goby_pl_ass_ctx *c = goby_pl_ass_init_common(fonts_dir, frame_w, frame_h);
+    if (!c) {
+        return NULL;
+    }
+    c->track = ass_read_file(c->lib, (char *)sub_path, NULL);
+    if (!c->track) {
+        goby_pl_ass_destroy(&c, NULL);
+        return NULL;
+    }
+    return c;
+#else
+    (void)sub_path;
+    (void)fonts_dir;
+    (void)frame_w;
+    (void)frame_h;
+    return NULL;
+#endif
+}
+
+struct goby_pl_ass_ctx *goby_pl_ass_create_from_memory(
+    const uint8_t *data,
+    size_t len,
+    const char *fonts_dir,
+    int frame_w,
+    int frame_h
+) {
+#if defined(GOBY_PL_HAVE_LIBASS) && GOBY_PL_HAVE_LIBASS
+    if (!data || len == 0) {
+        return NULL;
+    }
+    struct goby_pl_ass_ctx *c = goby_pl_ass_init_common(fonts_dir, frame_w, frame_h);
+    if (!c) {
+        return NULL;
+    }
+    c->track = ass_read_memory(c->lib, (char *)data, len, NULL);
+    if (!c->track) {
+        goby_pl_ass_destroy(&c, NULL);
+        return NULL;
+    }
+    return c;
+#else
+    (void)data;
+    (void)len;
+    (void)fonts_dir;
+    (void)frame_w;
+    (void)frame_h;
+    return NULL;
+#endif
+}
+
+void goby_pl_ass_destroy(struct goby_pl_ass_ctx **ctx, pl_gpu gpu) {
+#if defined(GOBY_PL_HAVE_LIBASS) && GOBY_PL_HAVE_LIBASS
+    if (!ctx || !*ctx) {
+        return;
+    }
+    struct goby_pl_ass_ctx *c = *ctx;
+    if (gpu && c->tex) {
+        pl_tex_destroy(gpu, &c->tex);
+    }
+    free(c->parts);
+    if (c->track) {
+        ass_free_track(c->track);
+    }
+    if (c->renderer) {
+        ass_renderer_done(c->renderer);
+    }
+    if (c->lib) {
+        ass_library_done(c->lib);
+    }
+    free(c);
+    *ctx = NULL;
+#else
+    (void)ctx;
+    (void)gpu;
+#endif
+}
+
+static int goby_pl_ass_prepare_overlay(
+    struct goby_pl_ass_ctx *ctx,
+    pl_gpu gpu,
+    int dst_w,
+    int dst_h,
+    int64_t frame_ms,
+    struct pl_overlay *out_ov
+) {
+#if defined(GOBY_PL_HAVE_LIBASS) && GOBY_PL_HAVE_LIBASS
+    if (!ctx || !gpu || !ctx->renderer || !ctx->track || dst_w <= 0 || dst_h <= 0) {
+        return 0;
+    }
+    if (ctx->frame_w != dst_w || ctx->frame_h != dst_h) {
+        ass_set_frame_size(ctx->renderer, dst_w, dst_h);
+        ass_set_storage_size(ctx->renderer, dst_w, dst_h);
+        ctx->frame_w = dst_w;
+        ctx->frame_h = dst_h;
+        ctx->has_rendered = 0;
+    }
+    int detect_change = 0;
+    ASS_Image *head = ass_render_frame(ctx->renderer, ctx->track, (long long)frame_ms, &detect_change);
+    if (!head) {
+        ctx->num_parts = 0;
+        ctx->has_rendered = 1;
+        return 0;
+    }
+    if (detect_change == 0 && ctx->has_rendered && ctx->tex && ctx->num_parts > 0) {
+        memset(out_ov, 0, sizeof(*out_ov));
+        out_ov->tex = ctx->tex;
+        out_ov->mode = PL_OVERLAY_MONOCHROME;
+        out_ov->repr.sys = PL_COLOR_SYSTEM_RGB;
+        out_ov->repr.levels = PL_COLOR_LEVELS_FULL;
+        out_ov->repr.alpha = PL_ALPHA_INDEPENDENT;
+        out_ov->repr.bits.sample_depth = 8;
+        out_ov->repr.bits.color_depth = 8;
+        out_ov->color = pl_color_space_srgb;
+        out_ov->parts = ctx->parts;
+        out_ov->num_parts = ctx->num_parts;
+        return 1;
+    }
+
+    /* Compute simple shelf-packed atlas dimensions for all active ASS_Image glyphs. */
+    int count = 0;
+    int max_img_w = 0;
+    for (ASS_Image *img = head; img != NULL; img = img->next) {
+        if (img->w > 0 && img->h > 0 && img->bitmap) {
+            count++;
+            if (img->w > max_img_w) {
+                max_img_w = img->w;
+            }
+        }
+    }
+    if (count == 0) {
+        ctx->num_parts = 0;
+        ctx->has_rendered = 1;
+        return 0;
+    }
+
+    int target_atlas_w = (max_img_w > 1024) ? max_img_w : 1024;
+    if (dst_w > target_atlas_w) {
+        target_atlas_w = dst_w;
+    }
+    int cur_x = 0;
+    int cur_y = 0;
+    int row_h = 0;
+    for (ASS_Image *img = head; img != NULL; img = img->next) {
+        if (img->w <= 0 || img->h <= 0 || !img->bitmap) {
+            continue;
+        }
+        if (cur_x + img->w > target_atlas_w) {
+            cur_x = 0;
+            cur_y += row_h;
+            row_h = 0;
+        }
+        cur_x += img->w;
+        if (img->h > row_h) {
+            row_h = img->h;
+        }
+    }
+    int need_h = cur_y + row_h;
+    if (goby_pl_ensure_overlay_tex(gpu, &ctx->tex, &ctx->tex_w, &ctx->tex_h, target_atlas_w, need_h, 1) != 0) {
+        return 0;
+    }
+
+    if (count > ctx->cap_parts) {
+        struct pl_overlay_part *np = (struct pl_overlay_part *)realloc(
+            ctx->parts, (size_t)count * sizeof(struct pl_overlay_part)
+        );
+        if (!np) {
+            return 0;
+        }
+        ctx->parts = np;
+        ctx->cap_parts = count;
+    }
+
+    cur_x = 0;
+    cur_y = 0;
+    row_h = 0;
+    int out_idx = 0;
+    for (ASS_Image *img = head; img != NULL; img = img->next) {
+        if (img->w <= 0 || img->h <= 0 || !img->bitmap) {
+            continue;
+        }
+        if (cur_x + img->w > ctx->tex_w) {
+            cur_x = 0;
+            cur_y += row_h;
+            row_h = 0;
+        }
+        struct pl_tex_transfer_params up = {
+            .tex = ctx->tex,
+            .rc = { .x0 = cur_x, .y0 = cur_y, .x1 = cur_x + img->w, .y1 = cur_y + img->h },
+            .row_pitch = (size_t)img->stride,
+            .ptr = img->bitmap,
+        };
+        if (!pl_tex_upload(gpu, &up)) {
+            return 0;
+        }
+        uint32_t col = img->color;
+        float r = (float)((col >> 24) & 0xFFu) / 255.0f;
+        float g = (float)((col >> 16) & 0xFFu) / 255.0f;
+        float b = (float)((col >> 8) & 0xFFu) / 255.0f;
+        float a = (float)(255u - (col & 0xFFu)) / 255.0f;
+
+        memset(&ctx->parts[out_idx], 0, sizeof(ctx->parts[out_idx]));
+        ctx->parts[out_idx].src = (struct pl_rect2df){
+            .x0 = (float)cur_x,
+            .y0 = (float)cur_y,
+            .x1 = (float)(cur_x + img->w),
+            .y1 = (float)(cur_y + img->h),
+        };
+        ctx->parts[out_idx].dst = (struct pl_rect2df){
+            .x0 = (float)img->dst_x,
+            .y0 = (float)img->dst_y,
+            .x1 = (float)(img->dst_x + img->w),
+            .y1 = (float)(img->dst_y + img->h),
+        };
+        ctx->parts[out_idx].color[0] = r;
+        ctx->parts[out_idx].color[1] = g;
+        ctx->parts[out_idx].color[2] = b;
+        ctx->parts[out_idx].color[3] = a;
+
+        cur_x += img->w;
+        if (img->h > row_h) {
+            row_h = img->h;
+        }
+        out_idx++;
+    }
+
+    ctx->num_parts = out_idx;
+    ctx->has_rendered = 1;
+    memset(out_ov, 0, sizeof(*out_ov));
+    out_ov->tex = ctx->tex;
+    out_ov->mode = PL_OVERLAY_MONOCHROME;
+    out_ov->repr.sys = PL_COLOR_SYSTEM_RGB;
+    out_ov->repr.levels = PL_COLOR_LEVELS_FULL;
+    out_ov->repr.alpha = PL_ALPHA_INDEPENDENT;
+    out_ov->repr.bits.sample_depth = 8;
+    out_ov->repr.bits.color_depth = 8;
+    out_ov->color = pl_color_space_srgb;
+    out_ov->parts = ctx->parts;
+    out_ov->num_parts = ctx->num_parts;
+    return 1;
+#else
+    (void)ctx;
+    (void)gpu;
+    (void)dst_w;
+    (void)dst_h;
+    (void)frame_ms;
+    (void)out_ov;
     return 0;
 #endif
 }
@@ -565,7 +1126,10 @@ static int goby_pl_render_internal(
     int preset,
     int preserve_hdr,
     int deinterlace,
-    int allow_vaapi
+    int allow_vaapi,
+    struct goby_pl_bitmap_cache *bmp_cache,
+    struct goby_pl_ass_ctx *ass_ctx,
+    int64_t frame_ms
 ) {
     if (!rr || !gpu || !src || !dst) {
         return -1;
@@ -793,6 +1357,19 @@ static int goby_pl_render_internal(
         dst_frame.repr.dovi = NULL;
     }
 
+    struct pl_overlay overlays[2];
+    int num_overlays = 0;
+    if (bmp_cache && goby_pl_bitmap_prepare_overlay(bmp_cache, dst->width, dst->height, &overlays[num_overlays])) {
+        num_overlays++;
+    }
+    if (ass_ctx && goby_pl_ass_prepare_overlay(ass_ctx, gpu, dst->width, dst->height, frame_ms, &overlays[num_overlays])) {
+        num_overlays++;
+    }
+    if (num_overlays > 0) {
+        dst_frame.overlays = overlays;
+        dst_frame.num_overlays = num_overlays;
+    }
+
     struct pl_render_params render_params;
     struct pl_color_map_params color_map;
     struct pl_peak_detect_params peak_detect;
@@ -863,7 +1440,7 @@ int goby_pl_render_avframe(
     int preserve_hdr,
     int deinterlace
 ) {
-    return goby_pl_render_internal(rr, gpu, src, dst, preset, preserve_hdr, deinterlace, 0);
+    return goby_pl_render_internal(rr, gpu, src, dst, preset, preserve_hdr, deinterlace, 0, NULL, NULL, 0);
 }
 
 int goby_pl_render_vaapi_to_vaapi(
@@ -875,7 +1452,25 @@ int goby_pl_render_vaapi_to_vaapi(
     int preserve_hdr,
     int deinterlace
 ) {
-    return goby_pl_render_internal(rr, gpu, src, dst, preset, preserve_hdr, deinterlace, 1);
+    return goby_pl_render_internal(rr, gpu, src, dst, preset, preserve_hdr, deinterlace, 1, NULL, NULL, 0);
+}
+
+int goby_pl_render_with_overlays(
+    pl_renderer rr,
+    pl_gpu gpu,
+    const struct AVFrame *src,
+    struct AVFrame *dst,
+    int preset,
+    int preserve_hdr,
+    int deinterlace,
+    int allow_vaapi,
+    struct goby_pl_bitmap_cache *bmp_cache,
+    struct goby_pl_ass_ctx *ass_ctx,
+    int64_t frame_ms
+) {
+    return goby_pl_render_internal(
+        rr, gpu, src, dst, preset, preserve_hdr, deinterlace, allow_vaapi, bmp_cache, ass_ctx, frame_ms
+    );
 }
 
 static int goby_pl_check_sw_luma(const struct AVFrame *frame) {

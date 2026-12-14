@@ -41,6 +41,7 @@ struct DecodedBitmapRect {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ActiveCue {
+    cue_id: u64,
     start_us: i64,
     end_us: Option<i64>,
     canvas_w: i32,
@@ -55,13 +56,15 @@ impl ActiveCue {
 }
 
 /// Decodes PGS / VobSub / DVB bitmap subtitle packets via libavcodec and
-/// alpha-blends active subtitle bitmaps directly onto CPU-writable YUV video frames.
+/// either exposes active RGBA cues for direct GPU `libplacebo` overlay
+/// compositing or alpha-blends them onto CPU-writable YUV video frames.
 pub struct BitmapSubtitleBurner {
     stream_idx: c_int,
     stream_tb: ffi::AVRational,
     dec_ctx: AvCodecCtx,
     video_w: i32,
     video_h: i32,
+    next_cue_id: u64,
     active_cue: Option<ActiveCue>,
 }
 
@@ -184,6 +187,7 @@ impl BitmapSubtitleBurner {
             dec_ctx,
             video_w,
             video_h,
+            next_cue_id: 1,
             active_cue: None,
         })
     }
@@ -309,13 +313,41 @@ impl BitmapSubtitleBurner {
         let canvas_w = if ctx_w > 0 { ctx_w } else { self.video_w };
         let canvas_h = if ctx_h > 0 { ctx_h } else { self.video_h };
 
+        let cue_id = self.next_cue_id;
+        self.next_cue_id = self.next_cue_id.wrapping_add(1).max(1);
+
         self.active_cue = Some(ActiveCue {
+            cue_id,
             start_us,
             end_us,
             canvas_w,
             canvas_h,
             rects,
         });
+    }
+
+    /// Returns the active bitmap cue at `frame_us` as borrowed RGBA rects with
+    /// a monotonic `cue_id` for zero-reupload GPU `pl_tex` overlay compositing.
+    pub fn active_gpu_cue(
+        &self,
+        frame_us: i64,
+    ) -> Option<(u64, i32, i32, Vec<goby_placebo::BitmapOverlayRectRef<'_>>)> {
+        let cue = self.active_cue.as_ref()?;
+        if !cue.is_active_at(frame_us) || cue.rects.is_empty() {
+            return None;
+        }
+        let rects = cue
+            .rects
+            .iter()
+            .map(|r| goby_placebo::BitmapOverlayRectRef {
+                x: r.x,
+                y: r.y,
+                w: r.w,
+                h: r.h,
+                rgba: &r.rgba,
+            })
+            .collect();
+        Some((cue.cue_id, cue.canvas_w, cue.canvas_h, rects))
     }
 
     /// Alpha-blends the currently active subtitle cue (if visible at `frame_us`)
@@ -931,6 +963,7 @@ mod tests {
         let red_rgba = [255, 0, 0, 255].repeat(4);
         let white_half = [255, 255, 255, 128].repeat(4);
         let cue = ActiveCue {
+            cue_id: 1,
             start_us: 1_000_000,
             end_us: Some(3_000_000),
             canvas_w: 8,
@@ -996,6 +1029,7 @@ mod tests {
     fn ten_bit_formats_shift_properly_for_yuv420p10le_and_p010le() {
         let (wy, _, _) = rgb_to_yuv_bt709(255, 255, 255);
         let cue = ActiveCue {
+            cue_id: 2,
             start_us: 0,
             end_us: None,
             canvas_w: 4,
@@ -1035,6 +1069,7 @@ mod tests {
         // Canvas 4x4, rect occupies [1..3, 1..3]; scale 2x onto 8x8 frame -> [2..6, 2..6].
         // Also include an out-of-bounds rect to verify clamping never panics.
         let cue = ActiveCue {
+            cue_id: 3,
             start_us: 0,
             end_us: None,
             canvas_w: 4,
@@ -1077,6 +1112,7 @@ mod tests {
     #[test]
     fn cue_timing_and_pgs_open_ended_clear_expiration() {
         let timed = ActiveCue {
+            cue_id: 4,
             start_us: 2_000_000,
             end_us: Some(5_000_000),
             canvas_w: 1920,
@@ -1090,6 +1126,7 @@ mod tests {
 
         // Open-ended PGS cue stays active indefinitely until a num_rects == 0 clear packet resets active_cue = None.
         let mut active: Option<ActiveCue> = Some(ActiveCue {
+            cue_id: 5,
             start_us: 1_000_000,
             end_us: None,
             canvas_w: 1920,

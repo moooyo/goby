@@ -35,6 +35,10 @@ pub struct StreamSessionKey {
     pub filter_backend: String,
     pub encode_backend: String,
     pub filter_graph: String,
+    pub burn_subtitle_path: String,
+    pub burn_subtitle_fonts_dir: String,
+    pub burn_subtitle_codec: String,
+    pub burn_subtitle_stream_index: Option<i32>,
     pub threads: i32,
     pub grid_duration_ms: i64,
 }
@@ -48,14 +52,14 @@ impl StreamSessionKey {
     }
 
     /// Returns `Some(key)` when `job` is eligible for resident stateful
-    /// `CachedStreamSession` reuse. When `allow_interlaced_reuse` is true
-    /// (direct `libplacebo` GPU `PL_DEINTERLACE_BWDIF` path where
-    /// `pl_renderer_flush_cache` resets temporal state cleanly on seek),
-    /// interlaced streams are also eligible for session reuse.
+    /// `CachedStreamSession` reuse. When `allow_direct_placebo_reuse` is true
+    /// (direct `libplacebo` path where `pl_renderer_flush_cache` resets temporal
+    /// state cleanly on seek and `libass` / bitmap overlays evaluate by absolute
+    /// frame timestamp), interlaced and subtitle-burned streams are also eligible.
     pub fn from_job_with_options(
         job: &JobStartPayload,
         in_file: Option<&File>,
-        allow_interlaced_reuse: bool,
+        allow_direct_placebo_reuse: bool,
     ) -> Option<Self> {
         if job.stream_key.is_empty() {
             return None;
@@ -72,9 +76,10 @@ impl StreamSessionKey {
         if !is_local_or_fd {
             return None;
         }
-        if (job.source_interlaced && !allow_interlaced_reuse)
-            || !job.burn_subtitle_path.is_empty()
-            || !job.burn_subtitle_codec.trim().is_empty()
+        if !allow_direct_placebo_reuse
+            && (job.source_interlaced
+                || !job.burn_subtitle_path.is_empty()
+                || !job.burn_subtitle_codec.trim().is_empty())
         {
             return None;
         }
@@ -105,6 +110,10 @@ impl StreamSessionKey {
             filter_backend: job.filter_backend.to_ascii_lowercase(),
             encode_backend: job.encode_backend.to_ascii_lowercase(),
             filter_graph: job.filter_graph.clone(),
+            burn_subtitle_path: job.burn_subtitle_path.clone(),
+            burn_subtitle_fonts_dir: job.burn_subtitle_fonts_dir.clone(),
+            burn_subtitle_codec: job.burn_subtitle_codec.to_ascii_lowercase(),
+            burn_subtitle_stream_index: job.burn_subtitle_stream_index,
             threads: job.threads,
             grid_duration_ms: if job.grid_duration_ms > 0 {
                 job.grid_duration_ms
@@ -240,6 +249,10 @@ mod tests {
         let mut bad3 = sample_job();
         bad3.burn_subtitle_path = "/tmp/sub.srt".to_string();
         assert!(StreamSessionKey::from_job(&bad3, None).is_none());
+        assert!(
+            StreamSessionKey::from_job_with_options(&bad3, None, true).is_some(),
+            "text subtitle stream must be session-eligible when direct placebo reuse is enabled"
+        );
 
         let mut bad4 = sample_job();
         bad4.input_mode = "demux_stream".to_string();
