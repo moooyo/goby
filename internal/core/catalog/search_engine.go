@@ -669,7 +669,7 @@ type SearchSyncerConfig struct {
 }
 
 // NewSearchSyncer constructs a transactional search_outbox SearchSyncer.
-// engine may be nil (e.g. GOBY_SEARCH_BACKEND=pg) so outbox-driven cache
+// engine may be nil in test-only projector setups so outbox-driven cache
 // invalidation, WebSocket notification, and retention pruning still run.
 func NewSearchSyncer(store SearchStore, engine SearchEngine, eventBus bus.Bus, cfg SearchSyncerConfig) *SearchSyncer {
 	if cfg.Debounce <= 0 {

@@ -150,8 +150,18 @@ func (s *Service) Search(ctx context.Context, access UserAccess, query string, k
 	if len(libIDs) == 0 {
 		return nil, nil
 	}
-	if items, used, err := s.searchViaEngine(ctx, access, libIDs, query, kinds, limit); err == nil && used {
-		return items, nil
+	if s.searchEngine != nil {
+		if !s.searchEngine.Ready() {
+			return nil, ErrSearchUnavailable
+		}
+		items, used, err := s.searchViaEngine(ctx, access, libIDs, query, kinds, limit)
+		if err != nil {
+			return nil, err
+		}
+		if used {
+			return items, nil
+		}
+		return nil, ErrSearchUnavailable
 	}
 	if fbRepo, ok := s.repo.(SearchFallbackRepository); ok {
 		items, err := fbRepo.QuerySearchFallback(ctx, access, libIDs, query, kinds, limit)
@@ -534,11 +544,14 @@ func (s *Service) GetDetails(ctx context.Context, access UserAccess, itemIDs []i
 	return out, nil
 }
 
-// SupportsLongTail reports whether the backing Repository implements full
-// multi-facet QueryLongTail filtering against persistence.
+// SupportsLongTail reports whether multi-facet QueryLongTail filtering is available
+// (via the attached Tantivy search engine or a LongTailCapableRepository).
 func (s *Service) SupportsLongTail() bool {
 	if s == nil || s.repo == nil {
 		return false
+	}
+	if s.searchEngine != nil {
+		return true
 	}
 	if capRepo, ok := s.repo.(LongTailCapableRepository); ok {
 		return capRepo.SupportsLongTail()
@@ -573,15 +586,32 @@ func isPureUserStateGridFilter(f LongTailFilter) bool {
 	return !HasStaticFacet(f)
 }
 
-// QueryLongTail routes multi-facet queries directly to Repository (or Tantivy for
-// static/hybrid multi-facet grids) and overlays live UserState.
+// QueryLongTail routes static/hybrid multi-facet grids strictly to Tantivy when
+// attached (failing fast with ErrSearchUnavailable or the engine error instead
+// of falling back to PG), while routing pure user-state (Watched/Favorite) and
+// unfiltered browses directly to PostgreSQL 17 indexes.
 func (s *Service) QueryLongTail(ctx context.Context, access UserAccess, filter LongTailFilter) ([]ItemSummary, int, error) {
 	if s.repo == nil {
 		return nil, 0, ErrNotFound
 	}
-	if s.searchEngine != nil && s.searchEngine.Ready() && !isPureUserStateGridFilter(filter) {
-		if items, total, used, err := s.queryGridViaEngine(ctx, access, filter); err == nil && used {
-			return items, total, nil
+	if s.searchEngine != nil && !isPureUserStateGridFilter(filter) {
+		if HasStaticFacet(filter) {
+			if !s.searchEngine.Ready() {
+				return nil, 0, ErrSearchUnavailable
+			}
+			items, total, used, err := s.queryGridViaEngine(ctx, access, filter)
+			if err != nil {
+				return nil, 0, err
+			}
+			if used {
+				return items, total, nil
+			}
+			return nil, 0, ErrSearchUnavailable
+		}
+		if s.searchEngine.Ready() {
+			if items, total, used, err := s.queryGridViaEngine(ctx, access, filter); err == nil && used {
+				return items, total, nil
+			}
 		}
 	}
 	items, total, err := s.repo.QueryLongTail(ctx, access, filter)

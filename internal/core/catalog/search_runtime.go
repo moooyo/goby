@@ -61,8 +61,8 @@ func (e *restartCountingSearchEngine) SetOnRestart(fn func()) {
 }
 
 // NewSearchRuntime initializes the unified search_outbox projector whenever a
-// SearchStore is available, and additionally attaches the Tantivy search client
-// when Backend is "tantivy".
+// SearchStore is available and attaches the embedded Tantivy search client
+// unless DisableSearchClient is set (tests only).
 func NewSearchRuntime(cfg SearchRuntimeConfig) *SearchRuntime {
 	logger := cfg.Logger
 	if logger == nil {

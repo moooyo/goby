@@ -1582,6 +1582,8 @@ type stubSearchEngine struct {
 	commitCalls  int
 	resetCalls   int
 	docCount     uint64
+	searchErr    error
+	gridErr      error
 }
 
 func (e *stubSearchEngine) IndexDir() string { return e.indexDir }
@@ -1638,12 +1640,22 @@ func (e *stubSearchEngine) Commit(context.Context) error {
 	return nil
 }
 func (e *stubSearchEngine) Search(context.Context, search.SearchQuery) ([]search.Summary, error) {
+	e.mu.Lock()
+	err := e.searchErr
+	e.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
 	return nil, nil
 }
 func (e *stubSearchEngine) QueryGrid(context.Context, search.GridQuery) ([]search.Summary, int, error) {
 	e.mu.Lock()
 	e.gridCalls++
+	err := e.gridErr
 	e.mu.Unlock()
+	if err != nil {
+		return nil, 0, err
+	}
 	return nil, 0, nil
 }
 
@@ -2639,5 +2651,56 @@ func TestSearchSyncerCacheOnlyPGBackendWithoutTantivy(t *testing.T) {
 	}
 	if len(batches) != 2 || batches[1].InitialCatchUp || len(batches[1].Libraries) != 1 || !batches[1].Libraries[0].Deleted {
 		t.Fatalf("unexpected live cache-only batch: %+v", batches)
+	}
+}
+
+func TestSearchAndStaticFacetFailFastWithoutPGFallback(t *testing.T) {
+	ctx := context.Background()
+	base := newMemRepo()
+	base.setLibrary(LibraryView{ID: 1, Name: "Movies", Kind: LibraryKindMovie, ItemCount: 1}, []ItemSummary{
+		{ID: 101, LibraryID: 1, Kind: KindMovie, Title: "Dune", SortTitle: "dune"},
+	})
+	repo := &pgDirectWithSearchStore{
+		memRepo:         base,
+		stubSearchStore: &stubSearchStore{activeLibs: []int64{1}},
+	}
+	eng := &stubSearchEngine{ready: false}
+	svc := NewService(NewIndex(DefaultIndexConfig()), repo)
+	svc.SetSearchEngine(eng)
+	acc := allAccess(7)
+
+	if !svc.SupportsLongTail() {
+		t.Fatal("expected SupportsLongTail()=true when Tantivy searchEngine is attached")
+	}
+
+	// 1. When Tantivy is attached but not yet ready, full-text Search and static-facet QueryLongTail
+	// must fail fast with ErrSearchUnavailable instead of falling through to repo fallback.
+	if _, err := svc.Search(ctx, acc, "dune", nil, 10); !errors.Is(err, ErrSearchUnavailable) {
+		t.Fatalf("Search while unready = %v, want ErrSearchUnavailable", err)
+	}
+	if _, _, err := svc.QueryLongTail(ctx, acc, LongTailFilter{
+		LibraryIDs: []int64{1},
+		Genres:     []string{"Sci-Fi"},
+		Limit:      10,
+	}); !errors.Is(err, ErrSearchUnavailable) {
+		t.Fatalf("static-facet QueryLongTail while unready = %v, want ErrSearchUnavailable", err)
+	}
+
+	// 2. When Tantivy is ready and returns an error, propagate the error instead of silently falling back.
+	wantSearchErr := errors.New("tantivy search ipc broken")
+	wantGridErr := errors.New("tantivy grid ipc broken")
+	eng.SetReady(true)
+	eng.searchErr = wantSearchErr
+	eng.gridErr = wantGridErr
+
+	if _, err := svc.Search(ctx, acc, "dune", nil, 10); !errors.Is(err, wantSearchErr) {
+		t.Fatalf("Search engine error = %v, want %v", err, wantSearchErr)
+	}
+	if _, _, err := svc.QueryLongTail(ctx, acc, LongTailFilter{
+		LibraryIDs: []int64{1},
+		Genres:     []string{"Sci-Fi"},
+		Limit:      10,
+	}); !errors.Is(err, wantGridErr) {
+		t.Fatalf("static-facet QueryLongTail engine error = %v, want %v", err, wantGridErr)
 	}
 }

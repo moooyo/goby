@@ -23,39 +23,18 @@ func (r *PGRepository) QueryLibraryFallback(
 	if !access.AllowsLibrary(libraryID) {
 		return nil, 0, ErrForbidden
 	}
-	if offset < 0 {
-		offset = 0
+	var kinds []ItemKind
+	if kind != "" {
+		kinds = []ItemKind{kind}
 	}
-	if limit < 0 {
-		limit = 0
-	}
-
-	selectSQL, args := buildLibraryFallbackQuery(access, libraryID, kind, sortBy, desc, offset, limit)
-
-	rows, err := r.pool.Query(ctx, selectSQL, args...)
-	if err != nil {
-		return nil, 0, fmt.Errorf("catalog: fallback query library %d: %w", libraryID, err)
-	}
-	defer rows.Close()
-
-	var (
-		items []ItemSummary
-		total int
-	)
-	for rows.Next() {
-		it, rowTotal, hasItem, err := scanPagedItemSummaryWithUserRow(rows)
-		if err != nil {
-			return nil, 0, fmt.Errorf("catalog: scan fallback item: %w", err)
-		}
-		total = rowTotal
-		if hasItem {
-			items = append(items, it)
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return nil, 0, err
-	}
-	return items, total, nil
+	return r.QueryLongTail(ctx, access, LongTailFilter{
+		LibraryIDs: []int64{libraryID},
+		Kinds:      kinds,
+		SortBy:     sortBy,
+		Desc:       desc,
+		Offset:     offset,
+		Limit:      limit,
+	})
 }
 
 func buildLibraryFallbackQuery(
@@ -66,86 +45,19 @@ func buildLibraryFallbackQuery(
 	desc bool,
 	offset, limit int,
 ) (string, []any) {
-	var conds []string
-	var args []any
-	addArg := func(v any) string {
-		args = append(args, v)
-		return fmt.Sprintf("$%d", len(args))
-	}
-
-	libArg := addArg(libraryID)
-	conds = append(conds,
-		"ci.library_id = "+libArg,
-		"ci.deleted_at IS NULL",
-	)
-	var kindArg string
+	var kinds []ItemKind
 	if kind != "" {
-		kindArg = addArg(string(kind))
-		conds = append(conds, "ci.kind = "+kindArg)
+		kinds = []ItemKind{kind}
 	}
-	hasAccessFilter := false
-	if access.MaxParentalRating != nil {
-		hasAccessFilter = true
-		p := addArg(*access.MaxParentalRating)
-		conds = append(conds, fmt.Sprintf("(ci.parental_rating IS NULL OR ci.parental_rating <= %s)", p))
-	}
-	matchedMetaJoin := ""
-	if blockedTags := normalizeBlockedTagsLower(access.BlockedTags); len(blockedTags) > 0 {
-		hasAccessFilter = true
-		matchedMetaJoin = "LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id"
-		p := addArg(blockedTags)
-		conds = append(conds, blockedTagsNotMatchSQL("cm.tags", p))
-	}
-
-	whereSQL := strings.Join(conds, " AND ")
-	userArg := addArg(access.UserID)
-	limitArg := addArg(limit)
-	offsetArg := addArg(offset)
-	orderSQL := buildOrderByClause(sortBy, desc)
-
-	// Query catalog_items directly inside page (never through a doubly-referenced
-	// CTE) so PostgreSQL 17 uses partial sort indexes and stops after LIMIT rows.
-	// Use O(1) trigger-maintained library_item_counts when no per-user rating/tag
-	// filter restricts the count.
-	var countedSQL string
-	if !hasAccessFilter {
-		if kindArg != "" {
-			countedSQL = fmt.Sprintf(
-				`counted AS (SELECT COALESCE((SELECT item_count FROM library_item_counts WHERE library_id = %s AND kind = %s), 0)::int AS total_count)`,
-				libArg, kindArg,
-			)
-		} else {
-			countedSQL = fmt.Sprintf(
-				`counted AS (SELECT COALESCE((SELECT SUM(item_count) FROM library_item_counts WHERE library_id = %s), 0)::int AS total_count)`,
-				libArg,
-			)
-		}
-	} else {
-		countedSQL = fmt.Sprintf(
-			`counted AS (SELECT COUNT(*)::int AS total_count FROM catalog_items ci %s WHERE %s)`,
-			matchedMetaJoin, whereSQL,
-		)
-	}
-
-	selectSQL := fmt.Sprintf(`
-		WITH %s,
-		page_ids AS (
-			SELECT ci.id
-			FROM catalog_items ci
-			%s
-			WHERE %s
-			ORDER BY %s
-			LIMIT %s OFFSET %s
-		),
-		page AS (
-			SELECT id, ROW_NUMBER() OVER () AS rn
-			FROM page_ids
-		),
-		%s
-		%s`,
-		countedSQL, matchedMetaJoin, whereSQL, orderSQL, limitArg, offsetArg, pageDurationsCTE,
-		buildCountedPageWithUserTail(userArg, access.UserID > 0))
-	return selectSQL, args
+	sqlText, args, _ := buildLongTailQuery(access, LongTailFilter{
+		LibraryIDs: []int64{libraryID},
+		Kinds:      kinds,
+		SortBy:     sortBy,
+		Desc:       desc,
+		Offset:     offset,
+		Limit:      limit,
+	})
+	return sqlText, args
 }
 
 // QueryLongTail executes unfiltered library browse and pure user-state
@@ -447,34 +359,45 @@ func buildLongTailQuery(access UserAccess, filter LongTailFilter) (string, []any
 	offsetArg := addArg(filter.Offset)
 	orderSQL := buildOrderByClause(filter.SortBy, filter.Desc)
 
-	// O(1) unfiltered browse fast path via library_item_counts + partial sort index.
-	if !hasFilter {
-		var countPreds []string
-		if libCondForCount != "" {
-			countPreds = append(countPreds, libCondForCount)
-		}
-		if kindCondForCount != "" {
-			countPreds = append(countPreds, kindCondForCount)
-		}
+	// Direct-index browse fast path when no per-user Watched/Favorite predicate is
+	// active: never materialize a doubly-referenced matched CTE so PG17 streams
+	// partial sort indexes and stops after LIMIT rows. Uses O(1) library_item_counts
+	// when no parental/tag restriction narrows the count.
+	if filter.Watched == nil && filter.Favorite == nil {
 		var countedSQL string
-		if len(allowedLibs) == 1 && len(filter.Kinds) == 1 {
-			countedSQL = fmt.Sprintf(
-				`counted AS (SELECT COALESCE((SELECT item_count FROM library_item_counts WHERE %s), 0)::int AS total_count)`,
-				strings.Join(countPreds, " AND "),
-			)
-		} else if len(countPreds) > 0 {
-			countedSQL = fmt.Sprintf(
-				`counted AS (SELECT COALESCE((SELECT SUM(item_count) FROM library_item_counts WHERE %s), 0)::int AS total_count)`,
-				strings.Join(countPreds, " AND "),
-			)
+		if !hasFilter {
+			var countPreds []string
+			if libCondForCount != "" {
+				countPreds = append(countPreds, libCondForCount)
+			}
+			if kindCondForCount != "" {
+				countPreds = append(countPreds, kindCondForCount)
+			}
+			if len(allowedLibs) == 1 && len(filter.Kinds) == 1 {
+				countedSQL = fmt.Sprintf(
+					`counted AS (SELECT COALESCE((SELECT item_count FROM library_item_counts WHERE %s), 0)::int AS total_count)`,
+					strings.Join(countPreds, " AND "),
+				)
+			} else if len(countPreds) > 0 {
+				countedSQL = fmt.Sprintf(
+					`counted AS (SELECT COALESCE((SELECT SUM(item_count) FROM library_item_counts WHERE %s), 0)::int AS total_count)`,
+					strings.Join(countPreds, " AND "),
+				)
+			} else {
+				countedSQL = `counted AS (SELECT COALESCE((SELECT SUM(item_count) FROM library_item_counts), 0)::int AS total_count)`
+			}
 		} else {
-			countedSQL = `counted AS (SELECT COALESCE((SELECT SUM(item_count) FROM library_item_counts), 0)::int AS total_count)`
+			countedSQL = fmt.Sprintf(
+				`counted AS (SELECT COUNT(*)::int AS total_count FROM catalog_items ci %s WHERE %s)`,
+				strings.Join(matchedJoins, "\n\t\t\t"), whereSQL,
+			)
 		}
 		selectSQL := fmt.Sprintf(`
 			WITH %s,
 			page_ids AS (
 				SELECT ci.id
 				FROM catalog_items ci
+				%s
 				WHERE %s
 				ORDER BY %s
 				LIMIT %s OFFSET %s
@@ -485,7 +408,7 @@ func buildLongTailQuery(access UserAccess, filter LongTailFilter) (string, []any
 			),
 			%s
 			%s`,
-			countedSQL, whereSQL, orderSQL, limitArg, offsetArg, pageDurationsCTE,
+			countedSQL, strings.Join(matchedJoins, "\n\t\t\t"), whereSQL, orderSQL, limitArg, offsetArg, pageDurationsCTE,
 			buildCountedPageWithUserTail(userArg, access.UserID > 0))
 		return selectSQL, args, true
 	}
