@@ -59,7 +59,7 @@ export function useScrubPreview({
     if (bifReadyNonce === 0) return;
     setScrubPreview((prev) => {
       if (!prev) return prev;
-      const thumbUrl = controller.getBifCache()?.getUrlAtMs(prev.ms) ?? null;
+      const thumbUrl = controller.getBifCache()?.getUrlAtMs(controller.toSourceMs(prev.ms)) ?? null;
       return thumbUrl === prev.thumbUrl ? prev : { ...prev, thumbUrl };
     });
   }, [bifReadyNonce, controller, setScrubPreview]);
@@ -97,7 +97,7 @@ export function useScrubPreview({
       ensureBifLoaded();
       const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
       const hoverMs = Math.round(ratio * effectiveDurationMs);
-      const thumbUrl = controller.getBifCache()?.getUrlAtMs(hoverMs) ?? null;
+      const thumbUrl = controller.getBifCache()?.getUrlAtMs(controller.toSourceMs(hoverMs)) ?? null;
       const hoverChapter = findActiveChapter(chapters, hoverMs);
       setScrubPreview((prev) => {
         if (
@@ -165,7 +165,7 @@ export function useScrubPreview({
       } else {
         setScrubbingMs(nextMs);
       }
-      const thumbUrl = controller.getBifCache()?.getUrlAtMs(nextMs) ?? null;
+      const thumbUrl = controller.getBifCache()?.getUrlAtMs(controller.toSourceMs(nextMs)) ?? null;
       const ch = findActiveChapter(chapters, nextMs);
       const isDragging = scrubTracker.isDragging();
       setScrubPreview((prev) => {

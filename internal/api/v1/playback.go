@@ -21,19 +21,20 @@ import (
 // ClientCapability is the protocol-neutral JSON wire form of playback.ClientCapability.
 // UnmarshalJSON accepts both snake_case native JSON and Go-marshaled playback.ClientCapability.
 type ClientCapability struct {
-	Containers       []string `json:"containers,omitempty"`
-	VideoCodecs      []string `json:"video_codecs,omitempty"`
-	AudioCodecs      []string `json:"audio_codecs,omitempty"`
-	MaxWidth         int      `json:"max_width,omitempty"`
-	MaxHeight        int      `json:"max_height,omitempty"`
-	MaxBitrateBPS    int64    `json:"max_bitrate_bps,omitempty"`
-	MaxAudioChannels int      `json:"max_audio_channels,omitempty"`
-	SupportsHDR      bool     `json:"supports_hdr,omitempty"`
-	SupportsDV       bool     `json:"supports_dv,omitempty"`
-	Supports10Bit    bool     `json:"supports_10bit,omitempty"`
-	ClientASS        bool     `json:"client_ass,omitempty"`
-	ClientPGS        bool     `json:"client_pgs,omitempty"`
-	ClientVobSub     bool     `json:"client_vobsub,omitempty"`
+	RequireAudioSelection bool     `json:"require_audio_selection,omitempty"`
+	Containers            []string `json:"containers,omitempty"`
+	VideoCodecs           []string `json:"video_codecs,omitempty"`
+	AudioCodecs           []string `json:"audio_codecs,omitempty"`
+	MaxWidth              int      `json:"max_width,omitempty"`
+	MaxHeight             int      `json:"max_height,omitempty"`
+	MaxBitrateBPS         int64    `json:"max_bitrate_bps,omitempty"`
+	MaxAudioChannels      int      `json:"max_audio_channels,omitempty"`
+	SupportsHDR           bool     `json:"supports_hdr,omitempty"`
+	SupportsDV            bool     `json:"supports_dv,omitempty"`
+	Supports10Bit         bool     `json:"supports_10bit,omitempty"`
+	ClientASS             bool     `json:"client_ass,omitempty"`
+	ClientPGS             bool     `json:"client_pgs,omitempty"`
+	ClientVobSub          bool     `json:"client_vobsub,omitempty"`
 	ClientVTT             bool     `json:"client_vtt,omitempty"`
 	ClientWasmAudioCodecs []string `json:"client_wasm_audio_codecs,omitempty"`
 	PreferCMAFHLS         bool     `json:"prefer_cmaf_hls,omitempty"`
@@ -42,6 +43,7 @@ type ClientCapability struct {
 // ToCore converts ClientCapability into playback.ClientCapability.
 func (c ClientCapability) ToCore() playback.ClientCapability {
 	return playback.ClientCapability{
+		RequireAudioSelection: c.RequireAudioSelection,
 		Containers:            c.Containers,
 		VideoCodecs:           c.VideoCodecs,
 		AudioCodecs:           c.AudioCodecs,
@@ -106,6 +108,7 @@ func (c *ClientCapability) UnmarshalJSON(data []byte) error {
 		merged.ClientWasmAudioCodecs = core.ClientWasmAudioCodecs
 	}
 	merged.PreferCMAFHLS = merged.PreferCMAFHLS || core.PreferCMAFHLS
+	merged.RequireAudioSelection = merged.RequireAudioSelection || core.RequireAudioSelection
 	*c = merged
 	return nil
 }
@@ -142,6 +145,11 @@ type CapabilitiesResponse struct {
 
 // CreatePlaybackSessionRequest is the 1-RTT playback bootstrap request.
 type CreatePlaybackSessionRequest struct {
+	RequireSubtitle   bool             `json:"require_subtitle,omitempty"`
+	Selection         string           `json:"selection,omitempty"`
+	PlaybackID        string           `json:"playback_id,omitempty"`
+	CreateOpID        string           `json:"create_op_id,omitempty"`
+	IntentRevision    int64            `json:"intent_revision,omitempty"`
 	ItemID            int64            `json:"item_id"`
 	VersionID         int64            `json:"version_id,omitempty"`
 	AssetID           int64            `json:"asset_id,omitempty"`
@@ -196,6 +204,7 @@ type NativeStreamTrackDTO struct {
 	InitURL            string `json:"init_url"`
 	SegmentURLTemplate string `json:"segment_url_template"`
 	SeekURLTemplate    string `json:"seek_url_template,omitempty"`
+	TimestampOffsetMS  int64  `json:"timestamp_offset_ms,omitempty"`
 	WasmRaw            bool   `json:"wasm_raw,omitempty"`
 	Channels           int    `json:"channels,omitempty"`
 }
@@ -212,6 +221,7 @@ type NativeStreamVideoVariantDTO struct {
 	InitURL            string `json:"init_url"`
 	SegmentURLTemplate string `json:"segment_url_template"`
 	SeekURLTemplate    string `json:"seek_url_template,omitempty"`
+	TimestampOffsetMS  int64  `json:"timestamp_offset_ms,omitempty"`
 }
 
 // NativeStreamAudioTrackDTO describes one selectable audio track endpoint for
@@ -226,12 +236,14 @@ type NativeStreamAudioTrackDTO struct {
 	InitURL            string `json:"init_url"`
 	SegmentURLTemplate string `json:"segment_url_template"`
 	SeekURLTemplate    string `json:"seek_url_template,omitempty"`
+	TimestampOffsetMS  int64  `json:"timestamp_offset_ms,omitempty"`
 	WasmRaw            bool   `json:"wasm_raw,omitempty"`
 }
 
 // NativeStreamManifestDTO carries standard Chunked CMAF track URLs, ABR video
 // variants, and hot-switchable audio tracks for Goby's native MSE player.
 type NativeStreamManifestDTO struct {
+	PrerollMS      int64                         `json:"preroll_ms,omitempty"`
 	DurationMS     int64                         `json:"duration_ms"`
 	GridDurationMS int64                         `json:"grid_duration_ms"`
 	Video          *NativeStreamTrackDTO         `json:"video,omitempty"`
@@ -242,6 +254,10 @@ type NativeStreamManifestDTO struct {
 
 // PlaybackSessionResponse is returned by POST /api/v1/playback/sessions.
 type PlaybackSessionResponse struct {
+	PlaybackID       string                    `json:"playback_id"`
+	IntentRevision   int64                     `json:"intent_revision"`
+	PlanRevision     int64                     `json:"plan_revision"`
+	SourceStartMS    int64                     `json:"source_start_ms,omitempty"`
 	SessionID        int64                     `json:"session_id"`
 	ItemID           int64                     `json:"item_id"`
 	AssetID          int64                     `json:"asset_id"`
@@ -267,18 +283,47 @@ type PlaybackSessionResponse struct {
 
 // PlaybackProgressRequest updates live playback progress via write-through heartbeat.
 type PlaybackProgressRequest struct {
-	ItemID     int64  `json:"item_id"`
-	AssetID    int64  `json:"asset_id,omitempty"`
-	Tier       string `json:"tier,omitempty"`
-	PositionMS int64  `json:"position_ms"`
-	Paused     bool   `json:"paused,omitempty"`
+	PlaybackID     string `json:"playback_id"`
+	EventSeq       int64  `json:"event_seq"`
+	IntentRevision int64  `json:"intent_revision"`
+	PlanRevision   int64  `json:"plan_revision"`
+	Presented      *bool  `json:"presented"`
+	ItemID         int64  `json:"item_id"`
+	AssetID        int64  `json:"asset_id,omitempty"`
+	Tier           string `json:"tier,omitempty"`
+	PositionMS     int64  `json:"position_ms"`
+	Paused         bool   `json:"paused,omitempty"`
 }
 
 // PlaybackStopRequest synchronously commits stop/completion playstate.
 type PlaybackStopRequest struct {
-	ItemID     int64 `json:"item_id"`
-	PositionMS int64 `json:"position_ms"`
-	DurationMS int64 `json:"duration_ms,omitempty"`
+	PlaybackProgressRequest
+	TerminalOpID string `json:"terminal_op_id"`
+	Reason       string `json:"reason"`
+	DurationMS   int64  `json:"duration_ms,omitempty"` // Client observation only. Never the completion denominator.
+}
+
+func (req PlaybackProgressRequest) instanceID() (int64, error) {
+	if req.EventSeq <= 0 || req.IntentRevision <= 0 || req.PlanRevision <= 0 || req.Presented == nil {
+		return 0, playstate.ErrInvalidPlaybackID
+	}
+	return playstate.ParsePlaybackID(req.PlaybackID)
+}
+
+func writePlaybackInstanceError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, playstate.ErrConcurrencyLimit):
+		w.Header().Set("Retry-After", "5")
+		writeError(w, http.StatusTooManyRequests, "concurrency_limit", "maximum concurrent playback sessions reached")
+	case errors.Is(err, playstate.ErrPlaybackNotFound), errors.Is(err, playstate.ErrPlaybackMismatch):
+		writeError(w, http.StatusNotFound, "unknown_playback", "playback instance not found")
+	case errors.Is(err, playstate.ErrPlaybackTerminal), errors.Is(err, playstate.ErrStaleIntentRevision), errors.Is(err, playstate.ErrStaleStop), errors.Is(err, playstate.ErrTerminalOpConflict):
+		writeError(w, http.StatusConflict, "stale_playback", "playback is terminal or has been superseded")
+	case errors.Is(err, playstate.ErrInvalidPlaybackID), errors.Is(err, playstate.ErrInvalidStopReason):
+		writeError(w, http.StatusBadRequest, "invalid_playback", "invalid playback event")
+	default:
+		writeError(w, http.StatusServiceUnavailable, "playback_unavailable", "could not commit playback event")
+	}
 }
 
 // WatchedRequest toggles watched status for an item.
@@ -355,7 +400,36 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 
 	now := h.now().UTC()
 	access := userAccessFromPrincipal(principal)
+	if req.IntentRevision < 0 || req.VersionID < 0 || req.AssetID < 0 || len(req.CreateOpID) > 128 || (req.PlaybackID != "" && (req.IntentRevision <= 0 || req.CreateOpID != "")) {
+		writeError(w, http.StatusBadRequest, "invalid_request", "invalid playback identity or revision")
+		return
+	}
+	selection := playback.SelectionAuto
+	switch {
+	case req.Selection == "" && (req.VersionID > 0 || req.AssetID > 0), req.Selection == "asset" && req.AssetID > 0, req.Selection == "version" && req.VersionID > 0 && req.AssetID == 0:
+		selection = playback.SelectionPinned
+	case (req.Selection == "" || req.Selection == "auto") && req.VersionID == 0 && req.AssetID == 0:
+	default:
+		writeError(w, http.StatusBadRequest, "invalid_selection", "selection does not match version_id or asset_id")
+		return
+	}
+	var id int64
+	var err error
+	if req.PlaybackID != "" {
+		id, err = playstate.ParsePlaybackID(req.PlaybackID)
+	} else {
+		id, err = playstate.NewPlaybackID()
+	}
+	if err != nil {
+		writePlaybackInstanceError(w, err)
+		return
+	}
+	if h.playstate == nil && (principal.User.MaxActiveSessions > 0 || req.PlaybackID != "") {
+		writePlaybackInstanceError(w, playstate.ErrAdmissionUnavailable)
+		return
+	}
 	planned, err := h.playbackFacade.PlanSingle(r.Context(), playback.SingleSessionRequest{
+		PlaybackID: id, SelectionMode: selection, SkipConcurrencyCheck: h.playstate != nil,
 		Protocol:          "native",
 		Principal:         principal,
 		Access:            access,
@@ -365,6 +439,7 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 		Client:            req.Client.ToCore(),
 		PreferredAudioIdx: req.PreferredAudioIdx,
 		PreferredSubIdx:   req.PreferredSubIdx,
+		RequireSubtitle:   req.RequireSubtitle,
 		ForceTranscode:    req.ForceTranscode,
 		AllowedPrefixFn: func(_, assetID int64, _ playback.MediaPlan) string {
 			return fmt.Sprintf("/media/v1/assets/%d/", assetID)
@@ -401,6 +476,56 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 	segEndMS := planned.SegEndMS
 	hasSubWindow := planned.HasSubWindow
 
+	positionMS := detail.UserState.PositionMS
+	if req.StartPositionMS != nil && *req.StartPositionMS >= 0 {
+		positionMS = *req.StartPositionMS
+	}
+
+	durationMS := asset.DurationMS
+	if hasSubWindow && segEndMS > segStartMS {
+		durationMS = segEndMS - segStartMS
+	}
+	if durationMS <= 0 {
+		durationMS = detail.DurationMS
+	}
+
+	if durationMS > 0 {
+		positionMS = min(positionMS, durationMS)
+	}
+	var anchor int64
+	remuxWindow := hasSubWindow && (plan.Tier == playback.TierCMAFRemux || plan.Tier == playback.TierDemuxedHybrid)
+	if remuxWindow {
+		anchor, err = h.mediaPlane.RemuxAnchorMS(r.Context(), asset.ID, asset.MediaRevision, segStartMS)
+		if err != nil {
+			writeError(w, http.StatusUnprocessableEntity, "timeline_unavailable", "cannot resolve playback window")
+			return
+		}
+	}
+	admission := playstate.AdmitPlaybackResult{PlaybackID: id, IntentRevision: max(1, req.IntentRevision), PlanRevision: 1}
+	if h.playstate != nil {
+		admission, err = h.playstate.AdmitPlayback(r.Context(), playstate.AdmitPlaybackRequest{
+			PlaybackID: id, Renegotiate: req.PlaybackID != "", CreateOpID: req.CreateOpID, AuthSessionID: principal.SessionID, UserID: principal.User.ID, ItemID: detail.ID,
+			AssetID: asset.ID, LogicalDurationMS: durationMS, Tier: string(plan.Tier), PositionMS: positionMS, IntentRevision: max(1, req.IntentRevision),
+			MaxActiveSessions: principal.User.MaxActiveSessions, StrictAdmission: principal.User.MaxActiveSessions > 0, Now: now,
+		})
+		if err != nil {
+			writePlaybackInstanceError(w, err)
+			return
+		}
+		if admission.PlaybackID != id {
+			if admission.AssetID != asset.ID || admission.AuthSessionID != principal.SessionID {
+				writePlaybackInstanceError(w, playstate.ErrPlaybackMismatch)
+				return
+			}
+			claims := planned.Claims
+			claims.PlaybackID = admission.PlaybackID
+			tok, _, err = h.mediaPlane.MintAssetTicket(claims, h.ticketTTL)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "ticket_sign_failed", "failed to renew media ticket")
+				return
+			}
+		}
+	}
 	streamURL := buildStreamURL(asset.ID, plan, tok)
 
 	audioTracks := make([]AudioTrackDTO, 0)
@@ -490,6 +615,13 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 		if m.AssetID != 0 && m.AssetID != asset.ID {
 			continue
 		}
+		if hasSubWindow {
+			if m.StartMS >= segEndMS || (m.EndMS > 0 && m.EndMS <= segStartMS) || (m.EndMS == 0 && m.StartMS < segStartMS) {
+				continue
+			}
+			m.StartMS = max(0, m.StartMS-segStartMS)
+			m.EndMS = max(0, min(m.EndMS, segEndMS)-segStartMS)
+		}
 		markers = append(markers, MarkerDTO{
 			Kind:    m.Kind,
 			StartMS: m.StartMS,
@@ -499,33 +631,16 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 		})
 	}
 
-	positionMS := detail.UserState.PositionMS
-	if req.StartPositionMS != nil && *req.StartPositionMS >= 0 {
-		positionMS = *req.StartPositionMS
-	}
-
-	if h.playstate != nil {
-		h.playstate.ReportHeartbeat(r.Context(), playstate.ActiveStream{
-			SessionID:  principal.SessionID,
-			UserID:     principal.User.ID,
-			ItemID:     detail.ID,
-			AssetID:    asset.ID,
-			Tier:       string(plan.Tier),
-			PositionMS: positionMS,
-		}, now)
-	}
-
-	durationMS := asset.DurationMS
-	if hasSubWindow && segEndMS > segStartMS {
-		durationMS = segEndMS - segStartMS
-	}
-	if durationMS <= 0 {
-		durationMS = detail.DurationMS
-	}
-
 	nativeStream := buildNativeStreamManifest(asset, plan, req.Client.ToCore(), tok, durationMS)
-
+	if nativeStream != nil && hasSubWindow {
+		if !remuxWindow {
+			anchor = segStartMS
+		}
+		nativeStream.setWindowAnchor(segStartMS, anchor)
+	}
 	writeJSON(w, http.StatusOK, PlaybackSessionResponse{
+		PlaybackID: playstate.FormatPlaybackID(admission.PlaybackID), IntentRevision: admission.IntentRevision, PlanRevision: admission.PlanRevision,
+		SourceStartMS:    segStartMS,
 		SessionID:        principal.SessionID,
 		ItemID:           detail.ID,
 		AssetID:          asset.ID,
@@ -568,21 +683,32 @@ func (h *Handler) handlePlaybackProgress(w http.ResponseWriter, r *http.Request,
 		}
 	}
 
-	h.playstate.ReportHeartbeat(r.Context(), playstate.ActiveStream{
-		SessionID:  principal.SessionID,
-		UserID:     principal.User.ID,
-		ItemID:     req.ItemID,
-		AssetID:    req.AssetID,
-		Tier:       req.Tier,
-		PositionMS: req.PositionMS,
-		Paused:     req.Paused,
-	}, h.now().UTC())
-
+	id, err := req.instanceID()
+	if err != nil {
+		writePlaybackInstanceError(w, err)
+		return
+	}
+	state := playstate.PlaybackStatePlanned
+	if *req.Presented {
+		state = playstate.NormalizePlaybackState("", req.Paused)
+	}
+	result := h.playstate.ReportPlaybackProgress(r.Context(), playstate.PlaybackProgressReport{
+		PlaybackID: id, AuthSessionID: principal.SessionID, UserID: principal.User.ID, ItemID: req.ItemID, AssetID: req.AssetID, Tier: req.Tier,
+		PositionMS: req.PositionMS, Paused: req.Paused, State: state, EventSeq: req.EventSeq, IntentRevision: req.IntentRevision, PlanRevision: req.PlanRevision, Presented: *req.Presented, Now: h.now().UTC(),
+	})
+	if !result.Accepted && result.RejectReason != playstate.RejectDuplicateSeq {
+		if result.RejectReason == playstate.RejectPrincipalMismatch || result.RejectReason == playstate.RejectUnknownPlayback {
+			writePlaybackInstanceError(w, playstate.ErrPlaybackMismatch)
+			return
+		}
+		writeError(w, http.StatusConflict, "stale_playback", string(result.RejectReason))
+		return
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
 func (h *Handler) handlePlaybackStop(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
-	if h.playbackFacade == nil || h.playstate == nil {
+	if h.catalog == nil || h.playstate == nil {
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "playstate service unavailable")
 		return
 	}
@@ -592,23 +718,32 @@ func (h *Handler) handlePlaybackStop(w http.ResponseWriter, r *http.Request, pri
 		return
 	}
 
-	st, err := h.playbackFacade.StopSession(
-		r.Context(),
-		principal,
-		userAccessFromPrincipal(principal),
-		req.ItemID,
-		req.PositionMS,
-		req.DurationMS,
-	)
+	id, err := req.instanceID()
 	if err != nil {
-		if errors.Is(err, catalog.ErrNotFound) || errors.Is(err, catalog.ErrForbidden) {
-			writeCatalogError(w, err)
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "internal_error", "failed to commit playback stop")
+		writePlaybackInstanceError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, playstateResponseFromCore(st))
+	reason, err := playstate.NormalizeStopReason(req.Reason)
+	if err != nil || strings.TrimSpace(req.Reason) == "" || reason == playstate.StopReasonExpired || strings.TrimSpace(req.TerminalOpID) == "" || len(req.TerminalOpID) > 128 {
+		writePlaybackInstanceError(w, playstate.ErrInvalidStopReason)
+		return
+	}
+	if _, err = h.catalog.GetItemStaticSummary(r.Context(), userAccessFromPrincipal(principal), req.ItemID); err != nil {
+		writeCatalogError(w, err)
+		return
+	}
+	result, err := h.playstate.StopPlayback(r.Context(), playstate.StopPlaybackRequest{
+		PlaybackID: id, TerminalOpID: req.TerminalOpID, AuthSessionID: principal.SessionID, UserID: principal.User.ID, ItemID: req.ItemID, AssetID: req.AssetID, DeliveryTier: req.Tier,
+		PositionMS: req.PositionMS, Reason: reason, EventSeq: req.EventSeq, IntentRevision: req.IntentRevision, PlanRevision: req.PlanRevision, Presented: req.Presented, Now: h.now().UTC(),
+	})
+	if err != nil {
+		writePlaybackInstanceError(w, err)
+		return
+	}
+	if h.releaseSession != nil && !result.Deduplicated {
+		h.releaseSession(id)
+	}
+	writeJSON(w, http.StatusOK, playstateResponseFromCore(result.State))
 }
 
 func (h *Handler) handleSetWatched(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
@@ -805,6 +940,22 @@ func buildNativeStreamManifest(asset catalog.MediaAsset, plan playback.MediaPlan
 	return m
 }
 
+func (m *NativeStreamManifestDTO) setWindowAnchor(start, anchor int64) {
+	m.PrerollMS = start - anchor
+	if m.Video != nil {
+		m.Video.TimestampOffsetMS = -anchor
+	}
+	if m.Audio != nil {
+		m.Audio.TimestampOffsetMS = -anchor
+	}
+	for i := range m.VideoVariants {
+		m.VideoVariants[i].TimestampOffsetMS = -anchor
+	}
+	for i := range m.AudioTracks {
+		m.AudioTracks[i].TimestampOffsetMS = -anchor
+	}
+}
+
 type cmafTrackURLs struct {
 	initURL      string
 	segTemplate  string
@@ -827,7 +978,7 @@ func nativeVideoVariantURLs(assetID int64, qTicket string, v playback.VideoVaria
 	case playback.TierCMAFRemux, playback.TierDemuxedHybrid:
 		return buildCMAFTrackURLs(fmt.Sprintf("/media/v1/assets/%d/remux/video", assetID), qTicket, true)
 	default:
-		return buildCMAFTrackURLs(fmt.Sprintf("/media/v1/assets/%d/transcode/%s", assetID, url.PathEscape(v.ProfileHash)), qTicket, false)
+		return buildCMAFTrackURLs(fmt.Sprintf("/media/v1/assets/%d/transcode/%s", assetID, url.PathEscape(v.ProfileHash)), qTicket, true)
 	}
 }
 
@@ -840,6 +991,9 @@ func buildRawAudioTrackURLs(basePath, qTicket string) cmafTrackURLs {
 }
 
 func nativePrimaryAudioURLs(assetID int64, qTicket string, plan playback.MediaPlan) cmafTrackURLs {
+	if plan.Tier == playback.TierWindowTranscode && plan.AudioAction == playback.TrackActionCopy {
+		return buildCMAFTrackURLs(fmt.Sprintf("/media/v1/assets/%d/remux/audio-%d", assetID, plan.SelectedAudioIdx), qTicket, true)
+	}
 	if plan.ClientWasmAudio && plan.SelectedAudioIdx >= 0 {
 		return buildRawAudioTrackURLs(fmt.Sprintf("/media/v1/assets/%d/remux/raw-audio-%d", assetID, plan.SelectedAudioIdx), qTicket)
 	}

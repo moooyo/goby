@@ -3,6 +3,7 @@ import type { NativeStreamVideoVariantDTO } from '../../../../shared/nativeSdk.t
 export interface AbrControllerConfig {
   readonly ewmaAlpha?: number;
   readonly upgradeCooldownMs?: number;
+  readonly coldDowngradeCooldownMs?: number;
   readonly lowBufferSec?: number;
   readonly safeUpgradeBufferSec?: number;
   readonly downgradeSafetyFactor?: number;
@@ -80,6 +81,17 @@ export interface AbrSampleOptions {
    * encoder whose elapsed wall-clock time does not reflect network bandwidth.
    */
   readonly cached?: boolean;
+  /**
+   * Total wall-clock elapsed ms for the segment (queue wait + production + transfer),
+   * used separately from network EWMA to detect sustained slower-than-realtime cold starvation.
+   */
+  readonly totalMs?: number;
+  /** Nominal playback duration of the completed segment in ms. */
+  readonly segmentDurationMs?: number;
+}
+
+export interface AbrChooseOptions {
+  readonly cached?: boolean;
 }
 
 /**
@@ -90,6 +102,7 @@ export interface AbrSampleOptions {
 export class ThroughputAbrController {
   private readonly alpha: number;
   private readonly upgradeCooldownMs: number;
+  private readonly coldDowngradeCooldownMs: number;
   private readonly lowBufferSec: number;
   private readonly safeUpgradeBufferSec: number;
   private readonly downgradeSafetyFactor: number;
@@ -99,7 +112,9 @@ export class ThroughputAbrController {
   private ewmaBps = 0;
   private samples = 0;
   private lowThroughputStreak = 0;
+  private coldSlowStreak = 0;
   private lastSwitchMs = -Infinity;
+  private lastColdSwitchMs = -Infinity;
   private fastBatchBytes = 0;
   private fastBatchMs = 0;
   private fastBatchCount = 0;
@@ -107,6 +122,7 @@ export class ThroughputAbrController {
   constructor(cfg: AbrControllerConfig = {}) {
     this.alpha = cfg.ewmaAlpha ?? 0.35;
     this.upgradeCooldownMs = cfg.upgradeCooldownMs ?? 8_000;
+    this.coldDowngradeCooldownMs = cfg.coldDowngradeCooldownMs ?? 15_000;
     this.lowBufferSec = cfg.lowBufferSec ?? 3.5;
     this.safeUpgradeBufferSec = cfg.safeUpgradeBufferSec ?? 10;
     this.downgradeSafetyFactor = cfg.downgradeSafetyFactor ?? 0.85;
@@ -128,6 +144,21 @@ export class ThroughputAbrController {
   recordSample(bytes: number, elapsedMs: number, opts?: AbrSampleOptions): void {
     if (bytes < 4096 || elapsedMs <= 0) return;
     const cached = opts?.cached ?? true;
+
+    if (!cached) {
+      // Track cold production cadence separately from network bandwidth estimation.
+      const segDurMs = opts?.segmentDurationMs ?? 0;
+      if (segDurMs > 0) {
+        const wallMs = opts?.totalMs ?? elapsedMs;
+        if (wallMs >= segDurMs * 1.05) {
+          this.coldSlowStreak += 1;
+        } else if (wallMs < segDurMs * 0.9) {
+          this.coldSlowStreak = 0;
+        }
+      }
+    } else {
+      this.coldSlowStreak = 0;
+    }
 
     if (elapsedMs < this.minSampleMs) {
       // Aggregate sub-25ms fast-LAN hits across consecutive segments instead of
@@ -189,14 +220,18 @@ export class ThroughputAbrController {
 
   markSwitched(nowMs: number): void {
     this.lastSwitchMs = nowMs;
+    this.lastColdSwitchMs = nowMs;
     this.lowThroughputStreak = 0;
+    this.coldSlowStreak = 0;
   }
 
   reset(): void {
     this.ewmaBps = 0;
     this.samples = 0;
     this.lowThroughputStreak = 0;
+    this.coldSlowStreak = 0;
     this.lastSwitchMs = -Infinity;
+    this.lastColdSwitchMs = -Infinity;
     this.fastBatchBytes = 0;
     this.fastBatchMs = 0;
     this.fastBatchCount = 0;
@@ -211,16 +246,40 @@ export class ThroughputAbrController {
     currentIndex: number,
     bufferAheadSec: number,
     nowMs: number,
+    opts?: AbrChooseOptions,
   ): number {
     if (variants.length <= 1 || currentIndex < 0 || currentIndex >= variants.length) {
       return currentIndex;
     }
+
+    const lowestIdx = variants.length - 1;
+    if (bufferAheadSec >= this.safeUpgradeBufferSec) {
+      this.coldSlowStreak = 0;
+    }
+
+    // 0. Bounded cold-only starvation prevention: when production cadence trails
+    // realtime across consecutive segments and buffer is depleting, step down
+    // one rung with a cooldown so slow software encoders do not stall forever
+    // or spiral into repeated cold restarts.
+    if (
+      this.coldSlowStreak >= 2 &&
+      bufferAheadSec < this.lowBufferSec &&
+      currentIndex < lowestIdx &&
+      nowMs - this.lastColdSwitchMs >= this.coldDowngradeCooldownMs
+    ) {
+      this.coldSlowStreak = 0;
+      return currentIndex + 1;
+    }
+
+    if (opts?.cached === false) {
+      return currentIndex;
+    }
+
     if (this.samples < 2 || this.ewmaBps <= 0) {
       return currentIndex;
     }
 
     const current = variants[currentIndex]!;
-    const lowestIdx = variants.length - 1;
 
     // 1. Emergency step-down when buffer is critically low and throughput trails bitrate.
     if (bufferAheadSec < this.lowBufferSec && currentIndex < lowestIdx) {

@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
 import type { IconName } from '../../components/Icons';
 import { VideoAudioEnhancer, type AudioEnhanceMode } from '../../lib/audioEnhancer.ts';
-import { msToSeconds, secondsToMs } from '../../lib/format.ts';
 import { togglePlayerFullscreen, type FullscreenVideoLike } from '../../lib/fullscreen.ts';
 import { formatPlaybackSpeedLabel } from '../../lib/upNext.ts';
 import { formatVideoFitLabel, nextVideoFitMode, type VideoFitMode } from '../../lib/videoFit.ts';
@@ -144,16 +143,9 @@ export function usePlayerTransport({
     (deltaMs: number, showHud = false) => {
       const video = videoRef.current;
       if (!video) return;
-      const maxSec =
-        Number.isFinite(video.duration) && video.duration > 0
-          ? video.duration
-          : msToSeconds(controller.getLatestDurationMs());
-      const nextSec = Math.max(
-        0,
-        Math.min(maxSec || Number.MAX_SAFE_INTEGER, video.currentTime + deltaMs / 1000),
-      );
+      const nextSec = controller.toElementSec(controller.toPresentationMs(video.currentTime) + deltaMs);
       video.currentTime = nextSec;
-      controller.recordPositionMs(secondsToMs(nextSec));
+      controller.recordPositionMs(controller.toPresentationMs(nextSec));
       if (showHud) {
         const sec = Math.round(deltaMs / 1000);
         flashHud(sec > 0 ? `+${sec}s` : `${sec}s`, sec > 0 ? 'skipForward' : 'restart');

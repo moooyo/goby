@@ -739,7 +739,7 @@ func TestBuildMediaIndexJobOnMissSelfHealBlobGCAndColdNode(t *testing.T) {
 	}()
 
 	// 1. Cold playback on node1 misses L2 (empty IndexBlobKey), opens storage once,
-	// and fires OnIndexMiss -> enqueues KindBuildMediaIndex -> populates BlobStore + MediaIndexStore.
+	// and publishes the foreground result before the repair job handles ancillary work.
 	rec := httptest.NewRecorder()
 	if err := node1.MediaPlane().ServeRemuxMaster(ctx, rec, httptest.NewRequest(http.MethodGet, "/media/v1/assets/77/remux/master.m3u8", nil), assetID, ""); err != nil {
 		t.Fatalf("node1 ServeRemuxMaster: %v", err)
@@ -756,7 +756,7 @@ func TestBuildMediaIndexJobOnMissSelfHealBlobGCAndColdNode(t *testing.T) {
 		persistedKey = resolverStore.assets[assetID].IndexBlobKey
 		persistedVer = resolverStore.assets[assetID].IndexVersion
 		resolverStore.mu.RUnlock()
-		if persistedKey != "" {
+		if persistedKey != "" && resolverStore.invalidated.Load()>0 {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
@@ -815,7 +815,7 @@ func TestBuildMediaIndexJobOnMissSelfHealBlobGCAndColdNode(t *testing.T) {
 
 	// 3. Spin up a brand-new cold Node2 (empty L1 cache) sharing BlobStore + resolverStore.
 	// Reset storage open counter and verify master.m3u8, main.m3u8, and init.mp4 require 0 source opens!
-	counting.opens.Store(0)
+	if opens:=counting.opens.Swap(0);opens!=1 {t.Fatalf("foreground plus repair opened the source %d times, want 1",opens)}
 	node2Cfg := baseCfg
 	node2Cfg.NodeID = "node-2"
 	node2, err := NewNode(node2Cfg, Dependencies{

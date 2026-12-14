@@ -58,6 +58,8 @@ func (s *Service) Handler() http.Handler {
 	return mux
 }
 
+var errPlanChanged = errors.New("mediaplane: incompatible playback grid")
+
 func (s *Service) authorizeAssetRequest(r *http.Request) (ticket.Claims, int64, error) {
 	claims, err := s.AuthorizeRequest(r)
 	if err != nil {
@@ -66,6 +68,9 @@ func (s *Service) authorizeAssetRequest(r *http.Request) (ticket.Claims, int64, 
 	assetID, err := parseAssetID(r.PathValue("assetId"))
 	if err != nil {
 		return ticket.Claims{}, 0, err
+	}
+	if claims.GridMS > 0 && claims.GridMS != s.gridMS && (strings.HasSuffix(r.URL.Path, ".m3u8") || strings.HasSuffix(r.URL.Path, ".m4s") || strings.HasSuffix(r.URL.Path, ".gbra") || strings.HasSuffix(r.URL.Path, "/init.mp4")) {
+		return ticket.Claims{}, 0, errPlanChanged
 	}
 	if claims.AssetID != assetID {
 		return ticket.Claims{}, 0, ErrForbidden
@@ -475,6 +480,8 @@ func writeError(w http.ResponseWriter, err error) {
 	case errors.Is(err, ErrStreamIdle),
 		(errors.As(err, &idleErr) && idleErr.StreamIdle()):
 		http.Error(w, "stream idle timeout", http.StatusGatewayTimeout)
+	case errors.Is(err, errPlanChanged):
+		http.Error(w, "playback plan changed", http.StatusConflict)
 	case errors.Is(err, ErrUnauthorized), errors.Is(err, ErrTicketRevoked):
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 	case errors.Is(err, ErrForbidden):

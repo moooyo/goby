@@ -740,3 +740,128 @@ func TestLocalCASMinGracePeriodFloorAndOverride(t *testing.T) {
 		t.Fatalf("expected fastCAS override to delete 5m-old blob under 1ms grace, got %+v", resFast)
 	}
 }
+
+type midWalkPinStore struct {
+	*blob.MemoryStore
+	onWalk func()
+}
+
+func (s *midWalkPinStore) Walk(ctx context.Context, fn func(blob.BlobInfo) error) error {
+	return s.MemoryStore.Walk(ctx, func(info blob.BlobInfo) error {
+		if s.onWalk != nil {
+			s.onWalk()
+			s.onWalk = nil
+		}
+		return fn(info)
+	})
+}
+
+func TestGCPinningProtectsBlobsAndCleansUpExpiredPins(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+
+	t.Run("local_cas_cross_instance_and_crash_safe_expiry", func(t *testing.T) {
+		root := t.TempDir()
+		curNow := base
+		clock := func() time.Time { return curNow }
+
+		casA, err := blob.NewLocalCAS(root, blob.WithClock(clock), blob.WithMinGracePeriod(0))
+		if err != nil {
+			t.Fatalf("NewLocalCAS(A): %v", err)
+		}
+		casB, err := blob.NewLocalCAS(root, blob.WithClock(clock), blob.WithMinGracePeriod(0))
+		if err != nil {
+			t.Fatalf("NewLocalCAS(B): %v", err)
+		}
+
+		key, _, err := casA.Put(ctx, bytes.NewReader([]byte("pinned-custom-poster")))
+		if err != nil {
+			t.Fatalf("Put: %v", err)
+		}
+		oldTime := base.Add(-10 * 24 * time.Hour)
+		blobFile := filepath.Join(root, key[0:2], key[2:4], key)
+		if err := os.Chtimes(blobFile, oldTime, oldTime); err != nil {
+			t.Fatalf("Chtimes: %v", err)
+		}
+
+		// Pin from instance A (e.g. backup CLI), run MarkAndSweep from instance B (e.g. server).
+		pin, err := casA.PinKeys(ctx, []string{key}, 2*time.Hour)
+		if err != nil {
+			t.Fatalf("PinKeys: %v", err)
+		}
+
+		res, err := blob.MarkAndSweep(ctx, casB, map[string]struct{}{}, base, 24*time.Hour)
+		if err != nil {
+			t.Fatalf("MarkAndSweep(pinned): %v", err)
+		}
+		if res.Deleted != 0 || res.PinnedRetained != 1 {
+			t.Fatalf("expected pinned blob retained, got %+v", res)
+		}
+		if _, err := casB.Stat(ctx, key); err != nil {
+			t.Fatalf("pinned blob was deleted: %v", err)
+		}
+
+		// Simulate process crash (pin never Released) and advance time past pin TTL.
+		_ = pin
+		afterExpiry := base.Add(3 * time.Hour)
+		resExpired, err := blob.MarkAndSweep(ctx, casB, map[string]struct{}{}, afterExpiry, 24*time.Hour)
+		if err != nil {
+			t.Fatalf("MarkAndSweep(expired pin): %v", err)
+		}
+		if resExpired.Deleted != 1 || resExpired.PinnedRetained != 0 {
+			t.Fatalf("expected expired pin to be swept and blob deleted, got %+v", resExpired)
+		}
+		// Verify expired pin file was removed from .pins directory.
+		entries, err := os.ReadDir(filepath.Join(root, ".pins"))
+		if err != nil {
+			t.Fatalf("ReadDir(.pins): %v", err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("expected .pins dir empty after crash-safe expiry sweep, got %d files", len(entries))
+		}
+	})
+
+	t.Run("memory_store_release_and_mid_walk_pin_race", func(t *testing.T) {
+		curNow := base.Add(-10 * 24 * time.Hour)
+		ms := blob.NewMemoryStore(blob.WithClock(func() time.Time { return curNow }))
+		key, _, err := ms.Put(ctx, bytes.NewReader([]byte("old-artwork-bytes")))
+		if err != nil {
+			t.Fatalf("Put: %v", err)
+		}
+		curNow = base
+
+		// Pin arrives AFTER MarkAndSweep begins Walk, right before Delete.
+		var handle blob.GCPinHandle
+		wrapped := &midWalkPinStore{
+			MemoryStore: ms,
+			onWalk: func() {
+				var perr error
+				handle, perr = ms.PinKeys(ctx, []string{key}, time.Hour)
+				if perr != nil {
+					t.Errorf("mid-walk PinKeys: %v", perr)
+				}
+			},
+		}
+		res, err := blob.MarkAndSweep(ctx, wrapped, map[string]struct{}{}, base, 24*time.Hour)
+		if err != nil {
+			t.Fatalf("MarkAndSweep(mid-walk pin): %v", err)
+		}
+		if res.Deleted != 0 || res.PinnedRetained != 1 {
+			t.Fatalf("expected mid-walk pin to retain blob, got %+v", res)
+		}
+		if handle == nil {
+			t.Fatal("expected mid-walk pin handle")
+		}
+		if err := handle.Release(ctx); err != nil {
+			t.Fatalf("Release: %v", err)
+		}
+
+		resAfter, err := blob.MarkAndSweep(ctx, ms, map[string]struct{}{}, base, 24*time.Hour)
+		if err != nil {
+			t.Fatalf("MarkAndSweep(after release): %v", err)
+		}
+		if resAfter.Deleted != 1 {
+			t.Fatalf("expected blob reclaimed after pin Release, got %+v", resAfter)
+		}
+	})
+}

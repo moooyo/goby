@@ -1,10 +1,15 @@
 package playback
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
 )
+
+// ErrNoCompatibleEncoder is returned when the intersection of client output
+// capabilities and available server encoders is empty.
+var ErrNoCompatibleEncoder = errors.New("playback: no compatible encoder")
 
 // DefaultGridDurationMS is the default deterministic transcode segment grid duration.
 const DefaultGridDurationMS int64 = 4000
@@ -17,6 +22,17 @@ const (
 	TierCMAFRemux       DeliveryTier = "cmaf_remux"
 	TierDemuxedHybrid   DeliveryTier = "demuxed_hybrid"
 	TierWindowTranscode DeliveryTier = "window_transcode"
+)
+
+// TrackAction describes the execution action chosen for an individual media track.
+type TrackAction string
+
+const (
+	TrackActionNone      TrackAction = "none"
+	TrackActionDirect    TrackAction = "direct"
+	TrackActionCopy      TrackAction = "copy"
+	TrackActionWasm      TrackAction = "wasm"
+	TrackActionTranscode TrackAction = "transcode"
 )
 
 // SubtitleDelivery describes how a selected subtitle track is delivered.
@@ -50,26 +66,42 @@ type CodecConstraint struct {
 // ClientCapability is the protocol-neutral playback negotiation input
 // (replacing Emby's DeviceProfile inside Core).
 type ClientCapability struct {
-	Containers       []string // e.g. "mp4", "mkv", "webm", "cmaf"
-	VideoCodecs      []string // e.g. "h264", "hevc", "av1"
-	AudioCodecs      []string // e.g. "aac", "opus", "ac3", "eac3", "flac"
-	MaxWidth         int
-	MaxHeight        int
-	MaxBitrateBPS    int64
-	MaxAudioChannels int
-	SupportsHDR      bool
-	SupportsDV       bool
-	Supports10Bit    bool
-	ClientASS        bool // e.g. JASSUB WASM or native ASS renderer
-	ClientPGS        bool // client-side bitmap PGS decoder
-	ClientVobSub     bool // client-side bitmap DVD VobSub decoder
+	Containers            []string // e.g. "mp4", "mkv", "webm", "cmaf"
+	VideoCodecs           []string // e.g. "h264", "hevc", "av1"
+	AudioCodecs           []string // e.g. "aac", "opus", "ac3", "eac3", "flac"
+	MaxWidth              int
+	MaxHeight             int
+	MaxBitrateBPS         int64
+	MaxAudioChannels      int
+	SupportsHDR           bool
+	SupportsDV            bool
+	Supports10Bit         bool
+	ClientASS             bool     // e.g. JASSUB WASM or native ASS renderer
+	ClientPGS             bool     // client-side bitmap PGS decoder
+	ClientVobSub          bool     // client-side bitmap DVD VobSub decoder
 	ClientVTT             bool     // standard WebVTT / SRT external text subtitles
 	ClientWasmAudioCodecs []string // e.g. "truehd", "mlp", "dts", "ac3", "eac3" decoded client-side via WASM->FLAC CMAF
 	PreferCMAFHLS         bool
+	// RequireAudioSelection forbids Direct Play on multi-audio assets (including
+	// zero-transcode fallback) when the receiver cannot reliably select among
+	// embedded audio tracks in native file playback (e.g. Chrome without audioTracks).
+	RequireAudioSelection bool
 
 	DirectPlayProfiles []ContainerProfile
 	VideoConstraints   map[string]CodecConstraint // keyed by normalized codec name, e.g. "h264", "hevc", "av1"
 	AudioConstraints   map[string]CodecConstraint // keyed by normalized codec name, e.g. "aac", "eac3", "opus"
+
+	// TranscodeVideoCodecs and TranscodeAudioCodecs declare receiver output codec
+	// support for CMAF/HLS remux, hybrid, and transcode delivery independently of
+	// DirectPlayProfiles / direct container playback. When non-empty, output
+	// planning intersects against these lists instead of direct VideoCodecs/AudioCodecs.
+	TranscodeVideoCodecs      []string
+	TranscodeAudioCodecs      []string
+	TranscodeMaxAudioChannels int
+
+	// Optional explicit transport-method permissions (nil means allowed).
+	AllowDirectPlay   *bool
+	AllowDirectStream *bool
 }
 
 // AssetDescriptor is the protocol-neutral technical input describing a playable asset.
@@ -127,6 +159,7 @@ type SubtitleStream struct {
 
 // PlanRequest specifies user preferences and constraints for planning playback.
 type PlanRequest struct {
+	DisableAudioReuse bool
 	Asset             AssetDescriptor
 	Client            ClientCapability
 	PreferredAudioIdx *int
@@ -145,6 +178,14 @@ type PlanRequest struct {
 	// when a client encounters an unindexable container (e.g., cue-less MKV
 	// returning HTTP 422 on Tier 1/2 init). Still honors AllowTranscode policy.
 	ForceTranscode bool
+	// HasSubWindow indicates the asset is being delivered as a logical sub-window
+	// [startMS, endMS) of a larger physical file. Disables mixing rebased Tier 3
+	// video transcode with unrebased Tier 1 audio copy until timeline rebasing is
+	// proven aligned.
+	HasSubWindow bool
+	// RequireSubtitle forbids silently dropping a selected subtitle track when
+	// client rendering is unavailable and burn-in is disallowed by policy.
+	RequireSubtitle bool
 }
 
 // RenditionRung is one discrete canonical tier on the standard ladder so
@@ -278,9 +319,12 @@ func roundEvenRatio(num, den int64) int {
 
 // MediaPlan is the deterministic playback decision produced by Plan.
 type MediaPlan struct {
-	Tier             DeliveryTier
-	ProfileHash      string
-	AudioProfileHash string
+	DisableAudioReuse bool
+	Tier              DeliveryTier
+	VideoAction       TrackAction
+	AudioAction       TrackAction
+	ProfileHash       string
+	AudioProfileHash  string
 	GridDurationMS    int64
 	SelectedAudioIdx  int
 	SelectedSubIdx    int
@@ -294,6 +338,8 @@ type MediaPlan struct {
 	TargetBitDepth    int
 	ToneMapSDR        bool
 	ClientWasmAudio   bool // true when Tier 1 CMAF remux delivers raw audio packets (.gbra) for client WASM->FLAC decode
+	HasSubWindow      bool
+	ForceTranscode    bool
 	TranscodeReason   string
 }
 
@@ -307,10 +353,15 @@ func Plan(req PlanRequest) (MediaPlan, error) {
 		gridMS = DefaultGridDurationMS
 	}
 	plan := MediaPlan{
-		SelectedAudioIdx: -1,
-		SelectedSubIdx:   -1,
-		SubtitleDelivery: SubtitleNone,
-		GridDurationMS:   gridMS,
+		DisableAudioReuse: req.DisableAudioReuse,
+		VideoAction:       TrackActionNone,
+		AudioAction:       TrackActionNone,
+		SelectedAudioIdx:  -1,
+		SelectedSubIdx:    -1,
+		SubtitleDelivery:  SubtitleNone,
+		GridDurationMS:    gridMS,
+		HasSubWindow:      req.HasSubWindow,
+		ForceTranscode:    req.ForceTranscode,
 	}
 
 	effectiveBitrate := minPositive(client.MaxBitrateBPS, req.UserMaxBitrateBPS)
@@ -328,43 +379,56 @@ func Plan(req PlanRequest) (MediaPlan, error) {
 
 	video := asset.Video
 	needBurnSub := plan.SubtitleDelivery == SubtitleBurnIn
-	videoOK := isVideoCompatible(video, client, effectiveBitrate, asset.BitrateBPS) && !needBurnSub
-	audioOK := isAudioCompatible(audio, client)
+	canDirectPlay := canDirectPlayForRequest(req, asset, client)
+	canDirectStream := allowDirectStream(client)
+
+	directVideoOK := isDirectVideoCompatible(video, client, effectiveBitrate, asset.BitrateBPS) && !needBurnSub
+	directAudioOK := isDirectAudioCompatible(audio, client)
 	containerOK := directPlayContainerComboOK(asset, video, audio, client)
+
+	outputVideoOK := isOutputVideoCompatible(video, client, effectiveBitrate, asset.BitrateBPS) && !needBurnSub
+	outputAudioOK := isOutputAudioCompatible(audio, client)
 	cmafContainerOK := isCMAFIndexable(asset.Container) && isCMAFVideoCodec(video)
 
-	// Tier 0: Direct Play (container + video + audio compatible, no burn-in, not forcing CMAF).
-	if !req.ForceTranscode && videoOK && audioOK && containerOK && !client.PreferCMAFHLS {
+	// Tier 0: Direct Play (direct play allowed, container + video + audio compatible, no burn-in, not forcing CMAF).
+	if !req.ForceTranscode && canDirectPlay && directVideoOK && directAudioOK && containerOK {
 		plan.Tier = TierDirectPlay
 		plan.ProfileHash = "direct"
 		if video != nil {
+			plan.VideoAction = TrackActionDirect
 			plan.TargetVideoCodec = normalize(video.Codec)
 			plan.TargetWidth = video.Width
 			plan.TargetHeight = video.Height
 			plan.TargetBitDepth = resolvedBitDepth(video.BitDepth)
 		}
 		if audio != nil {
+			plan.AudioAction = TrackActionDirect
 			plan.TargetAudioCodec = normalize(audio.Codec)
 			plan.TargetChannels = audio.Channels
 		}
 		return plan, nil
 	}
 
-	// Tier 1: Pure-Go Zero-Transcode CMAF fMP4 Remux.
-	if !req.ForceTranscode && videoOK && cmafContainerOK && ((audioOK && isCMAFAudioCodec(audio)) || (audio != nil && !audioOK && clientSupportsWasmAudioCodec(client, audio.Codec) && isRawAudioWasmCodec(audio))) {
+	// Tier 1: Pure-Go Zero-Transcode CMAF fMP4 Remux (requires direct stream allowed and output-compatible codecs).
+	if !req.ForceTranscode && canDirectStream && outputVideoOK && cmafContainerOK &&
+		((outputAudioOK && isCMAFAudioCodec(audio)) ||
+			(audio != nil && !outputAudioOK && clientSupportsWasmAudioCodec(client, audio.Codec) && isRawAudioWasmCodec(audio))) {
 		plan.Tier = TierCMAFRemux
 		plan.ProfileHash = "cmaf-remux"
 		if video != nil {
+			plan.VideoAction = TrackActionCopy
 			plan.TargetVideoCodec = normalize(video.Codec)
 			plan.TargetWidth = video.Width
 			plan.TargetHeight = video.Height
 			plan.TargetBitDepth = resolvedBitDepth(video.BitDepth)
 		}
 		if audio != nil {
-			if audioOK && isCMAFAudioCodec(audio) {
+			if outputAudioOK && isCMAFAudioCodec(audio) {
+				plan.AudioAction = TrackActionCopy
 				plan.TargetAudioCodec = normalize(audio.Codec)
 				plan.TargetChannels = audio.Channels
 			} else {
+				plan.AudioAction = TrackActionWasm
 				plan.ClientWasmAudio = true
 				plan.TargetAudioCodec = "flac"
 				plan.TargetChannels = clampWasmAudioChannels(audio.Channels, client)
@@ -385,15 +449,20 @@ func Plan(req PlanRequest) (MediaPlan, error) {
 	// Audio-only asset (e.g., FLAC/ALAC/DTS/AC-3 music track with no video stream):
 	// plan an audio-only transcode without fabricating a video track.
 	if video == nil && audio != nil {
-		targetAudio := pickTargetAudioCodec(client)
+		targetAudio, ok := pickTargetAudioCodec(client)
+		if !ok {
+			return MediaPlan{}, fmt.Errorf("%w: no compatible audio encoder for client output codecs", ErrNoCompatibleEncoder)
+		}
 		targetCh := audio.Channels
 		if targetCh <= 0 {
 			targetCh = 2
 		}
-		if maxCh := effectiveMaxAudioChannels(client, targetAudio); maxCh > 0 && targetCh > maxCh {
+		if maxCh := effectiveOutputMaxAudioChannels(client, targetAudio); maxCh > 0 && targetCh > maxCh {
 			targetCh = maxCh
 		}
 		plan.Tier = TierWindowTranscode
+		plan.VideoAction = TrackActionNone
+		plan.AudioAction = TrackActionTranscode
 		plan.TargetVideoCodec = ""
 		plan.TargetWidth = 0
 		plan.TargetHeight = 0
@@ -401,7 +470,7 @@ func Plan(req PlanRequest) (MediaPlan, error) {
 		plan.TargetBitrateBPS = 0
 		plan.TargetAudioCodec = targetAudio
 		plan.TargetChannels = targetCh
-		if !audioOK {
+		if !outputAudioOK {
 			plan.TranscodeReason = "audio_codec_incompatible"
 		} else {
 			plan.TranscodeReason = "container_transcode"
@@ -414,22 +483,27 @@ func Plan(req PlanRequest) (MediaPlan, error) {
 
 	// Tier 2: Demuxed Hybrid — Emby's #1 half-transcode case:
 	// Video stays 100% Pure-Go CMAF copy (zero FFmpeg), only incompatible audio transcodes.
-	if !req.ForceTranscode && videoOK && cmafContainerOK && audio != nil && !audioOK {
-		targetAudio := pickTargetAudioCodec(client)
+	if !req.ForceTranscode && canDirectStream && outputVideoOK && cmafContainerOK && audio != nil && !outputAudioOK {
+		targetAudio, ok := pickTargetAudioCodec(client)
+		if !ok {
+			return MediaPlan{}, fmt.Errorf("%w: no compatible audio encoder for client output codecs", ErrNoCompatibleEncoder)
+		}
 		targetCh := audio.Channels
 		if targetCh <= 0 {
 			targetCh = 2
 		}
-		if maxCh := effectiveMaxAudioChannels(client, targetAudio); maxCh > 0 && targetCh > maxCh {
+		if maxCh := effectiveOutputMaxAudioChannels(client, targetAudio); maxCh > 0 && targetCh > maxCh {
 			targetCh = maxCh
 		}
 		plan.Tier = TierDemuxedHybrid
 		if video != nil {
+			plan.VideoAction = TrackActionCopy
 			plan.TargetVideoCodec = normalize(video.Codec)
 			plan.TargetWidth = video.Width
 			plan.TargetHeight = video.Height
 			plan.TargetBitDepth = resolvedBitDepth(video.BitDepth)
 		}
+		plan.AudioAction = TrackActionTranscode
 		plan.TargetAudioCodec = targetAudio
 		plan.TargetChannels = targetCh
 		plan.TranscodeReason = "audio_codec_incompatible"
@@ -457,18 +531,68 @@ func Plan(req PlanRequest) (MediaPlan, error) {
 	if video != nil && video.Width > 0 && video.Height > 0 {
 		srcW, srcH = video.Width, video.Height
 	}
-	targetVideo := pickTargetVideoCodec(client, req.ServerVideoCodecs)
-	targetAudio := pickTargetAudioCodec(client)
+	targetVideo, ok := pickTargetVideoCodec(client, req.ServerVideoCodecs)
+	if !ok {
+		return MediaPlan{}, fmt.Errorf("%w: no common video codec between client output capabilities and server encoders", ErrNoCompatibleEncoder)
+	}
+
+	// Safe per-track copy for compatible audio when video transcodes:
+	// only enabled when full-file timeline starts at 0 (!HasSubWindow), container
+	// is CMAF-indexable and not forced to transcode (!ForceTranscode), and direct
+	// stream remux is permitted.
+	canCopyAudio := audio != nil && !req.DisableAudioReuse &&
+		!req.ForceTranscode &&
+		!req.HasSubWindow &&
+		canDirectStream &&
+		isCMAFIndexable(asset.Container) &&
+		outputAudioOK &&
+		isCMAFAudioCodec(audio)
+
+	var (
+		targetAudio string
+		targetCh    int
+		audioHash   string
+	)
+	if audio != nil {
+		if canCopyAudio {
+			plan.AudioAction = TrackActionCopy
+			targetAudio = normalize(audio.Codec)
+			targetCh = audio.Channels
+			if targetCh <= 0 {
+				targetCh = 2
+			}
+			// Keep a valid fallback audio_profile token for HLS master playlists and
+			// incompatible sibling tracks when a server audio encoder intersects.
+			if encAudio, encOK := pickTargetAudioCodec(client); encOK {
+				encCh := targetCh
+				if maxCh := effectiveOutputMaxAudioChannels(client, encAudio); maxCh > 0 && encCh > maxCh {
+					encCh = maxCh
+				}
+				audioHash = EncodeAudioProfileToken(encAudio, encCh, plan.SelectedAudioIdx)
+			} else {
+				audioHash = EncodeAudioProfileToken("copy", targetCh, plan.SelectedAudioIdx)
+			}
+		} else {
+			encAudio, encOK := pickTargetAudioCodec(client)
+			if !encOK {
+				return MediaPlan{}, fmt.Errorf("%w: no compatible audio encoder for client output codecs", ErrNoCompatibleEncoder)
+			}
+			plan.AudioAction = TrackActionTranscode
+			targetAudio = encAudio
+			targetCh = audio.Channels
+			if targetCh <= 0 {
+				targetCh = 2
+			}
+			if maxCh := effectiveOutputMaxAudioChannels(client, targetAudio); maxCh > 0 && targetCh > maxCh {
+				targetCh = maxCh
+			}
+			audioHash = EncodeAudioProfileToken(targetAudio, targetCh, plan.SelectedAudioIdx)
+		}
+	}
+
 	targetMaxW, targetMaxH := effectiveMaxVideoDims(client, targetVideo)
 	rung := SnapToLadder(srcW, srcH, targetMaxW, targetMaxH, effectiveBitrate)
 	targetW, targetH := FitDimensions(srcW, srcH, rung.Width, rung.Height)
-	targetCh := 2
-	if audio != nil && audio.Channels > 0 {
-		targetCh = audio.Channels
-	}
-	if maxCh := effectiveMaxAudioChannels(client, targetAudio); maxCh > 0 && targetCh > maxCh {
-		targetCh = maxCh
-	}
 
 	targetBitDepth := 8
 	if video != nil && video.BitDepth >= 10 && clientSupportsVideo10Bit(client, targetVideo) {
@@ -486,6 +610,9 @@ func Plan(req PlanRequest) (MediaPlan, error) {
 	}
 
 	plan.Tier = TierWindowTranscode
+	if video != nil {
+		plan.VideoAction = TrackActionTranscode
+	}
 	plan.TargetVideoCodec = targetVideo
 	plan.TargetAudioCodec = targetAudio
 	plan.TargetWidth = targetW
@@ -496,7 +623,7 @@ func Plan(req PlanRequest) (MediaPlan, error) {
 	plan.ToneMapSDR = toneMapSDR
 	if needBurnSub {
 		plan.TranscodeReason = "subtitle_burn_in"
-	} else if !videoOK {
+	} else if !outputVideoOK {
 		plan.TranscodeReason = "video_incompatible_or_bitrate"
 	} else {
 		plan.TranscodeReason = "container_transcode"
@@ -515,9 +642,7 @@ func Plan(req PlanRequest) (MediaPlan, error) {
 		ToneMapSDR:      toneMapSDR,
 		BurnSubtitleIdx: burnSubIdx,
 	})
-	if audio != nil {
-		plan.AudioProfileHash = EncodeAudioProfileToken(targetAudio, targetCh, plan.SelectedAudioIdx)
-	}
+	plan.AudioProfileHash = audioHash
 	return plan, nil
 }
 
@@ -571,35 +696,44 @@ func planZeroTranscodePassthrough(
 	gridMS int64,
 ) (MediaPlan, bool) {
 	video := asset.Video
-	if !isVideoZeroTranscodePlayable(video, client, req.UserMaxBitrateBPS, asset.BitrateBPS) {
-		return MediaPlan{}, false
-	}
 
 	plan := MediaPlan{
+		VideoAction:      TrackActionNone,
+		AudioAction:      TrackActionNone,
 		SelectedAudioIdx: -1,
 		SelectedSubIdx:   -1,
 		SubtitleDelivery: SubtitleNone,
 		GridDurationMS:   gridMS,
+		HasSubWindow:     req.HasSubWindow,
+		ForceTranscode:   req.ForceTranscode,
 	}
 
-	// Keep external client-rendered subtitles; drop burn-in rather than failing.
+	// Keep external client-rendered subtitles; drop burn-in rather than failing
+	// unless the caller marked the subtitle as strictly required.
 	if sub := pickSubtitle(asset.Subtitles, req.PreferredSubIdx); sub != nil {
-		if deliv := negotiateSubtitle(*sub, client); deliv != SubtitleBurnIn {
+		deliv := negotiateSubtitle(*sub, client)
+		if deliv == SubtitleBurnIn {
+			if req.RequireSubtitle {
+				return MediaPlan{}, false
+			}
+		} else {
 			plan.SelectedSubIdx = sub.Index
 			plan.SubtitleDelivery = deliv
 		}
 	}
 
-	fillVideoMeta := func(p *MediaPlan) {
+	fillVideoMeta := func(p *MediaPlan, action TrackAction) {
 		if video != nil {
+			p.VideoAction = action
 			p.TargetVideoCodec = normalize(video.Codec)
 			p.TargetWidth = video.Width
 			p.TargetHeight = video.Height
 			p.TargetBitDepth = resolvedBitDepth(video.BitDepth)
 		}
 	}
-	fillAudioMeta := func(p *MediaPlan, audio *AudioStream) {
+	fillAudioMeta := func(p *MediaPlan, audio *AudioStream, action TrackAction) {
 		if audio != nil {
+			p.AudioAction = action
 			p.SelectedAudioIdx = audio.Index
 			p.TargetAudioCodec = normalize(audio.Codec)
 			p.TargetChannels = audio.Channels
@@ -607,37 +741,38 @@ func planZeroTranscodePassthrough(
 	}
 
 	// Tier 0: Direct Play candidate.
-	if !client.PreferCMAFHLS {
-		audio, ok := pickZeroTranscodeAudio(asset.AudioStreams, req.PreferredAudioIdx, client, func(a *AudioStream) bool {
+	if canDirectPlayForRequest(req, asset, client) && isDirectVideoZeroTranscodePlayable(video, client, req.UserMaxBitrateBPS, asset.BitrateBPS) {
+		audio, ok := pickZeroTranscodeAudio(asset.AudioStreams, req.PreferredAudioIdx, client, false, func(a *AudioStream) bool {
 			return directPlayContainerComboOK(asset, video, a, client)
 		})
 		if ok && (len(asset.AudioStreams) > 0 || directPlayContainerComboOK(asset, video, nil, client)) {
 			plan.Tier = TierDirectPlay
 			plan.ProfileHash = "direct"
-			fillVideoMeta(&plan)
-			fillAudioMeta(&plan, audio)
+			fillVideoMeta(&plan, TrackActionDirect)
+			fillAudioMeta(&plan, audio, TrackActionDirect)
 			return plan, true
 		}
 	}
 
 	// Tier 1: Pure-Go Zero-Transcode CMAF Remux.
-	if isCMAFIndexable(asset.Container) && isCMAFVideoCodec(video) {
-		audio, ok := pickZeroTranscodeAudio(asset.AudioStreams, req.PreferredAudioIdx, client, func(a *AudioStream) bool {
+	if allowDirectStream(client) && isCMAFIndexable(asset.Container) && isCMAFVideoCodec(video) && isOutputVideoZeroTranscodePlayable(video, client, req.UserMaxBitrateBPS, asset.BitrateBPS) {
+		audio, ok := pickZeroTranscodeAudio(asset.AudioStreams, req.PreferredAudioIdx, client, true, func(a *AudioStream) bool {
 			return isCMAFAudioCodec(a)
 		})
 		if ok {
 			plan.Tier = TierCMAFRemux
 			plan.ProfileHash = "cmaf-remux"
-			fillVideoMeta(&plan)
-			fillAudioMeta(&plan, audio)
+			fillVideoMeta(&plan, TrackActionCopy)
+			fillAudioMeta(&plan, audio, TrackActionCopy)
 			return plan, true
 		}
 		if wasmAudio, wasmOK := pickZeroTranscodeWasmAudio(asset.AudioStreams, req.PreferredAudioIdx, client); wasmOK {
 			plan.Tier = TierCMAFRemux
 			plan.ProfileHash = "cmaf-remux"
 			plan.ClientWasmAudio = true
-			fillVideoMeta(&plan)
+			fillVideoMeta(&plan, TrackActionCopy)
 			if wasmAudio != nil {
+				plan.AudioAction = TrackActionWasm
 				plan.SelectedAudioIdx = wasmAudio.Index
 				plan.TargetAudioCodec = "flac"
 				plan.TargetChannels = clampWasmAudioChannels(wasmAudio.Channels, client)
@@ -649,11 +784,24 @@ func planZeroTranscodePassthrough(
 	return MediaPlan{}, false
 }
 
-func isVideoZeroTranscodePlayable(v *VideoStream, c ClientCapability, userMaxBitrate, totalBitrate int64) bool {
+func isDirectVideoZeroTranscodePlayable(v *VideoStream, c ClientCapability, userMaxBitrate, totalBitrate int64) bool {
+	return isVideoZeroTranscodePlayableWith(v, c, userMaxBitrate, totalBitrate, clientSupportsDirectVideoCodec)
+}
+
+func isOutputVideoZeroTranscodePlayable(v *VideoStream, c ClientCapability, userMaxBitrate, totalBitrate int64) bool {
+	return isVideoZeroTranscodePlayableWith(v, c, userMaxBitrate, totalBitrate, clientSupportsOutputVideoCodec)
+}
+
+func isVideoZeroTranscodePlayableWith(
+	v *VideoStream,
+	c ClientCapability,
+	userMaxBitrate, totalBitrate int64,
+	supportsCodec func(ClientCapability, string) bool,
+) bool {
 	if v == nil {
 		return true
 	}
-	if !clientSupportsVideoCodec(c, v.Codec) {
+	if !supportsCodec(c, v.Codec) {
 		return false
 	}
 	if v.Interlaced || hasUnsupportedChromaOrProfile(v) {
@@ -683,14 +831,21 @@ func pickZeroTranscodeAudio(
 	streams []AudioStream,
 	preferred *int,
 	client ClientCapability,
+	forOutput bool,
 	deliveryOK func(*AudioStream) bool,
 ) (*AudioStream, bool) {
 	if len(streams) == 0 {
 		return nil, true
 	}
+	supportsCodec := clientSupportsDirectAudioCodec
+	strictCompat := isDirectAudioCompatible
+	if forOutput {
+		supportsCodec = clientSupportsOutputAudioCodec
+		strictCompat = isOutputAudioCompatible
+	}
 	if preferred != nil {
 		a := pickAudio(streams, preferred)
-		if a == nil || !clientSupportsAudioCodec(client, a.Codec) || !deliveryOK(a) {
+		if a == nil || !supportsCodec(client, a.Codec) || !deliveryOK(a) {
 			return nil, false
 		}
 		return a, true
@@ -702,10 +857,10 @@ func pickZeroTranscodeAudio(
 	var bestRelaxed *AudioStream
 	for i := range streams {
 		a := &streams[i]
-		if !clientSupportsAudioCodec(client, a.Codec) || !deliveryOK(a) {
+		if !supportsCodec(client, a.Codec) || !deliveryOK(a) {
 			continue
 		}
-		if isAudioCompatible(a, client) {
+		if strictCompat(a, client) {
 			if bestStrict == nil || (a.IsDefault && !bestStrict.IsDefault) {
 				bestStrict = a
 			}
@@ -851,7 +1006,25 @@ func lookupConstraint(m map[string]CodecConstraint, codec string) (CodecConstrai
 	return CodecConstraint{}, false
 }
 
-func clientSupportsVideoCodec(c ClientCapability, codec string) bool {
+func allowDirectPlay(c ClientCapability) bool {
+	return c.AllowDirectPlay == nil || *c.AllowDirectPlay
+}
+
+func canDirectPlayForRequest(req PlanRequest, asset AssetDescriptor, client ClientCapability) bool {
+	if req.HasSubWindow {
+		return false
+	}
+	if client.RequireAudioSelection && len(asset.AudioStreams) > 1 {
+		return false
+	}
+	return allowDirectPlay(client) && !client.PreferCMAFHLS
+}
+
+func allowDirectStream(c ClientCapability) bool {
+	return c.AllowDirectStream == nil || *c.AllowDirectStream
+}
+
+func clientSupportsDirectVideoCodec(c ClientCapability, codec string) bool {
 	if len(c.VideoCodecs) > 0 {
 		return hasCodec(c.VideoCodecs, codec)
 	}
@@ -863,7 +1036,14 @@ func clientSupportsVideoCodec(c ClientCapability, codec string) bool {
 	return false
 }
 
-func clientSupportsAudioCodec(c ClientCapability, codec string) bool {
+func clientSupportsOutputVideoCodec(c ClientCapability, codec string) bool {
+	if len(c.TranscodeVideoCodecs) > 0 {
+		return hasCodec(c.TranscodeVideoCodecs, codec)
+	}
+	return clientSupportsDirectVideoCodec(c, codec)
+}
+
+func clientSupportsDirectAudioCodec(c ClientCapability, codec string) bool {
 	if len(c.AudioCodecs) > 0 {
 		return hasCodec(c.AudioCodecs, codec)
 	}
@@ -873,6 +1053,13 @@ func clientSupportsAudioCodec(c ClientCapability, codec string) bool {
 		}
 	}
 	return false
+}
+
+func clientSupportsOutputAudioCodec(c ClientCapability, codec string) bool {
+	if len(c.TranscodeAudioCodecs) > 0 {
+		return hasCodec(c.TranscodeAudioCodecs, codec)
+	}
+	return clientSupportsDirectAudioCodec(c, codec)
 }
 
 func effectiveMaxVideoDims(c ClientCapability, codec string) (int, int) {
@@ -893,6 +1080,14 @@ func effectiveMaxAudioChannels(c ClientCapability, codec string) int {
 		return ac.MaxAudioChannels
 	}
 	return c.MaxAudioChannels
+}
+
+func effectiveOutputMaxAudioChannels(c ClientCapability, codec string) int {
+	maxCh := effectiveMaxAudioChannels(c, codec)
+	if c.TranscodeMaxAudioChannels > 0 && (maxCh <= 0 || c.TranscodeMaxAudioChannels < maxCh) {
+		maxCh = c.TranscodeMaxAudioChannels
+	}
+	return maxCh
 }
 
 func clientSupportsVideo10Bit(c ClientCapability, codec string) bool {
@@ -944,11 +1139,24 @@ func hasHDR10CompatibleBaseLayer(v VideoStream) bool {
 		(v.DVProfile == 8 && v.DVBLCompatID == 0)
 }
 
-func isVideoCompatible(v *VideoStream, c ClientCapability, maxBitrate, totalBitrate int64) bool {
+func isDirectVideoCompatible(v *VideoStream, c ClientCapability, maxBitrate, totalBitrate int64) bool {
+	return isVideoCompatibleWith(v, c, maxBitrate, totalBitrate, clientSupportsDirectVideoCodec)
+}
+
+func isOutputVideoCompatible(v *VideoStream, c ClientCapability, maxBitrate, totalBitrate int64) bool {
+	return isVideoCompatibleWith(v, c, maxBitrate, totalBitrate, clientSupportsOutputVideoCodec)
+}
+
+func isVideoCompatibleWith(
+	v *VideoStream,
+	c ClientCapability,
+	maxBitrate, totalBitrate int64,
+	supportsCodec func(ClientCapability, string) bool,
+) bool {
 	if v == nil {
 		return true
 	}
-	if !clientSupportsVideoCodec(c, v.Codec) {
+	if !supportsCodec(c, v.Codec) {
 		return false
 	}
 	if v.Interlaced {
@@ -1039,14 +1247,28 @@ func hasUnsupportedChromaOrProfile(v *VideoStream) bool {
 	return false
 }
 
-func isAudioCompatible(a *AudioStream, c ClientCapability) bool {
+func isDirectAudioCompatible(a *AudioStream, c ClientCapability) bool {
 	if a == nil {
 		return true
 	}
-	if !clientSupportsAudioCodec(c, a.Codec) {
+	if !clientSupportsDirectAudioCodec(c, a.Codec) {
 		return false
 	}
 	maxCh := effectiveMaxAudioChannels(c, a.Codec)
+	if maxCh > 0 && a.Channels > maxCh {
+		return false
+	}
+	return true
+}
+
+func isOutputAudioCompatible(a *AudioStream, c ClientCapability) bool {
+	if a == nil {
+		return true
+	}
+	if !clientSupportsOutputAudioCodec(c, a.Codec) {
+		return false
+	}
+	maxCh := effectiveOutputMaxAudioChannels(c, a.Codec)
 	if maxCh > 0 && a.Channels > maxCh {
 		return false
 	}
@@ -1086,28 +1308,23 @@ func isCMAFAudioCodec(a *AudioStream) bool {
 	}
 }
 
-func pickTargetVideoCodec(c ClientCapability, serverCodecs []string) string {
+func pickTargetVideoCodec(c ClientCapability, serverCodecs []string) (string, bool) {
 	candidates := []string{"hevc", "h264", "av1"}
 	for _, want := range candidates {
-		if clientSupportsVideoCodec(c, want) && (len(serverCodecs) == 0 || hasCodec(serverCodecs, want)) {
-			return want
+		if clientSupportsOutputVideoCodec(c, want) && (len(serverCodecs) == 0 || hasCodec(serverCodecs, want)) {
+			return want, true
 		}
 	}
-	for _, want := range candidates {
-		if clientSupportsVideoCodec(c, want) {
-			return want
-		}
-	}
-	return "h264"
+	return "", false
 }
 
-func pickTargetAudioCodec(c ClientCapability) string {
+func pickTargetAudioCodec(c ClientCapability) (string, bool) {
 	for _, want := range []string{"aac", "opus"} {
-		if clientSupportsAudioCodec(c, want) {
-			return want
+		if clientSupportsOutputAudioCodec(c, want) {
+			return want, true
 		}
 	}
-	return "aac"
+	return "", false
 }
 
 func hasCodec(list []string, target string) bool {

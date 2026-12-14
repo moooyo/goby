@@ -178,9 +178,7 @@ func (s *Service) getOrEnsureTranscodedSegment(
 	computeFn func(context.Context) ([]byte, error),
 ) ([]byte, error) {
 	if cacher, ok := s.transcoder.(segmentCachingTranscoder); ok && cacher.CachesSegments() {
-		if data, err := s.segments.Get(ctx, key); err == nil {
-			return data, nil
-		}
+		// The outer demand lookup already checked L2. Scheduling rechecks L1.
 		return computeFn(ctx)
 	}
 	return s.segments.GetOrCompute(ctx, key, computeFn)
@@ -500,53 +498,43 @@ func (s *Service) streamDemuxWindow(
 			return
 		}
 
-		for i, seg := range selected {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				_ = pw.CloseWithError(ctxErr)
+		seq := uint32(1)
+		for _, seg := range selected {
+			if err := ctx.Err(); err != nil {
+				_ = pw.CloseWithError(err)
 				return
 			}
-			seq := uint32(i + 1)
-			var (
-				segBytes []byte
-				segErr   error
-			)
-			switch {
-			case includeVideo && audioPos >= 0:
-				vTr, vErr := cached.index.ReadVideoSegmentWithPolicy(ra, seg, policy)
-				if vErr != nil {
-					_ = pw.CloseWithError(vErr)
+			tracks := make([]cmaf.SegmentTrack, 0, 2)
+			if includeVideo {
+				video, err := cached.index.ReadVideoSegmentWithPolicy(ra, seg, policy)
+				if err != nil {
+					_ = pw.CloseWithError(err)
 					return
 				}
-				vTr.TrackID = 1
-				tracks := make([]cmaf.SegmentTrack, 0, 2)
-				tracks = append(tracks, vTr)
-				aTr, aErr := cached.index.ReadAudioSegmentWithPolicy(ra, audioPos, seg, policy)
-				if aErr != nil {
-					// Tail segments whose video extends slightly past audio may return
-					// segment_empty; propagate all real storage/read/malformed errors
-					// instead of silently dropping audio.
-					if !errors.Is(aErr, cmaf.ErrFallback{Reason: "segment_empty"}) {
-						_ = pw.CloseWithError(aErr)
-						return
-					}
-				} else if len(aTr.Samples) > 0 {
-					aTr.TrackID = 2
-					tracks = append(tracks, aTr)
+				video.TrackID = 1
+				tracks = append(tracks, video)
+			}
+			if audioPos >= 0 {
+				audio, err := cached.index.ReadAudioSegmentWithPolicy(ra, audioPos, seg, policy)
+				// An audio track can end before the video. Do not mask malformed data or I/O failures.
+				if err != nil && (!includeVideo || !errors.Is(err, cmaf.ErrFallback{Reason: "segment_empty"})) {
+					_ = pw.CloseWithError(err)
+					return
 				}
-				segBytes, segErr = cmaf.BuildMediaSegment(seq, tracks)
-			case includeVideo:
-				segBytes, segErr = cached.index.BuildVideoMediaSegmentWithPolicy(ra, seq, seg, policy)
-			default:
-				segBytes, segErr = cached.index.BuildAudioMediaSegmentWithPolicy(ra, audioPos, seq, seg, policy)
+				if len(audio.Samples) > 0 {
+					audio.TrackID = uint32(len(tracks) + 1)
+					tracks = append(tracks, audio)
+				}
 			}
-			if segErr != nil {
-				_ = pw.CloseWithError(segErr)
+			result, err := cmaf.BuildMediaSegmentFragments(seq, tracks, cmaf.DefaultFragmentBudget(), func(data []byte, _ cmaf.FragmentMeta) error {
+				_, err := pw.Write(data)
+				return err
+			})
+			if err != nil {
+				_ = pw.CloseWithError(err)
 				return
 			}
-			if _, wErr := pw.Write(segBytes); wErr != nil {
-				_ = pw.CloseWithError(wErr)
-				return
-			}
+			seq = result.NextSequenceNumber
 		}
 		_ = pw.Close()
 	}()

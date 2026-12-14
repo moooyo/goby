@@ -20,6 +20,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/kernel/probe"
 	"github.com/moooyo/goby/internal/platform/bus"
@@ -65,7 +67,9 @@ type memAsset struct {
 	MtimeNS          int64
 	ETag             string
 	Fingerprint      string
+	SourceKey        string
 	MediaRevision    int32
+	JobsRevision     int32
 	Status           string
 	ProbeSource      string
 	DurationMS       int64
@@ -74,17 +78,26 @@ type memAsset struct {
 	SidecarDigest    string
 }
 
+type memSegKey struct {
+	VersionID int64
+	PartIndex int
+}
+
 type memoryRepo struct {
-	mu              sync.Mutex
-	nextID          int64
-	itemsByKey      map[string]*memCatalogItem
-	itemsByID       map[int64]*memCatalogItem
-	orderings       map[int64]memOrdering
-	versionsByID    map[int64]*memVersion
-	versionsByItem  map[int64][]*memVersion
-	assetsByLibPath map[string]*memAsset
-	upsertCalls     int
-	batchSizes      []int
+	mu                 sync.Mutex
+	nextID             int64
+	itemsByKey         map[string]*memCatalogItem
+	itemsByID          map[int64]*memCatalogItem
+	orderings          map[int64]memOrdering
+	versionsByID       map[int64]*memVersion
+	versionsByItem     map[int64][]*memVersion
+	assetsByLibPath    map[string]*memAsset
+	segments           map[memSegKey]int64 // (versionID, partIndex) -> assetID
+	upsertCalls        int
+	batchSizes         []int
+	loadFullCalls      int
+	loadPrefixCalls    int
+	loadRelocCandCalls int
 }
 
 func newMemoryRepo() *memoryRepo {
@@ -95,6 +108,7 @@ func newMemoryRepo() *memoryRepo {
 		versionsByID:    make(map[int64]*memVersion),
 		versionsByItem:  make(map[int64][]*memVersion),
 		assetsByLibPath: make(map[string]*memAsset),
+		segments:        make(map[memSegKey]int64),
 	}
 }
 
@@ -103,31 +117,100 @@ func (r *memoryRepo) allocID() int64 {
 	return r.nextID
 }
 
+func (r *memoryRepo) toExistingAssetLocked(a *memAsset) ExistingAsset {
+	var itemID int64
+	if v := r.versionsByID[a.VersionID]; v != nil {
+		itemID = v.ItemID
+	}
+	return ExistingAsset{
+		ItemID:        itemID,
+		AssetID:       a.ID,
+		RelPath:       a.RelPath,
+		FileSize:      a.FileSize,
+		MtimeNS:       a.MtimeNS,
+		ETag:          a.ETag,
+		MediaRevision: a.MediaRevision,
+		JobsRevision:  a.JobsRevision,
+		Fingerprint:   a.Fingerprint,
+		Status:        a.Status,
+		SidecarDigest: a.SidecarDigest,
+	}
+}
+
 func (r *memoryRepo) LoadExistingAssets(_ context.Context, libraryID int64) (map[string]ExistingAsset, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.loadFullCalls++
 	out := make(map[string]ExistingAsset)
 	for _, a := range r.assetsByLibPath {
 		if a.LibraryID == libraryID && (a.Status == "active" || (a.Status == "missing" && a.Fingerprint != "")) {
-			var itemID int64
-			if v := r.versionsByID[a.VersionID]; v != nil {
-				itemID = v.ItemID
-			}
-			out[a.RelPath] = ExistingAsset{
-				ItemID:        itemID,
-				AssetID:       a.ID,
-				RelPath:       a.RelPath,
-				FileSize:      a.FileSize,
-				MtimeNS:       a.MtimeNS,
-				ETag:          a.ETag,
-				MediaRevision: a.MediaRevision,
-				Fingerprint:   a.Fingerprint,
-				Status:        a.Status,
-				SidecarDigest: a.SidecarDigest,
-			}
+			out[a.RelPath] = r.toExistingAssetLocked(a)
 		}
 	}
 	return out, nil
+}
+
+func (r *memoryRepo) LoadExistingAssetsByPrefix(_ context.Context, libraryID int64, prefix string) (map[string]ExistingAsset, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.loadPrefixCalls++
+	clean := normalizeRelPath(prefix)
+	out := make(map[string]ExistingAsset)
+	for _, a := range r.assetsByLibPath {
+		if a.LibraryID != libraryID {
+			continue
+		}
+		if !(a.Status == "active" || (a.Status == "missing" && a.Fingerprint != "")) {
+			continue
+		}
+		if matchesRelPathPrefix(a.RelPath, clean) {
+			out[a.RelPath] = r.toExistingAssetLocked(a)
+		}
+	}
+	return out, nil
+}
+
+func (r *memoryRepo) LoadRelocationCandidates(_ context.Context, libraryID int64, keys []FingerprintSizeKey) ([]ExistingAsset, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.loadRelocCandCalls++
+	want := make(map[fpSizeKey]struct{}, len(keys))
+	for _, k := range keys {
+		want[fpSizeKey{fingerprint: k.Fingerprint, fileSize: k.FileSize}] = struct{}{}
+	}
+	var out []ExistingAsset
+	for _, a := range r.assetsByLibPath {
+		if a.LibraryID != libraryID || a.Fingerprint == "" {
+			continue
+		}
+		if a.Status != "active" && a.Status != "missing" {
+			continue
+		}
+		if _, ok := want[fpSizeKey{fingerprint: a.Fingerprint, fileSize: a.FileSize}]; ok {
+			out = append(out, r.toExistingAssetLocked(a))
+		}
+	}
+	return out, nil
+}
+
+func (r *memoryRepo) MarkJobsSynced(_ context.Context, libraryID int64, acks []JobSyncAck) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	byID := make(map[int64]int32, len(acks))
+	for _, ack := range acks {
+		if ack.MediaRevision > byID[ack.AssetID] {
+			byID[ack.AssetID] = ack.MediaRevision
+		}
+	}
+	for _, a := range r.assetsByLibPath {
+		if a.LibraryID != libraryID {
+			continue
+		}
+		if rev, ok := byID[a.ID]; ok && rev > a.JobsRevision {
+			a.JobsRevision = rev
+		}
+	}
+	return nil
 }
 
 func (r *memoryRepo) upsertItemLocked(libraryID int64, kind, canonicalKey, title, sortTitle string, year int16) int64 {
@@ -188,6 +271,49 @@ func (r *memoryRepo) ensureVersionLocked(itemID int64, label string) int64 {
 	return id
 }
 
+func (r *memoryRepo) existingBindingLocked(libraryID int64, a *memAsset) (existingAssetBinding, bool) {
+	if a == nil {
+		return existingAssetBinding{}, false
+	}
+	v := r.versionsByID[a.VersionID]
+	var it *memCatalogItem
+	if v != nil {
+		it = r.itemsByID[v.ItemID]
+	}
+	segVersions := make(map[int64]struct{})
+	for sk, aid := range r.segments {
+		if aid == a.ID {
+			segVersions[sk.VersionID] = struct{}{}
+		}
+	}
+	b := existingAssetBinding{
+		AssetID:             a.ID,
+		RelPath:             a.RelPath,
+		VersionID:           a.VersionID,
+		PartIndex:           a.PartIndex,
+		SourceKey:           a.SourceKey,
+		SegmentVersionCount: len(segVersions),
+	}
+	if v != nil {
+		b.ItemID = v.ItemID
+		b.VersionLabel = v.Label
+	}
+	if it != nil {
+		b.ItemKind = normalizeCatalogKind(it.Kind)
+		b.ItemCanonicalKey = it.CanonicalKey
+		b.ItemActive = true
+		b.ItemExternalIDs = it.ExternalIDs
+		if ord, ok := r.orderings[it.ID]; ok {
+			b.SeriesID = ord.SeriesID
+			if parent := r.itemsByID[ord.ParentID]; parent != nil && parent.Kind == ItemKindSeason {
+				b.SeasonID = ord.ParentID
+			}
+		}
+	}
+	_ = libraryID
+	return b, true
+}
+
 func (r *memoryRepo) UpsertBatch(_ context.Context, libraryID int64, batch IngestBatch) ([]UpsertedRecord, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -196,45 +322,81 @@ func (r *memoryRepo) UpsertBatch(_ context.Context, libraryID int64, batch Inges
 
 	records := make([]UpsertedRecord, 0, len(batch.Assets))
 	for _, asset := range batch.Assets {
-		var itemID, seriesID, seasonID int64
-		switch asset.Parsed.Kind {
-		case ItemKindEpisode:
-			seriesID = r.upsertItemLocked(libraryID, ItemKindSeries, asset.Parsed.SeriesCanonicalKey, asset.Parsed.SeriesTitle, asset.Parsed.SeriesSortTitle, asset.Parsed.ReleaseYear)
-			seasonID = r.upsertItemLocked(libraryID, ItemKindSeason, asset.Parsed.SeasonCanonicalKey, asset.Parsed.SeasonTitle, fmt.Sprintf("Season %04d", asset.Parsed.SeasonNumber), 0)
-			r.orderings[seasonID] = memOrdering{
-				ItemID:   seasonID,
-				Scheme:   DefaultOrderingScheme,
-				ParentID: seriesID,
-				SeriesID: seriesID,
-				GroupNum: asset.Parsed.SeasonNumber,
-				ItemNum:  asset.Parsed.SeasonNumber,
-			}
-			itemID = r.upsertItemLocked(libraryID, ItemKindEpisode, asset.Parsed.CanonicalKey, asset.Parsed.Title, asset.Parsed.SortTitle, asset.Parsed.ReleaseYear)
-			r.orderings[itemID] = memOrdering{
-				ItemID:   itemID,
-				Scheme:   DefaultOrderingScheme,
-				ParentID: seasonID,
-				SeriesID: seriesID,
-				GroupNum: asset.Parsed.SeasonNumber,
-				ItemNum:  asset.Parsed.EpisodeNumber,
-			}
-			if len(asset.Parsed.ExternalIDs) > 0 {
-				targetID := seriesID
-				if targetID <= 0 {
-					targetID = itemID
+		mapKey := fmt.Sprintf("%d:%s", libraryID, asset.RelPath)
+		existing := r.assetsByLibPath[mapKey]
+
+		var (
+			itemID, seriesID, seasonID, versionID int64
+			partIdx                               int
+			canonicalKey                          string
+			sourceKey                             string
+			preserved                             bool
+		)
+		if existing != nil {
+			if exBinding, ok := r.existingBindingLocked(libraryID, existing); ok {
+				scoped := dbScopedCanonicalKey(libraryID, asset.Parsed.CanonicalKey)
+				activeItem, hasActive := r.itemsByKey[scoped]
+				conflictingActive := hasActive && activeItem != nil && activeItem.ID != exBinding.ItemID
+				if shouldPreserveExistingAssetBinding(asset, exBinding, conflictingActive) {
+					preserved = true
+					itemID = exBinding.ItemID
+					seriesID = exBinding.SeriesID
+					seasonID = exBinding.SeasonID
+					versionID = exBinding.VersionID
+					partIdx = max(exBinding.PartIndex, 0)
+					canonicalKey = exBinding.ItemCanonicalKey
+					sourceKey = exBinding.SourceKey
+					if sourceKey == "" {
+						sourceKey = asset.Parsed.CanonicalKey
+					}
+					if len(asset.Parsed.ExternalIDs) > 0 {
+						r.mergeExternalIDsLocked(itemID, asset.Parsed.ExternalIDs)
+					}
 				}
-				r.mergeExternalIDsLocked(targetID, asset.Parsed.ExternalIDs)
-			}
-		default:
-			itemID = r.upsertItemLocked(libraryID, asset.Parsed.Kind, asset.Parsed.CanonicalKey, asset.Parsed.Title, asset.Parsed.SortTitle, asset.Parsed.ReleaseYear)
-			if len(asset.Parsed.ExternalIDs) > 0 {
-				r.mergeExternalIDsLocked(itemID, asset.Parsed.ExternalIDs)
 			}
 		}
 
-		versionID := r.ensureVersionLocked(itemID, asset.Parsed.VersionLabel)
-		mapKey := fmt.Sprintf("%d:%s", libraryID, asset.RelPath)
-		existing := r.assetsByLibPath[mapKey]
+		if !preserved {
+			switch asset.Parsed.Kind {
+			case ItemKindEpisode:
+				seriesID = r.upsertItemLocked(libraryID, ItemKindSeries, asset.Parsed.SeriesCanonicalKey, asset.Parsed.SeriesTitle, asset.Parsed.SeriesSortTitle, asset.Parsed.ReleaseYear)
+				seasonID = r.upsertItemLocked(libraryID, ItemKindSeason, asset.Parsed.SeasonCanonicalKey, asset.Parsed.SeasonTitle, fmt.Sprintf("Season %04d", asset.Parsed.SeasonNumber), 0)
+				r.orderings[seasonID] = memOrdering{
+					ItemID:   seasonID,
+					Scheme:   DefaultOrderingScheme,
+					ParentID: seriesID,
+					SeriesID: seriesID,
+					GroupNum: asset.Parsed.SeasonNumber,
+					ItemNum:  asset.Parsed.SeasonNumber,
+				}
+				itemID = r.upsertItemLocked(libraryID, ItemKindEpisode, asset.Parsed.CanonicalKey, asset.Parsed.Title, asset.Parsed.SortTitle, asset.Parsed.ReleaseYear)
+				r.orderings[itemID] = memOrdering{
+					ItemID:   itemID,
+					Scheme:   DefaultOrderingScheme,
+					ParentID: seasonID,
+					SeriesID: seriesID,
+					GroupNum: asset.Parsed.SeasonNumber,
+					ItemNum:  asset.Parsed.EpisodeNumber,
+				}
+				if len(asset.Parsed.ExternalIDs) > 0 {
+					targetID := seriesID
+					if targetID <= 0 {
+						targetID = itemID
+					}
+					r.mergeExternalIDsLocked(targetID, asset.Parsed.ExternalIDs)
+				}
+			default:
+				itemID = r.upsertItemLocked(libraryID, asset.Parsed.Kind, asset.Parsed.CanonicalKey, asset.Parsed.Title, asset.Parsed.SortTitle, asset.Parsed.ReleaseYear)
+				if len(asset.Parsed.ExternalIDs) > 0 {
+					r.mergeExternalIDsLocked(itemID, asset.Parsed.ExternalIDs)
+				}
+			}
+			versionID = r.ensureVersionLocked(itemID, asset.Parsed.VersionLabel)
+			partIdx = max(asset.Parsed.PartIndex, 0)
+			canonicalKey = asset.Parsed.CanonicalKey
+			sourceKey = asset.Parsed.CanonicalKey
+		}
+
 		var assetID int64
 		rev := asset.MediaRevision
 		if rev < 1 {
@@ -245,6 +407,13 @@ func (r *memoryRepo) UpsertBatch(_ context.Context, libraryID int64, batch Inges
 			if existing.MediaRevision+1 > rev {
 				rev = existing.MediaRevision + 1
 			}
+			if !preserved && (existing.VersionID != versionID || existing.PartIndex != partIdx) {
+				for sk, aid := range r.segments {
+					if aid == assetID && sk.VersionID == existing.VersionID {
+						delete(r.segments, sk)
+					}
+				}
+			}
 		} else {
 			assetID = r.allocID()
 		}
@@ -253,13 +422,15 @@ func (r *memoryRepo) UpsertBatch(_ context.Context, libraryID int64, batch Inges
 			ID:               assetID,
 			LibraryID:        libraryID,
 			VersionID:        versionID,
-			PartIndex:        asset.Parsed.PartIndex,
+			PartIndex:        partIdx,
 			RelPath:          asset.RelPath,
 			FileSize:         asset.FileSize,
 			MtimeNS:          asset.MtimeNS,
 			ETag:             asset.ETag,
 			Fingerprint:      asset.Fingerprint,
+			SourceKey:        sourceKey,
 			MediaRevision:    rev,
+			JobsRevision:     0,
 			Status:           "active",
 			ProbeSource:      asset.Facts.ProbeSource,
 			DurationMS:       asset.Facts.DurationMS,
@@ -267,6 +438,7 @@ func (r *memoryRepo) UpsertBatch(_ context.Context, libraryID int64, batch Inges
 			SidecarSubtitles: append([]string(nil), asset.SidecarSubtitles...),
 			SidecarDigest:    asset.SidecarDigest,
 		}
+		r.segments[memSegKey{VersionID: versionID, PartIndex: partIdx}] = assetID
 
 		records = append(records, UpsertedRecord{
 			ItemID:        itemID,
@@ -276,9 +448,91 @@ func (r *memoryRepo) UpsertBatch(_ context.Context, libraryID int64, batch Inges
 			AssetID:       assetID,
 			RelPath:       asset.RelPath,
 			MediaRevision: rev,
+			CanonicalKey:  canonicalKey,
 		})
 	}
 	return records, nil
+}
+
+// simulateSplitVersion mirrors catalog.PGRepository.SplitVersion semantics in memoryRepo.
+func (r *memoryRepo) simulateSplitVersion(sourceItemID, versionID int64, newTitle string) int64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	src := r.itemsByID[sourceItemID]
+	v := r.versionsByID[versionID]
+	if src == nil || v == nil || v.ItemID != sourceItemID {
+		panic("invalid simulateSplitVersion args")
+	}
+	newID := r.allocID()
+	ck := fmt.Sprintf("split:%d:%d", sourceItemID, versionID)
+	splitItem := &memCatalogItem{
+		ID:           newID,
+		LibraryID:    src.LibraryID,
+		Kind:         src.Kind,
+		CanonicalKey: ck,
+		Title:        newTitle,
+		SortTitle:    makeSortTitle(newTitle),
+		ReleaseYear:  src.ReleaseYear,
+	}
+	if len(src.ExternalIDs) > 0 {
+		splitItem.ExternalIDs = make(map[string]string, len(src.ExternalIDs))
+		for k, val := range src.ExternalIDs {
+			splitItem.ExternalIDs[k] = val
+		}
+	}
+	r.itemsByID[newID] = splitItem
+	r.itemsByKey[dbScopedCanonicalKey(src.LibraryID, ck)] = splitItem
+
+	// Move version from source to split item.
+	kept := make([]*memVersion, 0, len(r.versionsByItem[sourceItemID]))
+	for _, cur := range r.versionsByItem[sourceItemID] {
+		if cur.ID != versionID {
+			kept = append(kept, cur)
+		}
+	}
+	r.versionsByItem[sourceItemID] = kept
+	v.ItemID = newID
+	v.IsDefault = true
+	r.versionsByItem[newID] = []*memVersion{v}
+	return newID
+}
+
+// simulateMergeItems mirrors catalog.PGRepository.MergeItems semantics in memoryRepo.
+func (r *memoryRepo) simulateMergeItems(targetItemID, sourceItemID int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	target := r.itemsByID[targetItemID]
+	src := r.itemsByID[sourceItemID]
+	if target == nil || src == nil {
+		panic("invalid simulateMergeItems args")
+	}
+	used := make(map[string]struct{}, len(r.versionsByItem[targetItemID]))
+	for _, tv := range r.versionsByItem[targetItemID] {
+		used[tv.Label] = struct{}{}
+	}
+	for _, sv := range r.versionsByItem[sourceItemID] {
+		newLabel := sv.Label
+		if _, dup := used[newLabel]; dup {
+			for n := 2; ; n++ {
+				cand := fmt.Sprintf("%s (%d)", sv.Label, n)
+				if _, d := used[cand]; !d {
+					newLabel = cand
+					break
+				}
+			}
+		}
+		used[newLabel] = struct{}{}
+		sv.ItemID = targetItemID
+		sv.Label = newLabel
+		sv.IsDefault = false
+		r.versionsByItem[targetItemID] = append(r.versionsByItem[targetItemID], sv)
+	}
+	if len(src.ExternalIDs) > 0 {
+		r.mergeExternalIDsLocked(targetItemID, src.ExternalIDs)
+	}
+	delete(r.versionsByItem, sourceItemID)
+	delete(r.itemsByID, sourceItemID)
+	delete(r.itemsByKey, dbScopedCanonicalKey(src.LibraryID, src.CanonicalKey))
 }
 
 func (r *memoryRepo) MarkMissing(_ context.Context, libraryID int64, relPaths []string) (int, error) {
@@ -333,6 +587,10 @@ func (r *memoryRepo) RelocateAssets(_ context.Context, libraryID int64, moves []
 		delete(r.assetsByLibPath, oldKey)
 		target.RelPath = m.NewRelPath
 		target.MtimeNS = m.MtimeNS
+		target.ETag = m.ETag
+		if m.SourceKey != "" {
+			target.SourceKey = m.SourceKey
+		}
 		target.Status = "active"
 		newKey := fmt.Sprintf("%d:%s", libraryID, m.NewRelPath)
 		r.assetsByLibPath[newKey] = target
@@ -3129,5 +3387,660 @@ func TestScannerMtimeToleranceAndETagUnchangedSkip(t *testing.T) {
 	_ = memETag.Put("Remote (2024).mp4", mp4Bytes, t0, "etag-v2")
 	if st, err := etagScanner.ScanLibrary(ctx, etagTarget); err != nil || st.UnchangedSkipped != 0 || st.Upserted != 1 {
 		t.Fatalf("changed ETag must trigger rescan even with identical size and mtime: stats=%+v err=%v", st, err)
+	}
+}
+
+func TestScannerPrefixScanScalingAndRenameFallback(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC).UnixNano()
+
+	repo := newMemoryRepo()
+	backend := storage.NewMemoryBackend()
+	queue := jobs.NewMemoryQueue()
+	scanner := NewScanner(repo, queue, nil, nil, ScannerConfig{Workers: 4, BatchSize: 64})
+
+	targetBytes := []byte("target-scoped-movie-content-unique-001")
+	movedBytes := []byte("cross-dir-moved-movie-content-unique-002")
+	copiedBytes := []byte("cross-dir-copied-movie-content-unique-003")
+	missingBytes := []byte("previously-missing-movie-content-unique-004")
+
+	_ = backend.Put("Scoped/Target (2024).mkv", targetBytes, t0, "etag-target-1")
+	_ = backend.Put("Scoped/Target (2024).en.srt", []byte("1\n00:00:01,000 --> 00:00:02,000\nHi\n"), t0, "")
+	_ = backend.Put("Incoming/Moved (2024).mkv", movedBytes, t0, "etag-moved-1")
+	_ = backend.Put("Other/Copied (2024).mkv", copiedBytes, t0, "etag-copied-1")
+	_ = backend.Put("Archive/MissingOld (2024).mkv", missingBytes, t0, "etag-missing-1")
+
+	if _, err := scanner.ScanLibrary(ctx, LibraryTarget{LibraryID: 1, Kind: LibraryKindMovie, Backend: backend}); err != nil {
+		t.Fatalf("initial full scan: %v", err)
+	}
+
+	// Mark Archive/MissingOld missing via delete + full scan.
+	_ = backend.Delete("Archive/MissingOld (2024).mkv")
+	if st, err := scanner.ScanLibrary(ctx, LibraryTarget{LibraryID: 1, Kind: LibraryKindMovie, Backend: backend}); err != nil || st.MarkedMissing != 1 {
+		t.Fatalf("mark missing scan: stats=%+v err=%v", st, err)
+	}
+
+	// Seed 5,000 synthetic assets in unrelated directories to model a large catalog.
+	repo.mu.Lock()
+	for i := 0; i < 5000; i++ {
+		rp := fmt.Sprintf("Bulk/%03d/Synthetic %05d (2024).mkv", i/100, i)
+		id := repo.allocID()
+		repo.assetsByLibPath["1:"+rp] = &memAsset{
+			ID:            id,
+			LibraryID:     1,
+			VersionID:     1,
+			RelPath:       rp,
+			FileSize:      1024,
+			MtimeNS:       t0,
+			Fingerprint:   fmt.Sprintf("pf1:%032x", i+10000),
+			MediaRevision: 1,
+			JobsRevision:  1,
+			Status:        "active",
+		}
+	}
+	repo.loadFullCalls = 0
+	repo.loadPrefixCalls = 0
+	repo.loadRelocCandCalls = 0
+	origTargetAssetID := repo.assetsByLibPath["1:Scoped/Target (2024).mkv"].ID
+	origTargetDigest := repo.assetsByLibPath["1:Scoped/Target (2024).mkv"].SidecarDigest
+	origMovedAssetID := repo.assetsByLibPath["1:Incoming/Moved (2024).mkv"].ID
+	origCopiedAssetID := repo.assetsByLibPath["1:Other/Copied (2024).mkv"].ID
+	origMissingAssetID := repo.assetsByLibPath["1:Archive/MissingOld (2024).mkv"].ID
+	repo.mu.Unlock()
+
+	// 1a. Single-file unchanged prefix scan: must NEVER call LoadExistingAssets or
+	//     LoadRelocationCandidates, and must preserve existing sidecar_digest.
+	stSingle, err := scanner.ScanLibrary(ctx, LibraryTarget{
+		LibraryID: 1,
+		Kind:      LibraryKindMovie,
+		Prefix:    "Scoped/Target (2024).mkv",
+		Backend:   backend,
+	})
+	if err != nil {
+		t.Fatalf("single-file prefix scan: %v", err)
+	}
+	if stSingle.UnchangedSkipped != 1 || stSingle.Upserted != 0 || stSingle.JobsEnqueued != 0 {
+		t.Fatalf("single-file prefix scan stats = %+v, want UnchangedSkipped=1 Upserted=0 Jobs=0", stSingle)
+	}
+	if repo.loadFullCalls != 0 || repo.loadPrefixCalls != 1 || repo.loadRelocCandCalls != 0 {
+		t.Fatalf("prefix scan repo calls = (full=%d, prefix=%d, reloc=%d), want (0, 1, 0)",
+			repo.loadFullCalls, repo.loadPrefixCalls, repo.loadRelocCandCalls)
+	}
+	if gotDigest := repo.assetsByLibPath["1:Scoped/Target (2024).mkv"].SidecarDigest; gotDigest != origTargetDigest || gotDigest == "" {
+		t.Fatalf("single-file prefix scan wiped sidecar_digest: got %q, want %q", gotDigest, origTargetDigest)
+	}
+
+	// 1b. In-prefix rename on a prefix scan (Scoped/Target -> Scoped/Target Remux).
+	_ = backend.Delete("Scoped/Target (2024).mkv")
+	_ = backend.Put("Scoped/Target Remux (2024).mkv", targetBytes, t0+1000, "etag-target-2")
+	stInPrefix, err := scanner.ScanLibrary(ctx, LibraryTarget{
+		LibraryID: 1,
+		Kind:      LibraryKindMovie,
+		Prefix:    "Scoped",
+		Backend:   backend,
+	})
+	if err != nil {
+		t.Fatalf("in-prefix rename scan: %v", err)
+	}
+	if stInPrefix.Relocated != 1 || stInPrefix.Upserted != 0 {
+		t.Fatalf("in-prefix rename stats = %+v, want Relocated=1 Upserted=0", stInPrefix)
+	}
+	if a := repo.assetsByLibPath["1:Scoped/Target Remux (2024).mkv"]; a == nil || a.ID != origTargetAssetID || a.ETag != "etag-target-2" {
+		t.Fatalf("in-prefix relocated asset = %+v, want ID=%d ETag=etag-target-2", a, origTargetAssetID)
+	}
+
+	// 1c. Cross-directory move of an active asset outside prefix -> confirmed via Stat.
+	_ = backend.Delete("Incoming/Moved (2024).mkv")
+	_ = backend.Put("Scoped/Moved (2024).mkv", movedBytes, t0+2000, "etag-moved-2")
+	stCrossMove, err := scanner.ScanLibrary(ctx, LibraryTarget{
+		LibraryID: 1,
+		Kind:      LibraryKindMovie,
+		Prefix:    "Scoped",
+		Backend:   backend,
+	})
+	if err != nil {
+		t.Fatalf("cross-dir move prefix scan: %v", err)
+	}
+	if stCrossMove.Relocated != 1 || stCrossMove.Upserted != 0 {
+		t.Fatalf("cross-dir move stats = %+v, want Relocated=1 Upserted=0", stCrossMove)
+	}
+	if a := repo.assetsByLibPath["1:Scoped/Moved (2024).mkv"]; a == nil || a.ID != origMovedAssetID || a.ETag != "etag-moved-2" {
+		t.Fatalf("cross-dir relocated asset = %+v, want ID=%d ETag=etag-moved-2", a, origMovedAssetID)
+	}
+
+	// 1d. Cross-directory COPY of an active asset (old path still exists) -> must NOT relocate.
+	_ = backend.Put("Scoped/Copied (2024).mkv", copiedBytes, t0+3000, "etag-copied-copy")
+	stCrossCopy, err := scanner.ScanLibrary(ctx, LibraryTarget{
+		LibraryID: 1,
+		Kind:      LibraryKindMovie,
+		Prefix:    "Scoped",
+		Backend:   backend,
+	})
+	if err != nil {
+		t.Fatalf("cross-dir copy prefix scan: %v", err)
+	}
+	if stCrossCopy.Relocated != 0 || stCrossCopy.Upserted != 1 {
+		t.Fatalf("cross-dir copy stats = %+v, want Relocated=0 Upserted=1", stCrossCopy)
+	}
+	if orig := repo.assetsByLibPath["1:Other/Copied (2024).mkv"]; orig == nil || orig.ID != origCopiedAssetID {
+		t.Fatalf("original copied asset should remain untouched: %+v", orig)
+	}
+	if cp := repo.assetsByLibPath["1:Scoped/Copied (2024).mkv"]; cp == nil || cp.ID == origCopiedAssetID {
+		t.Fatalf("copied file should get a distinct asset ID: %+v", cp)
+	}
+
+	// 1e. Cross-directory move of previously missing asset into prefix -> relocates back to active.
+	_ = backend.Put("Scoped/MissingOld (2024).mkv", missingBytes, t0+4000, "etag-missing-2")
+	stMissingMove, err := scanner.ScanLibrary(ctx, LibraryTarget{
+		LibraryID: 1,
+		Kind:      LibraryKindMovie,
+		Prefix:    "Scoped",
+		Backend:   backend,
+	})
+	if err != nil {
+		t.Fatalf("missing cross-dir move prefix scan: %v", err)
+	}
+	if stMissingMove.Relocated != 1 || stMissingMove.Upserted != 0 {
+		t.Fatalf("missing cross-dir move stats = %+v, want Relocated=1 Upserted=0", stMissingMove)
+	}
+	if a := repo.assetsByLibPath["1:Scoped/MissingOld (2024).mkv"]; a == nil || a.ID != origMissingAssetID || a.Status != "active" {
+		t.Fatalf("relocated missing asset = %+v, want ID=%d active", a, origMissingAssetID)
+	}
+	if repo.loadFullCalls != 0 {
+		t.Fatalf("prefix scans must never trigger full LoadExistingAssets, got %d calls", repo.loadFullCalls)
+	}
+
+	// 1f. Anti-hijack on relocation: colliding partial fingerprint with conflicting explicit
+	//     provider IDs must NOT relocate Dune's asset onto Interstellar.
+	collidingBytes := []byte("identical-bytes-different-tmdb-work-005")
+	_ = backend.Put("Conflict/Dune (2021) [tmdb-438631].mkv", collidingBytes, t0, "etag-c1")
+	if _, err := scanner.ScanLibrary(ctx, LibraryTarget{LibraryID: 1, Kind: LibraryKindMovie, Prefix: "Conflict", Backend: backend}); err != nil {
+		t.Fatalf("conflict seed scan: %v", err)
+	}
+	duneAssetID := repo.assetsByLibPath["1:Conflict/Dune (2021) [tmdb-438631].mkv"].ID
+
+	_ = backend.Delete("Conflict/Dune (2021) [tmdb-438631].mkv")
+	_ = backend.Put("Conflict/Interstellar (2014) [tmdb-157336].mkv", collidingBytes, t0+5000, "etag-c2")
+	stConflict, err := scanner.ScanLibrary(ctx, LibraryTarget{LibraryID: 1, Kind: LibraryKindMovie, Prefix: "Conflict", Backend: backend})
+	if err != nil {
+		t.Fatalf("conflict rescan: %v", err)
+	}
+	if stConflict.Relocated != 0 || stConflict.Upserted != 1 {
+		t.Fatalf("conflicting external ID relocation stats = %+v, want Relocated=0 Upserted=1", stConflict)
+	}
+	if inter := repo.assetsByLibPath["1:Conflict/Interstellar (2014) [tmdb-157336].mkv"]; inter == nil || inter.ID == duneAssetID {
+		t.Fatalf("Interstellar hijacked Dune's asset ID %d: got %+v", duneAssetID, inter)
+	}
+}
+
+func TestScannerETagStrengthAndValidatorTransitions(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 14, 11, 0, 0, 0, time.UTC).UnixNano()
+	payload := buildSyntheticMP4(60_000, 0, false)
+
+	mem := storage.NewMemoryBackend()
+	repo := newMemoryRepo()
+	scanner := NewScanner(repo, nil, nil, nil, ScannerConfig{Workers: 2, BatchSize: 16})
+	target := LibraryTarget{LibraryID: 1, Kind: LibraryKindMovie, Backend: mem}
+
+	// Start without ETag -> adding an ETag triggers one rescan to persist validator.
+	_ = mem.Put("Validator (2024).mp4", payload, t0, "")
+	if st, err := scanner.ScanLibrary(ctx, target); err != nil || st.Upserted != 1 {
+		t.Fatalf("initial no-etag scan: stats=%+v err=%v", st, err)
+	}
+	_ = mem.Put("Validator (2024).mp4", payload, t0, `"strong-v1"`)
+	if st, err := scanner.ScanLibrary(ctx, target); err != nil || st.Upserted != 1 || st.UnchangedSkipped != 0 {
+		t.Fatalf("validator appearing must rescan: stats=%+v err=%v", st, err)
+	}
+	if got := repo.assetsByLibPath["1:Validator (2024).mp4"].ETag; got != `"strong-v1"` {
+		t.Fatalf("persisted ETag = %q, want %q", got, `"strong-v1"`)
+	}
+
+	// Weak ETag change with identical size+mtime rescans; identical weak ETag with mtime drift ALSO rescans.
+	_ = mem.Put("Validator (2024).mp4", payload, t0, `W/"weak-v1"`)
+	if st, err := scanner.ScanLibrary(ctx, target); err != nil || st.Upserted != 1 {
+		t.Fatalf("strong->weak transition must rescan: stats=%+v err=%v", st, err)
+	}
+	// Identical weak ETag + identical mtime skips.
+	if st, err := scanner.ScanLibrary(ctx, target); err != nil || st.UnchangedSkipped != 1 || st.Upserted != 0 {
+		t.Fatalf("identical weak ETag + identical mtime should skip: stats=%+v err=%v", st, err)
+	}
+	// Identical weak ETag + changed mtime MUST rescan (weak ETag does not guarantee byte identity).
+	_ = mem.Put("Validator (2024).mp4", payload, t0+int64(time.Second), `W/"weak-v1"`)
+	if st, err := scanner.ScanLibrary(ctx, target); err != nil || st.Upserted != 1 || st.UnchangedSkipped != 0 {
+		t.Fatalf("identical weak ETag with changed mtime must rescan: stats=%+v err=%v", st, err)
+	}
+	// Changed weak ETag + identical mtime MUST rescan.
+	_ = mem.Put("Validator (2024).mp4", payload, t0+int64(time.Second), `W/"weak-v2"`)
+	if st, err := scanner.ScanLibrary(ctx, target); err != nil || st.Upserted != 1 || st.UnchangedSkipped != 0 {
+		t.Fatalf("changed weak ETag must rescan: stats=%+v err=%v", st, err)
+	}
+	// Validator disappearing MUST rescan.
+	_ = mem.Put("Validator (2024).mp4", payload, t0+int64(time.Second), "")
+	if st, err := scanner.ScanLibrary(ctx, target); err != nil || st.Upserted != 1 || st.UnchangedSkipped != 0 {
+		t.Fatalf("disappearing ETag must rescan: stats=%+v err=%v", st, err)
+	}
+}
+
+type faultInjectingQueue struct {
+	jobs.Queue
+	failRemaining atomic.Int32
+	failErr       error
+}
+
+func (f *faultInjectingQueue) Enqueue(ctx context.Context, req jobs.EnqueueRequest) (int64, bool, error) {
+	if f.failRemaining.Load() > 0 {
+		f.failRemaining.Add(-1)
+		return 0, false, f.failErr
+	}
+	return f.Queue.Enqueue(ctx, req)
+}
+
+func (f *faultInjectingQueue) EnqueueBatch(ctx context.Context, reqs []jobs.EnqueueRequest) (int, error) {
+	if f.failRemaining.Load() > 0 {
+		f.failRemaining.Add(-1)
+		return 0, f.failErr
+	}
+	if b, ok := f.Queue.(jobs.BatchEnqueuer); ok {
+		return b.EnqueueBatch(ctx, reqs)
+	}
+	inserted := 0
+	for _, r := range reqs {
+		_, ok, err := f.Queue.Enqueue(ctx, r)
+		if err != nil {
+			return inserted, err
+		}
+		if ok {
+			inserted++
+		}
+	}
+	return inserted, nil
+}
+
+type fakeTxQueue struct {
+	*jobs.MemoryQueue
+	failTx atomic.Bool
+}
+
+func (f *fakeTxQueue) EnqueueBatchTx(ctx context.Context, _ pgx.Tx, reqs []jobs.EnqueueRequest) (int, error) {
+	if f.failTx.Load() {
+		return 0, errors.New("injected tx enqueue failure")
+	}
+	return f.MemoryQueue.EnqueueBatch(ctx, reqs)
+}
+
+type atomicMemoryRepo struct {
+	*memoryRepo
+}
+
+func (a *atomicMemoryRepo) UpsertBatchWithQueue(
+	ctx context.Context,
+	libraryID int64,
+	batch IngestBatch,
+	queue jobs.Queue,
+	buildJobs func(records []UpsertedRecord) []jobs.EnqueueRequest,
+) ([]UpsertedRecord, int, error) {
+	txEnq, ok := queue.(jobs.TxBatchEnqueuer)
+	if !ok {
+		return nil, 0, errors.New("queue does not implement TxBatchEnqueuer")
+	}
+	// Snapshot assets so a failed EnqueueBatchTx rolls back cleanly like a PG tx.
+	a.mu.Lock()
+	snapshot := make(map[string]*memAsset, len(a.assetsByLibPath))
+	for k, v := range a.assetsByLibPath {
+		cp := *v
+		snapshot[k] = &cp
+	}
+	a.mu.Unlock()
+
+	recs, err := a.memoryRepo.UpsertBatch(ctx, libraryID, batch)
+	if err != nil {
+		return nil, 0, err
+	}
+	reqs := buildJobs(recs)
+	inserted, err := txEnq.EnqueueBatchTx(ctx, nil, reqs)
+	if err != nil {
+		a.mu.Lock()
+		a.assetsByLibPath = snapshot
+		a.mu.Unlock()
+		return nil, 0, err
+	}
+	if err := a.memoryRepo.MarkJobsSynced(ctx, libraryID, collectJobSyncAcks(recs)); err != nil {
+		return nil, 0, err
+	}
+	return recs, inserted, nil
+}
+
+func TestScannerDurableJobRegistrationAfterQueueFailure(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC).UnixNano()
+
+	// 3a. Exact E12 scenario: non-atomic queue fails AFTER UpsertBatch commits.
+	//     An ordinary unchanged rescan must recover ALL required jobs (series,
+	//     season, episode metadata + sidecar subtitles + build_media_index), and
+	//     the following unchanged rescan must enqueue zero duplicates.
+	mem := storage.NewMemoryBackend()
+	_ = mem.Put("Andor/Season 01/Andor - S01E01.mkv", []byte("episode-1-content"), t0, "ep1-v1")
+	_ = mem.Put("Andor/Season 01/Andor - S01E01.en.srt", []byte("1\n00:00:01,000 --> 00:00:02,000\nLine\n"), t0, "")
+
+	repo := newMemoryRepo()
+	baseQ := jobs.NewMemoryQueue()
+	fq := &faultInjectingQueue{Queue: baseQ, failErr: errors.New("queue unavailable")}
+	fq.failRemaining.Store(1)
+
+	scanner := NewScanner(repo, fq, nil, nil, ScannerConfig{Workers: 2, BatchSize: 16})
+	target := LibraryTarget{LibraryID: 1, Kind: LibraryKindTV, Backend: mem}
+
+	stFail, err := scanner.ScanLibrary(ctx, target)
+	if err == nil {
+		t.Fatalf("expected ScanLibrary #1 to fail on injected queue error; stats=%+v", stFail)
+	}
+	if stFail.Upserted != 1 || stFail.JobsEnqueued != 0 {
+		t.Fatalf("ScanLibrary #1 stats = %+v, want Upserted=1 JobsEnqueued=0", stFail)
+	}
+	queued, _, _, _ := baseQ.CountByState(ctx)
+	if queued != 0 {
+		t.Fatalf("expected 0 jobs queued after failure, got %d", queued)
+	}
+	// Asset was committed with jobs_revision = 0 < media_revision = 1.
+	a := repo.assetsByLibPath["1:Andor/Season 01/Andor - S01E01.mkv"]
+	if a == nil || a.JobsRevision >= a.MediaRevision {
+		t.Fatalf("expected unsynced asset after queue failure, got %+v", a)
+	}
+
+	// Scan #2: ordinary rescan with completely unchanged files -> MUST recover all 5 jobs
+	// (series + season + episode metadata, subtitle_extract, build_media_index).
+	stRecover, err := scanner.ScanLibrary(ctx, target)
+	if err != nil {
+		t.Fatalf("ordinary recovery rescan #2 failed: %v", err)
+	}
+	if stRecover.JobsEnqueued != 5 {
+		t.Fatalf("recovery rescan #2 JobsEnqueued = %d, want 5", stRecover.JobsEnqueued)
+	}
+	recent, _ := baseQ.ListRecent(ctx, 20, jobs.StateQueued, "")
+	var foundIdxRevKey, foundSubRevKey bool
+	for _, j := range recent {
+		if j.Kind == jobs.KindBuildMediaIndex && strings.HasPrefix(j.ResourceKey, fmt.Sprintf("asset:%d:rev:", a.ID)) {
+			foundIdxRevKey = true
+		}
+		if j.Kind == jobs.KindSubtitleExtract && strings.HasPrefix(j.ResourceKey, fmt.Sprintf("asset:%d:rev:", a.ID)) {
+			foundSubRevKey = true
+		}
+	}
+	if !foundIdxRevKey || !foundSubRevKey {
+		t.Fatalf("expected revision-scoped asset:<id>:rev:<rev> keys for index and subtitle jobs, got %+v", recent)
+	}
+
+	// Scan #3: second ordinary unchanged rescan -> MUST skip with 0 duplicate jobs.
+	stWarm, err := scanner.ScanLibrary(ctx, target)
+	if err != nil {
+		t.Fatalf("warm rescan #3 failed: %v", err)
+	}
+	if stWarm.UnchangedSkipped != 1 || stWarm.Upserted != 0 || stWarm.JobsEnqueued != 0 {
+		t.Fatalf("warm rescan #3 stats = %+v, want UnchangedSkipped=1 Upserted=0 JobsEnqueued=0", stWarm)
+	}
+
+	// 3b. Revision-scoped key test: while rev N build_media_index is still queued,
+	//     replacing the file must enqueue a distinct rev N+1 job instead of dropping it.
+	_ = mem.Put("Andor/Season 01/Andor - S01E01.mkv", []byte("episode-1-content-updated-v2"), t0+1000, "ep1-v2")
+	stRev2, err := scanner.ScanLibrary(ctx, target)
+	if err != nil {
+		t.Fatalf("rev2 rescan failed: %v", err)
+	}
+	if stRev2.Upserted != 1 || stRev2.JobsEnqueued < 2 {
+		t.Fatalf("rev2 rescan should enqueue distinct rev jobs for index+subtitle, got stats=%+v", stRev2)
+	}
+
+	// 3c. Phase 2.5 sidecar queue failure -> sidecar_digest must not advance; ordinary
+	//     rescan recovers the sidecar job.
+	_ = mem.Put("Andor/Season 01/Andor - S01E01.nfo", []byte("<episodedetails><title>Kassa</title></episodedetails>"), t0+2000, "")
+	fq.failRemaining.Store(1)
+	if _, err := scanner.ScanLibrary(ctx, target); err == nil {
+		t.Fatal("expected Phase 2.5 sidecar enqueue failure")
+	}
+	stSidecarRecover, err := scanner.ScanLibrary(ctx, target)
+	if err != nil {
+		t.Fatalf("sidecar recovery rescan: %v", err)
+	}
+	if stSidecarRecover.JobsEnqueued != 1 {
+		t.Fatalf("sidecar recovery JobsEnqueued = %d, want 1", stSidecarRecover.JobsEnqueued)
+	}
+	stSidecarWarm, err := scanner.ScanLibrary(ctx, target)
+	if err != nil || stSidecarWarm.JobsEnqueued != 0 {
+		t.Fatalf("sidecar warm rescan: stats=%+v err=%v", stSidecarWarm, err)
+	}
+
+	// 3d. Atomic transactional path (AtomicJobRepository + TxBatchEnqueuer):
+	//     injected EnqueueBatchTx failure leaves zero committed assets and zero jobs;
+	//     subsequent healthy scan commits both atomically.
+	atomicMem := storage.NewMemoryBackend()
+	_ = atomicMem.Put("Atomic (2024).mkv", []byte("atomic-movie-bytes"), t0, "at-v1")
+	atomicRepo := &atomicMemoryRepo{memoryRepo: newMemoryRepo()}
+	txQ := &fakeTxQueue{MemoryQueue: jobs.NewMemoryQueue()}
+	txQ.failTx.Store(true)
+	atomicScanner := NewScanner(atomicRepo, txQ, nil, nil, ScannerConfig{Workers: 2, BatchSize: 16})
+	atomicTarget := LibraryTarget{LibraryID: 2, Kind: LibraryKindMovie, Backend: atomicMem}
+
+	if _, err := atomicScanner.ScanLibrary(ctx, atomicTarget); err == nil {
+		t.Fatal("expected atomic scan to fail on EnqueueBatchTx error")
+	}
+	if len(atomicRepo.assetsByLibPath) != 0 {
+		t.Fatalf("atomic rollback should leave 0 assets, got %d", len(atomicRepo.assetsByLibPath))
+	}
+	if qCnt, _, _, _ := txQ.CountByState(ctx); qCnt != 0 {
+		t.Fatalf("atomic rollback should leave 0 jobs, got %d", qCnt)
+	}
+
+	txQ.failTx.Store(false)
+	stAtomicOK, err := atomicScanner.ScanLibrary(ctx, atomicTarget)
+	if err != nil || stAtomicOK.Upserted != 1 || stAtomicOK.JobsEnqueued != 2 {
+		t.Fatalf("atomic healthy scan = (%+v, %v), want Upserted=1 JobsEnqueued=2", stAtomicOK, err)
+	}
+	stAtomicWarm, err := atomicScanner.ScanLibrary(ctx, atomicTarget)
+	if err != nil || stAtomicWarm.UnchangedSkipped != 1 || stAtomicWarm.JobsEnqueued != 0 {
+		t.Fatalf("atomic warm scan = (%+v, %v), want UnchangedSkipped=1 JobsEnqueued=0", stAtomicWarm, err)
+	}
+}
+
+func TestScannerPreservesManualSplitMergeAndBlocksWorkHijack(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 14, 13, 0, 0, 0, time.UTC).UnixNano()
+
+	// 4a. Manual SplitVersion -> replace split file -> rescan twice -> split preserved.
+	memSplit := storage.NewMemoryBackend()
+	_ = memSplit.Put("Dune (2021)/Dune (2021) - 1080p.mkv", []byte("dune-1080p-original"), t0, "d-1080-v1")
+	_ = memSplit.Put("Dune (2021)/Dune (2021) - 4K.mkv", []byte("dune-4k-original"), t0, "d-4k-v1")
+
+	repoSplit := newMemoryRepo()
+	qSplit := jobs.NewMemoryQueue()
+	scanSplit := NewScanner(repoSplit, qSplit, nil, nil, ScannerConfig{Workers: 2, BatchSize: 16})
+	targetSplit := LibraryTarget{LibraryID: 1, Kind: LibraryKindMovie, Backend: memSplit}
+
+	if st, err := scanSplit.ScanLibrary(ctx, targetSplit); err != nil || st.Upserted != 2 {
+		t.Fatalf("split cold scan: stats=%+v err=%v", st, err)
+	}
+	origAsset4K := repoSplit.assetsByLibPath["1:Dune (2021)/Dune (2021) - 4K.mkv"]
+	origVer4K := origAsset4K.VersionID
+	origItemID := repoSplit.versionsByID[origVer4K].ItemID
+
+	splitItemID := repoSplit.simulateSplitVersion(origItemID, origVer4K, "Dune 4K Special")
+
+	// Replace the 4K file (track repair: new bytes, size, mtime, etag).
+	_ = memSplit.Put("Dune (2021)/Dune (2021) - 4K.mkv", []byte("dune-4k-repaired-remux-v2"), t0+1000, "d-4k-v2")
+	stSplit1, err := scanSplit.ScanLibrary(ctx, targetSplit)
+	if err != nil || stSplit1.Upserted != 1 || stSplit1.UnchangedSkipped != 1 {
+		t.Fatalf("split replace rescan #1: stats=%+v err=%v", stSplit1, err)
+	}
+	stSplit2, err := scanSplit.ScanLibrary(ctx, targetSplit)
+	if err != nil || stSplit2.Upserted != 0 || stSplit2.UnchangedSkipped != 2 || stSplit2.JobsEnqueued != 0 {
+		t.Fatalf("split replace rescan #2: stats=%+v err=%v", stSplit2, err)
+	}
+
+	afterAsset4K := repoSplit.assetsByLibPath["1:Dune (2021)/Dune (2021) - 4K.mkv"]
+	if afterAsset4K.VersionID != origVer4K || repoSplit.versionsByID[afterAsset4K.VersionID].ItemID != splitItemID {
+		t.Fatalf("split curation was undone: asset.VersionID=%d item=%d, want ver=%d item=%d",
+			afterAsset4K.VersionID, repoSplit.versionsByID[afterAsset4K.VersionID].ItemID, origVer4K, splitItemID)
+	}
+	if len(repoSplit.versionsByItem[origItemID]) != 1 {
+		t.Fatalf("source item gained duplicate version after split rescan: %d versions", len(repoSplit.versionsByItem[origItemID]))
+	}
+	if afterAsset4K.ETag != "d-4k-v2" || afterAsset4K.MediaRevision != 2 {
+		t.Fatalf("split asset physical facts not updated: %+v", afterAsset4K)
+	}
+
+	// 4b. Manual MergeItems -> replace merged source file -> rescan twice -> merge preserved.
+	memMerge := storage.NewMemoryBackend()
+	_ = memMerge.Put("Blade Runner (1982)/Blade Runner (1982).mkv", []byte("br-theatrical"), t0, "br-1")
+	_ = memMerge.Put("Blade Runner Final Cut (1982)/Blade Runner Final Cut (1982).mkv", []byte("br-final-cut"), t0, "br-fc-1")
+
+	repoMerge := newMemoryRepo()
+	qMerge := jobs.NewMemoryQueue()
+	scanMerge := NewScanner(repoMerge, qMerge, nil, nil, ScannerConfig{Workers: 2, BatchSize: 16})
+	targetMerge := LibraryTarget{LibraryID: 2, Kind: LibraryKindMovie, Backend: memMerge}
+
+	if st, err := scanMerge.ScanLibrary(ctx, targetMerge); err != nil || st.Upserted != 2 {
+		t.Fatalf("merge cold scan: stats=%+v err=%v", st, err)
+	}
+	brAsset := repoMerge.assetsByLibPath["2:Blade Runner (1982)/Blade Runner (1982).mkv"]
+	fcAsset := repoMerge.assetsByLibPath["2:Blade Runner Final Cut (1982)/Blade Runner Final Cut (1982).mkv"]
+	targetItemID := repoMerge.versionsByID[brAsset.VersionID].ItemID
+	mergedSrcItemID := repoMerge.versionsByID[fcAsset.VersionID].ItemID
+	fcVerID := fcAsset.VersionID
+
+	repoMerge.simulateMergeItems(targetItemID, mergedSrcItemID)
+
+	// Replace merged source file and rescan twice.
+	_ = memMerge.Put("Blade Runner Final Cut (1982)/Blade Runner Final Cut (1982).mkv", []byte("br-final-cut-repaired-v2"), t0+2000, "br-fc-2")
+	stMerge1, err := scanMerge.ScanLibrary(ctx, targetMerge)
+	if err != nil || stMerge1.Upserted != 1 || stMerge1.UnchangedSkipped != 1 {
+		t.Fatalf("merge replace rescan #1: stats=%+v err=%v", stMerge1, err)
+	}
+	stMerge2, err := scanMerge.ScanLibrary(ctx, targetMerge)
+	if err != nil || stMerge2.Upserted != 0 || stMerge2.UnchangedSkipped != 2 || stMerge2.JobsEnqueued != 0 {
+		t.Fatalf("merge replace rescan #2: stats=%+v err=%v", stMerge2, err)
+	}
+
+	afterFC := repoMerge.assetsByLibPath["2:Blade Runner Final Cut (1982)/Blade Runner Final Cut (1982).mkv"]
+	if afterFC.VersionID != fcVerID || repoMerge.versionsByID[afterFC.VersionID].ItemID != targetItemID {
+		t.Fatalf("merge curation was undone: ver=%d item=%d, want ver=%d item=%d",
+			afterFC.VersionID, repoMerge.versionsByID[afterFC.VersionID].ItemID, fcVerID, targetItemID)
+	}
+	if len(repoMerge.itemsByID) != 1 {
+		t.Fatalf("deleted merged source item was recreated: itemsByID count = %d, want 1", len(repoMerge.itemsByID))
+	}
+
+	// 4c. Anti-hijack: replacing a curated path with a DIFFERENT work (conflicting external ID,
+	//     different kind, or different parsed CanonicalKey) must NOT preserve the old binding
+	//     and must remove the stale playable_segments row on the old version.
+	repoHijack := newMemoryRepo()
+	_, err = repoHijack.UpsertBatch(ctx, 3, IngestBatch{
+		Assets: []ScannedAsset{
+			{
+				RelPath:     "Movies/Feature.mkv",
+				FileSize:    1000,
+				MtimeNS:     t0,
+				Fingerprint: "fp-orig",
+				Parsed: ParsedMedia{
+					Kind:         ItemKindMovie,
+					CanonicalKey: "movie:dune:2021",
+					Title:        "Dune",
+					VersionLabel: "4K",
+					ExternalIDs:  map[string]string{"tmdb": "438631"},
+				},
+			},
+			{
+				RelPath:     "Movies/Feature-1080p.mkv",
+				FileSize:    500,
+				MtimeNS:     t0,
+				Fingerprint: "fp-1080",
+				Parsed: ParsedMedia{
+					Kind:         ItemKindMovie,
+					CanonicalKey: "movie:dune:2021",
+					Title:        "Dune",
+					VersionLabel: "1080p",
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("hijack seed UpsertBatch: %v", err)
+	}
+	featAsset := repoHijack.assetsByLibPath["3:Movies/Feature.mkv"]
+	oldVerID := featAsset.VersionID
+	oldItemID := repoHijack.versionsByID[oldVerID].ItemID
+	hijackSplitID := repoHijack.simulateSplitVersion(oldItemID, oldVerID, "Dune Split")
+
+	// Different work (conflicting TMDB ID + different canonical key) at Movies/Feature.mkv.
+	recs, err := repoHijack.UpsertBatch(ctx, 3, IngestBatch{
+		Assets: []ScannedAsset{
+			{
+				RelPath:     "Movies/Feature.mkv",
+				FileSize:    2000,
+				MtimeNS:     t0 + 1000,
+				Fingerprint: "fp-interstellar",
+				Parsed: ParsedMedia{
+					Kind:         ItemKindMovie,
+					CanonicalKey: "movie:interstellar:2014",
+					Title:        "Interstellar",
+					VersionLabel: "default",
+					ExternalIDs:  map[string]string{"tmdb": "157336"},
+				},
+			},
+		},
+	})
+	if err != nil || len(recs) != 1 {
+		t.Fatalf("hijack replace UpsertBatch: recs=%+v err=%v", recs, err)
+	}
+	if recs[0].ItemID == hijackSplitID || recs[0].VersionID == oldVerID {
+		t.Fatalf("different work hijacked split item %d / version %d: got %+v", hijackSplitID, oldVerID, recs[0])
+	}
+	// Stale playable_segments entry on oldVerID must be removed.
+	if _, stale := repoHijack.segments[memSegKey{VersionID: oldVerID, PartIndex: 0}]; stale {
+		t.Fatalf("stale playable_segments entry remained on old version %d after rebind", oldVerID)
+	}
+	// Original split item's external ID must remain untouched (438631, not 157336).
+	if gotTMDB := repoHijack.itemsByID[hijackSplitID].ExternalIDs["tmdb"]; gotTMDB != "438631" {
+		t.Fatalf("split item external ID corrupted: got %q, want 438631", gotTMDB)
+	}
+
+	// Direct matrix check on shouldPreserveExistingAssetBinding guards.
+	baseEx := existingAssetBinding{
+		AssetID:             10,
+		RelPath:             "Movies/Dune.mkv",
+		VersionID:           20,
+		PartIndex:           0,
+		SourceKey:           "movie:dune:2021",
+		ItemID:              30,
+		VersionLabel:        "4K",
+		ItemKind:            ItemKindMovie,
+		ItemCanonicalKey:    "split:1:20",
+		ItemActive:          true,
+		SegmentVersionCount: 1,
+		ItemExternalIDs:     map[string]string{"tmdb": "438631"},
+	}
+	sameWork := ScannedAsset{Parsed: ParsedMedia{Kind: ItemKindMovie, CanonicalKey: "movie:dune:2021", VersionLabel: "4K", ExternalIDs: map[string]string{"tmdb": "438631"}}}
+	if !shouldPreserveExistingAssetBinding(sameWork, baseEx, true) {
+		t.Fatal("expected split item binding to be preserved for same work")
+	}
+	diffKind := ScannedAsset{Parsed: ParsedMedia{Kind: ItemKindEpisode, CanonicalKey: "movie:dune:2021"}}
+	if shouldPreserveExistingAssetBinding(diffKind, baseEx, false) {
+		t.Fatal("must reject different kind")
+	}
+	diffExtID := ScannedAsset{Parsed: ParsedMedia{Kind: ItemKindMovie, CanonicalKey: "movie:dune:2021", ExternalIDs: map[string]string{"tmdb": "999999"}}}
+	if shouldPreserveExistingAssetBinding(diffExtID, baseEx, false) {
+		t.Fatal("must reject conflicting external ID")
+	}
+	diffKey := ScannedAsset{Parsed: ParsedMedia{Kind: ItemKindMovie, CanonicalKey: "movie:other:2025"}}
+	if shouldPreserveExistingAssetBinding(diffKey, baseEx, false) {
+		t.Fatal("must reject changed canonical key against SourceKey")
+	}
+	mergedEx := baseEx
+	mergedEx.ItemCanonicalKey = "movie:target:2021"
+	mergedEx.SourceKey = ""
+	if shouldPreserveExistingAssetBinding(sameWork, mergedEx, true) {
+		t.Fatal("must reject unsplit binding when a separate active item exists for parsed canonical key")
+	}
+	if !shouldPreserveExistingAssetBinding(sameWork, mergedEx, false) {
+		t.Fatal("expected merged item binding to be preserved when source item was deleted")
 	}
 }

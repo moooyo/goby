@@ -14,17 +14,21 @@ import (
 )
 
 var (
-	_ Queue          = (*PGQueue)(nil)
-	_ BatchEnqueuer  = (*PGQueue)(nil)
-	_ PrunableQueue  = (*PGQueue)(nil)
-	_ PayloadUpdater = (*PGQueue)(nil)
-	_ Queue          = (*MemoryQueue)(nil)
-	_ BatchEnqueuer  = (*MemoryQueue)(nil)
-	_ PrunableQueue  = (*MemoryQueue)(nil)
-	_ PayloadUpdater = (*MemoryQueue)(nil)
+	_ Queue           = (*PGQueue)(nil)
+	_ BatchEnqueuer   = (*PGQueue)(nil)
+	_ TxBatchEnqueuer = (*PGQueue)(nil)
+	_ PrunableQueue   = (*PGQueue)(nil)
+	_ PayloadUpdater  = (*PGQueue)(nil)
+	_ Queue           = (*MemoryQueue)(nil)
+	_ BatchEnqueuer   = (*MemoryQueue)(nil)
+	_ PrunableQueue   = (*MemoryQueue)(nil)
+	_ PayloadUpdater  = (*MemoryQueue)(nil)
 )
 
-const maintenanceBatchLimit = 500
+const (
+	maintenanceBatchLimit = 500
+	maxEnqueueBatchRows   = 4096
+)
 
 const (
 	pgEnqueueSQL = `
@@ -257,54 +261,132 @@ type BatchEnqueuer interface {
 	EnqueueBatch(ctx context.Context, reqs []EnqueueRequest) (int, error)
 }
 
-// EnqueueBatch inserts a slice of deduplicated jobs in one UNNEST statement.
-func (q *PGQueue) EnqueueBatch(ctx context.Context, reqs []EnqueueRequest) (int, error) {
+// TxBatchEnqueuer is an optional extension implemented by PostgreSQL-backed
+// queues that can enqueue a batch of jobs inside a caller-managed transaction
+// so domain writes and required background work commit atomically.
+type TxBatchEnqueuer interface {
+	EnqueueBatchTx(ctx context.Context, tx pgx.Tx, reqs []EnqueueRequest) (int, error)
+}
+
+type pgExecer interface {
+	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
+}
+
+type enqueueBatchColumns struct {
+	kinds     []string
+	keys      []string
+	prios     []int16
+	payloads  []string
+	maxAtts   []int
+	runAfters []*time.Time
+}
+
+func prepareEnqueueBatchColumns(reqs []EnqueueRequest) (enqueueBatchColumns, error) {
 	if len(reqs) == 0 {
-		return 0, nil
+		return enqueueBatchColumns{}, nil
 	}
-	kinds := make([]string, len(reqs))
-	keys := make([]string, len(reqs))
-	prios := make([]int16, len(reqs))
-	payloads := make([]string, len(reqs))
-	maxAtts := make([]int, len(reqs))
-	runAfters := make([]*time.Time, len(reqs))
-	for i, req := range reqs {
+	type dedupKey struct {
+		kind        string
+		resourceKey string
+	}
+	seen := make(map[dedupKey]struct{}, len(reqs))
+	cols := enqueueBatchColumns{
+		kinds:     make([]string, 0, len(reqs)),
+		keys:      make([]string, 0, len(reqs)),
+		prios:     make([]int16, 0, len(reqs)),
+		payloads:  make([]string, 0, len(reqs)),
+		maxAtts:   make([]int, 0, len(reqs)),
+		runAfters: make([]*time.Time, 0, len(reqs)),
+	}
+	for _, req := range reqs {
 		if req.Kind == "" || req.ResourceKey == "" {
-			return 0, errors.New("jobs: kind and resource_key are required")
+			return enqueueBatchColumns{}, errors.New("jobs: kind and resource_key are required")
 		}
-		kinds[i] = req.Kind
-		keys[i] = req.ResourceKey
-		if req.Priority == 0 {
-			prios[i] = 100
-		} else {
-			prios[i] = req.Priority
+		dk := dedupKey{kind: req.Kind, resourceKey: req.ResourceKey}
+		if _, dup := seen[dk]; dup {
+			continue
 		}
-		if req.MaxAttempts <= 0 {
-			maxAtts[i] = 5
-		} else {
-			maxAtts[i] = req.MaxAttempts
+		seen[dk] = struct{}{}
+
+		prio := req.Priority
+		if prio == 0 {
+			prio = 100
 		}
+		maxAtt := req.MaxAttempts
+		if maxAtt <= 0 {
+			maxAtt = 5
+		}
+		var runAfter *time.Time
 		if !req.RunAfter.IsZero() {
 			ts := req.RunAfter.UTC()
-			runAfters[i] = &ts
+			runAfter = &ts
 		}
+		payload := `{}`
 		if req.Payload != nil {
 			raw, err := json.Marshal(req.Payload)
 			if err != nil {
-				return 0, err
+				return enqueueBatchColumns{}, err
 			}
-			payloads[i] = string(raw)
-		} else {
-			payloads[i] = `{}`
+			payload = string(raw)
 		}
+		cols.kinds = append(cols.kinds, req.Kind)
+		cols.keys = append(cols.keys, req.ResourceKey)
+		cols.prios = append(cols.prios, prio)
+		cols.payloads = append(cols.payloads, payload)
+		cols.maxAtts = append(cols.maxAtts, maxAtt)
+		cols.runAfters = append(cols.runAfters, runAfter)
 	}
-	tag, err := q.pool.Exec(ctx, pgEnqueueBatchSQL,
-		kinds, keys, prios, payloads, maxAtts, runAfters,
-	)
+	return cols, nil
+}
+
+func enqueueBatchExec(ctx context.Context, execer pgExecer, reqs []EnqueueRequest) (int, error) {
+	if len(reqs) == 0 {
+		return 0, nil
+	}
+	if execer == nil {
+		return 0, errors.New("jobs: nil pg execer")
+	}
+	cols, err := prepareEnqueueBatchColumns(reqs)
 	if err != nil {
 		return 0, err
 	}
-	return int(tag.RowsAffected()), nil
+	total := 0
+	for start := 0; start < len(cols.kinds); start += maxEnqueueBatchRows {
+		end := min(start+maxEnqueueBatchRows, len(cols.kinds))
+		tag, err := execer.Exec(ctx, pgEnqueueBatchSQL,
+			cols.kinds[start:end],
+			cols.keys[start:end],
+			cols.prios[start:end],
+			cols.payloads[start:end],
+			cols.maxAtts[start:end],
+			cols.runAfters[start:end],
+		)
+		if err != nil {
+			return total, err
+		}
+		total += int(tag.RowsAffected())
+	}
+	return total, nil
+}
+
+// EnqueueBatchTx inserts a slice of deduplicated jobs inside tx using bounded
+// PostgreSQL UNNEST statements.
+func EnqueueBatchTx(ctx context.Context, tx pgx.Tx, reqs []EnqueueRequest) (int, error) {
+	return enqueueBatchExec(ctx, tx, reqs)
+}
+
+// EnqueueBatch inserts a slice of deduplicated jobs in bounded UNNEST statements.
+func (q *PGQueue) EnqueueBatch(ctx context.Context, reqs []EnqueueRequest) (int, error) {
+	if q == nil || q.pool == nil {
+		return 0, errors.New("jobs: nil pg pool")
+	}
+	return enqueueBatchExec(ctx, q.pool, reqs)
+}
+
+// EnqueueBatchTx inserts a slice of deduplicated jobs inside an existing
+// PostgreSQL transaction so catalog writes and job registration commit atomically.
+func (q *PGQueue) EnqueueBatchTx(ctx context.Context, tx pgx.Tx, reqs []EnqueueRequest) (int, error) {
+	return EnqueueBatchTx(ctx, tx, reqs)
 }
 
 // ClaimNext atomically claims the highest-priority runnable job using SKIP LOCKED

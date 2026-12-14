@@ -4,20 +4,18 @@ use std::ptr;
 use goby_audio::{AudioPipe, FileIdentity};
 use goby_helper_wire::JobStartPayload;
 use goby_libav::{ffi, AvCodecCtx, AvFormatInput};
-use goby_placebo::{AssOverlayRenderer, RenderRequest};
+use goby_placebo::{AssOverlayRenderer, OutputPoolKey, OutputPoolKind, RenderRequest};
 
-use crate::hw::HwDecodeOpaque;
+use crate::hw::{HwDecodeOpaque, PersistentHwState};
+use crate::video::verify_placebo_codec_ctx_agreement;
 
 /// Warm direct `libplacebo` video rendering state preserved inside
 /// `CachedStreamSession` across consecutive seeks, replacing the legacy
 /// 26-field `CachedVideoGraph` and 22-field `VideoGraphKey`.
 pub struct CachedPlaceboVideoState {
     pub req: RenderRequest,
-    pub dst_w: i32,
-    pub dst_h: i32,
-    pub dst_sw_fmt: ffi::AVPixelFormat,
+    pub output_key: OutputPoolKey,
     pub dst_sar: ffi::AVRational,
-    pub dst_is_hw: bool,
     pub ass: Option<AssOverlayRenderer>,
 }
 
@@ -159,6 +157,7 @@ pub struct CachedStreamSession {
     pub venc_name: &'static str,
     pub venc_use_hw: bool,
     pub dec_frames_epoch: u64,
+    pub pl_output_pool_epoch: u64,
     pub audio: AudioPipe,
     pub vdec_ctx: AvCodecCtx,
     pub vidx: i32,
@@ -168,16 +167,41 @@ pub struct CachedStreamSession {
 }
 
 impl CachedStreamSession {
-    /// Returns true if this cached session matches `key` and its decoder
-    /// hardware frames epoch is still current.
-    pub fn matches(&self, key: &StreamSessionKey, current_dec_epoch: u64) -> bool {
-        self.key == *key
-            && self.dec_frames_epoch == current_dec_epoch
-            && self.ifmt.is_seekable()
-            && !self.in_vstream.is_null()
-            && self.placebo.is_some()
-            && self.venc_ctx.is_some()
-            && self.audio.can_reuse_for_session()
+    /// Returns true if this cached session matches `key`, its decoder and
+    /// placebo output pool epochs are current, and its typed output pool,
+    /// active hardware device, and open video encoder agree.
+    pub fn matches(&self, key: &StreamSessionKey, hw: &PersistentHwState) -> bool {
+        if self.key != *key
+            || self.dec_frames_epoch != hw.dec_frames_epoch()
+            || self.pl_output_pool_epoch != hw.pl_output_pool_epoch()
+            || !self.ifmt.is_seekable()
+            || self.in_vstream.is_null()
+            || !self.audio.can_reuse_for_session()
+        {
+            return false;
+        }
+        let Some(ref placebo) = self.placebo else {
+            return false;
+        };
+        let Some(ref venc_ctx) = self.venc_ctx else {
+            return false;
+        };
+        if OutputPoolKind::from_encode_backend(&key.encode_backend) != Some(placebo.output_key.kind)
+        {
+            return false;
+        }
+        if self.venc_use_hw != placebo.output_key.kind.is_hardware() {
+            return false;
+        }
+        unsafe {
+            verify_placebo_codec_ctx_agreement(
+                &placebo.output_key,
+                hw,
+                self.venc_name,
+                venc_ctx.as_ptr(),
+            )
+            .is_ok()
+        }
     }
 
     /// Re-attaches a fresh output `AVFormatContext` stream 0 (video) from the

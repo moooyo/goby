@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/kernel/probe"
 	"github.com/moooyo/goby/internal/platform/pg"
 )
@@ -111,10 +112,14 @@ func ExpandMultiEpisodeParsed(parsed ParsedMedia, ep int) ParsedMedia {
 }
 
 var (
-	_ Repository              = (*PGRepository)(nil)
-	_ RelocationRepository    = (*PGRepository)(nil)
-	_ SidecarDigestRepository = (*PGRepository)(nil)
-	_ AssetProbeRepository    = (*PGRepository)(nil)
+	_ Repository                    = (*PGRepository)(nil)
+	_ RelocationRepository          = (*PGRepository)(nil)
+	_ ScopedAssetRepository         = (*PGRepository)(nil)
+	_ JobSyncRepository             = (*PGRepository)(nil)
+	_ AtomicJobRepository           = (*PGRepository)(nil)
+	_ SidecarDigestRepository       = (*PGRepository)(nil)
+	_ AtomicSidecarDigestRepository = (*PGRepository)(nil)
+	_ AssetProbeRepository          = (*PGRepository)(nil)
 )
 
 // PGRepository implements Repository against the RFC v1.2 PostgreSQL 17 schema
@@ -128,6 +133,24 @@ func NewPGRepository(pool *pgxpool.Pool) *PGRepository {
 	return &PGRepository{pool: pool}
 }
 
+func scanExistingAssetRows(rows pgx.Rows) (map[string]ExistingAsset, error) {
+	existing := make(map[string]ExistingAsset)
+	for rows.Next() {
+		var a ExistingAsset
+		if err := rows.Scan(
+			&a.AssetID, &a.ItemID, &a.RelPath, &a.FileSize, &a.MtimeNS, &a.ETag,
+			&a.MediaRevision, &a.JobsRevision, &a.Fingerprint, &a.Status, &a.SidecarDigest,
+		); err != nil {
+			return nil, err
+		}
+		existing[a.RelPath] = a
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return existing, nil
+}
+
 // LoadExistingAssets loads active media_assets (and missing assets with a
 // non-empty fingerprint for cross-scan rename relocation) for libraryID keyed
 // by rel_path so Scanner can skip unchanged files and match moves in O(1).
@@ -137,7 +160,8 @@ func (r *PGRepository) LoadExistingAssets(ctx context.Context, libraryID int64) 
 	}
 
 	rows, err := r.pool.Query(ctx, `
-		SELECT a.id, COALESCE(v.item_id, 0), a.rel_path, a.file_size, a.mtime_ns, a.media_revision, a.fingerprint, a.status, a.sidecar_digest
+		SELECT a.id, COALESCE(v.item_id, 0), a.rel_path, a.file_size, a.mtime_ns, a.etag,
+		       a.media_revision, a.jobs_revision, a.fingerprint, a.status, a.sidecar_digest
 		FROM media_assets a
 		LEFT JOIN media_versions v ON v.id = a.version_id
 		WHERE a.library_id = $1
@@ -148,22 +172,114 @@ func (r *PGRepository) LoadExistingAssets(ctx context.Context, libraryID int64) 
 		return nil, err
 	}
 	defer rows.Close()
+	return scanExistingAssetRows(rows)
+}
 
-	existing := make(map[string]ExistingAsset)
-	for rows.Next() {
-		var a ExistingAsset
-		if err := rows.Scan(
-			&a.AssetID, &a.ItemID, &a.RelPath, &a.FileSize, &a.MtimeNS,
-			&a.MediaRevision, &a.Fingerprint, &a.Status, &a.SidecarDigest,
-		); err != nil {
-			return nil, err
-		}
-		existing[a.RelPath] = a
+// LoadExistingAssetsByPrefix loads only media_assets matching prefix (exact path
+// or subdirectory children) using the byte-ordered (library_id, rel_path COLLATE "C")
+// index so prefix-scoped scans keep memory proportional to the prefix instead of
+// the full library.
+func (r *PGRepository) LoadExistingAssetsByPrefix(ctx context.Context, libraryID int64, prefix string) (map[string]ExistingAsset, error) {
+	if r == nil || r.pool == nil {
+		return nil, errors.New("ingest: nil pg pool")
 	}
-	if err := rows.Err(); err != nil {
+	cleanPrefix := normalizeRelPath(prefix)
+	if cleanPrefix == "" {
+		return r.LoadExistingAssets(ctx, libraryID)
+	}
+	rangeLow := cleanPrefix + "/"
+	rangeHigh := cleanPrefix + "0"
+
+	rows, err := r.pool.Query(ctx, `
+		SELECT a.id, COALESCE(v.item_id, 0), a.rel_path, a.file_size, a.mtime_ns, a.etag,
+		       a.media_revision, a.jobs_revision, a.fingerprint, a.status, a.sidecar_digest
+		FROM media_assets a
+		LEFT JOIN media_versions v ON v.id = a.version_id
+		WHERE a.library_id = $1
+		  AND (
+		      a.rel_path COLLATE "C" = $2
+		      OR (a.rel_path COLLATE "C" >= $3 AND a.rel_path COLLATE "C" < $4)
+		  )
+		  AND (a.status = 'active' OR (a.status = 'missing' AND a.fingerprint <> ''))`,
+		libraryID, cleanPrefix, rangeLow, rangeHigh,
+	)
+	if err != nil {
 		return nil, err
 	}
-	return existing, nil
+	defer rows.Close()
+	return scanExistingAssetRows(rows)
+}
+
+// LoadRelocationCandidates resolves cross-directory move/rename candidates in
+// bounded batches using the partial (library_id, fingerprint) index.
+func (r *PGRepository) LoadRelocationCandidates(ctx context.Context, libraryID int64, keys []FingerprintSizeKey) ([]ExistingAsset, error) {
+	if r == nil || r.pool == nil {
+		return nil, errors.New("ingest: nil pg pool")
+	}
+	if len(keys) == 0 {
+		return nil, nil
+	}
+
+	seen := make(map[fpSizeKey]struct{}, len(keys))
+	dedup := make([]FingerprintSizeKey, 0, len(keys))
+	for _, k := range keys {
+		if k.Fingerprint == "" || k.FileSize < 0 {
+			continue
+		}
+		dk := fpSizeKey{fingerprint: k.Fingerprint, fileSize: k.FileSize}
+		if _, dup := seen[dk]; dup {
+			continue
+		}
+		seen[dk] = struct{}{}
+		dedup = append(dedup, k)
+	}
+	if len(dedup) == 0 {
+		return nil, nil
+	}
+
+	out := make([]ExistingAsset, 0, len(dedup))
+	for start := 0; start < len(dedup); start += maxBulkUnnestRows {
+		chunk := dedup[start:min(start+maxBulkUnnestRows, len(dedup))]
+		fps := make([]string, len(chunk))
+		sizes := make([]int64, len(chunk))
+		for i, k := range chunk {
+			fps[i] = k.Fingerprint
+			sizes[i] = k.FileSize
+		}
+		rows, err := r.pool.Query(ctx, `
+			SELECT a.id, COALESCE(v.item_id, 0), a.rel_path, a.file_size, a.mtime_ns, a.etag,
+			       a.media_revision, a.jobs_revision, a.fingerprint, a.status, a.sidecar_digest
+			FROM unnest($2::text[], $3::bigint[]) AS u(fp, fs)
+			JOIN media_assets a
+			  ON a.library_id = $1
+			 AND a.fingerprint = u.fp
+			 AND a.file_size = u.fs
+			LEFT JOIN media_versions v ON v.id = a.version_id
+			WHERE a.fingerprint <> ''
+			  AND a.status IN ('active', 'missing')`,
+			libraryID, fps, sizes,
+		)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var a ExistingAsset
+			if err := rows.Scan(
+				&a.AssetID, &a.ItemID, &a.RelPath, &a.FileSize, &a.MtimeNS, &a.ETag,
+				&a.MediaRevision, &a.JobsRevision, &a.Fingerprint, &a.Status, &a.SidecarDigest,
+			); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out = append(out, a)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+	}
+	return out, nil
 }
 
 type versionCacheKey struct {
@@ -176,29 +292,56 @@ type versionCacheKey struct {
 // media_streams, media_markers, container_item_counts, library_item_counts, and
 // search_outbox in a single MVCC transaction via the unified bulk UNNEST pipeline.
 func (r *PGRepository) UpsertBatch(ctx context.Context, libraryID int64, batch IngestBatch) ([]UpsertedRecord, error) {
+	records, _, err := r.upsertBatchInternal(ctx, libraryID, batch, nil, nil)
+	return records, err
+}
+
+// UpsertBatchWithQueue atomically commits batch and enqueues the derived
+// background jobs inside the same PostgreSQL transaction whenever queue
+// implements jobs.TxBatchEnqueuer.
+func (r *PGRepository) UpsertBatchWithQueue(
+	ctx context.Context,
+	libraryID int64,
+	batch IngestBatch,
+	queue jobs.Queue,
+	buildJobs func(records []UpsertedRecord) []jobs.EnqueueRequest,
+) ([]UpsertedRecord, int, error) {
+	txEnq, ok := queue.(jobs.TxBatchEnqueuer)
+	if !ok {
+		return nil, 0, errors.New("ingest: queue does not support transactional batch enqueue")
+	}
+	return r.upsertBatchInternal(ctx, libraryID, batch, txEnq, buildJobs)
+}
+
+func (r *PGRepository) upsertBatchInternal(
+	ctx context.Context,
+	libraryID int64,
+	batch IngestBatch,
+	txEnq jobs.TxBatchEnqueuer,
+	buildJobs func(records []UpsertedRecord) []jobs.EnqueueRequest,
+) ([]UpsertedRecord, int, error) {
 	if r == nil || r.pool == nil {
-		return nil, errors.New("ingest: nil pg pool")
+		return nil, 0, errors.New("ingest: nil pg pool")
 	}
 	if len(batch.Assets) == 0 && len(batch.MissingPaths) == 0 {
-		return nil, nil
+		return nil, 0, nil
 	}
-
-	graph := buildIngestBatchGraph(batch.Assets)
 
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	countDeltas := make(map[pg.LibraryCountKey]int)
-	affectedItemIDs := make([]int64, 0, len(graph.items))
+	affectedItemIDs := make([]int64, 0, len(batch.Assets))
 
+	markJobsSynced := txEnq != nil
 	var records []UpsertedRecord
-	if len(graph.entries) > 0 {
-		records, err = r.upsertGraphBulkTx(ctx, tx, libraryID, graph, countDeltas, &affectedItemIDs)
+	if len(batch.Assets) > 0 {
+		records, err = r.upsertAssetsBulkTx(ctx, tx, libraryID, batch.Assets, markJobsSynced, countDeltas, &affectedItemIDs)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 	}
 
@@ -211,14 +354,14 @@ func (r *PGRepository) UpsertBatch(ctx context.Context, libraryID int64, batch I
 	if len(batch.MissingPaths) > 0 {
 		_, missingItemIDs, missingAssetIDs, err := markMissingAssetsTx(ctx, tx, libraryID, batch.MissingPaths)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		affectedItemIDs = append(affectedItemIDs, missingItemIDs...)
 		affectedAssetIDs = append(affectedAssetIDs, missingAssetIDs...)
 	}
 
 	if err := pg.ApplyLibraryItemCountDeltasTx(ctx, tx, countDeltas); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if len(affectedItemIDs) > 0 {
 		if err := pg.RecordCatalogOutboxTx(ctx, tx, pg.CatalogOutboxRecord{
@@ -227,7 +370,7 @@ func (r *PGRepository) UpsertBatch(ctx context.Context, libraryID int64, batch I
 			ItemIDs:   affectedItemIDs,
 			AssetIDs:  affectedAssetIDs,
 		}); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 	} else if len(affectedAssetIDs) > 0 {
 		if err := pg.RecordCatalogOutboxTx(ctx, tx, pg.CatalogOutboxRecord{
@@ -235,14 +378,62 @@ func (r *PGRepository) UpsertBatch(ctx context.Context, libraryID int64, batch I
 			LibraryID: libraryID,
 			AssetIDs:  affectedAssetIDs,
 		}); err != nil {
-			return nil, err
+			return nil, 0, err
+		}
+	}
+
+	enqueued := 0
+	if txEnq != nil && buildJobs != nil {
+		pendingJobs := buildJobs(records)
+		if len(pendingJobs) > 0 {
+			inserted, err := txEnq.EnqueueBatchTx(ctx, tx, pendingJobs)
+			if err != nil {
+				return nil, 0, err
+			}
+			enqueued = inserted
 		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return records, nil
+	return records, enqueued, nil
+}
+
+// MarkJobsSynced records that derived background jobs have been durably
+// registered for each asset revision in acks.
+func (r *PGRepository) MarkJobsSynced(ctx context.Context, libraryID int64, acks []JobSyncAck) error {
+	if r == nil || r.pool == nil {
+		return errors.New("ingest: nil pg pool")
+	}
+	if len(acks) == 0 {
+		return nil
+	}
+	sorted := make([]JobSyncAck, len(acks))
+	copy(sorted, acks)
+	sort.Slice(sorted, func(i, j int) bool {
+		return sorted[i].AssetID < sorted[j].AssetID
+	})
+	for start := 0; start < len(sorted); start += maxBulkUnnestRows {
+		chunk := sorted[start:min(start+maxBulkUnnestRows, len(sorted))]
+		assetIDs := make([]int64, len(chunk))
+		revs := make([]int32, len(chunk))
+		for i, a := range chunk {
+			assetIDs[i] = a.AssetID
+			revs[i] = a.MediaRevision
+		}
+		if _, err := r.pool.Exec(ctx, `
+			UPDATE media_assets AS a
+			SET jobs_revision = GREATEST(a.jobs_revision, u.rev),
+			    updated_at    = now()
+			FROM unnest($2::bigint[], $3::integer[]) AS u(asset_id, rev)
+			WHERE a.id = u.asset_id AND a.library_id = $1`,
+			libraryID, assetIDs, revs,
+		); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func markMissingAssetsTx(ctx context.Context, tx pgx.Tx, libraryID int64, relPaths []string) (int, []int64, []int64, error) {
@@ -349,10 +540,14 @@ func (r *PGRepository) RelocateAssets(ctx context.Context, libraryID int64, move
 	assetIDs := make([]int64, len(sortedMoves))
 	newPaths := make([]string, len(sortedMoves))
 	mtimes := make([]int64, len(sortedMoves))
+	etags := make([]string, len(sortedMoves))
+	sourceKeys := make([]string, len(sortedMoves))
 	for i, m := range sortedMoves {
 		assetIDs[i] = m.AssetID
 		newPaths[i] = m.NewRelPath
 		mtimes[i] = m.MtimeNS
+		etags[i] = m.ETag
+		sourceKeys[i] = m.SourceKey
 	}
 
 	tx, err := r.pool.Begin(ctx)
@@ -374,9 +569,11 @@ func (r *PGRepository) RelocateAssets(ctx context.Context, libraryID int64, move
 			UPDATE media_assets AS a
 			SET rel_path   = u.new_rel_path,
 			    mtime_ns   = u.mtime_ns,
+			    etag       = u.etag,
+			    source_key = COALESCE(NULLIF(u.source_key, ''), a.source_key),
 			    status     = 'active',
 			    updated_at = now()
-			FROM unnest($2::bigint[], $3::text[], $4::bigint[]) AS u(asset_id, new_rel_path, mtime_ns)
+			FROM unnest($2::bigint[], $3::text[], $4::bigint[], $5::text[], $6::text[]) AS u(asset_id, new_rel_path, mtime_ns, etag, source_key)
 			JOIN prev p ON p.id = u.asset_id
 			WHERE a.id = u.asset_id
 			  AND a.library_id = $1
@@ -395,7 +592,7 @@ func (r *PGRepository) RelocateAssets(ctx context.Context, libraryID int64, move
 		SELECT item_id, version_id, asset_id, rel_path, media_revision, status_changed
 		FROM affected
 		ORDER BY asset_id ASC, version_id ASC, item_id ASC`,
-		libraryID, assetIDs, newPaths, mtimes,
+		libraryID, assetIDs, newPaths, mtimes, etags, sourceKeys,
 	)
 	if err != nil {
 		return nil, err
@@ -468,6 +665,74 @@ func (r *PGRepository) UpdateSidecarDigests(ctx context.Context, libraryID int64
 	if len(updates) == 0 {
 		return nil
 	}
+	assetIDs, digests := prepareSidecarDigestColumns(updates)
+	_, err := r.pool.Exec(ctx, `
+		UPDATE media_assets AS a
+		SET sidecar_digest = u.digest,
+		    updated_at = now()
+		FROM unnest($2::bigint[], $3::text[]) AS u(asset_id, digest)
+		WHERE a.id = u.asset_id AND a.library_id = $1`,
+		libraryID, assetIDs, digests,
+	)
+	return err
+}
+
+// UpdateSidecarDigestsWithQueue atomically persists sidecar digests and enqueues
+// sidecar jobs inside a single PostgreSQL transaction.
+func (r *PGRepository) UpdateSidecarDigestsWithQueue(
+	ctx context.Context,
+	libraryID int64,
+	updates []SidecarDigestUpdate,
+	queue jobs.Queue,
+	reqs []jobs.EnqueueRequest,
+) (int, error) {
+	if r == nil || r.pool == nil {
+		return 0, errors.New("ingest: nil pg pool")
+	}
+	txEnq, ok := queue.(jobs.TxBatchEnqueuer)
+	if !ok {
+		return 0, errors.New("ingest: queue does not support transactional batch enqueue")
+	}
+	if len(updates) == 0 && len(reqs) == 0 {
+		return 0, nil
+	}
+
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if len(updates) > 0 {
+		assetIDs, digests := prepareSidecarDigestColumns(updates)
+		if _, err := tx.Exec(ctx, `
+			UPDATE media_assets AS a
+			SET sidecar_digest = u.digest,
+			    updated_at = now()
+			FROM unnest($2::bigint[], $3::text[]) AS u(asset_id, digest)
+			WHERE a.id = u.asset_id AND a.library_id = $1`,
+			libraryID, assetIDs, digests,
+		); err != nil {
+			return 0, err
+		}
+	}
+
+	enqueued := 0
+	if len(reqs) > 0 {
+		inserted, err := txEnq.EnqueueBatchTx(ctx, tx, reqs)
+		if err != nil {
+			return 0, err
+		}
+		enqueued = inserted
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return 0, err
+	}
+	return enqueued, nil
+}
+
+func prepareSidecarDigestColumns(updates []SidecarDigestUpdate) ([]int64, []string) {
 	sorted := make([]SidecarDigestUpdate, len(updates))
 	copy(sorted, updates)
 	sort.Slice(sorted, func(i, j int) bool {
@@ -479,15 +744,7 @@ func (r *PGRepository) UpdateSidecarDigests(ctx context.Context, libraryID int64
 		assetIDs[i] = u.AssetID
 		digests[i] = u.SidecarDigest
 	}
-	_, err := r.pool.Exec(ctx, `
-		UPDATE media_assets AS a
-		SET sidecar_digest = u.digest,
-		    updated_at = now()
-		FROM unnest($2::bigint[], $3::text[]) AS u(asset_id, digest)
-		WHERE a.id = u.asset_id AND a.library_id = $1`,
-		libraryID, assetIDs, digests,
-	)
-	return err
+	return assetIDs, digests
 }
 
 func normalizeExternalIDs(raw map[string]string) map[string]string {

@@ -18,7 +18,7 @@ type VideoVariantSpec struct {
 // AudioTrackSpec describes one playable audio track in a CMAF stream manifest.
 type AudioTrackSpec struct {
 	Index       int
-	Codec       string       // RFC 6381 codec string (e.g. "mp4a.40.2", "opus", "fLaC")
+	Codec       string // RFC 6381 codec string (e.g. "mp4a.40.2", "opus", "fLaC")
 	Channels    int
 	Language    string
 	Title       string
@@ -253,12 +253,11 @@ func BuildVideoVariantLadder(desc AssetDescriptor, plan MediaPlan) []VideoVarian
 // under plan and client capability constraints, assigning each track its RFC 6381
 // codec string, delivery tier, channel count, and transcode profile token.
 func FilterCMAFAudioTracks(desc AssetDescriptor, plan MediaPlan, client ClientCapability) []AudioTrackSpec {
-	clientAudioSet := make(map[string]struct{}, len(client.AudioCodecs))
-	for _, c := range client.AudioCodecs {
-		clientAudioSet[strings.ToLower(strings.TrimSpace(c))] = struct{}{}
-	}
-	maxCh := client.MaxAudioChannels
-	targetAudioCodec := strings.ToLower(strings.TrimSpace(plan.TargetAudioCodec))
+	hasOutputAudioList := len(client.TranscodeAudioCodecs) > 0 ||
+		len(client.AudioCodecs) > 0 ||
+		len(client.DirectPlayProfiles) > 0
+
+	targetAudioCodec := normalize(plan.TargetAudioCodec)
 	if targetAudioCodec == "" || targetAudioCodec == "copy" {
 		targetAudioCodec = "aac"
 	}
@@ -267,17 +266,24 @@ func FilterCMAFAudioTracks(desc AssetDescriptor, plan MediaPlan, client ClientCa
 		targetCh = 2
 	}
 
+	transcodeAudioCodec, hasTranscodeAudioCodec := resolveTranscodeAudioCodec(plan, client)
+	canCopyInTranscode := !plan.HasSubWindow && !plan.DisableAudioReuse &&
+		!plan.ForceTranscode &&
+		isCMAFIndexable(desc.Container) &&
+		allowDirectStream(client)
+
 	tracks := make([]AudioTrackSpec, 0, len(desc.AudioStreams))
 	for _, st := range desc.AudioStreams {
 		idx := st.Index
-		srcCodec := strings.ToLower(strings.TrimSpace(st.Codec))
+		srcCodec := normalize(st.Codec)
 		srcCh := st.Channels
 		if srcCh <= 0 {
 			srcCh = 2
 		}
-		_, clientSupportsSrc := clientAudioSet[srcCodec]
+		clientSupportsSrc := !hasOutputAudioList || clientSupportsOutputAudioCodec(client, srcCodec)
+		maxCh := effectiveOutputMaxAudioChannels(client, srcCodec)
 		canRemuxTrack := IsCMAFRemuxableAudioCodec(srcCodec) &&
-			(len(clientAudioSet) == 0 || clientSupportsSrc) &&
+			clientSupportsSrc &&
 			(maxCh <= 0 || srcCh <= maxCh)
 		canWasmRawTrack := !canRemuxTrack &&
 			clientSupportsWasmAudioCodec(client, srcCodec) &&
@@ -324,16 +330,50 @@ func FilterCMAFAudioTracks(desc AssetDescriptor, plan MediaPlan, client ClientCa
 			}
 
 		case TierWindowTranscode:
-			ch := min(srcCh, targetCh)
+			if canCopyInTranscode && canRemuxTrack {
+				spec.Codec = RFC6381AudioCodec(srcCodec)
+				spec.Channels = srcCh
+				spec.Tier = TierCMAFRemux
+				tracks = append(tracks, spec)
+				continue
+			}
+			if !hasTranscodeAudioCodec {
+				continue
+			}
+			ch := srcCh
+			if plan.AudioAction != TrackActionCopy && plan.TargetChannels > 0 && ch > targetCh {
+				ch = targetCh
+			}
+			if outMaxCh := effectiveOutputMaxAudioChannels(client, transcodeAudioCodec); outMaxCh > 0 && ch > outMaxCh {
+				ch = outMaxCh
+			}
 			if ch <= 0 {
 				ch = 2
 			}
-			spec.Codec = RFC6381AudioCodec(targetAudioCodec)
+			spec.Codec = RFC6381AudioCodec(transcodeAudioCodec)
 			spec.Channels = ch
 			spec.Tier = TierWindowTranscode
-			spec.ProfileHash = EncodeAudioProfileToken(targetAudioCodec, ch, idx)
+			spec.ProfileHash = EncodeAudioProfileToken(transcodeAudioCodec, ch, idx)
 			tracks = append(tracks, spec)
 		}
 	}
 	return tracks
+}
+
+func resolveTranscodeAudioCodec(plan MediaPlan, client ClientCapability) (string, bool) {
+	if plan.AudioProfileHash != "" {
+		if ap, ok := DecodeProfileToken(plan.AudioProfileHash); ok {
+			if ap.AudioCodec == "aac" || ap.AudioCodec == "opus" {
+				return ap.AudioCodec, true
+			}
+		}
+	}
+	if enc, ok := pickTargetAudioCodec(client); ok {
+		return enc, true
+	}
+	tc := normalize(plan.TargetAudioCodec)
+	if tc == "aac" || tc == "opus" {
+		return tc, true
+	}
+	return "", false
 }

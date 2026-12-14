@@ -17,18 +17,27 @@ type memoryEntry struct {
 	modTime time.Time
 }
 
+type memoryPin struct {
+	expiresAt time.Time
+	keys      map[string]struct{}
+}
+
 // MemoryStore is a thread-safe in-memory Store with an injectable clock for
 // deterministic unit and GC tests.
 type MemoryStore struct {
 	mu           sync.RWMutex
 	blobs        map[string]memoryEntry
+	pins         map[uint64]memoryPin
+	nextPinID    uint64
 	maxBlobBytes int64
 	now          func() time.Time
 }
 
 var (
-	_ Store              = (*MemoryStore)(nil)
-	_ ConditionalDeleter = (*MemoryStore)(nil)
+	_ Store                 = (*MemoryStore)(nil)
+	_ ConditionalDeleter    = (*MemoryStore)(nil)
+	_ GCPinner              = (*MemoryStore)(nil)
+	_ conditionalPinDeleter = (*MemoryStore)(nil)
 )
 
 // NewMemoryStore creates a new thread-safe in-memory blob store.
@@ -36,6 +45,7 @@ func NewMemoryStore(opts ...Option) *MemoryStore {
 	cfg := resolveConfig(opts)
 	return &MemoryStore{
 		blobs:        make(map[string]memoryEntry),
+		pins:         make(map[uint64]memoryPin),
 		maxBlobBytes: cfg.MaxBlobBytes,
 		now:          cfg.Now,
 	}
@@ -177,6 +187,105 @@ func (s *MemoryStore) DeleteIfOlderThan(ctx context.Context, key string, cutoff 
 	}
 	delete(s.blobs, key)
 	return true, nil
+}
+
+type memoryPinHandle struct {
+	store *MemoryStore
+	id    uint64
+}
+
+func (h *memoryPinHandle) Release(_ context.Context) error {
+	if h == nil || h.store == nil || h.id == 0 {
+		return nil
+	}
+	h.store.mu.Lock()
+	delete(h.store.pins, h.id)
+	h.store.mu.Unlock()
+	return nil
+}
+
+// PinKeys pins keys against MarkAndSweep until Released or until ttl elapses.
+func (s *MemoryStore) PinKeys(ctx context.Context, keys []string, ttl time.Duration) (GCPinHandle, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	norm := normalizePinKeys(keys)
+	if len(norm) == 0 {
+		return &memoryPinHandle{}, nil
+	}
+	keySet := make(map[string]struct{}, len(norm))
+	for _, k := range norm {
+		keySet[k] = struct{}{}
+	}
+	s.mu.Lock()
+	s.nextPinID++
+	id := s.nextPinID
+	s.pins[id] = memoryPin{
+		expiresAt: s.now().UTC().Add(resolvePinTTL(ttl)),
+		keys:      keySet,
+	}
+	s.mu.Unlock()
+	return &memoryPinHandle{store: s, id: id}, nil
+}
+
+// PinnedKeys returns all keys currently protected by unexpired pins and prunes
+// expired pin records.
+func (s *MemoryStore) PinnedKeys(ctx context.Context, now time.Time) (map[string]struct{}, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if now.IsZero() {
+		now = s.now().UTC()
+	} else {
+		now = now.UTC()
+	}
+	var out map[string]struct{}
+	for id, pin := range s.pins {
+		if !pin.expiresAt.After(now) {
+			delete(s.pins, id)
+			continue
+		}
+		if out == nil {
+			out = make(map[string]struct{}, len(pin.keys))
+		}
+		for k := range pin.keys {
+			out[k] = struct{}{}
+		}
+	}
+	return out, nil
+}
+
+func (s *MemoryStore) deleteIfOlderThanAndUnpinned(ctx context.Context, key string, cutoff, now time.Time) (bool, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, false, err
+	}
+	if !IsValidKey(key) {
+		return false, false, ErrInvalidKey
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	nowUTC := now.UTC()
+	for id, pin := range s.pins {
+		if !pin.expiresAt.After(nowUTC) {
+			delete(s.pins, id)
+			continue
+		}
+		if _, ok := pin.keys[key]; ok {
+			return false, true, nil
+		}
+	}
+	entry, ok := s.blobs[key]
+	if !ok {
+		return false, false, ErrNotFound
+	}
+	if !entry.modTime.Before(cutoff) {
+		return false, false, nil
+	}
+	delete(s.blobs, key)
+	return true, false, nil
 }
 
 // Walk snapshots all current blobs and invokes fn in lexicographical key order

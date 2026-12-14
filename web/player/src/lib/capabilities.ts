@@ -13,6 +13,8 @@ export interface CapabilityProbeEnv {
   readonly supportsMseHls?: boolean;
   readonly supportsNativeHls?: boolean;
   readonly supportsWasmAudio?: boolean;
+  readonly mseTypeSupported?: (mime: string) => boolean;
+  readonly maxAudioChannels?: number;
   readonly maxWidth?: number;
   readonly maxHeight?: number;
   readonly maxBitrateBps?: number;
@@ -72,15 +74,15 @@ function detectHdrDisplay(env: CapabilityProbeEnv): boolean {
   }
 }
 
-function defaultScreenDimension(axis: 'width' | 'height'): number | undefined {
-  const scr = (globalThis as { screen?: { width?: unknown; height?: unknown }; devicePixelRatio?: unknown }).screen;
-  const dprRaw = (globalThis as { devicePixelRatio?: unknown }).devicePixelRatio;
-  const dpr = typeof dprRaw === 'number' && Number.isFinite(dprRaw) && dprRaw > 0 ? Math.min(dprRaw, 2) : 1;
-  const raw = axis === 'width' ? scr?.width : scr?.height;
-  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
-    return Math.round(raw * dpr);
-  }
-  return undefined;
+function mediaTypeProbe(): CapabilityProbeEnv['mseTypeSupported'] {
+  const root = globalThis as typeof globalThis & { ManagedMediaSource?: typeof MediaSource };
+  const engines = [root.ManagedMediaSource, root.MediaSource].filter(
+    (engine): engine is typeof MediaSource => typeof engine?.isTypeSupported === 'function',
+  );
+  if (!engines.length) return undefined;
+  return (mime) => engines.some((engine) => {
+    try { return engine.isTypeSupported(mime); } catch { return false; }
+  });
 }
 
 export function buildClientCapability(env: CapabilityProbeEnv = {}): ClientCapability {
@@ -93,9 +95,8 @@ export function buildClientCapability(env: CapabilityProbeEnv = {}): ClientCapab
     containers.push('webm');
   }
 
-  const supportsMseHls =
-    env.supportsMseHls ??
-    typeof (globalThis as { MediaSource?: { isTypeSupported?: unknown } }).MediaSource?.isTypeSupported === 'function';
+  const mseProbe = env.mseTypeSupported ?? mediaTypeProbe();
+  const supportsMseHls = env.supportsMseHls ?? Boolean(mseProbe);
   const supportsNativeHls = env.supportsNativeHls ?? supports(probe, 'application/vnd.apple.mpegurl');
 
   if (supportsMseHls || supportsNativeHls) {
@@ -153,14 +154,10 @@ export function buildClientCapability(env: CapabilityProbeEnv = {}): ClientCapab
     supports(probe, 'video/mp4; codecs="av01.0.08M.10"');
   const supportsHdr = supports10Bit && detectHdrDisplay(env);
 
-  const maxWidth = env.maxWidth ?? Math.max(1920, defaultScreenDimension('width') ?? 1920);
-  const maxHeight = env.maxHeight ?? Math.max(1080, defaultScreenDimension('height') ?? 1080);
-
-  const supportsWasmAudio =
-    env.supportsWasmAudio ??
-    (typeof WebAssembly === 'object' &&
-      supportsMseHls &&
-      audioCodecs.includes('flac'));
+  // A direct FLAC decoder does not imply fLaC-in-fMP4 SourceBuffer support.
+  const supportsWasmAudio = supportsMseHls &&
+    (env.supportsWasmAudio ?? (typeof WebAssembly === 'object' && typeof Worker === 'function')) &&
+    mseProbe?.('audio/mp4; codecs="fLaC"');
   const wasmAudioCodecs = supportsWasmAudio
     ? ['truehd', 'mlp', 'dts', 'ac3', 'eac3']
     : undefined;
@@ -169,10 +166,11 @@ export function buildClientCapability(env: CapabilityProbeEnv = {}): ClientCapab
     containers,
     video_codecs: videoCodecs,
     audio_codecs: audioCodecs,
-    max_width: maxWidth,
-    max_height: maxHeight,
-    max_bitrate_bps: env.maxBitrateBps ?? 40_000_000,
-    max_audio_channels: audioCodecs.includes('ac3') || audioCodecs.includes('eac3') ? 6 : 2,
+    // Screen size, network estimates and AC-3 availability are not decode limits.
+    max_width: env.maxWidth,
+    max_height: env.maxHeight,
+    max_bitrate_bps: env.maxBitrateBps,
+    max_audio_channels: env.maxAudioChannels,
     supports_hdr: supportsHdr,
     supports_dv: false,
     supports_10bit: supports10Bit,
@@ -181,6 +179,7 @@ export function buildClientCapability(env: CapabilityProbeEnv = {}): ClientCapab
     client_vobsub: subCaps.vobsub,
     client_vtt: true,
     ...(wasmAudioCodecs ? { client_wasm_audio_codecs: wasmAudioCodecs } : {}),
-    prefer_cmaf_hls: supportsMseHls || supportsNativeHls,
+    prefer_cmaf_hls: false,
+    require_audio_selection: true,
   };
 }

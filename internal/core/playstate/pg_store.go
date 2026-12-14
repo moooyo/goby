@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -87,18 +88,69 @@ const (
 			updated_at = now()`
 
 	pgUpsertProgressBatchSQL = `
-		INSERT INTO user_item_state (user_id, item_id, position_ms, last_played_at, position_updated_at, updated_at)
-		SELECT u.user_id, u.item_id, u.pos, u.lp, u.lp, now()
-		FROM unnest($1::bigint[], $2::bigint[], $3::bigint[], $4::timestamptz[])
-		     AS u(user_id, item_id, pos, lp)
+		INSERT INTO user_item_state (
+			user_id, item_id, position_ms, last_played_at, position_updated_at,
+			resume_owner_playback_id, resume_owner_version, updated_at
+		)
+		SELECT
+			u.user_id, u.item_id, u.pos, u.lp, u.lp,
+			NULLIF(u.playback_id, 0), u.owner_version, now()
+		FROM unnest(
+			$1::bigint[], $2::bigint[], $3::bigint[], $4::timestamptz[],
+			$5::bigint[], $6::bigint[]
+		) AS u(user_id, item_id, pos, lp, playback_id, owner_version)
 		JOIN catalog_items ci ON ci.id = u.item_id
+		WHERE (
+			u.playback_id = 0
+			-- Lock in the same order as stop: lease first, then user_item_state.
+			-- A receipt-only check could see a snapshot taken before a concurrent stop.
+			OR (EXISTS (
+				SELECT 1 FROM playback_active_leases pal
+				WHERE pal.playback_id = u.playback_id AND pal.user_id = u.user_id AND pal.item_id = u.item_id
+				AND pal.owner_version = u.owner_version FOR KEY SHARE
+			) AND NOT EXISTS (
+				SELECT 1
+				FROM playback_terminal_receipts ptr
+				WHERE ptr.playback_id = u.playback_id
+			))
+		)
 		ON CONFLICT (user_id, item_id) DO UPDATE SET
 			position_ms = EXCLUDED.position_ms,
 			last_played_at = GREATEST(COALESCE(user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.last_played_at),
 			position_updated_at = GREATEST(COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.position_updated_at),
+			resume_owner_playback_id = COALESCE(EXCLUDED.resume_owner_playback_id, user_item_state.resume_owner_playback_id),
+			resume_owner_version = GREATEST(user_item_state.resume_owner_version, EXCLUDED.resume_owner_version),
 			updated_at = now()
-		WHERE COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) IS NULL
-		   OR COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) < EXCLUDED.position_updated_at`
+		WHERE (
+			(
+				EXCLUDED.resume_owner_version > 0
+				AND EXCLUDED.resume_owner_version > user_item_state.resume_owner_version
+				AND (
+					user_item_state.resume_owner_playback_id IS NOT NULL
+					OR COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) IS NULL
+					OR COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) < EXCLUDED.position_updated_at
+				)
+			)
+			OR (
+				EXCLUDED.resume_owner_version > 0
+				AND EXCLUDED.resume_owner_version = user_item_state.resume_owner_version
+				AND (
+					user_item_state.resume_owner_playback_id IS NULL
+					OR user_item_state.resume_owner_playback_id = EXCLUDED.resume_owner_playback_id
+				)
+				AND (
+					COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) IS NULL
+					OR COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) < EXCLUDED.position_updated_at
+				)
+			)
+			OR (
+				EXCLUDED.resume_owner_version = 0
+				AND (
+					COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) IS NULL
+					OR COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) < EXCLUDED.position_updated_at
+				)
+			)
+		)`
 
 	pgSetFavoriteStateSQL = `
 		INSERT INTO user_item_state (user_id, item_id, favorite, favorite_updated_at, updated_at)
@@ -112,7 +164,7 @@ const (
 			END,
 			favorite_updated_at = GREATEST(COALESCE(user_item_state.favorite_updated_at, '-infinity'::timestamptz), EXCLUDED.favorite_updated_at),
 			updated_at = now()
-		RETURNING user_id, item_id, watched, position_ms, play_count, favorite, last_played_at`
+		RETURNING user_id, item_id, watched, position_ms, play_count, favorite, last_played_at, resume_owner_playback_id, resume_owner_version`
 
 	pgSetWatchedTrueSQL = `
 		INSERT INTO user_item_state (
@@ -140,10 +192,16 @@ const (
 				THEN 0
 				ELSE user_item_state.position_ms
 			END,
+			resume_owner_playback_id = CASE
+				WHEN COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) IS NULL
+				  OR COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) <= EXCLUDED.position_updated_at
+				THEN NULL
+				ELSE user_item_state.resume_owner_playback_id
+			END,
 			last_played_at = GREATEST(COALESCE(user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.last_played_at),
 			position_updated_at = GREATEST(COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.position_updated_at),
 			updated_at = now()
-		RETURNING user_id, item_id, watched, position_ms, play_count, favorite, last_played_at`
+		RETURNING user_id, item_id, watched, position_ms, play_count, favorite, last_played_at, resume_owner_playback_id, resume_owner_version`
 
 	pgSetWatchedFalseSQL = `
 		INSERT INTO user_item_state (user_id, item_id, watched, watched_updated_at, updated_at)
@@ -157,7 +215,7 @@ const (
 			END,
 			watched_updated_at = GREATEST(COALESCE(user_item_state.watched_updated_at, '-infinity'::timestamptz), EXCLUDED.watched_updated_at),
 			updated_at = now()
-		RETURNING user_id, item_id, watched, position_ms, play_count, favorite, last_played_at`
+		RETURNING user_id, item_id, watched, position_ms, play_count, favorite, last_played_at, resume_owner_playback_id, resume_owner_version`
 
 	pgRecordStoppedCompletedSQL = `
 		INSERT INTO user_item_state (
@@ -188,7 +246,7 @@ const (
 			last_played_at = GREATEST(COALESCE(user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.last_played_at),
 			position_updated_at = GREATEST(COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.position_updated_at),
 			updated_at = now()
-		RETURNING user_id, item_id, watched, position_ms, play_count, favorite, last_played_at`
+		RETURNING user_id, item_id, watched, position_ms, play_count, favorite, last_played_at, resume_owner_playback_id, resume_owner_version`
 
 	pgRecordStoppedProgressSQL = `
 		INSERT INTO user_item_state (
@@ -205,7 +263,7 @@ const (
 			last_played_at = GREATEST(COALESCE(user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.last_played_at),
 			position_updated_at = GREATEST(COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.position_updated_at),
 			updated_at = now()
-		RETURNING user_id, item_id, watched, position_ms, play_count, favorite, last_played_at`
+		RETURNING user_id, item_id, watched, position_ms, play_count, favorite, last_played_at, resume_owner_playback_id, resume_owner_version`
 
 	// pgLockContainerRollupsSQL serializes concurrent READ COMMITTED rollup
 	// transactions for the same (user_id, container_id) in strict ascending
@@ -533,25 +591,262 @@ const (
 	pgInsertPlaybackEventSQL = `
 		INSERT INTO playback_events (
 			user_id, item_id, asset_id, session_id, event_kind,
-			position_ms, duration_ms, client_name, device_id, delivery_tier
+			position_ms, duration_ms, client_name, device_id, delivery_tier,
+			playback_id, stop_reason
 		)
-		VALUES ($1, $2, NULLIF($3::bigint, 0), NULLIF($4::bigint, 0), $5, $6, $7, $8, $9, $10)`
+		VALUES (
+			$1, $2, NULLIF($3::bigint, 0), NULLIF($4::bigint, 0), $5,
+			$6, $7, $8, $9, $10,
+			NULLIF($11::bigint, 0), $12
+		)`
 
 	pgInsertPlaybackEventBatchSQL = `
 		INSERT INTO playback_events (
 			user_id, item_id, asset_id, session_id, event_kind,
-			position_ms, duration_ms, client_name, device_id, delivery_tier
+			position_ms, duration_ms, client_name, device_id, delivery_tier,
+			playback_id, stop_reason
 		)
 		SELECT
 			u.user_id, u.item_id, NULLIF(u.asset_id, 0), NULLIF(u.session_id, 0), u.event_kind,
-			u.position_ms, u.duration_ms, u.client_name, u.device_id, u.delivery_tier
+			u.position_ms, u.duration_ms, u.client_name, u.device_id, u.delivery_tier,
+			NULLIF(u.playback_id, 0), u.stop_reason
 		FROM unnest(
 			$1::bigint[], $2::bigint[], $3::bigint[], $4::bigint[], $5::text[],
-			$6::bigint[], $7::bigint[], $8::text[], $9::text[], $10::text[]
+			$6::bigint[], $7::bigint[], $8::text[], $9::text[], $10::text[],
+			$11::bigint[], $12::text[]
 		) AS u(
 			user_id, item_id, asset_id, session_id, event_kind,
-			position_ms, duration_ms, client_name, device_id, delivery_tier
+			position_ms, duration_ms, client_name, device_id, delivery_tier,
+			playback_id, stop_reason
 		)`
+
+	// Per-user atomic admission lock (prevents concurrent cross-node cap races).
+	pgLockUserAdmissionSQL = `
+		SELECT pg_advisory_xact_lock(
+			hashtextextended('goby_padmit:' || $1::bigint::text, 0)
+		)`
+
+	pgPruneExpiredUserLeasesSQL = `
+		DELETE FROM playback_active_leases
+		WHERE user_id = $1 AND expires_at <= $2`
+
+	pgCheckTerminalReceiptExistsSQL = `
+		SELECT 1
+		FROM playback_terminal_receipts
+		WHERE playback_id = $1`
+
+	pgGetLeaseByPlaybackIDSQL = `
+		SELECT
+			playback_id, user_id, auth_session_id, item_id, asset_id,
+			logical_duration_ms, owner_version, intent_revision, plan_revision, last_event_seq,
+			state, node_id, expires_at
+		FROM playback_active_leases
+		WHERE playback_id = $1`
+
+	pgGetLeaseByCreateOpSQL = `
+		SELECT
+			playback_id, user_id, auth_session_id, item_id, asset_id,
+			logical_duration_ms, owner_version, intent_revision, plan_revision, last_event_seq,
+			state, node_id, expires_at
+		FROM playback_active_leases
+		WHERE user_id = $1 AND create_op_id = $2 AND expires_at > $3`
+
+	pgCountUserActiveLeasesSQL = `
+		SELECT COUNT(*)::integer
+		FROM playback_active_leases
+		WHERE user_id = $1 AND expires_at > $2`
+
+	pgNextOwnerVersionSQL = `
+		SELECT GREATEST(
+			COALESCE((SELECT resume_owner_version FROM user_item_state WHERE user_id = $1 AND item_id = $2), 0),
+			COALESCE((SELECT MAX(owner_version) FROM playback_active_leases WHERE user_id = $1 AND item_id = $2), 0)
+		) + 1`
+
+	pgInsertActiveLeaseSQL = `
+		INSERT INTO playback_active_leases (
+			playback_id, user_id, auth_session_id, item_id, asset_id,
+			logical_duration_ms, create_op_id, owner_version,
+			intent_revision, plan_revision, last_event_seq,
+			state, node_id, expires_at, created_at, updated_at
+		)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 0, $11, $12, $13, now(), now())`
+
+	pgUpdateActiveLeaseSQL = `
+		UPDATE playback_active_leases
+		SET auth_session_id     = CASE WHEN auth_session_id = 0 AND $2 > 0 THEN $2 ELSE auth_session_id END,
+			asset_id            = CASE WHEN $3 > 0 THEN $3 ELSE asset_id END,
+			logical_duration_ms = CASE WHEN $4 > 0 THEN $4 ELSE logical_duration_ms END,
+			intent_revision     = GREATEST(intent_revision, $5),
+			plan_revision       = CASE WHEN $6 > 0 THEN GREATEST(plan_revision, $6) WHEN $7::boolean THEN GREATEST(plan_revision, 1) + 1 ELSE plan_revision END,
+			node_id             = CASE WHEN $8 <> '' THEN $8 ELSE node_id END,
+			expires_at          = GREATEST(expires_at, $9),
+			updated_at          = now()
+		WHERE playback_id = $1
+		RETURNING auth_session_id, asset_id, logical_duration_ms, owner_version, intent_revision, plan_revision, state, expires_at`
+
+	pgConfirmLeasePresentedSQL = `
+		UPDATE playback_active_leases
+		SET state = 'presenting',
+			owner_version = $2,
+			updated_at = now()
+		WHERE playback_id = $1`
+
+	pgRenewActiveLeasesSQL = `
+		UPDATE playback_active_leases pal
+		SET expires_at      = GREATEST(pal.expires_at, COALESCE(u.expires_at, pal.expires_at)),
+			state           = CASE
+				WHEN u.last_event_seq >= pal.last_event_seq AND u.intent_revision >= pal.intent_revision
+				 AND u.plan_revision >= pal.plan_revision
+				 AND u.state IN ('planned', 'presenting', 'paused', 'seeking', 'recovering')
+				 AND (pal.state = 'planned' OR u.state <> 'planned')
+				THEN u.state
+				ELSE pal.state
+			END,
+			last_event_seq  = GREATEST(pal.last_event_seq, u.last_event_seq),
+			intent_revision = GREATEST(pal.intent_revision, u.intent_revision),
+			plan_revision   = GREATEST(pal.plan_revision, u.plan_revision),
+			updated_at      = now()
+		FROM unnest($1::bigint[], $2::text[], $3::bigint[], $4::bigint[], $5::bigint[], $6::timestamptz[])
+		     AS u(playback_id, state, last_event_seq, intent_revision, plan_revision, expires_at)
+		WHERE pal.playback_id = u.playback_id`
+
+	pgReleaseActiveLeaseSQL = `
+		DELETE FROM playback_active_leases
+		WHERE playback_id = $1`
+
+	// Per-(user_id, item_id) stop lock (strictly precedes goby_ucs rollup locks).
+	pgLockPlaybackStopSQL = `
+		SELECT pg_advisory_xact_lock(
+			hashtextextended('goby_pstop:' || $1::bigint::text || ':' || $2::bigint::text, 0)
+		)`
+
+	pgFindTerminalReceiptByOpSQL = `
+		SELECT playback_id
+		FROM playback_terminal_receipts
+		WHERE user_id = $1 AND terminal_op_id = $2`
+
+	pgGetTerminalReceiptByIDSQL = `
+		SELECT
+			playback_id, user_id, item_id, COALESCE(auth_session_id, 0), COALESCE(asset_id, 0),
+			terminal_op_id, event_seq, intent_revision, plan_revision,
+			stop_reason, reported_position_ms, logical_duration_ms,
+			completed, state_mutated,
+			result_watched, result_position_ms, result_play_count, result_favorite, result_last_played_at,
+			committed_at
+		FROM playback_terminal_receipts
+		WHERE playback_id = $1`
+
+	pgGetLeaseForStopSQL = `
+		SELECT
+			user_id, item_id, auth_session_id, asset_id, logical_duration_ms,
+			owner_version, intent_revision, plan_revision, last_event_seq, state
+		FROM playback_active_leases
+		WHERE playback_id = $1
+		FOR UPDATE`
+
+	pgSelectUserItemStateForUpdateSQL = `
+		SELECT
+			user_id, item_id, watched, position_ms, play_count, favorite, last_played_at,
+			resume_owner_playback_id, resume_owner_version
+		FROM user_item_state
+		WHERE user_id = $1 AND item_id = $2
+		FOR UPDATE`
+
+	pgRecordPlaybackStoppedCompletedSQL = `
+		INSERT INTO user_item_state (
+			user_id, item_id, watched, position_ms, play_count,
+			last_played_at, position_updated_at, watched_updated_at,
+			resume_owner_playback_id, resume_owner_version, updated_at
+		)
+		VALUES (
+			$1, $2, TRUE, 0, 1,
+			COALESCE($3::timestamptz, now()), COALESCE($3::timestamptz, now()), COALESCE($3::timestamptz, now()),
+			NULLIF($4::bigint, 0), $5, now()
+		)
+		ON CONFLICT (user_id, item_id) DO UPDATE SET
+			watched = CASE
+				WHEN $6::boolean
+				  OR user_item_state.watched_updated_at IS NULL
+				  OR user_item_state.watched_updated_at <= EXCLUDED.watched_updated_at
+				THEN TRUE
+				ELSE user_item_state.watched
+			END,
+			play_count = CASE
+				WHEN $6::boolean
+				  OR user_item_state.watched_updated_at IS NULL
+				  OR user_item_state.watched_updated_at <= EXCLUDED.watched_updated_at
+				THEN user_item_state.play_count + 1
+				ELSE user_item_state.play_count
+			END,
+			watched_updated_at = GREATEST(COALESCE(user_item_state.watched_updated_at, '-infinity'::timestamptz), EXCLUDED.watched_updated_at),
+			position_ms = CASE
+				WHEN $6::boolean
+				  OR COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) IS NULL
+				  OR COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) <= EXCLUDED.position_updated_at
+				THEN 0
+				ELSE user_item_state.position_ms
+			END,
+			resume_owner_playback_id = CASE
+				WHEN $6::boolean
+				  OR COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) IS NULL
+				  OR COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) <= EXCLUDED.position_updated_at
+				THEN COALESCE(EXCLUDED.resume_owner_playback_id, user_item_state.resume_owner_playback_id)
+				ELSE user_item_state.resume_owner_playback_id
+			END,
+			resume_owner_version = GREATEST(user_item_state.resume_owner_version, EXCLUDED.resume_owner_version),
+			last_played_at = GREATEST(COALESCE(user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.last_played_at),
+			position_updated_at = GREATEST(COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.position_updated_at),
+			updated_at = now()
+		RETURNING user_id, item_id, watched, position_ms, play_count, favorite, last_played_at, resume_owner_playback_id, resume_owner_version`
+
+	pgRecordPlaybackStoppedProgressSQL = `
+		INSERT INTO user_item_state (
+			user_id, item_id, position_ms, last_played_at, position_updated_at,
+			resume_owner_playback_id, resume_owner_version, updated_at
+		)
+		VALUES (
+			$1, $2, $3, COALESCE($4::timestamptz, now()), COALESCE($4::timestamptz, now()),
+			NULLIF($5::bigint, 0), $6, now()
+		)
+		ON CONFLICT (user_id, item_id) DO UPDATE SET
+			position_ms = CASE
+				WHEN $7::boolean
+				  OR COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) IS NULL
+				  OR COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) <= EXCLUDED.position_updated_at
+				THEN EXCLUDED.position_ms
+				ELSE user_item_state.position_ms
+			END,
+			resume_owner_playback_id = CASE
+				WHEN $7::boolean
+				  OR COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) IS NULL
+				  OR COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) <= EXCLUDED.position_updated_at
+				THEN COALESCE(EXCLUDED.resume_owner_playback_id, user_item_state.resume_owner_playback_id)
+				ELSE user_item_state.resume_owner_playback_id
+			END,
+			resume_owner_version = GREATEST(user_item_state.resume_owner_version, EXCLUDED.resume_owner_version),
+			last_played_at = GREATEST(COALESCE(user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.last_played_at),
+			position_updated_at = GREATEST(COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.position_updated_at),
+			updated_at = now()
+		RETURNING user_id, item_id, watched, position_ms, play_count, favorite, last_played_at, resume_owner_playback_id, resume_owner_version`
+
+	pgInsertTerminalReceiptSQL = `
+		INSERT INTO playback_terminal_receipts (
+			playback_id, user_id, item_id, auth_session_id, asset_id,
+			terminal_op_id, event_seq, intent_revision, plan_revision,
+			stop_reason, reported_position_ms, logical_duration_ms,
+			completed, state_mutated,
+			result_watched, result_position_ms, result_play_count, result_favorite, result_last_played_at,
+			committed_at
+		)
+		VALUES (
+			$1, $2, $3, NULLIF($4::bigint, 0), NULLIF($5::bigint, 0),
+			$6, $7, $8, $9,
+			$10, $11, $12,
+			$13, $14,
+			$15, $16, $17, $18, $19,
+			COALESCE($20::timestamptz, now())
+		)
+		RETURNING committed_at`
 )
 
 // PGStore persists playstate batches using bulk UNNEST into user_item_state.
@@ -616,13 +911,47 @@ func eventUnixMS(t time.Time) int64 {
 func scanItemState(row pgx.Row) (ItemState, error) {
 	var st ItemState
 	var lp *time.Time
-	if err := row.Scan(&st.UserID, &st.ItemID, &st.Watched, &st.PositionMS, &st.PlayCount, &st.Favorite, &lp); err != nil {
+	var ownerPID *int64
+	if err := row.Scan(
+		&st.UserID, &st.ItemID, &st.Watched, &st.PositionMS, &st.PlayCount, &st.Favorite, &lp,
+		&ownerPID, &st.ResumeOwnerVersion,
+	); err != nil {
 		return ItemState{}, err
 	}
 	if lp != nil {
 		st.LastPlayedUnix = lp.UTC().UnixMilli()
 	}
+	if ownerPID != nil {
+		st.ResumeOwnerPlaybackID = *ownerPID
+	}
 	return st, nil
+}
+
+func scanTerminalReceipt(row pgx.Row) (TerminalReceipt, error) {
+	var r TerminalReceipt
+	var reason string
+	var resultLP *time.Time
+	var committedAt time.Time
+	if err := row.Scan(
+		&r.PlaybackID, &r.UserID, &r.ItemID, &r.AuthSessionID, &r.AssetID,
+		&r.TerminalOpID, &r.EventSeq, &r.IntentRevision, &r.PlanRevision,
+		&reason, &r.ReportedPositionMS, &r.LogicalDurationMS,
+		&r.Completed, &r.StateMutated,
+		&r.ResultState.Watched, &r.ResultState.PositionMS, &r.ResultState.PlayCount, &r.ResultState.Favorite, &resultLP,
+		&committedAt,
+	); err != nil {
+		return TerminalReceipt{}, err
+	}
+	r.Reason = StopReason(reason)
+	r.ResultState.UserID = r.UserID
+	r.ResultState.ItemID = r.ItemID
+	r.ResultState.TerminalPlaybackID = r.PlaybackID
+	if resultLP != nil {
+		r.ResultState.LastPlayedUnix = resultLP.UTC().UnixMilli()
+	}
+	r.CommittedAtUnixMS = committedAt.UTC().UnixMilli()
+	r.ResultState.EventUnixMS = r.CommittedAtUnixMS
+	return r, nil
 }
 
 func nullableUTC(t time.Time) *time.Time {
@@ -740,6 +1069,8 @@ func (p *PGStore) UpsertProgressBatch(ctx context.Context, deltas []ProgressDelt
 		itemIDs := make([]int64, len(chunk))
 		posMS := make([]int64, len(chunk))
 		lastPlayed := make([]*time.Time, len(chunk))
+		playbackIDs := make([]int64, len(chunk))
+		ownerVersions := make([]int64, len(chunk))
 		for i, d := range chunk {
 			userIDs[i] = d.UserID
 			itemIDs[i] = d.ItemID
@@ -748,9 +1079,11 @@ func (p *PGStore) UpsertProgressBatch(ctx context.Context, deltas []ProgressDelt
 				ts := time.UnixMilli(d.LastPlayedUnix).UTC()
 				lastPlayed[i] = &ts
 			}
+			playbackIDs[i] = max(d.PlaybackID, 0)
+			ownerVersions[i] = max(d.OwnerVersion, 0)
 		}
 		if _, err := p.pool.Exec(ctx, pgUpsertProgressBatchSQL,
-			userIDs, itemIDs, posMS, lastPlayed,
+			userIDs, itemIDs, posMS, lastPlayed, playbackIDs, ownerVersions,
 		); err != nil {
 			return err
 		}
@@ -1050,6 +1383,8 @@ func (p *PGStore) flushPlaybackEvents(ctx context.Context, batch []PlaybackEvent
 	clientNames := make([]string, n)
 	deviceIDs := make([]string, n)
 	deliveryTiers := make([]string, n)
+	playbackIDs := make([]int64, n)
+	stopReasons := make([]string, n)
 	for i, ev := range batch {
 		userIDs[i] = ev.UserID
 		itemIDs[i] = ev.ItemID
@@ -1061,10 +1396,13 @@ func (p *PGStore) flushPlaybackEvents(ctx context.Context, batch []PlaybackEvent
 		clientNames[i] = ev.ClientName
 		deviceIDs[i] = ev.DeviceID
 		deliveryTiers[i] = ev.DeliveryTier
+		playbackIDs[i] = max(ev.PlaybackID, 0)
+		stopReasons[i] = ev.StopReason
 	}
 	_, err := p.pool.Exec(ctx, pgInsertPlaybackEventBatchSQL,
 		userIDs, itemIDs, assetIDs, sessionIDs, eventKinds,
 		posMS, durMS, clientNames, deviceIDs, deliveryTiers,
+		playbackIDs, stopReasons,
 	)
 	return err
 }
@@ -1106,6 +1444,8 @@ func (p *PGStore) RecordPlaybackEvent(ctx context.Context, ev PlaybackEvent) err
 		ev.ClientName,
 		ev.DeviceID,
 		ev.DeliveryTier,
+		max(ev.PlaybackID, 0),
+		ev.StopReason,
 	)
 	return err
 }
@@ -1202,7 +1542,8 @@ func (p *PGStore) RecordStoppedState(ctx context.Context, userID, itemID, positi
 
 func (p *PGStore) Get(ctx context.Context, userID, itemID int64) (ItemState, bool, error) {
 	st, err := scanItemState(p.pool.QueryRow(ctx, `
-		SELECT user_id, item_id, watched, position_ms, play_count, favorite, last_played_at
+		SELECT user_id, item_id, watched, position_ms, play_count, favorite, last_played_at,
+		       resume_owner_playback_id, resume_owner_version
 		FROM user_item_state
 		WHERE user_id = $1 AND item_id = $2`,
 		userID, itemID,
@@ -1214,4 +1555,632 @@ func (p *PGStore) Get(ctx context.Context, userID, itemID int64) (ItemState, boo
 		return ItemState{}, false, err
 	}
 	return st, true, nil
+}
+
+// AdmitPlaybackLease atomically reserves or renegotiates a per-user active
+// playback lease in PostgreSQL, enforcing MaxActiveSessions across all cluster
+// nodes, deduplicating CreateOpID/pre-minted ID retries, persisting
+// LogicalDurationMS for window-accurate completion, and issuing a strictly
+// monotonic per-(user_id, item_id) owner_version.
+func (p *PGStore) AdmitPlaybackLease(ctx context.Context, req AdmitPlaybackRequest, expiresAt time.Time) (AdmitPlaybackResult, error) {
+	if p == nil || p.pool == nil {
+		return AdmitPlaybackResult{}, ErrAdmissionUnavailable
+	}
+	if req.UserID <= 0 || req.ItemID <= 0 {
+		return AdmitPlaybackResult{}, ErrInvalidPlaybackID
+	}
+	now := req.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowUTC := now.UTC()
+	expUTC := expiresAt.UTC()
+	createOpID := strings.TrimSpace(req.CreateOpID)
+	logicalDur := max(req.LogicalDurationMS, 0)
+
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return AdmitPlaybackResult{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, pgLockUserAdmissionSQL, req.UserID); err != nil {
+		return AdmitPlaybackResult{}, err
+	}
+	if _, err := tx.Exec(ctx, pgPruneExpiredUserLeasesSQL, req.UserID, nowUTC); err != nil {
+		return AdmitPlaybackResult{}, err
+	}
+
+	checkTerminal := func(pid int64) (bool, error) {
+		var marker int
+		err := tx.QueryRow(ctx, pgCheckTerminalReceiptExistsSQL, pid).Scan(&marker)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+
+	type pgLeaseRow struct {
+		playbackID        int64
+		userID            int64
+		authSessionID     int64
+		itemID            int64
+		assetID           int64
+		logicalDurationMS int64
+		ownerVersion      int64
+		intentRevision    int64
+		planRevision      int64
+		lastEventSeq      int64
+		state             PlaybackState
+		nodeID            string
+		expiresAt         time.Time
+	}
+
+	scanLease := func(row pgx.Row) (pgLeaseRow, bool, error) {
+		var l pgLeaseRow
+		var st string
+		err := row.Scan(
+			&l.playbackID, &l.userID, &l.authSessionID, &l.itemID, &l.assetID,
+			&l.logicalDurationMS, &l.ownerVersion, &l.intentRevision, &l.planRevision, &l.lastEventSeq,
+			&st, &l.nodeID, &l.expiresAt,
+		)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return pgLeaseRow{}, false, nil
+		}
+		if err != nil {
+			return pgLeaseRow{}, false, err
+		}
+		l.state = PlaybackState(st)
+		return l, true, nil
+	}
+
+	updateExistingLease := func(existing pgLeaseRow, renegotiated, deduplicated bool) (AdmitPlaybackResult, error) {
+		if existing.userID != req.UserID || existing.itemID != req.ItemID || !authSessionMatches(existing.authSessionID, req.AuthSessionID) {
+			return AdmitPlaybackResult{}, ErrPlaybackMismatch
+		}
+		if deduplicated && req.AssetID > 0 && existing.assetID > 0 && req.AssetID != existing.assetID {
+			return AdmitPlaybackResult{}, ErrPlaybackMismatch
+		}
+		if renegotiated && req.IntentRevision > 0 && existing.intentRevision > 0 && req.IntentRevision < existing.intentRevision {
+			return AdmitPlaybackResult{}, ErrStaleIntentRevision
+		}
+		var authID, assetID, durMS, ownerVer, intentRev, planRev int64
+		var stateStr string
+		var newExp time.Time
+		if err := tx.QueryRow(ctx, pgUpdateActiveLeaseSQL,
+			existing.playbackID, req.AuthSessionID, req.AssetID, logicalDur,
+			max(req.IntentRevision, 0), max(req.PlanRevision, 0), renegotiated,
+			req.NodeID, expUTC,
+		).Scan(&authID, &assetID, &durMS, &ownerVer, &intentRev, &planRev, &stateStr, &newExp); err != nil {
+			return AdmitPlaybackResult{}, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return AdmitPlaybackResult{}, err
+		}
+		return AdmitPlaybackResult{
+			PlaybackID:        existing.playbackID,
+			AuthSessionID:     authID,
+			UserID:            req.UserID,
+			ItemID:            req.ItemID,
+			AssetID:           assetID,
+			LogicalDurationMS: durMS,
+			State:             PlaybackState(stateStr),
+			IntentRevision:    intentRev,
+			PlanRevision:      planRev,
+			OwnerVersion:      ownerVer,
+			Deduplicated:      deduplicated,
+			Renegotiated:      renegotiated,
+			ExpiresAtUnix:     newExp.UTC().Unix(),
+		}, nil
+	}
+
+	// 1. Explicit renegotiation/renewal of an existing active PlaybackID.
+	if req.Renegotiate {
+		if req.PlaybackID <= 0 {
+			return AdmitPlaybackResult{}, ErrInvalidPlaybackID
+		}
+		terminal, err := checkTerminal(req.PlaybackID)
+		if err != nil {
+			return AdmitPlaybackResult{}, err
+		}
+		if terminal {
+			return AdmitPlaybackResult{}, ErrPlaybackTerminal
+		}
+		existing, found, err := scanLease(tx.QueryRow(ctx, pgGetLeaseByPlaybackIDSQL, req.PlaybackID))
+		if err != nil {
+			return AdmitPlaybackResult{}, err
+		}
+		if !found {
+			return AdmitPlaybackResult{}, ErrPlaybackNotFound
+		}
+		return updateExistingLease(existing, true, false)
+	}
+
+	// 2. Fresh admission with pre-minted PlaybackID.
+	if req.PlaybackID > 0 {
+		terminal, err := checkTerminal(req.PlaybackID)
+		if err != nil {
+			return AdmitPlaybackResult{}, err
+		}
+		if terminal {
+			return AdmitPlaybackResult{}, ErrPlaybackTerminal
+		}
+		existing, found, err := scanLease(tx.QueryRow(ctx, pgGetLeaseByPlaybackIDSQL, req.PlaybackID))
+		if err != nil {
+			return AdmitPlaybackResult{}, err
+		}
+		if found {
+			return updateExistingLease(existing, false, true)
+		}
+	}
+
+	// 3. Idempotent create retry via CreateOpID (never consumes a second slot).
+	if createOpID != "" {
+		existing, found, err := scanLease(tx.QueryRow(ctx, pgGetLeaseByCreateOpSQL, req.UserID, createOpID, nowUTC))
+		if err != nil {
+			return AdmitPlaybackResult{}, err
+		}
+		if found {
+			return updateExistingLease(existing, false, true)
+		}
+	}
+
+	// 4. Enforce strict cross-node per-user active cap.
+	if req.MaxActiveSessions > 0 {
+		var activeCount int
+		if err := tx.QueryRow(ctx, pgCountUserActiveLeasesSQL, req.UserID, nowUTC).Scan(&activeCount); err != nil {
+			return AdmitPlaybackResult{}, err
+		}
+		if activeCount >= req.MaxActiveSessions {
+			return AdmitPlaybackResult{}, ErrConcurrencyLimit
+		}
+	}
+
+	pid := req.PlaybackID
+	if pid <= 0 {
+		for range 4 {
+			candidate, gErr := NewPlaybackID()
+			if gErr != nil {
+				return AdmitPlaybackResult{}, gErr
+			}
+			term, tErr := checkTerminal(candidate)
+			if tErr != nil {
+				return AdmitPlaybackResult{}, tErr
+			}
+			if term {
+				continue
+			}
+			_, exists, eErr := scanLease(tx.QueryRow(ctx, pgGetLeaseByPlaybackIDSQL, candidate))
+			if eErr != nil {
+				return AdmitPlaybackResult{}, eErr
+			}
+			if !exists {
+				pid = candidate
+				break
+			}
+		}
+	}
+	if pid <= 0 {
+		return AdmitPlaybackResult{}, ErrInvalidPlaybackID
+	}
+
+	var ownerVer int64
+	if err := tx.QueryRow(ctx, pgNextOwnerVersionSQL, req.UserID, req.ItemID).Scan(&ownerVer); err != nil {
+		return AdmitPlaybackResult{}, err
+	}
+	intentRev := max(req.IntentRevision, 0)
+	planRev := max(req.PlanRevision, 1)
+	if _, err := tx.Exec(ctx, pgInsertActiveLeaseSQL,
+		pid, req.UserID, req.AuthSessionID, req.ItemID, req.AssetID,
+		logicalDur, createOpID, ownerVer, intentRev, planRev,
+		string(PlaybackStatePlanned), req.NodeID, expUTC,
+	); err != nil {
+		return AdmitPlaybackResult{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return AdmitPlaybackResult{}, err
+	}
+
+	return AdmitPlaybackResult{
+		PlaybackID:        pid,
+		AuthSessionID:     req.AuthSessionID,
+		UserID:            req.UserID,
+		ItemID:            req.ItemID,
+		AssetID:           req.AssetID,
+		LogicalDurationMS: logicalDur,
+		State:             PlaybackStatePlanned,
+		IntentRevision:    intentRev,
+		PlanRevision:      planRev,
+		OwnerVersion:      ownerVer,
+		ExpiresAtUnix:     expUTC.Unix(),
+	}, nil
+}
+
+// LookupActivePlaybackLease checks whether playbackID is a live non-expired
+// lease in PostgreSQL (returning ErrPlaybackTerminal if already committed to
+// playback_terminal_receipts, or (_, false, nil) if unknown/expired).
+func (p *PGStore) LookupActivePlaybackLease(ctx context.Context, playbackID int64, now time.Time) (ActiveStream, bool, error) {
+	if p == nil || p.pool == nil || playbackID <= 0 {
+		return ActiveStream{}, false, nil
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	var marker int
+	if err := p.pool.QueryRow(ctx, pgCheckTerminalReceiptExistsSQL, playbackID).Scan(&marker); err == nil {
+		return ActiveStream{}, false, ErrPlaybackTerminal
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		return ActiveStream{}, false, err
+	}
+
+	var (
+		gotPID, gotUID, gotAuth, gotItem, gotAsset, gotDur, ownerVer, intentRev, planRev, lastSeq int64
+		stateStr, nodeID                                                                          string
+		expAt                                                                                     time.Time
+	)
+	if err := p.pool.QueryRow(ctx, pgGetLeaseByPlaybackIDSQL, playbackID).Scan(
+		&gotPID, &gotUID, &gotAuth, &gotItem, &gotAsset,
+		&gotDur, &ownerVer, &intentRev, &planRev, &lastSeq,
+		&stateStr, &nodeID, &expAt,
+	); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ActiveStream{}, false, nil
+		}
+		return ActiveStream{}, false, err
+	}
+	if !expAt.After(now.UTC()) {
+		return ActiveStream{}, false, nil
+	}
+	st := PlaybackState(stateStr)
+	return ActiveStream{
+		PlaybackID:        gotPID,
+		SessionID:         gotAuth,
+		UserID:            gotUID,
+		ItemID:            gotItem,
+		AssetID:           gotAsset,
+		LogicalDurationMS: gotDur,
+		State:             st,
+		EventSeq:          lastSeq,
+		IntentRevision:    intentRev,
+		PlanRevision:      planRev,
+		OwnerVersion:      ownerVer,
+		Presented:         st != PlaybackStatePlanned,
+		NodeID:            nodeID,
+		UpdatedAt:         now.UTC().Unix(),
+	}, true, nil
+}
+
+// ConfirmPlaybackPresented transitions a planned playback lease to presenting
+// and advances its server-assigned resume owner_version monotonically.
+func (p *PGStore) ConfirmPlaybackPresented(ctx context.Context, playbackID, authSessionID, userID, itemID int64, _ time.Time) (int64, error) {
+	if p == nil || p.pool == nil {
+		return 0, ErrAdmissionUnavailable
+	}
+	if playbackID <= 0 || userID <= 0 || itemID <= 0 {
+		return 0, ErrInvalidPlaybackID
+	}
+
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, pgLockUserAdmissionSQL, userID); err != nil {
+		return 0, err
+	}
+
+	var marker int
+	if err := tx.QueryRow(ctx, pgCheckTerminalReceiptExistsSQL, playbackID).Scan(&marker); err == nil {
+		return 0, ErrPlaybackTerminal
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		return 0, err
+	}
+
+	var (
+		gotPID, gotUID, gotAuth, gotItem, gotAsset, gotDur, curOwnerVer, intentRev, planRev, lastSeq int64
+		stateStr, nodeID                                                                             string
+		expAt                                                                                        time.Time
+	)
+	if err := tx.QueryRow(ctx, pgGetLeaseByPlaybackIDSQL, playbackID).Scan(
+		&gotPID, &gotUID, &gotAuth, &gotItem, &gotAsset,
+		&gotDur, &curOwnerVer, &intentRev, &planRev, &lastSeq,
+		&stateStr, &nodeID, &expAt,
+	); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return 0, ErrPlaybackNotFound
+		}
+		return 0, err
+	}
+	if gotUID != userID || gotItem != itemID || !authSessionMatches(gotAuth, authSessionID) {
+		return 0, ErrPlaybackMismatch
+	}
+
+	ownerVer := curOwnerVer
+	if PlaybackState(stateStr) == PlaybackStatePlanned {
+		if err := tx.QueryRow(ctx, pgNextOwnerVersionSQL, userID, itemID).Scan(&ownerVer); err != nil {
+			return 0, err
+		}
+		if _, err := tx.Exec(ctx, pgConfirmLeasePresentedSQL, playbackID, ownerVer); err != nil {
+			return 0, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, err
+	}
+	return ownerVer, nil
+}
+
+// RenewPlaybackLeases extends expires_at and syncs monotonic lease state/revisions
+// for active playback instances in one bulk UNNEST UPDATE (invoked during Flush).
+func (p *PGStore) RenewPlaybackLeases(ctx context.Context, updates []LeaseHeartbeatUpdate) error {
+	if p == nil || p.pool == nil || len(updates) == 0 {
+		return nil
+	}
+	n := len(updates)
+	ids := make([]int64, n)
+	states := make([]string, n)
+	seqs := make([]int64, n)
+	intents := make([]int64, n)
+	plans := make([]int64, n)
+	exps := make([]*time.Time, n)
+	for i, u := range updates {
+		ids[i] = u.PlaybackID
+		states[i] = string(u.State)
+		seqs[i] = max(u.EventSeq, 0)
+		intents[i] = max(u.IntentRevision, 0)
+		plans[i] = max(u.PlanRevision, 0)
+		exps[i] = nullableUTC(u.ExpiresAt)
+	}
+	_, err := p.pool.Exec(ctx, pgRenewActiveLeasesSQL, ids, states, seqs, intents, plans, exps)
+	return err
+}
+
+// ReleasePlaybackLease idempotently deletes an active playback lease without
+// writing a terminal receipt or modifying user_item_state.
+func (p *PGStore) ReleasePlaybackLease(ctx context.Context, playbackID int64) error {
+	if p == nil || p.pool == nil || playbackID <= 0 {
+		return nil
+	}
+	_, err := p.pool.Exec(ctx, pgReleaseActiveLeaseSQL, playbackID)
+	return err
+}
+
+// CommitPlaybackStop atomically deduplicates terminal replays across PG nodes,
+// prevents terminal_op_id collisions across different instances, validates the
+// active lease and auth_session_id, rejects unknown IDs and stale stops,
+// enforces the server-persisted logical duration, fences superseded owners,
+// commits user_item_state (+ container rollups on completion), records
+// playback_terminal_receipts, and emits TopicPlaystate inside the same PG tx.
+func (p *PGStore) CommitPlaybackStop(ctx context.Context, req StopPlaybackRequest, wasPresented bool, ownerVersion int64) (StopPlaybackResult, error) {
+	if p == nil || p.pool == nil {
+		return StopPlaybackResult{}, ErrAdmissionUnavailable
+	}
+	if req.PlaybackID <= 0 || req.UserID <= 0 || req.ItemID <= 0 {
+		return StopPlaybackResult{}, ErrInvalidPlaybackID
+	}
+	reason, err := NormalizeStopReason(string(req.Reason))
+	if err != nil {
+		return StopPlaybackResult{}, err
+	}
+
+	pos := max(req.PositionMS, 0)
+	dur := max(req.LogicalDurationMS, 0)
+	opID := strings.TrimSpace(req.TerminalOpID)
+	tsArg := nullableUTC(req.Now)
+
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return StopPlaybackResult{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, pgLockPlaybackStopSQL, req.UserID, req.ItemID); err != nil {
+		return StopPlaybackResult{}, err
+	}
+
+	// 1. Cross-node idempotent terminal replay check by playback_id.
+	existing, err := scanTerminalReceipt(tx.QueryRow(ctx, pgGetTerminalReceiptByIDSQL, req.PlaybackID))
+	if err == nil {
+		if existing.UserID != req.UserID || existing.ItemID != req.ItemID || !authSessionMatches(existing.AuthSessionID, req.AuthSessionID) {
+			return StopPlaybackResult{}, ErrPlaybackMismatch
+		}
+		if _, dErr := tx.Exec(ctx, pgReleaseActiveLeaseSQL, req.PlaybackID); dErr != nil {
+			return StopPlaybackResult{}, dErr
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return StopPlaybackResult{}, err
+		}
+		return StopPlaybackResult{
+			State:        existing.ResultState,
+			Receipt:      existing,
+			Deduplicated: true,
+		}, nil
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		return StopPlaybackResult{}, err
+	}
+
+	// 2. Prevent terminal_op_id collision across different playback instances.
+	if opID != "" {
+		var existingPID int64
+		opErr := tx.QueryRow(ctx, pgFindTerminalReceiptByOpSQL, req.UserID, opID).Scan(&existingPID)
+		if opErr == nil && existingPID != req.PlaybackID {
+			return StopPlaybackResult{}, ErrTerminalOpConflict
+		} else if opErr != nil && !errors.Is(opErr, pgx.ErrNoRows) {
+			return StopPlaybackResult{}, opErr
+		}
+	}
+
+	// 3. Validate active lease exists (unknown IDs must never create a receipt or state),
+	//    matches (UserID, ItemID, AuthSessionID), and reject stale revisions/event_seq.
+	var (
+		leaseUID, leaseItemID, leaseAuthID, leaseAssetID, leaseDur int64
+		leaseOwnerVer, leaseIntentRev, leasePlanRev, leaseLastSeq  int64
+		leaseState                                                 string
+	)
+	if leaseErr := tx.QueryRow(ctx, pgGetLeaseForStopSQL, req.PlaybackID).Scan(
+		&leaseUID, &leaseItemID, &leaseAuthID, &leaseAssetID, &leaseDur,
+		&leaseOwnerVer, &leaseIntentRev, &leasePlanRev, &leaseLastSeq, &leaseState,
+	); leaseErr != nil {
+		if errors.Is(leaseErr, pgx.ErrNoRows) {
+			return StopPlaybackResult{}, ErrPlaybackNotFound
+		}
+		return StopPlaybackResult{}, leaseErr
+	}
+	if leaseUID != req.UserID || leaseItemID != req.ItemID || !authSessionMatches(leaseAuthID, req.AuthSessionID) {
+		return StopPlaybackResult{}, ErrPlaybackMismatch
+	}
+	if (req.IntentRevision > 0 && leaseIntentRev > 0 && req.IntentRevision < leaseIntentRev) ||
+		(req.PlanRevision > 0 && leasePlanRev > 0 && req.PlanRevision < leasePlanRev) ||
+		(req.EventSeq > 0 && leaseLastSeq > 0 && req.EventSeq <= leaseLastSeq) {
+		return StopPlaybackResult{}, ErrStaleStop
+	}
+
+	if _, err := tx.Exec(ctx, pgReleaseActiveLeaseSQL, req.PlaybackID); err != nil {
+		return StopPlaybackResult{}, err
+	}
+	ownerVersion = leaseOwnerVer
+	if leaseDur > 0 {
+		dur = leaseDur
+	}
+	if req.Presented == nil && PlaybackState(leaseState) == PlaybackStatePlanned && pos == 0 {
+		wasPresented = false
+	}
+	if req.AuthSessionID == 0 {
+		req.AuthSessionID = leaseAuthID
+	}
+	if req.AssetID == 0 {
+		req.AssetID = leaseAssetID
+	}
+
+	// 3. Load current user_item_state FOR UPDATE to evaluate server-assigned ownership fencing.
+	curState, curErr := scanItemState(tx.QueryRow(ctx, pgSelectUserItemStateForUpdateSQL, req.UserID, req.ItemID))
+	curExists := true
+	if errors.Is(curErr, pgx.ErrNoRows) {
+		curExists = false
+		curState = ItemState{UserID: req.UserID, ItemID: req.ItemID}
+	} else if curErr != nil {
+		return StopPlaybackResult{}, curErr
+	}
+
+	superseded := ownerVersion > 0 && curExists && curState.ResumeOwnerVersion > ownerVersion
+	completed := wasPresented && !superseded && ShouldAutoComplete(reason, pos, dur)
+	stateMutated := false
+
+	resultState := curState
+	if wasPresented && !superseded {
+		stateMutated = true
+		effectiveOwner := max(ownerVersion, curState.ResumeOwnerVersion)
+		newerOwnerTakeover := ownerVersion > 0 && curState.ResumeOwnerPlaybackID != 0 && ownerVersion > curState.ResumeOwnerVersion
+
+		if completed {
+			resultState, err = scanItemState(tx.QueryRow(ctx, pgRecordPlaybackStoppedCompletedSQL,
+				req.UserID, req.ItemID, tsArg, req.PlaybackID, effectiveOwner, newerOwnerTakeover,
+			))
+		} else {
+			resultState, err = scanItemState(tx.QueryRow(ctx, pgRecordPlaybackStoppedProgressSQL,
+				req.UserID, req.ItemID, pos, tsArg, req.PlaybackID, effectiveOwner, newerOwnerTakeover,
+			))
+		}
+		if err != nil {
+			return StopPlaybackResult{}, err
+		}
+		if completed {
+			if err := refreshContainerRollupsExec(ctx, tx, req.UserID, []int64{req.ItemID}); err != nil {
+				return StopPlaybackResult{}, err
+			}
+		}
+	}
+
+	var resultLP *time.Time
+	if resultState.LastPlayedUnix > 0 {
+		t := time.UnixMilli(resultState.LastPlayedUnix).UTC()
+		resultLP = &t
+	}
+
+	var committedAt time.Time
+	if err := tx.QueryRow(ctx, pgInsertTerminalReceiptSQL,
+		req.PlaybackID, req.UserID, req.ItemID, req.AuthSessionID, req.AssetID,
+		opID, max(req.EventSeq, 0), max(req.IntentRevision, 0), max(req.PlanRevision, 0),
+		string(reason), pos, dur,
+		completed, stateMutated,
+		resultState.Watched, resultState.PositionMS, resultState.PlayCount, resultState.Favorite, resultLP,
+		tsArg,
+	).Scan(&committedAt); err != nil {
+		return StopPlaybackResult{}, err
+	}
+
+	committedMS := committedAt.UTC().UnixMilli()
+	resultState.EventUnixMS = committedMS
+	resultState.TerminalPlaybackID = req.PlaybackID
+
+	if stateMutated {
+		if txPub := p.getTxPublisher(); txPub != nil {
+			if _, err := txPub.PublishTx(ctx, tx, bus.TopicPlaystate, resultState); err != nil {
+				return StopPlaybackResult{}, err
+			}
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return StopPlaybackResult{}, err
+	}
+
+	if stateMutated {
+		_ = p.RecordPlaybackEvent(ctx, PlaybackEvent{
+			UserID:       req.UserID,
+			ItemID:       req.ItemID,
+			AssetID:      req.AssetID,
+			SessionID:    req.AuthSessionID,
+			PlaybackID:   req.PlaybackID,
+			EventKind:    "stop",
+			StopReason:   string(reason),
+			PositionMS:   pos,
+			DurationMS:   dur,
+			ClientName:   req.ClientName,
+			DeviceID:     req.DeviceID,
+			DeliveryTier: req.DeliveryTier,
+		})
+	}
+
+	receipt := TerminalReceipt{
+		PlaybackID:         req.PlaybackID,
+		UserID:             req.UserID,
+		ItemID:             req.ItemID,
+		AuthSessionID:      req.AuthSessionID,
+		AssetID:            req.AssetID,
+		TerminalOpID:       opID,
+		EventSeq:           max(req.EventSeq, 0),
+		IntentRevision:     max(req.IntentRevision, 0),
+		PlanRevision:       max(req.PlanRevision, 0),
+		Reason:             reason,
+		ReportedPositionMS: pos,
+		LogicalDurationMS:  dur,
+		Completed:          completed,
+		StateMutated:       stateMutated,
+		ResultState:        resultState,
+		CommittedAtUnixMS:  committedMS,
+	}
+	return StopPlaybackResult{
+		State:        resultState,
+		Receipt:      receipt,
+		Deduplicated: false,
+	}, nil
+}
+
+// GetTerminalReceipt fetches the persisted terminal receipt for playbackID, if any.
+func (p *PGStore) GetTerminalReceipt(ctx context.Context, playbackID int64) (TerminalReceipt, bool, error) {
+	if p == nil || p.pool == nil || playbackID <= 0 {
+		return TerminalReceipt{}, false, nil
+	}
+	r, err := scanTerminalReceipt(p.pool.QueryRow(ctx, pgGetTerminalReceiptByIDSQL, playbackID))
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return TerminalReceipt{}, false, nil
+		}
+		return TerminalReceipt{}, false, err
+	}
+	return r, true, nil
 }

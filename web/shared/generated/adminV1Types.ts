@@ -163,6 +163,13 @@ export interface JobsResponse {
 }
 
 export interface ActiveStream {
+  playback_id?: string;
+  state?: 'planned' | 'presenting' | 'paused' | 'seeking' | 'recovering' | 'terminal';
+  intent_revision?: number;
+  plan_revision?: number;
+  event_seq?: number;
+  presented?: boolean;
+  logical_duration_ms?: number;
   session_id: number;
   user_id: number;
   item_id: number;
@@ -186,6 +193,12 @@ export interface PlaybackDecisionSummary {
 }
 
 export interface PlaybackDecisionTrace {
+  shadow_asset_id?: number;
+  shadow_tier?: string;
+  video_action?: string;
+  audio_action?: string;
+  grid_duration_ms?: number;
+  has_sub_window?: boolean;
   timestamp: string;
   protocol: string;
   user_id: number;

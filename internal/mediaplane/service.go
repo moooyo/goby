@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"path"
+	"sort"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -104,24 +105,42 @@ func sliceWindowSegments(segments []cmaf.SegmentSpec, win mediaWindow) (sliced [
 	if !win.active || len(segments) == 0 {
 		return segments, 0
 	}
-	startIdx := -1
-	endIdx := -1
-	for i, seg := range segments {
-		if seg.EndMS <= win.startMS {
-			continue
-		}
-		if win.endMS > 0 && seg.StartMS >= win.endMS {
-			break
-		}
-		if startIdx < 0 {
-			startIdx = i
-		}
-		endIdx = i + 1
+	startIdx := sort.Search(len(segments), func(i int) bool { return segments[i].EndMS > win.startMS })
+	endIdx := len(segments)
+	if win.endMS > 0 {
+		endIdx = sort.Search(len(segments), func(i int) bool { return segments[i].StartMS >= win.endMS })
 	}
-	if startIdx < 0 || endIdx <= startIdx {
+	if endIdx <= startIdx {
 		return nil, 0
 	}
 	return segments[startIdx:endIdx], startIdx
+}
+
+// RemuxAnchorMS returns the actual first physical segment start. A player
+// decodes from this point but only presents the requested logical window.
+func (s *Service) RemuxAnchorMS(ctx context.Context, assetID int64, revision int32, startMS int64) (int64, error) {
+	if startMS <= 0 {
+		return 0, nil
+	}
+	a, err := s.resolveAssetMeta(ctx, assetID)
+	if err != nil {
+		return 0, err
+	}
+	if revision != a.MediaRevision {
+		return 0, errPlanChanged
+	}
+	idx, err := s.getOrLoadIndex(ctx, a)
+	if err != nil {
+		return 0, err
+	}
+	if len(idx.segments) == 0 {
+		return 0, ErrInvalidSegment
+	}
+	seg := idx.segments[findSegmentIndexForMS(idx.segments, startMS)]
+	if startMS < seg.StartMS || startMS >= seg.EndMS {
+		return 0, ErrInvalidSegment
+	}
+	return seg.StartMS, nil
 }
 
 func windowScopedTrack(baseTrack string, win mediaWindow) string {
@@ -210,7 +229,7 @@ type Config struct {
 	BlockCacheMaxBytes  int64 // total unified BlockReadAheadCache LRU budget (default 128 MiB)
 	GridDurationMS      int64
 	IndexBuilder        MediaIndexBuilder
-	OnIndexMiss         func(ctx context.Context, asset AssetMeta)
+	OnIndexMiss         func(ctx context.Context, asset AssetMeta, raw []byte)
 	Now                 func() time.Time
 }
 
@@ -234,7 +253,7 @@ type Service struct {
 	fonts       *fontService
 	pgs         *pgsStreamService
 
-	onIndexMiss      func(ctx context.Context, asset AssetMeta)
+	onIndexMiss      func(ctx context.Context, asset AssetMeta, raw []byte)
 	onIndexMissSem   chan struct{}
 	indexBuilder     MediaIndexBuilder
 	indexBlobHits    atomic.Uint64
@@ -294,7 +313,7 @@ func NewService(cfg Config) (*Service, error) {
 		pgs:            newPGSStreamService(),
 		indexBuilder:   cfg.IndexBuilder,
 		onIndexMiss:    cfg.OnIndexMiss,
-		onIndexMissSem: make(chan struct{}, 16),
+		onIndexMissSem: make(chan struct{}, 4),
 	}, nil
 }
 

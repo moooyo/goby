@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -39,6 +40,7 @@ type S3Store struct {
 var (
 	_ Store                  = (*S3Store)(nil)
 	_ ConditionalDeleter     = (*S3Store)(nil)
+	_ GCPinner               = (*S3Store)(nil)
 	_ minGracePeriodProvider = (*S3Store)(nil)
 )
 
@@ -97,6 +99,120 @@ func (s *S3Store) blobsPrefix() string {
 		return "blobs/"
 	}
 	return s.prefix + "/blobs/"
+}
+
+func (s *S3Store) pinsPrefix() string {
+	if s.prefix == "" {
+		return "pins/"
+	}
+	return s.prefix + "/pins/"
+}
+
+type s3PinHandle struct {
+	store  *S3Store
+	objKey string
+}
+
+func (h *s3PinHandle) Release(ctx context.Context) error {
+	if h == nil || h.store == nil || h.objKey == "" {
+		return nil
+	}
+	err := h.store.client.DeleteObject(ctx, h.objKey)
+	if err != nil && !errors.Is(err, s3client.ErrNotFound) {
+		return err
+	}
+	return nil
+}
+
+// PinKeys uploads a TTL-bounded pin manifest under <prefix>/pins/ so concurrent
+// MarkAndSweep passes across nodes retain all pinned keys until Released or
+// expired.
+func (s *S3Store) PinKeys(ctx context.Context, keys []string, ttl time.Duration) (GCPinHandle, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	norm := normalizePinKeys(keys)
+	if len(norm) == 0 {
+		return &s3PinHandle{}, nil
+	}
+	id, err := newGCPinID()
+	if err != nil {
+		return nil, fmt.Errorf("blob: generate s3 pin id: %w", err)
+	}
+	payload := gcPinPayload{
+		ExpiresAt: s.cfg.Now().UTC().Add(resolvePinTTL(ttl)),
+		Keys:      norm,
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("blob: marshal s3 pin payload: %w", err)
+	}
+	sum := sha256.Sum256(raw)
+	objKey := s.pinsPrefix() + "pin-" + id + ".json"
+	if err := s.client.PutObject(ctx, objKey, bytes.NewReader(raw), int64(len(raw)), "application/json", hex.EncodeToString(sum[:])); err != nil {
+		return nil, fmt.Errorf("blob: upload s3 pin manifest: %w", err)
+	}
+	return &s3PinHandle{store: s, objKey: objKey}, nil
+}
+
+// PinnedKeys reads active pin manifests under <prefix>/pins/ and deletes
+// expired or malformed pin objects for crash-safe cleanup.
+func (s *S3Store) PinnedKeys(ctx context.Context, now time.Time) (map[string]struct{}, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if now.IsZero() {
+		now = s.cfg.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+	var (
+		pinned      map[string]struct{}
+		expiredKeys []string
+	)
+	err := s.client.ListObjectsV2(ctx, s.pinsPrefix(), func(obj s3client.ObjectInfo) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		relKey := strings.TrimLeft(obj.Key, "/")
+		base := path.Base(relKey)
+		if !strings.HasPrefix(base, "pin-") || !strings.HasSuffix(base, ".json") {
+			return nil
+		}
+		rc, _, gerr := s.client.GetObject(ctx, relKey)
+		if gerr != nil {
+			if errors.Is(gerr, s3client.ErrNotFound) {
+				return nil
+			}
+			return gerr
+		}
+		raw, rerr := io.ReadAll(io.LimitReader(rc, 64<<20))
+		_ = rc.Close()
+		if rerr != nil {
+			return rerr
+		}
+		var payload gcPinPayload
+		if jerr := json.Unmarshal(raw, &payload); jerr != nil || !payload.ExpiresAt.After(now) {
+			expiredKeys = append(expiredKeys, relKey)
+			return nil
+		}
+		if pinned == nil {
+			pinned = make(map[string]struct{}, len(payload.Keys))
+		}
+		for _, k := range payload.Keys {
+			if IsValidKey(k) {
+				pinned[k] = struct{}{}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	for _, expKey := range expiredKeys {
+		_ = s.client.DeleteObject(ctx, expKey)
+	}
+	return pinned, nil
 }
 
 func (s *S3Store) objectKey(key string) string {

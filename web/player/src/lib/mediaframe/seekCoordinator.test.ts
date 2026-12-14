@@ -8,6 +8,8 @@ import {
   computeInitialPullPosition,
   computeRewindTargetSec,
   findBufferGapTarget,
+  findContiguousBufferedEndSec,
+  findContiguousBufferedRange,
   isTimeBuffered,
   isTimeBufferedAcross,
   SeekCoordinator,
@@ -282,6 +284,104 @@ test('SeekCoordinator tracks monotonic seekEpoch, suppresses startup/gap seeks, 
   await new Promise((r) => setTimeout(r, 45));
   assert.equal(committed.length, 3);
   assert.equal(committed[2]!.sec, 200);
+
+  coord.destroy();
+});
+
+test('findContiguousBufferedRange selects exact island and SeekCoordinator notifies onBufferedSeek for both immediate and debounced buffered landings', async () => {
+  const islands = makeTimeRanges([
+    [0, 2],
+    [10, 12],
+  ]);
+  assert.deepEqual(findContiguousBufferedRange(islands, 1.1), { start: 0, end: 2 });
+  assert.equal(findContiguousBufferedEndSec(islands, 1.1), 2);
+  assert.equal(findContiguousBufferedEndSec(islands, 5.0), null);
+  assert.equal(findContiguousBufferedEndSec(islands, 10.5), 12);
+
+  // Short-tail computeInitialPullPosition: optional segment_count and seek_url_template.
+  const fixedWithSeek: NativeStreamTrackDTO = {
+    codec: 'avc1.640028',
+    init_url: '/media/v1/init.mp4',
+    segment_url_template: '/media/v1/seg/{index}.m4s',
+    seek_url_template: '/media/v1/seg/at.m4s?from_ms={ms}',
+  };
+  assert.deepEqual(
+    computeInitialPullPosition({ duration_ms: 8100, grid_duration_ms: 4000 }, fixedWithSeek, 8050),
+    { segIdx: 2, pendingSeekMs: 8050, knownTotalSegs: Number.POSITIVE_INFINITY },
+  );
+  const fixedNoSeek: NativeStreamTrackDTO = {
+    codec: 'avc1.640028',
+    init_url: '/media/v1/init.mp4',
+    segment_url_template: '/media/v1/seg/{index}.m4s',
+  };
+  assert.deepEqual(
+    computeInitialPullPosition(
+      { duration_ms: 8249, grid_duration_ms: 4000, segment_count: 2 },
+      fixedNoSeek,
+      8200,
+    ),
+    { segIdx: 1, pendingSeekMs: null, knownTotalSegs: 2 },
+  );
+  assert.deepEqual(
+    computeInitialPullPosition(
+      { duration_ms: 8250, grid_duration_ms: 4000 },
+      fixedNoSeek,
+      8200,
+      3,
+    ),
+    { segIdx: 2, pendingSeekMs: null, knownTotalSegs: 3 },
+  );
+
+  // SeekCoordinator onBufferedSeek fires both on immediate buffered return and when debounced target becomes buffered.
+  let clockMs = 1000;
+  const coord = new SeekCoordinator({
+    rapidSeekDebounceMs: 20,
+    nowMs: () => clockMs,
+  });
+  const bufferedLandings: Array<{ sec: number; hadPendingAbort: boolean }> = [];
+  let target10Buffered = false;
+
+  coord.handleSeeking(8.1, {
+    isBuffered: () => false,
+    onAbortInFlight: () => {},
+    onCommitSeek: () => {},
+  });
+  clockMs += 20;
+  coord.handleSeeking(10.1, {
+    isBuffered: () => false,
+    onAbortInFlight: () => {},
+    onCommitSeek: () => {},
+    onBufferedSeek: (sec, hadPendingAbort) => bufferedLandings.push({ sec, hadPendingAbort }),
+  });
+  clockMs += 20;
+  coord.handleSeeking(1.1, {
+    isBuffered: () => true,
+    onAbortInFlight: () => {},
+    onCommitSeek: () => {},
+    onBufferedSeek: (sec, hadPendingAbort) => bufferedLandings.push({ sec, hadPendingAbort }),
+  });
+  assert.deepEqual(bufferedLandings, [{ sec: 1.1, hadPendingAbort: true }]);
+
+  // Now test debounced target becoming buffered before timer expires.
+  clockMs += 1000;
+  coord.handleSeeking(8.1, {
+    isBuffered: () => false,
+    onAbortInFlight: () => {},
+    onCommitSeek: () => {},
+  });
+  clockMs += 20;
+  coord.handleSeeking(10.1, {
+    isBuffered: () => target10Buffered,
+    onAbortInFlight: () => {},
+    onCommitSeek: () => assert.fail('should not commit buffered target'),
+    onBufferedSeek: (sec, hadPendingAbort) => bufferedLandings.push({ sec, hadPendingAbort }),
+  });
+  target10Buffered = true;
+  await new Promise((r) => setTimeout(r, 40));
+  assert.deepEqual(bufferedLandings, [
+    { sec: 1.1, hadPendingAbort: true },
+    { sec: 10.1, hadPendingAbort: true },
+  ]);
 
   coord.destroy();
 });

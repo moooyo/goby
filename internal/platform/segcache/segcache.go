@@ -20,21 +20,39 @@ import (
 // defaultFlightTimeout bounds singleflight compute duration when all callers are
 // decoupled from the shared compute context via context.WithoutCancel.
 const (
-	defaultFlightTimeout          = 2 * time.Minute
-	maxSegmentBytes               = 64 << 20 // 64 MiB safety cap for remote segment reads
-	defaultMaxBytes         int64 = 256 << 20
-	defaultMaxSpillBytes    int64 = 1 << 30 // 1 GiB default NVMe spillover budget
-	defaultMaxSpillEntries        = 16384   // safety cap on spill file count
-	ringShardCount                = 64
-	defaultSpillQueueSize         = 256
+	defaultFlightTimeout = 2 * time.Minute
+	// MaxCacheableSegmentBytes bounds whole-segment assembly and remote reads.
+	MaxCacheableSegmentBytes       = 64 << 20
+	maxSegmentBytes                = MaxCacheableSegmentBytes
+	defaultMaxBytes          int64 = 256 << 20
+	defaultMaxSpillBytes     int64 = 1 << 30 // 1 GiB default NVMe spillover budget
+	defaultMaxSpillEntries         = 16384   // safety cap on spill file count
+	ringShardCount                 = 64
+	defaultSpillQueueSize          = 256
 )
 
 // ErrNotFound indicates the requested segment is not cached.
 var ErrNotFound = errors.New("segcache: not found")
 
+// Timeline identifies the segmentation rule in addition to the asset revision.
+// Natural schedules group keyframes using the target duration, so both fields
+// matter even when the same source is copied rather than transcoded.
+type Timeline struct {
+	GridMS  int64
+	Natural bool
+}
+
+func (t Timeline) String() string {
+	if t.Natural {
+		return fmt.Sprintf("gop%d", t.GridMS)
+	}
+	return fmt.Sprintf("grid%d", t.GridMS)
+}
+
 // SegmentKey uniquely identifies an immutable CMAF init or media segment so
 // sequential playback and random seeks share outputs across all users and nodes.
 type SegmentKey struct {
+	Timeline      Timeline
 	AssetID       int64
 	MediaRevision int32
 	ProfileHash   string // canonical rendition ladder hash (e.g. "1080p-8m-h264-aac")
@@ -44,7 +62,7 @@ type SegmentKey struct {
 
 // String returns a deterministic, filesystem-safe cache key.
 func (k SegmentKey) String() string {
-	return fmt.Sprintf("a%d_r%d_%s_%s_%d", k.AssetID, k.MediaRevision, k.ProfileHash, k.Track, k.Index)
+	return fmt.Sprintf("v6_a%d_r%d_%s_%s_%s_%d", k.AssetID, k.MediaRevision, k.Timeline, k.ProfileHash, k.Track, k.Index)
 }
 
 // Store is the shared segment cache substrate (local L1 RAM ring + optional
@@ -123,35 +141,14 @@ type spillRef struct {
 	size     int64
 }
 
-// flightGroup coalesces concurrent segment computations per key via
-// kernel/singleflight while returning immutable copied byte slices.
-type flightGroup struct {
-	group *singleflight.Group[SegmentKey, []byte]
-}
-
-func newFlightGroup() *flightGroup {
-	return &flightGroup{
-		group: singleflight.New[SegmentKey, []byte](defaultFlightTimeout),
-	}
-}
-
-func (g *flightGroup) Coalesced() int64 {
-	return g.group.Coalesced()
-}
-
-func (g *flightGroup) Do(ctx context.Context, key SegmentKey, fn func(context.Context) ([]byte, error)) ([]byte, error) {
-	return g.group.Do(ctx, key, func(computeCtx context.Context) ([]byte, error) {
-		data, err := fn(computeCtx)
-		if err != nil {
-			return nil, err
-		}
-		if len(data) == 0 {
-			return nil, nil
-		}
-		cp := make([]byte, len(data))
-		copy(cp, data)
-		return cp, nil
-	})
+// Resident reports only completed, in-memory entries without spilling, reading
+// disk, updating LRU state or contacting shared storage.
+func (s *RingStore) Resident(key SegmentKey) bool {
+	sh := &s.shards[ringShardIndex(key)]
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	e := sh.items[key]
+	return e != nil && len(e.data) > 0
 }
 
 type ringShard struct {
@@ -230,7 +227,7 @@ type RingStore struct {
 	spillWorkerWG  sync.WaitGroup
 	spillCloseOnce sync.Once
 
-	flights *flightGroup
+	flights *singleflight.Group[SegmentKey, []byte]
 }
 
 // NewRingStore creates a bounded LRU segment store with default spill limits.
@@ -279,7 +276,7 @@ func NewRingStoreWithConfig(cfg Config) (*RingStore, error) {
 		maxSpillEntries: maxSpillEntries,
 		spillLRU:        list.New(),
 		spillIdleCh:     idleCh,
-		flights:         newFlightGroup(),
+		flights:         singleflight.New[SegmentKey, []byte](defaultFlightTimeout),
 	}
 	for i := range s.shards {
 		s.shards[i].items = make(map[SegmentKey]*ringEntry)
@@ -462,6 +459,11 @@ func (s *RingStore) Put(_ context.Context, key SegmentKey, data []byte) error {
 	}
 	cp := make([]byte, len(data))
 	copy(cp, data)
+	return s.putOwned(key, cp)
+}
+
+// putOwned only receives a private copy which is never returned for mutation.
+func (s *RingStore) putOwned(key SegmentKey, cp []byte) error {
 	size := int64(len(cp))
 
 	shardIdx := ringShardIndex(key)
@@ -537,7 +539,8 @@ func (s *RingStore) GetOrCompute(ctx context.Context, key SegmentKey, compute fu
 	return s.flights.Do(ctx, key, func(computeCtx context.Context) ([]byte, error) {
 		data, err := compute(computeCtx)
 		if err == nil && len(data) > 0 {
-			_ = s.Put(computeCtx, key, data)
+			data = append([]byte(nil), data...)
+			_ = s.putOwned(key, data)
 		}
 		return data, err
 	})

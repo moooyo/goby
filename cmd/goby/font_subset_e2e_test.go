@@ -36,6 +36,7 @@ func TestRealRustHelperFontSubsetEndToEnd(t *testing.T) {
 	}
 
 	fontCandidates := []string{
+		strings.TrimSpace(os.Getenv("GOBY_TEST_TTF")),
 		"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
 		"/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
 		"/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",

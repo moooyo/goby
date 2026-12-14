@@ -46,6 +46,7 @@ pub struct PersistentHwState {
     pub hw_device: String,
     pub qsv_low_power: bool,
     pub dec_frames_epoch: Cell<u64>,
+    pub pl_output_pool_epoch: Cell<u64>,
 }
 
 impl Default for PersistentHwState {
@@ -71,6 +72,7 @@ impl PersistentHwState {
             hw_device: String::new(),
             qsv_low_power: false,
             dec_frames_epoch: Cell::new(0),
+            pl_output_pool_epoch: Cell::new(0),
         }
     }
 
@@ -85,9 +87,8 @@ impl PersistentHwState {
 
     pub fn take_cached_stream(&self, key: &StreamSessionKey) -> Option<CachedStreamSession> {
         let mut slot = self.cached_stream.borrow_mut();
-        let current_epoch = self.dec_frames_epoch.get();
         if let Some(sess) = slot.as_ref() {
-            if sess.matches(key, current_epoch) {
+            if sess.matches(key, self) {
                 return slot.take();
             }
         }
@@ -118,13 +119,138 @@ impl PersistentHwState {
     }
 
     pub fn invalidate_pl_output_pool(&self) {
-        self.pl_output_pool.borrow_mut().take();
+        if self.pl_output_pool.borrow_mut().take().is_some() {
+            self.pl_output_pool_epoch
+                .set(self.pl_output_pool_epoch.get().wrapping_add(1));
+        }
+    }
+
+    pub fn pl_output_pool_epoch(&self) -> u64 {
+        self.pl_output_pool_epoch.get()
     }
 
     pub fn flush_placebo_cache(&self) {
         if let Some(ref ctx) = self.pl_ctx {
             ctx.flush_cache();
         }
+    }
+
+    /// Returns the warm hardware device context backing an output pool of `kind`,
+    /// or `None` for software pools or when no matching device is active.
+    pub fn output_pool_device_ref(
+        &self,
+        kind: goby_placebo::OutputPoolKind,
+    ) -> Option<&AvBufferRef> {
+        match kind {
+            goby_placebo::OutputPoolKind::Software => None,
+            goby_placebo::OutputPoolKind::Vaapi => {
+                if self.hw_device_type == ffi::AV_HWDEVICE_TYPE_VAAPI {
+                    self.hw_device_ctx.as_ref()
+                } else if self.hw_device_type == ffi::AV_HWDEVICE_TYPE_QSV {
+                    self.vaapi_parent_ctx.as_ref()
+                } else {
+                    None
+                }
+            }
+            goby_placebo::OutputPoolKind::Cuda => {
+                if self.hw_device_type == ffi::AV_HWDEVICE_TYPE_CUDA {
+                    self.hw_device_ctx.as_ref()
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Reuses or allocates a typed `OutputSurfacePool` (Software, VA-API, or CUDA)
+    /// matching `key`. Returns `Ok(Some(frames_ref))` for hardware pools and
+    /// `Ok(None)` for software pools.
+    pub fn ensure_placebo_output_pool(
+        &self,
+        key: goby_placebo::OutputPoolKey,
+        pool_size: usize,
+    ) -> Result<Option<AvBufferRef>, String> {
+        goby_placebo::validate_output_pool_sw_format(key.kind, key.sw_format)?;
+        let expected_dev = match key.kind {
+            goby_placebo::OutputPoolKind::Software => None,
+            goby_placebo::OutputPoolKind::Vaapi => Some(
+                self.output_pool_device_ref(goby_placebo::OutputPoolKind::Vaapi)
+                    .ok_or_else(|| {
+                        "no VA-API device context available for placebo output pool".to_string()
+                    })?,
+            ),
+            goby_placebo::OutputPoolKind::Cuda => Some(
+                self.output_pool_device_ref(goby_placebo::OutputPoolKind::Cuda)
+                    .ok_or_else(|| {
+                        "no CUDA device context available for placebo output pool".to_string()
+                    })?,
+            ),
+        };
+
+        let mut slot = self.pl_output_pool.borrow_mut();
+        if let Some(ref existing) = *slot {
+            if existing.matches(&key) && existing.verify_frames_ctx().is_ok() {
+                match expected_dev {
+                    None => {
+                        if existing.hw_frames_ctx().is_none() {
+                            return Ok(None);
+                        }
+                    }
+                    Some(dev) => {
+                        if existing.frames_ctx_device_addr() == Some(dev.data_addr()) {
+                            if let Some(frames_ref) =
+                                existing.hw_frames_ctx().and_then(|r| r.try_clone())
+                            {
+                                return Ok(Some(frames_ref));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Release any mismatched pool before allocating a new one.
+        slot.take();
+
+        let pool = match key.kind {
+            goby_placebo::OutputPoolKind::Software => goby_placebo::OutputSurfacePool::new_software(
+                key.sw_format,
+                key.width,
+                key.height,
+                pool_size,
+            )?,
+            goby_placebo::OutputPoolKind::Vaapi => goby_placebo::OutputSurfacePool::new_vaapi(
+                expected_dev.expect("vaapi device validated above"),
+                key.sw_format,
+                key.width,
+                key.height,
+                pool_size,
+            )?,
+            goby_placebo::OutputPoolKind::Cuda => goby_placebo::OutputSurfacePool::new_cuda(
+                expected_dev.expect("cuda device validated above"),
+                key.sw_format,
+                key.width,
+                key.height,
+                pool_size,
+            )?,
+        };
+        let frames_ref = if key.kind.is_hardware() {
+            Some(
+                pool.hw_frames_ctx()
+                    .and_then(|r| r.try_clone())
+                    .ok_or_else(|| {
+                        format!(
+                            "{} OutputSurfacePool missing AVHWFramesContext",
+                            key.kind.as_str()
+                        )
+                    })?,
+            )
+        } else {
+            None
+        };
+        *slot = Some(pool);
+        self.pl_output_pool_epoch
+            .set(self.pl_output_pool_epoch.get().wrapping_add(1));
+        Ok(frames_ref)
     }
 
     /// Reuses or allocates a VA-API `OutputSurfacePool` matching `(sw_format,
@@ -137,41 +263,11 @@ impl PersistentHwState {
         height: i32,
         pool_size: usize,
     ) -> Result<AvBufferRef, String> {
-        let vaapi_dev = if self.hw_device_type == ffi::AV_HWDEVICE_TYPE_VAAPI {
-            self.hw_device_ctx.as_ref()
-        } else if self.hw_device_type == ffi::AV_HWDEVICE_TYPE_QSV {
-            self.vaapi_parent_ctx.as_ref()
-        } else {
-            None
-        }
-        .ok_or_else(|| "no VA-API device context available for placebo output pool".to_string())?;
-
-        let key = goby_placebo::OutputPoolKey {
-            hw_type: ffi::AV_HWDEVICE_TYPE_VAAPI as i32,
-            sw_format: sw_format as i32,
-            width,
-            height,
-        };
-        let mut slot = self.pl_output_pool.borrow_mut();
-        if let Some(ref existing) = *slot {
-            if existing.matches(&key) {
-                if let Some(frames_ref) = existing.hw_frames_ctx().and_then(|r| r.try_clone()) {
-                    return Ok(frames_ref);
-                }
-            }
-        }
-        // Release any mismatched pool before allocating a new one.
-        slot.take();
-
-        let pool = goby_placebo::OutputSurfacePool::new_vaapi(
-            vaapi_dev, sw_format, width, height, pool_size,
-        )?;
-        let frames_ref = pool
-            .hw_frames_ctx()
-            .and_then(|r| r.try_clone())
-            .ok_or_else(|| "VA-API OutputSurfacePool missing AVHWFramesContext".to_string())?;
-        *slot = Some(pool);
-        Ok(frames_ref)
+        self.ensure_placebo_output_pool(
+            goby_placebo::OutputPoolKey::vaapi(sw_format, width, height),
+            pool_size,
+        )?
+        .ok_or_else(|| "VA-API OutputSurfacePool missing AVHWFramesContext".to_string())
     }
 
     /// Ensures `pl_output_pool` holds a CUDA `AVHWFramesContext` pool matching
@@ -183,38 +279,11 @@ impl PersistentHwState {
         height: i32,
         pool_size: usize,
     ) -> Result<AvBufferRef, String> {
-        let cuda_dev = if self.hw_device_type == ffi::AV_HWDEVICE_TYPE_CUDA {
-            self.hw_device_ctx.as_ref()
-        } else {
-            None
-        }
-        .ok_or_else(|| "no CUDA device context available for placebo output pool".to_string())?;
-
-        let key = goby_placebo::OutputPoolKey {
-            hw_type: ffi::AV_HWDEVICE_TYPE_CUDA as i32,
-            sw_format: sw_format as i32,
-            width,
-            height,
-        };
-        let mut slot = self.pl_output_pool.borrow_mut();
-        if let Some(ref existing) = *slot {
-            if existing.matches(&key) {
-                if let Some(frames_ref) = existing.hw_frames_ctx().and_then(|r| r.try_clone()) {
-                    return Ok(frames_ref);
-                }
-            }
-        }
-        slot.take();
-
-        let pool = goby_placebo::OutputSurfacePool::new_cuda(
-            cuda_dev, sw_format, width, height, pool_size,
-        )?;
-        let frames_ref = pool
-            .hw_frames_ctx()
-            .and_then(|r| r.try_clone())
-            .ok_or_else(|| "CUDA OutputSurfacePool missing AVHWFramesContext".to_string())?;
-        *slot = Some(pool);
-        Ok(frames_ref)
+        self.ensure_placebo_output_pool(
+            goby_placebo::OutputPoolKey::cuda(sw_format, width, height),
+            pool_size,
+        )?
+        .ok_or_else(|| "CUDA OutputSurfacePool missing AVHWFramesContext".to_string())
     }
 
     /// Flushes dirty `pl_cache` entries to disk when the helper goes idle.
@@ -224,8 +293,53 @@ impl PersistentHwState {
         }
     }
 
-    /// Allocates a fresh pooled VA-API `AvFrame` from the active `pl_output_pool`.
-    pub fn alloc_placebo_vaapi_output_frame(&self) -> Result<AvFrame, String> {
+    /// Verifies that the active `pl_output_pool` matches `expected_key` and
+    /// `expected_frames_data_addr` (for hardware pools) or has no hardware
+    /// frames context (for software pools).
+    pub fn verify_active_pl_output_pool(
+        &self,
+        expected_key: &goby_placebo::OutputPoolKey,
+        expected_frames_data_addr: Option<usize>,
+    ) -> Result<(), String> {
+        let slot = self.pl_output_pool.borrow();
+        let pool = slot
+            .as_ref()
+            .ok_or_else(|| "pl_output_pool is not initialized".to_string())?;
+        if !pool.matches(expected_key) {
+            return Err(format!(
+                "pl_output_pool key mismatch: active {:?}, expected {:?}",
+                pool.key(),
+                expected_key
+            ));
+        }
+        pool.verify_frames_ctx()?;
+        if expected_key.kind.is_hardware() {
+            let active_addr = pool.hw_frames_ctx().map(|r| r.data_addr());
+            if active_addr.is_none() || active_addr != expected_frames_data_addr {
+                return Err(format!(
+                    "pl_output_pool {} AVHWFramesContext mismatch: active {:?}, expected {:?}",
+                    expected_key.kind.as_str(),
+                    active_addr,
+                    expected_frames_data_addr
+                ));
+            }
+        } else if expected_frames_data_addr.is_some() || pool.hw_frames_ctx().is_some() {
+            return Err(
+                "software pl_output_pool must not carry or expect an AVHWFramesContext".to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Allocates a fresh pooled `AvFrame` from the active `pl_output_pool` after
+    /// verifying that the pool strictly matches `expected_key` and
+    /// `expected_frames_data_addr`.
+    pub fn alloc_placebo_output_frame(
+        &self,
+        expected_key: &goby_placebo::OutputPoolKey,
+        expected_frames_data_addr: Option<usize>,
+    ) -> Result<AvFrame, String> {
+        self.verify_active_pl_output_pool(expected_key, expected_frames_data_addr)?;
         let mut slot = self.pl_output_pool.borrow_mut();
         let pool = slot
             .as_mut()
@@ -1150,7 +1264,9 @@ pub fn probe_hardware_matrix(requested_backend: &str, requested_device: &str) ->
     let has_direct_placebo = hw.pl_ctx.is_some();
     let is_cuda_backend = backend_norm == "nvenc" || backend_norm == "cuda";
     let filters = ProbeFilterCap {
-        scale_vaapi: backend_norm == "vaapi" && has_direct_placebo,
+        scale_vaapi: backend_norm == "vaapi"
+            && has_direct_placebo
+            && goby_placebo::ffi::has_vaapi(),
         deinterlace_vaapi: false,
         vulkan_libplacebo: has_direct_placebo,
         vulkan_yadif: has_direct_placebo,
@@ -1344,5 +1460,84 @@ mod tests {
         let roundtrip: ProbeFilterCap =
             goby_helper_wire::wire::from_json_slice(raw_with.as_bytes()).unwrap();
         assert_eq!(roundtrip, with);
+    }
+
+    #[test]
+    fn placebo_output_pool_enforces_typed_key_epoch_and_device_requirements() {
+        let hw = PersistentHwState::software_only();
+        assert_eq!(hw.pl_output_pool_epoch(), 0);
+
+        // Hardware output pools must be rejected when no matching HW device context exists.
+        assert!(hw
+            .ensure_cuda_output_pool(ffi::AV_PIX_FMT_NV12, 128, 128, 4)
+            .is_err());
+        assert!(hw
+            .ensure_vaapi_output_pool(ffi::AV_PIX_FMT_NV12, 128, 128, 4)
+            .is_err());
+        assert_eq!(hw.pl_output_pool_epoch(), 0);
+
+        // Allocate a software output pool and verify reuse preserves epoch.
+        let sw_8bit = goby_placebo::OutputPoolKey::software(ffi::AV_PIX_FMT_YUV420P, 64, 64);
+        assert!(hw
+            .ensure_placebo_output_pool(sw_8bit, 4)
+            .expect("software pool")
+            .is_none());
+        let epoch1 = hw.pl_output_pool_epoch();
+        assert_eq!(epoch1, 1);
+
+        assert!(hw
+            .ensure_placebo_output_pool(sw_8bit, 4)
+            .expect("reuse software pool")
+            .is_none());
+        assert_eq!(
+            hw.pl_output_pool_epoch(),
+            epoch1,
+            "reusing identical typed pool must not bump epoch"
+        );
+
+        // Exact key allocation succeeds and produces matching software AVFrame.
+        let frame = hw
+            .alloc_placebo_output_frame(&sw_8bit, None)
+            .expect("alloc matching software frame");
+        unsafe {
+            assert_eq!((*frame.as_ptr()).format, ffi::AV_PIX_FMT_YUV420P as i32);
+            assert_eq!((*frame.as_ptr()).width, 64);
+            assert_eq!((*frame.as_ptr()).height, 64);
+            assert!((*frame.as_ptr()).hw_frames_ctx.is_null());
+        }
+
+        // Mismatched kind (CUDA / VAAPI), sw_format, dimensions, or non-None hw_frames addr must fail.
+        let cuda_same_res = goby_placebo::OutputPoolKey::cuda(ffi::AV_PIX_FMT_NV12, 64, 64);
+        let vaapi_same_res = goby_placebo::OutputPoolKey::vaapi(ffi::AV_PIX_FMT_NV12, 64, 64);
+        let sw_10bit = goby_placebo::OutputPoolKey::software(ffi::AV_PIX_FMT_YUV420P10LE, 64, 64);
+        let sw_other_res = goby_placebo::OutputPoolKey::software(ffi::AV_PIX_FMT_YUV420P, 128, 64);
+        assert!(hw.alloc_placebo_output_frame(&cuda_same_res, Some(1)).is_err());
+        assert!(hw.alloc_placebo_output_frame(&vaapi_same_res, Some(1)).is_err());
+        assert!(hw.alloc_placebo_output_frame(&sw_10bit, None).is_err());
+        assert!(hw.alloc_placebo_output_frame(&sw_other_res, None).is_err());
+        assert!(hw.alloc_placebo_output_frame(&sw_8bit, Some(0x1000)).is_err());
+
+        // Replacing with a different sw_format bumps epoch and rejects the old key.
+        assert!(hw
+            .ensure_placebo_output_pool(sw_10bit, 4)
+            .expect("replace with 10-bit software pool")
+            .is_none());
+        let epoch2 = hw.pl_output_pool_epoch();
+        assert_eq!(epoch2, 2);
+        assert!(hw.alloc_placebo_output_frame(&sw_8bit, None).is_err());
+        let frame10 = hw
+            .alloc_placebo_output_frame(&sw_10bit, None)
+            .expect("alloc 10-bit software frame");
+        unsafe {
+            assert_eq!(
+                (*frame10.as_ptr()).format,
+                ffi::AV_PIX_FMT_YUV420P10LE as i32
+            );
+        }
+
+        // Invalidation bumps epoch and causes subsequent allocation to fail cleanly.
+        hw.invalidate_pl_output_pool();
+        assert_eq!(hw.pl_output_pool_epoch(), 3);
+        assert!(hw.alloc_placebo_output_frame(&sw_10bit, None).is_err());
     }
 }

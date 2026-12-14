@@ -19,11 +19,23 @@ type streamIdentity struct {
 	mediaRevision int32
 	profileHash   string
 	track         string
+	timeline      segcache.Timeline
 	mode          string
 }
 
 func (k streamIdentity) String() string {
-	return fmt.Sprintf("%d:%d:%s:%s:%s", k.assetID, k.mediaRevision, k.profileHash, k.track, k.mode)
+	return fmt.Sprintf("%d:%d:%s:%s:%s:%s", k.assetID, k.mediaRevision, k.profileHash, k.track, k.timeline.String(), k.mode)
+}
+
+func streamIdentityFor(req SegmentRequest) streamIdentity {
+	return streamIdentity{
+		assetID:       req.AssetID,
+		mediaRevision: req.MediaRevision,
+		profileHash:   req.ProfileHash,
+		track:         req.Track,
+		timeline:      req.Timeline(),
+		mode:          req.Mode,
+	}
 }
 
 type inFlightPart struct {
@@ -41,6 +53,14 @@ type inFlightSegment struct {
 	notify    chan struct{}
 }
 
+type streamSubscription struct {
+	id        uint64
+	sessionID int64
+	lane      string
+	segIdx    int
+	cancelCh  chan struct{}
+}
+
 type activeStream struct {
 	sessionID int64
 	streamKey streamIdentity
@@ -50,35 +70,135 @@ type activeStream struct {
 	cancel context.CancelFunc
 	done   chan struct{}
 
-	mu         sync.Mutex
-	cursor     int
-	maxEmitted int
-	hasMedia   bool
-	batchSize  atomic.Int32
-	emitted    map[int]struct{}
-	inFlight   map[int]*inFlightSegment
-	preempted  bool
-	err        error
-	emitCh     chan struct{}
-	cursorWake chan struct{}
+	// Slot ownership fields are guarded exclusively by Scheduler.mu.
+	holdsSlot bool
+	slotOwner *sessionState
+
+	mu            sync.Mutex
+	cursor        int
+	maxEmitted    int
+	hasMedia      bool
+	batchSize     atomic.Int32
+	emitted       map[int]struct{}
+	inFlight      map[int]*inFlightSegment
+	ownerAttached bool
+	isPrefetch    bool
+	subs          map[uint64]streamSubscription
+	nextSubID     uint64
+	preempted     bool
+	err           error
+	emitCh        chan struct{}
+	cursorWake    chan struct{}
 }
 
 func newActiveStream(parent context.Context, sessionID int64, key streamIdentity, startSeg int) *activeStream {
 	ctx, cancel := context.WithCancel(parent)
 	return &activeStream{
-		sessionID:  sessionID,
-		streamKey:  key,
-		startSeg:   startSeg,
-		ctx:        ctx,
-		cancel:     cancel,
-		done:       make(chan struct{}),
-		cursor:     startSeg,
-		maxEmitted: -2,
-		emitted:    make(map[int]struct{}),
-		inFlight:   make(map[int]*inFlightSegment),
-		emitCh:     make(chan struct{}),
-		cursorWake: make(chan struct{}, 1),
+		sessionID:     sessionID,
+		streamKey:     key,
+		startSeg:      startSeg,
+		ctx:           ctx,
+		cancel:        cancel,
+		done:          make(chan struct{}),
+		cursor:        startSeg,
+		maxEmitted:    -2,
+		emitted:       make(map[int]struct{}),
+		inFlight:      make(map[int]*inFlightSegment),
+		ownerAttached: true,
+		subs:          make(map[uint64]streamSubscription),
+		emitCh:        make(chan struct{}),
+		cursorWake:    make(chan struct{}, 1),
 	}
+}
+
+func (st *activeStream) addSubscriber(sessionID int64, lane string, segIdx int, cancelCh chan struct{}) uint64 {
+	st.mu.Lock()
+	st.nextSubID++
+	id := st.nextSubID
+	st.subs[id] = streamSubscription{
+		id:        id,
+		sessionID: sessionID,
+		lane:      lane,
+		segIdx:    segIdx,
+		cancelCh:  cancelCh,
+	}
+	st.mu.Unlock()
+	return id
+}
+
+func (st *activeStream) hasUnemittedSubscriberLocked() bool {
+	for _, sub := range st.subs {
+		if _, alreadyEmitted := st.emitted[sub.segIdx]; !alreadyEmitted {
+			return true
+		}
+	}
+	return false
+}
+
+func (st *activeStream) removeSubscriber(subID uint64) bool {
+	st.mu.Lock()
+	if _, ok := st.subs[subID]; !ok {
+		st.mu.Unlock()
+		return false
+	}
+	delete(st.subs, subID)
+	shouldCancel := !st.ownerAttached && !st.isPrefetch && !st.hasUnemittedSubscriberLocked() && !st.preempted
+	if shouldCancel {
+		st.preempted = true
+	}
+	st.mu.Unlock()
+	if !shouldCancel {
+		select {
+		case st.cursorWake <- struct{}{}:
+		default:
+		}
+	}
+	return shouldCancel
+}
+
+func (st *activeStream) detachOwner() bool {
+	st.mu.Lock()
+	st.ownerAttached = false
+	shouldCancel := !st.isPrefetch && !st.hasUnemittedSubscriberLocked() && !st.preempted
+	if shouldCancel {
+		st.preempted = true
+	}
+	st.mu.Unlock()
+	select {
+	case st.cursorWake <- struct{}{}:
+	default:
+	}
+	return shouldCancel
+}
+
+func (st *activeStream) detachPrefetch() bool {
+	st.mu.Lock()
+	st.ownerAttached = false
+	st.isPrefetch = false
+	shouldCancel := !st.hasUnemittedSubscriberLocked() && !st.preempted
+	if shouldCancel {
+		st.preempted = true
+	}
+	st.mu.Unlock()
+	select {
+	case st.cursorWake <- struct{}{}:
+	default:
+	}
+	return shouldCancel
+}
+
+func (st *activeStream) shouldTrimAfterEmit(segIdx int) bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.ownerAttached || st.isPrefetch {
+		return false
+	}
+	for _, sub := range st.subs {
+		if _, alreadyEmitted := st.emitted[sub.segIdx]; !alreadyEmitted && sub.segIdx > segIdx {
+			return false
+		}
+	}
+	return true
 }
 
 func (st *activeStream) getOrCreateInFlightLocked(segIdx int) *inFlightSegment {
@@ -200,6 +320,22 @@ func (st *activeStream) covers(segIdx int, maxForwardSkip int) bool {
 	if st.hasMedia && segIdx <= st.maxEmitted {
 		return false
 	}
+	// A detached/draining producer only finishes segments already demanded by
+	// active subscribers (or currently in flight) and does not extend its range.
+	if !st.ownerAttached && !st.isPrefetch {
+		maxWanted := -2
+		for _, sub := range st.subs {
+			if sub.segIdx > maxWanted {
+				maxWanted = sub.segIdx
+			}
+		}
+		for idx := range st.inFlight {
+			if idx > maxWanted {
+				maxWanted = idx
+			}
+		}
+		return segIdx <= maxWanted
+	}
 	// Measure forward distance from the active encode frontier (the segment being
 	// encoded right now) rather than the 24s lookahead watermark, so short forward
 	// seeks skipping 2+ un-encoded segments preempt immediately instead of waiting
@@ -241,15 +377,25 @@ func sessionLaneForStreamKey(streamKey string) string {
 	return "video"
 }
 
+type sessionSubRef struct {
+	st       *activeStream
+	subID    uint64
+	segIdx   int
+	cancelCh chan struct{}
+	closed   bool
+}
+
 type sessionState struct {
-	id           int64
-	laneKey      sessionLaneKey
-	holdsSlot    bool
-	gen          uint64
-	genCh        chan struct{}
-	pendingCount int
-	stream       *activeStream
-	lastSeekAt   time.Time
+	id             int64
+	laneKey        sessionLaneKey
+	holdsSlot      bool
+	gen            uint64
+	genCh          chan struct{}
+	pendingCount   int
+	stream         *activeStream
+	teardownStream *activeStream
+	subs           map[*sessionSubRef]struct{}
+	lastSeekAt     time.Time
 
 	// In-flight start tracking so concurrent cold-start requests for the same
 	// session and stream (e.g., init.mp4 + seg/0.m4s) coalesce instead of
@@ -311,16 +457,198 @@ func deliverInFlightPart(p inFlightPart, writeChunk SegmentChunkSink, writePart 
 	return writeChunk(p.data)
 }
 
+func (s *Scheduler) subscribeToStreamLocked(
+	sess *sessionState,
+	st *activeStream,
+	sessionID int64,
+	lane string,
+	segIdx int,
+) *sessionSubRef {
+	cancelCh := make(chan struct{})
+	subID := st.addSubscriber(sessionID, lane, segIdx, cancelCh)
+	ref := &sessionSubRef{
+		st:       st,
+		subID:    subID,
+		segIdx:   segIdx,
+		cancelCh: cancelCh,
+	}
+	if sess != nil {
+		if sess.subs == nil {
+			sess.subs = make(map[*sessionSubRef]struct{})
+		}
+		sess.subs[ref] = struct{}{}
+	}
+	return ref
+}
+
+func (s *Scheduler) unsubscribeFromStream(sess *sessionState, ref *sessionSubRef) {
+	if ref == nil {
+		return
+	}
+	s.mu.Lock()
+	if sess != nil && sess.subs != nil {
+		delete(sess.subs, ref)
+	}
+	shouldCancel := ref.st.removeSubscriber(ref.subID)
+	if sess != nil {
+		s.maybeReleaseSlotLocked(sess)
+	}
+	s.mu.Unlock()
+	if shouldCancel {
+		ref.st.cancel()
+	}
+}
+
+func isSubCanceled(ch <-chan struct{}) bool {
+	if ch == nil {
+		return false
+	}
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
+// detachSessionStreamLocked detaches sess from its owned activeStream. If other
+// active subscribers remain on the stream, the producer stays alive to finish
+// their segments (trimming unneeded lookahead) and retains its own pool slot
+// until its executor exits. If no other subscribers remain, the stream is
+// canceled immediately and returned so callers can wait for teardown.
+// Caller must hold s.mu.
+func (s *Scheduler) detachSessionStreamLocked(sess *sessionState, preserveSlotForSeek bool, countPreemption bool) *activeStream {
+	if sess == nil || sess.stream == nil {
+		return nil
+	}
+	st := sess.stream
+	sess.stream = nil
+
+	for ref := range sess.subs {
+		if ref.st == st {
+			delete(sess.subs, ref)
+			if !ref.closed {
+				ref.closed = true
+				close(ref.cancelCh)
+			}
+			st.removeSubscriber(ref.subID)
+		}
+	}
+
+	shouldCancel := st.detachOwner()
+	if shouldCancel {
+		if preserveSlotForSeek && st.slotOwner == sess {
+			sess.teardownStream = st
+		} else if st.slotOwner == sess {
+			st.slotOwner = nil
+		}
+		st.cancel()
+		if countPreemption {
+			s.preemptions.Add(1)
+		}
+		return st
+	}
+
+	if st.slotOwner == sess {
+		st.slotOwner = nil
+	}
+	return nil
+}
+
+func (s *Scheduler) detachAllSubsLocked(sess *sessionState) []*activeStream {
+	if sess == nil || len(sess.subs) == 0 {
+		return nil
+	}
+	var canceled []*activeStream
+	for ref := range sess.subs {
+		delete(sess.subs, ref)
+		if !ref.closed {
+			ref.closed = true
+			close(ref.cancelCh)
+		}
+		if ref.st.removeSubscriber(ref.subID) {
+			ref.st.cancel()
+			canceled = append(canceled, ref.st)
+		}
+	}
+	return canceled
+}
+
+func (s *Scheduler) isSubCompatible(ref *sessionSubRef, targetKey streamIdentity, targetSeg int) bool {
+	if ref.st.streamKey != targetKey {
+		return false
+	}
+	if ref.segIdx == targetSeg || ref.segIdx < 0 || targetSeg < 0 {
+		return true
+	}
+	return ref.st.covers(targetSeg, s.cfg.MaxForwardSkipSegments)
+}
+
+func (s *Scheduler) detachObsoleteSubsLocked(sess *sessionState, targetKey streamIdentity, targetSeg int) []*activeStream {
+	if sess == nil || len(sess.subs) == 0 {
+		return nil
+	}
+	var canceled []*activeStream
+	for ref := range sess.subs {
+		if s.isSubCompatible(ref, targetKey, targetSeg) {
+			continue
+		}
+		delete(sess.subs, ref)
+		if !ref.closed {
+			ref.closed = true
+			close(ref.cancelCh)
+		}
+		if ref.st.removeSubscriber(ref.subID) {
+			ref.st.cancel()
+			canceled = append(canceled, ref.st)
+		}
+	}
+	return canceled
+}
+
+func (s *Scheduler) detachObsoleteSubsByKeyLocked(sess *sessionState, targetKeyStr string, targetSeg int) []*activeStream {
+	if sess == nil || len(sess.subs) == 0 {
+		return nil
+	}
+	var canceled []*activeStream
+	for ref := range sess.subs {
+		compatible := ref.st.streamKey.String() == targetKeyStr &&
+			(ref.segIdx == targetSeg || ref.segIdx < 0 || targetSeg < 0 || ref.st.covers(targetSeg, s.cfg.MaxForwardSkipSegments))
+		if compatible {
+			continue
+		}
+		delete(sess.subs, ref)
+		if !ref.closed {
+			ref.closed = true
+			close(ref.cancelCh)
+		}
+		if ref.st.removeSubscriber(ref.subID) {
+			ref.st.cancel()
+			canceled = append(canceled, ref.st)
+		}
+	}
+	return canceled
+}
+
 func (s *Scheduler) streamFromActive(
 	ctx context.Context,
+	sess *sessionState,
+	ref *sessionSubRef,
 	st *activeStream,
 	key segcache.SegmentKey,
 	writeChunk SegmentChunkSink,
 	writePart SegmentPartSink,
 ) (wroteBytes int, ok bool, err error) {
+	defer s.unsubscribeFromStream(sess, ref)
+
+	var subCancelCh <-chan struct{}
+	if ref != nil {
+		subCancelCh = ref.cancelCh
+	}
+
 	seg, alreadyEmitted := st.getOrCreateInFlight(key.Index)
 	if alreadyEmitted {
-		if data, cerr := s.cache.Get(ctx, key); cerr == nil {
+		if data, cerr := segcache.LocalStore(s.cache).Get(ctx, key); cerr == nil {
 			wrote, werr := deliverCachedSegment(key.Index, data, writeChunk, writePart)
 			if werr != nil {
 				return wrote, false, werr
@@ -359,10 +687,15 @@ func (s *Scheduler) streamFromActive(
 		if segErr != nil {
 			return wroteBytes, false, segErr
 		}
+		if isSubCanceled(subCancelCh) {
+			return wroteBytes, false, ErrPreempted
+		}
 
 		select {
 		case <-ctx.Done():
 			return wroteBytes, false, ctx.Err()
+		case <-subCancelCh:
+			return wroteBytes, false, ErrPreempted
 		case <-notify:
 		case <-st.done:
 			seg.mu.Lock()
@@ -388,7 +721,7 @@ func (s *Scheduler) streamFromActive(
 				return wroteBytes, true, nil
 			}
 			if wroteBytes == 0 {
-				if data, cerr := s.cache.Get(ctx, key); cerr == nil {
+				if data, cerr := segcache.LocalStore(s.cache).Get(ctx, key); cerr == nil {
 					wrote, werr := deliverCachedSegment(key.Index, data, writeChunk, writePart)
 					if werr != nil {
 						return wrote, false, werr
@@ -398,6 +731,9 @@ func (s *Scheduler) streamFromActive(
 			}
 			if segErr != nil {
 				return wroteBytes, false, segErr
+			}
+			if isSubCanceled(subCancelCh) {
+				return wroteBytes, false, ErrPreempted
 			}
 			st.mu.Lock()
 			preempted := st.preempted
@@ -417,28 +753,73 @@ func (s *Scheduler) streamFromActive(
 	}
 }
 
-func (s *Scheduler) advanceSessionCursorIfMatching(sessionID int64, sKey streamIdentity, segIdx int) {
-	if sessionID <= 0 || segIdx < 0 || s.activeStreamsCount.Load() == 0 {
+func (s *Scheduler) observeCachedDemand(req SegmentRequest, sKey streamIdentity) {
+	if req.SessionID <= 0 || req.SegmentIndex < 0 {
 		return
 	}
-	s.mu.RLock()
-	sess := s.sessions[sessionLaneKey{sessionID: sessionID, lane: sessionLaneForTrack(sKey.track)}]
-	var st *activeStream
-	if sess != nil && sess.stream != nil && sess.stream.streamKey == sKey {
-		st = sess.stream
-	}
-	s.mu.RUnlock()
-	if st == nil {
+	lane := sessionLaneForTrack(req.Track)
+	var preemptEv *seekPreemptEvent
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
 		return
 	}
-	if !st.advanceCursorIfInWindow(segIdx, s.cfg.LookaheadSegments) {
-		// Session sought outside the active stream's sequential window into cached
-		// segments; cancel/retire the obsolete stream cleanly rather than waking
-		// it to encode wasted intermediate segments.
-		if st.markPreempted() {
-			st.cancel()
-			s.preemptions.Add(1)
+	sess := s.sessions[sessionLaneKey{sessionID: req.SessionID, lane: lane}]
+	retired := false
+
+	if sess != nil {
+		if sess.stream != nil {
+			if sess.stream.streamKey == sKey {
+				if !sess.stream.advanceCursorIfInWindow(req.SegmentIndex, s.cfg.LookaheadSegments) {
+					s.detachSessionStreamLocked(sess, false, true)
+					retired = true
+				}
+			} else {
+				s.detachSessionStreamLocked(sess, false, true)
+				retired = true
+			}
 		}
+		if sess.pendingStartCh != nil && !pendingStartCovers(sess.pendingStreamKey, sess.pendingStartSeg, sKey, req.SegmentIndex, s.cfg.MaxForwardSkipSegments) {
+			sess.gen++
+			close(sess.genCh)
+			sess.genCh = make(chan struct{})
+			s.clearPendingStartLocked(sess, nil)
+			if sess.teardownStream != nil && sess.teardownStream.slotOwner == sess {
+				sess.teardownStream.slotOwner = nil
+			}
+			retired = true
+		}
+		if len(s.detachObsoleteSubsLocked(sess, sKey, req.SegmentIndex)) > 0 {
+			retired = true
+		}
+		if retired {
+			s.maybeReleaseSlotLocked(sess)
+		}
+	}
+
+	if s.cancelObsoleteSessionPrefetchesLocked(req.SessionID, lane, sKey, req.SegmentIndex) {
+		retired = true
+	}
+
+	if retired {
+		ev := seekPreemptEvent{
+			NodeID:        s.nodeID,
+			SessionID:     req.SessionID,
+			Lane:          lane,
+			StreamKey:     sKey.String(),
+			TargetSegment: req.SegmentIndex,
+			Seq:           s.nextPeerEventSeq(),
+		}
+		if sess != nil {
+			ev.Gen = sess.gen
+		}
+		preemptEv = &ev
+	}
+	s.mu.Unlock()
+
+	if preemptEv != nil {
+		s.publishSeekPreempt(*preemptEv)
 	}
 }
 
@@ -487,9 +868,9 @@ func (s *Scheduler) clearPendingStartLocked(sess *sessionState, expectedCh chan 
 	sess.pendingStartCh = nil
 }
 
-// retireObsoleteSessionLocked cancels any obsolete active stream or pending
-// seek owned by sess before coalescing onto a peer's in-flight computation.
-// Caller must hold s.mu.
+// retireObsoleteSessionLocked detaches any obsolete active stream, pending
+// seek, or obsolete subscriptions owned by sess before coalescing onto a peer's
+// in-flight computation. Caller must hold s.mu.
 func (s *Scheduler) retireObsoleteSessionLocked(sess *sessionState, targetKey streamIdentity, targetSeg int) *seekPreemptEvent {
 	if sess == nil {
 		return nil
@@ -500,27 +881,33 @@ func (s *Scheduler) retireObsoleteSessionLocked(sess *sessionState, targetKey st
 		close(sess.genCh)
 		sess.genCh = make(chan struct{})
 		s.clearPendingStartLocked(sess, nil)
-		if sess.stream != nil {
-			if sess.stream.markPreempted() {
-				sess.stream.cancel()
-				s.preemptions.Add(1)
-			}
+		s.detachSessionStreamLocked(sess, false, true)
+		if sess.teardownStream != nil && sess.teardownStream.slotOwner == sess {
+			sess.teardownStream.slotOwner = nil
 		}
 	}
-	s.maybeReleaseSlotLocked(sess)
-	if !retired || sess.id <= 0 {
-		return nil
+	if len(s.detachObsoleteSubsLocked(sess, targetKey, targetSeg)) > 0 {
+		retired = true
 	}
 	normSeg := targetSeg
 	if normSeg < 0 {
 		normSeg = 0
 	}
+	if sess.id > 0 && s.cancelObsoleteSessionPrefetchesLocked(sess.id, sess.laneKey.lane, targetKey, normSeg) {
+		retired = true
+	}
+	s.maybeReleaseSlotLocked(sess)
+	if !retired || sess.id <= 0 {
+		return nil
+	}
 	return &seekPreemptEvent{
 		NodeID:        s.nodeID,
 		SessionID:     sess.id,
+		Lane:          sess.laneKey.lane,
 		StreamKey:     targetKey.String(),
 		TargetSegment: normSeg,
 		Gen:           sess.gen,
+		Seq:           s.nextPeerEventSeq(),
 	}
 }
 

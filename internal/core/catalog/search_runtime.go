@@ -28,6 +28,7 @@ type SearchRuntimeConfig struct {
 	EventBus            bus.Bus
 	Catalog             *Service
 	OnProjection        func(context.Context, CatalogProjectionBatch)
+	OnCacheInvalidation func(context.Context, CatalogProjectionBatch)
 	Logger              *slog.Logger
 }
 
@@ -109,8 +110,9 @@ func NewSearchRuntime(cfg SearchRuntimeConfig) *SearchRuntime {
 		engine,
 		cfg.EventBus,
 		SearchSyncerConfig{
-			OnProjection: cfg.OnProjection,
-			Logger:       logger,
+			OnProjection:        cfg.OnProjection,
+			OnCacheInvalidation: cfg.OnCacheInvalidation,
+			Logger:              logger,
 		},
 	)
 	return rt
@@ -128,6 +130,23 @@ func (r *SearchRuntime) SetOnProjection(fn func(context.Context, CatalogProjecti
 	if r != nil && r.Syncer != nil {
 		r.Syncer.SetOnProjection(fn)
 	}
+}
+
+// SetOnCacheInvalidation attaches a dedicated cache/media invalidation hook
+// that runs independently of Tantivy commit latency or failures.
+func (r *SearchRuntime) SetOnCacheInvalidation(fn func(context.Context, CatalogProjectionBatch)) {
+	if r != nil && r.Syncer != nil {
+		r.Syncer.SetOnCacheInvalidation(fn)
+	}
+}
+
+// Status returns independent invalidation age, search visibility lag, dataset
+// generation, and rebuild/degraded state for this node's search projector.
+func (r *SearchRuntime) Status() SearchSyncerStatus {
+	if r == nil || r.Syncer == nil {
+		return SearchSyncerStatus{}
+	}
+	return r.Syncer.Status()
 }
 
 // CaptureInitialWatermark snapshots the safe MVCC search_outbox watermark

@@ -52,8 +52,15 @@ func (s pgRestoreTargetState) FirstNonEmptyTable(ctx context.Context) (string, e
 			}
 		}
 		var hasData bool
-		query := fmt.Sprintf(`SELECT EXISTS (SELECT 1 FROM %s LIMIT 1)`, pgx.Identifier{table}.Sanitize())
-		if err := s.q.QueryRow(ctx, query).Scan(&hasData); err != nil {
+		var err error
+		if table == "goby_security_key_rings" {
+			query := fmt.Sprintf(`SELECT EXISTS (SELECT 1 FROM %s WHERE kind <> $1 LIMIT 1)`, pgx.Identifier{table}.Sanitize())
+			err = s.q.QueryRow(ctx, query, DatasetGenerationKeyKind).Scan(&hasData)
+		} else {
+			query := fmt.Sprintf(`SELECT EXISTS (SELECT 1 FROM %s LIMIT 1)`, pgx.Identifier{table}.Sanitize())
+			err = s.q.QueryRow(ctx, query).Scan(&hasData)
+		}
+		if err != nil {
 			return "", fmt.Errorf("check table %s: %w", table, err)
 		}
 		if hasData {
@@ -126,7 +133,8 @@ func Restore(ctx context.Context, pool *pgxpool.Pool, blobStore blob.Store, opts
 		return RestoreResult{}, errors.New("restore: empty input path")
 	}
 
-	// Phase 1: Full read-only verification of manifest, paths, and all SHA-256 checksums.
+	// Phase 1: Full read-only verification of manifest, paths, all SHA-256 checksums,
+	// and archive blob reference closure.
 	verified, err := verifyBackupArchive(inPath)
 	if err != nil {
 		return RestoreResult{}, err
@@ -136,14 +144,22 @@ func Restore(ctx context.Context, pool *pgxpool.Pool, blobStore blob.Store, opts
 		return RestoreResult{}, errors.New("restore: archive contains blobs but blob store is nil")
 	}
 
-	// Ensure baseline schema (and optional security key rings table if backed up).
+	var missingRebuildable []BackupMissingBlob
+	if verified.EffectiveMode == BackupModeMetadataOnly {
+		missingRebuildable, err = verifyTargetBlobCoverage(ctx, blobStore, verified.RequiredBlobRefs, verified.RebuildableBlobRefs)
+		if err != nil {
+			return RestoreResult{}, err
+		}
+	} else if len(verified.Manifest.MissingRebuildable) > 0 {
+		missingRebuildable = append([]BackupMissingBlob(nil), verified.Manifest.MissingRebuildable...)
+	}
+
+	// Ensure baseline schema (and security key rings table for dataset generation).
 	if err := pg.Migrate(ctx, pool); err != nil {
 		return RestoreResult{}, fmt.Errorf("restore: migrate schema: %w", err)
 	}
-	if verified.HasSecurityKeys {
-		if err := ensureSecurityKeyRingsSchema(ctx, pool); err != nil {
-			return RestoreResult{}, fmt.Errorf("restore: ensure goby_security_key_rings schema: %w", err)
-		}
+	if err := ensureSecurityKeyRingsSchema(ctx, pool); err != nil {
+		return RestoreResult{}, fmt.Errorf("restore: ensure goby_security_key_rings schema: %w", err)
 	}
 
 	// Fail fast before writing blobs if target DB is non-empty and --force is false.
@@ -156,6 +172,9 @@ func Restore(ctx context.Context, pool *pgxpool.Pool, blobStore blob.Store, opts
 	if len(verified.Manifest.Blobs) > 0 {
 		blobsRestored, err = restoreBlobsFromArchive(ctx, inPath, blobStore, verified.Manifest.Blobs)
 		if err != nil {
+			return RestoreResult{}, err
+		}
+		if _, err := verifyTargetBlobCoverage(ctx, blobStore, verified.RequiredBlobRefs, nil); err != nil {
 			return RestoreResult{}, err
 		}
 	}
@@ -176,9 +195,23 @@ func Restore(ctx context.Context, pool *pgxpool.Pool, blobStore blob.Store, opts
 		return RestoreResult{}, err
 	}
 
+	// Capture any existing dataset generation epoch before --force truncation so
+	// the newly assigned generation epoch advances strictly monotonically.
+	prevDatasetEpoch, _, err := loadDatasetGenerationRow(ctx, tx)
+	if err != nil {
+		return RestoreResult{}, fmt.Errorf("restore: read previous dataset generation: %w", err)
+	}
+
 	if opts.Force {
 		if err := truncatePersistentTablesTx(ctx, tx); err != nil {
 			return RestoreResult{}, err
+		}
+	} else {
+		// Clear any auto-seeded dataset_generation row on an otherwise empty DB
+		// so restoring tables/goby_security_key_rings.jsonl never collides on PK
+		// before assignFreshDatasetGenerationTx writes the new generation.
+		if _, err := tx.Exec(ctx, `DELETE FROM goby_security_key_rings WHERE kind = $1`, DatasetGenerationKeyKind); err != nil {
+			return RestoreResult{}, fmt.Errorf("restore: clear initial dataset generation: %w", err)
 		}
 	}
 
@@ -196,8 +229,17 @@ func Restore(ctx context.Context, pool *pgxpool.Pool, blobStore blob.Store, opts
 		return RestoreResult{}, err
 	}
 
+	// Clear ephemeral playback leases if present so stale leases never survive restore.
+	if hasLeases, err := pgTableExists(ctx, tx, "playback_active_leases"); err != nil {
+		return RestoreResult{}, fmt.Errorf("restore: check playback_active_leases: %w", err)
+	} else if hasLeases {
+		if _, err := tx.Exec(ctx, `TRUNCATE TABLE playback_active_leases`); err != nil {
+			return RestoreResult{}, fmt.Errorf("restore: clear playback_active_leases: %w", err)
+		}
+	}
+
 	// Ensure search_outbox is empty and reset the pruned floor watermark;
-	// goby-search cold-rebuilds cleanly after sync.seq removal.
+	// every replica detects the new dataset generation and cold-rebuilds cleanly.
 	if _, err := tx.Exec(ctx, `TRUNCATE TABLE search_outbox RESTART IDENTITY`); err != nil {
 		return RestoreResult{}, fmt.Errorf("restore: clear search_outbox: %w", err)
 	}
@@ -223,6 +265,11 @@ func Restore(ctx context.Context, pool *pgxpool.Pool, blobStore blob.Store, opts
 		return RestoreResult{}, fmt.Errorf("restore: reset cluster_events_state: %w", err)
 	}
 
+	datasetGen, err := assignFreshDatasetGenerationTx(ctx, tx, prevDatasetEpoch)
+	if err != nil {
+		return RestoreResult{}, err
+	}
+
 	if err := tx.Commit(ctx); err != nil {
 		return RestoreResult{}, fmt.Errorf("restore: commit transaction: %w", err)
 	}
@@ -233,11 +280,14 @@ func Restore(ctx context.Context, pool *pgxpool.Pool, blobStore blob.Store, opts
 	}
 
 	return RestoreResult{
-		Manifest:          verified.Manifest,
-		TotalRows:         verified.TotalRows,
-		BlobsRestored:     blobsRestored,
-		BlobBytes:         verified.TotalBlobBytes,
-		SearchCursorReset: cursorReset,
+		Manifest:           verified.Manifest,
+		TotalRows:          verified.TotalRows,
+		BlobsRestored:      blobsRestored,
+		BlobBytes:          verified.TotalBlobBytes,
+		SearchCursorReset:  cursorReset,
+		DatasetGeneration:  datasetGen,
+		Degraded:           verified.Manifest.Degraded || len(missingRebuildable) > 0,
+		MissingRebuildable: missingRebuildable,
 	}, nil
 }
 
@@ -519,18 +569,86 @@ func resetAllSequencesTx(ctx context.Context, tx pgx.Tx) error {
 	return nil
 }
 
+func verifyTargetBlobCoverage(
+	ctx context.Context,
+	blobStore blob.Store,
+	requiredRefs []blobRefSummary,
+	rebuildableRefs []blobRefSummary,
+) ([]BackupMissingBlob, error) {
+	if len(requiredRefs) == 0 && len(rebuildableRefs) == 0 {
+		return nil, nil
+	}
+	if blobStore == nil {
+		if len(requiredRefs) > 0 {
+			return nil, fmt.Errorf("%w: blob store is nil (%d required blobs referenced)", ErrMissingRequiredBlobs, len(requiredRefs))
+		}
+		missing := make([]BackupMissingBlob, 0, len(rebuildableRefs))
+		for _, ref := range rebuildableRefs {
+			rem := ref.Remediation
+			if rem == "" {
+				rem = "rebuild_derived_artifact"
+			}
+			missing = append(missing, BackupMissingBlob{
+				Key:         ref.Key,
+				Sources:     ref.Sources,
+				Remediation: rem,
+			})
+		}
+		return missing, nil
+	}
+
+	var missingRequired []string
+	for _, ref := range requiredRefs {
+		if _, err := blobStore.Stat(ctx, ref.Key); err != nil {
+			if errors.Is(err, blob.ErrNotFound) {
+				missingRequired = append(missingRequired, fmt.Sprintf("%s (%s)", ref.Key, strings.Join(ref.Sources, ",")))
+				continue
+			}
+			return nil, fmt.Errorf("restore: stat required blob %s: %w", ref.Key, err)
+		}
+	}
+	if len(missingRequired) > 0 {
+		return nil, fmt.Errorf("%w: %s", ErrMissingRequiredBlobs, strings.Join(missingRequired, "; "))
+	}
+
+	var missingRebuildable []BackupMissingBlob
+	for _, ref := range rebuildableRefs {
+		if _, err := blobStore.Stat(ctx, ref.Key); err != nil {
+			if errors.Is(err, blob.ErrNotFound) {
+				rem := ref.Remediation
+				if rem == "" {
+					rem = "rebuild_derived_artifact"
+				}
+				missingRebuildable = append(missingRebuildable, BackupMissingBlob{
+					Key:         ref.Key,
+					Sources:     ref.Sources,
+					Remediation: rem,
+				})
+				continue
+			}
+			return nil, fmt.Errorf("restore: stat rebuildable blob %s: %w", ref.Key, err)
+		}
+	}
+	return missingRebuildable, nil
+}
+
 func resetSearchIndexCursor(searchIndexDir string) (bool, error) {
 	dir := strings.TrimSpace(searchIndexDir)
 	if dir == "" {
 		return false, nil
 	}
-	seqPath := filepath.Join(dir, "sync.seq")
-	err := os.Remove(seqPath)
-	if err == nil {
-		return true, nil
+	removed := false
+	for _, name := range []string{"sync.seq", "sync.gen"} {
+		p := filepath.Join(dir, name)
+		err := os.Remove(p)
+		if err == nil {
+			removed = true
+			continue
+		}
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		return removed, fmt.Errorf("restore: remove search sync state %q: %w", p, err)
 	}
-	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
-	}
-	return false, fmt.Errorf("restore: remove search sync cursor %q: %w", seqPath, err)
+	return removed, nil
 }

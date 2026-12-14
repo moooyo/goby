@@ -239,7 +239,9 @@ CREATE TABLE IF NOT EXISTS media_assets (
     rel_path       TEXT NOT NULL,
     file_size      BIGINT NOT NULL CHECK (file_size >= 0),
     mtime_ns       BIGINT NOT NULL,
+    etag           TEXT NOT NULL DEFAULT '',
     fingerprint    TEXT NOT NULL DEFAULT '',
+    source_key     TEXT NOT NULL DEFAULT '',
     sidecar_digest TEXT NOT NULL DEFAULT '',
     container      TEXT NOT NULL DEFAULT '',
     duration_ms    BIGINT NOT NULL DEFAULT 0 CHECK (duration_ms >= 0),
@@ -247,11 +249,15 @@ CREATE TABLE IF NOT EXISTS media_assets (
     index_blob_key TEXT NOT NULL DEFAULT '',
     index_version  SMALLINT NOT NULL DEFAULT 0,
     media_revision INTEGER NOT NULL DEFAULT 1,
+    jobs_revision  INTEGER NOT NULL DEFAULT 0,
     status         TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'missing')),
     probe_source   TEXT NOT NULL DEFAULT 'pending' CHECK (probe_source IN ('pending', 'rust', 'failed')),
     updated_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (library_id, rel_path)
 );
+
+CREATE INDEX IF NOT EXISTS media_assets_lib_rel_path_c_idx
+    ON media_assets (library_id, rel_path COLLATE "C");
 
 CREATE INDEX IF NOT EXISTS media_assets_version_idx
     ON media_assets (version_id, part_index);
@@ -450,6 +456,8 @@ CREATE TABLE IF NOT EXISTS user_item_state (
     position_updated_at TIMESTAMPTZ,
     watched_updated_at  TIMESTAMPTZ,
     favorite_updated_at TIMESTAMPTZ,
+    resume_owner_playback_id BIGINT,
+    resume_owner_version     BIGINT NOT NULL DEFAULT 0 CHECK (resume_owner_version >= 0),
     updated_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (user_id, item_id)
 );
@@ -472,6 +480,73 @@ CREATE INDEX IF NOT EXISTS user_item_state_favorite_idx
 
 CREATE INDEX IF NOT EXISTS user_item_state_item_idx
     ON user_item_state (item_id);
+
+-- Ephemeral per-user active playback admission leases and monotonic ownership versions (RFC v6.0 §6.3, §7.4).
+CREATE TABLE IF NOT EXISTS playback_active_leases (
+    playback_id         BIGINT PRIMARY KEY,
+    user_id             BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    auth_session_id     BIGINT NOT NULL DEFAULT 0,
+    item_id             BIGINT NOT NULL REFERENCES catalog_items(id) ON DELETE CASCADE,
+    asset_id            BIGINT NOT NULL DEFAULT 0,
+    logical_duration_ms BIGINT NOT NULL DEFAULT 0 CHECK (logical_duration_ms >= 0),
+    create_op_id        TEXT NOT NULL DEFAULT '',
+    owner_version       BIGINT NOT NULL DEFAULT 1 CHECK (owner_version >= 1),
+    intent_revision     BIGINT NOT NULL DEFAULT 0 CHECK (intent_revision >= 0),
+    plan_revision       BIGINT NOT NULL DEFAULT 0 CHECK (plan_revision >= 0),
+    last_event_seq      BIGINT NOT NULL DEFAULT 0 CHECK (last_event_seq >= 0),
+    state               TEXT NOT NULL DEFAULT 'planned' CHECK (state IN ('planned', 'presenting', 'paused', 'seeking', 'recovering')),
+    node_id             TEXT NOT NULL DEFAULT '',
+    expires_at          TIMESTAMPTZ NOT NULL,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS playback_active_leases_user_expires_idx
+    ON playback_active_leases (user_id, expires_at DESC, playback_id);
+
+CREATE INDEX IF NOT EXISTS playback_active_leases_user_item_idx
+    ON playback_active_leases (user_id, item_id, owner_version DESC);
+
+CREATE UNIQUE INDEX IF NOT EXISTS playback_active_leases_user_create_op_uidx
+    ON playback_active_leases (user_id, create_op_id)
+    WHERE create_op_id <> '';
+
+CREATE INDEX IF NOT EXISTS playback_active_leases_expires_idx
+    ON playback_active_leases (expires_at);
+
+-- Durable terminal playback receipts for cross-node stop deduplication and progress-batch fencing (RFC v6.0 §3.2, §7.4).
+CREATE TABLE IF NOT EXISTS playback_terminal_receipts (
+    playback_id           BIGINT PRIMARY KEY,
+    user_id               BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    item_id               BIGINT NOT NULL REFERENCES catalog_items(id) ON DELETE CASCADE,
+    auth_session_id       BIGINT,
+    asset_id              BIGINT,
+    terminal_op_id        TEXT NOT NULL DEFAULT '',
+    event_seq             BIGINT NOT NULL DEFAULT 0 CHECK (event_seq >= 0),
+    intent_revision       BIGINT NOT NULL DEFAULT 0 CHECK (intent_revision >= 0),
+    plan_revision         BIGINT NOT NULL DEFAULT 0 CHECK (plan_revision >= 0),
+    stop_reason           TEXT NOT NULL DEFAULT 'normal' CHECK (stop_reason IN ('normal', 'completed', 'error', 'superseded', 'aborted', 'expired')),
+    reported_position_ms  BIGINT NOT NULL DEFAULT 0 CHECK (reported_position_ms >= 0),
+    logical_duration_ms   BIGINT NOT NULL DEFAULT 0 CHECK (logical_duration_ms >= 0),
+    completed             BOOLEAN NOT NULL DEFAULT FALSE,
+    state_mutated         BOOLEAN NOT NULL DEFAULT FALSE,
+    result_watched        BOOLEAN NOT NULL DEFAULT FALSE,
+    result_position_ms    BIGINT NOT NULL DEFAULT 0 CHECK (result_position_ms >= 0),
+    result_play_count     INTEGER NOT NULL DEFAULT 0 CHECK (result_play_count >= 0),
+    result_favorite       BOOLEAN NOT NULL DEFAULT FALSE,
+    result_last_played_at TIMESTAMPTZ,
+    committed_at          TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS playback_terminal_receipts_user_op_uidx
+    ON playback_terminal_receipts (user_id, terminal_op_id)
+    WHERE terminal_op_id <> '';
+
+CREATE INDEX IF NOT EXISTS playback_terminal_receipts_user_item_idx
+    ON playback_terminal_receipts (user_id, item_id, committed_at DESC);
+
+CREATE INDEX IF NOT EXISTS playback_terminal_receipts_committed_idx
+    ON playback_terminal_receipts (committed_at);
 
 CREATE TABLE IF NOT EXISTS container_item_counts (
     container_id        BIGINT      NOT NULL REFERENCES catalog_items(id) ON DELETE CASCADE,
@@ -613,6 +688,8 @@ CREATE TABLE IF NOT EXISTS playback_events (
     client_name   TEXT NOT NULL DEFAULT '',
     device_id     TEXT NOT NULL DEFAULT '',
     delivery_tier TEXT NOT NULL DEFAULT '',
+    playback_id   BIGINT,
+    stop_reason   TEXT NOT NULL DEFAULT '',
     created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 

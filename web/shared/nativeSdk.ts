@@ -258,6 +258,7 @@ export interface ClientCapability {
   client_vtt?: boolean;
   client_wasm_audio_codecs?: string[];
   prefer_cmaf_hls?: boolean;
+  require_audio_selection?: boolean;
 }
 
 export interface RenditionInfo {
@@ -321,11 +322,16 @@ export interface MarkerDTO {
 }
 
 export interface PlaybackSessionRequest {
+  selection?: 'auto' | 'version' | 'asset';
+  playback_id?: string;
+  create_op_id?: string;
+  intent_revision?: number;
   item_id: number;
   version_id?: number;
   asset_id?: number;
   preferred_audio_idx?: number;
   preferred_sub_idx?: number;
+  require_subtitle?: boolean;
   start_position_ms?: number;
   force_transcode?: boolean;
   client: ClientCapability;
@@ -336,6 +342,7 @@ export interface NativeStreamTrackDTO {
   init_url: string;
   segment_url_template: string;
   seek_url_template?: string;
+  timestamp_offset_ms?: number;
   wasm_raw?: boolean;
   channels?: number;
 }
@@ -350,6 +357,7 @@ export interface NativeStreamVideoVariantDTO {
   init_url: string;
   segment_url_template: string;
   seek_url_template?: string;
+  timestamp_offset_ms?: number;
 }
 
 export interface NativeStreamAudioTrackDTO {
@@ -362,10 +370,12 @@ export interface NativeStreamAudioTrackDTO {
   init_url: string;
   segment_url_template: string;
   seek_url_template?: string;
+  timestamp_offset_ms?: number;
   wasm_raw?: boolean;
 }
 
 export interface NativeStreamManifestDTO {
+  preroll_ms?: number;
   duration_ms: number;
   grid_duration_ms: number;
   video?: NativeStreamTrackDTO;
@@ -375,6 +385,10 @@ export interface NativeStreamManifestDTO {
 }
 
 export interface PlaybackSessionResponse {
+  playback_id: string;
+  intent_revision: number;
+  plan_revision: number;
+  source_start_ms?: number;
   session_id: number;
   item_id: number;
   asset_id: number;

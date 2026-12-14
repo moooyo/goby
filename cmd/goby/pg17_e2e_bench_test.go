@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -104,12 +103,17 @@ func TestPG17TwoNodeE2EAndRealFFmpeg(t *testing.T) {
 			"-hide_banner", "-loglevel", "error", "-y",
 			"-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:duration=6",
 			"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=6",
-			"-c:v", "libsvtav1", "-preset", "12", "-g", "48",
+			"-c:v", "libaom-av1", "-usage", "realtime", "-cpu-used", "8", "-threads", "2", "-g", "48",
 			"-c:a", "aac", "-b:a", "128k", "-ac", "2",
 			"-movflags", "+faststart",
 			mp4Path,
 		)
 		if out, err := cmd.CombinedOutput(); err == nil {
+			// Use an independent encoder for the fixture and validate it before testing the helper.
+			check := exec.CommandContext(ctx, ffmpegBin, "-v", "error", "-xerror", "-i", mp4Path, "-f", "null", "-")
+			if log, err := check.CombinedOutput(); err != nil {
+				t.Fatalf("invalid AV1 input: %v: %s", err, log)
+			}
 			hasRealFFmpeg = true
 			// Remux a second version as MKV to verify multi-version grouping + MKV probe/remux.
 			cmdMKV := exec.CommandContext(ctx, ffmpegBin,
@@ -120,7 +124,7 @@ func TestPG17TwoNodeE2EAndRealFFmpeg(t *testing.T) {
 				t.Fatalf("ffmpeg mkv remux failed: %v\n%s", err2, string(out2))
 			}
 		} else {
-			t.Logf("ffmpeg libsvtav1 synth unavailable (%v: %s), using minimal synthetic MP4", err, string(out))
+			t.Logf("ffmpeg libaom-av1 synth unavailable (%v: %s), using minimal synthetic MP4", err, string(out))
 		}
 	}
 	if !hasRealFFmpeg {
@@ -253,7 +257,7 @@ func TestPG17TwoNodeE2EAndRealFFmpeg(t *testing.T) {
 	// Negotiate Tier 1 Pure-Go CMAF Remux on Node A.
 	pbReq := map[string]any{
 		"item_id": itemID,
-		"capability": map[string]any{
+		"client": map[string]any{
 			"containers":      []string{"mp4"},
 			"video_codecs":    []string{"h264", "hevc", "av1"},
 			"audio_codecs":    []string{"aac", "opus"},
@@ -281,6 +285,13 @@ func TestPG17TwoNodeE2EAndRealFFmpeg(t *testing.T) {
 	// 2. Real Emby PlaybackInfo + in-process stream (zero 302) + Progress -> Continue Watching!
 	embyToken := pgTestEmbyLogin(t, srvA.URL, "alice", "alice-pass-123")
 	embyHexID := idcodec.EncodeHex32(itemID)
+	info := pgTestPostEmby(t, srvA.URL+"/emby/Items/"+embyHexID+"/PlaybackInfo", embyToken, map[string]any{
+		"DeviceProfile": map[string]any{"DirectPlayProfiles": []map[string]string{{"Type": "Video", "Container": "mp4,mkv", "VideoCodec": "av1,h264", "AudioCodec": "aac"}}},
+	})
+	playID, ok := info["PlaySessionId"].(string)
+	if !ok || playID == "" {
+		t.Fatal("PlaybackInfo did not return a PlaySessionId")
+	}
 	reqStream, _ := http.NewRequest(http.MethodGet, srvA.URL+"/emby/Videos/"+embyHexID+"/stream", nil)
 	reqStream.Header.Set("X-Emby-Token", embyToken)
 	reqStream.Header.Set("Range", "bytes=0-1023")
@@ -299,12 +310,12 @@ func TestPG17TwoNodeE2EAndRealFFmpeg(t *testing.T) {
 	pgTestPostEmby(t, srvA.URL+"/emby/Sessions/Playing/Progress", embyToken, map[string]any{
 		"ItemId":        embyHexID,
 		"PositionTicks": int64(20_000_000),
-		"PlaySessionId": "emby-pg-test",
+		"PlaySessionId": playID,
 	})
 	pgTestPostEmby(t, srvA.URL+"/emby/Sessions/Playing/Stopped", embyToken, map[string]any{
 		"ItemId":        embyHexID,
 		"PositionTicks": int64(20_000_000),
-		"PlaySessionId": "emby-pg-test",
+		"PlaySessionId": playID,
 	})
 
 	// 3. Cross-node revocation over REAL PostgreSQL LISTEN/NOTIFY (Node A revokes -> Node B rejects ticket!).
@@ -384,6 +395,7 @@ func TestPG17TwoNodeE2EAndRealFFmpeg(t *testing.T) {
 
 		// Tier 3: 4s Deterministic-Grid AV1+AAC CMAF transcode.
 		var videoInit []byte
+		var encoded bytes.Buffer
 		var videoSegs int
 		err = runner.RunStreamFrames(ctx, compute.SegmentRequest{
 			SessionID:       viewer.ID,
@@ -417,6 +429,7 @@ func TestPG17TwoNodeE2EAndRealFFmpeg(t *testing.T) {
 				Threads:          2,
 			},
 		}, func(segIdx int, _ mediaframe.Header, data []byte, isFinal bool) error {
+			encoded.Write(data)
 			if segIdx == -1 {
 				videoInit = append([]byte(nil), data...)
 			} else if isFinal {
@@ -429,6 +442,11 @@ func TestPG17TwoNodeE2EAndRealFFmpeg(t *testing.T) {
 		}
 		if len(videoInit) == 0 || videoSegs == 0 {
 			t.Fatalf("Real FFmpeg Tier 3 expected init + segments, got init=%d segs=%d", len(videoInit), videoSegs)
+		}
+		decode := exec.CommandContext(ctx, ffmpegBin, "-v", "error", "-xerror", "-i", "pipe:0", "-map", "0:v:0", "-f", "null", "-")
+		decode.Stdin = &encoded
+		if log, err := decode.CombinedOutput(); err != nil {
+			t.Fatalf("invalid encoded AV1 output: %v: %s", err, log)
 		}
 		t.Logf("Real FFmpeg Tier 3 4s-Grid CMAF verified: init=%dB segs=%d", len(videoInit), videoSegs)
 	}
@@ -603,7 +621,7 @@ func TestPG17ArchHardeningVerification(t *testing.T) {
 			"-hide_banner", "-loglevel", "error", "-y",
 			"-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:duration=10",
 			"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=10",
-			"-c:v", "libsvtav1", "-preset", "12", "-g", "48",
+			"-c:v", "libaom-av1", "-usage", "realtime", "-cpu-used", "8", "-threads", "2", "-g", "48",
 			"-c:a", "aac", "-b:a", "64k",
 			"-movflags", "+faststart",
 			clipPath,
@@ -623,64 +641,64 @@ func TestPG17ArchHardeningVerification(t *testing.T) {
 			}
 			defer func() { _ = helperPool.Close(context.Background()) }()
 			runner := &compute.HelperPoolRunner{Pool: helperPool, Hardware: ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}}
-		var (
-			initSeg []byte
-			seg1    []byte
-		)
-		err := runner.RunStreamFrames(ctx, compute.SegmentRequest{
-			SessionID:      2001,
-			AssetID:        9001,
-			MediaRevision:  1,
-			ProfileHash:    "480p-av1-aac",
-			Track:          "muxed",
-			SegmentIndex:   1, // 4000ms
-			GridDurationMS: 4000,
-			Mode:           compute.ModeWindowCMAF,
-			WindowSpec: &ffmpeg.WindowTranscodeSpec{
-				Input:            clipPath,
-				VideoStreamIndex: 0,
-				AudioStreamIndex: 1,
-				StartMS:          4000,
-				DurationMS:       4000,
-				GridDurationMS:   4000,
-				VideoCodec:       "av1",
-				TargetWidth:      320,
-				TargetHeight:     180,
-				VideoBitrateBPS:  500_000,
-				TargetBitDepth:   8,
-				SourceCodec:      "av1",
-				SourceBitDepth:   8,
-				SourceChroma:     "420",
-				AudioCodec:       "aac",
-				AudioChannels:    2,
-				AudioBitrateBPS:  64_000,
-				Hardware:         ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
-				Threads:          2,
-			},
-		}, func(segIdx int, _ mediaframe.Header, data []byte, _ bool) error {
-			if segIdx == -1 {
-				initSeg = append([]byte(nil), data...)
-			} else if segIdx == 1 {
-				seg1 = append(seg1, data...)
+			var (
+				initSeg []byte
+				seg1    []byte
+			)
+			err := runner.RunStreamFrames(ctx, compute.SegmentRequest{
+				SessionID:      2001,
+				AssetID:        9001,
+				MediaRevision:  1,
+				ProfileHash:    "480p-av1-aac",
+				Track:          "muxed",
+				SegmentIndex:   1, // 4000ms
+				GridDurationMS: 4000,
+				Mode:           compute.ModeWindowCMAF,
+				WindowSpec: &ffmpeg.WindowTranscodeSpec{
+					Input:            clipPath,
+					VideoStreamIndex: 0,
+					AudioStreamIndex: 1,
+					StartMS:          4000,
+					DurationMS:       4000,
+					GridDurationMS:   4000,
+					VideoCodec:       "av1",
+					TargetWidth:      320,
+					TargetHeight:     180,
+					VideoBitrateBPS:  500_000,
+					TargetBitDepth:   8,
+					SourceCodec:      "av1",
+					SourceBitDepth:   8,
+					SourceChroma:     "420",
+					AudioCodec:       "aac",
+					AudioChannels:    2,
+					AudioBitrateBPS:  64_000,
+					Hardware:         ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+					Threads:          2,
+				},
+			}, func(segIdx int, _ mediaframe.Header, data []byte, _ bool) error {
+				if segIdx == -1 {
+					initSeg = append([]byte(nil), data...)
+				} else if segIdx == 1 {
+					seg1 = append(seg1, data...)
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("seeked Tier 3 RunStream failed: %v", err)
 			}
-			return nil
-		})
-		if err != nil {
-			t.Fatalf("seeked Tier 3 RunStream failed: %v", err)
-		}
-		if len(initSeg) == 0 || len(seg1) == 0 {
-			t.Fatalf("expected init + seg1 bytes, got init=%d seg1=%d", len(initSeg), len(seg1))
-		}
-		frag := parseTestFMP4Fragment(t, initSeg, seg1)
-		gotStartMS := int64(frag.BaseDecodeTime) * 1000 / int64(frag.Timescale)
-		wantSeq := uint32(1)*testChunkedSequenceStride + 1
-		if frag.Sequence != wantSeq {
-			t.Fatalf("expected seeked seg1 mfhd.sequence_number=%d, got %d", wantSeq, frag.Sequence)
-		}
-		if gotStartMS < 3500 || gotStartMS > 4500 {
-			t.Fatalf("expected seeked seg1 canonical tfdt ~4000ms, got %dms (base=%d timescale=%d)", gotStartMS, frag.BaseDecodeTime, frag.Timescale)
-		}
-		t.Logf("Real Rust helper seeked Tier 3 canonical timeline verified: seq=%d tfdt=%dms (base=%d timescale=%d)", frag.Sequence, gotStartMS, frag.BaseDecodeTime, frag.Timescale)
+			if len(initSeg) == 0 || len(seg1) == 0 {
+				t.Fatalf("expected init + seg1 bytes, got init=%d seg1=%d", len(initSeg), len(seg1))
+			}
+			frag := parseTestFMP4Fragment(t, initSeg, seg1)
+			gotStartMS := int64(frag.BaseDecodeTime) * 1000 / int64(frag.Timescale)
+			wantSeq := uint32(1)*testChunkedSequenceStride + 1
+			if frag.Sequence != wantSeq {
+				t.Fatalf("expected seeked seg1 mfhd.sequence_number=%d, got %d", wantSeq, frag.Sequence)
+			}
+			if gotStartMS < 3500 || gotStartMS > 4500 {
+				t.Fatalf("expected seeked seg1 canonical tfdt ~4000ms, got %dms (base=%d timescale=%d)", gotStartMS, frag.BaseDecodeTime, frag.Timescale)
+			}
+			t.Logf("Real Rust helper seeked Tier 3 canonical timeline verified: seq=%d tfdt=%dms (base=%d timescale=%d)", frag.Sequence, gotStartMS, frag.BaseDecodeTime, frag.Timescale)
 		}
 	}
 
@@ -787,6 +805,7 @@ func TestPG17ScaleBenchmarks(t *testing.T) {
 	}
 
 	node, err := NewPGNode(ctx, Config{
+		SearchBin: os.Getenv("GOBY_SEARCH_BIN"), SearchIndexDir: t.TempDir(), LogLevel: "warn",
 		NodeID:             "bench-node",
 		ListenAddr:         "127.0.0.1:0",
 		EnableEmby:         true,
@@ -921,6 +940,11 @@ func TestPG17ScaleBenchmarks(t *testing.T) {
 	if err := node.catalog.RefreshAll(ctx); err != nil {
 		t.Fatalf("RefreshAll 50k: %v", err)
 	}
+	node.helperRuntime.Start(ctx)
+	node.searchRuntime.Start(ctx)
+	if _, err := node.searchRuntime.Syncer.CatchUp(ctx); err != nil {
+		t.Fatal(err)
+	}
 	cqrsWarmWall := time.Since(tWarm)
 
 	// Mint 200 real Emby/Native sessions for concurrent benchmarking.
@@ -994,7 +1018,7 @@ func TestPG17ScaleBenchmarks(t *testing.T) {
 	}
 	pb := pgTestPostJSON(t, srv.URL+"/api/v1/playback/sessions", tokens[0], map[string]any{
 		"item_id": playableItemID,
-		"capability": map[string]any{
+		"client": map[string]any{
 			"containers":      []string{"mp4"},
 			"video_codecs":    []string{"h264", "hevc", "av1"},
 			"audio_codecs":    []string{"aac", "opus"},
@@ -1021,24 +1045,34 @@ func TestPG17ScaleBenchmarks(t *testing.T) {
 	// + Random CMAF Segment Jump, Zero 429!)
 	// -------------------------------------------------------------------------
 	playHexID := idcodec.EncodeHex32(playableItemID)
+	playIDs := make([]string, 100)
+	for i := range playIDs {
+		info := pgTestPostEmby(t, srv.URL+"/emby/Items/"+playHexID+"/PlaybackInfo", tokens[i], map[string]any{"DeviceProfile": map[string]any{"DirectPlayProfiles": []map[string]string{{"Type": "Video", "Container": "mp4", "VideoCodec": "av1,h264", "AudioCodec": "aac"}}}})
+		playIDs[i] = info["PlaySessionId"].(string)
+	}
 	var seekErrors atomic.Int64
 	seekRPS, seekP50, seekP99 := runHTTPBenchWithErrs(t, 100, 4*time.Second, &seekErrors, func(workerID int, seq int) *http.Request {
 		if seq%2 == 0 {
 			uIdx := workerID % len(tokens)
-			posTicks := int64((1 + rand.IntN(50)) * 10_000_000)
+			posTicks := int64((1 + (seq*3+workerID)%7) * 10_000_000)
 			body, _ := json.Marshal(map[string]any{
 				"ItemId":        playHexID,
 				"PositionTicks": posTicks,
-				"PlaySessionId": fmt.Sprintf("seek-%d", workerID),
+				"PlaySessionId": playIDs[workerID],
 			})
 			req, _ := http.NewRequest(http.MethodPost, srv.URL+"/emby/Sessions/Playing/Progress", bytes.NewReader(body))
 			req.Header.Set("Content-Type", "application/json")
 			req.Header.Set("X-Emby-Token", tokens[uIdx])
 			return req
 		}
-		req, _ := http.NewRequest(http.MethodGet, srv.URL+seg0URL, nil)
+		fromMS := ((seq-1)*3+workerID)%7*1000 + 1000
+		path := fmt.Sprintf("/media/v1/assets/%d/remux/video/seg/at.m4s?from_ms=%d&ticket=%s", playAssetID, fromMS, tokStr)
+		req, _ := http.NewRequest(http.MethodGet, srv.URL+path, nil)
 		return req
 	})
+	if seekErrors.Load() != 0 {
+		t.Errorf("continuous seek errors: %d", seekErrors.Load())
+	}
 	if err := node.playstate.Flush(ctx); err != nil {
 		t.Fatalf("playstate flush: %v", err)
 	}
@@ -1196,7 +1230,7 @@ func pgTestPostJSON(t *testing.T, u, bearer string, payload any) map[string]any 
 	return out
 }
 
-func pgTestPostEmby(t *testing.T, u, embyTok string, payload any) {
+func pgTestPostEmby(t *testing.T, u, embyTok string, payload any) map[string]any {
 	t.Helper()
 	raw, _ := json.Marshal(payload)
 	req, _ := http.NewRequest(http.MethodPost, u, bytes.NewReader(raw))
@@ -1211,6 +1245,13 @@ func pgTestPostEmby(t *testing.T, u, embyTok string, payload any) {
 		b, _ := io.ReadAll(resp.Body)
 		t.Fatalf("POST %s status=%d body=%s", u, resp.StatusCode, string(b))
 	}
+	var out map[string]any
+	if resp.StatusCode != http.StatusNoContent {
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatalf("POST %s: %v", u, err)
+		}
+	}
+	return out
 }
 
 func mustGetOK(t *testing.T, u string) []byte {
@@ -1248,7 +1289,7 @@ func buildSyntheticMP4(t *testing.T) []byte {
 			"-hide_banner", "-loglevel", "error", "-y",
 			"-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:duration=8",
 			"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=8",
-			"-c:v", "libsvtav1", "-preset", "12", "-g", "48",
+			"-c:v", "libaom-av1", "-usage", "realtime", "-cpu-used", "8", "-threads", "2", "-g", "48",
 			"-c:a", "aac", "-b:a", "64k", "-ac", "2",
 			"-movflags", "+faststart",
 			outPath,
@@ -1384,4 +1425,3 @@ func TestPG17CJKBigramOrderedSearchAccuracy(t *testing.T) {
 		t.Fatalf("missingIDs = %v, want [%d]", missingIDs, idToDelete)
 	}
 }
-

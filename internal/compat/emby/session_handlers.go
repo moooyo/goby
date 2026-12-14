@@ -25,6 +25,7 @@ type playbackProgressRequest struct {
 	PlayMethod    string `json:"PlayMethod"`
 	PlaySessionID string `json:"PlaySessionId"`
 	EventName     string `json:"EventName"`
+	Failed        bool   `json:"Failed"`
 }
 
 // POST /emby/Sessions/Playing
@@ -70,6 +71,23 @@ func (a *Adapter) handlePlaybackHeartbeat(w http.ResponseWriter, r *http.Request
 		}
 	}
 
+	if req.PlaySessionID != "" {
+		id, err := idcodec.ParseFlexibleID(req.PlaySessionID)
+		if err != nil {
+			writeEmbyError(w, http.StatusBadRequest, "invalid PlaySessionId")
+			return
+		}
+		result := a.playstate.ReportPlaybackProgress(r.Context(), playstate.PlaybackProgressReport{
+			PlaybackID: id, AuthSessionID: principal.SessionID, UserID: principal.User.ID, ItemID: itemID, AssetID: assetID, Tier: mapPlayMethodToTier(req.PlayMethod), PositionMS: ticksToMS(req.PositionTicks), Paused: req.IsPaused, Presented: true, Now: a.now().UTC(),
+		})
+		if !result.Accepted && result.RejectReason == playstate.RejectPrincipalMismatch {
+			writeEmbyError(w, http.StatusNotFound, "unknown playback")
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	// Clients that omit PlaySessionId cannot identify an individual tab.
 	a.playstate.ReportHeartbeat(r.Context(), playstate.ActiveStream{
 		SessionID:  principal.SessionID,
 		UserID:     principal.User.ID,
@@ -102,6 +120,33 @@ func (a *Adapter) handleSessionPlayingStopped(w http.ResponseWriter, r *http.Req
 		return
 	}
 
+	if req.PlaySessionID != "" {
+		id, err := idcodec.ParseFlexibleID(req.PlaySessionID)
+		if err != nil {
+			writeEmbyError(w, http.StatusBadRequest, "invalid PlaySessionId")
+			return
+		}
+		if _, err := a.catalog.GetItemStaticSummary(r.Context(), userAccessFromUser(principal.User), itemID); err != nil {
+			writeCatalogError(w, err)
+			return
+		}
+		reason := playstate.StopReasonNormal
+		if req.Failed {
+			reason = playstate.StopReasonError
+		}
+		result, err := a.playstate.StopPlayback(r.Context(), playstate.StopPlaybackRequest{
+			PlaybackID: id, AuthSessionID: principal.SessionID, UserID: principal.User.ID, ItemID: itemID, Reason: reason, TerminalOpID: "emby:" + playstate.FormatPlaybackID(id), PositionMS: ticksToMS(req.PositionTicks), Now: a.now().UTC(),
+		})
+		if err != nil {
+			writeEmbyError(w, http.StatusConflict, "could not stop playback")
+			return
+		}
+		if a.releaseSession != nil && !result.Deduplicated {
+			a.releaseSession(id)
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	if _, err := a.playbackFacade.StopSession(
 		r.Context(),
 		principal,
@@ -263,6 +308,10 @@ func (a *Adapter) collectAuthorizedSessions(ctx context.Context, principal ident
 
 	if a.playstate != nil {
 		for _, st := range a.playstate.ActiveStreams(now) {
+			// PlaybackInfo reserves capacity; it is not evidence the client is playing.
+			if st.State == playstate.PlaybackStatePlanned {
+				continue
+			}
 			if !principal.User.IsAdmin() && st.UserID != principal.User.ID {
 				continue
 			}
@@ -450,6 +499,11 @@ func (a *Adapter) canControlSession(principal identity.Principal, sessionID int6
 	}
 	if sessionID <= 0 || principal.User.ID <= 0 {
 		return false
+	}
+	if a.playstate != nil {
+		if stream, ok := a.playstate.GetPlaybackInstance(sessionID, a.now().UTC()); ok {
+			return stream.UserID == principal.User.ID
+		}
 	}
 	if sessionID == principal.SessionID {
 		return true

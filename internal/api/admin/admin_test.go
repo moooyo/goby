@@ -2115,6 +2115,7 @@ func TestMetricsRendersSpillBytesAndExtendedOpsMetrics(t *testing.T) {
 		snap: adminapi.ExtendedOpsMetricsSnapshot{
 			SearchReady:     true,
 			SearchLastSeq:   4291,
+			InvalidationAge: 500 * time.Millisecond, SearchVisibilityLag: 2 * time.Second,
 			SearchRestarts:  2,
 			JobsQueued:      7,
 			JobsRunning:     2,
@@ -2139,6 +2140,10 @@ func TestMetricsRendersSpillBytesAndExtendedOpsMetrics(t *testing.T) {
 		"goby_segcache_spill_bytes 8388608\n",
 		"goby_search_ready 1\n",
 		"goby_search_last_seq 4291\n",
+		"goby_catalog_invalidation_age_seconds 0.5\n",
+		"goby_search_visibility_lag_seconds 2\n",
+		"goby_search_rebuilding 0\n",
+		"goby_search_degraded 0\n",
 		"goby_search_restarts_total 2\n",
 		"goby_jobs_queued 7\n",
 		"goby_jobs_running 2\n",

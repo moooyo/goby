@@ -6,7 +6,10 @@ pub mod overlay;
 pub mod pool;
 pub mod probe;
 
-pub use config::{OutputPoolKey, PipelineMode, PlaceboPreset, RenderRequest};
+pub use config::{
+    is_hw_pixel_format, validate_output_pool_sw_format, OutputPoolKey, OutputPoolKind,
+    PipelineMode, PlaceboPreset, RenderRequest,
+};
 pub use device::{
     PlCache, PlGpuContext, PlLog, PlVulkan, DEFAULT_CACHE_MAX_OBJECT_BYTES,
     DEFAULT_CACHE_MAX_TOTAL_BYTES,
@@ -96,15 +99,132 @@ mod tests {
     }
 
     #[test]
+    fn output_pool_kind_derives_distinct_encoder_pixel_formats() {
+        assert_eq!(
+            OutputPoolKind::from_encode_backend(""),
+            Some(OutputPoolKind::Software)
+        );
+        assert_eq!(
+            OutputPoolKind::from_encode_backend("software"),
+            Some(OutputPoolKind::Software)
+        );
+        assert_eq!(
+            OutputPoolKind::from_encode_backend("VAAPI"),
+            Some(OutputPoolKind::Vaapi)
+        );
+        assert_eq!(
+            OutputPoolKind::from_encode_backend("cuda"),
+            Some(OutputPoolKind::Cuda)
+        );
+        assert_eq!(
+            OutputPoolKind::from_encode_backend("NVENC"),
+            Some(OutputPoolKind::Cuda)
+        );
+        assert_eq!(OutputPoolKind::from_encode_backend("qsv"), None);
+        assert_eq!(OutputPoolKind::from_encode_backend("videotoolbox"), None);
+        assert_eq!(OutputPoolKind::from_encode_backend("unknown"), None);
+
+        let cuda_key = OutputPoolKey::cuda(goby_libav::ffi::AV_PIX_FMT_NV12, 1920, 1080);
+        let vaapi_key = OutputPoolKey::vaapi(goby_libav::ffi::AV_PIX_FMT_NV12, 1920, 1080);
+        let sw_key = OutputPoolKey::software(goby_libav::ffi::AV_PIX_FMT_YUV420P, 1920, 1080);
+        let sw_10_key =
+            OutputPoolKey::software(goby_libav::ffi::AV_PIX_FMT_YUV420P10LE, 1920, 1080);
+
+        assert_ne!(cuda_key, vaapi_key);
+        assert_ne!(cuda_key, sw_key);
+        assert_ne!(vaapi_key, sw_key);
+
+        // Regression guard for RFC v6 Wave 0: CUDA pool must derive AV_PIX_FMT_CUDA, never VAAPI.
+        assert_eq!(cuda_key.encoder_pix_fmt(), goby_libav::ffi::AV_PIX_FMT_CUDA);
+        assert_ne!(
+            cuda_key.encoder_pix_fmt(),
+            goby_libav::ffi::AV_PIX_FMT_VAAPI
+        );
+        assert_eq!(
+            vaapi_key.encoder_pix_fmt(),
+            goby_libav::ffi::AV_PIX_FMT_VAAPI
+        );
+        assert_eq!(
+            sw_key.encoder_pix_fmt(),
+            goby_libav::ffi::AV_PIX_FMT_YUV420P
+        );
+        assert_eq!(
+            sw_10_key.encoder_pix_fmt(),
+            goby_libav::ffi::AV_PIX_FMT_YUV420P10LE
+        );
+
+        assert_eq!(
+            cuda_key.hw_device_type(),
+            goby_libav::ffi::AV_HWDEVICE_TYPE_CUDA
+        );
+        assert_eq!(
+            vaapi_key.hw_device_type(),
+            goby_libav::ffi::AV_HWDEVICE_TYPE_VAAPI
+        );
+        assert_eq!(
+            sw_key.hw_device_type(),
+            goby_libav::ffi::AV_HWDEVICE_TYPE_NONE
+        );
+
+        assert!(validate_output_pool_sw_format(
+            OutputPoolKind::Cuda,
+            goby_libav::ffi::AV_PIX_FMT_NV12
+        )
+        .is_ok());
+        assert!(validate_output_pool_sw_format(
+            OutputPoolKind::Cuda,
+            goby_libav::ffi::AV_PIX_FMT_P010LE
+        )
+        .is_ok());
+        assert!(validate_output_pool_sw_format(
+            OutputPoolKind::Cuda,
+            goby_libav::ffi::AV_PIX_FMT_YUV420P
+        )
+        .is_err());
+        assert!(validate_output_pool_sw_format(
+            OutputPoolKind::Vaapi,
+            goby_libav::ffi::AV_PIX_FMT_VAAPI
+        )
+        .is_err());
+        assert!(validate_output_pool_sw_format(
+            OutputPoolKind::Software,
+            goby_libav::ffi::AV_PIX_FMT_CUDA
+        )
+        .is_err());
+    }
+
+    #[test]
     fn output_pool_key_slot_recycling_and_drop_safety() {
-        let key = OutputPoolKey {
-            hw_type: goby_libav::ffi::AV_HWDEVICE_TYPE_NONE as i32,
-            sw_format: goby_libav::ffi::AV_PIX_FMT_NV12 as i32,
-            width: 64,
-            height: 64,
-        };
-        let mut pool = OutputSurfacePool::new(key, 3);
+        assert!(OutputSurfacePool::new_software(
+            goby_libav::ffi::AV_PIX_FMT_VAAPI,
+            64,
+            64,
+            3
+        )
+        .is_err());
+        assert!(OutputSurfacePool::new_software(
+            goby_libav::ffi::AV_PIX_FMT_CUDA,
+            64,
+            64,
+            3
+        )
+        .is_err());
+        assert!(OutputSurfacePool::new_software(
+            goby_libav::ffi::AV_PIX_FMT_NV12,
+            0,
+            64,
+            3
+        )
+        .is_err());
+
+        let key = OutputPoolKey::software(goby_libav::ffi::AV_PIX_FMT_NV12, 64, 64);
+        let mut pool =
+            OutputSurfacePool::new_software(goby_libav::ffi::AV_PIX_FMT_NV12, 64, 64, 3)
+                .expect("alloc software output pool");
         assert!(pool.matches(&key));
+        assert_eq!(pool.kind(), OutputPoolKind::Software);
+        assert_eq!(pool.encoder_pix_fmt(), goby_libav::ffi::AV_PIX_FMT_NV12);
+        assert!(pool.verify_frames_ctx().is_ok());
         assert!(pool.hw_frames_ctx().is_none());
         assert_eq!(pool.capacity(), 3);
 
@@ -113,8 +233,19 @@ mod tests {
         assert!(!pool.matches(&other_res));
 
         let mut other_fmt = key;
-        other_fmt.sw_format = goby_libav::ffi::AV_PIX_FMT_P010LE as i32;
+        other_fmt.sw_format = goby_libav::ffi::AV_PIX_FMT_P010LE;
         assert!(!pool.matches(&other_fmt));
+
+        assert!(!pool.matches(&OutputPoolKey::cuda(
+            goby_libav::ffi::AV_PIX_FMT_NV12,
+            64,
+            64
+        )));
+        assert!(!pool.matches(&OutputPoolKey::vaapi(
+            goby_libav::ffi::AV_PIX_FMT_NV12,
+            64,
+            64
+        )));
 
         assert_eq!(pool.acquire_slot_index(), 0);
         assert_eq!(pool.acquire_slot_index(), 1);
@@ -122,11 +253,17 @@ mod tests {
         assert_eq!(pool.acquire_slot_index(), 0);
 
         let f1 = pool.alloc_frame().expect("alloc software pooled frame");
-        let f2 = pool.alloc_frame().expect("alloc second software pooled frame");
+        let f2 = pool
+            .alloc_frame()
+            .expect("alloc second software pooled frame");
         unsafe {
             assert_eq!((*f1.as_ptr()).width, 64);
             assert_eq!((*f1.as_ptr()).height, 64);
-            assert_eq!((*f1.as_ptr()).format, goby_libav::ffi::AV_PIX_FMT_NV12 as i32);
+            assert_eq!(
+                (*f1.as_ptr()).format,
+                goby_libav::ffi::AV_PIX_FMT_NV12 as i32
+            );
+            assert!((*f1.as_ptr()).hw_frames_ctx.is_null());
             assert!(!(*f1.as_ptr()).data[0].is_null());
             assert!(!(*f2.as_ptr()).data[0].is_null());
         }

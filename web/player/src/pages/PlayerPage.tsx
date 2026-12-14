@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, type PlaybackSessionResponse } from '../lib/api.ts';
-import { formatSubtitleLabel, msToSeconds, secondsToMs } from '../lib/format.ts';
+import { formatSubtitleLabel, secondsToMs } from '../lib/format.ts';
 import { DEFAULT_USER_PREFS } from '../lib/preferences.ts';
 import { formatVideoFitLabel, formatVideoFitShortBadge } from '../lib/videoFit.ts';
 import { Icon, type IconName } from '../components/Icons';
@@ -183,7 +183,7 @@ export function PlayerPage({
     session,
     selectedSubIdx,
     localSubtitle,
-    subtitleOffsetMs,
+    subtitleOffsetMs: subtitleOffsetMs + (session?.native_stream?.preroll_ms ?? 0) - (localSubtitle ? 0 : session?.source_start_ms ?? 0),
     subBottomOffset,
     onNotify,
     onFallbackRenegotiate: controller.requestRenegotiate,
@@ -194,7 +194,7 @@ export function PlayerPage({
       const video = videoRef.current;
       if (!video) return;
       const safeMs = Math.max(0, targetMs);
-      video.currentTime = msToSeconds(safeMs);
+      video.currentTime = controller.toElementSec(safeMs);
       controller.recordPositionMs(safeMs);
     },
     [controller],
@@ -432,6 +432,7 @@ export function PlayerPage({
     artworkUrl: mediaArtworkUrl,
     videoRef,
     getLatestPositionMs: controller.getLatestPositionMs,
+    prerollMs: session?.native_stream?.preroll_ms ?? 0,
     paused,
     durationMs: effectiveDurationMs,
     playbackRate,
@@ -598,7 +599,7 @@ export function PlayerPage({
             controller.scheduleBifPrefetch();
           }}
           onTimeUpdate={(e) => {
-            controller.onVideoTimeUpdate(secondsToMs(e.currentTarget.currentTime));
+            controller.onVideoTimeUpdate(controller.toPresentationMs(e.currentTarget.currentTime));
           }}
           onDurationChange={(e) => {
             if (Number.isFinite(e.currentTarget.duration) && e.currentTarget.duration > 0) {
@@ -613,13 +614,13 @@ export function PlayerPage({
           onSeeked={(e) => {
             const isPaused = e.currentTarget.paused;
             controller.onVideoSeeked(
-              secondsToMs(e.currentTarget.currentTime),
+              controller.toPresentationMs(e.currentTarget.currentTime),
               e.currentTarget.ended,
               isPaused,
               () => videoRef.current?.paused ?? isPaused,
             );
           }}
-          onEnded={() => controller.onVideoEnded()}
+          onEnded={(e) => controller.onVideoEnded(e.currentTarget.currentTime)}
         >
           {vttBlobUrl && (
             <track
@@ -650,7 +651,7 @@ export function PlayerPage({
           session={session}
           secondarySubIdx={secondarySubIdx}
           playbackClock={playbackClock}
-          subtitleOffsetMs={subtitleOffsetMs}
+          subtitleOffsetMs={subtitleOffsetMs - (session?.source_start_ms ?? 0)}
         />
 
         <PlayerOverlays

@@ -2,13 +2,18 @@ package ingest
 
 import (
 	"context"
+	"errors"
 	"os"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
+	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/kernel/probe"
 	"github.com/moooyo/goby/internal/platform/pg"
+	"github.com/moooyo/goby/internal/platform/storage"
 )
 
 func TestPG17UnifiedBulkUpsertBatchAllShapes(t *testing.T) {
@@ -333,5 +338,262 @@ func TestPG17UnifiedBulkUpsertBatchAllShapes(t *testing.T) {
 	_ = direct.QueryRow(ctx, `SELECT count(*) FROM search_outbox`).Scan(&outboxRows)
 	if outboxRows != 4 {
 		t.Fatalf("search_outbox rows = %d, want 4 (1 coalesced row per batch)", outboxRows)
+	}
+}
+
+type failingPGTxQueue struct {
+	*jobs.PGQueue
+	fail bool
+}
+
+func (f *failingPGTxQueue) EnqueueBatchTx(ctx context.Context, tx pgx.Tx, reqs []jobs.EnqueueRequest) (int, error) {
+	if f.fail {
+		return 0, errors.New("injected pg tx enqueue failure")
+	}
+	return f.PGQueue.EnqueueBatchTx(ctx, tx, reqs)
+}
+
+func TestPG17Wave1AScopedPrefixETagDurableJobsAndCuration(t *testing.T) {
+	dbURL := strings.TrimSpace(os.Getenv("GOBY_PG17_TEST_URL"))
+	if dbURL == "" {
+		t.Skip("set GOBY_PG17_TEST_URL to run real PG17 Wave 1A ingest tests")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	pools, err := pg.Open(ctx, pg.DefaultConfig(dbURL))
+	if err != nil {
+		t.Fatalf("pg.Open: %v", err)
+	}
+	defer pools.Close()
+
+	direct := pools.DirectPool()
+	if err := pg.Migrate(ctx, direct); err != nil {
+		t.Fatalf("pg.Migrate: %v", err)
+	}
+
+	if _, err := direct.Exec(ctx, `
+		TRUNCATE TABLE
+			jobs,
+			search_outbox,
+			library_item_counts,
+			container_item_counts,
+			media_markers,
+			media_streams,
+			playable_segments,
+			media_assets,
+			media_versions,
+			catalog_orderings,
+			catalog_item_external_ids,
+			catalog_metadata,
+			catalog_items,
+			libraries
+		RESTART IDENTITY CASCADE`); err != nil {
+		t.Fatalf("truncate tables: %v", err)
+	}
+
+	var libID int64
+	if err := direct.QueryRow(ctx, `INSERT INTO libraries (name, kind, storage_uri) VALUES ('Movies', 'movie', '/media/movies') RETURNING id`).Scan(&libID); err != nil {
+		t.Fatalf("insert library: %v", err)
+	}
+
+	repo := NewPGRepository(direct)
+	pgQueue := jobs.NewPGQueue(direct)
+	mem := storage.NewMemoryBackend()
+	t0 := time.Date(2026, 12, 14, 14, 0, 0, 0, time.UTC).UnixNano()
+
+	// 1. Atomic transactional rollback on EnqueueBatchTx failure, then healthy commit.
+	_ = mem.Put("Dune/Dune (2021) - 1080p.mkv", []byte("dune-1080p-bytes"), t0, `"etag-1080-v1"`)
+	_ = mem.Put("Dune/Dune (2021) - 4K.mkv", []byte("dune-4k-bytes"), t0, `"etag-4k-v1"`)
+	_ = mem.Put("Dune Extended/Extra (2021).mkv", []byte("dune-ext-bytes"), t0, `"etag-ext-v1"`)
+	_ = mem.Put("Dune0/Zero (2021).mkv", []byte("dune-zero-bytes"), t0, `"etag-zero-v1"`)
+	_ = mem.Put("Dune_2/Under (2021).mkv", []byte("dune-under-bytes"), t0, `"etag-under-v1"`)
+	_ = mem.Put("Incoming/CrossDir (2024).mkv", []byte("cross-dir-move-bytes"), t0, `"etag-cross-v1"`)
+
+	failTxQ := &failingPGTxQueue{PGQueue: pgQueue, fail: true}
+	txScanner := NewScanner(repo, failTxQ, nil, nil, ScannerConfig{Workers: 2, BatchSize: 16})
+	if _, err := txScanner.ScanLibrary(ctx, LibraryTarget{LibraryID: libID, Kind: LibraryKindMovie, Backend: mem}); err == nil {
+		t.Fatal("expected atomic scan to fail on EnqueueBatchTx error")
+	}
+	var assetCnt, jobCnt int
+	_ = direct.QueryRow(ctx, `SELECT count(*) FROM media_assets WHERE library_id = $1`, libID).Scan(&assetCnt)
+	_ = direct.QueryRow(ctx, `SELECT count(*) FROM jobs`).Scan(&jobCnt)
+	if assetCnt != 0 || jobCnt != 0 {
+		t.Fatalf("after failed atomic tx: assets=%d jobs=%d, want (0, 0)", assetCnt, jobCnt)
+	}
+
+	failTxQ.fail = false
+	stCold, err := txScanner.ScanLibrary(ctx, LibraryTarget{LibraryID: libID, Kind: LibraryKindMovie, Backend: mem})
+	if err != nil || stCold.Upserted != 6 || stCold.JobsEnqueued == 0 {
+		t.Fatalf("healthy atomic scan: stats=%+v err=%v", stCold, err)
+	}
+
+	// 2. Prefix query boundary accuracy (Dune vs Dune Extended / Dune0 / Dune_2) + DB ETag persistence.
+	scoped, err := repo.LoadExistingAssetsByPrefix(ctx, libID, "Dune")
+	if err != nil {
+		t.Fatalf("LoadExistingAssetsByPrefix(Dune): %v", err)
+	}
+	if len(scoped) != 2 {
+		t.Fatalf("LoadExistingAssetsByPrefix(Dune) returned %d rows (%+v), want exactly 2", len(scoped), scoped)
+	}
+	if scoped["Dune/Dune (2021) - 4K.mkv"].ETag != `"etag-4k-v1"` {
+		t.Fatalf("loaded ETag = %q, want %q", scoped["Dune/Dune (2021) - 4K.mkv"].ETag, `"etag-4k-v1"`)
+	}
+
+	// Change ONLY ETag (same size, same mtime) -> prefix scan must detect change & persist new ETag.
+	_ = mem.Put("Dune/Dune (2021) - 4K.mkv", []byte("dune-4k-bytes"), t0, `"etag-4k-v2"`)
+	stETag, err := txScanner.ScanLibrary(ctx, LibraryTarget{LibraryID: libID, Kind: LibraryKindMovie, Prefix: "Dune", Backend: mem})
+	if err != nil || stETag.Upserted != 1 || stETag.UnchangedSkipped != 1 {
+		t.Fatalf("ETag-only change prefix scan: stats=%+v err=%v", stETag, err)
+	}
+	scopedAfter, err := repo.LoadExistingAssetsByPrefix(ctx, libID, "Dune/Dune (2021) - 4K.mkv")
+	if err != nil || len(scopedAfter) != 1 || scopedAfter["Dune/Dune (2021) - 4K.mkv"].ETag != `"etag-4k-v2"` {
+		t.Fatalf("single-file prefix reload after ETag change = (%+v, %v)", scopedAfter, err)
+	}
+
+	// 3. Cross-directory rename fallback during prefix scan.
+	var origCrossAssetID int64
+	_ = direct.QueryRow(ctx, `SELECT id FROM media_assets WHERE library_id = $1 AND rel_path = 'Incoming/CrossDir (2024).mkv'`, libID).Scan(&origCrossAssetID)
+	_ = mem.Delete("Incoming/CrossDir (2024).mkv")
+	_ = mem.Put("Dune/CrossDir (2024).mkv", []byte("cross-dir-move-bytes"), t0+5000, `"etag-cross-v2"`)
+	stMove, err := txScanner.ScanLibrary(ctx, LibraryTarget{LibraryID: libID, Kind: LibraryKindMovie, Prefix: "Dune", Backend: mem})
+	if err != nil || stMove.Relocated != 1 || stMove.Upserted != 0 {
+		t.Fatalf("cross-dir prefix rename scan: stats=%+v err=%v", stMove, err)
+	}
+	var movedID int64
+	var movedETag string
+	if err := direct.QueryRow(ctx, `SELECT id, etag FROM media_assets WHERE library_id = $1 AND rel_path = 'Dune/CrossDir (2024).mkv'`, libID).Scan(&movedID, &movedETag); err != nil {
+		t.Fatalf("query relocated asset: %v", err)
+	}
+	if movedID != origCrossAssetID || movedETag != `"etag-cross-v2"` {
+		t.Fatalf("relocated asset = (id=%d, etag=%q), want (id=%d, etag=%q)", movedID, movedETag, origCrossAssetID, `"etag-cross-v2"`)
+	}
+
+	// 4. Non-transactional queue failure + ordinary unchanged rescan recovery via jobs_revision.
+	if _, err := direct.Exec(ctx, `DELETE FROM jobs`); err != nil {
+		t.Fatalf("clear jobs: %v", err)
+	}
+	_ = mem.Put("Recover/JobRecover (2024).mkv", []byte("recover-job-bytes"), t0, `"etag-rec-1"`)
+	nonTxFailQ := &faultInjectingQueue{Queue: pgQueue, failErr: errors.New("non-tx queue down")}
+	nonTxFailQ.failRemaining.Store(1)
+	nonTxScanner := NewScanner(repo, nonTxFailQ, nil, nil, ScannerConfig{Workers: 2, BatchSize: 16})
+	if _, err := nonTxScanner.ScanLibrary(ctx, LibraryTarget{LibraryID: libID, Kind: LibraryKindMovie, Prefix: "Recover", Backend: mem}); err == nil {
+		t.Fatal("expected non-tx scan to fail on queue error")
+	}
+	var recJobsRev, recMediaRev int32
+	_ = direct.QueryRow(ctx, `SELECT media_revision, jobs_revision FROM media_assets WHERE library_id = $1 AND rel_path = 'Recover/JobRecover (2024).mkv'`, libID).Scan(&recMediaRev, &recJobsRev)
+	if recMediaRev != 1 || recJobsRev != 0 {
+		t.Fatalf("unsynced asset revisions = (media=%d, jobs=%d), want (1, 0)", recMediaRev, recJobsRev)
+	}
+	stRec, err := nonTxScanner.ScanLibrary(ctx, LibraryTarget{LibraryID: libID, Kind: LibraryKindMovie, Prefix: "Recover", Backend: mem})
+	if err != nil || stRec.JobsEnqueued < 2 {
+		t.Fatalf("ordinary recovery rescan: stats=%+v err=%v", stRec, err)
+	}
+	stRecWarm, err := nonTxScanner.ScanLibrary(ctx, LibraryTarget{LibraryID: libID, Kind: LibraryKindMovie, Prefix: "Recover", Backend: mem})
+	if err != nil || stRecWarm.UnchangedSkipped != 1 || stRecWarm.JobsEnqueued != 0 {
+		t.Fatalf("warm rescan after recovery: stats=%+v err=%v", stRecWarm, err)
+	}
+
+	// 5. Manual split preservation + anti-hijack in PostgreSQL.
+	var duneItemID, ver4KID, asset4KID int64
+	if err := direct.QueryRow(ctx, `
+		SELECT mv.item_id, ma.version_id, ma.id
+		FROM media_assets ma
+		JOIN media_versions mv ON mv.id = ma.version_id
+		WHERE ma.library_id = $1 AND ma.rel_path = 'Dune/Dune (2021) - 4K.mkv'`, libID).Scan(&duneItemID, &ver4KID, &asset4KID); err != nil {
+		t.Fatalf("query dune 4k binding: %v", err)
+	}
+	var splitItemID int64
+	if err := direct.QueryRow(ctx, `
+		INSERT INTO catalog_items (library_id, kind, canonical_key, title, sort_title, release_year)
+		VALUES ($1, 'movie', $2, 'Dune 4K Special', 'dune 4k special', 2021)
+		RETURNING id`, libID, "split:1:2").Scan(&splitItemID); err != nil {
+		t.Fatalf("insert split item: %v", err)
+	}
+	if _, err := direct.Exec(ctx, `UPDATE media_versions SET item_id = $1, is_default = TRUE WHERE id = $2`, splitItemID, ver4KID); err != nil {
+		t.Fatalf("move version to split item: %v", err)
+	}
+	if _, err := direct.Exec(ctx, `INSERT INTO catalog_item_external_ids (item_id, provider, ext_id) VALUES ($1, 'tmdb', '438631')`, splitItemID); err != nil {
+		t.Fatalf("insert split external id: %v", err)
+	}
+
+	// Replace split file and rescan twice -> split must remain intact.
+	_ = mem.Put("Dune/Dune (2021) - 4K.mkv", []byte("dune-4k-repaired-v3-bytes"), t0+9000, `"etag-4k-v3"`)
+	if st, err := txScanner.ScanLibrary(ctx, LibraryTarget{LibraryID: libID, Kind: LibraryKindMovie, Prefix: "Dune/Dune (2021) - 4K.mkv", Backend: mem}); err != nil || st.Upserted != 1 {
+		t.Fatalf("split replace rescan #1: stats=%+v err=%v", st, err)
+	}
+	if st, err := txScanner.ScanLibrary(ctx, LibraryTarget{LibraryID: libID, Kind: LibraryKindMovie, Prefix: "Dune/Dune (2021) - 4K.mkv", Backend: mem}); err != nil || st.UnchangedSkipped != 1 || st.Upserted != 0 {
+		t.Fatalf("split replace rescan #2: stats=%+v err=%v", st, err)
+	}
+	var gotItemAfter, gotVerAfter int64
+	_ = direct.QueryRow(ctx, `SELECT mv.item_id, ma.version_id FROM media_assets ma JOIN media_versions mv ON mv.id = ma.version_id WHERE ma.id = $1`, asset4KID).Scan(&gotItemAfter, &gotVerAfter)
+	if gotItemAfter != splitItemID || gotVerAfter != ver4KID {
+		t.Fatalf("split binding lost in PG: got (item=%d, ver=%d), want (item=%d, ver=%d)", gotItemAfter, gotVerAfter, splitItemID, ver4KID)
+	}
+	var origDuneVerCount int
+	_ = direct.QueryRow(ctx, `SELECT count(*) FROM media_versions WHERE item_id = $1`, duneItemID).Scan(&origDuneVerCount)
+	if origDuneVerCount != 1 {
+		t.Fatalf("source Dune item gained duplicate version: count=%d, want 1", origDuneVerCount)
+	}
+
+	// Anti-hijack: upsert a different work (conflicting TMDB ID + different CanonicalKey) at the same path.
+	hijackRecs, err := repo.UpsertBatch(ctx, libID, IngestBatch{
+		Assets: []ScannedAsset{{
+			RelPath:     "Dune/Dune (2021) - 4K.mkv",
+			FileSize:    9999,
+			MtimeNS:     t0 + 20000,
+			ETag:        `"etag-interstellar"`,
+			Fingerprint: "fp-interstellar-pg",
+			Parsed: ParsedMedia{
+				Kind:         ItemKindMovie,
+				CanonicalKey: "movie:interstellar:2014",
+				Title:        "Interstellar",
+				SortTitle:    "interstellar",
+				ReleaseYear:  2014,
+				ExternalIDs:  map[string]string{"tmdb": "157336"},
+			},
+			Facts: probe.AssetFacts{Container: "mkv", DurationMS: 10_000_000},
+		}},
+	})
+	if err != nil || len(hijackRecs) != 1 {
+		t.Fatalf("anti-hijack UpsertBatch: recs=%+v err=%v", hijackRecs, err)
+	}
+	if hijackRecs[0].ItemID == splitItemID || hijackRecs[0].VersionID == ver4KID {
+		t.Fatalf("different work hijacked split item in PG: %+v", hijackRecs[0])
+	}
+	var staleSegCount int
+	_ = direct.QueryRow(ctx, `SELECT count(*) FROM playable_segments WHERE version_id = $1 AND asset_id = $2`, ver4KID, asset4KID).Scan(&staleSegCount)
+	if staleSegCount != 0 {
+		t.Fatalf("stale playable_segments row remained on old split version %d: count=%d", ver4KID, staleSegCount)
+	}
+
+	// 6. Manual merge preservation in PostgreSQL.
+	var extItemID, zeroItemID, zeroVerID, zeroAssetID int64
+	_ = direct.QueryRow(ctx, `SELECT mv.item_id FROM media_assets ma JOIN media_versions mv ON mv.id = ma.version_id WHERE ma.library_id = $1 AND ma.rel_path = 'Dune Extended/Extra (2021).mkv'`, libID).Scan(&extItemID)
+	_ = direct.QueryRow(ctx, `SELECT mv.item_id, ma.version_id, ma.id FROM media_assets ma JOIN media_versions mv ON mv.id = ma.version_id WHERE ma.library_id = $1 AND ma.rel_path = 'Dune0/Zero (2021).mkv'`, libID).Scan(&zeroItemID, &zeroVerID, &zeroAssetID)
+	if _, err := direct.Exec(ctx, `UPDATE media_versions SET item_id = $1, label = 'default (2)', is_default = FALSE WHERE id = $2`, extItemID, zeroVerID); err != nil {
+		t.Fatalf("move version for merge: %v", err)
+	}
+	if _, err := direct.Exec(ctx, `DELETE FROM catalog_items WHERE id = $1`, zeroItemID); err != nil {
+		t.Fatalf("delete merged source item: %v", err)
+	}
+
+	_ = mem.Put("Dune0/Zero (2021).mkv", []byte("dune-zero-repaired-v2"), t0+30000, `"etag-zero-v2"`)
+	if st, err := txScanner.ScanLibrary(ctx, LibraryTarget{LibraryID: libID, Kind: LibraryKindMovie, Prefix: "Dune0", Backend: mem}); err != nil || st.Upserted != 1 {
+		t.Fatalf("merge replace rescan #1: stats=%+v err=%v", st, err)
+	}
+	if st, err := txScanner.ScanLibrary(ctx, LibraryTarget{LibraryID: libID, Kind: LibraryKindMovie, Prefix: "Dune0", Backend: mem}); err != nil || st.UnchangedSkipped != 1 || st.Upserted != 0 {
+		t.Fatalf("merge replace rescan #2: stats=%+v err=%v", st, err)
+	}
+	var mergedItemAfter, mergedVerAfter int64
+	_ = direct.QueryRow(ctx, `SELECT mv.item_id, ma.version_id FROM media_assets ma JOIN media_versions mv ON mv.id = ma.version_id WHERE ma.id = $1`, zeroAssetID).Scan(&mergedItemAfter, &mergedVerAfter)
+	if mergedItemAfter != extItemID || mergedVerAfter != zeroVerID {
+		t.Fatalf("merge binding lost in PG: got (item=%d, ver=%d), want (item=%d, ver=%d)", mergedItemAfter, mergedVerAfter, extItemID, zeroVerID)
+	}
+	var zombieCount int
+	_ = direct.QueryRow(ctx, `SELECT count(*) FROM catalog_items WHERE library_id = $1 AND canonical_key = 'movie:zero:2021' AND deleted_at IS NULL`, libID).Scan(&zombieCount)
+	if zombieCount != 0 {
+		t.Fatalf("deleted merged source item was recreated as zombie: count=%d", zombieCount)
 	}
 }

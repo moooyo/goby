@@ -52,7 +52,7 @@ export function filterActiveStreams(
       return false;
     }
     if (!q) return true;
-    const hay = `${s.session_id} ${s.user_id} ${s.item_id} ${s.asset_id} ${s.node_id} ${s.tier} ${s.paused ? 'paused' : 'playing'}`.toLowerCase();
+    const hay = `${s.playback_id ?? ''} ${s.session_id} ${s.user_id} ${s.item_id} ${s.asset_id} ${s.node_id} ${s.tier} ${s.state ?? (s.paused ? 'paused' : 'playing')}`.toLowerCase();
     return hay.includes(q);
   });
 }

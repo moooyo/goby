@@ -888,11 +888,15 @@ func TestEmbyEndToEndPlaybackBrowseAndPlaystate(t *testing.T) {
 		t.Fatalf("Capabilities status = %d, want 204", resp.StatusCode)
 	}
 
-	// Report playing & progress at 300s (300_000 ms = 3_000_000_000 ticks).
+	if pb0.PlaySessionID == "" || pb0.PlaySessionID == pb1.PlaySessionID {
+		t.Fatal("PlaybackInfo must issue distinct playback identifiers")
+	}
+	// Report playing & progress at 3s into the selected 8s asset (not the item summary duration).
 	resp = doReq(http.MethodPost, "/emby/Sessions/Playing", playbackProgressRequest{
+		PlaySessionID: pb0.PlaySessionID,
 		ItemID:        movieHex,
 		MediaSourceID: idcodec.EncodeHex32(movieAssetID),
-		PositionTicks: 100_000 * TicksPerMillisecond,
+		PositionTicks: 1_000 * TicksPerMillisecond,
 		PlayMethod:    "DirectPlay",
 	}, authHdr)
 	if resp.StatusCode != http.StatusNoContent {
@@ -900,9 +904,10 @@ func TestEmbyEndToEndPlaybackBrowseAndPlaystate(t *testing.T) {
 	}
 
 	resp = doReq(http.MethodPost, "/emby/Sessions/Playing/Progress", playbackProgressRequest{
+		PlaySessionID: pb0.PlaySessionID,
 		ItemID:        movieHex,
 		MediaSourceID: idcodec.EncodeHex32(movieAssetID),
-		PositionTicks: 300_000 * TicksPerMillisecond,
+		PositionTicks: 3_000 * TicksPerMillisecond,
 		PlayMethod:    "DirectPlay",
 	}, authHdr)
 	if resp.StatusCode != http.StatusNoContent {
@@ -917,7 +922,7 @@ func TestEmbyEndToEndPlaybackBrowseAndPlaystate(t *testing.T) {
 	var sessions []sessionInfoDto
 	decodeJSON(t, resp, &sessions)
 	if len(sessions) != 1 || sessions[0].NowPlayingItem == nil || sessions[0].NowPlayingItem.ID != movieHex ||
-		sessions[0].PlayState == nil || sessions[0].PlayState.PositionTicks != 300_000*TicksPerMillisecond ||
+		sessions[0].PlayState == nil || sessions[0].PlayState.PositionTicks != 3_000*TicksPerMillisecond ||
 		!sessions[0].SupportsRemoteControl {
 		t.Fatalf("unexpected active session snapshot: %+v", sessions)
 	}
@@ -930,14 +935,15 @@ func TestEmbyEndToEndPlaybackBrowseAndPlaystate(t *testing.T) {
 	var resume1 itemsResultDto
 	decodeJSON(t, resp, &resume1)
 	if resume1.TotalRecordCount != 1 || resume1.Items[0].ID != movieHex ||
-		resume1.Items[0].UserData.PlaybackPositionTicks != 300_000*TicksPerMillisecond {
+		resume1.Items[0].UserData.PlaybackPositionTicks != 3_000*TicksPerMillisecond {
 		t.Fatalf("Resume after Progress mismatch: %+v", resume1)
 	}
 
-	// Stop movie at 360s -> Resume immediately reflects 360s.
+	// Stop movie at 3.6s -> Resume immediately reflects 3.6s.
 	resp = doReq(http.MethodPost, "/emby/Sessions/Playing/Stopped", playbackProgressRequest{
+		PlaySessionID: pb0.PlaySessionID,
 		ItemID:        movieHex,
-		PositionTicks: 360_000 * TicksPerMillisecond,
+		PositionTicks: 3_600 * TicksPerMillisecond,
 	}, authHdr)
 	if resp.StatusCode != http.StatusNoContent {
 		t.Fatalf("Stopped movie status = %d, want 204", resp.StatusCode)
@@ -945,7 +951,7 @@ func TestEmbyEndToEndPlaybackBrowseAndPlaystate(t *testing.T) {
 	resp = doReq(http.MethodGet, "/emby/Users/"+userHex+"/Items/Resume", nil, authHdr)
 	var resume2 itemsResultDto
 	decodeJSON(t, resp, &resume2)
-	if resume2.TotalRecordCount != 1 || resume2.Items[0].UserData.PlaybackPositionTicks != 360_000*TicksPerMillisecond {
+	if resume2.TotalRecordCount != 1 || resume2.Items[0].UserData.PlaybackPositionTicks != 3_600*TicksPerMillisecond {
 		t.Fatalf("Resume after Stopped mismatch: %+v", resume2)
 	}
 
@@ -3057,6 +3063,285 @@ func TestEmbyProjectItemsBatchGetDetailsAndLongTailDeN1(t *testing.T) {
 	if fbRepo.batchCalls.Load() != 1 {
 		t.Fatalf("fallback Genres filter made %d batch GetItemDetails calls for 50 candidates, want 1", fbRepo.batchCalls.Load())
 	}
+}
+
+func TestEmbyRFCv6E1AndE2DeviceProfileAndPlaybackInfo(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+
+	t.Run("translateDeviceProfile separates DirectPlayProfiles from HLS TranscodingProfiles and honors EnableDirectStream", func(t *testing.T) {
+		dp := &embyDeviceProfile{
+			Name: "Synthetic E2 Profile",
+			DirectPlayProfiles: []embyDirectPlayProfile{
+				{Type: "Video", Container: "mkv", VideoCodec: "hevc,h264", AudioCodec: "aac,eac3"},
+			},
+			TranscodingProfiles: []embyTranscodingProfile{
+				{Type: "Video", Protocol: "hls", Container: "mp4", VideoCodec: "h264", AudioCodec: "aac", MaxAudioChannels: 2},
+			},
+		}
+		dpFalse := false
+		dsFalse := false
+		cap := translateDeviceProfile(dp, playbackInfoRequest{
+			EnableDirectPlay:   &dpFalse,
+			EnableDirectStream: &dsFalse,
+		})
+		if cap.AllowDirectPlay == nil || *cap.AllowDirectPlay {
+			t.Fatalf("expected AllowDirectPlay=false, got %v", cap.AllowDirectPlay)
+		}
+		if cap.AllowDirectStream == nil || *cap.AllowDirectStream {
+			t.Fatalf("expected AllowDirectStream=false, got %v", cap.AllowDirectStream)
+		}
+		if len(cap.TranscodeVideoCodecs) != 1 || cap.TranscodeVideoCodecs[0] != "h264" {
+			t.Fatalf("expected TranscodeVideoCodecs=[h264], got %+v", cap.TranscodeVideoCodecs)
+		}
+		if len(cap.TranscodeAudioCodecs) != 1 || cap.TranscodeAudioCodecs[0] != "aac" {
+			t.Fatalf("expected TranscodeAudioCodecs=[aac], got %+v", cap.TranscodeAudioCodecs)
+		}
+		if cap.TranscodeMaxAudioChannels != 2 || cap.MaxAudioChannels != 0 {
+			t.Fatalf("expected TranscodeMaxAudioChannels=2 without leaking onto direct MaxAudioChannels, got tc=%d direct=%d", cap.TranscodeMaxAudioChannels, cap.MaxAudioChannels)
+		}
+	})
+
+	evBus := bus.NewMemoryBus("emby-rfc6-bus")
+	defer func() { _ = evBus.Close() }()
+
+	idSvc := identity.NewService(identity.NewMemoryRepository(), evBus, identity.WithBcryptCost(4))
+	defer func() { _ = idSvc.Close() }()
+
+	allowTC := true
+	if _, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
+		Username:         "rfc6user",
+		Password:         "secret123",
+		Role:             identity.RoleUser,
+		AllowTranscode:   &allowTC,
+		AllowedLibraries: []int64{1},
+	}); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	tok, _, err := idSvc.Authenticate(ctx, "rfc6user", "secret123", "EmbyClient", "dev-rfc6", "emby", time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate: %v", err)
+	}
+
+	const (
+		itemOrderA int64 = 7101
+		itemOrderB int64 = 7102
+		asset4KID  int64 = 8101
+		asset1080  int64 = 8102
+	)
+	hevc4K := catalog.MediaAsset{
+		ID: asset4KID, VersionID: 1, LibraryID: 1, RelPath: "movie.4k.mkv",
+		Container: "mkv", DurationMS: 600_000, BitrateBPS: 25_000_000, MediaRevision: 1, Status: "active", ProbeSource: "rust",
+		Streams: []catalog.MediaStream{
+			{AssetID: asset4KID, StreamIndex: 0, Kind: "video", Codec: "hevc", Width: 3840, Height: 2160, BitDepth: 10},
+			{AssetID: asset4KID, StreamIndex: 1, Kind: "audio", Codec: "aac", Channels: 2, Language: "eng", IsDefault: true},
+		},
+	}
+	h2641080 := catalog.MediaAsset{
+		ID: asset1080, VersionID: 2, LibraryID: 1, RelPath: "movie.1080p.mkv",
+		Container: "mkv", DurationMS: 600_000, BitrateBPS: 8_000_000, MediaRevision: 1, Status: "active", ProbeSource: "rust",
+		Streams: []catalog.MediaStream{
+			{AssetID: asset1080, StreamIndex: 0, Kind: "video", Codec: "h264", Width: 1920, Height: 1080, BitDepth: 8},
+			{AssetID: asset1080, StreamIndex: 1, Kind: "audio", Codec: "aac", Channels: 2, Language: "eng", IsDefault: true},
+		},
+	}
+
+	catRepo := &testCatalogRepo{
+		shards: map[int64]catalogtest.LibraryData{
+			1: {
+				Library: catalog.LibraryView{ID: 1, Name: "Movies", Kind: catalog.LibraryKindMovie},
+				Items: []catalog.ItemSummary{
+					{ID: itemOrderA, LibraryID: 1, Kind: catalog.KindMovie, Title: "Order A", DurationMS: 600_000},
+					{ID: itemOrderB, LibraryID: 1, Kind: catalog.KindMovie, Title: "Order B", DurationMS: 600_000},
+				},
+			},
+		},
+		details: map[int64]*catalog.ItemDetail{
+			itemOrderA: {
+				ItemSummary: catalog.ItemSummary{ID: itemOrderA, LibraryID: 1, Kind: catalog.KindMovie, Title: "Order A", DurationMS: 600_000},
+				Versions: []catalog.MediaVersion{
+					{ID: 1, ItemID: itemOrderA, Label: "4K", IsDefault: true, Assets: []catalog.MediaAsset{hevc4K}},
+					{ID: 2, ItemID: itemOrderA, Label: "1080p", IsDefault: false, Assets: []catalog.MediaAsset{h2641080}},
+				},
+			},
+			itemOrderB: {
+				ItemSummary: catalog.ItemSummary{ID: itemOrderB, LibraryID: 1, Kind: catalog.KindMovie, Title: "Order B", DurationMS: 600_000},
+				Versions: []catalog.MediaVersion{
+					{ID: 2, ItemID: itemOrderB, Label: "1080p", IsDefault: false, Assets: []catalog.MediaAsset{h2641080}},
+					{ID: 1, ItemID: itemOrderB, Label: "4K", IsDefault: true, Assets: []catalog.MediaAsset{hevc4K}},
+				},
+			},
+		},
+	}
+	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
+	if err := catSvc.RefreshAll(ctx); err != nil {
+		t.Fatalf("RefreshAll: %v", err)
+	}
+
+	signer, err := ticket.NewSigner(ticket.KeyRing{ActiveEpoch: 1, Keys: map[uint32][]byte{1: bytes.Repeat([]byte("r"), 32)}})
+	if err != nil {
+		t.Fatalf("NewSigner: %v", err)
+	}
+	mpSvc, err := mediaplane.NewService(mediaplane.Config{Signer: signer, GridDurationMS: 4000})
+	if err != nil {
+		t.Fatalf("mediaplane.NewService: %v", err)
+	}
+
+	mkAdapter := func(serverCodecs []string) http.Handler {
+		return NewAdapter(Config{
+			Identity:          idSvc,
+			Catalog:           catSvc,
+			MediaPlane:        mpSvc,
+			ServerVideoCodecs: serverCodecs,
+			GridDurationMS:    4000,
+			Now:               func() time.Time { return now },
+		}).Handler()
+	}
+
+	postPlaybackInfo := func(h http.Handler, itemID int64, payload playbackInfoRequest) *httptest.ResponseRecorder {
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatalf("marshal payload: %v", err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/emby/Items/"+idcodec.EncodeHex32(itemID)+"/PlaybackInfo", bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Emby-Token", tok)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	e2Profile := &embyDeviceProfile{
+		Name: "MKV HEVC / HLS H264",
+		DirectPlayProfiles: []embyDirectPlayProfile{
+			{Type: "Video", Container: "mkv", VideoCodec: "hevc,h264", AudioCodec: "aac"},
+		},
+		TranscodingProfiles: []embyTranscodingProfile{
+			{Type: "Video", Protocol: "hls", Container: "mp4", VideoCodec: "h264", AudioCodec: "aac"},
+		},
+	}
+
+	t.Run("E2: MKV HEVC direct profile + H264-only HLS transcode profile selects H264 output and rejects empty intersection", func(t *testing.T) {
+		dpFalse := false
+		// Server only has H.264 encoder: must transcode 4K HEVC to H.264, never HEVC.
+		hH264 := mkAdapter([]string{"h264"})
+		rec := postPlaybackInfo(hH264, itemOrderA, playbackInfoRequest{
+			MediaSourceID:    idcodec.EncodeHex32(asset4KID),
+			EnableDirectPlay: &dpFalse,
+			DeviceProfile:    e2Profile,
+		})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("E2 H264 server status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var pb playbackInfoResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &pb); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if len(pb.MediaSources) != 1 || !strings.Contains(pb.MediaSources[0].TranscodingURL, "-h264-none-") {
+			t.Fatalf("expected H264 HLS transcode URL, got %+v", pb.MediaSources)
+		}
+
+		// Server only has AV1 encoder: empty intersection with HLS H.264 profile must fail (403), never speculate!
+		hAV1 := mkAdapter([]string{"av1"})
+		recEmpty := postPlaybackInfo(hAV1, itemOrderA, playbackInfoRequest{
+			MediaSourceID:    idcodec.EncodeHex32(asset4KID),
+			EnableDirectPlay: &dpFalse,
+			DeviceProfile:    e2Profile,
+		})
+		if recEmpty.Code != http.StatusForbidden {
+			t.Fatalf("empty encoder intersection status=%d body=%s, want 403", recEmpty.Code, recEmpty.Body.String())
+		}
+	})
+
+	t.Run("E2: toggling EnableDirectStream with EnableDirectPlay=false switches between remux and transcode", func(t *testing.T) {
+		hH264 := mkAdapter([]string{"h264"})
+		dpFalse := false
+		dsTrue := true
+		dsFalse := false
+		tcFalse := false
+
+		// EnableDirectStream=true -> Tier 1 Remux (/remux/master.m3u8)
+		recRemux := postPlaybackInfo(hH264, itemOrderA, playbackInfoRequest{
+			MediaSourceID:      idcodec.EncodeHex32(asset1080),
+			EnableDirectPlay:   &dpFalse,
+			EnableDirectStream: &dsTrue,
+			DeviceProfile:      e2Profile,
+		})
+		if recRemux.Code != http.StatusOK {
+			t.Fatalf("remux status=%d body=%s", recRemux.Code, recRemux.Body.String())
+		}
+		var pbRemux playbackInfoResponse
+		_ = json.Unmarshal(recRemux.Body.Bytes(), &pbRemux)
+		if len(pbRemux.MediaSources) != 1 || !pbRemux.MediaSources[0].SupportsDirectStream || !strings.Contains(pbRemux.MediaSources[0].TranscodingURL, "/remux/master.m3u8") {
+			t.Fatalf("expected /remux/master.m3u8 when EnableDirectStream=true, got %+v", pbRemux.MediaSources)
+		}
+
+		// EnableDirectStream=false -> Tier 3 Transcode (/transcode/.../master.m3u8)
+		recTC := postPlaybackInfo(hH264, itemOrderA, playbackInfoRequest{
+			MediaSourceID:      idcodec.EncodeHex32(asset1080),
+			EnableDirectPlay:   &dpFalse,
+			EnableDirectStream: &dsFalse,
+			DeviceProfile:      e2Profile,
+		})
+		if recTC.Code != http.StatusOK {
+			t.Fatalf("transcode status=%d body=%s", recTC.Code, recTC.Body.String())
+		}
+		var pbTC playbackInfoResponse
+		_ = json.Unmarshal(recTC.Body.Bytes(), &pbTC)
+		if len(pbTC.MediaSources) != 1 || pbTC.MediaSources[0].SupportsDirectStream || !strings.Contains(pbTC.MediaSources[0].TranscodingURL, "/transcode/") {
+			t.Fatalf("expected /transcode/ with SupportsDirectStream=false when EnableDirectStream=false, got %+v", pbTC.MediaSources)
+		}
+
+		// EnableDirectPlay=false + EnableDirectStream=false + EnableTranscoding=false -> 403
+		recNone := postPlaybackInfo(hH264, itemOrderA, playbackInfoRequest{
+			MediaSourceID:      idcodec.EncodeHex32(asset1080),
+			EnableDirectPlay:   &dpFalse,
+			EnableDirectStream: &dsFalse,
+			EnableTranscoding:  &tcFalse,
+			DeviceProfile:      e2Profile,
+		})
+		if recNone.Code != http.StatusForbidden {
+			t.Fatalf("all methods disabled status=%d body=%s, want 403", recNone.Code, recNone.Body.String())
+		}
+	})
+
+	t.Run("E1: PlaybackInfo skips bad candidate in both orders and honors explicit MediaSourceId pin", func(t *testing.T) {
+		hH264 := mkAdapter([]string{"h264"})
+		tcFalse := false
+		h264Profile := &embyDeviceProfile{
+			Name: "H264 Only",
+			DirectPlayProfiles: []embyDirectPlayProfile{
+				{Type: "Video", Container: "mkv,mp4", VideoCodec: "h264", AudioCodec: "aac"},
+			},
+		}
+
+		for _, itemID := range []int64{itemOrderA, itemOrderB} {
+			rec := postPlaybackInfo(hH264, itemID, playbackInfoRequest{
+				EnableTranscoding: &tcFalse,
+				DeviceProfile:     h264Profile,
+			})
+			if rec.Code != http.StatusOK {
+				t.Fatalf("item %d PlaybackInfo status=%d body=%s, want 200", itemID, rec.Code, rec.Body.String())
+			}
+			var pb playbackInfoResponse
+			if err := json.Unmarshal(rec.Body.Bytes(), &pb); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			if len(pb.MediaSources) != 1 || pb.MediaSources[0].ID != idcodec.EncodeHex32(asset1080) {
+				t.Fatalf("item %d expected only compatible 1080p asset %s, got %+v", itemID, idcodec.EncodeHex32(asset1080), pb.MediaSources)
+			}
+		}
+
+		// Pinning the incompatible 4K source via MediaSourceId must still fail with 403.
+		recPin := postPlaybackInfo(hH264, itemOrderA, playbackInfoRequest{
+			MediaSourceID:     idcodec.EncodeHex32(asset4KID),
+			EnableTranscoding: &tcFalse,
+			DeviceProfile:     h264Profile,
+		})
+		if recPin.Code != http.StatusForbidden {
+			t.Fatalf("pinned incompatible 4K MediaSourceId status=%d body=%s, want 403", recPin.Code, recPin.Body.String())
+		}
+	})
 }
 
 func decodeJSON(t *testing.T, resp *http.Response, dst any) {

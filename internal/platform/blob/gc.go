@@ -14,6 +14,7 @@ const DefaultGCGracePeriod = 7 * 24 * time.Hour
 type GCResult struct {
 	Scanned        int
 	LiveRetained   int
+	PinnedRetained int
 	GraceRetained  int
 	Deleted        int
 	ReclaimedBytes int64
@@ -55,6 +56,16 @@ func MarkAndSweep(ctx context.Context, store Store, liveKeys map[string]struct{}
 	}
 
 	cutoff := now.Add(-gracePeriod)
+	pinner, hasPinner := store.(GCPinner)
+	var pinnedKeys map[string]struct{}
+	if hasPinner {
+		var err error
+		pinnedKeys, err = pinner.PinnedKeys(ctx, now)
+		if err != nil {
+			return GCResult{}, err
+		}
+	}
+	condPinDel, hasCondPinDel := store.(conditionalPinDeleter)
 	condDel, hasCondDel := store.(ConditionalDeleter)
 	var res GCResult
 
@@ -68,32 +79,64 @@ func MarkAndSweep(ctx context.Context, store Store, liveKeys map[string]struct{}
 			res.LiveRetained++
 			return nil
 		}
+		if _, pinned := pinnedKeys[info.Key]; pinned {
+			res.PinnedRetained++
+			return nil
+		}
 		if !info.ModTime.Before(cutoff) {
 			res.GraceRetained++
 			return nil
 		}
 
-		if hasCondDel {
-			deleted, err := condDel.DeleteIfOlderThan(ctx, info.Key, cutoff)
+		if hasCondPinDel {
+			deleted, pinned, err := condPinDel.deleteIfOlderThanAndUnpinned(ctx, info.Key, cutoff, now)
 			if err != nil {
 				if errors.Is(err, ErrNotFound) {
-					// Already reclaimed concurrently; continue sweep.
 					return nil
 				}
 				return err
 			}
+			if pinned {
+				res.PinnedRetained++
+				return nil
+			}
 			if !deleted {
-				// Concurrently refreshed by Put between Walk and Delete; retain safely.
 				res.GraceRetained++
 				return nil
 			}
 		} else {
-			if err := store.Delete(ctx, info.Key); err != nil {
-				if errors.Is(err, ErrNotFound) {
-					// Already reclaimed concurrently; continue sweep.
+			if hasPinner {
+				latestPinned, err := pinner.PinnedKeys(ctx, now)
+				if err != nil {
+					return err
+				}
+				if _, pinned := latestPinned[info.Key]; pinned {
+					res.PinnedRetained++
 					return nil
 				}
-				return err
+			}
+			if hasCondDel {
+				deleted, err := condDel.DeleteIfOlderThan(ctx, info.Key, cutoff)
+				if err != nil {
+					if errors.Is(err, ErrNotFound) {
+						// Already reclaimed concurrently; continue sweep.
+						return nil
+					}
+					return err
+				}
+				if !deleted {
+					// Concurrently refreshed by Put between Walk and Delete; retain safely.
+					res.GraceRetained++
+					return nil
+				}
+			} else {
+				if err := store.Delete(ctx, info.Key); err != nil {
+					if errors.Is(err, ErrNotFound) {
+						// Already reclaimed concurrently; continue sweep.
+						return nil
+					}
+					return err
+				}
 			}
 		}
 		res.Deleted++

@@ -13,11 +13,14 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/moooyo/goby/internal/kernel/singleflight"
 	"github.com/moooyo/goby/internal/platform/s3client"
 )
 
 const (
 	defaultS3UploadQueueSize = 128
+	maxUploadBytes           = 128 << 20
+	defaultL2ReadTimeout     = 2 * time.Second
 	defaultS3UploadWorkers   = 4
 	defaultS3UploadTimeout   = 30 * time.Second
 	deletePrefixBatchSize    = 500
@@ -60,6 +63,8 @@ type TieredStore struct {
 	deletedPrefixes map[prefixKey]deletedPrefixRecord
 	pending         map[string]struct{}
 	uploadPending   int64
+	uploadBytes     int
+	reads           *singleflight.Group[SegmentKey, []byte]
 	uploadIdleCh    chan struct{}
 	closed          atomic.Bool
 	closeOnce       sync.Once
@@ -86,6 +91,7 @@ func NewTieredStore(l1 Store, s3 *s3client.Client, prefix string) (*TieredStore,
 	close(idleCh)
 	st := &TieredStore{
 		l1:              l1,
+		reads:           singleflight.New[SegmentKey, []byte](defaultL2ReadTimeout),
 		s3:              s3,
 		prefix:          strings.Trim(strings.TrimSpace(prefix), "/"),
 		uploadCh:        make(chan tieredUploadTask, defaultS3UploadQueueSize),
@@ -100,6 +106,23 @@ func NewTieredStore(l1 Store, s3 *s3client.Client, prefix string) (*TieredStore,
 	return st, nil
 }
 
+// LocalStore strips remote I/O from repeated scheduling checks. Demand reads
+// remain on the outer Store, and writes still go through both layers.
+func LocalStore(store Store) Store {
+	if t, ok := store.(*TieredStore); ok {
+		return t.l1
+	}
+	return store
+}
+
+// Resident never turns an overlap probe into a remote or spill read.
+func Resident(store Store, key SegmentKey) bool {
+	if r, ok := LocalStore(store).(interface{ Resident(SegmentKey) bool }); ok {
+		return r.Resident(key)
+	}
+	return false
+}
+
 // Get checks local L1 first. On L1 miss, it fetches from L2 S3, backfills L1
 // on hit, and maps s3client.ErrNotFound to ErrNotFound.
 func (s *TieredStore) Get(ctx context.Context, key SegmentKey) ([]byte, error) {
@@ -109,12 +132,16 @@ func (s *TieredStore) Get(ctx context.Context, key SegmentKey) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	data, err := s.getFromL2(ctx, key)
-	if err != nil {
-		return nil, err
-	}
-	_ = s.l1.Put(ctx, key, data)
-	return data, nil
+	return s.reads.Do(ctx, key, func(readCtx context.Context) ([]byte, error) {
+		if data, err := s.l1.Get(readCtx, key); err == nil {
+			return data, nil
+		}
+		data, err := s.getFromL2(readCtx, key)
+		if err == nil {
+			_ = s.l1.Put(readCtx, key, data)
+		}
+		return data, err
+	})
 }
 
 // Put stores an immutable segment in L1 and enqueues an asynchronous bounded
@@ -138,7 +165,7 @@ func (s *TieredStore) Put(ctx context.Context, key SegmentKey, data []byte) erro
 // asynchronous L2 write-through upload.
 func (s *TieredStore) GetOrCompute(ctx context.Context, key SegmentKey, compute func(context.Context) ([]byte, error)) ([]byte, error) {
 	return s.l1.GetOrCompute(ctx, key, func(computeCtx context.Context) ([]byte, error) {
-		if data, err := s.getFromL2(computeCtx, key); err == nil && len(data) > 0 {
+		if data, err := s.reads.Do(computeCtx, key, func(readCtx context.Context) ([]byte, error) { return s.getFromL2(readCtx, key) }); err == nil && len(data) > 0 {
 			return data, nil
 		}
 		if err := computeCtx.Err(); err != nil {
@@ -241,6 +268,7 @@ func (s *TieredStore) DeletePrefix(ctx context.Context, assetID int64, mediaRevi
 // Stats returns L1 counters enriched with L2 S3 hit and write totals.
 func (s *TieredStore) Stats() Stats {
 	st := s.l1.Stats()
+	st.Coalesced += s.reads.Coalesced()
 	st.L2Hits = s.l2Hits.Load()
 	st.L2Writes = s.l2Writes.Load()
 	return st
@@ -281,7 +309,8 @@ func (s *TieredStore) pruneDeletedPrefixesLocked(now time.Time) {
 	}
 }
 
-func (s *TieredStore) finishUploadLocked(keyStr string) {
+func (s *TieredStore) finishUploadLocked(keyStr string, size int) {
+	s.uploadBytes -= size
 	delete(s.pending, keyStr)
 	s.uploadPending--
 	if s.uploadPending == 0 {
@@ -305,7 +334,7 @@ func (s *TieredStore) enqueueL2Upload(key SegmentKey, data []byte, gen uint64) {
 		s.pendingMu.Unlock()
 		return
 	}
-	if _, dup := s.pending[k]; dup {
+	if _, dup := s.pending[k]; dup || len(s.uploadCh) == cap(s.uploadCh) || len(data) > maxSegmentBytes || len(data) > maxUploadBytes-s.uploadBytes {
 		s.pendingMu.Unlock()
 		return
 	}
@@ -319,6 +348,7 @@ func (s *TieredStore) enqueueL2Upload(key SegmentKey, data []byte, gen uint64) {
 			s.uploadIdleCh = make(chan struct{})
 		}
 		s.uploadPending++
+		s.uploadBytes += len(data)
 	default:
 		// Bounded upload queue saturated; drop cleanly without stalling hot segment delivery.
 	}
@@ -330,7 +360,7 @@ func (s *TieredStore) runUploadWorker() {
 	for task := range s.uploadCh {
 		s.pendingMu.Lock()
 		if s.isDeletedLocked(task.prefix, task.gen) {
-			s.finishUploadLocked(task.keyStr)
+			s.finishUploadLocked(task.keyStr, len(task.data))
 			s.pendingMu.Unlock()
 			continue
 		}
@@ -351,7 +381,7 @@ func (s *TieredStore) runUploadWorker() {
 		}
 
 		s.pendingMu.Lock()
-		s.finishUploadLocked(task.keyStr)
+		s.finishUploadLocked(task.keyStr, len(task.data))
 		s.pendingMu.Unlock()
 	}
 }

@@ -102,18 +102,31 @@ func InvalidateAssetAndItems(
 	media.InvalidateAssetAndItems(ctx, assetResolver, cat, eventBus, assetID, libraryID, fallbackItemID, reason)
 }
 
-// OnIndexMiss returns a callback suitable for mediaplane.Config.OnIndexMiss
-// that asynchronously enqueues a build_media_index background job on L3 miss.
-func OnIndexMiss(runner *jobs.Runner, logger *slog.Logger, nodeID string) func(ctx context.Context, asset media.AssetMeta) {
-	return func(missCtx context.Context, asset media.AssetMeta) {
-		if runner == nil || asset.AssetID <= 0 {
+// OnIndexMiss publishes the already validated foreground index, then schedules
+// chapter/subtitle work independently. On publication failure the job repairs it.
+func OnIndexMiss(deps Deps) func(context.Context, media.AssetMeta, []byte) {
+	return func(missCtx context.Context, asset media.AssetMeta, raw []byte) {
+		if deps.Runner == nil || asset.AssetID <= 0 {
 			return
+		}
+		if deps.Blobs != nil && deps.MediaIndexStore != nil && len(raw) > 0 {
+			ctx, cancel := context.WithTimeout(missCtx, 10*time.Second)
+			key, _, err := deps.Blobs.Put(ctx, bytes.NewReader(raw))
+			if err == nil {
+				err = deps.MediaIndexStore.SetMediaIndexBlob(ctx, asset.AssetID, asset.MediaRevision, key, int16(cmaf.IndexFormatVersion))
+			}
+			if err == nil {
+				InvalidateAssetAndItems(ctx, deps.AssetResolver, deps.Catalog, deps.EventBus, asset.AssetID, asset.LibraryID, asset.ItemID, "build_media_index")
+			} else if deps.Logger != nil {
+				deps.Logger.Warn("publish foreground index failed", "asset_id", asset.AssetID, "err", err)
+			}
+			cancel()
 		}
 		enqCtx, cancel := context.WithTimeout(missCtx, 5*time.Second)
 		defer cancel()
-		_, _, enqErr := runner.Enqueue(enqCtx, jobs.EnqueueRequest{
+		_, _, enqErr := deps.Runner.Enqueue(enqCtx, jobs.EnqueueRequest{
 			Kind:        jobs.KindBuildMediaIndex,
-			ResourceKey: fmt.Sprintf("asset:%d", asset.AssetID),
+			ResourceKey: fmt.Sprintf("asset:%d:rev:%d", asset.AssetID, asset.MediaRevision),
 			Priority:    130,
 			Payload: ingest.BuildMediaIndexPayload{
 				LibraryID:     asset.LibraryID,
@@ -122,9 +135,9 @@ func OnIndexMiss(runner *jobs.Runner, logger *slog.Logger, nodeID string) func(c
 				MediaRevision: asset.MediaRevision,
 			},
 		})
-		if enqErr != nil && !errors.Is(enqErr, context.Canceled) && logger != nil {
-			logger.Warn("enqueue build_media_index on miss failed",
-				"node_id", nodeID,
+		if enqErr != nil && !errors.Is(enqErr, context.Canceled) && deps.Logger != nil {
+			deps.Logger.Warn("enqueue build_media_index on miss failed",
+				"node_id", deps.NodeID,
 				"asset_id", asset.AssetID,
 				"err", enqErr,
 			)
@@ -513,6 +526,15 @@ func RegisterAll(deps Deps) {
 			InvalidateAssetAndItems(ctx, deps.AssetResolver, deps.Catalog, deps.EventBus, asset.AssetID, asset.LibraryID, asset.ItemID, "build_media_index")
 		}
 
+		// A foreground miss may have completed before this job acquired its lease.
+		// Do not skip marker analysis or reuse an invalid or missing CAS reference.
+		if !alreadyProbed && asset.IndexBlobKey != "" && asset.IndexVersion == int16(cmaf.IndexFormatVersion) {
+			video, audios := media.ResolveIndexTrackSelection(asset)
+			if _, _, ok := media.LoadIndexBlob(ctx, deps.Blobs, asset, video, audios); ok {
+				publishMarkersIfUpdated()
+				return nil
+			}
+		}
 		var raw []byte
 		switch {
 		case len(fusedIndexBlob) > 0:

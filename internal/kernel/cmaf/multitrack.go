@@ -100,10 +100,29 @@ func BuildAudioOnlyInitSegment(cfg TrackConfig) ([]byte, error) {
 }
 
 // BuildSingleTrackMediaSegment constructs a single-track (track_ID = 1) CMAF
-// media segment (styp + moof/traf + mdat) for a demuxed video or audio track.
+// media segment (styp + one or more bounded moof/traf + mdat pairs) for a
+// demuxed video or audio track using DefaultFragmentBudget().
 func BuildSingleTrackMediaSegment(seq uint32, track SegmentTrack) ([]byte, error) {
+	return BuildSingleTrackMediaSegmentWithBudget(seq, track, DefaultFragmentBudget())
+}
+
+// BuildSingleTrackMediaSegmentWithBudget constructs a single-track (track_ID = 1)
+// CMAF media segment bounded by budget.
+func BuildSingleTrackMediaSegmentWithBudget(seq uint32, track SegmentTrack, budget FragmentBudget) ([]byte, error) {
 	track.TrackID = 1
-	return BuildMediaSegment(seq, []SegmentTrack{track})
+	return BuildMediaSegmentWithBudget(seq, []SegmentTrack{track}, budget)
+}
+
+// BuildSingleTrackMediaSegmentFragments plans and emits bounded atomic single-track
+// (track_ID = 1) CMAF fragments progressively via emit.
+func BuildSingleTrackMediaSegmentFragments(
+	seq uint32,
+	track SegmentTrack,
+	budget FragmentBudget,
+	emit func(frag []byte, meta FragmentMeta) error,
+) (SegmentBuildResult, error) {
+	track.TrackID = 1
+	return BuildMediaSegmentFragments(seq, []SegmentTrack{track}, budget, emit)
 }
 
 // MemoryBytes returns the approximate in-memory footprint of the parsed index.

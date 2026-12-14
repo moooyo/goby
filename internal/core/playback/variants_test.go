@@ -220,4 +220,121 @@ func TestFilterCMAFAudioTracks(t *testing.T) {
 			t.Fatalf("SelectedAudioRFC6381Codec = %q, want fLaC", got)
 		}
 	})
+
+	t.Run("window transcode copies compatible audio tracks on full-file CMAF-indexable container", func(t *testing.T) {
+		mkvDesc := desc
+		mkvDesc.Container = "mkv"
+		tracks := FilterCMAFAudioTracks(mkvDesc, MediaPlan{
+			Tier:             TierWindowTranscode,
+			AudioAction:      TrackActionCopy,
+			AudioProfileHash: "audio-aac-c2-a1",
+			SelectedAudioIdx: 1,
+			TargetAudioCodec: "aac",
+			TargetChannels:   2,
+		}, client)
+		if len(tracks) != 4 {
+			t.Fatalf("expected 4 tracks, got %d: %+v", len(tracks), tracks)
+		}
+		if tracks[0].Tier != TierCMAFRemux || tracks[0].Codec != "mp4a.40.2" || tracks[0].ProfileHash != "" {
+			t.Fatalf("expected compatible AAC track 1 to copy via TierCMAFRemux, got %+v", tracks[0])
+		}
+		if tracks[1].Tier != TierCMAFRemux || tracks[1].Codec != "opus" || tracks[1].ProfileHash != "" {
+			t.Fatalf("expected compatible Opus track 2 to copy via TierCMAFRemux, got %+v", tracks[1])
+		}
+		if tracks[2].Tier != TierWindowTranscode || tracks[2].ProfileHash != "audio-aac-c2-a3" {
+			t.Fatalf("expected incompatible DTS track 3 to transcode, got %+v", tracks[2])
+		}
+		if tracks[3].Tier != TierWindowTranscode || tracks[3].Channels != 2 || tracks[3].ProfileHash != "audio-aac-c2-a4" {
+			t.Fatalf("expected over-channel EAC3 5.1 track 4 to transcode to 2ch AAC, got %+v", tracks[3])
+		}
+	})
+
+	t.Run("window transcode disables audio copy for sub-windows, ForceTranscode, and AllowDirectStream=false", func(t *testing.T) {
+		mkvDesc := desc
+		mkvDesc.Container = "mp4"
+
+		for _, tc := range []struct {
+			name   string
+			plan   MediaPlan
+			client ClientCapability
+		}{
+			{
+				name: "HasSubWindow",
+				plan: MediaPlan{
+					Tier:             TierWindowTranscode,
+					HasSubWindow:     true,
+					SelectedAudioIdx: 1,
+					TargetAudioCodec: "aac",
+					TargetChannels:   2,
+				},
+				client: client,
+			},
+			{
+				name: "ForceTranscode",
+				plan: MediaPlan{
+					Tier:             TierWindowTranscode,
+					ForceTranscode:   true,
+					SelectedAudioIdx: 1,
+					TargetAudioCodec: "aac",
+					TargetChannels:   2,
+				},
+				client: client,
+			},
+			{
+				name: "AllowDirectStream=false",
+				plan: MediaPlan{
+					Tier:             TierWindowTranscode,
+					SelectedAudioIdx: 1,
+					TargetAudioCodec: "aac",
+					TargetChannels:   2,
+				},
+				client: ClientCapability{
+					AudioCodecs:       client.AudioCodecs,
+					MaxAudioChannels:  client.MaxAudioChannels,
+					AllowDirectStream: boolPtr(false),
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				tracks := FilterCMAFAudioTracks(mkvDesc, tc.plan, tc.client)
+				if len(tracks) != 4 {
+					t.Fatalf("tracks len = %d, want 4", len(tracks))
+				}
+				for _, tr := range tracks {
+					if tr.Tier != TierWindowTranscode {
+						t.Fatalf("%s: expected all tracks to transcode, got %+v", tc.name, tr)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("FilterCMAFAudioTracks respects separate TranscodeAudioCodecs and TranscodeMaxAudioChannels", func(t *testing.T) {
+		mkvDesc := desc
+		mkvDesc.Container = "mkv"
+		sepClient := ClientCapability{
+			AudioCodecs:               []string{"aac", "opus", "eac3"},
+			MaxAudioChannels:          6,
+			TranscodeAudioCodecs:      []string{"aac"},
+			TranscodeMaxAudioChannels: 2,
+		}
+		tracks := FilterCMAFAudioTracks(mkvDesc, MediaPlan{
+			Tier:             TierWindowTranscode,
+			AudioAction:      TrackActionCopy,
+			AudioProfileHash: "audio-aac-c2-a1",
+			SelectedAudioIdx: 1,
+			TargetAudioCodec: "aac",
+			TargetChannels:   2,
+		}, sepClient)
+		if len(tracks) != 4 {
+			t.Fatalf("tracks len = %d, want 4: %+v", len(tracks), tracks)
+		}
+		// Track 1 (aac 2ch) copies; Track 2 (opus, not in TranscodeAudioCodecs) transcodes to aac!
+		if tracks[0].Tier != TierCMAFRemux {
+			t.Fatalf("aac track 1 should copy, got %+v", tracks[0])
+		}
+		if tracks[1].Tier != TierWindowTranscode || tracks[1].Codec != "mp4a.40.2" {
+			t.Fatalf("opus track 2 must transcode when TranscodeAudioCodecs=[aac], got %+v", tracks[1])
+		}
+	})
 }

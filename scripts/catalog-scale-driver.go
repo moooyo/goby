@@ -6,7 +6,7 @@
 // Invoked by scripts/run-catalog-scale-bench.sh in two modes:
 //   - --mode=provision: provisions N benchmark users and writes native + Emby tokens JSON.
 //   - --mode=bench:     verifies responses and runs W1-W5 + substring workloads across
-//                       both Goby Native (/api/v1/*) and Emby-compat (/Users/*) endpoints.
+//     both Goby Native (/api/v1/*) and Emby-compat (/Users/*) endpoints.
 package main
 
 import (
@@ -340,12 +340,42 @@ func runBenchSuite(
 		return req, err
 	})
 
-	// W5: Mixed 70% Read / 30% Playstate Write
+	// W5: Mixed 70% Read / 30% Playstate Write. Negotiate once per user
+	// outside the timed region. Each user has one independent ordered stream.
+	type benchSession struct {
+		ItemID     int64  `json:"item_id"`
+		PlaybackID string `json:"playback_id"`
+		Intent     int64  `json:"intent_revision"`
+		Plan       int64  `json:"plan_revision"`
+		seq        atomic.Int64
+	}
+	sessions := make(map[int64]*benchSession, len(users))
+	for i, u := range users {
+		itemID := firstItemID + int64(i%min(itemCount, 1000))
+		body := fmt.Sprintf(`{"item_id":%d,"client":{"containers":["mp4"],"video_codecs":["h264"],"audio_codecs":["aac"]}}`, itemID)
+		req, err := http.NewRequest(http.MethodPost, base+"/api/v1/playback/sessions", bytes.NewBufferString(body))
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Authorization", "Bearer "+u.NativeToken)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			return err
+		}
+		var session benchSession
+		err = json.NewDecoder(resp.Body).Decode(&session)
+		resp.Body.Close()
+		if err != nil || resp.StatusCode != 200 || session.PlaybackID == "" || session.ItemID != itemID {
+			return fmt.Errorf("W5 admission failed: status %d, decode %v", resp.StatusCode, err)
+		}
+		sessions[u.ID] = &session
+	}
 	run("GOBY_NAT_W5_MIXED_RW", dur, func(u userCred, seq int) (*http.Request, error) {
 		slot := seq % 10
 		if slot < 3 {
-			itemID := firstItemID + int64(seq%1000)
-			body := fmt.Sprintf(`{"item_id":%d,"position_ms":%d}`, itemID, 60000+int64(seq%500)*1000)
+			s := sessions[u.ID]
+			body := fmt.Sprintf(`{"item_id":%d,"playback_id":%q,"intent_revision":%d,"plan_revision":%d,"event_seq":%d,"presented":true,"position_ms":%d}`, s.ItemID, s.PlaybackID, s.Intent, s.Plan, s.seq.Add(1), 60000+int64(seq%500)*1000)
 			req, err := http.NewRequest(http.MethodPost, base+"/api/v1/playback/progress", bytes.NewBufferString(body))
 			if err == nil {
 				req.Header.Set("Authorization", "Bearer "+u.NativeToken)
@@ -371,7 +401,7 @@ func runBenchSuite(
 	run("GOBY_EMBY_W5_MIXED_RW", dur, func(u userCred, seq int) (*http.Request, error) {
 		slot := seq % 10
 		if slot < 3 {
-			itemID := firstItemID + int64(seq%1000)
+			itemID := sessions[u.ID].ItemID
 			ticks := (60000 + int64(seq%500)*1000) * 10000
 			body := fmt.Sprintf(`{"ItemId":"%d","PositionTicks":%d}`, itemID, ticks)
 			req, err := http.NewRequest(http.MethodPost, base+"/Sessions/Playing/Progress", bytes.NewBufferString(body))

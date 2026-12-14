@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -25,21 +26,26 @@ const (
 type LocalCAS struct {
 	root           string
 	tmpDir         string
+	pinsDir        string
 	maxBlobBytes   int64
 	minGracePeriod time.Duration
 	now            func() time.Time
 	shardMu        [256]sync.Mutex
+	pinMu          sync.Mutex
 }
 
 var (
 	_ Store                  = (*LocalCAS)(nil)
 	_ ConditionalDeleter     = (*LocalCAS)(nil)
+	_ GCPinner               = (*LocalCAS)(nil)
+	_ conditionalPinDeleter  = (*LocalCAS)(nil)
 	_ minGracePeriodProvider = (*LocalCAS)(nil)
 )
 
-// NewLocalCAS initializes a LocalCAS rooted at root, creating the root and
-// staging (.tmp) directories if they do not yet exist and sweeping stale
-// .tmp/put-* files left behind by prior interrupted writes.
+// NewLocalCAS initializes a LocalCAS rooted at root, creating the root,
+// staging (.tmp), and GC pin (.pins) directories if they do not yet exist and
+// sweeping stale .tmp/put-* files and expired .pins/pin-*.json files left
+// behind by prior interrupted operations.
 func NewLocalCAS(root string, opts ...Option) (*LocalCAS, error) {
 	if strings.TrimSpace(root) == "" {
 		return nil, errors.New("blob: empty root directory")
@@ -54,14 +60,22 @@ func NewLocalCAS(root string, opts ...Option) (*LocalCAS, error) {
 	if err := os.MkdirAll(tmpDir, 0o750); err != nil {
 		return nil, fmt.Errorf("blob: create staging dir: %w", err)
 	}
-	sweepStaleTempFiles(tmpDir, cfg.Now().UTC().Add(-defaultLocalCASTmpSweepAge))
-	return &LocalCAS{
+	pinsDir := filepath.Join(cleanRoot, ".pins")
+	if err := os.MkdirAll(pinsDir, 0o750); err != nil {
+		return nil, fmt.Errorf("blob: create pins dir: %w", err)
+	}
+	now := cfg.Now().UTC()
+	sweepStaleTempFiles(tmpDir, now.Add(-defaultLocalCASTmpSweepAge))
+	c := &LocalCAS{
 		root:           cleanRoot,
 		tmpDir:         tmpDir,
+		pinsDir:        pinsDir,
 		maxBlobBytes:   cfg.MaxBlobBytes,
 		minGracePeriod: minGrace,
 		now:            cfg.Now,
-	}, nil
+	}
+	_, _ = c.loadAndSweepPinsLocked(now)
+	return c, nil
 }
 
 // MinGracePeriod returns the minimum MarkAndSweep grace period floor enforced
@@ -328,8 +342,194 @@ func (c *LocalCAS) DeleteIfOlderThan(ctx context.Context, key string, cutoff tim
 	return true, nil
 }
 
+type localCASPinHandle struct {
+	cas  *LocalCAS
+	path string
+}
+
+func (h *localCASPinHandle) Release(_ context.Context) error {
+	if h == nil || h.cas == nil || h.path == "" {
+		return nil
+	}
+	h.cas.pinMu.Lock()
+	defer h.cas.pinMu.Unlock()
+	if err := os.Remove(h.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// PinKeys persists a crash-safe, TTL-bounded pin manifest under <root>/.pins
+// protecting keys from concurrent MarkAndSweep deletion (including across
+// separate processes sharing the same LocalCAS directory).
+func (c *LocalCAS) PinKeys(ctx context.Context, keys []string, ttl time.Duration) (GCPinHandle, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	norm := normalizePinKeys(keys)
+	if len(norm) == 0 {
+		return &localCASPinHandle{}, nil
+	}
+	id, err := newGCPinID()
+	if err != nil {
+		return nil, fmt.Errorf("blob: generate pin id: %w", err)
+	}
+	payload := gcPinPayload{
+		ExpiresAt: c.now().UTC().Add(resolvePinTTL(ttl)),
+		Keys:      norm,
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("blob: marshal pin payload: %w", err)
+	}
+
+	c.pinMu.Lock()
+	defer c.pinMu.Unlock()
+
+	if err := os.MkdirAll(c.pinsDir, 0o750); err != nil {
+		return nil, fmt.Errorf("blob: create pins dir: %w", err)
+	}
+	tmpPath := filepath.Join(c.pinsDir, ".pin-"+id+".tmp")
+	dstPath := filepath.Join(c.pinsDir, "pin-"+id+".json")
+	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("blob: create temp pin file: %w", err)
+	}
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return nil, fmt.Errorf("blob: write temp pin file: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return nil, fmt.Errorf("blob: sync temp pin file: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return nil, fmt.Errorf("blob: close temp pin file: %w", err)
+	}
+	if err := os.Rename(tmpPath, dstPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return nil, fmt.Errorf("blob: commit pin file: %w", err)
+	}
+	if err := syncDir(c.pinsDir); err != nil {
+		_ = os.Remove(dstPath)
+		return nil, fmt.Errorf("blob: sync pins dir: %w", err)
+	}
+	return &localCASPinHandle{cas: c, path: dstPath}, nil
+}
+
+// PinnedKeys returns all keys currently protected by unexpired pin files under
+// <root>/.pins and removes any expired or corrupt pin files left behind by
+// crashed processes.
+func (c *LocalCAS) PinnedKeys(ctx context.Context, now time.Time) (map[string]struct{}, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if now.IsZero() {
+		now = c.now().UTC()
+	}
+	c.pinMu.Lock()
+	defer c.pinMu.Unlock()
+	return c.loadAndSweepPinsLocked(now.UTC())
+}
+
+func (c *LocalCAS) loadAndSweepPinsLocked(now time.Time) (map[string]struct{}, error) {
+	entries, err := os.ReadDir(c.pinsDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("blob: read pins dir: %w", err)
+	}
+	var pinned map[string]struct{}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		full := filepath.Join(c.pinsDir, name)
+		if strings.HasPrefix(name, ".pin-") && strings.HasSuffix(name, ".tmp") {
+			if fi, infoErr := entry.Info(); infoErr == nil && fi.ModTime().UTC().Before(now.Add(-defaultLocalCASTmpSweepAge)) {
+				_ = os.Remove(full)
+			}
+			continue
+		}
+		if !strings.HasPrefix(name, "pin-") || !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		raw, rerr := os.ReadFile(full)
+		if rerr != nil {
+			if errors.Is(rerr, os.ErrNotExist) {
+				continue
+			}
+			return nil, fmt.Errorf("blob: read pin file %s: %w", name, rerr)
+		}
+		var payload gcPinPayload
+		if jerr := json.Unmarshal(raw, &payload); jerr != nil || !payload.ExpiresAt.After(now) {
+			_ = os.Remove(full)
+			continue
+		}
+		if pinned == nil {
+			pinned = make(map[string]struct{}, len(payload.Keys))
+		}
+		for _, k := range payload.Keys {
+			if IsValidKey(k) {
+				pinned[k] = struct{}{}
+			}
+		}
+	}
+	return pinned, nil
+}
+
+func (c *LocalCAS) deleteIfOlderThanAndUnpinned(ctx context.Context, key string, cutoff, now time.Time) (bool, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, false, err
+	}
+	if !IsValidKey(key) {
+		return false, false, ErrInvalidKey
+	}
+
+	mu := &c.shardMu[shardIndex(key)]
+	mu.Lock()
+	defer mu.Unlock()
+
+	c.pinMu.Lock()
+	pinned, err := c.loadAndSweepPinsLocked(now.UTC())
+	c.pinMu.Unlock()
+	if err != nil {
+		return false, false, err
+	}
+	if _, ok := pinned[key]; ok {
+		return false, true, nil
+	}
+
+	dst := c.blobPath(key)
+	fi, err := os.Stat(dst)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, false, ErrNotFound
+		}
+		return false, false, err
+	}
+	if !fi.Mode().IsRegular() {
+		return false, false, ErrNotFound
+	}
+	if !fi.ModTime().UTC().Before(cutoff) {
+		return false, false, nil
+	}
+	if err := os.Remove(dst); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, false, ErrNotFound
+		}
+		return false, false, err
+	}
+	return true, false, nil
+}
+
 // Walk traverses all committed blobs in the sharded directory tree, skipping the
-// staging (.tmp) directory and any non-blob files.
+// staging (.tmp) and GC pin (.pins) directories and any non-blob files.
 func (c *LocalCAS) Walk(ctx context.Context, fn func(BlobInfo) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -349,7 +549,7 @@ func (c *LocalCAS) Walk(ctx context.Context, fn func(BlobInfo) error) error {
 			return err
 		}
 		if d.IsDir() {
-			if path == c.tmpDir {
+			if path == c.tmpDir || path == c.pinsDir {
 				return filepath.SkipDir
 			}
 			return nil

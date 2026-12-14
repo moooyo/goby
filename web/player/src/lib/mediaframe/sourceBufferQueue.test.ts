@@ -327,3 +327,140 @@ test('SourceBufferQueue waitForBudget honors ManagedMediaSource streaming toggle
 
   queue.destroy();
 });
+
+test('SourceBufferQueue preserves unapplied changeType across an intervening resetForRestart', async () => {
+  const sb = new MockSourceBuffer();
+  const { host } = makeHost();
+  const queue = new SourceBufferQueue({
+    kind: 'video',
+    mimeType: 'video/mp4; codecs="avc1.640028"',
+    sourceBuffer: sb as unknown as SourceBuffer,
+    host,
+  });
+
+  // First restart requests HEVC while SourceBuffer is busy updating, so changeType stays queued.
+  sb.updating = true;
+  queue.resetForRestart({
+    nextMimeType: 'video/mp4; codecs="hvc1.1.6.L120.B0"',
+    trackChanged: true,
+    removeForwardFromSec: null,
+    removeForwardEndSec: 120,
+    evictDisjointAroundSec: null,
+  });
+
+  // Second restart (e.g. seek) arrives before updateend drained changeType, with the SAME target MIME.
+  queue.resetForRestart({
+    nextMimeType: 'video/mp4; codecs="hvc1.1.6.L120.B0"',
+    trackChanged: false,
+    removeForwardFromSec: null,
+    removeForwardEndSec: 120,
+    evictDisjointAroundSec: null,
+  });
+  queue.enqueueAppend(new Uint8Array([1, 2, 3]), true);
+
+  sb.updating = false;
+  sb.dispatchEvent(new Event('updateend'));
+  await new Promise((r) => setTimeout(r, 25));
+
+  assert.ok(
+    sb.log.includes('changeType:video/mp4; codecs="hvc1.1.6.L120.B0"'),
+    `pending changeType must not be lost on intervening resetForRestart, got ${JSON.stringify(sb.log)}`,
+  );
+  queue.destroy();
+});
+
+test('SourceBufferQueue applies and restores timestampOffset and appendWindowEnd after abort and track switch', async () => {
+  class TimelineMockSourceBuffer extends MockSourceBuffer {
+    timestampOffset = 0;
+    appendWindowStart = 0;
+    appendWindowEnd = Number.POSITIVE_INFINITY;
+
+    override abort(): void {
+      super.abort();
+      // Per W3C MSE spec, SourceBuffer.abort() resets appendWindowStart=0 and appendWindowEnd=+Infinity.
+      this.appendWindowStart = 0;
+      this.appendWindowEnd = Number.POSITIVE_INFINITY;
+    }
+  }
+
+  const sb = new TimelineMockSourceBuffer();
+  const { host } = makeHost();
+  const queue = new SourceBufferQueue({
+    kind: 'video',
+    mimeType: 'video/mp4; codecs="avc1.640028"',
+    sourceBuffer: sb as unknown as SourceBuffer,
+    host,
+    timestampOffsetSec: -4,
+    appendWindowEndSec: 6.5,
+  } as ConstructorParameters<typeof SourceBufferQueue>[0]);
+
+  assert.equal(sb.timestampOffset, -4);
+  assert.equal(sb.appendWindowEnd, 6.5);
+
+  // Restart triggers abort() (which resets appendWindowEnd to Infinity) and switches to a rebased track (+1s offset).
+  queue.resetForRestart({
+    nextMimeType: 'video/mp4; codecs="hvc1.1.6.L120.B0"',
+    trackChanged: true,
+    removeForwardFromSec: null,
+    removeForwardEndSec: 16.5,
+    evictDisjointAroundSec: null,
+    nextTimestampOffsetSec: 1,
+  } as Parameters<SourceBufferQueue['resetForRestart']>[0]);
+  queue.enqueueAppend(new Uint8Array([1, 2, 3, 4]), true);
+  await new Promise((r) => setTimeout(r, 25));
+
+  assert.equal(sb.timestampOffset, 1);
+  assert.equal(sb.appendWindowEnd, 6.5);
+  queue.destroy();
+});
+
+test('SourceBufferQueue waitForQueueHeadroom bounds pending bytes while admitting one legal fragment and waking on updateend', async () => {
+  class ManualUpdateSourceBuffer extends MockSourceBuffer {
+    override appendBuffer(data: BufferSource): void {
+      const ab =
+        data instanceof ArrayBuffer
+          ? data
+          : (data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer);
+      this.appended.push(ab);
+      this.log.push(`append:${ab.byteLength}`);
+      this.updating = true;
+    }
+
+    finishUpdate(): void {
+      this.updating = false;
+      this.dispatchEvent(new Event('updateend'));
+    }
+  }
+
+  const sb = new ManualUpdateSourceBuffer();
+  const { host } = makeHost();
+  const queue = new SourceBufferQueue({
+    kind: 'video',
+    mimeType: 'video/mp4; codecs="avc1.640028"',
+    sourceBuffer: sb as unknown as SourceBuffer,
+    host,
+    maxPendingBytes: 1024,
+  });
+
+  // First append starts updating; second queued append pushes pendingBytes to 1500 (>= 1024).
+  const ac = new AbortController();
+  await queue.waitForQueueHeadroom(() => false, ac.signal);
+  queue.enqueueAppend(new Uint8Array(600), false); // in flight on sb
+  queue.enqueueAppend(new Uint8Array(1500), false); // queued -> pendingBytes = 1500
+  assert.equal(queue.getPendingBytes(), 1500);
+
+  let woke = false;
+  const waitP = queue.waitForQueueHeadroom(() => false, ac.signal).then(() => {
+    woke = true;
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(woke, false, 'pendingBytes >= maxPendingBytes must apply backpressure');
+
+  // Finishing update drains the 1500-byte op into SourceBuffer -> pendingBytes drops to 0 -> wakes immediately!
+  sb.finishUpdate();
+  await waitP;
+  assert.equal(woke, true);
+  assert.equal(queue.getPendingBytes(), 0);
+
+  queue.destroy();
+});

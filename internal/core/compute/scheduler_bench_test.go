@@ -53,6 +53,7 @@ func BenchmarkSchedulerWarmCacheHitParallel(b *testing.B) {
 		for a := int64(1); a <= numAssets; a++ {
 			for seg := 0; seg < segsBelowWatermk; seg++ {
 				key := segcache.SegmentKey{
+					Timeline:      segcache.Timeline{GridMS: defaultGridDurationMS},
 					AssetID:       a,
 					MediaRevision: 1,
 					ProfileHash:   "1080p-h264",

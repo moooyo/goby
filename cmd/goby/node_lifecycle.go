@@ -23,6 +23,7 @@ import (
 	"github.com/moooyo/goby/internal/core/media"
 	"github.com/moooyo/goby/internal/core/metadata"
 	"github.com/moooyo/goby/internal/core/playstate"
+	"github.com/moooyo/goby/internal/platform/backup"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/pg"
@@ -62,6 +63,10 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 		return nil, fmt.Errorf("goby-next: migrate postgres schema: %w", err)
 	}
 
+	generation, err := backup.LoadDatasetGeneration(ctx, directPool)
+	if err != nil {
+		return nil, fmt.Errorf("read dataset generation: %w", err)
+	}
 	eventBus, err := bus.NewPGBusDeferred(directPool, cfg.NodeID)
 	if err != nil {
 		return nil, fmt.Errorf("goby-next: start event bus: %w", err)
@@ -106,6 +111,7 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 		Blobs:             blobStore,
 		SegmentS3Client:   s3c,
 		SegmentS3Prefix:   cfg.S3Prefix,
+		DatasetGeneration: generation,
 		KeyRingStore:      identity.NewPGSecurityKeyStore(pools.Foreground),
 		IdentityRepo:      identity.NewPGRepository(pools.Foreground),
 		IdentityOpts:      []identity.Option{identity.WithRequireAuthGen(true)},

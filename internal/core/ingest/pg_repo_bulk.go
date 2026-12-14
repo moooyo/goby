@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 
@@ -81,6 +82,82 @@ type bulkPhysicalAsset struct {
 	Asset               ScannedAsset
 	PrimaryItemKey      string
 	PrimaryVersionLabel string
+	PreservedVersionID  int64
+	PreservedPartIndex  int
+	PreservedSourceKey  string
+}
+
+type existingAssetBinding struct {
+	AssetID             int64
+	RelPath             string
+	VersionID           int64
+	PartIndex           int
+	SourceKey           string
+	ItemID              int64
+	SeriesID            int64
+	SeasonID            int64
+	VersionLabel        string
+	ItemKind            string
+	ItemCanonicalKey    string
+	ItemActive          bool
+	SegmentVersionCount int
+	ItemExternalIDs     map[string]string
+}
+
+type preservedAssetWork struct {
+	Asset   ScannedAsset
+	Binding existingAssetBinding
+}
+
+func externalIDsConflict(existing, incoming map[string]string) bool {
+	if len(existing) == 0 || len(incoming) == 0 {
+		return false
+	}
+	normExisting := normalizeExternalIDs(existing)
+	normIncoming := normalizeExternalIDs(incoming)
+	for provider, inID := range normIncoming {
+		if exID, ok := normExisting[provider]; ok && exID != "" && exID != inID {
+			return true
+		}
+	}
+	return false
+}
+
+// shouldPreserveExistingAssetBinding decides whether an existing physical asset's
+// manual split or merge version binding should be preserved on rescan/replacement
+// without hijacking a different work.
+func shouldPreserveExistingAssetBinding(
+	asset ScannedAsset,
+	ex existingAssetBinding,
+	conflictingActiveItemExists bool,
+) bool {
+	if ex.AssetID <= 0 || ex.VersionID <= 0 || ex.ItemID <= 0 || !ex.ItemActive {
+		return false
+	}
+	if MultiEpisodeSpan(asset.Parsed) > 1 || ex.SegmentVersionCount > 1 {
+		return false
+	}
+	if normalizeCatalogKind(asset.Parsed.Kind) != ex.ItemKind {
+		return false
+	}
+	if externalIDsConflict(ex.ItemExternalIDs, asset.Parsed.ExternalIDs) {
+		return false
+	}
+	parsedKey := asset.Parsed.CanonicalKey
+	if ex.SourceKey != "" && ex.SourceKey != parsedKey {
+		return false
+	}
+	if ex.ItemCanonicalKey == parsedKey {
+		parsedLabel := asset.Parsed.VersionLabel
+		if parsedLabel == "" {
+			parsedLabel = DefaultVersionLabel
+		}
+		return ex.VersionLabel != parsedLabel || ex.PartIndex != max(asset.Parsed.PartIndex, 0)
+	}
+	if strings.HasPrefix(ex.ItemCanonicalKey, "split:") {
+		return true
+	}
+	return !conflictingActiveItemExists
 }
 
 type ingestBatchGraph struct {
@@ -471,63 +548,348 @@ func buildBulkPlayableSegments(
 	return segs
 }
 
-// upsertGraphBulkTx flushes the entire ingestBatchGraph in bounded bulk UNNEST
-// statements within tx, preserving strict deterministic lock ordering across
-// all tables and returning one UpsertedRecord per logical entry.
-func (r *PGRepository) upsertGraphBulkTx(
+func (r *PGRepository) loadExistingAssetBindingsTx(
 	ctx context.Context,
 	tx pgx.Tx,
 	libraryID int64,
-	graph ingestBatchGraph,
+	relPaths []string,
+) (map[string]existingAssetBinding, error) {
+	out := make(map[string]existingAssetBinding)
+	if len(relPaths) == 0 {
+		return out, nil
+	}
+	seen := make(map[string]struct{}, len(relPaths))
+	sortedPaths := make([]string, 0, len(relPaths))
+	for _, rp := range relPaths {
+		if rp == "" {
+			continue
+		}
+		if _, dup := seen[rp]; dup {
+			continue
+		}
+		seen[rp] = struct{}{}
+		sortedPaths = append(sortedPaths, rp)
+	}
+	sort.Strings(sortedPaths)
+
+	for start := 0; start < len(sortedPaths); start += maxBulkUnnestRows {
+		chunk := sortedPaths[start:min(start+maxBulkUnnestRows, len(sortedPaths))]
+		rows, err := tx.Query(ctx, `
+			SELECT
+				a.id,
+				a.rel_path,
+				COALESCE(a.version_id, 0),
+				a.part_index,
+				a.source_key,
+				COALESCE(v.item_id, 0),
+				COALESCE(co.series_id, 0),
+				CASE WHEN p.kind = 'season' THEN COALESCE(co.parent_id, 0) ELSE 0 END,
+				COALESCE(v.label, ''),
+				COALESCE(ci.kind, ''),
+				COALESCE(ci.canonical_key, ''),
+				(ci.id IS NOT NULL AND ci.deleted_at IS NULL),
+				(SELECT COUNT(DISTINCT ps.version_id)::int FROM playable_segments ps WHERE ps.asset_id = a.id),
+				COALESCE(
+					(SELECT jsonb_object_agg(e.provider, e.ext_id) FROM catalog_item_external_ids e WHERE e.item_id = ci.id),
+					'{}'::jsonb
+				)::text
+			FROM media_assets a
+			LEFT JOIN media_versions v ON v.id = a.version_id
+			LEFT JOIN catalog_items ci ON ci.id = v.item_id
+			LEFT JOIN catalog_orderings co ON co.item_id = ci.id AND co.scheme = 'aired'
+			LEFT JOIN catalog_items p ON p.id = co.parent_id
+			WHERE a.library_id = $1
+			  AND a.rel_path = ANY($2::text[])
+			ORDER BY a.id ASC
+			FOR UPDATE OF a`,
+			libraryID, chunk,
+		)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var (
+				b       existingAssetBinding
+				extJSON string
+			)
+			if err := rows.Scan(
+				&b.AssetID, &b.RelPath, &b.VersionID, &b.PartIndex, &b.SourceKey,
+				&b.ItemID, &b.SeriesID, &b.SeasonID, &b.VersionLabel,
+				&b.ItemKind, &b.ItemCanonicalKey, &b.ItemActive,
+				&b.SegmentVersionCount, &extJSON,
+			); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			if extJSON != "" && extJSON != "{}" {
+				var extMap map[string]string
+				if err := json.Unmarshal([]byte(extJSON), &extMap); err == nil && len(extMap) > 0 {
+					b.ItemExternalIDs = normalizeExternalIDs(extMap)
+				}
+			}
+			out[b.RelPath] = b
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+	}
+	return out, nil
+}
+
+func (r *PGRepository) loadActiveItemsByCanonicalKeysTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	libraryID int64,
+	canonicalKeys []string,
+) (map[string]int64, error) {
+	out := make(map[string]int64)
+	if len(canonicalKeys) == 0 {
+		return out, nil
+	}
+	seen := make(map[string]struct{}, len(canonicalKeys))
+	sortedKeys := make([]string, 0, len(canonicalKeys))
+	for _, k := range canonicalKeys {
+		if k == "" {
+			continue
+		}
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		sortedKeys = append(sortedKeys, k)
+	}
+	sort.Strings(sortedKeys)
+
+	for start := 0; start < len(sortedKeys); start += maxBulkUnnestRows {
+		chunk := sortedKeys[start:min(start+maxBulkUnnestRows, len(sortedKeys))]
+		rows, err := tx.Query(ctx, `
+			SELECT canonical_key, id
+			FROM catalog_items
+			WHERE library_id = $1
+			  AND deleted_at IS NULL
+			  AND canonical_key = ANY($2::text[])`,
+			libraryID, chunk,
+		)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var ck string
+			var id int64
+			if err := rows.Scan(&ck, &id); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out[ck] = id
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+	}
+	return out, nil
+}
+
+// upsertAssetsBulkTx flushes a batch of scanned assets in bounded bulk UNNEST
+// statements within tx, preserving safe manual split/merge version bindings,
+// cleaning up stale playable_segments on rebind, maintaining strict deterministic
+// lock ordering across all tables, and returning one UpsertedRecord per logical entry.
+func (r *PGRepository) upsertAssetsBulkTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	libraryID int64,
+	assets []ScannedAsset,
+	markJobsSynced bool,
 	countDeltas map[pg.LibraryCountKey]int,
 	affectedItemIDs *[]int64,
 ) ([]UpsertedRecord, error) {
-	if len(graph.entries) == 0 {
+	if len(assets) == 0 {
 		return nil, nil
 	}
 
-	// 1. Bulk UNNEST upsert all catalog_items across levels (root -> sub -> leaf).
-	itemIDByKey, insertedByKey, err := r.bulkUpsertCatalogItems(ctx, tx, libraryID, graph.items, countDeltas, affectedItemIDs)
+	// 0. Inspect existing media_assets at rel_path so safe manual split/merge
+	//    bindings are preserved in-place instead of being undone by path parsing.
+	relPaths := make([]string, len(assets))
+	for i, a := range assets {
+		relPaths[i] = a.RelPath
+	}
+	existingBindings, err := r.loadExistingAssetBindingsTx(ctx, tx, libraryID, relPaths)
 	if err != nil {
 		return nil, err
 	}
 
-	// 2. Bulk UNNEST persist Stage-1 external IDs (when present).
-	if extByItem := resolveBulkExternalIDs(graph.externalIDsByKey, itemIDByKey); len(extByItem) > 0 {
+	var mergeCandidateKeys []string
+	for _, a := range assets {
+		ex, ok := existingBindings[a.RelPath]
+		if !ok || !ex.ItemActive {
+			continue
+		}
+		if ex.ItemCanonicalKey != a.Parsed.CanonicalKey && !strings.HasPrefix(ex.ItemCanonicalKey, "split:") {
+			mergeCandidateKeys = append(mergeCandidateKeys, a.Parsed.CanonicalKey)
+		}
+	}
+	activeItemByKey, err := r.loadActiveItemsByCanonicalKeysTx(ctx, tx, libraryID, mergeCandidateKeys)
+	if err != nil {
+		return nil, err
+	}
+
+	normalAssets := make([]ScannedAsset, 0, len(assets))
+	preservedByPath := make(map[string]preservedAssetWork)
+	preservedAssets := make([]preservedAssetWork, 0)
+	for _, a := range assets {
+		if ex, ok := existingBindings[a.RelPath]; ok {
+			activeID, hasActive := activeItemByKey[a.Parsed.CanonicalKey]
+			conflictingActive := hasActive && activeID != ex.ItemID
+			if shouldPreserveExistingAssetBinding(a, ex, conflictingActive) {
+				pw := preservedAssetWork{Asset: a, Binding: ex}
+				if _, dup := preservedByPath[a.RelPath]; !dup {
+					preservedAssets = append(preservedAssets, pw)
+				}
+				preservedByPath[a.RelPath] = pw
+				continue
+			}
+		}
+		normalAssets = append(normalAssets, a)
+	}
+	if len(preservedAssets) > 1 {
+		sort.Slice(preservedAssets, func(i, j int) bool {
+			return preservedAssets[i].Asset.RelPath < preservedAssets[j].Asset.RelPath
+		})
+	}
+	for i := range preservedAssets {
+		preservedAssets[i] = preservedByPath[preservedAssets[i].Asset.RelPath]
+	}
+
+	graph := buildIngestBatchGraph(normalAssets)
+
+	var (
+		itemIDByKey    map[string]int64
+		insertedByKey  map[string]bool
+		versionIDByKey map[versionCacheKey]int64
+	)
+	if len(graph.entries) > 0 {
+		// 1. Bulk UNNEST upsert all catalog_items across levels (root -> sub -> leaf).
+		itemIDByKey, insertedByKey, err = r.bulkUpsertCatalogItems(ctx, tx, libraryID, graph.items, countDeltas, affectedItemIDs)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	// 2. Bulk UNNEST persist Stage-1 external IDs (normal + non-conflicting preserved items).
+	extByItem := resolveBulkExternalIDs(graph.externalIDsByKey, itemIDByKey)
+	for _, pw := range preservedAssets {
+		if affectedItemIDs != nil && pw.Binding.ItemID > 0 {
+			*affectedItemIDs = append(*affectedItemIDs, pw.Binding.ItemID)
+		}
+		if len(pw.Asset.Parsed.ExternalIDs) > 0 {
+			extByItem = mergeExternalIDsByItem(extByItem, pw.Binding.ItemID, pw.Asset.Parsed.ExternalIDs)
+		}
+	}
+	if len(extByItem) > 0 {
 		if err := r.bulkUpsertItemExternalIDs(ctx, tx, extByItem); err != nil {
 			return nil, err
 		}
 	}
 
-	// 3. Bulk UNNEST upsert all catalog_orderings (seasons, episodes, tracks).
-	if orderings := resolveBulkCatalogOrderings(graph.orderingSpecs, itemIDByKey); len(orderings) > 0 {
-		if err := r.bulkUpsertCatalogOrderings(ctx, tx, orderings); err != nil {
+	if len(graph.entries) > 0 {
+		// 3. Bulk UNNEST upsert all catalog_orderings (seasons, episodes, tracks).
+		if orderings := resolveBulkCatalogOrderings(graph.orderingSpecs, itemIDByKey); len(orderings) > 0 {
+			if err := r.bulkUpsertCatalogOrderings(ctx, tx, orderings); err != nil {
+				return nil, err
+			}
+		}
+
+		// 4. Bulk lookup (only for pre-existing leaf items) + UNNEST insert media_versions.
+		versionIDByKey, err = r.bulkEnsureMediaVersions(ctx, tx, graph.entries, itemIDByKey, insertedByKey)
+		if err != nil {
 			return nil, err
 		}
 	}
 
-	// 4. Bulk lookup (only for pre-existing leaf items) + UNNEST insert media_versions.
-	versionIDByKey, err := r.bulkEnsureMediaVersions(ctx, tx, graph.entries, itemIDByKey, insertedByKey)
+	// 5. Bulk UNNEST upsert all physical media_assets (normal + preserved) in deterministic rel_path order.
+	allPhysicalAssets := make([]bulkPhysicalAsset, 0, len(graph.physicalAssets)+len(preservedAssets))
+	allPhysicalAssets = append(allPhysicalAssets, graph.physicalAssets...)
+	for _, pw := range preservedAssets {
+		srcKey := pw.Binding.SourceKey
+		if srcKey == "" {
+			srcKey = pw.Asset.Parsed.CanonicalKey
+		}
+		allPhysicalAssets = append(allPhysicalAssets, bulkPhysicalAsset{
+			Asset:              pw.Asset,
+			PreservedVersionID: pw.Binding.VersionID,
+			PreservedPartIndex: max(pw.Binding.PartIndex, 0),
+			PreservedSourceKey: srcKey,
+		})
+	}
+	sort.Slice(allPhysicalAssets, func(i, j int) bool {
+		return allPhysicalAssets[i].Asset.RelPath < allPhysicalAssets[j].Asset.RelPath
+	})
+
+	assetIDByPath, revByPath, existingAssetIDs, err := r.bulkUpsertMediaAssets(
+		ctx, tx, libraryID, allPhysicalAssets, itemIDByKey, versionIDByKey, markJobsSynced,
+	)
 	if err != nil {
 		return nil, err
 	}
 
-	// 5. Bulk UNNEST upsert physical media_assets in deterministic rel_path order.
-	assetIDByPath, revByPath, existingAssetIDs, err := r.bulkUpsertMediaAssets(ctx, tx, libraryID, graph.physicalAssets, itemIDByKey, versionIDByKey)
-	if err != nil {
-		return nil, err
-	}
-
-	// 6. Pipeline playable_segments, media_streams, and media_markers writes in one
-	//    tx.SendBatch, skipping DELETE scans for freshly inserted assets (xmax = 0).
+	// 6. Pipeline stale segment cleanup, playable_segments, media_streams, and
+	//    media_markers writes in one tx.SendBatch, skipping DELETE scans for
+	//    freshly inserted assets (xmax = 0).
 	pgBatch := &pgx.Batch{}
 
+	// Clean up stale playable_segments if an existing physical asset was rebound
+	// to a different version or part (e.g. a different work replaced the path).
+	for _, pa := range graph.physicalAssets {
+		ex, hadEx := existingBindings[pa.Asset.RelPath]
+		if !hadEx || ex.VersionID <= 0 || MultiEpisodeSpan(pa.Asset.Parsed) > 1 {
+			continue
+		}
+		aid := assetIDByPath[pa.Asset.RelPath]
+		newIID := itemIDByKey[pa.PrimaryItemKey]
+		newVID := versionIDByKey[versionCacheKey{itemID: newIID, label: pa.PrimaryVersionLabel}]
+		newPart := max(pa.Asset.Parsed.PartIndex, 0)
+		if aid > 0 && newVID > 0 && (newVID != ex.VersionID || newPart != ex.PartIndex) {
+			pgBatch.Queue(`
+				DELETE FROM playable_segments
+				WHERE asset_id = $1 AND version_id = $2`,
+				aid, ex.VersionID,
+			)
+			if affectedItemIDs != nil && ex.ItemID > 0 {
+				*affectedItemIDs = append(*affectedItemIDs, ex.ItemID)
+			}
+		}
+	}
+
 	segments := buildBulkPlayableSegments(graph.entries, itemIDByKey, versionIDByKey, assetIDByPath)
+	if len(preservedAssets) > 0 {
+		for _, pw := range preservedAssets {
+			aid := assetIDByPath[pw.Asset.RelPath]
+			if aid <= 0 || pw.Binding.VersionID <= 0 {
+				continue
+			}
+			segments = append(segments, bulkPlayableSegment{
+				VersionID: pw.Binding.VersionID,
+				PartIndex: max(pw.Binding.PartIndex, 0),
+				AssetID:   aid,
+				StartMS:   0,
+				EndMS:     max(pw.Asset.Facts.DurationMS, int64(0)),
+			})
+		}
+		sort.Slice(segments, func(i, j int) bool {
+			if segments[i].VersionID != segments[j].VersionID {
+				return segments[i].VersionID < segments[j].VersionID
+			}
+			return segments[i].PartIndex < segments[j].PartIndex
+		})
+	}
 	queueBulkPlayableSegments(pgBatch, segments)
 
 	// Build stream and chapter columns in ascending asset_id order.
-	orderedPhys := make([]ScannedAsset, len(graph.physicalAssets))
-	for i, pa := range graph.physicalAssets {
+	orderedPhys := make([]ScannedAsset, len(allPhysicalAssets))
+	for i, pa := range allPhysicalAssets {
 		orderedPhys[i] = pa.Asset
 	}
 	sort.Slice(orderedPhys, func(i, j int) bool {
@@ -562,8 +924,8 @@ func (r *PGRepository) upsertGraphBulkTx(
 
 	// 7. Refresh container_item_counts once for all touched series, seasons, and albums.
 	var touchedContainers []int64
-	records := make([]UpsertedRecord, len(graph.entries))
-	for i, e := range graph.entries {
+	records := make([]UpsertedRecord, 0, len(graph.entries)+len(preservedAssets))
+	for _, e := range graph.entries {
 		itemID := itemIDByKey[e.ItemKey]
 		var seriesID, seasonID int64
 		if e.SeriesKey != "" {
@@ -578,7 +940,7 @@ func (r *PGRepository) upsertGraphBulkTx(
 				touchedContainers = append(touchedContainers, seasonID)
 			}
 		}
-		records[i] = UpsertedRecord{
+		records = append(records, UpsertedRecord{
 			ItemID:        itemID,
 			SeriesID:      seriesID,
 			SeasonID:      seasonID,
@@ -588,7 +950,26 @@ func (r *PGRepository) upsertGraphBulkTx(
 			MediaRevision: revByPath[e.RelPath],
 			CanonicalKey:  e.ItemKey,
 			EpisodeNumber: e.EpisodeNumber,
+		})
+	}
+	for _, pw := range preservedAssets {
+		if pw.Binding.SeriesID > 0 {
+			touchedContainers = append(touchedContainers, pw.Binding.SeriesID)
 		}
+		if pw.Binding.SeasonID > 0 {
+			touchedContainers = append(touchedContainers, pw.Binding.SeasonID)
+		}
+		records = append(records, UpsertedRecord{
+			ItemID:        pw.Binding.ItemID,
+			SeriesID:      pw.Binding.SeriesID,
+			SeasonID:      pw.Binding.SeasonID,
+			VersionID:     pw.Binding.VersionID,
+			AssetID:       assetIDByPath[pw.Asset.RelPath],
+			RelPath:       pw.Asset.RelPath,
+			MediaRevision: revByPath[pw.Asset.RelPath],
+			CanonicalKey:  pw.Binding.ItemCanonicalKey,
+			EpisodeNumber: pw.Asset.Parsed.EpisodeNumber,
+		})
 	}
 	if len(touchedContainers) > 0 {
 		if err := r.refreshContainerItemCountsTx(ctx, tx, touchedContainers); err != nil {
@@ -975,6 +1356,7 @@ func (r *PGRepository) bulkUpsertMediaAssets(
 	physicalAssets []bulkPhysicalAsset,
 	itemIDByKey map[string]int64,
 	versionIDByKey map[versionCacheKey]int64,
+	markJobsSynced bool,
 ) (map[string]int64, map[string]int32, []int64, error) {
 	assetIDByPath := make(map[string]int64, len(physicalAssets))
 	revByPath := make(map[string]int32, len(physicalAssets))
@@ -988,22 +1370,33 @@ func (r *PGRepository) bulkUpsertMediaAssets(
 		relPaths := make([]string, n)
 		fileSizes := make([]int64, n)
 		mtimes := make([]int64, n)
+		etags := make([]string, n)
 		fps := make([]string, n)
+		sourceKeys := make([]string, n)
 		containers := make([]string, n)
 		durations := make([]int64, n)
 		bitrates := make([]int64, n)
 		revs := make([]int32, n)
+		jobsRevs := make([]int32, n)
 		probeSrcs := make([]string, n)
 		sidecarDigests := make([]string, n)
 
 		for i, pa := range chunk {
 			a := pa.Asset
-			iid := itemIDByKey[pa.PrimaryItemKey]
-			verIDs[i] = versionIDByKey[versionCacheKey{itemID: iid, label: pa.PrimaryVersionLabel}]
-			partIdx[i] = a.Parsed.PartIndex
+			if pa.PreservedVersionID > 0 {
+				verIDs[i] = pa.PreservedVersionID
+				partIdx[i] = max(pa.PreservedPartIndex, 0)
+				sourceKeys[i] = pa.PreservedSourceKey
+			} else {
+				iid := itemIDByKey[pa.PrimaryItemKey]
+				verIDs[i] = versionIDByKey[versionCacheKey{itemID: iid, label: pa.PrimaryVersionLabel}]
+				partIdx[i] = max(a.Parsed.PartIndex, 0)
+				sourceKeys[i] = a.Parsed.CanonicalKey
+			}
 			relPaths[i] = a.RelPath
 			fileSizes[i] = max(a.FileSize, int64(0))
 			mtimes[i] = a.MtimeNS
+			etags[i] = a.ETag
 			fps[i] = a.Fingerprint
 			container := a.Facts.Container
 			if container == "" {
@@ -1017,30 +1410,41 @@ func (r *PGRepository) bulkUpsertMediaAssets(
 				rev = 1
 			}
 			revs[i] = rev
+			if markJobsSynced {
+				jobsRevs[i] = rev
+			}
 			probeSrcs[i] = normalizeProbeSource(a.Facts.ProbeSource)
 			sidecarDigests[i] = a.SidecarDigest
 		}
 
 		aRows, err := tx.Query(ctx, `
 			INSERT INTO media_assets (
-				version_id, part_index, library_id, rel_path, file_size, mtime_ns,
-				fingerprint, container, duration_ms, bitrate_bps, media_revision, status, probe_source, sidecar_digest, updated_at
+				version_id, part_index, library_id, rel_path, file_size, mtime_ns, etag,
+				fingerprint, source_key, container, duration_ms, bitrate_bps, media_revision,
+				jobs_revision, status, probe_source, sidecar_digest, updated_at
 			)
-			SELECT vid, pi, $1, rp, fs, mt, fp, c, dur, br, rev, 'active', ps, sd, now()
+			SELECT vid, pi, $1, rp, fs, mt, et, fp, sk, c, dur, br, rev, jrev, 'active', ps, sd, now()
 			FROM unnest(
-				$2::bigint[], $3::integer[], $4::text[], $5::bigint[], $6::bigint[],
-				$7::text[], $8::text[], $9::bigint[], $10::bigint[], $11::integer[], $12::text[], $13::text[]
-			) AS u(vid, pi, rp, fs, mt, fp, c, dur, br, rev, ps, sd)
+				$2::bigint[], $3::integer[], $4::text[], $5::bigint[], $6::bigint[], $7::text[],
+				$8::text[], $9::text[], $10::text[], $11::bigint[], $12::bigint[], $13::integer[],
+				$14::integer[], $15::text[], $16::text[]
+			) AS u(vid, pi, rp, fs, mt, et, fp, sk, c, dur, br, rev, jrev, ps, sd)
 			ON CONFLICT (library_id, rel_path) DO UPDATE SET
 				version_id     = EXCLUDED.version_id,
 				part_index     = EXCLUDED.part_index,
 				file_size      = EXCLUDED.file_size,
 				mtime_ns       = EXCLUDED.mtime_ns,
+				etag           = EXCLUDED.etag,
 				fingerprint    = EXCLUDED.fingerprint,
+				source_key     = EXCLUDED.source_key,
 				container      = EXCLUDED.container,
 				duration_ms    = EXCLUDED.duration_ms,
 				bitrate_bps    = EXCLUDED.bitrate_bps,
 				media_revision = GREATEST(media_assets.media_revision + 1, EXCLUDED.media_revision),
+				jobs_revision  = CASE
+					WHEN $17::boolean THEN GREATEST(media_assets.media_revision + 1, EXCLUDED.media_revision)
+					ELSE 0
+				END,
 				index_blob_key = '',
 				index_version  = 0,
 				status         = 'active',
@@ -1048,8 +1452,9 @@ func (r *PGRepository) bulkUpsertMediaAssets(
 				sidecar_digest = EXCLUDED.sidecar_digest,
 				updated_at     = now()
 			RETURNING rel_path, id, media_revision, (xmax = 0)`,
-			libraryID, verIDs, partIdx, relPaths, fileSizes, mtimes,
-			fps, containers, durations, bitrates, revs, probeSrcs, sidecarDigests,
+			libraryID, verIDs, partIdx, relPaths, fileSizes, mtimes, etags,
+			fps, sourceKeys, containers, durations, bitrates, revs, jobsRevs,
+			probeSrcs, sidecarDigests, markJobsSynced,
 		)
 		if err != nil {
 			return nil, nil, nil, err

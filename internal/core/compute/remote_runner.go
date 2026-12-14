@@ -598,7 +598,7 @@ func StreamKeyForRequest(req SegmentRequest) string {
 	if req.AssetID <= 0 {
 		return ""
 	}
-	return fmt.Sprintf("a%d:r%d:%s:%s", req.AssetID, req.MediaRevision, req.ProfileHash, req.Track)
+	return fmt.Sprintf("a%d:r%d:%s:%s:%s", req.AssetID, req.MediaRevision, req.ProfileHash, req.Track, req.Timeline())
 }
 
 // HybridRunner dispatches transcode streams to healthy remote goby-worker nodes
@@ -609,6 +609,26 @@ func StreamKeyForRequest(req SegmentRequest) string {
 type HybridRunner struct {
 	Remote *RemoteWorkerRunner
 	Local  BackendRunner
+}
+
+// BatchSize is a conservative pre-dispatch bound. The chosen runner reports
+// its actual batch size before emitting any data, including on local fallback.
+func (h *HybridRunner) BatchSize() int {
+	if h == nil {
+		return 0
+	}
+	remote := h.Remote.BatchSize()
+	if h.Local == nil {
+		return remote
+	}
+	local, ok := h.Local.(BatchRunner)
+	if !ok {
+		return 0
+	}
+	if remote == 0 {
+		return local.BatchSize()
+	}
+	return min(remote, local.BatchSize())
 }
 
 // RunStreamFrames preserves verbatim mediaframe.v1 Header metadata across both

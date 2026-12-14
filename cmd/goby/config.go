@@ -11,6 +11,7 @@ import (
 
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/metadata"
+	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/kernel/workerwire"
@@ -31,6 +32,7 @@ const (
 // All nodes in a cluster run identical binaries and configuration shapes,
 // sharing PostgreSQL 17, event bus, segment cache, blob CAS, and signing keys.
 type Config struct {
+	PlaybackRollout        playback.Rollout
 	NodeID                 string
 	ListenAddr             string
 	LogLevel               string
@@ -231,12 +233,17 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	}
 
 	cfg := Config{
-		NodeID:                 nodeID,
-		ListenAddr:             p.str("GOBY_LISTEN", defaultListenAddr),
-		LogLevel:               p.lower("GOBY_LOG_LEVEL", defaultLogLevel),
-		MetricsToken:           p.str("GOBY_METRICS_TOKEN", ""),
-		WebhookToken:           p.str("GOBY_WEBHOOK_TOKEN", ""),
-		EnableEmby:             p.boolVal("GOBY_ENABLE_EMBY", true),
+		NodeID:       nodeID,
+		ListenAddr:   p.str("GOBY_LISTEN", defaultListenAddr),
+		LogLevel:     p.lower("GOBY_LOG_LEVEL", defaultLogLevel),
+		MetricsToken: p.str("GOBY_METRICS_TOKEN", ""),
+		WebhookToken: p.str("GOBY_WEBHOOK_TOKEN", ""),
+		EnableEmby:   p.boolVal("GOBY_ENABLE_EMBY", true),
+		PlaybackRollout: playback.Rollout{
+			ShadowPreferredSource: !p.boolVal("GOBY_AUTO_OPTIMIZE_SOURCE", false),
+			PreferWebRemux:        !p.boolVal("GOBY_WEB_SIMPLE_DIRECT", false),
+			DisableAudioReuse:     !p.boolVal("GOBY_REUSE_TRANSCODE_AUDIO", false),
+		},
 		ServeUI:                p.boolVal("GOBY_SERVE_UI", true),
 		UIDir:                  p.str("GOBY_UI_DIR", ""),
 		AutoSecrets:            p.boolVal("GOBY_AUTO_SECRETS", false),

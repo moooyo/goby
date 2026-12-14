@@ -79,9 +79,15 @@ export class WasmAudioWorkerClient implements WasmAudioDecoder {
       throw new Error('WasmAudioWorkerClient has been destroyed');
     }
     if (!this.worker) {
-      const w = new Worker(new URL('./wasmAudioWorker.ts', import.meta.url), {
-        type: 'module',
-      });
+      let w: Worker;
+      try {
+        w = new Worker(new URL('./wasmAudioWorker.ts', import.meta.url), {
+          type: 'module',
+        });
+      } catch (err) {
+        this.unhealthy = true;
+        throw err;
+      }
       w.onmessage = (ev: MessageEvent<WasmAudioWorkerResponse>) => {
         const msg = ev.data;
         const entry = this.pending.get(msg.id);

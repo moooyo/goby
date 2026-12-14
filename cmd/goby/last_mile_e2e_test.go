@@ -1077,15 +1077,13 @@ func TestSchedulerTranscodeAdapterZeroDoublePutEndToEnd(t *testing.T) {
 		t.Fatalf("expected 0 GetOrCompute calls for schedulerTranscodeAdapter, got %d", goc)
 	}
 	for _, key := range []segcache.SegmentKey{
-		{AssetID: 777, MediaRevision: 1, ProfileHash: "1080p-h264", Track: "video", Index: -1},
-		{AssetID: 777, MediaRevision: 1, ProfileHash: "1080p-h264", Track: "video", Index: 0},
-		{AssetID: 777, MediaRevision: 1, ProfileHash: "hybrid-aac", Track: "audio-1", Index: -1},
-		{AssetID: 777, MediaRevision: 1, ProfileHash: "hybrid-aac", Track: "audio-1", Index: 0},
+		{Timeline: segcache.Timeline{GridMS: 4000}, AssetID: 777, MediaRevision: 1, ProfileHash: "1080p-h264", Track: "video", Index: -1},
+		{Timeline: segcache.Timeline{GridMS: 4000}, AssetID: 777, MediaRevision: 1, ProfileHash: "1080p-h264", Track: "video", Index: 0},
+		{Timeline: segcache.Timeline{GridMS: 4000}, AssetID: 777, MediaRevision: 1, ProfileHash: "hybrid-aac", Track: "audio-1", Index: -1},
+		{Timeline: segcache.Timeline{GridMS: 4000}, AssetID: 777, MediaRevision: 1, ProfileHash: "hybrid-aac", Track: "audio-1", Index: 0},
 	} {
 		if putsCopy[key] != 1 {
 			t.Fatalf("expected exactly 1 segcache.Put for %+v (zero double S3 Put), got %d", key, putsCopy[key])
 		}
 	}
 }
-
-

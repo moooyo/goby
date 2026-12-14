@@ -891,6 +891,7 @@ function createMockBackend(opts: MockFixtureOptions = {}) {
         const isAudio = itemId === 301 || itemId === 302;
         if (isAudio) {
           await json(200, {
+            playback_id: String(900 + itemId), intent_revision: 1, plan_revision: 1,
             session_id: 900 + itemId,
             item_id: itemId,
             asset_id: 601,
@@ -914,6 +915,7 @@ function createMockBackend(opts: MockFixtureOptions = {}) {
         }
 
         await json(200, {
+          playback_id: '801', intent_revision: 1, plan_revision: 1,
           session_id: 801,
           item_id: itemId,
           asset_id: 501,
@@ -1195,7 +1197,8 @@ test.describe('Player UX Polish E2E (Hermetic Chromium)', () => {
     await expect(page.getByRole('heading', { name: 'Return Orbit' })).toBeVisible();
 
     const versionSelect = page.getByLabel('Media version');
-    await expect(versionSelect).toHaveValue('2211');
+    await expect(versionSelect).toHaveValue('');
+    await expect(versionSelect.locator('option:checked')).toHaveText('Automatic');
     await versionSelect.selectOption('2212');
     await expect(versionSelect).toHaveValue('2212');
 

@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
+
 	"github.com/moooyo/goby/internal/platform/bus"
 )
 
@@ -839,5 +841,89 @@ func TestMemoryQueueCountByState(t *testing.T) {
 	}
 	if queued != 1 || running != 1 || failed != 1 {
 		t.Fatalf("CountByState = (%d, %d, %d), want (1, 1, 1)", queued, running, failed)
+	}
+}
+
+type stubPGExecer struct {
+	calls      int
+	chunkSizes []int
+	failOnCall int
+	failErr    error
+}
+
+func (s *stubPGExecer) Exec(_ context.Context, sql string, arguments ...any) (pgconn.CommandTag, error) {
+	s.calls++
+	if sql != pgEnqueueBatchSQL {
+		return pgconn.CommandTag{}, fmt.Errorf("unexpected SQL: %s", sql)
+	}
+	kinds, _ := arguments[0].([]string)
+	s.chunkSizes = append(s.chunkSizes, len(kinds))
+	if s.failOnCall > 0 && s.calls == s.failOnCall {
+		return pgconn.CommandTag{}, s.failErr
+	}
+	return pgconn.NewCommandTag(fmt.Sprintf("INSERT 0 %d", len(kinds))), nil
+}
+
+func TestEnqueueBatchExecDedupDefaultsChunkingAndErrors(t *testing.T) {
+	ctx := context.Background()
+
+	// Empty batch is a no-op even with nil execer.
+	if n, err := enqueueBatchExec(ctx, nil, nil); err != nil || n != 0 {
+		t.Fatalf("empty enqueueBatchExec = (%d, %v), want (0, nil)", n, err)
+	}
+
+	// Non-empty batch with nil execer fails fast.
+	if _, err := enqueueBatchExec(ctx, nil, []EnqueueRequest{{Kind: KindBuildMediaIndex, ResourceKey: "asset:1:rev:1"}}); err == nil {
+		t.Fatal("expected error for nil execer")
+	}
+
+	// Missing kind/resource_key fails validation.
+	if _, err := prepareEnqueueBatchColumns([]EnqueueRequest{{Kind: "", ResourceKey: "k"}}); err == nil {
+		t.Fatal("expected error for missing kind")
+	}
+	if _, err := prepareEnqueueBatchColumns([]EnqueueRequest{{Kind: KindBuildMediaIndex, ResourceKey: ""}}); err == nil {
+		t.Fatal("expected error for missing resource_key")
+	}
+
+	// Deduplicates duplicate (kind, resource_key) within the same batch and normalizes defaults.
+	ts := time.Date(2026, 12, 14, 12, 0, 0, 0, time.FixedZone("UTC+8", 8*3600))
+	cols, err := prepareEnqueueBatchColumns([]EnqueueRequest{
+		{Kind: KindBuildMediaIndex, ResourceKey: "asset:1:rev:1", Payload: map[string]int{"v": 1}, RunAfter: ts},
+		{Kind: KindBuildMediaIndex, ResourceKey: "asset:1:rev:1", Priority: 10, Payload: map[string]int{"v": 2}},
+		{Kind: KindSubtitleExtract, ResourceKey: "asset:1:rev:1", Priority: 120, MaxAttempts: 3},
+	})
+	if err != nil {
+		t.Fatalf("prepareEnqueueBatchColumns: %v", err)
+	}
+	if len(cols.kinds) != 2 {
+		t.Fatalf("deduplicated len = %d, want 2", len(cols.kinds))
+	}
+	if cols.prios[0] != 100 || cols.maxAtts[0] != 5 || cols.payloads[0] != `{"v":1}` || cols.runAfters[0] == nil || !cols.runAfters[0].Equal(ts.UTC()) {
+		t.Fatalf("unexpected row 0: prio=%d maxAtt=%d payload=%s runAfter=%v", cols.prios[0], cols.maxAtts[0], cols.payloads[0], cols.runAfters[0])
+	}
+	if cols.prios[1] != 120 || cols.maxAtts[1] != 3 || cols.payloads[1] != `{}` || cols.runAfters[1] != nil {
+		t.Fatalf("unexpected row 1: prio=%d maxAtt=%d payload=%s runAfter=%v", cols.prios[1], cols.maxAtts[1], cols.payloads[1], cols.runAfters[1])
+	}
+
+	// Chunking splits batches larger than maxEnqueueBatchRows cleanly.
+	totalReqs := maxEnqueueBatchRows + 7
+	big := make([]EnqueueRequest, totalReqs)
+	for i := range big {
+		big[i] = EnqueueRequest{Kind: KindBuildMediaIndex, ResourceKey: fmt.Sprintf("asset:%d:rev:1", i+1)}
+	}
+	execer := &stubPGExecer{}
+	inserted, err := enqueueBatchExec(ctx, execer, big)
+	if err != nil {
+		t.Fatalf("chunked enqueueBatchExec: %v", err)
+	}
+	if inserted != totalReqs || execer.calls != 2 || len(execer.chunkSizes) != 2 || execer.chunkSizes[0] != maxEnqueueBatchRows || execer.chunkSizes[1] != 7 {
+		t.Fatalf("chunked execer: inserted=%d calls=%d chunks=%v", inserted, execer.calls, execer.chunkSizes)
+	}
+
+	// Error on second chunk propagates cleanly.
+	boom := errors.New("injected tx error")
+	failExecer := &stubPGExecer{failOnCall: 2, failErr: boom}
+	if _, err := enqueueBatchExec(ctx, failExecer, big); !errors.Is(err, boom) {
+		t.Fatalf("expected boom error, got %v", err)
 	}
 }

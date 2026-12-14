@@ -178,6 +178,7 @@ func TestBackupTableCoverageMatchesBaselineSchema(t *testing.T) {
 		"cluster_events":          true,
 		"cluster_events_state":    true,
 		"compute_workers":         true,
+		"playback_active_leases":  true,
 	}
 
 	persistentSet := make(map[string]bool, len(backupPersistentTables))
@@ -566,8 +567,12 @@ func TestRestoreSearchIndexCursorReset(t *testing.T) {
 
 	dir := t.TempDir()
 	seqPath := filepath.Join(dir, "sync.seq")
-	if err := os.WriteFile(seqPath, []byte("42\n"), 0o644); err != nil {
+	genPath := filepath.Join(dir, "sync.gen")
+	if err := os.WriteFile(seqPath, []byte("42:10\n"), 0o644); err != nil {
 		t.Fatalf("write sync.seq: %v", err)
+	}
+	if err := os.WriteFile(genPath, []byte("g1-abcdef\n"), 0o644); err != nil {
+		t.Fatalf("write sync.gen: %v", err)
 	}
 
 	reset, err := resetSearchIndexCursor(dir)
@@ -577,11 +582,351 @@ func TestRestoreSearchIndexCursorReset(t *testing.T) {
 	if _, err := os.Stat(seqPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("sync.seq still exists after reset: err=%v", err)
 	}
+	if _, err := os.Stat(genPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("sync.gen still exists after reset: err=%v", err)
+	}
 
 	reset, err = resetSearchIndexCursor(dir)
 	if err != nil || reset {
 		t.Fatalf("second reset (already absent): got (%v, %v), want (false, nil)", reset, err)
 	}
+}
+
+func TestBackupExportFailsOnMissingRequiredAndRecordsRebuildableDegraded(t *testing.T) {
+	ctx := context.Background()
+	store := blob.NewMemoryStore()
+
+	posterBytes := []byte("custom-poster-bytes")
+	posterKey, _, err := store.Put(ctx, bytes.NewReader(posterBytes))
+	if err != nil {
+		t.Fatalf("Put poster: %v", err)
+	}
+	missingCustomPosterKey := sha256Hex([]byte("missing-custom-poster"))
+	missingIdxKey := sha256Hex([]byte("missing-index-blob"))
+	missingTrickplayKey := sha256Hex([]byte("missing-trickplay-bif"))
+	missingEmbeddedSubKey := sha256Hex([]byte("missing-embedded-sub"))
+
+	t.Run("missing_required_artwork_fails_full_export", func(t *testing.T) {
+		acc := newBlobRefAccumulator()
+		acc.add(posterKey, "catalog_metadata.artwork:poster", true, "")
+		acc.add(missingCustomPosterKey, "catalog_metadata.artwork:backdrop", true, "")
+		acc.add(missingIdxKey, "media_assets.index_blob_key", false, RemediationRebuildMediaIndex)
+
+		var buf bytes.Buffer
+		tw := tar.NewWriter(&buf)
+		_, _, _, err := exportReferencedBlobsToTar(ctx, store, tw, acc.summaries(), time.Now().UTC(), nil)
+		if !errors.Is(err, ErrIncompleteBackup) {
+			t.Fatalf("expected ErrIncompleteBackup for missing required artwork, got %v", err)
+		}
+		if !strings.Contains(err.Error(), missingCustomPosterKey) {
+			t.Fatalf("expected error to name missing required key %s, got %v", missingCustomPosterKey, err)
+		}
+	})
+
+	t.Run("shared_key_required_wins_over_rebuildable", func(t *testing.T) {
+		acc := newBlobRefAccumulator()
+		acc.add(missingIdxKey, "media_assets.index_blob_key", false, RemediationRebuildMediaIndex)
+		acc.add(missingIdxKey, "collections.poster_blob_key", true, "")
+
+		var buf bytes.Buffer
+		tw := tar.NewWriter(&buf)
+		_, _, _, err := exportReferencedBlobsToTar(ctx, store, tw, acc.summaries(), time.Now().UTC(), nil)
+		if !errors.Is(err, ErrIncompleteBackup) {
+			t.Fatalf("expected required provenance to override rebuildable, got %v", err)
+		}
+	})
+
+	t.Run("missing_rebuildable_only_succeeds_as_degraded_with_remediation", func(t *testing.T) {
+		acc := newBlobRefAccumulator()
+		acc.add(posterKey, "catalog_metadata.artwork:poster", true, "")
+		acc.add(missingIdxKey, "media_assets.index_blob_key", false, RemediationRebuildMediaIndex)
+		acc.add(missingTrickplayKey, "media_attachments.trickplay", false, RemediationRebuildTrickplay)
+		acc.add(missingEmbeddedSubKey, "media_streams.embedded_subtitle", false, RemediationExtractEmbeddedSubtitle)
+
+		var buf bytes.Buffer
+		tw := tar.NewWriter(&buf)
+		exported, missingReb, totalBytes, err := exportReferencedBlobsToTar(ctx, store, tw, acc.summaries(), time.Now().UTC(), nil)
+		if err != nil {
+			t.Fatalf("expected degraded export to succeed when only rebuildable blobs are missing: %v", err)
+		}
+		if len(exported) != 1 || exported[0].Key != posterKey || totalBytes != int64(len(posterBytes)) {
+			t.Fatalf("unexpected exported blobs: %+v (bytes=%d)", exported, totalBytes)
+		}
+		if len(missingReb) != 3 {
+			t.Fatalf("expected 3 missing rebuildable records, got %+v", missingReb)
+		}
+		remByKey := make(map[string]string, len(missingReb))
+		for _, m := range missingReb {
+			remByKey[m.Key] = m.Remediation
+		}
+		if remByKey[missingIdxKey] != RemediationRebuildMediaIndex ||
+			remByKey[missingTrickplayKey] != RemediationRebuildTrickplay ||
+			remByKey[missingEmbeddedSubKey] != RemediationExtractEmbeddedSubtitle {
+			t.Fatalf("unexpected remediations: %+v", remByKey)
+		}
+	})
+}
+
+func TestBackupGCPinProtectsExportAcrossConcurrentMarkAndSweep(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+	root := t.TempDir()
+
+	cas, err := blob.NewLocalCAS(root, blob.WithClock(func() time.Time { return base }), blob.WithMinGracePeriod(0))
+	if err != nil {
+		t.Fatalf("NewLocalCAS: %v", err)
+	}
+	posterBytes := []byte("aged-custom-poster-about-to-be-unreferenced")
+	posterKey, _, err := cas.Put(ctx, bytes.NewReader(posterBytes))
+	if err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	oldTS := base.Add(-14 * 24 * time.Hour)
+	blobFile := filepath.Join(root, posterKey[0:2], posterKey[2:4], posterKey)
+	if err := os.Chtimes(blobFile, oldTS, oldTS); err != nil {
+		t.Fatalf("Chtimes: %v", err)
+	}
+
+	acc := newBlobRefAccumulator()
+	acc.add(posterKey, "catalog_metadata.artwork:poster", true, "")
+	refs := acc.summaries()
+
+	// 1. Pin referenced blobs before snapshot release.
+	pin, err := pinReferencedBlobs(ctx, cas, refs, time.Hour)
+	if err != nil {
+		t.Fatalf("pinReferencedBlobs: %v", err)
+	}
+
+	// 2. Simulate snapshot release followed by concurrent GC after DB removed the reference.
+	gcRes, err := blob.MarkAndSweep(ctx, cas, map[string]struct{}{}, base, 7*24*time.Hour)
+	if err != nil {
+		t.Fatalf("MarkAndSweep during backup: %v", err)
+	}
+	if gcRes.Deleted != 0 || gcRes.PinnedRetained != 1 {
+		t.Fatalf("expected GC pin to protect blob during export, got %+v", gcRes)
+	}
+
+	// 3. Export succeeds because the pinned blob is still intact.
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	exported, missingReb, _, err := exportReferencedBlobsToTar(ctx, cas, tw, refs, base, nil)
+	if err != nil {
+		t.Fatalf("exportReferencedBlobsToTar: %v", err)
+	}
+	if len(exported) != 1 || exported[0].Key != posterKey || len(missingReb) != 0 {
+		t.Fatalf("unexpected export result: exported=%+v missing=%+v", exported, missingReb)
+	}
+
+	// 4. Release pin; subsequent GC cleanly reclaims the unreferenced old blob.
+	if err := pin.Release(ctx); err != nil {
+		t.Fatalf("pin.Release: %v", err)
+	}
+	gcAfter, err := blob.MarkAndSweep(ctx, cas, map[string]struct{}{}, base, 7*24*time.Hour)
+	if err != nil {
+		t.Fatalf("MarkAndSweep after release: %v", err)
+	}
+	if gcAfter.Deleted != 1 {
+		t.Fatalf("expected unreferenced blob reclaimed after pin release, got %+v", gcAfter)
+	}
+}
+
+func TestVerifyArchiveReferenceClosureAndTargetBlobCoverage(t *testing.T) {
+	ctx := context.Background()
+	posterData := []byte("custom-poster-image")
+	posterKey := sha256Hex(posterData)
+	extSubData := []byte("1\n00:00:01,000 --> 00:00:02,000\nHi\n")
+	extSubKey := sha256Hex(extSubData)
+	idxKey := sha256Hex([]byte("rebuildable-index-bytes"))
+	bifKey := sha256Hex([]byte("rebuildable-trickplay-bif"))
+
+	metaRow := []byte(fmt.Sprintf("{\"item_id\":1,\"artwork\":{\"poster\":%q}}\n", posterKey))
+	streamRow := []byte(fmt.Sprintf("{\"asset_id\":1,\"stream_index\":100,\"is_external\":true,\"blob_key\":%q}\n", extSubKey))
+	assetRow := []byte(fmt.Sprintf("{\"id\":1,\"index_blob_key\":%q}\n", idxKey))
+	attRow := []byte(fmt.Sprintf("{\"asset_id\":1,\"filename\":\"trickplay.bif\",\"mime_type\":\"application/x-bif\",\"blob_key\":%q}\n", bifKey))
+
+	tables := []BackupTableManifest{
+		{Name: "media_assets", Rows: 1, SHA256: sha256Hex(assetRow)},
+		{Name: "media_streams", Rows: 1, SHA256: sha256Hex(streamRow)},
+		{Name: "media_attachments", Rows: 1, SHA256: sha256Hex(attRow)},
+		{Name: "catalog_metadata", Rows: 1, SHA256: sha256Hex(metaRow)},
+	}
+	tableEntries := []tarSpecEntry{
+		{Name: "tables/media_assets.jsonl", Body: assetRow},
+		{Name: "tables/media_streams.jsonl", Body: streamRow},
+		{Name: "tables/media_attachments.jsonl", Body: attRow},
+		{Name: "tables/catalog_metadata.jsonl", Body: metaRow},
+	}
+
+	t.Run("full_archive_missing_required_poster_rejected", func(t *testing.T) {
+		m := BackupManifest{
+			Format:    BackupFormatV1,
+			Mode:      BackupModeFull,
+			CreatedAt: time.Now().UTC(),
+			Tables:    tables,
+			Blobs: []BackupBlobManifest{
+				{Key: extSubKey, Size: int64(len(extSubData)), SHA256: extSubKey},
+			},
+			MissingRebuildable: []BackupMissingBlob{
+				{Key: idxKey, Remediation: RemediationRebuildMediaIndex},
+				{Key: bifKey, Remediation: RemediationRebuildTrickplay},
+			},
+		}
+		raw, _ := json.Marshal(m)
+		entries := append(append([]tarSpecEntry(nil), tableEntries...),
+			tarSpecEntry{Name: "blobs/" + extSubKey, Body: extSubData},
+			tarSpecEntry{Name: "manifest.json", Body: raw},
+		)
+		p := writeTestTarGz(t, entries)
+		if _, err := VerifyArchive(p); !errors.Is(err, ErrMissingRequiredBlobs) {
+			t.Fatalf("expected ErrMissingRequiredBlobs for missing poster, got %v", err)
+		}
+	})
+
+	t.Run("full_archive_cannot_downgrade_required_blob_to_missing_rebuildable", func(t *testing.T) {
+		m := BackupManifest{
+			Format:    BackupFormatV1,
+			Mode:      BackupModeFull,
+			Degraded:  true,
+			CreatedAt: time.Now().UTC(),
+			Tables:    tables,
+			Blobs: []BackupBlobManifest{
+				{Key: extSubKey, Size: int64(len(extSubData)), SHA256: extSubKey},
+			},
+			MissingRebuildable: []BackupMissingBlob{
+				{Key: posterKey, Remediation: "pretend_rebuildable"},
+				{Key: idxKey, Remediation: RemediationRebuildMediaIndex},
+				{Key: bifKey, Remediation: RemediationRebuildTrickplay},
+			},
+		}
+		raw, _ := json.Marshal(m)
+		entries := append(append([]tarSpecEntry(nil), tableEntries...),
+			tarSpecEntry{Name: "blobs/" + extSubKey, Body: extSubData},
+			tarSpecEntry{Name: "manifest.json", Body: raw},
+		)
+		p := writeTestTarGz(t, entries)
+		if _, err := VerifyArchive(p); !errors.Is(err, ErrMissingRequiredBlobs) {
+			t.Fatalf("expected ErrMissingRequiredBlobs when required blob downgraded, got %v", err)
+		}
+	})
+
+	t.Run("full_archive_undeclared_missing_rebuildable_rejected", func(t *testing.T) {
+		m := BackupManifest{
+			Format:    BackupFormatV1,
+			Mode:      BackupModeFull,
+			CreatedAt: time.Now().UTC(),
+			Tables:    tables,
+			Blobs: []BackupBlobManifest{
+				{Key: posterKey, Size: int64(len(posterData)), SHA256: posterKey},
+				{Key: extSubKey, Size: int64(len(extSubData)), SHA256: extSubKey},
+			},
+		}
+		raw, _ := json.Marshal(m)
+		entries := append(append([]tarSpecEntry(nil), tableEntries...),
+			tarSpecEntry{Name: "blobs/" + posterKey, Body: posterData},
+			tarSpecEntry{Name: "blobs/" + extSubKey, Body: extSubData},
+			tarSpecEntry{Name: "manifest.json", Body: raw},
+		)
+		p := writeTestTarGz(t, entries)
+		if _, err := VerifyArchive(p); err == nil || !strings.Contains(err.Error(), "undeclared rebuildable") {
+			t.Fatalf("expected undeclared rebuildable error, got %v", err)
+		}
+	})
+
+	t.Run("full_archive_degraded_with_named_remediations_accepted", func(t *testing.T) {
+		m := BackupManifest{
+			Format:    BackupFormatV1,
+			Mode:      BackupModeFull,
+			Degraded:  true,
+			CreatedAt: time.Now().UTC(),
+			Tables:    tables,
+			Blobs: []BackupBlobManifest{
+				{Key: posterKey, Size: int64(len(posterData)), SHA256: posterKey},
+				{Key: extSubKey, Size: int64(len(extSubData)), SHA256: extSubKey},
+			},
+			MissingRebuildable: []BackupMissingBlob{
+				{Key: idxKey, Sources: []string{"media_assets.index_blob_key"}, Remediation: RemediationRebuildMediaIndex},
+				{Key: bifKey, Sources: []string{"media_attachments.trickplay"}, Remediation: RemediationRebuildTrickplay},
+			},
+		}
+		raw, _ := json.Marshal(m)
+		entries := append(append([]tarSpecEntry(nil), tableEntries...),
+			tarSpecEntry{Name: "blobs/" + posterKey, Body: posterData},
+			tarSpecEntry{Name: "blobs/" + extSubKey, Body: extSubData},
+			tarSpecEntry{Name: "manifest.json", Body: raw},
+		)
+		p := writeTestTarGz(t, entries)
+		res, err := VerifyArchive(p)
+		if err != nil {
+			t.Fatalf("VerifyArchive(degraded valid): %v", err)
+		}
+		if !res.Degraded || res.RequiredBlobCount != 2 || res.RebuildableBlobCount != 2 || len(res.MissingRebuildable) != 2 {
+			t.Fatalf("unexpected VerifyResult: %+v", res)
+		}
+	})
+
+	t.Run("metadata_only_archive_and_target_blob_store_coverage", func(t *testing.T) {
+		m := BackupManifest{
+			Format:    BackupFormatV1,
+			Mode:      BackupModeMetadataOnly,
+			CreatedAt: time.Now().UTC(),
+			Tables:    tables,
+			Blobs:     []BackupBlobManifest{},
+		}
+		raw, _ := json.Marshal(m)
+		entries := append(append([]tarSpecEntry(nil), tableEntries...),
+			tarSpecEntry{Name: "manifest.json", Body: raw},
+		)
+		p := writeTestTarGz(t, entries)
+		v, err := verifyBackupArchive(p)
+		if err != nil {
+			t.Fatalf("verifyBackupArchive(metadata_only): %v", err)
+		}
+		if v.EffectiveMode != BackupModeMetadataOnly {
+			t.Fatalf("EffectiveMode = %q, want %q", v.EffectiveMode, BackupModeMetadataOnly)
+		}
+
+		// Target store missing poster -> fail fast with ErrMissingRequiredBlobs!
+		dstStore := blob.NewMemoryStore()
+		if _, _, err := dstStore.Put(ctx, bytes.NewReader(extSubData)); err != nil {
+			t.Fatalf("Put extSub: %v", err)
+		}
+		if _, err := verifyTargetBlobCoverage(ctx, dstStore, v.RequiredBlobRefs, v.RebuildableBlobRefs); !errors.Is(err, ErrMissingRequiredBlobs) {
+			t.Fatalf("expected ErrMissingRequiredBlobs when target store lacks poster, got %v", err)
+		}
+
+		// Add required poster -> succeeds, reporting the 2 missing rebuildable artifacts with named remediations.
+		if _, _, err := dstStore.Put(ctx, bytes.NewReader(posterData)); err != nil {
+			t.Fatalf("Put poster: %v", err)
+		}
+		missingReb, err := verifyTargetBlobCoverage(ctx, dstStore, v.RequiredBlobRefs, v.RebuildableBlobRefs)
+		if err != nil {
+			t.Fatalf("verifyTargetBlobCoverage(required present): %v", err)
+		}
+		if len(missingReb) != 2 {
+			t.Fatalf("expected 2 missing rebuildable obligations, got %+v", missingReb)
+		}
+	})
+
+	t.Run("metadata_only_with_embedded_blobs_rejected", func(t *testing.T) {
+		m := BackupManifest{
+			Format:    BackupFormatV1,
+			Mode:      BackupModeMetadataOnly,
+			CreatedAt: time.Now().UTC(),
+			Tables:    tables,
+			Blobs: []BackupBlobManifest{
+				{Key: posterKey, Size: int64(len(posterData)), SHA256: posterKey},
+			},
+		}
+		raw, _ := json.Marshal(m)
+		entries := append(append([]tarSpecEntry(nil), tableEntries...),
+			tarSpecEntry{Name: "blobs/" + posterKey, Body: posterData},
+			tarSpecEntry{Name: "manifest.json", Body: raw},
+		)
+		p := writeTestTarGz(t, entries)
+		if _, err := VerifyArchive(p); err == nil || !strings.Contains(err.Error(), "metadata_only") {
+			t.Fatalf("expected metadata_only inconsistency error, got %v", err)
+		}
+	})
 }
 
 func TestBackupRestoreCLIValidation(t *testing.T) {
@@ -1100,5 +1445,250 @@ func TestPG17BackupRestoreRoundTrip(t *testing.T) {
 		Force:  true,
 	}); err != nil {
 		t.Fatalf("Restore with 0 users/0 libraries + 1 key ring row (force=true): %v", err)
+	}
+}
+
+func TestPG17BackupIncompleteFailsDegradedRebuildableAndRestoreDatasetGeneration(t *testing.T) {
+	dbURL := requirePG17TestURL(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	pool := resetCleanRoomDB(t, ctx, dbURL)
+	defer pool.Close()
+
+	// 1. Fresh DB gets a non-empty dataset generation via LoadDatasetGeneration
+	//    and remains idempotent across calls.
+	genInitial, err := LoadDatasetGeneration(ctx, pool)
+	if err != nil {
+		t.Fatalf("LoadDatasetGeneration(fresh): %v", err)
+	}
+	if genInitial == "" || !strings.HasPrefix(genInitial, "g1-") {
+		t.Fatalf("initial dataset generation = %q, want non-empty g1-*", genInitial)
+	}
+	genInitial2, err := LoadDatasetGeneration(ctx, pool)
+	if err != nil || genInitial2 != genInitial {
+		t.Fatalf("LoadDatasetGeneration(second) = (%q, %v), want (%q, nil)", genInitial2, err, genInitial)
+	}
+
+	srcBlobs, err := blob.NewLocalCAS(t.TempDir(), blob.WithMinGracePeriod(0))
+	if err != nil {
+		t.Fatalf("NewLocalCAS(src): %v", err)
+	}
+	putBlob := func(payload string) string {
+		t.Helper()
+		k, _, err := srcBlobs.Put(ctx, strings.NewReader(payload))
+		if err != nil {
+			t.Fatalf("Put: %v", err)
+		}
+		return k
+	}
+
+	posterAKey := putBlob("snapshot-A-custom-poster")
+	idxAKey := putBlob("snapshot-A-index-blob")
+
+	var userID, libID, itemAID, versionID, assetID int64
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO users (username, password_hash, role)
+		VALUES ('carol', '$2a$04$hashcarol', 'user')
+		RETURNING id
+	`).Scan(&userID); err != nil {
+		t.Fatalf("insert user: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO libraries (name, kind, storage_uri)
+		VALUES ('Movies', 'movie', '/media/movies')
+		RETURNING id
+	`).Scan(&libID); err != nil {
+		t.Fatalf("insert library: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO catalog_items (library_id, kind, canonical_key, title, sort_title)
+		VALUES ($1, 'movie', 'movie:alpha', 'Alpha', 'alpha')
+		RETURNING id
+	`, libID).Scan(&itemAID); err != nil {
+		t.Fatalf("insert item A: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO media_versions (item_id, label, is_default)
+		VALUES ($1, 'default', TRUE)
+		RETURNING id
+	`, itemAID).Scan(&versionID); err != nil {
+		t.Fatalf("insert version: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO media_assets (version_id, library_id, rel_path, file_size, mtime_ns, container, duration_ms, index_blob_key, index_version)
+		VALUES ($1, $2, 'Alpha.mkv', 1024, 1000, 'matroska', 60000, $3, 1)
+		RETURNING id
+	`, versionID, libID, idxAKey).Scan(&assetID); err != nil {
+		t.Fatalf("insert asset: %v", err)
+	}
+	artJSON, _ := json.Marshal(map[string]string{"poster": posterAKey})
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO catalog_metadata (item_id, overview, artwork)
+		VALUES ($1, 'Alpha overview', $2::jsonb)
+	`, itemAID, string(artJSON)); err != nil {
+		t.Fatalf("insert catalog_metadata: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO user_item_state (user_id, item_id, watched, position_ms, play_count)
+		VALUES ($1, $2, FALSE, 12000, 0)
+	`, userID, itemAID); err != nil {
+		t.Fatalf("insert user_item_state: %v", err)
+	}
+
+	// 2. Capture Snapshot A (full) + Metadata-only Snapshot A.
+	snapAPath := filepath.Join(t.TempDir(), "snap-a-full.tar.gz")
+	snapARes, err := Backup(ctx, pool, srcBlobs, BackupOptions{
+		OutPath:      snapAPath,
+		IncludeBlobs: true,
+	})
+	if err != nil {
+		t.Fatalf("Backup(snap A full): %v", err)
+	}
+	if snapARes.Manifest.Mode != BackupModeFull || snapARes.Manifest.Degraded || snapARes.Manifest.DatasetGeneration != genInitial {
+		t.Fatalf("unexpected snap A manifest: %+v", snapARes.Manifest)
+	}
+
+	metaOnlyPath := filepath.Join(t.TempDir(), "snap-a-meta.tar.gz")
+	metaRes, err := Backup(ctx, pool, nil, BackupOptions{
+		OutPath:      metaOnlyPath,
+		IncludeBlobs: false,
+	})
+	if err != nil {
+		t.Fatalf("Backup(snap A metadata_only): %v", err)
+	}
+	if metaRes.Manifest.Mode != BackupModeMetadataOnly || len(metaRes.Manifest.Blobs) != 0 {
+		t.Fatalf("unexpected metadata_only manifest: %+v", metaRes.Manifest)
+	}
+
+	// 3. Delete rebuildable index blob -> full backup succeeds as Degraded with named remediation.
+	if err := srcBlobs.Delete(ctx, idxAKey); err != nil {
+		t.Fatalf("Delete rebuildable idx: %v", err)
+	}
+	degradedPath := filepath.Join(t.TempDir(), "snap-a-degraded.tar.gz")
+	degradedRes, err := Backup(ctx, pool, srcBlobs, BackupOptions{
+		OutPath:      degradedPath,
+		IncludeBlobs: true,
+	})
+	if err != nil {
+		t.Fatalf("Backup(missing rebuildable only): %v", err)
+	}
+	if !degradedRes.Manifest.Degraded || len(degradedRes.Manifest.MissingRebuildable) != 1 ||
+		degradedRes.Manifest.MissingRebuildable[0].Key != idxAKey ||
+		degradedRes.Manifest.MissingRebuildable[0].Remediation != RemediationRebuildMediaIndex {
+		t.Fatalf("unexpected degraded manifest: %+v", degradedRes.Manifest)
+	}
+	if _, err := VerifyArchive(degradedPath); err != nil {
+		t.Fatalf("VerifyArchive(degraded): %v", err)
+	}
+
+	// 4. Delete required custom poster blob -> full backup MUST fail with ErrIncompleteBackup
+	//    and must not leave an archive behind.
+	if err := srcBlobs.Delete(ctx, posterAKey); err != nil {
+		t.Fatalf("Delete required poster: %v", err)
+	}
+	incompletePath := filepath.Join(t.TempDir(), "snap-a-incomplete.tar.gz")
+	if _, err := Backup(ctx, pool, srcBlobs, BackupOptions{
+		OutPath:      incompletePath,
+		IncludeBlobs: true,
+	}); !errors.Is(err, ErrIncompleteBackup) {
+		t.Fatalf("Backup(missing required poster) = %v, want ErrIncompleteBackup", err)
+	}
+	if _, err := os.Stat(incompletePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("incomplete archive should not exist on disk, stat err=%v", err)
+	}
+
+	// 5. Mutate DB after Snapshot A: add item B, change artwork and progress.
+	posterBKey := putBlob("mutated-poster-B")
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO catalog_items (library_id, kind, canonical_key, title, sort_title)
+		VALUES ($1, 'movie', 'movie:beta', 'Beta', 'beta')
+	`, libID); err != nil {
+		t.Fatalf("insert item B: %v", err)
+	}
+	artBJSON, _ := json.Marshal(map[string]string{"poster": posterBKey})
+	if _, err := pool.Exec(ctx, `
+		UPDATE catalog_metadata SET artwork = $2::jsonb WHERE item_id = $1
+	`, itemAID, string(artBJSON)); err != nil {
+		t.Fatalf("update artwork: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		UPDATE user_item_state SET position_ms = 55000, watched = TRUE WHERE user_id = $1 AND item_id = $2
+	`, userID, itemAID); err != nil {
+		t.Fatalf("update progress: %v", err)
+	}
+
+	// 6. Metadata-only restore against an empty target blob store must fail fast before mutating DB.
+	emptyBlobs, err := blob.NewLocalCAS(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalCAS(empty): %v", err)
+	}
+	if _, err := Restore(ctx, pool, emptyBlobs, RestoreOptions{
+		InPath: metaOnlyPath,
+		Force:  true,
+	}); !errors.Is(err, ErrMissingRequiredBlobs) {
+		t.Fatalf("metadata-only Restore with missing poster = %v, want ErrMissingRequiredBlobs", err)
+	}
+
+	// 7. Restore full Snapshot A with --force -> rotates DatasetGeneration, removes B, restores A's artwork & progress.
+	dstBlobs, err := blob.NewLocalCAS(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalCAS(dst): %v", err)
+	}
+	restored1, err := Restore(ctx, pool, dstBlobs, RestoreOptions{
+		InPath: snapAPath,
+		Force:  true,
+	})
+	if err != nil {
+		t.Fatalf("Restore(snap A): %v", err)
+	}
+	if restored1.DatasetGeneration == "" || restored1.DatasetGeneration == genInitial {
+		t.Fatalf("expected fresh DatasetGeneration != %q, got %q", genInitial, restored1.DatasetGeneration)
+	}
+	if gotGen, err := LoadDatasetGeneration(ctx, pool); err != nil || gotGen != restored1.DatasetGeneration {
+		t.Fatalf("LoadDatasetGeneration after restore = (%q, %v), want %q", gotGen, err, restored1.DatasetGeneration)
+	}
+
+	var itemCount int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM catalog_items`).Scan(&itemCount); err != nil || itemCount != 1 {
+		t.Fatalf("catalog_items count after restore = (%d, %v), want (1, nil) (item B must be absent)", itemCount, err)
+	}
+	var gotPoster string
+	if err := pool.QueryRow(ctx, `SELECT artwork->>'poster' FROM catalog_metadata WHERE item_id = $1`, itemAID).Scan(&gotPoster); err != nil || gotPoster != posterAKey {
+		t.Fatalf("restored poster = (%q, %v), want %q", gotPoster, err, posterAKey)
+	}
+	var gotPos int64
+	var gotWatched bool
+	if err := pool.QueryRow(ctx, `SELECT position_ms, watched FROM user_item_state WHERE user_id = $1 AND item_id = $2`, userID, itemAID).Scan(&gotPos, &gotWatched); err != nil || gotPos != 12000 || gotWatched {
+		t.Fatalf("restored progress = (%d, %v, %v), want (12000, false, nil)", gotPos, gotWatched, err)
+	}
+
+	// 8. Restoring the same snapshot a second time allocates yet another distinct DatasetGeneration.
+	restored2, err := Restore(ctx, pool, dstBlobs, RestoreOptions{
+		InPath: snapAPath,
+		Force:  true,
+	})
+	if err != nil {
+		t.Fatalf("Restore(snap A second time): %v", err)
+	}
+	if restored2.DatasetGeneration == "" || restored2.DatasetGeneration == restored1.DatasetGeneration {
+		t.Fatalf("expected distinct DatasetGeneration on second restore, got %q (prev %q)", restored2.DatasetGeneration, restored1.DatasetGeneration)
+	}
+
+	// 9. Fresh migrated DB with auto-seeded dataset_generation is still accepted by Restore(..., Force: false).
+	pool2 := resetCleanRoomDB(t, ctx, dbURL)
+	defer pool2.Close()
+	if _, err := LoadDatasetGeneration(ctx, pool2); err != nil {
+		t.Fatalf("LoadDatasetGeneration(fresh pool2): %v", err)
+	}
+	dstBlobs2, err := blob.NewLocalCAS(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalCAS(dst2): %v", err)
+	}
+	if _, err := Restore(ctx, pool2, dstBlobs2, RestoreOptions{
+		InPath: snapAPath,
+		Force:  false,
+	}); err != nil {
+		t.Fatalf("Restore into fresh DB with auto-seeded dataset_generation (Force=false): %v", err)
 	}
 }

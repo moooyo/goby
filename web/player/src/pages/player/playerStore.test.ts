@@ -4,6 +4,8 @@ import type {
   ItemDetail,
   ItemSummary,
   PlaybackSessionRequest,
+  PlaybackStopRequest,
+  PlaybackProgressRequest,
   PlaybackSessionResponse,
   RenditionInfo,
 } from '../../lib/api.ts';
@@ -149,6 +151,7 @@ function makeEpisodeSummary(id: number, seasonNum: number, epNum: number): ItemS
 
 function makeSession(overrides: Partial<PlaybackSessionResponse> = {}): PlaybackSessionResponse {
   return {
+    playback_id: '1200000000000', intent_revision: 1, plan_revision: 1,
     session_id: 1,
     item_id: 101,
     asset_id: 501,
@@ -825,7 +828,7 @@ test('PlayerController coordinates transport state, buffering debounce, heartbea
   assert.equal(harness.stateChangedCount(), 2);
 
   // Video ended reports stop once; subsequent flushProgressOnUnload is a no-op.
-  controller.onVideoEnded();
+  controller.onVideoEnded(2400);
   await flushMicrotasks();
   assert.equal(controller.getSnapshot().ended, true);
   assert.equal(harness.stopCalls.length, 1);
@@ -1045,3 +1048,87 @@ test('PlayerController preserves BIF fetch across same-asset renegotiation and r
   controller.dispose();
 });
 
+
+
+test('early duration collapse is not completion and stop fences queued seek progress', async () => {
+  const h = createHarness();
+  const c = h.controller;
+  c.loadMedia({ itemId: 101, restart: true });
+  await flushMicrotasks();
+  c.onVideoPlaying();
+  c.onVideoSeeked(2000, false, false);
+  c.onVideoDurationChange(2000);
+  c.onVideoEnded();
+  h.clock.advance(8000);
+  assert.equal(c.getSnapshot().ended, false);
+  assert.equal(c.getSnapshot().phase, 'error');
+  assert.equal(h.progressCalls.length, 0);
+  assert.equal(h.stopCalls.length, 1);
+  assert.equal(h.stopCalls[0]!.duration_ms, 2400000);
+  assert.equal(h.stopCalls[0]!.position_ms, 2000);
+  c.dispose();
+});
+
+test('natural completion cancels queued progress and ignores late pause', async () => {
+  const h = createHarness();
+  const c = h.controller;
+  c.loadMedia({ itemId: 101, restart: true });
+  await flushMicrotasks();
+  c.onVideoPlaying();
+  c.onVideoSeeked(2399980, false, false);
+  c.onVideoEnded();
+  c.onVideoPause();
+  h.clock.advance(8000);
+  assert.equal(c.getSnapshot().ended, true);
+  assert.equal(h.progressCalls.length, 0);
+  assert.equal(h.stopCalls.length, 1);
+  c.dispose();
+});
+
+
+test('presentation and stop use one sequence; retries reuse the entire terminal operation', async () => {
+  const progress: PlaybackProgressRequest[] = [];
+  const stops: PlaybackStopRequest[] = [];
+  const h = createHarness({ apiOverrides: {
+    reportProgress: async (payload) => { progress.push(payload); },
+    reportStop: async (payload) => {
+      stops.push(payload);
+      if (stops.length === 1) throw new Error('response lost');
+      return { item_id: 101, watched: true, position_ms: 0, play_count: 1, favorite: false, last_played_unix: 1 };
+    },
+  } });
+  const c = h.controller;
+  c.loadMedia({ itemId: 101, restart: false });
+  await flushMicrotasks();
+  const epoch = c.getSnapshot().sessionEpoch;
+  c.confirmPresentation(epoch - 1);
+  assert.equal(progress.length, 0);
+  c.confirmPresentation(epoch);
+  c.confirmPresentation(epoch);
+  assert.equal(progress.length, 1);
+  c.onVideoEnded(2400);
+  await flushMicrotasks();
+  h.clock.advance(250);
+  await flushMicrotasks();
+  assert.equal(stops.length, 2);
+  assert.deepEqual(stops[0], stops[1]);
+  assert.equal(stops[0]!.reason, 'completed');
+  assert.equal(stops[0]!.event_seq, progress[0]!.event_seq + 1);
+  assert.equal(stops[0]!.playback_id, progress[0]!.playback_id);
+  c.dispose();
+});
+
+test('plan mismatch refresh is bounded and retains the playback instance', async () => {
+  const h = createHarness();
+  const c = h.controller;
+  c.loadMedia({ itemId: 101, restart: false });
+  await flushMicrotasks();
+  const first = c.getSnapshot();
+  assert.equal(c.handleNativeError(first.sessionEpoch, 'grid changed', { httpStatus: 409 }), 'renegotiating');
+  await flushMicrotasks();
+  assert.equal(h.sessionCalls[1]!.req.playback_id, first.session!.playback_id);
+  assert.equal(h.sessionCalls[1]!.req.intent_revision, 2);
+  assert.equal(c.handleNativeError(c.getSnapshot().sessionEpoch, 'grid changed', { httpStatus: 409 }), 'error');
+  assert.equal(h.sessionCalls.length, 2);
+  c.dispose();
+});

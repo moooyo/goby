@@ -480,7 +480,7 @@ func TestChaosDST_MultiNodeCrashAndNonStickyLB(t *testing.T) {
 	verifiedSegments := make(map[int]bool)
 	for _, nodeIdx := range surviving {
 		initKey := segcache.SegmentKey{
-			AssetID: assetID, MediaRevision: mediaRev, ProfileHash: profileHash, Track: track, Index: -1,
+			Timeline: segcache.Timeline{GridMS: gridMS}, AssetID: assetID, MediaRevision: mediaRev, ProfileHash: profileHash, Track: track, Index: -1,
 		}
 		if gotInit, gerr := segCaches[nodeIdx].Get(ctx, initKey); gerr == nil {
 			if !bytes.Equal(gotInit, chaosCanonicalInit(assetID)) {
@@ -489,7 +489,7 @@ func TestChaosDST_MultiNodeCrashAndNonStickyLB(t *testing.T) {
 		}
 		for segIdx := 0; segIdx < numSegs; segIdx++ {
 			k := segcache.SegmentKey{
-				AssetID: assetID, MediaRevision: mediaRev, ProfileHash: profileHash, Track: track, Index: segIdx,
+				Timeline: segcache.Timeline{GridMS: gridMS}, AssetID: assetID, MediaRevision: mediaRev, ProfileHash: profileHash, Track: track, Index: segIdx,
 			}
 			got, gerr := segCaches[nodeIdx].Get(ctx, k)
 			if gerr != nil {
@@ -1167,11 +1167,11 @@ func TestChaosDST_EventBusReorderDropAndCorruptIndexFallback(t *testing.T) {
 			TicketSecret:  testTicketSecret,
 			SegCacheMaxMB: 16,
 		}, Dependencies{
-			Bus:            faultBus,
-			Blobs:          blobStore,
-			IdentityRepo:   idRepo,
-			IdentityOpts:   []identity.Option{identity.WithBcryptCost(bcrypt.MinCost)},
-			PlaystateStore: psStore,
+			Bus:               faultBus,
+			Blobs:             blobStore,
+			IdentityRepo:      idRepo,
+			IdentityOpts:      []identity.Option{identity.WithBcryptCost(bcrypt.MinCost)},
+			PlaystateStore:    psStore,
 			JobQueue:          jobQueue,
 			AssetResolver:     resolver,
 			MediaIndexBuilder: testGoMediaIndexBuilder{},

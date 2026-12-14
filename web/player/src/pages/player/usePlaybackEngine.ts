@@ -105,6 +105,16 @@ export function usePlaybackEngine({
       return;
     }
 
+    let frame: number | undefined;
+    const confirm = () => controller.confirmPresentation(attachEpoch);
+    const onPlaying = () => {
+      if (!video.videoWidth || typeof video.requestVideoFrameCallback !== 'function') {
+        confirm();
+      } else {
+        frame = video.requestVideoFrameCallback(confirm);
+      }
+    };
+    video.addEventListener('playing', onPlaying, { once: true });
     const useHls = isHlsStream(session, resolvedUrl);
     let nativeOwnsInitialSeek = false;
 
@@ -190,6 +200,8 @@ export function usePlaybackEngine({
     }
 
     return () => {
+      video.removeEventListener('playing', onPlaying);
+      if (frame !== undefined) video.cancelVideoFrameCallback(frame);
       video.removeEventListener('loadedmetadata', onLoadedMetadata);
       if (nativePlayer) {
         controller.unregisterNativePlayer(nativePlayer);

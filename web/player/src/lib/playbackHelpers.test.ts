@@ -12,6 +12,7 @@ import {
 
 function makeSession(overrides: Partial<PlaybackSessionResponse> = {}): PlaybackSessionResponse {
   return {
+    playback_id: '1200000000000', intent_revision: 1, plan_revision: 1,
     session_id: 1,
     item_id: 10,
     asset_id: 100,

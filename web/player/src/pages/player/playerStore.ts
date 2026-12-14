@@ -3,6 +3,7 @@ import {
   type ItemDetail,
   type ItemSummary,
   type PlaybackSessionResponse,
+  type PlaybackStopRequest,
   type RenditionInfo,
 } from '../../lib/api.ts';
 import { BifThumbnailCache, parseBif } from '../../lib/bif.ts';
@@ -306,8 +307,16 @@ export class PlayerController {
   private resumeTargetMs: number | undefined = undefined;
   private latestPosMs = 0;
   private latestDurMs = 0;
+  private createOp = '';
+  private intentRevision = 0;
+  private eventSeq = 0;
+  private presented = false;
+  private directFailed = false;
+  private planRefreshUsed = false;
+  private rejectedWasm = new Set<string>();
   private activeSession: PlaybackSessionResponse | null = null;
-  private ticketRefreshedSessionId: number | null = null;
+  private refreshedGrant: string | null = null;
+  private observedDurationMs = 0;
   private stopped = false;
   private unloadFlushed = false;
 
@@ -338,6 +347,20 @@ export class PlayerController {
   readonly getLatestPositionMs = (): number => this.latestPosMs;
 
   readonly getLatestDurationMs = (): number => this.latestDurMs;
+
+  toPresentationMs(elementSec: number): number {
+    const logical = secondsToMs(elementSec) - (this.activeSession?.native_stream?.preroll_ms ?? 0);
+    return Math.max(0, Math.min(logical, this.latestDurMs || Number.MAX_SAFE_INTEGER));
+  }
+
+  toElementSec(logicalMs: number): number {
+    const position = Math.min(this.latestDurMs || Number.MAX_SAFE_INTEGER, Math.max(0, logicalMs));
+    return (position + (this.activeSession?.native_stream?.preroll_ms ?? 0)) / 1000;
+  }
+
+  toSourceMs(logicalMs: number): number {
+    return logicalMs + (this.activeSession?.source_start_ms ?? 0);
+  }
 
   getResumeTargetMs(): number | undefined {
     return this.resumeTargetMs;
@@ -404,7 +427,12 @@ export class PlayerController {
     this.latestPosMs = 0;
     this.latestDurMs = 0;
     this.activeSession = null;
-    this.ticketRefreshedSessionId = null;
+    this.directFailed = false;
+    this.planRefreshUsed = false;
+    this.rejectedWasm.clear();
+    this.createOp = '';
+    this.refreshedGrant = null;
+    this.observedDurationMs = 0;
     this.stopped = false;
     this.unloadFlushed = false;
 
@@ -793,9 +821,7 @@ export class PlayerController {
     if (epoch !== this.state.sessionEpoch) return;
     const patch: MutableStatePatch = {};
     if (Number.isFinite(durationSec) && durationSec > 0) {
-      const durMs = secondsToMs(durationSec);
-      this.latestDurMs = durMs;
-      patch.durationMs = durMs;
+      this.onVideoDurationChange(secondsToMs(durationSec));
     }
     if (videoHeight > 0) {
       patch.videoHeightPx = videoHeight;
@@ -822,10 +848,27 @@ export class PlayerController {
     this.patchState(patch);
   }
 
+  private recoverPlan(session: PlaybackSessionResponse, detail?: { httpStatus?: number; code?: string }): boolean {
+    if (detail?.code === 'wasm_decode_failed') {
+      const idx = this.state.selectedAudioIdx ?? session.selected_audio_idx;
+      const codec = session.audio_tracks.find((track) => track.index === idx)?.codec.toLowerCase();
+      if (!codec || this.rejectedWasm.has(codec)) return false;
+      this.rejectedWasm.add(codec);
+      this.patchState({ negotiatedAudioIdx: idx });
+    } else if ((detail?.httpStatus === 409 || detail?.httpStatus === 404) && !this.planRefreshUsed) {
+      this.planRefreshUsed = true;
+    } else {
+      return false;
+    }
+    this.resumeTargetMs = this.latestPosMs;
+    this.startNegotiation(true);
+    return true;
+  }
+
   handleNativeFallback(
     epoch: number,
     reason: string,
-    detail: { readonly httpStatus?: number } | undefined,
+    detail: { readonly httpStatus?: number; readonly code?: string } | undefined,
     supportsNativeHls: boolean,
   ): NativeFallbackOutcome {
     if (epoch !== this.state.sessionEpoch || !this.state.session) {
@@ -835,15 +878,16 @@ export class PlayerController {
     this.nativePlayerEpoch = -1;
 
     const session = this.state.session;
+    if (this.recoverPlan(session, detail)) return 'renegotiating';
     if (
       shouldRefreshExpiredPlaybackSession({
         httpStatus: detail?.httpStatus,
         expiresAtUnixMs: session.expires_at_unix_ms,
-        alreadyRefreshed: this.ticketRefreshedSessionId === session.session_id,
+        alreadyRefreshed: this.refreshedGrant === session.ticket,
         nowMs: this.deps.now(),
       })
     ) {
-      this.ticketRefreshedSessionId = session.session_id;
+      this.refreshedGrant = session.ticket;
       this.resumeTargetMs = this.latestPosMs > 0 ? this.latestPosMs : session.position_ms;
       this.startNegotiation(true);
       return 'renegotiating';
@@ -875,7 +919,7 @@ export class PlayerController {
   handleNativeError(
     epoch: number,
     message: string,
-    detail?: { readonly httpStatus?: number },
+    detail?: { readonly httpStatus?: number; readonly code?: string },
   ): 'renegotiating' | 'error' | 'ignored' {
     if (epoch !== this.state.sessionEpoch || !this.state.session) {
       return 'ignored';
@@ -884,15 +928,16 @@ export class PlayerController {
     this.nativePlayerEpoch = -1;
 
     const session = this.state.session;
+    if (this.recoverPlan(session, detail)) return 'renegotiating';
     if (
       shouldRefreshExpiredPlaybackSession({
         httpStatus: detail?.httpStatus,
         expiresAtUnixMs: session.expires_at_unix_ms,
-        alreadyRefreshed: this.ticketRefreshedSessionId === session.session_id,
+        alreadyRefreshed: this.refreshedGrant === session.ticket,
         nowMs: this.deps.now(),
       })
     ) {
-      this.ticketRefreshedSessionId = session.session_id;
+      this.refreshedGrant = session.ticket;
       this.resumeTargetMs = this.latestPosMs > 0 ? this.latestPosMs : session.position_ms;
       this.startNegotiation(true);
       return 'renegotiating';
@@ -905,6 +950,12 @@ export class PlayerController {
   handleVideoElementError(epoch: number, mediaError: VideoMediaErrorLike | null | undefined): void {
     this.clearBuffering();
     if (epoch !== this.state.sessionEpoch || !this.state.session) return;
+    if (this.state.session.tier === 'direct_play' && !this.directFailed &&
+        (mediaError?.code === 3 || mediaError?.code === 4) && this.deps.supportsMseHls()) {
+      this.directFailed = true;
+      this.requestRenegotiate();
+      return;
+    }
     this.setError(formatVideoMediaError(mediaError));
   }
 
@@ -926,7 +977,29 @@ export class PlayerController {
     }, BUFFERING_DEBOUNCE_MS);
   }
 
+  confirmPresentation(epoch: number): void {
+    const session = this.activeSession;
+    if (!session || this.stopped || this.presented || this.state.sessionEpoch !== epoch ||
+        this.state.sessionAttachedEpoch !== epoch || this.state.error) return;
+    this.presented = true;
+    void this.deps.api.reportProgress({ ...this.nextEvent(session), paused: false }).catch(() => undefined);
+  }
+
+  private nextEvent(session: PlaybackSessionResponse) {
+    return {
+      item_id: session.item_id, asset_id: session.asset_id, tier: session.tier,
+      playback_id: session.playback_id, intent_revision: session.intent_revision,
+      plan_revision: session.plan_revision, event_seq: ++this.eventSeq,
+      position_ms: this.latestPosMs, presented: this.presented,
+    };
+  }
+
   onVideoPlay(): void {
+    if (this.stopped && this.state.ended) {
+      this.resumeTargetMs = 0;
+      this.startNegotiation(true);
+      return;
+    }
     const patch: MutableStatePatch = { paused: false, ended: false };
     if (this.state.phase === 'attaching') {
       patch.phase = 'ready';
@@ -936,16 +1009,14 @@ export class PlayerController {
   }
 
   onVideoPause(): void {
+    if (this.stopped) return;
     this.clearBuffering();
     this.patchState({ paused: true });
     const session = this.state.session;
     if (session) {
       void this.deps.api
         .reportProgress({
-          item_id: session.item_id,
-          asset_id: session.asset_id,
-          tier: session.tier,
-          position_ms: this.latestPosMs,
+          ...this.nextEvent(session),
           paused: true,
         })
         .catch(() => undefined);
@@ -978,9 +1049,12 @@ export class PlayerController {
 
   onVideoDurationChange(durationMs: number): void {
     if (Number.isFinite(durationMs) && durationMs > 0) {
-      const safe = Math.round(durationMs);
-      this.latestDurMs = safe;
-      this.patchState({ durationMs: safe });
+      this.observedDurationMs = Math.max(0, Math.round(durationMs) - (this.activeSession?.native_stream?.preroll_ms ?? 0));
+      // A truncated MediaSource can shorten element.duration before firing ended.
+      if (!this.activeSession?.duration_ms) {
+        this.latestDurMs = this.observedDurationMs;
+        this.patchState({ durationMs: this.latestDurMs });
+      }
     }
   }
 
@@ -1002,7 +1076,7 @@ export class PlayerController {
       this.patchState({ ended: false });
     }
     const targetSession = this.state.session;
-    if (!targetSession) return;
+    if (!targetSession || this.stopped || isEnded) return;
 
     const capturedSessionEpoch = this.state.sessionEpoch;
     if (this.seekedProgressTimer !== null) {
@@ -1013,18 +1087,26 @@ export class PlayerController {
       if (this.state.sessionEpoch !== capturedSessionEpoch) return;
       void this.deps.api
         .reportProgress({
-          item_id: targetSession.item_id,
-          asset_id: targetSession.asset_id,
-          tier: targetSession.tier,
-          position_ms: this.latestPosMs,
+          ...this.nextEvent(targetSession),
           paused: getPaused ? getPaused() : isPaused,
         })
         .catch(() => undefined);
     }, SEEKED_PROGRESS_DEBOUNCE_MS);
   }
 
-  onVideoEnded(): void {
+  onVideoEnded(elementTimeSec?: number): void {
+    if (this.stopped || !this.activeSession) return;
     this.clearBuffering();
+    const duration = this.activeSession.duration_ms;
+    const last = elementTimeSec === undefined ? this.latestPosMs : this.toPresentationMs(elementTimeSec);
+    const tolerance = Math.min(500, Math.ceil(duration * 0.02));
+    if (this.state.error || !duration || last + tolerance < duration ||
+        (this.observedDurationMs > 0 && this.observedDurationMs + tolerance < duration)) {
+      this.recordPositionMs(last);
+      this.setError(this.state.error || 'Playback ended before the expected end of this item.');
+      this.sendStopOnce();
+      return;
+    }
     this.patchState({ paused: true, ended: true });
     this.recordPositionMs(this.latestDurMs);
     this.sendStopOnce();
@@ -1116,17 +1198,34 @@ export class PlayerController {
     const active = this.activeSession;
     if (!active) return;
     this.stopped = true;
-    const finalPos = this.latestPosMs;
-    const finalDur = this.latestDurMs || active.duration_ms;
-    void this.deps.api
-      .reportStop({
-        item_id: active.item_id,
-        position_ms: finalPos,
-        duration_ms: finalDur,
-      })
-      .then(() => this.callbacks.onStateChanged?.())
-      .catch(() => undefined);
+    this.stopHeartbeat();
+    if (this.seekedProgressTimer !== null) {
+      this.deps.clearTimeout(this.seekedProgressTimer);
+      this.seekedProgressTimer = null;
+    }
+    const event: PlaybackStopRequest = {
+      ...this.nextEvent(active),
+      terminal_op_id: `${active.playback_id}:${this.eventSeq}`,
+      reason: this.state.error ? 'error' : !this.presented ? 'aborted' : this.state.ended ? 'completed' : 'normal',
+      duration_ms: active.duration_ms,
+    };
+    void this.commitStop(event);
   };
+
+  private async commitStop(event: PlaybackStopRequest): Promise<void> {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        await this.deps.api.reportStop(event);
+      } catch (err) {
+        const status = (err as { status?: number } | null)?.status;
+        if (attempt === 2 || (status && status < 500 && status !== 429)) return;
+        await new Promise<void>((resolve) => this.deps.setTimeout(resolve, 250 * 2 ** attempt));
+        continue;
+      }
+      this.callbacks.onStateChanged?.();
+      return;
+    }
+  }
 
   readonly flushProgressOnUnload = (): void => {
     if (this.unloadFlushed || this.stopped) return;
@@ -1134,10 +1233,7 @@ export class PlayerController {
     if (!active) return;
     this.unloadFlushed = true;
     this.deps.api.reportProgressKeepalive({
-      item_id: active.item_id,
-      asset_id: active.asset_id,
-      tier: active.tier,
-      position_ms: this.latestPosMs,
+      ...this.nextEvent(active),
       paused: true,
     });
   };
@@ -1221,6 +1317,14 @@ export class PlayerController {
     const controller = new AbortController();
     this.sessionAbort = controller;
     const nextSessionEpoch = this.state.sessionEpoch + 1;
+    if (this.stopped || !this.createOp) {
+      this.activeSession = null;
+      this.createOp = Array.from(crypto.getRandomValues(new Uint32Array(4)), (v) => v.toString(16).padStart(8, '0')).join('');
+      this.intentRevision = 0;
+      this.eventSeq = 0;
+      this.presented = false;
+    }
+    const intent = ++this.intentRevision;
     this.stopped = false;
     this.unloadFlushed = false;
 
@@ -1244,6 +1348,10 @@ export class PlayerController {
       maxBitrateBps: this.state.qualityCap?.bitrateBps,
     });
 
+    if (this.directFailed) capability.prefer_cmaf_hls = true;
+    if (this.rejectedWasm.size && capability.client_wasm_audio_codecs) {
+      capability.client_wasm_audio_codecs = capability.client_wasm_audio_codecs.filter((name) => !this.rejectedWasm.has(name));
+    }
     const preferredSubIdx = resolveRequestedSubIdx({
       selectedSubIdx: this.state.selectedSubIdx,
       subPreferenceTouched: this.subPreferenceTouched,
@@ -1256,6 +1364,11 @@ export class PlayerController {
       .startPlaybackSession(
         {
           item_id: target.itemId,
+          selection: target.assetId ? 'asset' : 'auto',
+          require_subtitle: this.userSubTouched && preferredSubIdx !== undefined && preferredSubIdx >= 0,
+          create_op_id: this.activeSession ? undefined : this.createOp,
+          playback_id: this.activeSession?.playback_id,
+          intent_revision: intent,
           asset_id: target.assetId,
           preferred_audio_idx: this.state.negotiatedAudioIdx,
           preferred_sub_idx: preferredSubIdx,
@@ -1285,6 +1398,9 @@ export class PlayerController {
     target: PlayerMediaTarget,
     sessionEpoch: number,
   ): void {
+    // Preference resolution below may immediately issue another plan request.
+    this.activeSession = resp;
+    this.intentRevision = Math.max(this.intentRevision, resp.intent_revision);
     let preferredHotAudioIdx: number | undefined;
     let prefAudioNeedsRenegotiation = false;
     let subNeedsRenegotiation = false;
@@ -1375,7 +1491,7 @@ export class PlayerController {
       return;
     }
 
-    this.activeSession = resp;
+    this.observedDurationMs = 0;
     this.pendingInitialAudioTrackIdx = preferredHotAudioIdx;
     this.latestPosMs = resp.position_ms;
     this.latestDurMs = resp.duration_ms;
@@ -1491,10 +1607,7 @@ export class PlayerController {
       if (!playing) return;
       void this.deps.api
         .reportProgress({
-          item_id: session.item_id,
-          asset_id: session.asset_id,
-          tier: session.tier,
-          position_ms: this.latestPosMs,
+          ...this.nextEvent(session),
           paused: false,
         })
         .catch(() => undefined);

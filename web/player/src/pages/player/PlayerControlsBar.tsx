@@ -16,6 +16,7 @@ interface PlayerScrubberProps {
   isChromeHidden: boolean;
   durationMs: number;
   sessionDurationMs?: number;
+  prerollMs: number;
   effectiveDurationMs: number;
   scrubPreview: ScrubPreviewState | null;
   chapters: readonly MarkerDTO[];
@@ -35,6 +36,7 @@ const PlayerScrubber = memo(function PlayerScrubber({
   isChromeHidden,
   durationMs,
   sessionDurationMs,
+  prerollMs,
   effectiveDurationMs,
   scrubPreview,
   chapters,
@@ -78,7 +80,7 @@ const PlayerScrubber = memo(function PlayerScrubber({
       if (endSec === 0) {
         endSec = br.end(br.length - 1);
       }
-      const pct = Math.max(0, Math.min(100, Math.round((endSec * 1000 / effectiveDurationMs) * 1000) / 10));
+      const pct = Math.max(0, Math.min(100, Math.round(((endSec * 1000 - prerollMs) / effectiveDurationMs) * 1000) / 10));
       setBufferedPct((prev) => (Math.abs(prev - pct) < 0.2 ? prev : pct));
     };
     syncBuffered();
@@ -90,7 +92,7 @@ const PlayerScrubber = memo(function PlayerScrubber({
       video.removeEventListener('timeupdate', syncBuffered);
       video.removeEventListener('seeked', syncBuffered);
     };
-  }, [videoRef, isChromeHidden, scrubbingMs, effectiveDurationMs]);
+  }, [videoRef, isChromeHidden, scrubbingMs, effectiveDurationMs, prerollMs]);
 
   const displayedPositionMs = scrubbingMs ?? clockPositionMs;
   const totalMs = durationMs || sessionDurationMs || 0;
@@ -366,6 +368,7 @@ export const PlayerControlsBar = memo(function PlayerControlsBar({
         isChromeHidden={isChromeHidden}
         durationMs={durationMs}
         sessionDurationMs={session?.duration_ms}
+        prerollMs={session?.native_stream?.preroll_ms ?? 0}
         effectiveDurationMs={effectiveDurationMs}
         scrubPreview={scrubPreview}
         chapters={chapters}

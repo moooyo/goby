@@ -12,6 +12,12 @@ const DefaultDecisionLogCapacity = 256
 // DecisionTrace captures a structured, protocol-neutral audit record of one
 // playback.Plan decision for diagnostics and observability.
 type DecisionTrace struct {
+	ShadowAssetID    int64            `json:"shadow_asset_id,omitempty"`
+	ShadowTier       DeliveryTier     `json:"shadow_tier,omitempty"`
+	VideoAction      TrackAction      `json:"video_action,omitempty"`
+	AudioAction      TrackAction      `json:"audio_action,omitempty"`
+	GridDurationMS   int64            `json:"grid_duration_ms,omitempty"`
+	HasSubWindow     bool             `json:"has_sub_window,omitempty"`
 	Timestamp        time.Time        `json:"timestamp"`
 	Protocol         string           `json:"protocol"`
 	UserID           int64            `json:"user_id"`
@@ -181,6 +187,7 @@ func TraceFromPlan(
 		durUS = 0
 	}
 	trace := DecisionTrace{
+		VideoAction: plan.VideoAction, AudioAction: plan.AudioAction, GridDurationMS: plan.GridDurationMS, HasSubWindow: plan.HasSubWindow,
 		Timestamp:        ts,
 		Protocol:         protocol,
 		UserID:           userID,

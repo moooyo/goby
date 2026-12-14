@@ -75,7 +75,7 @@ func TestPrecomputedIndexBlobColdStartZeroStorageReads(t *testing.T) {
 		Signer: newTestSigner(t),
 		Assets: resolver,
 		Blobs:  blobStore,
-		OnIndexMiss: func(_ context.Context, _ AssetMeta) {
+		OnIndexMiss: func(_ context.Context, _ AssetMeta, _ []byte) {
 			missCalled.Add(1)
 		},
 	})
@@ -188,7 +188,10 @@ func TestCorruptIndexBlobFallsBackToStorageAndSelfHeals(t *testing.T) {
 		Assets:       resolver,
 		Blobs:        blobStore,
 		IndexBuilder: testGoMediaIndexBuilder{},
-		OnIndexMiss: func(_ context.Context, asset AssetMeta) {
+		OnIndexMiss: func(_ context.Context, asset AssetMeta, raw []byte) {
+			if _, _, err := cmaf.UnmarshalMultiAudioIndex(raw, asset.FileSize); err != nil {
+				t.Errorf("invalid repair payload: %v", err)
+			}
 			select {
 			case missCh <- asset:
 			default:

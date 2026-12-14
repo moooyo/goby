@@ -1687,3 +1687,797 @@ test('ManagedMediaSource destroy resets disableRemotePlayback and mid-playback f
     URL.revokeObjectURL = origRevokeObjectURL;
   }
 });
+
+test('E9: rapid seeks 8.1s -> 10.1s -> 1.1s back into buffered [0, 2) resumes orphaned lane at contiguous end 2.0s without re-fetching seg 0', async () => {
+  const origFetch = globalThis.fetch;
+  const origCreateObjectURL = URL.createObjectURL;
+  const origRevokeObjectURL = URL.revokeObjectURL;
+
+  URL.createObjectURL = () => 'blob:mock-e9-buffered-resume';
+  URL.revokeObjectURL = () => undefined;
+
+  const requestedUrls: string[] = [];
+  let releaseSeg1!: () => void;
+  let seg1Held = false;
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const urlStr = String(input);
+    requestedUrls.push(urlStr);
+    if (urlStr.includes('/init.mp4')) {
+      return makeStreamResponse(makeInitSegment(40));
+    }
+    if (urlStr.includes('/seg/0.m4s')) {
+      return makeStreamResponse(makeCmafFragment(0x40), {
+        'X-Goby-Cache': 'HIT',
+        'X-Goby-Seg-Index': '0',
+        'X-Goby-Seg-Count': '4',
+        'X-Goby-Seg-End-MS': '2000',
+      });
+    }
+    if (urlStr.includes('/seg/1.m4s') && !seg1Held) {
+      seg1Held = true;
+      // Hold initial seg 1 in flight while the user triggers rapid seeks.
+      await new Promise<void>((resolve, reject) => {
+        releaseSeg1 = resolve;
+        init?.signal?.addEventListener('abort', () => {
+          reject(new DOMException('Aborted', 'AbortError'));
+        });
+      });
+    }
+    if (urlStr.includes('at.m4s?from_ms=')) {
+      const m = /from_ms=(\d+)/.exec(urlStr);
+      const ms = Number(m![1]);
+      if (ms > 6000) {
+        // Hold unbuffered 8.1s seek in flight until aborted by rapid 10.1s seek.
+        await new Promise<void>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            reject(new DOMException('Aborted', 'AbortError'));
+          });
+        });
+      }
+      const idx = Math.floor(ms / 2000);
+      return makeStreamResponse(makeCmafFragment(0x40 + idx), {
+        'X-Goby-Cache': 'HIT',
+        'X-Goby-Seg-Index': String(idx),
+        'X-Goby-Seg-Count': '4',
+        'X-Goby-Seg-End-MS': String((idx + 1) * 2000),
+      });
+    }
+    const match = /\/seg\/(\d+)\.m4s/.exec(urlStr);
+    const idx = Number(match![1]);
+    return makeStreamResponse(makeCmafFragment(0x40 + idx), {
+      'X-Goby-Cache': 'HIT',
+      'X-Goby-Seg-Index': String(idx),
+      'X-Goby-Seg-Count': '4',
+      'X-Goby-Seg-End-MS': String((idx + 1) * 2000),
+    });
+  }) as typeof fetch;
+
+  try {
+    const video = new MockVideoElement();
+    const { engine, getMediaSource } = makeEngine();
+    const manifest: NativeStreamManifestDTO = {
+      duration_ms: 8000,
+      grid_duration_ms: 2000,
+      video: {
+        codec: 'avc1.640028',
+        init_url: '/media/v1/assets/40/remux/video/init.mp4?ticket=t',
+        segment_url_template: '/media/v1/assets/40/remux/video/seg/{index}.m4s?ticket=t',
+        seek_url_template: '/media/v1/assets/40/remux/video/seg/at.m4s?from_ms={ms}&ticket=t',
+      },
+    };
+    const player = new NativeMediaFramePlayer(
+      {
+        video: video as unknown as HTMLVideoElement,
+        manifest,
+        resolveUrl: (p) => `http://localhost${p}`,
+        rapidSeekDebounceMs: 40,
+      },
+      engine,
+    );
+
+    player.attach();
+    const ms = getMediaSource();
+    ms.triggerSourceOpen();
+    await waitFor(() => seg1Held, 2000);
+
+    const sb = ms.sourceBuffers[0]!;
+    // Only [0, 2) is buffered (plus an unrelated distant island [10, 12] to verify we pick [0, 2)'s end, not 12!).
+    sb.ranges = [[0, 2], [10, 12]];
+
+    // Rapid sequence from E9: 8.1s (commits) -> 10.1s (rapid burst: aborts in-flight + starts debounce) -> 1.1s (buffered!).
+    video.currentTime = 8.1;
+    video.dispatchEvent(new Event('seeking'));
+    video.currentTime = 10.1;
+    video.dispatchEvent(new Event('seeking'));
+    video.currentTime = 1.1;
+    video.dispatchEvent(new Event('seeking'));
+
+    // Resumed lane must pull from contiguous end 2.0s (2000ms -> seg 1, then seg 2, seg 3 -> EOS)
+    // WITHOUT re-fetching seg 0!
+    await waitFor(() => ms.ended, 2000);
+    assert.equal(
+      requestedUrls.filter((u) => u.includes('/seg/0.m4s')).length,
+      1,
+      `seg 0 must not be fetched again on buffered resume, got ${JSON.stringify(requestedUrls)}`,
+    );
+    assert.ok(
+      requestedUrls.some((u) => u.includes('from_ms=2000') || u.includes('/seg/2.m4s')),
+      `expected resume from contiguous buffer end 2.0s, got ${JSON.stringify(requestedUrls)}`,
+    );
+    releaseSeg1?.();
+    player.destroy();
+  } finally {
+    globalThis.fetch = origFetch;
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
+  }
+});
+
+test('E10: in-range 404 on segment 1 of 8s dual-track stream aborts sibling, fires error, and never calls endOfStream', async () => {
+  const origFetch = globalThis.fetch;
+  const origCreateObjectURL = URL.createObjectURL;
+  const origRevokeObjectURL = URL.revokeObjectURL;
+
+  URL.createObjectURL = () => 'blob:mock-e10-404';
+  URL.revokeObjectURL = () => undefined;
+
+  let errorStatus: number | undefined;
+  let audioAborted = false;
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const urlStr = String(input);
+    if (urlStr.includes('/init.mp4')) {
+      return makeStreamResponse(makeInitSegment(41));
+    }
+    if (urlStr.includes('/video/seg/0.m4s')) {
+      return makeStreamResponse(makeCmafFragment(0x41), {
+        'X-Goby-Seg-Index': '0',
+        'X-Goby-Seg-Count': '4',
+        'X-Goby-Seg-End-MS': '2000',
+      });
+    }
+    if (urlStr.includes('/video/seg/1.m4s')) {
+      return new Response('missing seg 1', { status: 404 });
+    }
+    if (urlStr.includes('/audio/seg/0.m4s')) {
+      return makeStreamResponse(makeCmafFragment(0x42), {
+        'X-Goby-Seg-Index': '0',
+        'X-Goby-Seg-Count': '4',
+        'X-Goby-Seg-End-MS': '2000',
+      });
+    }
+    return await new Promise<Response>((_res, rej) => {
+      init?.signal?.addEventListener('abort', () => {
+        audioAborted = true;
+        rej(new DOMException('Aborted', 'AbortError'));
+      });
+    });
+  }) as typeof fetch;
+
+  try {
+    const video = new MockVideoElement();
+    const { engine, getMediaSource } = makeEngine();
+    const manifest: NativeStreamManifestDTO = {
+      duration_ms: 8000,
+      grid_duration_ms: 2000,
+      video: {
+        codec: 'avc1.640028',
+        init_url: '/media/v1/assets/41/video/init.mp4?ticket=t',
+        segment_url_template: '/media/v1/assets/41/video/seg/{index}.m4s?ticket=t',
+      },
+      audio: {
+        codec: 'mp4a.40.2',
+        init_url: '/media/v1/assets/41/audio/init.mp4?ticket=t',
+        segment_url_template: '/media/v1/assets/41/audio/seg/{index}.m4s?ticket=t',
+      },
+    };
+    const player = new NativeMediaFramePlayer(
+      {
+        video: video as unknown as HTMLVideoElement,
+        manifest,
+        resolveUrl: (p) => `http://localhost${p}`,
+        onError: (_msg, detail) => {
+          errorStatus = detail?.httpStatus;
+        },
+      },
+      engine,
+    );
+
+    player.attach();
+    video.dispatchEvent(new Event('playing'));
+    const ms = getMediaSource();
+    ms.triggerSourceOpen();
+
+    await waitFor(() => errorStatus !== undefined, 2000);
+    assert.equal(errorStatus, 404);
+    assert.equal(ms.ended, false, 'in-range 404 must NEVER call mediaSource.endOfStream()');
+    assert.equal(audioAborted, true, 'healthy sibling track must be aborted when required track hits in-range 404');
+    player.destroy();
+  } finally {
+    globalThis.fetch = origFetch;
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
+  }
+});
+
+test('G6: ManagedMediaSource endstreaming/startstreaming restarts track from contiguous end when Safari evicts buffered tail', async () => {
+  const origFetch = globalThis.fetch;
+  const origCreateObjectURL = URL.createObjectURL;
+  const origRevokeObjectURL = URL.revokeObjectURL;
+
+  URL.createObjectURL = () => 'blob:mock-mms-restart';
+  URL.revokeObjectURL = () => undefined;
+
+  const requestedUrls: string[] = [];
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const urlStr = String(input);
+    requestedUrls.push(urlStr);
+    if (urlStr.includes('/init.mp4')) {
+      return makeStreamResponse(makeInitSegment(42));
+    }
+    if (urlStr.includes('from_ms=')) {
+      const m = /from_ms=(\d+)/.exec(urlStr);
+      const idx = Math.floor(Number(m![1]) / 4000);
+      return makeStreamResponse(makeCmafFragment(0x60 + idx), {
+        'X-Goby-Cache': 'HIT',
+        'X-Goby-Seg-Index': String(idx),
+        'X-Goby-Seg-Count': '3',
+        'X-Goby-Seg-End-MS': String((idx + 1) * 4000),
+      });
+    }
+    const match = /\/seg\/(\d+)\.m4s/.exec(urlStr);
+    const idx = Number(match![1]);
+    return makeStreamResponse(makeCmafFragment(0x60 + idx), {
+      'X-Goby-Cache': 'HIT',
+      'X-Goby-Seg-Index': String(idx),
+      'X-Goby-Seg-Count': '3',
+      'X-Goby-Seg-End-MS': String((idx + 1) * 4000),
+    });
+  }) as typeof fetch;
+
+  try {
+    const video = new MockVideoElement();
+    let createdMs: MockMediaSource | null = null;
+    class ManagedMock extends MockMediaSource {
+      streaming = true;
+      constructor() {
+        super();
+        createdMs = this;
+      }
+    }
+    const engine: DetectedMseEngine = {
+      kind: 'managed',
+      ctor: ManagedMock as unknown as typeof MediaSource,
+    };
+    const manifest: NativeStreamManifestDTO = {
+      duration_ms: 12_000,
+      grid_duration_ms: 4000,
+      video: {
+        codec: 'avc1.640028',
+        init_url: '/media/v1/assets/42/video/init.mp4?ticket=t',
+        segment_url_template: '/media/v1/assets/42/video/seg/{index}.m4s?ticket=t',
+        seek_url_template: '/media/v1/assets/42/video/seg/at.m4s?from_ms={ms}&ticket=t',
+      },
+    };
+    const player = new NativeMediaFramePlayer(
+      {
+        video: video as unknown as HTMLVideoElement,
+        manifest,
+        resolveUrl: (p) => `http://localhost${p}`,
+      },
+      engine,
+    );
+
+    player.attach();
+    createdMs!.triggerSourceOpen();
+    await waitFor(() => createdMs!.ended, 2000);
+
+    const sb = createdMs!.sourceBuffers[0]!;
+    const countBeforeEvict = requestedUrls.length;
+    // Safari MMS fires endstreaming and silently evicts [4, 12) while video is at t=1s.
+    createdMs!.dispatchEvent(new Event('endstreaming'));
+    sb.ranges = [[0, 4]];
+    video.currentTime = 1.0;
+
+    // Later Safari MMS fires startstreaming -> player must re-pull from 4.0s (4000ms) back to EOS!
+    createdMs!.dispatchEvent(new Event('startstreaming'));
+    await waitFor(() => requestedUrls.length > countBeforeEvict && createdMs!.ended, 2000);
+    const afterUrls = requestedUrls.slice(countBeforeEvict);
+    assert.ok(
+      afterUrls.some((u) => u.includes('from_ms=4000') || u.includes('/seg/1.m4s')),
+      `expected MMS restart to resume from 4.0s, got ${JSON.stringify(afterUrls)}`,
+    );
+    assert.equal(
+      afterUrls.some((u) => u.includes('/seg/0.m4s')),
+      false,
+      'MMS restart should not re-fetch seg 0 when [0, 4] is still buffered',
+    );
+    player.destroy();
+  } finally {
+    globalThis.fetch = origFetch;
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
+  }
+});
+
+test('G2 short-tail seek on 8100ms fixed-grid stream resolves via seek_url_template or learned X-Goby-Seg-Count without 404', async () => {
+  const origFetch = globalThis.fetch;
+  const origCreateObjectURL = URL.createObjectURL;
+  const origRevokeObjectURL = URL.revokeObjectURL;
+
+  URL.createObjectURL = () => 'blob:mock-short-tail';
+  URL.revokeObjectURL = () => undefined;
+
+  // Test without seek_url_template: after seg 0 teaches X-Goby-Seg-Count=2 for 8100ms,
+  // seeking to 8.05s must clamp to seg 1 instead of requesting nonexistent seg 2.
+  const requestedUrls: string[] = [];
+  let errorMsg: string | null = null;
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const urlStr = String(input);
+    requestedUrls.push(urlStr);
+    if (urlStr.includes('/init.mp4')) {
+      return makeStreamResponse(makeInitSegment(43));
+    }
+    const match = /\/seg\/(\d+)\.m4s/.exec(urlStr);
+    const idx = Number(match![1]);
+    if (idx >= 2) {
+      return new Response('past short tail', { status: 404 });
+    }
+    return makeStreamResponse(makeCmafFragment(0x70 + idx), {
+      'X-Goby-Cache': 'HIT',
+      'X-Goby-Seg-Index': String(idx),
+      'X-Goby-Seg-Count': '2',
+      'X-Goby-Seg-End-MS': idx === 0 ? '4000' : '8100',
+    });
+  }) as typeof fetch;
+
+  try {
+    const video = new MockVideoElement();
+    const { engine, getMediaSource } = makeEngine();
+    const manifest: NativeStreamManifestDTO = {
+      duration_ms: 8100,
+      grid_duration_ms: 4000,
+      video: {
+        codec: 'avc1.640028',
+        init_url: '/media/v1/assets/43/video/init.mp4?ticket=t',
+        segment_url_template: '/media/v1/assets/43/video/seg/{index}.m4s?ticket=t',
+      },
+    };
+    const player = new NativeMediaFramePlayer(
+      {
+        video: video as unknown as HTMLVideoElement,
+        manifest,
+        resolveUrl: (p) => `http://localhost${p}`,
+        onError: (m) => {
+          errorMsg = m;
+        },
+      },
+      engine,
+    );
+
+    player.attach();
+    const ms = getMediaSource();
+    ms.triggerSourceOpen();
+    await waitFor(() => ms.ended, 2000);
+
+    // Clear buffer and seek into the merged 100ms tail (8.05s).
+    ms.sourceBuffers[0]!.ranges = [];
+    const beforeSeek = requestedUrls.length;
+    video.currentTime = 8.05;
+    video.dispatchEvent(new Event('seeking'));
+
+    await waitFor(() => requestedUrls.length > beforeSeek && ms.ended, 2000);
+    assert.equal(errorMsg, null);
+    assert.equal(
+      requestedUrls.some((u) => u.includes('/seg/2.m4s')),
+      false,
+      `short-tail 8100ms seek must not request seg/2.m4s, got ${JSON.stringify(requestedUrls)}`,
+    );
+    player.destroy();
+  } finally {
+    globalThis.fetch = origFetch;
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
+  }
+});
+
+test('Timeline mapping: preroll_ms and signed timestamp_offset_ms map element duration, initial seek, logical pump fromMs, and SourceBuffer constraints', async () => {
+  const origFetch = globalThis.fetch;
+  const origCreateObjectURL = URL.createObjectURL;
+  const origRevokeObjectURL = URL.revokeObjectURL;
+
+  URL.createObjectURL = () => 'blob:mock-timeline';
+  URL.revokeObjectURL = () => undefined;
+
+  const requestedUrls: string[] = [];
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const urlStr = String(input);
+    requestedUrls.push(urlStr);
+    if (urlStr.includes('/init.mp4')) {
+      return makeStreamResponse(makeInitSegment(44));
+    }
+    return makeStreamResponse(makeCmafFragment(0x80), {
+      'X-Goby-Cache': 'HIT',
+      'X-Goby-Seg-Index': '0',
+      'X-Goby-Seg-Count': '1',
+      'X-Goby-Seg-End-MS': '5500',
+    });
+  }) as typeof fetch;
+
+  try {
+    const video = new MockVideoElement();
+    let createdMs: MockMediaSource | null = null;
+    class TimelineMockSB extends MockSourceBuffer {
+      timestampOffset = 0;
+      appendWindowStart = 0;
+      appendWindowEnd = Number.POSITIVE_INFINITY;
+      override abort(): void {
+        this.appendWindowStart = 0;
+        this.appendWindowEnd = Number.POSITIVE_INFINITY;
+      }
+    }
+    let createdSb: TimelineMockSB | null = null;
+    class TimelineMockMS extends MockMediaSource {
+      constructor() {
+        super();
+        createdMs = this;
+      }
+      override addSourceBuffer(): SourceBuffer {
+        const sb = new TimelineMockSB();
+        sb.onMutate = () => {
+          if (this.readyState === 'ended') {
+            this.readyState = 'open';
+            this.ended = false;
+          }
+        };
+        createdSb = sb;
+        this.sourceBuffers.push(sb);
+        return sb as unknown as SourceBuffer;
+      }
+    }
+
+    // Window [5, 10.5) anchored at 4s -> logical duration 5500ms, preroll_ms 1000ms, timestamp_offset_ms -4000ms.
+    const manifest = {
+      duration_ms: 5500,
+      grid_duration_ms: 4000,
+      preroll_ms: 1000,
+      video: {
+        codec: 'avc1.640028',
+        init_url: '/media/v1/assets/44/video/init.mp4?ticket=t',
+        segment_url_template: '/media/v1/assets/44/video/seg/{index}.m4s?ticket=t',
+        seek_url_template: '/media/v1/assets/44/video/seg/at.m4s?from_ms={ms}&ticket=t',
+        timestamp_offset_ms: -4000,
+      },
+    } as NativeStreamManifestDTO;
+
+    const player = new NativeMediaFramePlayer(
+      {
+        video: video as unknown as HTMLVideoElement,
+        manifest,
+        resolveUrl: (p) => `http://localhost${p}`,
+        startSec: 2.0, // Logical start U = 2.0s -> element M = 3.0s, prefetch & initial pull from_ms = 2000!
+      },
+      {
+        kind: 'standard',
+        ctor: TimelineMockMS as unknown as typeof MediaSource,
+      },
+    );
+
+    player.attach();
+    // Prefetch must use logical time 2000ms (NOT 3000ms)!
+    assert.ok(
+      requestedUrls.some((u) => u.includes('at.m4s?from_ms=2000')),
+      `prefetch must use logical from_ms=2000, got ${JSON.stringify(requestedUrls)}`,
+    );
+
+    createdMs!.triggerSourceOpen();
+    await waitFor(() => createdMs!.ended, 2000);
+
+    // Element duration = logical 5.5s + preroll 1.0s = 6.5s.
+    assert.equal(createdMs!.duration, 6.5);
+    // Initial element currentTime = startSec (2.0s) + lead (1.0s) = 3.0s.
+    assert.equal(video.currentTime, 3.0);
+    // SourceBuffer timestampOffset = -4.0s and appendWindowEnd = 6.5s restored after abort.
+    assert.equal(createdSb!.timestampOffset, -4);
+    assert.equal(createdSb!.appendWindowEnd, 6.5);
+
+    // Unbuffered seek on element clock to M = 4.5s -> logical U = 3.5s -> from_ms=3500!
+    createdSb!.ranges = [];
+    const beforeSeek = requestedUrls.length;
+    video.currentTime = 4.5;
+    video.dispatchEvent(new Event('seeking'));
+    await waitFor(() => requestedUrls.length > beforeSeek && createdMs!.ended, 2000);
+    assert.ok(
+      requestedUrls.slice(beforeSeek).some((u) => u.includes('at.m4s?from_ms=3500')),
+      `element seek M=4.5s must query logical from_ms=3500, got ${JSON.stringify(requestedUrls.slice(beforeSeek))}`,
+    );
+    assert.equal(createdSb!.timestampOffset, -4);
+    assert.equal(createdSb!.appendWindowEnd, 6.5);
+
+    player.destroy();
+  } finally {
+    globalThis.fetch = origFetch;
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
+  }
+});
+
+test('Timeline mapping with startSec=0 starts element at preroll lead and updates timestampOffset on variant switch', async () => {
+  const origFetch = globalThis.fetch;
+  const origCreateObjectURL = URL.createObjectURL;
+  const origRevokeObjectURL = URL.revokeObjectURL;
+
+  URL.createObjectURL = () => 'blob:mock-timeline-switch';
+  URL.revokeObjectURL = () => undefined;
+
+  const requestedUrls: string[] = [];
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const urlStr = String(input);
+    requestedUrls.push(urlStr);
+    if (urlStr.includes('/init.mp4')) {
+      return makeStreamResponse(makeInitSegment(45));
+    }
+    return makeStreamResponse(makeCmafFragment(0x81), {
+      'X-Goby-Cache': 'HIT',
+      'X-Goby-Seg-Index': '0',
+      'X-Goby-Seg-Count': '1',
+      'X-Goby-Seg-End-MS': '5500',
+    });
+  }) as typeof fetch;
+
+  try {
+    const video = new MockVideoElement();
+    let createdMs: MockMediaSource | null = null;
+    class SwitchMockSB extends MockSourceBuffer {
+      timestampOffset = 0;
+      appendWindowStart = 0;
+      appendWindowEnd = Number.POSITIVE_INFINITY;
+      changeTypeCalls: string[] = [];
+      override abort(): void {
+        this.appendWindowStart = 0;
+        this.appendWindowEnd = Number.POSITIVE_INFINITY;
+      }
+      changeType(mime: string): void {
+        this.changeTypeCalls.push(mime);
+      }
+    }
+    let createdSb: SwitchMockSB | null = null;
+    class SwitchMockMS extends MockMediaSource {
+      constructor() {
+        super();
+        createdMs = this;
+      }
+      override addSourceBuffer(): SourceBuffer {
+        const sb = new SwitchMockSB();
+        sb.onMutate = () => {
+          if (this.readyState === 'ended') {
+            this.readyState = 'open';
+            this.ended = false;
+          }
+        };
+        createdSb = sb;
+        this.sourceBuffers.push(sb);
+        return sb as unknown as SourceBuffer;
+      }
+    }
+
+    const manifest = {
+      duration_ms: 5500,
+      grid_duration_ms: 4000,
+      preroll_ms: 1000,
+      video: {
+        codec: 'avc1.640028',
+        init_url: '/media/v1/assets/45/remux/init.mp4?ticket=t',
+        segment_url_template: '/media/v1/assets/45/remux/seg/{index}.m4s?ticket=t',
+        seek_url_template: '/media/v1/assets/45/remux/seg/at.m4s?from_ms={ms}&ticket=t',
+        timestamp_offset_ms: -4000,
+      },
+      video_variants: [
+        {
+          id: 'remux',
+          label: 'Original',
+          width: 1920,
+          height: 1080,
+          bitrate_bps: 8_000_000,
+          codec: 'avc1.640028',
+          init_url: '/media/v1/assets/45/remux/init.mp4?ticket=t',
+          segment_url_template: '/media/v1/assets/45/remux/seg/{index}.m4s?ticket=t',
+          seek_url_template: '/media/v1/assets/45/remux/seg/at.m4s?from_ms={ms}&ticket=t',
+          timestamp_offset_ms: -4000,
+        },
+        {
+          id: '720p',
+          label: '720p',
+          width: 1280,
+          height: 720,
+          bitrate_bps: 3_000_000,
+          codec: 'hvc1.1.6.L120.B0',
+          init_url: '/media/v1/assets/45/720p/init.mp4?ticket=t',
+          segment_url_template: '/media/v1/assets/45/720p/seg/{index}.m4s?ticket=t',
+          seek_url_template: '/media/v1/assets/45/720p/seg/at.m4s?from_ms={ms}&ticket=t',
+          timestamp_offset_ms: 1000,
+        },
+      ],
+    } as NativeStreamManifestDTO;
+
+    const player = new NativeMediaFramePlayer(
+      {
+        video: video as unknown as HTMLVideoElement,
+        manifest,
+        resolveUrl: (p) => `http://localhost${p}`,
+        startSec: 0,
+      },
+      {
+        kind: 'standard',
+        ctor: SwitchMockMS as unknown as typeof MediaSource,
+      },
+    );
+
+    player.attach();
+    // Prefetch at logical startSec=0 uses seg/0.m4s (not from_ms=1000).
+    assert.ok(
+      requestedUrls.some((u) => u.includes('/remux/seg/0.m4s')),
+      `expected logical seg/0.m4s prefetch, got ${JSON.stringify(requestedUrls)}`,
+    );
+
+    createdMs!.triggerSourceOpen();
+    await waitFor(() => createdMs!.ended, 2000);
+    assert.equal(video.currentTime, 1.0, 'element currentTime must start at preroll leadSec (1.0s)');
+    assert.equal(createdSb!.timestampOffset, -4);
+    assert.equal(createdSb!.appendWindowEnd, 6.5);
+
+    // Switch to rebased 720p variant (+1000ms offset) while at element time M = 2.5s (logical U = 1.5s).
+    video.currentTime = 2.5;
+    const beforeSwitch = requestedUrls.length;
+    assert.equal(player.selectVideoVariant('720p'), true);
+    await waitFor(() => requestedUrls.length > beforeSwitch && createdMs!.ended, 2000);
+
+    assert.ok(
+      requestedUrls.slice(beforeSwitch).some((u) => u.includes('/720p/seg/at.m4s?from_ms=1500')),
+      `variant switch at M=2.5s must pull logical from_ms=1500, got ${JSON.stringify(requestedUrls.slice(beforeSwitch))}`,
+    );
+    assert.equal(createdSb!.timestampOffset, 1);
+    assert.equal(createdSb!.appendWindowEnd, 6.5);
+    assert.deepEqual(createdSb!.changeTypeCalls, ['video/mp4; codecs="hvc1.1.6.L120.B0"']);
+
+    player.destroy();
+  } finally {
+    globalThis.fetch = origFetch;
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
+  }
+});
+
+test('E9 sibling isolation: buffered seek resumes only orphaned video lane without restarting healthy audio lane', async () => {
+  const origFetch = globalThis.fetch;
+  const origCreateObjectURL = URL.createObjectURL;
+  const origRevokeObjectURL = URL.revokeObjectURL;
+
+  URL.createObjectURL = () => 'blob:mock-e9-sibling';
+  URL.revokeObjectURL = () => undefined;
+
+  const videoUrls: string[] = [];
+  const audioUrls: string[] = [];
+  let releaseAudioSeg1!: () => void;
+  let audioSeg1Held = false;
+  let audioAborted = false;
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const urlStr = String(input);
+    if (urlStr.includes('/init.mp4')) {
+      return makeStreamResponse(makeInitSegment(46));
+    }
+    if (urlStr.includes('/audio/')) {
+      audioUrls.push(urlStr);
+      if (urlStr.includes('/seg/0.m4s')) {
+        return makeStreamResponse(makeCmafFragment(0x90), {
+          'X-Goby-Cache': 'HIT',
+          'X-Goby-Seg-Index': '0',
+          'X-Goby-Seg-Count': '2',
+          'X-Goby-Seg-End-MS': '4000',
+        });
+      }
+      audioSeg1Held = true;
+      await new Promise<void>((resolve, reject) => {
+        releaseAudioSeg1 = resolve;
+        init?.signal?.addEventListener('abort', () => {
+          audioAborted = true;
+          reject(new DOMException('Aborted', 'AbortError'));
+        });
+      });
+      return makeStreamResponse(makeCmafFragment(0x91), {
+        'X-Goby-Cache': 'HIT',
+        'X-Goby-Seg-Index': '1',
+        'X-Goby-Seg-Count': '2',
+        'X-Goby-Seg-End-MS': '8000',
+      });
+    }
+
+    videoUrls.push(urlStr);
+    if (urlStr.includes('/seg/0.m4s')) {
+      return makeStreamResponse(makeCmafFragment(0x92), {
+        'X-Goby-Cache': 'HIT',
+        'X-Goby-Seg-Index': '0',
+        'X-Goby-Seg-Count': '2',
+        'X-Goby-Seg-End-MS': '4000',
+      });
+    }
+    if (urlStr.includes('from_ms=4000')) {
+      return makeStreamResponse(makeCmafFragment(0x93), {
+        'X-Goby-Cache': 'HIT',
+        'X-Goby-Seg-Index': '1',
+        'X-Goby-Seg-Count': '2',
+        'X-Goby-Seg-End-MS': '8000',
+      });
+    }
+    return makeStreamResponse(makeCmafFragment(0x93), {
+      'X-Goby-Cache': 'HIT',
+      'X-Goby-Seg-Index': '1',
+      'X-Goby-Seg-Count': '2',
+      'X-Goby-Seg-End-MS': '8000',
+    });
+  }) as typeof fetch;
+
+  try {
+    const video = new MockVideoElement();
+    const { engine, getMediaSource } = makeEngine();
+    const manifest: NativeStreamManifestDTO = {
+      duration_ms: 8000,
+      grid_duration_ms: 4000,
+      video: {
+        codec: 'avc1.640028',
+        init_url: '/media/v1/assets/46/video/init.mp4?ticket=t',
+        segment_url_template: '/media/v1/assets/46/video/seg/{index}.m4s?ticket=t',
+        seek_url_template: '/media/v1/assets/46/video/seg/at.m4s?from_ms={ms}&ticket=t',
+      },
+      audio: {
+        codec: 'mp4a.40.2',
+        init_url: '/media/v1/assets/46/audio/init.mp4?ticket=t',
+        segment_url_template: '/media/v1/assets/46/audio/seg/{index}.m4s?ticket=t',
+        seek_url_template: '/media/v1/assets/46/audio/seg/at.m4s?from_ms={ms}&ticket=t',
+      },
+    };
+    const player = new NativeMediaFramePlayer(
+      {
+        video: video as unknown as HTMLVideoElement,
+        manifest,
+        resolveUrl: (p) => `http://localhost${p}`,
+      },
+      engine,
+    );
+
+    player.attach();
+    const ms = getMediaSource();
+    ms.triggerSourceOpen();
+    await waitFor(() => audioSeg1Held && videoUrls.length >= 2, 2000);
+
+    // Video finished seg 0 + seg 1 (eosReceived=true) and then had [4, 8) evicted leaving [0, 4).
+    // Audio is still actively pulling seg 1 aligned at 4.0s with [0, 4) buffered.
+    const videoSb = ms.sourceBuffers[0]!;
+    const audioSb = ms.sourceBuffers[1]!;
+    videoSb.ranges = [[0, 4]];
+    audioSb.ranges = [[0, 4]];
+
+    const videoCountBefore = videoUrls.length;
+    const audioCountBefore = audioUrls.length;
+    video.currentTime = 1.5;
+    video.dispatchEvent(new Event('seeking'));
+
+    await waitFor(() => videoUrls.length > videoCountBefore, 2000);
+    assert.equal(audioAborted, false, 'healthy aligned audio sibling must NOT be aborted');
+    assert.equal(audioUrls.length, audioCountBefore, 'healthy audio sibling must NOT re-fetch');
+    assert.ok(
+      videoUrls.slice(videoCountBefore).some((u) => u.includes('from_ms=4000')),
+      `orphaned video lane must resume at 4.0s, got ${JSON.stringify(videoUrls.slice(videoCountBefore))}`,
+    );
+
+    releaseAudioSeg1();
+    await waitFor(() => ms.ended, 2000);
+    player.destroy();
+  } finally {
+    globalThis.fetch = origFetch;
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
+  }
+});

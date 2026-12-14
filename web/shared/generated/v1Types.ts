@@ -74,29 +74,112 @@ export interface ItemDetail {
   artwork_urls?: Record<string, string>;
 }
 
+export interface PlaybackClientCapability {
+  containers?: string[];
+  video_codecs?: string[];
+  audio_codecs?: string[];
+  client_wasm_audio_codecs?: string[];
+  max_width?: number;
+  max_height?: number;
+  max_bitrate_bps?: number;
+  max_audio_channels?: number;
+  supports_hdr?: boolean;
+  supports_dv?: boolean;
+  supports_10bit?: boolean;
+  client_ass?: boolean;
+  client_pgs?: boolean;
+  client_vobsub?: boolean;
+  client_vtt?: boolean;
+  prefer_cmaf_hls?: boolean;
+  require_audio_selection?: boolean;
+}
+
 export interface PlaybackSessionRequest {
   item_id: number;
+  version_id?: number;
   asset_id?: number;
-  audio_stream_index?: number;
-  subtitle_stream_index?: number;
-  max_bitrate_bps?: number;
+  playback_id?: string;
+  create_op_id?: string;
+  intent_revision?: number;
+  preferred_audio_idx?: number;
+  require_subtitle?: boolean;
+  preferred_sub_idx?: number;
+  start_position_ms?: number;
   force_transcode?: boolean;
+  client: PlaybackClientCapability;
+  selection?: 'auto' | 'version' | 'asset';
+}
+
+export interface PlaybackAudioTrack {
+  index?: number;
+  codec?: string;
+  channels?: number;
+  channel_layout?: string;
+  sample_rate?: number;
+  language?: string;
+  title?: string;
+  is_default?: boolean;
+}
+
+export interface PlaybackSubtitleTrack {
+  index?: number;
+  codec?: string;
+  language?: string;
+  title?: string;
+  is_default?: boolean;
+  is_forced?: boolean;
+  is_external?: boolean;
+  blob_key?: string;
+  url?: string;
+  manifest_url?: string;
+  font_urls?: string[];
+}
+
+export interface PlaybackMarker {
+  kind?: string;
+  start_ms?: number;
+  end_ms?: number;
+  title?: string;
+  source?: string;
 }
 
 export interface PlaybackSessionResponse {
   session_id?: number;
-  tier?: 'direct_play' | 'cmaf_remux' | 'demuxed_hybrid' | 'window_transcode';
-  stream_url?: string;
+  playback_id: string;
+  intent_revision: number;
+  plan_revision: number;
+  item_id: number;
+  asset_id: number;
+  media_revision?: number;
+  profile_hash?: string;
+  ticket: string;
+  duration_ms: number;
+  position_ms?: number;
+  grid_duration_ms?: number;
+  source_start_ms?: number;
+  selected_audio_idx?: number;
+  selected_sub_idx?: number;
+  subtitle_delivery?: string;
+  transcode_reason?: string;
+  audio_tracks?: PlaybackAudioTrack[];
+  subtitle_tracks?: PlaybackSubtitleTrack[];
+  font_urls?: string[];
+  markers?: PlaybackMarker[];
+  tier: 'direct_play' | 'cmaf_remux' | 'demuxed_hybrid' | 'window_transcode';
+  stream_url: string;
   native_stream?: {
+    preroll_ms?: number;
     duration_ms?: number;
     grid_duration_ms?: number;
     video?: {
+      timestamp_offset_ms?: number;
       codec?: string;
       init_url?: string;
       segment_url_template?: string;
       seek_url_template?: string;
     };
     audio?: {
+      timestamp_offset_ms?: number;
       codec?: string;
       init_url?: string;
       segment_url_template?: string;
@@ -110,6 +193,7 @@ export interface PlaybackSessionResponse {
       width?: number;
       height?: number;
       bitrate_bps?: number;
+      timestamp_offset_ms?: number;
       codec?: string;
       init_url?: string;
       segment_url_template?: string;
@@ -117,6 +201,7 @@ export interface PlaybackSessionResponse {
     }[];
     audio_tracks?: {
       index?: number;
+      timestamp_offset_ms?: number;
       codec?: string;
       channels?: number;
       language?: string;
@@ -133,16 +218,30 @@ export interface PlaybackSessionResponse {
 
 export interface PlaybackProgressRequest {
   item_id: number;
+  playback_id: string;
+  event_seq: number;
+  intent_revision: number;
+  plan_revision: number;
+  presented: boolean;
+  position_ms: number;
   asset_id?: number;
   tier?: string;
-  position_ms: number;
   paused?: boolean;
 }
 
 export interface PlaybackStopRequest {
   item_id: number;
+  playback_id: string;
+  event_seq: number;
+  intent_revision: number;
+  plan_revision: number;
+  presented: boolean;
   position_ms: number;
+  asset_id?: number;
+  tier?: string;
   duration_ms?: number;
+  terminal_op_id: string;
+  reason: 'normal' | 'completed' | 'error' | 'aborted' | 'superseded';
 }
 
 export interface WorkerRegisterRequest {

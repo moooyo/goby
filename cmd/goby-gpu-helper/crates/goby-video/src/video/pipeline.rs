@@ -224,27 +224,32 @@ pub fn run_window_cmaf(
                     if let (Some(placebo), Some(venc_ctx)) =
                         (sess.placebo.take(), sess.venc_ctx.take())
                     {
-                        vp.attach_cached_session(
-                            job,
-                            sess.in_vstream,
-                            v_out,
-                            placebo,
-                            venc_ctx,
-                            sess.dec_frames_epoch,
-                            sess.venc_last_internal_pts,
-                            sess.venc_name,
-                            sess.venc_use_hw,
-                        );
-                        sess.ifmt.reset_for_seek();
-                        unsafe {
-                            ffi::avcodec_flush_buffers(sess.vdec_ctx.as_mut_ptr());
-                        }
-                        let herr = write_output_header(ofmt.as_mut_ptr(), vp.chunk_ms);
-                        if herr >= 0 {
-                            ofmt.flush_pb();
-                            header_written = true;
-                            reused_session = true;
-                            attached = true;
+                        if vp
+                            .attach_cached_session(
+                                job,
+                                sess.in_vstream,
+                                v_out,
+                                placebo,
+                                venc_ctx,
+                                sess.dec_frames_epoch,
+                                sess.pl_output_pool_epoch,
+                                sess.venc_last_internal_pts,
+                                sess.venc_name,
+                                sess.venc_use_hw,
+                            )
+                            .is_ok()
+                        {
+                            sess.ifmt.reset_for_seek();
+                            unsafe {
+                                ffi::avcodec_flush_buffers(sess.vdec_ctx.as_mut_ptr());
+                            }
+                            let herr = write_output_header(ofmt.as_mut_ptr(), vp.chunk_ms);
+                            if herr >= 0 {
+                                ofmt.flush_pb();
+                                header_written = true;
+                                reused_session = true;
+                                attached = true;
+                            }
                         }
                     }
                 }
@@ -428,8 +433,15 @@ pub fn run_window_cmaf(
     if (res.ok || res.canceled) && !cancel.is_shutdown() {
         if let Some(key) = session_key {
             if ifmt.is_seekable() && ap.can_reuse_for_session() {
-                if let Some((placebo, venc_ctx, dec_epoch, last_pts, vname, vhw)) =
-                    vp.take_for_session()
+                if let Some((
+                    placebo,
+                    venc_ctx,
+                    dec_epoch,
+                    pl_pool_epoch,
+                    last_pts,
+                    vname,
+                    vhw,
+                )) = vp.take_for_session()
                 {
                     hw.return_cached_stream(CachedStreamSession {
                         key,
@@ -439,6 +451,7 @@ pub fn run_window_cmaf(
                         venc_name: vname,
                         venc_use_hw: vhw,
                         dec_frames_epoch: dec_epoch,
+                        pl_output_pool_epoch: pl_pool_epoch,
                         audio: ap,
                         vdec_ctx,
                         vidx,
@@ -687,11 +700,15 @@ fn run_window_cmaf_body(
                 let serr = unsafe { ffi::avcodec_send_packet(vdec_ctx.as_mut_ptr(), pkt.as_ptr()) };
                 let resend = serr == eagain;
                 if serr < 0 && !resend {
+                    let (pts, size) = unsafe { ((*pkt.as_ptr()).pts, (*pkt.as_ptr()).size) };
                     pkt.unref();
                     return JobResult::error(
                         "video_decode_failed",
                         true,
-                        format!("avcodec_send_packet failed: {}", av_err_string(serr)),
+                        format!(
+                            "avcodec_send_packet failed at pts={pts}, bytes={size}, encoded={}: {}",
+                            vp.encoded_frames, av_err_string(serr)
+                        ),
                     );
                 }
                 if !resend {

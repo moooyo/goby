@@ -114,3 +114,30 @@ test('ABR persisted EWMA decays over time and seeds new instances cleanly', () =
   assert.equal(abr.chooseVariant(LADDER, 2, 14.0, 20_000), 1);
   clearPersistedAbrBandwidth();
 });
+
+test('ABR steps down once with cooldown on cold-only slower-than-realtime starvation without corrupting EWMA', () => {
+  const abr = new ThroughputAbrController();
+
+  // Control: fast cold segments (1500ms for 4000ms segment) never trigger step-down even at low buffer.
+  abr.recordSample(600_000, 1500, { cached: false, totalMs: 1500, segmentDurationMs: 4000 } as Parameters<ThroughputAbrController['recordSample']>[2]);
+  assert.equal(abr.chooseVariant(LADDER, 0, 1.5, 2000), 0);
+  abr.recordSample(600_000, 1500, { cached: false, totalMs: 1500, segmentDurationMs: 4000 } as Parameters<ThroughputAbrController['recordSample']>[2]);
+  assert.equal(abr.chooseVariant(LADDER, 0, 1.5, 4000), 0);
+
+  // Witness: two consecutive slower-than-realtime cold segments (5500ms for 4000ms) with low buffer (< 3.5s)
+  // trigger a single-rung step-down without polluting EWMA bandwidth.
+  abr.recordSample(600_000, 5500, { cached: false, totalMs: 5500, segmentDurationMs: 4000 } as Parameters<ThroughputAbrController['recordSample']>[2]);
+  assert.equal(abr.chooseVariant(LADDER, 0, 2.0, 10_000), 0); // streak 1
+  abr.recordSample(600_000, 5500, { cached: false, totalMs: 5500, segmentDurationMs: 4000 } as Parameters<ThroughputAbrController['recordSample']>[2]);
+  assert.equal(abr.chooseVariant(LADDER, 0, 1.2, 16_000), 1); // streak 2 -> step down 1 rung (1080p -> 720p)
+  assert.equal(abr.getEstimatedBandwidthBps(), 0, 'cold starvation must not corrupt network EWMA');
+  abr.markSwitched(16_000);
+
+  // Cooldown prevents repeated cold encoder restarts right after switching.
+  abr.recordSample(400_000, 5500, { cached: false, totalMs: 5500, segmentDurationMs: 4000 } as Parameters<ThroughputAbrController['recordSample']>[2]);
+  abr.recordSample(400_000, 5500, { cached: false, totalMs: 5500, segmentDurationMs: 4000 } as Parameters<ThroughputAbrController['recordSample']>[2]);
+  assert.equal(abr.chooseVariant(LADDER, 1, 1.0, 22_000), 1);
+
+  // After cooldown (>= 15s), sustained starvation can step down one more rung.
+  assert.equal(abr.chooseVariant(LADDER, 1, 1.0, 32_000), 2);
+});

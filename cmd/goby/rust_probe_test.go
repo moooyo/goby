@@ -643,7 +643,7 @@ func TestOnDemandProbeSingleflightAndCorruptFailure(t *testing.T) {
 	access := catalog.UserAccess{UserID: 1, AllLibraries: true}
 	principal := identity.Principal{
 		SessionID: 1,
-		User:      identity.User{ID: 1, AllowTranscode: true},
+		User:      identity.User{ID: 1, AllowTranscode: true, AuthGen: 1},
 	}
 	client := playback.ClientCapability{
 		Containers:  []string{"mp4", "mkv"},
@@ -862,7 +862,7 @@ func TestPG17TwoPhaseColdScanAndOnDemandRustProbe(t *testing.T) {
 	// preserves external sidecar subtitle without stream_index collision, and backfills end_ms.
 	principal := identity.Principal{
 		SessionID: 1,
-		User:      identity.User{ID: 1, AllowTranscode: true},
+		User:      identity.User{ID: 1, AllowTranscode: true, AuthGen: 1},
 	}
 	client := playback.ClientCapability{
 		Containers:  []string{"mp4", "mkv"},

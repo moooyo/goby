@@ -4,13 +4,56 @@ import (
 	"context"
 	"fmt"
 	"path"
-	"strconv"
 	"strings"
 	"sync"
 
 	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/kernel/probe"
 )
+
+type queuedJobBatch struct {
+	jobs []jobs.EnqueueRequest
+	acks []JobSyncAck
+}
+
+func collectJobSyncAcks(records []UpsertedRecord) []JobSyncAck {
+	if len(records) == 0 {
+		return nil
+	}
+	seen := make(map[int64]int, len(records))
+	acks := make([]JobSyncAck, 0, len(records))
+	for _, rec := range records {
+		if rec.AssetID <= 0 || rec.MediaRevision <= 0 {
+			continue
+		}
+		if pos, dup := seen[rec.AssetID]; dup {
+			if rec.MediaRevision > acks[pos].MediaRevision {
+				acks[pos].MediaRevision = rec.MediaRevision
+			}
+			continue
+		}
+		seen[rec.AssetID] = len(acks)
+		acks = append(acks, JobSyncAck{
+			AssetID:       rec.AssetID,
+			MediaRevision: rec.MediaRevision,
+		})
+	}
+	return acks
+}
+
+func recordTouchedItemIDs(records []UpsertedRecord, touchedItemIDs map[int64]struct{}) {
+	for _, rec := range records {
+		if rec.ItemID > 0 {
+			touchedItemIDs[rec.ItemID] = struct{}{}
+		}
+		if rec.SeriesID > 0 {
+			touchedItemIDs[rec.SeriesID] = struct{}{}
+		}
+		if rec.SeasonID > 0 {
+			touchedItemIDs[rec.SeasonID] = struct{}{}
+		}
+	}
+}
 
 func (s *Scanner) probeAndUpsert(
 	ctx context.Context,
@@ -30,12 +73,17 @@ func (s *Scanner) probeAndUpsert(
 	workerCtx, cancelWorkers := context.WithCancel(ctx)
 	defer cancelWorkers()
 
+	atomicRepo, isAtomicRepo := s.repo.(AtomicJobRepository)
+	_, isTxQueue := s.queue.(jobs.TxBatchEnqueuer)
+	useAtomicJobs := s.queue != nil && isAtomicRepo && isTxQueue
+	jobSyncRepo, _ := s.repo.(JobSyncRepository)
+
 	taskCh := make(chan probeTask, workerCount*2)
 	resCh := make(chan probeResult, max(workerCount*4, 32))
 	flushCh := make(chan []ScannedAsset, 4)
-	var jobCh chan []jobs.EnqueueRequest
-	if s.queue != nil {
-		jobCh = make(chan []jobs.EnqueueRequest, 4)
+	var jobCh chan queuedJobBatch
+	if s.queue != nil && !useAtomicJobs {
+		jobCh = make(chan queuedJobBatch, 4)
 	}
 
 	var wg sync.WaitGroup
@@ -57,9 +105,9 @@ func (s *Scanner) probeAndUpsert(
 		}()
 	}
 
-	// Stage 3: Dedicated async job-enqueuer goroutine overlaps jobs.EnqueueBatch
-	// (no FK/lock overlap with catalog_items/media_assets) with Stage 2 DB upserts.
-	// Only the job-enqueuer mutates stats.JobsEnqueued.
+	// Stage 3 (non-atomic fallback only): Dedicated async job-enqueuer goroutine.
+	// Marks assets synced only after enqueueJobs succeeds so any queue failure leaves
+	// jobs_revision < media_revision for automatic recovery on the next ordinary rescan.
 	var (
 		jobErr error
 		jobWG  sync.WaitGroup
@@ -72,18 +120,26 @@ func (s *Scanner) probeAndUpsert(
 				if jobErr != nil {
 					continue
 				}
-				if err := s.enqueueJobs(ctx, target.LibraryID, pending, stats); err != nil {
-					jobErr = err
-					cancelWorkers()
+				if len(pending.jobs) > 0 {
+					if err := s.enqueueJobs(ctx, target.LibraryID, pending.jobs, stats); err != nil {
+						jobErr = err
+						cancelWorkers()
+						continue
+					}
+				}
+				if jobSyncRepo != nil && len(pending.acks) > 0 {
+					if err := jobSyncRepo.MarkJobsSynced(ctx, target.LibraryID, pending.acks); err != nil {
+						jobErr = fmt.Errorf("ingest: mark jobs synced for library %d: %w", target.LibraryID, err)
+						cancelWorkers()
+					}
 				}
 			}
 		}()
 	}
 
-	// Stage 2: Dedicated async DB flusher goroutine overlaps PostgreSQL MVCC
-	// UpsertBatch commits with Stage 1 disk/container probing and Stage 3 job
-	// enqueueing. Only the flusher mutates stats.Upserted, enqueuedParents, and
-	// touchedItemIDs, so there is zero shared mutable state across stages.
+	// Stage 2: Dedicated DB flusher goroutine overlaps PostgreSQL MVCC commits with
+	// Stage 1 disk/container probing. When both repository and queue support atomic
+	// transactional enqueue, catalog rows and derived jobs commit in one transaction.
 	var (
 		flushErr error
 		flushWG  sync.WaitGroup
@@ -95,15 +151,40 @@ func (s *Scanner) probeAndUpsert(
 			if flushErr != nil || workerCtx.Err() != nil {
 				continue
 			}
-			pendingJobs, err := s.upsertBatchAndBuildJobs(ctx, target.LibraryID, batch, sidecars, enqueuedParents, workHasSidecar, stats, touchedItemIDs)
+			if useAtomicJobs {
+				batchParents := make(map[string]struct{})
+				records, inserted, err := atomicRepo.UpsertBatchWithQueue(
+					ctx,
+					target.LibraryID,
+					IngestBatch{Assets: batch},
+					s.queue,
+					func(recs []UpsertedRecord) []jobs.EnqueueRequest {
+						return s.buildBatchJobs(target.LibraryID, batch, recs, sidecars, enqueuedParents, batchParents, workHasSidecar)
+					},
+				)
+				if err != nil {
+					flushErr = fmt.Errorf("ingest: atomic upsert batch for library %d: %w", target.LibraryID, err)
+					cancelWorkers()
+					continue
+				}
+				for k := range batchParents {
+					enqueuedParents[k] = struct{}{}
+				}
+				stats.Upserted += len(batch)
+				stats.JobsEnqueued += inserted
+				recordTouchedItemIDs(records, touchedItemIDs)
+				continue
+			}
+
+			pendingJobs, syncAcks, err := s.upsertBatchAndBuildJobs(ctx, target.LibraryID, batch, sidecars, enqueuedParents, workHasSidecar, stats, touchedItemIDs)
 			if err != nil {
 				flushErr = err
 				cancelWorkers()
 				continue
 			}
-			if jobCh != nil && len(pendingJobs) > 0 {
+			if jobCh != nil && (len(pendingJobs) > 0 || (jobSyncRepo != nil && len(syncAcks) > 0)) {
 				select {
-				case jobCh <- pendingJobs:
+				case jobCh <- queuedJobBatch{jobs: pendingJobs, acks: syncAcks}:
 				case <-workerCtx.Done():
 				}
 			}
@@ -265,36 +346,53 @@ func (s *Scanner) upsertBatchAndBuildJobs(
 	workHasSidecar map[string]bool,
 	stats *ScanStats,
 	touchedItemIDs map[int64]struct{},
-) ([]jobs.EnqueueRequest, error) {
+) ([]jobs.EnqueueRequest, []JobSyncAck, error) {
 	if len(assets) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	records, err := s.repo.UpsertBatch(ctx, libraryID, IngestBatch{Assets: assets})
 	if err != nil {
-		return nil, fmt.Errorf("ingest: upsert batch for library %d: %w", libraryID, err)
+		return nil, nil, fmt.Errorf("ingest: upsert batch for library %d: %w", libraryID, err)
 	}
 	stats.Upserted += len(assets)
-
-	for _, rec := range records {
-		if rec.ItemID > 0 {
-			touchedItemIDs[rec.ItemID] = struct{}{}
-		}
-		if rec.SeriesID > 0 {
-			touchedItemIDs[rec.SeriesID] = struct{}{}
-		}
-		if rec.SeasonID > 0 {
-			touchedItemIDs[rec.SeasonID] = struct{}{}
-		}
-	}
+	recordTouchedItemIDs(records, touchedItemIDs)
 
 	if s.queue == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 
+	batchParents := make(map[string]struct{})
+	pendingJobs := s.buildBatchJobs(libraryID, assets, records, sidecars, enqueuedParents, batchParents, workHasSidecar)
+	for k := range batchParents {
+		enqueuedParents[k] = struct{}{}
+	}
+	return pendingJobs, collectJobSyncAcks(records), nil
+}
+
+func (s *Scanner) buildBatchJobs(
+	libraryID int64,
+	assets []ScannedAsset,
+	records []UpsertedRecord,
+	sidecars *sidecarIndex,
+	enqueuedParents map[string]struct{},
+	batchParents map[string]struct{},
+	workHasSidecar map[string]bool,
+) []jobs.EnqueueRequest {
 	recsByPath := make(map[string][]UpsertedRecord, len(records))
 	for _, rec := range records {
 		recsByPath[rec.RelPath] = append(recsByPath[rec.RelPath], rec)
+	}
+
+	seenParent := func(key string) bool {
+		if _, ok := enqueuedParents[key]; ok {
+			return true
+		}
+		if _, ok := batchParents[key]; ok {
+			return true
+		}
+		batchParents[key] = struct{}{}
+		return false
 	}
 
 	pendingJobs := make([]jobs.EnqueueRequest, 0, len(assets)*2)
@@ -314,8 +412,7 @@ func (s *Scanner) upsertBatchAndBuildJobs(
 		if asset.Parsed.Kind == ItemKindEpisode {
 			if primaryRec.SeriesID > 0 && asset.Parsed.SeriesCanonicalKey != "" {
 				seriesKey := fmt.Sprintf("lib:%d:work:%s", libraryID, asset.Parsed.SeriesCanonicalKey)
-				if _, seen := enqueuedParents[seriesKey]; !seen {
-					enqueuedParents[seriesKey] = struct{}{}
+				if !seenParent(seriesKey) {
 					sMeta, sPosters, sBackdrops := sidecars.matchSeriesSidecars(asset.RelPath)
 					pendingJobs = append(pendingJobs, jobs.EnqueueRequest{
 						Kind:        metadataJobKindForHints(sMeta, sPosters, sBackdrops),
@@ -341,8 +438,7 @@ func (s *Scanner) upsertBatchAndBuildJobs(
 
 			if primaryRec.SeasonID > 0 && asset.Parsed.SeasonCanonicalKey != "" {
 				seasonKey := fmt.Sprintf("lib:%d:work:%s", libraryID, asset.Parsed.SeasonCanonicalKey)
-				if _, seen := enqueuedParents[seasonKey]; !seen {
-					enqueuedParents[seasonKey] = struct{}{}
+				if !seenParent(seasonKey) {
 					snMeta, snPosters, snBackdrops := sidecars.matchSeasonSidecars(asset.RelPath, asset.Parsed.SeasonNumber)
 					pendingJobs = append(pendingJobs, jobs.EnqueueRequest{
 						Kind:        metadataJobKindForHints(snMeta, snPosters, snBackdrops),
@@ -409,9 +505,10 @@ func (s *Scanner) upsertBatchAndBuildJobs(
 			})
 		}
 
-		// Enqueue low-priority subtitle extraction once per physical asset when embedded
-		// or sidecar subtitles exist. Embedded Matroska PGS tracks are streamed on-demand
-		// per 60s window via goby.idx.v2 without scanning full 60 GiB Blu-ray files.
+		// Enqueue low-priority subtitle extraction once per physical asset revision
+		// when embedded or sidecar subtitles exist. Embedded Matroska PGS tracks are
+		// streamed on-demand per 60s window via goby.idx.v2 without scanning full
+		// 60 GiB Blu-ray files.
 		isMKV := isMKVAssetContainer(asset.Facts.Container, asset.RelPath)
 		var embeddedSubIndices []int
 		for _, st := range asset.Facts.Streams {
@@ -424,6 +521,9 @@ func (s *Scanner) upsertBatchAndBuildJobs(
 		}
 		if len(embeddedSubIndices) > 0 || len(asset.SidecarSubtitles) > 0 {
 			subKey := fmt.Sprintf("lib:%d:asset:%s:rev:%d", libraryID, asset.RelPath, rev)
+			if primaryRec.AssetID > 0 {
+				subKey = fmt.Sprintf("asset:%d:rev:%d", primaryRec.AssetID, rev)
+			}
 			pendingJobs = append(pendingJobs, jobs.EnqueueRequest{
 				Kind:        jobs.KindSubtitleExtract,
 				ResourceKey: subKey,
@@ -441,12 +541,12 @@ func (s *Scanner) upsertBatchAndBuildJobs(
 		}
 
 		// Enqueue Phase 2 Rust media probe + precomputed CMAF container index build
-		// once per physical asset (all pending assets get probed; indexable containers
-		// additionally build goby.idx.v2).
+		// once per physical asset revision (all pending assets get probed; indexable
+		// containers additionally build goby.idx.v2).
 		if asset.Facts.ProbeSource == probe.SourcePending || isCMAFIndexableContainer(asset.Facts.Container, asset.RelPath) {
 			idxKey := fmt.Sprintf("lib:%d:asset:%s:rev:%d", libraryID, asset.RelPath, rev)
 			if primaryRec.AssetID > 0 {
-				idxKey = "asset:" + strconv.FormatInt(primaryRec.AssetID, 10)
+				idxKey = fmt.Sprintf("asset:%d:rev:%d", primaryRec.AssetID, rev)
 			}
 			pendingJobs = append(pendingJobs, jobs.EnqueueRequest{
 				Kind:        jobs.KindBuildMediaIndex,
@@ -462,7 +562,7 @@ func (s *Scanner) upsertBatchAndBuildJobs(
 		}
 	}
 
-	return pendingJobs, nil
+	return pendingJobs
 }
 
 func isCMAFIndexableContainer(container, relPath string) bool {

@@ -2,7 +2,9 @@ package mediaplane
 
 import (
 	"context"
+	"errors"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -48,12 +50,8 @@ func findSegmentIndexForMS(segments []cmaf.SegmentSpec, targetMS int64) int {
 	if len(segments) == 0 || targetMS <= 0 {
 		return 0
 	}
-	for i, seg := range segments {
-		if targetMS < seg.EndMS {
-			return i
-		}
-	}
-	return len(segments) - 1
+	i := sort.Search(len(segments), func(i int) bool { return targetMS < segments[i].EndMS })
+	return min(i, len(segments)-1)
 }
 
 func setCMAFSegmentHeaders(w http.ResponseWriter, cacheStatus string, segIndex, segCount int, segEndMS int64) {
@@ -72,22 +70,7 @@ func setCMAFSegmentHeaders(w http.ResponseWriter, cacheStatus string, segIndex, 
 }
 
 func (s *Service) totalGridSegments(durationMS int64) int {
-	gridMS := s.gridMS
-	if gridMS <= 0 {
-		gridMS = playback.DefaultGridDurationMS
-	}
-	if durationMS <= 0 {
-		return 1
-	}
-	full := durationMS / gridMS
-	rem := durationMS % gridMS
-	if full == 0 {
-		return 1
-	}
-	if rem >= hls.MinFixedGridTailMS {
-		return int(full + 1)
-	}
-	return int(full)
+	return max(1, int(hls.FixedGridCount(durationMS, s.gridMS)))
 }
 
 func (s *Service) resolveGridSeekSegmentIndex(durationMS, fromMS int64) int {
@@ -109,7 +92,14 @@ func (s *Service) resolveGridSeekSegmentIndex(durationMS, fromMS int64) int {
 	return idx
 }
 
+type cachedDemandObserver interface {
+	ObserveCachedSegment(sessionID int64, key segcache.SegmentKey, mode string, schedule []cmaf.SegmentSpec)
+}
+
 type transcodedCMAFSegmentParams struct {
+	sessionID    int64
+	mode         string
+	schedule     []cmaf.SegmentSpec
 	key          segcache.SegmentKey
 	contentType  string
 	cacheControl string
@@ -135,6 +125,9 @@ func (s *Service) serveTranscodedCMAFSegment(
 	// Warm segcache fast path: serve with exact Content-Length and zero chunked overhead.
 	if s.segments != nil {
 		if data, hitErr := s.segments.Get(ctx, p.key); hitErr == nil {
+			if observer, ok := s.transcoder.(cachedDemandObserver); ok && p.sessionID > 0 && p.segIndex >= 0 && r != nil && r.Method == http.MethodGet && ctx.Err() == nil && r.Header.Get("Purpose") != "prefetch" && r.Header.Get("Sec-Purpose") != "prefetch" {
+				observer.ObserveCachedSegment(p.sessionID, p.key, p.mode, p.schedule)
+			}
 			setCMAFSegmentHeaders(w, "HIT", p.segIndex, p.segCount, p.segEndMS)
 			writeBytesResponse(w, r, p.contentType, p.cacheControl, data)
 			return nil
@@ -165,6 +158,10 @@ func (s *Service) serveTranscodedCMAFSegment(
 				w.Header().Set("Cache-Control", cacheControlNoStore)
 				w.WriteHeader(http.StatusOK)
 				headersWritten = true
+			}
+			if shouldPutCache && len(chunk) > segcache.MaxCacheableSegmentBytes-len(cacheBuf) {
+				shouldPutCache = false
+				cacheBuf = nil
 			}
 			if shouldPutCache {
 				cacheBuf = append(cacheBuf, chunk...)
@@ -264,6 +261,7 @@ func (s *Service) ServeRemuxSegment(ctx context.Context, w http.ResponseWriter, 
 	segSpec := cached.segments[physicalIdx]
 
 	key := segcache.SegmentKey{
+		Timeline:      segcache.Timeline{GridMS: s.gridMS, Natural: true},
 		AssetID:       asset.AssetID,
 		MediaRevision: asset.MediaRevision,
 		ProfileHash:   "cmaf-remux",
@@ -313,7 +311,7 @@ func (s *Service) ServeRemuxSegment(ctx context.Context, w http.ResponseWriter, 
 
 	// Trigger non-blocking background prefetch for seg N+1 when serving a cold
 	// segment so sequential video/audio playback hits warm aligned blocks.
-	if !cacheHit && computedBackend != nil && s.blockCache != nil && physicalIdx+1 < len(cached.segments) {
+	if !cacheHit && computedBackend != nil && s.blockCache != nil && segIndex+1 < len(segments) && !isSeekAlias && r != nil && r.Method == http.MethodGet {
 		if nextOff, nextLen, ok := cached.index.SegmentByteRange(cached.segments[physicalIdx+1]); ok {
 			s.blockCache.PrefetchRange(ctx, asset.AssetID, asset.MediaRevision, asset.FileSize, computedBackend, asset.RelPath, nextOff, nextLen)
 		}
@@ -331,7 +329,7 @@ func (s *Service) ServeRemuxSegment(ctx context.Context, w http.ResponseWriter, 
 	if !cacheHit {
 		status = "MISS"
 	}
-	relEndMS := max(segSpec.EndMS-win.startMS, int64(0))
+	relEndMS := max(min(segments[segIndex].EndMS, win.endMS)-win.startMS, int64(0))
 	setCMAFSegmentHeaders(w, status, segIndex, len(segments), relEndMS)
 	writeBytesResponse(w, r, ct, cc, data)
 	return nil
@@ -377,6 +375,7 @@ func (s *Service) ServeRemuxRawAudioSegment(ctx context.Context, w http.Response
 	segSpec := cached.segments[physicalIdx]
 
 	key := segcache.SegmentKey{
+		Timeline:      segcache.Timeline{GridMS: s.gridMS, Natural: true},
 		AssetID:       asset.AssetID,
 		MediaRevision: asset.MediaRevision,
 		ProfileHash:   "cmaf-remux-raw",
@@ -413,7 +412,7 @@ func (s *Service) ServeRemuxRawAudioSegment(ctx context.Context, w http.Response
 		return err
 	}
 
-	if !cacheHit && computedBackend != nil && s.blockCache != nil && physicalIdx+1 < len(cached.segments) {
+	if !cacheHit && computedBackend != nil && s.blockCache != nil && segIndex+1 < len(segments) && !isSeekAlias && r != nil && r.Method == http.MethodGet {
 		if nextOff, nextLen, ok := cached.index.SegmentByteRange(cached.segments[physicalIdx+1]); ok {
 			s.blockCache.PrefetchRange(ctx, asset.AssetID, asset.MediaRevision, asset.FileSize, computedBackend, asset.RelPath, nextOff, nextLen)
 		}
@@ -427,10 +426,29 @@ func (s *Service) ServeRemuxRawAudioSegment(ctx context.Context, w http.Response
 	if !cacheHit {
 		status = "MISS"
 	}
-	relEndMS := max(int64(0), segments[segIndex].EndMS-win.startMS)
+	relEndMS := max(int64(0), min(segments[segIndex].EndMS, win.endMS)-win.startMS)
 	setCMAFSegmentHeaders(w, status, segIndex, len(segments), relEndMS)
 	writeBytesResponse(w, r, "application/vnd.goby.raw-audio", cc, data)
 	return nil
+}
+
+// resolveAudioSchedule must make the same decision for playlists, init and media.
+// Fixed-grid audio is source-window scoped and never needs an origin index lookup.
+func (s *Service) resolveAudioSchedule(ctx context.Context, asset AssetMeta, claims ticket.Claims) (*cachedMediaIndex, error) {
+	if claims.FixedAudioGrid {
+		return nil, nil
+	}
+	idx, err := s.getOrLoadIndex(ctx, asset)
+	if err != nil {
+		if !errors.Is(err, cmaf.ErrUnsupported) || s.transcoder == nil {
+			return nil, err
+		}
+		return nil, nil
+	}
+	if len(idx.segments) == 0 {
+		return nil, ErrInvalidSegment
+	}
+	return idx, nil
 }
 
 // ServeHybridAudioSegment implements Tier 2 Demuxed Hybrid and Tier 3 Audio
@@ -481,7 +499,11 @@ func (s *Service) ServeHybridAudioSegment(
 		reqSegIndex = segIndex
 		isSeekAlias = segIndex == seekByTimeSegmentIndex
 	)
-	if idxCached, idxErr := s.getOrLoadIndex(ctx, asset); idxErr == nil && len(idxCached.segments) > 0 {
+	idxCached, idxErr := s.resolveAudioSchedule(ctx, asset, claims)
+	if idxErr != nil {
+		return idxErr
+	}
+	if idxCached != nil {
 		cached = idxCached
 		schedule = idxCached.segments
 		win := resolveMediaWindow(ctx, &claims, max(idxCached.index.DurationMS, asset.DurationMS))
@@ -506,7 +528,7 @@ func (s *Service) ServeHybridAudioSegment(
 			reqSegIndex = physicalIdx
 			startMS = schedule[physicalIdx].StartMS
 			durMS = schedule[physicalIdx].DurationMS()
-			relEndMS = max(schedule[physicalIdx].EndMS-win.startMS, int64(0))
+			relEndMS = max(min(sliced[segIndex].EndMS, win.endMS)-win.startMS, int64(0))
 		} else if win.active && firstIdx > 0 && firstIdx < len(schedule) {
 			startMS = schedule[firstIdx].StartMS
 		}
@@ -537,6 +559,7 @@ func (s *Service) ServeHybridAudioSegment(
 	}
 
 	key := segcache.SegmentKey{
+		Timeline:      segcache.Timeline{GridMS: s.gridMS, Natural: len(schedule) > 0},
 		AssetID:       asset.AssetID,
 		MediaRevision: asset.MediaRevision,
 		ProfileHash:   profile,
@@ -549,6 +572,7 @@ func (s *Service) ServeHybridAudioSegment(
 	}
 
 	return s.serveTranscodedCMAFSegment(ctx, w, r, transcodedCMAFSegmentParams{
+		sessionID: claims.PlaybackSession(), mode: TranscodeModeAudioCMAF, schedule: schedule,
 		key:          key,
 		contentType:  contentTypeMP4Audio,
 		cacheControl: cc,
@@ -640,6 +664,7 @@ func (s *Service) ServeTranscodeSegment(
 	trackKey := windowScopedTrack("video", win)
 
 	key := segcache.SegmentKey{
+		Timeline:      segcache.Timeline{GridMS: s.gridMS, Natural: false},
 		AssetID:       asset.AssetID,
 		MediaRevision: asset.MediaRevision,
 		ProfileHash:   profile,
@@ -656,6 +681,7 @@ func (s *Service) ServeTranscodeSegment(
 	}
 
 	return s.serveTranscodedCMAFSegment(ctx, w, r, transcodedCMAFSegmentParams{
+		sessionID: claims.PlaybackSession(), mode: TranscodeModeWindowCMAF,
 		key:          key,
 		contentType:  ct,
 		cacheControl: cc,

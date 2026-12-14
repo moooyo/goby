@@ -29,6 +29,8 @@ import (
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/core/playstate"
+	"github.com/moooyo/goby/internal/kernel/cmaf"
+	"github.com/moooyo/goby/internal/kernel/cmaf/cmaftest"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/kernel/workerwire"
@@ -166,15 +168,15 @@ func (r *stubAssetResolver) ResolveAsset(_ context.Context, assetID int64) (medi
 }
 
 type testEnv struct {
-	now         time.Time
-	bus         *bus.MemoryBus
-	idSvc       *identity.Service
-	catRepo     *stubCatalogRepo
-	catSvc      *catalog.Service
-	psSvc       *playstate.Service
-	mpSvc       *mediaplane.Service
-	workers     *compute.WorkerRegistry
-	workerAuth  *workerwire.Authenticator
+	now              time.Time
+	bus              *bus.MemoryBus
+	idSvc            *identity.Service
+	catRepo          *stubCatalogRepo
+	catSvc           *catalog.Service
+	psSvc            *playstate.Service
+	mpSvc            *mediaplane.Service
+	workers          *compute.WorkerRegistry
+	workerAuth       *workerwire.Authenticator
 	diagnostics      *playback.DecisionLog
 	releasedSessions []int64
 	curator          *stubMediaCurator
@@ -769,6 +771,7 @@ func TestEndToEndNativeLoginBrowsePlaybackAndPlaystateRYW(t *testing.T) {
 
 	// 5. Write-Through Read-Your-Writes: progress -> home Resume -> stop (>=90%) -> watched + NextUp.
 	progRec := doJSON(t, env.mux, http.MethodPost, "/api/v1/playback/progress", tok, map[string]any{
+		"playback_id": sessResp.PlaybackID, "intent_revision": sessResp.IntentRevision, "plan_revision": sessResp.PlanRevision, "event_seq": 1, "presented": true,
 		"item_id":     101,
 		"asset_id":    501,
 		"tier":        "direct_play",
@@ -788,6 +791,7 @@ func TestEndToEndNativeLoginBrowsePlaybackAndPlaystateRYW(t *testing.T) {
 
 	// Stop at 95% -> immediately watched and removed from Resume.
 	stopRec := doJSON(t, env.mux, http.MethodPost, "/api/v1/playback/stop", tok, map[string]any{
+		"playback_id": sessResp.PlaybackID, "intent_revision": sessResp.IntentRevision, "plan_revision": sessResp.PlanRevision, "event_seq": 2, "presented": true, "terminal_op_id": "test-stop", "reason": "normal",
 		"item_id":     101,
 		"position_ms": 6_650_000,
 	})
@@ -1578,16 +1582,43 @@ func TestCreatePlaybackSessionPlayableSegmentsWindowTicket(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewSigner: %v", err)
 	}
-	mpSvc, err := mediaplane.NewService(mediaplane.Config{Signer: signer, Now: nowFn})
-	if err != nil {
-		t.Fatalf("NewService: %v", err)
+	// GOPs start every four seconds. The shared source should not be opened to resolve the anchor.
+	samples := make([][]byte, 15)
+	for i := range samples {
+		samples[i] = []byte{0, 0, 0, 1, 0x65}
 	}
-	handler := apiv1.NewHandler(apiv1.Config{
-		Identity:   idSvc,
-		Catalog:    catSvc,
-		MediaPlane: mpSvc,
-		Now:        nowFn,
+	body, built := cmaftest.BuildSyntheticMP4Fixture(cmaftest.SyntheticMP4Spec{
+		MovieDuration: 60000,
+		Video: &cmaftest.SyntheticMP4TrackSpec{
+			Config:  cmaf.TrackConfig{TrackID: 1, Codec: cmaf.CodecH264, Timescale: 1000, Width: 1920, Height: 1080, NALLengthSize: 4, CodecConfig: []byte{1, 100, 0, 40, 255, 225, 0, 4, 103, 100, 0, 40, 1, 0, 2, 104, 235}},
+			Samples: samples, STTS: []cmaftest.MP4STTSEntry{{Count: 15, Delta: 4000}},
+		},
+		Audios: []cmaftest.SyntheticMP4TrackSpec{{ContainerTrackIndex: 1,
+			Config:  cmaf.TrackConfig{TrackID: 2, Codec: cmaf.CodecAAC, Timescale: 48000, SampleRate: 48000, Channels: 2, SampleSize: 16, CodecConfig: []byte{0x11, 0x90}},
+			Samples: samples, STTS: []cmaftest.MP4STTSEntry{{Count: 15, Delta: 192000}},
+		}},
 	})
+	raw, err := cmaftest.MarshalMultiAudioIndex(built, 0, cmaftest.IndexEncodeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	blobs := blob.NewMemoryStore()
+	key, _, err := blobs.Put(ctx, bytes.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend := storage.NewMemoryBackend()
+	defer backend.Close()
+	assets := &staticTestAssetResolver{backend: backend, meta: mediaplane.AssetMeta{
+		AssetID: sharedAssetID, MediaRevision: 1, Container: "mp4", RelPath: "shows/S01E01-E02.mp4", DurationMS: 60000, FileSize: int64(len(body)), IndexBlobKey: key,
+		Video: &mediaplane.VideoTrackMeta{Index: 0, Codec: "h264"}, AudioTracks: []mediaplane.TrackMeta{{Index: 1, Codec: "aac"}},
+	}}
+	mpSvc, err := mediaplane.NewService(mediaplane.Config{Signer: signer, Now: nowFn, Assets: assets, Blobs: blobs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mpSvc.Close()
+	handler := apiv1.NewHandler(apiv1.Config{Identity: idSvc, Catalog: catSvc, MediaPlane: mpSvc, Now: nowFn})
 	mux := http.NewServeMux()
 	mux.Handle("/api/v1/", handler.Routes())
 
@@ -1608,6 +1639,9 @@ func TestCreatePlaybackSessionPlayableSegmentsWindowTicket(t *testing.T) {
 	}
 	if sess.Tier == playback.TierDirectPlay {
 		t.Fatalf("sub-window PlayableSegment must bypass TierDirectPlay so [start_ms, end_ms) is enforced, got %s", sess.Tier)
+	}
+	if m := sess.NativeStream; sess.SourceStartMS != 30000 || m == nil || m.PrerollMS != 2000 || m.Video == nil || m.Audio == nil || m.Video.TimestampOffsetMS != -28000 || m.Audio.TimestampOffsetMS != -28000 {
+		t.Fatalf("expected 28s anchor and 2s preroll for both tracks, got %+v", m)
 	}
 	if sess.DurationMS != 30_000 {
 		t.Fatalf("expected windowed DurationMS=30000, got %d", sess.DurationMS)

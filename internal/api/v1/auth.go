@@ -94,6 +94,7 @@ func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) handleLogout(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
 	if err := h.identity.RevokeSession(r.Context(), principal.SessionID); err != nil {
 		if errors.Is(err, identity.ErrNotFound) {
+			h.playbackFacade.ReleaseLogin(r.Context(), principal.User.ID, principal.SessionID)
 			h.events.revokeSession(principal.SessionID, "logout")
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -101,6 +102,7 @@ func (h *Handler) handleLogout(w http.ResponseWriter, r *http.Request, principal
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to revoke session")
 		return
 	}
+	h.playbackFacade.ReleaseLogin(r.Context(), principal.User.ID, principal.SessionID)
 	h.events.revokeSession(principal.SessionID, "logout")
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -257,6 +259,7 @@ func (h *Handler) handleRevokeOwnSession(w http.ResponseWriter, r *http.Request,
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to revoke session")
 		return
 	}
+	h.playbackFacade.ReleaseLogin(r.Context(), principal.User.ID, sessionID)
 	h.events.revokeSession(sessionID, "session_revoked")
 	w.WriteHeader(http.StatusNoContent)
 }

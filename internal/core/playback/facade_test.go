@@ -1,10 +1,16 @@
 package playback
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"testing"
+	"time"
 
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
+	"github.com/moooyo/goby/internal/core/playstate"
+	"github.com/moooyo/goby/internal/kernel/ticket"
 )
 
 func TestBuildAssetDescriptorDetectsDVAndHDRConsistently(t *testing.T) {
@@ -43,8 +49,8 @@ func TestBuildAssetDescriptorDetectsDVAndHDRConsistently(t *testing.T) {
 		},
 	})
 
-	if desc.Video == nil || !desc.Video.DolbyVision || !desc.Video.HDR {
-		t.Fatalf("expected DolbyVision + HDR=true when DVProfile=8, got %+v", desc.Video)
+	if desc.Video == nil || !desc.Video.DolbyVision || !desc.Video.HDR || desc.Video.DVProfile != 8 {
+		t.Fatalf("expected DolbyVision + HDR=true + DVProfile=8 when DVProfile=8, got %+v", desc.Video)
 	}
 	if len(desc.AudioStreams) != 1 || desc.AudioStreams[0].Codec != "eac3" {
 		t.Fatalf("unexpected audio streams: %+v", desc.AudioStreams)
@@ -87,5 +93,602 @@ func TestBuildTicketClaimsAppliesUserBitrateCapAndBurnInProfile(t *testing.T) {
 	}
 	if claims.AllowedPrefix != "/media/v1/assets/101/" {
 		t.Fatalf("AllowedPrefix = %q", claims.AllowedPrefix)
+	}
+
+	// Verify GridMS propagation and AllowTranscode policy clamp (request cannot broaden user policy).
+	plan.GridDurationMS = 2000
+	principal.User.AllowTranscode = false
+	clamped := BuildTicketClaims(principal, 101, 4, plan, true, "/media/v1/assets/101/")
+	if clamped.GridMS != 2000 {
+		t.Fatalf("GridMS = %d, want 2000", clamped.GridMS)
+	}
+	if clamped.AllowTranscode {
+		t.Fatalf("expected BuildTicketClaims to clamp AllowTranscode=false when principal.User.AllowTranscode=false")
+	}
+}
+
+type stubCatalogRepo struct {
+	details map[int64]*catalog.ItemDetail
+}
+
+func (r *stubCatalogRepo) ListLibraries(context.Context) ([]catalog.LibraryView, error) {
+	return []catalog.LibraryView{{ID: 1, Name: "Movies", Kind: catalog.LibraryKindMovie}}, nil
+}
+
+func (r *stubCatalogRepo) GetItemDetail(_ context.Context, itemID int64) (*catalog.ItemDetail, error) {
+	d, ok := r.details[itemID]
+	if !ok {
+		return nil, catalog.ErrNotFound
+	}
+	return d, nil
+}
+
+func (r *stubCatalogRepo) QueryLongTail(context.Context, catalog.UserAccess, catalog.LongTailFilter) ([]catalog.ItemSummary, int, error) {
+	return nil, 0, nil
+}
+
+func (r *stubCatalogRepo) QueryLibraryFallback(context.Context, catalog.UserAccess, int64, catalog.ItemKind, catalog.SortField, bool, int, int) ([]catalog.ItemSummary, int, error) {
+	return nil, 0, nil
+}
+
+type stubTicketMinter struct {
+	err    error
+	minted []ticket.Claims
+	failOn int64
+}
+
+func (m *stubTicketMinter) MintAssetTicket(claims ticket.Claims, _ time.Duration) (string, string, error) {
+	if m.err != nil && (m.failOn == 0 || m.failOn == claims.AssetID) {
+		return "", "", m.err
+	}
+	m.minted = append(m.minted, claims)
+	return fmt.Sprintf("tok-a%d-p%d-g%d", claims.AssetID, claims.PlaybackID, claims.GridMS), claims.AllowedPrefix, nil
+}
+
+func newTestFacade(t *testing.T, details map[int64]*catalog.ItemDetail, ps *playstate.Service, minter *stubTicketMinter) *SessionFacade {
+	t.Helper()
+	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), &stubCatalogRepo{details: details})
+	return NewSessionFacade(FacadeConfig{
+		Catalog:        catSvc,
+		Playstate:      ps,
+		Tickets:        minter,
+		Diagnostics:    NewDecisionLog(32),
+		GridDurationMS: 4000,
+		Now:            func() time.Time { return time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC) },
+	})
+}
+
+func mkTestAsset(id, verID int64, container, codec string, w, h, bd int, durMS int64, audio []catalog.MediaStream, subs []catalog.MediaStream) catalog.MediaAsset {
+	streams := []catalog.MediaStream{
+		{AssetID: id, StreamIndex: 0, Kind: "video", Codec: codec, Width: int32(w), Height: int32(h), BitDepth: int16(bd)},
+	}
+	for _, a := range audio {
+		a.AssetID = id
+		streams = append(streams, a)
+	}
+	for _, s := range subs {
+		s.AssetID = id
+		streams = append(streams, s)
+	}
+	return catalog.MediaAsset{
+		ID:            id,
+		VersionID:     verID,
+		LibraryID:     1,
+		RelPath:       fmt.Sprintf("movies/asset-%d.%s", id, container),
+		Container:     container,
+		DurationMS:    durMS,
+		BitrateBPS:    12_000_000,
+		MediaRevision: 1,
+		Status:        "active",
+		ProbeSource:   "rust",
+		Streams:       streams,
+	}
+}
+
+func TestRFCv6E1AutoSelectionPinBindingAndAllSourcesBothOrders(t *testing.T) {
+	ctx := context.Background()
+	const itemID int64 = 1001
+	engAAC := []catalog.MediaStream{{StreamIndex: 1, Kind: "audio", Codec: "aac", Channels: 2, Language: "eng", IsDefault: true}}
+	asset4K := mkTestAsset(501, 11, "mkv", "hevc", 3840, 2160, 10, 600_000, engAAC, nil)
+	asset1080 := mkTestAsset(502, 12, "mp4", "h264", 1920, 1080, 8, 600_500, engAAC, nil)
+
+	h264OnlyClient := ClientCapability{
+		Containers:       []string{"mp4"},
+		VideoCodecs:      []string{"h264"},
+		AudioCodecs:      []string{"aac"},
+		MaxWidth:         1920,
+		MaxHeight:        1080,
+		MaxBitrateBPS:    20_000_000,
+		MaxAudioChannels: 2,
+	}
+	hevc4KClient := ClientCapability{
+		Containers:       []string{"mp4", "mkv"},
+		VideoCodecs:      []string{"h264", "hevc"},
+		AudioCodecs:      []string{"aac"},
+		MaxWidth:         3840,
+		MaxHeight:        2160,
+		MaxBitrateBPS:    40_000_000,
+		MaxAudioChannels: 6,
+		Supports10Bit:    true,
+	}
+
+	userNoTC := identity.Principal{
+		SessionID: 77,
+		User:      identity.User{ID: 7, AllowTranscode: false},
+	}
+	userAllowTC := identity.Principal{
+		SessionID: 77,
+		User:      identity.User{ID: 7, AllowTranscode: true},
+	}
+	access := catalog.UserAccess{UserID: 7, AllLibraries: true}
+
+	orders := []struct {
+		name     string
+		versions []catalog.MediaVersion
+	}{
+		{
+			name: "4K_default_first_then_1080p_alt",
+			versions: []catalog.MediaVersion{
+				{ID: 11, ItemID: itemID, Label: "4K REMUX", IsDefault: true, Assets: []catalog.MediaAsset{asset4K}},
+				{ID: 12, ItemID: itemID, Label: "1080p H.264", IsDefault: false, Assets: []catalog.MediaAsset{asset1080}},
+			},
+		},
+		{
+			name: "1080p_alt_first_then_4K_default",
+			versions: []catalog.MediaVersion{
+				{ID: 12, ItemID: itemID, Label: "1080p H.264", IsDefault: false, Assets: []catalog.MediaAsset{asset1080}},
+				{ID: 11, ItemID: itemID, Label: "4K REMUX", IsDefault: true, Assets: []catalog.MediaAsset{asset4K}},
+			},
+		},
+	}
+
+	for _, ord := range orders {
+		t.Run(ord.name, func(t *testing.T) {
+			detail := &catalog.ItemDetail{
+				ItemSummary: catalog.ItemSummary{ID: itemID, LibraryID: 1, Kind: catalog.KindMovie, Title: "E1 Movie", DurationMS: 600_000},
+				Versions:    ord.versions,
+			}
+
+			// 1. Single-source Auto with AllowTranscode=false picks compatible 1080p H.264 and mints only 1 ticket.
+			minter := &stubTicketMinter{}
+			fac := newTestFacade(t, map[int64]*catalog.ItemDetail{itemID: detail}, nil, minter)
+			got, err := fac.PlanSingle(ctx, SingleSessionRequest{
+				Protocol:  "native",
+				Principal: userNoTC,
+				Access:    access,
+				ItemID:    itemID,
+				Client:    h264OnlyClient,
+			})
+			if err != nil {
+				t.Fatalf("PlanSingle Auto (AllowTranscode=false): %v", err)
+			}
+			if got.Asset.ID != asset1080.ID || got.Plan.Tier != TierDirectPlay {
+				t.Fatalf("expected compatible 1080p asset %d TierDirectPlay, got asset %d tier %s", asset1080.ID, got.Asset.ID, got.Plan.Tier)
+			}
+			if len(minter.minted) != 1 || minter.minted[0].AssetID != asset1080.ID {
+				t.Fatalf("expected exactly 1 minted ticket for winner, got %+v", minter.minted)
+			}
+			if len(got.Rejections) != 1 || got.Rejections[0].AssetID != asset4K.ID {
+				t.Fatalf("expected 4K rejection recorded, got %+v", got.Rejections)
+			}
+
+			// 2. Single-source Auto with AllowTranscode=true still prefers compatible 1080p over transcoding 4K!
+			gotAllow, err := fac.PlanSingle(ctx, SingleSessionRequest{
+				Protocol:  "native",
+				Principal: userAllowTC,
+				Access:    access,
+				ItemID:    itemID,
+				Client:    h264OnlyClient,
+			})
+			if err != nil || gotAllow.Asset.ID != asset1080.ID || gotAllow.Plan.Tier != TierDirectPlay {
+				t.Fatalf("expected Auto with AllowTranscode=true to prefer compatible 1080p DirectPlay, got (%+v, %v)", gotAllow, err)
+			}
+
+			// 3. 4K HEVC-capable client keeps default 4K HEVC (stable tie-break favors primary/default).
+			got4K, err := fac.PlanSingle(ctx, SingleSessionRequest{
+				Protocol:  "native",
+				Principal: userNoTC,
+				Access:    access,
+				ItemID:    itemID,
+				Client:    hevc4KClient,
+			})
+			if err != nil || got4K.Asset.ID != asset4K.ID || got4K.Plan.Tier != TierDirectPlay {
+				t.Fatalf("4K HEVC client must keep default 4K asset %d, got (%+v, %v)", asset4K.ID, got4K, err)
+			}
+
+			// 4. Explicit pin (AssetID, VersionID, or SelectionPinned) is binding and NEVER switches!
+			for _, pinReq := range []SingleSessionRequest{
+				{Protocol: "native", Principal: userNoTC, Access: access, ItemID: itemID, AssetID: asset4K.ID, Client: h264OnlyClient},
+				{Protocol: "native", Principal: userNoTC, Access: access, ItemID: itemID, VersionID: 11, Client: h264OnlyClient},
+				{Protocol: "native", Principal: userNoTC, Access: access, ItemID: itemID, SelectionMode: SelectionPinned, Client: h264OnlyClient},
+			} {
+				if _, err := fac.PlanSingle(ctx, pinReq); !errors.Is(err, ErrTranscodeDisallowed) {
+					t.Fatalf("pinned 4K request must fail with ErrTranscodeDisallowed, got %v", err)
+				}
+			}
+
+			// 5. All-sources (Emby) skips incompatible 4K candidate and returns surviving 1080p source.
+			allRes, err := fac.PlanAllSources(ctx, AllSourcesRequest{
+				Protocol:  "emby",
+				Principal: userNoTC,
+				Access:    access,
+				ItemID:    itemID,
+				Client:    h264OnlyClient,
+			})
+			if err != nil {
+				t.Fatalf("PlanAllSources: %v", err)
+			}
+			if len(allRes.Sources) != 1 || allRes.Sources[0].Asset.ID != asset1080.ID {
+				t.Fatalf("expected 1 surviving compatible source (%d), got %+v", asset1080.ID, allRes.Sources)
+			}
+			if len(allRes.Rejections) != 1 || allRes.Rejections[0].AssetID != asset4K.ID {
+				t.Fatalf("expected 4K rejection in PlanAllSources, got %+v", allRes.Rejections)
+			}
+
+			// 6. All-sources explicit RequestedAssetID pin fails when incompatible.
+			if _, err := fac.PlanAllSources(ctx, AllSourcesRequest{
+				Protocol:         "emby",
+				Principal:        userNoTC,
+				Access:           access,
+				ItemID:           itemID,
+				RequestedAssetID: asset4K.ID,
+				Client:           h264OnlyClient,
+			}); !errors.Is(err, ErrTranscodeDisallowed) {
+				t.Fatalf("PlanAllSources explicit bad asset must fail with ErrTranscodeDisallowed, got %v", err)
+			}
+		})
+	}
+}
+
+func TestRFCv6G1EquivalenceGuardrailsNeverSwapEditionsOrDropTracks(t *testing.T) {
+	ctx := context.Background()
+	const itemID int64 = 1002
+	h264Client := ClientCapability{
+		Containers:       []string{"mp4"},
+		VideoCodecs:      []string{"h264"},
+		AudioCodecs:      []string{"aac"},
+		MaxWidth:         1920,
+		MaxHeight:        1080,
+		MaxBitrateBPS:    20_000_000,
+		MaxAudioChannels: 2,
+		ClientVTT:        true,
+	}
+	userNoTC := identity.Principal{SessionID: 1, User: identity.User{ID: 1, AllowTranscode: false}}
+	access := catalog.UserAccess{UserID: 1, AllLibraries: true}
+	engAAC := []catalog.MediaStream{{StreamIndex: 1, Kind: "audio", Codec: "aac", Channels: 2, Language: "eng", IsDefault: true}}
+
+	t.Run("distinct edition labels are never assumed equivalent", func(t *testing.T) {
+		detail := &catalog.ItemDetail{
+			ItemSummary: catalog.ItemSummary{ID: itemID, LibraryID: 1, Kind: catalog.KindMovie, DurationMS: 600_000},
+			Versions: []catalog.MediaVersion{
+				{ID: 1, ItemID: itemID, Label: "4K", IsDefault: true, Assets: []catalog.MediaAsset{mkTestAsset(101, 1, "mkv", "hevc", 3840, 2160, 10, 600_000, engAAC, nil)}},
+				{ID: 2, ItemID: itemID, Label: "Director's Cut 1080p", IsDefault: false, Assets: []catalog.MediaAsset{mkTestAsset(102, 2, "mp4", "h264", 1920, 1080, 8, 600_000, engAAC, nil)}},
+			},
+		}
+		fac := newTestFacade(t, map[int64]*catalog.ItemDetail{itemID: detail}, nil, &stubTicketMinter{})
+		if _, err := fac.PlanSingle(ctx, SingleSessionRequest{Protocol: "native", Principal: userNoTC, Access: access, ItemID: itemID, Client: h264Client}); !errors.Is(err, ErrTranscodeDisallowed) {
+			t.Fatalf("must not silently swap 4K default to Director's Cut, got err=%v", err)
+		}
+	})
+
+	t.Run("matching edition signature with different quality tags IS equivalent", func(t *testing.T) {
+		detail := &catalog.ItemDetail{
+			ItemSummary: catalog.ItemSummary{ID: itemID, LibraryID: 1, Kind: catalog.KindMovie, DurationMS: 600_000},
+			Versions: []catalog.MediaVersion{
+				{ID: 1, ItemID: itemID, Label: "Director's Cut 4K", IsDefault: true, Assets: []catalog.MediaAsset{mkTestAsset(101, 1, "mkv", "hevc", 3840, 2160, 10, 600_000, engAAC, nil)}},
+				{ID: 2, ItemID: itemID, Label: "Director's Cut 1080p", IsDefault: false, Assets: []catalog.MediaAsset{mkTestAsset(102, 2, "mp4", "h264", 1920, 1080, 8, 600_000, engAAC, nil)}},
+			},
+		}
+		fac := newTestFacade(t, map[int64]*catalog.ItemDetail{itemID: detail}, nil, &stubTicketMinter{})
+		got, err := fac.PlanSingle(ctx, SingleSessionRequest{Protocol: "native", Principal: userNoTC, Access: access, ItemID: itemID, Client: h264Client})
+		if err != nil || got.Asset.ID != 102 {
+			t.Fatalf("same edition Director's Cut 1080p should be selected, got (%+v, %v)", got, err)
+		}
+	})
+
+	t.Run("duration mismatch rejects mislabeled different cut", func(t *testing.T) {
+		detail := &catalog.ItemDetail{
+			ItemSummary: catalog.ItemSummary{ID: itemID, LibraryID: 1, Kind: catalog.KindMovie, DurationMS: 600_000},
+			Versions: []catalog.MediaVersion{
+				{ID: 1, ItemID: itemID, Label: "4K", IsDefault: true, Assets: []catalog.MediaAsset{mkTestAsset(101, 1, "mkv", "hevc", 3840, 2160, 10, 600_000, engAAC, nil)}},
+				{ID: 2, ItemID: itemID, Label: "1080p", IsDefault: false, Assets: []catalog.MediaAsset{mkTestAsset(102, 2, "mp4", "h264", 1920, 1080, 8, 720_000, engAAC, nil)}},
+			},
+		}
+		fac := newTestFacade(t, map[int64]*catalog.ItemDetail{itemID: detail}, nil, &stubTicketMinter{})
+		if _, err := fac.PlanSingle(ctx, SingleSessionRequest{Protocol: "native", Principal: userNoTC, Access: access, ItemID: itemID, Client: h264Client}); !errors.Is(err, ErrTranscodeDisallowed) {
+			t.Fatalf("must reject duration-mismatched cut, got err=%v", err)
+		}
+	})
+
+	t.Run("semantic audio remapping resolves alternate language by metadata not stream number", func(t *testing.T) {
+		primaryAudio := []catalog.MediaStream{
+			{StreamIndex: 1, Kind: "audio", Codec: "aac", Channels: 2, Language: "eng", IsDefault: true},
+			{StreamIndex: 2, Kind: "audio", Codec: "aac", Channels: 2, Language: "jpn"},
+		}
+		altAudioReordered := []catalog.MediaStream{
+			{StreamIndex: 1, Kind: "audio", Codec: "aac", Channels: 2, Language: "ja"}, // ISO-639-1 at index 1!
+			{StreamIndex: 2, Kind: "audio", Codec: "aac", Channels: 2, Language: "en", IsDefault: true},
+		}
+		detail := &catalog.ItemDetail{
+			ItemSummary: catalog.ItemSummary{ID: itemID, LibraryID: 1, Kind: catalog.KindMovie, DurationMS: 600_000},
+			Versions: []catalog.MediaVersion{
+				{ID: 1, ItemID: itemID, Label: "4K", IsDefault: true, Assets: []catalog.MediaAsset{mkTestAsset(101, 1, "mkv", "hevc", 3840, 2160, 10, 600_000, primaryAudio, nil)}},
+				{ID: 2, ItemID: itemID, Label: "1080p", IsDefault: false, Assets: []catalog.MediaAsset{mkTestAsset(102, 2, "mp4", "h264", 1920, 1080, 8, 600_000, altAudioReordered, nil)}},
+			},
+		}
+		fac := newTestFacade(t, map[int64]*catalog.ItemDetail{itemID: detail}, nil, &stubTicketMinter{})
+		wantJpnOnPrimary := 2
+		got, err := fac.PlanSingle(ctx, SingleSessionRequest{
+			Protocol:          "native",
+			Principal:         userNoTC,
+			Access:            access,
+			ItemID:            itemID,
+			Client:            h264Client,
+			PreferredAudioIdx: &wantJpnOnPrimary,
+		})
+		if err != nil || got.Asset.ID != 102 || got.Plan.SelectedAudioIdx != 1 {
+			t.Fatalf("expected semantic remap to alt asset 102 audio idx 1 (jpn), got (%+v, %v)", got, err)
+		}
+	})
+
+	t.Run("missing alternate language, commentary, or forced/required subtitle rejects alternative", func(t *testing.T) {
+		primaryMulti := []catalog.MediaStream{
+			{StreamIndex: 1, Kind: "audio", Codec: "aac", Channels: 2, Language: "eng", IsDefault: true},
+			{StreamIndex: 2, Kind: "audio", Codec: "aac", Channels: 2, Language: "jpn"},
+			{StreamIndex: 3, Kind: "audio", Codec: "aac", Channels: 2, Language: "eng", Title: "Director Commentary"},
+		}
+		primarySubs := []catalog.MediaStream{
+			{StreamIndex: 4, Kind: "subtitle", Codec: "srt", Language: "zho"},
+		}
+		detail := &catalog.ItemDetail{
+			ItemSummary: catalog.ItemSummary{ID: itemID, LibraryID: 1, Kind: catalog.KindMovie, DurationMS: 600_000},
+			Versions: []catalog.MediaVersion{
+				{ID: 1, ItemID: itemID, Label: "4K", IsDefault: true, Assets: []catalog.MediaAsset{mkTestAsset(101, 1, "mkv", "hevc", 3840, 2160, 10, 600_000, primaryMulti, primarySubs)}},
+				{ID: 2, ItemID: itemID, Label: "1080p", IsDefault: false, Assets: []catalog.MediaAsset{mkTestAsset(102, 2, "mp4", "h264", 1920, 1080, 8, 600_000, engAAC, nil)}},
+			},
+		}
+		fac := newTestFacade(t, map[int64]*catalog.ItemDetail{itemID: detail}, nil, &stubTicketMinter{})
+
+		jpnIdx := 2
+		if _, err := fac.PlanSingle(ctx, SingleSessionRequest{Protocol: "native", Principal: userNoTC, Access: access, ItemID: itemID, Client: h264Client, PreferredAudioIdx: &jpnIdx}); !errors.Is(err, ErrTranscodeDisallowed) {
+			t.Fatalf("must reject alt missing jpn audio, got %v", err)
+		}
+		commIdx := 3
+		if _, err := fac.PlanSingle(ctx, SingleSessionRequest{Protocol: "native", Principal: userNoTC, Access: access, ItemID: itemID, Client: h264Client, PreferredAudioIdx: &commIdx}); !errors.Is(err, ErrTranscodeDisallowed) {
+			t.Fatalf("must reject alt missing commentary track, got %v", err)
+		}
+		subIdx := 4
+		if _, err := fac.PlanSingle(ctx, SingleSessionRequest{Protocol: "native", Principal: userNoTC, Access: access, ItemID: itemID, Client: h264Client, PreferredSubIdx: &subIdx}); !errors.Is(err, ErrTranscodeDisallowed) {
+			t.Fatalf("must reject alt missing requested subtitle, got %v", err)
+		}
+
+		forcedSubs := []catalog.MediaStream{{StreamIndex: 4, Kind: "subtitle", Codec: "srt", Language: "eng", IsForced: true}}
+		detailForced := &catalog.ItemDetail{
+			ItemSummary: catalog.ItemSummary{ID: itemID, LibraryID: 1, Kind: catalog.KindMovie, DurationMS: 600_000},
+			Versions: []catalog.MediaVersion{
+				{ID: 1, ItemID: itemID, Label: "4K", IsDefault: true, Assets: []catalog.MediaAsset{mkTestAsset(101, 1, "mkv", "hevc", 3840, 2160, 10, 600_000, engAAC, forcedSubs)}},
+				{ID: 2, ItemID: itemID, Label: "1080p", IsDefault: false, Assets: []catalog.MediaAsset{mkTestAsset(102, 2, "mp4", "h264", 1920, 1080, 8, 600_000, engAAC, nil)}},
+			},
+		}
+		facForced := newTestFacade(t, map[int64]*catalog.ItemDetail{itemID: detailForced}, nil, &stubTicketMinter{})
+		if _, err := facForced.PlanSingle(ctx, SingleSessionRequest{Protocol: "native", Principal: userNoTC, Access: access, ItemID: itemID, Client: h264Client}); !errors.Is(err, ErrTranscodeDisallowed) {
+			t.Fatalf("must reject alt missing forced subtitle, got %v", err)
+		}
+	})
+}
+
+func TestRFCv6FacadePolicyClampOwnershipClaimsConcurrencyAndErrors(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	const itemID int64 = 1003
+	engAAC := []catalog.MediaStream{{StreamIndex: 1, Kind: "audio", Codec: "aac", Channels: 2, Language: "eng", IsDefault: true}}
+	assetHEVC := mkTestAsset(601, 21, "mkv", "hevc", 3840, 2160, 10, 600_000, engAAC, nil)
+	assetH264 := mkTestAsset(602, 22, "mp4", "h264", 1920, 1080, 8, 600_000, engAAC, nil)
+
+	h264Client := ClientCapability{
+		Containers:       []string{"mp4"},
+		VideoCodecs:      []string{"h264"},
+		AudioCodecs:      []string{"aac"},
+		MaxWidth:         1920,
+		MaxHeight:        1080,
+		MaxBitrateBPS:    20_000_000,
+		MaxAudioChannels: 2,
+	}
+	access := catalog.UserAccess{UserID: 7, AllLibraries: true}
+
+	t.Run("policy clamp forbids request AllowTranscode=true from broadening user AllowTranscode=false", func(t *testing.T) {
+		detail := &catalog.ItemDetail{
+			ItemSummary: catalog.ItemSummary{ID: itemID, LibraryID: 1, Kind: catalog.KindMovie, DurationMS: 600_000},
+			Versions:    []catalog.MediaVersion{{ID: 21, ItemID: itemID, Label: "4K", IsDefault: true, Assets: []catalog.MediaAsset{assetHEVC}}},
+		}
+		fac := newTestFacade(t, map[int64]*catalog.ItemDetail{itemID: detail}, nil, &stubTicketMinter{})
+		userNoTC := identity.Principal{SessionID: 5, User: identity.User{ID: 7, AllowTranscode: false}}
+
+		if _, err := fac.PlanSingle(ctx, SingleSessionRequest{
+			Protocol:       "native",
+			Principal:      userNoTC,
+			Access:         access,
+			ItemID:         itemID,
+			Client:         h264Client,
+			AllowTranscode: boolPtr(true),
+		}); !errors.Is(err, ErrTranscodeDisallowed) {
+			t.Fatalf("PlanSingle must clamp AllowTranscode to user policy, got %v", err)
+		}
+
+		if _, err := fac.PlanAllSources(ctx, AllSourcesRequest{
+			Protocol:       "emby",
+			Principal:      userNoTC,
+			Access:         access,
+			ItemID:         itemID,
+			Client:         h264Client,
+			AllowTranscode: boolPtr(true),
+		}); !errors.Is(err, ErrTranscodeDisallowed) {
+			t.Fatalf("PlanAllSources must clamp AllowTranscode to user policy, got %v", err)
+		}
+	})
+
+	t.Run("PlaybackID, GridMS, Claims exposure, CheckPlaybackConcurrency, and SkipConcurrencyCheck", func(t *testing.T) {
+		detail := &catalog.ItemDetail{
+			ItemSummary: catalog.ItemSummary{ID: itemID, LibraryID: 1, Kind: catalog.KindMovie, DurationMS: 600_000},
+			Versions:    []catalog.MediaVersion{{ID: 22, ItemID: itemID, Label: "1080p", IsDefault: true, Assets: []catalog.MediaAsset{assetH264}}},
+		}
+		ps := playstate.NewService(playstate.NewMemoryStore(), nil, playstate.Config{NodeID: "test"})
+		if _, err := ps.AdmitPlayback(ctx, playstate.AdmitPlaybackRequest{
+			PlaybackID:        9001,
+			AuthSessionID:     55,
+			UserID:            7,
+			ItemID:            itemID,
+			AssetID:           assetH264.ID,
+			LogicalDurationMS: 600_000,
+			Tier:              string(TierDirectPlay),
+			MaxActiveSessions: 1,
+			StrictAdmission:   true,
+			Now:               now,
+		}); err != nil {
+			t.Fatalf("AdmitPlayback(9001): %v", err)
+		}
+
+		minter := &stubTicketMinter{}
+		fac := newTestFacade(t, map[int64]*catalog.ItemDetail{itemID: detail}, ps, minter)
+		cappedUser := identity.Principal{
+			SessionID: 55, // same login session as playback 9001!
+			User:      identity.User{ID: 7, AllowTranscode: true, MaxActiveSessions: 1},
+		}
+
+		if err := fac.CheckPlaybackConcurrency(cappedUser, 9001, now); err != nil {
+			t.Fatalf("same playbackID renegotiation must pass, got %v", err)
+		}
+		if err := fac.CheckPlaybackConcurrency(cappedUser, 9002, now); !errors.Is(err, ErrConcurrencyLimit) {
+			t.Fatalf("distinct playbackID sharing login at cap must fail with ErrConcurrencyLimit, got %v", err)
+		}
+		if err := fac.CheckConcurrency(cappedUser, now); !errors.Is(err, ErrConcurrencyLimit) {
+			t.Fatalf("CheckConcurrency without playbackID must not bypass playback-tracked cap, got %v", err)
+		}
+
+		request := SingleSessionRequest{Protocol: "native", Principal: cappedUser, Access: access, ItemID: itemID, PlaybackID: 9002, Client: h264Client}
+		if _, err := fac.PlanSingle(ctx, request); !errors.Is(err, ErrConcurrencyLimit) {
+			t.Fatalf("a fresh ID alone cannot skip admission, got %v", err)
+		}
+		request.SkipConcurrencyCheck = true // The caller will perform atomic admission.
+		planned, err := fac.PlanSingle(ctx, request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if planned.Claims.PlaybackID != 9002 || planned.Claims.GridMS != 4000 {
+			t.Fatalf("unexpected PlannedSource.Claims: %+v", planned.Claims)
+		}
+		if len(minter.minted) != 1 || minter.minted[0].PlaybackID != 9002 || minter.minted[0].GridMS != 4000 {
+			t.Fatalf("unexpected minted claims: %+v", minter.minted)
+		}
+
+		if _, err := fac.PlanSingle(ctx, SingleSessionRequest{
+			Protocol:             "native",
+			Principal:            cappedUser,
+			Access:               access,
+			ItemID:               itemID,
+			SkipConcurrencyCheck: true,
+			Client:               h264Client,
+		}); err != nil {
+			t.Fatalf("PlanSingle with SkipConcurrencyCheck=true failed: %v", err)
+		}
+
+		allRes, err := fac.PlanAllSources(ctx, AllSourcesRequest{
+			Protocol:             "emby",
+			Principal:            cappedUser,
+			Access:               access,
+			ItemID:               itemID,
+			PlaybackID:           9003,
+			SkipConcurrencyCheck: true,
+			Client:               h264Client,
+		})
+		if err != nil || len(allRes.Sources) != 1 {
+			t.Fatalf("PlanAllSources: got (%+v, %v)", allRes, err)
+		}
+		if allRes.Sources[0].Claims.PlaybackID != 9003 || allRes.Sources[0].Claims.GridMS != 4000 {
+			t.Fatalf("unexpected PlanAllSources Claims: %+v", allRes.Sources[0].Claims)
+		}
+	})
+
+	t.Run("PlanAllSources does not disguise ticket signing error as codec mismatch", func(t *testing.T) {
+		detail := &catalog.ItemDetail{
+			ItemSummary: catalog.ItemSummary{ID: itemID, LibraryID: 1, Kind: catalog.KindMovie, DurationMS: 600_000},
+			Versions: []catalog.MediaVersion{
+				{ID: 22, ItemID: itemID, Label: "1080p", IsDefault: true, Assets: []catalog.MediaAsset{assetH264}},
+			},
+		}
+		minter := &stubTicketMinter{err: errors.New("signer unavailable")}
+		fac := newTestFacade(t, map[int64]*catalog.ItemDetail{itemID: detail}, nil, minter)
+		user := identity.Principal{SessionID: 1, User: identity.User{ID: 7, AllowTranscode: true}}
+		if _, err := fac.PlanAllSources(ctx, AllSourcesRequest{Protocol: "emby", Principal: user, Access: access, ItemID: itemID, Client: h264Client}); !errors.Is(err, ErrTicketSignFailed) {
+			t.Fatalf("expected ErrTicketSignFailed, got %v", err)
+		}
+	})
+
+	t.Run("explicitly pinned ready asset does not wait for unrelated pending alternative probe", func(t *testing.T) {
+		pendingHEVC := assetHEVC
+		pendingHEVC.ProbeSource = "pending"
+		detail := &catalog.ItemDetail{
+			ItemSummary: catalog.ItemSummary{ID: itemID, LibraryID: 1, Kind: catalog.KindMovie, DurationMS: 600_000},
+			Versions: []catalog.MediaVersion{
+				{ID: 21, ItemID: itemID, Label: "4K", IsDefault: true, Assets: []catalog.MediaAsset{pendingHEVC}},
+				{ID: 22, ItemID: itemID, Label: "1080p", IsDefault: false, Assets: []catalog.MediaAsset{assetH264}},
+			},
+		}
+		probeCalls := 0
+		fac := newTestFacade(t, map[int64]*catalog.ItemDetail{itemID: detail}, nil, &stubTicketMinter{})
+		fac.SetOnDemandProber(func(context.Context, *catalog.ItemDetail) bool {
+			probeCalls++
+			return false
+		})
+		user := identity.Principal{SessionID: 1, User: identity.User{ID: 7, AllowTranscode: false}}
+		if _, err := fac.PlanSingle(ctx, SingleSessionRequest{
+			Protocol:  "native",
+			Principal: user,
+			Access:    access,
+			ItemID:    itemID,
+			AssetID:   assetH264.ID,
+			Client:    h264Client,
+		}); err != nil {
+			t.Fatalf("PlanSingle pinned ready asset failed: %v", err)
+		}
+		if probeCalls != 0 {
+			t.Fatalf("pinned ready asset must not trigger probe for pending alternative, got %d probe calls", probeCalls)
+		}
+	})
+}
+
+func TestRolloutComparesHotCandidatesWithoutMintingShadowTickets(t *testing.T) {
+	audio := []catalog.MediaStream{{StreamIndex: 1, Kind: "audio", Language: "eng", Codec: "aac", Channels: 2, IsDefault: true}}
+	primary := mkTestAsset(11, 1, "mp4", "hevc", 3840, 2160, 10, 300000, audio, nil)
+	alt := mkTestAsset(12, 2, "mp4", "h264", 1280, 720, 8, 300000, audio, nil)
+	detail := &catalog.ItemDetail{ItemSummary: catalog.ItemSummary{ID: 5, LibraryID: 1, Kind: catalog.KindMovie}, Versions: []catalog.MediaVersion{
+		{ID: 1, ItemID: 5, Label: "4K", IsDefault: true, Assets: []catalog.MediaAsset{primary}}, {ID: 2, ItemID: 5, Label: "720p", Assets: []catalog.MediaAsset{alt}},
+	}}
+	request := SingleSessionRequest{Protocol: "native", Principal: identity.Principal{SessionID: 1, User: identity.User{ID: 1, AllowTranscode: true}}, Access: catalog.UserAccess{UserID: 1, AllLibraries: true}, ItemID: 5, Client: ClientCapability{Containers: []string{"mp4", "cmaf"}, VideoCodecs: []string{"h264"}, AudioCodecs: []string{"aac"}, RequireAudioSelection: true}}
+	for _, tc := range []struct {
+		policy       Rollout
+		asset        int64
+		tier, shadow DeliveryTier
+		audio        TrackAction
+	}{
+		{Rollout{ShadowPreferredSource: true, PreferWebRemux: true, DisableAudioReuse: true}, 11, TierWindowTranscode, TierCMAFRemux, TrackActionTranscode},
+		{Rollout{ShadowPreferredSource: true}, 11, TierWindowTranscode, TierDirectPlay, TrackActionCopy},
+		{Rollout{PreferWebRemux: true}, 12, TierCMAFRemux, TierDirectPlay, TrackActionCopy},
+		{Rollout{}, 12, TierDirectPlay, "", TrackActionDirect},
+	} {
+		mint := &stubTicketMinter{}
+		f := newTestFacade(t, map[int64]*catalog.ItemDetail{5: detail}, nil, mint)
+		f.rollout = tc.policy
+		result, err := f.PlanSingle(t.Context(), request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result.Asset.ID != tc.asset || result.Plan.Tier != tc.tier || result.Plan.AudioAction != tc.audio {
+			t.Fatalf("policy %+v: asset %d plan %+v", tc.policy, result.Asset.ID, result.Plan)
+		}
+		traces := f.diagnostics.Recent(2)
+		if len(mint.minted) != 1 || len(traces) != 1 || traces[0].ShadowTier != tc.shadow {
+			t.Fatalf("policy %+v: traces %+v tickets %d", tc.policy, traces, len(mint.minted))
+		}
 	}
 }

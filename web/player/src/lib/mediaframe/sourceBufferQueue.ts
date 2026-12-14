@@ -13,6 +13,9 @@ export type SourceBufferOp =
 export const MAX_QUOTA_RETRIES = 6;
 export const QUOTA_RETRY_DELAY_MS = 250;
 export const SIBLING_EVICT_RETRY_DELAY_MS = 50;
+export const MAX_PENDING_QUEUE_OPS = 6;
+export const RESUME_PENDING_QUEUE_OPS = 4;
+export const MAX_PENDING_QUEUE_BYTES = 32 * 1024 * 1024;
 
 export function isQuotaExceededError(err: unknown): boolean {
   if (typeof DOMException !== 'undefined' && err instanceof DOMException) {
@@ -110,6 +113,12 @@ export interface SourceBufferQueueOptions {
   readonly maxQuotaRetries?: number;
   readonly quotaRetryDelayMs?: number;
   readonly siblingEvictRetryDelayMs?: number;
+  /** Optional signed S->M timestampOffset in seconds for windowed timelines. */
+  readonly timestampOffsetSec?: number;
+  /** Optional SourceBuffer.appendWindowEnd in element seconds (restored after abort/changeType). */
+  readonly appendWindowEndSec?: number | null;
+  /** Optional cap on pending append bytes (defaults to 32 MiB; always admits one legal fragment). */
+  readonly maxPendingBytes?: number;
 }
 
 export interface ResetForRestartOptions {
@@ -118,13 +127,16 @@ export interface ResetForRestartOptions {
   readonly removeForwardFromSec: number | null;
   readonly removeForwardEndSec: number;
   readonly evictDisjointAroundSec: number | null;
+  readonly nextTimestampOffsetSec?: number;
+  readonly appendWindowEndSec?: number | null;
 }
 
 /**
  * Serializes all mutating `SourceBuffer` operations (`abort`, `changeType`,
  * `remove`, `appendBuffer`) for a single track, manages behind/forward/disjoint
- * eviction and `QuotaExceededError` shrink/retry recovery, and exposes
- * promise-based forward-buffer & queue-depth backpressure.
+ * eviction and `QuotaExceededError` shrink/retry recovery, restores timeline
+ * constraints (`timestampOffset`, `appendWindowEnd`) after `abort`/`changeType`,
+ * and exposes promise-based forward-buffer & byte/op queue-depth backpressure.
  */
 export class SourceBufferQueue {
   readonly kind: 'video' | 'audio';
@@ -134,9 +146,14 @@ export class SourceBufferQueue {
   private readonly maxQuotaRetries: number;
   private readonly quotaRetryDelayMs: number;
   private readonly siblingEvictRetryDelayMs: number;
+  private readonly maxPendingBytes: number;
 
   private mimeType: string;
+  private appliedMimeType: string;
+  private timestampOffsetSec: number;
+  private appendWindowEndSec: number | null;
   private ops: SourceBufferOp[] = [];
+  private pendingBytes = 0;
   private generation = 0;
   private initAppended = false;
   private pendingRewindSec: number | null = null;
@@ -144,18 +161,32 @@ export class SourceBufferQueue {
   private quotaRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private pausedForForwardBuffer = false;
   private backpressureWake: Array<() => void> = [];
+  private queueHeadroomWake: Array<() => void> = [];
 
   constructor(opts: SourceBufferQueueOptions) {
     this.kind = opts.kind;
     this.mimeType = opts.mimeType;
+    this.appliedMimeType = opts.mimeType;
+    this.timestampOffsetSec =
+      typeof opts.timestampOffsetSec === 'number' && Number.isFinite(opts.timestampOffsetSec)
+        ? opts.timestampOffsetSec
+        : 0;
+    this.appendWindowEndSec =
+      typeof opts.appendWindowEndSec === 'number' &&
+      Number.isFinite(opts.appendWindowEndSec) &&
+      opts.appendWindowEndSec > 0
+        ? opts.appendWindowEndSec
+        : null;
     this.sourceBuffer = opts.sourceBuffer;
     this.host = opts.host;
     this.maxQuotaRetries = opts.maxQuotaRetries ?? MAX_QUOTA_RETRIES;
     this.quotaRetryDelayMs = opts.quotaRetryDelayMs ?? QUOTA_RETRY_DELAY_MS;
     this.siblingEvictRetryDelayMs =
       opts.siblingEvictRetryDelayMs ?? SIBLING_EVICT_RETRY_DELAY_MS;
+    this.maxPendingBytes = Math.max(1, opts.maxPendingBytes ?? MAX_PENDING_QUEUE_BYTES);
 
     this.sourceBuffer.mode = 'segments';
+    this.applyTimelineConstraints();
     this.sourceBuffer.addEventListener('updateend', this.handleUpdateEnd);
     this.sourceBuffer.addEventListener('error', this.handleError);
   }
@@ -172,13 +203,17 @@ export class SourceBufferQueue {
     return this.ops.length;
   }
 
+  getPendingBytes(): number {
+    return this.pendingBytes;
+  }
+
   isIdle(): boolean {
     return this.ops.length === 0 && !this.sourceBuffer.updating;
   }
 
   canChangeType(nextMimeType: string): boolean {
     return (
-      nextMimeType === this.mimeType ||
+      (nextMimeType === this.appliedMimeType && nextMimeType === this.mimeType) ||
       typeof this.sourceBuffer.changeType === 'function'
     );
   }
@@ -189,6 +224,7 @@ export class SourceBufferQueue {
 
   enqueueAppend(data: Uint8Array, isInit = false): void {
     this.ops.push({ kind: 'append', data, isInit });
+    this.pendingBytes += data.byteLength;
     this.drain();
   }
 
@@ -196,6 +232,7 @@ export class SourceBufferQueue {
    * Resets the operation queue for a track restart (seek, quality switch, or
    * audio track hot-switch), queuing optional `abort`, disjoint island eviction,
    * forward replacement removal, and `changeType` operations in strict order.
+   * Preserves any unapplied `changeType` until `SourceBuffer.changeType()` runs.
    */
   resetForRestart(opts: ResetForRestartOptions): void {
     this.generation += 1;
@@ -203,11 +240,29 @@ export class SourceBufferQueue {
     this.clearQuotaRetryTimer();
     this.quotaRetries = 0;
     this.ops.length = 0;
-    if (opts.trackChanged) {
+    this.pendingBytes = 0;
+    this.mimeType = opts.nextMimeType;
+    if (
+      opts.nextTimestampOffsetSec !== undefined &&
+      Number.isFinite(opts.nextTimestampOffsetSec)
+    ) {
+      this.timestampOffsetSec = opts.nextTimestampOffsetSec;
+    }
+    if (opts.appendWindowEndSec !== undefined) {
+      this.appendWindowEndSec =
+        opts.appendWindowEndSec !== null &&
+        Number.isFinite(opts.appendWindowEndSec) &&
+        opts.appendWindowEndSec > 0
+          ? opts.appendWindowEndSec
+          : null;
+    }
+    const needsChangeType = opts.nextMimeType !== this.appliedMimeType;
+    if (opts.trackChanged || needsChangeType) {
       this.initAppended = false;
     }
     this.pausedForForwardBuffer = false;
     this.wakeBackpressure();
+    this.wakeQueueHeadroom();
 
     if (this.host.getMediaSourceReadyState() === 'open') {
       if (!this.sourceBuffer.updating) {
@@ -216,6 +271,7 @@ export class SourceBufferQueue {
         } catch {
           // Safe to ignore when SourceBuffer has no active append.
         }
+        this.applyTimelineConstraints();
       } else {
         // Queue abort so stale segment-parser state is flushed as soon as the
         // in-progress SourceBuffer update finishes (critical on Safari MSE).
@@ -243,9 +299,8 @@ export class SourceBufferQueue {
       });
     }
 
-    if (opts.nextMimeType !== this.mimeType) {
+    if (needsChangeType) {
       this.ops.push({ kind: 'changeType', mimeType: opts.nextMimeType });
-      this.mimeType = opts.nextMimeType;
     }
 
     this.drain();
@@ -259,8 +314,17 @@ export class SourceBufferQueue {
     this.generation += 1;
     this.clearQuotaRetryTimer();
     this.ops = this.ops.filter((op) => op.kind === 'changeType');
+    this.pendingBytes = 0;
+    if (
+      this.mimeType !== this.appliedMimeType &&
+      !this.ops.some((op) => op.kind === 'changeType')
+    ) {
+      this.ops.push({ kind: 'changeType', mimeType: this.mimeType });
+      this.initAppended = false;
+    }
     this.pausedForForwardBuffer = false;
     this.wakeBackpressure();
+    this.wakeQueueHeadroom();
 
     if (
       this.host.getMediaSourceReadyState() === 'open' &&
@@ -271,6 +335,7 @@ export class SourceBufferQueue {
       } catch {
         // Safe to ignore when SourceBuffer has no active segment parser state.
       }
+      this.applyTimelineConstraints();
     }
 
     const nowSec = Math.max(0, this.host.getCurrentTime());
@@ -281,7 +346,7 @@ export class SourceBufferQueue {
     this.evictBehind(nowSec);
     if (
       this.host.isStreamingAllowed() &&
-      this.ops.length < 4 &&
+      this.hasQueueHeadroom(RESUME_PENDING_QUEUE_OPS, this.maxPendingBytes / 2) &&
       this.getBufferedAheadSec() < this.host.budget.resumeBufferAheadSec
     ) {
       this.pausedForForwardBuffer = false;
@@ -290,8 +355,29 @@ export class SourceBufferQueue {
   }
 
   /**
-   * Waits until ManagedMediaSource streaming is allowed, the pending op queue
-   * has headroom, and forward buffer hysteresis allows pulling the next segment.
+   * Waits during response body consumption when pending queue ops or pending
+   * bytes reach their bound. Always allows at least one complete legal fragment
+   * when the queue is empty so streaming never deadlocks even while paused.
+   */
+  async waitForQueueHeadroom(isStale: () => boolean, signal: AbortSignal): Promise<void> {
+    while (!this.host.isDestroyed() && !isStale() && !signal.aborted) {
+      if (this.hasQueueHeadroom(MAX_PENDING_QUEUE_OPS, this.maxPendingBytes)) {
+        return;
+      }
+      await new Promise<void>((resolve) => {
+        const onAbort = () => resolve();
+        signal.addEventListener('abort', onAbort, { once: true });
+        this.queueHeadroomWake.push(() => {
+          signal.removeEventListener('abort', onAbort);
+          resolve();
+        });
+      });
+    }
+  }
+
+  /**
+   * Waits until ManagedMediaSource streaming is allowed, the pending op/byte
+   * queue has headroom, and forward buffer hysteresis allows pulling the next segment.
    */
   async waitForBudget(isStale: () => boolean, signal: AbortSignal): Promise<void> {
     while (!this.host.isDestroyed() && !isStale() && !signal.aborted) {
@@ -306,7 +392,7 @@ export class SourceBufferQueue {
       }
       if (
         this.host.isStreamingAllowed() &&
-        this.ops.length < 6 &&
+        this.hasQueueHeadroom(MAX_PENDING_QUEUE_OPS, this.maxPendingBytes) &&
         !this.pausedForForwardBuffer
       ) {
         return;
@@ -326,6 +412,17 @@ export class SourceBufferQueue {
     if (this.backpressureWake.length === 0) return;
     const callbacks = this.backpressureWake.splice(0, this.backpressureWake.length);
     for (const cb of callbacks) cb();
+  }
+
+  private wakeQueueHeadroom(): void {
+    if (this.queueHeadroomWake.length === 0) return;
+    const callbacks = this.queueHeadroomWake.splice(0, this.queueHeadroomWake.length);
+    for (const cb of callbacks) cb();
+  }
+
+  private hasQueueHeadroom(maxOps: number, maxBytes: number): boolean {
+    if (this.ops.length === 0) return true;
+    return this.ops.length < maxOps && this.pendingBytes < maxBytes;
   }
 
   evictBehind(
@@ -384,6 +481,7 @@ export class SourceBufferQueue {
           } catch {
             // Safe to ignore when SourceBuffer has no active segment parser state.
           }
+          this.applyTimelineConstraints();
         }
         continue;
       }
@@ -392,6 +490,8 @@ export class SourceBufferQueue {
         this.ops.shift();
         try {
           this.sourceBuffer.changeType?.(next.mimeType);
+          this.appliedMimeType = next.mimeType;
+          this.applyTimelineConstraints();
         } catch (err) {
           this.host.onFatalError(
             err instanceof Error ? err.message : 'SourceBuffer.changeType failed',
@@ -420,6 +520,7 @@ export class SourceBufferQueue {
       }
 
       try {
+        this.applyTimelineConstraints({ allowReopen: true });
         const ab = toAppendArrayBuffer(next.data);
         this.sourceBuffer.appendBuffer(ab);
         if (next.isInit) {
@@ -427,6 +528,7 @@ export class SourceBufferQueue {
         }
         this.quotaRetries = 0;
         this.ops.shift();
+        this.pendingBytes = Math.max(0, this.pendingBytes - next.data.byteLength);
         return; // Wait for updateend.
       } catch (err) {
         if (isQuotaExceededError(err)) {
@@ -446,9 +548,55 @@ export class SourceBufferQueue {
     this.pendingRewindSec = null;
     this.clearQuotaRetryTimer();
     this.ops.length = 0;
+    this.pendingBytes = 0;
     this.wakeBackpressure();
+    this.wakeQueueHeadroom();
     this.sourceBuffer.removeEventListener('updateend', this.handleUpdateEnd);
     this.sourceBuffer.removeEventListener('error', this.handleError);
+  }
+
+  private applyTimelineConstraints(opts?: { allowReopen?: boolean }): void {
+    if (this.host.isDestroyed() || this.sourceBuffer.updating) return;
+    const state = this.host.getMediaSourceReadyState();
+    if (state !== 'open' && !(opts?.allowReopen && state === 'ended')) {
+      return;
+    }
+
+    const targetOffset = Number.isFinite(this.timestampOffsetSec)
+      ? this.timestampOffsetSec
+      : 0;
+    const currentOffset = this.sourceBuffer.timestampOffset;
+    if (
+      (typeof currentOffset === 'number' && currentOffset !== targetOffset) ||
+      (typeof currentOffset !== 'number' && targetOffset !== 0)
+    ) {
+      try {
+        this.sourceBuffer.timestampOffset = targetOffset;
+      } catch {
+        // Ignore if SourceBuffer implementation rejects timestampOffset mutation.
+      }
+    }
+
+    if (
+      this.appendWindowEndSec !== null &&
+      Number.isFinite(this.appendWindowEndSec) &&
+      this.appendWindowEndSec > 0
+    ) {
+      const currentEnd = this.sourceBuffer.appendWindowEnd;
+      if (currentEnd !== this.appendWindowEndSec) {
+        try {
+          if (
+            typeof this.sourceBuffer.appendWindowStart === 'number' &&
+            this.sourceBuffer.appendWindowStart >= this.appendWindowEndSec
+          ) {
+            this.sourceBuffer.appendWindowStart = 0;
+          }
+          this.sourceBuffer.appendWindowEnd = this.appendWindowEndSec;
+        } catch {
+          // Ignore if SourceBuffer implementation rejects appendWindowEnd mutation.
+        }
+      }
+    }
   }
 
   private isMediaSourceWritable(): boolean {
@@ -498,6 +646,8 @@ export class SourceBufferQueue {
       // instead of appending future segments across an unbuffered hole.
       this.host.onForwardEvictionStarted(this);
       this.ops = this.ops.filter((op) => op.kind === 'changeType');
+      this.pendingBytes = 0;
+      this.wakeQueueHeadroom();
       this.pendingRewindSec = forwardEvictCutoff;
       return; // Wait for updateend from remove().
     }
@@ -512,12 +662,15 @@ export class SourceBufferQueue {
       this.host.onForwardEvictionRewind(this, rewindSec);
     }
     this.drain();
-    // Wake per-track backpressure as soon as ops drain below threshold so
+    if (this.hasQueueHeadroom(RESUME_PENDING_QUEUE_OPS, this.maxPendingBytes / 2)) {
+      this.wakeQueueHeadroom();
+    }
+    // Wake per-track backpressure as soon as ops/bytes drain below threshold so
     // paused pre-buffering never stalls waiting for timeupdate events.
     if (
       this.host.isStreamingAllowed() &&
       !this.pausedForForwardBuffer &&
-      this.ops.length < 4 &&
+      this.hasQueueHeadroom(RESUME_PENDING_QUEUE_OPS, this.maxPendingBytes / 2) &&
       this.getBufferedAheadSec() < this.host.budget.bufferAheadSec
     ) {
       this.wakeBackpressure();

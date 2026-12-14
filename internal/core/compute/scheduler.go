@@ -36,6 +36,7 @@ const (
 	defaultMaxForwardSkipSegments       = 1 // preempt forward jumps skipping >=2 un-encoded segments (>=8s) instead of waiting linearly
 	defaultIdleTimeout                  = 30 * time.Second
 	maxSessionBatchTrackers             = 4096
+	maxPeerSeenEntries                  = 8192
 )
 
 type preemptedError string
@@ -121,6 +122,14 @@ type SegmentRequest struct {
 	MaxBatchSegments int
 }
 
+func (r SegmentRequest) Timeline() segcache.Timeline {
+	grid := r.GridDurationMS
+	if grid <= 0 {
+		grid = defaultGridDurationMS
+	}
+	return segcache.Timeline{GridMS: grid, Natural: len(r.SegmentSchedule) > 0}
+}
+
 // CacheKey builds the canonical shared segcache.SegmentKey for segIndex.
 func (r SegmentRequest) CacheKey(segIndex int) segcache.SegmentKey {
 	track := r.Track
@@ -128,6 +137,7 @@ func (r SegmentRequest) CacheKey(segIndex int) segcache.SegmentKey {
 		track = "muxed"
 	}
 	return segcache.SegmentKey{
+		Timeline:      r.Timeline(),
 		AssetID:       r.AssetID,
 		MediaRevision: r.MediaRevision,
 		ProfileHash:   r.ProfileHash,
@@ -203,10 +213,18 @@ type SchedulerConfig struct {
 type seekPreemptEvent struct {
 	NodeID        string `json:"node_id"`
 	SessionID     int64  `json:"session_id"`
+	Lane          string `json:"lane,omitempty"`
 	StreamKey     string `json:"stream_key,omitempty"`
 	TargetSegment int    `json:"target_segment,omitempty"`
 	Gen           uint64 `json:"gen,omitempty"`
+	Seq           uint64 `json:"seq,omitempty"`
 	StopAll       bool   `json:"stop_all,omitempty"`
+}
+
+type peerSeqKey struct {
+	nodeID    string
+	sessionID int64
+	lane      string
 }
 
 // SchedulerStats captures point-in-time scheduler utilization and event counters.
@@ -250,11 +268,13 @@ type Scheduler struct {
 	pendingByStream map[streamIdentity]map[*sessionState]struct{}
 	starting        map[segcache.SegmentKey]chan struct{}
 	sessionBatches  map[sessionStreamKey]*batchTracker
+	peerSeenSeq     map[peerSeqKey]uint64
 	prefetchSeq     uint64
 
 	wg sync.WaitGroup
 
 	ephemeralSeq       atomic.Uint64
+	peerEventSeq       atomic.Uint64
 	activeStreamsCount atomic.Int64
 	fgWaiters          atomic.Int64
 	cacheHits          atomic.Int64
@@ -327,6 +347,7 @@ func NewScheduler(runner BackendRunner, cache segcache.Store, cfg SchedulerConfi
 		pendingByStream: make(map[streamIdentity]map[*sessionState]struct{}),
 		starting:        make(map[segcache.SegmentKey]chan struct{}),
 		sessionBatches:  make(map[sessionStreamKey]*batchTracker),
+		peerSeenSeq:     make(map[peerSeqKey]uint64),
 	}
 	if cfg.EventBus != nil {
 		s.preemptPubCh = make(chan seekPreemptEvent, 64)
@@ -406,6 +427,38 @@ func (s *Scheduler) StreamSegmentFrames(
 	return s.streamSegment(ctx, rawReq, nil, writePart)
 }
 
+// ObserveCachedSegment updates committed media-segment demand for a warm cache
+// hit served outside Scheduler (for example, by an outer delivery fast path)
+// without performing any cache, origin, or runner I/O.
+//
+// Semantics:
+//   - Call only for committed media segment hits (SegmentIndex >= 0, non-HEAD,
+//     non-init, non-speculative). Calls with SessionID <= 0, SegmentIndex < 0,
+//     invalid AssetID/ProfileHash/Mode, or on a closed Scheduler are safe no-ops.
+//   - Requires only lightweight identity/timeline fields (no WindowSpec,
+//     AudioSpec, or DemuxWindowReader) and performs zero I/O (no segcache calls,
+//     no origin opens, no prefetch launches).
+//   - If the session owns a matching active stream on the same lane and
+//     SegmentIndex falls within its sequential lookahead window, advances the
+//     stream's playback cursor without retiring it.
+//   - If SegmentIndex jumps outside that window (or switches stream identity on
+//     that lane), detaches only this session's obsolete demand: cancels the
+//     stream if no other subscribers remain (releasing its slot after teardown),
+//     or keeps it alive to finish remaining subscribers' active segments while
+//     trimming unneeded lookahead; cancels obsolete pending starts,
+//     subscriptions, and lane prefetches; and emits a non-blocking cross-node
+//     seek preemption hint when local obsolete demand was retired.
+func (s *Scheduler) ObserveCachedSegment(rawReq SegmentRequest) {
+	if rawReq.SessionID <= 0 || rawReq.SegmentIndex < 0 {
+		return
+	}
+	req, err := rawReq.normalized()
+	if err != nil {
+		return
+	}
+	s.observeCachedDemand(req, streamIdentityFor(req))
+}
+
 func (s *Scheduler) streamSegment(
 	ctx context.Context,
 	rawReq SegmentRequest,
@@ -417,18 +470,12 @@ func (s *Scheduler) streamSegment(
 		return false, 0, err
 	}
 	key := req.CacheKey(req.SegmentIndex)
-	sKey := streamIdentity{
-		assetID:       req.AssetID,
-		mediaRevision: req.MediaRevision,
-		profileHash:   req.ProfileHash,
-		track:         req.Track,
-		mode:          req.Mode,
-	}
+	sKey := streamIdentityFor(req)
 
 	// Fast path: warm segment hit in shared segcache (zero chunked overhead).
-	if data, cerr := s.cache.Get(ctx, key); cerr == nil {
+	if data, cerr := segcache.LocalStore(s.cache).Get(ctx, key); cerr == nil {
 		s.cacheHits.Add(1)
-		s.advanceSessionCursorIfMatching(req.SessionID, sKey, req.SegmentIndex)
+		s.observeCachedDemand(req, sKey)
 		s.maybePrefetchNextBatch(req, sKey)
 		wrote, werr := deliverCachedSegment(req.SegmentIndex, data, writeChunk, writePart)
 		if werr != nil {
@@ -446,9 +493,9 @@ func (s *Scheduler) streamSegment(
 		if err := ctx.Err(); err != nil {
 			return false, 0, err
 		}
-		if data, cerr := s.cache.Get(ctx, key); cerr == nil {
+		if data, cerr := segcache.LocalStore(s.cache).Get(ctx, key); cerr == nil {
 			s.cacheHits.Add(1)
-			s.advanceSessionCursorIfMatching(req.SessionID, sKey, req.SegmentIndex)
+			s.observeCachedDemand(req, sKey)
 			s.maybePrefetchNextBatch(req, sKey)
 			wrote, werr := deliverCachedSegment(req.SegmentIndex, data, writeChunk, writePart)
 			if werr != nil {
@@ -473,10 +520,11 @@ func (s *Scheduler) streamSegment(
 		if sess != nil && sess.stream != nil && sess.stream.streamKey == sKey {
 			st := sess.stream
 			if st.covers(req.SegmentIndex, s.cfg.MaxForwardSkipSegments) {
+				subRef := s.subscribeToStreamLocked(sess, st, req.SessionID, lane, req.SegmentIndex)
 				s.mu.Unlock()
 				st.advanceCursorIfInWindow(req.SegmentIndex, s.cfg.LookaheadSegments)
 				s.maybePrefetchNextBatch(req, sKey)
-				wrote, ok, waitErr := s.streamFromActive(ctx, st, key, writeChunk, writePart)
+				wrote, ok, waitErr := s.streamFromActive(ctx, sess, subRef, st, key, writeChunk, writePart)
 				if ok {
 					return false, wrote, nil
 				}
@@ -493,7 +541,7 @@ func (s *Scheduler) streamSegment(
 			// pre-lock cache check and before we acquired s.mu.
 			if st != checkedEvictedStream && st.hasEmitted(req.SegmentIndex) {
 				s.mu.Unlock()
-				if data, cerr := s.cache.Get(ctx, key); cerr == nil {
+				if data, cerr := segcache.LocalStore(s.cache).Get(ctx, key); cerr == nil {
 					s.cacheHits.Add(1)
 					st.advanceCursorIfInWindow(req.SegmentIndex, s.cfg.LookaheadSegments)
 					s.maybePrefetchNextBatch(req, sKey)
@@ -537,18 +585,35 @@ func (s *Scheduler) streamSegment(
 			if sess != nil {
 				preemptEv = s.retireObsoleteSessionLocked(sess, sKey, req.SegmentIndex)
 			}
+			if sess == nil && req.SessionID > 0 {
+				lKey := sessionLaneKey{sessionID: req.SessionID, lane: lane}
+				sess = &sessionState{
+					id:      req.SessionID,
+					laneKey: lKey,
+					genCh:   make(chan struct{}),
+				}
+				s.sessions[lKey] = sess
+			}
+			// Re-attach sess if retireObsoleteSessionLocked removed an empty entry.
+			if sess != nil && req.SessionID > 0 && s.sessions[sess.laneKey] != sess {
+				s.sessions[sess.laneKey] = sess
+			}
+			subRef := s.subscribeToStreamLocked(sess, peer, req.SessionID, lane, req.SegmentIndex)
 			s.mu.Unlock()
 			if preemptEv != nil {
 				s.publishSeekPreempt(*preemptEv)
 			}
 			s.coalescedWaits.Add(1)
 			peer.advanceCursorIfInWindow(req.SegmentIndex, s.cfg.LookaheadSegments)
-			wrote, ok, waitErr := s.streamFromActive(ctx, peer, key, writeChunk, writePart)
+			wrote, ok, waitErr := s.streamFromActive(ctx, sess, subRef, peer, key, writeChunk, writePart)
 			if ok {
 				return false, wrote, nil
 			}
 			if ctx.Err() != nil {
 				return false, wrote, ctx.Err()
+			}
+			if isSubCanceled(subRef.cancelCh) {
+				return false, wrote, ErrPreempted
 			}
 			if wrote > 0 {
 				if errors.Is(waitErr, ErrPreempted) {
@@ -615,7 +680,7 @@ func (s *Scheduler) streamSegment(
 			}
 			s.sessions[lKey] = sess
 		}
-		isSeek := sess.stream != nil || sess.pendingCount > 0 || sess.holdsSlot
+		isSeek := sess.stream != nil || sess.teardownStream != nil || sess.pendingCount > 0 || sess.holdsSlot || len(sess.subs) > 0
 		applyDebounce := false
 		if isSeek && s.cfg.SeekDebounce > 0 {
 			now := time.Now()
@@ -642,15 +707,13 @@ func (s *Scheduler) streamSegment(
 		myPendingStartCh := make(chan struct{})
 		s.setPendingStartLocked(sess, sKey, normalizedStartSeg, myPendingStartCh)
 
-		oldStream := sess.stream
-		if oldStream != nil {
-			if oldStream.markPreempted() {
-				oldStream.cancel()
-				s.preemptions.Add(1)
-			}
+		oldStream := s.detachSessionStreamLocked(sess, true, true)
+		if oldStream == nil {
+			oldStream = sess.teardownStream
 		}
+		s.detachObsoleteSubsLocked(sess, sKey, req.SegmentIndex)
 		if req.SessionID > 0 {
-			s.cancelObsoleteSessionPrefetchesLocked(req.SessionID, sKey, normalizedStartSeg)
+			s.cancelObsoleteSessionPrefetchesLocked(req.SessionID, lane, sKey, normalizedStartSeg)
 		}
 
 		var myStartCh chan struct{}
@@ -658,6 +721,7 @@ func (s *Scheduler) streamSegment(
 			myStartCh = make(chan struct{})
 			s.starting[key] = myStartCh
 		}
+		evSeq := s.nextPeerEventSeq()
 		s.mu.Unlock()
 
 		// Notify peer nodes immediately (non-blocking) so any obsolete stream
@@ -666,9 +730,11 @@ func (s *Scheduler) streamSegment(
 		s.publishSeekPreempt(seekPreemptEvent{
 			NodeID:        s.nodeID,
 			SessionID:     req.SessionID,
+			Lane:          lane,
 			StreamKey:     sKey.String(),
 			TargetSegment: normalizedStartSeg,
 			Gen:           myGen,
+			Seq:           evSeq,
 		})
 
 		releaseStartSignal := func() {
@@ -729,7 +795,7 @@ func (s *Scheduler) streamSegment(
 		}
 
 		// Re-check segcache in case another session filled this segment during debounce.
-		if data, cerr := s.cache.Get(ctx, key); cerr == nil {
+		if data, cerr := segcache.LocalStore(s.cache).Get(ctx, key); cerr == nil {
 			s.cacheHits.Add(1)
 			abortPending()
 			wrote, werr := deliverCachedSegment(req.SegmentIndex, data, writeChunk, writePart)
@@ -760,7 +826,7 @@ func (s *Scheduler) streamSegment(
 			if cachedData != nil {
 				s.cacheHits.Add(1)
 				abortPending()
-				s.advanceSessionCursorIfMatching(req.SessionID, sKey, req.SegmentIndex)
+				s.observeCachedDemand(req, sKey)
 				s.maybePrefetchNextBatch(req, sKey)
 				wrote, werr := deliverCachedSegment(req.SegmentIndex, cachedData, writeChunk, writePart)
 				if werr != nil {
@@ -779,11 +845,11 @@ func (s *Scheduler) streamSegment(
 
 			// Re-check segcache immediately after winning a pool slot in case a
 			// peer filled the segment while we were queued.
-			if data, cerr := s.cache.Get(ctx, key); cerr == nil {
+			if data, cerr := segcache.LocalStore(s.cache).Get(ctx, key); cerr == nil {
 				<-s.poolSem
 				s.cacheHits.Add(1)
 				abortPending()
-				s.advanceSessionCursorIfMatching(req.SessionID, sKey, req.SegmentIndex)
+				s.observeCachedDemand(req, sKey)
 				s.maybePrefetchNextBatch(req, sKey)
 				wrote, werr := deliverCachedSegment(req.SegmentIndex, data, writeChunk, writePart)
 				if werr != nil {
@@ -865,6 +931,12 @@ func (s *Scheduler) streamSegment(
 		if b := s.effectiveBatchSize(startReq); b > 0 {
 			st.batchSize.Store(int32(b))
 		}
+		if sess.holdsSlot {
+			sess.holdsSlot = false
+			st.holdsSlot = true
+			st.slotOwner = sess
+		}
+		subRef := s.subscribeToStreamLocked(sess, st, sess.id, lane, req.SegmentIndex)
 		sess.stream = st
 		sess.pendingCount--
 		s.clearPendingStartLocked(sess, myPendingStartCh)
@@ -883,9 +955,9 @@ func (s *Scheduler) streamSegment(
 		s.mu.Unlock()
 		releaseStartSignal()
 
-		go s.runActiveStream(sess, st, startReq)
+		go s.runActiveStream(st, startReq)
 
-		wrote, ok, waitErr := s.streamFromActive(ctx, st, key, writeChunk, writePart)
+		wrote, ok, waitErr := s.streamFromActive(ctx, sess, subRef, st, key, writeChunk, writePart)
 		if ok {
 			return false, wrote, nil
 		}
@@ -924,11 +996,13 @@ func (s *Scheduler) streamSegment(
 	}
 }
 
-// ReleaseSession immediately cancels any active stream, pending seek, or
-// background batch prefetch for sessionID, broadcasts a cross-node StopAll
-// preemption event over the ephemeral bus so peer Compute Owner nodes also stop
-// the session immediately, waits for clean local runner teardown, and returns
-// its compute slot.
+// ReleaseSession immediately detaches any active stream, pending seek,
+// subscriber interest, or background batch prefetch for sessionID, broadcasts
+// a cross-node StopAll preemption event over the ephemeral bus so peer Compute
+// Owner nodes also detach the session immediately, waits for clean teardown of
+// any local runners stopped by this release, and returns idle compute slots.
+// Shared producers with remaining active subscribers stay alive to finish their
+// active segments and release their slots upon exit.
 func (s *Scheduler) ReleaseSession(sessionID int64) {
 	if sessionID <= 0 {
 		return
@@ -946,18 +1020,27 @@ func (s *Scheduler) ReleaseSession(sessionID int64) {
 		close(sess.genCh)
 		sess.genCh = make(chan struct{})
 		s.clearPendingStartLocked(sess, nil)
-		if sess.stream != nil {
-			sess.stream.markPreempted()
-			sess.stream.cancel()
-			oldStreams = append(oldStreams, sess.stream)
+		if canceled := s.detachSessionStreamLocked(sess, false, false); canceled != nil {
+			oldStreams = append(oldStreams, canceled)
+		}
+		if sess.teardownStream != nil {
+			if sess.teardownStream.slotOwner == sess {
+				sess.teardownStream.slotOwner = nil
+			}
+			oldStreams = append(oldStreams, sess.teardownStream)
+		}
+		if canceledSubs := s.detachAllSubsLocked(sess); len(canceledSubs) > 0 {
+			oldStreams = append(oldStreams, canceledSubs...)
 		}
 		s.maybeReleaseSlotLocked(sess)
 	}
+	evSeq := s.nextPeerEventSeq()
 	s.mu.Unlock()
 
 	s.publishSeekPreempt(seekPreemptEvent{
 		NodeID:    s.nodeID,
 		SessionID: sessionID,
+		Seq:       evSeq,
 		StopAll:   true,
 	})
 
@@ -983,8 +1066,16 @@ func (s *Scheduler) Close() error {
 		close(sess.genCh)
 		sess.genCh = make(chan struct{})
 		s.clearPendingStartLocked(sess, nil)
-		if sess.stream != nil {
-			sess.stream.cancel()
+		for ref := range sess.subs {
+			if !ref.closed {
+				ref.closed = true
+				close(ref.cancelCh)
+			}
+		}
+	}
+	for _, streams := range s.byStream {
+		for st := range streams {
+			st.cancel()
 		}
 	}
 	for k, ch := range s.starting {

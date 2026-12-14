@@ -57,7 +57,7 @@ function makeChunkedResponse(chunks: Uint8Array[], headers: Record<string, strin
 }
 
 test('HTTP status classification and X-Goby-* header parsers handle valid and malformed inputs', () => {
-  for (const s of [400, 401, 403, 404, 410, 422]) {
+  for (const s of [400, 401, 403, 404, 409, 410, 422]) {
     assert.equal(isNonRetryableHttpStatus(s), true, `expected ${s} non-retryable`);
   }
   for (const s of [408, 429, 500, 502, 503, 504]) {
@@ -76,14 +76,15 @@ test('HTTP status classification and X-Goby-* header parsers handle valid and ma
       'X-Goby-Cache': 'hit',
       'X-Goby-Seg-Index': '7',
       'X-Goby-Seg-Count': '12',
+      'X-Goby-Seg-End-MS': '32000',
     }),
   );
-  assert.deepEqual(meta, { cached: true, segIdx: 7, segCount: 12 });
+  assert.deepEqual(meta, { cached: true, segIdx: 7, segCount: 12, segEndMs: 32000 });
 
   const miss = parseSegmentResponseHeaders(
     new Headers({ 'X-Goby-Cache': 'MISS' }),
   );
-  assert.deepEqual(miss, { cached: false, segIdx: null, segCount: null });
+  assert.deepEqual(miss, { cached: false, segIdx: null, segCount: null, segEndMs: null });
 });
 
 test('SegmentFetchStore deduplicates prefetches, forwards AbortSignal, and aborts unconsumed entries', async () => {
@@ -379,6 +380,575 @@ test('pumpTrackSegments wasm_raw path transfers owned GBRA buffer directly with 
     assert.equal(seenFullBuffer, true);
     assert.deepEqual(appended, [true, false]);
     assert.equal(eosFired, true);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('E10: in-range 404 on segment 1 of 8s stream fails fatally instead of signaling EOS, while verified 8s control ends cleanly', async () => {
+  const origFetch = globalThis.fetch;
+
+  try {
+    // 1. Failing witness: 8s stream with 4 segments; seg 1 returns 404.
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes('/init.mp4')) {
+        return makeChunkedResponse([makeInit(10)]);
+      }
+      if (url.includes('/seg/0.m4s')) {
+        return makeChunkedResponse([makeFrag(10)], {
+          'X-Goby-Seg-Index': '0',
+          'X-Goby-Seg-Count': '4',
+          'X-Goby-Seg-End-MS': '2000',
+        });
+      }
+      return new Response('missing segment', { status: 404 });
+    }) as typeof fetch;
+
+    let initSent1 = false;
+    let eosCount1 = 0;
+    const fatalErrors1: Array<{ reason: string; status?: number }> = [];
+
+    await pumpTrackSegments({
+      manifest: { duration_ms: 8000, grid_duration_ms: 2000 },
+      track: {
+        codec: 'avc1.640028',
+        init_url: '/media/v1/init.mp4',
+        segment_url_template: '/media/v1/seg/{index}.m4s',
+        seek_url_template: '/media/v1/seg/at.m4s?from_ms={ms}',
+      },
+      fromMs: 0,
+      signal: new AbortController().signal,
+      store: new SegmentFetchStore(),
+      resolveUrl: (p) => `http://localhost${p}`,
+      isActive: () => true,
+      isInitSent: () => initSent1,
+      markInitSent: () => {
+        initSent1 = true;
+      },
+      waitForBufferBudget: async () => {},
+      enqueueAppend: () => {},
+      getWasmAudioDecoder: () => {
+        throw new Error('unused');
+      },
+      onEndOfStream: () => {
+        eosCount1 += 1;
+      },
+      onFatalError: (reason, detail) => {
+        fatalErrors1.push({ reason, status: detail?.httpStatus });
+      },
+    });
+
+    assert.equal(eosCount1, 0, 'in-range 404 must NEVER infer EOS');
+    assert.equal(fatalErrors1.length, 1);
+    assert.equal(fatalErrors1[0]!.status, 404);
+
+    // 2. Failing witness even without X-Goby-Seg-Count when X-Goby-Seg-End-MS (2000) < duration_ms (8000).
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes('/init.mp4')) {
+        return makeChunkedResponse([makeInit(11)]);
+      }
+      if (url.includes('/seg/0.m4s')) {
+        return makeChunkedResponse([makeFrag(11)], {
+          'X-Goby-Seg-Index': '0',
+          'X-Goby-Seg-End-MS': '2000',
+        });
+      }
+      return new Response('missing segment', { status: 404 });
+    }) as typeof fetch;
+
+    let initSent2 = false;
+    let eosCount2 = 0;
+    const fatalErrors2: Array<{ reason: string; status?: number }> = [];
+
+    await pumpTrackSegments({
+      manifest: { duration_ms: 8000, grid_duration_ms: 2000 },
+      track: {
+        codec: 'avc1.640028',
+        init_url: '/media/v1/init.mp4',
+        segment_url_template: '/media/v1/seg/{index}.m4s',
+        seek_url_template: '/media/v1/seg/at.m4s?from_ms={ms}',
+      },
+      fromMs: 0,
+      signal: new AbortController().signal,
+      store: new SegmentFetchStore(),
+      resolveUrl: (p) => `http://localhost${p}`,
+      isActive: () => true,
+      isInitSent: () => initSent2,
+      markInitSent: () => {
+        initSent2 = true;
+      },
+      waitForBufferBudget: async () => {},
+      enqueueAppend: () => {},
+      getWasmAudioDecoder: () => {
+        throw new Error('unused');
+      },
+      onEndOfStream: () => {
+        eosCount2 += 1;
+      },
+      onFatalError: (reason, detail) => {
+        fatalErrors2.push({ reason, status: detail?.httpStatus });
+      },
+    });
+
+    assert.equal(eosCount2, 0, 'early 404 at 2s of 8s stream must NEVER infer EOS');
+    assert.equal(fatalErrors2.length, 1);
+    assert.equal(fatalErrors2[0]!.status, 404);
+
+    // 3. Positive control: all 4 segments of 8s stream succeed and trigger clean EOS.
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes('/init.mp4')) {
+        return makeChunkedResponse([makeInit(12)]);
+      }
+      const match = /\/seg\/(\d+)\.m4s/.exec(url);
+      const idx = Number(match![1]);
+      return makeChunkedResponse([makeFrag(idx)], {
+        'X-Goby-Seg-Index': String(idx),
+        'X-Goby-Seg-Count': '4',
+        'X-Goby-Seg-End-MS': String((idx + 1) * 2000),
+      });
+    }) as typeof fetch;
+
+    let initSent3 = false;
+    let eosCount3 = 0;
+    await pumpTrackSegments({
+      manifest: { duration_ms: 8000, grid_duration_ms: 2000 },
+      track: {
+        codec: 'avc1.640028',
+        init_url: '/media/v1/init.mp4',
+        segment_url_template: '/media/v1/seg/{index}.m4s',
+        seek_url_template: '/media/v1/seg/at.m4s?from_ms={ms}',
+      },
+      fromMs: 0,
+      signal: new AbortController().signal,
+      store: new SegmentFetchStore(),
+      resolveUrl: (p) => `http://localhost${p}`,
+      isActive: () => true,
+      isInitSent: () => initSent3,
+      markInitSent: () => {
+        initSent3 = true;
+      },
+      waitForBufferBudget: async () => {},
+      enqueueAppend: () => {},
+      getWasmAudioDecoder: () => {
+        throw new Error('unused');
+      },
+      onEndOfStream: () => {
+        eosCount3 += 1;
+      },
+      onFatalError: (r) => assert.fail(`unexpected fatal error in control: ${r}`),
+    });
+
+    assert.equal(eosCount3, 1);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('E6/G3: deterministic oversized >32 MiB box fails on first attempt without retrying and cancels stream, while 4-fragment control succeeds in 1 request', async () => {
+  const origFetch = globalThis.fetch;
+
+  try {
+    // 1. Failing witness: 36,000,008-byte mdat box header fails immediately with 0 retries.
+    let oversizeFetchCount = 0;
+    let streamCancelled = false;
+    const oversizeHeader = new Uint8Array(16);
+    new DataView(oversizeHeader.buffer).setUint32(0, 36_000_008, false);
+    oversizeHeader.set([0x6d, 0x64, 0x61, 0x74], 4); // 'mdat'
+
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes('/init.mp4')) {
+        return makeChunkedResponse([makeInit(20)]);
+      }
+      oversizeFetchCount += 1;
+      const moof = makeBox('moof', new Uint8Array([1, 2, 3, 4]));
+      let pullIdx = 0;
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (pullIdx === 0) {
+            pullIdx += 1;
+            controller.enqueue(concatBytes(moof, oversizeHeader));
+          } else {
+            controller.enqueue(new Uint8Array(64 * 1024));
+          }
+        },
+        cancel() {
+          streamCancelled = true;
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { 'X-Goby-Seg-Index': '0', 'X-Goby-Seg-Count': '1' },
+      });
+    }) as typeof fetch;
+
+    let initSent1 = false;
+    const errors: string[] = [];
+    await pumpTrackSegments({
+      manifest: { duration_ms: 8000, grid_duration_ms: 8000 },
+      track: {
+        codec: 'avc1.640028',
+        init_url: '/media/v1/init.mp4',
+        segment_url_template: '/media/v1/seg/{index}.m4s',
+      },
+      fromMs: 0,
+      signal: new AbortController().signal,
+      store: new SegmentFetchStore(),
+      resolveUrl: (p) => `http://localhost${p}`,
+      isActive: () => true,
+      isInitSent: () => initSent1,
+      markInitSent: () => {
+        initSent1 = true;
+      },
+      waitForBufferBudget: async () => {},
+      enqueueAppend: () => {},
+      getWasmAudioDecoder: () => {
+        throw new Error('unused');
+      },
+      onEndOfStream: () => assert.fail('unexpected EOS'),
+      onFatalError: (reason) => errors.push(reason),
+      retryBackoffMs: [5, 5, 5],
+    });
+
+    assert.equal(oversizeFetchCount, 1, 'deterministic oversized box must NOT be retried');
+    assert.equal(streamCancelled, true, 'oversized response stream must be cancelled immediately');
+    assert.equal(errors.length, 1);
+    assert.match(errors[0]!, /exceeds/);
+
+    // 2. Positive control: 4 valid fragments inside 1 HTTP segment play to completion in 1 request.
+    let controlSegFetches = 0;
+    const fourFrags = concatBytes(makeFrag(1), makeFrag(2), makeFrag(3), makeFrag(4));
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes('/init.mp4')) {
+        return makeChunkedResponse([makeInit(21)]);
+      }
+      controlSegFetches += 1;
+      return makeChunkedResponse([fourFrags.subarray(0, 20), fourFrags.subarray(20)], {
+        'X-Goby-Seg-Index': '0',
+        'X-Goby-Seg-Count': '1',
+      });
+    }) as typeof fetch;
+
+    let initSent2 = false;
+    let eosFired = false;
+    const appendedFrags: number[] = [];
+    await pumpTrackSegments({
+      manifest: { duration_ms: 8000, grid_duration_ms: 8000 },
+      track: {
+        codec: 'avc1.640028',
+        init_url: '/media/v1/init.mp4',
+        segment_url_template: '/media/v1/seg/{index}.m4s',
+      },
+      fromMs: 0,
+      signal: new AbortController().signal,
+      store: new SegmentFetchStore(),
+      resolveUrl: (p) => `http://localhost${p}`,
+      isActive: () => true,
+      isInitSent: () => initSent2,
+      markInitSent: () => {
+        initSent2 = true;
+      },
+      waitForBufferBudget: async () => {},
+      enqueueAppend: (data, isInit) => {
+        if (!isInit) appendedFrags.push(data.byteLength);
+      },
+      getWasmAudioDecoder: () => {
+        throw new Error('unused');
+      },
+      onEndOfStream: () => {
+        eosFired = true;
+      },
+      onFatalError: (r) => assert.fail(`unexpected fatal error: ${r}`),
+    });
+
+    assert.equal(controlSegFetches, 1);
+    assert.equal(appendedFrags.length, 4);
+    assert.equal(eosFired, true);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('E9: prefetch handoff keeps abort connected through body consumption and cancels reader after first 32 KiB', async () => {
+  const origFetch = globalThis.fetch;
+
+  try {
+    let prefetchSignalAborted = false;
+    let bodyCancelled = false;
+    let bytesProduced = 0;
+    const chunkSize = 32 * 1024;
+    const totalChunks = 22; // 704 KiB total if uncancelled
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/init.mp4')) {
+        return makeChunkedResponse([makeInit(30)]);
+      }
+      init?.signal?.addEventListener('abort', () => {
+        prefetchSignalAborted = true;
+      });
+      let sentChunks = 0;
+      const stream = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          if (sentChunks >= totalChunks) {
+            controller.close();
+            return;
+          }
+          if (sentChunks === 0) {
+            // Emit first valid ~32 KiB fragment immediately.
+            sentChunks += 1;
+            const body = new Uint8Array(chunkSize - 24);
+            const frag = concatBytes(makeBox('moof', new Uint8Array(8)), makeBox('mdat', body));
+            bytesProduced += frag.byteLength;
+            controller.enqueue(frag);
+            return;
+          }
+          // Subsequent chunks trickle out unless cancelled.
+          await new Promise((r) => setTimeout(r, 10));
+          if (bodyCancelled || prefetchSignalAborted) {
+            return;
+          }
+          sentChunks += 1;
+          const next = new Uint8Array(chunkSize);
+          bytesProduced += next.byteLength;
+          controller.enqueue(next);
+        },
+        cancel() {
+          bodyCancelled = true;
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { 'X-Goby-Seg-Index': '0', 'X-Goby-Seg-Count': '2' },
+      });
+    }) as typeof fetch;
+
+    const store = new SegmentFetchStore();
+    store.prefetchInit('http://localhost/media/v1/init.mp4');
+    store.prefetchSegment('http://localhost/media/v1/seg/0.m4s');
+    // Let prefetch headers resolve BEFORE handoff to pumpTrackSegments.
+    await new Promise((r) => setTimeout(r, 10));
+
+    const ac = new AbortController();
+    let initSent = false;
+    await pumpTrackSegments({
+      manifest: { duration_ms: 8000, grid_duration_ms: 4000 },
+      track: {
+        codec: 'avc1.640028',
+        init_url: '/media/v1/init.mp4',
+        segment_url_template: '/media/v1/seg/{index}.m4s',
+      },
+      fromMs: 0,
+      signal: ac.signal,
+      store,
+      resolveUrl: (p) => `http://localhost${p}`,
+      isActive: () => !ac.signal.aborted,
+      isInitSent: () => initSent,
+      markInitSent: () => {
+        initSent = true;
+      },
+      waitForBufferBudget: async () => {},
+      enqueueAppend: (_data, isInit) => {
+        if (!isInit) {
+          // Abort immediately after receiving the first 32 KiB fragment.
+          ac.abort();
+        }
+      },
+      getWasmAudioDecoder: () => {
+        throw new Error('unused');
+      },
+      onEndOfStream: () => assert.fail('unexpected EOS'),
+      onFatalError: (r) => assert.fail(`unexpected fatal error: ${r}`),
+    });
+
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(prefetchSignalAborted, true, 'underlying prefetch AbortController must abort after header handoff');
+    assert.equal(bodyCancelled, true, 'response body reader must be cancelled on abort');
+    assert.ok(bytesProduced <= chunkSize * 2, `expected body transfer to stop near 32 KiB, got ${bytesProduced} bytes`);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('pumpTrackSegments fails deterministically without HTTP retries on WASM decode failure and retries 0-byte 200 bodies', async () => {
+  const origFetch = globalThis.fetch;
+
+  try {
+    // 1. WASM decode failure (e.g. missing Worker) must NOT re-fetch .gbra 4 times.
+    let gbraFetches = 0;
+    globalThis.fetch = (async () => {
+      gbraFetches += 1;
+      return new Response(new Uint8Array([0x47, 0x42, 0x52, 0x41, 1]), {
+        status: 200,
+        headers: { 'X-Goby-Seg-Index': '0', 'X-Goby-Seg-Count': '2' },
+      });
+    }) as typeof fetch;
+
+    const wasmErrors: string[] = [];
+    await pumpTrackSegments({
+      manifest: { duration_ms: 8000, grid_duration_ms: 4000 },
+      track: {
+        codec: 'fLaC',
+        init_url: '',
+        segment_url_template: '/media/v1/raw/{index}.gbra',
+        wasm_raw: true,
+        channels: 2,
+      },
+      fromMs: 0,
+      signal: new AbortController().signal,
+      store: new SegmentFetchStore(),
+      resolveUrl: (p) => `http://localhost${p}`,
+      isActive: () => true,
+      isInitSent: () => false,
+      markInitSent: () => {},
+      waitForBufferBudget: async () => {},
+      enqueueAppend: () => {},
+      getWasmAudioDecoder: () => ({
+        async transcode() {
+          throw new Error('Worker is not defined');
+        },
+        reset() {},
+        destroy() {},
+      }),
+      onEndOfStream: () => assert.fail('unexpected EOS'),
+      onFatalError: (r) => wasmErrors.push(r),
+      retryBackoffMs: [5, 5, 5],
+    });
+
+    assert.equal(gbraFetches, 1, 'deterministic WASM/Worker error must not retry identical GBRA bytes');
+    assert.equal(wasmErrors.length, 1);
+    assert.match(wasmErrors[0]!, /Worker/);
+
+    // 2. Empty 0-byte 200 CMAF body must retry instead of silently advancing segIdx / firing EOS.
+    let emptySeg0Attempts = 0;
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes('/init.mp4')) {
+        return makeChunkedResponse([makeInit(31)]);
+      }
+      emptySeg0Attempts += 1;
+      if (emptySeg0Attempts === 1) {
+        return makeChunkedResponse([], { 'X-Goby-Seg-Index': '0', 'X-Goby-Seg-Count': '1' });
+      }
+      return makeChunkedResponse([makeFrag(31)], { 'X-Goby-Seg-Index': '0', 'X-Goby-Seg-Count': '1' });
+    }) as typeof fetch;
+
+    let initSent = false;
+    let eosFired = false;
+    await pumpTrackSegments({
+      manifest: { duration_ms: 4000, grid_duration_ms: 4000 },
+      track: {
+        codec: 'avc1.640028',
+        init_url: '/media/v1/init.mp4',
+        segment_url_template: '/media/v1/seg/{index}.m4s',
+      },
+      fromMs: 0,
+      signal: new AbortController().signal,
+      store: new SegmentFetchStore(),
+      resolveUrl: (p) => `http://localhost${p}`,
+      isActive: () => true,
+      isInitSent: () => initSent,
+      markInitSent: () => {
+        initSent = true;
+      },
+      waitForBufferBudget: async () => {},
+      enqueueAppend: () => {},
+      getWasmAudioDecoder: () => {
+        throw new Error('unused');
+      },
+      onEndOfStream: () => {
+        eosFired = true;
+      },
+      onFatalError: (r) => assert.fail(`unexpected fatal error: ${r}`),
+      retryBackoffMs: [5],
+    });
+
+    assert.equal(emptySeg0Attempts, 2, '0-byte 200 segment must be retried');
+    assert.equal(eosFired, true);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('E9: whole-buffer wasm_raw prefetch handoff keeps abort connected through body consumption', async () => {
+  const origFetch = globalThis.fetch;
+
+  try {
+    let prefetchAborted = false;
+    let bodyCancelled = false;
+    let resolveSecondChunk!: () => void;
+
+    globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+      init?.signal?.addEventListener('abort', () => {
+        prefetchAborted = true;
+      });
+      let step = 0;
+      const stream = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          if (step === 0) {
+            step += 1;
+            controller.enqueue(new Uint8Array([0x47, 0x42, 0x52, 0x41]));
+            return;
+          }
+          await new Promise<void>((r) => {
+            resolveSecondChunk = r;
+          });
+          if (!bodyCancelled) {
+            controller.enqueue(new Uint8Array(32 * 1024));
+            controller.close();
+          }
+        },
+        cancel() {
+          bodyCancelled = true;
+          resolveSecondChunk?.();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { 'X-Goby-Seg-Index': '0', 'X-Goby-Seg-Count': '2' },
+      });
+    }) as typeof fetch;
+
+    const store = new SegmentFetchStore();
+    store.prefetchSegment('http://localhost/media/v1/raw/0.gbra');
+    await new Promise((r) => setTimeout(r, 10));
+
+    const ac = new AbortController();
+    const pumpPromise = pumpTrackSegments({
+      manifest: { duration_ms: 8000, grid_duration_ms: 4000 },
+      track: {
+        codec: 'fLaC',
+        init_url: '',
+        segment_url_template: '/media/v1/raw/{index}.gbra',
+        wasm_raw: true,
+        channels: 2,
+      },
+      fromMs: 0,
+      signal: ac.signal,
+      store,
+      resolveUrl: (p) => `http://localhost${p}`,
+      isActive: () => !ac.signal.aborted,
+      isInitSent: () => false,
+      markInitSent: () => {},
+      waitForBufferBudget: async () => {},
+      enqueueAppend: () => {},
+      getWasmAudioDecoder: () => {
+        throw new Error('transcode should not run after abort');
+      },
+      onEndOfStream: () => assert.fail('unexpected EOS'),
+      onFatalError: (r) => assert.fail(`unexpected fatal error: ${r}`),
+    });
+
+    await new Promise((r) => setTimeout(r, 15));
+    ac.abort();
+    await pumpPromise;
+
+    assert.equal(prefetchAborted, true, 'whole-buffer GBRA prefetch controller must abort mid-body');
+    assert.equal(bodyCancelled, true, 'whole-buffer GBRA body reader must cancel mid-body');
   } finally {
     globalThis.fetch = origFetch;
   }

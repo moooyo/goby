@@ -14,7 +14,6 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 
@@ -64,6 +63,7 @@ var backupPersistentTables = []string{
 	"collection_entries",
 	"collection_shares",
 	"user_item_state",
+	"playback_terminal_receipts",
 	"container_item_counts",
 	"user_container_state",
 	"library_item_counts",
@@ -129,16 +129,21 @@ type BackupBlobManifest struct {
 
 // BackupManifest is stored as manifest.json inside every goby.backup.v1 archive.
 type BackupManifest struct {
-	Format    string                `json:"format"`
-	CreatedAt time.Time             `json:"created_at"`
-	Tables    []BackupTableManifest `json:"tables"`
-	Blobs     []BackupBlobManifest  `json:"blobs"`
+	Format             string                `json:"format"`
+	Mode               string                `json:"mode,omitempty"`
+	DatasetGeneration  string                `json:"dataset_generation,omitempty"`
+	Degraded           bool                  `json:"degraded,omitempty"`
+	CreatedAt          time.Time             `json:"created_at"`
+	Tables             []BackupTableManifest `json:"tables"`
+	Blobs              []BackupBlobManifest  `json:"blobs"`
+	MissingRebuildable []BackupMissingBlob   `json:"missing_rebuildable,omitempty"`
 }
 
 // BackupOptions configures a consistent snapshot backup.
 type BackupOptions struct {
 	OutPath      string
 	IncludeBlobs bool
+	PinTTL       time.Duration
 	Logger       *slog.Logger
 	Now          func() time.Time
 }
@@ -161,11 +166,14 @@ type RestoreOptions struct {
 
 // RestoreResult summarizes a completed restore.
 type RestoreResult struct {
-	Manifest          BackupManifest
-	TotalRows         int64
-	BlobsRestored     int
-	BlobBytes         int64
-	SearchCursorReset bool
+	Manifest           BackupManifest
+	TotalRows          int64
+	BlobsRestored      int
+	BlobBytes          int64
+	SearchCursorReset  bool
+	DatasetGeneration  string
+	Degraded           bool
+	MissingRebuildable []BackupMissingBlob
 }
 
 // Backup captures a single-transaction REPEATABLE READ READ ONLY MVCC snapshot
@@ -213,8 +221,14 @@ func Backup(ctx context.Context, pool *pgxpool.Pool, blobStore blob.Store, opts 
 	gzw := gzip.NewWriter(tmpArchive)
 	tw := tar.NewWriter(gzw)
 
+	mode := BackupModeMetadataOnly
+	if opts.IncludeBlobs {
+		mode = BackupModeFull
+	}
+
 	manifest := BackupManifest{
 		Format:    BackupFormatV1,
+		Mode:      mode,
 		CreatedAt: createdAt,
 		Tables:    make([]BackupTableManifest, 0, len(backupCanonicalOrder)),
 		Blobs:     make([]BackupBlobManifest, 0),
@@ -243,6 +257,12 @@ func Backup(ctx context.Context, pool *pgxpool.Pool, blobStore blob.Store, opts 
 		return BackupResult{}, fmt.Errorf("backup: set bytea_output=hex: %w", err)
 	}
 
+	if _, gen, err := loadDatasetGenerationRow(ctx, tx); err != nil {
+		return BackupResult{}, fmt.Errorf("backup: read dataset generation: %w", err)
+	} else if gen != "" {
+		manifest.DatasetGeneration = gen
+	}
+
 	tablesToExport := make([]string, 0, len(backupCanonicalOrder))
 	tablesToExport = append(tablesToExport, backupPersistentTables...)
 	for _, optTable := range backupOptionalTables {
@@ -265,11 +285,28 @@ func Backup(ctx context.Context, pool *pgxpool.Pool, blobStore blob.Store, opts 
 		totalRows += tm.Rows
 	}
 
-	var liveKeys []string
+	var (
+		blobRefs  []blobRefSummary
+		pinHandle blob.GCPinHandle
+	)
 	if opts.IncludeBlobs {
-		liveKeys, err = queryLiveBlobKeysTx(ctx, tx)
+		blobRefs, err = queryBackupBlobRefsTx(ctx, tx)
 		if err != nil {
-			return BackupResult{}, fmt.Errorf("backup: list live blob keys: %w", err)
+			return BackupResult{}, fmt.Errorf("backup: list referenced blobs: %w", err)
+		}
+		// Pin every referenced blob against concurrent GC BEFORE releasing the
+		// PostgreSQL snapshot transaction so a concurrent MarkAndSweep cannot
+		// delete an unreferenced aged blob while export is streaming.
+		pinHandle, err = pinReferencedBlobs(ctx, blobStore, blobRefs, opts.PinTTL)
+		if err != nil {
+			return BackupResult{}, fmt.Errorf("backup: pin referenced blobs against GC: %w", err)
+		}
+		if pinHandle != nil {
+			defer func() {
+				if rerr := pinHandle.Release(context.Background()); rerr != nil {
+					logger.Warn("failed to release backup blob GC pin", "err", rerr)
+				}
+			}()
 		}
 	}
 
@@ -282,17 +319,15 @@ func Backup(ctx context.Context, pool *pgxpool.Pool, blobStore blob.Store, opts 
 
 	var totalBlobBytes int64
 	if opts.IncludeBlobs {
-		for _, key := range liveKeys {
-			bm, found, err := exportBlobToTar(ctx, blobStore, tw, key, createdAt)
-			if err != nil {
-				return BackupResult{}, fmt.Errorf("backup: export blob %s: %w", key, err)
-			}
-			if !found {
-				logger.Warn("referenced blob missing from store; skipping", "key", key)
-				continue
-			}
-			manifest.Blobs = append(manifest.Blobs, bm)
-			totalBlobBytes += bm.Size
+		exportedBlobs, missingRebuildable, blobBytes, err := exportReferencedBlobsToTar(ctx, blobStore, tw, blobRefs, createdAt, logger)
+		if err != nil {
+			return BackupResult{}, err
+		}
+		manifest.Blobs = exportedBlobs
+		totalBlobBytes = blobBytes
+		if len(missingRebuildable) > 0 {
+			manifest.Degraded = true
+			manifest.MissingRebuildable = missingRebuildable
 		}
 	}
 
@@ -351,17 +386,70 @@ func pgTableExists(ctx context.Context, q interface {
 	return exists, nil
 }
 
-func queryLiveBlobKeysTx(ctx context.Context, tx pgx.Tx) ([]string, error) {
-	live, err := blob.ListPGLiveBlobKeysTx(ctx, tx)
-	if err != nil {
-		return nil, err
+func pinReferencedBlobs(ctx context.Context, blobStore blob.Store, refs []blobRefSummary, ttl time.Duration) (blob.GCPinHandle, error) {
+	if len(refs) == 0 || blobStore == nil {
+		return nil, nil
 	}
-	keys := make([]string, 0, len(live))
-	for key := range live {
-		keys = append(keys, key)
+	pinner, ok := blobStore.(blob.GCPinner)
+	if !ok {
+		return nil, nil
 	}
-	slices.Sort(keys)
-	return keys, nil
+	keys := make([]string, 0, len(refs))
+	for _, ref := range refs {
+		keys = append(keys, ref.Key)
+	}
+	return pinner.PinKeys(ctx, keys, ttl)
+}
+
+func exportReferencedBlobsToTar(
+	ctx context.Context,
+	blobStore blob.Store,
+	tw *tar.Writer,
+	refs []blobRefSummary,
+	modTime time.Time,
+	logger *slog.Logger,
+) ([]BackupBlobManifest, []BackupMissingBlob, int64, error) {
+	exported := make([]BackupBlobManifest, 0, len(refs))
+	var (
+		missingRequired    []string
+		missingRebuildable []BackupMissingBlob
+		totalBytes         int64
+	)
+	for _, ref := range refs {
+		bm, found, err := exportBlobToTar(ctx, blobStore, tw, ref.Key, modTime)
+		if err != nil {
+			return nil, nil, 0, fmt.Errorf("backup: export blob %s: %w", ref.Key, err)
+		}
+		if !found {
+			if ref.Required {
+				missingRequired = append(missingRequired, fmt.Sprintf("%s (%s)", ref.Key, strings.Join(ref.Sources, ",")))
+				continue
+			}
+			rem := ref.Remediation
+			if rem == "" {
+				rem = "rebuild_derived_artifact"
+			}
+			missingRebuildable = append(missingRebuildable, BackupMissingBlob{
+				Key:         ref.Key,
+				Sources:     ref.Sources,
+				Remediation: rem,
+			})
+			if logger != nil {
+				logger.Warn("rebuildable referenced blob missing from store; recording degraded backup obligation",
+					"key", ref.Key,
+					"sources", ref.Sources,
+					"remediation", rem,
+				)
+			}
+			continue
+		}
+		exported = append(exported, bm)
+		totalBytes += bm.Size
+	}
+	if len(missingRequired) > 0 {
+		return nil, nil, 0, fmt.Errorf("%w: %s", ErrIncompleteBackup, strings.Join(missingRequired, "; "))
+	}
+	return exported, missingRebuildable, totalBytes, nil
 }
 
 // exportTableToTar streams one table row-by-row via row_to_json(t) into a

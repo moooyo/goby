@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -259,7 +258,7 @@ func TestPG17FourReplicaAndScanBottleneckProfile(t *testing.T) {
 	_ = pool4.QueryRow(ctx, `SELECT v.item_id FROM media_assets a JOIN media_versions v ON v.id=a.version_id ORDER BY a.id LIMIT 1`).Scan(&playItemID)
 	pb := pgTestPostJSON(t, srvs[0].URL+"/api/v1/playback/sessions", tokens[0], map[string]any{
 		"item_id": playItemID,
-		"capability": map[string]any{
+		"client": map[string]any{
 			"containers": []string{"mp4"}, "video_codecs": []string{"h264", "hevc", "av1"},
 			"audio_codecs": []string{"aac", "opus"}, "prefer_cmaf_hls": true,
 		},
@@ -312,8 +311,7 @@ func TestPG17FourReplicaAndScanBottleneckProfile(t *testing.T) {
 				uIdx := wID % len(tokens)
 				body, _ := json.Marshal(map[string]any{
 					"ItemId":        playHexItem,
-					"PositionTicks": int64((1 + rand.IntN(40)) * 10_000_000),
-					"PlaySessionId": fmt.Sprintf("s4-%d", wID),
+					"PositionTicks": int64((1 + (seq*3+wID)%7) * 10_000_000),
 				})
 				req, _ := http.NewRequest(http.MethodPost, base+"/emby/Sessions/Playing/Progress", bytes.NewReader(body))
 				req.Header.Set("Content-Type", "application/json")

@@ -66,3 +66,55 @@ test('CmafFragmentFramer detects truncated boxes and orphan moof at EOF', () => 
   assert.equal(framer2.push(moof).length, 0);
   assert.throws(() => framer2.finish(), CmafFrameError);
 });
+
+test('CmafFragmentFramer classifies oversized >32 MiB box as non-retryable while allowing exact 32 MiB boundary and retryable truncation', () => {
+  const MAX_BOX = 32 * 1024 * 1024;
+
+  // Oversized 36,000,008-byte mdat header (E6) fails immediately on the first 8-byte header chunk.
+  const oversizeHeader = new Uint8Array(8);
+  new DataView(oversizeHeader.buffer).setUint32(0, 36_000_008, false);
+  oversizeHeader.set([0x6d, 0x64, 0x61, 0x74], 4); // 'mdat'
+  const framerOver = new CmafFragmentFramer();
+  let caughtOver: unknown;
+  try {
+    framerOver.push(oversizeHeader);
+  } catch (err) {
+    caughtOver = err;
+  }
+  assert.ok(caughtOver instanceof CmafFrameError);
+  assert.equal((caughtOver as CmafFrameError & { retryable?: boolean }).retryable, false);
+  assert.equal((caughtOver as CmafFrameError & { code?: string }).code, 'oversized_box');
+
+  // Exact 32 MiB + 1 byte fails immediately as non-retryable oversized_box.
+  const plusOneHeader = new Uint8Array(8);
+  new DataView(plusOneHeader.buffer).setUint32(0, MAX_BOX + 1, false);
+  plusOneHeader.set([0x6d, 0x64, 0x61, 0x74], 4);
+  const framerPlusOne = new CmafFragmentFramer();
+  let caughtPlusOne: unknown;
+  try {
+    framerPlusOne.push(plusOneHeader);
+  } catch (err) {
+    caughtPlusOne = err;
+  }
+  assert.ok(caughtPlusOne instanceof CmafFrameError);
+  assert.equal((caughtPlusOne as CmafFrameError & { retryable?: boolean }).retryable, false);
+  assert.equal((caughtPlusOne as CmafFrameError & { code?: string }).code, 'oversized_box');
+
+  // Positive control: exact 32 MiB box header is accepted (waits for body bytes without throwing).
+  const exactHeader = new Uint8Array(8);
+  new DataView(exactHeader.buffer).setUint32(0, MAX_BOX, false);
+  exactHeader.set([0x6d, 0x64, 0x61, 0x74], 4);
+  const framerExact = new CmafFragmentFramer();
+  assert.deepEqual(framerExact.push(exactHeader), []);
+
+  // Positive control: truncated box at EOF is classified as retryable.
+  let caughtTrunc: unknown;
+  try {
+    framerExact.finish();
+  } catch (err) {
+    caughtTrunc = err;
+  }
+  assert.ok(caughtTrunc instanceof CmafFrameError);
+  assert.equal((caughtTrunc as CmafFrameError & { retryable?: boolean }).retryable, true);
+  assert.equal((caughtTrunc as CmafFrameError & { code?: string }).code, 'truncated');
+});

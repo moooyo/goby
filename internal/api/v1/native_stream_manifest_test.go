@@ -97,7 +97,7 @@ func TestBuildNativeStreamManifestVariantsAndAudioTracks(t *testing.T) {
 		if !strings.Contains(m.AudioTracks[2].SegmentURLTemplate, "/hybrid/audio-aac-c2-a3/audio/audio-3/seg/{index}.m4s") {
 			t.Fatalf("expected DTS track 3 encoded as /hybrid/audio-aac-c2-a3/audio/audio-3/seg/{index}.m4s, got %q", m.AudioTracks[2].SegmentURLTemplate)
 		}
-		if !strings.Contains(m.VideoVariants[0].InitURL, "/transcode/") || !strings.Contains(m.VideoVariants[0].SegmentURLTemplate, "/seg/{index}.m4s") || m.VideoVariants[0].SeekURLTemplate != "" {
+		if !strings.Contains(m.VideoVariants[0].InitURL, "/transcode/") || !strings.Contains(m.VideoVariants[0].SegmentURLTemplate, "/seg/{index}.m4s") || !strings.Contains(m.VideoVariants[0].SeekURLTemplate, "/seg/at.m4s?from_ms={ms}") {
 			t.Fatalf("unexpected deterministic-grid VideoVariants[0]: %+v", m.VideoVariants[0])
 		}
 	})
@@ -385,4 +385,13 @@ func TestBuildNativeStreamManifestAudioOnlyAnd10BitVideo(t *testing.T) {
 			t.Fatalf("1080p variant codec = %q, want hvc1.2.4.L120.B0", m.VideoVariants[1].Codec)
 		}
 	})
+}
+
+func TestNativeTranscodePrimaryAudioUsesApprovedCopy(t *testing.T) {
+	asset := catalog.MediaAsset{ID: 9, Container: "mp4", Streams: []catalog.MediaStream{{Kind: "audio", StreamIndex: 1, Codec: "aac", Channels: 2}}}
+	plan := playback.MediaPlan{Tier: playback.TierWindowTranscode, AudioAction: playback.TrackActionCopy, SelectedAudioIdx: 1, TargetAudioCodec: "aac", AudioProfileHash: "audio-aac-c2-a1"}
+	m := buildNativeStreamManifest(asset, plan, playback.ClientCapability{AudioCodecs: []string{"aac"}}, "test", 8000)
+	if m.Audio == nil || len(m.AudioTracks) != 1 || m.Audio.SegmentURLTemplate != m.AudioTracks[0].SegmentURLTemplate || !strings.Contains(m.Audio.InitURL, "/remux/audio-1/") {
+		t.Fatalf("primary track unexpectedly re-encoded: %+v", m)
+	}
 }

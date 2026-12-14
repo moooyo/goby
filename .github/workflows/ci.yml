@@ -25,7 +25,10 @@ jobs:
         run: go test -mod=readonly -race ./...
 
   postgres17-ffmpeg-e2e:
+    needs: [rust-engines]
     runs-on: ubuntu-latest
+    container:
+      image: debian:trixie-slim
     services:
       postgres:
         image: postgres:17-bookworm
@@ -42,16 +45,69 @@ jobs:
           --health-retries=10
     steps:
       - uses: actions/checkout@v4
+      - name: Install shipped helper runtime libraries, FFmpeg, and test fonts
+        run: |
+          apt-get update -qq
+          apt-get install -y --no-install-recommends \
+            ca-certificates \
+            ffmpeg \
+            fonts-dejavu-core \
+            libavformat61 \
+            libavcodec61 \
+            libavfilter10 \
+            libavutil59 \
+            libswresample5 \
+            libplacebo349 \
+            libass9 \
+            libvulkan1 \
+            libharfbuzz-subset0 \
+            libwoff1
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache: true
-      - name: Install FFmpeg
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
-      - name: Two-node PG17 + FFmpeg E2E verification
+      - name: Download built Rust helpers
+        uses: actions/download-artifact@v4
+        with:
+          name: rust-helpers-trixie
+          path: /usr/local/bin
+      - name: Verify built Rust helpers on PATH
+        run: |
+          chmod +x \
+            /usr/local/bin/goby-gpu-helper \
+            /usr/local/bin/goby-cpu-helper \
+            /usr/local/bin/goby-font-helper \
+            /usr/local/bin/goby-search
+          for bin in goby-gpu-helper goby-cpu-helper goby-font-helper goby-search; do
+            command -v "$bin"
+            if ldd "/usr/local/bin/$bin" | grep -q "not found"; then
+              echo "Missing shared library for $bin:" >&2
+              ldd "/usr/local/bin/$bin" >&2
+              exit 1
+            fi
+          done
+          goby-gpu-helper --probe-hw --backend software
+      - name: Two-node PG17 + FFmpeg + Rust helper E2E verification
+        shell: bash
         env:
-          GOBY_PG17_TEST_URL: postgres://goby:goby-ci-password@127.0.0.1:5432/goby_test?sslmode=disable
-        run: go test -mod=readonly -v -count=1 -timeout 5m -run TestPG17TwoNodeE2EAndRealFFmpeg ./cmd/goby
+          CGO_ENABLED: "0"
+          GOBY_PG17_TEST_URL: postgres://goby:goby-ci-password@postgres:5432/goby_test?sslmode=disable
+          GOBY_HELPER_BIN: /usr/local/bin/goby-gpu-helper
+          GOBY_GPU_HELPER_BIN: /usr/local/bin/goby-gpu-helper
+          GOBY_CPU_HELPER_BIN: /usr/local/bin/goby-cpu-helper
+          GOBY_FONT_HELPER_BIN: /usr/local/bin/goby-font-helper
+          GOBY_SEARCH_BIN: /usr/local/bin/goby-search
+        run: |
+          set -o pipefail
+          go test -mod=readonly -v -count=1 -timeout 8m \
+            -run '^(TestPG17PlaybackInstanceReceipts|TestPG17TwoNodeE2EAndRealFFmpeg|TestPG17TantivySearchAndFacetParity|TestWave1RealFFmpegMKVIdxV2RawWindowAndSubtitles|TestRealRustHelperFontSubsetEndToEnd)$' \
+            ./cmd/goby | tee /tmp/pg17-helper-e2e.log
+          if grep -q -- '--- SKIP:' /tmp/pg17-helper-e2e.log; then
+            echo "Required PG17/helper E2E test skipped unexpectedly." >&2
+            exit 1
+          fi
+          grep -q 'Real FFmpeg Tier 2 Audio-Only CMAF verified:' /tmp/pg17-helper-e2e.log
+          grep -q 'Real FFmpeg Tier 3 4s-Grid CMAF verified:' /tmp/pg17-helper-e2e.log
 
   web-frontends:
     runs-on: ubuntu-latest
@@ -79,7 +135,7 @@ jobs:
       image: debian:trixie-slim
     steps:
       - uses: actions/checkout@v4
-      - name: Install Rust toolchain and libav development libraries
+      - name: Install Rust toolchain and shipped helper build dependencies
         run: |
           apt-get update -qq
           apt-get install -y --no-install-recommends \
@@ -88,22 +144,44 @@ jobs:
             cargo \
             bindgen \
             clang \
+            g++ \
             pkg-config \
             libavformat-dev \
             libavcodec-dev \
             libavfilter-dev \
             libavutil-dev \
-            libswresample-dev
+            libswresample-dev \
+            libplacebo-dev \
+            libvulkan-dev \
+            libdrm-dev \
+            libva-dev \
+            libass-dev \
+            libharfbuzz-dev \
+            libwoff-dev
       - name: Test and build goby-search
         working-directory: cmd/goby-search
         run: |
           cargo test --locked
           cargo build --release --locked
-      - name: Test and build goby-gpu-helper
+      - name: Test and build goby-gpu-helper workspace
         working-directory: cmd/goby-gpu-helper
         run: |
           cargo test --locked
-          cargo build --release --locked
+          cargo build --release --locked --bin goby-gpu-helper --bin goby-cpu-helper --bin goby-font-helper
+      - name: Stage built Rust helpers
+        run: |
+          mkdir -p dist/ci-helpers
+          cp cmd/goby-gpu-helper/target/release/goby-gpu-helper dist/ci-helpers/
+          cp cmd/goby-gpu-helper/target/release/goby-cpu-helper dist/ci-helpers/
+          cp cmd/goby-gpu-helper/target/release/goby-font-helper dist/ci-helpers/
+          cp cmd/goby-search/target/release/goby-search dist/ci-helpers/
+      - name: Upload built Rust helpers
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-helpers-trixie
+          path: dist/ci-helpers/*
+          retention-days: 1
+          if-no-files-found: error
 
   oci-images:
     runs-on: ubuntu-latest

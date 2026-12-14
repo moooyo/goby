@@ -4,6 +4,7 @@ mod filters;
 mod pipeline;
 
 pub use encoder::can_use_direct_placebo_pipeline;
+pub(crate) use encoder::verify_placebo_codec_ctx_agreement;
 pub use pipeline::run_window_cmaf;
 
 #[cfg(test)]

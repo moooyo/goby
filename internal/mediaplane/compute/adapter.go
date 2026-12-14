@@ -12,11 +12,13 @@ import (
 
 	corecompute "github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/core/playback"
+	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
+	"github.com/moooyo/goby/internal/platform/segcache"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
@@ -91,6 +93,17 @@ func NewAdapter(cfg AdapterConfig) *Adapter {
 // duplicate L1/S3 Put writes).
 func (a *Adapter) CachesSegments() bool {
 	return a.scheduler != nil
+}
+
+// ObserveCachedSegment forwards demand without opening a source or preparing a worker request.
+func (a *Adapter) ObserveCachedSegment(sessionID int64, key segcache.SegmentKey, mode string, schedule []cmaf.SegmentSpec) {
+	if a.scheduler == nil {
+		return
+	}
+	a.scheduler.ObserveCachedSegment(corecompute.SegmentRequest{
+		SessionID: sessionID, AssetID: key.AssetID, MediaRevision: key.MediaRevision, ProfileHash: key.ProfileHash, Track: key.Track, SegmentIndex: key.Index,
+		GridDurationMS: key.Timeline.GridMS, Mode: mode, SegmentSchedule: schedule,
+	})
 }
 
 // EnsureSegment produces or fetches a transcoded segment via the node's compute.Scheduler.
@@ -173,7 +186,7 @@ func (a *Adapter) BuildSegmentRequest(ctx context.Context, req mediaplane.Transc
 		totalDurMS = req.Asset.DurationMS - req.Claims.SegmentStartMS
 	}
 	segReq := corecompute.SegmentRequest{
-		SessionID:       req.Claims.SessionID,
+		SessionID:       req.Claims.PlaybackSession(),
 		AssetID:         req.Asset.AssetID,
 		MediaRevision:   req.Asset.MediaRevision,
 		ProfileHash:     req.ProfileHash,

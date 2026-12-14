@@ -41,6 +41,9 @@ interface HomeResponse {
 }
 
 interface PlaybackSessionResponse {
+  playback_id: string;
+  intent_revision: number;
+  plan_revision: number;
   session_id: number;
   item_id: number;
   asset_id: number;
@@ -599,7 +602,9 @@ test.describe('Real Browser Playback & Timeline Continuity E2E Gate', () => {
         video.pause();
       }
     });
-    await pauseProgressPromise;
+    const pauseResponse = await pauseProgressPromise;
+    expect(pauseResponse?.status()).toBe(204);
+    const pauseEvent = pauseResponse!.request().postDataJSON();
 
     const progressRes = await page.request.post(`${PLAYER_URL}/api/v1/playback/progress`, {
       headers: { Authorization: `Bearer ${login.access_token}` },
@@ -607,6 +612,11 @@ test.describe('Real Browser Playback & Timeline Continuity E2E Gate', () => {
         item_id: session.item_id,
         asset_id: session.asset_id,
         tier: session.tier,
+        playback_id: pauseEvent.playback_id,
+        intent_revision: pauseEvent.intent_revision,
+        plan_revision: pauseEvent.plan_revision,
+        event_seq: pauseEvent.event_seq + 1,
+        presented: true,
         position_ms: 8500,
         paused: true,
       },

@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"strconv"
 	"strings"
 	"sync"
@@ -47,7 +46,7 @@ func (s *Service) getOrLoadIndex(ctx context.Context, asset AssetMeta) (*cachedM
 
 		// L2: load precomputed goby.idx.v2 from BlobStore without opening source media.
 		if s.blobs != nil && asset.IndexBlobKey != "" {
-			if idx, prebuilt, ok := s.loadPrecomputedIndexBlob(loadCtx, asset, videoIdx, audioIdxs); ok {
+			if idx, prebuilt, ok := media.LoadIndexBlob(loadCtx, s.blobs, asset, videoIdx, audioIdxs); ok {
 				s.indexBlobHits.Add(1)
 				return s.buildCachedMediaIndex(idx, prebuilt), nil
 			}
@@ -93,7 +92,7 @@ func (s *Service) getOrLoadIndex(ctx context.Context, asset AssetMeta) (*cachedM
 				missCtx := context.WithoutCancel(loadCtx)
 				go func(a AssetMeta) {
 					defer func() { <-s.onIndexMissSem }()
-					s.onIndexMiss(missCtx, a)
+					s.onIndexMiss(missCtx, a, raw)
 				}(asset)
 			default:
 			}
@@ -101,57 +100,6 @@ func (s *Service) getOrLoadIndex(ctx context.Context, asset AssetMeta) (*cachedM
 
 		return s.buildCachedMediaIndex(idx, prebuilt), nil
 	})
-}
-
-func (s *Service) loadPrecomputedIndexBlob(
-	ctx context.Context,
-	asset AssetMeta,
-	expectedVideoIdx int,
-	expectedAudioIdxs []int,
-) (*cmaf.MultiAudioIndex, *cmaf.PrebuiltInits, bool) {
-	rc, size, err := s.blobs.Get(ctx, asset.IndexBlobKey)
-	if err != nil {
-		return nil, nil, false
-	}
-	if size > cmaf.MaxIndexMemoryBytes {
-		_ = rc.Close()
-		return nil, nil, false
-	}
-	raw, readErr := io.ReadAll(io.LimitReader(rc, cmaf.MaxIndexMemoryBytes+1))
-	_ = rc.Close()
-	if readErr != nil || int64(len(raw)) > cmaf.MaxIndexMemoryBytes {
-		return nil, nil, false
-	}
-	idx, prebuilt, err := cmaf.UnmarshalMultiAudioIndex(raw, asset.FileSize)
-	if err != nil {
-		return nil, nil, false
-	}
-	if !indexMatchesSelectedTracks(idx, expectedVideoIdx, expectedAudioIdxs) {
-		return nil, nil, false
-	}
-	return idx, prebuilt, true
-}
-
-func indexMatchesSelectedTracks(idx *cmaf.MultiAudioIndex, expectedVideoIdx int, expectedAudioIdxs []int) bool {
-	if idx == nil || idx.VideoTrackIdx != expectedVideoIdx {
-		return false
-	}
-	if expectedVideoIdx >= 0 && idx.VideoTrack == nil {
-		return false
-	}
-	if len(idx.AudioTracks) == 0 || len(expectedAudioIdxs) == 0 {
-		// Video-only fallback index or auto-discovered MKV track index.
-		return true
-	}
-	if len(idx.AudioTracks) != len(expectedAudioIdxs) {
-		return false
-	}
-	for i, tr := range idx.AudioTracks {
-		if tr.ContainerTrackIndex != expectedAudioIdxs[i] {
-			return false
-		}
-	}
-	return true
 }
 
 func (s *Service) buildCachedMediaIndex(idx *cmaf.MultiAudioIndex, prebuilt *cmaf.PrebuiltInits) *cachedMediaIndex {

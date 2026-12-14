@@ -152,6 +152,20 @@ type playbackInfoResponse struct {
 // --- PlaybackInfo Handler ---
 
 func translateDeviceProfile(dp *embyDeviceProfile, req playbackInfoRequest) playback.ClientCapability {
+	applyDirectFlags := func(cap *playback.ClientCapability) {
+		if req.EnableDirectPlay != nil {
+			v := *req.EnableDirectPlay
+			cap.AllowDirectPlay = &v
+			if !v {
+				cap.PreferCMAFHLS = true
+			}
+		}
+		if req.EnableDirectStream != nil {
+			v := *req.EnableDirectStream
+			cap.AllowDirectStream = &v
+		}
+	}
+
 	if dp == nil {
 		cap := playback.ClientCapability{
 			Containers:    []string{"mp4"},
@@ -160,9 +174,7 @@ func translateDeviceProfile(dp *embyDeviceProfile, req playbackInfoRequest) play
 			MaxBitrateBPS: req.MaxStreamingBitrate,
 			ClientVTT:     true,
 		}
-		if req.EnableDirectPlay != nil && !*req.EnableDirectPlay {
-			cap.PreferCMAFHLS = true
-		}
+		applyDirectFlags(&cap)
 		return cap
 	}
 
@@ -204,28 +216,37 @@ func translateDeviceProfile(dp *embyDeviceProfile, req playbackInfoRequest) play
 		cap.AudioCodecs = appendUnique(cap.AudioCodecs, audioCodecs...)
 	}
 
-	// Fallback to TranscodingProfiles when DirectPlayProfiles omit video/audio codecs.
+	// Model TranscodingProfiles (HLS/CMAF output receiver capabilities) separately
+	// from DirectPlayProfiles so container-scoped direct codecs (e.g. HEVC in MKV)
+	// never leak into HLS remux/transcode output (e.g. H.264-only HLS).
+	hasHLSTranscode := false
 	for _, tp := range dp.TranscodingProfiles {
 		if tp.Type != "" && !strings.EqualFold(tp.Type, "Video") {
 			continue
 		}
-		if len(cap.VideoCodecs) == 0 {
-			cap.VideoCodecs = appendSplitLower(cap.VideoCodecs, tp.VideoCodec)
+		if strings.EqualFold(strings.TrimSpace(tp.Protocol), "hls") {
+			hasHLSTranscode = true
+			break
 		}
-		if len(cap.AudioCodecs) == 0 {
-			cap.AudioCodecs = appendSplitLower(cap.AudioCodecs, tp.AudioCodec)
+	}
+	for _, tp := range dp.TranscodingProfiles {
+		if tp.Type != "" && !strings.EqualFold(tp.Type, "Video") {
+			continue
 		}
-		if int(tp.MaxAudioChannels) > 0 && (cap.MaxAudioChannels == 0 || int(tp.MaxAudioChannels) < cap.MaxAudioChannels) {
-			cap.MaxAudioChannels = int(tp.MaxAudioChannels)
+		if hasHLSTranscode && !strings.EqualFold(strings.TrimSpace(tp.Protocol), "hls") {
+			continue
 		}
-		if strings.EqualFold(tp.Protocol, "hls") && videoDPCount == 0 {
+		cap.TranscodeVideoCodecs = appendUnique(cap.TranscodeVideoCodecs, appendSplitLower(nil, tp.VideoCodec)...)
+		cap.TranscodeAudioCodecs = appendUnique(cap.TranscodeAudioCodecs, appendSplitLower(nil, tp.AudioCodec)...)
+		if int(tp.MaxAudioChannels) > 0 && (cap.TranscodeMaxAudioChannels == 0 || int(tp.MaxAudioChannels) < cap.TranscodeMaxAudioChannels) {
+			cap.TranscodeMaxAudioChannels = int(tp.MaxAudioChannels)
+		}
+		if strings.EqualFold(strings.TrimSpace(tp.Protocol), "hls") && videoDPCount == 0 {
 			cap.PreferCMAFHLS = true
 		}
 	}
 
-	if req.EnableDirectPlay != nil && !*req.EnableDirectPlay {
-		cap.PreferCMAFHLS = true
-	}
+	applyDirectFlags(&cap)
 
 	// Parse ContainerProfiles constraints (container/codec exclusions and limits).
 	var globalDenials codecDenials
@@ -302,6 +323,8 @@ func translateDeviceProfile(dp *embyDeviceProfile, req playbackInfoRequest) play
 			cap.ClientASS = true
 		case "pgs", "pgssub", "hdmv_pgs_subtitle":
 			cap.ClientPGS = true
+		case "vobsub", "dvdsub", "dvd_subtitle":
+			cap.ClientVobSub = true
 		case "vtt", "webvtt", "srt", "subrip":
 			cap.ClientVTT = true
 		}
@@ -492,6 +515,14 @@ func excludeVideoCodecsFromCap(cap *playback.ClientCapability, scopeContainers, 
 			}
 		}
 		cap.VideoCodecs = filtered
+
+		filteredTC := cap.TranscodeVideoCodecs[:0]
+		for _, c := range cap.TranscodeVideoCodecs {
+			if !isExcluded(c) {
+				filteredTC = append(filteredTC, c)
+			}
+		}
+		cap.TranscodeVideoCodecs = filteredTC
 	}
 	for i := range cap.DirectPlayProfiles {
 		if len(scopeContainers) > 0 && !profileHasAnyContainer(cap.DirectPlayProfiles[i].Containers, scopeContainers) {
@@ -528,6 +559,14 @@ func excludeAudioCodecsFromCap(cap *playback.ClientCapability, scopeContainers, 
 			}
 		}
 		cap.AudioCodecs = filtered
+
+		filteredTC := cap.TranscodeAudioCodecs[:0]
+		for _, c := range cap.TranscodeAudioCodecs {
+			if !isExcluded(c) {
+				filteredTC = append(filteredTC, c)
+			}
+		}
+		cap.TranscodeAudioCodecs = filteredTC
 	}
 	for i := range cap.DirectPlayProfiles {
 		if len(scopeContainers) > 0 && !profileHasAnyContainer(cap.DirectPlayProfiles[i].Containers, scopeContainers) {

@@ -26,16 +26,46 @@ export interface GapJumpOptions {
 }
 
 /**
+ * Returns the specific contiguous buffered range covering `targetSec` (or
+ * beginning within `leadToleranceSec` ahead of `targetSec`), or null when
+ * `targetSec` does not fall inside any range. Never returns an unrelated
+ * distant buffer island.
+ */
+export function findContiguousBufferedRange(
+  buffered: TimeRanges,
+  targetSec: number,
+  leadToleranceSec = 0,
+): TimeRangeSpan | null {
+  for (let i = 0; i < buffered.length; i += 1) {
+    const start = buffered.start(i);
+    const end = buffered.end(i);
+    if (targetSec >= start - leadToleranceSec && targetSec <= end) {
+      return { start, end };
+    }
+  }
+  return null;
+}
+
+/**
+ * Returns the end timestamp (in seconds) of the contiguous buffered range
+ * covering `targetSec`, or null when `targetSec` is unbuffered.
+ */
+export function findContiguousBufferedEndSec(
+  buffered: TimeRanges,
+  targetSec: number,
+  leadToleranceSec = 0,
+): number | null {
+  const span = findContiguousBufferedRange(buffered, targetSec, leadToleranceSec);
+  return span ? span.end : null;
+}
+
+/**
  * Returns how many seconds are buffered ahead of `nowSec` in the active
  * buffered range covering (or within 0.5s ahead of) `nowSec`.
  */
 export function bufferedAheadSec(buffered: TimeRanges, nowSec: number): number {
-  for (let i = 0; i < buffered.length; i += 1) {
-    if (nowSec >= buffered.start(i) - 0.5 && nowSec <= buffered.end(i)) {
-      return Math.max(0, buffered.end(i) - nowSec);
-    }
-  }
-  return 0;
+  const span = findContiguousBufferedRange(buffered, nowSec, 0.5);
+  return span ? Math.max(0, span.end - nowSec) : 0;
 }
 
 /**
@@ -223,26 +253,53 @@ export function findBufferGapTarget(
   return target > nowSec ? target : null;
 }
 
+export type PullPositionManifest = Pick<
+  NativeStreamManifestDTO,
+  'grid_duration_ms' | 'duration_ms'
+> & {
+  readonly segment_count?: number;
+};
+
 /**
- * Computes the starting segment index, optional variable-GOP seek timestamp,
- * and known segment count for a track pull beginning at `fromMs`.
+ * Computes the starting segment index, optional time-based seek timestamp,
+ * and known segment count for a track pull beginning at logical `fromMs`.
+ *
+ * When `track.seek_url_template` is present, any non-zero `fromMs` delegates
+ * authoritative lookup (including variable GOPs and short-tail grids) to the
+ * server's time-based route instead of assuming a browser-side ceiling.
  */
 export function computeInitialPullPosition(
-  manifest: Pick<NativeStreamManifestDTO, 'grid_duration_ms' | 'duration_ms'>,
+  manifest: PullPositionManifest,
   track: NativeStreamTrackDTO,
   fromMs: number,
+  knownSegmentCount?: number | null,
 ): InitialPullPosition {
   const gridMs = manifest.grid_duration_ms > 0 ? manifest.grid_duration_ms : 4000;
   const durationMs = manifest.duration_ms > 0 ? manifest.duration_ms : 0;
+  const authoritativeSegCount =
+    typeof knownSegmentCount === 'number' &&
+    Number.isInteger(knownSegmentCount) &&
+    knownSegmentCount > 0
+      ? knownSegmentCount
+      : typeof manifest.segment_count === 'number' &&
+          Number.isInteger(manifest.segment_count) &&
+          manifest.segment_count > 0
+        ? manifest.segment_count
+        : null;
   const defaultTotalSegs =
     durationMs > 0 ? Math.max(1, Math.ceil(durationMs / gridMs)) : Number.POSITIVE_INFINITY;
-  const hasVariableGopSeek = Boolean(track.seek_url_template);
-  const knownTotalSegs = hasVariableGopSeek ? Number.POSITIVE_INFINITY : defaultTotalSegs;
+  const hasTimeSeek = Boolean(track.seek_url_template);
+  const knownTotalSegs =
+    authoritativeSegCount !== null
+      ? authoritativeSegCount
+      : hasTimeSeek
+        ? Number.POSITIVE_INFINITY
+        : defaultTotalSegs;
   let segIdx = Math.max(0, Math.floor(fromMs / gridMs));
-  if (!hasVariableGopSeek && Number.isFinite(knownTotalSegs) && segIdx >= knownTotalSegs) {
+  if (!hasTimeSeek && Number.isFinite(knownTotalSegs) && segIdx >= knownTotalSegs) {
     segIdx = knownTotalSegs - 1;
   }
-  const pendingSeekMs = fromMs > 0 && hasVariableGopSeek ? Math.floor(fromMs) : null;
+  const pendingSeekMs = fromMs > 0 && hasTimeSeek ? Math.floor(fromMs) : null;
   return { segIdx, pendingSeekMs, knownTotalSegs };
 }
 
@@ -282,6 +339,12 @@ export interface SeekHandlingCallbacks {
   readonly isBuffered: (targetSec: number) => boolean;
   readonly onAbortInFlight: () => void;
   readonly onCommitSeek: (targetSec: number, seekEpoch: number) => void;
+  /**
+   * Invoked when a seek (or the landing target of a debounced rapid seek burst)
+   * falls inside an already-buffered range so the caller can verify active
+   * forward supply on every track without re-downloading buffered data.
+   */
+  readonly onBufferedSeek?: (targetSec: number, hadPendingAbort: boolean) => void;
 }
 
 /**
@@ -401,7 +464,9 @@ export class SeekCoordinator {
     this.stallPendingGapCheck = false;
 
     if (callbacks.isBuffered(targetSec)) {
+      const hadPendingAbort = this.seekDebounceTimer !== null;
       this.clearDebounceTimer();
+      callbacks.onBufferedSeek?.(targetSec, hadPendingAbort);
       return 'buffered';
     }
 
@@ -426,7 +491,10 @@ export class SeekCoordinator {
         const finalTarget = this.pendingDebouncedSeekSec;
         this.pendingDebouncedSeekSec = null;
         if (this.destroyed || finalTarget === null) return;
-        if (callbacks.isBuffered(finalTarget)) return;
+        if (callbacks.isBuffered(finalTarget)) {
+          callbacks.onBufferedSeek?.(finalTarget, true);
+          return;
+        }
         this.seekEpoch += 1;
         this.stallPendingGapCheck = true;
         callbacks.onCommitSeek(finalTarget, this.seekEpoch);

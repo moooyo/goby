@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -39,6 +41,7 @@ type ExistingAsset struct {
 	MtimeNS       int64
 	ETag          string
 	MediaRevision int32
+	JobsRevision  int32
 	Fingerprint   string
 	Status        string
 	SidecarDigest string
@@ -89,12 +92,15 @@ type Repository interface {
 	MarkMissing(ctx context.Context, libraryID int64, relPaths []string) (int, error)
 }
 
-// RelocateRequest describes an in-place path and mtime update for an existing
-// media asset whose partial content fingerprint matched a moved or renamed file.
+// RelocateRequest describes an in-place path, mtime, validator, and source key
+// update for an existing media asset whose partial content fingerprint matched
+// a moved or renamed file.
 type RelocateRequest struct {
 	AssetID    int64
 	NewRelPath string
 	MtimeNS    int64
+	ETag       string
+	SourceKey  string
 }
 
 // RelocationRepository is an optional Repository extension that preserves
@@ -102,6 +108,48 @@ type RelocateRequest struct {
 // segment cache entries) when files are moved or renamed.
 type RelocationRepository interface {
 	RelocateAssets(ctx context.Context, libraryID int64, moves []RelocateRequest) ([]UpsertedRecord, error)
+}
+
+// FingerprintSizeKey identifies a move/rename candidate by partial content
+// fingerprint and exact file size.
+type FingerprintSizeKey struct {
+	Fingerprint string
+	FileSize    int64
+}
+
+// ScopedAssetRepository is an optional Repository extension that bounds prefix
+// scan state to the requested storage prefix and resolves cross-directory
+// move/rename candidates in bounded batches without loading the full library.
+type ScopedAssetRepository interface {
+	LoadExistingAssetsByPrefix(ctx context.Context, libraryID int64, prefix string) (map[string]ExistingAsset, error)
+	LoadRelocationCandidates(ctx context.Context, libraryID int64, keys []FingerprintSizeKey) ([]ExistingAsset, error)
+}
+
+// JobSyncAck records that all required background jobs for AssetID at
+// MediaRevision have been durably registered.
+type JobSyncAck struct {
+	AssetID       int64
+	MediaRevision int32
+}
+
+// JobSyncRepository is an optional Repository extension that records when
+// derived jobs for an asset revision have been durably registered so ordinary
+// rescans automatically recover missed jobs after non-transactional queue failures.
+type JobSyncRepository interface {
+	MarkJobsSynced(ctx context.Context, libraryID int64, acks []JobSyncAck) error
+}
+
+// AtomicJobRepository is an optional Repository extension that commits catalog
+// upserts and derived job registration in one PostgreSQL transaction whenever
+// queue implements jobs.TxBatchEnqueuer.
+type AtomicJobRepository interface {
+	UpsertBatchWithQueue(
+		ctx context.Context,
+		libraryID int64,
+		batch IngestBatch,
+		queue jobs.Queue,
+		buildJobs func(records []UpsertedRecord) []jobs.EnqueueRequest,
+	) ([]UpsertedRecord, int, error)
 }
 
 // SidecarDigestUpdate carries the new deterministic sidecar digest for an
@@ -116,6 +164,18 @@ type SidecarDigestUpdate struct {
 // sidecars enqueue zero duplicate jobs.
 type SidecarDigestRepository interface {
 	UpdateSidecarDigests(ctx context.Context, libraryID int64, updates []SidecarDigestUpdate) error
+}
+
+// AtomicSidecarDigestRepository is an optional Repository extension that updates
+// sidecar digests and enqueues sidecar jobs in the same PostgreSQL transaction.
+type AtomicSidecarDigestRepository interface {
+	UpdateSidecarDigestsWithQueue(
+		ctx context.Context,
+		libraryID int64,
+		updates []SidecarDigestUpdate,
+		queue jobs.Queue,
+		reqs []jobs.EnqueueRequest,
+	) (int, error)
 }
 
 // Prober extracts authoritative technical container, stream, and chapter facts
@@ -341,26 +401,63 @@ func isRelevantScanFilename(name string) bool {
 	return IsVideoFile(name) || IsAudioFile(name) || IsSidecarFile(name)
 }
 
-func isUnchangedMedia(prev ExistingAsset, entry storage.FileEntry, mtimeTolerance time.Duration) bool {
-	if !isAssetActive(prev.Status) || prev.FileSize != entry.Size {
-		return false
-	}
-	if prev.ETag != "" && entry.ETag != "" {
-		return prev.ETag == entry.ETag
-	}
-	if prev.MtimeNS == entry.MtimeNS {
+func isWeakETag(etag string) bool {
+	return strings.HasPrefix(etag, "W/") || strings.HasPrefix(etag, "w/")
+}
+
+func mtimeMatches(prevMtimeNS, entryMtimeNS int64, mtimeTolerance time.Duration) bool {
+	if prevMtimeNS == entryMtimeNS {
 		return true
 	}
 	if mtimeTolerance > 0 {
 		var delta int64
-		if entry.MtimeNS >= prev.MtimeNS {
-			delta = entry.MtimeNS - prev.MtimeNS
+		if entryMtimeNS >= prevMtimeNS {
+			delta = entryMtimeNS - prevMtimeNS
 		} else {
-			delta = prev.MtimeNS - entry.MtimeNS
+			delta = prevMtimeNS - entryMtimeNS
 		}
 		return delta >= 0 && delta <= mtimeTolerance.Nanoseconds()
 	}
 	return false
+}
+
+func isUnchangedMedia(prev ExistingAsset, entry storage.FileEntry, mtimeTolerance time.Duration) bool {
+	if !isAssetActive(prev.Status) || prev.FileSize != entry.Size {
+		return false
+	}
+	if prev.ETag != "" || entry.ETag != "" {
+		if prev.ETag != entry.ETag {
+			return false
+		}
+		if isWeakETag(prev.ETag) || isWeakETag(entry.ETag) {
+			return mtimeMatches(prev.MtimeNS, entry.MtimeNS, mtimeTolerance)
+		}
+		return true
+	}
+	return mtimeMatches(prev.MtimeNS, entry.MtimeNS, mtimeTolerance)
+}
+
+func matchesRelPathPrefix(relPath, cleanPrefix string) bool {
+	if cleanPrefix == "" {
+		return true
+	}
+	return relPath == cleanPrefix || (len(relPath) > len(cleanPrefix) && strings.HasPrefix(relPath, cleanPrefix) && relPath[len(cleanPrefix)] == '/')
+}
+
+// canRelocateAsset guards fingerprint-based relocation against hijacking a
+// provably different work (different catalog kind or conflicting explicit
+// provider IDs).
+func canRelocateAsset(libraryKind, oldRelPath, newRelPath string) bool {
+	oldParsed := ParsePath(libraryKind, oldRelPath)
+	newParsed := ParsePath(libraryKind, newRelPath)
+	if normalizeCatalogKind(oldParsed.Kind) != normalizeCatalogKind(newParsed.Kind) {
+		return false
+	}
+	return !externalIDsConflict(oldParsed.ExternalIDs, newParsed.ExternalIDs)
+}
+
+func isStorageNotFound(err error) bool {
+	return errors.Is(err, storage.ErrNotFound) || errors.Is(err, os.ErrNotExist)
 }
 
 // ScanLibrary executes a complete (or prefix-scoped) read-only scan of target.
@@ -387,7 +484,19 @@ func (s *Scanner) ScanLibrary(ctx context.Context, target LibraryTarget) (ScanSt
 		}
 	}
 
-	existing, err := s.repo.LoadExistingAssets(ctx, target.LibraryID)
+	cleanPrefix := normalizeRelPath(target.Prefix)
+	scopedRepo, isScopedRepo := s.repo.(ScopedAssetRepository)
+	_, tracksJobs := s.repo.(JobSyncRepository)
+
+	var (
+		existing map[string]ExistingAsset
+		err      error
+	)
+	if cleanPrefix != "" && isScopedRepo {
+		existing, err = scopedRepo.LoadExistingAssetsByPrefix(ctx, target.LibraryID, cleanPrefix)
+	} else {
+		existing, err = s.repo.LoadExistingAssets(ctx, target.LibraryID)
+	}
 	if err != nil {
 		return stats, fmt.Errorf("ingest: load existing assets for library %d: %w", target.LibraryID, err)
 	}
@@ -411,8 +520,22 @@ func (s *Scanner) ScanLibrary(ctx context.Context, target LibraryTarget) (ScanSt
 		case IsMediaFile(rel):
 			seenMedia[rel] = struct{}{}
 			if prev, ok := existing[rel]; ok && isUnchangedMedia(prev, entry, s.cfg.MtimeTolerance) {
-				stats.UnchangedSkipped++
-				unchangedMedia = append(unchangedMedia, unchangedMediaFile{relPath: rel, existing: prev})
+				needsJobRecovery := s.queue != nil && tracksJobs && prev.JobsRevision < prev.MediaRevision
+				if !needsJobRecovery {
+					stats.UnchangedSkipped++
+					unchangedMedia = append(unchangedMedia, unchangedMediaFile{relPath: rel, existing: prev})
+					return nil
+				}
+				nextRev := prev.MediaRevision + 1
+				if nextRev < 1 {
+					nextRev = 1
+				}
+				changedTasks = append(changedTasks, probeTask{
+					entry:        entry,
+					relPath:      rel,
+					nextRevision: nextRev,
+					fingerprint:  prev.Fingerprint,
+				})
 				return nil
 			}
 			nextRev := int32(1)
@@ -486,8 +609,10 @@ func (s *Scanner) ScanLibrary(ctx context.Context, target LibraryTarget) (ScanSt
 	relocatedOldPaths := make(map[string]struct{})
 
 	// Phase 1.5: Parallel fingerprint-based move/rename relocation (preserves asset_id,
-	// extracted subtitles, ASS fonts, markers, and segcache entries).
-	if relocRepo, ok := s.repo.(RelocationRepository); ok && len(changedTasks) > 0 && len(existing) > 0 {
+	// extracted subtitles, ASS fonts, markers, manual split/merge curation, and segcache).
+	// On prefix-scoped scans, unresolved new files are fingerprinted and matched in one
+	// bounded cross-directory lookup without loading the full library into heap.
+	if relocRepo, ok := s.repo.(RelocationRepository); ok && len(changedTasks) > 0 {
 		missingBySize := make(map[int64]int)
 		missingByFPSize := make(map[fpSizeKey][]ExistingAsset)
 		for relPath, ex := range existing {
@@ -497,18 +622,119 @@ func (s *Scanner) ScanLibrary(ctx context.Context, target LibraryTarget) (ScanSt
 			if _, seen := seenMedia[relPath]; seen {
 				continue
 			}
-			if target.Prefix != "" && ex.Status != "missing" {
-				continue
-			}
 			key := fpSizeKey{fingerprint: ex.Fingerprint, fileSize: ex.FileSize}
 			missingByFPSize[key] = append(missingByFPSize[key], ex)
 			missingBySize[ex.FileSize]++
 		}
 
-		if len(missingByFPSize) > 0 {
+		needsCrossDirLookup := cleanPrefix != "" && isScopedRepo
+		candTaskIndices := make([]int, 0)
+		for i, task := range changedTasks {
+			if _, exists := existing[task.relPath]; exists {
+				continue
+			}
+			if needsCrossDirLookup || missingBySize[task.entry.Size] > 0 {
+				candTaskIndices = append(candTaskIndices, i)
+			}
+		}
+
+		if len(candTaskIndices) > 0 {
+			type fpOutcome struct {
+				fp   string
+				size int64
+				err  error
+			}
+			outcomes := make([]fpOutcome, len(candTaskIndices))
+			workerCount := min(s.cfg.Workers, len(candTaskIndices))
+			if workerCount < 1 {
+				workerCount = 1
+			}
+			jobCh := make(chan int, len(candTaskIndices))
+			for pos := range candTaskIndices {
+				jobCh <- pos
+			}
+			close(jobCh)
+
+			var fpWG sync.WaitGroup
+			for w := 0; w < workerCount; w++ {
+				fpWG.Add(1)
+				go func() {
+					defer fpWG.Done()
+					for pos := range jobCh {
+						if err := ctx.Err(); err != nil {
+							outcomes[pos] = fpOutcome{err: err}
+							continue
+						}
+						task := changedTasks[candTaskIndices[pos]]
+						ra, size, openErr := target.Backend.OpenReaderAt(ctx, task.relPath)
+						if openErr != nil {
+							outcomes[pos] = fpOutcome{err: fmt.Errorf("ingest: open %s: %w", task.relPath, openErr)}
+							continue
+						}
+						fp, fpErr := ComputeFingerprint(ra, size)
+						_ = ra.Close()
+						if fpErr != nil {
+							outcomes[pos] = fpOutcome{err: fmt.Errorf("ingest: fingerprint %s: %w", task.relPath, fpErr)}
+							continue
+						}
+						outcomes[pos] = fpOutcome{fp: fp, size: size}
+					}
+				}()
+			}
+			fpWG.Wait()
+
+			if err := ctx.Err(); err != nil {
+				return stats, err
+			}
+
+			if needsCrossDirLookup {
+				seenKeys := make(map[fpSizeKey]struct{}, len(candTaskIndices))
+				lookupKeys := make([]FingerprintSizeKey, 0, len(candTaskIndices))
+				for pos, taskIdx := range candTaskIndices {
+					out := outcomes[pos]
+					if out.err != nil || out.fp == "" || out.size != changedTasks[taskIdx].entry.Size {
+						continue
+					}
+					k := fpSizeKey{fingerprint: out.fp, fileSize: out.size}
+					if _, dup := seenKeys[k]; dup {
+						continue
+					}
+					seenKeys[k] = struct{}{}
+					lookupKeys = append(lookupKeys, FingerprintSizeKey{
+						Fingerprint: out.fp,
+						FileSize:    out.size,
+					})
+				}
+				if len(lookupKeys) > 0 {
+					extraCands, err := scopedRepo.LoadRelocationCandidates(ctx, target.LibraryID, lookupKeys)
+					if err != nil {
+						return stats, fmt.Errorf("ingest: load relocation candidates for library %d: %w", target.LibraryID, err)
+					}
+					for _, cand := range extraCands {
+						if cand.Fingerprint == "" {
+							continue
+						}
+						if _, seen := seenMedia[cand.RelPath]; seen {
+							continue
+						}
+						if _, inLocal := existing[cand.RelPath]; inLocal {
+							continue
+						}
+						k := fpSizeKey{fingerprint: cand.Fingerprint, fileSize: cand.FileSize}
+						missingByFPSize[k] = append(missingByFPSize[k], cand)
+						missingBySize[cand.FileSize]++
+					}
+				}
+			}
+
 			for key, cands := range missingByFPSize {
 				if len(cands) > 1 {
 					sort.Slice(cands, func(i, j int) bool {
+						iMissing := cands[i].Status == "missing"
+						jMissing := cands[j].Status == "missing"
+						if iMissing != jMissing {
+							return iMissing
+						}
 						if cands[i].AssetID != cands[j].AssetID {
 							return cands[i].AssetID < cands[j].AssetID
 						}
@@ -516,63 +742,6 @@ func (s *Scanner) ScanLibrary(ctx context.Context, target LibraryTarget) (ScanSt
 					})
 					missingByFPSize[key] = cands
 				}
-			}
-
-			type fpOutcome struct {
-				fp   string
-				size int64
-				err  error
-			}
-			candTaskIndices := make([]int, 0)
-			for i, task := range changedTasks {
-				if _, exists := existing[task.relPath]; !exists && missingBySize[task.entry.Size] > 0 {
-					candTaskIndices = append(candTaskIndices, i)
-				}
-			}
-
-			outcomes := make([]fpOutcome, len(candTaskIndices))
-			if len(candTaskIndices) > 0 {
-				workerCount := min(s.cfg.Workers, len(candTaskIndices))
-				if workerCount < 1 {
-					workerCount = 1
-				}
-				jobCh := make(chan int, len(candTaskIndices))
-				for pos := range candTaskIndices {
-					jobCh <- pos
-				}
-				close(jobCh)
-
-				var fpWG sync.WaitGroup
-				for w := 0; w < workerCount; w++ {
-					fpWG.Add(1)
-					go func() {
-						defer fpWG.Done()
-						for pos := range jobCh {
-							if err := ctx.Err(); err != nil {
-								outcomes[pos] = fpOutcome{err: err}
-								continue
-							}
-							task := changedTasks[candTaskIndices[pos]]
-							ra, size, openErr := target.Backend.OpenReaderAt(ctx, task.relPath)
-							if openErr != nil {
-								outcomes[pos] = fpOutcome{err: fmt.Errorf("ingest: open %s: %w", task.relPath, openErr)}
-								continue
-							}
-							fp, fpErr := ComputeFingerprint(ra, size)
-							_ = ra.Close()
-							if fpErr != nil {
-								outcomes[pos] = fpOutcome{err: fmt.Errorf("ingest: fingerprint %s: %w", task.relPath, fpErr)}
-								continue
-							}
-							outcomes[pos] = fpOutcome{fp: fp, size: size}
-						}
-					}()
-				}
-				fpWG.Wait()
-			}
-
-			if err := ctx.Err(); err != nil {
-				return stats, err
 			}
 
 			candPosByTask := make(map[int]int, len(candTaskIndices))
@@ -594,15 +763,41 @@ func (s *Scanner) ScanLibrary(ctx context.Context, target LibraryTarget) (ScanSt
 					}
 					if out.size == task.entry.Size {
 						key := fpSizeKey{fingerprint: out.fp, fileSize: out.size}
-						if cands := missingByFPSize[key]; len(cands) > 0 {
-							cand := cands[0]
-							missingByFPSize[key] = cands[1:]
+						cands := missingByFPSize[key]
+						matchedIdx := -1
+						for ci, cand := range cands {
+							if !canRelocateAsset(target.Kind, cand.RelPath, task.relPath) {
+								continue
+							}
+							if cand.Status != "missing" && cleanPrefix != "" && !matchesRelPathPrefix(cand.RelPath, cleanPrefix) {
+								_, statErr := target.Backend.Stat(ctx, cand.RelPath)
+								if statErr == nil {
+									// Source path still exists on storage; treat as copy, not move.
+									continue
+								}
+								if isContextError(statErr) {
+									return stats, statErr
+								}
+								if !isStorageNotFound(statErr) {
+									// Cannot prove source disappeared (e.g. transient storage error).
+									continue
+								}
+							}
+							matchedIdx = ci
+							break
+						}
+						if matchedIdx >= 0 {
+							cand := cands[matchedIdx]
+							missingByFPSize[key] = append(cands[:matchedIdx], cands[matchedIdx+1:]...)
 							missingBySize[out.size]--
 							relocatedOldPaths[cand.RelPath] = struct{}{}
+							taskParsed := ParsePath(target.Kind, task.relPath)
 							relocations = append(relocations, RelocateRequest{
 								AssetID:    cand.AssetID,
 								NewRelPath: task.relPath,
 								MtimeNS:    task.entry.MtimeNS,
+								ETag:       task.entry.ETag,
+								SourceKey:  taskParsed.CanonicalKey,
 							})
 							continue
 						}
@@ -665,6 +860,11 @@ func (s *Scanner) ScanLibrary(ctx context.Context, target LibraryTarget) (ScanSt
 			if u.existing.ItemID <= 0 {
 				continue
 			}
+			// A single-file prefix scan does not list sibling sidecars in path.Dir(u.relPath);
+			// never overwrite the persisted sidecar_digest from an incomplete directory listing.
+			if cleanPrefix != "" && cleanPrefix == u.relPath {
+				continue
+			}
 			metaPaths, posterPaths, backdropPaths, maxMetaMtime, metaDigest := sidecars.matchMediaSidecars(u.relPath)
 			subPaths, maxSubMtime, subDigest := sidecars.matchSubtitles(u.relPath)
 			currentDigest := formatCombinedSidecarDigest(metaDigest, subDigest)
@@ -676,7 +876,7 @@ func (s *Scanner) ScanLibrary(ctx context.Context, target LibraryTarget) (ScanSt
 			metaChanged := (hasPrevDigest && metaDigest != prevMetaDigest) || (!hasPrevDigest && maxMetaMtime > u.existing.MtimeNS)
 			if metaChanged && (len(metaPaths) > 0 || len(posterPaths) > 0 || len(backdropPaths) > 0) {
 				parsed := ParsePath(target.Kind, u.relPath)
-				metaKey := fmt.Sprintf("lib:%d:work:%s:sidecar:%s", target.LibraryID, parsed.CanonicalKey, metaDigest)
+				metaKey := fmt.Sprintf("lib:%d:item:%d:sidecar:%s", target.LibraryID, u.existing.ItemID, metaDigest)
 				sidecarJobs = append(sidecarJobs, jobs.EnqueueRequest{
 					Kind:        jobs.KindSidecarImport,
 					ResourceKey: metaKey,
@@ -729,15 +929,26 @@ func (s *Scanner) ScanLibrary(ctx context.Context, target LibraryTarget) (ScanSt
 				})
 			}
 		}
-		if len(sidecarJobs) > 0 {
-			if err := s.enqueueJobs(ctx, target.LibraryID, sidecarJobs, &stats); err != nil {
-				return stats, err
+
+		atomicDigestRepo, isAtomicDigest := s.repo.(AtomicSidecarDigestRepository)
+		_, isTxQueue := s.queue.(jobs.TxBatchEnqueuer)
+		if isAtomicDigest && isTxQueue && (len(sidecarJobs) > 0 || len(digestUpdates) > 0) {
+			inserted, err := atomicDigestRepo.UpdateSidecarDigestsWithQueue(ctx, target.LibraryID, digestUpdates, s.queue, sidecarJobs)
+			if err != nil {
+				return stats, fmt.Errorf("ingest: update sidecar digests and enqueue jobs for library %d: %w", target.LibraryID, err)
 			}
-		}
-		if len(digestUpdates) > 0 {
-			if digestRepo, ok := s.repo.(SidecarDigestRepository); ok {
-				if err := digestRepo.UpdateSidecarDigests(ctx, target.LibraryID, digestUpdates); err != nil {
-					return stats, fmt.Errorf("ingest: update sidecar digests for library %d: %w", target.LibraryID, err)
+			stats.JobsEnqueued += inserted
+		} else {
+			if len(sidecarJobs) > 0 {
+				if err := s.enqueueJobs(ctx, target.LibraryID, sidecarJobs, &stats); err != nil {
+					return stats, err
+				}
+			}
+			if len(digestUpdates) > 0 {
+				if digestRepo, ok := s.repo.(SidecarDigestRepository); ok {
+					if err := digestRepo.UpdateSidecarDigests(ctx, target.LibraryID, digestUpdates); err != nil {
+						return stats, fmt.Errorf("ingest: update sidecar digests for library %d: %w", target.LibraryID, err)
+					}
 				}
 			}
 		}
@@ -745,7 +956,7 @@ func (s *Scanner) ScanLibrary(ctx context.Context, target LibraryTarget) (ScanSt
 
 	// Phase 3: Non-destructive missing detection after a complete library walk.
 	// Only updates media_assets.status = 'missing'; preserves catalog_items and watch history.
-	if target.Prefix == "" && len(existing) > 0 {
+	if cleanPrefix == "" && len(existing) > 0 {
 		var missingPaths []string
 		for relPath, ex := range existing {
 			if !isAssetActive(ex.Status) {

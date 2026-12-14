@@ -2517,9 +2517,9 @@ func TestSearchSyncerUnifiedOutboxProjectorOrderingAndOp5(t *testing.T) {
 	}
 
 	var (
-		mu             sync.Mutex
-		batches        []CatalogProjectionBatch
-		commitAtProj   int
+		mu           sync.Mutex
+		batches      []CatalogProjectionBatch
+		commitAtProj int
 	)
 	syncer := NewSearchSyncer(store, eng, nil, SearchSyncerConfig{
 		OnProjection: func(_ context.Context, b CatalogProjectionBatch) {
@@ -2703,4 +2703,585 @@ func TestSearchAndStaticFacetFailFastWithoutPGFallback(t *testing.T) {
 	}); !errors.Is(err, wantGridErr) {
 		t.Fatalf("static-facet QueryLongTail engine error = %v, want %v", err, wantGridErr)
 	}
+}
+
+type g9StubSearchStore struct {
+	*stubSearchStore
+	genMu      sync.Mutex
+	datasetGen string
+}
+
+func (s *g9StubSearchStore) DatasetGeneration(context.Context) (string, error) {
+	s.genMu.Lock()
+	defer s.genMu.Unlock()
+	return s.datasetGen, nil
+}
+
+func (s *g9StubSearchStore) SetDatasetGeneration(gen string) {
+	s.genMu.Lock()
+	s.datasetGen = gen
+	s.genMu.Unlock()
+}
+
+func (s *g9StubSearchStore) HasUnsettledSearchOutbox(_ context.Context, after SearchOutboxCursor) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.xmin == 0 {
+		return false, nil
+	}
+	for _, e := range s.outbox {
+		cur := SearchOutboxCursor{TxID: e.TxID, Seq: e.Seq}
+		if cur.After(after) && e.TxID >= s.xmin {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+type blockingCommitSearchEngine struct {
+	*stubSearchEngine
+	blockMu       sync.Mutex
+	blockOnCommit bool
+	commitEntered chan struct{}
+	releaseCommit chan struct{}
+	readyAtReset  []bool
+	indexedDocs   map[int64]search.Document
+}
+
+func newBlockingCommitSearchEngine(indexDir string) *blockingCommitSearchEngine {
+	return &blockingCommitSearchEngine{
+		stubSearchEngine: &stubSearchEngine{indexDir: indexDir},
+		indexedDocs:      make(map[int64]search.Document),
+	}
+}
+
+func (e *blockingCommitSearchEngine) Reset(ctx context.Context) error {
+	e.blockMu.Lock()
+	e.readyAtReset = append(e.readyAtReset, e.Ready())
+	clear(e.indexedDocs)
+	e.blockMu.Unlock()
+	return e.stubSearchEngine.Reset(ctx)
+}
+
+func (e *blockingCommitSearchEngine) UpsertBatch(ctx context.Context, docs []search.Document, commit bool) error {
+	e.blockMu.Lock()
+	for _, d := range docs {
+		e.indexedDocs[d.ItemID] = d
+	}
+	e.blockMu.Unlock()
+	return e.stubSearchEngine.UpsertBatch(ctx, docs, commit)
+}
+
+func (e *blockingCommitSearchEngine) Commit(ctx context.Context) error {
+	e.blockMu.Lock()
+	shouldBlock := e.blockOnCommit
+	entered := e.commitEntered
+	release := e.releaseCommit
+	if shouldBlock {
+		e.blockOnCommit = false
+	}
+	e.blockMu.Unlock()
+	if shouldBlock {
+		if entered != nil {
+			close(entered)
+		}
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return e.stubSearchEngine.Commit(ctx)
+}
+
+func TestSearchSyncerBlocksSearchCommitWithoutBlockingMediaInvalidation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	eng := newBlockingCommitSearchEngine(t.TempDir())
+	store := &g9StubSearchStore{
+		stubSearchStore: &stubSearchStore{
+			watermark: SearchOutboxCursor{TxID: 10, Seq: 1},
+			xmin:      100,
+			docsByID: map[int64]search.Document{
+				101: {ItemID: 101, LibraryID: 1, Kind: "movie", Title: "Arrival"},
+			},
+			activeLibs: []int64{1},
+		},
+		datasetGen: "g1-initial",
+	}
+	evBus := bus.NewMemoryBus("g9-block-commit")
+	defer func() { _ = evBus.Close() }()
+
+	invCh := make(chan CatalogProjectionBatch, 16)
+	projCh := make(chan CatalogProjectionBatch, 16)
+
+	syncer := NewSearchSyncer(store, eng, evBus, SearchSyncerConfig{
+		Debounce:        5 * time.Millisecond,
+		PollInterval:    time.Hour,
+		RetryMinBackoff: 10 * time.Millisecond,
+		RetryMaxBackoff: 40 * time.Millisecond,
+		OnCacheInvalidation: func(_ context.Context, b CatalogProjectionBatch) {
+			invCh <- b
+		},
+		OnProjection: func(_ context.Context, b CatalogProjectionBatch) {
+			projCh <- b
+		},
+	})
+
+	syncer.Start(ctx)
+	defer syncer.Close()
+
+	// Wait for initial startup convergence.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		st := syncer.Status()
+		if st.SearchInitialized && st.InvalidationInitialized && st.SearchReady {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !syncer.Status().SearchReady {
+		t.Fatalf("expected search ready after initial startup, status=%+v", syncer.Status())
+	}
+
+	// Arm Commit to block on the next search commit.
+	commitEntered := make(chan struct{})
+	releaseCommit := make(chan struct{})
+	eng.blockMu.Lock()
+	eng.blockOnCommit = true
+	eng.commitEntered = commitEntered
+	eng.releaseCommit = releaseCommit
+	eng.blockMu.Unlock()
+
+	// Trigger a catalog update that blocks Tantivy Commit.
+	store.mu.Lock()
+	store.docsByID[102] = search.Document{ItemID: 102, LibraryID: 1, Kind: "movie", Title: "Dune"}
+	store.outbox = append(store.outbox, SearchOutboxEntry{
+		TxID:      11,
+		Seq:       2,
+		Op:        SearchOutboxOpUpsertItem,
+		ItemIDs:   []int64{102},
+		LibraryID: 1,
+	})
+	store.mu.Unlock()
+	syncer.WakeImmediate()
+
+	select {
+	case <-commitEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Tantivy Commit to block")
+	}
+
+	// While Tantivy Commit is BLOCKED, replace an asset (op=5) and verify cache
+	// invalidation proceeds immediately without waiting for Tantivy!
+	store.mu.Lock()
+	store.outbox = append(store.outbox, SearchOutboxEntry{
+		TxID:      12,
+		Seq:       3,
+		Op:        SearchOutboxOpInvalidate,
+		LibraryID: 1,
+		ItemIDs:   []int64{101},
+		AssetIDs:  []int64{501},
+	})
+	store.mu.Unlock()
+	syncer.WakeImmediate()
+
+	gotAssetInv := false
+	waitInv := time.After(2 * time.Second)
+	for !gotAssetInv {
+		select {
+		case b := <-invCh:
+			if slices.Contains(b.AssetIDs, 501) && b.CacheOnly {
+				gotAssetInv = true
+			}
+		case <-waitInv:
+			t.Fatalf("media invalidation was blocked by stalled Tantivy commit! status=%+v", syncer.Status())
+		}
+	}
+
+	// Verify no search-visible OnProjection fired while Tantivy Commit is still blocked.
+	select {
+	case b := <-projCh:
+		if !b.InitialCatchUp && !b.CacheOnly {
+			t.Fatalf("search-visible OnProjection fired before Tantivy Commit finished: %+v", b)
+		}
+	default:
+	}
+
+	stBlocked := syncer.Status()
+	if !stBlocked.InvalidationCursor.After(stBlocked.SearchCursor) {
+		t.Fatalf("expected InvalidationCursor (%+v) > SearchCursor (%+v) while commit blocked",
+			stBlocked.InvalidationCursor, stBlocked.SearchCursor)
+	}
+	if stBlocked.SearchVisibilityLag <= 0 {
+		t.Fatalf("expected positive SearchVisibilityLag while commit blocked, got %+v", stBlocked)
+	}
+
+	// Unblock Tantivy Commit -> search converges and emits search-visible OnProjection.
+	close(releaseCommit)
+
+	gotSearchVis := false
+	waitProj := time.After(2 * time.Second)
+	for !gotSearchVis {
+		select {
+		case b := <-projCh:
+			for _, lib := range b.Libraries {
+				if slices.Contains(lib.UpsertedItemIDs, 102) && !b.CacheOnly && !b.InitialCatchUp {
+					gotSearchVis = true
+				}
+			}
+		case <-waitProj:
+			t.Fatalf("timed out waiting for search-visible projection after Commit unblocked, status=%+v", syncer.Status())
+		}
+	}
+
+	// Wait briefly for search loop to drain op=5 (txid=12, seq=3) and settle lag to zero.
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		st := syncer.Status()
+		if st.SearchCursor == (SearchOutboxCursor{TxID: 12, Seq: 3}) && st.SearchVisibilityLag == 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	stDone := syncer.Status()
+	if stDone.SearchCursor != (SearchOutboxCursor{TxID: 12, Seq: 3}) || stDone.SearchVisibilityLag != 0 {
+		t.Fatalf("expected search to converge with zero lag, got %+v", stDone)
+	}
+}
+
+func TestSearchSyncerFailedSearchCommitIsolatesInvalidationAndMarksUnavailable(t *testing.T) {
+	ctx := context.Background()
+	eng := &stubSearchEngine{indexDir: t.TempDir()}
+	base := newMemRepo()
+	base.setLibrary(LibraryView{ID: 1, Name: "Movies", Kind: LibraryKindMovie, ItemCount: 1}, []ItemSummary{
+		{ID: 101, LibraryID: 1, Kind: KindMovie, Title: "Arrival", SortTitle: "arrival"},
+	})
+	store := &stubSearchStore{
+		watermark: SearchOutboxCursor{TxID: 10, Seq: 1},
+		xmin:      100,
+		docsByID: map[int64]search.Document{
+			101: {ItemID: 101, LibraryID: 1, Kind: "movie", Title: "Arrival"},
+		},
+		activeLibs: []int64{1},
+	}
+	repo := &pgDirectWithSearchStore{memRepo: base, stubSearchStore: store}
+	svc := NewService(NewIndex(DefaultIndexConfig()), repo)
+	svc.SetSearchEngine(eng)
+
+	var (
+		mu      sync.Mutex
+		batches []CatalogProjectionBatch
+	)
+	syncer := NewSearchSyncer(store, eng, nil, SearchSyncerConfig{
+		OnProjection: func(_ context.Context, b CatalogProjectionBatch) {
+			mu.Lock()
+			batches = append(batches, b)
+			mu.Unlock()
+		},
+	})
+
+	if _, err := syncer.CatchUp(ctx); err != nil {
+		t.Fatalf("initial CatchUp: %v", err)
+	}
+	if !eng.Ready() {
+		t.Fatal("expected engine ready after healthy CatchUp")
+	}
+
+	// Simulate runtime Tantivy commit failure while an asset is replaced.
+	eng.failCommit = true
+	store.outbox = append(store.outbox, SearchOutboxEntry{
+		TxID:      11,
+		Seq:       2,
+		Op:        SearchOutboxOpUpsertItem,
+		LibraryID: 1,
+		ItemIDs:   []int64{101},
+		AssetIDs:  []int64{701},
+	})
+	if _, err := syncer.CatchUp(ctx); err == nil {
+		t.Fatal("expected CatchUp to return commit failure")
+	}
+
+	// 1. Search must report unavailable (never serve stale search results as healthy).
+	if eng.Ready() {
+		t.Fatal("expected engine Ready()=false after commit failure")
+	}
+	if _, err := svc.Search(ctx, allAccess(1), "arrival", nil, 10); !errors.Is(err, ErrSearchUnavailable) {
+		t.Fatalf("Search while degraded = %v, want ErrSearchUnavailable", err)
+	}
+
+	// 2. Search cursor did NOT advance, yet invalidation cursor DID advance and
+	//    invalidated AssetIDs=[701] with CacheOnly=true + InitialCatchUp=true!
+	st := syncer.Status()
+	if !st.SearchDegraded || st.SearchConsecutiveErrors != 1 {
+		t.Fatalf("expected SearchDegraded=true errors=1, got %+v", st)
+	}
+	if st.SearchCursor != (SearchOutboxCursor{TxID: 10, Seq: 1}) {
+		t.Fatalf("SearchCursor advanced despite commit failure: %+v", st.SearchCursor)
+	}
+	if st.InvalidationCursor != (SearchOutboxCursor{TxID: 11, Seq: 2}) {
+		t.Fatalf("InvalidationCursor did not advance independently: %+v", st.InvalidationCursor)
+	}
+	mu.Lock()
+	if len(batches) != 1 || !batches[0].CacheOnly || !batches[0].InitialCatchUp || !slices.Contains(batches[0].AssetIDs, 701) {
+		t.Fatalf("expected isolated CacheOnly invalidation batch for asset 701, got %+v", batches)
+	}
+	batches = nil
+	mu.Unlock()
+
+	// 3. Subsequent op=5 media invalidation STILL proceeds while search stays broken.
+	store.outbox = append(store.outbox, SearchOutboxEntry{
+		TxID:      12,
+		Seq:       3,
+		Op:        SearchOutboxOpInvalidate,
+		LibraryID: 1,
+		ItemIDs:   []int64{101},
+		AssetIDs:  []int64{702},
+	})
+	if _, err := syncer.CatchUp(ctx); err == nil {
+		t.Fatal("expected CatchUp to still fail while commit broken")
+	}
+	if got := syncer.InvalidationCursor(); got != (SearchOutboxCursor{TxID: 12, Seq: 3}) {
+		t.Fatalf("InvalidationCursor after second failure = %+v, want {12, 3}", got)
+	}
+	mu.Lock()
+	if len(batches) != 1 || !batches[0].CacheOnly || !slices.Contains(batches[0].AssetIDs, 702) {
+		t.Fatalf("expected second isolated CacheOnly invalidation for asset 702, got %+v", batches)
+	}
+	batches = nil
+	mu.Unlock()
+
+	// 4. Once Tantivy recovers, search retries from {10, 1}, converges, and restores Ready().
+	eng.failCommit = false
+	if _, err := syncer.CatchUp(ctx); err != nil {
+		t.Fatalf("recovery CatchUp: %v", err)
+	}
+	stRec := syncer.Status()
+	if stRec.SearchDegraded || !stRec.SearchReady || stRec.SearchCursor != (SearchOutboxCursor{TxID: 12, Seq: 3}) {
+		t.Fatalf("expected recovered healthy search status, got %+v", stRec)
+	}
+	mu.Lock()
+	if len(batches) != 1 || batches[0].CacheOnly || batches[0].InitialCatchUp {
+		t.Fatalf("expected live search-visible projection after recovery, got %+v", batches)
+	}
+	mu.Unlock()
+}
+
+func TestSearchSyncerUnsettledMVCCFenceRetriesWithBoundedBackoff(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	eng := &stubSearchEngine{indexDir: t.TempDir()}
+	store := &g9StubSearchStore{
+		stubSearchStore: &stubSearchStore{
+			watermark: SearchOutboxCursor{TxID: 90, Seq: 1},
+			xmin:      100, // Unrelated older transaction holds visibility boundary at txid=100.
+			docsByID: map[int64]search.Document{
+				1: {ItemID: 1, LibraryID: 1, Kind: "movie", Title: "Alpha"},
+				2: {ItemID: 2, LibraryID: 1, Kind: "movie", Title: "Fenced Film"},
+			},
+			activeLibs: []int64{1},
+		},
+	}
+	evBus := bus.NewMemoryBus("g9-unsettled")
+	defer func() { _ = evBus.Close() }()
+
+	syncer := NewSearchSyncer(store, eng, evBus, SearchSyncerConfig{
+		Debounce:        5 * time.Millisecond,
+		PollInterval:    time.Hour, // Prove convergence does NOT wait for safety poll.
+		RetryMinBackoff: 10 * time.Millisecond,
+		RetryMaxBackoff: 30 * time.Millisecond,
+	})
+	syncer.Start(ctx)
+	defer syncer.Close()
+
+	// Wait for initial cold build at {90, 1}.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !syncer.Status().SearchReady {
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Commit catalog change txid=101 (>= xmin=100) and emit ONE wakeup with NO further notifications.
+	store.mu.Lock()
+	store.outbox = append(store.outbox, SearchOutboxEntry{
+		TxID:      101,
+		Seq:       2,
+		Op:        SearchOutboxOpUpsertItem,
+		LibraryID: 1,
+		ItemIDs:   []int64{2},
+	})
+	store.mu.Unlock()
+	if err := evBus.Publish(ctx, bus.TopicCatalogWakeup, []byte(`{"library_id":1,"immediate":true}`)); err != nil {
+		t.Fatalf("Publish wakeup: %v", err)
+	}
+
+	// While xmin=100 holds the fence, cursors MUST NOT advance, and Unsettled must be true.
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		st := syncer.Status()
+		if st.InvalidationUnsettled && st.SearchUnsettled {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	stFenced := syncer.Status()
+	if !stFenced.InvalidationUnsettled || !stFenced.SearchUnsettled {
+		t.Fatalf("expected unsettled flags while older tx holds xmin=100, got %+v", stFenced)
+	}
+	if stFenced.SearchCursor != (SearchOutboxCursor{TxID: 90, Seq: 1}) ||
+		stFenced.InvalidationCursor != (SearchOutboxCursor{TxID: 90, Seq: 1}) {
+		t.Fatalf("cursors bypassed MVCC fence! status=%+v", stFenced)
+	}
+
+	// Close the unrelated older transaction (xmin advances to 102) with ZERO additional notifications.
+	store.mu.Lock()
+	store.xmin = 102
+	store.mu.Unlock()
+
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		st := syncer.Status()
+		if st.SearchCursor == (SearchOutboxCursor{TxID: 101, Seq: 2}) &&
+			st.InvalidationCursor == (SearchOutboxCursor{TxID: 101, Seq: 2}) &&
+			!st.SearchUnsettled && !st.InvalidationUnsettled {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	stDone := syncer.Status()
+	if stDone.SearchCursor != (SearchOutboxCursor{TxID: 101, Seq: 2}) ||
+		stDone.InvalidationCursor != (SearchOutboxCursor{TxID: 101, Seq: 2}) {
+		t.Fatalf("failed to converge via bounded backoff after xmin advanced, status=%+v", stDone)
+	}
+}
+
+func TestSearchSyncerDatasetGenerationRestoreWipesOldVolumeAndBlocksStaleSearch(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("retained_volume_with_stale_sync_seq_detects_restored_generation", func(t *testing.T) {
+		idxDir := t.TempDir()
+		eng := newBlockingCommitSearchEngine(idxDir)
+
+		// 1. Pre-restore state: Snapshot A had item 1 ("Alpha"), then item 2 ("Beta") was added
+		//    under generation g1-aaa. Both items are in the local Tantivy volume and persisted on disk.
+		store := &g9StubSearchStore{
+			stubSearchStore: &stubSearchStore{
+				watermark: SearchOutboxCursor{TxID: 200, Seq: 20},
+				xmin:      300,
+				docsByID: map[int64]search.Document{
+					1: {ItemID: 1, LibraryID: 1, Kind: "movie", Title: "Alpha", PosterBlobKey: "poster-b-mutated"},
+					2: {ItemID: 2, LibraryID: 1, Kind: "movie", Title: "Beta"},
+				},
+				activeLibs: []int64{1},
+			},
+			datasetGen: "g1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		}
+
+		syncer1 := NewSearchSyncer(store, eng, nil, SearchSyncerConfig{})
+		if _, err := syncer1.CatchUp(ctx); err != nil {
+			t.Fatalf("pre-restore CatchUp: %v", err)
+		}
+		if len(eng.indexedDocs) != 2 {
+			t.Fatalf("expected 2 docs before restore, got %d", len(eng.indexedDocs))
+		}
+
+		// 2. Simulate Restore of Snapshot A: DB now has ONLY item 1 with restored poster-a,
+		//    empty search_outbox (watermark {0,0}), and fresh dataset generation g2-bbb.
+		//    The replica retains its old Tantivy volume AND old sync.seq ("200:20") + sync.gen ("g1-aaa")!
+		store.mu.Lock()
+		store.watermark = SearchOutboxCursor{}
+		store.outbox = nil
+		store.docsByID = map[int64]search.Document{
+			1: {ItemID: 1, LibraryID: 1, Kind: "movie", Title: "Alpha", PosterBlobKey: "poster-a-restored"},
+		}
+		store.mu.Unlock()
+		store.SetDatasetGeneration("g2-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+
+		var projBatches []CatalogProjectionBatch
+		syncer2 := NewSearchSyncer(store, eng, nil, SearchSyncerConfig{
+			OnProjection: func(_ context.Context, b CatalogProjectionBatch) {
+				projBatches = append(projBatches, b)
+			},
+		})
+		// Simulate replica restart loading persisted sync.seq & sync.gen from the old volume.
+		resumed, hasPersisted := syncer2.loadPersistedCursor(ctx)
+		if !hasPersisted || resumed != (SearchOutboxCursor{TxID: 200, Seq: 20}) {
+			t.Fatalf("expected persisted pre-restore cursor {200,20}, got (%+v, %v)", resumed, hasPersisted)
+		}
+		persistedGen := syncer2.loadPersistedDatasetGen(eng)
+		if persistedGen != "g1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" {
+			t.Fatalf("persisted sync.gen = %q, want g1-aaa...", persistedGen)
+		}
+		syncer2.mu.Lock()
+		syncer2.lastCursor = resumed
+		syncer2.initialized = true
+		syncer2.searchDatasetGen = persistedGen
+		syncer2.hasSearchDatasetGen = true
+		syncer2.mu.Unlock()
+
+		eng.SetReady(true) // Even if engine looked ready prior to CatchUp, CatchUp must unset Ready before Reset.
+		if _, err := syncer2.CatchUp(ctx); err != nil {
+			t.Fatalf("post-restore CatchUp: %v", err)
+		}
+
+		// Verify engine was marked unready BEFORE Reset wiped stale docs.
+		eng.blockMu.Lock()
+		readyAtReset := slices.Clone(eng.readyAtReset)
+		_, betaStillPresent := eng.indexedDocs[2]
+		alphaDoc := eng.indexedDocs[1]
+		eng.blockMu.Unlock()
+
+		if len(readyAtReset) != 1 || readyAtReset[0] {
+			t.Fatalf("expected SetReady(false) before Reset on generation rotation, readyAtReset=%v", readyAtReset)
+		}
+		if betaStillPresent {
+			t.Fatal("stale post-snapshot item Beta survived in Tantivy after restore!")
+		}
+		if alphaDoc.PosterBlobKey != "poster-a-restored" {
+			t.Fatalf("restored Alpha poster = %q, want poster-a-restored", alphaDoc.PosterBlobKey)
+		}
+		if !eng.Ready() {
+			t.Fatal("expected engine Ready()=true after clean post-restore rebuild")
+		}
+		if gotGen := syncer2.loadPersistedDatasetGen(eng); gotGen != "g2-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" {
+			t.Fatalf("persisted sync.gen after rebuild = %q, want g2-bbb...", gotGen)
+		}
+		if len(projBatches) != 1 || !projBatches[0].FullReset || !projBatches[0].InvalidateAllUsers {
+			t.Fatalf("expected FullReset + InvalidateAllUsers projection after restore, got %+v", projBatches)
+		}
+	})
+
+	t.Run("deleted_sync_seq_with_retained_index_files_still_wipes_stale_docs", func(t *testing.T) {
+		idxDir := t.TempDir()
+		eng := newBlockingCommitSearchEngine(idxDir)
+		// Pre-populate stale docs directly in retained index volume (no sync.seq on disk).
+		_ = eng.UpsertBatch(ctx, []search.Document{
+			{ItemID: 1, LibraryID: 1, Kind: "movie", Title: "Alpha"},
+			{ItemID: 2, LibraryID: 1, Kind: "movie", Title: "Stale Beta"},
+		}, true)
+		eng.SetReady(true)
+
+		store := &stubSearchStore{
+			watermark: SearchOutboxCursor{},
+			docsByID: map[int64]search.Document{
+				1: {ItemID: 1, LibraryID: 1, Kind: "movie", Title: "Alpha"},
+			},
+			activeLibs: []int64{1},
+		}
+		syncer := NewSearchSyncer(store, eng, nil, SearchSyncerConfig{})
+		if _, err := syncer.CatchUp(ctx); err != nil {
+			t.Fatalf("cold CatchUp on retained volume: %v", err)
+		}
+		eng.blockMu.Lock()
+		_, stalePresent := eng.indexedDocs[2]
+		readyAtReset := slices.Clone(eng.readyAtReset)
+		eng.blockMu.Unlock()
+		if stalePresent {
+			t.Fatal("stale Beta survived cold rebuild when sync.seq was removed but index files remained")
+		}
+		if len(readyAtReset) != 1 || readyAtReset[0] {
+			t.Fatalf("expected SetReady(false) before Reset on non-empty cold rebuild, readyAtReset=%v", readyAtReset)
+		}
+	})
 }

@@ -366,6 +366,24 @@ type FixedGridPlaylistSpec struct {
 // never advertise an empty frameless trailing segment.
 const MinFixedGridTailMS int64 = 250
 
+// FixedGridCount returns the number of addressable slots without allocating a playlist.
+func FixedGridCount(durationMS, gridMS int64) int64 {
+	if durationMS <= 0 {
+		return 0
+	}
+	if gridMS <= 0 {
+		gridMS = DefaultGridDurationMS
+	}
+	full, tail := durationMS/gridMS, durationMS%gridMS
+	if full == 0 {
+		return 1
+	}
+	if tail >= MinFixedGridTailMS {
+		return full + 1
+	}
+	return full
+}
+
 // FixedGridSegments computes deterministic fixed-grid cmaf.SegmentSpec entries covering
 // [0, durationMS) with grid size gridMS (defaulting to DefaultGridDurationMS).
 func FixedGridSegments(durationMS, gridMS int64) ([]cmaf.SegmentSpec, error) {
@@ -375,12 +393,9 @@ func FixedGridSegments(durationMS, gridMS int64) ([]cmaf.SegmentSpec, error) {
 	if gridMS <= 0 {
 		gridMS = DefaultGridDurationMS
 	}
-	count := (durationMS + gridMS - 1) / gridMS
+	count := FixedGridCount(durationMS, gridMS)
 	if count <= 0 || count > MaxManifestSegments {
 		return nil, ErrManifestLimit
-	}
-	if count > 1 && durationMS-(count-1)*gridMS < MinFixedGridTailMS {
-		count--
 	}
 	segs := make([]cmaf.SegmentSpec, count)
 	for i := int64(0); i < count; i++ {

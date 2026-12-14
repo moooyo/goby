@@ -199,7 +199,8 @@ test('PlayerApiClient exercises all native /api/v1 endpoints with Bearer auth an
     }
     if (parsed.pathname === '/api/v1/playback/sessions') {
       const sess: PlaybackSessionResponse = {
-        session_id: 99,
+        playback_id: '1200000000000', intent_revision: 1, plan_revision: 1,
+    session_id: 99,
         item_id: 42,
         asset_id: 420,
         media_revision: 1,
@@ -307,13 +308,16 @@ test('PlayerApiClient exercises all native /api/v1 endpoints with Bearer auth an
     );
 
     await client.reportProgress({
+      playback_id: '1200000000000', intent_revision: 1, plan_revision: 1, event_seq: 1, presented: true,
       item_id: 42,
       asset_id: 420,
       tier: 'cmaf_remux',
       position_ms: 150_000,
       paused: false,
     });
-    await client.reportStop({ item_id: 42, position_ms: 180_000, duration_ms: 6_960_000 });
+    await client.reportStop({
+      playback_id: '1200000000000', intent_revision: 1, plan_revision: 1, event_seq: 1, presented: true,
+      terminal_op_id: 'done', reason: 'normal', item_id: 42, position_ms: 180_000, duration_ms: 6_960_000 });
     await client.setWatched(42, true);
     await client.setFavorite(42, true);
     await client.logout();
@@ -449,7 +453,8 @@ test('buildClientCapability probes codecs, prefers CMAF HLS, and honors ASS circ
   assert.ok(cap.video_codecs.includes('hevc'));
   assert.ok(cap.audio_codecs.includes('aac'));
   assert.ok(cap.audio_codecs.includes('opus'));
-  assert.equal(cap.prefer_cmaf_hls, true);
+  assert.equal(cap.prefer_cmaf_hls, false);
+  assert.equal(cap.require_audio_selection, true);
   assert.equal(cap.client_ass, true);
   assert.equal(cap.client_vtt, true);
   assert.equal(cap.max_width, 3840);
@@ -772,6 +777,7 @@ test('PlayerApiClient.reportProgressKeepalive posts to /api/v1/playback/progress
     const client = new PlayerApiClient('https://goby.example', new MemoryStorage());
     // Signed-out client is a no-op.
     client.reportProgressKeepalive({
+      playback_id: '1200000000000', intent_revision: 1, plan_revision: 1, event_seq: 1, presented: true,
       item_id: 42,
       asset_id: 420,
       tier: 'cmaf_remux',
@@ -782,6 +788,7 @@ test('PlayerApiClient.reportProgressKeepalive posts to /api/v1/playback/progress
 
     client.setSession({ token: 'tok-keepalive', sessionId: 3, user: SAMPLE_USER });
     client.reportProgressKeepalive({
+      playback_id: '1200000000000', intent_revision: 1, plan_revision: 1, event_seq: 1, presented: true,
       item_id: 42,
       asset_id: 420,
       tier: 'cmaf_remux',

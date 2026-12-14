@@ -1480,6 +1480,25 @@ components:
       type: object
       required: [session_id, user_id, item_id, asset_id, tier, position_ms, paused, node_id, updated_at]
       properties:
+        playback_id:
+          type: string
+        state:
+          type: string
+          enum: [planned, presenting, paused, seeking, recovering, terminal]
+        intent_revision:
+          type: integer
+          format: int64
+        plan_revision:
+          type: integer
+          format: int64
+        event_seq:
+          type: integer
+          format: int64
+        presented:
+          type: boolean
+        logical_duration_ms:
+          type: integer
+          format: int64
         session_id:
           type: integer
           format: int64
@@ -1536,6 +1555,20 @@ components:
       type: object
       required: [timestamp, protocol, user_id, session_id, item_id, asset_id, tier, profile_hash, subtitle_delivery, plan_duration_us]
       properties:
+        shadow_asset_id:
+          type: integer
+          format: int64
+        shadow_tier:
+          type: string
+        video_action:
+          type: string
+        audio_action:
+          type: string
+        grid_duration_ms:
+          type: integer
+          format: int64
+        has_sub_window:
+          type: boolean
         timestamp:
           type: string
           format: date-time

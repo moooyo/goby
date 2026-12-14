@@ -4856,9 +4856,7 @@ func TestSchedulerCrossSessionPendingStartCoalescesInitAndSeg0(t *testing.T) {
 	deadline := time.Now().Add(time.Second)
 	for time.Now().Before(deadline) {
 		sched.mu.Lock()
-		hasPending := sched.findCoveringPendingStartLocked(streamIdentity{
-			assetID: 503, mediaRevision: 1, profileHash: "1080p-h264", track: "video", mode: ModeWindowCMAF,
-		}, 0, nil) != nil
+		hasPending := sched.findCoveringPendingStartLocked(streamIdentityFor(baseReq), 0, nil) != nil
 		sched.mu.Unlock()
 		if hasPending {
 			break

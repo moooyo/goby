@@ -1,6 +1,7 @@
 package playback
 
 import (
+	"errors"
 	"strings"
 	"testing"
 )
@@ -1396,3 +1397,308 @@ func TestClientWasmAudioTier1RemuxWithAndWithoutAllowTranscode(t *testing.T) {
 	}
 }
 
+func boolPtr(v bool) *bool { return &v }
+
+func TestRFCv6E2SeparateDirectVsTranscodeCapabilitiesAndDirectFlags(t *testing.T) {
+	// Receiver allows HEVC in MKV direct play, but only H.264/AAC over HLS/CMAF output.
+	client := ClientCapability{
+		Containers: []string{"mkv"},
+		DirectPlayProfiles: []ContainerProfile{
+			{Containers: []string{"mkv"}, VideoCodecs: []string{"hevc", "h264"}, AudioCodecs: []string{"aac", "eac3"}},
+		},
+		VideoCodecs:               []string{"hevc", "h264"},
+		AudioCodecs:               []string{"aac", "eac3"},
+		TranscodeVideoCodecs:      []string{"h264"},
+		TranscodeAudioCodecs:      []string{"aac"},
+		TranscodeMaxAudioChannels: 2,
+		MaxWidth:                  3840,
+		MaxHeight:                 2160,
+		MaxBitrateBPS:             40_000_000,
+		MaxAudioChannels:          6,
+		Supports10Bit:             true,
+	}
+
+	hevcMKV := AssetDescriptor{
+		AssetID:      2001,
+		Container:    "mkv",
+		DurationMS:   600_000,
+		BitrateBPS:   20_000_000,
+		Video:        &VideoStream{Index: 0, Codec: "hevc", Width: 3840, Height: 2160, BitDepth: 10},
+		AudioStreams: []AudioStream{{Index: 1, Codec: "aac", Channels: 2, IsDefault: true}},
+	}
+	h264MKV := AssetDescriptor{
+		AssetID:      2002,
+		Container:    "mkv",
+		DurationMS:   600_000,
+		BitrateBPS:   8_000_000,
+		Video:        &VideoStream{Index: 0, Codec: "h264", Width: 1920, Height: 1080, BitDepth: 8},
+		AudioStreams: []AudioStream{{Index: 1, Codec: "aac", Channels: 2, IsDefault: true}},
+	}
+
+	t.Run("direct play uses DirectPlayProfiles and preserves 6ch direct audio", func(t *testing.T) {
+		hevcEAC3 := hevcMKV
+		hevcEAC3.AudioStreams = []AudioStream{{Index: 1, Codec: "eac3", Channels: 6, IsDefault: true}}
+		p, err := Plan(PlanRequest{
+			Asset:             hevcEAC3,
+			Client:            client,
+			AllowTranscode:    false,
+			ServerVideoCodecs: []string{"h264"},
+		})
+		if err != nil || p.Tier != TierDirectPlay || p.VideoAction != TrackActionDirect || p.AudioAction != TrackActionDirect || p.TargetChannels != 6 {
+			t.Fatalf("expected TierDirectPlay with 6ch eac3, got (%+v, %v)", p, err)
+		}
+	})
+
+	t.Run("direct play disabled forces H264 HLS transcode instead of HEVC remux or speculative HEVC encode", func(t *testing.T) {
+		noDP := client
+		noDP.AllowDirectPlay = boolPtr(false)
+		p, err := Plan(PlanRequest{
+			Asset:             hevcMKV,
+			Client:            noDP,
+			AllowTranscode:    true,
+			ServerVideoCodecs: []string{"h264"},
+		})
+		if err != nil {
+			t.Fatalf("Plan(noDP, h264 server): %v", err)
+		}
+		if p.Tier != TierWindowTranscode || p.TargetVideoCodec != "h264" || p.VideoAction != TrackActionTranscode {
+			t.Fatalf("expected TierWindowTranscode h264, got %+v", p)
+		}
+		if p.AudioAction != TrackActionCopy || p.TargetAudioCodec != "aac" {
+			t.Fatalf("expected compatible AAC audio to copy on full-file MKV transcode, got %+v", p)
+		}
+
+		// With AllowTranscode=false, HEVC cannot remux into H.264-only HLS output.
+		if _, err := Plan(PlanRequest{
+			Asset:             hevcMKV,
+			Client:            noDP,
+			AllowTranscode:    false,
+			ServerVideoCodecs: []string{"h264"},
+		}); err == nil {
+			t.Fatal("expected error when HEVC direct play is disabled and HLS output only accepts H.264")
+		}
+	})
+
+	t.Run("toggling AllowDirectStream with AllowDirectPlay=false changes remux decision", func(t *testing.T) {
+		remuxAllowed := client
+		remuxAllowed.AllowDirectPlay = boolPtr(false)
+		remuxAllowed.AllowDirectStream = boolPtr(true)
+		pRemux, err := Plan(PlanRequest{
+			Asset:             h264MKV,
+			Client:            remuxAllowed,
+			AllowTranscode:    true,
+			ServerVideoCodecs: []string{"h264"},
+		})
+		if err != nil || pRemux.Tier != TierCMAFRemux {
+			t.Fatalf("AllowDirectStream=true: got (%+v, %v), want TierCMAFRemux", pRemux, err)
+		}
+
+		remuxDisabled := client
+		remuxDisabled.AllowDirectPlay = boolPtr(false)
+		remuxDisabled.AllowDirectStream = boolPtr(false)
+		pTC, err := Plan(PlanRequest{
+			Asset:             h264MKV,
+			Client:            remuxDisabled,
+			AllowTranscode:    true,
+			ServerVideoCodecs: []string{"h264"},
+		})
+		if err != nil || pTC.Tier != TierWindowTranscode || pTC.AudioAction != TrackActionTranscode {
+			t.Fatalf("AllowDirectStream=false with AllowTranscode=true: got (%+v, %v), want TierWindowTranscode + AudioAction=transcode", pTC, err)
+		}
+
+		if _, err := Plan(PlanRequest{
+			Asset:             h264MKV,
+			Client:            remuxDisabled,
+			AllowTranscode:    false,
+			ServerVideoCodecs: []string{"h264"},
+		}); err == nil {
+			t.Fatal("expected error when AllowDirectPlay=false, AllowDirectStream=false, AllowTranscode=false")
+		}
+
+		// Hybrid must also be skipped when AllowDirectStream=false.
+		h264TrueHD := h264MKV
+		h264TrueHD.AudioStreams = []AudioStream{{Index: 1, Codec: "truehd", Channels: 8, IsDefault: true}}
+		pHybSkipped, err := Plan(PlanRequest{
+			Asset:             h264TrueHD,
+			Client:            remuxDisabled,
+			AllowTranscode:    true,
+			ServerVideoCodecs: []string{"h264"},
+		})
+		if err != nil || pHybSkipped.Tier != TierWindowTranscode {
+			t.Fatalf("AllowDirectStream=false must skip TierDemuxedHybrid: got (%+v, %v)", pHybSkipped, err)
+		}
+	})
+}
+
+func TestRFCv6EmptyEncoderIntersectionYieldsErrorNeverSpeculativeChoice(t *testing.T) {
+	asset := AssetDescriptor{
+		AssetID:      2100,
+		Container:    "mkv",
+		DurationMS:   600_000,
+		BitrateBPS:   20_000_000,
+		Video:        &VideoStream{Index: 0, Codec: "mpeg2", Width: 1920, Height: 1080, BitDepth: 8},
+		AudioStreams: []AudioStream{{Index: 1, Codec: "dts", Channels: 6, IsDefault: true}},
+	}
+
+	t.Run("empty video encoder intersection fails with ErrNoCompatibleEncoder", func(t *testing.T) {
+		hevcOnlyClient := ClientCapability{
+			Containers:           []string{"mp4"},
+			VideoCodecs:          []string{"hevc"},
+			AudioCodecs:          []string{"aac"},
+			TranscodeVideoCodecs: []string{"hevc"},
+			TranscodeAudioCodecs: []string{"aac"},
+		}
+		_, err := Plan(PlanRequest{
+			Asset:             asset,
+			Client:            hevcOnlyClient,
+			AllowTranscode:    true,
+			ServerVideoCodecs: []string{"h264"},
+		})
+		if !errors.Is(err, ErrNoCompatibleEncoder) {
+			t.Fatalf("expected ErrNoCompatibleEncoder for empty video intersection, got %v", err)
+		}
+	})
+
+	t.Run("unknown empty client video codecs do not speculatively pick h264", func(t *testing.T) {
+		unknownVideoClient := ClientCapability{
+			Containers:  []string{"mp4"},
+			AudioCodecs: []string{"aac"},
+		}
+		_, err := Plan(PlanRequest{
+			Asset:             asset,
+			Client:            unknownVideoClient,
+			AllowTranscode:    true,
+			ServerVideoCodecs: []string{"h264"},
+		})
+		if !errors.Is(err, ErrNoCompatibleEncoder) {
+			t.Fatalf("expected ErrNoCompatibleEncoder when client video codecs are unknown, got %v", err)
+		}
+	})
+
+	t.Run("empty audio encoder intersection fails for transcode, hybrid, and audio-only", func(t *testing.T) {
+		ac3OnlyClient := ClientCapability{
+			Containers:           []string{"mp4"},
+			VideoCodecs:          []string{"h264"},
+			AudioCodecs:          []string{"ac3"},
+			TranscodeVideoCodecs: []string{"h264"},
+			TranscodeAudioCodecs: []string{"ac3"},
+		}
+		// Tier 3 (video + audio transcode)
+		if _, err := Plan(PlanRequest{Asset: asset, Client: ac3OnlyClient, AllowTranscode: true, ServerVideoCodecs: []string{"h264"}}); !errors.Is(err, ErrNoCompatibleEncoder) {
+			t.Fatalf("Tier 3 empty audio intersection: got %v, want ErrNoCompatibleEncoder", err)
+		}
+		// Tier 2 (hybrid audio transcode)
+		hybAsset := asset
+		hybAsset.Video = &VideoStream{Index: 0, Codec: "h264", Width: 1920, Height: 1080, BitDepth: 8}
+		if _, err := Plan(PlanRequest{Asset: hybAsset, Client: ac3OnlyClient, AllowTranscode: true, ServerVideoCodecs: []string{"h264"}}); !errors.Is(err, ErrNoCompatibleEncoder) {
+			t.Fatalf("Tier 2 empty audio intersection: got %v, want ErrNoCompatibleEncoder", err)
+		}
+		// Audio-only transcode
+		audioOnly := asset
+		audioOnly.Video = nil
+		if _, err := Plan(PlanRequest{Asset: audioOnly, Client: ac3OnlyClient, AllowTranscode: true}); !errors.Is(err, ErrNoCompatibleEncoder) {
+			t.Fatalf("Audio-only empty audio intersection: got %v, want ErrNoCompatibleEncoder", err)
+		}
+		// Compatible AC3 audio copied while video transcodes succeeds without needing AAC/Opus encoder!
+		ac3CopyAsset := asset
+		ac3CopyAsset.AudioStreams = []AudioStream{{Index: 1, Codec: "ac3", Channels: 6, IsDefault: true}}
+		p, err := Plan(PlanRequest{Asset: ac3CopyAsset, Client: ac3OnlyClient, AllowTranscode: true, ServerVideoCodecs: []string{"h264"}})
+		if err != nil || p.Tier != TierWindowTranscode || p.AudioAction != TrackActionCopy || p.TargetAudioCodec != "ac3" {
+			t.Fatalf("expected compatible AC3 audio copy during video transcode, got (%+v, %v)", p, err)
+		}
+	})
+}
+
+func TestRFCv6RequireAudioSelectionSubWindowAndRequiredSubtitles(t *testing.T) {
+	mp4Client := ClientCapability{
+		Containers:            []string{"mp4"},
+		VideoCodecs:           []string{"h264"},
+		AudioCodecs:           []string{"aac"},
+		MaxWidth:              1920,
+		MaxHeight:             1080,
+		MaxBitrateBPS:         20_000_000,
+		MaxAudioChannels:      2,
+		PreferCMAFHLS:         false,
+		RequireAudioSelection: true,
+		ClientVTT:             true,
+		ClientVobSub:          false,
+	}
+
+	singleAudioMP4 := AssetDescriptor{
+		AssetID:      2201,
+		Container:    "mp4",
+		DurationMS:   600_000,
+		BitrateBPS:   6_000_000,
+		Video:        &VideoStream{Index: 0, Codec: "h264", Width: 1920, Height: 1080, BitDepth: 8},
+		AudioStreams: []AudioStream{{Index: 1, Codec: "aac", Channels: 2, Language: "eng", IsDefault: true}},
+	}
+	multiAudioMP4 := singleAudioMP4
+	multiAudioMP4.AssetID = 2202
+	multiAudioMP4.AudioStreams = []AudioStream{
+		{Index: 1, Codec: "aac", Channels: 2, Language: "eng", IsDefault: true},
+		{Index: 2, Codec: "aac", Channels: 2, Language: "jpn"},
+	}
+
+	t.Run("RequireAudioSelection allows single-audio direct play and forbids multi-audio direct play", func(t *testing.T) {
+		pSingle, err := Plan(PlanRequest{Asset: singleAudioMP4, Client: mp4Client, AllowTranscode: false})
+		if err != nil || pSingle.Tier != TierDirectPlay {
+			t.Fatalf("single-audio MP4 should DirectPlay, got (%+v, %v)", pSingle, err)
+		}
+
+		pMulti, err := Plan(PlanRequest{Asset: multiAudioMP4, Client: mp4Client, AllowTranscode: true})
+		if err != nil || pMulti.Tier != TierCMAFRemux {
+			t.Fatalf("multi-audio MP4 with RequireAudioSelection must use TierCMAFRemux, got (%+v, %v)", pMulti, err)
+		}
+
+		// Also forbidden in zero-transcode passthrough (e.g. soft bitrate exceeded, AllowTranscode=false).
+		highBitrateMulti := multiAudioMP4
+		highBitrateMulti.BitrateBPS = 35_000_000
+		pPass, err := Plan(PlanRequest{Asset: highBitrateMulti, Client: mp4Client, AllowTranscode: false})
+		if err != nil || pPass.Tier != TierCMAFRemux {
+			t.Fatalf("multi-audio passthrough with RequireAudioSelection must forbid DirectPlay, got (%+v, %v)", pPass, err)
+		}
+	})
+
+	t.Run("HasSubWindow forbids direct play irrespective of PreferCMAFHLS and disables Tier 3 audio copy", func(t *testing.T) {
+		plainClient := mp4Client
+		plainClient.RequireAudioSelection = false
+		plainClient.PreferCMAFHLS = false
+		pWin, err := Plan(PlanRequest{
+			Asset:          singleAudioMP4,
+			Client:         plainClient,
+			HasSubWindow:   true,
+			AllowTranscode: false,
+		})
+		if err != nil || pWin.Tier != TierCMAFRemux {
+			t.Fatalf("HasSubWindow must forbid DirectPlay even with PreferCMAFHLS=false, got (%+v, %v)", pWin, err)
+		}
+
+		// Sub-windowed Tier 3 video transcode must NOT mix unrebased remux audio copy.
+		hevcWin := singleAudioMP4
+		hevcWin.Video = &VideoStream{Index: 0, Codec: "hevc", Width: 3840, Height: 2160, BitDepth: 10}
+		pWinTC, err := Plan(PlanRequest{
+			Asset:          hevcWin,
+			Client:         plainClient,
+			HasSubWindow:   true,
+			AllowTranscode: true,
+		})
+		if err != nil || pWinTC.Tier != TierWindowTranscode || pWinTC.AudioAction != TrackActionTranscode {
+			t.Fatalf("HasSubWindow Tier 3 must transcode audio for timeline alignment, got (%+v, %v)", pWinTC, err)
+		}
+	})
+
+	t.Run("RequireSubtitle refuses to silently drop burn-in subtitle when AllowTranscode=false", func(t *testing.T) {
+		subIdx := 3
+		withVobSub := singleAudioMP4
+		withVobSub.Subtitles = []SubtitleStream{{Index: 3, Codec: "vobsub", Language: "eng"}}
+		if _, err := Plan(PlanRequest{
+			Asset:           withVobSub,
+			Client:          mp4Client,
+			PreferredSubIdx: &subIdx,
+			RequireSubtitle: true,
+			AllowTranscode:  false,
+		}); err == nil {
+			t.Fatal("expected RequireSubtitle=true with burn-in-only subtitle and AllowTranscode=false to fail")
+		}
+	})
+}

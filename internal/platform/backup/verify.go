@@ -93,18 +93,53 @@ type verifiedBlobFile struct {
 }
 
 type verifiedBackupArchive struct {
-	Manifest         BackupManifest
-	TableStreamOrder []string
-	InCanonicalOrder bool
-	TotalRows        int64
-	TotalBlobBytes   int64
-	HasSecurityKeys  bool
+	Manifest            BackupManifest
+	EffectiveMode       string
+	TableStreamOrder    []string
+	InCanonicalOrder    bool
+	TotalRows           int64
+	TotalBlobBytes      int64
+	HasSecurityKeys     bool
+	RequiredBlobRefs    []blobRefSummary
+	RebuildableBlobRefs []blobRefSummary
+}
+
+// VerifyResult summarizes a read-only archive integrity and reference-closure
+// verification pass.
+type VerifyResult struct {
+	Manifest             BackupManifest
+	Mode                 string
+	TotalRows            int64
+	TotalBlobBytes       int64
+	RequiredBlobCount    int
+	RebuildableBlobCount int
+	Degraded             bool
+	MissingRebuildable   []BackupMissingBlob
+}
+
+// VerifyArchive performs full read-only checksum, manifest, path, and blob
+// reference-closure verification of a backup archive without mutating any state.
+func VerifyArchive(archivePath string) (VerifyResult, error) {
+	v, err := verifyBackupArchive(archivePath)
+	if err != nil {
+		return VerifyResult{}, err
+	}
+	return VerifyResult{
+		Manifest:             v.Manifest,
+		Mode:                 v.EffectiveMode,
+		TotalRows:            v.TotalRows,
+		TotalBlobBytes:       v.TotalBlobBytes,
+		RequiredBlobCount:    len(v.RequiredBlobRefs),
+		RebuildableBlobCount: len(v.RebuildableBlobRefs),
+		Degraded:             v.Manifest.Degraded || len(v.Manifest.MissingRebuildable) > 0,
+		MissingRebuildable:   append([]BackupMissingBlob(nil), v.Manifest.MissingRebuildable...),
+	}, nil
 }
 
 // verifyBackupArchive reads the entire .tar.gz archive in O(1) memory, rejecting
 // path traversal, unknown or duplicate entries, invalid JSON rows, format
-// mismatches, and any table/blob SHA-256 or count discrepancy before any state
-// is mutated.
+// mismatches, table/blob SHA-256 or count discrepancies, and missing required
+// blob reference coverage before any state is mutated.
 func verifyBackupArchive(archivePath string) (*verifiedBackupArchive, error) {
 	f, err := os.Open(archivePath)
 	if err != nil {
@@ -126,6 +161,7 @@ func verifyBackupArchive(archivePath string) (*verifiedBackupArchive, error) {
 		actualTables     = make(map[string]verifiedTableFile)
 		actualBlobs      = make(map[string]verifiedBlobFile)
 		tableStreamOrder []string
+		refAcc           = newBlobRefAccumulator()
 	)
 
 	for {
@@ -162,7 +198,7 @@ func verifyBackupArchive(archivePath string) (*verifiedBackupArchive, error) {
 			manifest = &m
 
 		case archiveEntryTable:
-			vt, err := hashAndValidateTableJSONL(tr, parsed.TableName)
+			vt, err := hashAndValidateTableJSONL(tr, parsed.TableName, refAcc)
 			if err != nil {
 				return nil, err
 			}
@@ -191,6 +227,18 @@ func verifyBackupArchive(archivePath string) (*verifiedBackupArchive, error) {
 	}
 	if manifest.Format != BackupFormatV1 {
 		return nil, fmt.Errorf("restore: unsupported backup format %q (want %q)", manifest.Format, BackupFormatV1)
+	}
+
+	effectiveMode := strings.TrimSpace(manifest.Mode)
+	switch effectiveMode {
+	case "", BackupModeFull:
+		effectiveMode = BackupModeFull
+	case BackupModeMetadataOnly:
+		if len(manifest.Blobs) > 0 || len(actualBlobs) > 0 {
+			return nil, errors.New("restore: metadata_only archive must not contain blob entries")
+		}
+	default:
+		return nil, fmt.Errorf("restore: unsupported backup mode %q", manifest.Mode)
 	}
 
 	// Verify every manifest table entry matches the archive verbatim.
@@ -260,6 +308,62 @@ func verifyBackupArchive(archivePath string) (*verifiedBackupArchive, error) {
 		}
 	}
 
+	// Validate declared missing rebuildable blobs.
+	declaredMissing := make(map[string]BackupMissingBlob, len(manifest.MissingRebuildable))
+	for _, mb := range manifest.MissingRebuildable {
+		if !blob.IsValidKey(mb.Key) {
+			return nil, fmt.Errorf("restore: manifest missing_rebuildable contains invalid blob key %q", mb.Key)
+		}
+		if strings.TrimSpace(mb.Remediation) == "" {
+			return nil, fmt.Errorf("restore: manifest missing_rebuildable blob %q missing named remediation", mb.Key)
+		}
+		if _, dup := declaredMissing[mb.Key]; dup {
+			return nil, fmt.Errorf("restore: duplicate missing_rebuildable blob %q in manifest", mb.Key)
+		}
+		if _, inBlobs := manifestBlobs[mb.Key]; inBlobs {
+			return nil, fmt.Errorf("restore: blob %q listed in both blobs and missing_rebuildable", mb.Key)
+		}
+		declaredMissing[mb.Key] = mb
+	}
+
+	// Verify blob reference closure against exported table rows.
+	allRefs := refAcc.summaries()
+	var (
+		requiredRefs    []blobRefSummary
+		rebuildableRefs []blobRefSummary
+		missingReqDesc  []string
+		undeclaredReb   []string
+	)
+	for _, ref := range allRefs {
+		if ref.Required {
+			requiredRefs = append(requiredRefs, ref)
+			if _, downgraded := declaredMissing[ref.Key]; downgraded {
+				missingReqDesc = append(missingReqDesc, fmt.Sprintf("%s (%s; cannot downgrade required blob to missing_rebuildable)", ref.Key, strings.Join(ref.Sources, ",")))
+				continue
+			}
+			if effectiveMode == BackupModeFull {
+				if _, ok := manifestBlobs[ref.Key]; !ok {
+					missingReqDesc = append(missingReqDesc, fmt.Sprintf("%s (%s)", ref.Key, strings.Join(ref.Sources, ",")))
+				}
+			}
+		} else {
+			rebuildableRefs = append(rebuildableRefs, ref)
+			if effectiveMode == BackupModeFull {
+				if _, ok := manifestBlobs[ref.Key]; !ok {
+					if _, declared := declaredMissing[ref.Key]; !declared {
+						undeclaredReb = append(undeclaredReb, fmt.Sprintf("%s (%s)", ref.Key, strings.Join(ref.Sources, ",")))
+					}
+				}
+			}
+		}
+	}
+	if len(missingReqDesc) > 0 {
+		return nil, fmt.Errorf("%w: %s", ErrMissingRequiredBlobs, strings.Join(missingReqDesc, "; "))
+	}
+	if len(undeclaredReb) > 0 {
+		return nil, fmt.Errorf("restore: archive missing undeclared rebuildable blobs: %s", strings.Join(undeclaredReb, "; "))
+	}
+
 	inOrder := true
 	prevIdx := -1
 	for _, table := range tableStreamOrder {
@@ -272,16 +376,19 @@ func verifyBackupArchive(archivePath string) (*verifiedBackupArchive, error) {
 	}
 
 	return &verifiedBackupArchive{
-		Manifest:         *manifest,
-		TableStreamOrder: tableStreamOrder,
-		InCanonicalOrder: inOrder,
-		TotalRows:        totalRows,
-		TotalBlobBytes:   totalBlobBytes,
-		HasSecurityKeys:  hasSecurityKeys,
+		Manifest:            *manifest,
+		EffectiveMode:       effectiveMode,
+		TableStreamOrder:    tableStreamOrder,
+		InCanonicalOrder:    inOrder,
+		TotalRows:           totalRows,
+		TotalBlobBytes:      totalBlobBytes,
+		HasSecurityKeys:     hasSecurityKeys,
+		RequiredBlobRefs:    requiredRefs,
+		RebuildableBlobRefs: rebuildableRefs,
 	}, nil
 }
 
-func hashAndValidateTableJSONL(r io.Reader, table string) (verifiedTableFile, error) {
+func hashAndValidateTableJSONL(r io.Reader, table string, refs *blobRefAccumulator) (verifiedTableFile, error) {
 	hasher := sha256.New()
 	br := bufio.NewReaderSize(io.TeeReader(r, hasher), 64*1024)
 
@@ -296,6 +403,11 @@ func hashAndValidateTableJSONL(r io.Reader, table string) (verifiedTableFile, er
 		if len(trimmed) > 0 {
 			if !json.Valid(trimmed) || trimmed[0] != '{' {
 				return verifiedTableFile{}, fmt.Errorf("restore: table %q row %d is not a valid JSON object", table, rows+1)
+			}
+			if refs != nil {
+				if rerr := refs.extractFromTableRow(table, trimmed); rerr != nil {
+					return verifiedTableFile{}, fmt.Errorf("restore: extract blob refs from table %q row %d: %w", table, rows+1, rerr)
+				}
 			}
 			rows++
 		}

@@ -34,6 +34,11 @@ export function MusicPlayerBar({
 }: MusicPlayerBarProps) {
   const audioRef = useRef<HTMLAudioElement>(null);
   const activeSessionRef = useRef<PlaybackSessionResponse | null>(null);
+  const sequence = useRef(0);
+  const presented = useRef(false);
+  const [replay, setReplay] = useState(0);
+  const onChange = useRef(onStateChanged);
+  onChange.current = onStateChanged;
   const latestPosMsRef = useRef<number>(0);
 
   const [session, setSession] = useState<PlaybackSessionResponse | null>(null);
@@ -46,19 +51,27 @@ export function MusicPlayerBar({
 
   const track = currentQueueTrack(queue);
 
-  const reportCurrentStop = useCallback(() => {
+  const nextEvent = useCallback((active: PlaybackSessionResponse) => ({
+    playback_id: active.playback_id, event_seq: ++sequence.current,
+    intent_revision: active.intent_revision, plan_revision: active.plan_revision,
+    asset_id: active.asset_id, item_id: active.item_id, tier: active.tier,
+    presented: presented.current, position_ms: latestPosMsRef.current,
+  }), []);
+
+  const reportCurrentStop = useCallback((reason: 'normal' | 'completed' | 'error' = 'normal') => {
     const active = activeSessionRef.current;
     if (!active) return;
     activeSessionRef.current = null;
     void api
       .reportStop({
-        item_id: active.item_id,
-        position_ms: latestPosMsRef.current,
-        duration_ms: active.duration_ms || durationMs,
+        ...nextEvent(active),
+        terminal_op_id: `${active.playback_id}:${sequence.current}`,
+        reason: presented.current ? reason : 'aborted',
+        duration_ms: active.duration_ms,
       })
-      .then(() => onStateChanged())
+      .then(() => onChange.current())
       .catch(() => undefined);
-  }, [durationMs, onStateChanged]);
+  }, [nextEvent]);
 
   // Pause audio cleanly whenever full-screen video playback takes over.
   useEffect(() => {
@@ -80,6 +93,7 @@ export function MusicPlayerBar({
 
     const controller = new AbortController();
     reportCurrentStop();
+    setSession(null);
     setPositionMs(0);
     setDurationMs(track.duration_ms ?? 0);
     latestPosMsRef.current = 0;
@@ -100,6 +114,8 @@ export function MusicPlayerBar({
       )
       .then((resp) => {
         if (controller.signal.aborted) return;
+        sequence.current = 0;
+        presented.current = false;
         activeSessionRef.current = resp;
         setSession(resp);
         setDurationMs(resp.duration_ms || track.duration_ms || 0);
@@ -113,7 +129,7 @@ export function MusicPlayerBar({
     return () => {
       controller.abort();
     };
-  }, [track?.id]);
+  }, [track?.id, queue.currentIndex, replay]);
 
   // Bind session stream URL to <audio> element.
   useEffect(() => {
@@ -145,12 +161,10 @@ export function MusicPlayerBar({
   useEffect(() => {
     if (!session || paused) return;
     const timer = window.setInterval(() => {
+      if (activeSessionRef.current !== session || !presented.current) return;
       void api
         .reportProgress({
-          item_id: session.item_id,
-          asset_id: session.asset_id,
-          tier: session.tier,
-          position_ms: latestPosMsRef.current,
+          ...nextEvent(session),
           paused: false,
         })
         .catch(() => undefined);
@@ -188,8 +202,7 @@ export function MusicPlayerBar({
   const handleNext = (manual: boolean) => {
     const nextState = advanceQueue(queue, { manual });
     if (nextState.currentIndex === queue.currentIndex && !manual && queue.repeat === 'one' && audioRef.current) {
-      audioRef.current.currentTime = 0;
-      void audioRef.current.play().catch(() => undefined);
+      setReplay((n) => n + 1);
       return;
     }
     onChangeQueue(() => nextState);
@@ -201,6 +214,11 @@ export function MusicPlayerBar({
         ref={audioRef}
         className="sr-only"
         onPlay={() => setPaused(false)}
+        onPlaying={() => {
+          if (!session || activeSessionRef.current !== session || presented.current) return;
+          presented.current = true;
+          void api.reportProgress({ ...nextEvent(session), paused: false }).catch(() => undefined);
+        }}
         onPause={() => setPaused(true)}
         onTimeUpdate={(e) => {
           const ms = secondsToMs(e.currentTarget.currentTime);
@@ -211,7 +229,18 @@ export function MusicPlayerBar({
           const d = secondsToMs(e.currentTarget.duration);
           if (d > 0) setDurationMs(d);
         }}
-        onEnded={() => handleNext(false)}
+        onError={() => { if (session && activeSessionRef.current === session) reportCurrentStop('error'); }}
+        onEnded={(event) => {
+          if (!session || activeSessionRef.current !== session) return;
+          latestPosMsRef.current = secondsToMs(event.currentTarget.currentTime);
+          if (!session.duration_ms || latestPosMsRef.current + Math.min(500, session.duration_ms * 0.02) < session.duration_ms) {
+            reportCurrentStop('error');
+            onNotify('Audio ended before the expected end of this track.');
+            return;
+          }
+          reportCurrentStop('completed');
+          handleNext(false);
+        }}
       />
 
       {track && !suspended && (

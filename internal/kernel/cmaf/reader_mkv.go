@@ -992,6 +992,7 @@ func buildMKVVideoSegmentTrack(video *mkvTrackInfo, frames []mkvRawVideoFrame, s
 	return SegmentTrack{
 		TrackID:             video.cfg.TrackID,
 		Codec:               video.cfg.Codec,
+		Timescale:           video.cfg.Timescale,
 		BaseMediaDecodeTime: uint64(baseDTS),
 		Samples:             samples,
 	}, nil
@@ -1038,6 +1039,7 @@ func buildMKVAudioSegmentTrack(audio *mkvTrackInfo, frames []mkvRawAudioFrame) (
 	return SegmentTrack{
 		TrackID:             audio.cfg.TrackID,
 		Codec:               audio.cfg.Codec,
+		Timescale:           audio.cfg.Timescale,
 		BaseMediaDecodeTime: uint64(timestamps[0]),
 		Samples:             samples,
 	}, nil

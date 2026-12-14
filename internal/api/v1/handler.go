@@ -29,51 +29,52 @@ const (
 
 // Config wires protocol-neutral core services into the native /api/v1 HTTP edge.
 type Config struct {
-	NodeID            string
-	Identity          *identity.Service
-	LoginRateLimiter  *identity.LoginRateLimiter
-	Catalog           *catalog.Service
-	Collections       *collections.Service
-	Playstate         *playstate.Service
-	MediaPlane        *mediaplane.Service
-	Curator           MediaCurator
-	EventBus          bus.Bus
-	WSPingInterval    time.Duration
-	WSReadTimeout     time.Duration
-	Workers           *compute.WorkerRegistry
-	WorkerAuth        *workerwire.Authenticator
+	PlaybackRollout           playback.Rollout
+	NodeID                    string
+	Identity                  *identity.Service
+	LoginRateLimiter          *identity.LoginRateLimiter
+	Catalog                   *catalog.Service
+	Collections               *collections.Service
+	Playstate                 *playstate.Service
+	MediaPlane                *mediaplane.Service
+	Curator                   MediaCurator
+	EventBus                  bus.Bus
+	WSPingInterval            time.Duration
+	WSReadTimeout             time.Duration
+	Workers                   *compute.WorkerRegistry
+	WorkerAuth                *workerwire.Authenticator
 	Diagnostics               *playback.DecisionLog
 	ReleaseSession            func(sessionID int64)
 	ServerVideoCodecs         []string
 	ServerVideoCodecsProvider func() []string
 	GridDurationMS            int64
-	TicketTTL         time.Duration
-	SessionTTL        time.Duration
-	Now               func() time.Time
+	TicketTTL                 time.Duration
+	SessionTTL                time.Duration
+	Now                       func() time.Time
 }
 
 // Handler serves Goby's protocol-neutral native /api/v1 HTTP API using stdlib net/http.
 type Handler struct {
-	nodeID            string
-	identity          *identity.Service
-	loginLimiter      *identity.LoginRateLimiter
-	catalog           *catalog.Service
-	collections       *collections.Service
-	playstate         *playstate.Service
-	mediaPlane        *mediaplane.Service
-	curator           MediaCurator
-	events            *eventHub
-	workers           *compute.WorkerRegistry
-	workerAuth        *workerwire.Authenticator
+	nodeID                    string
+	identity                  *identity.Service
+	loginLimiter              *identity.LoginRateLimiter
+	catalog                   *catalog.Service
+	collections               *collections.Service
+	playstate                 *playstate.Service
+	mediaPlane                *mediaplane.Service
+	curator                   MediaCurator
+	events                    *eventHub
+	workers                   *compute.WorkerRegistry
+	workerAuth                *workerwire.Authenticator
 	diagnostics               *playback.DecisionLog
 	releaseSession            func(sessionID int64)
 	playbackFacade            *playback.SessionFacade
 	serverVideoCodecs         []string
 	serverVideoCodecsProvider func() []string
 	gridDurationMS            int64
-	ticketTTL         time.Duration
-	sessionTTL        time.Duration
-	now               func() time.Time
+	ticketTTL                 time.Duration
+	sessionTTL                time.Duration
+	now                       func() time.Time
 }
 
 // NewHandler constructs a native /api/v1 Handler with sensible defaults.
@@ -108,6 +109,7 @@ func NewHandler(cfg Config) *Handler {
 		ticketMinter = cfg.MediaPlane
 	}
 	facade := playback.NewSessionFacade(playback.FacadeConfig{
+		Rollout:                   cfg.PlaybackRollout,
 		Catalog:                   cfg.Catalog,
 		Playstate:                 cfg.Playstate,
 		Tickets:                   ticketMinter,
@@ -120,26 +122,26 @@ func NewHandler(cfg Config) *Handler {
 		Now:                       nowFn,
 	})
 	return &Handler{
-		nodeID:            nodeID,
-		identity:          cfg.Identity,
-		loginLimiter:      loginLimiter,
-		catalog:           cfg.Catalog,
-		collections:       cfg.Collections,
-		playstate:         cfg.Playstate,
-		mediaPlane:        cfg.MediaPlane,
-		curator:           cfg.Curator,
-		events:            newEventHub(cfg.EventBus, nowFn, cfg.WSPingInterval, cfg.WSReadTimeout),
-		workers:           cfg.Workers,
-		workerAuth:        cfg.WorkerAuth,
+		nodeID:                    nodeID,
+		identity:                  cfg.Identity,
+		loginLimiter:              loginLimiter,
+		catalog:                   cfg.Catalog,
+		collections:               cfg.Collections,
+		playstate:                 cfg.Playstate,
+		mediaPlane:                cfg.MediaPlane,
+		curator:                   cfg.Curator,
+		events:                    newEventHub(cfg.EventBus, nowFn, cfg.WSPingInterval, cfg.WSReadTimeout),
+		workers:                   cfg.Workers,
+		workerAuth:                cfg.WorkerAuth,
 		diagnostics:               cfg.Diagnostics,
 		releaseSession:            cfg.ReleaseSession,
 		playbackFacade:            facade,
 		serverVideoCodecs:         append([]string(nil), cfg.ServerVideoCodecs...),
 		serverVideoCodecsProvider: cfg.ServerVideoCodecsProvider,
 		gridDurationMS:            cfg.GridDurationMS,
-		ticketTTL:         ticketTTL,
-		sessionTTL:        sessionTTL,
-		now:               nowFn,
+		ticketTTL:                 ticketTTL,
+		sessionTTL:                sessionTTL,
+		now:                       nowFn,
 	}
 }
 

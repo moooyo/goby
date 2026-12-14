@@ -153,6 +153,8 @@ test('buildClientCapability reflects client_pgs from subtitle capabilities and c
 
 test('buildClientCapability advertises client_wasm_audio_codecs when MSE + FLAC + WASM are supported', () => {
   const cap = buildClientCapability({
+    supportsWasmAudio: true,
+    mseTypeSupported: (mime) => mime === 'audio/mp4; codecs="fLaC"',
     canPlayType: (mime) => (mime.includes('fLaC') || mime.includes('mp4a') ? 'probably' : ''),
     supportsMseHls: true,
     supportsNativeHls: false,
@@ -166,4 +168,16 @@ test('buildClientCapability advertises client_wasm_audio_codecs when MSE + FLAC 
     supportsWasmAudio: false,
   });
   assert.equal(capDisabled.client_wasm_audio_codecs, undefined);
+});
+
+
+test('direct FLAC, screen size and AC3 support are not MSE or decode limits', () => {
+  const cap = buildClientCapability({
+    canPlayType: () => 'probably', supportsWasmAudio: true,
+    mseTypeSupported: () => false,
+  });
+  assert.equal(cap.client_wasm_audio_codecs, undefined);
+  for (const limit of [cap.max_width, cap.max_height, cap.max_bitrate_bps, cap.max_audio_channels]) {
+    assert.equal(limit, undefined);
+  }
 });

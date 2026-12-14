@@ -78,10 +78,11 @@ func writeEmbyDecodeError(w http.ResponseWriter, err error, badReqMsg string) {
 
 // Config configures the first-class Emby playback & consumption protocol adapter.
 type Config struct {
-	ServerID          string
-	ServerName        string
-	Version           string
-	ListenAddr        string
+	PlaybackRollout           playback.Rollout
+	ServerID                  string
+	ServerName                string
+	Version                   string
+	ListenAddr                string
 	TicketTTL                 time.Duration
 	ServerVideoCodecs         []string
 	ServerVideoCodecsProvider func() []string
@@ -92,22 +93,22 @@ type Config struct {
 	LoginRateLimiter *identity.LoginRateLimiter
 	Catalog          *catalog.Service
 	Collections      *collections.Service
-	Playstate      *playstate.Service
-	MediaPlane     *mediaplane.Service
-	Bus            bus.Bus
-	Diagnostics    *playback.DecisionLog
-	ReleaseSession func(sessionID int64)
-	Now            func() time.Time
+	Playstate        *playstate.Service
+	MediaPlane       *mediaplane.Service
+	Bus              bus.Bus
+	Diagnostics      *playback.DecisionLog
+	ReleaseSession   func(sessionID int64)
+	Now              func() time.Time
 }
 
 // Adapter implements compat.Adapter for the Emby playback & consumption protocol.
 // Legacy Emby administration, plugin, and server-management endpoints are
 // intentionally excluded (handled exclusively by Goby's native /admin/v1).
 type Adapter struct {
-	serverID          string
-	serverName        string
-	version           string
-	listenAddr        string
+	serverID                  string
+	serverName                string
+	version                   string
+	listenAddr                string
 	ticketTTL                 time.Duration
 	serverVideoCodecs         []string
 	serverVideoCodecsProvider func() []string
@@ -149,15 +150,15 @@ type Adapter struct {
 var _ compat.Adapter = (*Adapter)(nil)
 
 type sessionCapabilities struct {
-	SessionID            int64     `json:"session_id"`
-	UserID               int64     `json:"user_id"`
-	Client               string    `json:"client,omitempty"`
-	DeviceID             string    `json:"device_id,omitempty"`
-	DeviceName           string    `json:"device_name,omitempty"`
-	SupportsMediaControl bool      `json:"supports_media_control"`
-	PlayableMediaTypes   []string  `json:"playable_media_types,omitempty"`
-	SupportedCommands    []string  `json:"supported_commands,omitempty"`
-	UpdatedAtUnix        int64     `json:"updated_at_unix"`
+	SessionID            int64    `json:"session_id"`
+	UserID               int64    `json:"user_id"`
+	Client               string   `json:"client,omitempty"`
+	DeviceID             string   `json:"device_id,omitempty"`
+	DeviceName           string   `json:"device_name,omitempty"`
+	SupportsMediaControl bool     `json:"supports_media_control"`
+	PlayableMediaTypes   []string `json:"playable_media_types,omitempty"`
+	SupportedCommands    []string `json:"supported_commands,omitempty"`
+	UpdatedAtUnix        int64    `json:"updated_at_unix"`
 	updatedAt            time.Time
 }
 
@@ -216,21 +217,22 @@ func NewAdapter(cfg Config) *Adapter {
 		loginLimiter:              loginLimiter,
 		catalog:                   cfg.Catalog,
 		collections:               cfg.Collections,
-		playstate:         cfg.Playstate,
-		mediaPlane:        cfg.MediaPlane,
-		eventBus:          cfg.Bus,
-		diagnostics:       cfg.Diagnostics,
-		releaseSession:    cfg.ReleaseSession,
-		now:               nowFn,
-		remoteCaps:        make(map[int64]sessionCapabilities),
-		wsHub:             wshub.NewHub[*wsConn](),
-		trustedProxies:    wshub.NewTrustedProxySet(cfg.TrustedProxies),
+		playstate:                 cfg.Playstate,
+		mediaPlane:                cfg.MediaPlane,
+		eventBus:                  cfg.Bus,
+		diagnostics:               cfg.Diagnostics,
+		releaseSession:            cfg.ReleaseSession,
+		now:                       nowFn,
+		remoteCaps:                make(map[int64]sessionCapabilities),
+		wsHub:                     wshub.NewHub[*wsConn](),
+		trustedProxies:            wshub.NewTrustedProxySet(cfg.TrustedProxies),
 	}
 	var ticketMinter playback.TicketMinter
 	if cfg.MediaPlane != nil {
 		ticketMinter = cfg.MediaPlane
 	}
 	a.playbackFacade = playback.NewSessionFacade(playback.FacadeConfig{
+		Rollout:                   cfg.PlaybackRollout,
 		Catalog:                   cfg.Catalog,
 		Playstate:                 cfg.Playstate,
 		Tickets:                   ticketMinter,
@@ -745,7 +747,8 @@ func extractClientHeader(r *http.Request) embyAuthHeader {
 }
 
 // parseMediaBrowserHeader parses headers such as:
-//   MediaBrowser Client="Emby Web", Device="Chrome", DeviceId="dev-1", Version="4.8.0", Token="abc"
+//
+//	MediaBrowser Client="Emby Web", Device="Chrome", DeviceId="dev-1", Version="4.8.0", Token="abc"
 func parseMediaBrowserHeader(raw string) embyAuthHeader {
 	var out embyAuthHeader
 	rest := strings.TrimSpace(raw)
@@ -889,12 +892,7 @@ func (a *Adapter) handleSessionLogout(w http.ResponseWriter, r *http.Request) {
 			SessionID: principal.SessionID,
 		})
 	}
-	if a.playstate != nil {
-		a.playstate.ClearActiveStream(r.Context(), principal.SessionID)
-	}
-	if a.releaseSession != nil {
-		a.releaseSession(principal.SessionID)
-	}
+	a.playbackFacade.ReleaseLogin(r.Context(), principal.User.ID, principal.SessionID)
 	w.WriteHeader(http.StatusNoContent)
 }
 

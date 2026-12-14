@@ -20,7 +20,7 @@ export interface DetailHeroSectionProps {
   onPosterError: (src: string) => void;
   versions: MediaVersion[];
   selectedVersion: MediaVersion | undefined;
-  onSelectVersionId: (versionId: number) => void;
+  onSelectVersionId: (versionId: number | null) => void;
   asset: MediaAsset | undefined;
   selectedAssetId: number | undefined;
   albumTracks: ItemSummary[];
@@ -110,8 +110,9 @@ export function DetailHeroSection({
               aria-label="Media version"
               className="version-picker__select"
               value={selectedVersion?.id ?? ''}
-              onChange={(e) => onSelectVersionId(Number(e.target.value))}
+              onChange={(e) => onSelectVersionId(e.target.value ? Number(e.target.value) : null)}
             >
+              <option value="">Automatic</option>
               {versions.map((ver) => (
                 <option key={ver.id} value={ver.id}>
                   {formatVersionOptionLabel(ver)}

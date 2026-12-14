@@ -6,6 +6,8 @@ package cmaf
 
 import (
 	"errors"
+	"fmt"
+	"math"
 	"math/bits"
 	"strings"
 )
@@ -16,6 +18,13 @@ const (
 
 	// DefaultSegmentDurationMS is the default target duration for CMAF segments (4s).
 	DefaultSegmentDurationMS int64 = 4_000
+
+	// Bounded CMAF media fragment packaging defaults (RFC v6.0 Section 5.2 / G3).
+	// MaxBrowserBoxBytes matches the 32 MiB per-box cap enforced by the Web CMAF
+	// framer (web/player/src/lib/mediaframe/cmafFramer.ts).
+	MaxBrowserBoxBytes              int64 = 32 << 20 // 32 MiB hard per-box cap
+	DefaultFragmentTargetBytes      int64 = 8 << 20  // 8 MiB target fragment byte budget
+	DefaultFragmentTargetDurationMS int64 = 8_000    // 8s target fragment duration budget
 
 	// Bounded resource caps so large or malformed files fall back cleanly.
 	MaxMP4MoovBytes          int64 = 32 << 20  // 32 MiB
@@ -78,12 +87,145 @@ func (p CoalescePolicy) normalized() CoalescePolicy {
 	return p
 }
 
+// FragmentBudget bounds the size and duration of each emitted moof+mdat
+// fragment inside a single CMAF media segment.
+//
+// Byte and duration budgets are evaluated independently:
+//   - MaxBoxBytes is a hard per-box upper limit applied to every emitted ISO
+//     BMFF box (styp, moof, mdat). If a single encoded sample cannot fit within
+//     MaxBoxBytes without splitting the sample, packaging returns ErrOversizedSample.
+//   - TargetBytes is the soft per-fragment byte target (including styp on the
+//     first fragment plus moof and mdat headers and payloads). A single sample
+//     larger than TargetBytes but within MaxBoxBytes is emitted intact in its
+//     own fragment rather than split.
+//   - TargetDurationMS is the soft per-fragment duration target in milliseconds,
+//     evaluated in exact integer track ticks via each track's Timescale.
+//
+// A completely zero FragmentBudget{} normalizes to DefaultFragmentBudget().
+// When any field is explicitly set, unset MaxBoxBytes defaults to MaxBrowserBoxBytes,
+// unset TargetBytes defaults to min(DefaultFragmentTargetBytes, MaxBoxBytes), and
+// TargetDurationMS <= 0 disables duration-based splitting.
+type FragmentBudget struct {
+	MaxBoxBytes      int64
+	TargetBytes      int64
+	TargetDurationMS int64
+}
+
+// DefaultFragmentBudget returns the production remux fragment budget:
+// 32 MiB hard per-box cap, 8 MiB target per fragment, and 8s target duration.
+func DefaultFragmentBudget() FragmentBudget {
+	return FragmentBudget{
+		MaxBoxBytes:      MaxBrowserBoxBytes,
+		TargetBytes:      DefaultFragmentTargetBytes,
+		TargetDurationMS: DefaultFragmentTargetDurationMS,
+	}
+}
+
+func (b FragmentBudget) normalized() (FragmentBudget, error) {
+	if b == (FragmentBudget{}) {
+		return DefaultFragmentBudget(), nil
+	}
+	if b.MaxBoxBytes <= 0 {
+		b.MaxBoxBytes = MaxBrowserBoxBytes
+	}
+	if b.MaxBoxBytes > math.MaxUint32 {
+		return FragmentBudget{}, ErrFallback{Reason: "fragment_budget_invalid_max_box_bytes"}
+	}
+	if b.TargetBytes <= 0 {
+		b.TargetBytes = min(DefaultFragmentTargetBytes, b.MaxBoxBytes)
+	} else if b.TargetBytes > b.MaxBoxBytes {
+		b.TargetBytes = b.MaxBoxBytes
+	}
+	if b.TargetDurationMS < 0 {
+		b.TargetDurationMS = 0
+	}
+	return b, nil
+}
+
+// FragmentTrackMeta describes one track's sample slice inside an emitted CMAF fragment.
+type FragmentTrackMeta struct {
+	TrackID             uint32
+	Codec               Codec
+	Timescale           uint32
+	BaseMediaDecodeTime uint64
+	DurationTicks       uint64
+	SampleStart         int // 0-based start index within the input SegmentTrack.Samples
+	SampleCount         int
+	FirstSampleIsSync   bool
+	SyncSampleCount     int
+}
+
+// FragmentMeta describes one emitted atomic CMAF fragment (styp+moof+mdat for
+// Index == 0, or moof+mdat for Index > 0).
+type FragmentMeta struct {
+	Index          int
+	SequenceNumber uint32
+	MoofBytes      int
+	MdatBytes      int
+	TotalBytes     int
+	StartsWithSync bool
+	Tracks         []FragmentTrackMeta
+}
+
+// SegmentBuildResult summarizes a completed multi-fragment CMAF media segment build.
+type SegmentBuildResult struct {
+	FragmentCount      int
+	TotalBytes         int
+	MaxBoxBytesUsed    int
+	NextSequenceNumber uint32
+	Fragments          []FragmentMeta
+}
+
 // ErrUnsupported is the sentinel error matched by every ErrFallback via errors.Is.
 var (
 	ErrUnsupported = errors.New("cmaf: unsupported")
 	// ErrStreamMalformed is returned when a fragmented MP4 stream violates ISO BMFF structure.
 	ErrStreamMalformed = errors.New("cmaf: malformed fragmented mp4 stream")
+	// ErrSampleTooLarge is matched via errors.Is when a single encoded sample (or
+	// an enclosing ISO BMFF box header) exceeds FragmentBudget.MaxBoxBytes and
+	// cannot be packaged without arbitrarily splitting the sample.
+	ErrSampleTooLarge = errors.New("cmaf: sample exceeds max box bytes")
 )
+
+// ErrOversizedSample reports a deterministic packaging incompatibility where a
+// single encoded sample cannot fit within the configured per-box byte cap (e.g.
+// the 32 MiB browser CMAF framer limit) without splitting the sample.
+// It matches ErrSampleTooLarge, ErrUnsupported, and
+// ErrFallback{Reason: "sample_exceeds_max_box_bytes"} via errors.Is.
+type ErrOversizedSample struct {
+	TrackID     uint32
+	SampleIndex int
+	SampleBytes int
+	BoxType     string
+	BoxBytes    int64
+	MaxBoxBytes int64
+}
+
+// Error implements the error interface.
+func (e ErrOversizedSample) Error() string {
+	return fmt.Sprintf(
+		"cmaf: track %d sample %d (%d bytes) requires %s box of %d bytes exceeding max box cap %d",
+		e.TrackID, e.SampleIndex, e.SampleBytes, e.BoxType, e.BoxBytes, e.MaxBoxBytes,
+	)
+}
+
+// Is matches ErrSampleTooLarge, ErrUnsupported, and ErrFallback for oversized samples.
+func (e ErrOversizedSample) Is(target error) bool {
+	if target == ErrSampleTooLarge || target == ErrUnsupported {
+		return true
+	}
+	if other, ok := target.(ErrOversizedSample); ok {
+		return (other.BoxType == "" || other.BoxType == e.BoxType) &&
+			(other.TrackID == 0 || other.TrackID == e.TrackID)
+	}
+	if other, ok := target.(ErrFallback); ok {
+		return other.Reason == "" || other.Reason == "sample_exceeds_max_box_bytes"
+	}
+	if other, ok := target.(*ErrFallback); ok && other != nil {
+		return other.Reason == "" || other.Reason == "sample_exceeds_max_box_bytes"
+	}
+	return false
+}
 
 // ErrFallback signals that a container, box, codec, or edit structure cannot be
 // handled natively by kernel/cmaf and callers should fall back to FFmpeg.
@@ -287,6 +429,7 @@ type Sample struct {
 type SegmentTrack struct {
 	TrackID             uint32
 	Codec               Codec
+	Timescale           uint32 // optional track timescale (ticks/sec) used for duration budgeting
 	BaseMediaDecodeTime uint64
 	Samples             []Sample
 }

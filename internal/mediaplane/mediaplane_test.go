@@ -2579,6 +2579,7 @@ func (m *selfCachingTranscoder) EnsureSegment(ctx context.Context, req Transcode
 	m.calls.Add(1)
 	data := []byte(fmt.Sprintf("self-cached:%s:%s:%d", req.Mode, req.Track, req.SegmentIndex))
 	key := segcache.SegmentKey{
+		Timeline:      segcache.Timeline{GridMS: req.GridMS, Natural: len(req.SegmentSchedule) > 0},
 		AssetID:       req.Asset.AssetID,
 		MediaRevision: req.Asset.MediaRevision,
 		ProfileHash:   req.ProfileHash,
@@ -2683,10 +2684,10 @@ func TestSelfCachingTranscoderSinglePutZeroDoubleUpload(t *testing.T) {
 		t.Fatalf("expected 0 GetOrCompute calls when CachesSegments()==true, got %d", goc)
 	}
 	for _, k := range []segcache.SegmentKey{
-		{AssetID: 88, MediaRevision: 1, ProfileHash: "1080p-h264", Track: "video", Index: -1},
-		{AssetID: 88, MediaRevision: 1, ProfileHash: "1080p-h264", Track: "video", Index: 0},
-		{AssetID: 88, MediaRevision: 1, ProfileHash: "hybrid-aac", Track: "audio-1", Index: -1},
-		{AssetID: 88, MediaRevision: 1, ProfileHash: "hybrid-aac", Track: "audio-1", Index: 0},
+		{Timeline: segcache.Timeline{GridMS: 4000}, AssetID: 88, MediaRevision: 1, ProfileHash: "1080p-h264", Track: "video", Index: -1},
+		{Timeline: segcache.Timeline{GridMS: 4000}, AssetID: 88, MediaRevision: 1, ProfileHash: "1080p-h264", Track: "video", Index: 0},
+		{Timeline: segcache.Timeline{GridMS: 4000}, AssetID: 88, MediaRevision: 1, ProfileHash: "hybrid-aac", Track: "audio-1", Index: -1},
+		{Timeline: segcache.Timeline{GridMS: 4000}, AssetID: 88, MediaRevision: 1, ProfileHash: "hybrid-aac", Track: "audio-1", Index: 0},
 	} {
 		if got := segStore.countFor(k); got != 1 {
 			t.Fatalf("expected Put count == 1 for %+v (no double-Put), got %d", k, got)
@@ -2796,7 +2797,7 @@ func TestColdProgressiveStreamNoStoreAndAbortOnTruncation(t *testing.T) {
 	if readErr == nil {
 		t.Fatal("expected HTTP read error on aborted truncated stream, got clean EOF")
 	}
-	key0 := segcache.SegmentKey{AssetID: 901, MediaRevision: 1, ProfileHash: "1080p-h264", Track: "video", Index: 0}
+	key0 := segcache.SegmentKey{Timeline: segcache.Timeline{GridMS: svc.gridMS}, AssetID: 901, MediaRevision: 1, ProfileHash: "1080p-h264", Track: "video", Index: 0}
 	if _, cacheErr := segStore.Get(context.Background(), key0); !errors.Is(cacheErr, segcache.ErrNotFound) {
 		t.Fatalf("truncated segment poisoned segcache: err=%v", cacheErr)
 	}

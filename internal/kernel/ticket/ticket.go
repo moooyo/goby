@@ -47,6 +47,9 @@ var (
 type Claims struct {
 	UserID         int64  `json:"u"`
 	SessionID      int64  `json:"s"`
+	PlaybackID     int64  `json:"pi,omitempty"`
+	GridMS         int64  `json:"gm,omitempty"`
+	FixedAudioGrid bool   `json:"fg,omitempty"`
 	AssetID        int64  `json:"a"`
 	MediaRevision  int32  `json:"r"`
 	PolicyVersion  int32  `json:"p"`
@@ -63,6 +66,14 @@ type Claims struct {
 	AllowedProfile string `json:"ap,omitempty"`
 	SegmentStartMS int64  `json:"ss,omitempty"`
 	SegmentEndMS   int64  `json:"se,omitempty"`
+}
+
+// PlaybackSession separates per-viewing demand from the login used for revocation.
+func (c Claims) PlaybackSession() int64 {
+	if c.PlaybackID > 0 {
+		return c.PlaybackID
+	}
+	return c.SessionID
 }
 
 // KeyRing holds one active signing key and optional previous verification keys
@@ -381,7 +392,7 @@ func IsValidPrefix(prefix string) bool {
 }
 
 func isValidGrantClaims(c Claims) bool {
-	if c.AuthGen < 0 || c.MaxVideoWidth < 0 || c.MaxVideoHeight < 0 || c.MaxBitrateBPS < 0 {
+	if c.PlaybackID < 0 || c.GridMS < 0 || c.AuthGen < 0 || c.MaxVideoWidth < 0 || c.MaxVideoHeight < 0 || c.MaxBitrateBPS < 0 {
 		return false
 	}
 	if c.SegmentStartMS < 0 || c.SegmentEndMS < 0 {

@@ -502,23 +502,39 @@ func (idx *MultiAudioIndex) ReadAudioSegmentWithPolicy(r io.ReaderAt, audioPos i
 }
 
 // BuildVideoMediaSegmentWithPolicy reads and muxes a single video-only CMAF
-// media segment (track_ID = 1) using policy for MP4 read coalescing.
+// media segment (track_ID = 1) using policy for MP4 read coalescing and
+// DefaultFragmentBudget() for bounded multi-fragment packaging.
 func (idx *MultiAudioIndex) BuildVideoMediaSegmentWithPolicy(r io.ReaderAt, seq uint32, seg SegmentSpec, policy CoalescePolicy) ([]byte, error) {
+	return idx.BuildVideoMediaSegmentWithBudget(r, seq, seg, policy, DefaultFragmentBudget())
+}
+
+// BuildAudioMediaSegmentWithPolicy reads and muxes a single audio-only CMAF
+// media segment (track_ID = 1) using policy for MP4 read coalescing and
+// DefaultFragmentBudget() for bounded multi-fragment packaging.
+func (idx *MultiAudioIndex) BuildAudioMediaSegmentWithPolicy(r io.ReaderAt, audioPos int, seq uint32, seg SegmentSpec, policy CoalescePolicy) ([]byte, error) {
+	return idx.BuildAudioMediaSegmentWithBudget(r, audioPos, seq, seg, policy, DefaultFragmentBudget())
+}
+
+// BuildVideoMediaSegmentWithBudget reads and muxes a single video-only CMAF
+// media segment (track_ID = 1) using policy for MP4 read coalescing and budget
+// for bounded multi-fragment packaging.
+func (idx *MultiAudioIndex) BuildVideoMediaSegmentWithBudget(r io.ReaderAt, seq uint32, seg SegmentSpec, policy CoalescePolicy, budget FragmentBudget) ([]byte, error) {
 	tr, err := idx.ReadVideoSegmentWithPolicy(r, seg, policy)
 	if err != nil {
 		return nil, err
 	}
-	return BuildSingleTrackMediaSegment(seq, tr)
+	return BuildSingleTrackMediaSegmentWithBudget(seq, tr, budget)
 }
 
-// BuildAudioMediaSegmentWithPolicy reads and muxes a single audio-only CMAF
-// media segment (track_ID = 1) using policy for MP4 read coalescing.
-func (idx *MultiAudioIndex) BuildAudioMediaSegmentWithPolicy(r io.ReaderAt, audioPos int, seq uint32, seg SegmentSpec, policy CoalescePolicy) ([]byte, error) {
+// BuildAudioMediaSegmentWithBudget reads and muxes a single audio-only CMAF
+// media segment (track_ID = 1) using policy for MP4 read coalescing and budget
+// for bounded multi-fragment packaging.
+func (idx *MultiAudioIndex) BuildAudioMediaSegmentWithBudget(r io.ReaderAt, audioPos int, seq uint32, seg SegmentSpec, policy CoalescePolicy, budget FragmentBudget) ([]byte, error) {
 	tr, err := idx.ReadAudioSegmentWithPolicy(r, audioPos, seg, policy)
 	if err != nil {
 		return nil, err
 	}
-	return BuildSingleTrackMediaSegment(seq, tr)
+	return BuildSingleTrackMediaSegmentWithBudget(seq, tr, budget)
 }
 
 func (idx *MultiAudioIndex) readMP4VideoSegmentWithPolicy(r io.ReaderAt, seg SegmentSpec, policy CoalescePolicy) (SegmentTrack, error) {
@@ -698,6 +714,7 @@ func buildMP4SegmentTrack(tbl *mp4TrackTable, trackID uint32, start int, bufs []
 		return SegmentTrack{
 			TrackID:             trackID,
 			Codec:               tbl.cfg.Codec,
+			Timescale:           tbl.cfg.Timescale,
 			BaseMediaDecodeTime: 0,
 			Samples:             samples,
 		}, nil
@@ -725,6 +742,7 @@ func buildMP4SegmentTrack(tbl *mp4TrackTable, trackID uint32, start int, bufs []
 		return SegmentTrack{
 			TrackID:             trackID,
 			Codec:               tbl.cfg.Codec,
+			Timescale:           tbl.cfg.Timescale,
 			BaseMediaDecodeTime: uint64(rawBaseDTS),
 			Samples:             samples,
 		}, nil
@@ -806,6 +824,7 @@ func buildMP4SegmentTrack(tbl *mp4TrackTable, trackID uint32, start int, bufs []
 	return SegmentTrack{
 		TrackID:             trackID,
 		Codec:               tbl.cfg.Codec,
+		Timescale:           tbl.cfg.Timescale,
 		BaseMediaDecodeTime: uint64(adjDTS[0]),
 		Samples:             samples,
 	}, nil

@@ -295,6 +295,7 @@ func TestZeroCompatNativeLoop(t *testing.T) {
 
 	// 6. Write-Through Read-Your-Writes: /api/v1/playback/progress -> immediate /api/v1/home Resume.
 	resp = mustDoReq(t, client, http.MethodPost, srv.URL+"/api/v1/playback/progress", aliceLogin.AccessToken, map[string]any{
+		"playback_id": directSess.PlaybackID, "intent_revision": directSess.IntentRevision, "plan_revision": directSess.PlanRevision, "event_seq": 1, "presented": true,
 		"item_id":     movie.ID,
 		"asset_id":    directSess.AssetID,
 		"tier":        "direct_play",
@@ -312,6 +313,7 @@ func TestZeroCompatNativeLoop(t *testing.T) {
 	// /api/v1/playback/stop at >=90% marks watched immediately and clears Resume.
 	var stopState apiv1.PlaystateResponse
 	doJSON(t, client, http.MethodPost, srv.URL+"/api/v1/playback/stop", aliceLogin.AccessToken, map[string]any{
+		"playback_id": directSess.PlaybackID, "intent_revision": directSess.IntentRevision, "plan_revision": directSess.PlanRevision, "event_seq": 2, "presented": true, "terminal_op_id": "test-stop", "reason": "normal",
 		"item_id":     movie.ID,
 		"position_ms": 7600,
 		"duration_ms": 8000,

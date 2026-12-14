@@ -29,14 +29,18 @@ const openMetricsContentType = "application/openmetrics-text; version=1.0.0; cha
 // ExtendedOpsMetricsSnapshot captures point-in-time search sync,
 // background job queue, revocation freshness, and event-bus epoch reset telemetry.
 type ExtendedOpsMetricsSnapshot struct {
-	SearchReady     bool
-	SearchLastSeq   int64
-	SearchRestarts  int64
-	JobsQueued      int64
-	JobsRunning     int64
-	JobsFailed      int64
-	RevocationStale bool
-	BusEpochResets  int64
+	InvalidationAge     time.Duration
+	SearchVisibilityLag time.Duration
+	SearchRebuilding    bool
+	SearchDegraded      bool
+	SearchReady         bool
+	SearchLastSeq       int64
+	SearchRestarts      int64
+	JobsQueued          int64
+	JobsRunning         int64
+	JobsFailed          int64
+	RevocationStale     bool
+	BusEpochResets      int64
 }
 
 // ExtendedOpsMetricsProvider exposes extended operational telemetry for
@@ -277,6 +281,9 @@ func (h *Handler) handleActivePlayback(w http.ResponseWriter, _ *http.Request, _
 		streams = []playstate.ActiveStream{}
 	}
 	sort.Slice(streams, func(i, j int) bool {
+		if streams[i].SessionID == streams[j].SessionID {
+			return streams[i].PlaybackID < streams[j].PlaybackID
+		}
 		return streams[i].SessionID < streams[j].SessionID
 	})
 	writeJSON(w, http.StatusOK, ActivePlaybackResponse{
@@ -297,6 +304,19 @@ func (h *Handler) handleStopActivePlayback(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "playback control unavailable")
 		h.audit(w, r, principal, "playback.stop", target, http.StatusServiceUnavailable)
 		return
+	}
+	if h.playstate != nil {
+		if st, exists := h.playstate.GetPlaybackInstance(sessionID, h.now().UTC()); exists {
+			_, err := h.playstate.StopPlayback(r.Context(), playstate.StopPlaybackRequest{
+				PlaybackID: st.PlaybackID, UserID: st.UserID, AuthSessionID: st.SessionID, ItemID: st.ItemID, AssetID: st.AssetID,
+				PositionMS: st.PositionMS, Presented: &st.Presented, Reason: playstate.StopReasonAborted, TerminalOpID: fmt.Sprintf("admin:%d", sessionID), Now: h.now().UTC(),
+			})
+			if err != nil {
+				writeError(w, http.StatusConflict, "stop_failed", "playback has changed")
+				h.audit(w, r, principal, "playback.stop", target, http.StatusConflict)
+				return
+			}
+		}
 	}
 	if h.stopPlaybackSession != nil {
 		if err := h.stopPlaybackSession(r.Context(), sessionID); err != nil {
@@ -775,6 +795,17 @@ func (h *Handler) handleMetrics(w http.ResponseWriter, r *http.Request, _ identi
 		sb.WriteString("# TYPE goby_search_ready gauge\n")
 		fmt.Fprintf(&sb, "goby_search_ready %d\n", searchReady)
 
+		fmt.Fprintf(&sb, "# TYPE goby_catalog_invalidation_age_seconds gauge\ngoby_catalog_invalidation_age_seconds %g\n", ext.InvalidationAge.Seconds())
+		fmt.Fprintf(&sb, "# TYPE goby_search_visibility_lag_seconds gauge\ngoby_search_visibility_lag_seconds %g\n", ext.SearchVisibilityLag.Seconds())
+		rebuilding, degraded := 0, 0
+		if ext.SearchRebuilding {
+			rebuilding = 1
+		}
+		if ext.SearchDegraded {
+			degraded = 1
+		}
+		fmt.Fprintf(&sb, "# TYPE goby_search_rebuilding gauge\ngoby_search_rebuilding %d\n", rebuilding)
+		fmt.Fprintf(&sb, "# TYPE goby_search_degraded gauge\ngoby_search_degraded %d\n", degraded)
 		sb.WriteString("# HELP goby_search_last_seq Highest search_outbox sequence number committed to the local Tantivy search index.\n")
 		sb.WriteString("# TYPE goby_search_last_seq gauge\n")
 		fmt.Fprintf(&sb, "goby_search_last_seq %d\n", ext.SearchLastSeq)

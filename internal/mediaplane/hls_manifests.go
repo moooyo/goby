@@ -176,6 +176,7 @@ func (s *Service) ServeRemuxInit(ctx context.Context, w http.ResponseWriter, r *
 		data = prebuilt
 	} else {
 		key := segcache.SegmentKey{
+			Timeline:      segcache.Timeline{GridMS: s.gridMS, Natural: true},
 			AssetID:       asset.AssetID,
 			MediaRevision: asset.MediaRevision,
 			ProfileHash:   "cmaf-remux",
@@ -308,8 +309,12 @@ func (s *Service) ServeHybridAudioPlaylist(ctx context.Context, w http.ResponseW
 	}
 	tq := ticketQueryOnly(rawQuery)
 
-	cached, idxErr := s.getOrLoadIndex(ctx, asset)
-	if idxErr == nil && len(cached.segments) > 0 {
+	claims, _ := requestClaimsFromContext(ctx)
+	cached, idxErr := s.resolveAudioSchedule(ctx, asset, claims)
+	if idxErr != nil {
+		return idxErr
+	}
+	if cached != nil {
 		win := resolveMediaWindow(ctx, nil, max(cached.index.DurationMS, asset.DurationMS))
 		segments, _ := sliceWindowSegments(cached.segments, win)
 		if len(segments) == 0 {
@@ -328,9 +333,6 @@ func (s *Service) ServeHybridAudioPlaylist(ctx context.Context, w http.ResponseW
 		}
 		writeBytesResponse(w, r, contentTypeHLS, cacheControlPlaylist, body)
 		return nil
-	}
-	if errors.Is(idxErr, cmaf.ErrUnsupported) && s.transcoder == nil {
-		return idxErr
 	}
 
 	win := resolveMediaWindow(ctx, nil, asset.DurationMS)
@@ -385,7 +387,7 @@ func (s *Service) ServeTranscodeMaster(ctx context.Context, w http.ResponseWrite
 	if win.durationMS <= 0 {
 		return ErrInvalidRequest
 	}
-	return s.serveTranscodeMaster(ctx, w, r, asset, true, profile, rawQuery, "video/main.m3u8")
+	return s.serveTranscodeMaster(ctx, w, r, asset, !win.active, profile, rawQuery, "video/main.m3u8")
 }
 
 func (s *Service) serveTranscodeMaster(ctx context.Context, w http.ResponseWriter, r *http.Request, asset AssetMeta, tryIndex bool, profile, rawQuery, primaryURI string) error {

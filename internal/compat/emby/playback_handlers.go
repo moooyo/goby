@@ -14,6 +14,7 @@ import (
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/playback"
+	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/idcodec"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
@@ -89,7 +90,13 @@ func (a *Adapter) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	startMS := ticksToMS(req.StartTimeTicks)
 
+	playbackID, err := playstate.NewPlaybackID()
+	if err != nil || (a.playstate == nil && principal.User.MaxActiveSessions > 0) {
+		writeEmbyError(w, http.StatusServiceUnavailable, "cannot reserve playback")
+		return
+	}
 	planned, err := a.playbackFacade.PlanAllSources(r.Context(), playback.AllSourcesRequest{
+		PlaybackID: playbackID, SkipConcurrencyCheck: a.playstate != nil,
 		Protocol:          "emby",
 		Principal:         principal,
 		Access:            access,
@@ -117,6 +124,22 @@ func (a *Adapter) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if len(planned.Sources) > 0 && a.playstate != nil {
+		src := planned.Sources[0]
+		_, err = a.playstate.AdmitPlayback(r.Context(), playstate.AdmitPlaybackRequest{
+			PlaybackID: playbackID, AuthSessionID: principal.SessionID, UserID: principal.User.ID, ItemID: itemID, AssetID: src.Asset.ID, Tier: string(src.Plan.Tier), LogicalDurationMS: src.Asset.DurationMS, PositionMS: startMS,
+			MaxActiveSessions: principal.User.MaxActiveSessions, StrictAdmission: principal.User.MaxActiveSessions > 0, Now: a.now().UTC(),
+		})
+		if errors.Is(err, playstate.ErrConcurrencyLimit) {
+			w.Header().Set("Retry-After", "5")
+			writeEmbyError(w, http.StatusTooManyRequests, "maximum concurrent playback sessions reached")
+			return
+		}
+		if err != nil {
+			writeEmbyError(w, http.StatusServiceUnavailable, "cannot reserve playback")
+			return
+		}
+	}
 	var subProfiles []embySubtitleProfile
 	if req.DeviceProfile != nil {
 		subProfiles = req.DeviceProfile.SubtitleProfiles
@@ -133,7 +156,7 @@ func (a *Adapter) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, http.StatusOK, playbackInfoResponse{
 		MediaSources:  mediaSources,
-		PlaySessionID: idcodec.EncodeHex32(principal.SessionID),
+		PlaySessionID: idcodec.EncodeHex32(playbackID),
 	})
 }
 

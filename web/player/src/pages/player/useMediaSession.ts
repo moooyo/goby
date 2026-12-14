@@ -14,6 +14,7 @@ export interface UseMediaSessionOptions {
   readonly getLatestPositionMs: () => number;
   readonly paused: boolean;
   readonly durationMs: number;
+  readonly prerollMs: number;
   readonly playbackRate: number;
   readonly previousEpisode?: ItemSummary | null;
   readonly nextEpisode: ItemSummary | null;
@@ -44,6 +45,7 @@ export function useMediaSession({
   getLatestPositionMs,
   paused,
   durationMs,
+  prerollMs,
   playbackRate,
   previousEpisode = null,
   nextEpisode,
@@ -108,12 +110,9 @@ export function useMediaSession({
 
     const syncFromVideo = () => {
       const posMs = Number.isFinite(video.currentTime)
-        ? Math.max(0, Math.round(video.currentTime * 1000))
+        ? Math.max(0, Math.round(video.currentTime * 1000) - prerollMs)
         : getLatestPositionMs();
-      const durMs =
-        Number.isFinite(video.duration) && video.duration > 0
-          ? Math.round(video.duration * 1000)
-          : durationMs;
+      const durMs = durationMs || Math.max(0, Math.round(video.duration * 1000) - prerollMs);
       const rate =
         Number.isFinite(video.playbackRate) && video.playbackRate > 0
           ? video.playbackRate
@@ -133,7 +132,7 @@ export function useMediaSession({
       video.removeEventListener('ratechange', syncFromVideo);
       video.removeEventListener('durationchange', syncFromVideo);
     };
-  }, [videoRef, getLatestPositionMs, durationMs, playbackRate]);
+  }, [videoRef, getLatestPositionMs, durationMs, prerollMs, playbackRate]);
 
   // Register action handlers & clean up on unmount.
   const canPrev = Boolean(previousEpisode && hasOnPlayItem && onPreviousEpisode);

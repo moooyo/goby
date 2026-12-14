@@ -10,6 +10,10 @@ import (
 // DefaultMaxBlobBytes is the default per-blob size cap (128 MiB).
 const DefaultMaxBlobBytes int64 = 128 << 20
 
+// DefaultGCPinTTL is the default crash-safe lease duration for blob GC pins
+// (e.g. protecting referenced blobs across backup snapshot release and export).
+const DefaultGCPinTTL = 4 * time.Hour
+
 var (
 	// ErrNotFound is returned when a requested blob key does not exist.
 	ErrNotFound = errors.New("blob: not found")
@@ -50,6 +54,26 @@ type Store interface {
 //   - (false, ErrNotFound): blob no longer exists.
 type ConditionalDeleter interface {
 	DeleteIfOlderThan(ctx context.Context, key string, cutoff time.Time) (deleted bool, err error)
+}
+
+// GCPinHandle releases a previously registered set of GC-pinned blob keys.
+type GCPinHandle interface {
+	Release(ctx context.Context) error
+}
+
+// GCPinner is an optional extension of Store that pins referenced blob keys
+// against concurrent MarkAndSweep reclamation until Released or until TTL
+// expires (providing crash-safe automatic cleanup if the pinning process exits
+// unexpectedly).
+type GCPinner interface {
+	PinKeys(ctx context.Context, keys []string, ttl time.Duration) (GCPinHandle, error)
+	PinnedKeys(ctx context.Context, now time.Time) (map[string]struct{}, error)
+}
+
+// conditionalPinDeleter is an internal extension allowing stores to atomically
+// re-verify both modification time and active GC pins under their delete lock.
+type conditionalPinDeleter interface {
+	deleteIfOlderThanAndUnpinned(ctx context.Context, key string, cutoff, now time.Time) (deleted bool, pinned bool, err error)
 }
 
 // Config holds optional settings for Store implementations.

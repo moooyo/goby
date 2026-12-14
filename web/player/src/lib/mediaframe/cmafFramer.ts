@@ -5,7 +5,7 @@
 // atomic appendBuffer-ready fragments so 250ms/500ms progressive parts flush
 // immediately to the decoder while preserving strict box boundaries.
 
-const MAX_BOX_BYTES = 32 * 1024 * 1024;
+export const MAX_BOX_BYTES = 32 * 1024 * 1024;
 const MAX_RETAINED_BUF_BYTES = 4 * 1024 * 1024;
 const FOURCC_MOOF = 0x6d6f6f66; // 'moof'
 const FOURCC_MDAT = 0x6d646174; // 'mdat'
@@ -20,10 +20,26 @@ function readUint32BE(buf: Uint8Array, offset: number): number {
   );
 }
 
+export type CmafFrameErrorCode =
+  | 'oversized_box'
+  | 'invalid_box'
+  | 'unbounded_box'
+  | 'truncated';
+
+export interface CmafFrameErrorOptions {
+  readonly code?: CmafFrameErrorCode;
+  readonly retryable?: boolean;
+}
+
 export class CmafFrameError extends Error {
-  constructor(message: string) {
+  readonly code: CmafFrameErrorCode;
+  readonly retryable: boolean;
+
+  constructor(message: string, opts: CmafFrameErrorOptions = {}) {
     super(message);
     this.name = 'CmafFrameError';
+    this.code = opts.code ?? 'invalid_box';
+    this.retryable = opts.retryable ?? this.code === 'truncated';
   }
 }
 
@@ -75,16 +91,28 @@ export class CmafFragmentFramer {
         const lo = readUint32BE(this.buf, this.scanPos + 12);
         boxSize = hi * 0x100000000 + lo;
         if (boxSize < 16) {
-          throw new CmafFrameError(`Invalid 64-bit ISO BMFF box size ${boxSize}`);
+          throw new CmafFrameError(`Invalid 64-bit ISO BMFF box size ${boxSize}`, {
+            code: 'invalid_box',
+            retryable: false,
+          });
         }
       } else if (size32 === 0) {
-        throw new CmafFrameError('Unsupported unbounded ISO BMFF box (size=0) in chunked CMAF stream');
+        throw new CmafFrameError(
+          'Unsupported unbounded ISO BMFF box (size=0) in chunked CMAF stream',
+          { code: 'unbounded_box', retryable: false },
+        );
       } else if (size32 < 8) {
-        throw new CmafFrameError(`Invalid ISO BMFF box size ${size32}`);
+        throw new CmafFrameError(`Invalid ISO BMFF box size ${size32}`, {
+          code: 'invalid_box',
+          retryable: false,
+        });
       }
 
       if (boxSize > MAX_BOX_BYTES) {
-        throw new CmafFrameError(`ISO BMFF box size ${boxSize} exceeds ${MAX_BOX_BYTES} byte cap`);
+        throw new CmafFrameError(
+          `ISO BMFF box size ${boxSize} exceeds ${MAX_BOX_BYTES} byte cap`,
+          { code: 'oversized_box', retryable: false },
+        );
       }
       if (this.tail - this.scanPos < boxSize) {
         break;
@@ -130,10 +158,16 @@ export class CmafFragmentFramer {
    */
   finish(): Uint8Array[] {
     if (this.tail > this.scanPos) {
-      throw new CmafFrameError(`Truncated ISO BMFF box (${this.tail - this.scanPos} trailing bytes)`);
+      throw new CmafFrameError(
+        `Truncated ISO BMFF box (${this.tail - this.scanPos} trailing bytes)`,
+        { code: 'truncated', retryable: true },
+      );
     }
     if (this.sawMoof) {
-      throw new CmafFrameError('Truncated CMAF fragment: moof without matching mdat');
+      throw new CmafFrameError('Truncated CMAF fragment: moof without matching mdat', {
+        code: 'truncated',
+        retryable: true,
+      });
     }
     if (this.scanPos <= this.fragStart) {
       return [];

@@ -55,9 +55,10 @@ type Dependencies struct {
 	Segments          segcache.Store
 	SegmentS3Client   *s3client.Client
 	SegmentS3Prefix   string
-	TicketSigner    *ticket.Signer
-	WorkerAuth      *workerwire.Authenticator
-	KeyRingStore    identity.SecurityKeyStore
+	DatasetGeneration string
+	TicketSigner      *ticket.Signer
+	WorkerAuth        *workerwire.Authenticator
+	KeyRingStore      identity.SecurityKeyStore
 
 	IdentityRepo      identity.Repository
 	IdentityOpts      []identity.Option
@@ -205,12 +206,13 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	}
 
 	segStack, err := segcache.BuildStack(segcache.StackConfig{
-		Base:     deps.Segments,
-		MaxBytes: int64(cfg.SegCacheMaxMB) << 20,
-		SpillDir: cfg.SegCacheSpillDir,
-		NodeID:   cfg.NodeID,
-		S3Client: deps.SegmentS3Client,
-		S3Prefix: deps.SegmentS3Prefix,
+		Base:              deps.Segments,
+		MaxBytes:          int64(cfg.SegCacheMaxMB) << 20,
+		SpillDir:          cfg.SegCacheSpillDir,
+		NodeID:            cfg.NodeID,
+		S3Client:          deps.SegmentS3Client,
+		S3Prefix:          deps.SegmentS3Prefix,
+		DatasetGeneration: deps.DatasetGeneration,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("goby-next: %w", err)
@@ -387,8 +389,11 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		SharedFonts:    sharedFonts,
 		Transcoder:     transcodeAdapter,
 		GridDurationMS: cfg.TranscodeGridMS,
-		OnIndexMiss:    handlers.OnIndexMiss(jobsRunner, logger, cfg.NodeID),
-		Now:            nowFn,
+		OnIndexMiss: handlers.OnIndexMiss(handlers.Deps{
+			Runner: jobsRunner, Logger: logger, NodeID: cfg.NodeID, Blobs: blobs, MediaIndexStore: deps.MediaIndexStore,
+			AssetResolver: deps.AssetResolver, Catalog: catalogSvc, EventBus: eventBus,
+		}),
+		Now: nowFn,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("goby-next: init mediaplane: %w", err)
@@ -430,6 +435,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	}
 
 	apiV1Handler := apiv1.NewHandler(apiv1.Config{
+		PlaybackRollout:           cfg.PlaybackRollout,
 		NodeID:                    cfg.NodeID,
 		Identity:                  identitySvc,
 		LoginRateLimiter:          loginLimiter,
@@ -489,24 +495,25 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 			playstateSvc.ClearActiveStream(stopCtx, sessionID)
 			return nil
 		},
-		SetupLock:          deps.SetupLock,
-		SegmentStats:       segments,
-		SchedulerStats:     scheduler,
-		CatalogStats:       adminapi.NewCatalogMetricsProvider(catalogSvc),
-		HTTPMetrics:        adminapi.NewHTTPMetricsProvider(httpStats),
+		SetupLock:        deps.SetupLock,
+		SegmentStats:     segments,
+		SchedulerStats:   scheduler,
+		CatalogStats:     adminapi.NewCatalogMetricsProvider(catalogSvc),
+		HTTPMetrics:      adminapi.NewHTTPMetricsProvider(httpStats),
 		PGPoolStats:      pgPoolStats,
 		IndexBlobStats:   adminapi.NewIndexBlobStatsProvider(mediaPlaneSvc),
 		KeyRotator:       adminapi.NewKeyRotator(keyManager, signer, workerAuth),
-		Diagnostics:        diagnostics,
-		MediaDiagnostics:   mediaDiag,
-		HealthChecker:      healthChecker,
-		Now:                nowFn,
+		Diagnostics:      diagnostics,
+		MediaDiagnostics: mediaDiag,
+		HealthChecker:    healthChecker,
+		Now:              nowFn,
 	})
 
 	var embyAdapter *emby.Adapter
 	var embyHandler http.Handler
 	if cfg.EnableEmby {
 		embyAdapter = emby.NewAdapter(emby.Config{
+			PlaybackRollout:           cfg.PlaybackRollout,
 			ServerName:                "Goby",
 			ListenAddr:                cfg.ListenAddr,
 			ServerVideoCodecsProvider: codecProvider.Codecs,
@@ -561,14 +568,14 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	pipelines := media.BuildPipelines(pCfg)
 
 	n := &Node{
-		cfg:             cfg,
-		logger:          logger,
-		pools:           deps.Pools,
-		eventBus:        eventBus,
-		ownsBus:         ownsBus,
-		blobs:           blobs,
-		segments:        segments,
-		segStack:        segStack,
+		cfg:            cfg,
+		logger:         logger,
+		pools:          deps.Pools,
+		eventBus:       eventBus,
+		ownsBus:        ownsBus,
+		blobs:          blobs,
+		segments:       segments,
+		segStack:       segStack,
 		ticketSigner:   signer,
 		workerAuth:     workerAuth,
 		keyManager:     keyManager,

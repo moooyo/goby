@@ -1567,31 +1567,224 @@ components:
           additionalProperties:
             type: string
           description: Pre-signed object-scoped artwork URLs keyed by slot (poster, backdrop)
+    PlaybackClientCapability:
+      type: object
+      properties:
+        containers:
+          type: array
+          items:
+            type: string
+        video_codecs:
+          type: array
+          items:
+            type: string
+        audio_codecs:
+          type: array
+          items:
+            type: string
+        client_wasm_audio_codecs:
+          type: array
+          items:
+            type: string
+        max_width:
+          type: integer
+          format: int64
+        max_height:
+          type: integer
+          format: int64
+        max_bitrate_bps:
+          type: integer
+          format: int64
+        max_audio_channels:
+          type: integer
+          format: int64
+        supports_hdr:
+          type: boolean
+        supports_dv:
+          type: boolean
+        supports_10bit:
+          type: boolean
+        client_ass:
+          type: boolean
+        client_pgs:
+          type: boolean
+        client_vobsub:
+          type: boolean
+        client_vtt:
+          type: boolean
+        prefer_cmaf_hls:
+          type: boolean
+        require_audio_selection:
+          type: boolean
     PlaybackSessionRequest:
       type: object
-      required: [item_id]
+      required: [item_id, client]
       properties:
+        item_id:
+          type: integer
+          format: int64
+        version_id:
+          type: integer
+          format: int64
+        asset_id:
+          type: integer
+          format: int64
+        playback_id:
+          type: string
+        create_op_id:
+          type: string
+        intent_revision:
+          type: integer
+          format: int64
+        preferred_audio_idx:
+          type: integer
+          format: int64
+        require_subtitle:
+          type: boolean
+        preferred_sub_idx:
+          type: integer
+          format: int64
+        start_position_ms:
+          type: integer
+          format: int64
+        force_transcode:
+          type: boolean
+        client:
+          $ref: '#/components/schemas/PlaybackClientCapability'
+        selection:
+          type: string
+          enum: [auto, version, asset]
+    PlaybackAudioTrack:
+      type: object
+      properties:
+        index:
+          type: integer
+          format: int64
+        codec:
+          type: string
+        channels:
+          type: integer
+          format: int64
+        channel_layout:
+          type: string
+        sample_rate:
+          type: integer
+          format: int64
+        language:
+          type: string
+        title:
+          type: string
+        is_default:
+          type: boolean
+    PlaybackSubtitleTrack:
+      type: object
+      properties:
+        index:
+          type: integer
+          format: int64
+        codec:
+          type: string
+        language:
+          type: string
+        title:
+          type: string
+        is_default:
+          type: boolean
+        is_forced:
+          type: boolean
+        is_external:
+          type: boolean
+        blob_key:
+          type: string
+        url:
+          type: string
+        manifest_url:
+          type: string
+        font_urls:
+          type: array
+          items:
+            type: string
+    PlaybackMarker:
+      type: object
+      properties:
+        kind:
+          type: string
+        start_ms:
+          type: integer
+          format: int64
+        end_ms:
+          type: integer
+          format: int64
+        title:
+          type: string
+        source:
+          type: string
+    PlaybackSessionResponse:
+      type: object
+      required: [playback_id, intent_revision, plan_revision, item_id, asset_id, duration_ms, tier, ticket, stream_url]
+      properties:
+        session_id:
+          type: integer
+          format: int64
+        playback_id:
+          type: string
+        intent_revision:
+          type: integer
+          format: int64
+        plan_revision:
+          type: integer
+          format: int64
         item_id:
           type: integer
           format: int64
         asset_id:
           type: integer
           format: int64
-        audio_stream_index:
-          type: integer
-        subtitle_stream_index:
-          type: integer
-        max_bitrate_bps:
+        media_revision:
           type: integer
           format: int64
-        force_transcode:
-          type: boolean
-    PlaybackSessionResponse:
-      type: object
-      properties:
-        session_id:
+        profile_hash:
+          type: string
+        ticket:
+          type: string
+        duration_ms:
           type: integer
           format: int64
+        position_ms:
+          type: integer
+          format: int64
+        grid_duration_ms:
+          type: integer
+          format: int64
+        source_start_ms:
+          type: integer
+          format: int64
+        selected_audio_idx:
+          type: integer
+          format: int64
+        selected_sub_idx:
+          type: integer
+          format: int64
+        subtitle_delivery:
+          type: string
+        transcode_reason:
+          type: string
+        audio_tracks:
+          type: array
+          items:
+            $ref: '#/components/schemas/PlaybackAudioTrack'
+        subtitle_tracks:
+          type: array
+          items:
+            $ref: '#/components/schemas/PlaybackSubtitleTrack'
+        font_urls:
+          type: array
+          items:
+            type: string
+        markers:
+          type: array
+          items:
+            $ref: '#/components/schemas/PlaybackMarker'
         tier:
           type: string
           enum: [direct_play, cmaf_remux, demuxed_hybrid, window_transcode]
@@ -1600,6 +1793,9 @@ components:
         native_stream:
           type: object
           properties:
+            preroll_ms:
+              type: integer
+              format: int64
             duration_ms:
               type: integer
               format: int64
@@ -1609,6 +1805,9 @@ components:
             video:
               type: object
               properties:
+                timestamp_offset_ms:
+                  type: integer
+                  format: int64
                 codec:
                   type: string
                 init_url:
@@ -1620,6 +1819,9 @@ components:
             audio:
               type: object
               properties:
+                timestamp_offset_ms:
+                  type: integer
+                  format: int64
                 codec:
                   type: string
                 init_url:
@@ -1648,6 +1850,9 @@ components:
                   bitrate_bps:
                     type: integer
                     format: int64
+                  timestamp_offset_ms:
+                    type: integer
+                    format: int64
                   codec:
                     type: string
                   init_url:
@@ -1663,6 +1868,9 @@ components:
                 properties:
                   index:
                     type: integer
+                  timestamp_offset_ms:
+                    type: integer
+                    format: int64
                   codec:
                     type: string
                   channels:
@@ -1686,9 +1894,25 @@ components:
           format: int64
     PlaybackProgressRequest:
       type: object
-      required: [item_id, position_ms]
+      required: [item_id, playback_id, event_seq, intent_revision, plan_revision, presented, position_ms]
       properties:
         item_id:
+          type: integer
+          format: int64
+        playback_id:
+          type: string
+        event_seq:
+          type: integer
+          format: int64
+        intent_revision:
+          type: integer
+          format: int64
+        plan_revision:
+          type: integer
+          format: int64
+        presented:
+          type: boolean
+        position_ms:
           type: integer
           format: int64
         asset_id:
@@ -1696,24 +1920,44 @@ components:
           format: int64
         tier:
           type: string
-        position_ms:
-          type: integer
-          format: int64
         paused:
           type: boolean
     PlaybackStopRequest:
       type: object
-      required: [item_id, position_ms]
+      required: [item_id, playback_id, event_seq, intent_revision, plan_revision, presented, position_ms, terminal_op_id, reason]
       properties:
         item_id:
           type: integer
           format: int64
+        playback_id:
+          type: string
+        event_seq:
+          type: integer
+          format: int64
+        intent_revision:
+          type: integer
+          format: int64
+        plan_revision:
+          type: integer
+          format: int64
+        presented:
+          type: boolean
         position_ms:
           type: integer
           format: int64
+        asset_id:
+          type: integer
+          format: int64
+        tier:
+          type: string
         duration_ms:
           type: integer
           format: int64
+        terminal_op_id:
+          type: string
+        reason:
+          type: string
+          enum: [normal, completed, error, aborted, superseded]
     WorkerRegisterRequest:
       type: object
       required: [worker_id, advertise_url]

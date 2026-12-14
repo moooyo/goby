@@ -1,6 +1,6 @@
 # Goby RFC v6.0: Capability-Driven Playback and Media Asset Architecture
 
-- **Status:** Accepted for implementation. The architecture is approved; implementation and release verification are pending.
+- **Status:** Accepted; implementation in progress. See the [verification record and remaining release gates](rfc-v6-verification.md).
 - **Accepted:** 2026-12-14
 - **Review baseline:** `1e8382ca` (four architecture reviews, including local experiments).
 - **Scope:** Library identity, derived media, playback planning, delivery, compute, Web playback, Emby compatibility, playstate and recovery.

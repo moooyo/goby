@@ -322,6 +322,11 @@ func (a *extendedOpsMetricsCollector) ExtendedOpsMetrics() ExtendedOpsMetricsSna
 	}
 	if a.searchSyncer != nil {
 		snap.SearchLastSeq = a.searchSyncer.LastSeq()
+		status := a.searchSyncer.Status()
+		snap.InvalidationAge = status.InvalidationAge
+		snap.SearchVisibilityLag = status.SearchVisibilityLag
+		snap.SearchRebuilding = status.SearchRebuilding
+		snap.SearchDegraded = status.SearchDegraded
 	}
 	if a.searchRestarts != nil {
 		snap.SearchRestarts = a.searchRestarts.Load()

@@ -7,7 +7,8 @@ use goby_libav::{
     rational, to_cstring, AvBufferRef, AvCodecCtx, AvDict, AvFilterGraph, AvPacket,
 };
 use goby_placebo::{
-    AssOverlayRenderer, GpuBitmapOverlayCache, PipelineMode, PlaceboPreset, RenderRequest,
+    validate_output_pool_sw_format, AssOverlayRenderer, GpuBitmapOverlayCache, OutputPoolKey,
+    OutputPoolKind, PipelineMode, PlaceboPreset, RenderRequest,
 };
 use crate::hw::PersistentHwState;
 use crate::session::CachedPlaceboVideoState;
@@ -231,16 +232,11 @@ pub(crate) fn is_job_eligible_for_direct_placebo(
     if job.target_bit_depth != 0 && job.target_bit_depth != 8 && job.target_bit_depth != 10 {
         return false;
     }
-    let enc_is_sw =
-        job.encode_backend.is_empty() || job.encode_backend.eq_ignore_ascii_case("software");
-    let enc_is_vaapi = job.encode_backend.eq_ignore_ascii_case("vaapi");
-    let enc_is_cuda = job.encode_backend.eq_ignore_ascii_case("cuda")
-        || job.encode_backend.eq_ignore_ascii_case("nvenc");
-    if !enc_is_sw
-        && !(enc_is_vaapi && has_vaapi_device && has_vaapi_interop)
-        && !(enc_is_cuda && has_cuda_device)
-    {
-        return false;
+    match OutputPoolKind::from_encode_backend(&job.encode_backend) {
+        Some(OutputPoolKind::Software) => {}
+        Some(OutputPoolKind::Vaapi) if has_vaapi_device && has_vaapi_interop => {}
+        Some(OutputPoolKind::Cuda) if has_cuda_device => {}
+        _ => return false,
     }
     let dec_is_sw =
         job.decode_backend.is_empty() || job.decode_backend.eq_ignore_ascii_case("software");
@@ -253,6 +249,277 @@ pub(crate) fn is_job_eligible_for_direct_placebo(
         return false;
     }
     true
+}
+
+/// Resolves a validated, typed `OutputPoolKey` for the direct `libplacebo`
+/// pipeline from the job's encode backend, software pixel layout, and output
+/// dimensions.
+pub(crate) fn resolve_placebo_output_key(
+    encode_backend: &str,
+    sw_format: ffi::AVPixelFormat,
+    width: i32,
+    height: i32,
+) -> Result<OutputPoolKey, String> {
+    let kind = OutputPoolKind::from_encode_backend(encode_backend).ok_or_else(|| {
+        format!(
+            "unsupported direct libplacebo encode_backend '{}'",
+            encode_backend
+        )
+    })?;
+    if width <= 0 || height <= 0 {
+        return Err(format!(
+            "invalid direct libplacebo output dimensions {}x{}",
+            width, height
+        ));
+    }
+    validate_output_pool_sw_format(kind, sw_format)?;
+    Ok(OutputPoolKey {
+        kind,
+        sw_format,
+        width,
+        height,
+    })
+}
+
+fn encoder_name_matches_pool_kind(kind: OutputPoolKind, enc_name: &str) -> bool {
+    match kind {
+        OutputPoolKind::Software => {
+            !enc_name.is_empty()
+                && !enc_name.ends_with("_vaapi")
+                && !enc_name.ends_with("_nvenc")
+                && !enc_name.ends_with("_qsv")
+                && !enc_name.ends_with("_videotoolbox")
+        }
+        OutputPoolKind::Vaapi => enc_name.ends_with("_vaapi"),
+        OutputPoolKind::Cuda => enc_name.ends_with("_nvenc"),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FramesCtxSnapshot {
+    pub format: ffi::AVPixelFormat,
+    pub sw_format: ffi::AVPixelFormat,
+    pub width: i32,
+    pub height: i32,
+    pub device_type: ffi::AVHWDeviceType,
+    pub frames_data_addr: usize,
+    pub device_data_addr: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PlaceboRouteSnapshot<'a> {
+    pub output_key: OutputPoolKey,
+    pub hw_device_type: ffi::AVHWDeviceType,
+    pub hw_device_addr: Option<usize>,
+    pub pool_frames_addr: Option<usize>,
+    pub enc_name: &'a str,
+    pub enc_width: i32,
+    pub enc_height: i32,
+    pub enc_pix_fmt: ffi::AVPixelFormat,
+    pub enc_device_addr: Option<usize>,
+    pub enc_frames: Option<FramesCtxSnapshot>,
+}
+
+/// Pure route-agreement validator asserting that the typed output pool, active
+/// hardware device, `AVHWFramesContext`, and encoder (`enc_name`, dimensions,
+/// `pix_fmt`, device/frames bindings) all agree before admitting or reusing a
+/// direct `libplacebo` encode route.
+pub(crate) fn verify_placebo_route_snapshot(s: &PlaceboRouteSnapshot<'_>) -> Result<(), String> {
+    validate_output_pool_sw_format(s.output_key.kind, s.output_key.sw_format)?;
+    if s.output_key.width <= 0 || s.output_key.height <= 0 {
+        return Err(format!(
+            "placebo output pool has invalid dimensions {}x{}",
+            s.output_key.width, s.output_key.height
+        ));
+    }
+    if !encoder_name_matches_pool_kind(s.output_key.kind, s.enc_name) {
+        return Err(format!(
+            "placebo output pool kind '{}' does not match encoder '{}'",
+            s.output_key.kind.as_str(),
+            s.enc_name
+        ));
+    }
+    if s.enc_width != s.output_key.width || s.enc_height != s.output_key.height {
+        return Err(format!(
+            "placebo encoder dimensions {}x{} disagree with {} output pool {}x{}",
+            s.enc_width,
+            s.enc_height,
+            s.output_key.kind.as_str(),
+            s.output_key.width,
+            s.output_key.height
+        ));
+    }
+    let expected_pix_fmt = s.output_key.encoder_pix_fmt();
+    if s.enc_pix_fmt != expected_pix_fmt {
+        return Err(format!(
+            "placebo encoder pix_fmt {} disagrees with {} output pool expected pix_fmt {}",
+            s.enc_pix_fmt as i32,
+            s.output_key.kind.as_str(),
+            expected_pix_fmt as i32
+        ));
+    }
+
+    if s.output_key.kind.is_hardware() {
+        let expected_dev_type = s.output_key.hw_device_type();
+        if s.hw_device_type != expected_dev_type {
+            return Err(format!(
+                "placebo {} output pool requires hw_device_type {}, got {}",
+                s.output_key.kind.as_str(),
+                expected_dev_type as i32,
+                s.hw_device_type as i32
+            ));
+        }
+        let Some(hw_addr) = s.hw_device_addr else {
+            return Err(format!(
+                "placebo {} output pool missing active hw_device_ctx",
+                s.output_key.kind.as_str()
+            ));
+        };
+        if s.enc_device_addr != Some(hw_addr) {
+            return Err(format!(
+                "placebo {} encoder hw_device_ctx does not match active helper device",
+                s.output_key.kind.as_str()
+            ));
+        }
+        let Some(pool_addr) = s.pool_frames_addr else {
+            return Err(format!(
+                "placebo {} output pool missing AVHWFramesContext",
+                s.output_key.kind.as_str()
+            ));
+        };
+        let Some(fc) = s.enc_frames else {
+            return Err(format!(
+                "placebo {} encoder missing AVHWFramesContext",
+                s.output_key.kind.as_str()
+            ));
+        };
+        if fc.frames_data_addr != pool_addr {
+            return Err(format!(
+                "placebo {} encoder AVHWFramesContext does not match active output pool",
+                s.output_key.kind.as_str()
+            ));
+        }
+        if fc.format != expected_pix_fmt {
+            return Err(format!(
+                "placebo {} AVHWFramesContext format {} disagrees with expected {}",
+                s.output_key.kind.as_str(),
+                fc.format as i32,
+                expected_pix_fmt as i32
+            ));
+        }
+        if fc.sw_format != s.output_key.sw_format {
+            return Err(format!(
+                "placebo {} AVHWFramesContext sw_format {} disagrees with expected {}",
+                s.output_key.kind.as_str(),
+                fc.sw_format as i32,
+                s.output_key.sw_format as i32
+            ));
+        }
+        if fc.width != s.output_key.width || fc.height != s.output_key.height {
+            return Err(format!(
+                "placebo {} AVHWFramesContext dimensions {}x{} disagree with pool {}x{}",
+                s.output_key.kind.as_str(),
+                fc.width,
+                fc.height,
+                s.output_key.width,
+                s.output_key.height
+            ));
+        }
+        if fc.device_type != expected_dev_type {
+            return Err(format!(
+                "placebo {} AVHWFramesContext device type {} disagrees with expected {}",
+                s.output_key.kind.as_str(),
+                fc.device_type as i32,
+                expected_dev_type as i32
+            ));
+        }
+        if fc.device_data_addr != Some(hw_addr) {
+            return Err(format!(
+                "placebo {} AVHWFramesContext device does not match active helper device",
+                s.output_key.kind.as_str()
+            ));
+        }
+    } else if s.pool_frames_addr.is_some()
+        || s.enc_frames.is_some()
+        || s.enc_device_addr.is_some()
+    {
+        return Err(
+            "placebo software output pool must not attach hw_frames_ctx or hw_device_ctx to encoder"
+                .to_string(),
+        );
+    }
+
+    Ok(())
+}
+
+/// Inspects a live `AVCodecContext` and `PersistentHwState` to verify that
+/// frames, device, output pool, and encoder strictly agree on `output_key`.
+pub(crate) unsafe fn verify_placebo_codec_ctx_agreement(
+    output_key: &OutputPoolKey,
+    hw: &PersistentHwState,
+    enc_name: &str,
+    enc_ctx: *const ffi::AVCodecContext,
+) -> Result<(), String> {
+    if enc_ctx.is_null() {
+        return Err("placebo route verification received null AVCodecContext".to_string());
+    }
+    let enc_frames = if !(*enc_ctx).hw_frames_ctx.is_null() {
+        let fref = (*enc_ctx).hw_frames_ctx;
+        if (*fref).data.is_null() {
+            return Err("encoder hw_frames_ctx has null data pointer".to_string());
+        }
+        let fc = (*fref).data as *const ffi::AVHWFramesContext;
+        if (*fc).device_ctx.is_null() {
+            return Err("encoder AVHWFramesContext has null device_ctx".to_string());
+        }
+        let dev_addr = if !(*fc).device_ref.is_null() && !(*(*fc).device_ref).data.is_null() {
+            Some((*(*fc).device_ref).data as usize)
+        } else {
+            Some((*fc).device_ctx as usize)
+        };
+        Some(FramesCtxSnapshot {
+            format: (*fc).format,
+            sw_format: (*fc).sw_format,
+            width: (*fc).width,
+            height: (*fc).height,
+            device_type: (*(*fc).device_ctx).type_,
+            frames_data_addr: (*fref).data as usize,
+            device_data_addr: dev_addr,
+        })
+    } else {
+        None
+    };
+
+    let enc_device_addr = if !(*enc_ctx).hw_device_ctx.is_null()
+        && !(*(*enc_ctx).hw_device_ctx).data.is_null()
+    {
+        Some((*(*enc_ctx).hw_device_ctx).data as usize)
+    } else {
+        None
+    };
+
+    hw.verify_active_pl_output_pool(output_key, enc_frames.map(|f| f.frames_data_addr))?;
+
+    let pool_frames_addr = hw
+        .pl_output_pool
+        .borrow()
+        .as_ref()
+        .and_then(|p| p.hw_frames_ctx())
+        .map(|r| r.data_addr());
+    let hw_device_addr = hw.hw_device_ctx.as_ref().map(|r| r.data_addr());
+
+    verify_placebo_route_snapshot(&PlaceboRouteSnapshot {
+        output_key: *output_key,
+        hw_device_type: hw.hw_device_type,
+        hw_device_addr,
+        pool_frames_addr,
+        enc_name,
+        enc_width: (*enc_ctx).width,
+        enc_height: (*enc_ctx).height,
+        enc_pix_fmt: (*enc_ctx).pix_fmt,
+        enc_device_addr,
+        enc_frames,
+    })
 }
 
 /// Pure eligibility predicate determining whether `job` can bypass
@@ -307,16 +574,14 @@ pub(super) struct VideoEncPipe<'a> {
     hw: &'a PersistentHwState,
     owned_graph: Option<AvFilterGraph>,
     init_dec_frames_epoch: u64,
+    init_pl_output_pool_epoch: u64,
     pub(super) src_ctx: *mut ffi::AVFilterContext,
     sink_ctx: *mut ffi::AVFilterContext,
     pub(super) filter_failed: bool,
     use_direct_placebo: bool,
     placebo_req: RenderRequest,
-    placebo_dst_w: i32,
-    placebo_dst_h: i32,
-    placebo_dst_sw_fmt: ffi::AVPixelFormat,
+    placebo_output_key: Option<OutputPoolKey>,
     placebo_dst_sar: ffi::AVRational,
-    placebo_dst_is_vaapi: bool,
     placebo_bmp_cache: GpuBitmapOverlayCache,
     placebo_ass: Option<AssOverlayRenderer>,
     src_tb: ffi::AVRational,
@@ -347,16 +612,14 @@ impl<'a> VideoEncPipe<'a> {
             hw,
             owned_graph: None,
             init_dec_frames_epoch: 0,
+            init_pl_output_pool_epoch: 0,
             src_ctx: ptr::null_mut(),
             sink_ctx: ptr::null_mut(),
             filter_failed: false,
             use_direct_placebo: false,
             placebo_req: RenderRequest::default(),
-            placebo_dst_w: 0,
-            placebo_dst_h: 0,
-            placebo_dst_sw_fmt: ffi::AV_PIX_FMT_NONE,
+            placebo_output_key: None,
             placebo_dst_sar: rational(1, 1),
-            placebo_dst_is_vaapi: false,
             placebo_bmp_cache: GpuBitmapOverlayCache::new(),
             placebo_ass: None,
             src_tb: rational(0, 1),
@@ -391,10 +654,47 @@ impl<'a> VideoEncPipe<'a> {
         placebo: CachedPlaceboVideoState,
         mut enc_ctx: AvCodecCtx,
         dec_frames_epoch: u64,
+        pl_output_pool_epoch: u64,
         venc_last_internal_pts: i64,
         venc_name: &'static str,
         venc_use_hw: bool,
-    ) {
+    ) -> Result<(), String> {
+        let want_kind = OutputPoolKind::from_encode_backend(&job.encode_backend).ok_or_else(|| {
+            format!(
+                "cannot reuse cached session for unsupported encode_backend '{}'",
+                job.encode_backend
+            )
+        })?;
+        if placebo.output_key.kind != want_kind {
+            return Err(format!(
+                "cached session output pool kind '{}' disagrees with job encode_backend '{}'",
+                placebo.output_key.kind.as_str(),
+                job.encode_backend
+            ));
+        }
+        if venc_use_hw != placebo.output_key.kind.is_hardware() {
+            return Err(format!(
+                "cached session venc_use_hw={} disagrees with output pool kind '{}'",
+                venc_use_hw,
+                placebo.output_key.kind.as_str()
+            ));
+        }
+        if pl_output_pool_epoch != self.hw.pl_output_pool_epoch() {
+            return Err(format!(
+                "cached session output pool epoch {} is stale (current {})",
+                pl_output_pool_epoch,
+                self.hw.pl_output_pool_epoch()
+            ));
+        }
+        unsafe {
+            verify_placebo_codec_ctx_agreement(
+                &placebo.output_key,
+                self.hw,
+                venc_name,
+                enc_ctx.as_ptr(),
+            )?;
+        }
+
         let nopts = av_nopts();
         // Non-blocking drain of any leftover ready packets from the prior seek.
         if let Some(mut tmp_pkt) = AvPacket::alloc() {
@@ -421,14 +721,12 @@ impl<'a> VideoEncPipe<'a> {
         self.sink_ctx = ptr::null_mut();
         self.owned_graph = None;
         self.init_dec_frames_epoch = dec_frames_epoch;
+        self.init_pl_output_pool_epoch = pl_output_pool_epoch;
         self.filter_failed = false;
         self.use_direct_placebo = true;
         self.placebo_req = placebo.req;
-        self.placebo_dst_w = placebo.dst_w;
-        self.placebo_dst_h = placebo.dst_h;
-        self.placebo_dst_sw_fmt = placebo.dst_sw_fmt;
+        self.placebo_output_key = Some(placebo.output_key);
         self.placebo_dst_sar = placebo.dst_sar;
-        self.placebo_dst_is_vaapi = placebo.dst_is_hw;
         self.placebo_bmp_cache.clear();
         self.placebo_ass = placebo.ass;
         self.src_tb = unsafe { (*in_vstream).time_base };
@@ -448,27 +746,36 @@ impl<'a> VideoEncPipe<'a> {
         self.next_chunk_flush_us = nopts;
         self.has_unflushed_video = false;
         self.hw.flush_placebo_cache();
+        Ok(())
     }
 
+    #[allow(clippy::type_complexity)]
     pub(super) fn take_for_session(
         &mut self,
-    ) -> Option<(CachedPlaceboVideoState, AvCodecCtx, u64, i64, &'static str, bool)> {
+    ) -> Option<(
+        CachedPlaceboVideoState,
+        AvCodecCtx,
+        u64,
+        u64,
+        i64,
+        &'static str,
+        bool,
+    )> {
         if !self.initialized
             || !self.use_direct_placebo
             || self.filter_failed
             || self.enc_drained
             || self.hw.dec_frames_epoch() != self.init_dec_frames_epoch
+            || self.hw.pl_output_pool_epoch() != self.init_pl_output_pool_epoch
         {
             return None;
         }
+        let output_key = self.placebo_output_key.take()?;
         let enc_ctx = self.enc_ctx.take()?;
         let placebo = CachedPlaceboVideoState {
             req: self.placebo_req,
-            dst_w: self.placebo_dst_w,
-            dst_h: self.placebo_dst_h,
-            dst_sw_fmt: self.placebo_dst_sw_fmt,
+            output_key,
             dst_sar: self.placebo_dst_sar,
-            dst_is_hw: self.placebo_dst_is_vaapi,
             ass: self.placebo_ass.take(),
         };
         self.placebo_bmp_cache.clear();
@@ -480,6 +787,7 @@ impl<'a> VideoEncPipe<'a> {
             placebo,
             enc_ctx,
             self.init_dec_frames_epoch,
+            self.init_pl_output_pool_epoch,
             self.enc_last_internal_pts,
             self.enc_name,
             self.enc_use_hw,
@@ -625,33 +933,46 @@ impl<'a> VideoEncPipe<'a> {
             rational(1, 1)
         };
 
+        let mut placebo_output_key: Option<OutputPoolKey> = None;
         let mut placebo_hw_frames: Option<AvBufferRef> = None;
         let mut direct_placebo_active = false;
         if want_direct_placebo && direct_out_w > 0 && direct_out_h > 0 {
-            if use_hw_encode {
-                let pool_res = if job.encode_backend.eq_ignore_ascii_case("cuda")
-                    || job.encode_backend.eq_ignore_ascii_case("nvenc")
-                {
-                    self.hw
-                        .ensure_cuda_output_pool(direct_sw_fmt, direct_out_w, direct_out_h, 16)
-                } else {
-                    self.hw
-                        .ensure_vaapi_output_pool(direct_sw_fmt, direct_out_w, direct_out_h, 16)
-                };
-                match pool_res {
-                    Ok(frames_ref) => {
-                        placebo_hw_frames = Some(frames_ref);
-                        direct_placebo_active = true;
-                    }
-                    Err(err) => {
+            match resolve_placebo_output_key(
+                &job.encode_backend,
+                direct_sw_fmt,
+                direct_out_w,
+                direct_out_h,
+            ) {
+                Ok(output_key) => {
+                    if output_key.kind.is_hardware() != use_hw_encode {
                         eprintln!(
-                            "goby-gpu-helper: direct libplacebo HW output pool failed ({}); falling back to avfilter",
-                            err
+                            "goby-gpu-helper: direct libplacebo pool kind '{}' disagrees with use_hw_encode={}; falling back to avfilter",
+                            output_key.kind.as_str(),
+                            use_hw_encode
                         );
+                    } else {
+                        match self.hw.ensure_placebo_output_pool(output_key, 16) {
+                            Ok(frames_ref) => {
+                                placebo_output_key = Some(output_key);
+                                placebo_hw_frames = frames_ref;
+                                direct_placebo_active = true;
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "goby-gpu-helper: direct libplacebo {} output pool failed ({}); falling back to avfilter",
+                                    output_key.kind.as_str(),
+                                    err
+                                );
+                            }
+                        }
                     }
                 }
-            } else {
-                direct_placebo_active = true;
+                Err(err) => {
+                    eprintln!(
+                        "goby-gpu-helper: direct libplacebo output key invalid ({}); falling back to avfilter",
+                        err
+                    );
+                }
             }
         }
 
@@ -677,12 +998,20 @@ impl<'a> VideoEncPipe<'a> {
                         err
                     );
                     direct_placebo_active = false;
+                    placebo_output_key = None;
                     placebo_hw_frames = None;
                 }
             }
         }
 
         if direct_placebo_active {
+            let output_key = placebo_output_key.ok_or_else(|| {
+                JobResult::error(
+                    "video_enc_init_failed",
+                    true,
+                    "direct libplacebo active without typed OutputPoolKey",
+                )
+            })?;
             self.owned_graph = None;
             self.src_ctx = ptr::null_mut();
             self.sink_ctx = ptr::null_mut();
@@ -692,16 +1021,15 @@ impl<'a> VideoEncPipe<'a> {
                 preserve_hdr,
                 deinterlace: job.source_interlaced,
             };
-            self.placebo_dst_w = direct_out_w;
-            self.placebo_dst_h = direct_out_h;
-            self.placebo_dst_sw_fmt = direct_sw_fmt;
+            self.placebo_output_key = Some(output_key);
+            self.init_pl_output_pool_epoch = self.hw.pl_output_pool_epoch();
             self.placebo_dst_sar = direct_sar;
-            self.placebo_dst_is_vaapi = use_hw_encode;
             self.placebo_bmp_cache.clear();
             self.placebo_ass = placebo_ass_renderer;
             self.hw.flush_placebo_cache();
         } else {
             self.use_direct_placebo = false;
+            self.placebo_output_key = None;
             self.placebo_bmp_cache.clear();
             self.placebo_ass = None;
 
@@ -764,30 +1092,38 @@ impl<'a> VideoEncPipe<'a> {
             JobResult::error("oom", false, "failed to alloc video encoder context")
         })?;
 
+        let direct_output_key = if self.use_direct_placebo {
+            Some(self.placebo_output_key.ok_or_else(|| {
+                JobResult::error(
+                    "video_enc_init_failed",
+                    true,
+                    "direct libplacebo active without typed OutputPoolKey",
+                )
+            })?)
+        } else {
+            None
+        };
+
         unsafe {
             let ctx = enc_ctx.as_mut_ptr();
-            let (enc_w, enc_h, enc_pix_fmt, enc_sar, sink_fr) = if self.use_direct_placebo {
-                let pix_fmt = if self.placebo_dst_is_vaapi {
-                    ffi::AV_PIX_FMT_VAAPI
+            let (enc_w, enc_h, enc_pix_fmt, enc_sar, sink_fr) =
+                if let Some(output_key) = direct_output_key {
+                    (
+                        output_key.width,
+                        output_key.height,
+                        output_key.encoder_pix_fmt(),
+                        self.placebo_dst_sar,
+                        rational(0, 1),
+                    )
                 } else {
-                    self.placebo_dst_sw_fmt
+                    (
+                        ffi::av_buffersink_get_w(self.sink_ctx),
+                        ffi::av_buffersink_get_h(self.sink_ctx),
+                        ffi::av_buffersink_get_format(self.sink_ctx) as ffi::AVPixelFormat,
+                        ffi::av_buffersink_get_sample_aspect_ratio(self.sink_ctx),
+                        ffi::av_buffersink_get_frame_rate(self.sink_ctx),
+                    )
                 };
-                (
-                    self.placebo_dst_w,
-                    self.placebo_dst_h,
-                    pix_fmt,
-                    self.placebo_dst_sar,
-                    rational(0, 1),
-                )
-            } else {
-                (
-                    ffi::av_buffersink_get_w(self.sink_ctx),
-                    ffi::av_buffersink_get_h(self.sink_ctx),
-                    ffi::av_buffersink_get_format(self.sink_ctx) as ffi::AVPixelFormat,
-                    ffi::av_buffersink_get_sample_aspect_ratio(self.sink_ctx),
-                    ffi::av_buffersink_get_frame_rate(self.sink_ctx),
-                )
-            };
             (*ctx).width = enc_w;
             (*ctx).height = enc_h;
             (*ctx).pix_fmt = enc_pix_fmt;
@@ -860,6 +1196,14 @@ impl<'a> VideoEncPipe<'a> {
                 if let Some(ref dev_ctx) = self.hw.hw_device_ctx {
                     (*ctx).hw_device_ctx = ffi::av_buffer_ref(dev_ctx.as_ptr());
                 }
+            }
+        }
+
+        if let Some(output_key) = direct_output_key {
+            if let Err(err) = unsafe {
+                verify_placebo_codec_ctx_agreement(&output_key, self.hw, enc_name, enc_ctx.as_ptr())
+            } {
+                return Err(JobResult::error("video_enc_init_failed", true, err));
             }
         }
 
@@ -1248,7 +1592,6 @@ impl<'a> VideoEncPipe<'a> {
         sub_burner: Option<&BitmapSubtitleBurner>,
         in_frame: *mut ffi::AVFrame,
         frame_us: i64,
-        filt_frame: *mut ffi::AVFrame,
         enc_pkt: *mut ffi::AVPacket,
         target_start_us: i64,
         rel_origin_set: &mut bool,
@@ -1265,6 +1608,14 @@ impl<'a> VideoEncPipe<'a> {
                 "filter_failed",
                 true,
                 "direct libplacebo context unavailable",
+            ));
+        };
+        let Some(output_key) = self.placebo_output_key else {
+            self.filter_failed = true;
+            return Err(JobResult::error(
+                "filter_failed",
+                true,
+                "direct libplacebo output pool key not initialized",
             ));
         };
 
@@ -1297,112 +1648,87 @@ impl<'a> VideoEncPipe<'a> {
             job.start_ms.max(0)
         };
 
-        let eerr = if self.placebo_dst_is_vaapi {
-            let mut hw_dst = match self.hw.alloc_placebo_vaapi_output_frame() {
-                Ok(f) => f,
-                Err(err) => {
-                    self.filter_failed = true;
-                    return Err(JobResult::error("filter_failed", true, err));
+        let expected_frames_addr = if output_key.kind.is_hardware() {
+            let enc_ptr = self
+                .enc_ctx
+                .as_ref()
+                .map(|c| c.as_ptr())
+                .unwrap_or(ptr::null());
+            let addr = unsafe {
+                if !enc_ptr.is_null()
+                    && !(*enc_ptr).hw_frames_ctx.is_null()
+                    && !(*(*enc_ptr).hw_frames_ctx).data.is_null()
+                {
+                    Some((*(*enc_ptr).hw_frames_ctx).data as usize)
+                } else {
+                    None
                 }
             };
-            let dst_ptr = hw_dst.as_mut_ptr();
-            unsafe {
-                (*dst_ptr).pts = (*in_frame).pts;
-                (*dst_ptr).sample_aspect_ratio = self.placebo_dst_sar;
-                if self.placebo_req.preserve_hdr {
-                    stamp_preserve_hdr_color(job, in_frame, dst_ptr);
-                }
-            }
-            let bmp_opt = if has_bmp {
-                Some(&mut self.placebo_bmp_cache)
-            } else {
-                None
-            };
-            if let Err(err) = unsafe {
-                goby_placebo::render_frame_with_overlays(
-                    pl_ctx,
-                    in_frame,
-                    dst_ptr,
-                    &self.placebo_req,
-                    bmp_opt,
-                    self.placebo_ass.as_mut(),
-                    frame_ms,
-                )
-            } {
-                self.filter_failed = true;
-                return Err(JobResult::error("filter_failed", true, err));
-            }
-            self.encode_and_mux_frame(
-                job,
-                ofmt,
-                dst_ptr,
-                self.src_tb,
-                enc_pkt,
-                target_start_us,
-                rel_origin_set,
-                rel_origin_us,
-                reached_end,
-                cancel,
-            )
-        } else {
-            let alloc_rc = unsafe {
-                ffi::av_frame_unref(filt_frame);
-                (*filt_frame).format = self.placebo_dst_sw_fmt as c_int;
-                (*filt_frame).width = self.placebo_dst_w;
-                (*filt_frame).height = self.placebo_dst_h;
-                (*filt_frame).sample_aspect_ratio = self.placebo_dst_sar;
-                ffi::av_frame_get_buffer(filt_frame, 32)
-            };
-            if alloc_rc < 0 {
+            if addr.is_none() {
                 self.filter_failed = true;
                 return Err(JobResult::error(
-                    "oom",
-                    false,
+                    "filter_failed",
+                    true,
                     format!(
-                        "av_frame_get_buffer for placebo output failed: {}",
-                        av_err_string(alloc_rc)
+                        "{} encoder missing AVHWFramesContext for direct libplacebo output",
+                        output_key.kind.as_str()
                     ),
                 ));
             }
-            unsafe {
-                (*filt_frame).pts = (*in_frame).pts;
-                if self.placebo_req.preserve_hdr {
-                    stamp_preserve_hdr_color(job, in_frame, filt_frame);
-                }
-            }
-            let bmp_opt = if has_bmp {
-                Some(&mut self.placebo_bmp_cache)
-            } else {
-                None
-            };
-            if let Err(err) = unsafe {
-                goby_placebo::render_frame_with_overlays(
-                    pl_ctx,
-                    in_frame,
-                    filt_frame,
-                    &self.placebo_req,
-                    bmp_opt,
-                    self.placebo_ass.as_mut(),
-                    frame_ms,
-                )
-            } {
-                unsafe { ffi::av_frame_unref(filt_frame) };
+            addr
+        } else {
+            None
+        };
+
+        let mut dst_frame = match self
+            .hw
+            .alloc_placebo_output_frame(&output_key, expected_frames_addr)
+        {
+            Ok(f) => f,
+            Err(err) => {
                 self.filter_failed = true;
                 return Err(JobResult::error("filter_failed", true, err));
             }
-            self.encode_and_mux_frame(
-                job,
-                ofmt,
-                filt_frame,
-                self.src_tb,
-                enc_pkt,
-                target_start_us,
-                rel_origin_set,
-                rel_origin_us,
-                reached_end,
-                cancel,
-            )
         };
+        let dst_ptr = dst_frame.as_mut_ptr();
+        unsafe {
+            (*dst_ptr).pts = (*in_frame).pts;
+            (*dst_ptr).sample_aspect_ratio = self.placebo_dst_sar;
+            if self.placebo_req.preserve_hdr {
+                stamp_preserve_hdr_color(job, in_frame, dst_ptr);
+            }
+        }
+        let bmp_opt = if has_bmp {
+            Some(&mut self.placebo_bmp_cache)
+        } else {
+            None
+        };
+        if let Err(err) = unsafe {
+            goby_placebo::render_frame_with_overlays(
+                pl_ctx,
+                in_frame,
+                dst_ptr,
+                &self.placebo_req,
+                bmp_opt,
+                self.placebo_ass.as_mut(),
+                frame_ms,
+            )
+        } {
+            self.filter_failed = true;
+            return Err(JobResult::error("filter_failed", true, err));
+        }
+        let eerr = self.encode_and_mux_frame(
+            job,
+            ofmt,
+            dst_ptr,
+            self.src_tb,
+            enc_pkt,
+            target_start_us,
+            rel_origin_set,
+            rel_origin_us,
+            reached_end,
+            cancel,
+        );
 
         if eerr < 0 {
             if cancel.is_canceled_or_shutdown() {
@@ -1443,7 +1769,6 @@ impl<'a> VideoEncPipe<'a> {
                 sub_burner,
                 in_frame,
                 frame_us,
-                filt_frame,
                 enc_pkt,
                 target_start_us,
                 rel_origin_set,
@@ -1543,6 +1868,7 @@ impl Drop for VideoEncPipe<'_> {
         self.owned_graph = None;
         self.placebo_ass = None;
         self.placebo_bmp_cache.clear();
+        self.placebo_output_key = None;
         self.src_ctx = ptr::null_mut();
         self.sink_ctx = ptr::null_mut();
         self.enc_ctx = None;
@@ -1839,5 +2165,322 @@ mod tests {
             true,
             &cuda_job
         ));
+    }
+
+    #[test]
+    fn placebo_route_snapshot_enforces_typed_cuda_vaapi_and_software_agreement() {
+        // 1. Valid CUDA/NVENC control (8-bit NV12 and 10-bit P010LE).
+        let cuda_key = resolve_placebo_output_key("nvenc", ffi::AV_PIX_FMT_NV12, 1920, 1080)
+            .expect("resolve cuda output key");
+        assert_eq!(cuda_key.kind, OutputPoolKind::Cuda);
+        assert_eq!(cuda_key.encoder_pix_fmt(), ffi::AV_PIX_FMT_CUDA);
+
+        let cuda_valid = PlaceboRouteSnapshot {
+            output_key: cuda_key,
+            hw_device_type: ffi::AV_HWDEVICE_TYPE_CUDA,
+            hw_device_addr: Some(0x1000),
+            pool_frames_addr: Some(0x2000),
+            enc_name: "h264_nvenc",
+            enc_width: 1920,
+            enc_height: 1080,
+            enc_pix_fmt: ffi::AV_PIX_FMT_CUDA,
+            enc_device_addr: Some(0x1000),
+            enc_frames: Some(FramesCtxSnapshot {
+                format: ffi::AV_PIX_FMT_CUDA,
+                sw_format: ffi::AV_PIX_FMT_NV12,
+                width: 1920,
+                height: 1080,
+                device_type: ffi::AV_HWDEVICE_TYPE_CUDA,
+                frames_data_addr: 0x2000,
+                device_data_addr: Some(0x1000),
+            }),
+        };
+        assert!(verify_placebo_route_snapshot(&cuda_valid).is_ok());
+
+        // Wave 0 regression witness: CUDA pool paired with AV_PIX_FMT_VAAPI must be rejected!
+        let mut cuda_with_vaapi_pixfmt = cuda_valid;
+        cuda_with_vaapi_pixfmt.enc_pix_fmt = ffi::AV_PIX_FMT_VAAPI;
+        let err = verify_placebo_route_snapshot(&cuda_with_vaapi_pixfmt)
+            .expect_err("CUDA pool + AV_PIX_FMT_VAAPI must be rejected");
+        assert!(err.contains("pix_fmt"));
+
+        // Mismatched encoder backend name (CUDA pool + h264_vaapi / libx264).
+        let mut cuda_with_vaapi_enc = cuda_valid;
+        cuda_with_vaapi_enc.enc_name = "h264_vaapi";
+        assert!(verify_placebo_route_snapshot(&cuda_with_vaapi_enc).is_err());
+
+        let mut cuda_with_sw_enc = cuda_valid;
+        cuda_with_sw_enc.enc_name = "libx264";
+        assert!(verify_placebo_route_snapshot(&cuda_with_sw_enc).is_err());
+
+        // Mismatched active device type (VAAPI device for CUDA pool).
+        let mut cuda_on_vaapi_dev = cuda_valid;
+        cuda_on_vaapi_dev.hw_device_type = ffi::AV_HWDEVICE_TYPE_VAAPI;
+        assert!(verify_placebo_route_snapshot(&cuda_on_vaapi_dev).is_err());
+
+        // Mismatched pool vs encoder AVHWFramesContext pointer (e.g., stale pool across reuse).
+        let mut cuda_stale_pool = cuda_valid;
+        cuda_stale_pool.pool_frames_addr = Some(0x3000);
+        assert!(verify_placebo_route_snapshot(&cuda_stale_pool).is_err());
+
+        // Mismatched AVHWFramesContext internal format / sw_format / device pointer.
+        let mut cuda_bad_frames_fmt = cuda_valid;
+        cuda_bad_frames_fmt.enc_frames.as_mut().unwrap().format = ffi::AV_PIX_FMT_VAAPI;
+        assert!(verify_placebo_route_snapshot(&cuda_bad_frames_fmt).is_err());
+
+        let mut cuda_bad_frames_sw = cuda_valid;
+        cuda_bad_frames_sw.enc_frames.as_mut().unwrap().sw_format = ffi::AV_PIX_FMT_P010LE;
+        assert!(verify_placebo_route_snapshot(&cuda_bad_frames_sw).is_err());
+
+        let mut cuda_bad_enc_dev = cuda_valid;
+        cuda_bad_enc_dev.enc_device_addr = Some(0x9999);
+        assert!(verify_placebo_route_snapshot(&cuda_bad_enc_dev).is_err());
+
+        // 2. Valid VA-API control (10-bit P010LE) and CUDA pix_fmt rejection.
+        let vaapi_key = resolve_placebo_output_key("vaapi", ffi::AV_PIX_FMT_P010LE, 3840, 2160)
+            .expect("resolve vaapi output key");
+        assert_eq!(vaapi_key.kind, OutputPoolKind::Vaapi);
+        assert_eq!(vaapi_key.encoder_pix_fmt(), ffi::AV_PIX_FMT_VAAPI);
+
+        let vaapi_valid = PlaceboRouteSnapshot {
+            output_key: vaapi_key,
+            hw_device_type: ffi::AV_HWDEVICE_TYPE_VAAPI,
+            hw_device_addr: Some(0x4000),
+            pool_frames_addr: Some(0x5000),
+            enc_name: "hevc_vaapi",
+            enc_width: 3840,
+            enc_height: 2160,
+            enc_pix_fmt: ffi::AV_PIX_FMT_VAAPI,
+            enc_device_addr: Some(0x4000),
+            enc_frames: Some(FramesCtxSnapshot {
+                format: ffi::AV_PIX_FMT_VAAPI,
+                sw_format: ffi::AV_PIX_FMT_P010LE,
+                width: 3840,
+                height: 2160,
+                device_type: ffi::AV_HWDEVICE_TYPE_VAAPI,
+                frames_data_addr: 0x5000,
+                device_data_addr: Some(0x4000),
+            }),
+        };
+        assert!(verify_placebo_route_snapshot(&vaapi_valid).is_ok());
+
+        let mut vaapi_with_cuda_pixfmt = vaapi_valid;
+        vaapi_with_cuda_pixfmt.enc_pix_fmt = ffi::AV_PIX_FMT_CUDA;
+        assert!(verify_placebo_route_snapshot(&vaapi_with_cuda_pixfmt).is_err());
+
+        // 3. Valid Software control (both on software-only helper and on a VAAPI-warm helper
+        // running HW-decode -> direct placebo -> software encode).
+        let sw_key = resolve_placebo_output_key("software", ffi::AV_PIX_FMT_YUV420P, 1280, 720)
+            .expect("resolve software output key");
+        assert_eq!(sw_key.kind, OutputPoolKind::Software);
+        assert_eq!(sw_key.encoder_pix_fmt(), ffi::AV_PIX_FMT_YUV420P);
+
+        let sw_valid = PlaceboRouteSnapshot {
+            output_key: sw_key,
+            hw_device_type: ffi::AV_HWDEVICE_TYPE_VAAPI,
+            hw_device_addr: Some(0x4000),
+            pool_frames_addr: None,
+            enc_name: "libx264",
+            enc_width: 1280,
+            enc_height: 720,
+            enc_pix_fmt: ffi::AV_PIX_FMT_YUV420P,
+            enc_device_addr: None,
+            enc_frames: None,
+        };
+        assert!(verify_placebo_route_snapshot(&sw_valid).is_ok());
+
+        // Software pool must reject HW pix_fmt or attached HW frames/device.
+        let mut sw_with_hw_pixfmt = sw_valid;
+        sw_with_hw_pixfmt.enc_pix_fmt = ffi::AV_PIX_FMT_VAAPI;
+        assert!(verify_placebo_route_snapshot(&sw_with_hw_pixfmt).is_err());
+
+        let mut sw_with_hw_dev = sw_valid;
+        sw_with_hw_dev.enc_device_addr = Some(0x4000);
+        assert!(verify_placebo_route_snapshot(&sw_with_hw_dev).is_err());
+
+        let mut sw_with_hw_enc = sw_valid;
+        sw_with_hw_enc.enc_name = "h264_nvenc";
+        assert!(verify_placebo_route_snapshot(&sw_with_hw_enc).is_err());
+
+        // Unsupported backends / illegal sw_format must fail resolve_placebo_output_key.
+        assert!(resolve_placebo_output_key("qsv", ffi::AV_PIX_FMT_NV12, 1280, 720).is_err());
+        assert!(resolve_placebo_output_key("cuda", ffi::AV_PIX_FMT_YUV420P, 1280, 720).is_err());
+        assert!(resolve_placebo_output_key("software", ffi::AV_PIX_FMT_CUDA, 1280, 720).is_err());
+    }
+
+    #[test]
+    fn placebo_codec_ctx_and_session_reuse_reject_mismatched_pool_and_pix_fmt() {
+        let codec = ["mpeg4", "libx264"].iter().find_map(|name| {
+            let c = to_cstring(name)?;
+            let p = unsafe { ffi::avcodec_find_encoder_by_name(c.as_ptr()) };
+            if p.is_null() {
+                None
+            } else {
+                Some((*name, p))
+            }
+        });
+        let Some((enc_name, enc)) = codec else {
+            return;
+        };
+
+        let hw = PersistentHwState::software_only();
+        let sw_key = OutputPoolKey::software(ffi::AV_PIX_FMT_YUV420P, 64, 64);
+        hw.ensure_placebo_output_pool(sw_key, 4)
+            .expect("ensure software output pool");
+        let pool_epoch = hw.pl_output_pool_epoch();
+
+        let make_enc_ctx = |pix_fmt: ffi::AVPixelFormat, w: i32, h: i32| {
+            let mut ctx = AvCodecCtx::alloc(enc).expect("alloc enc ctx");
+            unsafe {
+                let ep = ctx.as_mut_ptr();
+                (*ep).width = w;
+                (*ep).height = h;
+                (*ep).pix_fmt = pix_fmt;
+                (*ep).time_base = rational(1, 25);
+                (*ep).framerate = rational(25, 1);
+            }
+            ctx
+        };
+
+        // Valid control passes live AVCodecContext agreement check.
+        let good_ctx = make_enc_ctx(ffi::AV_PIX_FMT_YUV420P, 64, 64);
+        assert!(unsafe {
+            verify_placebo_codec_ctx_agreement(&sw_key, &hw, enc_name, good_ctx.as_ptr())
+        }
+        .is_ok());
+
+        // Mismatched encoder pix_fmt (VAAPI or CUDA on software pool) is rejected.
+        let bad_vaapi_ctx = make_enc_ctx(ffi::AV_PIX_FMT_VAAPI, 64, 64);
+        assert!(unsafe {
+            verify_placebo_codec_ctx_agreement(&sw_key, &hw, enc_name, bad_vaapi_ctx.as_ptr())
+        }
+        .is_err());
+
+        let bad_cuda_ctx = make_enc_ctx(ffi::AV_PIX_FMT_CUDA, 64, 64);
+        assert!(unsafe {
+            verify_placebo_codec_ctx_agreement(&sw_key, &hw, enc_name, bad_cuda_ctx.as_ptr())
+        }
+        .is_err());
+
+        // Mismatched dimensions are rejected.
+        let bad_dim_ctx = make_enc_ctx(ffi::AV_PIX_FMT_YUV420P, 128, 64);
+        assert!(unsafe {
+            verify_placebo_codec_ctx_agreement(&sw_key, &hw, enc_name, bad_dim_ctx.as_ptr())
+        }
+        .is_err());
+
+        // Session reuse check via VideoEncPipe::attach_cached_session.
+        let sw_job = JobStartPayload {
+            encode_backend: "software".to_string(),
+            grid_duration_ms: 4000,
+            ..Default::default()
+        };
+        let mut dummy_stream: ffi::AVStream = unsafe { std::mem::zeroed() };
+        dummy_stream.time_base = rational(1, 90_000);
+
+        // 1. Mismatched job encode_backend ("nvenc") vs cached software output_key -> rejected.
+        let mut vp = VideoEncPipe::new(&hw);
+        let nvenc_job = JobStartPayload {
+            encode_backend: "nvenc".to_string(),
+            grid_duration_ms: 4000,
+            ..Default::default()
+        };
+        assert!(vp
+            .attach_cached_session(
+                &nvenc_job,
+                &mut dummy_stream,
+                ptr::null_mut(),
+                CachedPlaceboVideoState {
+                    req: RenderRequest::default(),
+                    output_key: sw_key,
+                    dst_sar: rational(1, 1),
+                    ass: None,
+                },
+                make_enc_ctx(ffi::AV_PIX_FMT_YUV420P, 64, 64),
+                0,
+                pool_epoch,
+                0,
+                enc_name,
+                false,
+            )
+            .is_err());
+        assert!(!vp.initialized);
+
+        // 2. Mismatched encoder pix_fmt inside cached session -> rejected.
+        assert!(vp
+            .attach_cached_session(
+                &sw_job,
+                &mut dummy_stream,
+                ptr::null_mut(),
+                CachedPlaceboVideoState {
+                    req: RenderRequest::default(),
+                    output_key: sw_key,
+                    dst_sar: rational(1, 1),
+                    ass: None,
+                },
+                make_enc_ctx(ffi::AV_PIX_FMT_VAAPI, 64, 64),
+                0,
+                pool_epoch,
+                0,
+                enc_name,
+                false,
+            )
+            .is_err());
+        assert!(!vp.initialized);
+
+        // 3. Stale pl_output_pool_epoch -> rejected.
+        assert!(vp
+            .attach_cached_session(
+                &sw_job,
+                &mut dummy_stream,
+                ptr::null_mut(),
+                CachedPlaceboVideoState {
+                    req: RenderRequest::default(),
+                    output_key: sw_key,
+                    dst_sar: rational(1, 1),
+                    ass: None,
+                },
+                make_enc_ctx(ffi::AV_PIX_FMT_YUV420P, 64, 64),
+                0,
+                pool_epoch.wrapping_add(1),
+                0,
+                enc_name,
+                false,
+            )
+            .is_err());
+        assert!(!vp.initialized);
+
+        // 4. Valid control opens and attaches cleanly, and swapping pl_output_pool prevents take_for_session.
+        let mut open_good_ctx = good_ctx;
+        let open_rc = unsafe { ffi::avcodec_open2(open_good_ctx.as_mut_ptr(), enc, ptr::null_mut()) };
+        assert!(open_rc >= 0, "open test video encoder failed: {}", open_rc);
+        assert!(vp
+            .attach_cached_session(
+                &sw_job,
+                &mut dummy_stream,
+                ptr::null_mut(),
+                CachedPlaceboVideoState {
+                    req: RenderRequest::default(),
+                    output_key: sw_key,
+                    dst_sar: rational(1, 1),
+                    ass: None,
+                },
+                open_good_ctx,
+                0,
+                pool_epoch,
+                0,
+                enc_name,
+                false,
+            )
+            .is_ok());
+        assert!(vp.initialized);
+
+        // Replacing the active pool invalidates returning the stale session to cache.
+        hw.ensure_placebo_output_pool(
+            OutputPoolKey::software(ffi::AV_PIX_FMT_YUV420P, 128, 64),
+            4,
+        )
+        .expect("replace software pool");
+        assert!(vp.take_for_session().is_none());
     }
 }

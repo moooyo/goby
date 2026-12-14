@@ -23,6 +23,10 @@ export interface PlaybackPageProps {
   onUnauthorized: () => void;
 }
 
+function streamId(stream: ActiveStream): number {
+  return stream.playback_id ? Number(stream.playback_id) : stream.session_id;
+}
+
 function tierBadgeClass(tier: string): string {
   switch (tier) {
     case 'direct_play':
@@ -213,13 +217,13 @@ export function PlaybackPage({
   }, [autoRefresh, loadPlaybackData]);
 
   async function executeStopStream(stream: ActiveStream) {
-    setStoppingSessionId(stream.session_id);
+    setStoppingSessionId(streamId(stream));
     setError(null);
     setNotice(null);
     try {
-      await client.stopActiveStream(stream.session_id);
-      setStreams((prev) => prev.filter((s) => s.session_id !== stream.session_id));
-      const msg = `Stopped active stream for session #${stream.session_id} (item #${stream.item_id}).`;
+      await client.stopActiveStream(streamId(stream));
+      setStreams((prev) => prev.filter((s) => streamId(s) !== streamId(stream)));
+      const msg = `Stopped active stream for session #${streamId(stream)} (item #${stream.item_id}).`;
       setNotice(msg);
       pushToast('ok', msg);
       setPendingStopStream(null);
@@ -356,7 +360,7 @@ export function PlaybackPage({
             <table className="data-table">
               <thead>
                 <tr>
-                  <th>Session</th>
+                  <th>Playback / Login</th>
                   <th>User</th>
                   <th>Item / Asset</th>
                   <th>Delivery Tier</th>
@@ -369,10 +373,13 @@ export function PlaybackPage({
               </thead>
               <tbody>
                 {filteredStreams.map((stream) => {
-                  const stopping = stoppingSessionId === stream.session_id;
+                  const stopping = stoppingSessionId === streamId(stream);
                   return (
-                    <tr key={stream.session_id}>
-                      <td className="mono">{stream.session_id}</td>
+                    <tr key={streamId(stream)}>
+                      <td className="mono">
+                        {streamId(stream)}
+                        {stream.playback_id && <div className="muted-mono">Login #{stream.session_id} · Plan {stream.plan_revision}</div>}
+                      </td>
                       <td className="mono">{stream.user_id}</td>
                       <td>
                         {renderItemLink(stream.item_id)}{' '}
@@ -385,7 +392,7 @@ export function PlaybackPage({
                       </td>
                       <td>
                         <span className={`badge ${stream.paused ? 'badge-warn' : 'badge-ok'}`}>
-                          {stream.paused ? 'paused' : 'playing'}
+                          {stream.state ?? (stream.paused ? 'paused' : 'playing')}
                         </span>
                       </td>
                       <td className="mono" title={`${stream.position_ms.toLocaleString()} ms`}>
@@ -495,6 +502,7 @@ export function PlaybackPage({
                     </td>
                     <td className="mono">
                       {renderItemLink(trace.item_id)} / #{trace.asset_id}
+                      {trace.shadow_tier && <div className="muted-mono">Candidate: #{trace.shadow_asset_id ?? trace.asset_id} · {trace.shadow_tier}</div>}
                     </td>
                     <td className="mono">
                       #{trace.user_id} / #{trace.session_id}
@@ -504,7 +512,14 @@ export function PlaybackPage({
                         {trace.tier}
                       </span>
                     </td>
-                    <td className="mono">{formatTraceMediaSummary(trace)}</td>
+                    <td className="mono">
+                      {formatTraceMediaSummary(trace)}
+                      {trace.video_action && <div className="muted-mono">
+                        Video: {trace.video_action} · Audio: {trace.audio_action ?? 'none'}
+                        {trace.has_sub_window ? ' · Window' : ''}
+                        {trace.tier !== 'direct_play' && trace.grid_duration_ms ? ` · ${trace.grid_duration_ms} ms` : ''}
+                      </div>}
+                    </td>
                     <td className="mono">{trace.subtitle_delivery || 'none'}</td>
                     <td>
                       {trace.transcode_reason ? (
@@ -524,12 +539,12 @@ export function PlaybackPage({
 
       <ConfirmDialog
         open={pendingStopStream !== null}
-        title={`Stop Active Stream (Session #${pendingStopStream?.session_id ?? ''})?`}
+        title={`Stop Active Stream (Session #${pendingStopStream ? streamId(pendingStopStream) : ''})?`}
         description={
           pendingStopStream && (
             <>
               This will cancel any active transcode scheduler work and clear live playback for
-              session <code>#{pendingStopStream.session_id}</code> (user{' '}
+              session <code>#{streamId(pendingStopStream)}</code> (user{' '}
               <code>#{pendingStopStream.user_id}</code>, item{' '}
               <code>#{pendingStopStream.item_id}</code>).
             </>

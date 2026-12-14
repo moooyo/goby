@@ -91,7 +91,7 @@ export function DetailPage({
         setSelectedVersionId((prev) =>
           prev && (item.versions ?? []).some((v) => v.id === prev)
             ? prev
-            : defaultVersion(item)?.id ?? null,
+            : null,
         );
         if (item.kind === 'series') {
           const seasonResp = await api.getSeriesSeasons(item.id, controller.signal);
@@ -317,7 +317,7 @@ export function DetailPage({
   const selectedVersion =
     versions.find((v) => v.id === selectedVersionId) ?? defaultVersion(detail);
   const asset: MediaAsset | undefined = selectedVersion?.assets?.[0];
-  const selectedAssetId = versions.length > 1 ? asset?.id : undefined;
+  const selectedAssetId = selectedVersionId === selectedVersion?.id ? asset?.id : undefined;
   const people = (detail.entities ?? []).filter((e) => e.kind === 'person').slice(0, 12);
 
   return (
@@ -344,7 +344,7 @@ export function DetailPage({
         rawPosterSrc={rawPosterSrc}
         onPosterError={setFailedPosterSrc}
         versions={versions}
-        selectedVersion={selectedVersion}
+        selectedVersion={selectedVersionId ? selectedVersion : undefined}
         onSelectVersionId={setSelectedVersionId}
         asset={asset}
         selectedAssetId={selectedAssetId}
