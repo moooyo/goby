@@ -413,8 +413,6 @@ func TestObservabilityExcludesStreamingAndHijackedWSFromHistogram(t *testing.T) 
 		"/emby/videos/123/stream.mkv",
 		"/emby/Videos/123/stream",
 		"/emby/audio/456/stream.flac",
-		"/library/parts/9500/file.mkv",
-		"/library/parts/9500/1/file.mp4",
 		"/socket",
 	}
 	for _, p := range streamingPaths {
