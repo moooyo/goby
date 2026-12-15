@@ -258,33 +258,6 @@ impl Drop for AvCodecCtx {
     }
 }
 
-pub struct AvFilterGraph {
-    ptr: *mut ffi::AVFilterGraph,
-}
-
-impl AvFilterGraph {
-    pub fn alloc() -> Option<Self> {
-        let ptr = unsafe { ffi::avfilter_graph_alloc() };
-        if ptr.is_null() {
-            None
-        } else {
-            Some(Self { ptr })
-        }
-    }
-
-    pub fn as_mut_ptr(&mut self) -> *mut ffi::AVFilterGraph {
-        self.ptr
-    }
-}
-
-impl Drop for AvFilterGraph {
-    fn drop(&mut self) {
-        if !self.ptr.is_null() {
-            unsafe { ffi::avfilter_graph_free(&mut self.ptr) };
-        }
-    }
-}
-
 pub struct AvDict {
     ptr: *mut ffi::AVDictionary,
 }

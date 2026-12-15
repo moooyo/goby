@@ -426,7 +426,7 @@ impl PersistentHwState {
             }
             Err(err) => {
                 eprintln!(
-                    "goby-gpu-helper: direct libplacebo init skipped (falling back to avfilter): {}",
+                    "goby-gpu-helper: direct libplacebo init skipped (falling back to CPU pipeline): {}",
                     err
                 );
                 self.pl_ctx = None;
@@ -757,6 +757,22 @@ pub fn is_hw_backend_name(name: &str) -> bool {
     parse_hw_backend_type(name) != ffi::AV_HWDEVICE_TYPE_NONE
 }
 
+pub fn hw_pix_fmt_for_device_type(hw_type: ffi::AVHWDeviceType) -> ffi::AVPixelFormat {
+    if hw_type == ffi::AV_HWDEVICE_TYPE_VAAPI {
+        ffi::AV_PIX_FMT_VAAPI
+    } else if hw_type == ffi::AV_HWDEVICE_TYPE_CUDA {
+        ffi::AV_PIX_FMT_CUDA
+    } else if hw_type == ffi::AV_HWDEVICE_TYPE_QSV {
+        ffi::AV_PIX_FMT_QSV
+    } else if hw_type == ffi::AV_HWDEVICE_TYPE_VIDEOTOOLBOX {
+        ffi::AV_PIX_FMT_VIDEOTOOLBOX
+    } else if hw_type == ffi::AV_HWDEVICE_TYPE_VULKAN {
+        ffi::AV_PIX_FMT_VULKAN
+    } else {
+        ffi::AV_PIX_FMT_NONE
+    }
+}
+
 pub struct HwDecodeOpaque {
     pub hw_pix_fmt: ffi::AVPixelFormat,
     pub hw: *const PersistentHwState,
@@ -860,13 +876,6 @@ fn has_av_encoder(name: &str) -> bool {
         return false;
     };
     unsafe { !ffi::avcodec_find_encoder_by_name(c.as_ptr()).is_null() }
-}
-
-fn has_av_filter(name: &str) -> bool {
-    let Some(c) = to_cstring(name) else {
-        return false;
-    };
-    unsafe { !ffi::avfilter_get_by_name(c.as_ptr()).is_null() }
 }
 
 pub fn probe_software_video_encoders() -> Vec<String> {
@@ -1159,7 +1168,7 @@ fn codec_supports_hw_decode(codec_id: ffi::AVCodecID, hw_type: ffi::AVHWDeviceTy
 }
 
 /// Probes local software and hardware video encode/decode/filter capabilities
-/// directly via libavcodec/libavfilter/libavutil (zero CLI ffmpeg forks),
+/// directly via libavcodec/libplacebo/libavutil (zero CLI ffmpeg forks),
 /// caching verified capability/quirk probe results under `GOBY_GPU_CACHE_DIR`
 /// keyed by PCI vendor/device ID, driver version, and libav version.
 pub fn probe_hardware_matrix(requested_backend: &str, requested_device: &str) -> HardwareProbeOutput {
@@ -1272,7 +1281,7 @@ pub fn probe_hardware_matrix(requested_backend: &str, requested_device: &str) ->
         vulkan_yadif: has_direct_placebo,
         scale_cuda: is_cuda_backend && has_direct_placebo,
         tonemap_cuda: false,
-        scale_qsv: backend_norm == "qsv" && has_av_filter("scale_qsv"),
+        scale_qsv: false,
     };
 
     if encode_caps.is_empty() && decode_caps.is_empty() && !filters.vulkan_libplacebo {

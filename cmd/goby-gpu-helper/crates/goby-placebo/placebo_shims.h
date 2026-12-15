@@ -63,6 +63,11 @@ struct goby_pl_ass_ctx *goby_pl_ass_create_from_memory(
     int frame_h
 );
 void goby_pl_ass_destroy(struct goby_pl_ass_ctx **ctx, pl_gpu gpu);
+int goby_pl_ass_render_cpu_frame(
+    struct goby_pl_ass_ctx *ctx,
+    int64_t frame_ms,
+    struct AVFrame *yuv_frame
+);
 
 pl_log goby_pl_log_create(int log_level);
 pl_cache goby_pl_cache_create(size_t max_object_size, size_t max_total_size);

@@ -5,7 +5,6 @@ use std::process::Command;
 const LIBAV_PKGS: &[&str] = &[
     "libavformat",
     "libavcodec",
-    "libavfilter",
     "libavutil",
     "libswresample",
     "libswscale",
@@ -101,7 +100,7 @@ fn main() {
         .arg("--default-enum-style=consts")
         .args([
             "--allowlist-function",
-            "av_.*|avcodec_.*|avformat_.*|avio_.*|avfilter_.*|swr_.*|sws_.*|goby_.*",
+            "av_.*|avcodec_.*|avformat_.*|avio_.*|swr_.*|sws_.*|goby_.*",
         ])
         .args(["--allowlist-type", "AV.*|SwrContext|SwsContext"])
         .args([

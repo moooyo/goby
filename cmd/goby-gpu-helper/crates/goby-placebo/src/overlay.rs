@@ -195,6 +195,27 @@ impl AssOverlayRenderer {
         frame_w: i32,
         frame_h: i32,
     ) -> Result<Self, String> {
+        Self::from_path_with_gpu(ctx.gpu(), sub_path, fonts_dir, frame_w, frame_h)
+    }
+
+    /// Opens an `.ass`, `.ssa`, `.srt`, or `.vtt` subtitle file for direct CPU
+    /// `libass` YUV blending without requiring a Vulkan `pl_gpu`.
+    pub fn from_path_cpu(
+        sub_path: &str,
+        fonts_dir: &str,
+        frame_w: i32,
+        frame_h: i32,
+    ) -> Result<Self, String> {
+        Self::from_path_with_gpu(ptr::null(), sub_path, fonts_dir, frame_w, frame_h)
+    }
+
+    fn from_path_with_gpu(
+        gpu: ffi::pl_gpu,
+        sub_path: &str,
+        fonts_dir: &str,
+        frame_w: i32,
+        frame_h: i32,
+    ) -> Result<Self, String> {
         if !ffi::has_libass() {
             return Err("goby-placebo was built without libass support".to_string());
         }
@@ -211,7 +232,13 @@ impl AssOverlayRenderer {
             let content = std::fs::read_to_string(sub_path)
                 .map_err(|e| format!("failed to read subtitle '{}': {}", sub_path, e))?;
             let ass_script = srt_or_vtt_to_ass(&content, frame_w.max(384), frame_h.max(288));
-            return Self::from_memory(ctx, ass_script.as_bytes(), fonts_dir, frame_w, frame_h);
+            return Self::from_memory_with_gpu(
+                gpu,
+                ass_script.as_bytes(),
+                fonts_dir,
+                frame_w,
+                frame_h,
+            );
         }
 
         let c_sub = CString::new(sub_path).map_err(|_| "subtitle path contains NUL byte")?;
@@ -231,15 +258,32 @@ impl AssOverlayRenderer {
         if raw.is_null() {
             return Err(format!("goby_pl_ass_create_from_file failed for '{}'", sub_path));
         }
-        Ok(Self {
-            raw,
-            gpu: ctx.gpu(),
-        })
+        Ok(Self { raw, gpu })
     }
 
     /// Loads an ASS/SSA script directly from memory via `ass_read_memory`.
     pub fn from_memory(
         ctx: &PlGpuContext,
+        ass_bytes: &[u8],
+        fonts_dir: &str,
+        frame_w: i32,
+        frame_h: i32,
+    ) -> Result<Self, String> {
+        Self::from_memory_with_gpu(ctx.gpu(), ass_bytes, fonts_dir, frame_w, frame_h)
+    }
+
+    /// Loads an ASS/SSA script directly from memory for CPU YUV blending.
+    pub fn from_memory_cpu(
+        ass_bytes: &[u8],
+        fonts_dir: &str,
+        frame_w: i32,
+        frame_h: i32,
+    ) -> Result<Self, String> {
+        Self::from_memory_with_gpu(ptr::null(), ass_bytes, fonts_dir, frame_w, frame_h)
+    }
+
+    fn from_memory_with_gpu(
+        gpu: ffi::pl_gpu,
         ass_bytes: &[u8],
         fonts_dir: &str,
         frame_w: i32,
@@ -254,7 +298,7 @@ impl AssOverlayRenderer {
         let c_fonts = if fonts_dir.is_empty() {
             None
         } else {
-            Some(CString::new(fonts_dir).map_err(|_| "fonts_dir contains NUL byte")?)
+            Some(CString::new(fonts_dir).map_or(Err("fonts_dir contains NUL byte"), Ok)?)
         };
         let raw = unsafe {
             ffi::goby_pl_ass_create_from_memory(
@@ -268,10 +312,31 @@ impl AssOverlayRenderer {
         if raw.is_null() {
             return Err("goby_pl_ass_create_from_memory failed".to_string());
         }
-        Ok(Self {
-            raw,
-            gpu: ctx.gpu(),
-        })
+        Ok(Self { raw, gpu })
+    }
+
+    /// Alpha-blends active `libass` glyphs at `frame_ms` directly onto a
+    /// software `YUV420P`/`NV12`/`YUV420P10LE`/`P010LE` `AVFrame` on CPU.
+    ///
+    /// # Safety
+    /// `frame` must be a valid non-null software `AVFrame` allocated with buffers.
+    pub unsafe fn render_onto_cpu_frame(
+        &mut self,
+        frame_ms: i64,
+        frame: *mut goby_libav::ffi::AVFrame,
+    ) -> Result<(), String> {
+        if self.raw.is_null() || frame.is_null() {
+            return Err("render_onto_cpu_frame called with null context or frame".to_string());
+        }
+        let rc = ffi::goby_pl_ass_render_cpu_frame(
+            self.raw,
+            frame_ms,
+            frame.cast::<ffi::AVFrame>(),
+        );
+        if rc != 0 {
+            return Err(format!("goby_pl_ass_render_cpu_frame failed with status {}", rc));
+        }
+        Ok(())
     }
 
     pub(crate) fn as_mut_ptr(&mut self) -> *mut ffi::goby_pl_ass_ctx {

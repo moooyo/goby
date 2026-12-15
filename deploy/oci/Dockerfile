@@ -60,7 +60,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       pkg-config \
       libavformat-dev \
       libavcodec-dev \
-      libavfilter-dev \
       libavutil-dev \
       libswresample-dev \
       libswscale-dev \
@@ -87,7 +86,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates \
       libavformat61 \
       libavcodec61 \
-      libavfilter10 \
       libavutil59 \
       libswresample5 \
       libswscale8 \

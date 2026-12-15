@@ -178,7 +178,6 @@ type JobStartPayload struct {
 	DecodeBackend           string `json:"decode_backend,omitempty"`
 	FilterBackend           string `json:"filter_backend,omitempty"`
 	EncodeBackend           string `json:"encode_backend,omitempty"`
-	FilterGraph             string `json:"filter_graph,omitempty"`
 	Threads                 int    `json:"threads,omitempty"`
 	BurnSubtitlePath        string `json:"burn_subtitle_path,omitempty"`
 	BurnSubtitleFontsDir    string `json:"burn_subtitle_fonts_dir,omitempty"`

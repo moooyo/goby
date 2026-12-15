@@ -15,11 +15,11 @@ use crate::hw::{
 use crate::session::{CachedStreamSession, StreamSessionKey};
 
 use super::bitmap_sub::BitmapSubtitleBurner;
-use super::encoder::{can_use_direct_placebo_pipeline, resolve_video_encoder_name, VideoEncPipe};
-use super::filters::{
-    has_bitmap_subtitle_burn, has_unsupported_filter_graph, is_dolby_vision_source,
-    is_hdr10_compat_dolby_vision, should_preserve_hdr,
+use super::color::{
+    has_bitmap_subtitle_burn, is_dolby_vision_source, is_hdr10_compat_dolby_vision,
+    should_preserve_hdr,
 };
+use super::encoder::{can_use_direct_placebo_pipeline, resolve_video_encoder_name, VideoEncPipe};
 
 pub fn resolve_chunk_duration_ms(grid_ms: i64, chunk_ms: i64) -> i64 {
     let grid = if grid_ms <= 0 { 4000 } else { grid_ms };
@@ -97,9 +97,7 @@ pub fn run_window_cmaf(
             "dolby vision profile 5 tone-mapping requires vulkan libplacebo filter",
         );
     }
-    if (job.filter_backend.eq_ignore_ascii_case("vulkan") && !allow_vk_hdr)
-        || has_unsupported_filter_graph(&job.filter_graph, allow_vk_hdr)
-    {
+    if job.filter_backend.eq_ignore_ascii_case("vulkan") && !allow_vk_hdr {
         return JobResult::error(
             "unsupported",
             true,
@@ -126,10 +124,10 @@ pub fn run_window_cmaf(
             );
         }
     }
-    // Under legacy AVFilterGraph, force software video decode for bitmap subtitle
-    // burn-in so decoded frames are CPU-writable YUV without HW download round-trips.
-    // Under direct libplacebo (RFC Phase 3), bitmap subtitles composite directly on
-    // GPU via PL_OVERLAY_NORMAL so hardware video decode stays enabled end-to-end.
+    // Under the CPU pipeline, force software video decode for bitmap subtitle
+    // burn-in so decoded frames avoid HW download round-trips.
+    // Under direct libplacebo, bitmap subtitles composite directly on GPU via
+    // PL_OVERLAY_NORMAL so hardware video decode stays enabled end-to-end.
     let want_hw_decode =
         (!burn_bitmap || direct_placebo_eligible) && is_hw_backend_name(&job.decode_backend);
     let dec_hw_type = parse_hw_backend_type(&job.decode_backend);
@@ -489,7 +487,6 @@ fn composite_and_encode_frame(
     video_reached_end: &mut bool,
     cancel: &CancelState,
 ) -> Result<(), JobResult> {
-    let nopts = av_nopts();
     if !vp.initialized {
         vp.init(
             job,
@@ -524,14 +521,6 @@ fn composite_and_encode_frame(
                     false,
                     "failed flushing pending audio packets",
                 ));
-            }
-        }
-    }
-
-    if !vp.uses_direct_placebo() {
-        if let Some(burner) = sub_burner {
-            if frame_us != nopts {
-                burner.composite_onto_frame(frame, frame_us);
             }
         }
     }
@@ -932,27 +921,6 @@ fn run_window_cmaf_body(
     }
 
     if vp.initialized && !cancel.is_canceled_or_shutdown() {
-        if !video_reached_end {
-            if vp.owns_graph() {
-                unsafe {
-                    let _ = ffi::av_buffersrc_add_frame_flags(vp.src_ctx, ptr::null_mut(), 0);
-                }
-            }
-            let pull_rc = vp.pull_and_encode(
-                job,
-                ofmt.as_mut_ptr(),
-                vfilt_frame.as_mut_ptr(),
-                venc_pkt.as_mut_ptr(),
-                target_start_us,
-                &mut rel_origin_set,
-                &mut rel_origin_us,
-                &mut video_reached_end,
-                cancel,
-            );
-            if pull_rc < 0 && !cancel.is_canceled_or_shutdown() {
-                vp.filter_failed = true;
-            }
-        }
         vp.enc_drained = true;
         unsafe {
             let _ = ffi::avcodec_send_frame(vp.enc_ctx.as_mut().unwrap().as_mut_ptr(), ptr::null());

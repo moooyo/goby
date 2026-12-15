@@ -119,8 +119,8 @@ type Stats struct {
 
 // Pool manages resident goby-gpu-helper subprocesses that keep GPU device
 // contexts, Vulkan derivations, shader caches, decoder surface pools,
-// stream-scoped AVFilterGraphs, and stateful StreamSessions warm across jobs
-// and seeks, with multi-session micro-sharding and session-pinned LRU acquisition.
+// and stateful StreamSessions warm across jobs and seeks, with multi-session
+// micro-sharding and session-pinned LRU acquisition.
 type Pool struct {
 	cfg      Config
 	cacheDir string
