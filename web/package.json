@@ -1,0 +1,29 @@
+{
+  "name": "@goby/web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": "^20.19.0 || >=22.12.0"
+  },
+  "workspaces": [
+    "player",
+    "admin"
+  ],
+  "scripts": {
+    "typecheck": "npm run typecheck --workspaces",
+    "test:unit": "npm run test:unit --workspaces",
+    "build": "npm run build:player && npm run build:admin",
+    "build:player": "npm run build --workspace=@goby/player",
+    "build:admin": "npm run build --workspace=@goby/admin"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.63.0",
+    "@types/node": "26.5.0",
+    "@types/react": "19.2.18",
+    "@types/react-dom": "19.2.7",
+    "@vitejs/plugin-react": "6.1.1",
+    "typescript": "7.0.2",
+    "vite": "8.2.4"
+  }
+}

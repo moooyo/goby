@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Retain installed production-package license texts beside the player bundle.
 import { createHash } from 'node:crypto';
-import { lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -23,17 +23,18 @@ function input(path) {
   return bytes;
 }
 
-const lockBytes = input(join(root, 'package-lock.json'));
+const lockRoot = existsSync(join(root, 'package-lock.json')) ? root : realpathSync(resolve(root, '..'));
+const lockBytes = input(join(lockRoot, 'package-lock.json'));
 const lock = JSON.parse(lockBytes);
 need(lock.lockfileVersion === 3 && lock.packages && typeof lock.packages === 'object', 'Unsupported player lockfile.');
 const packages = [];
 for (const [name, entry] of Object.entries(lock.packages).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) {
-  if (name === '' || entry.dev === true) continue;
+  if (name === '' || entry.dev === true || entry.link === true || !name.startsWith('node_modules/')) continue;
   // Nested production packages are retained under their complete lockfile path.
   need(/^node_modules\/(?:@[^/]+\/)?[^/]+(?:\/node_modules\/(?:@[^/]+\/)?[^/]+)*$/.test(name)
     && name.split('/').every((part) => /^[A-Za-z0-9@_.-]+$/.test(part) && !['.', '..'].includes(part)),
   `Unsupported production package path: ${name}`);
-  const directory = resolve(root, name);
+  const directory = resolve(lockRoot, name);
   need(realpathSync(directory) === directory && lstatSync(directory).isDirectory(), `Missing production package: ${name}`);
   const manifest = JSON.parse(input(join(directory, 'package.json')));
   need(manifest.version === entry.version && typeof manifest.name === 'string', `Installed package differs from lockfile: ${name}`);

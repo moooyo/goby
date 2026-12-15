@@ -281,7 +281,7 @@ func TestDependencyPolicy(t *testing.T) {
 		}
 	}
 
-	for _, relPkg := range []string{"web/admin/package.json", "web/player/package.json"} {
+	for _, relPkg := range []string{"web/package.json", "web/admin/package.json", "web/player/package.json"} {
 		pkgBytes, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(relPkg)))
 		if err != nil {
 			t.Fatalf("read %s: %v", relPkg, err)
