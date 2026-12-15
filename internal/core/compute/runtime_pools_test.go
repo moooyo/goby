@@ -11,7 +11,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/helperwire"
 )
 
-func TestBuildHelperPoolsAndRunnerInitializesFiveIsolatedPools(t *testing.T) {
+func TestBuildHelperPoolsAndRunnerInitializesThreeIsolatedPools(t *testing.T) {
 	dir := t.TempDir()
 	workerBin := filepath.Join(dir, "goby-media-worker")
 	if err := os.WriteFile(workerBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
@@ -20,7 +20,7 @@ func TestBuildHelperPoolsAndRunnerInitializesFiveIsolatedPools(t *testing.T) {
 
 	sw := ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}
 	rt := BuildHelperPoolsAndRunner(HelperRuntimeConfig{
-		NodeID:        "test-5-pools",
+		NodeID:        "test-3-pools",
 		HelperBin:     workerBin,
 		LocalHardware: &sw,
 		GPUCacheDir:   filepath.Join(dir, "cache"),
@@ -33,40 +33,35 @@ func TestBuildHelperPoolsAndRunnerInitializesFiveIsolatedPools(t *testing.T) {
 		t.Fatalf("HelperBin = %q, want %q", rt.HelperBin, workerBin)
 	}
 
-	if rt.WarmPool == nil || rt.AudioPool == nil || rt.FastCPUPool == nil || rt.BGPool == nil || rt.FontPool == nil {
-		t.Fatalf("expected all 5 pools initialized, got warm=%v audio=%v fastCPU=%v bg=%v font=%v",
-			rt.WarmPool != nil, rt.AudioPool != nil, rt.FastCPUPool != nil, rt.BGPool != nil, rt.FontPool != nil)
+	if rt.VideoPool == nil || rt.InteractiveCPUPool == nil || rt.BackgroundCPUPool == nil {
+		t.Fatalf("expected all 3 pools initialized, got video=%v interactiveCPU=%v backgroundCPU=%v",
+			rt.VideoPool != nil, rt.InteractiveCPUPool != nil, rt.BackgroundCPUPool != nil)
 	}
 
 	// Verify distinct pool instances (zero shared pool pointer).
-	if rt.FastCPUPool == rt.BGPool || rt.FastCPUPool == rt.AudioPool || rt.FontPool == rt.BGPool || rt.FontPool == rt.FastCPUPool {
-		t.Fatal("expected 5 distinct pool instances")
+	if rt.VideoPool == rt.InteractiveCPUPool || rt.VideoPool == rt.BackgroundCPUPool || rt.InteractiveCPUPool == rt.BackgroundCPUPool {
+		t.Fatal("expected 3 distinct pool instances")
 	}
 
-	if got := rt.WarmPool.Stats().Lane; got != helperwire.LaneInteractive {
-		t.Fatalf("WarmPool.Lane = %q, want %q", got, helperwire.LaneInteractive)
+	if got := rt.VideoPool.Stats().Lane; got != helperwire.LaneInteractive {
+		t.Fatalf("VideoPool.Lane = %q, want %q", got, helperwire.LaneInteractive)
 	}
-	if got := rt.FastCPUPool.Stats().Lane; got != helperwire.LaneInteractive {
-		t.Fatalf("FastCPUPool.Lane = %q, want %q", got, helperwire.LaneInteractive)
+	if got := rt.InteractiveCPUPool.Stats().Lane; got != helperwire.LaneInteractive {
+		t.Fatalf("InteractiveCPUPool.Lane = %q, want %q", got, helperwire.LaneInteractive)
 	}
-	if got := rt.BGPool.Stats().Lane; got != helperwire.LaneBackground {
-		t.Fatalf("BGPool.Lane = %q, want %q", got, helperwire.LaneBackground)
-	}
-	if got := rt.FontPool.Stats().Lane; got != helperwire.LaneInteractive {
-		t.Fatalf("FontPool.Lane = %q, want %q", got, helperwire.LaneInteractive)
+	if got := rt.BackgroundCPUPool.Stats().Lane; got != helperwire.LaneBackground {
+		t.Fatalf("BackgroundCPUPool.Lane = %q, want %q", got, helperwire.LaneBackground)
 	}
 
 	// Elastic pools (MinWarmProcs=0) must start without eagerly spawning processes
 	// and shut down cleanly via Close().
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	for name, pool := range map[string]*struct{ start func(context.Context) error }{
-		"AudioPool":   {rt.AudioPool.Start},
-		"FastCPUPool": {rt.FastCPUPool.Start},
-		"BGPool":      {rt.BGPool.Start},
-		"FontPool":    {rt.FontPool.Start},
+	for name, startFn := range map[string]func(context.Context) error{
+		"InteractiveCPUPool": rt.InteractiveCPUPool.Start,
+		"BackgroundCPUPool":  rt.BackgroundCPUPool.Start,
 	} {
-		if err := pool.start(ctx); err != nil {
+		if err := startFn(ctx); err != nil {
 			t.Fatalf("%s.Start (elastic MinWarmProcs=0) failed: %v", name, err)
 		}
 	}

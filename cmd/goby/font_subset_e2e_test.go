@@ -54,8 +54,8 @@ func TestRealRustHelperFontSubsetEndToEnd(t *testing.T) {
 	ctx := context.Background()
 	bgPool := gpupool.New(gpupool.Config{
 		HelperBin:      helperBin,
-		HelperArgs:     []string{"--profile", "font"},
-		Lane:           helperwire.LaneBackground,
+		HelperArgs:     []string{"--profile", "cpu"},
+		Lane:           helperwire.LaneInteractive,
 		PoolSize:       1,
 		StartupTimeout: 10 * time.Second,
 	})

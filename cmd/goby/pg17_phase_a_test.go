@@ -92,6 +92,9 @@ func TestPG17PhaseAStopBleedingInvariants(t *testing.T) {
 	if len(recs) != 2 {
 		t.Fatalf("UpsertBatch multi-episode records = %d, want 2", len(recs))
 	}
+	if err := ingestRepo.RefreshLibraryCounts(ctx, activeLibID); err != nil {
+		t.Fatalf("RefreshLibraryCounts: %v", err)
+	}
 	ep1ID := recs[0].ItemID
 	ep2ID := recs[1].ItemID
 	assetID := recs[0].AssetID

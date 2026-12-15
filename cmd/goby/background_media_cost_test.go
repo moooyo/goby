@@ -26,7 +26,11 @@ func startBackgroundMediaCost(t *testing.T, ctx context.Context, dir string, pre
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = backend.Close() })
-	pool := gpupool.New(gpupool.Config{HelperBin: os.Getenv("GOBY_CPU_HELPER_BIN"), Lane: helperwire.LaneBackground, PoolSize: 4, MaxJobsPerHelper: 256})
+	helperBin := os.Getenv("GOBY_CPU_HELPER_BIN")
+	if helperBin == "" {
+		helperBin = os.Getenv("GOBY_MEDIA_WORKER_BIN")
+	}
+	pool := gpupool.New(gpupool.Config{HelperBin: helperBin, HelperArgs: []string{"--profile", "cpu"}, Lane: helperwire.LaneBackground, PoolSize: 4, MaxJobsPerHelper: 256})
 	if err := pool.Start(ctx); err != nil {
 		t.Fatal(err)
 	}

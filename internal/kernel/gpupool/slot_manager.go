@@ -9,17 +9,78 @@ import (
 	"github.com/moooyo/goby/internal/kernel/helperwire"
 )
 
-func (p *Pool) notifyIdleLocked() {
-	close(p.idleWake)
-	p.idleWake = make(chan struct{})
+// PoolSize returns the configured maximum helper process count for this pool.
+func (p *Pool) PoolSize() int {
+	if p == nil {
+		return 0
+	}
+	return p.cfg.PoolSize
+}
+
+func (p *Pool) claimSlotForStreamLocked(slot *helperSlot, streamKey string, exactHit bool) {
+	if streamKey != "" {
+		if exactHit {
+			p.sessionHits.Add(1)
+		} else {
+			p.sessionMisses.Add(1)
+		}
+		slot.activeStreamKey = streamKey
+		p.busyByStream[streamKey] = slot
+	} else {
+		slot.activeStreamKey = ""
+	}
+}
+
+// handoffSlotLocked delivers a warm or newly spawned helperSlot directly to a
+// queued waiter (preferring an exact streamKey affinity match, else FIFO head)
+// without broadcast wakeups or re-locking. Caller must hold p.idleMu and must
+// ensure slot.helper is active and not draining/retired.
+func (p *Pool) handoffSlotLocked(slot *helperSlot) bool {
+	front := p.waiters.Front()
+	if front == nil {
+		return false
+	}
+	chosen := front
+	exactHit := false
+	if slot.lastStreamKey != "" {
+		for e := front; e != nil; e = e.Next() {
+			w := e.Value.(*poolSlotWaiter)
+			if w.streamKey == slot.lastStreamKey {
+				chosen = e
+				exactHit = true
+				break
+			}
+		}
+	}
+	w := chosen.Value.(*poolSlotWaiter)
+	p.waiters.Remove(chosen)
+	w.elem = nil
+	w.granted = true
+	p.waiting.Add(-1)
+
+	slot.helper.stateMu.Lock()
+	if slot.helper.draining || slot.helper.retired {
+		slot.helper.stateMu.Unlock()
+		// Put waiter back at front if the helper unexpectedly entered draining.
+		w.granted = false
+		w.elem = p.waiters.PushFront(w)
+		p.waiting.Add(1)
+		return false
+	}
+	slot.helper.activeJobs++
+	slot.helper.stateMu.Unlock()
+
+	p.claimSlotForStreamLocked(slot, w.streamKey, exactHit)
+	p.busy.Add(1)
+	w.grantCh <- slot
+	return true
 }
 
 // popIdleLocked selects an idle session slot under p.idleMu:
 //  1. Exact streamKey affinity match (highest priority — hits warm StreamSession).
-//  2. If requireExact is false: prefers a cold slot (lastStreamKey == "") first,
-//     then falls back to the least-recently-used (index 0) idle slot so active
-//     users' warm sessions stay pinned.
-func (p *Pool) popIdleLocked(streamKey string, requireExact bool) (*helperSlot, bool) {
+//  2. Prefers a cold slot (lastStreamKey == "") first, then falls back to the
+//     least-recently-used (index 0) idle slot so active users' warm sessions stay pinned.
+func (p *Pool) popIdleLocked(streamKey string) (*helperSlot, bool) {
 	if len(p.idleList) == 0 {
 		return nil, false
 	}
@@ -35,9 +96,6 @@ func (p *Pool) popIdleLocked(streamKey string, requireExact bool) (*helperSlot, 
 		}
 	}
 	if pickIdx < 0 {
-		if requireExact {
-			return nil, false
-		}
 		for i, slot := range p.idleList {
 			if slot.lastStreamKey == "" {
 				pickIdx = i
@@ -62,17 +120,7 @@ func (p *Pool) popIdleLocked(streamKey string, requireExact bool) (*helperSlot, 
 	slot.helper.activeJobs++
 	slot.helper.stateMu.Unlock()
 
-	if streamKey != "" {
-		if exactHit {
-			p.sessionHits.Add(1)
-		} else {
-			p.sessionMisses.Add(1)
-		}
-		slot.activeStreamKey = streamKey
-		p.busyByStream[streamKey] = slot
-	} else {
-		slot.activeStreamKey = ""
-	}
+	p.claimSlotForStreamLocked(slot, streamKey, exactHit)
 	return slot, true
 }
 
@@ -85,94 +133,65 @@ func (p *Pool) acquireSlotForStream(ctx context.Context, streamKey string) (*hel
 	if wait <= 0 {
 		wait = defaultAcquireWait
 	}
-	deadline := time.Now().Add(wait)
-	var affinityDeadline time.Time
-	affinityChecked := false
-	isWaiting := false
-	defer func() {
-		if isWaiting {
-			p.waiting.Add(-1)
-		}
-	}()
 
-	for {
+	p.idleMu.Lock()
+	for len(p.idleList) > 0 {
+		if slot, ok := p.popIdleLocked(streamKey); ok {
+			p.idleMu.Unlock()
+			p.busy.Add(1)
+			return slot, true
+		}
+	}
+	w := &poolSlotWaiter{
+		streamKey: streamKey,
+		grantCh:   make(chan *helperSlot, 1),
+	}
+	w.elem = p.waiters.PushBack(w)
+	p.waiting.Add(1)
+	p.idleMu.Unlock()
+
+	p.tryStartDemandSpawn()
+
+	cancelWaiter := func() {
 		p.idleMu.Lock()
-		// Fast path: exact stream affinity hit in idleList.
-		if streamKey != "" {
-			if slot, ok := p.popIdleLocked(streamKey, true); ok {
-				p.idleMu.Unlock()
-				p.busy.Add(1)
-				return slot, true
-			}
+		if w.removed {
+			p.idleMu.Unlock()
+			return
 		}
-
-		// If the exact stream is currently busy on a slot (e.g. a concurrent seek
-		// just sent OpCancel and is ~0.5ms away from releasing that slot), wait
-		// briefly for that exact slot rather than evicting another user's warm session.
-		waitForExact := false
-		if streamKey != "" && p.busyByStream[streamKey] != nil {
-			now := time.Now()
-			if !affinityChecked {
-				affinityChecked = true
-				grace := defaultAffinityGraceWait
-				if rem := time.Until(deadline); rem < grace {
-					grace = rem
-				}
-				if grace > 0 {
-					affinityDeadline = now.Add(grace)
-				}
+		w.removed = true
+		if w.granted {
+			p.idleMu.Unlock()
+			// A slot was handed off concurrently; return it cleanly so no slot leaks.
+			if slot := <-w.grantCh; slot != nil {
+				p.releaseSlot(slot, false, false)
 			}
-			if !affinityDeadline.IsZero() && now.Before(affinityDeadline) {
-				waitForExact = true
-			}
+			return
 		}
-
-		if !waitForExact {
-			if slot, ok := p.popIdleLocked(streamKey, false); ok {
-				p.idleMu.Unlock()
-				p.busy.Add(1)
-				return slot, true
-			}
+		if w.elem != nil {
+			p.waiters.Remove(w.elem)
+			w.elem = nil
 		}
-
-		wake := p.idleWake
+		p.waiting.Add(-1)
 		p.idleMu.Unlock()
+	}
 
-		if !isWaiting {
-			isWaiting = true
-			p.waiting.Add(1)
-		}
-		if !waitForExact {
-			p.tryStartDemandSpawn()
-		}
-
-		waitUntil := deadline
-		if waitForExact && affinityDeadline.Before(waitUntil) {
-			waitUntil = affinityDeadline
-		}
-		rem := time.Until(waitUntil)
-		if rem <= 0 {
-			if waitForExact {
-				// Grace window expired; re-loop once to take any idle LRU slot.
-				continue
-			}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case slot := <-w.grantCh:
+		if slot == nil {
 			return nil, false
 		}
-		timer := time.NewTimer(rem)
-		select {
-		case <-wake:
-			timer.Stop()
-		case <-timer.C:
-			if !waitForExact {
-				return nil, false
-			}
-		case <-ctx.Done():
-			timer.Stop()
-			return nil, false
-		case <-p.poolCtx.Done():
-			timer.Stop()
-			return nil, false
-		}
+		return slot, true
+	case <-timer.C:
+		cancelWaiter()
+		return nil, false
+	case <-ctx.Done():
+		cancelWaiter()
+		return nil, false
+	case <-p.poolCtx.Done():
+		cancelWaiter()
+		return nil, false
 	}
 }
 
@@ -201,7 +220,6 @@ func (p *Pool) removeIdleSlotsForHelperLocked(h *warmHelper) {
 	}
 	if n != len(p.idleList) {
 		p.idleList = p.idleList[:n]
-		p.notifyIdleLocked()
 	}
 }
 
@@ -225,8 +243,9 @@ func (p *Pool) releaseSlot(slot *helperSlot, countJob bool, forceRecycle bool) {
 	shouldDrain := closed || forceRecycle || h.draining || h.jobsServed >= p.cfg.MaxJobsPerHelper
 	if !shouldDrain && len(p.idleList) < p.maxSlots() {
 		h.stateMu.Unlock()
-		p.idleList = append(p.idleList, slot)
-		p.notifyIdleLocked()
+		if !p.handoffSlotLocked(slot) {
+			p.idleList = append(p.idleList, slot)
+		}
 		p.idleMu.Unlock()
 		return
 	}
@@ -375,9 +394,6 @@ func (p *Pool) tryStartDemandSpawn() {
 				"lane", p.cfg.Lane,
 				"err", err,
 			)
-			p.idleMu.Lock()
-			p.notifyIdleLocked()
-			p.idleMu.Unlock()
 			return
 		}
 		if !p.addSpawnedHelper(h) {
@@ -537,8 +553,10 @@ func (p *Pool) addHelper(h *warmHelper, decSpawning bool) bool {
 	p.idleMu.Lock()
 	added := false
 	if len(p.idleList) < p.maxSlots() {
-		p.idleList = append(p.idleList, &helperSlot{helper: h})
-		p.notifyIdleLocked()
+		slot := &helperSlot{helper: h}
+		if !p.handoffSlotLocked(slot) {
+			p.idleList = append(p.idleList, slot)
+		}
 		added = true
 	}
 	p.idleMu.Unlock()

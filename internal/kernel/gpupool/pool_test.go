@@ -756,7 +756,7 @@ func TestPoolFallbackWhenHelperAbsentOrDeclines(t *testing.T) {
 	})
 }
 
-func TestDualLaneEngineIsolation(t *testing.T) {
+func TestSeparateLanePoolsIsolation(t *testing.T) {
 	tmpDir := t.TempDir()
 	logPath := filepath.Join(tmpDir, "dual-lane.log")
 	t.Setenv(envWantGPUPoolMock, "1")
@@ -772,33 +772,39 @@ func TestDualLaneEngineIsolation(t *testing.T) {
 		Hardware:       testVAAPIMatrix(false),
 		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
+	interactiveCfg := baseCfg
+	interactiveCfg.Lane = helperwire.LaneInteractive
+	backgroundCfg := baseCfg
+	backgroundCfg.Lane = helperwire.LaneBackground
 
-	engine := NewDualLaneEngine(DualLaneConfig{
-		Interactive: baseCfg,
-		Background:  baseCfg,
-	})
+	interactivePool := New(interactiveCfg)
+	backgroundPool := New(backgroundCfg)
 	startCtx, startCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer startCancel()
-	if err := engine.Start(startCtx); err != nil {
-		t.Fatalf("engine.Start: %v", err)
+	if err := interactivePool.Start(startCtx); err != nil {
+		t.Fatalf("interactivePool.Start: %v", err)
+	}
+	if err := backgroundPool.Start(startCtx); err != nil {
+		t.Fatalf("backgroundPool.Start: %v", err)
 	}
 	defer func() {
 		closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer closeCancel()
-		_ = engine.Close(closeCtx)
+		_ = backgroundPool.Close(closeCtx)
+		_ = interactivePool.Close(closeCtx)
 	}()
 
-	st := engine.Stats()
-	if st.Interactive.Lane != helperwire.LaneInteractive || st.Interactive.WarmReady != 1 ||
-		st.Background.Lane != helperwire.LaneBackground || st.Background.WarmReady != 1 {
-		t.Fatalf("unexpected initial dual-lane stats: %+v", st)
+	ist, bst := interactivePool.Stats(), backgroundPool.Stats()
+	if ist.Lane != helperwire.LaneInteractive || ist.WarmReady != 1 ||
+		bst.Lane != helperwire.LaneBackground || bst.WarmReady != 1 {
+		t.Fatalf("unexpected initial lane stats: interactive=%+v background=%+v", ist, bst)
 	}
 
 	// Occupy the single background helper with a blocking job.
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	bgDone := make(chan error, 1)
 	go func() {
-		_, err := engine.Background().RunJobWithFDs(
+		_, err := backgroundPool.RunJobWithFDs(
 			bgCtx,
 			helperwire.JobKindProbe,
 			map[string]any{"block": true},
@@ -813,14 +819,14 @@ func TestDualLaneEngineIsolation(t *testing.T) {
 	// Wait until the background slot is busy.
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if engine.Background().Stats().Busy == 1 {
+		if backgroundPool.Stats().Busy == 1 {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if engine.Background().Stats().Busy != 1 {
+	if backgroundPool.Stats().Busy != 1 {
 		bgCancel()
-		t.Fatalf("expected background lane to be busy, stats=%+v", engine.Background().Stats())
+		t.Fatalf("expected background lane to be busy, stats=%+v", backgroundPool.Stats())
 	}
 
 	// Interactive lane must still execute immediately without being starved.
@@ -836,7 +842,7 @@ func TestDualLaneEngineIsolation(t *testing.T) {
 	}
 	defer f.Close()
 
-	resRaw, err := engine.Interactive().RunJobWithFDs(
+	resRaw, err := interactivePool.RunJobWithFDs(
 		context.Background(),
 		helperwire.JobKindProbe,
 		map[string]any{"offset": 0, "length": 9},
@@ -860,9 +866,9 @@ func TestDualLaneEngineIsolation(t *testing.T) {
 		t.Fatalf("background cancel err = %v, want context.Canceled", err)
 	}
 
-	finalStats := engine.Stats()
-	if finalStats.Interactive.JobsServed != 1 || finalStats.Background.FastCancels != 1 || finalStats.Background.WarmReady != 1 {
-		t.Fatalf("unexpected final dual-lane stats: %+v", finalStats)
+	ist, bst = interactivePool.Stats(), backgroundPool.Stats()
+	if ist.JobsServed != 1 || bst.FastCancels != 1 || bst.WarmReady != 1 {
+		t.Fatalf("unexpected final lane stats: interactive=%+v background=%+v", ist, bst)
 	}
 }
 
@@ -1274,29 +1280,58 @@ func TestPoolSessionAffinityAndLRUEviction(t *testing.T) {
 	}
 	p.releaseSlot(d, false, false)
 
-	// 4. Affinity grace wait: while stream-A is busy on h1 (simulating OpCancel in
-	// flight), a concurrent seek for stream-A waits briefly for h1 instead of
-	// stealing h3 or h2.
+	// 4. Directed affinity handoff under saturation: when all slots are busy and
+	//    both stream-E and stream-A are queued, releasing h1 (warm for stream-A)
+	//    hands h1 directly to stream-A with zero grace-wait sleep.
 	aBusy, ok := p.acquireSlotForStream(ctx, "stream-A")
 	if !ok || aBusy.helper.pid != 101 {
 		t.Fatalf("stream-A busy acquire got pid=%d, want 101", aBusy.helper.pid)
 	}
+	cBusy, ok := p.acquireSlotForStream(ctx, "stream-C")
+	if !ok || cBusy.helper.pid != 103 {
+		t.Fatalf("stream-C busy acquire got pid=%d, want 103", cBusy.helper.pid)
+	}
+	dBusy, ok := p.acquireSlotForStream(ctx, "stream-D")
+	if !ok || dBusy.helper.pid != 102 {
+		t.Fatalf("stream-D busy acquire got pid=%d, want 102", dBusy.helper.pid)
+	}
+	eDone := make(chan *helperSlot, 1)
+	aDone := make(chan *helperSlot, 1)
 	go func() {
-		time.Sleep(3 * time.Millisecond)
-		p.releaseSlot(aBusy, false, false)
+		s, _ := p.acquireSlotForStream(ctx, "stream-E")
+		eDone <- s
 	}()
-	aNext, ok := p.acquireSlotForStream(ctx, "stream-A")
-	if !ok || aNext.helper.pid != 101 {
-		t.Fatalf("stream-A grace-wait acquire got pid=%d ok=%v, want 101", aNext.helper.pid, ok)
+	// Wait until stream-E is queued ahead of stream-A.
+	for p.waiting.Load() < 1 {
+		time.Sleep(time.Millisecond)
+	}
+	go func() {
+		s, _ := p.acquireSlotForStream(ctx, "stream-A")
+		aDone <- s
+	}()
+	for p.waiting.Load() < 2 {
+		time.Sleep(time.Millisecond)
+	}
+	p.releaseSlot(aBusy, false, false)
+	aNext := <-aDone
+	if aNext == nil || aNext.helper.pid != 101 {
+		t.Fatalf("stream-A directed handoff got %+v, want pid 101", aNext)
+	}
+	p.releaseSlot(cBusy, false, false)
+	eNext := <-eDone
+	if eNext == nil || eNext.helper.pid != 103 {
+		t.Fatalf("stream-E FIFO handoff got %+v, want pid 103", eNext)
 	}
 	p.releaseSlot(aNext, false, false)
+	p.releaseSlot(eNext, false, false)
+	p.releaseSlot(dBusy, false, false)
 
 	st := p.Stats()
-	if st.SessionHits != 3 {
-		t.Fatalf("SessionHits=%d want 3", st.SessionHits)
+	if st.SessionHits != 5 {
+		t.Fatalf("SessionHits=%d want 5", st.SessionHits)
 	}
-	if st.SessionMisses != 4 {
-		t.Fatalf("SessionMisses=%d want 4", st.SessionMisses)
+	if st.SessionMisses != 5 {
+		t.Fatalf("SessionMisses=%d want 5", st.SessionMisses)
 	}
 }
 

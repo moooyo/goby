@@ -40,6 +40,12 @@ const (
 	maxIntentStateEntries               = 8192
 )
 
+type poolBusyError string
+
+func (e poolBusyError) Error() string          { return string(e) }
+func (e poolBusyError) PoolExhausted() bool    { return true }
+func (e poolBusyError) RetryAfterSeconds() int { return 2 }
+
 type preemptedError string
 
 func (e preemptedError) Error() string          { return string(e) }
@@ -53,7 +59,7 @@ func (e streamIdleError) StreamIdle() bool { return true }
 var (
 	// ErrPoolBusy maps to HTTP 503 + Retry-After when distinct concurrent
 	// sessions exceed the physical hardware transcode pool capacity.
-	ErrPoolBusy = errors.New("compute: hardware transcode pool busy")
+	ErrPoolBusy error = poolBusyError("compute: hardware transcode pool busy")
 	// ErrUnsupportedInput indicates an unsupported mode or missing transcode specification.
 	ErrUnsupportedInput = errors.New("compute: unsupported input")
 	// ErrPreempted indicates a pending seek request was superseded by a newer seek
@@ -270,15 +276,19 @@ type Scheduler struct {
 	baseCancel context.CancelFunc
 
 	prefetchSem chan struct{}
+	audioSem    chan struct{}
 
-	mu              sync.RWMutex
-	closed          bool
-	cacheNotify     chan struct{}
-	usedSlots       int
-	bgUsedSlots     int
-	fgPendingStarts int
-	waitQueue       list.List
-	waiterSeq       uint64
+	mu                       sync.RWMutex
+	closed                   bool
+	cacheNotify              chan struct{}
+	usedSlots                int
+	bgUsedSlots              int
+	fgPendingStarts          int
+	waitQueue                list.List
+	waiterSeq                uint64
+	lastAffinityKey          string
+	consecutiveAffinity      int
+	consecutiveSeqPromotions int
 	sessions        map[sessionLaneKey]*sessionState
 	byStream        map[streamIdentity]map[*activeStream]struct{}
 	pendingByStream map[streamIdentity]map[*sessionState]struct{}
@@ -354,6 +364,12 @@ func NewScheduler(runner BackendRunner, cache segcache.Store, cfg SchedulerConfi
 
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	prefetchCap := max(cfg.MaxPoolSlots, 4)
+	var audioSem chan struct{}
+	if ar, ok := runner.(interface{ DedicatedAudioSlots() int }); ok {
+		if audioSlots := ar.DedicatedAudioSlots(); audioSlots > 0 {
+			audioSem = make(chan struct{}, audioSlots)
+		}
+	}
 	s := &Scheduler{
 		runner:          runner,
 		cache:           cache,
@@ -363,6 +379,7 @@ func NewScheduler(runner BackendRunner, cache segcache.Store, cfg SchedulerConfi
 		baseCtx:         baseCtx,
 		baseCancel:      baseCancel,
 		prefetchSem:     make(chan struct{}, prefetchCap),
+		audioSem:        audioSem,
 		cacheNotify:     make(chan struct{}),
 		sessions:        make(map[sessionLaneKey]*sessionState),
 		byStream:        make(map[streamIdentity]map[*activeStream]struct{}),
@@ -903,10 +920,42 @@ func (s *Scheduler) streamSegment(
 		}
 		if sess.holdsSlot && s.shouldYieldReusedSlotLocked() {
 			sess.holdsSlot = false
-			s.releaseSlotLocked(false)
+			s.releaseSlotWithAffinityLocked(false, StreamKeyForRequest(req))
 		}
-		needSlot := !sess.holdsSlot
+		useAudioPool := s.usesDedicatedAudioPool(req.Mode)
+		needSlot := !useAudioPool && !sess.holdsSlot
 		s.mu.Unlock()
+
+		acquiredAudioSlot := false
+		releaseAudioIfHeld := func() {
+			if acquiredAudioSlot {
+				acquiredAudioSlot = false
+				s.releaseAudioSlot()
+			}
+		}
+		if useAudioPool {
+			if err := s.acquireAudioSlot(ctx, myGenCh); err != nil {
+				abortPending()
+				return false, 0, err
+			}
+			acquiredAudioSlot = true
+			if data, cerr := segcache.LocalStore(s.cache).Get(ctx, key); cerr == nil {
+				releaseAudioIfHeld()
+				if req.SessionID > 0 && req.IntentRevision > 0 && s.isStaleLocalIntent(req.SessionID, lane, req.IntentRevision) {
+					abortPending()
+					return false, 0, ErrPreempted
+				}
+				s.cacheHits.Add(1)
+				abortPending()
+				s.observeCachedDemand(req, sKey)
+				s.maybePrefetchNextBatch(req, sKey)
+				wrote, werr := deliverCachedSegment(req.SegmentIndex, data, writeChunk, writePart)
+				if werr != nil {
+					return true, wrote, werr
+				}
+				return true, wrote, nil
+			}
+		}
 
 		if needSlot {
 			cachedData, peerReady, acquired, acqErr := s.acquireSlotForSegment(ctx, myGenCh, sess, req, sKey, key)
@@ -992,18 +1041,27 @@ func (s *Scheduler) streamSegment(
 		s.mu.Lock()
 		if s.closed {
 			s.mu.Unlock()
+			releaseAudioIfHeld()
 			abortPending()
 			return false, 0, ErrSchedulerClosed
 		}
 		if cerr := ctx.Err(); cerr != nil {
 			s.mu.Unlock()
+			releaseAudioIfHeld()
 			abortPending()
 			return false, 0, cerr
 		}
 		if sess.gen != myGen || (req.SessionID > 0 && req.IntentRevision > 0 && s.isStaleLocalIntentLocked(req.SessionID, lane, req.IntentRevision)) {
 			s.mu.Unlock()
+			releaseAudioIfHeld()
 			abortPending()
 			return false, 0, ErrPreempted
+		}
+		if useAudioPool && s.findCoveringPeerLocked(sKey, req.SegmentIndex, nil) != nil {
+			s.mu.Unlock()
+			releaseAudioIfHeld()
+			abortPending()
+			continue
 		}
 
 		startReq := req
@@ -1037,16 +1095,19 @@ func (s *Scheduler) streamSegment(
 			s.mu.Lock()
 			if s.closed {
 				s.mu.Unlock()
+				releaseAudioIfHeld()
 				abortPending()
 				return false, 0, ErrSchedulerClosed
 			}
 			if cerr := ctx.Err(); cerr != nil {
 				s.mu.Unlock()
+				releaseAudioIfHeld()
 				abortPending()
 				return false, 0, cerr
 			}
 			if sess.gen != myGen || (req.SessionID > 0 && req.IntentRevision > 0 && s.isStaleLocalIntentLocked(req.SessionID, lane, req.IntentRevision)) {
 				s.mu.Unlock()
+				releaseAudioIfHeld()
 				abortPending()
 				return false, 0, ErrPreempted
 			}
@@ -1054,17 +1115,22 @@ func (s *Scheduler) streamSegment(
 				startReq.MaxBatchSegments = clamped
 				s.overlapSaves.Add(int64(b - clamped))
 			}
-			if s.hasForegroundWaitersLocked() && (startReq.MaxBatchSegments <= 0 || startReq.MaxBatchSegments > 1) {
+			if !useAudioPool && s.hasForegroundWaitersLocked() && (startReq.MaxBatchSegments <= 0 || startReq.MaxBatchSegments > 1) {
 				startReq.MaxBatchSegments = 1
 			}
 		}
 		streamParent := reqid.WithContext(s.baseCtx, reqid.FromContext(ctx))
 		st := newActiveStream(streamParent, sess.id, sKey, startReq.SegmentIndex)
+		st.warmStreamKey = StreamKeyForRequest(startReq)
 		st.jumpStart = req.SeekByTime
 		if b := s.effectiveBatchSize(startReq); b > 0 {
 			st.batchSize.Store(int32(b))
 		}
-		if sess.holdsSlot {
+		if acquiredAudioSlot {
+			acquiredAudioSlot = false
+			st.holdsAudioSlot = true
+			st.slotOwner = sess
+		} else if sess.holdsSlot {
 			sess.holdsSlot = false
 			st.holdsSlot = true
 			st.slotOwner = sess

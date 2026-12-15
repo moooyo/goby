@@ -1,0 +1,461 @@
+package mediaplane
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/moooyo/goby/internal/core/compute"
+	"github.com/moooyo/goby/internal/kernel/mediaframe"
+	"github.com/moooyo/goby/internal/kernel/ticket"
+	"github.com/moooyo/goby/internal/platform/segcache"
+)
+
+func TestDefaultAudioBitrateBPS(t *testing.T) {
+	cases := []struct {
+		codec    string
+		channels int
+		want     int64
+	}{
+		{"aac", 0, 192_000},
+		{"aac", 1, 192_000},
+		{"aac", 2, 192_000},
+		{"aac", 3, 256_000},
+		{"aac", 4, 256_000},
+		{"aac", 5, 384_000},
+		{"aac", 6, 384_000},
+		{"aac", 8, 512_000},
+		{"opus", 0, 128_000},
+		{"opus", 1, 128_000},
+		{"opus", 2, 128_000},
+		{"opus", 4, 192_000},
+		{"opus", 6, 256_000},
+		{"libopus", 8, 384_000},
+	}
+
+	for _, tc := range cases {
+		got := DefaultAudioBitrateBPS(tc.codec, tc.channels)
+		if got != tc.want {
+			t.Errorf("DefaultAudioBitrateBPS(%q, %d) = %d, want %d", tc.codec, tc.channels, got, tc.want)
+		}
+	}
+}
+
+func TestTranscodeAdapterBuildSegmentRequestAudioBitrateScaling(t *testing.T) {
+	adapter := NewTranscodeAdapter(TranscodeAdapterConfig{})
+	ctx := context.Background()
+
+	t.Run("AudioCMAF scales 6ch AAC to 384kbps and 6ch Opus to 256kbps", func(t *testing.T) {
+		aacReq, err := adapter.BuildSegmentRequest(ctx, TranscodeRequest{
+			Mode:          TranscodeModeAudioCMAF,
+			AudioTrackIdx: 1,
+			GridMS:        4000,
+			Spec: &TranscodeSpec{
+				AudioCodec:    "aac",
+				AudioChannels: 6,
+			},
+		})
+		if err != nil {
+			t.Fatalf("BuildSegmentRequest(aac 6ch): %v", err)
+		}
+		if aacReq.AudioSpec == nil || aacReq.AudioSpec.BitrateBPS != 384_000 {
+			t.Fatalf("expected 384000 bps for 6ch AAC AudioSpec, got %+v", aacReq.AudioSpec)
+		}
+
+		opusReq, err := adapter.BuildSegmentRequest(ctx, TranscodeRequest{
+			Mode:          TranscodeModeAudioCMAF,
+			AudioTrackIdx: 1,
+			GridMS:        4000,
+			Spec: &TranscodeSpec{
+				AudioCodec:    "opus",
+				AudioChannels: 6,
+			},
+		})
+		if err != nil {
+			t.Fatalf("BuildSegmentRequest(opus 6ch): %v", err)
+		}
+		if opusReq.AudioSpec == nil || opusReq.AudioSpec.BitrateBPS != 256_000 {
+			t.Fatalf("expected 256000 bps for 6ch Opus AudioSpec, got %+v", opusReq.AudioSpec)
+		}
+	})
+
+	t.Run("WindowCMAF scales multi-channel audio bitrate and leaves video-only at 0", func(t *testing.T) {
+		winReq, err := adapter.BuildSegmentRequest(ctx, TranscodeRequest{
+			Mode:          TranscodeModeWindowCMAF,
+			Track:         "av",
+			AudioTrackIdx: 1,
+			GridMS:        4000,
+			Spec: &TranscodeSpec{
+				VideoCodec:       "h264",
+				AudioCodec:       "aac",
+				AudioChannels:    8,
+				SelectedAudioIdx: 1,
+				BurnSubtitleIdx:  -1,
+			},
+		})
+		if err != nil {
+			t.Fatalf("BuildSegmentRequest(window 8ch): %v", err)
+		}
+		if winReq.WindowSpec == nil || winReq.WindowSpec.AudioBitrateBPS != 512_000 {
+			t.Fatalf("expected 512000 bps for 8ch AAC WindowSpec, got %+v", winReq.WindowSpec)
+		}
+
+		videoOnlyReq, err := adapter.BuildSegmentRequest(ctx, TranscodeRequest{
+			Mode:          TranscodeModeWindowCMAF,
+			Track:         "video",
+			AudioTrackIdx: -1,
+			GridMS:        4000,
+			Spec: &TranscodeSpec{
+				VideoCodec:       "h264",
+				AudioCodec:       "aac",
+				AudioChannels:    6,
+				SelectedAudioIdx: -1,
+				BurnSubtitleIdx:  -1,
+			},
+		})
+		if err != nil {
+			t.Fatalf("BuildSegmentRequest(video-only): %v", err)
+		}
+		if videoOnlyReq.WindowSpec == nil || videoOnlyReq.WindowSpec.AudioBitrateBPS != 0 {
+			t.Fatalf("expected 0 audio bitrate for video-only WindowSpec, got %+v", videoOnlyReq.WindowSpec)
+		}
+	})
+
+	t.Run("WindowCMAF PreserveHDR distinguishes DoVi P8.1/P7 from DoVi P5", func(t *testing.T) {
+		for _, tc := range []struct {
+			name         string
+			dvProfile    int
+			wantPreserve bool
+		}{
+			{"DoVi_P8", 8, true},
+			{"DoVi_P7", 7, true},
+			{"DoVi_P5", 5, false},
+		} {
+			req, err := adapter.BuildSegmentRequest(ctx, TranscodeRequest{
+				Mode:          TranscodeModeWindowCMAF,
+				Track:         "video",
+				AudioTrackIdx: -1,
+				GridMS:        4000,
+				Asset: AssetMeta{
+					AssetID: 99,
+					Video: &VideoTrackMeta{
+						Index:         0,
+						Codec:         "hevc",
+						BitDepth:      10,
+						Chroma:        "4:2:0",
+						ColorTransfer: "smpte2084",
+						DVProfile:     tc.dvProfile,
+					},
+				},
+				Spec: &TranscodeSpec{
+					VideoCodec:       "hevc",
+					TargetBitDepth:   10,
+					ToneMapSDR:       false,
+					SelectedAudioIdx: -1,
+					BurnSubtitleIdx:  -1,
+				},
+			})
+			if err != nil {
+				t.Fatalf("%s: BuildSegmentRequest: %v", tc.name, err)
+			}
+			if req.WindowSpec == nil {
+				t.Fatalf("%s: nil WindowSpec", tc.name)
+			}
+			if req.WindowSpec.DVProfile != tc.dvProfile {
+				t.Fatalf("%s: DVProfile = %d, want %d", tc.name, req.WindowSpec.DVProfile, tc.dvProfile)
+			}
+			if req.WindowSpec.PreserveHDR != tc.wantPreserve {
+				t.Fatalf("%s: PreserveHDR = %v, want %v", tc.name, req.WindowSpec.PreserveHDR, tc.wantPreserve)
+			}
+		}
+	})
+}
+
+type stubAdapterFrameRunner struct{}
+
+func (stubAdapterFrameRunner) RunStreamFrames(
+	_ context.Context,
+	req compute.SegmentRequest,
+	emitPart func(segIndex int, hdr mediaframe.Header, payload []byte, isFinal bool) error,
+) error {
+	if err := emitPart(-1, mediaframe.Header{Type: mediaframe.TypeInit}, []byte("init"), true); err != nil {
+		return err
+	}
+	for seg := req.SegmentIndex; seg < req.SegmentIndex+12; seg++ {
+		if err := emitPart(seg, mediaframe.Header{Type: mediaframe.TypePart, Flags: mediaframe.FlagFinalPart}, []byte("seg"), true); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func TestTranscodeAdapterPropagatesIntentRevisionToSegmentRequest(t *testing.T) {
+	adapter := NewTranscodeAdapter(TranscodeAdapterConfig{})
+
+	t.Run("window_cmaf_from_ticket_claims", func(t *testing.T) {
+		req, err := adapter.BuildSegmentRequest(context.Background(), TranscodeRequest{
+			Mode:  TranscodeModeWindowCMAF,
+			Track: "video",
+			Asset: AssetMeta{AssetID: 55, MediaRevision: 2},
+			Claims: ticket.Claims{
+				SessionID:      10,
+				PlaybackID:     777,
+				IntentRevision: 4,
+			},
+			ProfileHash:   "1080p",
+			AudioTrackIdx: -1,
+			GridMS:        4000,
+		})
+		if err != nil {
+			t.Fatalf("BuildSegmentRequest: %v", err)
+		}
+		if req.SessionID != 777 || req.IntentRevision != 4 {
+			t.Fatalf("got SessionID=%d IntentRevision=%d, want 777, 4", req.SessionID, req.IntentRevision)
+		}
+	})
+
+	t.Run("audio_cmaf_from_ticket_claims", func(t *testing.T) {
+		req, err := adapter.BuildSegmentRequest(context.Background(), TranscodeRequest{
+			Mode:  TranscodeModeAudioCMAF,
+			Track: "audio-0",
+			Asset: AssetMeta{AssetID: 56, MediaRevision: 1},
+			Claims: ticket.Claims{
+				PlaybackID:     888,
+				IntentRevision: 7,
+			},
+			ProfileHash:   "audio-aac",
+			AudioTrackIdx: 0,
+			GridMS:        4000,
+		})
+		if err != nil {
+			t.Fatalf("BuildSegmentRequest: %v", err)
+		}
+		if req.SessionID != 888 || req.IntentRevision != 7 {
+			t.Fatalf("got SessionID=%d IntentRevision=%d, want 888, 7", req.SessionID, req.IntentRevision)
+		}
+	})
+}
+
+func TestTranscodeAdapterObserveCachedSegmentIntentOrdering(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	cache, err := segcache.NewRingStore(16<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+
+	schedA, err := compute.NewScheduler(stubAdapterFrameRunner{}, cache, compute.SchedulerConfig{
+		MaxPoolSlots: 2, SeekDebounce: -1, LookaheadSegments: 2, IdleTimeout: 30 * time.Second, NodeID: "adapter-node",
+	})
+	if err != nil {
+		t.Fatalf("NewScheduler A: %v", err)
+	}
+	defer func() { _ = schedA.Close() }()
+
+	adapterA := NewTranscodeAdapter(TranscodeAdapterConfig{Scheduler: schedA})
+
+	if _, err := adapterA.EnsureSegment(ctx, TranscodeRequest{
+		Mode:  TranscodeModeWindowCMAF,
+		Track: "video",
+		Asset: AssetMeta{AssetID: 61, MediaRevision: 1},
+		Claims: ticket.Claims{
+			PlaybackID:     9123,
+			IntentRevision: 1,
+		},
+		ProfileHash:   "1080p",
+		AudioTrackIdx: -1,
+		SegmentIndex:  0,
+		GridMS:        4000,
+	}); err != nil {
+		t.Fatalf("adapterA.EnsureSegment(rev=1): %v", err)
+	}
+	if st := schedA.Stats(); st.ActiveStreams != 1 || st.UsedSlots != 1 {
+		t.Fatalf("expected 1 active stream, got %+v", st)
+	}
+
+	keyJump := segcache.SegmentKey{
+		Timeline:      segcache.Timeline{GridMS: 4000},
+		AssetID:       61,
+		MediaRevision: 1,
+		ProfileHash:   "1080p",
+		Track:         "video",
+		Index:         40,
+	}
+	adapterA.ObserveCachedSegmentIntent(9123, 2, keyJump, TranscodeModeWindowCMAF, nil)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if st := schedA.Stats(); st.ActiveStreams == 0 && st.UsedSlots == 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if st := schedA.Stats(); st.ActiveStreams != 0 || st.UsedSlots != 0 {
+		t.Fatalf("node-a did not retire rev=1 stream after cached jump rev=2: %+v", st)
+	}
+
+	if _, err := adapterA.EnsureSegment(ctx, TranscodeRequest{
+		Mode:  TranscodeModeWindowCMAF,
+		Track: "video",
+		Asset: AssetMeta{AssetID: 61, MediaRevision: 1},
+		Claims: ticket.Claims{
+			PlaybackID:     9123,
+			IntentRevision: 1,
+		},
+		ProfileHash:   "1080p",
+		AudioTrackIdx: -1,
+		SegmentIndex:  50,
+		GridMS:        4000,
+	}); !errors.Is(err, ErrRequestPreempted) {
+		t.Fatalf("stale EnsureSegment(rev=1) err = %v, want ErrRequestPreempted", err)
+	}
+}
+
+type recordingAdapterBatchRunner struct {
+	batchSize int
+	onRun     func(req compute.SegmentRequest)
+}
+
+func (r *recordingAdapterBatchRunner) BatchSize() int { return r.batchSize }
+
+func (r *recordingAdapterBatchRunner) RunStreamFrames(
+	_ context.Context,
+	req compute.SegmentRequest,
+	emitPart func(segIndex int, hdr mediaframe.Header, payload []byte, isFinal bool) error,
+) error {
+	if r.onRun != nil {
+		r.onRun(req)
+	}
+	if err := emitPart(-1, mediaframe.Header{Type: mediaframe.TypeInit}, []byte("init"), true); err != nil {
+		return err
+	}
+	limit := r.batchSize
+	if req.MaxBatchSegments > 0 && req.MaxBatchSegments < limit {
+		limit = req.MaxBatchSegments
+	}
+	for seg := req.SegmentIndex; seg < req.SegmentIndex+limit; seg++ {
+		if err := emitPart(seg, mediaframe.Header{Type: mediaframe.TypePart, Flags: mediaframe.FlagFinalPart}, []byte("seg"), true); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func TestTranscodeAdapterPropagatesSeekByTimeWithoutChangingCacheKey(t *testing.T) {
+	adapter := NewTranscodeAdapter(TranscodeAdapterConfig{})
+
+	for _, tc := range []struct {
+		name       string
+		mode       string
+		track      string
+		audioIdx   int
+		seekByTime bool
+	}{
+		{name: "video_seek_true", mode: TranscodeModeWindowCMAF, track: "video", audioIdx: -1, seekByTime: true},
+		{name: "video_seek_false", mode: TranscodeModeWindowCMAF, track: "video", audioIdx: -1, seekByTime: false},
+		{name: "audio_seek_true", mode: TranscodeModeAudioCMAF, track: "audio-0", audioIdx: 0, seekByTime: true},
+		{name: "audio_seek_false", mode: TranscodeModeAudioCMAF, track: "audio-0", audioIdx: 0, seekByTime: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := TranscodeRequest{
+				SeekByTime:    tc.seekByTime,
+				Mode:          tc.mode,
+				Track:         tc.track,
+				Asset:         AssetMeta{AssetID: 71, MediaRevision: 3, DurationMS: 60_000},
+				Claims:        ticket.Claims{PlaybackID: 555, IntentRevision: 2},
+				ProfileHash:   "1080p",
+				AudioTrackIdx: tc.audioIdx,
+				SegmentIndex:  4,
+				GridMS:        4000,
+			}
+			got, err := adapter.BuildSegmentRequest(context.Background(), base)
+			if err != nil {
+				t.Fatalf("BuildSegmentRequest: %v", err)
+			}
+			if got.SeekByTime != tc.seekByTime {
+				t.Fatalf("got SeekByTime=%v, want %v", got.SeekByTime, tc.seekByTime)
+			}
+			other := base
+			other.SeekByTime = !tc.seekByTime
+			gotOther, err := adapter.BuildSegmentRequest(context.Background(), other)
+			if err != nil {
+				t.Fatalf("BuildSegmentRequest(other): %v", err)
+			}
+			if got.CacheKey(4) != gotOther.CacheKey(4) {
+				t.Fatalf("CacheKey changed with SeekByTime: %+v vs %+v", got.CacheKey(4), gotOther.CacheKey(4))
+			}
+		})
+	}
+}
+
+func TestTranscodeAdapterSeekByTimeClampsSingleSegmentThenNumberedResumesBatch(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	cache, err := segcache.NewRingStore(16<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	var dispatched []compute.SegmentRequest
+	runner := &recordingAdapterBatchRunner{
+		batchSize: 4,
+		onRun: func(req compute.SegmentRequest) {
+			dispatched = append(dispatched, req)
+		},
+	}
+	sched, err := compute.NewScheduler(runner, cache, compute.SchedulerConfig{
+		MaxPoolSlots:  2,
+		BatchSegments: 4,
+		SeekDebounce:  -1,
+		IdleTimeout:   -1,
+	})
+	if err != nil {
+		t.Fatalf("NewScheduler: %v", err)
+	}
+	defer func() { _ = sched.Close() }()
+
+	adapter := NewTranscodeAdapter(TranscodeAdapterConfig{Scheduler: sched})
+	makeReq := func(seg int, seekByTime bool, intentRev int64) TranscodeRequest {
+		return TranscodeRequest{
+			SeekByTime:    seekByTime,
+			Mode:          TranscodeModeWindowCMAF,
+			Track:         "video",
+			Asset:         AssetMeta{AssetID: 72, MediaRevision: 1, DurationMS: 120_000},
+			Claims:        ticket.Claims{PlaybackID: 9901, IntentRevision: intentRev},
+			ProfileHash:   "1080p",
+			AudioTrackIdx: -1,
+			SegmentIndex:  seg,
+			GridMS:        4000,
+		}
+	}
+
+	if _, err := adapter.EnsureSegment(ctx, makeReq(20, true, 1)); err != nil {
+		t.Fatalf("EnsureSegment(prime seg=20, SeekByTime=true): %v", err)
+	}
+	if _, err := adapter.EnsureSegment(ctx, makeReq(0, true, 2)); err != nil {
+		t.Fatalf("EnsureSegment(seg=0, SeekByTime=true): %v", err)
+	}
+	if len(dispatched) != 2 || dispatched[1].SegmentIndex != 0 || dispatched[1].MaxBatchSegments != 1 || !dispatched[1].SeekByTime {
+		t.Fatalf("repeated seek dispatch = %+v, want seg=0 MaxBatchSegments=1 SeekByTime=true", dispatched)
+	}
+
+	if _, err := adapter.StreamSegmentFrames(ctx, makeReq(1, false, 2), func(mediaframe.Header, []byte) error { return nil }); err != nil {
+		t.Fatalf("StreamSegmentFrames(seg=1, SeekByTime=false): %v", err)
+	}
+	if len(dispatched) != 3 || dispatched[2].SegmentIndex != 1 || dispatched[2].MaxBatchSegments != 0 || dispatched[2].SeekByTime {
+		t.Fatalf("numbered dispatch = %+v, want seg=1 MaxBatchSegments=0 SeekByTime=false", dispatched)
+	}
+}
+
+func TestErrPoolBusyImplementsPoolExhaustedAndRetryAfter(t *testing.T) {
+	var pe poolExhaustedError
+	if !errors.As(compute.ErrPoolBusy, &pe) || !pe.PoolExhausted() {
+		t.Fatalf("compute.ErrPoolBusy must satisfy poolExhaustedError")
+	}
+	var ra retryAfterError
+	if !errors.As(compute.ErrPoolBusy, &ra) || ra.RetryAfterSeconds() != 2 {
+		t.Fatalf("compute.ErrPoolBusy must satisfy retryAfterError(2)")
+	}
+}

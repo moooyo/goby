@@ -264,12 +264,142 @@ func TestSchedulerWeightedFairnessOrderAndNoSeekerStarvation(t *testing.T) {
 	mu.Lock()
 	got := append([]int64(nil), order...)
 	mu.Unlock()
-	// With identical QueueTimeout deadlines and zero barging across cacheNotify
-	// wakeups, strict EDF preserves exact FIFO arrival order with zero starvation.
-	if want := []int64{30, 20, 11, 12, 13, 14}; !slices.Equal(got, want) {
-		t.Fatalf("EDF FIFO admission order = %v, want %v", got, want)
+	// Within the same non-urgent deadline band (identical QueueTimeout) and zero
+	// barging across cacheNotify wakeups, steady sequential playback is protected
+	// ahead of scrubbing jumps up to maxConsecutiveSeqPromotions (2) before
+	// admitting the earliest jump so seekers never starve.
+	if want := []int64{11, 12, 30, 13, 14, 20}; !slices.Equal(got, want) {
+		t.Fatalf("weighted sequential-protected EDF admission order = %v, want %v", got, want)
 	}
 }
+
+func TestSchedulerAffinityAwareEDFAndDedicatedAudioSlots(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	// 1. Warm-session affinity promotion within same non-urgent deadline band,
+	//    bounded by maxConsecutiveAffinity so non-matching waiters never starve.
+	cache, err := segcache.NewRingStore(8<<20, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cache.Close()
+
+	sched, err := NewScheduler(&g4GatedRunner{}, cache, SchedulerConfig{
+		MaxPoolSlots: 1, QueueTimeout: 10 * time.Second, SeekDebounce: -1, IdleTimeout: -1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sched.Close() }()
+
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	sched.now = func() time.Time { return now }
+
+	sched.mu.Lock()
+	w1 := sched.enqueueSlotWaiterLocked(slotDemandSpec{
+		deadline: now.Add(10 * time.Second), streamKey: "stream-B", isJump: true,
+	}, now)
+	w2 := sched.enqueueSlotWaiterLocked(slotDemandSpec{
+		deadline: now.Add(10 * time.Second), streamKey: "stream-A", isJump: true,
+	}, now)
+	w3 := sched.enqueueSlotWaiterLocked(slotDemandSpec{
+		deadline: now.Add(10 * time.Second), streamKey: "stream-A", isJump: true,
+	}, now)
+	w4 := sched.enqueueSlotWaiterLocked(slotDemandSpec{
+		deadline: now.Add(10 * time.Second), streamKey: "stream-A", isJump: true,
+	}, now)
+
+	// Consecutive affinity wins capped at 2 for stream-A, then stream-B must run.
+	if got := sched.pickNextWaiterWithAffinityLocked("stream-A"); got != w2 {
+		t.Fatalf("pick #1 = %v, want w2 (stream-A affinity #1)", got)
+	}
+	if got := sched.pickNextWaiterWithAffinityLocked("stream-A"); got != w3 {
+		t.Fatalf("pick #2 = %v, want w3 (stream-A affinity #2)", got)
+	}
+	if got := sched.pickNextWaiterWithAffinityLocked("stream-A"); got != w1 {
+		t.Fatalf("pick #3 = %v, want w1 (anti-starvation fallback to stream-B)", got)
+	}
+	if got := sched.pickNextWaiterWithAffinityLocked("stream-A"); got != w4 {
+		t.Fatalf("pick #4 = %v, want w4 (remaining stream-A)", got)
+	}
+
+	// Urgent deadline (<= urgentDeadlineSlack) must always override affinity & sequential protection.
+	wSeq := sched.enqueueSlotWaiterLocked(slotDemandSpec{
+		deadline: now.Add(10 * time.Second), streamKey: "stream-A", isJump: false,
+	}, now)
+	wUrgent := sched.enqueueSlotWaiterLocked(slotDemandSpec{
+		deadline: now.Add(1 * time.Second), streamKey: "stream-C", isJump: true,
+	}, now)
+	if got := sched.pickNextWaiterWithAffinityLocked("stream-A"); got != wUrgent {
+		t.Fatalf("urgent pick = %v, want wUrgent", got)
+	}
+	if got := sched.pickNextWaiterWithAffinityLocked("stream-A"); got != wSeq {
+		t.Fatalf("remaining pick = %v, want wSeq", got)
+	}
+	sched.mu.Unlock()
+
+	// 2. Dedicated AudioPool accounting: ModeAudioCMAF uses audioSem without consuming
+	//    video UsedSlots or triggering video PlaybackPressure().
+	audioStarted := make(chan struct{})
+	audioProceed := make(chan struct{})
+	audioRunner := &dedicatedAudioTestRunner{
+		slots: 2,
+		g4GatedRunner: g4GatedRunner{
+			onStart: func(runCtx context.Context, req SegmentRequest, emit func(int, mediaframe.Header, []byte, bool) error) error {
+				if req.Mode == ModeAudioCMAF {
+					close(audioStarted)
+					select {
+					case <-audioProceed:
+					case <-runCtx.Done():
+						return runCtx.Err()
+					}
+				}
+				return emitTestBatch(runCtx, req, 1, 0, nil, emit)
+			},
+		},
+	}
+	audioSched, err := NewScheduler(audioRunner, cache, SchedulerConfig{
+		MaxPoolSlots: 1, BatchSegments: 1, QueueTimeout: 4 * time.Second, SeekDebounce: -1, IdleTimeout: -1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = audioSched.Close() }()
+
+	audioDone := make(chan error, 1)
+	go func() {
+		_, err := audioSched.FetchSegment(ctx, SegmentRequest{
+			SessionID: 1, IntentRevision: 1, AssetID: 500, MediaRevision: 1,
+			Track: "audio-0", Mode: ModeAudioCMAF, ProfileHash: "aac",
+			GridDurationMS: 4000, TotalDurationMS: 120000, SegmentIndex: 0,
+		})
+		audioDone <- err
+	}()
+	awaitBatchEvent(t, audioStarted)
+
+	if st := audioSched.Stats(); st.UsedSlots != 0 {
+		t.Fatalf("active ModeAudioCMAF consumed video UsedSlots=%d, want 0", st.UsedSlots)
+	}
+	if audioSched.PlaybackPressure() {
+		t.Fatal("active ModeAudioCMAF must not falsely trigger video PlaybackPressure()")
+	}
+	// A video transcode must still acquire the single video slot immediately while audio is running.
+	if _, err := audioSched.FetchSegment(ctx, testSegReq(2, 501, 0, false)); err != nil {
+		t.Fatalf("video FetchSegment while dedicated audio active: %v", err)
+	}
+	close(audioProceed)
+	if err := awaitBatchEvent(t, audioDone); err != nil {
+		t.Fatalf("audio FetchSegment: %v", err)
+	}
+}
+
+type dedicatedAudioTestRunner struct {
+	g4GatedRunner
+	slots int
+}
+
+func (r *dedicatedAudioTestRunner) DedicatedAudioSlots() int { return r.slots }
 
 // TestSchedulerSpeculativeYieldProtectsSharedSubscribers covers lookahead
 // yielding under foreground contention for both repeated numbered seeks and

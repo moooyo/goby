@@ -209,6 +209,28 @@ impl HelperHandler for CpuHandler {
                 let (r, val) = detect_markers::run_detect_markers(&spec, in_file, cancel);
                 (jid, r, val)
             }
+            "subset_font" => {
+                let spec = match parse_subset_font_spec(spec) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return (
+                            String::new(),
+                            JobResult::error("invalid_request", true, format!("malformed subset_font spec JSON: {}", e)),
+                            None,
+                        );
+                    }
+                };
+                let Some(out_file) = out_file else {
+                    return (
+                        spec.job_id,
+                        JobResult::error("invalid_request", true, "subset_font job requires an attached 'out' fd"),
+                        None,
+                    );
+                };
+                let jid = spec.job_id.clone();
+                let (r, val) = run_subset_font(&spec, in_file, out_file, cancel);
+                (jid, r, val)
+            }
             other => (
                 String::new(),
                 JobResult::error("unsupported", true, format!("unsupported job kind '{}'", other)),
@@ -370,6 +392,7 @@ fn main() -> ExitCode {
                         "build_bif".to_string(),
                         "detect_markers".to_string(),
                         "resize_image".to_string(),
+                        "subset_font".to_string(),
                     ],
                     max_concurrent_jobs: 1,
                 };

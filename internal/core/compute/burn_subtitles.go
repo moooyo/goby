@@ -13,7 +13,6 @@ import (
 
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/subtitle"
-	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
 )
 
@@ -26,10 +25,64 @@ const (
 
 var globalBurnSubMu sync.Mutex
 
-// readInlineBurnSubtitleFile reads a materialized text subtitle file into memory
-// when its size fits within ffmpeg.MaxInlineBurnSubtitleBytes (4 MiB) so remote
-// stateless workers can burn in text subtitles without local tmpfs dependencies.
-func readInlineBurnSubtitleFile(path string) ([]byte, string, bool) {
+// FontMaterializer supplies shared server-side font files (e.g. GOBY_FONT_DIR)
+// matched against ASS subtitle font references during burn-in materialization.
+type FontMaterializer interface {
+	Count() int
+	MaterializeMatchedFonts(destDir string, families []string, maxTotalBytes int64) (int, error)
+}
+
+// BurnSubtitleInput describes one candidate subtitle stream for burn-in caching.
+type BurnSubtitleInput struct {
+	Index   int
+	Codec   string
+	BlobKey string
+}
+
+// BurnAttachmentInput describes one embedded font attachment for burn-in caching.
+type BurnAttachmentInput struct {
+	Filename string
+	MimeType string
+	BlobKey  string
+}
+
+// BurnSubtitleCacheConfig configures bounded tmpfs materialization of text
+// subtitles and matched font attachments for local worker burn-in.
+type BurnSubtitleCacheConfig struct {
+	Blobs       blob.Store
+	SharedFonts FontMaterializer
+	Dir         string
+	MaxBytes    int64
+	MaxFiles    int
+	Now         func() time.Time
+}
+
+// BurnSubtitleCache manages deterministic, bounded tmpfs caching of content-
+// addressed text subtitles and per-asset font directories for burn-in transcodes.
+type BurnSubtitleCache struct {
+	blobs       blob.Store
+	sharedFonts FontMaterializer
+	dir         string
+	maxBytes    int64
+	maxFiles    int
+	now         func() time.Time
+}
+
+// NewBurnSubtitleCache constructs a BurnSubtitleCache.
+func NewBurnSubtitleCache(cfg BurnSubtitleCacheConfig) *BurnSubtitleCache {
+	return &BurnSubtitleCache{
+		blobs:       cfg.Blobs,
+		sharedFonts: cfg.SharedFonts,
+		dir:         cfg.Dir,
+		maxBytes:    cfg.MaxBytes,
+		maxFiles:    cfg.MaxFiles,
+		now:         cfg.Now,
+	}
+}
+
+// ReadInlineBurnSubtitleFile reads a materialized text subtitle file into memory
+// when its size fits within ffmpeg.MaxInlineBurnSubtitleBytes (4 MiB).
+func ReadInlineBurnSubtitleFile(path string) ([]byte, string, bool) {
 	info, err := os.Stat(path)
 	if err != nil || info.IsDir() || info.Size() <= 0 || info.Size() > ffmpeg.MaxInlineBurnSubtitleBytes {
 		return nil, "", false
@@ -45,14 +98,19 @@ func readInlineBurnSubtitleFile(path string) ([]byte, string, bool) {
 	return raw, ext, true
 }
 
-// MaterializeBurnSubtitle writes a content-addressed subtitle blob into a
+// HasSharedFonts reports whether a non-empty shared font library is attached.
+func (c *BurnSubtitleCache) HasSharedFonts() bool {
+	return c != nil && c.sharedFonts != nil && c.sharedFonts.Count() > 0
+}
+
+// MaterializeSubtitle writes a content-addressed text subtitle blob into a
 // deterministic temp cache path under os.TempDir() (writable tmpfs even on
-// read-only OCI containers) so FFmpeg's subtitles filter can burn it in.
-func (a *Adapter) MaterializeBurnSubtitle(ctx context.Context, subs []mediaplane.SubtitleMeta, subIdx int) (string, error) {
-	if a.blobs == nil || subIdx < 0 {
+// read-only OCI containers).
+func (c *BurnSubtitleCache) MaterializeSubtitle(ctx context.Context, subs []BurnSubtitleInput, subIdx int) (string, error) {
+	if c == nil || c.blobs == nil || subIdx < 0 {
 		return "", nil
 	}
-	var target *mediaplane.SubtitleMeta
+	var target *BurnSubtitleInput
 	for i := range subs {
 		if subs[i].Index == subIdx {
 			target = &subs[i]
@@ -73,19 +131,18 @@ func (a *Adapter) MaterializeBurnSubtitle(ctx context.Context, subs []mediaplane
 	case "srt", "subrip":
 		ext = ".srt"
 	default:
-		// Only text subtitles can be passed to FFmpeg's subtitles= filter.
 		return "", nil
 	}
 
-	dir := a.burnSubDir
+	dir := c.dir
 	if dir == "" {
 		dir = filepath.Join(os.TempDir(), "goby-burn-subs")
 	}
-	maxBytes := a.burnSubMaxBytes
+	maxBytes := c.maxBytes
 	if maxBytes <= 0 {
 		maxBytes = defaultBurnSubMaxBytes
 	}
-	maxFiles := a.burnSubMaxFiles
+	maxFiles := c.maxFiles
 	if maxFiles <= 0 {
 		maxFiles = defaultBurnSubMaxFiles
 	}
@@ -98,8 +155,8 @@ func (a *Adapter) MaterializeBurnSubtitle(ctx context.Context, subs []mediaplane
 	globalBurnSubMu.Lock()
 	if _, err := os.Stat(dst); err == nil {
 		touchNow := time.Now()
-		if a.now != nil {
-			touchNow = a.now()
+		if c.now != nil {
+			touchNow = c.now()
 		}
 		_ = os.Chtimes(dst, touchNow, touchNow)
 		globalBurnSubMu.Unlock()
@@ -107,7 +164,7 @@ func (a *Adapter) MaterializeBurnSubtitle(ctx context.Context, subs []mediaplane
 	}
 	globalBurnSubMu.Unlock()
 
-	rc, _, err := a.blobs.Get(ctx, target.BlobKey)
+	rc, _, err := c.blobs.Get(ctx, target.BlobKey)
 	if err != nil {
 		return "", err
 	}
@@ -145,27 +202,29 @@ func (a *Adapter) MaterializeBurnSubtitle(ctx context.Context, subs []mediaplane
 		return "", err
 	}
 	touchNow := time.Now()
-	if a.now != nil {
-		touchNow = a.now()
+	if c.now != nil {
+		touchNow = c.now()
 	}
 	_ = os.Chtimes(dst, touchNow, touchNow)
 	evictBurnSubCacheLocked(dir, dst, maxBytes, maxFiles, touchNow)
 	return dst, nil
 }
 
-// materializeBurnSubtitleFonts writes embedded font attachments (e.g. MKV ASS fonts)
-// and any matched shared fonts from GOBY_FONT_DIR into a deterministic per-asset
-// subdirectory inside the burn-subtitle cache dir so libass can load them via
-// FFmpeg's `subtitles=...:fontsdir=...` option.
-func (a *Adapter) materializeBurnSubtitleFonts(
+// MaterializeFonts writes embedded font attachments (e.g. MKV ASS fonts) and
+// any matched shared fonts from GOBY_FONT_DIR into a deterministic per-asset
+// subdirectory inside the burn-subtitle cache dir so libass can load them.
+func (c *BurnSubtitleCache) MaterializeFonts(
 	ctx context.Context,
 	assetID int64,
 	mediaRev int32,
-	attachments []mediaplane.AttachmentMeta,
+	attachments []BurnAttachmentInput,
 	burnSubPath string,
 ) (string, error) {
-	var fonts []mediaplane.AttachmentMeta
-	if a.blobs != nil {
+	if c == nil {
+		return "", nil
+	}
+	var fonts []BurnAttachmentInput
+	if c.blobs != nil {
 		for _, att := range attachments {
 			if isFontAttachment(att) {
 				fonts = append(fonts, att)
@@ -174,7 +233,7 @@ func (a *Adapter) materializeBurnSubtitleFonts(
 	}
 
 	var sharedRefFonts []string
-	if a.sharedFonts != nil && a.sharedFonts.Count() > 0 && burnSubPath != "" {
+	if c.sharedFonts != nil && c.sharedFonts.Count() > 0 && burnSubPath != "" {
 		ext := strings.ToLower(filepath.Ext(burnSubPath))
 		if ext == ".ass" || ext == ".ssa" {
 			if rawSub, rErr := os.ReadFile(burnSubPath); rErr == nil && len(rawSub) > 0 {
@@ -187,7 +246,7 @@ func (a *Adapter) materializeBurnSubtitleFonts(
 		return "", nil
 	}
 
-	baseDir := a.burnSubDir
+	baseDir := c.dir
 	if baseDir == "" {
 		baseDir = filepath.Join(os.TempDir(), "goby-burn-subs")
 	}
@@ -197,8 +256,8 @@ func (a *Adapter) materializeBurnSubtitleFonts(
 	}
 
 	maxFontBytes := defaultBurnSubFontMaxBytes
-	if a.burnSubMaxBytes > maxFontBytes {
-		maxFontBytes = a.burnSubMaxBytes
+	if c.maxBytes > maxFontBytes {
+		maxFontBytes = c.maxBytes
 	}
 
 	materialized := 0
@@ -213,7 +272,7 @@ func (a *Adapter) materializeBurnSubtitleFonts(
 			continue
 		}
 
-		rc, _, err := a.blobs.Get(ctx, att.BlobKey)
+		rc, _, err := c.blobs.Get(ctx, att.BlobKey)
 		if err != nil {
 			if firstErr == nil {
 				firstErr = err
@@ -266,9 +325,9 @@ func (a *Adapter) materializeBurnSubtitleFonts(
 		globalBurnSubMu.Unlock()
 	}
 
-	if len(sharedRefFonts) > 0 && a.sharedFonts != nil {
+	if len(sharedRefFonts) > 0 && c.sharedFonts != nil {
 		globalBurnSubMu.Lock()
-		n, sErr := a.sharedFonts.MaterializeMatchedFonts(fontsDir, sharedRefFonts, maxFontBytes)
+		n, sErr := c.sharedFonts.MaterializeMatchedFonts(fontsDir, sharedRefFonts, maxFontBytes)
 		globalBurnSubMu.Unlock()
 		materialized += n
 		if sErr != nil && firstErr == nil {
@@ -282,7 +341,7 @@ func (a *Adapter) materializeBurnSubtitleFonts(
 	return fontsDir, nil
 }
 
-func isFontAttachment(att mediaplane.AttachmentMeta) bool {
+func isFontAttachment(att BurnAttachmentInput) bool {
 	if !blob.IsValidKey(att.BlobKey) {
 		return false
 	}
@@ -308,7 +367,7 @@ func isFontAttachment(att mediaplane.AttachmentMeta) bool {
 	}
 }
 
-func sanitizeBurnFontFilename(att mediaplane.AttachmentMeta) string {
+func sanitizeBurnFontFilename(att BurnAttachmentInput) string {
 	extFromMime := func(mime string) string {
 		switch strings.ToLower(strings.TrimSpace(mime)) {
 		case "font/otf", "application/vnd.ms-opentype", "application/x-font-otf":
