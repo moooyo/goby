@@ -1495,6 +1495,205 @@ func TestStreamMediaSegment_MP4DirectMdatAndNormalizeFallbackParity(t *testing.T
 	})
 }
 
+func TestStreamMediaSegment_UpfrontNALExpansionCapEmitsZeroFragments(t *testing.T) {
+	t.Parallel()
+
+	const maxBoxBytes int64 = 1024
+	const targetBytes int64 = 512
+
+	t.Run("AVCC2_expanding_sample_in_fragment_1", func(t *testing.T) {
+		t.Parallel()
+		// Sample 0 (fragment 0): small valid 2-byte AVCC keyframe (200 bytes raw).
+		nal0 := append([]byte{0x65}, bytes.Repeat([]byte{0x11}, 197)...)
+		s0 := append(binary.BigEndian.AppendUint16(nil, uint16(len(nal0))), nal0...)
+
+		// Sample 1 (fragment 1): rawSize = maxBoxBytes - 8 = 1016 bytes so
+		// mdatHeaderSize + rawSize == 1024 <= maxBoxBytes, but rewriting the
+		// 2-byte NAL length prefix to 4 bytes expands it to 1018 bytes
+		// (mdat = 1026 > 1024). Upfront validation MUST reject before fragment 0.
+		nal1 := append([]byte{0x41}, bytes.Repeat([]byte{0x22}, int(maxBoxBytes)-8-2-1)...)
+		s1 := append(binary.BigEndian.AppendUint16(nil, uint16(len(nal1))), nal1...)
+		if int64(len(s1))+8 != maxBoxBytes {
+			t.Fatalf("test setup: len(s1)+8 = %d, want %d", len(s1)+8, maxBoxBytes)
+		}
+
+		mp4Bytes, built := cmaftest.BuildSyntheticMP4Fixture(cmaftest.SyntheticMP4Spec{
+			MovieTimescale: 90_000,
+			MovieDuration:  6_000,
+			Video: &cmaftest.SyntheticMP4TrackSpec{
+				ContainerTrackIndex: 0,
+				Config: cmaf.TrackConfig{
+					TrackID: 1, Codec: cmaf.CodecH264, Timescale: 90_000,
+					Width: 640, Height: 360, CodecConfig: sampleAVCC(2), NALLengthSize: 2,
+				},
+				STTS:    []cmaftest.MP4STTSEntry{{Count: 2, Delta: 3_000}},
+				STSS:    []uint32{1},
+				Samples: [][]byte{s0, s1},
+			},
+		})
+		idx, err := cmaftest.UnmarshalBuiltIndex(built)
+		if err != nil {
+			t.Fatalf("UnmarshalBuiltIndex: %v", err)
+		}
+		segs := idx.Segments(10_000)
+
+		emitted := 0
+		budget := cmaf.FragmentBudget{MaxBoxBytes: maxBoxBytes, TargetBytes: targetBytes}
+		_, err = idx.StreamVideoMediaSegmentWithBudget(bytes.NewReader(mp4Bytes), 1, segs[0], cmaf.DefaultCoalescePolicy(), budget, func(_ []byte, _ cmaf.FragmentMeta) error {
+			emitted++
+			return nil
+		})
+		if emitted != 0 {
+			t.Fatalf("emitted %d fragments before ErrOversizedSample, want 0", emitted)
+		}
+		var over cmaf.ErrOversizedSample
+		if !errors.As(err, &over) {
+			t.Fatalf("expected ErrOversizedSample, got %v", err)
+		}
+		if over.SampleIndex != 1 || over.BoxType != "mdat" || over.BoxBytes != maxBoxBytes+2 || over.MaxBoxBytes != maxBoxBytes {
+			t.Fatalf("unexpected ErrOversizedSample: %+v", over)
+		}
+	})
+
+	t.Run("AnnexB3_expanding_sample_in_fragment_1", func(t *testing.T) {
+		t.Parallel()
+		s0 := append([]byte{0x00, 0x00, 0x01, 0x65}, bytes.Repeat([]byte{0x33}, 196)...)
+		// 3-byte start code + 1013-byte NAL = 1016 bytes raw -> 1017 bytes normalized (mdat=1025 > 1024).
+		s1 := append([]byte{0x00, 0x00, 0x01, 0x41}, bytes.Repeat([]byte{0x44}, int(maxBoxBytes)-8-3-1)...)
+
+		mp4Bytes, built := cmaftest.BuildSyntheticMP4Fixture(cmaftest.SyntheticMP4Spec{
+			MovieTimescale: 90_000,
+			MovieDuration:  6_000,
+			Video: &cmaftest.SyntheticMP4TrackSpec{
+				ContainerTrackIndex: 0,
+				Config: cmaf.TrackConfig{
+					TrackID: 1, Codec: cmaf.CodecH264, Timescale: 90_000,
+					Width: 640, Height: 360, CodecConfig: sampleAVCC(4), NALLengthSize: 4,
+				},
+				STTS:    []cmaftest.MP4STTSEntry{{Count: 2, Delta: 3_000}},
+				STSS:    []uint32{1},
+				Samples: [][]byte{s0, s1},
+			},
+		})
+		idx, err := cmaftest.UnmarshalBuiltIndex(built)
+		if err != nil {
+			t.Fatalf("UnmarshalBuiltIndex: %v", err)
+		}
+		segs := idx.Segments(10_000)
+
+		emitted := 0
+		budget := cmaf.FragmentBudget{MaxBoxBytes: maxBoxBytes, TargetBytes: targetBytes}
+		_, err = idx.StreamVideoMediaSegmentWithBudget(bytes.NewReader(mp4Bytes), 1, segs[0], cmaf.DefaultCoalescePolicy(), budget, func(_ []byte, _ cmaf.FragmentMeta) error {
+			emitted++
+			return nil
+		})
+		if emitted != 0 {
+			t.Fatalf("emitted %d fragments before ErrOversizedSample, want 0", emitted)
+		}
+		var over cmaf.ErrOversizedSample
+		if !errors.As(err, &over) {
+			t.Fatalf("expected ErrOversizedSample, got %v", err)
+		}
+		if over.SampleIndex != 1 || over.BoxType != "mdat" || over.BoxBytes != maxBoxBytes+1 {
+			t.Fatalf("unexpected ErrOversizedSample: %+v", over)
+		}
+	})
+}
+
+func TestStreamRawAudioSegment_ADTSExactPostNormTotalBytes(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name       string
+		numSamples int
+	}{
+		{"single_batch", 12},
+		{"multi_batch", 4200}, // exceeds maxStreamReadBatchSamples (4096)
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			const payloadLen = 80
+			aacCfg := cmaf.TrackConfig{
+				TrackID: 1, Codec: cmaf.CodecAAC, Timescale: 48_000,
+				SampleRate: 48_000, Channels: 2, CodecConfig: sampleAACASC(2, 3, 2),
+			}
+			adtsSamples := make([][]byte, tc.numSamples)
+			for i := range adtsSamples {
+				payload := bytes.Repeat([]byte{byte(0x30 + (i % 64))}, payloadLen)
+				frameLen := 7 + len(payload)
+				adts := []byte{
+					0xFF, 0xF1, 0x4C,
+					byte(0x80 | ((frameLen >> 11) & 0x03)),
+					byte((frameLen >> 3) & 0xFF),
+					byte(((frameLen & 0x07) << 5) | 0x1F),
+					0xFC,
+				}
+				adtsSamples[i] = append(adts, payload...)
+			}
+
+			mp4Bytes, built := cmaftest.BuildSyntheticMP4Fixture(cmaftest.SyntheticMP4Spec{
+				MovieTimescale: 48_000,
+				MovieDuration:  uint64(tc.numSamples) * 1024,
+				Audios: []cmaftest.SyntheticMP4TrackSpec{{
+					ContainerTrackIndex: 0,
+					Config:              aacCfg,
+					STTS:                []cmaftest.MP4STTSEntry{{Count: uint32(tc.numSamples), Delta: 1024}},
+					Samples:             adtsSamples,
+					ChunkStride:         16,
+				}},
+			})
+			idx, err := cmaftest.UnmarshalBuiltIndex(built)
+			if err != nil {
+				t.Fatalf("UnmarshalBuiltIndex: %v", err)
+			}
+			// Supply a valid GBRA container codec tag while keeping tbl.cfg.Codec == CodecAAC
+			// so streamPlannedRawAudioSamples exercises its !noopNorm ADTS-stripping path.
+			idx.AudioTracks[0].CodecID = "ac-3"
+			seg := cmaf.SegmentSpec{StartMS: 0, EndMS: int64(tc.numSamples)*1024*1000/48_000 + 100}
+			wantTotal := int64(32 + len(aacCfg.CodecConfig) + tc.numSamples*(8+payloadLen))
+
+			// Dry-run (emit == nil) must return exact post-normalization byte count.
+			dryTotal, err := idx.StreamRawAudioSegmentWithPolicy(bytes.NewReader(mp4Bytes), 0, seg, cmaf.DefaultCoalescePolicy(), nil)
+			if err != nil {
+				t.Fatalf("StreamRawAudioSegmentWithPolicy(nil): %v", err)
+			}
+			if dryTotal != wantTotal {
+				t.Fatalf("dry-run totalBytes = %d, want %d (ADTS stripped)", dryTotal, wantTotal)
+			}
+
+			// Streaming emit must report exact post-normalization totalBytes on every chunk
+			// and match the actual emitted byte length.
+			var emitted bytes.Buffer
+			gotTotal, err := idx.StreamRawAudioSegmentWithPolicy(bytes.NewReader(mp4Bytes), 0, seg, cmaf.DefaultCoalescePolicy(), func(chunk []byte, totalBytes int64) error {
+				if totalBytes != wantTotal {
+					t.Fatalf("emit totalBytes = %d, want %d", totalBytes, wantTotal)
+				}
+				emitted.Write(chunk)
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("StreamRawAudioSegmentWithPolicy: %v", err)
+			}
+			if gotTotal != wantTotal || int64(emitted.Len()) != wantTotal {
+				t.Fatalf("returned=%d emitted=%d want=%d", gotTotal, emitted.Len(), wantTotal)
+			}
+			parsed, err := cmaf.UnmarshalRawAudioSegment(emitted.Bytes())
+			if err != nil {
+				t.Fatalf("UnmarshalRawAudioSegment: %v", err)
+			}
+			if len(parsed.Packets) != tc.numSamples {
+				t.Fatalf("packet count = %d, want %d", len(parsed.Packets), tc.numSamples)
+			}
+			for i, pkt := range parsed.Packets {
+				if len(pkt.Data) != payloadLen {
+					t.Fatalf("packet %d len = %d, want %d (ADTS header must be stripped)", i, len(pkt.Data), payloadLen)
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkStreamMP4DirectMdat(b *testing.B) {
 	sizes := make([]uint32, 96)
 	for i := range sizes {

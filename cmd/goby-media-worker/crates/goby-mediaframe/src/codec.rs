@@ -259,6 +259,40 @@ impl PreparedCodecBox {
             }
         }
     }
+
+    /// Synthesizes a valid fallback codec configuration box from `TrackConfig`
+    /// parameters when a lazy-extradata audio track (AC-3 / E-AC-3) has not yet
+    /// received a packet before the first fragment forces init-segment emission.
+    pub(crate) fn fallback_from_track_config(cfg: &TrackConfig) -> Option<Self> {
+        let bitrate_bps = if cfg.avg_bitrate > 0 {
+            cfg.avg_bitrate
+        } else {
+            cfg.max_bitrate
+        };
+        match cfg.codec {
+            Codec::Ac3 => Some(Self {
+                sample_entry_type: *b"ac-3",
+                config_box_type: *b"dac3",
+                config_payload: synthesize_fallback_dac3(
+                    cfg.sample_rate,
+                    cfg.channels,
+                    bitrate_bps,
+                ),
+                src_nal_len_size: 0,
+            }),
+            Codec::Eac3 => Some(Self {
+                sample_entry_type: *b"ec-3",
+                config_box_type: *b"dec3",
+                config_payload: synthesize_fallback_dec3(
+                    cfg.sample_rate,
+                    cfg.channels,
+                    bitrate_bps,
+                ),
+                src_nal_len_size: 0,
+            }),
+            _ => None,
+        }
+    }
 }
 
 /// Writes `ftyp` + `moov` initialization segment for all prepared tracks into `out`.
@@ -1499,6 +1533,26 @@ fn prepare_aac_esds(data: &[u8], avg_bitrate: u32, max_bitrate: u32) -> Option<V
     if data.len() >= 8 && data[0..4] == [0, 0, 0, 0] && data[4] == 0x03 {
         return Some(data.to_vec());
     }
+    // Raw ADTS packet (e.g. MPEG-TS AAC copy with empty extradata): parse the
+    // 7-byte ADTS fixed header and synthesize the exact 2-byte AudioSpecificConfig.
+    if data.len() >= 7 && data[0] == 0xFF && (data[1] & 0xF6) == 0xF0 {
+        let profile = (data[2] >> 6) & 0x03;
+        let audio_object_type = profile + 1;
+        let freq_idx = (data[2] >> 2) & 0x0F;
+        if freq_idx >= 13 {
+            return None;
+        }
+        let chan_cfg = ((data[2] & 0x01) << 2) | ((data[3] >> 6) & 0x03);
+        let asc0 = (audio_object_type << 3) | (freq_idx >> 1);
+        let asc1 = ((freq_idx & 0x01) << 7) | (chan_cfg << 3);
+        return Some(build_esds_payload(
+            0x40,
+            0x15,
+            &[asc0, asc1],
+            avg_bitrate,
+            max_bitrate,
+        ));
+    }
     Some(build_esds_payload(0x40, 0x15, data, avg_bitrate, max_bitrate))
 }
 
@@ -1593,6 +1647,105 @@ fn prepare_dac3(data: &[u8]) -> Option<Vec<u8>> {
     Some(data[..3].to_vec())
 }
 
+fn ac3_channels_to_acmod_lfe(channels: u16) -> (u8, u8) {
+    match channels {
+        1 => (1, 0),          // 1/0 (mono)
+        2 => (2, 0),          // 2/0 (stereo)
+        3 => (3, 0),          // 3/0 (L, C, R)
+        4 => (6, 0),          // 2/2 (L, R, Ls, Rs)
+        5 => (7, 0),          // 3/2 (L, C, R, Ls, Rs)
+        c if c >= 6 => (7, 1), // 3/2 + LFE (5.1 / 7.1)
+        _ => (2, 0),          // default stereo
+    }
+}
+
+fn synthesize_fallback_dac3(sample_rate: u32, channels: u16, bitrate_bps: u32) -> Vec<u8> {
+    const AC3_BITRATES_KBPS: [u32; 19] = [
+        32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640,
+    ];
+    let fscod: u8 = match sample_rate {
+        44_100 => 1,
+        32_000 => 2,
+        _ => 0, // 48 kHz default
+    };
+    let (acmod, lfeon) = ac3_channels_to_acmod_lfe(channels);
+    let bit_rate_code: u8 = if bitrate_bps > 0 {
+        let kbps = bitrate_bps / 1000;
+        AC3_BITRATES_KBPS
+            .iter()
+            .position(|&r| r >= kbps)
+            .unwrap_or(AC3_BITRATES_KBPS.len() - 1) as u8
+    } else if channels >= 6 {
+        15 // 448 kbps
+    } else {
+        10 // 192 kbps
+    };
+    let bsid: u8 = 8;
+    let bsmod: u8 = 0;
+    let packed: u32 = ((fscod as u32) << 22)
+        | ((bsid as u32) << 17)
+        | ((bsmod as u32) << 14)
+        | ((acmod as u32) << 11)
+        | ((lfeon as u32) << 10)
+        | ((bit_rate_code as u32) << 5);
+    vec![
+        ((packed >> 16) & 0xFF) as u8,
+        ((packed >> 8) & 0xFF) as u8,
+        (packed & 0xFF) as u8,
+    ]
+}
+
+fn synthesize_fallback_dec3(sample_rate: u32, channels: u16, bitrate_bps: u32) -> Vec<u8> {
+    let fscod: u8 = match sample_rate {
+        44_100 => 1,
+        32_000 => 2,
+        24_000 | 22_050 | 16_000 => 3,
+        _ => 0, // 48 kHz default
+    };
+    let (acmod, lfeon) = ac3_channels_to_acmod_lfe(channels);
+    let data_rate_kbps: u16 = if bitrate_bps > 0 {
+        (bitrate_bps / 1000).clamp(1, 0x1FFF) as u16
+    } else if channels >= 6 {
+        448
+    } else {
+        192
+    };
+    let bsid: u8 = 16;
+    let b0 = ((data_rate_kbps >> 5) & 0xFF) as u8;
+    let b1 = ((data_rate_kbps & 0x1F) as u8) << 3; // num_ind_sub = 0
+    let b2 = ((fscod & 0x03) << 6) | ((bsid & 0x1F) << 1);
+    let b3 = ((acmod & 0x07) << 1) | (lfeon & 0x01);
+    let b4 = 0u8; // num_dep_sub = 0, reserved = 0
+    vec![b0, b1, b2, b3, b4]
+}
+
+fn eac3_sample_rate(fscod: u8, fscod2: u8) -> Option<u32> {
+    if fscod == 3 {
+        match fscod2 {
+            0 => Some(24_000),
+            1 => Some(22_050),
+            2 => Some(16_000),
+            _ => None,
+        }
+    } else {
+        match fscod {
+            0 => Some(48_000),
+            1 => Some(44_100),
+            2 => Some(32_000),
+            _ => None,
+        }
+    }
+}
+
+fn eac3_num_blocks(numblkscod: u8) -> u32 {
+    match numblkscod {
+        0 => 1,
+        1 => 2,
+        2 => 3,
+        _ => 6,
+    }
+}
+
 fn prepare_dec3(data: &[u8]) -> Option<Vec<u8>> {
     if data.len() < 5 {
         return None;
@@ -1613,24 +1766,110 @@ fn prepare_dec3(data: &[u8]) -> Option<Vec<u8>> {
         let lfeon = br.read_bits(1)? as u8;
         let bsid = br.read_bits(5)? as u8;
         let _ = (strmtyp, substreamid);
-        let sr = match if fscod == 3 { fscod2 } else { fscod } {
-            0 => 48_000u32,
-            1 => 44_100u32,
-            _ => 32_000u32,
-        };
-        let blocks = match numblkscod {
-            0 => 1u32,
-            1 => 2,
-            2 => 3,
-            _ => 6,
-        };
-        let frame_bytes = (frmsiz + 1) * 2;
-        let data_rate_kbps = ((frame_bytes as u64 * 8 * sr as u64) / (blocks as u64 * 256 * 1000))
-            .min(0x1FFF) as u16;
+
+        let sr = eac3_sample_rate(fscod, fscod2)?;
+        let blocks = eac3_num_blocks(numblkscod);
+        let frame_bytes = ((frmsiz + 1) * 2) as usize;
+        let mut total_bps = (frame_bytes as u64 * 8 * sr as u64) / (blocks as u64 * 256);
+
+        // Walk any subsequent dependent substreams (strmtyp == 1) in this access
+        // unit (e.g. 7.1 / Atmos E-AC-3) to populate num_dep_sub, chan_loc, and
+        // aggregate data_rate.
+        let mut num_dep_sub: u8 = 0;
+        let mut chan_loc: u16 = 0;
+        let mut offset = frame_bytes;
+        while offset + 8 <= data.len() && data[offset] == 0x0B && data[offset + 1] == 0x77 {
+            let mut dbr = BitReader::new(&data[offset + 2..]);
+            let Some(dep_strmtyp) = dbr.read_bits(2) else {
+                break;
+            };
+            let Some(_dep_substreamid) = dbr.read_bits(3) else {
+                break;
+            };
+            let Some(dep_frmsiz) = dbr.read_bits(11) else {
+                break;
+            };
+            let dep_frame_bytes = ((dep_frmsiz as usize) + 1) * 2;
+            if dep_strmtyp != 1 || offset + dep_frame_bytes > data.len() {
+                break;
+            }
+            let Some(dep_fscod) = dbr.read_bits(2).map(|v| v as u8) else {
+                break;
+            };
+            let (dep_fscod2, dep_numblkscod) = if dep_fscod == 3 {
+                let Some(f2) = dbr.read_bits(2) else {
+                    break;
+                };
+                (f2 as u8, 3u8)
+            } else {
+                let Some(nb) = dbr.read_bits(2) else {
+                    break;
+                };
+                (0u8, nb as u8)
+            };
+            let Some(dep_sr) = eac3_sample_rate(dep_fscod, dep_fscod2) else {
+                break;
+            };
+            let dep_blocks = eac3_num_blocks(dep_numblkscod);
+            let Some(dep_acmod) = dbr.read_bits(3).map(|v| v as u8) else {
+                break;
+            };
+            let Some(_dep_lfeon) = dbr.read_bits(1) else {
+                break;
+            };
+            let Some(_dep_bsid) = dbr.read_bits(5) else {
+                break;
+            };
+
+            total_bps += (dep_frame_bytes as u64 * 8 * dep_sr as u64) / (dep_blocks as u64 * 256);
+            num_dep_sub = num_dep_sub.saturating_add(1).min(15);
+
+            // Parse dependent substream BSI up to custom channel map (ETSI TS 102 366 E.1.2.2).
+            if dbr.skip_bits(5).is_some() {
+                // compre + optional compr
+                if let Some(compre) = dbr.read_bits(1) {
+                    let ok_comp = if compre != 0 {
+                        dbr.skip_bits(8).is_some()
+                    } else {
+                        true
+                    };
+                    let ok_dual = if ok_comp && dep_acmod == 0 {
+                        if dbr.skip_bits(5).is_some() {
+                            match dbr.read_bits(1) {
+                                Some(1) => dbr.skip_bits(8).is_some(),
+                                Some(0) => true,
+                                _ => false,
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        ok_comp
+                    };
+                    if ok_dual && dbr.read_bits(1) == Some(1) {
+                        if let Some(chanmap) = dbr.read_bits(16) {
+                            // ETSI TS 102 366 Table E.5 -> Table F.6.1:
+                            // chanmap bits 10..=2 (Lc/Rc .. LFE2) map directly to
+                            // 9-bit chan_loc bits 8..=0 (MSB = Lc/Rc, bit 7 = Lrs/Rrs, LSB = LFE2).
+                            chan_loc |= ((chanmap >> 2) & 0x1FF) as u16;
+                        }
+                    }
+                }
+            }
+
+            offset += dep_frame_bytes;
+        }
+
+        let data_rate_kbps = (total_bps / 1000).min(0x1FFF) as u16;
         let b0 = ((data_rate_kbps >> 5) & 0xFF) as u8;
-        let b1 = (((data_rate_kbps & 0x1F) as u8) << 3) | 0; // num_ind_sub = 0 (1 substream)
+        let b1 = ((data_rate_kbps & 0x1F) as u8) << 3; // num_ind_sub = 0 (1 independent substream)
         let b2 = ((fscod & 0x03) << 6) | ((bsid & 0x1F) << 1);
         let b3 = ((acmod & 0x07) << 1) | (lfeon & 0x01);
+        if num_dep_sub > 0 {
+            let b4 = ((num_dep_sub & 0x0F) << 1) | (((chan_loc >> 8) & 0x01) as u8);
+            let b5 = (chan_loc & 0xFF) as u8;
+            return Some(vec![b0, b1, b2, b3, b4, b5]);
+        }
         let b4 = 0u8; // num_dep_sub=0, reserved=0
         return Some(vec![b0, b1, b2, b3, b4]);
     }
