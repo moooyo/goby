@@ -1402,11 +1402,12 @@ pub fn run_audio_cmaf(
     audio_cache: &AudioSessionCache,
     in_file: Option<File>,
     out_file: File,
+    arena_file: Option<File>,
     cancel: &Arc<CancelState>,
 ) -> JobResult {
     let session_key = AudioSessionKey::from_job(job, in_file.as_ref());
     let framing = build_audio_cmaf_framing(job);
-    let mut ofmt = match AvFormatOutput::open_cmaf_framed(out_file, cancel, framing) {
+    let mut ofmt = match AvFormatOutput::open_cmaf_framed(out_file, arena_file, cancel, framing) {
         Ok(o) => o,
         Err(res) => return res,
     };

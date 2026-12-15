@@ -10,6 +10,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/kernel/ticket"
+	"github.com/moooyo/goby/internal/platform/segcache"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
@@ -117,6 +118,14 @@ type TranscodeProvider interface {
 // entries).
 type MediaFrameTranscodeProvider interface {
 	StreamSegmentFrames(ctx context.Context, req TranscodeRequest, writePart func(hdr mediaframe.Header, payload []byte) error) (fromCache bool, err error)
+}
+
+// ZeroCopyMediaFrameTranscodeProvider is optionally implemented by
+// TranscodeProvider adapters capable of streaming sub-segment CMAF parts as
+// borrowed zero-copy *segcache.SegmentHandles so HTTP delivery can stream live
+// Arena parts and warm segcache hits directly via kernel sendfile(2).
+type ZeroCopyMediaFrameTranscodeProvider interface {
+	StreamSegmentHandles(ctx context.Context, req TranscodeRequest, writePart func(hdr mediaframe.Header, part *segcache.SegmentHandle) error) (fromCache bool, err error)
 }
 
 // segmentCachingTranscoder is optionally implemented by TranscodeProvider

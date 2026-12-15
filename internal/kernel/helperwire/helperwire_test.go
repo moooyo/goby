@@ -371,8 +371,8 @@ func TestFrameAndFDLimitsRejected(t *testing.T) {
 	if MaxControlFrameBytes != 1<<20 {
 		t.Fatalf("MaxControlFrameBytes = %d, want %d", MaxControlFrameBytes, 1<<20)
 	}
-	if MaxControlFDs != 2 {
-		t.Fatalf("MaxControlFDs = %d, want 2", MaxControlFDs)
+	if MaxControlFDs != 3 {
+		t.Fatalf("MaxControlFDs = %d, want 3", MaxControlFDs)
 	}
 
 	parent, childFile, err := NewSocketPair()
@@ -398,15 +398,37 @@ func TestFrameAndFDLimitsRejected(t *testing.T) {
 		t.Fatalf("oversize Send err = %v, want ErrFrameTooLarge", err)
 	}
 
-	// Too many FDs on Send must be rejected.
+	// 3 FDs ("in", "out", "arena") must succeed over SCM_RIGHTS.
 	r1, w1, _ := os.Pipe()
 	r2, w2, _ := os.Pipe()
 	defer r1.Close()
 	defer w1.Close()
 	defer r2.Close()
 	defer w2.Close()
-	if err := parent.Send(Message{Op: OpRun}, r1, w1, r2); !errors.Is(err, ErrTooManyFDs) {
-		t.Fatalf("3-fd Send err = %v, want ErrTooManyFDs", err)
+	arenaFile, err := os.CreateTemp(t.TempDir(), "arena-*")
+	if err != nil {
+		t.Fatalf("CreateTemp: %v", err)
+	}
+	defer arenaFile.Close()
+
+	if err := parent.Send(Message{Op: OpRun, ID: 7, FDs: []string{FDRoleIn, FDRoleOut, FDRoleArena}}, r1, w2, arenaFile); err != nil {
+		t.Fatalf("3-fd Send failed: %v", err)
+	}
+	rxMsg, rxFDs, err := child.RecvMessage()
+	if err != nil {
+		t.Fatalf("3-fd RecvMessage: %v", err)
+	}
+	for _, f := range rxFDs {
+		assertFDCloseOnExec(t, f)
+		_ = f.Close()
+	}
+	if len(rxFDs) != 3 || len(rxMsg.FDs) != 3 || rxMsg.FDs[2] != FDRoleArena {
+		t.Fatalf("3-fd RecvMessage got fds=%d roles=%v", len(rxFDs), rxMsg.FDs)
+	}
+
+	// Too many FDs (> MaxControlFDs) on Send must be rejected.
+	if err := parent.Send(Message{Op: OpRun}, r1, w1, r2, w2); !errors.Is(err, ErrTooManyFDs) {
+		t.Fatalf("4-fd Send err = %v, want ErrTooManyFDs", err)
 	}
 
 	// Oversized header on wire must be rejected on Recv before allocating.

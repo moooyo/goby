@@ -3,7 +3,7 @@
 //! Matches `internal/kernel/mediaframe` byte-for-byte:
 //!   Bytes  0..2  : magic ("GF" = 0x47, 0x46)
 //!   Byte   2     : (version << 4) | frame_type   (version = 1)
-//!   Byte   3     : flags (IDR=0x01, DISCONT=0x02, CACHED=0x04, FINAL_PART=0x08, AUDIO=0x10, VIDEO=0x20)
+//!   Byte   3     : flags (IDR=0x01, DISCONT=0x02, CACHED=0x04, FINAL_PART=0x08, AUDIO=0x10, VIDEO=0x20, ARENA_OFFSET=0x40)
 //!   Bytes  4..8  : stream_epoch (u32 BE)
 //!   Bytes  8..12 : seg_index    (u32 BE)
 //!   Bytes 12..14 : part_index   (u16 BE)
@@ -14,6 +14,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::fs::File;
 use std::io::{self, Write};
 
 pub const HEADER_SIZE: usize = 32;
@@ -51,6 +52,7 @@ pub const FLAG_CACHED: u8 = 0x04;
 pub const FLAG_FINAL_PART: u8 = 0x08;
 pub const FLAG_AUDIO: u8 = 0x10;
 pub const FLAG_VIDEO: u8 = 0x20;
+pub const FLAG_ARENA_OFFSET: u8 = 0x40;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Header {
@@ -100,6 +102,8 @@ pub struct MediaFrameConfig {
 /// receives the first chunk as soon as it finishes encoding.
 pub struct MediaFrameMuxSink {
     cfg: MediaFrameConfig,
+    arena: Option<File>,
+    arena_offset: u64,
     buf: Vec<u8>,
     init_acc: Vec<u8>,
     init_emitted: bool,
@@ -119,6 +123,10 @@ pub struct MediaFrameMuxSink {
 
 impl MediaFrameMuxSink {
     pub fn new(cfg: MediaFrameConfig) -> Self {
+        Self::with_arena(cfg, None)
+    }
+
+    pub fn with_arena(cfg: MediaFrameConfig, arena: Option<File>) -> Self {
         let anchor_ms = if cfg.anchor_start_ms > 0 {
             cfg.anchor_start_ms
         } else if let Some(first) = cfg.schedule.first() {
@@ -129,6 +137,8 @@ impl MediaFrameMuxSink {
         let next_seq = cfg.start_sequence.max(1);
         Self {
             cfg,
+            arena,
+            arena_offset: 0,
             buf: Vec::with_capacity(64 * 1024),
             init_acc: Vec::with_capacity(4096),
             init_emitted: false,
@@ -209,7 +219,8 @@ impl MediaFrameMuxSink {
             duration_us: 0,
             payload_len: 0,
         };
-        out.write_all(&eos.encode())
+        out.write_all(&eos.encode())?;
+        out.flush()
     }
 
     fn drain_boxes<W: Write>(&mut self, out: &mut W) -> io::Result<()> {
@@ -264,8 +275,7 @@ impl MediaFrameMuxSink {
                             duration_us: 0,
                             payload_len: init_payload.len() as u32,
                         };
-                        out.write_all(&hdr.encode())?;
-                        out.write_all(&init_payload)?;
+                        self.write_payload_frame(out, hdr, &[&init_payload])?;
                         self.init_emitted = true;
                     }
                 }
@@ -353,9 +363,61 @@ impl MediaFrameMuxSink {
         Ok(())
     }
 
+    fn write_payload_frame<W: Write>(
+        &mut self,
+        out: &mut W,
+        mut hdr: Header,
+        chunks: &[&[u8]],
+    ) -> io::Result<()> {
+        let mut total_len: usize = 0;
+        for c in chunks {
+            total_len = total_len.checked_add(c.len()).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "mediaframe payload length overflow",
+                )
+            })?;
+        }
+        hdr.payload_len = u32::try_from(total_len).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "mediaframe payload exceeds u32",
+            )
+        })?;
+
+        if let Some(ref mut arena_file) = self.arena {
+            let offset = self.arena_offset;
+            for c in chunks {
+                if !c.is_empty() {
+                    arena_file.write_all(c)?;
+                }
+            }
+            self.arena_offset = self
+                .arena_offset
+                .checked_add(total_len as u64)
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "arena offset overflow")
+                })?;
+            hdr.flags |= FLAG_ARENA_OFFSET;
+            let mut frame = [0u8; HEADER_SIZE + 8];
+            frame[..HEADER_SIZE].copy_from_slice(&hdr.encode());
+            frame[HEADER_SIZE..].copy_from_slice(&offset.to_be_bytes());
+            out.write_all(&frame)?;
+            out.flush()
+        } else {
+            out.write_all(&hdr.encode())?;
+            for c in chunks {
+                if !c.is_empty() {
+                    out.write_all(c)?;
+                }
+            }
+            Ok(())
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn write_part<W: Write>(
-        &self,
+        &mut self,
         out: &mut W,
         seg_index: u32,
         part_index: u16,
@@ -379,9 +441,7 @@ impl MediaFrameMuxSink {
             duration_us,
             payload_len: (moof.len() + mdat.len()) as u32,
         };
-        out.write_all(&hdr.encode())?;
-        out.write_all(moof)?;
-        out.write_all(mdat)
+        self.write_payload_frame(out, hdr, &[moof, mdat])
     }
 
     fn write_seg_done<W: Write>(&self, out: &mut W, seg_index: u32) -> io::Result<()> {
@@ -395,7 +455,8 @@ impl MediaFrameMuxSink {
             duration_us: self.current_seg_dur_us.min(u32::MAX as u64) as u32,
             payload_len: 0,
         };
-        out.write_all(&hdr.encode())
+        out.write_all(&hdr.encode())?;
+        out.flush()
     }
 }
 
@@ -1068,5 +1129,126 @@ mod tests {
             off += HEADER_SIZE + plen;
         }
         assert_eq!(seqs, vec![1, 2, 65]);
+    }
+
+    #[test]
+    fn mux_sink_with_arena_writes_contiguous_payloads_and_40b_descriptors() {
+        use std::io::{Read, Seek, SeekFrom};
+
+        let mut mdhd_body = vec![0u8; 16];
+        mdhd_body[12..16].copy_from_slice(&90_000u32.to_be_bytes());
+        let mdhd = make_box(b"mdhd", &mdhd_body);
+        let mdia = make_box(b"mdia", &mdhd);
+        let trak = make_box(b"trak", &mdia);
+        let ftyp = make_box(b"ftyp", b"iso5");
+        let moov = make_box(b"moov", &trak);
+
+        let moof0 = make_moof(0, 22_500, true);
+        let mdat0 = make_box(b"mdat", b"part-zero-bytes");
+        let moof1 = make_moof(22_500, 45_000, false);
+        let mdat1 = make_box(b"mdat", b"part-one-bytes");
+        let moof2 = make_moof(360_000, 45_000, true);
+        let mdat2 = make_box(b"mdat", b"seg-one-part-zero");
+
+        let cfg = MediaFrameConfig {
+            stream_epoch: 11,
+            grid_duration_ms: 4000,
+            anchor_start_ms: 0,
+            start_sequence: 0,
+            start_segment: 0,
+            schedule: Vec::new(),
+            track_flags: FLAG_VIDEO,
+        };
+
+        // Run inline baseline first to compare exact payloads.
+        let mut inline_sink = MediaFrameMuxSink::new(cfg.clone());
+        let mut inline_wire = Vec::new();
+        for chunk in [&ftyp, &moov, &moof0, &mdat0, &moof1, &mdat1, &moof2, &mdat2] {
+            inline_sink.push_bytes(chunk, &mut inline_wire).unwrap();
+        }
+        inline_sink.finish(&mut inline_wire).unwrap();
+
+        let mut expected_payloads: Vec<(u8, u32, Vec<u8>)> = Vec::new();
+        {
+            let mut off = 0usize;
+            while off < inline_wire.len() {
+                let hdr = &inline_wire[off..off + HEADER_SIZE];
+                let ftype = hdr[2] & 0x0F;
+                let seg = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+                let plen = u32::from_be_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]) as usize;
+                assert_eq!(hdr[3] & FLAG_ARENA_OFFSET, 0);
+                if ftype == TYPE_INIT || ftype == TYPE_PART {
+                    expected_payloads.push((
+                        ftype,
+                        seg,
+                        inline_wire[off + HEADER_SIZE..off + HEADER_SIZE + plen].to_vec(),
+                    ));
+                }
+                off += HEADER_SIZE + plen;
+            }
+        }
+
+        // Run Arena mode with an unlinked temp file.
+        let tmp_path = std::env::temp_dir().join(format!(
+            "goby-mediaframe-arena-test-{}.bin",
+            std::process::id()
+        ));
+        let arena_w = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp_path)
+            .unwrap();
+        let mut arena_r = arena_w.try_clone().unwrap();
+        let _ = std::fs::remove_file(&tmp_path);
+
+        let mut arena_sink = MediaFrameMuxSink::with_arena(cfg, Some(arena_w));
+        let mut arena_wire = Vec::new();
+        for chunk in [&ftyp, &moov, &moof0, &mdat0, &moof1, &mdat1, &moof2, &mdat2] {
+            arena_sink.push_bytes(chunk, &mut arena_wire).unwrap();
+        }
+        arena_sink.finish(&mut arena_wire).unwrap();
+
+        // Parse 40-byte arena descriptors and verify exact byte parity + contiguity.
+        let mut off = 0usize;
+        let mut expected_arena_off = 0u64;
+        let mut got_payloads: Vec<(u8, u32, Vec<u8>)> = Vec::new();
+        while off < arena_wire.len() {
+            let hdr = &arena_wire[off..off + HEADER_SIZE];
+            assert_eq!(&hdr[0..2], b"GF");
+            let ftype = hdr[2] & 0x0F;
+            let flags = hdr[3];
+            let seg = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+            let plen = u32::from_be_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]) as usize;
+            off += HEADER_SIZE;
+
+            if ftype == TYPE_INIT || ftype == TYPE_PART {
+                assert_ne!(flags & FLAG_ARENA_OFFSET, 0);
+                let desc = u64::from_be_bytes([
+                    arena_wire[off],
+                    arena_wire[off + 1],
+                    arena_wire[off + 2],
+                    arena_wire[off + 3],
+                    arena_wire[off + 4],
+                    arena_wire[off + 5],
+                    arena_wire[off + 6],
+                    arena_wire[off + 7],
+                ]);
+                off += 8;
+                assert_eq!(desc, expected_arena_off);
+                expected_arena_off += plen as u64;
+
+                arena_r.seek(SeekFrom::Start(desc)).unwrap();
+                let mut payload = vec![0u8; plen];
+                arena_r.read_exact(&mut payload).unwrap();
+                got_payloads.push((ftype, seg, payload));
+            } else {
+                assert_eq!(flags & FLAG_ARENA_OFFSET, 0);
+                assert_eq!(plen, 0);
+            }
+        }
+        assert_eq!(off, arena_wire.len());
+        assert_eq!(got_payloads, expected_payloads);
     }
 }

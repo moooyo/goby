@@ -17,6 +17,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
+	"github.com/moooyo/goby/internal/platform/segcache"
 )
 
 const (
@@ -305,8 +306,9 @@ func boundSoftwareJump(p *helperwire.JobStartPayload, seek bool, batch int) {
 }
 
 var (
-	_ BackendRunner = (*HelperPoolRunner)(nil)
-	_ BatchRunner   = (*HelperPoolRunner)(nil)
+	_ BackendRunner      = (*HelperPoolRunner)(nil)
+	_ ArenaBackendRunner = (*HelperPoolRunner)(nil)
+	_ BatchRunner        = (*HelperPoolRunner)(nil)
 )
 
 func StreamKeyForRequest(req SegmentRequest) string {
@@ -334,9 +336,14 @@ func resolveHelperInput(req SegmentRequest, specInput string) (mode, url string,
 	return "local_file", in, true
 }
 
-func (r *HelperPoolRunner) runFallbackFrames(ctx context.Context, rawReq SegmentRequest, emitPart func(segIndex int, hdr mediaframe.Header, payload []byte, isFinal bool) error) error {
+func (r *HelperPoolRunner) runFallbackArenaFrames(ctx context.Context, rawReq SegmentRequest, emitPart func(segIndex int, part StreamPart, isFinal bool) error) error {
 	if r != nil && r.Fallback != nil {
-		return r.Fallback.RunStreamFrames(ctx, rawReq, emitPart)
+		if ar, ok := r.Fallback.(ArenaBackendRunner); ok {
+			return ar.RunStreamArenaFrames(ctx, rawReq, emitPart)
+		}
+		return r.Fallback.RunStreamFrames(ctx, rawReq, func(segIndex int, hdr mediaframe.Header, payload []byte, isFinal bool) error {
+			return emitPart(segIndex, StreamPart{Header: hdr, Data: payload}, isFinal)
+		})
 	}
 	return errors.New("compute: resident Rust media engine pool is not configured")
 }
@@ -344,9 +351,23 @@ func (r *HelperPoolRunner) runFallbackFrames(ctx context.Context, rawReq Segment
 // RunStreamFrames executes one continuous local Rust worker transcode stream,
 // preserving verbatim mediaframe.v1 Header metadata on every emitted part.
 func (r *HelperPoolRunner) RunStreamFrames(ctx context.Context, rawReq SegmentRequest, emitPart func(segIndex int, hdr mediaframe.Header, payload []byte, isFinal bool) error) error {
+	return r.RunStreamArenaFrames(ctx, rawReq, func(segIndex int, part StreamPart, isFinal bool) error {
+		raw, err := part.Bytes()
+		if err != nil {
+			return err
+		}
+		return emitPart(segIndex, part.Header, raw, isFinal)
+	})
+}
+
+// RunStreamArenaFrames executes one continuous local Rust worker transcode
+// stream backed by a per-job shared ArenaFile (memfd on Linux, unlinked temp
+// file elsewhere) passed via SCM_RIGHTS so emitted media parts bypass Go heap
+// copies completely. Helpers emitting inline frames remain fully supported.
+func (r *HelperPoolRunner) RunStreamArenaFrames(ctx context.Context, rawReq SegmentRequest, emitPart func(segIndex int, part StreamPart, isFinal bool) error) error {
 	targetPool := r.poolForMode(rawReq.Mode)
 	if r == nil || targetPool == nil || !targetPool.Enabled() {
-		return r.runFallbackFrames(ctx, rawReq, emitPart)
+		return r.runFallbackArenaFrames(ctx, rawReq, emitPart)
 	}
 	req, err := rawReq.normalized()
 	if err != nil {
@@ -354,7 +375,7 @@ func (r *HelperPoolRunner) RunStreamFrames(ctx context.Context, rawReq SegmentRe
 	}
 	targetPool = r.poolForMode(req.Mode)
 	if targetPool == nil || !targetPool.Enabled() {
-		return r.runFallbackFrames(ctx, rawReq, emitPart)
+		return r.runFallbackArenaFrames(ctx, rawReq, emitPart)
 	}
 	if r.poison.isPoisoned(req.AssetID, req.MediaRevision, r.poisonNow(), r.poisonTTL()) {
 		return fmt.Errorf("%w: asset %d rev %d blocked by poison-asset circuit breaker after repeated helper crashes",
@@ -414,7 +435,7 @@ func (r *HelperPoolRunner) RunStreamFrames(ctx context.Context, rawReq SegmentRe
 	inputMode, inputURL, inputOK := resolveHelperInput(req, specInput)
 	if !inputOK {
 		targetPool.RecordFallback()
-		return r.runFallbackFrames(ctx, rawReq, emitPart)
+		return r.runFallbackArenaFrames(ctx, rawReq, emitPart)
 	}
 
 	var audioSchedule []cmaf.SegmentSpec
@@ -458,7 +479,7 @@ func (r *HelperPoolRunner) RunStreamFrames(ctx context.Context, rawReq SegmentRe
 	if !gpupool.HelperSupportsJob(basePayload, effectiveHW, nil) {
 		targetPool.RecordFallback()
 		if r.Fallback != nil {
-			return r.runFallbackFrames(ctx, rawReq, emitPart)
+			return r.runFallbackArenaFrames(ctx, rawReq, emitPart)
 		}
 		return fmt.Errorf("%w: goby-media-worker does not support requested transcode pipeline", ErrUnsupportedInput)
 	}
@@ -482,13 +503,25 @@ func (r *HelperPoolRunner) RunStreamFrames(ctx context.Context, rawReq SegmentRe
 			return openErr
 		}
 
+		var (
+			arena       *segcache.ArenaFile
+			arenaOSFile *os.File
+		)
+		if a, aErr := segcache.NewArenaFile(); aErr == nil {
+			arena = a
+			arenaOSFile = a.File()
+		}
+
 		emittedAny := false
-		runErr := targetPool.RunJob(ctx, payload, inputReader, func(outR io.Reader) (bool, error) {
-			return ConsumeMediaFrameStreamParts(outR, consumeOpts, func(segIndex int, hdr mediaframe.Header, data []byte, isFinal bool) error {
+		runErr := targetPool.RunJobWithArena(ctx, payload, inputReader, arenaOSFile, func(outR io.Reader) (bool, error) {
+			return ConsumeMediaFrameArenaParts(outR, arena, consumeOpts, func(segIndex int, part StreamPart, isFinal bool) error {
 				emittedAny = true
-				return emitPart(segIndex, hdr, data, isFinal)
+				return emitPart(segIndex, part, isFinal)
 			})
 		})
+		if arena != nil {
+			_ = arena.Release()
+		}
 		if cleanupIn != nil {
 			cleanupIn()
 		}
@@ -502,7 +535,7 @@ func (r *HelperPoolRunner) RunStreamFrames(ctx context.Context, rawReq SegmentRe
 				return fmt.Errorf("%w: %v", ErrPoolBusy, runErr)
 			}
 			if r.Fallback != nil && !emittedAny {
-				return r.runFallbackFrames(ctx, rawReq, emitPart)
+				return r.runFallbackArenaFrames(ctx, rawReq, emitPart)
 			}
 			return runErr
 		}

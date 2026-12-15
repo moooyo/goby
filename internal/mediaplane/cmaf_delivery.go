@@ -123,16 +123,82 @@ func (s *Service) serveTranscodedCMAFSegment(
 	r *http.Request,
 	p transcodedCMAFSegmentParams,
 ) error {
-	// Warm segcache fast path: serve with exact Content-Length and zero chunked overhead.
+	// Warm segcache fast path: serve via zero-copy SegmentHandle (sendfile(2) for
+	// Arena-backed and NVMe-spilled entries) with exact Content-Length.
 	if s.segments != nil {
-		if data, hitErr := s.segments.Get(ctx, p.key); hitErr == nil {
+		if handle, hitErr := segcache.OpenSegment(ctx, s.segments, p.key); hitErr == nil {
+			defer handle.Close()
 			if observer, ok := s.transcoder.(cachedDemandObserver); ok && p.sessionID > 0 && p.segIndex >= 0 && r != nil && r.Method == http.MethodGet && ctx.Err() == nil && r.Header.Get("Purpose") != "prefetch" && r.Header.Get("Sec-Purpose") != "prefetch" {
 				observer.ObserveCachedSegmentIntent(p.sessionID, p.intentRevision, p.key, p.mode, p.schedule)
 			}
 			setCMAFSegmentHeaders(w, "HIT", p.segIndex, p.segCount, p.segEndMS)
-			writeBytesResponse(w, r, p.contentType, p.cacheControl, data)
+			writeSegmentHandleResponse(w, r, p.contentType, p.cacheControl, handle)
 			return nil
 		}
+	}
+
+	// Cold miss zero-copy progressive streaming path for media segments when supported.
+	zcProg, hasZC := s.transcoder.(ZeroCopyMediaFrameTranscodeProvider)
+	if hasZC && p.segIndex >= 0 && (r == nil || r.Method != http.MethodHead) {
+		req, reqErr := p.buildReq(ctx)
+		if reqErr != nil {
+			return reqErr
+		}
+		flusher, _ := w.(http.Flusher)
+		headersWritten := false
+		cacher, hasCacher := s.transcoder.(segmentCachingTranscoder)
+		shouldPutCache := s.segments != nil && (!hasCacher || !cacher.CachesSegments())
+		var cacheBuf []byte
+		partPutCtx := context.WithoutCancel(ctx)
+
+		handlePart := func(_ mediaframe.Header, part *segcache.SegmentHandle) error {
+			if part == nil || part.Len() == 0 {
+				return nil
+			}
+			if !headersWritten {
+				setCMAFSegmentHeaders(w, "MISS", p.segIndex, p.segCount, p.segEndMS)
+				w.Header().Set("Content-Type", p.contentType)
+				w.Header().Set("Cache-Control", cacheControlNoStore)
+				w.WriteHeader(http.StatusOK)
+				headersWritten = true
+			}
+			if shouldPutCache && part.Len() > int64(segcache.MaxCacheableSegmentBytes-len(cacheBuf)) {
+				shouldPutCache = false
+				cacheBuf = nil
+			}
+			if shouldPutCache {
+				raw, berr := part.Bytes()
+				if berr != nil {
+					return berr
+				}
+				cacheBuf = append(cacheBuf, raw...)
+			}
+			if _, werr := part.WriteTo(w); werr != nil {
+				return werr
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+			return nil
+		}
+
+		_, streamErr := zcProg.StreamSegmentHandles(ctx, req, handlePart)
+		if streamErr != nil {
+			if !headersWritten {
+				return streamErr
+			}
+			panic(http.ErrAbortHandler)
+		}
+		if shouldPutCache && len(cacheBuf) > 0 {
+			_ = segcache.PutOwned(partPutCtx, s.segments, p.key, cacheBuf)
+		}
+		if !headersWritten {
+			setCMAFSegmentHeaders(w, "MISS", p.segIndex, p.segCount, p.segEndMS)
+			w.Header().Set("Content-Type", p.contentType)
+			w.Header().Set("Cache-Control", cacheControlNoStore)
+			w.WriteHeader(http.StatusOK)
+		}
+		return nil
 	}
 
 	// Cold miss progressive streaming path for media segments when supported by transcoder.

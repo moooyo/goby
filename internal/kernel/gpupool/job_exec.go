@@ -27,6 +27,20 @@ func (p *Pool) RunJob(
 	input io.Reader,
 	consumeOutput func(r io.Reader) (earlyStop bool, err error),
 ) error {
+	return p.RunJobWithArena(ctx, payload, input, nil, consumeOutput)
+}
+
+// RunJobWithArena executes one transcode job on a pre-warmed resident helper
+// subprocess, optionally attaching a caller-owned shared Arena *os.File under
+// the "arena" SCM_RIGHTS role for zero-copy mediaframe.v1 payload output.
+// RunJobWithArena never closes arenaFile; the caller owns its lifecycle.
+func (p *Pool) RunJobWithArena(
+	ctx context.Context,
+	payload helperwire.JobStartPayload,
+	input io.Reader,
+	arenaFile *os.File,
+	consumeOutput func(r io.Reader) (earlyStop bool, err error),
+) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -61,6 +75,7 @@ func (p *Pool) RunJob(
 		payload,
 		inFile,
 		input,
+		arenaFile,
 		true,
 		consumeOutput,
 		func(ready *helperwire.ReadyPayload) bool {
@@ -83,7 +98,7 @@ func (p *Pool) RunJobWithFDs(
 	wantOutput bool,
 	consumeOutput func(io.Reader) (bool, error),
 ) (json.RawMessage, error) {
-	return p.runJobWithFDs(ctx, kind, spec, inFile, input, wantOutput, consumeOutput, nil)
+	return p.runJobWithFDs(ctx, kind, spec, inFile, input, nil, wantOutput, consumeOutput, nil)
 }
 
 func (p *Pool) runJobWithFDs(
@@ -92,6 +107,7 @@ func (p *Pool) runJobWithFDs(
 	spec any,
 	inFile *os.File,
 	input io.Reader,
+	arenaFile *os.File,
 	wantOutput bool,
 	consumeOutput func(io.Reader) (bool, error),
 	validateReady func(*helperwire.ReadyPayload) bool,
@@ -180,6 +196,11 @@ func (p *Pool) runJobWithFDs(
 		}
 		fdRoles = append(fdRoles, helperwire.FDRoleOut)
 		sendFDs = append(sendFDs, outW)
+	}
+
+	if arenaFile != nil {
+		fdRoles = append(fdRoles, helperwire.FDRoleArena)
+		sendFDs = append(sendFDs, arenaFile)
 	}
 
 	seq := p.jobSeq.Add(1)

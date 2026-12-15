@@ -188,6 +188,39 @@ type SegmentChunkSink func(chunk []byte) error
 // served from warm segcache; hdr.Type == 0 when absent).
 type SegmentPartSink func(hdr mediaframe.Header, payload []byte) error
 
+// SegmentHandlePartSink receives progressive CMAF parts paired with verbatim
+// mediaframe.v1 Header metadata and a borrowed zero-copy *segcache.SegmentHandle
+// (enabling kernel sendfile(2) via WriteTo). Callers must not retain or close
+// part after the callback returns.
+type SegmentHandlePartSink func(hdr mediaframe.Header, part *segcache.SegmentHandle) error
+
+// StreamPart carries one emitted CMAF init or media part backed either by an
+// inline byte slice (Data != nil) or a zero-copy byte range inside a shared
+// segcache.ArenaFile (Arena != nil, [Offset, Offset+Length)).
+type StreamPart struct {
+	Header mediaframe.Header
+	Data   []byte
+	Arena  *segcache.ArenaFile
+	Offset int64
+	Length int64
+}
+
+// Len returns the exact byte length of the part payload.
+func (p StreamPart) Len() int64 {
+	if p.Arena != nil {
+		return p.Length
+	}
+	return int64(len(p.Data))
+}
+
+// Bytes materializes the part payload as a byte slice (zero-copy when inline).
+func (p StreamPart) Bytes() ([]byte, error) {
+	if p.Arena != nil {
+		return p.Arena.ReadRange(p.Offset, p.Length)
+	}
+	return p.Data, nil
+}
+
 // BackendRunner executes a CMAF transcode stream (either via local resident
 // Rust goby-gpu-helper or a remote goby-worker) and invokes emitPart for each
 // init (-1) and media (>=0) part with verbatim mediaframe.v1 Header metadata.
@@ -195,6 +228,13 @@ type SegmentPartSink func(hdr mediaframe.Header, payload []byte) error
 // reaches the configured watermark.
 type BackendRunner interface {
 	RunStreamFrames(ctx context.Context, req SegmentRequest, emitPart func(segIndex int, hdr mediaframe.Header, payload []byte, isFinal bool) error) error
+}
+
+// ArenaBackendRunner is optionally implemented by BackendRunner implementations
+// (such as HelperPoolRunner) capable of emitting zero-copy Arena-backed parts
+// directly from the resident Rust worker's shared memfd/tmpfs Arena FD.
+type ArenaBackendRunner interface {
+	RunStreamArenaFrames(ctx context.Context, req SegmentRequest, emitPart func(segIndex int, part StreamPart, isFinal bool) error) error
 }
 
 // BatchRunner is optionally implemented by BackendRunner implementations (such
@@ -413,7 +453,7 @@ func (s *Scheduler) FetchSegment(ctx context.Context, rawReq SegmentRequest) ([]
 			chunks = append(chunks, cp)
 			total += len(cp)
 			return nil
-		}, nil, &failover)
+		}, nil, nil, &failover)
 		if ctx.Err() == nil && attempt+1 < maxFetchRetries {
 			if errors.Is(err, errPeerPreempted) {
 				continue
@@ -461,7 +501,7 @@ func (s *Scheduler) StreamSegment(
 	if writeChunk == nil {
 		return false, 0, fmt.Errorf("%w: writeChunk callback is required", ErrUnsupportedInput)
 	}
-	return s.streamSegment(ctx, rawReq, writeChunk, nil, &segmentFailover{})
+	return s.streamSegment(ctx, rawReq, writeChunk, nil, nil, &segmentFailover{})
 }
 
 // StreamSegmentFrames streams the requested CMAF init (-1) or media (>=0)
@@ -475,7 +515,22 @@ func (s *Scheduler) StreamSegmentFrames(
 	if writePart == nil {
 		return false, 0, fmt.Errorf("%w: writePart callback is required", ErrUnsupportedInput)
 	}
-	return s.streamSegment(ctx, rawReq, nil, writePart, &segmentFailover{})
+	return s.streamSegment(ctx, rawReq, nil, writePart, nil, &segmentFailover{})
+}
+
+// StreamSegmentHandles streams the requested CMAF init (-1) or media (>=0)
+// segment to writePart using zero-copy *segcache.SegmentHandles so both live
+// progressive Arena parts and warm segcache hits (Arena or NVMe spill) transfer
+// directly via kernel sendfile(2) without copying whole segments into Go heap.
+func (s *Scheduler) StreamSegmentHandles(
+	ctx context.Context,
+	rawReq SegmentRequest,
+	writePart SegmentHandlePartSink,
+) (fromCache bool, totalBytes int, err error) {
+	if writePart == nil {
+		return false, 0, fmt.Errorf("%w: writePart callback is required", ErrUnsupportedInput)
+	}
+	return s.streamSegment(ctx, rawReq, nil, nil, writePart, &segmentFailover{})
 }
 
 // ObserveCachedSegment updates committed media-segment demand for a warm cache
@@ -510,11 +565,26 @@ func (s *Scheduler) ObserveCachedSegment(rawReq SegmentRequest) {
 	s.observeCachedDemand(req, streamIdentityFor(req))
 }
 
+func (s *Scheduler) lookupCachedForDelivery(ctx context.Context, key segcache.SegmentKey, preferHandle bool) (*segcache.SegmentHandle, []byte, bool) {
+	local := segcache.LocalStore(s.cache)
+	if preferHandle {
+		if h, err := segcache.OpenSegment(ctx, local, key); err == nil {
+			return h, nil, true
+		}
+		return nil, nil, false
+	}
+	if data, err := local.Get(ctx, key); err == nil {
+		return nil, data, true
+	}
+	return nil, nil, false
+}
+
 func (s *Scheduler) streamSegment(
 	ctx context.Context,
 	rawReq SegmentRequest,
 	writeChunk SegmentChunkSink,
 	writePart SegmentPartSink,
+	writeHandle SegmentHandlePartSink,
 	failover *segmentFailover,
 ) (fromCache bool, totalBytes int, err error) {
 	req, err := rawReq.normalized()
@@ -524,6 +594,7 @@ func (s *Scheduler) streamSegment(
 	key := req.CacheKey(req.SegmentIndex)
 	sKey := streamIdentityFor(req)
 	lane := sessionLaneForTrack(req.Track)
+	preferHandle := writeHandle != nil
 
 	// Reject strictly stale or already-stopped playback intents before mutating
 	// any demand state or triggering prefetches.
@@ -532,14 +603,16 @@ func (s *Scheduler) streamSegment(
 	}
 
 	// Fast path: warm segment hit in shared segcache (zero chunked overhead).
-	if data, cerr := segcache.LocalStore(s.cache).Get(ctx, key); cerr == nil {
+	if cachedHandle, cachedData, hit := s.lookupCachedForDelivery(ctx, key, preferHandle); hit {
 		if req.SessionID > 0 && req.IntentRevision > 0 && s.isStaleLocalIntent(req.SessionID, lane, req.IntentRevision) {
+			_ = cachedHandle.Close()
 			return false, 0, ErrPreempted
 		}
 		s.cacheHits.Add(1)
 		s.observeCachedDemand(req, sKey)
 		s.maybePrefetchNextBatch(req, sKey)
-		wrote, werr := deliverCachedSegment(req.SegmentIndex, data, writeChunk, writePart)
+		wrote, werr := deliverCached(req.SegmentIndex, cachedHandle, cachedData, writeChunk, writePart, writeHandle)
+		_ = cachedHandle.Close()
 		if werr != nil {
 			return true, wrote, werr
 		}
@@ -570,14 +643,16 @@ func (s *Scheduler) streamSegment(
 		if req.SessionID > 0 && req.IntentRevision > 0 && s.isStaleLocalIntent(req.SessionID, lane, req.IntentRevision) {
 			return false, 0, ErrPreempted
 		}
-		if data, cerr := segcache.LocalStore(s.cache).Get(ctx, key); cerr == nil {
+		if cachedHandle, cachedData, hit := s.lookupCachedForDelivery(ctx, key, preferHandle); hit {
 			if req.SessionID > 0 && req.IntentRevision > 0 && s.isStaleLocalIntent(req.SessionID, lane, req.IntentRevision) {
+				_ = cachedHandle.Close()
 				return false, 0, ErrPreempted
 			}
 			s.cacheHits.Add(1)
 			s.observeCachedDemand(req, sKey)
 			s.maybePrefetchNextBatch(req, sKey)
-			wrote, werr := deliverCachedSegment(req.SegmentIndex, data, writeChunk, writePart)
+			wrote, werr := deliverCached(req.SegmentIndex, cachedHandle, cachedData, writeChunk, writePart, writeHandle)
+			_ = cachedHandle.Close()
 			if werr != nil {
 				return true, wrote, werr
 			}
@@ -614,7 +689,7 @@ func (s *Scheduler) streamSegment(
 				s.mu.Unlock()
 				st.advanceCursorIfInWindow(req.SegmentIndex, s.cfg.LookaheadSegments)
 				s.maybePrefetchNextBatch(req, sKey)
-				wrote, ok, waitErr := s.streamFromActive(ctx, sess, subRef, st, key, writeChunk, writePart)
+				wrote, ok, waitErr := s.streamFromActive(ctx, sess, subRef, st, key, writeChunk, writePart, writeHandle)
 				if ok {
 					return false, wrote, nil
 				}
@@ -643,11 +718,12 @@ func (s *Scheduler) streamSegment(
 					s.cancelObsoleteSessionPrefetchesLocked(req.SessionID, lane, sKey, max(0, req.SegmentIndex), req.IntentRevision)
 				}
 				s.mu.Unlock()
-				if data, cerr := segcache.LocalStore(s.cache).Get(ctx, key); cerr == nil {
+				if cachedHandle, cachedData, hit := s.lookupCachedForDelivery(ctx, key, preferHandle); hit {
 					s.cacheHits.Add(1)
 					st.advanceCursorIfInWindow(req.SegmentIndex, s.cfg.LookaheadSegments)
 					s.maybePrefetchNextBatch(req, sKey)
-					wrote, werr := deliverCachedSegment(req.SegmentIndex, data, writeChunk, writePart)
+					wrote, werr := deliverCached(req.SegmentIndex, cachedHandle, cachedData, writeChunk, writePart, writeHandle)
+					_ = cachedHandle.Close()
 					if werr != nil {
 						return true, wrote, werr
 					}
@@ -708,7 +784,7 @@ func (s *Scheduler) streamSegment(
 			s.mu.Unlock()
 			s.coalescedWaits.Add(1)
 			peer.advanceCursorIfInWindow(req.SegmentIndex, s.cfg.LookaheadSegments)
-			wrote, ok, waitErr := s.streamFromActive(ctx, sess, subRef, peer, key, writeChunk, writePart)
+			wrote, ok, waitErr := s.streamFromActive(ctx, sess, subRef, peer, key, writeChunk, writePart, writeHandle)
 			if ok {
 				return false, wrote, nil
 			}
@@ -895,10 +971,11 @@ func (s *Scheduler) streamSegment(
 		}
 
 		// Re-check segcache in case another session filled this segment during debounce.
-		if data, cerr := segcache.LocalStore(s.cache).Get(ctx, key); cerr == nil {
+		if cachedHandle, cachedData, hit := s.lookupCachedForDelivery(ctx, key, preferHandle); hit {
 			s.cacheHits.Add(1)
 			abortPending()
-			wrote, werr := deliverCachedSegment(req.SegmentIndex, data, writeChunk, writePart)
+			wrote, werr := deliverCached(req.SegmentIndex, cachedHandle, cachedData, writeChunk, writePart, writeHandle)
+			_ = cachedHandle.Close()
 			if werr != nil {
 				return true, wrote, werr
 			}
@@ -939,9 +1016,10 @@ func (s *Scheduler) streamSegment(
 				return false, 0, err
 			}
 			acquiredAudioSlot = true
-			if data, cerr := segcache.LocalStore(s.cache).Get(ctx, key); cerr == nil {
+			if cachedHandle, cachedData, hit := s.lookupCachedForDelivery(ctx, key, preferHandle); hit {
 				releaseAudioIfHeld()
 				if req.SessionID > 0 && req.IntentRevision > 0 && s.isStaleLocalIntent(req.SessionID, lane, req.IntentRevision) {
+					_ = cachedHandle.Close()
 					abortPending()
 					return false, 0, ErrPreempted
 				}
@@ -949,7 +1027,8 @@ func (s *Scheduler) streamSegment(
 				abortPending()
 				s.observeCachedDemand(req, sKey)
 				s.maybePrefetchNextBatch(req, sKey)
-				wrote, werr := deliverCachedSegment(req.SegmentIndex, data, writeChunk, writePart)
+				wrote, werr := deliverCached(req.SegmentIndex, cachedHandle, cachedData, writeChunk, writePart, writeHandle)
+				_ = cachedHandle.Close()
 				if werr != nil {
 					return true, wrote, werr
 				}
@@ -958,9 +1037,10 @@ func (s *Scheduler) streamSegment(
 		}
 
 		if needSlot {
-			cachedData, peerReady, acquired, acqErr := s.acquireSlotForSegment(ctx, myGenCh, sess, req, sKey, key)
-			if cachedData != nil {
+			cachedHandle, cachedData, peerReady, acquired, acqErr := s.acquireSlotForSegment(ctx, myGenCh, sess, req, sKey, key, preferHandle)
+			if cachedHandle != nil || cachedData != nil {
 				if req.SessionID > 0 && req.IntentRevision > 0 && s.isStaleLocalIntent(req.SessionID, lane, req.IntentRevision) {
+					_ = cachedHandle.Close()
 					abortPending()
 					return false, 0, ErrPreempted
 				}
@@ -968,7 +1048,8 @@ func (s *Scheduler) streamSegment(
 				abortPending()
 				s.observeCachedDemand(req, sKey)
 				s.maybePrefetchNextBatch(req, sKey)
-				wrote, werr := deliverCachedSegment(req.SegmentIndex, cachedData, writeChunk, writePart)
+				wrote, werr := deliverCached(req.SegmentIndex, cachedHandle, cachedData, writeChunk, writePart, writeHandle)
+				_ = cachedHandle.Close()
 				if werr != nil {
 					return true, wrote, werr
 				}
@@ -985,9 +1066,10 @@ func (s *Scheduler) streamSegment(
 
 			// Re-check segcache immediately after winning a pool slot in case a
 			// peer filled the segment while we were queued.
-			if data, cerr := segcache.LocalStore(s.cache).Get(ctx, key); cerr == nil {
+			if cachedHandle, cachedData, hit := s.lookupCachedForDelivery(ctx, key, preferHandle); hit {
 				s.releaseSlot(false)
 				if req.SessionID > 0 && req.IntentRevision > 0 && s.isStaleLocalIntent(req.SessionID, lane, req.IntentRevision) {
+					_ = cachedHandle.Close()
 					abortPending()
 					return false, 0, ErrPreempted
 				}
@@ -995,7 +1077,8 @@ func (s *Scheduler) streamSegment(
 				abortPending()
 				s.observeCachedDemand(req, sKey)
 				s.maybePrefetchNextBatch(req, sKey)
-				wrote, werr := deliverCachedSegment(req.SegmentIndex, data, writeChunk, writePart)
+				wrote, werr := deliverCached(req.SegmentIndex, cachedHandle, cachedData, writeChunk, writePart, writeHandle)
+				_ = cachedHandle.Close()
 				if werr != nil {
 					return true, wrote, werr
 				}
@@ -1160,7 +1243,7 @@ func (s *Scheduler) streamSegment(
 
 		go s.runActiveStream(st, startReq)
 
-		wrote, ok, waitErr := s.streamFromActive(ctx, sess, subRef, st, key, writeChunk, writePart)
+		wrote, ok, waitErr := s.streamFromActive(ctx, sess, subRef, st, key, writeChunk, writePart, writeHandle)
 		if ok {
 			return false, wrote, nil
 		}

@@ -10,6 +10,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
+	"github.com/moooyo/goby/internal/platform/segcache"
 )
 
 const defaultHelperGridMS int64 = 4000
@@ -195,22 +196,54 @@ func ConsumeMediaFrameStreamParts(
 	opts MediaFrameConsumeOptions,
 	emit func(segIndex int, hdr mediaframe.Header, data []byte, isFinal bool) error,
 ) (windowReached bool, err error) {
+	return ConsumeMediaFrameArenaParts(r, nil, opts, func(segIndex int, part StreamPart, isFinal bool) error {
+		raw, berr := part.Bytes()
+		if berr != nil {
+			return berr
+		}
+		return emit(segIndex, part.Header, raw, isFinal)
+	})
+}
+
+// ConsumeMediaFrameArenaParts consumes a structured 32-byte mediaframe.v1 stream
+// supporting both inline payloads (FlagArenaOffset == 0) and zero-copy shared
+// Arena FD offset descriptors (FlagArenaOffset != 0). When opts.Chunked is false
+// and consecutive parts of a segment are contiguous in arena, coalescing advances
+// only the (offset, length) range with zero Go heap allocation or byte copying.
+func ConsumeMediaFrameArenaParts(
+	r io.Reader,
+	arena *segcache.ArenaFile,
+	opts MediaFrameConsumeOptions,
+	emit func(segIndex int, part StreamPart, isFinal bool) error,
+) (windowReached bool, err error) {
 	fr := mediaframe.NewReader(r)
 	completed := 0
 	initSeen := false
 	openSeg := -1
 	lastFinalizedSeg := -1
 	var (
-		accSeg   int = -1
-		accHdr   mediaframe.Header
-		accDurUS uint64
-		accBuf   []byte
+		accSeg    int = -1
+		accHdr    mediaframe.Header
+		accDurUS  uint64
+		accBuf    []byte
+		accArena  *segcache.ArenaFile
+		accOffset int64
+		accLen    int64
 	)
+	hasAccum := func() bool {
+		return len(accBuf) > 0 || (accArena != nil && accLen > 0)
+	}
+	resetAccum := func() {
+		accBuf = nil
+		accArena = nil
+		accOffset = 0
+		accLen = 0
+		accSeg = -1
+		accDurUS = 0
+	}
 	flushAccum := func() error {
-		if len(accBuf) == 0 || accSeg < 0 {
-			accBuf = nil
-			accSeg = -1
-			accDurUS = 0
+		if !hasAccum() || accSeg < 0 {
+			resetAccum()
 			return nil
 		}
 		accHdr.Flags |= mediaframe.FlagFinalPart
@@ -219,20 +252,69 @@ func ConsumeMediaFrameStreamParts(
 		} else {
 			accHdr.DurationUS = uint32(accDurUS)
 		}
-		accHdr.PayloadLen = uint32(len(accBuf))
 		seg := accSeg
 		hdr := accHdr
-		buf := accBuf
-		accBuf = nil
-		accSeg = -1
-		accDurUS = 0
-		return emit(seg, hdr, buf, true)
+		var outPart StreamPart
+		if accArena != nil && len(accBuf) == 0 {
+			hdr.PayloadLen = uint32(accLen)
+			outPart = StreamPart{
+				Header: hdr,
+				Arena:  accArena,
+				Offset: accOffset,
+				Length: accLen,
+			}
+		} else {
+			hdr.PayloadLen = uint32(len(accBuf))
+			outPart = StreamPart{
+				Header: hdr,
+				Data:   accBuf,
+			}
+		}
+		resetAccum()
+		return emit(seg, outPart, true)
 	}
+	appendAccum := func(part StreamPart) error {
+		if !hasAccum() {
+			accSeg = int(part.Header.SegIndex)
+			accHdr = part.Header
+			accHdr.PartIndex = 0
+			accDurUS = 0
+			if part.Arena != nil {
+				accArena = part.Arena
+				accOffset = part.Offset
+				accLen = part.Length
+			} else {
+				accBuf = append(accBuf, part.Data...)
+			}
+		} else if accArena != nil && len(accBuf) == 0 && part.Arena == accArena && part.Offset == accOffset+accLen {
+			accLen += part.Length
+		} else {
+			if accArena != nil && len(accBuf) == 0 {
+				raw, rerr := accArena.ReadRange(accOffset, accLen)
+				if rerr != nil {
+					return rerr
+				}
+				accBuf = raw
+				accArena = nil
+				accOffset = 0
+				accLen = 0
+			}
+			raw, rerr := part.Bytes()
+			if rerr != nil {
+				return rerr
+			}
+			accBuf = append(accBuf, raw...)
+		}
+		accDurUS += uint64(part.Header.DurationUS)
+		accHdr.Flags |= part.Header.Flags & (mediaframe.FlagVideo | mediaframe.FlagAudio | mediaframe.FlagDiscont)
+		return nil
+	}
+
 	for {
 		if opts.MaxSegments > 0 && completed >= opts.MaxSegments {
 			return true, nil
 		}
-		f, rerr := fr.ReadFrame()
+		f, rerr := fr.ReadFrameMeta()
 		if errors.Is(rerr, io.EOF) {
 			if !initSeen && opts.ErrorOnInitEOF {
 				return false, fmt.Errorf("read cmaf init: %w", io.EOF)
@@ -245,17 +327,39 @@ func ConsumeMediaFrameStreamParts(
 		if rerr != nil {
 			return false, fmt.Errorf("read mediaframe: %w", rerr)
 		}
-		switch f.Header.Type {
+
+		hdr := f.Header
+		hdr.Flags &^= mediaframe.FlagArenaOffset
+
+		makePart := func() (StreamPart, error) {
+			if f.HasArena {
+				if arena == nil {
+					return StreamPart{}, errors.New("read mediaframe: received FlagArenaOffset without shared arena")
+				}
+				return StreamPart{
+					Header: hdr,
+					Arena:  arena,
+					Offset: int64(f.ArenaOffset),
+					Length: int64(hdr.PayloadLen),
+				}, nil
+			}
+			return StreamPart{
+				Header: hdr,
+				Data:   f.Payload,
+			}, nil
+		}
+
+		switch hdr.Type {
 		case mediaframe.TypeHeartbeat:
 			continue
 		case mediaframe.TypeSegDone:
-			if f.Header.SegIndex == mediaframe.NoSegment {
+			if hdr.SegIndex == mediaframe.NoSegment {
 				continue
 			}
-			segIdx := int(f.Header.SegIndex)
+			segIdx := int(hdr.SegIndex)
 			if opts.Chunked {
 				if segIdx != lastFinalizedSeg && (openSeg == segIdx || segIdx >= 0) {
-					if err := emit(segIdx, f.Header, nil, true); err != nil {
+					if err := emit(segIdx, StreamPart{Header: hdr}, true); err != nil {
 						return false, err
 					}
 					lastFinalizedSeg = segIdx
@@ -263,7 +367,7 @@ func ConsumeMediaFrameStreamParts(
 					completed++
 				}
 			} else {
-				if accSeg == segIdx && len(accBuf) > 0 && segIdx != lastFinalizedSeg {
+				if accSeg == segIdx && hasAccum() && segIdx != lastFinalizedSeg {
 					if err := flushAccum(); err != nil {
 						return false, err
 					}
@@ -273,15 +377,23 @@ func ConsumeMediaFrameStreamParts(
 			}
 		case mediaframe.TypeInit:
 			initSeen = true
-			if err := emit(-1, f.Header, f.Payload, true); err != nil {
+			part, perr := makePart()
+			if perr != nil {
+				return false, perr
+			}
+			if err := emit(-1, part, true); err != nil {
 				return false, err
 			}
 		case mediaframe.TypePart:
-			segIdx := int(f.Header.SegIndex)
-			isFinal := f.Header.IsFinalPart()
+			segIdx := int(hdr.SegIndex)
+			isFinal := hdr.IsFinalPart()
+			part, perr := makePart()
+			if perr != nil {
+				return false, perr
+			}
 			if opts.Chunked {
 				if openSeg >= 0 && openSeg != segIdx && openSeg != lastFinalizedSeg {
-					if err := emit(openSeg, mediaframe.Header{Type: mediaframe.TypeSegDone, SegIndex: uint32(openSeg)}, nil, true); err != nil {
+					if err := emit(openSeg, StreamPart{Header: mediaframe.Header{Type: mediaframe.TypeSegDone, SegIndex: uint32(openSeg)}}, true); err != nil {
 						return false, err
 					}
 					lastFinalizedSeg = openSeg
@@ -291,7 +403,7 @@ func ConsumeMediaFrameStreamParts(
 						return true, nil
 					}
 				}
-				if err := emit(segIdx, f.Header, f.Payload, isFinal); err != nil {
+				if err := emit(segIdx, part, isFinal); err != nil {
 					return false, err
 				}
 				if isFinal {
@@ -302,7 +414,7 @@ func ConsumeMediaFrameStreamParts(
 					openSeg = segIdx
 				}
 			} else {
-				if accSeg != segIdx && len(accBuf) > 0 {
+				if accSeg != segIdx && hasAccum() {
 					prevSeg := accSeg
 					if err := flushAccum(); err != nil {
 						return false, err
@@ -313,24 +425,17 @@ func ConsumeMediaFrameStreamParts(
 						return true, nil
 					}
 				}
-				if isFinal && len(accBuf) == 0 {
-					if err := emit(segIdx, f.Header, f.Payload, true); err != nil {
+				if isFinal && !hasAccum() {
+					if err := emit(segIdx, part, true); err != nil {
 						return false, err
 					}
 					lastFinalizedSeg = segIdx
 					completed++
-					accSeg = -1
-					accDurUS = 0
+					resetAccum()
 				} else {
-					if len(accBuf) == 0 {
-						accSeg = segIdx
-						accHdr = f.Header
-						accHdr.PartIndex = 0
-						accDurUS = 0
+					if err := appendAccum(part); err != nil {
+						return false, err
 					}
-					accDurUS += uint64(f.Header.DurationUS)
-					accHdr.Flags |= f.Header.Flags & (mediaframe.FlagVideo | mediaframe.FlagAudio | mediaframe.FlagDiscont)
-					accBuf = append(accBuf, f.Payload...)
 					if isFinal {
 						if err := flushAccum(); err != nil {
 							return false, err
@@ -343,14 +448,14 @@ func ConsumeMediaFrameStreamParts(
 		case mediaframe.TypeEOS:
 			if opts.Chunked {
 				if openSeg >= 0 && openSeg != lastFinalizedSeg {
-					if err := emit(openSeg, mediaframe.Header{Type: mediaframe.TypeSegDone, SegIndex: uint32(openSeg)}, nil, true); err != nil {
+					if err := emit(openSeg, StreamPart{Header: mediaframe.Header{Type: mediaframe.TypeSegDone, SegIndex: uint32(openSeg)}}, true); err != nil {
 						return false, err
 					}
 					lastFinalizedSeg = openSeg
 					openSeg = -1
 					completed++
 				}
-			} else if len(accBuf) > 0 && accSeg >= 0 {
+			} else if hasAccum() && accSeg >= 0 {
 				prevSeg := accSeg
 				if err := flushAccum(); err != nil {
 					return false, err

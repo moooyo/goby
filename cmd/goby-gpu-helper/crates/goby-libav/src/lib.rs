@@ -1003,6 +1003,7 @@ pub struct AvFormatOutput {
 impl AvFormatOutput {
     pub fn open_cmaf_framed(
         out_file: File,
+        arena_file: Option<File>,
         cancel: &Arc<CancelState>,
         framing: Option<goby_mediaframe::MediaFrameConfig>,
     ) -> Result<Self, JobResult> {
@@ -1038,7 +1039,11 @@ impl AvFormatOutput {
             file: out_file,
             cancel: Arc::clone(cancel),
             write_failed: AtomicBool::new(false),
-            framer: framing.map(|cfg| RefCell::new(goby_mediaframe::MediaFrameMuxSink::new(cfg))),
+            framer: framing.map(move |cfg| {
+                RefCell::new(goby_mediaframe::MediaFrameMuxSink::with_arena(
+                    cfg, arena_file,
+                ))
+            }),
         });
         let opaque_ptr = (&*io_state as *const OutputAvioState) as *mut c_void;
 

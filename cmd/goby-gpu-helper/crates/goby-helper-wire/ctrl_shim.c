@@ -14,6 +14,8 @@ void goby_ignore_sigpipe(void) {
     signal(SIGPIPE, SIG_IGN);
 }
 
+#define GOBY_MAX_CTRL_FDS 3
+
 int goby_recv_ctrl_header(int sock, uint8_t hdr[4], int *out_fds, int max_fds, int *out_nfds) {
     if (!hdr || !out_nfds) {
         errno = EINVAL;
@@ -25,12 +27,12 @@ int goby_recv_ctrl_header(int sock, uint8_t hdr[4], int *out_fds, int max_fds, i
         return -1;
     }
 
-    int received_fds[2];
+    int received_fds[GOBY_MAX_CTRL_FDS];
     int nfds = 0;
 
     union {
         struct cmsghdr hdr;
-        unsigned char buf[CMSG_SPACE(sizeof(int) * 2)];
+        unsigned char buf[CMSG_SPACE(sizeof(int) * GOBY_MAX_CTRL_FDS)];
     } cmsg_buf;
     memset(&cmsg_buf, 0, sizeof(cmsg_buf));
 
@@ -98,7 +100,7 @@ int goby_recv_ctrl_header(int sock, uint8_t hdr[4], int *out_fds, int max_fds, i
                     continue;
                 }
                 (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
-                if (nfds < max_fds && nfds < 2) {
+                if (nfds < max_fds && nfds < GOBY_MAX_CTRL_FDS) {
                     received_fds[nfds++] = fd;
                 } else {
                     close(fd);

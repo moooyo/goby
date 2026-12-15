@@ -16,6 +16,9 @@ import (
 const (
 	// HeaderSize is the fixed 32-byte big-endian header length (naturally aligned).
 	HeaderSize = 32
+	// ArenaDescriptorSize is the 8-byte big-endian uint64 offset emitted on the
+	// control/out pipe immediately after HeaderSize when FlagArenaOffset is set.
+	ArenaDescriptorSize = 8
 	// Version1 is the protocol version carried in the upper nibble of byte 2.
 	Version1 uint8 = 1
 	// MaxPayloadBytes caps a single frame payload at 32 MiB to prevent OOM.
@@ -47,12 +50,13 @@ const (
 
 // Header flag bitmasks occupying byte 3.
 const (
-	FlagIDR       uint8 = 0x01 // PART begins with an IDR / independent keyframe
-	FlagDiscont   uint8 = 0x02 // Discontinuity across seek or rendition switch
-	FlagCached    uint8 = 0x04 // Served from warm segcache rather than live transcode
-	FlagFinalPart uint8 = 0x08 // Final PART of SegIndex (or full-asset EOF on EOS)
-	FlagAudio     uint8 = 0x10 // Audio track frame
-	FlagVideo     uint8 = 0x20 // Video track frame
+	FlagIDR         uint8 = 0x01 // PART begins with an IDR / independent keyframe
+	FlagDiscont     uint8 = 0x02 // Discontinuity across seek or rendition switch
+	FlagCached      uint8 = 0x04 // Served from warm segcache rather than live transcode
+	FlagFinalPart   uint8 = 0x08 // Final PART of SegIndex (or full-asset EOF on EOS)
+	FlagAudio       uint8 = 0x10 // Audio track frame
+	FlagVideo       uint8 = 0x20 // Video track frame
+	FlagArenaOffset uint8 = 0x40 // Payload resides in shared Arena FD; wire carries 8B BE uint64 offset
 )
 
 var (
@@ -66,6 +70,8 @@ var (
 	ErrPayloadTooLarge = errors.New("mediaframe: payload exceeds 32 MiB cap")
 	// ErrInvalidFrameBytes indicates a serialized frame buffer is truncated or length-mismatched.
 	ErrInvalidFrameBytes = errors.New("mediaframe: invalid serialized frame bytes")
+	// ErrUnexpectedArenaFrame indicates an arena-offset frame was encountered by inline ReadFrame.
+	ErrUnexpectedArenaFrame = errors.New("mediaframe: unexpected FlagArenaOffset frame in inline ReadFrame")
 )
 
 // Header is the exact 32-byte naturally-aligned big-endian wire header:
@@ -105,10 +111,26 @@ func (h Header) IsVideo() bool { return h.Flags&FlagVideo != 0 }
 // IsAudio reports whether FlagAudio is set.
 func (h Header) IsAudio() bool { return h.Flags&FlagAudio != 0 }
 
+// IsArenaOffset reports whether FlagArenaOffset is set (meaning the media
+// payload resides in the shared Arena FD and the wire carries an 8-byte BE
+// uint64 offset instead of inline payload bytes).
+func (h Header) IsArenaOffset() bool { return h.Flags&FlagArenaOffset != 0 }
+
 // Frame pairs a decoded 32-byte Header with its raw payload bytes.
 type Frame struct {
 	Header  Header
 	Payload []byte
+}
+
+// FrameMeta pairs a decoded 32-byte Header with either inline Payload bytes
+// (when HasArena is false) or an ArenaOffset into the shared Arena FD (when
+// HasArena is true, in which case Payload is nil and the payload occupies
+// [ArenaOffset, ArenaOffset+Header.PayloadLen) in the Arena FD).
+type FrameMeta struct {
+	Header      Header
+	Payload     []byte
+	ArenaOffset uint64
+	HasArena    bool
 }
 
 // ErrorPayload is the UTF-8 JSON payload carried by TypeError frames.
@@ -213,6 +235,25 @@ func (w *Writer) WriteFrame(h Header, payload []byte) error {
 	return nil
 }
 
+// WriteArenaFrame writes a 32-byte header with FlagArenaOffset set (preserving
+// payloadLen as the exact media payload byte length in the shared Arena FD)
+// immediately followed by the 8-byte big-endian arenaOffset descriptor (40 bytes total).
+func (w *Writer) WriteArenaFrame(h Header, payloadLen uint32, arenaOffset uint64) error {
+	if payloadLen > MaxPayloadBytes {
+		return fmt.Errorf("%w: %d", ErrPayloadTooLarge, payloadLen)
+	}
+	h.Version = Version1
+	h.Flags |= FlagArenaOffset
+	h.PayloadLen = payloadLen
+	if err := EncodeHeader(&w.hdr, h); err != nil {
+		return err
+	}
+	var frame [HeaderSize + ArenaDescriptorSize]byte
+	copy(frame[:HeaderSize], w.hdr[:])
+	binary.BigEndian.PutUint64(frame[HeaderSize:], arenaOffset)
+	return writeAll(w.w, frame[:])
+}
+
 // WriteError emits a terminal TypeError frame carrying JSON-encoded errPayload.
 func (w *Writer) WriteError(epoch uint32, ep ErrorPayload) error {
 	raw, err := json.Marshal(ep)
@@ -229,8 +270,9 @@ func (w *Writer) WriteError(epoch uint32, ep ErrorPayload) error {
 
 // Reader decodes back-to-back mediaframe.v1 frames from an io.Reader.
 type Reader struct {
-	r   io.Reader
-	hdr [HeaderSize]byte
+	r      io.Reader
+	hdr    [HeaderSize]byte
+	offBuf [ArenaDescriptorSize]byte
 }
 
 // NewReader wraps r for decoding mediaframe.v1 frames.
@@ -238,8 +280,9 @@ func NewReader(r io.Reader) *Reader {
 	return &Reader{r: r}
 }
 
-// ReadFrame reads the next complete frame. Returns io.EOF on clean boundary EOF
-// and io.ErrUnexpectedEOF if the stream ends mid-header or mid-payload.
+// ReadFrame reads the next complete inline frame. Returns io.EOF on clean
+// boundary EOF, io.ErrUnexpectedEOF if the stream ends mid-header or
+// mid-payload, and ErrUnexpectedArenaFrame if FlagArenaOffset is set.
 func (r *Reader) ReadFrame() (Frame, error) {
 	if _, err := io.ReadFull(r.r, r.hdr[:]); err != nil {
 		return Frame{}, err
@@ -247,6 +290,9 @@ func (r *Reader) ReadFrame() (Frame, error) {
 	h, err := DecodeHeader(&r.hdr)
 	if err != nil {
 		return Frame{}, err
+	}
+	if h.IsArenaOffset() {
+		return Frame{}, ErrUnexpectedArenaFrame
 	}
 	var payload []byte
 	if h.PayloadLen > 0 {
@@ -259,6 +305,44 @@ func (r *Reader) ReadFrame() (Frame, error) {
 		}
 	}
 	return Frame{Header: h, Payload: payload}, nil
+}
+
+// ReadFrameMeta reads the next complete frame supporting both inline payloads
+// (FlagArenaOffset == 0) and zero-copy shared Arena FD descriptors
+// (FlagArenaOffset != 0, reading an 8-byte big-endian uint64 offset with zero
+// heap allocations).
+func (r *Reader) ReadFrameMeta() (FrameMeta, error) {
+	if _, err := io.ReadFull(r.r, r.hdr[:]); err != nil {
+		return FrameMeta{}, err
+	}
+	h, err := DecodeHeader(&r.hdr)
+	if err != nil {
+		return FrameMeta{}, err
+	}
+	if h.IsArenaOffset() {
+		if _, err := io.ReadFull(r.r, r.offBuf[:]); err != nil {
+			if errors.Is(err, io.EOF) {
+				return FrameMeta{}, io.ErrUnexpectedEOF
+			}
+			return FrameMeta{}, err
+		}
+		return FrameMeta{
+			Header:      h,
+			ArenaOffset: binary.BigEndian.Uint64(r.offBuf[:]),
+			HasArena:    true,
+		}, nil
+	}
+	var payload []byte
+	if h.PayloadLen > 0 {
+		payload = make([]byte, h.PayloadLen)
+		if _, err := io.ReadFull(r.r, payload); err != nil {
+			if errors.Is(err, io.EOF) {
+				return FrameMeta{}, io.ErrUnexpectedEOF
+			}
+			return FrameMeta{}, err
+		}
+	}
+	return FrameMeta{Header: h, Payload: payload}, nil
 }
 
 // DecodeErrorPayload decodes a TypeError frame's UTF-8 JSON body.

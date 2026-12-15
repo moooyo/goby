@@ -295,11 +295,12 @@ pub fn emit_job_error(
     let _ = ctrl_writer.write_message(&msg);
 }
 
-/// Validates and splits SCM_RIGHTS file descriptors by their declared `"in"` / `"out"` roles.
+/// Validates and splits SCM_RIGHTS file descriptors by their declared
+/// `"in"`, `"out"`, and optional `"arena"` roles.
 pub fn split_job_fds(
     fds: Vec<String>,
     files: Vec<File>,
-) -> Result<(Option<File>, Option<File>), String> {
+) -> Result<(Option<File>, Option<File>, Option<File>), String> {
     if fds.len() != files.len() {
         let msg = format!(
             "fd role count ({}) does not match received SCM_RIGHTS fd count ({})",
@@ -312,6 +313,7 @@ pub fn split_job_fds(
 
     let mut in_file: Option<File> = None;
     let mut out_file: Option<File> = None;
+    let mut arena_file: Option<File> = None;
     for (role, file) in fds.into_iter().zip(files.into_iter()) {
         match role.as_str() {
             "in" => {
@@ -326,12 +328,18 @@ pub fn split_job_fds(
                 }
                 out_file = Some(file);
             }
+            "arena" => {
+                if arena_file.is_some() {
+                    return Err("duplicate 'arena' fd role".to_string());
+                }
+                arena_file = Some(file);
+            }
             other => {
                 return Err(format!("unknown fd role '{}'", other));
             }
         }
     }
-    Ok((in_file, out_file))
+    Ok((in_file, out_file, arena_file))
 }
 
 /// Worker-thread job handler implemented by each specialized helper binary.
@@ -344,6 +352,7 @@ pub trait HelperHandler {
         spec: serde_json::Value,
         in_file: Option<File>,
         out_file: Option<File>,
+        arena_file: Option<File>,
         cancel: &Arc<CancelState>,
     ) -> (String, JobResult, Option<serde_json::Value>);
 
@@ -364,8 +373,8 @@ fn execute_pending<H: HelperHandler>(
     let req_id = pending.id;
     let stream_key = pending.stream_key;
 
-    let (in_file, out_file) = match split_job_fds(pending.fds, pending.files) {
-        Ok(pair) => pair,
+    let (in_file, out_file, arena_file) = match split_job_fds(pending.fds, pending.files) {
+        Ok(triple) => triple,
         Err(msg) => {
             dispatcher.finish_job(req_id, &stream_key);
             emit_job_error(ctrl_writer, req_id, "", "invalid_request", &msg, false);
@@ -376,6 +385,7 @@ fn execute_pending<H: HelperHandler>(
     if cancel.is_canceled_or_shutdown() {
         drop(in_file);
         drop(out_file);
+        drop(arena_file);
         handler.after_job(idle_ttl);
         dispatcher.finish_job(req_id, &stream_key);
         emit_job_done(
@@ -391,7 +401,7 @@ fn execute_pending<H: HelperHandler>(
     }
 
     let (job_id, res, result_json) =
-        handler.execute(&pending.kind, pending.spec, in_file, out_file, cancel);
+        handler.execute(&pending.kind, pending.spec, in_file, out_file, arena_file, cancel);
 
     // Run post-job maintenance and mark the slot idle BEFORE emitting OpDone/OpErr
     // so the Go host never races a back-to-back seek into `busy: worker slot busy`.
@@ -812,5 +822,28 @@ mod tests {
         );
         assert_eq!(worker.join().unwrap(), Some(2));
         disp.finish_job(2, "movie-next");
+    }
+
+    #[test]
+    fn split_job_fds_supports_optional_arena_role_and_rejects_duplicates() {
+        let f1 = File::open("/dev/null").expect("open /dev/null 1");
+        let f2 = File::open("/dev/null").expect("open /dev/null 2");
+        let f3 = File::open("/dev/null").expect("open /dev/null 3");
+        let (in_f, out_f, arena_f) = split_job_fds(
+            vec!["in".to_string(), "out".to_string(), "arena".to_string()],
+            vec![f1, f2, f3],
+        )
+        .expect("3 roles should succeed");
+        assert!(in_f.is_some());
+        assert!(out_f.is_some());
+        assert!(arena_f.is_some());
+
+        let f4 = File::open("/dev/null").expect("open /dev/null 4");
+        let f5 = File::open("/dev/null").expect("open /dev/null 5");
+        let dup = split_job_fds(
+            vec!["arena".to_string(), "arena".to_string()],
+            vec![f4, f5],
+        );
+        assert!(dup.is_err());
     }
 }

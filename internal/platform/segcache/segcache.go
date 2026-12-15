@@ -116,32 +116,46 @@ const (
 	stateSpilled
 )
 
+var (
+	_ Store         = (*RingStore)(nil)
+	_ SegmentOpener = (*RingStore)(nil)
+	_ ArenaPutter   = (*RingStore)(nil)
+)
+
 type ringEntry struct {
-	key       SegmentKey
-	shardIdx  int
-	assetID   int64
-	mediaRev  int32
-	gen       uint64
-	touchSeq  uint64
-	data      []byte // immutable once stored in RAM; cleared once spilled
-	state     spillState
-	spillPath string
-	size      int64
-	ramPrev   *ringEntry // intrusive RAM LRU links (guarded by shard.mu)
-	ramNext   *ringEntry
-	inRAM     bool
-	spillEl   *list.Element // non-nil strictly while in spillLRU (guarded by store.spillMu)
+	key         SegmentKey
+	shardIdx    int
+	assetID     int64
+	mediaRev    int32
+	gen         uint64
+	touchSeq    uint64
+	data        []byte     // immutable once stored in RAM; cleared once spilled
+	arena       *ArenaFile // non-nil when backed by shared zero-copy ArenaFile
+	arenaOffset int64
+	state       spillState
+	spillPath   string
+	size        int64
+	ramPrev     *ringEntry // intrusive RAM LRU links (guarded by shard.mu)
+	ramNext     *ringEntry
+	inRAM       bool
+	spillEl     *list.Element // non-nil strictly while in spillLRU (guarded by store.spillMu)
+}
+
+func (e *ringEntry) hasRAMPayload() bool {
+	return len(e.data) > 0 || (e.arena != nil && e.size > 0)
 }
 
 type spillTask struct {
-	key      SegmentKey
-	prefix   prefixKey
-	shardIdx int
-	entry    *ringEntry
-	gen      uint64
-	path     string
-	data     []byte
-	size     int64
+	key         SegmentKey
+	prefix      prefixKey
+	shardIdx    int
+	entry       *ringEntry
+	gen         uint64
+	path        string
+	data        []byte
+	arena       *ArenaFile
+	arenaOffset int64
+	size        int64
 }
 
 type spillRef struct {
@@ -160,7 +174,7 @@ func (s *RingStore) Resident(key SegmentKey) bool {
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
 	e := sh.items[key]
-	return e != nil && len(e.data) > 0
+	return e != nil && e.hasRAMPayload()
 }
 
 type ringShard struct {
@@ -481,7 +495,10 @@ func (s *RingStore) Close() error {
 			s.spillWorkerWG.Wait()
 		}
 
-		var removePaths []string
+		var (
+			removePaths   []string
+			releaseArenas []*ArenaFile
+		)
 		for i := range s.shards {
 			sh := &s.shards[i]
 			sh.mu.Lock()
@@ -491,6 +508,11 @@ func (s *RingStore) Close() error {
 						removePaths = append(removePaths, entry.spillPath)
 					}
 					s.unlinkSpillLocked(entry)
+				}
+				if entry.arena != nil {
+					releaseArenas = append(releaseArenas, entry.arena)
+					entry.arena = nil
+					entry.arenaOffset = 0
 				}
 				entry.data = nil
 				entry.ramPrev = nil
@@ -512,6 +534,7 @@ func (s *RingStore) Close() error {
 		s.latestDeleteGen.Store(0)
 		s.delMu.Unlock()
 
+		releaseArenaFiles(releaseArenas)
 		removeFiles(removePaths)
 	})
 	return nil
@@ -595,12 +618,126 @@ func GetResident(store Store, key SegmentKey) ([]byte, bool) {
 	return data, err == nil
 }
 
+// OpenSegment opens a cached segment as a zero-copy SegmentHandle without
+// copying Arena-backed or NVMe-spilled segment bytes into the Go heap.
+// Callers must call handle.Close() when done.
+func (s *RingStore) OpenSegment(_ context.Context, key SegmentKey) (*SegmentHandle, error) {
+	sh := &s.shards[ringShardIndex(key)]
+
+	sh.mu.Lock()
+	entry, ok := sh.items[key]
+	if !ok {
+		sh.mu.Unlock()
+		s.misses.Add(1)
+		return nil, ErrNotFound
+	}
+	switch entry.state {
+	case stateInRAM:
+		touch := s.touchSeq.Load() | 1
+		if entry.touchSeq != touch {
+			entry.touchSeq = touch
+		}
+		if entry.inRAM {
+			wasOldest := entry == sh.ramTail
+			if sh.ramHead != entry {
+				sh.moveToFrontRAMLocked(entry)
+			}
+			if wasOldest {
+				sh.updateOldestTouchLocked()
+			}
+		}
+		if entry.arena != nil {
+			arena := entry.arena
+			off := entry.arenaOffset
+			sz := entry.size
+			if !arena.Acquire() {
+				sh.mu.Unlock()
+				s.misses.Add(1)
+				return nil, ErrNotFound
+			}
+			sh.hits.Store(sh.hits.Load() + 1)
+			sh.mu.Unlock()
+			return &SegmentHandle{arena: arena, offset: off, length: sz}, nil
+		}
+		out := entry.data
+		sh.hits.Store(sh.hits.Load() + 1)
+		sh.mu.Unlock()
+		return NewBytesHandle(out), nil
+	case stateSpilling:
+		if entry.arena != nil {
+			arena := entry.arena
+			off := entry.arenaOffset
+			sz := entry.size
+			if !arena.Acquire() {
+				sh.mu.Unlock()
+				s.misses.Add(1)
+				return nil, ErrNotFound
+			}
+			sh.hits.Store(sh.hits.Load() + 1)
+			sh.mu.Unlock()
+			return &SegmentHandle{arena: arena, offset: off, length: sz}, nil
+		}
+		if len(entry.data) == 0 {
+			sh.mu.Unlock()
+			s.misses.Add(1)
+			return nil, ErrNotFound
+		}
+		out := entry.data
+		sh.hits.Store(sh.hits.Load() + 1)
+		sh.mu.Unlock()
+		return NewBytesHandle(out), nil
+	case stateSpilled:
+		spillPath := entry.spillPath
+		gen := entry.gen
+		sh.mu.Unlock()
+
+		f, err := os.Open(spillPath)
+		var size int64
+		if err == nil {
+			if info, statErr := f.Stat(); statErr == nil && info.Size() > 0 {
+				size = info.Size()
+			} else {
+				_ = f.Close()
+				f = nil
+				err = ErrNotFound
+			}
+		}
+		if err != nil || f == nil {
+			var (
+				removePaths   []string
+				releaseArenas []*ArenaFile
+			)
+			sh.mu.Lock()
+			if cur, exists := sh.items[key]; exists && cur == entry && cur.gen == gen && cur.state == stateSpilled {
+				s.removeEntryLocked(sh, cur, &removePaths, &releaseArenas)
+			}
+			sh.mu.Unlock()
+			s.misses.Add(1)
+			releaseArenaFiles(releaseArenas)
+			removeFiles(removePaths)
+			return nil, ErrNotFound
+		}
+
+		s.spillMu.Lock()
+		if entry.spillEl != nil {
+			s.spillLRU.MoveToFront(entry.spillEl)
+		}
+		s.spillMu.Unlock()
+		sh.hits.Add(1)
+		return &SegmentHandle{file: f, offset: 0, length: size}, nil
+	default:
+		sh.mu.Unlock()
+		s.misses.Add(1)
+		return nil, ErrNotFound
+	}
+}
+
 func (s *RingStore) get(key SegmentKey, residentOnly bool) ([]byte, error) {
 	sh := &s.shards[ringShardIndex(key)]
 
 	sh.mu.Lock()
 	entry, ok := sh.items[key]
-	if residentOnly && (!ok || len(entry.data) == 0) {
+	if residentOnly && (!ok || !entry.hasRAMPayload()) {
 		sh.mu.Unlock()
 		return nil, ErrNotFound
 	}
@@ -624,13 +761,53 @@ func (s *RingStore) get(key SegmentKey, residentOnly bool) ([]byte, error) {
 				sh.updateOldestTouchLocked()
 			}
 		}
+		if entry.arena != nil {
+			arena := entry.arena
+			off := entry.arenaOffset
+			sz := entry.size
+			if !arena.Acquire() {
+				sh.mu.Unlock()
+				if !residentOnly {
+					s.misses.Add(1)
+				}
+				return nil, ErrNotFound
+			}
+			sh.hits.Store(sh.hits.Load() + 1)
+			sh.mu.Unlock()
+			defer arena.Release()
+			raw, rerr := arena.ReadRange(off, sz)
+			if rerr != nil {
+				return nil, ErrNotFound
+			}
+			return raw, nil
+		}
 		out := entry.data
 		sh.hits.Store(sh.hits.Load() + 1)
 		sh.mu.Unlock()
 		return out, nil
 	case stateSpilling:
 		// Segment bytes remain resident in memory until the async spill worker
-		// finishes writing; serve the immutable slice directly with zero copy.
+		// finishes writing; serve the immutable slice or arena range directly.
+		if entry.arena != nil {
+			arena := entry.arena
+			off := entry.arenaOffset
+			sz := entry.size
+			if !arena.Acquire() {
+				sh.mu.Unlock()
+				if !residentOnly {
+					s.misses.Add(1)
+				}
+				return nil, ErrNotFound
+			}
+			sh.hits.Store(sh.hits.Load() + 1)
+			sh.mu.Unlock()
+			defer arena.Release()
+			raw, rerr := arena.ReadRange(off, sz)
+			if rerr != nil {
+				return nil, ErrNotFound
+			}
+			return raw, nil
+		}
 		if len(entry.data) == 0 {
 			sh.mu.Unlock()
 			s.misses.Add(1)
@@ -647,13 +824,17 @@ func (s *RingStore) get(key SegmentKey, residentOnly bool) ([]byte, error) {
 
 		raw, err := os.ReadFile(spillPath)
 		if err != nil || len(raw) == 0 {
-			var removePaths []string
+			var (
+				removePaths   []string
+				releaseArenas []*ArenaFile
+			)
 			sh.mu.Lock()
 			if cur, exists := sh.items[key]; exists && cur == entry && cur.gen == gen && cur.state == stateSpilled {
-				s.removeEntryLocked(sh, cur, &removePaths)
+				s.removeEntryLocked(sh, cur, &removePaths, &releaseArenas)
 			}
 			sh.mu.Unlock()
 			s.misses.Add(1)
+			releaseArenaFiles(releaseArenas)
 			removeFiles(removePaths)
 			return nil, ErrNotFound
 		}
@@ -740,14 +921,114 @@ func (s *Stack) Close(_ context.Context) error {
 	return s.RingStore.Close()
 }
 
-func (s *RingStore) removeExistingForOversized(key SegmentKey, gen uint64) {
-	sh := &s.shards[ringShardIndex(key)]
-	var removePaths []string
+// PutArenaSegment registers a zero-copy byte range [offset, offset+length)
+// backed by arena directly into the cache without allocating or copying segment
+// bytes into the Go heap. It acquires a reference on arena, accounts length
+// against MaxBytes, and releases arena upon eviction, overwrite, invalidation,
+// or Close.
+func (s *RingStore) PutArenaSegment(_ context.Context, key SegmentKey, arena *ArenaFile, offset, length int64) error {
+	if arena == nil || offset < 0 || length <= 0 {
+		return errors.New("segcache: invalid arena segment")
+	}
+	if s.closed.Load() {
+		return nil
+	}
+	gen := s.genSeq.Add(1)
+	if length > s.maxBytes || length > maxSegmentBytes {
+		s.removeExistingForOversized(key, gen)
+		return nil
+	}
+	if !arena.Acquire() {
+		return os.ErrClosed
+	}
+
+	pk := prefixKey{assetID: key.AssetID, mediaRevision: key.MediaRevision}
+	shardIdx := ringShardIndex(key)
+	sh := &s.shards[shardIdx]
+	touch := s.touchSeq.Add(2)
+
+	var (
+		removePaths   []string
+		releaseArenas []*ArenaFile
+	)
 	sh.mu.Lock()
-	if old, exists := sh.items[key]; exists && old.gen < gen {
-		s.removeEntryLocked(sh, old, &removePaths)
+	if s.closed.Load() || s.isPrefixDeleted(pk, gen) {
+		sh.mu.Unlock()
+		_ = arena.Release()
+		return nil
+	}
+	if old, exists := sh.items[key]; exists {
+		if old.gen > gen {
+			sh.mu.Unlock()
+			_ = arena.Release()
+			return nil
+		}
+		switch old.state {
+		case stateInRAM:
+			s.usedBytes.Add(-old.size)
+			sh.moveToFrontRAMLocked(old)
+		case stateSpilled:
+			if old.spillPath != "" {
+				removePaths = append(removePaths, old.spillPath)
+			}
+			s.unlinkSpillLocked(old)
+			sh.pushFrontRAMLocked(old)
+		case stateSpilling:
+			// In-flight spill worker will observe gen mismatch and remove its file.
+			sh.pushFrontRAMLocked(old)
+		}
+		if old.arena != nil {
+			releaseArenas = append(releaseArenas, old.arena)
+		}
+		old.gen = gen
+		old.touchSeq = touch
+		old.data = nil
+		old.arena = arena
+		old.arenaOffset = offset
+		old.state = stateInRAM
+		old.spillPath = ""
+		old.size = length
+		s.usedBytes.Add(length)
+		sh.updateOldestTouchLocked()
+	} else {
+		entry := &ringEntry{
+			key:         key,
+			shardIdx:    shardIdx,
+			assetID:     key.AssetID,
+			mediaRev:    key.MediaRevision,
+			gen:         gen,
+			touchSeq:    touch,
+			arena:       arena,
+			arenaOffset: offset,
+			state:       stateInRAM,
+			size:        length,
+		}
+		sh.pushFrontRAMLocked(entry)
+		sh.items[key] = entry
+		s.entries.Add(1)
+		s.usedBytes.Add(length)
+		sh.updateOldestTouchLocked()
 	}
 	sh.mu.Unlock()
+
+	releaseArenaFiles(releaseArenas)
+	removeFiles(removePaths)
+	s.evictToBudget(key, gen)
+	return nil
+}
+
+func (s *RingStore) removeExistingForOversized(key SegmentKey, gen uint64) {
+	sh := &s.shards[ringShardIndex(key)]
+	var (
+		removePaths   []string
+		releaseArenas []*ArenaFile
+	)
+	sh.mu.Lock()
+	if old, exists := sh.items[key]; exists && old.gen < gen {
+		s.removeEntryLocked(sh, old, &removePaths, &releaseArenas)
+	}
+	sh.mu.Unlock()
+	releaseArenaFiles(releaseArenas)
 	removeFiles(removePaths)
 }
 
@@ -787,7 +1068,10 @@ func (s *RingStore) putOwnedGen(key SegmentKey, cp []byte, gen uint64) error {
 	sh := &s.shards[shardIdx]
 	touch := s.touchSeq.Add(2)
 
-	var removePaths []string
+	var (
+		removePaths   []string
+		releaseArenas []*ArenaFile
+	)
 	sh.mu.Lock()
 	if s.closed.Load() || s.isPrefixDeleted(pk, gen) {
 		sh.mu.Unlock()
@@ -811,6 +1095,11 @@ func (s *RingStore) putOwnedGen(key SegmentKey, cp []byte, gen uint64) error {
 		case stateSpilling:
 			// In-flight spill worker will observe gen mismatch and remove its file.
 			sh.pushFrontRAMLocked(old)
+		}
+		if old.arena != nil {
+			releaseArenas = append(releaseArenas, old.arena)
+			old.arena = nil
+			old.arenaOffset = 0
 		}
 		old.gen = gen
 		old.touchSeq = touch
@@ -840,6 +1129,7 @@ func (s *RingStore) putOwnedGen(key SegmentKey, cp []byte, gen uint64) error {
 	}
 	sh.mu.Unlock()
 
+	releaseArenaFiles(releaseArenas)
 	removeFiles(removePaths)
 	s.evictToBudget(key, gen)
 	return nil
@@ -887,17 +1177,21 @@ func (s *RingStore) DeletePrefix(ctx context.Context, assetID int64, mediaRevisi
 	pk := prefixKey{assetID: assetID, mediaRevision: mediaRevision}
 	delGen := s.recordDeletePrefix(pk)
 
-	var removePaths []string
+	var (
+		removePaths   []string
+		releaseArenas []*ArenaFile
+	)
 	for i := range s.shards {
 		sh := &s.shards[i]
 		sh.mu.Lock()
 		for _, entry := range sh.items {
 			if entry.assetID == assetID && entry.mediaRev == mediaRevision && entry.gen < delGen {
-				s.removeEntryLocked(sh, entry, &removePaths)
+				s.removeEntryLocked(sh, entry, &removePaths, &releaseArenas)
 			}
 		}
 		sh.mu.Unlock()
 	}
+	releaseArenaFiles(releaseArenas)
 	removeFiles(removePaths)
 	if s.spillDir != "" {
 		return s.waitPrefixSpills(ctx, pk)
@@ -981,9 +1275,10 @@ func (s *RingStore) evictToBudget(protectedKey SegmentKey, protectedGen uint64) 
 
 		sh := &s.shards[victimShard]
 		var (
-			task       spillTask
-			hasTask    bool
-			evictedOne bool
+			task          spillTask
+			hasTask       bool
+			evictedOne    bool
+			releaseArenas []*ArenaFile
 		)
 
 		if s.usedBytes.Load() > s.maxBytes {
@@ -1026,19 +1321,35 @@ func (s *RingStore) evictToBudget(protectedKey SegmentKey, protectedGen uint64) 
 				s.usedBytes.Add(-entry.size)
 				evictedOne = true
 
-				if s.spillDir != "" && entry.size <= s.maxSpillBytes && !s.closed.Load() {
+				canSpill := s.spillDir != "" && entry.size <= s.maxSpillBytes && !s.closed.Load()
+				var taskArena *ArenaFile
+				if canSpill && entry.arena != nil {
+					if entry.arena.Acquire() {
+						taskArena = entry.arena
+					} else {
+						canSpill = false
+					}
+				}
+				if canSpill {
 					entry.state = stateSpilling
 					task = spillTask{
-						key:      entry.key,
-						prefix:   prefixKey{assetID: entry.assetID, mediaRevision: entry.mediaRev},
-						shardIdx: victimShard,
-						entry:    entry,
-						gen:      entry.gen,
-						data:     entry.data,
-						size:     entry.size,
+						key:         entry.key,
+						prefix:      prefixKey{assetID: entry.assetID, mediaRevision: entry.mediaRev},
+						shardIdx:    victimShard,
+						entry:       entry,
+						gen:         entry.gen,
+						data:        entry.data,
+						arena:       taskArena,
+						arenaOffset: entry.arenaOffset,
+						size:        entry.size,
 					}
 					hasTask = true
 				} else {
+					if entry.arena != nil {
+						releaseArenas = append(releaseArenas, entry.arena)
+						entry.arena = nil
+						entry.arenaOffset = 0
+					}
 					entry.data = nil
 					delete(sh.items, entry.key)
 					s.entries.Add(-1)
@@ -1046,18 +1357,30 @@ func (s *RingStore) evictToBudget(protectedKey SegmentKey, protectedGen uint64) 
 			}
 		}
 		sh.mu.Unlock()
+		releaseArenaFiles(releaseArenas)
 
 		if hasTask {
 			task.path = s.spillFilePath(task.key, task.gen)
 			if !s.enqueueSpill(task) {
+				if task.arena != nil {
+					_ = task.arena.Release()
+					task.arena = nil
+				}
 				// Spill queue saturated, byte-capped, closed, or prefix deleted: drop cleanly.
+				var dropArenas []*ArenaFile
 				sh.mu.Lock()
 				if cur, exists := sh.items[task.key]; exists && cur == task.entry && cur.gen == task.gen && cur.state == stateSpilling {
+					if cur.arena != nil {
+						dropArenas = append(dropArenas, cur.arena)
+						cur.arena = nil
+						cur.arenaOffset = 0
+					}
 					cur.data = nil
 					delete(sh.items, task.key)
 					s.entries.Add(-1)
 				}
 				sh.mu.Unlock()
+				releaseArenaFiles(dropArenas)
 			}
 		}
 		if evictedOne {
@@ -1074,9 +1397,10 @@ func (s *RingStore) evictToBudget(protectedKey SegmentKey, protectedGen uint64) 
 func (s *RingStore) evictOneFromShard(shardIdx int, protectedKey SegmentKey, protectedGen uint64) bool {
 	sh := &s.shards[shardIdx]
 	var (
-		task    spillTask
-		hasTask bool
-		evicted bool
+		task          spillTask
+		hasTask       bool
+		evicted       bool
+		releaseArenas []*ArenaFile
 	)
 	sh.mu.Lock()
 	if s.usedBytes.Load() > s.maxBytes {
@@ -1089,19 +1413,35 @@ func (s *RingStore) evictOneFromShard(shardIdx int, protectedKey SegmentKey, pro
 				sh.updateOldestTouchLocked()
 				s.usedBytes.Add(-entry.size)
 				evicted = true
-				if s.spillDir != "" && entry.size <= s.maxSpillBytes && !s.closed.Load() {
+				canSpill := s.spillDir != "" && entry.size <= s.maxSpillBytes && !s.closed.Load()
+				var taskArena *ArenaFile
+				if canSpill && entry.arena != nil {
+					if entry.arena.Acquire() {
+						taskArena = entry.arena
+					} else {
+						canSpill = false
+					}
+				}
+				if canSpill {
 					entry.state = stateSpilling
 					task = spillTask{
-						key:      entry.key,
-						prefix:   prefixKey{assetID: entry.assetID, mediaRevision: entry.mediaRev},
-						shardIdx: shardIdx,
-						entry:    entry,
-						gen:      entry.gen,
-						data:     entry.data,
-						size:     entry.size,
+						key:         entry.key,
+						prefix:      prefixKey{assetID: entry.assetID, mediaRevision: entry.mediaRev},
+						shardIdx:    shardIdx,
+						entry:       entry,
+						gen:         entry.gen,
+						data:        entry.data,
+						arena:       taskArena,
+						arenaOffset: entry.arenaOffset,
+						size:        entry.size,
 					}
 					hasTask = true
 				} else {
+					if entry.arena != nil {
+						releaseArenas = append(releaseArenas, entry.arena)
+						entry.arena = nil
+						entry.arenaOffset = 0
+					}
 					entry.data = nil
 					delete(sh.items, entry.key)
 					s.entries.Add(-1)
@@ -1110,17 +1450,29 @@ func (s *RingStore) evictOneFromShard(shardIdx int, protectedKey SegmentKey, pro
 		}
 	}
 	sh.mu.Unlock()
+	releaseArenaFiles(releaseArenas)
 
 	if hasTask {
 		task.path = s.spillFilePath(task.key, task.gen)
 		if !s.enqueueSpill(task) {
+			if task.arena != nil {
+				_ = task.arena.Release()
+				task.arena = nil
+			}
+			var dropArenas []*ArenaFile
 			sh.mu.Lock()
 			if cur, exists := sh.items[task.key]; exists && cur == task.entry && cur.gen == task.gen && cur.state == stateSpilling {
+				if cur.arena != nil {
+					dropArenas = append(dropArenas, cur.arena)
+					cur.arena = nil
+					cur.arenaOffset = 0
+				}
 				cur.data = nil
 				delete(sh.items, task.key)
 				s.entries.Add(-1)
 			}
 			sh.mu.Unlock()
+			releaseArenaFiles(dropArenas)
 		}
 	}
 	return evicted
@@ -1153,6 +1505,10 @@ func (s *RingStore) runSpillWorker() {
 	for task := range s.spillCh {
 		if !s.closed.Load() {
 			s.processSpillTask(task)
+		}
+		if task.arena != nil {
+			_ = task.arena.Release()
+			task.arena = nil
 		}
 		task.data = nil
 
@@ -1187,11 +1543,17 @@ func (s *RingStore) processSpillTask(task spillTask) {
 		return
 	}
 
-	writeErr := os.WriteFile(task.path, task.data, 0o600)
+	var writeErr error
+	if task.arena != nil {
+		writeErr = spillArenaToFile(task.path, task.arena, task.arenaOffset, task.size)
+	} else {
+		writeErr = os.WriteFile(task.path, task.data, 0o600)
+	}
 
 	var (
-		removePaths []string
-		evictedRefs []spillRef
+		removePaths   []string
+		evictedRefs   []spillRef
+		releaseArenas []*ArenaFile
 	)
 
 	sh.mu.Lock()
@@ -1202,6 +1564,11 @@ func (s *RingStore) processSpillTask(task spillTask) {
 	case writeErr != nil:
 		removePaths = append(removePaths, task.path)
 		if stillValid {
+			if task.entry.arena != nil {
+				releaseArenas = append(releaseArenas, task.entry.arena)
+				task.entry.arena = nil
+				task.entry.arenaOffset = 0
+			}
 			task.entry.data = nil
 			delete(sh.items, task.key)
 			s.entries.Add(-1)
@@ -1210,10 +1577,20 @@ func (s *RingStore) processSpillTask(task spillTask) {
 		removePaths = append(removePaths, task.path)
 	case task.entry.size > s.maxSpillBytes:
 		removePaths = append(removePaths, task.path)
+		if task.entry.arena != nil {
+			releaseArenas = append(releaseArenas, task.entry.arena)
+			task.entry.arena = nil
+			task.entry.arenaOffset = 0
+		}
 		task.entry.data = nil
 		delete(sh.items, task.key)
 		s.entries.Add(-1)
 	default:
+		if task.entry.arena != nil {
+			releaseArenas = append(releaseArenas, task.entry.arena)
+			task.entry.arena = nil
+			task.entry.arenaOffset = 0
+		}
 		task.entry.data = nil
 		task.entry.state = stateSpilled
 		task.entry.spillPath = task.path
@@ -1251,6 +1628,8 @@ func (s *RingStore) processSpillTask(task spillTask) {
 	}
 	sh.mu.Unlock()
 
+	releaseArenaFiles(releaseArenas)
+
 	for _, ev := range evictedRefs {
 		evShard := &s.shards[ev.shardIdx]
 		evShard.mu.Lock()
@@ -1283,7 +1662,7 @@ func (s *RingStore) spillFilePath(_ SegmentKey, gen uint64) string {
 	return filepath.Join(s.spillDir, string(b))
 }
 
-func (s *RingStore) removeEntryLocked(sh *ringShard, entry *ringEntry, removePaths *[]string) {
+func (s *RingStore) removeEntryLocked(sh *ringShard, entry *ringEntry, removePaths *[]string, releaseArenas *[]*ArenaFile) {
 	switch entry.state {
 	case stateInRAM:
 		if entry.inRAM {
@@ -1298,6 +1677,11 @@ func (s *RingStore) removeEntryLocked(sh *ringShard, entry *ringEntry, removePat
 		s.unlinkSpillLocked(entry)
 	case stateSpilling:
 		// In-flight spill worker will observe entry removal and delete its file.
+	}
+	if entry.arena != nil {
+		*releaseArenas = append(*releaseArenas, entry.arena)
+		entry.arena = nil
+		entry.arenaOffset = 0
 	}
 	entry.data = nil
 	delete(sh.items, entry.key)
