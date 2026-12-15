@@ -279,6 +279,7 @@ func TestPG17TantivySearchAndFacetParity(t *testing.T) {
 		if err := tx.Commit(ctx); err != nil {
 			t.Fatal(err)
 		}
+		limited.InvalidateHomeLatest(libMovies)
 	}
 	rename("Fresh title")
 	readHome(otherAccess, "Fresh title")

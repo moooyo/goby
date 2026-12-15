@@ -25,14 +25,14 @@ func TestBatchedDetailInvalidation(t *testing.T) {
 func TestResetRejectsDelayedLatest(t *testing.T) {
 	r := NewPGRepository(nil)
 	old := r.latestKey([]int64{1}, 12)
-	r.storeHomeLatestCache(old, []ItemSummary{{ID: 1}}, false)
+	r.storeHomeLatestCache(old, []int64{1}, []ItemSummary{{ID: 1}}, false)
 	r.resetHomeLatest()
 	fresh := r.latestKey([]int64{1}, 12)
 	if old == fresh || r.getHomeLatestCache(fresh) != nil {
 		t.Fatal("reset reused a previous flight or page")
 	}
-	r.storeHomeLatestCache(fresh, []ItemSummary{{ID: 2}}, false)
-	r.storeHomeLatestCache(old, []ItemSummary{{ID: 1}}, false)
+	r.storeHomeLatestCache(fresh, []int64{1}, []ItemSummary{{ID: 2}}, false)
+	r.storeHomeLatestCache(old, []int64{1}, []ItemSummary{{ID: 1}}, false)
 	if got := r.getHomeLatestCache(fresh); got == nil || len(got.items) != 1 || got.items[0].ID != 2 {
 		t.Fatalf("late Latest result replaced restored page: %+v", got)
 	}

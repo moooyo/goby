@@ -10,7 +10,6 @@ import (
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
-	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/segcache"
 )
 
@@ -79,37 +78,26 @@ func TestAdapterPropagatesIntentRevisionToSegmentRequest(t *testing.T) {
 	})
 }
 
-func TestAdapterObserveCachedSegmentIntentCrossNodeOrdering(t *testing.T) {
+func TestAdapterObserveCachedSegmentIntentOrdering(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	sharedBus := bus.NewMemoryBus("cluster")
-	defer sharedBus.Close()
 	cache, err := segcache.NewRingStore(16<<20, "")
 	if err != nil {
 		t.Fatalf("NewRingStore: %v", err)
 	}
 
 	schedA, err := corecompute.NewScheduler(stubFrameRunner{}, cache, corecompute.SchedulerConfig{
-		MaxPoolSlots: 2, SeekDebounce: -1, LookaheadSegments: 2, IdleTimeout: 30 * time.Second, EventBus: sharedBus, NodeID: "adapter-node-a",
+		MaxPoolSlots: 2, SeekDebounce: -1, LookaheadSegments: 2, IdleTimeout: 30 * time.Second, NodeID: "adapter-node",
 	})
 	if err != nil {
 		t.Fatalf("NewScheduler A: %v", err)
 	}
 	defer func() { _ = schedA.Close() }()
 
-	schedB, err := corecompute.NewScheduler(stubFrameRunner{}, cache, corecompute.SchedulerConfig{
-		MaxPoolSlots: 2, SeekDebounce: -1, LookaheadSegments: 2, IdleTimeout: 30 * time.Second, EventBus: sharedBus, NodeID: "adapter-node-b",
-	})
-	if err != nil {
-		t.Fatalf("NewScheduler B: %v", err)
-	}
-	defer func() { _ = schedB.Close() }()
-
 	adapterA := NewAdapter(AdapterConfig{Scheduler: schedA})
-	adapterB := NewAdapter(AdapterConfig{Scheduler: schedB})
 
-	// Start rev=1 stream on node-a via Adapter.EnsureSegment.
+	// Start rev=1 stream via Adapter.EnsureSegment.
 	if _, err := adapterA.EnsureSegment(ctx, mediaplane.TranscodeRequest{
 		Mode:  mediaplane.TranscodeModeWindowCMAF,
 		Track: "video",
@@ -126,10 +114,10 @@ func TestAdapterObserveCachedSegmentIntentCrossNodeOrdering(t *testing.T) {
 		t.Fatalf("adapterA.EnsureSegment(rev=1): %v", err)
 	}
 	if st := schedA.Stats(); st.ActiveStreams != 1 || st.UsedSlots != 1 {
-		t.Fatalf("expected 1 active stream on node-a, got %+v", st)
+		t.Fatalf("expected 1 active stream, got %+v", st)
 	}
 
-	// Forward cached jump at rev=2 on node-b -> retires node-a's rev=1 stream.
+	// Forward cached jump at rev=2 -> retires rev=1 stream.
 	keyJump := segcache.SegmentKey{
 		Timeline:      segcache.Timeline{GridMS: 4000},
 		AssetID:       61,
@@ -138,7 +126,7 @@ func TestAdapterObserveCachedSegmentIntentCrossNodeOrdering(t *testing.T) {
 		Track:         "video",
 		Index:         40,
 	}
-	adapterB.ObserveCachedSegmentIntent(9123, 2, keyJump, mediaplane.TranscodeModeWindowCMAF, nil)
+	adapterA.ObserveCachedSegmentIntent(9123, 2, keyJump, mediaplane.TranscodeModeWindowCMAF, nil)
 
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {

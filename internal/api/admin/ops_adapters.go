@@ -264,11 +264,6 @@ func (a *extendedOpsMetricsCollector) ExtendedOpsMetrics() ExtendedOpsMetricsSna
 	if a.searchRestarts != nil {
 		snap.SearchRestarts = a.searchRestarts.Load()
 	}
-	if a.identity != nil {
-		if rev := a.identity.RevocationCache(); rev != nil {
-			snap.RevocationStale = rev.IsStale(now)
-		}
-	}
 	if a.busEpochResets != nil {
 		snap.BusEpochResets = a.busEpochResets.Load()
 	}

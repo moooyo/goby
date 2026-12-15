@@ -38,12 +38,6 @@ const (
 	// sweeps that purge expired revocation entries from memory and storage.
 	DefaultRevocationPruneInterval = 15 * time.Minute
 
-	// DefaultRevocationMaxStaleness is the fail-closed freshness fuse threshold
-	// applied when StartPruneLoop runs against a real PostgreSQL repository.
-	// If periodic reconciliation fails for longer than this window, RevocationCache
-	// fails closed instead of accepting potentially revoked tickets.
-	DefaultRevocationMaxStaleness = 2 * time.Minute
-
 	// DefaultTouchFlushInterval is the default period between background batch
 	// flushes of coalesced session last_seen_at touches.
 	DefaultTouchFlushInterval = 15 * time.Second
@@ -157,15 +151,6 @@ func WithTouchFlushInterval(d time.Duration) Option {
 	}
 }
 
-// WithRevocationMaxStaleness configures the fail-closed freshness fuse window
-// on the service's RevocationCache.
-func WithRevocationMaxStaleness(d time.Duration) Option {
-	return func(s *Service) {
-		s.revocationMaxStaleness = d
-		s.revocationStalenessSet = true
-	}
-}
-
 // WithRequireAuthGen toggles strict non-zero AuthGen enforcement on the
 // service's RevocationCache.
 func WithRequireAuthGen(require bool) Option {
@@ -175,21 +160,19 @@ func WithRequireAuthGen(require bool) Option {
 }
 
 // Service coordinates protocol-neutral identity management, session auth,
-// normalized RBAC policy updates, and cluster-wide revocation broadcasts.
+// normalized RBAC policy updates, and in-process revocation tracking.
 type Service struct {
-	repo                   Repository
-	bus                    bus.Bus
-	revocations            *RevocationCache
-	tokens                 *tokenCache
-	tokenFlight            *singleflight.Group[[32]byte, tokenFlightResult]
-	bcryptCost             int
-	revocationTTL          time.Duration
-	tokenCacheTTL          time.Duration
-	touchFlushInterval     time.Duration
-	revocationMaxStaleness time.Duration
-	revocationStalenessSet bool
-	requireAuthGen         bool
-	now                    func() time.Time
+	repo               Repository
+	bus                bus.Bus
+	revocations        *RevocationCache
+	tokens             *tokenCache
+	tokenFlight        *singleflight.Group[[32]byte, tokenFlightResult]
+	bcryptCost         int
+	revocationTTL      time.Duration
+	tokenCacheTTL      time.Duration
+	touchFlushInterval time.Duration
+	requireAuthGen     bool
+	now                func() time.Time
 
 	touchMu        sync.Mutex
 	pendingTouches map[int64]time.Time
@@ -226,9 +209,6 @@ func NewService(repo Repository, eventBus bus.Bus, opts ...Option) *Service {
 		if opt != nil {
 			opt(s)
 		}
-	}
-	if s.revocationStalenessSet {
-		s.revocations.SetMaxStaleness(s.revocationMaxStaleness)
 	}
 	if s.requireAuthGen {
 		s.revocations.SetRequireAuthGen(true)
@@ -367,10 +347,6 @@ func (s *Service) StartPruneLoop(ctx context.Context, interval time.Duration) {
 	s.pruneWG.Add(2)
 	s.pruneMu.Unlock()
 
-	if s.revocationStalenessSet {
-		s.revocations.SetMaxStaleness(s.revocationMaxStaleness)
-	}
-
 	go func() {
 		defer s.pruneWG.Done()
 		sweep := time.NewTimer(interval)
@@ -434,8 +410,17 @@ func (s *Service) warmRevocations(ctx context.Context) error {
 	s.reconcileMu.Lock()
 	defer s.reconcileMu.Unlock()
 
+	disabledIDs := make(map[int64]struct{})
+	loadBatch := func(states []UserAuthState) {
+		for _, st := range states {
+			if st.Disabled && st.UserID > 0 {
+				disabledIDs[st.UserID] = struct{}{}
+			}
+		}
+		s.revocations.LoadUserAuthStates(states)
+	}
 	if loader, ok := s.repo.(startupAuthStateLoader); ok {
-		if err := loader.loadStartupAuthStates(ctx, s.revocations.LoadUserAuthStates); err != nil {
+		if err := loader.loadStartupAuthStates(ctx, loadBatch); err != nil {
 			return err
 		}
 	} else {
@@ -443,9 +428,9 @@ func (s *Service) warmRevocations(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		s.revocations.LoadUserAuthStates(states)
+		loadBatch(states)
 	}
-	s.revocations.MarkReconciled(s.now().UTC())
+	s.revocations.ReconcileExplicitUsers(disabledIDs)
 	return nil
 }
 

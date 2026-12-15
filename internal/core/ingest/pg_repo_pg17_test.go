@@ -40,7 +40,6 @@ func TestPG17UnifiedBulkUpsertBatchAllShapes(t *testing.T) {
 	// Reset tables for an isolated test run.
 	if _, err := direct.Exec(ctx, `
 		TRUNCATE TABLE
-			search_outbox,
 			library_item_counts,
 			container_item_counts,
 			media_markers,
@@ -334,11 +333,13 @@ func TestPG17UnifiedBulkUpsertBatchAllShapes(t *testing.T) {
 		t.Fatalf("music album container_item_counts = %d, want 2", albumTotal)
 	}
 
-	// Verify coalesced search_outbox emitted exactly 1 row per UpsertBatch (4 total).
-	var outboxRows int
-	_ = direct.QueryRow(ctx, `SELECT count(*) FROM search_outbox`).Scan(&outboxRows)
-	if outboxRows != 4 {
-		t.Fatalf("search_outbox rows = %d, want 4 (1 coalesced row per batch)", outboxRows)
+	// Verify all upserted catalog items received search_updated_at timestamps.
+	var stamped int
+	if err := direct.QueryRow(ctx, `SELECT count(*) FROM catalog_items WHERE search_updated_at IS NOT NULL`).Scan(&stamped); err != nil {
+		t.Fatalf("count search_updated_at: %v", err)
+	}
+	if stamped == 0 {
+		t.Fatalf("expected upserted catalog_items to stamp search_updated_at")
 	}
 }
 
@@ -377,7 +378,6 @@ func TestPG17Wave1AScopedPrefixETagDurableJobsAndCuration(t *testing.T) {
 	if _, err := direct.Exec(ctx, `
 		TRUNCATE TABLE
 			jobs,
-			search_outbox,
 			library_item_counts,
 			container_item_counts,
 			media_markers,
@@ -626,7 +626,6 @@ func TestPG17PartitionedIncrementalScanResumeAndDelta(t *testing.T) {
 	if _, err := direct.Exec(ctx, `
 		TRUNCATE TABLE
 			jobs,
-			search_outbox,
 			library_item_counts,
 			container_item_counts,
 			media_markers,

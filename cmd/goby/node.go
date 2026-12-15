@@ -295,9 +295,6 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	if schedCfg.QueueTimeout <= 0 && cfg.QueueTimeout > 0 {
 		schedCfg.QueueTimeout = cfg.QueueTimeout
 	}
-	if schedCfg.EventBus == nil {
-		schedCfg.EventBus = eventBus
-	}
 	if schedCfg.NodeID == "" {
 		schedCfg.NodeID = cfg.NodeID
 	}

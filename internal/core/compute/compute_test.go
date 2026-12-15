@@ -20,7 +20,6 @@ import (
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
-	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/segcache"
 )
 
@@ -1619,99 +1618,6 @@ func TestLocalFFmpegRunnerAudioScheduleAlignment(t *testing.T) {
 	})
 }
 
-func TestCrossNodeSeekPreemptionReleasesPeerSlot(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	sharedBus := bus.NewMemoryBus("cluster")
-	defer sharedBus.Close()
-	sharedCache, err := segcache.NewRingStore(16<<20, "")
-	if err != nil {
-		t.Fatalf("NewRingStore: %v", err)
-	}
-
-	runnerA := newSyntheticStreamRunner(100, 2*time.Millisecond)
-	runnerB := newSyntheticStreamRunner(100, 2*time.Millisecond)
-
-	schedA, err := NewScheduler(runnerA, sharedCache, SchedulerConfig{
-		MaxPoolSlots:      2,
-		SeekDebounce:      -1,
-		LookaheadSegments: 3,
-		IdleTimeout:       30 * time.Second,
-		EventBus:          sharedBus,
-		NodeID:            "node-a",
-	})
-	if err != nil {
-		t.Fatalf("NewScheduler A: %v", err)
-	}
-	defer schedA.Close()
-
-	schedB, err := NewScheduler(runnerB, sharedCache, SchedulerConfig{
-		MaxPoolSlots:      2,
-		SeekDebounce:      -1,
-		LookaheadSegments: 3,
-		IdleTimeout:       30 * time.Second,
-		EventBus:          sharedBus,
-		NodeID:            "node-b",
-	})
-	if err != nil {
-		t.Fatalf("NewScheduler B: %v", err)
-	}
-	defer schedB.Close()
-
-	// Session 42 starts on node-a at seg 0 (and parks at lookahead watermark with 30s IdleTimeout).
-	baseReq := SegmentRequest{
-		SessionID:      42,
-		AssetID:        500,
-		MediaRevision:  1,
-		ProfileHash:    "1080p-h264",
-		Track:          "muxed",
-		SegmentIndex:   0,
-		GridDurationMS: 4000,
-		Mode:           ModeWindowCMAF,
-	}
-	if _, err := schedA.FetchSegment(ctx, baseReq); err != nil {
-		t.Fatalf("node-a FetchSegment(0): %v", err)
-	}
-	// Another independent session 99 also runs on node-a and must NOT be preempted.
-	otherReq := baseReq
-	otherReq.SessionID = 99
-	otherReq.AssetID = 501
-	if _, err := schedA.FetchSegment(ctx, otherReq); err != nil {
-		t.Fatalf("node-a FetchSegment(session 99): %v", err)
-	}
-	if st := schedA.Stats(); st.UsedSlots != 2 || st.ActiveStreams != 2 {
-		t.Fatalf("expected node-a to hold 2 active streams/slots before seek, got %+v", st)
-	}
-
-	// Session 42 seeks to seg 50 and lands on node-b!
-	seekReq := baseReq
-	seekReq.SegmentIndex = 50
-	start := time.Now()
-	if _, err := schedB.FetchSegment(ctx, seekReq); err != nil {
-		t.Fatalf("node-b FetchSegment(50): %v", err)
-	}
-
-	// node-a must preempt Session 42's obsolete stream and release its slot in milliseconds
-	// (NOT waiting 30s IdleTimeout), while keeping Session 99 untouched!
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		stA := schedA.Stats()
-		if stA.UsedSlots == 1 && stA.ActiveStreams == 1 && stA.Preemptions >= 1 {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	elapsed := time.Since(start)
-	stA := schedA.Stats()
-	if stA.UsedSlots != 1 || stA.ActiveStreams != 1 || stA.Preemptions < 1 {
-		t.Fatalf("expected node-a to preempt session 42 and keep session 99 (elapsed=%v), got %+v", elapsed, stA)
-	}
-	stB := schedB.Stats()
-	if stB.UsedSlots != 1 || stB.ActiveStreams != 1 || stB.Preemptions != 0 {
-		t.Fatalf("expected node-b to keep its own seek stream without self-preemption, got %+v", stB)
-	}
-}
 
 type gatedProgressiveRunner struct {
 	starts      atomic.Int64
@@ -2367,91 +2273,6 @@ func TestSchedulerSlotHolderCoalescesOntoPeerInFlightStream(t *testing.T) {
 	}
 }
 
-func TestCrossNodeReleaseSessionCancelsPeerComputeOwnerStream(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	sharedBus := bus.NewMemoryBus("cluster")
-	defer sharedBus.Close()
-	sharedCache, err := segcache.NewRingStore(16<<20, "")
-	if err != nil {
-		t.Fatalf("NewRingStore: %v", err)
-	}
-
-	runnerA := newSyntheticStreamRunner(100, 2*time.Millisecond)
-	runnerB := newSyntheticStreamRunner(100, 2*time.Millisecond)
-
-	schedA, err := NewScheduler(runnerA, sharedCache, SchedulerConfig{
-		MaxPoolSlots:      2,
-		SeekDebounce:      -1,
-		LookaheadSegments: 3,
-		IdleTimeout:       30 * time.Second,
-		EventBus:          sharedBus,
-		NodeID:            "node-owner",
-	})
-	if err != nil {
-		t.Fatalf("NewScheduler A: %v", err)
-	}
-	defer schedA.Close()
-
-	schedB, err := NewScheduler(runnerB, sharedCache, SchedulerConfig{
-		MaxPoolSlots:      2,
-		SeekDebounce:      -1,
-		LookaheadSegments: 3,
-		IdleTimeout:       30 * time.Second,
-		EventBus:          sharedBus,
-		NodeID:            "node-edge",
-	})
-	if err != nil {
-		t.Fatalf("NewScheduler B: %v", err)
-	}
-	defer schedB.Close()
-
-	// Session 77 runs on Compute Owner node-owner (plus unrelated Session 88).
-	req77 := SegmentRequest{
-		SessionID:      77,
-		AssetID:        600,
-		MediaRevision:  1,
-		ProfileHash:    "1080p-h264",
-		Track:          "muxed",
-		SegmentIndex:   0,
-		GridDurationMS: 4000,
-		Mode:           ModeWindowCMAF,
-	}
-	if _, err := schedA.FetchSegment(ctx, req77); err != nil {
-		t.Fatalf("schedA FetchSegment(77): %v", err)
-	}
-	req88 := req77
-	req88.SessionID = 88
-	req88.AssetID = 601
-	if _, err := schedA.FetchSegment(ctx, req88); err != nil {
-		t.Fatalf("schedA FetchSegment(88): %v", err)
-	}
-	if st := schedA.Stats(); st.UsedSlots != 2 || st.ActiveStreams != 2 {
-		t.Fatalf("expected 2 active streams on node-owner before cross-node stop, got %+v", st)
-	}
-
-	// Stop request lands on node-edge (which has NO local state for session 77).
-	// node-edge publishes StopAll over TopicSeekPreempt, and node-owner must cancel
-	// session 77 immediately while leaving session 88 running!
-	schedB.ReleaseSession(77)
-
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		stA := schedA.Stats()
-		if stA.UsedSlots == 1 && stA.ActiveStreams == 1 && stA.Preemptions >= 1 {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	stA := schedA.Stats()
-	if stA.UsedSlots != 1 || stA.ActiveStreams != 1 || stA.Preemptions < 1 {
-		t.Fatalf("node-owner did not cancel session 77 on cross-node ReleaseSession: %+v", stA)
-	}
-	if runnerA.active.Load() != 1 {
-		t.Fatalf("expected 1 active runner (session 88) remaining on node-owner, got %d", runnerA.active.Load())
-	}
-}
 
 func TestSchedulerAdaptiveSeekDebounce(t *testing.T) {
 	ctx := context.Background()

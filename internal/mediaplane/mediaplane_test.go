@@ -2453,54 +2453,21 @@ func TestTier1AndTier2RuntimeFallbackOnErrUnsupported(t *testing.T) {
 	}
 	hTC := svcTC.Handler()
 
-	// 2a. Tier 1 remux/master.m3u8 -> Tier 3 master.m3u8 -> follow variant URI -> follow seg/0.m4s (all HTTP 200!).
+	// 2a. Tier 1 remux/master.m3u8 returns 422 directly (zero hidden re-planning inside delivery).
 	remuxMasterRec := httptest.NewRecorder()
 	hTC.ServeHTTP(remuxMasterRec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/media/v1/assets/720/remux/master.m3u8?ticket=%s", tok), nil))
-	if remuxMasterRec.Code != http.StatusOK {
-		t.Fatalf("GET remux/master.m3u8 fallback status=%d body=%s", remuxMasterRec.Code, remuxMasterRec.Body.String())
-	}
-	if remuxMasterRec.Header().Get("X-Goby-Fallback-Tier") != string(playback.TierWindowTranscode) {
-		t.Fatalf("expected X-Goby-Fallback-Tier=window_transcode, got %q", remuxMasterRec.Header().Get("X-Goby-Fallback-Tier"))
-	}
-	variants := parseMasterVariants(remuxMasterRec.Body.String())
-	if len(variants) == 0 || !strings.HasPrefix(variants[0].uri, "/media/v1/assets/720/transcode/") {
-		t.Fatalf("expected Tier 3 fallback master variant under /media/v1/assets/720/transcode/, got %+v", variants)
-	}
-	// Follow the primary fallback variant playlist using the exact same ticket.
-	varRec := httptest.NewRecorder()
-	hTC.ServeHTTP(varRec, httptest.NewRequest(http.MethodGet, variants[0].uri, nil))
-	if varRec.Code != http.StatusOK || !strings.Contains(varRec.Body.String(), "#EXT-X-TARGETDURATION:2") {
-		t.Fatalf("GET fallback variant %q status=%d body=%s", variants[0].uri, varRec.Code, varRec.Body.String())
+	if remuxMasterRec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("GET remux/master.m3u8 status=%d want 422 body=%s", remuxMasterRec.Code, remuxMasterRec.Body.String())
 	}
 
-	// 2b. Tier 1 remux/video/main.m3u8 -> Tier 3 deterministic-grid playlist with absolute transcode init/seg URIs.
+	// 2b. Tier 1 remux/video/main.m3u8 returns 422 directly.
 	remuxPlRec := httptest.NewRecorder()
 	hTC.ServeHTTP(remuxPlRec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/media/v1/assets/720/remux/video/main.m3u8?ticket=%s", tok), nil))
-	if remuxPlRec.Code != http.StatusOK {
-		t.Fatalf("GET remux/video/main.m3u8 fallback status=%d body=%s", remuxPlRec.Code, remuxPlRec.Body.String())
-	}
-	plBody := remuxPlRec.Body.String()
-	if !strings.Contains(plBody, "/media/v1/assets/720/transcode/") || !strings.Contains(plBody, "#EXT-X-TARGETDURATION:2") {
-		t.Fatalf("unexpected fallback remux playlist:\n%s", plBody)
-	}
-	// Extract first segment URI and verify it authorizes and serves HTTP 200 via the same ticket!
-	var firstSegURI string
-	for line := range strings.SplitSeq(plBody, "\n") {
-		if strings.HasPrefix(line, "/media/v1/assets/720/transcode/") && strings.Contains(line, "/seg/0.m4s") {
-			firstSegURI = strings.TrimSpace(line)
-			break
-		}
-	}
-	if firstSegURI == "" {
-		t.Fatalf("fallback remux playlist missing seg/0.m4s URI:\n%s", plBody)
-	}
-	segRec := httptest.NewRecorder()
-	hTC.ServeHTTP(segRec, httptest.NewRequest(http.MethodGet, firstSegURI, nil))
-	if segRec.Code != http.StatusOK {
-		t.Fatalf("GET fallback segment %q status=%d body=%s", firstSegURI, segRec.Code, segRec.Body.String())
+	if remuxPlRec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("GET remux/video/main.m3u8 status=%d want 422 body=%s", remuxPlRec.Code, remuxPlRec.Body.String())
 	}
 
-	// 2c. Tier 2 hybrid/{profile}/master.m3u8 -> Tier 3 master preserving opus audio codec from hybrid profile.
+	// 2c. Tier 2 hybrid/{profile}/master.m3u8 returns 422 directly.
 	hybridProfile := playback.EncodeProfileToken(playback.ProfileSpec{
 		Label:            "hybrid",
 		VideoCodec:       "hevc",
@@ -2514,13 +2481,8 @@ func TestTier1AndTier2RuntimeFallbackOnErrUnsupported(t *testing.T) {
 	})
 	hybRec := httptest.NewRecorder()
 	hTC.ServeHTTP(hybRec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/media/v1/assets/720/hybrid/%s/master.m3u8?ticket=%s", hybridProfile, tok), nil))
-	if hybRec.Code != http.StatusOK {
-		t.Fatalf("GET hybrid master fallback status=%d body=%s", hybRec.Code, hybRec.Body.String())
-	}
-	hybBody := hybRec.Body.String()
-	hybVariants := parseMasterVariants(hybBody)
-	if len(hybVariants) == 0 || !strings.Contains(hybVariants[0].uri, "-h264-none-1920x800-") || !strings.Contains(hybBody, "audio-opus-c2-an") || !strings.Contains(hybVariants[0].streamInf, "opus") {
-		t.Fatalf("expected hybrid fallback to preserve opus audio and 1920x800 aspect ratio, got body:\n%s", hybBody)
+	if hybRec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("GET hybrid master status=%d want 422 body=%s", hybRec.Code, hybRec.Body.String())
 	}
 }
 

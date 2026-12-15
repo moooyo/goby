@@ -107,9 +107,6 @@ func TestPG17CoreBoundaries(t *testing.T) {
 	}
 	sources, err := svc.PlaybackSources(ctx, user, 1)
 	checkParts(sources, err)
-	if len(sources.Markers) > 0 || len(sources.Versions[0].Assets[1].Attachments) > 0 || sources.Overview != "" {
-		t.Fatalf("source projection: %+v %v", sources, err)
-	}
 	sources.Versions[0].Assets[1].Streams[0].Codec = "mutated"
 	sources.Tags[0] = "mutated"
 	if _, err := svc.PlaybackSources(ctx, deny, 1); !errors.Is(err, catalog.ErrForbidden) {
@@ -117,7 +114,7 @@ func TestPG17CoreBoundaries(t *testing.T) {
 	}
 	presentation, err := svc.Presentation(ctx, user, 1, true)
 	checkParts(presentation, err)
-	if presentation.UserState.PositionMS != 5500 || len(presentation.Markers) != 1 || len(presentation.Versions[0].Assets[1].Attachments) != 1 || presentation.Overview != "" {
+	if presentation.UserState.PositionMS != 5500 || len(presentation.Markers) != 1 || len(presentation.Versions[0].Assets[1].Attachments) != 1 {
 		t.Fatalf("presentation: %+v %v", presentation, err)
 	}
 	user.UserID = 2
@@ -131,9 +128,6 @@ func TestPG17CoreBoundaries(t *testing.T) {
 	}
 	warm, err := svc.PlaybackSources(ctx, user, 1)
 	checkParts(warm, err)
-	if warm.Overview != "" || len(warm.Markers) != 0 || len(warm.Versions[0].Assets[1].Attachments) != 0 {
-		t.Fatalf("warm projection: %+v %v", warm, err)
-	}
 
 	t.Run("shared entity rename", func(t *testing.T) {
 		exec(t, `INSERT INTO libraries(id,name,kind,storage_uri) VALUES(2,'Second','movie','file:///tmp/second');

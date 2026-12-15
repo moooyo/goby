@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
-	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/segcache"
 )
 
@@ -815,7 +814,6 @@ func (s *Scheduler) observeCachedDemand(req SegmentRequest, sKey streamIdentity)
 		return
 	}
 	lane := sessionLaneForTrack(req.Track)
-	var preemptEv *seekPreemptEvent
 
 	s.mu.Lock()
 	if s.closed {
@@ -826,7 +824,9 @@ func (s *Scheduler) observeCachedDemand(req SegmentRequest, sKey streamIdentity)
 		s.mu.Unlock()
 		return
 	}
-	intentAdvanced := req.IntentRevision > 0 && s.recordLocalIntentLocked(req.SessionID, lane, req.IntentRevision)
+	if req.IntentRevision > 0 {
+		s.recordLocalIntentLocked(req.SessionID, lane, req.IntentRevision)
+	}
 
 	sess := s.sessions[sessionLaneKey{sessionID: req.SessionID, lane: lane}]
 	retired := false
@@ -864,18 +864,8 @@ func (s *Scheduler) observeCachedDemand(req SegmentRequest, sKey streamIdentity)
 		}
 	}
 
-	if s.cancelObsoleteSessionPrefetchesLocked(req.SessionID, lane, sKey, req.SegmentIndex, req.IntentRevision) {
-		retired = true
-	}
-
-	if retired || intentAdvanced {
-		preemptEv = s.newPeerDetachEventLocked(req.SessionID, lane, req.IntentRevision, sKey, req.SegmentIndex)
-	}
+	s.cancelObsoleteSessionPrefetchesLocked(req.SessionID, lane, sKey, req.SegmentIndex, req.IntentRevision)
 	s.mu.Unlock()
-
-	if preemptEv != nil {
-		s.publishSeekPreempt(*preemptEv)
-	}
 }
 
 // setPendingStartLocked replaces sess's in-flight pending start and maintains
@@ -927,32 +917,6 @@ func (s *Scheduler) clearPendingStartLocked(sess *sessionState, expectedCh chan 
 	sess.pendingDemand = 0
 }
 
-func (s *Scheduler) newPeerDetachEventLocked(
-	sessionID int64,
-	lane string,
-	intentRev int64,
-	targetKey streamIdentity,
-	targetSeg int,
-) *seekPreemptEvent {
-	if sessionID <= 0 {
-		return nil
-	}
-	normSeg := targetSeg
-	if normSeg < 0 {
-		normSeg = 0
-	}
-	return &seekPreemptEvent{
-		NodeID:         s.nodeID,
-		SessionID:      sessionID,
-		IntentRevision: intentRev,
-		Op:             bus.SeekPreemptOpDetach,
-		Lane:           lane,
-		StreamKey:      targetKey.String(),
-		TargetSegment:  normSeg,
-		Seq:            s.nextPeerEventSeq(),
-	}
-}
-
 // retireObsoleteSessionLocked detaches any obsolete active stream, pending
 // seek, or obsolete subscriptions owned by sess before coalescing onto a peer's
 // in-flight computation. Caller must hold s.mu.
@@ -963,19 +927,16 @@ func (s *Scheduler) retireObsoleteSessionLocked(
 	targetKey streamIdentity,
 	targetSeg int,
 	intentRev int64,
-	intentAdvanced bool,
-) *seekPreemptEvent {
+) {
 	normSeg := targetSeg
 	if normSeg < 0 {
 		normSeg = 0
 	}
-	retired := false
 	if sess != nil {
 		if intentRev > sess.intentRev {
 			sess.intentRev = intentRev
 		}
 		if sess.stream != nil || sess.pendingCount > 0 || sess.pendingStartCh != nil {
-			retired = true
 			sess.gen++
 			close(sess.genCh)
 			sess.genCh = make(chan struct{})
@@ -985,20 +946,14 @@ func (s *Scheduler) retireObsoleteSessionLocked(
 				sess.teardownStream.retainSlotOnExit = false
 			}
 		}
-		if len(s.detachObsoleteSubsLocked(sess, targetKey, targetSeg, intentRev)) > 0 {
-			retired = true
-		}
-		if sess.id > 0 && s.cancelObsoleteSessionPrefetchesLocked(sess.id, sess.laneKey.lane, targetKey, normSeg, intentRev) {
-			retired = true
+		s.detachObsoleteSubsLocked(sess, targetKey, targetSeg, intentRev)
+		if sess.id > 0 {
+			s.cancelObsoleteSessionPrefetchesLocked(sess.id, sess.laneKey.lane, targetKey, normSeg, intentRev)
 		}
 		s.maybeReleaseSlotLocked(sess)
-	} else if sessionID > 0 && s.cancelObsoleteSessionPrefetchesLocked(sessionID, lane, targetKey, normSeg, intentRev) {
-		retired = true
+	} else if sessionID > 0 {
+		s.cancelObsoleteSessionPrefetchesLocked(sessionID, lane, targetKey, normSeg, intentRev)
 	}
-	if (!retired && !intentAdvanced) || sessionID <= 0 {
-		return nil
-	}
-	return s.newPeerDetachEventLocked(sessionID, lane, intentRev, targetKey, normSeg)
 }
 
 func (s *Scheduler) notifyCacheUpdateLocked() {

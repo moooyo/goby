@@ -936,7 +936,7 @@ func (sy *SearchSyncer) SweepUpdated(ctx context.Context) error {
 	}
 	since = since.Add(-searchSweepOverlap)
 
-	upsertIDs, deleteIDs, serverNow, err := sy.store.FetchSearchItemIDsUpdatedSince(ctx, since, sy.batchSize)
+	upsertIDs, deleteIDs, serverNow, err := sy.store.FetchSearchItemIDsUpdatedSince(ctx, since, 0)
 	if err != nil {
 		sy.recordError(err)
 		return err

@@ -210,49 +210,49 @@ const (
 			last_played_at, position_updated_at, watched_updated_at,
 			active_playback_id, last_playback_id, last_stop_reason, last_stopped_at, updated_at
 		)
-		VALUES ($1, $2, TRUE, 0, 1, COALESCE($3::timestamptz, now()), COALESCE($3::timestamptz, now()), COALESCE($3::timestamptz, now()), 0, $4, $5, COALESCE($3::timestamptz, now()), now())
+		VALUES ($1::bigint, $2::bigint, TRUE, 0, 1, COALESCE($3::timestamptz, now()), COALESCE($3::timestamptz, now()), COALESCE($3::timestamptz, now()), 0, $4::bigint, $5::text, COALESCE($3::timestamptz, now()), now())
 		ON CONFLICT (user_id, item_id) DO UPDATE SET
 			watched = CASE
-				WHEN $4 > 0 AND user_item_state.last_playback_id = $4 THEN user_item_state.watched
+				WHEN $4::bigint > 0 AND user_item_state.last_playback_id = $4::bigint THEN user_item_state.watched
 				WHEN user_item_state.watched_updated_at IS NULL
 				  OR user_item_state.watched_updated_at <= EXCLUDED.watched_updated_at
 				THEN TRUE
 				ELSE user_item_state.watched
 			END,
 			play_count = CASE
-				WHEN $4 > 0 AND user_item_state.last_playback_id = $4 THEN user_item_state.play_count
+				WHEN $4::bigint > 0 AND user_item_state.last_playback_id = $4::bigint THEN user_item_state.play_count
 				WHEN user_item_state.watched_updated_at IS NULL
 				  OR user_item_state.watched_updated_at <= EXCLUDED.watched_updated_at
 				THEN user_item_state.play_count + 1
 				ELSE user_item_state.play_count
 			END,
 			watched_updated_at = CASE
-				WHEN $4 > 0 AND user_item_state.last_playback_id = $4 THEN user_item_state.watched_updated_at
+				WHEN $4::bigint > 0 AND user_item_state.last_playback_id = $4::bigint THEN user_item_state.watched_updated_at
 				ELSE GREATEST(COALESCE(user_item_state.watched_updated_at, '-infinity'::timestamptz), EXCLUDED.watched_updated_at)
 			END,
 			position_ms = CASE
-				WHEN $4 > 0 AND user_item_state.last_playback_id = $4 THEN user_item_state.position_ms
+				WHEN $4::bigint > 0 AND user_item_state.last_playback_id = $4::bigint THEN user_item_state.position_ms
 				WHEN COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) IS NULL
 				  OR COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) <= EXCLUDED.position_updated_at
 				THEN 0
 				ELSE user_item_state.position_ms
 			END,
 			active_playback_id = CASE
-				WHEN $4 > 0 AND user_item_state.active_playback_id = $4 THEN 0
-				WHEN $4 = 0 THEN 0
+				WHEN $4::bigint > 0 AND user_item_state.active_playback_id = $4::bigint THEN 0
+				WHEN $4::bigint = 0 THEN 0
 				ELSE user_item_state.active_playback_id
 			END,
 			last_playback_id = CASE
-				WHEN $4 > 0 THEN $4
+				WHEN $4::bigint > 0 THEN $4::bigint
 				ELSE user_item_state.last_playback_id
 			END,
 			last_stop_reason = CASE
-				WHEN $4 > 0 AND user_item_state.last_playback_id = $4 THEN user_item_state.last_stop_reason
-				WHEN $5 <> '' THEN $5
+				WHEN $4::bigint > 0 AND user_item_state.last_playback_id = $4::bigint THEN user_item_state.last_stop_reason
+				WHEN $5::text <> '' THEN $5::text
 				ELSE user_item_state.last_stop_reason
 			END,
 			last_stopped_at = CASE
-				WHEN $4 > 0 AND user_item_state.last_playback_id = $4 THEN user_item_state.last_stopped_at
+				WHEN $4::bigint > 0 AND user_item_state.last_playback_id = $4::bigint THEN user_item_state.last_stopped_at
 				ELSE COALESCE($3::timestamptz, now())
 			END,
 			last_played_at = GREATEST(COALESCE(user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.last_played_at),
@@ -265,11 +265,11 @@ const (
 			user_id, item_id, position_ms, last_played_at, position_updated_at,
 			active_playback_id, last_playback_id, last_stop_reason, last_stopped_at, updated_at
 		)
-		VALUES ($1, $2, $3, COALESCE($4::timestamptz, now()), COALESCE($4::timestamptz, now()), 0, $5, $6, COALESCE($4::timestamptz, now()), now())
+		VALUES ($1::bigint, $2::bigint, $3::bigint, COALESCE($4::timestamptz, now()), COALESCE($4::timestamptz, now()), 0, $5::bigint, $6::text, COALESCE($4::timestamptz, now()), now())
 		ON CONFLICT (user_id, item_id) DO UPDATE SET
 			position_ms = CASE
-				WHEN $5 > 0 AND user_item_state.last_playback_id = $5 THEN user_item_state.position_ms
-				WHEN $5 > 0 AND user_item_state.active_playback_id > 0 AND user_item_state.active_playback_id <> $5
+				WHEN $5::bigint > 0 AND user_item_state.last_playback_id = $5::bigint THEN user_item_state.position_ms
+				WHEN $5::bigint > 0 AND user_item_state.active_playback_id > 0 AND user_item_state.active_playback_id <> $5::bigint
 				THEN user_item_state.position_ms
 				WHEN COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) IS NULL
 				  OR COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) <= EXCLUDED.position_updated_at
@@ -277,34 +277,34 @@ const (
 				ELSE user_item_state.position_ms
 			END,
 			active_playback_id = CASE
-				WHEN $5 > 0 AND user_item_state.active_playback_id = $5 THEN 0
-				WHEN $5 = 0 THEN 0
+				WHEN $5::bigint > 0 AND user_item_state.active_playback_id = $5::bigint THEN 0
+				WHEN $5::bigint = 0 THEN 0
 				ELSE user_item_state.active_playback_id
 			END,
 			last_playback_id = CASE
-				WHEN $5 > 0 AND (user_item_state.active_playback_id = 0 OR user_item_state.active_playback_id = $5)
-				THEN $5
+				WHEN $5::bigint > 0 AND (user_item_state.active_playback_id = 0 OR user_item_state.active_playback_id = $5::bigint)
+				THEN $5::bigint
 				ELSE user_item_state.last_playback_id
 			END,
 			last_stop_reason = CASE
-				WHEN $5 > 0 AND user_item_state.last_playback_id = $5 THEN user_item_state.last_stop_reason
-				WHEN $6 <> '' AND ($5 = 0 OR user_item_state.active_playback_id = 0 OR user_item_state.active_playback_id = $5)
-				THEN $6
+				WHEN $5::bigint > 0 AND user_item_state.last_playback_id = $5::bigint THEN user_item_state.last_stop_reason
+				WHEN $6::text <> '' AND ($5::bigint = 0 OR user_item_state.active_playback_id = 0 OR user_item_state.active_playback_id = $5::bigint)
+				THEN $6::text
 				ELSE user_item_state.last_stop_reason
 			END,
 			last_stopped_at = CASE
-				WHEN $5 > 0 AND user_item_state.last_playback_id = $5 THEN user_item_state.last_stopped_at
-				WHEN $5 = 0 OR user_item_state.active_playback_id = 0 OR user_item_state.active_playback_id = $5
+				WHEN $5::bigint > 0 AND user_item_state.last_playback_id = $5::bigint THEN user_item_state.last_stopped_at
+				WHEN $5::bigint = 0 OR user_item_state.active_playback_id = 0 OR user_item_state.active_playback_id = $5::bigint
 				THEN COALESCE($4::timestamptz, now())
 				ELSE user_item_state.last_stopped_at
 			END,
 			last_played_at = CASE
-				WHEN $5 > 0 AND user_item_state.active_playback_id > 0 AND user_item_state.active_playback_id <> $5
+				WHEN $5::bigint > 0 AND user_item_state.active_playback_id > 0 AND user_item_state.active_playback_id <> $5::bigint
 				THEN user_item_state.last_played_at
 				ELSE GREATEST(COALESCE(user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.last_played_at)
 			END,
 			position_updated_at = CASE
-				WHEN $5 > 0 AND user_item_state.active_playback_id > 0 AND user_item_state.active_playback_id <> $5
+				WHEN $5::bigint > 0 AND user_item_state.active_playback_id > 0 AND user_item_state.active_playback_id <> $5::bigint
 				THEN user_item_state.position_updated_at
 				ELSE GREATEST(COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.position_updated_at)
 			END,

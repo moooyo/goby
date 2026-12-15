@@ -115,10 +115,10 @@ func TestPG17Population(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer late.Rollback(ctx)
-	if _, err := late.Exec(ctx, `UPDATE users SET auth_gen=2,auth_state_txid=pg_current_xact_id() WHERE id=5`); err != nil {
+	if _, err := late.Exec(ctx, `UPDATE users SET auth_gen=2 WHERE id=5`); err != nil {
 		t.Fatal(err)
 	}
-	exec(`UPDATE users SET auth_gen=2,auth_state_txid=pg_current_xact_id() WHERE id=3`)
+	exec(`UPDATE users SET auth_gen=2 WHERE id=3`)
 	if err := svc.WarmRevocations(ctx); err != nil {
 		t.Fatal(err)
 	}

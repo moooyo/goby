@@ -590,7 +590,7 @@ func (h *Handler) handleMetrics(w http.ResponseWriter, r *http.Request, _ identi
 		}
 		fmt.Fprintf(&sb, "# TYPE goby_search_rebuilding gauge\ngoby_search_rebuilding %d\n", rebuilding)
 		fmt.Fprintf(&sb, "# TYPE goby_search_degraded gauge\ngoby_search_degraded %d\n", degraded)
-		sb.WriteString("# HELP goby_search_last_seq Highest search_outbox sequence number committed to the local Tantivy search index.\n")
+		sb.WriteString("# HELP goby_search_last_seq Highest search sync timestamp committed to the local Tantivy search index.\n")
 		sb.WriteString("# TYPE goby_search_last_seq gauge\n")
 		fmt.Fprintf(&sb, "goby_search_last_seq %d\n", ext.SearchLastSeq)
 

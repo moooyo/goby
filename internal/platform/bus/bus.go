@@ -17,7 +17,6 @@ const (
 	TopicPlaystate     Topic = "goby_playstate"
 	TopicJobsWakeup    Topic = "goby_jobs_wakeup"
 	TopicLiveSession   Topic = "goby_live_session"
-	TopicSeekPreempt   Topic = "seek.preempt"
 )
 
 // PublishCatalogWakeup emits an in-process TopicCatalogWakeup signal after a
@@ -27,29 +26,6 @@ func PublishCatalogWakeup(ctx context.Context, b Bus, hint any) error {
 		return nil
 	}
 	return b.Publish(ctx, TopicCatalogWakeup, hint)
-}
-
-// SeekPreemptOp identifies the explicit operation scope of a TopicSeekPreempt
-// control message.
-type SeekPreemptOp string
-
-const (
-	SeekPreemptOpSeek    SeekPreemptOp = "seek"
-	SeekPreemptOpDetach  SeekPreemptOp = "detach"
-	SeekPreemptOpStopAll SeekPreemptOp = "stop_all"
-)
-
-// SeekPreemptPayload orders playback demand transitions by playback instance,
-// intent revision, lane, and operation scope.
-type SeekPreemptPayload struct {
-	NodeID         string        `json:"node_id"`
-	SessionID      int64         `json:"session_id"`
-	IntentRevision int64         `json:"intent_revision,omitempty"`
-	Op             SeekPreemptOp `json:"op"`
-	Lane           string        `json:"lane,omitempty"`
-	StreamKey      string        `json:"stream_key,omitempty"`
-	TargetSegment  int           `json:"target_segment,omitempty"`
-	Seq            uint64        `json:"seq,omitempty"`
 }
 
 // Event is an in-process notification envelope.

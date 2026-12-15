@@ -16,12 +16,6 @@ var (
 	// ErrRevoked indicates that a ticket or session has been revoked or carries a
 	// stale/missing monotonic authorization generation.
 	ErrRevoked = errors.New("identity: ticket revoked")
-
-	// ErrRevocationStale indicates that RevocationCache has exceeded its configured
-	// maximum staleness window without a successful authoritative reconciliation
-	// and is failing closed to prevent revoked tickets from remaining usable during
-	// a database partition.
-	ErrRevocationStale = errors.New("identity: revocation cache is stale")
 )
 
 type policyRevocation struct {
@@ -39,21 +33,14 @@ type RevocationCache struct {
 	// ttlCount tracks TTL-bounded revocation entries (sessions + explicit Record entries).
 	ttlCount atomic.Int64
 
-	// Freshness fuse: when maxStalenessNanos > 0, tickets are rejected fail-closed
-	// once (now - lastReconciledAt) exceeds maxStalenessNanos.
-	maxStalenessNanos atomic.Int64
-	lastReconciledAt  atomic.Int64
-
 	// requireAuthGen enforces non-zero Claims.AuthGen on user-scoped tickets.
 	requireAuthGen atomic.Bool
 
-	mu                   sync.RWMutex
-	userStates           map[int64]UserAuthState
-	users                map[int64]int64
-	sessions             map[int64]int64
-	policies             map[int64]policyRevocation
-	reconcileWatermark   uint64
-	reconcileWatermarkOK bool
+	mu         sync.RWMutex
+	userStates map[int64]UserAuthState
+	users      map[int64]int64
+	sessions   map[int64]int64
+	policies   map[int64]policyRevocation
 }
 
 // NewRevocationCache allocates an empty RevocationCache.
@@ -64,56 +51,6 @@ func NewRevocationCache() *RevocationCache {
 		sessions:   make(map[int64]int64),
 		policies:   make(map[int64]policyRevocation),
 	}
-}
-
-// SetMaxStaleness configures the fail-closed freshness fuse duration. A duration
-// <= 0 disables staleness enforcement (default for pure in-memory unit tests).
-func (c *RevocationCache) SetMaxStaleness(d time.Duration) {
-	if c == nil {
-		return
-	}
-	if d <= 0 {
-		c.maxStalenessNanos.Store(0)
-		return
-	}
-	c.maxStalenessNanos.Store(d.Nanoseconds())
-}
-
-// MarkReconciled records a successful authoritative snapshot reconciliation at t.
-func (c *RevocationCache) MarkReconciled(t time.Time) {
-	if c == nil || t.IsZero() {
-		return
-	}
-	c.lastReconciledAt.Store(t.UTC().UnixNano())
-}
-
-// LastReconciledAt returns the timestamp of the last successful reconciliation,
-// or the zero time if never reconciled.
-func (c *RevocationCache) LastReconciledAt() time.Time {
-	if c == nil {
-		return time.Time{}
-	}
-	ns := c.lastReconciledAt.Load()
-	if ns == 0 {
-		return time.Time{}
-	}
-	return time.Unix(0, ns).UTC()
-}
-
-// IsStale reports whether the freshness fuse has tripped at time now.
-func (c *RevocationCache) IsStale(now time.Time) bool {
-	if c == nil {
-		return false
-	}
-	maxStale := c.maxStalenessNanos.Load()
-	if maxStale <= 0 {
-		return false
-	}
-	last := c.lastReconciledAt.Load()
-	if last == 0 {
-		return true
-	}
-	return now.UTC().UnixNano()-last > maxStale
 }
 
 // SetRequireAuthGen toggles strict rejection of user-scoped tickets carrying
@@ -188,43 +125,19 @@ func (c *RevocationCache) ApplyUserAuthState(st UserAuthState) {
 	c.mu.Unlock()
 }
 
-func (c *RevocationCache) explicitUserIDs() []int64 {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	ids := make([]int64, 0, len(c.users))
+// ReconcileExplicitUsers clears any stale explicit user-scoped revocation
+// entries whose user ID is not currently disabled in the authoritative snapshot.
+func (c *RevocationCache) ReconcileExplicitUsers(disabledIDs map[int64]struct{}) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
 	for id := range c.users {
-		ids = append(ids, id)
+		if _, stillDisabled := disabledIDs[id]; !stillDisabled {
+			delete(c.users, id)
+		}
 	}
-	return ids
-}
-
-func (c *RevocationCache) reconcileCursor() (uint64, bool) {
-	if c == nil {
-		return 0, false
-	}
-	c.mu.RLock()
-	wm, ok := c.reconcileWatermark, c.reconcileWatermarkOK
-	c.mu.RUnlock()
-	return wm, ok
-}
-
-func (c *RevocationCache) setReconcileCursor(xid uint64) {
-	if c == nil || xid == 0 {
-		return
-	}
-	c.mu.Lock()
-	c.reconcileWatermark = xid
-	c.reconcileWatermarkOK = true
-	c.mu.Unlock()
-}
-
-func (c *RevocationCache) resetReconcileCursor() {
-	if c == nil {
-		return
-	}
-	c.mu.Lock()
-	c.reconcileWatermark = 0
-	c.reconcileWatermarkOK = false
+	c.updateCountsLocked()
 	c.mu.Unlock()
 }
 
@@ -372,16 +285,11 @@ func (c *RevocationCache) PruneExpired(now time.Time) int {
 	return pruned
 }
 
-// CheckTicket evaluates claims against the freshness fuse, strict AuthGen
-// policy, active session revocations, monotonic UserAuthState, and TTL-bounded
-// user/policy revocations. Returns nil when valid, ErrRevocationStale when the
-// fail-closed freshness fuse has tripped, or ErrRevoked when invalidated.
+// CheckTicket evaluates claims against strict AuthGen policy, active session
+// revocations, monotonic UserAuthState, and TTL-bounded user/policy revocations.
 func (c *RevocationCache) CheckTicket(claims ticket.Claims, now time.Time) error {
 	if c == nil {
 		return nil
-	}
-	if c.IsStale(now) {
-		return ErrRevocationStale
 	}
 	requireAG := c.requireAuthGen.Load()
 	if requireAG && claims.UserID > 0 && claims.AuthGen <= 0 {
