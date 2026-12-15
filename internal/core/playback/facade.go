@@ -33,17 +33,8 @@ type TicketMinter interface {
 	MintAssetTicket(claims ticket.Claims, ttl time.Duration) (token string, signedPrefix string, err error)
 }
 
-// Rollout independently controls optimizations. A disabled route must never
-// force conversion or reject the only feasible alternative.
-type Rollout struct {
-	ShadowPreferredSource bool
-	PreferWebRemux        bool
-	DisableAudioReuse     bool
-}
-
 // FacadeConfig wires protocol-neutral core services into SessionFacade.
 type FacadeConfig struct {
-	Rollout                   Rollout
 	Catalog                   *catalog.Service
 	Playstate                 *playstate.Service
 	Tickets                   TicketMinter
@@ -62,7 +53,6 @@ type FacadeConfig struct {
 // minting, diagnostics recording, and stop/release cleanup across both Native
 // /api/v1 and compat/emby edges.
 type SessionFacade struct {
-	rollout                   Rollout
 	catalog                   *catalog.Service
 	playstate                 *playstate.Service
 	tickets                   TicketMinter
@@ -89,7 +79,6 @@ func NewSessionFacade(cfg FacadeConfig) *SessionFacade {
 		ttl = ticket.DefaultTTL
 	}
 	return &SessionFacade{
-		rollout:                   cfg.Rollout,
 		catalog:                   cfg.Catalog,
 		playstate:                 cfg.Playstate,
 		tickets:                   cfg.Tickets,
@@ -452,15 +441,6 @@ func (f *SessionFacade) PlanSingle(ctx context.Context, req SingleSessionRequest
 			best = fc
 		}
 	}
-
-	// Compare only candidates already planned from the same hot metadata.
-	// Do not issue another ticket, reserve another slot or probe another source.
-	if f.rollout.ShadowPreferredSource && !best.cand.isPrimary && feasible[0].cand.isPrimary {
-		proposed := best
-		best = feasible[0]
-		best.planned.shadowAssetID = proposed.cand.asset.ID
-		best.planned.shadowTier = proposed.planned.plan.Tier
-	}
 	src, err := f.mintPlannedSource(
 		req.Protocol, req.Principal, req.PlaybackID, req.IntentRevision, detail, best.cand.version.Label,
 		best.planned, best.cand.segStartMS, best.cand.segEndMS, best.cand.hasSubWindow,
@@ -661,22 +641,12 @@ func (f *SessionFacade) planCandidate(
 	shadowTier := DeliveryTier("")
 	// Prefer independent requests only if the alternative is a pure remux.
 	// A buffering preference must never turn direct playback into a transcode.
-	preferRemux := f.rollout.PreferWebRemux && clientCap.RequireAudioSelection
-	if clientCap.PreferParallelBuffering && desc.Video != nil {
-		// A supported native Range bridge can parallelize a direct file without remuxing.
-		preferRemux = !clientCap.SupportsDirectRanges
-	}
+	preferRemux := clientCap.PreferParallelBuffering && desc.Video != nil && !clientCap.SupportsDirectRanges
 	if err == nil && preferRemux && plan.Tier == TierDirectPlay && slices.Contains(clientCap.Containers, "cmaf") {
 		input.Client.PreferCMAFHLS = true
 		if remux, e := Plan(input); e == nil && remux.Tier == TierCMAFRemux {
 			shadowTier = plan.Tier
 			plan = remux
-		}
-	}
-	if err == nil && f.rollout.DisableAudioReuse && plan.Tier == TierWindowTranscode {
-		input.DisableAudioReuse = true
-		if encoded, e := Plan(input); e == nil {
-			plan = encoded
 		}
 	}
 	planDur := time.Since(planStart)

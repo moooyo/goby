@@ -267,7 +267,7 @@ func FilterCMAFAudioTracks(desc AssetDescriptor, plan MediaPlan, client ClientCa
 	}
 
 	transcodeAudioCodec, hasTranscodeAudioCodec := resolveTranscodeAudioCodec(plan, client)
-	canCopyInTranscode := !plan.HasSubWindow && !plan.DisableAudioReuse &&
+	canCopyInTranscode := !plan.HasSubWindow &&
 		!plan.ForceTranscode &&
 		isCMAFIndexable(desc.Container) &&
 		allowDirectStream(client)

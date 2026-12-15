@@ -610,7 +610,7 @@ func BenchmarkPG17IngestLargeScale(b *testing.B) {
 	}
 	defer pools.Close()
 
-	direct := pools.DirectPool()
+	direct := pools.Background
 	if err := pg.Migrate(ctx, direct); err != nil {
 		b.Fatalf("pg.Migrate: %v", err)
 	}

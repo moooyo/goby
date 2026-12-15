@@ -6,7 +6,6 @@ import (
 	"errors"
 	"io"
 	"log/slog"
-	"sync/atomic"
 
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/platform/bus"
@@ -19,16 +18,13 @@ type AssetCacheInvalidator interface {
 	InvalidateAll()
 }
 
-// CatalogSyncConfig configures local catalog/asset cache projection and
-// epoch-reset reconciliation across homogeneous nodes.
+// CatalogSyncConfig configures local in-process catalog and asset cache projection.
 type CatalogSyncConfig struct {
 	NodeID        string
 	EventBus      bus.Bus
 	Catalog       *catalog.Service
 	AssetResolver AssetResolver
 	OnProjected   func(catalog.CatalogProjectionBatch)
-	EpochResets   *atomic.Int64
-	OnEpochReset  func(ctx context.Context) error
 	Logger        *slog.Logger
 }
 

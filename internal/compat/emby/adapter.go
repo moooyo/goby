@@ -65,7 +65,6 @@ func writeEmbyDecodeError(w http.ResponseWriter, err error, badReqMsg string) {
 
 // Config configures the first-class Emby playback & consumption protocol adapter.
 type Config struct {
-	PlaybackRollout           playback.Rollout
 	ServerID                  string
 	ServerName                string
 	Version                   string
@@ -173,7 +172,6 @@ func NewAdapter(cfg Config) *Adapter {
 		ticketMinter = cfg.MediaPlane
 	}
 	a.playbackFacade = playback.NewSessionFacade(playback.FacadeConfig{
-		Rollout:                   cfg.PlaybackRollout,
 		Catalog:                   cfg.Catalog,
 		Playstate:                 cfg.Playstate,
 		Tickets:                   ticketMinter,

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"io"
 	"net/http"
@@ -143,10 +142,7 @@ func TestEmbeddedSubtitleExtractionJobWithRealFFmpeg(t *testing.T) {
 	if err != nil {
 		t.Skip("ffmpeg not installed on local workstation (needed to synthesize MKV fixture)")
 	}
-	helperBin := compute.ResolveLocalHelperBin(firstNonEmpty(
-		strings.TrimSpace(os.Getenv("GOBY_MEDIA_WORKER_BIN")),
-		strings.TrimSpace(os.Getenv("GOBY_HELPER_BIN")),
-	))
+	helperBin := compute.ResolveLocalHelperBin("")
 	if helperBin == "" {
 		t.Skip("goby-media-worker not installed; set GOBY_MEDIA_WORKER_BIN to run real embedded subtitle extraction E2E")
 	}
@@ -398,11 +394,7 @@ func TestSchedulerTranscodeAdapterSpecDemuxAndBurnSubtitle(t *testing.T) {
 		t.Fatalf("expected remote-safe inline burn-in (<=4 MiB) to preserve DemuxWindowReader, got reader=%v remapped=%v", got2.DemuxWindowReader != nil, got2.DemuxRemapped)
 	}
 
-	// 3. Interlaced + PreserveHDR (10-bit HDR10 with ToneMapSDR=false) + Bitmap PGS burn-in + non-POSIX SourceRangeURL fallback.
-	signer, err := ticket.NewSigner(ticket.KeyRing{ActiveEpoch: 1, Keys: map[uint32][]byte{1: bytes.Repeat([]byte("t"), 32)}})
-	if err != nil {
-		t.Fatalf("NewSigner: %v", err)
-	}
+	// 3. Interlaced + PreserveHDR (10-bit HDR10 with ToneMapSDR=false) + Bitmap PGS burn-in.
 	memBackend, err := storage.NewMemoryBackendFromMap(map[string][]byte{"movies/hdr-pgs.mkv": []byte("stub")})
 	if err != nil {
 		t.Fatalf("NewMemoryBackendFromMap: %v", err)
@@ -410,10 +402,8 @@ func TestSchedulerTranscodeAdapterSpecDemuxAndBurnSubtitle(t *testing.T) {
 	defer func() { _ = memBackend.Close() }()
 
 	adapterWithRange := mpcompute.NewAdapter(mpcompute.AdapterConfig{
-		Scheduler:   sched,
-		Blobs:       memBlobs,
-		InternalURL: "http://127.0.0.1:8096",
-		Signer:      signer,
+		Scheduler: sched,
+		Blobs:     memBlobs,
 	})
 
 	hdrPgsProfile := playback.EncodeProfileToken(playback.ProfileSpec{
@@ -475,15 +465,6 @@ func TestSchedulerTranscodeAdapterSpecDemuxAndBurnSubtitle(t *testing.T) {
 	}
 	if got3.DemuxWindowReader != nil {
 		t.Fatalf("non-POSIX unindexable asset must NOT fabricate fake OpenRange(0,0) DemuxWindowReader")
-	}
-	if !strings.HasPrefix(got3.SourceRangeURL, "http://127.0.0.1:8096/media/v1/assets/803/direct?") || got3.WindowSpec.Input != got3.SourceRangeURL {
-		t.Fatalf("expected SourceRangeURL fallback, got url=%q input=%q", got3.SourceRangeURL, got3.WindowSpec.Input)
-	}
-
-	_, sourceToken, _ := strings.Cut(got3.SourceRangeURL, "?ticket=")
-	sourceClaims, err := signer.VerifyPath(sourceToken, "/media/v1/assets/803/direct", time.Now())
-	if err != nil || !sourceClaims.WorkerSource || sourceClaims.AllowDownload || sourceClaims.AllowTranscode {
-		t.Fatalf("expected a source-only worker grant: %v", err)
 	}
 
 	// 4. Raw Matroska DemuxWindowReader preserves DemuxInputFormat="matroska", DemuxRemapped=false

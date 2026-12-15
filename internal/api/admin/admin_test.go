@@ -1766,11 +1766,9 @@ func TestMetricsRendersSpillBytesAndExtendedOpsMetrics(t *testing.T) {
 			SearchLastSeq:   4291,
 			InvalidationAge: 500 * time.Millisecond, SearchVisibilityLag: 2 * time.Second,
 			SearchRestarts:  2,
-			JobsQueued:      7,
-			JobsRunning:     2,
-			JobsFailed:      1,
-			RevocationStale: true,
-			BusEpochResets:  5,
+			JobsQueued:  7,
+			JobsRunning: 2,
+			JobsFailed:  1,
 		},
 	})
 
@@ -1797,8 +1795,6 @@ func TestMetricsRendersSpillBytesAndExtendedOpsMetrics(t *testing.T) {
 		"goby_jobs_queued 7\n",
 		"goby_jobs_running 2\n",
 		"goby_jobs_failed 1\n",
-		"goby_identity_revocation_stale 1\n",
-		"goby_bus_epoch_resets_total 5\n",
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("metrics output missing %q:\n%s", want, body)

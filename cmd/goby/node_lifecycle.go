@@ -55,8 +55,7 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 	}
 	addCleanup(pools.Close)
 
-	directPool := pools.DirectPool()
-	if err := pg.Migrate(ctx, directPool); err != nil {
+	if err := pg.Migrate(ctx, pools.Background); err != nil {
 		return nil, fmt.Errorf("goby-next: migrate postgres schema: %w", err)
 	}
 

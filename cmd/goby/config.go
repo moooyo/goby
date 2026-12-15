@@ -11,7 +11,6 @@ import (
 
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/metadata"
-	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/platform/pg"
 )
@@ -28,7 +27,6 @@ const (
 
 // Config holds runtime settings for the single-instance goby server.
 type Config struct {
-	PlaybackRollout        playback.Rollout
 	NodeID                 string
 	ListenAddr             string
 	LogLevel               string
@@ -40,7 +38,6 @@ type Config struct {
 	AutoSecrets            bool
 	SecretsFile            string
 	DatabaseURL            string
-	DirectDatabaseURL      string
 	PGForegroundConns      int32
 	PGBackgroundConns      int32
 	PGSimpleProtocol       bool
@@ -69,14 +66,11 @@ type Config struct {
 	MaxJobsPerHelper       int
 	GPUCacheDir            string
 	TranscodeGridMS        int64
-	InternalURL            string
 	S3Endpoint             string
 	S3Region               string
-	S3Bucket               string
 	S3AccessKey            string
 	S3SecretKey            string
 	S3SessionToken         string
-	S3Prefix               string
 	S3PathStyle            bool
 	TMDBAPIKey             string
 	TMDBLanguage           string
@@ -192,13 +186,9 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	}
 	p := envParser{getenv: getenv}
 
-	nodeID := p.str("GOBY_NODE_ID", "")
-	if nodeID == "" {
-		if host, err := os.Hostname(); err == nil && strings.TrimSpace(host) != "" {
-			nodeID = "goby-" + strings.TrimSpace(host)
-		} else {
-			nodeID = "goby-node"
-		}
+	nodeID := "goby-node"
+	if host, err := os.Hostname(); err == nil && strings.TrimSpace(host) != "" {
+		nodeID = "goby-" + strings.TrimSpace(host)
 	}
 
 	databaseURL := p.str("GOBY_DATABASE_URL", "")
@@ -213,23 +203,17 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	}
 
 	cfg := Config{
-		NodeID:       nodeID,
-		ListenAddr:   p.str("GOBY_LISTEN", defaultListenAddr),
-		LogLevel:     p.lower("GOBY_LOG_LEVEL", defaultLogLevel),
-		MetricsToken: p.str("GOBY_METRICS_TOKEN", ""),
-		WebhookToken: p.str("GOBY_WEBHOOK_TOKEN", ""),
-		EnableEmby:   p.boolVal("GOBY_ENABLE_EMBY", true),
-		PlaybackRollout: playback.Rollout{
-			ShadowPreferredSource: !p.boolVal("GOBY_AUTO_OPTIMIZE_SOURCE", false),
-			PreferWebRemux:        !p.boolVal("GOBY_WEB_SIMPLE_DIRECT", false),
-			DisableAudioReuse:     !p.boolVal("GOBY_REUSE_TRANSCODE_AUDIO", false),
-		},
+		NodeID:                 nodeID,
+		ListenAddr:             p.str("GOBY_LISTEN", defaultListenAddr),
+		LogLevel:               p.lower("GOBY_LOG_LEVEL", defaultLogLevel),
+		MetricsToken:           p.str("GOBY_METRICS_TOKEN", ""),
+		WebhookToken:           p.str("GOBY_WEBHOOK_TOKEN", ""),
+		EnableEmby:             p.boolVal("GOBY_ENABLE_EMBY", true),
 		ServeUI:                p.boolVal("GOBY_SERVE_UI", true),
 		UIDir:                  p.str("GOBY_UI_DIR", ""),
 		AutoSecrets:            p.boolVal("GOBY_AUTO_SECRETS", false),
 		SecretsFile:            p.str("GOBY_SECRETS_FILE", ""),
 		DatabaseURL:            databaseURL,
-		DirectDatabaseURL:      p.str("GOBY_DATABASE_DIRECT_URL", databaseURL),
 		PGForegroundConns:      p.posInt32("GOBY_PG_FG_CONNS", pg.DefaultForegroundConns),
 		PGBackgroundConns:      p.posInt32("GOBY_PG_BG_CONNS", pg.DefaultBackgroundConns),
 		PGSimpleProtocol:       p.boolVal("GOBY_PG_SIMPLE_PROTOCOL", false),
@@ -250,21 +234,18 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		SearchIndexDir:         p.str("GOBY_SEARCH_INDEX_DIR", ""),
 		HWBackend:              p.lower("GOBY_HW_BACKEND", ""),
 		HWDevice:               p.str("GOBY_HW_DEVICE", ""),
-		HelperBin:              firstNonEmpty(p.str("GOBY_MEDIA_WORKER_BIN", ""), p.str("GOBY_HELPER_BIN", "")),
+		HelperBin:              p.str("GOBY_MEDIA_WORKER_BIN", ""),
 		WarmPoolSize:           p.posInt("GOBY_WARM_POOL_SIZE", 0),
 		MaxPoolSlots:           p.intRange("GOBY_MAX_POOL_SLOTS", 0, 1, 4096),
 		QueueTimeout:           p.durationMaxSec("GOBY_QUEUE_TIMEOUT", 60),
 		MaxJobsPerHelper:       p.posInt("GOBY_MAX_JOBS_PER_HELPER", 0),
 		GPUCacheDir:            p.str("GOBY_GPU_CACHE_DIR", ""),
 		TranscodeGridMS:        p.posInt64("GOBY_TRANSCODE_GRID_MS", defaultTranscodeGridMS),
-		InternalURL:            strings.TrimRight(p.str("GOBY_INTERNAL_URL", ""), "/"),
 		S3Endpoint:             p.str("GOBY_S3_ENDPOINT", ""),
 		S3Region:               p.str("GOBY_S3_REGION", ""),
-		S3Bucket:               p.str("GOBY_S3_BUCKET", ""),
 		S3AccessKey:            p.str("GOBY_S3_ACCESS_KEY", ""),
 		S3SecretKey:            getenv("GOBY_S3_SECRET_KEY"),
 		S3SessionToken:         getenv("GOBY_S3_SESSION_TOKEN"),
-		S3Prefix:               p.str("GOBY_S3_PREFIX", ""),
 		S3PathStyle:            p.boolVal("GOBY_S3_PATH_STYLE", false),
 		TMDBAPIKey:             p.str("GOBY_TMDB_API_KEY", ""),
 		TMDBLanguage:           p.str("GOBY_TMDB_LANGUAGE", ""),
@@ -295,11 +276,8 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	return cfg, nil
 }
 
-// Validate checks general node configuration invariants.
+// Validate checks general server configuration invariants.
 func (c Config) Validate() error {
-	if strings.TrimSpace(c.NodeID) == "" {
-		return errors.New("config: GOBY_NODE_ID must not be empty")
-	}
 	if c.SegCacheMaxMB <= 0 {
 		return errors.New("config: GOBY_SEGCACHE_MAX_MB must be > 0")
 	}
@@ -341,7 +319,6 @@ func (c Config) Validate() error {
 		return fmt.Errorf("config: unsupported GOBY_LOG_LEVEL %q (must be debug|info|warn|error)", c.LogLevel)
 	}
 	for _, f := range []struct{ env, val string }{
-		{"GOBY_NODE_ID", c.NodeID},
 		{"GOBY_HW_DEVICE", c.HWDevice},
 		{"GOBY_MEDIA_WORKER_BIN", c.HelperBin},
 		{"GOBY_GPU_CACHE_DIR", c.GPUCacheDir},
@@ -378,15 +355,6 @@ func (c Config) ValidateForPG() error {
 	return nil
 }
 
-func firstNonEmpty(vals ...string) string {
-	for _, v := range vals {
-		if strings.TrimSpace(v) != "" {
-			return v
-		}
-	}
-	return ""
-}
-
 func (c Config) withDefaults() Config {
 	if strings.TrimSpace(c.NodeID) == "" {
 		c.NodeID = "goby-node"
@@ -402,9 +370,6 @@ func (c Config) withDefaults() Config {
 	}
 	if c.PGBackgroundConns <= 0 {
 		c.PGBackgroundConns = pg.DefaultBackgroundConns
-	}
-	if strings.TrimSpace(c.DirectDatabaseURL) == "" {
-		c.DirectDatabaseURL = strings.TrimSpace(c.DatabaseURL)
 	}
 	if strings.TrimSpace(c.LogLevel) == "" {
 		c.LogLevel = defaultLogLevel
@@ -427,9 +392,6 @@ func parseSlogLevel(raw string) slog.Level {
 
 func (c Config) pgConfig() pg.Config {
 	pgCfg := pg.DefaultConfig(c.DatabaseURL)
-	if direct := strings.TrimSpace(c.DirectDatabaseURL); direct != "" {
-		pgCfg.DirectDatabaseURL = direct
-	}
 	if c.PGForegroundConns > 0 {
 		pgCfg.ForegroundConns = c.PGForegroundConns
 	}

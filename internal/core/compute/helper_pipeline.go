@@ -15,8 +15,7 @@ import (
 const defaultHelperGridMS int64 = 4000
 
 // HelperPayloadInput captures the normalized parameters required to construct a
-// resident Rust goby-gpu-helper JobStartPayload across both local goby nodes
-// and remote goby-worker nodes.
+// resident Rust goby-media-worker JobStartPayload.
 type HelperPayloadInput struct {
 	JobID            string
 	StreamKey        string
@@ -33,9 +32,8 @@ type HelperPayloadInput struct {
 	AudioSpec        *ffmpeg.AudioTranscodeSpec
 }
 
-// BuildHelperPayload is the single source of truth translating a Window/Audio
-// transcode spec + HardwareMatrix into a helperwire.JobStartPayload for Rust
-// goby-gpu-helper, with zero CLI ffmpeg arg scraping.
+// BuildHelperPayload translates a Window/Audio transcode spec + HardwareMatrix
+// into a helperwire.JobStartPayload for Rust goby-media-worker.
 func BuildHelperPayload(
 	in HelperPayloadInput,
 	defaultHW ffmpeg.HardwareMatrix,
@@ -177,7 +175,7 @@ func BuildHelperPayload(
 }
 
 // MediaFrameConsumeOptions configures the zero-reparse 32-byte mediaframe.v1
-// output consumer shared by local HelperPoolRunner and remote goby-worker.
+// output consumer for local goby-media-worker streams.
 type MediaFrameConsumeOptions struct {
 	Chunked        bool
 	MaxSegments    int // 0 = continuous until EOS/EOF; >0 = stop once N final segments emitted
@@ -186,7 +184,7 @@ type MediaFrameConsumeOptions struct {
 }
 
 // ConsumeMediaFrameStreamParts consumes a structured 32-byte mediaframe.v1 stream
-// directly from goby-gpu-helper with ZERO ISO BMFF / fMP4 box re-parsing while
+// directly from goby-media-worker with ZERO ISO BMFF / fMP4 box re-parsing while
 // preserving every frame's verbatim mediaframe.Header metadata (StartUS,
 // DurationUS, PartIndex, Flags) end-to-end.
 //

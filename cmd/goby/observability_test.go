@@ -745,11 +745,10 @@ func TestNodeExtendedOpenMetricsAndEpochResetCounter(t *testing.T) {
 	}
 
 	node, err := NewNode(Config{
-		NodeID:             "node-ext-1",
-		LogLevel:           "info",
-		MetricsToken:       "ext-node-scrape-token",
-		TicketSecret:       strings.Repeat("e", 32),
-		InternalURL:        "http://10.0.0.1:8096",
+		NodeID:       "node-ext-1",
+		LogLevel:     "info",
+		MetricsToken: "ext-node-scrape-token",
+		TicketSecret: strings.Repeat("e", 32),
 	}, Dependencies{
 		Bus:      evBus,
 		JobQueue: jobQueue,
@@ -776,7 +775,6 @@ func TestNodeExtendedOpenMetricsAndEpochResetCounter(t *testing.T) {
 		"goby_jobs_queued 1\n",
 		"goby_jobs_running 0\n",
 		"goby_jobs_failed 0\n",
-		"goby_identity_revocation_stale 0\n",
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("node metrics output missing %q:\n%s", want, body)

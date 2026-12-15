@@ -161,7 +161,6 @@ type SubtitleStream struct {
 
 // PlanRequest specifies user preferences and constraints for planning playback.
 type PlanRequest struct {
-	DisableAudioReuse bool
 	Asset             AssetDescriptor
 	Client            ClientCapability
 	PreferredAudioIdx *int
@@ -321,7 +320,6 @@ func roundEvenRatio(num, den int64) int {
 
 // MediaPlan is the deterministic playback decision produced by Plan.
 type MediaPlan struct {
-	DisableAudioReuse bool
 	Tier              DeliveryTier
 	VideoAction       TrackAction
 	AudioAction       TrackAction
@@ -355,8 +353,7 @@ func Plan(req PlanRequest) (MediaPlan, error) {
 		gridMS = DefaultGridDurationMS
 	}
 	plan := MediaPlan{
-		DisableAudioReuse: req.DisableAudioReuse,
-		VideoAction:       TrackActionNone,
+		VideoAction:      TrackActionNone,
 		AudioAction:       TrackActionNone,
 		SelectedAudioIdx:  -1,
 		SelectedSubIdx:    -1,
@@ -542,7 +539,7 @@ func Plan(req PlanRequest) (MediaPlan, error) {
 	// only enabled when full-file timeline starts at 0 (!HasSubWindow), container
 	// is CMAF-indexable and not forced to transcode (!ForceTranscode), and direct
 	// stream remux is permitted.
-	canCopyAudio := audio != nil && !req.DisableAudioReuse &&
+	canCopyAudio := audio != nil &&
 		!req.ForceTranscode &&
 		!req.HasSubWindow &&
 		canDirectStream &&

@@ -657,7 +657,7 @@ func TestRFCv6FacadePolicyClampOwnershipClaimsConcurrencyAndErrors(t *testing.T)
 	})
 }
 
-func TestRolloutComparesHotCandidatesWithoutMintingShadowTickets(t *testing.T) {
+func TestAutoSelectsCheaperEquivalentSourceWithoutExtraTickets(t *testing.T) {
 	audio := []catalog.MediaStream{{StreamIndex: 1, Kind: "audio", Language: "eng", Codec: "aac", Channels: 2, IsDefault: true}}
 	primary := mkTestAsset(11, 1, "mp4", "hevc", 3840, 2160, 10, 300000, audio, nil)
 	alt := mkTestAsset(12, 2, "mp4", "h264", 1280, 720, 8, 300000, audio, nil)
@@ -665,35 +665,17 @@ func TestRolloutComparesHotCandidatesWithoutMintingShadowTickets(t *testing.T) {
 		{ID: 1, ItemID: 5, Label: "4K", IsDefault: true, Assets: []catalog.MediaAsset{primary}}, {ID: 2, ItemID: 5, Label: "720p", Assets: []catalog.MediaAsset{alt}},
 	}}
 	request := SingleSessionRequest{Protocol: "native", Principal: identity.Principal{SessionID: 1, User: identity.User{ID: 1, AllowTranscode: true}}, Access: catalog.UserAccess{UserID: 1, AllLibraries: true}, ItemID: 5, Client: ClientCapability{Containers: []string{"mp4", "cmaf"}, VideoCodecs: []string{"h264"}, AudioCodecs: []string{"aac"}, RequireAudioSelection: true}}
-	for _, tc := range []struct {
-		policy       Rollout
-		asset        int64
-		tier, shadow DeliveryTier
-		audio        TrackAction
-	}{
-		{Rollout{ShadowPreferredSource: true, PreferWebRemux: true, DisableAudioReuse: true}, 11, TierWindowTranscode, TierCMAFRemux, TrackActionTranscode},
-		// Change exactly one switch at a time from the deployment defaults.
-		{Rollout{PreferWebRemux: true, DisableAudioReuse: true}, 12, TierCMAFRemux, TierDirectPlay, TrackActionCopy},
-		{Rollout{ShadowPreferredSource: true, DisableAudioReuse: true}, 11, TierWindowTranscode, TierDirectPlay, TrackActionTranscode},
-		{Rollout{ShadowPreferredSource: true, PreferWebRemux: true}, 11, TierWindowTranscode, TierCMAFRemux, TrackActionCopy},
-		{Rollout{ShadowPreferredSource: true}, 11, TierWindowTranscode, TierDirectPlay, TrackActionCopy},
-		{Rollout{PreferWebRemux: true}, 12, TierCMAFRemux, TierDirectPlay, TrackActionCopy},
-		{Rollout{}, 12, TierDirectPlay, "", TrackActionDirect},
-	} {
-		mint := &stubTicketMinter{}
-		f := newTestFacade(t, map[int64]*catalog.ItemDetail{5: detail}, nil, mint)
-		f.rollout = tc.policy
-		result, err := f.PlanSingle(t.Context(), request)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if result.Asset.ID != tc.asset || result.Plan.Tier != tc.tier || result.Plan.AudioAction != tc.audio {
-			t.Fatalf("policy %+v: asset %d plan %+v", tc.policy, result.Asset.ID, result.Plan)
-		}
-		traces := f.diagnostics.Recent(2)
-		if len(mint.minted) != 1 || len(traces) != 1 || traces[0].ShadowTier != tc.shadow {
-			t.Fatalf("policy %+v: traces %+v tickets %d", tc.policy, traces, len(mint.minted))
-		}
+	mint := &stubTicketMinter{}
+	f := newTestFacade(t, map[int64]*catalog.ItemDetail{5: detail}, nil, mint)
+	result, err := f.PlanSingle(t.Context(), request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Asset.ID != 12 || result.Plan.Tier != TierDirectPlay || result.Plan.AudioAction != TrackActionDirect {
+		t.Fatalf("got asset %d plan %+v, want asset 12 DirectPlay", result.Asset.ID, result.Plan)
+	}
+	if len(mint.minted) != 1 {
+		t.Fatalf("expected 1 minted ticket, got %d", len(mint.minted))
 	}
 }
 

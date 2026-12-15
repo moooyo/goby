@@ -90,7 +90,6 @@ jobs:
           CGO_ENABLED: "0"
           GOBY_PG17_TEST_URL: postgres://goby:goby-ci-password@postgres:5432/goby_test?sslmode=disable
           GOBY_MEDIA_WORKER_BIN: /usr/local/bin/goby-media-worker
-          GOBY_HELPER_BIN: /usr/local/bin/goby-media-worker
           GOBY_SEARCH_BIN: /usr/local/bin/goby-search
           GOBY_RUN_GRID_COST: "1"
           GOBY_GRID_SIZE: "10000"

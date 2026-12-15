@@ -8,7 +8,6 @@ import (
 	"net"
 	"net/http"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	adminapi "github.com/moooyo/goby/internal/api/admin"
@@ -110,8 +109,6 @@ type Node struct {
 	jobsRunner    *jobs.Runner
 	scheduler     *compute.Scheduler
 	mediaPlane    *mediaplane.Service
-
-	busEpochResets atomic.Int64
 
 	apiV1       *apiv1.Handler
 	embyAdapter *emby.Adapter
@@ -317,8 +314,6 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		Scheduler:   scheduler,
 		Blobs:       blobs,
 		SharedFonts: sharedFonts,
-		InternalURL: cfg.InternalURL,
-		Signer:      signer,
 		Now:         nowFn,
 		Logger:      logger,
 	})
@@ -415,7 +410,6 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	}
 
 	apiV1Handler := apiv1.NewHandler(apiv1.Config{
-		PlaybackRollout:           cfg.PlaybackRollout,
 		NodeID:                    cfg.NodeID,
 		Identity:                  identitySvc,
 		LoginRateLimiter:          loginLimiter,
@@ -474,7 +468,6 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	var embyHandler http.Handler
 	if cfg.EnableEmby {
 		embyAdapter = emby.NewAdapter(emby.Config{
-			PlaybackRollout:           cfg.PlaybackRollout,
 			ServerName:                "Goby",
 			ListenAddr:                cfg.ListenAddr,
 			ServerVideoCodecsProvider: codecProvider.Codecs,
@@ -561,7 +554,6 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		SearchSyncer:   searchRuntime.Syncer,
 		SearchRestarts: searchRuntime.Restarts,
 		Identity:       identitySvc,
-		BusEpochResets: &n.busEpochResets,
 		JobQueue:       jobQueue,
 		JobCacheTTL:    jobCacheTTL,
 		Now:            nowFn,
@@ -581,8 +573,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		OnProjected: func(batch catalog.CatalogProjectionBatch) {
 			apiV1Handler.NotifyCatalogProjected(batch)
 		},
-		EpochResets: &n.busEpochResets,
-		Logger:      logger,
+		Logger: logger,
 	}
 	n.unsubCatalog = media.SubscribeCatalogSync(syncCfg)
 

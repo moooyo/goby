@@ -36,7 +36,7 @@ func TestPG17PhaseAStopBleedingInvariants(t *testing.T) {
 		t.Fatalf("pg.Open: %v", err)
 	}
 	defer pools.Close()
-	if err := pg.Migrate(ctx, pools.DirectPool()); err != nil {
+	if err := pg.Migrate(ctx, pools.Background); err != nil {
 		t.Fatalf("pg.Migrate: %v", err)
 	}
 
@@ -194,7 +194,7 @@ func TestPG17SingleInstanceCatalogWakeupSyncE2E(t *testing.T) {
 		t.Fatalf("pg.Open: %v", err)
 	}
 	defer pools.Close()
-	if err := pg.Migrate(ctx, pools.DirectPool()); err != nil {
+	if err := pg.Migrate(ctx, pools.Background); err != nil {
 		t.Fatalf("pg.Migrate: %v", err)
 	}
 

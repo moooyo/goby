@@ -61,18 +61,27 @@ func (a *mediaDiagnosticsAdminAdapter) QueryMediaDiagnostics(
 	ctx context.Context,
 	filter MediaDiagnosticsFilter,
 ) (MediaDiagnosticsReport, error) {
-	rep, err := a.store.QueryMediaDiagnostics(ctx, diagnostics.MediaDiagnosticsFilter{
-		LibraryID: filter.LibraryID,
-		Category:  filter.Category,
-		Kind:      filter.Kind,
-		Query:     filter.Query,
-		Limit:     filter.Limit,
-		Offset:    filter.Offset,
-	})
+	rep, err := a.store.QueryMediaDiagnostics(ctx, filter)
 	if err != nil {
 		return MediaDiagnosticsReport{}, mapDiagnosticsError(err)
 	}
-	return convertDiagnosticsReport(rep), nil
+	if rep.Items == nil {
+		rep.Items = []MediaDiagnosticEntry{}
+	}
+	for i := range rep.Items {
+		if rep.Items[i].Issues == nil {
+			rep.Items[i].Issues = []string{}
+		}
+	}
+	if rep.Duplicates == nil {
+		rep.Duplicates = []MediaDuplicateGroup{}
+	}
+	for i := range rep.Duplicates {
+		if rep.Duplicates[i].Items == nil {
+			rep.Duplicates[i].Items = []MediaDuplicateItem{}
+		}
+	}
+	return rep, nil
 }
 
 func (a *mediaDiagnosticsAdminAdapter) ReprobeAsset(
@@ -284,76 +293,4 @@ func mapDiagnosticsError(err error) error {
 		return fmt.Errorf("%w: %v", ErrInvalidMediaDiagnosticsRequest, err)
 	}
 	return err
-}
-
-func convertDiagnosticsReport(in diagnostics.MediaDiagnosticsReport) MediaDiagnosticsReport {
-	items := make([]MediaDiagnosticEntry, len(in.Items))
-	for i, it := range in.Items {
-		issues := it.Issues
-		if issues == nil {
-			issues = []string{}
-		}
-		items[i] = MediaDiagnosticEntry{
-			ItemID:          it.ItemID,
-			LibraryID:       it.LibraryID,
-			LibraryName:     it.LibraryName,
-			Kind:            it.Kind,
-			Title:           it.Title,
-			ReleaseYear:     it.ReleaseYear,
-			AssetID:         it.AssetID,
-			VersionID:       it.VersionID,
-			RelPath:         it.RelPath,
-			Status:          it.Status,
-			ProbeSource:     it.ProbeSource,
-			DurationMS:      it.DurationMS,
-			FileSize:        it.FileSize,
-			HasPoster:       it.HasPoster,
-			HasOverview:     it.HasOverview,
-			ExternalIDCount: it.ExternalIDCount,
-			Issues:          issues,
-			UpdatedAt:       it.UpdatedAt,
-		}
-	}
-
-	dups := make([]MediaDuplicateGroup, len(in.Duplicates))
-	for i, grp := range in.Duplicates {
-		dupItems := make([]MediaDuplicateItem, len(grp.Items))
-		for j, di := range grp.Items {
-			dupItems[j] = MediaDuplicateItem{
-				ItemID:       di.ItemID,
-				Title:        di.Title,
-				ReleaseYear:  di.ReleaseYear,
-				VersionCount: di.VersionCount,
-				AssetCount:   di.AssetCount,
-				RelPath:      di.RelPath,
-				HasPoster:    di.HasPoster,
-			}
-		}
-		dups[i] = MediaDuplicateGroup{
-			MatchType:   grp.MatchType,
-			MatchKey:    grp.MatchKey,
-			LibraryID:   grp.LibraryID,
-			LibraryName: grp.LibraryName,
-			Kind:        grp.Kind,
-			Items:       dupItems,
-		}
-	}
-
-	return MediaDiagnosticsReport{
-		Summary: MediaDiagnosticsSummary{
-			UnmatchedItems:      in.Summary.UnmatchedItems,
-			MissingArtworkItems: in.Summary.MissingArtworkItems,
-			ProbeFailedAssets:   in.Summary.ProbeFailedAssets,
-			ProbePendingAssets:  in.Summary.ProbePendingAssets,
-			MissingAssets:       in.Summary.MissingAssets,
-			OrphanAssets:        in.Summary.OrphanAssets,
-			DuplicateGroups:     in.Summary.DuplicateGroups,
-		},
-		Category:   in.Category,
-		Total:      in.Total,
-		Limit:      in.Limit,
-		Offset:     in.Offset,
-		Items:      items,
-		Duplicates: dups,
-	}
 }

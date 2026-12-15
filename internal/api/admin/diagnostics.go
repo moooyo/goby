@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/catalog/diagnostics"
@@ -28,80 +27,16 @@ var (
 	ErrInvalidMediaDiagnosticsRequest = errors.New("adminapi: invalid media diagnostics request")
 )
 
-// MediaDiagnosticsSummary aggregates library or server-wide media health counts.
-type MediaDiagnosticsSummary struct {
-	UnmatchedItems      int `json:"unmatched_items"`
-	MissingArtworkItems int `json:"missing_artwork_items"`
-	ProbeFailedAssets   int `json:"probe_failed_assets"`
-	ProbePendingAssets  int `json:"probe_pending_assets"`
-	MissingAssets       int `json:"missing_assets"`
-	OrphanAssets        int `json:"orphan_assets"`
-	DuplicateGroups     int `json:"duplicate_groups"`
-}
-
-// MediaDiagnosticEntry describes one catalog item or media asset flagged by diagnostics.
-type MediaDiagnosticEntry struct {
-	ItemID          int64     `json:"item_id,omitempty"`
-	LibraryID       int64     `json:"library_id"`
-	LibraryName     string    `json:"library_name"`
-	Kind            string    `json:"kind,omitempty"`
-	Title           string    `json:"title,omitempty"`
-	ReleaseYear     int       `json:"release_year,omitempty"`
-	AssetID         int64     `json:"asset_id,omitempty"`
-	VersionID       int64     `json:"version_id,omitempty"`
-	RelPath         string    `json:"rel_path,omitempty"`
-	Status          string    `json:"status,omitempty"`
-	ProbeSource     string    `json:"probe_source,omitempty"`
-	DurationMS      int64     `json:"duration_ms,omitempty"`
-	FileSize        int64     `json:"file_size,omitempty"`
-	HasPoster       bool      `json:"has_poster"`
-	HasOverview     bool      `json:"has_overview"`
-	ExternalIDCount int       `json:"external_id_count"`
-	Issues          []string  `json:"issues"`
-	UpdatedAt       time.Time `json:"updated_at"`
-}
-
-// MediaDuplicateItem describes one catalog item participating in a duplicate group.
-type MediaDuplicateItem struct {
-	ItemID       int64  `json:"item_id"`
-	Title        string `json:"title"`
-	ReleaseYear  int    `json:"release_year,omitempty"`
-	VersionCount int    `json:"version_count"`
-	AssetCount   int    `json:"asset_count"`
-	RelPath      string `json:"rel_path,omitempty"`
-	HasPoster    bool   `json:"has_poster"`
-}
-
-// MediaDuplicateGroup describes two or more active catalog items that appear to represent the same work.
-type MediaDuplicateGroup struct {
-	MatchType   string               `json:"match_type"`
-	MatchKey    string               `json:"match_key"`
-	LibraryID   int64                `json:"library_id"`
-	LibraryName string               `json:"library_name"`
-	Kind        string               `json:"kind"`
-	Items       []MediaDuplicateItem `json:"items"`
-}
-
-// MediaDiagnosticsFilter parameterizes GET /admin/v1/diagnostics/media.
-type MediaDiagnosticsFilter struct {
-	LibraryID int64
-	Category  string
-	Kind      string
-	Query     string
-	Limit     int
-	Offset    int
-}
-
-// MediaDiagnosticsReport is returned by GET /admin/v1/diagnostics/media.
-type MediaDiagnosticsReport struct {
-	Summary    MediaDiagnosticsSummary `json:"summary"`
-	Category   string                  `json:"category"`
-	Total      int                     `json:"total"`
-	Limit      int                     `json:"limit"`
-	Offset     int                     `json:"offset"`
-	Items      []MediaDiagnosticEntry  `json:"items"`
-	Duplicates []MediaDuplicateGroup   `json:"duplicates"`
-}
+// Re-export diagnostics DTOs so adminapi shares the canonical wire types
+// without duplicating structs or copy adapters.
+type (
+	MediaDiagnosticsSummary = diagnostics.MediaDiagnosticsSummary
+	MediaDiagnosticEntry    = diagnostics.MediaDiagnosticEntry
+	MediaDuplicateItem      = diagnostics.MediaDuplicateItem
+	MediaDuplicateGroup     = diagnostics.MediaDuplicateGroup
+	MediaDiagnosticsFilter  = diagnostics.MediaDiagnosticsFilter
+	MediaDiagnosticsReport  = diagnostics.MediaDiagnosticsReport
+)
 
 // ReprobeAssetResponse is returned by POST /admin/v1/assets/{assetId}/reprobe (202 Accepted).
 type ReprobeAssetResponse struct {

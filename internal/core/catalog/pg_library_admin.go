@@ -65,8 +65,7 @@ func (r *PGRepository) ListLibraryAdminRecords(ctx context.Context) ([]LibraryAd
 	return out, rows.Err()
 }
 
-// CreateLibraryRecord inserts a new media library row inside a transaction and
-// records a SearchOutboxInvalidate (op=5) entry so all nodes refresh library views.
+// CreateLibraryRecord inserts a new media library row inside a transaction.
 func (r *PGRepository) CreateLibraryRecord(ctx context.Context, name, kind, storageURI string) (LibraryAdminRecord, error) {
 	if err := r.ensurePool(); err != nil {
 		return LibraryAdminRecord{}, err

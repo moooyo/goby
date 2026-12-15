@@ -25,82 +25,40 @@ const (
 	// DefaultBackgroundConns is the default max connection count for the
 	// background jobs, ingest, and maintenance pool.
 	DefaultBackgroundConns int32 = 12
-	// DefaultDirectConns is the default max connection count for the dedicated
-	// session-mode pool used by LISTEN/NOTIFY, migrations, and advisory locks
-	// when DirectDatabaseURL differs from DatabaseURL (e.g. bypassing PgBouncer).
-	DefaultDirectConns int32 = 6
 	// DefaultStatementTimeout bounds per-statement execution on the foreground pool.
 	DefaultStatementTimeout = 15 * time.Second
 	// DefaultIdleTxTimeout terminates abandoned open transactions.
 	DefaultIdleTxTimeout = 30 * time.Second
 )
 
-// Config configures the isolated foreground, background, and optional direct
-// session-mode PostgreSQL 17 pools required by RFC v1.2.
+// Config configures the isolated foreground and background PostgreSQL 17 pools.
 type Config struct {
-	DatabaseURL       string
-	DirectDatabaseURL string
-	ForegroundConns   int32
-	BackgroundConns   int32
-	DirectConns       int32
-	SimpleProtocol    bool
-	StatementTimeout  time.Duration
-	IdleTxTimeout     time.Duration
+	DatabaseURL      string
+	ForegroundConns  int32
+	BackgroundConns  int32
+	SimpleProtocol   bool
+	StatementTimeout time.Duration
+	IdleTxTimeout    time.Duration
 }
 
-// DefaultConfig returns sensible defaults for a homogeneous goby node.
+// DefaultConfig returns sensible defaults for a single-instance goby server.
 func DefaultConfig(databaseURL string) Config {
 	return Config{
-		DatabaseURL:       databaseURL,
-		DirectDatabaseURL: databaseURL,
-		ForegroundConns:   DefaultForegroundConns,
-		BackgroundConns:   DefaultBackgroundConns,
-		DirectConns:       DefaultDirectConns,
-		SimpleProtocol:    false,
-		StatementTimeout:  DefaultStatementTimeout,
-		IdleTxTimeout:     DefaultIdleTxTimeout,
+		DatabaseURL:      databaseURL,
+		ForegroundConns:  DefaultForegroundConns,
+		BackgroundConns:  DefaultBackgroundConns,
+		SimpleProtocol:   false,
+		StatementTimeout: DefaultStatementTimeout,
+		IdleTxTimeout:    DefaultIdleTxTimeout,
 	}
 }
 
-// EffectiveDirectURL returns DirectDatabaseURL when set, otherwise DatabaseURL.
-func (c Config) EffectiveDirectURL() string {
-	if direct := strings.TrimSpace(c.DirectDatabaseURL); direct != "" {
-		return direct
-	}
-	return strings.TrimSpace(c.DatabaseURL)
-}
-
-// UsesDistinctDirectPool reports whether DirectDatabaseURL is explicitly set to
-// a different DSN than DatabaseURL and therefore requires a dedicated session-mode pool.
-func (c Config) UsesDistinctDirectPool() bool {
-	direct := strings.TrimSpace(c.DirectDatabaseURL)
-	return direct != "" && direct != strings.TrimSpace(c.DatabaseURL)
-}
-
-// Pools holds strictly isolated foreground (API/playback), background (jobs/ingest),
-// and direct session-mode (LISTEN/NOTIFY, migrations, advisory locks) PostgreSQL
-// connection pools so background scans never starve playback and transaction-mode
-// poolers (PgBouncer) never break session-level features.
+// Pools holds strictly isolated foreground (API/playback) and background
+// (jobs/ingest/maintenance) PostgreSQL connection pools so background scans
+// never starve interactive playback.
 type Pools struct {
 	Foreground *pgxpool.Pool
 	Background *pgxpool.Pool
-	Direct     *pgxpool.Pool
-}
-
-// DirectPool returns the dedicated Direct session-mode pool when present,
-// falling back to Background (and then Foreground) for tests that construct
-// Pools manually without Direct.
-func (p *Pools) DirectPool() *pgxpool.Pool {
-	if p == nil {
-		return nil
-	}
-	if p.Direct != nil {
-		return p.Direct
-	}
-	if p.Background != nil {
-		return p.Background
-	}
-	return p.Foreground
 }
 
 // PoolStats captures point-in-time connection statistics for one named PG pool.
@@ -113,7 +71,7 @@ type PoolStats struct {
 }
 
 // Stats returns point-in-time connection statistics for each distinct pool
-// ("foreground", "background", and "direct" when distinct).
+// ("foreground" and "background").
 func (p *Pools) Stats() []PoolStats {
 	if p == nil {
 		return nil
@@ -139,25 +97,19 @@ func (p *Pools) Stats() []PoolStats {
 			MaxConns:      st.MaxConns(),
 		})
 	}
-	if p.Direct != nil && p.Direct != p.Background && p.Direct != p.Foreground {
-		st := p.Direct.Stat()
-		out = append(out, PoolStats{
-			Pool:          "direct",
-			AcquiredConns: st.AcquiredConns(),
-			IdleConns:     st.IdleConns(),
-			TotalConns:    st.TotalConns(),
-			MaxConns:      st.MaxConns(),
-		})
-	}
 	return out
 }
 
 // WithAdvisoryLock executes fn while holding a PostgreSQL session advisory lock
-// keyed by lockKey on the direct session-mode pool (falling back to Background
-// or Foreground when Direct is unset). When p or its direct pool is nil, fn is
-// executed directly without locking.
+// keyed by lockKey on the background pool (falling back to foreground when unset).
 func (p *Pools) WithAdvisoryLock(ctx context.Context, lockKey int64, fn func(context.Context) error) error {
-	pool := p.DirectPool()
+	if p == nil {
+		return fn(ctx)
+	}
+	pool := p.Background
+	if pool == nil {
+		pool = p.Foreground
+	}
 	if pool == nil {
 		return fn(ctx)
 	}
@@ -176,9 +128,7 @@ func (p *Pools) WithAdvisoryLock(ctx context.Context, lockKey int64, fn func(con
 	return fn(ctx)
 }
 
-// Open initializes isolated PostgreSQL 17 connection pools. When DirectDatabaseURL
-// differs from DatabaseURL, a dedicated session-mode Direct pool is opened with
-// SimpleProtocol disabled; otherwise Direct cleanly shares the Background pool.
+// Open initializes isolated foreground and background PostgreSQL 17 connection pools.
 func Open(ctx context.Context, cfg Config) (*Pools, error) {
 	dbURL := strings.TrimSpace(cfg.DatabaseURL)
 	if dbURL == "" {
@@ -189,9 +139,6 @@ func Open(ctx context.Context, cfg Config) (*Pools, error) {
 	}
 	if cfg.BackgroundConns <= 0 {
 		cfg.BackgroundConns = DefaultBackgroundConns
-	}
-	if cfg.DirectConns <= 0 {
-		cfg.DirectConns = DefaultDirectConns
 	}
 	if cfg.StatementTimeout <= 0 {
 		cfg.StatementTimeout = DefaultStatementTimeout
@@ -209,22 +156,7 @@ func Open(ctx context.Context, cfg Config) (*Pools, error) {
 		fg.Close()
 		return nil, fmt.Errorf("open background pool: %w", err)
 	}
-	direct := bg
-	if cfg.UsesDistinctDirectPool() {
-		directCfg, err := buildDirectPoolConfig(cfg)
-		if err != nil {
-			bg.Close()
-			fg.Close()
-			return nil, fmt.Errorf("open direct pool: %w", err)
-		}
-		direct, err = pgxpool.NewWithConfig(ctx, directCfg)
-		if err != nil {
-			bg.Close()
-			fg.Close()
-			return nil, fmt.Errorf("open direct pool: %w", err)
-		}
-	}
-	return &Pools{Foreground: fg, Background: bg, Direct: direct}, nil
+	return &Pools{Foreground: fg, Background: bg}, nil
 }
 
 // Close closes all distinct connection pools without double-closing shared handles.
@@ -232,32 +164,12 @@ func (p *Pools) Close() {
 	if p == nil {
 		return
 	}
-	if p.Direct != nil && p.Direct != p.Background && p.Direct != p.Foreground {
-		p.Direct.Close()
-	}
 	if p.Background != nil {
 		p.Background.Close()
 	}
 	if p.Foreground != nil && p.Foreground != p.Background {
 		p.Foreground.Close()
 	}
-}
-
-func buildDirectPoolConfig(cfg Config) (*pgxpool.Config, error) {
-	directConns := cfg.DirectConns
-	if directConns <= 0 {
-		directConns = DefaultDirectConns
-	}
-	stmtTimeout := cfg.StatementTimeout
-	if stmtTimeout <= 0 {
-		stmtTimeout = DefaultStatementTimeout
-	}
-	idleTxTimeout := cfg.IdleTxTimeout
-	if idleTxTimeout <= 0 {
-		idleTxTimeout = DefaultIdleTxTimeout
-	}
-	// Session-mode direct pool always uses statement caching (SimpleProtocol=false).
-	return buildPoolConfig(cfg.EffectiveDirectURL(), directConns, stmtTimeout*2, idleTxTimeout, "goby-direct", false)
 }
 
 func buildPoolConfig(url string, maxConns int32, stmtTimeout, idleTxTimeout time.Duration, appName string, simpleProtocol bool) (*pgxpool.Config, error) {

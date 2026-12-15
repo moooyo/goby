@@ -26,7 +26,6 @@ const (
 
 // Config wires protocol-neutral core services into the native /api/v1 HTTP edge.
 type Config struct {
-	PlaybackRollout           playback.Rollout
 	NodeID                    string
 	Identity                  *identity.Service
 	LoginRateLimiter          *identity.LoginRateLimiter
@@ -104,7 +103,6 @@ func NewHandler(cfg Config) *Handler {
 		ticketMinter = cfg.MediaPlane
 	}
 	facade := playback.NewSessionFacade(playback.FacadeConfig{
-		Rollout:                   cfg.PlaybackRollout,
 		Catalog:                   cfg.Catalog,
 		Playstate:                 cfg.Playstate,
 		Tickets:                   ticketMinter,

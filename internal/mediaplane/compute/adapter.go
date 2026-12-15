@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -15,7 +14,6 @@ import (
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
-	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/segcache"
@@ -40,8 +38,6 @@ type AdapterConfig struct {
 	Scheduler       *corecompute.Scheduler
 	Blobs           blob.Store
 	SharedFonts     *mediaplane.SharedFontLibrary
-	InternalURL     string
-	Signer          *ticket.Signer
 	Now             func() time.Time
 	Logger          *slog.Logger
 	BurnSubDir      string
@@ -56,8 +52,6 @@ type Adapter struct {
 	scheduler   *corecompute.Scheduler
 	blobs       blob.Store
 	sharedFonts *mediaplane.SharedFontLibrary
-	internalURL string
-	signer      *ticket.Signer
 	now         func() time.Time
 	logger      *slog.Logger
 
@@ -77,8 +71,6 @@ func NewAdapter(cfg AdapterConfig) *Adapter {
 		scheduler:       cfg.Scheduler,
 		blobs:           cfg.Blobs,
 		sharedFonts:     cfg.SharedFonts,
-		internalURL:     cfg.InternalURL,
-		signer:          cfg.Signer,
 		now:             cfg.Now,
 		logger:          cfg.Logger,
 		burnSubDir:      cfg.BurnSubDir,
@@ -200,39 +192,8 @@ func (a *Adapter) BuildSegmentRequest(ctx context.Context, req mediaplane.Transc
 		OpenLocalFile:   openLocalFile,
 	}
 
-	// Mint a short-lived internal read-only HTTP Range URL when InternalURL is
-	// configured so stateless remote goby-worker nodes can seek exotic (~5%)
-	// containers without mounting media volumes.
-	if a.internalURL != "" && a.signer != nil && req.Asset.AssetID > 0 {
-		now := time.Now().UTC()
-		if a.now != nil {
-			now = a.now().UTC()
-		}
-		claims := req.Claims
-		claims.AssetID = req.Asset.AssetID
-		claims.MediaRevision = req.Asset.MediaRevision
-		claims.AllowedPrefix = fmt.Sprintf("/media/v1/assets/%d/", req.Asset.AssetID)
-		claims.AllowDirect = true
-		claims.WorkerSource = true
-		claims.AllowDownload = false
-		claims.AllowTranscode = false
-		if tok, _, err := a.signer.Sign(claims, now, ticket.InternalTTL); err == nil {
-			segReq.SourceRangeURL = fmt.Sprintf("%s/media/v1/assets/%d/direct?%s=%s",
-				a.internalURL, req.Asset.AssetID, ticket.QueryParam, url.QueryEscape(tok))
-		} else if a.logger != nil {
-			a.logger.Warn("failed to sign internal source range ticket",
-				"asset_id", req.Asset.AssetID,
-				"user_id", claims.UserID,
-				"session_id", claims.SessionID,
-				"auth_gen", claims.AuthGen,
-				"err", err,
-			)
-		}
-	}
-
 	// Prefer true Demux-at-Edge bounded GOP window streaming from mediaplane
-	// when available; otherwise fall back to local POSIX direct read or the
-	// scoped internal HTTP Range URL so FFmpeg seeks accurately. Never pipe a
+	// when available; otherwise fall back to local POSIX direct read. Never pipe a
 	// whole file from t=0 via OpenRange as a fake DemuxWindowReader.
 	if req.DemuxWindowReader != nil {
 		segReq.DemuxWindowReader = req.DemuxWindowReader
@@ -241,14 +202,8 @@ func (a *Adapter) BuildSegmentRequest(ctx context.Context, req mediaplane.Transc
 		// verbatim; remuxed fMP4 windows remap selected video/audio to stream 0/1.
 		segReq.DemuxRemapped = req.DemuxInputFormat != "matroska"
 		if inputPath == "" {
-			if segReq.SourceRangeURL != "" {
-				inputPath = segReq.SourceRangeURL
-			} else {
-				inputPath = "pipe:0"
-			}
+			inputPath = "pipe:0"
 		}
-	} else if inputPath == "" && segReq.SourceRangeURL != "" {
-		inputPath = segReq.SourceRangeURL
 	}
 
 	resolvedSpec := resolveTranscodeSpec(req.Spec, req.ProfileHash)
@@ -358,7 +313,6 @@ func (a *Adapter) BuildSegmentRequest(ctx context.Context, req mediaplane.Transc
 						segReq.DemuxWindowReader = nil
 						segReq.DemuxInputFormat = ""
 						segReq.DemuxRemapped = false
-						segReq.SourceRangeURL = ""
 					}
 				}
 			}

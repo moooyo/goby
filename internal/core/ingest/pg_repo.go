@@ -396,8 +396,7 @@ type versionCacheKey struct {
 
 // UpsertBatch commits a batch of scanned assets across catalog_items, catalog_orderings,
 // catalog_item_external_ids, media_versions, media_assets, playable_segments,
-// media_streams, media_markers, container_item_counts, library_item_counts, and
-// search_outbox in a single MVCC transaction via the unified bulk UNNEST pipeline.
+// media_streams, and media_markers in a single MVCC transaction via the bulk UNNEST pipeline.
 func (r *PGRepository) UpsertBatch(ctx context.Context, libraryID int64, batch IngestBatch) ([]UpsertedRecord, error) {
 	records, _, err := r.upsertBatchInternal(ctx, libraryID, batch, nil, nil)
 	return records, err

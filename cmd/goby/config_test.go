@@ -298,11 +298,10 @@ func TestLoadConfigPGPoolsAndSimpleProtocol(t *testing.T) {
 
 	t.Run("overrides", func(t *testing.T) {
 		env := map[string]string{
-			"GOBY_DATABASE_URL":        "postgres://goby:pass@127.0.0.1:6432/goby",
-			"GOBY_DATABASE_DIRECT_URL": "postgres://goby:pass@127.0.0.1:5432/goby",
-			"GOBY_PG_FG_CONNS":         "48",
-			"GOBY_PG_BG_CONNS":         "16",
-			"GOBY_PG_SIMPLE_PROTOCOL":  "true",
+			"GOBY_DATABASE_URL":       "postgres://goby:pass@127.0.0.1:6432/goby",
+			"GOBY_PG_FG_CONNS":        "48",
+			"GOBY_PG_BG_CONNS":        "16",
+			"GOBY_PG_SIMPLE_PROTOCOL": "true",
 		}
 		cfg, err := LoadConfig(func(k string) string { return env[k] })
 		if err != nil {
@@ -311,33 +310,12 @@ func TestLoadConfigPGPoolsAndSimpleProtocol(t *testing.T) {
 		if cfg.PGForegroundConns != 48 || cfg.PGBackgroundConns != 16 || !cfg.PGSimpleProtocol {
 			t.Fatalf("unexpected PG config: %+v", cfg)
 		}
-		if cfg.DirectDatabaseURL != env["GOBY_DATABASE_DIRECT_URL"] {
-			t.Fatalf("DirectDatabaseURL = %q, want %q", cfg.DirectDatabaseURL, env["GOBY_DATABASE_DIRECT_URL"])
-		}
 		pgCfg := cfg.pgConfig()
 		if pgCfg.DatabaseURL != env["GOBY_DATABASE_URL"] ||
-			pgCfg.DirectDatabaseURL != env["GOBY_DATABASE_DIRECT_URL"] ||
-			!pgCfg.UsesDistinctDirectPool() ||
 			pgCfg.ForegroundConns != 48 ||
 			pgCfg.BackgroundConns != 16 ||
 			!pgCfg.SimpleProtocol {
 			t.Fatalf("unexpected pgConfig(): %+v", pgCfg)
-		}
-	})
-
-	t.Run("direct_url_defaults_to_database_url", func(t *testing.T) {
-		env := map[string]string{
-			"GOBY_DATABASE_URL": "postgres://goby:pass@127.0.0.1:5432/goby",
-		}
-		cfg, err := LoadConfig(func(k string) string { return env[k] })
-		if err != nil {
-			t.Fatalf("LoadConfig: %v", err)
-		}
-		if cfg.DirectDatabaseURL != env["GOBY_DATABASE_URL"] {
-			t.Fatalf("DirectDatabaseURL = %q, want %q", cfg.DirectDatabaseURL, env["GOBY_DATABASE_URL"])
-		}
-		if cfg.pgConfig().UsesDistinctDirectPool() {
-			t.Fatal("default DirectDatabaseURL matching DatabaseURL must not allocate distinct direct pool")
 		}
 	})
 
@@ -440,7 +418,6 @@ func TestLoadConfigMediaWorkerBin(t *testing.T) {
 		val string
 	}{
 		{"GOBY_MEDIA_WORKER_BIN", "/tmp/bad\nworker"},
-		{"GOBY_HELPER_BIN", "/tmp/bad\rhelper"},
 	} {
 		if _, err := LoadConfig(func(k string) string {
 			if k == tc.env {
@@ -496,8 +473,6 @@ func TestConfigAndNodeWireMetadataProvidersEndToEnd(t *testing.T) {
 
 	cfg, err := LoadConfig(func(k string) string {
 		switch k {
-		case "GOBY_NODE_ID":
-			return "node-meta-prov"
 		case "GOBY_TICKET_SECRET":
 			return strings.Repeat("m", 32)
 		case "GOBY_METADATA_PROVIDERS":
