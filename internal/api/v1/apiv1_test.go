@@ -232,7 +232,7 @@ func setupTestEnv(t *testing.T) *testEnv {
 		t.Fatalf("create user directonly: %v", err)
 	}
 
-	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
+	catSvc := catalog.NewService(catRepo)
 	if err := catSvc.RefreshAll(context.Background()); err != nil {
 		t.Fatalf("RefreshAll: %v", err)
 	}
@@ -966,8 +966,7 @@ func TestPlaybackSessionGridInterlacedAndFontURLs(t *testing.T) {
 		t.Fatalf("CreateUser: %v", err)
 	}
 
-	catIdx := catalog.NewIndex(catalog.IndexConfig{MaxMemoryBytes: 8 << 20})
-	catSvc := catalog.NewService(catIdx, catRepo)
+	catSvc := catalog.NewService(catRepo)
 	if err := catSvc.RefreshAll(context.Background()); err != nil {
 		t.Fatalf("RefreshAll: %v", err)
 	}
@@ -1123,8 +1122,7 @@ func TestPlaybackSessionPerTrackSubtitleFontURLs(t *testing.T) {
 		t.Fatalf("CreateUser: %v", err)
 	}
 
-	catIdx := catalog.NewIndex(catalog.IndexConfig{MaxMemoryBytes: 8 << 20})
-	catSvc := catalog.NewService(catIdx, catRepo)
+	catSvc := catalog.NewService(catRepo)
 	if err := catSvc.RefreshAll(context.Background()); err != nil {
 		t.Fatalf("RefreshAll: %v", err)
 	}
@@ -1360,7 +1358,7 @@ func TestCreatePlaybackSessionPlayableSegmentsWindowTicket(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Authenticate: %v", err)
 	}
-	catSvc := catalog.NewService(catalog.NewIndex(catalog.IndexConfig{MaxMemoryBytes: 8 << 20}), catRepo)
+	catSvc := catalog.NewService(catRepo)
 	if err := catSvc.RefreshAll(ctx); err != nil {
 		t.Fatalf("RefreshAll: %v", err)
 	}

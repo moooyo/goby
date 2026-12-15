@@ -19,7 +19,6 @@ import {
   type CanonicalMetadata,
   type CreateLibraryInput,
   type CreateUserRequest,
-  type EditionState,
   type EditionUpdate,
   type InitializeSetupRequest,
   type InitializeSetupResponse,
@@ -45,8 +44,9 @@ import {
 import {
   V1_OPERATION_SPECS,
   type ItemDetail,
+  type ItemListResponse,
   type ItemSummary,
-  type LoginResponse as V1LoginResponse,
+  type LoginResponse,
   type MediaAsset,
   type MediaStream,
   type MediaVersion,
@@ -54,9 +54,8 @@ import {
 } from '../../../shared/nativeSdk.ts';
 
 export { ADMIN_V1_OPERATION_SPECS, ApiError };
-export type { FetchFn };
+export type { FetchFn, LoginResponse };
 export type * from '../../../shared/generated/adminV1Types.ts';
-export type LoginResponse = Omit<V1LoginResponse, 'user'> & { user: AdminUser };
 
 export type AdminUser = User;
 export type UserRole = AdminUser['role'];
@@ -93,36 +92,11 @@ export interface GetMediaDiagnosticsOptions {
 }
 
 export type CatalogMediaStream = MediaStream;
-
-export type CatalogMediaAsset = Omit<MediaAsset, 'mtime_ns' | 'media_revision'> & {
-  mtime_ns?: number;
-  media_revision?: number;
-};
-
-export interface CatalogMediaVersion extends EditionState, Omit<MediaVersion, 'assets'> {
-  assets?: CatalogMediaAsset[];
-}
-
-export type CatalogSearchItem = Omit<ItemSummary, 'kind' | 'sort_title' | 'user_state'> & {
-  kind: CanonicalKind;
-  sort_title?: string;
-  user_state?: ItemSummary['user_state'];
-};
-
-export interface CatalogSearchResponse {
-  items: CatalogSearchItem[];
-  total: number;
-}
-
-export type CatalogItemDetail = Omit<
-  ItemDetail,
-  'kind' | 'sort_title' | 'user_state' | 'versions'
-> & {
-  kind: CanonicalKind;
-  sort_title?: string;
-  user_state?: ItemDetail['user_state'];
-  versions?: CatalogMediaVersion[];
-};
+export type CatalogMediaAsset = MediaAsset;
+export type CatalogMediaVersion = MediaVersion;
+export type CatalogSearchItem = ItemSummary;
+export type CatalogSearchResponse = ItemListResponse;
+export type CatalogItemDetail = ItemDetail;
 
 export class AdminApiError extends ApiError {
   constructor(status: number, code: string, message: string) {
@@ -166,7 +140,7 @@ export class AdminClient {
     password: string,
     opts: { clientName?: string; deviceId?: string } = {},
   ): Promise<LoginResponse> {
-    const res = (await this.v1Op('loginNative', {
+    const res = await this.v1Op('loginNative', {
       body: {
         username: username.trim(),
         password,
@@ -174,7 +148,7 @@ export class AdminClient {
         device_id: opts.deviceId ?? 'admin-browser',
       },
       options: { anonymous: true },
-    })) as LoginResponse;
+    });
     this.http.setToken(res.access_token);
     return res;
   }
@@ -356,9 +330,9 @@ export class AdminClient {
   }
 
   async getCatalogItem(itemId: number): Promise<CatalogItemDetail> {
-    return (await this.v1Op('getItemDetail', {
+    return this.v1Op('getItemDetail', {
       path: { itemId: requirePositiveId(itemId) },
-    })) as CatalogItemDetail;
+    });
   }
 
   async getItemMetadata(itemId: number) {

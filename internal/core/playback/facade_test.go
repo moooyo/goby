@@ -108,6 +108,7 @@ func TestBuildTicketClaimsAppliesUserBitrateCapAndBurnInProfile(t *testing.T) {
 }
 
 type stubCatalogRepo struct {
+	catalog.UnimplementedRepository
 	details map[int64]*catalog.ItemDetail
 }
 
@@ -139,7 +140,7 @@ func (m *stubTicketMinter) MintAssetTicket(claims ticket.Claims, _ time.Duration
 
 func newTestFacade(t *testing.T, details map[int64]*catalog.ItemDetail, ps *playstate.Service, minter *stubTicketMinter) *SessionFacade {
 	t.Helper()
-	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), &stubCatalogRepo{details: details})
+	catSvc := catalog.NewService(&stubCatalogRepo{details: details})
 	return NewSessionFacade(FacadeConfig{
 		Catalog:        catSvc,
 		Playstate:      ps,
@@ -707,7 +708,7 @@ func (r *countedResumeRepo) LoadUserItemStates(context.Context, int64, []int64) 
 func TestExplicitPlaybackPositionSkipsOnlyResumeLookup(t *testing.T) {
 	asset := mkTestAsset(11, 1, "mp4", "h264", 1280, 720, 8, 300000, nil, nil)
 	repo := &countedResumeRepo{stubCatalogRepo: stubCatalogRepo{details: map[int64]*catalog.ItemDetail{5: {ItemSummary: catalog.ItemSummary{ID: 5, LibraryID: 1, Kind: catalog.KindMovie}, Versions: []catalog.MediaVersion{{ID: 1, ItemID: 5, Assets: []catalog.MediaAsset{asset}}}}}}}
-	f := NewSessionFacade(FacadeConfig{Catalog: catalog.NewService(nil, repo), Tickets: &stubTicketMinter{}})
+	f := NewSessionFacade(FacadeConfig{Catalog: catalog.NewService(repo), Tickets: &stubTicketMinter{}})
 	req := SingleSessionRequest{Protocol: "native", Principal: identity.Principal{SessionID: 1, User: identity.User{ID: 1}}, Access: catalog.UserAccess{UserID: 1, AllLibraries: true}, ItemID: 5, Client: ClientCapability{Containers: []string{"mp4"}, VideoCodecs: []string{"h264"}}}
 	for _, pos := range []int64{0, 1234} {
 		req.StartPositionMS = &pos

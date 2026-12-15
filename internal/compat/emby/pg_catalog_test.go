@@ -360,7 +360,6 @@ func (r *testCatalogRepo) syncToPG(t testing.TB) {
 	for _, tbl := range []string{"libraries", "catalog_items", "media_versions", "media_assets", "entities"} {
 		pgtest.SyncTableSequence(t, r.pool, tbl)
 	}
-	r.pg.InvalidateHomeLatest(0)
 }
 
 func (r *testCatalogRepo) upsertUserState(userID, itemID int64, st catalog.UserItemSummary) {
@@ -394,20 +393,32 @@ func (r *testCatalogRepo) QueryLongTail(ctx context.Context, access catalog.User
 	return r.pg.QueryLongTail(ctx, access, filter)
 }
 
-func (r *testCatalogRepo) QueryHomeFallback(ctx context.Context, access catalog.UserAccess, libraryIDs []int64, limit int) ([]catalog.ItemSummary, []catalog.ItemSummary, []catalog.ItemSummary, error) {
-	return r.pg.QueryHomeFallback(ctx, access, libraryIDs, limit)
+func (r *testCatalogRepo) QueryHome(ctx context.Context, access catalog.UserAccess, libraryIDs []int64, limit int) ([]catalog.ItemSummary, []catalog.ItemSummary, []catalog.ItemSummary, error) {
+	return r.pg.QueryHome(ctx, access, libraryIDs, limit)
 }
 
-func (r *testCatalogRepo) QuerySeriesDrillDownFallback(ctx context.Context, access catalog.UserAccess, seriesID, seasonID int64) ([]catalog.ItemSummary, error) {
-	return r.pg.QuerySeriesDrillDownFallback(ctx, access, seriesID, seasonID)
+func (r *testCatalogRepo) QueryHomeResume(ctx context.Context, access catalog.UserAccess, libraryIDs []int64, limit int) ([]catalog.ItemSummary, error) {
+	return r.pg.QueryHomeResume(ctx, access, libraryIDs, limit)
 }
 
-func (r *testCatalogRepo) QueryAlbumDrillDownFallback(ctx context.Context, access catalog.UserAccess, albumID int64) ([]catalog.ItemSummary, error) {
-	return r.pg.QueryAlbumDrillDownFallback(ctx, access, albumID)
+func (r *testCatalogRepo) QueryHomeNextUp(ctx context.Context, access catalog.UserAccess, libraryIDs []int64, limit int) ([]catalog.ItemSummary, error) {
+	return r.pg.QueryHomeNextUp(ctx, access, libraryIDs, limit)
 }
 
-func (r *testCatalogRepo) QueryItemSummaryFallback(ctx context.Context, access catalog.UserAccess, itemID int64) (catalog.ItemSummary, error) {
-	return r.pg.QueryItemSummaryFallback(ctx, access, itemID)
+func (r *testCatalogRepo) QueryHomeLatest(ctx context.Context, access catalog.UserAccess, libraryIDs []int64, limit int) ([]catalog.ItemSummary, error) {
+	return r.pg.QueryHomeLatest(ctx, access, libraryIDs, limit)
+}
+
+func (r *testCatalogRepo) QuerySeriesDrillDown(ctx context.Context, access catalog.UserAccess, seriesID, seasonID int64) ([]catalog.ItemSummary, error) {
+	return r.pg.QuerySeriesDrillDown(ctx, access, seriesID, seasonID)
+}
+
+func (r *testCatalogRepo) QueryAlbumDrillDown(ctx context.Context, access catalog.UserAccess, albumID int64) ([]catalog.ItemSummary, error) {
+	return r.pg.QueryAlbumDrillDown(ctx, access, albumID)
+}
+
+func (r *testCatalogRepo) QueryItemSummary(ctx context.Context, access catalog.UserAccess, itemID int64) (catalog.ItemSummary, error) {
+	return r.pg.QueryItemSummary(ctx, access, itemID)
 }
 
 func (r *testCatalogRepo) LoadUserItemStates(ctx context.Context, userID int64, itemIDs []int64) (map[int64]catalog.UserItemSummary, error) {
@@ -437,7 +448,7 @@ func appendEmbyAccessConds(conds []string, args *[]any, access catalog.UserAcces
 	return conds
 }
 
-func (r *testCatalogRepo) QueryLibraryFallback(
+func (r *testCatalogRepo) QueryLibrary(
 	ctx context.Context, access catalog.UserAccess, libraryID int64,
 	kind catalog.ItemKind, sortBy catalog.SortField, desc bool, offset, limit int,
 ) ([]catalog.ItemSummary, int, error) {

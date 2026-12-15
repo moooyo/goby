@@ -81,7 +81,7 @@ func TestPG17GridCost(t *testing.T) {
 	auth := identity.NewService(identity.NewPGRepository(pool))
 	defer auth.Close()
 
-	svc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), repo)
+	svc := catalog.NewService(repo)
 	label := fmt.Sprintf("pg17-%d", size)
 	acc := catalog.UserAccess{AllowedLibraries: map[int64]struct{}{1: {}}}
 	phases := []string{"adjacent", "deep", "varied"}

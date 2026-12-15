@@ -179,7 +179,7 @@ func TestServiceGetDetailConcurrentUserStateIsolation(t *testing.T) {
 		})
 	}
 
-	svc := NewService(NewIndex(DefaultIndexConfig()), repo)
+	svc := NewService(repo)
 	if err := svc.RefreshAll(ctx); err != nil {
 		t.Fatalf("RefreshAll: %v", err)
 	}
@@ -274,7 +274,7 @@ func BenchmarkServiceGetDetailHit(b *testing.B) {
 	d := richBenchmarkItemDetail(101)
 	repo.setLibrary(LibraryView{ID: 1, Name: "Movies", Kind: LibraryKindMovie}, []ItemSummary{d.ItemSummary})
 	repo.setDetail(d)
-	svc := NewService(NewIndex(DefaultIndexConfig()), repo)
+	svc := NewService(repo)
 	access := UserAccess{UserID: 0, AllLibraries: true}
 	if _, err := svc.GetDetailStatic(ctx, access, 101); err != nil {
 		b.Fatalf("warm GetDetailStatic: %v", err)

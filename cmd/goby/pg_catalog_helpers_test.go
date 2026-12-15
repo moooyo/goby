@@ -35,7 +35,7 @@ func newPGTestCatalogFallback(pool *pgxpool.Pool) *pgTestCatalogFallback {
 }
 
 var (
-	_ catalog.GridFallbackRepository   = (*pgTestCatalogFallback)(nil)
+	_ catalog.Repository               = (*pgTestCatalogFallback)(nil)
 	_ catalog.SearchFallbackRepository = (*pgTestCatalogFallback)(nil)
 )
 

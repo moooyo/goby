@@ -115,6 +115,39 @@ func (r *memRepo) GetItemDetail(_ context.Context, itemID int64) (*ItemDetail, e
 	return nil, ErrNotFound
 }
 
+func (r *memRepo) GetItemDetails(ctx context.Context, itemIDs []int64) (map[int64]ItemDetail, error) {
+	out := make(map[int64]ItemDetail, len(itemIDs))
+	for _, id := range itemIDs {
+		d, err := r.GetItemDetail(ctx, id)
+		if err == nil && d != nil {
+			out[id] = *d
+		}
+	}
+	return out, nil
+}
+
+func (r *memRepo) SupportsLongTail() bool {
+	return true
+}
+
+func (r *memRepo) CountItemsByKind(_ context.Context, access UserAccess, libraryIDs []int64) (map[ItemKind]int, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make(map[ItemKind]int)
+	for _, libID := range libraryIDs {
+		if !access.AllowsLibrary(libID) {
+			continue
+		}
+		for _, it := range r.itemsByLib[libID] {
+			if !access.AllowsItem(&it) {
+				continue
+			}
+			out[it.Kind]++
+		}
+	}
+	return out, nil
+}
+
 func (r *memRepo) QueryLongTail(_ context.Context, access UserAccess, filter LongTailFilter) ([]ItemSummary, int, error) {
 	r.longTailCalls.Add(1)
 	r.mu.RLock()
@@ -147,7 +180,7 @@ func (r *memRepo) QueryLongTail(_ context.Context, access UserAccess, filter Lon
 	return matched[filter.Offset:end], total, nil
 }
 
-func (r *memRepo) QueryLibraryFallback(
+func (r *memRepo) QueryLibrary(
 	_ context.Context,
 	access UserAccess,
 	libraryID int64,
@@ -188,7 +221,7 @@ func (r *memRepo) QueryLibraryFallback(
 	return page, total, nil
 }
 
-func (r *memRepo) QueryHomeFallback(
+func (r *memRepo) QueryHome(
 	_ context.Context,
 	access UserAccess,
 	libraryIDs []int64,
@@ -323,6 +356,21 @@ func (r *memRepo) QueryHomeFallback(
 	return resume, nextUp, latest, nil
 }
 
+func (r *memRepo) QueryHomeResume(ctx context.Context, access UserAccess, libraryIDs []int64, limit int) ([]ItemSummary, error) {
+	resume, _, _, err := r.QueryHome(ctx, access, libraryIDs, limit)
+	return resume, err
+}
+
+func (r *memRepo) QueryHomeNextUp(ctx context.Context, access UserAccess, libraryIDs []int64, limit int) ([]ItemSummary, error) {
+	_, nextUp, _, err := r.QueryHome(ctx, access, libraryIDs, limit)
+	return nextUp, err
+}
+
+func (r *memRepo) QueryHomeLatest(ctx context.Context, access UserAccess, libraryIDs []int64, limit int) ([]ItemSummary, error) {
+	_, _, latest, err := r.QueryHome(ctx, access, libraryIDs, limit)
+	return latest, err
+}
+
 func (r *memRepo) QuerySearchFallback(
 	_ context.Context,
 	access UserAccess,
@@ -438,7 +486,7 @@ func (r *memRepo) QuerySearchFallback(
 	return out, nil
 }
 
-func (r *memRepo) QuerySeriesDrillDownFallback(
+func (r *memRepo) QuerySeriesDrillDown(
 	_ context.Context,
 	access UserAccess,
 	seriesID, seasonID int64,
@@ -497,7 +545,7 @@ func (r *memRepo) QuerySeriesDrillDownFallback(
 	return out, nil
 }
 
-func (r *memRepo) QueryAlbumDrillDownFallback(
+func (r *memRepo) QueryAlbumDrillDown(
 	_ context.Context,
 	access UserAccess,
 	albumID int64,
@@ -525,7 +573,7 @@ func (r *memRepo) QueryAlbumDrillDownFallback(
 	return out, nil
 }
 
-func (r *memRepo) QueryItemSummaryFallback(
+func (r *memRepo) QueryItemSummary(
 	_ context.Context,
 	access UserAccess,
 	itemID int64,

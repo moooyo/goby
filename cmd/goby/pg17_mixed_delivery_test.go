@@ -120,7 +120,7 @@ func TestPG17MixedDelivery(t *testing.T) {
 	access := search.AccessFilter{AllowedLibraryIDs: []int64{1}}
 	catAccess := catalog.UserAccess{AllowedLibraries: map[int64]struct{}{1: {}}}
 	page := func(offset, epoch int) error {
-		items, total, err := observer.PGRepository.QueryLibraryFallback(ctx, catAccess, 1, catalog.KindMovie, catalog.SortBySortTitle, false, offset, 24)
+		items, total, err := observer.PGRepository.QueryLibrary(ctx, catAccess, 1, catalog.KindMovie, catalog.SortBySortTitle, false, offset, 24)
 		if err != nil || total != size || len(items) != 24 {
 			return fmt.Errorf("offset %d count=%d total=%d: %v", offset, len(items), total, err)
 		}

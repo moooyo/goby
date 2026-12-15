@@ -519,8 +519,7 @@ func TestPG17ArchHardeningVerification(t *testing.T) {
 
 	// 4. PG17 single-source-of-truth Home() serves directly from PG17 without Go-heap shard loading.
 	catRepo := catalog.NewPGRepository(adminPool)
-	tinyIdx := catalog.NewIndex(catalog.IndexConfig{MaxMemoryBytes: 1, MaxCachedUsers: 16})
-	catSvc := catalog.NewService(tinyIdx, catRepo)
+	catSvc := catalog.NewService(catRepo)
 	if err := catSvc.RefreshAll(ctx); err != nil {
 		t.Fatalf("RefreshAll: %v", err)
 	}
@@ -678,8 +677,7 @@ func TestPG17ArchHardeningVerification(t *testing.T) {
 	}
 
 	// 8. PG17 single-source-of-truth RefreshItems invalidates DetailCache and reflects updated SQL title immediately.
-	normIdx := catalog.NewIndex(catalog.DefaultIndexConfig())
-	normSvc := catalog.NewService(normIdx, catRepo)
+	normSvc := catalog.NewService(catRepo)
 	if err := normSvc.RefreshLibrary(ctx, lib1ID); err != nil {
 		t.Fatalf("initial RefreshLibrary: %v", err)
 	}
@@ -1445,7 +1443,7 @@ func TestPG17CJKBigramOrderedSearchAccuracy(t *testing.T) {
 	idToDelete := insertItem("电影 星际迷航", "", "0-delete-me", "del-me")
 
 	repo := catalog.NewPGRepository(pool)
-	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), repo)
+	catSvc := catalog.NewService(repo)
 	access := catalog.UserAccess{
 		UserID:           1,
 		AllowedLibraries: map[int64]struct{}{libAllowed: {}},

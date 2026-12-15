@@ -198,7 +198,7 @@ func newP4EmbyEnv(t *testing.T) *p4EmbyEnv {
 		},
 	}).initPG(t)
 
-	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
+	catSvc := catalog.NewService(catRepo)
 	if err := catSvc.RefreshAll(ctx); err != nil {
 		t.Fatalf("RefreshAll: %v", err)
 	}
@@ -712,7 +712,7 @@ func TestEmbyParentIDLibraryCollisionWithSeriesItem1(t *testing.T) {
 			},
 		},
 	}).initPG(t)
-	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
+	catSvc := catalog.NewService(catRepo)
 
 	idRepo := identity.NewPGRepository(catRepo.pool)
 	idSvc := identity.NewService(idRepo, identity.WithBcryptCost(4))
@@ -804,6 +804,7 @@ func TestEmbyParentIDLibraryCollisionWithSeriesItem1(t *testing.T) {
 }
 
 type singleQueryCountsRepo struct {
+	catalog.UnimplementedRepository
 	libs        []catalog.LibraryView
 	countsByLib map[int64]map[catalog.ItemKind]int
 	countCalls  atomic.Int64
@@ -834,7 +835,7 @@ func (r *singleQueryCountsRepo) QueryLongTail(context.Context, catalog.UserAcces
 	return nil, 0, nil
 }
 
-func (r *singleQueryCountsRepo) QueryLibraryFallback(context.Context, catalog.UserAccess, int64, catalog.ItemKind, catalog.SortField, bool, int, int) ([]catalog.ItemSummary, int, error) {
+func (r *singleQueryCountsRepo) QueryLibrary(context.Context, catalog.UserAccess, int64, catalog.ItemKind, catalog.SortField, bool, int, int) ([]catalog.ItemSummary, int, error) {
 	r.browseCalls.Add(1)
 	return nil, 0, nil
 }
@@ -852,7 +853,7 @@ func TestHandleItemCountsSingleQuery(t *testing.T) {
 			3: {catalog.KindAlbum: 4, catalog.KindTrack: 50},
 		},
 	}
-	adapter := &Adapter{catalog: catalog.NewService(nil, repo)}
+	adapter := &Adapter{catalog: catalog.NewService(repo)}
 
 	runCounts := func(principal identity.Principal, target string) itemCountsDto {
 		t.Helper()

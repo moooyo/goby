@@ -217,7 +217,7 @@ func TestPG17SingleInstanceCatalogWakeupSyncE2E(t *testing.T) {
 	defer storageCache.Close()
 
 	assetResolver := media.NewPGAssetResolver(fg, storageCache)
-	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
+	catSvc := catalog.NewService(catRepo)
 
 	projector := media.NewCatalogProjector(media.CatalogSyncConfig{
 		NodeID:        "single-node",

@@ -89,7 +89,7 @@ func setupCollectionsAPITestEnv(t *testing.T) *collectionsAPITestEnv {
 	if err != nil {
 		t.Fatalf("create bob: %v", err)
 	}
-	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
+	catSvc := catalog.NewService(catRepo)
 	if err := catSvc.RefreshAll(ctx); err != nil {
 		t.Fatalf("RefreshAll: %v", err)
 	}

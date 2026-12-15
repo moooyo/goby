@@ -668,11 +668,7 @@ func fillSyntheticBatchDefaults(batch ingest.IngestBatch) ingest.IngestBatch {
 }
 
 func (s *pgTestCatalogStore) UpsertBatch(ctx context.Context, libraryID int64, batch ingest.IngestBatch) ([]ingest.UpsertedRecord, error) {
-	recs, err := s.PGRepository.UpsertBatch(ctx, libraryID, fillSyntheticBatchDefaults(batch))
-	if err == nil {
-		s.pgTestCatalogFallback.PGRepository.InvalidateHomeLatest(libraryID)
-	}
-	return recs, err
+	return s.PGRepository.UpsertBatch(ctx, libraryID, fillSyntheticBatchDefaults(batch))
 }
 
 func (s *pgTestCatalogStore) UpsertBatchWithQueue(
@@ -682,11 +678,7 @@ func (s *pgTestCatalogStore) UpsertBatchWithQueue(
 	queue jobs.Queue,
 	buildJobs func(records []ingest.UpsertedRecord) []jobs.EnqueueRequest,
 ) ([]ingest.UpsertedRecord, int, error) {
-	recs, enqueued, err := s.PGRepository.UpsertBatchWithQueue(ctx, libraryID, fillSyntheticBatchDefaults(batch), queue, buildJobs)
-	if err == nil {
-		s.pgTestCatalogFallback.PGRepository.InvalidateHomeLatest(libraryID)
-	}
-	return recs, enqueued, err
+	return s.PGRepository.UpsertBatchWithQueue(ctx, libraryID, fillSyntheticBatchDefaults(batch), queue, buildJobs)
 }
 
 func (s *pgTestCatalogStore) insertMP4Asset(ctx context.Context, itemID, libraryID int64, relPath string, size int64) (verID, assetID int64) {
@@ -738,7 +730,6 @@ func (s *pgTestCatalogStore) SeedMovie(libraryID int64, title string, year int16
 			s.t.Fatalf("SeedMovie metadata: %v", err)
 		}
 	}
-	s.pgTestCatalogFallback.PGRepository.InvalidateHomeLatest(libraryID)
 	return itemID, assetID
 }
 
@@ -790,7 +781,6 @@ func (s *pgTestCatalogStore) SeedSeriesTwoEpisodes(
 	ep1ID, ep1AssetID = addEp(1, "Kassa", ep1Path)
 	ep2ID, ep2AssetID = addEp(2, "That Would Be Me", ep2Path)
 
-	s.pgTestCatalogFallback.PGRepository.InvalidateHomeLatest(libraryID)
 	return seriesID, seasonID, ep1ID, ep1AssetID, ep2ID, ep2AssetID
 }
 

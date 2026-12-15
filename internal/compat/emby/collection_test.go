@@ -83,7 +83,7 @@ func setupEmbyCollectionTestEnv(t *testing.T) *embyColTestEnv {
 		t.Fatalf("create bob: %v", err)
 	}
 	catRepo := catalog.NewPGRepository(pool)
-	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
+	catSvc := catalog.NewService(catRepo)
 	colSvc := collections.NewService(collections.NewPGRepository(pool))
 	colSvc.SetClock(nowFn)
 

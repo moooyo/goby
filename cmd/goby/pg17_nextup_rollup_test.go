@@ -87,7 +87,7 @@ func TestPG17GoMaintainedNextUpRollups(t *testing.T) {
 
 	psStore := playstate.NewPGStore(pool)
 	catRepo := catalog.NewPGRepository(pool)
-	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
+	catSvc := catalog.NewService(catRepo)
 	access := catalog.UserAccess{UserID: userID, AllLibraries: true}
 
 	t1 := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
@@ -305,7 +305,7 @@ func TestPG17MusicAlbumContainerItemCounts(t *testing.T) {
 	}
 	albumID := recs[0].SeriesID
 
-	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catalog.NewPGRepository(pool))
+	catSvc := catalog.NewService(catalog.NewPGRepository(pool))
 	access := catalog.UserAccess{UserID: userID, AllLibraries: true}
 
 	albumSum, err := catSvc.GetItemSummary(ctx, access, albumID)
@@ -393,7 +393,7 @@ func TestPG17MergeItemsCrossSeasonClearsSourceUserContainerState(t *testing.T) {
 	}
 
 	psStore := playstate.NewPGStore(pool)
-	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catalog.NewPGRepository(pool))
+	catSvc := catalog.NewService(catalog.NewPGRepository(pool))
 	access := catalog.UserAccess{UserID: userID, AllLibraries: true}
 
 	// Mark epB (in Season B) watched; epA (in Season A) remains unwatched.

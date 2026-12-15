@@ -23,17 +23,30 @@ func TestBatchedDetailInvalidation(t *testing.T) {
 }
 
 func TestResetRejectsDelayedLatest(t *testing.T) {
-	r := NewPGRepository(nil)
-	old := r.latestKey([]int64{1}, 12)
-	r.storeHomeLatestCache(old, []int64{1}, []ItemSummary{{ID: 1}}, false)
-	r.resetHomeLatest()
-	fresh := r.latestKey([]int64{1}, 12)
-	if old == fresh || r.getHomeLatestCache(fresh) != nil {
-		t.Fatal("reset reused a previous flight or page")
+	repo := newHomeCacheTestRepo()
+	svc := NewService(repo)
+	access := UserAccess{UserID: 1, AllLibraries: true}
+	key := homeCacheKey{userID: 1, kind: homeKindLatest, allLibs: true, limit: 12, libsHash: hashLibraryIDs([]int64{1, 2})}
+
+	oldGen := svc.effectiveCatalogGen(access)
+	psGen := svc.currentPlaystateGen(access.UserID)
+	svc.homeCache.SetSection(key, []int64{1, 2}, oldGen, psGen, []ItemSummary{{ID: 1}})
+
+	if err := svc.RefreshAll(t.Context()); err != nil {
+		t.Fatalf("RefreshAll: %v", err)
 	}
-	r.storeHomeLatestCache(fresh, []int64{1}, []ItemSummary{{ID: 2}}, false)
-	r.storeHomeLatestCache(old, []int64{1}, []ItemSummary{{ID: 1}}, false)
-	if got := r.getHomeLatestCache(fresh); got == nil || len(got.items) != 1 || got.items[0].ID != 2 {
-		t.Fatalf("late Latest result replaced restored page: %+v", got)
+	freshGen := svc.effectiveCatalogGen(access)
+	if oldGen == freshGen {
+		t.Fatal("RefreshAll did not advance catalog generation")
+	}
+	if _, hit := svc.homeCache.GetSection(key, []int64{1, 2}, freshGen, psGen); hit {
+		t.Fatal("RefreshAll reused a previous cached Latest page")
+	}
+	svc.homeCache.SetSection(key, []int64{1, 2}, freshGen, psGen, []ItemSummary{{ID: 2}})
+	// A delayed write with the pre-reset catalog generation must be rejected.
+	svc.homeCache.SetSection(key, []int64{1, 2}, oldGen, psGen, []ItemSummary{{ID: 1}})
+	got, hit := svc.homeCache.GetSection(key, []int64{1, 2}, freshGen, psGen)
+	if !hit || len(got) != 1 || got[0].ID != 2 {
+		t.Fatalf("late Latest result replaced restored page: hit=%v got=%+v", hit, got)
 	}
 }

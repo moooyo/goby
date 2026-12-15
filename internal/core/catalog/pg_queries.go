@@ -7,9 +7,9 @@ import (
 	"strings"
 )
 
-// QueryLibraryFallback serves deterministic single-library browse grids directly
+// QueryLibrary serves deterministic single-library browse grids directly
 // from normalized PostgreSQL 17 partial sort indexes.
-func (r *PGRepository) QueryLibraryFallback(
+func (r *PGRepository) QueryLibrary(
 	ctx context.Context,
 	access UserAccess,
 	libraryID int64,
@@ -82,28 +82,43 @@ func buildDirectWatchedExistsSQL(userArg string) string {
 	)
 }
 
-func buildContainerWatchedExistsSQL(userArg string) string {
-	return fmt.Sprintf(`EXISTS (
-		SELECT 1
-		FROM user_container_state ucs
-		JOIN libraries l ON l.id = ci.library_id
-		CROSS JOIN LATERAL (
-			SELECT COUNT(*)::integer AS total_count
-			FROM (
-				SELECT child_co.item_id
-				FROM catalog_orderings child_co
-				WHERE child_co.scheme = l.default_ordering_scheme
-				  AND child_co.parent_id = ci.id
-				UNION
-				SELECT child_co.item_id
-				FROM catalog_orderings child_co
-				WHERE child_co.scheme = l.default_ordering_scheme
-				  AND child_co.series_id = ci.id
-			) child_co
+// buildContainerTotalCountSelectSQL returns a kind-dispatched single-index
+// child count query that eliminates per-row UNION deduplication inside LATERAL:
+//   - series -> catalog_orderings_series_idx(scheme, series_id, ...)
+//   - season/album -> catalog_orderings_parent_idx(scheme, parent_id, ...)
+//   - leaf kinds -> 0 with zero index probes.
+func buildContainerTotalCountSelectSQL(kindExpr, idExpr, schemeExpr string) string {
+	return fmt.Sprintf(`SELECT CASE
+		WHEN %s = 'series' THEN (
+			SELECT COUNT(*)::integer
+			FROM catalog_orderings child_co
 			JOIN catalog_items child_ci
 			  ON child_ci.id = child_co.item_id
 			 AND child_ci.deleted_at IS NULL
 			 AND child_ci.kind IN ('movie', 'episode', 'track', 'other')
+			WHERE child_co.scheme = %s
+			  AND child_co.series_id = %s
+		)
+		WHEN %s IN ('season', 'album') THEN (
+			SELECT COUNT(*)::integer
+			FROM catalog_orderings child_co
+			JOIN catalog_items child_ci
+			  ON child_ci.id = child_co.item_id
+			 AND child_ci.deleted_at IS NULL
+			 AND child_ci.kind IN ('movie', 'episode', 'track', 'other')
+			WHERE child_co.scheme = %s
+			  AND child_co.parent_id = %s
+		)
+		ELSE 0
+	END AS total_count`, kindExpr, schemeExpr, idExpr, kindExpr, schemeExpr, idExpr)
+}
+
+func buildContainerWatchedFromWhereSQL(userArg, extraJoin, extraWhere string) string {
+	return fmt.Sprintf(`
+		FROM user_container_state ucs%s
+		JOIN libraries l ON l.id = ci.library_id
+		CROSS JOIN LATERAL (
+			%s
 		) cic
 		WHERE ci.kind IN ('series', 'season', 'album')
 		  AND ucs.user_id = %s
@@ -111,8 +126,16 @@ func buildContainerWatchedExistsSQL(userArg string) string {
 		  AND ucs.scheme = l.default_ordering_scheme
 		  AND ucs.watched_count > 0
 		  AND cic.total_count > 0
-		  AND ucs.watched_count >= cic.total_count
-	)`, userArg)
+		  AND ucs.watched_count >= cic.total_count%s`,
+		extraJoin,
+		buildContainerTotalCountSelectSQL("ci.kind", "ci.id", "l.default_ordering_scheme"),
+		userArg,
+		extraWhere,
+	)
+}
+
+func buildContainerWatchedExistsSQL(userArg string) string {
+	return "EXISTS (SELECT 1" + buildContainerWatchedFromWhereSQL(userArg, "", "") + ")"
 }
 
 func buildUserWatchedItemIDsUnionSQL(userArg, baseWhere string) string {
@@ -124,35 +147,14 @@ func buildUserWatchedItemIDsUnionSQL(userArg, baseWhere string) string {
 		  AND uis.watched
 		  AND %s
 		UNION
-		SELECT ucs.container_id AS item_id
-		FROM user_container_state ucs
-		JOIN catalog_items ci ON ci.id = ucs.container_id
-		JOIN libraries l ON l.id = ci.library_id
-		CROSS JOIN LATERAL (
-			SELECT COUNT(*)::integer AS total_count
-			FROM (
-				SELECT child_co.item_id
-				FROM catalog_orderings child_co
-				WHERE child_co.scheme = l.default_ordering_scheme
-				  AND child_co.parent_id = ci.id
-				UNION
-				SELECT child_co.item_id
-				FROM catalog_orderings child_co
-				WHERE child_co.scheme = l.default_ordering_scheme
-				  AND child_co.series_id = ci.id
-			) child_co
-			JOIN catalog_items child_ci
-			  ON child_ci.id = child_co.item_id
-			 AND child_ci.deleted_at IS NULL
-			 AND child_ci.kind IN ('movie', 'episode', 'track', 'other')
-		) cic
-		WHERE ucs.user_id = %s
-		  AND ucs.scheme = l.default_ordering_scheme
-		  AND ucs.watched_count > 0
-		  AND cic.total_count > 0
-		  AND ucs.watched_count >= cic.total_count
-		  AND %s`,
-		userArg, baseWhere, userArg, baseWhere,
+		SELECT ucs.container_id AS item_id%s`,
+		userArg,
+		baseWhere,
+		buildContainerWatchedFromWhereSQL(
+			userArg,
+			"\n\t\tJOIN catalog_items ci ON ci.id = ucs.container_id",
+			"\n\t\t  AND "+baseWhere,
+		),
 	)
 }
 
@@ -530,10 +532,10 @@ func buildLongTailQuery(access UserAccess, filter LongTailFilter) (string, []any
 	return selectSQL, args, true
 }
 
-// QuerySeriesDrillDownFallback queries seasons of seriesID (when seasonID == 0) or
+// QuerySeriesDrillDown queries seasons of seriesID (when seasonID == 0) or
 // episodes of seasonID (when seasonID > 0) directly from PostgreSQL 17, enforcing
 // library grants, MaxParentalRating, BlockedTags, and user playstate hydration.
-func (r *PGRepository) QuerySeriesDrillDownFallback(
+func (r *PGRepository) QuerySeriesDrillDown(
 	ctx context.Context,
 	access UserAccess,
 	seriesID, seasonID int64,
@@ -606,9 +608,9 @@ func (r *PGRepository) QuerySeriesDrillDownFallback(
 	return r.querySeriesChildren(ctx, access, series.LibraryID, seasonID, KindEpisode, true)
 }
 
-// QueryAlbumDrillDownFallback returns ordered tracks belonging to albumID directly
+// QueryAlbumDrillDown returns ordered tracks belonging to albumID directly
 // from PostgreSQL 17 with RBAC checks and user playstate hydration.
-func (r *PGRepository) QueryAlbumDrillDownFallback(
+func (r *PGRepository) QueryAlbumDrillDown(
 	ctx context.Context,
 	access UserAccess,
 	albumID int64,
@@ -716,9 +718,9 @@ func buildSeriesChildrenQuery(
 	return selectSQL, args
 }
 
-// QueryItemSummaryFallback loads a single compact ItemSummary directly from PostgreSQL 17
+// QueryItemSummary loads a single compact ItemSummary directly from PostgreSQL 17
 // with RBAC checks (library grant, MaxParentalRating, BlockedTags) and user playstate hydration.
-func (r *PGRepository) QueryItemSummaryFallback(
+func (r *PGRepository) QueryItemSummary(
 	ctx context.Context,
 	access UserAccess,
 	itemID int64,

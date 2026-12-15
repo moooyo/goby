@@ -258,7 +258,6 @@ func (r *stubCatalogRepo) syncToPG(t *testing.T) {
 	for _, tbl := range []string{"libraries", "catalog_items", "media_versions", "media_assets"} {
 		pgtest.SyncTableSequence(t, r.pool, tbl)
 	}
-	r.PGRepository.InvalidateHomeLatest(0)
 }
 
 func (r *stubCatalogRepo) upsertUserState(userID, itemID int64, st catalog.UserItemSummary) {
@@ -301,7 +300,7 @@ func appendAccessConds(conds []string, args *[]any, access catalog.UserAccess) [
 	return conds
 }
 
-func (r *stubCatalogRepo) QueryLibraryFallback(
+func (r *stubCatalogRepo) QueryLibrary(
 	ctx context.Context, access catalog.UserAccess, libraryID int64,
 	kind catalog.ItemKind, sortBy catalog.SortField, desc bool, offset, limit int,
 ) ([]catalog.ItemSummary, int, error) {
