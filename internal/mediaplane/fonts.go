@@ -2,7 +2,6 @@ package mediaplane
 
 import (
 	"bytes"
-	"container/list"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -33,10 +32,10 @@ const (
 	maxFontSubsetFaceIndex   = 64
 	defaultFontFlightTimeout = 30 * time.Second
 
-	defaultFontSubsetL1Entries = 512
-	defaultFontSubsetL1Bytes   = 32 << 20 // 32 MiB L1 in-memory LRU for subsetted fonts
-	defaultASSAnalysisEntries  = 256
-	defaultSFNTNameEntries     = 512
+	defaultFontSubsetFallbackEntries = 512
+	defaultFontSubsetFallbackBytes   = 32 << 20 // fallback budget used only when Service.imageL2 is nil
+	defaultASSAnalysisEntries        = 256
+	defaultSFNTNameEntries           = 512
 )
 
 // ExternalFontSubsetter offloads cold-path OpenType/TrueType/TTC subsetting and
@@ -64,11 +63,6 @@ type sfntNameEntry struct {
 	valid bool
 }
 
-type assAnalysisEntry struct {
-	key      string
-	analysis subtitle.ASSFontAnalysis
-}
-
 type fontService struct {
 	mu          sync.RWMutex
 	subsetter   ExternalFontSubsetter
@@ -76,25 +70,12 @@ type fontService struct {
 	assGroup    *singleflight.Group[string, subtitle.ASSFontAnalysis]
 	sfntGroup   *singleflight.Group[string, sfntNameEntry]
 
-	// Bounded L1 LRU for subsetted font payloads.
-	l1Mu      sync.Mutex
-	l1MaxEnt  int
-	l1MaxByte int64
-	l1Bytes   int64
-	l1Map     map[string]*list.Element
-	l1Order   *list.List
-
+	// Fallback byte cache for subsetted fonts used only when Service.imageL2 is nil.
+	fallback *byteLRU[string, cachedFontSubset]
 	// Bounded LRU for parsed ASS font/codepoint analyses (keyed by subtitle blobKey).
-	assMu    sync.Mutex
-	assMax   int
-	assMap   map[string]*list.Element
-	assOrder *list.List
-
+	assCache *entryLRU[string, subtitle.ASSFontAnalysis]
 	// Bounded LRU for immutable SFNT/TTC name-table metadata (keyed by font blobKey).
-	sfntMu    sync.Mutex
-	sfntMax   int
-	sfntMap   map[string]*list.Element
-	sfntOrder *list.List
+	sfntCache *entryLRU[string, sfntNameEntry]
 }
 
 func newFontService() *fontService {
@@ -102,16 +83,9 @@ func newFontService() *fontService {
 		subsetGroup: singleflight.New[string, cachedFontSubset](defaultFontFlightTimeout),
 		assGroup:    singleflight.New[string, subtitle.ASSFontAnalysis](defaultFontFlightTimeout),
 		sfntGroup:   singleflight.New[string, sfntNameEntry](defaultFontFlightTimeout),
-		l1MaxEnt:    defaultFontSubsetL1Entries,
-		l1MaxByte:   defaultFontSubsetL1Bytes,
-		l1Map:       make(map[string]*list.Element, 64),
-		l1Order:     list.New(),
-		assMax:      defaultASSAnalysisEntries,
-		assMap:      make(map[string]*list.Element, 64),
-		assOrder:    list.New(),
-		sfntMax:     defaultSFNTNameEntries,
-		sfntMap:     make(map[string]*list.Element, 64),
-		sfntOrder:   list.New(),
+		fallback:    newByteLRU[string, cachedFontSubset](defaultFontSubsetFallbackEntries, defaultFontSubsetFallbackBytes, false),
+		assCache:    newEntryLRU[string, subtitle.ASSFontAnalysis](defaultASSAnalysisEntries),
+		sfntCache:   newEntryLRU[string, sfntNameEntry](defaultSFNTNameEntries),
 	}
 }
 
@@ -128,110 +102,20 @@ func (fs *fontService) getSubsetter() ExternalFontSubsetter {
 	return fn
 }
 
-func (fs *fontService) getL1(key string) (cachedFontSubset, bool) {
-	fs.l1Mu.Lock()
-	defer fs.l1Mu.Unlock()
-	el, ok := fs.l1Map[key]
-	if !ok {
-		return cachedFontSubset{}, false
-	}
-	fs.l1Order.MoveToFront(el)
-	return el.Value.(cachedFontSubset), true
-}
-
-func (fs *fontService) putL1(entry cachedFontSubset) {
-	size := int64(len(entry.data))
-	if size <= 0 || size > fs.l1MaxByte {
-		return
-	}
-	fs.l1Mu.Lock()
-	defer fs.l1Mu.Unlock()
-	if el, ok := fs.l1Map[entry.key]; ok {
-		old := el.Value.(cachedFontSubset)
-		fs.l1Bytes -= int64(len(old.data))
-		el.Value = entry
-		fs.l1Bytes += size
-		fs.l1Order.MoveToFront(el)
-	} else {
-		el := fs.l1Order.PushFront(entry)
-		fs.l1Map[entry.key] = el
-		fs.l1Bytes += size
-	}
-	for fs.l1Order.Len() > fs.l1MaxEnt || fs.l1Bytes > fs.l1MaxByte {
-		back := fs.l1Order.Back()
-		if back == nil {
-			break
-		}
-		fs.l1Order.Remove(back)
-		ev := back.Value.(cachedFontSubset)
-		delete(fs.l1Map, ev.key)
-		fs.l1Bytes -= int64(len(ev.data))
-	}
-}
-
 func (fs *fontService) getASS(blobKey string) (subtitle.ASSFontAnalysis, bool) {
-	fs.assMu.Lock()
-	defer fs.assMu.Unlock()
-	el, ok := fs.assMap[blobKey]
-	if !ok {
-		return subtitle.ASSFontAnalysis{}, false
-	}
-	fs.assOrder.MoveToFront(el)
-	return el.Value.(assAnalysisEntry).analysis, true
+	return fs.assCache.Get(blobKey)
 }
 
 func (fs *fontService) putASS(blobKey string, analysis subtitle.ASSFontAnalysis) {
-	fs.assMu.Lock()
-	defer fs.assMu.Unlock()
-	entry := assAnalysisEntry{key: blobKey, analysis: analysis}
-	if el, ok := fs.assMap[blobKey]; ok {
-		el.Value = entry
-		fs.assOrder.MoveToFront(el)
-		return
-	}
-	el := fs.assOrder.PushFront(entry)
-	fs.assMap[blobKey] = el
-	for fs.assOrder.Len() > fs.assMax {
-		back := fs.assOrder.Back()
-		if back == nil {
-			break
-		}
-		fs.assOrder.Remove(back)
-		ev := back.Value.(assAnalysisEntry)
-		delete(fs.assMap, ev.key)
-	}
+	fs.assCache.Put(blobKey, analysis)
 }
 
 func (fs *fontService) getSFNT(blobKey string) (sfntNameEntry, bool) {
-	fs.sfntMu.Lock()
-	defer fs.sfntMu.Unlock()
-	el, ok := fs.sfntMap[blobKey]
-	if !ok {
-		return sfntNameEntry{}, false
-	}
-	fs.sfntOrder.MoveToFront(el)
-	return el.Value.(sfntNameEntry), true
+	return fs.sfntCache.Get(blobKey)
 }
 
 func (fs *fontService) putSFNT(entry sfntNameEntry) {
-	fs.sfntMu.Lock()
-	defer fs.sfntMu.Unlock()
-	if el, ok := fs.sfntMap[entry.key]; ok {
-		el.Value = entry
-		fs.sfntOrder.MoveToFront(el)
-		return
-	}
-	el := fs.sfntOrder.PushFront(entry)
-	fs.sfntMap[entry.key] = el
-	for fs.sfntOrder.Len() > fs.sfntMax {
-		back := fs.sfntOrder.Back()
-		if back == nil {
-			break
-		}
-		fs.sfntOrder.Remove(back)
-		ev := back.Value.(sfntNameEntry)
-		delete(fs.sfntMap, ev.key)
-	}
+	fs.sfntCache.Put(entry.key, entry)
 }
 
 // SetExternalFontSubsetter attaches an out-of-process Rust CPU-pool font
@@ -671,40 +555,32 @@ func (s *Service) ServeSubtitleFont(
 		return nil
 	}
 
-	// L1 in-memory LRU check.
-	if entry, ok := s.fonts.getL1(cacheKey); ok {
-		return writeSubsetFontResponse(w, r, entry, "hit")
+	getCachedSubset := func(gctx context.Context) (cachedFontSubset, bool) {
+		if s.imageL2 != nil {
+			if raw, gErr := s.imageL2.Get(gctx, l2Key); gErr == nil {
+				if ct, data, decOK := decodeFontL2(raw); decOK {
+					return cachedFontSubset{
+						key:         cacheKey,
+						data:        data,
+						contentType: ct,
+						etag:        etag,
+					}, true
+				}
+			}
+			return cachedFontSubset{}, false
+		}
+		return s.fonts.fallback.Get(cacheKey)
 	}
 
-	// L2 isolated cache check.
-	if s.imageL2 != nil {
-		if raw, gErr := s.imageL2.Get(ctx, l2Key); gErr == nil {
-			if ct, data, decOK := decodeFontL2(raw); decOK {
-				entry := cachedFontSubset{
-					key:         cacheKey,
-					data:        data,
-					contentType: ct,
-					etag:        etag,
-				}
-				s.fonts.putL1(entry)
-				return writeSubsetFontResponse(w, r, entry, "hit")
-			}
-		}
+	// Unified cache check (single in-process store, no redundant L1+L2 RAM copy).
+	if entry, ok := getCachedSubset(ctx); ok {
+		return writeSubsetFontResponse(w, r, entry, "hit")
 	}
 
 	// Cold miss: coalesce concurrent subsetting requests per (font, face, codepoints).
 	entry, err := s.fonts.subsetGroup.Do(ctx, cacheKey, func(fctx context.Context) (cachedFontSubset, error) {
-		if e, ok := s.fonts.getL1(cacheKey); ok {
+		if e, ok := getCachedSubset(fctx); ok {
 			return e, nil
-		}
-		if s.imageL2 != nil {
-			if raw, gErr := s.imageL2.Get(fctx, l2Key); gErr == nil {
-				if ct, data, decOK := decodeFontL2(raw); decOK {
-					e := cachedFontSubset{key: cacheKey, data: data, contentType: ct, etag: etag}
-					s.fonts.putL1(e)
-					return e, nil
-				}
-			}
 		}
 
 		subCtx, cancel := context.WithTimeout(fctx, defaultFontFlightTimeout)
@@ -737,9 +613,10 @@ func (s *Service) ServeSubtitleFont(
 			contentType: contentType,
 			etag:        etag,
 		}
-		s.fonts.putL1(e)
 		if s.imageL2 != nil {
 			_ = s.imageL2.Put(subCtx, l2Key, encodeFontL2(contentType, subsetBytes))
+		} else {
+			s.fonts.fallback.Put(cacheKey, e, int64(len(subsetBytes)))
 		}
 		return e, nil
 	})

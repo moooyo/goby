@@ -2,13 +2,11 @@ package mediaplane
 
 import (
 	"bytes"
-	"container/list"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"image"
 	"image/draw"
 	"image/jpeg"
@@ -32,10 +30,9 @@ const (
 	defaultImageFlightTimeout = 30 * time.Second
 	maxImageSourceBytes       = 32 << 20   // 32 MiB cap when decoding source artwork
 	maxImagePixels            = 64_000_000 // 64 MP cap to prevent PNG/JPEG decompression OOM bombs
-	imageCacheShards          = 16
 	defaultImageCacheEntries  = 512
-	defaultImageCacheBytes    = 64 << 20 // 64 MiB L1 in-memory LRU budget
-	defaultImageL2CacheBytes  = 64 << 20 // 64 MiB isolated L2 cache budget (decoupled from video segments)
+	defaultImageCacheBytes    = 64 << 20 // 64 MiB fallback budget when ImageL2Cache is nil
+	defaultImageL2CacheBytes  = 64 << 20 // 64 MiB unified image/font/PGS cache budget (decoupled from video segments)
 )
 
 var (
@@ -128,23 +125,16 @@ type imgCacheKey struct {
 }
 
 type imgCacheEntry struct {
-	key         imgCacheKey
 	data        []byte
 	contentType string
-	passthrough bool
-}
-
-type imgCacheShard struct {
-	mu         sync.Mutex
-	maxEntries int
-	maxBytes   int64
-	curBytes   int64
-	lru        *list.List
-	items      map[imgCacheKey]*list.Element
 }
 
 type imageService struct {
-	shards          [imageCacheShards]imgCacheShard
+	// passthrough remembers keys whose original blob should be served directly
+	// without storing any image bytes in RAM.
+	passthrough *entryLRU[imgCacheKey, struct{}]
+	// fallback stores rendered image bytes only when Service.imageL2 is nil.
+	fallback        *byteLRU[imgCacheKey, imgCacheEntry]
 	flights         *singleflight.Group[string, []byte]
 	extMu           sync.RWMutex
 	externalResizer ExternalImageResizer
@@ -171,8 +161,8 @@ func (im *imageService) getExternalResizer() ExternalImageResizer {
 }
 
 // SetExternalResizer configures an optional external cold-path image resizer
-// invoked only on L1+L2 cache misses after the O(1) pixel-bomb header check.
-// L1 and L2 cache hits remain 100% zero-IPC in-process Go memory reads.
+// invoked only on cache misses after the O(1) pixel-bomb header check.
+// Cache hits remain 100% zero-IPC in-process Go memory reads.
 func (s *Service) SetExternalResizer(fn ExternalImageResizer) {
 	if s == nil || s.imaging == nil {
 		return
@@ -187,103 +177,18 @@ func newImageService(maxEntries int, maxBytes int64) *imageService {
 	if maxBytes <= 0 {
 		maxBytes = defaultImageCacheBytes
 	}
-	perEntries := max(maxEntries/imageCacheShards, 1)
-	perBytes := max(maxBytes/imageCacheShards, 1<<20)
-
-	svc := &imageService{
-		flights: singleflight.New[string, []byte](defaultImageFlightTimeout),
+	return &imageService{
+		passthrough: newEntryLRU[imgCacheKey, struct{}](maxEntries),
+		fallback:    newByteLRU[imgCacheKey, imgCacheEntry](maxEntries, maxBytes, false),
+		flights:     singleflight.New[string, []byte](defaultImageFlightTimeout),
 	}
-	for i := range svc.shards {
-		svc.shards[i] = imgCacheShard{
-			maxEntries: perEntries,
-			maxBytes:   perBytes,
-			lru:        list.New(),
-			items:      make(map[imgCacheKey]*list.Element, perEntries),
-		}
-	}
-	return svc
-}
-
-func (im *imageService) shardFor(k imgCacheKey) *imgCacheShard {
-	h := fnv.New32a()
-	_, _ = h.Write([]byte(k.blobKey))
-	var buf [12]byte
-	buf[0] = byte(k.maxW)
-	buf[1] = byte(k.maxW >> 8)
-	buf[2] = byte(k.maxH)
-	buf[3] = byte(k.maxH >> 8)
-	buf[4] = byte(k.quality)
-	if k.explicitFormat {
-		buf[5] = 1
-	}
-	_, _ = h.Write(buf[:6])
-	_, _ = h.Write([]byte(k.outFormat))
-	return &im.shards[h.Sum32()&(imageCacheShards-1)]
-}
-
-func (im *imageService) getL1(k imgCacheKey) (imgCacheEntry, bool) {
-	if im == nil {
-		return imgCacheEntry{}, false
-	}
-	sh := im.shardFor(k)
-	sh.mu.Lock()
-	defer sh.mu.Unlock()
-	el, ok := sh.items[k]
-	if !ok {
-		return imgCacheEntry{}, false
-	}
-	sh.lru.MoveToFront(el)
-	return *el.Value.(*imgCacheEntry), true
-}
-
-func (im *imageService) putL1(entry imgCacheEntry) {
-	if im == nil {
-		return
-	}
-	size := int64(len(entry.data))
-	sh := im.shardFor(entry.key)
-	if size > sh.maxBytes {
-		return
-	}
-	sh.mu.Lock()
-	defer sh.mu.Unlock()
-
-	if el, ok := sh.items[entry.key]; ok {
-		existing := el.Value.(*imgCacheEntry)
-		sh.curBytes -= int64(len(existing.data))
-		existing.data = entry.data
-		existing.contentType = entry.contentType
-		existing.passthrough = entry.passthrough
-		sh.curBytes += size
-		sh.lru.MoveToFront(el)
-	} else {
-		cp := entry
-		el := sh.lru.PushFront(&cp)
-		sh.items[entry.key] = el
-		sh.curBytes += size
-	}
-
-	for len(sh.items) > sh.maxEntries || sh.curBytes > sh.maxBytes {
-		back := sh.lru.Back()
-		if back == nil {
-			break
-		}
-		evict := back.Value.(*imgCacheEntry)
-		sh.lru.Remove(back)
-		delete(sh.items, evict.key)
-		sh.curBytes -= int64(len(evict.data))
-	}
-}
-
-func (im *imageService) doFlight(ctx context.Context, key string, fn func(context.Context) ([]byte, error)) ([]byte, error) {
-	return im.flights.Do(ctx, key, fn)
 }
 
 // ServeImage delivers an artwork blob, performing quantized proportional
-// downscaling and two-tier L1 LRU + L2 segcache caching with singleflight
-// deduplication. When no resize or format conversion is needed (or the source
-// is already smaller than the target bounds), it serves the original blob
-// directly via ServeBlob without upscaling.
+// downscaling and unified caching with singleflight deduplication. When no
+// resize or format conversion is needed (or the source is already smaller than
+// the target bounds), it serves the original blob directly via ServeBlob
+// without upscaling.
 func (s *Service) ServeImage(ctx context.Context, w http.ResponseWriter, r *http.Request, req ImageRequest) error {
 	qReq := QuantizeImageRequest(req)
 	if !blob.IsValidKey(qReq.BlobKey) {
@@ -309,11 +214,8 @@ func (s *Service) ServeImage(ctx context.Context, w http.ResponseWriter, r *http
 	derivedHex := deriveImageCacheHex(cacheKey)
 	etag := `"img-` + derivedHex[:24] + `"`
 
-	if entry, ok := s.imaging.getL1(cacheKey); ok {
-		if entry.passthrough {
-			return s.ServeBlob(ctx, w, r, qReq.BlobKey)
-		}
-		return writeRenderedImage(w, r, entry.data, entry.contentType, etag)
+	if _, ok := s.imaging.passthrough.Get(cacheKey); ok {
+		return s.ServeBlob(ctx, w, r, qReq.BlobKey)
 	}
 
 	compute := func(computeCtx context.Context) ([]byte, error) {
@@ -334,27 +236,27 @@ func (s *Service) ServeImage(ctx context.Context, w http.ResponseWriter, r *http
 		}
 		rendered, err = s.imageL2.GetOrCompute(ctx, segKey, compute)
 	} else {
-		rendered, err = s.imaging.doFlight(ctx, derivedHex, compute)
+		if entry, ok := s.imaging.fallback.Get(cacheKey); ok {
+			return writeRenderedImage(w, r, entry.data, entry.contentType, etag)
+		}
+		rendered, err = s.imaging.flights.Do(ctx, derivedHex, compute)
 	}
 
 	if err != nil {
 		if errors.Is(err, errImagePassthrough) {
-			s.imaging.putL1(imgCacheEntry{
-				key:         cacheKey,
-				passthrough: true,
-			})
+			s.imaging.passthrough.Put(cacheKey, struct{}{})
 			return s.ServeBlob(ctx, w, r, qReq.BlobKey)
 		}
 		return err
 	}
 
 	contentType := detectRenderedImageContentType(rendered, outFmt)
-	s.imaging.putL1(imgCacheEntry{
-		key:         cacheKey,
-		data:        rendered,
-		contentType: contentType,
-		passthrough: false,
-	})
+	if s.imageL2 == nil {
+		s.imaging.fallback.Put(cacheKey, imgCacheEntry{
+			data:        rendered,
+			contentType: contentType,
+		}, int64(len(rendered)))
+	}
 	return writeRenderedImage(w, r, rendered, contentType, etag)
 }
 

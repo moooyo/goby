@@ -1,7 +1,6 @@
 package mediaplane
 
 import (
-	"container/list"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,7 +10,6 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/moooyo/goby/internal/kernel/cmaf"
@@ -34,61 +32,26 @@ type PGSManifestResponse struct {
 	WindowURLTemplate string `json:"window_url_template"`
 }
 
-type cachedPGSManifest struct {
-	blobKey  string
-	manifest subtitle.PGSWindowManifest
-}
-
 type pgsStreamService struct {
-	mu         sync.Mutex
-	maxEnts    int
-	entries    map[string]*list.Element
-	order      *list.List
+	manifests  *entryLRU[string, subtitle.PGSWindowManifest]
 	flights    *singleflight.Group[string, subtitle.PGSWindowManifest]
 	winFlights *singleflight.Group[string, []byte]
 }
 
 func newPGSStreamService() *pgsStreamService {
 	return &pgsStreamService{
-		maxEnts:    defaultPGSManifestEnts,
-		entries:    make(map[string]*list.Element, 32),
-		order:      list.New(),
+		manifests:  newEntryLRU[string, subtitle.PGSWindowManifest](defaultPGSManifestEnts),
 		flights:    singleflight.New[string, subtitle.PGSWindowManifest](defaultPGSFlightTime),
 		winFlights: singleflight.New[string, []byte](defaultPGSFlightTime),
 	}
 }
 
 func (p *pgsStreamService) get(blobKey string) (subtitle.PGSWindowManifest, bool) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	el, ok := p.entries[blobKey]
-	if !ok {
-		return subtitle.PGSWindowManifest{}, false
-	}
-	p.order.MoveToFront(el)
-	return el.Value.(cachedPGSManifest).manifest, true
+	return p.manifests.Get(blobKey)
 }
 
 func (p *pgsStreamService) put(blobKey string, m subtitle.PGSWindowManifest) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	entry := cachedPGSManifest{blobKey: blobKey, manifest: m}
-	if el, ok := p.entries[blobKey]; ok {
-		el.Value = entry
-		p.order.MoveToFront(el)
-		return
-	}
-	el := p.order.PushFront(entry)
-	p.entries[blobKey] = el
-	for p.order.Len() > p.maxEnts {
-		back := p.order.Back()
-		if back == nil {
-			break
-		}
-		p.order.Remove(back)
-		ev := back.Value.(cachedPGSManifest)
-		delete(p.entries, ev.blobKey)
-	}
+	p.manifests.Put(blobKey, m)
 }
 
 func isPGSSubtitleCodec(codec string) bool {
