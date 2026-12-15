@@ -12,6 +12,7 @@ import (
 	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/core/media"
 	"github.com/moooyo/goby/internal/platform/blob"
+	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
@@ -25,7 +26,7 @@ func TestSubtitleExtractHandlerRunsAttachmentOnlyRestorePayload(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	q := jobs.NewMemoryQueue()
+	q := jobs.NewPGQueue(pgtest.Open(t))
 	runner := jobs.NewRunner(q, jobs.RunnerConfig{
 		NodeID:              "test-node",
 		Concurrency:         1,

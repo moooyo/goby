@@ -179,7 +179,7 @@ func TestEmbeddedSubtitleExtractionJobWithRealFFmpeg(t *testing.T) {
 		},
 	}
 	memBlobs := blob.NewMemoryStore()
-	memQueue := jobs.NewMemoryQueue()
+	memQueue := jobs.NewPGQueue(pgtest.Open(t))
 
 	node, err := NewNode(Config{
 		NodeID:       "node-sub",

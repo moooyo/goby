@@ -265,8 +265,10 @@ func TestNodeMetricsScrapeTokenStopPlaybackAndDeleteLibrary(t *testing.T) {
 		MetricsToken: "prometheus-static-token-xyz",
 		TicketSecret: strings.Repeat("m", 32),
 	}, Dependencies{
-		CatalogRepo:  catRepo,
-		LibraryAdmin: libAdmin,
+		IdentityRepo:   identity.NewPGRepository(pool),
+		PlaystateStore: playstate.NewPGStore(pool),
+		CatalogRepo:    catRepo,
+		LibraryAdmin:   libAdmin,
 	})
 	if err != nil {
 		t.Fatalf("NewNode: %v", err)
@@ -656,7 +658,9 @@ func TestPprofAuthenticationAndNodeMount(t *testing.T) {
 		LogLevel:     "info",
 		MetricsToken: "pprof-metrics-token-123",
 		TicketSecret: strings.Repeat("p", 32),
-	}, Dependencies{})
+	}, Dependencies{
+		IdentityRepo: identity.NewPGRepository(pgtest.Open(t)),
+	})
 	if err != nil {
 		t.Fatalf("NewNode: %v", err)
 	}
@@ -744,7 +748,7 @@ func TestPprofAuthenticationAndNodeMount(t *testing.T) {
 func TestNodeExtendedOpenMetricsAndEpochResetCounter(t *testing.T) {
 	ctx := context.Background()
 
-	jobQueue := jobs.NewMemoryQueue()
+	jobQueue := jobs.NewPGQueue(pgtest.Open(t))
 	if _, _, err := jobQueue.Enqueue(ctx, jobs.EnqueueRequest{
 		Kind:        jobs.KindLibraryScan,
 		ResourceKey: "library:1",

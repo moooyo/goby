@@ -14,6 +14,7 @@ import (
 
 	apiv1 "github.com/moooyo/goby/internal/api/v1"
 	"github.com/moooyo/goby/internal/core/identity"
+	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 )
 
 func TestNativeLoginRateLimitReturns429WithRetryAfter(t *testing.T) {
@@ -21,7 +22,7 @@ func TestNativeLoginRateLimitReturns429WithRetryAfter(t *testing.T) {
 	now := time.Date(2026, 12, 11, 13, 0, 0, 0, time.UTC)
 	nowFn := func() time.Time { return now }
 
-	idSvc := identity.NewService(identity.NewMemoryRepository(),
+	idSvc := identity.NewService(identity.NewPGRepository(pgtest.Open(t)),
 		identity.WithBcryptCost(bcrypt.MinCost),
 		identity.WithClock(nowFn),
 	)

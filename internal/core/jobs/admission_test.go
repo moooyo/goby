@@ -10,7 +10,7 @@ func TestRunnerClaimLimitDrainsAndRecovers(t *testing.T) {
 	var pressure atomic.Bool
 	var limit atomic.Int32
 	limit.Store(3)
-	r := NewRunner(NewMemoryQueue(), RunnerConfig{
+	r := NewRunner(nil, RunnerConfig{
 		Concurrency: 8, PlaybackPressure: pressure.Load,
 		ClaimLimit: func(int) int { return int(limit.Load()) },
 	})

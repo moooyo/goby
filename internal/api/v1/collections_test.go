@@ -21,7 +21,6 @@ import (
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
-	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 	"github.com/moooyo/goby/internal/platform/segcache"
 )
 
@@ -41,18 +40,35 @@ func setupCollectionsAPITestEnv(t *testing.T) *collectionsAPITestEnv {
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	nowFn := func() time.Time { return now }
 
-	idSvc := identity.NewService(identity.NewMemoryRepository(),
+	blobStore := blob.NewMemoryStore()
+	posterKey, _, err := blobStore.Put(ctx, bytes.NewReader(makeSyntheticPNG(t, 400, 600, color.RGBA{R: 40, G: 80, B: 140, A: 255})))
+	if err != nil {
+		t.Fatalf("put poster blob: %v", err)
+	}
+
+	catRepo := newStubCatalogRepo(t)
+	catRepo.libs[1] = catalog.LibraryView{ID: 1, Name: "Movies", Kind: catalog.LibraryKindMovie, ItemCount: 2}
+	catRepo.libs[2] = catalog.LibraryView{ID: 2, Name: "Restricted", Kind: catalog.LibraryKindMovie, ItemCount: 1}
+	catRepo.shards[1] = []catalog.ItemSummary{
+		{ID: 101, LibraryID: 1, Kind: catalog.KindMovie, Title: "Arrival", SortTitle: "arrival", ReleaseYear: 2016, PosterBlobKey: posterKey},
+		{ID: 102, LibraryID: 1, Kind: catalog.KindMovie, Title: "Dune", SortTitle: "dune", ReleaseYear: 2021},
+	}
+	catRepo.shards[2] = []catalog.ItemSummary{
+		{ID: 201, LibraryID: 2, Kind: catalog.KindMovie, Title: "Secret Film", SortTitle: "secret film", ReleaseYear: 2024},
+	}
+	catRepo.syncToPG(t)
+
+	idSvc := identity.NewService(identity.NewPGRepository(catRepo.pool),
 		identity.WithBcryptCost(bcrypt.MinCost),
 		identity.WithClock(nowFn),
 	)
 	t.Cleanup(func() { _ = idSvc.Close() })
 
-	admin, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
+	if _, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
 		Username: "admin",
 		Password: "password123",
 		Role:     identity.RoleAdmin,
-	})
-	if err != nil {
+	}); err != nil {
 		t.Fatalf("create admin: %v", err)
 	}
 	alice, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
@@ -73,27 +89,6 @@ func setupCollectionsAPITestEnv(t *testing.T) *collectionsAPITestEnv {
 	if err != nil {
 		t.Fatalf("create bob: %v", err)
 	}
-
-	blobStore := blob.NewMemoryStore()
-	posterKey, _, err := blobStore.Put(ctx, bytes.NewReader(makeSyntheticPNG(t, 400, 600, color.RGBA{R: 40, G: 80, B: 140, A: 255})))
-	if err != nil {
-		t.Fatalf("put poster blob: %v", err)
-	}
-
-	catRepo := newStubCatalogRepo(t)
-	pgtest.SeedUser(t, catRepo.pool, admin.ID, "admin", "admin")
-	pgtest.SeedUser(t, catRepo.pool, alice.ID, "alice", "user")
-	pgtest.SeedUser(t, catRepo.pool, bob.ID, "bob", "user")
-	catRepo.libs[1] = catalog.LibraryView{ID: 1, Name: "Movies", Kind: catalog.LibraryKindMovie, ItemCount: 2}
-	catRepo.libs[2] = catalog.LibraryView{ID: 2, Name: "Restricted", Kind: catalog.LibraryKindMovie, ItemCount: 1}
-	catRepo.shards[1] = []catalog.ItemSummary{
-		{ID: 101, LibraryID: 1, Kind: catalog.KindMovie, Title: "Arrival", SortTitle: "arrival", ReleaseYear: 2016, PosterBlobKey: posterKey},
-		{ID: 102, LibraryID: 1, Kind: catalog.KindMovie, Title: "Dune", SortTitle: "dune", ReleaseYear: 2021},
-	}
-	catRepo.shards[2] = []catalog.ItemSummary{
-		{ID: 201, LibraryID: 2, Kind: catalog.KindMovie, Title: "Secret Film", SortTitle: "secret film", ReleaseYear: 2024},
-	}
-	catRepo.syncToPG(t)
 	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
 	if err := catSvc.RefreshAll(ctx); err != nil {
 		t.Fatalf("RefreshAll: %v", err)

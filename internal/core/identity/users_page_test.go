@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"golang.org/x/crypto/bcrypt"
+
+	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 )
 
 type plainRepoWrapper struct {
@@ -35,7 +37,11 @@ func TestUTF8PrefixUpperBound(t *testing.T) {
 
 func TestListUsersPageCursorPaginationSearchAndFilters(t *testing.T) {
 	ctx := context.Background()
-	repo := NewMemoryRepository()
+	pool := pgtest.Open(t)
+	pgtest.SeedLibrary(t, pool, 1, "", "mixed", "")
+	pgtest.SeedLibrary(t, pool, 2, "", "mixed", "")
+	pgtest.SeedLibrary(t, pool, 3, "", "mixed", "")
+	repo := NewPGRepository(pool)
 	svc := NewService(repo, nil, WithBcryptCost(bcrypt.MinCost))
 	defer svc.Close()
 

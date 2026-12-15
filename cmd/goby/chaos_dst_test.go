@@ -173,7 +173,7 @@ func (r *chaosProgressiveChunkRunner) RunStreamFrames(
 }
 
 type chaosRecordingJobQueue struct {
-	*jobs.MemoryQueue
+	*jobs.PGQueue
 	indexMissJobs atomic.Int64
 }
 
@@ -181,7 +181,7 @@ func (q *chaosRecordingJobQueue) Enqueue(ctx context.Context, req jobs.EnqueueRe
 	if req.Kind == jobs.KindBuildMediaIndex {
 		q.indexMissJobs.Add(1)
 	}
-	return q.MemoryQueue.Enqueue(ctx, req)
+	return q.PGQueue.Enqueue(ctx, req)
 }
 
 func TestChaosDST_CorruptIndexFallbackAndConcurrentRevocations(t *testing.T) {
@@ -222,9 +222,13 @@ func TestChaosDST_CorruptIndexFallbackAndConcurrentRevocations(t *testing.T) {
 		},
 	}
 
-	idRepo := identity.NewMemoryRepository()
-	psStore := playstate.NewMemoryStore()
-	jobQueue := &chaosRecordingJobQueue{MemoryQueue: jobs.NewMemoryQueue()}
+	pool := pgtest.Open(t)
+	for i := 0; i < 6; i++ {
+		pgtest.SeedItem(t, pool, int64(5000+i), 1, "movie", "")
+	}
+	idRepo := identity.NewPGRepository(pool)
+	psStore := playstate.NewPGStore(pool)
+	jobQueue := &chaosRecordingJobQueue{PGQueue: jobs.NewPGQueue(pool)}
 
 	node, err := NewNode(Config{
 		NodeID:        "chaos-node",
@@ -653,7 +657,7 @@ func TestChaosDST_CatalogConcurrentMutationsEvictionAndHeartbeats(t *testing.T) 
 		MaxCachedUsers: 16,
 	})
 	svc := catalog.NewService(idx, repo)
-	psSvc := playstate.NewService(playstate.NewMemoryStore(), playstate.Config{
+	psSvc := playstate.NewService(playstate.NewPGStore(pool), playstate.Config{
 		NodeID:         "chaos-node",
 		MaxCachedUsers: 16,
 	})

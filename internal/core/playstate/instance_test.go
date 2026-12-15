@@ -6,12 +6,13 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 )
 
 func TestSingleInstanceAdmissionDedupAndConcurrencyCap(t *testing.T) {
 	ctx := context.Background()
-	store := NewMemoryStore()
-	svc := NewService(store, Config{NodeID: "single-1", FlushInterval: time.Hour, ActiveTTL: 30 * time.Second})
+	svc := NewService(nil, Config{NodeID: "single-1", FlushInterval: time.Hour, ActiveTTL: 30 * time.Second})
 	now := time.Unix(1_700_000_000, 0).UTC()
 
 	a, err := svc.AdmitPlayback(ctx, AdmitPlaybackRequest{
@@ -60,7 +61,10 @@ func TestSingleInstanceAdmissionDedupAndConcurrencyCap(t *testing.T) {
 
 func TestSupersededPresenterCannotOverwriteNewerProgressOrStop(t *testing.T) {
 	ctx := context.Background()
-	store := NewMemoryStore()
+	pool := pgtest.Open(t)
+	pgtest.SeedUser(t, pool, 7, "", "")
+	pgtest.SeedItem(t, pool, 42, 1, "movie", "")
+	store := NewPGStore(pool)
 	svc := NewService(store, Config{NodeID: "single-1", FlushInterval: time.Hour})
 	now := time.Unix(1_700_000_000, 0).UTC()
 
@@ -116,7 +120,10 @@ func TestSupersededPresenterCannotOverwriteNewerProgressOrStop(t *testing.T) {
 
 func TestShutdownFlushAndPostRestartResumeAndIdempotentStop(t *testing.T) {
 	ctx := context.Background()
-	store := NewMemoryStore()
+	pool := pgtest.Open(t)
+	pgtest.SeedUser(t, pool, 9, "", "")
+	pgtest.SeedItem(t, pool, 99, 1, "movie", "")
+	store := NewPGStore(pool)
 	now := time.Unix(1_700_000_000, 0).UTC()
 
 	// Process 1: admit, present, heartbeat, then gracefully Stop() (must flush dirty progress).

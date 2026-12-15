@@ -85,36 +85,10 @@ func setupTestEnv(t *testing.T) *testEnv {
 	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
 	nowFn := func() time.Time { return now }
 
-	idRepo := identity.NewMemoryRepository()
-	idSvc := identity.NewService(idRepo,
-		identity.WithBcryptCost(bcrypt.MinCost),
-		identity.WithClock(nowFn),
-	)
-	t.Cleanup(func() { _ = idSvc.Close() })
-
-	// Create normal user with access to libraries 1 and 2 (NOT library 3).
-	allowTranscode := true
-	_, err := idSvc.CreateUser(context.Background(), identity.CreateUserInput{
-		Username:         "alice",
-		Password:         "secret123",
-		Role:             identity.RoleUser,
-		AllowTranscode:   &allowTranscode,
-		AllowedLibraries: []int64{1, 2},
-	})
-	if err != nil {
-		t.Fatalf("create user alice: %v", err)
-	}
-	noTranscode := false
-	_, err = idSvc.CreateUser(context.Background(), identity.CreateUserInput{
-		Username:         "directonly",
-		Password:         "secret123",
-		Role:             identity.RoleUser,
-		AllowTranscode:   &noTranscode,
-		AllowedLibraries: []int64{1},
-	})
-	if err != nil {
-		t.Fatalf("create user directonly: %v", err)
-	}
+	catRepo := newStubCatalogRepo(t)
+	catRepo.libs[1] = catalog.LibraryView{ID: 1, Name: "Movies", Kind: catalog.LibraryKindMovie, ItemCount: 1}
+	catRepo.libs[2] = catalog.LibraryView{ID: 2, Name: "TV Shows", Kind: catalog.LibraryKindTV, ItemCount: 4}
+	catRepo.libs[3] = catalog.LibraryView{ID: 3, Name: "Restricted", Kind: catalog.LibraryKindMovie, ItemCount: 1}
 
 	movieBytes := []byte("synthetic-mp4-direct-play-payload-0123456789")
 	memStorage, err := storage.NewMemoryBackendFromMap(map[string][]byte{
@@ -143,11 +117,6 @@ func setupTestEnv(t *testing.T) *testEnv {
 	if err != nil {
 		t.Fatalf("put secret poster blob: %v", err)
 	}
-
-	catRepo := newStubCatalogRepo(t)
-	catRepo.libs[1] = catalog.LibraryView{ID: 1, Name: "Movies", Kind: catalog.LibraryKindMovie, ItemCount: 1}
-	catRepo.libs[2] = catalog.LibraryView{ID: 2, Name: "TV Shows", Kind: catalog.LibraryKindTV, ItemCount: 4}
-	catRepo.libs[3] = catalog.LibraryView{ID: 3, Name: "Restricted", Kind: catalog.LibraryKindMovie, ItemCount: 1}
 
 	movieSummary := catalog.ItemSummary{
 		ID:              101,
@@ -232,12 +201,43 @@ func setupTestEnv(t *testing.T) *testEnv {
 	}
 	catRepo.syncToPG(t)
 
+	idRepo := identity.NewPGRepository(catRepo.pool)
+	idSvc := identity.NewService(idRepo,
+		identity.WithBcryptCost(bcrypt.MinCost),
+		identity.WithClock(nowFn),
+	)
+	t.Cleanup(func() { _ = idSvc.Close() })
+
+	// Create normal user with access to libraries 1 and 2 (NOT library 3).
+	allowTranscode := true
+	_, err = idSvc.CreateUser(context.Background(), identity.CreateUserInput{
+		Username:         "alice",
+		Password:         "secret123",
+		Role:             identity.RoleUser,
+		AllowTranscode:   &allowTranscode,
+		AllowedLibraries: []int64{1, 2},
+	})
+	if err != nil {
+		t.Fatalf("create user alice: %v", err)
+	}
+	noTranscode := false
+	_, err = idSvc.CreateUser(context.Background(), identity.CreateUserInput{
+		Username:         "directonly",
+		Password:         "secret123",
+		Role:             identity.RoleUser,
+		AllowTranscode:   &noTranscode,
+		AllowedLibraries: []int64{1},
+	})
+	if err != nil {
+		t.Fatalf("create user directonly: %v", err)
+	}
+
 	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
 	if err := catSvc.RefreshAll(context.Background()); err != nil {
 		t.Fatalf("RefreshAll: %v", err)
 	}
 
-	psStore := playstate.NewMemoryStore()
+	psStore := playstate.NewPGStore(catRepo.pool)
 	psSvc := playstate.NewService(psStore, playstate.Config{NodeID: "node-test-1"})
 	psSvc.OnDelta(func(st playstate.ItemState) {
 		sum := catalog.UserItemSummary{
@@ -247,7 +247,15 @@ func setupTestEnv(t *testing.T) *testEnv {
 			Favorite:       st.Favorite,
 			LastPlayedUnix: st.LastPlayedUnix,
 		}
-		catRepo.upsertUserState(st.UserID, st.ItemID, sum)
+		if st.PartialProgress {
+			_ = psStore.UpsertProgressBatch(context.Background(), []playstate.ProgressDelta{{
+				UserID:         st.UserID,
+				ItemID:         st.ItemID,
+				PlaybackID:     st.ActivePlaybackID,
+				PositionMS:     st.PositionMS,
+				LastPlayedUnix: st.LastPlayedUnix,
+			}})
+		}
 		catSvc.ApplyPlaystate(st.UserID, st.ItemID, sum)
 	})
 
@@ -875,24 +883,6 @@ func TestPlaybackSessionGridInterlacedAndFontURLs(t *testing.T) {
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	nowFn := func() time.Time { return now }
 
-	idSvc := identity.NewService(identity.NewMemoryRepository(),
-		identity.WithBcryptCost(bcrypt.MinCost),
-		identity.WithClock(nowFn),
-	)
-	t.Cleanup(func() { _ = idSvc.Close() })
-
-	allowTC := true
-	_, err := idSvc.CreateUser(context.Background(), identity.CreateUserInput{
-		Username:         "viewer",
-		Password:         "secret123",
-		Role:             identity.RoleUser,
-		AllowTranscode:   &allowTC,
-		AllowedLibraries: []int64{1},
-	})
-	if err != nil {
-		t.Fatalf("CreateUser: %v", err)
-	}
-
 	blobStore := blob.NewMemoryStore()
 	fontBytes1 := []byte{0x00, 0x01, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04} // TTF magic
 	fontKey1, _, err := blobStore.Put(context.Background(), bytes.NewReader(fontBytes1))
@@ -957,6 +947,23 @@ func TestPlaybackSessionGridInterlacedAndFontURLs(t *testing.T) {
 	}
 
 	catRepo.syncToPG(t)
+
+	idSvc := identity.NewService(identity.NewPGRepository(catRepo.pool),
+		identity.WithBcryptCost(bcrypt.MinCost),
+		identity.WithClock(nowFn),
+	)
+	t.Cleanup(func() { _ = idSvc.Close() })
+
+	allowTC := true
+	if _, err := idSvc.CreateUser(context.Background(), identity.CreateUserInput{
+		Username:         "viewer",
+		Password:         "secret123",
+		Role:             identity.RoleUser,
+		AllowTranscode:   &allowTC,
+		AllowedLibraries: []int64{1},
+	}); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
 
 	catIdx := catalog.NewIndex(catalog.IndexConfig{MaxMemoryBytes: 8 << 20})
 	catSvc := catalog.NewService(catIdx, catRepo)
@@ -1056,22 +1063,6 @@ func TestPlaybackSessionPerTrackSubtitleFontURLs(t *testing.T) {
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	nowFn := func() time.Time { return now }
 
-	idSvc := identity.NewService(identity.NewMemoryRepository(),
-		identity.WithBcryptCost(bcrypt.MinCost),
-		identity.WithClock(nowFn),
-	)
-	t.Cleanup(func() { _ = idSvc.Close() })
-
-	_, err := idSvc.CreateUser(context.Background(), identity.CreateUserInput{
-		Username:         "animefan",
-		Password:         "anime-password-123",
-		Role:             identity.RoleAdmin,
-		AllowedLibraries: []int64{1},
-	})
-	if err != nil {
-		t.Fatalf("CreateUser: %v", err)
-	}
-
 	blobStore := blob.NewMemoryStore()
 	assCHS := "[V4+ Styles]\nFormat: Name, Fontname\nStyle: Default,SubFont\n[Events]\nFormat: Style, Text\nDialogue: Default,字幕测试\n"
 	assKey, _, err := blobStore.Put(context.Background(), strings.NewReader(assCHS))
@@ -1115,6 +1106,21 @@ func TestPlaybackSessionPerTrackSubtitleFontURLs(t *testing.T) {
 		}},
 	}
 	catRepo.syncToPG(t)
+
+	idSvc := identity.NewService(identity.NewPGRepository(catRepo.pool),
+		identity.WithBcryptCost(bcrypt.MinCost),
+		identity.WithClock(nowFn),
+	)
+	t.Cleanup(func() { _ = idSvc.Close() })
+
+	if _, err := idSvc.CreateUser(context.Background(), identity.CreateUserInput{
+		Username:         "animefan",
+		Password:         "anime-password-123",
+		Role:             identity.RoleAdmin,
+		AllowedLibraries: []int64{1},
+	}); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
 
 	catIdx := catalog.NewIndex(catalog.IndexConfig{MaxMemoryBytes: 8 << 20})
 	catSvc := catalog.NewService(catIdx, catRepo)
@@ -1306,24 +1312,6 @@ func TestCreatePlaybackSessionPlayableSegmentsWindowTicket(t *testing.T) {
 	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
 	nowFn := func() time.Time { return now }
 
-	idSvc := identity.NewService(identity.NewMemoryRepository(), identity.WithBcryptCost(bcrypt.MinCost), identity.WithClock(nowFn))
-	defer func() { _ = idSvc.Close() }()
-
-	allowTC := true
-	if _, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
-		Username:         "viewer",
-		Password:         "secret123",
-		Role:             identity.RoleUser,
-		AllowTranscode:   &allowTC,
-		AllowedLibraries: []int64{1},
-	}); err != nil {
-		t.Fatalf("CreateUser: %v", err)
-	}
-	userTok, _, err := idSvc.Authenticate(ctx, "viewer", "secret123", "Web", "dev1", "native", time.Hour)
-	if err != nil {
-		t.Fatalf("Authenticate: %v", err)
-	}
-
 	// Seed a multi-episode physical file where Episode 2 maps to [30000ms, 60000ms)
 	// of a 60s physical MP4 asset.
 	const ep2ItemID int64 = 8202
@@ -1353,6 +1341,24 @@ func TestCreatePlaybackSessionPlayableSegmentsWindowTicket(t *testing.T) {
 		}},
 	}
 	catRepo.syncToPG(t)
+
+	idSvc := identity.NewService(identity.NewPGRepository(catRepo.pool), identity.WithBcryptCost(bcrypt.MinCost), identity.WithClock(nowFn))
+	defer func() { _ = idSvc.Close() }()
+
+	allowTC := true
+	if _, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
+		Username:         "viewer",
+		Password:         "secret123",
+		Role:             identity.RoleUser,
+		AllowTranscode:   &allowTC,
+		AllowedLibraries: []int64{1},
+	}); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	userTok, _, err := idSvc.Authenticate(ctx, "viewer", "secret123", "Web", "dev1", "native", time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate: %v", err)
+	}
 	catSvc := catalog.NewService(catalog.NewIndex(catalog.IndexConfig{MaxMemoryBytes: 8 << 20}), catRepo)
 	if err := catSvc.RefreshAll(ctx); err != nil {
 		t.Fatalf("RefreshAll: %v", err)

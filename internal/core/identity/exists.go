@@ -23,19 +23,12 @@ func (r *PGRepository) HasAnyUser(ctx context.Context) (bool, error) {
 	return exists, nil
 }
 
-// HasAnyUser reports whether at least one user exists in memory.
-func (r *MemoryRepository) HasAnyUser(_ context.Context) (bool, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return len(r.usersByID) > 0, nil
-}
-
 // HasAnyUser reports whether at least one user exists. When the underlying
 // Repository implements UserExistenceChecker, it executes a lightweight O(1)
 // existence probe instead of scanning all users.
 func (s *Service) HasAnyUser(ctx context.Context) (bool, error) {
 	if s == nil || s.repo == nil {
-		return false, errors.New("identity: nil repository")
+		return false, errNilRepository
 	}
 	if checker, ok := s.repo.(UserExistenceChecker); ok {
 		return checker.HasAnyUser(ctx)
@@ -49,6 +42,9 @@ func (s *Service) HasAnyUser(ctx context.Context) (bool, error) {
 
 // CountUsers provides a recovery baseline without loading account records or grants.
 func (s *Service) CountUsers(ctx context.Context) (int, error) {
+	if s == nil || s.repo == nil {
+		return 0, errNilRepository
+	}
 	if counter, ok := s.repo.(interface {
 		CountUsers(context.Context) (int, error)
 	}); ok {
@@ -59,13 +55,10 @@ func (s *Service) CountUsers(ctx context.Context) (int, error) {
 }
 
 func (r *PGRepository) CountUsers(ctx context.Context) (int, error) {
+	if r == nil || r.pool == nil {
+		return 0, errors.New("identity: nil pg pool")
+	}
 	var count int
 	err := r.pool.QueryRow(ctx, `SELECT count(*) FROM users`).Scan(&count)
 	return count, err
-}
-
-func (r *MemoryRepository) CountUsers(context.Context) (int, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return len(r.usersByID), nil
 }

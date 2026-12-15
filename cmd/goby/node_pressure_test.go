@@ -7,6 +7,7 @@ import (
 
 	"github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/core/jobs"
+	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 )
 
 // Saturate a real scheduler with a blocked producer. Its pressure signal must
@@ -15,7 +16,7 @@ func TestNodePlaybackPressureGatesBackgroundClaims(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	producer := &blockingRunner{block: make(chan struct{})}
-	q := jobs.NewMemoryQueue()
+	q := jobs.NewPGQueue(pgtest.Open(t))
 	n, err := NewNode(Config{NodeID: "pressure", TicketSecret: testTicketSecret, SegCacheMaxMB: 16}, Dependencies{
 		TranscodeRunner: producer, JobQueue: q, JobsConfig: jobs.RunnerConfig{Concurrency: 3},
 		SchedulerConfig: compute.SchedulerConfig{MaxPoolSlots: 1, IdleTimeout: -1, SeekDebounce: -1},

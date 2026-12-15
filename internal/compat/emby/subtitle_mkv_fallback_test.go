@@ -210,21 +210,6 @@ func TestEmbySubtitleOnTheFlyMKVFallbackWhenBlobKeyEmpty(t *testing.T) {
 		t.Fatalf("mediaplane.NewService: %v", err)
 	}
 
-	idSvc := identity.NewService(identity.NewMemoryRepository(), identity.WithBcryptCost(4))
-	defer func() { _ = idSvc.Close() }()
-	if _, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
-		Username:         "viewer",
-		Password:         "pass1234",
-		Role:             identity.RoleUser,
-		AllowedLibraries: []int64{1},
-	}); err != nil {
-		t.Fatalf("CreateUser: %v", err)
-	}
-	tok, _, err := idSvc.Authenticate(ctx, "viewer", "pass1234", "emby-test", "dev", "emby", 0)
-	if err != nil {
-		t.Fatalf("Authenticate: %v", err)
-	}
-
 	summary := catalog.ItemSummary{ID: 901, LibraryID: 1, Kind: "movie", Title: "Sub Test"}
 	catRepo := (&testCatalogRepo{
 		shards: map[int64]testLibraryData{
@@ -256,6 +241,21 @@ func TestEmbySubtitleOnTheFlyMKVFallbackWhenBlobKeyEmpty(t *testing.T) {
 	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
 	if err := catSvc.RefreshAll(ctx); err != nil {
 		t.Fatalf("RefreshAll: %v", err)
+	}
+
+	idSvc := identity.NewService(identity.NewPGRepository(catRepo.pool), identity.WithBcryptCost(4))
+	defer func() { _ = idSvc.Close() }()
+	if _, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
+		Username:         "viewer",
+		Password:         "pass1234",
+		Role:             identity.RoleUser,
+		AllowedLibraries: []int64{1},
+	}); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	tok, _, err := idSvc.Authenticate(ctx, "viewer", "pass1234", "emby-test", "dev", "emby", 0)
+	if err != nil {
+		t.Fatalf("Authenticate: %v", err)
 	}
 	adapter := NewAdapter(Config{
 		Catalog:    catSvc,

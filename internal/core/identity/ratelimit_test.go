@@ -9,20 +9,23 @@ import (
 	"time"
 
 	"golang.org/x/crypto/bcrypt"
+
+	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 )
 
 type trackingTouchRepo struct {
-	*MemoryRepository
+	*PGRepository
 	blockCh    chan struct{}
 	touchCalls atomic.Int64
 	mu         sync.Mutex
 	touchedAt  map[int64]time.Time
 }
 
-func newTrackingTouchRepo(block bool) *trackingTouchRepo {
+func newTrackingTouchRepo(t *testing.T, block bool) *trackingTouchRepo {
+	t.Helper()
 	r := &trackingTouchRepo{
-		MemoryRepository: NewMemoryRepository(),
-		touchedAt:        make(map[int64]time.Time),
+		PGRepository: NewPGRepository(pgtest.Open(t)),
+		touchedAt:    make(map[int64]time.Time),
 	}
 	if block {
 		r.blockCh = make(chan struct{})
@@ -42,7 +45,24 @@ func (r *trackingTouchRepo) TouchSession(ctx context.Context, sessionID int64, s
 	r.mu.Lock()
 	r.touchedAt[sessionID] = seenAt
 	r.mu.Unlock()
-	return r.MemoryRepository.TouchSession(ctx, sessionID, seenAt)
+	return r.PGRepository.TouchSession(ctx, sessionID, seenAt)
+}
+
+func (r *trackingTouchRepo) TouchSessionsBatch(ctx context.Context, touches map[int64]time.Time) error {
+	if r.blockCh != nil {
+		select {
+		case <-r.blockCh:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	r.touchCalls.Add(1)
+	r.mu.Lock()
+	for sid, seenAt := range touches {
+		r.touchedAt[sid] = seenAt
+	}
+	r.mu.Unlock()
+	return r.PGRepository.TouchSessionsBatch(ctx, touches)
 }
 
 func TestResolveTokenAsyncCoalescedTouchNeverBlocksAndFlushesOnClose(t *testing.T) {
@@ -61,7 +81,7 @@ func TestResolveTokenAsyncCoalescedTouchNeverBlocksAndFlushesOnClose(t *testing.
 	}
 
 	// blockCh stays closed/open: while open, any synchronous TouchSession call would hang.
-	repo := newTrackingTouchRepo(true)
+	repo := newTrackingTouchRepo(t, true)
 	svc := NewService(repo, nil, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
 
 	if _, err := svc.CreateUser(ctx, CreateUserInput{
@@ -124,7 +144,7 @@ func TestStartPruneLoopPeriodicallyFlushesTouches(t *testing.T) {
 		defer clockMu.Unlock()
 		return now
 	}
-	repo := newTrackingTouchRepo(false)
+	repo := newTrackingTouchRepo(t, false)
 	svc := NewService(repo, nil,
 		WithBcryptCost(bcrypt.MinCost),
 		WithClock(clock),

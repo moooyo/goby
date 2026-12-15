@@ -32,6 +32,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/probe"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
+	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
@@ -456,7 +457,7 @@ func TestJobHandlersPrefixScanSmallDeltaAndSubtitleDeltaItemID(t *testing.T) {
 	catRepo := &countingCatalogRepo{}
 	catIdx := catalog.NewIndex(catalog.IndexConfig{})
 	catSvc := catalog.NewService(catIdx, catRepo)
-	q := jobs.NewMemoryQueue()
+	q := jobs.NewPGQueue(pgtest.Open(t))
 	runner := jobs.NewRunner(q, jobs.RunnerConfig{
 		NodeID:           "test-worker",
 		Concurrency:      1,
@@ -685,7 +686,7 @@ func TestBuildMediaIndexJobOnMissSelfHealBlobGCAndColdNode(t *testing.T) {
 	}
 
 	blobStore := blob.NewMemoryStore()
-	jobQueue := jobs.NewMemoryQueue()
+	jobQueue := jobs.NewPGQueue(pgtest.Open(t))
 
 	now := time.Now().UTC()
 	nowMu := sync.Mutex{}
@@ -859,7 +860,7 @@ func TestMediaAnalysisJobGeneratesBIFAndChapterMarkers(t *testing.T) {
 
 	helperScript := writeNodeJobsFakeBGHelperScript(t, "")
 	blobStore := blob.NewMemoryStore()
-	jobQueue := jobs.NewMemoryQueue()
+	jobQueue := jobs.NewPGQueue(pgtest.Open(t))
 	attAndMarkerStore := &memEmbeddedSubtitleAndAttachmentStore{}
 
 	node, err := NewNode(Config{

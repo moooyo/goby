@@ -66,24 +66,6 @@ func TestEmbyPlaybackInfoDirectRangeIsStatelessAndSubtitleSkipsUserState(t *test
 	now := time.Unix(1_730_000_000, 0).UTC()
 	clock := func() time.Time { return now }
 
-	idSvc := identity.NewService(identity.NewMemoryRepository(), identity.WithBcryptCost(4), identity.WithClock(clock))
-	t.Cleanup(func() { _ = idSvc.Close() })
-
-	allowTC := true
-	if _, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
-		Username:         "viewer",
-		Password:         "secret123",
-		Role:             identity.RoleUser,
-		AllowTranscode:   &allowTC,
-		AllowedLibraries: []int64{3},
-	}); err != nil {
-		t.Fatalf("CreateUser: %v", err)
-	}
-	embyTok, _, err := idSvc.Authenticate(ctx, "viewer", "secret123", "Infuse", "dev-1", "emby", time.Hour)
-	if err != nil {
-		t.Fatalf("Authenticate: %v", err)
-	}
-
 	payload := bytes.Repeat([]byte("emby-direct-bytes-"), 128)
 	backend, err := storage.NewMemoryBackendFromMap(map[string][]byte{
 		"Movies/Dune.mp4": payload,
@@ -143,6 +125,24 @@ func TestEmbyPlaybackInfoDirectRangeIsStatelessAndSubtitleSkipsUserState(t *test
 	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
 	if err := catSvc.RefreshAll(ctx); err != nil {
 		t.Fatalf("RefreshAll: %v", err)
+	}
+
+	idSvc := identity.NewService(identity.NewPGRepository(baseRepo.pool), identity.WithBcryptCost(4), identity.WithClock(clock))
+	t.Cleanup(func() { _ = idSvc.Close() })
+
+	allowTC := true
+	if _, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
+		Username:         "viewer",
+		Password:         "secret123",
+		Role:             identity.RoleUser,
+		AllowTranscode:   &allowTC,
+		AllowedLibraries: []int64{3},
+	}); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	embyTok, _, err := idSvc.Authenticate(ctx, "viewer", "secret123", "Infuse", "dev-1", "emby", time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate: %v", err)
 	}
 
 	ring, err := ticket.ParseKeyRing("", strings.Repeat("e", 32))

@@ -24,6 +24,7 @@ import (
 	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/core/media"
 	"github.com/moooyo/goby/internal/core/metadata"
+	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/metacodec"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/blob"
@@ -161,7 +162,7 @@ func TestNodeSplitBlobPersistenceRouting(t *testing.T) {
 
 	curatorStore := &splitBlobCuratorStore{}
 	subStore := &splitBlobSubStore{}
-	jobQueue := jobs.NewMemoryQueue()
+	jobQueue := jobs.NewPGQueue(pool)
 
 	node, err := NewNode(Config{
 		NodeID:        "node-split-blobs",
@@ -170,7 +171,9 @@ func TestNodeSplitBlobPersistenceRouting(t *testing.T) {
 	}, Dependencies{
 		CustomBlobs:           customBlobs,
 		Blobs:                 derivedBlobs,
+		IdentityRepo:          identity.NewPGRepository(pool),
 		IdentityOpts:          []identity.Option{identity.WithBcryptCost(bcrypt.MinCost)},
+		PlaystateStore:        playstate.NewPGStore(pool),
 		CatalogRepo:           catFixture,
 		MetadataRepo:          metaRepo,
 		CuratorStore:          curatorStore,

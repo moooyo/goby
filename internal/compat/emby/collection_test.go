@@ -37,7 +37,20 @@ func setupEmbyCollectionTestEnv(t *testing.T) *embyColTestEnv {
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	nowFn := func() time.Time { return now }
 
-	idSvc := identity.NewService(identity.NewMemoryRepository(),
+	pool := pgtest.Open(t)
+	pgtest.SeedLibrary(t, pool, 1, "Movies", "movie", "/media/movies")
+	pgtest.SeedLibrary(t, pool, 2, "Restricted", "movie", "/media/restricted")
+	pgtest.SeedItem(t, pool, 1, 1, "movie", "Arrival")
+	pgtest.SeedItem(t, pool, 2, 1, "movie", "Dune")
+	pgtest.SeedItem(t, pool, 3, 2, "movie", "Top Secret")
+	if _, err := pool.Exec(ctx, `
+		UPDATE catalog_items SET release_year = 2016 WHERE id = 1;
+		UPDATE catalog_items SET release_year = 2021 WHERE id = 2;
+		UPDATE catalog_items SET release_year = 2025 WHERE id = 3;`); err != nil {
+		t.Fatalf("seed release years: %v", err)
+	}
+
+	idSvc := identity.NewService(identity.NewPGRepository(pool),
 		identity.WithBcryptCost(bcrypt.MinCost),
 		identity.WithClock(nowFn),
 	)
@@ -68,22 +81,6 @@ func setupEmbyCollectionTestEnv(t *testing.T) *embyColTestEnv {
 	})
 	if err != nil {
 		t.Fatalf("create bob: %v", err)
-	}
-
-	pool := pgtest.Open(t)
-	pgtest.SeedUser(t, pool, admin.ID, "admin", "admin")
-	pgtest.SeedUser(t, pool, alice.ID, "alice", "user")
-	pgtest.SeedUser(t, pool, bob.ID, "bob", "user")
-	pgtest.SeedLibrary(t, pool, 1, "Movies", "movie", "/media/movies")
-	pgtest.SeedLibrary(t, pool, 2, "Restricted", "movie", "/media/restricted")
-	pgtest.SeedItem(t, pool, 1, 1, "movie", "Arrival")
-	pgtest.SeedItem(t, pool, 2, 1, "movie", "Dune")
-	pgtest.SeedItem(t, pool, 3, 2, "movie", "Top Secret")
-	if _, err := pool.Exec(ctx, `
-		UPDATE catalog_items SET release_year = 2016 WHERE id = 1;
-		UPDATE catalog_items SET release_year = 2021 WHERE id = 2;
-		UPDATE catalog_items SET release_year = 2025 WHERE id = 3;`); err != nil {
-		t.Fatalf("seed release years: %v", err)
 	}
 	catRepo := catalog.NewPGRepository(pool)
 	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)

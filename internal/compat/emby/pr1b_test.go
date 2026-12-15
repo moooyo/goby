@@ -27,41 +27,6 @@ func TestEmbyTrickplayBIFAndDirectDownloadRoutes(t *testing.T) {
 	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
 
-	idRepo := identity.NewMemoryRepository()
-	idSvc := identity.NewService(idRepo, identity.WithBcryptCost(4), identity.WithClock(clock))
-	t.Cleanup(func() { _ = idSvc.Close() })
-
-	allowTC := true
-	if _, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
-		Username:         "downloader",
-		Password:         "pass123",
-		Role:             identity.RoleUser,
-		AllowTranscode:   &allowTC,
-		AllowDownload:    true,
-		AllowedLibraries: []int64{1},
-	}); err != nil {
-		t.Fatalf("CreateUser downloader: %v", err)
-	}
-	if _, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
-		Username:         "nodownload",
-		Password:         "pass123",
-		Role:             identity.RoleUser,
-		AllowTranscode:   &allowTC,
-		AllowDownload:    false,
-		AllowedLibraries: []int64{1},
-	}); err != nil {
-		t.Fatalf("CreateUser nodownload: %v", err)
-	}
-
-	dlTok, dlPrincipal, err := idSvc.Authenticate(ctx, "downloader", "pass123", "Infuse", "dev-dl", "emby", 0)
-	if err != nil {
-		t.Fatalf("auth downloader: %v", err)
-	}
-	noDLTok, _, err := idSvc.Authenticate(ctx, "nodownload", "pass123", "Web", "dev-nodl", "emby", 0)
-	if err != nil {
-		t.Fatalf("auth nodownload: %v", err)
-	}
-
 	// Build a valid BIF v0 archive and store it in BlobStore.
 	var bifBuf bytes.Buffer
 	if err := bif.Encode(&bifBuf, 10_000, [][]byte{
@@ -138,6 +103,41 @@ func TestEmbyTrickplayBIFAndDirectDownloadRoutes(t *testing.T) {
 	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
 	if err := catSvc.RefreshAll(ctx); err != nil {
 		t.Fatalf("RefreshAll: %v", err)
+	}
+
+	idRepo := identity.NewPGRepository(catRepo.pool)
+	idSvc := identity.NewService(idRepo, identity.WithBcryptCost(4), identity.WithClock(clock))
+	t.Cleanup(func() { _ = idSvc.Close() })
+
+	allowTC := true
+	if _, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
+		Username:         "downloader",
+		Password:         "pass123",
+		Role:             identity.RoleUser,
+		AllowTranscode:   &allowTC,
+		AllowDownload:    true,
+		AllowedLibraries: []int64{1},
+	}); err != nil {
+		t.Fatalf("CreateUser downloader: %v", err)
+	}
+	if _, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
+		Username:         "nodownload",
+		Password:         "pass123",
+		Role:             identity.RoleUser,
+		AllowTranscode:   &allowTC,
+		AllowDownload:    false,
+		AllowedLibraries: []int64{1},
+	}); err != nil {
+		t.Fatalf("CreateUser nodownload: %v", err)
+	}
+
+	dlTok, dlPrincipal, err := idSvc.Authenticate(ctx, "downloader", "pass123", "Infuse", "dev-dl", "emby", 0)
+	if err != nil {
+		t.Fatalf("auth downloader: %v", err)
+	}
+	noDLTok, _, err := idSvc.Authenticate(ctx, "nodownload", "pass123", "Web", "dev-nodl", "emby", 0)
+	if err != nil {
+		t.Fatalf("auth nodownload: %v", err)
 	}
 
 	signer, err := ticket.NewSigner(ticket.KeyRing{
@@ -363,25 +363,6 @@ func TestEmbyTrickplayBIFRejectsStalePolicyVersionAndNilIdentity(t *testing.T) {
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
 
-	idRepo := identity.NewMemoryRepository()
-	idSvc := identity.NewService(idRepo, identity.WithBcryptCost(4), identity.WithClock(clock))
-	t.Cleanup(func() { _ = idSvc.Close() })
-
-	allowTC := true
-	if _, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
-		Username:         "alice",
-		Password:         "pass123",
-		Role:             identity.RoleUser,
-		AllowTranscode:   &allowTC,
-		AllowedLibraries: []int64{1},
-	}); err != nil {
-		t.Fatalf("CreateUser: %v", err)
-	}
-	_, principal, err := idSvc.Authenticate(ctx, "alice", "pass123", "Infuse", "dev-1", "emby", 0)
-	if err != nil {
-		t.Fatalf("Authenticate: %v", err)
-	}
-
 	var bifBuf bytes.Buffer
 	if err := bif.Encode(&bifBuf, 10_000, [][]byte{{0xFF, 0xD8, 0xFF, 0xD9}}); err != nil {
 		t.Fatalf("bif.Encode: %v", err)
@@ -425,6 +406,25 @@ func TestEmbyTrickplayBIFRejectsStalePolicyVersionAndNilIdentity(t *testing.T) {
 	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
 	if err := catSvc.RefreshAll(ctx); err != nil {
 		t.Fatalf("RefreshAll: %v", err)
+	}
+
+	idRepo := identity.NewPGRepository(catRepo.pool)
+	idSvc := identity.NewService(idRepo, identity.WithBcryptCost(4), identity.WithClock(clock))
+	t.Cleanup(func() { _ = idSvc.Close() })
+
+	allowTC := true
+	if _, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
+		Username:         "alice",
+		Password:         "pass123",
+		Role:             identity.RoleUser,
+		AllowTranscode:   &allowTC,
+		AllowedLibraries: []int64{1},
+	}); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	_, principal, err := idSvc.Authenticate(ctx, "alice", "pass123", "Infuse", "dev-1", "emby", 0)
+	if err != nil {
+		t.Fatalf("Authenticate: %v", err)
 	}
 
 	signer, err := ticket.NewSigner(ticket.KeyRing{

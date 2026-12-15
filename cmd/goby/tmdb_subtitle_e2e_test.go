@@ -23,6 +23,7 @@ import (
 	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/core/media"
 	"github.com/moooyo/goby/internal/core/metadata"
+	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/idcodec"
 	"github.com/moooyo/goby/internal/kernel/metacodec"
 	"github.com/moooyo/goby/internal/platform/blob"
@@ -218,7 +219,7 @@ func TestNodeAutoTMDBFallbackAndExternalSubtitleDeliveryE2E(t *testing.T) {
 	}
 
 	memBlobs := blob.NewMemoryStore()
-	memQueue := jobs.NewMemoryQueue()
+	memQueue := jobs.NewPGQueue(pool)
 
 	node, err := NewNode(Config{
 		NodeID:           "node-e2e",
@@ -230,7 +231,9 @@ func TestNodeAutoTMDBFallbackAndExternalSubtitleDeliveryE2E(t *testing.T) {
 		TMDBImageBaseURL: tmdbSrv.URL + "/img",
 	}, Dependencies{
 		Blobs:                 memBlobs,
+		IdentityRepo:          identity.NewPGRepository(pool),
 		IdentityOpts:          []identity.Option{identity.WithBcryptCost(bcrypt.MinCost)},
+		PlaystateStore:        playstate.NewPGStore(pool),
 		CatalogRepo:           fixture,
 		MetadataRepo:          metaRepo,
 		JobQueue:              memQueue,

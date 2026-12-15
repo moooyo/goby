@@ -490,7 +490,10 @@ func TestConfigAndNodeWireMetadataProvidersEndToEnd(t *testing.T) {
 	pgtest.SeedItem(t, pool, 101, 1, "movie", "Original")
 	metaRepo := metadata.NewPGRepository(pool)
 	ctx := context.Background()
-	node, err := NewNode(cfg, Dependencies{MetadataRepo: metaRepo})
+	node, err := NewNode(cfg, Dependencies{
+		IdentityRepo: identity.NewPGRepository(pool),
+		MetadataRepo: metaRepo,
+	})
 	if err != nil {
 		t.Fatalf("NewNode: %v", err)
 	}

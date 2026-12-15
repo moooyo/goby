@@ -178,8 +178,12 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	segments := segStack.Store
 
 	identityRepo := deps.IdentityRepo
-	if identityRepo == nil {
-		identityRepo = identity.NewMemoryRepository()
+	if identityRepo == nil && deps.Pools != nil && deps.Pools.Foreground != nil {
+		if deps.Pools.Background != nil {
+			identityRepo = identity.NewPGRepositoryWithMaintenance(deps.Pools.Foreground, deps.Pools.Background)
+		} else {
+			identityRepo = identity.NewPGRepository(deps.Pools.Foreground)
+		}
 	}
 	idOpts := append([]identity.Option{identity.WithClock(nowFn)}, deps.IdentityOpts...)
 	identitySvc := identity.NewService(identityRepo, idOpts...)
@@ -224,8 +228,8 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	collectionsSvc.SetClock(nowFn)
 
 	psStore := deps.PlaystateStore
-	if psStore == nil {
-		psStore = playstate.NewMemoryStore()
+	if psStore == nil && deps.Pools != nil && deps.Pools.Foreground != nil {
+		psStore = playstate.NewPGStoreWithMaintenance(deps.Pools.Foreground, deps.Pools.Background)
 	}
 	psCfg := deps.PlaystateConfig
 	if psCfg.NodeID == "" {
@@ -319,8 +323,12 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	})
 
 	jobQueue := deps.JobQueue
-	if jobQueue == nil {
-		jobQueue = jobs.NewMemoryQueue()
+	if jobQueue == nil && deps.Pools != nil {
+		if deps.Pools.Background != nil {
+			jobQueue = jobs.NewPGQueue(deps.Pools.Background)
+		} else if deps.Pools.Foreground != nil {
+			jobQueue = jobs.NewPGQueue(deps.Pools.Foreground)
+		}
 	}
 	mediaProber := deps.Prober
 	if helperRT.BackgroundCPUPool != nil {

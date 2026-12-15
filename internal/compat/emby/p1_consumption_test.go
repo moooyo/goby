@@ -74,34 +74,6 @@ func TestEmbyP1ConsumptionGapsAndMaxActiveSessions(t *testing.T) {
 	now := time.Date(2026, 12, 11, 14, 0, 0, 0, time.UTC)
 	nowFn := func() time.Time { return now }
 
-	// Identity with MaxActiveSessions=1 (for concurrency enforcement test).
-	idSvc := identity.NewService(identity.NewMemoryRepository(),
-		identity.WithBcryptCost(4),
-		identity.WithClock(nowFn),
-	)
-	defer idSvc.Close()
-
-	u, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
-		Username:          "listener",
-		Password:          "secret-pw",
-		Role:              identity.RoleUser,
-		AllowedLibraries:  []int64{1, 2},
-		MaxActiveSessions: 1,
-	})
-	if err != nil {
-		t.Fatalf("CreateUser: %v", err)
-	}
-
-	tok1, sess1, err := idSvc.Authenticate(ctx, "listener", "secret-pw", "Web", "dev-1", "emby", 0)
-	if err != nil {
-		t.Fatalf("Authenticate #1: %v", err)
-	}
-	// Second login must succeed even though MaxActiveSessions=1 (enforced on playback, not login).
-	tok2, _, err := idSvc.Authenticate(ctx, "listener", "secret-pw", "TV", "dev-2", "emby", 0)
-	if err != nil {
-		t.Fatalf("Authenticate #2 should succeed: %v", err)
-	}
-
 	// Blob store with actor portrait PNG.
 	blobStore := blob.NewMemoryStore()
 	portraitPNG := encodeTestPNG(t)
@@ -228,7 +200,35 @@ func TestEmbyP1ConsumptionGapsAndMaxActiveSessions(t *testing.T) {
 		t.Fatalf("RefreshAll: %v", err)
 	}
 
-	psSvc := playstate.NewService(playstate.NewMemoryStore(), playstate.Config{NodeID: "emby-p1"})
+	// Identity with MaxActiveSessions=1 (for concurrency enforcement test).
+	idSvc := identity.NewService(identity.NewPGRepository(baseRepo.pool),
+		identity.WithBcryptCost(4),
+		identity.WithClock(nowFn),
+	)
+	defer idSvc.Close()
+
+	u, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
+		Username:          "listener",
+		Password:          "secret-pw",
+		Role:              identity.RoleUser,
+		AllowedLibraries:  []int64{1, 2},
+		MaxActiveSessions: 1,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+
+	tok1, sess1, err := idSvc.Authenticate(ctx, "listener", "secret-pw", "Web", "dev-1", "emby", 0)
+	if err != nil {
+		t.Fatalf("Authenticate #1: %v", err)
+	}
+	// Second login must succeed even though MaxActiveSessions=1 (enforced on playback, not login).
+	tok2, _, err := idSvc.Authenticate(ctx, "listener", "secret-pw", "TV", "dev-2", "emby", 0)
+	if err != nil {
+		t.Fatalf("Authenticate #2 should succeed: %v", err)
+	}
+
+	psSvc := playstate.NewService(playstate.NewPGStore(baseRepo.pool), playstate.Config{NodeID: "emby-p1"})
 
 	signer, err := ticket.NewSigner(ticket.KeyRing{
 		ActiveEpoch: 1,

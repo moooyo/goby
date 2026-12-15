@@ -16,6 +16,7 @@ import (
 
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/jobs"
+	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 )
 
 type memLibraryAdmin struct {
@@ -88,9 +89,12 @@ func (m *memLibraryAdmin) DeleteLibrary(_ context.Context, libraryID int64) erro
 }
 
 func TestFirstRunSetupConcurrencyAndLibraries(t *testing.T) {
-	idRepo := identity.NewMemoryRepository()
+	pool := pgtest.Open(t)
+	pgtest.SeedLibrary(t, pool, 1, "Movies", "movie", "/media")
+	idRepo := identity.NewPGRepository(pool)
 	idSvc := identity.NewService(idRepo)
-	jobQ := jobs.NewMemoryQueue()
+	t.Cleanup(func() { _ = idSvc.Close() })
+	jobQ := jobs.NewPGQueue(pool)
 	jobRunner := jobs.NewRunner(jobQ, jobs.RunnerConfig{NodeID: "test-node"})
 	libAdmin := &memLibraryAdmin{}
 
@@ -199,19 +203,19 @@ func TestFirstRunSetupConcurrencyAndLibraries(t *testing.T) {
 }
 
 type noScanIdentityRepo struct {
-	*identity.MemoryRepository
+	*identity.PGRepository
 	hasAnyCalls atomic.Int32
 	listCalls   atomic.Int32
 }
 
 func (r *noScanIdentityRepo) HasAnyUser(ctx context.Context) (bool, error) {
 	r.hasAnyCalls.Add(1)
-	return r.MemoryRepository.HasAnyUser(ctx)
+	return r.PGRepository.HasAnyUser(ctx)
 }
 
 func (r *noScanIdentityRepo) ListUsers(ctx context.Context) ([]identity.User, error) {
 	r.listCalls.Add(1)
-	return r.MemoryRepository.ListUsers(ctx)
+	return r.PGRepository.ListUsers(ctx)
 }
 
 type errLibraryAdmin struct {
@@ -275,7 +279,7 @@ func TestHealthzReadinessCheck(t *testing.T) {
 }
 
 func TestSetupStatusUsesFastExistenceCheck(t *testing.T) {
-	repo := &noScanIdentityRepo{MemoryRepository: identity.NewMemoryRepository()}
+	repo := &noScanIdentityRepo{PGRepository: identity.NewPGRepository(pgtest.Open(t))}
 	idSvc := identity.NewService(repo, identity.WithBcryptCost(4))
 	defer idSvc.Close()
 
@@ -322,7 +326,7 @@ func TestSetupStatusUsesFastExistenceCheck(t *testing.T) {
 }
 
 func TestResetPasswordEnforcesMinLengthAndCreateLibraryErrorMapping(t *testing.T) {
-	idRepo := identity.NewMemoryRepository()
+	idRepo := identity.NewPGRepository(pgtest.Open(t))
 	idSvc := identity.NewService(idRepo, identity.WithBcryptCost(4))
 	defer idSvc.Close()
 
