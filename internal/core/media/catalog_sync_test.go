@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"github.com/moooyo/goby/internal/core/catalog"
-	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
@@ -72,7 +71,7 @@ func TestApplyCatalogProjectionAssetOnlyAndInitialCatchUpSuppression(t *testing.
 		},
 	}
 
-	// 1. Live asset-only op=5 batch must invalidate AssetCache surgically without
+	// 1. Live asset-only batch must invalidate AssetCache surgically without
 	//    calling RefreshLibrary, and must invoke OnProjected strictly afterward.
 	ApplyCatalogProjection(ctx, cfg, catalog.CatalogProjectionBatch{
 		AssetIDs: []int64{777},
@@ -98,7 +97,7 @@ func TestApplyCatalogProjectionAssetOnlyAndInitialCatchUpSuppression(t *testing.
 		t.Fatalf("expected 1 OnProjected notification, got %d", len(projected))
 	}
 
-	// 2. InitialCatchUp batch must suppress OnProjected to prevent cold-start WS storms.
+	// 2. InitialCatchUp batch must suppress OnProjected to prevent cold-start SSE storms.
 	ApplyCatalogProjection(ctx, cfg, catalog.CatalogProjectionBatch{
 		InitialCatchUp: true,
 		AssetIDs:       []int64{888},
@@ -111,35 +110,48 @@ func TestApplyCatalogProjectionAssetOnlyAndInitialCatchUpSuppression(t *testing.
 	}
 }
 
-func TestSubscribeCatalogSyncAppliesDirectWakeups(t *testing.T) {
+func TestCatalogProjectorAppliesDeltasAndSearchHook(t *testing.T) {
 	ctx := context.Background()
-	evBus := bus.NewMemoryBus("node-single")
-	defer func() { _ = evBus.Close() }()
-
 	repo := &spyCatalogRepo{}
 	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), repo)
 	assetSpy := &spyAssetInvalidator{}
 	projectedCount := 0
+	var searchDeltas []catalog.CatalogDelta
 
-	unsub := SubscribeCatalogSync(CatalogSyncConfig{
+	projector := NewCatalogProjector(CatalogSyncConfig{
 		NodeID:        "node-single",
-		EventBus:      evBus,
 		Catalog:       catSvc,
 		AssetResolver: assetSpy,
 		OnProjected: func(catalog.CatalogProjectionBatch) {
 			projectedCount++
 		},
+		OnSearchDelta: func(d catalog.CatalogDelta) {
+			searchDeltas = append(searchDeltas, d)
+		},
 	})
-	defer unsub()
 
-	if err := evBus.Publish(ctx, bus.TopicCatalogWakeup, map[string]any{
-		"library_id": 1,
-		"asset_id":   55,
-		"asset_only": true,
-	}); err != nil {
-		t.Fatalf("Publish wakeup: %v", err)
-	}
+	// Asset-only delta invalidates asset cache + notifies projected, but skips search syncer.
+	projector.NotifyCatalogChanged(ctx, catalog.CatalogDelta{
+		LibraryID: 1,
+		AssetIDs:  []int64{55},
+		AssetOnly: true,
+		Reason:    "rust_probe",
+	})
 	if len(assetSpy.assets) != 1 || assetSpy.assets[0] != 55 || projectedCount != 1 {
-		t.Fatalf("SubscribeCatalogSync did not apply direct wakeup; assets=%v projected=%d", assetSpy.assets, projectedCount)
+		t.Fatalf("CatalogProjector did not apply asset-only delta; assets=%v projected=%d", assetSpy.assets, projectedCount)
+	}
+	if len(searchDeltas) != 0 {
+		t.Fatalf("asset-only delta must not trigger OnSearchDelta, got %+v", searchDeltas)
+	}
+
+	// Non-asset-only delta forwards to OnSearchDelta.
+	projector.NotifyCatalogChanged(ctx, catalog.CatalogDelta{
+		LibraryID: 1,
+		ItemIDs:   []int64{101},
+		Upserted:  1,
+		Reason:    "metadata_scrape",
+	})
+	if len(searchDeltas) != 1 || !slices.Equal(searchDeltas[0].ItemIDs, []int64{101}) {
+		t.Fatalf("expected 1 search delta for item 101, got %+v", searchDeltas)
 	}
 }

@@ -357,7 +357,7 @@ func BenchmarkScanLibraryColdLargeTV(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		repo := &benchNoopRepo{}
 		q := &benchNoopQueue{}
-		scanner := NewScanner(repo, q, nil, nil, ScannerConfig{Workers: 8, BatchSize: 512, PartitionSize: 1024, DBPageSize: 1024})
+		scanner := NewScanner(repo, q, nil, ScannerConfig{Workers: 8, BatchSize: 512, PartitionSize: 1024, DBPageSize: 1024})
 		st, err := scanner.ScanLibrary(ctx, LibraryTarget{
 			LibraryID: 1,
 			Kind:      LibraryKindTV,
@@ -380,7 +380,7 @@ func BenchmarkScanLibraryWarmLargeTV(b *testing.B) {
 	ctx := context.Background()
 
 	capRepo := &benchCapturingRepo{}
-	seedScanner := NewScanner(capRepo, &benchNoopQueue{}, nil, nil, ScannerConfig{Workers: 8, BatchSize: 512})
+	seedScanner := NewScanner(capRepo, &benchNoopQueue{}, nil, ScannerConfig{Workers: 8, BatchSize: 512})
 	if _, err := seedScanner.ScanLibrary(ctx, LibraryTarget{LibraryID: 1, Kind: LibraryKindTV, Backend: backend}); err != nil {
 		b.Fatalf("seed scan: %v", err)
 	}
@@ -390,7 +390,7 @@ func BenchmarkScanLibraryWarmLargeTV(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		q := &benchNoopQueue{}
-		scanner := NewScanner(paged, q, nil, nil, ScannerConfig{Workers: 8, BatchSize: 512, PartitionSize: 1024, DBPageSize: 1024})
+		scanner := NewScanner(paged, q, nil, ScannerConfig{Workers: 8, BatchSize: 512, PartitionSize: 1024, DBPageSize: 1024})
 		st, err := scanner.ScanLibrary(ctx, LibraryTarget{
 			LibraryID: 1,
 			Kind:      LibraryKindTV,
@@ -413,7 +413,7 @@ func BenchmarkScanLibraryWarmFlatDirWithSidecars(b *testing.B) {
 	ctx := context.Background()
 
 	capRepo := &benchCapturingRepo{}
-	seedScanner := NewScanner(capRepo, &benchNoopQueue{}, nil, nil, ScannerConfig{Workers: 8, BatchSize: 512})
+	seedScanner := NewScanner(capRepo, &benchNoopQueue{}, nil, ScannerConfig{Workers: 8, BatchSize: 512})
 	if _, err := seedScanner.ScanLibrary(ctx, LibraryTarget{LibraryID: 1, Kind: LibraryKindTV, Backend: backend}); err != nil {
 		b.Fatalf("seed scan: %v", err)
 	}
@@ -423,7 +423,7 @@ func BenchmarkScanLibraryWarmFlatDirWithSidecars(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		q := &benchNoopQueue{}
-		scanner := NewScanner(repo, q, nil, nil, ScannerConfig{Workers: 8, BatchSize: 512})
+		scanner := NewScanner(repo, q, nil, ScannerConfig{Workers: 8, BatchSize: 512})
 		st, err := scanner.ScanLibrary(ctx, LibraryTarget{
 			LibraryID: 1,
 			Kind:      LibraryKindTV,
@@ -450,7 +450,7 @@ func BenchmarkScanLibraryColdFlatDirWithSidecars(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		repo := &benchNoopRepo{}
 		q := &benchNoopQueue{}
-		scanner := NewScanner(repo, q, nil, nil, ScannerConfig{Workers: 8, BatchSize: 512})
+		scanner := NewScanner(repo, q, nil, ScannerConfig{Workers: 8, BatchSize: 512})
 		st, err := scanner.ScanLibrary(ctx, LibraryTarget{
 			LibraryID: 1,
 			Kind:      LibraryKindTV,
@@ -477,7 +477,7 @@ func BenchmarkScanLibraryColdMoviesMultiVersion(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		repo := &benchNoopRepo{}
 		q := &benchNoopQueue{}
-		scanner := NewScanner(repo, q, nil, nil, ScannerConfig{Workers: 8, BatchSize: 512})
+		scanner := NewScanner(repo, q, nil, ScannerConfig{Workers: 8, BatchSize: 512})
 		st, err := scanner.ScanLibrary(ctx, LibraryTarget{
 			LibraryID: 1,
 			Kind:      LibraryKindMovie,
@@ -653,7 +653,7 @@ func BenchmarkPG17IngestLargeScale(b *testing.B) {
 
 	repo := NewPGRepository(direct)
 	pgQueue := jobs.NewPGQueue(direct)
-	scanner := NewScanner(repo, pgQueue, nil, nil, ScannerConfig{Workers: 8, BatchSize: 512})
+	scanner := NewScanner(repo, pgQueue, nil, ScannerConfig{Workers: 8, BatchSize: 512})
 
 	b.Run("ColdTV_5000eps", func(b *testing.B) {
 		b.ReportAllocs()

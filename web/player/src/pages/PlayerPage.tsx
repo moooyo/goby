@@ -593,7 +593,7 @@ export function PlayerPage({
               controller.clearBuffering();
               return;
             }
-            controller.handleVideoElementError(state.sessionAttachedEpoch, el.error);
+            controller.handleVideoElementError(controller.getSnapshot().sessionEpoch, el.error);
           }}
           onLoadedData={() => {
             controller.scheduleBifPrefetch();

@@ -10,7 +10,6 @@ import (
 	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/platform/blob"
-	"github.com/moooyo/goby/internal/platform/bus"
 )
 
 // PipelinesConfig configures construction of the background media analysis and
@@ -24,7 +23,7 @@ type PipelinesConfig struct {
 	TargetResolver LibraryTargetResolver
 	AssetResolver  AssetResolver
 	Catalog        *catalog.Service
-	EventBus       bus.Bus
+	Notifier       catalog.CatalogNotifier
 	JobsRunner     *jobs.Runner
 	BackgroundPG   *pgxpool.Pool
 }
@@ -63,7 +62,7 @@ func BuildPipelines(cfg PipelinesConfig) Pipelines {
 			TargetResolver:  cfg.TargetResolver,
 			AssetResolver:   cfg.AssetResolver,
 			Catalog:         cfg.Catalog,
-			EventBus:        cfg.EventBus,
+			Notifier:        cfg.Notifier,
 			JobsRunner:      cfg.JobsRunner,
 			AttachmentStore: attStore,
 			MarkerStore:     markerStore,

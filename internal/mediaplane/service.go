@@ -210,8 +210,12 @@ type IndexStats struct {
 var ErrIndexBuilderUnavailable = media.ErrIndexBuilderUnavailable
 
 // MediaIndexBuilder constructs a binary goby.idx.v2 index blob for an asset
-// (implemented in production by the resident Rust goby-gpu-helper pool).
+// (implemented in production by media.PureGoMediaIndexBuilder).
 type MediaIndexBuilder = media.MediaIndexBuilder
+
+// DirectMediaIndexBuilder optionally constructs in-memory CMAF indices without
+// a goby.idx.v2 marshal/unmarshal round-trip on the hot L3 miss path.
+type DirectMediaIndexBuilder = media.DirectMediaIndexBuilder
 
 // Config configures a protocol-neutral mediaplane Service.
 type Config struct {

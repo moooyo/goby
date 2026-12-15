@@ -13,7 +13,6 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/moooyo/goby/internal/core/playstate"
-	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/pg"
 )
 
@@ -917,11 +916,8 @@ func (s *Service) MergeItems(ctx context.Context, targetItemID int64, sourceItem
 	}
 
 	s.InvalidateDetail(res.TargetItemID)
-	involved := make([]int64, 0, len(res.MergedSourceIDs)+1)
-	involved = append(involved, res.TargetItemID)
 	for _, sid := range res.MergedSourceIDs {
 		s.InvalidateDetail(sid)
-		involved = append(involved, sid)
 	}
 	for _, uid := range affectedUsers {
 		s.index.InvalidateUser(uid)
@@ -929,17 +925,17 @@ func (s *Service) MergeItems(ctx context.Context, targetItemID int64, sourceItem
 	if res.LibraryID > 0 {
 		_ = s.RefreshLibrary(ctx, res.LibraryID)
 	}
-	_ = bus.PublishCatalogWakeup(ctx, s.eventBus, map[string]any{
-		"library_id":        res.LibraryID,
-		"item_ids":          involved,
-		"affected_user_ids": affectedUsers,
-		"immediate":         true,
+	s.notifyCatalogChanged(ctx, CatalogDelta{
+		LibraryID:       res.LibraryID,
+		ItemIDs:         []int64{res.TargetItemID},
+		DeletedItemIDs:  res.MergedSourceIDs,
+		AffectedUserIDs: affectedUsers,
 	})
 	return res, nil
 }
 
 // SplitVersion executes a transactional lossless version split, evicts affected
-// caches, refreshes the library CQRS shard, and signals non-PG peers.
+// caches, refreshes the library view, and notifies local catalog listeners.
 func (s *Service) SplitVersion(ctx context.Context, sourceItemID int64, versionID int64, newTitle string) (SplitResult, error) {
 	igRepo, ok := s.repo.(IdentityGraphRepository)
 	if !ok {
@@ -960,11 +956,10 @@ func (s *Service) SplitVersion(ctx context.Context, sourceItemID int64, versionI
 	if res.LibraryID > 0 {
 		_ = s.RefreshLibrary(ctx, res.LibraryID)
 	}
-	_ = bus.PublishCatalogWakeup(ctx, s.eventBus, map[string]any{
-		"library_id":        res.LibraryID,
-		"item_ids":          []int64{res.SourceItemID, res.NewItemID},
-		"affected_user_ids": res.AffectedUserIDs,
-		"immediate":         true,
+	s.notifyCatalogChanged(ctx, CatalogDelta{
+		LibraryID:       res.LibraryID,
+		ItemIDs:         []int64{res.SourceItemID, res.NewItemID},
+		AffectedUserIDs: res.AffectedUserIDs,
 	})
 	return res, nil
 }

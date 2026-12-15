@@ -11,7 +11,6 @@ import (
 
 	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/kernel/probe"
-	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
@@ -222,8 +221,8 @@ type ScanStats struct {
 	Duration            time.Duration
 }
 
-// CatalogDeltaEvent is published on bus.TopicCatalogWakeup when a scan modifies
-// a library's catalog items or assets so CQRS shards refresh incrementally.
+// CatalogDeltaEvent is emitted via ScannerConfig.OnCatalogDelta when a scan
+// modifies a library's catalog items or assets so local caches and search refresh.
 type CatalogDeltaEvent struct {
 	LibraryID     int64   `json:"library_id"`
 	Upserted      int     `json:"upserted"`
@@ -300,6 +299,10 @@ type ScannerConfig struct {
 	// SyncProbe forces inline Prober execution during Phase 1 scan instead of
 	// deferring container probing to Phase 2 background jobs + on-demand playback.
 	SyncProbe bool
+	// OnCatalogDelta is invoked after a scan modifies catalog items or assets.
+	OnCatalogDelta func(ctx context.Context, ev CatalogDeltaEvent)
+	// OnJobsEnqueued is invoked after a scan enqueues background follow-up jobs.
+	OnJobsEnqueued func()
 }
 
 // LibraryTarget describes one library root to scan read-only.
@@ -329,19 +332,17 @@ type DeltaTarget struct {
 // probe_source='pending', non-destructive missing marking, async Phase 2
 // probe/index/metadata job enqueueing, and catalog delta publication.
 type Scanner struct {
-	repo     Repository
-	queue    jobs.Queue
-	eventBus bus.Bus
-	prober   Prober
-	cfg      ScannerConfig
-	libSem   chan struct{}
+	repo   Repository
+	queue  jobs.Queue
+	prober Prober
+	cfg    ScannerConfig
+	libSem chan struct{}
 }
 
 // NewScanner constructs a Scanner with normalized defaults (Workers=8, BatchSize=512).
 func NewScanner(
 	repo Repository,
 	queue jobs.Queue,
-	eventBus bus.Bus,
 	prober Prober,
 	cfg ScannerConfig,
 ) *Scanner {
@@ -367,12 +368,11 @@ func NewScanner(
 		cfg.MtimeTolerance = 0
 	}
 	return &Scanner{
-		repo:     repo,
-		queue:    queue,
-		eventBus: eventBus,
-		prober:   prober,
-		cfg:      cfg,
-		libSem:   make(chan struct{}, cfg.MaxConcurrentLibraries),
+		repo:   repo,
+		queue:  queue,
+		prober: prober,
+		cfg:    cfg,
+		libSem: make(chan struct{}, cfg.MaxConcurrentLibraries),
 	}
 }
 
@@ -601,8 +601,8 @@ func (s *Scanner) finalizeScanStatsAndNotify(
 		}
 	}
 
-	if s.eventBus != nil {
-		if stats.Upserted > 0 || stats.Relocated > 0 || stats.MarkedMissing > 0 {
+	if stats.Upserted > 0 || stats.Relocated > 0 || stats.MarkedMissing > 0 {
+		if s.cfg.OnCatalogDelta != nil {
 			ev := CatalogDeltaEvent{
 				LibraryID:     libraryID,
 				Upserted:      stats.Upserted,
@@ -612,13 +612,10 @@ func (s *Scanner) finalizeScanStatsAndNotify(
 			if stats.MarkedMissing == 0 && len(stats.ItemIDs) > 0 {
 				ev.ItemIDs = stats.ItemIDs
 			}
-			_ = bus.PublishCatalogWakeup(ctx, s.eventBus, ev)
+			s.cfg.OnCatalogDelta(ctx, ev)
 		}
-		if stats.JobsEnqueued > 0 {
-			_ = s.eventBus.Publish(ctx, bus.TopicJobsWakeup, map[string]any{
-				"library_id":    libraryID,
-				"jobs_enqueued": stats.JobsEnqueued,
-			})
-		}
+	}
+	if stats.JobsEnqueued > 0 && s.cfg.OnJobsEnqueued != nil {
+		s.cfg.OnJobsEnqueued()
 	}
 }

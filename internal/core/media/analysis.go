@@ -17,7 +17,6 @@ import (
 	"github.com/moooyo/goby/internal/kernel/probe"
 	"github.com/moooyo/goby/internal/kernel/singleflight"
 	"github.com/moooyo/goby/internal/platform/blob"
-	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
@@ -61,7 +60,7 @@ type AnalyzerConfig struct {
 	TargetResolver  LibraryTargetResolver
 	AssetResolver   AssetResolver
 	Catalog         *catalog.Service
-	EventBus        bus.Bus
+	Notifier        catalog.CatalogNotifier
 	JobsRunner      *jobs.Runner
 	AttachmentStore MediaAttachmentStore
 	MarkerStore     MediaMarkerStore
@@ -79,7 +78,7 @@ type Analyzer struct {
 	targetResolver  LibraryTargetResolver
 	assetResolver   AssetResolver
 	catalog         *catalog.Service
-	eventBus        bus.Bus
+	notifier        catalog.CatalogNotifier
 	jobsRunner      *jobs.Runner
 	attachmentStore MediaAttachmentStore
 	markerStore     MediaMarkerStore
@@ -98,7 +97,7 @@ func NewAnalyzer(cfg AnalyzerConfig) *Analyzer {
 		targetResolver:  cfg.TargetResolver,
 		assetResolver:   cfg.AssetResolver,
 		catalog:         cfg.Catalog,
-		eventBus:        cfg.EventBus,
+		notifier:        cfg.Notifier,
 		jobsRunner:      cfg.JobsRunner,
 		attachmentStore: cfg.AttachmentStore,
 		markerStore:     cfg.MarkerStore,
@@ -121,15 +120,15 @@ func NormalizeTrickplayIntervalMS(raw uint32) uint32 {
 	return raw
 }
 
-// InvalidateAssetAndItems performs targeted local & cross-node DetailCache +
-// AssetResolver invalidation for all catalog items referencing assetID (across
-// both media_versions and playable_segments) without triggering a full-library
-// RefreshLibrary wipe or leaving peer DetailCaches stale.
+// InvalidateAssetAndItems performs targeted DetailCache + AssetResolver
+// invalidation for all catalog items referencing assetID (across both
+// media_versions and playable_segments) without triggering a full-library
+// RefreshLibrary wipe.
 func InvalidateAssetAndItems(
 	ctx context.Context,
 	assetResolver AssetResolver,
 	cat *catalog.Service,
-	eventBus bus.Bus,
+	notifier catalog.CatalogNotifier,
 	assetID, libraryID, fallbackItemID int64,
 	reason string,
 ) {
@@ -154,17 +153,14 @@ func InvalidateAssetAndItems(
 			}
 		}
 	}
-	if eventBus != nil {
-		payload := map[string]any{
-			"asset_id":   assetID,
-			"library_id": libraryID,
-			"asset_only": true,
-			"reason":     reason,
-		}
-		if len(itemIDs) > 0 {
-			payload["item_ids"] = itemIDs
-		}
-		_ = bus.PublishCatalogWakeup(ctx, eventBus, payload)
+	if notifier != nil {
+		notifier.NotifyCatalogChanged(ctx, catalog.CatalogDelta{
+			LibraryID: libraryID,
+			ItemIDs:   itemIDs,
+			AssetIDs:  []int64{assetID},
+			AssetOnly: true,
+			Reason:    reason,
+		})
 	}
 }
 
@@ -257,7 +253,7 @@ func (a *Analyzer) RunMediaAnalysis(
 	}
 
 	if updated {
-		InvalidateAssetAndItems(ctx, a.assetResolver, a.catalog, a.eventBus, payload.AssetID, libraryID, 0, "media_analysis")
+		InvalidateAssetAndItems(ctx, a.assetResolver, a.catalog, a.notifier, payload.AssetID, libraryID, 0, "media_analysis")
 	}
 	return nil
 }
@@ -440,13 +436,13 @@ func (a *Analyzer) EnsureAssetProbedEx(
 					a.catalog.InvalidateDetail(itemID)
 				}
 			}
-			if a.eventBus != nil {
-				_ = bus.PublishCatalogWakeup(flightCtx, a.eventBus, map[string]any{
-					"asset_id":   assetID,
-					"library_id": libraryID,
-					"item_ids":   itemIDs,
-					"asset_only": true,
-					"reason":     "rust_probe",
+			if a.notifier != nil {
+				a.notifier.NotifyCatalogChanged(flightCtx, catalog.CatalogDelta{
+					LibraryID: libraryID,
+					ItemIDs:   itemIDs,
+					AssetIDs:  []int64{assetID},
+					AssetOnly: true,
+					Reason:    "rust_probe",
 				})
 			}
 			isMKV := isMKVRelPathOrContainer(facts.Container, relPath)

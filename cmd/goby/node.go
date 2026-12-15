@@ -31,7 +31,6 @@ import (
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
-	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/obs"
 	"github.com/moooyo/goby/internal/platform/pg"
 	"github.com/moooyo/goby/internal/platform/segcache"
@@ -44,7 +43,6 @@ type Dependencies struct {
 	Now    func() time.Time
 
 	Pools        *pg.Pools
-	Bus          bus.Bus
 	Blobs        blob.Store
 	Segments     segcache.Store
 	TicketSigner *ticket.Signer
@@ -86,8 +84,6 @@ type Node struct {
 
 	pools        *pg.Pools
 	ownsPools    bool
-	eventBus     bus.Bus
-	ownsBus      bool
 	ownedStorage *storage.BackendRegistry
 
 	blobs         blob.Store
@@ -114,7 +110,6 @@ type Node struct {
 
 	primaryHandler http.Handler
 
-	unsubCatalog   func()
 	hasBlobGC      bool
 	blobGCInterval time.Duration
 
@@ -155,14 +150,6 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		}
 	}()
 
-	eventBus := deps.Bus
-	ownsBus := false
-	if eventBus == nil {
-		eventBus = bus.NewMemoryBus(cfg.NodeID)
-		ownsBus = true
-		addCleanup(func() { _ = eventBus.Close() })
-	}
-
 	blobs := deps.Blobs
 	if blobs == nil {
 		blobs = blob.NewMemoryStore()
@@ -193,23 +180,39 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		identityRepo = identity.NewMemoryRepository()
 	}
 	idOpts := append([]identity.Option{identity.WithClock(nowFn)}, deps.IdentityOpts...)
-	identitySvc := identity.NewService(identityRepo, eventBus, idOpts...)
+	identitySvc := identity.NewService(identityRepo, idOpts...)
 	addCleanup(func() { _ = identitySvc.Close() })
 
 	catalogSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), deps.CatalogRepo)
-	catalogSvc.SetEventBus(eventBus)
 
 	searchRuntime := catalog.NewSearchRuntime(catalog.SearchRuntimeConfig{
 		NodeID:      cfg.NodeID,
-		BinPath:             cfg.SearchBin,
-		IndexDir:            cfg.SearchIndexDir,
-		BlobDir:             cfg.BlobDir,
-		SearchStore:         deps.SearchCatalogRepo,
-		CatalogRepo:         deps.CatalogRepo,
-		EventBus:            eventBus,
-		Catalog:             catalogSvc,
-		Logger:              logger,
+		BinPath:     cfg.SearchBin,
+		IndexDir:    cfg.SearchIndexDir,
+		BlobDir:     cfg.BlobDir,
+		SearchStore: deps.SearchCatalogRepo,
+		CatalogRepo: deps.CatalogRepo,
+		Catalog:     catalogSvc,
+		Logger:      logger,
 	})
+
+	var apiV1Handler *apiv1.Handler
+	projector := media.NewCatalogProjector(media.CatalogSyncConfig{
+		NodeID:        cfg.NodeID,
+		Catalog:       catalogSvc,
+		AssetResolver: deps.AssetResolver,
+		OnProjected: func(batch catalog.CatalogProjectionBatch) {
+			apiV1Handler.NotifyCatalogProjected(batch)
+		},
+		OnSearchDelta: func(delta catalog.CatalogDelta) {
+			searchRuntime.Syncer.EnqueueDelta(delta)
+		},
+		Logger: logger,
+	})
+	catalogSvc.SetCatalogNotifier(projector)
+	if setter, ok := deps.LibraryAdmin.(interface{ SetCatalogNotifier(catalog.CatalogNotifier) }); ok {
+		setter.SetCatalogNotifier(projector)
+	}
 
 	collectionsRepo := deps.CollectionsRepo
 	if collectionsRepo == nil {
@@ -233,7 +236,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	if psCfg.RetentionDays <= 0 && cfg.RetentionDays > 0 {
 		psCfg.RetentionDays = cfg.RetentionDays
 	}
-	playstateSvc := playstate.NewService(psStore, eventBus, psCfg)
+	playstateSvc := playstate.NewService(psStore, psCfg)
 	playstateSvc.OnDelta(func(st playstate.ItemState) {
 		if st.PartialProgress {
 			catalogSvc.ApplyProgressDelta(st.UserID, st.ItemID, st.PositionMS, st.LastPlayedUnix)
@@ -255,7 +258,13 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	if metaRepo == nil {
 		metaRepo = metadata.NewMemoryRepository()
 	}
-	metadataSvc := metadata.NewService(metaRepo, blobs, eventBus)
+	metadataSvc := metadata.NewService(metaRepo, blobs, metadata.WithCatalogDeltaHook(func(evCtx context.Context, ev metadata.CatalogDeltaEvent) {
+		projector.NotifyCatalogChanged(evCtx, catalog.CatalogDelta{
+			LibraryID: ev.LibraryID,
+			ItemIDs:   []int64{ev.ItemID},
+			Reason:    ev.Reason,
+		})
+	}))
 	metaReg, err := metadata.NewDefaultRegistry(metadata.DefaultRegistryConfig{
 		TMDBAPIKey:        cfg.TMDBAPIKey,
 		TMDBLanguage:      cfg.TMDBLanguage,
@@ -329,7 +338,6 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		mediaProber = media.NewRustMediaProber(helperRT.BackgroundCPUPool, mediaProber)
 	}
 	probeRepo, _ := deps.IngestRepo.(ingest.AssetProbeRepository)
-	scanner := ingest.NewScanner(deps.IngestRepo, jobQueue, eventBus, mediaProber, ingest.ScannerConfig{})
 
 	jobsCfg := deps.JobsConfig
 	priorClaimLimit := jobsCfg.ClaimLimit
@@ -350,7 +358,19 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	jobsCfg.PlaybackPressure = func() bool {
 		return scheduler.PlaybackPressure() || mediaPlaneSvc.IOPressure() || (priorPressure != nil && priorPressure())
 	}
-	jobsRunner := jobs.NewRunner(jobQueue, eventBus, jobsCfg)
+	jobsRunner := jobs.NewRunner(jobQueue, jobsCfg)
+
+	scanner := ingest.NewScanner(deps.IngestRepo, jobQueue, mediaProber, ingest.ScannerConfig{
+		OnCatalogDelta: func(evCtx context.Context, ev ingest.CatalogDeltaEvent) {
+			projector.NotifyCatalogChanged(evCtx, catalog.CatalogDelta{
+				LibraryID:     ev.LibraryID,
+				ItemIDs:       ev.ItemIDs,
+				Upserted:      ev.Upserted,
+				MarkedMissing: ev.MarkedMissing,
+			})
+		},
+		OnJobsEnqueued: jobsRunner.Wake,
+	})
 
 	diagnostics := playback.NewDecisionLog(256)
 	mediaPlaneSvc, err = mediaplane.NewService(mediaplane.Config{
@@ -370,7 +390,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		GridDurationMS:                  cfg.TranscodeGridMS,
 		OnIndexMiss: handlers.OnIndexMiss(handlers.Deps{
 			Runner: jobsRunner, Logger: logger, NodeID: cfg.NodeID, Blobs: blobs, MediaIndexStore: deps.MediaIndexStore,
-			AssetResolver: deps.AssetResolver, Catalog: catalogSvc, EventBus: eventBus,
+			AssetResolver: deps.AssetResolver, Catalog: catalogSvc, Notifier: projector,
 		}),
 		Now: nowFn,
 	})
@@ -405,10 +425,10 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 
 	var mediaCurator apiv1.MediaCurator
 	if deps.Pools != nil && deps.Pools.Foreground != nil {
-		mediaCurator = apiv1.NewMediaCurator(catalog.NewPGRepository(deps.Pools.Foreground), blobs, catalogSvc, eventBus)
+		mediaCurator = apiv1.NewMediaCurator(catalog.NewPGRepository(deps.Pools.Foreground), blobs, catalogSvc, projector)
 	}
 
-	apiV1Handler := apiv1.NewHandler(apiv1.Config{
+	apiV1Handler = apiv1.NewHandler(apiv1.Config{
 		NodeID:                    cfg.NodeID,
 		Identity:                  identitySvc,
 		LoginRateLimiter:          loginLimiter,
@@ -417,7 +437,6 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		Playstate:                 playstateSvc,
 		MediaPlane:                mediaPlaneSvc,
 		Curator:                   mediaCurator,
-		EventBus:                  eventBus,
 		Diagnostics:               diagnostics,
 		ReleaseSession:            scheduler.ReleaseSession,
 		ReleaseSessionIntent:      scheduler.ReleaseSessionIntent,
@@ -426,9 +445,13 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		Now:                       nowFn,
 	})
 	apiV1Handler.SetTrustedProxies(cfg.TrustedProxies)
+	identitySvc.OnRevocation(apiV1Handler.NotifyRevocation)
+	playstateSvc.OnDelta(apiV1Handler.NotifyPlaystateChanged)
+	playstateSvc.OnLiveSessionChanged(apiV1Handler.NotifyLiveSessionsChanged)
+	jobsRunner.OnChanged(apiV1Handler.NotifyJobsChanged)
 
 	httpStats := obs.NewHTTPMetrics()
-	pgPoolStats, healthChecker, mediaDiag := buildPGAdminProviders(deps, jobsRunner, eventBus)
+	pgPoolStats, healthChecker, mediaDiag := buildPGAdminProviders(deps, jobsRunner, projector)
 
 	adminAPIHandler := adminapi.NewHandler(adminapi.Config{
 		NodeID:          cfg.NodeID,
@@ -509,7 +532,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		TargetResolver: deps.LibraryTargetResolver,
 		AssetResolver:  deps.AssetResolver,
 		Catalog:        catalogSvc,
-		EventBus:       eventBus,
+		Notifier:       projector,
 		JobsRunner:     jobsRunner,
 	}
 	var jobCacheTTL time.Duration
@@ -523,8 +546,6 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		cfg:            cfg,
 		logger:         logger,
 		pools:          deps.Pools,
-		eventBus:       eventBus,
-		ownsBus:        ownsBus,
 		blobs:          blobs,
 		segments:       segments,
 		segStack:       segStack,
@@ -564,18 +585,6 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		}
 	}
 
-	syncCfg := media.CatalogSyncConfig{
-		NodeID:        cfg.NodeID,
-		EventBus:      eventBus,
-		Catalog:       catalogSvc,
-		AssetResolver: deps.AssetResolver,
-		OnProjected: func(batch catalog.CatalogProjectionBatch) {
-			apiV1Handler.NotifyCatalogProjected(batch)
-		},
-		Logger: logger,
-	}
-	n.unsubCatalog = media.SubscribeCatalogSync(syncCfg)
-
 	handlers.RegisterAll(handlers.Deps{
 		NodeID:                cfg.NodeID,
 		Logger:                logger,
@@ -587,7 +596,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		Catalog:               catalogSvc,
 		Metadata:              metadataSvc,
 		Blobs:                 blobs,
-		EventBus:              eventBus,
+		Notifier:              projector,
 		AssetResolver:         deps.AssetResolver,
 		IndexBuilder:          bgIndexBuilder,
 		TargetResolver:        deps.LibraryTargetResolver,
@@ -605,7 +614,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 func buildPGAdminProviders(
 	deps Dependencies,
 	jobsRunner *jobs.Runner,
-	eventBus bus.Bus,
+	notifier catalog.CatalogNotifier,
 ) (adminapi.PGPoolStatsProvider, func(context.Context) error, adminapi.MediaDiagnosticsAdmin) {
 	if deps.Pools == nil {
 		return nil, nil, nil
@@ -644,7 +653,7 @@ func buildPGAdminProviders(
 			catalogdiag.NewDiagnosticsStore(diagPool),
 			jobsRunner,
 			invFn,
-			eventBus,
+			notifier,
 		)
 	}
 	return pgPoolStats, healthChecker, mediaDiag

@@ -28,7 +28,6 @@ import (
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
-	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
@@ -163,12 +162,9 @@ func TestEmbyEndToEndPlaybackBrowseAndPlaystate(t *testing.T) {
 	now := time.Date(2026, 12, 9, 18, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
 
-	eventBus := bus.NewMemoryBus("node-1")
-	defer func() { _ = eventBus.Close() }()
-
 	// 1. Identity service with regular user (allowed libraries 1 & 2) and restricted library 3.
 	idRepo := identity.NewMemoryRepository()
-	idSvc := identity.NewService(idRepo, eventBus, identity.WithBcryptCost(4), identity.WithClock(clock))
+	idSvc := identity.NewService(idRepo, identity.WithBcryptCost(4), identity.WithClock(clock))
 	defer func() { _ = idSvc.Close() }()
 
 	allowTranscode := true
@@ -393,7 +389,7 @@ func TestEmbyEndToEndPlaybackBrowseAndPlaystate(t *testing.T) {
 
 	// 5. Playstate service with synchronous write-through hook wired to catalog.ApplyPlaystate.
 	psStore := playstate.NewMemoryStore()
-	psSvc := playstate.NewService(psStore, eventBus, playstate.Config{
+	psSvc := playstate.NewService(psStore, playstate.Config{
 		NodeID:        "node-1",
 		FlushInterval: time.Hour,
 		ActiveTTL:     5 * time.Minute,
@@ -1012,11 +1008,8 @@ func TestEmbySubtitleStreamingAndRealClientCompat(t *testing.T) {
 	now := time.Date(2026, 12, 9, 20, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
 
-	eventBus := bus.NewMemoryBus("node-1")
-	defer func() { _ = eventBus.Close() }()
-
 	idRepo := identity.NewMemoryRepository()
-	idSvc := identity.NewService(idRepo, eventBus, identity.WithBcryptCost(4), identity.WithClock(clock))
+	idSvc := identity.NewService(idRepo, identity.WithBcryptCost(4), identity.WithClock(clock))
 	defer func() { _ = idSvc.Close() }()
 
 	allowTranscode := true
@@ -1720,11 +1713,8 @@ func TestEmbyPlaybackInfoRegistersStructuredTranscodeSpec(t *testing.T) {
 	now := time.Date(2026, 12, 9, 20, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
 
-	eventBus := bus.NewMemoryBus("node-spec")
-	defer func() { _ = eventBus.Close() }()
-
 	idRepo := identity.NewMemoryRepository()
-	idSvc := identity.NewService(idRepo, eventBus, identity.WithBcryptCost(4), identity.WithClock(clock))
+	idSvc := identity.NewService(idRepo, identity.WithBcryptCost(4), identity.WithClock(clock))
 	defer func() { _ = idSvc.Close() }()
 
 	allowTranscode := true
@@ -1937,10 +1927,7 @@ func TestEmbyPlaybackInfoServerVideoCodecsAndInterlaced(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 
-	evBus := bus.NewMemoryBus("emby-p1-bus")
-	defer func() { _ = evBus.Close() }()
-
-	idSvc := identity.NewService(identity.NewMemoryRepository(), evBus, identity.WithBcryptCost(4))
+	idSvc := identity.NewService(identity.NewMemoryRepository(), identity.WithBcryptCost(4))
 	defer func() { _ = idSvc.Close() }()
 
 	allowTC := true
@@ -2031,11 +2018,8 @@ func TestEmbyRemoteControlOwnershipAndImageAuthorization(t *testing.T) {
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	nowFn := func() time.Time { return now }
 
-	eventBus := bus.NewMemoryBus("emby-authz-bus")
-	defer func() { _ = eventBus.Close() }()
-
 	idRepo := identity.NewMemoryRepository()
-	idSvc := identity.NewService(idRepo, eventBus, identity.WithBcryptCost(4), identity.WithClock(nowFn))
+	idSvc := identity.NewService(idRepo, identity.WithBcryptCost(4), identity.WithClock(nowFn))
 	defer func() { _ = idSvc.Close() }()
 
 	alice, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
@@ -2118,7 +2102,7 @@ func TestEmbyRemoteControlOwnershipAndImageAuthorization(t *testing.T) {
 		t.Fatalf("RefreshAll: %v", err)
 	}
 
-	psSvc := playstate.NewService(playstate.NewMemoryStore(), eventBus, playstate.Config{NodeID: "emby-authz-node"})
+	psSvc := playstate.NewService(playstate.NewMemoryStore(), playstate.Config{NodeID: "emby-authz-node"})
 	signer, err := ticket.NewSigner(ticket.KeyRing{
 		ActiveEpoch: 1,
 		Keys:        map[uint32][]byte{1: []byte("0123456789abcdef0123456789abcdef")},
@@ -2237,7 +2221,7 @@ func TestEmbyBlobTicketPreAuthNoIdentityLookupAndNilIdentityFailClosed(t *testin
 
 	baseRepo := identity.NewMemoryRepository()
 	countRepo := &countingIdentityRepo{Repository: baseRepo}
-	idSvc := identity.NewService(countRepo, nil, identity.WithClock(func() time.Time { return now }))
+	idSvc := identity.NewService(countRepo, identity.WithClock(func() time.Time { return now }))
 
 	user, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
 		Username:         "viewer",
@@ -2392,7 +2376,7 @@ func TestEmbyBlobTicketPreAuthNoCatalogLookupAndCrossObjectReplay(t *testing.T) 
 
 	baseIDRepo := identity.NewMemoryRepository()
 	countIDRepo := &countingIdentityRepo{Repository: baseIDRepo}
-	idSvc := identity.NewService(countIDRepo, nil, identity.WithClock(func() time.Time { return now }))
+	idSvc := identity.NewService(countIDRepo, identity.WithClock(func() time.Time { return now }))
 
 	user, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
 		Username:         "viewer",
@@ -2599,7 +2583,7 @@ func TestEmbyBaseItemChaptersExcludeNonChapterMarkers(t *testing.T) {
 	ctx := context.Background()
 	now := time.Unix(1_730_000_000, 0).UTC()
 
-	idSvc := identity.NewService(identity.NewMemoryRepository(), nil, identity.WithClock(func() time.Time { return now }))
+	idSvc := identity.NewService(identity.NewMemoryRepository(), identity.WithClock(func() time.Time { return now }))
 	user, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
 		Username:         "chapterviewer",
 		Password:         "chapter-pass",
@@ -2838,11 +2822,8 @@ func TestEmbyProjectItemsBatchGetDetailsAndLongTailDeN1(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
 
-	eventBus := bus.NewMemoryBus("node-emby-batch")
-	defer func() { _ = eventBus.Close() }()
-
 	idRepo := identity.NewMemoryRepository()
-	idSvc := identity.NewService(idRepo, eventBus, identity.WithBcryptCost(4), identity.WithClock(func() time.Time { return now }))
+	idSvc := identity.NewService(idRepo, identity.WithBcryptCost(4), identity.WithClock(func() time.Time { return now }))
 	defer func() { _ = idSvc.Close() }()
 
 	user, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
@@ -3052,10 +3033,7 @@ func TestEmbyRFCv6E1AndE2DeviceProfileAndPlaybackInfo(t *testing.T) {
 		}
 	})
 
-	evBus := bus.NewMemoryBus("emby-rfc6-bus")
-	defer func() { _ = evBus.Close() }()
-
-	idSvc := identity.NewService(identity.NewMemoryRepository(), evBus, identity.WithBcryptCost(4))
+	idSvc := identity.NewService(identity.NewMemoryRepository(), identity.WithBcryptCost(4))
 	defer func() { _ = idSvc.Close() }()
 
 	allowTC := true
@@ -3381,10 +3359,7 @@ func makeTestAVCC() []byte {
 
 func TestEmbyJSONBodySizeLimit(t *testing.T) {
 	ctx := context.Background()
-	eventBus := bus.NewMemoryBus("node-limit")
-	defer func() { _ = eventBus.Close() }()
-
-	idSvc := identity.NewService(identity.NewMemoryRepository(), eventBus, identity.WithBcryptCost(4))
+	idSvc := identity.NewService(identity.NewMemoryRepository(), identity.WithBcryptCost(4))
 	defer func() { _ = idSvc.Close() }()
 
 	_, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
@@ -3400,7 +3375,7 @@ func TestEmbyJSONBodySizeLimit(t *testing.T) {
 		ServerID:   "srv-limit",
 		ServerName: "LimitTest",
 		Identity:   idSvc,
-		Playstate:  playstate.NewService(playstate.NewMemoryStore(), nil, playstate.Config{}),
+		Playstate:  playstate.NewService(playstate.NewMemoryStore(), playstate.Config{}),
 	})
 	ts := httptest.NewServer(adapter.Handler())
 	defer ts.Close()

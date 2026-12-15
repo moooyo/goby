@@ -6,29 +6,35 @@ import (
 	"fmt"
 
 	"github.com/moooyo/goby/internal/core/catalog"
-	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
 type libraryAdminAdapter struct {
 	store     catalog.LibraryAdminStore
-	eventBus  bus.Bus
+	notifier  catalog.CatalogNotifier
 	mediaRoot string
 }
 
 var _ LibraryAdmin = (*libraryAdminAdapter)(nil)
 
 // NewLibraryAdmin wraps a catalog.LibraryAdminStore as a LibraryAdmin with
-// mediaRoot storage confinement and non-PG catalog wakeup signaling.
+// mediaRoot storage confinement and direct catalog change notifications.
 // Returns nil when store is nil.
-func NewLibraryAdmin(store catalog.LibraryAdminStore, eventBus bus.Bus, mediaRoot string) LibraryAdmin {
+func NewLibraryAdmin(store catalog.LibraryAdminStore, notifier catalog.CatalogNotifier, mediaRoot string) LibraryAdmin {
 	if store == nil {
 		return nil
 	}
 	return &libraryAdminAdapter{
 		store:     store,
-		eventBus:  eventBus,
+		notifier:  notifier,
 		mediaRoot: mediaRoot,
+	}
+}
+
+// SetCatalogNotifier wires or replaces the CatalogNotifier used on library mutations.
+func (a *libraryAdminAdapter) SetCatalogNotifier(notifier catalog.CatalogNotifier) {
+	if a != nil {
+		a.notifier = notifier
 	}
 }
 
@@ -59,7 +65,9 @@ func (a *libraryAdminAdapter) CreateLibrary(ctx context.Context, input CreateLib
 		return LibrarySummary{}, mapLibraryAdminError(err)
 	}
 	lib := librarySummaryFromRecord(rec)
-	_ = bus.PublishCatalogWakeup(ctx, a.eventBus, map[string]any{"library_id": lib.ID, "immediate": true})
+	if a.notifier != nil {
+		a.notifier.NotifyCatalogChanged(ctx, catalog.CatalogDelta{LibraryID: lib.ID})
+	}
 	return lib, nil
 }
 
@@ -72,7 +80,9 @@ func (a *libraryAdminAdapter) UpdateLibrary(ctx context.Context, libraryID int64
 		return LibrarySummary{}, mapLibraryAdminError(err)
 	}
 	lib := librarySummaryFromRecord(rec)
-	_ = bus.PublishCatalogWakeup(ctx, a.eventBus, map[string]any{"library_id": lib.ID, "immediate": true})
+	if a.notifier != nil {
+		a.notifier.NotifyCatalogChanged(ctx, catalog.CatalogDelta{LibraryID: lib.ID})
+	}
 	return lib, nil
 }
 
@@ -83,11 +93,9 @@ func (a *libraryAdminAdapter) DeleteLibrary(ctx context.Context, libraryID int64
 	if err := a.store.DeleteLibraryRecord(ctx, libraryID); err != nil {
 		return mapLibraryAdminError(err)
 	}
-	_ = bus.PublishCatalogWakeup(ctx, a.eventBus, map[string]any{
-		"library_id": libraryID,
-		"deleted":    true,
-		"immediate":  true,
-	})
+	if a.notifier != nil {
+		a.notifier.NotifyCatalogChanged(ctx, catalog.CatalogDelta{LibraryID: libraryID, Deleted: true})
+	}
 	return nil
 }
 

@@ -117,7 +117,7 @@ func TestPG17MixedDelivery(t *testing.T) {
 	}
 	defer c.Close(context.Background())
 	observer := &mixedProjectionStore{PGRepository: catalog.NewPGRepository(node.pools.Background)}
-	syncer := catalog.NewSearchSyncer(observer, c, nil, catalog.SearchSyncerConfig{BatchSize: 1000})
+	syncer := catalog.NewSearchSyncer(observer, c, catalog.SearchSyncerConfig{BatchSize: 1000})
 	access := search.AccessFilter{AllowedLibraryIDs: []int64{1}}
 	page := func(offset, epoch int) error {
 		items, total, err := c.QueryGrid(ctx, search.GridQuery{Access: access, Kinds: []string{"movie"}, SortBy: "sort_title", Offset: offset, Limit: 24})

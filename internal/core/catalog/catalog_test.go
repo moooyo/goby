@@ -2,7 +2,6 @@ package catalog
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -15,7 +14,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/search"
 )
 
@@ -1173,18 +1171,15 @@ func TestIdentityGraphMergeMetadataPlaystateAndTargetedSplitInvalidation(t *test
 	}
 
 	svc := NewService(NewIndex(DefaultIndexConfig()), igRepo)
-	evBus := bus.NewMemoryBus("node-test")
-	defer func() { _ = evBus.Close() }()
-	svc.SetEventBus(evBus)
 
-	var deltaPayload map[string]any
+	var gotDelta *CatalogDelta
 	var deltaMu sync.Mutex
-	unsub := evBus.Subscribe(bus.TopicCatalogWakeup, func(_ context.Context, ev bus.Event) {
+	svc.SetCatalogNotifier(CatalogNotifierFunc(func(_ context.Context, d CatalogDelta) {
 		deltaMu.Lock()
-		defer deltaMu.Unlock()
-		_ = json.Unmarshal(ev.Payload, &deltaPayload)
-	})
-	defer unsub()
+		cp := d
+		gotDelta = &cp
+		deltaMu.Unlock()
+	}))
 
 	if err := svc.RefreshAll(ctx); err != nil {
 		t.Fatalf("RefreshAll: %v", err)
@@ -1220,15 +1215,14 @@ func TestIdentityGraphMergeMetadataPlaystateAndTargetedSplitInvalidation(t *test
 
 	deltaMu.Lock()
 	defer deltaMu.Unlock()
-	if deltaPayload == nil {
-		t.Fatalf("expected TopicCatalogWakeup event from SplitVersion")
+	if gotDelta == nil {
+		t.Fatalf("expected CatalogDelta notification from SplitVersion")
 	}
-	if _, hasLegacy := deltaPayload["invalidate_users"]; hasLegacy {
-		t.Fatalf("TopicCatalogWakeup must not include invalidate_users key: %+v", deltaPayload)
+	if gotDelta.InvalidateUsers {
+		t.Fatalf("SplitVersion CatalogDelta must not set InvalidateUsers: %+v", *gotDelta)
 	}
-	rawUIDs, ok := deltaPayload["affected_user_ids"].([]any)
-	if !ok || len(rawUIDs) != 2 || int64(rawUIDs[0].(float64)) != 1 || int64(rawUIDs[1].(float64)) != 2 {
-		t.Fatalf("unexpected affected_user_ids in TopicCatalogWakeup: %+v", deltaPayload)
+	if !slices.Equal(gotDelta.AffectedUserIDs, []int64{1, 2}) {
+		t.Fatalf("unexpected AffectedUserIDs in CatalogDelta: %+v", *gotDelta)
 	}
 }
 
@@ -1927,10 +1921,7 @@ func TestSingleNodeSearchSyncerQueueSweepAndRebuild(t *testing.T) {
 		deletedAt:  map[int64]time.Time{},
 		activeLibs: []int64{1},
 	}
-	evBus := bus.NewMemoryBus("single-1")
-	defer func() { _ = evBus.Close() }()
-
-	sy := NewSearchSyncer(store, eng, evBus, SearchSyncerConfig{
+	sy := NewSearchSyncer(store, eng, SearchSyncerConfig{
 		FlushInterval: 20 * time.Millisecond,
 		SweepInterval: time.Hour,
 		BatchSize:     100,
@@ -1965,19 +1956,27 @@ func TestSingleNodeSearchSyncerQueueSweepAndRebuild(t *testing.T) {
 		t.Fatalf("dirty flush mismatch: upserted=%v deleted=%v", upserted, deleted)
 	}
 
-	// 3. Safety-net sweep catches mutations written directly to PG without a bus signal.
+	// 3. Library-wide EnqueueDelta without explicit ItemIDs sets needsSweep so
+	// FlushDirty executes SweepUpdated immediately instead of waiting for SweepInterval.
 	store.mu.Lock()
 	store.docsByID[4] = search.Document{ItemID: 4, LibraryID: 1, Kind: "movie", Title: "Delta"}
 	store.updatedAt[4] = time.Now().UTC()
 	store.mu.Unlock()
 
-	if err := sy.SweepUpdated(ctx); err != nil {
-		t.Fatalf("SweepUpdated: %v", err)
+	sy.EnqueueDelta(CatalogDelta{LibraryID: 1, Upserted: 50})
+	if !sy.hasPendingWork() {
+		t.Fatal("expected hasPendingWork() == true after library-wide EnqueueDelta")
+	}
+	if err := sy.FlushDirty(ctx); err != nil {
+		t.Fatalf("FlushDirty (needsSweep): %v", err)
+	}
+	if sy.hasPendingWork() {
+		t.Fatal("expected hasPendingWork() == false after FlushDirty sweep")
 	}
 	eng.mu.Lock()
 	has4 := slices.Contains(eng.upsertedIDs, int64(4))
 	eng.mu.Unlock()
 	if !has4 {
-		t.Fatalf("SweepUpdated did not pick up item 4: upserted=%v", eng.upsertedIDs)
+		t.Fatalf("FlushDirty needsSweep did not pick up item 4: upserted=%v", eng.upsertedIDs)
 	}
 }

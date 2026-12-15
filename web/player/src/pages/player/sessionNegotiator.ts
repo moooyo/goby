@@ -33,21 +33,76 @@ export type EndedTransition =
   | { readonly kind: 'completed' };
 
 /**
+ * Bounded per-playback recovery budget grouping one-shot fallback flags so
+ * fallback rules are easy to inspect and reset atomically on media load or part switch.
+ */
+export class RecoveryBudget {
+  private directFailed = false;
+  private planRefreshUsed = false;
+  private readonly rejectedWasmCodecs = new Set<string>();
+  private refreshedGrantTicket: string | null = null;
+
+  resetForMediaLoad(): void {
+    this.directFailed = false;
+    this.planRefreshUsed = false;
+    this.rejectedWasmCodecs.clear();
+    this.refreshedGrantTicket = null;
+  }
+
+  resetForPartSwitch(): void {
+    this.directFailed = false;
+  }
+
+  get directPlayFailed(): boolean {
+    return this.directFailed;
+  }
+
+  consumeDirectPlayFallback(): boolean {
+    if (this.directFailed) return false;
+    this.directFailed = true;
+    return true;
+  }
+
+  consumePlanRefresh(): boolean {
+    if (this.planRefreshUsed) return false;
+    this.planRefreshUsed = true;
+    return true;
+  }
+
+  rejectWasmCodec(codec: string | undefined): boolean {
+    const normalized = codec?.toLowerCase();
+    if (!normalized || this.rejectedWasmCodecs.has(normalized)) return false;
+    this.rejectedWasmCodecs.add(normalized);
+    return true;
+  }
+
+  filterWasmCodecs(codecs: string[] | undefined): string[] | undefined {
+    if (!codecs || this.rejectedWasmCodecs.size === 0) return codecs;
+    return codecs.filter((name) => !this.rejectedWasmCodecs.has(name));
+  }
+
+  hasRefreshedGrant(ticket: string): boolean {
+    return this.refreshedGrantTicket === ticket;
+  }
+
+  markGrantRefreshed(ticket: string): void {
+    this.refreshedGrantTicket = ticket;
+  }
+}
+
+/**
  * Manages playback session negotiation requests, multi-part coordinate
  * conversion, WASM/direct-play fallback state, and expired-grant/plan recovery.
  */
 export class SessionNegotiator {
   private readonly deps: PlayerControllerDeps;
+  private readonly recovery = new RecoveryBudget();
 
   private sessionAbort: AbortController | null = null;
   private activeSession: PlaybackSessionResponse | null = null;
   private resumeTargetMs: number | undefined = undefined;
   private createOp = '';
   private intentRevision = 0;
-  private directFailed = false;
-  private planRefreshUsed = false;
-  private rejectedWasm = new Set<string>();
-  private refreshedGrant: string | null = null;
   private observedDurationMs = 0;
 
   constructor(deps: PlayerControllerDeps) {
@@ -95,17 +150,14 @@ export class SessionNegotiator {
     this.abort();
     this.resumeTargetMs = restart ? 0 : undefined;
     this.activeSession = null;
-    this.directFailed = false;
-    this.planRefreshUsed = false;
-    this.rejectedWasm.clear();
+    this.recovery.resetForMediaLoad();
     this.createOp = '';
-    this.refreshedGrant = null;
     this.observedDurationMs = 0;
   }
 
   preparePartSwitch(positionMs: number): void {
     this.resumeTargetMs = positionMs;
-    this.directFailed = false;
+    this.recovery.resetForPartSwitch();
   }
 
   toPresentationMs(elementSec: number, latestDurMs: number): number {
@@ -182,15 +234,13 @@ export class SessionNegotiator {
       maxBitrateBps: params.state.qualityCap?.bitrateBps,
     });
 
-    if (this.directFailed) capability.prefer_cmaf_hls = true;
+    if (this.recovery.directPlayFailed) capability.prefer_cmaf_hls = true;
     if (params.prefs.parallel_downloads > 1 && this.deps.supportsMseHls()) {
       capability.prefer_parallel_buffering = true;
     }
-    if (this.rejectedWasm.size && capability.client_wasm_audio_codecs) {
-      capability.client_wasm_audio_codecs = capability.client_wasm_audio_codecs.filter(
-        (name) => !this.rejectedWasm.has(name),
-      );
-    }
+    capability.client_wasm_audio_codecs = this.recovery.filterWasmCodecs(
+      capability.client_wasm_audio_codecs,
+    );
 
     const versionId = this.activeSession?.part_version_id ?? params.target.versionId;
     const crossing =
@@ -314,16 +364,12 @@ export class SessionNegotiator {
     session: PlaybackSessionResponse,
     mediaError: VideoMediaErrorLike | null | undefined,
   ): boolean {
-    if (
+    return (
       session.tier === 'direct_play' &&
-      !this.directFailed &&
       (mediaError?.code === 3 || mediaError?.code === 4) &&
-      this.deps.supportsMseHls()
-    ) {
-      this.directFailed = true;
-      return true;
-    }
-    return false;
+      this.deps.supportsMseHls() &&
+      this.recovery.consumeDirectPlayFallback()
+    );
   }
 
   evaluateVideoEnded(params: {
@@ -368,14 +414,15 @@ export class SessionNegotiator {
   ): { patch?: MutableStatePatch } | null {
     if (detail?.code === 'wasm_decode_failed') {
       const idx = selectedAudioIdx ?? session.selected_audio_idx;
-      const codec = session.audio_tracks.find((track) => track.index === idx)?.codec.toLowerCase();
-      if (!codec || this.rejectedWasm.has(codec)) return null;
-      this.rejectedWasm.add(codec);
+      const codec = session.audio_tracks.find((track) => track.index === idx)?.codec;
+      if (!this.recovery.rejectWasmCodec(codec)) return null;
       this.resumeTargetMs = latestPosMs;
       return { patch: { negotiatedAudioIdx: idx } };
     }
-    if ((detail?.httpStatus === 409 || detail?.httpStatus === 404) && !this.planRefreshUsed) {
-      this.planRefreshUsed = true;
+    if (
+      (detail?.httpStatus === 409 || detail?.httpStatus === 404) &&
+      this.recovery.consumePlanRefresh()
+    ) {
       this.resumeTargetMs = latestPosMs;
       return {};
     }
@@ -391,13 +438,13 @@ export class SessionNegotiator {
       !shouldRefreshExpiredPlaybackSession({
         httpStatus,
         expiresAtUnixMs: session.expires_at_unix_ms,
-        alreadyRefreshed: this.refreshedGrant === session.ticket,
+        alreadyRefreshed: this.recovery.hasRefreshedGrant(session.ticket),
         nowMs: this.deps.now(),
       })
     ) {
       return false;
     }
-    this.refreshedGrant = session.ticket;
+    this.recovery.markGrantRefreshed(session.ticket);
     this.resumeTargetMs = latestPosMs > 0 ? latestPosMs : session.position_ms;
     return true;
   }

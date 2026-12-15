@@ -175,7 +175,6 @@ func TestSearchProvidersConcurrentFanOutAndDeterministicOrder(t *testing.T) {
 	svc := NewService(
 		NewMemoryRepository(),
 		nil,
-		nil,
 		WithProvider(gamma),
 		WithProvider(alpha),
 		WithProvider(beta),
@@ -239,7 +238,6 @@ func TestSearchProvidersConcurrentFanOutAndDeterministicOrder(t *testing.T) {
 	}
 	timeoutSvc := NewService(
 		NewMemoryRepository(),
-		nil,
 		nil,
 		WithProviderSearchTimeout(80*time.Millisecond),
 		WithProvider(slow),
@@ -386,7 +384,7 @@ func TestTMDBScraperCircuitBreakerAndRecovery(t *testing.T) {
 	}
 	tmdb.breaker.now = clk.Now
 
-	svc := NewService(NewMemoryRepository(), nil, nil, WithScraper(tmdb))
+	svc := NewService(NewMemoryRepository(), nil, WithScraper(tmdb))
 	ctx := context.Background()
 
 	// 5 consecutive 502 failures open the TMDB breaker.
@@ -632,7 +630,7 @@ func TestRegisterScraperBridgesIntoUnifiedProviderPipeline(t *testing.T) {
 		err:  errors.New("upstream unavailable"),
 	}
 
-	svc := NewService(repo, blobs, nil, WithScraper(customScraper), WithProvider(failingSearch))
+	svc := NewService(repo, blobs, WithScraper(customScraper), WithProvider(failingSearch))
 
 	if got := svc.ScraperNames(); !slices.Equal(got, []string{"musicbrainz"}) {
 		t.Fatalf("ScraperNames() = %v, want [musicbrainz]", got)

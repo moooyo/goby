@@ -11,7 +11,6 @@ import (
 	"strings"
 
 	"github.com/moooyo/goby/internal/kernel/metacodec"
-	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
@@ -141,11 +140,13 @@ func (s *Service) loadOrEmpty(ctx context.Context, itemID int64) (StoredMetadata
 }
 
 func (s *Service) publishDelta(ctx context.Context, stored StoredMetadata, reason string) {
-	_ = bus.PublishCatalogWakeup(ctx, s.bus, CatalogDeltaEvent{
-		LibraryID: stored.LibraryID,
-		ItemID:    stored.ItemID,
-		Reason:    reason,
-	})
+	if s.onCatalogDelta != nil {
+		s.onCatalogDelta(ctx, CatalogDeltaEvent{
+			LibraryID: stored.LibraryID,
+			ItemID:    stored.ItemID,
+			Reason:    reason,
+		})
+	}
 }
 
 func sidecarFileExists(ctx context.Context, backend storage.Backend, relPath string) (bool, error) {

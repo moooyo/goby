@@ -3,7 +3,6 @@ package jobs
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -14,17 +13,13 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
-
-	"github.com/moooyo/goby/internal/platform/bus"
 )
 
 func TestRunnerEventDrivenWakeupAndDedup(t *testing.T) {
 	q := NewMemoryQueue()
-	b := bus.NewMemoryBus("node-a")
-	defer b.Close()
 
-	// Very long fallback proves wakeup comes from bus.TopicJobsWakeup, not polling.
-	r := NewRunner(q, b, RunnerConfig{
+	// Very long fallback proves wakeup comes from Runner.Wake(), not polling.
+	r := NewRunner(q, RunnerConfig{
 		NodeID:           "node-a",
 		Concurrency:      2,
 		LeaseDuration:    time.Second,
@@ -69,7 +64,7 @@ func TestRunnerEventDrivenWakeupAndDedup(t *testing.T) {
 
 	// Trigger wakeup after retry delay for the second attempt.
 	time.Sleep(40 * time.Millisecond)
-	_ = b.Publish(ctx, bus.TopicJobsWakeup, nil)
+	r.Wake()
 
 	select {
 	case got := <-doneCh:
@@ -160,16 +155,14 @@ func TestMemoryQueuePruneFinished(t *testing.T) {
 
 func TestRunnerPeriodicPruneFinished(t *testing.T) {
 	q := NewMemoryQueue()
-	b := bus.NewMemoryBus("node-prune")
-	defer b.Close()
 
 	// Default retention should be 24h when omitted.
-	defaultRunner := NewRunner(q, b, RunnerConfig{NodeID: "node-default"})
+	defaultRunner := NewRunner(q, RunnerConfig{NodeID: "node-default"})
 	if defaultRunner.cfg.FinishedRetention != 24*time.Hour {
 		t.Fatalf("default FinishedRetention = %v, want 24h", defaultRunner.cfg.FinishedRetention)
 	}
 
-	r := NewRunner(q, b, RunnerConfig{
+	r := NewRunner(q, RunnerConfig{
 		NodeID:            "node-prune",
 		Concurrency:       1,
 		LeaseDuration:     time.Second,
@@ -216,10 +209,8 @@ func TestRunnerPeriodicPruneFinished(t *testing.T) {
 
 func TestRunnerLeaseLossCancelsJobContext(t *testing.T) {
 	q := NewMemoryQueue()
-	b := bus.NewMemoryBus("node-lease")
-	defer b.Close()
 
-	r := NewRunner(q, b, RunnerConfig{
+	r := NewRunner(q, RunnerConfig{
 		NodeID:           "node-lease",
 		Concurrency:      1,
 		LeaseDuration:    45 * time.Millisecond, // renew every 15ms
@@ -309,13 +300,11 @@ func (c *countingQueue) PruneFinished(ctx context.Context, olderThan time.Durati
 
 func TestRunnerSingleMaintenanceLoop(t *testing.T) {
 	cq := &countingQueue{MemoryQueue: NewMemoryQueue()}
-	b := bus.NewMemoryBus("node-maint")
-	defer b.Close()
 
 	// High worker concurrency (8) with short maintenance interval (25ms):
 	// previously 8 workers would each call Reclaim/Prune every 25ms (~32 calls in 110ms).
 	// With a single dedicated maintenance loop, we expect ~4 calls, far below 8x.
-	r := NewRunner(cq, b, RunnerConfig{
+	r := NewRunner(cq, RunnerConfig{
 		NodeID:              "node-maint",
 		Concurrency:         8,
 		LeaseDuration:       time.Second,
@@ -355,13 +344,11 @@ func TestRunnerSingleMaintenanceLoop(t *testing.T) {
 func TestRunnerParallelWorkerWakeupOnBatchEnqueue(t *testing.T) {
 	const workers = 4
 
-	runCase := func(t *testing.T, useBusBroadcast bool) {
+	runCase := func(t *testing.T, useDirectWake bool) {
 		q := NewMemoryQueue()
-		b := bus.NewMemoryBus("node-parallel")
-		defer b.Close()
 
 		// Huge FallbackInterval guarantees workers only wake via parallel wakeup signals.
-		r := NewRunner(q, b, RunnerConfig{
+		r := NewRunner(q, RunnerConfig{
 			NodeID:           "node-parallel",
 			Concurrency:      workers,
 			LeaseDuration:    2 * time.Second,
@@ -409,15 +396,13 @@ func TestRunnerParallelWorkerWakeupOnBatchEnqueue(t *testing.T) {
 			}
 		}
 
-		if useBusBroadcast {
-			// Simulate Scanner inserting a batch into PGQueue and publishing one TopicJobsWakeup event.
+		if useDirectWake {
+			// Simulate Scanner inserting a batch into PGQueue and invoking Runner.Wake().
 			inserted, err := q.EnqueueBatch(ctx, reqs)
 			if err != nil || inserted != workers {
 				t.Fatalf("q.EnqueueBatch: inserted=%d err=%v", inserted, err)
 			}
-			if err := b.Publish(ctx, bus.TopicJobsWakeup, map[string]any{"jobs_enqueued": inserted}); err != nil {
-				t.Fatalf("bus.Publish: %v", err)
-			}
+			r.Wake()
 		} else {
 			inserted, err := r.EnqueueBatch(ctx, reqs)
 			if err != nil || inserted != workers {
@@ -444,7 +429,7 @@ func TestRunnerParallelWorkerWakeupOnBatchEnqueue(t *testing.T) {
 	t.Run("runner_enqueue_batch", func(t *testing.T) {
 		runCase(t, false)
 	})
-	t.Run("bus_wakeup_jobs_enqueued", func(t *testing.T) {
+	t.Run("direct_wake", func(t *testing.T) {
 		runCase(t, true)
 	})
 }
@@ -452,7 +437,7 @@ func TestRunnerParallelWorkerWakeupOnBatchEnqueue(t *testing.T) {
 func TestMemoryQueueListRecentFiltersAndOrdering(t *testing.T) {
 	ctx := context.Background()
 	q := NewMemoryQueue()
-	r := NewRunner(q, nil, RunnerConfig{NodeID: "node-list"})
+	r := NewRunner(q, RunnerConfig{NodeID: "node-list"})
 
 	id1, _, err := q.Enqueue(ctx, EnqueueRequest{Kind: KindLibraryScan, ResourceKey: "library:1", Payload: map[string]any{"library_id": 1}})
 	if err != nil {
@@ -542,20 +527,16 @@ func TestEnqueueWhileRunningQueuesOneFollowUp(t *testing.T) {
 
 func TestRunnerGracefulStopRequeuesCanceledJobImmediately(t *testing.T) {
 	q := NewMemoryQueue()
-	b := bus.NewMemoryBus("node-stop")
-	defer b.Close()
 
 	var wakeupCount atomic.Int64
-	unsub := b.Subscribe(bus.TopicJobsWakeup, func(_ context.Context, _ bus.Event) {
-		wakeupCount.Add(1)
-	})
-	defer unsub()
-
-	r := NewRunner(q, b, RunnerConfig{
+	r := NewRunner(q, RunnerConfig{
 		NodeID:           "node-stop",
 		Concurrency:      1,
 		LeaseDuration:    2 * time.Minute, // long lease proves requeue is immediate, not expiry
 		FallbackInterval: time.Hour,
+	})
+	r.OnChanged(func() {
+		wakeupCount.Add(1)
 	})
 
 	started := make(chan int64, 1)
@@ -613,11 +594,9 @@ func TestRunnerGracefulStopRequeuesCanceledJobImmediately(t *testing.T) {
 	}
 }
 
-func TestMaintenanceReclaimPublishesBusWakeup(t *testing.T) {
+func TestMaintenanceReclaimNotifiesOnChanged(t *testing.T) {
 	ctx := context.Background()
 	q := NewMemoryQueue()
-	b := bus.NewMemoryBus("node-reclaim")
-	defer b.Close()
 
 	// Seed a running job whose lease is already expired.
 	id, _, err := q.Enqueue(ctx, EnqueueRequest{Kind: KindMediaAnalysis, ResourceKey: "asset:expired"})
@@ -631,48 +610,39 @@ func TestMaintenanceReclaimPublishesBusWakeup(t *testing.T) {
 	q.jobs[id].LeaseUntil = time.Now().UTC().Add(-time.Minute)
 	q.mu.Unlock()
 
-	wakeupCh := make(chan int, 4)
-	unsub := b.Subscribe(bus.TopicJobsWakeup, func(_ context.Context, ev bus.Event) {
-		var p struct {
-			Count int `json:"count"`
-		}
-		if err := json.Unmarshal(ev.Payload, &p); err == nil && p.Count > 0 {
-			wakeupCh <- p.Count
-		}
-	})
-	defer unsub()
-
-	r := NewRunner(q, b, RunnerConfig{
+	wakeupCh := make(chan struct{}, 4)
+	r := NewRunner(q, RunnerConfig{
 		NodeID:              "node-reclaim",
 		Concurrency:         1,
 		FallbackInterval:    time.Hour,
 		MaintenanceInterval: 20 * time.Millisecond,
 	})
+	r.OnChanged(func() {
+		select {
+		case wakeupCh <- struct{}{}:
+		default:
+		}
+	})
 	// Do not register KindMediaAnalysis on this node so it only runs maintenance
-	// and publishes TopicJobsWakeup for idle peer nodes.
+	// and notifies OnChanged after ReclaimExpired.
 	r.Start(ctx)
 	defer r.Stop()
 
 	select {
-	case cnt := <-wakeupCh:
-		if cnt != 1 {
-			t.Fatalf("reclaim wakeup count = %d, want 1", cnt)
-		}
+	case <-wakeupCh:
 	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for bus.TopicJobsWakeup after ReclaimExpired")
+		t.Fatal("timed out waiting for OnChanged after ReclaimExpired")
 	}
 }
 
 func TestRunnerPermanentErrorSkipsRetries(t *testing.T) {
 	ctx := context.Background()
 	q := NewMemoryQueue()
-	b := bus.NewMemoryBus("node-perm")
-	defer b.Close()
 
 	var attempts atomic.Int32
 	doneCh := make(chan struct{}, 1)
 
-	r := NewRunner(q, b, RunnerConfig{
+	r := NewRunner(q, RunnerConfig{
 		NodeID:           "node-perm",
 		Concurrency:      1,
 		FallbackInterval: 10 * time.Millisecond,
@@ -750,7 +720,7 @@ func TestWorkerLogsClaimNextError(t *testing.T) {
 		MemoryQueue: NewMemoryQueue(),
 		claimErr:    errors.New("pg connection reset"),
 	}
-	r := NewRunner(fq, nil, RunnerConfig{
+	r := NewRunner(fq, RunnerConfig{
 		NodeID:              "node-log",
 		Concurrency:         1,
 		FallbackInterval:    20 * time.Millisecond,

@@ -14,7 +14,7 @@ func TestPlaybackPressureLimitsClaimsBeforeLeaseAndRecovers(t *testing.T) {
 	var pressure atomic.Bool
 	pressure.Store(true)
 	yielded := make(chan struct{}, 4)
-	r := NewRunner(q, nil, RunnerConfig{Concurrency: 4, FallbackInterval: time.Hour, PlaybackPressure: func() bool {
+	r := NewRunner(q, RunnerConfig{Concurrency: 4, FallbackInterval: time.Hour, PlaybackPressure: func() bool {
 		if !pressure.Load() {
 			return false
 		}

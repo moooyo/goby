@@ -8,7 +8,6 @@ import (
 
 	"github.com/moooyo/goby/internal/kernel/metacodec"
 	"github.com/moooyo/goby/internal/platform/blob"
-	"github.com/moooyo/goby/internal/platform/bus"
 )
 
 func TestUploadAndDeleteArtwork(t *testing.T) {
@@ -16,8 +15,7 @@ func TestUploadAndDeleteArtwork(t *testing.T) {
 	repo := NewMemoryRepository()
 	repo.SetItemLibrary(42, 7)
 	blobs := blob.NewMemoryStore()
-	memBus := bus.NewMemoryBus("test-node")
-	svc := NewService(repo, blobs, memBus)
+	svc := NewService(repo, blobs)
 
 	if _, err := repo.Save(ctx, 42, metacodec.CanonicalMetadata{
 		Version: metacodec.FormatVersion,

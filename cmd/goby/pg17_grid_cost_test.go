@@ -96,7 +96,7 @@ func TestPG17GridCost(t *testing.T) {
 	}
 	exec(`ANALYZE users, catalog_items, user_item_state, user_library_grants`)
 	repo := catalog.NewPGRepository(pool)
-	auth := identity.NewService(identity.NewPGRepository(pool), nil)
+	auth := identity.NewService(identity.NewPGRepository(pool))
 	defer auth.Close()
 	dir := t.TempDir()
 	candidate := requireTantivyBin(t)
@@ -116,7 +116,7 @@ func TestPG17GridCost(t *testing.T) {
 	func() {
 		c := start(reference)
 		defer c.Close(context.Background())
-		syncer := catalog.NewSearchSyncer(repo, c, nil, catalog.SearchSyncerConfig{BatchSize: 2000})
+		syncer := catalog.NewSearchSyncer(repo, c, catalog.SearchSyncerConfig{BatchSize: 2000})
 		end := benchCPUPhase(t, "build")
 		now := time.Now()
 		err := syncer.FullRebuild(ctx)

@@ -21,7 +21,6 @@ import (
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
-	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/segcache"
 )
 
@@ -41,8 +40,7 @@ func setupCollectionsAPITestEnv(t *testing.T) *collectionsAPITestEnv {
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	nowFn := func() time.Time { return now }
 
-	evBus := bus.NewMemoryBus("collections-node")
-	idSvc := identity.NewService(identity.NewMemoryRepository(), evBus,
+	idSvc := identity.NewService(identity.NewMemoryRepository(),
 		identity.WithBcryptCost(bcrypt.MinCost),
 		identity.WithClock(nowFn),
 	)

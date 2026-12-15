@@ -13,7 +13,6 @@ import (
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/moooyo/goby/internal/kernel/ticket"
-	"github.com/moooyo/goby/internal/platform/bus"
 )
 
 func newTestSigner(t *testing.T) *ticket.Signer {
@@ -46,7 +45,7 @@ func TestUserCreateListAndBcryptAuthenticateResolve(t *testing.T) {
 	}
 
 	repo := NewMemoryRepository()
-	svc := NewService(repo, nil, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
+	svc := NewService(repo, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
 	defer svc.Close()
 
 	rating := int16(13)
@@ -179,14 +178,13 @@ func TestSessionRevocationPropagatesAcrossNodesViaBus(t *testing.T) {
 	now := time.Date(2026, 12, 9, 13, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
 
-	sharedBus := bus.NewMemoryBus("cluster-bus")
-	defer sharedBus.Close()
 	repo := NewMemoryRepository()
 
-	nodeA := NewService(repo, sharedBus, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
+	nodeA := NewService(repo, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
 	defer nodeA.Close()
-	nodeB := NewService(repo, sharedBus, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
+	nodeB := NewService(repo, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
 	defer nodeB.Close()
+	nodeA.OnRevocation(nodeB.applyRevocation)
 
 	user, err := nodeA.CreateUser(ctx, CreateUserInput{
 		Username: "bob",
@@ -270,14 +268,13 @@ func TestPolicyVersionBumpRevokesStaleTicketsAndAcceptsFreshTickets(t *testing.T
 	now := time.Date(2026, 12, 9, 14, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
 
-	sharedBus := bus.NewMemoryBus("cluster-bus")
-	defer sharedBus.Close()
 	repo := NewMemoryRepository()
 
-	nodeA := NewService(repo, sharedBus, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
+	nodeA := NewService(repo, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
 	defer nodeA.Close()
-	nodeB := NewService(repo, sharedBus, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
+	nodeB := NewService(repo, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
 	defer nodeB.Close()
+	nodeA.OnRevocation(nodeB.applyRevocation)
 
 	user, err := nodeA.CreateUser(ctx, CreateUserInput{
 		Username:         "carol",
@@ -355,14 +352,13 @@ func TestDisableUserRevokesTicketsAndRejectsAuth(t *testing.T) {
 	now := time.Date(2026, 12, 9, 15, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
 
-	sharedBus := bus.NewMemoryBus("cluster-bus")
-	defer sharedBus.Close()
 	repo := NewMemoryRepository()
 
-	nodeA := NewService(repo, sharedBus, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
+	nodeA := NewService(repo, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
 	defer nodeA.Close()
-	nodeB := NewService(repo, sharedBus, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
+	nodeB := NewService(repo, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
 	defer nodeB.Close()
+	nodeA.OnRevocation(nodeB.applyRevocation)
 
 	user, err := nodeA.CreateUser(ctx, CreateUserInput{
 		Username: "dave",
@@ -409,7 +405,7 @@ func TestWarmRevocationsPruneAndConcurrency(t *testing.T) {
 	clock := func() time.Time { return now }
 
 	repo := NewMemoryRepository()
-	nodeA := NewService(repo, nil, WithBcryptCost(bcrypt.MinCost), WithClock(clock), WithRevocationTTL(10*time.Minute))
+	nodeA := NewService(repo, WithBcryptCost(bcrypt.MinCost), WithClock(clock), WithRevocationTTL(10*time.Minute))
 	defer nodeA.Close()
 
 	user, err := nodeA.CreateUser(ctx, CreateUserInput{
@@ -432,7 +428,7 @@ func TestWarmRevocationsPruneAndConcurrency(t *testing.T) {
 	}
 
 	// Cold-started Node B warms its RevocationCache from durable storage.
-	nodeB := NewService(repo, nil, WithClock(clock))
+	nodeB := NewService(repo, WithClock(clock))
 	defer nodeB.Close()
 	if err := nodeB.WarmRevocations(ctx); err != nil {
 		t.Fatalf("WarmRevocations: %v", err)
@@ -515,9 +511,9 @@ func TestTokenCacheRevalidatesAfterTTLWhenRevocationExpired(t *testing.T) {
 
 	repo := NewMemoryRepository()
 	// Node A and Node B share the repository without a bus (or after revocation expiry).
-	nodeA := NewService(repo, nil, WithBcryptCost(bcrypt.MinCost), WithClock(clock), WithRevocationTTL(12*time.Hour+time.Minute))
+	nodeA := NewService(repo, WithBcryptCost(bcrypt.MinCost), WithClock(clock), WithRevocationTTL(12*time.Hour+time.Minute))
 	defer nodeA.Close()
-	nodeB := NewService(repo, nil, WithBcryptCost(bcrypt.MinCost), WithClock(clock), WithRevocationTTL(12*time.Hour+time.Minute))
+	nodeB := NewService(repo, WithBcryptCost(bcrypt.MinCost), WithClock(clock), WithRevocationTTL(12*time.Hour+time.Minute))
 	defer nodeB.Close()
 
 	if DefaultTokenCacheTTL >= DefaultRevocationTTL {
@@ -687,7 +683,7 @@ func TestServicePruneLoopAndEnableUser(t *testing.T) {
 	}
 
 	repo := NewMemoryRepository()
-	svc := NewService(repo, nil, WithBcryptCost(bcrypt.MinCost), WithClock(clock), WithRevocationTTL(5*time.Minute))
+	svc := NewService(repo, WithBcryptCost(bcrypt.MinCost), WithClock(clock), WithRevocationTTL(5*time.Minute))
 
 	user, err := svc.CreateUser(ctx, CreateUserInput{
 		Username: "grace",
@@ -762,7 +758,7 @@ func TestPruneExpiredSessions(t *testing.T) {
 	}
 
 	repo := NewMemoryRepository()
-	svc := NewService(repo, nil, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
+	svc := NewService(repo, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
 	defer svc.Close()
 
 	_, err := svc.CreateUser(ctx, CreateUserInput{
@@ -850,13 +846,12 @@ func TestResetPasswordAndListUserSessions(t *testing.T) {
 	}
 
 	repo := NewMemoryRepository()
-	evBus := bus.NewMemoryBus("node-a")
-	defer evBus.Close()
 
-	nodeA := NewService(repo, evBus, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
+	nodeA := NewService(repo, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
 	defer nodeA.Close()
-	nodeB := NewService(repo, evBus, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
+	nodeB := NewService(repo, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
 	defer nodeB.Close()
+	nodeA.OnRevocation(nodeB.applyRevocation)
 
 	user, err := nodeA.CreateUser(ctx, CreateUserInput{
 		Username: "ivan",
@@ -957,13 +952,12 @@ func TestEnableUserClearsPersistedRevocationAndBroadcastsToPeer(t *testing.T) {
 	clock := func() time.Time { return now }
 
 	repo := NewMemoryRepository()
-	evBus := bus.NewMemoryBus("node-a")
-	defer evBus.Close()
 
-	nodeA := NewService(repo, evBus, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
+	nodeA := NewService(repo, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
 	defer nodeA.Close()
-	nodeB := NewService(repo, evBus, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
+	nodeB := NewService(repo, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
 	defer nodeB.Close()
+	nodeA.OnRevocation(nodeB.applyRevocation)
 
 	user, err := nodeA.CreateUser(ctx, CreateUserInput{
 		Username: "judy",
@@ -1017,7 +1011,7 @@ func TestEnableUserClearsPersistedRevocationAndBroadcastsToPeer(t *testing.T) {
 
 	// Simulate node restart: a brand-new nodeC warming from repo must NOT reload the stale ban
 	// and MUST still enforce PolicyVersion=2 and AuthGen=4.
-	nodeC := NewService(repo, nil, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
+	nodeC := NewService(repo, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
 	defer nodeC.Close()
 	if err := nodeC.WarmRevocations(ctx); err != nil {
 		t.Fatalf("nodeC WarmRevocations: %v", err)
@@ -1037,7 +1031,7 @@ func TestAuthenticateMissingUserRunsDummyBcrypt(t *testing.T) {
 	// Use cost 10 so real bcrypt verification takes tens of milliseconds, making
 	// a missing dummy bcrypt call immediately detectable.
 	const testCost = 10
-	svc := NewService(repo, nil, WithBcryptCost(testCost))
+	svc := NewService(repo, WithBcryptCost(testCost))
 	defer svc.Close()
 
 	// Warm the cached dummy hash so we measure CompareHashAndPassword itself.
@@ -1078,13 +1072,12 @@ func TestMonotonicAuthGenDisableEnablePeerAndRestart(t *testing.T) {
 	clock := func() time.Time { return now }
 
 	repo := NewMemoryRepository()
-	evBus := bus.NewMemoryBus("cluster-bus")
-	defer evBus.Close()
 
-	nodeA := NewService(repo, evBus, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
+	nodeA := NewService(repo, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
 	defer nodeA.Close()
-	nodeB := NewService(repo, evBus, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
+	nodeB := NewService(repo, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
 	defer nodeB.Close()
+	nodeA.OnRevocation(nodeB.applyRevocation)
 
 	user, err := nodeA.CreateUser(ctx, CreateUserInput{
 		Username: "liam",
@@ -1150,7 +1143,7 @@ func TestMonotonicAuthGenDisableEnablePeerAndRestart(t *testing.T) {
 	}
 
 	// Cold restart (nodeC): WarmRevocations loads UserAuthState from repository.
-	nodeC := NewService(repo, nil, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
+	nodeC := NewService(repo, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
 	defer nodeC.Close()
 	if err := nodeC.WarmRevocations(ctx); err != nil {
 		t.Fatalf("nodeC WarmRevocations: %v", err)
@@ -1169,13 +1162,12 @@ func TestAuthGenIncrementsOnPolicyLibraryGrantsResetPasswordAndDelete(t *testing
 	clock := func() time.Time { return now }
 
 	repo := NewMemoryRepository()
-	evBus := bus.NewMemoryBus("cluster-bus")
-	defer evBus.Close()
 
-	nodeA := NewService(repo, evBus, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
+	nodeA := NewService(repo, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
 	defer nodeA.Close()
-	nodeB := NewService(repo, evBus, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
+	nodeB := NewService(repo, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
 	defer nodeB.Close()
+	nodeA.OnRevocation(nodeB.applyRevocation)
 
 	user, err := nodeA.CreateUser(ctx, CreateUserInput{
 		Username:         "mia",
@@ -1255,7 +1247,7 @@ func TestRevocationCacheFreshnessFuseStrictAuthGenAndReconcileClear(t *testing.T
 	}
 
 	repo := NewMemoryRepository()
-	svc := NewService(repo, nil,
+	svc := NewService(repo,
 		WithBcryptCost(bcrypt.MinCost),
 		WithClock(clock),
 		WithRequireAuthGen(true),
@@ -1317,13 +1309,12 @@ func TestUpdateOwnPreferencesPreservesAuthGenAndRefreshesPeerTokenCache(t *testi
 	clock := func() time.Time { return now }
 
 	repo := NewMemoryRepository()
-	evBus := bus.NewMemoryBus("prefs-cluster")
-	defer evBus.Close()
 
-	nodeA := NewService(repo, evBus, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
+	nodeA := NewService(repo, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
 	defer nodeA.Close()
-	nodeB := NewService(repo, evBus, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
+	nodeB := NewService(repo, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
 	defer nodeB.Close()
+	nodeA.OnRevocation(nodeB.applyRevocation)
 
 	alice, err := nodeA.CreateUser(ctx, CreateUserInput{
 		Username:         "alice-prefs",
@@ -1462,7 +1453,7 @@ func TestUpdateOwnPreferencesPreservesAuthGenAndRefreshesPeerTokenCache(t *testi
 	}
 
 	// Standalone service with bus == nil must still refresh local tokenCache immediately.
-	standalone := NewService(repo, nil, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
+	standalone := NewService(repo, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
 	defer standalone.Close()
 	if _, err := standalone.ResolveToken(ctx, aliceTok1); err != nil {
 		t.Fatalf("standalone ResolveToken warm: %v", err)
@@ -1496,7 +1487,7 @@ func TestResolveTokenSingleflightCoalescesConcurrentColdMisses(t *testing.T) {
 
 	base := NewMemoryRepository()
 	repo := &slowCountingTokenRepo{MemoryRepository: base}
-	svc := NewService(repo, nil, WithBcryptCost(bcrypt.MinCost))
+	svc := NewService(repo, WithBcryptCost(bcrypt.MinCost))
 	defer svc.Close()
 
 	user, err := svc.CreateUser(ctx, CreateUserInput{

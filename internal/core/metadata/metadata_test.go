@@ -7,7 +7,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -18,7 +17,6 @@ import (
 
 	"github.com/moooyo/goby/internal/kernel/metacodec"
 	"github.com/moooyo/goby/internal/platform/blob"
-	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
@@ -62,22 +60,16 @@ func TestImportSidecarNFOAndArtwork(t *testing.T) {
 	repo := NewMemoryRepository()
 	repo.SetItemLibrary(101, 7)
 	blobs := blob.NewMemoryStore()
-	eventBus := bus.NewMemoryBus("node-1")
-	svc := NewService(repo, blobs, eventBus)
 
 	var (
 		mu     sync.Mutex
 		events []CatalogDeltaEvent
 	)
-	unsub := eventBus.Subscribe(bus.TopicCatalogWakeup, func(_ context.Context, ev bus.Event) {
-		var delta CatalogDeltaEvent
-		if err := json.Unmarshal(ev.Payload, &delta); err == nil {
-			mu.Lock()
-			events = append(events, delta)
-			mu.Unlock()
-		}
-	})
-	defer unsub()
+	svc := NewService(repo, blobs, WithCatalogDeltaHook(func(_ context.Context, delta CatalogDeltaEvent) {
+		mu.Lock()
+		events = append(events, delta)
+		mu.Unlock()
+	}))
 
 	nfo := `<?xml version="1.0" encoding="utf-8"?>
 <movie>
@@ -173,7 +165,7 @@ func TestImportSidecarUsesNFOAndRejectsBadImage(t *testing.T) {
 	ctx := context.Background()
 	repo := NewMemoryRepository()
 	blobs := blob.NewMemoryStore()
-	svc := NewService(repo, blobs, nil)
+	svc := NewService(repo, blobs)
 
 	nfo := `<movie><title>Fallback NFO Title</title><year>2020</year></movie>`
 
@@ -224,8 +216,7 @@ func TestManualEditLocksPreservedAcrossImportsAndUnlock(t *testing.T) {
 	ctx := context.Background()
 	repo := NewMemoryRepository()
 	repo.SetItemLibrary(301, 1)
-	eventBus := bus.NewMemoryBus("node-1")
-	svc := NewService(repo, blob.NewMemoryStore(), eventBus)
+	svc := NewService(repo, blob.NewMemoryStore())
 
 	// Initial import from Emby NFO.
 	initialNFO := `<movie>
@@ -335,7 +326,6 @@ func TestRunScraperInvalidImageRejectionAndValidPNG(t *testing.T) {
 	repo := NewMemoryRepository()
 	repo.SetItemLibrary(501, 3)
 	blobs := blob.NewMemoryStore()
-	eventBus := bus.NewMemoryBus("node-1")
 
 	badScraper := &mockScraper{
 		name: "mock_bad",
@@ -365,7 +355,7 @@ func TestRunScraperInvalidImageRejectionAndValidPNG(t *testing.T) {
 		},
 	}
 
-	svc := NewService(repo, blobs, eventBus, WithScraper(badScraper), WithScraper(goodScraper))
+	svc := NewService(repo, blobs, WithScraper(badScraper), WithScraper(goodScraper))
 
 	// Pre-seed locked title to ensure scraper also respects locked_fields.
 	if _, err := svc.UpdateManual(ctx, 501, metacodec.CanonicalMetadata{
@@ -428,7 +418,7 @@ func TestServiceConcurrentAccess(t *testing.T) {
 	ctx := context.Background()
 	repo := NewMemoryRepository()
 	repo.SetItemLibrary(701, 1)
-	svc := NewService(repo, blob.NewMemoryStore(), bus.NewMemoryBus("node-race"))
+	svc := NewService(repo, blob.NewMemoryStore())
 
 	if _, err := svc.UpdateManual(ctx, 701, metacodec.CanonicalMetadata{
 		Kind:  metacodec.KindMovie,
@@ -544,7 +534,7 @@ func TestImportSidecarWithHintsZeroStatCalls(t *testing.T) {
 	repo.SetItemLibrary(901, 5)
 	repo.SetItemLibrary(902, 5)
 	blobs := blob.NewMemoryStore()
-	svc := NewService(repo, blobs, nil)
+	svc := NewService(repo, blobs)
 
 	nfo := `<?xml version="1.0" encoding="utf-8"?><movie><title>Arrival</title><year>2016</year><mpaa>PG-13</mpaa></movie>`
 	poster := sampleJPEG()
@@ -596,7 +586,7 @@ func TestConcurrentUpdateManualAndImportReaderPreservesLockedFields(t *testing.T
 	ctx := context.Background()
 	repo := NewMemoryRepository()
 	repo.SetItemLibrary(777, 1)
-	svc := NewService(repo, blob.NewMemoryStore(), nil)
+	svc := NewService(repo, blob.NewMemoryStore())
 
 	// Seed initial metadata.
 	if _, err := svc.ImportReader(ctx, 777, "emby_nfo", strings.NewReader(`<movie><title>Original</title><plot>Initial plot</plot><year>2020</year></movie>`)); err != nil {

@@ -31,7 +31,6 @@ import (
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
-	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/segcache"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
@@ -164,7 +163,6 @@ func (r *stubAssetResolver) ResolveAsset(_ context.Context, assetID int64) (medi
 
 type testEnv struct {
 	now              time.Time
-	bus              *bus.MemoryBus
 	idSvc            *identity.Service
 	catRepo          *stubCatalogRepo
 	catSvc           *catalog.Service
@@ -203,9 +201,8 @@ func setupTestEnv(t *testing.T) *testEnv {
 	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
 	nowFn := func() time.Time { return now }
 
-	evBus := bus.NewMemoryBus("node-test-1")
 	idRepo := identity.NewMemoryRepository()
-	idSvc := identity.NewService(idRepo, evBus,
+	idSvc := identity.NewService(idRepo,
 		identity.WithBcryptCost(bcrypt.MinCost),
 		identity.WithClock(nowFn),
 	)
@@ -356,7 +353,7 @@ func setupTestEnv(t *testing.T) *testEnv {
 	}
 
 	psStore := playstate.NewMemoryStore()
-	psSvc := playstate.NewService(psStore, evBus, playstate.Config{NodeID: "node-test-1"})
+	psSvc := playstate.NewService(psStore, playstate.Config{NodeID: "node-test-1"})
 	psSvc.OnDelta(func(st playstate.ItemState) {
 		sum := catalog.UserItemSummary{
 			Watched:        st.Watched,
@@ -411,7 +408,6 @@ func setupTestEnv(t *testing.T) *testEnv {
 
 	env := &testEnv{
 		now:             now,
-		bus:             evBus,
 		idSvc:           idSvc,
 		catRepo:         catRepo,
 		catSvc:          catSvc,
@@ -426,7 +422,7 @@ func setupTestEnv(t *testing.T) *testEnv {
 		subBytes:        subBytes,
 	}
 
-	curator := newStubMediaCurator(catRepo, catSvc, evBus)
+	curator := newStubMediaCurator(catRepo, catSvc)
 	env.curator = curator
 
 	h := apiv1.NewHandler(apiv1.Config{
@@ -436,7 +432,6 @@ func setupTestEnv(t *testing.T) *testEnv {
 		Playstate:   psSvc,
 		MediaPlane:  mpSvc,
 		Curator:     curator,
-		EventBus:    evBus,
 		Diagnostics: diagnostics,
 		ReleaseSession: func(sessionID int64) {
 			env.releasedSessions = append(env.releasedSessions, sessionID)
@@ -444,6 +439,9 @@ func setupTestEnv(t *testing.T) *testEnv {
 		Now: nowFn,
 	})
 	t.Cleanup(func() { _ = h.Close() })
+	idSvc.OnRevocation(h.NotifyRevocation)
+	psSvc.OnDelta(h.NotifyPlaystateChanged)
+	psSvc.OnLiveSessionChanged(h.NotifyLiveSessionsChanged)
 	env.handler = h
 
 	rootMux := http.NewServeMux()
@@ -979,8 +977,7 @@ func TestPlaybackSessionGridInterlacedAndFontURLs(t *testing.T) {
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	nowFn := func() time.Time { return now }
 
-	evBus := bus.NewMemoryBus("node-p1-test")
-	idSvc := identity.NewService(identity.NewMemoryRepository(), evBus,
+	idSvc := identity.NewService(identity.NewMemoryRepository(),
 		identity.WithBcryptCost(bcrypt.MinCost),
 		identity.WithClock(nowFn),
 	)
@@ -1159,8 +1156,7 @@ func TestPlaybackSessionPerTrackSubtitleFontURLs(t *testing.T) {
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	nowFn := func() time.Time { return now }
 
-	evBus := bus.NewMemoryBus("node-font-test")
-	idSvc := identity.NewService(identity.NewMemoryRepository(), evBus,
+	idSvc := identity.NewService(identity.NewMemoryRepository(),
 		identity.WithBcryptCost(bcrypt.MinCost),
 		identity.WithClock(nowFn),
 	)
@@ -1408,9 +1404,7 @@ func TestCreatePlaybackSessionPlayableSegmentsWindowTicket(t *testing.T) {
 	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
 	nowFn := func() time.Time { return now }
 
-	evBus := bus.NewMemoryBus("window-test-bus")
-	defer func() { _ = evBus.Close() }()
-	idSvc := identity.NewService(identity.NewMemoryRepository(), evBus, identity.WithBcryptCost(bcrypt.MinCost), identity.WithClock(nowFn))
+	idSvc := identity.NewService(identity.NewMemoryRepository(), identity.WithBcryptCost(bcrypt.MinCost), identity.WithClock(nowFn))
 	defer func() { _ = idSvc.Close() }()
 
 	allowTC := true

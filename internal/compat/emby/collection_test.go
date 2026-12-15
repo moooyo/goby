@@ -18,7 +18,6 @@ import (
 	"github.com/moooyo/goby/internal/core/collections"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/kernel/idcodec"
-	"github.com/moooyo/goby/internal/platform/bus"
 )
 
 type embyColTestEnv struct {
@@ -38,8 +37,7 @@ func setupEmbyCollectionTestEnv(t *testing.T) *embyColTestEnv {
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	nowFn := func() time.Time { return now }
 
-	evBus := bus.NewMemoryBus("emby-col-test")
-	idSvc := identity.NewService(identity.NewMemoryRepository(), evBus,
+	idSvc := identity.NewService(identity.NewMemoryRepository(),
 		identity.WithBcryptCost(bcrypt.MinCost),
 		identity.WithClock(nowFn),
 	)

@@ -104,7 +104,7 @@ func TestPG17PlayableSegmentsAndIdentityGraph(t *testing.T) {
 	defer func() { _ = tvBackend.Close() }()
 
 	ingestRepo := ingest.NewPGRepository(pool)
-	scanner := ingest.NewScanner(ingestRepo, nil, nil, pg17StaticProber{}, ingest.ScannerConfig{Workers: 2, BatchSize: 16, SyncProbe: true})
+	scanner := ingest.NewScanner(ingestRepo, nil, pg17StaticProber{}, ingest.ScannerConfig{Workers: 2, BatchSize: 16, SyncProbe: true})
 	scanStats, err := scanner.ScanLibrary(ctx, ingest.LibraryTarget{
 		LibraryID: tvLibID,
 		Kind:      ingest.LibraryKindTV,

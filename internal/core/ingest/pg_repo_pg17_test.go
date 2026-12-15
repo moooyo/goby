@@ -413,7 +413,7 @@ func TestPG17Wave1AScopedPrefixETagDurableJobsAndCuration(t *testing.T) {
 	_ = mem.Put("Incoming/CrossDir (2024).mkv", []byte("cross-dir-move-bytes"), t0, `"etag-cross-v1"`)
 
 	failTxQ := &failingPGTxQueue{PGQueue: pgQueue, fail: true}
-	txScanner := NewScanner(repo, failTxQ, nil, nil, ScannerConfig{Workers: 2, BatchSize: 16})
+	txScanner := NewScanner(repo, failTxQ, nil, ScannerConfig{Workers: 2, BatchSize: 16})
 	if _, err := txScanner.ScanLibrary(ctx, LibraryTarget{LibraryID: libID, Kind: LibraryKindMovie, Backend: mem}); err == nil {
 		t.Fatal("expected atomic scan to fail on EnqueueBatchTx error")
 	}
@@ -482,7 +482,7 @@ func TestPG17Wave1AScopedPrefixETagDurableJobsAndCuration(t *testing.T) {
 	_ = mem.Put("Recover/JobRecover (2024).mkv", []byte("recover-job-bytes"), t0, `"etag-rec-1"`)
 	nonTxFailQ := &faultInjectingQueue{Queue: pgQueue, failErr: errors.New("non-tx queue down")}
 	nonTxFailQ.failRemaining.Store(1)
-	nonTxScanner := NewScanner(repo, nonTxFailQ, nil, nil, ScannerConfig{Workers: 2, BatchSize: 16})
+	nonTxScanner := NewScanner(repo, nonTxFailQ, nil, ScannerConfig{Workers: 2, BatchSize: 16})
 	if _, err := nonTxScanner.ScanLibrary(ctx, LibraryTarget{LibraryID: libID, Kind: LibraryKindMovie, Prefix: "Recover", Backend: mem}); err == nil {
 		t.Fatal("expected non-tx scan to fail on queue error")
 	}
@@ -649,7 +649,7 @@ func TestPG17PartitionedIncrementalScanResumeAndDelta(t *testing.T) {
 
 	repo := NewPGRepository(direct)
 	pgQueue := jobs.NewPGQueue(direct)
-	scanner := NewScanner(repo, pgQueue, nil, nil, ScannerConfig{
+	scanner := NewScanner(repo, pgQueue, nil, ScannerConfig{
 		Workers:       4,
 		BatchSize:     2,
 		PartitionSize: 3,

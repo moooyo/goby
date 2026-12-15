@@ -27,7 +27,6 @@ import (
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/metacodec"
 	"github.com/moooyo/goby/internal/kernel/ticket"
-	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/segcache"
 )
 
@@ -313,8 +312,7 @@ func setupAdminEnv(t *testing.T) *adminTestEnv {
 	now := time.Date(2026, 12, 9, 14, 0, 0, 0, time.UTC)
 	nowFn := func() time.Time { return now }
 
-	evBus := bus.NewMemoryBus("admin-node-1")
-	idSvc := identity.NewService(identity.NewMemoryRepository(), evBus,
+	idSvc := identity.NewService(identity.NewMemoryRepository(),
 		identity.WithBcryptCost(bcrypt.MinCost),
 		identity.WithClock(nowFn),
 	)
@@ -347,9 +345,9 @@ func setupAdminEnv(t *testing.T) *adminTestEnv {
 		t.Fatalf("auth viewer: %v", err)
 	}
 
-	psSvc := playstate.NewService(playstate.NewMemoryStore(), evBus, playstate.Config{NodeID: "admin-node-1"})
+	psSvc := playstate.NewService(playstate.NewMemoryStore(), playstate.Config{NodeID: "admin-node-1"})
 	jobQueue := jobs.NewMemoryQueue()
-	jobRunner := jobs.NewRunner(jobQueue, evBus, jobs.RunnerConfig{NodeID: "admin-node-1"})
+	jobRunner := jobs.NewRunner(jobQueue, jobs.RunnerConfig{NodeID: "admin-node-1"})
 	metaAdmin := newMemMetadataAdmin()
 	metaAdmin.seed(42, metacodec.CanonicalMetadata{
 		Format:      metacodec.FormatTag,
@@ -1026,9 +1024,7 @@ func TestAdminOperationalEndpointsMetricsTokenAndAuditLog(t *testing.T) {
 	var auditBuf bytes.Buffer
 	auditLogger := slog.New(slog.NewJSONHandler(&auditBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
-	evBus := bus.NewMemoryBus("admin-p4-node")
-	defer evBus.Close()
-	idSvc := identity.NewService(identity.NewMemoryRepository(), evBus,
+	idSvc := identity.NewService(identity.NewMemoryRepository(),
 		identity.WithBcryptCost(bcrypt.MinCost),
 		identity.WithClock(nowFn),
 	)
@@ -1060,7 +1056,7 @@ func TestAdminOperationalEndpointsMetricsTokenAndAuditLog(t *testing.T) {
 		t.Fatalf("auth alice: %v", err)
 	}
 
-	psSvc := playstate.NewService(playstate.NewMemoryStore(), evBus, playstate.Config{NodeID: "admin-p4-node"})
+	psSvc := playstate.NewService(playstate.NewMemoryStore(), playstate.Config{NodeID: "admin-p4-node"})
 	if _, err := psSvc.AdmitPlayback(ctx, playstate.AdmitPlaybackRequest{
 		PlaybackID: 4242, AuthSessionID: 4242, UserID: viewer.ID, ItemID: 99, AssetID: 100, Tier: "transcode", PositionMS: 5000, Now: now,
 	}); err != nil {
@@ -1068,7 +1064,7 @@ func TestAdminOperationalEndpointsMetricsTokenAndAuditLog(t *testing.T) {
 	}
 
 	jobQ := jobs.NewMemoryQueue()
-	jobRunner := jobs.NewRunner(jobQ, evBus, jobs.RunnerConfig{NodeID: "admin-p4-node"})
+	jobRunner := jobs.NewRunner(jobQ, jobs.RunnerConfig{NodeID: "admin-p4-node"})
 	_, _, _ = jobQ.Enqueue(ctx, jobs.EnqueueRequest{Kind: jobs.KindLibraryScan, ResourceKey: "library:1"})
 	jFailID, _, _ := jobQ.Enqueue(ctx, jobs.EnqueueRequest{Kind: jobs.KindMetadataScrape, ResourceKey: "item:99", MaxAttempts: 1})
 	claimed, _ := jobQ.ClaimNext(ctx, "w1", []string{jobs.KindMetadataScrape}, time.Minute)
@@ -1336,9 +1332,7 @@ func TestIdentityMergeSplitAndWebhookIngestEndpoints(t *testing.T) {
 	now := time.Date(2026, 3, 28, 12, 0, 0, 0, time.UTC)
 	nowFn := func() time.Time { return now }
 
-	evBus := bus.NewMemoryBus("node-webhook")
-	defer func() { _ = evBus.Close() }()
-	idSvc := identity.NewService(identity.NewMemoryRepository(), evBus,
+	idSvc := identity.NewService(identity.NewMemoryRepository(),
 		identity.WithBcryptCost(bcrypt.MinCost),
 		identity.WithClock(nowFn),
 	)
@@ -1369,7 +1363,7 @@ func TestIdentityMergeSplitAndWebhookIngestEndpoints(t *testing.T) {
 	}
 
 	jobQueue := jobs.NewMemoryQueue()
-	jobRunner := jobs.NewRunner(jobQueue, evBus, jobs.RunnerConfig{NodeID: "node-webhook"})
+	jobRunner := jobs.NewRunner(jobQueue, jobs.RunnerConfig{NodeID: "node-webhook"})
 
 	libAdmin := &stubWebhookLibAdmin{
 		libs: []adminapi.LibrarySummary{
@@ -1570,9 +1564,7 @@ func TestMetadataProviderSearchScrapeAndUnlockEndpoints(t *testing.T) {
 	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
 
 	idRepo := identity.NewMemoryRepository()
-	evBus := bus.NewMemoryBus("reid-node")
-	defer func() { _ = evBus.Close() }()
-	idSvc := identity.NewService(idRepo, evBus, identity.WithClock(func() time.Time { return now }))
+	idSvc := identity.NewService(idRepo, identity.WithClock(func() time.Time { return now }))
 	defer func() { _ = idSvc.Close() }()
 
 	_, _ = idSvc.CreateUser(ctx, identity.CreateUserInput{Username: "admin", Password: "password123", Role: identity.RoleAdmin})

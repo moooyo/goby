@@ -1,7 +1,6 @@
 package apiv1
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,7 +12,6 @@ import (
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/playstate"
-	"github.com/moooyo/goby/internal/platform/bus"
 )
 
 const (
@@ -53,17 +51,6 @@ type RealtimeEvent struct {
 	Reason         string            `json:"reason,omitempty"`
 }
 
-type catalogDeltaBusPayload struct {
-	LibraryID     int64           `json:"library_id"`
-	ItemID        int64           `json:"item_id"`
-	ItemIDs       []int64         `json:"item_ids"`
-	Upserted      int             `json:"upserted"`
-	MarkedMissing int             `json:"marked_missing"`
-	Deleted       json.RawMessage `json:"deleted"`
-	AssetOnly     bool            `json:"asset_only"`
-	Reason        string          `json:"reason"`
-}
-
 type sseClient struct {
 	sessionID int64
 	userID    int64
@@ -87,38 +74,26 @@ func (c *sseClient) close() {
 }
 
 type eventHub struct {
-	eventBus     bus.Bus
 	now          func() time.Time
 	pingInterval time.Duration
 
 	mu      sync.RWMutex
 	closed  bool
 	clients map[*sseClient]struct{}
-
-	unsubMu          sync.Mutex
-	unsubPlaystate   func()
-	unsubRevocation  func()
-	unsubLiveSession func()
-	unsubJobsWakeup  func()
 }
 
-func newEventHub(eventBus bus.Bus, nowFn func() time.Time, pingInterval, _ time.Duration) *eventHub {
+func newEventHub(nowFn func() time.Time, pingInterval, _ time.Duration) *eventHub {
 	if nowFn == nil {
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
 	if pingInterval <= 0 {
 		pingInterval = defaultEventsPingInterval
 	}
-	hub := &eventHub{
-		eventBus:     eventBus,
+	return &eventHub{
 		now:          nowFn,
 		pingInterval: pingInterval,
 		clients:      make(map[*sseClient]struct{}),
 	}
-	if eventBus != nil {
-		hub.subscribeBus()
-	}
-	return hub
 }
 
 // SetTrustedProxies is a no-op retained for Handler wiring compatibility.
@@ -138,23 +113,58 @@ func (h *Handler) NotifyCatalogProjected(batch catalog.CatalogProjectionBatch) {
 		if lib.AssetOnly && len(itemIDs) == 0 {
 			continue
 		}
-		var deletedRaw json.RawMessage
-		if lib.Deleted {
-			deletedRaw = json.RawMessage("true")
-		}
 		var singleItemID int64
 		if len(itemIDs) == 1 {
 			singleItemID = itemIDs[0]
 		}
-		h.events.pushCatalogChanged(catalogDeltaBusPayload{
-			LibraryID: lib.LibraryID,
-			Deleted:   deletedRaw,
-			ItemID:    singleItemID,
-			ItemIDs:   itemIDs,
-			Upserted:  len(lib.UpsertedItemIDs),
-			Reason:    batch.Reason,
-		})
+		upserted := lib.Upserted
+		if upserted == 0 {
+			upserted = len(lib.UpsertedItemIDs)
+		}
+		h.events.pushCatalogChanged(lib.LibraryID, lib.Deleted, singleItemID, itemIDs, upserted, lib.MarkedMissing, batch.Reason)
 	}
+}
+
+// NotifyPlaystateChanged pushes a playstate_changed event to the affected user's SSE clients.
+func (h *Handler) NotifyPlaystateChanged(st playstate.ItemState) {
+	if h == nil || h.events == nil || st.PartialProgress {
+		return
+	}
+	h.events.pushPlaystateChanged(st)
+}
+
+// NotifyRevocation closes and notifies SSE clients impacted by a session, user,
+// or policy revocation.
+func (h *Handler) NotifyRevocation(entry identity.RevocationEntry) {
+	if h == nil || h.events == nil || entry.Clear || entry.RefreshTokenOnly {
+		return
+	}
+	switch {
+	case entry.Scope == identity.RevocationSession && entry.TargetID > 0:
+		h.events.revokeSession(entry.TargetID, "session_revoked")
+	case entry.AuthState != nil && entry.AuthState.Disabled && entry.AuthState.UserID > 0:
+		h.events.revokeUser(entry.AuthState.UserID, "user_disabled")
+	case entry.Scope == identity.RevocationPolicy && entry.TargetID > 0:
+		h.events.revokeUser(entry.TargetID, "policy_updated")
+	case entry.Scope == identity.RevocationUser && entry.AuthState == nil && entry.TargetID > 0:
+		h.events.revokeUser(entry.TargetID, "user_revoked")
+	}
+}
+
+// NotifyLiveSessionsChanged pushes a live_sessions_changed signal to admin SSE clients.
+func (h *Handler) NotifyLiveSessionsChanged() {
+	if h == nil || h.events == nil {
+		return
+	}
+	h.events.pushAdminSignal(EventTypeLiveSessionsChanged)
+}
+
+// NotifyJobsChanged pushes a jobs_changed signal to admin SSE clients.
+func (h *Handler) NotifyJobsChanged() {
+	if h == nil || h.events == nil {
+		return
+	}
+	h.events.pushAdminSignal(EventTypeJobsChanged)
 }
 
 func (hub *eventHub) register(c *sseClient) bool {
@@ -198,66 +208,10 @@ func (hub *eventHub) removeMatching(pred func(*sseClient) bool) []*sseClient {
 	return out
 }
 
-func (hub *eventHub) subscribeBus() {
-	hub.unsubMu.Lock()
-	defer hub.unsubMu.Unlock()
-
-	hub.unsubPlaystate = hub.eventBus.Subscribe(bus.TopicPlaystate, func(_ context.Context, ev bus.Event) {
-		if len(ev.Payload) == 0 {
-			return
-		}
-		var st playstate.ItemState
-		if err := json.Unmarshal(ev.Payload, &st); err != nil {
-			return
-		}
-		hub.pushPlaystateChanged(st)
-	})
-
-	hub.unsubRevocation = hub.eventBus.Subscribe(bus.TopicRevocation, func(_ context.Context, ev bus.Event) {
-		if len(ev.Payload) == 0 {
-			return
-		}
-		var entry identity.RevocationEntry
-		if err := json.Unmarshal(ev.Payload, &entry); err != nil || entry.Clear || entry.RefreshTokenOnly {
-			return
-		}
-		switch {
-		case entry.Scope == identity.RevocationSession && entry.TargetID > 0:
-			hub.revokeSession(entry.TargetID, "session_revoked")
-		case entry.AuthState != nil && entry.AuthState.Disabled && entry.AuthState.UserID > 0:
-			hub.revokeUser(entry.AuthState.UserID, "user_disabled")
-		case entry.Scope == identity.RevocationPolicy && entry.TargetID > 0:
-			hub.revokeUser(entry.TargetID, "policy_updated")
-		case entry.Scope == identity.RevocationUser && entry.AuthState == nil && entry.TargetID > 0:
-			hub.revokeUser(entry.TargetID, "user_revoked")
-		}
-	})
-
-	hub.unsubLiveSession = hub.eventBus.Subscribe(bus.TopicLiveSession, func(_ context.Context, _ bus.Event) {
-		hub.pushAdminSignal(EventTypeLiveSessionsChanged)
-	})
-	hub.unsubJobsWakeup = hub.eventBus.Subscribe(bus.TopicJobsWakeup, func(_ context.Context, _ bus.Event) {
-		hub.pushAdminSignal(EventTypeJobsChanged)
-	})
-}
-
 func (hub *eventHub) Close() error {
 	if hub == nil {
 		return nil
 	}
-	hub.unsubMu.Lock()
-	unsubs := []func(){hub.unsubPlaystate, hub.unsubRevocation, hub.unsubLiveSession, hub.unsubJobsWakeup}
-	hub.unsubPlaystate = nil
-	hub.unsubRevocation = nil
-	hub.unsubLiveSession = nil
-	hub.unsubJobsWakeup = nil
-	hub.unsubMu.Unlock()
-	for _, fn := range unsubs {
-		if fn != nil {
-			fn()
-		}
-	}
-
 	hub.mu.Lock()
 	hub.closed = true
 	clients := make([]*sseClient, 0, len(hub.clients))
@@ -272,20 +226,9 @@ func (hub *eventHub) Close() error {
 	return nil
 }
 
-func (hub *eventHub) pushCatalogChanged(delta catalogDeltaBusPayload) {
-	if delta.AssetOnly {
-		return
-	}
-	libraryDeleted := false
-	if len(delta.Deleted) > 0 {
-		var b bool
-		if err := json.Unmarshal(delta.Deleted, &b); err == nil && b {
-			libraryDeleted = true
-		}
-	}
-
-	seen := make(map[int64]struct{}, len(delta.ItemIDs)+1)
-	itemIDs := make([]int64, 0, len(delta.ItemIDs)+1)
+func (hub *eventHub) pushCatalogChanged(libraryID int64, libraryDeleted bool, singleItemID int64, rawItemIDs []int64, upserted, markedMissing int, reason string) {
+	seen := make(map[int64]struct{}, len(rawItemIDs)+1)
+	itemIDs := make([]int64, 0, len(rawItemIDs)+1)
 	addItem := func(id int64) {
 		if id <= 0 {
 			return
@@ -296,16 +239,16 @@ func (hub *eventHub) pushCatalogChanged(delta catalogDeltaBusPayload) {
 		seen[id] = struct{}{}
 		itemIDs = append(itemIDs, id)
 	}
-	addItem(delta.ItemID)
-	for _, id := range delta.ItemIDs {
+	addItem(singleItemID)
+	for _, id := range rawItemIDs {
 		addItem(id)
 	}
-	if delta.LibraryID <= 0 && len(itemIDs) == 0 && !libraryDeleted {
+	if libraryID <= 0 && len(itemIDs) == 0 && !libraryDeleted {
 		return
 	}
 
 	targets := hub.match(func(c *sseClient) bool {
-		return delta.LibraryID <= 0 || c.access.AllowsLibrary(delta.LibraryID)
+		return libraryID <= 0 || c.access.AllowsLibrary(libraryID)
 	})
 	if len(targets) == 0 {
 		return
@@ -314,13 +257,13 @@ func (hub *eventHub) pushCatalogChanged(delta catalogDeltaBusPayload) {
 	raw, err := json.Marshal(RealtimeEvent{
 		Type:           EventTypeCatalogChanged,
 		TimestampMS:    hub.now().UnixMilli(),
-		LibraryID:      delta.LibraryID,
+		LibraryID:      libraryID,
 		LibraryDeleted: libraryDeleted,
-		ItemID:         delta.ItemID,
+		ItemID:         singleItemID,
 		ItemIDs:        itemIDs,
-		Upserted:       delta.Upserted,
-		MarkedMissing:  delta.MarkedMissing,
-		Reason:         strings.TrimSpace(delta.Reason),
+		Upserted:       upserted,
+		MarkedMissing:  markedMissing,
+		Reason:         strings.TrimSpace(reason),
 	})
 	if err != nil {
 		return

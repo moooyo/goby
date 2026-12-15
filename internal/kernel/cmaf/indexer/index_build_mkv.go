@@ -1,9 +1,6 @@
 package indexer
 
-// Test-only pure-Go Matroska/WebM container index builder.
-// Production goby.idx.v2 index building runs exclusively in Rust (cmd/goby-gpu-helper
-// kind="build_index"); this file is retained solely for pure-Go unit tests and
-// cross-language Rust parity verification (enforced by internal/archlint).
+// Pure-Go Matroska/WebM container index builder.
 
 import (
 	"bytes"
@@ -12,9 +9,11 @@ import (
 	"math"
 	"sort"
 	"strings"
+
+	"github.com/moooyo/goby/internal/kernel/cmaf"
 )
 
-// --- MKV multi-audio indexing & single-track reading ---
+// --- MKV multi-audio indexing ---
 
 func indexMultiAudioMKV(r io.ReaderAt, size int64, videoTrackIdx int, audioTrackIdxs []int) (*MultiAudioIndex, error) {
 	return indexMultiAudioMKVCore(r, size, videoTrackIdx, audioTrackIdxs, true)
@@ -47,15 +46,16 @@ func indexMultiAudioMKVCore(r io.ReaderAt, size int64, videoTrackIdx int, audioT
 
 	rawHeader := buildMKVRawHeader(meta.ebmlHeaderRaw, meta.infoPayload, meta.tracksPayload)
 
-	memUsed := int64(len(cues))*24 + int64(len(cues))*40 + int64(len(rawHeader)) + 512
+	memUsed := int64(len(rawHeader)) + int64(len(cues))*24 + 512
 	if videoTrack != nil {
-		memUsed += int64(len(videoTrack.cfg.CodecConfig))
+		memUsed += int64(len(cues)) * 40
+		memUsed += int64(256 + len(videoTrack.cfg.CodecConfig) + len(videoTrack.cfg.MasteringDisplay) + len(videoTrack.cfg.ContentLightLevel) + len(videoTrack.cfg.DVConfig))
 	}
 	for _, a := range audioTracks {
-		memUsed += int64(len(a.cfg.CodecConfig)) + 128
+		memUsed += int64(256 + len(a.cfg.CodecConfig) + len(a.cfg.MasteringDisplay) + len(a.cfg.ContentLightLevel) + len(a.cfg.DVConfig) + len(a.codecID) + len(a.title))
 	}
 	for _, st := range subtitleTracks {
-		memUsed += int64(len(st.CodecPrivate)) + 128
+		memUsed += int64(128 + len(st.CodecID) + len(st.Language) + len(st.Title) + len(st.CodecPrivate))
 	}
 	if memUsed > MaxIndexMemoryBytes {
 		return nil, ErrFallback{Reason: "mkv_index_too_large"}
@@ -63,12 +63,17 @@ func indexMultiAudioMKVCore(r io.ReaderAt, size int64, videoTrackIdx int, audioT
 
 	clusterOff := meta.firstClusterOffset
 	if clusterOff < 0 {
-		clusterOff = cues[0].clusterOffset
+		clusterOff = cues[0].ClusterOffset
 	}
 	for _, a := range audioTracks {
 		if a.cmafMuxable && a.needFrameConfig {
+			beforeCfg := len(a.cfg.CodecConfig)
 			if err := populateMKVAudioConfigFromCluster(r, meta.segEndOffset, clusterOff, a); err != nil {
 				return nil, err
+			}
+			memUsed += int64(len(a.cfg.CodecConfig) - beforeCfg)
+			if memUsed > MaxIndexMemoryBytes {
+				return nil, ErrFallback{Reason: "mkv_index_too_large"}
 			}
 		}
 	}
@@ -80,71 +85,85 @@ func indexMultiAudioMKVCore(r io.ReaderAt, size int64, videoTrackIdx int, audioT
 		keyframes = make([]Keyframe, len(cues))
 		vTS := int64(videoTrack.cfg.Timescale)
 		for i, c := range cues {
-			pts := mkvTimeToTimescale(c.cueTime, meta.timestampScale, vTS)
+			pts := mkvTimeToTimescale(c.CueTime, meta.timestampScale, vTS)
 			keyframes[i] = Keyframe{
 				SampleIndex: i,
 				PTS:         pts,
 				DTS:         pts,
-				TimeMS:      c.timeMS,
-				Offset:      c.clusterOffset,
+				TimeMS:      c.TimeMS,
+				Offset:      c.ClusterOffset,
 			}
 		}
 	}
 
 	durationMS := meta.durationMS
 	if durationMS <= 0 && len(cues) > 0 {
-		durationMS = cues[len(cues)-1].timeMS
+		durationMS = cues[len(cues)-1].TimeMS
 	}
 
 	var originMS int64
 	if len(keyframes) > 0 && keyframes[0].TimeMS > 0 {
 		originMS = keyframes[0].TimeMS
-	} else if len(cues) > 0 && cues[0].timeMS > 0 {
-		originMS = cues[0].timeMS
+	} else if len(cues) > 0 && cues[0].TimeMS > 0 {
+		originMS = cues[0].TimeMS
 	}
 
-	audioOut := make([]MultiAudioTrack, len(audioTracks))
-	for i, a := range audioTracks {
-		audioOut[i] = MultiAudioTrack{
-			ContainerTrackIndex: resolvedAudioIdxs[i],
-			TrackNumber:         a.trackNumber,
-			CodecID:             a.codecID,
-			Title:               a.title,
-			CMAFMuxable:         a.cmafMuxable,
-			Config:              a.cfg,
+	var (
+		audioOut   []MultiAudioTrack
+		audioSpecs []cmaf.MKVTrackSpec
+	)
+	if len(audioTracks) > 0 {
+		audioOut = make([]MultiAudioTrack, len(audioTracks))
+		audioSpecs = make([]cmaf.MKVTrackSpec, len(audioTracks))
+		for i, a := range audioTracks {
+			audioOut[i] = MultiAudioTrack{
+				ContainerTrackIndex: resolvedAudioIdxs[i],
+				TrackNumber:         a.trackNumber,
+				CodecID:             a.codecID,
+				Title:               a.title,
+				CMAFMuxable:         a.cmafMuxable,
+				Config:              a.cfg,
+			}
+			audioSpecs[i] = cmaf.MKVTrackSpec{
+				Config:       a.cfg,
+				TrackNumber:  a.trackNumber,
+				DefaultDurNs: a.defaultDurNs,
+				CodecID:      a.codecID,
+				Title:        a.title,
+				CMAFMuxable:  a.cmafMuxable,
+			}
 		}
 	}
 
-	idx := &MultiAudioIndex{
-		Container:             "mkv",
+	var videoSpec *cmaf.MKVTrackSpec
+	if videoTrack != nil {
+		videoSpec = &cmaf.MKVTrackSpec{
+			Config:       videoTrack.cfg,
+			TrackNumber:  videoTrack.trackNumber,
+			DefaultDurNs: videoTrack.defaultDurNs,
+			CMAFMuxable:  true,
+		}
+	}
+
+	return cmaf.NewMKVMultiAudioIndex(cmaf.MKVMultiAudioIndexSpec{
+		FileSize:              size,
+		SegDataOffset:         meta.segDataOffset,
+		SegEndOffset:          meta.segEndOffset,
+		TimestampScale:        meta.timestampScale,
 		DurationMS:            durationMS,
 		OriginMS:              originMS,
 		VideoTrackIdx:         videoTrackIdx,
+		Video:                 videoSpec,
 		AudioTracks:           audioOut,
+		Audios:                audioSpecs,
 		SubtitleTracks:        subtitleTracks,
+		RawHeader:             rawHeader,
+		Cues:                  cues,
 		Keyframes:             keyframes,
 		GlobalMaxReorderDepth: globalMaxReorderDepth,
 		VideoReorderShift:     videoReorderShift,
-		memoryBytes:           memUsed,
-		mkv: &mkvMultiAudioIndex{
-			fileSize:              size,
-			segDataOffset:         meta.segDataOffset,
-			segEndOffset:          meta.segEndOffset,
-			timestampScale:        meta.timestampScale,
-			video:                 videoTrack,
-			audios:                audioTracks,
-			subtitles:             subtitleTracks,
-			rawHeader:             rawHeader,
-			cues:                  cues,
-			globalMaxReorderDepth: globalMaxReorderDepth,
-			videoReorderShift:     videoReorderShift,
-		},
-	}
-	if videoTrack != nil {
-		cfg := videoTrack.cfg
-		idx.VideoTrack = &cfg
-	}
-	return idx, nil
+		MemoryBytes:           memUsed,
+	}), nil
 }
 
 func parseMKVTracksBoxMulti(
@@ -1173,8 +1192,8 @@ func parseMKVBlockAddMappingDV(data []byte) (string, []byte) {
 	}
 }
 
-func parseMKVCuesBox(data []byte, segDataOffset, segEndOffset int64, timestampScale uint64, targetTrack uint64) ([]mkvCueEntry, error) {
-	var cues []mkvCueEntry
+func parseMKVCuesBox(data []byte, segDataOffset, segEndOffset int64, timestampScale uint64, targetTrack uint64) ([]MKVCueEntry, error) {
+	var cues []MKVCueEntry
 	ok := walkEBML(data, func(id uint32, payload []byte) bool {
 		if id != mkvIDCuePoint {
 			return true
@@ -1237,10 +1256,10 @@ func parseMKVCuesBox(data []byte, segDataOffset, segEndOffset int64, timestampSc
 		if absOff >= segEndOffset {
 			return true
 		}
-		cues = append(cues, mkvCueEntry{
-			cueTime:       int64(cueTime),
-			timeMS:        mkvTimeToMS(int64(cueTime), timestampScale),
-			clusterOffset: absOff,
+		cues = append(cues, MKVCueEntry{
+			CueTime:       int64(cueTime),
+			TimeMS:        mkvTimeToMS(int64(cueTime), timestampScale),
+			ClusterOffset: absOff,
 		})
 		return true
 	})
@@ -1252,15 +1271,15 @@ func parseMKVCuesBox(data []byte, segDataOffset, segEndOffset int64, timestampSc
 	}
 
 	sort.Slice(cues, func(i, j int) bool {
-		if cues[i].cueTime != cues[j].cueTime {
-			return cues[i].cueTime < cues[j].cueTime
+		if cues[i].CueTime != cues[j].CueTime {
+			return cues[i].CueTime < cues[j].CueTime
 		}
-		return cues[i].clusterOffset < cues[j].clusterOffset
+		return cues[i].ClusterOffset < cues[j].ClusterOffset
 	})
 
 	dedup := cues[:0]
 	for _, c := range cues {
-		if len(dedup) > 0 && dedup[len(dedup)-1].clusterOffset == c.clusterOffset {
+		if len(dedup) > 0 && dedup[len(dedup)-1].ClusterOffset == c.ClusterOffset {
 			continue
 		}
 		dedup = append(dedup, c)
@@ -1399,7 +1418,7 @@ func computeMKVGlobalVideoReorder(
 	segEndOffset int64,
 	timestampScale uint64,
 	video *mkvTrackInfo,
-	cues []mkvCueEntry,
+	cues []MKVCueEntry,
 ) (maxDepth int, maxShift int64) {
 	if r == nil || video == nil || len(cues) == 0 || timestampScale == 0 {
 		return 0, 0
@@ -1468,13 +1487,13 @@ func computeMKVGlobalVideoReorder(
 	}
 
 	for _, cIdx := range sampleIndices {
-		clusterOff := cues[cIdx].clusterOffset
+		clusterOff := cues[cIdx].ClusterOffset
 		if clusterOff < 0 || clusterOff >= segEndOffset {
 			continue
 		}
 		limit := segEndOffset
-		if cIdx+1 < len(cues) && cues[cIdx+1].clusterOffset > clusterOff && cues[cIdx+1].clusterOffset < limit {
-			limit = cues[cIdx+1].clusterOffset
+		if cIdx+1 < len(cues) && cues[cIdx+1].ClusterOffset > clusterOff && cues[cIdx+1].ClusterOffset < limit {
+			limit = cues[cIdx+1].ClusterOffset
 		}
 		var points []videoPTSPoint
 		_, _ = walkMKVClusterSpan(r, clusterOff, limit, segEndOffset, nil, func(blk MKVDecodedBlock, cTS int64, bDur uint64, _ int64) bool {

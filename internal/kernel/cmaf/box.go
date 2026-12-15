@@ -92,14 +92,14 @@ func encodeISO639Lang(lang string) uint16 {
 	return uint16(lang[0]-0x60)<<10 | uint16(lang[1]-0x60)<<5 | uint16(lang[2]-0x60)
 }
 
-// mp4Box represents a parsed ISO BMFF box header + payload slice.
-type mp4Box struct {
-	typ     string
-	payload []byte
+// MP4Box represents a parsed ISO BMFF box header + payload slice.
+type MP4Box struct {
+	Type    string
+	Payload []byte
 }
 
-// walkMP4Boxes iterates over contiguous ISO BMFF boxes in data.
-func walkMP4Boxes(data []byte, fn func(box mp4Box) error) error {
+// WalkMP4Boxes iterates over contiguous ISO BMFF boxes in data.
+func WalkMP4Boxes(data []byte, fn func(box MP4Box) error) error {
 	pos := 0
 	for pos+8 <= len(data) {
 		size := int64(binary.BigEndian.Uint32(data[pos : pos+4]))
@@ -121,7 +121,7 @@ func walkMP4Boxes(data []byte, fn func(box mp4Box) error) error {
 		if size < int64(hdrLen) || int64(pos)+size > int64(len(data)) {
 			return ErrFallback{Reason: "mp4_invalid_box_size"}
 		}
-		if err := fn(mp4Box{typ: typ, payload: data[pos+hdrLen : pos+int(size)]}); err != nil {
+		if err := fn(MP4Box{Type: typ, Payload: data[pos+hdrLen : pos+int(size)]}); err != nil {
 			return err
 		}
 		pos += int(size)

@@ -1,6 +1,7 @@
 import type { PlaybackSessionResponse } from '../../lib/api.ts';
 import type { BifThumbnailCache } from '../../lib/bif.ts';
-import { secondsToMs } from '../../lib/format.ts';
+import { DownloadMeter, effectiveDownloads } from '../../lib/downloadMeter.ts';
+import { msToSeconds, secondsToMs } from '../../lib/format.ts';
 import {
   computeRetryResumeTargetMs,
   formatVideoMediaError,
@@ -10,6 +11,11 @@ import { ScrubCommitTracker } from '../../lib/playbackTuning.ts';
 import { DEFAULT_USER_PREFS, type UserPlaybackPrefs } from '../../lib/preferences.ts';
 import type { QualityCap, QualityOption } from '../../lib/quality.ts';
 import { ItemMetadataLoader } from './itemMetadataLoader.ts';
+import type {
+  PlaybackAdapter,
+  PlaybackAdapterContext,
+  PlaybackAdapterFactory,
+} from './playbackAdapter.ts';
 import { PlaybackClock } from './playbackClock.ts';
 import {
   computeToggleMute,
@@ -47,6 +53,9 @@ export type {
   AudioTrackSwitchResult,
   NativeFallbackOutcome,
   NativePlayerHandle,
+  PlaybackAdapter,
+  PlaybackAdapterContext,
+  PlaybackAdapterFactory,
   PlaybackPhase,
   PlayerApiLike,
   PlayerControllerCallbacks,
@@ -80,8 +89,11 @@ export class PlayerController {
   private state: PlayerState;
   private prefs: UserPlaybackPrefs;
   private callbacks: PlayerControllerCallbacks;
-  private nativePlayer: NativePlayerHandle | null = null;
-  private nativePlayerEpoch = -1;
+  private videoElement: HTMLVideoElement | null = null;
+  private videoListenersCleanup: (() => void) | null = null;
+  private activeAdapter: PlaybackAdapter | null = null;
+  private activeAdapterEpoch = -1;
+  private downloadMeter = new DownloadMeter();
   private latestPosMs = 0;
   private latestDurMs = 0;
 
@@ -106,13 +118,45 @@ export class PlayerController {
   readonly getSnapshot = (): PlayerState => this.state;
   readonly getLatestPositionMs = (): number => this.latestPosMs;
   readonly getLatestDurationMs = (): number => this.latestDurMs;
+  readonly getDownloadMeter = (): DownloadMeter => this.downloadMeter;
 
   setPrefs(prefs: UserPlaybackPrefs): void {
     this.prefs = prefs;
   }
 
+  setParallelDownloads(parallelDownloads: number): void {
+    this.prefs = { ...this.prefs, parallel_downloads: parallelDownloads };
+  }
+
   setCallbacks(callbacks: PlayerControllerCallbacks): void {
     this.callbacks = callbacks;
+  }
+
+  mountVideo(
+    video: HTMLVideoElement | null,
+    options?: { readonly pipSupported?: boolean },
+  ): void {
+    if (video === this.videoElement) return;
+    this.detachVideoListeners();
+    this.disposeAdapter();
+    this.videoElement = video;
+    if (!video) return;
+
+    if (options?.pipSupported !== false && typeof video.addEventListener === 'function') {
+      const onEnterPip = () => this.setPip(true);
+      const onLeavePip = () => this.setPip(false);
+      video.addEventListener('enterpictureinpicture', onEnterPip);
+      video.addEventListener('leavepictureinpicture', onLeavePip);
+      this.videoListenersCleanup = () => {
+        video.removeEventListener('enterpictureinpicture', onEnterPip);
+        video.removeEventListener('leavepictureinpicture', onLeavePip);
+      };
+    }
+
+    video.playbackRate = this.state.playbackRate;
+    if (this.isSessionAttached(this.state.sessionEpoch)) {
+      this.attachActiveSession();
+    }
   }
 
   toPresentationMs(elementSec: number): number {
@@ -167,6 +211,7 @@ export class PlayerController {
 
   loadMedia(target: PlayerMediaTarget): void {
     if (this.negotiator.getActiveSession()) this.sendStopOnce();
+    this.disposeAdapter();
     this.metadata.abortMedia();
     this.progress.resetForMediaLoad();
     this.negotiator.resetForMediaLoad(target.restart);
@@ -174,8 +219,7 @@ export class PlayerController {
     this.scrubTracker.reset();
     this.playbackClock.reset(0);
 
-    this.nativePlayer = null;
-    this.nativePlayerEpoch = -1;
+    this.downloadMeter = new DownloadMeter();
     this.latestPosMs = 0;
     this.latestDurMs = 0;
 
@@ -210,7 +254,7 @@ export class PlayerController {
     const outcome = this.tracks.selectAudioTrack({
       nextIdx,
       state: this.state,
-      activeNative: this.getActiveNativePlayer(),
+      activeNative: this.getActiveAdapter(),
     });
     if (outcome.needsRenegotiate) this.captureRetryResumeTarget();
     this.patchState(outcome.patch);
@@ -256,7 +300,7 @@ export class PlayerController {
     const outcome = this.tracks.selectQualityOption({
       opt,
       state: this.state,
-      activeNative: this.getActiveNativePlayer(),
+      activeNative: this.getActiveAdapter(),
     });
     if (outcome.needsRenegotiate) this.captureRetryResumeTarget();
     this.patchState(outcome.patch);
@@ -290,6 +334,9 @@ export class PlayerController {
 
   updatePlaybackRate(nextRate: number): void {
     this.deps.saveLocalPrefs({ playbackRate: nextRate });
+    if (this.videoElement) {
+      this.videoElement.playbackRate = nextRate;
+    }
     this.patchState({ playbackRate: nextRate });
   }
 
@@ -308,6 +355,9 @@ export class PlayerController {
   setError(message: string): void {
     this.clearBuffering();
     this.progress.stopHeartbeat();
+    if (message) {
+      this.disposeAdapter();
+    }
     this.patchState({
       phase: message ? 'error' : this.state.phase,
       loading: false,
@@ -319,24 +369,6 @@ export class PlayerController {
     const safeMs = Number.isFinite(positionMs) ? Math.max(0, Math.round(positionMs)) : 0;
     this.latestPosMs = safeMs;
     this.playbackClock.emit(safeMs);
-  }
-
-  registerNativePlayer(epoch: number, player: NativePlayerHandle): boolean {
-    if (epoch !== this.state.sessionEpoch) return false;
-    this.nativePlayer = player;
-    this.nativePlayerEpoch = epoch;
-    return true;
-  }
-
-  unregisterNativePlayer(player: NativePlayerHandle): void {
-    if (this.nativePlayer === player) {
-      this.nativePlayer = null;
-      this.nativePlayerEpoch = -1;
-    }
-  }
-
-  consumePendingInitialAudioTrackIdx(epoch: number): number | undefined {
-    return this.tracks.consumePendingInitialAudioTrackIdx(epoch, this.state.sessionEpoch);
   }
 
   handleAttachReady(
@@ -378,10 +410,9 @@ export class PlayerController {
     detail: { readonly httpStatus?: number; readonly code?: string } | undefined,
     supportsNativeHls: boolean,
   ): NativeFallbackOutcome {
-    if (epoch !== this.state.sessionEpoch || !this.state.session) return 'ignored';
-    this.nativePlayer = null;
-    this.nativePlayerEpoch = -1;
-    return this.applyRecoveryDecision(
+    if (!this.isSessionAttached(epoch) || !this.state.session) return 'ignored';
+    this.disposeAdapter();
+    const outcome = this.applyRecoveryDecision(
       this.negotiator.decideNativeFallback({
         session: this.state.session,
         target: this.state.target,
@@ -393,6 +424,10 @@ export class PlayerController {
         supportsNativeHls,
       }),
     );
+    if (outcome === 'safari_hls') {
+      this.attachActiveSession({ forceSafariHls: true });
+    }
+    return outcome;
   }
 
   handleNativeError(
@@ -400,9 +435,8 @@ export class PlayerController {
     message: string,
     detail?: { readonly httpStatus?: number; readonly code?: string },
   ): 'renegotiating' | 'error' | 'ignored' {
-    if (epoch !== this.state.sessionEpoch || !this.state.session) return 'ignored';
-    this.nativePlayer = null;
-    this.nativePlayerEpoch = -1;
+    if (!this.isSessionAttached(epoch) || !this.state.session) return 'ignored';
+    this.disposeAdapter();
     return this.applyRecoveryDecision(
       this.negotiator.decideNativeError({
         session: this.state.session,
@@ -416,7 +450,7 @@ export class PlayerController {
 
   handleVideoElementError(epoch: number, mediaError: VideoMediaErrorLike | null | undefined): void {
     this.clearBuffering();
-    if (epoch !== this.state.sessionEpoch || !this.state.session) return;
+    if (!this.isSessionAttached(epoch) || !this.state.session) return;
     if (this.negotiator.tryFallbackDirectPlay(this.state.session, mediaError)) {
       this.requestRenegotiate();
       return;
@@ -434,10 +468,7 @@ export class PlayerController {
   }
 
   confirmPresentation(epoch: number): void {
-    const isActiveValid =
-      this.state.sessionEpoch === epoch &&
-      this.state.sessionAttachedEpoch === epoch &&
-      !this.state.error;
+    const isActiveValid = this.isSessionAttached(epoch) && !this.state.error;
     this.progress.confirmPresentation(
       this.negotiator.getActiveSession(),
       epoch,
@@ -523,7 +554,7 @@ export class PlayerController {
   }
 
   onVideoEnded(elementTimeSec?: number): void {
-    if (this.progress.isStopped() || this.state.sessionAttachedEpoch !== this.state.sessionEpoch) {
+    if (this.progress.isStopped() || !this.isSessionAttached(this.state.sessionEpoch)) {
       return;
     }
     const transition = this.negotiator.evaluateVideoEnded({
@@ -600,15 +631,101 @@ export class PlayerController {
 
   dispose(): void {
     this.sendStopOnce();
+    this.disposeAdapter();
+    this.detachVideoListeners();
+    this.videoElement = null;
     this.metadata.dispose();
     this.negotiator.abort();
     this.progress.clearTimers();
     this.progress.disposeBifCache();
     this.scrubTracker.reset();
-    this.nativePlayer = null;
-    this.nativePlayerEpoch = -1;
+    this.downloadMeter = new DownloadMeter();
     this.negotiator.clearActiveSession();
     this.patchState(createDisposePatch(this.state.mediaEpoch, this.state.sessionEpoch));
+  }
+
+  private isSessionAttached(epoch: number): boolean {
+    return (
+      this.state.session !== null &&
+      this.state.sessionEpoch === epoch &&
+      (this.state.phase === 'attaching' || this.state.phase === 'ready')
+    );
+  }
+
+  private detachVideoListeners(): void {
+    this.videoListenersCleanup?.();
+    this.videoListenersCleanup = null;
+  }
+
+  private disposeAdapter(): void {
+    const adapter = this.activeAdapter;
+    this.activeAdapter = null;
+    this.activeAdapterEpoch = -1;
+    adapter?.dispose();
+  }
+
+  private attachActiveSession(options?: { readonly forceSafariHls?: boolean }): void {
+    const video = this.videoElement;
+    const session = this.state.session;
+    const epoch = this.state.sessionEpoch;
+    if (!video || !session || !this.isSessionAttached(epoch)) return;
+
+    this.disposeAdapter();
+
+    let resolvedUrl: string;
+    try {
+      resolvedUrl = this.deps.api.resolveMediaUrl(session.stream_url);
+    } catch (err) {
+      this.setError(err instanceof Error ? err.message : 'Untrusted stream URL.');
+      return;
+    }
+
+    const startSec = msToSeconds(initialPartPositionMs(session));
+    const parallelDownloads = effectiveDownloads(
+      this.prefs.parallel_downloads,
+      session.parallel_limit,
+    );
+    const initialAudioTrackIdx = this.tracks.consumePendingInitialAudioTrackIdx(
+      epoch,
+      this.state.sessionEpoch,
+    );
+
+    const adapter = this.deps.createAdapter(
+      {
+        video,
+        session,
+        resolvedUrl,
+        startSec,
+        parallelDownloads,
+        initialAudioTrackIdx,
+        resolveUrl: (raw) => this.deps.api.resolveMediaUrl(raw),
+        getPlaybackPrefs: () => ({
+          volume: this.state.volume,
+          muted: this.state.muted,
+          playbackRate: this.state.playbackRate,
+        }),
+        isStillCurrent: () => this.state.sessionEpoch === epoch,
+        onBytes: this.downloadMeter.record,
+        onPresentationConfirmed: () => this.confirmPresentation(epoch),
+        onLoadedMetadata: (durationSec, videoHeight) =>
+          this.handleNativeVideoLoadedMetadata(epoch, durationSec, videoHeight),
+        onReady: (variants) => this.handleAttachReady(epoch, variants),
+        onVideoVariantChanged: (variant, index) =>
+          this.handleVideoVariantChanged(epoch, variant, index),
+        onFallback: (reason, detail, supportsNativeHls) =>
+          this.handleNativeFallback(epoch, reason, detail, supportsNativeHls),
+        onError: (msg, detail) => this.handleNativeError(epoch, msg, detail),
+        onUnsupported: (msg) => {
+          if (this.state.sessionEpoch !== epoch) return;
+          this.setError(msg);
+        },
+      },
+      options,
+    );
+
+    this.activeAdapter = adapter;
+    this.activeAdapterEpoch = epoch;
+    adapter.attach();
   }
 
   private applyRecoveryDecision<T extends NativeFallbackOutcome>(decision: {
@@ -630,9 +747,9 @@ export class PlayerController {
     this.startNegotiation(true);
   }
 
-  private getActiveNativePlayer(): NativePlayerHandle | null {
-    return this.nativePlayer && this.nativePlayerEpoch === this.state.sessionEpoch
-      ? this.nativePlayer
+  private getActiveAdapter(): PlaybackAdapter | null {
+    return this.activeAdapter && this.activeAdapterEpoch === this.state.sessionEpoch
+      ? this.activeAdapter
       : null;
   }
 
@@ -650,6 +767,7 @@ export class PlayerController {
     const target = this.state.target;
     if (!target) return;
 
+    this.disposeAdapter();
     const wasStopped = this.progress.isStopped();
     this.progress.prepareForNegotiation();
     this.clearBuffering();
@@ -664,18 +782,22 @@ export class PlayerController {
       this.prefs.preferred_sub_lang,
     );
 
+    const supportsNativeHls = this.callbacks.getSupportsNativeHls
+      ? this.callbacks.getSupportsNativeHls()
+      : Boolean(this.videoElement?.canPlayType?.('application/vnd.apple.mpegurl'));
+
     this.negotiator.beginRequest({
       target,
       state: this.state,
       prefs: this.prefs,
       isStopped: wasStopped,
-      supportsNativeHls: this.callbacks.getSupportsNativeHls?.() ?? false,
+      supportsNativeHls,
       forceTranscode: this.isForceTranscodeActive(),
       preferredSubIdx,
       requireSubtitle,
       onNewPlayback: () => this.progress.resetForNewPlayback(),
       isStillCurrent: () => this.state.sessionEpoch === nextSessionEpoch,
-      onSuccess: (resp) => this.handleSessionNegotiated(resp, target, nextSessionEpoch),
+      onSuccess: (resp) => this.handleSessionNegotiated(resp, target),
       onError: (err) => {
         this.progress.stopHeartbeat();
         this.patchState({
@@ -690,7 +812,6 @@ export class PlayerController {
   private handleSessionNegotiated(
     resp: PlaybackSessionResponse,
     target: PlayerMediaTarget,
-    sessionEpoch: number,
   ): void {
     const { switchedPartAsset } = this.negotiator.acceptSession(resp);
     if (switchedPartAsset) {
@@ -728,9 +849,11 @@ export class PlayerController {
       this.callbacks.onAssetReset?.();
     });
 
+    this.downloadMeter = new DownloadMeter();
     this.patchState(
-      createAttachingPatch(resp, sessionEpoch, resolved.resolvedAudioIdx, resolved.nextSubIdx),
+      createAttachingPatch(resp, resolved.resolvedAudioIdx, resolved.nextSubIdx),
     );
+    this.attachActiveSession();
 
     this.progress.startHeartbeat(
       resp,
@@ -740,7 +863,9 @@ export class PlayerController {
       () =>
         this.callbacks.isVideoPlaying
           ? this.callbacks.isVideoPlaying()
-          : !this.state.paused && this.state.phase === 'ready',
+          : this.videoElement
+            ? !this.videoElement.paused
+            : !this.state.paused && this.state.phase === 'ready',
     );
     this.applySeriesTrackMemoryIfNeeded();
   }
@@ -748,7 +873,7 @@ export class PlayerController {
   private applySeriesTrackMemoryIfNeeded(): void {
     const outcome = this.tracks.resolveSeriesTrackMemory({
       state: this.state,
-      activeNative: this.getActiveNativePlayer(),
+      activeNative: this.getActiveAdapter(),
     });
     if (Object.keys(outcome.patch).length > 0) this.patchState(outcome.patch);
     if (outcome.needsRenegotiate) {

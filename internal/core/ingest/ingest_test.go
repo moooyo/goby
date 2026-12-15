@@ -27,7 +27,6 @@ import (
 
 	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/kernel/probe"
-	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
@@ -1108,22 +1107,16 @@ func TestScannerColdWarmDeltaAndMultiVersion(t *testing.T) {
 	tvBackend := storage.NewMemoryBackend()
 	repo := newMemoryRepo()
 	queue := jobs.NewMemoryQueue()
-	eventBus := bus.NewMemoryBus("test-node")
-	defer func() { _ = eventBus.Close() }()
 	prober := &spyProber{}
 
-	// Subscribe to bus.TopicCatalogWakeup to verify delta notifications.
+	// Capture OnCatalogDelta callback events to verify delta notifications.
 	var deltaMu sync.Mutex
 	var deltaEvents []CatalogDeltaEvent
-	unsub := eventBus.Subscribe(bus.TopicCatalogWakeup, func(_ context.Context, ev bus.Event) {
-		var d CatalogDeltaEvent
-		if err := json.Unmarshal(ev.Payload, &d); err == nil {
-			deltaMu.Lock()
-			deltaEvents = append(deltaEvents, d)
-			deltaMu.Unlock()
-		}
-	})
-	defer unsub()
+	onDelta := func(_ context.Context, d CatalogDeltaEvent) {
+		deltaMu.Lock()
+		deltaEvents = append(deltaEvents, d)
+		deltaMu.Unlock()
+	}
 
 	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC).UnixNano()
 
@@ -1153,9 +1146,10 @@ func TestScannerColdWarmDeltaAndMultiVersion(t *testing.T) {
 	mustPut(tvBackend, "Andor/Season 1/Andor - S01E01 - Kassa.mkv", ep1Bytes, t0)
 	mustPut(tvBackend, "Andor/Season 1/Andor - S01E02 - That Would Be Me.mp4", ep2Bytes, t0)
 
-	scanner := NewScanner(repo, queue, eventBus, prober, ScannerConfig{
-		Workers:   4,
-		BatchSize: 64,
+	scanner := NewScanner(repo, queue, prober, ScannerConfig{
+		Workers:        4,
+		BatchSize:      64,
+		OnCatalogDelta: onDelta,
 	})
 
 	// --- 1. Cold scan (Phase 1 fast scan, concurrent across both libraries) ---
@@ -1367,7 +1361,7 @@ func TestScannerSyncProberAndBatchFlushing(t *testing.T) {
 		t.Fatalf("Put(avi): %v", err)
 	}
 
-	scanner := NewScanner(repo, nil, nil, prober, ScannerConfig{
+	scanner := NewScanner(repo, nil, prober, ScannerConfig{
 		Workers:   2,
 		BatchSize: 2,
 		SyncProbe: true,
@@ -1411,7 +1405,7 @@ func TestScannerMultiLibraryCanonicalKeyIsolation(t *testing.T) {
 		t.Fatalf("Put 1080p: %v", err)
 	}
 
-	scanner := NewScanner(repo, queue, nil, nil, ScannerConfig{Workers: 2, BatchSize: 16})
+	scanner := NewScanner(repo, queue, nil, ScannerConfig{Workers: 2, BatchSize: 16})
 	stats, err := scanner.ScanLibraries(ctx, []LibraryTarget{
 		{LibraryID: 10, Kind: LibraryKindMovie, Backend: lib4kBackend},
 		{LibraryID: 20, Kind: LibraryKindMovie, Backend: lib1080Backend},
@@ -1500,7 +1494,7 @@ func TestScannerPrefersWalkStreamWithPaginatedFallback(t *testing.T) {
 	// 1. Backend implementing storage.StreamWalker must use WalkStream in a single pass.
 	streamSpy := &spyStreamBackend{MemoryBackend: mem}
 	repoStream := newMemoryRepo()
-	scannerStream := NewScanner(repoStream, nil, nil, nil, ScannerConfig{Workers: 2, BatchSize: 16, WalkPageSize: 2})
+	scannerStream := NewScanner(repoStream, nil, nil, ScannerConfig{Workers: 2, BatchSize: 16, WalkPageSize: 2})
 	stStream, err := scannerStream.ScanLibrary(ctx, LibraryTarget{
 		LibraryID: 1,
 		Kind:      LibraryKindMovie,
@@ -1519,7 +1513,7 @@ func TestScannerPrefersWalkStreamWithPaginatedFallback(t *testing.T) {
 	// 2. Backend without storage.StreamWalker must fall back cleanly to paginated Walk.
 	walkOnly := &walkOnlyBackend{inner: mem}
 	repoWalk := newMemoryRepo()
-	scannerWalk := NewScanner(repoWalk, nil, nil, nil, ScannerConfig{Workers: 2, BatchSize: 16, WalkPageSize: 2})
+	scannerWalk := NewScanner(repoWalk, nil, nil, ScannerConfig{Workers: 2, BatchSize: 16, WalkPageSize: 2})
 	stWalk, err := scannerWalk.ScanLibrary(ctx, LibraryTarget{
 		LibraryID: 1,
 		Kind:      LibraryKindMovie,
@@ -1658,20 +1652,14 @@ func TestScannerRelocatesRenamedAndMovedAssetPreservingAssetID(t *testing.T) {
 	backend := storage.NewMemoryBackend()
 	repo := newMemoryRepo()
 	queue := jobs.NewMemoryQueue()
-	eventBus := bus.NewMemoryBus("test-node")
-	defer func() { _ = eventBus.Close() }()
 
 	var deltaMu sync.Mutex
 	var deltaEvents []CatalogDeltaEvent
-	unsub := eventBus.Subscribe(bus.TopicCatalogWakeup, func(_ context.Context, ev bus.Event) {
-		var d CatalogDeltaEvent
-		if err := json.Unmarshal(ev.Payload, &d); err == nil {
-			deltaMu.Lock()
-			deltaEvents = append(deltaEvents, d)
-			deltaMu.Unlock()
-		}
-	})
-	defer unsub()
+	onDelta := func(_ context.Context, d CatalogDeltaEvent) {
+		deltaMu.Lock()
+		deltaEvents = append(deltaEvents, d)
+		deltaMu.Unlock()
+	}
 
 	t0 := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC).UnixNano()
 	origPath := "SciFi/Dune (2024)/Dune (2024) - 4K.mkv"
@@ -1680,7 +1668,7 @@ func TestScannerRelocatesRenamedAndMovedAssetPreservingAssetID(t *testing.T) {
 		t.Fatalf("Put(orig): %v", err)
 	}
 
-	scanner := NewScanner(repo, queue, eventBus, nil, ScannerConfig{Workers: 2, BatchSize: 16})
+	scanner := NewScanner(repo, queue, nil, ScannerConfig{Workers: 2, BatchSize: 16, OnCatalogDelta: onDelta})
 
 	// 1. Initial cold scan.
 	coldStats, err := scanner.ScanLibrary(ctx, LibraryTarget{
@@ -1818,20 +1806,14 @@ func TestScannerRelocatesRenamedAndMovedAssetPreservingAssetID(t *testing.T) {
 
 func TestScannerCatalogDeltaEventIncludesItemIDsForSmallScans(t *testing.T) {
 	ctx := context.Background()
-	eventBus := bus.NewMemoryBus("test-node")
-	defer func() { _ = eventBus.Close() }()
 
 	var deltaMu sync.Mutex
 	var deltaEvents []CatalogDeltaEvent
-	unsub := eventBus.Subscribe(bus.TopicCatalogWakeup, func(_ context.Context, ev bus.Event) {
-		var d CatalogDeltaEvent
-		if err := json.Unmarshal(ev.Payload, &d); err == nil {
-			deltaMu.Lock()
-			deltaEvents = append(deltaEvents, d)
-			deltaMu.Unlock()
-		}
-	})
-	defer unsub()
+	onDelta := func(_ context.Context, d CatalogDeltaEvent) {
+		deltaMu.Lock()
+		deltaEvents = append(deltaEvents, d)
+		deltaMu.Unlock()
+	}
 
 	t0 := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC).UnixNano()
 
@@ -1841,7 +1823,7 @@ func TestScannerCatalogDeltaEventIncludesItemIDsForSmallScans(t *testing.T) {
 	if err := smallBackend.Put("Arrival (2016)/Arrival (2016).mp4", buildSyntheticMP4(116_000, 0, false), t0, ""); err != nil {
 		t.Fatalf("Put(Arrival): %v", err)
 	}
-	smallScanner := NewScanner(smallRepo, nil, eventBus, nil, ScannerConfig{Workers: 2, BatchSize: 16})
+	smallScanner := NewScanner(smallRepo, nil, nil, ScannerConfig{Workers: 2, BatchSize: 16, OnCatalogDelta: onDelta})
 	stSmall, err := smallScanner.ScanLibrary(ctx, LibraryTarget{
 		LibraryID: 101,
 		Kind:      LibraryKindMovie,
@@ -1879,7 +1861,7 @@ func TestScannerCatalogDeltaEventIncludesItemIDsForSmallScans(t *testing.T) {
 			t.Fatalf("Put(%s): %v", name, err)
 		}
 	}
-	boundaryScanner := NewScanner(boundaryRepo, nil, eventBus, nil, ScannerConfig{Workers: 4, BatchSize: 16})
+	boundaryScanner := NewScanner(boundaryRepo, nil, nil, ScannerConfig{Workers: 4, BatchSize: 16, OnCatalogDelta: onDelta})
 	if _, err := boundaryScanner.ScanLibrary(ctx, LibraryTarget{
 		LibraryID: 102,
 		Kind:      LibraryKindMovie,
@@ -1904,7 +1886,7 @@ func TestScannerCatalogDeltaEventIncludesItemIDsForSmallScans(t *testing.T) {
 			t.Fatalf("Put(%s): %v", name, err)
 		}
 	}
-	largeScanner := NewScanner(largeRepo, nil, eventBus, nil, ScannerConfig{Workers: 4, BatchSize: 16})
+	largeScanner := NewScanner(largeRepo, nil, nil, ScannerConfig{Workers: 4, BatchSize: 16, OnCatalogDelta: onDelta})
 	stLarge, err := largeScanner.ScanLibrary(ctx, LibraryTarget{
 		LibraryID: 103,
 		Kind:      LibraryKindMovie,
@@ -2714,7 +2696,7 @@ func TestScannerSingleFileErrorToleranceAndDiscFragmentSkip(t *testing.T) {
 	}
 
 	repo := newMemoryRepo()
-	scanner := NewScanner(repo, nil, nil, prober, ScannerConfig{Workers: 4, BatchSize: 2, SyncProbe: true})
+	scanner := NewScanner(repo, nil, prober, ScannerConfig{Workers: 4, BatchSize: 2, SyncProbe: true})
 
 	stats, err := scanner.ScanLibrary(ctx, LibraryTarget{
 		LibraryID: 1,
@@ -2739,7 +2721,7 @@ func TestScannerSingleFileErrorToleranceAndDiscFragmentSkip(t *testing.T) {
 		},
 	}
 	repo2 := newMemoryRepo()
-	scanner2 := NewScanner(repo2, nil, nil, nil, ScannerConfig{Workers: 2, BatchSize: 4})
+	scanner2 := NewScanner(repo2, nil, nil, ScannerConfig{Workers: 2, BatchSize: 4})
 	if _, err := scanner2.ScanLibrary(ctx, LibraryTarget{LibraryID: 2, Kind: LibraryKindMovie, Backend: cancelBackend}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled to abort scan, got %v", err)
 	}
@@ -2763,7 +2745,7 @@ func TestScannerParallelRelocationAndSidecarChangeDetection(t *testing.T) {
 	_ = mem.Put("Andor (2022)/Season 1/Andor - S01E01.mkv", ep1, t0, "")
 	_ = mem.Put("Andor (2022)/Season 1/Andor - S01E02.mp4", ep2, t0, "")
 
-	scanner := NewScanner(repo, queue, nil, nil, ScannerConfig{Workers: 4, BatchSize: 64})
+	scanner := NewScanner(repo, queue, nil, ScannerConfig{Workers: 4, BatchSize: 64})
 	coldStats, err := scanner.ScanLibrary(ctx, LibraryTarget{LibraryID: 7, Kind: LibraryKindTV, Backend: mem})
 	if err != nil {
 		t.Fatalf("cold scan: %v", err)
@@ -2948,7 +2930,7 @@ func TestScannerSidecarDigestPreventsInfiniteRescanStorm(t *testing.T) {
 	_ = mem.Put("Dune (2024)/Dune (2024).nfo", []byte("<movie><title>Dune</title></movie>"), t1, "")
 	_ = mem.Put("Dune (2024)/Dune (2024).en.srt", []byte("1\n00:00:01,000 --> 00:00:02,000\nHello\n"), t1, "")
 
-	scanner := NewScanner(repo, queue, nil, nil, ScannerConfig{Workers: 2, BatchSize: 16})
+	scanner := NewScanner(repo, queue, nil, ScannerConfig{Workers: 2, BatchSize: 16})
 	target := LibraryTarget{LibraryID: 11, Kind: LibraryKindMovie, Backend: mem}
 
 	drainAll := func() (metaCnt, subCnt int) {
@@ -3048,7 +3030,7 @@ func TestScannerTwoPhasePendingAndAllContainerJobs(t *testing.T) {
 		t.Fatalf("Put avi: %v", err)
 	}
 
-	scanner := NewScanner(repo, queue, nil, prober, ScannerConfig{Workers: 2, BatchSize: 8})
+	scanner := NewScanner(repo, queue, prober, ScannerConfig{Workers: 2, BatchSize: 8})
 	stats, err := scanner.ScanLibrary(ctx, LibraryTarget{
 		LibraryID: 42,
 		Kind:      LibraryKindMovie,
@@ -3155,7 +3137,7 @@ func TestExternalIDCanonicalMatchingAndPersistence(t *testing.T) {
 		t.Fatalf("Put en: %v", err)
 	}
 
-	scanner := NewScanner(repo, nil, nil, nil, ScannerConfig{Workers: 2, BatchSize: 16})
+	scanner := NewScanner(repo, nil, nil, ScannerConfig{Workers: 2, BatchSize: 16})
 	stats, err := scanner.ScanLibrary(ctx, LibraryTarget{
 		LibraryID: 55,
 		Kind:      LibraryKindMovie,
@@ -3245,7 +3227,7 @@ func TestScannerFilteredStreamWalkerSkipsIrrelevantFiles(t *testing.T) {
 
 	repo := newMemoryRepo()
 	queue := jobs.NewMemoryQueue()
-	scanner := NewScanner(repo, queue, nil, nil, ScannerConfig{
+	scanner := NewScanner(repo, queue, nil, ScannerConfig{
 		Workers:     2,
 		WalkWorkers: 2,
 		BatchSize:   16,
@@ -3332,7 +3314,7 @@ func TestScannerMaxConcurrentLibrariesSemaphore(t *testing.T) {
 	}
 
 	repo := newMemoryRepo()
-	scanner := NewScanner(repo, nil, nil, nil, ScannerConfig{
+	scanner := NewScanner(repo, nil, nil, ScannerConfig{
 		Workers:                2,
 		BatchSize:              16,
 		MaxConcurrentLibraries: 2,
@@ -3356,7 +3338,7 @@ func TestScannerMaxConcurrentLibrariesSemaphore(t *testing.T) {
 
 	// Direct concurrent ScanLibrary calls on the same Scanner also honor MaxConcurrentLibraries=1.
 	maxInFlight.Store(0)
-	serialScanner := NewScanner(newMemoryRepo(), nil, nil, nil, ScannerConfig{
+	serialScanner := NewScanner(newMemoryRepo(), nil, nil, ScannerConfig{
 		Workers:                2,
 		BatchSize:              16,
 		MaxConcurrentLibraries: 1,
@@ -3389,7 +3371,7 @@ func TestScannerMtimeToleranceAndETagUnchangedSkip(t *testing.T) {
 		t.Fatalf("Put cold: %v", err)
 	}
 	repo := newMemoryRepo()
-	scanner := NewScanner(repo, nil, nil, nil, ScannerConfig{
+	scanner := NewScanner(repo, nil, nil, ScannerConfig{
 		Workers:        2,
 		BatchSize:      16,
 		MtimeTolerance: 2 * time.Second,
@@ -3432,7 +3414,7 @@ func TestScannerMtimeToleranceAndETagUnchangedSkip(t *testing.T) {
 	// 2. Default MtimeTolerance = 0 requires exact mtime equality (even 1ns triggers rescan).
 	memExact := storage.NewMemoryBackend()
 	_ = memExact.Put("Exact (2024).mp4", mp4Bytes, t0, "")
-	exactScanner := NewScanner(newMemoryRepo(), nil, nil, nil, ScannerConfig{Workers: 2, BatchSize: 16})
+	exactScanner := NewScanner(newMemoryRepo(), nil, nil, ScannerConfig{Workers: 2, BatchSize: 16})
 	exactTarget := LibraryTarget{LibraryID: 2, Kind: LibraryKindMovie, Backend: memExact}
 	if st, err := exactScanner.ScanLibrary(ctx, exactTarget); err != nil || st.Upserted != 1 {
 		t.Fatalf("exact cold scan: stats=%+v err=%v", st, err)
@@ -3445,7 +3427,7 @@ func TestScannerMtimeToleranceAndETagUnchangedSkip(t *testing.T) {
 	// 3. ETag comparison takes precedence when both persisted and storage entries supply ETag.
 	memETag := storage.NewMemoryBackend()
 	_ = memETag.Put("Remote (2024).mp4", mp4Bytes, t0, "etag-v1")
-	etagScanner := NewScanner(newMemoryRepo(), nil, nil, nil, ScannerConfig{Workers: 2, BatchSize: 16})
+	etagScanner := NewScanner(newMemoryRepo(), nil, nil, ScannerConfig{Workers: 2, BatchSize: 16})
 	etagTarget := LibraryTarget{LibraryID: 3, Kind: LibraryKindMovie, Backend: memETag}
 	if st, err := etagScanner.ScanLibrary(ctx, etagTarget); err != nil || st.Upserted != 1 {
 		t.Fatalf("etag cold scan: stats=%+v err=%v", st, err)
@@ -3469,7 +3451,7 @@ func TestScannerPrefixScanScalingAndRenameFallback(t *testing.T) {
 	repo := newMemoryRepo()
 	backend := storage.NewMemoryBackend()
 	queue := jobs.NewMemoryQueue()
-	scanner := NewScanner(repo, queue, nil, nil, ScannerConfig{Workers: 4, BatchSize: 64})
+	scanner := NewScanner(repo, queue, nil, ScannerConfig{Workers: 4, BatchSize: 64})
 
 	targetBytes := []byte("target-scoped-movie-content-unique-001")
 	movedBytes := []byte("cross-dir-moved-movie-content-unique-002")
@@ -3652,7 +3634,7 @@ func TestScannerETagStrengthAndValidatorTransitions(t *testing.T) {
 
 	mem := storage.NewMemoryBackend()
 	repo := newMemoryRepo()
-	scanner := NewScanner(repo, nil, nil, nil, ScannerConfig{Workers: 2, BatchSize: 16})
+	scanner := NewScanner(repo, nil, nil, ScannerConfig{Workers: 2, BatchSize: 16})
 	target := LibraryTarget{LibraryID: 1, Kind: LibraryKindMovie, Backend: mem}
 
 	// Start without ETag -> adding an ETag triggers one rescan to persist validator.
@@ -3800,7 +3782,7 @@ func TestScannerDurableJobRegistrationAfterQueueFailure(t *testing.T) {
 	fq := &faultInjectingQueue{Queue: baseQ, failErr: errors.New("queue unavailable")}
 	fq.failRemaining.Store(1)
 
-	scanner := NewScanner(repo, fq, nil, nil, ScannerConfig{Workers: 2, BatchSize: 16})
+	scanner := NewScanner(repo, fq, nil, ScannerConfig{Workers: 2, BatchSize: 16})
 	target := LibraryTarget{LibraryID: 1, Kind: LibraryKindTV, Backend: mem}
 
 	stFail, err := scanner.ScanLibrary(ctx, target)
@@ -3890,7 +3872,7 @@ func TestScannerDurableJobRegistrationAfterQueueFailure(t *testing.T) {
 	atomicRepo := &atomicMemoryRepo{memoryRepo: newMemoryRepo()}
 	txQ := &fakeTxQueue{MemoryQueue: jobs.NewMemoryQueue()}
 	txQ.failTx.Store(true)
-	atomicScanner := NewScanner(atomicRepo, txQ, nil, nil, ScannerConfig{Workers: 2, BatchSize: 16})
+	atomicScanner := NewScanner(atomicRepo, txQ, nil, ScannerConfig{Workers: 2, BatchSize: 16})
 	atomicTarget := LibraryTarget{LibraryID: 2, Kind: LibraryKindMovie, Backend: atomicMem}
 
 	if _, err := atomicScanner.ScanLibrary(ctx, atomicTarget); err == nil {
@@ -3925,7 +3907,7 @@ func TestScannerPreservesManualSplitMergeAndBlocksWorkHijack(t *testing.T) {
 
 	repoSplit := newMemoryRepo()
 	qSplit := jobs.NewMemoryQueue()
-	scanSplit := NewScanner(repoSplit, qSplit, nil, nil, ScannerConfig{Workers: 2, BatchSize: 16})
+	scanSplit := NewScanner(repoSplit, qSplit, nil, ScannerConfig{Workers: 2, BatchSize: 16})
 	targetSplit := LibraryTarget{LibraryID: 1, Kind: LibraryKindMovie, Backend: memSplit}
 
 	if st, err := scanSplit.ScanLibrary(ctx, targetSplit); err != nil || st.Upserted != 2 {
@@ -3967,7 +3949,7 @@ func TestScannerPreservesManualSplitMergeAndBlocksWorkHijack(t *testing.T) {
 
 	repoMerge := newMemoryRepo()
 	qMerge := jobs.NewMemoryQueue()
-	scanMerge := NewScanner(repoMerge, qMerge, nil, nil, ScannerConfig{Workers: 2, BatchSize: 16})
+	scanMerge := NewScanner(repoMerge, qMerge, nil, ScannerConfig{Workers: 2, BatchSize: 16})
 	targetMerge := LibraryTarget{LibraryID: 2, Kind: LibraryKindMovie, Backend: memMerge}
 
 	if st, err := scanMerge.ScanLibrary(ctx, targetMerge); err != nil || st.Upserted != 2 {
@@ -4212,7 +4194,7 @@ func TestScannerLargeFlatDirDeletionSidecarMultiVersionMultiPart(t *testing.T) {
 
 	repo := newMemoryRepo()
 	q := jobs.NewMemoryQueue()
-	scanner := NewScanner(repo, q, nil, nil, ScannerConfig{Workers: 4, BatchSize: 64})
+	scanner := NewScanner(repo, q, nil, ScannerConfig{Workers: 4, BatchSize: 64})
 	target := LibraryTarget{LibraryID: 1, Kind: LibraryKindMovie, Backend: mem}
 
 	// 1. Cold scan.
@@ -4387,7 +4369,7 @@ func TestScannerPartitionedBoundedPagesAndCrossDirMoves(t *testing.T) {
 
 	repo := newMemoryRepo()
 	q := jobs.NewMemoryQueue()
-	scanner := NewScanner(repo, q, nil, nil, ScannerConfig{
+	scanner := NewScanner(repo, q, nil, ScannerConfig{
 		Workers:       4,
 		BatchSize:     2,
 		PartitionSize: 4,
@@ -4520,7 +4502,7 @@ func TestScannerInterruptionSafeResumeAndNoFalseMissing(t *testing.T) {
 
 	repo := newMemoryRepo()
 	q := jobs.NewMemoryQueue()
-	scanner := NewScanner(repo, q, nil, nil, ScannerConfig{
+	scanner := NewScanner(repo, q, nil, ScannerConfig{
 		Workers:       2,
 		BatchSize:     2,
 		PartitionSize: 3,
@@ -4587,7 +4569,7 @@ func TestScannerInterruptionSafeResumeAndNoFalseMissing(t *testing.T) {
 	repo2 := newMemoryRepo()
 	baseQ2 := jobs.NewMemoryQueue()
 	p2FailQ := &nthCallFailQueue{Queue: baseQ2, failOnCall: 2, failErr: errors.New("queue down on partition 2")}
-	scanner2 := NewScanner(repo2, p2FailQ, nil, nil, ScannerConfig{
+	scanner2 := NewScanner(repo2, p2FailQ, nil, ScannerConfig{
 		Workers:       2,
 		BatchSize:     3,
 		PartitionSize: 3,
@@ -4668,7 +4650,7 @@ func TestScannerMegaSeriesSidecarPrefetchRootCheckpointAndUnorderedGuard(t *test
 
 	repo := newMemoryRepo()
 	q := jobs.NewMemoryQueue()
-	scanner := NewScanner(repo, q, nil, nil, ScannerConfig{
+	scanner := NewScanner(repo, q, nil, ScannerConfig{
 		Workers:       2,
 		BatchSize:     4,
 		PartitionSize: 4, // smaller than 5 eps in Season 01
@@ -4724,7 +4706,7 @@ func TestScannerMegaSeriesSidecarPrefetchRootCheckpointAndUnorderedGuard(t *test
 		_ = rootMem.Put(fmt.Sprintf("Sub%02d/Movie %02d (2024).mkv", i, i), []byte(fmt.Sprintf("sub-%02d", i)), t0, "")
 	}
 	rootRepo := newMemoryRepo()
-	rootScanner := NewScanner(rootRepo, nil, nil, nil, ScannerConfig{
+	rootScanner := NewScanner(rootRepo, nil, nil, ScannerConfig{
 		Workers:       2,
 		BatchSize:     2,
 		PartitionSize: 2,
@@ -4780,7 +4762,7 @@ func TestScannerScanDeltaTrustedIncremental(t *testing.T) {
 
 	repo := newMemoryRepo()
 	q := jobs.NewMemoryQueue()
-	scanner := NewScanner(repo, q, nil, nil, ScannerConfig{Workers: 2, BatchSize: 8, PartitionSize: 4, DBPageSize: 4})
+	scanner := NewScanner(repo, q, nil, ScannerConfig{Workers: 2, BatchSize: 8, PartitionSize: 4, DBPageSize: 4})
 
 	if _, err := scanner.ScanLibrary(ctx, LibraryTarget{LibraryID: 1, Kind: LibraryKindMixed, Backend: mem}); err != nil {
 		t.Fatalf("seed scan: %v", err)
@@ -4882,7 +4864,7 @@ func TestDeltaMissingPrefixDoesNotHideExistingChildren(t *testing.T) {
 		t.Fatal(err)
 	}
 	repo := newMemoryRepo()
-	scanner := NewScanner(repo, nil, nil, nil, ScannerConfig{})
+	scanner := NewScanner(repo, nil, nil, ScannerConfig{})
 	ctx := t.Context()
 	if _, err := scanner.ScanLibrary(ctx, LibraryTarget{LibraryID: 1, Kind: LibraryKindMovie, Backend: mem}); err != nil {
 		t.Fatal(err)

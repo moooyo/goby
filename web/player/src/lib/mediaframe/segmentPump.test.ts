@@ -1123,3 +1123,80 @@ test('an entire raw audio epoch without decoded frames is a deterministic failur
   });
   assert.deepEqual(errors, ['WASM audio decoder produced no frames']);
 });
+
+test('SegmentFetchStore ref-counted inflight table handles pre-aborted handoff, release vs abortResponse, failed prefetch eviction, and abortAll', async () => {
+  const origFetch = globalThis.fetch;
+  const abortedUrls: string[] = [];
+  let fetchCalls = 0;
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    fetchCalls += 1;
+    init?.signal?.addEventListener('abort', () => {
+      abortedUrls.push(url);
+    });
+    if (url.includes('/fail-once') && fetchCalls === 1) {
+      throw new TypeError('transient network error');
+    }
+    if (url.includes('/hang')) {
+      return await new Promise<Response>((_res, rej) => {
+        init?.signal?.addEventListener('abort', () => {
+          rej(new DOMException('Aborted', 'AbortError'));
+        });
+      });
+    }
+    return new Response(new Uint8Array([1, 2, 3, 4]), { status: 200 });
+  }) as typeof fetch;
+
+  try {
+    const store = new SegmentFetchStore();
+
+    // 1) Failed unclaimed prefetch is evicted so subsequent fetchSegment starts fresh.
+    store.prefetchSegment('http://localhost/fail-once.m4s');
+    await new Promise((r) => setImmediate(r));
+    const freshAc = new AbortController();
+    const okResp = await store.fetchSegment('http://localhost/fail-once.m4s', freshAc.signal);
+    assert.equal(okResp.status, 200);
+    assert.equal(fetchCalls, 2);
+
+    // 2) releaseResponse cleans up the consumer WITHOUT aborting the underlying controller.
+    store.releaseResponse(okResp);
+    assert.equal(abortedUrls.length, 0);
+
+    // 3) abortResponse detaches the consumer AND aborts the underlying controller mid-body.
+    store.prefetchSegment('http://localhost/body-abort.m4s');
+    const bodyAc = new AbortController();
+    const bodyResp = await store.fetchSegment('http://localhost/body-abort.m4s', bodyAc.signal);
+    store.abortResponse(bodyResp);
+    assert.deepEqual(abortedUrls, ['http://localhost/body-abort.m4s']);
+
+    // 4) Pre-aborted caller signal claiming an unclaimed prefetch aborts it and rejects.
+    store.prefetchSegment('http://localhost/hang-preaborted.m4s');
+    const preAborted = new AbortController();
+    preAborted.abort();
+    await assert.rejects(
+      store.fetchSegment('http://localhost/hang-preaborted.m4s', preAborted.signal),
+      /Aborted/,
+    );
+    assert.deepEqual(abortedUrls, [
+      'http://localhost/body-abort.m4s',
+      'http://localhost/hang-preaborted.m4s',
+    ]);
+
+    // 5) abortAll aborts unclaimed prefetches, pending handed-off pulls, and active responses together.
+    store.prefetchInit('http://localhost/hang-unclaimed.mp4');
+    const pendingAc = new AbortController();
+    const pendingPull = store.fetchSegment('http://localhost/hang-pending.m4s', pendingAc.signal);
+    const activeAc = new AbortController();
+    const activeResp = await store.fetchSegment('http://localhost/active-body.m4s', activeAc.signal);
+    assert.equal(activeResp.status, 200);
+
+    store.abortAll();
+    await assert.rejects(pendingPull, /Aborted/);
+    assert.ok(abortedUrls.includes('http://localhost/hang-unclaimed.mp4'));
+    assert.ok(abortedUrls.includes('http://localhost/hang-pending.m4s'));
+    assert.ok(abortedUrls.includes('http://localhost/active-body.m4s'));
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

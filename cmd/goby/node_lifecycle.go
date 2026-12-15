@@ -22,7 +22,6 @@ import (
 	"github.com/moooyo/goby/internal/core/metadata"
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/platform/blob"
-	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/pg"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
@@ -59,9 +58,6 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 		return nil, fmt.Errorf("goby-next: migrate postgres schema: %w", err)
 	}
 
-	eventBus := bus.NewMemoryBus(cfg.NodeID)
-	addCleanup(func() { _ = eventBus.Close() })
-
 	blobStore, err := blob.BuildStore(blob.StoreConfig{
 		BlobDir: cfg.BlobDir,
 	})
@@ -82,13 +78,12 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 	})
 	addCleanup(storageReg.Close)
 	assetResolver := media.NewPGAssetResolver(pools.Foreground, storageReg)
-	libAdmin := adminapi.NewLibraryAdmin(catalog.NewPGRepository(pools.Foreground), eventBus, cfg.MediaRoot)
+	libAdmin := adminapi.NewLibraryAdmin(catalog.NewPGRepository(pools.Foreground), nil, cfg.MediaRoot)
 	setupLock := newPGSetupLock(pools)
 
 	deps := Dependencies{
 		Logger:            logger,
 		Pools:             pools,
-		Bus:               eventBus,
 		Blobs:             blobStore,
 		IdentityRepo:      identity.NewPGRepositoryWithMaintenance(pools.Foreground, pools.Background),
 		IdentityOpts:      []identity.Option{identity.WithRequireAuthGen(true)},
@@ -116,7 +111,6 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 		return nil, err
 	}
 	node.ownsPools = true
-	node.ownsBus = true
 	node.ownedStorage = storageReg
 	if node.ticketSigner != nil {
 		node.ticketSigner.SetRequireAuthGen(true)
@@ -257,17 +251,11 @@ func (n *Node) Close(ctx context.Context) error {
 	if n.embyAdapter != nil {
 		addErr(n.embyAdapter.Close())
 	}
-	if n.unsubCatalog != nil {
-		n.unsubCatalog()
-	}
 	if n.identity != nil {
 		addErr(n.identity.Close())
 	}
 	if n.ownedStorage != nil {
 		n.ownedStorage.Close()
-	}
-	if n.ownsBus && n.eventBus != nil {
-		addErr(n.eventBus.Close())
 	}
 	if n.ownsPools && n.pools != nil {
 		n.pools.Close()

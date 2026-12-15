@@ -19,7 +19,6 @@ import (
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/jobs"
-	"github.com/moooyo/goby/internal/platform/bus"
 )
 
 type stubMediaDiagnosticsAdmin struct {
@@ -109,8 +108,7 @@ func setupMediaDiagnosticsEnv(t *testing.T, diag adminapi.MediaDiagnosticsAdmin)
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	nowFn := func() time.Time { return now }
 
-	evBus := bus.NewMemoryBus("diag-node-1")
-	idSvc := identity.NewService(identity.NewMemoryRepository(), evBus,
+	idSvc := identity.NewService(identity.NewMemoryRepository(),
 		identity.WithBcryptCost(bcrypt.MinCost),
 		identity.WithClock(nowFn),
 	)

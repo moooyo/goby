@@ -33,7 +33,6 @@ import (
 	"github.com/moooyo/goby/internal/kernel/probe"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/blob"
-	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
@@ -410,11 +409,9 @@ func TestSteadyStateZeroColdOriginAccess(t *testing.T) {
 		},
 	}
 
-	memBus := bus.NewMemoryBus("node-cold-origin")
-	defer func() { _ = memBus.Close() }()
 	memQueue := jobs.NewMemoryQueue()
 	libStore := &coldOriginLibraryStore{next: 1}
-	libAdmin := adminapi.NewLibraryAdmin(libStore, memBus, "/nonexistent-nas-mount")
+	libAdmin := adminapi.NewLibraryAdmin(libStore, nil, "/nonexistent-nas-mount")
 
 	node, err := NewNode(Config{
 		NodeID:           "node-cold-origin",
@@ -426,7 +423,6 @@ func TestSteadyStateZeroColdOriginAccess(t *testing.T) {
 		TMDBBaseURL:      tmdbSrv.URL,
 		TMDBImageBaseURL: tmdbSrv.URL + "/img",
 	}, Dependencies{
-		Bus:           memBus,
 		Blobs:         memBlobs,
 		IdentityOpts:  []identity.Option{identity.WithBcryptCost(bcrypt.MinCost)},
 		CatalogRepo:   catRepo,

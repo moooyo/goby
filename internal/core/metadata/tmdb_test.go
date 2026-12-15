@@ -18,7 +18,6 @@ import (
 
 	"github.com/moooyo/goby/internal/kernel/metacodec"
 	"github.com/moooyo/goby/internal/platform/blob"
-	"github.com/moooyo/goby/internal/platform/bus"
 )
 
 func TestTMDBScraperMovieSearchDetailsAndServiceIntegration(t *testing.T) {
@@ -151,22 +150,16 @@ func TestTMDBScraperMovieSearchDetailsAndServiceIntegration(t *testing.T) {
 	repo := NewMemoryRepository()
 	repo.SetItemLibrary(401, 9)
 	blobs := blob.NewMemoryStore()
-	eventBus := bus.NewMemoryBus("node-tmdb")
-	svc := NewService(repo, blobs, eventBus, WithScraper(scraper))
 
 	var (
 		mu     sync.Mutex
 		events []CatalogDeltaEvent
 	)
-	unsub := eventBus.Subscribe(bus.TopicCatalogWakeup, func(_ context.Context, ev bus.Event) {
-		var delta CatalogDeltaEvent
-		if err := json.Unmarshal(ev.Payload, &delta); err == nil {
-			mu.Lock()
-			events = append(events, delta)
-			mu.Unlock()
-		}
-	})
-	defer unsub()
+	svc := NewService(repo, blobs, WithScraper(scraper), WithCatalogDeltaHook(func(_ context.Context, delta CatalogDeltaEvent) {
+		mu.Lock()
+		events = append(events, delta)
+		mu.Unlock()
+	}))
 
 	// Pre-seed a locked title so RunScraper must preserve it while enriching everything else.
 	if _, err := svc.UpdateManual(ctx, 401, metacodec.CanonicalMetadata{
@@ -899,7 +892,7 @@ func TestTMDBScraper429RetryContentRatingsAndParentSeriesIDReuse(t *testing.T) {
 	repo.SetItemLibrary(100, 1) // Series
 	repo.SetItemLibrary(102, 1) // Episode
 	repo.SetItemSeries(102, 100)
-	svc := NewService(repo, blob.NewMemoryStore(), nil, WithScraper(scraper))
+	svc := NewService(repo, blob.NewMemoryStore(), WithScraper(scraper))
 
 	seriesStored, err := svc.RunScraper(ctx, 100, "tmdb", ScrapeRequest{
 		Kind:        metacodec.KindSeries,

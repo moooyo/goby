@@ -16,7 +16,6 @@ import (
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/metacodec"
 	"github.com/moooyo/goby/internal/kernel/ticket"
-	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/pg"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
@@ -59,9 +58,7 @@ func TestPG17Wave0Hardening(t *testing.T) {
 		t.Fatal("HasAnyUser = true on empty users table, want false")
 	}
 
-	memBus := bus.NewMemoryBus("node-a")
-	defer func() { _ = memBus.Close() }()
-	idSvc := identity.NewService(idRepo, memBus, identity.WithBcryptCost(4))
+	idSvc := identity.NewService(idRepo, identity.WithBcryptCost(4))
 	defer func() { _ = idSvc.Close() }()
 	user, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
 		Username: "alice",
@@ -86,7 +83,7 @@ func TestPG17Wave0Hardening(t *testing.T) {
 		t.Fatalf("EnableUser: %v", err)
 	}
 	// Simulate restart: new service warming revocations from PG must NOT see the cleared ban.
-	restartedID := identity.NewService(idRepo, memBus, identity.WithBcryptCost(4))
+	restartedID := identity.NewService(idRepo, identity.WithBcryptCost(4))
 	defer func() { _ = restartedID.Close() }()
 	if err := restartedID.WarmRevocations(ctx); err != nil {
 		t.Fatalf("WarmRevocations after EnableUser: %v", err)
@@ -128,7 +125,7 @@ func TestPG17Wave0Hardening(t *testing.T) {
 
 	jobQ := jobs.NewPGQueue(pool)
 	ingestRepo := ingest.NewPGRepository(pool)
-	scanner := ingest.NewScanner(ingestRepo, jobQ, memBus, nil, ingest.ScannerConfig{Workers: 2})
+	scanner := ingest.NewScanner(ingestRepo, jobQ, nil, ingest.ScannerConfig{Workers: 2})
 	backend, err := storage.NewPOSIXBackend(mediaDir)
 	if err != nil {
 		t.Fatalf("NewPOSIXBackend: %v", err)
@@ -204,7 +201,7 @@ func TestPG17Wave0Hardening(t *testing.T) {
 	// 5. Playstate PGStore: deleted item in UpsertProgressBatch does not poison live item;
 	//    SetFavorite & SetWatched(false) survive newer progress heartbeat.
 	psStore := playstate.NewPGStore(pool)
-	psSvc := playstate.NewService(psStore, memBus, playstate.Config{NodeID: "node-a"})
+	psSvc := playstate.NewService(psStore, playstate.Config{NodeID: "node-a"})
 	t0 := time.Now().UTC()
 	admLive, err := psSvc.AdmitPlayback(ctx, playstate.AdmitPlaybackRequest{AuthSessionID: 100, UserID: user.ID, ItemID: liveItemID, Now: t0})
 	if err != nil {

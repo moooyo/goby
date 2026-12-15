@@ -17,12 +17,12 @@ func (f *fakeRetentionStore) PruneRetention(_ context.Context, cutoff time.Time)
 }
 
 func TestRetentionWindowDefaultAndCustom(t *testing.T) {
-	svcDefault := NewService(NewMemoryStore(), nil, Config{})
+	svcDefault := NewService(NewMemoryStore(), Config{})
 	if got := svcDefault.retentionWindow(); got != 90*24*time.Hour {
 		t.Fatalf("default retentionWindow = %v, want 90d", got)
 	}
 
-	svcCustom := NewService(NewMemoryStore(), nil, Config{RetentionDays: 30})
+	svcCustom := NewService(NewMemoryStore(), Config{RetentionDays: 30})
 	if got := svcCustom.retentionWindow(); got != 30*24*time.Hour {
 		t.Fatalf("custom retentionWindow = %v, want 30d", got)
 	}

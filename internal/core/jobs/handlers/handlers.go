@@ -19,7 +19,6 @@ import (
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/probe"
 	"github.com/moooyo/goby/internal/platform/blob"
-	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
@@ -44,7 +43,7 @@ type Deps struct {
 	Catalog  *catalog.Service
 	Metadata *metadata.Service
 	Blobs    blob.Store
-	EventBus bus.Bus
+	Notifier catalog.CatalogNotifier
 
 	AssetResolver         media.AssetResolver
 	IndexBuilder          media.MediaIndexBuilder
@@ -73,17 +72,17 @@ func (b *BoundedFileWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
-// InvalidateAssetAndItems performs targeted local and cross-node DetailCache +
-// AssetResolver invalidation for all catalog items referencing assetID.
+// InvalidateAssetAndItems performs targeted DetailCache + AssetResolver
+// invalidation for all catalog items referencing assetID.
 func InvalidateAssetAndItems(
 	ctx context.Context,
 	assetResolver media.AssetResolver,
 	cat *catalog.Service,
-	eventBus bus.Bus,
+	notifier catalog.CatalogNotifier,
 	assetID, libraryID, fallbackItemID int64,
 	reason string,
 ) {
-	media.InvalidateAssetAndItems(ctx, assetResolver, cat, eventBus, assetID, libraryID, fallbackItemID, reason)
+	media.InvalidateAssetAndItems(ctx, assetResolver, cat, notifier, assetID, libraryID, fallbackItemID, reason)
 }
 
 // OnIndexMiss publishes the already validated foreground index, then schedules
@@ -100,7 +99,7 @@ func OnIndexMiss(deps Deps) func(context.Context, media.AssetMeta, []byte) {
 				err = deps.MediaIndexStore.SetMediaIndexBlob(ctx, asset.AssetID, asset.MediaRevision, key, int16(cmaf.IndexFormatVersion))
 			}
 			if err == nil {
-				InvalidateAssetAndItems(ctx, deps.AssetResolver, deps.Catalog, deps.EventBus, asset.AssetID, asset.LibraryID, asset.ItemID, "build_media_index")
+				InvalidateAssetAndItems(ctx, deps.AssetResolver, deps.Catalog, deps.Notifier, asset.AssetID, asset.LibraryID, asset.ItemID, "build_media_index")
 			} else if deps.Logger != nil {
 				deps.Logger.Warn("publish foreground index failed", "asset_id", asset.AssetID, "err", err)
 			}
@@ -212,7 +211,7 @@ func RegisterAll(deps Deps) {
 			smallDelta := !payload.Force && stats.MarkedMissing == 0 && len(stats.ItemIDs) > 0 && len(stats.ItemIDs) <= 32
 			if payload.Force || stats.MarkedMissing > 0 || (stats.Upserted > 0 && !smallDelta) {
 				_ = deps.Catalog.RefreshLibrary(ctx, payload.LibraryID)
-			} else if smallDelta && deps.EventBus == nil {
+			} else if smallDelta && deps.Notifier == nil {
 				_ = deps.Catalog.RefreshItems(ctx, payload.LibraryID, stats.ItemIDs)
 			}
 		}
@@ -324,20 +323,21 @@ func RegisterAll(deps Deps) {
 		if payload.RestoreRequired && !embeddedUpdated {
 			return errors.New("jobs: restored extraction produced no assets")
 		}
-		if (sidecarUpdated || embeddedUpdated) && deps.EventBus != nil && payload.LibraryID > 0 {
+		if (sidecarUpdated || embeddedUpdated) && deps.Notifier != nil && payload.LibraryID > 0 {
 			itemID := payload.ItemID
 			if itemID <= 0 {
 				itemID = resolveAssetItemID(ctx, payload.AssetID, deps.ExternalSubtitleStore, deps.AssetItemIDResolver)
 			}
-			ev := map[string]any{
-				"library_id": payload.LibraryID,
-				"asset_id":   payload.AssetID,
-				"reason":     "subtitle_extract",
-			}
+			var itemIDs []int64
 			if itemID > 0 {
-				ev["item_id"] = itemID
+				itemIDs = []int64{itemID}
 			}
-			_ = bus.PublishCatalogWakeup(ctx, deps.EventBus, ev)
+			deps.Notifier.NotifyCatalogChanged(ctx, catalog.CatalogDelta{
+				LibraryID: payload.LibraryID,
+				ItemIDs:   itemIDs,
+				AssetIDs:  []int64{payload.AssetID},
+				Reason:    "subtitle_extract",
+			})
 		}
 		return nil
 	})
@@ -447,7 +447,7 @@ func RegisterAll(deps Deps) {
 					"err", embErr,
 				)
 			} else if embUpdated {
-				InvalidateAssetAndItems(ctx, deps.AssetResolver, deps.Catalog, deps.EventBus, asset.AssetID, asset.LibraryID, inlineSubItemID, "subtitle_extract")
+				InvalidateAssetAndItems(ctx, deps.AssetResolver, deps.Catalog, deps.Notifier, asset.AssetID, asset.LibraryID, inlineSubItemID, "subtitle_extract")
 			}
 		}
 
@@ -481,7 +481,7 @@ func RegisterAll(deps Deps) {
 				return cmaf.ErrUnsupported
 			}
 			if markersUpdated {
-				InvalidateAssetAndItems(ctx, deps.AssetResolver, deps.Catalog, deps.EventBus, asset.AssetID, asset.LibraryID, asset.ItemID, "build_media_index")
+				InvalidateAssetAndItems(ctx, deps.AssetResolver, deps.Catalog, deps.Notifier, asset.AssetID, asset.LibraryID, asset.ItemID, "build_media_index")
 			}
 			return nil
 		}
@@ -490,7 +490,7 @@ func RegisterAll(deps Deps) {
 			if !markersUpdated {
 				return
 			}
-			InvalidateAssetAndItems(ctx, deps.AssetResolver, deps.Catalog, deps.EventBus, asset.AssetID, asset.LibraryID, asset.ItemID, "build_media_index")
+			InvalidateAssetAndItems(ctx, deps.AssetResolver, deps.Catalog, deps.Notifier, asset.AssetID, asset.LibraryID, asset.ItemID, "build_media_index")
 		}
 
 		// A foreground miss may have completed before this job acquired its lease.
@@ -559,7 +559,7 @@ func RegisterAll(deps Deps) {
 			}
 		}
 
-		InvalidateAssetAndItems(ctx, deps.AssetResolver, deps.Catalog, deps.EventBus, asset.AssetID, asset.LibraryID, asset.ItemID, "build_media_index")
+		InvalidateAssetAndItems(ctx, deps.AssetResolver, deps.Catalog, deps.Notifier, asset.AssetID, asset.LibraryID, asset.ItemID, "build_media_index")
 		return nil
 	})
 

@@ -7,7 +7,6 @@ import (
 	"sync/atomic"
 
 	"github.com/moooyo/goby/internal/kernel/singleflight"
-	"github.com/moooyo/goby/internal/platform/bus"
 )
 
 // Repository defines the persistence boundary for core/catalog.
@@ -75,7 +74,7 @@ type Service struct {
 	detailCache  *detailCache
 	homeCache    *userHomeCache
 	userSetCache *userStateSetCache
-	eventBus     bus.Bus
+	notifier     CatalogNotifier
 	searchEngine SearchEngine
 
 	globalCatalogGen  atomic.Uint64
@@ -97,11 +96,17 @@ type Service struct {
 	batchDetailFlight *singleflight.Group[string, map[int64]*ItemDetail]
 }
 
-// SetEventBus attaches a cluster event bus so in-memory test deployments receive
-// ephemeral TopicCatalogWakeup signals after identity mutations.
-func (s *Service) SetEventBus(b bus.Bus) {
+// SetCatalogNotifier attaches a direct in-process CatalogNotifier invoked after
+// identity-graph or edition mutations commit.
+func (s *Service) SetCatalogNotifier(n CatalogNotifier) {
 	if s != nil {
-		s.eventBus = b
+		s.notifier = n
+	}
+}
+
+func (s *Service) notifyCatalogChanged(ctx context.Context, delta CatalogDelta) {
+	if s != nil && s.notifier != nil {
+		s.notifier.NotifyCatalogChanged(ctx, delta)
 	}
 }
 

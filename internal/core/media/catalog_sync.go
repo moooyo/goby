@@ -2,13 +2,11 @@ package media
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
 
 	"github.com/moooyo/goby/internal/core/catalog"
-	"github.com/moooyo/goby/internal/platform/bus"
 )
 
 // AssetCacheInvalidator clears cached asset metadata entries upon catalog updates.
@@ -21,15 +19,77 @@ type AssetCacheInvalidator interface {
 // CatalogSyncConfig configures local in-process catalog and asset cache projection.
 type CatalogSyncConfig struct {
 	NodeID        string
-	EventBus      bus.Bus
 	Catalog       *catalog.Service
 	AssetResolver AssetResolver
 	OnProjected   func(catalog.CatalogProjectionBatch)
+	OnSearchDelta func(catalog.CatalogDelta)
 	Logger        *slog.Logger
 }
 
-// ApplyCatalogProjection invalidates caches for committed database changes.
-// Only the search-visible consumer notifies clients after Tantivy commits.
+// CatalogProjector implements catalog.CatalogNotifier by projecting committed
+// catalog and asset mutations directly into local caches, SSE notifications,
+// and the local Tantivy SearchSyncer without JSON serialization.
+type CatalogProjector struct {
+	cfg CatalogSyncConfig
+}
+
+var _ catalog.CatalogNotifier = (*CatalogProjector)(nil)
+
+// NewCatalogProjector constructs a CatalogProjector from cfg.
+func NewCatalogProjector(cfg CatalogSyncConfig) *CatalogProjector {
+	return &CatalogProjector{cfg: cfg}
+}
+
+// NotifyCatalogChanged projects delta into local catalog/asset caches, notifies
+// SSE listeners, and forwards non-asset-only mutations to the search syncer hook.
+func (p *CatalogProjector) NotifyCatalogChanged(ctx context.Context, delta catalog.CatalogDelta) {
+	if p == nil {
+		return
+	}
+	if p.cfg.Catalog != nil {
+		batch := ProjectionBatchFromDelta(delta)
+		ApplyCatalogProjection(ctx, p.cfg, batch)
+	}
+	if !delta.AssetOnly && p.cfg.OnSearchDelta != nil {
+		p.cfg.OnSearchDelta(delta)
+	}
+}
+
+// ProjectionBatchFromDelta builds a typed CatalogProjectionBatch directly from delta.
+func ProjectionBatchFromDelta(delta catalog.CatalogDelta) catalog.CatalogProjectionBatch {
+	itemIDs := mergeUniquePositiveIDs(delta.ItemIDs, nil)
+	deletedItemIDs := mergeUniquePositiveIDs(delta.DeletedItemIDs, nil)
+	assetIDs := mergeUniquePositiveIDs(delta.AssetIDs, nil)
+
+	libDelta := catalog.LibraryProjectionDelta{
+		LibraryID:      delta.LibraryID,
+		Deleted:        delta.Deleted,
+		Reindexed:      delta.Reindexed,
+		DeletedItemIDs: deletedItemIDs,
+		AssetIDs:       assetIDs,
+		AssetOnly:      delta.AssetOnly,
+		Upserted:       delta.Upserted,
+		MarkedMissing:  delta.MarkedMissing,
+	}
+	if delta.AssetOnly {
+		libDelta.InvalidatedItems = itemIDs
+	} else if len(itemIDs) > 0 {
+		libDelta.UpsertedItemIDs = itemIDs
+	} else if delta.LibraryID > 0 && !delta.Deleted && !delta.Reindexed && len(deletedItemIDs) == 0 {
+		libDelta.LibraryOnly = true
+	}
+
+	return catalog.CatalogProjectionBatch{
+		InvalidateAllUsers: delta.InvalidateUsers,
+		AssetIDs:           assetIDs,
+		AffectedUserIDs:    delta.AffectedUserIDs,
+		Reason:             delta.Reason,
+		Libraries:          []catalog.LibraryProjectionDelta{libDelta},
+	}
+}
+
+// ApplyCatalogProjection invalidates caches for committed database changes and
+// notifies SSE clients via cfg.OnProjected.
 func ApplyCatalogProjection(ctx context.Context, cfg CatalogSyncConfig, batch catalog.CatalogProjectionBatch) {
 	if cfg.Catalog == nil || batch.IsEmpty() {
 		return
@@ -142,64 +202,4 @@ func mergeUniquePositiveIDs(a, b []int64) []int64 {
 		}
 	}
 	return out
-}
-
-// SubscribeCatalogSync subscribes to in-process bus.TopicCatalogWakeup to
-// invalidate local catalog/detail/home/asset caches and notify SSE clients.
-func SubscribeCatalogSync(cfg CatalogSyncConfig) func() {
-	if cfg.EventBus == nil || cfg.Catalog == nil {
-		return func() {}
-	}
-
-	unsubWakeup := cfg.EventBus.Subscribe(bus.TopicCatalogWakeup, func(evCtx context.Context, ev bus.Event) {
-		var payload struct {
-			LibraryID       int64   `json:"library_id"`
-			Deleted         bool    `json:"deleted"`
-			Reindexed       bool    `json:"reindexed"`
-			ItemID          int64   `json:"item_id"`
-			ItemIDs         []int64 `json:"item_ids"`
-			DeletedItemIDs  []int64 `json:"deleted_item_ids"`
-			AssetID         int64   `json:"asset_id"`
-			AssetIDs        []int64 `json:"asset_ids"`
-			AssetOnly       bool    `json:"asset_only"`
-			AffectedUserIDs []int64 `json:"affected_user_ids"`
-			InvalidateUsers bool    `json:"invalidate_users"`
-			Reason          string  `json:"reason"`
-		}
-		if len(ev.Payload) > 0 {
-			_ = json.Unmarshal(ev.Payload, &payload)
-		}
-		itemIDs := mergeUniquePositiveIDs(payload.ItemIDs, []int64{payload.ItemID})
-		deletedItemIDs := mergeUniquePositiveIDs(payload.DeletedItemIDs, nil)
-		assetIDs := mergeUniquePositiveIDs(payload.AssetIDs, []int64{payload.AssetID})
-
-		libDelta := catalog.LibraryProjectionDelta{
-			LibraryID:      payload.LibraryID,
-			Deleted:        payload.Deleted,
-			Reindexed:      payload.Reindexed,
-			DeletedItemIDs: deletedItemIDs,
-			AssetIDs:       assetIDs,
-			AssetOnly:      payload.AssetOnly,
-		}
-		if payload.AssetOnly {
-			libDelta.InvalidatedItems = itemIDs
-		} else if len(itemIDs) > 0 {
-			libDelta.UpsertedItemIDs = itemIDs
-		} else if payload.LibraryID > 0 && !payload.Deleted && !payload.Reindexed && len(deletedItemIDs) == 0 {
-			libDelta.LibraryOnly = true
-		}
-
-		batch := catalog.CatalogProjectionBatch{
-			InvalidateAllUsers: payload.InvalidateUsers,
-			AssetIDs:           assetIDs,
-			AffectedUserIDs:    payload.AffectedUserIDs,
-			Reason:             payload.Reason,
-			Libraries:          []catalog.LibraryProjectionDelta{libDelta},
-		}
-		ApplyCatalogProjection(evCtx, cfg, batch)
-	})
-
-	return func() {
-		unsubWakeup()
-	}
 }

@@ -11,7 +11,7 @@ import (
 func TestSingleInstanceAdmissionDedupAndConcurrencyCap(t *testing.T) {
 	ctx := context.Background()
 	store := NewMemoryStore()
-	svc := NewService(store, nil, Config{NodeID: "single-1", FlushInterval: time.Hour, ActiveTTL: 30 * time.Second})
+	svc := NewService(store, Config{NodeID: "single-1", FlushInterval: time.Hour, ActiveTTL: 30 * time.Second})
 	now := time.Unix(1_700_000_000, 0).UTC()
 
 	a, err := svc.AdmitPlayback(ctx, AdmitPlaybackRequest{
@@ -61,7 +61,7 @@ func TestSingleInstanceAdmissionDedupAndConcurrencyCap(t *testing.T) {
 func TestSupersededPresenterCannotOverwriteNewerProgressOrStop(t *testing.T) {
 	ctx := context.Background()
 	store := NewMemoryStore()
-	svc := NewService(store, nil, Config{NodeID: "single-1", FlushInterval: time.Hour})
+	svc := NewService(store, Config{NodeID: "single-1", FlushInterval: time.Hour})
 	now := time.Unix(1_700_000_000, 0).UTC()
 
 	tabA, err := svc.AdmitPlayback(ctx, AdmitPlaybackRequest{
@@ -120,7 +120,7 @@ func TestShutdownFlushAndPostRestartResumeAndIdempotentStop(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0).UTC()
 
 	// Process 1: admit, present, heartbeat, then gracefully Stop() (must flush dirty progress).
-	svc1 := NewService(store, nil, Config{NodeID: "single-1", FlushInterval: time.Hour})
+	svc1 := NewService(store, Config{NodeID: "single-1", FlushInterval: time.Hour})
 	svc1.Start(ctx)
 	admitted, err := svc1.AdmitPlayback(ctx, AdmitPlaybackRequest{
 		UserID: 9, AuthSessionID: 20, ItemID: 99, LogicalDurationMS: 100_000, Now: now,
@@ -142,7 +142,7 @@ func TestShutdownFlushAndPostRestartResumeAndIdempotentStop(t *testing.T) {
 	}
 
 	// Process 2 (fresh empty memory after restart): client heartbeat resumes seamlessly!
-	svc2 := NewService(store, nil, Config{NodeID: "single-1", FlushInterval: time.Hour})
+	svc2 := NewService(store, Config{NodeID: "single-1", FlushInterval: time.Hour})
 	res := svc2.ReportPlaybackProgress(ctx, PlaybackProgressReport{
 		PlaybackID: admitted.PlaybackID, AuthSessionID: 20, UserID: 9, ItemID: 99,
 		EventSeq: 2, IntentRevision: 1, PlanRevision: 1, PositionMS: 44_000, Presented: true, Now: now.Add(10 * time.Second),
@@ -163,7 +163,7 @@ func TestShutdownFlushAndPostRestartResumeAndIdempotentStop(t *testing.T) {
 	}
 
 	// Process 3 (another restart): replayed stop for same PlaybackID is idempotent via user_item_state.last_playback_id!
-	svc3 := NewService(store, nil, Config{NodeID: "single-1", FlushInterval: time.Hour})
+	svc3 := NewService(store, Config{NodeID: "single-1", FlushInterval: time.Hour})
 	r2, err := svc3.StopPlayback(ctx, stopReq)
 	if err != nil || !r2.Deduplicated || r2.State.PlayCount != 1 {
 		t.Fatalf("cross-restart replay stop = (%+v, %v), want deduplicated PlayCount=1", r2, err)
