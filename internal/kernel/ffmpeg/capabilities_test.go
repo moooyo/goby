@@ -175,3 +175,65 @@ func TestSelectBackendDolbyVisionProfilesAndTonemapCUDA(t *testing.T) {
 		}
 	})
 }
+
+func TestSelectBackendNativeVulkanVideo(t *testing.T) {
+	vkHW := HardwareMatrix{
+		Backend:    BackendVulkan,
+		DevicePath: "/dev/dri/renderD128",
+		Vendor:     VendorAMD,
+		Decode: []CodecCap{
+			{Codec: "h264", MaxBitDepth: 8, Chroma: []string{Chroma420}},
+			{Codec: "hevc", MaxBitDepth: 10, Chroma: []string{Chroma420}},
+			{Codec: "av1", MaxBitDepth: 10, Chroma: []string{Chroma420}},
+		},
+		Encode: []CodecCap{
+			{Codec: "h264", MaxBitDepth: 8, Chroma: []string{Chroma420}},
+			{Codec: "hevc", MaxBitDepth: 10, Chroma: []string{Chroma420}},
+		},
+		Filters: FilterCap{VulkanLibplacebo: true, VulkanYadif: true},
+	}
+
+	if !vkHW.SupportsEncode("h264", 8) || !vkHW.SupportsEncode("hevc", 10) {
+		t.Fatalf("expected BackendVulkan to support h264 8-bit and hevc 10-bit encode")
+	}
+	if vkHW.SupportsEncode("av1", 10) {
+		t.Fatalf("expected BackendVulkan av1 encode to be false when not probed")
+	}
+
+	// Progressive 10-bit HEVC -> 8-bit H.264 runs full zero-copy Vulkan Video.
+	selProg := vkHW.SelectBackend(BackendRequest{
+		SourceCodec:    "hevc",
+		SourceBitDepth: 10,
+		TargetCodec:    "h264",
+		TargetBitDepth: 8,
+		BurnSubtitle:   true,
+	})
+	if selProg.Decode != BackendVulkan || selProg.Filter != BackendVulkan || selProg.Encode != BackendVulkan {
+		t.Fatalf("Vulkan progressive = %+v, want all vulkan", selProg)
+	}
+
+	// Interlaced MPEG-2 falls back to software decode while keeping Vulkan YADIF + Vulkan encode.
+	selInt := vkHW.SelectBackend(BackendRequest{
+		SourceCodec:      "mpeg2video",
+		SourceBitDepth:   8,
+		SourceInterlaced: true,
+		TargetCodec:      "h264",
+		TargetBitDepth:   8,
+	})
+	if selInt.Decode != BackendSoftware || selInt.Filter != BackendVulkan || selInt.Encode != BackendVulkan {
+		t.Fatalf("Vulkan interlaced mpeg2 = %+v, want Decode=software Filter=vulkan Encode=vulkan", selInt)
+	}
+
+	// Dolby Vision Profile 5 forces software decode for RPU preservation + Vulkan libplacebo + Vulkan encode.
+	selDV := vkHW.SelectBackend(BackendRequest{
+		SourceCodec:    "hevc",
+		SourceBitDepth: 10,
+		SourceHDR:      HDRDolbyVision,
+		DVProfile:      5,
+		TargetCodec:    "h264",
+		TargetBitDepth: 8,
+	})
+	if selDV.Decode != BackendSoftware || selDV.Filter != BackendVulkan || selDV.Encode != BackendVulkan {
+		t.Fatalf("Vulkan DoVi P5 = %+v, want Decode=software Filter=vulkan Encode=vulkan", selDV)
+	}
+}

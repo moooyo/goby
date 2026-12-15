@@ -445,7 +445,16 @@ func TestSchedulerMixedSoftwareContentionDeadlineMetrics(t *testing.T) {
 				unboundedJumps.Add(1)
 				delay += unboundedJumpPenalty
 			}
-			return emitTestBatch(runCtx, req, batchSize, delay, func(int) {
+			// Asset 1 models a finite seqCount-segment media file (EOF at seqCount),
+			// matching real media EOF so mid-batch yields near the end of the asset
+			// cannot synthetically emit past-EOF segments before ReleaseSessionIntent.
+			limit := batchSize
+			if req.AssetID == 1 {
+				if rem := seqCount - req.SegmentIndex; rem < limit {
+					limit = max(rem, 0)
+				}
+			}
+			return emitTestBatch(runCtx, req, limit, delay, func(int) {
 				emittedSegs.Add(1)
 			}, emit)
 		},

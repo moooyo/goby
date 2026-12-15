@@ -144,7 +144,7 @@ func (m HardwareMatrix) SupportsDecode(codec string, bitDepth int, chroma string
 // codec and bit depth.
 func (m HardwareMatrix) SupportsEncode(codec string, bitDepth int) bool {
 	backend := normalizeBackend(m.Backend)
-	if backend == "" || backend == BackendSoftware || backend == BackendVulkan {
+	if backend == "" || backend == BackendSoftware {
 		return false
 	}
 	wantCodec := normalizeCodec(codec)
@@ -172,14 +172,16 @@ func (m HardwareMatrix) SupportsEncode(codec string, bitDepth int) bool {
 
 // SelectBackend chooses concrete decode, filter, and encode backends while
 // enforcing proven hardware constraints:
-//   - Full VA-API progressive 8-bit and 10-bit SDR uses zero-copy scale_vaapi.
+//   - Full VA-API progressive 8-bit and 10-bit SDR uses zero-copy direct libplacebo.
+//   - Native Vulkan Video (`BackendVulkan`) uses zero-copy Vulkan decode, direct
+//     `libplacebo` filtering/tonemapping/YADIF deinterlace/subtitle overlays, and
+//     `h264_vulkan`/`hevc_vulkan`/`av1_vulkan` encoding on the shared VkDevice.
 //   - Interlaced sources never use deinterlace_vaapi when DeinterlaceVAAPI is false,
-//     and never route to BackendVulkan (the Rust helper reserves Vulkan strictly for
-//     non-interlaced HDR libplacebo tone-mapping), routing instead through verified
-//     VA-API, CUDA (yadif_cuda), QSV (vpp_qsv), or safe software bwdif.
-//   - Non-interlaced HDR10, HLG, and Dolby Vision tone-mapping route through Vulkan
-//     libplacebo when supported, otherwise software zscale/tonemap. Dolby Vision forces
-//     software decode so RPU frame side-data is never dropped before libplacebo.
+//     routing instead through verified Vulkan Video (`VulkanYadif`), VA-API, CUDA,
+//     QSV, or safe CPU fallback.
+//   - HDR10, HLG, and Dolby Vision tone-mapping route through Vulkan libplacebo
+//     when supported, otherwise CPU LUT tone-mapping. Dolby Vision forces software
+//     decode so RPU frame side-data is never dropped before libplacebo.
 //   - Unsupported source chroma/depth (e.g., 10-bit 4:2:2 on 4:2:0-only GPUs)
 //     gracefully falls back to software decode while keeping hardware encode if available.
 func (m HardwareMatrix) SelectBackend(req BackendRequest) BackendSelection {
@@ -239,6 +241,8 @@ func (m HardwareMatrix) SelectBackend(req BackendRequest) BackendSelection {
 			sel.Encode = BackendNVENC
 		case BackendQSV:
 			sel.Encode = BackendQSV
+		case BackendVulkan:
+			sel.Encode = BackendVulkan
 		case BackendVideoToolbox:
 			sel.Encode = BackendVideoToolbox
 		}
@@ -251,14 +255,16 @@ func (m HardwareMatrix) SelectBackend(req BackendRequest) BackendSelection {
 			sel.Decode == BackendCUDA && sel.Encode == BackendNVENC &&
 			m.Filters.TonemapCUDA && !req.SourceInterlaced && !req.BurnSubtitle {
 			sel.Filter = BackendCUDA
-		} else if m.Filters.VulkanLibplacebo && !req.SourceInterlaced {
+		} else if m.Filters.VulkanLibplacebo && (!req.SourceInterlaced || (backend == BackendVulkan && m.Filters.VulkanYadif)) {
 			sel.Filter = BackendVulkan
 		} else {
 			sel.Filter = BackendSoftware
 		}
 
 	case req.SourceInterlaced:
-		if backend == BackendVAAPI && m.Filters.DeinterlaceVAAPI {
+		if backend == BackendVulkan && m.Filters.VulkanLibplacebo && m.Filters.VulkanYadif {
+			sel.Filter = BackendVulkan
+		} else if backend == BackendVAAPI && m.Filters.DeinterlaceVAAPI {
 			sel.Filter = BackendVAAPI
 			if sel.Decode == BackendVAAPI && sel.Encode == BackendVAAPI &&
 				!req.BurnSubtitle && m.Filters.ScaleVAAPI && (dstDepth == 8 || dstDepth == 10) {
@@ -275,7 +281,10 @@ func (m HardwareMatrix) SelectBackend(req BackendRequest) BackendSelection {
 		}
 
 	default:
-		if sel.Decode == BackendVAAPI && sel.Encode == BackendVAAPI &&
+		if backend == BackendVulkan && sel.Encode == BackendVulkan &&
+			m.Filters.VulkanLibplacebo && (dstDepth == 8 || dstDepth == 10) {
+			sel.Filter = BackendVulkan
+		} else if sel.Decode == BackendVAAPI && sel.Encode == BackendVAAPI &&
 			!req.BurnSubtitle && m.Filters.ScaleVAAPI && (dstDepth == 8 || dstDepth == 10) {
 			sel.Filter = BackendVAAPI
 			sel.ZeroCopyVAAPI = true

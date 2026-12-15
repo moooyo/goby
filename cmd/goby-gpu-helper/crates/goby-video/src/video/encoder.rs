@@ -202,15 +202,29 @@ pub fn resolve_video_encoder_name(codec: &str, encode_backend: &str) -> Option<&
         }
         return None;
     }
+    if encode_backend.eq_ignore_ascii_case("vulkan") {
+        if codec.eq_ignore_ascii_case("h264") || codec.eq_ignore_ascii_case("avc") {
+            return Some("h264_vulkan");
+        }
+        if codec.eq_ignore_ascii_case("hevc") || codec.eq_ignore_ascii_case("h265") {
+            return Some("hevc_vulkan");
+        }
+        if codec.eq_ignore_ascii_case("av1") {
+            return Some("av1_vulkan");
+        }
+        return None;
+    }
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn is_job_eligible_for_direct_placebo(
     mode: PipelineMode,
     has_pl_ctx: bool,
     has_vaapi_device: bool,
     has_vaapi_interop: bool,
     has_cuda_device: bool,
+    has_vulkan_device: bool,
     has_libass: bool,
     job: &JobStartPayload,
 ) -> bool {
@@ -229,6 +243,7 @@ pub(crate) fn is_job_eligible_for_direct_placebo(
         Some(OutputPoolKind::Software) => {}
         Some(OutputPoolKind::Vaapi) if has_vaapi_device && has_vaapi_interop => {}
         Some(OutputPoolKind::Cuda) if has_cuda_device => {}
+        Some(OutputPoolKind::Vulkan) if has_vulkan_device => {}
         _ => return false,
     }
     let dec_is_sw =
@@ -237,7 +252,7 @@ pub(crate) fn is_job_eligible_for_direct_placebo(
     let dec_is_cuda = (job.decode_backend.eq_ignore_ascii_case("cuda")
         || job.decode_backend.eq_ignore_ascii_case("nvdec"))
         && has_cuda_device;
-    let dec_is_vulkan = job.decode_backend.eq_ignore_ascii_case("vulkan");
+    let dec_is_vulkan = job.decode_backend.eq_ignore_ascii_case("vulkan") && has_vulkan_device;
     if !dec_is_sw && !dec_is_vaapi && !dec_is_cuda && !dec_is_vulkan {
         return false;
     }
@@ -282,9 +297,11 @@ fn encoder_name_matches_pool_kind(kind: OutputPoolKind, enc_name: &str) -> bool 
                 && !enc_name.ends_with("_nvenc")
                 && !enc_name.ends_with("_qsv")
                 && !enc_name.ends_with("_videotoolbox")
+                && !enc_name.ends_with("_vulkan")
         }
         OutputPoolKind::Vaapi => enc_name.ends_with("_vaapi"),
         OutputPoolKind::Cuda => enc_name.ends_with("_nvenc"),
+        OutputPoolKind::Vulkan => enc_name.ends_with("_vulkan"),
     }
 }
 
@@ -523,12 +540,14 @@ pub fn can_use_direct_placebo_pipeline(job: &JobStartPayload, hw: &PersistentHwS
         hw.hw_device_type == ffi::AV_HWDEVICE_TYPE_VAAPI && hw.hw_device_ctx.is_some();
     let has_cuda_device =
         hw.hw_device_type == ffi::AV_HWDEVICE_TYPE_CUDA && hw.hw_device_ctx.is_some();
+    let has_vulkan_device = hw.vulkan_ctx.is_some();
     is_job_eligible_for_direct_placebo(
         PipelineMode::from_env(),
         hw.pl_ctx.is_some(),
         has_vaapi_device,
         goby_placebo::ffi::has_vaapi(),
         has_cuda_device,
+        has_vulkan_device,
         goby_placebo::ffi::has_libass(),
         job,
     )
@@ -1208,6 +1227,20 @@ impl<'a> VideoEncPipe<'a> {
             {
                 vopts.set("profile", if dst_depth == 10 { "main10" } else { "main" });
             }
+        } else if job.encode_backend.eq_ignore_ascii_case("vulkan") {
+            vopts.set("rc_mode", "vbr");
+            vopts.set("tune", "ll");
+            vopts.set("usage", "stream");
+            vopts.set("async_depth", "2");
+            if job.video_codec.eq_ignore_ascii_case("h264")
+                || job.video_codec.eq_ignore_ascii_case("avc")
+            {
+                vopts.set("profile", "high");
+            } else if job.video_codec.eq_ignore_ascii_case("hevc")
+                || job.video_codec.eq_ignore_ascii_case("h265")
+            {
+                vopts.set("profile", if dst_depth == 10 { "main10" } else { "main" });
+            }
         }
 
         let open_err =
@@ -1858,6 +1891,7 @@ mod tests {
             false,
             true,
             false,
+            false,
             true,
             &base_sw_job
         ));
@@ -1870,6 +1904,7 @@ mod tests {
             true,
             true,
             true,
+            true,
             &base_sw_job
         ));
 
@@ -1877,6 +1912,7 @@ mod tests {
         assert!(is_job_eligible_for_direct_placebo(
             PipelineMode::Placebo,
             true,
+            false,
             false,
             false,
             false,
@@ -1894,6 +1930,7 @@ mod tests {
             false,
             false,
             false,
+            false,
             &job_10bit
         ));
 
@@ -1907,10 +1944,11 @@ mod tests {
             true,
             true,
             true,
+            true,
             &job_12bit
         ));
 
-        // Interlaced source -> eligible in Phase 2 via GPU PL_DEINTERLACE_YADIF.
+        // Interlaced source -> eligible via GPU PL_DEINTERLACE_YADIF.
         let mut interlaced = base_sw_job.clone();
         interlaced.source_interlaced = true;
         assert!(is_job_eligible_for_direct_placebo(
@@ -1920,14 +1958,16 @@ mod tests {
             true,
             false,
             false,
+            false,
             &interlaced
         ));
 
-        // Text subtitle burn-in -> eligible in Phase 3 when libass is compiled in, rejected without it.
+        // Text subtitle burn-in -> eligible when libass is compiled in, rejected without it.
         let mut text_sub = base_sw_job.clone();
         text_sub.burn_subtitle_path = "/tmp/ep01.ass".to_string();
         assert!(is_job_eligible_for_direct_placebo(
             PipelineMode::Placebo,
+            true,
             true,
             true,
             true,
@@ -1941,15 +1981,17 @@ mod tests {
             true,
             true,
             true,
+            true,
             false,
             &text_sub
         ));
 
-        // Bitmap subtitle burn-in -> eligible in Phase 3 via PL_OVERLAY_NORMAL RGBA atlas.
+        // Bitmap subtitle burn-in -> eligible via PL_OVERLAY_NORMAL RGBA atlas.
         let mut bmp_sub = base_sw_job.clone();
         bmp_sub.burn_subtitle_codec = "pgs".to_string();
         assert!(is_job_eligible_for_direct_placebo(
             PipelineMode::Placebo,
+            true,
             true,
             true,
             true,
@@ -1974,6 +2016,7 @@ mod tests {
             true,
             true,
             false,
+            false,
             true,
             &vaapi_job
         ));
@@ -1983,6 +2026,7 @@ mod tests {
             false,
             true,
             false,
+            false,
             true,
             &vaapi_job
         ));
@@ -1990,13 +2034,14 @@ mod tests {
             PipelineMode::Placebo,
             true,
             true,
+            false,
             false,
             false,
             true,
             &vaapi_job
         ));
 
-        // NVIDIA CUDA / NVENC jobs -> eligible in Phase 2 when CUDA device is present.
+        // NVIDIA CUDA / NVENC jobs -> eligible when CUDA device is present.
         let mut cuda_job = base_sw_job.clone();
         cuda_job.decode_backend = "cuda".to_string();
         cuda_job.encode_backend = "nvenc".to_string();
@@ -2006,6 +2051,7 @@ mod tests {
             false,
             false,
             true,
+            false,
             true,
             &cuda_job
         ));
@@ -2015,8 +2061,34 @@ mod tests {
             true,
             true,
             false,
+            false,
             true,
             &cuda_job
+        ));
+
+        // Native Vulkan Video HW decode + encode -> eligible when Vulkan device is present.
+        let mut vk_job = base_sw_job.clone();
+        vk_job.decode_backend = "vulkan".to_string();
+        vk_job.encode_backend = "vulkan".to_string();
+        assert!(is_job_eligible_for_direct_placebo(
+            PipelineMode::Placebo,
+            true,
+            false,
+            false,
+            false,
+            true,
+            true,
+            &vk_job
+        ));
+        assert!(!is_job_eligible_for_direct_placebo(
+            PipelineMode::Placebo,
+            true,
+            true,
+            true,
+            true,
+            false,
+            true,
+            &vk_job
         ));
     }
 
