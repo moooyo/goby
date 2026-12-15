@@ -26,6 +26,7 @@ import (
 	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/core/media"
 	"github.com/moooyo/goby/internal/core/metadata"
+	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/cmaf/cmaftest"
 	"github.com/moooyo/goby/internal/kernel/idcodec"
@@ -414,7 +415,7 @@ func TestSteadyStateZeroColdOriginAccess(t *testing.T) {
 		},
 	}
 
-	memQueue := jobs.NewMemoryQueue()
+	memQueue := jobs.NewPGQueue(pool)
 	libStore := &coldOriginLibraryStore{next: 1}
 	libAdmin := adminapi.NewLibraryAdmin(libStore, nil, "/nonexistent-nas-mount")
 
@@ -428,11 +429,13 @@ func TestSteadyStateZeroColdOriginAccess(t *testing.T) {
 		TMDBBaseURL:      tmdbSrv.URL,
 		TMDBImageBaseURL: tmdbSrv.URL + "/img",
 	}, Dependencies{
-		Blobs:         memBlobs,
-		IdentityOpts:  []identity.Option{identity.WithBcryptCost(bcrypt.MinCost)},
-		CatalogRepo:   catRepo,
-		MetadataRepo:  metaRepo,
-		JobQueue:      memQueue,
+		Blobs:          memBlobs,
+		IdentityRepo:   identity.NewPGRepository(pool),
+		IdentityOpts:   []identity.Option{identity.WithBcryptCost(bcrypt.MinCost)},
+		PlaystateStore: playstate.NewPGStore(pool),
+		CatalogRepo:    catRepo,
+		MetadataRepo:   metaRepo,
+		JobQueue:       memQueue,
 		AssetResolver: assetResolver,
 		LibraryAdmin:  libAdmin,
 		LibraryTargetResolver: func(_ context.Context, libID int64) (ingest.LibraryTarget, error) {

@@ -1,16 +1,28 @@
 package jobs
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"testing"
 	"time"
+
+	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 )
+
+func sameJSON(a, b []byte) bool {
+	var ca, cb bytes.Buffer
+	if json.Compact(&ca, a) != nil || json.Compact(&cb, b) != nil {
+		return false
+	}
+	return bytes.Equal(ca.Bytes(), cb.Bytes())
+}
 
 func TestResultLeaseTakeover(t *testing.T) {
 	ctx := t.Context()
-	q := NewMemoryQueue()
+	pool := pgtest.Open(t)
+	q := NewPGQueue(pool)
 	const input = `{"library_id":1}`
 	const result = `{"blob_key":"new"}`
 	id, ok, err := q.Enqueue(ctx, EnqueueRequest{Kind: KindMetadataScrape, ResourceKey: "export", Payload: json.RawMessage(input), MaxAttempts: 3})
@@ -20,13 +32,16 @@ func TestResultLeaseTakeover(t *testing.T) {
 	claim := func(owner string, lease time.Duration) *Job {
 		t.Helper()
 		j, err := q.ClaimNext(ctx, owner, []string{KindMetadataScrape}, lease)
-		if err != nil || j == nil || j.ID != id || string(j.Payload) != input {
+		if err != nil || j == nil || j.ID != id || !sameJSON(j.Payload, []byte(input)) {
 			t.Fatalf("claim: %+v %v", j, err)
 		}
 		return j
 	}
-	old := claim("old", -time.Second)
+	old := claim("old", time.Second)
 	old.Payload[0] = '!'
+	if _, err := pool.Exec(ctx, `UPDATE jobs SET lease_until = now() - interval '1 second' WHERE id = $1`, id); err != nil {
+		t.Fatalf("expire lease: %v", err)
+	}
 	stale := func() {
 		t.Helper()
 		for _, err := range []error{
@@ -55,13 +70,13 @@ func TestResultLeaseTakeover(t *testing.T) {
 	data[0] = '!'
 	stale()
 	jobs, err := q.ListRecent(ctx, 1, StateDone, KindMetadataScrape)
-	if err != nil || len(jobs) != 1 || string(jobs[0].Payload) != result || jobs[0].LeaseOwner != "" || !jobs[0].LeaseUntil.IsZero() {
+	if err != nil || len(jobs) != 1 || !sameJSON(jobs[0].Payload, []byte(result)) || jobs[0].LeaseOwner != "" || !jobs[0].LeaseUntil.IsZero() {
 		t.Fatalf("result: %+v %v", jobs, err)
 	}
 }
 
 func TestFailedResultPreservesInput(t *testing.T) {
-	q := NewMemoryQueue()
+	q := NewPGQueue(pgtest.Open(t))
 	ctx := t.Context()
 	_, ok, err := q.Enqueue(ctx, EnqueueRequest{Kind: KindMetadataScrape, ResourceKey: "export", Payload: "input", MaxAttempts: 1})
 	if !ok || err != nil {
@@ -83,12 +98,13 @@ func TestFailedResultPreservesInput(t *testing.T) {
 }
 
 func TestWorkerOwnerChangesAcrossRestarts(t *testing.T) {
-	start := func() string {
+	pool := pgtest.Open(t)
+	start := func(key string) string {
 		t.Helper()
-		r := NewRunner(NewMemoryQueue(), RunnerConfig{NodeID: "same", Concurrency: 1})
+		r := NewRunner(NewPGQueue(pool), RunnerConfig{NodeID: "same", Concurrency: 1})
 		owner := make(chan string, 1)
 		r.Register(KindMetadataScrape, func(_ context.Context, j Job) error { owner <- j.LeaseOwner; return nil })
-		if _, ok, err := r.Enqueue(t.Context(), EnqueueRequest{Kind: KindMetadataScrape, ResourceKey: "export"}); err != nil || !ok {
+		if _, ok, err := r.Enqueue(t.Context(), EnqueueRequest{Kind: KindMetadataScrape, ResourceKey: key}); err != nil || !ok {
 			t.Fatalf("enqueue: %v %v", ok, err)
 		}
 		r.Start(t.Context())
@@ -101,7 +117,7 @@ func TestWorkerOwnerChangesAcrossRestarts(t *testing.T) {
 			return ""
 		}
 	}
-	if first, second := start(), start(); first == "" || second == "" || first == second {
+	if first, second := start("export-1"), start("export-2"); first == "" || second == "" || first == second {
 		t.Fatalf("owners: %q %q", first, second)
 	}
 }

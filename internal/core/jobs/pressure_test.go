@@ -5,12 +5,14 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 )
 
 func TestPlaybackPressureLimitsClaimsBeforeLeaseAndRecovers(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	q := NewMemoryQueue()
+	q := NewPGQueue(pgtest.Open(t))
 	var pressure atomic.Bool
 	pressure.Store(true)
 	yielded := make(chan struct{}, 4)

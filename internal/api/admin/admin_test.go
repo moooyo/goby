@@ -27,6 +27,7 @@ import (
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/metacodec"
 	"github.com/moooyo/goby/internal/kernel/ticket"
+	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 	"github.com/moooyo/goby/internal/platform/segcache"
 )
 
@@ -272,7 +273,7 @@ type adminTestEnv struct {
 	now         time.Time
 	idSvc       *identity.Service
 	psSvc       *playstate.Service
-	jobQueue    *jobs.MemoryQueue
+	jobQueue    *jobs.PGQueue
 	jobRunner   *jobs.Runner
 	metaAdmin   *memMetadataAdmin
 	segStore    *segcache.RingStore
@@ -288,7 +289,12 @@ func setupAdminEnv(t *testing.T) *adminTestEnv {
 	now := time.Date(2026, 12, 9, 14, 0, 0, 0, time.UTC)
 	nowFn := func() time.Time { return now }
 
-	idSvc := identity.NewService(identity.NewMemoryRepository(),
+	pool := pgtest.Open(t)
+	pgtest.SeedLibrary(t, pool, 1, "", "mixed", "")
+	pgtest.SeedLibrary(t, pool, 2, "", "mixed", "")
+	pgtest.SeedLibrary(t, pool, 3, "", "mixed", "")
+
+	idSvc := identity.NewService(identity.NewPGRepository(pool),
 		identity.WithBcryptCost(bcrypt.MinCost),
 		identity.WithClock(nowFn),
 	)
@@ -321,8 +327,8 @@ func setupAdminEnv(t *testing.T) *adminTestEnv {
 		t.Fatalf("auth viewer: %v", err)
 	}
 
-	psSvc := playstate.NewService(playstate.NewMemoryStore(), playstate.Config{NodeID: "admin-node-1"})
-	jobQueue := jobs.NewMemoryQueue()
+	psSvc := playstate.NewService(playstate.NewPGStore(pool), playstate.Config{NodeID: "admin-node-1"})
+	jobQueue := jobs.NewPGQueue(pool)
 	jobRunner := jobs.NewRunner(jobQueue, jobs.RunnerConfig{NodeID: "admin-node-1"})
 	metaAdmin := newMemMetadataAdmin()
 	metaAdmin.seed(42, metacodec.CanonicalMetadata{
@@ -901,7 +907,7 @@ func TestAdminPrefixScopedLibraryScanAndValidation(t *testing.T) {
 	})
 	var respDup adminapi.ScanLibraryResponse
 	_ = json.Unmarshal(recDup.Body.Bytes(), &respDup)
-	if respDup.Enqueued || respDup.JobID != resp1.JobID {
+	if respDup.Enqueued || respDup.JobID != 0 {
 		t.Fatalf("duplicate prefix scan should deduplicate: resp1=%+v respDup=%+v", resp1, respDup)
 	}
 
@@ -1010,7 +1016,11 @@ func TestAdminOperationalEndpointsMetricsTokenAndAuditLog(t *testing.T) {
 	var auditBuf bytes.Buffer
 	auditLogger := slog.New(slog.NewJSONHandler(&auditBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
-	idSvc := identity.NewService(identity.NewMemoryRepository(),
+	pool := pgtest.Open(t)
+	pgtest.SeedLibrary(t, pool, 1, "", "mixed", "")
+	pgtest.SeedItem(t, pool, 99, 1, "movie", "")
+
+	idSvc := identity.NewService(identity.NewPGRepository(pool),
 		identity.WithBcryptCost(bcrypt.MinCost),
 		identity.WithClock(nowFn),
 	)
@@ -1042,14 +1052,14 @@ func TestAdminOperationalEndpointsMetricsTokenAndAuditLog(t *testing.T) {
 		t.Fatalf("auth alice: %v", err)
 	}
 
-	psSvc := playstate.NewService(playstate.NewMemoryStore(), playstate.Config{NodeID: "admin-p4-node"})
+	psSvc := playstate.NewService(playstate.NewPGStore(pool), playstate.Config{NodeID: "admin-p4-node"})
 	if _, err := psSvc.AdmitPlayback(ctx, playstate.AdmitPlaybackRequest{
 		PlaybackID: 4242, AuthSessionID: 4242, UserID: viewer.ID, ItemID: 99, AssetID: 100, Tier: "transcode", PositionMS: 5000, Now: now,
 	}); err != nil {
 		t.Fatalf("AdmitPlayback 4242: %v", err)
 	}
 
-	jobQ := jobs.NewMemoryQueue()
+	jobQ := jobs.NewPGQueue(pool)
 	jobRunner := jobs.NewRunner(jobQ, jobs.RunnerConfig{NodeID: "admin-p4-node"})
 	_, _, _ = jobQ.Enqueue(ctx, jobs.EnqueueRequest{Kind: jobs.KindLibraryScan, ResourceKey: "library:1"})
 	jFailID, _, _ := jobQ.Enqueue(ctx, jobs.EnqueueRequest{Kind: jobs.KindMetadataScrape, ResourceKey: "item:99", MaxAttempts: 1})
@@ -1318,7 +1328,8 @@ func TestIdentityMergeSplitAndWebhookIngestEndpoints(t *testing.T) {
 	now := time.Date(2026, 3, 28, 12, 0, 0, 0, time.UTC)
 	nowFn := func() time.Time { return now }
 
-	idSvc := identity.NewService(identity.NewMemoryRepository(),
+	pool := pgtest.Open(t)
+	idSvc := identity.NewService(identity.NewPGRepository(pool),
 		identity.WithBcryptCost(bcrypt.MinCost),
 		identity.WithClock(nowFn),
 	)
@@ -1348,7 +1359,7 @@ func TestIdentityMergeSplitAndWebhookIngestEndpoints(t *testing.T) {
 		t.Fatalf("viewer login: %v", err)
 	}
 
-	jobQueue := jobs.NewMemoryQueue()
+	jobQueue := jobs.NewPGQueue(pool)
 	jobRunner := jobs.NewRunner(jobQueue, jobs.RunnerConfig{NodeID: "node-webhook"})
 
 	libAdmin := &stubWebhookLibAdmin{
@@ -1549,7 +1560,7 @@ func TestMetadataProviderSearchScrapeAndUnlockEndpoints(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
 
-	idRepo := identity.NewMemoryRepository()
+	idRepo := identity.NewPGRepository(pgtest.Open(t))
 	idSvc := identity.NewService(idRepo, identity.WithClock(func() time.Time { return now }))
 	defer func() { _ = idSvc.Close() }()
 

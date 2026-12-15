@@ -8,10 +8,39 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 )
 
+type countingPGStore struct {
+	*PGStore
+	batches atomic.Int64
+	gets    atomic.Int64
+}
+
+func (c *countingPGStore) UpsertBatch(ctx context.Context, states []ItemState) error {
+	c.batches.Add(1)
+	return c.PGStore.UpsertBatch(ctx, states)
+}
+
+func (c *countingPGStore) UpsertProgressBatch(ctx context.Context, deltas []ProgressDelta) error {
+	c.batches.Add(1)
+	return c.PGStore.UpsertProgressBatch(ctx, deltas)
+}
+
+func (c *countingPGStore) Get(ctx context.Context, userID, itemID int64) (ItemState, bool, error) {
+	c.gets.Add(1)
+	return c.PGStore.Get(ctx, userID, itemID)
+}
+
+func (c *countingPGStore) BatchCount() int   { return int(c.batches.Load()) }
+func (c *countingPGStore) GetCount() int64   { return c.gets.Load() }
+
 func TestWriteThroughCoalescingAndReadYourWrites(t *testing.T) {
-	store := NewMemoryStore()
+	pool := pgtest.Open(t)
+	pgtest.SeedUser(t, pool, 7, "", "")
+	pgtest.SeedItem(t, pool, 42, 1, "movie", "")
+	store := &countingPGStore{PGStore: NewPGStore(pool)}
 
 	svc := NewService(store, Config{
 		NodeID:        "node-1",
@@ -99,7 +128,14 @@ func TestWriteThroughCoalescingAndReadYourWrites(t *testing.T) {
 }
 
 func TestHeartbeatZeroDBReadsAndProgressHooks(t *testing.T) {
-	store := NewMemoryStore()
+	pool := pgtest.Open(t)
+	for uid := int64(1); uid <= 3; uid++ {
+		pgtest.SeedUser(t, pool, uid, "", "")
+	}
+	for iid := int64(10); iid <= 13; iid++ {
+		pgtest.SeedItem(t, pool, iid, 1, "movie", "")
+	}
+	store := &countingPGStore{PGStore: NewPGStore(pool)}
 	svc := NewService(store, Config{
 		NodeID:        "node-1",
 		FlushInterval: time.Hour,
@@ -204,7 +240,12 @@ func (l *legacyOnlyStore) Get(_ context.Context, userID, itemID int64) (ItemStat
 }
 
 func TestConcurrentFavoriteWatchedAndFlushNeverClobbers(t *testing.T) {
-	store := NewMemoryStore()
+	pool := pgtest.Open(t)
+	pgtest.SeedUser(t, pool, 7, "", "")
+	pgtest.SeedUser(t, pool, 9, "", "")
+	pgtest.SeedItem(t, pool, 42, 1, "movie", "")
+	pgtest.SeedItem(t, pool, 99, 1, "movie", "")
+	store := NewPGStore(pool)
 	ctx := context.Background()
 	now := time.Unix(1_700_000_000, 0).UTC()
 
@@ -354,7 +395,7 @@ func TestConcurrentFavoriteWatchedAndFlushNeverClobbers(t *testing.T) {
 }
 
 type errorInjectingStore struct {
-	inner     *MemoryStore
+	inner     Store
 	getErr    error
 	upsertCnt atomic.Int64
 }
@@ -374,7 +415,10 @@ func (e *errorInjectingStore) Get(ctx context.Context, userID, itemID int64) (It
 func TestTransientDBReadErrorNeverWipesWatchHistory(t *testing.T) {
 	ctx := context.Background()
 	now := time.Unix(1_700_000_000, 0).UTC()
-	inner := NewMemoryStore()
+	pool := pgtest.Open(t)
+	pgtest.SeedUser(t, pool, 7, "", "")
+	pgtest.SeedItem(t, pool, 42, 1, "movie", "")
+	inner := NewPGStore(pool)
 	seed := ItemState{
 		UserID:         7,
 		ItemID:         42,
@@ -453,7 +497,10 @@ func TestTransientDBReadErrorNeverWipesWatchHistory(t *testing.T) {
 
 func TestSameSecondStopPlaybackBeatsDelayedProgress(t *testing.T) {
 	ctx := context.Background()
-	store := NewMemoryStore()
+	pool := pgtest.Open(t)
+	pgtest.SeedUser(t, pool, 7, "", "")
+	pgtest.SeedItem(t, pool, 42, 1, "movie", "")
+	store := NewPGStore(pool)
 	svc := NewService(store, Config{NodeID: "node-1", FlushInterval: time.Hour})
 
 	var progressCalls atomic.Int64
@@ -544,7 +591,10 @@ func TestSameSecondStopPlaybackBeatsDelayedProgress(t *testing.T) {
 func TestStaleUpsertBatchDoesNotClobberNewerState(t *testing.T) {
 	ctx := context.Background()
 
-	store := NewMemoryStore()
+	pool := pgtest.Open(t)
+	pgtest.SeedUser(t, pool, 7, "", "")
+	pgtest.SeedItem(t, pool, 42, 1, "movie", "")
+	store := NewPGStore(pool)
 	svc := NewService(store, Config{NodeID: "node-a", FlushInterval: time.Hour})
 	svc.Start(ctx)
 	defer svc.Stop()
@@ -614,7 +664,13 @@ func TestProgressBatchDeletedItemDoesNotPoisonSurvivingItems(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	store := NewMemoryStore()
+	pool := pgtest.Open(t)
+	pgtest.SeedUser(t, pool, 7, "", "")
+	pgtest.SeedUser(t, pool, 8, "", "")
+	pgtest.SeedItem(t, pool, 101, 1, "movie", "")
+	pgtest.SeedItem(t, pool, 102, 1, "movie", "")
+	pgtest.SeedItem(t, pool, 999, 1, "movie", "")
+	store := NewPGStore(pool)
 	svc := NewService(store, Config{NodeID: "node-1", FlushInterval: time.Hour})
 
 	now := time.Unix(1_700_000_000, 0).UTC()
@@ -626,7 +682,9 @@ func TestProgressBatchDeletedItemDoesNotPoisonSurvivingItems(t *testing.T) {
 	svc.ReportPlaybackProgress(ctx, PlaybackProgressReport{PlaybackID: a3.PlaybackID, AuthSessionID: 3, UserID: 8, ItemID: 102, PositionMS: 22_000, EventSeq: 1, Presented: true, Now: now.Add(2 * time.Second)})
 
 	// Item 999 is deleted/merged before Flush executes.
-	store.MarkItemDeleted(999)
+	if _, err := pool.Exec(ctx, `UPDATE catalog_items SET deleted_at = now() WHERE id = 999`); err != nil {
+		t.Fatalf("soft-delete item 999: %v", err)
+	}
 
 	if err := svc.Flush(ctx); err != nil {
 		t.Fatalf("Flush failed on deleted item (poison pill): %v", err)
@@ -662,7 +720,10 @@ func TestSetFavoriteAndSetWatchedFalseSucceedDuringNewerHeartbeats(t *testing.T)
 	}
 
 	ctx := context.Background()
-	store := NewMemoryStore()
+	pool := pgtest.Open(t)
+	pgtest.SeedUser(t, pool, 7, "", "")
+	pgtest.SeedItem(t, pool, 42, 1, "movie", "")
+	store := NewPGStore(pool)
 	svc := NewService(store, Config{NodeID: "node-1", FlushInterval: time.Hour})
 
 	tSeed := time.Now().UTC().Add(-10 * time.Minute)
@@ -750,9 +811,13 @@ func TestSetFavoriteAndSetWatchedFalseSucceedDuringNewerHeartbeats(t *testing.T)
 }
 
 type blockingProgressStore struct {
-	*MemoryStore
 	sawDeadline atomic.Bool
 	entered     chan struct{}
+}
+
+func (b *blockingProgressStore) UpsertBatch(context.Context, []ItemState) error { return nil }
+func (b *blockingProgressStore) Get(context.Context, int64, int64) (ItemState, bool, error) {
+	return ItemState{}, false, nil
 }
 
 func (b *blockingProgressStore) UpsertProgressBatch(ctx context.Context, _ []ProgressDelta) error {
@@ -773,8 +838,7 @@ func TestShutdownFlushRespectsTimeout(t *testing.T) {
 	t.Cleanup(func() { shutdownFlushTimeout = origTimeout })
 
 	store := &blockingProgressStore{
-		MemoryStore: NewMemoryStore(),
-		entered:     make(chan struct{}, 1),
+		entered: make(chan struct{}, 1),
 	}
 	svc := NewService(store, Config{
 		NodeID:        "node-timeout",

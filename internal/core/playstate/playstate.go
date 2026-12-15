@@ -24,11 +24,12 @@ var (
 	_ FieldUpdateStore = (*PGStore)(nil)
 	_ StopStore        = (*PGStore)(nil)
 	_ TelemetryBatcher = (*PGStore)(nil)
-	_ Store            = (*MemoryStore)(nil)
-	_ ProgressStore    = (*MemoryStore)(nil)
-	_ FieldUpdateStore = (*MemoryStore)(nil)
-	_ StopStore        = (*MemoryStore)(nil)
 )
+
+type userItemKey struct {
+	userID int64
+	itemID int64
+}
 
 // ItemState is the protocol-neutral persisted playstate for one (user, item).
 type ItemState struct {

@@ -14,6 +14,7 @@ import (
 	"github.com/moooyo/goby/internal/core/ingest"
 	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/mediaplane"
+	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
@@ -68,7 +69,7 @@ func TestNewNodeMediaDiagnosticsAdapterNilPools(t *testing.T) {
 
 func TestNodeMediaDiagnosticsAdapterActions(t *testing.T) {
 	ctx := context.Background()
-	q := jobs.NewMemoryQueue()
+	q := jobs.NewPGQueue(pgtest.Open(t))
 	runner := jobs.NewRunner(q, jobs.RunnerConfig{NodeID: "diag-test-node"})
 	resolver := &diagTrackingAssetResolver{}
 

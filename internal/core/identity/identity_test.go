@@ -13,6 +13,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/moooyo/goby/internal/kernel/ticket"
+	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 )
 
 func newTestSigner(t *testing.T) *ticket.Signer {
@@ -44,7 +45,10 @@ func TestUserCreateListAndBcryptAuthenticateResolve(t *testing.T) {
 		clockMu.Unlock()
 	}
 
-	repo := NewMemoryRepository()
+	pool := pgtest.Open(t)
+	pgtest.SeedLibrary(t, pool, 10, "", "mixed", "")
+	pgtest.SeedLibrary(t, pool, 30, "", "mixed", "")
+	repo := NewPGRepository(pool)
 	svc := NewService(repo, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
 	defer svc.Close()
 
@@ -178,7 +182,7 @@ func TestSessionRevocationPropagatesAcrossNodesViaBus(t *testing.T) {
 	now := time.Date(2026, 12, 9, 13, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
 
-	repo := NewMemoryRepository()
+	repo := NewPGRepository(pgtest.Open(t))
 
 	nodeA := NewService(repo, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
 	defer nodeA.Close()
@@ -268,7 +272,10 @@ func TestPolicyVersionBumpRevokesStaleTicketsAndAcceptsFreshTickets(t *testing.T
 	now := time.Date(2026, 12, 9, 14, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
 
-	repo := NewMemoryRepository()
+	pool := pgtest.Open(t)
+	pgtest.SeedLibrary(t, pool, 1, "", "mixed", "")
+	pgtest.SeedLibrary(t, pool, 2, "", "mixed", "")
+	repo := NewPGRepository(pool)
 
 	nodeA := NewService(repo, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
 	defer nodeA.Close()
@@ -352,7 +359,7 @@ func TestDisableUserRevokesTicketsAndRejectsAuth(t *testing.T) {
 	now := time.Date(2026, 12, 9, 15, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
 
-	repo := NewMemoryRepository()
+	repo := NewPGRepository(pgtest.Open(t))
 
 	nodeA := NewService(repo, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
 	defer nodeA.Close()
@@ -404,7 +411,7 @@ func TestWarmRevocationsPruneAndConcurrency(t *testing.T) {
 	now := time.Date(2026, 12, 9, 16, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
 
-	repo := NewMemoryRepository()
+	repo := NewPGRepository(pgtest.Open(t))
 	nodeA := NewService(repo, WithBcryptCost(bcrypt.MinCost), WithClock(clock), WithRevocationTTL(10*time.Minute))
 	defer nodeA.Close()
 
@@ -509,7 +516,7 @@ func TestTokenCacheRevalidatesAfterTTLWhenRevocationExpired(t *testing.T) {
 		clockMu.Unlock()
 	}
 
-	repo := NewMemoryRepository()
+	repo := NewPGRepository(pgtest.Open(t))
 	// Node A and Node B share the repository without a bus (or after revocation expiry).
 	nodeA := NewService(repo, WithBcryptCost(bcrypt.MinCost), WithClock(clock), WithRevocationTTL(12*time.Hour+time.Minute))
 	defer nodeA.Close()
@@ -682,7 +689,7 @@ func TestServicePruneLoopAndEnableUser(t *testing.T) {
 		clockMu.Unlock()
 	}
 
-	repo := NewMemoryRepository()
+	repo := NewPGRepository(pgtest.Open(t))
 	svc := NewService(repo, WithBcryptCost(bcrypt.MinCost), WithClock(clock), WithRevocationTTL(5*time.Minute))
 
 	user, err := svc.CreateUser(ctx, CreateUserInput{
@@ -757,7 +764,8 @@ func TestPruneExpiredSessions(t *testing.T) {
 		clockMu.Unlock()
 	}
 
-	repo := NewMemoryRepository()
+	pool := pgtest.Open(t)
+	repo := NewPGRepository(pool)
 	svc := NewService(repo, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
 	defer svc.Close()
 
@@ -798,19 +806,28 @@ func TestPruneExpiredSessions(t *testing.T) {
 		t.Fatalf("PruneExpired dbPruned = %d, want 2", dbPruned)
 	}
 
-	repo.mu.RLock()
-	_, hasExp1 := repo.sessionsByID[expiredP1.SessionID]
-	_, hasExp2 := repo.sessionsByID[expiredP2.SessionID]
-	_, hasActive := repo.sessionsByID[activeP.SessionID]
-	tokenMapLen := len(repo.sessionByToken)
-	sessionMapLen := len(repo.sessionsByID)
-	repo.mu.RUnlock()
-
-	if hasExp1 || hasExp2 {
-		t.Fatalf("expired sessions were not removed from MemoryRepository (exp1=%v exp2=%v)", hasExp1, hasExp2)
+	rows, err := pool.Query(ctx, `SELECT id FROM auth_sessions`)
+	if err != nil {
+		t.Fatalf("query auth_sessions: %v", err)
 	}
-	if !hasActive || sessionMapLen != 1 || tokenMapLen != 1 {
-		t.Fatalf("unexpected remaining session counts: hasActive=%v sessions=%d tokens=%d", hasActive, sessionMapLen, tokenMapLen)
+	defer rows.Close()
+	remaining := make(map[int64]bool)
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			t.Fatalf("scan auth_sessions: %v", err)
+		}
+		remaining[id] = true
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows auth_sessions: %v", err)
+	}
+
+	if remaining[expiredP1.SessionID] || remaining[expiredP2.SessionID] {
+		t.Fatalf("expired sessions were not removed from PostgreSQL (exp1=%v exp2=%v)", remaining[expiredP1.SessionID], remaining[expiredP2.SessionID])
+	}
+	if !remaining[activeP.SessionID] || len(remaining) != 1 {
+		t.Fatalf("unexpected remaining session rows: hasActive=%v count=%d", remaining[activeP.SessionID], len(remaining))
 	}
 
 	if _, err := svc.ResolveToken(ctx, expiredTok1); !errors.Is(err, ErrUnauthorized) {
@@ -845,7 +862,7 @@ func TestResetPasswordAndListUserSessions(t *testing.T) {
 		clockMu.Unlock()
 	}
 
-	repo := NewMemoryRepository()
+	repo := NewPGRepository(pgtest.Open(t))
 
 	nodeA := NewService(repo, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
 	defer nodeA.Close()
@@ -951,7 +968,7 @@ func TestEnableUserClearsPersistedRevocationAndBroadcastsToPeer(t *testing.T) {
 	now := time.Date(2026, 12, 10, 15, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
 
-	repo := NewMemoryRepository()
+	repo := NewPGRepository(pgtest.Open(t))
 
 	nodeA := NewService(repo, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
 	defer nodeA.Close()
@@ -1027,7 +1044,7 @@ func TestEnableUserClearsPersistedRevocationAndBroadcastsToPeer(t *testing.T) {
 
 func TestAuthenticateMissingUserRunsDummyBcrypt(t *testing.T) {
 	ctx := context.Background()
-	repo := NewMemoryRepository()
+	repo := NewPGRepository(pgtest.Open(t))
 	// Use cost 10 so real bcrypt verification takes tens of milliseconds, making
 	// a missing dummy bcrypt call immediately detectable.
 	const testCost = 10
@@ -1071,7 +1088,7 @@ func TestMonotonicAuthGenDisableEnablePeerAndRestart(t *testing.T) {
 	now := time.Date(2026, 12, 11, 14, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
 
-	repo := NewMemoryRepository()
+	repo := NewPGRepository(pgtest.Open(t))
 
 	nodeA := NewService(repo, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
 	defer nodeA.Close()
@@ -1161,7 +1178,11 @@ func TestAuthGenIncrementsOnPolicyLibraryGrantsResetPasswordAndDelete(t *testing
 	now := time.Date(2026, 12, 11, 15, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
 
-	repo := NewMemoryRepository()
+	pool := pgtest.Open(t)
+	pgtest.SeedLibrary(t, pool, 1, "", "mixed", "")
+	pgtest.SeedLibrary(t, pool, 2, "", "mixed", "")
+	pgtest.SeedLibrary(t, pool, 5, "", "mixed", "")
+	repo := NewPGRepository(pool)
 
 	nodeA := NewService(repo, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
 	defer nodeA.Close()
@@ -1246,7 +1267,7 @@ func TestRevocationCacheFreshnessFuseStrictAuthGenAndReconcileClear(t *testing.T
 		clockMu.Unlock()
 	}
 
-	repo := NewMemoryRepository()
+	repo := NewPGRepository(pgtest.Open(t))
 	svc := NewService(repo,
 		WithBcryptCost(bcrypt.MinCost),
 		WithClock(clock),
@@ -1308,7 +1329,10 @@ func TestUpdateOwnPreferencesPreservesAuthGenAndRefreshesPeerTokenCache(t *testi
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
 
-	repo := NewMemoryRepository()
+	pool := pgtest.Open(t)
+	pgtest.SeedLibrary(t, pool, 1, "", "mixed", "")
+	pgtest.SeedLibrary(t, pool, 2, "", "mixed", "")
+	repo := NewPGRepository(pool)
 
 	nodeA := NewService(repo, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
 	defer nodeA.Close()
@@ -1468,7 +1492,7 @@ func TestUpdateOwnPreferencesPreservesAuthGenAndRefreshesPeerTokenCache(t *testi
 }
 
 type slowCountingTokenRepo struct {
-	*MemoryRepository
+	*PGRepository
 	getSessionCalls atomic.Int64
 	onLookup        func()
 }
@@ -1478,15 +1502,18 @@ func (r *slowCountingTokenRepo) GetSessionByTokenHash(ctx context.Context, token
 	if r.onLookup != nil {
 		r.onLookup()
 	}
-	return r.MemoryRepository.GetSessionByTokenHash(ctx, tokenHash)
+	return r.PGRepository.GetSessionByTokenHash(ctx, tokenHash)
 }
 
 func TestResolveTokenSingleflightCoalescesConcurrentColdMisses(t *testing.T) {
 	ctx := context.Background()
 	const workers = 16
 
-	base := NewMemoryRepository()
-	repo := &slowCountingTokenRepo{MemoryRepository: base}
+	pool := pgtest.Open(t)
+	pgtest.SeedLibrary(t, pool, 1, "", "mixed", "")
+	pgtest.SeedLibrary(t, pool, 2, "", "mixed", "")
+	base := NewPGRepository(pool)
+	repo := &slowCountingTokenRepo{PGRepository: base}
 	svc := NewService(repo, WithBcryptCost(bcrypt.MinCost))
 	defer svc.Close()
 

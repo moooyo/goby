@@ -14,6 +14,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/bif"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
+	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
@@ -36,7 +37,7 @@ func startBackgroundMediaCost(t *testing.T, ctx context.Context, dir string, pre
 	}
 	t.Cleanup(func() { _ = pool.Close(context.Background()) })
 	const count = 128
-	queue := jobs.NewMemoryQueue()
+	queue := jobs.NewPGQueue(pgtest.Open(t))
 	r := jobs.NewRunner(queue, jobs.RunnerConfig{Concurrency: 4, PlaybackPressure: pressure})
 	var finished atomic.Int64
 	done := make(chan struct{})

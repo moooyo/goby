@@ -3,6 +3,7 @@ package jobs
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -13,10 +14,12 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 )
 
 func TestRunnerEventDrivenWakeupAndDedup(t *testing.T) {
-	q := NewMemoryQueue()
+	q := NewPGQueue(pgtest.Open(t))
 
 	// Very long fallback proves wakeup comes from Runner.Wake(), not polling.
 	r := NewRunner(q, RunnerConfig{
@@ -62,8 +65,17 @@ func TestRunnerEventDrivenWakeupAndDedup(t *testing.T) {
 	r.Start(ctx)
 	defer r.Stop()
 
-	// Trigger wakeup after retry delay for the second attempt.
-	time.Sleep(40 * time.Millisecond)
+	// Wait deterministically for the first failed attempt to be persisted back
+	// to queued state in PG, then wake after the 10ms retry delay.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		recent, err := q.ListRecent(ctx, 5, StateQueued, KindLibraryScan)
+		if err == nil && len(recent) == 1 && recent[0].ID == id1 && recent[0].Attempts >= 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(25 * time.Millisecond)
 	r.Wake()
 
 	select {
@@ -76,11 +88,12 @@ func TestRunnerEventDrivenWakeupAndDedup(t *testing.T) {
 	}
 }
 
-func TestMemoryQueuePruneFinished(t *testing.T) {
+func TestPGQueuePruneFinished(t *testing.T) {
 	ctx := context.Background()
-	q := NewMemoryQueue()
+	pool := pgtest.Open(t)
+	q := NewPGQueue(pool)
 
-	// Create 4 jobs: old done, old failed, recent done, old queued, old running.
+	// Create 5 jobs: old done, old failed, recent done, old queued, old running.
 	idOldDone, _, _ := q.Enqueue(ctx, EnqueueRequest{Kind: KindLibraryScan, ResourceKey: "old-done"})
 	idOldFailed, _, _ := q.Enqueue(ctx, EnqueueRequest{Kind: KindLibraryScan, ResourceKey: "old-failed", MaxAttempts: 1})
 	idRecentDone, _, _ := q.Enqueue(ctx, EnqueueRequest{Kind: KindLibraryScan, ResourceKey: "recent-done"})
@@ -118,13 +131,12 @@ func TestMemoryQueuePruneFinished(t *testing.T) {
 	}
 
 	// Age selected jobs beyond retention cutoff.
-	oldTS := time.Now().UTC().Add(-48 * time.Hour)
-	q.mu.Lock()
-	q.jobs[idOldDone].UpdatedAt = oldTS
-	q.jobs[idOldFailed].UpdatedAt = oldTS
-	q.jobs[idOldQueued].UpdatedAt = oldTS
-	q.jobs[idOldRunning].UpdatedAt = oldTS
-	q.mu.Unlock()
+	if _, err := pool.Exec(ctx,
+		`UPDATE jobs SET updated_at = now() - interval '48 hours' WHERE id = ANY($1::bigint[])`,
+		[]int64{idOldDone, idOldFailed, idOldQueued, idOldRunning},
+	); err != nil {
+		t.Fatalf("age jobs: %v", err)
+	}
 
 	pruned, err := q.PruneFinished(ctx, 24*time.Hour)
 	if err != nil {
@@ -134,27 +146,42 @@ func TestMemoryQueuePruneFinished(t *testing.T) {
 		t.Fatalf("PruneFinished = %d, want 2", pruned)
 	}
 
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if _, ok := q.jobs[idOldDone]; ok {
+	rows, err := pool.Query(ctx, `SELECT id FROM jobs`)
+	if err != nil {
+		t.Fatalf("query jobs: %v", err)
+	}
+	defer rows.Close()
+	remaining := make(map[int64]bool)
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			t.Fatalf("scan job id: %v", err)
+		}
+		remaining[id] = true
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows jobs: %v", err)
+	}
+	if remaining[idOldDone] {
 		t.Error("old done job was not pruned")
 	}
-	if _, ok := q.jobs[idOldFailed]; ok {
+	if remaining[idOldFailed] {
 		t.Error("old failed job was not pruned")
 	}
-	if _, ok := q.jobs[idRecentDone]; !ok {
+	if !remaining[idRecentDone] {
 		t.Error("recent done job was unexpectedly pruned")
 	}
-	if _, ok := q.jobs[idOldQueued]; !ok {
+	if !remaining[idOldQueued] {
 		t.Error("old queued job was unexpectedly pruned")
 	}
-	if _, ok := q.jobs[idOldRunning]; !ok {
+	if !remaining[idOldRunning] {
 		t.Error("old running job was unexpectedly pruned")
 	}
 }
 
 func TestRunnerPeriodicPruneFinished(t *testing.T) {
-	q := NewMemoryQueue()
+	pool := pgtest.Open(t)
+	q := NewPGQueue(pool)
 
 	// Default retention should be 24h when omitted.
 	defaultRunner := NewRunner(q, RunnerConfig{NodeID: "node-default"})
@@ -194,9 +221,10 @@ func TestRunnerPeriodicPruneFinished(t *testing.T) {
 
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		q.mu.Lock()
-		_, exists := q.jobs[id]
-		q.mu.Unlock()
+		var exists bool
+		if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM jobs WHERE id = $1)`, id).Scan(&exists); err != nil {
+			t.Fatalf("check job exists: %v", err)
+		}
 		if !exists {
 			return
 		}
@@ -208,7 +236,8 @@ func TestRunnerPeriodicPruneFinished(t *testing.T) {
 }
 
 func TestRunnerLeaseLossCancelsJobContext(t *testing.T) {
-	q := NewMemoryQueue()
+	pool := pgtest.Open(t)
+	q := NewPGQueue(pool)
 
 	r := NewRunner(q, RunnerConfig{
 		NodeID:           "node-lease",
@@ -250,10 +279,13 @@ func TestRunnerLeaseLossCancelsJobContext(t *testing.T) {
 	}
 
 	// Simulate lease loss: another node took ownership of the running job.
-	q.mu.Lock()
-	owner := q.jobs[id].LeaseOwner
-	q.jobs[id].LeaseOwner = "other-node-w0"
-	q.mu.Unlock()
+	var owner string
+	if err := pool.QueryRow(ctx, `SELECT lease_owner FROM jobs WHERE id = $1`, id).Scan(&owner); err != nil {
+		t.Fatalf("read lease_owner: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE jobs SET lease_owner = 'other-node-w0', lease_until = now() + interval '1 minute' WHERE id = $1`, id); err != nil {
+		t.Fatalf("take over lease: %v", err)
+	}
 
 	// Next lease renewal tick must observe ErrLeaseLost and cancel jobCtx immediately.
 	select {
@@ -262,7 +294,7 @@ func TestRunnerLeaseLossCancelsJobContext(t *testing.T) {
 		t.Fatal("jobCtx was not canceled after lease loss")
 	}
 
-	// Verify MemoryQueue returns ErrLeaseLost to the displaced worker and preserves new owner's state.
+	// Verify PGQueue returns ErrLeaseLost to the displaced worker and preserves new owner's state.
 	if err := q.ExtendLease(ctx, id, owner, time.Second); !errors.Is(err, ErrLeaseLost) {
 		t.Fatalf("ExtendLease(displaced worker) = %v, want ErrLeaseLost", err)
 	}
@@ -273,33 +305,34 @@ func TestRunnerLeaseLossCancelsJobContext(t *testing.T) {
 		t.Fatalf("Fail(displaced worker) = %v, want ErrLeaseLost", err)
 	}
 
-	q.mu.Lock()
-	gotState := q.jobs[id].State
-	gotOwner := q.jobs[id].LeaseOwner
-	q.mu.Unlock()
+	var gotState JobState
+	var gotOwner string
+	if err := pool.QueryRow(ctx, `SELECT state, lease_owner FROM jobs WHERE id = $1`, id).Scan(&gotState, &gotOwner); err != nil {
+		t.Fatalf("read final job state: %v", err)
+	}
 	if gotState != StateRunning || gotOwner != "other-node-w0" {
 		t.Fatalf("job state/owner mutated after lease loss: state=%q owner=%q", gotState, gotOwner)
 	}
 }
 
 type countingQueue struct {
-	*MemoryQueue
+	*PGQueue
 	reclaimCalls atomic.Int64
 	pruneCalls   atomic.Int64
 }
 
 func (c *countingQueue) ReclaimExpired(ctx context.Context) (int64, error) {
 	c.reclaimCalls.Add(1)
-	return c.MemoryQueue.ReclaimExpired(ctx)
+	return c.PGQueue.ReclaimExpired(ctx)
 }
 
 func (c *countingQueue) PruneFinished(ctx context.Context, olderThan time.Duration) (int64, error) {
 	c.pruneCalls.Add(1)
-	return c.MemoryQueue.PruneFinished(ctx, olderThan)
+	return c.PGQueue.PruneFinished(ctx, olderThan)
 }
 
 func TestRunnerSingleMaintenanceLoop(t *testing.T) {
-	cq := &countingQueue{MemoryQueue: NewMemoryQueue()}
+	cq := &countingQueue{PGQueue: NewPGQueue(pgtest.Open(t))}
 
 	// High worker concurrency (8) with short maintenance interval (25ms):
 	// previously 8 workers would each call Reclaim/Prune every 25ms (~32 calls in 110ms).
@@ -345,7 +378,7 @@ func TestRunnerParallelWorkerWakeupOnBatchEnqueue(t *testing.T) {
 	const workers = 4
 
 	runCase := func(t *testing.T, useDirectWake bool) {
-		q := NewMemoryQueue()
+		q := NewPGQueue(pgtest.Open(t))
 
 		// Huge FallbackInterval guarantees workers only wake via parallel wakeup signals.
 		r := NewRunner(q, RunnerConfig{
@@ -434,9 +467,9 @@ func TestRunnerParallelWorkerWakeupOnBatchEnqueue(t *testing.T) {
 	})
 }
 
-func TestMemoryQueueListRecentFiltersAndOrdering(t *testing.T) {
+func TestPGQueueListRecentFiltersAndOrdering(t *testing.T) {
 	ctx := context.Background()
-	q := NewMemoryQueue()
+	q := NewPGQueue(pgtest.Open(t))
 	r := NewRunner(q, RunnerConfig{NodeID: "node-list"})
 
 	id1, _, err := q.Enqueue(ctx, EnqueueRequest{Kind: KindLibraryScan, ResourceKey: "library:1", Payload: map[string]any{"library_id": 1}})
@@ -492,7 +525,7 @@ func TestMemoryQueueListRecentFiltersAndOrdering(t *testing.T) {
 
 func TestEnqueueWhileRunningQueuesOneFollowUp(t *testing.T) {
 	ctx := context.Background()
-	q := NewMemoryQueue()
+	q := NewPGQueue(pgtest.Open(t))
 
 	id1, ok1, err := q.Enqueue(ctx, EnqueueRequest{Kind: KindLibraryScan, ResourceKey: "lib:42"})
 	if err != nil || !ok1 {
@@ -526,7 +559,8 @@ func TestEnqueueWhileRunningQueuesOneFollowUp(t *testing.T) {
 }
 
 func TestRunnerGracefulStopRequeuesCanceledJobImmediately(t *testing.T) {
-	q := NewMemoryQueue()
+	pool := pgtest.Open(t)
+	q := NewPGQueue(pool)
 
 	var wakeupCount atomic.Int64
 	r := NewRunner(q, RunnerConfig{
@@ -566,18 +600,22 @@ func TestRunnerGracefulStopRequeuesCanceledJobImmediately(t *testing.T) {
 	// without burning an attempt.
 	r.Stop()
 
-	q.mu.Lock()
-	j := q.jobs[id]
-	gotState := j.State
-	gotOwner := j.LeaseOwner
-	gotLease := j.LeaseUntil
-	gotAttempts := j.Attempts
-	q.mu.Unlock()
+	var (
+		gotState    JobState
+		gotOwner    string
+		gotLease    *time.Time
+		gotAttempts int
+	)
+	if err := pool.QueryRow(ctx, `SELECT state, lease_owner, lease_until, attempts FROM jobs WHERE id = $1`, id).Scan(
+		&gotState, &gotOwner, &gotLease, &gotAttempts,
+	); err != nil {
+		t.Fatalf("read job after Stop: %v", err)
+	}
 
 	if gotState != StateQueued {
 		t.Fatalf("job state after Stop() = %q, want %q", gotState, StateQueued)
 	}
-	if gotOwner != "" || !gotLease.IsZero() {
+	if gotOwner != "" || gotLease != nil {
 		t.Fatalf("lease not cleared after Stop(): owner=%q until=%v", gotOwner, gotLease)
 	}
 	if gotAttempts != 0 {
@@ -596,7 +634,8 @@ func TestRunnerGracefulStopRequeuesCanceledJobImmediately(t *testing.T) {
 
 func TestMaintenanceReclaimNotifiesOnChanged(t *testing.T) {
 	ctx := context.Background()
-	q := NewMemoryQueue()
+	pool := pgtest.Open(t)
+	q := NewPGQueue(pool)
 
 	// Seed a running job whose lease is already expired.
 	id, _, err := q.Enqueue(ctx, EnqueueRequest{Kind: KindMediaAnalysis, ResourceKey: "asset:expired"})
@@ -606,9 +645,9 @@ func TestMaintenanceReclaimNotifiesOnChanged(t *testing.T) {
 	if _, err := q.ClaimNext(ctx, "dead-node-w0", []string{KindMediaAnalysis}, time.Second); err != nil {
 		t.Fatalf("ClaimNext: %v", err)
 	}
-	q.mu.Lock()
-	q.jobs[id].LeaseUntil = time.Now().UTC().Add(-time.Minute)
-	q.mu.Unlock()
+	if _, err := pool.Exec(ctx, `UPDATE jobs SET lease_until = now() - interval '1 minute' WHERE id = $1`, id); err != nil {
+		t.Fatalf("expire lease: %v", err)
+	}
 
 	wakeupCh := make(chan struct{}, 4)
 	r := NewRunner(q, RunnerConfig{
@@ -637,7 +676,7 @@ func TestMaintenanceReclaimNotifiesOnChanged(t *testing.T) {
 
 func TestRunnerPermanentErrorSkipsRetries(t *testing.T) {
 	ctx := context.Background()
-	q := NewMemoryQueue()
+	q := NewPGQueue(pgtest.Open(t))
 
 	var attempts atomic.Int32
 	doneCh := make(chan struct{}, 1)
@@ -687,13 +726,25 @@ func TestRunnerPermanentErrorSkipsRetries(t *testing.T) {
 }
 
 type failingClaimQueue struct {
-	*MemoryQueue
 	claimErr error
 }
 
-func (f *failingClaimQueue) ClaimNext(_ context.Context, _ string, _ []string, _ time.Duration) (*Job, error) {
+func (f *failingClaimQueue) Enqueue(context.Context, EnqueueRequest) (int64, bool, error) {
+	return 0, false, nil
+}
+func (f *failingClaimQueue) ClaimNext(context.Context, string, []string, time.Duration) (*Job, error) {
 	return nil, f.claimErr
 }
+func (f *failingClaimQueue) ExtendLease(context.Context, int64, string, time.Duration) error { return nil }
+func (f *failingClaimQueue) Complete(context.Context, int64, string) error                   { return nil }
+func (f *failingClaimQueue) CompleteWithResult(context.Context, int64, string, json.RawMessage) error {
+	return nil
+}
+func (f *failingClaimQueue) Release(context.Context, int64, string) error                       { return nil }
+func (f *failingClaimQueue) Fail(context.Context, int64, string, string, time.Duration) error   { return nil }
+func (f *failingClaimQueue) ReclaimExpired(context.Context) (int64, error)                      { return 0, nil }
+func (f *failingClaimQueue) ListRecent(context.Context, int, JobState, string) ([]Job, error)   { return nil, nil }
+func (f *failingClaimQueue) CountByState(context.Context) (int64, int64, int64, error)          { return 0, 0, 0, nil }
 
 type syncBuffer struct {
 	mu  sync.Mutex
@@ -717,8 +768,7 @@ func TestWorkerLogsClaimNextError(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
 
 	fq := &failingClaimQueue{
-		MemoryQueue: NewMemoryQueue(),
-		claimErr:    errors.New("pg connection reset"),
+		claimErr: errors.New("pg connection reset"),
 	}
 	r := NewRunner(fq, RunnerConfig{
 		NodeID:              "node-log",
@@ -782,9 +832,9 @@ func TestPGQueueSQLUsesServerSideNowAndQueuedDedup(t *testing.T) {
 	}
 }
 
-func TestMemoryQueueCountByState(t *testing.T) {
+func TestPGQueueCountByState(t *testing.T) {
 	ctx := context.Background()
-	q := NewMemoryQueue()
+	q := NewPGQueue(pgtest.Open(t))
 	if _, _, err := q.Enqueue(ctx, EnqueueRequest{Kind: KindLibraryScan, ResourceKey: "lib:1", MaxAttempts: 1}); err != nil {
 		t.Fatalf("enqueue 1: %v", err)
 	}

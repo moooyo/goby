@@ -16,6 +16,7 @@ import (
 	"github.com/moooyo/goby/internal/core/jobs/handlers"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
+	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
@@ -57,7 +58,7 @@ func TestBuildMediaIndexInvalidatesAssetCacheAndEmitsAssetOnlyDelta(t *testing.T
 	defer func() { _ = backend.Close() }()
 
 	blobStore := blob.NewMemoryStore()
-	jobQ := jobs.NewMemoryQueue()
+	jobQ := jobs.NewPGQueue(pgtest.Open(t))
 
 	meta := mediaplane.AssetMeta{
 		AssetID:       777,

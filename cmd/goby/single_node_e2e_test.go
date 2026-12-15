@@ -102,7 +102,7 @@ func TestZeroCompatNativeLoop(t *testing.T) {
 		PlaystateStore:        psStore,
 		MetadataRepo:          metaRepo,
 		IngestRepo:            catStore,
-		JobQueue:              jobs.NewMemoryQueue(),
+		JobQueue:              jobs.NewPGQueue(pool),
 		AssetResolver:         catStore,
 		MediaIndexBuilder:     testGoMediaIndexBuilder{},
 		LibraryTargetResolver: catStore.LibraryTarget,
@@ -439,7 +439,7 @@ func TestSingleNodeEmbyFirstClassPlayback(t *testing.T) {
 		PlaystateStore: psStore,
 		MetadataRepo:   metaRepo,
 		IngestRepo:     catStore,
-		JobQueue:       jobs.NewMemoryQueue(),
+		JobQueue:       jobs.NewPGQueue(pool),
 		AssetResolver:  catStore,
 	})
 	if err != nil {
@@ -653,7 +653,7 @@ func (s *pgTestCatalogStore) LibraryTarget(ctx context.Context, libraryID int64)
 	}, nil
 }
 
-func (s *pgTestCatalogStore) UpsertBatch(ctx context.Context, libraryID int64, batch ingest.IngestBatch) ([]ingest.UpsertedRecord, error) {
+func fillSyntheticBatchDefaults(batch ingest.IngestBatch) ingest.IngestBatch {
 	cp := batch
 	cp.Assets = append([]ingest.ScannedAsset(nil), batch.Assets...)
 	for i := range cp.Assets {
@@ -664,11 +664,29 @@ func (s *pgTestCatalogStore) UpsertBatch(ctx context.Context, libraryID int64, b
 			cp.Assets[i].Facts.Container = ingest.ContainerHint(cp.Assets[i].RelPath)
 		}
 	}
-	recs, err := s.PGRepository.UpsertBatch(ctx, libraryID, cp)
+	return cp
+}
+
+func (s *pgTestCatalogStore) UpsertBatch(ctx context.Context, libraryID int64, batch ingest.IngestBatch) ([]ingest.UpsertedRecord, error) {
+	recs, err := s.PGRepository.UpsertBatch(ctx, libraryID, fillSyntheticBatchDefaults(batch))
 	if err == nil {
 		s.pgTestCatalogFallback.PGRepository.InvalidateHomeLatest(libraryID)
 	}
 	return recs, err
+}
+
+func (s *pgTestCatalogStore) UpsertBatchWithQueue(
+	ctx context.Context,
+	libraryID int64,
+	batch ingest.IngestBatch,
+	queue jobs.Queue,
+	buildJobs func(records []ingest.UpsertedRecord) []jobs.EnqueueRequest,
+) ([]ingest.UpsertedRecord, int, error) {
+	recs, enqueued, err := s.PGRepository.UpsertBatchWithQueue(ctx, libraryID, fillSyntheticBatchDefaults(batch), queue, buildJobs)
+	if err == nil {
+		s.pgTestCatalogFallback.PGRepository.InvalidateHomeLatest(libraryID)
+	}
+	return recs, enqueued, err
 }
 
 func (s *pgTestCatalogStore) insertMP4Asset(ctx context.Context, itemID, libraryID int64, relPath string, size int64) (verID, assetID int64) {

@@ -30,6 +30,131 @@ import (
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
+// recordingJobQueue is a minimal test double for offline scanner unit tests.
+type recordingJobQueue struct {
+	mu     sync.Mutex
+	nextID int64
+	jobs   []jobs.Job
+}
+
+func newRecordingJobQueue() *recordingJobQueue {
+	return &recordingJobQueue{}
+}
+
+func (q *recordingJobQueue) Enqueue(_ context.Context, req jobs.EnqueueRequest) (int64, bool, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for i := range q.jobs {
+		if q.jobs[i].State == jobs.StateQueued && q.jobs[i].Kind == req.Kind && q.jobs[i].ResourceKey == req.ResourceKey {
+			return q.jobs[i].ID, false, nil
+		}
+	}
+	payload := json.RawMessage(`{}`)
+	if req.Payload != nil {
+		raw, err := json.Marshal(req.Payload)
+		if err != nil {
+			return 0, false, err
+		}
+		payload = raw
+	}
+	q.nextID++
+	now := time.Now().UTC()
+	q.jobs = append(q.jobs, jobs.Job{
+		ID:          q.nextID,
+		Kind:        req.Kind,
+		ResourceKey: req.ResourceKey,
+		Priority:    req.Priority,
+		State:       jobs.StateQueued,
+		Payload:     payload,
+		MaxAttempts: req.MaxAttempts,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	})
+	return q.nextID, true, nil
+}
+
+func (q *recordingJobQueue) EnqueueBatch(ctx context.Context, reqs []jobs.EnqueueRequest) (int, error) {
+	inserted := 0
+	for _, req := range reqs {
+		_, ok, err := q.Enqueue(ctx, req)
+		if err != nil {
+			return inserted, err
+		}
+		if ok {
+			inserted++
+		}
+	}
+	return inserted, nil
+}
+
+func (q *recordingJobQueue) ClaimNext(_ context.Context, workerID string, kinds []string, _ time.Duration) (*jobs.Job, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for i := range q.jobs {
+		if q.jobs[i].State == jobs.StateQueued && slices.Contains(kinds, q.jobs[i].Kind) {
+			q.jobs[i].State = jobs.StateRunning
+			q.jobs[i].LeaseOwner = workerID
+			cp := q.jobs[i]
+			cp.Payload = append(json.RawMessage(nil), cp.Payload...)
+			return &cp, nil
+		}
+	}
+	return nil, nil
+}
+
+func (q *recordingJobQueue) Complete(_ context.Context, jobID int64, _ string) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for i := range q.jobs {
+		if q.jobs[i].ID == jobID {
+			q.jobs[i].State = jobs.StateDone
+			return nil
+		}
+	}
+	return nil
+}
+
+func (q *recordingJobQueue) ListRecent(_ context.Context, limit int, state jobs.JobState, kind string) ([]jobs.Job, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	var out []jobs.Job
+	for i := len(q.jobs) - 1; i >= 0; i-- {
+		j := q.jobs[i]
+		if (state != "" && j.State != state) || (kind != "" && j.Kind != kind) {
+			continue
+		}
+		out = append(out, j)
+		if limit > 0 && len(out) >= limit {
+			break
+		}
+	}
+	return out, nil
+}
+
+func (q *recordingJobQueue) CountByState(_ context.Context) (queued, running, failed int64, err error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for _, j := range q.jobs {
+		switch j.State {
+		case jobs.StateQueued:
+			queued++
+		case jobs.StateRunning:
+			running++
+		case jobs.StateFailed:
+			failed++
+		}
+	}
+	return queued, running, failed, nil
+}
+
+func (q *recordingJobQueue) ExtendLease(context.Context, int64, string, time.Duration) error { return nil }
+func (q *recordingJobQueue) CompleteWithResult(context.Context, int64, string, json.RawMessage) error {
+	return nil
+}
+func (q *recordingJobQueue) Release(context.Context, int64, string) error                       { return nil }
+func (q *recordingJobQueue) Fail(context.Context, int64, string, string, time.Duration) error   { return nil }
+func (q *recordingJobQueue) ReclaimExpired(context.Context) (int64, error)                      { return 0, nil }
+
 // --- In-memory Repository matching RFC v1.2 relational semantics ---
 
 type memCatalogItem struct {
@@ -1106,7 +1231,7 @@ func TestScannerColdWarmDeltaAndMultiVersion(t *testing.T) {
 	movieBackend := storage.NewMemoryBackend()
 	tvBackend := storage.NewMemoryBackend()
 	repo := newMemoryRepo()
-	queue := jobs.NewMemoryQueue()
+	queue := newRecordingJobQueue()
 	prober := &spyProber{}
 
 	// Capture OnCatalogDelta callback events to verify delta notifications.
@@ -1395,7 +1520,7 @@ func TestScannerMultiLibraryCanonicalKeyIsolation(t *testing.T) {
 	lib4kBackend := storage.NewMemoryBackend()
 	lib1080Backend := storage.NewMemoryBackend()
 	repo := newMemoryRepo()
-	queue := jobs.NewMemoryQueue()
+	queue := newRecordingJobQueue()
 
 	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC).UnixNano()
 	if err := lib4kBackend.Put("Dune (2024)/Dune (2024) - 4K.mkv", buildSyntheticMKV(155_000, 3840, 2160, false), t0, ""); err != nil {
@@ -1651,7 +1776,7 @@ func TestScannerRelocatesRenamedAndMovedAssetPreservingAssetID(t *testing.T) {
 	ctx := context.Background()
 	backend := storage.NewMemoryBackend()
 	repo := newMemoryRepo()
-	queue := jobs.NewMemoryQueue()
+	queue := newRecordingJobQueue()
 
 	var deltaMu sync.Mutex
 	var deltaEvents []CatalogDeltaEvent
@@ -2731,7 +2856,7 @@ func TestScannerParallelRelocationAndSidecarChangeDetection(t *testing.T) {
 	ctx := context.Background()
 	mem := storage.NewMemoryBackend()
 	repo := newMemoryRepo()
-	queue := jobs.NewMemoryQueue()
+	queue := newRecordingJobQueue()
 	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC).UnixNano()
 	t1 := t0 + int64(time.Minute)
 
@@ -2918,7 +3043,7 @@ func TestScannerSidecarDigestPreventsInfiniteRescanStorm(t *testing.T) {
 	ctx := context.Background()
 	mem := storage.NewMemoryBackend()
 	repo := newMemoryRepo()
-	queue := jobs.NewMemoryQueue()
+	queue := newRecordingJobQueue()
 
 	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC).UnixNano()
 	t1 := t0 + int64(5*time.Minute)
@@ -3017,7 +3142,7 @@ func TestScannerTwoPhasePendingAndAllContainerJobs(t *testing.T) {
 	ctx := context.Background()
 	backend := storage.NewMemoryBackend()
 	repo := newMemoryRepo()
-	queue := jobs.NewMemoryQueue()
+	queue := newRecordingJobQueue()
 	prober := &spyProber{
 		facts: probe.AssetFacts{Container: "mp4", DurationMS: 1000, ProbeSource: probe.SourceRust},
 	}
@@ -3226,7 +3351,7 @@ func TestScannerFilteredStreamWalkerSkipsIrrelevantFiles(t *testing.T) {
 	defer func() { _ = backend.Close() }()
 
 	repo := newMemoryRepo()
-	queue := jobs.NewMemoryQueue()
+	queue := newRecordingJobQueue()
 	scanner := NewScanner(repo, queue, nil, ScannerConfig{
 		Workers:     2,
 		WalkWorkers: 2,
@@ -3450,7 +3575,7 @@ func TestScannerPrefixScanScalingAndRenameFallback(t *testing.T) {
 
 	repo := newMemoryRepo()
 	backend := storage.NewMemoryBackend()
-	queue := jobs.NewMemoryQueue()
+	queue := newRecordingJobQueue()
 	scanner := NewScanner(repo, queue, nil, ScannerConfig{Workers: 4, BatchSize: 64})
 
 	targetBytes := []byte("target-scoped-movie-content-unique-001")
@@ -3712,7 +3837,7 @@ func (f *faultInjectingQueue) EnqueueBatch(ctx context.Context, reqs []jobs.Enqu
 }
 
 type fakeTxQueue struct {
-	*jobs.MemoryQueue
+	*recordingJobQueue
 	failTx atomic.Bool
 }
 
@@ -3720,7 +3845,7 @@ func (f *fakeTxQueue) EnqueueBatchTx(ctx context.Context, _ pgx.Tx, reqs []jobs.
 	if f.failTx.Load() {
 		return 0, errors.New("injected tx enqueue failure")
 	}
-	return f.MemoryQueue.EnqueueBatch(ctx, reqs)
+	return f.recordingJobQueue.EnqueueBatch(ctx, reqs)
 }
 
 type atomicMemoryRepo struct {
@@ -3778,7 +3903,7 @@ func TestScannerDurableJobRegistrationAfterQueueFailure(t *testing.T) {
 	_ = mem.Put("Andor/Season 01/Andor - S01E01.en.srt", []byte("1\n00:00:01,000 --> 00:00:02,000\nLine\n"), t0, "")
 
 	repo := newMemoryRepo()
-	baseQ := jobs.NewMemoryQueue()
+	baseQ := newRecordingJobQueue()
 	fq := &faultInjectingQueue{Queue: baseQ, failErr: errors.New("queue unavailable")}
 	fq.failRemaining.Store(1)
 
@@ -3870,7 +3995,7 @@ func TestScannerDurableJobRegistrationAfterQueueFailure(t *testing.T) {
 	atomicMem := storage.NewMemoryBackend()
 	_ = atomicMem.Put("Atomic (2024).mkv", []byte("atomic-movie-bytes"), t0, "at-v1")
 	atomicRepo := &atomicMemoryRepo{memoryRepo: newMemoryRepo()}
-	txQ := &fakeTxQueue{MemoryQueue: jobs.NewMemoryQueue()}
+	txQ := &fakeTxQueue{recordingJobQueue: newRecordingJobQueue()}
 	txQ.failTx.Store(true)
 	atomicScanner := NewScanner(atomicRepo, txQ, nil, ScannerConfig{Workers: 2, BatchSize: 16})
 	atomicTarget := LibraryTarget{LibraryID: 2, Kind: LibraryKindMovie, Backend: atomicMem}
@@ -3906,7 +4031,7 @@ func TestScannerPreservesManualSplitMergeAndBlocksWorkHijack(t *testing.T) {
 	_ = memSplit.Put("Dune (2021)/Dune (2021) - 4K.mkv", []byte("dune-4k-original"), t0, "d-4k-v1")
 
 	repoSplit := newMemoryRepo()
-	qSplit := jobs.NewMemoryQueue()
+	qSplit := newRecordingJobQueue()
 	scanSplit := NewScanner(repoSplit, qSplit, nil, ScannerConfig{Workers: 2, BatchSize: 16})
 	targetSplit := LibraryTarget{LibraryID: 1, Kind: LibraryKindMovie, Backend: memSplit}
 
@@ -3948,7 +4073,7 @@ func TestScannerPreservesManualSplitMergeAndBlocksWorkHijack(t *testing.T) {
 	_ = memMerge.Put("Blade Runner Final Cut (1982)/Blade Runner Final Cut (1982).mkv", []byte("br-final-cut"), t0, "br-fc-1")
 
 	repoMerge := newMemoryRepo()
-	qMerge := jobs.NewMemoryQueue()
+	qMerge := newRecordingJobQueue()
 	scanMerge := NewScanner(repoMerge, qMerge, nil, ScannerConfig{Workers: 2, BatchSize: 16})
 	targetMerge := LibraryTarget{LibraryID: 2, Kind: LibraryKindMovie, Backend: memMerge}
 
@@ -4193,7 +4318,7 @@ func TestScannerLargeFlatDirDeletionSidecarMultiVersionMultiPart(t *testing.T) {
 	_ = mem.Put("FlatMovies/MultiPart (2023) - CD2.mkv", []byte("mp-cd2-payload"), t0, "")
 
 	repo := newMemoryRepo()
-	q := jobs.NewMemoryQueue()
+	q := newRecordingJobQueue()
 	scanner := NewScanner(repo, q, nil, ScannerConfig{Workers: 4, BatchSize: 64})
 	target := LibraryTarget{LibraryID: 1, Kind: LibraryKindMovie, Backend: mem}
 
@@ -4368,7 +4493,7 @@ func TestScannerPartitionedBoundedPagesAndCrossDirMoves(t *testing.T) {
 	const totalMedia = 15
 
 	repo := newMemoryRepo()
-	q := jobs.NewMemoryQueue()
+	q := newRecordingJobQueue()
 	scanner := NewScanner(repo, q, nil, ScannerConfig{
 		Workers:       4,
 		BatchSize:     2,
@@ -4501,7 +4626,7 @@ func TestScannerInterruptionSafeResumeAndNoFalseMissing(t *testing.T) {
 	}
 
 	repo := newMemoryRepo()
-	q := jobs.NewMemoryQueue()
+	q := newRecordingJobQueue()
 	scanner := NewScanner(repo, q, nil, ScannerConfig{
 		Workers:       2,
 		BatchSize:     2,
@@ -4567,7 +4692,7 @@ func TestScannerInterruptionSafeResumeAndNoFalseMissing(t *testing.T) {
 		_ = mem2.Put(fmt.Sprintf("%s/Batch %02d (2024).mkv", dir, i), []byte(fmt.Sprintf("batch-%02d", i)), t0, "")
 	}
 	repo2 := newMemoryRepo()
-	baseQ2 := jobs.NewMemoryQueue()
+	baseQ2 := newRecordingJobQueue()
 	p2FailQ := &nthCallFailQueue{Queue: baseQ2, failOnCall: 2, failErr: errors.New("queue down on partition 2")}
 	scanner2 := NewScanner(repo2, p2FailQ, nil, ScannerConfig{
 		Workers:       2,
@@ -4649,7 +4774,7 @@ func TestScannerMegaSeriesSidecarPrefetchRootCheckpointAndUnorderedGuard(t *test
 	}
 
 	repo := newMemoryRepo()
-	q := jobs.NewMemoryQueue()
+	q := newRecordingJobQueue()
 	scanner := NewScanner(repo, q, nil, ScannerConfig{
 		Workers:       2,
 		BatchSize:     4,
@@ -4761,7 +4886,7 @@ func TestScannerScanDeltaTrustedIncremental(t *testing.T) {
 	_ = mem.Put("TV/Andor (2022)/tvshow.nfo", []byte("<tvshow><title>Andor v1</title></tvshow>"), t0, "")
 
 	repo := newMemoryRepo()
-	q := jobs.NewMemoryQueue()
+	q := newRecordingJobQueue()
 	scanner := NewScanner(repo, q, nil, ScannerConfig{Workers: 2, BatchSize: 8, PartitionSize: 4, DBPageSize: 4})
 
 	if _, err := scanner.ScanLibrary(ctx, LibraryTarget{LibraryID: 1, Kind: LibraryKindMixed, Backend: mem}); err != nil {

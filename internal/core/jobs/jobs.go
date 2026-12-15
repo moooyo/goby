@@ -238,6 +238,9 @@ func (r *Runner) ListRecent(ctx context.Context, limit int, state JobState, kind
 // Enqueue persists a job and publishes a wakeup notification so an idle node
 // claims it immediately without polling.
 func (r *Runner) Enqueue(ctx context.Context, req EnqueueRequest) (int64, bool, error) {
+	if r == nil || r.queue == nil {
+		return 0, false, errors.New("jobs: nil queue")
+	}
 	id, inserted, err := r.queue.Enqueue(ctx, req)
 	if err != nil {
 		return 0, false, err
@@ -254,6 +257,9 @@ func (r *Runner) Enqueue(ctx context.Context, req EnqueueRequest) (int64, bool, 
 func (r *Runner) EnqueueBatch(ctx context.Context, reqs []EnqueueRequest) (int, error) {
 	if len(reqs) == 0 {
 		return 0, nil
+	}
+	if r == nil || r.queue == nil {
+		return 0, errors.New("jobs: nil queue")
 	}
 	var (
 		inserted int
@@ -285,6 +291,9 @@ func (r *Runner) EnqueueBatch(ctx context.Context, reqs []EnqueueRequest) (int, 
 
 // Start begins claiming and executing jobs until Stop is called or ctx cancels.
 func (r *Runner) Start(ctx context.Context) {
+	if r == nil || r.queue == nil {
+		return
+	}
 	runCtx, cancel := context.WithCancel(ctx)
 	r.cancel = cancel
 

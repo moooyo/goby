@@ -7,6 +7,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 )
 
 type benchOverlayItem struct {
@@ -38,7 +40,7 @@ func TestOverlayPageExpiryAndIsolation(t *testing.T) {
 	for _, n := range []int{24, 128, 129} {
 		t.Run(fmt.Sprint(n), func(t *testing.T) {
 			now := time.Unix(100, 0)
-			svc := NewService(NewMemoryStore(), Config{
+			svc := NewService(nil, Config{
 				NodeID:     "node-overlay",
 				OverlayTTL: DefaultOverlayTTL,
 				Now:        func() time.Time { return now },
@@ -93,7 +95,7 @@ func TestOverlayPageExpiryAndIsolation(t *testing.T) {
 
 func TestOverlayPointRespectsExpiryAndOrdering(t *testing.T) {
 	now := time.Unix(100, 0)
-	svc := NewService(NewMemoryStore(), Config{
+	svc := NewService(nil, Config{
 		NodeID:     "node-point",
 		OverlayTTL: DefaultOverlayTTL,
 		Now:        func() time.Time { return now },
@@ -124,7 +126,7 @@ func TestOverlayPointRespectsExpiryAndOrdering(t *testing.T) {
 
 func TestOverlayBoundedLRUAndLargeUserScale(t *testing.T) {
 	const numUsers = 5500
-	svc := NewService(NewMemoryStore(), Config{NodeID: "node-scale"})
+	svc := NewService(nil, Config{NodeID: "node-scale"})
 
 	const workers = 16
 	var wg sync.WaitGroup
@@ -147,7 +149,7 @@ func TestOverlayBoundedLRUAndLargeUserScale(t *testing.T) {
 		t.Fatalf("expected all %d users resident in 64-shard overlay LRU, got %d", numUsers, cached)
 	}
 
-	smallSvc := NewService(NewMemoryStore(), Config{NodeID: "node-small", MaxCachedUsers: 8})
+	smallSvc := NewService(nil, Config{NodeID: "node-small", MaxCachedUsers: 8})
 	for uid := int64(1); uid <= 20; uid++ {
 		smallSvc.ApplyOverlayState(uid, 10, OverlayState{Watched: true, PlayCount: 1, LastPlayedUnix: uid})
 	}
@@ -157,7 +159,7 @@ func TestOverlayBoundedLRUAndLargeUserScale(t *testing.T) {
 }
 
 func TestOverlay64ShardConcurrencyAndIsolation(t *testing.T) {
-	svc := NewService(NewMemoryStore(), Config{NodeID: "node-shards"})
+	svc := NewService(nil, Config{NodeID: "node-shards"})
 
 	var shardUsers [overlayShards]int64
 	found := 0
@@ -293,7 +295,7 @@ func TestOverlay64ShardConcurrencyAndIsolation(t *testing.T) {
 }
 
 type failingFlushProgressStore struct {
-	*MemoryStore
+	*PGStore
 	failErr error
 }
 
@@ -301,13 +303,16 @@ func (s *failingFlushProgressStore) UpsertProgressBatch(ctx context.Context, del
 	if s.failErr != nil {
 		return s.failErr
 	}
-	return s.MemoryStore.UpsertProgressBatch(ctx, deltas)
+	return s.PGStore.UpsertProgressBatch(ctx, deltas)
 }
 
 func TestOverlayServiceMutationsAndFlushEviction(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
-	store := &failingFlushProgressStore{MemoryStore: NewMemoryStore()}
+	pool := pgtest.Open(t)
+	pgtest.SeedUser(t, pool, 10, "", "")
+	pgtest.SeedItem(t, pool, 100, 1, "movie", "")
+	store := &failingFlushProgressStore{PGStore: NewPGStore(pool)}
 	svc := NewService(store, Config{
 		NodeID:        "node-sync",
 		FlushInterval: time.Hour,
@@ -422,7 +427,7 @@ func TestOverlayServiceMutationsAndFlushEviction(t *testing.T) {
 func BenchmarkGridPlaybackOverlay(b *testing.B) {
 	for _, size := range []int{0, 8, 1024, 8192} {
 		now := time.Unix(100, 0)
-		svc := NewService(NewMemoryStore(), Config{
+		svc := NewService(nil, Config{
 			NodeID:     "bench",
 			OverlayTTL: DefaultOverlayTTL,
 			Now:        func() time.Time { return now },
@@ -458,7 +463,7 @@ func BenchmarkPointPlaybackOverlay(b *testing.B) {
 	for _, size := range []int{1, 64, 1024} {
 		b.Run(fmt.Sprint(size), func(b *testing.B) {
 			now := time.Unix(100, 0)
-			svc := NewService(NewMemoryStore(), Config{
+			svc := NewService(nil, Config{
 				NodeID:     "bench",
 				OverlayTTL: DefaultOverlayTTL,
 				Now:        func() time.Time { return now },

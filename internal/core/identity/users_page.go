@@ -210,7 +210,7 @@ func paginateUsersSlice(users []User, filter ListUsersFilter, lowerQuery string,
 // ListUsersPage returns a single bounded, cursor-paginated page of users matching filter.
 func (s *Service) ListUsersPage(ctx context.Context, filter ListUsersFilter) (UserPage, error) {
 	if s == nil || s.repo == nil {
-		return UserPage{}, errors.New("identity: nil repository")
+		return UserPage{}, errNilRepository
 	}
 	norm, lowerQuery, cur, hasCur, err := normalizeListUsersFilter(filter)
 	if err != nil {
@@ -223,23 +223,6 @@ func (s *Service) ListUsersPage(ctx context.Context, filter ListUsersFilter) (Us
 	if err != nil {
 		return UserPage{}, err
 	}
-	return paginateUsersSlice(all, norm, lowerQuery, cur, hasCur), nil
-}
-
-// ListUsersPage returns a bounded, cursor-paginated page of matching users from memory.
-func (r *MemoryRepository) ListUsersPage(_ context.Context, filter ListUsersFilter) (UserPage, error) {
-	norm, lowerQuery, cur, hasCur, err := normalizeListUsersFilter(filter)
-	if err != nil {
-		return UserPage{}, err
-	}
-
-	r.mu.RLock()
-	all := make([]User, 0, len(r.usersByID))
-	for _, u := range r.usersByID {
-		all = append(all, u.Clone())
-	}
-	r.mu.RUnlock()
-
 	return paginateUsersSlice(all, norm, lowerQuery, cur, hasCur), nil
 }
 
@@ -385,7 +368,4 @@ func (r *PGRepository) ListUsersPage(ctx context.Context, filter ListUsersFilter
 	}, nil
 }
 
-var (
-	_ UserPager = (*MemoryRepository)(nil)
-	_ UserPager = (*PGRepository)(nil)
-)
+var _ UserPager = (*PGRepository)(nil)

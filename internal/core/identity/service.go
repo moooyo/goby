@@ -50,6 +50,8 @@ const (
 	tokenFlightTimeout   = 15 * time.Second
 )
 
+var errNilRepository = errors.New("identity: nil repository")
+
 type tokenFlightResult struct {
 	principal Principal
 }
@@ -419,6 +421,9 @@ func (s *Service) warmRevocations(ctx context.Context) error {
 // CreateUser validates input, hashes the password with bcrypt, and persists the
 // new user together with any explicit library grants.
 func (s *Service) CreateUser(ctx context.Context, input CreateUserInput) (User, error) {
+	if s == nil || s.repo == nil {
+		return User{}, errNilRepository
+	}
 	username := strings.TrimSpace(input.Username)
 	if username == "" {
 		return User{}, fmt.Errorf("identity: username must not be empty")
@@ -474,6 +479,9 @@ func (s *Service) CreateUser(ctx context.Context, input CreateUserInput) (User, 
 
 // GetUser fetches a single user and its normalized library grants by ID.
 func (s *Service) GetUser(ctx context.Context, userID int64) (User, error) {
+	if s == nil || s.repo == nil {
+		return User{}, errNilRepository
+	}
 	if userID <= 0 {
 		return User{}, ErrNotFound
 	}
@@ -482,6 +490,9 @@ func (s *Service) GetUser(ctx context.Context, userID int64) (User, error) {
 
 // GetUserByUsername fetches a single user and its normalized library grants by username.
 func (s *Service) GetUserByUsername(ctx context.Context, username string) (User, error) {
+	if s == nil || s.repo == nil {
+		return User{}, errNilRepository
+	}
 	username = strings.TrimSpace(username)
 	if username == "" {
 		return User{}, ErrNotFound
@@ -491,6 +502,9 @@ func (s *Service) GetUserByUsername(ctx context.Context, username string) (User,
 
 // ListUsers returns all users ordered by ID ascending.
 func (s *Service) ListUsers(ctx context.Context) ([]User, error) {
+	if s == nil || s.repo == nil {
+		return nil, errNilRepository
+	}
 	return s.repo.ListUsers(ctx)
 }
 
@@ -498,6 +512,9 @@ func (s *Service) ListUsers(ctx context.Context) ([]User, error) {
 // increments policy_version and auth_gen, and applies the monotonic UserAuthState
 // immediately so stale tickets are invalidated.
 func (s *Service) UpdateUserPolicy(ctx context.Context, userID int64, update PolicyUpdate) (User, error) {
+	if s == nil || s.repo == nil {
+		return User{}, errNilRepository
+	}
 	if userID <= 0 {
 		return User{}, ErrNotFound
 	}
@@ -519,6 +536,9 @@ func (s *Service) UpdateUserPolicy(ctx context.Context, userID int64, update Pol
 // increments auth_gen and policy_version, and applies the monotonic UserAuthState
 // immediately so prior tickets are invalidated.
 func (s *Service) SetLibraryGrants(ctx context.Context, userID int64, libraryIDs []int64) (User, error) {
+	if s == nil || s.repo == nil {
+		return User{}, errNilRepository
+	}
 	if userID <= 0 {
 		return User{}, ErrNotFound
 	}
@@ -534,6 +554,9 @@ func (s *Service) SetLibraryGrants(ctx context.Context, userID int64, libraryIDs
 // DisableUser disables the user account, atomically increments auth_gen, and
 // applies the monotonic UserAuthState (Disabled=true).
 func (s *Service) DisableUser(ctx context.Context, userID int64) error {
+	if s == nil || s.repo == nil {
+		return errNilRepository
+	}
 	if userID <= 0 {
 		return ErrNotFound
 	}
@@ -551,6 +574,9 @@ func (s *Service) DisableUser(ctx context.Context, userID int64) error {
 // the higher auth_gen are immediately accepted, clears any explicit user-scoped
 // revocation rows, and applies UserAuthState.
 func (s *Service) EnableUser(ctx context.Context, userID int64) error {
+	if s == nil || s.repo == nil {
+		return errNilRepository
+	}
 	if userID <= 0 {
 		return ErrNotFound
 	}
@@ -567,6 +593,9 @@ func (s *Service) EnableUser(ctx context.Context, userID int64) error {
 // DeleteUser removes the user account, invalidates all existing tickets and
 // sessions in memory, and returns ErrNotFound if userID does not exist.
 func (s *Service) DeleteUser(ctx context.Context, userID int64) error {
+	if s == nil || s.repo == nil {
+		return errNilRepository
+	}
 	if userID <= 0 {
 		return ErrNotFound
 	}
@@ -588,6 +617,9 @@ func (s *Service) DeleteUser(ctx context.Context, userID int64) error {
 // while incrementing auth_gen, applies the updated UserAuthState, and revokes
 // all active sessions for userID for security.
 func (s *Service) ResetPassword(ctx context.Context, userID int64, newPassword string) error {
+	if s == nil || s.repo == nil {
+		return errNilRepository
+	}
 	if userID <= 0 {
 		return ErrNotFound
 	}
@@ -618,6 +650,9 @@ func (s *Service) ResetPassword(ctx context.Context, userID int64, newPassword s
 
 // ListUserSessions returns all non-revoked, unexpired sessions for userID.
 func (s *Service) ListUserSessions(ctx context.Context, userID int64) ([]Session, error) {
+	if s == nil || s.repo == nil {
+		return nil, errNilRepository
+	}
 	if userID <= 0 {
 		return nil, ErrNotFound
 	}
@@ -631,6 +666,9 @@ func (s *Service) ListUserSessions(ctx context.Context, userID int64) ([]Session
 // hash before updating to newPassword, incrementing auth_gen, and revoking all
 // prior sessions for security.
 func (s *Service) ChangeOwnPassword(ctx context.Context, userID int64, currentPassword, newPassword string) error {
+	if s == nil || s.repo == nil {
+		return errNilRepository
+	}
 	if userID <= 0 {
 		return ErrNotFound
 	}
@@ -685,6 +723,9 @@ const (
 // token views locally and across peers without bumping auth_gen, bumping
 // policy_version, or revoking active media capability tickets.
 func (s *Service) UpdateOwnPreferences(ctx context.Context, userID int64, patch map[string]any) (User, error) {
+	if s == nil || s.repo == nil {
+		return User{}, errNilRepository
+	}
 	if userID <= 0 {
 		return User{}, ErrNotFound
 	}
@@ -743,6 +784,9 @@ func (s *Service) Authenticate(
 	username, password, clientName, deviceID, protocol string,
 	ttl time.Duration,
 ) (string, Principal, error) {
+	if s == nil || s.repo == nil {
+		return "", Principal{}, errNilRepository
+	}
 	username = strings.TrimSpace(username)
 	if username == "" || password == "" {
 		return "", Principal{}, ErrUnauthorized
@@ -880,6 +924,9 @@ func (s *Service) resolveTokenFromCache(sum [32]byte, now time.Time) (Principal,
 }
 
 func (s *Service) resolveTokenFromRepo(ctx context.Context, sum [32]byte, now time.Time) (Principal, error) {
+	if s == nil || s.repo == nil {
+		return Principal{}, errNilRepository
+	}
 	sess, user, err := s.repo.GetSessionByTokenHash(ctx, sum[:])
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
@@ -931,6 +978,9 @@ func (s *Service) resolveTokenFromRepo(ctx context.Context, sum [32]byte, now ti
 // RevokeSession marks the session revoked in storage, records a session-scoped
 // revocation entry in memory, and notifies revocation listeners.
 func (s *Service) RevokeSession(ctx context.Context, sessionID int64) error {
+	if s == nil || s.repo == nil {
+		return errNilRepository
+	}
 	if sessionID <= 0 {
 		return ErrNotFound
 	}

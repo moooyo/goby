@@ -84,51 +84,6 @@ func newP4EmbyEnv(t *testing.T) *p4EmbyEnv {
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
 
-	idRepo := identity.NewMemoryRepository()
-	idSvc := identity.NewService(idRepo, identity.WithBcryptCost(4), identity.WithClock(clock))
-	t.Cleanup(func() { _ = idSvc.Close() })
-
-	allowTC := true
-	if _, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
-		Username:         "alice",
-		Password:         "pass123",
-		Role:             identity.RoleUser,
-		AllowTranscode:   &allowTC,
-		AllowedLibraries: []int64{1, 2},
-	}); err != nil {
-		t.Fatalf("CreateUser alice: %v", err)
-	}
-	if _, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
-		Username:         "bob",
-		Password:         "pass123",
-		Role:             identity.RoleUser,
-		AllowTranscode:   &allowTC,
-		AllowedLibraries: []int64{1},
-	}); err != nil {
-		t.Fatalf("CreateUser bob: %v", err)
-	}
-	if _, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
-		Username:       "admin",
-		Password:       "pass123",
-		Role:           identity.RoleAdmin,
-		AllowTranscode: &allowTC,
-	}); err != nil {
-		t.Fatalf("CreateUser admin: %v", err)
-	}
-
-	aliceTok, aliceP, err := idSvc.Authenticate(ctx, "alice", "pass123", "Infuse", "dev-alice-1", "emby", 0)
-	if err != nil {
-		t.Fatalf("auth alice: %v", err)
-	}
-	bobTok, bobP, err := idSvc.Authenticate(ctx, "bob", "pass123", "Web", "dev-bob-1", "emby", 0)
-	if err != nil {
-		t.Fatalf("auth bob: %v", err)
-	}
-	adminTok, adminP, err := idSvc.Authenticate(ctx, "admin", "pass123", "AdminClient", "dev-admin-1", "emby", 0)
-	if err != nil {
-		t.Fatalf("auth admin: %v", err)
-	}
-
 	blobStore := blob.NewMemoryStore(blob.WithClock(clock))
 	posterKey, _, err := blobStore.Put(ctx, bytes.NewReader(makeTestPNG(t, 800, 600)))
 	if err != nil {
@@ -248,11 +203,56 @@ func newP4EmbyEnv(t *testing.T) *p4EmbyEnv {
 		t.Fatalf("RefreshAll: %v", err)
 	}
 
+	idRepo := identity.NewPGRepository(catRepo.pool)
+	idSvc := identity.NewService(idRepo, identity.WithBcryptCost(4), identity.WithClock(clock))
+	t.Cleanup(func() { _ = idSvc.Close() })
+
+	allowTC := true
+	if _, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
+		Username:         "alice",
+		Password:         "pass123",
+		Role:             identity.RoleUser,
+		AllowTranscode:   &allowTC,
+		AllowedLibraries: []int64{1, 2},
+	}); err != nil {
+		t.Fatalf("CreateUser alice: %v", err)
+	}
+	if _, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
+		Username:         "bob",
+		Password:         "pass123",
+		Role:             identity.RoleUser,
+		AllowTranscode:   &allowTC,
+		AllowedLibraries: []int64{1},
+	}); err != nil {
+		t.Fatalf("CreateUser bob: %v", err)
+	}
+	if _, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
+		Username:       "admin",
+		Password:       "pass123",
+		Role:           identity.RoleAdmin,
+		AllowTranscode: &allowTC,
+	}); err != nil {
+		t.Fatalf("CreateUser admin: %v", err)
+	}
+
+	aliceTok, aliceP, err := idSvc.Authenticate(ctx, "alice", "pass123", "Infuse", "dev-alice-1", "emby", 0)
+	if err != nil {
+		t.Fatalf("auth alice: %v", err)
+	}
+	bobTok, bobP, err := idSvc.Authenticate(ctx, "bob", "pass123", "Web", "dev-bob-1", "emby", 0)
+	if err != nil {
+		t.Fatalf("auth bob: %v", err)
+	}
+	adminTok, adminP, err := idSvc.Authenticate(ctx, "admin", "pass123", "AdminClient", "dev-admin-1", "emby", 0)
+	if err != nil {
+		t.Fatalf("auth admin: %v", err)
+	}
+
 	// Set Alice playstate: movie1 played & favorite, movie2 unplayed, movie3 played.
 	catSvc.ApplyPlaystate(aliceP.User.ID, 101, catalog.UserItemSummary{Watched: true, Favorite: true, PlayCount: 1})
 	catSvc.ApplyPlaystate(aliceP.User.ID, 103, catalog.UserItemSummary{Watched: true, PlayCount: 1})
 
-	psSvc := playstate.NewService(playstate.NewMemoryStore(), playstate.Config{
+	psSvc := playstate.NewService(playstate.NewPGStore(catRepo.pool), playstate.Config{
 		NodeID:        "node-p4",
 		FlushInterval: time.Hour,
 		ActiveTTL:     5 * time.Minute,
@@ -694,24 +694,6 @@ func TestEmbySubtitleConversionAndStartPosTicksShift(t *testing.T) {
 
 func TestEmbyParentIDLibraryCollisionWithSeriesItem1(t *testing.T) {
 	ctx := context.Background()
-	idRepo := identity.NewMemoryRepository()
-	idSvc := identity.NewService(idRepo, identity.WithBcryptCost(4))
-	defer idSvc.Close()
-
-	allowTC := true
-	if _, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
-		Username:         "viewer",
-		Password:         "viewer-pass-1",
-		Role:             identity.RoleUser,
-		AllowTranscode:   &allowTC,
-		AllowedLibraries: []int64{1},
-	}); err != nil {
-		t.Fatalf("CreateUser: %v", err)
-	}
-	tok, principal, err := idSvc.Authenticate(ctx, "viewer", "viewer-pass-1", "Infuse", "dev-1", "emby", time.Hour)
-	if err != nil {
-		t.Fatalf("Authenticate: %v", err)
-	}
 
 	// Simulate fresh PostgreSQL sequence collision:
 	// libraries.id = 1 AND catalog_items.id = 1 (a Series!).
@@ -731,6 +713,25 @@ func TestEmbyParentIDLibraryCollisionWithSeriesItem1(t *testing.T) {
 		},
 	}).initPG(t)
 	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
+
+	idRepo := identity.NewPGRepository(catRepo.pool)
+	idSvc := identity.NewService(idRepo, identity.WithBcryptCost(4))
+	defer idSvc.Close()
+
+	allowTC := true
+	if _, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
+		Username:         "viewer",
+		Password:         "viewer-pass-1",
+		Role:             identity.RoleUser,
+		AllowTranscode:   &allowTC,
+		AllowedLibraries: []int64{1},
+	}); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	tok, principal, err := idSvc.Authenticate(ctx, "viewer", "viewer-pass-1", "Infuse", "dev-1", "emby", time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate: %v", err)
+	}
 
 	adapter := NewAdapter(Config{
 		ServerName: "Goby",

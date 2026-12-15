@@ -6,23 +6,13 @@ import (
 	"time"
 )
 
-type fakeRetentionStore struct {
-	*MemoryStore
-	prunedCutoffs []time.Time
-}
-
-func (f *fakeRetentionStore) PruneRetention(_ context.Context, cutoff time.Time) (int64, error) {
-	f.prunedCutoffs = append(f.prunedCutoffs, cutoff)
-	return 0, nil
-}
-
 func TestRetentionWindowDefaultAndCustom(t *testing.T) {
-	svcDefault := NewService(NewMemoryStore(), Config{})
+	svcDefault := NewService(nil, Config{})
 	if got := svcDefault.retentionWindow(); got != 90*24*time.Hour {
 		t.Fatalf("default retentionWindow = %v, want 90d", got)
 	}
 
-	svcCustom := NewService(NewMemoryStore(), Config{RetentionDays: 30})
+	svcCustom := NewService(nil, Config{RetentionDays: 30})
 	if got := svcCustom.retentionWindow(); got != 30*24*time.Hour {
 		t.Fatalf("custom retentionWindow = %v, want 30d", got)
 	}

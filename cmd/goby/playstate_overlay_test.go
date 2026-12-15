@@ -10,7 +10,7 @@ import (
 
 func TestPlaystateCatalogOverlayAdapterZeroAllocAndParity(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0).UTC()
-	psSvc := playstate.NewService(playstate.NewMemoryStore(), playstate.Config{
+	psSvc := playstate.NewService(nil, playstate.Config{
 		NodeID: "adapter-test",
 		Now:    func() time.Time { return now },
 	})

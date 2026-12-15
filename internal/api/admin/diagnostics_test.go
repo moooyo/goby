@@ -19,6 +19,7 @@ import (
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/jobs"
+	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 )
 
 type stubMediaDiagnosticsAdmin struct {
@@ -108,7 +109,7 @@ func setupMediaDiagnosticsEnv(t *testing.T, diag adminapi.MediaDiagnosticsAdmin)
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	nowFn := func() time.Time { return now }
 
-	idSvc := identity.NewService(identity.NewMemoryRepository(),
+	idSvc := identity.NewService(identity.NewPGRepository(pgtest.Open(t)),
 		identity.WithBcryptCost(bcrypt.MinCost),
 		identity.WithClock(nowFn),
 	)

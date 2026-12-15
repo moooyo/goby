@@ -524,7 +524,7 @@ func TestRFCv6FacadePolicyClampOwnershipClaimsConcurrencyAndErrors(t *testing.T)
 			ItemSummary: catalog.ItemSummary{ID: itemID, LibraryID: 1, Kind: catalog.KindMovie, DurationMS: 600_000},
 			Versions:    []catalog.MediaVersion{{ID: 22, ItemID: itemID, Label: "1080p", IsDefault: true, Assets: []catalog.MediaAsset{assetH264}}},
 		}
-		ps := playstate.NewService(playstate.NewMemoryStore(), playstate.Config{NodeID: "test"})
+		ps := playstate.NewService(nil, playstate.Config{NodeID: "test"})
 		if _, err := ps.AdmitPlayback(ctx, playstate.AdmitPlaybackRequest{
 			PlaybackID:        9001,
 			AuthSessionID:     55,

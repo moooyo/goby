@@ -25,6 +25,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
+	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
@@ -48,24 +49,7 @@ func TestEmbyEndToEndPlaybackBrowseAndPlaystate(t *testing.T) {
 	now := time.Date(2026, 12, 9, 18, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
 
-	// 1. Identity service with regular user (allowed libraries 1 & 2) and restricted library 3.
-	idRepo := identity.NewMemoryRepository()
-	idSvc := identity.NewService(idRepo, identity.WithBcryptCost(4), identity.WithClock(clock))
-	defer func() { _ = idSvc.Close() }()
-
-	allowTranscode := true
-	user, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
-		Username:         "alice",
-		Password:         "secret123",
-		Role:             identity.RoleUser,
-		AllowTranscode:   &allowTranscode,
-		AllowedLibraries: []int64{1, 2},
-	})
-	if err != nil {
-		t.Fatalf("CreateUser: %v", err)
-	}
-
-	// 2. Blob store (poster PNG + external WebVTT subtitle).
+	// 1. Blob store (poster PNG + external WebVTT subtitle).
 	blobStore := blob.NewMemoryStore(blob.WithClock(clock))
 	posterPNG := []byte{
 		0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n',
@@ -274,8 +258,25 @@ func TestEmbyEndToEndPlaybackBrowseAndPlaystate(t *testing.T) {
 		t.Fatalf("RefreshAll: %v", err)
 	}
 
+	// 4b. Identity service with regular user (allowed libraries 1 & 2) and restricted library 3.
+	idRepo := identity.NewPGRepository(catRepo.pool)
+	idSvc := identity.NewService(idRepo, identity.WithBcryptCost(4), identity.WithClock(clock))
+	defer func() { _ = idSvc.Close() }()
+
+	allowTranscode := true
+	user, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
+		Username:         "alice",
+		Password:         "secret123",
+		Role:             identity.RoleUser,
+		AllowTranscode:   &allowTranscode,
+		AllowedLibraries: []int64{1, 2},
+	})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+
 	// 5. Playstate service with synchronous write-through hook wired to catalog.ApplyPlaystate.
-	psStore := playstate.NewMemoryStore()
+	psStore := playstate.NewPGStore(catRepo.pool)
 	psSvc := playstate.NewService(psStore, playstate.Config{
 		NodeID:        "node-1",
 		FlushInterval: time.Hour,
@@ -289,7 +290,15 @@ func TestEmbyEndToEndPlaybackBrowseAndPlaystate(t *testing.T) {
 			Favorite:       st.Favorite,
 			LastPlayedUnix: st.LastPlayedUnix,
 		}
-		catRepo.upsertUserState(st.UserID, st.ItemID, sum)
+		if st.PartialProgress {
+			_ = psStore.UpsertProgressBatch(ctx, []playstate.ProgressDelta{{
+				UserID:         st.UserID,
+				ItemID:         st.ItemID,
+				PlaybackID:     st.ActivePlaybackID,
+				PositionMS:     st.PositionMS,
+				LastPlayedUnix: st.LastPlayedUnix,
+			}})
+		}
 		catSvc.ApplyPlaystate(st.UserID, st.ItemID, sum)
 	})
 
@@ -895,31 +904,6 @@ func TestEmbySubtitleStreamingAndRealClientCompat(t *testing.T) {
 	now := time.Date(2026, 12, 9, 20, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
 
-	idRepo := identity.NewMemoryRepository()
-	idSvc := identity.NewService(idRepo, identity.WithBcryptCost(4), identity.WithClock(clock))
-	defer func() { _ = idSvc.Close() }()
-
-	allowTranscode := true
-	user, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
-		Username:         "viewer",
-		Password:         "pass1234",
-		Role:             identity.RoleUser,
-		AllowTranscode:   &allowTranscode,
-		AllowedLibraries: []int64{1},
-	})
-	if err != nil {
-		t.Fatalf("CreateUser viewer: %v", err)
-	}
-	otherUser, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
-		Username:         "other",
-		Password:         "pass1234",
-		Role:             identity.RoleUser,
-		AllowedLibraries: []int64{1},
-	})
-	if err != nil {
-		t.Fatalf("CreateUser other: %v", err)
-	}
-
 	blobStore := blob.NewMemoryStore(blob.WithClock(clock))
 	rawSRT := []byte("1\r\n00:00:01,500 --> 00:00:03,750\r\n你好，世界！\r\n\r\n2\r\n00:00:05,000 --> 00:00:07,200\r\nSecond line\r\n")
 	srtKey, _, err := blobStore.Put(ctx, bytes.NewReader(rawSRT))
@@ -1052,6 +1036,31 @@ func TestEmbySubtitleStreamingAndRealClientCompat(t *testing.T) {
 	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
 	if err := catSvc.RefreshAll(ctx); err != nil {
 		t.Fatalf("RefreshAll: %v", err)
+	}
+
+	idRepo := identity.NewPGRepository(catRepo.pool)
+	idSvc := identity.NewService(idRepo, identity.WithBcryptCost(4), identity.WithClock(clock))
+	defer func() { _ = idSvc.Close() }()
+
+	allowTranscode := true
+	user, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
+		Username:         "viewer",
+		Password:         "pass1234",
+		Role:             identity.RoleUser,
+		AllowTranscode:   &allowTranscode,
+		AllowedLibraries: []int64{1},
+	})
+	if err != nil {
+		t.Fatalf("CreateUser viewer: %v", err)
+	}
+	otherUser, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
+		Username:         "other",
+		Password:         "pass1234",
+		Role:             identity.RoleUser,
+		AllowedLibraries: []int64{1},
+	})
+	if err != nil {
+		t.Fatalf("CreateUser other: %v", err)
 	}
 
 	signer, err := ticket.NewSigner(ticket.KeyRing{
@@ -1601,27 +1610,6 @@ func TestEmbyPlaybackInfoRegistersStructuredTranscodeSpec(t *testing.T) {
 	now := time.Date(2026, 12, 9, 20, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
 
-	idRepo := identity.NewMemoryRepository()
-	idSvc := identity.NewService(idRepo, identity.WithBcryptCost(4), identity.WithClock(clock))
-	defer func() { _ = idSvc.Close() }()
-
-	allowTranscode := true
-	user, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
-		Username:         "bob",
-		Password:         "secret123",
-		Role:             identity.RoleUser,
-		AllowTranscode:   &allowTranscode,
-		AllowedLibraries: []int64{1},
-	})
-	if err != nil {
-		t.Fatalf("CreateUser: %v", err)
-	}
-	tok, _, err := idSvc.Authenticate(ctx, "bob", "secret123", "TestClient", "dev-spec", "127.0.0.1", time.Hour)
-	if err != nil {
-		t.Fatalf("Authenticate: %v", err)
-	}
-	_ = user
-
 	const (
 		itemID  int64 = 700
 		assetID int64 = 7001
@@ -1710,6 +1698,27 @@ func TestEmbyPlaybackInfoRegistersStructuredTranscodeSpec(t *testing.T) {
 	if err := catSvc.RefreshAll(ctx); err != nil {
 		t.Fatalf("catSvc.RefreshAll: %v", err)
 	}
+
+	idRepo := identity.NewPGRepository(catRepo.pool)
+	idSvc := identity.NewService(idRepo, identity.WithBcryptCost(4), identity.WithClock(clock))
+	defer func() { _ = idSvc.Close() }()
+
+	allowTranscode := true
+	user, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
+		Username:         "bob",
+		Password:         "secret123",
+		Role:             identity.RoleUser,
+		AllowTranscode:   &allowTranscode,
+		AllowedLibraries: []int64{1},
+	})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	tok, _, err := idSvc.Authenticate(ctx, "bob", "secret123", "TestClient", "dev-spec", "127.0.0.1", time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate: %v", err)
+	}
+	_ = user
 
 	signer, err := ticket.NewSigner(ticket.KeyRing{
 		ActiveEpoch: 1,
@@ -1816,25 +1825,6 @@ func TestEmbyPlaybackInfoServerVideoCodecsAndInterlaced(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 
-	idSvc := identity.NewService(identity.NewMemoryRepository(), identity.WithBcryptCost(4))
-	defer func() { _ = idSvc.Close() }()
-
-	allowTC := true
-	_, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
-		Username:         "embyuser",
-		Password:         "secret123",
-		Role:             identity.RoleUser,
-		AllowTranscode:   &allowTC,
-		AllowedLibraries: []int64{1},
-	})
-	if err != nil {
-		t.Fatalf("CreateUser: %v", err)
-	}
-	tok, _, err := idSvc.Authenticate(ctx, "embyuser", "secret123", "EmbyWeb", "dev1", "emby", time.Hour)
-	if err != nil {
-		t.Fatalf("Authenticate: %v", err)
-	}
-
 	const itemID int64 = 5501
 	const assetID int64 = 6501
 	catRepo := &testCatalogRepo{
@@ -1865,6 +1855,24 @@ func TestEmbyPlaybackInfoServerVideoCodecsAndInterlaced(t *testing.T) {
 	catSvc := catalog.NewService(catalog.NewIndex(catalog.IndexConfig{MaxMemoryBytes: 8 << 20}), catRepo)
 	if err := catSvc.RefreshAll(ctx); err != nil {
 		t.Fatalf("RefreshAll: %v", err)
+	}
+
+	idSvc := identity.NewService(identity.NewPGRepository(catRepo.pool), identity.WithBcryptCost(4))
+	defer func() { _ = idSvc.Close() }()
+
+	allowTC := true
+	if _, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
+		Username:         "embyuser",
+		Password:         "secret123",
+		Role:             identity.RoleUser,
+		AllowTranscode:   &allowTC,
+		AllowedLibraries: []int64{1},
+	}); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	tok, _, err := idSvc.Authenticate(ctx, "embyuser", "secret123", "EmbyWeb", "dev1", "emby", time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate: %v", err)
 	}
 
 	signer, err := ticket.NewSigner(ticket.KeyRing{ActiveEpoch: 1, Keys: map[uint32][]byte{1: bytes.Repeat([]byte("e"), 32)}})
@@ -1908,7 +1916,45 @@ func TestEmbyRemoteControlOwnershipAndImageAuthorization(t *testing.T) {
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	nowFn := func() time.Time { return now }
 
-	idRepo := identity.NewMemoryRepository()
+	blobStore := blob.NewMemoryStore()
+	pubPoster := []byte("\x89PNG\r\n\x1a\npublic-poster")
+	privPoster := []byte("\x89PNG\r\n\x1a\nprivate-poster")
+	pubPosterKey, _, err := blobStore.Put(ctx, bytes.NewReader(pubPoster))
+	if err != nil {
+		t.Fatalf("Put(pubPoster): %v", err)
+	}
+	privPosterKey, _, err := blobStore.Put(ctx, bytes.NewReader(privPoster))
+	if err != nil {
+		t.Fatalf("Put(privPoster): %v", err)
+	}
+
+	const (
+		pubItemID  int64 = 1001
+		privItemID int64 = 2002
+	)
+	catRepo := &testCatalogRepo{
+		shards: map[int64]testLibraryData{
+			1: {
+				Library: catalog.LibraryView{ID: 1, Name: "Public Movies", Kind: catalog.LibraryKindMovie, ItemCount: 1},
+				Items: []catalog.ItemSummary{
+					{ID: pubItemID, LibraryID: 1, Kind: catalog.KindMovie, Title: "Public Film", SortTitle: "Public Film", PosterBlobKey: pubPosterKey},
+				},
+			},
+			2: {
+				Library: catalog.LibraryView{ID: 2, Name: "Bob Private", Kind: catalog.LibraryKindMovie, ItemCount: 1},
+				Items: []catalog.ItemSummary{
+					{ID: privItemID, LibraryID: 2, Kind: catalog.KindMovie, Title: "Private Film", SortTitle: "Private Film", PosterBlobKey: privPosterKey},
+				},
+			},
+		},
+	}
+	catRepo.initPG(t)
+	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
+	if err := catSvc.RefreshAll(ctx); err != nil {
+		t.Fatalf("RefreshAll: %v", err)
+	}
+
+	idRepo := identity.NewPGRepository(catRepo.pool)
 	idSvc := identity.NewService(idRepo, identity.WithBcryptCost(4), identity.WithClock(nowFn))
 	defer func() { _ = idSvc.Close() }()
 
@@ -1955,45 +2001,7 @@ func TestEmbyRemoteControlOwnershipAndImageAuthorization(t *testing.T) {
 		t.Fatalf("Authenticate(admin): %v", err)
 	}
 
-	blobStore := blob.NewMemoryStore()
-	pubPoster := []byte("\x89PNG\r\n\x1a\npublic-poster")
-	privPoster := []byte("\x89PNG\r\n\x1a\nprivate-poster")
-	pubPosterKey, _, err := blobStore.Put(ctx, bytes.NewReader(pubPoster))
-	if err != nil {
-		t.Fatalf("Put(pubPoster): %v", err)
-	}
-	privPosterKey, _, err := blobStore.Put(ctx, bytes.NewReader(privPoster))
-	if err != nil {
-		t.Fatalf("Put(privPoster): %v", err)
-	}
-
-	const (
-		pubItemID  int64 = 1001
-		privItemID int64 = 2002
-	)
-	catRepo := &testCatalogRepo{
-		shards: map[int64]testLibraryData{
-			1: {
-				Library: catalog.LibraryView{ID: 1, Name: "Public Movies", Kind: catalog.LibraryKindMovie, ItemCount: 1},
-				Items: []catalog.ItemSummary{
-					{ID: pubItemID, LibraryID: 1, Kind: catalog.KindMovie, Title: "Public Film", SortTitle: "Public Film", PosterBlobKey: pubPosterKey},
-				},
-			},
-			2: {
-				Library: catalog.LibraryView{ID: 2, Name: "Bob Private", Kind: catalog.LibraryKindMovie, ItemCount: 1},
-				Items: []catalog.ItemSummary{
-					{ID: privItemID, LibraryID: 2, Kind: catalog.KindMovie, Title: "Private Film", SortTitle: "Private Film", PosterBlobKey: privPosterKey},
-				},
-			},
-		},
-	}
-	catRepo.initPG(t)
-	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
-	if err := catSvc.RefreshAll(ctx); err != nil {
-		t.Fatalf("RefreshAll: %v", err)
-	}
-
-	psSvc := playstate.NewService(playstate.NewMemoryStore(), playstate.Config{NodeID: "emby-authz-node"})
+	psSvc := playstate.NewService(playstate.NewPGStore(catRepo.pool), playstate.Config{NodeID: "emby-authz-node"})
 	signer, err := ticket.NewSigner(ticket.KeyRing{
 		ActiveEpoch: 1,
 		Keys:        map[uint32][]byte{1: []byte("0123456789abcdef0123456789abcdef")},
@@ -2110,20 +2118,6 @@ func TestEmbyBlobTicketPreAuthNoIdentityLookupAndNilIdentityFailClosed(t *testin
 	ctx := context.Background()
 	now := time.Unix(1_730_000_000, 0).UTC()
 
-	baseRepo := identity.NewMemoryRepository()
-	countRepo := &countingIdentityRepo{Repository: baseRepo}
-	idSvc := identity.NewService(countRepo, identity.WithClock(func() time.Time { return now }))
-
-	user, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
-		Username:         "viewer",
-		Password:         "viewer-pass",
-		Role:             identity.RoleUser,
-		AllowedLibraries: []int64{1},
-	})
-	if err != nil {
-		t.Fatalf("CreateUser: %v", err)
-	}
-
 	blobStore := blob.NewMemoryStore()
 	posterKey, _, err := blobStore.Put(ctx, bytes.NewReader([]byte("\xff\xd8\xff\xe0poster")))
 	if err != nil {
@@ -2179,6 +2173,21 @@ func TestEmbyBlobTicketPreAuthNoIdentityLookupAndNilIdentityFailClosed(t *testin
 	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
 	if err := catSvc.RefreshAll(ctx); err != nil {
 		t.Fatalf("RefreshAll: %v", err)
+	}
+
+	baseRepo := identity.NewPGRepository(catRepo.pool)
+	countRepo := &countingIdentityRepo{Repository: baseRepo}
+	idSvc := identity.NewService(countRepo, identity.WithClock(func() time.Time { return now }))
+	defer func() { _ = idSvc.Close() }()
+
+	user, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
+		Username:         "viewer",
+		Password:         "viewer-pass",
+		Role:             identity.RoleUser,
+		AllowedLibraries: []int64{1},
+	})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
 	}
 
 	ring, err := ticket.ParseKeyRing("", strings.Repeat("e", 32))
@@ -2271,20 +2280,6 @@ func TestEmbyBlobTicketPreAuthNoCatalogLookupAndCrossObjectReplay(t *testing.T) 
 	ctx := context.Background()
 	now := time.Unix(1_730_000_000, 0).UTC()
 
-	baseIDRepo := identity.NewMemoryRepository()
-	countIDRepo := &countingIdentityRepo{Repository: baseIDRepo}
-	idSvc := identity.NewService(countIDRepo, identity.WithClock(func() time.Time { return now }))
-
-	user, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
-		Username:         "viewer",
-		Password:         "viewer-pass",
-		Role:             identity.RoleUser,
-		AllowedLibraries: []int64{1},
-	})
-	if err != nil {
-		t.Fatalf("CreateUser: %v", err)
-	}
-
 	blobStore := blob.NewMemoryStore()
 	posterAKey, _, err := blobStore.Put(ctx, bytes.NewReader([]byte("\xff\xd8\xff\xe0poster-a")))
 	if err != nil {
@@ -2352,6 +2347,21 @@ func TestEmbyBlobTicketPreAuthNoCatalogLookupAndCrossObjectReplay(t *testing.T) 
 	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), countCatRepo)
 	if err := catSvc.RefreshAll(ctx); err != nil {
 		t.Fatalf("RefreshAll: %v", err)
+	}
+
+	baseIDRepo := identity.NewPGRepository(baseCatRepo.pool)
+	countIDRepo := &countingIdentityRepo{Repository: baseIDRepo}
+	idSvc := identity.NewService(countIDRepo, identity.WithClock(func() time.Time { return now }))
+	defer func() { _ = idSvc.Close() }()
+
+	user, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
+		Username:         "viewer",
+		Password:         "viewer-pass",
+		Role:             identity.RoleUser,
+		AllowedLibraries: []int64{1},
+	})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
 	}
 
 	ring, err := ticket.ParseKeyRing("", strings.Repeat("k", 32))
@@ -2481,21 +2491,6 @@ func TestEmbyBaseItemChaptersExcludeNonChapterMarkers(t *testing.T) {
 	ctx := context.Background()
 	now := time.Unix(1_730_000_000, 0).UTC()
 
-	idSvc := identity.NewService(identity.NewMemoryRepository(), identity.WithClock(func() time.Time { return now }))
-	user, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
-		Username:         "chapterviewer",
-		Password:         "chapter-pass",
-		Role:             identity.RoleUser,
-		AllowedLibraries: []int64{1},
-	})
-	if err != nil {
-		t.Fatalf("CreateUser: %v", err)
-	}
-	tok, _, err := idSvc.Authenticate(ctx, "chapterviewer", "chapter-pass", "TestClient", "dev1", "emby", time.Hour)
-	if err != nil {
-		t.Fatalf("Authenticate: %v", err)
-	}
-
 	const (
 		mixedItemID    int64 = 501
 		segmentsOnlyID int64 = 502
@@ -2534,6 +2529,22 @@ func TestEmbyBaseItemChaptersExcludeNonChapterMarkers(t *testing.T) {
 	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
 	if err := catSvc.RefreshAll(ctx); err != nil {
 		t.Fatalf("RefreshAll: %v", err)
+	}
+
+	idSvc := identity.NewService(identity.NewPGRepository(catRepo.pool), identity.WithClock(func() time.Time { return now }))
+	defer func() { _ = idSvc.Close() }()
+	user, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
+		Username:         "chapterviewer",
+		Password:         "chapter-pass",
+		Role:             identity.RoleUser,
+		AllowedLibraries: []int64{1},
+	})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	tok, _, err := idSvc.Authenticate(ctx, "chapterviewer", "chapter-pass", "TestClient", "dev1", "emby", time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate: %v", err)
 	}
 
 	adapter := NewAdapter(Config{
@@ -2712,24 +2723,6 @@ func TestEmbyProjectItemsBatchGetDetailsAndLongTailDeN1(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
 
-	idRepo := identity.NewMemoryRepository()
-	idSvc := identity.NewService(idRepo, identity.WithBcryptCost(4), identity.WithClock(func() time.Time { return now }))
-	defer func() { _ = idSvc.Close() }()
-
-	user, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
-		Username:         "viewer",
-		Password:         "secret123",
-		Role:             identity.RoleUser,
-		AllowedLibraries: []int64{1},
-	})
-	if err != nil {
-		t.Fatalf("CreateUser: %v", err)
-	}
-	token, _, err := idSvc.Authenticate(ctx, "viewer", "secret123", "EmbyWeb", "dev1", "emby", time.Hour)
-	if err != nil {
-		t.Fatalf("Authenticate: %v", err)
-	}
-
 	// Build 10,250 items (> old 10,000 cap); items 10,201..10,250 have year=2025 and genre="Action".
 	const totalItems = 10250
 	items := make([]catalog.ItemSummary, totalItems)
@@ -2782,13 +2775,31 @@ func TestEmbyProjectItemsBatchGetDetailsAndLongTailDeN1(t *testing.T) {
 		details: details,
 	}
 
-	userHex := idcodec.EncodeHex32(user.ID)
-	lib1Hex := idcodec.EncodeHex32(1)
-
 	// 1. LongTail-capable repo (production PostgreSQL path):
 	//    - projectItems with Fields=Overview,Genres,People,MediaSources issues 1 batch GetDetails call (0 serial GetItemDetail calls!)
 	//    - Genres=Action&Years=2025 routes through QueryLongTail with 0 N+1 and finds all 50 items beyond index 10,000!
 	baseRepo.initPG(t)
+
+	idRepo := identity.NewPGRepository(baseRepo.pool)
+	idSvc := identity.NewService(idRepo, identity.WithBcryptCost(4), identity.WithClock(func() time.Time { return now }))
+	defer func() { _ = idSvc.Close() }()
+
+	user, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
+		Username:         "viewer",
+		Password:         "secret123",
+		Role:             identity.RoleUser,
+		AllowedLibraries: []int64{1},
+	})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	token, _, err := idSvc.Authenticate(ctx, "viewer", "secret123", "EmbyWeb", "dev1", "emby", time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate: %v", err)
+	}
+	userHex := idcodec.EncodeHex32(user.ID)
+	lib1Hex := idcodec.EncodeHex32(1)
+
 	ltRepo := &batchLongTailCatalogRepo{testCatalogRepo: baseRepo, supportsLongTail: true}
 	ltCatSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), ltRepo)
 	if err := ltCatSvc.RefreshAll(ctx); err != nil {
@@ -2924,24 +2935,6 @@ func TestEmbyRFCv6E1AndE2DeviceProfileAndPlaybackInfo(t *testing.T) {
 		}
 	})
 
-	idSvc := identity.NewService(identity.NewMemoryRepository(), identity.WithBcryptCost(4))
-	defer func() { _ = idSvc.Close() }()
-
-	allowTC := true
-	if _, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
-		Username:         "rfc6user",
-		Password:         "secret123",
-		Role:             identity.RoleUser,
-		AllowTranscode:   &allowTC,
-		AllowedLibraries: []int64{1},
-	}); err != nil {
-		t.Fatalf("CreateUser: %v", err)
-	}
-	tok, _, err := idSvc.Authenticate(ctx, "rfc6user", "secret123", "EmbyClient", "dev-rfc6", "emby", time.Hour)
-	if err != nil {
-		t.Fatalf("Authenticate: %v", err)
-	}
-
 	const (
 		itemOrderA int64 = 7101
 		itemOrderB int64 = 7102
@@ -2996,6 +2989,24 @@ func TestEmbyRFCv6E1AndE2DeviceProfileAndPlaybackInfo(t *testing.T) {
 	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
 	if err := catSvc.RefreshAll(ctx); err != nil {
 		t.Fatalf("RefreshAll: %v", err)
+	}
+
+	idSvc := identity.NewService(identity.NewPGRepository(catRepo.pool), identity.WithBcryptCost(4))
+	defer func() { _ = idSvc.Close() }()
+
+	allowTC := true
+	if _, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
+		Username:         "rfc6user",
+		Password:         "secret123",
+		Role:             identity.RoleUser,
+		AllowTranscode:   &allowTC,
+		AllowedLibraries: []int64{1},
+	}); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	tok, _, err := idSvc.Authenticate(ctx, "rfc6user", "secret123", "EmbyClient", "dev-rfc6", "emby", time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate: %v", err)
 	}
 
 	signer, err := ticket.NewSigner(ticket.KeyRing{ActiveEpoch: 1, Keys: map[uint32][]byte{1: bytes.Repeat([]byte("r"), 32)}})
@@ -3251,7 +3262,8 @@ func makeTestAVCC() []byte {
 
 func TestEmbyJSONBodySizeLimit(t *testing.T) {
 	ctx := context.Background()
-	idSvc := identity.NewService(identity.NewMemoryRepository(), identity.WithBcryptCost(4))
+	pool := pgtest.Open(t)
+	idSvc := identity.NewService(identity.NewPGRepository(pool), identity.WithBcryptCost(4))
 	defer func() { _ = idSvc.Close() }()
 
 	_, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
@@ -3267,7 +3279,7 @@ func TestEmbyJSONBodySizeLimit(t *testing.T) {
 		ServerID:   "srv-limit",
 		ServerName: "LimitTest",
 		Identity:   idSvc,
-		Playstate:  playstate.NewService(playstate.NewMemoryStore(), playstate.Config{}),
+		Playstate:  playstate.NewService(playstate.NewPGStore(pool), playstate.Config{}),
 	})
 	ts := httptest.NewServer(adapter.Handler())
 	defer ts.Close()
