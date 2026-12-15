@@ -40,6 +40,9 @@ test('formatVersionOptionLabel includes label, resolution, codec, and bitrate', 
     item_id: 42,
     label: '4K HDR REMUX',
     is_default: true,
+    edition_key: '',
+    edition_revision: 0,
+    can_undo_edition: false,
     assets: [
       {
         id: 101,

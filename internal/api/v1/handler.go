@@ -2,14 +2,13 @@ package apiv1
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/moooyo/goby/internal/api/httpedge"
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/collections"
 	"github.com/moooyo/goby/internal/core/identity"
@@ -17,10 +16,6 @@ import (
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
-)
-
-const (
-	maxJSONBodyBytes = 1 << 20 // 1 MiB
 )
 
 // Config wires protocol-neutral core services into the native /api/v1 HTTP edge.
@@ -251,15 +246,7 @@ func (h *Handler) withAdmin(next authedHandler) http.HandlerFunc {
 }
 
 func extractBearerToken(authHeader string) (string, bool) {
-	authHeader = strings.TrimSpace(authHeader)
-	if len(authHeader) < 7 || !strings.EqualFold(authHeader[:7], "Bearer ") {
-		return "", false
-	}
-	tok := strings.TrimSpace(authHeader[7:])
-	if tok == "" {
-		return "", false
-	}
-	return tok, true
+	return httpedge.ExtractBearerToken(authHeader)
 }
 
 func userAccessFromPrincipal(p identity.Principal) catalog.UserAccess {
@@ -280,62 +267,25 @@ func userAccessFromPrincipal(p identity.Principal) catalog.UserAccess {
 	return access
 }
 
-type apiErrorEnvelope struct {
-	Error apiErrorDetail `json:"error"`
-}
-
-type apiErrorDetail struct {
-	Code    string `json:"code"`
-	Message string `json:"message"`
-}
+type (
+	apiErrorEnvelope = httpedge.ErrorEnvelope
+	apiErrorDetail   = httpedge.ErrorDetail
+)
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
-	data, err := json.Marshal(payload)
-	if err != nil {
-		http.Error(w, `{"error":{"code":"internal_error","message":"failed to encode response"}}`, http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(status)
-	_, _ = w.Write(data)
+	httpedge.WriteJSON(w, status, payload)
 }
 
 func writeError(w http.ResponseWriter, status int, code, message string) {
-	writeJSON(w, status, apiErrorEnvelope{
-		Error: apiErrorDetail{
-			Code:    code,
-			Message: message,
-		},
-	})
+	httpedge.WriteError(w, status, code, message)
 }
 
 func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any, allowEmpty bool) error {
-	if r.Body == nil {
-		if allowEmpty {
-			return nil
-		}
-		return io.EOF
-	}
-	limited := http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
-	raw, err := io.ReadAll(limited)
-	if err != nil {
-		return err
-	}
-	if len(strings.TrimSpace(string(raw))) == 0 {
-		if allowEmpty {
-			return nil
-		}
-		return io.EOF
-	}
-	return json.Unmarshal(raw, dst)
+	return httpedge.DecodeJSONBody(w, r, dst, allowEmpty)
 }
 
 func parsePositiveID(raw string) (int64, bool) {
-	id, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
-	if err != nil || id <= 0 {
-		return 0, false
-	}
-	return id, true
+	return httpedge.ParsePositiveID(raw)
 }
 
 func parseIntQuery(r *http.Request, name string, defaultVal, minVal, maxVal int) (int, bool) {

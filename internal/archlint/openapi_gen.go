@@ -31,6 +31,73 @@ func DefaultOpenAPITargets() []OpenAPITarget {
 	}
 }
 
+// OpenAPISchemaInfo summarizes the flattened object properties and required
+// field names of a top-level components.schemas entry (resolving allOf refs).
+type OpenAPISchemaInfo struct {
+	IsObject   bool
+	Properties map[string]bool
+	Required   map[string]bool
+}
+
+// ParseOpenAPISchemas parses an OpenAPI 3.1 YAML specification and returns
+// flattened property and required-field sets for every components.schemas entry.
+func ParseOpenAPISchemas(rawYAML []byte) (map[string]OpenAPISchemaInfo, error) {
+	doc, err := parseYAML(rawYAML)
+	if err != nil {
+		return nil, err
+	}
+	if doc == nil || doc.kind != yamlMap {
+		return nil, fmt.Errorf("expected top-level YAML mapping")
+	}
+	schemas := doc.getPath("components", "schemas")
+	if schemas == nil || schemas.kind != yamlMap {
+		return map[string]OpenAPISchemaInfo{}, nil
+	}
+
+	out := make(map[string]OpenAPISchemaInfo, len(schemas.entries))
+	for _, entry := range schemas.entries {
+		info := OpenAPISchemaInfo{
+			Properties: make(map[string]bool),
+			Required:   make(map[string]bool),
+		}
+		collectSchemaFields(doc, entry.val, &info, 0)
+		if entry.val != nil && entry.val.kind == yamlMap && entry.val.getString("type") == "object" {
+			info.IsObject = true
+		}
+		if len(info.Properties) > 0 {
+			info.IsObject = true
+		}
+		out[entry.key] = info
+	}
+	return out, nil
+}
+
+func collectSchemaFields(doc, node *yamlNode, dst *OpenAPISchemaInfo, depth int) {
+	if node == nil || node.kind != yamlMap || depth > 8 {
+		return
+	}
+	if node.getString("$ref") != "" {
+		resolved := resolveDocRef(doc, node)
+		if resolved != node {
+			collectSchemaFields(doc, resolved, dst, depth+1)
+		}
+		return
+	}
+	if allOf := node.get("allOf"); allOf != nil && allOf.kind == yamlSeq {
+		for _, sub := range allOf.items {
+			collectSchemaFields(doc, sub, dst, depth+1)
+		}
+	}
+	if props := node.get("properties"); props != nil && props.kind == yamlMap {
+		for _, prop := range props.entries {
+			dst.Properties[prop.key] = true
+		}
+	}
+	for req := range requiredSet(node.get("required")) {
+		dst.Required[req] = true
+	}
+}
+
 // GenerateTypeScriptFromOpenAPI parses an OpenAPI 3.1 YAML specification using pure Go stdlib
 // and emits deterministic, strictly typed TypeScript definitions for all components.schemas
 // plus typed Operations and Routes maps derived from paths.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"net/http"
 	"net/url"
@@ -83,9 +84,9 @@ type TMDBConfig struct {
 	BreakerCooldown time.Duration
 }
 
-// TMDBScraper implements Scraper against The Movie Database (TMDB) v3 REST API
-// using pure Go stdlib networking with strict SSRF dialing, response size, rate
-// limit, circuit breaker, bounded retry, and timeout bounds.
+// TMDBScraper implements ArtworkMetadataProvider against The Movie Database
+// (TMDB) v3 REST API using pure Go stdlib networking with strict SSRF dialing,
+// response size, rate limit, circuit breaker, bounded retry, and timeout bounds.
 type TMDBScraper struct {
 	apiKey                  string
 	useBearer               bool
@@ -102,7 +103,10 @@ type TMDBScraper struct {
 	transientRetryBaseDelay time.Duration
 }
 
-var _ Scraper = (*TMDBScraper)(nil)
+var (
+	_ MetadataProvider        = (*TMDBScraper)(nil)
+	_ ArtworkMetadataProvider = (*TMDBScraper)(nil)
+)
 
 // NewTMDBScraper constructs a built-in TMDB metadata scraper.
 func NewTMDBScraper(cfg TMDBConfig) (*TMDBScraper, error) {
@@ -190,21 +194,176 @@ func NewTMDBScraper(cfg TMDBConfig) (*TMDBScraper, error) {
 	}, nil
 }
 
-// Name returns the built-in scraper identifier "tmdb".
+// Name returns the built-in provider identifier "tmdb".
 func (s *TMDBScraper) Name() string {
 	return "tmdb"
 }
 
-func (s *TMDBScraper) asMetadataProvider() MetadataProvider {
-	return NewTMDBProviderAdapter(s)
+// Search queries TMDB's search API and maps results to protocol-neutral ProviderCandidates.
+func (s *TMDBScraper) Search(ctx context.Context, req ProviderSearchRequest) ([]ProviderCandidate, error) {
+	if s == nil {
+		return nil, errors.New("metadata: nil tmdb provider")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	query := strings.TrimSpace(req.Query)
+	if query == "" {
+		return nil, errors.New("metadata: tmdb search query is required")
+	}
+
+	lang := strings.TrimSpace(req.Language)
+	if lang == "" {
+		lang = s.language
+	}
+
+	rawKind := strings.ToLower(strings.TrimSpace(req.Kind))
+	var (
+		endpoint    string
+		defaultKind string
+		params      = url.Values{}
+	)
+	params.Set("query", query)
+	params.Set("language", lang)
+
+	switch rawKind {
+	case metacodec.KindMovie:
+		endpoint = "/search/movie"
+		defaultKind = metacodec.KindMovie
+		if req.Year > 0 {
+			params.Set("year", strconv.Itoa(req.Year))
+		}
+	case metacodec.KindSeries, "tv", "tvshow", "show", metacodec.KindSeason, metacodec.KindEpisode:
+		endpoint = "/search/tv"
+		defaultKind = metacodec.KindSeries
+		if req.Year > 0 {
+			params.Set("first_air_date_year", strconv.Itoa(req.Year))
+		}
+	case "":
+		endpoint = "/search/multi"
+	default:
+		return nil, fmt.Errorf("tmdb: unsupported search kind %q", req.Kind)
+	}
+
+	var resp tmdbSearchResponse
+	if err := s.doJSON(ctx, endpoint, params, &resp); err != nil {
+		return nil, err
+	}
+
+	candidates := make([]ProviderCandidate, 0, min(len(resp.Results), maxTMDBSearchCandidates))
+	for i, r := range resp.Results {
+		if len(candidates) >= maxTMDBSearchCandidates {
+			break
+		}
+		if r.ID <= 0 {
+			continue
+		}
+
+		kind := defaultKind
+		if kind == "" {
+			switch strings.ToLower(strings.TrimSpace(r.MediaType)) {
+			case "movie":
+				kind = metacodec.KindMovie
+			case "tv":
+				kind = metacodec.KindSeries
+			case "":
+				if strings.TrimSpace(r.Title) != "" || strings.TrimSpace(r.ReleaseDate) != "" {
+					kind = metacodec.KindMovie
+				} else if strings.TrimSpace(r.Name) != "" || strings.TrimSpace(r.FirstAirDate) != "" {
+					kind = metacodec.KindSeries
+				} else {
+					continue
+				}
+			default:
+				// Skip non-media entities such as "person".
+				continue
+			}
+		}
+
+		var title, origTitle string
+		var year int
+		if kind == metacodec.KindSeries {
+			title = strings.TrimSpace(r.Name)
+			origTitle = strings.TrimSpace(r.OriginalName)
+			year = parseTMDBYear(r.FirstAirDate)
+		} else {
+			title = strings.TrimSpace(r.Title)
+			origTitle = strings.TrimSpace(r.OriginalTitle)
+			year = parseTMDBYear(r.ReleaseDate)
+		}
+		if title == "" {
+			title = origTitle
+		}
+		if title == "" {
+			continue
+		}
+
+		var posterURL string
+		if p := strings.TrimSpace(r.PosterPath); p != "" &&
+			!strings.Contains(p, "://") &&
+			!strings.HasPrefix(p, "//") &&
+			!strings.Contains(p, "..") {
+			posterURL = s.imageBaseURL + "/" + strings.TrimPrefix(p, "/")
+		}
+
+		candidates = append(candidates, ProviderCandidate{
+			Provider:      s.Name(),
+			ExternalID:    strconv.Itoa(r.ID),
+			Title:         title,
+			OriginalTitle: origTitle,
+			Year:          year,
+			Overview:      strings.TrimSpace(r.Overview),
+			PosterURL:     posterURL,
+			Kind:          kind,
+			Confidence:    scoreTMDBCandidate(title, origTitle, year, query, req.Year, i),
+		})
+	}
+	return candidates, nil
 }
 
-// Fetch resolves and downloads canonical metadata and best-effort artwork from
-// TMDB for movie, series, season, and episode items.
-func (s *TMDBScraper) Fetch(
+func scoreTMDBCandidate(title, origTitle string, year int, query string, wantYear int, rank int) float64 {
+	titleMatch := strings.EqualFold(title, query) || (origTitle != "" && strings.EqualFold(origTitle, query))
+	yearMatch := wantYear > 0 && year == wantYear
+	switch {
+	case titleMatch && yearMatch:
+		return 1.0
+	case titleMatch:
+		return 0.85
+	case yearMatch:
+		return 0.70
+	default:
+		score := 0.60 - float64(rank)*0.03
+		if score < 0.10 {
+			score = 0.10
+		}
+		return score
+	}
+}
+
+// Fetch resolves canonical metadata from TMDB without downloading artwork.
+func (s *TMDBScraper) Fetch(ctx context.Context, req ProviderMetadataRequest) (metacodec.CanonicalMetadata, error) {
+	doc, _, err := s.fetch(ctx, req, false)
+	return doc, err
+}
+
+// FetchWithArtwork resolves and downloads canonical metadata and best-effort
+// artwork from TMDB for movie, series, season, and episode items.
+func (s *TMDBScraper) FetchWithArtwork(
 	ctx context.Context,
-	req ScrapeRequest,
+	req ProviderMetadataRequest,
 ) (metacodec.CanonicalMetadata, map[string][]byte, error) {
+	return s.fetch(ctx, req, true)
+}
+
+func (s *TMDBScraper) fetch(
+	ctx context.Context,
+	req ProviderMetadataRequest,
+	wantArtwork bool,
+) (metacodec.CanonicalMetadata, map[string][]byte, error) {
+	if s == nil {
+		return metacodec.CanonicalMetadata{}, nil, errors.New("metadata: nil tmdb provider")
+	}
 	if err := ctx.Err(); err != nil {
 		return metacodec.CanonicalMetadata{}, nil, err
 	}
@@ -214,29 +373,56 @@ func (s *TMDBScraper) Fetch(
 		return metacodec.CanonicalMetadata{}, nil, err
 	}
 
+	if extID := strings.TrimSpace(req.ExternalID); extID != "" {
+		hadExternalIDs := len(req.ExternalIDs) > 0
+		merged := maps.Clone(req.ExternalIDs)
+		if merged == nil {
+			merged = make(map[string]string, 2)
+		}
+		if lookupExternalID(merged, "tmdb") == "" {
+			merged["tmdb"] = extID
+		}
+		if (!hadExternalIDs || kind == metacodec.KindSeries) && lookupExternalID(merged, "tmdb_series") == "" {
+			merged["tmdb_series"] = extID
+		}
+		req.ExternalIDs = merged
+	}
+
 	lang := strings.TrimSpace(req.Language)
 	if lang == "" {
 		lang = s.language
 	}
 
+	var (
+		doc     metacodec.CanonicalMetadata
+		artwork map[string][]byte
+	)
 	switch kind {
 	case metacodec.KindMovie:
-		return s.fetchMovie(ctx, req, lang)
+		doc, artwork, err = s.fetchMovie(ctx, req, lang, wantArtwork)
 	case metacodec.KindSeries:
-		return s.fetchSeries(ctx, req, lang)
+		doc, artwork, err = s.fetchSeries(ctx, req, lang, wantArtwork)
 	case metacodec.KindSeason:
-		return s.fetchSeason(ctx, req, lang)
+		doc, artwork, err = s.fetchSeason(ctx, req, lang, wantArtwork)
 	case metacodec.KindEpisode:
-		return s.fetchEpisode(ctx, req, lang)
+		doc, artwork, err = s.fetchEpisode(ctx, req, lang, wantArtwork)
 	default:
 		return metacodec.CanonicalMetadata{}, nil, fmt.Errorf("tmdb: unsupported kind %q", req.Kind)
 	}
+	if err != nil {
+		return metacodec.CanonicalMetadata{}, nil, err
+	}
+	if err := doc.Validate(); err != nil {
+		return metacodec.CanonicalMetadata{}, nil, fmt.Errorf("metadata: tmdb returned invalid canonical metadata: %w", err)
+	}
+	return doc, artwork, nil
 }
 
 func (s *TMDBScraper) fetchMovie(
 	ctx context.Context,
-	req ScrapeRequest,
+	req ProviderMetadataRequest,
 	lang string,
+	wantArtwork bool,
 ) (metacodec.CanonicalMetadata, map[string][]byte, error) {
 	movieID, err := s.resolveMovieID(ctx, req, lang)
 	if err != nil {
@@ -314,17 +500,21 @@ func (s *TMDBScraper) fetchMovie(
 	}
 	doc.ExternalIDs = extIDs
 
-	artwork := s.collectArtwork(ctx, map[string]string{
-		"poster":   detail.PosterPath,
-		"backdrop": detail.BackdropPath,
-	})
+	var artwork map[string][]byte
+	if wantArtwork {
+		artwork = s.collectArtwork(ctx, map[string]string{
+			"poster":   detail.PosterPath,
+			"backdrop": detail.BackdropPath,
+		})
+	}
 	return doc, artwork, nil
 }
 
 func (s *TMDBScraper) fetchSeries(
 	ctx context.Context,
-	req ScrapeRequest,
+	req ProviderMetadataRequest,
 	lang string,
+	wantArtwork bool,
 ) (metacodec.CanonicalMetadata, map[string][]byte, error) {
 	seriesID, err := s.resolveSeriesID(ctx, req, lang)
 	if err != nil {
@@ -403,17 +593,21 @@ func (s *TMDBScraper) fetchSeries(
 	}
 	doc.ExternalIDs = extIDs
 
-	artwork := s.collectArtwork(ctx, map[string]string{
-		"poster":   detail.PosterPath,
-		"backdrop": detail.BackdropPath,
-	})
+	var artwork map[string][]byte
+	if wantArtwork {
+		artwork = s.collectArtwork(ctx, map[string]string{
+			"poster":   detail.PosterPath,
+			"backdrop": detail.BackdropPath,
+		})
+	}
 	return doc, artwork, nil
 }
 
 func (s *TMDBScraper) fetchSeason(
 	ctx context.Context,
-	req ScrapeRequest,
+	req ProviderMetadataRequest,
 	lang string,
+	wantArtwork bool,
 ) (metacodec.CanonicalMetadata, map[string][]byte, error) {
 	if req.SeasonNumber < 0 {
 		return metacodec.CanonicalMetadata{}, nil, errors.New("tmdb: season_number must be non-negative")
@@ -489,16 +683,20 @@ func (s *TMDBScraper) fetchSeason(
 	}
 	doc.ExternalIDs = extIDs
 
-	artwork := s.collectArtwork(ctx, map[string]string{
-		"poster": detail.PosterPath,
-	})
+	var artwork map[string][]byte
+	if wantArtwork {
+		artwork = s.collectArtwork(ctx, map[string]string{
+			"poster": detail.PosterPath,
+		})
+	}
 	return doc, artwork, nil
 }
 
 func (s *TMDBScraper) fetchEpisode(
 	ctx context.Context,
-	req ScrapeRequest,
+	req ProviderMetadataRequest,
 	lang string,
+	wantArtwork bool,
 ) (metacodec.CanonicalMetadata, map[string][]byte, error) {
 	if req.SeasonNumber < 0 {
 		return metacodec.CanonicalMetadata{}, nil, errors.New("tmdb: season_number must be non-negative")
@@ -587,13 +785,16 @@ func (s *TMDBScraper) fetchEpisode(
 	}
 	doc.ExternalIDs = extIDs
 
-	artwork := s.collectArtwork(ctx, map[string]string{
-		"thumb": detail.StillPath,
-	})
+	var artwork map[string][]byte
+	if wantArtwork {
+		artwork = s.collectArtwork(ctx, map[string]string{
+			"thumb": detail.StillPath,
+		})
+	}
 	return doc, artwork, nil
 }
 
-func (s *TMDBScraper) resolveMovieID(ctx context.Context, req ScrapeRequest, lang string) (string, error) {
+func (s *TMDBScraper) resolveMovieID(ctx context.Context, req ProviderMetadataRequest, lang string) (string, error) {
 	if id := lookupExternalID(req.ExternalIDs, "tmdb"); id != "" {
 		return id, nil
 	}
@@ -619,22 +820,22 @@ func (s *TMDBScraper) resolveMovieID(ctx context.Context, req ScrapeRequest, lan
 	params := url.Values{}
 	params.Set("query", title)
 	params.Set("language", lang)
-	if req.ReleaseYear > 0 {
-		params.Set("year", strconv.Itoa(req.ReleaseYear))
+	if req.Year > 0 {
+		params.Set("year", strconv.Itoa(req.Year))
 	}
 
 	var resp tmdbSearchResponse
 	if err := s.doJSON(ctx, "/search/movie", params, &resp); err != nil {
 		return "", err
 	}
-	best, ok := pickBestTMDBSearchResult(resp.Results, title, req.ReleaseYear)
+	best, ok := pickBestTMDBSearchResult(resp.Results, title, req.Year)
 	if !ok || best.ID <= 0 {
 		return "", fmt.Errorf("%w: tmdb movie search %q returned no results", ErrNotFound, title)
 	}
 	return strconv.Itoa(best.ID), nil
 }
 
-func (s *TMDBScraper) resolveSeriesID(ctx context.Context, req ScrapeRequest, lang string) (string, error) {
+func (s *TMDBScraper) resolveSeriesID(ctx context.Context, req ProviderMetadataRequest, lang string) (string, error) {
 	if id := lookupExternalID(req.ExternalIDs, "tmdb", "tmdb_series"); id != "" {
 		return id, nil
 	}
@@ -652,12 +853,12 @@ func (s *TMDBScraper) resolveSeriesID(ctx context.Context, req ScrapeRequest, la
 		}
 	}
 
-	return s.searchTVSeriesID(ctx, req.Title, req.ReleaseYear, lang)
+	return s.searchTVSeriesID(ctx, req.Title, req.Year, lang)
 }
 
 func (s *TMDBScraper) resolveSeasonTarget(
 	ctx context.Context,
-	req ScrapeRequest,
+	req ProviderMetadataRequest,
 	lang string,
 ) (seriesID string, seasonNum int, err error) {
 	seasonNum = req.SeasonNumber
@@ -685,7 +886,7 @@ func (s *TMDBScraper) resolveSeasonTarget(
 		}
 	}
 
-	seriesID, err = s.searchTVSeriesID(ctx, req.Title, req.ReleaseYear, lang)
+	seriesID, err = s.searchTVSeriesID(ctx, req.Title, req.Year, lang)
 	if err != nil {
 		return "", 0, err
 	}
@@ -694,7 +895,7 @@ func (s *TMDBScraper) resolveSeasonTarget(
 
 func (s *TMDBScraper) resolveEpisodeTarget(
 	ctx context.Context,
-	req ScrapeRequest,
+	req ProviderMetadataRequest,
 	lang string,
 ) (seriesID string, seasonNum int, episodeNum int, err error) {
 	seasonNum = req.SeasonNumber
@@ -726,7 +927,7 @@ func (s *TMDBScraper) resolveEpisodeTarget(
 		}
 	}
 
-	seriesID, err = s.searchTVSeriesID(ctx, req.Title, req.ReleaseYear, lang)
+	seriesID, err = s.searchTVSeriesID(ctx, req.Title, req.Year, lang)
 	if err != nil {
 		return "", 0, 0, err
 	}

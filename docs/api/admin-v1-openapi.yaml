@@ -1421,6 +1421,9 @@ components:
         plan_revision:
           type: integer
           format: int64
+        owner_version:
+          type: integer
+          format: int64
         event_seq:
           type: integer
           format: int64

@@ -24,8 +24,8 @@ test('defaultVersion prefers is_default version and falls back to first version'
     defaultVersion({
       ...base,
       versions: [
-        { id: 10, item_id: 1, label: '1080p', is_default: false },
-        { id: 11, item_id: 1, label: '4K', is_default: true },
+        { id: 10, item_id: 1, label: '1080p', is_default: false, edition_key: '', edition_revision: 0, can_undo_edition: false },
+        { id: 11, item_id: 1, label: '4K', is_default: true, edition_key: '', edition_revision: 0, can_undo_edition: false },
       ],
     })?.id,
     11,
@@ -34,8 +34,8 @@ test('defaultVersion prefers is_default version and falls back to first version'
     defaultVersion({
       ...base,
       versions: [
-        { id: 10, item_id: 1, label: '1080p', is_default: false },
-        { id: 11, item_id: 1, label: '4K', is_default: false },
+        { id: 10, item_id: 1, label: '1080p', is_default: false, edition_key: '', edition_revision: 0, can_undo_edition: false },
+        { id: 11, item_id: 1, label: '4K', is_default: false, edition_key: '', edition_revision: 0, can_undo_edition: false },
       ],
     })?.id,
     10,

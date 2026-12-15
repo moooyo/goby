@@ -2081,7 +2081,8 @@ func TestEmbyRemoteControlOwnershipAndImageAuthorization(t *testing.T) {
 		t.Fatalf("Alice fetching allowed image via api_key = (%d, %q), want (200, pubPoster)", rec.Code, rec.Body.String())
 	}
 
-	// Valid object-scoped blob ticket authenticates the user and STILL enforces library RBAC + object scope!
+	// Valid object-scoped blob ticket (with tag=<blobKey>) and path-scoped t1 ticket
+	// authenticate the user strictly before catalog lookup and STILL enforce library RBAC + scope!
 	aliceTicket, _, err := mpSvc.MintScopedBlobTicket(ticket.BlobClaims{
 		UserID:        alice.ID,
 		SessionID:     aliceP1.SessionID,
@@ -2091,12 +2092,34 @@ func TestEmbyRemoteControlOwnershipAndImageAuthorization(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MintScopedBlobTicket(alice): %v", err)
 	}
-	rec = doReq(http.MethodGet, "/emby/Items/"+pubHex+"/Images/Primary?ticket="+aliceTicket, "")
-	if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), pubPoster) {
-		t.Fatalf("Alice fetching allowed image via signed ticket = (%d, %q), want (200, pubPoster)", rec.Code, rec.Body.String())
+	// Bare b1 ticket without tag=<blobKey> cannot be HMAC-verified pre-auth and must fail closed (401).
+	if rec := doReq(http.MethodGet, "/emby/Items/"+pubHex+"/Images/Primary?ticket="+aliceTicket, ""); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("bare b1 ticket without tag status = %d, want 401", rec.Code)
 	}
-	if rec := doReq(http.MethodGet, "/emby/Items/"+privHex+"/Images/Primary?ticket="+aliceTicket, ""); rec.Code != http.StatusForbidden {
-		t.Fatalf("Alice fetching private image via signed ticket status = %d, want 403", rec.Code)
+	rec = doReq(http.MethodGet, "/emby/Items/"+pubHex+"/Images/Primary?tag="+pubPosterKey+"&ticket="+aliceTicket, "")
+	if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), pubPoster) {
+		t.Fatalf("Alice fetching allowed image via signed b1 ticket = (%d, %q), want (200, pubPoster)", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(http.MethodGet, "/emby/Items/"+privHex+"/Images/Primary?tag="+pubPosterKey+"&ticket="+aliceTicket, ""); rec.Code != http.StatusForbidden {
+		t.Fatalf("Alice fetching private image via signed b1 ticket status = %d, want 403", rec.Code)
+	}
+	alicePathTicket, _, err := mpSvc.MintAssetTicket(ticket.Claims{
+		UserID:        alice.ID,
+		SessionID:     aliceP1.SessionID,
+		AssetID:       pubItemID,
+		PolicyVersion: alice.PolicyVersion,
+		AuthGen:       alice.AuthGen,
+		AllowedPrefix: "/emby/items/" + pubHex + "/images/",
+	}, 5*time.Minute)
+	if err != nil {
+		t.Fatalf("MintAssetTicket(alice): %v", err)
+	}
+	rec = doReq(http.MethodGet, "/emby/Items/"+pubHex+"/Images/Primary?ticket="+alicePathTicket, "")
+	if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), pubPoster) {
+		t.Fatalf("Alice fetching allowed image via path-scoped ticket = (%d, %q), want (200, pubPoster)", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(http.MethodGet, "/emby/Items/"+privHex+"/Images/Primary?ticket="+alicePathTicket, ""); rec.Code != http.StatusForbidden {
+		t.Fatalf("Alice fetching private image via path-scoped ticket status = %d, want 403", rec.Code)
 	}
 
 	// Bob CAN fetch Bob's private library 2 poster.
@@ -2222,19 +2245,20 @@ func TestEmbyBlobTicketPreAuthNoIdentityLookupAndNilIdentityFailClosed(t *testin
 	itemHex := idcodec.EncodeHex32(itemID)
 	assetHex := idcodec.EncodeHex32(assetID)
 
-	// Forged blob tickets carrying matching 8-char prefixes and fake 22-char MACs
-	// MUST be rejected by HMAC verification with ZERO identity.GetUserByID calls!
-	forgedPosterTok := fmt.Sprintf("b1.1.%d.0.0.%d.%s.AAAAAAAAAAAAAAAAAAAAAA", user.ID, now.Add(time.Hour).Unix(), posterKey[:8])
-	forgedSubTok := fmt.Sprintf("b1.1.%d.0.0.%d.%s.AAAAAAAAAAAAAAAAAAAAAA", user.ID, now.Add(time.Hour).Unix(), subKey[:8])
+	// Well-formed forged b1 blob tickets carrying matching 8-char prefixes, valid epoch,
+	// future expiry, and fake 22-char MACs MUST be rejected by HMAC verification with
+	// ZERO identity.GetUserByID calls!
+	forgedPosterTok := fmt.Sprintf("b1.1.%d.0.0.0.%d.%s.AAAAAAAAAAAAAAAAAAAAAA", user.ID, now.Add(time.Hour).Unix(), posterKey[:8])
+	forgedSubTok := fmt.Sprintf("b1.1.%d.0.0.0.%d.%s.AAAAAAAAAAAAAAAAAAAAAA", user.ID, now.Add(time.Hour).Unix(), subKey[:8])
 
 	countBefore := countRepo.getUserCalls.Load()
 	imgRec := httptest.NewRecorder()
-	h.ServeHTTP(imgRec, httptest.NewRequest(http.MethodGet, "/emby/Items/"+itemHex+"/Images/Primary?ticket="+forgedPosterTok, nil))
+	h.ServeHTTP(imgRec, httptest.NewRequest(http.MethodGet, "/emby/Items/"+itemHex+"/Images/Primary?tag="+posterKey+"&ticket="+forgedPosterTok, nil))
 	if imgRec.Code != http.StatusUnauthorized {
 		t.Fatalf("forged poster ticket status = %d, want 401", imgRec.Code)
 	}
 	subRec := httptest.NewRecorder()
-	h.ServeHTTP(subRec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/emby/Videos/%s/%s/Subtitles/2/Stream.vtt?ticket=%s", itemHex, assetHex, forgedSubTok), nil))
+	h.ServeHTTP(subRec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/emby/Videos/%s/%s/Subtitles/2/Stream.vtt?tag=%s&ticket=%s", itemHex, assetHex, subKey, forgedSubTok), nil))
 	if subRec.Code != http.StatusUnauthorized {
 		t.Fatalf("forged subtitle ticket status = %d, want 401", subRec.Code)
 	}
@@ -2414,20 +2438,27 @@ func TestEmbyBlobTicketPreAuthNoCatalogLookupAndCrossObjectReplay(t *testing.T) 
 	badTickets := []struct {
 		name string
 		tok  string
+		tag  string
 	}{
 		{name: "garbage", tok: "not-a-valid-ticket"},
-		{name: "malformed_b1", tok: "b1.1.1.0.0.notanumber.abcd1234.AAAAAAAAAAAAAAAAAAAAAA"},
-		{name: "bad_mac_b64", tok: fmt.Sprintf("b1.1.%d.0.0.%d.%s.!!!invalid-base64!!!!", user.ID, now.Add(time.Hour).Unix(), subAKey[:8])},
-		{name: "unknown_epoch", tok: fmt.Sprintf("b1.999.%d.0.0.%d.%s.AAAAAAAAAAAAAAAAAAAAAA", user.ID, now.Add(time.Hour).Unix(), subAKey[:8])},
-		{name: "expired", tok: expiredSubTok},
+		{name: "malformed_b1", tok: "b1.1.1.0.0.0.notanumber.abcd1234.AAAAAAAAAAAAAAAAAAAAAA", tag: subAKey},
+		{name: "bad_mac_b64", tok: fmt.Sprintf("b1.1.%d.0.0.0.%d.%s.!!!invalid-base64!!!!", user.ID, now.Add(time.Hour).Unix(), subAKey[:8]), tag: subAKey},
+		{name: "unknown_epoch", tok: fmt.Sprintf("b1.999.%d.0.0.0.%d.%s.AAAAAAAAAAAAAAAAAAAAAA", user.ID, now.Add(time.Hour).Unix(), subAKey[:8]), tag: subAKey},
+		{name: "forged_mac_matching_prefix", tok: fmt.Sprintf("b1.1.%d.0.0.0.%d.%s.AAAAAAAAAAAAAAAAAAAAAA", user.ID, now.Add(time.Hour).Unix(), subAKey[:8]), tag: subAKey},
+		{name: "bare_b1_no_tag", tok: fmt.Sprintf("b1.1.%d.0.0.0.%d.%s.AAAAAAAAAAAAAAAAAAAAAA", user.ID, now.Add(time.Hour).Unix(), subAKey[:8])},
+		{name: "expired", tok: expiredSubTok, tag: subAKey},
 	}
 
 	detailBefore := countCatRepo.getDetailCalls.Load()
 	userBefore := countIDRepo.getUserCalls.Load()
 
 	for _, tc := range badTickets {
+		tagPart := ""
+		if tc.tag != "" {
+			tagPart = "tag=" + tc.tag + "&"
+		}
 		subRec := httptest.NewRecorder()
-		h.ServeHTTP(subRec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/emby/Videos/%s/%s/Subtitles/2/Stream.vtt?ticket=%s", itemAHex, assetAHex, tc.tok), nil))
+		h.ServeHTTP(subRec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/emby/Videos/%s/%s/Subtitles/2/Stream.vtt?%sticket=%s", itemAHex, assetAHex, tagPart, tc.tok), nil))
 		if subRec.Code != http.StatusUnauthorized {
 			t.Fatalf("subtitle bad ticket %s status = %d, want 401", tc.name, subRec.Code)
 		}
@@ -2435,7 +2466,7 @@ func TestEmbyBlobTicketPreAuthNoCatalogLookupAndCrossObjectReplay(t *testing.T) 
 		// Use missingID on handleItemImage so any unguarded resolveItemSummary
 		// would miss the in-memory index and call catalog.GetDetail.
 		imgRec := httptest.NewRecorder()
-		h.ServeHTTP(imgRec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/emby/Items/%s/Images/Primary?ticket=%s", missingHex, tc.tok), nil))
+		h.ServeHTTP(imgRec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/emby/Items/%s/Images/Primary?%sticket=%s", missingHex, tagPart, tc.tok), nil))
 		if imgRec.Code != http.StatusUnauthorized {
 			t.Fatalf("image bad ticket %s status = %d, want 401", tc.name, imgRec.Code)
 		}
@@ -2470,23 +2501,23 @@ func TestEmbyBlobTicketPreAuthNoCatalogLookupAndCrossObjectReplay(t *testing.T) 
 	}
 
 	okImgRec := httptest.NewRecorder()
-	h.ServeHTTP(okImgRec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/emby/Items/%s/Images/Primary?ticket=%s", itemAHex, posterATok), nil))
+	h.ServeHTTP(okImgRec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/emby/Items/%s/Images/Primary?tag=%s&ticket=%s", itemAHex, posterAKey, posterATok), nil))
 	if okImgRec.Code != http.StatusOK {
 		t.Fatalf("valid posterA ticket on Item A status = %d, want 200", okImgRec.Code)
 	}
 	replayImgRec := httptest.NewRecorder()
-	h.ServeHTTP(replayImgRec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/emby/Items/%s/Images/Primary?ticket=%s", itemBHex, posterATok), nil))
+	h.ServeHTTP(replayImgRec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/emby/Items/%s/Images/Primary?tag=%s&ticket=%s", itemBHex, posterAKey, posterATok), nil))
 	if replayImgRec.Code != http.StatusForbidden {
 		t.Fatalf("posterA ticket replayed on Item B status = %d, want 403", replayImgRec.Code)
 	}
 
 	okSubRec := httptest.NewRecorder()
-	h.ServeHTTP(okSubRec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/emby/Videos/%s/%s/Subtitles/2/Stream.vtt?ticket=%s", itemAHex, assetAHex, subATok), nil))
+	h.ServeHTTP(okSubRec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/emby/Videos/%s/%s/Subtitles/2/Stream.vtt?tag=%s&ticket=%s", itemAHex, assetAHex, subAKey, subATok), nil))
 	if okSubRec.Code != http.StatusOK {
 		t.Fatalf("valid subA ticket on Item A status = %d, want 200", okSubRec.Code)
 	}
 	replaySubRec := httptest.NewRecorder()
-	h.ServeHTTP(replaySubRec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/emby/Videos/%s/%s/Subtitles/2/Stream.vtt?ticket=%s", itemBHex, assetBHex, subATok), nil))
+	h.ServeHTTP(replaySubRec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/emby/Videos/%s/%s/Subtitles/2/Stream.vtt?tag=%s&ticket=%s", itemBHex, assetBHex, subAKey, subATok), nil))
 	if replaySubRec.Code != http.StatusForbidden {
 		t.Fatalf("subA ticket replayed on Item B status = %d, want 403", replaySubRec.Code)
 	}
@@ -2867,39 +2898,35 @@ func TestEmbyProjectItemsBatchGetDetailsAndLongTailDeN1(t *testing.T) {
 		t.Fatalf("expected first matching item beyond 10k cap to be Movie 10201, got %q", ltRes.Items[0].Name)
 	}
 
-	// 2. Non-LongTail repo fallback: MUST still find all 50 items beyond 10,000 cap (no 10k truncation)
-	//    and MUST batch GetDetails for Genres= (0 serial GetItemDetail calls!).
-	fbRepo := &batchLongTailCatalogRepo{testCatalogRepo: baseRepo, supportsLongTail: false}
-	fbCatSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), fbRepo)
-	if err := fbCatSvc.RefreshAll(ctx); err != nil {
-		t.Fatalf("fb RefreshAll: %v", err)
+	// 2. Direct PG17 QueryLongTail via baseRepo MUST find all 50 items beyond 10,000 cap
+	//    with zero serial GetItemDetail calls and zero full-library Go scans.
+	pgCatSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), baseRepo)
+	if err := pgCatSvc.RefreshAll(ctx); err != nil {
+		t.Fatalf("pg RefreshAll: %v", err)
 	}
-	fbHandler := NewAdapter(Config{
+	pgHandler := NewAdapter(Config{
 		Identity: idSvc,
-		Catalog:  fbCatSvc,
+		Catalog:  pgCatSvc,
 		Now:      func() time.Time { return now },
 	}).Handler()
 
-	fbRepo.detailCalls.Store(0)
+	baseRepo.detailCalls.Store(0)
 	req3 := httptest.NewRequest(http.MethodGet, "/emby/Users/"+userHex+"/Items?ParentId="+lib1Hex+"&Years=2025&Genres=Action&Limit=50", nil)
 	req3.Header.Set("X-Emby-Token", token)
 	rec3 := httptest.NewRecorder()
-	fbHandler.ServeHTTP(rec3, req3)
+	pgHandler.ServeHTTP(rec3, req3)
 	if rec3.Code != http.StatusOK {
-		t.Fatalf("Fallback paginated Genres+Years status = %d: %s", rec3.Code, rec3.Body.String())
+		t.Fatalf("PG17 QueryLongTail Genres+Years status = %d: %s", rec3.Code, rec3.Body.String())
 	}
-	var fbRes itemsResultDto
-	if err := json.Unmarshal(rec3.Body.Bytes(), &fbRes); err != nil {
-		t.Fatalf("unmarshal fbRes: %v", err)
+	var pgRes itemsResultDto
+	if err := json.Unmarshal(rec3.Body.Bytes(), &pgRes); err != nil {
+		t.Fatalf("unmarshal pgRes: %v", err)
 	}
-	if fbRes.TotalRecordCount != 50 || len(fbRes.Items) != 50 {
-		t.Fatalf("fallback Genres=Action&Years=2025 got total=%d len=%d, want 50/50 (no 10k truncation)", fbRes.TotalRecordCount, len(fbRes.Items))
+	if pgRes.TotalRecordCount != 50 || len(pgRes.Items) != 50 {
+		t.Fatalf("PG17 QueryLongTail Genres=Action&Years=2025 got total=%d len=%d, want 50/50", pgRes.TotalRecordCount, len(pgRes.Items))
 	}
-	if fbRepo.detailCalls.Load() != 0 {
-		t.Fatalf("fallback Genres filter made %d serial GetItemDetail calls, want 0 (must batch GetDetails)", fbRepo.detailCalls.Load())
-	}
-	if fbRepo.batchCalls.Load() != 1 {
-		t.Fatalf("fallback Genres filter made %d batch GetItemDetails calls for 50 candidates, want 1", fbRepo.batchCalls.Load())
+	if baseRepo.detailCalls.Load() != 0 {
+		t.Fatalf("PG17 QueryLongTail made %d GetItemDetail calls without extra Fields, want 0", baseRepo.detailCalls.Load())
 	}
 }
 

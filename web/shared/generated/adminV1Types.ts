@@ -170,6 +170,7 @@ export interface ActiveStream {
   state?: 'planned' | 'presenting' | 'paused' | 'seeking' | 'recovering' | 'terminal';
   intent_revision?: number;
   plan_revision?: number;
+  owner_version?: number;
   event_seq?: number;
   presented?: boolean;
   logical_duration_ms?: number;

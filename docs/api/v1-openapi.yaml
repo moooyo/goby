@@ -1468,7 +1468,7 @@ components:
               type: string
     User:
       type: object
-      required: [id, username, role, disabled, max_bitrate_bps, allow_transcode, allow_download, policy_version]
+      required: [id, username, role, disabled, max_bitrate_bps, max_active_sessions, allow_transcode, allow_download, policy_version, created_at, updated_at]
       properties:
         id:
           type: integer
@@ -1687,6 +1687,8 @@ components:
           type: string
         dv_profile:
           type: integer
+        is_interlaced:
+          type: boolean
         channels:
           type: integer
         channel_layout:
@@ -1703,6 +1705,19 @@ components:
           type: boolean
         is_external:
           type: boolean
+        blob_key:
+          type: string
+    MediaAttachment:
+      type: object
+      required: [asset_id, filename, blob_key]
+      properties:
+        asset_id:
+          type: integer
+          format: int64
+        filename:
+          type: string
+        mime_type:
+          type: string
         blob_key:
           type: string
     MediaAsset:
@@ -1748,9 +1763,33 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/MediaStream'
+        attachments:
+          type: array
+          items:
+            $ref: '#/components/schemas/MediaAttachment'
+    PlayableSegment:
+      type: object
+      required: [version_id, part_index, asset_id, start_ms, end_ms]
+      properties:
+        version_id:
+          type: integer
+          format: int64
+        part_index:
+          type: integer
+        asset_id:
+          type: integer
+          format: int64
+        start_ms:
+          type: integer
+          format: int64
+        end_ms:
+          type: integer
+          format: int64
+        playlist_ref:
+          type: string
     MediaVersion:
       type: object
-      required: [id, item_id, label, is_default]
+      required: [id, item_id, label, is_default, edition_key, edition_revision, can_undo_edition]
       properties:
         id:
           type: integer
@@ -1762,10 +1801,21 @@ components:
           type: string
         is_default:
           type: boolean
+        edition_key:
+          type: string
+        edition_revision:
+          type: integer
+          format: int64
+        can_undo_edition:
+          type: boolean
         assets:
           type: array
           items:
             $ref: '#/components/schemas/MediaAsset'
+        segments:
+          type: array
+          items:
+            $ref: '#/components/schemas/PlayableSegment'
     EntityCredit:
       type: object
       required: [entity_id, kind, name, sort_order]
@@ -2408,6 +2458,8 @@ components:
           format: int64
         tier:
           type: string
+        paused:
+          type: boolean
         duration_ms:
           type: integer
           format: int64

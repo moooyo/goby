@@ -63,8 +63,11 @@ test('PlayerApiClient.getEventsUrl builds HTTP(S) SSE URLs with encoded access_t
       allow_transcode: true,
       allow_download: false,
       max_bitrate_bps: 0,
+      max_active_sessions: 0,
       policy_version: 1,
       auth_gen: 1,
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
     },
   });
   assert.equal(

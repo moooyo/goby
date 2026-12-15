@@ -14,12 +14,12 @@ import (
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
-// RunScraper fetches remote metadata and artwork from scraperName and merges it
+// RunScraper fetches remote metadata and artwork from providerName and merges it
 // into itemID while strictly respecting admin field locks.
 func (s *Service) RunScraper(
 	ctx context.Context,
 	itemID int64,
-	scraperName string,
+	providerName string,
 	req ScrapeRequest,
 ) (StoredMetadata, error) {
 	if err := ctx.Err(); err != nil {
@@ -32,14 +32,13 @@ func (s *Service) RunScraper(
 		return StoredMetadata{}, err
 	}
 
-	key := strings.ToLower(strings.TrimSpace(scraperName))
+	key := strings.ToLower(strings.TrimSpace(providerName))
 	s.mu.RLock()
-	entry, ok := s.providers[key]
+	provider, ok := s.providers[key]
 	s.mu.RUnlock()
-	if !ok || entry.scraper == nil {
-		return StoredMetadata{}, fmt.Errorf("%w: %q", ErrUnknownScraper, scraperName)
+	if !ok || provider == nil {
+		return StoredMetadata{}, fmt.Errorf("%w: %q", ErrUnknownProvider, providerName)
 	}
-	scraper := entry.scraper
 
 	existing, err := s.loadOrEmpty(ctx, itemID)
 	if err != nil {
@@ -63,7 +62,7 @@ func (s *Service) RunScraper(
 	}
 
 	// For episode and season scrapes, reuse the parent series' TMDB ID directly
-	// from catalog_metadata.external_ids so scrapers skip redundant /search/tv calls.
+	// from catalog_metadata.external_ids so providers skip redundant /search/tv calls.
 	kindNorm := strings.ToLower(strings.TrimSpace(req.Kind))
 	if (kindNorm == metacodec.KindEpisode || kindNorm == metacodec.KindSeason) &&
 		lookupExternalID(req.ExternalIDs, "tmdb_series") == "" {
@@ -88,15 +87,40 @@ func (s *Service) RunScraper(
 		}
 	}
 
-	incoming, rawArtwork, err := scraper.Fetch(ctx, req)
+	metaReq := ProviderMetadataRequest{
+		ItemID:        req.ItemID,
+		ExternalID:    lookupExternalID(req.ExternalIDs, key),
+		Kind:          req.Kind,
+		Title:         req.Title,
+		Year:          req.ReleaseYear,
+		Language:      req.Language,
+		ExternalIDs:   req.ExternalIDs,
+		SeasonNumber:  req.SeasonNumber,
+		EpisodeNumber: req.EpisodeNumber,
+	}
+
+	artworkLocked := isFieldLocked(existing.LockedFields, "artwork")
+	var (
+		incoming   metacodec.CanonicalMetadata
+		rawArtwork map[string][]byte
+	)
+	if !artworkLocked {
+		if artProvider, ok := provider.(ArtworkMetadataProvider); ok {
+			incoming, rawArtwork, err = artProvider.FetchWithArtwork(ctx, metaReq)
+		} else {
+			incoming, err = provider.Fetch(ctx, metaReq)
+		}
+	} else {
+		incoming, err = provider.Fetch(ctx, metaReq)
+	}
 	if err != nil {
-		return StoredMetadata{}, fmt.Errorf("metadata: scraper %q: %w", scraper.Name(), err)
+		return StoredMetadata{}, fmt.Errorf("metadata: provider %q: %w", provider.Name(), err)
 	}
 
 	return s.persistFetchedMetadata(
 		ctx,
 		itemID,
-		fmt.Sprintf("scraper %q", scraper.Name()),
+		fmt.Sprintf("provider %q", provider.Name()),
 		existing,
 		incoming,
 		rawArtwork,

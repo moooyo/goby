@@ -55,6 +55,9 @@ test('extractSourceVideoMeta picks the active asset video stream', () => {
         item_id: 10,
         label: '1080p',
         is_default: true,
+        edition_key: '',
+        edition_revision: 0,
+        can_undo_edition: false,
         assets: [
           {
             id: 100,

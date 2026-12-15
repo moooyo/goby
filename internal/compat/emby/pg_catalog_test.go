@@ -386,8 +386,12 @@ func (r *testCatalogRepo) GetItemDetails(ctx context.Context, itemIDs []int64) (
 	return r.pg.GetItemDetails(ctx, itemIDs)
 }
 
-func (r *testCatalogRepo) QueryLongTail(_ context.Context, _ catalog.UserAccess, _ catalog.LongTailFilter) ([]catalog.ItemSummary, int, error) {
-	return nil, 0, nil
+func (r *testCatalogRepo) SupportsLongTail() bool {
+	return r.pg != nil && r.pg.SupportsLongTail()
+}
+
+func (r *testCatalogRepo) QueryLongTail(ctx context.Context, access catalog.UserAccess, filter catalog.LongTailFilter) ([]catalog.ItemSummary, int, error) {
+	return r.pg.QueryLongTail(ctx, access, filter)
 }
 
 func (r *testCatalogRepo) QueryHomeFallback(ctx context.Context, access catalog.UserAccess, libraryIDs []int64, limit int) ([]catalog.ItemSummary, []catalog.ItemSummary, []catalog.ItemSummary, error) {

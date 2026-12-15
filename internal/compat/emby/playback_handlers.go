@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"mime"
 	"net/http"
 	"net/url"
 	"path"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
@@ -148,11 +150,13 @@ func (a *Adapter) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 	if req.DeviceProfile != nil {
 		subProfiles = req.DeviceProfile.SubtitleProfiles
 	}
-	signBlob := func(blobKey string) string { return a.mintSubtitleBlobTicket(principal, blobKey) }
+	signSub := func(itemID, assetID int64, streamIndex int32) string {
+		return a.mintSubtitleTicket(principal, itemID, assetID, streamIndex)
+	}
 
 	mediaSources := make([]mediaSourceDto, 0, len(planned.Sources))
 	for _, src := range planned.Sources {
-		mediaSources = append(mediaSources, buildPlannedMediaSource(planned.Detail.ID, src.VersionLabel, src.Asset, src.Plan, subProfiles, src.Ticket, signBlob, startMS))
+		mediaSources = append(mediaSources, buildPlannedMediaSource(planned.Detail.ID, src.VersionLabel, src.Asset, src.Plan, subProfiles, src.Ticket, signSub, startMS))
 	}
 
 	writeJSON(w, http.StatusOK, playbackInfoResponse{
@@ -168,7 +172,7 @@ func buildPlannedMediaSource(
 	plan playback.MediaPlan,
 	subProfiles []embySubtitleProfile,
 	assetToken string,
-	signBlob func(blobKey string) string,
+	signSub func(itemID, assetID int64, streamIndex int32) string,
 	startMS int64,
 ) mediaSourceDto {
 	escapedTok := url.QueryEscape(assetToken)
@@ -182,7 +186,7 @@ func buildPlannedMediaSource(
 		Name:         label,
 		RunTimeTicks: msToTicks(asset.DurationMS),
 		Bitrate:      asset.BitrateBPS,
-		MediaStreams: buildEmbyMediaStreams(itemID, asset.ID, asset.Container, asset.Streams, &plan, subProfiles, signBlob),
+		MediaStreams: buildEmbyMediaStreams(itemID, asset.ID, asset.Container, asset.Streams, &plan, subProfiles, signSub),
 	}
 	if plan.SelectedAudioIdx >= 0 {
 		idx := plan.SelectedAudioIdx
@@ -235,7 +239,7 @@ func buildEmbyMediaStreams(
 	streams []catalog.MediaStream,
 	plan *playback.MediaPlan,
 	subProfiles []embySubtitleProfile,
-	signBlob func(blobKey string) string,
+	signSub func(itemID, assetID int64, streamIndex int32) string,
 ) []mediaStreamDto {
 	out := make([]mediaStreamDto, 0, len(streams))
 	itemHex := idcodec.EncodeHex32(itemID)
@@ -271,8 +275,8 @@ func buildEmbyMediaStreams(
 				dto.DeliveryMethod = "External"
 				fmtExt := chooseExternalSubtitleFormat(st.Codec, st.Language, container, subProfiles)
 				deliveryURL := fmt.Sprintf("/emby/Videos/%s/%s/Subtitles/%d/Stream.%s", itemHex, assetHex, st.StreamIndex, fmtExt)
-				if signBlob != nil {
-					if tok := signBlob(st.BlobKey); tok != "" {
+				if signSub != nil {
+					if tok := signSub(itemID, assetID, st.StreamIndex); tok != "" {
 						deliveryURL += "?" + ticket.QueryParam + "=" + url.QueryEscape(tok)
 					}
 				}
@@ -354,9 +358,87 @@ func (a *Adapter) serveDirectStream(w http.ResponseWriter, r *http.Request, isAu
 	a.admitAndServeDirect(w, r, principal, asset.ID, "")
 }
 
+type mediaStatusWriter struct {
+	http.ResponseWriter
+	status      int
+	wroteHeader bool
+}
+
+func (mw *mediaStatusWriter) WriteHeader(code int) {
+	if mw.wroteHeader {
+		return
+	}
+	mw.status = code
+	mw.wroteHeader = true
+	mw.ResponseWriter.WriteHeader(code)
+}
+
+func (mw *mediaStatusWriter) Write(p []byte) (int, error) {
+	if !mw.wroteHeader {
+		mw.WriteHeader(http.StatusOK)
+	}
+	return mw.ResponseWriter.Write(p)
+}
+
+type writerOnly struct {
+	io.Writer
+}
+
+// ReadFrom delegates directly to the underlying ResponseWriter when it
+// implements io.ReaderFrom so kernel sendfile(2) zero-copy is preserved.
+func (mw *mediaStatusWriter) ReadFrom(src io.Reader) (int64, error) {
+	if !mw.wroteHeader {
+		mw.WriteHeader(http.StatusOK)
+	}
+	if rf, ok := mw.ResponseWriter.(io.ReaderFrom); ok {
+		return rf.ReadFrom(src)
+	}
+	return io.Copy(writerOnly{mw}, src)
+}
+
+func (mw *mediaStatusWriter) Flush() {
+	if f, ok := mw.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (mw *mediaStatusWriter) Unwrap() http.ResponseWriter {
+	return mw.ResponseWriter
+}
+
+func (a *Adapter) serveMediaObserved(
+	w http.ResponseWriter,
+	r *http.Request,
+	recordHistogram bool,
+	serve func(dst http.ResponseWriter) error,
+) error {
+	if a.observeMediaRequest == nil {
+		err := serve(w)
+		if err != nil {
+			writeMediaPlaneError(w, err)
+		}
+		return err
+	}
+	start := time.Now()
+	mw := &mediaStatusWriter{ResponseWriter: w, status: http.StatusOK}
+	err := serve(mw)
+	if err != nil {
+		writeMediaPlaneError(mw, err)
+	}
+	a.observeMediaRequest(r.Method, mw.status, time.Since(start), recordHistogram)
+	return err
+}
+
 func (a *Adapter) admitAndServeDirect(w http.ResponseWriter, r *http.Request, principal identity.Principal, assetID int64, contentDisposition string) {
 	tw, release, err := a.mediaPlane.AdmitMediaHTTP(w, r, principal.User.ID, principal.SessionID)
 	if err != nil {
+		start := time.Now()
+		if a.observeMediaRequest != nil {
+			mw := &mediaStatusWriter{ResponseWriter: w, status: http.StatusOK}
+			writeMediaPlaneError(mw, err)
+			a.observeMediaRequest(r.Method, mw.status, time.Since(start), false)
+			return
+		}
 		writeMediaPlaneError(w, err)
 		return
 	}
@@ -365,11 +447,15 @@ func (a *Adapter) admitAndServeDirect(w http.ResponseWriter, r *http.Request, pr
 	if contentDisposition != "" {
 		w.Header().Set("Content-Disposition", contentDisposition)
 	}
-	if err := a.mediaPlane.ServeDirect(r.Context(), tw, r, assetID); err != nil {
-		if contentDisposition != "" {
+	serveErr := a.serveMediaObserved(tw, r, false, func(dst http.ResponseWriter) error {
+		err := a.mediaPlane.ServeDirect(r.Context(), dst, r, assetID)
+		if err != nil && contentDisposition != "" {
 			w.Header().Del("Content-Disposition")
 		}
-		writeMediaPlaneError(w, err)
+		return err
+	})
+	if serveErr == nil && contentDisposition == "" && a.diagnostics != nil && r.Method == http.MethodGet && r.Context().Err() == nil {
+		a.diagnostics.Observe(principal.SessionID, 0, assetID, "file", "", false)
 	}
 }
 
@@ -460,13 +546,14 @@ func (a *Adapter) handleItemImage(w http.ResponseWriter, r *http.Request) {
 			writeEmbyError(w, http.StatusNotFound, "image not found")
 			return
 		}
-		if err := a.mediaPlane.ServeImage(r.Context(), w, r, parseImageRequest(r, blobKey)); err != nil {
-			writeMediaPlaneError(w, err)
-		}
+		_ = a.serveMediaObserved(w, r, true, func(dst http.ResponseWriter) error {
+			return a.mediaPlane.ServeImage(r.Context(), dst, r, parseImageRequest(r, blobKey))
+		})
 		return
 	}
 
-	if ticket.ExtractQueryParam(r.URL.RawQuery, ticket.QueryParam) == "" {
+	ticketTok := ticket.ExtractQueryParam(r.URL.RawQuery, ticket.QueryParam)
+	if ticketTok == "" {
 		writeEmbyError(w, http.StatusUnauthorized, "missing authentication token")
 		return
 	}
@@ -475,33 +562,64 @@ func (a *Adapter) handleItemImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Fast-reject malformed, unknown-epoch, and expired b1 tickets BEFORE any
-	// catalog or identity lookup to prevent pre-auth DB lookup amplification.
-	if !a.precheckBlobTicket(r) {
-		writeEmbyError(w, http.StatusUnauthorized, "invalid or expired ticket")
+	var (
+		u               identity.User
+		suppliedBlobKey string
+	)
+	if strings.HasPrefix(ticketTok, "b1.") {
+		q := r.URL.Query()
+		suppliedBlobKey = firstNonEmpty(queryParam(q, "tag"), queryParam(q, "blob"))
+		if suppliedBlobKey == "" {
+			writeEmbyError(w, http.StatusUnauthorized, "invalid or expired ticket")
+			return
+		}
+		// Verify object-bound b1 HMAC + revocation cache BEFORE any catalog or identity lookup.
+		u, ok = a.authorizeBlobTicketForUser(w, r, suppliedBlobKey)
+		if !ok {
+			return
+		}
+	} else {
+		// Verify path-scoped t1 HMAC + revocation cache BEFORE any catalog or identity lookup.
+		claims, err := a.mediaPlane.AuthorizeRequest(r)
+		if err != nil {
+			if errors.Is(err, mediaplane.ErrForbidden) {
+				writeEmbyError(w, http.StatusForbidden, "ticket scope mismatch")
+			} else {
+				writeEmbyError(w, http.StatusUnauthorized, "invalid or expired ticket")
+			}
+			return
+		}
+		if claims.AssetID != itemID {
+			writeEmbyError(w, http.StatusForbidden, "ticket scope mismatch")
+			return
+		}
+		u, ok = a.verifyTicketUser(w, r, claims.UserID, claims.PolicyVersion, false)
+		if !ok {
+			return
+		}
+	}
+
+	_, blobKey, supported, _, err := a.resolveImageTarget(r.Context(), userAccessFromUser(u), itemID, imageType)
+	if err != nil {
+		writeCatalogError(w, err)
+		return
+	}
+	if !supported {
+		writeEmbyError(w, http.StatusNotFound, "unsupported image type")
+		return
+	}
+	if blobKey == "" {
+		writeEmbyError(w, http.StatusNotFound, "image not found")
+		return
+	}
+	if suppliedBlobKey != "" && blobKey != suppliedBlobKey {
+		writeEmbyError(w, http.StatusForbidden, "ticket scope mismatch")
 		return
 	}
 
-	// Resolve target blobKey from catalog index (UserID=0 avoids user hydration)
-	// and verify the object-bound HMAC + revocation cache BEFORE any identity DB lookup.
-	summary, blobKey, supported, isEntityImg, err := a.resolveImageTarget(r.Context(), catalog.UserAccess{AllLibraries: true}, itemID, imageType)
-	if err != nil || !supported || blobKey == "" {
-		writeEmbyError(w, http.StatusUnauthorized, "invalid or expired ticket")
-		return
-	}
-
-	u, ok := a.authorizeBlobTicketForUser(w, r, blobKey)
-	if !ok {
-		return
-	}
-	if !isEntityImg && !userAccessFromUser(u).AllowsItem(&summary) {
-		writeEmbyError(w, http.StatusForbidden, "forbidden")
-		return
-	}
-
-	if err := a.mediaPlane.ServeImage(r.Context(), w, r, parseImageRequest(r, blobKey)); err != nil {
-		writeMediaPlaneError(w, err)
-	}
+	_ = a.serveMediaObserved(w, r, true, func(dst http.ResponseWriter) error {
+		return a.mediaPlane.ServeImage(r.Context(), dst, r, parseImageRequest(r, blobKey))
+	})
 }
 
 func (a *Adapter) resolveItemSummary(ctx context.Context, access catalog.UserAccess, itemID int64) (catalog.ItemSummary, error) {
@@ -620,9 +738,9 @@ func (a *Adapter) handleTrickplayBIF(w http.ResponseWriter, r *http.Request) {
 		writeEmbyError(w, http.StatusNotFound, "no playable asset found")
 		return
 	}
-	if err := a.mediaPlane.ServeTrickplayBIF(r.Context(), w, r, asset.ID); err != nil {
-		writeMediaPlaneError(w, err)
-	}
+	_ = a.serveMediaObserved(w, r, true, func(dst http.ResponseWriter) error {
+		return a.mediaPlane.ServeTrickplayBIF(r.Context(), dst, r, asset.ID)
+	})
 }
 
 // A ticket-bound asset must match exactly. A client preference instead falls

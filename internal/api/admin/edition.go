@@ -14,14 +14,17 @@ func (a *identityGraphAdminAdapter) UpdateEdition(ctx context.Context, itemID, v
 	return a.svc.UpdateEdition(ctx, itemID, versionID, revision, key, undo)
 }
 
+// EditionUpdateRequest carries an edition assignment or undo command for PUT /admin/v1/items/{itemId}/edition.
+type EditionUpdateRequest struct {
+	VersionID int64   `json:"version_id"`
+	Revision  *int64  `json:"edition_revision"`
+	Key       *string `json:"edition_key"`
+	Undo      bool    `json:"undo"`
+}
+
 func (h *Handler) handleEdition(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
 	itemID, ok := parsePositiveID(r.PathValue("itemId"))
-	var body struct {
-		VersionID int64   `json:"version_id"`
-		Revision  *int64  `json:"edition_revision"`
-		Key       *string `json:"edition_key"`
-		Undo      bool    `json:"undo"`
-	}
+	var body EditionUpdateRequest
 	if !ok || decodeJSONBody(w, r, &body, false) != nil || body.VersionID <= 0 || body.Revision == nil || body.Undo == (body.Key != nil) {
 		writeError(w, http.StatusBadRequest, "invalid_request", "specify a version, revision and either an edition key or undo")
 		return
