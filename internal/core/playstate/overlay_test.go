@@ -352,16 +352,14 @@ func TestOverlayServiceMutationsAndFlushEviction(t *testing.T) {
 		t.Fatal("failed Flush evicted uncommitted progress overlay")
 	}
 
-	// 3. Successful Flush evicts flushed progress-only entry cleanly.
+	// 3. Successful Flush keeps the bounded TTL overlay entry so concurrent
+	// catalog reads with an older PG MVCC snapshot still observe Read-Your-Writes.
 	store.failErr = nil
 	if err := svc.Flush(ctx); err != nil {
 		t.Fatalf("Flush: %v", err)
 	}
-	if _, ok := svc.LookupOverlay(10, 100); ok {
-		t.Fatal("expected flushed progress-only overlay entry to be evicted")
-	}
-	if cached, _ := svc.OverlayStats(); cached != 0 {
-		t.Fatalf("expected 0 cached users after flushing sole progress entry, got %d", cached)
+	if entry, ok := svc.LookupOverlay(10, 100); !ok || !entry.ProgressOnly || entry.State.PositionMS != 45_000 {
+		t.Fatalf("expected flushed progress-only overlay entry to remain within TTL, got %+v ok=%v", entry, ok)
 	}
 
 	// 4. SetFavorite + ReportPlaybackProgress preserves Favorite across Flush.
