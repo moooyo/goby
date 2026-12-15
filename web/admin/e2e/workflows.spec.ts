@@ -8,6 +8,17 @@ async function installHermeticAdminMocks(page: Page) {
   const consoleErrors: string[] = [];
   const rescrapeCalls: number[] = [];
   const scanCalls: number[] = [];
+  const editionCalls: unknown[] = [];
+  let editionState = {
+    id: 1001,
+    item_id: 42,
+    label: '4K Remux',
+    edition_key: '',
+    edition_revision: 0,
+    can_undo_edition: false,
+    is_default: true,
+    assets: [],
+  };
 
   page.on('pageerror', (err) => pageErrors.push(err.message));
   page.on('console', (msg) => {
@@ -181,7 +192,17 @@ async function installHermeticAdminMocks(page: Page) {
       return json(200, { jobs: filtered });
     }
     if (path === '/admin/v1/users' && method === 'GET') {
-      return json(200, { users, has_more: false, next_cursor: '' });
+      const q = (url.searchParams.get('q') || '').toLowerCase();
+      const limit = Math.max(1, Number(url.searchParams.get('limit') || '50'));
+      const cursor = Number(url.searchParams.get('cursor') || '0');
+      const matched = users.filter((u) => !q || u.username.toLowerCase().includes(q));
+      const slice = matched.slice(cursor, cursor + limit);
+      const hasMore = cursor + limit < matched.length;
+      return json(200, {
+        users: slice,
+        has_more: hasMore,
+        next_cursor: hasMore ? String(cursor + limit) : '',
+      });
     }
     if (path === '/admin/v1/users' && method === 'POST') {
       const body = req.postDataJSON() as { username: string; role: string };
@@ -236,18 +257,37 @@ async function installHermeticAdminMocks(page: Page) {
         title: 'The Matrix',
         kind: 'movie',
         release_year: 1999,
-        versions: [
-          {
-            id: 1001,
-            item_id: 42,
-            label: '4K Remux',
-            edition_key: 'theatrical',
-            edition_revision: 1,
-            can_undo_edition: false,
-            is_default: true,
-            assets: [],
-          },
-        ],
+        versions: [editionState],
+      });
+    }
+    if (path === '/admin/v1/items/42/edition' && method === 'PUT') {
+      const body = req.postDataJSON() as {
+        version_id: number;
+        edition_revision: number;
+        edition_key?: string;
+        undo?: boolean;
+      };
+      editionCalls.push(body);
+      if (body.undo) {
+        editionState = {
+          ...editionState,
+          edition_key: '',
+          edition_revision: editionState.edition_revision + 1,
+          can_undo_edition: false,
+        };
+      } else {
+        editionState = {
+          ...editionState,
+          edition_key: body.edition_key ?? '',
+          edition_revision: editionState.edition_revision + 1,
+          can_undo_edition: true,
+        };
+      }
+      return json(200, {
+        version_id: editionState.id,
+        edition_key: editionState.edition_key,
+        edition_revision: editionState.edition_revision,
+        can_undo_edition: editionState.can_undo_edition,
       });
     }
     if (path === '/admin/v1/playback/active') {
@@ -384,7 +424,7 @@ async function installHermeticAdminMocks(page: Page) {
     return json(404, { error: { code: 'not_found', message: `Unmocked ${method} ${path}` } });
   });
 
-  return { pageErrors, consoleErrors, rescrapeCalls, scanCalls };
+  return { pageErrors, consoleErrors, rescrapeCalls, scanCalls, editionCalls, users };
 }
 
 async function signIn(page: Page) {
@@ -509,4 +549,51 @@ test('admin Wave 1+2 workflows pass end-to-end on desktop and mobile', async ({ 
 
   expect(mocks.pageErrors).toEqual([]);
   expect(mocks.consoleErrors).toEqual([]);
+});
+
+test('edition matching persists and undoes at saved revision inside Versions & Graph tab', async ({
+  page,
+}) => {
+  const mocks = await installHermeticAdminMocks(page);
+  await signIn(page);
+  await page.goto(`${ADMIN_URL}/#/metadata/42`);
+
+  const metaTabs = page.locator('.admin-subtabs [role="tab"]');
+  await expect(metaTabs).toHaveCount(4);
+  await metaTabs.nth(2).click();
+
+  const field = page.getByLabel('Edition group');
+  await field.fill('Theatrical');
+  await page.getByRole('button', { name: 'Save edition' }).click();
+  const undo = page.getByRole('button', { name: 'Undo edition change' });
+  await expect(undo).toBeEnabled();
+  await undo.click();
+  await expect(field).toHaveValue('');
+
+  expect(mocks.editionCalls).toEqual([
+    { version_id: 1001, edition_revision: 0, edition_key: 'Theatrical' },
+    { version_id: 1001, edition_revision: 1, undo: true },
+  ]);
+  expect(mocks.pageErrors).toEqual([]);
+});
+
+test('users cursor pagination resets to page 1 when username prefix changes', async ({ page }) => {
+  const mocks = await installHermeticAdminMocks(page);
+  for (let id = 100; id < 155; id++) {
+    mocks.users.push({ ...mocks.users[1], id, username: `viewer-${id}` });
+  }
+  await signIn(page);
+  await page.getByRole('button', { name: /Users & RBAC/i }).click();
+
+  const nav = page.getByRole('navigation', { name: 'Users pagination' });
+  await expect(nav).toContainText('Page 1 · Showing 50');
+  await nav.getByRole('button', { name: 'Next' }).click();
+  await expect(nav).toContainText('Page 2 · Showing 7');
+  await expect(page.getByText('viewer-154', { exact: true })).toBeVisible();
+
+  await page.getByLabel('Search Username').fill('viewer-14');
+  await expect(nav).toContainText('Page 1 · Showing 10');
+  await expect(nav.getByRole('button', { name: 'Next' })).toBeDisabled();
+  await expect(page.getByText('viewer-154', { exact: true })).toHaveCount(0);
+  expect(mocks.pageErrors).toEqual([]);
 });
