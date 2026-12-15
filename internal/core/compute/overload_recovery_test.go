@@ -327,7 +327,7 @@ func TestErrPoolBusyRetryHonorsBackoffUnderConcurrentOverload(t *testing.T) {
 			t.Fatal(err)
 		}
 		sched.mu.Lock()
-		sched.notifyCacheUpdateLocked()
+		sched.notifyStreamLocked(streamIdentityFor(req))
 		sched.mu.Unlock()
 
 		res := awaitBatchEvent(t, done)

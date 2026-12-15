@@ -39,28 +39,16 @@ const (
 	maxStderrCaptureBytes     = 16 << 10
 )
 
-// ErrFallbackRequired indicates that a job could not be executed by the warm
-// media helper pool (helper absent, busy, or declined with FallbackOK before
-// emitting any output or consuming input).
-var ErrFallbackRequired = errors.New("gpupool: helper unavailable or declined")
+// ErrHelperUnavailable indicates that the warm media helper pool is disabled,
+// closed, mismatched with the requested hardware context, or lost its helper
+// before dispatching the job.
+var ErrHelperUnavailable = errors.New("gpupool: helper unavailable")
 
-// FallbackError wraps a reason with ErrFallbackRequired so callers can match
-// errors.Is(err, gpupool.ErrFallbackRequired) while preserving diagnostics.
-type FallbackError struct {
-	Reason string
-}
+// ErrPoolBusy indicates that no idle warm helper became available within AcquireWait.
+var ErrPoolBusy = errors.New("gpupool: no idle warm helper available")
 
-func (e FallbackError) Error() string {
-	if e.Reason == "" {
-		return ErrFallbackRequired.Error()
-	}
-	return fmt.Sprintf("%s: %s", ErrFallbackRequired.Error(), e.Reason)
-}
-
-func (e FallbackError) Unwrap() error { return ErrFallbackRequired }
-
-// JobError carries a deterministic non-fallback error code and message emitted
-// by goby-media-worker (e.g. code="unsupported" for non-indexable media).
+// JobError carries a deterministic error code and message emitted by
+// goby-media-worker (e.g. code="unsupported" for non-indexable media).
 type JobError struct {
 	Code    string
 	Message string
@@ -107,7 +95,6 @@ type Stats struct {
 	WarmReady       int    `json:"warm_ready"`
 	Busy            int    `json:"busy"`
 	JobsServed      int64  `json:"jobs_served"`
-	FallbackJobs    int64  `json:"fallback_jobs"`
 	FastCancels     int64  `json:"fast_cancels"`
 	Respawns        int64  `json:"respawns"`
 	SessionHits     int64  `json:"session_hits"`
@@ -116,18 +103,18 @@ type Stats struct {
 	CacheDir        string `json:"cache_dir,omitempty"`
 }
 
-// Pool manages resident goby-media-worker subprocesses that keep GPU device
-// contexts, Vulkan derivations, shader caches, decoder surface pools,
-// and stateful StreamSessions warm across jobs and seeks, with multi-session
-// micro-sharding and session-pinned LRU acquisition.
+// Pool manages resident goby-media-worker subprocesses (`1 Process = 1 Fault Domain`)
+// that keep GPU device contexts, Vulkan derivations, shader caches, decoder
+// surface pools, and stateful StreamSessions warm across jobs and seeks with
+// session-pinned LRU acquisition.
 type Pool struct {
 	cfg      Config
 	cacheDir string
 	cacheEnv []string
 
 	idleMu   sync.Mutex
-	idleList []*helperSlot // LRU ordered: index 0 = oldest, len-1 = most recently used
-	waiters  list.List     // FIFO directed handoff queue of *poolSlotWaiter (protected by idleMu)
+	idleList []*warmHelper // LRU ordered: index 0 = oldest, len-1 = most recently used
+	waiters  list.List     // FIFO directed handoff queue of *poolWaiter (protected by idleMu)
 
 	mu                 sync.Mutex
 	started            bool
@@ -145,7 +132,6 @@ type Pool struct {
 	busy          atomic.Int64
 	waiting       atomic.Int64
 	jobsServed    atomic.Int64
-	fallbackJobs  atomic.Int64
 	fastCancels   atomic.Int64
 	respawns      atomic.Int64
 	sessionHits   atomic.Int64
@@ -160,18 +146,9 @@ type helperReadResult struct {
 	err error
 }
 
-// helperSlot represents one concurrent session slot hosted by a resident
-// warmHelper subprocess. Multiple slots share a single OS PID and warm GPU
-// device context while keeping independent stream_key affinity.
-type helperSlot struct {
-	helper          *warmHelper
-	lastStreamKey   string // protected by Pool.idleMu
-	activeStreamKey string // protected by Pool.idleMu
-}
-
-type poolSlotWaiter struct {
+type poolWaiter struct {
 	streamKey string
-	grantCh   chan *helperSlot
+	grantCh   chan *warmHelper
 	elem      *list.Element
 	granted   bool
 	removed   bool
@@ -185,8 +162,9 @@ type warmHelper struct {
 	stderr *syncLimitedBuffer
 
 	readyCh   chan helperReadResult
-	pendingMu sync.Mutex
-	pending   map[uint64]chan helperReadResult
+	callMu    sync.Mutex
+	activeSeq uint64
+	activeCh  chan helperReadResult
 	readDead  bool
 	readErr   error
 
@@ -197,13 +175,17 @@ type warmHelper struct {
 	pid   int
 	ready helperwire.ReadyPayload
 
+	// Affinity keys are guarded exclusively by Pool.idleMu.
+	lastStreamKey   string
+	activeStreamKey string
+
 	stateMu    sync.Mutex
-	activeJobs int
+	busy       bool
 	jobsServed int
 	lastUsedAt time.Time
-	draining   bool
-	respawned  bool
 	retired    bool
+	disposed   bool
+	respawned  bool
 
 	stopOnce  sync.Once
 	killOnce  sync.Once
@@ -313,7 +295,7 @@ func New(cfg Config) *Pool {
 		minWarmProcs: minWarm,
 		cacheDir:     resolvedDir,
 		cacheEnv:     cacheEnv,
-		idleList:     make([]*helperSlot, 0, cfg.PoolSize),
+		idleList:     make([]*warmHelper, 0, cfg.PoolSize),
 		allHelpers:   make(map[*warmHelper]struct{}, cfg.PoolSize),
 		poolCtx:      poolCtx,
 		poolCancel:   poolCancel,
@@ -328,12 +310,6 @@ func (p *Pool) SetWarmupResult(res WarmupResult) {
 		p.cacheDir = res.CacheDir
 		p.mu.Unlock()
 	}
-}
-
-// RecordFallback increments the fallback job counter when a caller bypasses the
-// pool before invoking RunJob (for example after an explicit pre-check).
-func (p *Pool) RecordFallback() {
-	p.fallbackJobs.Add(1)
 }
 
 // CacheDir returns the resolved GPU shader cache directory.
@@ -365,7 +341,6 @@ func (p *Pool) Stats() Stats {
 		WarmReady:       warmReady,
 		Busy:            int(p.busy.Load()),
 		JobsServed:      p.jobsServed.Load(),
-		FallbackJobs:    p.fallbackJobs.Load(),
 		FastCancels:     p.fastCancels.Load(),
 		Respawns:        p.respawns.Load(),
 		SessionHits:     p.sessionHits.Load(),
@@ -497,6 +472,9 @@ func (p *Pool) Close(ctx context.Context) error {
 
 	var shutdownWG sync.WaitGroup
 	p.idleMu.Lock()
+	for i := range p.idleList {
+		p.idleList[i] = nil
+	}
 	p.idleList = p.idleList[:0]
 	p.idleMu.Unlock()
 
@@ -505,15 +483,15 @@ func (p *Pool) Close(ctx context.Context) error {
 			continue
 		}
 		h.stateMu.Lock()
-		h.draining = true
-		active := h.activeJobs
-		if active == 0 && !h.retired {
-			h.retired = true
-		} else {
-			h.stateMu.Unlock()
-			continue
+		h.retired = true
+		claim := !h.busy && !h.disposed
+		if claim {
+			h.disposed = true
 		}
 		h.stateMu.Unlock()
+		if !claim {
+			continue
+		}
 
 		p.unregisterHelper(h)
 		shutdownWG.Add(1)
@@ -611,7 +589,6 @@ func (p *Pool) spawnHelper(ctx context.Context) (*warmHelper, error) {
 		conn:       parentConn,
 		stderr:     stderrBuf,
 		readyCh:    make(chan helperReadResult, 1),
-		pending:    make(map[uint64]chan helperReadResult, 1),
 		stopRead:   make(chan struct{}),
 		waitDone:   make(chan struct{}),
 		pid:        cmd.Process.Pid,
@@ -638,12 +615,11 @@ func (p *Pool) spawnHelper(ctx context.Context) (*warmHelper, error) {
 		xdgCacheDir = filepath.Join(p.cacheDir, "xdg_cache")
 	}
 	hello := helperwire.Message{
-		Op:                helperwire.OpHello,
-		Lane:              p.cfg.Lane,
-		HWBackend:         p.cfg.Hardware.Backend,
-		HWDevice:          p.cfg.Hardware.DevicePath,
-		CacheDir:          xdgCacheDir,
-		MaxConcurrentJobs: 1,
+		Op:        helperwire.OpHello,
+		Lane:      p.cfg.Lane,
+		HWBackend: p.cfg.Hardware.Backend,
+		HWDevice:  p.cfg.Hardware.DevicePath,
+		CacheDir:  xdgCacheDir,
 	}
 	if err := h.conn.Send(hello); err != nil {
 		h.kill()
@@ -685,8 +661,8 @@ func (p *Pool) spawnHelper(ctx context.Context) (*warmHelper, error) {
 }
 
 func (h *warmHelper) registerJob(seq uint64) (chan helperReadResult, error) {
-	h.pendingMu.Lock()
-	defer h.pendingMu.Unlock()
+	h.callMu.Lock()
+	defer h.callMu.Unlock()
 	if h.readDead {
 		if h.readErr != nil {
 			return nil, h.readErr
@@ -694,14 +670,18 @@ func (h *warmHelper) registerJob(seq uint64) (chan helperReadResult, error) {
 		return nil, io.ErrUnexpectedEOF
 	}
 	ch := make(chan helperReadResult, 1)
-	h.pending[seq] = ch
+	h.activeSeq = seq
+	h.activeCh = ch
 	return ch, nil
 }
 
 func (h *warmHelper) unregisterJob(seq uint64) {
-	h.pendingMu.Lock()
-	delete(h.pending, seq)
-	h.pendingMu.Unlock()
+	h.callMu.Lock()
+	if h.activeSeq == seq {
+		h.activeSeq = 0
+		h.activeCh = nil
+	}
+	h.callMu.Unlock()
 }
 
 func (h *warmHelper) readLoop() {
@@ -723,17 +703,19 @@ func (h *warmHelper) readLoop() {
 				case <-h.stopRead:
 				}
 			}
-			h.pendingMu.Lock()
+			h.callMu.Lock()
 			h.readDead = true
 			h.readErr = err
-			for id, ch := range h.pending {
+			ch := h.activeCh
+			h.activeSeq = 0
+			h.activeCh = nil
+			h.callMu.Unlock()
+			if ch != nil {
 				select {
 				case ch <- helperReadResult{err: err}:
 				default:
 				}
-				delete(h.pending, id)
 			}
-			h.pendingMu.Unlock()
 			return
 		}
 
@@ -753,24 +735,14 @@ func (h *warmHelper) readLoop() {
 			continue
 		}
 
-		h.pendingMu.Lock()
+		h.callMu.Lock()
 		var target chan helperReadResult
-		var targetID uint64
-		if msg.ID != 0 {
-			if ch, ok := h.pending[msg.ID]; ok {
-				target = ch
-				targetID = msg.ID
-			}
-		} else if len(h.pending) == 1 {
-			for id, ch := range h.pending {
-				target = ch
-				targetID = id
-			}
+		if h.activeCh != nil && (msg.ID == 0 || msg.ID == h.activeSeq) {
+			target = h.activeCh
+			h.activeSeq = 0
+			h.activeCh = nil
 		}
-		if target != nil {
-			delete(h.pending, targetID)
-		}
-		h.pendingMu.Unlock()
+		h.callMu.Unlock()
 
 		if target != nil {
 			select {

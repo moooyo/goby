@@ -139,9 +139,15 @@ func TestSocketPairTaggedEnvelopeRoundTrip(t *testing.T) {
 		InputMode:        "local_file",
 		VideoStreamIndex: 0,
 		AudioStreamIndex: -1,
+		SourceHDR:        "dolbyvision",
+		DVProfile:        8,
+		DVBLCompatID:     1,
 	})
 	if err != nil {
 		t.Fatalf("marshal spec: %v", err)
+	}
+	if !strings.Contains(string(specJSON), `"dv_profile":8`) || !strings.Contains(string(specJSON), `"dv_bl_compat_id":1`) {
+		t.Fatalf("expected dv_profile and dv_bl_compat_id in spec JSON, got: %s", string(specJSON))
 	}
 	if err := parent.Send(Message{
 		Op:   OpRun,
@@ -157,7 +163,7 @@ func TestSocketPairTaggedEnvelopeRoundTrip(t *testing.T) {
 		t.Fatalf("unexpected run msg: %+v err=%v", gotRun, err)
 	}
 	var decodedSpec JobStartPayload
-	if err := json.Unmarshal(gotRun.Spec, &decodedSpec); err != nil || decodedSpec.JobID != "j-1" {
+	if err := json.Unmarshal(gotRun.Spec, &decodedSpec); err != nil || decodedSpec.JobID != "j-1" || decodedSpec.DVProfile != 8 || decodedSpec.DVBLCompatID != 1 {
 		t.Fatalf("unexpected run spec: %+v err=%v", decodedSpec, err)
 	}
 
@@ -177,11 +183,12 @@ func TestSocketPairTaggedEnvelopeRoundTrip(t *testing.T) {
 		t.Fatalf("unexpected done: %+v err=%v", gotDone, err)
 	}
 
-	if err := child.Send(Message{Op: OpErr, ID: 8, JobID: "j-2", Code: "unsupported", Message: "nope", FallbackOK: true}); err != nil {
+	// Verify unknown fields from Rust (such as legacy fallback_ok) are ignored cleanly.
+	if err := child.Send(json.RawMessage(`{"op":"err","id":8,"job_id":"j-2","code":"unsupported","message":"nope","fallback_ok":true}`)); err != nil {
 		t.Fatalf("Send err: %v", err)
 	}
 	gotErr, _, err := parent.RecvMessage()
-	if err != nil || gotErr.Op != OpErr || !gotErr.FallbackOK || gotErr.Code != "unsupported" {
+	if err != nil || gotErr.Op != OpErr || gotErr.ID != 8 || gotErr.Code != "unsupported" || gotErr.Message != "nope" {
 		t.Fatalf("unexpected err msg: %+v err=%v", gotErr, err)
 	}
 

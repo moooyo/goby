@@ -71,17 +71,16 @@ func runGPUPoolMockHelper() int {
 			_ = f.Close()
 		}
 	}
-	appendLog(fmt.Sprintf("HELLO pid=%d lane=%s max_jobs=%d", os.Getpid(), hello.Lane, hello.MaxConcurrentJobs))
+	appendLog(fmt.Sprintf("HELLO pid=%d lane=%s", os.Getpid(), hello.Lane))
 
 	if err := conn.Send(helperwire.Message{
-		Op:                helperwire.OpReady,
-		PID:               os.Getpid(),
-		HWBackend:         hello.HWBackend,
-		HWDevice:          hello.HWDevice,
-		HWContextWarm:     true,
-		LibavVersion:      "gpupool-mock/2.0",
-		SupportedJobs:     []string{helperwire.JobKindTranscode, helperwire.JobKindProbe},
-		MaxConcurrentJobs: 1,
+		Op:            helperwire.OpReady,
+		PID:           os.Getpid(),
+		HWBackend:     hello.HWBackend,
+		HWDevice:      hello.HWDevice,
+		HWContextWarm: true,
+		LibavVersion:  "gpupool-mock/2.0",
+		SupportedJobs: []string{helperwire.JobKindTranscode, helperwire.JobKindProbe},
 	}); err != nil {
 		return 7
 	}
@@ -282,12 +281,11 @@ func runGPUPoolMockHelper() int {
 			case strings.HasPrefix(job.JobID, "fallback-"):
 				closeJobFDs()
 				_ = conn.Send(helperwire.Message{
-					Op:         helperwire.OpErr,
-					ID:         item.msg.ID,
-					JobID:      job.JobID,
-					Code:       "unsupported",
-					Message:    "declined by mock helper",
-					FallbackOK: true,
+					Op:      helperwire.OpErr,
+					ID:      item.msg.ID,
+					JobID:   job.JobID,
+					Code:    "unsupported",
+					Message: "declined by mock helper",
 				})
 
 			case strings.HasPrefix(job.JobID, "wedge-"):
@@ -668,8 +666,8 @@ func TestPoolWedgedHelperKilledRespawnedNoGoroutineLeak(t *testing.T) {
 	t.Fatalf("goroutine count = %d, baseline = %d (possible leak)", runtime.NumGoroutine(), baseGoroutines)
 }
 
-func TestPoolFallbackWhenHelperAbsentOrDeclines(t *testing.T) {
-	t.Run("helper binary absent returns ErrFallbackRequired without touching input", func(t *testing.T) {
+func TestPoolErrorsWhenHelperAbsentOrDeclines(t *testing.T) {
+	t.Run("helper binary absent returns ErrHelperUnavailable without touching input", func(t *testing.T) {
 		pool := New(Config{
 			HelperBin: "",
 			Hardware:  testVAAPIMatrix(false),
@@ -692,15 +690,15 @@ func TestPoolFallbackWhenHelperAbsentOrDeclines(t *testing.T) {
 			t.Fatal("consumeOutput should not be called when helper is absent")
 			return false, nil
 		})
-		if !errors.Is(err, ErrFallbackRequired) {
-			t.Fatalf("err = %v, want ErrFallbackRequired", err)
+		if !errors.Is(err, ErrHelperUnavailable) {
+			t.Fatalf("err = %v, want ErrHelperUnavailable", err)
 		}
 		if in.Len() != len("must-not-be-read") {
-			t.Fatalf("input reader was consumed before fallback: remaining=%d", in.Len())
+			t.Fatalf("input reader was consumed: remaining=%d", in.Len())
 		}
 	})
 
-	t.Run("range_url helper FallbackOK returns ErrFallbackRequired and keeps helper warm", func(t *testing.T) {
+	t.Run("helper OpErr returns JobError and keeps helper warm", func(t *testing.T) {
 		pool, _ := newMockPool(t, 1, 256, false, time.Second)
 		err := pool.RunJob(context.Background(), helperwire.JobStartPayload{
 			JobID:            "fallback-1",
@@ -715,16 +713,17 @@ func TestPoolFallbackWhenHelperAbsentOrDeclines(t *testing.T) {
 			_, rerr := io.ReadAll(r)
 			return false, rerr
 		})
-		if !errors.Is(err, ErrFallbackRequired) {
-			t.Fatalf("err = %v, want ErrFallbackRequired", err)
+		var jobErr JobError
+		if !errors.As(err, &jobErr) || jobErr.Code != "unsupported" {
+			t.Fatalf("err = %v, want JobError{Code: unsupported}", err)
 		}
 		st := pool.Stats()
-		if st.FallbackJobs != 1 || st.WarmReady != 1 || st.Respawns != 0 {
-			t.Fatalf("expected warm helper retained after FallbackOK, got %+v", st)
+		if st.WarmReady != 1 || st.Respawns != 0 {
+			t.Fatalf("expected warm helper retained after OpErr, got %+v", st)
 		}
 	})
 
-	t.Run("FallbackOK arriving before consumer EOF error still returns ErrFallbackRequired", func(t *testing.T) {
+	t.Run("OpErr arriving before consumer EOF error still returns JobError", func(t *testing.T) {
 		pool, _ := newMockPool(t, 1, 256, false, time.Second)
 		err := pool.RunJob(context.Background(), helperwire.JobStartPayload{
 			JobID:            "fallback-ctrl-first",
@@ -738,20 +737,20 @@ func TestPoolFallbackWhenHelperAbsentOrDeclines(t *testing.T) {
 		}, nil, func(r io.Reader) (bool, error) {
 			var buf [16]byte
 			_, rerr := r.Read(buf[:])
-			// Delay returning the consumer EOF error so OpErr{FallbackOK: true}
-			// is guaranteed to be processed first (ctrlDone=true before consumeDone).
+			// Delay returning the consumer EOF error so OpErr is processed first.
 			time.Sleep(25 * time.Millisecond)
 			if rerr == nil {
 				rerr = io.EOF
 			}
 			return false, fmt.Errorf("read cmaf init: %w", rerr)
 		})
-		if !errors.Is(err, ErrFallbackRequired) {
-			t.Fatalf("err = %v, want ErrFallbackRequired", err)
+		var jobErr JobError
+		if !errors.As(err, &jobErr) || jobErr.Code != "unsupported" {
+			t.Fatalf("err = %v, want JobError{Code: unsupported}", err)
 		}
 		st := pool.Stats()
-		if st.FallbackJobs != 1 || st.WarmReady != 1 || st.Respawns != 0 {
-			t.Fatalf("expected warm helper retained after ctrl-first FallbackOK, got %+v", st)
+		if st.WarmReady != 1 || st.Respawns != 0 {
+			t.Fatalf("expected warm helper retained after ctrl-first OpErr, got %+v", st)
 		}
 	})
 }
@@ -961,12 +960,12 @@ func TestPoolConfigurableAcquireWaitQueuesBurst(t *testing.T) {
 		}
 
 		st := pool.Stats()
-		if st.JobsServed != 2 || st.FallbackJobs != 0 {
-			t.Fatalf("expected 2 warm jobs and 0 fallbacks, got %+v", st)
+		if st.JobsServed != 2 {
+			t.Fatalf("expected 2 warm jobs, got %+v", st)
 		}
 	})
 
-	t.Run("short AcquireWait falls back when single helper stays busy", func(t *testing.T) {
+	t.Run("short AcquireWait returns ErrPoolBusy when single helper stays busy", func(t *testing.T) {
 		pool := newSingleSlotPool(t, 20*time.Millisecond)
 
 		firstDone := make(chan error, 1)
@@ -1007,16 +1006,143 @@ func TestPoolConfigurableAcquireWaitQueuesBurst(t *testing.T) {
 			_, rerr := io.ReadAll(r)
 			return false, rerr
 		})
-		if !errors.Is(err2, ErrFallbackRequired) {
-			t.Fatalf("expected ErrFallbackRequired with 20ms AcquireWait, got: %v", err2)
+		if !errors.Is(err2, ErrPoolBusy) {
+			t.Fatalf("expected ErrPoolBusy with 20ms AcquireWait, got: %v", err2)
 		}
 		if err1 := <-firstDone; err1 != nil {
 			t.Fatalf("first RunJob failed: %v", err1)
 		}
-		if st := pool.Stats(); st.FallbackJobs != 1 || st.JobsServed != 1 {
-			t.Fatalf("expected 1 served and 1 fallback, got %+v", st)
+		if st := pool.Stats(); st.JobsServed != 1 {
+			t.Fatalf("expected 1 served job, got %+v", st)
 		}
 	})
+}
+
+func TestSingleSlotCancelAndCrashRecovery(t *testing.T) {
+	pool, _ := newMockPool(t, 1, 256, false, 2*time.Second)
+	initialPIDs := pool.ActiveHelperPIDs()
+	if len(initialPIDs) != 1 {
+		t.Fatalf("expected 1 helper PID, got %v", initialPIDs)
+	}
+	initialPID := initialPIDs[0]
+
+	// 1. Cancel an active job cleanly: same warm PID is retained and serves the next job.
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	chunkSeen := make(chan struct{}, 1)
+	err := pool.RunJob(cancelCtx, helperwire.JobStartPayload{
+		JobID:            "cancel-under-bulk-single",
+		StreamKey:        "recover:1",
+		Mode:             "window_cmaf",
+		InputMode:        "demux_stream",
+		VideoStreamIndex: 0,
+		AudioStreamIndex: -1,
+		VideoCodec:       "h264",
+		SourceCodec:      "h264",
+	}, bytes.NewReader([]byte("bulk-in")), func(r io.Reader) (bool, error) {
+		buf := make([]byte, 16)
+		if _, rerr := r.Read(buf); rerr == nil {
+			select {
+			case chunkSeen <- struct{}{}:
+			default:
+			}
+			cancel()
+		}
+		_, rerr := io.ReadAll(r)
+		return false, rerr
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled job err = %v, want context.Canceled", err)
+	}
+	if st := pool.Stats(); st.FastCancels != 1 || st.Respawns != 0 || st.WarmReady != 1 {
+		t.Fatalf("expected fast cancel without respawn, got %+v", st)
+	}
+	if gotPID := pool.LastHelperPID(); gotPID != initialPID {
+		t.Fatalf("cancel ran on PID %d, want %d", gotPID, initialPID)
+	}
+
+	// 2. Crash the single helper mid-job: pool retires it, respawns a fresh PID,
+	//    and recovers cleanly for the next job.
+	crashErr := pool.RunJob(context.Background(), helperwire.JobStartPayload{
+		JobID:            "crash",
+		StreamKey:        "recover:1",
+		Mode:             "window_cmaf",
+		InputMode:        "demux_stream",
+		VideoStreamIndex: 0,
+		AudioStreamIndex: -1,
+		VideoCodec:       "h264",
+		SourceCodec:      "h264",
+	}, bytes.NewReader([]byte("crash-in")), func(r io.Reader) (bool, error) {
+		_, rerr := io.ReadAll(r)
+		return false, rerr
+	})
+	if crashErr == nil {
+		t.Fatal("expected IPC error from crashed helper")
+	}
+
+	var recoveredOut []byte
+	if err := pool.RunJob(context.Background(), helperwire.JobStartPayload{
+		JobID:            "ok-after-crash",
+		StreamKey:        "recover:1",
+		Mode:             "window_cmaf",
+		InputMode:        "demux_stream",
+		VideoStreamIndex: 0,
+		AudioStreamIndex: -1,
+		VideoCodec:       "h264",
+		SourceCodec:      "h264",
+	}, bytes.NewReader([]byte("ok-in")), func(r io.Reader) (bool, error) {
+		var rerr error
+		recoveredOut, rerr = io.ReadAll(r)
+		return false, rerr
+	}); err != nil {
+		t.Fatalf("post-crash recovery RunJob failed: %v", err)
+	}
+	if string(recoveredOut) != "OUT:ok-after-crash:recover:1" {
+		t.Fatalf("recoveredOut = %q, want OUT:ok-after-crash:recover:1", string(recoveredOut))
+	}
+	if newPID := pool.LastHelperPID(); newPID == 0 || newPID == initialPID {
+		t.Fatalf("expected fresh respawned PID != %d, got %d", initialPID, newPID)
+	}
+	if st := pool.Stats(); st.Respawns < 1 || st.WarmReady != 1 || st.Busy != 0 {
+		t.Fatalf("unexpected post-recovery stats: %+v", st)
+	}
+}
+
+func TestHelperSupportsJobDolbyVisionPreserveHDR(t *testing.T) {
+	// VAAPI matrix WITHOUT Vulkan libplacebo: HDR10-compatible DoVi (P8.1 / P7)
+	// with PreserveHDR=true must be supported without requiring libplacebo, while
+	// DoVi P5 (IPTPQc2, non-HDR10-compatible) cannot preserve HDR and must require
+	// Vulkan libplacebo tone-mapping.
+	vaapiNoPlacebo := hwspec.HardwareMatrix{
+		Backend:    hwspec.BackendVAAPI,
+		DevicePath: "/dev/dri/renderD128",
+		Decode:     []hwspec.CodecCap{{Codec: "hevc", MaxBitDepth: 10, Chroma: []string{hwspec.Chroma420}}},
+		Encode:     []hwspec.CodecCap{{Codec: "hevc", MaxBitDepth: 10, Chroma: []string{hwspec.Chroma420}}},
+		Filters:    hwspec.FilterCap{ScaleVAAPI: true, VulkanLibplacebo: false},
+	}
+	ready := &helperwire.ReadyPayload{HWBackend: hwspec.BackendVAAPI, HWContextWarm: true}
+
+	p81 := helperwire.JobStartPayload{
+		Mode:             "window_cmaf",
+		VideoCodec:       "hevc",
+		TargetBitDepth:   10,
+		SourceCodec:      "hevc",
+		SourceBitDepth:   10,
+		SourceHDR:        hwspec.HDRDolbyVision,
+		DVProfile:        8,
+		DVBLCompatID:     1,
+		PreserveHDR:      true,
+		AudioStreamIndex: -1,
+	}
+	if !HelperSupportsJob(p81, vaapiNoPlacebo, ready) {
+		t.Fatal("expected HelperSupportsJob=true for DoVi P8.1 PreserveHDR=true on VAAPI without libplacebo")
+	}
+
+	p5 := p81
+	p5.DVProfile = 5
+	p5.DVBLCompatID = 0
+	if HelperSupportsJob(p5, vaapiNoPlacebo, ready) {
+		t.Fatal("expected HelperSupportsJob=false for DoVi P5 without Vulkan libplacebo")
+	}
 }
 
 func TestHelperSupportsJobInterlacedAndVideoToolbox(t *testing.T) {
@@ -1245,84 +1371,84 @@ func TestPoolSessionAffinityAndLRUEviction(t *testing.T) {
 	}
 
 	// 1. Cold acquisitions bind distinct streams to cold helpers without eviction.
-	a, ok := p.acquireSlotForStream(ctx, "stream-A")
-	if !ok || a.helper.pid != 101 {
-		t.Fatalf("stream-A cold acquire got slot=%v ok=%v, want 101", a, ok)
+	a, err := p.acquireHelperForStream(ctx, "stream-A")
+	if err != nil || a.pid != 101 {
+		t.Fatalf("stream-A cold acquire got helper=%v err=%v, want 101", a, err)
 	}
-	p.releaseSlot(a, false)
+	p.releaseHelper(a, false)
 
-	b, ok := p.acquireSlotForStream(ctx, "stream-B")
-	if !ok || b.helper.pid != 102 {
-		t.Fatalf("stream-B cold acquire got slot=%v ok=%v, want 102", b, ok)
+	b, err := p.acquireHelperForStream(ctx, "stream-B")
+	if err != nil || b.pid != 102 {
+		t.Fatalf("stream-B cold acquire got helper=%v err=%v, want 102", b, err)
 	}
-	p.releaseSlot(b, false)
+	p.releaseHelper(b, false)
 
-	c, ok := p.acquireSlotForStream(ctx, "stream-C")
-	if !ok || c.helper.pid != 103 {
-		t.Fatalf("stream-C cold acquire got slot=%v ok=%v, want 103", c, ok)
+	c, err := p.acquireHelperForStream(ctx, "stream-C")
+	if err != nil || c.pid != 103 {
+		t.Fatalf("stream-C cold acquire got helper=%v err=%v, want 103", c, err)
 	}
-	p.releaseSlot(c, false)
+	p.releaseHelper(c, false)
 
 	// 2. Re-acquiring stream-A must hit h1 (exact affinity), moving h1 to MRU tail.
-	a2, ok := p.acquireSlotForStream(ctx, "stream-A")
-	if !ok || a2.helper.pid != 101 {
-		t.Fatalf("stream-A affinity hit got pid=%d ok=%v, want 101", a2.helper.pid, ok)
+	a2, err := p.acquireHelperForStream(ctx, "stream-A")
+	if err != nil || a2.pid != 101 {
+		t.Fatalf("stream-A affinity hit got pid=%d err=%v, want 101", a2.pid, err)
 	}
-	p.releaseSlot(a2, false)
+	p.releaseHelper(a2, false)
 
 	// Idle LRU order is now: [h2 (stream-B, oldest), h3 (stream-C), h1 (stream-A, MRU)].
 	// 3. A new stream-D must evict LRU h2 (stream-B), preserving h3 and h1.
-	d, ok := p.acquireSlotForStream(ctx, "stream-D")
-	if !ok || d.helper.pid != 102 {
-		t.Fatalf("stream-D LRU eviction got pid=%d ok=%v, want 102 (oldest)", d.helper.pid, ok)
+	d, err := p.acquireHelperForStream(ctx, "stream-D")
+	if err != nil || d.pid != 102 {
+		t.Fatalf("stream-D LRU eviction got pid=%d err=%v, want 102 (oldest)", d.pid, err)
 	}
-	p.releaseSlot(d, false)
+	p.releaseHelper(d, false)
 
-	// 4. Directed affinity handoff under saturation: when all slots are busy and
+	// 4. Directed affinity handoff under saturation: when all helpers are busy and
 	//    both stream-E and stream-A are queued, releasing h1 (warm for stream-A)
 	//    hands h1 directly to stream-A with zero grace-wait sleep.
-	aBusy, ok := p.acquireSlotForStream(ctx, "stream-A")
-	if !ok || aBusy.helper.pid != 101 {
-		t.Fatalf("stream-A busy acquire got pid=%d, want 101", aBusy.helper.pid)
+	aBusy, err := p.acquireHelperForStream(ctx, "stream-A")
+	if err != nil || aBusy.pid != 101 {
+		t.Fatalf("stream-A busy acquire got pid=%d err=%v, want 101", aBusy.pid, err)
 	}
-	cBusy, ok := p.acquireSlotForStream(ctx, "stream-C")
-	if !ok || cBusy.helper.pid != 103 {
-		t.Fatalf("stream-C busy acquire got pid=%d, want 103", cBusy.helper.pid)
+	cBusy, err := p.acquireHelperForStream(ctx, "stream-C")
+	if err != nil || cBusy.pid != 103 {
+		t.Fatalf("stream-C busy acquire got pid=%d err=%v, want 103", cBusy.pid, err)
 	}
-	dBusy, ok := p.acquireSlotForStream(ctx, "stream-D")
-	if !ok || dBusy.helper.pid != 102 {
-		t.Fatalf("stream-D busy acquire got pid=%d, want 102", dBusy.helper.pid)
+	dBusy, err := p.acquireHelperForStream(ctx, "stream-D")
+	if err != nil || dBusy.pid != 102 {
+		t.Fatalf("stream-D busy acquire got pid=%d err=%v, want 102", dBusy.pid, err)
 	}
-	eDone := make(chan *helperSlot, 1)
-	aDone := make(chan *helperSlot, 1)
+	eDone := make(chan *warmHelper, 1)
+	aDone := make(chan *warmHelper, 1)
 	go func() {
-		s, _ := p.acquireSlotForStream(ctx, "stream-E")
-		eDone <- s
+		h, _ := p.acquireHelperForStream(ctx, "stream-E")
+		eDone <- h
 	}()
 	// Wait until stream-E is queued ahead of stream-A.
 	for p.waiting.Load() < 1 {
 		time.Sleep(time.Millisecond)
 	}
 	go func() {
-		s, _ := p.acquireSlotForStream(ctx, "stream-A")
-		aDone <- s
+		h, _ := p.acquireHelperForStream(ctx, "stream-A")
+		aDone <- h
 	}()
 	for p.waiting.Load() < 2 {
 		time.Sleep(time.Millisecond)
 	}
-	p.releaseSlot(aBusy, false)
+	p.releaseHelper(aBusy, false)
 	aNext := <-aDone
-	if aNext == nil || aNext.helper.pid != 101 {
+	if aNext == nil || aNext.pid != 101 {
 		t.Fatalf("stream-A directed handoff got %+v, want pid 101", aNext)
 	}
-	p.releaseSlot(cBusy, false)
+	p.releaseHelper(cBusy, false)
 	eNext := <-eDone
-	if eNext == nil || eNext.helper.pid != 103 {
+	if eNext == nil || eNext.pid != 103 {
 		t.Fatalf("stream-E FIFO handoff got %+v, want pid 103", eNext)
 	}
-	p.releaseSlot(aNext, false)
-	p.releaseSlot(eNext, false)
-	p.releaseSlot(dBusy, false)
+	p.releaseHelper(aNext, false)
+	p.releaseHelper(eNext, false)
+	p.releaseHelper(dBusy, false)
 
 	st := p.Stats()
 	if st.SessionHits != 5 {

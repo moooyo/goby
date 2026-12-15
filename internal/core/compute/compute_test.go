@@ -2954,11 +2954,12 @@ func TestSchedulerCrossSessionPendingStartCoalescesInitAndSeg0(t *testing.T) {
 		}
 	}()
 
-	// Wait until Session A registers its pendingStartCh.
+	// Wait until Session A registers its pending producer.
 	deadline := time.Now().Add(time.Second)
 	for time.Now().Before(deadline) {
 		sched.mu.Lock()
-		hasPending := sched.findCoveringPendingStartLocked(streamIdentityFor(baseReq), 0, nil) != nil
+		prod := sched.findCoveringProducerLocked(streamIdentityFor(baseReq), 0, nil, nil)
+		hasPending := prod != nil && prod.phase != producerRunning
 		sched.mu.Unlock()
 		if hasPending {
 			break
@@ -3238,12 +3239,12 @@ func TestSchedulerAcquireSlotWakesImmediatelyOnCacheFill(t *testing.T) {
 	// Give the goroutine a moment to enter acquireSlotForSegment and wait on poolSem/cacheNotify.
 	time.Sleep(25 * time.Millisecond)
 
-	// Simulate another stream filling seg 4 into segcache and broadcasting cacheNotify.
+	// Simulate another stream filling seg 4 into segcache and notifying its stream.
 	if err := cache.Put(ctx, req.CacheKey(4), []byte("peer-filled-seg-4")); err != nil {
 		t.Fatalf("cache.Put: %v", err)
 	}
 	sched.mu.Lock()
-	sched.notifyCacheUpdateLocked()
+	sched.notifyStreamLocked(streamIdentityFor(req))
 	sched.mu.Unlock()
 
 	res := <-doneCh

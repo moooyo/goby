@@ -259,7 +259,7 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 				return err
 			}
 			s.mu.Lock()
-			s.notifyCacheUpdateLocked()
+			s.notifyStreamLocked(st.streamKey)
 			s.mu.Unlock()
 		} else if len(completeBytes) > 0 {
 			putCtx := context.WithoutCancel(st.ctx)
@@ -274,7 +274,7 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 				return err
 			}
 			s.mu.Lock()
-			s.notifyCacheUpdateLocked()
+			s.notifyStreamLocked(st.streamKey)
 			s.mu.Unlock()
 		}
 
@@ -300,7 +300,8 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 		curBatch = int(st.batchSize.Load())
 		if curBatch > 0 {
 			if segIdx+1 < st.startSeg+curBatch && s.fgWaiters.Load() > 0 {
-				if s.yieldSpeculativeLookahead(st, segIdx) {
+				shouldYield := st.jumpStart || st.startedAsPrefetch || (segIdx-st.startSeg+1) >= contendedSequentialBatchSegments
+				if shouldYield && s.yieldSpeculativeLookahead(st, segIdx) {
 					return errBatchComplete
 				}
 			}
@@ -439,15 +440,7 @@ func (s *Scheduler) finishStream(st *activeStream, runErr error) {
 	// Detach stream and release capacity exactly once AFTER executor exit and
 	// BEFORE closing st.done so waiters observe updated slot ownership.
 	s.mu.Lock()
-	if m := s.byStream[st.streamKey]; m != nil {
-		if _, existed := m[st]; existed {
-			delete(m, st)
-			s.activeStreamsCount.Add(-1)
-		}
-		if len(m) == 0 {
-			delete(s.byStream, st.streamKey)
-		}
-	}
+	s.removeRunningProducerLocked(st)
 	owner := st.slotOwner
 	retainSlot := st.retainSlotOnExit
 	st.slotOwner = nil
@@ -730,13 +723,7 @@ func (s *Scheduler) maybePrefetchNextBatch(req SegmentRequest, sKey streamIdenti
 		return
 	}
 	nextKey := req.CacheKey(nextStart)
-	if s.findCoveringPeerLocked(sKey, nextStart, nil) != nil ||
-		s.findCoveringPendingStartLocked(sKey, nextStart, nil) != nil {
-		bt.prefetchedStart = nextStart
-		s.mu.Unlock()
-		return
-	}
-	if _, starting := s.starting[nextKey]; starting {
+	if s.findCoveringProducerLocked(sKey, nextStart, nil, nil) != nil {
 		bt.prefetchedStart = nextStart
 		s.mu.Unlock()
 		return
@@ -815,7 +802,7 @@ func (s *Scheduler) maybePrefetchNextBatch(req SegmentRequest, sKey streamIdenti
 		}
 
 		s.mu.Lock()
-		hasPeer := s.findCoveringPeerLocked(sKey, nextStart, nil) != nil
+		hasPeer := s.findCoveringProducerLocked(sKey, nextStart, nil, nil) != nil
 		if s.closed || pfCtx.Err() != nil || s.hasForegroundWaitersLocked() || s.sessionBatches[k] != origBT ||
 			(req.IntentRevision > 0 && s.isStaleLocalIntentLocked(req.SessionID, lane, req.IntentRevision)) ||
 			hasPeer {
@@ -848,12 +835,7 @@ func (s *Scheduler) maybePrefetchNextBatch(req SegmentRequest, sKey streamIdenti
 		if b := s.effectiveBatchSize(prefetchReq); b > 0 {
 			st.batchSize.Store(int32(b))
 		}
-		if s.byStream[sKey] == nil {
-			s.byStream[sKey] = make(map[*activeStream]struct{})
-		}
-		s.byStream[sKey][st] = struct{}{}
-		s.activeStreamsCount.Add(1)
-		s.notifyCacheUpdateLocked()
+		s.registerRunningProducerLocked(sKey, st)
 		s.mu.Unlock()
 
 		runErr := s.runStreamCore(st, prefetchReq)
@@ -925,14 +907,17 @@ func (s *Scheduler) acquireSlotForSegment(
 	timer := time.NewTimer(s.cfg.QueueTimeout)
 	defer timer.Stop()
 
+	s.enterStreamWatch(sKey)
+	defer s.leaveStreamWatch(sKey)
+
 	for {
-		notifyCh := s.cacheNotifyCh()
+		notifyCh := s.streamNotifyCh(sKey)
 		if h, hit := s.openCachedHandle(ctx, key); hit {
 			s.cancelSlotWaiter(w)
 			return h, false, false, nil
 		}
 		s.mu.RLock()
-		hasPeer := !s.closed && s.findCoveringPeerLocked(sKey, key.Index, nil) != nil
+		hasPeer := !s.closed && s.findCoveringRunningStreamLocked(sKey, key.Index, nil) != nil
 		s.mu.RUnlock()
 		if hasPeer {
 			s.cancelSlotWaiter(w)
@@ -979,38 +964,51 @@ func (s *Scheduler) crossSessionForwardSkip() int {
 	return max(s.cfg.MaxForwardSkipSegments, min(s.cfg.LookaheadSegments, 3))
 }
 
-func (s *Scheduler) findCoveringPeerLocked(sKey streamIdentity, segIdx int, exclude *activeStream) *activeStream {
+func (s *Scheduler) findCoveringRunningStreamLocked(sKey streamIdentity, segIdx int, exclude *activeStream) *activeStream {
+	e := s.streams[sKey]
+	if e == nil {
+		return nil
+	}
 	maxSkip := s.crossSessionForwardSkip()
-	streams := s.byStream[sKey]
-	for st := range streams {
-		if st == exclude {
+	for prod := range e.producers {
+		if prod.phase != producerRunning || prod.stream == nil || prod.stream == exclude {
 			continue
 		}
-		if st.covers(segIdx, maxSkip) {
-			return st
+		if prod.stream.covers(segIdx, maxSkip) {
+			return prod.stream
 		}
 	}
 	return nil
 }
 
-func (s *Scheduler) findCoveringPendingStartSessionLocked(sKey streamIdentity, segIdx int, exclude *sessionState) *sessionState {
+// findCoveringProducerLocked searches s.streams[sKey] for a producer covering
+// segIdx, preferring an already-running stream over a pending/starting producer.
+// Caller must hold s.mu (read or write).
+func (s *Scheduler) findCoveringProducerLocked(
+	sKey streamIdentity,
+	segIdx int,
+	excludeStream *activeStream,
+	excludeOwner *sessionState,
+) *streamProducer {
+	e := s.streams[sKey]
+	if e == nil {
+		return nil
+	}
 	maxSkip := s.crossSessionForwardSkip()
-	for peerSess := range s.pendingByStream[sKey] {
-		if peerSess == exclude || peerSess.pendingStartCh == nil {
+	var pendingMatch *streamProducer
+	for prod := range e.producers {
+		if prod.phase == producerRunning {
+			if prod.stream != nil && prod.stream != excludeStream && prod.stream.covers(segIdx, maxSkip) {
+				return prod
+			}
 			continue
 		}
-		if pendingStartCovers(peerSess.pendingStreamKey, peerSess.pendingStartSeg, sKey, segIdx, maxSkip) {
-			return peerSess
+		if pendingMatch == nil && prod.owner != excludeOwner &&
+			pendingStartCovers(prod.key, prod.startSeg, sKey, segIdx, maxSkip) {
+			pendingMatch = prod
 		}
 	}
-	return nil
-}
-
-func (s *Scheduler) findCoveringPendingStartLocked(sKey streamIdentity, segIdx int, exclude *sessionState) chan struct{} {
-	if peerSess := s.findCoveringPendingStartSessionLocked(sKey, segIdx, exclude); peerSess != nil {
-		return peerSess.pendingStartCh
-	}
-	return nil
+	return pendingMatch
 }
 
 // probeCacheBoundary scans [startSeg+1 .. startSeg+defaultBatch-1] in segcache
@@ -1033,10 +1031,14 @@ func (s *Scheduler) probeCacheBoundary(
 // clampBatchAgainstPeersLocked further clamps limit at the first segment already
 // covered by an in-flight peer stream on sKey. Caller holds s.mu.
 func (s *Scheduler) clampBatchAgainstPeersLocked(sKey streamIdentity, startSeg int, limit int) int {
+	e := s.streams[sKey]
+	if e == nil {
+		return limit
+	}
 	for k := 1; k < limit; k++ {
 		target := startSeg + k
-		for st := range s.byStream[sKey] {
-			if st.covers(target, s.cfg.MaxForwardSkipSegments) {
+		for prod := range e.producers {
+			if prod.phase == producerRunning && prod.stream != nil && prod.stream.covers(target, s.cfg.MaxForwardSkipSegments) {
 				return k
 			}
 		}
@@ -1046,8 +1048,8 @@ func (s *Scheduler) clampBatchAgainstPeersLocked(sKey streamIdentity, startSeg i
 
 // waitBusyBackoff waits up to wait before retrying after a backend ErrPoolBusy
 // rejection while still waking early if key becomes warm in local segcache or
-// a covering peer stream launches. Unrelated cacheNotify events (such as other
-// sessions retrying) do not break the backoff timer, preventing busy-spin storms.
+// a covering peer stream launches. Per-stream notifications ensure unrelated
+// streams never break the backoff timer.
 func (s *Scheduler) waitBusyBackoff(
 	ctx context.Context,
 	preemptCh <-chan struct{},
@@ -1058,11 +1060,14 @@ func (s *Scheduler) waitBusyBackoff(
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
 
+	s.enterStreamWatch(sKey)
+	defer s.leaveStreamWatch(sKey)
+
 	_, hasResident := segcache.LocalStore(s.cache).(interface {
 		Resident(segcache.SegmentKey) bool
 	})
 	for {
-		notifyCh := s.cacheNotifyCh()
+		notifyCh := s.streamNotifyCh(sKey)
 		if hasResident {
 			if segcache.Resident(s.cache, key) {
 				return nil
@@ -1071,7 +1076,7 @@ func (s *Scheduler) waitBusyBackoff(
 			return nil
 		}
 		s.mu.RLock()
-		hasPeer := !s.closed && s.findCoveringPeerLocked(sKey, key.Index, nil) != nil
+		hasPeer := !s.closed && s.findCoveringRunningStreamLocked(sKey, key.Index, nil) != nil
 		s.mu.RUnlock()
 		if hasPeer {
 			return nil

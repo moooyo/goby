@@ -44,9 +44,11 @@ func (p *Pool) RunJobWithArena(
 	if consumeOutput == nil {
 		return errors.New("gpupool: consumeOutput callback is required")
 	}
-	if p.cfg.HelperBin == "" || !HelperSupportsJob(payload, p.cfg.Hardware, nil) {
-		p.fallbackJobs.Add(1)
-		return FallbackError{Reason: "helper disabled or job unsupported"}
+	if p.cfg.HelperBin == "" {
+		return fmt.Errorf("%w: helper disabled", ErrHelperUnavailable)
+	}
+	if !HelperSupportsJob(payload, p.cfg.Hardware, nil) {
+		return JobError{Code: "unsupported", Message: "job unsupported by helper"}
 	}
 
 	var inFile *os.File
@@ -190,8 +192,7 @@ func (p *Pool) runJobWithFDs(
 		return nil, errors.New("gpupool: consumeOutput callback is required when wantOutput is true")
 	}
 	if p.cfg.HelperBin == "" {
-		p.fallbackJobs.Add(1)
-		return nil, FallbackError{Reason: "helper disabled"}
+		return nil, fmt.Errorf("%w: helper disabled", ErrHelperUnavailable)
 	}
 
 	specJSON, err := marshalJobSpec(spec)
@@ -199,31 +200,27 @@ func (p *Pool) runJobWithFDs(
 		return nil, err
 	}
 
-	slot, ok := p.acquireSlotForStream(ctx, extractStreamKeyFromSpec(spec))
-	if !ok {
-		p.fallbackJobs.Add(1)
-		return nil, FallbackError{Reason: "no idle warm helper available"}
+	h, err := p.acquireHelperForStream(ctx, extractStreamKeyFromSpec(spec))
+	if err != nil {
+		return nil, err
 	}
-	h := slot.helper
 
 	// Guard against helpers that exited while sitting idle in the pool.
 	select {
 	case <-h.waitDone:
-		p.retireSlotAndRespawn(slot)
-		p.fallbackJobs.Add(1)
-		return nil, FallbackError{Reason: "idle helper exited unexpectedly"}
+		p.retireHelperAndRespawn(h)
+		return nil, fmt.Errorf("%w: idle helper exited unexpectedly", ErrHelperUnavailable)
 	default:
 	}
 
 	if validateReady != nil && !validateReady(&h.ready) {
-		p.releaseSlot(slot, false)
-		p.fallbackJobs.Add(1)
-		return nil, FallbackError{Reason: "warm helper hardware context mismatch"}
+		p.releaseHelper(h, false)
+		return nil, fmt.Errorf("%w: warm helper hardware context mismatch", ErrHelperUnavailable)
 	}
 
 	jp, err := openJobPipes(inFile, input, arenaFile, wantOutput)
 	if err != nil {
-		p.releaseSlot(slot, false)
+		p.releaseHelper(h, false)
 		return nil, err
 	}
 
@@ -231,9 +228,8 @@ func (p *Pool) runJobWithFDs(
 	respCh, regErr := h.registerJob(seq)
 	if regErr != nil {
 		jp.closeAll()
-		p.retireSlotAndRespawn(slot)
-		p.fallbackJobs.Add(1)
-		return nil, FallbackError{Reason: fmt.Sprintf("helper closed before dispatch: %v", regErr)}
+		p.retireHelperAndRespawn(h)
+		return nil, fmt.Errorf("%w: helper closed before dispatch: %v", ErrHelperUnavailable, regErr)
 	}
 	defer h.unregisterJob(seq)
 
@@ -249,9 +245,8 @@ func (p *Pool) runJobWithFDs(
 	jp.closeChildEnds()
 	if sendErr != nil {
 		jp.closeAll()
-		p.retireSlotAndRespawn(slot)
-		p.fallbackJobs.Add(1)
-		return nil, FallbackError{Reason: fmt.Sprintf("send run failed: %v", sendErr)}
+		p.retireHelperAndRespawn(h)
+		return nil, fmt.Errorf("%w: send run failed: %v", ErrHelperUnavailable, sendErr)
 	}
 
 	p.lastHelperPID.Store(int64(h.pid))
@@ -356,8 +351,7 @@ func (p *Pool) runJobWithFDs(
 			if res.err != nil {
 				// If the helper already delivered its terminal control frame or closed
 				// outW with EOF before emitting any bytes (e.g. right before sending
-				// OpErr{FallbackOK: true}), stay in the loop so normal completion
-				// returns helperErr (including FallbackError).
+				// OpErr), stay in the loop so normal completion returns JobError.
 				if ctrlDone || (outputHitEOF.Load() && !emittedAny.Load()) {
 					continue
 				}
@@ -395,19 +389,12 @@ func (p *Pool) runJobWithFDs(
 	drainInputPump()
 
 	if helperErr != nil {
-		p.releaseSlot(slot, false)
-		canFallback := helperErr.FallbackOK &&
-			!emittedAny.Load() &&
-			(jp.inW == nil || !inputConsumed.Load())
-		if canFallback {
-			p.fallbackJobs.Add(1)
-			return nil, FallbackError{Reason: fmt.Sprintf("%s: %s", helperErr.Code, helperErr.Message)}
-		}
+		p.releaseHelper(h, false)
 		return nil, JobError{Code: helperErr.Code, Message: helperErr.Message}
 	}
 
 	p.jobsServed.Add(1)
-	p.releaseSlot(slot, true)
+	p.releaseHelper(h, true)
 	if consumeRes.err != nil && !consumeRes.earlyStop {
 		return helperDone.Result, consumeRes.err
 	}
@@ -489,7 +476,7 @@ handleCancel:
 				<-cancelSent
 			}
 			drainInputPump()
-			p.retireSlotAndRespawn(slot)
+			p.retireHelperAndRespawn(h)
 			return nil, cancelReturnError(consumeRes.earlyStop, consumeRes.err, ctx.Err(), errors.New("gpu helper cancel timed out"))
 		}
 
@@ -498,7 +485,7 @@ handleCancel:
 		} else {
 			p.fastCancels.Add(1)
 		}
-		p.releaseSlot(slot, true)
+		p.releaseHelper(h, true)
 
 		if consumeRes.earlyStop && ctx.Err() == nil {
 			return helperDone.Result, nil
@@ -517,7 +504,7 @@ handleIPCError:
 	stderrMsg := strings.TrimSpace(h.stderr.String())
 	h.kill()
 	drainInputPump()
-	p.retireSlotAndRespawn(slot)
+	p.retireHelperAndRespawn(h)
 	if stderrMsg != "" {
 		return nil, fmt.Errorf("gpu helper IPC failed: %w (stderr: %s)", ipcErr, stderrMsg)
 	}
