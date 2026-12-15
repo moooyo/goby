@@ -941,7 +941,7 @@ func (r *batchCountingRepo) GetItemDetails(_ context.Context, itemIDs []int64) (
 	out := make(map[int64]ItemDetail, len(itemIDs))
 	for _, id := range itemIDs {
 		if d, ok := r.details[id]; ok {
-			out[id] = *cloneItemDetail(d)
+			out[id] = *d
 		}
 	}
 	return out, nil
