@@ -519,3 +519,95 @@ func TestHelperPoolRunnerBatchRunnerShortBatchCap(t *testing.T) {
 	}
 }
 
+func TestHelperInputPrefersLocalFDOverDemuxStream(t *testing.T) {
+	tmpPath := filepath.Join(t.TempDir(), "local.mkv")
+	if err := os.WriteFile(tmpPath, []byte("local-posix-bytes"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	openCalls := 0
+	demuxCalls := 0
+	req := SegmentRequest{
+		Mode:             ModeWindowCMAF,
+		DemuxInputFormat: "mp4",
+		DemuxRemapped:    true,
+		OpenLocalFile: func(context.Context) (*os.File, error) {
+			openCalls++
+			return os.Open(tmpPath)
+		},
+		DemuxWindowReader: func(context.Context, int64, int64) (io.ReadCloser, int64, error) {
+			demuxCalls++
+			return io.NopCloser(strings.NewReader("demux-bytes")), 750, nil
+		},
+	}
+
+	mode, url, ok := resolveHelperInput(req, "pipe:0")
+	if !ok || mode != "fd" || url != "" {
+		t.Fatalf("resolveHelperInput(both) = (%q, %q, %v), want (\"fd\", \"\", true)", mode, url, ok)
+	}
+
+	payload := helperwire.JobStartPayload{
+		Mode:             ModeWindowCMAF,
+		InputMode:        mode,
+		InputURL:         "stale-url",
+		VideoStreamIndex: 2,
+		AudioStreamIndex: 4,
+		StartMS:          8000,
+	}
+	reader, cleanup, err := openRunnerInput(context.Background(), req, &payload, 4000, 1, 4000, false, 2, 8000)
+	if err != nil {
+		t.Fatalf("openRunnerInput(both): %v", err)
+	}
+	if cleanup == nil {
+		t.Fatal("openRunnerInput(both) returned nil cleanup")
+	}
+	defer cleanup()
+
+	if _, isFile := reader.(*os.File); !isFile {
+		t.Fatalf("openRunnerInput(both) reader type = %T, want *os.File", reader)
+	}
+	if openCalls != 1 || demuxCalls != 0 {
+		t.Fatalf("openCalls=%d demuxCalls=%d, want 1, 0", openCalls, demuxCalls)
+	}
+	if payload.InputMode != "fd" || payload.InputURL != "" {
+		t.Fatalf("payload input = (%q, %q), want (\"fd\", \"\")", payload.InputMode, payload.InputURL)
+	}
+	if payload.VideoStreamIndex != 2 || payload.AudioStreamIndex != 4 || payload.PreRollMS != 0 || payload.InputFormat != "" {
+		t.Fatalf("FD input unexpectedly applied demux metadata: %+v", payload)
+	}
+
+	// Without OpenLocalFile, DemuxWindowReader is selected cleanly.
+	req.OpenLocalFile = nil
+	mode, url, ok = resolveHelperInput(req, "pipe:0")
+	if !ok || mode != InputModeDemuxStream || url != "" {
+		t.Fatalf("resolveHelperInput(demux-only) = (%q, %q, %v), want (%q, \"\", true)", mode, url, ok, InputModeDemuxStream)
+	}
+
+	demuxPayload := helperwire.JobStartPayload{
+		Mode:             ModeWindowCMAF,
+		InputMode:        mode,
+		VideoStreamIndex: 2,
+		AudioStreamIndex: 4,
+		StartMS:          8000,
+	}
+	demuxReader, demuxCleanup, err := openRunnerInput(context.Background(), req, &demuxPayload, 4000, 1, 4000, false, 2, 8000)
+	if err != nil {
+		t.Fatalf("openRunnerInput(demux-only): %v", err)
+	}
+	defer demuxCleanup()
+	gotBytes, err := io.ReadAll(demuxReader)
+	if err != nil {
+		t.Fatalf("ReadAll(demux): %v", err)
+	}
+	if string(gotBytes) != "demux-bytes" || demuxCalls != 1 {
+		t.Fatalf("demux read = %q calls=%d, want \"demux-bytes\" calls=1", string(gotBytes), demuxCalls)
+	}
+	if demuxPayload.InputMode != InputModeDemuxStream || demuxPayload.PreRollMS != 750 || demuxPayload.InputFormat != "mp4" {
+		t.Fatalf("unexpected demux payload = %+v", demuxPayload)
+	}
+	if demuxPayload.VideoStreamIndex != 0 || demuxPayload.AudioStreamIndex != 1 {
+		t.Fatalf("expected demux remapped streams (0, 1), got (%d, %d)", demuxPayload.VideoStreamIndex, demuxPayload.AudioStreamIndex)
+	}
+}
+
+

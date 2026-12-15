@@ -1494,6 +1494,178 @@ func TestDemuxWindowReaderBoundedGOPStream(t *testing.T) {
 	_ = streamRC.Close()
 }
 
+func TestLocalPOSIXBackendSkipsDemuxWindowReaderAndTier3IndexBuild(t *testing.T) {
+	mp4Bytes := buildMultiGOPSyntheticAVMP4(4, 4, 2048, 256)
+	mkvBytes := buildTestMultiTrackMKV(t, 3)
+
+	tmpDir := t.TempDir()
+	moviesDir := filepath.Join(tmpDir, "movies")
+	if err := os.MkdirAll(moviesDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(moviesDir, "4gop.mp4"), mp4Bytes, 0o644); err != nil {
+		t.Fatalf("WriteFile mp4: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(moviesDir, "remux.mkv"), mkvBytes, 0o644); err != nil {
+		t.Fatalf("WriteFile mkv: %v", err)
+	}
+
+	posixBackend, err := storage.NewPOSIXBackend(tmpDir)
+	if err != nil {
+		t.Fatalf("NewPOSIXBackend: %v", err)
+	}
+	defer func() { _ = posixBackend.Close() }()
+
+	memBackend, err := storage.NewMemoryBackendFromMap(map[string][]byte{
+		"movies/4gop.mp4":  mp4Bytes,
+		"movies/remux.mkv": mkvBytes,
+	})
+	if err != nil {
+		t.Fatalf("NewMemoryBackendFromMap: %v", err)
+	}
+	defer func() { _ = memBackend.Close() }()
+
+	makeAssets := func() map[int64]AssetMeta {
+		return map[int64]AssetMeta{
+			801: {
+				AssetID:       801,
+				LibraryID:     1,
+				RelPath:       "movies/4gop.mp4",
+				FileSize:      int64(len(mp4Bytes)),
+				Container:     "mp4",
+				DurationMS:    16_000,
+				MediaRevision: 1,
+				Video:         &VideoTrackMeta{Index: 0, Codec: "h264", Width: 1920, Height: 1080},
+				AudioTracks:   []TrackMeta{{Index: 1, Codec: "aac", Language: "eng", Channels: 2, IsDefault: true}},
+			},
+			802: {
+				AssetID:       802,
+				LibraryID:     1,
+				RelPath:       "movies/remux.mkv",
+				FileSize:      int64(len(mkvBytes)),
+				Container:     "mkv",
+				DurationMS:    12_000,
+				MediaRevision: 1,
+				Video:         &VideoTrackMeta{Index: 0, Codec: "h264", Width: 1920, Height: 1080},
+				AudioTracks: []TrackMeta{
+					{Index: 1, Codec: "aac", Language: "eng", Channels: 2, IsDefault: true},
+					{Index: 2, Codec: "truehd", Language: "eng", Channels: 8},
+				},
+			},
+		}
+	}
+
+	t.Run("POSIX backend never attaches DemuxWindowReader and skips Tier 3 index build", func(t *testing.T) {
+		spy := &countingDirectIndexBuilder{inner: testGoMediaIndexBuilder{}}
+		mockTC := &mockTranscodeProvider{nodeTag: "posix-node"}
+		svc, err := NewService(Config{
+			Signer:       newTestSigner(t),
+			Transcoder:   mockTC,
+			IndexBuilder: spy,
+			Assets:       &mapAssetResolver{assets: makeAssets(), backend: posixBackend},
+		})
+		if err != nil {
+			t.Fatalf("NewService(posix): %v", err)
+		}
+
+		// Tier 3 video transcode on POSIX MP4 and MKV must NOT attach DemuxWindowReader
+		// and must NOT invoke MediaIndexBuilder.
+		for _, assetID := range []int64{801, 802} {
+			claims := ticket.Claims{UserID: 1, SessionID: 1, AssetID: assetID, MediaRevision: 1, AllowTranscode: true}
+			rec := httptest.NewRecorder()
+			if err := svc.ServeTranscodeSegment(context.Background(), rec, httptest.NewRequest(http.MethodGet, "/", nil), claims, assetID, "1080p-8m-h264-aac-111111", 1); err != nil {
+				t.Fatalf("ServeTranscodeSegment(asset=%d): %v", assetID, err)
+			}
+			calls := mockTC.snapshotCalls()
+			last := calls[len(calls)-1]
+			if last.DemuxWindowReader != nil || last.DemuxInputFormat != "" {
+				t.Fatalf("Tier 3 POSIX asset=%d attached DemuxWindowReader=%v fmt=%q, want nil/empty",
+					assetID, last.DemuxWindowReader != nil, last.DemuxInputFormat)
+			}
+		}
+		if got := spy.calls.Load(); got != 0 {
+			t.Fatalf("Tier 3 POSIX transcode invoked MediaIndexBuilder %d times, want 0", got)
+		}
+
+		// Tier 2 hybrid audio on POSIX MP4 and MKV must NOT attach DemuxWindowReader,
+		// while preserving natural-GOP SegmentSchedule alignment.
+		for _, tc := range []struct {
+			assetID int64
+			track   string
+		}{
+			{801, "audio-1"},
+			{802, "audio-2"},
+		} {
+			claims := ticket.Claims{UserID: 1, SessionID: 1, AssetID: tc.assetID, MediaRevision: 1, AllowTranscode: true}
+			rec := httptest.NewRecorder()
+			if err := svc.ServeHybridAudioSegment(context.Background(), rec, httptest.NewRequest(http.MethodGet, "/", nil), claims, tc.assetID, "hybrid-h264-aac-222222", tc.track, 1); err != nil {
+				t.Fatalf("ServeHybridAudioSegment(asset=%d): %v", tc.assetID, err)
+			}
+			calls := mockTC.snapshotCalls()
+			last := calls[len(calls)-1]
+			if last.DemuxWindowReader != nil || last.DemuxInputFormat != "" {
+				t.Fatalf("Tier 2 POSIX asset=%d attached DemuxWindowReader=%v fmt=%q, want nil/empty",
+					tc.assetID, last.DemuxWindowReader != nil, last.DemuxInputFormat)
+			}
+			if len(last.SegmentSchedule) == 0 {
+				t.Fatalf("Tier 2 POSIX asset=%d expected natural-GOP SegmentSchedule to be preserved", tc.assetID)
+			}
+		}
+	})
+
+	t.Run("non-POSIX MemoryBackend still attaches DemuxWindowReader in Tier 2 and Tier 3", func(t *testing.T) {
+		spy := &countingDirectIndexBuilder{inner: testGoMediaIndexBuilder{}}
+		mockTC := &mockTranscodeProvider{nodeTag: "remote-node"}
+		svc, err := NewService(Config{
+			Signer:       newTestSigner(t),
+			Transcoder:   mockTC,
+			IndexBuilder: spy,
+			Assets:       &mapAssetResolver{assets: makeAssets(), backend: memBackend},
+		})
+		if err != nil {
+			t.Fatalf("NewService(mem): %v", err)
+		}
+
+		for _, tc := range []struct {
+			assetID int64
+			track   string
+			wantFmt string
+		}{
+			{801, "audio-1", "mp4"},
+			{802, "audio-2", "matroska"},
+		} {
+			claims := ticket.Claims{UserID: 1, SessionID: 1, AssetID: tc.assetID, MediaRevision: 1, AllowTranscode: true}
+			rec := httptest.NewRecorder()
+			if err := svc.ServeTranscodeSegment(context.Background(), rec, httptest.NewRequest(http.MethodGet, "/", nil), claims, tc.assetID, "1080p-8m-h264-aac-111111", 1); err != nil {
+				t.Fatalf("ServeTranscodeSegment(mem asset=%d): %v", tc.assetID, err)
+			}
+			calls := mockTC.snapshotCalls()
+			last := calls[len(calls)-1]
+			if last.DemuxWindowReader == nil || last.DemuxInputFormat != tc.wantFmt {
+				t.Fatalf("Tier 3 non-POSIX asset=%d got reader=%v fmt=%q, want non-nil/%q",
+					tc.assetID, last.DemuxWindowReader != nil, last.DemuxInputFormat, tc.wantFmt)
+			}
+
+			rec = httptest.NewRecorder()
+			if err := svc.ServeHybridAudioSegment(context.Background(), rec, httptest.NewRequest(http.MethodGet, "/", nil), claims, tc.assetID, "hybrid-h264-aac-222222", tc.track, 1); err != nil {
+				t.Fatalf("ServeHybridAudioSegment(mem asset=%d): %v", tc.assetID, err)
+			}
+			calls = mockTC.snapshotCalls()
+			last = calls[len(calls)-1]
+			if last.DemuxWindowReader == nil || last.DemuxInputFormat != tc.wantFmt {
+				t.Fatalf("Tier 2 non-POSIX asset=%d got reader=%v fmt=%q, want non-nil/%q",
+					tc.assetID, last.DemuxWindowReader != nil, last.DemuxInputFormat, tc.wantFmt)
+			}
+			if len(last.SegmentSchedule) == 0 {
+				t.Fatalf("Tier 2 non-POSIX asset=%d expected SegmentSchedule", tc.assetID)
+			}
+		}
+		if got := spy.calls.Load(); got != 2 {
+			t.Fatalf("non-POSIX transcode invoked MediaIndexBuilder %d times, want 2", got)
+		}
+	})
+}
+
 func buildMultiGOPSyntheticAVMP4Fixture(numGOPs, framesPerGOP, videoPayloadBytes, audioPayloadBytes int) ([]byte, *cmaftest.BuiltIndex) {
 	totalFrames := numGOPs * framesPerGOP
 	videoSamples := make([][]byte, totalFrames)
