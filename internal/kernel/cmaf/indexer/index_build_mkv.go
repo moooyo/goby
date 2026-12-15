@@ -432,11 +432,9 @@ func parseMKVSeekHead(data []byte, infoPos, tracksPos, cuesPos *int64, secondary
 			switch cid {
 			case mkvIDSeekID:
 				if len(cp) >= 1 && len(cp) <= 4 {
-					var v uint32
-					for _, b := range cp {
-						v = (v << 8) | uint32(b)
+					if v, ok := ebmlUint(cp); ok {
+						targetID = uint32(v)
 					}
-					targetID = v
 				}
 			case mkvIDSeekPosition:
 				if v, ok := ebmlUint(cp); ok && v <= math.MaxInt64 {
