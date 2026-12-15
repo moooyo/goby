@@ -3,6 +3,10 @@ package mediaplane
 import (
 	"context"
 	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -10,6 +14,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/segcache"
+	"github.com/moooyo/goby/internal/platform/storage"
 )
 
 func TestDefaultAudioBitrateBPS(t *testing.T) {
@@ -456,5 +461,101 @@ func TestErrPoolBusyImplementsPoolExhaustedAndRetryAfter(t *testing.T) {
 	var ra retryAfterError
 	if !errors.As(compute.ErrPoolBusy, &ra) || ra.RetryAfterSeconds() != 2 {
 		t.Fatalf("compute.ErrPoolBusy must satisfy retryAfterError(2)")
+	}
+}
+
+func TestTranscodeAdapterBuildSegmentRequestPOSIXIgnoresDemuxWindowReader(t *testing.T) {
+	tmpDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tmpDir, "movie.mkv"), []byte("posix-movie"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	posixBackend, err := storage.NewPOSIXBackend(tmpDir)
+	if err != nil {
+		t.Fatalf("NewPOSIXBackend: %v", err)
+	}
+	defer func() { _ = posixBackend.Close() }()
+
+	memBackend, err := storage.NewMemoryBackendFromMap(map[string][]byte{"movie.mkv": []byte("mem-movie")})
+	if err != nil {
+		t.Fatalf("NewMemoryBackendFromMap: %v", err)
+	}
+	defer func() { _ = memBackend.Close() }()
+
+	adapter := NewTranscodeAdapter(TranscodeAdapterConfig{})
+	stubDemux := func(context.Context, int64, int64) (io.ReadCloser, int64, error) {
+		return io.NopCloser(strings.NewReader("demux")), 0, nil
+	}
+
+	for _, tc := range []struct {
+		name     string
+		mode     string
+		track    string
+		audioIdx int
+	}{
+		{name: "Tier3_window_cmaf", mode: TranscodeModeWindowCMAF, track: "video", audioIdx: -1},
+		{name: "Tier2_audio_cmaf", mode: TranscodeModeAudioCMAF, track: "audio-0", audioIdx: 0},
+	} {
+		t.Run(tc.name+"_POSIX", func(t *testing.T) {
+			segReq, err := adapter.BuildSegmentRequest(context.Background(), TranscodeRequest{
+				Mode:              tc.mode,
+				Track:             tc.track,
+				AudioTrackIdx:     tc.audioIdx,
+				GridMS:            4000,
+				Asset:             AssetMeta{AssetID: 91, RelPath: "movie.mkv", DurationMS: 16_000},
+				Backend:           posixBackend,
+				DemuxWindowReader: stubDemux,
+				DemuxInputFormat:  "mp4",
+			})
+			if err != nil {
+				t.Fatalf("BuildSegmentRequest(posix): %v", err)
+			}
+			if segReq.OpenLocalFile == nil {
+				t.Fatal("expected non-nil OpenLocalFile for POSIX backend")
+			}
+			f, err := segReq.OpenLocalFile(context.Background())
+			if err != nil {
+				t.Fatalf("OpenLocalFile: %v", err)
+			}
+			_ = f.Close()
+			if segReq.DemuxWindowReader != nil || segReq.DemuxInputFormat != "" || segReq.DemuxRemapped {
+				t.Fatalf("POSIX BuildSegmentRequest unexpectedly attached demux metadata: reader=%v fmt=%q remapped=%v",
+					segReq.DemuxWindowReader != nil, segReq.DemuxInputFormat, segReq.DemuxRemapped)
+			}
+			if tc.mode == TranscodeModeWindowCMAF && segReq.WindowSpec.Input != "" {
+				t.Fatalf("POSIX WindowSpec.Input = %q, want empty", segReq.WindowSpec.Input)
+			}
+			if tc.mode == TranscodeModeAudioCMAF && segReq.AudioSpec.Input != "" {
+				t.Fatalf("POSIX AudioSpec.Input = %q, want empty", segReq.AudioSpec.Input)
+			}
+		})
+
+		t.Run(tc.name+"_NonPOSIX", func(t *testing.T) {
+			segReq, err := adapter.BuildSegmentRequest(context.Background(), TranscodeRequest{
+				Mode:              tc.mode,
+				Track:             tc.track,
+				AudioTrackIdx:     tc.audioIdx,
+				GridMS:            4000,
+				Asset:             AssetMeta{AssetID: 92, RelPath: "movie.mkv", DurationMS: 16_000},
+				Backend:           memBackend,
+				DemuxWindowReader: stubDemux,
+				DemuxInputFormat:  "mp4",
+			})
+			if err != nil {
+				t.Fatalf("BuildSegmentRequest(mem): %v", err)
+			}
+			if segReq.OpenLocalFile != nil {
+				t.Fatal("expected nil OpenLocalFile for MemoryBackend")
+			}
+			if segReq.DemuxWindowReader == nil || segReq.DemuxInputFormat != "mp4" || !segReq.DemuxRemapped {
+				t.Fatalf("non-POSIX BuildSegmentRequest missing demux metadata: reader=%v fmt=%q remapped=%v",
+					segReq.DemuxWindowReader != nil, segReq.DemuxInputFormat, segReq.DemuxRemapped)
+			}
+			if tc.mode == TranscodeModeWindowCMAF && segReq.WindowSpec.Input != "pipe:0" {
+				t.Fatalf("non-POSIX WindowSpec.Input = %q, want pipe:0", segReq.WindowSpec.Input)
+			}
+			if tc.mode == TranscodeModeAudioCMAF && segReq.AudioSpec.Input != "pipe:0" {
+				t.Fatalf("non-POSIX AudioSpec.Input = %q, want pipe:0", segReq.AudioSpec.Input)
+			}
+		})
 	}
 }
