@@ -1,14 +1,12 @@
 package ingest
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
-	"fmt"
 	"hash"
-	"path"
 	"slices"
-	"sort"
 	"strings"
 )
 
@@ -26,27 +24,8 @@ type subSidecarEntry struct {
 }
 
 type subDirBucket struct {
-	files    []subSidecarEntry
-	byPrefix map[string][]int
-	indexed  bool
-}
-
-func (b *subDirBucket) ensureIndexed() {
-	if b.indexed || len(b.files) <= sidecarIndexMapThreshold {
-		return
-	}
-	b.byPrefix = make(map[string][]int, len(b.files)*2)
-	for i, e := range b.files {
-		ls := e.lowerStem
-		b.byPrefix[ls] = append(b.byPrefix[ls], i)
-		for pos := 0; pos < len(ls); pos++ {
-			if ls[pos] == '.' {
-				prefix := ls[:pos]
-				b.byPrefix[prefix] = append(b.byPrefix[prefix], i)
-			}
-		}
-	}
-	b.indexed = true
+	files   []subSidecarEntry
+	indexed bool
 }
 
 type metaSidecarEntry struct {
@@ -55,26 +34,14 @@ type metaSidecarEntry struct {
 	lowerStem  string
 	isGobyJSON bool
 	sharedRank int // > 0 for directory-shared metadata files (movie.nfo, tvshow.nfo, etc.)
-	parentRank int // 50 for series.goby.json, 55 for tvshow.nfo, 0 otherwise
+	parentRank int // 55 for tvshow.nfo, 0 otherwise
 }
 
 type metaDirBucket struct {
 	shared       []metaSidecarEntry
 	parentShared []metaSidecarEntry
 	exact        []metaSidecarEntry
-	byStem       map[string][]int
 	indexed      bool
-}
-
-func (b *metaDirBucket) ensureIndexed() {
-	if b.indexed || len(b.exact) <= sidecarIndexMapThreshold {
-		return
-	}
-	b.byStem = make(map[string][]int, len(b.exact))
-	for i, e := range b.exact {
-		b.byStem[e.lowerStem] = append(b.byStem[e.lowerStem], i)
-	}
-	b.indexed = true
 }
 
 const (
@@ -95,24 +62,96 @@ type artSidecarEntry struct {
 type artDirBucket struct {
 	shared   []artSidecarEntry
 	byTarget []artSidecarEntry
-	byStem   map[string][]int
 	indexed  bool
+}
+
+func sortSliceIfNeeded[T any](items []T, cmpFn func(T, T) int) {
+	if !slices.IsSortedFunc(items, cmpFn) {
+		slices.SortFunc(items, cmpFn)
+	}
+}
+
+func (b *subDirBucket) ensureIndexed() {
+	if b.indexed || len(b.files) <= sidecarIndexMapThreshold {
+		return
+	}
+	sortSliceIfNeeded(b.files, func(a, b subSidecarEntry) int {
+		return cmp.Or(strings.Compare(a.lowerStem, b.lowerStem), strings.Compare(a.file.relPath, b.file.relPath))
+	})
+	b.indexed = true
+}
+
+func (b *metaDirBucket) ensureIndexed() {
+	if b.indexed || len(b.exact) <= sidecarIndexMapThreshold {
+		return
+	}
+	sortSliceIfNeeded(b.exact, func(a, b metaSidecarEntry) int {
+		return cmp.Or(strings.Compare(a.lowerStem, b.lowerStem), strings.Compare(a.file.relPath, b.file.relPath))
+	})
+	b.indexed = true
 }
 
 func (b *artDirBucket) ensureIndexed() {
 	if b.indexed || len(b.byTarget) <= sidecarIndexMapThreshold {
 		return
 	}
-	b.byStem = make(map[string][]int, len(b.byTarget))
-	for i, e := range b.byTarget {
-		b.byStem[e.targetMediaStem] = append(b.byStem[e.targetMediaStem], i)
-	}
+	sortSliceIfNeeded(b.byTarget, func(a, b artSidecarEntry) int {
+		return cmp.Or(strings.Compare(a.targetMediaStem, b.targetMediaStem), strings.Compare(a.file.relPath, b.file.relPath))
+	})
 	b.indexed = true
 }
 
+func compareStringBytesDot(s string, b []byte) int {
+	mlen := len(b)
+	if len(s) < mlen {
+		if s < string(b[:len(s)]) {
+			return -1
+		}
+		if s > string(b[:len(s)]) {
+			return 1
+		}
+		return -1
+	}
+	prefix := s[:mlen]
+	if prefix != string(b) {
+		if prefix < string(b) {
+			return -1
+		}
+		return 1
+	}
+	if len(s) == mlen {
+		return -1
+	}
+	if c := cmp.Compare(s[mlen], byte('.')); c != 0 {
+		return c
+	}
+	if len(s) == mlen+1 {
+		return 0
+	}
+	return 1
+}
+
+func hasPrefixDotBytes(s string, b []byte) bool {
+	mlen := len(b)
+	return len(s) > mlen && s[mlen] == '.' && s[:mlen] == string(b)
+}
+
+func lowerBound[T any](entries []T, less func(T) bool) int {
+	lo, hi := 0, len(entries)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if less(entries[mid]) {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo
+}
+
 // sidecarIndex indexes discovered local subtitle, metadata, and artwork sidecars
-// by normalized directory and (for large directories) by lowercased media stem so
-// matching scales as O(M + S) instead of O(M * S).
+// by normalized directory and (for large directories) sorted stem slices so
+// matching scales as O((M + S) log S) with zero index map/slice allocations.
 type sidecarIndex struct {
 	dirSubtitles map[string]*subDirBucket
 	dirMetadata  map[string]*metaDirBucket
@@ -120,21 +159,16 @@ type sidecarIndex struct {
 	totalCount   int
 }
 
-func newSidecarIndex() *sidecarIndex {
-	return &sidecarIndex{
-		dirSubtitles: make(map[string]*subDirBucket),
-		dirMetadata:  make(map[string]*metaDirBucket),
-		dirArtwork:   make(map[string]*artDirBucket),
-	}
-}
+func newSidecarIndex() *sidecarIndex { return &sidecarIndex{} }
 
-func (idx *sidecarIndex) isEmpty() bool {
-	return idx == nil || idx.totalCount == 0
-}
+func (idx *sidecarIndex) isEmpty() bool { return idx == nil || idx.totalCount == 0 }
 
-// finalize builds stem lookup maps for large directory buckets so subsequent
-// queries are read-only and safe for concurrent access across worker goroutines.
+// finalize sorts large directory buckets so subsequent queries use binary search
+// and remain strictly read-only across concurrent worker goroutines.
 func (idx *sidecarIndex) finalize() {
+	if idx == nil || idx.totalCount == 0 {
+		return
+	}
 	for _, b := range idx.dirSubtitles {
 		b.ensureIndexed()
 	}
@@ -147,11 +181,14 @@ func (idx *sidecarIndex) finalize() {
 }
 
 func (idx *sidecarIndex) addSubtitle(relPath string, size, mtimeNS int64) {
-	dir := path.Dir(relPath)
-	base := path.Base(relPath)
-	ext := path.Ext(base)
+	dir := cleanDir(relPath)
+	base := cleanBase(relPath)
+	ext := cleanExt(base)
 	lowerStem := strings.ToLower(base[:len(base)-len(ext)])
 
+	if idx.dirSubtitles == nil {
+		idx.dirSubtitles = make(map[string]*subDirBucket)
+	}
 	b := idx.dirSubtitles[dir]
 	if b == nil {
 		b = &subDirBucket{}
@@ -165,13 +202,14 @@ func (idx *sidecarIndex) addSubtitle(relPath string, size, mtimeNS int64) {
 }
 
 func (idx *sidecarIndex) addMetadata(relPath string, size, mtimeNS int64) {
-	dir := path.Dir(relPath)
-	lowerBase := strings.ToLower(path.Base(relPath))
+	dir := cleanDir(relPath)
+	lowerBase := strings.ToLower(cleanBase(relPath))
+	ext := cleanExt(lowerBase)
 
 	entry := metaSidecarEntry{
 		file:      sidecarFile{relPath: relPath, size: size, mtimeNS: mtimeNS},
 		lowerBase: lowerBase,
-		lowerStem: strings.TrimSuffix(lowerBase, path.Ext(lowerBase)),
+		lowerStem: lowerBase[:len(lowerBase)-len(ext)],
 	}
 	switch lowerBase {
 	case "movie.nfo":
@@ -185,6 +223,9 @@ func (idx *sidecarIndex) addMetadata(relPath string, size, mtimeNS int64) {
 		entry.sharedRank = 35
 	}
 
+	if idx.dirMetadata == nil {
+		idx.dirMetadata = make(map[string]*metaDirBucket)
+	}
 	b := idx.dirMetadata[dir]
 	if b == nil {
 		b = &metaDirBucket{}
@@ -202,10 +243,10 @@ func (idx *sidecarIndex) addMetadata(relPath string, size, mtimeNS int64) {
 }
 
 func (idx *sidecarIndex) addArtwork(relPath string, size, mtimeNS int64) {
-	dir := path.Dir(relPath)
-	base := path.Base(relPath)
-	ext := path.Ext(base)
-	extRank := artworkExtRank(relPath)
+	dir := cleanDir(relPath)
+	base := cleanBase(relPath)
+	ext := cleanExt(base)
+	extRank := artworkExtRank(ext)
 	lowerStem := strings.ToLower(base[:len(base)-len(ext)])
 
 	entry := artSidecarEntry{
@@ -215,37 +256,26 @@ func (idx *sidecarIndex) addArtwork(relPath string, size, mtimeNS int64) {
 	}
 	switch {
 	case lowerStem == "poster":
-		entry.slot = artworkSlotPoster
-		entry.rank = 20 + extRank
-		entry.isShared = true
+		entry.slot, entry.rank, entry.isShared = artworkSlotPoster, 20+extRank, true
 	case lowerStem == "folder":
-		entry.slot = artworkSlotPoster
-		entry.rank = 30 + extRank
-		entry.isShared = true
+		entry.slot, entry.rank, entry.isShared = artworkSlotPoster, 30+extRank, true
 	case lowerStem == "backdrop":
-		entry.slot = artworkSlotBackdrop
-		entry.rank = 20 + extRank
-		entry.isShared = true
+		entry.slot, entry.rank, entry.isShared = artworkSlotBackdrop, 20+extRank, true
 	case lowerStem == "fanart":
-		entry.slot = artworkSlotBackdrop
-		entry.rank = 30 + extRank
-		entry.isShared = true
+		entry.slot, entry.rank, entry.isShared = artworkSlotBackdrop, 30+extRank, true
 	case strings.HasSuffix(lowerStem, "-poster"):
-		entry.slot = artworkSlotPoster
-		entry.targetMediaStem = lowerStem[:len(lowerStem)-len("-poster")]
-		entry.rank = 10 + extRank
+		entry.slot, entry.rank, entry.targetMediaStem = artworkSlotPoster, 10+extRank, lowerStem[:len(lowerStem)-len("-poster")]
 	case strings.HasSuffix(lowerStem, "-backdrop"):
-		entry.slot = artworkSlotBackdrop
-		entry.targetMediaStem = lowerStem[:len(lowerStem)-len("-backdrop")]
-		entry.rank = 10 + extRank
+		entry.slot, entry.rank, entry.targetMediaStem = artworkSlotBackdrop, 10+extRank, lowerStem[:len(lowerStem)-len("-backdrop")]
 	case strings.HasSuffix(lowerStem, "-fanart"):
-		entry.slot = artworkSlotBackdrop
-		entry.targetMediaStem = lowerStem[:len(lowerStem)-len("-fanart")]
-		entry.rank = 15 + extRank
+		entry.slot, entry.rank, entry.targetMediaStem = artworkSlotBackdrop, 15+extRank, lowerStem[:len(lowerStem)-len("-fanart")]
 	default:
 		return
 	}
 
+	if idx.dirArtwork == nil {
+		idx.dirArtwork = make(map[string]*artDirBucket)
+	}
 	b := idx.dirArtwork[dir]
 	if b == nil {
 		b = &artDirBucket{}
@@ -262,8 +292,8 @@ func (idx *sidecarIndex) addArtwork(relPath string, size, mtimeNS int64) {
 // lowerStemInto lowers the filename stem of a normalized relPath into dst without
 // heap allocation for ASCII filenames.
 func lowerStemInto(relPath string, dst []byte) []byte {
-	base := path.Base(relPath)
-	ext := path.Ext(base)
+	base := cleanBase(relPath)
+	ext := cleanExt(base)
 	stem := base[:len(base)-len(ext)]
 	dst = dst[:0]
 	for i := 0; i < len(stem); i++ {
@@ -284,11 +314,11 @@ func lowerStemInto(relPath string, dst []byte) []byte {
 type sidecarScratch struct {
 	hasher      hash.Hash
 	stemBuf     []byte
+	hashBuf     []byte
 	files       []sidecarFile
 	rankedMeta  []rankedSidecar
 	rankedPost  []rankedSidecar
 	rankedBack  []rankedSidecar
-	numBuf      [17]byte
 	sumBuf      [sha256.Size]byte
 	metaHex     [32]byte
 	subHex      [32]byte
@@ -299,8 +329,13 @@ func newSidecarScratch() *sidecarScratch {
 	return &sidecarScratch{
 		hasher:  sha256.New(),
 		stemBuf: make([]byte, 0, 128),
+		hashBuf: make([]byte, 0, 256),
 		files:   make([]sidecarFile, 0, 16),
 	}
+}
+
+func compareSidecarFile(a, b sidecarFile) int {
+	return cmp.Or(strings.Compare(a.relPath, b.relPath), cmp.Compare(a.size, b.size), cmp.Compare(a.mtimeNS, b.mtimeNS))
 }
 
 func (sc *sidecarScratch) hashFilesToHex(files []sidecarFile, dst *[32]byte) bool {
@@ -308,39 +343,35 @@ func (sc *sidecarScratch) hashFilesToHex(files []sidecarFile, dst *[32]byte) boo
 		return false
 	}
 	if len(files) > 1 {
-		slices.SortFunc(files, compareSidecarFile)
+		sortSliceIfNeeded(files, compareSidecarFile)
 	}
 	sc.hasher.Reset()
 	for _, f := range files {
-		_, _ = sc.hasher.Write([]byte(f.relPath))
-		sc.numBuf[0] = 0
-		binary.BigEndian.PutUint64(sc.numBuf[1:9], uint64(f.size))
-		binary.BigEndian.PutUint64(sc.numBuf[9:17], uint64(f.mtimeNS))
-		_, _ = sc.hasher.Write(sc.numBuf[:])
-		_, _ = sc.hasher.Write(sc.numBuf[:1])
+		sc.hashBuf = append(sc.hashBuf[:0], f.relPath...)
+		sc.hashBuf = append(sc.hashBuf, 0)
+		sc.hashBuf = binary.BigEndian.AppendUint64(sc.hashBuf, uint64(f.size))
+		sc.hashBuf = binary.BigEndian.AppendUint64(sc.hashBuf, uint64(f.mtimeNS))
+		sc.hashBuf = append(sc.hashBuf, 0)
+		_, _ = sc.hasher.Write(sc.hashBuf)
 	}
 	sc.hasher.Sum(sc.sumBuf[:0])
 	hex.Encode(dst[:], sc.sumBuf[:16])
 	return true
 }
 
-func compareSidecarFile(a, b sidecarFile) int {
-	if a.relPath != b.relPath {
-		return strings.Compare(a.relPath, b.relPath)
+func (sc *sidecarScratch) formatCombinedBytes(hasMeta, hasSub bool) []byte {
+	if !hasMeta && !hasSub {
+		return nil
 	}
-	if a.size != b.size {
-		if a.size < b.size {
-			return -1
-		}
-		return 1
+	n := copy(sc.combinedBuf[:], "m:")
+	if hasMeta {
+		n += copy(sc.combinedBuf[n:], sc.metaHex[:])
 	}
-	if a.mtimeNS < b.mtimeNS {
-		return -1
+	n += copy(sc.combinedBuf[n:], "|s:")
+	if hasSub {
+		n += copy(sc.combinedBuf[n:], sc.subHex[:])
 	}
-	if a.mtimeNS > b.mtimeNS {
-		return 1
-	}
-	return 0
+	return sc.combinedBuf[:n]
 }
 
 func (idx *sidecarIndex) collectMatchedSubtitles(dir string, lowerMediaBytes []byte, dst []sidecarFile) []sidecarFile {
@@ -349,20 +380,23 @@ func (idx *sidecarIndex) collectMatchedSubtitles(dir string, lowerMediaBytes []b
 		return dst
 	}
 	if b.indexed {
-		indices := b.byPrefix[string(lowerMediaBytes)]
-		for _, pos := range indices {
-			dst = append(dst, b.files[pos].file)
+		files := b.files
+		i := lowerBound(files, func(e subSidecarEntry) bool { return e.lowerStem < string(lowerMediaBytes) })
+		for i < len(files) && files[i].lowerStem == string(lowerMediaBytes) {
+			dst = append(dst, files[i].file)
+			i++
+		}
+		if i < len(files) && compareStringBytesDot(files[i].lowerStem, lowerMediaBytes) < 0 {
+			i += lowerBound(files[i:], func(e subSidecarEntry) bool { return compareStringBytesDot(e.lowerStem, lowerMediaBytes) < 0 })
+		}
+		for i < len(files) && hasPrefixDotBytes(files[i].lowerStem, lowerMediaBytes) {
+			dst = append(dst, files[i].file)
+			i++
 		}
 		return dst
 	}
-	mlen := len(lowerMediaBytes)
 	for _, sub := range b.files {
-		ls := sub.lowerStem
-		if len(ls) == mlen {
-			if ls == string(lowerMediaBytes) {
-				dst = append(dst, sub.file)
-			}
-		} else if len(ls) > mlen && ls[mlen] == '.' && ls[:mlen] == string(lowerMediaBytes) {
+		if sub.lowerStem == string(lowerMediaBytes) || hasPrefixDotBytes(sub.lowerStem, lowerMediaBytes) {
 			dst = append(dst, sub.file)
 		}
 	}
@@ -375,8 +409,9 @@ func (idx *sidecarIndex) collectMatchedMediaFiles(dir string, lowerMediaBytes []
 			dst = append(dst, m.file)
 		}
 		if mb.indexed {
-			for _, pos := range mb.byStem[string(lowerMediaBytes)] {
-				dst = append(dst, mb.exact[pos].file)
+			exact := mb.exact
+			for i := lowerBound(exact, func(e metaSidecarEntry) bool { return e.lowerStem < string(lowerMediaBytes) }); i < len(exact) && exact[i].lowerStem == string(lowerMediaBytes); i++ {
+				dst = append(dst, exact[i].file)
 			}
 		} else {
 			for _, m := range mb.exact {
@@ -387,8 +422,7 @@ func (idx *sidecarIndex) collectMatchedMediaFiles(dir string, lowerMediaBytes []
 		}
 	}
 	if dir != "." && dir != "" {
-		parentDir := path.Dir(dir)
-		if pb := idx.dirMetadata[parentDir]; pb != nil {
+		if pb := idx.dirMetadata[cleanDir(dir)]; pb != nil {
 			for _, m := range pb.parentShared {
 				dst = append(dst, m.file)
 			}
@@ -399,8 +433,9 @@ func (idx *sidecarIndex) collectMatchedMediaFiles(dir string, lowerMediaBytes []
 			dst = append(dst, a.file)
 		}
 		if ab.indexed {
-			for _, pos := range ab.byStem[string(lowerMediaBytes)] {
-				dst = append(dst, ab.byTarget[pos].file)
+			byTarget := ab.byTarget
+			for i := lowerBound(byTarget, func(e artSidecarEntry) bool { return e.targetMediaStem < string(lowerMediaBytes) }); i < len(byTarget) && byTarget[i].targetMediaStem == string(lowerMediaBytes); i++ {
+				dst = append(dst, byTarget[i].file)
 			}
 		} else {
 			for _, a := range ab.byTarget {
@@ -419,7 +454,7 @@ func (idx *sidecarIndex) combinedDigestMatches(mediaRelPath, expectedDigest stri
 	if idx.isEmpty() {
 		return expectedDigest == ""
 	}
-	dir := path.Dir(mediaRelPath)
+	dir := cleanDir(mediaRelPath)
 	sc.stemBuf = lowerStemInto(mediaRelPath, sc.stemBuf)
 
 	sc.files = idx.collectMatchedMediaFiles(dir, sc.stemBuf, sc.files[:0])
@@ -428,36 +463,21 @@ func (idx *sidecarIndex) combinedDigestMatches(mediaRelPath, expectedDigest stri
 	sc.files = idx.collectMatchedSubtitles(dir, sc.stemBuf, sc.files[:0])
 	hasSub := sc.hashFilesToHex(sc.files, &sc.subHex)
 
-	if !hasMeta && !hasSub {
+	combined := sc.formatCombinedBytes(hasMeta, hasSub)
+	if len(combined) == 0 {
 		return expectedDigest == ""
 	}
-	n := 0
-	sc.combinedBuf[n] = 'm'
-	sc.combinedBuf[n+1] = ':'
-	n += 2
-	if hasMeta {
-		n += copy(sc.combinedBuf[n:], sc.metaHex[:])
-	}
-	sc.combinedBuf[n] = '|'
-	sc.combinedBuf[n+1] = 's'
-	sc.combinedBuf[n+2] = ':'
-	n += 3
-	if hasSub {
-		n += copy(sc.combinedBuf[n:], sc.subHex[:])
-	}
-	return string(sc.combinedBuf[:n]) == expectedDigest
+	return expectedDigest == string(combined)
 }
 
-func (idx *sidecarIndex) matchSubtitlesWithScratch(mediaRelPath string, sc *sidecarScratch) (paths []string, maxMtime int64, digest string) {
-	dir := path.Dir(mediaRelPath)
+func (idx *sidecarIndex) matchSubtitlesForDirStem(dir string, lowerMediaBytes []byte, sc *sidecarScratch) (paths []string, maxMtime int64, hasSub bool) {
 	b := idx.dirSubtitles[dir]
 	if b == nil || len(b.files) == 0 {
-		return nil, 0, ""
+		return nil, 0, false
 	}
-	sc.stemBuf = lowerStemInto(mediaRelPath, sc.stemBuf)
-	sc.files = idx.collectMatchedSubtitles(dir, sc.stemBuf, sc.files[:0])
+	sc.files = idx.collectMatchedSubtitles(dir, lowerMediaBytes, sc.files[:0])
 	if len(sc.files) == 0 {
-		return nil, 0, ""
+		return nil, 0, false
 	}
 	paths = make([]string, len(sc.files))
 	for i, f := range sc.files {
@@ -466,13 +486,20 @@ func (idx *sidecarIndex) matchSubtitlesWithScratch(mediaRelPath string, sc *side
 			maxMtime = f.mtimeNS
 		}
 	}
-	if sc.hashFilesToHex(sc.files, &sc.subHex) {
+	return paths, maxMtime, sc.hashFilesToHex(sc.files, &sc.subHex)
+}
+
+func (idx *sidecarIndex) matchSubtitlesWithScratch(mediaRelPath string, sc *sidecarScratch) (paths []string, maxMtime int64, digest string) {
+	sc.stemBuf = lowerStemInto(mediaRelPath, sc.stemBuf)
+	var hasSub bool
+	paths, maxMtime, hasSub = idx.matchSubtitlesForDirStem(cleanDir(mediaRelPath), sc.stemBuf, sc)
+	if hasSub {
 		digest = string(sc.subHex[:])
 	}
 	return paths, maxMtime, digest
 }
 
-func (idx *sidecarIndex) matchSubtitles(mediaRelPath string) (paths []string, maxMtime int64, digest string) {
+func (idx *sidecarIndex) matchSubtitles(mediaRelPath string) ([]string, int64, string) {
 	return idx.matchSubtitlesWithScratch(mediaRelPath, newSidecarScratch())
 }
 
@@ -483,8 +510,7 @@ type rankedSidecar struct {
 	mtimeNS int64
 }
 
-func artworkExtRank(relPath string) int {
-	ext := path.Ext(relPath)
+func artworkExtRank(ext string) int {
 	switch len(ext) {
 	case 4:
 		if equalFoldASCII(ext, ".jpg") {
@@ -509,11 +535,8 @@ func sortRankedPaths(items []rankedSidecar) ([]string, int64) {
 		return nil, 0
 	}
 	if len(items) > 1 {
-		sort.Slice(items, func(i, j int) bool {
-			if items[i].rank != items[j].rank {
-				return items[i].rank < items[j].rank
-			}
-			return items[i].relPath < items[j].relPath
+		slices.SortFunc(items, func(a, b rankedSidecar) int {
+			return cmp.Or(cmp.Compare(a.rank, b.rank), strings.Compare(a.relPath, b.relPath))
 		})
 	}
 	out := make([]string, len(items))
@@ -527,70 +550,50 @@ func sortRankedPaths(items []rankedSidecar) ([]string, int64) {
 	return out, maxMtime
 }
 
-func (idx *sidecarIndex) matchMediaSidecarsWithScratch(mediaRelPath string, sc *sidecarScratch) (meta, posters, backdrops []string, maxMtime int64, digest string) {
-	dir := path.Dir(mediaRelPath)
-	sc.stemBuf = lowerStemInto(mediaRelPath, sc.stemBuf)
+func (sc *sidecarScratch) appendArt(a artSidecarEntry) {
+	rs := rankedSidecar{relPath: a.file.relPath, rank: a.rank, size: a.file.size, mtimeNS: a.file.mtimeNS}
+	if a.slot == artworkSlotPoster {
+		sc.rankedPost = append(sc.rankedPost, rs)
+	} else if a.slot == artworkSlotBackdrop {
+		sc.rankedBack = append(sc.rankedBack, rs)
+	}
+}
 
+func exactMetaRank(isGobyJSON bool) int {
+	if isGobyJSON {
+		return 1
+	}
+	return 10
+}
+
+func (idx *sidecarIndex) matchMediaSidecarsForDirStem(dir string, lowerMediaBytes []byte, sc *sidecarScratch) (meta, posters, backdrops []string, maxMtime int64, hasMeta bool) {
 	sc.rankedMeta = sc.rankedMeta[:0]
 	if mb := idx.dirMetadata[dir]; mb != nil {
 		for _, m := range mb.shared {
 			rank := m.sharedRank
-			if m.lowerStem == string(sc.stemBuf) {
-				if m.isGobyJSON {
-					rank = 1
-				} else {
-					rank = 10
-				}
+			if m.lowerStem == string(lowerMediaBytes) {
+				rank = exactMetaRank(m.isGobyJSON)
 			}
-			sc.rankedMeta = append(sc.rankedMeta, rankedSidecar{
-				relPath: m.file.relPath,
-				rank:    rank,
-				size:    m.file.size,
-				mtimeNS: m.file.mtimeNS,
-			})
+			sc.rankedMeta = append(sc.rankedMeta, rankedSidecar{relPath: m.file.relPath, rank: rank, size: m.file.size, mtimeNS: m.file.mtimeNS})
 		}
 		if mb.indexed {
-			for _, pos := range mb.byStem[string(sc.stemBuf)] {
-				m := mb.exact[pos]
-				rank := 10
-				if m.isGobyJSON {
-					rank = 1
-				}
-				sc.rankedMeta = append(sc.rankedMeta, rankedSidecar{
-					relPath: m.file.relPath,
-					rank:    rank,
-					size:    m.file.size,
-					mtimeNS: m.file.mtimeNS,
-				})
+			exact := mb.exact
+			for i := lowerBound(exact, func(e metaSidecarEntry) bool { return e.lowerStem < string(lowerMediaBytes) }); i < len(exact) && exact[i].lowerStem == string(lowerMediaBytes); i++ {
+				m := exact[i]
+				sc.rankedMeta = append(sc.rankedMeta, rankedSidecar{relPath: m.file.relPath, rank: exactMetaRank(m.isGobyJSON), size: m.file.size, mtimeNS: m.file.mtimeNS})
 			}
 		} else {
 			for _, m := range mb.exact {
-				if m.lowerStem == string(sc.stemBuf) {
-					rank := 10
-					if m.isGobyJSON {
-						rank = 1
-					}
-					sc.rankedMeta = append(sc.rankedMeta, rankedSidecar{
-						relPath: m.file.relPath,
-						rank:    rank,
-						size:    m.file.size,
-						mtimeNS: m.file.mtimeNS,
-					})
+				if m.lowerStem == string(lowerMediaBytes) {
+					sc.rankedMeta = append(sc.rankedMeta, rankedSidecar{relPath: m.file.relPath, rank: exactMetaRank(m.isGobyJSON), size: m.file.size, mtimeNS: m.file.mtimeNS})
 				}
 			}
 		}
 	}
-	// Check immediate parent directory for tvshow.nfo / series.goby.json.
 	if dir != "." && dir != "" {
-		parentDir := path.Dir(dir)
-		if pb := idx.dirMetadata[parentDir]; pb != nil {
+		if pb := idx.dirMetadata[cleanDir(dir)]; pb != nil {
 			for _, m := range pb.parentShared {
-				sc.rankedMeta = append(sc.rankedMeta, rankedSidecar{
-					relPath: m.file.relPath,
-					rank:    m.parentRank,
-					size:    m.file.size,
-					mtimeNS: m.file.mtimeNS,
-				})
+				sc.rankedMeta = append(sc.rankedMeta, rankedSidecar{relPath: m.file.relPath, rank: m.parentRank, size: m.file.size, mtimeNS: m.file.mtimeNS})
 			}
 		}
 	}
@@ -599,40 +602,24 @@ func (idx *sidecarIndex) matchMediaSidecarsWithScratch(mediaRelPath string, sc *
 	sc.rankedBack = sc.rankedBack[:0]
 	if ab := idx.dirArtwork[dir]; ab != nil {
 		for _, a := range ab.shared {
-			rs := rankedSidecar{relPath: a.file.relPath, rank: a.rank, size: a.file.size, mtimeNS: a.file.mtimeNS}
-			if a.slot == artworkSlotPoster {
-				sc.rankedPost = append(sc.rankedPost, rs)
-			} else if a.slot == artworkSlotBackdrop {
-				sc.rankedBack = append(sc.rankedBack, rs)
-			}
+			sc.appendArt(a)
 		}
 		if ab.indexed {
-			for _, pos := range ab.byStem[string(sc.stemBuf)] {
-				a := ab.byTarget[pos]
-				rs := rankedSidecar{relPath: a.file.relPath, rank: a.rank, size: a.file.size, mtimeNS: a.file.mtimeNS}
-				if a.slot == artworkSlotPoster {
-					sc.rankedPost = append(sc.rankedPost, rs)
-				} else if a.slot == artworkSlotBackdrop {
-					sc.rankedBack = append(sc.rankedBack, rs)
-				}
+			byTarget := ab.byTarget
+			for i := lowerBound(byTarget, func(e artSidecarEntry) bool { return e.targetMediaStem < string(lowerMediaBytes) }); i < len(byTarget) && byTarget[i].targetMediaStem == string(lowerMediaBytes); i++ {
+				sc.appendArt(byTarget[i])
 			}
 		} else {
 			for _, a := range ab.byTarget {
-				if a.targetMediaStem != string(sc.stemBuf) {
-					continue
-				}
-				rs := rankedSidecar{relPath: a.file.relPath, rank: a.rank, size: a.file.size, mtimeNS: a.file.mtimeNS}
-				if a.slot == artworkSlotPoster {
-					sc.rankedPost = append(sc.rankedPost, rs)
-				} else if a.slot == artworkSlotBackdrop {
-					sc.rankedBack = append(sc.rankedBack, rs)
+				if a.targetMediaStem == string(lowerMediaBytes) {
+					sc.appendArt(a)
 				}
 			}
 		}
 	}
 
 	if len(sc.rankedMeta) == 0 && len(sc.rankedPost) == 0 && len(sc.rankedBack) == 0 {
-		return nil, nil, nil, 0, ""
+		return nil, nil, nil, 0, false
 	}
 
 	var mMtime, pMtime, bMtime int64
@@ -651,14 +638,35 @@ func (idx *sidecarIndex) matchMediaSidecarsWithScratch(mediaRelPath string, sc *
 	for _, r := range sc.rankedBack {
 		sc.files = append(sc.files, sidecarFile{relPath: r.relPath, size: r.size, mtimeNS: r.mtimeNS})
 	}
-	if sc.hashFilesToHex(sc.files, &sc.metaHex) {
+	return meta, posters, backdrops, maxMtime, sc.hashFilesToHex(sc.files, &sc.metaHex)
+}
+
+func (idx *sidecarIndex) matchMediaSidecarsWithScratch(mediaRelPath string, sc *sidecarScratch) (meta, posters, backdrops []string, maxMtime int64, digest string) {
+	sc.stemBuf = lowerStemInto(mediaRelPath, sc.stemBuf)
+	var hasMeta bool
+	meta, posters, backdrops, maxMtime, hasMeta = idx.matchMediaSidecarsForDirStem(cleanDir(mediaRelPath), sc.stemBuf, sc)
+	if hasMeta {
 		digest = string(sc.metaHex[:])
 	}
 	return meta, posters, backdrops, maxMtime, digest
 }
 
-func (idx *sidecarIndex) matchMediaSidecars(mediaRelPath string) (meta, posters, backdrops []string, maxMtime int64, digest string) {
+func (idx *sidecarIndex) matchMediaSidecars(mediaRelPath string) ([]string, []string, []string, int64, string) {
 	return idx.matchMediaSidecarsWithScratch(mediaRelPath, newSidecarScratch())
+}
+
+// matchAllForChanged resolves subtitles, metadata, artwork, and the combined
+// sidecar digest in one directory/stem pass without intermediate digest strings.
+func (idx *sidecarIndex) matchAllForChanged(mediaRelPath string, sc *sidecarScratch) (subs, meta, posters, backdrops []string, combinedDigest string) {
+	dir := cleanDir(mediaRelPath)
+	sc.stemBuf = lowerStemInto(mediaRelPath, sc.stemBuf)
+	var hasSub, hasMeta bool
+	subs, _, hasSub = idx.matchSubtitlesForDirStem(dir, sc.stemBuf, sc)
+	meta, posters, backdrops, _, hasMeta = idx.matchMediaSidecarsForDirStem(dir, sc.stemBuf, sc)
+	if combined := sc.formatCombinedBytes(hasMeta, hasSub); len(combined) > 0 {
+		combinedDigest = string(combined)
+	}
+	return subs, meta, posters, backdrops, combinedDigest
 }
 
 func hashSidecarFiles(files []sidecarFile) string {
@@ -688,8 +696,7 @@ func parseCombinedSidecarDigest(combined string) (metaDigest, subDigest string, 
 	if !strings.HasPrefix(combined, "m:") {
 		return combined, combined, true
 	}
-	rest := strings.TrimPrefix(combined, "m:")
-	mPart, sPart, ok := strings.Cut(rest, "|s:")
+	mPart, sPart, ok := strings.Cut(strings.TrimPrefix(combined, "m:"), "|s:")
 	if !ok {
 		return combined, combined, true
 	}
@@ -697,23 +704,40 @@ func parseCombinedSidecarDigest(combined string) (metaDigest, subDigest string, 
 }
 
 func episodeParentDirs(episodeRelPath string) (seriesDir string, seasonDir string, hasSeasonDir bool) {
-	clean := normalizeRelPath(episodeRelPath)
-	dir := path.Dir(clean)
+	dir := cleanDir(normalizeRelPath(episodeRelPath))
 	if dir == "." || dir == "" {
 		return ".", "", false
 	}
-	lastSeg := path.Base(dir)
-	if _, ok := seasonFromDirs([]string{lastSeg}); ok {
-		parent := path.Dir(dir)
-		return parent, dir, true
+	if _, ok := seasonFromDirName(cleanBase(dir)); ok {
+		return cleanDir(dir), dir, true
 	}
 	return dir, "", false
 }
 
-func (idx *sidecarIndex) matchSeriesSidecars(episodeRelPath string) (meta, posters, backdrops []string) {
-	seriesDir, _, _ := episodeParentDirs(episodeRelPath)
+func appendSharedContainerArtwork(ab *artDirBucket, rankedPosters, rankedBackdrops *[]rankedSidecar) {
+	if ab == nil {
+		return
+	}
+	for _, a := range ab.shared {
+		switch a.lowerStem {
+		case "poster":
+			*rankedPosters = append(*rankedPosters, rankedSidecar{relPath: a.file.relPath, rank: 10 + a.extRank, mtimeNS: a.file.mtimeNS})
+		case "folder":
+			*rankedPosters = append(*rankedPosters, rankedSidecar{relPath: a.file.relPath, rank: 20 + a.extRank, mtimeNS: a.file.mtimeNS})
+		case "backdrop":
+			*rankedBackdrops = append(*rankedBackdrops, rankedSidecar{relPath: a.file.relPath, rank: 10 + a.extRank, mtimeNS: a.file.mtimeNS})
+		case "fanart":
+			*rankedBackdrops = append(*rankedBackdrops, rankedSidecar{relPath: a.file.relPath, rank: 20 + a.extRank, mtimeNS: a.file.mtimeNS})
+		}
+	}
+}
 
-	var rankedMeta []rankedSidecar
+func (idx *sidecarIndex) matchSeriesSidecars(episodeRelPath string) (meta, posters, backdrops []string) {
+	if idx.isEmpty() {
+		return nil, nil, nil
+	}
+	seriesDir, _, _ := episodeParentDirs(episodeRelPath)
+	var rankedMeta, rankedPosters, rankedBackdrops []rankedSidecar
 	if mb := idx.dirMetadata[seriesDir]; mb != nil {
 		for _, m := range mb.shared {
 			if m.lowerBase == "tvshow.nfo" {
@@ -721,32 +745,28 @@ func (idx *sidecarIndex) matchSeriesSidecars(episodeRelPath string) (meta, poste
 			}
 		}
 	}
-
-	var rankedPosters, rankedBackdrops []rankedSidecar
-	if ab := idx.dirArtwork[seriesDir]; ab != nil {
-		for _, a := range ab.shared {
-			switch a.lowerStem {
-			case "poster":
-				rankedPosters = append(rankedPosters, rankedSidecar{relPath: a.file.relPath, rank: 10 + a.extRank, mtimeNS: a.file.mtimeNS})
-			case "folder":
-				rankedPosters = append(rankedPosters, rankedSidecar{relPath: a.file.relPath, rank: 20 + a.extRank, mtimeNS: a.file.mtimeNS})
-			case "backdrop":
-				rankedBackdrops = append(rankedBackdrops, rankedSidecar{relPath: a.file.relPath, rank: 10 + a.extRank, mtimeNS: a.file.mtimeNS})
-			case "fanart":
-				rankedBackdrops = append(rankedBackdrops, rankedSidecar{relPath: a.file.relPath, rank: 20 + a.extRank, mtimeNS: a.file.mtimeNS})
-			}
-		}
-	}
-
+	appendSharedContainerArtwork(idx.dirArtwork[seriesDir], &rankedPosters, &rankedBackdrops)
 	meta, _ = sortRankedPaths(rankedMeta)
 	posters, _ = sortRankedPaths(rankedPosters)
 	backdrops, _ = sortRankedPaths(rankedBackdrops)
 	return meta, posters, backdrops
 }
 
-func (idx *sidecarIndex) matchSeasonSidecars(episodeRelPath string, seasonNum int) (meta, posters, backdrops []string) {
-	seriesDir, seasonDir, hasSeasonDir := episodeParentDirs(episodeRelPath)
+func formatSeasonPosterTarget(seasonNum int) string {
+	if seasonNum == 0 {
+		return "season-specials"
+	}
+	var buf [24]byte
+	b := append(buf[:0], "season"...)
+	b = appendTwoDigits(b, seasonNum)
+	return string(b)
+}
 
+func (idx *sidecarIndex) matchSeasonSidecars(episodeRelPath string, seasonNum int) (meta, posters, backdrops []string) {
+	if idx.isEmpty() {
+		return nil, nil, nil
+	}
+	seriesDir, seasonDir, hasSeasonDir := episodeParentDirs(episodeRelPath)
 	var rankedMeta, rankedPosters, rankedBackdrops []rankedSidecar
 	if hasSeasonDir {
 		if mb := idx.dirMetadata[seasonDir]; mb != nil {
@@ -756,47 +776,26 @@ func (idx *sidecarIndex) matchSeasonSidecars(episodeRelPath string, seasonNum in
 				}
 			}
 		}
-		if ab := idx.dirArtwork[seasonDir]; ab != nil {
-			for _, a := range ab.shared {
-				switch a.lowerStem {
-				case "poster":
-					rankedPosters = append(rankedPosters, rankedSidecar{relPath: a.file.relPath, rank: 10 + a.extRank, mtimeNS: a.file.mtimeNS})
-				case "folder":
-					rankedPosters = append(rankedPosters, rankedSidecar{relPath: a.file.relPath, rank: 20 + a.extRank, mtimeNS: a.file.mtimeNS})
-				case "backdrop":
-					rankedBackdrops = append(rankedBackdrops, rankedSidecar{relPath: a.file.relPath, rank: 10 + a.extRank, mtimeNS: a.file.mtimeNS})
-				case "fanart":
-					rankedBackdrops = append(rankedBackdrops, rankedSidecar{relPath: a.file.relPath, rank: 20 + a.extRank, mtimeNS: a.file.mtimeNS})
-				}
-			}
-		}
+		appendSharedContainerArtwork(idx.dirArtwork[seasonDir], &rankedPosters, &rankedBackdrops)
 	}
 
 	// Also match season-specific posters in the series root (e.g. season01-poster.jpg).
-	wantTarget := fmt.Sprintf("season%02d", seasonNum)
-	if seasonNum == 0 {
-		wantTarget = "season-specials"
-	}
+	wantTarget := formatSeasonPosterTarget(seasonNum)
 	if ab := idx.dirArtwork[seriesDir]; ab != nil {
+		addPoster := func(a artSidecarEntry) {
+			if a.slot == artworkSlotPoster {
+				rankedPosters = append(rankedPosters, rankedSidecar{relPath: a.file.relPath, rank: 5 + a.extRank, mtimeNS: a.file.mtimeNS})
+			}
+		}
 		if ab.indexed {
-			for _, pos := range ab.byStem[wantTarget] {
-				a := ab.byTarget[pos]
-				if a.slot == artworkSlotPoster {
-					rankedPosters = append(rankedPosters, rankedSidecar{
-						relPath: a.file.relPath,
-						rank:    5 + a.extRank,
-						mtimeNS: a.file.mtimeNS,
-					})
-				}
+			byTarget := ab.byTarget
+			for i := lowerBound(byTarget, func(e artSidecarEntry) bool { return e.targetMediaStem < wantTarget }); i < len(byTarget) && byTarget[i].targetMediaStem == wantTarget; i++ {
+				addPoster(byTarget[i])
 			}
 		} else {
 			for _, a := range ab.byTarget {
-				if a.slot == artworkSlotPoster && a.targetMediaStem == wantTarget {
-					rankedPosters = append(rankedPosters, rankedSidecar{
-						relPath: a.file.relPath,
-						rank:    5 + a.extRank,
-						mtimeNS: a.file.mtimeNS,
-					})
+				if a.targetMediaStem == wantTarget {
+					addPoster(a)
 				}
 			}
 		}

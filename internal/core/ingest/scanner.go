@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -22,8 +22,8 @@ const (
 	defaultScanDBPageSize         = 4096
 	defaultMaxConcurrentLibraries = 2
 
-	maxEnqueuedParentsCache   = 16384
-	maxTargetedDeltaItemIDs   = 32
+	maxEnqueuedParentsCache = 16384
+	maxTargetedDeltaItemIDs = 32
 
 	prioritySeriesMetadataImport int16 = 70
 	prioritySeasonMetadataImport int16 = 75
@@ -304,10 +304,10 @@ type ScannerConfig struct {
 
 // LibraryTarget describes one library root to scan read-only.
 type LibraryTarget struct {
-	LibraryID   int64
-	Kind        string
-	Prefix      string // Optional sub-prefix; missing detection runs only on full walks (Prefix == "").
-	Backend     storage.Backend
+	LibraryID int64
+	Kind      string
+	Prefix    string // Optional sub-prefix; missing detection runs only on full walks (Prefix == "").
+	Backend   storage.Backend
 }
 
 // DeltaTarget describes a trusted incremental change batch for one library
@@ -420,7 +420,8 @@ type probeTask struct {
 	nextRevision     int32
 	fingerprint      string
 	existsAtPath     bool
-	parsed           *ParsedMedia // only for tasks already parsed to group sidecars
+	hasParsed        bool
+	parsed           ParsedMedia // populated inline when pre-parsed for sidecar grouping
 	sidecarSubtitles []string
 	sidecarMetadata  []string
 	sidecarPosters   []string
@@ -457,8 +458,8 @@ func sortProbeTasksIfNeeded(tasks []probeTask) {
 	}
 	for i := 1; i < len(tasks); i++ {
 		if tasks[i].relPath < tasks[i-1].relPath {
-			sort.Slice(tasks, func(a, b int) bool {
-				return tasks[a].relPath < tasks[b].relPath
+			slices.SortFunc(tasks, func(a, b probeTask) int {
+				return strings.Compare(a.relPath, b.relPath)
 			})
 			return
 		}
@@ -591,7 +592,7 @@ func (s *Scanner) finalizeScanStatsAndNotify(
 		for id := range touchedItemIDs.ids {
 			stats.ItemIDs = append(stats.ItemIDs, id)
 		}
-		sort.Slice(stats.ItemIDs, func(i, j int) bool { return stats.ItemIDs[i] < stats.ItemIDs[j] })
+		slices.Sort(stats.ItemIDs)
 	}
 
 	if stats.Upserted > 0 || stats.Relocated > 0 || stats.MarkedMissing > 0 {

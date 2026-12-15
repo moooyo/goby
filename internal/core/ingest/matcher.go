@@ -44,12 +44,10 @@ var (
 	reEpisodeOnly        = regexp.MustCompile(`(?i)(?:^|[\s._\-])(?:e|ep\.?|episode[\s._\-]*)(\d{1,4})(?:$|[\s._\-])`)
 	reAnimeAbsEpisode    = regexp.MustCompile(`(?i)\s+-\s+(\d{1,4})(?:v\d+)?(\s*[\[\(]|\s+-\s+|\s+|$)`)
 	reEndEpNum           = regexp.MustCompile(`(\d{1,4})`)
-	reProviderIDTag      = regexp.MustCompile(`(?i)[\{\[\(]\s*(tmdb|imdb|tvdb|anidb)(?:id)?\s*[-:=]\s*(tt\d+|\d+)\s*[\}\]\)]`)
 	reTrailingPart       = regexp.MustCompile(`(?i)[\s._\-]+(?:cd|disc|disk|dvd|part|pt)[\s._\-]*(\d{1,2})$`)
 	reBracketedTag       = regexp.MustCompile(`\[([^\[\]]+)\]`)
 	reParenTag           = regexp.MustCompile(`\(([^\(\)]+)\)`)
 	reTrackPrefix        = regexp.MustCompile(`^(?:(\d{1,2})[\-])?(\d{1,3})(?:[\s._\-]+)(.+)$`)
-	reVersionToken       = regexp.MustCompile(`(?i)\b(?:2160p|1080p|720p|576p|480p|4k|8k|uhd|fhd|hd|sd|remux|bluray|blu-ray|bdrip|brrip|web-dl|webdl|webrip|hdtv|dvdrip|hdr|hdr10|hdr10\+|dv|dovi|sdr|hevc|h\.?265|x265|h\.?264|x264|av1|vp9|atmos|truehd|dts|dts-hd|ac3|eac3|aac|flac|imax|3d|extended|unrated|theatrical|remastered|open[\s._\-]*matte|director'?s?[\s._\-]*cut|final[\s._\-]*cut|special[\s._\-]*edition)\b`)
 	versionLabelReplacer = strings.NewReplacer("[", " ", "]", " ", "(", " ", ")", " ", "_", " ")
 )
 
@@ -108,6 +106,101 @@ func equalFoldASCII(s, lowerTarget string) bool {
 		}
 	}
 	return true
+}
+
+func hasNonASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return true
+		}
+	}
+	return false
+}
+
+// cleanDir returns the parent directory of an already-normalized relative path
+// without invoking path.Clean.
+func cleanDir(relPath string) string {
+	if i := strings.LastIndexByte(relPath, '/'); i > 0 {
+		return relPath[:i]
+	}
+	return "."
+}
+
+// cleanBase returns the final path element of an already-normalized relative path.
+func cleanBase(relPath string) string {
+	if i := strings.LastIndexByte(relPath, '/'); i >= 0 {
+		return relPath[i+1:]
+	}
+	return relPath
+}
+
+// cleanExt returns the filename extension (including the leading '.') of relPath.
+func cleanExt(relPath string) string {
+	for i := len(relPath) - 1; i >= 0 && relPath[i] != '/'; i-- {
+		if relPath[i] == '.' {
+			return relPath[i:]
+		}
+	}
+	return ""
+}
+
+type scanFileClass uint8
+
+const (
+	scanFileNone scanFileClass = iota
+	scanFileMedia
+	scanFileSubtitle
+	scanFileMetadata
+	scanFileArtwork
+)
+
+// classifyCleanPath classifies an already-normalized relative path in a single
+// extension scan, avoiding redundant path.Ext and normalizeRelPath calls.
+func classifyCleanPath(clean string) scanFileClass {
+	ext := cleanExt(clean)
+	if len(ext) < 3 || len(ext) > 5 {
+		return scanFileNone
+	}
+	if _, ok := videoContainerForExt(ext); ok {
+		if isDiscFragmentClean(clean) {
+			return scanFileNone
+		}
+		return scanFileMedia
+	}
+	if _, ok := audioContainerForExt(ext); ok {
+		if isDiscFragmentClean(clean) {
+			return scanFileNone
+		}
+		return scanFileMedia
+	}
+	if _, ok := subtitleCodecForExt(ext); ok {
+		return scanFileSubtitle
+	}
+	if len(ext) == 4 && equalFoldASCII(ext, ".nfo") {
+		return scanFileMetadata
+	}
+	if isArtworkExt(ext) && isArtworkStemClean(clean, len(ext)) {
+		return scanFileArtwork
+	}
+	return scanFileNone
+}
+
+func isArtworkStemClean(relPath string, extLen int) bool {
+	base := cleanBase(relPath)
+	stem := base[:len(base)-extLen]
+	switch len(stem) {
+	case 6:
+		if equalFoldASCII(stem, "poster") || equalFoldASCII(stem, "folder") || equalFoldASCII(stem, "fanart") {
+			return true
+		}
+	case 8:
+		if equalFoldASCII(stem, "backdrop") {
+			return true
+		}
+	}
+	return hasSuffixFoldASCII(stem, "-poster") ||
+		hasSuffixFoldASCII(stem, "-backdrop") ||
+		hasSuffixFoldASCII(stem, "-fanart")
 }
 
 func hasPrefixFoldASCII(s, lowerPrefix string) bool {
@@ -207,21 +300,17 @@ func isArtworkExt(ext string) bool {
 
 // IsVideoFile reports whether relPath has a supported video container extension.
 func IsVideoFile(relPath string) bool {
-	_, ok := videoContainerForExt(path.Ext(relPath))
+	_, ok := videoContainerForExt(cleanExt(relPath))
 	return ok
 }
 
 // IsAudioFile reports whether relPath has a supported audio container extension.
 func IsAudioFile(relPath string) bool {
-	_, ok := audioContainerForExt(path.Ext(relPath))
+	_, ok := audioContainerForExt(cleanExt(relPath))
 	return ok
 }
 
-// IsDiscFragment reports whether relPath resides inside a raw optical disc
-// folder structure (Blu-ray BDMV/CERTIFICATE or DVD VIDEO_TS/AUDIO_TS) that
-// should not be ingested as individual media files.
-func IsDiscFragment(relPath string) bool {
-	clean := normalizeRelPath(relPath)
+func isDiscFragmentClean(clean string) bool {
 	if clean == "" {
 		return false
 	}
@@ -260,10 +349,17 @@ func IsDiscFragment(relPath string) bool {
 	return false
 }
 
+// IsDiscFragment reports whether relPath resides inside a raw optical disc
+// folder structure (Blu-ray BDMV/CERTIFICATE or DVD VIDEO_TS/AUDIO_TS) that
+// should not be ingested as individual media files.
+func IsDiscFragment(relPath string) bool {
+	return isDiscFragmentClean(normalizeRelPath(relPath))
+}
+
 // IsMediaFile reports whether relPath has a supported video or audio media extension
 // and is not a raw Blu-ray/DVD disc fragment.
 func IsMediaFile(relPath string) bool {
-	ext := path.Ext(relPath)
+	ext := cleanExt(relPath)
 	if _, ok := videoContainerForExt(ext); !ok {
 		if _, ok := audioContainerForExt(ext); !ok {
 			return false
@@ -274,7 +370,7 @@ func IsMediaFile(relPath string) bool {
 
 // ContainerHint returns a normalized container name inferred from relPath's extension.
 func ContainerHint(relPath string) string {
-	ext := path.Ext(relPath)
+	ext := cleanExt(relPath)
 	if c, ok := videoContainerForExt(ext); ok {
 		return c
 	}
@@ -286,7 +382,7 @@ func ContainerHint(relPath string) string {
 
 // IsSubtitleSidecar reports whether relPath is a recognized subtitle sidecar file.
 func IsSubtitleSidecar(relPath string) bool {
-	_, ok := subtitleCodecForExt(path.Ext(relPath))
+	_, ok := subtitleCodecForExt(cleanExt(relPath))
 	return ok
 }
 
@@ -298,25 +394,11 @@ func IsMetadataSidecar(relPath string) bool {
 // IsArtworkSidecar reports whether relPath is a recognized local artwork sidecar
 // (poster, folder, backdrop, or fanart image).
 func IsArtworkSidecar(relPath string) bool {
-	ext := path.Ext(relPath)
+	ext := cleanExt(relPath)
 	if !isArtworkExt(ext) {
 		return false
 	}
-	base := path.Base(relPath)
-	stem := base[:len(base)-len(ext)]
-	switch len(stem) {
-	case 6:
-		if equalFoldASCII(stem, "poster") || equalFoldASCII(stem, "folder") || equalFoldASCII(stem, "fanart") {
-			return true
-		}
-	case 8:
-		if equalFoldASCII(stem, "backdrop") {
-			return true
-		}
-	}
-	return hasSuffixFoldASCII(stem, "-poster") ||
-		hasSuffixFoldASCII(stem, "-backdrop") ||
-		hasSuffixFoldASCII(stem, "-fanart")
+	return isArtworkStemClean(relPath, len(ext))
 }
 
 // IsSidecarFile reports whether relPath is a subtitle, metadata, or artwork sidecar.
@@ -327,21 +409,24 @@ func IsSidecarFile(relPath string) bool {
 // ParseSubtitleSidecar checks whether sidecarRelPath belongs to mediaRelPath
 // (same directory and matching filename stem) and extracts language/flag hints.
 func ParseSubtitleSidecar(mediaRelPath, sidecarRelPath string) (SubtitleSidecarInfo, bool) {
-	ext := path.Ext(sidecarRelPath)
+	return parseSubtitleSidecarClean(normalizeRelPath(mediaRelPath), normalizeRelPath(sidecarRelPath))
+}
+
+func parseSubtitleSidecarClean(mediaPath, sidecarPath string) (SubtitleSidecarInfo, bool) {
+	ext := cleanExt(sidecarPath)
 	codec, ok := subtitleCodecForExt(ext)
 	if !ok {
 		return SubtitleSidecarInfo{}, false
 	}
 
-	mediaPath := normalizeRelPath(mediaRelPath)
-	sidecarPath := normalizeRelPath(sidecarRelPath)
-	if path.Dir(mediaPath) != path.Dir(sidecarPath) {
+	if cleanDir(mediaPath) != cleanDir(sidecarPath) {
 		return SubtitleSidecarInfo{}, false
 	}
 
-	mediaBase := path.Base(mediaPath)
-	mediaStem := strings.TrimSuffix(mediaBase, path.Ext(mediaBase))
-	sidecarBase := path.Base(sidecarPath)
+	mediaBase := cleanBase(mediaPath)
+	mediaExt := cleanExt(mediaBase)
+	mediaStem := mediaBase[:len(mediaBase)-len(mediaExt)]
+	sidecarBase := cleanBase(sidecarPath)
 	sidecarStem := sidecarBase[:len(sidecarBase)-len(ext)]
 
 	var remainder string
@@ -432,47 +517,168 @@ func matchesMetadataSidecar(mediaRelPath, metaRelPath string) bool {
 	return false
 }
 
+func splitDirInto(dir string, dst []string) []string {
+	for {
+		idx := strings.IndexByte(dir, '/')
+		if idx < 0 {
+			return append(dst, dir)
+		}
+		dst = append(dst, dir[:idx])
+		dir = dir[idx+1:]
+	}
+}
+
+func appendTwoDigits(dst []byte, n int) []byte {
+	if n >= 0 && n < 10 {
+		return append(dst, '0', byte('0'+n))
+	}
+	return strconv.AppendInt(dst, int64(n), 10)
+}
+
+func formatSeasonTitle(seasonNum int) string {
+	if seasonNum == 0 {
+		return "Specials"
+	}
+	var buf [24]byte
+	b := append(buf[:0], "Season "...)
+	b = strconv.AppendInt(b, int64(seasonNum), 10)
+	return string(b)
+}
+
+func formatSeasonSortTitle(seasonNum int) string {
+	var buf [24]byte
+	b := append(buf[:0], "Season "...)
+	if seasonNum >= 0 && seasonNum < 10000 {
+		b = append(b,
+			byte('0'+(seasonNum/1000)%10),
+			byte('0'+(seasonNum/100)%10),
+			byte('0'+(seasonNum/10)%10),
+			byte('0'+seasonNum%10),
+		)
+	} else {
+		b = strconv.AppendInt(b, int64(seasonNum), 10)
+	}
+	return string(b)
+}
+
+func formatEpisodeTitle(epNum int) string {
+	var buf [24]byte
+	b := append(buf[:0], "Episode "...)
+	b = strconv.AppendInt(b, int64(epNum), 10)
+	return string(b)
+}
+
+func formatSeasonCanonicalKey(seriesIdentity string, seasonNum int) string {
+	var buf [128]byte
+	b := append(buf[:0], "season:"...)
+	b = append(b, seriesIdentity...)
+	b = append(b, ":s"...)
+	b = appendTwoDigits(b, seasonNum)
+	return string(b)
+}
+
+func formatEpisodeCanonicalKey(seriesIdentity, airDate string, seasonNum, epNum int, epTitle string) string {
+	var buf [160]byte
+	b := append(buf[:0], "episode:"...)
+	b = append(b, seriesIdentity...)
+	switch {
+	case airDate != "":
+		b = append(b, ':')
+		b = append(b, airDate...)
+	case epNum > 0:
+		b = append(b, ":s"...)
+		b = appendTwoDigits(b, seasonNum)
+		b = append(b, 'e')
+		b = appendTwoDigits(b, epNum)
+	default:
+		b = append(b, ":s"...)
+		b = appendTwoDigits(b, seasonNum)
+		b = append(b, ':')
+		b = append(b, slugify(epTitle)...)
+	}
+	return string(b)
+}
+
+func formatExtIdentity(externalIDs map[string]string) (string, bool) {
+	if len(externalIDs) == 0 {
+		return "", false
+	}
+	for _, provider := range externalIDPriority {
+		id := strings.TrimSpace(externalIDs[provider])
+		if id == "" {
+			continue
+		}
+		if provider == "imdb" {
+			id = strings.ToLower(id)
+		}
+		var buf [64]byte
+		b := append(buf[:0], "ext:"...)
+		b = append(b, provider...)
+		b = append(b, ':')
+		b = append(b, id...)
+		return string(b), true
+	}
+	return "", false
+}
+
 // ParsePath parses a storage-relative media path into a canonical ParsedMedia identity.
 // Multiple editions/resolutions of the same underlying work (for example,
 // "Movie (2024) - 4K.mkv" and "Movie (2024) - 1080p.mkv") deterministically produce
 // the same CanonicalKey with distinct VersionLabels.
 func ParsePath(libraryKind, relPath string) ParsedMedia {
-	cleanPath := normalizeRelPath(relPath)
-	libKind := strings.ToLower(strings.TrimSpace(libraryKind))
-	base := path.Base(cleanPath)
-	rawStem := strings.TrimSuffix(base, path.Ext(base))
+	return parsePathClean(libraryKind, normalizeRelPath(relPath))
+}
 
-	dir := path.Dir(cleanPath)
+func parsePathClean(libraryKind, cleanPath string) ParsedMedia {
+	libKind := libraryKind
+	if libKind != LibraryKindMovie && libKind != LibraryKindTV && libKind != LibraryKindMusic && libKind != LibraryKindMixed && libKind != "" {
+		libKind = strings.ToLower(strings.TrimSpace(libraryKind))
+	}
+	base := cleanBase(cleanPath)
+	ext := cleanExt(base)
+	rawStem := base[:len(base)-len(ext)]
+
+	dir := cleanDir(cleanPath)
+	var dirsBuf [8]string
 	var dirs []string
 	var externalIDs map[string]string
 	if dir != "." && dir != "" {
-		dirs = strings.Split(dir, "/")
+		dirs = splitDirInto(dir, dirsBuf[:0])
 		for i, d := range dirs {
 			dirs[i], externalIDs = extractAndStripProviderIDs(d, externalIDs)
 		}
 	}
 	stem, externalIDs := extractAndStripProviderIDs(rawStem, externalIDs)
 
+	var extIdentity string
+	if len(externalIDs) > 0 {
+		extIdentity, _ = formatExtIdentity(externalIDs)
+	}
+
 	var parsed ParsedMedia
 	switch {
-	case libKind == LibraryKindMusic || IsAudioFile(cleanPath):
+	case libKind == LibraryKindMusic || isAudioExt(ext):
 		parsed = parseTrack(cleanPath, stem, dirs)
 	case libKind == LibraryKindTV:
-		parsed = parseEpisode(cleanPath, stem, dirs, true)
+		parsed = parseEpisode(cleanPath, stem, dirs, true, extIdentity)
 	case libKind == "" || libKind == LibraryKindMixed:
-		if ep, ok := tryParseEpisode(cleanPath, stem, dirs); ok {
+		if ep, ok := tryParseEpisode(cleanPath, stem, dirs, extIdentity); ok {
 			parsed = ep
 		} else {
-			parsed = parseMovie(cleanPath, stem, dirs)
+			parsed = parseMovie(cleanPath, stem, dirs, extIdentity)
 		}
 	default:
-		parsed = parseMovie(cleanPath, stem, dirs)
+		parsed = parseMovie(cleanPath, stem, dirs, extIdentity)
 	}
 	if len(externalIDs) > 0 {
 		parsed.ExternalIDs = externalIDs
-		applyExternalCanonicalKeys(&parsed)
 	}
 	return parsed
+}
+
+func isAudioExt(ext string) bool {
+	_, ok := audioContainerForExt(ext)
+	return ok
 }
 
 // externalIDPriority defines the canonical provider precedence order when
@@ -488,45 +694,78 @@ func ExternalCanonicalKey(kind string, externalIDs map[string]string) (string, b
 	if k == "" || len(externalIDs) == 0 {
 		return "", false
 	}
-	for _, provider := range externalIDPriority {
-		id := strings.TrimSpace(externalIDs[provider])
-		if id == "" {
-			continue
-		}
-		if provider == "imdb" {
-			id = strings.ToLower(id)
-		}
-		return fmt.Sprintf("%s:ext:%s:%s", k, provider, id), true
+	extIdent, ok := formatExtIdentity(externalIDs)
+	if !ok {
+		return "", false
 	}
-	return "", false
+	return k + ":" + extIdent, true
 }
 
-func applyExternalCanonicalKeys(parsed *ParsedMedia) {
-	if parsed == nil || len(parsed.ExternalIDs) == 0 {
-		return
+func isRE2Space(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\f' || b == '\r'
+}
+
+func matchProviderIDTagAt(s string, start int) (provider, id string, end int, ok bool) {
+	n := len(s)
+	p := start + 1
+	for p < n && isRE2Space(s[p]) {
+		p++
 	}
-	switch parsed.Kind {
-	case ItemKindMovie:
-		if extKey, ok := ExternalCanonicalKey(ItemKindMovie, parsed.ExternalIDs); ok {
-			parsed.CanonicalKey = extKey
-		}
-	case ItemKindEpisode:
-		if extKey, ok := ExternalCanonicalKey(ItemKindSeries, parsed.ExternalIDs); ok {
-			seriesIdentity := strings.TrimPrefix(extKey, "series:")
-			parsed.SeriesCanonicalKey = extKey
-			if parsed.SeasonCanonicalKey != "" {
-				parsed.SeasonCanonicalKey = fmt.Sprintf("season:%s:s%02d", seriesIdentity, parsed.SeasonNumber)
-			}
-			switch {
-			case parsed.AirDate != "":
-				parsed.CanonicalKey = fmt.Sprintf("episode:%s:%s", seriesIdentity, parsed.AirDate)
-			case parsed.EpisodeNumber > 0:
-				parsed.CanonicalKey = fmt.Sprintf("episode:%s:s%02de%02d", seriesIdentity, parsed.SeasonNumber, parsed.EpisodeNumber)
-			default:
-				parsed.CanonicalKey = fmt.Sprintf("episode:%s:s%02d:%s", seriesIdentity, parsed.SeasonNumber, slugify(parsed.Title))
-			}
-		}
+	if p+5 > n {
+		return "", "", 0, false
 	}
+	switch {
+	case hasPrefixFoldASCII(s[p:], "tmdb"):
+		provider = "tmdb"
+		p += 4
+	case hasPrefixFoldASCII(s[p:], "imdb"):
+		provider = "imdb"
+		p += 4
+	case hasPrefixFoldASCII(s[p:], "tvdb"):
+		provider = "tvdb"
+		p += 4
+	case hasPrefixFoldASCII(s[p:], "anidb"):
+		provider = "anidb"
+		p += 5
+	default:
+		return "", "", 0, false
+	}
+	if p+2 <= n && hasPrefixFoldASCII(s[p:], "id") {
+		p += 2
+	}
+	for p < n && isRE2Space(s[p]) {
+		p++
+	}
+	if p >= n || (s[p] != '-' && s[p] != ':' && s[p] != '=') {
+		return "", "", 0, false
+	}
+	p++
+	for p < n && isRE2Space(s[p]) {
+		p++
+	}
+	valStart := p
+	if p+2 <= n && (s[p] == 't' || s[p] == 'T') && (s[p+1] == 't' || s[p+1] == 'T') {
+		p += 2
+	}
+	digitStart := p
+	for p < n && s[p] >= '0' && s[p] <= '9' {
+		p++
+	}
+	if p == digitStart {
+		return "", "", 0, false
+	}
+	valEnd := p
+	for p < n && isRE2Space(s[p]) {
+		p++
+	}
+	if p >= n || (s[p] != '}' && s[p] != ']' && s[p] != ')') {
+		return "", "", 0, false
+	}
+	id = s[valStart:valEnd]
+	if provider == "imdb" && (id[0] == 'T' || (len(id) > 1 && id[1] == 'T')) {
+		id = strings.ToLower(id)
+	}
+	return provider, id, p + 1, true
 }
 
 func extractAndStripProviderIDs(s string, dst map[string]string) (string, map[string]string) {
@@ -535,25 +774,37 @@ func extractAndStripProviderIDs(s string, dst map[string]string) (string, map[st
 	if !strings.ContainsAny(s, "{[(") || (strings.IndexByte(s, 'b') < 0 && strings.IndexByte(s, 'B') < 0) {
 		return s, dst
 	}
-	matches := reProviderIDTag.FindAllStringSubmatch(s, -1)
-	if len(matches) == 0 {
+	var stackBuf [256]byte
+	var buf []byte
+	lastCopied := 0
+	matchedAny := false
+
+	for i := 0; i < len(s); {
+		c := s[i]
+		if c == '{' || c == '[' || c == '(' {
+			if provider, id, end, ok := matchProviderIDTagAt(s, i); ok {
+				if dst == nil {
+					dst = make(map[string]string, 2)
+				}
+				dst[provider] = id
+				if !matchedAny {
+					buf = stackBuf[:0]
+					matchedAny = true
+				}
+				buf = append(buf, s[lastCopied:i]...)
+				buf = append(buf, ' ')
+				lastCopied = end
+				i = end
+				continue
+			}
+		}
+		i++
+	}
+	if !matchedAny {
 		return s, dst
 	}
-	if dst == nil {
-		dst = make(map[string]string, len(matches))
-	}
-	for _, m := range matches {
-		provider := strings.ToLower(strings.TrimSpace(m[1]))
-		id := strings.TrimSpace(m[2])
-		if provider == "imdb" {
-			id = strings.ToLower(id)
-		}
-		if provider != "" && id != "" {
-			dst[provider] = id
-		}
-	}
-	cleaned := reProviderIDTag.ReplaceAllString(s, " ")
-	return collapseSpaces(cleaned), dst
+	buf = append(buf, s[lastCopied:]...)
+	return collapseSpacesBytes(buf), dst
 }
 
 // findLastParenYear finds the last parenthesized/bracketed 4-digit year in s
@@ -584,7 +835,7 @@ func findLastParenYear(s string) (start, end int, year int16, ok bool) {
 	return 0, 0, 0, false
 }
 
-func parseMovie(cleanPath, stem string, dirs []string) ParsedMedia {
+func parseMovie(cleanPath, stem string, dirs []string, extIdentity string) ParsedMedia {
 	working := strings.TrimSpace(stem)
 	partIdx := 0
 
@@ -677,13 +928,24 @@ func parseMovie(cleanPath, stem string, dirs []string) ParsedMedia {
 		versionPart = DefaultVersionLabel
 	}
 
-	slug := slugify(title)
-	if slug == "" {
-		slug = slugify(cleanPath)
-	}
-	canonicalKey := "movie:" + slug
-	if year > 0 {
-		canonicalKey = fmt.Sprintf("movie:%s:%d", slug, year)
+	var canonicalKey string
+	if extIdentity != "" {
+		canonicalKey = "movie:" + extIdentity
+	} else {
+		slug := slugify(title)
+		if slug == "" {
+			slug = slugify(cleanPath)
+		}
+		if year > 0 {
+			var buf [128]byte
+			b := append(buf[:0], "movie:"...)
+			b = append(b, slug...)
+			b = append(b, ':')
+			b = strconv.AppendInt(b, int64(year), 10)
+			canonicalKey = string(b)
+		} else {
+			canonicalKey = "movie:" + slug
+		}
 	}
 
 	return ParsedMedia{
@@ -704,8 +966,147 @@ func hasByteFoldASCII(s string, lower byte) bool {
 	return strings.IndexByte(s, lower) >= 0 || strings.IndexByte(s, upper) >= 0
 }
 
+func isEpMidSep(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\f' || b == '\r' || b == '.' || b == '_' || b == '-'
+}
+
+func isEpOpenDelim(b byte) bool {
+	return isEpMidSep(b) || b == '(' || b == '['
+}
+
+func isEpCloseDelim(b byte) bool {
+	return isEpMidSep(b) || b == ')' || b == ']'
+}
+
+func parseSmallASCIIInt(s string) int {
+	n := 0
+	for i := 0; i < len(s); i++ {
+		n = n*10 + int(s[i]-'0')
+	}
+	return n
+}
+
+// findSeasonEpisode matches reSeasonEpisode without regexp backtracking on ASCII strings,
+// falling back to reSeasonEpisode when non-ASCII Unicode folding may apply (e.g. U+017F 'ſ').
+func findSeasonEpisode(s string) (matchStart, matchEnd, seasonNum, epNum int, extra string, ok bool) {
+	if !hasByteFoldASCII(s, 'e') {
+		return 0, 0, 0, 0, "", false
+	}
+	if hasNonASCII(s) {
+		loc := reSeasonEpisode.FindStringSubmatchIndex(s)
+		if loc == nil {
+			return 0, 0, 0, 0, "", false
+		}
+		sn, _ := strconv.Atoi(s[loc[2]:loc[3]])
+		en, _ := strconv.Atoi(s[loc[4]:loc[5]])
+		var ex string
+		if loc[6] >= 0 && loc[7] > loc[6] {
+			ex = s[loc[6]:loc[7]]
+		}
+		return loc[0], loc[1], sn, en, ex, true
+	}
+
+	n := len(s)
+	for i := 0; i+3 < n; i++ {
+		c := s[i]
+		if c != 's' && c != 'S' {
+			continue
+		}
+		if i > 0 && !isEpOpenDelim(s[i-1]) {
+			continue
+		}
+		p := i + 1
+		sStart := p
+		for p < n && p-sStart < 3 && s[p] >= '0' && s[p] <= '9' {
+			p++
+		}
+		if p == sStart {
+			continue
+		}
+		sEnd := p
+		for p < n && isEpMidSep(s[p]) {
+			p++
+		}
+		if p >= n || (s[p] != 'e' && s[p] != 'E') {
+			continue
+		}
+		p++
+		eStart := p
+		for p < n && p-eStart < 4 && s[p] >= '0' && s[p] <= '9' {
+			p++
+		}
+		if p == eStart {
+			continue
+		}
+		eEnd := p
+
+		// Evaluate optional group 3: ((?:[\s._\-]*e\d{1,4})+|-e?\d{1,3})? followed by ($|[\s._\-\)\]]).
+		extraEnd := -1
+		// Branch 1: (?:[\s._\-]*e\d{1,4})+ (greedy, longest valid ending at close boundary).
+		q := eEnd
+		for {
+			r := q
+			for r < n && isEpMidSep(s[r]) {
+				r++
+			}
+			if r >= n || (s[r] != 'e' && s[r] != 'E') {
+				break
+			}
+			r++
+			dStart := r
+			for r < n && r-dStart < 4 && s[r] >= '0' && s[r] <= '9' {
+				r++
+			}
+			if r == dStart {
+				break
+			}
+			q = r
+			if q == n || isEpCloseDelim(s[q]) {
+				extraEnd = q
+			}
+		}
+
+		// Branch 2: -e?\d{1,3}
+		if extraEnd < 0 && eEnd < n && s[eEnd] == '-' {
+			r := eEnd + 1
+			if r < n && (s[r] == 'e' || s[r] == 'E') {
+				r++
+			}
+			dStart := r
+			for r < n && r-dStart < 3 && s[r] >= '0' && s[r] <= '9' {
+				r++
+			}
+			if r > dStart && (r == n || isEpCloseDelim(s[r])) {
+				extraEnd = r
+			}
+		}
+
+		var endPos int
+		if extraEnd > eEnd {
+			endPos = extraEnd
+			extra = s[eEnd:extraEnd]
+		} else if eEnd == n || isEpCloseDelim(s[eEnd]) {
+			endPos = eEnd
+		} else {
+			continue
+		}
+
+		mStart := i
+		if i > 0 {
+			mStart = i - 1
+		}
+		mEnd := endPos
+		if endPos < n {
+			mEnd = endPos + 1
+		}
+		return mStart, mEnd, parseSmallASCIIInt(s[sStart:sEnd]), parseSmallASCIIInt(s[eStart:eEnd]), extra, true
+	}
+	return 0, 0, 0, 0, "", false
+}
+
 func matchSeasonEpisode(s string) bool {
-	return hasByteFoldASCII(s, 'e') && reSeasonEpisode.MatchString(s)
+	_, _, _, _, _, ok := findSeasonEpisode(s)
+	return ok
 }
 
 func matchAltSeasonEpisode(s string) bool {
@@ -783,29 +1184,29 @@ func parseMultiEpRange(extra string, startEp int) (endEp int, ok bool) {
 	return candEnd, true
 }
 
-func tryParseEpisode(cleanPath, stem string, dirs []string) (ParsedMedia, bool) {
+func tryParseEpisode(cleanPath, stem string, dirs []string, extIdentity string) (ParsedMedia, bool) {
 	if matchSeasonEpisode(stem) || matchAltSeasonEpisode(stem) ||
 		matchVerboseEpisode(stem) || matchDateEpisode(stem) {
-		return parseEpisode(cleanPath, stem, dirs, false), true
+		return parseEpisode(cleanPath, stem, dirs, false, extIdentity), true
 	}
 	stripped, hasSubGroup := stripLeadingSubGroup(stem)
 	if hasSubGroup {
 		if _, _, _, ok := matchAnimeAbsEpisode(stripped); ok {
-			return parseEpisode(cleanPath, stem, dirs, false), true
+			return parseEpisode(cleanPath, stem, dirs, false, extIdentity), true
 		}
 	}
 	if _, ok := seasonFromDirs(dirs); ok {
 		if hasByteFoldASCII(stem, 'e') && reEpisodeOnly.MatchString(stem) {
-			return parseEpisode(cleanPath, stem, dirs, false), true
+			return parseEpisode(cleanPath, stem, dirs, false, extIdentity), true
 		}
 		if _, _, _, ok := matchAnimeAbsEpisode(stripped); ok {
-			return parseEpisode(cleanPath, stem, dirs, false), true
+			return parseEpisode(cleanPath, stem, dirs, false, extIdentity), true
 		}
 	}
 	return ParsedMedia{}, false
 }
 
-func parseEpisode(cleanPath, stem string, dirs []string, forceEpisode bool) ParsedMedia {
+func parseEpisode(cleanPath, stem string, dirs []string, forceEpisode bool, extIdentity string) ParsedMedia {
 	working, partIdx := stripTrailingPart(strings.TrimSpace(stem))
 	working, _ = stripLeadingSubGroup(working)
 
@@ -818,19 +1219,13 @@ func parseEpisode(cleanPath, stem string, dirs []string, forceEpisode bool) Pars
 	matched := false
 
 	hasE := hasByteFoldASCII(working, 'e')
-	if loc := func() []int {
-		if hasE {
-			return reSeasonEpisode.FindStringSubmatchIndex(working)
-		}
-		return nil
-	}(); loc != nil {
-		seasonNum, _ = strconv.Atoi(working[loc[2]:loc[3]])
-		epNum, _ = strconv.Atoi(working[loc[4]:loc[5]])
+	if mStart, mEnd, sn, en, extra, ok := findSeasonEpisode(working); ok {
+		seasonNum = sn
+		epNum = en
 		hasSeason = true
-		beforeMatch = working[:loc[0]]
-		afterMatch = working[loc[1]:]
-		if loc[6] >= 0 && loc[7] > loc[6] {
-			extra := working[loc[6]:loc[7]]
+		beforeMatch = working[:mStart]
+		afterMatch = working[mEnd:]
+		if extra != "" {
 			if parsedEnd, ok := parseMultiEpRange(extra, epNum); ok {
 				endEpNum = parsedEnd
 			} else {
@@ -926,9 +1321,8 @@ func parseEpisode(cleanPath, stem string, dirs []string, forceEpisode bool) Pars
 	}
 
 	prefixTitle, prefixYear := splitTitleAndYear(beforeMatch)
-	prefixClean := cleanDisplayTitle(prefixTitle)
 	if seriesTitle == "" {
-		seriesTitle = prefixClean
+		seriesTitle = cleanDisplayTitle(prefixTitle)
 	}
 	if releaseYear == 0 && prefixYear > 0 {
 		releaseYear = prefixYear
@@ -952,7 +1346,7 @@ func parseEpisode(cleanPath, stem string, dirs []string, forceEpisode bool) Pars
 		if airDate != "" {
 			epTitle = airDate
 		} else if epNum > 0 {
-			epTitle = fmt.Sprintf("Episode %d", epNum)
+			epTitle = formatEpisodeTitle(epNum)
 		} else {
 			epTitle = cleanDisplayTitle(working)
 		}
@@ -965,31 +1359,27 @@ func parseEpisode(cleanPath, stem string, dirs []string, forceEpisode bool) Pars
 		hasSeason = true
 	}
 
-	seriesSlug := slugify(seriesTitle)
-	if seriesSlug == "" {
-		seriesSlug = slugify(cleanPath)
-	}
-	seriesIdentity := seriesSlug
-	if releaseYear > 0 {
-		seriesIdentity = fmt.Sprintf("%s:%d", seriesSlug, releaseYear)
+	seriesIdentity := extIdentity
+	if seriesIdentity == "" {
+		seriesSlug := slugify(seriesTitle)
+		if seriesSlug == "" {
+			seriesSlug = slugify(cleanPath)
+		}
+		if releaseYear > 0 {
+			var buf [128]byte
+			b := append(buf[:0], seriesSlug...)
+			b = append(b, ':')
+			b = strconv.AppendInt(b, int64(releaseYear), 10)
+			seriesIdentity = string(b)
+		} else {
+			seriesIdentity = seriesSlug
+		}
 	}
 
 	seriesKey := "series:" + seriesIdentity
-	seasonTitle := fmt.Sprintf("Season %d", seasonNum)
-	if seasonNum == 0 {
-		seasonTitle = "Specials"
-	}
-	seasonKey := fmt.Sprintf("season:%s:s%02d", seriesIdentity, seasonNum)
-
-	var epKey string
-	switch {
-	case airDate != "":
-		epKey = fmt.Sprintf("episode:%s:%s", seriesIdentity, airDate)
-	case epNum > 0:
-		epKey = fmt.Sprintf("episode:%s:s%02de%02d", seriesIdentity, seasonNum, epNum)
-	default:
-		epKey = fmt.Sprintf("episode:%s:s%02d:%s", seriesIdentity, seasonNum, slugify(epTitle))
-	}
+	seasonTitle := formatSeasonTitle(seasonNum)
+	seasonKey := formatSeasonCanonicalKey(seriesIdentity, seasonNum)
+	epKey := formatEpisodeCanonicalKey(seriesIdentity, airDate, seasonNum, epNum, epTitle)
 
 	return ParsedMedia{
 		RelPath:            cleanPath,
@@ -1136,14 +1526,14 @@ func splitEpisodeTitleAndVersion(after string) (title string, version string) {
 				}
 			}
 			s = strings.Join(kept, " - ")
-		} else if loc := reVersionToken.FindStringIndex(s); loc != nil {
-			if loc[0] == 0 {
+		} else if idx := findVersionTokenIndex(s); idx >= 0 {
+			if idx == 0 {
 				versionParts = append(versionParts, s)
 				s = ""
 			} else {
 				// Scene-style suffix: "Pilot.1080p.WEB-DL" -> title "Pilot", version "1080p WEB-DL".
-				before := trimSeparators(s[:loc[0]])
-				rest := trimSeparators(s[loc[0]:])
+				before := trimSeparators(s[:idx])
+				rest := trimSeparators(s[idx:])
 				if rest != "" {
 					versionParts = append(versionParts, rest)
 					s = before
@@ -1269,21 +1659,56 @@ func splitTitleAndYear(s string) (string, int16) {
 	return trimmed, 0
 }
 
+func seasonFromDirName(dirName string) (int, bool) {
+	last := strings.TrimSpace(dirName)
+	if last == "" {
+		return 0, false
+	}
+	if hasNonASCII(last) {
+		if strings.EqualFold(last, "specials") {
+			return 0, true
+		}
+		if m := reSeasonDir.FindStringSubmatch(last); m != nil {
+			n, err := strconv.Atoi(m[1])
+			if err == nil {
+				return n, true
+			}
+		}
+		return 0, false
+	}
+	if equalFoldASCII(last, "specials") {
+		return 0, true
+	}
+	if last[0] != 's' && last[0] != 'S' {
+		return 0, false
+	}
+	p := 1
+	if len(last) > 6 && hasPrefixFoldASCII(last, "season") {
+		p = 6
+		for p < len(last) && isEpMidSep(last[p]) {
+			p++
+		}
+	}
+	digits := len(last) - p
+	if digits < 1 || digits > 3 {
+		return 0, false
+	}
+	n := 0
+	for i := p; i < len(last); i++ {
+		c := last[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		n = n*10 + int(c-'0')
+	}
+	return n, true
+}
+
 func seasonFromDirs(dirs []string) (int, bool) {
 	if len(dirs) == 0 {
 		return 0, false
 	}
-	last := strings.TrimSpace(dirs[len(dirs)-1])
-	if strings.EqualFold(last, "specials") {
-		return 0, true
-	}
-	if m := reSeasonDir.FindStringSubmatch(last); m != nil {
-		n, err := strconv.Atoi(m[1])
-		if err == nil {
-			return n, true
-		}
-	}
-	return 0, false
+	return seasonFromDirName(dirs[len(dirs)-1])
 }
 
 func parentMatchesTitle(dirs []string, candidate string) bool {
@@ -1295,8 +1720,108 @@ func parentMatchesTitle(dirs []string, candidate string) bool {
 	return slug != "" && slug == slugify(candidate)
 }
 
+func isASCIIWordChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+func matchWordTokenAt(s string, pos int, lowerTok string) bool {
+	end := pos + len(lowerTok)
+	return end <= len(s) && (end == len(s) || !isASCIIWordChar(s[end])) && equalFoldASCII(s[pos:end], lowerTok)
+}
+
+func matchMultiWordTail(s string, pos int, second string) bool {
+	for pos < len(s) && isEpMidSep(s[pos]) {
+		pos++
+	}
+	return matchWordTokenAt(s, pos, second)
+}
+
+var singleWordVersionTokens = map[string]struct{}{
+	"2160p": {}, "1080p": {}, "720p": {}, "576p": {}, "480p": {},
+	"4k": {}, "8k": {}, "3d": {}, "uhd": {}, "fhd": {}, "hd": {}, "sd": {},
+	"remux": {}, "bluray": {}, "bdrip": {}, "brrip": {}, "webdl": {}, "webrip": {},
+	"hdtv": {}, "dvdrip": {}, "hdr": {}, "hdr10": {}, "dv": {}, "dovi": {}, "sdr": {},
+	"hevc": {}, "h265": {}, "x265": {}, "h264": {}, "x264": {}, "av1": {}, "vp9": {},
+	"atmos": {}, "truehd": {}, "dts": {}, "ac3": {}, "eac3": {}, "aac": {}, "flac": {},
+	"imax": {}, "extended": {}, "unrated": {}, "theatrical": {}, "remastered": {},
+	"openmatte": {}, "open_matte": {}, "finalcut": {}, "final_cut": {},
+	"specialedition": {}, "special_edition": {},
+	"directorcut": {}, "directorscut": {}, "director_cut": {}, "directors_cut": {},
+}
+
+// findVersionTokenIndex returns the byte offset of the first version/quality/edition
+// token matching word boundaries, or -1 if none is present.
+func findVersionTokenIndex(s string) int {
+	n := len(s)
+	var wordBuf [16]byte
+	for i := 0; i < n; {
+		if !isASCIIWordChar(s[i]) {
+			i++
+			continue
+		}
+		start := i
+		wlen := 0
+		for i < n && isASCIIWordChar(s[i]) {
+			if wlen < len(wordBuf) {
+				c := s[i]
+				if c >= 'A' && c <= 'Z' {
+					c += 'a' - 'A'
+				}
+				wordBuf[wlen] = c
+			}
+			wlen++
+			i++
+		}
+		if wlen > len(wordBuf) {
+			continue
+		}
+		w := wordBuf[:wlen]
+		if _, ok := singleWordVersionTokens[string(w)]; ok {
+			return start
+		}
+		switch string(w) {
+		case "blu":
+			if i < n && s[i] == '-' && matchWordTokenAt(s, i+1, "ray") {
+				return start
+			}
+		case "web":
+			if i < n && s[i] == '-' && matchWordTokenAt(s, i+1, "dl") {
+				return start
+			}
+		case "h":
+			if i < n && s[i] == '.' && (matchWordTokenAt(s, i+1, "265") || matchWordTokenAt(s, i+1, "264")) {
+				return start
+			}
+		case "open":
+			if matchMultiWordTail(s, i, "matte") {
+				return start
+			}
+		case "final":
+			if matchMultiWordTail(s, i, "cut") {
+				return start
+			}
+		case "special":
+			if matchMultiWordTail(s, i, "edition") {
+				return start
+			}
+		case "director", "directors":
+			p := i
+			if wlen == len("director") && p < n && s[p] == '\'' {
+				p++
+				if p < n && (s[p] == 's' || s[p] == 'S') {
+					p++
+				}
+			}
+			if matchMultiWordTail(s, p, "cut") {
+				return start
+			}
+		}
+	}
+	return -1
+}
+
 func looksLikeVersion(s string) bool {
-	return reVersionToken.MatchString(s)
+	return findVersionTokenIndex(s) >= 0
 }
 
 func looksLikeLangTag(s string) bool {
@@ -1385,6 +1910,38 @@ func collapseSpaces(s string) string {
 	return strings.Join(strings.Fields(s), " ")
 }
 
+func collapseSpacesBytes(src []byte) string {
+	if len(src) == 0 {
+		return ""
+	}
+	// Fast ASCII collapse in-place into src without intermediate string allocations.
+	out := src[:0]
+	prevSpace := true
+	for i := 0; i < len(src); i++ {
+		c := src[i]
+		if c >= 0x80 {
+			var b strings.Builder
+			b.Grow(len(out) + len(src) - i)
+			b.Write(out)
+			b.Write(src[i:])
+			return strings.Join(strings.Fields(b.String()), " ")
+		}
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f' {
+			if !prevSpace {
+				out = append(out, ' ')
+				prevSpace = true
+			}
+		} else {
+			out = append(out, c)
+			prevSpace = false
+		}
+	}
+	if len(out) > 0 && out[len(out)-1] == ' ' {
+		out = out[:len(out)-1]
+	}
+	return string(out)
+}
+
 func makeSortTitle(title string) string {
 	t := strings.TrimSpace(title)
 	switch {
@@ -1404,22 +1961,27 @@ func slugify(s string) string {
 	if s == "" {
 		return ""
 	}
-	var b strings.Builder
-	b.Grow(len(s))
+	var stackBuf [128]byte
+	var buf []byte
+	if len(s) <= len(stackBuf) {
+		buf = stackBuf[:0]
+	} else {
+		buf = make([]byte, 0, len(s))
+	}
 	lastDash := true
 	for i := 0; i < len(s); {
 		c := s[i]
 		if c < 0x80 {
 			switch {
 			case c >= 'a' && c <= 'z', c >= '0' && c <= '9':
-				b.WriteByte(c)
+				buf = append(buf, c)
 				lastDash = false
 			case c >= 'A' && c <= 'Z':
-				b.WriteByte(c + ('a' - 'A'))
+				buf = append(buf, c+('a'-'A'))
 				lastDash = false
 			default:
 				if !lastDash {
-					b.WriteByte('-')
+					buf = append(buf, '-')
 					lastDash = true
 				}
 			}
@@ -1427,6 +1989,9 @@ func slugify(s string) string {
 			continue
 		}
 		// Non-ASCII rune fallback.
+		var b strings.Builder
+		b.Grow(len(s))
+		b.Write(buf)
 		for _, r := range s[i:] {
 			lr := unicode.ToLower(r)
 			if unicode.IsLetter(lr) || unicode.IsDigit(lr) {
@@ -1437,13 +2002,16 @@ func slugify(s string) string {
 				lastDash = true
 			}
 		}
-		break
+		out := b.String()
+		if len(out) > 0 && out[len(out)-1] == '-' {
+			out = out[:len(out)-1]
+		}
+		return out
 	}
-	out := b.String()
-	if len(out) > 0 && out[len(out)-1] == '-' {
-		out = out[:len(out)-1]
+	if len(buf) > 0 && buf[len(buf)-1] == '-' {
+		buf = buf[:len(buf)-1]
 	}
-	return out
+	return string(buf)
 }
 
 func isCleanRelPath(p string) bool {

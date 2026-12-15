@@ -3,13 +3,62 @@ package ingest
 import (
 	"context"
 	"fmt"
-	"path"
+	"strconv"
 	"strings"
 	"sync"
 
 	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/kernel/probe"
 )
+
+func formatWorkResourceKey(libraryID int64, canonicalKey string) string {
+	var buf [160]byte
+	b := append(buf[:0], "lib:"...)
+	b = strconv.AppendInt(b, libraryID, 10)
+	b = append(b, ":work:"...)
+	b = append(b, canonicalKey...)
+	return string(b)
+}
+
+func formatAssetRevKey(libraryID, assetID int64, relPath string, rev int32) string {
+	var buf [160]byte
+	if assetID > 0 {
+		b := append(buf[:0], "asset:"...)
+		b = strconv.AppendInt(b, assetID, 10)
+		b = append(b, ":rev:"...)
+		b = strconv.AppendInt(b, int64(rev), 10)
+		return string(b)
+	}
+	b := append(buf[:0], "lib:"...)
+	b = strconv.AppendInt(b, libraryID, 10)
+	b = append(b, ":asset:"...)
+	b = append(b, relPath...)
+	b = append(b, ":rev:"...)
+	b = strconv.AppendInt(b, int64(rev), 10)
+	return string(b)
+}
+
+func formatSidecarMetaKey(libraryID, itemID int64, metaDigest string) string {
+	var buf [128]byte
+	b := append(buf[:0], "lib:"...)
+	b = strconv.AppendInt(b, libraryID, 10)
+	b = append(b, ":item:"...)
+	b = strconv.AppendInt(b, itemID, 10)
+	b = append(b, ":sidecar:"...)
+	b = append(b, metaDigest...)
+	return string(b)
+}
+
+func formatSidecarSubKey(libraryID int64, relPath, subDigest string) string {
+	var buf [192]byte
+	b := append(buf[:0], "lib:"...)
+	b = strconv.AppendInt(b, libraryID, 10)
+	b = append(b, ":asset:"...)
+	b = append(b, relPath...)
+	b = append(b, ":sub:"...)
+	b = append(b, subDigest...)
+	return string(b)
+}
 
 type queuedJobBatch struct {
 	jobs []jobs.EnqueueRequest
@@ -268,10 +317,10 @@ func (s *Scanner) probeAndUpsert(
 
 func (s *Scanner) probeOne(ctx context.Context, target LibraryTarget, task probeTask) probeResult {
 	var parsed ParsedMedia
-	if task.parsed != nil {
-		parsed = *task.parsed
+	if task.hasParsed {
+		parsed = task.parsed
 	} else {
-		parsed = ParsePath(target.Kind, task.relPath)
+		parsed = parsePathClean(target.Kind, task.relPath)
 	}
 
 	fingerprint := task.fingerprint
@@ -435,7 +484,7 @@ func (s *Scanner) buildBatchJobs(
 		// higher priority than episodes so series-level TMDB IDs populate first.
 		if asset.Parsed.Kind == ItemKindEpisode {
 			if primaryRec.SeriesID > 0 && asset.Parsed.SeriesCanonicalKey != "" {
-				seriesKey := fmt.Sprintf("lib:%d:work:%s", libraryID, asset.Parsed.SeriesCanonicalKey)
+				seriesKey := formatWorkResourceKey(libraryID, asset.Parsed.SeriesCanonicalKey)
 				if !seenParent(seriesKey) {
 					sMeta, sPosters, sBackdrops := sidecars.matchSeriesSidecars(asset.RelPath)
 					pendingJobs = append(pendingJobs, jobs.EnqueueRequest{
@@ -461,7 +510,7 @@ func (s *Scanner) buildBatchJobs(
 			}
 
 			if primaryRec.SeasonID > 0 && asset.Parsed.SeasonCanonicalKey != "" {
-				seasonKey := fmt.Sprintf("lib:%d:work:%s", libraryID, asset.Parsed.SeasonCanonicalKey)
+				seasonKey := formatWorkResourceKey(libraryID, asset.Parsed.SeasonCanonicalKey)
 				if !seenParent(seasonKey) {
 					snMeta, snPosters, snBackdrops := sidecars.matchSeasonSidecars(asset.RelPath, asset.Parsed.SeasonNumber)
 					pendingJobs = append(pendingJobs, jobs.EnqueueRequest{
@@ -499,7 +548,7 @@ func (s *Scanner) buildBatchJobs(
 			if epNum <= 0 {
 				epNum = asset.Parsed.EpisodeNumber
 			}
-			metaKey := fmt.Sprintf("lib:%d:work:%s", libraryID, canonicalKey)
+			metaKey := formatWorkResourceKey(libraryID, canonicalKey)
 			hasLocalSidecars := len(asset.SidecarMetadata) > 0 || len(asset.SidecarPosters) > 0 || len(asset.SidecarBackdrops) > 0
 			if !hasLocalSidecars && workHasSidecar[canonicalKey] {
 				// Another version/part of this canonical work has local sidecars and
@@ -544,10 +593,7 @@ func (s *Scanner) buildBatchJobs(
 			}
 		}
 		if len(embeddedSubIndices) > 0 || len(asset.SidecarSubtitles) > 0 {
-			subKey := fmt.Sprintf("lib:%d:asset:%s:rev:%d", libraryID, asset.RelPath, rev)
-			if primaryRec.AssetID > 0 {
-				subKey = fmt.Sprintf("asset:%d:rev:%d", primaryRec.AssetID, rev)
-			}
+			subKey := formatAssetRevKey(libraryID, primaryRec.AssetID, asset.RelPath, rev)
 			pendingJobs = append(pendingJobs, jobs.EnqueueRequest{
 				Kind:        jobs.KindSubtitleExtract,
 				ResourceKey: subKey,
@@ -568,10 +614,7 @@ func (s *Scanner) buildBatchJobs(
 		// once per physical asset revision (all pending assets get probed; indexable
 		// containers additionally build goby.idx.v2).
 		if asset.Facts.ProbeSource == probe.SourcePending || isCMAFIndexableContainer(asset.Facts.Container, asset.RelPath) {
-			idxKey := fmt.Sprintf("lib:%d:asset:%s:rev:%d", libraryID, asset.RelPath, rev)
-			if primaryRec.AssetID > 0 {
-				idxKey = fmt.Sprintf("asset:%d:rev:%d", primaryRec.AssetID, rev)
-			}
+			idxKey := formatAssetRevKey(libraryID, primaryRec.AssetID, asset.RelPath, rev)
 			pendingJobs = append(pendingJobs, jobs.EnqueueRequest{
 				Kind:        jobs.KindBuildMediaIndex,
 				ResourceKey: idxKey,
@@ -590,26 +633,40 @@ func (s *Scanner) buildBatchJobs(
 }
 
 func isCMAFIndexableContainer(container, relPath string) bool {
-	key := strings.ToLower(strings.TrimSpace(container))
+	key := strings.TrimSpace(container)
 	if key == "" {
-		key = strings.TrimPrefix(strings.ToLower(path.Ext(relPath)), ".")
+		ext := cleanExt(relPath)
+		if len(ext) > 1 {
+			key = ext[1:]
+		}
 	}
-	switch key {
-	case "mp4", "m4v", "mov", "mkv", "matroska", "webm":
-		return true
+	switch len(key) {
+	case 3:
+		return equalFoldASCII(key, "mp4") || equalFoldASCII(key, "m4v") || equalFoldASCII(key, "mov") || equalFoldASCII(key, "mkv")
+	case 4:
+		return equalFoldASCII(key, "webm")
+	case 8:
+		return equalFoldASCII(key, "matroska")
 	default:
 		return false
 	}
 }
 
 func isMKVAssetContainer(container, relPath string) bool {
-	key := strings.ToLower(strings.TrimSpace(container))
+	key := strings.TrimSpace(container)
 	if key == "" {
-		key = strings.TrimPrefix(strings.ToLower(path.Ext(relPath)), ".")
+		ext := cleanExt(relPath)
+		if len(ext) > 1 {
+			key = ext[1:]
+		}
 	}
-	switch key {
-	case "mkv", "matroska", "webm", "mka", "mks":
-		return true
+	switch len(key) {
+	case 3:
+		return equalFoldASCII(key, "mkv") || equalFoldASCII(key, "mka") || equalFoldASCII(key, "mks")
+	case 4:
+		return equalFoldASCII(key, "webm")
+	case 8:
+		return equalFoldASCII(key, "matroska")
 	default:
 		return false
 	}
