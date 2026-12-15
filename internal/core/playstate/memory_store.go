@@ -235,20 +235,6 @@ func (m *MemoryStore) SetWatchedState(_ context.Context, userID, itemID int64, w
 	return out, nil
 }
 
-func (m *MemoryStore) RecordStoppedState(_ context.Context, userID, itemID, positionMS, durationMS int64, updatedAt time.Time) (ItemState, error) {
-	pos := max(positionMS, 0)
-	completed := durationMS > 0 && pos*100 >= durationMS*90
-	st, _, err := m.CommitPlaybackStop(context.Background(), StopPlaybackRequest{
-		UserID:            userID,
-		ItemID:            itemID,
-		PositionMS:        pos,
-		LogicalDurationMS: durationMS,
-		Reason:            StopReasonNormal,
-		Now:               updatedAt,
-	}, true, completed)
-	return st, err
-}
-
 func (m *MemoryStore) CommitPlaybackStop(_ context.Context, req StopPlaybackRequest, wasPresented, completed bool) (ItemState, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

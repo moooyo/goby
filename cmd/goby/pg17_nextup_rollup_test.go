@@ -16,7 +16,7 @@ import (
 // TestPG17GoMaintainedNextUpRollups verifies against real PostgreSQL 17 that:
 //  1. Migration v21 removes all PL/pgSQL triggers from user_item_state (0 triggers).
 //  2. Go core/playstate transactionally maintains user_container_state across
-//     SetWatchedState(true/false) and RecordStoppedState(>=90% completion),
+//     SetWatchedState(true/false) and CommitPlaybackStop(>=90% completion),
 //     driving HomeNextUp and container UnplayedCount accurately.
 //  3. Unwatching all episodes prunes the sparse user_container_state row cleanly.
 func TestPG17GoMaintainedNextUpRollups(t *testing.T) {
@@ -122,9 +122,16 @@ func TestPG17GoMaintainedNextUpRollups(t *testing.T) {
 		t.Fatalf("series UnplayedCount after ep1 = %d (err=%v), want 2", seriesSum.UserState.UnplayedCount, err)
 	}
 
-	// 4. Complete ep2 via RecordStoppedState (95%) -> NextUp advances to ep3; UnplayedCount = 1.
-	if _, err := psStore.RecordStoppedState(ctx, userID, ep2, 950_000, 1_000_000, t2); err != nil {
-		t.Fatalf("RecordStoppedState(ep2, 95%%): %v", err)
+	// 4. Complete ep2 via CommitPlaybackStop (95%) -> NextUp advances to ep3; UnplayedCount = 1.
+	if _, _, err := psStore.CommitPlaybackStop(ctx, playstate.StopPlaybackRequest{
+		UserID:            userID,
+		ItemID:            ep2,
+		PositionMS:        950_000,
+		LogicalDurationMS: 1_000_000,
+		Reason:            playstate.StopReasonNormal,
+		Now:               t2,
+	}, true, true); err != nil {
+		t.Fatalf("CommitPlaybackStop(ep2, 95%%): %v", err)
 	}
 	catSvc.InvalidateUser(userID)
 	nextUp, err = catSvc.HomeNextUp(ctx, access, 10)

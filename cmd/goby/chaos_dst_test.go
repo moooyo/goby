@@ -515,27 +515,58 @@ func TestChaosDST_EventBusReorderDropAndCorruptIndexFallback(t *testing.T) {
 		chaosWG.Add(1)
 		go func() {
 			defer chaosWG.Done()
-			// Heartbeats from both nodes while bus reorders/drops.
+			admitted, err := nodeA.Playstate().AdmitPlayback(ctx, playstate.AdmitPlaybackRequest{
+				AuthSessionID:     sessID,
+				UserID:            userID,
+				ItemID:            itemID,
+				AssetID:           corruptAssetID,
+				LogicalDurationMS: 100_000,
+				Tier:              "cmaf_remux",
+				Now:               baseTS,
+			})
+			if err != nil {
+				chaosErrs <- fmt.Errorf("AdmitPlayback[%d]: %w", idx, err)
+				return
+			}
+			// Progress heartbeats while bus reorders/drops.
 			for step := 0; step < 5; step++ {
 				ts := baseTS.Add(time.Duration(step*10) * time.Millisecond)
-				nodeA.Playstate().ReportHeartbeat(ctx, playstate.ActiveStream{
-					SessionID:  sessID,
-					UserID:     userID,
-					ItemID:     itemID,
-					AssetID:    corruptAssetID,
-					Tier:       "cmaf_remux",
-					PositionMS: int64((step + 1) * 10_000),
-				}, ts)
+				if res := nodeA.Playstate().ReportPlaybackProgress(ctx, playstate.PlaybackProgressReport{
+					PlaybackID:    admitted.PlaybackID,
+					AuthSessionID: sessID,
+					UserID:        userID,
+					ItemID:        itemID,
+					AssetID:       corruptAssetID,
+					Tier:          "cmaf_remux",
+					EventSeq:      int64(step + 1),
+					PositionMS:    int64((step + 1) * 10_000),
+					Presented:     true,
+					Now:           ts,
+				}); !res.Accepted {
+					chaosErrs <- fmt.Errorf("ReportPlaybackProgress[%d][%d]: %+v", idx, step, res)
+					return
+				}
 			}
 			// Critical Stopped transition (>= 90% watched completion).
 			stopTS := baseTS.Add(200 * time.Millisecond)
-			st, err := nodeA.Playstate().ReportStopped(ctx, sessID, userID, itemID, 95_000, 100_000, stopTS)
+			stopRes, err := nodeA.Playstate().StopPlayback(ctx, playstate.StopPlaybackRequest{
+				PlaybackID:        admitted.PlaybackID,
+				AuthSessionID:     sessID,
+				UserID:            userID,
+				ItemID:            itemID,
+				AssetID:           corruptAssetID,
+				LogicalDurationMS: 100_000,
+				EventSeq:          6,
+				PositionMS:        95_000,
+				Reason:            playstate.StopReasonNormal,
+				Now:               stopTS,
+			})
 			if err != nil {
-				chaosErrs <- fmt.Errorf("ReportStopped[%d]: %w", idx, err)
+				chaosErrs <- fmt.Errorf("StopPlayback[%d]: %w", idx, err)
 				return
 			}
-			if !st.Watched || st.PositionMS != 0 {
-				chaosErrs <- fmt.Errorf("ReportStopped[%d] unexpected state: %+v", idx, st)
+			if !stopRes.State.Watched || stopRes.State.PositionMS != 0 {
+				chaosErrs <- fmt.Errorf("StopPlayback[%d] unexpected state: %+v", idx, stopRes.State)
 			}
 		}()
 	}
@@ -584,9 +615,31 @@ func TestChaosDST_EventBusReorderDropAndCorruptIndexFallback(t *testing.T) {
 		}
 	}
 	const postHealItemID int64 = 5999
-	stPost, err := nodeA.Playstate().ReportStopped(ctx, 9999, sessions[0].userID, postHealItemID, 92_000, 100_000, time.Now().UTC().Add(time.Second))
-	if err != nil || !stPost.Watched {
-		t.Fatalf("post-heal ReportStopped: st=%+v err=%v", stPost, err)
+	postHealNow := time.Now().UTC().Add(time.Second)
+	postAdm, err := nodeA.Playstate().AdmitPlayback(ctx, playstate.AdmitPlaybackRequest{
+		AuthSessionID:     9999,
+		UserID:            sessions[0].userID,
+		ItemID:            postHealItemID,
+		LogicalDurationMS: 100_000,
+		Now:               postHealNow,
+	})
+	if err != nil {
+		t.Fatalf("post-heal AdmitPlayback: %v", err)
+	}
+	presented := true
+	stPost, err := nodeA.Playstate().StopPlayback(ctx, playstate.StopPlaybackRequest{
+		PlaybackID:        postAdm.PlaybackID,
+		AuthSessionID:     9999,
+		UserID:            sessions[0].userID,
+		ItemID:            postHealItemID,
+		LogicalDurationMS: 100_000,
+		PositionMS:        92_000,
+		Reason:            playstate.StopReasonNormal,
+		Presented:         &presented,
+		Now:               postHealNow,
+	})
+	if err != nil || !stPost.State.Watched {
+		t.Fatalf("post-heal StopPlayback: st=%+v err=%v", stPost, err)
 	}
 	_ = nodeBDeltas
 	_ = &nodeBDeltasMu

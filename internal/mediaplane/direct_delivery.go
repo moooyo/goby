@@ -239,9 +239,9 @@ func (s *Service) ServeBlob(ctx context.Context, w http.ResponseWriter, r *http.
 }
 
 // ReadBlob reads a content-addressed blob into memory up to maxBytes through
-// MediaPlane's blob ownership boundary (used by in-process protocol adapters
-// such as compat/emby for on-the-fly subtitle conversion without directly
-// depending on internal/platform/blob).
+// MediaPlane's blob ownership boundary so in-process protocol adapters can
+// perform on-the-fly subtitle conversion without directly depending on
+// internal/platform/blob.
 func (s *Service) ReadBlob(ctx context.Context, blobKey string, maxBytes int64) ([]byte, error) {
 	if !blob.IsValidKey(blobKey) {
 		return nil, fmt.Errorf("%w: invalid blob key", ErrInvalidRequest)

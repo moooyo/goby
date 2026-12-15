@@ -373,10 +373,10 @@ func TestZeroCompatNativeLoop(t *testing.T) {
 }
 
 // =============================================================================
-// Test 2: Two-Node Homogeneous HA + Non-Sticky L7 Streaming + Instant Revocation
+// Test 2: Single-Node Emby First-Class Streaming, Playstate & Read-Your-Writes
 // =============================================================================
 
-func TestEmbyFirstClassAndPlexCoexistence(t *testing.T) {
+func TestSingleNodeEmbyFirstClassPlayback(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
@@ -567,27 +567,8 @@ func TestEmbyFirstClassAndPlexCoexistence(t *testing.T) {
 }
 
 // =============================================================================
-// Test 4: Homogeneous Distributed Job Claiming (Exactly-Once, Zero Leader Lock)
+// Single-Node E2E Test Fixtures
 // =============================================================================
-
-type countingIngestRepo struct {
-	onLoad func(libraryID int64)
-}
-
-func (r *countingIngestRepo) LoadExistingAssetsPage(_ context.Context, libraryID int64, prefix, after string, limit int) (ingest.ExistingAssetPage, error) {
-	if r.onLoad != nil {
-		r.onLoad(libraryID)
-	}
-	return ingest.ExistingAssetPage{Done: true}, nil
-}
-
-func (r *countingIngestRepo) UpsertBatch(_ context.Context, _ int64, _ ingest.IngestBatch) ([]ingest.UpsertedRecord, error) {
-	return nil, nil
-}
-
-func (r *countingIngestRepo) MarkMissing(_ context.Context, _ int64, _ []string) (int, error) {
-	return 0, nil
-}
 
 type blockingRunner struct {
 	block chan struct{}
@@ -603,7 +584,8 @@ func (r *blockingRunner) RunStreamFrames(ctx context.Context, _ compute.SegmentR
 }
 
 // memCatalogStore is a thread-safe in-memory repository implementing
-// ingest.Repository, catalog.Repository, and mediaplane.AssetResolver for HA tests.
+// ingest.Repository, catalog.Repository, and mediaplane.AssetResolver for
+// single-node E2E tests.
 type memCatalogStore struct {
 	mu             sync.RWMutex
 	nextItemID     int64
@@ -1001,10 +983,6 @@ func (s *memCatalogStore) GetItemDetail(_ context.Context, itemID int64) (*catal
 	return &cp, nil
 }
 
-func (s *memCatalogStore) QueryLongTail(_ context.Context, _ catalog.UserAccess, _ catalog.LongTailFilter) ([]catalog.ItemSummary, int, error) {
-	return nil, 0, nil
-}
-
 func (s *memCatalogStore) userStatesLocked(ctx context.Context, userID int64) map[int64]catalog.UserItemSummary {
 	if userID == 0 || s.playstateStore == nil {
 		return nil
@@ -1022,22 +1000,6 @@ func (s *memCatalogStore) userStatesLocked(ctx context.Context, userID int64) ma
 		}
 	}
 	return out
-}
-
-func (s *memCatalogStore) QueryLibraryFallback(ctx context.Context, access catalog.UserAccess, libraryID int64, kind catalog.ItemKind, sortBy catalog.SortField, desc bool, offset, limit int) ([]catalog.ItemSummary, int, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if _, ok := s.libraries[libraryID]; !ok {
-		return nil, 0, nil
-	}
-	var libItems []catalog.ItemSummary
-	for _, d := range s.items {
-		if d.LibraryID == libraryID {
-			libItems = append(libItems, d.ItemSummary)
-		}
-	}
-	items, total := catalogtest.QueryLibrary(libItems, s.userStatesLocked(ctx, access.UserID), access, kind, sortBy, desc, offset, limit)
-	return items, total, nil
 }
 
 func (s *memCatalogStore) QueryHomeFallback(ctx context.Context, access catalog.UserAccess, libraryIDs []int64, limit int) ([]catalog.ItemSummary, []catalog.ItemSummary, []catalog.ItemSummary, error) {

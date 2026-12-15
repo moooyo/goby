@@ -54,7 +54,7 @@ type ItemState struct {
 type ProgressDelta struct {
 	UserID         int64
 	ItemID         int64
-	PlaybackID     int64 // >0 for ordered playback instances; 0 for legacy callers
+	PlaybackID     int64 // server-issued playback instance ID
 	EventSeq       int64
 	PositionMS     int64
 	LastPlayedUnix int64 // Unix timestamp in milliseconds
@@ -125,7 +125,6 @@ type ProgressStore interface {
 type FieldUpdateStore interface {
 	SetFavoriteState(ctx context.Context, userID, itemID int64, favorite bool, updatedAt time.Time) (ItemState, error)
 	SetWatchedState(ctx context.Context, userID, itemID int64, watched bool, updatedAt time.Time) (ItemState, error)
-	RecordStoppedState(ctx context.Context, userID, itemID, positionMS, durationMS int64, updatedAt time.Time) (ItemState, error)
 }
 
 // TelemetryBatcher is an optional extension of Store supporting asynchronous
@@ -149,24 +148,9 @@ type Config struct {
 	RetentionDays int
 }
 
-type streamKey struct {
-	playback bool // true = keyed by PlaybackID; false = legacy keyed by auth SessionID
-	id       int64
-}
-
 type userOpKey struct {
 	userID int64
 	opID   string
-}
-
-func streamKeyFor(stream ActiveStream) (streamKey, bool) {
-	if stream.PlaybackID > 0 {
-		return streamKey{playback: true, id: stream.PlaybackID}, true
-	}
-	if stream.SessionID > 0 {
-		return streamKey{playback: false, id: stream.SessionID}, true
-	}
-	return streamKey{}, false
 }
 
 // Service coordinates single-instance in-memory active playback streams,
@@ -177,8 +161,8 @@ type Service struct {
 	cfg   Config
 
 	activeMu       sync.RWMutex
-	active         map[streamKey]ActiveStream
-	userActive     map[int64]map[streamKey]struct{}
+	active         map[int64]ActiveStream
+	userActive     map[int64]map[int64]struct{}
 	createOps      map[userOpKey]int64     // (userID, createOpID) -> playbackID
 	activeOwners   map[userItemKey]int64   // (userID, itemID) -> latest presenting playbackID
 	ownerVersions  map[userItemKey]int64   // (userID, itemID) -> monotonic local version
@@ -213,8 +197,8 @@ func NewService(store Store, eventBus bus.Bus, cfg Config) *Service {
 		store:           store,
 		bus:             eventBus,
 		cfg:             cfg,
-		active:          make(map[streamKey]ActiveStream),
-		userActive:      make(map[int64]map[streamKey]struct{}),
+		active:          make(map[int64]ActiveStream),
+		userActive:      make(map[int64]map[int64]struct{}),
 		createOps:       make(map[userOpKey]int64),
 		activeOwners:    make(map[userItemKey]int64),
 		ownerVersions:   make(map[userItemKey]int64),
@@ -325,8 +309,7 @@ func (s *Service) AdmitPlayback(_ context.Context, req AdmitPlaybackRequest) (Ad
 		if req.PlaybackID <= 0 {
 			return AdmitPlaybackResult{}, ErrInvalidPlaybackID
 		}
-		key := streamKey{playback: true, id: req.PlaybackID}
-		cur, exists := s.active[key]
+		cur, exists := s.active[req.PlaybackID]
 		if !exists {
 			return AdmitPlaybackResult{}, ErrPlaybackNotFound
 		}
@@ -357,7 +340,7 @@ func (s *Service) AdmitPlayback(_ context.Context, req AdmitPlaybackRequest) (Ad
 			cur.PositionMS = req.PositionMS
 		}
 		cur.UpdatedAt = now.UTC().Unix()
-		s.setActiveLocked(key, cur)
+		s.setActiveLocked(req.PlaybackID, cur)
 		return AdmitPlaybackResult{
 			PlaybackID:        cur.PlaybackID,
 			AuthSessionID:     cur.SessionID,
@@ -377,7 +360,7 @@ func (s *Service) AdmitPlayback(_ context.Context, req AdmitPlaybackRequest) (Ad
 	// 2. CreateOpID deduplication so client retries do not consume an extra slot.
 	if req.CreateOpID != "" {
 		if existingID, ok := s.createOps[userOpKey{userID: req.UserID, opID: req.CreateOpID}]; ok {
-			if cur, live := s.active[streamKey{playback: true, id: existingID}]; live && cur.UserID == req.UserID && cur.ItemID == req.ItemID {
+			if cur, live := s.active[existingID]; live && cur.UserID == req.UserID && cur.ItemID == req.ItemID {
 				return AdmitPlaybackResult{
 					PlaybackID:        cur.PlaybackID,
 					AuthSessionID:     cur.SessionID,
@@ -398,7 +381,7 @@ func (s *Service) AdmitPlayback(_ context.Context, req AdmitPlaybackRequest) (Ad
 
 	// 3. Pre-minted PlaybackID deduplication.
 	if req.PlaybackID > 0 {
-		if cur, live := s.active[streamKey{playback: true, id: req.PlaybackID}]; live {
+		if cur, live := s.active[req.PlaybackID]; live {
 			if cur.UserID != req.UserID || cur.ItemID != req.ItemID || !authSessionMatches(cur.SessionID, req.AuthSessionID) {
 				return AdmitPlaybackResult{}, ErrPlaybackMismatch
 			}
@@ -420,11 +403,6 @@ func (s *Service) AdmitPlayback(_ context.Context, req AdmitPlaybackRequest) (Ad
 	}
 
 	// 4. Enforce per-user MaxActiveSessions cap in memory.
-	// If a legacy heartbeat entry (PlaybackID=0) exists for this exact AuthSessionID,
-	// upgrade it cleanly so same-session renegotiation never double-counts.
-	if req.AuthSessionID > 0 {
-		s.deleteActiveLocked(streamKey{playback: false, id: req.AuthSessionID})
-	}
 	if req.MaxActiveSessions > 0 && len(s.userActive[req.UserID]) >= req.MaxActiveSessions {
 		return AdmitPlaybackResult{}, ErrConcurrencyLimit
 	}
@@ -457,7 +435,7 @@ func (s *Service) AdmitPlayback(_ context.Context, req AdmitPlaybackRequest) (Ad
 		NodeID:            req.NodeID,
 		UpdatedAt:         now.UTC().Unix(),
 	}
-	s.setActiveLocked(streamKey{playback: true, id: playbackID}, stream)
+	s.setActiveLocked(playbackID, stream)
 	if req.CreateOpID != "" {
 		s.createOps[userOpKey{userID: req.UserID, opID: req.CreateOpID}] = playbackID
 	}
@@ -493,8 +471,7 @@ func (s *Service) ConfirmPlaybackPresented(_ context.Context, req ConfirmPresent
 	s.activeMu.Lock()
 	defer s.activeMu.Unlock()
 
-	key := streamKey{playback: true, id: req.PlaybackID}
-	cur, exists := s.active[key]
+	cur, exists := s.active[req.PlaybackID]
 	if !exists {
 		return ConfirmPresentedResult{PlaybackID: req.PlaybackID, RejectReason: RejectUnknownPlayback}, ErrPlaybackNotFound
 	}
@@ -525,7 +502,7 @@ func (s *Service) ConfirmPlaybackPresented(_ context.Context, req ConfirmPresent
 		cur.PlanRevision = req.PlanRevision
 	}
 	cur.UpdatedAt = now.UTC().Unix()
-	s.setActiveLocked(key, cur)
+	s.setActiveLocked(req.PlaybackID, cur)
 	return ConfirmPresentedResult{
 		PlaybackID:   cur.PlaybackID,
 		State:        cur.State,
@@ -550,9 +527,8 @@ func (s *Service) ReportPlaybackProgress(ctx context.Context, req PlaybackProgre
 		now = time.Now().UTC()
 	}
 
-	key := streamKey{playback: true, id: req.PlaybackID}
 	s.activeMu.RLock()
-	cur, exists := s.active[key]
+	cur, exists := s.active[req.PlaybackID]
 	s.activeMu.RUnlock()
 
 	if !exists && s.store != nil {
@@ -580,7 +556,7 @@ func (s *Service) ReportPlaybackProgress(ctx context.Context, req PlaybackProgre
 				s.activeMu.Lock()
 				cur.OwnerVersion = s.nextOwnerVersionLocked(userItemKey{userID: req.UserID, itemID: req.ItemID})
 				s.activeOwners[userItemKey{userID: req.UserID, itemID: req.ItemID}] = req.PlaybackID
-				s.setActiveLocked(key, cur)
+				s.setActiveLocked(req.PlaybackID, cur)
 				s.activeMu.Unlock()
 				exists = true
 			}
@@ -591,7 +567,7 @@ func (s *Service) ReportPlaybackProgress(ctx context.Context, req PlaybackProgre
 	}
 
 	s.activeMu.Lock()
-	cur, exists = s.active[key]
+	cur, exists = s.active[req.PlaybackID]
 	if !exists {
 		s.activeMu.Unlock()
 		return ProgressResult{PlaybackID: req.PlaybackID, RejectReason: RejectUnknownPlayback}
@@ -644,7 +620,7 @@ func (s *Service) ReportPlaybackProgress(ctx context.Context, req PlaybackProgre
 	}
 	activeOwner := s.activeOwners[uiKey]
 	superseded := cur.Presented && activeOwner > 0 && activeOwner != req.PlaybackID
-	s.setActiveLocked(key, cur)
+	s.setActiveLocked(req.PlaybackID, cur)
 	s.activeMu.Unlock()
 
 	// Only a presented, non-superseded playback instance mutates resume progress.
@@ -708,9 +684,8 @@ func (s *Service) StopPlayback(ctx context.Context, req StopPlaybackRequest) (St
 	s.pendingMu.Unlock()
 
 	// 2. Lookup & validate active playback instance in memory.
-	key := streamKey{playback: true, id: req.PlaybackID}
 	s.activeMu.Lock()
-	tracked, hadTracked := s.active[key]
+	tracked, hadTracked := s.active[req.PlaybackID]
 	if hadTracked {
 		if tracked.UserID != req.UserID || tracked.ItemID != req.ItemID || !authSessionMatches(tracked.SessionID, req.AuthSessionID) {
 			s.activeMu.Unlock()
@@ -807,7 +782,7 @@ func (s *Service) StopPlayback(ctx context.Context, req StopPlaybackRequest) (St
 
 	// Remove active stream and purge any queued progress delta for this playback.
 	s.activeMu.Lock()
-	s.deleteActiveLocked(key)
+	s.deleteActiveLocked(req.PlaybackID)
 	if s.activeOwners[uiKey] == req.PlaybackID {
 		delete(s.activeOwners, uiKey)
 	}
@@ -891,7 +866,7 @@ func (s *Service) ReleasePlayback(_ context.Context, playbackID int64) bool {
 		return false
 	}
 	s.activeMu.Lock()
-	stream, existed := s.deleteActiveLocked(streamKey{playback: true, id: playbackID})
+	stream, existed := s.deleteActiveLocked(playbackID)
 	if existed {
 		uiKey := userItemKey{userID: stream.UserID, itemID: stream.ItemID}
 		if s.activeOwners[uiKey] == playbackID {
@@ -911,14 +886,14 @@ func (s *Service) ClearActiveStreamsByAuthSession(_ context.Context, authSession
 		return 0
 	}
 	s.activeMu.Lock()
-	var keys []streamKey
-	for k, st := range s.active {
+	var ids []int64
+	for id, st := range s.active {
 		if st.SessionID == authSessionID {
-			keys = append(keys, k)
+			ids = append(ids, id)
 		}
 	}
-	for _, k := range keys {
-		st, ok := s.deleteActiveLocked(k)
+	for _, id := range ids {
+		st, ok := s.deleteActiveLocked(id)
 		if ok && st.PlaybackID > 0 {
 			uiKey := userItemKey{userID: st.UserID, itemID: st.ItemID}
 			if s.activeOwners[uiKey] == st.PlaybackID {
@@ -927,7 +902,7 @@ func (s *Service) ClearActiveStreamsByAuthSession(_ context.Context, authSession
 		}
 	}
 	s.activeMu.Unlock()
-	return len(keys)
+	return len(ids)
 }
 
 func (s *Service) GetPlaybackInstance(playbackID int64, now time.Time) (ActiveStream, bool) {
@@ -939,7 +914,7 @@ func (s *Service) GetPlaybackInstance(playbackID int64, now time.Time) (ActiveSt
 	}
 	cutoff := now.Add(-s.cfg.ActiveTTL).Unix()
 	s.activeMu.RLock()
-	st, ok := s.active[streamKey{playback: true, id: playbackID}]
+	st, ok := s.active[playbackID]
 	s.activeMu.RUnlock()
 	if !ok || st.UpdatedAt < cutoff {
 		return ActiveStream{}, false
@@ -993,95 +968,6 @@ func (s *Service) ActiveStreamsForUser(userID int64, now time.Time) []ActiveStre
 		}
 	}
 	return out
-}
-
-// ReportHeartbeat records a legacy/Emby playback heartbeat in memory and queues
-// a coalesced progress delta for periodic bulk PostgreSQL flushing.
-func (s *Service) ReportHeartbeat(_ context.Context, stream ActiveStream, now time.Time) {
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
-	if stream.NodeID == "" {
-		stream.NodeID = s.cfg.NodeID
-	}
-	if stream.State == "" {
-		stream.State = NormalizePlaybackState("", stream.Paused)
-	}
-	stream.UpdatedAt = now.UTC().Unix()
-
-	if key, ok := streamKeyFor(stream); ok {
-		s.activeMu.Lock()
-		s.setActiveLocked(key, stream)
-		s.activeMu.Unlock()
-	}
-
-	if stream.UserID > 0 && stream.ItemID > 0 {
-		delta := ProgressDelta{
-			UserID:         stream.UserID,
-			ItemID:         stream.ItemID,
-			PlaybackID:     stream.PlaybackID,
-			EventSeq:       stream.EventSeq,
-			PositionMS:     max(stream.PositionMS, 0),
-			LastPlayedUnix: now.UTC().UnixMilli(),
-		}
-		if s.enqueueProgressDelta(delta) {
-			s.emitProgressHooks(delta)
-		}
-	}
-}
-
-// ReportStopped synchronously commits a legacy/Emby stop transition.
-func (s *Service) ReportStopped(ctx context.Context, sessionID, userID, itemID, positionMS, durationMS int64, now time.Time) (ItemState, error) {
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
-	if sessionID > 0 {
-		s.activeMu.Lock()
-		s.deleteActiveLocked(streamKey{playback: false, id: sessionID})
-		s.activeMu.Unlock()
-	}
-
-	var (
-		st  ItemState
-		err error
-	)
-	if fs, ok := s.store.(FieldUpdateStore); ok {
-		st, err = fs.RecordStoppedState(ctx, userID, itemID, positionMS, durationMS, now)
-		if err != nil {
-			return ItemState{}, err
-		}
-	} else {
-		cur, loadErr := s.loadCurrent(ctx, userID, itemID)
-		if loadErr != nil {
-			return ItemState{}, loadErr
-		}
-		pos := max(positionMS, 0)
-		if durationMS > 0 && pos*100 >= durationMS*90 {
-			cur.Watched = true
-			cur.PositionMS = 0
-			cur.PlayCount++
-		} else {
-			cur.PositionMS = pos
-		}
-		cur.LastPlayedUnix = now.UTC().UnixMilli()
-		cur.EventUnixMS = cur.LastPlayedUnix
-		if s.store != nil {
-			if err := s.store.UpsertBatch(ctx, []ItemState{cur}); err != nil {
-				return ItemState{}, err
-			}
-		}
-		st = cur
-	}
-
-	uiKey := userItemKey{userID: userID, itemID: itemID}
-	s.pendingMu.Lock()
-	delete(s.pendingProgress, uiKey)
-	s.lastCritical[uiKey] = now.UTC().UnixMilli()
-	s.pendingMu.Unlock()
-
-	s.emitLocalHooks(st)
-	s.publishPlaystate(ctx, st)
-	return st, nil
 }
 
 // SetWatched synchronously persists a manual watched/unwatched toggle.
@@ -1208,15 +1094,8 @@ func (s *Service) ActiveCountForUser(userID int64, now time.Time) int {
 	return count
 }
 
-func (s *Service) ClearActiveStream(_ context.Context, sessionID int64) bool {
-	if sessionID <= 0 {
-		return false
-	}
-	s.activeMu.Lock()
-	_, okPlayback := s.deleteActiveLocked(streamKey{playback: true, id: sessionID})
-	_, okLegacy := s.deleteActiveLocked(streamKey{playback: false, id: sessionID})
-	s.activeMu.Unlock()
-	return okPlayback || okLegacy
+func (s *Service) ClearActiveStream(ctx context.Context, playbackID int64) bool {
+	return s.ReleasePlayback(ctx, playbackID)
 }
 
 // Flush persists all coalesced in-memory progress deltas to PostgreSQL in a
@@ -1338,34 +1217,34 @@ func (s *Service) nextOwnerVersionLocked(key userItemKey) int64 {
 	return v
 }
 
-func (s *Service) setActiveLocked(key streamKey, stream ActiveStream) {
-	if prev, ok := s.active[key]; ok && prev.UserID != stream.UserID {
+func (s *Service) setActiveLocked(playbackID int64, stream ActiveStream) {
+	if prev, ok := s.active[playbackID]; ok && prev.UserID != stream.UserID {
 		if set := s.userActive[prev.UserID]; set != nil {
-			delete(set, key)
+			delete(set, playbackID)
 			if len(set) == 0 {
 				delete(s.userActive, prev.UserID)
 			}
 		}
 	}
-	s.active[key] = stream
+	s.active[playbackID] = stream
 	if stream.UserID > 0 {
 		set := s.userActive[stream.UserID]
 		if set == nil {
-			set = make(map[streamKey]struct{})
+			set = make(map[int64]struct{})
 			s.userActive[stream.UserID] = set
 		}
-		set[key] = struct{}{}
+		set[playbackID] = struct{}{}
 	}
 }
 
-func (s *Service) deleteActiveLocked(key streamKey) (ActiveStream, bool) {
-	st, ok := s.active[key]
+func (s *Service) deleteActiveLocked(playbackID int64) (ActiveStream, bool) {
+	st, ok := s.active[playbackID]
 	if !ok {
 		return ActiveStream{}, false
 	}
-	delete(s.active, key)
+	delete(s.active, playbackID)
 	if set := s.userActive[st.UserID]; set != nil {
-		delete(set, key)
+		delete(set, playbackID)
 		if len(set) == 0 {
 			delete(s.userActive, st.UserID)
 		}
@@ -1381,14 +1260,14 @@ func (s *Service) pruneActive(now time.Time) {
 
 func (s *Service) pruneActiveLocked(now time.Time) {
 	cutoff := now.Add(-s.cfg.ActiveTTL).Unix()
-	var expired []streamKey
-	for k, st := range s.active {
+	var expired []int64
+	for id, st := range s.active {
 		if st.UpdatedAt < cutoff {
-			expired = append(expired, k)
+			expired = append(expired, id)
 		}
 	}
-	for _, k := range expired {
-		st, ok := s.deleteActiveLocked(k)
+	for _, id := range expired {
+		st, ok := s.deleteActiveLocked(id)
 		if ok && st.PlaybackID > 0 {
 			uiKey := userItemKey{userID: st.UserID, itemID: st.ItemID}
 			if s.activeOwners[uiKey] == st.PlaybackID {
@@ -1398,7 +1277,7 @@ func (s *Service) pruneActiveLocked(now time.Time) {
 	}
 	if len(s.createOps) > maxTrackedTerminal {
 		for opKey, pid := range s.createOps {
-			if _, live := s.active[streamKey{playback: true, id: pid}]; !live {
+			if _, live := s.active[pid]; !live {
 				delete(s.createOps, opKey)
 			}
 		}

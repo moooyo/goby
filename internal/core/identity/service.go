@@ -765,7 +765,7 @@ func (s *Service) UpdateOwnPreferences(ctx context.Context, userID int64, patch 
 // account policy, creates an auth_sessions row storing only the SHA-256 hash of
 // the bearer token, and returns the raw token and Principal.
 // Note: MaxActiveSessions governs concurrent live playback streams and is
-// enforced at playback start across Native, Emby, and Plex rather than blocking
+// enforced at playback start across all protocol edges rather than blocking
 // long-lived login tokens.
 func (s *Service) Authenticate(
 	ctx context.Context,

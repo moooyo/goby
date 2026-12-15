@@ -63,8 +63,8 @@ type CodecConstraint struct {
 	SupportsDV       bool
 }
 
-// ClientCapability is the protocol-neutral playback negotiation input
-// (replacing Emby's DeviceProfile inside Core).
+// ClientCapability is the protocol-neutral playback negotiation input;
+// protocol adapters translate wire profiles into ClientCapability at the edge.
 type ClientCapability struct {
 	Containers              []string // e.g. "mp4", "mkv", "webm", "cmaf"
 	VideoCodecs             []string // e.g. "h264", "hevc", "av1"
@@ -480,7 +480,7 @@ func Plan(req PlanRequest) (MediaPlan, error) {
 		return plan, nil
 	}
 
-	// Tier 2: Demuxed Hybrid — Emby's #1 half-transcode case:
+	// Tier 2: Demuxed Hybrid — audio-only transcode fast path:
 	// Video stays 100% Pure-Go CMAF copy (zero FFmpeg), only incompatible audio transcodes.
 	if !req.ForceTranscode && canDirectStream && outputVideoOK && cmafContainerOK && audio != nil && !outputAudioOK {
 		targetAudio, ok := pickTargetAudioCodec(client)

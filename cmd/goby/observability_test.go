@@ -273,9 +273,11 @@ func TestNodeMetricsScrapeTokenStopPlaybackAndDeleteLibrary(t *testing.T) {
 	if _, err := node.Catalog().GetDetail(ctx, allAccess, 1001); err != nil {
 		t.Fatalf("warm GetDetail(1001): %v", err)
 	}
-	node.Playstate().ReportHeartbeat(ctx, playstate.ActiveStream{
-		SessionID: 777, UserID: 1, ItemID: 1001, AssetID: 1, Tier: "direct_play", PositionMS: 1000,
-	}, time.Now().UTC())
+	if _, err := node.Playstate().AdmitPlayback(ctx, playstate.AdmitPlaybackRequest{
+		PlaybackID: 777, AuthSessionID: 777, UserID: 1, ItemID: 1001, AssetID: 1, Tier: "direct_play", PositionMS: 1000, Now: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("AdmitPlayback 777: %v", err)
+	}
 
 	_, err = node.Identity().CreateUser(ctx, identity.CreateUserInput{
 		Username: "admin",

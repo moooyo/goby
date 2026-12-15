@@ -30,17 +30,37 @@ func TestWriteThroughCoalescingAndReadYourWrites(t *testing.T) {
 	ctx := context.Background()
 	now := time.Unix(1_700_000_000, 0).UTC()
 
+	admitted, err := svc.AdmitPlayback(ctx, AdmitPlaybackRequest{
+		AuthSessionID:     100,
+		UserID:            7,
+		ItemID:            42,
+		AssetID:           99,
+		LogicalDurationMS: 1_000_000,
+		Tier:              "cmaf_remux",
+		Now:               now,
+	})
+	if err != nil {
+		t.Fatalf("AdmitPlayback: %v", err)
+	}
+
 	// 10 rapid continuous-seek heartbeats must coalesce into 0 immediate DB writes,
 	// while synchronously updating the write-through hook for Read-Your-Writes.
 	for i := 1; i <= 10; i++ {
-		svc.ReportHeartbeat(ctx, ActiveStream{
-			SessionID:  100,
-			UserID:     7,
-			ItemID:     42,
-			AssetID:    99,
-			Tier:       "cmaf_remux",
-			PositionMS: int64(i * 15_000),
-		}, now.Add(time.Duration(i)*time.Second))
+		res := svc.ReportPlaybackProgress(ctx, PlaybackProgressReport{
+			PlaybackID:    admitted.PlaybackID,
+			AuthSessionID: 100,
+			UserID:        7,
+			ItemID:        42,
+			AssetID:       99,
+			Tier:          "cmaf_remux",
+			EventSeq:      int64(i),
+			PositionMS:    int64(i * 15_000),
+			Presented:     true,
+			Now:           now.Add(time.Duration(i) * time.Second),
+		})
+		if !res.Accepted {
+			t.Fatalf("ReportPlaybackProgress[%d]: %+v", i, res)
+		}
 	}
 	if store.BatchCount() != 0 {
 		t.Fatalf("expected 0 DB writes before flush, got %d", store.BatchCount())
@@ -60,13 +80,23 @@ func TestWriteThroughCoalescingAndReadYourWrites(t *testing.T) {
 		t.Fatalf("expected 1 batch flush, got %d", store.BatchCount())
 	}
 
-	// ReportStopped at >=90% marks watched immediately and removes active stream.
-	stopped, err := svc.ReportStopped(ctx, 100, 7, 42, 950_000, 1_000_000, now.Add(20*time.Second))
+	// StopPlayback at >=90% marks watched immediately and removes active stream.
+	stopped, err := svc.StopPlayback(ctx, StopPlaybackRequest{
+		PlaybackID:        admitted.PlaybackID,
+		AuthSessionID:     100,
+		UserID:            7,
+		ItemID:            42,
+		EventSeq:          11,
+		PositionMS:        950_000,
+		LogicalDurationMS: 1_000_000,
+		Reason:            StopReasonNormal,
+		Now:               now.Add(20 * time.Second),
+	})
 	if err != nil {
-		t.Fatalf("ReportStopped: %v", err)
+		t.Fatalf("StopPlayback: %v", err)
 	}
-	if !stopped.Watched || stopped.PositionMS != 0 || stopped.PlayCount != 1 {
-		t.Fatalf("unexpected stopped state: %+v", stopped)
+	if !stopped.State.Watched || stopped.State.PositionMS != 0 || stopped.State.PlayCount != 1 {
+		t.Fatalf("unexpected stopped state: %+v", stopped.State)
 	}
 	if got := svc.ActiveCountForUser(7, now.Add(21*time.Second)); got != 0 {
 		t.Fatalf("expected 0 active streams after stop, got %d", got)
@@ -94,20 +124,45 @@ func TestHeartbeatZeroDBReadsAndProgressHooks(t *testing.T) {
 
 	ctx := context.Background()
 	now := time.Unix(1_700_000_000, 0).UTC()
+	admittedIDs := make(map[[3]int64]int64)
 	for i := 1; i <= 50; i++ {
-		svc.ReportHeartbeat(ctx, ActiveStream{
-			SessionID:  int64(100 + i%5),
-			UserID:     int64(1 + i%3),
-			ItemID:     int64(10 + i%4),
-			PositionMS: int64(i * 1000),
-		}, now.Add(time.Duration(i)*time.Second))
+		sessID := int64(100 + i%5)
+		userID := int64(1 + i%3)
+		itemID := int64(10 + i%4)
+		k := [3]int64{sessID, userID, itemID}
+		pid, ok := admittedIDs[k]
+		if !ok {
+			adm, err := svc.AdmitPlayback(ctx, AdmitPlaybackRequest{
+				AuthSessionID: sessID,
+				UserID:        userID,
+				ItemID:        itemID,
+				Now:           now,
+			})
+			if err != nil {
+				t.Fatalf("AdmitPlayback: %v", err)
+			}
+			pid = adm.PlaybackID
+			admittedIDs[k] = pid
+		}
+		res := svc.ReportPlaybackProgress(ctx, PlaybackProgressReport{
+			PlaybackID:    pid,
+			AuthSessionID: sessID,
+			UserID:        userID,
+			ItemID:        itemID,
+			PositionMS:    int64(i * 1000),
+			Presented:     true,
+			Now:           now.Add(time.Duration(i) * time.Second),
+		})
+		if !res.Accepted {
+			t.Fatalf("ReportPlaybackProgress[%d]: %+v", i, res)
+		}
 	}
 
 	if got := store.GetCount(); got != 0 {
-		t.Fatalf("ReportHeartbeat executed %d store.Get calls, want 0", got)
+		t.Fatalf("ReportPlaybackProgress executed %d store.Get calls, want 0", got)
 	}
 	if got := store.BatchCount(); got != 0 {
-		t.Fatalf("ReportHeartbeat executed %d store batches before Flush, want 0", got)
+		t.Fatalf("ReportPlaybackProgress executed %d store batches before Flush, want 0", got)
 	}
 	if got := progressHookCalls.Load(); got != 50 {
 		t.Fatalf("OnProgressDelta calls = %d, want 50", got)
@@ -177,13 +232,24 @@ func TestConcurrentFavoriteWatchedAndFlushNeverClobbers(t *testing.T) {
 		ActiveTTL:     time.Minute,
 	})
 
+	adm1, err := svc.AdmitPlayback(ctx, AdmitPlaybackRequest{
+		AuthSessionID: 200, UserID: 7, ItemID: 42, Now: now,
+	})
+	if err != nil {
+		t.Fatalf("AdmitPlayback 7/42: %v", err)
+	}
+
 	// Heartbeat + Flush must never clobber Watched, Favorite, or PlayCount.
-	svc.ReportHeartbeat(ctx, ActiveStream{
-		SessionID:  200,
-		UserID:     7,
-		ItemID:     42,
-		PositionMS: 90_000,
-	}, now.Add(5*time.Second))
+	svc.ReportPlaybackProgress(ctx, PlaybackProgressReport{
+		PlaybackID:    adm1.PlaybackID,
+		AuthSessionID: 200,
+		UserID:        7,
+		ItemID:        42,
+		PositionMS:    90_000,
+		EventSeq:      1,
+		Presented:     true,
+		Now:           now.Add(5 * time.Second),
+	})
 	if err := svc.Flush(ctx); err != nil {
 		t.Fatalf("Flush: %v", err)
 	}
@@ -196,12 +262,16 @@ func TestConcurrentFavoriteWatchedAndFlushNeverClobbers(t *testing.T) {
 	}
 
 	// SetFavorite while a heartbeat is pending must preserve the buffered PositionMS.
-	svc.ReportHeartbeat(ctx, ActiveStream{
-		SessionID:  200,
-		UserID:     7,
-		ItemID:     42,
-		PositionMS: 120_000,
-	}, now.Add(10*time.Second))
+	svc.ReportPlaybackProgress(ctx, PlaybackProgressReport{
+		PlaybackID:    adm1.PlaybackID,
+		AuthSessionID: 200,
+		UserID:        7,
+		ItemID:        42,
+		PositionMS:    120_000,
+		EventSeq:      2,
+		Presented:     true,
+		Now:           now.Add(10 * time.Second),
+	})
 	favSt, err := svc.SetFavorite(ctx, 7, 42, false)
 	if err != nil {
 		t.Fatalf("SetFavorite: %v", err)
@@ -210,18 +280,29 @@ func TestConcurrentFavoriteWatchedAndFlushNeverClobbers(t *testing.T) {
 		t.Fatalf("SetFavorite lost pending position or metadata: %+v", favSt)
 	}
 
+	adm2, err := svc.AdmitPlayback(ctx, AdmitPlaybackRequest{
+		AuthSessionID: 201, UserID: 9, ItemID: 99, Now: now,
+	})
+	if err != nil {
+		t.Fatalf("AdmitPlayback 9/99: %v", err)
+	}
+
 	// Concurrent heartbeats + Flush + SetFavorite/SetWatched must never lose Favorite/Watched.
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
 		for i := 1; i <= 100; i++ {
-			svc.ReportHeartbeat(ctx, ActiveStream{
-				SessionID:  201,
-				UserID:     9,
-				ItemID:     99,
-				PositionMS: int64(i * 1000),
-			}, now.Add(time.Duration(i)*time.Second))
+			svc.ReportPlaybackProgress(ctx, PlaybackProgressReport{
+				PlaybackID:    adm2.PlaybackID,
+				AuthSessionID: 201,
+				UserID:        9,
+				ItemID:        99,
+				PositionMS:    int64(i * 1000),
+				EventSeq:      int64(i),
+				Presented:     true,
+				Now:           now.Add(time.Duration(i) * time.Second),
+			})
 			if i%5 == 0 {
 				_ = svc.Flush(ctx)
 			}
@@ -247,7 +328,7 @@ func TestConcurrentFavoriteWatchedAndFlushNeverClobbers(t *testing.T) {
 		t.Fatalf("concurrent Flush clobbered Favorite/Watched: %+v", finalSt)
 	}
 
-	// Also verify custom Store without ProgressStore: zero Get in ReportHeartbeat, merges cleanly on Flush.
+	// Also verify custom Store without ProgressStore: zero Get in ReportPlaybackProgress, merges cleanly on Flush.
 	legacy := &legacyOnlyStore{
 		data: map[userItemKey]ItemState{
 			{userID: 5, itemID: 55}: {
@@ -256,11 +337,17 @@ func TestConcurrentFavoriteWatchedAndFlushNeverClobbers(t *testing.T) {
 		},
 	}
 	legacySvc := NewService(legacy, nil, Config{NodeID: "node-legacy", FlushInterval: time.Hour})
-	legacySvc.ReportHeartbeat(ctx, ActiveStream{
-		SessionID: 300, UserID: 5, ItemID: 55, PositionMS: 45_000,
-	}, now.Add(10*time.Second))
+	legacyAdm, err := legacySvc.AdmitPlayback(ctx, AdmitPlaybackRequest{
+		AuthSessionID: 300, UserID: 5, ItemID: 55, Now: now,
+	})
+	if err != nil {
+		t.Fatalf("legacy AdmitPlayback: %v", err)
+	}
+	legacySvc.ReportPlaybackProgress(ctx, PlaybackProgressReport{
+		PlaybackID: legacyAdm.PlaybackID, AuthSessionID: 300, UserID: 5, ItemID: 55, PositionMS: 45_000, EventSeq: 1, Presented: true, Now: now.Add(10 * time.Second),
+	})
 	if legacy.gets.Load() != 0 {
-		t.Fatalf("legacy ReportHeartbeat called Get %d times, want 0", legacy.gets.Load())
+		t.Fatalf("legacy ReportPlaybackProgress called Get %d times, want 0", legacy.gets.Load())
 	}
 	if err := legacySvc.Flush(ctx); err != nil {
 		t.Fatalf("legacy Flush: %v", err)
@@ -320,8 +407,25 @@ func TestTransientDBReadErrorNeverWipesWatchHistory(t *testing.T) {
 	if _, err := svc.SetWatched(ctx, 7, 42, false, now.Add(time.Second)); !errors.Is(err, dbErr) {
 		t.Fatalf("SetWatched err = %v, want %v", err, dbErr)
 	}
-	if _, err := svc.ReportStopped(ctx, 1, 7, 42, 50_000, 1_000_000, now.Add(2*time.Second)); !errors.Is(err, dbErr) {
-		t.Fatalf("ReportStopped err = %v, want %v", err, dbErr)
+	adm, err := svc.AdmitPlayback(ctx, AdmitPlaybackRequest{
+		AuthSessionID: 1, UserID: 7, ItemID: 42, LogicalDurationMS: 1_000_000, Now: now,
+	})
+	if err != nil {
+		t.Fatalf("AdmitPlayback: %v", err)
+	}
+	presented := true
+	if _, err := svc.StopPlayback(ctx, StopPlaybackRequest{
+		PlaybackID:        adm.PlaybackID,
+		AuthSessionID:     1,
+		UserID:            7,
+		ItemID:            42,
+		PositionMS:        50_000,
+		LogicalDurationMS: 1_000_000,
+		Reason:            StopReasonNormal,
+		Presented:         &presented,
+		Now:               now.Add(2 * time.Second),
+	}); !errors.Is(err, dbErr) {
+		t.Fatalf("StopPlayback err = %v, want %v", err, dbErr)
 	}
 	if got := store.upsertCnt.Load(); got != 0 {
 		t.Fatalf("expected 0 UpsertBatch writes on Get errors, got %d", got)
@@ -330,15 +434,15 @@ func TestTransientDBReadErrorNeverWipesWatchHistory(t *testing.T) {
 		t.Fatalf("expected 0 DeltaHook calls on Get errors, got %d", got)
 	}
 
-	// Legacy store Flush fallback (no ProgressStore) must also abort on Get error without wiping state.
-	svc.ReportHeartbeat(ctx, ActiveStream{
-		SessionID: 1, UserID: 7, ItemID: 42, PositionMS: 60_000,
-	}, now.Add(3*time.Second))
+	// Store Flush fallback (no ProgressStore) must also abort on Get error without wiping state.
+	svc.ReportPlaybackProgress(ctx, PlaybackProgressReport{
+		PlaybackID: adm.PlaybackID, AuthSessionID: 1, UserID: 7, ItemID: 42, PositionMS: 60_000, EventSeq: 1, Presented: true, Now: now.Add(3 * time.Second),
+	})
 	if err := svc.Flush(ctx); !errors.Is(err, dbErr) {
-		t.Fatalf("legacy Flush err = %v, want %v", err, dbErr)
+		t.Fatalf("Flush fallback err = %v, want %v", err, dbErr)
 	}
 	if got := store.upsertCnt.Load(); got != 0 {
-		t.Fatalf("expected 0 UpsertBatch writes after failed legacy Flush, got %d", got)
+		t.Fatalf("expected 0 UpsertBatch writes after failed Flush fallback, got %d", got)
 	}
 
 	// Verify persisted watch history is completely intact once DB recovers.
@@ -352,7 +456,7 @@ func TestTransientDBReadErrorNeverWipesWatchHistory(t *testing.T) {
 	}
 }
 
-func TestSameSecondReportStoppedBeatsDelayedHeartbeat(t *testing.T) {
+func TestSameSecondStopPlaybackBeatsDelayedProgress(t *testing.T) {
 	ctx := context.Background()
 	store := NewMemoryStore()
 	svc := NewService(store, nil, Config{NodeID: "node-1", FlushInterval: time.Hour})
@@ -364,23 +468,46 @@ func TestSameSecondReportStoppedBeatsDelayedHeartbeat(t *testing.T) {
 	tHeartbeat := time.Unix(1_700_000_000, 200*int64(time.Millisecond)).UTC()
 	tStopped := time.Unix(1_700_000_000, 500*int64(time.Millisecond)).UTC()
 
-	// 1. ReportStopped commits completion (>=90%) at +500ms -> Watched=true, PositionMS=0.
-	stopped, err := svc.ReportStopped(ctx, 100, 7, 42, 950_000, 1_000_000, tStopped)
+	// 1. StopPlayback commits completion (>=90%) at +500ms -> Watched=true, PositionMS=0.
+	adm1, err := svc.AdmitPlayback(ctx, AdmitPlaybackRequest{
+		AuthSessionID: 100, UserID: 7, ItemID: 42, LogicalDurationMS: 1_000_000, Now: tHeartbeat,
+	})
 	if err != nil {
-		t.Fatalf("ReportStopped: %v", err)
+		t.Fatalf("AdmitPlayback 1: %v", err)
 	}
-	if !stopped.Watched || stopped.PositionMS != 0 || stopped.LastPlayedUnix != tStopped.UnixMilli() {
-		t.Fatalf("unexpected stopped state: %+v", stopped)
+	presented := true
+	stopped, err := svc.StopPlayback(ctx, StopPlaybackRequest{
+		PlaybackID:        adm1.PlaybackID,
+		AuthSessionID:     100,
+		UserID:            7,
+		ItemID:            42,
+		PositionMS:        950_000,
+		LogicalDurationMS: 1_000_000,
+		Reason:            StopReasonNormal,
+		Presented:         &presented,
+		Now:               tStopped,
+	})
+	if err != nil {
+		t.Fatalf("StopPlayback: %v", err)
+	}
+	if !stopped.State.Watched || stopped.State.PositionMS != 0 || stopped.State.LastPlayedUnix != tStopped.UnixMilli() {
+		t.Fatalf("unexpected stopped state: %+v", stopped.State)
 	}
 
-	// 2. Delayed heartbeat from earlier in the same second (+200ms) and exact same ms (+500ms)
+	// 2. Delayed progress from earlier in the same second (+200ms) and exact same ms (+500ms)
 	// must NOT overwrite PositionMS or emit stale progress hooks.
-	svc.ReportHeartbeat(ctx, ActiveStream{
-		SessionID: 100, UserID: 7, ItemID: 42, PositionMS: 880_000,
-	}, tHeartbeat)
-	svc.ReportHeartbeat(ctx, ActiveStream{
-		SessionID: 100, UserID: 7, ItemID: 42, PositionMS: 890_000,
-	}, tStopped)
+	adm2, err := svc.AdmitPlayback(ctx, AdmitPlaybackRequest{
+		AuthSessionID: 101, UserID: 7, ItemID: 42, LogicalDurationMS: 1_000_000, Now: tHeartbeat,
+	})
+	if err != nil {
+		t.Fatalf("AdmitPlayback 2: %v", err)
+	}
+	svc.ReportPlaybackProgress(ctx, PlaybackProgressReport{
+		PlaybackID: adm2.PlaybackID, AuthSessionID: 101, UserID: 7, ItemID: 42, PositionMS: 880_000, EventSeq: 1, Presented: true, Now: tHeartbeat,
+	})
+	svc.ReportPlaybackProgress(ctx, PlaybackProgressReport{
+		PlaybackID: adm2.PlaybackID, AuthSessionID: 101, UserID: 7, ItemID: 42, PositionMS: 890_000, EventSeq: 2, Presented: true, Now: tStopped,
+	})
 	if err := svc.Flush(ctx); err != nil {
 		t.Fatalf("Flush: %v", err)
 	}
@@ -407,9 +534,9 @@ func TestSameSecondReportStoppedBeatsDelayedHeartbeat(t *testing.T) {
 
 	// 4. A genuinely newer heartbeat in the same second (+750ms) IS accepted.
 	tReplay := time.Unix(1_700_000_000, 750*int64(time.Millisecond)).UTC()
-	svc.ReportHeartbeat(ctx, ActiveStream{
-		SessionID: 101, UserID: 7, ItemID: 42, PositionMS: 30_000,
-	}, tReplay)
+	svc.ReportPlaybackProgress(ctx, PlaybackProgressReport{
+		PlaybackID: adm2.PlaybackID, AuthSessionID: 101, UserID: 7, ItemID: 42, PositionMS: 30_000, EventSeq: 3, Presented: true, Now: tReplay,
+	})
 	if err := svc.Flush(ctx); err != nil {
 		t.Fatalf("Flush replay: %v", err)
 	}
@@ -441,8 +568,25 @@ func TestStalePeerDeltaAndUpsertBatchDoNotClobberNewerState(t *testing.T) {
 	tStale := time.Unix(1_700_000_010, 100*int64(time.Millisecond)).UTC()
 
 	// Commit newer stopped state locally on node-a.
-	if _, err := svc.ReportStopped(ctx, 1, 7, 42, 950_000, 1_000_000, tNewer); err != nil {
-		t.Fatalf("ReportStopped: %v", err)
+	adm, err := svc.AdmitPlayback(ctx, AdmitPlaybackRequest{
+		AuthSessionID: 1, UserID: 7, ItemID: 42, LogicalDurationMS: 1_000_000, Now: tNewer,
+	})
+	if err != nil {
+		t.Fatalf("AdmitPlayback: %v", err)
+	}
+	presented := true
+	if _, err := svc.StopPlayback(ctx, StopPlaybackRequest{
+		PlaybackID:        adm.PlaybackID,
+		AuthSessionID:     1,
+		UserID:            7,
+		ItemID:            42,
+		PositionMS:        950_000,
+		LogicalDurationMS: 1_000_000,
+		Reason:            StopReasonNormal,
+		Presented:         &presented,
+		Now:               tNewer,
+	}); err != nil {
+		t.Fatalf("StopPlayback: %v", err)
 	}
 
 	// Stale UpsertBatch must not overwrite newer state in store.
@@ -489,9 +633,12 @@ func TestProgressBatchDeletedItemDoesNotPoisonSurvivingItems(t *testing.T) {
 	svc := NewService(store, nil, Config{NodeID: "node-1", FlushInterval: time.Hour})
 
 	now := time.Unix(1_700_000_000, 0).UTC()
-	svc.ReportHeartbeat(ctx, ActiveStream{SessionID: 1, UserID: 7, ItemID: 101, PositionMS: 11_000}, now)
-	svc.ReportHeartbeat(ctx, ActiveStream{SessionID: 2, UserID: 7, ItemID: 999, PositionMS: 99_000}, now.Add(time.Second))
-	svc.ReportHeartbeat(ctx, ActiveStream{SessionID: 3, UserID: 8, ItemID: 102, PositionMS: 22_000}, now.Add(2*time.Second))
+	a1, _ := svc.AdmitPlayback(ctx, AdmitPlaybackRequest{AuthSessionID: 1, UserID: 7, ItemID: 101, Now: now})
+	a2, _ := svc.AdmitPlayback(ctx, AdmitPlaybackRequest{AuthSessionID: 2, UserID: 7, ItemID: 999, Now: now})
+	a3, _ := svc.AdmitPlayback(ctx, AdmitPlaybackRequest{AuthSessionID: 3, UserID: 8, ItemID: 102, Now: now})
+	svc.ReportPlaybackProgress(ctx, PlaybackProgressReport{PlaybackID: a1.PlaybackID, AuthSessionID: 1, UserID: 7, ItemID: 101, PositionMS: 11_000, EventSeq: 1, Presented: true, Now: now})
+	svc.ReportPlaybackProgress(ctx, PlaybackProgressReport{PlaybackID: a2.PlaybackID, AuthSessionID: 2, UserID: 7, ItemID: 999, PositionMS: 99_000, EventSeq: 1, Presented: true, Now: now.Add(time.Second)})
+	svc.ReportPlaybackProgress(ctx, PlaybackProgressReport{PlaybackID: a3.PlaybackID, AuthSessionID: 3, UserID: 8, ItemID: 102, PositionMS: 22_000, EventSeq: 1, Presented: true, Now: now.Add(2 * time.Second)})
 
 	// Item 999 is deleted/merged before Flush executes.
 	store.MarkItemDeleted(999)
@@ -548,12 +695,22 @@ func TestSetFavoriteAndSetWatchedFalseSucceedDuringNewerHeartbeats(t *testing.T)
 
 	// Flush a playback heartbeat with a strictly newer (future-skewed) last_played_at.
 	tHeartbeat := time.Now().UTC().Add(time.Hour)
-	svc.ReportHeartbeat(ctx, ActiveStream{
-		SessionID:  301,
-		UserID:     7,
-		ItemID:     42,
-		PositionMS: 75_000,
-	}, tHeartbeat)
+	adm, err := svc.AdmitPlayback(ctx, AdmitPlaybackRequest{
+		AuthSessionID: 301, UserID: 7, ItemID: 42, Now: tHeartbeat,
+	})
+	if err != nil {
+		t.Fatalf("AdmitPlayback: %v", err)
+	}
+	svc.ReportPlaybackProgress(ctx, PlaybackProgressReport{
+		PlaybackID:    adm.PlaybackID,
+		AuthSessionID: 301,
+		UserID:        7,
+		ItemID:        42,
+		PositionMS:    75_000,
+		EventSeq:      1,
+		Presented:     true,
+		Now:           tHeartbeat,
+	})
 	if err := svc.Flush(ctx); err != nil {
 		t.Fatalf("Flush heartbeat: %v", err)
 	}
@@ -588,12 +745,16 @@ func TestSetFavoriteAndSetWatchedFalseSucceedDuringNewerHeartbeats(t *testing.T)
 
 	// A subsequent newer heartbeat must preserve Favorite=true and Watched=false.
 	tNext := tHeartbeat.Add(15 * time.Second)
-	svc.ReportHeartbeat(ctx, ActiveStream{
-		SessionID:  301,
-		UserID:     7,
-		ItemID:     42,
-		PositionMS: 90_000,
-	}, tNext)
+	svc.ReportPlaybackProgress(ctx, PlaybackProgressReport{
+		PlaybackID:    adm.PlaybackID,
+		AuthSessionID: 301,
+		UserID:        7,
+		ItemID:        42,
+		PositionMS:    90_000,
+		EventSeq:      2,
+		Presented:     true,
+		Now:           tNext,
+	})
 	if err := svc.Flush(ctx); err != nil {
 		t.Fatalf("Flush next heartbeat: %v", err)
 	}
@@ -637,12 +798,23 @@ func TestShutdownFlushRespectsTimeout(t *testing.T) {
 
 	ctx := context.Background()
 	svc.Start(ctx)
-	svc.ReportHeartbeat(ctx, ActiveStream{
-		SessionID:  1,
-		UserID:     7,
-		ItemID:     42,
-		PositionMS: 12_000,
-	}, time.Now().UTC())
+	now := time.Now().UTC()
+	adm, err := svc.AdmitPlayback(ctx, AdmitPlaybackRequest{
+		AuthSessionID: 1, UserID: 7, ItemID: 42, Now: now,
+	})
+	if err != nil {
+		t.Fatalf("AdmitPlayback: %v", err)
+	}
+	svc.ReportPlaybackProgress(ctx, PlaybackProgressReport{
+		PlaybackID:    adm.PlaybackID,
+		AuthSessionID: 1,
+		UserID:        7,
+		ItemID:        42,
+		PositionMS:    12_000,
+		EventSeq:      1,
+		Presented:     true,
+		Now:           now,
+	})
 
 	start := time.Now()
 	svc.Stop()

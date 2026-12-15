@@ -36,7 +36,7 @@ const (
 
 	// TrickplayBIFFilename is the canonical media_attachments.filename for BIF v0 trickplay archives.
 	TrickplayBIFFilename = media.TrickplayBIFFilename
-	// ContentTypeBIF is the MIME type served for Roku/Emby/Jellyfin .bif trickplay archives.
+	// ContentTypeBIF is the MIME type served for .bif trickplay archives.
 	ContentTypeBIF = media.ContentTypeBIF
 
 	cacheControlImmutable = "private, max-age=31536000, immutable"
@@ -48,9 +48,9 @@ const (
 type requestClaimsContextKey struct{}
 
 // WithTicketClaims attaches verified capability ticket claims to ctx so
-// in-process callers (such as compat/emby and compat/plex) propagate
-// authorization grants and playable_segments [SegmentStartMS, SegmentEndMS)
-// windows into mediaplane handlers.
+// in-process protocol adapters propagate authorization grants and
+// playable_segments [SegmentStartMS, SegmentEndMS) windows into mediaplane
+// handlers.
 func WithTicketClaims(ctx context.Context, claims ticket.Claims) context.Context {
 	return withRequestClaims(ctx, claims)
 }
@@ -241,8 +241,8 @@ type Config struct {
 }
 
 // Service implements Goby's unified 4-tier CMAF media delivery plane. It can be
-// invoked directly in-process by protocol adapters (compat/emby, compat/plex)
-// with zero HTTP 302 redirects, or mounted at /media/v1/ via Handler().
+// invoked directly in-process by protocol adapters with zero HTTP 302 redirects,
+// or mounted at /media/v1/ via Handler().
 type Service struct {
 	diagnostics         *playback.DecisionLog
 	maxDownloads        int

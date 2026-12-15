@@ -16,7 +16,7 @@ import (
 )
 
 // Domain errors returned by SessionFacade so protocol edges map them cleanly
-// to Native /api/v1 or Emby HTTP responses without duplicating business logic.
+// to HTTP responses without duplicating business logic.
 var (
 	ErrServiceUnavailable     = errors.New("playback: services unavailable")
 	ErrConcurrencyLimit       = errors.New("playback: maximum concurrent sessions reached")
@@ -50,8 +50,7 @@ type FacadeConfig struct {
 
 // SessionFacade is the single protocol-neutral orchestrator for playback session
 // admission, asset/window selection, delivery planning, decision-bound ticket
-// minting, diagnostics recording, and stop/release cleanup across both Native
-// /api/v1 and compat/emby edges.
+// minting, diagnostics recording, and release cleanup across all protocol edges.
 type SessionFacade struct {
 	catalog                   *catalog.Service
 	playstate                 *playstate.Service
@@ -210,7 +209,7 @@ type SingleSessionRequest struct {
 }
 
 // AllSourcesRequest requests planning and ticket minting across all matching
-// versions/assets of an item (used by Emby POST /Items/{id}/PlaybackInfo).
+// versions/assets of an item for multi-source playback negotiation.
 type AllSourcesRequest struct {
 	Protocol             string
 	Principal            identity.Principal
@@ -551,44 +550,6 @@ func (f *SessionFacade) ReleaseLogin(ctx context.Context, userID, authSessionID 
 	if f.releaseSession != nil {
 		f.releaseSession(authSessionID)
 	}
-}
-
-// StopSession commits synchronous playback stop/completion playstate and
-// releases any active compute scheduler transcode resources for the session.
-func (f *SessionFacade) StopSession(
-	ctx context.Context,
-	principal identity.Principal,
-	access catalog.UserAccess,
-	itemID, positionMS, durationMS int64,
-) (playstate.ItemState, error) {
-	if f == nil || f.playstate == nil {
-		return playstate.ItemState{}, ErrServiceUnavailable
-	}
-	if f.catalog != nil {
-		sum, err := f.catalog.GetItemStaticSummary(ctx, access, itemID)
-		if err != nil {
-			return playstate.ItemState{}, err
-		}
-		if durationMS <= 0 {
-			durationMS = sum.DurationMS
-		}
-	}
-	st, err := f.playstate.ReportStopped(
-		ctx,
-		principal.SessionID,
-		principal.User.ID,
-		itemID,
-		positionMS,
-		durationMS,
-		f.now().UTC(),
-	)
-	if err != nil {
-		return playstate.ItemState{}, err
-	}
-	if f.releaseSession != nil && principal.SessionID > 0 {
-		f.releaseSession(principal.SessionID)
-	}
-	return st, nil
 }
 
 type plannedCandidate struct {

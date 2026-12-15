@@ -47,8 +47,8 @@ func (d *downloadLimiter) shard(key downloadKey) *downloadShard {
 }
 
 // AdmitMediaHTTP enforces both concurrent-download admission and optional
-// per-user token-bucket bandwidth throttling across Native /media/v1/* and Emby
-// media streaming/download handlers.
+// per-user token-bucket bandwidth throttling across all media streaming and
+// download handlers.
 func (s *Service) AdmitMediaHTTP(w http.ResponseWriter, r *http.Request, userID, playbackID int64) (http.ResponseWriter, func(), error) {
 	if r.Method == http.MethodHead {
 		w.Header().Set(parallelLimitHeader, strconv.Itoa(s.ParallelLimit()))

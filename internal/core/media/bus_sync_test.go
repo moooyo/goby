@@ -56,14 +56,6 @@ func (r *spyCatalogRepo) GetItemDetail(context.Context, int64) (*catalog.ItemDet
 	return nil, catalog.ErrNotFound
 }
 
-func (r *spyCatalogRepo) QueryLongTail(context.Context, catalog.UserAccess, catalog.LongTailFilter) ([]catalog.ItemSummary, int, error) {
-	return nil, 0, nil
-}
-
-func (r *spyCatalogRepo) QueryLibraryFallback(context.Context, catalog.UserAccess, int64, catalog.ItemKind, catalog.SortField, bool, int, int) ([]catalog.ItemSummary, int, error) {
-	return nil, 0, nil
-}
-
 func TestApplyCatalogProjectionAssetOnlyAndInitialCatchUpSuppression(t *testing.T) {
 	ctx := context.Background()
 	repo := &spyCatalogRepo{}

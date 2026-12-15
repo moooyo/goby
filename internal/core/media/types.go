@@ -15,7 +15,7 @@ import (
 const (
 	// TrickplayBIFFilename is the canonical media_attachments.filename for BIF v0 trickplay archives.
 	TrickplayBIFFilename = "trickplay.bif"
-	// ContentTypeBIF is the MIME type served for Roku/Emby/Jellyfin .bif trickplay archives.
+	// ContentTypeBIF is the MIME type served for .bif trickplay archives.
 	ContentTypeBIF = "application/x-bif"
 )
 
