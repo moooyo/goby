@@ -1,10 +1,11 @@
 package emby
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"net/http"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/moooyo/goby/internal/core/catalog"
@@ -13,14 +14,13 @@ import (
 
 // GET /emby/Items/{itemId}/ThemeMedia
 func (a *Adapter) handleItemThemeMedia(w http.ResponseWriter, r *http.Request) {
-	if _, err := idcodec.ParseFlexibleID(r.PathValue("itemId")); err != nil {
-		writeEmbyError(w, http.StatusBadRequest, "invalid itemId")
+	if _, ok := parsePathID(w, r, "itemId", "itemId"); !ok {
 		return
 	}
 	writeJSON(w, http.StatusOK, themeMediaResultDto{
-		ThemeVideosResult:     itemsResultDto{Items: []baseItemDto{}, TotalRecordCount: 0},
-		ThemeSongsResult:      itemsResultDto{Items: []baseItemDto{}, TotalRecordCount: 0},
-		SoundtrackSongsResult: itemsResultDto{Items: []baseItemDto{}, TotalRecordCount: 0},
+		ThemeVideosResult:     emptyItemsResult(),
+		ThemeSongsResult:      emptyItemsResult(),
+		SoundtrackSongsResult: emptyItemsResult(),
 	})
 }
 
@@ -35,44 +35,21 @@ type itemCountsDto struct {
 
 // GET /emby/Users/{userId}/Items/Counts (and GET /emby/Items/Counts)
 func (a *Adapter) handleItemCounts(w http.ResponseWriter, r *http.Request) {
-	if a.catalog == nil {
-		writeEmbyError(w, http.StatusServiceUnavailable, "catalog service unavailable")
+	_, access, ok := a.requireCatalogAccess(w, r, pathOrQueryUserID(r))
+	if !ok {
 		return
 	}
-	principal, _ := principalFromContext(r.Context())
-	rawUserID := r.PathValue("userId")
-	if rawUserID == "" {
-		rawUserID = queryParam(r.URL.Query(), "UserId")
-	}
-	_, access, status, msg := a.resolveUserAccess(r.Context(), principal, rawUserID)
-	if status != 0 {
-		writeEmbyError(w, status, msg)
-		return
-	}
-
-	views, err := a.catalog.ListLibraries(r.Context(), access)
+	byKind, err := a.catalog.CountItemsByKind(r.Context(), access)
 	if err != nil {
 		writeCatalogError(w, err)
 		return
 	}
-
-	var counts itemCountsDto
-	for _, v := range views {
-		if _, n, err := a.catalog.BrowseLibrary(r.Context(), access, v.ID, catalog.KindMovie, catalog.SortBySortTitle, false, 0, 0); err == nil {
-			counts.MovieCount += n
-		}
-		if _, n, err := a.catalog.BrowseLibrary(r.Context(), access, v.ID, catalog.KindSeries, catalog.SortBySortTitle, false, 0, 0); err == nil {
-			counts.SeriesCount += n
-		}
-		if _, n, err := a.catalog.BrowseLibrary(r.Context(), access, v.ID, catalog.KindEpisode, catalog.SortBySortTitle, false, 0, 0); err == nil {
-			counts.EpisodeCount += n
-		}
-		if _, n, err := a.catalog.BrowseLibrary(r.Context(), access, v.ID, catalog.KindAlbum, catalog.SortBySortTitle, false, 0, 0); err == nil {
-			counts.AlbumCount += n
-		}
-		if _, n, err := a.catalog.BrowseLibrary(r.Context(), access, v.ID, catalog.KindTrack, catalog.SortBySortTitle, false, 0, 0); err == nil {
-			counts.SongCount += n
-		}
+	counts := itemCountsDto{
+		MovieCount:   byKind[catalog.KindMovie],
+		SeriesCount:  byKind[catalog.KindSeries],
+		EpisodeCount: byKind[catalog.KindEpisode],
+		AlbumCount:   byKind[catalog.KindAlbum],
+		SongCount:    byKind[catalog.KindTrack],
 	}
 	counts.ItemCount = counts.MovieCount + counts.SeriesCount + counts.EpisodeCount + counts.AlbumCount + counts.SongCount
 	writeJSON(w, http.StatusOK, counts)
@@ -80,43 +57,34 @@ func (a *Adapter) handleItemCounts(w http.ResponseWriter, r *http.Request) {
 
 // GET /emby/Items/{itemId}/Ancestors
 func (a *Adapter) handleItemAncestors(w http.ResponseWriter, r *http.Request) {
-	if a.catalog == nil {
-		writeEmbyError(w, http.StatusServiceUnavailable, "catalog service unavailable")
+	_, access, ok := a.requireCatalogAccess(w, r, queryParam(r.URL.Query(), "UserId"))
+	if !ok {
 		return
 	}
-	principal, _ := principalFromContext(r.Context())
-	_, access, status, msg := a.resolveUserAccess(r.Context(), principal, queryParam(r.URL.Query(), "UserId"))
-	if status != 0 {
-		writeEmbyError(w, status, msg)
-		return
-	}
-
-	itemID, err := idcodec.ParseFlexibleID(r.PathValue("itemId"))
-	if err != nil {
-		writeEmbyError(w, http.StatusBadRequest, "invalid itemId")
+	itemID, ok := parsePathID(w, r, "itemId", "itemId")
+	if !ok {
 		return
 	}
 
 	cur, err := a.catalog.GetItemSummary(r.Context(), access, itemID)
 	if err != nil {
-		if errors.Is(err, catalog.ErrNotFound) {
-			detail, detErr := a.catalog.GetDetail(r.Context(), access, itemID)
-			if detErr != nil {
-				writeCatalogError(w, detErr)
-				return
-			}
-			cur = detail.ItemSummary
-		} else {
+		if !errors.Is(err, catalog.ErrNotFound) {
 			writeCatalogError(w, err)
 			return
 		}
+		detail, detErr := a.catalog.GetDetail(r.Context(), access, itemID)
+		if detErr != nil {
+			writeCatalogError(w, detErr)
+			return
+		}
+		cur = detail.ItemSummary
 	}
 
 	ancestors := make([]baseItemDto, 0, 4)
 	visited := map[int64]struct{}{cur.ID: {}}
 	libraryID := cur.LibraryID
 
-	for depth := 0; depth < 8; depth++ {
+	for range 8 {
 		nextID := cur.ParentID
 		if nextID <= 0 && cur.SeriesID > 0 && cur.SeriesID != cur.ID {
 			nextID = cur.SeriesID
@@ -136,16 +104,13 @@ func (a *Adapter) handleItemAncestors(w http.ResponseWriter, r *http.Request) {
 				if _, seen := visited[cur.SeriesID]; !seen {
 					visited[cur.SeriesID] = struct{}{}
 					if series, sErr := a.catalog.GetItemSummary(r.Context(), access, cur.SeriesID); sErr == nil {
-						ancestors = append(ancestors, a.toBaseItemDtoFromSummary(&series, requestedFields{}))
-						cur = series
-						if cur.LibraryID > 0 {
-							libraryID = cur.LibraryID
-						}
-						continue
+						parent, pErr = series, nil
 					}
 				}
 			}
-			break
+			if pErr != nil {
+				break
+			}
 		}
 		ancestors = append(ancestors, a.toBaseItemDtoFromSummary(&parent, requestedFields{}))
 		cur = parent
@@ -158,15 +123,7 @@ func (a *Adapter) handleItemAncestors(w http.ResponseWriter, r *http.Request) {
 		if views, hErr := a.catalog.ListLibraries(r.Context(), access); hErr == nil {
 			for _, v := range views {
 				if v.ID == libraryID {
-					ancestors = append(ancestors, baseItemDto{
-						Name:           v.Name,
-						ServerID:       a.serverID,
-						ID:             idcodec.EncodeHex32(v.ID),
-						Type:           "CollectionFolder",
-						CollectionType: mapLibraryKindToCollectionType(v.Kind),
-						IsFolder:       true,
-						ChildCount:     v.ItemCount,
-					})
+					ancestors = append(ancestors, a.toLibraryFolderDto(v))
 					break
 				}
 			}
@@ -189,18 +146,23 @@ type mediaSegmentsResultDto struct {
 	TotalRecordCount int               `json:"TotalRecordCount"`
 }
 
+var markerKindToSegmentType = map[string]string{
+	"intro":      "Intro",
+	"recap":      "Recap",
+	"credits":    "Outro",
+	"outro":      "Outro",
+	"commercial": "Commercial",
+	"preview":    "Preview",
+}
+
 // GET /emby/MediaSegments/{itemId}
 func (a *Adapter) handleMediaSegments(w http.ResponseWriter, r *http.Request) {
-	if a.catalog == nil {
-		writeEmbyError(w, http.StatusServiceUnavailable, "catalog service unavailable")
+	_, access, ok := a.requireCatalogAccess(w, r, "")
+	if !ok {
 		return
 	}
-	principal, _ := principalFromContext(r.Context())
-	access := userAccessFromUser(principal.User)
-
-	itemID, err := idcodec.ParseFlexibleID(r.PathValue("itemId"))
-	if err != nil {
-		writeEmbyError(w, http.StatusBadRequest, "invalid itemId")
+	itemID, ok := parsePathID(w, r, "itemId", "itemId")
+	if !ok {
 		return
 	}
 
@@ -210,27 +172,16 @@ func (a *Adapter) handleMediaSegments(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var allowTypes map[string]struct{}
-	if rawTypes := strings.TrimSpace(queryParam(r.URL.Query(), "includeSegmentTypes")); rawTypes != "" {
-		allowTypes = make(map[string]struct{})
-		for _, part := range strings.Split(rawTypes, ",") {
-			if t := strings.ToLower(strings.TrimSpace(part)); t != "" {
-				allowTypes[t] = struct{}{}
-			}
-		}
-	}
-
+	allowTypes := splitListLower(queryParam(r.URL.Query(), "includeSegmentTypes"))
 	itemHex := idcodec.EncodeHex32(detail.ID)
 	segments := make([]mediaSegmentDto, 0, len(detail.Markers))
 	for i, m := range detail.Markers {
-		segType, ok := mapMarkerKindToSegmentType(m.Kind)
+		segType, ok := markerKindToSegmentType[strings.ToLower(strings.TrimSpace(m.Kind))]
 		if !ok {
 			continue
 		}
-		if len(allowTypes) > 0 {
-			if _, want := allowTypes[strings.ToLower(segType)]; !want {
-				continue
-			}
+		if len(allowTypes) > 0 && !slices.Contains(allowTypes, strings.ToLower(segType)) {
+			continue
 		}
 		segments = append(segments, mediaSegmentDto{
 			ID:         fmt.Sprintf("%s-%d", itemHex, i),
@@ -241,27 +192,7 @@ func (a *Adapter) handleMediaSegments(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	writeJSON(w, http.StatusOK, mediaSegmentsResultDto{
-		Items:            segments,
-		TotalRecordCount: len(segments),
-	})
-}
-
-func mapMarkerKindToSegmentType(kind string) (string, bool) {
-	switch strings.ToLower(strings.TrimSpace(kind)) {
-	case "intro":
-		return "Intro", true
-	case "recap":
-		return "Recap", true
-	case "credits", "outro":
-		return "Outro", true
-	case "commercial":
-		return "Commercial", true
-	case "preview":
-		return "Preview", true
-	default:
-		return "", false
-	}
+	writeJSON(w, http.StatusOK, mediaSegmentsResultDto{Items: segments, TotalRecordCount: len(segments)})
 }
 
 type introTimestampsDto struct {
@@ -279,16 +210,12 @@ type introTimestampsDto struct {
 
 // GET /emby/Episode/{itemId}/IntroTimestamps
 func (a *Adapter) handleEpisodeIntroTimestamps(w http.ResponseWriter, r *http.Request) {
-	if a.catalog == nil {
-		writeEmbyError(w, http.StatusServiceUnavailable, "catalog service unavailable")
+	_, access, ok := a.requireCatalogAccess(w, r, "")
+	if !ok {
 		return
 	}
-	principal, _ := principalFromContext(r.Context())
-	access := userAccessFromUser(principal.User)
-
-	itemID, err := idcodec.ParseFlexibleID(r.PathValue("itemId"))
-	if err != nil {
-		writeEmbyError(w, http.StatusBadRequest, "invalid itemId")
+	itemID, ok := parsePathID(w, r, "itemId", "itemId")
+	if !ok {
 		return
 	}
 
@@ -298,34 +225,27 @@ func (a *Adapter) handleEpisodeIntroTimestamps(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	dto := introTimestampsDto{
-		EpisodeID: idcodec.EncodeHex32(detail.ID),
-	}
+	dto := introTimestampsDto{EpisodeID: idcodec.EncodeHex32(detail.ID)}
 	for _, m := range detail.Markers {
-		startSec := float64(m.StartMS) / 1000.0
-		endSec := float64(m.EndMS) / 1000.0
+		if m.EndMS <= m.StartMS {
+			continue
+		}
+		startSec, endSec := float64(m.StartMS)/1000.0, float64(m.EndMS)/1000.0
 		switch strings.ToLower(strings.TrimSpace(m.Kind)) {
 		case "intro":
-			if !dto.Valid && m.EndMS > m.StartMS {
+			if !dto.Valid {
 				dto.Valid = true
-				dto.IntroStart = startSec
-				dto.IntroEnd = endSec
+				dto.IntroStart, dto.IntroEnd = startSec, endSec
 				dto.ShowSkipPromptAt = startSec
-				hideAt := startSec + 8.0
-				if hideAt > endSec {
-					hideAt = endSec
-				}
-				dto.HideSkipPromptAt = hideAt
+				dto.HideSkipPromptAt = min(startSec+8.0, endSec)
 			}
 		case "recap":
-			if dto.RecapEnd == 0 && m.EndMS > m.StartMS {
-				dto.RecapStart = startSec
-				dto.RecapEnd = endSec
+			if dto.RecapEnd == 0 {
+				dto.RecapStart, dto.RecapEnd = startSec, endSec
 			}
 		case "credits", "outro":
-			if dto.CreditsEnd == 0 && m.EndMS > m.StartMS {
-				dto.CreditsStart = startSec
-				dto.CreditsEnd = endSec
+			if dto.CreditsEnd == 0 {
+				dto.CreditsStart, dto.CreditsEnd = startSec, endSec
 			}
 		}
 	}
@@ -335,71 +255,46 @@ func (a *Adapter) handleEpisodeIntroTimestamps(w http.ResponseWriter, r *http.Re
 
 // GET /emby/Shows/{seriesId}/Seasons
 func (a *Adapter) handleShowSeasons(w http.ResponseWriter, r *http.Request) {
-	if a.catalog == nil {
-		writeEmbyError(w, http.StatusServiceUnavailable, "catalog service unavailable")
-		return
-	}
-	principal, _ := principalFromContext(r.Context())
 	q := r.URL.Query()
-	_, access, status, msg := a.resolveUserAccess(r.Context(), principal, queryParam(q, "UserId"))
-	if status != 0 {
-		writeEmbyError(w, status, msg)
+	_, access, ok := a.requireCatalogAccess(w, r, queryParam(q, "UserId"))
+	if !ok {
+		return
+	}
+	seriesID, ok := parsePathID(w, r, "seriesId", "seriesId")
+	if !ok {
 		return
 	}
 
-	seriesID, err := idcodec.ParseFlexibleID(r.PathValue("seriesId"))
-	if err != nil {
-		writeEmbyError(w, http.StatusBadRequest, "invalid seriesId")
-		return
-	}
-
-	fields := parseRequestedFields(queryParam(q, "Fields"))
 	seasons, err := a.catalog.SeriesDrillDown(r.Context(), access, seriesID, 0)
 	if err != nil {
 		writeCatalogError(w, err)
 		return
 	}
-
-	writeJSON(w, http.StatusOK, itemsResultDto{
-		Items:            a.projectItems(r.Context(), access, seasons, fields),
-		TotalRecordCount: len(seasons),
-	})
+	a.writePagedItems(w, r, access, seasons, len(seasons), 0, parseRequestedFields(queryParam(q, "Fields")))
 }
 
 // GET /emby/Shows/{seriesId}/Episodes
 func (a *Adapter) handleShowEpisodes(w http.ResponseWriter, r *http.Request) {
-	if a.catalog == nil {
-		writeEmbyError(w, http.StatusServiceUnavailable, "catalog service unavailable")
-		return
-	}
-	principal, _ := principalFromContext(r.Context())
 	q := r.URL.Query()
-	_, access, status, msg := a.resolveUserAccess(r.Context(), principal, queryParam(q, "UserId"))
-	if status != 0 {
-		writeEmbyError(w, status, msg)
+	_, access, ok := a.requireCatalogAccess(w, r, queryParam(q, "UserId"))
+	if !ok {
+		return
+	}
+	seriesID, ok := parsePathID(w, r, "seriesId", "seriesId")
+	if !ok {
 		return
 	}
 
-	seriesID, err := idcodec.ParseFlexibleID(r.PathValue("seriesId"))
-	if err != nil {
-		writeEmbyError(w, http.StatusBadRequest, "invalid seriesId")
-		return
-	}
-
-	startIndex := max(queryInt(q, "StartIndex", 0), 0)
-	limit := queryInt(q, "Limit", 200)
-	if limit <= 0 {
-		limit = 200
-	}
+	startIndex, limit := parsePageParams(q, 200)
 	fields := parseRequestedFields(queryParam(q, "Fields"))
+	seasonID, ok := parseOptionalQueryID(w, q, "SeasonId")
+	if !ok {
+		return
+	}
 
 	var episodes []catalog.ItemSummary
-	if rawSeasonID := strings.TrimSpace(queryParam(q, "SeasonId")); rawSeasonID != "" {
-		seasonID, err := idcodec.ParseFlexibleID(rawSeasonID)
-		if err != nil {
-			writeEmbyError(w, http.StatusBadRequest, "invalid SeasonId")
-			return
-		}
+	if seasonID > 0 {
+		var err error
 		episodes, err = a.catalog.SeriesDrillDown(r.Context(), access, seriesID, seasonID)
 		if err != nil {
 			writeCatalogError(w, err)
@@ -413,46 +308,28 @@ func (a *Adapter) handleShowEpisodes(w http.ResponseWriter, r *http.Request) {
 		}
 		seasonFilter := queryIntPtr(q, "Season")
 		for _, ch := range children {
-			if ch.Kind == catalog.KindEpisode {
-				if seasonFilter != nil && int(ch.GroupNum) != *seasonFilter {
-					continue
-				}
-				episodes = append(episodes, ch)
+			if seasonFilter != nil && int(ch.GroupNum) != *seasonFilter {
 				continue
 			}
-			if ch.Kind == catalog.KindSeason {
-				if seasonFilter != nil && int(ch.GroupNum) != *seasonFilter {
-					continue
+			switch ch.Kind {
+			case catalog.KindEpisode:
+				episodes = append(episodes, ch)
+			case catalog.KindSeason:
+				if eps, err := a.catalog.SeriesDrillDown(r.Context(), access, seriesID, ch.ID); err == nil {
+					episodes = append(episodes, eps...)
 				}
-				eps, err := a.catalog.SeriesDrillDown(r.Context(), access, seriesID, ch.ID)
-				if err != nil {
-					continue
-				}
-				episodes = append(episodes, eps...)
 			}
 		}
 	}
 
-	total := len(episodes)
-	paged := slicePage(episodes, startIndex, limit)
-	writeJSON(w, http.StatusOK, itemsResultDto{
-		Items:            a.projectItems(r.Context(), access, paged, fields),
-		TotalRecordCount: total,
-		StartIndex:       startIndex,
-	})
+	a.writeSlicedItems(w, r, access, episodes, startIndex, limit, fields)
 }
 
 // GET /emby/Search/Hints
 func (a *Adapter) handleSearchHints(w http.ResponseWriter, r *http.Request) {
-	if a.catalog == nil {
-		writeEmbyError(w, http.StatusServiceUnavailable, "catalog service unavailable")
-		return
-	}
-	principal, _ := principalFromContext(r.Context())
 	q := r.URL.Query()
-	_, access, status, msg := a.resolveUserAccess(r.Context(), principal, queryParam(q, "UserId"))
-	if status != 0 {
-		writeEmbyError(w, status, msg)
+	_, access, ok := a.requireCatalogAccess(w, r, queryParam(q, "UserId"))
+	if !ok {
 		return
 	}
 
@@ -461,19 +338,11 @@ func (a *Adapter) handleSearchHints(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, searchHintResultDto{SearchHints: []searchHintDto{}})
 		return
 	}
-	limit := queryInt(q, "Limit", 25)
-	if limit <= 0 {
-		limit = 25
-	}
+	_, limit := parsePageParams(q, 25)
 	kinds := parseIncludeItemTypes(queryParam(q, "IncludeItemTypes"))
-	var parentID int64
-	if rawParent := strings.TrimSpace(queryParam(q, "ParentId")); rawParent != "" {
-		id, err := idcodec.ParseFlexibleID(rawParent)
-		if err != nil {
-			writeEmbyError(w, http.StatusBadRequest, "invalid ParentId")
-			return
-		}
-		parentID = id
+	parentID, ok := parseOptionalQueryID(w, q, "ParentId")
+	if !ok {
+		return
 	}
 
 	hits, err := a.catalog.Search(r.Context(), access, term, kinds, limit)
@@ -485,9 +354,10 @@ func (a *Adapter) handleSearchHints(w http.ResponseWriter, r *http.Request) {
 
 	hints := make([]searchHintDto, 0, len(hits))
 	for _, it := range hits {
+		idHex := idcodec.EncodeHex32(it.ID)
 		h := searchHintDto{
-			ItemID:         idcodec.EncodeHex32(it.ID),
-			ID:             idcodec.EncodeHex32(it.ID),
+			ItemID:         idHex,
+			ID:             idHex,
 			Name:           it.Title,
 			Type:           mapItemKindToEmbyType(it.Kind),
 			MediaType:      mapItemKindToMediaType(it.Kind),
@@ -502,10 +372,7 @@ func (a *Adapter) handleSearchHints(w http.ResponseWriter, r *http.Request) {
 		}
 		hints = append(hints, h)
 	}
-	writeJSON(w, http.StatusOK, searchHintResultDto{
-		SearchHints:      hints,
-		TotalRecordCount: len(hints),
-	})
+	writeJSON(w, http.StatusOK, searchHintResultDto{SearchHints: hints, TotalRecordCount: len(hints)})
 }
 
 type queryFiltersLegacyDto struct {
@@ -517,32 +384,22 @@ type queryFiltersLegacyDto struct {
 
 // GET /emby/Genres, /emby/Persons, /emby/Studios
 func (a *Adapter) handleListEntities(kind, embyType string) http.HandlerFunc {
+	isFolder := embyType == "Genre" || embyType == "Studio"
 	return func(w http.ResponseWriter, r *http.Request) {
-		if a.catalog == nil {
-			writeEmbyError(w, http.StatusServiceUnavailable, "catalog service unavailable")
-			return
-		}
-		principal, _ := principalFromContext(r.Context())
 		q := r.URL.Query()
-		_, access, status, msg := a.resolveUserAccess(r.Context(), principal, queryParam(q, "UserId"))
-		if status != 0 {
-			writeEmbyError(w, status, msg)
+		_, access, ok := a.requireCatalogAccess(w, r, queryParam(q, "UserId"))
+		if !ok {
 			return
 		}
 
-		startIndex := max(queryInt(q, "StartIndex", 0), 0)
-		limit := queryInt(q, "Limit", 100)
-		if limit <= 0 {
-			limit = 100
-		}
+		startIndex, limit := parsePageParams(q, 100)
 		searchTerm := strings.ToLower(strings.TrimSpace(queryParam(q, "SearchTerm")))
 		nameStartsWith := strings.ToLower(strings.TrimSpace(queryParam(q, "NameStartsWith")))
+		hasFilter := searchTerm != "" || nameStartsWith != ""
 
-		fetchLimit := limit
-		fetchOffset := startIndex
-		if searchTerm != "" || nameStartsWith != "" {
-			fetchLimit = max(startIndex+limit, 1000)
-			fetchOffset = 0
+		fetchLimit, fetchOffset := limit, startIndex
+		if hasFilter {
+			fetchLimit, fetchOffset = max(startIndex+limit, 1000), 0
 		}
 
 		entities, total, err := a.catalog.ListEntities(r.Context(), access, kind, fetchLimit, fetchOffset)
@@ -551,28 +408,20 @@ func (a *Adapter) handleListEntities(kind, embyType string) http.HandlerFunc {
 			return
 		}
 
-		if searchTerm != "" || nameStartsWith != "" {
+		if hasFilter {
 			filtered := make([]catalog.EntitySummary, 0, len(entities))
 			for _, ent := range entities {
 				lowerName := strings.ToLower(ent.Name)
-				if searchTerm != "" && !strings.Contains(lowerName, searchTerm) {
-					continue
-				}
-				if nameStartsWith != "" && !strings.HasPrefix(lowerName, nameStartsWith) {
+				if (searchTerm != "" && !strings.Contains(lowerName, searchTerm)) ||
+					(nameStartsWith != "" && !strings.HasPrefix(lowerName, nameStartsWith)) {
 					continue
 				}
 				filtered = append(filtered, ent)
 			}
 			total = len(filtered)
-			if startIndex >= len(filtered) {
-				entities = nil
-			} else {
-				end := min(startIndex+limit, len(filtered))
-				entities = filtered[startIndex:end]
-			}
+			entities = slicePage(filtered, startIndex, limit)
 		}
 
-		isFolder := embyType == "Genre" || embyType == "Studio"
 		items := make([]baseItemDto, 0, len(entities))
 		for _, ent := range entities {
 			dto := baseItemDto{
@@ -597,32 +446,40 @@ func (a *Adapter) handleListEntities(kind, embyType string) http.HandlerFunc {
 	}
 }
 
+func addNormalizedCI(set map[string]string, vals ...string) {
+	for _, v := range vals {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			set[strings.ToLower(trimmed)] = trimmed
+		}
+	}
+}
+
+func sortedValuesCI(m map[string]string) []string {
+	out := make([]string, 0, len(m))
+	for _, v := range m {
+		out = append(out, v)
+	}
+	slices.SortFunc(out, func(a, b string) int {
+		return cmp.Compare(strings.ToLower(a), strings.ToLower(b))
+	})
+	return out
+}
+
 // GET /emby/Items/Filters
 func (a *Adapter) handleItemsFilters(w http.ResponseWriter, r *http.Request) {
-	if a.catalog == nil {
-		writeEmbyError(w, http.StatusServiceUnavailable, "catalog service unavailable")
-		return
-	}
-	principal, _ := principalFromContext(r.Context())
 	q := r.URL.Query()
-	_, access, status, msg := a.resolveUserAccess(r.Context(), principal, queryParam(q, "UserId"))
-	if status != 0 {
-		writeEmbyError(w, status, msg)
+	_, access, ok := a.requireCatalogAccess(w, r, queryParam(q, "UserId"))
+	if !ok {
 		return
 	}
 
-	var parentID int64
-	if rawParent := strings.TrimSpace(queryParam(q, "ParentId")); rawParent != "" {
-		id, err := idcodec.ParseFlexibleID(rawParent)
-		if err != nil {
-			writeEmbyError(w, http.StatusBadRequest, "invalid ParentId")
-			return
-		}
-		if !access.AllowsLibrary(id) {
-			writeCatalogError(w, catalog.ErrForbidden)
-			return
-		}
-		parentID = id
+	parentID, ok := parseOptionalQueryID(w, q, "ParentId")
+	if !ok {
+		return
+	}
+	if parentID > 0 && !access.AllowsLibrary(parentID) {
+		writeCatalogError(w, catalog.ErrForbidden)
+		return
 	}
 	kinds := parseIncludeItemTypes(queryParam(q, "IncludeItemTypes"))
 
@@ -640,7 +497,7 @@ func (a *Adapter) handleItemsFilters(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	genreSet := make(map[string]string) // lower -> canonical display name
+	genreSet := make(map[string]string)
 	tagSet := make(map[string]string)
 	yearSet := make(map[int]struct{})
 
@@ -648,18 +505,12 @@ func (a *Adapter) handleItemsFilters(w http.ResponseWriter, r *http.Request) {
 	if parentID == 0 && len(kinds) == 0 {
 		if ents, _, err := a.catalog.ListEntities(r.Context(), access, "genre", 1000, 0); err == nil {
 			for _, ent := range ents {
-				if name := strings.TrimSpace(ent.Name); name != "" {
-					genreSet[strings.ToLower(name)] = name
-				}
+				addNormalizedCI(genreSet, ent.Name)
 			}
 		}
 	}
 	needDetailGenres := len(genreSet) == 0
-
-	var singleKind catalog.ItemKind
-	if len(kinds) == 1 {
-		singleKind = kinds[0]
-	}
+	singleKind := singleItemKind(kinds)
 
 	const maxDetailGenreHydration = 1024
 	hydratedForGenres := 0
@@ -677,31 +528,21 @@ func (a *Adapter) handleItemsFilters(w http.ResponseWriter, r *http.Request) {
 				if it.ReleaseYear > 0 {
 					yearSet[int(it.ReleaseYear)] = struct{}{}
 				}
-				for _, t := range it.Tags {
-					if trimmed := strings.TrimSpace(t); trimmed != "" {
-						tagSet[strings.ToLower(trimmed)] = trimmed
-					}
-				}
+				addNormalizedCI(tagSet, it.Tags...)
 			}
 			if needDetailGenres && hydratedForGenres < maxDetailGenreHydration && len(filtered) > 0 {
 				take := min(len(filtered), maxDetailGenreHydration-hydratedForGenres)
 				ids := make([]int64, take)
-				for i := 0; i < take; i++ {
+				for i := range take {
 					ids[i] = filtered[i].ID
 				}
 				hydratedForGenres += take
 				if details, dErr := a.catalog.GetDetails(r.Context(), access, ids); dErr == nil {
 					for _, det := range details {
-						for _, g := range det.Genres {
-							if trimmed := strings.TrimSpace(g); trimmed != "" {
-								genreSet[strings.ToLower(trimmed)] = trimmed
-							}
-						}
+						addNormalizedCI(genreSet, det.Genres...)
 						for _, ec := range det.Entities {
 							if strings.EqualFold(ec.Kind, "genre") {
-								if trimmed := strings.TrimSpace(ec.Name); trimmed != "" {
-									genreSet[strings.ToLower(trimmed)] = trimmed
-								}
+								addNormalizedCI(genreSet, ec.Name)
 							}
 						}
 					}
@@ -713,78 +554,43 @@ func (a *Adapter) handleItemsFilters(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	genres := make([]string, 0, len(genreSet))
-	for _, g := range genreSet {
-		genres = append(genres, g)
-	}
-	sort.Slice(genres, func(i, j int) bool {
-		return strings.ToLower(genres[i]) < strings.ToLower(genres[j])
-	})
-
-	tags := make([]string, 0, len(tagSet))
-	for _, t := range tagSet {
-		tags = append(tags, t)
-	}
-	sort.Slice(tags, func(i, j int) bool {
-		return strings.ToLower(tags[i]) < strings.ToLower(tags[j])
-	})
-
 	years := make([]int, 0, len(yearSet))
 	for y := range yearSet {
 		years = append(years, y)
 	}
-	sort.Slice(years, func(i, j int) bool {
-		return years[i] > years[j]
-	})
+	slices.SortFunc(years, func(a, b int) int { return cmp.Compare(b, a) })
 
 	writeJSON(w, http.StatusOK, queryFiltersLegacyDto{
-		Genres:          genres,
-		Tags:            tags,
+		Genres:          sortedValuesCI(genreSet),
+		Tags:            sortedValuesCI(tagSet),
 		OfficialRatings: []string{},
 		Years:           years,
 	})
 }
 
-// GET /emby/Users/{userId}/Items/{itemId}/Intros
-// Emby iOS / Apple TV / Android TV / Web query pre-roll intros before playback.
-func (a *Adapter) handleItemIntros(w http.ResponseWriter, r *http.Request) {
-	principal, _ := principalFromContext(r.Context())
-	if _, _, status, msg := a.resolveUserAccess(r.Context(), principal, r.PathValue("userId")); status != 0 {
-		writeEmbyError(w, status, msg)
-		return
+// GET /emby/Users/{userId}/Items/{itemId}/{Intros|SpecialFeatures|LocalTrailers}
+func (a *Adapter) handleEmptyUserItems(asArray bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if _, _, ok := a.resolveAccess(w, r, r.PathValue("userId")); !ok {
+			return
+		}
+		if asArray {
+			writeJSON(w, http.StatusOK, []baseItemDto{})
+			return
+		}
+		writeJSON(w, http.StatusOK, emptyItemsResult())
 	}
-	writeJSON(w, http.StatusOK, itemsResultDto{
-		Items:            []baseItemDto{},
-		TotalRecordCount: 0,
-	})
-}
-
-// GET /emby/Users/{userId}/Items/{itemId}/SpecialFeatures & /LocalTrailers
-func (a *Adapter) handleItemEmptyArray(w http.ResponseWriter, r *http.Request) {
-	principal, _ := principalFromContext(r.Context())
-	if _, _, status, msg := a.resolveUserAccess(r.Context(), principal, r.PathValue("userId")); status != 0 {
-		writeEmbyError(w, status, msg)
-		return
-	}
-	writeJSON(w, http.StatusOK, []baseItemDto{})
 }
 
 // GET /emby/Items/{itemId}/Similar, /Movies/{itemId}/Similar, /Shows/{itemId}/Similar
 func (a *Adapter) handleItemSimilar(w http.ResponseWriter, r *http.Request) {
-	if a.catalog == nil {
-		writeEmbyError(w, http.StatusServiceUnavailable, "catalog service unavailable")
-		return
-	}
-	principal, _ := principalFromContext(r.Context())
 	q := r.URL.Query()
-	_, access, status, msg := a.resolveUserAccess(r.Context(), principal, queryParam(q, "UserId"))
-	if status != 0 {
-		writeEmbyError(w, status, msg)
+	_, access, ok := a.requireCatalogAccess(w, r, queryParam(q, "UserId"))
+	if !ok {
 		return
 	}
-	itemID, err := idcodec.ParseFlexibleID(r.PathValue("itemId"))
-	if err != nil {
-		writeEmbyError(w, http.StatusBadRequest, "invalid itemId")
+	itemID, ok := parsePathID(w, r, "itemId", "itemId")
+	if !ok {
 		return
 	}
 	sum, err := a.catalog.GetItemSummary(r.Context(), access, itemID)
@@ -793,13 +599,8 @@ func (a *Adapter) handleItemSimilar(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	limit := queryInt(q, "Limit", 12)
-	if limit <= 0 {
-		limit = 12
-	}
-	if limit > 50 {
-		limit = 50
-	}
+	_, limit := parsePageParams(q, 12)
+	limit = min(limit, 50)
 	items, _, err := a.catalog.BrowseLibrary(r.Context(), access, sum.LibraryID, sum.Kind, catalog.SortByCommunityRating, true, 0, limit+1)
 	if err != nil {
 		writeCatalogError(w, err)
@@ -816,10 +617,7 @@ func (a *Adapter) handleItemSimilar(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 	}
-	writeJSON(w, http.StatusOK, itemsResultDto{
-		Items:            out,
-		TotalRecordCount: len(out),
-	})
+	writeJSON(w, http.StatusOK, itemsResultDto{Items: out, TotalRecordCount: len(out)})
 }
 
 type displayPreferencesDto struct {
@@ -840,24 +638,14 @@ type displayPreferencesDto struct {
 
 // GET /emby/DisplayPreferences/{displayPreferencesId}
 func (a *Adapter) handleGetDisplayPreferences(w http.ResponseWriter, r *http.Request) {
-	prefID := strings.TrimSpace(r.PathValue("displayPreferencesId"))
-	if prefID == "" {
-		prefID = "usersettings"
-	}
-	client := strings.TrimSpace(queryParam(r.URL.Query(), "client"))
 	writeJSON(w, http.StatusOK, displayPreferencesDto{
-		ID:                 prefID,
+		ID:                 firstNonEmpty(r.PathValue("displayPreferencesId"), "usersettings"),
 		PrimaryImageHeight: 250,
 		PrimaryImageWidth:  250,
 		CustomPrefs:        map[string]string{},
 		ScrollDirection:    "Horizontal",
 		ShowBackdrop:       true,
 		SortOrder:          "Ascending",
-		Client:             client,
+		Client:             strings.TrimSpace(queryParam(r.URL.Query(), "client")),
 	})
-}
-
-// POST /emby/DisplayPreferences/{displayPreferencesId}
-func (a *Adapter) handlePostDisplayPreferences(w http.ResponseWriter, _ *http.Request) {
-	w.WriteHeader(http.StatusNoContent)
 }

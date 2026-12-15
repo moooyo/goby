@@ -26,11 +26,8 @@ func (a *Adapter) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 		writeEmbyError(w, http.StatusServiceUnavailable, "playback services unavailable")
 		return
 	}
-	principal, _ := principalFromContext(r.Context())
-
-	itemID, err := idcodec.ParseFlexibleID(r.PathValue("itemId"))
-	if err != nil {
-		writeEmbyError(w, http.StatusBadRequest, "invalid itemId")
+	itemID, ok := parsePathID(w, r, "itemId", "itemId")
+	if !ok {
 		return
 	}
 
@@ -42,9 +39,8 @@ func (a *Adapter) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 
 	// Merge query parameters (Emby clients pass fields in either query or body).
 	q := r.URL.Query()
-	if req.UserID == "" {
-		req.UserID = queryParam(q, "UserId")
-	}
+	req.UserID = firstNonEmpty(req.UserID, queryParam(q, "UserId"))
+	req.MediaSourceID = firstNonEmpty(req.MediaSourceID, queryParam(q, "MediaSourceId"))
 	if req.MaxStreamingBitrate <= 0 {
 		req.MaxStreamingBitrate = queryInt64(q, "MaxStreamingBitrate", 0)
 	}
@@ -57,9 +53,6 @@ func (a *Adapter) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 	if req.SubtitleStreamIndex == nil {
 		req.SubtitleStreamIndex = queryIntPtr(q, "SubtitleStreamIndex")
 	}
-	if req.MediaSourceID == "" {
-		req.MediaSourceID = queryParam(q, "MediaSourceId")
-	}
 	if req.EnableDirectPlay == nil {
 		req.EnableDirectPlay = queryBoolPtr(q, "EnableDirectPlay")
 	}
@@ -70,14 +63,14 @@ func (a *Adapter) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 		req.EnableTranscoding = queryBoolPtr(q, "EnableTranscoding")
 	}
 
-	_, access, status, msg := a.resolveUserAccess(r.Context(), principal, req.UserID)
-	if status != 0 {
-		writeEmbyError(w, status, msg)
+	principal, _ := principalFromContext(r.Context())
+	_, access, ok := a.resolveAccess(w, r, req.UserID)
+	if !ok {
 		return
 	}
 
 	var requestedAssetID int64
-	if strings.TrimSpace(req.MediaSourceID) != "" {
+	if req.MediaSourceID != "" {
 		if parsed, err := idcodec.ParseFlexibleID(req.MediaSourceID); err == nil {
 			requestedAssetID = parsed
 		}
@@ -96,16 +89,17 @@ func (a *Adapter) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	planned, err := a.playbackFacade.PlanAllSources(r.Context(), playback.AllSourcesRequest{
-		PlaybackID: playbackID, SkipConcurrencyCheck: a.playstate != nil,
-		Protocol:          "emby",
-		Principal:         principal,
-		Access:            access,
-		ItemID:            itemID,
-		RequestedAssetID:  requestedAssetID,
-		Client:            clientCap,
-		PreferredAudioIdx: req.AudioStreamIndex,
-		PreferredSubIdx:   req.SubtitleStreamIndex,
-		AllowTranscode:    &allowTranscode,
+		PlaybackID:           playbackID,
+		SkipConcurrencyCheck: a.playstate != nil,
+		Protocol:             "emby",
+		Principal:            principal,
+		Access:               access,
+		ItemID:               itemID,
+		RequestedAssetID:     requestedAssetID,
+		Client:               clientCap,
+		PreferredAudioIdx:    req.AudioStreamIndex,
+		PreferredSubIdx:      req.SubtitleStreamIndex,
+		AllowTranscode:       &allowTranscode,
 	})
 	if err != nil {
 		switch {
@@ -127,8 +121,17 @@ func (a *Adapter) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 	if len(planned.Sources) > 0 && a.playstate != nil {
 		src := planned.Sources[0]
 		_, err = a.playstate.AdmitPlayback(r.Context(), playstate.AdmitPlaybackRequest{
-			PlaybackID: playbackID, AuthSessionID: principal.SessionID, UserID: principal.User.ID, ItemID: itemID, AssetID: src.Asset.ID, Tier: string(src.Plan.Tier), LogicalDurationMS: src.Asset.DurationMS, PositionMS: startMS,
-			MaxActiveSessions: principal.User.MaxActiveSessions, StrictAdmission: principal.User.MaxActiveSessions > 0, Now: a.now().UTC(),
+			PlaybackID:        playbackID,
+			AuthSessionID:     principal.SessionID,
+			UserID:            principal.User.ID,
+			ItemID:            itemID,
+			AssetID:           src.Asset.ID,
+			Tier:              string(src.Plan.Tier),
+			LogicalDurationMS: src.Asset.DurationMS,
+			PositionMS:        startMS,
+			MaxActiveSessions: principal.User.MaxActiveSessions,
+			StrictAdmission:   principal.User.MaxActiveSessions > 0,
+			Now:               a.now().UTC(),
 		})
 		if errors.Is(err, playstate.ErrConcurrencyLimit) {
 			w.Header().Set("Retry-After", "5")
@@ -140,18 +143,16 @@ func (a *Adapter) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+
 	var subProfiles []embySubtitleProfile
 	if req.DeviceProfile != nil {
 		subProfiles = req.DeviceProfile.SubtitleProfiles
 	}
-	signBlob := func(blobKey string) string {
-		return a.mintSubtitleBlobTicket(principal, blobKey)
-	}
+	signBlob := func(blobKey string) string { return a.mintSubtitleBlobTicket(principal, blobKey) }
 
 	mediaSources := make([]mediaSourceDto, 0, len(planned.Sources))
 	for _, src := range planned.Sources {
-		ms := buildPlannedMediaSource(planned.Detail.ID, src.VersionLabel, src.Asset, src.Plan, subProfiles, src.Ticket, signBlob, startMS)
-		mediaSources = append(mediaSources, ms)
+		mediaSources = append(mediaSources, buildPlannedMediaSource(planned.Detail.ID, src.VersionLabel, src.Asset, src.Plan, subProfiles, src.Ticket, signBlob, startMS))
 	}
 
 	writeJSON(w, http.StatusOK, playbackInfoResponse{
@@ -192,59 +193,44 @@ func buildPlannedMediaSource(
 		ms.DefaultSubStreamIdx = &idx
 	}
 
+	if plan.Tier == playback.TierDirectPlay {
+		ms.SupportsDirectPlay = true
+		ms.SupportsDirectStream = true
+		ms.DirectStreamURL = fmt.Sprintf("/media/v1/assets/%d/direct?%s=%s", asset.ID, ticket.QueryParam, escapedTok)
+		return ms
+	}
+
 	startParam := ""
 	if startMS > 0 {
 		startParam = fmt.Sprintf("&start_ms=%d", startMS)
 	}
+	ms.SupportsTranscoding = true
+	ms.TranscodingSubProtocol = "hls"
+	ms.TranscodingContainer = "mp4"
 
 	switch plan.Tier {
-	case playback.TierDirectPlay:
-		ms.SupportsDirectPlay = true
-		ms.SupportsDirectStream = true
-		ms.SupportsTranscoding = false
-		ms.DirectStreamURL = fmt.Sprintf("/media/v1/assets/%d/direct?%s=%s", asset.ID, ticket.QueryParam, escapedTok)
-
 	case playback.TierCMAFRemux:
 		remuxURL := fmt.Sprintf("/media/v1/assets/%d/remux/master.m3u8?%s=%s%s", asset.ID, ticket.QueryParam, escapedTok, startParam)
-		ms.SupportsDirectPlay = false
 		ms.SupportsDirectStream = true
-		ms.SupportsTranscoding = true
 		ms.DirectStreamURL = remuxURL
 		ms.TranscodingURL = remuxURL
-		ms.TranscodingSubProtocol = "hls"
-		ms.TranscodingContainer = "mp4"
-
 	case playback.TierDemuxedHybrid:
-		hybridURL := fmt.Sprintf("/media/v1/assets/%d/hybrid/%s/master.m3u8?%s=%s%s",
-			asset.ID, url.PathEscape(plan.ProfileHash), ticket.QueryParam, escapedTok, startParam)
-		ms.SupportsDirectPlay = false
 		ms.SupportsDirectStream = true
-		ms.SupportsTranscoding = true
-		ms.TranscodingURL = hybridURL
-		ms.TranscodingSubProtocol = "hls"
-		ms.TranscodingContainer = "mp4"
-
+		ms.TranscodingURL = fmt.Sprintf("/media/v1/assets/%d/hybrid/%s/master.m3u8?%s=%s%s",
+			asset.ID, url.PathEscape(plan.ProfileHash), ticket.QueryParam, escapedTok, startParam)
 	default: // playback.TierWindowTranscode
 		audioParam := ""
 		if plan.AudioProfileHash != "" {
 			audioParam = "&audio_profile=" + url.QueryEscape(plan.AudioProfileHash)
 		}
-		transcodeURL := fmt.Sprintf("/media/v1/assets/%d/transcode/%s/master.m3u8?%s=%s%s%s",
+		ms.TranscodingURL = fmt.Sprintf("/media/v1/assets/%d/transcode/%s/master.m3u8?%s=%s%s%s",
 			asset.ID, url.PathEscape(plan.ProfileHash), ticket.QueryParam, escapedTok, startParam, audioParam)
-		ms.SupportsDirectPlay = false
-		ms.SupportsDirectStream = false
-		ms.SupportsTranscoding = true
-		ms.TranscodingURL = transcodeURL
-		ms.TranscodingSubProtocol = "hls"
-		ms.TranscodingContainer = "mp4"
 	}
-
 	return ms
 }
 
 func buildEmbyMediaStreams(
-	itemID int64,
-	assetID int64,
+	itemID, assetID int64,
 	container string,
 	streams []catalog.MediaStream,
 	plan *playback.MediaPlan,
@@ -291,7 +277,6 @@ func buildEmbyMediaStreams(
 					}
 				}
 				dto.DeliveryURL = deliveryURL
-				dto.IsExternalURL = false
 			}
 		}
 		out = append(out, dto)
@@ -316,9 +301,19 @@ func mapStreamKindToEmby(kind string) string {
 
 // GET/HEAD /emby/Videos/{itemId}/stream (and /stream.{ext}, /original, /original.{ext})
 func (a *Adapter) handleVideoStream(w http.ResponseWriter, r *http.Request) {
+	a.serveDirectStream(w, r, false)
+}
+
+// GET/HEAD /emby/Audio/{itemId}/stream, /stream.{ext}, /original, /original.{ext}, and /universal
+func (a *Adapter) handleAudioStream(w http.ResponseWriter, r *http.Request) {
+	a.serveDirectStream(w, r, true)
+}
+
+func (a *Adapter) serveDirectStream(w http.ResponseWriter, r *http.Request, isAudio bool) {
 	streamFile := r.PathValue("streamFile")
 	isOriginal := streamFile == "original" || strings.HasPrefix(streamFile, "original.")
-	if !isOriginal && streamFile != "stream" && !strings.HasPrefix(streamFile, "stream.") {
+	validFile := isOriginal || streamFile == "stream" || strings.HasPrefix(streamFile, "stream.") || (isAudio && streamFile == "universal")
+	if !validFile {
 		writeEmbyError(w, http.StatusNotFound, "not found")
 		return
 	}
@@ -327,16 +322,13 @@ func (a *Adapter) handleVideoStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	principal, _ := principalFromContext(r.Context())
-	itemID, err := idcodec.ParseFlexibleID(r.PathValue("itemId"))
-	if err != nil {
-		writeEmbyError(w, http.StatusBadRequest, "invalid itemId")
+	itemID, ok := parsePathID(w, r, "itemId", "itemId")
+	if !ok {
 		return
 	}
-
+	principal, _ := principalFromContext(r.Context())
 	q := r.URL.Query()
-	access := userAccessFromUser(principal.User)
-	asset, err := a.deliveryAsset(r.Context(), access, itemID, queryParam(q, "MediaSourceId"), 0)
+	asset, err := a.deliveryAsset(r.Context(), userAccessFromUser(principal.User), itemID, queryParam(q, "MediaSourceId"), 0)
 	if err != nil {
 		writeCatalogError(w, err)
 		return
@@ -348,67 +340,21 @@ func (a *Adapter) handleVideoStream(w http.ResponseWriter, r *http.Request) {
 
 	staticParam := strings.TrimSpace(queryParam(q, "Static"))
 	needsTranscode := strings.EqualFold(staticParam, "false")
-	if !needsTranscode && !isOriginal && !strings.EqualFold(staticParam, "true") {
-		needsTranscode = strings.TrimSpace(queryParam(q, "VideoCodec")) != "" || strings.TrimSpace(queryParam(q, "AudioCodec")) != "" ||
-			queryInt64(q, "MaxStreamingBitrate", 0) > 0 || queryInt64(q, "VideoBitRate", 0) > 0
+	if !isAudio && !needsTranscode && !isOriginal && !strings.EqualFold(staticParam, "true") {
+		needsTranscode = strings.TrimSpace(queryParam(q, "VideoCodec")) != "" ||
+			strings.TrimSpace(queryParam(q, "AudioCodec")) != "" ||
+			queryInt64(q, "MaxStreamingBitrate", 0) > 0 ||
+			queryInt64(q, "VideoBitRate", 0) > 0
 	}
 	if needsTranscode {
 		writeEmbyError(w, http.StatusNotImplemented, "progressive transcoding is unsupported; use HLS transcoding")
 		return
 	}
 
-	tw, release, err := a.mediaPlane.AdmitMediaHTTP(w, r, principal.User.ID, principal.SessionID)
-	if err != nil {
-		writeMediaPlaneError(w, err)
-		return
-	}
-	defer release()
-
-	// Direct in-process zero-copy delegation (NO HTTP 302 redirect).
-	if err := a.mediaPlane.ServeDirect(r.Context(), tw, r, asset.ID); err != nil {
-		writeMediaPlaneError(w, err)
-	}
+	a.admitAndServeDirect(w, r, principal, asset.ID, "")
 }
 
-// GET/HEAD /emby/Audio/{itemId}/stream, /stream.{ext}, /original, /original.{ext}, and /universal
-func (a *Adapter) handleAudioStream(w http.ResponseWriter, r *http.Request) {
-	streamFile := r.PathValue("streamFile")
-	if streamFile != "stream" &&
-		!strings.HasPrefix(streamFile, "stream.") &&
-		streamFile != "original" &&
-		!strings.HasPrefix(streamFile, "original.") &&
-		streamFile != "universal" {
-		writeEmbyError(w, http.StatusNotFound, "not found")
-		return
-	}
-	if a.catalog == nil || a.mediaPlane == nil {
-		writeEmbyError(w, http.StatusServiceUnavailable, "media service unavailable")
-		return
-	}
-
-	principal, _ := principalFromContext(r.Context())
-	itemID, err := idcodec.ParseFlexibleID(r.PathValue("itemId"))
-	if err != nil {
-		writeEmbyError(w, http.StatusBadRequest, "invalid itemId")
-		return
-	}
-
-	q := r.URL.Query()
-	access := userAccessFromUser(principal.User)
-	asset, err := a.deliveryAsset(r.Context(), access, itemID, queryParam(q, "MediaSourceId"), 0)
-	if err != nil {
-		writeCatalogError(w, err)
-		return
-	}
-	if asset.ID <= 0 {
-		writeEmbyError(w, http.StatusNotFound, "no playable asset found")
-		return
-	}
-	if strings.EqualFold(strings.TrimSpace(queryParam(q, "Static")), "false") {
-		writeEmbyError(w, http.StatusNotImplemented, "progressive transcoding is unsupported; use HLS transcoding")
-		return
-	}
-
+func (a *Adapter) admitAndServeDirect(w http.ResponseWriter, r *http.Request, principal identity.Principal, assetID int64, contentDisposition string) {
 	tw, release, err := a.mediaPlane.AdmitMediaHTTP(w, r, principal.User.ID, principal.SessionID)
 	if err != nil {
 		writeMediaPlaneError(w, err)
@@ -416,7 +362,13 @@ func (a *Adapter) handleAudioStream(w http.ResponseWriter, r *http.Request) {
 	}
 	defer release()
 
-	if err := a.mediaPlane.ServeDirect(r.Context(), tw, r, asset.ID); err != nil {
+	if contentDisposition != "" {
+		w.Header().Set("Content-Disposition", contentDisposition)
+	}
+	if err := a.mediaPlane.ServeDirect(r.Context(), tw, r, assetID); err != nil {
+		if contentDisposition != "" {
+			w.Header().Del("Content-Disposition")
+		}
 		writeMediaPlaneError(w, err)
 	}
 }
@@ -429,10 +381,8 @@ func (a *Adapter) handleDeleteActiveEncodings(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	q := r.URL.Query()
 	targetSessionID := principal.SessionID
-
-	if rawPlaySessionID := strings.TrimSpace(queryParam(q, "PlaySessionId")); rawPlaySessionID != "" {
+	if rawPlaySessionID := strings.TrimSpace(queryParam(r.URL.Query(), "PlaySessionId")); rawPlaySessionID != "" {
 		if parsedID, err := idcodec.ParseFlexibleID(rawPlaySessionID); err == nil && parsedID > 0 {
 			allowed := principal.User.IsAdmin() || parsedID == principal.SessionID
 			if !allowed && a.playstate != nil {
@@ -454,68 +404,54 @@ func (a *Adapter) handleDeleteActiveEncodings(w http.ResponseWriter, r *http.Req
 	w.WriteHeader(http.StatusNoContent)
 }
 
+func extractItemImageBlobKey(sum catalog.ItemSummary, imageType string) (string, bool) {
+	switch imageType {
+	case "primary", "thumb", "logo", "banner", "box", "disc":
+		return sum.PosterBlobKey, true
+	case "backdrop", "art":
+		return sum.BackdropBlobKey, true
+	default:
+		return "", false
+	}
+}
+
+func (a *Adapter) resolveImageTarget(ctx context.Context, access catalog.UserAccess, itemID int64, imageType string) (summary catalog.ItemSummary, blobKey string, supported, isEntity bool, err error) {
+	summary, err = a.resolveItemSummary(ctx, access, itemID)
+	if err == nil {
+		blobKey, supported = extractItemImageBlobKey(summary, imageType)
+		return summary, blobKey, supported, false, nil
+	}
+	if errors.Is(err, catalog.ErrNotFound) {
+		if entity, entErr := a.catalog.GetEntity(ctx, itemID); entErr == nil {
+			supported = imageType == "primary" || imageType == "thumb"
+			return catalog.ItemSummary{}, entity.ImageBlobKey, supported, true, nil
+		}
+	}
+	return catalog.ItemSummary{}, "", false, false, err
+}
+
 // GET/HEAD /emby/Items/{itemId}/Images/{imageType}
 func (a *Adapter) handleItemImage(w http.ResponseWriter, r *http.Request) {
 	if a.catalog == nil || a.mediaPlane == nil {
 		writeEmbyError(w, http.StatusServiceUnavailable, "media service unavailable")
 		return
 	}
-
-	itemID, err := idcodec.ParseFlexibleID(r.PathValue("itemId"))
-	if err != nil {
-		writeEmbyError(w, http.StatusBadRequest, "invalid itemId")
+	itemID, ok := parsePathID(w, r, "itemId", "itemId")
+	if !ok {
 		return
 	}
-
 	imageType := strings.ToLower(strings.TrimSpace(r.PathValue("imageType")))
-	extractBlobKey := func(sum catalog.ItemSummary) (string, bool) {
-		switch imageType {
-		case "primary", "thumb", "logo", "banner", "box", "disc":
-			return sum.PosterBlobKey, true
-		case "backdrop", "art":
-			return sum.BackdropBlobKey, true
-		default:
-			return "", false
-		}
-	}
 
 	if tok := extractEmbyToken(r); tok != "" {
-		if a.identity == nil {
-			writeEmbyError(w, http.StatusServiceUnavailable, "identity service unavailable")
+		p, ok := a.resolveEmbyToken(w, r, tok)
+		if !ok {
 			return
 		}
-		p, err := a.identity.ResolveToken(r.Context(), tok)
+		_, blobKey, supported, _, err := a.resolveImageTarget(r.Context(), userAccessFromUser(p.User), itemID, imageType)
 		if err != nil {
-			if errors.Is(err, identity.ErrDisabled) {
-				writeEmbyError(w, http.StatusForbidden, "user account disabled")
-				return
-			}
-			writeEmbyError(w, http.StatusUnauthorized, "invalid or expired token")
-			return
-		}
-		access := userAccessFromUser(p.User)
-		summary, err := a.resolveItemSummary(r.Context(), access, itemID)
-		if err != nil {
-			if errors.Is(err, catalog.ErrNotFound) {
-				if entity, entErr := a.catalog.GetEntity(r.Context(), itemID); entErr == nil {
-					if imageType != "primary" && imageType != "thumb" {
-						writeEmbyError(w, http.StatusNotFound, "unsupported image type")
-						return
-					}
-					if entity.ImageBlobKey == "" {
-						writeEmbyError(w, http.StatusNotFound, "image not found")
-						return
-					}
-					if err := a.mediaPlane.ServeImage(r.Context(), w, r, parseImageRequest(r, entity.ImageBlobKey)); err != nil {
-						writeMediaPlaneError(w, err)
-					}
-					return
-				}
-			}
 			writeCatalogError(w, err)
 			return
 		}
-		blobKey, supported := extractBlobKey(summary)
 		if !supported {
 			writeEmbyError(w, http.StatusNotFound, "unsupported image type")
 			return
@@ -548,54 +484,14 @@ func (a *Adapter) handleItemImage(w http.ResponseWriter, r *http.Request) {
 
 	// Resolve target blobKey from catalog index (UserID=0 avoids user hydration)
 	// and verify the object-bound HMAC + revocation cache BEFORE any identity DB lookup.
-	var (
-		summary     catalog.ItemSummary
-		blobKey     string
-		supported   bool
-		isEntityImg bool
-	)
-	summary, err = a.resolveItemSummary(r.Context(), catalog.UserAccess{AllLibraries: true}, itemID)
-	if err != nil {
-		if errors.Is(err, catalog.ErrNotFound) {
-			if entity, entErr := a.catalog.GetEntity(r.Context(), itemID); entErr == nil && (imageType == "primary" || imageType == "thumb") && entity.ImageBlobKey != "" {
-				blobKey = entity.ImageBlobKey
-				supported = true
-				isEntityImg = true
-			}
-		}
-		if !isEntityImg {
-			writeEmbyError(w, http.StatusUnauthorized, "invalid or expired ticket")
-			return
-		}
-	} else {
-		blobKey, supported = extractBlobKey(summary)
-	}
-	if !supported || blobKey == "" {
+	summary, blobKey, supported, isEntityImg, err := a.resolveImageTarget(r.Context(), catalog.UserAccess{AllLibraries: true}, itemID, imageType)
+	if err != nil || !supported || blobKey == "" {
 		writeEmbyError(w, http.StatusUnauthorized, "invalid or expired ticket")
 		return
 	}
 
-	claims, err := a.mediaPlane.AuthorizeBlobRequest(r, blobKey)
-	if err != nil {
-		if errors.Is(err, mediaplane.ErrForbidden) {
-			writeEmbyError(w, http.StatusForbidden, "ticket scope mismatch")
-			return
-		}
-		writeEmbyError(w, http.StatusUnauthorized, "invalid or expired ticket")
-		return
-	}
-
-	u, err := a.identity.GetUser(r.Context(), claims.UserID)
-	if err != nil {
-		writeEmbyError(w, http.StatusUnauthorized, "invalid ticket user")
-		return
-	}
-	if u.Disabled {
-		writeEmbyError(w, http.StatusForbidden, "user account disabled")
-		return
-	}
-	if claims.PolicyVersion < u.PolicyVersion {
-		writeEmbyError(w, http.StatusUnauthorized, "stale ticket policy")
+	u, ok := a.authorizeBlobTicketForUser(w, r, blobKey)
+	if !ok {
 		return
 	}
 	if !isEntityImg && !userAccessFromUser(u).AllowsItem(&summary) {
@@ -603,7 +499,6 @@ func (a *Adapter) handleItemImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Direct in-process image/blob delivery via unified mediaplane imaging (NO HTTP 302 redirect).
 	if err := a.mediaPlane.ServeImage(r.Context(), w, r, parseImageRequest(r, blobKey)); err != nil {
 		writeMediaPlaneError(w, err)
 	}
@@ -611,11 +506,8 @@ func (a *Adapter) handleItemImage(w http.ResponseWriter, r *http.Request) {
 
 func (a *Adapter) resolveItemSummary(ctx context.Context, access catalog.UserAccess, itemID int64) (catalog.ItemSummary, error) {
 	summary, err := a.catalog.GetItemSummary(ctx, access, itemID)
-	if err == nil {
-		return summary, nil
-	}
-	if errors.Is(err, catalog.ErrForbidden) {
-		return catalog.ItemSummary{}, err
+	if err == nil || errors.Is(err, catalog.ErrForbidden) {
+		return summary, err
 	}
 	detail, detErr := a.catalog.GetDetailStatic(ctx, access, itemID)
 	if detErr != nil {
@@ -630,16 +522,13 @@ func (a *Adapter) handleItemDownload(w http.ResponseWriter, r *http.Request) {
 		writeEmbyError(w, http.StatusServiceUnavailable, "media service unavailable")
 		return
 	}
-
 	principal, _ := principalFromContext(r.Context())
 	if !principal.User.AllowDownload {
 		writeEmbyError(w, http.StatusForbidden, "content downloading is disabled for this user")
 		return
 	}
-
-	itemID, err := idcodec.ParseFlexibleID(r.PathValue("itemId"))
-	if err != nil {
-		writeEmbyError(w, http.StatusBadRequest, "invalid itemId")
+	itemID, ok := parsePathID(w, r, "itemId", "itemId")
+	if !ok {
 		return
 	}
 
@@ -648,7 +537,6 @@ func (a *Adapter) handleItemDownload(w http.ResponseWriter, r *http.Request) {
 		writeCatalogError(w, err)
 		return
 	}
-
 	if asset.ID <= 0 {
 		writeEmbyError(w, http.StatusNotFound, "no downloadable asset found")
 		return
@@ -656,25 +544,10 @@ func (a *Adapter) handleItemDownload(w http.ResponseWriter, r *http.Request) {
 
 	filename := strings.TrimSpace(path.Base(strings.ReplaceAll(asset.RelPath, "\\", "/")))
 	if filename == "" || filename == "." || filename == "/" {
-		ext := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(asset.Container)), ".")
-		if ext == "" {
-			ext = "bin"
-		}
+		ext := firstNonEmpty(strings.TrimPrefix(strings.ToLower(strings.TrimSpace(asset.Container)), "."), "bin")
 		filename = fmt.Sprintf("item-%d.%s", itemID, ext)
 	}
-	tw, release, err := a.mediaPlane.AdmitMediaHTTP(w, r, principal.User.ID, principal.SessionID)
-	if err != nil {
-		writeMediaPlaneError(w, err)
-		return
-	}
-	defer release()
-
-	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": filename}))
-
-	if err := a.mediaPlane.ServeDirect(r.Context(), tw, r, asset.ID); err != nil {
-		w.Header().Del("Content-Disposition")
-		writeMediaPlaneError(w, err)
-	}
+	a.admitAndServeDirect(w, r, principal, asset.ID, mime.FormatMediaType("attachment", map[string]string{"filename": filename}))
 }
 
 // GET/HEAD /emby/Videos/{itemId}/Trickplay/{width}/{index}.bif
@@ -686,41 +559,26 @@ func (a *Adapter) handleTrickplayBIF(w http.ResponseWriter, r *http.Request) {
 		writeEmbyError(w, http.StatusServiceUnavailable, "media service unavailable")
 		return
 	}
-
 	if rawWidth := strings.TrimSpace(r.PathValue("width")); rawWidth != "" {
-		wVal, err := strconv.Atoi(rawWidth)
-		if err != nil || wVal <= 0 {
+		if wVal, err := strconv.Atoi(rawWidth); err != nil || wVal <= 0 {
 			writeEmbyError(w, http.StatusBadRequest, "invalid trickplay width")
 			return
 		}
 	}
-	if bifFile := strings.ToLower(strings.TrimSpace(r.PathValue("bifFile"))); bifFile != "" {
-		if !strings.HasSuffix(bifFile, ".bif") {
-			writeEmbyError(w, http.StatusNotFound, "not found")
-			return
-		}
+	if bifFile := strings.ToLower(strings.TrimSpace(r.PathValue("bifFile"))); bifFile != "" && !strings.HasSuffix(bifFile, ".bif") {
+		writeEmbyError(w, http.StatusNotFound, "not found")
+		return
 	}
-
-	itemID, err := idcodec.ParseFlexibleID(r.PathValue("itemId"))
-	if err != nil {
-		writeEmbyError(w, http.StatusBadRequest, "invalid itemId")
+	itemID, ok := parsePathID(w, r, "itemId", "itemId")
+	if !ok {
 		return
 	}
 
 	var access catalog.UserAccess
 	var requiredID int64
 	if tok := extractEmbyToken(r); tok != "" {
-		if a.identity == nil {
-			writeEmbyError(w, http.StatusServiceUnavailable, "identity service unavailable")
-			return
-		}
-		p, err := a.identity.ResolveToken(r.Context(), tok)
-		if err != nil {
-			if errors.Is(err, identity.ErrDisabled) {
-				writeEmbyError(w, http.StatusForbidden, "user account disabled")
-				return
-			}
-			writeEmbyError(w, http.StatusUnauthorized, "invalid or expired token")
+		p, ok := a.resolveEmbyToken(w, r, tok)
+		if !ok {
 			return
 		}
 		access = userAccessFromUser(p.User)
@@ -733,26 +591,13 @@ func (a *Adapter) handleTrickplayBIF(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			if errors.Is(err, mediaplane.ErrForbidden) {
 				writeEmbyError(w, http.StatusForbidden, "ticket scope mismatch")
-				return
+			} else {
+				writeEmbyError(w, http.StatusUnauthorized, "invalid or expired ticket")
 			}
-			writeEmbyError(w, http.StatusUnauthorized, "invalid or expired ticket")
 			return
 		}
-		if claims.UserID <= 0 {
-			writeEmbyError(w, http.StatusUnauthorized, "invalid ticket user")
-			return
-		}
-		u, err := a.identity.GetUser(r.Context(), claims.UserID)
-		if err != nil {
-			writeEmbyError(w, http.StatusUnauthorized, "invalid ticket user")
-			return
-		}
-		if u.Disabled {
-			writeEmbyError(w, http.StatusForbidden, "user account disabled")
-			return
-		}
-		if claims.PolicyVersion > 0 && claims.PolicyVersion < u.PolicyVersion {
-			writeEmbyError(w, http.StatusUnauthorized, "stale ticket policy")
+		u, ok := a.verifyTicketUser(w, r, claims.UserID, claims.PolicyVersion, true)
+		if !ok {
 			return
 		}
 		access = userAccessFromUser(u)
