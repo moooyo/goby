@@ -66,23 +66,6 @@ export interface DetectedMseEngine {
 
 export type NativeFallbackDetail = MseFallbackDetail;
 
-type TimelineManifestDTO = NativeStreamManifestDTO & {
-  readonly preroll_ms?: number;
-  readonly segment_count?: number;
-};
-
-type TimelineTrackDTO = NativeStreamTrackDTO & {
-  readonly timestamp_offset_ms?: number;
-};
-
-type TimelineVideoVariantDTO = NativeStreamVideoVariantDTO & {
-  readonly timestamp_offset_ms?: number;
-};
-
-type TimelineAudioTrackDTO = NativeStreamAudioTrackDTO & {
-  readonly timestamp_offset_ms?: number;
-};
-
 export interface NativeMediaFramePlayerOptions {
   video: HTMLVideoElement;
   manifest: NativeStreamManifestDTO;
@@ -144,9 +127,8 @@ export function detectNativeMseEngine(
 
 interface TrackPipeline {
   readonly kind: TrackKind;
-  track: TimelineTrackDTO;
+  track: NativeStreamTrackDTO;
   readonly queue: SourceBufferQueue;
-  initSent: boolean;
   knownSegCount: number | null;
   lastCompletedSegEndMs: number | null;
   abortController: AbortController | null;
@@ -165,7 +147,7 @@ interface TrackPipeline {
  */
 export class NativeMediaFramePlayer {
   private readonly video: HTMLVideoElement;
-  private readonly manifest: TimelineManifestDTO;
+  private readonly manifest: NativeStreamManifestDTO;
   private readonly resolveUrl: (rawPath: string) => string;
   private readonly startSec: number;
   private readonly parallelDownloads: number;
@@ -185,9 +167,9 @@ export class NativeMediaFramePlayer {
   private readonly usesPooledWasmAudio: boolean;
   private readonly engine: DetectedMseEngine;
 
-  private readonly videoVariants: TimelineVideoVariantDTO[];
-  private readonly audioTracks: TimelineAudioTrackDTO[];
-  private readonly initialAudioTrack: TimelineTrackDTO | undefined;
+  private readonly videoVariants: NativeStreamVideoVariantDTO[];
+  private readonly audioTracks: NativeStreamAudioTrackDTO[];
+  private readonly initialAudioTrack: NativeStreamTrackDTO | undefined;
   private readonly abr = new ThroughputAbrController();
   private readonly fetchStore = new SegmentFetchStore();
   private readonly budget: BufferBudget;
@@ -204,7 +186,7 @@ export class NativeMediaFramePlayer {
 
   constructor(opts: NativeMediaFramePlayerOptions, engine: DetectedMseEngine) {
     this.video = opts.video;
-    this.manifest = opts.manifest as TimelineManifestDTO;
+    this.manifest = opts.manifest;
     this.resolveUrl = opts.resolveUrl;
     this.startSec = Math.max(0, opts.startSec ?? 0);
     this.parallelDownloads = opts.parallelDownloads ?? 1;
@@ -235,10 +217,10 @@ export class NativeMediaFramePlayer {
       rapidSeekDebounceMs: this.rapidSeekDebounceMs,
     });
 
-    this.videoVariants = ((opts.manifest.video_variants ?? []) as TimelineVideoVariantDTO[]).filter(
+    this.videoVariants = (opts.manifest.video_variants ?? []).filter(
       (v) => engine.ctor.isTypeSupported(trackMimeType('video', v.codec)),
     );
-    this.audioTracks = ((opts.manifest.audio_tracks ?? []) as TimelineAudioTrackDTO[]).filter(
+    this.audioTracks = (opts.manifest.audio_tracks ?? []).filter(
       (a) => engine.ctor.isTypeSupported(trackMimeType('audio', a.codec)),
     );
     const requestedAudio =
@@ -258,7 +240,7 @@ export class NativeMediaFramePlayer {
           channels: requestedAudio.channels,
           timestamp_offset_ms: requestedAudio.timestamp_offset_ms,
         }
-      : (opts.manifest.audio as TimelineTrackDTO | undefined);
+      : opts.manifest.audio;
 
     this.fsm = createInitialMseFsmState({
       hasVideo: Boolean(this.manifest.video),
@@ -286,17 +268,16 @@ export class NativeMediaFramePlayer {
       onForwardEvictionStarted: (queue) => {
         const tp = this.tracks.find((t) => t.queue === queue);
         if (!tp) return;
-        this.dispatch({ type: 'TRACK_ABORT_FOR_EVICTION', track: tp.kind });
+        this.dispatch({
+          type: 'TRACK_ABORT_FOR_EVICTION',
+          track: tp.kind,
+          resetInit: tp.queue.hasPendingInitOrChangeType(),
+        });
       },
       onForwardEvictionRewind: (queue, cutoffSec) => {
         const tp = this.tracks.find((t) => t.queue === queue);
         if (!tp) return;
-        this.dispatch({
-          type: 'TRACK_RESUME',
-          track: tp.kind,
-          startSec: cutoffSec,
-          mode: 'rewind',
-        });
+        this.dispatchTrackResume(tp, cutoffSec, 'rewind');
       },
       onAfterUpdateEnd: (queue) => {
         if (this.seekCoordinator.isStallPendingGapCheck()) {
@@ -642,8 +623,8 @@ export class NativeMediaFramePlayer {
     kind: TrackKind,
     variantIdx: number | undefined,
     audioTrackIdx: number | undefined,
-    fallback: TimelineTrackDTO,
-  ): TimelineTrackDTO {
+    fallback: NativeStreamTrackDTO,
+  ): NativeStreamTrackDTO {
     if (kind === 'video' && variantIdx !== undefined) {
       const variant = this.videoVariants[variantIdx];
       if (variant) {
@@ -801,7 +782,7 @@ export class NativeMediaFramePlayer {
     return Math.max(0, Math.round(Math.max(0, elementSec - this.leadSec) * 1000));
   }
 
-  private trackTimestampOffsetSec(track: TimelineTrackDTO): number {
+  private trackTimestampOffsetSec(track: NativeStreamTrackDTO): number {
     const raw = track.timestamp_offset_ms;
     return typeof raw === 'number' && Number.isFinite(raw) ? raw / 1000 : 0;
   }
@@ -891,12 +872,7 @@ export class NativeMediaFramePlayer {
           supplyCursorSec === null ||
           Math.abs(supplyCursorSec - nowSec) > 0.5
         ) {
-          this.dispatch({
-            type: 'TRACK_RESUME',
-            track: tp.kind,
-            startSec: nowSec,
-            mode: 'resume',
-          });
+          this.dispatchTrackResume(tp, nowSec, 'resume');
         } else {
           tp.queue.wakeBackpressure();
           tp.queue.drain();
@@ -913,12 +889,7 @@ export class NativeMediaFramePlayer {
         !pumpActive ||
         (supplyCursorSec !== null && supplyCursorSec > span.end + 0.5)
       ) {
-        this.dispatch({
-          type: 'TRACK_RESUME',
-          track: tp.kind,
-          startSec: span.end,
-          mode: 'resume',
-        });
+        this.dispatchTrackResume(tp, span.end, 'resume');
       } else {
         tp.queue.wakeBackpressure();
         tp.queue.drain();
@@ -938,9 +909,7 @@ export class NativeMediaFramePlayer {
       }
       this.tracks = [];
       if (this.manifest.video) {
-        this.tracks.push(
-          this.createTrackPipeline('video', this.manifest.video as TimelineTrackDTO),
-        );
+        this.tracks.push(this.createTrackPipeline('video', this.manifest.video));
       }
       if (this.initialAudioTrack) {
         this.tracks.push(this.createTrackPipeline('audio', this.initialAudioTrack));
@@ -969,7 +938,7 @@ export class NativeMediaFramePlayer {
     this.dispatch({ type: 'SOURCE_OPEN' });
   };
 
-  private createTrackPipeline(kind: TrackKind, track: TimelineTrackDTO): TrackPipeline {
+  private createTrackPipeline(kind: TrackKind, track: NativeStreamTrackDTO): TrackPipeline {
     const mimeType = trackMimeType(kind, track.codec);
     const sb = this.mediaSource!.addSourceBuffer(mimeType);
     const queue = new SourceBufferQueue({
@@ -984,12 +953,25 @@ export class NativeMediaFramePlayer {
       kind,
       track,
       queue,
-      initSent: false,
       knownSegCount: null,
       lastCompletedSegEndMs: null,
       abortController: null,
       streamingPromise: null,
     };
+  }
+
+  private dispatchTrackResume(
+    tp: TrackPipeline,
+    startSec: number,
+    mode: 'resume' | 'rewind',
+  ): void {
+    this.dispatch({
+      type: 'TRACK_RESUME',
+      track: tp.kind,
+      startSec,
+      mode,
+      resetInit: tp.queue.hasPendingInitOrChangeType(),
+    });
   }
 
   private handleVideoSeeking = (): void => {
@@ -1024,12 +1006,7 @@ export class NativeMediaFramePlayer {
       const span = findContiguousBufferedRange(br, targetSec);
       if (!span) {
         if (!pumpActive && !eosReceived) {
-          this.dispatch({
-            type: 'TRACK_RESUME',
-            track: tp.kind,
-            startSec: targetSec,
-            mode: 'resume',
-          });
+          this.dispatchTrackResume(tp, targetSec, 'resume');
         }
         continue;
       }
@@ -1056,12 +1033,7 @@ export class NativeMediaFramePlayer {
         continue;
       }
 
-      this.dispatch({
-        type: 'TRACK_RESUME',
-        track: tp.kind,
-        startSec: span.end,
-        mode: 'resume',
-      });
+      this.dispatchTrackResume(tp, span.end, 'resume');
     }
   }
 
@@ -1088,7 +1060,6 @@ export class NativeMediaFramePlayer {
       nextTimestampOffsetSec: this.trackTimestampOffsetSec(tp.track),
       appendWindowEndSec: this.elementDurationSec > 0 ? this.elementDurationSec : null,
     });
-    tp.initSent = tp.queue.hasInitAppended();
 
     this.launchSegmentPump(tp, fromMs, epoch);
   }
@@ -1103,7 +1074,7 @@ export class NativeMediaFramePlayer {
 
   private restartSingleTrack(
     tp: TrackPipeline,
-    nextTrack: TimelineTrackDTO,
+    nextTrack: NativeStreamTrackDTO,
     nextMimeType: string,
     fromMs: number,
     removeForwardFromSec: number | null,
@@ -1116,7 +1087,6 @@ export class NativeMediaFramePlayer {
       nextTrack.segment_url_template !== tp.track.segment_url_template ||
       this.trackTimestampOffsetSec(nextTrack) !== this.trackTimestampOffsetSec(tp.track);
     tp.abortController?.abort();
-    tp.initSent = false;
     if (trackChanged) {
       tp.knownSegCount = null;
       tp.lastCompletedSegEndMs = null;
@@ -1142,7 +1112,6 @@ export class NativeMediaFramePlayer {
     epoch: number,
   ): void {
     const targetSec = tp.queue.prepareForRewind(rewindSec);
-    tp.initSent = tp.queue.hasInitAppended();
     const fromMs = this.elementSecToLogicalMs(targetSec);
     this.launchSegmentPump(tp, fromMs, epoch);
   }
@@ -1160,9 +1129,9 @@ export class NativeMediaFramePlayer {
       store: this.fetchStore,
       resolveUrl: this.resolveUrl,
       isActive,
-      isInitSent: () => tp.initSent,
+      isInitSent: () => this.fsm.tracks[tp.kind].initAppended,
       markInitSent: () => {
-        tp.initSent = true;
+        // Authoritative init state is updated in the FSM via TRACK_INIT_APPENDED on enqueueAppend.
       },
       waitForBufferBudget: (sig) => tp.queue.waitForBudget(() => !isActive(), sig),
       waitForQueueHeadroom: (sig) =>

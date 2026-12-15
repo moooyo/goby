@@ -88,9 +88,7 @@ const dummyJassubRuntime = async (): Promise<JassubRuntimeBundle> => ({
   },
   assets: {
     workerUrl: '/worker.js',
-    wasmUrl: '/jassub.wasm',
     modernWasmUrl: '/jassub-modern.wasm',
-    wasmWorkerUrl: '/jassub-worker.js',
     modernWasmWorkerUrl: '/jassub-modern-worker.js',
     defaultFontUrl: '/default.woff2',
   },

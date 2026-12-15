@@ -202,7 +202,7 @@ test('SourceBufferQueue serializes queued abort, disjoint remove, forward remove
   await new Promise((r) => setTimeout(r, 25));
 
   assert.equal(queue.getMimeType(), 'video/mp4; codecs="hvc1.1.6.L120.B0"');
-  assert.equal(queue.hasInitAppended(), true);
+  assert.equal(queue.hasPendingInitOrChangeType(), false);
   assert.equal(queue.isIdle(), true);
   assert.deepEqual(sb.log, [
     'abort',

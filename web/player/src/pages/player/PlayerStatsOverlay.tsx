@@ -1,35 +1,38 @@
 import { memo, useEffect, useState, type RefObject } from 'react';
-import type { PlaybackSessionResponse } from '../../lib/api.ts';
 import {
   probeVideoHardwareDecode,
   type HardwareDecodeReport,
 } from '../../lib/hardwareDecode.ts';
-import type { DownloadMeter } from '../../lib/downloadMeter.ts';
 import { collectPlaybackStats, type PlaybackStatsSnapshot } from '../../lib/playerStats.ts';
 import { Icon } from '../../components/Icons';
+import { shallowEqual, usePlayerController, usePlayerSelector } from './playerContext.tsx';
 import { blurOnPointerClick } from './types.ts';
 
 export interface PlayerStatsOverlayProps {
-  readonly meter: DownloadMeter;
   readonly open: boolean;
   readonly videoRef: RefObject<HTMLVideoElement | null>;
-  readonly session: PlaybackSessionResponse | null;
-  readonly selectedAudioIdx: number | undefined;
-  readonly selectedSubIdx: number;
-  readonly activeBitrateBps?: number;
   readonly onClose: () => void;
 }
 
 export const PlayerStatsOverlay = memo(function PlayerStatsOverlay({
   open,
-  meter,
   videoRef,
-  session,
-  selectedAudioIdx,
-  selectedSubIdx,
-  activeBitrateBps,
   onClose,
 }: PlayerStatsOverlayProps) {
+  const controller = usePlayerController();
+  const meter = controller.getDownloadMeter();
+  const { session, selectedAudioIdx, selectedSubIdx, activeBitrateBps } = usePlayerSelector(
+    (s) => ({
+      session: s.session,
+      selectedAudioIdx: s.selectedAudioIdx,
+      selectedSubIdx: s.selectedSubIdx,
+      activeBitrateBps:
+        s.activeHlsLevelIdx >= 0
+          ? s.hlsLevels.find((l) => l.index === s.activeHlsLevelIdx)?.bitrate
+          : undefined,
+    }),
+    shallowEqual,
+  );
   const [stats, setStats] = useState<PlaybackStatsSnapshot | null>(null);
   const [hwReport, setHwReport] = useState<HardwareDecodeReport | null>(null);
 

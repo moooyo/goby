@@ -1,10 +1,15 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { api, type PlaybackSessionResponse } from '../lib/api.ts';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react';
+import { api } from '../lib/api.ts';
 import { formatSubtitleLabel, secondsToMs } from '../lib/format.ts';
-import { DEFAULT_USER_PREFS } from '../lib/preferences.ts';
+import { DEFAULT_USER_PREFS, type UserPlaybackPrefs } from '../lib/preferences.ts';
 import { formatVideoFitLabel, formatVideoFitShortBadge } from '../lib/videoFit.ts';
 import { Icon, type IconName } from '../components/Icons';
-import type { PlaybackClock } from './player/playbackClock.ts';
+import {
+  PlayerControllerProvider,
+  shallowEqual,
+  usePlayerController,
+  usePlayerSelector,
+} from './player/playerContext.tsx';
 import type { PlayerPageProps, ScrubPreviewState } from './player/types.ts';
 import { useLocalSubtitleDrop } from './player/useLocalSubtitleDrop.ts';
 import { useMediaSession } from './player/useMediaSession.ts';
@@ -24,22 +29,21 @@ import { PlayerOverlays } from './player/PlayerOverlays.tsx';
 import { PlayerStatsOverlay } from './player/PlayerStatsOverlay.tsx';
 import { PlayerTopBar } from './player/PlayerTopBar.tsx';
 
-const SecondarySubtitleOverlay = memo(function SecondarySubtitleOverlay({
-  session,
-  secondarySubIdx,
-  playbackClock,
-  subtitleOffsetMs,
-}: {
-  session: PlaybackSessionResponse | null;
-  secondarySubIdx: number;
-  playbackClock: PlaybackClock;
-  subtitleOffsetMs: number;
-}) {
+const SecondarySubtitleOverlay = memo(function SecondarySubtitleOverlay() {
+  const controller = usePlayerController();
+  const { session, secondarySubIdx, subtitleOffsetMs } = usePlayerSelector(
+    (s) => ({
+      session: s.session,
+      secondarySubIdx: s.secondarySubIdx,
+      subtitleOffsetMs: s.subtitleOffsetMs,
+    }),
+    shallowEqual,
+  );
   const lines = useSecondarySubtitle({
     session,
     secondarySubIdx,
-    playbackClock,
-    subtitleOffsetMs,
+    playbackClock: controller.playbackClock,
+    subtitleOffsetMs: subtitleOffsetMs - (session?.source_start_ms ?? 0),
   });
   if (lines.length === 0) return null;
   return (
@@ -65,9 +69,101 @@ export function PlayerPage({
   onStateChanged,
   onNotify,
 }: PlayerPageProps) {
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const resetScrubRef = useRef<() => void>(() => undefined);
+
+  const pipSupported =
+    typeof document !== 'undefined' &&
+    (Boolean(document.pictureInPictureEnabled) ||
+      Boolean(
+        (window as unknown as { documentPictureInPicture?: unknown }).documentPictureInPicture,
+      ));
+
+  const subtitlePrefs = useSubtitlePrefs({ prefs, onUpdatePrefs });
+
+  const handleAssetReset = useCallback(() => {
+    resetScrubRef.current();
+  }, []);
+
+  const { controller } = usePlaybackEngine({
+    itemId,
+    assetId,
+    versionId,
+    restart,
+    prefs,
+    videoRef,
+    pipSupported,
+    flushDebouncedPrefs: subtitlePrefs.flushDebouncedPrefs,
+    onStateChanged,
+    onAssetReset: handleAssetReset,
+  });
+
+  return (
+    <PlayerControllerProvider controller={controller}>
+      <PlayerPageBody
+        itemId={itemId}
+        assetId={assetId}
+        versionId={versionId}
+        restart={restart}
+        prefs={prefs}
+        videoRef={videoRef}
+        resetScrubRef={resetScrubRef}
+        pipSupported={pipSupported}
+        subtitlePrefs={subtitlePrefs}
+        onUpdatePrefs={onUpdatePrefs}
+        onExit={onExit}
+        onPlayItem={onPlayItem}
+        onNotify={onNotify}
+      />
+    </PlayerControllerProvider>
+  );
+}
+
+interface PlayerPageBodyProps {
+  itemId: number;
+  assetId?: number;
+  versionId?: number;
+  restart: boolean;
+  prefs: UserPlaybackPrefs;
+  videoRef: RefObject<HTMLVideoElement | null>;
+  resetScrubRef: RefObject<() => void>;
+  pipSupported: boolean;
+  subtitlePrefs: {
+    subFontScale: number;
+    subBgOpacity: number;
+    subBottomOffset: number;
+    subBrightness: number;
+    flushDebouncedPrefs: () => void;
+    handleInlineSubFontScale: (next: number) => void;
+    handleInlineSubBgOpacity: (next: number) => void;
+    handleInlineSubBottomOffset: (next: number) => void;
+    handleInlineSubBrightness: (next: number) => void;
+    playerStageStyle: CSSProperties;
+  };
+  onUpdatePrefs?: PlayerPageProps['onUpdatePrefs'];
+  onExit: PlayerPageProps['onExit'];
+  onPlayItem?: PlayerPageProps['onPlayItem'];
+  onNotify: PlayerPageProps['onNotify'];
+}
+
+function PlayerPageBody({
+  itemId,
+  assetId,
+  versionId,
+  restart,
+  prefs,
+  videoRef,
+  resetScrubRef,
+  pipSupported,
+  subtitlePrefs,
+  onUpdatePrefs,
+  onExit,
+  onPlayItem,
+  onNotify,
+}: PlayerPageBodyProps) {
+  const controller = usePlayerController();
   const stageRef = useRef<HTMLDivElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
-  const videoRef = useRef<HTMLVideoElement>(null);
   const assContainerRef = useRef<HTMLDivElement>(null);
   const pgsCanvasRef = useRef<HTMLCanvasElement>(null);
   const scrubberTrackRef = useRef<HTMLDivElement>(null);
@@ -86,6 +182,11 @@ export function PlayerPage({
   const [showSubTune, setShowSubTune] = useState(false);
   const [scrubPreview, setScrubPreview] = useState<ScrubPreviewState | null>(null);
   const [scrubbingMs, setScrubbingMs] = useState<number | null>(null);
+
+  resetScrubRef.current = () => {
+    setScrubbingMs(null);
+    setScrubPreview(null);
+  };
 
   const flashHudRef = useRef<(label: string, icon?: IconName) => void>(() => undefined);
   const {
@@ -113,13 +214,6 @@ export function PlayerPage({
     setScrubbingMs(null);
   }
 
-  const pipSupported =
-    typeof document !== 'undefined' &&
-    (Boolean(document.pictureInPictureEnabled) ||
-      Boolean(
-        (window as unknown as { documentPictureInPicture?: unknown }).documentPictureInPicture,
-      ));
-
   const {
     subFontScale,
     subBgOpacity,
@@ -131,26 +225,11 @@ export function PlayerPage({
     handleInlineSubBottomOffset,
     handleInlineSubBrightness,
     playerStageStyle,
-  } = useSubtitlePrefs({ prefs, onUpdatePrefs });
+  } = subtitlePrefs;
 
-  const handleAssetReset = useCallback(() => {
-    setScrubbingMs(null);
-    setScrubPreview(null);
-  }, []);
-
-  const { controller, state, meter } = usePlaybackEngine({
-    itemId,
-    assetId,
-    versionId,
-    restart,
-    prefs,
-    videoRef,
-    pipSupported,
-    flushDebouncedPrefs,
-    onStateChanged,
-    onAssetReset: handleAssetReset,
-  });
-
+  // Fine-grained page-level slice: excludes high-frequency / leaf-only fields
+  // (volume, muted, buffering, isPip, seriesEpisodes) so leaf mutations never
+  // re-render the page shell or unrelated siblings.
   const {
     item,
     session,
@@ -158,23 +237,35 @@ export function PlayerPage({
     error,
     previousEpisode,
     nextEpisode,
-    seriesEpisodes,
-    hlsLevels,
-    activeHlsLevelIdx,
-    selectedAudioIdx,
+    hasMultipleEpisodes,
     selectedSubIdx,
     secondarySubIdx,
     subtitleOffsetMs,
     paused,
-    buffering,
     ended,
-    isPip,
     durationMs,
-    volume,
-    muted,
     playbackRate,
     bifReadyNonce,
-  } = state;
+  } = usePlayerSelector(
+    (s) => ({
+      item: s.item,
+      session: s.session,
+      loading: s.loading,
+      error: s.error,
+      previousEpisode: s.previousEpisode,
+      nextEpisode: s.nextEpisode,
+      hasMultipleEpisodes: s.seriesEpisodes.length > 1,
+      selectedSubIdx: s.selectedSubIdx,
+      secondarySubIdx: s.secondarySubIdx,
+      subtitleOffsetMs: s.subtitleOffsetMs,
+      paused: s.paused,
+      ended: s.ended,
+      durationMs: s.durationMs,
+      playbackRate: s.playbackRate,
+      bifReadyNonce: s.bifReadyNonce,
+    }),
+    shallowEqual,
+  );
 
   const { playbackClock, scrubTracker } = controller;
 
@@ -303,8 +394,6 @@ export function PlayerPage({
     handleAudioChange,
     handleQualityChange,
   } = usePlayerTracksAndQuality({
-    controller,
-    state,
     setLocalSubtitle,
     setShowSubTune,
     flashHud,
@@ -357,7 +446,7 @@ export function PlayerPage({
     onPlayItem(previousEpisode.id, false);
   }, [previousEpisode, onPlayItem, flushDebouncedPrefs, controller]);
 
-  const hasEpisodes = Boolean(seriesEpisodes.length > 1 && onPlayItem);
+  const hasEpisodes = Boolean(hasMultipleEpisodes && onPlayItem);
 
   const handleSelectEpisodeFromDrawer = useCallback(
     (episodeId: number) => {
@@ -530,14 +619,6 @@ export function PlayerPage({
     [updateVolume],
   );
 
-  const activeBitrateBps = useMemo(
-    () =>
-      activeHlsLevelIdx >= 0
-        ? hlsLevels.find((l) => l.index === activeHlsLevelIdx)?.bitrate
-        : undefined,
-    [activeHlsLevelIdx, hlsLevels],
-  );
-
   return (
     <div
       className={`player-shell ${isChromeHidden ? 'player-shell--idle' : ''}`}
@@ -647,30 +728,18 @@ export function PlayerPage({
           data-subtitle-layer="bitmap"
           aria-hidden="true"
         />
-        <SecondarySubtitleOverlay
-          session={session}
-          secondarySubIdx={secondarySubIdx}
-          playbackClock={playbackClock}
-          subtitleOffsetMs={subtitleOffsetMs - (session?.source_start_ms ?? 0)}
-        />
+        <SecondarySubtitleOverlay />
 
         <PlayerOverlays
           hudFeedback={hudFeedback}
-          loading={loading}
-          buffering={buffering}
-          error={error}
-          onRetry={controller.retry}
           onExit={handleExit}
           activeMarker={activeMarker}
           onSkipActiveMarker={triggerSkipActiveMarker}
           undoAutoSkip={undoAutoSkip}
           onUndoAutoSkip={handleUndoAutoSkip}
           upNextVisible={upNextVisible}
-          nextEpisode={nextEpisode}
           nextEpisodeThumbUrl={nextEpisodeThumbUrl}
           autoPlayNext={autoPlayNext}
-          paused={paused}
-          ended={ended}
           upNextCountdown={upNextCountdown}
           upNextProgressPct={upNextProgressPct}
           onPlayNextEpisode={handlePlayNextEpisode}
@@ -680,26 +749,18 @@ export function PlayerPage({
           onCloseShortcuts={handleCloseShortcuts}
           showMobileSheet={showMobileSheet}
           onCloseMobileSheet={handleCloseMobileSheet}
-          session={session}
           qualityOptions={qualityOptions}
           activeQualityOptionId={activeQualityOptionId}
           onQualityChange={handleQualityChange}
-          selectedAudioIdx={selectedAudioIdx}
           onAudioChange={handleAudioChange}
-          selectedSubIdx={selectedSubIdx}
           onSubtitleChange={handleSubtitleChange}
-          secondarySubIdx={secondarySubIdx}
           secondarySubCandidates={secondarySubCandidates}
-          onSecondarySubtitleChange={controller.setSecondarySubtitleTrack}
           hasLocalSubtitle={localSubtitle !== null}
           onPickLocalSubtitle={pickLocalSubtitle}
           nightAudioActive={nightAudioMode === 'night'}
           onToggleNightAudio={toggleNightAudio}
           videoFitLabel={formatVideoFitLabel(videoFit)}
           onCycleVideoFit={cycleVideoFit}
-          subtitleOffsetMs={subtitleOffsetMs}
-          onAdjustSubtitleOffsetMs={controller.adjustSubtitleOffsetMs}
-          onResetSubtitleOffsetMs={controller.resetSubtitleOffsetMs}
           canUpdatePrefs={Boolean(onUpdatePrefs)}
           subFontScale={subFontScale}
           subBgOpacity={subBgOpacity}
@@ -709,13 +770,11 @@ export function PlayerPage({
           onSubBgOpacityChange={handleInlineSubBgOpacity}
           onSubBottomOffsetChange={handleInlineSubBottomOffset}
           onSubBrightnessChange={handleInlineSubBrightness}
-          playbackRate={playbackRate}
           onPlaybackRateChange={handlePlaybackRateSelect}
           chapters={chapters}
           activeChapter={activeChapter}
           onSelectChapter={seekToMs}
           pipSupported={pipSupported}
-          isPip={isPip}
           onTogglePip={togglePip}
         />
 
@@ -743,28 +802,19 @@ export function PlayerPage({
         <PlayerEpisodeDrawer
           open={showEpisodes}
           currentItemId={itemId}
-          currentSeasonNum={item?.group_num}
-          episodes={seriesEpisodes}
           onSelectEpisode={handleSelectEpisodeFromDrawer}
           onClose={handleCloseEpisodes}
         />
 
         <PlayerStatsOverlay
-          meter={meter}
           open={showStats}
           videoRef={videoRef}
-          session={session}
-          selectedAudioIdx={selectedAudioIdx}
-          selectedSubIdx={selectedSubIdx}
-          activeBitrateBps={activeBitrateBps}
           onClose={handleCloseStats}
         />
       </div>
 
       <PlayerTopBar
         itemId={itemId}
-        item={item}
-        session={session}
         activeHeightBadge={activeHeightBadge}
         wasmAudioActive={wasmAudioActive}
         nightAudioActive={nightAudioMode === 'night'}
@@ -789,42 +839,28 @@ export function PlayerPage({
       />
 
       <PlayerControlsBar
-        meter={meter}
-        buffering={buffering}
         scrubberTrackRef={scrubberTrackRef}
         subTuneAnchorRef={subTuneAnchorRef}
         videoRef={videoRef}
-        playbackClock={playbackClock}
         scrubbingMs={scrubbingMs}
         isChromeHidden={isChromeHidden}
         isFullscreen={isFullscreen}
-        durationMs={durationMs}
         effectiveDurationMs={effectiveDurationMs}
         scrubPreview={scrubPreview}
         chapters={chapters}
         activeChapter={activeChapter}
-        paused={paused}
-        muted={muted}
-        volume={volume}
-        session={session}
         qualityOptions={qualityOptions}
         activeQualityOptionId={activeQualityOptionId}
-        selectedAudioIdx={selectedAudioIdx}
-        selectedSubIdx={selectedSubIdx}
-        secondarySubIdx={secondarySubIdx}
         secondarySubCandidates={secondarySubCandidates}
         hasLocalSubtitle={localSubtitle !== null}
         showSubTune={showSubTune}
-        subtitleOffsetMs={subtitleOffsetMs}
         canUpdatePrefs={Boolean(onUpdatePrefs)}
         subFontScale={subFontScale}
         subBgOpacity={subBgOpacity}
         subBottomOffset={subBottomOffset}
         subBrightness={subBrightness}
-        playbackRate={playbackRate}
         showMobileSheet={showMobileSheet}
         pipSupported={pipSupported}
-        isPip={isPip}
         onHoverChange={setHoveringControls}
         onFocusChange={setControlsFocused}
         onWakeChrome={wakeChrome}
@@ -842,11 +878,8 @@ export function PlayerPage({
         onQualityChange={handleQualityChange}
         onAudioChange={handleAudioChange}
         onSubtitleChange={handleSubtitleChange}
-        onSecondarySubtitleChange={controller.setSecondarySubtitleTrack}
         onToggleSubTune={handleToggleSubTune}
         onCloseSubTune={handleCloseSubTune}
-        onAdjustSubtitleOffsetMs={controller.adjustSubtitleOffsetMs}
-        onResetSubtitleOffsetMs={controller.resetSubtitleOffsetMs}
         onSubFontScaleChange={handleInlineSubFontScale}
         onSubBgOpacityChange={handleInlineSubBgOpacity}
         onSubBottomOffsetChange={handleInlineSubBottomOffset}

@@ -12,6 +12,7 @@ import type {
 import type { LocalPlaybackPrefs } from '../../lib/preferences.ts';
 import { DEFAULT_USER_PREFS } from '../../lib/preferences.ts';
 import type { QualityOption } from '../../lib/quality.ts';
+import { computeMemoizedSelection, shallowEqual, type SelectorCache } from './playerSelector.ts';
 import type { TrackMemoryEntry } from '../../lib/trackMemory.ts';
 import {
   createDefaultPlaybackAdapter,
@@ -921,6 +922,51 @@ test('PlayerController applies late series track memory only when user has not m
 
   controller.dispose();
 });
+
+test('computeMemoizedSelection + shallowEqual stabilize slices across unrelated PlayerState mutations', () => {
+  const { controller } = createHarness();
+  const cache: SelectorCache<{ paused: boolean; subtitleOffsetMs: number }> = {
+    hasValue: false,
+    state: null,
+    value: { paused: true, subtitleOffsetMs: 0 },
+    selector: null,
+  };
+  const selectTransport = (s: ReturnType<typeof controller.getSnapshot>) => ({
+    paused: s.paused,
+    subtitleOffsetMs: s.subtitleOffsetMs,
+  });
+
+  const snap1 = computeMemoizedSelection(
+    cache,
+    controller.getSnapshot(),
+    selectTransport,
+    shallowEqual,
+  );
+  // Mutate unrelated fields (volume, muted, pip): selected slice reference must stay identical.
+  controller.setVolume(0.4);
+  controller.setPip(true);
+  const snap2 = computeMemoizedSelection(
+    cache,
+    controller.getSnapshot(),
+    selectTransport,
+    shallowEqual,
+  );
+  assert.strictEqual(snap2, snap1);
+
+  // Mutate subscribed field (subtitleOffsetMs): new reference returned with updated value.
+  controller.setSubtitleOffsetMs(250);
+  const snap3 = computeMemoizedSelection(
+    cache,
+    controller.getSnapshot(),
+    selectTransport,
+    shallowEqual,
+  );
+  assert.notStrictEqual(snap3, snap1);
+  assert.deepEqual(snap3, { paused: true, subtitleOffsetMs: 250 });
+
+  controller.dispose();
+});
+
 
 test('PlayerController coordinates transport state, buffering debounce, heartbeats, seeked progress, stop, and dispose', async () => {
   const harness = createHarness();

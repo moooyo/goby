@@ -397,7 +397,10 @@ export function parseGvob(input: ArrayBuffer | Uint8Array): VobSubTrack {
  * Binary searches `track.cues` for the active cue at `timeSec` (`startSec <= timeSec < endSec`).
  * Returns the cue index, or `-1` when no subtitle is active.
  */
-export function findVobSubCueIndexAtTime(track: VobSubTrack, timeSec: number): number {
+export function findVobSubCueIndexAtTime(
+  track: { readonly cues: readonly Pick<VobSubCue, 'startSec' | 'endSec'>[] },
+  timeSec: number,
+): number {
   const { cues } = track;
   if (cues.length === 0 || !Number.isFinite(timeSec) || timeSec < cues[0]!.startSec) {
     return -1;

@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useState } from 'react';
-import { formatBytes } from '../../api/adminClient';
+import { formatBytes } from '../../lib/format';
 import type { MediaDiagnosticEntry } from '../../api/adminClient';
 import { DiagnosticItemLink } from './DiagnosticItemLink';
 import {

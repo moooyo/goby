@@ -2,15 +2,24 @@ package webui
 
 import (
 	"bytes"
+	"compress/gzip"
 	"io"
 	"io/fs"
 	"mime"
 	"net/http"
 	"os"
 	"path"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
+
+var gzipWriterPool = sync.Pool{
+	New: func() any {
+		return gzip.NewWriter(io.Discard)
+	},
+}
 
 const (
 	defaultDiskUIDir = "/usr/share/goby/ui"
@@ -227,8 +236,19 @@ func serveFileIfExists(w http.ResponseWriter, r *http.Request, fsys fs.FS, name,
 	}
 	w.Header().Set("Cache-Control", cacheControl)
 
+	target := w
+	var gzw *gzipResponseWriter
+	if isCompressible(name) {
+		addVaryHeader(w.Header(), "Accept-Encoding")
+		if r.Method == http.MethodGet && r.Header.Get("Range") == "" && acceptsGzip(r) {
+			gzw = &gzipResponseWriter{ResponseWriter: w}
+			defer gzw.Close()
+			target = gzw
+		}
+	}
+
 	if rs, ok := f.(io.ReadSeeker); ok {
-		http.ServeContent(w, r, st.Name(), modTimeOrZero(st), rs)
+		http.ServeContent(target, r, st.Name(), modTimeOrZero(st), rs)
 		return true
 	}
 
@@ -237,8 +257,100 @@ func serveFileIfExists(w http.ResponseWriter, r *http.Request, fsys fs.FS, name,
 		http.Error(w, "failed to read asset", http.StatusInternalServerError)
 		return true
 	}
-	http.ServeContent(w, r, st.Name(), modTimeOrZero(st), bytes.NewReader(raw))
+	http.ServeContent(target, r, st.Name(), modTimeOrZero(st), bytes.NewReader(raw))
 	return true
+}
+
+type gzipResponseWriter struct {
+	http.ResponseWriter
+	gz          *gzip.Writer
+	wroteHeader bool
+	compress    bool
+}
+
+func (g *gzipResponseWriter) WriteHeader(code int) {
+	if g.wroteHeader {
+		return
+	}
+	g.wroteHeader = true
+	if code == http.StatusOK {
+		g.compress = true
+		g.Header().Set("Content-Encoding", "gzip")
+		g.Header().Del("Content-Length")
+	}
+	g.ResponseWriter.WriteHeader(code)
+}
+
+func (g *gzipResponseWriter) Write(p []byte) (int, error) {
+	if !g.wroteHeader {
+		g.WriteHeader(http.StatusOK)
+	}
+	if !g.compress {
+		return g.ResponseWriter.Write(p)
+	}
+	if g.gz == nil {
+		g.gz = gzipWriterPool.Get().(*gzip.Writer)
+		g.gz.Reset(g.ResponseWriter)
+	}
+	return g.gz.Write(p)
+}
+
+func (g *gzipResponseWriter) Close() {
+	if g.gz == nil {
+		return
+	}
+	_ = g.gz.Close()
+	g.gz.Reset(io.Discard)
+	gzipWriterPool.Put(g.gz)
+	g.gz = nil
+}
+
+func addVaryHeader(hdr http.Header, token string) {
+	existing := hdr.Get("Vary")
+	if existing == "" {
+		hdr.Set("Vary", token)
+		return
+	}
+	for part := range strings.SplitSeq(existing, ",") {
+		if strings.EqualFold(strings.TrimSpace(part), token) {
+			return
+		}
+	}
+	hdr.Set("Vary", existing+", "+token)
+}
+
+func acceptsGzip(r *http.Request) bool {
+	ae := r.Header.Get("Accept-Encoding")
+	if ae == "" {
+		return false
+	}
+	for item := range strings.SplitSeq(ae, ",") {
+		parts := strings.Split(strings.TrimSpace(item), ";")
+		enc := strings.ToLower(strings.TrimSpace(parts[0]))
+		if enc != "gzip" {
+			continue
+		}
+		q := 1.0
+		for _, param := range parts[1:] {
+			kv := strings.SplitN(strings.TrimSpace(param), "=", 2)
+			if len(kv) == 2 && strings.EqualFold(strings.TrimSpace(kv[0]), "q") {
+				if parsed, err := strconv.ParseFloat(strings.TrimSpace(kv[1]), 64); err == nil {
+					q = parsed
+				}
+			}
+		}
+		return q > 0
+	}
+	return false
+}
+
+func isCompressible(name string) bool {
+	switch strings.ToLower(path.Ext(name)) {
+	case ".js", ".mjs", ".css", ".wasm", ".svg", ".json", ".html", ".htm", ".xml", ".txt", ".map":
+		return true
+	default:
+		return false
+	}
 }
 
 func modTimeOrZero(st fs.FileInfo) time.Time {

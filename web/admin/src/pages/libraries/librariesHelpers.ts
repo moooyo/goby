@@ -1,4 +1,4 @@
-import { formatBytes } from '../../api/adminClient.ts';
+import { formatBytes } from '../../lib/format.ts';
 import type {
   BackgroundJob,
   JobState,

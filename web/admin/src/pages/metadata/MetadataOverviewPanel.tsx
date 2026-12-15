@@ -1,4 +1,4 @@
-import { formatDurationMs } from '../../api/adminClient';
+import { formatDurationMs } from '../../lib/format';
 import type {
   ArtworkSlot,
   CatalogItemDetail,

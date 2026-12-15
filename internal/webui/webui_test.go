@@ -1,6 +1,8 @@
 package webui
 
 import (
+	"compress/gzip"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,7 +19,12 @@ func seedTestUIDir(t *testing.T) string {
 		"player/index.html":          "<!doctype html><html><body>player-spa</body></html>",
 		"player/manifest.json":       `{"name":"Goby Player"}`,
 		"player/assets/app-123.js":   "console.log('player');",
-		"player/assets/jassub.wasm":  "\x00asm\x01\x00\x00\x00",
+		"player/assets/jassub.wasm":  "\x00asm\x01\x00\x00\x00" + strings.Repeat("A", 512),
+		"player/assets/icon.svg":     `<svg xmlns="http://www.w3.org/2000/svg"></svg>`,
+		"player/assets/font.woff2":   "wOF2binaryfontdata",
+		"player/assets/poster.png":   "\x89PNG\r\n\x1a\nbinarypng",
+		"player/assets/thumb.jpg":    "\xff\xd8\xffbinaryjpg",
+		"player/assets/cover.webp":   "RIFFxxxxWEBPbinary",
 		"admin/index.html":           "<!doctype html><html><body>admin-spa</body></html>",
 		"admin/assets/admin-456.js":  "console.log('admin');",
 		"admin/assets/admin-456.css": "body{color:#fff}",
@@ -235,6 +242,127 @@ func TestPlayerAndAdminSPARoutingAndHeaders(t *testing.T) {
 		}
 		if got := rec.Header().Get("Allow"); got != "GET, HEAD" {
 			t.Fatalf("Allow = %q, want GET, HEAD", got)
+		}
+	})
+}
+
+func gunzipBytes(t *testing.T, raw []byte) string {
+	t.Helper()
+	gr, err := gzip.NewReader(strings.NewReader(string(raw)))
+	if err != nil {
+		t.Fatalf("gzip.NewReader: %v", err)
+	}
+	defer func() { _ = gr.Close() }()
+	out, err := io.ReadAll(gr)
+	if err != nil {
+		t.Fatalf("gunzip read: %v", err)
+	}
+	return string(out)
+}
+
+func TestGzipCompressionAndCaching(t *testing.T) {
+	dir := seedTestUIDir(t)
+	h, ok := NewHandler(Config{Enabled: true, Dir: dir})
+	if !ok || h == nil {
+		t.Fatal("expected NewHandler to load disk UI assets")
+	}
+
+	t.Run("compresses_text_and_wasm_assets_with_vary_and_immutable_cache", func(t *testing.T) {
+		cases := []struct {
+			path      string
+			wantBody  string
+			wantCache string
+			wantType  string
+		}{
+			{"/", "player-spa", cacheNoCache, "text/html; charset=utf-8"},
+			{"/manifest.json", `"Goby Player"`, cacheNoCache, "application/json; charset=utf-8"},
+			{"/assets/app-123.js", "console.log('player');", cacheImmutable, "text/javascript; charset=utf-8"},
+			{"/assets/jassub.wasm", "\x00asm\x01\x00\x00\x00", cacheImmutable, "application/wasm"},
+			{"/assets/icon.svg", "<svg", cacheImmutable, "image/svg+xml"},
+			{"/admin/assets/admin-456.css", "body{color:#fff}", cacheImmutable, "text/css; charset=utf-8"},
+		}
+		for _, tc := range cases {
+			req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+			req.Header.Set("Accept-Encoding", "br, gzip, deflate")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET %s status = %d, want 200", tc.path, rec.Code)
+			}
+			if got := rec.Header().Get("Content-Encoding"); got != "gzip" {
+				t.Fatalf("GET %s Content-Encoding = %q, want gzip", tc.path, got)
+			}
+			if got := rec.Header().Get("Vary"); !strings.Contains(got, "Accept-Encoding") {
+				t.Fatalf("GET %s Vary = %q, want Accept-Encoding", tc.path, got)
+			}
+			if got := rec.Header().Get("Cache-Control"); got != tc.wantCache {
+				t.Fatalf("GET %s Cache-Control = %q, want %q", tc.path, got, tc.wantCache)
+			}
+			if got := rec.Header().Get("Content-Type"); got != tc.wantType {
+				t.Fatalf("GET %s Content-Type = %q, want %q", tc.path, got, tc.wantType)
+			}
+			body := gunzipBytes(t, rec.Body.Bytes())
+			if !strings.Contains(body, tc.wantBody) {
+				t.Fatalf("GET %s gunzipped body = %q, want substring %q", tc.path, body, tc.wantBody)
+			}
+		}
+	})
+
+	t.Run("skips_already_compressed_binary_formats", func(t *testing.T) {
+		for _, p := range []string{
+			"/assets/font.woff2",
+			"/assets/poster.png",
+			"/assets/thumb.jpg",
+			"/assets/cover.webp",
+		} {
+			req := httptest.NewRequest(http.MethodGet, p, nil)
+			req.Header.Set("Accept-Encoding", "gzip")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET %s status = %d, want 200", p, rec.Code)
+			}
+			if got := rec.Header().Get("Content-Encoding"); got != "" {
+				t.Fatalf("GET %s Content-Encoding = %q, want empty", p, got)
+			}
+			if got := rec.Header().Get("Cache-Control"); got != cacheImmutable {
+				t.Fatalf("GET %s Cache-Control = %q, want %q", p, got, cacheImmutable)
+			}
+		}
+	})
+
+	t.Run("respects_q0_and_head_requests", func(t *testing.T) {
+		reqQ0 := httptest.NewRequest(http.MethodGet, "/assets/app-123.js", nil)
+		reqQ0.Header.Set("Accept-Encoding", "gzip;q=0")
+		recQ0 := httptest.NewRecorder()
+		h.ServeHTTP(recQ0, reqQ0)
+		if recQ0.Code != http.StatusOK {
+			t.Fatalf("GET q=0 status = %d, want 200", recQ0.Code)
+		}
+		if got := recQ0.Header().Get("Content-Encoding"); got != "" {
+			t.Fatalf("GET q=0 Content-Encoding = %q, want empty", got)
+		}
+		if got := recQ0.Header().Get("Vary"); !strings.Contains(got, "Accept-Encoding") {
+			t.Fatalf("GET q=0 Vary = %q, want Accept-Encoding", got)
+		}
+		if recQ0.Body.String() != "console.log('player');" {
+			t.Fatalf("GET q=0 body = %q", recQ0.Body.String())
+		}
+
+		reqHead := httptest.NewRequest(http.MethodHead, "/assets/app-123.js", nil)
+		reqHead.Header.Set("Accept-Encoding", "gzip")
+		recHead := httptest.NewRecorder()
+		h.ServeHTTP(recHead, reqHead)
+		if recHead.Code != http.StatusOK {
+			t.Fatalf("HEAD status = %d, want 200", recHead.Code)
+		}
+		if recHead.Body.Len() != 0 {
+			t.Fatalf("HEAD body len = %d, want 0", recHead.Body.Len())
+		}
+		if got := recHead.Header().Get("Content-Encoding"); got != "" {
+			t.Fatalf("HEAD Content-Encoding = %q, want empty", got)
 		}
 	})
 }

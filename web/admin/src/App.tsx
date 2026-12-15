@@ -1,4 +1,13 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  Component,
+  Suspense,
+  lazy,
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  type ReactNode,
+} from 'react';
 import { AdminClient } from './api/adminClient';
 import type {
   AdminUser,
@@ -16,14 +25,68 @@ import { ToastProvider } from './components/ToastStack';
 import { AdminRealtimeClient, type AdminRealtimeStatus } from './lib/events';
 import type { AdminRoute, AdminSection, DiagnosticsRouteCategory } from './router';
 import { formatAdminHash, parseAdminRoute } from './router';
-import { DiagnosticsPage } from './pages/DiagnosticsPage';
-import { LibrariesPage } from './pages/LibrariesPage';
 import { LoginPage } from './pages/LoginPage';
-import { MetadataPage } from './pages/MetadataPage';
-import { OverviewPage } from './pages/OverviewPage';
-import { PlaybackPage } from './pages/PlaybackPage';
-import { SetupPage } from './pages/SetupPage';
-import { UsersPage } from './pages/UsersPage';
+
+const DiagnosticsPage = lazy(() =>
+  import('./pages/DiagnosticsPage').then((m) => ({ default: m.DiagnosticsPage })),
+);
+const LibrariesPage = lazy(() =>
+  import('./pages/LibrariesPage').then((m) => ({ default: m.LibrariesPage })),
+);
+const MetadataPage = lazy(() =>
+  import('./pages/MetadataPage').then((m) => ({ default: m.MetadataPage })),
+);
+const OverviewPage = lazy(() =>
+  import('./pages/OverviewPage').then((m) => ({ default: m.OverviewPage })),
+);
+const PlaybackPage = lazy(() =>
+  import('./pages/PlaybackPage').then((m) => ({ default: m.PlaybackPage })),
+);
+const SetupPage = lazy(() =>
+  import('./pages/SetupPage').then((m) => ({ default: m.SetupPage })),
+);
+const UsersPage = lazy(() =>
+  import('./pages/UsersPage').then((m) => ({ default: m.UsersPage })),
+);
+
+class ErrorBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  render() {
+    if (this.state.failed) {
+      return (
+        <div className="login-page">
+          <div className="login-card">
+            <div className="alert alert-err" role="alert">
+              Something went wrong while rendering the admin console.
+            </div>
+            <div className="action-row">
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => window.location.reload()}
+              >
+                Reload
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+const pageFallback = (
+  <div className="login-meta-row" role="status" style={{ padding: '2rem' }}>
+    <span className="status-dot is-warn" />
+    <span>Loading view...</span>
+  </div>
+);
 
 type SetupState = 'checking' | 'setup' | 'ready';
 
@@ -482,111 +545,121 @@ export function App() {
 
     if (setupState === 'setup') {
       return (
-        <SetupPage
-          client={client}
-          health={health}
-          onInitialized={handleAuthenticated}
-          onAlreadyInitialized={handleAlreadyInitialized}
-        />
+        <ErrorBoundary>
+          <Suspense fallback={pageFallback}>
+            <SetupPage
+              client={client}
+              health={health}
+              onInitialized={handleAuthenticated}
+              onAlreadyInitialized={handleAlreadyInitialized}
+            />
+          </Suspense>
+        </ErrorBoundary>
       );
     }
 
     return (
-      <LoginPage
-        client={client}
-        health={health}
-        notice={authNotice}
-        onAuthenticated={handleAuthenticated}
-      />
+      <ErrorBoundary>
+        <LoginPage
+          client={client}
+          health={health}
+          notice={authNotice}
+          onAuthenticated={handleAuthenticated}
+        />
+      </ErrorBoundary>
     );
   }
 
   const section = route.section;
 
   return (
-    <ToastProvider>
-      <Layout
-        section={section}
-        onSelectSection={handleSelectSection}
-        onOpenCommandPalette={() => setCommandPaletteOpen(true)}
-        badges={{
-          activeStreams: activeStreamCount,
-          healthIssues: healthIssueCount,
-          activeJobs: activeJobCount,
-        }}
-        user={user}
-        health={health}
-        realtimeStatus={realtimeStatus}
-        theme={theme}
-        onToggleTheme={handleToggleTheme}
-        onLogout={handleLogout}
-      >
-        <CommandPalette
-          open={commandPaletteOpen}
+    <ErrorBoundary>
+      <ToastProvider>
+        <Layout
+          section={section}
+          onSelectSection={handleSelectSection}
+          onOpenCommandPalette={() => setCommandPaletteOpen(true)}
+          badges={{
+            activeStreams: activeStreamCount,
+            healthIssues: healthIssueCount,
+            activeJobs: activeJobCount,
+          }}
+          user={user}
+          health={health}
+          realtimeStatus={realtimeStatus}
           theme={theme}
-          client={client}
-          libraries={paletteLibraries}
-          onClose={() => setCommandPaletteOpen(false)}
-          onExecute={handleExecuteCommand}
-        />
-        {section === 'overview' && (
-          <OverviewPage
+          onToggleTheme={handleToggleTheme}
+          onLogout={handleLogout}
+        >
+          <CommandPalette
+            open={commandPaletteOpen}
+            theme={theme}
             client={client}
-            realtimeTick={overviewTick}
-            realtimeStatus={realtimeStatus}
-            onHealthUpdate={setHealth}
-            onOpenSection={handleSelectSection}
-            onOpenDiagnostics={handleNavigateToDiagnostics}
-            onUnauthorized={handleUnauthorized}
+            libraries={paletteLibraries}
+            onClose={() => setCommandPaletteOpen(false)}
+            onExecute={handleExecuteCommand}
           />
-        )}
-        {section === 'users' && (
-          <UsersPage
-            client={client}
-            currentUserId={user.id}
-            onUnauthorized={handleUnauthorized}
-          />
-        )}
-        {section === 'libraries' && (
-          <LibrariesPage
-            client={client}
-            realtimeTick={librariesTick}
-            initialTab={librariesInitialTab}
-            initialJobStateFilter={librariesInitialJobFilter}
-            onUnauthorized={handleUnauthorized}
-          />
-        )}
-        {section === 'metadata' && (
-          <MetadataPage
-            client={client}
-            initialItemId={route.itemId}
-            onItemLoaded={handleSyncMetadataHash}
-            onUnauthorized={handleUnauthorized}
-          />
-        )}
-        {section === 'diagnostics' && (
-          <DiagnosticsPage
-            client={client}
-            initialCategory={route.category}
-            onCategoryChange={handleSyncDiagnosticsHash}
-            onOpenLibraries={() => handleSelectSection('libraries')}
-            librariesTick={librariesTick}
-            refreshTick={diagnosticsTick}
-            realtimeStatus={realtimeStatus}
-            onOpenMetadata={handleNavigateToMetadata}
-            onUnauthorized={handleUnauthorized}
-          />
-        )}
-        {section === 'playback' && (
-          <PlaybackPage
-            client={client}
-            realtimeTick={playbackTick}
-            realtimeStatus={realtimeStatus}
-            onInspectItem={handleNavigateToMetadata}
-            onUnauthorized={handleUnauthorized}
-          />
-        )}
-      </Layout>
-    </ToastProvider>
+          <Suspense fallback={pageFallback}>
+            {section === 'overview' && (
+              <OverviewPage
+                client={client}
+                realtimeTick={overviewTick}
+                realtimeStatus={realtimeStatus}
+                onHealthUpdate={setHealth}
+                onOpenSection={handleSelectSection}
+                onOpenDiagnostics={handleNavigateToDiagnostics}
+                onUnauthorized={handleUnauthorized}
+              />
+            )}
+            {section === 'users' && (
+              <UsersPage
+                client={client}
+                currentUserId={user.id}
+                onUnauthorized={handleUnauthorized}
+              />
+            )}
+            {section === 'libraries' && (
+              <LibrariesPage
+                client={client}
+                realtimeTick={librariesTick}
+                initialTab={librariesInitialTab}
+                initialJobStateFilter={librariesInitialJobFilter}
+                onUnauthorized={handleUnauthorized}
+              />
+            )}
+            {section === 'metadata' && (
+              <MetadataPage
+                client={client}
+                initialItemId={route.itemId}
+                onItemLoaded={handleSyncMetadataHash}
+                onUnauthorized={handleUnauthorized}
+              />
+            )}
+            {section === 'diagnostics' && (
+              <DiagnosticsPage
+                client={client}
+                initialCategory={route.category}
+                onCategoryChange={handleSyncDiagnosticsHash}
+                onOpenLibraries={() => handleSelectSection('libraries')}
+                librariesTick={librariesTick}
+                refreshTick={diagnosticsTick}
+                realtimeStatus={realtimeStatus}
+                onOpenMetadata={handleNavigateToMetadata}
+                onUnauthorized={handleUnauthorized}
+              />
+            )}
+            {section === 'playback' && (
+              <PlaybackPage
+                client={client}
+                realtimeTick={playbackTick}
+                realtimeStatus={realtimeStatus}
+                onInspectItem={handleNavigateToMetadata}
+                onUnauthorized={handleUnauthorized}
+              />
+            )}
+          </Suspense>
+        </Layout>
+      </ToastProvider>
+    </ErrorBoundary>
   );
 }

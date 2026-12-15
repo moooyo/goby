@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AdminApiError, formatBitrate, formatDurationMs } from '../api/adminClient';
+import { AdminApiError } from '../api/adminClient';
+import { formatBitrate, formatDurationMs } from '../lib/format';
 import type {
   ActiveStream,
   AdminClient,

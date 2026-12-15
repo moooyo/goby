@@ -3,20 +3,16 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { AdminApiError, AdminClient } from './api/adminClient.ts';
+import type { FetchFn } from './api/adminClient.ts';
+import { formatBitrate, formatBytes, formatDurationMs } from './lib/format.ts';
+import { evaluateHealthAlerts, parseOpenMetrics } from './lib/metrics.ts';
 import {
-  AdminApiError,
-  AdminClient,
   bpsToMbpsInput,
-  evaluateHealthAlerts,
-  formatBitrate,
-  formatBytes,
-  formatDurationMs,
   formatParentalRatingLabel,
   mbpsInputToBps,
   parentDirPrefix,
-  parseOpenMetrics,
-} from './api/adminClient.ts';
-import type { FetchFn } from './api/adminClient.ts';
+} from './lib/presets.ts';
 
 interface CapturedCall {
   url: string;

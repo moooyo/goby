@@ -1,7 +1,6 @@
-import { useEffect, useRef, useSyncExternalStore, type RefObject } from 'react';
-import type { DownloadMeter } from '../../lib/downloadMeter.ts';
+import { useEffect, useRef, type RefObject } from 'react';
 import type { UserPlaybackPrefs } from '../../lib/preferences.ts';
-import { PlayerController, type PlayerState } from './playerStore.ts';
+import { PlayerController } from './playerStore.ts';
 
 export interface UsePlaybackEngineOptions {
   itemId: number;
@@ -18,8 +17,6 @@ export interface UsePlaybackEngineOptions {
 
 export interface UsePlaybackEngineResult {
   readonly controller: PlayerController;
-  readonly state: PlayerState;
-  readonly meter: DownloadMeter;
 }
 
 export function usePlaybackEngine({
@@ -45,8 +42,6 @@ export function usePlaybackEngine({
 
   controller.setPrefs(prefs);
   controller.setCallbacks({ onStateChanged, onAssetReset });
-
-  const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot);
 
   // Mount/unmount the <video> element directly on the controller so adapter
   // lifecycle runs without a React render round-trip.
@@ -76,5 +71,5 @@ export function usePlaybackEngine({
     controller.loadMedia({ itemId, assetId, versionId, restart });
   }, [controller, itemId, assetId, versionId, restart]);
 
-  return { controller, state, meter: controller.getDownloadMeter() };
+  return { controller };
 }

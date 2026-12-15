@@ -1,11 +1,10 @@
-// Vite-bundled JASSUB runtime loader. Kept separate from JassubAssRendererAdapter
-// so pure-Node unit tests can exercise the adapter without Vite ?url/?worker queries.
+// Vite-bundled JASSUB runtime loader (modern SIMD WASM build only). Kept separate
+// from AssSubtitleAdapter so pure-Node unit tests can exercise the adapter without
+// Vite ?url/?worker queries.
 
 import type JASSUB from 'jassub';
 import workerUrl from 'jassub/dist/worker/worker.js?worker&url';
-import wasmUrl from 'jassub/dist/wasm/jassub-worker.wasm?url';
 import modernWasmUrl from 'jassub/dist/wasm/jassub-worker-modern.wasm?url';
-import wasmWorkerUrl from 'jassub/dist/wasm/jassub-worker.js?url';
 import modernWasmWorkerUrl from 'jassub/dist/wasm/jassub-worker-modern.js?url';
 import defaultFontUrl from 'jassub/dist/default.woff2?url';
 
@@ -57,9 +56,7 @@ export interface JassubRuntimeBundle {
   readonly createInstance: (options: JassubConstructorOptions) => JassubInstanceLike;
   readonly assets: {
     readonly workerUrl: string;
-    readonly wasmUrl: string;
     readonly modernWasmUrl: string;
-    readonly wasmWorkerUrl: string;
     readonly modernWasmWorkerUrl: string;
     readonly defaultFontUrl: string;
   };
@@ -76,9 +73,7 @@ export function loadJassubRuntime(): Promise<JassubRuntimeBundle> {
           new JassubCtor(options) as unknown as JassubInstanceLike,
         assets: {
           workerUrl,
-          wasmUrl,
           modernWasmUrl,
-          wasmWorkerUrl,
           modernWasmWorkerUrl,
           defaultFontUrl,
         },

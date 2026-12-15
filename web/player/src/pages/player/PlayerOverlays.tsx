@@ -1,11 +1,12 @@
 import { memo, useEffect, useRef, type RefObject } from 'react';
-import type { ItemSummary, MarkerDTO, PlaybackSessionResponse, SubtitleTrackDTO } from '../../lib/api.ts';
+import type { MarkerDTO, SubtitleTrackDTO } from '../../lib/api.ts';
 import { formatEpisodeCode, formatSubtitleLabel, formatTimestampMs } from '../../lib/format.ts';
 import type { QualityOption } from '../../lib/quality.ts';
 import { formatPlaybackSpeedLabel, PLAYBACK_SPEED_OPTIONS } from '../../lib/upNext.ts';
 import { formatSubtitleOffsetMs } from '../../lib/preferences.ts';
 import { PLAYER_SHORTCUT_LEGEND } from '../../lib/playerShortcuts.ts';
 import { Icon } from '../../components/Icons';
+import { shallowEqual, usePlayerController, usePlayerSelector } from './playerContext.tsx';
 import { blurOnPointerClick, type HudFeedback } from './types.ts';
 import type { AutoSkipUndoState } from './useUpNextAndMarkers.ts';
 
@@ -65,21 +66,14 @@ function useModalFocusTrap(active: boolean, containerRef: RefObject<HTMLElement 
 
 export interface PlayerOverlaysProps {
   hudFeedback: HudFeedback | null;
-  loading: boolean;
-  buffering: boolean;
-  error: string;
-  onRetry: () => void;
   onExit: () => void;
   activeMarker: MarkerDTO | undefined;
   onSkipActiveMarker: () => void;
   undoAutoSkip?: AutoSkipUndoState | null;
   onUndoAutoSkip?: () => void;
   upNextVisible: boolean;
-  nextEpisode: ItemSummary | null;
   nextEpisodeThumbUrl: string;
   autoPlayNext: boolean;
-  paused: boolean;
-  ended: boolean;
   upNextCountdown: number;
   upNextProgressPct: number;
   onPlayNextEpisode: () => void;
@@ -89,26 +83,18 @@ export interface PlayerOverlaysProps {
   onCloseShortcuts: () => void;
   showMobileSheet: boolean;
   onCloseMobileSheet: () => void;
-  session: PlaybackSessionResponse | null;
   qualityOptions: readonly QualityOption[];
   activeQualityOptionId: string;
   onQualityChange: (nextId: string) => void;
-  selectedAudioIdx: number | undefined;
   onAudioChange: (nextIdx: number) => void;
-  selectedSubIdx: number;
   onSubtitleChange: (nextIdx: number) => void;
-  secondarySubIdx?: number;
   secondarySubCandidates?: readonly SubtitleTrackDTO[];
-  onSecondarySubtitleChange?: (nextIdx: number) => void;
   hasLocalSubtitle?: boolean;
   onPickLocalSubtitle?: () => void;
   nightAudioActive?: boolean;
   onToggleNightAudio?: () => void;
   videoFitLabel?: string;
   onCycleVideoFit?: () => void;
-  subtitleOffsetMs: number;
-  onAdjustSubtitleOffsetMs: (delta: number) => void;
-  onResetSubtitleOffsetMs: () => void;
   canUpdatePrefs: boolean;
   subFontScale: number;
   subBgOpacity: number;
@@ -118,33 +104,24 @@ export interface PlayerOverlaysProps {
   onSubBgOpacityChange: (next: number) => void;
   onSubBottomOffsetChange: (next: number) => void;
   onSubBrightnessChange: (next: number) => void;
-  playbackRate: number;
   onPlaybackRateChange: (nextRate: number) => void;
   chapters: readonly MarkerDTO[];
   activeChapter: MarkerDTO | null;
   onSelectChapter: (startMs: number) => void;
   pipSupported: boolean;
-  isPip: boolean;
   onTogglePip: () => void;
 }
 
 export const PlayerOverlays = memo(function PlayerOverlays({
   hudFeedback,
-  loading,
-  buffering,
-  error,
-  onRetry,
   onExit,
   activeMarker,
   onSkipActiveMarker,
   undoAutoSkip = null,
   onUndoAutoSkip,
   upNextVisible,
-  nextEpisode,
   nextEpisodeThumbUrl,
   autoPlayNext,
-  paused,
-  ended,
   upNextCountdown,
   upNextProgressPct,
   onPlayNextEpisode,
@@ -154,26 +131,18 @@ export const PlayerOverlays = memo(function PlayerOverlays({
   onCloseShortcuts,
   showMobileSheet,
   onCloseMobileSheet,
-  session,
   qualityOptions,
   activeQualityOptionId,
   onQualityChange,
-  selectedAudioIdx,
   onAudioChange,
-  selectedSubIdx,
   onSubtitleChange,
-  secondarySubIdx = -1,
   secondarySubCandidates = [],
-  onSecondarySubtitleChange,
   hasLocalSubtitle = false,
   onPickLocalSubtitle,
   nightAudioActive = false,
   onToggleNightAudio,
   videoFitLabel = 'Fit',
   onCycleVideoFit,
-  subtitleOffsetMs,
-  onAdjustSubtitleOffsetMs,
-  onResetSubtitleOffsetMs,
   canUpdatePrefs,
   subFontScale,
   subBgOpacity,
@@ -183,15 +152,50 @@ export const PlayerOverlays = memo(function PlayerOverlays({
   onSubBgOpacityChange,
   onSubBottomOffsetChange,
   onSubBrightnessChange,
-  playbackRate,
   onPlaybackRateChange,
   chapters,
   activeChapter,
   onSelectChapter,
   pipSupported,
-  isPip,
   onTogglePip,
 }: PlayerOverlaysProps) {
+  const controller = usePlayerController();
+  const onRetry = controller.retry;
+  const onSecondarySubtitleChange = controller.setSecondarySubtitleTrack;
+  const onAdjustSubtitleOffsetMs = controller.adjustSubtitleOffsetMs;
+  const onResetSubtitleOffsetMs = controller.resetSubtitleOffsetMs;
+  const {
+    loading,
+    buffering,
+    error,
+    nextEpisode,
+    paused,
+    ended,
+    session,
+    selectedAudioIdx,
+    selectedSubIdx,
+    secondarySubIdx,
+    subtitleOffsetMs,
+    playbackRate,
+    isPip,
+  } = usePlayerSelector(
+    (s) => ({
+      loading: s.loading,
+      buffering: s.buffering,
+      error: s.error,
+      nextEpisode: s.nextEpisode,
+      paused: s.paused,
+      ended: s.ended,
+      session: s.session,
+      selectedAudioIdx: s.selectedAudioIdx,
+      selectedSubIdx: s.selectedSubIdx,
+      secondarySubIdx: s.secondarySubIdx,
+      subtitleOffsetMs: s.subtitleOffsetMs,
+      playbackRate: s.playbackRate,
+      isPip: s.isPip,
+    }),
+    shallowEqual,
+  );
   const shortcutsDialogRef = useRef<HTMLDivElement>(null);
   const mobileSheetRef = useRef<HTMLDivElement>(null);
 

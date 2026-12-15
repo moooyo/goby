@@ -1,5 +1,5 @@
 import { memo, useEffect, useState, type RefObject } from 'react';
-import type { MarkerDTO, PlaybackSessionResponse } from '../../lib/api.ts';
+import type { MarkerDTO, SubtitleTrackDTO } from '../../lib/api.ts';
 import { formatSubtitleLabel, formatTimestampMs } from '../../lib/format.ts';
 import type { QualityOption } from '../../lib/quality.ts';
 import { formatPlaybackSpeedLabel, PLAYBACK_SPEED_OPTIONS } from '../../lib/upNext.ts';
@@ -8,6 +8,7 @@ import { Icon } from '../../components/Icons';
 import type { DownloadMeter } from '../../lib/downloadMeter.ts';
 import { computeBufferAheadSec } from '../../lib/playerStats.ts';
 import type { PlaybackClock } from './playbackClock.ts';
+import { shallowEqual, usePlayerController, usePlayerSelector } from './playerContext.tsx';
 import { blurOnPointerClick, type ScrubPreviewState } from './types.ts';
 
 interface PlayerScrubberProps {
@@ -215,7 +216,15 @@ const PlayerScrubber = memo(function PlayerScrubber({
 
 // Keep periodic sampling local to this label. Neither time updates nor network
 // chunks should trigger full-page renders while the controls are hidden.
-function BufferStatus({ videoRef, meter, buffering }: Pick<PlayerControlsBarProps, 'videoRef' | 'meter' | 'buffering'>) {
+function BufferStatus({
+  videoRef,
+  meter,
+  buffering,
+}: {
+  videoRef?: RefObject<HTMLVideoElement | null>;
+  meter: DownloadMeter;
+  buffering: boolean;
+}) {
   const [text, setText] = useState('');
   useEffect(() => {
     const update = () => {
@@ -235,42 +244,28 @@ function BufferStatus({ videoRef, meter, buffering }: Pick<PlayerControlsBarProp
 }
 
 export interface PlayerControlsBarProps {
-  meter: DownloadMeter;
-  buffering: boolean;
   scrubberTrackRef: RefObject<HTMLDivElement | null>;
   subTuneAnchorRef: RefObject<HTMLDivElement | null>;
   videoRef?: RefObject<HTMLVideoElement | null>;
-  playbackClock: PlaybackClock;
   scrubbingMs: number | null;
   isChromeHidden: boolean;
   isFullscreen?: boolean;
-  durationMs: number;
   effectiveDurationMs: number;
   scrubPreview: ScrubPreviewState | null;
   chapters: readonly MarkerDTO[];
   activeChapter: MarkerDTO | null;
-  paused: boolean;
-  muted: boolean;
-  volume: number;
-  session: PlaybackSessionResponse | null;
   qualityOptions: readonly QualityOption[];
   activeQualityOptionId: string;
-  selectedAudioIdx: number | undefined;
-  selectedSubIdx: number;
-  secondarySubIdx: number;
-  secondarySubCandidates: readonly import('../../lib/api.ts').SubtitleTrackDTO[];
+  secondarySubCandidates: readonly SubtitleTrackDTO[];
   hasLocalSubtitle: boolean;
   showSubTune: boolean;
-  subtitleOffsetMs: number;
   canUpdatePrefs: boolean;
   subFontScale: number;
   subBgOpacity: number;
   subBottomOffset: number;
   subBrightness: number;
-  playbackRate: number;
   showMobileSheet: boolean;
   pipSupported: boolean;
-  isPip: boolean;
   onHoverChange: (hovering: boolean) => void;
   onFocusChange: (focused: boolean) => void;
   onWakeChrome: () => void;
@@ -288,11 +283,8 @@ export interface PlayerControlsBarProps {
   onQualityChange: (nextId: string) => void;
   onAudioChange: (nextIdx: number) => void;
   onSubtitleChange: (nextIdx: number) => void;
-  onSecondarySubtitleChange: (nextIdx: number) => void;
   onToggleSubTune: () => void;
   onCloseSubTune: () => void;
-  onAdjustSubtitleOffsetMs: (delta: number) => void;
-  onResetSubtitleOffsetMs: () => void;
   onSubFontScaleChange: (next: number) => void;
   onSubBgOpacityChange: (next: number) => void;
   onSubBottomOffsetChange: (next: number) => void;
@@ -304,42 +296,28 @@ export interface PlayerControlsBarProps {
 }
 
 export const PlayerControlsBar = memo(function PlayerControlsBar({
-  meter,
-  buffering,
   scrubberTrackRef,
   subTuneAnchorRef,
   videoRef,
-  playbackClock,
   scrubbingMs,
   isChromeHidden,
   isFullscreen = false,
-  durationMs,
   effectiveDurationMs,
   scrubPreview,
   chapters,
   activeChapter,
-  paused,
-  muted,
-  volume,
-  session,
   qualityOptions,
   activeQualityOptionId,
-  selectedAudioIdx,
-  selectedSubIdx,
-  secondarySubIdx,
   secondarySubCandidates,
   hasLocalSubtitle,
   showSubTune,
-  subtitleOffsetMs,
   canUpdatePrefs,
   subFontScale,
   subBgOpacity,
   subBottomOffset,
   subBrightness,
-  playbackRate,
   showMobileSheet,
   pipSupported,
-  isPip,
   onHoverChange,
   onFocusChange,
   onWakeChrome,
@@ -357,11 +335,8 @@ export const PlayerControlsBar = memo(function PlayerControlsBar({
   onQualityChange,
   onAudioChange,
   onSubtitleChange,
-  onSecondarySubtitleChange,
   onToggleSubTune,
   onCloseSubTune,
-  onAdjustSubtitleOffsetMs,
-  onResetSubtitleOffsetMs,
   onSubFontScaleChange,
   onSubBgOpacityChange,
   onSubBottomOffsetChange,
@@ -371,6 +346,42 @@ export const PlayerControlsBar = memo(function PlayerControlsBar({
   onTogglePip,
   onToggleFullscreen,
 }: PlayerControlsBarProps) {
+  const controller = usePlayerController();
+  const meter = controller.getDownloadMeter();
+  const playbackClock = controller.playbackClock;
+  const onSecondarySubtitleChange = controller.setSecondarySubtitleTrack;
+  const onAdjustSubtitleOffsetMs = controller.adjustSubtitleOffsetMs;
+  const onResetSubtitleOffsetMs = controller.resetSubtitleOffsetMs;
+  const {
+    buffering,
+    durationMs,
+    paused,
+    muted,
+    volume,
+    session,
+    selectedAudioIdx,
+    selectedSubIdx,
+    secondarySubIdx,
+    subtitleOffsetMs,
+    playbackRate,
+    isPip,
+  } = usePlayerSelector(
+    (s) => ({
+      buffering: s.buffering,
+      durationMs: s.durationMs,
+      paused: s.paused,
+      muted: s.muted,
+      volume: s.volume,
+      session: s.session,
+      selectedAudioIdx: s.selectedAudioIdx,
+      selectedSubIdx: s.selectedSubIdx,
+      secondarySubIdx: s.secondarySubIdx,
+      subtitleOffsetMs: s.subtitleOffsetMs,
+      playbackRate: s.playbackRate,
+      isPip: s.isPip,
+    }),
+    shallowEqual,
+  );
   return (
     <footer
       className="player-controls"

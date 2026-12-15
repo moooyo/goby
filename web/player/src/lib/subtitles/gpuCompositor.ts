@@ -3,7 +3,7 @@
 // CPU putImageData / re-upload while a cue remains active), premultiplied alpha
 // hardware bilinear scaling, and automatic Canvas 2D fallback & context-loss recovery.
 
-import type { VideoContentRect } from './pgs/renderer.ts';
+import type { VideoContentRect } from './bitmap/renderer.ts';
 
 export type GpuCompositorBackend = 'webgl2' | 'webgl' | 'canvas2d';
 

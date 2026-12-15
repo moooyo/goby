@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { FormEvent } from 'react';
-import { AdminApiError, LOCKABLE_METADATA_FIELDS } from '../../api/adminClient';
+import { AdminApiError } from '../../api/adminClient';
+import { LOCKABLE_METADATA_FIELDS } from '../../lib/presets';
 import type {
   AdminClient,
   CanonicalKind,

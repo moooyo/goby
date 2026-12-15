@@ -1,13 +1,11 @@
 import { memo } from 'react';
-import type { ItemDetail, PlaybackSessionResponse } from '../../lib/api.ts';
 import { formatTierLabel } from '../../lib/format.ts';
 import { Icon } from '../../components/Icons';
+import { shallowEqual, usePlayerSelector } from './playerContext.tsx';
 import { blurOnPointerClick } from './types.ts';
 
 export interface PlayerTopBarProps {
   itemId: number;
-  item: ItemDetail | null;
-  session: PlaybackSessionResponse | null;
   activeHeightBadge: string;
   wasmAudioActive: boolean;
   nightAudioActive: boolean;
@@ -33,8 +31,6 @@ export interface PlayerTopBarProps {
 
 export const PlayerTopBar = memo(function PlayerTopBar({
   itemId,
-  item,
-  session,
   activeHeightBadge,
   wasmAudioActive,
   nightAudioActive,
@@ -57,6 +53,10 @@ export const PlayerTopBar = memo(function PlayerTopBar({
   onHoverChange,
   onWakeChrome,
 }: PlayerTopBarProps) {
+  const { item, session } = usePlayerSelector(
+    (s) => ({ item: s.item, session: s.session }),
+    shallowEqual,
+  );
   return (
     <header
       className="player-topbar"
