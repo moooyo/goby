@@ -1,5 +1,6 @@
 import { Fragment } from 'react';
-import type { LibrarySummary } from '../../api/adminClient';
+import type { JobState, LibrarySummary } from '../../api/adminClient';
+import type { LibraryJobStatus } from './librariesHelpers';
 
 export interface LibrariesTablePanelProps {
   libraries: LibrarySummary[];
@@ -13,10 +14,14 @@ export interface LibrariesTablePanelProps {
   onToggleExpandedPrefix: (libraryId: number) => void;
   scanPrefixes: Record<number, string>;
   onScanPrefixChange: (libraryId: number, value: string) => void;
+  libraryJobStatuses: Record<number, LibraryJobStatus>;
+  onInspectLibraryJobs: (stateFilter: '' | JobState) => void;
   onScanLibrary: (library: LibrarySummary, force: boolean, explicitPrefix: string) => void;
   onStartEditLibrary: (library: LibrarySummary) => void;
   onRequestDeleteLibrary: (library: LibrarySummary) => void;
 }
+
+const LIBRARY_SKELETON_ROWS = [0, 1, 2];
 
 export function LibrariesTablePanel({
   libraries,
@@ -30,6 +35,8 @@ export function LibrariesTablePanel({
   onToggleExpandedPrefix,
   scanPrefixes,
   onScanPrefixChange,
+  libraryJobStatuses,
+  onInspectLibraryJobs,
   onScanLibrary,
   onStartEditLibrary,
   onRequestDeleteLibrary,
@@ -40,7 +47,7 @@ export function LibrariesTablePanel({
         <div>
           <h2 className="panel-title">Configured Libraries ({libraries.length})</h2>
           <p className="panel-subtitle">
-            Background scans are persisted in PostgreSQL via <code>SKIP LOCKED</code>.
+            Trigger full or subpath scans, monitor live scan jobs, or manage library settings.
           </p>
         </div>
         <div className="page-actions">
@@ -51,16 +58,54 @@ export function LibrariesTablePanel({
               checked={forceScan}
               onChange={(e) => onForceScanChange(e.target.checked)}
             />
-            <span>Force CQRS refresh on scan</span>
+            <span>Force full refresh on scan</span>
           </label>
         </div>
       </div>
 
       {initialLoading && libraries.length === 0 ? (
-        <div className="empty-state">Loading libraries...</div>
+        <div className="table-wrap" role="status" aria-busy="true" aria-label="Loading libraries">
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>Name</th>
+                <th>Kind</th>
+                <th>Path</th>
+                <th>Items</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {LIBRARY_SKELETON_ROWS.map((idx) => (
+                <tr key={idx} className="skeleton-row">
+                  <td>
+                    <span className="skeleton-bar" style={{ width: '28px' }} />
+                  </td>
+                  <td>
+                    <span className="skeleton-bar" style={{ width: '140px' }} />
+                  </td>
+                  <td>
+                    <span className="skeleton-bar" style={{ width: '56px' }} />
+                  </td>
+                  <td>
+                    <span className="skeleton-bar" style={{ width: '200px' }} />
+                  </td>
+                  <td>
+                    <span className="skeleton-bar" style={{ width: '40px' }} />
+                  </td>
+                  <td>
+                    <span className="skeleton-bar" style={{ width: '180px' }} />
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
       ) : libraries.length === 0 ? (
         <div className="empty-state">
-          No libraries configured yet. Add your first read-only media path below.
+          No libraries configured yet. Click &ldquo;+ Add Library&rdquo; to register your first
+          read-only media path.
         </div>
       ) : (
         <div className="table-wrap">
@@ -80,6 +125,7 @@ export function LibrariesTablePanel({
                 const busy = busyActionKeys.has(`scan:${lib.id}`);
                 const prefixOpen = expandedPrefixLibId === lib.id;
                 const prefixVal = scanPrefixes[lib.id] ?? '';
+                const jobStatus = libraryJobStatuses[lib.id];
 
                 return (
                   <Fragment key={lib.id}>
@@ -95,6 +141,36 @@ export function LibrariesTablePanel({
                           <span className="badge badge-neutral">
                             {lib.default_ordering_scheme}
                           </span>
+                        )}
+                        {jobStatus && jobStatus.running > 0 && (
+                          <button
+                            type="button"
+                            className="badge badge-acc badge-interactive"
+                            title="View running background jobs"
+                            onClick={() => onInspectLibraryJobs('running')}
+                          >
+                            {jobStatus.running > 1 ? `Scanning (${jobStatus.running})` : 'Scanning'}
+                          </button>
+                        )}
+                        {jobStatus && jobStatus.running === 0 && jobStatus.queued > 0 && (
+                          <button
+                            type="button"
+                            className="badge badge-warn badge-interactive"
+                            title="View queued background jobs"
+                            onClick={() => onInspectLibraryJobs('queued')}
+                          >
+                            {jobStatus.queued > 1 ? `Queued (${jobStatus.queued})` : 'Queued'}
+                          </button>
+                        )}
+                        {jobStatus && jobStatus.failed > 0 && (
+                          <button
+                            type="button"
+                            className="badge badge-err badge-interactive"
+                            title="Inspect failed background jobs"
+                            onClick={() => onInspectLibraryJobs('failed')}
+                          >
+                            {jobStatus.failed} failed
+                          </button>
                         )}
                         {prefixVal.trim() && (
                           <span

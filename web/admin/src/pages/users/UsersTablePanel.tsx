@@ -186,7 +186,64 @@ export function UsersTablePanel({
       </div>
 
       {loading && users.length === 0 ? (
-        <div className="empty-state">Loading users...</div>
+        <div className="table-wrap" role="status" aria-busy="true" aria-label="Loading users">
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>Username</th>
+                <th>Role</th>
+                <th>Status</th>
+                <th>Max Bitrate</th>
+                <th>Max Sessions</th>
+                <th>Capabilities</th>
+                <th>Libraries</th>
+                <th>Parental / Tags</th>
+                <th>Policy Ver</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {[0, 1, 2, 3].map((idx) => (
+                <tr key={idx} className="skeleton-row">
+                  <td>
+                    <span className="skeleton-bar" style={{ width: '28px' }} />
+                  </td>
+                  <td>
+                    <span className="skeleton-bar" style={{ width: '110px' }} />
+                  </td>
+                  <td>
+                    <span className="skeleton-bar" style={{ width: '54px' }} />
+                  </td>
+                  <td>
+                    <span className="skeleton-bar" style={{ width: '54px' }} />
+                  </td>
+                  <td>
+                    <span className="skeleton-bar" style={{ width: '68px' }} />
+                  </td>
+                  <td>
+                    <span className="skeleton-bar" style={{ width: '64px' }} />
+                  </td>
+                  <td>
+                    <span className="skeleton-bar" style={{ width: '128px' }} />
+                  </td>
+                  <td>
+                    <span className="skeleton-bar" style={{ width: '68px' }} />
+                  </td>
+                  <td>
+                    <span className="skeleton-bar" style={{ width: '76px' }} />
+                  </td>
+                  <td>
+                    <span className="skeleton-bar" style={{ width: '32px' }} />
+                  </td>
+                  <td>
+                    <span className="skeleton-bar" style={{ width: '210px' }} />
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
       ) : users.length === 0 ? (
         <div className="empty-state">
           {hasFilters ? 'No users match the current search or filter.' : 'No users returned.'}

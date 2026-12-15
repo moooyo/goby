@@ -35,18 +35,18 @@ export function UserConfirmDialog({
           <>
             Disabling <strong>{pendingConfirm.user.username}</strong> (
             <code>#{pendingConfirm.user.id}</code>) immediately invalidates all active sessions and
-            broadcasts cross-node ticket revocation.
+            revokes all active playback tickets.
           </>
         ) : pendingConfirm?.kind === 'revoke_user_session' ? (
           <>
             Revoking session <code>#{pendingConfirm.sessionId}</code> for{' '}
             <strong>{pendingConfirm.username}</strong> signs out that client and invalidates its
-            active playback tickets across the cluster.
+            active playback tickets immediately.
           </>
         ) : pendingConfirm?.kind === 'revoke_manual_session' ? (
           <>
             Revoking session <code>#{pendingConfirm.sessionId}</code> signs out the associated
-            client and broadcasts cross-node ticket invalidation.
+            client and invalidates its active playback tickets.
           </>
         ) : pendingConfirm?.kind === 'self_demote' ? (
           <>
@@ -57,8 +57,8 @@ export function UserConfirmDialog({
         ) : pendingConfirm?.kind === 'self_reset_password' ? (
           <>
             Resetting your own password (<strong>{pendingConfirm.user.username}</strong>)
-            immediately revokes all of your active sessions across the cluster, including this
-            administration session. You will need to sign in again with the new password.
+            immediately revokes all of your active sessions, including this administration session.
+            You will need to sign in again with the new password.
           </>
         ) : null
       }

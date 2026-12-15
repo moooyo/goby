@@ -9,8 +9,7 @@ export interface LibraryEditPanelProps {
   library: LibrarySummary;
   focusNonce: number;
   onUpdated: (updated: LibrarySummary) => void;
-  onError: (message: string | null, toast?: boolean) => void;
-  onClearSuccess: () => void;
+  onError: (message: string) => void;
   onClose: () => void;
   onUnauthorized: () => void;
 }
@@ -21,7 +20,6 @@ export function LibraryEditPanel({
   focusNonce,
   onUpdated,
   onError,
-  onClearSuccess,
   onClose,
   onUnauthorized,
 }: LibraryEditPanelProps) {
@@ -30,12 +28,14 @@ export function LibraryEditPanel({
     library.default_ordering_scheme ?? '',
   );
   const [savingEdit, setSavingEdit] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
   const nameInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     setEditName(library.name);
     setEditOrdering(library.default_ordering_scheme ?? '');
+    setFormError(null);
   }, [library.id, library.name, library.default_ordering_scheme, focusNonce]);
 
   // Smoothly scroll below-table Edit Library panel into view and focus its first control.
@@ -51,12 +51,11 @@ export function LibraryEditPanel({
     event.preventDefault();
     const trimmedName = editName.trim();
     if (!trimmedName) {
-      onError('Library name is required.');
+      setFormError('Library name is required.');
       return;
     }
     setSavingEdit(true);
-    onError(null);
-    onClearSuccess();
+    setFormError(null);
     try {
       const updated = await client.updateLibrary(library.id, {
         name: trimmedName,
@@ -69,7 +68,7 @@ export function LibraryEditPanel({
         return;
       }
       const msg = err instanceof Error ? err.message : 'Failed to update library.';
-      onError(msg, true);
+      onError(msg);
     } finally {
       setSavingEdit(false);
     }
@@ -90,6 +89,12 @@ export function LibraryEditPanel({
           Close
         </button>
       </div>
+
+      {formError && (
+        <div className="alert alert-err" role="alert">
+          {formError}
+        </div>
+      )}
 
       <form className="form-grid" onSubmit={handleSaveLibraryEdit}>
         <div className="field">

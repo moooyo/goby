@@ -118,3 +118,25 @@ export function ratingPresetValue(raw: string): string {
   }
   return '__custom__';
 }
+
+export function parseManualSessionId(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    return null;
+  }
+  const parsed = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+    return null;
+  }
+  return parsed;
+}
+
+export function validateResetPassword(password: string, confirmation: string): string | null {
+  if (password.length < 8) {
+    return 'New password must be at least 8 characters.';
+  }
+  if (password !== confirmation) {
+    return 'Password confirmation does not match.';
+  }
+  return null;
+}

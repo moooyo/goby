@@ -7,10 +7,34 @@ import type {
   ScanLibraryResponse,
 } from '../../api/adminClient.ts';
 
+export type LibrariesTab = 'libraries' | 'jobs' | 'webhooks';
+
 export interface ScanHistoryEntry extends ScanLibraryResponse {
   requestedAt: string;
   force: boolean;
 }
+
+export interface LibraryJobStatus {
+  running: number;
+  queued: number;
+  failed: number;
+}
+
+export interface JobStateCounts {
+  all: number;
+  running: number;
+  queued: number;
+  failed: number;
+  done: number;
+}
+
+export const JOB_STATE_PILLS: ReadonlyArray<{ value: '' | JobState; label: string }> = [
+  { value: '', label: 'All' },
+  { value: 'running', label: 'Running' },
+  { value: 'queued', label: 'Queued' },
+  { value: 'failed', label: 'Failed' },
+  { value: 'done', label: 'Done' },
+];
 
 export const LIBRARY_KINDS: ReadonlyArray<{ value: LibraryKind; label: string }> = [
   { value: 'movie', label: 'movie' },
@@ -139,4 +163,123 @@ export function buildWebhookEndpointSnippet(endpointUrl: string, sampleLibraryId
     '# Radarr / Sonarr / Lidarr: point Custom Webhook URL directly',
     '# to the endpoint above (supports Download / Upgrade / Rename / Test).',
   ].join('\n');
+}
+
+function normalizeJobLifecycleBucket(state: string): 'running' | 'queued' | 'failed' | 'done' {
+  switch (state.toLowerCase()) {
+    case 'completed':
+    case 'succeeded':
+    case 'done':
+      return 'done';
+    case 'running':
+    case 'claimed':
+    case 'in_progress':
+      return 'running';
+    case 'failed':
+    case 'dead':
+    case 'error':
+      return 'failed';
+    default:
+      return 'queued';
+  }
+}
+
+export function extractJobLibraryId(
+  job: Pick<BackgroundJob, 'resource_key' | 'payload'>,
+): number | null {
+  const rawPayloadId = job.payload?.library_id;
+  if (typeof rawPayloadId === 'number' && Number.isSafeInteger(rawPayloadId) && rawPayloadId > 0) {
+    return rawPayloadId;
+  }
+  if (typeof rawPayloadId === 'string' && /^\d+$/.test(rawPayloadId.trim())) {
+    const parsed = Number.parseInt(rawPayloadId.trim(), 10);
+    if (Number.isSafeInteger(parsed) && parsed > 0) {
+      return parsed;
+    }
+  }
+  if (typeof job.resource_key === 'string') {
+    const match = /^library:(\d+)(?:$|:)/i.exec(job.resource_key.trim());
+    if (match) {
+      const parsed = Number.parseInt(match[1], 10);
+      if (Number.isSafeInteger(parsed) && parsed > 0) {
+        return parsed;
+      }
+    }
+  }
+  return null;
+}
+
+export function summarizeLibraryJobStatuses(
+  jobs: ReadonlyArray<Pick<BackgroundJob, 'state' | 'resource_key' | 'payload'>>,
+): Record<number, LibraryJobStatus> {
+  const result: Record<number, LibraryJobStatus> = {};
+  for (const job of jobs) {
+    const libId = extractJobLibraryId(job);
+    if (libId === null) {
+      continue;
+    }
+    const bucket = normalizeJobLifecycleBucket(job.state);
+    if (bucket === 'done') {
+      continue;
+    }
+    const entry = result[libId] ?? { running: 0, queued: 0, failed: 0 };
+    entry[bucket] += 1;
+    result[libId] = entry;
+  }
+  return result;
+}
+
+export function countJobsByState(
+  jobs: ReadonlyArray<Pick<BackgroundJob, 'state' | 'kind'>>,
+  kindFilter = '',
+): JobStateCounts {
+  const counts: JobStateCounts = {
+    all: 0,
+    running: 0,
+    queued: 0,
+    failed: 0,
+    done: 0,
+  };
+  const trimmedKind = kindFilter.trim();
+  for (const job of jobs) {
+    if (trimmedKind && job.kind !== trimmedKind) {
+      continue;
+    }
+    counts.all += 1;
+    const bucket = normalizeJobLifecycleBucket(job.state);
+    counts[bucket] += 1;
+  }
+  return counts;
+}
+
+export function formatScanAllSummary(
+  enqueued: number,
+  deduplicated: number,
+  failed: number,
+): { tone: 'ok' | 'warn' | 'err'; message: string } {
+  const succeeded = enqueued + deduplicated;
+  if (failed > 0 && succeeded === 0) {
+    return {
+      tone: 'err',
+      message: `Scan All failed for all ${failed} librar${failed === 1 ? 'y' : 'ies'}.`,
+    };
+  }
+  const parts: string[] = [];
+  if (enqueued > 0) {
+    parts.push(`${enqueued} enqueued`);
+  }
+  if (deduplicated > 0) {
+    parts.push(`${deduplicated} already queued`);
+  }
+  if (failed > 0) {
+    parts.push(`${failed} failed`);
+    return {
+      tone: 'warn',
+      message: `Scan All finished with errors: ${parts.join(', ')}.`,
+    };
+  }
+  return {
+    tone: 'ok',
+    message: `Scan All triggered: ${parts.join(', ') || '0 libraries'}.`,
+  };
 }
