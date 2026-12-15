@@ -1,4 +1,5 @@
 import type {
+  BackgroundJob,
   MediaDiagnosticEntry,
   MediaDiagnosticsCategory,
   MediaDiagnosticsSummary,
@@ -204,5 +205,183 @@ export function computePagination(
     showPagination: totalCount > pageLimit || offset > 0,
     hasPrevPage: offset > 0,
     hasNextPage: offset + pageLimit < totalCount,
+  };
+}
+
+export function collectSelectableItemIds(items: readonly MediaDiagnosticEntry[]): number[] {
+  const seen = new Set<number>();
+  const ids: number[] = [];
+  for (const entry of items) {
+    const id = entry.item_id;
+    if (id !== undefined && Number.isSafeInteger(id) && id > 0 && !seen.has(id)) {
+      seen.add(id);
+      ids.push(id);
+    }
+  }
+  return ids;
+}
+
+export function formatBatchRescrapeSummary(
+  queued: number,
+  failed: number,
+): { tone: 'ok' | 'warn' | 'err'; message: string } {
+  if (failed <= 0) {
+    return { tone: 'ok', message: `Queued ${queued} rescrape job(s).` };
+  }
+  if (queued > 0) {
+    return { tone: 'warn', message: `Queued ${queued} rescrape job(s) (${failed} failed).` };
+  }
+  return { tone: 'err', message: `Queued 0 rescrape job(s) (${failed} failed).` };
+}
+
+export interface FailedProbeJobInfo {
+  jobId: number;
+  kind: string;
+  error: string;
+  attempts: number;
+  maxAttempts: number;
+  updatedAt: string;
+}
+
+export interface ProbeFailureDetail {
+  preview: string;
+  fullText: string;
+  hasJobError: boolean;
+  headerMeta: string;
+}
+
+export function extractAssetIdFromJob(
+  job: Pick<BackgroundJob, 'payload' | 'resource_key'>,
+): number | undefined {
+  const payloadAssetId = job.payload?.asset_id;
+  if (
+    typeof payloadAssetId === 'number' &&
+    Number.isSafeInteger(payloadAssetId) &&
+    payloadAssetId > 0
+  ) {
+    return payloadAssetId;
+  }
+  if (typeof payloadAssetId === 'string') {
+    const parsed = parsePositiveIntFilter(payloadAssetId);
+    if (parsed !== undefined) {
+      return parsed;
+    }
+  }
+  const match = /(?:^|:)asset:(\d+)(?::|$)/.exec(job.resource_key ?? '');
+  if (!match) {
+    return undefined;
+  }
+  return parsePositiveIntFilter(match[1]);
+}
+
+function isProbeJobKind(kind: string): boolean {
+  const normalized = kind.trim().toLowerCase();
+  return (
+    normalized === 'build_media_index' ||
+    normalized === 'media_analysis' ||
+    normalized.includes('probe') ||
+    normalized.includes('index')
+  );
+}
+
+export function indexFailedProbeJobsByAsset(
+  jobs: readonly BackgroundJob[],
+): Map<number, FailedProbeJobInfo> {
+  const indexed = new Map<number, FailedProbeJobInfo>();
+  for (const job of jobs) {
+    if (job.state !== 'failed' || !isProbeJobKind(job.kind)) {
+      continue;
+    }
+    const errText = job.last_error?.trim() ?? '';
+    if (!errText) {
+      continue;
+    }
+    const assetId = extractAssetIdFromJob(job);
+    if (assetId === undefined) {
+      continue;
+    }
+    const existing = indexed.get(assetId);
+    if (existing) {
+      const prevTs = Date.parse(existing.updatedAt);
+      const nextTs = Date.parse(job.updated_at);
+      const isNewer =
+        Number.isFinite(nextTs) && Number.isFinite(prevTs)
+          ? nextTs > prevTs || (nextTs === prevTs && job.id > existing.jobId)
+          : job.id > existing.jobId;
+      if (!isNewer) {
+        continue;
+      }
+    }
+    indexed.set(assetId, {
+      jobId: job.id,
+      kind: job.kind,
+      error: errText,
+      attempts: job.attempts,
+      maxAttempts: job.max_attempts,
+      updatedAt: job.updated_at,
+    });
+  }
+  return indexed;
+}
+
+export function truncateErrorPreview(errorText: string, maxLen = 84): string {
+  const lines = errorText
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  if (lines.length === 0) {
+    return '';
+  }
+  const firstLine = lines[0];
+  if (firstLine.length > maxLen) {
+    return `${firstLine.slice(0, maxLen).trimEnd()}…`;
+  }
+  return lines.length > 1 ? `${firstLine}…` : firstLine;
+}
+
+export function resolveProbeFailureDetail(
+  entry: MediaDiagnosticEntry,
+  failedJob?: FailedProbeJobInfo,
+): ProbeFailureDetail {
+  const entryRecord = entry as MediaDiagnosticEntry & {
+    probe_error?: unknown;
+    last_error?: unknown;
+  };
+  const inlineError =
+    typeof entryRecord.probe_error === 'string' && entryRecord.probe_error.trim()
+      ? entryRecord.probe_error.trim()
+      : typeof entryRecord.last_error === 'string' && entryRecord.last_error.trim()
+        ? entryRecord.last_error.trim()
+        : '';
+  const errorText = inlineError || failedJob?.error || '';
+  if (errorText) {
+    return {
+      preview: truncateErrorPreview(errorText),
+      fullText: errorText,
+      hasJobError: true,
+      headerMeta: failedJob
+        ? `Job #${failedJob.jobId} (${failedJob.kind}) · attempt ${failedJob.attempts}/${failedJob.maxAttempts}`
+        : `asset #${entry.asset_id ?? '—'}`,
+    };
+  }
+
+  const lines = [
+    `Asset ID: ${entry.asset_id ?? '—'}`,
+    `Item ID: ${entry.item_id ?? '—'}`,
+    `Library: ${entry.library_name} (#${entry.library_id})`,
+    `Path: ${entry.rel_path || '—'}`,
+    `Status: ${entry.status || 'unknown'}`,
+    `Probe Source: ${entry.probe_source || 'failed'}`,
+    `Issues: ${entry.issues.length > 0 ? entry.issues.join(', ') : 'probe_failed'}`,
+    `Last Updated: ${entry.updated_at || '—'}`,
+    '',
+    'No recent failed probe job stderr is retained in the background jobs queue.',
+    'Trigger Re-probe to capture fresh FFmpeg/Rust probe output, or inspect Background Jobs in Libraries.',
+  ];
+  return {
+    preview: 'Probe failed — click Details to inspect diagnostics or check Background Jobs.',
+    fullText: lines.join('\n'),
+    hasJobError: false,
+    headerMeta: `asset #${entry.asset_id ?? '—'}`,
   };
 }

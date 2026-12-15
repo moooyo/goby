@@ -16,7 +16,6 @@ export interface MetadataReidentifyPanelProps {
   applyingKey: string | null;
   onRequestApplyCandidate: (candidate: MetadataCandidate, unlockAll: boolean) => void;
   onError: (message: string | null, toast?: boolean) => void;
-  onClearNotice: () => void;
   onUnauthorized: () => void;
 }
 
@@ -27,7 +26,6 @@ export function MetadataReidentifyPanel({
   applyingKey,
   onRequestApplyCandidate,
   onError,
-  onClearNotice,
   onUnauthorized,
 }: MetadataReidentifyPanelProps) {
   const [reidProvider, setReidProvider] = useState('');
@@ -70,7 +68,6 @@ export function MetadataReidentifyPanel({
     }
     setReidSearching(true);
     onError(null);
-    onClearNotice();
     setBrokenCandidatePosters({});
     try {
       const res = await client.searchMetadataCandidates(trimmed, {

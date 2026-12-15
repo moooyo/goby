@@ -22,6 +22,46 @@ export const CODEC_FORMATS: ReadonlyArray<{ id: MetadataFormat; label: string; e
   { id: 'plex', label: 'Plex Metadata Codec (plex)', ext: '.plex.json' },
 ];
 
+export type MetadataWorkspaceTab = 'details' | 'match' | 'versions' | 'codec';
+
+export const METADATA_WORKSPACE_TABS: ReadonlyArray<{
+  readonly id: MetadataWorkspaceTab;
+  readonly label: string;
+}> = [
+  { id: 'details', label: 'Details' },
+  { id: 'match', label: 'Match & Scrape' },
+  { id: 'versions', label: 'Versions & Graph' },
+  { id: 'codec', label: 'Import / Export' },
+];
+
+export const INSTANT_SEARCH_MIN_CHARS = 2;
+export const INSTANT_SEARCH_DEBOUNCE_MS = 250;
+export const INSTANT_SEARCH_LIMIT = 15;
+
+export function shouldAutoSearchCatalog(query: string): boolean {
+  return query.trim().length >= INSTANT_SEARCH_MIN_CHARS;
+}
+
+export function stepSearchSelectionIndex(
+  currentIndex: number,
+  resultCount: number,
+  direction: 'next' | 'prev',
+): number {
+  if (resultCount <= 0) {
+    return -1;
+  }
+  if (direction === 'next') {
+    if (currentIndex < 0 || currentIndex >= resultCount - 1) {
+      return 0;
+    }
+    return currentIndex + 1;
+  }
+  if (currentIndex <= 0 || currentIndex >= resultCount) {
+    return resultCount - 1;
+  }
+  return currentIndex - 1;
+}
+
 export type PendingMetadataConfirm =
   | { kind: 'unlock_all'; itemId: number; lockedCount: number }
   | {

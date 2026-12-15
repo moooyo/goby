@@ -1,17 +1,28 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { MediaDuplicateGroup, MediaDuplicateItem } from './api/adminClient.ts';
+import type {
+  BackgroundJob,
+  MediaDiagnosticEntry,
+  MediaDuplicateGroup,
+  MediaDuplicateItem,
+} from './api/adminClient.ts';
 import {
+  collectSelectableItemIds,
   computePagination,
   duplicateGroupKey,
+  extractAssetIdFromJob,
+  formatBatchRescrapeSummary,
   formatIssueLabel,
   formatLastSeen,
+  indexFailedProbeJobsByAsset,
   PAGE_LIMIT,
   parsePositiveIntFilter,
   pickDefaultDuplicateTarget,
   probeStateBadgeClass,
   rescanActionKey,
   resolveDuplicateTargetId,
+  resolveProbeFailureDetail,
+  truncateErrorPreview,
 } from './pages/diagnostics/diagnosticsHelpers.ts';
 
 function makeDuplicateItem(overrides: Partial<MediaDuplicateItem> = {}): MediaDuplicateItem {
@@ -157,4 +168,132 @@ test('computePagination calculates page ranges and navigation flags accurately',
     hasPrevPage: true,
     hasNextPage: false,
   });
+});
+
+function makeDiagEntry(overrides: Partial<MediaDiagnosticEntry> = {}): MediaDiagnosticEntry {
+  return {
+    item_id: 10,
+    library_id: 1,
+    library_name: 'Movies',
+    kind: 'movie',
+    title: 'Sample',
+    asset_id: 500,
+    rel_path: 'Movies/Sample.mkv',
+    status: 'active',
+    probe_source: 'probe_failed',
+    has_poster: false,
+    has_overview: false,
+    external_id_count: 0,
+    issues: ['probe_failed'],
+    updated_at: '2026-12-15T10:00:00Z',
+    ...overrides,
+  };
+}
+
+function makeJob(overrides: Partial<BackgroundJob> = {}): BackgroundJob {
+  return {
+    id: 1,
+    kind: 'build_media_index',
+    resource_key: 'asset:500:rev:1',
+    priority: 50,
+    state: 'failed',
+    attempts: 3,
+    max_attempts: 3,
+    last_error: 'rust probe error: moov atom not found',
+    created_at: '2026-12-15T09:55:00Z',
+    updated_at: '2026-12-15T10:00:00Z',
+    ...overrides,
+  };
+}
+
+test('collectSelectableItemIds extracts unique positive item IDs in order', () => {
+  const items = [
+    makeDiagEntry({ item_id: 12 }),
+    makeDiagEntry({ item_id: undefined }),
+    makeDiagEntry({ item_id: 0 }),
+    makeDiagEntry({ item_id: 12 }),
+    makeDiagEntry({ item_id: 34 }),
+  ];
+  assert.deepEqual(collectSelectableItemIds(items), [12, 34]);
+});
+
+test('formatBatchRescrapeSummary selects tone and summary copy for ok, partial, and total failure', () => {
+  assert.deepEqual(formatBatchRescrapeSummary(5, 0), {
+    tone: 'ok',
+    message: 'Queued 5 rescrape job(s).',
+  });
+  assert.deepEqual(formatBatchRescrapeSummary(3, 2), {
+    tone: 'warn',
+    message: 'Queued 3 rescrape job(s) (2 failed).',
+  });
+  assert.deepEqual(formatBatchRescrapeSummary(0, 4), {
+    tone: 'err',
+    message: 'Queued 0 rescrape job(s) (4 failed).',
+  });
+});
+
+test('extractAssetIdFromJob and indexFailedProbeJobsByAsset keep latest failed probe error per asset', () => {
+  assert.equal(extractAssetIdFromJob({ resource_key: 'asset:42:rev:2' }), 42);
+  assert.equal(extractAssetIdFromJob({ resource_key: 'reprobe:asset:99' }), 99);
+  assert.equal(
+    extractAssetIdFromJob({ resource_key: 'other', payload: { asset_id: 77 } }),
+    77,
+  );
+  assert.equal(extractAssetIdFromJob({ resource_key: 'library:3' }), undefined);
+
+  const jobs = [
+    makeJob({
+      id: 10,
+      resource_key: 'asset:500:rev:1',
+      last_error: 'older probe error',
+      updated_at: '2026-12-15T09:00:00Z',
+    }),
+    makeJob({
+      id: 11,
+      resource_key: 'reprobe:asset:500',
+      last_error: 'newer probe stderr\nline 2',
+      updated_at: '2026-12-15T10:00:00Z',
+    }),
+    makeJob({
+      id: 12,
+      kind: 'library_scan',
+      resource_key: 'library:1',
+      last_error: 'unrelated scan error',
+    }),
+    makeJob({
+      id: 13,
+      state: 'done',
+      resource_key: 'asset:501:rev:1',
+      last_error: 'should ignore done job',
+    }),
+  ];
+
+  const indexed = indexFailedProbeJobsByAsset(jobs);
+  assert.equal(indexed.size, 1);
+  assert.equal(indexed.get(500)?.jobId, 11);
+  assert.equal(indexed.get(500)?.error, 'newer probe stderr\nline 2');
+});
+
+test('truncateErrorPreview and resolveProbeFailureDetail handle both job errors and fallback diagnostics', () => {
+  assert.equal(truncateErrorPreview('first line\nsecond line'), 'first line…');
+  assert.equal(truncateErrorPreview('short error'), 'short error');
+  assert.equal(truncateErrorPreview('x'.repeat(100), 10), `${'x'.repeat(10)}…`);
+
+  const entry = makeDiagEntry({ asset_id: 500, rel_path: 'Movies/Corrupt.mkv' });
+  const withJob = resolveProbeFailureDetail(entry, {
+    jobId: 88,
+    kind: 'build_media_index',
+    error: 'ffmpeg stderr: invalid data found when processing input\nfull trace',
+    attempts: 3,
+    maxAttempts: 3,
+    updatedAt: '2026-12-15T10:00:00Z',
+  });
+  assert.equal(withJob.hasJobError, true);
+  assert.ok(withJob.fullText.includes('full trace'));
+  assert.ok(withJob.headerMeta.includes('Job #88'));
+
+  const withoutJob = resolveProbeFailureDetail(entry, undefined);
+  assert.equal(withoutJob.hasJobError, false);
+  assert.ok(withoutJob.fullText.includes('Movies/Corrupt.mkv'));
+  assert.ok(withoutJob.fullText.includes('Asset ID: 500'));
 });

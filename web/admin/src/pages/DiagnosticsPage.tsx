@@ -19,15 +19,22 @@ import { DiagnosticsMissingFilesTable } from './diagnostics/DiagnosticsMissingFi
 import { DiagnosticsProbeTable } from './diagnostics/DiagnosticsProbeTable';
 import {
   CATEGORY_TABS,
+  collectSelectableItemIds,
   computePagination,
   duplicateGroupKey,
   EMPTY_SUMMARY,
+  formatBatchRescrapeSummary,
+  indexFailedProbeJobsByAsset,
   PAGE_LIMIT,
   parsePositiveIntFilter,
   rescanActionKey,
   resolveDuplicateTargetId,
 } from './diagnostics/diagnosticsHelpers';
-import type { PendingBatchReprobe, PendingMergeConfirm } from './diagnostics/diagnosticsHelpers';
+import type {
+  FailedProbeJobInfo,
+  PendingBatchReprobe,
+  PendingMergeConfirm,
+} from './diagnostics/diagnosticsHelpers';
 
 export interface DiagnosticsPageProps {
   client: AdminClient;
@@ -75,6 +82,16 @@ export function DiagnosticsPage({
 
   // Action & confirmation state (per-row Set prevents concurrent actions clearing each other's lock)
   const [busyActionKeys, setBusyActionKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const [selectedItemIds, setSelectedItemIds] = useState<ReadonlySet<number>>(() => new Set());
+  const [batchRescraping, setBatchRescraping] = useState(false);
+  const [batchRescrapeProgress, setBatchRescrapeProgress] = useState<{
+    done: number;
+    total: number;
+  } | null>(null);
+  const [failedProbeJobs, setFailedProbeJobs] = useState<ReadonlyMap<number, FailedProbeJobInfo>>(
+    () => new Map(),
+  );
+  const [orphanNoticeDismissed, setOrphanNoticeDismissed] = useState(false);
   const [selectedTargets, setSelectedTargets] = useState<Record<string, number>>({});
   const [pendingBatchReprobe, setPendingBatchReprobe] = useState<PendingBatchReprobe | null>(null);
   const [batchReprobing, setBatchReprobing] = useState(false);
@@ -84,6 +101,14 @@ export function DiagnosticsPage({
 
   const hasLoadedRef = useRef(false);
   const requestSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const markBusy = useCallback((key: string) => {
     setBusyActionKeys((prev) => {
@@ -157,6 +182,11 @@ export function DiagnosticsPage({
 
   const parsedLibraryId = useMemo(() => parsePositiveIntFilter(libraryFilter), [libraryFilter]);
 
+  // Reset batch selection whenever tab, page, or filter changes.
+  useEffect(() => {
+    setSelectedItemIds(new Set());
+  }, [category, parsedLibraryId, kindFilter, debouncedQuery, offset]);
+
   const loadDiagnostics = useCallback(
     async (opts: { silent?: boolean } = {}) => {
       const silent = opts.silent ?? false;
@@ -170,7 +200,7 @@ export function DiagnosticsPage({
         setError(null);
       }
       try {
-        const res = await client.getMediaDiagnostics({
+        const diagPromise = client.getMediaDiagnostics({
           libraryId: parsedLibraryId,
           category,
           kind: kindFilter || undefined,
@@ -178,9 +208,37 @@ export function DiagnosticsPage({
           limit: PAGE_LIMIT,
           offset,
         });
+        const jobsPromise =
+          category === 'probe_failed'
+            ? client.listJobs({ state: 'failed', limit: 200 })
+            : Promise.resolve(null);
+
+        const [diagSettled, jobsSettled] = await Promise.allSettled([diagPromise, jobsPromise]);
         if (reqId !== requestSeqRef.current) {
           return;
         }
+
+        if (
+          (diagSettled.status === 'rejected' &&
+            diagSettled.reason instanceof AdminApiError &&
+            diagSettled.reason.status === 401) ||
+          (jobsSettled.status === 'rejected' &&
+            jobsSettled.reason instanceof AdminApiError &&
+            jobsSettled.reason.status === 401)
+        ) {
+          onUnauthorized();
+          return;
+        }
+
+        if (jobsSettled.status === 'fulfilled' && jobsSettled.value !== null) {
+          setFailedProbeJobs(indexFailedProbeJobsByAsset(jobsSettled.value.jobs ?? []));
+        }
+
+        if (diagSettled.status === 'rejected') {
+          throw diagSettled.reason;
+        }
+
+        const res = diagSettled.value;
         hasLoadedRef.current = true;
         setReport(res);
         setRefreshedAt(new Date().toLocaleTimeString());
@@ -234,6 +292,27 @@ export function DiagnosticsPage({
   const activeTabMeta = CATEGORY_TABS.find((t) => t.id === category) ?? CATEGORY_TABS[0];
   const refreshBusy = initialLoading || manualRefreshing;
 
+  useEffect(() => {
+    if (summary.orphan_assets === 0) {
+      setOrphanNoticeDismissed(false);
+    }
+  }, [summary.orphan_assets]);
+
+  const showBatchRescrapeBar = category === 'unmatched' || category === 'missing_artwork';
+
+  const pageSelectableIds = useMemo(
+    () => (showBatchRescrapeBar ? collectSelectableItemIds(report?.items ?? []) : []),
+    [showBatchRescrapeBar, report],
+  );
+
+  const selectedOnPageIds = useMemo(
+    () => pageSelectableIds.filter((id) => selectedItemIds.has(id)),
+    [pageSelectableIds, selectedItemIds],
+  );
+
+  const allPageSelected =
+    pageSelectableIds.length > 0 && selectedOnPageIds.length === pageSelectableIds.length;
+
   // Resolve target library for contextual batch re-probe bar
   const effectiveBatchLibraryId = useMemo(
     () => parsedLibraryId ?? parsePositiveIntFilter(batchLibraryId),
@@ -244,6 +323,88 @@ export function DiagnosticsPage({
     () => libraries.find((l) => l.id === effectiveBatchLibraryId) ?? null,
     [libraries, effectiveBatchLibraryId],
   );
+
+  function handleToggleSelectItem(itemId: number) {
+    setSelectedItemIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(itemId)) {
+        next.delete(itemId);
+      } else {
+        next.add(itemId);
+      }
+      return next;
+    });
+  }
+
+  function handleSelectAllOnPage() {
+    setSelectedItemIds(new Set(pageSelectableIds));
+  }
+
+  function handleClearSelection() {
+    setSelectedItemIds(new Set());
+  }
+
+  function handleToggleSelectPage() {
+    if (allPageSelected) {
+      handleClearSelection();
+    } else {
+      handleSelectAllOnPage();
+    }
+  }
+
+  async function handleBatchRescrape() {
+    const ids = [...selectedOnPageIds];
+    if (ids.length === 0 || batchRescraping) {
+      return;
+    }
+    setBatchRescraping(true);
+    setBatchRescrapeProgress({ done: 0, total: ids.length });
+
+    let queued = 0;
+    let failed = 0;
+    let done = 0;
+    let unauthorized = false;
+    let nextIdx = 0;
+    const concurrency = Math.min(4, ids.length);
+
+    const runWorker = async () => {
+      while (nextIdx < ids.length && !unauthorized && mountedRef.current) {
+        const id = ids[nextIdx++];
+        try {
+          await client.rescrapeItem(id);
+          queued += 1;
+        } catch (err: unknown) {
+          if (err instanceof AdminApiError && err.status === 401) {
+            unauthorized = true;
+            onUnauthorized();
+            return;
+          }
+          failed += 1;
+        } finally {
+          done += 1;
+          if (mountedRef.current) {
+            setBatchRescrapeProgress({ done, total: ids.length });
+          }
+        }
+      }
+    };
+
+    try {
+      await Promise.all(Array.from({ length: concurrency }, () => runWorker()));
+      if (!mountedRef.current || unauthorized) {
+        return;
+      }
+      const outcome = formatBatchRescrapeSummary(queued, failed);
+      pushToast(outcome.tone, outcome.message);
+      setSelectedItemIds(new Set());
+      void loadDiagnostics({ silent: true });
+    } finally {
+      if (mountedRef.current) {
+        setBatchRescraping(false);
+        setBatchRescrapeProgress(null);
+      }
+    }
+  }
 
   function handleSelectCategory(next: MediaDiagnosticsCategory) {
     if (next !== category) {
@@ -479,9 +640,14 @@ export function DiagnosticsPage({
         </div>
         <div className="page-actions">
           {summary.orphan_assets > 0 && (
-            <span className="badge badge-warn" title="Active assets not attached to any media version">
+            <button
+              type="button"
+              className="badge badge-warn badge-interactive"
+              title="Active assets not attached to any media version — click for remediation guidance"
+              onClick={() => setOrphanNoticeDismissed(false)}
+            >
               Orphan Assets: {summary.orphan_assets}
-            </span>
+            </button>
           )}
           {refreshedAt && <span className="muted-mono">Updated {refreshedAt}</span>}
           <button
@@ -508,21 +674,39 @@ export function DiagnosticsPage({
         onSelectCategory={handleSelectCategory}
       />
 
-      {summary.orphan_assets > 0 && (
+      {summary.orphan_assets > 0 && !orphanNoticeDismissed && (
         <div className="alert alert-warn diag-error-banner" role="status">
           <span>
-            <strong>{summary.orphan_assets} orphan asset(s) detected:</strong> active media
-            asset record(s) are not linked to any catalog version (typically left behind after an
-            interrupted scan or moved media files). Trigger a forced library scan or inspect
-            recent Background Jobs in Libraries to reconcile them.
+            <strong>{summary.orphan_assets} orphan asset(s):</strong> active media files not
+            attached to any catalog version (usually from an interrupted scan or moved files).
+            Re-scan the affected library or verify missing files to reconcile them.
           </span>
-          <button
-            type="button"
-            className="btn btn-ghost btn-sm"
-            onClick={handleOpenLibraries}
-          >
-            Open Libraries &amp; Jobs
-          </button>
+          <div className="action-row">
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={handleOpenLibraries}
+            >
+              Re-scan in Libraries
+            </button>
+            {summary.missing_assets > 0 && category !== 'missing_files' && (
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => handleSelectCategory('missing_files')}
+              >
+                Verify Missing Files
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              aria-label="Dismiss orphan assets notice"
+              onClick={() => setOrphanNoticeDismissed(true)}
+            >
+              Dismiss
+            </button>
+          </div>
         </div>
       )}
 
@@ -549,6 +733,37 @@ export function DiagnosticsPage({
                 : 'No matching issues in current filter'}
             </p>
           </div>
+
+          {showBatchRescrapeBar && pageSelectableIds.length > 0 && (
+            <div className="diag-batch-bar">
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={selectedOnPageIds.length === 0 || batchRescraping}
+                onClick={() => void handleBatchRescrape()}
+              >
+                {batchRescraping && batchRescrapeProgress
+                  ? `Rescraping ${batchRescrapeProgress.done}/${batchRescrapeProgress.total}...`
+                  : `Batch Rescrape Selected (${selectedOnPageIds.length})`}
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                disabled={allPageSelected || batchRescraping}
+                onClick={handleSelectAllOnPage}
+              >
+                Select all on page
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                disabled={selectedOnPageIds.length === 0 || batchRescraping}
+                onClick={handleClearSelection}
+              >
+                Clear selection
+              </button>
+            </div>
+          )}
 
           {showBatchReprobeBar && libraries.length > 0 && (
             <div className="diag-batch-bar">
@@ -613,6 +828,10 @@ export function DiagnosticsPage({
               <DiagnosticsMetadataTable
                 items={report.items}
                 busyActionKeys={busyActionKeys}
+                selectedItemIds={selectedItemIds}
+                batchBusy={batchRescraping}
+                onToggleSelectItem={handleToggleSelectItem}
+                onToggleSelectPage={handleToggleSelectPage}
                 onOpenMetadata={onOpenMetadata}
                 onAutoScrape={(entry) => void handleAutoScrape(entry)}
                 onReimportSidecars={(entry) => void handleReimportSidecars(entry)}
@@ -624,6 +843,7 @@ export function DiagnosticsPage({
                 category={category}
                 items={report.items}
                 busyActionKeys={busyActionKeys}
+                failedProbeJobs={failedProbeJobs}
                 onOpenMetadata={onOpenMetadata}
                 onReprobeAsset={(entry) => void handleReprobeAsset(entry)}
                 onOpenLibraries={handleOpenLibraries}

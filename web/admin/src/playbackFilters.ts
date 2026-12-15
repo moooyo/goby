@@ -1,4 +1,4 @@
-import type { ActiveStream } from './api/adminClient';
+import type { ActiveStream, PlaybackDecisionTrace } from './api/adminClient.ts';
 
 export type PlaybackTierFilter = 'all' | 'direct_play' | 'cmaf_remux' | 'demuxed_hybrid' | 'window_transcode';
 
@@ -12,6 +12,14 @@ export const PLAYBACK_TIER_FILTERS: ReadonlyArray<{
   { id: 'demuxed_hybrid', label: 'Hybrid' },
   { id: 'window_transcode', label: 'Transcode' },
 ];
+
+export function formatUserDisplay(
+  userId: number,
+  userNames?: ReadonlyMap<number, string>,
+): string {
+  const username = userNames?.get(userId)?.trim();
+  return username ? `${username} (#${userId})` : `#${userId}`;
+}
 
 export function normalizeStreamTierFilter(tier: string): PlaybackTierFilter {
   const t = tier.toLowerCase().trim();
@@ -45,6 +53,7 @@ export function filterActiveStreams(
   streams: readonly ActiveStream[],
   tierFilter: PlaybackTierFilter,
   query: string,
+  userNames?: ReadonlyMap<number, string>,
 ): ActiveStream[] {
   const q = query.trim().toLowerCase();
   return streams.filter((s) => {
@@ -52,7 +61,32 @@ export function filterActiveStreams(
       return false;
     }
     if (!q) return true;
-    const hay = `${s.playback_id ?? ''} ${s.session_id} ${s.user_id} ${s.item_id} ${s.asset_id} ${s.node_id} ${s.tier} ${s.state ?? (s.paused ? 'paused' : 'playing')}`.toLowerCase();
+    const username = userNames?.get(s.user_id) ?? '';
+    const hay = `${s.playback_id ?? ''} ${s.session_id} ${s.user_id} ${username} ${s.item_id} ${s.asset_id} ${s.node_id} ${s.tier} ${s.state ?? (s.paused ? 'paused' : 'playing')}`.toLowerCase();
     return hay.includes(q);
+  });
+}
+
+export function filterDecisionTraces(
+  traces: readonly PlaybackDecisionTrace[],
+  tierFilter: string | null,
+  reasonFilter: string | null,
+): PlaybackDecisionTrace[] {
+  const normalizedTier = tierFilter?.trim().toLowerCase() ?? '';
+  const normalizedReason = reasonFilter?.trim().toLowerCase() ?? '';
+  if (!normalizedTier && !normalizedReason) {
+    return [...traces];
+  }
+  return traces.filter((trace) => {
+    if (normalizedTier && (trace.tier ?? '').trim().toLowerCase() !== normalizedTier) {
+      return false;
+    }
+    if (
+      normalizedReason &&
+      (trace.transcode_reason ?? '').trim().toLowerCase() !== normalizedReason
+    ) {
+      return false;
+    }
+    return true;
   });
 }
