@@ -223,7 +223,7 @@ func (s *Service) streamMKVRawWindow(
 		ra      io.ReaderAt
 		closeRA func()
 	)
-	if s.blockCache != nil {
+	if s.blockCache != nil && !isLocalPOSIXBackend(backend) {
 		bcra := s.newMKVReaderAt(pipeCtx, backend, asset)
 		ra = wrapContextReaderAt(pipeCtx, bcra)
 		closeRA = func() { _ = bcra.Close() }
@@ -353,42 +353,40 @@ func (s *Service) streamDemuxWindow(
 		}
 
 		seq := uint32(1)
+		budget := cmaf.DefaultFragmentBudget()
+		writeFrag := func(data []byte, _ cmaf.FragmentMeta) error {
+			_, err := pw.Write(data)
+			return err
+		}
 		for _, seg := range selected {
 			if err := pipeCtx.Err(); err != nil {
 				_ = pw.CloseWithError(err)
 				return
 			}
-			tracks := make([]cmaf.SegmentTrack, 0, 2)
 			if includeVideo {
-				video, err := cached.index.ReadVideoSegmentWithPolicy(ra, seg, policy)
+				res, err := cached.index.StreamVideoMediaSegmentWithBudget(ra, seq, seg, policy, budget, writeFrag)
 				if err != nil {
 					_ = pw.CloseWithError(err)
 					return
 				}
-				video.TrackID = 1
-				tracks = append(tracks, video)
+				seq = res.NextSequenceNumber
 			}
 			if audioPos >= 0 {
-				audio, err := cached.index.ReadAudioSegmentWithPolicy(ra, audioPos, seg, policy)
+				audioTrackID := uint32(1)
+				if includeVideo {
+					audioTrackID = 2
+				}
+				res, err := cached.index.StreamAudioTrackMediaSegmentWithBudget(ra, audioPos, audioTrackID, seq, seg, policy, budget, writeFrag)
 				// An audio track can end before the video. Do not mask malformed data or I/O failures.
-				if err != nil && (!includeVideo || !errors.Is(err, cmaf.ErrFallback{Reason: "segment_empty"})) {
+				if err != nil {
+					if includeVideo && errors.Is(err, cmaf.ErrFallback{Reason: "segment_empty"}) {
+						continue
+					}
 					_ = pw.CloseWithError(err)
 					return
 				}
-				if len(audio.Samples) > 0 {
-					audio.TrackID = uint32(len(tracks) + 1)
-					tracks = append(tracks, audio)
-				}
+				seq = res.NextSequenceNumber
 			}
-			result, err := cmaf.BuildMediaSegmentFragments(seq, tracks, cmaf.DefaultFragmentBudget(), func(data []byte, _ cmaf.FragmentMeta) error {
-				_, err := pw.Write(data)
-				return err
-			})
-			if err != nil {
-				_ = pw.CloseWithError(err)
-				return
-			}
-			seq = result.NextSequenceNumber
 		}
 		_ = pw.Close()
 	}()

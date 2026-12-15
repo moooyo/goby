@@ -93,41 +93,6 @@ type RawAudioSegment struct {
 	Packets        []RawAudioPacket
 }
 
-// ReadRawAudioSegment extracts raw encoded audio samples for any indexed audio
-// track (including non-CMAF tracks such as TrueHD, MLP, and DTS) without
-// requiring CMAFMuxable == true.
-func (idx *MultiAudioIndex) ReadRawAudioSegment(r io.ReaderAt, audioPos int, seg SegmentSpec) (SegmentTrack, error) {
-	return idx.ReadRawAudioSegmentWithPolicy(r, audioPos, seg, DefaultCoalescePolicy())
-}
-
-// ReadRawAudioSegmentWithPolicy extracts raw encoded audio samples for any
-// indexed audio track using the supplied MP4 read coalescing policy.
-func (idx *MultiAudioIndex) ReadRawAudioSegmentWithPolicy(
-	r io.ReaderAt,
-	audioPos int,
-	seg SegmentSpec,
-	policy CoalescePolicy,
-) (SegmentTrack, error) {
-	if idx == nil || r == nil {
-		return SegmentTrack{}, ErrFallback{Reason: "nil_index_or_reader"}
-	}
-	if audioPos < 0 || audioPos >= len(idx.AudioTracks) {
-		return SegmentTrack{}, ErrFallback{Reason: "audio_track_not_found"}
-	}
-	switch idx.Container {
-	case "mp4":
-		return idx.readMP4AudioSegmentWithPolicy(r, audioPos, seg, policy)
-	case "mkv":
-		m := idx.mkv
-		if m == nil || audioPos >= len(m.audios) || m.audios[audioPos] == nil || len(m.cues) == 0 {
-			return SegmentTrack{}, ErrFallback{Reason: "mkv_not_indexed"}
-		}
-		return readMKVSingleTrackWithPolicy(m, idx.DurationMS, r, seg, nil, m.audios[audioPos], policy)
-	default:
-		return SegmentTrack{}, ErrFallback{Reason: "unknown_container"}
-	}
-}
-
 // BuildRawAudioSegment reads and serializes one GBRA v1 raw audio segment for
 // the audio track at 0-based position audioPos within idx.AudioTracks.
 func (idx *MultiAudioIndex) BuildRawAudioSegment(r io.ReaderAt, audioPos int, seg SegmentSpec) ([]byte, error) {
@@ -154,43 +119,6 @@ func (idx *MultiAudioIndex) BuildRawAudioSegmentWithPolicy(
 		return nil, err
 	}
 	return out, nil
-}
-
-// MarshalRawAudioSegment encodes cfg and track into the deterministic GBRA v1
-// binary envelope:
-//
-//	[0:4]   "GBRA" magic
-//	[4]     version (1)
-//	[5]     RawAudioCodecID
-//	[6:8]   channels (uint16 BE)
-//	[8:12]  sampleRate (uint32 BE)
-//	[12:16] timescale (uint32 BE)
-//	[16:24] baseDecodeTime (uint64 BE, in timescale ticks)
-//	[24:28] packetCount (uint32 BE)
-//	[28:32] codecConfigLen (uint32 BE)
-//	[32..]  codecConfig bytes, then packetCount * (duration u32 BE, size u32 BE, payload)
-func MarshalRawAudioSegment(cfg TrackConfig, containerCodecID string, track SegmentTrack) ([]byte, error) {
-	hdr, err := buildRawAudioHeaderBytes(cfg, containerCodecID, track.BaseMediaDecodeTime, len(track.Samples))
-	if err != nil {
-		return nil, err
-	}
-	totalBytes := len(hdr)
-	for _, s := range track.Samples {
-		if len(s.Data) > maxRawAudioPacketBytes {
-			return nil, ErrFallback{Reason: "raw_audio_packet_too_large"}
-		}
-		totalBytes += 8 + len(s.Data)
-	}
-
-	buf := make([]byte, totalBytes)
-	pos := copy(buf, hdr)
-	for _, s := range track.Samples {
-		binary.BigEndian.PutUint32(buf[pos:pos+4], s.Duration)
-		binary.BigEndian.PutUint32(buf[pos+4:pos+8], uint32(len(s.Data)))
-		pos += 8
-		pos += copy(buf[pos:], s.Data)
-	}
-	return buf, nil
 }
 
 // UnmarshalRawAudioSegment parses a GBRA v1 binary envelope.

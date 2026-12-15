@@ -4,11 +4,12 @@ import (
 	"encoding/binary"
 	"io"
 	"math"
+	"sort"
 )
 
 const (
 	// maxStreamReadBatchBytes bounds how many raw sample payload bytes are read
-	// ahead per coalesced batch during bounded CMAF fragment streaming.
+	// ahead per coalesced batch during fallback/raw-audio streaming.
 	maxStreamReadBatchBytes int64 = 4 << 20
 
 	// maxStreamReadBatchSamples bounds the per-batch sample descriptor count so
@@ -23,6 +24,11 @@ const (
 	// maxRawAudioStreamChunkBytes bounds each emitted chunk during streaming GBRA
 	// raw-audio segment delivery.
 	maxRawAudioStreamChunkBytes int64 = 4 << 20
+
+	// Per-fragment box header overhead bounds for fast admission estimation:
+	// moof(8) + mfhd(16) + traf(8) + tfhd(20) + tfdt(20) + trun_hdr(20..24) + mdat(8).
+	minSingleTrackFragOverhead int64 = stypBoxSize + moofHeaderAndMFHDSize + 48 + 20 + mdatHeaderSize
+	maxSingleTrackFragOverhead int64 = moofHeaderAndMFHDSize + 48 + 24 + mdatHeaderSize
 )
 
 // EstimateVideoSegmentBytes returns an estimated total CMAF segment byte length
@@ -50,6 +56,19 @@ func (idx *MultiAudioIndex) EstimateVideoSegmentBytesWithBudget(seg SegmentSpec,
 	return est, true
 }
 
+func (idx *MultiAudioIndex) resolveMP4AudioRange(audioPos int, seg SegmentSpec, requireMuxable bool) (audio *mp4TrackTable, aStart, aEnd int, winDurMS int64, ok bool) {
+	if idx == nil || idx.Container != "mp4" || idx.mp4 == nil || audioPos < 0 || audioPos >= len(idx.mp4.audios) || idx.mp4.audios[audioPos] == nil {
+		return nil, 0, 0, 0, false
+	}
+	if audioPos >= len(idx.AudioTracks) || (requireMuxable && !idx.AudioTracks[audioPos].CMAFMuxable) {
+		return nil, 0, 0, 0, false
+	}
+	audio = idx.mp4.audios[audioPos]
+	_, _, winStartMS, winEndMS, isLastSeg := resolveMP4SegmentWindow(idx.mp4.video, seg, idx.DurationMS)
+	aStart, aEnd = selectMP4AudioRange(audio, winStartMS, winEndMS, isLastSeg)
+	return audio, aStart, aEnd, winEndMS - winStartMS, true
+}
+
 // EstimateAudioSegmentBytes returns an estimated total CMAF segment byte length
 // for audioPos in seg using DefaultFragmentBudget() with zero origin I/O.
 func (idx *MultiAudioIndex) EstimateAudioSegmentBytes(audioPos int, seg SegmentSpec) (int64, bool) {
@@ -59,16 +78,8 @@ func (idx *MultiAudioIndex) EstimateAudioSegmentBytes(audioPos int, seg SegmentS
 // EstimateAudioSegmentBytesWithBudget estimates the total CMAF byte length of
 // audioPos in seg under budget without reading sample payloads.
 func (idx *MultiAudioIndex) EstimateAudioSegmentBytesWithBudget(audioPos int, seg SegmentSpec, budget FragmentBudget) (int64, bool) {
-	if idx == nil || idx.Container != "mp4" || idx.mp4 == nil || audioPos < 0 || audioPos >= len(idx.mp4.audios) || idx.mp4.audios[audioPos] == nil {
-		return 0, false
-	}
-	if audioPos >= len(idx.AudioTracks) || !idx.AudioTracks[audioPos].CMAFMuxable {
-		return 0, false
-	}
-	audio := idx.mp4.audios[audioPos]
-	_, _, winStartMS, winEndMS, isLastSeg := resolveMP4SegmentWindow(idx.mp4.video, seg, idx.DurationMS)
-	aStart, aEnd := selectMP4AudioRange(audio, winStartMS, winEndMS, isLastSeg)
-	if aEnd <= aStart {
+	audio, aStart, aEnd, _, ok := idx.resolveMP4AudioRange(audioPos, seg, true)
+	if !ok || aEnd <= aStart {
 		return 0, false
 	}
 	est, err := estimateMP4TrackSegmentBytes(audio, aStart, aEnd, true, budget)
@@ -78,25 +89,85 @@ func (idx *MultiAudioIndex) EstimateAudioSegmentBytesWithBudget(audioPos int, se
 	return est, true
 }
 
+// CheckVideoSegmentAdmission decides whether the video track in seg fits within
+// limit using O(1)/bounded payload-size bounds, avoiding a full STTS/CTTS/STSS
+// walk except in the narrow ~1-2 KiB band straddling limit.
+func (idx *MultiAudioIndex) CheckVideoSegmentAdmission(seg SegmentSpec, limit int64) (useCached, knownExceeds bool, estBytes int64, ok bool) {
+	if idx == nil || idx.Container != "mp4" || idx.mp4 == nil || idx.mp4.video == nil || limit <= 0 {
+		return false, false, 0, false
+	}
+	vStart, vEnd := selectMP4VideoRange(idx.mp4.video, seg)
+	return checkMP4TrackAdmission(idx.mp4.video, vStart, vEnd, false, seg.DurationMS(), DefaultFragmentBudget(), limit)
+}
+
+// CheckAudioSegmentAdmission decides whether audioPos in seg fits within limit
+// using O(1)/bounded payload-size bounds, avoiding a full STTS/CTTS/STSS walk
+// except in the narrow band straddling limit.
+func (idx *MultiAudioIndex) CheckAudioSegmentAdmission(audioPos int, seg SegmentSpec, limit int64) (useCached, knownExceeds bool, estBytes int64, ok bool) {
+	if limit <= 0 {
+		return false, false, 0, false
+	}
+	audio, aStart, aEnd, winDurMS, ok := idx.resolveMP4AudioRange(audioPos, seg, true)
+	if !ok {
+		return false, false, 0, false
+	}
+	return checkMP4TrackAdmission(audio, aStart, aEnd, true, winDurMS, DefaultFragmentBudget(), limit)
+}
+
+func checkMP4TrackAdmission(tbl *mp4TrackTable, start, end int, isAudio bool, segDurMS int64, budget FragmentBudget, limit int64) (useCached, knownExceeds bool, estBytes int64, ok bool) {
+	n := end - start
+	if n <= 0 {
+		return false, false, 0, false
+	}
+	b, err := budget.normalized()
+	if err != nil {
+		return false, false, 0, false
+	}
+	payload := tbl.sampleSizeSum(start, end)
+	minBytes := minSingleTrackFragOverhead + payload + int64(n)*8
+	if minBytes > limit {
+		return false, true, minBytes, true
+	}
+
+	estFrags := max(int64(1), (payload+b.TargetBytes-1)/b.TargetBytes)
+	if b.TargetDurationMS > 0 {
+		durMS := segDurMS
+		if durMS <= 0 && tbl.cfg.Timescale > 0 {
+			durTicks := tbl.dtsAt(end) - tbl.dtsAt(start)
+			if durTicks > 0 {
+				durMS = RescaleInt64(durTicks, MillisecondsPerSecond, int64(tbl.cfg.Timescale))
+			}
+		}
+		if durMS > 0 {
+			durFrags := (durMS + b.TargetDurationMS - 1) / b.TargetDurationMS
+			if durFrags > estFrags {
+				estFrags = durFrags
+			}
+		}
+	}
+	maxFrags := min(estFrags+1, int64(n))
+	maxBytes := stypBoxSize + payload + int64(n)*16 + maxFrags*maxSingleTrackFragOverhead
+	if maxBytes <= limit {
+		return true, false, maxBytes, true
+	}
+
+	// Narrow borderline band: compute exact size.
+	est, err := estimateMP4TrackSegmentBytes(tbl, start, end, isAudio, b)
+	if err != nil {
+		return false, false, 0, false
+	}
+	return est <= limit, est > limit, est, true
+}
+
 // EstimateRawAudioSegmentBytes returns the exact GBRA v1 byte length for
 // audioPos in seg from in-memory MP4 metadata with zero origin I/O.
 func (idx *MultiAudioIndex) EstimateRawAudioSegmentBytes(audioPos int, seg SegmentSpec) (int64, bool) {
-	if idx == nil || idx.Container != "mp4" || idx.mp4 == nil || audioPos < 0 || audioPos >= len(idx.mp4.audios) || idx.mp4.audios[audioPos] == nil {
+	audio, aStart, aEnd, _, ok := idx.resolveMP4AudioRange(audioPos, seg, false)
+	if !ok || aEnd <= aStart {
 		return 0, false
 	}
-	if audioPos >= len(idx.AudioTracks) {
-		return 0, false
-	}
-	audio := idx.mp4.audios[audioPos]
-	_, _, winStartMS, winEndMS, isLastSeg := resolveMP4SegmentWindow(idx.mp4.video, seg, idx.DurationMS)
-	aStart, aEnd := selectMP4AudioRange(audio, winStartMS, winEndMS, isLastSeg)
-	if aEnd <= aStart {
-		return 0, false
-	}
-	total := int64(rawAudioHeaderSize) + int64(len(idx.AudioTracks[audioPos].Config.CodecConfig))
-	for i := aStart; i < aEnd; i++ {
-		total += 8 + int64(audio.sampleSize(i))
-	}
+	n := int64(aEnd - aStart)
+	total := int64(rawAudioHeaderSize) + int64(len(idx.AudioTracks[audioPos].Config.CodecConfig)) + n*8 + audio.sampleSizeSum(aStart, aEnd)
 	return total, true
 }
 
@@ -130,13 +201,13 @@ func (idx *MultiAudioIndex) StreamVideoMediaSegmentWithBudget(
 			return SegmentBuildResult{}, ErrFallback{Reason: "mp4_not_indexed"}
 		}
 		vStart, vEnd := selectMP4VideoRange(m.video, seg)
-		return streamMP4TrackSegment(r, m.video, m.fileSize, vStart, vEnd, false, seq, policy, budget, emit)
+		return streamMP4TrackSegment(r, m.video, m.fileSize, vStart, vEnd, false, 1, seq, policy, budget, emit)
 	case "mkv":
 		m := idx.mkv
 		if m == nil || m.video == nil || len(m.cues) == 0 {
 			return SegmentBuildResult{}, ErrFallback{Reason: "mkv_not_indexed"}
 		}
-		return streamMKVTrackSegment(m, idx.DurationMS, r, seg, m.video, nil, seq, policy, budget, emit)
+		return streamMKVTrackSegment(m, idx.DurationMS, r, seg, m.video, nil, 1, seq, policy, budget, emit)
 	default:
 		return SegmentBuildResult{}, ErrFallback{Reason: "unknown_container"}
 	}
@@ -155,6 +226,22 @@ func (idx *MultiAudioIndex) StreamAudioMediaSegmentWithBudget(
 	budget FragmentBudget,
 	emit func(frag []byte, meta FragmentMeta) error,
 ) (SegmentBuildResult, error) {
+	return idx.StreamAudioTrackMediaSegmentWithBudget(r, audioPos, 1, seq, seg, policy, budget, emit)
+}
+
+// StreamAudioTrackMediaSegmentWithBudget demuxes, normalizes, and emits bounded
+// atomic single-track CMAF audio fragments stamped with trackID (e.g. track_ID=1
+// for standalone audio renditions, track_ID=2 for muxed Demux-at-Edge windows).
+func (idx *MultiAudioIndex) StreamAudioTrackMediaSegmentWithBudget(
+	r io.ReaderAt,
+	audioPos int,
+	trackID uint32,
+	seq uint32,
+	seg SegmentSpec,
+	policy CoalescePolicy,
+	budget FragmentBudget,
+	emit func(frag []byte, meta FragmentMeta) error,
+) (SegmentBuildResult, error) {
 	if idx == nil || r == nil {
 		return SegmentBuildResult{}, ErrFallback{Reason: "nil_index_or_reader"}
 	}
@@ -163,6 +250,9 @@ func (idx *MultiAudioIndex) StreamAudioMediaSegmentWithBudget(
 	}
 	if !idx.AudioTracks[audioPos].CMAFMuxable {
 		return SegmentBuildResult{}, ErrFallback{Reason: "audio_track_not_cmaf_muxable"}
+	}
+	if trackID == 0 {
+		trackID = 1
 	}
 	switch idx.Container {
 	case "mp4":
@@ -173,13 +263,13 @@ func (idx *MultiAudioIndex) StreamAudioMediaSegmentWithBudget(
 		audio := m.audios[audioPos]
 		_, _, winStartMS, winEndMS, isLastSeg := resolveMP4SegmentWindow(m.video, seg, idx.DurationMS)
 		aStart, aEnd := selectMP4AudioRange(audio, winStartMS, winEndMS, isLastSeg)
-		return streamMP4TrackSegment(r, audio, m.fileSize, aStart, aEnd, true, seq, policy, budget, emit)
+		return streamMP4TrackSegment(r, audio, m.fileSize, aStart, aEnd, true, trackID, seq, policy, budget, emit)
 	case "mkv":
 		m := idx.mkv
 		if m == nil || audioPos >= len(m.audios) || m.audios[audioPos] == nil || len(m.cues) == 0 {
 			return SegmentBuildResult{}, ErrFallback{Reason: "mkv_not_indexed"}
 		}
-		return streamMKVTrackSegment(m, idx.DurationMS, r, seg, nil, m.audios[audioPos], seq, policy, budget, emit)
+		return streamMKVTrackSegment(m, idx.DurationMS, r, seg, nil, m.audios[audioPos], trackID, seq, policy, budget, emit)
 	default:
 		return SegmentBuildResult{}, ErrFallback{Reason: "unknown_container"}
 	}
@@ -223,10 +313,33 @@ func (idx *MultiAudioIndex) StreamRawAudioSegmentWithPolicy(
 	}
 }
 
+type plannedSample struct {
+	off    int64
+	size   int32
+	dur    uint32
+	cts    int32
+	isSync bool
+	data   []byte // non-nil when sliced from a retained <=8 MiB MKV cluster span
+}
+
+type plannedSingleTrackFragment struct {
+	includeStyp bool
+	seq         uint32
+	state       trackFragState
+	meta        FragmentMeta
+}
+
+type sampleDstReq struct {
+	srcOff int64
+	dstOff int
+	size   int
+}
+
 // singleTrackFragmentEmitter packs normalized samples for a single CMAF track
-// (track_ID = 1) into consecutive bounded moof+mdat fragments on sample
-// boundaries, retaining only the current fragment's samples in memory.
+// into consecutive bounded moof+mdat fragments on sample boundaries, retaining
+// only the current fragment's samples in memory.
 type singleTrackFragmentEmitter struct {
+	trackID           uint32
 	seq               uint32
 	codec             Codec
 	timescale         uint32
@@ -234,6 +347,7 @@ type singleTrackFragmentEmitter struct {
 	budget            FragmentBudget
 	estimatedSegBytes int64
 	emit              func(frag []byte, meta FragmentMeta) error
+	recordPlan        bool
 
 	fragIdx         int
 	sampleCursor    int
@@ -241,16 +355,19 @@ type singleTrackFragmentEmitter struct {
 	state           trackFragState
 	samples         []Sample
 	metas           []FragmentMeta
+	plan            []plannedSingleTrackFragment
 	totalSegBytes   int64
 	maxBoxBytesUsed int64
 }
 
 func newSingleTrackFragmentEmitter(
+	trackID uint32,
 	seq uint32,
 	cfg TrackConfig,
 	baseDTS uint64,
 	budget FragmentBudget,
 	estimatedSegBytes int64,
+	recordPlan bool,
 	emit func(frag []byte, meta FragmentMeta) error,
 ) (*singleTrackFragmentEmitter, error) {
 	b, err := budget.normalized()
@@ -260,7 +377,11 @@ func newSingleTrackFragmentEmitter(
 	if !cfg.Codec.Valid() {
 		return nil, ErrFallback{Reason: "segment_unsupported_codec"}
 	}
+	if trackID == 0 {
+		trackID = 1
+	}
 	return &singleTrackFragmentEmitter{
+		trackID:           trackID,
 		seq:               seq,
 		codec:             cfg.Codec,
 		timescale:         cfg.Timescale,
@@ -268,6 +389,7 @@ func newSingleTrackFragmentEmitter(
 		budget:            b,
 		estimatedSegBytes: estimatedSegBytes,
 		emit:              emit,
+		recordPlan:        recordPlan,
 		curDTS:            baseDTS,
 		state: trackFragState{
 			trackIdx: 0,
@@ -293,7 +415,7 @@ func (e *singleTrackFragmentEmitter) pushMeta(sampleIdx int, sampleBytes int, du
 func (e *singleTrackFragmentEmitter) pushSample(sampleIdx int, sampleBytes int, s Sample, storePayload bool) error {
 	if stypBoxSize > e.budget.MaxBoxBytes {
 		return ErrOversizedSample{
-			TrackID:     1,
+			TrackID:     e.trackID,
 			SampleIndex: sampleIdx,
 			SampleBytes: sampleBytes,
 			BoxType:     "styp",
@@ -304,7 +426,7 @@ func (e *singleTrackFragmentEmitter) pushSample(sampleIdx int, sampleBytes int, 
 	mdatSingle := mdatHeaderSize + int64(sampleBytes)
 	if mdatSingle > e.budget.MaxBoxBytes {
 		return ErrOversizedSample{
-			TrackID:     1,
+			TrackID:     e.trackID,
 			SampleIndex: sampleIdx,
 			SampleBytes: sampleBytes,
 			BoxType:     "mdat",
@@ -327,7 +449,7 @@ func (e *singleTrackFragmentEmitter) pushSample(sampleIdx int, sampleBytes int, 
 		if newMoof > e.budget.MaxBoxBytes {
 			if e.state.count == 0 {
 				return ErrOversizedSample{
-					TrackID:     1,
+					TrackID:     e.trackID,
 					SampleIndex: sampleIdx,
 					SampleBytes: sampleBytes,
 					BoxType:     "moof",
@@ -343,7 +465,7 @@ func (e *singleTrackFragmentEmitter) pushSample(sampleIdx int, sampleBytes int, 
 		if newMdat > e.budget.MaxBoxBytes {
 			if e.state.count == 0 {
 				return ErrOversizedSample{
-					TrackID:     1,
+					TrackID:     e.trackID,
 					SampleIndex: sampleIdx,
 					SampleBytes: sampleBytes,
 					BoxType:     "mdat",
@@ -359,7 +481,7 @@ func (e *singleTrackFragmentEmitter) pushSample(sampleIdx int, sampleBytes int, 
 		if newMoof+newMdat > math.MaxInt32 {
 			if e.state.count == 0 {
 				return ErrOversizedSample{
-					TrackID:     1,
+					TrackID:     e.trackID,
 					SampleIndex: sampleIdx,
 					SampleBytes: sampleBytes,
 					BoxType:     "mdat",
@@ -423,7 +545,7 @@ func (e *singleTrackFragmentEmitter) flush() error {
 		StartsWithSync:        e.state.firstIsSync,
 		Tracks: []FragmentTrackMeta{
 			{
-				TrackID:             1,
+				TrackID:             e.trackID,
 				Codec:               e.codec,
 				Timescale:           e.timescale,
 				BaseMediaDecodeTime: e.state.baseDTS,
@@ -436,6 +558,14 @@ func (e *singleTrackFragmentEmitter) flush() error {
 		},
 	}
 	e.metas = append(e.metas, meta)
+	if e.recordPlan {
+		e.plan = append(e.plan, plannedSingleTrackFragment{
+			includeStyp: includeStyp,
+			seq:         fragSeq,
+			state:       e.state,
+			meta:        meta,
+		})
+	}
 
 	if e.emit != nil {
 		localState := e.state
@@ -449,7 +579,7 @@ func (e *singleTrackFragmentEmitter) flush() error {
 		w := newBoxWriter(int(fragTotal))
 		writeMediaFragment(w, []SegmentTrack{
 			{
-				TrackID:   1,
+				TrackID:   e.trackID,
 				Codec:     e.codec,
 				Timescale: e.timescale,
 				Samples:   e.samples,
@@ -486,6 +616,11 @@ func (e *singleTrackFragmentEmitter) finish() (SegmentBuildResult, error) {
 			e.metas[i].SegmentEstimatedBytes = e.totalSegBytes
 		}
 	}
+	for i := range e.plan {
+		if e.plan[i].meta.SegmentEstimatedBytes == 0 {
+			e.plan[i].meta.SegmentEstimatedBytes = e.totalSegBytes
+		}
+	}
 	return SegmentBuildResult{
 		FragmentCount:      len(e.metas),
 		TotalBytes:         int(e.totalSegBytes),
@@ -499,21 +634,37 @@ func codecCanShrinkOnNormalize(c Codec) bool {
 	return c == CodecHEVC || c == CodecAV1 || c == CodecAAC
 }
 
+func codecAlwaysNoopNormalize(c Codec) bool {
+	switch c {
+	case CodecOpus, CodecAC3, CodecEAC3, CodecFLAC, CodecTrueHD, CodecDTS, CodecPCM:
+		return true
+	default:
+		return false
+	}
+}
+
+func codecAlwaysRewritesNormalize(cfg TrackConfig) bool {
+	return (cfg.Codec == CodecH264 || cfg.Codec == CodecHEVC) &&
+		cfg.NALLengthSize >= 1 && cfg.NALLengthSize <= 3
+}
+
 func checkUpfrontSampleBoxCap(
 	r io.ReaderAt,
 	cfg TrackConfig,
+	trackID uint32,
 	sampleIdx int,
 	off int64,
 	rawSize int,
+	inMemData []byte,
 	maxBoxBytes int64,
 ) error {
 	mdatRaw := mdatHeaderSize + int64(rawSize)
 	if mdatRaw <= maxBoxBytes {
 		return nil
 	}
-	if r == nil || !codecCanShrinkOnNormalize(cfg.Codec) || int64(rawSize) > maxBoxBytes+maxNormalizeShrinkMargin {
+	if (r == nil && inMemData == nil) || !codecCanShrinkOnNormalize(cfg.Codec) || int64(rawSize) > maxBoxBytes+maxNormalizeShrinkMargin {
 		return ErrOversizedSample{
-			TrackID:     1,
+			TrackID:     trackID,
 			SampleIndex: sampleIdx,
 			SampleBytes: rawSize,
 			BoxType:     "mdat",
@@ -521,18 +672,21 @@ func checkUpfrontSampleBoxCap(
 			MaxBoxBytes: maxBoxBytes,
 		}
 	}
-	buf := make([]byte, rawSize)
-	if _, err := readFullAt(r, buf, off); err != nil {
-		return err
+	raw := inMemData
+	if raw == nil {
+		raw = make([]byte, rawSize)
+		if _, err := readFullAt(r, raw, off); err != nil {
+			return err
+		}
 	}
-	norm, err := NormalizeSample(cfg, buf)
+	norm, err := NormalizeSample(cfg, raw)
 	if err != nil {
 		return err
 	}
 	mdatNorm := mdatHeaderSize + int64(len(norm))
 	if mdatNorm > maxBoxBytes {
 		return ErrOversizedSample{
-			TrackID:     1,
+			TrackID:     trackID,
 			SampleIndex: sampleIdx,
 			SampleBytes: len(norm),
 			BoxType:     "mdat",
@@ -543,23 +697,372 @@ func checkUpfrontSampleBoxCap(
 	return nil
 }
 
-// emitStreamedTrackSamples reads raw sample spans in coalesced batches bounded by
-// budget/policy, normalizes each sample, and emits atomic CMAF fragments.
-func emitStreamedTrackSamples(
+// fillSamplePayloadsInto writes sample payloads for reqs directly into dst,
+// coalescing reads per policy:
+//   - contiguous runs read straight into dst with zero intermediate buffer or copy
+//   - gapped runs borrow from SpanReaderAt with zero allocation when available,
+//     or reuse a single scratch buffer across batches.
+func fillSamplePayloadsInto(
+	r io.ReaderAt,
+	sr SpanReaderAt,
+	reqs []sampleDstReq,
+	sorted bool,
+	dst []byte,
+	p CoalescePolicy,
+	scratch *[]byte,
+) error {
+	if len(reqs) == 0 {
+		return nil
+	}
+	if !sorted {
+		sort.Slice(reqs, func(i, j int) bool {
+			return reqs[i].srcOff < reqs[j].srcOff
+		})
+	}
+	for i := 0; i < len(reqs); {
+		batchStart := reqs[i].srcOff
+		batchEnd := batchStart + int64(reqs[i].size)
+		contiguous := true
+		dstStart := reqs[i].dstOff
+		expectedDst := dstStart + reqs[i].size
+		j := i + 1
+		for j < len(reqs) {
+			nextStart := reqs[j].srcOff
+			nextEnd := nextStart + int64(reqs[j].size)
+			gap := nextStart - batchEnd
+			newEnd := max(batchEnd, nextEnd)
+			if gap <= p.MaxGapBytes && newEnd-batchStart <= p.MaxChunkBytes {
+				if gap != 0 || reqs[j].dstOff != expectedDst {
+					contiguous = false
+				}
+				expectedDst += reqs[j].size
+				batchEnd = newEnd
+				j++
+			} else {
+				break
+			}
+		}
+
+		chunkLen := int(batchEnd - batchStart)
+		if chunkLen == 0 {
+			i = j
+			continue
+		}
+		if contiguous {
+			if _, err := readFullAt(r, dst[dstStart:dstStart+chunkLen], batchStart); err != nil {
+				return err
+			}
+		} else if sr != nil {
+			span, err := sr.ReadSpan(batchStart, int64(chunkLen))
+			if err != nil {
+				return err
+			}
+			if len(span) != chunkLen {
+				return io.ErrUnexpectedEOF
+			}
+			for k := i; k < j; k++ {
+				rel := int(reqs[k].srcOff - batchStart)
+				copy(dst[reqs[k].dstOff:reqs[k].dstOff+reqs[k].size], span[rel:rel+reqs[k].size])
+			}
+		} else {
+			if cap(*scratch) < chunkLen {
+				*scratch = make([]byte, chunkLen)
+			}
+			buf := (*scratch)[:chunkLen]
+			if _, err := readFullAt(r, buf, batchStart); err != nil {
+				return err
+			}
+			for k := i; k < j; k++ {
+				rel := int(reqs[k].srcOff - batchStart)
+				copy(dst[reqs[k].dstOff:reqs[k].dstOff+reqs[k].size], buf[rel:rel+reqs[k].size])
+			}
+		}
+		i = j
+	}
+	return nil
+}
+
+// fillPlannedSamplesInto copies in-memory (retained MKV span) sample payloads
+// and queues/reads remaining samples via fillSamplePayloadsInto. When
+// withGBRAHeader is true, an 8-byte (duration, size) header is written before
+// each sample payload inside dst.
+func fillPlannedSamplesInto(
+	r io.ReaderAt,
+	sr SpanReaderAt,
+	samples []plannedSample,
+	dst []byte,
+	withGBRAHeader bool,
+	copyInMem bool,
+	p CoalescePolicy,
+	reqs *[]sampleDstReq,
+	scratch *[]byte,
+) error {
+	q := (*reqs)[:0]
+	sorted := true
+	var prevSrcOff int64
+	off := 0
+	for i := range samples {
+		sz := int(samples[i].size)
+		if withGBRAHeader {
+			binary.BigEndian.PutUint32(dst[off:off+4], samples[i].dur)
+			binary.BigEndian.PutUint32(dst[off+4:off+8], uint32(sz))
+			off += 8
+		}
+		if samples[i].data != nil {
+			if copyInMem {
+				if sz > 0 {
+					copy(dst[off:off+sz], samples[i].data)
+				}
+				samples[i].data = nil
+			}
+		} else if sz > 0 {
+			srcOff := samples[i].off
+			if len(q) > 0 && srcOff < prevSrcOff {
+				sorted = false
+			}
+			prevSrcOff = srcOff
+			q = append(q, sampleDstReq{srcOff: srcOff, dstOff: off, size: sz})
+		}
+		off += sz
+	}
+	*reqs = q
+	return fillSamplePayloadsInto(r, sr, q, sorted, dst, p, scratch)
+}
+
+// writeSingleTrackFragmentHeader writes styp (optional) + moof + mdat header
+// directly into dst[:0], which shares backing storage with the pre-sized
+// fragment buffer whose mdat payload already occupies dst[payloadOff:].
+func writeSingleTrackFragmentHeader(
+	dst []byte,
+	trackID uint32,
+	cfg TrackConfig,
+	pf plannedSingleTrackFragment,
+	samples []plannedSample,
+) {
+	w := boxWriter{buf: dst[:0]}
+	if pf.includeStyp {
+		styp := w.beginBox("styp")
+		w.fourCC("msdh")
+		w.u32(0)
+		w.fourCC("msdh")
+		w.fourCC("msix")
+		w.fourCC("cmfc")
+		w.endBox(styp)
+	}
+
+	isVideo := cfg.Codec.IsVideo()
+	moofStart := w.beginBox("moof")
+
+	mfhd := w.beginFullBox("mfhd", 0, 0)
+	w.u32(pf.seq)
+	w.endBox(mfhd)
+
+	traf := w.beginBox("traf")
+
+	tfhd := w.beginFullBox("tfhd", 0, tfhdFlagDefaultBaseIsMoof|tfhdFlagDefaultSampleFlagsPresent)
+	w.u32(trackID)
+	if isVideo {
+		w.u32(sampleFlagNonSync)
+	} else {
+		w.u32(sampleFlagSync)
+	}
+	w.endBox(tfhd)
+
+	tfdt := w.beginFullBox("tfdt", 1, 0)
+	w.u64(pf.state.baseDTS)
+	w.endBox(tfdt)
+
+	trunVersion, trunFlags, useFirstSampleFlags, usePerSampleFlags, hasCTO := pf.state.trunFlagsAndVersion(isVideo)
+	trun := w.beginFullBox("trun", trunVersion, trunFlags)
+	w.u32(uint32(len(samples)))
+	w.i32(int32(pf.meta.MoofBytes) + int32(mdatHeaderSize))
+	if useFirstSampleFlags {
+		w.u32(sampleFlagSync)
+	}
+	for _, s := range samples {
+		w.u32(s.dur)
+		w.u32(uint32(s.size))
+		if usePerSampleFlags {
+			if s.isSync {
+				w.u32(sampleFlagSync)
+			} else {
+				w.u32(sampleFlagNonSync)
+			}
+		}
+		if hasCTO {
+			if trunVersion == 0 {
+				w.u32(uint32(s.cts))
+			} else {
+				w.i32(s.cts)
+			}
+		}
+	}
+	w.endBox(trun)
+	w.endBox(traf)
+	w.endBox(moofStart)
+
+	w.u32(uint32(pf.meta.MdatBytes))
+	w.fourCC("mdat")
+}
+
+// emitPlannedTrackFragments emits planned single-track CMAF fragments directly
+// into pre-sized fragment buffers (zero intermediate coalesced-buf -> boxWriter
+// copy on the standard no-op normalization path), seamlessly falling back to
+// singleTrackFragmentEmitter if any sample changes length during normalization.
+func emitPlannedTrackFragments(
 	r io.ReaderAt,
 	cfg TrackConfig,
-	baseDTS uint64,
-	count int,
-	getSize func(i int) int,
-	getOffset func(i int) (int64, error),
-	nextTiming func(i int) (dur uint32, cts int32, isSync bool),
+	trackID uint32,
+	seq uint32,
+	policy CoalescePolicy,
+	b FragmentBudget,
+	planRes SegmentBuildResult,
+	plan []plannedSingleTrackFragment,
+	samples []plannedSample,
+	emit func(frag []byte, meta FragmentMeta) error,
+) (SegmentBuildResult, error) {
+	if codecAlwaysRewritesNormalize(cfg) {
+		return emitPlannedSamplesFallback(
+			r, cfg, trackID, seq, policy, b, int64(planRes.TotalBytes), emit,
+			samples, 0, plan[0].state.baseDTS, nil, stypBoxSize, 0, nil, 0, 0, 0, nil,
+		)
+	}
+
+	p := policy.normalized()
+	sr, _ := r.(SpanReaderAt)
+	noopNorm := codecAlwaysNoopNormalize(cfg.Codec)
+	var (
+		reqs    []sampleDstReq
+		scratch []byte
+	)
+
+	for pfIdx, pf := range plan {
+		prefixBytes := 0
+		if pf.includeStyp {
+			prefixBytes = int(stypBoxSize)
+		}
+		payloadOff := prefixBytes + pf.meta.MoofBytes + int(mdatHeaderSize)
+		fragBuf := make([]byte, pf.meta.TotalBytes)
+		mdatPayload := fragBuf[payloadOff:]
+		fragSamples := samples[pf.state.start : pf.state.start+pf.state.count]
+
+		if err := fillPlannedSamplesInto(r, sr, fragSamples, mdatPayload, false, true, p, &reqs, &scratch); err != nil {
+			return SegmentBuildResult{}, err
+		}
+
+		if !noopNorm {
+			off := 0
+			for k := range fragSamples {
+				sz := int(fragSamples[k].size)
+				raw := mdatPayload[off : off+sz]
+				norm, nErr := NormalizeSample(cfg, raw)
+				if nErr != nil {
+					return SegmentBuildResult{}, nErr
+				}
+				if len(norm) == sz {
+					if sz > 0 && &norm[0] != &raw[0] {
+						copy(raw, norm)
+					}
+					off += sz
+					continue
+				}
+				// Rare size-changing normalization: hand off from pfIdx onward
+				// while reusing all bytes already read into mdatPayload.
+				priorMaxBox := stypBoxSize
+				var priorTotal int64
+				priorMetas := make([]FragmentMeta, pfIdx)
+				for i := range pfIdx {
+					m := planRes.Fragments[i]
+					priorMetas[i] = m
+					priorTotal += int64(m.TotalBytes)
+					priorMaxBox = max(priorMaxBox, int64(m.MoofBytes), int64(m.MdatBytes))
+				}
+				return emitPlannedSamplesFallback(
+					r, cfg, trackID, seq, policy, b, int64(planRes.TotalBytes), emit,
+					samples, pfIdx, pf.state.baseDTS, priorMetas, priorMaxBox, priorTotal,
+					mdatPayload, pf.state.start, pf.state.count, k, norm,
+				)
+			}
+		}
+
+		writeSingleTrackFragmentHeader(fragBuf, trackID, cfg, pf, fragSamples)
+		if err := emit(fragBuf, pf.meta); err != nil {
+			return SegmentBuildResult{}, err
+		}
+	}
+	return planRes, nil
+}
+
+func emitPlannedSamplesFallback(
+	r io.ReaderAt,
+	cfg TrackConfig,
+	trackID uint32,
 	seq uint32,
 	policy CoalescePolicy,
 	b FragmentBudget,
 	estTotalBytes int64,
 	emit func(frag []byte, meta FragmentMeta) error,
+	samples []plannedSample,
+	startFragIdx int,
+	startBaseDTS uint64,
+	priorMetas []FragmentMeta,
+	priorMaxBox int64,
+	priorTotal int64,
+	preReadPayload []byte,
+	preReadStart int,
+	preReadCount int,
+	changedLocalIdx int,
+	changedNorm []byte,
 ) (SegmentBuildResult, error) {
+	emitter, err := newSingleTrackFragmentEmitter(trackID, seq, cfg, startBaseDTS, b, estTotalBytes, false, emit)
+	if err != nil {
+		return SegmentBuildResult{}, err
+	}
+	if startFragIdx > 0 {
+		emitter.fragIdx = startFragIdx
+		emitter.sampleCursor = preReadStart
+		emitter.curDTS = startBaseDTS
+		emitter.state = trackFragState{trackIdx: 0, start: preReadStart, baseDTS: startBaseDTS}
+		emitter.metas = priorMetas
+		emitter.totalSegBytes = priorTotal
+		emitter.maxBoxBytesUsed = priorMaxBox
+	}
+
+	pos := preReadStart
+	if preReadPayload != nil && preReadCount > 0 {
+		// Push samples already read into preReadPayload (covering one planned fragment).
+		off := 0
+		for localIdx := range preReadCount {
+			s := samples[pos]
+			sz := int(s.size)
+			var norm []byte
+			switch {
+			case localIdx < changedLocalIdx:
+				norm = preReadPayload[off : off+sz]
+			case localIdx == changedLocalIdx:
+				norm = changedNorm
+			default:
+				var nErr error
+				norm, nErr = NormalizeSample(cfg, preReadPayload[off:off+sz])
+				if nErr != nil {
+					return SegmentBuildResult{}, nErr
+				}
+			}
+			off += sz
+			if err := emitter.push(pos, Sample{
+				Data:      norm,
+				Duration:  s.dur,
+				CTSOffset: s.cts,
+				IsSync:    s.isSync,
+			}); err != nil {
+				return SegmentBuildResult{}, err
+			}
+			pos++
+		}
+	}
+
 	p := policy.normalized()
+	sr, _ := r.(SpanReaderAt)
 	readBatchCap := min(b.TargetBytes, maxStreamReadBatchBytes)
 	if p.MaxChunkBytes > 0 && p.MaxChunkBytes < readBatchCap {
 		readBatchCap = p.MaxChunkBytes
@@ -568,53 +1071,61 @@ func emitStreamedTrackSamples(
 		readBatchCap = min(b.TargetBytes, 256<<10)
 	}
 
-	emitter, err := newSingleTrackFragmentEmitter(seq, cfg, baseDTS, b, estTotalBytes, emit)
-	if err != nil {
-		return SegmentBuildResult{}, err
-	}
-
-	for pos := 0; pos < count; {
+	var (
+		reqs    []sampleDstReq
+		scratch []byte
+		count   = len(samples)
+	)
+	for pos < count {
 		batchStart := pos
-		var (
-			reqs       []sampleReadReq
-			batchBytes int64
-		)
+		var batchBytes int64
 		for pos < count && (pos-batchStart) < maxStreamReadBatchSamples {
-			sz := getSize(pos)
-			if pos > batchStart && batchBytes+int64(sz) > readBatchCap {
+			sz := int64(samples[pos].size)
+			if pos > batchStart && batchBytes+sz > readBatchCap {
 				break
 			}
-			off, oErr := getOffset(pos)
-			if oErr != nil {
-				return SegmentBuildResult{}, oErr
-			}
-			reqs = append(reqs, sampleReadReq{
-				trackRole: 0,
-				samplePos: pos - batchStart,
-				offset:    off,
-				size:      sz,
-			})
-			batchBytes += int64(sz)
+			batchBytes += sz
 			pos++
 		}
-
-		rawBufs := make([][]byte, len(reqs))
-		if err := executeCoalescedReadsWithPolicy(r, reqs, rawBufs, nil, p); err != nil {
-			return SegmentBuildResult{}, err
+		batchSamples := samples[batchStart:pos]
+		needBatchBuf := false
+		for i := range batchSamples {
+			if batchSamples[i].data == nil && batchSamples[i].size > 0 {
+				needBatchBuf = true
+				break
+			}
 		}
-		for k, raw := range rawBufs {
-			rawBufs[k] = nil
+		var batchBuf []byte
+		if needBatchBuf {
+			// Allocate a fresh buffer per batch because emitter.samples retains
+			// sub-slices until the current fragment flushes across batch boundaries.
+			batchBuf = make([]byte, batchBytes)
+			if err := fillPlannedSamplesInto(r, sr, batchSamples, batchBuf, false, false, p, &reqs, &scratch); err != nil {
+				return SegmentBuildResult{}, err
+			}
+		}
+
+		dst := 0
+		for i := range batchSamples {
+			s := batchSamples[i]
+			sz := int(s.size)
+			var raw []byte
+			if s.data != nil {
+				raw = s.data
+				batchSamples[i].data = nil
+			} else if sz > 0 {
+				raw = batchBuf[dst : dst+sz]
+			}
+			dst += sz
 			norm, nErr := NormalizeSample(cfg, raw)
 			if nErr != nil {
 				return SegmentBuildResult{}, nErr
 			}
-			idx := batchStart + k
-			dur, cts, isSync := nextTiming(idx)
-			if err := emitter.push(idx, Sample{
+			if err := emitter.push(batchStart+i, Sample{
 				Data:      norm,
-				Duration:  dur,
-				CTSOffset: cts,
-				IsSync:    isSync,
+				Duration:  s.dur,
+				CTSOffset: s.cts,
+				IsSync:    s.isSync,
 			}); err != nil {
 				return SegmentBuildResult{}, err
 			}
@@ -624,18 +1135,18 @@ func emitStreamedTrackSamples(
 	return emitter.finish()
 }
 
-// --- MP4 bounded streaming ---
+// --- MP4 single-pass bounded streaming ---
 
 func estimateMP4TrackSegmentBytes(tbl *mp4TrackTable, start, end int, isAudio bool, budget FragmentBudget) (int64, error) {
 	b, err := budget.normalized()
 	if err != nil {
 		return 0, err
 	}
-	plan, _, err := validateAndPlanMP4TrackMeta(nil, tbl, 0, start, end, isAudio, 1, b)
+	planRes, _, _, err := planMP4TrackMeta(nil, tbl, 0, start, end, isAudio, 1, 1, b, false)
 	if err != nil {
 		return 0, err
 	}
-	return int64(plan.TotalBytes), nil
+	return int64(planRes.TotalBytes), nil
 }
 
 func streamMP4TrackSegment(
@@ -644,6 +1155,7 @@ func streamMP4TrackSegment(
 	fileSize int64,
 	start, end int,
 	isAudio bool,
+	trackID uint32,
 	seq uint32,
 	policy CoalescePolicy,
 	budget FragmentBudget,
@@ -653,47 +1165,37 @@ func streamMP4TrackSegment(
 	if err != nil {
 		return SegmentBuildResult{}, err
 	}
-	plan, segEndRawDTS, err := validateAndPlanMP4TrackMeta(r, tbl, fileSize, start, end, isAudio, seq, b)
+	planRes, plan, samples, err := planMP4TrackMeta(r, tbl, fileSize, start, end, isAudio, trackID, seq, b, emit != nil)
 	if err != nil {
 		return SegmentBuildResult{}, err
 	}
 	if emit == nil {
-		return plan, nil
+		return planRes, nil
 	}
-
-	timing := newMP4TimingIter(tbl, start, end, isAudio, segEndRawDTS)
-	cursor := mp4ChunkCursor{tbl: tbl, fileSize: fileSize}
-	return emitStreamedTrackSamples(
-		r, tbl.cfg, timing.baseDTS, end-start,
-		func(i int) int { return int(tbl.sampleSize(start + i)) },
-		func(i int) (int64, error) {
-			off, _, err := cursor.nextOffset(start + i)
-			return off, err
-		},
-		func(_ int) (uint32, int32, bool) { return timing.next() },
-		seq, policy, b, int64(plan.TotalBytes), emit,
-	)
+	return emitPlannedTrackFragments(r, tbl.cfg, trackID, seq, policy, b, planRes, plan, samples, emit)
 }
 
-func validateAndPlanMP4TrackMeta(
+func planMP4TrackMeta(
 	r io.ReaderAt,
 	tbl *mp4TrackTable,
 	fileSize int64,
 	start, end int,
 	isAudio bool,
+	trackID uint32,
 	seq uint32,
 	b FragmentBudget,
-) (SegmentBuildResult, int64, error) {
+	captureSamples bool,
+) (SegmentBuildResult, []plannedSingleTrackFragment, []plannedSample, error) {
 	n := end - start
 	if n <= 0 {
-		return SegmentBuildResult{}, 0, ErrFallback{Reason: "segment_empty"}
+		return SegmentBuildResult{}, nil, nil, ErrFallback{Reason: "segment_empty"}
 	}
 	if !tbl.cfg.Codec.Valid() {
-		return SegmentBuildResult{}, 0, ErrFallback{Reason: "segment_unsupported_codec"}
+		return SegmentBuildResult{}, nil, nil, ErrFallback{Reason: "segment_unsupported_codec"}
 	}
 	if stypBoxSize > b.MaxBoxBytes {
-		return SegmentBuildResult{}, 0, ErrOversizedSample{
-			TrackID:     1,
+		return SegmentBuildResult{}, nil, nil, ErrOversizedSample{
+			TrackID:     trackID,
 			SampleIndex: 0,
 			SampleBytes: int(tbl.sampleSize(start)),
 			BoxType:     "styp",
@@ -704,14 +1206,21 @@ func validateAndPlanMP4TrackMeta(
 
 	segEndRawDTS := computeMP4SegEndRawDTS(tbl, start, end)
 	timing := newMP4TimingIter(tbl, start, end, isAudio, segEndRawDTS)
-	dryEmitter, err := newSingleTrackFragmentEmitter(seq, tbl.cfg, timing.baseDTS, b, 0, nil)
+	dryEmitter, err := newSingleTrackFragmentEmitter(trackID, seq, tbl.cfg, timing.baseDTS, b, 0, captureSamples, nil)
 	if err != nil {
-		return SegmentBuildResult{}, 0, err
+		return SegmentBuildResult{}, nil, nil, err
 	}
 
-	var cursor mp4ChunkCursor
-	if fileSize > 0 {
+	var (
+		cursor   mp4ChunkCursor
+		samples  []plannedSample
+		needOffs = fileSize > 0 || captureSamples
+	)
+	if needOffs {
 		cursor = mp4ChunkCursor{tbl: tbl, fileSize: fileSize}
+	}
+	if captureSamples {
+		samples = make([]plannedSample, n)
 	}
 	for i := range n {
 		sIdx := start + i
@@ -719,31 +1228,40 @@ func validateAndPlanMP4TrackMeta(
 			off int64
 			sz  int
 		)
-		if fileSize > 0 {
+		if needOffs {
 			off, sz, err = cursor.nextOffset(sIdx)
 			if err != nil {
-				return SegmentBuildResult{}, 0, err
+				return SegmentBuildResult{}, nil, nil, err
 			}
 		} else {
 			sz = int(tbl.sampleSize(sIdx))
 		}
-		if err := checkUpfrontSampleBoxCap(r, tbl.cfg, i, off, sz, b.MaxBoxBytes); err != nil {
-			return SegmentBuildResult{}, 0, err
+		if err := checkUpfrontSampleBoxCap(r, tbl.cfg, trackID, i, off, sz, nil, b.MaxBoxBytes); err != nil {
+			return SegmentBuildResult{}, nil, nil, err
 		}
 		dur, cts, isSync := timing.next()
 		drySize := min(sz, int(b.MaxBoxBytes-mdatHeaderSize))
 		if err := dryEmitter.pushMeta(i, drySize, dur, cts, isSync); err != nil {
-			return SegmentBuildResult{}, 0, err
+			return SegmentBuildResult{}, nil, nil, err
+		}
+		if captureSamples {
+			samples[i] = plannedSample{
+				off:    off,
+				size:   int32(sz),
+				dur:    dur,
+				cts:    cts,
+				isSync: isSync,
+			}
 		}
 	}
 	res, err := dryEmitter.finish()
 	if err != nil {
-		return SegmentBuildResult{}, 0, err
+		return SegmentBuildResult{}, nil, nil, err
 	}
-	return res, segEndRawDTS, nil
+	return res, dryEmitter.plan, samples, nil
 }
 
-// --- MKV bounded metadata-first streaming ---
+// --- MKV single-read cluster + bounded streaming ---
 
 func streamMKVTrackSegment(
 	m *mkvMultiAudioIndex,
@@ -751,6 +1269,7 @@ func streamMKVTrackSegment(
 	r io.ReaderAt,
 	seg SegmentSpec,
 	video, audio *mkvTrackInfo,
+	trackID uint32,
 	seq uint32,
 	policy CoalescePolicy,
 	budget FragmentBudget,
@@ -775,100 +1294,93 @@ func streamMKVTrackSegment(
 		return SegmentBuildResult{}, ErrFallback{Reason: "segment_unsupported_codec"}
 	}
 
-	bounds, videoRefs, audioRefs, err := scanMKVSegmentFrameRefs(m, durationMS, r, seg, video, audio)
+	bounds, videoRefs, audioRefs, err := scanMKVSegmentFrameRefs(m, durationMS, r, seg, video, audio, emit != nil)
 	if err != nil {
 		return SegmentBuildResult{}, err
 	}
 
+	var (
+		baseDTS uint64
+		samples []plannedSample
+	)
 	if video != nil {
 		if len(videoRefs) == 0 {
 			return SegmentBuildResult{}, ErrFallback{Reason: "segment_empty"}
 		}
-		baseDTS, dur, cts, err := computeMKVVideoRefTimings(video, videoRefs, seg, bounds.isLastSeg, m.videoReorderShift)
+		var (
+			dur []uint32
+			cts []int32
+		)
+		baseDTS, dur, cts, err = computeMKVVideoRefTimings(video, videoRefs, seg, bounds.isLastSeg, m.videoReorderShift)
 		if err != nil {
 			return SegmentBuildResult{}, err
 		}
-		return planAndEmitMKVTrackRefs(r, video.cfg, baseDTS, len(videoRefs),
-			func(i int) (int64, int, uint32, int32, bool) {
-				return videoRefs[i].off, videoRefs[i].size, dur[i], cts[i], videoRefs[i].isKey
-			},
-			seq, policy, b, emit,
-		)
+		samples = make([]plannedSample, len(videoRefs))
+		for i, ref := range videoRefs {
+			samples[i] = plannedSample{
+				off:    ref.off,
+				size:   int32(ref.size),
+				dur:    dur[i],
+				cts:    cts[i],
+				isSync: ref.isKey,
+				data:   ref.data,
+			}
+			videoRefs[i].data = nil
+		}
+	} else {
+		if len(audioRefs) == 0 {
+			return SegmentBuildResult{}, ErrFallback{Reason: "segment_empty"}
+		}
+		var dur []uint32
+		baseDTS, dur = computeMKVAudioRefTimings(audio, audioRefs)
+		samples = make([]plannedSample, len(audioRefs))
+		for i, ref := range audioRefs {
+			samples[i] = plannedSample{
+				off:    ref.off,
+				size:   int32(ref.size),
+				dur:    dur[i],
+				cts:    0,
+				isSync: true,
+				data:   ref.data,
+			}
+			audioRefs[i].data = nil
+		}
 	}
 
-	if len(audioRefs) == 0 {
-		return SegmentBuildResult{}, ErrFallback{Reason: "segment_empty"}
-	}
-	baseDTS, dur := computeMKVAudioRefTimings(audio, audioRefs)
-	return planAndEmitMKVTrackRefs(r, audio.cfg, baseDTS, len(audioRefs),
-		func(i int) (int64, int, uint32, int32, bool) {
-			return audioRefs[i].off, audioRefs[i].size, dur[i], 0, true
-		},
-		seq, policy, b, emit,
-	)
-}
-
-func planAndEmitMKVTrackRefs(
-	r io.ReaderAt,
-	cfg TrackConfig,
-	baseDTS uint64,
-	count int,
-	getRef func(i int) (off int64, size int, dur uint32, cts int32, isSync bool),
-	seq uint32,
-	policy CoalescePolicy,
-	b FragmentBudget,
-	emit func(frag []byte, meta FragmentMeta) error,
-) (SegmentBuildResult, error) {
 	if stypBoxSize > b.MaxBoxBytes {
-		_, firstSz, _, _, _ := getRef(0)
 		return SegmentBuildResult{}, ErrOversizedSample{
-			TrackID:     1,
+			TrackID:     trackID,
 			SampleIndex: 0,
-			SampleBytes: firstSz,
+			SampleBytes: int(samples[0].size),
 			BoxType:     "styp",
 			BoxBytes:    stypBoxSize,
 			MaxBoxBytes: b.MaxBoxBytes,
 		}
 	}
 
-	dryEmitter, err := newSingleTrackFragmentEmitter(seq, cfg, baseDTS, b, 0, nil)
+	dryEmitter, err := newSingleTrackFragmentEmitter(trackID, seq, cfg, baseDTS, b, 0, emit != nil, nil)
 	if err != nil {
 		return SegmentBuildResult{}, err
 	}
-	for i := range count {
-		off, sz, dur, cts, isSync := getRef(i)
-		if err := checkUpfrontSampleBoxCap(r, cfg, i, off, sz, b.MaxBoxBytes); err != nil {
+	for i := range samples {
+		s := &samples[i]
+		sz := int(s.size)
+		if err := checkUpfrontSampleBoxCap(r, cfg, trackID, i, s.off, sz, s.data, b.MaxBoxBytes); err != nil {
 			return SegmentBuildResult{}, err
 		}
 		drySize := min(sz, int(b.MaxBoxBytes-mdatHeaderSize))
-		if err := dryEmitter.pushMeta(i, drySize, dur, cts, isSync); err != nil {
+		if err := dryEmitter.pushMeta(i, drySize, s.dur, s.cts, s.isSync); err != nil {
 			return SegmentBuildResult{}, err
 		}
 	}
-	plan, err := dryEmitter.finish()
+	planRes, err := dryEmitter.finish()
 	if err != nil {
 		return SegmentBuildResult{}, err
 	}
 	if emit == nil {
-		return plan, nil
+		return planRes, nil
 	}
-
-	return emitStreamedTrackSamples(
-		r, cfg, baseDTS, count,
-		func(i int) int {
-			_, sz, _, _, _ := getRef(i)
-			return sz
-		},
-		func(i int) (int64, error) {
-			off, _, _, _, _ := getRef(i)
-			return off, nil
-		},
-		func(i int) (uint32, int32, bool) {
-			_, _, dur, cts, isSync := getRef(i)
-			return dur, cts, isSync
-		},
-		seq, policy, b, int64(plan.TotalBytes), emit,
-	)
+	return emitPlannedTrackFragments(r, cfg, trackID, seq, policy, b, planRes, dryEmitter.plan, samples, emit)
 }
 
 // --- Bounded GBRA raw-audio streaming ---
@@ -910,20 +1422,17 @@ func buildRawAudioHeaderBytes(cfg TrackConfig, containerCodecID string, baseDTS 
 	return hdr, nil
 }
 
-func streamRawAudioSamples(
+func streamPlannedRawAudioSamples(
 	r io.ReaderAt,
 	hdrCfg TrackConfig,
 	normCfg TrackConfig,
 	containerCodecID string,
 	baseDTS uint64,
-	count int,
-	getSize func(i int) int,
-	getOffset func(i int) (int64, error),
-	resetOffsets func(),
-	nextDuration func(i int) uint32,
+	samples []plannedSample,
 	policy CoalescePolicy,
 	emit func(chunk []byte, totalBytes int64) error,
 ) (int64, error) {
+	count := len(samples)
 	if count <= 0 {
 		return 0, ErrFallback{Reason: "segment_empty"}
 	}
@@ -932,11 +1441,8 @@ func streamRawAudioSamples(
 		return 0, err
 	}
 	totalBytes := int64(len(hdr))
-	for i := range count {
-		if _, err := getOffset(i); err != nil {
-			return 0, err
-		}
-		sz := getSize(i)
+	for i := range samples {
+		sz := int(samples[i].size)
 		if sz > maxRawAudioPacketBytes {
 			return 0, ErrFallback{Reason: "raw_audio_packet_too_large"}
 		}
@@ -948,54 +1454,54 @@ func streamRawAudioSamples(
 	if err := emit(hdr, totalBytes); err != nil {
 		return 0, err
 	}
-	if resetOffsets != nil {
-		resetOffsets()
-	}
 
 	p := policy.normalized()
+	sr, _ := r.(SpanReaderAt)
+	noopNorm := codecAlwaysNoopNormalize(normCfg.Codec)
+	var (
+		reqs    []sampleDstReq
+		scratch []byte
+	)
+
 	for pos := 0; pos < count; {
 		batchStart := pos
-		var (
-			reqs       []sampleReadReq
-			batchBytes int64
-		)
+		var batchBytes int64
 		for pos < count && (pos-batchStart) < maxStreamReadBatchSamples {
-			sz := getSize(pos)
-			if pos > batchStart && batchBytes+8+int64(sz) > maxRawAudioStreamChunkBytes {
+			sz := int64(samples[pos].size)
+			if pos > batchStart && batchBytes+8+sz > maxRawAudioStreamChunkBytes {
 				break
 			}
-			off, oErr := getOffset(pos)
-			if oErr != nil {
-				return 0, oErr
-			}
-			reqs = append(reqs, sampleReadReq{
-				trackRole: 0,
-				samplePos: pos - batchStart,
-				offset:    off,
-				size:      sz,
-			})
-			batchBytes += 8 + int64(sz)
+			batchBytes += 8 + sz
 			pos++
 		}
+		batch := samples[batchStart:pos]
 
-		rawBufs := make([][]byte, len(reqs))
-		if err := executeCoalescedReadsWithPolicy(r, reqs, rawBufs, nil, p); err != nil {
+		chunk := make([]byte, batchBytes)
+		if err := fillPlannedSamplesInto(r, sr, batch, chunk, true, true, p, &reqs, &scratch); err != nil {
 			return 0, err
 		}
-		chunk := make([]byte, 0, batchBytes)
-		for k, raw := range rawBufs {
-			rawBufs[k] = nil
-			norm, nErr := NormalizeSample(normCfg, raw)
-			if nErr != nil {
-				return 0, nErr
+
+		if !noopNorm {
+			out := make([]byte, 0, batchBytes)
+			off := 0
+			for i := range batch {
+				sz := int(batch[i].size)
+				raw := chunk[off+8 : off+8+sz]
+				off += 8 + sz
+				norm, nErr := NormalizeSample(normCfg, raw)
+				if nErr != nil {
+					return 0, nErr
+				}
+				if len(norm) > maxRawAudioPacketBytes {
+					return 0, ErrFallback{Reason: "raw_audio_packet_too_large"}
+				}
+				out = binary.BigEndian.AppendUint32(out, batch[i].dur)
+				out = binary.BigEndian.AppendUint32(out, uint32(len(norm)))
+				out = append(out, norm...)
 			}
-			if len(norm) > maxRawAudioPacketBytes {
-				return 0, ErrFallback{Reason: "raw_audio_packet_too_large"}
-			}
-			chunk = binary.BigEndian.AppendUint32(chunk, nextDuration(batchStart+k))
-			chunk = binary.BigEndian.AppendUint32(chunk, uint32(len(norm)))
-			chunk = append(chunk, norm...)
+			chunk = out
 		}
+
 		if err := emit(chunk, totalBytes); err != nil {
 			return 0, err
 		}
@@ -1019,20 +1525,20 @@ func streamMP4RawAudioSegment(
 	}
 	timing := newMP4TimingIter(tbl, start, end, true, computeMP4SegEndRawDTS(tbl, start, end))
 	cursor := mp4ChunkCursor{tbl: tbl, fileSize: fileSize}
-	return streamRawAudioSamples(
-		r, cfg, tbl.cfg, containerCodecID, timing.baseDTS, n,
-		func(i int) int { return int(tbl.sampleSize(start + i)) },
-		func(i int) (int64, error) {
-			off, _, err := cursor.nextOffset(start + i)
-			return off, err
-		},
-		func() { cursor = mp4ChunkCursor{tbl: tbl, fileSize: fileSize} },
-		func(_ int) uint32 {
-			dur, _, _ := timing.next()
-			return dur
-		},
-		policy, emit,
-	)
+	samples := make([]plannedSample, n)
+	for i := range n {
+		off, sz, err := cursor.nextOffset(start + i)
+		if err != nil {
+			return 0, err
+		}
+		dur, _, _ := timing.next()
+		samples[i] = plannedSample{
+			off:  off,
+			size: int32(sz),
+			dur:  dur,
+		}
+	}
+	return streamPlannedRawAudioSamples(r, cfg, tbl.cfg, containerCodecID, timing.baseDTS, samples, policy, emit)
 }
 
 func streamMKVRawAudioSegment(
@@ -1046,7 +1552,7 @@ func streamMKVRawAudioSegment(
 	policy CoalescePolicy,
 	emit func(chunk []byte, totalBytes int64) error,
 ) (int64, error) {
-	_, _, audioRefs, err := scanMKVSegmentFrameRefs(m, durationMS, r, seg, nil, audio)
+	_, _, audioRefs, err := scanMKVSegmentFrameRefs(m, durationMS, r, seg, nil, audio, emit != nil)
 	if err != nil {
 		return 0, err
 	}
@@ -1054,12 +1560,15 @@ func streamMKVRawAudioSegment(
 		return 0, ErrFallback{Reason: "segment_empty"}
 	}
 	baseDTS, dur := computeMKVAudioRefTimings(audio, audioRefs)
-	return streamRawAudioSamples(
-		r, cfg, audio.cfg, containerCodecID, baseDTS, len(audioRefs),
-		func(i int) int { return audioRefs[i].size },
-		func(i int) (int64, error) { return audioRefs[i].off, nil },
-		nil,
-		func(i int) uint32 { return dur[i] },
-		policy, emit,
-	)
+	samples := make([]plannedSample, len(audioRefs))
+	for i, ref := range audioRefs {
+		samples[i] = plannedSample{
+			off:  ref.off,
+			size: int32(ref.size),
+			dur:  dur[i],
+			data: ref.data,
+		}
+		audioRefs[i].data = nil
+	}
+	return streamPlannedRawAudioSamples(r, cfg, audio.cfg, containerCodecID, baseDTS, samples, policy, emit)
 }

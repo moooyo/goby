@@ -308,8 +308,8 @@ func TestIndexV2FullTrackMKVRoundTripAndV1Rejection(t *testing.T) {
 	if _, err := got.BuildAudioInitSegment(1); !errors.Is(err, cmaf.ErrUnsupported) {
 		t.Fatalf("expected ErrUnsupported for TrueHD BuildAudioInitSegment on decoded index, got %v", err)
 	}
-	if _, err := got.ReadAudioSegment(r, 2, got.Segments(4000)[0]); !errors.Is(err, cmaf.ErrUnsupported) {
-		t.Fatalf("expected ErrUnsupported for DTS ReadAudioSegment, got %v", err)
+	if _, err := got.BuildAudioMediaSegment(r, 2, 1, got.Segments(4000)[0]); !errors.Is(err, cmaf.ErrUnsupported) {
+		t.Fatalf("expected ErrUnsupported for DTS BuildAudioMediaSegment, got %v", err)
 	}
 	if prebuilt == nil || len(prebuilt.Video) == 0 || len(prebuilt.Audios) != 3 {
 		t.Fatalf("unexpected prebuilt inits: %+v", prebuilt)
@@ -455,16 +455,16 @@ func TestMKVClusterOver32MiBStreamsWithoutError(t *testing.T) {
 	if len(segs) != 1 {
 		t.Fatalf("expected 1 segment, got %d", len(segs))
 	}
-	vTr, err := idx.ReadVideoSegment(sr, segs[0])
+	vTr, err := testReadVideoTrack(idx, sr, segs[0])
 	if err != nil {
-		t.Fatalf("ReadVideoSegment on 36 MiB cluster failed: %v", err)
+		t.Fatalf("testReadVideoTrack on 36 MiB cluster failed: %v", err)
 	}
 	if len(vTr.Samples) != 2 {
 		t.Fatalf("expected 2 video samples across 36 MiB cluster, got %d", len(vTr.Samples))
 	}
-	aTr, err := idx.ReadAudioSegment(sr, 0, segs[0])
+	aTr, err := testReadAudioTrack(idx, sr, 0, segs[0])
 	if err != nil {
-		t.Fatalf("ReadAudioSegment on 36 MiB cluster failed: %v", err)
+		t.Fatalf("testReadAudioTrack on 36 MiB cluster failed: %v", err)
 	}
 	if len(aTr.Samples) != 1 {
 		t.Fatalf("expected 1 audio sample, got %d", len(aTr.Samples))
@@ -600,9 +600,9 @@ func TestMKVGlobalBFrameReorderPreventsCrossSegmentTFDTOverlap(t *testing.T) {
 
 	var prevEndDTS uint64
 	for i, spec := range segs {
-		vTr, err := idx.ReadVideoSegment(r, spec)
+		vTr, err := testReadVideoTrack(idx, r, spec)
 		if err != nil {
-			t.Fatalf("ReadVideoSegment[%d]: %v", i, err)
+			t.Fatalf("testReadVideoTrack[%d]: %v", i, err)
 		}
 		if i > 0 && vTr.BaseMediaDecodeTime < prevEndDTS {
 			t.Fatalf("cross-segment tfdt OVERLAP at seg %d: prevEndDTS=%d > BaseMediaDecodeTime=%d",
@@ -962,15 +962,36 @@ func buildSyntheticPGSMKV(t *testing.T, useZlib bool) ([]byte, *cmaf.MultiAudioI
 	}, nil))
 
 	ebmlHdr := ebmlElem(mkvIDHeader, ebmlElem(mkvIDDocType, []byte("matroska")))
-	segBody := bytes.Join([][]byte{infoElem, tracksElem, c0, c1, c2, c3, c4}, nil)
+	relOff0 := int64(len(infoElem) + len(tracksElem))
+	relOff1 := relOff0 + int64(len(c0))
+	relOff2 := relOff1 + int64(len(c1))
+	relOff3 := relOff2 + int64(len(c2))
+	relOff4 := relOff3 + int64(len(c3))
+	makeCuePt := func(ts uint64, relPos int64) []byte {
+		return ebmlElem(mkvIDCuePoint, append(
+			ebmlUintElem(mkvIDCueTime, ts),
+			ebmlElem(mkvIDCueTrackPositions, append(
+				ebmlUintElem(mkvIDCueTrack, 1),
+				ebmlUintElem(mkvIDCueClusterPosition, uint64(relPos))...,
+			))...,
+		))
+	}
+	cuesElem := ebmlElem(mkvIDCues, bytes.Join([][]byte{
+		makeCuePt(0, relOff0),
+		makeCuePt(58_000, relOff1),
+		makeCuePt(62_000, relOff2),
+		makeCuePt(120_000, relOff3),
+		makeCuePt(150_000, relOff4),
+	}, nil))
+	segBody := bytes.Join([][]byte{infoElem, tracksElem, c0, c1, c2, c3, c4, cuesElem}, nil)
 	segHdr := appendEBMLSize(appendEBMLID(nil, mkvIDSegment), uint64(len(segBody)))
 	fileBytes := bytes.Join([][]byte{ebmlHdr, segHdr, segBody}, nil)
 	segDataOff := int64(len(ebmlHdr) + len(segHdr))
-	off0 := segDataOff + int64(len(infoElem)+len(tracksElem))
-	off1 := off0 + int64(len(c0))
-	off2 := off1 + int64(len(c1))
-	off3 := off2 + int64(len(c2))
-	off4 := off3 + int64(len(c3))
+	off0 := segDataOff + relOff0
+	off1 := segDataOff + relOff1
+	off2 := segDataOff + relOff2
+	off3 := segDataOff + relOff3
+	off4 := segDataOff + relOff4
 	cues := []cmaftest.MKVCueEntry{
 		{CueTime: 0, TimeMS: 0, ClusterOffset: off0},
 		{CueTime: 58_000, TimeMS: 58_000, ClusterOffset: off1},
@@ -1071,5 +1092,18 @@ func TestExtractMKVPGSSubtitleWindowRawAndZlibEpochRewind(t *testing.T) {
 	}
 	if len(w2Raw) != 0 {
 		t.Fatalf("expected empty 0-byte slice for silent window 2, got %d bytes", len(w2Raw))
+	}
+
+	// Verify BuildMKVMultiAudioIndex (indexMultiAudioMKV) caches ContentEncodings directly at index build time.
+	directZlibIdx, _, err := cmaf.BuildMKVMultiAudioIndex(bytes.NewReader(zlibFile), int64(len(zlibFile)), 0, nil)
+	if err != nil {
+		t.Fatalf("BuildMKVMultiAudioIndex(zlib PGS): %v", err)
+	}
+	w0DirectZlib, err := cmaf.ExtractMKVPGSSubtitleWindow(bytes.NewReader(zlibFile), directZlibIdx, 3, 0, 60_000)
+	if err != nil {
+		t.Fatalf("w0 direct zlib: %v", err)
+	}
+	if !bytes.Equal(w0DirectZlib, w0Raw) {
+		t.Fatalf("direct-indexed zlib PGS window 0 mismatch: len=%d want=%d", len(w0DirectZlib), len(w0Raw))
 	}
 }

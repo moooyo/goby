@@ -263,12 +263,12 @@ func TestMultiAudioMP4DemuxAndTFDTAlignment(t *testing.T) {
 				i, vMS, a0MS, a1MS, expectedOriginMS[i])
 		}
 
-		byIdx, err := idx.ReadTrackSegment(r, 2, segSpec)
+		byIdx, err := testReadAudioTrack(idx, r, 1, segSpec)
 		if err != nil {
-			t.Fatalf("ReadTrackSegment(2)[%d]: %v", i, err)
+			t.Fatalf("testReadAudioTrack(1)[%d]: %v", i, err)
 		}
 		if byIdx.TrackID != 1 || byIdx.BaseMediaDecodeTime != a1TFDT || !bytes.Equal(byIdx.Samples[0].Data, a1Samples[i*4]) {
-			t.Fatalf("ReadTrackSegment(2)[%d] mismatch", i)
+			t.Fatalf("testReadAudioTrack(1)[%d] mismatch", i)
 		}
 	}
 }
