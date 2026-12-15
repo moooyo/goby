@@ -125,7 +125,7 @@ func (s *Scanner) ScanDelta(ctx context.Context, target DeltaTarget) (stats Scan
 			Prefix:    prefix,
 			Backend:   target.Backend,
 		}
-		if err := s.scanLibraryPartitioned(ctx, lt, prefix, &subStats, relocatedOld, false); err != nil {
+		if err := s.scanLibraryTree(ctx, lt, prefix, &subStats, relocatedOld, false); err != nil {
 			return err
 		}
 		mergeSubScanStats(&stats, &touchedItemIDs, subStats)
@@ -311,7 +311,7 @@ func (s *Scanner) reconcileRootDeltaMedia(
 		Kind:      target.Kind,
 		Backend:   target.Backend,
 	}
-	if err := s.reconcilePartition(ctx, partitionPlan{
+	if err := s.reconcileBatch(ctx, reconcilePlan{
 		target:          lt,
 		relocRepo:       relocRepo,
 		scopedRepo:      scopedRepo,
@@ -340,18 +340,33 @@ func (s *Scanner) loadSingleExistingAsset(ctx context.Context, libraryID int64, 
 }
 
 func (s *Scanner) collectActiveAssetsUnderPrefix(ctx context.Context, libraryID int64, prefix string, fn func(string) error) error {
-	cursor := newPagedExistingCursor(s.repo, libraryID, prefix, "", s.cfg.DBPageSize)
+	after := ""
 	for {
-		row, ok, err := cursor.peek(ctx)
-		if err != nil || !ok {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if isAssetActive(row.Status) {
-			if err := fn(row.RelPath); err != nil {
-				return err
+		page, err := s.repo.LoadExistingAssetsPage(ctx, libraryID, prefix, after, s.cfg.DBPageSize)
+		if err != nil {
+			return err
+		}
+		for _, row := range page.Assets {
+			if isAssetActive(row.Status) {
+				if err := fn(row.RelPath); err != nil {
+					return err
+				}
 			}
 		}
-		cursor.advance()
+		if page.Done || len(page.Assets) == 0 {
+			return nil
+		}
+		next := page.NextCursor
+		if next == "" {
+			next = page.Assets[len(page.Assets)-1].RelPath
+		}
+		if next <= after {
+			return fmt.Errorf("ingest: non-advancing asset page cursor %q after %q", next, after)
+		}
+		after = next
 	}
 }
 

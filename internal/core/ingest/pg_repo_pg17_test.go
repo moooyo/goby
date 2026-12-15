@@ -731,6 +731,36 @@ func TestPG17PartitionedIncrementalScanResumeAndDelta(t *testing.T) {
 		t.Fatalf("keyset pagination returned %d rows across %d pages, want %d rows >=4 pages", len(pagedPaths), pageCount, totalFiles)
 	}
 
+	// Verify batch path lookup and active-asset keyset streaming directly against PG17.
+	byPaths, err := repo.LoadExistingAssetsByPaths(ctx, libID, []string{
+		"Z_Moved/Film 01 (2022)/Film 01 (2022).mkv",
+		"TV/Andor (2022)/Season 01/Andor - S01E01.mkv",
+		"DoesNotExist/Missing.mkv",
+	})
+	if err != nil {
+		t.Fatalf("LoadExistingAssetsByPaths: %v", err)
+	}
+	if len(byPaths) != 2 || byPaths["Z_Moved/Film 01 (2022)/Film 01 (2022).mkv"].AssetID != film01AssetID {
+		t.Fatalf("LoadExistingAssetsByPaths unexpected result: %+v", byPaths)
+	}
+
+	var activeRefs []ActiveAssetRef
+	activeAfter := ""
+	for {
+		ap, err := repo.LoadActiveAssetsPage(ctx, libID, activeAfter, 3)
+		if err != nil {
+			t.Fatalf("LoadActiveAssetsPage(after=%q): %v", activeAfter, err)
+		}
+		activeRefs = append(activeRefs, ap.Assets...)
+		if ap.Done {
+			break
+		}
+		activeAfter = ap.NextCursor
+	}
+	if len(activeRefs) != totalFiles {
+		t.Fatalf("LoadActiveAssetsPage returned %d active refs, want %d", len(activeRefs), totalFiles)
+	}
+
 	// 4. Complete warm scan -> 0 upserted, 0 jobs, CompleteEnumeration=true.
 	stWarm, err := scanner.ScanLibrary(ctx, LibraryTarget{LibraryID: libID, Kind: LibraryKindMixed, Backend: mem})
 	if err != nil {

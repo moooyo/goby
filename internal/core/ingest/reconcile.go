@@ -11,45 +11,43 @@ import (
 	"github.com/moooyo/goby/internal/core/jobs"
 )
 
-// partitionPlan captures one bounded directory-aligned partition emitted by
-// Stage 1 for Stage 2 in-memory planning/matching and Stage 3 batch persistence.
-type partitionPlan struct {
+// reconcilePlan captures one bounded directory-grouped batch ready for move/rename
+// matching, sidecar attachment, batched probing/upserts, and unchanged sidecar refresh.
+type reconcilePlan struct {
 	target          LibraryTarget
 	cleanPrefix     string
 	libraryWasEmpty bool
 	relocRepo       RelocationRepository
 	scopedRepo      ScopedAssetRepository
 	changedTasks    []probeTask
-	readyDirs       []*dirBuffer
 	unchanged       []ExistingAsset
-	localMissing    []ExistingAsset
 	sidecars        *sidecarIndex
 	enqueuedParents map[string]struct{}
 	relocatedOld    map[string]struct{}
+	seenIDs         *seenIDSet
 	stats           *ScanStats
 	touchedItemIDs  *touchedItemSet
 }
 
-// reconcilePartition executes Stage 2 (fingerprint relocation matching + sidecar
-// attachment) and Stage 3 (batched probing/upserts + unchanged sidecar refresh)
-// for a single bounded partition.
-func (s *Scanner) reconcilePartition(ctx context.Context, plan partitionPlan) error {
+// reconcileBatch executes fingerprint relocation matching, sidecar attachment,
+// batched probing/upserts, and unchanged sidecar digest checks for one batch.
+func (s *Scanner) reconcileBatch(ctx context.Context, plan reconcilePlan) error {
 	changedTasks := plan.changedTasks
 	sortProbeTasksIfNeeded(changedTasks)
 
-	// Stage 2a: Bounded fingerprint-based move/rename relocation.
-	if plan.relocRepo != nil && !plan.libraryWasEmpty && len(changedTasks) > 0 {
+	// 1. Bounded (size, partial_fingerprint) move/rename relocation.
+	if plan.relocRepo != nil && plan.scopedRepo != nil && !plan.libraryWasEmpty && len(changedTasks) > 0 {
 		var err error
-		changedTasks, err = s.relocatePartitionAssets(ctx, plan, changedTasks)
+		changedTasks, err = s.relocateBatchAssets(ctx, plan, changedTasks)
 		if err != nil {
 			return err
 		}
 	}
 
-	// Stage 2b: Attach matching local sidecars and compute workHasSidecar.
-	workHasSidecar := s.attachPartitionSidecars(ctx, plan.target.Kind, changedTasks, plan.sidecars)
+	// 2. Attach matching local sidecars and compute workHasSidecar.
+	workHasSidecar := s.attachBatchSidecars(ctx, plan.target.Kind, changedTasks, plan.sidecars)
 
-	// Stage 3a: Bounded worker pool probing and batched MVCC upserts.
+	// 3. Bounded worker pool probing and batched MVCC upserts.
 	if len(changedTasks) > 0 {
 		if err := s.probeAndUpsert(
 			ctx,
@@ -60,13 +58,14 @@ func (s *Scanner) reconcilePartition(ctx context.Context, plan partitionPlan) er
 			workHasSidecar,
 			plan.stats,
 			plan.touchedItemIDs,
+			plan.seenIDs,
 		); err != nil {
 			return err
 		}
 	}
 
-	// Stage 3b: Sidecar change detection for unchanged media files in this partition.
-	if s.queue != nil {
+	// 4. Sidecar change detection for unchanged media files in this batch.
+	if s.queue != nil && len(plan.unchanged) > 0 {
 		if err := s.reconcileUnchangedSidecars(ctx, plan); err != nil {
 			return err
 		}
@@ -75,34 +74,14 @@ func (s *Scanner) reconcilePartition(ctx context.Context, plan partitionPlan) er
 	return nil
 }
 
-func (s *Scanner) relocatePartitionAssets(
+func (s *Scanner) relocateBatchAssets(
 	ctx context.Context,
-	plan partitionPlan,
+	plan reconcilePlan,
 	changedTasks []probeTask,
 ) ([]probeTask, error) {
-	localMissingPaths := make(map[string]struct{}, len(plan.localMissing))
-	missingBySize := make(map[int64]int, len(plan.localMissing))
-	missingByFPSize := make(map[fpSizeKey][]ExistingAsset, len(plan.localMissing))
-	for _, ex := range plan.localMissing {
-		if ex.Fingerprint == "" {
-			continue
-		}
-		if _, already := plan.relocatedOld[ex.RelPath]; already {
-			continue
-		}
-		localMissingPaths[ex.RelPath] = struct{}{}
-		key := fpSizeKey{fingerprint: ex.Fingerprint, fileSize: ex.FileSize}
-		missingByFPSize[key] = append(missingByFPSize[key], ex)
-		missingBySize[ex.FileSize]++
-	}
-
-	needsCrossDirLookup := plan.scopedRepo != nil
 	var candTaskIndices []int
 	for i, task := range changedTasks {
-		if task.existsAtPath {
-			continue
-		}
-		if needsCrossDirLookup || missingBySize[task.entry.Size] > 0 {
+		if !task.existsAtPath {
 			candTaskIndices = append(candTaskIndices, i)
 		}
 	}
@@ -155,50 +134,51 @@ func (s *Scanner) relocatePartitionAssets(
 		return nil, err
 	}
 
-	if needsCrossDirLookup {
-		seenKeys := make(map[fpSizeKey]struct{}, len(candTaskIndices))
-		lookupKeys := make([]FingerprintSizeKey, 0, len(candTaskIndices))
-		for pos, taskIdx := range candTaskIndices {
-			out := outcomes[pos]
-			if out.err != nil || out.fp == "" || out.size != changedTasks[taskIdx].entry.Size {
-				continue
-			}
-			k := fpSizeKey{fingerprint: out.fp, fileSize: out.size}
-			if _, dup := seenKeys[k]; dup {
-				continue
-			}
-			seenKeys[k] = struct{}{}
-			lookupKeys = append(lookupKeys, FingerprintSizeKey{
-				Fingerprint: out.fp,
-				FileSize:    out.size,
-			})
+	seenKeys := make(map[fpSizeKey]struct{}, len(candTaskIndices))
+	lookupKeys := make([]FingerprintSizeKey, 0, len(candTaskIndices))
+	for pos, taskIdx := range candTaskIndices {
+		out := outcomes[pos]
+		if out.err != nil || out.fp == "" || out.size != changedTasks[taskIdx].entry.Size {
+			continue
 		}
-		if len(lookupKeys) > 0 {
-			extraCands, err := plan.scopedRepo.LoadRelocationCandidates(ctx, plan.target.LibraryID, lookupKeys)
-			if err != nil {
-				return nil, fmt.Errorf("ingest: load relocation candidates for library %d: %w", plan.target.LibraryID, err)
-			}
-			for _, cand := range extraCands {
+		k := fpSizeKey{fingerprint: out.fp, fileSize: out.size}
+		if _, dup := seenKeys[k]; dup {
+			continue
+		}
+		seenKeys[k] = struct{}{}
+		lookupKeys = append(lookupKeys, FingerprintSizeKey{
+			Fingerprint: out.fp,
+			FileSize:    out.size,
+		})
+	}
+
+	var byFPSize map[fpSizeKey][]ExistingAsset
+	if len(lookupKeys) > 0 {
+		cands, err := plan.scopedRepo.LoadRelocationCandidates(ctx, plan.target.LibraryID, lookupKeys)
+		if err != nil {
+			return nil, fmt.Errorf("ingest: load relocation candidates for library %d: %w", plan.target.LibraryID, err)
+		}
+		if len(cands) > 0 {
+			byFPSize = make(map[fpSizeKey][]ExistingAsset, len(cands))
+			for _, cand := range cands {
 				if cand.Fingerprint == "" {
 					continue
 				}
 				if _, already := plan.relocatedOld[cand.RelPath]; already {
 					continue
 				}
-				if _, inLocal := localMissingPaths[cand.RelPath]; inLocal {
+				if plan.seenIDs != nil && plan.seenIDs.Has(cand.AssetID) {
 					continue
 				}
 				k := fpSizeKey{fingerprint: cand.Fingerprint, fileSize: cand.FileSize}
-				missingByFPSize[k] = append(missingByFPSize[k], cand)
-				missingBySize[cand.FileSize]++
+				byFPSize[k] = append(byFPSize[k], cand)
 			}
-		}
-	}
-
-	for key, cands := range missingByFPSize {
-		if len(cands) > 1 {
-			slices.SortFunc(cands, compareRelocationCandidate)
-			missingByFPSize[key] = cands
+			for key, group := range byFPSize {
+				if len(group) > 1 {
+					slices.SortFunc(group, compareRelocationCandidate)
+					byFPSize[key] = group
+				}
+			}
 		}
 	}
 
@@ -219,9 +199,9 @@ func (s *Scanner) relocatePartitionAssets(
 				plan.stats.Errors++
 				continue
 			}
-			if out.size == task.entry.Size {
+			if out.size == task.entry.Size && len(byFPSize) > 0 {
 				key := fpSizeKey{fingerprint: out.fp, fileSize: out.size}
-				cands := missingByFPSize[key]
+				cands := byFPSize[key]
 				matchedIdx := -1
 				for ci, cand := range cands {
 					if cand.RelPath == task.relPath {
@@ -230,8 +210,7 @@ func (s *Scanner) relocatePartitionAssets(
 					if !canRelocateAsset(plan.target.Kind, cand.RelPath, task.relPath) {
 						continue
 					}
-					_, confirmedLocalMissing := localMissingPaths[cand.RelPath]
-					if cand.Status != "missing" && !confirmedLocalMissing {
+					if cand.Status != "missing" {
 						_, statErr := plan.target.Backend.Stat(ctx, cand.RelPath)
 						if statErr == nil {
 							// Source path still exists on storage; treat as copy, not move.
@@ -250,9 +229,9 @@ func (s *Scanner) relocatePartitionAssets(
 				}
 				if matchedIdx >= 0 {
 					cand := cands[matchedIdx]
-					missingByFPSize[key] = append(cands[:matchedIdx], cands[matchedIdx+1:]...)
-					missingBySize[out.size]--
+					byFPSize[key] = append(cands[:matchedIdx], cands[matchedIdx+1:]...)
 					plan.relocatedOld[cand.RelPath] = struct{}{}
+					plan.seenIDs.Add(cand.AssetID)
 					taskParsed := parsePathClean(plan.target.Kind, task.relPath)
 					relocations = append(relocations, RelocateRequest{
 						AssetID:    cand.AssetID,
@@ -279,6 +258,7 @@ func (s *Scanner) relocatePartitionAssets(
 		plan.stats.Relocated += len(relocRecords)
 		for _, rec := range relocRecords {
 			plan.touchedItemIDs.add(rec.ItemID)
+			plan.seenIDs.Add(rec.AssetID)
 		}
 	}
 	return changedTasks, nil
@@ -296,7 +276,7 @@ func compareRelocationCandidate(a, b ExistingAsset) int {
 	return cmp.Or(cmp.Compare(a.AssetID, b.AssetID), strings.Compare(a.RelPath, b.RelPath))
 }
 
-func (s *Scanner) attachPartitionSidecars(
+func (s *Scanner) attachBatchSidecars(
 	ctx context.Context,
 	libraryKind string,
 	changedTasks []probeTask,
@@ -448,12 +428,9 @@ func checkUnchangedAssetSidecars(
 	}
 }
 
-func (s *Scanner) reconcileUnchangedSidecars(ctx context.Context, plan partitionPlan) error {
-	totalUnchanged := len(plan.unchanged)
-	for _, d := range plan.readyDirs {
-		totalUnchanged += len(d.unchanged)
-	}
-	if totalUnchanged == 0 {
+func (s *Scanner) reconcileUnchangedSidecars(ctx context.Context, plan reconcilePlan) error {
+	unchanged := plan.unchanged
+	if len(unchanged) == 0 {
 		return nil
 	}
 
@@ -462,99 +439,40 @@ func (s *Scanner) reconcileUnchangedSidecars(ctx context.Context, plan partition
 		digestUpdates []SidecarDigestUpdate
 	)
 
-	if totalUnchanged >= 256 && s.cfg.Workers > 1 && !plan.sidecars.isEmpty() {
+	if len(unchanged) >= 256 && s.cfg.Workers > 1 && !plan.sidecars.isEmpty() {
 		type workerOut struct {
 			jobs    []jobs.EnqueueRequest
 			updates []SidecarDigestUpdate
 			err     error
 		}
-		workerCount := min(s.cfg.Workers, (totalUnchanged+127)/128)
+		workerCount := min(s.cfg.Workers, (len(unchanged)+127)/128)
 		outs := make([]workerOut, workerCount)
+		chunkSize := (len(unchanged) + workerCount - 1) / workerCount
 		var wg sync.WaitGroup
-
-		if len(plan.unchanged) == 0 && len(plan.readyDirs) > 1 {
-			// Partition dirBuffers across workers in order without copying ExistingAsset structs.
-			targetPerWorker := (totalUnchanged + workerCount - 1) / workerCount
-			dirStart := 0
-			for w := 0; w < workerCount && dirStart < len(plan.readyDirs); w++ {
-				dirEnd := dirStart
-				acc := 0
-				for dirEnd < len(plan.readyDirs) {
-					n := len(plan.readyDirs[dirEnd].unchanged)
-					if dirEnd > dirStart && acc+n > targetPerWorker && w < workerCount-1 {
-						break
-					}
-					acc += n
-					dirEnd++
-				}
-				if w == workerCount-1 {
-					dirEnd = len(plan.readyDirs)
-				}
-				dirs := plan.readyDirs[dirStart:dirEnd]
-				dirStart = dirEnd
-				wg.Add(1)
-				go func(idx int, chunk []*dirBuffer) {
-					defer wg.Done()
-					sc := newSidecarScratch()
-					var localJobs []jobs.EnqueueRequest
-					var localUpdates []SidecarDigestUpdate
-					checked := 0
-					for _, d := range chunk {
-						for _, prev := range d.unchanged {
-							if checked&63 == 0 {
-								if err := ctx.Err(); err != nil {
-									outs[idx].err = err
-									return
-								}
-							}
-							checked++
-							checkUnchangedAssetSidecars(plan.target, plan.cleanPrefix, plan.sidecars, sc, prev, &localJobs, &localUpdates)
+		for w := 0; w < workerCount; w++ {
+			start := w * chunkSize
+			if start >= len(unchanged) {
+				break
+			}
+			end := min(start+chunkSize, len(unchanged))
+			wg.Add(1)
+			go func(idx, st, en int) {
+				defer wg.Done()
+				sc := newSidecarScratch()
+				var localJobs []jobs.EnqueueRequest
+				var localUpdates []SidecarDigestUpdate
+				for i := st; i < en; i++ {
+					if i&63 == 0 {
+						if err := ctx.Err(); err != nil {
+							outs[idx].err = err
+							return
 						}
 					}
-					outs[idx].jobs = localJobs
-					outs[idx].updates = localUpdates
-				}(w, dirs)
-			}
-		} else {
-			// Single large flat directory or root delta slice: slice directly with zero copy.
-			var flat []ExistingAsset
-			if len(plan.unchanged) == 0 && len(plan.readyDirs) == 1 {
-				flat = plan.readyDirs[0].unchanged
-			} else if len(plan.readyDirs) == 0 {
-				flat = plan.unchanged
-			} else {
-				flat = make([]ExistingAsset, 0, totalUnchanged)
-				flat = append(flat, plan.unchanged...)
-				for _, d := range plan.readyDirs {
-					flat = append(flat, d.unchanged...)
+					checkUnchangedAssetSidecars(plan.target, plan.cleanPrefix, plan.sidecars, sc, unchanged[i], &localJobs, &localUpdates)
 				}
-			}
-			chunkSize := (len(flat) + workerCount - 1) / workerCount
-			for w := 0; w < workerCount; w++ {
-				start := w * chunkSize
-				if start >= len(flat) {
-					break
-				}
-				end := min(start+chunkSize, len(flat))
-				wg.Add(1)
-				go func(idx, st, en int) {
-					defer wg.Done()
-					sc := newSidecarScratch()
-					var localJobs []jobs.EnqueueRequest
-					var localUpdates []SidecarDigestUpdate
-					for i := st; i < en; i++ {
-						if i&63 == 0 {
-							if err := ctx.Err(); err != nil {
-								outs[idx].err = err
-								return
-							}
-						}
-						checkUnchangedAssetSidecars(plan.target, plan.cleanPrefix, plan.sidecars, sc, flat[i], &localJobs, &localUpdates)
-					}
-					outs[idx].jobs = localJobs
-					outs[idx].updates = localUpdates
-				}(w, start, end)
-			}
+				outs[idx].jobs = localJobs
+				outs[idx].updates = localUpdates
+			}(w, start, end)
 		}
 		wg.Wait()
 
@@ -574,19 +492,11 @@ func (s *Scanner) reconcileUnchangedSidecars(ctx context.Context, plan partition
 		if !plan.sidecars.isEmpty() {
 			sc = newSidecarScratch()
 		}
-		for _, prev := range plan.unchanged {
+		for _, prev := range unchanged {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
 			checkUnchangedAssetSidecars(plan.target, plan.cleanPrefix, plan.sidecars, sc, prev, &sidecarJobs, &digestUpdates)
-		}
-		for _, d := range plan.readyDirs {
-			for _, prev := range d.unchanged {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				checkUnchangedAssetSidecars(plan.target, plan.cleanPrefix, plan.sidecars, sc, prev, &sidecarJobs, &digestUpdates)
-			}
 		}
 	}
 

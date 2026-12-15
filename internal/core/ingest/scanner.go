@@ -130,11 +130,39 @@ type ExistingAssetPage struct {
 	Done       bool
 }
 
-// PagedAssetRepository streams persisted
-// library assets in bounded keyset pages ordered by rel_path COLLATE "C",
-// eliminating full-library existing-asset maps on large library scans.
+// PagedAssetRepository streams persisted library assets in bounded keyset pages
+// ordered by rel_path COLLATE "C", eliminating full-library existing-asset maps
+// on large library scans.
 type PagedAssetRepository interface {
 	LoadExistingAssetsPage(ctx context.Context, libraryID int64, prefix, afterRelPath string, limit int) (ExistingAssetPage, error)
+}
+
+// BatchPathAssetRepository is an optional Repository extension that fetches
+// persisted assets for an arbitrary batch of discovered relative paths in one
+// indexed query regardless of directory walk order.
+type BatchPathAssetRepository interface {
+	LoadExistingAssetsByPaths(ctx context.Context, libraryID int64, relPaths []string) (map[string]ExistingAsset, error)
+}
+
+// ActiveAssetRef carries the minimal identifier pair required for EOF absence
+// diffing against the in-memory seen-ID bitmap.
+type ActiveAssetRef struct {
+	AssetID int64
+	RelPath string
+}
+
+// ActiveAssetPage holds one keyset-paginated slice of active library assets.
+type ActiveAssetPage struct {
+	Assets     []ActiveAssetRef
+	NextCursor string
+	Done       bool
+}
+
+// ActiveAssetPageRepository is an optional Repository extension that streams
+// only (id, rel_path) for active assets without joining media_versions during
+// the EOF absence sweep.
+type ActiveAssetPageRepository interface {
+	LoadActiveAssetsPage(ctx context.Context, libraryID int64, afterRelPath string, limit int) (ActiveAssetPage, error)
 }
 
 // CountRefreshRepository is an optional Repository extension that refreshes
@@ -278,15 +306,15 @@ type ScannerConfig struct {
 	Workers      int
 	BatchSize    int
 	WalkPageSize int
-	// PartitionSize bounds how many media files are buffered per directory-aligned
-	// reconciliation partition when the repository implements PagedAssetRepository.
-	// Zero uses max(BatchSize*2, defaultScanPartitionSize).
+	// PartitionSize bounds how many media files are buffered per directory-grouped
+	// reconciliation batch. Zero uses max(BatchSize*2, defaultScanPartitionSize).
 	PartitionSize int
 	// DBPageSize bounds how many media_assets rows are fetched per keyset page from
-	// PagedAssetRepository. Zero uses defaultScanDBPageSize (4096).
+	// ActiveAssetPageRepository or PagedAssetRepository. Zero uses defaultScanDBPageSize (4096).
 	DBPageSize int
 	// WalkWorkers overrides per-library directory/stat concurrency when the backend
-	// supports storage.FilteredStreamWalker. Zero preserves the backend default.
+	// supports storage.DirStreamWalker or storage.FilteredStreamWalker. Zero preserves
+	// the backend default.
 	WalkWorkers int
 	// MaxConcurrentLibraries bounds cross-library scan concurrency via an internal
 	// I/O semaphore to avoid stat storms across multiple libraries sharing a NAS.
@@ -577,7 +605,7 @@ func (s *Scanner) ScanLibrary(ctx context.Context, target LibraryTarget) (stats 
 	}
 
 	cleanPrefix := normalizeRelPath(target.Prefix)
-	err = s.scanLibraryPartitioned(ctx, target, cleanPrefix, &stats, nil, true)
+	err = s.scanLibraryTree(ctx, target, cleanPrefix, &stats, nil, true)
 	return stats, err
 }
 
