@@ -3,7 +3,6 @@ import type {
   BackgroundJob,
   JobState,
   LibraryKind,
-  MetadataFormat,
   OrderingScheme,
   ScanLibraryResponse,
 } from '../../api/adminClient.ts';
@@ -28,12 +27,6 @@ export const ORDERING_SCHEMES: ReadonlyArray<{ value: '' | OrderingScheme; label
   { value: 'custom', label: 'custom' },
 ];
 
-export const EXPORT_CODECS: ReadonlyArray<{ value: MetadataFormat; label: string }> = [
-  { value: 'goby', label: 'goby (JSON)' },
-  { value: 'emby_nfo', label: 'emby_nfo (XML)' },
-  { value: 'plex', label: 'plex (JSON)' },
-];
-
 export const JOB_STATES: ReadonlyArray<{ value: '' | JobState; label: string }> = [
   { value: '', label: 'All states' },
   { value: 'queued', label: 'queued' },
@@ -46,11 +39,9 @@ export const STANDARD_JOB_KINDS: readonly string[] = [
   'library_scan',
   'sidecar_import',
   'metadata_scrape',
-  'metadata_export',
   'subtitle_extract',
   'build_media_index',
   'media_analysis',
-  'blob_gc',
 ];
 
 export function jobStateBadgeClass(state: string): string {
@@ -81,17 +72,6 @@ export function formatJobTimestamp(iso: string): string {
     return iso;
   }
   return new Date(parsed).toLocaleTimeString();
-}
-
-export function extractExportBlobKey(job: BackgroundJob): string | null {
-  if (job.kind !== 'metadata_export' || job.state !== 'done') {
-    return null;
-  }
-  const raw = job.payload?.blob_key;
-  if (typeof raw === 'string' && raw.trim().length > 0) {
-    return raw.trim();
-  }
-  return null;
 }
 
 export function summarizeJobPayload(payload?: Record<string, unknown>): string[] {

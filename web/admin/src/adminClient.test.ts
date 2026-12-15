@@ -411,26 +411,13 @@ test('AdminClient covers library scan, playback, worker drain/evict, metadata co
     lock_fields: ['title', 'overview'],
   });
 
-  await client.importItemMetadata(500, 'goby', '{"format":"goby.meta.v1","version":1}');
   await client.importItemMetadata(500, 'emby_nfo', '<movie><title>NFO</title></movie>');
   await client.importItemMetadata(500, 'plex', '{"title":"Plex"}');
 
-  assert.equal(calls[4].url, '/admin/v1/items/500/metadata/import?format=goby');
-  assert.equal(calls[4].headers['Content-Type'], 'application/json; charset=utf-8');
-  assert.equal(calls[5].url, '/admin/v1/items/500/metadata/import?format=emby_nfo');
-  assert.equal(calls[5].headers['Content-Type'], 'application/xml; charset=utf-8');
-  assert.equal(calls[6].url, '/admin/v1/items/500/metadata/import?format=plex');
-  assert.equal(calls[6].headers['Content-Type'], 'application/json; charset=utf-8');
-
-  const expGoby = await client.exportItemMetadata(500, 'goby');
-  const expNfo = await client.exportItemMetadata(500, 'emby_nfo');
-  const expPlex = await client.exportItemMetadata(500, 'plex');
-  assert.equal(calls[7].url, '/admin/v1/items/500/metadata/export?format=goby');
-  assert.equal(calls[8].url, '/admin/v1/items/500/metadata/export?format=emby_nfo');
-  assert.equal(calls[9].url, '/admin/v1/items/500/metadata/export?format=plex');
-  assert.ok(expGoby.body.includes('goby.meta.v1'));
-  assert.ok(expNfo.body.includes('<movie>'));
-  assert.ok(expPlex.contentType.includes('application/json'));
+  assert.equal(calls[4].url, '/admin/v1/items/500/metadata/import?format=emby_nfo');
+  assert.equal(calls[4].headers['Content-Type'], 'application/xml; charset=utf-8');
+  assert.equal(calls[5].url, '/admin/v1/items/500/metadata/import?format=plex');
+  assert.equal(calls[5].headers['Content-Type'], 'application/json; charset=utf-8');
 
   const metricsRaw = await client.getMetrics();
   const parsed = parseOpenMetrics(metricsRaw);
@@ -971,27 +958,13 @@ test('AdminClient covers listJobs filters, library metadata export/download, cat
   assert.equal(jobsRes.total, 1);
   assert.equal(calls[0].url, '/admin/v1/jobs?limit=25&state=failed&kind=library_scan');
 
-  const expRes = await client.exportLibraryMetadata(5, { codec: 'emby_nfo' });
-  assert.equal(expRes.job_id, 71);
-  assert.equal(expRes.codec, 'emby_nfo');
-  assert.deepEqual(JSON.parse(calls[1].body ?? '{}'), { codec: 'emby_nfo' });
-
-  const dl = await client.downloadMetadataExport(blobKey);
-  assert.equal(dl.filename, `goby-metadata-export-${blobKey.slice(0, 12)}.tar.gz`);
-  assert.equal(dl.contentType, 'application/gzip');
-  assert.equal(await dl.blob.text(), 'fake-gzip-bytes');
-  await assert.rejects(
-    () => client.downloadMetadataExport('   '),
-    (err: unknown) => err instanceof AdminApiError && err.status === 400,
-  );
-
   const item = await client.getCatalogItem(42);
   assert.equal(item.id, 42);
   assert.equal(item.versions?.[0].id, 305);
-  assert.equal(calls[3].url, '/api/v1/items/42');
+  assert.equal(calls[1].url, '/api/v1/items/42');
 
   await client.searchMetadataCandidates('Matrix', { language: 'zh-CN' });
-  assert.ok(calls[4].url.includes('language=zh-CN'));
+  assert.ok(calls[2].url.includes('language=zh-CN'));
 });
 
 test('AdminClient.listUsers serializes cursor pagination and search query params', async () => {

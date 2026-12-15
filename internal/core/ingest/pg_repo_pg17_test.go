@@ -673,7 +673,7 @@ func TestPG17PartitionedIncrementalScanResumeAndDelta(t *testing.T) {
 
 	const totalFiles = 11
 
-	// 1. Interrupt cold scan mid-way -> Partition 1 commits & persists libraries.scan_cursor; 0 false missing.
+	// 1. Interrupt cold scan mid-way -> Partition 1 commits safely with 0 false missing.
 	intBackend := &interruptingBackend{Backend: mem, failAfter: 8, failErr: context.Canceled}
 	stInt, err := scanner.ScanLibrary(ctx, LibraryTarget{LibraryID: libID, Kind: LibraryKindMixed, Backend: intBackend})
 	if !errors.Is(err, context.Canceled) {
@@ -682,12 +682,8 @@ func TestPG17PartitionedIncrementalScanResumeAndDelta(t *testing.T) {
 	if stInt.Upserted < 3 || stInt.MarkedMissing != 0 || stInt.CompleteEnumeration {
 		t.Fatalf("unexpected interrupted PG17 stats: %+v", stInt)
 	}
-	savedCursor, err := repo.LoadScanCursor(ctx, libID)
-	if err != nil || savedCursor == "" {
-		t.Fatalf("expected persisted libraries.scan_cursor after interruption, got %q err=%v", savedCursor, err)
-	}
 
-	// Move Film 01 (before cursor) to Z_Moved/ across the interruption crash.
+	// Move Film 01 to Z_Moved/ across the interruption crash.
 	var film01AssetID int64
 	if err := direct.QueryRow(ctx, `SELECT id FROM media_assets WHERE library_id = $1 AND rel_path = 'Movies/Film 01 (2022)/Film 01 (2022).mkv'`, libID).Scan(&film01AssetID); err != nil {
 		t.Fatalf("query Film 01 asset id: %v", err)
@@ -695,16 +691,13 @@ func TestPG17PartitionedIncrementalScanResumeAndDelta(t *testing.T) {
 	_ = mem.Delete("Movies/Film 01 (2022)/Film 01 (2022).mkv")
 	_ = mem.Put("Z_Moved/Film 01 (2022)/Film 01 (2022).mkv", []byte("pg-film-01-unique"), t0+1000, `"f-01-moved"`)
 
-	// 2. Resume scan -> skips committed prefix, relocates Film 01 preserving id, clears scan_cursor, marks 0 missing.
+	// 2. Subsequent full scan skips unchanged rows, relocates Film 01 preserving id, and marks 0 missing.
 	stResume, err := scanner.ScanLibrary(ctx, LibraryTarget{LibraryID: libID, Kind: LibraryKindMixed, Backend: mem})
 	if err != nil {
-		t.Fatalf("resume PG17 scan: %v", err)
+		t.Fatalf("recovery PG17 scan: %v", err)
 	}
-	if !stResume.Resumed || stResume.CompleteEnumeration || stResume.MarkedMissing != 0 || stResume.Relocated != 1 {
-		t.Fatalf("unexpected PG17 resume stats: %+v", stResume)
-	}
-	if cur, err := repo.LoadScanCursor(ctx, libID); err != nil || cur != "" {
-		t.Fatalf("expected cleared libraries.scan_cursor after resume, got %q err=%v", cur, err)
+	if !stResume.CompleteEnumeration || stResume.MarkedMissing != 0 || stResume.Relocated != 1 {
+		t.Fatalf("unexpected PG17 recovery stats: %+v", stResume)
 	}
 	var movedFilm01ID int64
 	if err := direct.QueryRow(ctx, `SELECT id FROM media_assets WHERE library_id = $1 AND rel_path = 'Z_Moved/Film 01 (2022)/Film 01 (2022).mkv'`, libID).Scan(&movedFilm01ID); err != nil || movedFilm01ID != film01AssetID {

@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
-	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -348,9 +347,9 @@ func TestZeroCompatNativeLoop(t *testing.T) {
 		t.Fatalf("unexpected updated metadata title: %q", updatedMeta.Metadata.Title)
 	}
 
-	// Subsequent import must NOT overwrite locked title/overview, while updating unlocked tagline.
-	incomingJSON := `{"format":"goby.meta.v1","version":1,"kind":"movie","title":"Overwritten Title","overview":"Overwritten Overview","tagline":"Your mind is the scene of the crime."}`
-	importReq, _ := http.NewRequest(http.MethodPost, metaURL+"/import?format=goby", strings.NewReader(incomingJSON))
+	// Subsequent .nfo import must NOT overwrite locked title/overview, while updating unlocked tagline.
+	incomingNFO := `<movie><title>Overwritten Title</title><plot>Overwritten Overview</plot><tagline>Your mind is the scene of the crime.</tagline></movie>`
+	importReq, _ := http.NewRequest(http.MethodPost, metaURL+"/import?format=emby_nfo", strings.NewReader(incomingNFO))
 	importReq.Header.Set("Authorization", "Bearer "+adminLogin.AccessToken)
 	importResp, err := client.Do(importReq)
 	if err != nil {
@@ -370,76 +369,6 @@ func TestZeroCompatNativeLoop(t *testing.T) {
 	}
 	if afterImport.Metadata.Tagline != "Your mind is the scene of the crime." {
 		t.Fatalf("unlocked tagline was not updated on import: %+v", afterImport.Metadata)
-	}
-
-	// Export in all three formats: goby, emby_nfo, plex.
-	for _, tc := range []struct {
-		format       string
-		wantContains string
-		validate     func(t *testing.T, raw []byte)
-	}{
-		{
-			format:       "goby",
-			wantContains: "Inception: Director's Cut",
-			validate: func(t *testing.T, raw []byte) {
-				var doc metacodec.CanonicalMetadata
-				if err := json.Unmarshal(raw, &doc); err != nil {
-					t.Fatalf("goby export invalid JSON: %v\n%s", err, string(raw))
-				}
-				if doc.Format != metacodec.FormatTag || doc.Title != "Inception: Director's Cut" {
-					t.Fatalf("unexpected goby export doc: %+v", doc)
-				}
-			},
-		},
-		{
-			format:       "emby_nfo",
-			wantContains: "Inception: Director",
-			validate: func(t *testing.T, raw []byte) {
-				var probeXML struct {
-					XMLName xml.Name
-					Title   string `xml:"title"`
-					Plot    string `xml:"plot"`
-				}
-				if err := xml.Unmarshal(raw, &probeXML); err != nil {
-					t.Fatalf("emby_nfo export invalid XML: %v\n%s", err, string(raw))
-				}
-				if probeXML.Title != "Inception: Director's Cut" {
-					t.Fatalf("unexpected emby_nfo title: %q", probeXML.Title)
-				}
-			},
-		},
-		{
-			format:       "plex",
-			wantContains: "MediaContainer",
-			validate: func(t *testing.T, raw []byte) {
-				var env struct {
-					MediaContainer struct {
-						Size     int `json:"size"`
-						Metadata []struct {
-							Title   string `json:"title"`
-							Summary string `json:"summary"`
-						} `json:"Metadata"`
-					} `json:"MediaContainer"`
-				}
-				if err := json.Unmarshal(raw, &env); err != nil {
-					t.Fatalf("plex export invalid JSON: %v\n%s", err, string(raw))
-				}
-				if len(env.MediaContainer.Metadata) != 1 || env.MediaContainer.Metadata[0].Title != "Inception: Director's Cut" {
-					t.Fatalf("unexpected plex export payload: %s", string(raw))
-				}
-			},
-		},
-	} {
-		expResp := mustDoReq(t, client, http.MethodGet, metaURL+"/export?format="+tc.format, adminLogin.AccessToken, nil)
-		body, _ := io.ReadAll(expResp.Body)
-		expResp.Body.Close()
-		if expResp.StatusCode != http.StatusOK {
-			t.Fatalf("export format=%s status=%d body=%s", tc.format, expResp.StatusCode, string(body))
-		}
-		if !strings.Contains(string(body), tc.wantContains) {
-			t.Fatalf("export format=%s missing %q:\n%s", tc.format, tc.wantContains, string(body))
-		}
-		tc.validate(t, body)
 	}
 }
 

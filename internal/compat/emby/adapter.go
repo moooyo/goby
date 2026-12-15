@@ -255,14 +255,8 @@ func (a *Adapter) buildHandler() http.Handler {
 	mux.Handle("GET /emby/displaypreferences/{displayPreferencesId}", a.requireAuth(a.handleGetDisplayPreferences))
 	mux.Handle("POST /emby/displaypreferences/{displayPreferencesId}", a.requireAuth(a.handlePostDisplayPreferences))
 
-	// Collections (BoxSets) & Playlists.
-	mux.Handle("POST /emby/collections", a.requireAuth(a.handleCreateCollection))
-	mux.Handle("POST /emby/collections/{collectionId}/items", a.requireAuth(a.handleAddCollectionOrPlaylistItems))
-	mux.Handle("DELETE /emby/collections/{collectionId}/items", a.requireAuth(a.handleRemoveCollectionOrPlaylistItems))
-	mux.Handle("POST /emby/playlists", a.requireAuth(a.handleCreatePlaylist))
+	// Read-only Collections (BoxSets) & Playlists.
 	mux.Handle("GET /emby/playlists/{collectionId}/items", a.requireAuth(a.handleGetPlaylistItems))
-	mux.Handle("POST /emby/playlists/{collectionId}/items", a.requireAuth(a.handleAddCollectionOrPlaylistItems))
-	mux.Handle("DELETE /emby/playlists/{collectionId}/items", a.requireAuth(a.handleRemoveCollectionOrPlaylistItems))
 	mux.Handle("GET /emby/items/{itemId}/ancestors", a.requireAuth(a.handleItemAncestors))
 	mux.Handle("GET /emby/items/{itemId}/thememedia", a.requireAuth(a.handleItemThemeMedia))
 	mux.Handle("GET /emby/mediasegments/{itemId}", a.requireAuth(a.handleMediaSegments))

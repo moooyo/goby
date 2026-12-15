@@ -1,13 +1,13 @@
-# Goby 2-Container Single-Node Default Stack (RFC v3.0)
+# Goby 2-Container Single-Instance Stack
 #
 # Components:
-#   - postgres: PostgreSQL 17 (transactional truth + SKIP LOCKED jobs + search_outbox)
+#   - postgres: PostgreSQL 17 (authoritative state + SKIP LOCKED jobs)
 #   - goby:     Hardened rootless server with embedded Player (/) and Admin (/admin/) SPAs,
-#               resident Rust goby-gpu-helper + goby-search (Tantivy), and auto-generated
-#               persistent first-boot secrets stored in /var/lib/goby/blobs/.goby-secrets.json.
+#               resident Rust goby-media-worker (--profile gpu|cpu|font) + goby-search (Tantivy),
+#               and auto-generated persistent first-boot secrets.
 #
 # Quick start (zero manual secret setup):
-#   GOBY_MEDIA_DIR=/path/to/media docker compose -f deploy/oci/compose.single-node.yaml up -d --build
+#   GOBY_MEDIA_DIR=/path/to/media docker compose -f deploy/oci/compose.yaml up -d --build
 #
 # Open:
 #   - Player: http://127.0.0.1:8096/
@@ -113,8 +113,12 @@ services:
       GOBY_SEARCH_INDEX_DIR: ${GOBY_SEARCH_INDEX_DIR:-/var/lib/goby/search-index}
       GOBY_HW_BACKEND: ${GOBY_HW_BACKEND:-software}
       GOBY_HW_DEVICE: ${GOBY_HW_DEVICE:-}
+      GOBY_MEDIA_WORKER_BIN: /usr/local/bin/goby-media-worker
       GOBY_GPU_CACHE_DIR: /var/cache/goby-gpu
       GOBY_TRANSCODE_GRID_MS: ${GOBY_TRANSCODE_GRID_MS:-4000}
+      GOBY_MAX_DOWNLOADS_PER_USER: ${GOBY_MAX_DOWNLOADS_PER_USER:-4}
+      GOBY_MAX_BANDWIDTH_MBPS_PER_USER: ${GOBY_MAX_BANDWIDTH_MBPS_PER_USER:-0}
+      GOBY_RETENTION_DAYS: ${GOBY_RETENTION_DAYS:-90}
       GOBY_TMDB_API_KEY: ${GOBY_TMDB_API_KEY:-}
       GOBY_TMDB_LANGUAGE: ${GOBY_TMDB_LANGUAGE:-zh-CN}
       GOBY_METADATA_PROVIDERS: ${GOBY_METADATA_PROVIDERS:-}

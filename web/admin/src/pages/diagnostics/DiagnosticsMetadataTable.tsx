@@ -93,7 +93,7 @@ export function DiagnosticsMetadataTable({
                   <button
                     type="button"
                     className="btn btn-ghost btn-sm"
-                    title="Re-read local .nfo / .goby.json / artwork sidecars from media storage"
+                    title="Re-read local .nfo and artwork sidecars from media storage"
                     disabled={!entry.item_id || entry.item_id <= 0 || !entry.rel_path || sidecarBusy}
                     onClick={() => onReimportSidecars(entry)}
                   >

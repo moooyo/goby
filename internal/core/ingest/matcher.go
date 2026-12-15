@@ -290,10 +290,9 @@ func IsSubtitleSidecar(relPath string) bool {
 	return ok
 }
 
-// IsMetadataSidecar reports whether relPath is a recognized local metadata sidecar
-// (.nfo or .goby.json).
+// IsMetadataSidecar reports whether relPath is a recognized local .nfo metadata sidecar.
 func IsMetadataSidecar(relPath string) bool {
-	return hasSuffixFoldASCII(relPath, ".nfo") || hasSuffixFoldASCII(relPath, ".goby.json")
+	return hasSuffixFoldASCII(relPath, ".nfo")
 }
 
 // IsArtworkSidecar reports whether relPath is a recognized local artwork sidecar
@@ -411,30 +410,23 @@ func matchesMetadataSidecar(mediaRelPath, metaRelPath string) bool {
 	metaBase := strings.ToLower(path.Base(metaPath))
 
 	if mediaDir != metaDir {
-		// Allow parent-directory tvshow.nfo / series.goby.json for episodes/seasons
+		// Allow parent-directory tvshow.nfo for episodes/seasons
 		// stored beneath a season subdirectory.
 		if mediaDir != "." && path.Dir(mediaDir) == metaDir {
-			return metaBase == "tvshow.nfo" || metaBase == "series.goby.json"
+			return metaBase == "tvshow.nfo"
 		}
 		return false
 	}
 
 	mediaBase := path.Base(mediaPath)
 	mediaStem := strings.ToLower(strings.TrimSuffix(mediaBase, path.Ext(mediaBase)))
-
-	var metaStem string
-	if strings.HasSuffix(metaBase, ".goby.json") {
-		metaStem = strings.TrimSuffix(metaBase, ".goby.json")
-	} else {
-		metaStem = strings.TrimSuffix(metaBase, path.Ext(metaBase))
-	}
+	metaStem := strings.TrimSuffix(metaBase, path.Ext(metaBase))
 
 	if metaStem == mediaStem {
 		return true
 	}
 	switch metaBase {
-	case "movie.nfo", "tvshow.nfo", "season.nfo", "album.nfo", "artist.nfo",
-		"metadata.goby.json", "movie.goby.json", "series.goby.json", "season.goby.json", "album.goby.json":
+	case "movie.nfo", "tvshow.nfo", "season.nfo", "album.nfo", "artist.nfo":
 		return true
 	}
 	return false

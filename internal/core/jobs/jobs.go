@@ -52,7 +52,6 @@ const (
 	KindLibraryScan     = "library_scan"
 	KindSidecarImport   = "sidecar_import"
 	KindMetadataScrape  = "metadata_scrape"
-	KindMetadataExport  = "metadata_export"
 	KindSubtitleExtract = "subtitle_extract"
 	KindBuildMediaIndex = "build_media_index"
 	KindMediaAnalysis   = "media_analysis"

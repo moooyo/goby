@@ -74,11 +74,9 @@ jobs:
       - name: Verify built Rust helpers on PATH
         run: |
           chmod +x \
-            /usr/local/bin/goby-gpu-helper \
-            /usr/local/bin/goby-cpu-helper \
-            /usr/local/bin/goby-font-helper \
+            /usr/local/bin/goby-media-worker \
             /usr/local/bin/goby-search
-          for bin in goby-gpu-helper goby-cpu-helper goby-font-helper goby-search; do
+          for bin in goby-media-worker goby-search; do
             command -v "$bin"
             if ldd "/usr/local/bin/$bin" | grep -q "not found"; then
               echo "Missing shared library for $bin:" >&2
@@ -86,16 +84,14 @@ jobs:
               exit 1
             fi
           done
-          goby-gpu-helper --probe-hw --backend software
-      - name: Two-node PG17 + FFmpeg + Rust helper E2E verification
+          goby-media-worker --probe-hw --backend software
+      - name: PG17 + FFmpeg + Rust worker E2E verification
         shell: bash
         env:
           CGO_ENABLED: "0"
           GOBY_PG17_TEST_URL: postgres://goby:goby-ci-password@postgres:5432/goby_test?sslmode=disable
-          GOBY_HELPER_BIN: /usr/local/bin/goby-gpu-helper
-          GOBY_GPU_HELPER_BIN: /usr/local/bin/goby-gpu-helper
-          GOBY_CPU_HELPER_BIN: /usr/local/bin/goby-cpu-helper
-          GOBY_FONT_HELPER_BIN: /usr/local/bin/goby-font-helper
+          GOBY_MEDIA_WORKER_BIN: /usr/local/bin/goby-media-worker
+          GOBY_HELPER_BIN: /usr/local/bin/goby-media-worker
           GOBY_SEARCH_BIN: /usr/local/bin/goby-search
           GOBY_RUN_GRID_COST: "1"
           GOBY_GRID_SIZE: "10000"
@@ -198,19 +194,17 @@ jobs:
         run: |
           cargo test --locked
           cargo build --release --locked
-      - name: Test and build goby-gpu-helper workspace
+      - name: Test and build goby-media-worker workspace
         working-directory: cmd/goby-gpu-helper
         run: |
-          cargo test --locked
-          cargo build --release --locked --bin goby-gpu-helper --bin goby-cpu-helper --bin goby-font-helper
-      - name: Stage built Rust helpers
+          cargo test
+          cargo build --release --bin goby-media-worker
+      - name: Stage built Rust workers
         run: |
           mkdir -p dist/ci-helpers
-          cp cmd/goby-gpu-helper/target/release/goby-gpu-helper dist/ci-helpers/
-          cp cmd/goby-gpu-helper/target/release/goby-cpu-helper dist/ci-helpers/
-          cp cmd/goby-gpu-helper/target/release/goby-font-helper dist/ci-helpers/
+          cp cmd/goby-gpu-helper/target/release/goby-media-worker dist/ci-helpers/
           cp cmd/goby-search/target/release/goby-search dist/ci-helpers/
-      - name: Upload built Rust helpers
+      - name: Upload built Rust workers
         uses: actions/upload-artifact@v4
         with:
           name: rust-helpers-trixie
@@ -228,18 +222,6 @@ jobs:
             context: .
             file: deploy/oci/Dockerfile
             target: runtime-slim
-          - name: goby-worker
-            context: .
-            file: deploy/oci/Dockerfile.worker
-            target: runtime-slim
-          - name: goby-player
-            context: web
-            file: web/player/Dockerfile
-            target: runtime
-          - name: goby-admin
-            context: web
-            file: web/admin/Dockerfile
-            target: runtime
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3

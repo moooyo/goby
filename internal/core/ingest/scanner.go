@@ -22,7 +22,6 @@ const (
 	defaultScanDBPageSize         = 4096
 	defaultMaxConcurrentLibraries = 2
 
-	unchangedCheckpointStride = 16384
 	maxEnqueuedParentsCache   = 16384
 	maxTargetedDeltaItemIDs   = 32
 
@@ -139,13 +138,11 @@ type PagedAssetRepository interface {
 	LoadExistingAssetsPage(ctx context.Context, libraryID int64, prefix, afterRelPath string, limit int) (ExistingAssetPage, error)
 }
 
-// ScanCheckpointRepository is an optional Repository extension that persists the
-// safe lexical progress cursor (libraries.scan_cursor) between committed scan
-// partitions so interrupted full scans resume safely without re-scanning finished
-// partitions or falsely marking unenumerated assets missing.
-type ScanCheckpointRepository interface {
-	LoadScanCursor(ctx context.Context, libraryID int64) (string, error)
-	SaveScanCursor(ctx context.Context, libraryID int64, cursor string) error
+// CountRefreshRepository is an optional Repository extension that refreshes
+// library_item_counts and container_item_counts once after scan completion so
+// per-batch ingest transactions never contend on shared count rows.
+type CountRefreshRepository interface {
+	RefreshLibraryCounts(ctx context.Context, libraryID int64) error
 }
 
 // JobSyncAck records that all required background jobs for AssetID at
@@ -220,9 +217,7 @@ type ScanStats struct {
 	Errors              int
 	JobsEnqueued        int
 	Partitions          int
-	Resumed             bool
 	CompleteEnumeration bool
-	ResumeCursor        string
 	ItemIDs             []int64
 	Duration            time.Duration
 }
@@ -312,7 +307,6 @@ type LibraryTarget struct {
 	LibraryID   int64
 	Kind        string
 	Prefix      string // Optional sub-prefix; missing detection runs only on full walks (Prefix == "").
-	ResetCursor bool   // Discard any saved interruption checkpoint and run a complete enumeration from start.
 	Backend     storage.Backend
 }
 
@@ -598,6 +592,12 @@ func (s *Scanner) finalizeScanStatsAndNotify(
 			stats.ItemIDs = append(stats.ItemIDs, id)
 		}
 		sort.Slice(stats.ItemIDs, func(i, j int) bool { return stats.ItemIDs[i] < stats.ItemIDs[j] })
+	}
+
+	if stats.Upserted > 0 || stats.Relocated > 0 || stats.MarkedMissing > 0 {
+		if cr, ok := s.repo.(CountRefreshRepository); ok {
+			_ = cr.RefreshLibraryCounts(ctx, libraryID)
+		}
 	}
 
 	if s.eventBus != nil {

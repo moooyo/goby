@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"strings"
 
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/metadata"
@@ -85,24 +84,6 @@ func (a *metadataAdminAdapter) ImportMetadata(
 		return MetadataDocument{}, mapMetadataAdminError(err)
 	}
 	return toAdminMetadataDocument(stored), nil
-}
-
-func (a *metadataAdminAdapter) ExportMetadata(
-	ctx context.Context,
-	itemID int64,
-	format string,
-	w io.Writer,
-) (string, error) {
-	if err := a.svc.ExportItem(ctx, itemID, format, w); err != nil {
-		return "", mapMetadataAdminError(err)
-	}
-	switch strings.ToLower(strings.TrimSpace(format)) {
-	case "emby_nfo":
-		return "application/xml; charset=utf-8", nil
-	default:
-		// Both "goby" and "plex" codecs encode JSON documents.
-		return "application/json; charset=utf-8", nil
-	}
 }
 
 func (a *metadataAdminAdapter) ListMetadataProviders(_ context.Context) []string {

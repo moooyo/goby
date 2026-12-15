@@ -1,17 +1,17 @@
 # Intel Quick Sync Video (QSV / OneVPL) + VA-API GPU hardware transcode overlay.
 # Usage:
-#   docker compose --env-file deploy/oci/.env \
-#     -f deploy/oci/compose.homogeneous-ha.yaml \
+#   GOBY_MEDIA_DIR=/path/to/media docker compose \
+#     -f deploy/oci/compose.yaml \
 #     -f deploy/oci/compose.intel-gpu.override.yaml up -d --build
 #
-# Ensure GOBY_RENDER_GID in .env matches the host /dev/dri/renderD128 group ID
+# Ensure GOBY_RENDER_GID matches the host /dev/dri/renderD128 group ID
 # (check with: stat -c '%g' /dev/dri/renderD128).
 
 services:
-  goby-worker:
+  goby:
     build:
       context: ../..
-      dockerfile: deploy/oci/Dockerfile.worker
+      dockerfile: deploy/oci/Dockerfile
       target: runtime-gpu
       args:
         ENABLE_INTEL_QSV: "1"
@@ -22,11 +22,11 @@ services:
     security_opt:
       - no-new-privileges:true
     environment:
-      GOBY_WORKER_HW_BACKEND: "${GOBY_INTEL_HW_BACKEND:-qsv}"
-      GOBY_WORKER_HW_DEVICE: "${GOBY_HW_DEVICE:-/dev/dri/renderD128}"
-      GOBY_WORKER_HELPER_BIN: /usr/local/bin/goby-gpu-helper
-      GOBY_WORKER_GPU_CACHE_DIR: /var/cache/goby-gpu
-      GOBY_WORKER_MAX_JOBS_PER_HELPER: "${GOBY_WORKER_MAX_JOBS_PER_HELPER:-256}"
+      GOBY_HW_BACKEND: "${GOBY_INTEL_HW_BACKEND:-qsv}"
+      GOBY_HW_DEVICE: "${GOBY_HW_DEVICE:-/dev/dri/renderD128}"
+      GOBY_MEDIA_WORKER_BIN: /usr/local/bin/goby-media-worker
+      GOBY_GPU_CACHE_DIR: /var/cache/goby-gpu
+      GOBY_MAX_JOBS_PER_HELPER: "${GOBY_MAX_JOBS_PER_HELPER:-256}"
       LIBVA_DRIVER_NAME: "${GOBY_INTEL_LIBVA_DRIVER:-iHD}"
       MESA_SHADER_CACHE_DIR: /var/cache/goby-gpu
       XDG_CACHE_HOME: /var/cache/goby-gpu

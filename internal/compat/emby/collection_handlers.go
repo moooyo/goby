@@ -4,9 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"strings"
 
@@ -119,178 +117,6 @@ func (a *Adapter) handleUserItemDetailOrCollection(w http.ResponseWriter, r *htt
 		}
 	}
 	a.handleUserItemDetail(w, r)
-}
-
-// POST /emby/Collections
-func (a *Adapter) handleCreateCollection(w http.ResponseWriter, r *http.Request) {
-	a.handleCreateEmbyCollection(w, r, collections.KindBoxSet)
-}
-
-// POST /emby/Playlists
-func (a *Adapter) handleCreatePlaylist(w http.ResponseWriter, r *http.Request) {
-	a.handleCreateEmbyCollection(w, r, collections.KindPlaylist)
-}
-
-func (a *Adapter) handleCreateEmbyCollection(w http.ResponseWriter, r *http.Request, kind collections.Kind) {
-	if a.collections == nil {
-		writeEmbyError(w, http.StatusServiceUnavailable, "collections service unavailable")
-		return
-	}
-	principal, _ := principalFromContext(r.Context())
-	q := r.URL.Query()
-	userID, access, status, msg := a.resolveUserAccess(r.Context(), principal, queryParam(q, "UserId"))
-	if status != 0 {
-		writeEmbyError(w, status, msg)
-		return
-	}
-
-	var body embyCollectionCreateBody
-	if r.Body != nil {
-		raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
-		if err == nil && len(strings.TrimSpace(string(raw))) > 0 {
-			if err := json.Unmarshal(raw, &body); err != nil {
-				writeEmbyError(w, http.StatusBadRequest, "invalid request body")
-				return
-			}
-		}
-	}
-
-	name := strings.TrimSpace(queryParam(q, "Name"))
-	if name == "" {
-		name = strings.TrimSpace(body.Name)
-	}
-	if name == "" {
-		writeEmbyError(w, http.StatusBadRequest, "missing Name")
-		return
-	}
-
-	rawIDs := splitCSVStrings(queryParam(q, "Ids"))
-	if len(rawIDs) == 0 {
-		rawIDs = body.Ids
-	}
-	itemIDs, err := parseEmbyFlexibleIDList(rawIDs)
-	if err != nil {
-		writeEmbyError(w, http.StatusBadRequest, "invalid Ids")
-		return
-	}
-	if err := a.verifyEmbyCatalogItemsAccess(r.Context(), access, itemIDs); err != nil {
-		writeEmbyCollectionsError(w, err)
-		return
-	}
-
-	vis := collections.Visibility(strings.ToLower(strings.TrimSpace(queryParam(q, "Visibility"))))
-	if vis == "" {
-		vis = collections.Visibility(strings.ToLower(strings.TrimSpace(body.Visibility)))
-	}
-
-	actor := collections.Actor{UserID: userID, IsAdmin: access.AllLibraries}
-	created, err := a.collections.Create(r.Context(), actor, collections.CreateInput{
-		Kind:       kind,
-		Visibility: vis,
-		Title:      name,
-		Overview:   strings.TrimSpace(body.Overview),
-		ItemIDs:    itemIDs,
-	})
-	if err != nil {
-		writeEmbyCollectionsError(w, err)
-		return
-	}
-
-	writeJSON(w, http.StatusOK, embyCollectionCreateResult{
-		ID:   encodeEmbyCollectionID(created.ID),
-		Name: created.Title,
-	})
-}
-
-// POST /emby/Collections/{collectionId}/Items and POST /emby/Playlists/{playlistId}/Items
-func (a *Adapter) handleAddCollectionOrPlaylistItems(w http.ResponseWriter, r *http.Request) {
-	if a.collections == nil {
-		writeEmbyError(w, http.StatusServiceUnavailable, "collections service unavailable")
-		return
-	}
-	principal, _ := principalFromContext(r.Context())
-	q := r.URL.Query()
-	userID, access, status, msg := a.resolveUserAccess(r.Context(), principal, queryParam(q, "UserId"))
-	if status != 0 {
-		writeEmbyError(w, status, msg)
-		return
-	}
-
-	colID, err := parseEmbyCollectionID(r.PathValue("collectionId"))
-	if err != nil {
-		writeEmbyError(w, http.StatusBadRequest, "invalid collection id")
-		return
-	}
-
-	rawIDs := splitCSVStrings(queryParam(q, "Ids"))
-	if len(rawIDs) == 0 && r.Body != nil {
-		var body struct {
-			Ids []string `json:"Ids"`
-		}
-		raw, readErr := io.ReadAll(io.LimitReader(r.Body, 1<<20))
-		if readErr == nil && len(strings.TrimSpace(string(raw))) > 0 {
-			if err := json.Unmarshal(raw, &body); err != nil {
-				writeEmbyError(w, http.StatusBadRequest, "invalid request body")
-				return
-			}
-			rawIDs = body.Ids
-		}
-	}
-	itemIDs, err := parseEmbyFlexibleIDList(rawIDs)
-	if err != nil {
-		writeEmbyError(w, http.StatusBadRequest, "invalid Ids")
-		return
-	}
-	if err := a.verifyEmbyCatalogItemsAccess(r.Context(), access, itemIDs); err != nil {
-		writeEmbyCollectionsError(w, err)
-		return
-	}
-
-	actor := collections.Actor{UserID: userID, IsAdmin: access.AllLibraries}
-	if _, err := a.collections.AddItems(r.Context(), actor, colID, itemIDs); err != nil {
-		writeEmbyCollectionsError(w, err)
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
-}
-
-// DELETE /emby/Collections/{collectionId}/Items?Ids=...
-// DELETE /emby/Playlists/{collectionId}/Items?EntryIds=...
-func (a *Adapter) handleRemoveCollectionOrPlaylistItems(w http.ResponseWriter, r *http.Request) {
-	if a.collections == nil {
-		writeEmbyError(w, http.StatusServiceUnavailable, "collections service unavailable")
-		return
-	}
-	principal, _ := principalFromContext(r.Context())
-	q := r.URL.Query()
-	userID, access, status, msg := a.resolveUserAccess(r.Context(), principal, queryParam(q, "UserId"))
-	if status != 0 {
-		writeEmbyError(w, status, msg)
-		return
-	}
-
-	colID, err := parseEmbyCollectionID(r.PathValue("collectionId"))
-	if err != nil {
-		writeEmbyError(w, http.StatusBadRequest, "invalid collection id")
-		return
-	}
-
-	raw := queryParam(q, "EntryIds")
-	if strings.TrimSpace(raw) == "" {
-		raw = queryParam(q, "Ids")
-	}
-	itemIDs, err := parseEmbyFlexibleIDList(splitCSVStrings(raw))
-	if err != nil {
-		writeEmbyError(w, http.StatusBadRequest, "invalid Ids or EntryIds")
-		return
-	}
-
-	actor := collections.Actor{UserID: userID, IsAdmin: access.AllLibraries}
-	if _, err := a.collections.RemoveItems(r.Context(), actor, colID, itemIDs); err != nil {
-		writeEmbyCollectionsError(w, err)
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
 }
 
 // GET /emby/Playlists/{collectionId}/Items
@@ -449,20 +275,6 @@ func (a *Adapter) hydrateEmbyCollectionEntries(
 		out = append(out, sum)
 	}
 	return out
-}
-
-func (a *Adapter) verifyEmbyCatalogItemsAccess(ctx context.Context, access catalog.UserAccess, itemIDs []int64) error {
-	if a.catalog == nil || len(itemIDs) == 0 {
-		return nil
-	}
-	for _, id := range itemIDs {
-		if _, err := a.catalog.GetItemSummary(ctx, access, id); err != nil {
-			if errors.Is(err, catalog.ErrForbidden) {
-				return collections.ErrForbidden
-			}
-		}
-	}
-	return nil
 }
 
 func (a *Adapter) toEmbyCollectionDto(col collections.Collection, includeOverview bool) baseItemDto {

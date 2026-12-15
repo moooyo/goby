@@ -1,14 +1,11 @@
 import { Fragment } from 'react';
-import type { LibrarySummary, MetadataFormat } from '../../api/adminClient';
-import { EXPORT_CODECS } from './librariesHelpers';
+import type { LibrarySummary } from '../../api/adminClient';
 
 export interface LibrariesTablePanelProps {
   libraries: LibrarySummary[];
   initialLoading: boolean;
   forceScan: boolean;
   onForceScanChange: (next: boolean) => void;
-  exportCodec: MetadataFormat;
-  onExportCodecChange: (next: MetadataFormat) => void;
   busyActionKeys: ReadonlySet<string>;
   deletingId: number | null;
   editingLibraryId: number | null;
@@ -17,7 +14,6 @@ export interface LibrariesTablePanelProps {
   scanPrefixes: Record<number, string>;
   onScanPrefixChange: (libraryId: number, value: string) => void;
   onScanLibrary: (library: LibrarySummary, force: boolean, explicitPrefix: string) => void;
-  onExportLibraryMetadata: (library: LibrarySummary) => void;
   onStartEditLibrary: (library: LibrarySummary) => void;
   onRequestDeleteLibrary: (library: LibrarySummary) => void;
 }
@@ -27,8 +23,6 @@ export function LibrariesTablePanel({
   initialLoading,
   forceScan,
   onForceScanChange,
-  exportCodec,
-  onExportCodecChange,
   busyActionKeys,
   deletingId,
   editingLibraryId,
@@ -37,7 +31,6 @@ export function LibrariesTablePanel({
   scanPrefixes,
   onScanPrefixChange,
   onScanLibrary,
-  onExportLibraryMetadata,
   onStartEditLibrary,
   onRequestDeleteLibrary,
 }: LibrariesTablePanelProps) {
@@ -47,8 +40,7 @@ export function LibrariesTablePanel({
         <div>
           <h2 className="panel-title">Configured Libraries ({libraries.length})</h2>
           <p className="panel-subtitle">
-            Any homogeneous node in the cluster can claim queued scans via PostgreSQL{' '}
-            <code>SKIP LOCKED</code>.
+            Background scans are persisted in PostgreSQL via <code>SKIP LOCKED</code>.
           </p>
         </div>
         <div className="page-actions">
@@ -60,21 +52,6 @@ export function LibrariesTablePanel({
               onChange={(e) => onForceScanChange(e.target.checked)}
             />
             <span>Force CQRS refresh on scan</span>
-          </label>
-          <label className="inline-select-label" htmlFor="libraries-export-codec">
-            <span>Export codec</span>
-            <select
-              id="libraries-export-codec"
-              className="compact-select"
-              value={exportCodec}
-              onChange={(e) => onExportCodecChange(e.target.value as MetadataFormat)}
-            >
-              {EXPORT_CODECS.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {opt.label}
-                </option>
-              ))}
-            </select>
           </label>
         </div>
       </div>
@@ -101,7 +78,6 @@ export function LibrariesTablePanel({
             <tbody>
               {libraries.map((lib) => {
                 const busy = busyActionKeys.has(`scan:${lib.id}`);
-                const exporting = busyActionKeys.has(`export:${lib.id}`);
                 const prefixOpen = expandedPrefixLibId === lib.id;
                 const prefixVal = scanPrefixes[lib.id] ?? '';
 
@@ -152,14 +128,6 @@ export function LibrariesTablePanel({
                             onClick={() => onToggleExpandedPrefix(lib.id)}
                           >
                             {prefixOpen ? 'Hide Subpath' : 'Subpath'}
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn-ghost btn-sm"
-                            disabled={exporting}
-                            onClick={() => onExportLibraryMetadata(lib)}
-                          >
-                            {exporting ? 'Exporting...' : 'Export Metadata'}
                           </button>
                           <button
                             type="button"

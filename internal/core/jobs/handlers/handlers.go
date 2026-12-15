@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"os"
 	"strings"
 	"time"
 
@@ -18,7 +17,6 @@ import (
 	"github.com/moooyo/goby/internal/core/media"
 	"github.com/moooyo/goby/internal/core/metadata"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
-	"github.com/moooyo/goby/internal/kernel/metacodec"
 	"github.com/moooyo/goby/internal/kernel/probe"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/bus"
@@ -31,17 +29,6 @@ const (
 
 // MediaAnalysisPayload is the JSON payload for jobs.KindMediaAnalysis.
 type MediaAnalysisPayload = media.AnalysisPayload
-
-// MetadataExportPayload is the JSON payload for jobs.KindMetadataExport. Upon
-// completion, BlobKey, SizeBytes, and ExportedAt are written back to the job
-// payload so administrators can retrieve the export from GET /admin/v1/jobs.
-type MetadataExportPayload struct {
-	LibraryID  int64  `json:"library_id"`
-	Codec      string `json:"codec"`
-	BlobKey    string `json:"blob_key,omitempty"`
-	SizeBytes  int64  `json:"size_bytes,omitempty"`
-	ExportedAt string `json:"exported_at,omitempty"`
-}
 
 // Deps supplies the clean-room core and platform dependencies required to
 // register all homogeneous background job handlers on a jobs.Runner.
@@ -217,7 +204,6 @@ func RegisterAll(deps Deps) {
 			}
 			target.Prefix = cleanPrefix
 		}
-		target.ResetCursor = payload.Force
 		stats, err := deps.Scanner.ScanLibrary(ctx, target)
 		if err != nil {
 			return err
@@ -598,59 +584,6 @@ func RegisterAll(deps Deps) {
 		return deps.Analyzer.RunMediaAnalysis(ctx, payload, deps.TargetResolver, deps.ExternalSubtitleStore)
 	})
 
-	deps.Runner.RegisterResult(jobs.KindMetadataExport, func(ctx context.Context, job jobs.Job) (json.RawMessage, error) {
-		var payload MetadataExportPayload
-		if len(job.Payload) > 0 {
-			if err := json.Unmarshal(job.Payload, &payload); err != nil {
-				return nil, fmt.Errorf("jobs: decode metadata_export payload: %w", err)
-			}
-		}
-		if payload.LibraryID <= 0 {
-			return nil, errors.New("jobs: metadata_export requires positive library_id")
-		}
-		if deps.Metadata == nil || deps.Blobs == nil {
-			return nil, errors.New("jobs: metadata export dependencies unavailable")
-		}
-		codec := strings.ToLower(strings.TrimSpace(payload.Codec))
-		if codec == "" {
-			codec = "goby"
-		}
-		if _, ok := deps.Metadata.Registry().Get(codec); !ok {
-			return nil, fmt.Errorf("jobs: %w: %q", metacodec.ErrUnknownCodec, codec)
-		}
-
-		tmpFile, err := os.CreateTemp("", "goby-meta-export-*.tar.gz")
-		if err != nil {
-			return nil, fmt.Errorf("jobs: create metadata export temp file: %w", err)
-		}
-		tmpPath := tmpFile.Name()
-		defer func() {
-			_ = tmpFile.Close()
-			_ = os.Remove(tmpPath)
-		}()
-
-		bw := &BoundedFileWriter{W: tmpFile, Limit: MaxMetadataExportBytes}
-		if err := deps.Metadata.ExportLibraryArchive(ctx, payload.LibraryID, codec, bw); err != nil {
-			return nil, fmt.Errorf("jobs: export metadata archive for library %d: %w", payload.LibraryID, err)
-		}
-		if _, err := tmpFile.Seek(0, io.SeekStart); err != nil {
-			return nil, fmt.Errorf("jobs: rewind metadata export temp file: %w", err)
-		}
-
-		blobKey, sizeBytes, err := deps.Blobs.Put(ctx, tmpFile)
-		if err != nil {
-			return nil, fmt.Errorf("jobs: store metadata export blob for library %d: %w", payload.LibraryID, err)
-		}
-
-		resultPayload := MetadataExportPayload{
-			LibraryID:  payload.LibraryID,
-			Codec:      codec,
-			BlobKey:    blobKey,
-			SizeBytes:  sizeBytes,
-			ExportedAt: nowFn().UTC().Format(time.RFC3339),
-		}
-		return json.Marshal(resultPayload)
-	})
 }
 
 // BuildTMDBScrapeRequest builds a metadata.ScrapeRequest by combining explicit

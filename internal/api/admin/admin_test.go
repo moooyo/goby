@@ -27,7 +27,6 @@ import (
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/metacodec"
 	"github.com/moooyo/goby/internal/kernel/ticket"
-	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/segcache"
 )
@@ -301,7 +300,6 @@ type adminTestEnv struct {
 	jobQueue    *jobs.MemoryQueue
 	jobRunner   *jobs.Runner
 	metaAdmin   *memMetadataAdmin
-	exportBlobs *blob.MemoryStore
 	segStore    *segcache.RingStore
 	routes      http.Handler
 	adminToken  string
@@ -366,8 +364,6 @@ func setupAdminEnv(t *testing.T) *adminTestEnv {
 	if err != nil {
 		t.Fatalf("NewRingStore: %v", err)
 	}
-	exportBlobs := blob.NewMemoryStore()
-
 	h := adminapi.NewHandler(adminapi.Config{
 		NodeID:       "admin-node-1",
 		Identity:     idSvc,
@@ -375,25 +371,23 @@ func setupAdminEnv(t *testing.T) *adminTestEnv {
 		Jobs:         jobRunner,
 		JobsQueue:    jobQueue,
 		Metadata:     metaAdmin,
-		ExportBlobs:  exportBlobs,
 		SegmentStats: segStore,
 		Now:          nowFn,
 	})
 
 	return &adminTestEnv{
-		now:         now,
-		idSvc:       idSvc,
-		psSvc:       psSvc,
-		jobQueue:    jobQueue,
-		jobRunner:   jobRunner,
-		metaAdmin:   metaAdmin,
-		exportBlobs: exportBlobs,
-		segStore:    segStore,
-		routes:      h.Routes(),
-		adminToken:  adminTok,
-		userToken:   userTok,
-		userID:      regularUser.ID,
-		userSessID:  userPrincipal.SessionID,
+		now:        now,
+		idSvc:      idSvc,
+		psSvc:      psSvc,
+		jobQueue:   jobQueue,
+		jobRunner:  jobRunner,
+		metaAdmin:  metaAdmin,
+		segStore:   segStore,
+		routes:     h.Routes(),
+		adminToken: adminTok,
+		userToken:  userTok,
+		userID:     regularUser.ID,
+		userSessID: userPrincipal.SessionID,
 	}
 }
 
@@ -450,7 +444,6 @@ func TestHealthzAndAdminRBACEnforcement(t *testing.T) {
 		{http.MethodGet, "/admin/v1/items/42/metadata"},
 		{http.MethodPut, "/admin/v1/items/42/metadata"},
 		{http.MethodPost, "/admin/v1/items/42/metadata/import"},
-		{http.MethodGet, "/admin/v1/items/42/metadata/export"},
 		{http.MethodGet, "/admin/v1/metrics"},
 	}
 
@@ -704,29 +697,7 @@ func TestAdminMetadataGetUpdateLockImportExport(t *testing.T) {
 		t.Fatalf("unlocked fields were not imported: %+v", imported.Metadata)
 	}
 
-	// 4. GET export in goby, emby_nfo, and plex formats.
-	expGoby := doAdminJSON(t, env.routes, http.MethodGet, "/admin/v1/items/42/metadata/export?format=goby", env.adminToken, nil)
-	if expGoby.Code != http.StatusOK || !strings.Contains(expGoby.Body.String(), `"Curated Admin Title"`) {
-		t.Fatalf("export goby status=%d body=%s", expGoby.Code, expGoby.Body.String())
-	}
-
-	expNFO := doAdminJSON(t, env.routes, http.MethodGet, "/admin/v1/items/42/metadata/export?format=emby_nfo", env.adminToken, nil)
-	if expNFO.Code != http.StatusOK || !strings.Contains(expNFO.Header().Get("Content-Type"), "application/xml") ||
-		!strings.Contains(expNFO.Body.String(), "<title>Curated Admin Title</title>") {
-		t.Fatalf("export emby_nfo status=%d ct=%s body=%s", expNFO.Code, expNFO.Header().Get("Content-Type"), expNFO.Body.String())
-	}
-
-	expPlex := doAdminJSON(t, env.routes, http.MethodGet, "/admin/v1/items/42/metadata/export?format=plex", env.adminToken, nil)
-	if expPlex.Code != http.StatusOK || !strings.Contains(expPlex.Header().Get("Content-Type"), "application/json") ||
-		!strings.Contains(expPlex.Body.String(), "Curated Admin Title") {
-		t.Fatalf("export plex status=%d ct=%s body=%s", expPlex.Code, expPlex.Header().Get("Content-Type"), expPlex.Body.String())
-	}
-
-	// 5. Unknown codec format -> 400; missing item -> 404.
-	badFmt := doAdminJSON(t, env.routes, http.MethodGet, "/admin/v1/items/42/metadata/export?format=unknown", env.adminToken, nil)
-	if badFmt.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 for unknown codec format, got %d", badFmt.Code)
-	}
+	// 4. Missing item -> 404.
 	missing := doAdminJSON(t, env.routes, http.MethodGet, "/admin/v1/items/999/metadata", env.adminToken, nil)
 	if missing.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 for missing item metadata, got %d", missing.Code)
@@ -1261,12 +1232,7 @@ func TestAdminOperationalEndpointsMetricsTokenAndAuditLog(t *testing.T) {
 		t.Fatalf("expected 400 for invalid job state, got %d", rec.Code)
 	}
 
-	// 7. Export metadata emits audit log too.
-	if rec := doReq(http.MethodGet, "/admin/v1/items/500/metadata/export?format=goby", adminTok, nil); rec.Code != http.StatusOK {
-		t.Fatalf("export metadata status=%d body=%s", rec.Code, rec.Body.String())
-	}
-
-	// 8. GET /admin/v1/metrics accepts static MetricsToken and exports HTTP + PG pool metrics.
+	// 7. GET /admin/v1/metrics accepts static MetricsToken and exports HTTP + PG pool metrics.
 	rec = doReq(http.MethodGet, "/admin/v1/metrics", "wrong-scrape-token", nil)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("wrong metrics token status=%d, want 401", rec.Code)
@@ -1314,7 +1280,7 @@ func TestAdminOperationalEndpointsMetricsTokenAndAuditLog(t *testing.T) {
 	for _, wantAction := range []string{
 		"user.disable", "user.enable", "user.reset_password",
 		"library.create", "library.update", "library.delete",
-		"playback.stop", "metadata.export",
+		"playback.stop",
 	} {
 		if !seenActions[wantAction] {
 			t.Errorf("missing expected admin_audit action %q (seen=%+v)", wantAction, seenActions)
@@ -1586,78 +1552,6 @@ func TestIdentityMergeSplitAndWebhookIngestEndpoints(t *testing.T) {
 		if p.Prefix == "" {
 			t.Fatalf("webhook job %d has empty prefix (must never trigger full-library walk)", j.ID)
 		}
-	}
-}
-
-func TestLibraryMetadataExportEnqueueAndDownload(t *testing.T) {
-	env := setupAdminEnv(t)
-	ctx := context.Background()
-
-	archiveBytes := []byte("\x1f\x8b\x08\x00synthetic-tar-gz-export-payload")
-	blobKey, _, err := env.exportBlobs.Put(ctx, bytes.NewReader(archiveBytes))
-	if err != nil {
-		t.Fatalf("exportBlobs.Put: %v", err)
-	}
-
-	// 1. Non-admin viewer is rejected with 403 Forbidden on both endpoints.
-	if rec := doAdminJSON(t, env.routes, http.MethodPost, "/admin/v1/libraries/5/metadata/export", env.userToken, map[string]any{"codec": "goby"}); rec.Code != http.StatusForbidden {
-		t.Fatalf("viewer enqueue export status = %d, want 403", rec.Code)
-	}
-	if rec := doAdminJSON(t, env.routes, http.MethodGet, "/admin/v1/metadata/exports/"+blobKey, env.userToken, nil); rec.Code != http.StatusForbidden {
-		t.Fatalf("viewer download export status = %d, want 403", rec.Code)
-	}
-
-	// 2. Admin enqueues library metadata export job -> 202 Accepted with job_id.
-	enqRec := doAdminJSON(t, env.routes, http.MethodPost, "/admin/v1/libraries/5/metadata/export", env.adminToken, map[string]any{"codec": "emby_nfo"})
-	if enqRec.Code != http.StatusAccepted {
-		t.Fatalf("enqueue export status = %d, want 202 (body=%s)", enqRec.Code, enqRec.Body.String())
-	}
-	var enqResp adminapi.ExportLibraryMetadataResponse
-	if err := json.Unmarshal(enqRec.Body.Bytes(), &enqResp); err != nil {
-		t.Fatalf("decode enqueue export response: %v", err)
-	}
-	if enqResp.JobID <= 0 || enqResp.Kind != jobs.KindMetadataExport || enqResp.LibraryID != 5 || enqResp.Codec != "emby_nfo" || !enqResp.Enqueued {
-		t.Fatalf("unexpected enqueue export response: %+v", enqResp)
-	}
-
-	// Verify job exists in queue with expected payload.
-	queued, err := env.jobQueue.ListRecent(ctx, 10, jobs.StateQueued, jobs.KindMetadataExport)
-	if err != nil || len(queued) != 1 || queued[0].ID != enqResp.JobID {
-		t.Fatalf("expected 1 queued metadata_export job (id=%d), got %+v err=%v", enqResp.JobID, queued, err)
-	}
-
-	// 3. Invalid codec and invalid libraryId -> 400 Bad Request.
-	if rec := doAdminJSON(t, env.routes, http.MethodPost, "/admin/v1/libraries/5/metadata/export", env.adminToken, map[string]any{"codec": "invalid_fmt"}); rec.Code != http.StatusBadRequest {
-		t.Fatalf("invalid codec status = %d, want 400", rec.Code)
-	}
-	if rec := doAdminJSON(t, env.routes, http.MethodPost, "/admin/v1/libraries/0/metadata/export", env.adminToken, map[string]any{"codec": "goby"}); rec.Code != http.StatusBadRequest {
-		t.Fatalf("invalid libraryId status = %d, want 400", rec.Code)
-	}
-
-	// 4. Download valid export archive -> 200 OK with Content-Disposition: attachment.
-	dlRec := doAdminJSON(t, env.routes, http.MethodGet, "/admin/v1/metadata/exports/"+blobKey, env.adminToken, nil)
-	if dlRec.Code != http.StatusOK {
-		t.Fatalf("download export status = %d, want 200 (body=%s)", dlRec.Code, dlRec.Body.String())
-	}
-	if gotCT := dlRec.Header().Get("Content-Type"); gotCT != "application/gzip" {
-		t.Fatalf("Content-Type = %q, want application/gzip", gotCT)
-	}
-	if gotCD := dlRec.Header().Get("Content-Disposition"); !strings.HasPrefix(gotCD, "attachment;") || !strings.Contains(gotCD, ".tar.gz") {
-		t.Fatalf("Content-Disposition = %q, want attachment .tar.gz", gotCD)
-	}
-	if !bytes.Equal(dlRec.Body.Bytes(), archiveBytes) {
-		t.Fatalf("downloaded archive mismatch")
-	}
-
-	// 5. Invalid SHA-256 hex blob keys -> 400 Bad Request; missing valid key -> 404 Not Found.
-	for _, badKey := range []string{"not-hex", "ABC123", strings.Repeat("Z", 64), strings.Repeat("a", 63)} {
-		if rec := doAdminJSON(t, env.routes, http.MethodGet, "/admin/v1/metadata/exports/"+badKey, env.adminToken, nil); rec.Code != http.StatusBadRequest {
-			t.Fatalf("invalid blobKey %q status = %d, want 400", badKey, rec.Code)
-		}
-	}
-	missingKey := strings.Repeat("0", 64)
-	if rec := doAdminJSON(t, env.routes, http.MethodGet, "/admin/v1/metadata/exports/"+missingKey, env.adminToken, nil); rec.Code != http.StatusNotFound {
-		t.Fatalf("missing valid blobKey status = %d, want 404", rec.Code)
 	}
 }
 

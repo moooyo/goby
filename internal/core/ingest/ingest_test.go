@@ -1030,7 +1030,7 @@ func TestParsePathAndSidecars(t *testing.T) {
 			t.Errorf("IsSubtitleSidecar(%q) = false, want true", p)
 		}
 	}
-	for _, p := range []string{"movie.nfo", "Dune (2024).goby.json"} {
+	for _, p := range []string{"movie.nfo", "tvshow.nfo"} {
 		if !IsMetadataSidecar(p) || !IsSidecarFile(p) {
 			t.Errorf("IsMetadataSidecar(%q) = false, want true", p)
 		}
@@ -2654,9 +2654,6 @@ func TestMatcherRobustness(t *testing.T) {
 	if !matchesMetadataSidecar("Andor/Season 1/Andor - S01E01.mkv", "Andor/tvshow.nfo") {
 		t.Error("expected Andor/tvshow.nfo to match episode in Andor/Season 1/")
 	}
-	if !matchesMetadataSidecar("Andor/Season 1/Andor - S01E01.mkv", "Andor/series.goby.json") {
-		t.Error("expected Andor/series.goby.json to match episode in Andor/Season 1/")
-	}
 	if matchesMetadataSidecar("Andor/Season 1/Andor - S01E01.mkv", "OtherShow/tvshow.nfo") {
 		t.Error("unrelated parent tvshow.nfo must not match")
 	}
@@ -3222,11 +3219,10 @@ func TestScannerFilteredStreamWalkerSkipsIrrelevantFiles(t *testing.T) {
 		}
 	}
 
-	// Relevant media and sidecars (6 files total).
+	// Relevant media and sidecars (5 files total).
 	writeFile("Dune (2024)/Dune (2024).mkv", buildSyntheticMKV(155_000, 3840, 2160, false))
 	writeFile("Dune (2024)/Dune (2024).en.srt", []byte("1\n00:00:01,000 --> 00:00:02,000\nHi\n"))
 	writeFile("Dune (2024)/Dune (2024).nfo", []byte("<movie><title>Dune</title></movie>"))
-	writeFile("Dune (2024)/Dune (2024).goby.json", []byte(`{"format_version":1}`))
 	writeFile("Dune (2024)/poster.jpg", []byte("jpeg"))
 	writeFile("Dune (2024)/Dune (2024)-fanart.png", []byte("png"))
 
@@ -3260,8 +3256,8 @@ func TestScannerFilteredStreamWalkerSkipsIrrelevantFiles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ScanLibrary: %v", err)
 	}
-	if stats.FilesVisited != 6 || stats.Upserted != 1 {
-		t.Fatalf("expected FilesVisited=6 (only media+sidecars) and Upserted=1, got %+v", stats)
+	if stats.FilesVisited != 5 || stats.Upserted != 1 {
+		t.Fatalf("expected FilesVisited=5 (only media+sidecars) and Upserted=1, got %+v", stats)
 	}
 
 	asset := repo.assetsByLibPath["1:Dune (2024)/Dune (2024).mkv"]
@@ -3278,8 +3274,8 @@ func TestScannerFilteredStreamWalkerSkipsIrrelevantFiles(t *testing.T) {
 	if err := json.Unmarshal(j.Payload, &mp); err != nil {
 		t.Fatalf("unmarshal metadata payload: %v", err)
 	}
-	if len(mp.SidecarMetadata) != 2 || len(mp.SidecarPosters) != 1 || len(mp.SidecarBackdrops) != 1 {
-		t.Fatalf("expected 2 metadata, 1 poster, 1 backdrop sidecars, got %+v", mp)
+	if len(mp.SidecarMetadata) != 1 || len(mp.SidecarPosters) != 1 || len(mp.SidecarBackdrops) != 1 {
+		t.Fatalf("expected 1 metadata, 1 poster, 1 backdrop sidecars, got %+v", mp)
 	}
 }
 
@@ -4163,8 +4159,8 @@ func TestSidecarIndexLargeBucketAndFastDigestEquivalence(t *testing.T) {
 			t.Fatalf("combinedDigestMatches falsely matched mutated digest for %s", mp)
 		}
 		if mp == dir+"/movie.mkv" {
-			// movie.nfo should rank 10 (exact stem match) ahead of season.nfo (25) and parent series.goby.json (50) / tvshow.nfo (55).
-			if len(meta) < 4 || meta[0] != dir+"/movie.nfo" || meta[1] != dir+"/season.nfo" {
+			// movie.nfo should rank 10 (exact stem match) ahead of season.nfo (25) and parent tvshow.nfo (55).
+			if len(meta) < 3 || meta[0] != dir+"/movie.nfo" || meta[1] != dir+"/season.nfo" {
 				t.Fatalf("unexpected movie.mkv metadata rank order: %v", meta)
 			}
 		} else {
@@ -4528,7 +4524,7 @@ func TestScannerInterruptionSafeResumeAndNoFalseMissing(t *testing.T) {
 		DBPageSize:    3,
 	})
 
-	// 1. Interrupt cold scan after 5 files -> Partition 1 (3 films) commits & saves scan_cursor.
+	// 1. Interrupt cold scan after 5 files -> Partition 1 (3 films) commits safely with 0 false missing.
 	intBackend := &interruptingBackend{Backend: mem, failAfter: 5, failErr: context.Canceled}
 	stInt, err := scanner.ScanLibrary(ctx, LibraryTarget{LibraryID: 1, Kind: LibraryKindMovie, Backend: intBackend})
 	if !errors.Is(err, context.Canceled) {
@@ -4537,43 +4533,14 @@ func TestScannerInterruptionSafeResumeAndNoFalseMissing(t *testing.T) {
 	if stInt.Upserted != 3 || stInt.MarkedMissing != 0 || stInt.CompleteEnumeration {
 		t.Fatalf("unexpected interrupted cold stats: %+v", stInt)
 	}
-	savedCursor := repo.scanCursors[1]
-	if savedCursor == "" || stInt.ResumeCursor != savedCursor {
-		t.Fatalf("expected saved scan_cursor after committed partition, got repo=%q stats=%q", savedCursor, stInt.ResumeCursor)
-	}
 
-	// While crashed: delete Film 01 (before cursor) and move Film 02 (before cursor) to Z_Late/ (after cursor).
+	// While crashed: delete Film 01 and move Film 02 to Z_Late/.
 	film02ID := repo.assetsByLibPath["1:Movies/Film 02 (2020)/Film 02 (2020).mkv"].ID
 	_ = mem.Delete("Movies/Film 01 (2020)/Film 01 (2020).mkv")
 	_ = mem.Delete("Movies/Film 02 (2020)/Film 02 (2020).mkv")
 	_ = mem.Put("Z_Late/Film 02 (2020)/Film 02 (2020).mkv", []byte("film-02-payload"), t0+1000, "e-02-moved")
 
-	// 2. Resume scan: must skip already-committed Partition 1, relocate Film 02 -> Z_Late preserving ID,
-	//    mark 0 missing (incomplete enumeration!), and clear scan_cursor on completion.
-	stResume, err := scanner.ScanLibrary(ctx, LibraryTarget{LibraryID: 1, Kind: LibraryKindMovie, Backend: mem})
-	if err != nil {
-		t.Fatalf("resume scan: %v", err)
-	}
-	if !stResume.Resumed || stResume.CompleteEnumeration || stResume.MarkedMissing != 0 {
-		t.Fatalf("unexpected resume stats: %+v", stResume)
-	}
-	if stResume.FilesVisited >= 12 {
-		t.Fatalf("resume scan should skip committed prefix before %q, visited=%d", savedCursor, stResume.FilesVisited)
-	}
-	if stResume.Relocated != 1 || stResume.Upserted != 9 {
-		t.Fatalf("resume expected Relocated=1 Upserted=9, got %+v", stResume)
-	}
-	if got := repo.assetsByLibPath["1:Z_Late/Film 02 (2020)/Film 02 (2020).mkv"]; got == nil || got.ID != film02ID {
-		t.Fatalf("cross-interruption move lost asset_id: got %+v want %d", got, film02ID)
-	}
-	if repo.scanCursors[1] != "" {
-		t.Fatalf("expected scan_cursor cleared after resume EOF, got %q", repo.scanCursors[1])
-	}
-	if f1 := repo.assetsByLibPath["1:Movies/Film 01 (2020)/Film 01 (2020).mkv"]; f1 == nil || f1.Status != "active" {
-		t.Fatalf("Film 01 must NOT be marked missing during partial resumed pass: %+v", f1)
-	}
-
-	// 3. Interrupt a full scan mid-way on a populated library -> ZERO false missing!
+	// 2. Interrupt a full scan mid-way on a populated library -> ZERO false missing!
 	intWarm := &interruptingBackend{Backend: mem, failAfter: 4, failErr: errors.New("nas timeout")}
 	stIntWarm, err := scanner.ScanLibrary(ctx, LibraryTarget{LibraryID: 1, Kind: LibraryKindMovie, Backend: intWarm})
 	if err == nil {
@@ -4588,25 +4555,27 @@ func TestScannerInterruptionSafeResumeAndNoFalseMissing(t *testing.T) {
 		}
 	}
 
-	// 4. ResetCursor: true discards any persisted cursor and runs a full enumeration marking Film 01 missing.
-	repo.scanCursors[1] = "Movies/Film 05 (2020)/Film 05 (2020).mkv"
-	stReset, err := scanner.ScanLibrary(ctx, LibraryTarget{
-		LibraryID:   1,
-		Kind:        LibraryKindMovie,
-		ResetCursor: true,
-		Backend:     mem,
+	// 3. Complete full scan: skips unchanged Film 03, relocates Film 02 -> Z_Late preserving ID,
+	//    upserts remaining films, and marks deleted Film 01 missing on clean EOF.
+	stFull, err := scanner.ScanLibrary(ctx, LibraryTarget{
+		LibraryID: 1,
+		Kind:      LibraryKindMovie,
+		Backend:   mem,
 	})
 	if err != nil {
-		t.Fatalf("ResetCursor full scan: %v", err)
+		t.Fatalf("full recovery scan: %v", err)
 	}
-	if stReset.Resumed || !stReset.CompleteEnumeration || stReset.MarkedMissing != 1 {
-		t.Fatalf("unexpected ResetCursor stats: %+v", stReset)
+	if !stFull.CompleteEnumeration || stFull.Relocated != 1 || stFull.MarkedMissing != 1 {
+		t.Fatalf("unexpected full recovery stats: %+v", stFull)
+	}
+	if got := repo.assetsByLibPath["1:Z_Late/Film 02 (2020)/Film 02 (2020).mkv"]; got == nil || got.ID != film02ID {
+		t.Fatalf("cross-interruption move lost asset_id: got %+v want %d", got, film02ID)
 	}
 	if f1 := repo.assetsByLibPath["1:Movies/Film 01 (2020)/Film 01 (2020).mkv"]; f1 == nil || f1.Status != "missing" {
 		t.Fatalf("Film 01 should be marked missing after complete enumeration: %+v", f1)
 	}
 
-	// 5. Missed-job recovery across partitioned queue failure on Partition 2 + resume.
+	// 4. Missed-job recovery across partitioned queue failure on Partition 2.
 	mem2 := storage.NewMemoryBackend()
 	for i := 1; i <= 6; i++ {
 		dir := fmt.Sprintf("Movies/Batch %02d (2024)", i)
@@ -4624,24 +4593,17 @@ func TestScannerInterruptionSafeResumeAndNoFalseMissing(t *testing.T) {
 	if _, err := scanner2.ScanLibrary(ctx, LibraryTarget{LibraryID: 2, Kind: LibraryKindMovie, Backend: mem2}); err == nil {
 		t.Fatal("expected queue failure on Partition 2")
 	}
-	part1Cursor := repo2.scanCursors[2]
-	if part1Cursor == "" || !strings.Contains(part1Cursor, "Batch 03") {
-		t.Fatalf("expected scan_cursor saved at end of Partition 1 (Batch 03), got %q", part1Cursor)
-	}
 	// Partition 2 rows were upserted into DB but their jobs failed -> JobsRevision < MediaRevision.
 	if b4 := repo2.assetsByLibPath["2:Movies/Batch 04 (2024)/Batch 04 (2024).mkv"]; b4 == nil || b4.JobsRevision >= b4.MediaRevision {
 		t.Fatalf("expected Partition 2 asset unsynced after queue failure, got %+v", b4)
 	}
-	// Resumed scan skips Partition 1, recovers all missed jobs in Partition 2, and clears scan_cursor.
+	// Recovery scan skips Partition 1 in O(1) and recovers all missed jobs in Partition 2.
 	stRec2, err := scanner2.ScanLibrary(ctx, LibraryTarget{LibraryID: 2, Kind: LibraryKindMovie, Backend: mem2})
 	if err != nil {
-		t.Fatalf("recovery resume scan after Partition 2 queue failure: %v", err)
+		t.Fatalf("recovery scan after Partition 2 queue failure: %v", err)
 	}
-	if !stRec2.Resumed || stRec2.CompleteEnumeration || stRec2.FilesVisited != 3 || stRec2.JobsEnqueued < 6 {
-		t.Fatalf("expected resumed Partition 2 recovery (Resumed=true FilesVisited=3 Jobs>=6), got %+v", stRec2)
-	}
-	if repo2.scanCursors[2] != "" {
-		t.Fatalf("expected scan_cursor cleared after Partition 2 recovery, got %q", repo2.scanCursors[2])
+	if !stRec2.CompleteEnumeration || stRec2.UnchangedSkipped != 3 || stRec2.JobsEnqueued < 6 {
+		t.Fatalf("expected Partition 2 recovery (CompleteEnumeration=true UnchangedSkipped=3 Jobs>=6), got %+v", stRec2)
 	}
 	stWarm2, err := scanner2.ScanLibrary(ctx, LibraryTarget{LibraryID: 2, Kind: LibraryKindMovie, Backend: mem2})
 	if err != nil || !stWarm2.CompleteEnumeration || stWarm2.UnchangedSkipped != 6 || stWarm2.JobsEnqueued != 0 {

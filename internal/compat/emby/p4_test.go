@@ -519,15 +519,6 @@ func TestEmbyDeviceProfileFidelityConditions(t *testing.T) {
 		DirectPlayProfiles: []embyDirectPlayProfile{
 			{Type: "Video", Container: "mkv,mp4", VideoCodec: "h264,hevc", AudioCodec: "aac,eac3"},
 		},
-		ContainerProfiles: []embyContainerProfile{
-			{
-				Type:      "Video",
-				Container: "mp4",
-				Conditions: []embyProfileCondition{
-					{Condition: "NotEquals", Property: "VideoCodec", Value: "hevc"},
-				},
-			},
-		},
 		CodecProfiles: []embyCodecProfile{
 			{
 				Type:  "Video",

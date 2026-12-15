@@ -66,31 +66,11 @@ type Scraper interface {
 	Fetch(ctx context.Context, req ScrapeRequest) (metacodec.CanonicalMetadata, map[string][]byte, error)
 }
 
-// ArchiveManifest describes the contents of a portable .tar.gz export created
-// by ExportLibraryArchive.
-type ArchiveManifest struct {
-	Format     string                `json:"format"`
-	LibraryID  int64                 `json:"library_id"`
-	Codec      string                `json:"codec"`
-	ItemCount  int                   `json:"item_count"`
-	ExportedAt time.Time             `json:"exported_at"`
-	Items      []ArchiveManifestItem `json:"items"`
-}
-
-// ArchiveManifestItem indexes a single exported metadata entry inside a
-// library archive.
-type ArchiveManifestItem struct {
-	ItemID int64  `json:"item_id"`
-	Path   string `json:"path"`
-	Kind   string `json:"kind,omitempty"`
-	Title  string `json:"title,omitempty"`
-}
-
 // Option customizes a Service during construction.
 type Option func(*Service)
 
 // WithRegistry overrides the codec registry used by Service. When omitted,
-// metacodec.DefaultRegistry() ("goby", "emby_nfo", "plex") is installed.
+// metacodec.DefaultRegistry() ("emby_nfo", "plex") is installed.
 func WithRegistry(reg *metacodec.Registry) Option {
 	return func(s *Service) {
 		if reg != nil {
@@ -117,16 +97,6 @@ func WithProvider(p MetadataProvider) Option {
 	}
 }
 
-// WithExportPageSize overrides the cursor page size used by ExportLibraryArchive.
-// Defaults to DefaultExportPageSize (250) when <= 0.
-func WithExportPageSize(pageSize int) Option {
-	return func(s *Service) {
-		if pageSize > 0 {
-			s.exportPageSize = pageSize
-		}
-	}
-}
-
 // WithProviderSearchTimeout overrides the per-provider context timeout applied
 // during SearchProviders (bounded by the caller's context deadline).
 // Defaults to defaultProviderSearchTimeout (10s) when <= 0.
@@ -143,15 +113,14 @@ type providerEntry struct {
 	scraper  Scraper
 }
 
-// Service orchestrates canonical metadata ingestion, read-only sidecar
-// discovery, admin edits with field locks, unified metadata providers/scrapers,
-// and portable metadata exports without ever mutating read-only media roots.
+// Service orchestrates canonical metadata ingestion, read-only .nfo sidecar
+// discovery, admin edits with field locks, and unified metadata providers/scrapers
+// without ever mutating read-only media roots.
 type Service struct {
 	repo                  Repository
 	blobs                 blob.Store
 	bus                   bus.Bus
 	registry              *metacodec.Registry
-	exportPageSize        int
 	providerSearchTimeout time.Duration
 
 	mu        sync.RWMutex
@@ -165,7 +134,6 @@ func NewService(repo Repository, blobs blob.Store, eventBus bus.Bus, opts ...Opt
 		blobs:                 blobs,
 		bus:                   eventBus,
 		registry:              metacodec.DefaultRegistry(),
-		exportPageSize:        DefaultExportPageSize,
 		providerSearchTimeout: defaultProviderSearchTimeout,
 		providers:             make(map[string]providerEntry),
 	}

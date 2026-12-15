@@ -20,7 +20,6 @@ import (
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/metacodec"
 	"github.com/moooyo/goby/internal/kernel/reqid"
-	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/segcache"
 )
 
@@ -78,7 +77,6 @@ type MetadataAdmin interface {
 	GetMetadata(ctx context.Context, itemID int64) (MetadataDocument, error)
 	UpdateMetadata(ctx context.Context, itemID int64, doc metacodec.CanonicalMetadata, lockFields []string) (MetadataDocument, error)
 	ImportMetadata(ctx context.Context, itemID int64, format string, r io.Reader) (MetadataDocument, error)
-	ExportMetadata(ctx context.Context, itemID int64, format string, w io.Writer) (contentType string, err error)
 	ListMetadataProviders(ctx context.Context) []string
 	SearchMetadata(ctx context.Context, provider string, req MetadataSearchRequest) ([]MetadataCandidate, error)
 	ScrapeMetadata(ctx context.Context, itemID int64, provider, externalID string, unlockAll bool) (MetadataDocument, error)
@@ -177,7 +175,6 @@ type Config struct {
 	Jobs                *jobs.Runner
 	JobsQueue           jobs.Queue
 	Metadata            MetadataAdmin
-	ExportBlobs         blob.Store
 	IdentityGraph       IdentityGraphAdmin
 	Libraries           LibraryAdmin
 	OnLibraryDeleted    func(libraryID int64)
@@ -207,7 +204,6 @@ type Handler struct {
 	jobs                *jobs.Runner
 	jobsQueue           jobs.Queue
 	metadata            MetadataAdmin
-	exportBlobs         blob.Store
 	identityGraph       IdentityGraphAdmin
 	libraries           LibraryAdmin
 	onLibraryDeleted    func(libraryID int64)
@@ -251,7 +247,6 @@ func NewHandler(cfg Config) *Handler {
 		jobs:                cfg.Jobs,
 		jobsQueue:           cfg.JobsQueue,
 		metadata:            cfg.Metadata,
-		exportBlobs:         cfg.ExportBlobs,
 		identityGraph:       cfg.IdentityGraph,
 		libraries:           cfg.Libraries,
 		onLibraryDeleted:    cfg.OnLibraryDeleted,
@@ -318,11 +313,8 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("POST /admin/v1/items/{itemId}/metadata/scrape", h.requireAdmin(h.handleScrapeMetadata))
 	mux.HandleFunc("POST /admin/v1/items/{itemId}/metadata/unlock", h.requireAdmin(h.handleUnlockMetadataFields))
 	mux.HandleFunc("POST /admin/v1/items/{itemId}/metadata/import", h.requireAdmin(h.handleImportMetadata))
-	mux.HandleFunc("GET /admin/v1/items/{itemId}/metadata/export", h.requireAdmin(h.handleExportMetadata))
 	mux.HandleFunc("POST /admin/v1/items/{itemId}/artwork/{slot}", h.requireAdmin(h.handleUploadItemArtwork))
 	mux.HandleFunc("DELETE /admin/v1/items/{itemId}/artwork/{slot}", h.requireAdmin(h.handleDeleteItemArtwork))
-	mux.HandleFunc("POST /admin/v1/libraries/{libraryId}/metadata/export", h.requireAdmin(h.handleEnqueueLibraryMetadataExport))
-	mux.HandleFunc("GET /admin/v1/metadata/exports/{blobKey}", h.requireAdmin(h.handleDownloadMetadataExport))
 
 	// Media diagnostics, probe retry, online rescrape & local sidecar re-import
 	mux.HandleFunc("GET /admin/v1/diagnostics/media", h.requireAdmin(h.handleMediaDiagnostics))

@@ -11,12 +11,12 @@ import (
 func TestRegistryDefaultAndCustom(t *testing.T) {
 	reg := DefaultRegistry()
 
-	wantNames := []string{"emby_nfo", "goby", "plex"}
+	wantNames := []string{"emby_nfo", "plex"}
 	if got := reg.Names(); !reflect.DeepEqual(got, wantNames) {
 		t.Fatalf("DefaultRegistry().Names() = %v, want %v", got, wantNames)
 	}
 
-	for _, name := range []string{"goby", "GOBY", "emby_nfo", "Plex"} {
+	for _, name := range []string{"emby_nfo", "EMBY_NFO", "Plex"} {
 		c, ok := reg.Get(name)
 		if !ok || c == nil {
 			t.Fatalf("expected codec %q to be registered", name)
@@ -29,139 +29,6 @@ func TestRegistryDefaultAndCustom(t *testing.T) {
 	if err := reg.Register(nil); err == nil {
 		t.Fatal("expected error registering nil codec")
 	}
-}
-
-func TestGobyCodecRoundTrip(t *testing.T) {
-	codec := GobyCodec{}
-	input := CanonicalMetadata{
-		Format:          FormatTag,
-		Version:         FormatVersion,
-		Kind:            KindMovie,
-		CanonicalKey:    "tmdb:movie:550",
-		Title:           "Fight Club",
-		SortTitle:       "Fight Club",
-		OriginalTitle:   "Fight Club",
-		Overview:        "An insomniac office worker forms an underground club.",
-		Tagline:         "Mischief. Mayhem. Soap.",
-		ReleaseYear:     1999,
-		PremiereDate:    "1999-10-15",
-		ParentalRating:  "R",
-		CommunityRating: 8.4,
-		Orderings: []Ordering{
-			{Scheme: OrderingAired, GroupNum: 1, ItemNum: 1},
-		},
-		Genres:  []string{"Drama", "Thriller"},
-		Tags:    []string{"cult", "psychological"},
-		Studios: []string{"20th Century Fox", "Regency Enterprises"},
-		ExternalIDs: map[string]string{
-			"imdb": "tt0137523",
-			"tmdb": "550",
-		},
-		Ratings: map[string]float64{
-			"imdb": 8.8,
-			"tmdb": 8.4,
-		},
-		Entities: []EntityRef{
-			{Kind: EntityPerson, Name: "David Fincher", Role: "director"},
-			{Kind: EntityPerson, Name: "Brad Pitt", Role: "actor", Character: "Tyler Durden", SortOrder: 1},
-		},
-		Artwork: map[string]string{
-			"poster":   "sha256:poster1",
-			"backdrop": "sha256:backdrop1",
-		},
-		Extra: map[string]any{
-			"collection": "Fincher Classics",
-			"runtime_m":  float64(139),
-		},
-	}
-
-	var buf bytes.Buffer
-	if err := codec.Encode(&buf, input); err != nil {
-		t.Fatalf("Encode failed: %v", err)
-	}
-
-	decoded, err := codec.Decode(&buf)
-	if err != nil {
-		t.Fatalf("Decode failed: %v", err)
-	}
-
-	if !reflect.DeepEqual(decoded, input) {
-		t.Fatalf("round-trip mismatch:\ngot:  %#v\nwant: %#v", decoded, input)
-	}
-}
-
-func TestGobyCodecRejectsInvalidAndOversizedInputs(t *testing.T) {
-	codec := GobyCodec{}
-
-	cases := []struct {
-		name    string
-		payload string
-		wantErr error
-	}{
-		{
-			name:    "empty",
-			payload: "   \n\t ",
-			wantErr: ErrEmptyPayload,
-		},
-		{
-			name:    "malformed json",
-			payload: `{"format":"goby.meta.v1"`,
-			wantErr: ErrInvalidFormat,
-		},
-		{
-			name:    "unknown field",
-			payload: `{"format":"goby.meta.v1","version":1,"kind":"movie","bogus":true}`,
-			wantErr: ErrInvalidFormat,
-		},
-		{
-			name:    "trailing data",
-			payload: `{"format":"goby.meta.v1","version":1,"kind":"movie"}{"extra":1}`,
-			wantErr: ErrInvalidFormat,
-		},
-		{
-			name:    "wrong format tag",
-			payload: `{"format":"other.v1","version":1,"kind":"movie"}`,
-			wantErr: ErrInvalidFormat,
-		},
-		{
-			name:    "unsupported version",
-			payload: `{"format":"goby.meta.v1","version":99,"kind":"movie"}`,
-			wantErr: ErrUnsupportedVersion,
-		},
-		{
-			name:    "invalid kind",
-			payload: `{"format":"goby.meta.v1","version":1,"kind":"podcast"}`,
-			wantErr: ErrInvalidFormat,
-		},
-		{
-			name:    "invalid ordering scheme",
-			payload: `{"format":"goby.meta.v1","version":1,"kind":"episode","orderings":[{"scheme":"chronological"}]}`,
-			wantErr: ErrInvalidFormat,
-		},
-		{
-			name:    "invalid entity kind",
-			payload: `{"format":"goby.meta.v1","version":1,"kind":"movie","entities":[{"kind":"alien","name":"ET"}]}`,
-			wantErr: ErrInvalidFormat,
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			_, err := codec.Decode(strings.NewReader(tc.payload))
-			if !errors.Is(err, tc.wantErr) {
-				t.Fatalf("Decode(%s) error = %v, want %v", tc.name, err, tc.wantErr)
-			}
-		})
-	}
-
-	t.Run("oversized payload", func(t *testing.T) {
-		big := `{"format":"goby.meta.v1","version":1,"kind":"movie","overview":"` +
-			strings.Repeat("a", maxMetadataBytes+10) + `"}`
-		_, err := codec.Decode(strings.NewReader(big))
-		if !errors.Is(err, ErrPayloadTooLarge) {
-			t.Fatalf("oversized Decode error = %v, want %v", err, ErrPayloadTooLarge)
-		}
-	})
 }
 
 func TestEmbyNFOCodecMovieRoundTrip(t *testing.T) {
