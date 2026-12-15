@@ -21,6 +21,10 @@ import {
 } from '../../lib/quality.ts';
 import { detectSubtitleCapabilities } from '../../lib/subtitles/subtitleCapabilities.ts';
 import { loadRememberedTrackChoice, rememberTrackChoice } from '../../lib/trackMemory.ts';
+import {
+  createDefaultPlaybackAdapter,
+  type PlaybackAdapterFactory,
+} from './playbackAdapter.ts';
 import { resolveStoredQualityCap } from './types.ts';
 
 export type PlaybackPhase =
@@ -42,7 +46,6 @@ export interface PlayerState {
   readonly phase: PlaybackPhase;
   readonly mediaEpoch: number;
   readonly sessionEpoch: number;
-  readonly sessionAttachedEpoch: number;
   readonly target: PlayerMediaTarget | null;
   readonly loading: boolean;
   readonly error: string;
@@ -115,6 +118,7 @@ export interface PlayerApiLike {
   setWatched: typeof api.setWatched;
   setFavorite: typeof api.setFavorite;
   getTrickplayBifUrl: typeof api.getTrickplayBifUrl;
+  resolveMediaUrl: typeof api.resolveMediaUrl;
 }
 
 export interface PlayerControllerDeps {
@@ -128,6 +132,7 @@ export interface PlayerControllerDeps {
   readonly loadTrackMemory: typeof loadRememberedTrackChoice;
   readonly saveTrackMemory: typeof rememberTrackChoice;
   readonly supportsMseHls: () => boolean;
+  readonly createAdapter: PlaybackAdapterFactory;
   readonly now: () => number;
   readonly setTimeout: (fn: () => void, ms: number) => TimerHandle;
   readonly clearTimeout: (handle: TimerHandle) => void;
@@ -158,17 +163,19 @@ export function defaultSupportsMseHls(): boolean {
 }
 
 export function createDefaultDeps(overrides?: Partial<PlayerControllerDeps>): PlayerControllerDeps {
+  const detectMseEngine = overrides?.detectMseEngine ?? detectNativeMseEngine;
   return {
     api,
     fetchFn: (...args) => globalThis.fetch(...args),
     buildCapability: buildClientCapability,
-    detectMseEngine: detectNativeMseEngine,
+    detectMseEngine,
     detectSubtitleCaps: detectSubtitleCapabilities,
     loadLocalPrefs: loadLocalPlaybackPrefs,
     saveLocalPrefs: saveLocalPlaybackPrefs,
     loadTrackMemory: loadRememberedTrackChoice,
     saveTrackMemory: rememberTrackChoice,
     supportsMseHls: defaultSupportsMseHls,
+    createAdapter: createDefaultPlaybackAdapter(detectMseEngine),
     now: () => Date.now(),
     setTimeout: (fn, ms) => globalThis.setTimeout(fn, ms),
     clearTimeout: (handle) => globalThis.clearTimeout(handle),
@@ -187,7 +194,6 @@ export function createInitialState(localPrefs: LocalPlaybackPrefs): PlayerState 
     phase: 'idle',
     mediaEpoch: 0,
     sessionEpoch: 0,
-    sessionAttachedEpoch: 0,
     target: null,
     loading: true,
     error: '',
@@ -253,7 +259,6 @@ export function createMediaResetPatch(
     nextEpisode: null,
     seriesEpisodes: [],
     session: null,
-    sessionAttachedEpoch: 0,
     hlsLevels: [],
     activeHlsLevelIdx: -1,
     videoHeightPx: 0,
@@ -277,7 +282,6 @@ export function createDisposePatch(mediaEpoch: number, sessionEpoch: number): Mu
     loading: false,
     buffering: false,
     session: null,
-    sessionAttachedEpoch: 0,
     hlsLevels: [],
     activeHlsLevelIdx: -1,
   };
@@ -323,7 +327,6 @@ export function createNegotiatingPatch(
 
 export function createAttachingPatch(
   resp: PlaybackSessionResponse,
-  sessionEpoch: number,
   selectedAudioIdx: number | undefined,
   selectedSubIdx: number,
 ): MutableStatePatch {
@@ -332,7 +335,6 @@ export function createAttachingPatch(
     loading: false,
     error: '',
     session: resp,
-    sessionAttachedEpoch: sessionEpoch,
     durationMs: resp.duration_ms,
     hlsLevels: [],
     activeHlsLevelIdx: -1,
