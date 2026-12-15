@@ -1240,7 +1240,7 @@ func TestPoolSessionAffinityAndLRUEviction(t *testing.T) {
 	h1 := &warmHelper{pid: 101}
 	h2 := &warmHelper{pid: 102}
 	h3 := &warmHelper{pid: 103}
-	if !p.addIdleHelper(h1) || !p.addIdleHelper(h2) || !p.addIdleHelper(h3) {
+	if !p.addHelper(h1, false) || !p.addHelper(h2, false) || !p.addHelper(h3, false) {
 		t.Fatalf("failed to seed idle helpers")
 	}
 
@@ -1249,26 +1249,26 @@ func TestPoolSessionAffinityAndLRUEviction(t *testing.T) {
 	if !ok || a.helper.pid != 101 {
 		t.Fatalf("stream-A cold acquire got slot=%v ok=%v, want 101", a, ok)
 	}
-	p.releaseSlot(a, false, false)
+	p.releaseSlot(a, false)
 
 	b, ok := p.acquireSlotForStream(ctx, "stream-B")
 	if !ok || b.helper.pid != 102 {
 		t.Fatalf("stream-B cold acquire got slot=%v ok=%v, want 102", b, ok)
 	}
-	p.releaseSlot(b, false, false)
+	p.releaseSlot(b, false)
 
 	c, ok := p.acquireSlotForStream(ctx, "stream-C")
 	if !ok || c.helper.pid != 103 {
 		t.Fatalf("stream-C cold acquire got slot=%v ok=%v, want 103", c, ok)
 	}
-	p.releaseSlot(c, false, false)
+	p.releaseSlot(c, false)
 
 	// 2. Re-acquiring stream-A must hit h1 (exact affinity), moving h1 to MRU tail.
 	a2, ok := p.acquireSlotForStream(ctx, "stream-A")
 	if !ok || a2.helper.pid != 101 {
 		t.Fatalf("stream-A affinity hit got pid=%d ok=%v, want 101", a2.helper.pid, ok)
 	}
-	p.releaseSlot(a2, false, false)
+	p.releaseSlot(a2, false)
 
 	// Idle LRU order is now: [h2 (stream-B, oldest), h3 (stream-C), h1 (stream-A, MRU)].
 	// 3. A new stream-D must evict LRU h2 (stream-B), preserving h3 and h1.
@@ -1276,7 +1276,7 @@ func TestPoolSessionAffinityAndLRUEviction(t *testing.T) {
 	if !ok || d.helper.pid != 102 {
 		t.Fatalf("stream-D LRU eviction got pid=%d ok=%v, want 102 (oldest)", d.helper.pid, ok)
 	}
-	p.releaseSlot(d, false, false)
+	p.releaseSlot(d, false)
 
 	// 4. Directed affinity handoff under saturation: when all slots are busy and
 	//    both stream-E and stream-A are queued, releasing h1 (warm for stream-A)
@@ -1310,19 +1310,19 @@ func TestPoolSessionAffinityAndLRUEviction(t *testing.T) {
 	for p.waiting.Load() < 2 {
 		time.Sleep(time.Millisecond)
 	}
-	p.releaseSlot(aBusy, false, false)
+	p.releaseSlot(aBusy, false)
 	aNext := <-aDone
 	if aNext == nil || aNext.helper.pid != 101 {
 		t.Fatalf("stream-A directed handoff got %+v, want pid 101", aNext)
 	}
-	p.releaseSlot(cBusy, false, false)
+	p.releaseSlot(cBusy, false)
 	eNext := <-eDone
 	if eNext == nil || eNext.helper.pid != 103 {
 		t.Fatalf("stream-E FIFO handoff got %+v, want pid 103", eNext)
 	}
-	p.releaseSlot(aNext, false, false)
-	p.releaseSlot(eNext, false, false)
-	p.releaseSlot(dBusy, false, false)
+	p.releaseSlot(aNext, false)
+	p.releaseSlot(eNext, false)
+	p.releaseSlot(dBusy, false)
 
 	st := p.Stats()
 	if st.SessionHits != 5 {
@@ -1998,4 +1998,14 @@ func TestRunJobPassesOSFileFDDirectlyForInputModeFD(t *testing.T) {
 		t.Fatalf("RunJob(fd) output = %q, want %q", got, "ECHO:fd::CONFINED-ROOT-BYTES")
 	}
 }
+
+func TestProbeHardwareWithHelperFallbackToSoftware(t *testing.T) {
+	if hw, _ := ProbeHardwareWithHelper(context.Background(), "/nonexistent/goby-media-worker-xyz", hwspec.BackendVAAPI, "/dev/dri/renderD128"); hw.Backend != hwspec.BackendSoftware {
+		t.Fatalf("missing helper backend = %q, want software", hw.Backend)
+	}
+	if hw, _ := ProbeHardwareWithHelper(context.Background(), "", hwspec.BackendSoftware, ""); hw.Backend != hwspec.BackendSoftware {
+		t.Fatalf("software backend = %q, want software", hw.Backend)
+	}
+}
+
 

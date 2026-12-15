@@ -187,66 +187,6 @@ func (s *Service) serveTranscodedCMAFSegment(
 			if !headersWritten {
 				return streamErr
 			}
-			panic(http.ErrAbortHandler)
-		}
-		if shouldPutCache && len(cacheBuf) > 0 {
-			_ = segcache.PutOwned(partPutCtx, s.segments, p.key, cacheBuf)
-		}
-		if !headersWritten {
-			setCMAFSegmentHeaders(w, "MISS", p.segIndex, p.segCount, p.segEndMS)
-			w.Header().Set("Content-Type", p.contentType)
-			w.Header().Set("Cache-Control", cacheControlNoStore)
-			w.WriteHeader(http.StatusOK)
-		}
-		return nil
-	}
-
-	// Cold miss progressive streaming path for media segments when supported by transcoder.
-	mfProg, hasMF := s.transcoder.(MediaFrameTranscodeProvider)
-	if hasMF && p.segIndex >= 0 && (r == nil || r.Method != http.MethodHead) {
-		req, reqErr := p.buildReq(ctx)
-		if reqErr != nil {
-			return reqErr
-		}
-		flusher, _ := w.(http.Flusher)
-		headersWritten := false
-		cacher, hasCacher := s.transcoder.(segmentCachingTranscoder)
-		shouldPutCache := s.segments != nil && (!hasCacher || !cacher.CachesSegments())
-		var cacheBuf []byte
-		partPutCtx := context.WithoutCancel(ctx)
-
-		handleChunk := func(_ mediaframe.Header, chunk []byte) error {
-			if len(chunk) == 0 {
-				return nil
-			}
-			if !headersWritten {
-				setCMAFSegmentHeaders(w, "MISS", p.segIndex, p.segCount, p.segEndMS)
-				w.Header().Set("Content-Type", p.contentType)
-				w.Header().Set("Cache-Control", cacheControlNoStore)
-				w.WriteHeader(http.StatusOK)
-				headersWritten = true
-			}
-			if shouldPutCache && len(chunk) > segcache.MaxCacheableSegmentBytes-len(cacheBuf) {
-				shouldPutCache = false
-				cacheBuf = nil
-			}
-			if shouldPutCache {
-				cacheBuf = append(cacheBuf, chunk...)
-			}
-			if _, werr := w.Write(chunk); werr != nil {
-				return werr
-			}
-			if flusher != nil {
-				flusher.Flush()
-			}
-			return nil
-		}
-
-		_, streamErr := mfProg.StreamSegmentFrames(ctx, req, handleChunk)
-		if streamErr != nil {
-			if !headersWritten {
-				return streamErr
-			}
 			// Abort the HTTP response so proxies and players never observe a clean
 			// chunked EOF over a truncated segment.
 			panic(http.ErrAbortHandler)

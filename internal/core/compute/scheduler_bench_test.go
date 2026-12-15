@@ -95,7 +95,7 @@ func BenchmarkSchedulerWarmCacheHitParallel(b *testing.B) {
 				}
 				go func(req SegmentRequest) {
 					defer bgWG.Done()
-					_, _, _ = sched.StreamSegment(ctx, req, func([]byte) error { return nil })
+					_, _, _ = sched.StreamSegmentHandles(ctx, req, func(mediaframe.Header, *segcache.SegmentHandle) error { return nil })
 				}(bgReq)
 			}
 			bgWG.Wait()
@@ -103,7 +103,7 @@ func BenchmarkSchedulerWarmCacheHitParallel(b *testing.B) {
 
 		// Pre-build 128 session requests and warm their batchTracker entries (seg 0).
 		reqs := make([]SegmentRequest, numWarmSessions)
-		noopSink := func([]byte) error { return nil }
+		noopSink := func(mediaframe.Header, *segcache.SegmentHandle) error { return nil }
 		for i := 0; i < numWarmSessions; i++ {
 			reqs[i] = SegmentRequest{
 				SessionID:       int64(i + 1),
@@ -115,7 +115,7 @@ func BenchmarkSchedulerWarmCacheHitParallel(b *testing.B) {
 				Mode:            ModeWindowCMAF,
 				TotalDurationMS: 600000,
 			}
-			fromCache, _, err := sched.StreamSegment(ctx, reqs[i], noopSink)
+			fromCache, _, err := sched.StreamSegmentHandles(ctx, reqs[i], noopSink)
 			if err != nil || !fromCache {
 				b.Fatalf("warmup session %d: fromCache=%v err=%v", i+1, fromCache, err)
 			}
@@ -129,9 +129,9 @@ func BenchmarkSchedulerWarmCacheHitParallel(b *testing.B) {
 				n := rr.Add(1) - 1
 				req := reqs[n%numWarmSessions]
 				req.SegmentIndex = int((n / numWarmSessions) % segsBelowWatermk)
-				fromCache, _, err := sched.StreamSegment(ctx, req, noopSink)
+				fromCache, _, err := sched.StreamSegmentHandles(ctx, req, noopSink)
 				if err != nil || !fromCache {
-					b.Errorf("StreamSegment: fromCache=%v err=%v", fromCache, err)
+					b.Errorf("StreamSegmentHandles: fromCache=%v err=%v", fromCache, err)
 					return
 				}
 			}
@@ -174,7 +174,7 @@ func BenchmarkSchedulerConcurrentContinuousSeek(b *testing.B) {
 
 	baseReqs := make([]SegmentRequest, numSessions)
 	segCounters := make([]atomic.Int64, numSessions)
-	noopSink := func([]byte) error { return nil }
+	noopSink := func(mediaframe.Header, *segcache.SegmentHandle) error { return nil }
 
 	// Warm up all 256 active sessions across distinct streams.
 	var warmWG sync.WaitGroup
@@ -192,7 +192,7 @@ func BenchmarkSchedulerConcurrentContinuousSeek(b *testing.B) {
 		}
 		go func(idx int) {
 			defer warmWG.Done()
-			if _, _, err := sched.StreamSegment(ctx, baseReqs[idx], noopSink); err != nil {
+			if _, _, err := sched.StreamSegmentHandles(ctx, baseReqs[idx], noopSink); err != nil {
 				b.Errorf("warmup session %d: %v", idx+1, err)
 			}
 		}(i)
@@ -211,7 +211,7 @@ func BenchmarkSchedulerConcurrentContinuousSeek(b *testing.B) {
 			nextSeg := int(segCounters[sessIdx].Add(10))
 			req := baseReqs[sessIdx]
 			req.SegmentIndex = nextSeg
-			_, _, err := sched.StreamSegment(ctx, req, noopSink)
+			_, _, err := sched.StreamSegmentHandles(ctx, req, noopSink)
 			if err != nil && !errors.Is(err, ErrPreempted) {
 				b.Errorf("seek session %d seg %d: %v", sessIdx+1, nextSeg, err)
 				return
@@ -238,7 +238,7 @@ func TestSchedulerPendingIndexAndActiveCountInvariants(t *testing.T) {
 	}
 
 	const numSessions = 16
-	noopSink := func([]byte) error { return nil }
+	noopSink := func(mediaframe.Header, *segcache.SegmentHandle) error { return nil }
 	var wg sync.WaitGroup
 	for i := 0; i < numSessions; i++ {
 		wg.Add(1)
@@ -255,7 +255,7 @@ func TestSchedulerPendingIndexAndActiveCountInvariants(t *testing.T) {
 					Mode:            ModeWindowCMAF,
 					TotalDurationMS: 600000,
 				}
-				if _, _, err := sched.StreamSegment(ctx, req, noopSink); err != nil && !errors.Is(err, ErrPreempted) {
+				if _, _, err := sched.StreamSegmentHandles(ctx, req, noopSink); err != nil && !errors.Is(err, ErrPreempted) {
 					t.Errorf("session %d step %d: %v", id, step, err)
 					return
 				}

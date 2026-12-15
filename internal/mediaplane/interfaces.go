@@ -48,9 +48,9 @@ type (
 )
 
 // TranscodeSpec holds structured playback planner encoding targets decoded
-// directly from a stateless canonical ProfileHash token so any node in a
-// multi-node cluster preserves exact aspect-ratio dimensions, selected
-// audio/subtitle tracks, bit depth, and HDR tone-mapping with zero shared state.
+// directly from a stateless canonical ProfileHash token, preserving exact
+// aspect-ratio dimensions, selected audio/subtitle tracks, bit depth, and HDR
+// tone-mapping with zero shared state.
 type TranscodeSpec struct {
 	VideoCodec       string
 	AudioCodec       string
@@ -88,14 +88,6 @@ type TranscodeRequest struct {
 // TranscodeProvider decouples mediaplane from core/compute via dependency inversion.
 type TranscodeProvider interface {
 	EnsureSegment(ctx context.Context, req TranscodeRequest) ([]byte, error)
-}
-
-// MediaFrameTranscodeProvider is optionally implemented by TranscodeProvider
-// adapters capable of streaming sub-segment CMAF parts paired with verbatim
-// mediaframe.v1 Header metadata (from live Rust/worker streams or warm segcache
-// entries).
-type MediaFrameTranscodeProvider interface {
-	StreamSegmentFrames(ctx context.Context, req TranscodeRequest, writePart func(hdr mediaframe.Header, payload []byte) error) (fromCache bool, err error)
 }
 
 // ZeroCopyMediaFrameTranscodeProvider is optionally implemented by

@@ -133,8 +133,8 @@ func measureStep4StreamSegment(
 	t0 := time.Now()
 	first := true
 	var buf bytes.Buffer
-	_, _, err = sched.StreamSegment(ctx, req, func(chunk []byte) error {
-		if len(chunk) == 0 {
+	_, _, err = sched.StreamSegmentHandles(ctx, req, func(_ mediaframe.Header, part *segcache.SegmentHandle) error {
+		if part == nil || part.Len() == 0 {
 			return nil
 		}
 		if first {
@@ -142,9 +142,11 @@ func measureStep4StreamSegment(
 			first = false
 		}
 		chunks++
-		totalBytes += len(chunk)
+		totalBytes += int(part.Len())
 		if verifyTFDT {
-			buf.Write(chunk)
+			if _, werr := part.WriteTo(&buf); werr != nil {
+				return werr
+			}
 		}
 		return nil
 	})

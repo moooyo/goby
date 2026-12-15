@@ -603,31 +603,6 @@ func (s *Scheduler) cancelObsoleteSessionPrefetchesLocked(sessionID int64, lane 
 	return canceledAny
 }
 
-func (s *Scheduler) cancelSessionPrefetchesByKeyLocked(sessionID int64, lane string, streamKeyStr string, targetSeg int, intentRev int64) {
-	if sessionID <= 0 {
-		return
-	}
-	for stream := range s.batchLanes[sessionLaneKey{sessionID: sessionID, lane: lane}] {
-		k := sessionStreamKey{sessionID: sessionID, streamKey: stream}
-		bt := s.sessionBatches[k]
-		if bt == nil {
-			s.removeBatchLocked(k)
-			continue
-		}
-		if intentRev > 0 && bt.intentRev > intentRev {
-			continue
-		}
-		olderIntent := intentRev > 0 && bt.intentRev < intentRev
-		if !olderIntent && k.streamKey.String() == streamKeyStr && targetSeg >= bt.batchStart && targetSeg < bt.batchStart+2*bt.batchLen {
-			continue
-		}
-		for _, cancelFn := range bt.cancels {
-			cancelFn()
-		}
-		s.removeBatchLocked(k)
-	}
-}
-
 func (s *Scheduler) maybePrefetchNextBatch(req SegmentRequest, sKey streamIdentity) {
 	if req.SeekByTime || req.SessionID <= 0 || req.SegmentIndex < 0 {
 		return
@@ -932,16 +907,15 @@ func (s *Scheduler) acquireSlotForSegment(
 	req SegmentRequest,
 	sKey streamIdentity,
 	key segcache.SegmentKey,
-	preferHandle bool,
-) (cachedHandle *segcache.SegmentHandle, cachedData []byte, peerReady bool, acquired bool, err error) {
+) (cachedHandle *segcache.SegmentHandle, peerReady bool, acquired bool, err error) {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		return nil, nil, false, false, ErrSchedulerClosed
+		return nil, false, false, ErrSchedulerClosed
 	}
 	if s.tryFastAcquireForegroundSlotLocked() {
 		s.mu.Unlock()
-		return nil, nil, false, true, nil
+		return nil, false, true, nil
 	}
 	now := s.nowTime()
 	spec := s.buildSlotDemandSpecLocked(ctx, sess, req, now)
@@ -953,40 +927,40 @@ func (s *Scheduler) acquireSlotForSegment(
 
 	for {
 		notifyCh := s.cacheNotifyCh()
-		if h, data, hit := s.lookupCachedForDelivery(ctx, key, preferHandle); hit {
+		if h, hit := s.openCachedHandle(ctx, key); hit {
 			s.cancelSlotWaiter(w)
-			return h, data, false, false, nil
+			return h, false, false, nil
 		}
 		s.mu.RLock()
 		hasPeer := !s.closed && s.findCoveringPeerLocked(sKey, key.Index, nil) != nil
 		s.mu.RUnlock()
 		if hasPeer {
 			s.cancelSlotWaiter(w)
-			return nil, nil, true, false, nil
+			return nil, true, false, nil
 		}
 
 		select {
 		case <-w.grantCh:
-			return nil, nil, false, true, nil
+			return nil, false, true, nil
 		case <-notifyCh:
 			continue
 		case <-preemptCh:
 			s.cancelSlotWaiter(w)
-			return nil, nil, false, false, ErrPreempted
+			return nil, false, false, ErrPreempted
 		case <-ctx.Done():
 			s.cancelSlotWaiter(w)
-			return nil, nil, false, false, ctx.Err()
+			return nil, false, false, ctx.Err()
 		case <-s.baseCtx.Done():
 			s.cancelSlotWaiter(w)
-			return nil, nil, false, false, ErrSchedulerClosed
+			return nil, false, false, ErrSchedulerClosed
 		case <-timer.C:
-			if h, data, hit := s.lookupCachedForDelivery(ctx, key, preferHandle); hit {
+			if h, hit := s.openCachedHandle(ctx, key); hit {
 				s.cancelSlotWaiter(w)
-				return h, data, false, false, nil
+				return h, false, false, nil
 			}
 			s.cancelSlotWaiter(w)
 			s.poolBusyRejects.Add(1)
-			return nil, nil, false, false, ErrPoolBusy
+			return nil, false, false, ErrPoolBusy
 		}
 	}
 }

@@ -12,10 +12,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/moooyo/goby/internal/kernel/cmaf"
-	"github.com/moooyo/goby/internal/kernel/hwspec"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
+	"github.com/moooyo/goby/internal/kernel/hwspec"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/platform/segcache"
 )
@@ -226,9 +225,9 @@ func isHelperCrashError(err error) bool {
 }
 
 // HelperPoolRunner executes local CMAF transcode jobs through a resident Rust
-// goby-media-worker Pool (gpupool.Pool) with zero CLI ffmpeg forks, single
-// transparent retry on unexpected worker death before any emission, and a
-// 2-strike poison-asset circuit breaker.
+// goby-media-worker Pool (gpupool.Pool) with single transparent retry on
+// unexpected worker death before any emission and a 2-strike poison-asset
+// circuit breaker.
 type HelperPoolRunner struct {
 	Pool *gpupool.Pool
 	// AudioPool optionally executes CPU-only ModeAudioCMAF jobs on a dedicated
@@ -382,17 +381,6 @@ func (r *HelperPoolRunner) RunStreamArenaFrames(ctx context.Context, rawReq Segm
 			ErrUnsupportedInput, req.AssetID, req.MediaRevision)
 	}
 
-	startSeg := max(0, req.SegmentIndex)
-	gridMS := req.GridDurationMS
-	if gridMS <= 0 {
-		gridMS = defaultHelperGridMS
-	}
-	useAudioSchedule := req.Mode == ModeAudioCMAF && len(req.SegmentSchedule) > startSeg
-	startMS := int64(startSeg) * gridMS
-	if useAudioSchedule {
-		startMS = req.SegmentSchedule[startSeg].StartMS
-	}
-
 	var ephemeralSubTmp string
 	defer func() {
 		if ephemeralSubTmp != "" {
@@ -400,11 +388,8 @@ func (r *HelperPoolRunner) RunStreamArenaFrames(ctx context.Context, rawReq Segm
 		}
 	}()
 
-	var (
-		winSpec   *hwspec.WindowTranscodeSpec
-		audSpec   *hwspec.AudioTranscodeSpec
-		specInput string
-	)
+	var specInput string
+	effectiveHW := r.Hardware
 	switch req.Mode {
 	case ModeWindowCMAF:
 		if req.WindowSpec == nil {
@@ -419,15 +404,16 @@ func (r *HelperPoolRunner) RunStreamArenaFrames(ctx context.Context, rawReq Segm
 			ephemeralSubTmp = tmpPath
 			s.BurnSubtitlePath = tmpPath
 		}
+		if s.Hardware.Backend != "" {
+			effectiveHW = s.Hardware
+		}
 		specInput = s.Input
-		winSpec = &s
+		req.WindowSpec = &s
 	case ModeAudioCMAF:
 		if req.AudioSpec == nil {
 			return fmt.Errorf("%w: audio_spec is required for %s", ErrUnsupportedInput, ModeAudioCMAF)
 		}
-		s := *req.AudioSpec
-		specInput = s.Input
-		audSpec = &s
+		specInput = req.AudioSpec.Input
 	default:
 		return fmt.Errorf("%w: unsupported mode %q", ErrUnsupportedInput, req.Mode)
 	}
@@ -438,35 +424,13 @@ func (r *HelperPoolRunner) RunStreamArenaFrames(ctx context.Context, rawReq Segm
 		return r.runFallbackArenaFrames(ctx, rawReq, emitPart)
 	}
 
-	var audioSchedule []cmaf.SegmentSpec
-	if useAudioSchedule {
-		audioSchedule = req.SegmentSchedule[startSeg:]
-	}
+	startSeg := max(0, req.SegmentIndex)
 	nextJobID := func() string {
 		return fmt.Sprintf("helper-s%d-a%d-g%d-%d", req.SessionID, req.AssetID, startSeg, r.jobSeq.Add(1))
 	}
-	basePayload, durMS, chunked, err := BuildHelperPayload(HelperPayloadInput{
-		JobID:            nextJobID(),
-		StreamKey:        StreamKeyForRequest(req),
-		Mode:             req.Mode,
-		InputMode:        inputMode,
-		InputURL:         inputURL,
-		DemuxInputFormat: req.DemuxInputFormat,
-		StartMS:          startMS,
-		StartSegment:     startSeg,
-		GridDurationMS:   gridMS,
-		UseAudioSchedule: useAudioSchedule,
-		AudioSchedule:    audioSchedule,
-		WindowSpec:       winSpec,
-		AudioSpec:        audSpec,
-	}, r.Hardware)
+	basePayload, durMS, chunked, err := BuildHelperPayload(req, nextJobID(), inputMode, inputURL, r.Hardware)
 	if err != nil {
 		return err
-	}
-
-	effectiveHW := r.Hardware
-	if winSpec != nil && winSpec.Hardware.Backend != "" {
-		effectiveHW = winSpec.Hardware
 	}
 
 	maxSegs := r.BatchSize()
@@ -498,7 +462,7 @@ func (r *HelperPoolRunner) RunStreamArenaFrames(ctx context.Context, rawReq Segm
 			payload.JobID = nextJobID()
 		}
 
-		inputReader, cleanupIn, openErr := openRunnerInput(ctx, req, &payload, durMS, maxSegs, gridMS, useAudioSchedule, startSeg, startMS)
+		inputReader, cleanupIn, openErr := openRunnerInput(ctx, req, &payload, durMS, maxSegs)
 		if openErr != nil {
 			return openErr
 		}
@@ -556,10 +520,6 @@ func openRunnerInput(
 	payload *helperwire.JobStartPayload,
 	durMS int64,
 	maxSegs int,
-	gridMS int64,
-	useAudioSchedule bool,
-	startSeg int,
-	startMS int64,
 ) (io.Reader, func(), error) {
 	if req.OpenLocalFile != nil {
 		f, err := req.OpenLocalFile(ctx)
@@ -573,10 +533,15 @@ func openRunnerInput(
 	if req.DemuxWindowReader != nil {
 		demuxWinMS := durMS
 		if demuxWinMS <= 0 && maxSegs > 0 {
+			gridMS := req.GridDurationMS
+			if gridMS <= 0 {
+				gridMS = defaultHelperGridMS
+			}
 			demuxWinMS = int64(maxSegs) * gridMS
-			if useAudioSchedule {
+			startSeg := max(0, req.SegmentIndex)
+			if req.Mode == ModeAudioCMAF && len(req.SegmentSchedule) > startSeg {
 				endIdx := min(len(req.SegmentSchedule), startSeg+maxSegs+2)
-				if schedWinMS := req.SegmentSchedule[endIdx-1].EndMS - startMS; schedWinMS > demuxWinMS {
+				if schedWinMS := req.SegmentSchedule[endIdx-1].EndMS - req.SegmentSchedule[startSeg].StartMS; schedWinMS > demuxWinMS {
 					demuxWinMS = schedWinMS
 				}
 			}

@@ -43,6 +43,16 @@ func testRunStream(ctx context.Context, runner BackendRunner, req SegmentRequest
 	})
 }
 
+func (s *Scheduler) testStreamSegment(ctx context.Context, req SegmentRequest, writeChunk func([]byte) error) (bool, int, error) {
+	return s.StreamSegmentHandles(ctx, req, func(_ mediaframe.Header, part *segcache.SegmentHandle) error {
+		raw, err := part.Bytes()
+		if err != nil {
+			return err
+		}
+		return writeChunk(raw)
+	})
+}
+
 func startTestMFResponse(w http.ResponseWriter) *mediaframe.Writer {
 	w.Header().Set("Content-Type", mediaframe.ContentType)
 	w.WriteHeader(http.StatusOK)
@@ -1701,7 +1711,7 @@ func TestSchedulerProgressiveFirstChunkLatencyAndCoalescing(t *testing.T) {
 	go func() {
 		var buf bytes.Buffer
 		first := true
-		fromCache, total, serr := sched.StreamSegment(ctx, req1, func(chunk []byte) error {
+		fromCache, total, serr := sched.testStreamSegment(ctx, req1, func(chunk []byte) error {
 			cp := append([]byte(nil), chunk...)
 			_, _ = buf.Write(cp)
 			if first {
@@ -1749,7 +1759,7 @@ func TestSchedulerProgressiveFirstChunkLatencyAndCoalescing(t *testing.T) {
 	go func() {
 		var buf bytes.Buffer
 		first := true
-		fromCache, total, serr := sched.StreamSegment(ctx, req2, func(chunk []byte) error {
+		fromCache, total, serr := sched.testStreamSegment(ctx, req2, func(chunk []byte) error {
 			cp := append([]byte(nil), chunk...)
 			_, _ = buf.Write(cp)
 			if first {
@@ -1809,7 +1819,7 @@ func TestSchedulerProgressiveFirstChunkLatencyAndCoalescing(t *testing.T) {
 	// Subsequent StreamSegment hits warm cache in a single write with fromCache=true.
 	var warmChunks int
 	var warmBuf bytes.Buffer
-	fromCache, total, err := sched.StreamSegment(ctx, req1, func(chunk []byte) error {
+	fromCache, total, err := sched.testStreamSegment(ctx, req1, func(chunk []byte) error {
 		warmChunks++
 		_, _ = warmBuf.Write(chunk)
 		return nil
@@ -1858,7 +1868,7 @@ func TestSchedulerMidSegmentSeekPreemptionDoesNotPolluteCache(t *testing.T) {
 	gotChunk0 := make(chan struct{}, 1)
 	seg0ErrCh := make(chan error, 1)
 	go func() {
-		_, _, serr := sched.StreamSegment(ctx, baseReq, func(chunk []byte) error {
+		_, _, serr := sched.testStreamSegment(ctx, baseReq, func(chunk []byte) error {
 			select {
 			case gotChunk0 <- struct{}{}:
 			default:
@@ -1957,7 +1967,7 @@ func TestSchedulerCachedSeekFarAheadRetiresObsoleteStreamWithoutRunaway(t *testi
 	seekReq := baseReq
 	seekReq.SegmentIndex = 500
 	var gotBuf bytes.Buffer
-	fromCache, _, err := sched.StreamSegment(ctx, seekReq, func(chunk []byte) error {
+	fromCache, _, err := sched.testStreamSegment(ctx, seekReq, func(chunk []byte) error {
 		_, _ = gotBuf.Write(chunk)
 		return nil
 	})

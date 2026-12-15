@@ -445,8 +445,8 @@ func TestTranscodeAdapterSeekByTimeClampsSingleSegmentThenNumberedResumesBatch(t
 		t.Fatalf("repeated seek dispatch = %+v, want seg=0 MaxBatchSegments=1 SeekByTime=true", dispatched)
 	}
 
-	if _, err := adapter.StreamSegmentFrames(ctx, makeReq(1, false, 2), func(mediaframe.Header, []byte) error { return nil }); err != nil {
-		t.Fatalf("StreamSegmentFrames(seg=1, SeekByTime=false): %v", err)
+	if _, err := adapter.StreamSegmentHandles(ctx, makeReq(1, false, 2), func(mediaframe.Header, *segcache.SegmentHandle) error { return nil }); err != nil {
+		t.Fatalf("StreamSegmentHandles(seg=1, SeekByTime=false): %v", err)
 	}
 	if len(dispatched) != 3 || dispatched[2].SegmentIndex != 1 || dispatched[2].MaxBatchSegments != 0 || dispatched[2].SeekByTime {
 		t.Fatalf("numbered dispatch = %+v, want seg=1 MaxBatchSegments=0 SeekByTime=false", dispatched)

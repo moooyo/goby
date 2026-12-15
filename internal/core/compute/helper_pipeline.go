@@ -6,48 +6,34 @@ import (
 	"io"
 	"strings"
 
-	"github.com/moooyo/goby/internal/kernel/cmaf"
-	"github.com/moooyo/goby/internal/kernel/hwspec"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
+	"github.com/moooyo/goby/internal/kernel/hwspec"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/platform/segcache"
 )
 
 const defaultHelperGridMS int64 = 4000
 
-// HelperPayloadInput captures the normalized parameters required to construct a
-// resident Rust goby-media-worker JobStartPayload.
-type HelperPayloadInput struct {
-	JobID            string
-	StreamKey        string
-	Mode             string
-	InputMode        string
-	InputURL         string
-	DemuxInputFormat string
-	StartMS          int64
-	StartSegment     int
-	GridDurationMS   int64
-	UseAudioSchedule bool
-	AudioSchedule    []cmaf.SegmentSpec
-	WindowSpec       *hwspec.WindowTranscodeSpec
-	AudioSpec        *hwspec.AudioTranscodeSpec
-}
-
-// BuildHelperPayload translates a Window/Audio transcode spec + HardwareMatrix
-// into a helperwire.JobStartPayload for Rust goby-media-worker.
+// BuildHelperPayload translates a SegmentRequest + HardwareMatrix directly into
+// a helperwire.JobStartPayload for Rust goby-media-worker.
 func BuildHelperPayload(
-	in HelperPayloadInput,
+	req SegmentRequest,
+	jobID, inputMode, inputURL string,
 	defaultHW hwspec.HardwareMatrix,
 ) (payload helperwire.JobStartPayload, durMS int64, chunked bool, err error) {
-	gridMS := in.GridDurationMS
+	startSeg := max(0, req.SegmentIndex)
+	gridMS := req.GridDurationMS
 	if gridMS <= 0 {
 		gridMS = defaultHelperGridMS
 	}
-
+	useAudioSchedule := req.Mode == ModeAudioCMAF && len(req.SegmentSchedule) > startSeg
+	startMS := int64(startSeg) * gridMS
 	var wireSchedule []helperwire.SegmentWindow
-	if len(in.AudioSchedule) > 0 {
-		wireSchedule = make([]helperwire.SegmentWindow, len(in.AudioSchedule))
-		for i, seg := range in.AudioSchedule {
+	if useAudioSchedule {
+		sched := req.SegmentSchedule[startSeg:]
+		startMS = sched[0].StartMS
+		wireSchedule = make([]helperwire.SegmentWindow, len(sched))
+		for i, seg := range sched {
 			wireSchedule[i] = helperwire.SegmentWindow{
 				StartMS: seg.StartMS,
 				EndMS:   seg.EndMS,
@@ -56,29 +42,29 @@ func BuildHelperPayload(
 	}
 
 	payload = helperwire.JobStartPayload{
-		JobID:            in.JobID,
-		StreamKey:        in.StreamKey,
-		Mode:             in.Mode,
-		InputMode:        in.InputMode,
-		InputURL:         in.InputURL,
+		JobID:            jobID,
+		StreamKey:        StreamKeyForRequest(req),
+		Mode:             req.Mode,
+		InputMode:        inputMode,
+		InputURL:         inputURL,
 		VideoStreamIndex: -1,
 		AudioStreamIndex: -1,
 		OutputFraming:    helperwire.FramingMediaFrameV1,
-		StartSegment:     max(0, in.StartSegment),
+		StartSegment:     startSeg,
 		SegmentSchedule:  wireSchedule,
 	}
 
-	switch in.Mode {
+	switch req.Mode {
 	case ModeWindowCMAF:
-		if in.WindowSpec == nil {
+		if req.WindowSpec == nil {
 			return helperwire.JobStartPayload{}, 0, false, fmt.Errorf("%w: window_spec is required for %s", ErrUnsupportedInput, ModeWindowCMAF)
 		}
-		s := *in.WindowSpec
+		s := *req.WindowSpec
 		if s.GridDurationMS <= 0 {
 			s.GridDurationMS = gridMS
 		}
-		if s.StartMS == 0 && in.StartMS > 0 {
-			s.StartMS = in.StartMS
+		if s.StartMS == 0 && startMS > 0 {
+			s.StartMS = startMS
 		}
 		if chunkMS := hwspec.EffectiveChunkDurationMS(s.GridDurationMS, s.ChunkDurationMS); chunkMS > 0 && chunkMS < s.GridDurationMS {
 			chunked = true
@@ -101,8 +87,8 @@ func BuildHelperPayload(
 		})
 
 		payload.InputFormat = s.InputFormat
-		if payload.InputFormat == "" && payload.InputMode == InputModeDemuxStream && in.DemuxInputFormat != "" {
-			payload.InputFormat = in.DemuxInputFormat
+		if payload.InputFormat == "" && payload.InputMode == InputModeDemuxStream && req.DemuxInputFormat != "" {
+			payload.InputFormat = req.DemuxInputFormat
 		}
 		payload.StartMS = s.StartMS
 		payload.PreRollMS = s.PreRollMS
@@ -139,21 +125,19 @@ func BuildHelperPayload(
 		return payload, s.DurationMS, chunked, nil
 
 	case ModeAudioCMAF:
-		if in.AudioSpec == nil {
+		if req.AudioSpec == nil {
 			return helperwire.JobStartPayload{}, 0, false, fmt.Errorf("%w: audio_spec is required for %s", ErrUnsupportedInput, ModeAudioCMAF)
 		}
-		s := *in.AudioSpec
+		s := *req.AudioSpec
 		if s.SegmentDurationMS <= 0 {
 			s.SegmentDurationMS = gridMS
 		}
-		if in.UseAudioSchedule {
-			s.StartMS = in.StartMS
-		} else if s.StartMS == 0 && in.StartMS > 0 {
-			s.StartMS = in.StartMS
+		if useAudioSchedule || (s.StartMS == 0 && startMS > 0) {
+			s.StartMS = startMS
 		}
 		payload.InputFormat = s.InputFormat
-		if payload.InputFormat == "" && payload.InputMode == InputModeDemuxStream && in.DemuxInputFormat != "" {
-			payload.InputFormat = in.DemuxInputFormat
+		if payload.InputFormat == "" && payload.InputMode == InputModeDemuxStream && req.DemuxInputFormat != "" {
+			payload.InputFormat = req.DemuxInputFormat
 		}
 		payload.StartMS = s.StartMS
 		payload.PreRollMS = s.PreRollMS
@@ -171,38 +155,16 @@ func BuildHelperPayload(
 		return payload, s.DurationMS, false, nil
 
 	default:
-		return helperwire.JobStartPayload{}, 0, false, fmt.Errorf("%w: unsupported mode %q", ErrUnsupportedInput, in.Mode)
+		return helperwire.JobStartPayload{}, 0, false, fmt.Errorf("%w: unsupported mode %q", ErrUnsupportedInput, req.Mode)
 	}
 }
 
 // MediaFrameConsumeOptions configures the zero-reparse 32-byte mediaframe.v1
 // output consumer for local goby-media-worker streams.
 type MediaFrameConsumeOptions struct {
-	Chunked        bool
-	MaxSegments    int // 0 = continuous until EOS/EOF; >0 = stop once N final segments emitted
-	ErrorOnInitEOF bool
-	RequireEOS     bool // when true, raw io.EOF before TypeEOS returns io.ErrUnexpectedEOF
-}
-
-// ConsumeMediaFrameStreamParts consumes a structured 32-byte mediaframe.v1 stream
-// directly from goby-media-worker with ZERO ISO BMFF / fMP4 box re-parsing while
-// preserving every frame's verbatim mediaframe.Header metadata (StartUS,
-// DurationUS, PartIndex, Flags) end-to-end.
-//
-// When opts.Chunked is false, multiple parts belonging to the same segment are
-// coalesced until FlagFinalPart so callers receive one complete segment per emit.
-func ConsumeMediaFrameStreamParts(
-	r io.Reader,
-	opts MediaFrameConsumeOptions,
-	emit func(segIndex int, hdr mediaframe.Header, data []byte, isFinal bool) error,
-) (windowReached bool, err error) {
-	return ConsumeMediaFrameArenaParts(r, nil, opts, func(segIndex int, part StreamPart, isFinal bool) error {
-		raw, berr := part.Bytes()
-		if berr != nil {
-			return berr
-		}
-		return emit(segIndex, part.Header, raw, isFinal)
-	})
+	Chunked     bool
+	MaxSegments int  // 0 = continuous until EOS/EOF; >0 = stop once N final segments emitted
+	RequireEOS  bool // when true, raw io.EOF before TypeEOS returns io.ErrUnexpectedEOF
 }
 
 // ConsumeMediaFrameArenaParts consumes a structured 32-byte mediaframe.v1 stream
@@ -218,7 +180,6 @@ func ConsumeMediaFrameArenaParts(
 ) (windowReached bool, err error) {
 	fr := mediaframe.NewReader(r)
 	completed := 0
-	initSeen := false
 	openSeg := -1
 	lastFinalizedSeg := -1
 	var (
@@ -316,9 +277,6 @@ func ConsumeMediaFrameArenaParts(
 		}
 		f, rerr := fr.ReadFrameMeta()
 		if errors.Is(rerr, io.EOF) {
-			if !initSeen && opts.ErrorOnInitEOF {
-				return false, fmt.Errorf("read cmaf init: %w", io.EOF)
-			}
 			if opts.RequireEOS {
 				return false, io.ErrUnexpectedEOF
 			}
@@ -376,7 +334,6 @@ func ConsumeMediaFrameArenaParts(
 				}
 			}
 		case mediaframe.TypeInit:
-			initSeen = true
 			part, perr := makePart()
 			if perr != nil {
 				return false, perr

@@ -684,7 +684,7 @@ func TestSchedulerFairnessAndIsolationContentionMetrics(t *testing.T) {
 			id := int64(100 + idx)
 			for seg := range seqSegments {
 				t0 := time.Now()
-				fromCache, _, err := sched.StreamSegment(ctx, testSegReq(id, id, seg, false), func([]byte) error { return nil })
+				fromCache, _, err := sched.StreamSegmentHandles(ctx, testSegReq(id, id, seg, false), func(mediaframe.Header, *segcache.SegmentHandle) error { return nil })
 				if err != nil {
 					t.Errorf("seq %d seg %d: %v", idx, seg, err)
 					return
@@ -797,7 +797,7 @@ func BenchmarkSchedulerMixedSeekSequentialContention(b *testing.B) {
 
 	var opSeq atomic.Uint64
 	var seqNS, seqN, seekNS, seekN atomic.Int64
-	noop := func([]byte) error { return nil }
+	noop := func(mediaframe.Header, *segcache.SegmentHandle) error { return nil }
 	b.ReportAllocs()
 	b.ResetTimer()
 	b.RunParallel(func(pb *testing.PB) {
@@ -806,7 +806,7 @@ func BenchmarkSchedulerMixedSeekSequentialContention(b *testing.B) {
 			t0 := time.Now()
 			if n%5 == 0 {
 				id := int64(100 + n%2)
-				_, _, err := sched.StreamSegment(ctx, testSegReq(id, id, int((n/5)%500), false), noop)
+				_, _, err := sched.StreamSegmentHandles(ctx, testSegReq(id, id, int((n/5)%500), false), noop)
 				if err != nil && !errors.Is(err, ErrPreempted) {
 					b.Errorf("seq: %v", err)
 					return
@@ -817,7 +817,7 @@ func BenchmarkSchedulerMixedSeekSequentialContention(b *testing.B) {
 				id := int64(200 + n%6)
 				req := testSegReq(id, id, int((n*17)%1000), true)
 				req.IntentRevision = int64(n)
-				_, _, err := sched.StreamSegment(ctx, req, noop)
+				_, _, err := sched.StreamSegmentHandles(ctx, req, noop)
 				if err != nil && !errors.Is(err, ErrPreempted) {
 					b.Errorf("seek: %v", err)
 					return

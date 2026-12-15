@@ -1,7 +1,6 @@
 package compute
 
 import (
-	"context"
 	"os"
 	"os/exec"
 	"slices"
@@ -52,12 +51,6 @@ func MergeHardwareEncodeCodecs(swCodecs []string, hw hwspec.HardwareMatrix) []st
 		}
 	}
 	return merged
-}
-
-// ProbeServerVideoCodecs returns locally compiled Rust media engine video encoders.
-func ProbeServerVideoCodecs(ctx context.Context, helperBin string) []string {
-	_, localCodecs := ProbeHardwareWithEncoders(ctx, helperBin, hwspec.BackendSoftware, "")
-	return MergeVideoCodecs(localCodecs)
 }
 
 // MergeVideoCodecs normalizes codec aliases and returns a deterministic union
