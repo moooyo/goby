@@ -4,471 +4,67 @@
 import {
   ApiError,
   HttpClient,
-  buildPathWithQuery,
+  buildOperationPath,
   positiveInt,
   trimNonEmpty,
   type FetchFn,
-  type HttpRequestOptions,
+  type OperationCaller,
 } from './httpClient.ts';
-import type {
-  Collection,
-  CollectionCreateRequest,
-  CollectionUpdateRequest,
-  ItemDownloadResponse,
-  LoginResponse,
-  MeResponse,
-  PlaybackClientCapability,
-  PlaybackProgressRequest,
-  PlaybackSessionRequest as GeneratedPlaybackSessionRequest,
-  PlaybackSessionResponse as GeneratedPlaybackSessionResponse,
-  PlaybackStopRequest,
-  UploadExternalSubtitleRequest,
-  UpsertMarkerRequest,
-  User as GeneratedUser,
-  UserSessionsResponse,
+import {
+  V1_OPERATION_SPECS,
+  type CapabilitiesResponse,
+  type Collection,
+  type CollectionCreateRequest,
+  type CollectionDetail,
+  type CollectionListResponse,
+  type CollectionShare,
+  type CollectionUpdateRequest,
+  type HomeResponse,
+  type ItemDetail,
+  type ItemDownloadResponse,
+  type ItemListResponse,
+  type ItemPageResponse,
+  type LoginResponse,
+  type MeResponse,
+  type MediaMarker,
+  type MediaStream,
+  type PlaybackAudioTrack,
+  type PlaybackClientCapability,
+  type PlaybackMarker,
+  type PlaybackProgressRequest,
+  type PlaybackSessionRequest,
+  type PlaybackSessionResponse,
+  type PlaybackStopRequest,
+  type PlaybackSubtitleTrack,
+  type PlaystateResponse,
+  type UploadExternalSubtitleRequest,
+  type UpsertMarkerRequest,
+  type User,
+  type UserSessionsResponse,
+  type V1Operations,
 } from './generated/v1Types.ts';
 
-export { ApiError };
+export { ApiError, V1_OPERATION_SPECS };
 export type { FetchFn };
+export type * from './generated/v1Types.ts';
 
-export type {
-  ChangePasswordRequest,
-  Collection,
-  CollectionCreateRequest,
-  CollectionDetail as GeneratedCollectionDetail,
-  CollectionEntry as GeneratedCollectionEntry,
-  CollectionItemsRequest,
-  CollectionListResponse as GeneratedCollectionListResponse,
-  CollectionShare as GeneratedCollectionShare,
-  CollectionShareRequest,
-  CollectionUpdateRequest,
-  ErrorEnvelope,
-  ItemDownloadResponse,
-  LoginRequest,
-  LoginResponse,
-  MeResponse,
-  PlaybackClientCapability,
-  PlaybackProgressRequest,
-  PlaybackStopRequest,
-  RealtimeEvent,
-  UpdatePreferencesRequest,
-  UploadExternalSubtitleRequest,
-  UpsertMarkerRequest,
-  UserSessionItem,
-  UserSessionsResponse,
-  V1OperationId,
-  V1Operations,
-  V1RouteKey,
-  V1Routes,
-} from './generated/v1Types.ts';
-
-export type CollectionKind = NonNullable<Collection['kind']>;
-export type CollectionVisibility = NonNullable<Collection['visibility']>;
-
-export type NativeUser = GeneratedUser;
-export type UserRole = NativeUser['role'];
-
-export type ItemKind =
-  | 'movie'
-  | 'series'
-  | 'season'
-  | 'episode'
-  | 'album'
-  | 'track'
-  | 'other';
-
-export type LibraryKind = 'movie' | 'tv' | 'music' | 'mixed';
-
-export type OrderingScheme = 'aired' | 'dvd' | 'absolute' | 'custom';
-
-export type SortField =
-  | 'sort_title'
-  | 'added_at'
-  | 'premiere_date'
-  | 'community_rating';
-
-export interface UserItemSummary {
-  watched: boolean;
-  position_ms: number;
-  play_count: number;
-  favorite: boolean;
-  last_played_unix: number;
-  unplayed_count: number;
-  played_percent: number;
-}
-
-export interface ItemSummary {
-  id: number;
-  library_id: number;
-  kind: ItemKind;
-  title: string;
-  sort_title: string;
-  original_title?: string;
-  release_year?: number;
-  premiere_date?: string;
-  parental_rating?: number;
-  community_rating?: number;
-  added_at_unix?: number;
-  poster_blob_key?: string;
-  backdrop_blob_key?: string;
-  poster_url?: string;
-  backdrop_url?: string;
-  duration_ms?: number;
-  series_id?: number;
-  parent_id?: number;
-  group_num?: number;
-  item_num?: number;
-  tags?: string[];
-  user_state: UserItemSummary;
-}
-
-export interface MediaStream {
-  asset_id: number;
-  stream_index: number;
-  kind: string;
-  codec: string;
-  profile?: string;
-  bit_depth?: number;
-  chroma?: string;
-  width?: number;
-  height?: number;
-  color_space?: string;
-  color_transfer?: string;
-  dv_profile?: number;
-  channels?: number;
-  channel_layout?: string;
-  sample_rate?: number;
-  language?: string;
-  title?: string;
-  is_default?: boolean;
-  is_forced?: boolean;
-  is_external?: boolean;
-  blob_key?: string;
-}
-
-export interface MediaAsset {
-  id: number;
-  version_id: number;
-  part_index: number;
-  library_id: number;
-  rel_path: string;
-  file_size: number;
-  mtime_ns: number;
-  fingerprint?: string;
-  container?: string;
-  duration_ms: number;
-  bitrate_bps: number;
-  media_revision: number;
-  status: string;
-  probe_source: string;
-  streams?: MediaStream[];
-}
-
-export interface MediaVersion {
-  id: number;
-  item_id: number;
-  label: string;
-  is_default: boolean;
-  assets?: MediaAsset[];
-}
-
-export interface EntityCredit {
-  entity_id: number;
-  kind: string;
-  name: string;
-  role?: string;
-  character_name?: string;
-  sort_order: number;
-  image_blob_key?: string;
-  image_url?: string;
-}
-
-export interface MediaMarker {
-  asset_id: number;
-  kind: string;
-  start_ms: number;
-  end_ms: number;
-  title?: string;
-  source?: string;
-}
-
-export interface ItemDetail extends ItemSummary {
-  overview?: string;
-  tagline?: string;
-  genres?: string[];
-  studios?: string[];
-  external_ids?: Record<string, string>;
-  ratings?: Record<string, number>;
-  artwork_urls?: Record<string, string>;
-  versions?: MediaVersion[];
-  entities?: EntityCredit[];
-  markers?: MediaMarker[];
-}
-
-export interface LibraryView {
-  id: number;
-  name: string;
-  kind: LibraryKind;
-  item_count: number;
-  default_ordering?: OrderingScheme;
-}
-
-export interface HomeResponse {
-  views: LibraryView[];
-  resume: ItemSummary[];
-  next_up: ItemSummary[];
-  latest: ItemSummary[];
-}
-
-export interface ItemPageResponse {
-  items: ItemSummary[];
-  total: number;
-  offset: number;
-  limit: number;
-}
-
-export interface ItemListResponse {
-  items: ItemSummary[];
-  total: number;
-}
-
-export type DeliveryTier = NonNullable<GeneratedPlaybackSessionResponse['tier']>;
-
-export type SubtitleDelivery = 'none' | 'external' | 'burn_in';
+export type NativeUser = User;
+export type UserRole = User['role'];
+export type AudioTrackDTO = PlaybackAudioTrack;
+export type SubtitleTrackDTO = PlaybackSubtitleTrack;
+export type MarkerDTO = PlaybackMarker;
+export type CollectionSummary = Collection;
+export type CreateCollectionInput = CollectionCreateRequest;
+export type UpdateCollectionInput = CollectionUpdateRequest;
+export type BrowseLibraryOptions = V1Operations['browseLibrary']['queryParams'];
+export type SearchOptions = Omit<V1Operations['searchCatalog']['queryParams'], 'q'>;
+export type ListCollectionsOptions = V1Operations['listCollections']['queryParams'];
 
 export type ClientCapability = PlaybackClientCapability & {
   containers: string[];
   video_codecs: string[];
   audio_codecs: string[];
 };
-
-export interface RenditionInfo {
-  name: string;
-  width: number;
-  height: number;
-  bitrate_bps: number;
-}
-
-export interface CapabilityFeatures {
-  cmaf_remux: boolean;
-  demuxed_hybrid: boolean;
-  window_transcode: boolean;
-  signed_tickets: boolean;
-  external_subtitles: boolean;
-  single_rtt_bootstrap: boolean;
-}
-
-export interface CapabilitiesResponse {
-  parallel_limit?: number;
-  api_version: string;
-  media_base_path: string;
-  ticket_query_param: string;
-  ticket_max_ttl_ms: number;
-  grid_duration_ms: number;
-  supported_tiers: DeliveryTier[];
-  rendition_ladder: RenditionInfo[];
-  features: CapabilityFeatures;
-}
-
-export interface AudioTrackDTO {
-  index: number;
-  codec: string;
-  channels?: number;
-  channel_layout?: string;
-  sample_rate?: number;
-  language?: string;
-  title?: string;
-  is_default: boolean;
-}
-
-export interface SubtitleTrackDTO {
-  index: number;
-  codec: string;
-  language?: string;
-  title?: string;
-  is_default: boolean;
-  is_forced: boolean;
-  is_external: boolean;
-  blob_key?: string;
-  url?: string;
-  manifest_url?: string;
-  font_urls?: string[];
-}
-
-export interface MarkerDTO {
-  kind: string;
-  start_ms: number;
-  end_ms: number;
-  title?: string;
-  source?: string;
-}
-
-export type PlaybackSessionRequest = Omit<GeneratedPlaybackSessionRequest, 'client'> & {
-  client: ClientCapability;
-};
-
-export interface NativeStreamTrackDTO {
-  codec: string;
-  init_url: string;
-  segment_url_template: string;
-  seek_url_template?: string;
-  timestamp_offset_ms?: number;
-  wasm_raw?: boolean;
-  channels?: number;
-}
-
-export interface NativeStreamVideoVariantDTO {
-  id: string;
-  label: string;
-  width: number;
-  height: number;
-  bitrate_bps: number;
-  codec: string;
-  init_url: string;
-  segment_url_template: string;
-  seek_url_template?: string;
-  timestamp_offset_ms?: number;
-}
-
-export interface NativeStreamAudioTrackDTO {
-  index: number;
-  codec: string;
-  channels?: number;
-  language?: string;
-  title?: string;
-  is_default: boolean;
-  init_url: string;
-  segment_url_template: string;
-  seek_url_template?: string;
-  timestamp_offset_ms?: number;
-  wasm_raw?: boolean;
-}
-
-export interface NativeStreamManifestDTO {
-  preroll_ms?: number;
-  duration_ms: number;
-  grid_duration_ms: number;
-  video?: NativeStreamTrackDTO;
-  audio?: NativeStreamTrackDTO;
-  video_variants?: NativeStreamVideoVariantDTO[];
-  audio_tracks?: NativeStreamAudioTrackDTO[];
-}
-
-export interface PlaybackSessionResponse {
-  parallel_limit?: number;
-  playback_id: string;
-  intent_revision: number;
-  plan_revision: number;
-  part_version_id?: number;
-  part_offset_ms?: number;
-  part_duration_ms?: number;
-  source_start_ms?: number;
-  session_id: number;
-  item_id: number;
-  asset_id: number;
-  media_revision: number;
-  tier: DeliveryTier;
-  profile_hash: string;
-  stream_url: string;
-  native_stream?: NativeStreamManifestDTO;
-  ticket: string;
-  expires_at_unix_ms: number;
-  duration_ms: number;
-  position_ms: number;
-  grid_duration_ms: number;
-  selected_audio_idx: number;
-  selected_sub_idx: number;
-  subtitle_delivery: SubtitleDelivery;
-  transcode_reason?: string;
-  audio_tracks: AudioTrackDTO[];
-  subtitle_tracks: SubtitleTrackDTO[];
-  font_urls?: string[];
-  markers: MarkerDTO[];
-}
-
-export interface PlaystateResponse {
-  item_id: number;
-  watched: boolean;
-  position_ms: number;
-  play_count: number;
-  favorite: boolean;
-  last_played_unix: number;
-}
-
-export interface BrowseLibraryOptions {
-  kind?: ItemKind;
-  sort_by?: SortField;
-  desc?: boolean;
-  offset?: number;
-  limit?: number;
-  genre?: string | string[];
-  tag?: string | string[];
-  year?: number | number[];
-  year_min?: number;
-  year_max?: number;
-  codec?: string;
-  min_height?: number;
-  max_height?: number;
-  watched?: boolean;
-  favorite?: boolean;
-  starts_with?: string;
-}
-
-export interface SearchOptions {
-  kinds?: ItemKind[];
-  limit?: number;
-}
-
-export interface CollectionSummary {
-  id: number;
-  kind: CollectionKind;
-  owner_user_id: number;
-  visibility: CollectionVisibility;
-  title: string;
-  sort_title: string;
-  overview?: string;
-  poster_blob_key?: string;
-  poster_url?: string;
-  item_count: number;
-  can_edit: boolean;
-  created_at: string;
-  updated_at: string;
-}
-
-export interface CollectionEntry {
-  item_id: number;
-  position: number;
-  added_at: string;
-  item?: ItemSummary;
-}
-
-export interface CollectionShare {
-  collection_id?: number;
-  user_id: number;
-  can_edit: boolean;
-}
-
-export interface CollectionDetail extends CollectionSummary {
-  entries: CollectionEntry[];
-  items: ItemSummary[];
-  shares?: CollectionShare[];
-}
-
-export interface CollectionListResponse {
-  collections: CollectionSummary[];
-  total: number;
-  offset: number;
-  limit: number;
-}
-
-export interface ListCollectionsOptions {
-  kind?: CollectionKind;
-  offset?: number;
-  limit?: number;
-}
-
-export type CreateCollectionInput = CollectionCreateRequest;
-export type UpdateCollectionInput = CollectionUpdateRequest;
 
 export class NativeApiError extends ApiError {
   constructor(status: number, code: string, message: string) {
@@ -478,6 +74,7 @@ export class NativeApiError extends ApiError {
 
 export class GobyNativeClient {
   protected readonly http: HttpClient;
+  protected readonly callOp: OperationCaller<V1Operations>;
 
   constructor(baseUrl = '', onUnauthorized?: () => void, fetchImpl?: FetchFn) {
     this.http = new HttpClient({
@@ -488,6 +85,7 @@ export class GobyNativeClient {
       cache: 'no-store',
       createError: (status, code, message) => new NativeApiError(status, code, message),
     });
+    this.callOp = this.http.op<V1Operations>(V1_OPERATION_SPECS);
   }
 
   setToken(token: string | null): void {
@@ -529,9 +127,9 @@ export class GobyNativeClient {
   }
 
   getTrickplayBifUrl(assetId: number, ticket: string): string {
-    const safeAssetId = encodeURIComponent(String(assetId));
-    const safeTicket = encodeURIComponent(ticket);
-    return this.resolveMediaUrl(`/media/v1/assets/${safeAssetId}/trickplay.bif?ticket=${safeTicket}`);
+    return this.resolveMediaUrl(
+      buildOperationPath(V1_OPERATION_SPECS.serveTrickplayBIF.path, { assetId }, { ticket }),
+    );
   }
 
   protected async authenticate(
@@ -541,17 +139,10 @@ export class GobyNativeClient {
     deviceId = 'web',
     signal?: AbortSignal,
   ): Promise<LoginResponse> {
-    const res = await this.request<LoginResponse>(
-      'POST',
-      '/api/v1/auth/login',
-      {
-        username,
-        password,
-        client_name: clientName,
-        device_id: deviceId,
-      },
-      { signal, anonymous: true },
-    );
+    const res = await this.callOp('loginNative', {
+      body: { username, password, client_name: clientName, device_id: deviceId },
+      options: { signal, anonymous: true },
+    });
     this.http.setToken(res.access_token);
     return res;
   }
@@ -559,34 +150,29 @@ export class GobyNativeClient {
   async logout(signal?: AbortSignal): Promise<void> {
     try {
       if (this.http.hasToken()) {
-        await this.request<void>('POST', '/api/v1/auth/logout', undefined, { signal });
+        await this.callOp('logoutNative', { options: { signal } });
       }
     } finally {
       this.http.setToken(null);
     }
   }
 
-  async getMe(signal?: AbortSignal): Promise<MeResponse> {
-    return this.request<MeResponse>('GET', '/api/v1/auth/me', undefined, { signal });
+  getMe(signal?: AbortSignal): Promise<MeResponse> {
+    return this.callOp('getCurrentUser', { options: { signal } });
   }
 
-  async getHome(limit = 20, signal?: AbortSignal): Promise<HomeResponse> {
-    return this.request<HomeResponse>(
-      'GET',
-      buildPathWithQuery('/api/v1/home', { limit }),
-      undefined,
-      { signal },
-    );
+  getHome(limit = 20, signal?: AbortSignal): Promise<HomeResponse> {
+    return this.callOp('getHome', { query: { limit }, options: { signal } });
   }
 
-  async browseLibrary(
+  browseLibrary(
     libraryId: number,
     opts: BrowseLibraryOptions = {},
     signal?: AbortSignal,
   ): Promise<ItemPageResponse> {
-    const path = buildPathWithQuery(
-      `/api/v1/libraries/${encodeURIComponent(String(libraryId))}/items`,
-      {
+    return this.callOp('browseLibrary', {
+      path: { libraryId },
+      query: {
         kind: opts.kind,
         sort_by: opts.sort_by,
         desc: opts.desc,
@@ -604,90 +190,74 @@ export class GobyNativeClient {
         favorite: opts.favorite,
         starts_with: trimNonEmpty(opts.starts_with),
       },
-    );
-    return this.request<ItemPageResponse>('GET', path, undefined, { signal });
+      options: { signal },
+    });
   }
 
-  async getSeriesSeasons(seriesId: number, signal?: AbortSignal): Promise<ItemListResponse> {
-    return this.request<ItemListResponse>(
-      'GET',
-      `/api/v1/series/${encodeURIComponent(String(seriesId))}/seasons`,
-      undefined,
-      { signal },
-    );
+  getSeriesSeasons(seriesId: number, signal?: AbortSignal): Promise<ItemListResponse> {
+    return this.callOp('listSeriesSeasons', { path: { seriesId }, options: { signal } });
   }
 
-  async getSeriesEpisodes(
+  getSeriesEpisodes(
     seriesId: number,
     seasonId?: number,
     signal?: AbortSignal,
   ): Promise<ItemListResponse> {
-    const path = buildPathWithQuery(
-      `/api/v1/series/${encodeURIComponent(String(seriesId))}/episodes`,
-      { season_id: positiveInt(seasonId) },
-    );
-    return this.request<ItemListResponse>('GET', path, undefined, { signal });
+    return this.callOp('listSeriesEpisodes', {
+      path: { seriesId },
+      query: { season_id: positiveInt(seasonId) },
+      options: { signal },
+    });
   }
 
-  async getItem(itemId: number, signal?: AbortSignal): Promise<ItemDetail> {
-    return this.request<ItemDetail>(
-      'GET',
-      `/api/v1/items/${encodeURIComponent(String(itemId))}`,
-      undefined,
-      { signal },
-    );
+  getItem(itemId: number, signal?: AbortSignal): Promise<ItemDetail> {
+    return this.callOp('getItemDetail', { path: { itemId }, options: { signal } });
   }
 
-  async search(query: string, opts: SearchOptions = {}, signal?: AbortSignal): Promise<ItemListResponse> {
-    const params = new URLSearchParams({ q: query });
-    if (opts.limit !== undefined) {
-      params.set('limit', String(opts.limit));
-    }
-    if (opts.kinds && opts.kinds.length > 0) {
-      params.set('kinds', opts.kinds.join(','));
-    }
-    return this.request<ItemListResponse>('GET', `/api/v1/search?${params.toString()}`, undefined, { signal });
+  search(query: string, opts: SearchOptions = {}, signal?: AbortSignal): Promise<ItemListResponse> {
+    return this.callOp('searchCatalog', {
+      query: { q: query, limit: opts.limit, kinds: opts.kinds },
+      options: { signal },
+    });
   }
 
-  async getPlaybackCapabilities(signal?: AbortSignal): Promise<CapabilitiesResponse> {
-    return this.request<CapabilitiesResponse>('GET', '/api/v1/playback/capabilities', undefined, { signal });
+  getPlaybackCapabilities(signal?: AbortSignal): Promise<CapabilitiesResponse> {
+    return this.callOp('getPlaybackCapabilities', { options: { signal } });
   }
 
-  async startPlaybackSession(
+  startPlaybackSession(
     req: PlaybackSessionRequest,
     signal?: AbortSignal,
   ): Promise<PlaybackSessionResponse> {
-    return this.request<PlaybackSessionResponse>('POST', '/api/v1/playback/sessions', req, { signal });
+    return this.callOp('createPlaybackSession', { body: req, options: { signal } });
   }
 
-  async reportProgress(payload: PlaybackProgressRequest, signal?: AbortSignal): Promise<void> {
-    await this.request<void>('POST', '/api/v1/playback/progress', payload, { signal });
+  reportProgress(payload: PlaybackProgressRequest, signal?: AbortSignal): Promise<void> {
+    return this.callOp('reportPlaybackProgress', { body: payload, options: { signal } });
   }
 
   reportProgressKeepalive(payload: PlaybackProgressRequest): void {
-    this.http.sendJsonKeepalive('/api/v1/playback/progress', payload);
+    this.http.sendJsonKeepalive(V1_OPERATION_SPECS.reportPlaybackProgress.path, payload);
   }
 
-  async reportStop(payload: PlaybackStopRequest, signal?: AbortSignal): Promise<PlaystateResponse> {
-    return this.request<PlaystateResponse>('POST', '/api/v1/playback/stop', payload, { signal });
+  reportStop(payload: PlaybackStopRequest, signal?: AbortSignal): Promise<PlaystateResponse> {
+    return this.callOp('reportPlaybackStop', { body: payload, options: { signal } });
   }
 
-  async setWatched(itemId: number, watched: boolean, signal?: AbortSignal): Promise<PlaystateResponse> {
-    return this.request<PlaystateResponse>(
-      'POST',
-      `/api/v1/items/${encodeURIComponent(String(itemId))}/watched`,
-      { watched },
-      { signal },
-    );
+  setWatched(itemId: number, watched: boolean, signal?: AbortSignal): Promise<PlaystateResponse> {
+    return this.callOp('setItemWatched', {
+      path: { itemId },
+      body: { watched },
+      options: { signal },
+    });
   }
 
-  async setFavorite(itemId: number, favorite: boolean, signal?: AbortSignal): Promise<PlaystateResponse> {
-    return this.request<PlaystateResponse>(
-      'POST',
-      `/api/v1/items/${encodeURIComponent(String(itemId))}/favorite`,
-      { favorite },
-      { signal },
-    );
+  setFavorite(itemId: number, favorite: boolean, signal?: AbortSignal): Promise<PlaystateResponse> {
+    return this.callOp('setItemFavorite', {
+      path: { itemId },
+      body: { favorite },
+      options: { signal },
+    });
   }
 
   async changeOwnPassword(
@@ -695,123 +265,103 @@ export class GobyNativeClient {
     newPassword: string,
     signal?: AbortSignal,
   ): Promise<LoginResponse> {
-    const res = await this.request<LoginResponse>(
-      'POST',
-      '/api/v1/auth/me/password',
-      { current_password: currentPassword, new_password: newPassword },
-      { signal },
-    );
+    const res = await this.callOp('changeOwnPassword', {
+      body: { current_password: currentPassword, new_password: newPassword },
+      options: { signal },
+    });
     this.http.setToken(res.access_token);
     return res;
   }
 
-  async updateOwnPreferences(
+  updateOwnPreferences(
     uiPrefs: Record<string, unknown>,
     signal?: AbortSignal,
   ): Promise<MeResponse> {
-    return this.request<MeResponse>(
-      'PATCH',
-      '/api/v1/auth/me/preferences',
-      { ui_prefs: uiPrefs },
-      { signal },
-    );
-  }
-
-  async listOwnSessions(signal?: AbortSignal): Promise<UserSessionsResponse> {
-    return this.request<UserSessionsResponse>('GET', '/api/v1/auth/me/sessions', undefined, {
-      signal,
+    return this.callOp('updateOwnPreferences', {
+      body: { ui_prefs: uiPrefs },
+      options: { signal },
     });
   }
 
-  async revokeOwnSession(sessionId: number, signal?: AbortSignal): Promise<void> {
-    await this.request<void>(
-      'DELETE',
-      `/api/v1/auth/me/sessions/${encodeURIComponent(String(sessionId))}`,
-      undefined,
-      { signal },
-    );
+  listOwnSessions(signal?: AbortSignal): Promise<UserSessionsResponse> {
+    return this.callOp('listOwnSessions', { options: { signal } });
   }
 
-  async getItemDownloadUrl(
+  revokeOwnSession(sessionId: number, signal?: AbortSignal): Promise<void> {
+    return this.callOp('revokeOwnSession', { path: { sessionId }, options: { signal } });
+  }
+
+  getItemDownloadUrl(
     itemId: number,
     opts?: { asset_id?: number; version_id?: number },
     signal?: AbortSignal,
   ): Promise<ItemDownloadResponse> {
-    const path = buildPathWithQuery(
-      `/api/v1/items/${encodeURIComponent(String(itemId))}/download`,
-      {
+    return this.callOp('getItemDownloadUrl', {
+      path: { itemId },
+      query: {
         asset_id: positiveInt(opts?.asset_id),
         version_id: positiveInt(opts?.version_id),
       },
-    );
-    return this.request<ItemDownloadResponse>('GET', path, undefined, { signal });
+      options: { signal },
+    });
   }
 
-  async upsertManualMarker(
+  upsertManualMarker(
     itemId: number,
     payload: UpsertMarkerRequest,
     signal?: AbortSignal,
   ): Promise<MediaMarker> {
-    return this.request<MediaMarker>(
-      'PUT',
-      `/api/v1/items/${encodeURIComponent(String(itemId))}/markers`,
-      payload,
-      { signal },
-    );
+    return this.callOp('upsertManualMarker', {
+      path: { itemId },
+      body: payload,
+      options: { signal },
+    });
   }
 
-  async deleteManualMarker(
+  deleteManualMarker(
     itemId: number,
     kind: 'intro' | 'credits' | 'recap',
     assetId?: number,
     signal?: AbortSignal,
   ): Promise<void> {
-    const path = buildPathWithQuery(
-      `/api/v1/items/${encodeURIComponent(String(itemId))}/markers/${encodeURIComponent(kind)}`,
-      { asset_id: positiveInt(assetId) },
-    );
-    await this.request<void>('DELETE', path, undefined, { signal });
+    return this.callOp('deleteManualMarker', {
+      path: { itemId, kind },
+      query: { asset_id: positiveInt(assetId) },
+      options: { signal },
+    });
   }
 
-  async uploadExternalSubtitle(
+  uploadExternalSubtitle(
     itemId: number,
     payload: UploadExternalSubtitleRequest,
     signal?: AbortSignal,
   ): Promise<MediaStream> {
-    return this.request<MediaStream>(
-      'POST',
-      `/api/v1/items/${encodeURIComponent(String(itemId))}/subtitles`,
-      payload,
-      { signal },
-    );
+    return this.callOp('uploadExternalSubtitle', {
+      path: { itemId },
+      body: payload,
+      options: { signal },
+    });
   }
 
   listCollections(
     opts?: ListCollectionsOptions,
     signal?: AbortSignal,
   ): Promise<CollectionListResponse> {
-    const path = buildPathWithQuery('/api/v1/collections', {
-      kind: opts?.kind,
-      offset: opts?.offset,
-      limit: opts?.limit,
+    return this.callOp('listCollections', {
+      query: { kind: opts?.kind, offset: opts?.offset, limit: opts?.limit },
+      options: { signal },
     });
-    return this.request<CollectionListResponse>('GET', path, undefined, { signal });
   }
 
   createCollection(
     input: CreateCollectionInput,
     signal?: AbortSignal,
   ): Promise<CollectionDetail> {
-    return this.request<CollectionDetail>('POST', '/api/v1/collections', input, { signal });
+    return this.callOp('createCollection', { body: input, options: { signal } });
   }
 
   getCollection(collectionId: number, signal?: AbortSignal): Promise<CollectionDetail> {
-    return this.request<CollectionDetail>(
-      'GET',
-      `/api/v1/collections/${encodeURIComponent(String(collectionId))}`,
-      undefined,
-      { signal },
-    );
+    return this.callOp('getCollection', { path: { collectionId }, options: { signal } });
   }
 
   updateCollection(
@@ -819,21 +369,15 @@ export class GobyNativeClient {
     input: UpdateCollectionInput,
     signal?: AbortSignal,
   ): Promise<CollectionSummary> {
-    return this.request<CollectionSummary>(
-      'PATCH',
-      `/api/v1/collections/${encodeURIComponent(String(collectionId))}`,
-      input,
-      { signal },
-    );
+    return this.callOp('updateCollection', {
+      path: { collectionId },
+      body: input,
+      options: { signal },
+    });
   }
 
   deleteCollection(collectionId: number, signal?: AbortSignal): Promise<void> {
-    return this.request<void>(
-      'DELETE',
-      `/api/v1/collections/${encodeURIComponent(String(collectionId))}`,
-      undefined,
-      { signal },
-    );
+    return this.callOp('deleteCollection', { path: { collectionId }, options: { signal } });
   }
 
   addCollectionItems(
@@ -841,12 +385,11 @@ export class GobyNativeClient {
     itemIds: number[],
     signal?: AbortSignal,
   ): Promise<CollectionDetail> {
-    return this.request<CollectionDetail>(
-      'POST',
-      `/api/v1/collections/${encodeURIComponent(String(collectionId))}/items`,
-      { item_ids: itemIds },
-      { signal },
-    );
+    return this.callOp('addCollectionItems', {
+      path: { collectionId },
+      body: { item_ids: itemIds },
+      options: { signal },
+    });
   }
 
   removeCollectionItem(
@@ -854,12 +397,10 @@ export class GobyNativeClient {
     itemId: number,
     signal?: AbortSignal,
   ): Promise<CollectionDetail> {
-    return this.request<CollectionDetail>(
-      'DELETE',
-      `/api/v1/collections/${encodeURIComponent(String(collectionId))}/items/${encodeURIComponent(String(itemId))}`,
-      undefined,
-      { signal },
-    );
+    return this.callOp('removeCollectionItem', {
+      path: { collectionId, itemId },
+      options: { signal },
+    });
   }
 
   reorderCollectionItems(
@@ -867,12 +408,11 @@ export class GobyNativeClient {
     itemIds: number[],
     signal?: AbortSignal,
   ): Promise<CollectionDetail> {
-    return this.request<CollectionDetail>(
-      'PUT',
-      `/api/v1/collections/${encodeURIComponent(String(collectionId))}/items/order`,
-      { item_ids: itemIds },
-      { signal },
-    );
+    return this.callOp('reorderCollectionItems', {
+      path: { collectionId },
+      body: { item_ids: itemIds },
+      options: { signal },
+    });
   }
 
   setCollectionShare(
@@ -881,12 +421,11 @@ export class GobyNativeClient {
     canEdit: boolean,
     signal?: AbortSignal,
   ): Promise<CollectionShare> {
-    return this.request<CollectionShare>(
-      'PUT',
-      `/api/v1/collections/${encodeURIComponent(String(collectionId))}/shares/${encodeURIComponent(String(userId))}`,
-      { can_edit: canEdit },
-      { signal },
-    );
+    return this.callOp('setCollectionShare', {
+      path: { collectionId, userId },
+      body: { can_edit: canEdit },
+      options: { signal },
+    });
   }
 
   removeCollectionShare(
@@ -894,24 +433,13 @@ export class GobyNativeClient {
     userId: number,
     signal?: AbortSignal,
   ): Promise<void> {
-    return this.request<void>(
-      'DELETE',
-      `/api/v1/collections/${encodeURIComponent(String(collectionId))}/shares/${encodeURIComponent(String(userId))}`,
-      undefined,
-      { signal },
-    );
+    return this.callOp('removeCollectionShare', {
+      path: { collectionId, userId },
+      options: { signal },
+    });
   }
 
   getEventsUrl(locationOrigin?: string): string | null {
     return this.http.buildEventsUrl(locationOrigin);
-  }
-
-  protected request<T>(
-    method: string,
-    path: string,
-    body?: unknown,
-    options: HttpRequestOptions = {},
-  ): Promise<T> {
-    return this.http.requestJson<T>(method, path, body, options);
   }
 }

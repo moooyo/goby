@@ -185,6 +185,10 @@ components:
 		"export interface SampleRoutes {",
 		"'POST /sample/users/{userId}/enable': SampleOperations['enableSampleUser'];",
 		"'POST /sample/items': SampleOperations['createSampleItem'];",
+		"export const SAMPLE_OPERATION_SPECS = {",
+		"enableSampleUser: { method: 'POST', path: '/sample/users/{userId}/enable' },",
+		"createSampleItem: { method: 'POST', path: '/sample/items' },",
+		"} as const;",
 	}
 	for _, needle := range mustContain {
 		if !strings.Contains(got, needle) {
@@ -214,6 +218,11 @@ func TestOpenAPIGeneratedAdminContractsCoverCriticalOps(t *testing.T) {
 		"'POST /admin/v1/items/merge': AdminV1Operations['mergeCatalogItems'];",
 		"'POST /admin/v1/items/{itemId}/split': AdminV1Operations['splitCatalogItemVersion'];",
 		"'POST /admin/v1/webhooks/ingest': AdminV1Operations['webhookIngest'];",
+		"export const ADMIN_V1_OPERATION_SPECS = {",
+		"enableUser: { method: 'POST', path: '/admin/v1/users/{userId}/enable' },",
+		"mergeCatalogItems: { method: 'POST', path: '/admin/v1/items/merge' },",
+		"splitCatalogItemVersion: { method: 'POST', path: '/admin/v1/items/{itemId}/split' },",
+		"webhookIngest: { method: 'POST', path: '/admin/v1/webhooks/ingest' },",
 	}
 	for _, snippet := range criticalSnippets {
 		if !strings.Contains(text, snippet) {
@@ -244,5 +253,15 @@ func TestOpenAPIGeneratedV1ContractsResolveAllOf(t *testing.T) {
 	}
 	if !strings.Contains(text, "export type CollectionDetail = Collection & {") {
 		t.Fatal("v1Types.ts missing intersection type for CollectionDetail")
+	}
+	for _, needle := range []string{
+		"export const V1_OPERATION_SPECS = {",
+		"loginNative: { method: 'POST', path: '/api/v1/auth/login' },",
+		"browseLibrary: { method: 'GET', path: '/api/v1/libraries/{libraryId}/items' },",
+		"createPlaybackSession: { method: 'POST', path: '/api/v1/playback/sessions' },",
+	} {
+		if !strings.Contains(text, needle) {
+			t.Errorf("v1Types.ts missing expected operation spec snippet %q", needle)
+		}
 	}
 }
