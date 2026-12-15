@@ -1,6 +1,7 @@
 package mediaplane
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -75,7 +76,7 @@ func (s *Service) MintScopedBlobTicket(claims ticket.BlobClaims, ttl time.Durati
 }
 
 // SignedBlobURL mints a per-object scoped b1 ticket for blobKey bound to raw
-// blob delivery and returns "/media/v1/blobs/{blobKey}?ticket={tok}".
+// custom-blob delivery and returns "/media/v1/blobs/{blobKey}?ticket={tok}".
 func (s *Service) SignedBlobURL(blobKey string, claims ticket.BlobClaims, ttl time.Duration) (string, error) {
 	claims.BlobKey = blobKey
 	claims.Scope = ticket.BlobScopeRaw
@@ -84,6 +85,34 @@ func (s *Service) SignedBlobURL(blobKey string, claims ticket.BlobClaims, ttl ti
 		return "", err
 	}
 	return "/media/v1/blobs/" + blobKey + "?" + ticket.QueryParam + "=" + tok, nil
+}
+
+// SignedDerivedBlobURL mints a per-object scoped b1 ticket for blobKey bound to
+// derived-blob delivery and returns "/media/v1/blobs/{blobKey}?store=derived&ticket={tok}".
+func (s *Service) SignedDerivedBlobURL(blobKey string, claims ticket.BlobClaims, ttl time.Duration) (string, error) {
+	claims.BlobKey = blobKey
+	claims.Scope = ticket.BlobScopeDerived
+	tok, _, err := s.MintScopedBlobTicket(claims, ttl)
+	if err != nil {
+		return "", err
+	}
+	return "/media/v1/blobs/" + blobKey + "?store=derived&" + ticket.QueryParam + "=" + tok, nil
+}
+
+// SignedSubtitleBlobURL mints a signed blob URL routed explicitly to the store
+// holding blobKey: embedded subtitles always route to s.derivedBlobs; external
+// subtitles check local s.derivedBlobs (sidecar subtitles) first when split
+// stores are configured, otherwise routing to s.customBlobs (user uploads).
+func (s *Service) SignedSubtitleBlobURL(ctx context.Context, blobKey string, isExternal bool, claims ticket.BlobClaims, ttl time.Duration) (string, error) {
+	if !isExternal {
+		return s.SignedDerivedBlobURL(blobKey, claims, ttl)
+	}
+	if s.derivedBlobs != nil && !sameBlobStore(s.customBlobs, s.derivedBlobs) {
+		if _, err := s.derivedBlobs.Stat(ctx, blobKey); err == nil {
+			return s.SignedDerivedBlobURL(blobKey, claims, ttl)
+		}
+	}
+	return s.SignedBlobURL(blobKey, claims, ttl)
 }
 
 // SignedImageURL mints a per-object scoped b1 ticket for blobKey bound to the

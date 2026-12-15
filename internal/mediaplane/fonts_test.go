@@ -189,7 +189,7 @@ Dialogue: Sign,看板文字
 	svc, err := NewService(Config{
 		Signer: signer,
 		Assets: resolver,
-		Blobs:  store,
+		DerivedBlobs: store,
 	})
 	if err != nil {
 		t.Fatalf("NewService: %v", err)

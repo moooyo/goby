@@ -90,7 +90,6 @@ type Node struct {
 
 	customBlobs   blob.Store
 	blobs         blob.Store
-	readBlobs     blob.Store
 	segments      segcache.Store
 	segStack      *segcache.Stack
 	ticketSigner  *ticket.Signer
@@ -151,7 +150,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		}
 	}()
 
-	customBlobs, derivedBlobs, readBlobs, err := resolveNodeBlobs(cfg, deps)
+	customBlobs, derivedBlobs, err := resolveNodeBlobs(cfg, deps)
 	if err != nil {
 		return nil, fmt.Errorf("goby-next: %w", err)
 	}
@@ -314,11 +313,12 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	}
 
 	transcodeAdapter := mediaplane.NewTranscodeAdapter(mediaplane.TranscodeAdapterConfig{
-		Scheduler:   scheduler,
-		Blobs:       readBlobs,
-		SharedFonts: sharedFonts,
-		Now:         nowFn,
-		Logger:      logger,
+		Scheduler:    scheduler,
+		CustomBlobs:  customBlobs,
+		DerivedBlobs: derivedBlobs,
+		SharedFonts:  sharedFonts,
+		Now:          nowFn,
+		Logger:       logger,
 	})
 
 	jobQueue := deps.JobQueue
@@ -380,7 +380,8 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		Revocations:                     identitySvc.RevocationCache(),
 		Assets:                          deps.AssetResolver,
 		Segments:                        segments,
-		Blobs:                           readBlobs,
+		CustomBlobs:                     customBlobs,
+		DerivedBlobs:                    derivedBlobs,
 		SharedFonts:                     sharedFonts,
 		Transcoder:                      transcodeAdapter,
 		GridDurationMS:                  cfg.TranscodeGridMS,
@@ -538,7 +539,6 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		pools:          deps.Pools,
 		customBlobs:    customBlobs,
 		blobs:          derivedBlobs,
-		readBlobs:      readBlobs,
 		segments:       segments,
 		segStack:       segStack,
 		ticketSigner:   signer,
@@ -601,33 +601,31 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	return n, nil
 }
 
-func resolveNodeBlobs(cfg Config, deps Dependencies) (custom, derived, reader blob.Store, err error) {
+func resolveNodeBlobs(cfg Config, deps Dependencies) (custom, derived blob.Store, err error) {
 	derived = deps.Blobs
 	if deps.CustomBlobs != nil {
 		if derived == nil {
 			derived = blob.NewMemoryStore()
 		}
-		custom = deps.CustomBlobs
-		return custom, derived, blob.NewLayeredStore(custom, derived), nil
+		return deps.CustomBlobs, derived, nil
 	}
 	if deps.Pools != nil && deps.Pools.Foreground != nil {
 		if derived == nil {
 			if strings.TrimSpace(cfg.BlobDir) != "" {
 				derived, err = blob.BuildStore(blob.StoreConfig{BlobDir: cfg.BlobDir})
 				if err != nil {
-					return nil, nil, nil, err
+					return nil, nil, err
 				}
 			} else {
 				derived = blob.NewMemoryStore()
 			}
 		}
-		custom = blob.NewPGCustomBlobStore(deps.Pools.Foreground)
-		return custom, derived, blob.NewLayeredStore(custom, derived), nil
+		return blob.NewPGCustomBlobStore(deps.Pools.Foreground), derived, nil
 	}
 	if derived == nil {
 		derived = blob.NewMemoryStore()
 	}
-	return derived, derived, derived, nil
+	return derived, derived, nil
 }
 
 func buildPGAdminProviders(

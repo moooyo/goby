@@ -43,7 +43,7 @@ func TestWave2DecoupledTier3CrossAudioSegcacheSharingAndSubtitles(t *testing.T) 
 	svc, err := NewService(Config{
 		Signer:       newTestSigner(t),
 		Segments:     segStore,
-		Blobs:        blobStore,
+		DerivedBlobs: blobStore,
 		Transcoder:   mockTC,
 		IndexBuilder: testGoMediaIndexBuilder{},
 		Assets: &mapAssetResolver{
@@ -221,7 +221,7 @@ func TestWave2PlayableSegmentsWindowAcrossAllTiers(t *testing.T) {
 	mockTC := &mockTranscodeProvider{nodeTag: "win-node"}
 	svc, err := NewService(Config{
 		Signer:         newTestSigner(t),
-		Blobs:          blobStore,
+		DerivedBlobs:   blobStore,
 		Transcoder:     mockTC,
 		GridDurationMS: 4000,
 		IndexBuilder:   testGoMediaIndexBuilder{},

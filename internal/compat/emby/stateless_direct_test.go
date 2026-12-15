@@ -159,7 +159,8 @@ func TestEmbyPlaybackInfoDirectRangeIsStatelessAndSubtitleSkipsUserState(t *test
 	mpSvc, err := mediaplane.NewService(mediaplane.Config{
 		Signer:              signer,
 		Assets:              resolver,
-		Blobs:               blobStore,
+		CustomBlobs:         blobStore,
+		DerivedBlobs:        blobStore,
 		MaxDownloadsPerUser: 3,
 		Now:                 clock,
 	})

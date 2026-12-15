@@ -13,7 +13,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -27,11 +29,51 @@ import (
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/metacodec"
 	"github.com/moooyo/goby/internal/kernel/ticket"
+	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 	"github.com/moooyo/goby/internal/platform/storage"
 	"golang.org/x/crypto/bcrypt"
 )
+
+type countingBlobStore struct {
+	inner     blob.Store
+	readCalls atomic.Int64
+}
+
+func (c *countingBlobStore) Put(ctx context.Context, r io.Reader) (string, int64, error) {
+	return c.inner.Put(ctx, r)
+}
+
+func (c *countingBlobStore) Get(ctx context.Context, key string) (io.ReadCloser, int64, error) {
+	c.readCalls.Add(1)
+	return c.inner.Get(ctx, key)
+}
+
+func (c *countingBlobStore) Stat(ctx context.Context, key string) (blob.BlobInfo, error) {
+	c.readCalls.Add(1)
+	return c.inner.Stat(ctx, key)
+}
+
+func (c *countingBlobStore) Delete(ctx context.Context, key string) error {
+	return c.inner.Delete(ctx, key)
+}
+
+func (c *countingBlobStore) Walk(ctx context.Context, fn func(blob.BlobInfo) error) error {
+	return c.inner.Walk(ctx, fn)
+}
+
+type splitBlobAssetResolver struct {
+	backend storage.Backend
+	meta    media.AssetMeta
+}
+
+func (r *splitBlobAssetResolver) ResolveAsset(_ context.Context, assetID int64) (media.AssetMeta, storage.Backend, error) {
+	if assetID != r.meta.AssetID {
+		return media.AssetMeta{}, nil, storage.ErrNotFound
+	}
+	return r.meta, r.backend, nil
+}
 
 type splitBlobCuratorStore struct {
 	mu      sync.Mutex
@@ -111,10 +153,48 @@ func TestNodeSplitBlobPersistenceRouting(t *testing.T) {
 	defer func() { _ = posix.Close() }()
 
 	// Distinct stores for custom curated assets vs. disposable local derivatives.
-	customBlobs := blob.NewMemoryStore()
+	rawCustomBlobs := blob.NewMemoryStore()
+	customBlobs := &countingBlobStore{inner: rawCustomBlobs}
 	derivedBlobs, err := blob.NewLocalCAS(derivedDir)
 	if err != nil {
 		t.Fatalf("NewLocalCAS: %v", err)
+	}
+
+	// Pre-seed derived artifacts (BIF, extracted embedded ASS subtitle, embedded TTF font)
+	// strictly inside derivedBlobs.
+	bifPayload := append([]byte("\x89BIF\r\n\x1a\n"), bytes.Repeat([]byte{0x42}, 32)...)
+	bifKey, _, err := derivedBlobs.Put(ctx, bytes.NewReader(bifPayload))
+	if err != nil {
+		t.Fatalf("derivedBlobs.Put(bif): %v", err)
+	}
+	embeddedASS := "[Script Info]\nScriptType: v4.00+\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize\nStyle: Default,SubFont,20\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Embedded derived line\n"
+	embeddedSubKey, _, err := derivedBlobs.Put(ctx, strings.NewReader(embeddedASS))
+	if err != nil {
+		t.Fatalf("derivedBlobs.Put(embeddedASS): %v", err)
+	}
+	fontPayload := []byte{0x00, 0x01, 0x00, 0x00, 'f', 'o', 'n', 't', 'd', 'a', 't', 'a'}
+	fontKey, _, err := derivedBlobs.Put(ctx, bytes.NewReader(fontPayload))
+	if err != nil {
+		t.Fatalf("derivedBlobs.Put(font): %v", err)
+	}
+
+	assetResolver := &splitBlobAssetResolver{
+		backend: posix,
+		meta: media.AssetMeta{
+			AssetID:       501,
+			LibraryID:     1,
+			RelPath:       "film.mp4",
+			Container:     "mp4",
+			DurationMS:    60_000,
+			MediaRevision: 1,
+			Subtitles: []media.SubtitleMeta{
+				{Index: 2, Codec: "ass", Language: "en", IsExternal: false, BlobKey: embeddedSubKey},
+			},
+			Attachments: []media.AttachmentMeta{
+				{Filename: mediaplane.TrickplayBIFFilename, MimeType: mediaplane.ContentTypeBIF, BlobKey: bifKey},
+				{Filename: "SubFont.ttf", MimeType: "font/ttf", BlobKey: fontKey},
+			},
+		},
 	}
 
 	pool := pgtest.Open(t)
@@ -178,6 +258,7 @@ func TestNodeSplitBlobPersistenceRouting(t *testing.T) {
 		MetadataRepo:          metaRepo,
 		CuratorStore:          curatorStore,
 		JobQueue:              jobQueue,
+		AssetResolver:         assetResolver,
 		ExternalSubtitleStore: subStore,
 		LibraryTargetResolver: func(context.Context, int64) (ingest.LibraryTarget, error) {
 			return ingest.LibraryTarget{LibraryID: 1, Kind: ingest.LibraryKindMovie, Backend: posix}, nil
@@ -308,14 +389,15 @@ func TestNodeSplitBlobPersistenceRouting(t *testing.T) {
 		t.Fatalf("expected derivedSubKey absent from customBlobs, got %v", err)
 	}
 
-	// Also seed a derived image in derivedBlobs to verify /media/v1/images/{key} fallback.
+	// Also seed a derived-only PNG in derivedBlobs to verify /media/v1/images/{key}
+	// and /media/v1/blobs/{key} read strictly from customBlobs (no fallback).
 	derivedPNG := makeSplitTestPNG(t, color.RGBA{R: 30, G: 140, B: 230, A: 255})
 	derivedImgKey, _, err := derivedBlobs.Put(ctx, bytes.NewReader(derivedPNG))
 	if err != nil {
 		t.Fatalf("derivedBlobs.Put(derivedPNG): %v", err)
 	}
 
-	// 4. Mediaplane serves BOTH custom and derived blobs seamlessly via /media/v1/blobs/{key} and /media/v1/images/{key}.
+	// 4. Mediaplane routes custom vs derived reads explicitly with zero LayeredStore fallback.
 	claims := ticket.BlobClaims{UserID: adminUser.ID, SessionID: 1, AuthGen: adminUser.AuthGen}
 
 	assertFetch := func(name, signedPath string, wantExact []byte) {
@@ -336,6 +418,18 @@ func TestNodeSplitBlobPersistenceRouting(t *testing.T) {
 			t.Fatalf("%s body mismatch: got %d bytes, want %d bytes", name, len(body), len(wantExact))
 		}
 	}
+	assertStatus := func(name, signedPath string, wantStatus int) {
+		t.Helper()
+		resp, err := client.Get(srv.URL + signedPath)
+		if err != nil {
+			t.Fatalf("%s GET %s: %v", name, signedPath, err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != wantStatus {
+			body, _ := io.ReadAll(resp.Body)
+			t.Fatalf("%s GET %s status = %d, want %d (body=%s)", name, signedPath, resp.StatusCode, wantStatus, body)
+		}
+	}
 
 	posterImgURL, err := node.MediaPlane().SignedImageURL(posterKey, 64, 0, 85, claims, time.Minute)
 	if err != nil {
@@ -349,36 +443,67 @@ func TestNodeSplitBlobPersistenceRouting(t *testing.T) {
 	}
 	assertFetch("custom-poster-blob", posterBlobURL, posterPNG)
 
-	customSubURL, err := node.MediaPlane().SignedBlobURL(customSubKey, claims, time.Minute)
+	customSubURL, err := node.MediaPlane().SignedSubtitleBlobURL(ctx, customSubKey, true, claims, time.Minute)
 	if err != nil {
-		t.Fatalf("SignedBlobURL(customSub): %v", err)
+		t.Fatalf("SignedSubtitleBlobURL(customSub): %v", err)
 	}
 	assertFetch("custom-subtitle-blob", customSubURL, customSubBody)
 
-	derivedSubURL, err := node.MediaPlane().SignedBlobURL(derivedSubKey, claims, time.Minute)
-	if err != nil {
-		t.Fatalf("SignedBlobURL(derivedSub): %v", err)
-	}
-	assertFetch("derived-subtitle-blob", derivedSubURL, nil)
-
-	derivedImgURL, err := node.MediaPlane().SignedImageURL(derivedImgKey, 64, 0, 85, claims, time.Minute)
+	// Custom endpoints (/media/v1/blobs/{key} and /media/v1/images/{key}) MUST NOT
+	// fall back to derivedBlobs.
+	derivedImgCustomURL, err := node.MediaPlane().SignedImageURL(derivedImgKey, 64, 0, 85, claims, time.Minute)
 	if err != nil {
 		t.Fatalf("SignedImageURL(derivedImg): %v", err)
 	}
-	assertFetch("derived-image-fallback", derivedImgURL, nil)
+	assertStatus("derived-image-rejected-on-custom-route", derivedImgCustomURL, http.StatusNotFound)
 
-	// 5. Deleting disposable derived blobs leaves custom curated assets intact and servable.
-	if err := derivedBlobs.Delete(ctx, derivedSubKey); err != nil {
-		t.Fatalf("derivedBlobs.Delete: %v", err)
-	}
-	resp, err := client.Get(srv.URL + derivedSubURL)
+	derivedSubCustomURL, err := node.MediaPlane().SignedBlobURL(derivedSubKey, claims, time.Minute)
 	if err != nil {
-		t.Fatalf("GET deleted derivedSub: %v", err)
+		t.Fatalf("SignedBlobURL(derivedSub): %v", err)
 	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusNotFound {
-		t.Fatalf("GET deleted derivedSub status = %d, want 404", resp.StatusCode)
+	assertStatus("derived-sub-rejected-on-custom-route", derivedSubCustomURL, http.StatusNotFound)
+
+	// Derived artifacts (sidecar subtitle, trickplay.bif, extracted embedded ASS
+	// subtitle, embedded font) MUST be served strictly from derivedBlobs without
+	// ever touching customBlobs.
+	assetTok, _, err := node.MediaPlane().MintAssetTicket(ticket.Claims{
+		UserID:        adminUser.ID,
+		SessionID:     1,
+		AuthGen:       adminUser.AuthGen,
+		AssetID:       501,
+		MediaRevision: 1,
+	}, time.Minute)
+	if err != nil {
+		t.Fatalf("MintAssetTicket: %v", err)
 	}
-	assertFetch("custom-poster-survives-derived-wipe", posterBlobURL, posterPNG)
+
+	customReadsBefore := customBlobs.readCalls.Load()
+
+	derivedSubURL, err := node.MediaPlane().SignedSubtitleBlobURL(ctx, derivedSubKey, true, claims, time.Minute)
+	if err != nil {
+		t.Fatalf("SignedSubtitleBlobURL(derivedSub): %v", err)
+	}
+	assertFetch("derived-sidecar-subtitle-blob", derivedSubURL, nil)
+	assertFetch("derived-trickplay-bif", "/media/v1/assets/501/trickplay.bif?ticket="+assetTok, bifPayload)
+	assertFetch("derived-embedded-sub-vtt", "/media/v1/assets/501/sub/2/sub.vtt?ticket="+assetTok, nil)
+	assertFetch("derived-embedded-font", "/media/v1/assets/501/sub/2/fonts/"+fontKey+"?ticket="+assetTok, fontPayload)
+
+	if gotDelta := customBlobs.readCalls.Load() - customReadsBefore; gotDelta != 0 {
+		t.Fatalf("derived artifact delivery touched customBlobs %d times, want 0", gotDelta)
+	}
+
+	// Ticket scope isolation: replaying a raw custom ticket with ?store=derived must fail.
+	assertStatus("custom-ticket-replayed-on-derived-store", posterBlobURL+"&store=derived", http.StatusUnauthorized)
+
+	// 5. Wiping disposable derived blobs leaves custom curated assets intact and servable.
+	for _, k := range []string{derivedSubKey, bifKey, embeddedSubKey, fontKey} {
+		if err := derivedBlobs.Delete(ctx, k); err != nil {
+			t.Fatalf("derivedBlobs.Delete(%s): %v", k, err)
+		}
+	}
+	assertStatus("deleted-derived-sub", derivedSubURL, http.StatusNotFound)
+	assertStatus("deleted-derived-bif", "/media/v1/assets/501/trickplay.bif?ticket="+assetTok, http.StatusNotFound)
+	assertFetch("custom-poster-image-survives-derived-wipe", posterImgURL, nil)
+	assertFetch("custom-poster-blob-survives-derived-wipe", posterBlobURL, posterPNG)
 	assertFetch("custom-sub-survives-derived-wipe", customSubURL, customSubBody)
 }

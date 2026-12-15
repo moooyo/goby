@@ -108,205 +108,6 @@ func TestDerivativeCachePutGetAndPruneToBudget(t *testing.T) {
 	}
 }
 
-type errStubStore struct {
-	err error
-}
-
-func (e errStubStore) Put(context.Context, io.Reader) (string, int64, error) { return "", 0, e.err }
-func (e errStubStore) Get(context.Context, string) (io.ReadCloser, int64, error) {
-	return nil, 0, e.err
-}
-func (e errStubStore) Stat(context.Context, string) (BlobInfo, error)   { return BlobInfo{}, e.err }
-func (e errStubStore) Delete(context.Context, string) error             { return e.err }
-func (e errStubStore) Walk(context.Context, func(BlobInfo) error) error { return e.err }
-
-func TestLayeredStorePutGetStatDeleteWalk(t *testing.T) {
-	ctx := context.Background()
-	primaryTime := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
-	fallbackTime := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
-
-	primary := NewMemoryStore(WithClock(func() time.Time { return primaryTime }))
-	fallback := NewMemoryStore(WithClock(func() time.Time { return fallbackTime }))
-	layered := NewLayeredStore(primary, fallback)
-
-	// Put writes only to primary, never to fallback.
-	customPayload := []byte("custom-curated-poster-bytes")
-	customKey, customSize, err := layered.Put(ctx, bytes.NewReader(customPayload))
-	if err != nil || customSize != int64(len(customPayload)) {
-		t.Fatalf("layered.Put = (%q, %d, %v)", customKey, customSize, err)
-	}
-	if _, err := primary.Stat(ctx, customKey); err != nil {
-		t.Fatalf("expected custom key in primary: %v", err)
-	}
-	if _, err := fallback.Stat(ctx, customKey); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("expected custom key absent from fallback, got %v", err)
-	}
-
-	// Put a derived-only blob directly in fallback.
-	derivedPayload := []byte("derived-subtitle-vtt")
-	derivedKey, _, err := fallback.Put(ctx, bytes.NewReader(derivedPayload))
-	if err != nil {
-		t.Fatalf("fallback.Put: %v", err)
-	}
-
-	// Put a shared duplicate key in both stores to verify primary precedence & Walk dedup.
-	sharedPayload := []byte("shared-blob-content")
-	sharedKey, _, err := primary.Put(ctx, bytes.NewReader(sharedPayload))
-	if err != nil {
-		t.Fatalf("primary.Put(shared): %v", err)
-	}
-	if _, _, err := fallback.Put(ctx, bytes.NewReader(sharedPayload)); err != nil {
-		t.Fatalf("fallback.Put(shared): %v", err)
-	}
-
-	// Get and Stat succeed for both primary-only and fallback-only keys.
-	for _, tc := range []struct {
-		name    string
-		key     string
-		want    []byte
-		wantMod time.Time
-	}{
-		{"primary", customKey, customPayload, primaryTime},
-		{"fallback", derivedKey, derivedPayload, fallbackTime},
-		{"shared-prefers-primary", sharedKey, sharedPayload, primaryTime},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			rc, sz, err := layered.Get(ctx, tc.key)
-			if err != nil || sz != int64(len(tc.want)) {
-				t.Fatalf("Get(%s) = (%d, %v)", tc.key, sz, err)
-			}
-			got, _ := io.ReadAll(rc)
-			_ = rc.Close()
-			if !bytes.Equal(got, tc.want) {
-				t.Fatalf("Get payload = %q, want %q", got, tc.want)
-			}
-			info, err := layered.Stat(ctx, tc.key)
-			if err != nil || info.Key != tc.key || info.Size != int64(len(tc.want)) || !info.ModTime.Equal(tc.wantMod) {
-				t.Fatalf("Stat(%s) = (%+v, %v), want mod=%v", tc.key, info, err, tc.wantMod)
-			}
-		})
-	}
-
-	// Missing key returns ErrNotFound; invalid key returns ErrInvalidKey.
-	missingKey := strings.Repeat("a", 64)
-	if _, _, err := layered.Get(ctx, missingKey); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("Get missing = %v, want ErrNotFound", err)
-	}
-	if _, err := layered.Stat(ctx, missingKey); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("Stat missing = %v, want ErrNotFound", err)
-	}
-	if err := layered.Delete(ctx, missingKey); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("Delete missing = %v, want ErrNotFound", err)
-	}
-	if _, _, err := layered.Get(ctx, "bad-key"); !errors.Is(err, ErrInvalidKey) {
-		t.Fatalf("Get invalid = %v, want ErrInvalidKey", err)
-	}
-	if _, err := layered.Stat(ctx, "bad-key"); !errors.Is(err, ErrInvalidKey) {
-		t.Fatalf("Stat invalid = %v, want ErrInvalidKey", err)
-	}
-	if err := layered.Delete(ctx, "bad-key"); !errors.Is(err, ErrInvalidKey) {
-		t.Fatalf("Delete invalid = %v, want ErrInvalidKey", err)
-	}
-
-	// Walk returns primary + deduplicated fallback keys (primary metadata wins on duplicates).
-	walked := make(map[string]BlobInfo)
-	var walkedCount int
-	if err := layered.Walk(ctx, func(bi BlobInfo) error {
-		walked[bi.Key] = bi
-		walkedCount++
-		return nil
-	}); err != nil {
-		t.Fatalf("Walk: %v", err)
-	}
-	if walkedCount != 3 || len(walked) != 3 {
-		t.Fatalf("Walk visited %d entries (%d unique), want 3", walkedCount, len(walked))
-	}
-	if !walked[sharedKey].ModTime.Equal(primaryTime) {
-		t.Fatalf("Walk shared ModTime = %v, want primaryTime %v", walked[sharedKey].ModTime, primaryTime)
-	}
-
-	// Walk stops early when callback returns error.
-	stopErr := errors.New("stop")
-	var earlyCount int
-	if err := layered.Walk(ctx, func(BlobInfo) error {
-		earlyCount++
-		return stopErr
-	}); !errors.Is(err, stopErr) || earlyCount != 1 {
-		t.Fatalf("Walk early stop = (%d, %v), want (1, stop)", earlyCount, err)
-	}
-	if err := layered.Walk(ctx, nil); err != nil {
-		t.Fatalf("Walk(nil) = %v", err)
-	}
-
-	// Delete removes from primary first; fallback-only key deletes from fallback.
-	if err := layered.Delete(ctx, customKey); err != nil {
-		t.Fatalf("Delete(customKey): %v", err)
-	}
-	if _, err := primary.Stat(ctx, customKey); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("customKey still in primary after Delete: %v", err)
-	}
-	if err := layered.Delete(ctx, derivedKey); err != nil {
-		t.Fatalf("Delete(derivedKey): %v", err)
-	}
-	if _, err := fallback.Stat(ctx, derivedKey); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("derivedKey still in fallback after Delete: %v", err)
-	}
-	if err := layered.Delete(ctx, derivedKey); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("second Delete(derivedKey) = %v, want ErrNotFound", err)
-	}
-
-	// Non-ErrNotFound errors from primary must not silently fall back.
-	boom := errors.New("pg connection reset")
-	brokenLayered := NewLayeredStore(errStubStore{err: boom}, fallback)
-	if _, _, err := brokenLayered.Get(ctx, sharedKey); !errors.Is(err, boom) {
-		t.Fatalf("broken Get = %v, want %v", err, boom)
-	}
-	if _, err := brokenLayered.Stat(ctx, sharedKey); !errors.Is(err, boom) {
-		t.Fatalf("broken Stat = %v, want %v", err, boom)
-	}
-	if err := brokenLayered.Delete(ctx, sharedKey); !errors.Is(err, boom) {
-		t.Fatalf("broken Delete = %v, want %v", err, boom)
-	}
-
-	// Nil primary / nil fallback / nil receiver edge cases.
-	fallbackOnly := NewLayeredStore(nil, fallback)
-	if _, _, err := fallbackOnly.Put(ctx, bytes.NewReader([]byte("x"))); err == nil {
-		t.Fatal("expected error on Put with nil primary")
-	}
-	if rc, _, err := fallbackOnly.Get(ctx, sharedKey); err != nil {
-		t.Fatalf("fallbackOnly.Get: %v", err)
-	} else {
-		_ = rc.Close()
-	}
-	if _, err := fallbackOnly.Stat(ctx, sharedKey); err != nil {
-		t.Fatalf("fallbackOnly.Stat: %v", err)
-	}
-	var fbKeys []string
-	if err := fallbackOnly.Walk(ctx, func(bi BlobInfo) error {
-		fbKeys = append(fbKeys, bi.Key)
-		return nil
-	}); err != nil || len(fbKeys) != 1 || fbKeys[0] != sharedKey {
-		t.Fatalf("fallbackOnly.Walk = (%v, %v)", fbKeys, err)
-	}
-
-	var nilLayered *LayeredStore
-	if _, _, err := nilLayered.Put(ctx, bytes.NewReader([]byte("x"))); err == nil {
-		t.Fatal("nilLayered.Put should error")
-	}
-	if _, _, err := nilLayered.Get(ctx, sharedKey); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("nilLayered.Get = %v, want ErrNotFound", err)
-	}
-	if _, err := nilLayered.Stat(ctx, sharedKey); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("nilLayered.Stat = %v, want ErrNotFound", err)
-	}
-	if err := nilLayered.Delete(ctx, sharedKey); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("nilLayered.Delete = %v, want ErrNotFound", err)
-	}
-	if err := nilLayered.Walk(ctx, func(BlobInfo) error { return nil }); err != nil {
-		t.Fatalf("nilLayered.Walk = %v", err)
-	}
-}
-
 func TestPGCustomBlobStoreEdgeCases(t *testing.T) {
 	ctx := context.Background()
 	canceledCtx, cancel := context.WithCancel(ctx)
@@ -391,7 +192,7 @@ func TestPGCustomBlobStoreEdgeCases(t *testing.T) {
 
 func TestBuildStoresNilPool(t *testing.T) {
 	ctx := context.Background()
-	custom, derived, reader, err := BuildStores(StoreConfig{BlobDir: t.TempDir()}, nil)
+	custom, derived, err := BuildStores(StoreConfig{BlobDir: t.TempDir()}, nil)
 	if err != nil {
 		t.Fatalf("BuildStores(nil pool): %v", err)
 	}
@@ -404,16 +205,16 @@ func TestBuildStoresNilPool(t *testing.T) {
 		t.Fatalf("derived.Put: %v", err)
 	}
 	var keys []string
-	if err := reader.Walk(ctx, func(bi BlobInfo) error {
+	if err := derived.Walk(ctx, func(bi BlobInfo) error {
 		keys = append(keys, bi.Key)
 		return nil
 	}); err != nil {
-		t.Fatalf("reader.Walk: %v", err)
+		t.Fatalf("derived.Walk: %v", err)
 	}
 	sort.Strings(keys)
 	want := []string{key1, key2}
 	sort.Strings(want)
 	if len(keys) != 2 || keys[0] != want[0] || keys[1] != want[1] {
-		t.Fatalf("reader.Walk keys = %v, want %v", keys, want)
+		t.Fatalf("derived.Walk keys = %v, want %v", keys, want)
 	}
 }

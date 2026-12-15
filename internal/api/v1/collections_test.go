@@ -113,7 +113,7 @@ func setupCollectionsAPITestEnv(t *testing.T) *collectionsAPITestEnv {
 		Signer:      signer,
 		Revocations: idSvc.RevocationCache(),
 		Segments:    ring,
-		Blobs:       blobStore,
+		CustomBlobs: blobStore,
 		Now:         nowFn,
 	})
 	if err != nil {

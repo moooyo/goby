@@ -288,8 +288,8 @@ func TestSchedulerTranscodeAdapterSpecDemuxAndBurnSubtitle(t *testing.T) {
 	defer func() { _ = sched.Close() }()
 
 	adapter := mediaplane.NewTranscodeAdapter(mediaplane.TranscodeAdapterConfig{
-		Scheduler: sched,
-		Blobs:     memBlobs,
+		Scheduler:    sched,
+		DerivedBlobs: memBlobs,
 	})
 
 	// 1. Widescreen TranscodeSpec + DemuxWindowReader propagates exact dimensions and DemuxRemapped.
@@ -397,8 +397,8 @@ func TestSchedulerTranscodeAdapterSpecDemuxAndBurnSubtitle(t *testing.T) {
 	defer func() { _ = memBackend.Close() }()
 
 	adapterWithRange := mediaplane.NewTranscodeAdapter(mediaplane.TranscodeAdapterConfig{
-		Scheduler: sched,
-		Blobs:     memBlobs,
+		Scheduler:    sched,
+		DerivedBlobs: memBlobs,
 	})
 
 	hdrPgsProfile := playback.EncodeProfileToken(playback.ProfileSpec{
