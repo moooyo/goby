@@ -277,8 +277,7 @@ dependencies = [
 name = "goby-search"
 version = "0.1.0"
 dependencies = [
- "serde",
- "serde_json",
+ "crossbeam-channel",
  "tantivy",
  "unicode-normalization",
 ]

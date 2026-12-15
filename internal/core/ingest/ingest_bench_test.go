@@ -111,13 +111,16 @@ func (b *benchStorageBackend) OpenReaderAt(_ context.Context, _ string) (storage
 
 func (b *benchStorageBackend) Close() error { return nil }
 
-// benchNoopRepo implements Repository, RelocationRepository, SidecarDigestRepository,
-// and JobSyncRepository with minimal overhead to isolate Scanner CPU/memory costs.
+// benchNoopRepo implements Repository with minimal overhead to isolate Scanner CPU/memory costs.
 type benchNoopRepo struct {
 	sortedExisting []ExistingAsset
 	byPath         map[string]ExistingAsset
 	cursor         string
 	nextID         atomic.Int64
+}
+
+func (r *benchNoopRepo) HasAnyAssets(_ context.Context, _ int64) (bool, error) {
+	return len(r.sortedExisting) > 0 || len(r.byPath) > 0, nil
 }
 
 func (r *benchNoopRepo) UpsertBatch(_ context.Context, _ int64, batch IngestBatch) ([]UpsertedRecord, error) {
@@ -139,8 +142,33 @@ func (r *benchNoopRepo) UpsertBatch(_ context.Context, _ int64, batch IngestBatc
 	return recs, nil
 }
 
+func (r *benchNoopRepo) UpsertBatchWithQueue(
+	ctx context.Context,
+	libraryID int64,
+	batch IngestBatch,
+	queue jobs.Queue,
+	buildJobs func(records []UpsertedRecord) []jobs.EnqueueRequest,
+) ([]UpsertedRecord, int, error) {
+	recs, err := r.UpsertBatch(ctx, libraryID, batch)
+	if err != nil {
+		return nil, 0, err
+	}
+	var inserted int
+	if buildJobs != nil && queue != nil {
+		reqs := buildJobs(recs)
+		if be, ok := queue.(jobs.BatchEnqueuer); ok {
+			inserted, err = be.EnqueueBatch(ctx, reqs)
+		}
+	}
+	return recs, inserted, err
+}
+
 func (r *benchNoopRepo) MarkMissing(_ context.Context, _ int64, relPaths []string) (int, error) {
 	return len(relPaths), nil
+}
+
+func (r *benchNoopRepo) LoadRelocationCandidates(_ context.Context, _ int64, _ []FingerprintSizeKey) ([]ExistingAsset, error) {
+	return nil, nil
 }
 
 func (r *benchNoopRepo) RelocateAssets(_ context.Context, _ int64, moves []RelocateRequest) ([]UpsertedRecord, error) {
@@ -155,8 +183,34 @@ func (r *benchNoopRepo) UpdateSidecarDigests(_ context.Context, _ int64, _ []Sid
 	return nil
 }
 
-func (r *benchNoopRepo) MarkJobsSynced(_ context.Context, _ int64, _ []JobSyncAck) error {
-	return nil
+func (r *benchNoopRepo) UpdateSidecarDigestsWithQueue(
+	ctx context.Context,
+	_ int64,
+	_ []SidecarDigestUpdate,
+	queue jobs.Queue,
+	reqs []jobs.EnqueueRequest,
+) (int, error) {
+	if len(reqs) == 0 || queue == nil {
+		return 0, nil
+	}
+	if be, ok := queue.(jobs.BatchEnqueuer); ok {
+		return be.EnqueueBatch(ctx, reqs)
+	}
+	return 0, nil
+}
+
+func (r *benchNoopRepo) LoadActiveAssetsPage(ctx context.Context, libraryID int64, afterRelPath string, limit int) (ActiveAssetPage, error) {
+	page, err := r.LoadExistingAssetsPage(ctx, libraryID, "", afterRelPath, limit)
+	if err != nil {
+		return ActiveAssetPage{}, err
+	}
+	out := make([]ActiveAssetRef, 0, len(page.Assets))
+	for _, a := range page.Assets {
+		if isAssetActive(a.Status) {
+			out = append(out, ActiveAssetRef{AssetID: a.AssetID, RelPath: a.RelPath})
+		}
+	}
+	return ActiveAssetPage{Assets: out, NextCursor: page.NextCursor, Done: page.Done}, nil
 }
 
 func newBenchPagedRepo(captured map[string]ExistingAsset) *benchNoopRepo {
@@ -342,7 +396,6 @@ func (r *benchCapturingRepo) UpsertBatch(_ context.Context, _ int64, batch Inges
 			MtimeNS:       a.MtimeNS,
 			ETag:          a.ETag,
 			MediaRevision: 1,
-			JobsRevision:  1,
 			Fingerprint:   a.Fingerprint,
 			Status:        "active",
 			SidecarDigest: a.SidecarDigest,

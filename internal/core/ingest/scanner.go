@@ -44,7 +44,6 @@ type ExistingAsset struct {
 	MtimeNS       int64
 	ETag          string
 	MediaRevision int32
-	JobsRevision  int32
 	Fingerprint   string
 	Status        string
 	SidecarDigest string
@@ -73,7 +72,7 @@ type ScannedAsset struct {
 type IngestBatch struct {
 	Assets       []ScannedAsset
 	MissingPaths []string
-	// LibraryWasEmpty indicates that the caller verified via LibraryPresenceRepository
+	// LibraryWasEmpty indicates that the caller verified via Repository.HasAnyAssets
 	// (without excluding status='missing' rows with empty fingerprints) that the
 	// library had zero persisted media_assets rows before the scan started.
 	// Only when true may PGRepository skip in-transaction FOR UPDATE binding lookups.
@@ -93,13 +92,6 @@ type UpsertedRecord struct {
 	EpisodeNumber int
 }
 
-// Repository defines the persistence boundary for fast read-only media ingest.
-type Repository interface {
-	PagedAssetRepository
-	UpsertBatch(ctx context.Context, libraryID int64, batch IngestBatch) ([]UpsertedRecord, error)
-	MarkMissing(ctx context.Context, libraryID int64, relPaths []string) (int, error)
-}
-
 // RelocateRequest describes an in-place path, mtime, validator, and source key
 // update for an existing media asset whose partial content fingerprint matched
 // a moved or renamed file.
@@ -111,23 +103,11 @@ type RelocateRequest struct {
 	SourceKey  string
 }
 
-// RelocationRepository is an optional Repository extension that preserves
-// media_assets primary keys (and attached subtitles, fonts, markers, and
-// segment cache entries) when files are moved or renamed.
-type RelocationRepository interface {
-	RelocateAssets(ctx context.Context, libraryID int64, moves []RelocateRequest) ([]UpsertedRecord, error)
-}
-
 // FingerprintSizeKey identifies a move/rename candidate by partial content
 // fingerprint and exact file size.
 type FingerprintSizeKey struct {
 	Fingerprint string
 	FileSize    int64
-}
-
-// ScopedAssetRepository resolves cross-directory move candidates in batches.
-type ScopedAssetRepository interface {
-	LoadRelocationCandidates(ctx context.Context, libraryID int64, keys []FingerprintSizeKey) ([]ExistingAsset, error)
 }
 
 // ExistingAssetPage holds one keyset-paginated slice of persisted assets ordered
@@ -136,27 +116,6 @@ type ExistingAssetPage struct {
 	Assets     []ExistingAsset
 	NextCursor string
 	Done       bool
-}
-
-// PagedAssetRepository streams persisted library assets in bounded keyset pages
-// ordered by rel_path COLLATE "C", eliminating full-library existing-asset maps
-// on large library scans.
-type PagedAssetRepository interface {
-	LoadExistingAssetsPage(ctx context.Context, libraryID int64, prefix, afterRelPath string, limit int) (ExistingAssetPage, error)
-}
-
-// BatchPathAssetRepository is an optional Repository extension that fetches
-// persisted assets for an arbitrary batch of discovered relative paths in one
-// indexed query regardless of directory walk order.
-type BatchPathAssetRepository interface {
-	LoadExistingAssetsByPaths(ctx context.Context, libraryID int64, relPaths []string) (map[string]ExistingAsset, error)
-}
-
-// LibraryPresenceRepository is an optional Repository extension that checks
-// whether a library contains any persisted media_assets row at all (including
-// status='missing' rows with empty fingerprints) in one indexed probe.
-type LibraryPresenceRepository interface {
-	HasAnyAssets(ctx context.Context, libraryID int64) (bool, error)
 }
 
 // ActiveAssetRef carries the minimal identifier pair required for EOF absence
@@ -173,40 +132,6 @@ type ActiveAssetPage struct {
 	Done       bool
 }
 
-// ActiveAssetPageRepository is an optional Repository extension that streams
-// only (id, rel_path) for active assets without joining media_versions during
-// the EOF absence sweep.
-type ActiveAssetPageRepository interface {
-	LoadActiveAssetsPage(ctx context.Context, libraryID int64, afterRelPath string, limit int) (ActiveAssetPage, error)
-}
-
-// JobSyncAck records that all required background jobs for AssetID at
-// MediaRevision have been durably registered.
-type JobSyncAck struct {
-	AssetID       int64
-	MediaRevision int32
-}
-
-// JobSyncRepository is an optional Repository extension that records when
-// derived jobs for an asset revision have been durably registered so ordinary
-// rescans automatically recover missed jobs after non-transactional queue failures.
-type JobSyncRepository interface {
-	MarkJobsSynced(ctx context.Context, libraryID int64, acks []JobSyncAck) error
-}
-
-// AtomicJobRepository is an optional Repository extension that commits catalog
-// upserts and derived job registration in one PostgreSQL transaction whenever
-// queue implements jobs.TxBatchEnqueuer.
-type AtomicJobRepository interface {
-	UpsertBatchWithQueue(
-		ctx context.Context,
-		libraryID int64,
-		batch IngestBatch,
-		queue jobs.Queue,
-		buildJobs func(records []UpsertedRecord) []jobs.EnqueueRequest,
-	) ([]UpsertedRecord, int, error)
-}
-
 // SidecarDigestUpdate carries the new deterministic sidecar digest for an
 // unchanged media asset whose sidecars were newly discovered or modified.
 type SidecarDigestUpdate struct {
@@ -214,16 +139,26 @@ type SidecarDigestUpdate struct {
 	SidecarDigest string
 }
 
-// SidecarDigestRepository is an optional Repository extension that persists
-// updated sidecar digests on media_assets so subsequent rescans with unchanged
-// sidecars enqueue zero duplicate jobs.
-type SidecarDigestRepository interface {
+// Repository defines the cohesive persistence boundary for fast read-only media
+// ingest, keyset enumeration, relocation, transactional job enqueueing, and
+// deterministic sidecar digest tracking.
+type Repository interface {
+	HasAnyAssets(ctx context.Context, libraryID int64) (bool, error)
+	LoadExistingAssetsPage(ctx context.Context, libraryID int64, prefix, afterRelPath string, limit int) (ExistingAssetPage, error)
+	LoadExistingAssetsByPaths(ctx context.Context, libraryID int64, relPaths []string) (map[string]ExistingAsset, error)
+	LoadActiveAssetsPage(ctx context.Context, libraryID int64, afterRelPath string, limit int) (ActiveAssetPage, error)
+	LoadRelocationCandidates(ctx context.Context, libraryID int64, keys []FingerprintSizeKey) ([]ExistingAsset, error)
+	RelocateAssets(ctx context.Context, libraryID int64, moves []RelocateRequest) ([]UpsertedRecord, error)
+	UpsertBatch(ctx context.Context, libraryID int64, batch IngestBatch) ([]UpsertedRecord, error)
+	UpsertBatchWithQueue(
+		ctx context.Context,
+		libraryID int64,
+		batch IngestBatch,
+		queue jobs.Queue,
+		buildJobs func(records []UpsertedRecord) []jobs.EnqueueRequest,
+	) ([]UpsertedRecord, int, error)
+	MarkMissing(ctx context.Context, libraryID int64, relPaths []string) (int, error)
 	UpdateSidecarDigests(ctx context.Context, libraryID int64, updates []SidecarDigestUpdate) error
-}
-
-// AtomicSidecarDigestRepository is an optional Repository extension that updates
-// sidecar digests and enqueues sidecar jobs in the same PostgreSQL transaction.
-type AtomicSidecarDigestRepository interface {
 	UpdateSidecarDigestsWithQueue(
 		ctx context.Context,
 		libraryID int64,
@@ -306,6 +241,22 @@ type ProbeMediaPayload struct {
 	MediaRevision int32  `json:"media_revision"`
 }
 
+// AssetLocalIngestPayload is the coalesced local-disk job payload enqueued for
+// jobs.KindAssetLocalIngest. It executes container probing, embedded + sidecar
+// subtitle/font extraction, chapter/marker detection, and local sidecar NFO and
+// artwork import within a single job claim and disk wake-up window.
+type AssetLocalIngestPayload struct {
+	LibraryID             int64                   `json:"library_id"`
+	AssetID               int64                   `json:"asset_id"`
+	ItemID                int64                   `json:"item_id,omitempty"`
+	RelPath               string                  `json:"rel_path"`
+	MediaRevision         int32                   `json:"media_revision"`
+	NeedsProbe            bool                    `json:"needs_probe,omitempty"`
+	EmbeddedStreamIndices []int                   `json:"embedded_stream_indices,omitempty"`
+	SidecarSubtitles      []string                `json:"sidecar_subtitles,omitempty"`
+	SidecarItems          []MetadataImportPayload `json:"sidecar_items,omitempty"`
+}
+
 // ScannerConfig tunes worker concurrency, transaction batch size, and Walk pagination.
 type ScannerConfig struct {
 	Workers      int
@@ -315,7 +266,7 @@ type ScannerConfig struct {
 	// reconciliation batch. Zero uses max(BatchSize*2, defaultScanPartitionSize).
 	PartitionSize int
 	// DBPageSize bounds how many media_assets rows are fetched per keyset page from
-	// ActiveAssetPageRepository or PagedAssetRepository. Zero uses defaultScanDBPageSize (4096).
+	// Repository. Zero uses defaultScanDBPageSize (4096).
 	DBPageSize int
 	// WalkWorkers overrides per-library directory/stat concurrency when the backend
 	// supports storage.DirStreamWalker or storage.FilteredStreamWalker. Zero preserves

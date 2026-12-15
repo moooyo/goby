@@ -60,36 +60,6 @@ func formatSidecarSubKey(libraryID int64, relPath, subDigest string) string {
 	return string(b)
 }
 
-type queuedJobBatch struct {
-	jobs []jobs.EnqueueRequest
-	acks []JobSyncAck
-}
-
-func collectJobSyncAcks(records []UpsertedRecord) []JobSyncAck {
-	if len(records) == 0 {
-		return nil
-	}
-	seen := make(map[int64]int, len(records))
-	acks := make([]JobSyncAck, 0, len(records))
-	for _, rec := range records {
-		if rec.AssetID <= 0 || rec.MediaRevision <= 0 {
-			continue
-		}
-		if pos, dup := seen[rec.AssetID]; dup {
-			if rec.MediaRevision > acks[pos].MediaRevision {
-				acks[pos].MediaRevision = rec.MediaRevision
-			}
-			continue
-		}
-		seen[rec.AssetID] = len(acks)
-		acks = append(acks, JobSyncAck{
-			AssetID:       rec.AssetID,
-			MediaRevision: rec.MediaRevision,
-		})
-	}
-	return acks
-}
-
 func recordTouchedItemIDs(records []UpsertedRecord, touchedItemIDs *touchedItemSet) {
 	if touchedItemIDs == nil || touchedItemIDs.overflow {
 		return
@@ -133,18 +103,12 @@ func (s *Scanner) probeAndUpsert(
 	workerCtx, cancelWorkers := context.WithCancel(ctx)
 	defer cancelWorkers()
 
-	atomicRepo, isAtomicRepo := s.repo.(AtomicJobRepository)
 	_, isTxQueue := s.queue.(jobs.TxBatchEnqueuer)
-	useAtomicJobs := s.queue != nil && isAtomicRepo && isTxQueue
-	jobSyncRepo, _ := s.repo.(JobSyncRepository)
+	useAtomicJobs := s.queue != nil && isTxQueue
 
 	taskCh := make(chan probeTask, workerCount*2)
 	resCh := make(chan probeResult, max(workerCount*4, 32))
 	flushCh := make(chan []ScannedAsset, 4)
-	var jobCh chan queuedJobBatch
-	if s.queue != nil && !useAtomicJobs {
-		jobCh = make(chan queuedJobBatch, 4)
-	}
 
 	var wg sync.WaitGroup
 	for i := 0; i < workerCount; i++ {
@@ -165,41 +129,9 @@ func (s *Scanner) probeAndUpsert(
 		}()
 	}
 
-	// Stage 3 (non-atomic fallback only): Dedicated async job-enqueuer goroutine.
-	// Marks assets synced only after enqueueJobs succeeds so any queue failure leaves
-	// jobs_revision < media_revision for automatic recovery on the next ordinary rescan.
-	var (
-		jobErr error
-		jobWG  sync.WaitGroup
-	)
-	if jobCh != nil {
-		jobWG.Add(1)
-		go func() {
-			defer jobWG.Done()
-			for pending := range jobCh {
-				if jobErr != nil {
-					continue
-				}
-				if len(pending.jobs) > 0 {
-					if err := s.enqueueJobs(ctx, target.LibraryID, pending.jobs, stats); err != nil {
-						jobErr = err
-						cancelWorkers()
-						continue
-					}
-				}
-				if jobSyncRepo != nil && len(pending.acks) > 0 {
-					if err := jobSyncRepo.MarkJobsSynced(ctx, target.LibraryID, pending.acks); err != nil {
-						jobErr = fmt.Errorf("ingest: mark jobs synced for library %d: %w", target.LibraryID, err)
-						cancelWorkers()
-					}
-				}
-			}
-		}()
-	}
-
 	// Stage 2: Dedicated DB flusher goroutine overlaps PostgreSQL MVCC commits with
-	// Stage 1 disk/container probing. When both repository and queue support atomic
-	// transactional enqueue, catalog rows and derived jobs commit in one transaction.
+	// Stage 1 disk/container probing. When the queue supports atomic transactional
+	// enqueue, catalog rows and derived jobs commit in one PostgreSQL transaction.
 	var (
 		flushErr error
 		flushWG  sync.WaitGroup
@@ -213,7 +145,7 @@ func (s *Scanner) probeAndUpsert(
 			}
 			if useAtomicJobs {
 				batchParents := make(map[string]struct{})
-				records, inserted, err := atomicRepo.UpsertBatchWithQueue(
+				records, inserted, err := s.repo.UpsertBatchWithQueue(
 					ctx,
 					target.LibraryID,
 					IngestBatch{Assets: batch, LibraryWasEmpty: libraryTrulyEmpty},
@@ -237,16 +169,16 @@ func (s *Scanner) probeAndUpsert(
 				continue
 			}
 
-			pendingJobs, syncAcks, err := s.upsertBatchAndBuildJobs(ctx, target.LibraryID, libraryTrulyEmpty, batch, sidecars, enqueuedParents, workHasSidecar, stats, touchedItemIDs, seenIDs)
+			pendingJobs, err := s.upsertBatchAndBuildJobs(ctx, target.LibraryID, libraryTrulyEmpty, batch, sidecars, enqueuedParents, workHasSidecar, stats, touchedItemIDs, seenIDs)
 			if err != nil {
 				flushErr = err
 				cancelWorkers()
 				continue
 			}
-			if jobCh != nil && (len(pendingJobs) > 0 || (jobSyncRepo != nil && len(syncAcks) > 0)) {
-				select {
-				case jobCh <- queuedJobBatch{jobs: pendingJobs, acks: syncAcks}:
-				case <-workerCtx.Done():
+			if len(pendingJobs) > 0 {
+				if err := s.enqueueJobs(ctx, target.LibraryID, pendingJobs, stats); err != nil {
+					flushErr = err
+					cancelWorkers()
 				}
 			}
 		}
@@ -313,18 +245,11 @@ func (s *Scanner) probeAndUpsert(
 	}
 	close(flushCh)
 	flushWG.Wait()
-	if jobCh != nil {
-		close(jobCh)
-		jobWG.Wait()
-	}
 
 	if firstErr != nil {
 		return firstErr
 	}
-	if flushErr != nil {
-		return flushErr
-	}
-	return jobErr
+	return flushErr
 }
 
 func (s *Scanner) probeOne(ctx context.Context, target LibraryTarget, task probeTask) probeResult {
@@ -414,21 +339,21 @@ func (s *Scanner) upsertBatchAndBuildJobs(
 	stats *ScanStats,
 	touchedItemIDs *touchedItemSet,
 	seenIDs *seenIDSet,
-) ([]jobs.EnqueueRequest, []JobSyncAck, error) {
+) ([]jobs.EnqueueRequest, error) {
 	if len(assets) == 0 {
-		return nil, nil, nil
+		return nil, nil
 	}
 
 	records, err := s.repo.UpsertBatch(ctx, libraryID, IngestBatch{Assets: assets, LibraryWasEmpty: libraryTrulyEmpty})
 	if err != nil {
-		return nil, nil, fmt.Errorf("ingest: upsert batch for library %d: %w", libraryID, err)
+		return nil, fmt.Errorf("ingest: upsert batch for library %d: %w", libraryID, err)
 	}
 	stats.Upserted += len(assets)
 	recordTouchedItemIDs(records, touchedItemIDs)
 	recordSeenAssetIDs(records, seenIDs)
 
 	if s.queue == nil {
-		return nil, nil, nil
+		return nil, nil
 	}
 
 	batchParents := make(map[string]struct{})
@@ -436,7 +361,7 @@ func (s *Scanner) upsertBatchAndBuildJobs(
 	for k := range batchParents {
 		enqueuedParents[k] = struct{}{}
 	}
-	return pendingJobs, collectJobSyncAcks(records), nil
+	return pendingJobs, nil
 }
 
 func (s *Scanner) buildBatchJobs(
@@ -552,8 +477,11 @@ func (s *Scanner) buildBatchJobs(
 			}
 		}
 
-		// Enqueue asynchronous metadata import (deduplicated per canonical work,
-		// emitting one job per covered episode for multi-episode files).
+		// Partition per-work metadata work: local NFO/artwork sidecars coalesce into
+		// the asset's single KindAssetLocalIngest job (1 disk wake-up), while pure
+		// online TMDB scraping remains an independent KindMetadataScrape job.
+		hasLocalSidecars := len(asset.SidecarMetadata) > 0 || len(asset.SidecarPosters) > 0 || len(asset.SidecarBackdrops) > 0
+		var sidecarItems []MetadataImportPayload
 		for _, rec := range recs {
 			canonicalKey := rec.CanonicalKey
 			if canonicalKey == "" {
@@ -563,18 +491,8 @@ func (s *Scanner) buildBatchJobs(
 			if epNum <= 0 {
 				epNum = asset.Parsed.EpisodeNumber
 			}
-			metaKey := formatWorkResourceKey(libraryID, canonicalKey)
-			hasLocalSidecars := len(asset.SidecarMetadata) > 0 || len(asset.SidecarPosters) > 0 || len(asset.SidecarBackdrops) > 0
-			if !hasLocalSidecars && workHasSidecar[canonicalKey] {
-				// Another version/part of this canonical work has local sidecars and
-				// will enqueue KindSidecarImport; skip redundant KindMetadataScrape.
-				continue
-			}
-			pendingJobs = append(pendingJobs, jobs.EnqueueRequest{
-				Kind:        metadataJobKindForHints(asset.SidecarMetadata, asset.SidecarPosters, asset.SidecarBackdrops),
-				ResourceKey: metaKey,
-				Priority:    priorityMetadataImport,
-				Payload: MetadataImportPayload{
+			if hasLocalSidecars {
+				sidecarItems = append(sidecarItems, MetadataImportPayload{
 					LibraryID:         libraryID,
 					ItemID:            rec.ItemID,
 					CanonicalKey:      canonicalKey,
@@ -589,14 +507,37 @@ func (s *Scanner) buildBatchJobs(
 					ReleaseYear:       int(asset.Parsed.ReleaseYear),
 					SeasonNumber:      asset.Parsed.SeasonNumber,
 					EpisodeNumber:     epNum,
+				})
+				continue
+			}
+			if workHasSidecar[canonicalKey] {
+				// Another version/part of this canonical work has local sidecars and
+				// will import them via KindAssetLocalIngest; skip redundant KindMetadataScrape.
+				continue
+			}
+			metaKey := formatWorkResourceKey(libraryID, canonicalKey)
+			pendingJobs = append(pendingJobs, jobs.EnqueueRequest{
+				Kind:        jobs.KindMetadataScrape,
+				ResourceKey: metaKey,
+				Priority:    priorityMetadataImport,
+				Payload: MetadataImportPayload{
+					LibraryID:         libraryID,
+					ItemID:            rec.ItemID,
+					CanonicalKey:      canonicalKey,
+					Kind:              asset.Parsed.Kind,
+					RelPath:           asset.RelPath,
+					SidecarHintsKnown: true,
+					ExternalIDs:       asset.Parsed.ExternalIDs,
+					SeriesTitle:       asset.Parsed.SeriesTitle,
+					ReleaseYear:       int(asset.Parsed.ReleaseYear),
+					SeasonNumber:      asset.Parsed.SeasonNumber,
+					EpisodeNumber:     epNum,
 				},
 			})
 		}
 
-		// Enqueue low-priority subtitle extraction once per physical asset revision
-		// when embedded or sidecar subtitles exist. Embedded Matroska PGS tracks are
-		// streamed on-demand per 60s window via goby.idx.v2 without scanning full
-		// 60 GiB Blu-ray files.
+		// Collect embedded subtitle stream indices (from inline SyncProbe) excluding
+		// Matroska PGS tracks, which stream on-demand via goby.idx.v2.
 		isMKV := isMKVAssetContainer(asset.Facts.Container, asset.RelPath)
 		var embeddedSubIndices []int
 		for _, st := range asset.Facts.Streams {
@@ -607,37 +548,33 @@ func (s *Scanner) buildBatchJobs(
 				embeddedSubIndices = append(embeddedSubIndices, st.Index)
 			}
 		}
-		if len(embeddedSubIndices) > 0 || len(asset.SidecarSubtitles) > 0 {
-			subKey := formatAssetRevKey(libraryID, primaryRec.AssetID, asset.RelPath, rev)
+
+		// Coalesce all local-disk work for this physical asset revision (Rust probe,
+		// embedded + sidecar subtitle/font extraction, chapter/marker analysis, and
+		// local NFO/artwork import) into ONE KindAssetLocalIngest job claim.
+		needsProbe := asset.Facts.ProbeSource == probe.SourcePending
+		if needsProbe || len(embeddedSubIndices) > 0 || len(asset.SidecarSubtitles) > 0 || len(sidecarItems) > 0 {
+			prio := priorityProbeMedia
+			if len(sidecarItems) > 0 {
+				prio = priorityMetadataImport
+			} else if len(embeddedSubIndices) > 0 || len(asset.SidecarSubtitles) > 0 {
+				prio = prioritySubtitleExtract
+			}
+			assetKey := formatAssetRevKey(libraryID, primaryRec.AssetID, asset.RelPath, rev)
 			pendingJobs = append(pendingJobs, jobs.EnqueueRequest{
-				Kind:        jobs.KindSubtitleExtract,
-				ResourceKey: subKey,
-				Priority:    prioritySubtitleExtract,
-				Payload: SubtitleExtractPayload{
+				Kind:        jobs.KindAssetLocalIngest,
+				ResourceKey: assetKey,
+				Priority:    prio,
+				Payload: AssetLocalIngestPayload{
 					LibraryID:             libraryID,
-					ItemID:                primaryRec.ItemID,
 					AssetID:               primaryRec.AssetID,
+					ItemID:                primaryRec.ItemID,
 					RelPath:               asset.RelPath,
 					MediaRevision:         rev,
+					NeedsProbe:            needsProbe,
 					EmbeddedStreamIndices: embeddedSubIndices,
 					SidecarSubtitles:      asset.SidecarSubtitles,
-				},
-			})
-		}
-
-		// Enqueue Phase 2 authoritative Rust media probe (plus inline embedded
-		// subtitle extraction and chapter/marker detection) once per physical asset revision.
-		if asset.Facts.ProbeSource == probe.SourcePending {
-			probeKey := formatAssetRevKey(libraryID, primaryRec.AssetID, asset.RelPath, rev)
-			pendingJobs = append(pendingJobs, jobs.EnqueueRequest{
-				Kind:        jobs.KindProbeMedia,
-				ResourceKey: probeKey,
-				Priority:    priorityProbeMedia,
-				Payload: ProbeMediaPayload{
-					LibraryID:     libraryID,
-					AssetID:       primaryRec.AssetID,
-					RelPath:       asset.RelPath,
-					MediaRevision: rev,
+					SidecarItems:          sidecarItems,
 				},
 			})
 		}

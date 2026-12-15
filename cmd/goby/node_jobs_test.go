@@ -423,8 +423,28 @@ type stubIngestRepoForJobTest struct {
 	nextID int64
 }
 
+func (r *stubIngestRepoForJobTest) HasAnyAssets(context.Context, int64) (bool, error) {
+	return false, nil
+}
+
 func (r *stubIngestRepoForJobTest) LoadExistingAssetsPage(context.Context, int64, string, string, int) (ingest.ExistingAssetPage, error) {
 	return ingest.ExistingAssetPage{Done: true}, nil
+}
+
+func (r *stubIngestRepoForJobTest) LoadExistingAssetsByPaths(context.Context, int64, []string) (map[string]ingest.ExistingAsset, error) {
+	return nil, nil
+}
+
+func (r *stubIngestRepoForJobTest) LoadActiveAssetsPage(context.Context, int64, string, int) (ingest.ActiveAssetPage, error) {
+	return ingest.ActiveAssetPage{Done: true}, nil
+}
+
+func (r *stubIngestRepoForJobTest) LoadRelocationCandidates(context.Context, int64, []ingest.FingerprintSizeKey) ([]ingest.ExistingAsset, error) {
+	return nil, nil
+}
+
+func (r *stubIngestRepoForJobTest) RelocateAssets(context.Context, int64, []ingest.RelocateRequest) ([]ingest.UpsertedRecord, error) {
+	return nil, nil
 }
 
 func (r *stubIngestRepoForJobTest) UpsertBatch(_ context.Context, _ int64, batch ingest.IngestBatch) ([]ingest.UpsertedRecord, error) {
@@ -442,7 +462,60 @@ func (r *stubIngestRepoForJobTest) UpsertBatch(_ context.Context, _ int64, batch
 	return out, nil
 }
 
+func (r *stubIngestRepoForJobTest) UpsertBatchWithQueue(
+	ctx context.Context,
+	libraryID int64,
+	batch ingest.IngestBatch,
+	queue jobs.Queue,
+	buildJobs func(records []ingest.UpsertedRecord) []jobs.EnqueueRequest,
+) ([]ingest.UpsertedRecord, int, error) {
+	recs, err := r.UpsertBatch(ctx, libraryID, batch)
+	if err != nil {
+		return nil, 0, err
+	}
+	if queue == nil || buildJobs == nil {
+		return recs, 0, nil
+	}
+	reqs := buildJobs(recs)
+	if len(reqs) == 0 {
+		return recs, 0, nil
+	}
+	if be, ok := queue.(jobs.BatchEnqueuer); ok {
+		inserted, err := be.EnqueueBatch(ctx, reqs)
+		return recs, inserted, err
+	}
+	inserted := 0
+	for _, req := range reqs {
+		if _, ok, err := queue.Enqueue(ctx, req); err != nil {
+			return recs, inserted, err
+		} else if ok {
+			inserted++
+		}
+	}
+	return recs, inserted, nil
+}
+
 func (r *stubIngestRepoForJobTest) MarkMissing(context.Context, int64, []string) (int, error) {
+	return 0, nil
+}
+
+func (r *stubIngestRepoForJobTest) UpdateSidecarDigests(context.Context, int64, []ingest.SidecarDigestUpdate) error {
+	return nil
+}
+
+func (r *stubIngestRepoForJobTest) UpdateSidecarDigestsWithQueue(
+	ctx context.Context,
+	_ int64,
+	_ []ingest.SidecarDigestUpdate,
+	queue jobs.Queue,
+	reqs []jobs.EnqueueRequest,
+) (int, error) {
+	if len(reqs) == 0 || queue == nil {
+		return 0, nil
+	}
+	if be, ok := queue.(jobs.BatchEnqueuer); ok {
+		return be.EnqueueBatch(ctx, reqs)
+	}
 	return 0, nil
 }
 

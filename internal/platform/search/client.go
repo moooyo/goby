@@ -3,7 +3,6 @@ package search
 import (
 	"bufio"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -86,7 +85,8 @@ type Config struct {
 
 type queryKey struct {
 	generation, revision uint64
-	op, query            string
+	op                   uint8
+	query                string
 }
 
 type callResult struct {
@@ -199,7 +199,7 @@ func (c *Client) Start(ctx context.Context) error {
 
 	helloCtx, helloCancel := context.WithTimeout(ctx, c.cfg.StartupTimeout)
 	defer helloCancel()
-	resp, err := c.call(helloCtx, wireRequest{Op: "hello"})
+	resp, err := c.call(helloCtx, wireRequest{Op: opHello})
 	if err != nil {
 		c.lifeMu.Lock()
 		c.killLocked()
@@ -390,7 +390,7 @@ func (c *Client) superviseLoop(supCtx context.Context) {
 			}
 
 			helloCtx, helloCancel := context.WithTimeout(supCtx, c.cfg.StartupTimeout)
-			resp, err := c.call(helloCtx, wireRequest{Op: "hello"})
+			resp, err := c.call(helloCtx, wireRequest{Op: opHello})
 			helloCancel()
 			if err != nil || resp.SchemaVersion != SchemaVersion {
 				if err == nil {
@@ -448,86 +448,103 @@ func (c *Client) Ready() bool {
 	return c.ready.Load()
 }
 
-// Stats returns live Tantivy document and segment counts.
+// Stats returns live Tantivy document, segment counts, and the persisted atomic sync watermark.
 func (c *Client) Stats(ctx context.Context) (Stats, error) {
-	resp, err := c.call(ctx, wireRequest{Op: "stats"})
+	resp, err := c.call(ctx, wireRequest{Op: opStats})
 	if err != nil {
 		return Stats{}, err
+	}
+	var wm time.Time
+	if resp.SyncWatermarkNS > 0 {
+		wm = time.Unix(0, resp.SyncWatermarkNS).UTC()
 	}
 	return Stats{
 		SchemaVersion: resp.SchemaVersion,
 		DocCount:      resp.DocCount,
 		SegmentCount:  resp.SegmentCount,
+		SyncWatermark: wm,
 	}, nil
 }
 
-// Reset clears all indexed documents from Tantivy.
+// Reset clears all indexed documents and the persisted sync watermark from Tantivy.
 func (c *Client) Reset(ctx context.Context) error {
-	_, err := c.call(ctx, wireRequest{Op: "reset"})
+	_, err := c.call(ctx, wireRequest{Op: opReset})
 	return err
 }
 
-// UpsertBatch indexes or replaces docs in Tantivy, optionally committing immediately.
-func (c *Client) UpsertBatch(ctx context.Context, docs []Document, commit bool) error {
+// UpsertBatch indexes or replaces docs in Tantivy, optionally committing immediately
+// with an atomic commit-metadata watermark.
+func (c *Client) UpsertBatch(ctx context.Context, docs []Document, commit bool, watermark ...time.Time) error {
+	wmNS := watermarkOptNS(watermark)
 	if len(docs) == 0 {
 		if !commit {
 			return nil
 		}
-		_, err := c.call(ctx, wireRequest{Op: "commit"})
+		_, err := c.call(ctx, wireRequest{Op: opCommit, WatermarkNS: wmNS})
 		return err
 	}
 	_, err := c.call(ctx, wireRequest{
-		Op:     "upsert_batch",
-		Docs:   docs,
-		Commit: commit,
+		Op:          opUpsertBatch,
+		Docs:        docs,
+		Commit:      commit,
+		WatermarkNS: wmNS,
 	})
 	return err
 }
 
 // DeleteItems removes the specified item IDs from Tantivy.
-func (c *Client) DeleteItems(ctx context.Context, itemIDs []int64, commit bool) error {
+func (c *Client) DeleteItems(ctx context.Context, itemIDs []int64, commit bool, watermark ...time.Time) error {
 	if len(itemIDs) == 0 {
 		return nil
 	}
 	_, err := c.call(ctx, wireRequest{
-		Op:      "delete_items",
-		ItemIDs: itemIDs,
-		Commit:  commit,
+		Op:          opDeleteItems,
+		ItemIDs:     itemIDs,
+		Commit:      commit,
+		WatermarkNS: watermarkOptNS(watermark),
 	})
 	return err
 }
 
 // DeleteLibrary removes all documents belonging to libraryID from Tantivy.
-func (c *Client) DeleteLibrary(ctx context.Context, libraryID int64, commit bool) error {
+func (c *Client) DeleteLibrary(ctx context.Context, libraryID int64, commit bool, watermark ...time.Time) error {
 	if libraryID <= 0 {
 		return nil
 	}
 	_, err := c.call(ctx, wireRequest{
-		Op:        "delete_library",
-		LibraryID: libraryID,
-		Commit:    commit,
+		Op:          opDeleteLibrary,
+		LibraryID:   libraryID,
+		Commit:      commit,
+		WatermarkNS: watermarkOptNS(watermark),
 	})
 	return err
 }
 
-// Commit flushes buffered writes and reloads the Tantivy IndexReader.
-func (c *Client) Commit(ctx context.Context) error {
-	_, err := c.call(ctx, wireRequest{Op: "commit"})
+// Commit flushes buffered writes, atomically stores an optional sync watermark in
+// Tantivy's commit metadata, and reloads the Tantivy IndexReader.
+func (c *Client) Commit(ctx context.Context, watermark ...time.Time) error {
+	_, err := c.call(ctx, wireRequest{
+		Op:          opCommit,
+		WatermarkNS: watermarkOptNS(watermark),
+	})
 	return err
 }
 
-// Coalesce only simultaneous static reads. Use the exact wire query, including
-// every access filter, rather than a hash or a user ID. No result survives the
-// flight; the catalog overlays each caller's playback state independently.
-func (c *Client) readStatic(ctx context.Context, op string, query any) (wireResponse, error) {
-	payload, err := json.Marshal(query)
-	if err != nil {
-		return wireResponse{}, err
+// Coalesce only simultaneous static reads. Use the exact canonical binary query
+// payload (including every access filter) as the singleflight key and send those
+// same encoded bytes directly on the wire (zero double encoding). No result
+// survives the flight; the catalog overlays each caller's playback state independently.
+func (c *Client) searchCoalesced(ctx context.Context, q SearchQuery) (wireResponse, error) {
+	encoded := encodeSearchQuery(make([]byte, 0, 128), q)
+	key := queryKey{
+		generation: c.generation.Load(),
+		revision:   c.revision.Load(),
+		op:         opSearch,
+		query:      string(encoded),
 	}
-	key := queryKey{generation: c.generation.Load(), revision: c.revision.Load(), op: op, query: string(payload)}
 	resp, err, shared := c.reads.DoShared(ctx, key, func(work context.Context) (wireResponse, error) {
 		// Own the serialized request: a canceled caller can immediately reuse its slices.
-		return c.call(work, wireRequest{Op: op, Query: json.RawMessage(payload)})
+		return c.call(work, wireRequest{Op: opSearch, RawQuery: encoded})
 	})
 	if shared && err == nil {
 		resp.ItemIDs = slices.Clone(resp.ItemIDs)
@@ -538,7 +555,7 @@ func (c *Client) readStatic(ctx context.Context, op string, query any) (wireResp
 // Search executes full-text / CJK bigram / prefix search and returns BM25-ranked
 // item IDs from Tantivy for fresh hydration from PostgreSQL 17.
 func (c *Client) Search(ctx context.Context, q SearchQuery) ([]int64, error) {
-	resp, err := c.readStatic(ctx, "search", q)
+	resp, err := c.searchCoalesced(ctx, q)
 	if err != nil {
 		return nil, err
 	}
@@ -563,7 +580,7 @@ func (c *Client) Close(ctx context.Context) error {
 
 	if started {
 		shutCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		_, _ = c.callRaw(shutCtx, wireRequest{Op: "shutdown"})
+		_, _ = c.callRaw(shutCtx, wireRequest{Op: opShutdown})
 		cancel()
 	}
 
@@ -591,7 +608,7 @@ func (c *Client) call(ctx context.Context, req wireRequest) (wireResponse, error
 	}
 	// Even an interrupted commit may have reloaded the reader. Never let a
 	// subsequent read join a request issued before that visibility boundary.
-	if req.Commit || req.Op == "commit" || req.Op == "reset" {
+	if req.Commit || req.Op == opCommit || req.Op == opReset {
 		defer c.revision.Add(1)
 	}
 	return c.callRaw(ctx, req)
@@ -642,7 +659,7 @@ func (c *Client) callRaw(ctx context.Context, req wireRequest) (wireResponse, er
 			return wireResponse{}, res.err
 		}
 		if !res.resp.OK {
-			return wireResponse{}, fmt.Errorf("search: remote error on %s: %s", req.Op, res.resp.Error)
+			return wireResponse{}, fmt.Errorf("search: remote error on %s: %s", opName(req.Op), res.resp.Error)
 		}
 		return res.resp, nil
 	case <-ctx.Done():

@@ -3,10 +3,7 @@ package catalog
 import (
 	"context"
 	"errors"
-	"os"
-	"path/filepath"
 	"slices"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -19,6 +16,7 @@ type syncTestEngine struct {
 	indexDir      string
 	ready         bool
 	docCount      uint64
+	syncWatermark time.Time
 	resetCalls    int
 	commitCalls   int
 	statsCalls    int
@@ -73,6 +71,7 @@ func (e *syncTestEngine) Stats(context.Context) (search.Stats, error) {
 		SchemaVersion: search.SchemaVersion,
 		DocCount:      e.docCount,
 		SegmentCount:  1,
+		SyncWatermark: e.syncWatermark,
 	}, nil
 }
 
@@ -80,11 +79,12 @@ func (e *syncTestEngine) Reset(context.Context) error {
 	e.mu.Lock()
 	e.resetCalls++
 	e.docCount = 0
+	e.syncWatermark = time.Time{}
 	e.mu.Unlock()
 	return nil
 }
 
-func (e *syncTestEngine) UpsertBatch(_ context.Context, docs []search.Document, _ bool) error {
+func (e *syncTestEngine) UpsertBatch(_ context.Context, docs []search.Document, commit bool, watermark ...time.Time) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.upsertErr != nil {
@@ -94,24 +94,33 @@ func (e *syncTestEngine) UpsertBatch(_ context.Context, docs []search.Document, 
 		e.upsertedIDs = append(e.upsertedIDs, d.ItemID)
 	}
 	e.docCount += uint64(len(docs))
+	if commit && len(watermark) > 0 && !watermark[0].IsZero() {
+		e.syncWatermark = watermark[0].UTC()
+	}
 	return nil
 }
 
-func (e *syncTestEngine) DeleteItems(_ context.Context, itemIDs []int64, _ bool) error {
+func (e *syncTestEngine) DeleteItems(_ context.Context, itemIDs []int64, commit bool, watermark ...time.Time) error {
 	e.mu.Lock()
 	e.deletedItems = append(e.deletedItems, itemIDs...)
+	if commit && len(watermark) > 0 && !watermark[0].IsZero() {
+		e.syncWatermark = watermark[0].UTC()
+	}
 	e.mu.Unlock()
 	return nil
 }
 
-func (e *syncTestEngine) DeleteLibrary(_ context.Context, libraryID int64, _ bool) error {
+func (e *syncTestEngine) DeleteLibrary(_ context.Context, libraryID int64, commit bool, watermark ...time.Time) error {
 	e.mu.Lock()
 	e.deletedLibs = append(e.deletedLibs, libraryID)
+	if commit && len(watermark) > 0 && !watermark[0].IsZero() {
+		e.syncWatermark = watermark[0].UTC()
+	}
 	e.mu.Unlock()
 	return nil
 }
 
-func (e *syncTestEngine) Commit(context.Context) error {
+func (e *syncTestEngine) Commit(_ context.Context, watermark ...time.Time) error {
 	e.mu.Lock()
 	hook := e.onCommitStart
 	e.mu.Unlock()
@@ -124,7 +133,16 @@ func (e *syncTestEngine) Commit(context.Context) error {
 	if e.commitErr != nil {
 		return e.commitErr
 	}
+	if len(watermark) > 0 && !watermark[0].IsZero() {
+		e.syncWatermark = watermark[0].UTC()
+	}
 	return nil
+}
+
+func (e *syncTestEngine) getWatermark() time.Time {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.syncWatermark
 }
 
 func (e *syncTestEngine) Search(context.Context, search.SearchQuery) ([]int64, error) {
@@ -252,19 +270,6 @@ func (n *noClockSearchStore) ListActiveSearchLibraryIDs(ctx context.Context) ([]
 
 func (n *noClockSearchStore) LoadItemSummariesByIDs(ctx context.Context, access UserAccess, itemIDs []int64) ([]ItemSummary, error) {
 	return n.inner.LoadItemSummariesByIDs(ctx, access, itemIDs)
-}
-
-func readSyncTS(t *testing.T, indexDir string) time.Time {
-	t.Helper()
-	raw, err := os.ReadFile(filepath.Join(indexDir, searchTimestampFileName))
-	if err != nil {
-		t.Fatalf("read sync.ts: %v", err)
-	}
-	ts, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(string(raw)))
-	if err != nil {
-		t.Fatalf("parse sync.ts %q: %v", string(raw), err)
-	}
-	return ts.UTC()
 }
 
 func waitForCondition(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
@@ -552,12 +557,12 @@ func TestSearchSyncerRestartRecoveryIncrementalVsFullRebuild(t *testing.T) {
 		if !slices.Contains(upserted, int64(3)) || !slices.Contains(upserted, int64(4)) {
 			t.Fatalf("expected both outage sweep item 3 and queued item 4 to be indexed; got %v", upserted)
 		}
-		if gotTS := readSyncTS(t, indexDir); !gotTS.Equal(tRestart) {
-			t.Fatalf("sync.ts = %s, want PG restart time %s", gotTS, tRestart)
+		if gotTS := eng.getWatermark(); !gotTS.Equal(tRestart) {
+			t.Fatalf("commit watermark = %s, want PG restart time %s", gotTS, tRestart)
 		}
 	})
 
-	t.Run("missing sync.ts or empty index on restart triggers FullRebuild", func(t *testing.T) {
+	t.Run("missing commit watermark or empty index on restart triggers FullRebuild", func(t *testing.T) {
 		indexDir := t.TempDir()
 		t1 := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
 		eng := &syncTestEngine{indexDir: indexDir}
@@ -576,11 +581,9 @@ func TestSearchSyncerRestartRecoveryIncrementalVsFullRebuild(t *testing.T) {
 			t.Fatalf("initial CatchUp: %v", err)
 		}
 
-		// Simulate format/schema wipe by goby-search: sync.ts deleted and docCount == 0.
-		if err := os.Remove(filepath.Join(indexDir, searchTimestampFileName)); err != nil {
-			t.Fatalf("remove sync.ts: %v", err)
-		}
+		// Simulate format/schema wipe by goby-search: watermark cleared and docCount == 0.
 		eng.mu.Lock()
+		eng.syncWatermark = time.Time{}
 		eng.docCount = 0
 		eng.mu.Unlock()
 		eng.triggerRestart()
@@ -589,10 +592,10 @@ func TestSearchSyncerRestartRecoveryIncrementalVsFullRebuild(t *testing.T) {
 			t.Fatalf("FlushDirty after wipe: %v", err)
 		}
 		if eng.resetCalls != 2 || !eng.Ready() || eng.docCount != 1 {
-			t.Fatalf("expected FullRebuild after missing sync.ts: resets=%d ready=%v docs=%d", eng.resetCalls, eng.Ready(), eng.docCount)
+			t.Fatalf("expected FullRebuild after missing watermark: resets=%d ready=%v docs=%d", eng.resetCalls, eng.Ready(), eng.docCount)
 		}
 
-		// Also verify empty index (docCount == 0 even if sync.ts somehow exists) triggers FullRebuild.
+		// Also verify empty index (docCount == 0 even if watermark exists) triggers FullRebuild.
 		eng.mu.Lock()
 		eng.docCount = 0
 		eng.mu.Unlock()
@@ -653,8 +656,8 @@ func TestSearchSyncerPGClockWatermarkAndFallback(t *testing.T) {
 		if err := sy.FullRebuild(ctx); err != nil {
 			t.Fatalf("FullRebuild: %v", err)
 		}
-		if got := readSyncTS(t, indexDir); !got.Equal(pgT0) {
-			t.Fatalf("FullRebuild sync.ts = %s, want PG clock %s", got, pgT0)
+		if got := eng.getWatermark(); !got.Equal(pgT0) {
+			t.Fatalf("FullRebuild commit watermark = %s, want PG clock %s", got, pgT0)
 		}
 		if got := sy.Status().LastIndexedAt; !got.Equal(pgT0) {
 			t.Fatalf("FullRebuild LastIndexedAt = %s, want PG clock %s", got, pgT0)
@@ -672,8 +675,8 @@ func TestSearchSyncerPGClockWatermarkAndFallback(t *testing.T) {
 		if err := sy.FlushDirty(ctx); err != nil {
 			t.Fatalf("FlushDirty: %v", err)
 		}
-		if got := readSyncTS(t, indexDir); !got.Equal(pgT1) {
-			t.Fatalf("FlushDirty sync.ts = %s, want PG clock %s", got, pgT1)
+		if got := eng.getWatermark(); !got.Equal(pgT1) {
+			t.Fatalf("FlushDirty commit watermark = %s, want PG clock %s", got, pgT1)
 		}
 
 		// Item 3 updated in PG 5s before pgT1 (within the 10s overlap window).
@@ -701,8 +704,8 @@ func TestSearchSyncerPGClockWatermarkAndFallback(t *testing.T) {
 		if !has3 {
 			t.Fatalf("SweepUpdated missed item 3 in PG clock domain; upserted=%v", eng.upsertedIDs)
 		}
-		if got := readSyncTS(t, indexDir); !got.Equal(pgT2) {
-			t.Fatalf("SweepUpdated sync.ts = %s, want PG clock %s", got, pgT2)
+		if got := eng.getWatermark(); !got.Equal(pgT2) {
+			t.Fatalf("SweepUpdated commit watermark = %s, want PG clock %s", got, pgT2)
 		}
 	})
 
@@ -724,7 +727,7 @@ func TestSearchSyncerPGClockWatermarkAndFallback(t *testing.T) {
 		if err := sy.FullRebuild(ctx); err != nil {
 			t.Fatalf("FullRebuild fallback: %v", err)
 		}
-		got := readSyncTS(t, indexDir)
+		got := eng.getWatermark()
 		after := time.Now().UTC().Add(time.Second)
 		if got.Before(before) || got.After(after) {
 			t.Fatalf("expected Go UTC fallback timestamp between %s and %s, got %s", before, after, got)
@@ -740,11 +743,8 @@ func TestSearchSyncerCatchUpRetainsNeedsSweepAndResetsLastFlushFailed(t *testing
 		t0 := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
 		t1 := t0.Add(2 * time.Minute)
 
-		// Seed persisted sync.ts and non-empty index so CatchUp takes the sweep path.
-		if err := os.WriteFile(filepath.Join(indexDir, searchTimestampFileName), []byte(t0.Format(time.RFC3339Nano)+"\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		eng := &syncTestEngine{indexDir: indexDir, docCount: 1}
+		// Seed persisted commit watermark and non-empty index so CatchUp takes the sweep path.
+		eng := &syncTestEngine{indexDir: indexDir, docCount: 1, syncWatermark: t0}
 		store := &syncTestStore{
 			pgNow: t1,
 			docsByID: map[int64]search.Document{
@@ -791,10 +791,7 @@ func TestSearchSyncerCatchUpRetainsNeedsSweepAndResetsLastFlushFailed(t *testing
 	t.Run("runFlush clears lastFlushFailed when pending work already drained", func(t *testing.T) {
 		indexDir := t.TempDir()
 		t0 := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
-		if err := os.WriteFile(filepath.Join(indexDir, searchTimestampFileName), []byte(t0.Format(time.RFC3339Nano)+"\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		eng := &syncTestEngine{indexDir: indexDir, docCount: 1}
+		eng := &syncTestEngine{indexDir: indexDir, docCount: 1, syncWatermark: t0}
 		store := &syncTestStore{
 			pgNow: t0,
 			docsByID: map[int64]search.Document{

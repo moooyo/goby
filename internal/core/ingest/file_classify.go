@@ -1,8 +1,9 @@
 package ingest
 
 import (
-	"path"
 	"strings"
+
+	"github.com/moooyo/goby/internal/kernel/sidecar"
 )
 
 type extMapping struct {
@@ -30,17 +31,7 @@ var (
 		{".opus", "opus"},
 	}
 
-	subtitleExtTable = []extMapping{
-		{".srt", "subrip"},
-		{".ass", "ass"},
-		{".ssa", "ssa"},
-		{".vtt", "webvtt"},
-		{".sup", "pgs"},
-	}
-
-	artworkExactStems  = []string{"poster", "folder", "fanart", "backdrop"}
-	artworkSuffixStems = []string{"-poster", "-backdrop", "-fanart"}
-	discFragmentDirs   = []string{"bdmv", "video_ts", "audio_ts", "certificate"}
+	discFragmentDirs = []string{"bdmv", "video_ts", "audio_ts", "certificate"}
 )
 
 func equalFoldASCII(s, lowerTarget string) bool {
@@ -124,30 +115,13 @@ func hasAnySuffixFoldASCII(s string, suffixes []string) bool {
 
 // cleanDir returns the parent directory of an already-normalized relative path
 // without invoking path.Clean.
-func cleanDir(relPath string) string {
-	if i := strings.LastIndexByte(relPath, '/'); i > 0 {
-		return relPath[:i]
-	}
-	return "."
-}
+func cleanDir(relPath string) string { return sidecar.CleanDir(relPath) }
 
 // cleanBase returns the final path element of an already-normalized relative path.
-func cleanBase(relPath string) string {
-	if i := strings.LastIndexByte(relPath, '/'); i >= 0 {
-		return relPath[i+1:]
-	}
-	return relPath
-}
+func cleanBase(relPath string) string { return sidecar.CleanBase(relPath) }
 
 // cleanExt returns the filename extension (including the leading '.') of relPath.
-func cleanExt(relPath string) string {
-	for i := len(relPath) - 1; i >= 0 && relPath[i] != '/'; i-- {
-		if relPath[i] == '.' {
-			return relPath[i:]
-		}
-	}
-	return ""
-}
+func cleanExt(relPath string) string { return sidecar.CleanExt(relPath) }
 
 func splitDirInto(dir string, dst []string) []string {
 	for {
@@ -160,52 +134,7 @@ func splitDirInto(dir string, dst []string) []string {
 	}
 }
 
-func isCleanRelPath(p string) bool {
-	n := len(p)
-	if n == 0 || p[0] == '/' || p[n-1] == '/' {
-		return false
-	}
-	if p == "." || p == ".." {
-		return false
-	}
-	segStart := 0
-	for i := 0; i < n; i++ {
-		c := p[i]
-		if c == '\\' {
-			return false
-		}
-		if c == '/' {
-			segLen := i - segStart
-			if segLen == 0 {
-				return false
-			}
-			if (segLen == 1 && p[segStart] == '.') || (segLen == 2 && p[segStart] == '.' && p[segStart+1] == '.') {
-				return false
-			}
-			segStart = i + 1
-		}
-	}
-	segLen := n - segStart
-	if (segLen == 1 && p[segStart] == '.') || (segLen == 2 && p[segStart] == '.' && p[segStart+1] == '.') {
-		return false
-	}
-	return true
-}
-
-func normalizeRelPath(p string) string {
-	if isCleanRelPath(p) {
-		return p
-	}
-	if strings.IndexByte(p, '\\') >= 0 {
-		p = strings.ReplaceAll(p, "\\", "/")
-	}
-	p = strings.TrimPrefix(p, "/")
-	cleaned := path.Clean(p)
-	if cleaned == "." {
-		return ""
-	}
-	return cleaned
-}
+func normalizeRelPath(p string) string { return sidecar.NormalizeRelPath(p) }
 
 type scanFileClass uint8
 
@@ -231,29 +160,9 @@ func audioContainerForExt(ext string) (string, bool) {
 	return lookupFoldASCII(ext, audioExtTable)
 }
 
-func subtitleCodecForExt(ext string) (string, bool) {
-	if len(ext) != 4 {
-		return "", false
-	}
-	return lookupFoldASCII(ext, subtitleExtTable)
-}
-
-func isArtworkExt(ext string) bool {
-	if len(ext) < 4 || len(ext) > 5 {
-		return false
-	}
-	return containsFoldASCII(ext, artworkExts)
-}
-
 func isAudioExt(ext string) bool {
 	_, ok := audioContainerForExt(ext)
 	return ok
-}
-
-func isArtworkStemClean(relPath string, extLen int) bool {
-	base := cleanBase(relPath)
-	stem := base[:len(base)-extLen]
-	return containsFoldASCII(stem, artworkExactStems) || hasAnySuffixFoldASCII(stem, artworkSuffixStems)
 }
 
 func isDiscFragmentClean(clean string) bool {
@@ -300,16 +209,16 @@ func classifyCleanPath(clean string) scanFileClass {
 		}
 		return scanFileMedia
 	}
-	if _, ok := subtitleCodecForExt(ext); ok {
+	switch sidecar.ClassifyClean(clean) {
+	case sidecar.KindSubtitle:
 		return scanFileSubtitle
-	}
-	if equalFoldASCII(ext, ".nfo") {
+	case sidecar.KindMetadata:
 		return scanFileMetadata
-	}
-	if isArtworkExt(ext) && isArtworkStemClean(clean, len(ext)) {
+	case sidecar.KindArtwork:
 		return scanFileArtwork
+	default:
+		return scanFileNone
 	}
-	return scanFileNone
 }
 
 // IsVideoFile reports whether relPath has a supported video container extension.
@@ -356,27 +265,14 @@ func ContainerHint(relPath string) string {
 }
 
 // IsSubtitleSidecar reports whether relPath is a recognized subtitle sidecar file.
-func IsSubtitleSidecar(relPath string) bool {
-	_, ok := subtitleCodecForExt(cleanExt(relPath))
-	return ok
-}
+func IsSubtitleSidecar(relPath string) bool { return sidecar.IsSubtitle(relPath) }
 
 // IsMetadataSidecar reports whether relPath is a recognized local .nfo metadata sidecar.
-func IsMetadataSidecar(relPath string) bool {
-	return hasSuffixFoldASCII(relPath, ".nfo")
-}
+func IsMetadataSidecar(relPath string) bool { return sidecar.IsMetadata(relPath) }
 
 // IsArtworkSidecar reports whether relPath is a recognized local artwork sidecar
 // (poster, folder, backdrop, or fanart image).
-func IsArtworkSidecar(relPath string) bool {
-	ext := cleanExt(relPath)
-	if !isArtworkExt(ext) {
-		return false
-	}
-	return isArtworkStemClean(relPath, len(ext))
-}
+func IsArtworkSidecar(relPath string) bool { return sidecar.IsArtwork(relPath) }
 
 // IsSidecarFile reports whether relPath is a subtitle, metadata, or artwork sidecar.
-func IsSidecarFile(relPath string) bool {
-	return IsSubtitleSidecar(relPath) || IsMetadataSidecar(relPath) || IsArtworkSidecar(relPath)
-}
+func IsSidecarFile(relPath string) bool { return sidecar.IsSidecar(relPath) }

@@ -72,8 +72,8 @@ func scanSearchDocument(rows pgx.Rows) (search.Document, error) {
 	return doc, nil
 }
 
-// SearchServerNow returns PostgreSQL's current UTC timestamp so search sync
-// watermarks (sync.ts) remain strictly in PostgreSQL's clock domain.
+// SearchServerNow returns PostgreSQL's current UTC timestamp so Tantivy commit
+// watermarks remain strictly in PostgreSQL's clock domain.
 func (r *PGRepository) SearchServerNow(ctx context.Context) (time.Time, error) {
 	if err := r.ensurePool(); err != nil {
 		return time.Time{}, err

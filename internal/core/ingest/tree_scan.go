@@ -6,24 +6,19 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/moooyo/goby/internal/kernel/cache"
+	"github.com/moooyo/goby/internal/kernel/sidecar"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
 const (
-	sidecarKindSubtitle uint8 = 1
-	sidecarKindMetadata uint8 = 2
-	sidecarKindArtwork  uint8 = 3
+	sidecarKindSubtitle = sidecar.KindSubtitle
+	sidecarKindMetadata = sidecar.KindMetadata
+	sidecarKindArtwork  = sidecar.KindArtwork
 
 	missingMarkBatchSize   = 2048
 	maxParentSidecarsCache = 4096
 	maxActiveDirShared     = 256
-)
-
-var (
-	parentSharedFilenames = []string{"tvshow.nfo"}
-	seriesMetaFilenames   = []string{"tvshow.nfo"}
-	seriesArtStems        = []string{"poster", "folder", "backdrop", "fanart"}
-	artworkExts           = []string{".jpg", ".jpeg", ".png", ".webp"}
 )
 
 // dirLister is a legacy single-directory listing interface retained for test
@@ -32,111 +27,8 @@ type dirLister interface {
 	ListDir(ctx context.Context, dir string) ([]storage.FileEntry, error)
 }
 
-type lruNode[K comparable, V any] struct {
-	key        K
-	val        V
-	prev, next *lruNode[K, V]
-}
-
-// boundedLRU is a single-goroutine O(1) fixed-capacity LRU cache that evicts
-// cold entries incrementally instead of cliff-clearing the entire map.
-type boundedLRU[K comparable, V any] struct {
-	cap   int
-	items map[K]*lruNode[K, V]
-	head  *lruNode[K, V] // MRU
-	tail  *lruNode[K, V] // LRU
-}
-
-func newBoundedLRU[K comparable, V any](capacity int) *boundedLRU[K, V] {
-	if capacity < 1 {
-		capacity = 1
-	}
-	return &boundedLRU[K, V]{cap: capacity}
-}
-
-func (c *boundedLRU[K, V]) Len() int {
-	if c == nil {
-		return 0
-	}
-	return len(c.items)
-}
-
-func (c *boundedLRU[K, V]) Get(key K) (V, bool) {
-	var zero V
-	if c == nil || c.items == nil {
-		return zero, false
-	}
-	n, ok := c.items[key]
-	if !ok {
-		return zero, false
-	}
-	c.moveToFront(n)
-	return n.val, true
-}
-
-func (c *boundedLRU[K, V]) Put(key K, val V) {
-	if c == nil || c.cap <= 0 {
-		return
-	}
-	if c.items == nil {
-		c.items = make(map[K]*lruNode[K, V], min(c.cap, 64))
-	}
-	if n, ok := c.items[key]; ok {
-		n.val = val
-		c.moveToFront(n)
-		return
-	}
-	if len(c.items) >= c.cap && c.tail != nil {
-		evict := c.tail
-		c.remove(evict)
-		delete(c.items, evict.key)
-		evict.key = key
-		evict.val = val
-		c.pushFront(evict)
-		c.items[key] = evict
-		return
-	}
-	n := &lruNode[K, V]{key: key, val: val}
-	c.pushFront(n)
-	c.items[key] = n
-}
-
-func (c *boundedLRU[K, V]) pushFront(n *lruNode[K, V]) {
-	n.prev = nil
-	n.next = c.head
-	if c.head != nil {
-		c.head.prev = n
-	} else {
-		c.tail = n
-	}
-	c.head = n
-}
-
-func (c *boundedLRU[K, V]) remove(n *lruNode[K, V]) {
-	if n.prev != nil {
-		n.prev.next = n.next
-	} else {
-		c.head = n.next
-	}
-	if n.next != nil {
-		n.next.prev = n.prev
-	} else {
-		c.tail = n.prev
-	}
-	n.prev = nil
-	n.next = nil
-}
-
-func (c *boundedLRU[K, V]) moveToFront(n *lruNode[K, V]) {
-	if c.head == n {
-		return
-	}
-	c.remove(n)
-	c.pushFront(n)
-}
-
 type bufferedSidecar struct {
-	kind    uint8
+	kind    sidecar.Kind
 	relPath string
 	size    int64
 	mtimeNS int64
@@ -157,51 +49,15 @@ func joinDirChild(dir, name string) string {
 }
 
 func lowerStemOfRelPath(relPath string) string {
-	base := cleanBase(relPath)
-	ext := cleanExt(base)
-	return strings.ToLower(base[:len(base)-len(ext)])
-}
-
-func isIndexedArtworkRelPath(relPath string) bool {
-	stem := lowerStemOfRelPath(relPath)
-	switch {
-	case stem == "poster", stem == "folder", stem == "backdrop", stem == "fanart":
-		return true
-	case strings.HasSuffix(stem, "-poster"), strings.HasSuffix(stem, "-backdrop"), strings.HasSuffix(stem, "-fanart"):
-		return true
-	default:
-		return false
-	}
-}
-
-func isSharedContainerArtworkStem(stem string) bool {
-	switch stem {
-	case "poster", "folder", "backdrop", "fanart":
-		return true
-	}
-	return strings.HasPrefix(stem, "season") && strings.HasSuffix(stem, "-poster")
+	return sidecar.LowerStem(relPath)
 }
 
 func isParentInheritableSidecar(sc bufferedSidecar) bool {
-	switch sc.kind {
-	case sidecarKindMetadata:
-		return equalFoldASCII(cleanBase(sc.relPath), "tvshow.nfo")
-	case sidecarKindArtwork:
-		return isSharedContainerArtworkStem(lowerStemOfRelPath(sc.relPath))
-	default:
-		return false
-	}
+	return sidecar.IsParentInheritable(sc.kind, sc.relPath)
 }
 
 func isDirSharedSidecar(sc bufferedSidecar) bool {
-	switch sc.kind {
-	case sidecarKindMetadata:
-		return containsFoldASCII(cleanBase(sc.relPath), dirMetadataFilenames)
-	case sidecarKindArtwork:
-		return isSharedContainerArtworkStem(lowerStemOfRelPath(sc.relPath))
-	default:
-		return false
-	}
+	return sidecar.IsDirShared(sc.kind, sc.relPath)
 }
 
 func filterParentInheritableSidecars(sidecars []bufferedSidecar) []bufferedSidecar {
@@ -248,30 +104,18 @@ func isDescendantDir(dir, ancestor string) bool {
 }
 
 func sidecarMatchesMediaStem(cls scanFileClass, relPath, mediaLowerStem string) bool {
-	if mediaLowerStem == "" {
-		return false
-	}
-	stem := lowerStemOfRelPath(relPath)
+	var kind sidecar.Kind
 	switch cls {
 	case scanFileSubtitle:
-		return stem == mediaLowerStem ||
-			(len(stem) > len(mediaLowerStem) && stem[len(mediaLowerStem)] == '.' && strings.HasPrefix(stem, mediaLowerStem))
+		kind = sidecar.KindSubtitle
 	case scanFileMetadata:
-		return stem == mediaLowerStem
+		kind = sidecar.KindMetadata
 	case scanFileArtwork:
-		switch {
-		case strings.HasSuffix(stem, "-poster"):
-			return stem[:len(stem)-len("-poster")] == mediaLowerStem
-		case strings.HasSuffix(stem, "-backdrop"):
-			return stem[:len(stem)-len("-backdrop")] == mediaLowerStem
-		case strings.HasSuffix(stem, "-fanart"):
-			return stem[:len(stem)-len("-fanart")] == mediaLowerStem
-		default:
-			return false
-		}
+		kind = sidecar.KindArtwork
 	default:
 		return false
 	}
+	return sidecar.MatchesMediaStem(kind, relPath, mediaLowerStem)
 }
 
 func addBufferedSidecar(idx *sidecarIndex, seen map[string]struct{}, sc bufferedSidecar) {
@@ -322,16 +166,11 @@ func newPreindexedDirSidecars(sidecars []bufferedSidecar) preindexedDirSidecars 
 		stem := lowerStemOfRelPath(sc.relPath)
 		targetStem := stem
 		if sc.kind == sidecarKindArtwork {
-			switch {
-			case strings.HasSuffix(stem, "-poster"):
-				targetStem = stem[:len(stem)-len("-poster")]
-			case strings.HasSuffix(stem, "-backdrop"):
-				targetStem = stem[:len(stem)-len("-backdrop")]
-			case strings.HasSuffix(stem, "-fanart"):
-				targetStem = stem[:len(stem)-len("-fanart")]
-			default:
+			m, ok := sidecar.ClassifyArtworkStem(stem, 0)
+			if !ok || m.IsShared {
 				continue
 			}
+			targetStem = m.TargetStem
 		}
 		if idx.exactByStem == nil {
 			idx.exactByStem = make(map[string][]bufferedSidecar, 16)
@@ -397,14 +236,11 @@ type treeScanState struct {
 	libraryWasEmpty   bool
 	libraryTrulyEmpty bool
 	canMarkMissing    bool
-	tracksJobs      bool
-	relocRepo       RelocationRepository
-	scopedRepo      ScopedAssetRepository
-	stats           *ScanStats
-	touchedItemIDs  *touchedItemSet
-	seenIDs         *seenIDSet
-	relocatedOld    map[string]struct{}
-	enqueuedParents map[string]struct{}
+	stats             *ScanStats
+	touchedItemIDs    *touchedItemSet
+	seenIDs           *seenIDSet
+	relocatedOld      map[string]struct{}
+	enqueuedParents   map[string]struct{}
 
 	pendingByDir    map[string]*dirGroup
 	pendingOrder    []*dirGroup
@@ -416,10 +252,10 @@ type treeScanState struct {
 	activeDirShared []bufferedSidecar
 
 	parentSidecarCacheCap int
-	completeDirSidecars   *boundedLRU[string, []bufferedSidecar]
-	parentSharedCache     *boundedLRU[string, []bufferedSidecar]
-	seriesSharedCache     *boundedLRU[string, []bufferedSidecar]
-	seasonPosterCache     *boundedLRU[string, map[int][]bufferedSidecar]
+	completeDirSidecars   *cache.ShardedSIEVE[string, []bufferedSidecar]
+	parentSharedCache     *cache.ShardedSIEVE[string, []bufferedSidecar]
+	seriesSharedCache     *cache.ShardedSIEVE[string, []bufferedSidecar]
+	seasonPosterCache     *cache.ShardedSIEVE[string, map[int][]bufferedSidecar]
 }
 
 func (st *treeScanState) sidecarCacheCap() int {
@@ -434,15 +270,15 @@ func (st *treeScanState) recordCompleteDirSidecars(dir string, inheritable []buf
 		return
 	}
 	if st.completeDirSidecars == nil {
-		st.completeDirSidecars = newBoundedLRU[string, []bufferedSidecar](st.sidecarCacheCap())
+		st.completeDirSidecars = cache.NewShardedSIEVE[string, []bufferedSidecar](1, st.sidecarCacheCap(), nil)
 	}
-	if prev, ok := st.completeDirSidecars.Get(dir); ok && len(prev) > 0 {
+	if prev, ok := st.completeDirSidecars.Get(dir, 0); ok && len(prev) > 0 {
 		inheritable = mergeBufferedSidecars(prev, inheritable)
 	}
-	st.completeDirSidecars.Put(dir, inheritable)
+	st.completeDirSidecars.Put(dir, inheritable, 0)
 }
 
-func (st *treeScanState) statSidecarIfPresent(ctx context.Context, relPath string, kind uint8) (bufferedSidecar, bool, error) {
+func (st *treeScanState) statSidecarIfPresent(ctx context.Context, relPath string, kind sidecar.Kind) (bufferedSidecar, bool, error) {
 	entry, err := st.target.Backend.Stat(ctx, relPath)
 	if err != nil {
 		if isStorageNotFound(err) {
@@ -505,7 +341,7 @@ func (st *treeScanState) tryListParentDir(ctx context.Context, parentDir string)
 		if cleanDir(rel) != parentDir {
 			continue
 		}
-		var kind uint8
+		var kind sidecar.Kind
 		switch classifyCleanPath(rel) {
 		case scanFileMetadata:
 			kind = sidecarKindMetadata
@@ -529,11 +365,11 @@ func (st *treeScanState) tryListParentDir(ctx context.Context, parentDir string)
 }
 
 func (st *treeScanState) prefetchParentShared(ctx context.Context, parentDir string) ([]bufferedSidecar, error) {
-	if cached, ok := st.parentSharedCache.Get(parentDir); ok {
+	if cached, ok := st.parentSharedCache.Get(parentDir, 0); ok {
 		return cached, nil
 	}
 	var found []bufferedSidecar
-	for _, name := range parentSharedFilenames {
+	for _, name := range sidecar.ParentSharedMetadataFilenames() {
 		sc, ok, err := st.statSidecarIfPresent(ctx, joinDirChild(parentDir, name), sidecarKindMetadata)
 		if err != nil {
 			return nil, err
@@ -543,22 +379,22 @@ func (st *treeScanState) prefetchParentShared(ctx context.Context, parentDir str
 		}
 	}
 	if st.parentSharedCache == nil {
-		st.parentSharedCache = newBoundedLRU[string, []bufferedSidecar](st.sidecarCacheCap())
+		st.parentSharedCache = cache.NewShardedSIEVE[string, []bufferedSidecar](1, st.sidecarCacheCap(), nil)
 	}
-	st.parentSharedCache.Put(parentDir, found)
+	st.parentSharedCache.Put(parentDir, found, 0)
 	return found, nil
 }
 
 func (st *treeScanState) prefetchSeriesShared(ctx context.Context, seriesDir string) ([]bufferedSidecar, error) {
-	if cached, ok := st.seriesSharedCache.Get(seriesDir); ok {
+	if cached, ok := st.seriesSharedCache.Get(seriesDir, 0); ok {
 		return cached, nil
 	}
 	var found []bufferedSidecar
-	if cachedParent, ok := st.parentSharedCache.Get(seriesDir); ok {
+	if cachedParent, ok := st.parentSharedCache.Get(seriesDir, 0); ok {
 		found = append(found, cachedParent...)
 	} else {
 		var metaFound []bufferedSidecar
-		for _, name := range seriesMetaFilenames {
+		for _, name := range sidecar.ParentSharedMetadataFilenames() {
 			sc, ok, err := st.statSidecarIfPresent(ctx, joinDirChild(seriesDir, name), sidecarKindMetadata)
 			if err != nil {
 				return nil, err
@@ -568,13 +404,13 @@ func (st *treeScanState) prefetchSeriesShared(ctx context.Context, seriesDir str
 			}
 		}
 		if st.parentSharedCache == nil {
-			st.parentSharedCache = newBoundedLRU[string, []bufferedSidecar](st.sidecarCacheCap())
+			st.parentSharedCache = cache.NewShardedSIEVE[string, []bufferedSidecar](1, st.sidecarCacheCap(), nil)
 		}
-		st.parentSharedCache.Put(seriesDir, metaFound)
+		st.parentSharedCache.Put(seriesDir, metaFound, 0)
 		found = append(found, metaFound...)
 	}
-	for _, stem := range seriesArtStems {
-		for _, ext := range artworkExts {
+	for _, stem := range sidecar.SharedArtworkStems() {
+		for _, ext := range sidecar.ArtworkExtensions() {
 			sc, ok, err := st.statSidecarIfPresent(ctx, joinDirChild(seriesDir, stem+ext), sidecarKindArtwork)
 			if err != nil {
 				return nil, err
@@ -585,21 +421,21 @@ func (st *treeScanState) prefetchSeriesShared(ctx context.Context, seriesDir str
 		}
 	}
 	if st.seriesSharedCache == nil {
-		st.seriesSharedCache = newBoundedLRU[string, []bufferedSidecar](st.sidecarCacheCap())
+		st.seriesSharedCache = cache.NewShardedSIEVE[string, []bufferedSidecar](1, st.sidecarCacheCap(), nil)
 	}
-	st.seriesSharedCache.Put(seriesDir, found)
+	st.seriesSharedCache.Put(seriesDir, found, 0)
 	return found, nil
 }
 
 func (st *treeScanState) prefetchSeasonPosters(ctx context.Context, seriesDir string, seasonNum int) ([]bufferedSidecar, error) {
-	if bySeason, ok := st.seasonPosterCache.Get(seriesDir); ok && bySeason != nil {
+	if bySeason, ok := st.seasonPosterCache.Get(seriesDir, 0); ok && bySeason != nil {
 		if cached, hasSeason := bySeason[seasonNum]; hasSeason {
 			return cached, nil
 		}
 	}
 	target := formatSeasonPosterTarget(seasonNum) + "-poster"
 	var found []bufferedSidecar
-	for _, ext := range artworkExts {
+	for _, ext := range sidecar.ArtworkExtensions() {
 		sc, ok, err := st.statSidecarIfPresent(ctx, joinDirChild(seriesDir, target+ext), sidecarKindArtwork)
 		if err != nil {
 			return nil, err
@@ -609,14 +445,14 @@ func (st *treeScanState) prefetchSeasonPosters(ctx context.Context, seriesDir st
 		}
 	}
 	if st.seasonPosterCache == nil {
-		st.seasonPosterCache = newBoundedLRU[string, map[int][]bufferedSidecar](st.sidecarCacheCap())
+		st.seasonPosterCache = cache.NewShardedSIEVE[string, map[int][]bufferedSidecar](1, st.sidecarCacheCap(), nil)
 	}
-	bySeason, _ := st.seasonPosterCache.Get(seriesDir)
+	bySeason, _ := st.seasonPosterCache.Get(seriesDir, 0)
 	if bySeason == nil {
 		bySeason = make(map[int][]bufferedSidecar, 4)
 	}
 	bySeason[seasonNum] = found
-	st.seasonPosterCache.Put(seriesDir, bySeason)
+	st.seasonPosterCache.Put(seriesDir, bySeason, 0)
 	return found, nil
 }
 
@@ -678,7 +514,7 @@ func (st *treeScanState) buildBatchSidecars(
 		if readyComplete[parentDir] {
 			continue
 		}
-		if cachedParent, hasCompleteParent := st.completeDirSidecars.Get(parentDir); hasCompleteParent {
+		if cachedParent, hasCompleteParent := st.completeDirSidecars.Get(parentDir, 0); hasCompleteParent {
 			for _, sc := range cachedParent {
 				addParentSC(sc)
 			}
@@ -769,24 +605,10 @@ func (st *treeScanState) flushPending(ctx context.Context) error {
 			prev, found := existingByPath[rel]
 			if found && isUnchangedMedia(prev, entry, st.scanner.cfg.MtimeTolerance) {
 				st.seenIDs.Add(prev.AssetID)
-				needsJobRecovery := st.scanner.queue != nil && st.tracksJobs && prev.JobsRevision < prev.MediaRevision
-				if !needsJobRecovery {
-					st.stats.UnchangedSkipped++
-					if st.scanner.queue != nil {
-						unchanged = append(unchanged, prev)
-					}
-					continue
+				st.stats.UnchangedSkipped++
+				if st.scanner.queue != nil {
+					unchanged = append(unchanged, prev)
 				}
-				nextRev := max(prev.MediaRevision+1, int32(1))
-				changedTasks = append(changedTasks, probeTask{
-					entry:        entry,
-					relPath:      rel,
-					nextRevision: nextRev,
-					fingerprint:  prev.Fingerprint,
-					existsAtPath: true,
-					existing:     prev,
-				})
-				dirHasChanged[di] = true
 				continue
 			}
 
@@ -820,16 +642,14 @@ func (st *treeScanState) flushPending(ctx context.Context) error {
 		cleanPrefix:       st.cleanPrefix,
 		libraryWasEmpty:   st.libraryWasEmpty,
 		libraryTrulyEmpty: st.libraryTrulyEmpty,
-		relocRepo:         st.relocRepo,
-		scopedRepo:      st.scopedRepo,
-		changedTasks:    changedTasks,
-		unchanged:       unchanged,
-		sidecars:        partSidecars,
-		enqueuedParents: st.enqueuedParents,
-		relocatedOld:    st.relocatedOld,
-		seenIDs:         st.seenIDs,
-		stats:           st.stats,
-		touchedItemIDs:  st.touchedItemIDs,
+		changedTasks:      changedTasks,
+		unchanged:         unchanged,
+		sidecars:          partSidecars,
+		enqueuedParents:   st.enqueuedParents,
+		relocatedOld:      st.relocatedOld,
+		seenIDs:           st.seenIDs,
+		stats:             st.stats,
+		touchedItemIDs:    st.touchedItemIDs,
 	}); err != nil {
 		return err
 	}
@@ -869,11 +689,9 @@ func (st *treeScanState) addDirEntries(ctx context.Context, rawDir string, entri
 				kind: sidecarKindMetadata, relPath: rel, size: entry.Size, mtimeNS: entry.MtimeNS,
 			})
 		case scanFileArtwork:
-			if isIndexedArtworkRelPath(rel) {
-				dirSidecars = append(dirSidecars, bufferedSidecar{
-					kind: sidecarKindArtwork, relPath: rel, size: entry.Size, mtimeNS: entry.MtimeNS,
-				})
-			}
+			dirSidecars = append(dirSidecars, bufferedSidecar{
+				kind: sidecarKindArtwork, relPath: rel, size: entry.Size, mtimeNS: entry.MtimeNS,
+			})
 		}
 	}
 
@@ -1029,9 +847,6 @@ func (st *treeScanState) addStreamEntry(ctx context.Context, entry storage.FileE
 
 	cls := classifyCleanPath(rel)
 	if cls == scanFileNone {
-		return nil
-	}
-	if cls == scanFileArtwork && !isIndexedArtworkRelPath(rel) {
 		return nil
 	}
 
@@ -1194,63 +1009,13 @@ func (s *Scanner) loadExistingForDirs(
 		return map[string]ExistingAsset{prev.RelPath: prev}, nil
 	}
 
-	if batchRepo, ok := s.repo.(BatchPathAssetRepository); ok {
-		paths := make([]string, 0, totalMedia)
-		for _, d := range dirs {
-			for _, m := range d.media {
-				paths = append(paths, m.RelPath)
-			}
-		}
-		return batchRepo.LoadExistingAssetsByPaths(ctx, libraryID, paths)
-	}
-
-	// Fallback for repositories implementing only PagedAssetRepository.
-	out := make(map[string]ExistingAsset, totalMedia)
+	paths := make([]string, 0, totalMedia)
 	for _, d := range dirs {
-		if len(d.media) == 0 {
-			continue
-		}
-		if d.dir == "." {
-			for _, m := range d.media {
-				prev, ok, err := s.loadSingleExistingAsset(ctx, libraryID, m.RelPath)
-				if err != nil {
-					return nil, err
-				}
-				if ok {
-					out[prev.RelPath] = prev
-				}
-			}
-			continue
-		}
-		want := make(map[string]struct{}, len(d.media))
 		for _, m := range d.media {
-			want[m.RelPath] = struct{}{}
-		}
-		after := ""
-		for {
-			page, err := s.repo.LoadExistingAssetsPage(ctx, libraryID, d.dir, after, s.cfg.DBPageSize)
-			if err != nil {
-				return nil, err
-			}
-			for _, row := range page.Assets {
-				if _, ok := want[row.RelPath]; ok {
-					out[row.RelPath] = row
-				}
-			}
-			if page.Done || len(page.Assets) == 0 {
-				break
-			}
-			next := page.NextCursor
-			if next == "" {
-				next = page.Assets[len(page.Assets)-1].RelPath
-			}
-			if next <= after {
-				return nil, fmt.Errorf("ingest: non-advancing asset page cursor %q after %q", next, after)
-			}
-			after = next
+			paths = append(paths, m.RelPath)
 		}
 	}
-	return out, nil
+	return s.repo.LoadExistingAssetsByPaths(ctx, libraryID, paths)
 }
 
 func (s *Scanner) sweepMissingAssets(
@@ -1277,53 +1042,18 @@ func (s *Scanner) sweepMissingAssets(
 		return nil
 	}
 
-	if activeRepo, ok := s.repo.(ActiveAssetPageRepository); ok {
-		after := ""
-		for {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			page, err := activeRepo.LoadActiveAssetsPage(ctx, libraryID, after, s.cfg.DBPageSize)
-			if err != nil {
-				return err
-			}
-			for _, ref := range page.Assets {
-				if !seenIDs.Has(ref.AssetID) {
-					batch = append(batch, ref.RelPath)
-					if len(batch) >= missingMarkBatchSize {
-						if err := flushMissing(); err != nil {
-							return err
-						}
-					}
-				}
-			}
-			if page.Done || len(page.Assets) == 0 {
-				break
-			}
-			next := page.NextCursor
-			if next == "" {
-				next = page.Assets[len(page.Assets)-1].RelPath
-			}
-			if next <= after {
-				return fmt.Errorf("ingest: non-advancing active asset cursor %q after %q", next, after)
-			}
-			after = next
-		}
-		return flushMissing()
-	}
-
 	after := ""
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		page, err := s.repo.LoadExistingAssetsPage(ctx, libraryID, "", after, s.cfg.DBPageSize)
+		page, err := s.repo.LoadActiveAssetsPage(ctx, libraryID, after, s.cfg.DBPageSize)
 		if err != nil {
 			return err
 		}
-		for _, row := range page.Assets {
-			if isAssetActive(row.Status) && !seenIDs.Has(row.AssetID) {
-				batch = append(batch, row.RelPath)
+		for _, ref := range page.Assets {
+			if !seenIDs.Has(ref.AssetID) {
+				batch = append(batch, ref.RelPath)
 				if len(batch) >= missingMarkBatchSize {
 					if err := flushMissing(); err != nil {
 						return err
@@ -1339,7 +1069,7 @@ func (s *Scanner) sweepMissingAssets(
 			next = page.Assets[len(page.Assets)-1].RelPath
 		}
 		if next <= after {
-			return fmt.Errorf("ingest: non-advancing asset page cursor %q after %q", next, after)
+			return fmt.Errorf("ingest: non-advancing active asset cursor %q after %q", next, after)
 		}
 		after = next
 	}
@@ -1354,27 +1084,15 @@ func (s *Scanner) scanLibraryTree(
 	sharedRelocatedOld map[string]struct{},
 	publishEvents bool,
 ) error {
-	relocRepo, _ := s.repo.(RelocationRepository)
-	scopedRepo, _ := s.repo.(ScopedAssetRepository)
-	_, tracksJobs := s.repo.(JobSyncRepository)
-
 	libraryWasEmpty := false
 	libraryTrulyEmpty := false
 	if cleanPrefix == "" {
-		if presenceRepo, ok := s.repo.(LibraryPresenceRepository); ok {
-			hasAny, err := presenceRepo.HasAnyAssets(ctx, target.LibraryID)
-			if err != nil {
-				return fmt.Errorf("ingest: check existing assets for library %d: %w", target.LibraryID, err)
-			}
-			libraryWasEmpty = !hasAny
-			libraryTrulyEmpty = !hasAny
-		} else {
-			page, err := s.repo.LoadExistingAssetsPage(ctx, target.LibraryID, "", "", 1)
-			if err != nil {
-				return fmt.Errorf("ingest: load existing assets for library %d: %w", target.LibraryID, err)
-			}
-			libraryWasEmpty = page.Done && len(page.Assets) == 0
+		hasAny, err := s.repo.HasAnyAssets(ctx, target.LibraryID)
+		if err != nil {
+			return fmt.Errorf("ingest: check existing assets for library %d: %w", target.LibraryID, err)
 		}
+		libraryWasEmpty = !hasAny
+		libraryTrulyEmpty = !hasAny
 	}
 
 	relocatedOld := sharedRelocatedOld
@@ -1393,14 +1111,11 @@ func (s *Scanner) scanLibraryTree(
 		libraryWasEmpty:   libraryWasEmpty,
 		libraryTrulyEmpty: libraryTrulyEmpty,
 		canMarkMissing:    cleanPrefix == "",
-		tracksJobs:      tracksJobs,
-		relocRepo:       relocRepo,
-		scopedRepo:      scopedRepo,
-		stats:           stats,
-		touchedItemIDs:  &touchedItemIDs,
-		seenIDs:         &seenIDs,
-		relocatedOld:    relocatedOld,
-		enqueuedParents: make(map[string]struct{}),
+		stats:             stats,
+		touchedItemIDs:    &touchedItemIDs,
+		seenIDs:           &seenIDs,
+		relocatedOld:      relocatedOld,
+		enqueuedParents:   make(map[string]struct{}),
 	}
 
 	// Stage 1: Order-independent directory-grouped walk + bounded batch reconciliation.

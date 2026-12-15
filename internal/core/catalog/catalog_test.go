@@ -1576,19 +1576,20 @@ func TestSetPlaystateOverlayDelegatesReadsInvalidationAndStats(t *testing.T) {
 }
 
 type stubSearchEngine struct {
-	mu           sync.Mutex
-	indexDir     string
-	ready        bool
-	searchCalls  int
-	searchIDs    []int64
-	deletedLibs  []int64
-	deletedItems []int64
-	upsertedIDs  []int64
-	failCommit   bool
-	commitCalls  int
-	resetCalls   int
-	docCount     uint64
-	searchErr    error
+	mu            sync.Mutex
+	indexDir      string
+	ready         bool
+	searchCalls   int
+	searchIDs     []int64
+	deletedLibs   []int64
+	deletedItems  []int64
+	upsertedIDs   []int64
+	failCommit    bool
+	commitCalls   int
+	resetCalls    int
+	docCount      uint64
+	syncWatermark time.Time
+	searchErr     error
 }
 
 func (e *stubSearchEngine) IndexDir() string { return e.indexDir }
@@ -1605,42 +1606,55 @@ func (e *stubSearchEngine) SetReady(ready bool) {
 func (e *stubSearchEngine) Stats(context.Context) (search.Stats, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return search.Stats{SchemaVersion: search.SchemaVersion, DocCount: e.docCount, SegmentCount: 1}, nil
+	return search.Stats{SchemaVersion: search.SchemaVersion, DocCount: e.docCount, SegmentCount: 1, SyncWatermark: e.syncWatermark}, nil
 }
 func (e *stubSearchEngine) Reset(context.Context) error {
 	e.mu.Lock()
 	e.resetCalls++
 	e.docCount = 0
+	e.syncWatermark = time.Time{}
 	e.mu.Unlock()
 	return nil
 }
-func (e *stubSearchEngine) UpsertBatch(_ context.Context, docs []search.Document, _ bool) error {
+func (e *stubSearchEngine) UpsertBatch(_ context.Context, docs []search.Document, commit bool, watermark ...time.Time) error {
 	e.mu.Lock()
 	for _, d := range docs {
 		e.upsertedIDs = append(e.upsertedIDs, d.ItemID)
 	}
 	e.docCount += uint64(len(docs))
+	if commit && len(watermark) > 0 && !watermark[0].IsZero() {
+		e.syncWatermark = watermark[0].UTC()
+	}
 	e.mu.Unlock()
 	return nil
 }
-func (e *stubSearchEngine) DeleteItems(_ context.Context, itemIDs []int64, _ bool) error {
+func (e *stubSearchEngine) DeleteItems(_ context.Context, itemIDs []int64, commit bool, watermark ...time.Time) error {
 	e.mu.Lock()
 	e.deletedItems = append(e.deletedItems, itemIDs...)
+	if commit && len(watermark) > 0 && !watermark[0].IsZero() {
+		e.syncWatermark = watermark[0].UTC()
+	}
 	e.mu.Unlock()
 	return nil
 }
-func (e *stubSearchEngine) DeleteLibrary(_ context.Context, libraryID int64, _ bool) error {
+func (e *stubSearchEngine) DeleteLibrary(_ context.Context, libraryID int64, commit bool, watermark ...time.Time) error {
 	e.mu.Lock()
 	e.deletedLibs = append(e.deletedLibs, libraryID)
+	if commit && len(watermark) > 0 && !watermark[0].IsZero() {
+		e.syncWatermark = watermark[0].UTC()
+	}
 	e.mu.Unlock()
 	return nil
 }
-func (e *stubSearchEngine) Commit(context.Context) error {
+func (e *stubSearchEngine) Commit(_ context.Context, watermark ...time.Time) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.commitCalls++
 	if e.failCommit {
 		return errors.New("simulated commit failure")
+	}
+	if len(watermark) > 0 && !watermark[0].IsZero() {
+		e.syncWatermark = watermark[0].UTC()
 	}
 	return nil
 }
@@ -1966,15 +1980,15 @@ func TestSingleNodeSearchSyncerQueueSweepAndRebuild(t *testing.T) {
 		BatchSize:     100,
 	})
 
-	// 1. Cold CatchUp triggers FullRebuild and persists sync.ts.
+	// 1. Cold CatchUp triggers FullRebuild and persists atomic commit watermark.
 	if err := sy.CatchUp(ctx); err != nil {
 		t.Fatalf("cold CatchUp: %v", err)
 	}
 	if !eng.Ready() || eng.resetCalls != 1 {
 		t.Fatalf("expected cold rebuild: ready=%v resets=%d", eng.Ready(), eng.resetCalls)
 	}
-	if _, err := os.Stat(filepath.Join(indexDir, searchTimestampFileName)); err != nil {
-		t.Fatalf("expected persisted sync.ts: %v", err)
+	if st, err := eng.Stats(ctx); err != nil || st.SyncWatermark.IsZero() {
+		t.Fatalf("expected persisted atomic commit watermark: stats=%+v err=%v", st, err)
 	}
 
 	// 2. Coalesced dirty queue handles upserts, missing deletions, and library deletes.
