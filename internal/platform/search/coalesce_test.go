@@ -52,11 +52,15 @@ func TestConcurrentStaticSearchVisibilityAndIsolation(t *testing.T) {
 		if ch == nil {
 			t.Fatalf("missing request %d", seq)
 		}
-		ch <- callResult{resp: wireResponse{OK: true, Summaries: []Summary{{ID: id, Tags: []string{"original"}}}}}
+		var ids []int64
+		if id > 0 {
+			ids = []int64{id}
+		}
+		ch <- callResult{resp: wireResponse{OK: true, ItemIDs: ids}}
 	}
-	issue := func(ctx context.Context, q SearchQuery) <-chan []Summary {
-		out := make(chan []Summary, 1)
-		go func() { items, _ := c.Search(ctx, q); out <- items }()
+	issue := func(ctx context.Context, q SearchQuery) <-chan []int64 {
+		out := make(chan []int64, 1)
+		go func() { ids, _ := c.Search(ctx, q); out <- ids }()
 		return out
 	}
 	q := SearchQuery{Q: "same title", Access: AccessFilter{AllowedLibraryIDs: []int64{2}}, Limit: 24}
@@ -83,7 +87,7 @@ func TestConcurrentStaticSearchVisibilityAndIsolation(t *testing.T) {
 	} {
 		ch := issue(ctx, other)
 		reply(next("search"), 2)
-		if got := <-ch; len(got) != 1 || got[0].ID != 2 {
+		if got := <-ch; len(got) != 1 || got[0] != 2 {
 			t.Fatal("query filter lost")
 		}
 	}
@@ -97,17 +101,16 @@ func TestConcurrentStaticSearchVisibilityAndIsolation(t *testing.T) {
 	reply(next("search"), 3)
 	reply(first, 1)
 	one, two, fresh := <-a, <-b, <-after
-	if len(one) != 1 || len(two) != 1 || len(fresh) != 1 || one[0].ID != 1 || two[0].ID != 1 || fresh[0].ID != 3 {
+	if len(one) != 1 || len(two) != 1 || len(fresh) != 1 || one[0] != 1 || two[0] != 1 || fresh[0] != 3 {
 		t.Fatal("commit or cancellation crossed flights")
 	}
-	one[0].Tags[0] = "mutated"
-	one[0].ID = 8
-	if two[0].ID != 1 || two[0].Tags[0] != "original" {
-		t.Fatal("callers share mutable summaries")
+	one[0] = 8
+	if two[0] != 1 {
+		t.Fatal("callers share mutable item_ids slice")
 	}
 	nonOverlapping := issue(ctx, q)
 	reply(next("search"), 4)
-	if got := <-nonOverlapping; len(got) != 1 || got[0].ID != 4 {
+	if got := <-nonOverlapping; len(got) != 1 || got[0] != 4 {
 		t.Fatal("retained result beyond flight")
 	}
 }

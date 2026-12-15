@@ -2,8 +2,8 @@ package catalog
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -14,47 +14,14 @@ var (
 	_ SearchStore = (*PGRepository)(nil)
 )
 
-// Keep the asset lookups parameterized by version even before autoanalyze.
-// OFFSET 0 prevents PostgreSQL from flattening each correlated lookup into a
-// full hash join per item. Duplicate asset links cannot affect DISTINCT/MAX.
 const searchDocFromJoinsSQL = `
-LEFT JOIN catalog_orderings co
-	ON co.item_id = ci.id
-   AND co.scheme = ci.ordering_scheme
 LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id
 LEFT JOIN LATERAL (
-	SELECT vps.duration_ms
-	FROM v_version_playable_summary vps
-	WHERE vps.item_id = ci.id
-	ORDER BY vps.is_default DESC, vps.version_id ASC
-	LIMIT 1
-) dur ON TRUE
-LEFT JOIN LATERAL (
-	SELECT
-		ARRAY_AGG(DISTINCT ie.entity_id) AS entity_ids,
-		ARRAY_AGG(DISTINCT e.name) AS entity_names
+	SELECT ARRAY_AGG(DISTINCT e.name) AS entity_names
 	FROM item_entities ie
 	JOIN entities e ON e.id = ie.entity_id
 	WHERE ie.item_id = ci.id
 ) ent ON TRUE
-LEFT JOIN LATERAL (
-	SELECT
-		ARRAY_AGG(DISTINCT lower(ms.codec)) FILTER (WHERE ms.codec IS NOT NULL AND ms.codec <> '') AS codecs,
-		COALESCE(MAX(ms.height), 0)::integer AS max_height
-	FROM media_versions mv
-	CROSS JOIN LATERAL (
-		SELECT ps.asset_id FROM playable_segments ps WHERE ps.version_id = mv.id
-		UNION ALL
-		SELECT a.id FROM media_assets a WHERE a.version_id = mv.id AND a.status = 'active'
-	) va
-	CROSS JOIN LATERAL (
-		SELECT ma.id FROM media_assets ma WHERE ma.id = va.asset_id AND ma.status = 'active' LIMIT 1
-	) ma
-	CROSS JOIN LATERAL (
-		SELECT codec, height FROM media_streams WHERE asset_id = ma.id AND kind = 'video' OFFSET 0
-	) ms
-	WHERE mv.item_id = ci.id
-) vid ON TRUE
 `
 
 const searchDocSelectColsSQL = `
@@ -62,35 +29,18 @@ const searchDocSelectColsSQL = `
 	ci.library_id,
 	ci.kind,
 	ci.title,
-	ci.sort_title,
 	COALESCE(ci.original_title, ''),
-	COALESCE(ci.release_year, 0),
-	ci.premiere_date,
-	ci.added_at,
-	COALESCE(ci.community_rating, -1)::real,
 	COALESCE(ci.parental_rating, 0),
-	COALESCE(cm.artwork->>'poster', '') AS poster_blob_key,
-	COALESCE(cm.artwork->>'backdrop', '') AS backdrop_blob_key,
-	COALESCE(dur.duration_ms, 0) AS duration_ms,
-	COALESCE(co.series_id, 0) AS series_id,
-	COALESCE(co.parent_id, 0) AS parent_id,
-	COALESCE(co.group_num, 0) AS group_num,
-	COALESCE(co.item_num, 0) AS item_num,
 	COALESCE(cm.genres, '{}'::text[]),
 	COALESCE(cm.tags, '{}'::text[]),
-	COALESCE(ent.entity_ids, '{}'::bigint[]),
-	COALESCE(ent.entity_names, '{}'::text[]),
-	COALESCE(vid.codecs, '{}'::text[]),
-	COALESCE(vid.max_height, 0)
+	COALESCE(ent.entity_names, '{}'::text[])
 `
 
-// Page live items before evaluating duration, entity and video projections.
+// Page live items before evaluating metadata and entity projections.
 // The library check must precede LIMIT: otherwise a page of deleted libraries
 // could look like the end of the catalog and truncate the cold rebuild.
 const searchDocPageSQL = `WITH page AS MATERIALIZED (
-	SELECT c.id, c.library_id, c.kind, c.title, c.sort_title, c.original_title,
-	       c.release_year, c.premiere_date, c.added_at, c.community_rating, c.parental_rating,
-	       COALESCE(NULLIF(l.default_ordering_scheme, ''), 'aired') AS ordering_scheme
+	SELECT c.id, c.library_id, c.kind, c.title, c.original_title, c.parental_rating
 	FROM catalog_items c
 	JOIN libraries l ON l.id = c.library_id AND l.deleted_at IS NULL
 	WHERE c.deleted_at IS NULL AND `
@@ -103,56 +53,21 @@ const searchDocsByIDsSQL = searchDocPageSQL + `c.id = ANY($1::bigint[])` + searc
 const searchDocsPageAllSQL = searchDocPageSQL + `c.id > $1 ORDER BY c.id LIMIT $2` + searchDocProjectionSQL
 const searchDocsPageByLibrarySQL = searchDocPageSQL + `c.library_id = $1 AND c.id > $2 ORDER BY c.id LIMIT $3` + searchDocProjectionSQL
 
-func floorDivInt64(a, b int64) int64 {
-	q := a / b
-	if a < 0 && a%b != 0 {
-		q--
-	}
-	return q
-}
-
 func scanSearchDocument(rows pgx.Rows) (search.Document, error) {
-	var (
-		doc      search.Document
-		premiere sql.NullTime
-		addedAt  time.Time
-		rating   float64
-	)
+	var doc search.Document
 	if err := rows.Scan(
 		&doc.ItemID,
 		&doc.LibraryID,
 		&doc.Kind,
 		&doc.Title,
-		&doc.SortTitle,
 		&doc.OriginalTitle,
-		&doc.ReleaseYear,
-		&premiere,
-		&addedAt,
-		&rating,
 		&doc.ParentalRating,
-		&doc.PosterBlobKey,
-		&doc.BackdropBlobKey,
-		&doc.DurationMS,
-		&doc.SeriesID,
-		&doc.ParentID,
-		&doc.GroupNum,
-		&doc.ItemNum,
 		&doc.Genres,
 		&doc.Tags,
-		&doc.EntityIDs,
 		&doc.EntityNames,
-		&doc.VideoCodecs,
-		&doc.MaxHeight,
 	); err != nil {
 		return search.Document{}, err
 	}
-	if premiere.Valid {
-		doc.PremiereDate = premiere.Time.UTC().Format("2006-01-02")
-		day := floorDivInt64(premiere.Time.UTC().Unix(), 86400)
-		doc.PremiereDay = &day
-	}
-	doc.AddedAtMS = addedAt.UTC().UnixMilli()
-	doc.CommunityRating = float32(rating)
 	return doc, nil
 }
 
@@ -171,9 +86,7 @@ func (r *PGRepository) FetchSearchItemIDsUpdatedSince(
 	if err := r.pool.QueryRow(ctx, `SELECT now()`).Scan(&serverNow); err != nil {
 		return nil, nil, time.Time{}, fmt.Errorf("catalog: fetch pg now for search sweep: %w", err)
 	}
-	var (
-		rows pgx.Rows
-	)
+	var rows pgx.Rows
 	if limit > 0 {
 		rows, err = r.pool.Query(ctx, `
 			SELECT ci.id, (ci.deleted_at IS NOT NULL OR l.deleted_at IS NOT NULL) AS is_deleted
@@ -219,7 +132,7 @@ func (r *PGRepository) FetchSearchItemIDsUpdatedSince(
 	return upsertIDs, deleteIDs, serverNow.UTC(), nil
 }
 
-// FetchSearchDocsByItemIDs loads complete active Tantivy documents for itemIDs
+// FetchSearchDocsByItemIDs loads lean active Tantivy search documents for itemIDs
 // and returns any IDs that are missing, soft-deleted, or belong to a deleted library.
 func (r *PGRepository) FetchSearchDocsByItemIDs(
 	ctx context.Context,
@@ -331,9 +244,115 @@ func (r *PGRepository) ListActiveSearchLibraryIDs(ctx context.Context) ([]int64,
 	return ids, rows.Err()
 }
 
+func buildLoadItemSummariesByIDsQuery(access UserAccess, orderedIDs []int64) (string, []any, bool) {
+	if len(orderedIDs) == 0 {
+		return "", nil, false
+	}
+	var allowedLibs []int64
+	if !access.AllLibraries {
+		if len(access.AllowedLibraries) == 0 {
+			return "", nil, false
+		}
+		allowedLibs = make([]int64, 0, len(access.AllowedLibraries))
+		for id := range access.AllowedLibraries {
+			allowedLibs = append(allowedLibs, id)
+		}
+	}
+
+	var args []any
+	addArg := func(v any) string {
+		args = append(args, v)
+		return fmt.Sprintf("$%d", len(args))
+	}
+
+	userArg := addArg(access.UserID)
+	idsArg := addArg(orderedIDs)
+
+	conds := []string{
+		"ci.deleted_at IS NULL",
+		"l.deleted_at IS NULL",
+	}
+	if len(allowedLibs) > 0 {
+		conds = append(conds, fmt.Sprintf("ci.library_id = ANY(%s::bigint[])", addArg(allowedLibs)))
+	}
+	if access.MaxParentalRating != nil {
+		conds = append(conds, fmt.Sprintf("(ci.parental_rating IS NULL OR ci.parental_rating <= %s)", addArg(*access.MaxParentalRating)))
+	}
+	pageMetaJoin := ""
+	if blockedTags := normalizeBlockedTagsLower(access.BlockedTags); len(blockedTags) > 0 {
+		pageMetaJoin = "LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id"
+		conds = append(conds, blockedTagsNotMatchSQL("cm.tags", addArg(blockedTags)))
+	}
+
+	selectSQL := fmt.Sprintf(`
+		WITH page AS (
+			SELECT ci.id, u.rn
+			FROM unnest(%s::bigint[]) WITH ORDINALITY AS u(id, rn)
+			JOIN catalog_items ci ON ci.id = u.id
+			JOIN libraries l ON l.id = ci.library_id
+			%s
+			WHERE %s
+		),
+		%s
+		%s`,
+		idsArg, pageMetaJoin, strings.Join(conds, " AND "), pageDurationsCTE,
+		buildPageItemWithUserTail(userArg, access.UserID > 0),
+	)
+	return selectSQL, args, true
+}
+
+// LoadItemSummariesByIDs hydrates fresh ItemSummary records with live UserState
+// and container rollups in one single indexed PK query, preserving the exact
+// input rank order of itemIDs while filtering deleted/unauthorized items.
+func (r *PGRepository) LoadItemSummariesByIDs(ctx context.Context, access UserAccess, itemIDs []int64) ([]ItemSummary, error) {
+	if err := r.ensurePool(); err != nil {
+		return nil, err
+	}
+	if len(itemIDs) == 0 {
+		return nil, nil
+	}
+
+	seen := make(map[int64]struct{}, len(itemIDs))
+	orderedIDs := make([]int64, 0, len(itemIDs))
+	for _, id := range itemIDs {
+		if id <= 0 {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		orderedIDs = append(orderedIDs, id)
+	}
+	selectSQL, args, ok := buildLoadItemSummariesByIDsQuery(access, orderedIDs)
+	if !ok {
+		return nil, nil
+	}
+
+	rows, err := r.pool.Query(ctx, selectSQL, args...)
+	if err != nil {
+		return nil, fmt.Errorf("catalog: load item summaries by ids: %w", err)
+	}
+	defer rows.Close()
+
+	items := make([]ItemSummary, 0, len(orderedIDs))
+	for rows.Next() {
+		it, err := scanItemSummaryWithUserRow(rows)
+		if err != nil {
+			return nil, fmt.Errorf("catalog: scan item summary by id: %w", err)
+		}
+		items = append(items, it)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("catalog: iterate item summaries by id: %w", err)
+	}
+	return items, nil
+}
+
 // LoadUserStatesForSummaries overlays live per-user playstate and container progress
-// onto Tantivy-hydrated ItemSummary slices with ZERO JOINs against catalog_items,
-// catalog_metadata, media_versions, media_assets, or playable_segments.
+// onto pre-hydrated ItemSummary slices (used by cached static Home Latest shelves)
+// with ZERO JOINs against catalog_items, catalog_metadata, media_versions,
+// media_assets, or playable_segments.
 func (r *PGRepository) LoadUserStatesForSummaries(ctx context.Context, userID int64, items []ItemSummary) error {
 	if userID <= 0 || len(items) == 0 {
 		return nil
@@ -462,103 +481,4 @@ func (r *PGRepository) LoadUserStatesForSummaries(ctx context.Context, userID in
 		}
 	}
 	return nil
-}
-
-// FetchUserWatchedItemIDs returns the sparse set of item IDs marked watched by userID
-// within libraryIDs (including container items fully watched via user_container_state).
-func (r *PGRepository) FetchUserWatchedItemIDs(ctx context.Context, userID int64, libraryIDs []int64) ([]int64, error) {
-	if err := r.ensurePool(); err != nil {
-		return nil, err
-	}
-	if userID <= 0 || len(libraryIDs) == 0 {
-		return nil, nil
-	}
-	const q = `
-		SELECT uis.item_id
-		FROM user_item_state uis
-		JOIN catalog_items ci ON ci.id = uis.item_id
-		WHERE uis.user_id = $1
-		  AND uis.watched
-		  AND ci.deleted_at IS NULL
-		  AND ci.library_id = ANY($2::bigint[])
-		UNION
-		SELECT ucs.container_id
-		FROM user_container_state ucs
-		JOIN catalog_items ci ON ci.id = ucs.container_id
-		JOIN libraries l ON l.id = ci.library_id
-		CROSS JOIN LATERAL (
-			SELECT COUNT(*)::integer AS total_count
-			FROM (
-				SELECT child_co.item_id
-				FROM catalog_orderings child_co
-				WHERE child_co.scheme = l.default_ordering_scheme
-				  AND child_co.parent_id = ci.id
-				UNION
-				SELECT child_co.item_id
-				FROM catalog_orderings child_co
-				WHERE child_co.scheme = l.default_ordering_scheme
-				  AND child_co.series_id = ci.id
-			) child_co
-			JOIN catalog_items child_ci
-			  ON child_ci.id = child_co.item_id
-			 AND child_ci.deleted_at IS NULL
-			 AND child_ci.kind IN ('movie', 'episode', 'track', 'other')
-		) cic
-		WHERE ucs.user_id = $1
-		  AND ucs.scheme = l.default_ordering_scheme
-		  AND ucs.watched_count > 0
-		  AND cic.total_count > 0
-		  AND ucs.watched_count >= cic.total_count
-		  AND ci.deleted_at IS NULL
-		  AND ci.library_id = ANY($2::bigint[])
-	`
-	rows, err := r.pool.Query(ctx, q, userID, libraryIDs)
-	if err != nil {
-		return nil, fmt.Errorf("catalog: fetch user watched ids: %w", err)
-	}
-	defer rows.Close()
-
-	var ids []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		ids = append(ids, id)
-	}
-	return ids, rows.Err()
-}
-
-// FetchUserFavoriteItemIDs returns the sparse set of item IDs favorited by userID within libraryIDs.
-func (r *PGRepository) FetchUserFavoriteItemIDs(ctx context.Context, userID int64, libraryIDs []int64) ([]int64, error) {
-	if err := r.ensurePool(); err != nil {
-		return nil, err
-	}
-	if userID <= 0 || len(libraryIDs) == 0 {
-		return nil, nil
-	}
-	const q = `
-		SELECT uis.item_id
-		FROM user_item_state uis
-		JOIN catalog_items ci ON ci.id = uis.item_id
-		WHERE uis.user_id = $1
-		  AND uis.favorite
-		  AND ci.deleted_at IS NULL
-		  AND ci.library_id = ANY($2::bigint[])
-	`
-	rows, err := r.pool.Query(ctx, q, userID, libraryIDs)
-	if err != nil {
-		return nil, fmt.Errorf("catalog: fetch user favorite ids: %w", err)
-	}
-	defer rows.Close()
-
-	var ids []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		ids = append(ids, id)
-	}
-	return ids, rows.Err()
 }

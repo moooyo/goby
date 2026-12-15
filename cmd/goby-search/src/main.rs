@@ -96,23 +96,12 @@ fn handle_read(reader: &SearchReader, req: Request) -> Response {
         }
         Request::Ping { .. } => Response::ok(seq),
         Request::Search { query, .. } => match reader.search(&query) {
-            Ok((ids, summaries)) => {
+            Ok(ids) => {
                 let mut r = Response::ok(seq);
                 r.item_ids = Some(ids);
-                r.summaries = Some(summaries);
                 r
             }
             Err(e) => Response::err(seq, format!("search: {e}")),
-        },
-        Request::QueryGrid { query, .. } => match reader.query_grid(&query) {
-            Ok((ids, summaries, total)) => {
-                let mut r = Response::ok(seq);
-                r.item_ids = Some(ids);
-                r.summaries = Some(summaries);
-                r.total = Some(total);
-                r
-            }
-            Err(e) => Response::err(seq, format!("query_grid: {e}")),
         },
         _ => Response::err(seq, "unexpected op on read lane"),
     }
