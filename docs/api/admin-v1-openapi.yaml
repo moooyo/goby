@@ -591,7 +591,7 @@ paths:
   /admin/v1/items/{itemId}/metadata/import:
     post:
       operationId: importItemMetadata
-      summary: Import metadata using emby_nfo or plex codec respecting locked_fields
+      summary: Import metadata using emby_nfo codec respecting locked_fields
       parameters:
         - name: itemId
           in: path
@@ -603,7 +603,7 @@ paths:
           in: query
           schema:
             type: string
-            enum: [emby_nfo, plex]
+            enum: [emby_nfo]
             default: emby_nfo
       responses:
         '200':

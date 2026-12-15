@@ -32,48 +32,35 @@ var (
 	ErrUnknownCodec = errors.New("metacodec: unknown codec")
 )
 
-// Importer decodes an external or native metadata stream into CanonicalMetadata.
+// Importer decodes an external metadata stream into CanonicalMetadata.
 type Importer interface {
 	Name() string
 	Decode(r io.Reader) (CanonicalMetadata, error)
 }
 
-// Exporter encodes CanonicalMetadata into a target metadata format.
-type Exporter interface {
-	Name() string
-	Encode(w io.Writer, doc CanonicalMetadata) error
-}
-
-// Codec combines stateless metadata decoding and encoding for one format.
-type Codec interface {
-	Importer
-	Exporter
-}
-
-// Registry stores named metadata codecs for lookup by format name.
+// Registry stores named metadata import codecs for lookup by format name.
 type Registry struct {
 	mu     sync.RWMutex
-	codecs map[string]Codec
+	codecs map[string]Importer
 }
 
 // NewRegistry returns an empty codec Registry.
 func NewRegistry() *Registry {
 	return &Registry{
-		codecs: make(map[string]Codec),
+		codecs: make(map[string]Importer),
 	}
 }
 
 // DefaultRegistry returns a Registry pre-populated with Goby's built-in
-// read-only import codecs: "emby_nfo" and "plex".
+// read-only import codec: "emby_nfo".
 func DefaultRegistry() *Registry {
 	r := NewRegistry()
 	_ = r.Register(EmbyNFOCodec{})
-	_ = r.Register(PlexCodec{})
 	return r
 }
 
-// Register installs or replaces a codec by its normalized lowercase name.
-func (r *Registry) Register(c Codec) error {
+// Register installs or replaces an import codec by its normalized lowercase name.
+func (r *Registry) Register(c Importer) error {
 	if c == nil {
 		return errors.New("metacodec: nil codec")
 	}
@@ -84,14 +71,14 @@ func (r *Registry) Register(c Codec) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.codecs == nil {
-		r.codecs = make(map[string]Codec)
+		r.codecs = make(map[string]Importer)
 	}
 	r.codecs[name] = c
 	return nil
 }
 
-// Get looks up a registered codec by name (case-insensitive).
-func (r *Registry) Get(name string) (Codec, bool) {
+// Get looks up a registered import codec by name (case-insensitive).
+func (r *Registry) Get(name string) (Importer, bool) {
 	key := strings.ToLower(strings.TrimSpace(name))
 	r.mu.RLock()
 	defer r.mu.RUnlock()

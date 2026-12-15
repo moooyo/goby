@@ -70,7 +70,7 @@ type MetadataCandidate struct {
 	Confidence    float64 `json:"confidence,omitempty"`
 }
 
-// MetadataAdmin abstracts canonical metadata management, codec import/export,
+// MetadataAdmin abstracts canonical metadata management, codec import,
 // provider search, re-identification, and field unlocking so adminapi remains
 // decoupled from concrete storage implementations.
 type MetadataAdmin interface {
@@ -305,7 +305,7 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("POST /admin/v1/playback/active/{sessionId}/stop", h.requireAdmin(h.handleStopActivePlayback))
 	mux.HandleFunc("GET /admin/v1/playback/diagnostics", h.requireAdmin(h.handlePlaybackDiagnostics))
 
-	// Canonical metadata editing, locking, provider search/re-identification, and codec import/export
+	// Canonical metadata editing, locking, provider search/re-identification, and codec import
 	mux.HandleFunc("GET /admin/v1/metadata/providers", h.requireAdmin(h.handleListMetadataProviders))
 	mux.HandleFunc("GET /admin/v1/metadata/search", h.requireAdmin(h.handleSearchMetadata))
 	mux.HandleFunc("GET /admin/v1/items/{itemId}/metadata", h.requireAdmin(h.handleGetMetadata))

@@ -44,7 +44,7 @@ type metadataAdminAdapter struct {
 var _ MetadataAdmin = (*metadataAdminAdapter)(nil)
 
 // NewMetadataAdmin wraps a *metadata.Service as a MetadataAdmin for /admin/v1
-// canonical metadata management, codec import/export, and scraper operations.
+// canonical metadata management, codec import, and scraper operations.
 func NewMetadataAdmin(svc *metadata.Service) MetadataAdmin {
 	if svc == nil {
 		return nil

@@ -1,7 +1,6 @@
 package metacodec
 
 import (
-	"bytes"
 	"errors"
 	"reflect"
 	"strings"
@@ -11,29 +10,74 @@ import (
 func TestRegistryDefaultAndCustom(t *testing.T) {
 	reg := DefaultRegistry()
 
-	wantNames := []string{"emby_nfo", "plex"}
+	wantNames := []string{"emby_nfo"}
 	if got := reg.Names(); !reflect.DeepEqual(got, wantNames) {
 		t.Fatalf("DefaultRegistry().Names() = %v, want %v", got, wantNames)
 	}
 
-	for _, name := range []string{"emby_nfo", "EMBY_NFO", "Plex"} {
+	for _, name := range []string{"emby_nfo", "EMBY_NFO"} {
 		c, ok := reg.Get(name)
 		if !ok || c == nil {
 			t.Fatalf("expected codec %q to be registered", name)
 		}
 	}
 
-	if _, ok := reg.Get("nonexistent"); ok {
-		t.Fatal("expected unknown codec lookup to return false")
+	for _, name := range []string{"plex", "nonexistent"} {
+		if _, ok := reg.Get(name); ok {
+			t.Fatalf("expected unknown codec lookup %q to return false", name)
+		}
 	}
 	if err := reg.Register(nil); err == nil {
 		t.Fatal("expected error registering nil codec")
 	}
 }
 
-func TestEmbyNFOCodecMovieRoundTrip(t *testing.T) {
+func TestEmbyNFOCodecMovieDecode(t *testing.T) {
 	codec := EmbyNFOCodec{}
-	movie := CanonicalMetadata{
+	movieNFO := `<?xml version="1.0" encoding="utf-8"?>
+<movie>
+  <title>Blade Runner 2049</title>
+  <sorttitle>Blade Runner 2049</sorttitle>
+  <originaltitle>Blade Runner 2049</originaltitle>
+  <plot>A young blade runner discovers a long-buried secret.</plot>
+  <tagline>The key to the future is finally unearthed.</tagline>
+  <year>2017</year>
+  <premiered>2017-10-04</premiered>
+  <mpaa>R</mpaa>
+  <rating>8</rating>
+  <ratings>
+    <rating name="imdb" max="10" default="true"><value>8.0</value></rating>
+    <rating name="tmdb" max="10"><value>7.6</value></rating>
+  </ratings>
+  <genre>Science Fiction</genre>
+  <genre>Drama</genre>
+  <tag>cyberpunk</tag>
+  <tag>noir</tag>
+  <studio>Alcon Entertainment</studio>
+  <studio>Columbia Pictures</studio>
+  <uniqueid type="imdb">tt1856101</uniqueid>
+  <uniqueid type="tmdb">335984</uniqueid>
+  <tmdbid>335984</tmdbid>
+  <imdbid>tt1856101</imdbid>
+  <director>Denis Villeneuve</director>
+  <writer>Hampton Fancher</writer>
+  <actor>
+    <name>Ryan Gosling</name>
+    <role>K</role>
+    <order>0</order>
+  </actor>
+  <actor>
+    <name>Harrison Ford</name>
+    <role>Rick Deckard</role>
+    <order>1</order>
+  </actor>
+  <thumb aspect="poster">https://example.com/poster.jpg</thumb>
+  <fanart>
+    <thumb>https://example.com/fanart.jpg</thumb>
+  </fanart>
+</movie>`
+
+	want := CanonicalMetadata{
 		Format:          FormatTag,
 		Version:         FormatVersion,
 		Kind:            KindMovie,
@@ -69,22 +113,12 @@ func TestEmbyNFOCodecMovieRoundTrip(t *testing.T) {
 		},
 	}
 
-	var buf bytes.Buffer
-	if err := codec.Encode(&buf, movie); err != nil {
-		t.Fatalf("Encode movie NFO failed: %v", err)
-	}
-
-	xmlStr := buf.String()
-	if !strings.Contains(xmlStr, "<movie>") || !strings.Contains(xmlStr, "<tmdbid>335984</tmdbid>") {
-		t.Fatalf("unexpected encoded NFO XML:\n%s", xmlStr)
-	}
-
-	decoded, err := codec.Decode(bytes.NewReader(buf.Bytes()))
+	decoded, err := codec.Decode(strings.NewReader(movieNFO))
 	if err != nil {
 		t.Fatalf("Decode movie NFO failed: %v", err)
 	}
-	if !reflect.DeepEqual(decoded, movie) {
-		t.Fatalf("movie NFO round-trip mismatch:\ngot:  %#v\nwant: %#v", decoded, movie)
+	if !reflect.DeepEqual(decoded, want) {
+		t.Fatalf("movie NFO decode mismatch:\ngot:  %#v\nwant: %#v", decoded, want)
 	}
 }
 
@@ -138,21 +172,9 @@ func TestEmbyNFOCodecTVShowSeasonEpisode(t *testing.T) {
 		if !reflect.DeepEqual(doc.ExternalIDs, wantIDs) {
 			t.Fatalf("ExternalIDs = %v, want %v", doc.ExternalIDs, wantIDs)
 		}
-
-		var out bytes.Buffer
-		if err := codec.Encode(&out, doc); err != nil {
-			t.Fatalf("Encode tvshow failed: %v", err)
-		}
-		redecoded, err := codec.Decode(&out)
-		if err != nil {
-			t.Fatalf("re-Decode tvshow failed: %v", err)
-		}
-		if !reflect.DeepEqual(redecoded, doc) {
-			t.Fatalf("tvshow round-trip mismatch:\ngot:  %#v\nwant: %#v", redecoded, doc)
-		}
 	})
 
-	t.Run("episode round-trip including specials season 0", func(t *testing.T) {
+	t.Run("episode decode including specials season 0", func(t *testing.T) {
 		epNFO := `<?xml version="1.0" encoding="utf-8"?>
 <episodedetails>
   <title>One Way Out</title>
@@ -169,6 +191,7 @@ func TestEmbyNFOCodecTVShowSeasonEpisode(t *testing.T) {
     <order>2</order>
   </actor>
   <uniqueid type="tvdb">9301234</uniqueid>
+  <thumb>https://example.com/ep10.jpg</thumb>
 </episodedetails>`
 
 		doc, err := codec.Decode(strings.NewReader(epNFO))
@@ -185,22 +208,32 @@ func TestEmbyNFOCodecTVShowSeasonEpisode(t *testing.T) {
 		if doc.PremiereDate != "2022-11-09" || doc.ReleaseYear != 2022 {
 			t.Fatalf("PremiereDate=%q ReleaseYear=%d, want 2022-11-09 / 2022", doc.PremiereDate, doc.ReleaseYear)
 		}
-
-		var out bytes.Buffer
-		if err := codec.Encode(&out, doc); err != nil {
-			t.Fatalf("Encode episode failed: %v", err)
+		if doc.CommunityRating != 9.5 {
+			t.Fatalf("CommunityRating = %v, want 9.5", doc.CommunityRating)
 		}
-		redecoded, err := codec.Decode(&out)
-		if err != nil {
-			t.Fatalf("re-Decode episode failed: %v", err)
+		wantEntities := []EntityRef{
+			{Kind: EntityPerson, Name: "Toby Haynes", Role: "director"},
+			{Kind: EntityPerson, Name: "Beau Willimon", Role: "writer"},
+			{Kind: EntityPerson, Name: "Andy Serkis", Role: "actor", Character: "Kino Loy", SortOrder: 2},
 		}
-		if !reflect.DeepEqual(redecoded, doc) {
-			t.Fatalf("episode round-trip mismatch:\ngot:  %#v\nwant: %#v", redecoded, doc)
+		if !reflect.DeepEqual(doc.Entities, wantEntities) {
+			t.Fatalf("Entities = %#v, want %#v", doc.Entities, wantEntities)
+		}
+		if doc.Artwork["thumb"] != "https://example.com/ep10.jpg" {
+			t.Fatalf("Artwork = %v, want episode thumb", doc.Artwork)
 		}
 	})
 
-	t.Run("season round-trip", func(t *testing.T) {
-		seasonDoc := CanonicalMetadata{
+	t.Run("season decode", func(t *testing.T) {
+		seasonNFO := `<?xml version="1.0" encoding="utf-8"?>
+<season>
+  <title>Season 2</title>
+  <plot>The rebellion intensifies.</plot>
+  <year>2025</year>
+  <seasonnumber>2</seasonnumber>
+</season>`
+
+		want := CanonicalMetadata{
 			Format:      FormatTag,
 			Version:     FormatVersion,
 			Kind:        KindSeason,
@@ -209,194 +242,28 @@ func TestEmbyNFOCodecTVShowSeasonEpisode(t *testing.T) {
 			ReleaseYear: 2025,
 			Orderings:   []Ordering{{Scheme: OrderingAired, GroupNum: 2}},
 		}
-		var out bytes.Buffer
-		if err := codec.Encode(&out, seasonDoc); err != nil {
-			t.Fatalf("Encode season failed: %v", err)
-		}
-		redecoded, err := codec.Decode(&out)
+		decoded, err := codec.Decode(strings.NewReader(seasonNFO))
 		if err != nil {
 			t.Fatalf("Decode season failed: %v", err)
 		}
-		if !reflect.DeepEqual(redecoded, seasonDoc) {
-			t.Fatalf("season round-trip mismatch:\ngot:  %#v\nwant: %#v", redecoded, seasonDoc)
+		if !reflect.DeepEqual(decoded, want) {
+			t.Fatalf("season decode mismatch:\ngot:  %#v\nwant: %#v", decoded, want)
 		}
 	})
 
-	t.Run("malformed and unsupported NFO", func(t *testing.T) {
+	t.Run("malformed, empty, and unsupported NFO", func(t *testing.T) {
+		if _, err := codec.Decode(strings.NewReader("   ")); !errors.Is(err, ErrEmptyPayload) {
+			t.Fatalf("expected ErrEmptyPayload for whitespace payload, got %v", err)
+		}
 		if _, err := codec.Decode(strings.NewReader(`<musicvideo><title>X</title></musicvideo>`)); !errors.Is(err, ErrInvalidFormat) {
 			t.Fatalf("expected ErrInvalidFormat for unsupported root, got %v", err)
 		}
 		if _, err := codec.Decode(strings.NewReader(`<movie><title>unclosed`)); !errors.Is(err, ErrInvalidFormat) {
 			t.Fatalf("expected ErrInvalidFormat for malformed XML, got %v", err)
 		}
-		var buf bytes.Buffer
-		if err := codec.Encode(&buf, CanonicalMetadata{Kind: KindAlbum}); !errors.Is(err, ErrInvalidFormat) {
-			t.Fatalf("expected ErrInvalidFormat encoding album as NFO, got %v", err)
-		}
 		oversized := "<movie><plot>" + strings.Repeat("x", maxMetadataBytes+10) + "</plot></movie>"
 		if _, err := codec.Decode(strings.NewReader(oversized)); !errors.Is(err, ErrPayloadTooLarge) {
 			t.Fatalf("expected ErrPayloadTooLarge, got %v", err)
-		}
-	})
-}
-
-func TestPlexCodecJSONAndXML(t *testing.T) {
-	codec := PlexCodec{}
-
-	t.Run("JSON round-trip for movie", func(t *testing.T) {
-		doc := CanonicalMetadata{
-			Format:          FormatTag,
-			Version:         FormatVersion,
-			Kind:            KindMovie,
-			CanonicalKey:    "plex://movie/5d776825880197001ec9038e",
-			Title:           "Dune",
-			SortTitle:       "Dune",
-			OriginalTitle:   "Dune: Part One",
-			Overview:        "Paul Atreides travels to the most dangerous planet in the universe.",
-			Tagline:         "It begins.",
-			ReleaseYear:     2021,
-			PremiereDate:    "2021-10-22",
-			ParentalRating:  "PG-13",
-			CommunityRating: 8.0,
-			Genres:          []string{"Adventure", "Sci-Fi"},
-			Tags:            []string{"4K", "HDR"},
-			Studios:         []string{"Legendary Pictures"},
-			ExternalIDs: map[string]string{
-				"imdb": "tt1160419",
-				"tmdb": "438631",
-			},
-			Ratings: map[string]float64{
-				"audience": 8.9,
-				"critic":   8.3,
-			},
-			Entities: []EntityRef{
-				{Kind: EntityPerson, Name: "Denis Villeneuve", Role: "director"},
-				{Kind: EntityPerson, Name: "Jon Spaihts", Role: "writer"},
-				{Kind: EntityPerson, Name: "Timothée Chalamet", Role: "actor", Character: "Paul Atreides", SortOrder: 0},
-				{Kind: EntityPerson, Name: "Rebecca Ferguson", Role: "actor", Character: "Lady Jessica", SortOrder: 1},
-			},
-			Artwork: map[string]string{
-				"backdrop": "/library/metadata/42/art/1",
-				"logo":     "/library/metadata/42/clearLogo/1",
-				"poster":   "/library/metadata/42/thumb/1",
-			},
-		}
-
-		var buf bytes.Buffer
-		if err := codec.Encode(&buf, doc); err != nil {
-			t.Fatalf("Plex Encode failed: %v", err)
-		}
-		decoded, err := codec.Decode(&buf)
-		if err != nil {
-			t.Fatalf("Plex JSON Decode failed: %v", err)
-		}
-		if !reflect.DeepEqual(decoded, doc) {
-			t.Fatalf("Plex JSON round-trip mismatch:\ngot:  %#v\nwant: %#v", decoded, doc)
-		}
-	})
-
-	t.Run("XML import for episode Video", func(t *testing.T) {
-		plexXML := `<?xml version="1.0" encoding="UTF-8"?>
-<MediaContainer size="1">
-  <Video ratingKey="7001" guid="com.plexapp.agents.thetvdb://81189/5/14?lang=en"
-         type="episode" title="Ozymandias" titleSort="Ozymandias"
-         summary="Everyone copes with radically changed circumstances."
-         year="2013" originallyAvailableAt="2013-09-15"
-         contentRating="TV-MA" rating="9.9" studio="AMC"
-         parentIndex="5" index="14"
-         thumb="/library/metadata/7001/thumb/1" art="/library/metadata/7001/art/1">
-    <Genre tag="Crime"/>
-    <Genre tag="Drama"/>
-    <Label tag="favorite"/>
-    <Director tag="Rian Johnson"/>
-    <Writer tag="Moira Walley-Beckett"/>
-    <Role tag="Bryan Cranston" role="Walter White"/>
-    <Guid id="imdb://tt2301451"/>
-    <Guid id="tmdb://62161"/>
-  </Video>
-</MediaContainer>`
-
-		doc, err := codec.Decode(strings.NewReader(plexXML))
-		if err != nil {
-			t.Fatalf("Plex XML Video Decode failed: %v", err)
-		}
-		if doc.Kind != KindEpisode {
-			t.Fatalf("Kind = %q, want %q", doc.Kind, KindEpisode)
-		}
-		wantOrd := []Ordering{{Scheme: OrderingAired, GroupNum: 5, ItemNum: 14}}
-		if !reflect.DeepEqual(doc.Orderings, wantOrd) {
-			t.Fatalf("Orderings = %#v, want %#v", doc.Orderings, wantOrd)
-		}
-		wantIDs := map[string]string{"imdb": "tt2301451", "tmdb": "62161", "tvdb": "81189"}
-		if !reflect.DeepEqual(doc.ExternalIDs, wantIDs) {
-			t.Fatalf("ExternalIDs = %v, want %v", doc.ExternalIDs, wantIDs)
-		}
-		if doc.Artwork["thumb"] != "/library/metadata/7001/thumb/1" || doc.Artwork["backdrop"] != "/library/metadata/7001/art/1" {
-			t.Fatalf("unexpected episode Artwork: %v", doc.Artwork)
-		}
-
-		// Encode to Plex JSON and re-decode.
-		var buf bytes.Buffer
-		if err := codec.Encode(&buf, doc); err != nil {
-			t.Fatalf("Plex Encode episode failed: %v", err)
-		}
-		redecoded, err := codec.Decode(&buf)
-		if err != nil {
-			t.Fatalf("Plex re-Decode episode failed: %v", err)
-		}
-		if !reflect.DeepEqual(redecoded, doc) {
-			t.Fatalf("Plex episode round-trip mismatch:\ngot:  %#v\nwant: %#v", redecoded, doc)
-		}
-	})
-
-	t.Run("XML import for show Directory", func(t *testing.T) {
-		plexXML := `<MediaContainer size="1">
-  <Directory ratingKey="100" guid="plex://show/abc123" type="show"
-             title="Severance" originallyAvailableAt="2022-02-18"
-             contentRating="TV-MA" audienceRating="8.7" studio="Apple TV+">
-    <Genre tag="Thriller"/>
-    <Guid id="tmdb://95396"/>
-  </Directory>
-</MediaContainer>`
-
-		doc, err := codec.Decode(strings.NewReader(plexXML))
-		if err != nil {
-			t.Fatalf("Plex XML Directory Decode failed: %v", err)
-		}
-		if doc.Kind != KindSeries {
-			t.Fatalf("Kind = %q, want %q", doc.Kind, KindSeries)
-		}
-		if doc.CanonicalKey != "plex://show/abc123" {
-			t.Fatalf("CanonicalKey = %q, want plex://show/abc123", doc.CanonicalKey)
-		}
-		if doc.ReleaseYear != 2022 {
-			t.Fatalf("ReleaseYear = %d, want 2022", doc.ReleaseYear)
-		}
-		if doc.CommunityRating != 8.7 || doc.Ratings["audience"] != 8.7 {
-			t.Fatalf("unexpected ratings: community=%v ratings=%v", doc.CommunityRating, doc.Ratings)
-		}
-	})
-
-	t.Run("rejects malformed and oversized Plex payloads", func(t *testing.T) {
-		badInputs := []string{
-			`{}`,
-			`{"MediaContainer":{"size":0,"Metadata":[]}}`,
-			`{"MediaContainer":{"size":1,"Metadata":[{"title":"A"}]}}{"trailing":1}`,
-			`<WrongRoot/>`,
-			`<MediaContainer size="0"></MediaContainer>`,
-			`<MediaContainer><Video title="unclosed`,
-			`not json or xml`,
-		}
-		for _, in := range badInputs {
-			if _, err := codec.Decode(strings.NewReader(in)); !errors.Is(err, ErrInvalidFormat) {
-				t.Fatalf("Decode(%q) error = %v, want %v", in, err, ErrInvalidFormat)
-			}
-		}
-
-		oversized := `{"MediaContainer":{"size":1,"Metadata":[{"summary":"` +
-			strings.Repeat("z", maxMetadataBytes+10) + `"}]}}`
-		if _, err := codec.Decode(strings.NewReader(oversized)); !errors.Is(err, ErrPayloadTooLarge) {
-			t.Fatalf("oversized Plex Decode error = %v, want %v", err, ErrPayloadTooLarge)
 		}
 	})
 }

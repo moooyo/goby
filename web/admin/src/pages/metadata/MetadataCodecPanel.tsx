@@ -91,7 +91,7 @@ export function MetadataCodecPanel({
           <input
             id="import-file"
             type="file"
-            accept=".nfo,.xml,.json,.txt"
+            accept=".nfo,.xml"
             onChange={(e) => void handleImportFile(e)}
           />
         </div>
@@ -102,7 +102,7 @@ export function MetadataCodecPanel({
             id="import-payload"
             rows={8}
             className="mono"
-            placeholder="Paste NFO XML or Plex JSON..."
+            placeholder="Paste Emby/Kodi NFO XML..."
             value={importPayload}
             onChange={(e) => setImportPayload(e.target.value)}
           />

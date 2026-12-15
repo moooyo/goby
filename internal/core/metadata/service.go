@@ -69,7 +69,7 @@ type Scraper interface {
 type Option func(*Service)
 
 // WithRegistry overrides the codec registry used by Service. When omitted,
-// metacodec.DefaultRegistry() ("emby_nfo", "plex") is installed.
+// metacodec.DefaultRegistry() ("emby_nfo") is installed.
 func WithRegistry(reg *metacodec.Registry) Option {
 	return func(s *Service) {
 		if reg != nil {

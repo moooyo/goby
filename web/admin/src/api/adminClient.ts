@@ -562,10 +562,6 @@ export class AdminClient {
     format: MetadataFormat,
     payload: string,
   ): Promise<MetadataDocument> {
-    const contentType =
-      format === 'emby_nfo'
-        ? 'application/xml; charset=utf-8'
-        : 'application/json; charset=utf-8';
     const resp = await this.http.requestRaw(
       'POST',
       `/admin/v1/items/${encodeId(itemId)}/metadata/import?format=${encodeURIComponent(format)}`,
@@ -573,7 +569,7 @@ export class AdminClient {
       {
         headers: {
           Accept: 'application/json',
-          'Content-Type': contentType,
+          'Content-Type': 'application/xml; charset=utf-8',
         },
       },
     );

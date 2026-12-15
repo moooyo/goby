@@ -323,7 +323,7 @@ func TestZeroCompatNativeLoop(t *testing.T) {
 		t.Fatalf("expected watched detail RYW, got %+v", itemAfterStop.UserState)
 	}
 
-	// 7. Admin manual metadata edit + field lock + codec export (goby, emby_nfo, plex).
+	// 7. Admin manual metadata edit + field lock + emby_nfo import.
 	metaURL := fmt.Sprintf("%s/admin/v1/items/%d/metadata", srv.URL, movie.ID)
 	var updatedMeta adminapi.MetadataDocument
 	doJSON(t, client, http.MethodPut, metaURL, adminLogin.AccessToken, adminapi.UpdateMetadataRequest{

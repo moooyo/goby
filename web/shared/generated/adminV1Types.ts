@@ -848,7 +848,7 @@ export interface AdminV1Operations {
       404: ErrorEnvelope;
     };
   };
-  /** Import metadata using emby_nfo or plex codec respecting locked_fields */
+  /** Import metadata using emby_nfo codec respecting locked_fields */
   importItemMetadata: {
     method: 'POST';
     path: '/admin/v1/items/{itemId}/metadata/import';
@@ -856,7 +856,7 @@ export interface AdminV1Operations {
       itemId: number;
     };
     queryParams: {
-      format?: 'emby_nfo' | 'plex';
+      format?: 'emby_nfo';
     };
     responses: {
       200: MetadataDocument;
