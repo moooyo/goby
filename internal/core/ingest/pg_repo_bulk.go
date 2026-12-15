@@ -15,23 +15,6 @@ import (
 // while normal Scanner batches (default 512 assets) flush in one RTT per stage.
 const maxBulkUnnestRows = 4096
 
-func dedupSortedNonEmptyStrings(raw []string) []string {
-	if len(raw) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(raw))
-	for _, s := range raw {
-		if s != "" {
-			out = append(out, s)
-		}
-	}
-	if len(out) <= 1 {
-		return out
-	}
-	slices.Sort(out)
-	return slices.Compact(out)
-}
-
 func (r *PGRepository) loadExistingAssetBindingsTx(
 	ctx context.Context,
 	tx pgx.Tx,
@@ -159,6 +142,73 @@ func (r *PGRepository) loadActiveItemsByCanonicalKeysTx(
 	return out, nil
 }
 
+// partitionPreservedAssetsTx inspects existing media_assets at rel_path and splits
+// assets into normal graph-driven assets vs assets whose manual split/merge bindings
+// must be preserved in-place.
+func (r *PGRepository) partitionPreservedAssetsTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	libraryID int64,
+	assets []ScannedAsset,
+) (map[string]existingAssetBinding, []ScannedAsset, []preservedAssetWork, error) {
+	relPaths := make([]string, len(assets))
+	for i := range assets {
+		relPaths[i] = assets[i].RelPath
+	}
+	existingBindings, err := r.loadExistingAssetBindingsTx(ctx, tx, libraryID, relPaths)
+	if err != nil || len(existingBindings) == 0 {
+		return existingBindings, assets, nil, err
+	}
+
+	var mergeCandidateKeys []string
+	for i := range assets {
+		a := &assets[i]
+		ex, ok := existingBindings[a.RelPath]
+		if !ok || !ex.ItemActive {
+			continue
+		}
+		if ex.ItemCanonicalKey != a.Parsed.CanonicalKey && !strings.HasPrefix(ex.ItemCanonicalKey, "split:") {
+			mergeCandidateKeys = append(mergeCandidateKeys, a.Parsed.CanonicalKey)
+		}
+	}
+	activeItemByKey, err := r.loadActiveItemsByCanonicalKeysTx(ctx, tx, libraryID, mergeCandidateKeys)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	normalAssets := make([]ScannedAsset, 0, len(assets))
+	var preservedAssets []preservedAssetWork
+	var preservedByPath map[string]preservedAssetWork
+	for i := range assets {
+		a := assets[i]
+		if ex, ok := existingBindings[a.RelPath]; ok {
+			activeID, hasActive := activeItemByKey[a.Parsed.CanonicalKey]
+			conflictingActive := hasActive && activeID != ex.ItemID
+			if shouldPreserveExistingAssetBinding(a, ex, conflictingActive) {
+				pw := preservedAssetWork{Asset: a, Binding: ex}
+				if preservedByPath == nil {
+					preservedByPath = make(map[string]preservedAssetWork)
+				}
+				if _, dup := preservedByPath[a.RelPath]; !dup {
+					preservedAssets = append(preservedAssets, pw)
+				}
+				preservedByPath[a.RelPath] = pw
+				continue
+			}
+		}
+		normalAssets = append(normalAssets, a)
+	}
+	if len(preservedAssets) > 1 {
+		slices.SortFunc(preservedAssets, func(a, b preservedAssetWork) int {
+			return strings.Compare(a.Asset.RelPath, b.Asset.RelPath)
+		})
+	}
+	for i := range preservedAssets {
+		preservedAssets[i] = preservedByPath[preservedAssets[i].Asset.RelPath]
+	}
+	return existingBindings, normalAssets, preservedAssets, nil
+}
+
 // upsertAssetsBulkTx flushes a batch of scanned assets in bounded set-based SQL
 // stages within tx, preserving safe manual split/merge version bindings,
 // cleaning up stale playable_segments on rebind, maintaining strict deterministic
@@ -178,63 +228,9 @@ func (r *PGRepository) upsertAssetsBulkTx(
 
 	// Stage 0: Inspect existing media_assets at rel_path so safe manual split/merge
 	// bindings are preserved in-place instead of being undone by path parsing.
-	relPaths := make([]string, len(assets))
-	for i := range assets {
-		relPaths[i] = assets[i].RelPath
-	}
-	existingBindings, err := r.loadExistingAssetBindingsTx(ctx, tx, libraryID, relPaths)
+	existingBindings, normalAssets, preservedAssets, err := r.partitionPreservedAssetsTx(ctx, tx, libraryID, assets)
 	if err != nil {
 		return nil, err
-	}
-
-	normalAssets := assets
-	var preservedAssets []preservedAssetWork
-	if len(existingBindings) > 0 {
-		var mergeCandidateKeys []string
-		for i := range assets {
-			a := &assets[i]
-			ex, ok := existingBindings[a.RelPath]
-			if !ok || !ex.ItemActive {
-				continue
-			}
-			if ex.ItemCanonicalKey != a.Parsed.CanonicalKey && !strings.HasPrefix(ex.ItemCanonicalKey, "split:") {
-				mergeCandidateKeys = append(mergeCandidateKeys, a.Parsed.CanonicalKey)
-			}
-		}
-		activeItemByKey, err := r.loadActiveItemsByCanonicalKeysTx(ctx, tx, libraryID, mergeCandidateKeys)
-		if err != nil {
-			return nil, err
-		}
-
-		normalAssets = make([]ScannedAsset, 0, len(assets))
-		var preservedByPath map[string]preservedAssetWork
-		for i := range assets {
-			a := assets[i]
-			if ex, ok := existingBindings[a.RelPath]; ok {
-				activeID, hasActive := activeItemByKey[a.Parsed.CanonicalKey]
-				conflictingActive := hasActive && activeID != ex.ItemID
-				if shouldPreserveExistingAssetBinding(a, ex, conflictingActive) {
-					pw := preservedAssetWork{Asset: a, Binding: ex}
-					if preservedByPath == nil {
-						preservedByPath = make(map[string]preservedAssetWork)
-					}
-					if _, dup := preservedByPath[a.RelPath]; !dup {
-						preservedAssets = append(preservedAssets, pw)
-					}
-					preservedByPath[a.RelPath] = pw
-					continue
-				}
-			}
-			normalAssets = append(normalAssets, a)
-		}
-		if len(preservedAssets) > 1 {
-			slices.SortFunc(preservedAssets, func(a, b preservedAssetWork) int {
-				return strings.Compare(a.Asset.RelPath, b.Asset.RelPath)
-			})
-		}
-		for i := range preservedAssets {
-			preservedAssets[i] = preservedByPath[preservedAssets[i].Asset.RelPath]
-		}
 	}
 
 	graph := buildIngestBatchGraph(normalAssets)
@@ -372,25 +368,11 @@ func (r *PGRepository) upsertAssetsBulkTx(
 	})
 
 	streamCols := buildBulkMediaStreamColumnsFromPhysical(allPhysicalAssets, assetIDByPath)
-	if len(existingAssetIDs) > 0 {
-		for start := 0; start < len(existingAssetIDs); start += maxBulkUnnestRows {
-			end := min(start+maxBulkUnnestRows, len(existingAssetIDs))
-			pgBatch.Queue(`DELETE FROM media_streams WHERE asset_id = ANY($1::bigint[])`, existingAssetIDs[start:end])
-		}
-	}
+	queueBulkDeleteMediaStreams(pgBatch, existingAssetIDs)
 	queueBulkMediaStreams(pgBatch, streamCols)
 
 	chapCols := buildBulkChapterColumnsFromPhysical(allPhysicalAssets, assetIDByPath)
-	if len(existingAssetIDs) > 0 {
-		for start := 0; start < len(existingAssetIDs); start += maxBulkUnnestRows {
-			end := min(start+maxBulkUnnestRows, len(existingAssetIDs))
-			pgBatch.Queue(`
-				DELETE FROM media_markers
-				WHERE asset_id = ANY($1::bigint[]) AND kind = 'chapter' AND source = 'container'`,
-				existingAssetIDs[start:end],
-			)
-		}
-	}
+	queueBulkDeleteContainerChapters(pgBatch, existingAssetIDs)
 	queueBulkContainerChapters(pgBatch, chapCols)
 
 	// Collect UpsertedRecords and pipeline search_updated_at.
@@ -432,14 +414,7 @@ func (r *PGRepository) upsertAssetsBulkTx(
 
 	if len(unstampedIDs) > 0 {
 		if touchSearchInBatch {
-			if normIDs := dedupSortedPositiveIDs(unstampedIDs); len(normIDs) > 0 {
-				pgBatch.Queue(`
-					UPDATE catalog_items
-					SET search_updated_at = now()
-					WHERE id = ANY($1::bigint[])`,
-					normIDs,
-				)
-			}
+			queueBulkTouchSearchUpdatedAt(pgBatch, dedupSortedPositiveIDs(unstampedIDs))
 		} else if extraUnstampedItemIDs != nil {
 			*extraUnstampedItemIDs = append(*extraUnstampedItemIDs, unstampedIDs...)
 		}
@@ -554,34 +529,15 @@ func (r *PGRepository) bulkUpsertCatalogItems(
 					missingKeys = append(missingKeys, ck)
 				}
 			}
-			if len(missingKeys) > 0 {
-				exRows, err := tx.Query(ctx, `
-					SELECT canonical_key, id
-					FROM catalog_items
-					WHERE library_id = $1
-					  AND deleted_at IS NULL
-					  AND canonical_key = ANY($2::text[])`,
-					libraryID, missingKeys,
-				)
-				if err != nil {
-					return nil, nil, nil, err
-				}
-				for exRows.Next() {
-					var ck string
-					var id int64
-					if err := exRows.Scan(&ck, &id); err != nil {
-						exRows.Close()
-						return nil, nil, nil, err
-					}
-					idByKey[ck] = id
-					insertedByKey[ck] = false
-					if id > 0 {
-						unstampedIDs = append(unstampedIDs, id)
-					}
-				}
-				exRows.Close()
-				if err := exRows.Err(); err != nil {
-					return nil, nil, nil, err
+			found, err := r.loadActiveItemsByCanonicalKeysTx(ctx, tx, libraryID, missingKeys)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			for ck, id := range found {
+				idByKey[ck] = id
+				insertedByKey[ck] = false
+				if id > 0 {
+					unstampedIDs = append(unstampedIDs, id)
 				}
 			}
 		}
@@ -1114,5 +1070,47 @@ func queueBulkContainerChapters(pgBatch *pgx.Batch, chapCols bulkChapterColumns)
 		pgBatch.Queue(bulkUpsertContainerChaptersSQL,
 			chapCols.assetIDs[start:end], chapCols.startMS[start:end], chapCols.endMS[start:end], chapCols.titles[start:end],
 		)
+	}
+}
+
+func queueBulkIDSlice(pgBatch *pgx.Batch, sql string, ids []int64) {
+	for start := 0; start < len(ids); start += maxBulkUnnestRows {
+		end := min(start+maxBulkUnnestRows, len(ids))
+		pgBatch.Queue(sql, ids[start:end])
+	}
+}
+
+func queueBulkDeleteMediaStreams(pgBatch *pgx.Batch, assetIDs []int64) {
+	queueBulkIDSlice(pgBatch, `DELETE FROM media_streams WHERE asset_id = ANY($1::bigint[])`, assetIDs)
+}
+
+func queueBulkDeleteContainerChapters(pgBatch *pgx.Batch, assetIDs []int64) {
+	queueBulkIDSlice(pgBatch, `
+		DELETE FROM media_markers
+		WHERE asset_id = ANY($1::bigint[]) AND kind = 'chapter' AND source = 'container'`,
+		assetIDs,
+	)
+}
+
+func queueBulkTouchSearchUpdatedAt(pgBatch *pgx.Batch, itemIDs []int64) {
+	queueBulkIDSlice(pgBatch, `
+		UPDATE catalog_items
+		SET search_updated_at = now()
+		WHERE id = ANY($1::bigint[])`,
+		itemIDs,
+	)
+}
+
+const bulkUpdateSidecarDigestsSQL = `
+	UPDATE media_assets AS a
+	SET sidecar_digest = u.digest,
+	    updated_at     = now()
+	FROM unnest($2::bigint[], $3::text[]) AS u(asset_id, digest)
+	WHERE a.id = u.asset_id AND a.library_id = $1`
+
+func queueBulkSidecarDigests(pgBatch *pgx.Batch, libraryID int64, assetIDs []int64, digests []string) {
+	for start := 0; start < len(assetIDs); start += maxBulkUnnestRows {
+		end := min(start+maxBulkUnnestRows, len(assetIDs))
+		pgBatch.Queue(bulkUpdateSidecarDigestsSQL, libraryID, assetIDs[start:end], digests[start:end])
 	}
 }

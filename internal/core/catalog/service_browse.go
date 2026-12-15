@@ -213,8 +213,10 @@ func (s *Service) Search(ctx context.Context, access UserAccess, query string, k
 	return nil, ErrSearchUnavailable
 }
 
-// GetDetailStatic returns the cached, RBAC-checked static ItemDetail WITHOUT
-// loading per-user playstate.
+// GetDetailStatic returns a shallow top-level copy of the cached, RBAC-checked
+// static ItemDetail WITHOUT loading per-user playstate.
+// Nested slices, maps, and Versions/Assets/Streams/Markers/Entities are shared
+// immutable snapshots; callers MUST NOT mutate them in place.
 func (s *Service) GetDetailStatic(ctx context.Context, access UserAccess, itemID int64) (*ItemDetail, error) {
 	if s.repo == nil || itemID <= 0 {
 		return nil, ErrNotFound
@@ -226,16 +228,20 @@ func (s *Service) GetDetailStatic(ctx context.Context, access UserAccess, itemID
 	if !access.AllowsItem(&detail.ItemSummary) || !access.AllowsTags(detail.Tags) {
 		return nil, ErrForbidden
 	}
-	return cloneItemDetail(detail), nil
+	return shallowCopyItemDetail(detail), nil
 }
 
 // PlaybackSources returns the static ItemDetail for source evaluation.
+// Nested slices, maps, and media structures are shared immutable snapshots;
+// callers MUST NOT mutate them in place.
 func (s *Service) PlaybackSources(ctx context.Context, access UserAccess, itemID int64) (*ItemDetail, error) {
 	return s.GetDetailStatic(ctx, access, itemID)
 }
 
 // Presentation returns technical sources, attachments, and timeline markers,
 // optionally overlaying per-user resume state.
+// Nested slices, maps, and media structures are shared immutable snapshots;
+// callers MUST NOT mutate them in place.
 func (s *Service) Presentation(ctx context.Context, access UserAccess, itemID int64, resume bool) (*ItemDetail, error) {
 	detail, err := s.GetDetailStatic(ctx, access, itemID)
 	if err != nil || !resume {
@@ -292,7 +298,9 @@ func (s *Service) VisitDeliveryAssets(ctx context.Context, access UserAccess, it
 
 // GetDetail performs on-demand ItemDetail hydration backed by the flat short-TTL
 // detailCache and singleflight coalescing, while enforcing UserAccess and
-// overlaying live UserState.
+// overlaying live UserState on a per-call shallow copy.
+// Nested slices, maps, and media structures are shared immutable snapshots;
+// callers MUST NOT mutate them in place.
 func (s *Service) GetDetail(ctx context.Context, access UserAccess, itemID int64) (*ItemDetail, error) {
 	detail, err := s.GetDetailStatic(ctx, access, itemID)
 	if err != nil {
@@ -326,14 +334,6 @@ func (s *Service) withViewerState(ctx context.Context, access UserAccess, detail
 	return detail, nil
 }
 
-func (s *Service) loadDetailSingleflight(ctx context.Context, itemID int64) (*ItemDetail, error) {
-	detail, err := s.loadDetailSnapshot(ctx, itemID)
-	if err != nil {
-		return nil, err
-	}
-	return cloneItemDetail(detail), nil
-}
-
 func (s *Service) loadDetailSnapshot(ctx context.Context, itemID int64) (*ItemDetail, error) {
 	if s.detailCache != nil {
 		if cached, ok := s.detailCache.snapshot(itemID); ok {
@@ -353,13 +353,13 @@ func (s *Service) loadDetailSnapshot(ctx context.Context, itemID int64) (*ItemDe
 		if loaded == nil {
 			return nil, ErrNotFound
 		}
-		normalizeDetailTags(loaded)
-		canonical := cloneItemDetail(loaded)
+		canonical := *loaded
+		normalizeDetailTags(&canonical)
 		canonical.UserState = UserItemSummary{}
 		if s.detailCache != nil {
-			s.detailCache.SetImmutable(canonical)
+			s.detailCache.SetImmutable(&canonical)
 		}
-		return canonical, nil
+		return &canonical, nil
 	})
 }
 
@@ -388,37 +388,30 @@ func (s *Service) fetchBatchDetailsToCache(
 		}
 		kb.WriteString(strconv.FormatInt(id, 10))
 	}
-	canonicals, err := s.batchDetailFlight.Do(ctx, kb.String(), func(loadCtx context.Context) (map[int64]*ItemDetail, error) {
+	return s.batchDetailFlight.Do(ctx, kb.String(), func(loadCtx context.Context) (map[int64]*ItemDetail, error) {
 		fetched, err := batchRepo.GetItemDetails(loadCtx, sorted)
 		if err != nil {
 			return nil, err
 		}
 		res := make(map[int64]*ItemDetail, len(fetched))
 		for id, det := range fetched {
-			d := det
-			normalizeDetailTags(&d)
-			canonical := cloneItemDetail(&d)
+			canonical := det
+			normalizeDetailTags(&canonical)
 			canonical.UserState = UserItemSummary{}
 			if s.detailCache != nil {
-				s.detailCache.SetImmutable(canonical)
+				s.detailCache.SetImmutable(&canonical)
 			}
-			res[id] = canonical
+			res[id] = &canonical
 		}
 		return res, nil
 	})
-	if err != nil {
-		return nil, err
-	}
-	out := make(map[int64]*ItemDetail, len(canonicals))
-	for id, c := range canonicals {
-		out[id] = cloneItemDetail(c)
-	}
-	return out, nil
 }
 
 // GetDetails hydrates multiple ItemDetail records, serving hits from detailCache,
 // fetching all uncached misses in a single bulk repository round-trip when supported,
-// enforcing UserAccess RBAC, and overlaying live UserState.
+// enforcing UserAccess RBAC, and overlaying live UserState on per-call shallow copies.
+// Nested slices, maps, and media structures are shared immutable snapshots;
+// callers MUST NOT mutate them in place.
 func (s *Service) GetDetails(ctx context.Context, access UserAccess, itemIDs []int64) (map[int64]ItemDetail, error) {
 	out := make(map[int64]ItemDetail)
 	if s == nil || s.repo == nil || len(itemIDs) == 0 {
@@ -445,7 +438,7 @@ func (s *Service) GetDetails(ctx context.Context, access UserAccess, itemIDs []i
 	var misses []int64
 	for _, id := range uniqueIDs {
 		if s.detailCache != nil {
-			if cached, ok := s.detailCache.Get(id); ok {
+			if cached, ok := s.detailCache.snapshot(id); ok {
 				raw[id] = cached
 				continue
 			}
@@ -454,7 +447,7 @@ func (s *Service) GetDetails(ctx context.Context, access UserAccess, itemIDs []i
 	}
 
 	if len(misses) == 1 {
-		loaded, err := s.loadDetailSingleflight(ctx, misses[0])
+		loaded, err := s.loadDetailSnapshot(ctx, misses[0])
 		if err != nil {
 			if !errors.Is(err, ErrNotFound) {
 				return nil, err
@@ -473,7 +466,7 @@ func (s *Service) GetDetails(ctx context.Context, access UserAccess, itemIDs []i
 			}
 		} else {
 			for _, id := range misses {
-				loaded, err := s.loadDetailSingleflight(ctx, id)
+				loaded, err := s.loadDetailSnapshot(ctx, id)
 				if err != nil {
 					if errors.Is(err, ErrNotFound) {
 						continue
@@ -503,11 +496,12 @@ func (s *Service) GetDetails(ctx context.Context, access UserAccess, itemIDs []i
 		if det == nil || !access.AllowsItem(&det.ItemSummary) || !access.AllowsTags(det.Tags) {
 			continue
 		}
+		cp := *det
 		if st, ok := states[id]; ok {
-			det.UserState = st
+			cp.UserState = st
 		}
-		s.overlayWriteThroughItem(access.UserID, &det.ItemSummary)
-		out[id] = *det
+		s.overlayWriteThroughItem(access.UserID, &cp.ItemSummary)
+		out[id] = cp
 	}
 	return out, nil
 }

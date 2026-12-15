@@ -215,6 +215,14 @@ type MediaMarker struct {
 
 // ItemDetail extends ItemSummary with on-demand hydrated rich metadata, media streams,
 // entity credits, and timed markers.
+//
+// Immutability contract: ItemDetail values returned by Service.GetDetail,
+// Service.GetDetails, Service.GetDetailStatic, Service.PlaybackSources, and
+// Service.Presentation are shallow top-level copies backed by shared immutable
+// DetailCache entries. Callers may overwrite top-level fields on their returned
+// struct (such as UserState, PosterURL, BackdropURL, or replacing a slice/map
+// header), but MUST NOT mutate any nested slice elements, map entries, or
+// Versions/Assets/Streams/Attachments/Segments/Entities/Markers in place.
 type ItemDetail struct {
 	ItemSummary
 	Overview    string             `json:"overview,omitempty"`

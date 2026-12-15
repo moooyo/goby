@@ -41,6 +41,52 @@ export type QueryParamValue =
   | null
   | undefined;
 
+export interface OperationSpec {
+  readonly method: string;
+  readonly path: string;
+}
+
+type SuccessStatus = 200 | 201 | 202 | 204;
+
+export type OperationResponse<Op> = Op extends { responses: infer R }
+  ? Extract<keyof R, SuccessStatus> extends never
+    ? unknown
+    : R[Extract<keyof R, SuccessStatus>]
+  : unknown;
+
+type HasRequiredKeys<T> = {
+  [K in keyof T]-?: Record<never, never> extends Pick<T, K> ? never : K;
+}[keyof T] extends never
+  ? false
+  : true;
+
+type PathArg<Op> = Op extends { pathParams: infer P } ? { path: P } : { path?: never };
+
+type QueryArg<Op> = Op extends { queryParams: infer Q }
+  ? HasRequiredKeys<Q> extends true
+    ? { query: Q }
+    : { query?: Q }
+  : { query?: never };
+
+type BodyArg<Op> = 'requestBody' extends keyof Op
+  ? undefined extends Op['requestBody']
+    ? { body?: Exclude<Op['requestBody'], undefined> }
+    : { body: Op['requestBody'] }
+  : { body?: never };
+
+export type OperationCallArgs<Op> = PathArg<Op> &
+  QueryArg<Op> &
+  BodyArg<Op> & {
+    options?: HttpRequestOptions;
+  };
+
+export type OperationCaller<Ops> = <K extends keyof Ops>(
+  opId: K,
+  ...rest: Record<never, never> extends OperationCallArgs<Ops[K]>
+    ? [args?: OperationCallArgs<Ops[K]>]
+    : [args: OperationCallArgs<Ops[K]>]
+) => Promise<OperationResponse<Ops[K]>>;
+
 interface ErrorEnvelopeLike {
   error?: {
     code?: string;
@@ -134,6 +180,31 @@ export function buildPathWithQuery(
   }
   const qs = params.toString();
   return qs ? `${path}?${qs}` : path;
+}
+
+export function interpolatePath(
+  template: string,
+  params?: Record<string, string | number>,
+): string {
+  if (!params) {
+    return template;
+  }
+  return template.replace(/\{([^}]+)\}/g, (_match, key: string) => {
+    const value = params[key];
+    if (value === undefined || value === null) {
+      throw new Error(`Missing required path parameter: ${key}`);
+    }
+    return encodeURIComponent(String(value));
+  });
+}
+
+export function buildOperationPath(
+  template: string,
+  path?: Record<string, string | number>,
+  query?: Record<string, QueryParamValue>,
+): string {
+  const resolved = interpolatePath(template, path);
+  return query ? buildPathWithQuery(resolved, query) : resolved;
 }
 
 export class HttpClient {
@@ -278,6 +349,35 @@ export class HttpClient {
   ): Promise<Blob> {
     const resp = await this.requestRaw(method, path, undefined, options);
     return resp.blob();
+  }
+
+  callOp<Ops, K extends keyof Ops>(
+    specs: { readonly [P in keyof Ops]: OperationSpec },
+    opId: K,
+    ...rest: Record<never, never> extends OperationCallArgs<Ops[K]>
+      ? [args?: OperationCallArgs<Ops[K]>]
+      : [args: OperationCallArgs<Ops[K]>]
+  ): Promise<OperationResponse<Ops[K]>> {
+    const spec = specs[opId];
+    const args = rest[0] as
+      | {
+          path?: Record<string, string | number>;
+          query?: Record<string, QueryParamValue>;
+          body?: unknown;
+          options?: HttpRequestOptions;
+        }
+      | undefined;
+    const urlPath = buildOperationPath(spec.path, args?.path, args?.query);
+    return this.requestJson<OperationResponse<Ops[K]>>(
+      spec.method,
+      urlPath,
+      args?.body,
+      args?.options,
+    );
+  }
+
+  op<Ops>(specs: { readonly [P in keyof Ops]: OperationSpec }): OperationCaller<Ops> {
+    return (opId, ...rest) => this.callOp<Ops, typeof opId>(specs, opId, ...rest);
   }
 
   sendJsonKeepalive(

@@ -2,7 +2,6 @@ package catalog
 
 import (
 	"container/list"
-	"maps"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -32,8 +31,9 @@ type detailCacheShard struct {
 	lru   *list.List
 }
 
-// detailCache is a flat, short-TTL 16-shard bounded LRU cache for ItemDetail
-// records with deep-copy isolation and synchronous invalidation on write.
+// detailCache is a flat, short-TTL 16-shard bounded LRU cache for structurally
+// immutable ItemDetail records with shallow-copy read isolation and synchronous
+// invalidation on write.
 type detailCache struct {
 	shards   [detailCacheShards]detailCacheShard
 	ttl      time.Duration
@@ -106,10 +106,16 @@ func (c *detailCache) Len() int {
 	return total
 }
 
-// Get returns a defensive deep copy of the cached ItemDetail.
+// Get returns a shallow top-level copy of the cached ItemDetail so callers can
+// overlay per-user UserState or response-scoped top-level fields without
+// touching the cached entry. Nested slices, maps, and media structures are
+// shared immutable snapshots and must not be mutated.
 func (c *detailCache) Get(itemID int64) (*ItemDetail, bool) {
 	detail, ok := c.snapshot(itemID)
-	return cloneItemDetail(detail), ok
+	if !ok {
+		return nil, false
+	}
+	return shallowCopyItemDetail(detail), true
 }
 
 // snapshot returns the shared immutable ItemDetail pointer (callers must never mutate it).
@@ -137,13 +143,15 @@ func (c *detailCache) snapshot(itemID int64) (*ItemDetail, bool) {
 	return detail, true
 }
 
+// Set stores detail as a structurally immutable cached snapshot with UserState
+// cleared. Callers must not mutate detail's nested slices or maps after Set.
 func (c *detailCache) Set(detail *ItemDetail) {
 	if c == nil || detail == nil || detail.ID <= 0 {
 		return
 	}
-	cp := cloneItemDetail(detail)
+	cp := *detail
 	cp.UserState = UserItemSummary{}
-	c.SetImmutable(cp)
+	c.SetImmutable(&cp)
 }
 
 func (c *detailCache) SetImmutable(detail *ItemDetail) {
@@ -255,40 +263,11 @@ func copyStaticSummary(d *ItemDetail) ItemSummary {
 	return s
 }
 
-func cloneItemDetail(src *ItemDetail) *ItemDetail {
+func shallowCopyItemDetail(src *ItemDetail) *ItemDetail {
 	if src == nil {
 		return nil
 	}
 	cp := *src
-	cp.ItemSummary.Tags = slices.Clone(src.ItemSummary.Tags)
-	cp.Genres = slices.Clone(src.Genres)
-	cp.Tags = slices.Clone(src.Tags)
-	cp.Studios = slices.Clone(src.Studios)
-	if src.ExternalIDs != nil {
-		cp.ExternalIDs = maps.Clone(src.ExternalIDs)
-	}
-	if src.Ratings != nil {
-		cp.Ratings = maps.Clone(src.Ratings)
-	}
-	if len(src.Versions) > 0 {
-		cp.Versions = make([]MediaVersion, len(src.Versions))
-		for i, v := range src.Versions {
-			vc := v
-			vc.Segments = slices.Clone(v.Segments)
-			if len(v.Assets) > 0 {
-				vc.Assets = make([]MediaAsset, len(v.Assets))
-				for j, a := range v.Assets {
-					ac := a
-					ac.Streams = slices.Clone(a.Streams)
-					ac.Attachments = slices.Clone(a.Attachments)
-					vc.Assets[j] = ac
-				}
-			}
-			cp.Versions[i] = vc
-		}
-	}
-	cp.Markers = slices.Clone(src.Markers)
-	cp.Entities = slices.Clone(src.Entities)
 	return &cp
 }
 

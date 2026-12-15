@@ -72,7 +72,7 @@ func (r *homeCacheTestRepo) GetItemDetail(_ context.Context, itemID int64) (*Ite
 	if !ok {
 		return nil, ErrNotFound
 	}
-	return cloneItemDetail(d), nil
+	return shallowCopyItemDetail(d), nil
 }
 
 func filterTestItems(items []ItemSummary, access UserAccess, libIDs []int64, limit int) []ItemSummary {
@@ -963,7 +963,7 @@ func (r *slowBatchDetailTestRepo) GetItemDetails(_ context.Context, itemIDs []in
 	out := make(map[int64]ItemDetail, len(itemIDs))
 	for _, id := range itemIDs {
 		if d, ok := r.details[id]; ok {
-			out[id] = *cloneItemDetail(d)
+			out[id] = *d
 		}
 	}
 	return out, nil

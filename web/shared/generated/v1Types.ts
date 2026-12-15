@@ -49,29 +49,196 @@ export interface MeResponse {
   user: User;
 }
 
+export type ItemKind = 'movie' | 'series' | 'season' | 'episode' | 'album' | 'track' | 'other';
+
+export type LibraryKind = 'movie' | 'tv' | 'music' | 'mixed';
+
+export type OrderingScheme = 'aired' | 'dvd' | 'absolute' | 'custom';
+
+export type SortField = 'sort_title' | 'added_at' | 'premiere_date' | 'community_rating';
+
+export type DeliveryTier = 'direct_play' | 'cmaf_remux' | 'demuxed_hybrid' | 'window_transcode';
+
+export type SubtitleDelivery = 'none' | 'external' | 'burn_in';
+
+export type CollectionKind = 'boxset' | 'playlist';
+
+export type CollectionVisibility = 'private' | 'shared' | 'public';
+
+export interface UserItemSummary {
+  watched: boolean;
+  position_ms: number;
+  play_count: number;
+  favorite: boolean;
+  last_played_unix: number;
+  unplayed_count: number;
+  played_percent: number;
+}
+
 export interface ItemSummary {
-  id?: number;
-  library_id?: number;
-  kind?: string;
-  title?: string;
-  sort_title?: string;
-  release_year?: number | null;
+  id: number;
+  library_id: number;
+  kind: ItemKind;
+  title: string;
+  sort_title: string;
+  original_title?: string;
+  release_year?: number;
+  premiere_date?: string;
+  parental_rating?: number;
+  community_rating?: number;
+  added_at_unix?: number;
+  poster_blob_key?: string;
+  backdrop_blob_key?: string;
   /** Pre-signed object-scoped /media/v1/images/{blobKey} poster URL */
   poster_url?: string;
   /** Pre-signed object-scoped /media/v1/images/{blobKey} backdrop URL */
   backdrop_url?: string;
+  duration_ms?: number;
+  series_id?: number;
+  parent_id?: number;
+  group_num?: number;
+  item_num?: number;
+  tags?: string[];
+  user_state: UserItemSummary;
 }
 
-export interface ItemDetail {
-  id?: number;
-  library_id?: number;
-  kind?: string;
+export interface MediaStream {
+  asset_id: number;
+  stream_index: number;
+  kind: string;
+  codec: string;
+  profile?: string;
+  bit_depth?: number;
+  chroma?: string;
+  width?: number;
+  height?: number;
+  color_space?: string;
+  color_transfer?: string;
+  dv_profile?: number;
+  channels?: number;
+  channel_layout?: string;
+  sample_rate?: number;
+  language?: string;
   title?: string;
+  is_default?: boolean;
+  is_forced?: boolean;
+  is_external?: boolean;
+  blob_key?: string;
+}
+
+export interface MediaAsset {
+  id: number;
+  version_id: number;
+  part_index: number;
+  library_id: number;
+  rel_path: string;
+  file_size: number;
+  mtime_ns: number;
+  fingerprint?: string;
+  container?: string;
+  duration_ms: number;
+  bitrate_bps: number;
+  media_revision: number;
+  status: string;
+  probe_source: string;
+  streams?: MediaStream[];
+}
+
+export interface MediaVersion {
+  id: number;
+  item_id: number;
+  label: string;
+  is_default: boolean;
+  assets?: MediaAsset[];
+}
+
+export interface EntityCredit {
+  entity_id: number;
+  kind: string;
+  name: string;
+  role?: string;
+  character_name?: string;
+  sort_order: number;
+  image_blob_key?: string;
+  image_url?: string;
+}
+
+export interface MediaMarker {
+  asset_id: number;
+  kind: string;
+  start_ms: number;
+  end_ms: number;
+  title?: string;
+  source?: string;
+}
+
+export type ItemDetail = ItemSummary & {
   overview?: string;
-  poster_url?: string;
-  backdrop_url?: string;
-  /** Pre-signed object-scoped artwork URLs keyed by slot (poster, backdrop) */
+  tagline?: string;
+  genres?: string[];
+  studios?: string[];
+  external_ids?: Record<string, string>;
+  ratings?: Record<string, number>;
   artwork_urls?: Record<string, string>;
+  versions?: MediaVersion[];
+  entities?: EntityCredit[];
+  markers?: MediaMarker[];
+};
+
+export interface LibraryView {
+  id: number;
+  name: string;
+  kind: LibraryKind;
+  item_count: number;
+  default_ordering?: OrderingScheme;
+}
+
+export interface HomeResponse {
+  views: LibraryView[];
+  resume: ItemSummary[];
+  next_up: ItemSummary[];
+  latest: ItemSummary[];
+}
+
+export interface ItemPageResponse {
+  items: ItemSummary[];
+  total: number;
+  offset: number;
+  limit: number;
+}
+
+export interface ItemListResponse {
+  items: ItemSummary[];
+  total: number;
+}
+
+export interface RenditionInfo {
+  name: string;
+  width: number;
+  height: number;
+  bitrate_bps: number;
+}
+
+export interface CapabilityFeatures {
+  cmaf_remux: boolean;
+  demuxed_hybrid: boolean;
+  window_transcode: boolean;
+  signed_tickets: boolean;
+  external_subtitles: boolean;
+  single_rtt_bootstrap: boolean;
+}
+
+export interface CapabilitiesResponse {
+  /** Maximum concurrent video downloads per playback (1–4). */
+  parallel_limit?: number;
+  api_version: string;
+  media_base_path: string;
+  ticket_query_param: string;
+  ticket_max_ttl_ms: number;
+  grid_duration_ms: number;
+  supported_tiers: DeliveryTier[];
+  rendition_ladder: RenditionInfo[];
+  features: CapabilityFeatures;
 }
 
 export interface PlaybackClientCapability {
@@ -117,24 +284,24 @@ export interface PlaybackSessionRequest {
 }
 
 export interface PlaybackAudioTrack {
-  index?: number;
-  codec?: string;
+  index: number;
+  codec: string;
   channels?: number;
   channel_layout?: string;
   sample_rate?: number;
   language?: string;
   title?: string;
-  is_default?: boolean;
+  is_default: boolean;
 }
 
 export interface PlaybackSubtitleTrack {
-  index?: number;
-  codec?: string;
+  index: number;
+  codec: string;
   language?: string;
   title?: string;
-  is_default?: boolean;
-  is_forced?: boolean;
-  is_external?: boolean;
+  is_default: boolean;
+  is_forced: boolean;
+  is_external: boolean;
   blob_key?: string;
   url?: string;
   manifest_url?: string;
@@ -142,28 +309,75 @@ export interface PlaybackSubtitleTrack {
 }
 
 export interface PlaybackMarker {
-  kind?: string;
-  start_ms?: number;
-  end_ms?: number;
+  kind: string;
+  start_ms: number;
+  end_ms: number;
   title?: string;
   source?: string;
+}
+
+export interface NativeStreamTrackDTO {
+  codec: string;
+  init_url: string;
+  segment_url_template: string;
+  seek_url_template?: string;
+  timestamp_offset_ms?: number;
+  wasm_raw?: boolean;
+  channels?: number;
+}
+
+export interface NativeStreamVideoVariantDTO {
+  id: string;
+  label: string;
+  width: number;
+  height: number;
+  bitrate_bps: number;
+  codec: string;
+  init_url: string;
+  segment_url_template: string;
+  seek_url_template?: string;
+  timestamp_offset_ms?: number;
+}
+
+export interface NativeStreamAudioTrackDTO {
+  index: number;
+  codec: string;
+  channels?: number;
+  language?: string;
+  title?: string;
+  is_default: boolean;
+  init_url: string;
+  segment_url_template: string;
+  seek_url_template?: string;
+  timestamp_offset_ms?: number;
+  wasm_raw?: boolean;
+}
+
+export interface NativeStreamManifestDTO {
+  preroll_ms?: number;
+  duration_ms: number;
+  grid_duration_ms: number;
+  video?: NativeStreamTrackDTO;
+  audio?: NativeStreamTrackDTO;
+  video_variants?: NativeStreamVideoVariantDTO[];
+  audio_tracks?: NativeStreamAudioTrackDTO[];
 }
 
 export interface PlaybackSessionResponse {
   /** Authoritative upper bound on video concurrency for this viewing. */
   parallel_limit?: number;
-  session_id?: number;
+  session_id: number;
   playback_id: string;
   intent_revision: number;
   plan_revision: number;
   item_id: number;
   asset_id: number;
-  media_revision?: number;
-  profile_hash?: string;
+  media_revision: number;
+  profile_hash: string;
   ticket: string;
   duration_ms: number;
-  position_ms?: number;
-  grid_duration_ms?: number;
+  position_ms: number;
+  grid_duration_ms: number;
   /** Ordered version to pin when seeking or advancing to another part. */
   part_version_id?: number;
   /** Start of the current part in the presentation (zero if omitted). */
@@ -171,63 +385,35 @@ export interface PlaybackSessionResponse {
   /** Current part length. Position and duration remain relative to the whole presentation. */
   part_duration_ms?: number;
   source_start_ms?: number;
-  selected_audio_idx?: number;
-  selected_sub_idx?: number;
-  subtitle_delivery?: string;
+  selected_audio_idx: number;
+  selected_sub_idx: number;
+  subtitle_delivery: SubtitleDelivery;
   transcode_reason?: string;
-  audio_tracks?: PlaybackAudioTrack[];
-  subtitle_tracks?: PlaybackSubtitleTrack[];
+  audio_tracks: PlaybackAudioTrack[];
+  subtitle_tracks: PlaybackSubtitleTrack[];
   font_urls?: string[];
-  markers?: PlaybackMarker[];
-  tier: 'direct_play' | 'cmaf_remux' | 'demuxed_hybrid' | 'window_transcode';
+  markers: PlaybackMarker[];
+  tier: DeliveryTier;
   stream_url: string;
-  native_stream?: {
-    preroll_ms?: number;
-    duration_ms?: number;
-    grid_duration_ms?: number;
-    video?: {
-      timestamp_offset_ms?: number;
-      codec?: string;
-      init_url?: string;
-      segment_url_template?: string;
-      seek_url_template?: string;
-    };
-    audio?: {
-      timestamp_offset_ms?: number;
-      codec?: string;
-      init_url?: string;
-      segment_url_template?: string;
-      seek_url_template?: string;
-      wasm_raw?: boolean;
-      channels?: number;
-    };
-    video_variants?: {
-      id?: string;
-      label?: string;
-      width?: number;
-      height?: number;
-      bitrate_bps?: number;
-      timestamp_offset_ms?: number;
-      codec?: string;
-      init_url?: string;
-      segment_url_template?: string;
-      seek_url_template?: string;
-    }[];
-    audio_tracks?: {
-      index?: number;
-      timestamp_offset_ms?: number;
-      codec?: string;
-      channels?: number;
-      language?: string;
-      title?: string;
-      is_default?: boolean;
-      init_url?: string;
-      segment_url_template?: string;
-      seek_url_template?: string;
-      wasm_raw?: boolean;
-    }[];
-  };
-  expires_at_unix_ms?: number;
+  native_stream?: NativeStreamManifestDTO;
+  expires_at_unix_ms: number;
+}
+
+export interface WatchedRequest {
+  watched?: boolean;
+}
+
+export interface FavoriteRequest {
+  favorite?: boolean;
+}
+
+export interface PlaystateResponse {
+  item_id: number;
+  watched: boolean;
+  position_ms: number;
+  play_count: number;
+  favorite: boolean;
+  last_played_unix: number;
 }
 
 export interface PlaybackProgressRequest {
@@ -259,50 +445,50 @@ export interface PlaybackStopRequest {
 }
 
 export interface Collection {
-  id?: number;
-  kind?: 'boxset' | 'playlist';
-  owner_user_id?: number;
-  visibility?: 'private' | 'shared' | 'public';
-  title?: string;
-  sort_title?: string;
+  id: number;
+  kind: CollectionKind;
+  owner_user_id: number;
+  visibility: CollectionVisibility;
+  title: string;
+  sort_title: string;
   overview?: string;
   poster_blob_key?: string;
   poster_url?: string;
-  item_count?: number;
-  can_edit?: boolean;
-  created_at?: string;
-  updated_at?: string;
+  item_count: number;
+  can_edit: boolean;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface CollectionEntry {
-  item_id?: number;
-  position?: number;
-  added_at?: string;
+  item_id: number;
+  position: number;
+  added_at: string;
   item?: ItemSummary;
 }
 
 export interface CollectionShare {
   collection_id?: number;
-  user_id?: number;
-  can_edit?: boolean;
+  user_id: number;
+  can_edit: boolean;
 }
 
 export type CollectionDetail = Collection & {
-  entries?: CollectionEntry[];
-  items?: ItemSummary[];
+  entries: CollectionEntry[];
+  items: ItemSummary[];
   shares?: CollectionShare[];
 };
 
 export interface CollectionListResponse {
-  collections?: Collection[];
-  total?: number;
-  offset?: number;
-  limit?: number;
+  collections: Collection[];
+  total: number;
+  offset: number;
+  limit: number;
 }
 
 export interface CollectionCreateRequest {
-  kind: 'boxset' | 'playlist';
-  visibility?: 'private' | 'shared' | 'public';
+  kind: CollectionKind;
+  visibility?: CollectionVisibility;
   title: string;
   sort_title?: string;
   overview?: string;
@@ -314,7 +500,7 @@ export interface CollectionUpdateRequest {
   title?: string;
   sort_title?: string;
   overview?: string;
-  visibility?: 'private' | 'shared' | 'public';
+  visibility?: CollectionVisibility;
   poster_blob_key?: string;
 }
 
@@ -480,8 +666,11 @@ export interface V1Operations {
   getHome: {
     method: 'GET';
     path: '/api/v1/home';
+    queryParams: {
+      limit?: number;
+    };
     responses: {
-      200: unknown;
+      200: HomeResponse;
     };
   };
   /** Browse and multi-facet filter a single library grid sorted by sort_title, added_at, premiere_date, or community_rating */
@@ -492,14 +681,14 @@ export interface V1Operations {
       libraryId: number;
     };
     queryParams: {
-      kind?: 'movie' | 'series' | 'season' | 'episode' | 'album' | 'track' | 'other';
-      sort_by?: 'sort_title' | 'added_at' | 'premiere_date' | 'community_rating';
+      kind?: ItemKind;
+      sort_by?: SortField;
       desc?: boolean;
       offset?: number;
       limit?: number;
-      genre?: string;
-      tag?: string;
-      year?: string;
+      genre?: string | string[];
+      tag?: string | string[];
+      year?: number | number[];
       year_min?: number;
       year_max?: number;
       codec?: string;
@@ -510,7 +699,7 @@ export interface V1Operations {
       starts_with?: string;
     };
     responses: {
-      200: unknown;
+      200: ItemPageResponse;
       400: ErrorEnvelope;
       403: ErrorEnvelope;
     };
@@ -523,7 +712,7 @@ export interface V1Operations {
       seriesId: number;
     };
     responses: {
-      200: unknown;
+      200: ItemListResponse;
     };
   };
   /** List episodes of a series (optionally filtered by season_id) */
@@ -533,8 +722,11 @@ export interface V1Operations {
     pathParams: {
       seriesId: number;
     };
+    queryParams: {
+      season_id?: number;
+    };
     responses: {
-      200: unknown;
+      200: ItemListResponse;
     };
   };
   /** Hydrate full ItemDetail including metadata, multi-version assets, streams, and markers */
@@ -573,7 +765,7 @@ export interface V1Operations {
     };
     requestBody: UpsertMarkerRequest;
     responses: {
-      200: unknown;
+      200: MediaMarker;
       403: ErrorEnvelope;
     };
   };
@@ -602,7 +794,7 @@ export interface V1Operations {
     };
     requestBody: UploadExternalSubtitleRequest;
     responses: {
-      201: unknown;
+      201: MediaStream;
       403: ErrorEnvelope;
     };
   };
@@ -613,9 +805,10 @@ export interface V1Operations {
     queryParams: {
       q: string;
       limit?: number;
+      kinds?: ItemKind[];
     };
     responses: {
-      200: unknown;
+      200: ItemListResponse;
     };
   };
   /** List collections and playlists accessible to the authenticated user */
@@ -623,7 +816,7 @@ export interface V1Operations {
     method: 'GET';
     path: '/api/v1/collections';
     queryParams: {
-      kind?: 'boxset' | 'playlist';
+      kind?: CollectionKind;
       offset?: number;
       limit?: number;
     };
@@ -740,9 +933,7 @@ export interface V1Operations {
     method: 'GET';
     path: '/api/v1/playback/capabilities';
     responses: {
-      200: {
-        parallel_limit?: number;
-      };
+      200: CapabilitiesResponse;
     };
   };
   /** 1-RTT playback negotiation across Tier 0/1/2/3 returning signed /media/v1 URLs */
@@ -769,7 +960,7 @@ export interface V1Operations {
     path: '/api/v1/playback/stop';
     requestBody: PlaybackStopRequest;
     responses: {
-      200: unknown;
+      200: PlaystateResponse;
     };
   };
   /** Mark an item watched or unwatched synchronously */
@@ -779,8 +970,9 @@ export interface V1Operations {
     pathParams: {
       itemId: number;
     };
+    requestBody: WatchedRequest;
     responses: {
-      200: unknown;
+      200: PlaystateResponse;
     };
   };
   /** Mark or unmark an item as favorite synchronously */
@@ -790,8 +982,9 @@ export interface V1Operations {
     pathParams: {
       itemId: number;
     };
+    requestBody: FavoriteRequest;
     responses: {
-      200: unknown;
+      200: PlaystateResponse;
     };
   };
   /** Tier 0 Direct Play with HTTP Range / sendfile(2) and zero-DB ticket auth */
@@ -1197,3 +1390,65 @@ export interface V1Routes {
 
 export type V1OperationId = keyof V1Operations;
 export type V1RouteKey = keyof V1Routes;
+
+export const V1_OPERATION_SPECS = {
+  loginNative: { method: 'POST', path: '/api/v1/auth/login' },
+  logoutNative: { method: 'POST', path: '/api/v1/auth/logout' },
+  getCurrentUser: { method: 'GET', path: '/api/v1/auth/me' },
+  changeOwnPassword: { method: 'POST', path: '/api/v1/auth/me/password' },
+  updateOwnPreferences: { method: 'PATCH', path: '/api/v1/auth/me/preferences' },
+  listOwnSessions: { method: 'GET', path: '/api/v1/auth/me/sessions' },
+  revokeOwnSession: { method: 'DELETE', path: '/api/v1/auth/me/sessions/{sessionId}' },
+  subscribeRealtimeEvents: { method: 'GET', path: '/api/v1/events' },
+  getHome: { method: 'GET', path: '/api/v1/home' },
+  browseLibrary: { method: 'GET', path: '/api/v1/libraries/{libraryId}/items' },
+  listSeriesSeasons: { method: 'GET', path: '/api/v1/series/{seriesId}/seasons' },
+  listSeriesEpisodes: { method: 'GET', path: '/api/v1/series/{seriesId}/episodes' },
+  getItemDetail: { method: 'GET', path: '/api/v1/items/{itemId}' },
+  getItemDownloadUrl: { method: 'GET', path: '/api/v1/items/{itemId}/download' },
+  upsertManualMarker: { method: 'PUT', path: '/api/v1/items/{itemId}/markers' },
+  deleteManualMarker: { method: 'DELETE', path: '/api/v1/items/{itemId}/markers/{kind}' },
+  uploadExternalSubtitle: { method: 'POST', path: '/api/v1/items/{itemId}/subtitles' },
+  searchCatalog: { method: 'GET', path: '/api/v1/search' },
+  listCollections: { method: 'GET', path: '/api/v1/collections' },
+  createCollection: { method: 'POST', path: '/api/v1/collections' },
+  getCollection: { method: 'GET', path: '/api/v1/collections/{collectionId}' },
+  updateCollection: { method: 'PATCH', path: '/api/v1/collections/{collectionId}' },
+  deleteCollection: { method: 'DELETE', path: '/api/v1/collections/{collectionId}' },
+  addCollectionItems: { method: 'POST', path: '/api/v1/collections/{collectionId}/items' },
+  removeCollectionItem: { method: 'DELETE', path: '/api/v1/collections/{collectionId}/items/{itemId}' },
+  reorderCollectionItems: { method: 'PUT', path: '/api/v1/collections/{collectionId}/items/order' },
+  setCollectionShare: { method: 'PUT', path: '/api/v1/collections/{collectionId}/shares/{userId}' },
+  removeCollectionShare: { method: 'DELETE', path: '/api/v1/collections/{collectionId}/shares/{userId}' },
+  getPlaybackCapabilities: { method: 'GET', path: '/api/v1/playback/capabilities' },
+  createPlaybackSession: { method: 'POST', path: '/api/v1/playback/sessions' },
+  reportPlaybackProgress: { method: 'POST', path: '/api/v1/playback/progress' },
+  reportPlaybackStop: { method: 'POST', path: '/api/v1/playback/stop' },
+  setItemWatched: { method: 'POST', path: '/api/v1/items/{itemId}/watched' },
+  setItemFavorite: { method: 'POST', path: '/api/v1/items/{itemId}/favorite' },
+  serveDirectPlay: { method: 'GET', path: '/media/v1/assets/{assetId}/direct' },
+  serveAssetDownload: { method: 'GET', path: '/media/v1/assets/{assetId}/download' },
+  serveRemuxMaster: { method: 'GET', path: '/media/v1/assets/{assetId}/remux/master.m3u8' },
+  serveRemuxTrackPlaylist: { method: 'GET', path: '/media/v1/assets/{assetId}/remux/{track}/main.m3u8' },
+  serveRemuxTrackInit: { method: 'GET', path: '/media/v1/assets/{assetId}/remux/{track}/init.mp4' },
+  serveRemuxTrackSegment: { method: 'GET', path: '/media/v1/assets/{assetId}/remux/{track}/seg/{segment}' },
+  serveHybridMaster: { method: 'GET', path: '/media/v1/assets/{assetId}/hybrid/{profile}/master.m3u8' },
+  serveHybridAudioPlaylist: { method: 'GET', path: '/media/v1/assets/{assetId}/hybrid/{profile}/audio/{track}/main.m3u8' },
+  serveHybridAudioInit: { method: 'GET', path: '/media/v1/assets/{assetId}/hybrid/{profile}/audio/{track}/init.mp4' },
+  serveHybridAudioSegment: { method: 'GET', path: '/media/v1/assets/{assetId}/hybrid/{profile}/audio/{track}/seg/{segment}' },
+  serveTranscodeMaster: { method: 'GET', path: '/media/v1/assets/{assetId}/transcode/{profile}/master.m3u8' },
+  serveTranscodePlaylist: { method: 'GET', path: '/media/v1/assets/{assetId}/transcode/{profile}/main.m3u8' },
+  serveTranscodeInit: { method: 'GET', path: '/media/v1/assets/{assetId}/transcode/{profile}/init.mp4' },
+  serveTranscodeSegment: { method: 'GET', path: '/media/v1/assets/{assetId}/transcode/{profile}/seg/{segment}' },
+  serveTranscodeVideoPlaylist: { method: 'GET', path: '/media/v1/assets/{assetId}/transcode/{profile}/video/main.m3u8' },
+  serveTranscodeVideoInit: { method: 'GET', path: '/media/v1/assets/{assetId}/transcode/{profile}/video/init.mp4' },
+  serveTranscodeVideoSegment: { method: 'GET', path: '/media/v1/assets/{assetId}/transcode/{profile}/video/seg/{segment}' },
+  serveSubtitlePlaylist: { method: 'GET', path: '/media/v1/assets/{assetId}/sub/{track}/main.m3u8' },
+  serveSubtitleVTT: { method: 'GET', path: '/media/v1/assets/{assetId}/sub/{track}/sub.vtt' },
+  serveSubtitleFont: { method: 'GET', path: '/media/v1/assets/{assetId}/sub/{track}/fonts/{blobKey}' },
+  servePGSManifest: { method: 'GET', path: '/media/v1/assets/{assetId}/sub/{track}/pgs/manifest.json' },
+  servePGSWindow: { method: 'GET', path: '/media/v1/assets/{assetId}/sub/{track}/pgs/{window}' },
+  serveTrickplayBIF: { method: 'GET', path: '/media/v1/assets/{assetId}/trickplay.bif' },
+  serveBlob: { method: 'GET', path: '/media/v1/blobs/{blobKey}' },
+  serveImage: { method: 'GET', path: '/media/v1/images/{blobKey}' },
+} as const;

@@ -107,14 +107,17 @@ func TestPG17CoreBoundaries(t *testing.T) {
 	}
 	sources, err := svc.PlaybackSources(ctx, user, 1)
 	checkParts(sources, err)
-	sources.Versions[0].Assets[1].Streams[0].Codec = "mutated"
-	sources.Tags[0] = "mutated"
+	origTitle := sources.Title
+	// Top-level struct fields on the returned shallow copy are isolated per caller
+	// (nested slices/maps are shared immutable snapshots and must not be mutated).
+	sources.Title = "mutated"
+	sources.UserState.PositionMS = 99999
 	if _, err := svc.PlaybackSources(ctx, deny, 1); !errors.Is(err, catalog.ErrForbidden) {
 		t.Fatalf("cached access: %v", err)
 	}
 	presentation, err := svc.Presentation(ctx, user, 1, true)
 	checkParts(presentation, err)
-	if presentation.UserState.PositionMS != 5500 || len(presentation.Markers) != 1 || len(presentation.Versions[0].Assets[1].Attachments) != 1 {
+	if presentation.Title != origTitle || presentation.UserState.PositionMS != 5500 || len(presentation.Markers) != 1 || len(presentation.Versions[0].Assets[1].Attachments) != 1 {
 		t.Fatalf("presentation: %+v %v", presentation, err)
 	}
 	user.UserID = 2

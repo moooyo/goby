@@ -148,7 +148,14 @@ func GenerateTypeScriptFromOpenAPI(specRelPath string, rawYAML []byte, prefix st
 	buf.WriteString("}\n\n")
 
 	fmt.Fprintf(&buf, "export type %sOperationId = keyof %sOperations;\n", prefix, prefix)
-	fmt.Fprintf(&buf, "export type %sRouteKey = keyof %sRoutes;\n", prefix, prefix)
+	fmt.Fprintf(&buf, "export type %sRouteKey = keyof %sRoutes;\n\n", prefix, prefix)
+
+	fmt.Fprintf(&buf, "export const %s_OPERATION_SPECS = {\n", camelToScreamingSnake(prefix))
+	for _, op := range ops {
+		fmt.Fprintf(&buf, "  %s: { method: %s, path: %s },\n",
+			formatTSPropKey(op.opID), tsStringLiteral(op.method), tsStringLiteral(op.path))
+	}
+	buf.WriteString("} as const;\n")
 
 	return buf.Bytes(), nil
 }
@@ -579,6 +586,32 @@ func synthesizeOperationID(method, path string) string {
 		sb.WriteString(strings.ToUpper(part[:1]))
 		if len(part) > 1 {
 			sb.WriteString(part[1:])
+		}
+	}
+	return sb.String()
+}
+
+func camelToScreamingSnake(s string) string {
+	if s == "" {
+		return ""
+	}
+	var sb strings.Builder
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isUpper := c >= 'A' && c <= 'Z'
+		if i > 0 && isUpper {
+			prev := s[i-1]
+			prevLowerOrDigit := (prev >= 'a' && prev <= 'z') || (prev >= '0' && prev <= '9')
+			prevUpper := prev >= 'A' && prev <= 'Z'
+			nextLower := i+1 < len(s) && s[i+1] >= 'a' && s[i+1] <= 'z'
+			if prevLowerOrDigit || (prevUpper && nextLower) {
+				sb.WriteByte('_')
+			}
+		}
+		if c >= 'a' && c <= 'z' {
+			sb.WriteByte(c - 'a' + 'A')
+		} else {
+			sb.WriteByte(c)
 		}
 	}
 	return sb.String()
