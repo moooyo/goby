@@ -23,7 +23,6 @@ int goby_pl_api_ver(void);
 const char *goby_pl_version(void);
 int goby_pl_has_vulkan(void);
 int goby_pl_has_vaapi(void);
-int goby_pl_has_libass(void);
 
 struct goby_pl_bitmap_rect {
     int x;
@@ -33,8 +32,18 @@ struct goby_pl_bitmap_rect {
     const uint8_t *rgba;
 };
 
+struct goby_pl_mono_rect {
+    int dst_x;
+    int dst_y;
+    int w;
+    int h;
+    int stride;
+    uint32_t color_rgba;
+    const uint8_t *bitmap;
+};
+
 struct goby_pl_bitmap_cache;
-struct goby_pl_ass_ctx;
+struct goby_pl_mono_cache;
 
 struct goby_pl_bitmap_cache *goby_pl_bitmap_cache_create(void);
 void goby_pl_bitmap_cache_destroy(struct goby_pl_bitmap_cache **cache, pl_gpu gpu);
@@ -49,24 +58,16 @@ int goby_pl_bitmap_cache_update(
     int num_rects
 );
 
-struct goby_pl_ass_ctx *goby_pl_ass_create_from_file(
-    const char *sub_path,
-    const char *fonts_dir,
-    int frame_w,
-    int frame_h
-);
-struct goby_pl_ass_ctx *goby_pl_ass_create_from_memory(
-    const uint8_t *data,
-    size_t len,
-    const char *fonts_dir,
-    int frame_w,
-    int frame_h
-);
-void goby_pl_ass_destroy(struct goby_pl_ass_ctx **ctx, pl_gpu gpu);
-int goby_pl_ass_render_cpu_frame(
-    struct goby_pl_ass_ctx *ctx,
-    int64_t frame_ms,
-    struct AVFrame *yuv_frame
+struct goby_pl_mono_cache *goby_pl_mono_cache_create(void);
+void goby_pl_mono_cache_destroy(struct goby_pl_mono_cache **cache, pl_gpu gpu);
+void goby_pl_mono_cache_clear(struct goby_pl_mono_cache *cache);
+int goby_pl_mono_cache_update(
+    struct goby_pl_mono_cache *cache,
+    pl_gpu gpu,
+    int canvas_w,
+    int canvas_h,
+    const struct goby_pl_mono_rect *rects,
+    int num_rects
 );
 
 pl_log goby_pl_log_create(int log_level);
@@ -135,9 +136,9 @@ int goby_pl_vaapi_export_import_tex(
 );
 
 /*
- * Renders src into dst through pl_renderer with optional GPU subtitle overlays:
- *   - bmp_cache: PGS/VobSub/DVBSub RGBA atlas (PL_OVERLAY_NORMAL)
- *   - ass_ctx:   direct libass R8 glyph atlas (PL_OVERLAY_MONOCHROME) at frame_ms
+ * Renders src into dst through pl_renderer with optional generic GPU overlays:
+ *   - bmp_cache:  RGBA8 atlas (PL_OVERLAY_NORMAL)
+ *   - mono_cache: R8 tinted glyph atlas (PL_OVERLAY_MONOCHROME)
  * Returns 0 on success or a negative error code on failure.
  */
 int goby_pl_render_with_overlays(
@@ -150,8 +151,7 @@ int goby_pl_render_with_overlays(
     int deinterlace,
     int allow_vaapi,
     struct goby_pl_bitmap_cache *bmp_cache,
-    struct goby_pl_ass_ctx *ass_ctx,
-    int64_t frame_ms
+    struct goby_pl_mono_cache *mono_cache
 );
 
 /*

@@ -3,34 +3,23 @@
 
 use crate::box_writer::{encode_iso639_lang, BoxWriter, IDENTITY_MATRIX};
 
-/// Supported CMAF video and audio codecs produced by `goby-video` and `goby-audio`.
+/// Supported CMAF video and audio codecs encoded by `goby-video` and `goby-audio`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Codec {
     H264,
     Hevc,
     Av1,
-    Vp9,
-    Mpeg4,
     Aac,
     Opus,
-    Ac3,
-    Eac3,
-    Flac,
 }
 
 impl Codec {
     pub fn is_video(self) -> bool {
-        matches!(
-            self,
-            Codec::H264 | Codec::Hevc | Codec::Av1 | Codec::Vp9 | Codec::Mpeg4
-        )
+        matches!(self, Codec::H264 | Codec::Hevc | Codec::Av1)
     }
 
     pub fn is_audio(self) -> bool {
-        matches!(
-            self,
-            Codec::Aac | Codec::Opus | Codec::Ac3 | Codec::Eac3 | Codec::Flac
-        )
+        matches!(self, Codec::Aac | Codec::Opus)
     }
 
     pub fn from_name(name: &str) -> Option<Self> {
@@ -39,13 +28,8 @@ impl Codec {
             "h264" | "avc" | "avc1" => Some(Codec::H264),
             "hevc" | "h265" | "hvc1" | "hev1" => Some(Codec::Hevc),
             "av1" | "av01" => Some(Codec::Av1),
-            "vp9" | "vp09" => Some(Codec::Vp9),
-            "mpeg4" | "mp4v" => Some(Codec::Mpeg4),
             "aac" | "mp4a" => Some(Codec::Aac),
             "opus" | "libopus" => Some(Codec::Opus),
-            "ac3" | "ac-3" => Some(Codec::Ac3),
-            "eac3" | "ec-3" => Some(Codec::Eac3),
-            "flac" => Some(Codec::Flac),
             _ => None,
         }
     }
@@ -189,29 +173,6 @@ impl PreparedCodecBox {
                     src_nal_len_size: 0,
                 })
             }
-            Codec::Vp9 => Some(Self {
-                sample_entry_type: *b"vp09",
-                config_box_type: *b"vpcC",
-                config_payload: build_vpcc_payload(cfg),
-                src_nal_len_size: 0,
-            }),
-            Codec::Mpeg4 => {
-                if raw.is_empty() {
-                    return None;
-                }
-                Some(Self {
-                    sample_entry_type: *b"mp4v",
-                    config_box_type: *b"esds",
-                    config_payload: build_esds_payload(
-                        0x20,
-                        0x11,
-                        raw,
-                        cfg.avg_bitrate,
-                        cfg.max_bitrate,
-                    ),
-                    src_nal_len_size: 0,
-                })
-            }
             Codec::Aac => {
                 let payload = prepare_aac_esds(raw, cfg.avg_bitrate, cfg.max_bitrate)?;
                 Some(Self {
@@ -230,87 +191,18 @@ impl PreparedCodecBox {
                     src_nal_len_size: 0,
                 })
             }
-            Codec::Ac3 => {
-                let payload = prepare_dac3(raw)?;
-                Some(Self {
-                    sample_entry_type: *b"ac-3",
-                    config_box_type: *b"dac3",
-                    config_payload: payload,
-                    src_nal_len_size: 0,
-                })
-            }
-            Codec::Eac3 => {
-                let payload = prepare_dec3(raw)?;
-                Some(Self {
-                    sample_entry_type: *b"ec-3",
-                    config_box_type: *b"dec3",
-                    config_payload: payload,
-                    src_nal_len_size: 0,
-                })
-            }
-            Codec::Flac => {
-                let payload = prepare_dfla(raw)?;
-                Some(Self {
-                    sample_entry_type: *b"fLaC",
-                    config_box_type: *b"dfLa",
-                    config_payload: payload,
-                    src_nal_len_size: 0,
-                })
-            }
-        }
-    }
-
-    /// Synthesizes a valid fallback codec configuration box from `TrackConfig`
-    /// parameters when a lazy-extradata audio track (AC-3 / E-AC-3) has not yet
-    /// received a packet before the first fragment forces init-segment emission.
-    pub(crate) fn fallback_from_track_config(cfg: &TrackConfig) -> Option<Self> {
-        let bitrate_bps = if cfg.avg_bitrate > 0 {
-            cfg.avg_bitrate
-        } else {
-            cfg.max_bitrate
-        };
-        match cfg.codec {
-            Codec::Ac3 => Some(Self {
-                sample_entry_type: *b"ac-3",
-                config_box_type: *b"dac3",
-                config_payload: synthesize_fallback_dac3(
-                    cfg.sample_rate,
-                    cfg.channels,
-                    bitrate_bps,
-                ),
-                src_nal_len_size: 0,
-            }),
-            Codec::Eac3 => Some(Self {
-                sample_entry_type: *b"ec-3",
-                config_box_type: *b"dec3",
-                config_payload: synthesize_fallback_dec3(
-                    cfg.sample_rate,
-                    cfg.channels,
-                    bitrate_bps,
-                ),
-                src_nal_len_size: 0,
-            }),
-            _ => None,
         }
     }
 }
 
-/// Writes `ftyp` + `moov` initialization segment for all prepared tracks into `out`.
+/// Writes a single-track `ftyp` + `moov` CMAF initialization segment into `out`.
 pub(crate) fn write_init_segment(
-    tracks: &[(&TrackConfig, &PreparedCodecBox)],
+    cfg: &TrackConfig,
+    codec_box: &PreparedCodecBox,
     out: &mut Vec<u8>,
 ) -> Result<(), String> {
-    if tracks.is_empty() {
-        return Err("cannot build CMAF init segment with zero tracks".to_string());
-    }
-    let mut max_track_id = 0u32;
-    for (cfg, _) in tracks {
-        if cfg.timescale == 0 {
-            return Err("CMAF track timescale must be non-zero".to_string());
-        }
-        if cfg.track_id > max_track_id {
-            max_track_id = cfg.track_id;
-        }
+    if cfg.timescale == 0 {
+        return Err("CMAF track timescale must be non-zero".to_string());
     }
 
     out.clear();
@@ -340,25 +232,21 @@ pub(crate) fn write_init_segment(
     w.zeros(10); // reserved
     w.raw(&IDENTITY_MATRIX);
     w.zeros(24); // pre_defined
-    w.u32(max_track_id.saturating_add(1)); // next_track_ID
+    w.u32(cfg.track_id.saturating_add(1)); // next_track_ID
     w.end_box(mvhd);
 
-    // per-track trak
-    for &(cfg, codec_box) in tracks {
-        write_init_trak(&mut w, cfg, codec_box)?;
-    }
+    // single trak
+    write_init_trak(&mut w, cfg, codec_box)?;
 
-    // mvex -> per-track trex
+    // mvex -> trex
     let mvex = w.begin_box(b"mvex");
-    for &(cfg, _) in tracks {
-        let trex = w.begin_full_box(b"trex", 0, 0);
-        w.u32(cfg.track_id);
-        w.u32(1); // default_sample_description_index
-        w.u32(cfg.default_sample_duration);
-        w.u32(0); // default_sample_size
-        w.u32(0); // default_sample_flags
-        w.end_box(trex);
-    }
+    let trex = w.begin_full_box(b"trex", 0, 0);
+    w.u32(cfg.track_id);
+    w.u32(1); // default_sample_description_index
+    w.u32(cfg.default_sample_duration);
+    w.u32(0); // default_sample_size
+    w.u32(0); // default_sample_flags
+    w.end_box(trex);
     w.end_box(mvex);
 
     w.end_box(moov);
@@ -620,12 +508,7 @@ pub(crate) fn normalize_sample_into(
         Codec::Hevc => normalize_nal_sample_into(sample, src_nal_len_size, true, out),
         Codec::Av1 => normalize_av1_sample_into(sample, out),
         Codec::Aac => normalize_aac_sample_into(sample, out),
-        Codec::Vp9
-        | Codec::Mpeg4
-        | Codec::Opus
-        | Codec::Ac3
-        | Codec::Eac3
-        | Codec::Flac => out.extend_from_slice(sample),
+        Codec::Opus => out.extend_from_slice(sample),
     }
     out.len() - start
 }
@@ -1436,40 +1319,7 @@ fn prepare_av1c(data: &[u8]) -> Option<Vec<u8>> {
 }
 
 // ---------------------------------------------------------------------------
-// VP9 vpcC builder
-// ---------------------------------------------------------------------------
-
-fn build_vpcc_payload(cfg: &TrackConfig) -> Vec<u8> {
-    let bit_depth = if cfg.bit_depth >= 10 { 10u8 } else { 8u8 };
-    let profile = if bit_depth >= 10 { 2u8 } else { 0u8 };
-    let (primaries, transfer, matrix, full_range) = match cfg.color_info {
-        Some(c) => (
-            c.primaries as u8,
-            c.transfer as u8,
-            c.matrix as u8,
-            u8::from(c.full_range),
-        ),
-        None => (1, 1, 1, 0),
-    };
-    // FullBox version=1, flags=0
-    vec![
-        1,
-        0,
-        0,
-        0,
-        profile,
-        31, // level 3.1
-        (bit_depth << 4) | (1 << 1) | full_range, // 4:2:0 colocated/vertical
-        primaries,
-        transfer,
-        matrix,
-        0,
-        0, // codecIntializationDataSize = 0
-    ]
-}
-
-// ---------------------------------------------------------------------------
-// MPEG-4 ESDS (AAC / MPEG-4 Visual)
+// MPEG-4 ESDS (AAC)
 // ---------------------------------------------------------------------------
 
 pub(crate) fn build_esds_payload(
@@ -1557,7 +1407,7 @@ fn prepare_aac_esds(data: &[u8], avg_bitrate: u32, max_bitrate: u32) -> Option<V
 }
 
 // ---------------------------------------------------------------------------
-// Opus dOps, AC-3 dac3, E-AC-3 dec3, FLAC dfLa
+// Opus dOps
 // ---------------------------------------------------------------------------
 
 pub(crate) fn opus_head_to_dops(data: &[u8]) -> Option<Vec<u8>> {
@@ -1607,306 +1457,4 @@ pub(crate) fn opus_head_to_dops(data: &[u8]) -> Option<Vec<u8>> {
         }
     }
     None
-}
-
-fn prepare_dac3(data: &[u8]) -> Option<Vec<u8>> {
-    if data.len() < 3 {
-        return None;
-    }
-    // AC-3 syncframe starts with 0x0B 0x77 (at least 7 bytes).
-    if data.len() >= 7 && data[0] == 0x0B && data[1] == 0x77 {
-        let fscod = (data[4] >> 6) & 0x03;
-        let frmsizecod = data[4] & 0x3F;
-        let bit_rate_code = frmsizecod >> 1;
-        let bsid = (data[5] >> 3) & 0x1F;
-        let bsmod = data[5] & 0x07;
-        let mut br = BitReader::new(&data[6..]);
-        let acmod = br.read_bits(3)? as u8;
-        if (acmod & 1) != 0 && acmod != 1 {
-            br.skip_bits(2)?; // cmixlev
-        }
-        if (acmod & 4) != 0 {
-            br.skip_bits(2)?; // surmixlev
-        }
-        if acmod == 2 {
-            br.skip_bits(2)?; // dsurmod
-        }
-        let lfeon = br.read_bits(1)? as u8;
-        let packed: u32 = ((fscod as u32) << 22)
-            | ((bsid as u32) << 17)
-            | ((bsmod as u32) << 14)
-            | ((acmod as u32) << 11)
-            | ((lfeon as u32) << 10)
-            | ((bit_rate_code as u32) << 5);
-        return Some(vec![
-            ((packed >> 16) & 0xFF) as u8,
-            ((packed >> 8) & 0xFF) as u8,
-            (packed & 0xFF) as u8,
-        ]);
-    }
-    Some(data[..3].to_vec())
-}
-
-fn ac3_channels_to_acmod_lfe(channels: u16) -> (u8, u8) {
-    match channels {
-        1 => (1, 0),          // 1/0 (mono)
-        2 => (2, 0),          // 2/0 (stereo)
-        3 => (3, 0),          // 3/0 (L, C, R)
-        4 => (6, 0),          // 2/2 (L, R, Ls, Rs)
-        5 => (7, 0),          // 3/2 (L, C, R, Ls, Rs)
-        c if c >= 6 => (7, 1), // 3/2 + LFE (5.1 / 7.1)
-        _ => (2, 0),          // default stereo
-    }
-}
-
-fn synthesize_fallback_dac3(sample_rate: u32, channels: u16, bitrate_bps: u32) -> Vec<u8> {
-    const AC3_BITRATES_KBPS: [u32; 19] = [
-        32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640,
-    ];
-    let fscod: u8 = match sample_rate {
-        44_100 => 1,
-        32_000 => 2,
-        _ => 0, // 48 kHz default
-    };
-    let (acmod, lfeon) = ac3_channels_to_acmod_lfe(channels);
-    let bit_rate_code: u8 = if bitrate_bps > 0 {
-        let kbps = bitrate_bps / 1000;
-        AC3_BITRATES_KBPS
-            .iter()
-            .position(|&r| r >= kbps)
-            .unwrap_or(AC3_BITRATES_KBPS.len() - 1) as u8
-    } else if channels >= 6 {
-        15 // 448 kbps
-    } else {
-        10 // 192 kbps
-    };
-    let bsid: u8 = 8;
-    let bsmod: u8 = 0;
-    let packed: u32 = ((fscod as u32) << 22)
-        | ((bsid as u32) << 17)
-        | ((bsmod as u32) << 14)
-        | ((acmod as u32) << 11)
-        | ((lfeon as u32) << 10)
-        | ((bit_rate_code as u32) << 5);
-    vec![
-        ((packed >> 16) & 0xFF) as u8,
-        ((packed >> 8) & 0xFF) as u8,
-        (packed & 0xFF) as u8,
-    ]
-}
-
-fn synthesize_fallback_dec3(sample_rate: u32, channels: u16, bitrate_bps: u32) -> Vec<u8> {
-    let fscod: u8 = match sample_rate {
-        44_100 => 1,
-        32_000 => 2,
-        24_000 | 22_050 | 16_000 => 3,
-        _ => 0, // 48 kHz default
-    };
-    let (acmod, lfeon) = ac3_channels_to_acmod_lfe(channels);
-    let data_rate_kbps: u16 = if bitrate_bps > 0 {
-        (bitrate_bps / 1000).clamp(1, 0x1FFF) as u16
-    } else if channels >= 6 {
-        448
-    } else {
-        192
-    };
-    let bsid: u8 = 16;
-    let b0 = ((data_rate_kbps >> 5) & 0xFF) as u8;
-    let b1 = ((data_rate_kbps & 0x1F) as u8) << 3; // num_ind_sub = 0
-    let b2 = ((fscod & 0x03) << 6) | ((bsid & 0x1F) << 1);
-    let b3 = ((acmod & 0x07) << 1) | (lfeon & 0x01);
-    let b4 = 0u8; // num_dep_sub = 0, reserved = 0
-    vec![b0, b1, b2, b3, b4]
-}
-
-fn eac3_sample_rate(fscod: u8, fscod2: u8) -> Option<u32> {
-    if fscod == 3 {
-        match fscod2 {
-            0 => Some(24_000),
-            1 => Some(22_050),
-            2 => Some(16_000),
-            _ => None,
-        }
-    } else {
-        match fscod {
-            0 => Some(48_000),
-            1 => Some(44_100),
-            2 => Some(32_000),
-            _ => None,
-        }
-    }
-}
-
-fn eac3_num_blocks(numblkscod: u8) -> u32 {
-    match numblkscod {
-        0 => 1,
-        1 => 2,
-        2 => 3,
-        _ => 6,
-    }
-}
-
-fn prepare_dec3(data: &[u8]) -> Option<Vec<u8>> {
-    if data.len() < 5 {
-        return None;
-    }
-    // E-AC-3 syncframe starts with 0x0B 0x77.
-    if data.len() >= 8 && data[0] == 0x0B && data[1] == 0x77 {
-        let mut br = BitReader::new(&data[2..]);
-        let strmtyp = br.read_bits(2)? as u8;
-        let substreamid = br.read_bits(3)? as u8;
-        let frmsiz = br.read_bits(11)? as u32;
-        let fscod = br.read_bits(2)? as u8;
-        let (fscod2, numblkscod) = if fscod == 3 {
-            (br.read_bits(2)? as u8, 3u8)
-        } else {
-            (0u8, br.read_bits(2)? as u8)
-        };
-        let acmod = br.read_bits(3)? as u8;
-        let lfeon = br.read_bits(1)? as u8;
-        let bsid = br.read_bits(5)? as u8;
-        let _ = (strmtyp, substreamid);
-
-        let sr = eac3_sample_rate(fscod, fscod2)?;
-        let blocks = eac3_num_blocks(numblkscod);
-        let frame_bytes = ((frmsiz + 1) * 2) as usize;
-        let mut total_bps = (frame_bytes as u64 * 8 * sr as u64) / (blocks as u64 * 256);
-
-        // Walk any subsequent dependent substreams (strmtyp == 1) in this access
-        // unit (e.g. 7.1 / Atmos E-AC-3) to populate num_dep_sub, chan_loc, and
-        // aggregate data_rate.
-        let mut num_dep_sub: u8 = 0;
-        let mut chan_loc: u16 = 0;
-        let mut offset = frame_bytes;
-        while offset + 8 <= data.len() && data[offset] == 0x0B && data[offset + 1] == 0x77 {
-            let mut dbr = BitReader::new(&data[offset + 2..]);
-            let Some(dep_strmtyp) = dbr.read_bits(2) else {
-                break;
-            };
-            let Some(_dep_substreamid) = dbr.read_bits(3) else {
-                break;
-            };
-            let Some(dep_frmsiz) = dbr.read_bits(11) else {
-                break;
-            };
-            let dep_frame_bytes = ((dep_frmsiz as usize) + 1) * 2;
-            if dep_strmtyp != 1 || offset + dep_frame_bytes > data.len() {
-                break;
-            }
-            let Some(dep_fscod) = dbr.read_bits(2).map(|v| v as u8) else {
-                break;
-            };
-            let (dep_fscod2, dep_numblkscod) = if dep_fscod == 3 {
-                let Some(f2) = dbr.read_bits(2) else {
-                    break;
-                };
-                (f2 as u8, 3u8)
-            } else {
-                let Some(nb) = dbr.read_bits(2) else {
-                    break;
-                };
-                (0u8, nb as u8)
-            };
-            let Some(dep_sr) = eac3_sample_rate(dep_fscod, dep_fscod2) else {
-                break;
-            };
-            let dep_blocks = eac3_num_blocks(dep_numblkscod);
-            let Some(dep_acmod) = dbr.read_bits(3).map(|v| v as u8) else {
-                break;
-            };
-            let Some(_dep_lfeon) = dbr.read_bits(1) else {
-                break;
-            };
-            let Some(_dep_bsid) = dbr.read_bits(5) else {
-                break;
-            };
-
-            total_bps += (dep_frame_bytes as u64 * 8 * dep_sr as u64) / (dep_blocks as u64 * 256);
-            num_dep_sub = num_dep_sub.saturating_add(1).min(15);
-
-            // Parse dependent substream BSI up to custom channel map (ETSI TS 102 366 E.1.2.2).
-            if dbr.skip_bits(5).is_some() {
-                // compre + optional compr
-                if let Some(compre) = dbr.read_bits(1) {
-                    let ok_comp = if compre != 0 {
-                        dbr.skip_bits(8).is_some()
-                    } else {
-                        true
-                    };
-                    let ok_dual = if ok_comp && dep_acmod == 0 {
-                        if dbr.skip_bits(5).is_some() {
-                            match dbr.read_bits(1) {
-                                Some(1) => dbr.skip_bits(8).is_some(),
-                                Some(0) => true,
-                                _ => false,
-                            }
-                        } else {
-                            false
-                        }
-                    } else {
-                        ok_comp
-                    };
-                    if ok_dual && dbr.read_bits(1) == Some(1) {
-                        if let Some(chanmap) = dbr.read_bits(16) {
-                            // ETSI TS 102 366 Table E.5 -> Table F.6.1:
-                            // chanmap bits 10..=2 (Lc/Rc .. LFE2) map directly to
-                            // 9-bit chan_loc bits 8..=0 (MSB = Lc/Rc, bit 7 = Lrs/Rrs, LSB = LFE2).
-                            chan_loc |= ((chanmap >> 2) & 0x1FF) as u16;
-                        }
-                    }
-                }
-            }
-
-            offset += dep_frame_bytes;
-        }
-
-        let data_rate_kbps = (total_bps / 1000).min(0x1FFF) as u16;
-        let b0 = ((data_rate_kbps >> 5) & 0xFF) as u8;
-        let b1 = ((data_rate_kbps & 0x1F) as u8) << 3; // num_ind_sub = 0 (1 independent substream)
-        let b2 = ((fscod & 0x03) << 6) | ((bsid & 0x1F) << 1);
-        let b3 = ((acmod & 0x07) << 1) | (lfeon & 0x01);
-        if num_dep_sub > 0 {
-            let b4 = ((num_dep_sub & 0x0F) << 1) | (((chan_loc >> 8) & 0x01) as u8);
-            let b5 = (chan_loc & 0xFF) as u8;
-            return Some(vec![b0, b1, b2, b3, b4, b5]);
-        }
-        let b4 = 0u8; // num_dep_sub=0, reserved=0
-        return Some(vec![b0, b1, b2, b3, b4]);
-    }
-    Some(data.to_vec())
-}
-
-fn prepare_dfla(data: &[u8]) -> Option<Vec<u8>> {
-    // FFmpeg FLAC codecpar extradata is often a bare 34-byte STREAMINFO block.
-    if data.len() == 34 {
-        let mut out = Vec::with_capacity(4 + 4 + 34);
-        out.extend_from_slice(&[0u8; 4]); // FullBox version=0, flags=0
-        out.extend_from_slice(&[0x80, 0x00, 0x00, 0x22]); // last=1, type=STREAMINFO(0), len=34
-        out.extend_from_slice(data);
-        return Some(out);
-    }
-    if data.len() < 38 {
-        return None;
-    }
-    let blocks = if &data[0..4] == b"fLaC" {
-        &data[4..]
-    } else if data[0..4] == [0, 0, 0, 0] && data.len() >= 42 && (data[4] & 0x7F) == 0 {
-        &data[4..]
-    } else if (data[0] & 0x7F) == 0 {
-        data
-    } else {
-        return None;
-    };
-    if blocks.len() < 38 || (blocks[0] & 0x7F) != 0 {
-        return None;
-    }
-    let block_len =
-        ((blocks[1] as usize) << 16) | ((blocks[2] as usize) << 8) | (blocks[3] as usize);
-    if block_len < 34 || 4 + block_len > blocks.len() {
-        return None;
-    }
-    let mut out = Vec::with_capacity(4 + blocks.len());
-    out.extend_from_slice(&[0u8; 4]); // FullBox version=0, flags=0
-    out.extend_from_slice(blocks);
-    Some(out)
 }

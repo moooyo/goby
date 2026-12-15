@@ -3,14 +3,14 @@ use std::fs::File;
 use std::ptr;
 use std::sync::Arc;
 
-use goby_audio::AudioPipe;
 use goby_helper_wire::{CancelState, JobResult, JobStartPayload};
 use goby_libav::{
     av_err_eagain, av_err_eof, av_err_string, av_nopts, ffi, rational, to_cstring, AvCodecCtx,
-    AvFormatInput, AvFrame, AvPacket,
+    AvFormatInput, AvFrame, AvPacket, OpenInput,
 };
 use goby_mediaframe::{CmafFileOutput, MediaFrameConfig};
-use crate::hw::{
+
+use crate::hw_device::{
     hw_get_format, is_hw_backend_name, parse_hw_backend_type, HwDecodeOpaque, PersistentHwState,
 };
 use crate::session::{CachedStreamSession, StreamSessionKey};
@@ -20,7 +20,8 @@ use super::color::{
     has_bitmap_subtitle_burn, is_dolby_vision_source, is_hdr10_compat_dolby_vision,
     should_preserve_hdr,
 };
-use super::encoder::{can_use_direct_placebo_pipeline, resolve_video_encoder_name, VideoEncPipe};
+use super::encoder::{resolve_video_encoder_name, VideoEncPipe};
+use super::placebo_route::can_use_direct_placebo_pipeline;
 
 pub fn resolve_chunk_duration_ms(grid_ms: i64, chunk_ms: i64) -> i64 {
     let grid = if grid_ms <= 0 { 4000 } else { grid_ms };
@@ -37,10 +38,6 @@ pub fn resolve_chunk_duration_ms(grid_ms: i64, chunk_ms: i64) -> i64 {
     }
 }
 
-/// Returns the shorter initial moof+mdat fragment duration (250ms for standard
-/// 500ms chunking) so the first decodable video frame reaches the player in
-/// half the time on both cold VOD start and seek, while subsequent chunks keep
-/// the steady-state `chunk_ms` cadence on the deterministic grid.
 pub fn resolve_first_chunk_duration_ms(chunk_ms: i64) -> i64 {
     if chunk_ms >= 400 {
         (chunk_ms / 2).clamp(200, 250)
@@ -49,25 +46,15 @@ pub fn resolve_first_chunk_duration_ms(chunk_ms: i64) -> i64 {
     }
 }
 
-fn attach_cmaf_tracks_and_emit_init(
+fn attach_video_track_and_emit_init(
     cmaf: &mut CmafFileOutput,
     vp: &mut VideoEncPipe<'_>,
-    ap: &mut AudioPipe,
     vcodec: &str,
     cancel: &CancelState,
 ) -> Result<(), JobResult> {
     let vcfg = vp.track_config(vcodec)?;
-    let vt = cmaf
-        .add_track(vcfg)
+    cmaf.set_track(vcfg)
         .map_err(|e| JobResult::error("mux_init_failed", true, e))?;
-    vp.set_output_track(vt);
-    if ap.enabled {
-        let acfg = ap.track_config()?;
-        let at = cmaf
-            .add_track(acfg)
-            .map_err(|e| JobResult::error("mux_init_failed", true, e))?;
-        ap.set_output_track(at);
-    }
     if let Err(e) = cmaf.emit_init() {
         if cancel.is_canceled_or_shutdown() {
             return Err(JobResult::canceled(vp.encoded_frames));
@@ -81,7 +68,8 @@ fn attach_cmaf_tracks_and_emit_init(
     Ok(())
 }
 
-/// Tier 3: `window_cmaf` execution (SW & zero-copy GPU VA-API / NVENC / QSV / VideoToolbox + Vulkan HDR).
+/// Tier 3: video-only `window_cmaf` execution (SW & zero-copy GPU VA-API /
+/// NVENC / QSV / VideoToolbox / Vulkan + direct `libplacebo` HDR/subtitle GPU).
 pub fn run_window_cmaf(
     job: &JobStartPayload,
     hw: &PersistentHwState,
@@ -139,10 +127,6 @@ pub fn run_window_cmaf(
             );
         }
     }
-    // Under the CPU pipeline, force software video decode for bitmap subtitle
-    // burn-in so decoded frames avoid HW download round-trips.
-    // Under direct libplacebo, bitmap subtitles composite directly on GPU via
-    // PL_OVERLAY_NORMAL so hardware video decode stays enabled end-to-end.
     let want_hw_decode =
         (!burn_bitmap || direct_placebo_eligible) && is_hw_backend_name(&job.decode_backend);
     let dec_hw_type = parse_hw_backend_type(&job.decode_backend);
@@ -211,50 +195,37 @@ pub fn run_window_cmaf(
 
     let mut cmaf = CmafFileOutput::new(out_file, arena_file, framing, cancel);
 
-    // Fast path: check out a matching warm CachedStreamSession to skip
-    // avformat_open_input, avformat_find_stream_info, and all avcodec_open2 calls.
     let mut reused_session = false;
     let mut header_written = false;
     let mut vp = VideoEncPipe::new(hw);
 
-    let (mut ifmt, vidx, in_vstream, mut vdec_ctx, hw_dec_op, mut ap) =
+    let (mut ifmt, vidx, in_vstream, mut vdec_ctx, hw_dec_op) =
         if let Some(mut sess) = session_key.as_ref().and_then(|k| hw.take_cached_stream(k)) {
             let mut attached = false;
-            if sess.audio.prepare_for_seek(job).is_ok() {
-                if let (Some(placebo), Some(venc_ctx)) =
-                    (sess.placebo.take(), sess.venc_ctx.take())
+            if let (Some(placebo), Some(venc_ctx)) = (sess.placebo.take(), sess.venc_ctx.take()) {
+                if vp
+                    .attach_cached_session(
+                        job,
+                        sess.in_vstream,
+                        placebo,
+                        venc_ctx,
+                        sess.dec_frames_epoch,
+                        sess.pl_output_pool_epoch,
+                        sess.venc_last_internal_pts,
+                        sess.venc_name,
+                        sess.venc_use_hw,
+                    )
+                    .is_ok()
                 {
-                    if vp
-                        .attach_cached_session(
-                            job,
-                            sess.in_vstream,
-                            placebo,
-                            venc_ctx,
-                            sess.dec_frames_epoch,
-                            sess.pl_output_pool_epoch,
-                            sess.venc_last_internal_pts,
-                            sess.venc_name,
-                            sess.venc_use_hw,
-                        )
-                        .is_ok()
+                    sess.ifmt.reset_for_seek();
+                    unsafe {
+                        ffi::avcodec_flush_buffers(sess.vdec_ctx.as_mut_ptr());
+                    }
+                    if attach_video_track_and_emit_init(&mut cmaf, &mut vp, vcodec, cancel).is_ok()
                     {
-                        sess.ifmt.reset_for_seek();
-                        unsafe {
-                            ffi::avcodec_flush_buffers(sess.vdec_ctx.as_mut_ptr());
-                        }
-                        if attach_cmaf_tracks_and_emit_init(
-                            &mut cmaf,
-                            &mut vp,
-                            &mut sess.audio,
-                            vcodec,
-                            cancel,
-                        )
-                        .is_ok()
-                        {
-                            header_written = true;
-                            reused_session = true;
-                            attached = true;
-                        }
+                        header_written = true;
+                        reused_session = true;
+                        attached = true;
                     }
                 }
             }
@@ -266,10 +237,8 @@ pub fn run_window_cmaf(
                     sess.in_vstream,
                     sess.vdec_ctx,
                     sess._vdec_opaque,
-                    sess.audio,
                 )
             } else {
-                // Header/attach failed on reused output; bail cleanly without reusing.
                 return if cancel.is_canceled_or_shutdown() {
                     JobResult::canceled(0)
                 } else {
@@ -281,7 +250,10 @@ pub fn run_window_cmaf(
                 };
             }
         } else {
-            let mut ifmt = match AvFormatInput::open(job, in_file, cancel) {
+            let mut ifmt = match AvFormatInput::open(
+                OpenInput::new(&job.input_url, &job.input_format, in_file),
+                cancel,
+            ) {
                 Ok(i) => i,
                 Err(res) => return res,
             };
@@ -387,18 +359,7 @@ pub fn run_window_cmaf(
                 );
             }
 
-            // Optional audio track in window_cmaf (enabled only if audio_codec && audio_stream_index >= 0).
-            let audio_idx = job.audio_stream_index.unwrap_or(-1);
-            let ap = if !job.audio_codec.is_empty() && audio_idx >= 0 {
-                match AudioPipe::init(job, audio_idx, &job.audio_codec, ifmt.as_mut_ptr(), false) {
-                    Ok(pipe) => pipe,
-                    Err(res) => return res,
-                }
-            } else {
-                AudioPipe::disabled()
-            };
-
-            (ifmt, vidx, in_vstream, vdec_ctx, hw_dec_op, ap)
+            (ifmt, vidx, in_vstream, vdec_ctx, hw_dec_op)
         };
 
     let res = run_window_cmaf_body(
@@ -416,15 +377,12 @@ pub fn run_window_cmaf(
         in_vstream,
         &mut vdec_ctx,
         &mut vp,
-        &mut ap,
         cancel,
     );
 
-    // Return the warm stateful session back to PersistentHwState on clean cancel
-    // or non-drained completion so consecutive seeks skip demuxer & codec reopen.
     if (res.ok || res.canceled) && !cancel.is_shutdown() {
         if let Some(key) = session_key {
-            if ifmt.is_seekable() && ap.can_reuse_for_session() {
+            if ifmt.is_seekable() {
                 if let Some((
                     placebo,
                     venc_ctx,
@@ -444,7 +402,6 @@ pub fn run_window_cmaf(
                         venc_use_hw: vhw,
                         dec_frames_epoch: dec_epoch,
                         pl_output_pool_epoch: pl_pool_epoch,
-                        audio: ap,
                         vdec_ctx,
                         vidx,
                         in_vstream,
@@ -469,7 +426,6 @@ fn composite_and_encode_frame(
     cmaf: &mut CmafFileOutput,
     in_vstream: *mut ffi::AVStream,
     vp: &mut VideoEncPipe<'_>,
-    ap: &mut AudioPipe,
     sub_burner: Option<&BitmapSubtitleBurner>,
     frame: *mut ffi::AVFrame,
     frame_us: i64,
@@ -491,21 +447,8 @@ fn composite_and_encode_frame(
             enc_name,
             use_hw_encode,
         )?;
-        attach_cmaf_tracks_and_emit_init(cmaf, vp, ap, vcodec, cancel)?;
+        attach_video_track_and_emit_init(cmaf, vp, vcodec, cancel)?;
         *header_written = true;
-        if ap.enabled {
-            let aerr = ap.flush_pending(cmaf);
-            if aerr < 0 {
-                if cancel.is_canceled_or_shutdown() {
-                    return Err(JobResult::canceled(vp.encoded_frames));
-                }
-                return Err(JobResult::error(
-                    "mux_write_failed",
-                    false,
-                    "failed flushing pending audio packets",
-                ));
-            }
-        }
     }
 
     vp.push_and_encode_frame(
@@ -540,7 +483,6 @@ fn run_window_cmaf_body(
     in_vstream: *mut ffi::AVStream,
     vdec_ctx: &mut AvCodecCtx,
     vp: &mut VideoEncPipe<'_>,
-    ap: &mut AudioPipe,
     cancel: &Arc<CancelState>,
 ) -> JobResult {
     let mut sub_burner = if burn_bitmap {
@@ -742,7 +684,6 @@ fn run_window_cmaf_body(
                         cmaf,
                         in_vstream,
                         vp,
-                        ap,
                         sub_burner.as_ref(),
                         vdec_frame.as_mut_ptr(),
                         frame_us,
@@ -769,54 +710,6 @@ fn run_window_cmaf_body(
                     break;
                 }
             }
-        } else if ap.enabled && stream_idx == ap.in_stream_idx {
-            if !first_ts_seen {
-                let pkt_ts = unsafe {
-                    let p = pkt.as_ptr();
-                    if (*p).pts != nopts {
-                        (*p).pts
-                    } else {
-                        (*p).dts
-                    }
-                };
-                if pkt_ts != nopts {
-                    first_ts_seen = true;
-                    base_us = unsafe {
-                        ffi::av_rescale_q(
-                            pkt_ts,
-                            (*ap.in_stream).time_base,
-                            rational(1, 1_000_000),
-                        )
-                    };
-                    target_start_us = if !is_seekable && job.pre_roll_ms > 0 {
-                        base_us + job.pre_roll_ms * 1000
-                    } else {
-                        base_us
-                    };
-                    rel_origin_us = target_start_us;
-                }
-            }
-            let aerr = ap.process_packet(
-                pkt.as_mut_ptr(),
-                cmaf,
-                header_written,
-                trim_enabled,
-                target_start_us,
-                job.start_ms,
-                job.duration_ms,
-                cancel,
-            );
-            pkt.unref();
-            if aerr < 0 {
-                if cancel.is_canceled_or_shutdown() {
-                    return JobResult::canceled(vp.encoded_frames);
-                }
-                return JobResult::error(
-                    "audio_encode_failed",
-                    false,
-                    format!("window audio encode failed: {}", av_err_string(aerr)),
-                );
-            }
         } else if let Some(burner) = sub_burner
             .as_mut()
             .filter(|b| stream_idx == b.stream_index())
@@ -832,7 +725,6 @@ fn run_window_cmaf_body(
         return JobResult::canceled(vp.encoded_frames);
     }
 
-    // Flush video decoder -> filter graph -> encoder.
     if !video_reached_end {
         unsafe {
             let _ = ffi::avcodec_send_packet(vdec_ctx.as_mut_ptr(), ptr::null());
@@ -880,7 +772,6 @@ fn run_window_cmaf_body(
                 cmaf,
                 in_vstream,
                 vp,
-                ap,
                 sub_burner.as_ref(),
                 vdec_frame.as_mut_ptr(),
                 frame_us,
@@ -924,20 +815,6 @@ fn run_window_cmaf_body(
         }
         if derr >= 0 && !cancel.is_canceled_or_shutdown() {
             vp.try_reset_drained_encoder();
-        }
-    }
-
-    if header_written && ap.enabled && !cancel.is_canceled_or_shutdown() {
-        let aerr = ap.flush(cmaf, true, trim_enabled, target_start_us, cancel);
-        if aerr < 0 && !cancel.is_canceled_or_shutdown() {
-            if cmaf.write_failed() {
-                return JobResult::error("output_write_failed", false, "output pipe write failed");
-            }
-            return JobResult::error(
-                "audio_flush_failed",
-                false,
-                format!("audio flush failed: {}", av_err_string(aerr)),
-            );
         }
     }
 

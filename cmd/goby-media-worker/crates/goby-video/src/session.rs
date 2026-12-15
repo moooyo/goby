@@ -1,16 +1,15 @@
 use std::fs::File;
 
-use goby_audio::{AudioPipe, FileIdentity};
 use goby_helper_wire::JobStartPayload;
-use goby_libav::{ffi, AvCodecCtx, AvFormatInput};
-use goby_placebo::{AssOverlayRenderer, OutputPoolKey, OutputPoolKind, RenderRequest};
+use goby_libav::{ffi, AvCodecCtx, AvFormatInput, FileIdentity};
+use goby_placebo::{OutputPoolKey, OutputPoolKind, RenderRequest};
+use goby_sub_render::AssOverlayRenderer;
 
-use crate::hw::{HwDecodeOpaque, PersistentHwState};
+use crate::hw_device::{HwDecodeOpaque, PersistentHwState};
 use crate::video::verify_placebo_codec_ctx_agreement;
 
 /// Warm direct `libplacebo` video rendering state preserved inside
-/// `CachedStreamSession` across consecutive seeks, replacing the legacy
-/// 26-field `CachedVideoGraph` and 22-field `VideoGraphKey`.
+/// `CachedStreamSession` across consecutive seeks.
 pub struct CachedPlaceboVideoState {
     pub req: RenderRequest,
     pub output_key: OutputPoolKey,
@@ -20,26 +19,18 @@ pub struct CachedPlaceboVideoState {
     pub hdr_clli: Option<[u8; 4]>,
 }
 
-/// Exact matching key for a resident stateful `CachedStreamSession`.
-/// Every field that changes demuxer, decoder, render target, video encoder,
-/// subtitle overlay, or audio pipeline configuration is included so mismatched
-/// jobs always rebuild cleanly.
+/// Exact matching key for a resident stateful video-only `CachedStreamSession`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamSessionKey {
     pub stream_key: String,
     pub input_url: String,
     pub file_id: Option<FileIdentity>,
     pub video_stream_index: Option<i32>,
-    pub audio_stream_index: Option<i32>,
     pub video_codec: String,
-    pub audio_codec: String,
     pub target_width: i32,
     pub target_height: i32,
     pub video_bitrate_bps: i64,
     pub target_bit_depth: i32,
-    pub audio_channels: i32,
-    pub audio_bitrate_bps: i64,
-    pub audio_sample_rate: i32,
     pub source_codec: String,
     pub source_bit_depth: i32,
     pub source_hdr: String,
@@ -56,18 +47,10 @@ pub struct StreamSessionKey {
 }
 
 impl StreamSessionKey {
-    /// Returns `Some(key)` when `job` is eligible for resident stateful
-    /// `CachedStreamSession` reuse (local seekable CMAF VOD transcode with a
-    /// non-empty `stream_key`, non-interlaced, and no absolute-time subtitle burn-in).
     pub fn from_job(job: &JobStartPayload, in_file: Option<&File>) -> Option<Self> {
         Self::from_job_with_options(job, in_file, false)
     }
 
-    /// Returns `Some(key)` when `job` is eligible for resident stateful
-    /// `CachedStreamSession` reuse. When `allow_direct_placebo_reuse` is true
-    /// (direct `libplacebo` path where `pl_renderer_flush_cache` resets temporal
-    /// state cleanly on seek and `libass` / bitmap overlays evaluate by absolute
-    /// frame timestamp), interlaced and subtitle-burned streams are also eligible.
     pub fn from_job_with_options(
         job: &JobStartPayload,
         in_file: Option<&File>,
@@ -103,16 +86,11 @@ impl StreamSessionKey {
             input_url: job.input_url.clone(),
             file_id,
             video_stream_index: job.video_stream_index,
-            audio_stream_index: job.audio_stream_index,
             video_codec: job.video_codec.to_ascii_lowercase(),
-            audio_codec: job.audio_codec.to_ascii_lowercase(),
             target_width: job.target_width,
             target_height: job.target_height,
             video_bitrate_bps: job.video_bitrate_bps,
             target_bit_depth: job.target_bit_depth,
-            audio_channels: job.audio_channels,
-            audio_bitrate_bps: job.audio_bitrate_bps,
-            audio_sample_rate: job.audio_sample_rate,
             source_codec: job.source_codec.to_ascii_lowercase(),
             source_bit_depth: job.source_bit_depth,
             source_hdr: job.source_hdr.to_ascii_lowercase(),
@@ -134,20 +112,12 @@ impl StreamSessionKey {
     }
 }
 
-/// Resident stateful transcode session kept warm inside `PersistentHwState`
-/// across consecutive seeks for the same stream on the direct `libplacebo`
-/// pipeline.
-///
-/// Reuses the already-opened seekable demuxer (`AvFormatInput`), video decoder
-/// (`vdec_ctx`), direct `libplacebo` render parameters & `AssOverlayRenderer`
-/// (`placebo`), video encoder (`venc_ctx`), and audio pipeline (`audio`) so
-/// seeks perform an in-place `av_seek_frame` + `avcodec_flush_buffers` +
-/// `pl_renderer_flush_cache` + monotonic encoder PTS epoch jump with zero
-/// `avformat_open_input` or `avcodec_open2` overhead.
+/// Resident stateful video-only transcode session kept warm inside
+/// `PersistentHwState` across consecutive seeks for the same stream.
 ///
 /// Field declaration order enforces safe libav & libplacebo teardown:
-/// `placebo` (including `AssOverlayRenderer` `pl_tex` on `hw.pl_ctx`) and
-/// `venc_ctx` drop before decoders and `ifmt`, and `_vdec_opaque` drops last.
+/// `placebo` and `venc_ctx` drop before `vdec_ctx` and `ifmt`, and
+/// `_vdec_opaque` drops last.
 pub struct CachedStreamSession {
     pub key: StreamSessionKey,
     pub placebo: Option<CachedPlaceboVideoState>,
@@ -157,7 +127,6 @@ pub struct CachedStreamSession {
     pub venc_use_hw: bool,
     pub dec_frames_epoch: u64,
     pub pl_output_pool_epoch: u64,
-    pub audio: AudioPipe,
     pub vdec_ctx: AvCodecCtx,
     pub vidx: i32,
     pub in_vstream: *mut ffi::AVStream,
@@ -166,16 +135,12 @@ pub struct CachedStreamSession {
 }
 
 impl CachedStreamSession {
-    /// Returns true if this cached session matches `key`, its decoder and
-    /// placebo output pool epochs are current, and its typed output pool,
-    /// active hardware device, and open video encoder agree.
     pub fn matches(&self, key: &StreamSessionKey, hw: &PersistentHwState) -> bool {
         if self.key != *key
             || self.dec_frames_epoch != hw.dec_frames_epoch()
             || self.pl_output_pool_epoch != hw.pl_output_pool_epoch()
             || !self.ifmt.is_seekable()
             || self.in_vstream.is_null()
-            || !self.audio.can_reuse_for_session()
         {
             return false;
         }
@@ -216,7 +181,6 @@ mod tests {
             input_mode: "local_file".to_string(),
             input_url: "/tmp/movie.mp4".to_string(),
             video_codec: "h264".to_string(),
-            audio_codec: "aac".to_string(),
             target_width: 1280,
             target_height: 720,
             grid_duration_ms: 4000,
@@ -233,12 +197,10 @@ mod tests {
         let k2 = StreamSessionKey::from_job(&job, None).expect("eligible");
         assert_eq!(k1, k2, "start_ms and job_id must not bust session key");
 
-        // Changing target resolution must bust the key.
         job.target_height = 1080;
         let k3 = StreamSessionKey::from_job(&job, None).expect("eligible");
         assert_ne!(k1, k3);
 
-        // Ineligible modes: non-window_cmaf, empty stream_key, interlaced, subtitle burn-in, remote URL.
         let mut bad = sample_job();
         bad.mode = "audio_cmaf".to_string();
         assert!(StreamSessionKey::from_job(&bad, None).is_none());
@@ -249,25 +211,17 @@ mod tests {
         let mut bad2 = sample_job();
         bad2.source_interlaced = true;
         assert!(StreamSessionKey::from_job(&bad2, None).is_none());
-        assert!(
-            StreamSessionKey::from_job_with_options(&bad2, None, true).is_some(),
-            "interlaced stream must be session-eligible when direct placebo reuse is enabled"
-        );
+        assert!(StreamSessionKey::from_job_with_options(&bad2, None, true).is_some());
 
         let mut bad3 = sample_job();
-        bad3.burn_subtitle_path = "/tmp/sub.srt".to_string();
+        bad3.burn_subtitle_path = "/tmp/sub.ass".to_string();
         assert!(StreamSessionKey::from_job(&bad3, None).is_none());
-        assert!(
-            StreamSessionKey::from_job_with_options(&bad3, None, true).is_some(),
-            "text subtitle stream must be session-eligible when direct placebo reuse is enabled"
-        );
+        assert!(StreamSessionKey::from_job_with_options(&bad3, None, true).is_some());
 
         let mut bad4 = sample_job();
         bad4.input_mode = "demux_stream".to_string();
         assert!(StreamSessionKey::from_job(&bad4, None).is_none());
 
-        // Pure os.Root FD passing ("fd") is eligible when backed by a regular file,
-        // and rejected if no file descriptor is attached.
         let mut fd_job = sample_job();
         fd_job.input_mode = "fd".to_string();
         fd_job.input_url.clear();

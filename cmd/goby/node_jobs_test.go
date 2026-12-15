@@ -206,6 +206,18 @@ func TestNodeJobsFakeBGHelperProcess(t *testing.T) {
 					_, _ = outF.Write(bifBuf.Bytes())
 					_ = outF.Close()
 				}
+			case helperwire.JobKindAnalyzeVideo:
+				var bifBuf bytes.Buffer
+				_ = bif.Encode(&bifBuf, media.DefaultTrickplayIntervalMS, [][]byte{
+					[]byte("\xff\xd8\xff\xe0FRAME1\xff\xd9"),
+					[]byte("\xff\xd8\xff\xe0FRAME2\xff\xd9"),
+					[]byte("\xff\xd8\xff\xe0FRAME3\xff\xd9"),
+				})
+				if outF != nil {
+					_, _ = outF.Write(bifBuf.Bytes())
+					_ = outF.Close()
+				}
+				resultJSON = json.RawMessage(`{"bif_frames":3,"bif_interval_ms":10000,"markers":[],"chapters":[{"start_ms":0,"end_ms":60000,"title":"Opening"},{"start_ms":60000,"end_ms":120000,"title":"Act Two"}],"frames_scanned":3,"duration_ms":120000}`)
 			case helperwire.JobKindProbe:
 				if outF != nil {
 					_ = outF.Close()

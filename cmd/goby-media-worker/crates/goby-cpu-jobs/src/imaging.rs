@@ -6,10 +6,10 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Deserializer};
 
-use goby_helper_wire::{CancelState, JobResult, JobStartPayload};
+use goby_helper_wire::{deserialize_null_default, CancelState, JobResult};
 use goby_libav::{
     av_err_eagain, av_err_eof, av_err_string, ffi, rational, to_cstring, AvCodecCtx, AvDict,
-    AvFormatInput, AvFrame, AvPacket, SwsScaler,
+    AvFormatInput, AvFrame, AvPacket, OpenInput, SwsScaler,
 };
 
 const DEFAULT_QUALITY: i32 = 85;
@@ -29,14 +29,6 @@ fn default_output_format() -> String {
 
 fn default_max_pixels() -> i64 {
     DEFAULT_MAX_PIXELS
-}
-
-fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
-where
-    T: Default + Deserialize<'de>,
-    D: Deserializer<'de>,
-{
-    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 fn deserialize_null_quality<'de, D>(deserializer: D) -> Result<i32, D::Error>
@@ -273,12 +265,7 @@ pub fn run_resize_image(
         spec.max_pixels
     };
 
-    let open_job = JobStartPayload {
-        job_id: spec.job_id.clone(),
-        input_mode: "demux_stream".to_string(),
-        ..Default::default()
-    };
-    let mut ifmt = match AvFormatInput::open(&open_job, in_file, cancel) {
+    let mut ifmt = match AvFormatInput::open(OpenInput::new("", "", in_file), cancel) {
         Ok(i) => i,
         Err(res) => return res,
     };

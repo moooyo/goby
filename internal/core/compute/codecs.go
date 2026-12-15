@@ -3,6 +3,7 @@ package compute
 import (
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -94,17 +95,110 @@ func MergeVideoCodecs(groups ...[]string) []string {
 	return out
 }
 
-// ResolveLocalHelperBin resolves the configured goby-media-worker binary path,
-// falling back to GOBY_MEDIA_WORKER_BIN and PATH discovery when configuredBin is empty.
+func isExecutableFile(path string) bool {
+	if path == "" {
+		return false
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.IsDir() {
+		return false
+	}
+	return info.Mode()&0o111 != 0
+}
+
+// ResolveWorkerBins resolves the split `goby-video-worker` and `goby-cpu-worker`
+// binary paths from configuredBin, environment variables (`GOBY_VIDEO_WORKER_BIN`,
+// `GOBY_CPU_WORKER_BIN`, `GOBY_MEDIA_WORKER_BIN`), sibling discovery, and PATH.
+//
+// When configuredBin points to a single custom/mock binary (e.g. Go test harnesses)
+// with no sibling `goby-video-worker` / `goby-cpu-worker`, both returned paths
+// fall back cleanly to configuredBin.
+func ResolveWorkerBins(configuredBin string) (videoBin, cpuBin string) {
+	explicit := strings.TrimSpace(configuredBin)
+	if explicit == "" {
+		explicit = strings.TrimSpace(os.Getenv("GOBY_MEDIA_WORKER_BIN"))
+	}
+	envVideo := strings.TrimSpace(os.Getenv("GOBY_VIDEO_WORKER_BIN"))
+	envCPU := strings.TrimSpace(os.Getenv("GOBY_CPU_WORKER_BIN"))
+
+	if explicit != "" {
+		dir := filepath.Dir(explicit)
+		base := filepath.Base(explicit)
+		sibVideo := filepath.Join(dir, "goby-video-worker")
+		sibCPU := filepath.Join(dir, "goby-cpu-worker")
+
+		switch base {
+		case "goby-video-worker":
+			videoBin = explicit
+			if envCPU != "" {
+				cpuBin = envCPU
+			} else if isExecutableFile(sibCPU) {
+				cpuBin = sibCPU
+			} else if found, err := exec.LookPath("goby-cpu-worker"); err == nil {
+				cpuBin = found
+			} else {
+				cpuBin = explicit
+			}
+			return videoBin, cpuBin
+		case "goby-cpu-worker":
+			cpuBin = explicit
+			if envVideo != "" {
+				videoBin = envVideo
+			} else if isExecutableFile(sibVideo) {
+				videoBin = sibVideo
+			} else if found, err := exec.LookPath("goby-video-worker"); err == nil {
+				videoBin = found
+			} else {
+				videoBin = explicit
+			}
+			return videoBin, cpuBin
+		default:
+			if isExecutableFile(sibVideo) && isExecutableFile(sibCPU) {
+				return sibVideo, sibCPU
+			}
+			videoBin = explicit
+			cpuBin = explicit
+			if envVideo != "" {
+				videoBin = envVideo
+			}
+			if envCPU != "" {
+				cpuBin = envCPU
+			}
+			return videoBin, cpuBin
+		}
+	}
+
+	videoBin = envVideo
+	cpuBin = envCPU
+	if videoBin == "" {
+		if found, err := exec.LookPath("goby-video-worker"); err == nil {
+			videoBin = found
+		}
+	}
+	if cpuBin == "" {
+		if found, err := exec.LookPath("goby-cpu-worker"); err == nil {
+			cpuBin = found
+		}
+	}
+	if videoBin == "" && cpuBin == "" {
+		if found, err := exec.LookPath("goby-media-worker"); err == nil {
+			return found, found
+		}
+		return "", ""
+	}
+	if videoBin == "" {
+		videoBin = cpuBin
+	}
+	if cpuBin == "" {
+		cpuBin = videoBin
+	}
+	return videoBin, cpuBin
+}
+
+// ResolveLocalHelperBin resolves the configured video worker binary path
+// (`goby-video-worker`, falling back to `goby-media-worker` when only a legacy
+// single binary is present).
 func ResolveLocalHelperBin(configuredBin string) string {
-	if explicit := strings.TrimSpace(configuredBin); explicit != "" {
-		return explicit
-	}
-	if envBin := strings.TrimSpace(os.Getenv("GOBY_MEDIA_WORKER_BIN")); envBin != "" {
-		return envBin
-	}
-	if found, err := exec.LookPath("goby-media-worker"); err == nil {
-		return found
-	}
-	return ""
+	videoBin, _ := ResolveWorkerBins(configuredBin)
+	return videoBin
 }

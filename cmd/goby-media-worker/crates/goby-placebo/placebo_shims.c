@@ -31,10 +31,6 @@
 #include <libavutil/hwcontext_vaapi.h>
 #endif
 
-#if defined(GOBY_PL_HAVE_LIBASS) && GOBY_PL_HAVE_LIBASS
-#include <ass/ass.h>
-#endif
-
 #include "placebo_shims.h"
 
 int goby_pl_api_ver(void) {
@@ -61,16 +57,8 @@ int goby_pl_has_vaapi(void) {
 #endif
 }
 
-int goby_pl_has_libass(void) {
-#if defined(GOBY_PL_HAVE_LIBASS) && GOBY_PL_HAVE_LIBASS
-    return 1;
-#else
-    return 0;
-#endif
-}
-
 /* ============================================================================
- * Phase 3: GPU Subtitle Overlays (PGS/VobSub RGBA Atlas + Direct libass R8)
+ * GPU Overlays (Generic RGBA8 Atlas + Generic R8 Monochrome Atlas)
  * ============================================================================ */
 
 struct goby_pl_bitmap_cache {
@@ -297,472 +285,181 @@ static int goby_pl_bitmap_prepare_overlay(
     return 1;
 }
 
-#if defined(GOBY_PL_HAVE_LIBASS) && GOBY_PL_HAVE_LIBASS
-static void goby_pl_ass_silent_msg_cb(int level, const char *fmt, va_list args, void *data) {
-    (void)level;
-    (void)fmt;
-    (void)args;
-    (void)data;
-}
-
-struct goby_pl_ass_ctx {
-    ASS_Library *lib;
-    ASS_Renderer *renderer;
-    ASS_Track *track;
-    int frame_w;
-    int frame_h;
+struct goby_pl_mono_cache {
     pl_tex tex;
     int tex_w;
     int tex_h;
     struct pl_overlay_part *parts;
     int num_parts;
     int cap_parts;
-    int has_rendered;
+    int active;
 };
 
-static struct goby_pl_ass_ctx *goby_pl_ass_init_common(
-    const char *fonts_dir,
-    int frame_w,
-    int frame_h
-) {
-    if (frame_w <= 0 || frame_h <= 0) {
-        return NULL;
-    }
-    struct goby_pl_ass_ctx *c = (struct goby_pl_ass_ctx *)calloc(1, sizeof(struct goby_pl_ass_ctx));
-    if (!c) {
-        return NULL;
-    }
-    c->lib = ass_library_init();
-    if (!c->lib) {
-        free(c);
-        return NULL;
-    }
-    ass_set_message_cb(c->lib, goby_pl_ass_silent_msg_cb, NULL);
-    ass_set_extract_fonts(c->lib, 1);
-    if (fonts_dir && fonts_dir[0] != '\0') {
-        ass_set_fonts_dir(c->lib, fonts_dir);
-    }
-    c->renderer = ass_renderer_init(c->lib);
-    if (!c->renderer) {
-        ass_library_done(c->lib);
-        free(c);
-        return NULL;
-    }
-    ass_set_frame_size(c->renderer, frame_w, frame_h);
-    ass_set_storage_size(c->renderer, frame_w, frame_h);
-    ass_set_fonts(c->renderer, NULL, "sans-serif", ASS_FONTPROVIDER_AUTODETECT, NULL, 1);
-    c->frame_w = frame_w;
-    c->frame_h = frame_h;
-    return c;
-}
-#endif
-
-struct goby_pl_ass_ctx *goby_pl_ass_create_from_file(
-    const char *sub_path,
-    const char *fonts_dir,
-    int frame_w,
-    int frame_h
-) {
-#if defined(GOBY_PL_HAVE_LIBASS) && GOBY_PL_HAVE_LIBASS
-    if (!sub_path || sub_path[0] == '\0') {
-        return NULL;
-    }
-    struct goby_pl_ass_ctx *c = goby_pl_ass_init_common(fonts_dir, frame_w, frame_h);
-    if (!c) {
-        return NULL;
-    }
-    c->track = ass_read_file(c->lib, (char *)sub_path, NULL);
-    if (!c->track) {
-        goby_pl_ass_destroy(&c, NULL);
-        return NULL;
-    }
-    return c;
-#else
-    (void)sub_path;
-    (void)fonts_dir;
-    (void)frame_w;
-    (void)frame_h;
-    return NULL;
-#endif
+struct goby_pl_mono_cache *goby_pl_mono_cache_create(void) {
+    return (struct goby_pl_mono_cache *)calloc(1, sizeof(struct goby_pl_mono_cache));
 }
 
-struct goby_pl_ass_ctx *goby_pl_ass_create_from_memory(
-    const uint8_t *data,
-    size_t len,
-    const char *fonts_dir,
-    int frame_w,
-    int frame_h
-) {
-#if defined(GOBY_PL_HAVE_LIBASS) && GOBY_PL_HAVE_LIBASS
-    if (!data || len == 0) {
-        return NULL;
-    }
-    struct goby_pl_ass_ctx *c = goby_pl_ass_init_common(fonts_dir, frame_w, frame_h);
-    if (!c) {
-        return NULL;
-    }
-    c->track = ass_read_memory(c->lib, (char *)data, len, NULL);
-    if (!c->track) {
-        goby_pl_ass_destroy(&c, NULL);
-        return NULL;
-    }
-    return c;
-#else
-    (void)data;
-    (void)len;
-    (void)fonts_dir;
-    (void)frame_w;
-    (void)frame_h;
-    return NULL;
-#endif
-}
-
-void goby_pl_ass_destroy(struct goby_pl_ass_ctx **ctx, pl_gpu gpu) {
-#if defined(GOBY_PL_HAVE_LIBASS) && GOBY_PL_HAVE_LIBASS
-    if (!ctx || !*ctx) {
+void goby_pl_mono_cache_destroy(struct goby_pl_mono_cache **cache, pl_gpu gpu) {
+    if (!cache || !*cache) {
         return;
     }
-    struct goby_pl_ass_ctx *c = *ctx;
+    struct goby_pl_mono_cache *c = *cache;
     if (gpu && c->tex) {
         pl_tex_destroy(gpu, &c->tex);
     }
     free(c->parts);
-    if (c->track) {
-        ass_free_track(c->track);
-    }
-    if (c->renderer) {
-        ass_renderer_done(c->renderer);
-    }
-    if (c->lib) {
-        ass_library_done(c->lib);
-    }
     free(c);
-    *ctx = NULL;
-#else
-    (void)ctx;
-    (void)gpu;
-#endif
+    *cache = NULL;
 }
 
-int goby_pl_ass_render_cpu_frame(
-    struct goby_pl_ass_ctx *ctx,
-    int64_t frame_ms,
-    struct AVFrame *yuv_frame
-) {
-#if defined(GOBY_PL_HAVE_LIBASS) && GOBY_PL_HAVE_LIBASS
-    if (!ctx || !ctx->renderer || !ctx->track || !yuv_frame) {
-        return -1;
+void goby_pl_mono_cache_clear(struct goby_pl_mono_cache *cache) {
+    if (!cache) {
+        return;
     }
-    int dst_w = yuv_frame->width;
-    int dst_h = yuv_frame->height;
-    if (dst_w <= 0 || dst_h <= 0) {
-        return -1;
-    }
-    if (ctx->frame_w != dst_w || ctx->frame_h != dst_h) {
-        ass_set_frame_size(ctx->renderer, dst_w, dst_h);
-        ass_set_storage_size(ctx->renderer, dst_w, dst_h);
-        ctx->frame_w = dst_w;
-        ctx->frame_h = dst_h;
-        ctx->has_rendered = 0;
-    }
-
-    ASS_Image *head = ass_render_frame(ctx->renderer, ctx->track, (long long)frame_ms, NULL);
-    if (!head) {
-        return 0;
-    }
-
-    int mk_rc = av_frame_make_writable(yuv_frame);
-    if (mk_rc < 0) {
-        return mk_rc;
-    }
-
-    enum AVPixelFormat fmt = (enum AVPixelFormat)yuv_frame->format;
-    if (fmt != AV_PIX_FMT_YUV420P && fmt != AV_PIX_FMT_NV12
-        && fmt != AV_PIX_FMT_YUV420P10LE && fmt != AV_PIX_FMT_P010LE) {
-        return -2;
-    }
-
-    for (ASS_Image *img = head; img != NULL; img = img->next) {
-        if (img->w <= 0 || img->h <= 0 || !img->bitmap) {
-            continue;
-        }
-        uint32_t inv_a = 255u - (img->color & 0xFFu);
-        if (inv_a == 0u) {
-            continue;
-        }
-        int r = (int)((img->color >> 24) & 0xFFu);
-        int g = (int)((img->color >> 16) & 0xFFu);
-        int b = (int)((img->color >> 8) & 0xFFu);
-
-        /* BT.709 limited-range YUV (8-bit). */
-        int y8 = 16 + ((47 * r + 157 * g + 16 * b + 128) >> 8);
-        int u8 = 128 + ((-26 * r - 87 * g + 112 * b + 128) >> 8);
-        int v8 = 128 + ((112 * r - 102 * g - 10 * b + 128) >> 8);
-        if (y8 < 16) y8 = 16; else if (y8 > 235) y8 = 235;
-        if (u8 < 16) u8 = 16; else if (u8 > 240) u8 = 240;
-        if (v8 < 16) v8 = 16; else if (v8 > 240) v8 = 240;
-
-        int x0 = img->dst_x < 0 ? 0 : img->dst_x;
-        int y0 = img->dst_y < 0 ? 0 : img->dst_y;
-        int x1 = img->dst_x + img->w;
-        int y1 = img->dst_y + img->h;
-        if (x1 > dst_w) x1 = dst_w;
-        if (y1 > dst_h) y1 = dst_h;
-        if (x0 >= x1 || y0 >= y1) {
-            continue;
-        }
-
-        int src_x0 = x0 - img->dst_x;
-        int src_y0 = y0 - img->dst_y;
-        int stride = img->stride;
-
-        if (fmt == AV_PIX_FMT_YUV420P || fmt == AV_PIX_FMT_NV12) {
-            uint8_t *y_plane = yuv_frame->data[0];
-            int y_ls = yuv_frame->linesize[0];
-            uint8_t *u_plane = yuv_frame->data[1];
-            int u_ls = yuv_frame->linesize[1];
-            uint8_t *v_plane = yuv_frame->data[2];
-            int v_ls = yuv_frame->linesize[2];
-
-            for (int dy = y0; dy < y1; dy++) {
-                const uint8_t *srow = img->bitmap + (size_t)(src_y0 + (dy - y0)) * (size_t)stride;
-                uint8_t *yrow = y_plane + (size_t)dy * (size_t)y_ls;
-                for (int dx = x0; dx < x1; dx++) {
-                    uint32_t cov = srow[src_x0 + (dx - x0)];
-                    if (cov == 0u) {
-                        continue;
-                    }
-                    uint32_t a = (cov * inv_a + 127u) / 255u;
-                    if (a == 0u) {
-                        continue;
-                    }
-                    uint32_t cur_y = yrow[dx];
-                    yrow[dx] = (uint8_t)((cur_y * (255u - a) + (uint32_t)y8 * a + 127u) / 255u);
-                    if (((dx & 1) == 0) && ((dy & 1) == 0)) {
-                        int cx = dx >> 1;
-                        int cy = dy >> 1;
-                        if (fmt == AV_PIX_FMT_YUV420P) {
-                            uint8_t *up = u_plane + (size_t)cy * (size_t)u_ls + cx;
-                            uint8_t *vp = v_plane + (size_t)cy * (size_t)v_ls + cx;
-                            *up = (uint8_t)(((*up) * (255u - a) + (uint32_t)u8 * a + 127u) / 255u);
-                            *vp = (uint8_t)(((*vp) * (255u - a) + (uint32_t)v8 * a + 127u) / 255u);
-                        } else {
-                            uint8_t *uvp = u_plane + (size_t)cy * (size_t)u_ls + (cx * 2);
-                            uvp[0] = (uint8_t)((uvp[0] * (255u - a) + (uint32_t)u8 * a + 127u) / 255u);
-                            uvp[1] = (uint8_t)((uvp[1] * (255u - a) + (uint32_t)v8 * a + 127u) / 255u);
-                        }
-                    }
-                }
-            }
-        } else {
-            uint32_t y10 = (uint32_t)(y8 << 2);
-            uint32_t u10 = (uint32_t)(u8 << 2);
-            uint32_t v10 = (uint32_t)(v8 << 2);
-            uint32_t shift = (fmt == AV_PIX_FMT_P010LE) ? 6u : 0u;
-
-            uint8_t *y_plane = yuv_frame->data[0];
-            int y_ls = yuv_frame->linesize[0];
-            uint8_t *u_plane = yuv_frame->data[1];
-            int u_ls = yuv_frame->linesize[1];
-            uint8_t *v_plane = yuv_frame->data[2];
-            int v_ls = yuv_frame->linesize[2];
-
-            for (int dy = y0; dy < y1; dy++) {
-                const uint8_t *srow = img->bitmap + (size_t)(src_y0 + (dy - y0)) * (size_t)stride;
-                uint16_t *yrow = (uint16_t *)(void *)(y_plane + (size_t)dy * (size_t)y_ls);
-                for (int dx = x0; dx < x1; dx++) {
-                    uint32_t cov = srow[src_x0 + (dx - x0)];
-                    if (cov == 0u) {
-                        continue;
-                    }
-                    uint32_t a = (cov * inv_a + 127u) / 255u;
-                    if (a == 0u) {
-                        continue;
-                    }
-                    uint32_t cur_y = ((uint32_t)yrow[dx]) >> shift;
-                    uint32_t out_y = (cur_y * (255u - a) + y10 * a + 127u) / 255u;
-                    yrow[dx] = (uint16_t)(out_y << shift);
-                    if (((dx & 1) == 0) && ((dy & 1) == 0)) {
-                        int cx = dx >> 1;
-                        int cy = dy >> 1;
-                        if (fmt == AV_PIX_FMT_YUV420P10LE) {
-                            uint16_t *up = (uint16_t *)(void *)(u_plane + (size_t)cy * (size_t)u_ls) + cx;
-                            uint16_t *vp = (uint16_t *)(void *)(v_plane + (size_t)cy * (size_t)v_ls) + cx;
-                            *up = (uint16_t)(((*up) * (255u - a) + u10 * a + 127u) / 255u);
-                            *vp = (uint16_t)(((*vp) * (255u - a) + v10 * a + 127u) / 255u);
-                        } else {
-                            uint16_t *uvp = (uint16_t *)(void *)(u_plane + (size_t)cy * (size_t)u_ls) + (cx * 2);
-                            uint32_t cur_u = ((uint32_t)uvp[0]) >> 6u;
-                            uint32_t cur_v = ((uint32_t)uvp[1]) >> 6u;
-                            uvp[0] = (uint16_t)(((cur_u * (255u - a) + u10 * a + 127u) / 255u) << 6u);
-                            uvp[1] = (uint16_t)(((cur_v * (255u - a) + v10 * a + 127u) / 255u) << 6u);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    return 0;
-#else
-    (void)ctx;
-    (void)frame_ms;
-    (void)yuv_frame;
-    return -1;
-#endif
+    cache->active = 0;
+    cache->num_parts = 0;
 }
 
-static int goby_pl_ass_prepare_overlay(
-    struct goby_pl_ass_ctx *ctx,
+int goby_pl_mono_cache_update(
+    struct goby_pl_mono_cache *cache,
     pl_gpu gpu,
-    int dst_w,
-    int dst_h,
-    int64_t frame_ms,
-    struct pl_overlay *out_ov
+    int canvas_w,
+    int canvas_h,
+    const struct goby_pl_mono_rect *rects,
+    int num_rects
 ) {
-#if defined(GOBY_PL_HAVE_LIBASS) && GOBY_PL_HAVE_LIBASS
-    if (!ctx || !gpu || !ctx->renderer || !ctx->track || dst_w <= 0 || dst_h <= 0) {
+    (void)canvas_h;
+    if (!cache || !gpu) {
+        return -1;
+    }
+    if (!rects || num_rects <= 0) {
+        cache->active = 0;
+        cache->num_parts = 0;
         return 0;
-    }
-    if (ctx->frame_w != dst_w || ctx->frame_h != dst_h) {
-        ass_set_frame_size(ctx->renderer, dst_w, dst_h);
-        ass_set_storage_size(ctx->renderer, dst_w, dst_h);
-        ctx->frame_w = dst_w;
-        ctx->frame_h = dst_h;
-        ctx->has_rendered = 0;
-    }
-    int detect_change = 0;
-    ASS_Image *head = ass_render_frame(ctx->renderer, ctx->track, (long long)frame_ms, &detect_change);
-    if (!head) {
-        ctx->num_parts = 0;
-        ctx->has_rendered = 1;
-        return 0;
-    }
-    if (detect_change == 0 && ctx->has_rendered && ctx->tex && ctx->num_parts > 0) {
-        memset(out_ov, 0, sizeof(*out_ov));
-        out_ov->tex = ctx->tex;
-        out_ov->mode = PL_OVERLAY_MONOCHROME;
-        out_ov->repr.sys = PL_COLOR_SYSTEM_RGB;
-        out_ov->repr.levels = PL_COLOR_LEVELS_FULL;
-        out_ov->repr.alpha = PL_ALPHA_INDEPENDENT;
-        out_ov->repr.bits.sample_depth = 8;
-        out_ov->repr.bits.color_depth = 8;
-        out_ov->color = pl_color_space_srgb;
-        out_ov->parts = ctx->parts;
-        out_ov->num_parts = ctx->num_parts;
-        return 1;
     }
 
-    /* Compute simple shelf-packed atlas dimensions for all active ASS_Image glyphs. */
     int count = 0;
     int max_img_w = 0;
-    for (ASS_Image *img = head; img != NULL; img = img->next) {
-        if (img->w > 0 && img->h > 0 && img->bitmap) {
+    for (int i = 0; i < num_rects; i++) {
+        if (rects[i].w > 0 && rects[i].h > 0 && rects[i].bitmap) {
             count++;
-            if (img->w > max_img_w) {
-                max_img_w = img->w;
+            if (rects[i].w > max_img_w) {
+                max_img_w = rects[i].w;
             }
         }
     }
     if (count == 0) {
-        ctx->num_parts = 0;
-        ctx->has_rendered = 1;
+        cache->active = 0;
+        cache->num_parts = 0;
         return 0;
     }
 
     int target_atlas_w = (max_img_w > 1024) ? max_img_w : 1024;
-    if (dst_w > target_atlas_w) {
-        target_atlas_w = dst_w;
+    if (canvas_w > target_atlas_w) {
+        target_atlas_w = canvas_w;
     }
     int cur_x = 0;
     int cur_y = 0;
     int row_h = 0;
-    for (ASS_Image *img = head; img != NULL; img = img->next) {
-        if (img->w <= 0 || img->h <= 0 || !img->bitmap) {
+    for (int i = 0; i < num_rects; i++) {
+        if (rects[i].w <= 0 || rects[i].h <= 0 || !rects[i].bitmap) {
             continue;
         }
-        if (cur_x + img->w > target_atlas_w) {
+        if (cur_x + rects[i].w > target_atlas_w) {
             cur_x = 0;
             cur_y += row_h;
             row_h = 0;
         }
-        cur_x += img->w;
-        if (img->h > row_h) {
-            row_h = img->h;
+        cur_x += rects[i].w;
+        if (rects[i].h > row_h) {
+            row_h = rects[i].h;
         }
     }
     int need_h = cur_y + row_h;
-    if (goby_pl_ensure_overlay_tex(gpu, &ctx->tex, &ctx->tex_w, &ctx->tex_h, target_atlas_w, need_h, 1) != 0) {
-        return 0;
+    if (goby_pl_ensure_overlay_tex(
+            gpu, &cache->tex, &cache->tex_w, &cache->tex_h, target_atlas_w, need_h, 1) != 0) {
+        return -2;
     }
 
-    if (count > ctx->cap_parts) {
+    if (count > cache->cap_parts) {
         struct pl_overlay_part *np = (struct pl_overlay_part *)realloc(
-            ctx->parts, (size_t)count * sizeof(struct pl_overlay_part)
+            cache->parts, (size_t)count * sizeof(struct pl_overlay_part)
         );
         if (!np) {
-            return 0;
+            return -3;
         }
-        ctx->parts = np;
-        ctx->cap_parts = count;
+        cache->parts = np;
+        cache->cap_parts = count;
     }
 
     cur_x = 0;
     cur_y = 0;
     row_h = 0;
     int out_idx = 0;
-    for (ASS_Image *img = head; img != NULL; img = img->next) {
-        if (img->w <= 0 || img->h <= 0 || !img->bitmap) {
+    for (int i = 0; i < num_rects; i++) {
+        const struct goby_pl_mono_rect *r = &rects[i];
+        if (r->w <= 0 || r->h <= 0 || !r->bitmap) {
             continue;
         }
-        if (cur_x + img->w > ctx->tex_w) {
+        if (cur_x + r->w > cache->tex_w) {
             cur_x = 0;
             cur_y += row_h;
             row_h = 0;
         }
         struct pl_tex_transfer_params up = {
-            .tex = ctx->tex,
-            .rc = { .x0 = cur_x, .y0 = cur_y, .x1 = cur_x + img->w, .y1 = cur_y + img->h },
-            .row_pitch = (size_t)img->stride,
-            .ptr = img->bitmap,
+            .tex = cache->tex,
+            .rc = { .x0 = cur_x, .y0 = cur_y, .x1 = cur_x + r->w, .y1 = cur_y + r->h },
+            .row_pitch = (size_t)r->stride,
+            .ptr = (void *)r->bitmap,
         };
         if (!pl_tex_upload(gpu, &up)) {
-            return 0;
+            return -4;
         }
-        uint32_t col = img->color;
-        float r = (float)((col >> 24) & 0xFFu) / 255.0f;
-        float g = (float)((col >> 16) & 0xFFu) / 255.0f;
-        float b = (float)((col >> 8) & 0xFFu) / 255.0f;
-        float a = (float)(255u - (col & 0xFFu)) / 255.0f;
+        uint32_t col = r->color_rgba;
+        float cr = (float)((col >> 24) & 0xFFu) / 255.0f;
+        float cg = (float)((col >> 16) & 0xFFu) / 255.0f;
+        float cb = (float)((col >> 8) & 0xFFu) / 255.0f;
+        float ca = (float)(255u - (col & 0xFFu)) / 255.0f;
 
-        memset(&ctx->parts[out_idx], 0, sizeof(ctx->parts[out_idx]));
-        ctx->parts[out_idx].src = (struct pl_rect2df){
+        memset(&cache->parts[out_idx], 0, sizeof(cache->parts[out_idx]));
+        cache->parts[out_idx].src = (struct pl_rect2df){
             .x0 = (float)cur_x,
             .y0 = (float)cur_y,
-            .x1 = (float)(cur_x + img->w),
-            .y1 = (float)(cur_y + img->h),
+            .x1 = (float)(cur_x + r->w),
+            .y1 = (float)(cur_y + r->h),
         };
-        ctx->parts[out_idx].dst = (struct pl_rect2df){
-            .x0 = (float)img->dst_x,
-            .y0 = (float)img->dst_y,
-            .x1 = (float)(img->dst_x + img->w),
-            .y1 = (float)(img->dst_y + img->h),
+        cache->parts[out_idx].dst = (struct pl_rect2df){
+            .x0 = (float)r->dst_x,
+            .y0 = (float)r->dst_y,
+            .x1 = (float)(r->dst_x + r->w),
+            .y1 = (float)(r->dst_y + r->h),
         };
-        ctx->parts[out_idx].color[0] = r;
-        ctx->parts[out_idx].color[1] = g;
-        ctx->parts[out_idx].color[2] = b;
-        ctx->parts[out_idx].color[3] = a;
+        cache->parts[out_idx].color[0] = cr;
+        cache->parts[out_idx].color[1] = cg;
+        cache->parts[out_idx].color[2] = cb;
+        cache->parts[out_idx].color[3] = ca;
 
-        cur_x += img->w;
-        if (img->h > row_h) {
-            row_h = img->h;
+        cur_x += r->w;
+        if (r->h > row_h) {
+            row_h = r->h;
         }
         out_idx++;
     }
 
-    ctx->num_parts = out_idx;
-    ctx->has_rendered = 1;
+    cache->num_parts = out_idx;
+    cache->active = out_idx > 0 ? 1 : 0;
+    return 0;
+}
+
+static int goby_pl_mono_prepare_overlay(
+    struct goby_pl_mono_cache *cache,
+    struct pl_overlay *out_ov
+) {
+    if (!cache || !cache->active || !cache->tex || cache->num_parts <= 0) {
+        return 0;
+    }
     memset(out_ov, 0, sizeof(*out_ov));
-    out_ov->tex = ctx->tex;
+    out_ov->tex = cache->tex;
     out_ov->mode = PL_OVERLAY_MONOCHROME;
     out_ov->repr.sys = PL_COLOR_SYSTEM_RGB;
     out_ov->repr.levels = PL_COLOR_LEVELS_FULL;
@@ -770,18 +467,9 @@ static int goby_pl_ass_prepare_overlay(
     out_ov->repr.bits.sample_depth = 8;
     out_ov->repr.bits.color_depth = 8;
     out_ov->color = pl_color_space_srgb;
-    out_ov->parts = ctx->parts;
-    out_ov->num_parts = ctx->num_parts;
+    out_ov->parts = cache->parts;
+    out_ov->num_parts = cache->num_parts;
     return 1;
-#else
-    (void)ctx;
-    (void)gpu;
-    (void)dst_w;
-    (void)dst_h;
-    (void)frame_ms;
-    (void)out_ov;
-    return 0;
-#endif
 }
 
 pl_log goby_pl_log_create(int log_level) {
@@ -1335,8 +1023,7 @@ static int goby_pl_render_internal(
     int deinterlace,
     int allow_vaapi,
     struct goby_pl_bitmap_cache *bmp_cache,
-    struct goby_pl_ass_ctx *ass_ctx,
-    int64_t frame_ms
+    struct goby_pl_mono_cache *mono_cache
 ) {
     if (!rr || !gpu || !src || !dst) {
         return -1;
@@ -1569,7 +1256,7 @@ static int goby_pl_render_internal(
     if (bmp_cache && goby_pl_bitmap_prepare_overlay(bmp_cache, dst->width, dst->height, &overlays[num_overlays])) {
         num_overlays++;
     }
-    if (ass_ctx && goby_pl_ass_prepare_overlay(ass_ctx, gpu, dst->width, dst->height, frame_ms, &overlays[num_overlays])) {
+    if (mono_cache && goby_pl_mono_prepare_overlay(mono_cache, &overlays[num_overlays])) {
         num_overlays++;
     }
     if (num_overlays > 0) {
@@ -1648,11 +1335,10 @@ int goby_pl_render_with_overlays(
     int deinterlace,
     int allow_vaapi,
     struct goby_pl_bitmap_cache *bmp_cache,
-    struct goby_pl_ass_ctx *ass_ctx,
-    int64_t frame_ms
+    struct goby_pl_mono_cache *mono_cache
 ) {
     return goby_pl_render_internal(
-        rr, gpu, src, dst, preset, preserve_hdr, deinterlace, allow_vaapi, bmp_cache, ass_ctx, frame_ms
+        rr, gpu, src, dst, preset, preserve_hdr, deinterlace, allow_vaapi, bmp_cache, mono_cache
     );
 }
 

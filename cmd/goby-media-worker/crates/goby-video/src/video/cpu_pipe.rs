@@ -3,9 +3,9 @@ use std::ptr;
 
 use goby_helper_wire::{JobResult, JobStartPayload};
 use goby_libav::{av_err_string, av_nopts, ffi, AvBufferRef, AvFrame, SwsScaler};
-use goby_placebo::AssOverlayRenderer;
+use goby_sub_render::AssOverlayRenderer;
 
-use crate::hw::{hw_pix_fmt_for_device_type, PersistentHwState};
+use crate::hw_device::{hw_pix_fmt_for_device_type, PersistentHwState};
 
 use super::bitmap_sub::BitmapSubtitleBurner;
 use super::color::{is_hdr_source, is_hlg_source};
@@ -224,7 +224,7 @@ impl CpuVideoPipeline {
         };
 
         let ass = if !job.burn_subtitle_path.is_empty() {
-            match AssOverlayRenderer::from_path_cpu(
+            match AssOverlayRenderer::from_path(
                 &job.burn_subtitle_path,
                 &job.burn_subtitle_fonts_dir,
                 out_w,

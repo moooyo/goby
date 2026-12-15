@@ -3,7 +3,7 @@
 # Components:
 #   - postgres: PostgreSQL 17 (authoritative state + SKIP LOCKED jobs)
 #   - goby:     Hardened rootless server with embedded Player (/) and Admin (/admin/) SPAs,
-#               resident Rust goby-media-worker (--profile gpu|cpu|font) + goby-search (Tantivy),
+#               resident Rust goby-video-worker + goby-cpu-worker + goby-search (Tantivy),
 #               and auto-generated persistent first-boot secrets.
 #
 # Quick start (zero manual secret setup):
@@ -110,7 +110,7 @@ services:
       GOBY_SEARCH_INDEX_DIR: ${GOBY_SEARCH_INDEX_DIR:-/var/lib/goby/search-index}
       GOBY_HW_BACKEND: ${GOBY_HW_BACKEND:-software}
       GOBY_HW_DEVICE: ${GOBY_HW_DEVICE:-}
-      GOBY_MEDIA_WORKER_BIN: /usr/local/bin/goby-media-worker
+      GOBY_MEDIA_WORKER_BIN: /usr/local/bin/goby-video-worker
       GOBY_GPU_CACHE_DIR: /var/cache/goby-gpu
       GOBY_TRANSCODE_GRID_MS: ${GOBY_TRANSCODE_GRID_MS:-4000}
       GOBY_MAX_DOWNLOADS_PER_USER: ${GOBY_MAX_DOWNLOADS_PER_USER:-4}

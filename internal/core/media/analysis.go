@@ -162,7 +162,8 @@ func InvalidateAssetAndItems(
 }
 
 // RunMediaAnalysis generates trickplay BIF archives and extracts container
-// chapters + auto-detected intro/credits markers for payload.AssetID.
+// chapters + auto-detected intro/credits markers for payload.AssetID in a
+// single-pass `analyze_video` keyframe decode without redundant re-probing.
 func (a *Analyzer) RunMediaAnalysis(
 	ctx context.Context,
 	payload AnalysisPayload,
@@ -173,9 +174,11 @@ func (a *Analyzer) RunMediaAnalysis(
 		return nil
 	}
 	var (
-		backend   storage.Backend
-		relPath   = strings.TrimSpace(payload.RelPath)
-		libraryID = payload.LibraryID
+		backend     storage.Backend
+		relPath     = strings.TrimSpace(payload.RelPath)
+		libraryID   = payload.LibraryID
+		durationMS  int64
+		probeSource string
 	)
 	if libraryID > 0 && relPath != "" && targetResolver != nil {
 		target, err := targetResolver(ctx, libraryID)
@@ -183,6 +186,14 @@ func (a *Analyzer) RunMediaAnalysis(
 			return err
 		}
 		backend = target.Backend
+		// Read already-probed metadata (DurationMS / ProbeSource) from DB/cache
+		// without opening storage so we never re-probe an already-probed asset.
+		if metaResolver, ok := a.assetResolver.(AssetMetaResolver); ok && payload.AssetID > 0 {
+			if meta, merr := metaResolver.ResolveAssetMeta(ctx, payload.AssetID); merr == nil {
+				durationMS = meta.DurationMS
+				probeSource = meta.ProbeSource
+			}
+		}
 	} else if a.assetResolver != nil {
 		meta, b, err := a.assetResolver.ResolveAsset(ctx, payload.AssetID)
 		if err != nil {
@@ -192,6 +203,8 @@ func (a *Analyzer) RunMediaAnalysis(
 			return err
 		}
 		backend = b
+		durationMS = meta.DurationMS
+		probeSource = meta.ProbeSource
 		if relPath == "" {
 			relPath = meta.RelPath
 		}
@@ -203,16 +216,36 @@ func (a *Analyzer) RunMediaAnalysis(
 		return nil
 	}
 
+	const minAutoMarkerDurationMS = 180_000
+	alreadyProbed := probeSource != "" && probeSource != probe.SourcePending
+	wantMarkers := durationMS <= 0 || durationMS >= minAutoMarkerDurationMS
+
 	intervalMS := NormalizeTrickplayIntervalMS(payload.IntervalMS)
-	var bifBytes []byte
+	var (
+		bifBytes    []byte
+		analysisOut RustAnalyzeVideoOutput
+		ranFused    bool
+	)
 	if a.bgPool != nil && a.bgPool.Enabled() {
-		rawBIF, rustErr := RunBuildBIF(ctx, a.bgPool, backend, relPath, int64(intervalMS), DefaultRustBIFWidth)
+		rawBIF, out, rustErr := RunAnalyzeVideo(
+			ctx,
+			a.bgPool,
+			backend,
+			relPath,
+			int64(intervalMS),
+			DefaultRustBIFWidth,
+			durationMS,
+			true,
+			wantMarkers,
+		)
 		if rustErr != nil {
-			return fmt.Errorf("jobs: build trickplay BIF via Rust media engine for asset %d: %w", payload.AssetID, rustErr)
+			return fmt.Errorf("jobs: analyze video (BIF + markers) via Rust media engine for asset %d: %w", payload.AssetID, rustErr)
 		}
 		bifBytes = rawBIF
+		analysisOut = out
+		ranFused = true
 	} else if a.logger != nil {
-		a.logger.Warn("trickplay BIF generation skipped: resident Rust media engine pool is not configured",
+		a.logger.Warn("media analysis skipped: resident Rust media engine pool is not configured",
 			"asset_id", payload.AssetID,
 			"rel_path", relPath,
 		)
@@ -236,10 +269,37 @@ func (a *Analyzer) RunMediaAnalysis(
 		updated = true
 	}
 
-	if markersUpdated, mErr := a.AnalyzeChaptersAndMarkers(ctx, payload.AssetID, backend, relPath, 0, nil, false, subStore); mErr != nil {
-		return mErr
-	} else if markersUpdated {
-		updated = true
+	if ranFused {
+		if len(analysisOut.Chapters) > 0 {
+			if err := a.replaceContainerChapters(ctx, payload.AssetID, analysisOut.Chapters, subStore); err != nil {
+				return err
+			}
+			updated = true
+		}
+		hasIntro, hasCredits := chapterMarkersCoverIntroCredits(analysisOut.Chapters)
+		if len(analysisOut.Markers) > 0 {
+			filtered := make([]DetectedMarker, 0, len(analysisOut.Markers))
+			for _, m := range analysisOut.Markers {
+				if (m.Kind == "intro" && hasIntro) || (m.Kind == "credits" && hasCredits) {
+					continue
+				}
+				if m.Kind == "intro" || m.Kind == "credits" {
+					filtered = append(filtered, m)
+				}
+			}
+			if len(filtered) > 0 {
+				if err := a.upsertAutoDetectedMarkers(ctx, payload.AssetID, filtered); err != nil {
+					return err
+				}
+				updated = true
+			}
+		}
+	} else if !alreadyProbed {
+		if markersUpdated, mErr := a.AnalyzeChaptersAndMarkers(ctx, payload.AssetID, backend, relPath, durationMS, nil, alreadyProbed, subStore); mErr != nil {
+			return mErr
+		} else if markersUpdated {
+			updated = true
+		}
 	}
 
 	if updated {

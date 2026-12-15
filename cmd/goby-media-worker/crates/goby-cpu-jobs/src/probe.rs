@@ -5,10 +5,10 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use goby_helper_wire::{CancelState, JobResult, JobStartPayload};
+use goby_helper_wire::{CancelState, JobResult};
 use goby_libav::{
     av_err_eagain, av_err_eof, av_nopts, ffi, pix_fmt_name, rational, to_cstring, AvCodecCtx,
-    AvFormatInput, AvFrame, AvPacket,
+    AvFormatInput, AvFrame, AvPacket, OpenInput,
 };
 
 /// Maximum number of video packets inspected when computing exact B-frame reorder depth.
@@ -852,29 +852,51 @@ unsafe fn scan_video_reorder_depth(
 }
 
 /// Probes container headers, elementary streams, chapters, and optional exact
+/// Extracts normalized container chapters from an open `AVFormatContext`.
+pub(crate) unsafe fn extract_chapters(fmt: *const ffi::AVFormatContext) -> Vec<ProbeChapterFact> {
+    if fmt.is_null() || (*fmt).chapters.is_null() {
+        return Vec::new();
+    }
+    let nopts = av_nopts();
+    let nb_chapters = (*fmt).nb_chapters as usize;
+    let mut chapters = Vec::with_capacity(nb_chapters);
+    let ms_tb = rational(1, 1000);
+    for i in 0..nb_chapters {
+        let ch = *(*fmt).chapters.add(i);
+        if ch.is_null() {
+            continue;
+        }
+        let tb = (*ch).time_base;
+        let start_ms = if tb.num > 0 && tb.den > 0 && (*ch).start != nopts {
+            ffi::av_rescale_q((*ch).start, tb, ms_tb).max(0)
+        } else {
+            0
+        };
+        let end_ms = if tb.num > 0 && tb.den > 0 && (*ch).end != nopts {
+            ffi::av_rescale_q((*ch).end, tb, ms_tb).max(start_ms)
+        } else {
+            start_ms
+        };
+        let title = dict_get_string((*ch).metadata, "title");
+        chapters.push(ProbeChapterFact {
+            start_ms,
+            end_ms,
+            title,
+        });
+    }
+    chapters
+}
+
 /// video reorder depth via libavformat without spawning external processes.
 pub fn run_probe(
     spec: &ProbeSpec,
     in_file: Option<File>,
     cancel: &Arc<CancelState>,
 ) -> (JobResult, Option<serde_json::Value>) {
-    let input_mode = if in_file.is_some() {
-        "local_file"
-    } else if spec.input_url.starts_with("http://") || spec.input_url.starts_with("https://") {
-        "range_url"
-    } else {
-        "local_file"
-    };
-
-    let dummy_job = JobStartPayload {
-        job_id: spec.job_id.clone(),
-        input_mode: input_mode.to_string(),
-        input_url: spec.input_url.clone(),
-        input_format: spec.input_format.clone(),
-        ..JobStartPayload::default()
-    };
-
-    let mut input = match AvFormatInput::open(&dummy_job, in_file, cancel) {
+    let mut input = match AvFormatInput::open(
+        OpenInput::new(&spec.input_url, &spec.input_format, in_file),
+        cancel,
+    ) {
         Ok(v) => v,
         Err(mut job_res) => {
             if job_res.code == "input_open_failed" || job_res.code == "probe_failed" {
@@ -1114,34 +1136,7 @@ pub fn run_probe(
                 }
             }
 
-            let nb_chapters = (*fmt).nb_chapters as usize;
-            let mut chapters = Vec::with_capacity(nb_chapters);
-            if !(*fmt).chapters.is_null() {
-                let ms_tb = rational(1, 1000);
-                for i in 0..nb_chapters {
-                    let ch = *(*fmt).chapters.add(i);
-                    if ch.is_null() {
-                        continue;
-                    }
-                    let tb = (*ch).time_base;
-                    let start_ms = if tb.num > 0 && tb.den > 0 && (*ch).start != nopts {
-                        ffi::av_rescale_q((*ch).start, tb, ms_tb).max(0)
-                    } else {
-                        0
-                    };
-                    let end_ms = if tb.num > 0 && tb.den > 0 && (*ch).end != nopts {
-                        ffi::av_rescale_q((*ch).end, tb, ms_tb).max(start_ms)
-                    } else {
-                        start_ms
-                    };
-                    let title = dict_get_string((*ch).metadata, "title");
-                    chapters.push(ProbeChapterFact {
-                        start_ms,
-                        end_ms,
-                        title,
-                    });
-                }
-            }
+            let chapters = extract_chapters(fmt);
 
             (
                 container,

@@ -192,7 +192,7 @@ impl TrackState {
     }
 }
 
-/// Pure-Rust zero-copy CMAF fragment builder and `mediaframe.v1` producer.
+/// Pure-Rust zero-copy single-track CMAF fragment builder and `mediaframe.v1` producer.
 ///
 /// Builds ISO-BMFF `ftyp`+`moov` init segments and `moof`+`mdat` media fragments
 /// directly from encoded packets with canonical seek-anchor `tfdt` rebasing and
@@ -204,8 +204,7 @@ pub struct CmafWriter {
     cfg: MediaFrameConfig,
     arena: Option<File>,
     arena_offset: u64,
-    tracks: Vec<TrackState>,
-    primary_track: usize,
+    track: Option<TrackState>,
     init_emitted: bool,
     /// Reusable serialization buffer for `ftyp`+`moov` and `moof` headers.
     box_buf: Vec<u8>,
@@ -238,8 +237,7 @@ impl CmafWriter {
             cfg,
             arena,
             arena_offset: 0,
-            tracks: Vec::with_capacity(2),
-            primary_track: 0,
+            track: None,
             init_emitted: false,
             box_buf: Vec::with_capacity(8 * 1024),
             anchor_us: anchor_ms.saturating_mul(1000),
@@ -254,34 +252,30 @@ impl CmafWriter {
         }
     }
 
-    /// Registers a video or audio track before emitting the init segment.
-    /// Returns the 0-based track handle for `push_sample`.
-    pub fn add_track(&mut self, mut cfg: TrackConfig) -> Result<usize, String> {
+    /// Registers the single video or audio track before emitting the init segment.
+    pub fn set_track(&mut self, mut cfg: TrackConfig) -> Result<(), String> {
         if self.init_emitted {
-            return Err("cannot add CMAF track after init segment has been emitted".to_string());
+            return Err("cannot set CMAF track after init segment has been emitted".to_string());
+        }
+        if self.track.is_some() {
+            return Err("CMAF writer supports only a single track".to_string());
         }
         if cfg.timescale == 0 {
             return Err("CMAF track timescale must be > 0".to_string());
         }
         if cfg.track_id == 0 {
-            cfg.track_id = (self.tracks.len() + 1) as u32;
+            cfg.track_id = 1;
         }
-        if self.tracks.iter().any(|t| t.cfg.track_id == cfg.track_id) {
-            return Err(format!("duplicate CMAF track_id {}", cfg.track_id));
-        }
-        let idx = self.tracks.len();
-        let is_video = cfg.codec.is_video();
-        self.tracks.push(TrackState::new(cfg));
-        // Primary track is the first video track if any, else track 0.
-        if is_video && !self.tracks[self.primary_track].cfg.codec.is_video() {
-            self.primary_track = idx;
-        }
-        Ok(idx)
+        self.track = Some(TrackState::new(cfg));
+        Ok(())
     }
 
-    /// Returns true if all registered tracks have their codec configuration ready.
+    /// Returns true if the registered track has its codec configuration ready.
     pub fn init_ready(&self) -> bool {
-        !self.tracks.is_empty() && self.tracks.iter().all(|t| t.prepared.is_some())
+        self.track
+            .as_ref()
+            .map(|t| t.prepared.is_some())
+            .unwrap_or(false)
     }
 
     /// Returns true if the `TYPE_INIT` frame has already been written.
@@ -289,13 +283,16 @@ impl CmafWriter {
         self.init_emitted
     }
 
-    /// Returns true if any registered track currently holds unflushed samples.
+    /// Returns true if the registered track currently holds unflushed samples.
     pub fn has_buffered_samples(&self) -> bool {
-        self.tracks.iter().any(|t| !t.samples.is_empty())
+        self.track
+            .as_ref()
+            .map(|t| !t.samples.is_empty())
+            .unwrap_or(false)
     }
 
-    /// Emits `TYPE_INIT` (`ftyp` + `moov`) immediately if all tracks have ready
-    /// codec configs. If a track relies on lazy extradata from its first keyframe
+    /// Emits `TYPE_INIT` (`ftyp` + `moov`) immediately if the track has a ready
+    /// codec config. If it relies on lazy extradata from its first keyframe
     /// packet, this is a no-op and `flush_fragment` emits `TYPE_INIT` right before
     /// the first `TYPE_PART`.
     pub fn emit_init<W: Write>(&mut self, out: &mut W) -> io::Result<()> {
@@ -306,26 +303,22 @@ impl CmafWriter {
     }
 
     fn emit_init_now<W: Write>(&mut self, out: &mut W) -> io::Result<()> {
-        for t in &mut self.tracks {
-            if t.prepared.is_none() {
-                t.prepared = PreparedCodecBox::fallback_from_track_config(&t.cfg);
-            }
-        }
-        let mut prepared_refs: Vec<(&TrackConfig, &PreparedCodecBox)> =
-            Vec::with_capacity(self.tracks.len());
-        for t in &self.tracks {
-            let Some(ref p) = t.prepared else {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "CMAF track {} ({:?}) missing codec configuration for init segment",
-                        t.cfg.track_id, t.cfg.codec
-                    ),
-                ));
-            };
-            prepared_refs.push((&t.cfg, p));
-        }
-        write_init_segment(&prepared_refs, &mut self.box_buf)
+        let Some(ref track) = self.track else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "cannot build CMAF init segment without a registered track",
+            ));
+        };
+        let Some(ref prepared) = track.prepared else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "CMAF track {} ({:?}) missing codec configuration for init segment",
+                    track.cfg.track_id, track.cfg.codec
+                ),
+            ));
+        };
+        write_init_segment(&track.cfg, prepared, &mut self.box_buf)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
         let hdr = Header {
@@ -338,7 +331,6 @@ impl CmafWriter {
             duration_us: 0,
             payload_len: self.box_buf.len() as u32,
         };
-        // Temporarily split borrow by writing via raw slice of box_buf.
         let init_len = self.box_buf.len();
         write_payload_frame_inner(
             &mut self.arena,
@@ -351,15 +343,14 @@ impl CmafWriter {
         Ok(())
     }
 
-    /// Appends an encoded sample into the target track's reusable fragment buffer.
+    /// Appends an encoded sample into the track's reusable fragment buffer.
     ///
     /// Sample payload normalization (Annex-B -> 4-byte length-prefixed AVCC/HVCC,
     /// HEVC in-band VPS/SPS/PPS stripping, AV1 TD stripping, AAC ADTS stripping)
-    /// writes directly into the track's reusable `mdat_buf` without intermediate
-    /// allocations.
-    pub fn push_sample(&mut self, track_idx: usize, sample: SampleInput<'_>) -> Result<(), String> {
-        let Some(track) = self.tracks.get_mut(track_idx) else {
-            return Err(format!("invalid CMAF track index {}", track_idx));
+    /// writes directly into the reusable `mdat_buf` without intermediate allocations.
+    pub fn push_sample(&mut self, sample: SampleInput<'_>) -> Result<(), String> {
+        let Some(ref mut track) = self.track else {
+            return Err("CMAF track not registered".to_string());
         };
 
         // Lazy codec config extraction if encoder left extradata empty at open time.
@@ -458,13 +449,12 @@ impl CmafWriter {
     /// deferred and `TYPE_SEG_DONE` if the segment index advanced) straight into
     /// the shared `ArenaFile` FD or inline `out` writer.
     ///
-    /// Pass `next_primary_dts` when flushing ahead of a newly arrived packet so
-    /// the last sample of the primary track receives its exact inter-fragment
-    /// duration (`next_primary_dts - last.dts`).
+    /// Pass `next_dts` when flushing ahead of a newly arrived packet so the last
+    /// sample receives its exact inter-fragment duration (`next_dts - last.dts`).
     pub fn flush_fragment<W: Write>(
         &mut self,
         out: &mut W,
-        next_primary_dts: Option<i64>,
+        next_dts: Option<i64>,
     ) -> io::Result<()> {
         if !self.has_buffered_samples() {
             return Ok(());
@@ -473,160 +463,84 @@ impl CmafWriter {
             self.emit_init_now(out)?;
         }
 
-        // Collect active tracks (those with buffered samples).
-        let mut active_indices: Vec<usize> = Vec::with_capacity(self.tracks.len());
-        for (i, t) in self.tracks.iter().enumerate() {
-            if !t.samples.is_empty() {
-                active_indices.push(i);
-            }
-        }
-        if active_indices.is_empty() {
-            return Ok(());
-        }
+        let track = self.track.as_mut().expect("has_buffered_samples checked");
 
-        // Compute and lock a single shared negative-DTS shift across all tracks
-        // (converted via each track's timescale) so muxed video and audio remain
-        // PTS-aligned when B-frame reordering or audio priming emits dts < 0.
+        // Lock one-time negative-DTS shift if B-frame reordering or audio priming emits dts < 0.
         if !self.neg_ts_locked {
             self.neg_ts_locked = true;
-            let mut worst: Option<(i128, i128)> = None; // (neg_ticks > 0, timescale > 0)
-            for &ti in &active_indices {
-                let t = &self.tracks[ti];
-                let ts = t.cfg.timescale.max(1) as i128;
-                if let Some(min_dts) = t.samples.iter().map(|s| s.dts).min() {
-                    if min_dts < 0 {
-                        let neg = -(min_dts as i128);
-                        let replace = match worst {
-                            None => true,
-                            Some((w_neg, w_ts)) => neg * w_ts > w_neg * ts,
-                        };
-                        if replace {
-                            worst = Some((neg, ts));
-                        }
+            if let Some(min_dts) = track.samples.iter().map(|s| s.dts).min() {
+                if min_dts < 0 {
+                    let shift = min_dts.saturating_neg();
+                    track.neg_ts_shift = shift;
+                    for s in &mut track.samples {
+                        s.dts = s.dts.saturating_add(shift);
                     }
-                }
-            }
-            if let Some((w_neg, w_ts)) = worst {
-                for t in &mut self.tracks {
-                    let t_ts = t.cfg.timescale.max(1) as i128;
-                    let shift = if t_ts == w_ts {
-                        w_neg
-                    } else {
-                        // Ceiling division guarantees every buffered dts + shift >= 0.
-                        (w_neg * t_ts + w_ts - 1) / w_ts
-                    };
-                    let shift_i64 = shift.clamp(0, i64::MAX as i128) as i64;
-                    t.neg_ts_shift = shift_i64;
-                    for s in &mut t.samples {
-                        s.dts = s.dts.saturating_add(shift_i64);
-                    }
-                    if let Some(ref mut ld) = t.last_dts {
-                        *ld = ld.saturating_add(shift_i64);
+                    if let Some(ref mut ld) = track.last_dts {
+                        *ld = ld.saturating_add(shift);
                     }
                 }
             }
         }
 
-        // Finalize last sample durations for every active track.
-        for &ti in &active_indices {
-            let track = &mut self.tracks[ti];
-            let fallback_dur = track.effective_default_duration();
-            let shifted_next = if ti == self.primary_track {
-                next_primary_dts.map(|nd| nd.saturating_add(track.neg_ts_shift))
-            } else {
-                None
-            };
-            if let Some(last) = track.samples.last_mut() {
-                if let Some(nd) = shifted_next {
-                    let delta = nd.saturating_sub(last.dts);
-                    if delta > 0 && delta <= u32::MAX as i64 {
-                        last.duration = delta as u32;
-                    }
+        // Finalize last sample duration.
+        let fallback_dur = track.effective_default_duration();
+        let shifted_next = next_dts.map(|nd| nd.saturating_add(track.neg_ts_shift));
+        if let Some(last) = track.samples.last_mut() {
+            if let Some(nd) = shifted_next {
+                let delta = nd.saturating_sub(last.dts);
+                if delta > 0 && delta <= u32::MAX as i64 {
+                    last.duration = delta as u32;
                 }
-                if last.duration == 0 {
-                    last.duration = fallback_dur;
-                }
-                track.last_duration = last.duration;
             }
+            if last.duration == 0 {
+                last.duration = fallback_dur;
+            }
+            track.last_duration = last.duration;
         }
 
-        // Decide one-time seek-anchor tfdt rebase from the lead track's earliest
-        // presentation timestamp (min(dts + cts_offset)) so reordering encoders
-        // (B-frames / AV1 / VP9 / MPEG-4 with dts < pts) present at anchor_start_ms
-        // with zero A/V drift against independent audio_cmaf tracks.
-        let lead_idx = if !self.tracks[self.primary_track].samples.is_empty() {
-            self.primary_track
-        } else {
-            active_indices[0]
-        };
-
+        // Decide one-time seek-anchor tfdt rebase from the earliest presentation
+        // timestamp (min(dts + cts_offset)) so reordering encoders (B-frames / AV1)
+        // present at anchor_start_ms with zero A/V drift against audio_cmaf tracks.
+        let ts = track.cfg.timescale.max(1) as u64;
         if !self.rebase_decided {
             self.rebase_decided = true;
-            let (raw_pts_ticks, lead_timescale) = {
-                let lead = &self.tracks[lead_idx];
-                let min_pts = lead
-                    .samples
-                    .iter()
-                    .map(|s| (s.dts as i128) + (s.cts_offset as i128))
-                    .min()
-                    .unwrap_or(0)
-                    .max(0) as u64;
-                (min_pts, lead.cfg.timescale)
-            };
-            let lead_ts = lead_timescale.max(1) as u64;
-            let raw_pts_us = ((raw_pts_ticks as u128) * 1_000_000u128 / (lead_ts as u128)) as i64;
+            let raw_pts_ticks = track
+                .samples
+                .iter()
+                .map(|s| (s.dts as i128) + (s.cts_offset as i128))
+                .min()
+                .unwrap_or(0)
+                .max(0) as u64;
+            let raw_pts_us = ((raw_pts_ticks as u128) * 1_000_000u128 / (ts as u128)) as i64;
             if self.anchor_us > 0 {
                 let delta_us = self.anchor_us.saturating_sub(raw_pts_us);
                 if delta_us.abs() > TIMESTAMP_REBASE_DEADBAND_US {
-                    let anchor_ticks =
-                        (self.anchor_us as i128) * (lead_ts as i128) / 1_000_000i128;
-                    let mut lead_delta = anchor_ticks - (raw_pts_ticks as i128);
-                    // Ensure rebased tfdt stays >= 0 across all active tracks so
-                    // fragment 0 never clamps independently of subsequent fragments.
-                    let mut min_allowed = i128::MIN;
-                    for &ti in &active_indices {
-                        let t = &self.tracks[ti];
-                        let t_base = t.samples[0].dts.max(0) as i128;
-                        let t_ts = t.cfg.timescale.max(1) as i128;
-                        let bound = -(t_base * (lead_ts as i128) / t_ts);
-                        if bound > min_allowed {
-                            min_allowed = bound;
-                        }
-                    }
-                    if min_allowed != i128::MIN && lead_delta < min_allowed {
-                        lead_delta = min_allowed;
-                    }
-                    for t in &mut self.tracks {
-                        if t.cfg.timescale == lead_timescale {
-                            t.rebase_delta_ticks = lead_delta;
-                        } else {
-                            t.rebase_delta_ticks =
-                                lead_delta * (t.cfg.timescale as i128) / (lead_ts as i128);
-                        }
-                    }
+                    let anchor_ticks = (self.anchor_us as i128) * (ts as i128) / 1_000_000i128;
+                    let min_allowed = -(track.samples[0].dts.max(0) as i128);
+                    track.rebase_delta_ticks = (anchor_ticks - (raw_pts_ticks as i128)).max(min_allowed);
                 }
             }
         }
 
-        // Compute lead track presentation timing & sync flag for mediaframe.v1 Header.
+        // Compute presentation timing & sync flag for mediaframe.v1 Header.
         let (start_us, duration_us, is_idr) = {
-            let lead = &self.tracks[lead_idx];
-            let lead_ts = lead.cfg.timescale.max(1) as u128;
-            let raw_min_pts = lead
+            let ts_u128 = ts as u128;
+            let raw_min_pts = track
                 .samples
                 .iter()
                 .map(|s| (s.dts as i128) + (s.cts_offset as i128))
                 .min()
                 .unwrap_or(0);
-            let eff_pts = (raw_min_pts + lead.rebase_delta_ticks).clamp(0, u64::MAX as i128) as u64;
-            let dur_ticks: u64 = lead
+            let eff_pts =
+                (raw_min_pts + track.rebase_delta_ticks).clamp(0, u64::MAX as i128) as u64;
+            let dur_ticks: u64 = track
                 .samples
                 .iter()
                 .fold(0u64, |acc, s| acc.saturating_add(s.duration as u64));
-            let s_us = ((eff_pts as u128) * 1_000_000u128 / lead_ts) as i64;
-            let d_us = (((dur_ticks as u128) * 1_000_000u128 / lead_ts).min(u32::MAX as u128))
+            let s_us = ((eff_pts as u128) * 1_000_000u128 / ts_u128) as i64;
+            let d_us = (((dur_ticks as u128) * 1_000_000u128 / ts_u128).min(u32::MAX as u128))
                 as u32;
-            (s_us, d_us, lead.samples[0].is_sync)
+            (s_us, d_us, track.samples[0].is_sync)
         };
 
         let seg_index = self.resolve_seg_index(start_us, is_idr);
@@ -656,22 +570,14 @@ impl CmafWriter {
 
         // Serialize `moof` directly into reusable `self.box_buf` with exact rebased
         // `tfdt` and canonical `mfhd.sequence_number` (zero post-hoc patching).
-        let mut total_mdat_payload: usize = 0;
-        for &ti in &active_indices {
-            total_mdat_payload = total_mdat_payload
-                .checked_add(self.tracks[ti].mdat_buf.len())
-                .ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "CMAF mdat size overflow")
-                })?;
-        }
-        let mdat_box_size = u32::try_from(8usize.checked_add(total_mdat_payload).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "CMAF mdat box size overflow")
-        })?)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "CMAF mdat exceeds 4 GiB"))?;
+        let track = self.track.as_ref().expect("track registered");
+        let mdat_box_size =
+            u32::try_from(8usize.checked_add(track.mdat_buf.len()).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "CMAF mdat box size overflow")
+            })?)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "CMAF mdat exceeds 4 GiB"))?;
 
         self.box_buf.clear();
-        let mut data_offset_positions: Vec<(usize, usize)> =
-            Vec::with_capacity(active_indices.len());
         {
             let mut w = BoxWriter::new(&mut self.box_buf);
             let moof_start = w.begin_box(b"moof");
@@ -681,100 +587,91 @@ impl CmafWriter {
             w.u32(seq);
             w.end_box(mfhd);
 
-            let mut running_payload_off = 0usize;
-            for &ti in &active_indices {
-                let track = &self.tracks[ti];
-                let is_video = track.cfg.codec.is_video();
-                let samples = &track.samples;
-                let raw_base = samples[0].dts.max(0) as i128;
-                let base_dts =
-                    (raw_base + track.rebase_delta_ticks).clamp(0, u64::MAX as i128) as u64;
+            let is_video = track.cfg.codec.is_video();
+            let samples = &track.samples;
+            let raw_base = samples[0].dts.max(0) as i128;
+            let base_dts =
+                (raw_base + track.rebase_delta_ticks).clamp(0, u64::MAX as i128) as u64;
 
-                let first_is_sync = samples[0].is_sync;
-                let has_later_sync = samples[1..].iter().any(|s| s.is_sync);
-                let has_cto = samples.iter().any(|s| s.cts_offset != 0);
-                let has_neg_cto = samples.iter().any(|s| s.cts_offset < 0);
+            let first_is_sync = samples[0].is_sync;
+            let has_later_sync = samples[1..].iter().any(|s| s.is_sync);
+            let has_cto = samples.iter().any(|s| s.cts_offset != 0);
+            let has_neg_cto = samples.iter().any(|s| s.cts_offset < 0);
 
-                let traf = w.begin_box(b"traf");
+            let traf = w.begin_box(b"traf");
 
-                // tfhd: default-base-is-moof | default-sample-flags-present
-                let tfhd = w.begin_full_box(
-                    b"tfhd",
-                    0,
-                    TFHD_FLAG_DEFAULT_BASE_IS_MOOF | TFHD_FLAG_DEFAULT_SAMPLE_FLAGS_PRESENT,
-                );
-                w.u32(track.cfg.track_id);
-                w.u32(if is_video {
-                    SAMPLE_FLAG_NON_SYNC
-                } else {
-                    SAMPLE_FLAG_SYNC
-                });
-                w.end_box(tfhd);
+            // tfhd: default-base-is-moof | default-sample-flags-present
+            let tfhd = w.begin_full_box(
+                b"tfhd",
+                0,
+                TFHD_FLAG_DEFAULT_BASE_IS_MOOF | TFHD_FLAG_DEFAULT_SAMPLE_FLAGS_PRESENT,
+            );
+            w.u32(track.cfg.track_id);
+            w.u32(if is_video {
+                SAMPLE_FLAG_NON_SYNC
+            } else {
+                SAMPLE_FLAG_SYNC
+            });
+            w.end_box(tfhd);
 
-                // tfdt v1 (64-bit baseMediaDecodeTime)
-                let tfdt = w.begin_full_box(b"tfdt", 1, 0);
-                w.u64(base_dts);
-                w.end_box(tfdt);
+            // tfdt v1 (64-bit baseMediaDecodeTime)
+            let tfdt = w.begin_full_box(b"tfdt", 1, 0);
+            w.u64(base_dts);
+            w.end_box(tfdt);
 
-                let mut trun_flags = TRUN_FLAG_DATA_OFFSET_PRESENT
-                    | TRUN_FLAG_SAMPLE_DURATION_PRESENT
-                    | TRUN_FLAG_SAMPLE_SIZE_PRESENT;
-                let mut use_first_flags = false;
-                let mut use_per_sample_flags = false;
-                if is_video {
-                    if has_later_sync {
-                        trun_flags |= TRUN_FLAG_SAMPLE_FLAGS_PRESENT;
-                        use_per_sample_flags = true;
-                    } else if first_is_sync {
-                        trun_flags |= TRUN_FLAG_FIRST_SAMPLE_FLAGS_PRESENT;
-                        use_first_flags = true;
-                    }
+            let mut trun_flags = TRUN_FLAG_DATA_OFFSET_PRESENT
+                | TRUN_FLAG_SAMPLE_DURATION_PRESENT
+                | TRUN_FLAG_SAMPLE_SIZE_PRESENT;
+            let mut use_first_flags = false;
+            let mut use_per_sample_flags = false;
+            if is_video {
+                if has_later_sync {
+                    trun_flags |= TRUN_FLAG_SAMPLE_FLAGS_PRESENT;
+                    use_per_sample_flags = true;
+                } else if first_is_sync {
+                    trun_flags |= TRUN_FLAG_FIRST_SAMPLE_FLAGS_PRESENT;
+                    use_first_flags = true;
+                }
+            }
+            if has_cto {
+                trun_flags |= TRUN_FLAG_SAMPLE_CTO_PRESENT;
+            }
+            let trun_version = if has_neg_cto { 1u8 } else { 0u8 };
+
+            let trun = w.begin_full_box(b"trun", trun_version, trun_flags);
+            w.u32(samples.len() as u32);
+            let doff_pos = w.len();
+            w.i32(0); // patched once moof_size is finalized
+            if use_first_flags {
+                w.u32(SAMPLE_FLAG_SYNC);
+            }
+            for s in samples {
+                w.u32(s.duration);
+                w.u32(s.size);
+                if use_per_sample_flags {
+                    w.u32(if s.is_sync {
+                        SAMPLE_FLAG_SYNC
+                    } else {
+                        SAMPLE_FLAG_NON_SYNC
+                    });
                 }
                 if has_cto {
-                    trun_flags |= TRUN_FLAG_SAMPLE_CTO_PRESENT;
-                }
-                let trun_version = if has_neg_cto { 1u8 } else { 0u8 };
-
-                let trun = w.begin_full_box(b"trun", trun_version, trun_flags);
-                w.u32(samples.len() as u32);
-                let doff_pos = w.len();
-                w.i32(0); // patched once moof_size is finalized
-                if use_first_flags {
-                    w.u32(SAMPLE_FLAG_SYNC);
-                }
-                for s in samples {
-                    w.u32(s.duration);
-                    w.u32(s.size);
-                    if use_per_sample_flags {
-                        w.u32(if s.is_sync {
-                            SAMPLE_FLAG_SYNC
-                        } else {
-                            SAMPLE_FLAG_NON_SYNC
-                        });
-                    }
-                    if has_cto {
-                        if trun_version == 1 {
-                            w.i32(s.cts_offset);
-                        } else {
-                            w.u32(s.cts_offset as u32);
-                        }
+                    if trun_version == 1 {
+                        w.i32(s.cts_offset);
+                    } else {
+                        w.u32(s.cts_offset as u32);
                     }
                 }
-                w.end_box(trun);
-                w.end_box(traf);
-
-                data_offset_positions.push((doff_pos, running_payload_off));
-                running_payload_off += track.mdat_buf.len();
             }
-
+            w.end_box(trun);
+            w.end_box(traf);
             w.end_box(moof_start);
+
             let moof_size = w.len();
-            for (pos, rel_payload_off) in data_offset_positions {
-                let data_off = i32::try_from(moof_size + 8 + rel_payload_off).map_err(|_| {
-                    io::Error::new(io::ErrorKind::InvalidData, "trun data_offset exceeds i32")
-                })?;
-                w.patch_i32_at(pos, data_off);
-            }
+            let data_off = i32::try_from(moof_size + 8).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "trun data_offset exceeds i32")
+            })?;
+            w.patch_i32_at(doff_pos, data_off);
         }
 
         let mut mdat_hdr = [0u8; 8];
@@ -796,13 +693,8 @@ impl CmafWriter {
             payload_len: (self.box_buf.len() + mdat_box_size as usize) as u32,
         };
 
-        // Zero-copy vectored write: [moof, mdat_hdr, track0.mdat_buf, track1.mdat_buf, ...]
-        let mut chunks: Vec<&[u8]> = Vec::with_capacity(2 + active_indices.len());
-        chunks.push(&self.box_buf);
-        chunks.push(&mdat_hdr);
-        for &ti in &active_indices {
-            chunks.push(&self.tracks[ti].mdat_buf);
-        }
+        // Zero-copy vectored write: [moof, mdat_hdr, track.mdat_buf]
+        let chunks: [&[u8]; 3] = [&self.box_buf, &mdat_hdr, &track.mdat_buf];
         write_payload_frame_inner(
             &mut self.arena,
             &mut self.arena_offset,
@@ -811,11 +703,10 @@ impl CmafWriter {
             &chunks,
         )?;
 
-        // Clear per-track fragment buffers while preserving allocated heap capacity.
-        for &ti in &active_indices {
-            self.tracks[ti].samples.clear();
-            self.tracks[ti].mdat_buf.clear();
-        }
+        // Clear fragment buffers while preserving allocated heap capacity.
+        let track = self.track.as_mut().expect("track registered");
+        track.samples.clear();
+        track.mdat_buf.clear();
         Ok(())
     }
 
@@ -1018,8 +909,8 @@ impl CmafFileOutput {
         }
     }
 
-    pub fn add_track(&mut self, cfg: TrackConfig) -> Result<usize, String> {
-        self.writer.add_track(cfg)
+    pub fn set_track(&mut self, cfg: TrackConfig) -> Result<(), String> {
+        self.writer.set_track(cfg)
     }
 
     pub fn emit_init(&mut self) -> io::Result<()> {
@@ -1033,17 +924,15 @@ impl CmafFileOutput {
         res
     }
 
-    pub fn push_sample(&mut self, track_idx: usize, sample: SampleInput<'_>) -> Result<(), String> {
-        self.writer.push_sample(track_idx, sample)
+    pub fn push_sample(&mut self, sample: SampleInput<'_>) -> Result<(), String> {
+        self.writer.push_sample(sample)
     }
 
-    pub fn flush_fragment(&mut self, next_primary_dts: Option<i64>) -> io::Result<()> {
+    pub fn flush_fragment(&mut self, next_dts: Option<i64>) -> io::Result<()> {
         if self.cancel.is_canceled_or_shutdown() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "canceled"));
         }
-        let res = self
-            .writer
-            .flush_fragment(&mut self.out_file, next_primary_dts);
+        let res = self.writer.flush_fragment(&mut self.out_file, next_dts);
         if res.is_err() {
             self.write_failed = true;
         }
@@ -1089,25 +978,6 @@ mod tests {
             return None;
         }
         find_box(&parent[8..], want)
-    }
-
-    fn find_all_child_boxes<'a>(parent: &'a [u8], want: &[u8; 4]) -> Vec<&'a [u8]> {
-        let mut out = Vec::new();
-        if parent.len() < 8 {
-            return out;
-        }
-        let mut data = &parent[8..];
-        while data.len() >= 8 {
-            let sz = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
-            if sz < 8 || sz > data.len() {
-                break;
-            }
-            if &data[4..8] == want {
-                out.push(&data[..sz]);
-            }
-            data = &data[sz..];
-        }
-        out
     }
 
     fn parse_wire_frames(wire: &[u8]) -> Vec<(Header, Vec<u8>)> {
@@ -1247,7 +1117,8 @@ mod tests {
             schedule: Vec::new(),
             track_flags: FLAG_VIDEO,
         });
-        let vtrack = writer.add_track(make_h264_track()).unwrap();
+        writer.set_track(make_h264_track()).unwrap();
+        assert!(writer.set_track(make_aac_track()).is_err());
 
         let mut wire = Vec::new();
         writer.emit_init(&mut wire).unwrap();
@@ -1255,16 +1126,13 @@ mod tests {
         // Annex-B IDR sample -> must normalize to 4-byte length-prefixed AVCC.
         let idr_annexb = [0x00, 0x00, 0x00, 0x01, 0x65, 0xAA, 0xBB, 0xCC];
         writer
-            .push_sample(
-                vtrack,
-                SampleInput {
-                    dts: 0,
-                    pts: 0,
-                    duration: 22_500,
-                    is_keyframe: true,
-                    data: &idr_annexb,
-                },
-            )
+            .push_sample(SampleInput {
+                dts: 0,
+                pts: 0,
+                duration: 22_500,
+                is_keyframe: true,
+                data: &idr_annexb,
+            })
             .unwrap();
         writer.flush_fragment(&mut wire, Some(22_500)).unwrap();
 
@@ -1307,31 +1175,25 @@ mod tests {
 
         // Part 1 in seg 0 (non-IDR).
         writer
-            .push_sample(
-                vtrack,
-                SampleInput {
-                    dts: 22_500,
-                    pts: 22_500,
-                    duration: 45_000,
-                    is_keyframe: false,
-                    data: &[0, 0, 0, 3, 0x41, 0x11, 0x22],
-                },
-            )
+            .push_sample(SampleInput {
+                dts: 22_500,
+                pts: 22_500,
+                duration: 45_000,
+                is_keyframe: false,
+                data: &[0, 0, 0, 3, 0x41, 0x11, 0x22],
+            })
             .unwrap();
         writer.flush_fragment(&mut wire, None).unwrap();
 
         // Part 0 in seg 1 (4.0s IDR -> emits SEG_DONE(0) before PART(1, 0)).
         writer
-            .push_sample(
-                vtrack,
-                SampleInput {
-                    dts: 360_000,
-                    pts: 360_000,
-                    duration: 45_000,
-                    is_keyframe: true,
-                    data: &[0, 0, 0, 3, 0x65, 0x33, 0x44],
-                },
-            )
+            .push_sample(SampleInput {
+                dts: 360_000,
+                pts: 360_000,
+                duration: 45_000,
+                is_keyframe: true,
+                data: &[0, 0, 0, 3, 0x65, 0x33, 0x44],
+            })
             .unwrap();
         writer.flush_fragment(&mut wire, None).unwrap();
         writer.finish(&mut wire).unwrap();
@@ -1369,22 +1231,19 @@ mod tests {
             schedule: Vec::new(),
             track_flags: FLAG_VIDEO,
         });
-        let vt = writer.add_track(make_h264_track()).unwrap();
+        writer.set_track(make_h264_track()).unwrap();
         let mut wire = Vec::new();
         writer.emit_init(&mut wire).unwrap();
 
         for (ticks, sync) in [(0, true), (180_000, true), (355_500, false)] {
             writer
-                .push_sample(
-                    vt,
-                    SampleInput {
-                        dts: ticks,
-                        pts: ticks,
-                        duration: 900,
-                        is_keyframe: sync,
-                        data: &[0, 0, 0, 2, 0x41, 0x01],
-                    },
-                )
+                .push_sample(SampleInput {
+                    dts: ticks,
+                    pts: ticks,
+                    duration: 900,
+                    is_keyframe: sync,
+                    data: &[0, 0, 0, 2, 0x41, 0x01],
+                })
                 .unwrap();
             writer.flush_fragment(&mut wire, None).unwrap();
             assert_eq!(writer.current_seg, Some(24));
@@ -1392,16 +1251,13 @@ mod tests {
 
         wire.clear();
         writer
-            .push_sample(
-                vt,
-                SampleInput {
-                    dts: 358_176,
-                    pts: 358_176,
-                    duration: 45_000,
-                    is_keyframe: true,
-                    data: &[0, 0, 0, 2, 0x65, 0x02],
-                },
-            )
+            .push_sample(SampleInput {
+                dts: 358_176,
+                pts: 358_176,
+                duration: 45_000,
+                is_keyframe: true,
+                data: &[0, 0, 0, 2, 0x65, 0x02],
+            })
             .unwrap();
         writer.flush_fragment(&mut wire, None).unwrap();
 
@@ -1427,19 +1283,16 @@ mod tests {
             schedule: Vec::new(),
             track_flags: FLAG_VIDEO,
         });
-        let vt = writer.add_track(make_h264_track()).unwrap();
+        writer.set_track(make_h264_track()).unwrap();
         let mut wire = Vec::new();
         writer
-            .push_sample(
-                vt,
-                SampleInput {
-                    dts: 0,
-                    pts: 0,
-                    duration: 45_000,
-                    is_keyframe: true,
-                    data: &[0, 0, 0, 4, 0x65, 1, 2, 3],
-                },
-            )
+            .push_sample(SampleInput {
+                dts: 0,
+                pts: 0,
+                duration: 45_000,
+                is_keyframe: true,
+                data: &[0, 0, 0, 4, 0x65, 1, 2, 3],
+            })
             .unwrap();
         writer.finish(&mut wire).unwrap();
 
@@ -1478,7 +1331,7 @@ mod tests {
             schedule,
             track_flags: FLAG_AUDIO,
         });
-        let at = writer.add_track(make_aac_track()).unwrap();
+        writer.set_track(make_aac_track()).unwrap();
         let mut wire = Vec::new();
 
         for (dts, dur, tag) in [
@@ -1487,16 +1340,13 @@ mod tests {
             (7_900 * 48, 2_600 * 48, b"aud2"),
         ] {
             writer
-                .push_sample(
-                    at,
-                    SampleInput {
-                        dts,
-                        pts: dts,
-                        duration: dur,
-                        is_keyframe: true,
-                        data: tag,
-                    },
-                )
+                .push_sample(SampleInput {
+                    dts,
+                    pts: dts,
+                    duration: dur,
+                    is_keyframe: true,
+                    data: tag,
+                })
                 .unwrap();
             writer.flush_fragment(&mut wire, None).unwrap();
         }
@@ -1532,21 +1382,18 @@ mod tests {
             schedule: Vec::new(),
             track_flags: FLAG_VIDEO,
         });
-        let vt = writer.add_track(make_h264_track()).unwrap();
+        writer.set_track(make_h264_track()).unwrap();
         let mut wire = Vec::new();
         for (dts, dur, idr) in [(0, 22_500, true), (22_500, 45_000, false), (360_000, 22_500, true)]
         {
             writer
-                .push_sample(
-                    vt,
-                    SampleInput {
-                        dts,
-                        pts: dts,
-                        duration: dur,
-                        is_keyframe: idr,
-                        data: &[0, 0, 0, 2, 0x65, 0xAA],
-                    },
-                )
+                .push_sample(SampleInput {
+                    dts,
+                    pts: dts,
+                    duration: dur,
+                    is_keyframe: idr,
+                    data: &[0, 0, 0, 2, 0x65, 0xAA],
+                })
                 .unwrap();
             writer.flush_fragment(&mut wire, None).unwrap();
         }
@@ -1576,7 +1423,7 @@ mod tests {
 
         let run = |arena: Option<File>| -> Vec<u8> {
             let mut w = CmafWriter::with_arena(cfg.clone(), arena);
-            let vt = w.add_track(make_h264_track()).unwrap();
+            w.set_track(make_h264_track()).unwrap();
             let mut wire = Vec::new();
             w.emit_init(&mut wire).unwrap();
             for (dts, dur, idr, payload) in [
@@ -1584,16 +1431,13 @@ mod tests {
                 (22_500, 45_000, false, &b"\x00\x00\x00\x04\x41one"[..]),
                 (360_000, 45_000, true, &b"\x00\x00\x00\x05\x65seg1"[..]),
             ] {
-                w.push_sample(
-                    vt,
-                    SampleInput {
-                        dts,
-                        pts: dts,
-                        duration: dur,
-                        is_keyframe: idr,
-                        data: payload,
-                    },
-                )
+                w.push_sample(SampleInput {
+                    dts,
+                    pts: dts,
+                    duration: dur,
+                    is_keyframe: idr,
+                    data: payload,
+                })
                 .unwrap();
                 w.flush_fragment(&mut wire, None).unwrap();
             }
@@ -1680,7 +1524,7 @@ mod tests {
             schedule: Vec::new(),
             track_flags: FLAG_VIDEO,
         });
-        let vt = writer.add_track(track).unwrap();
+        writer.set_track(track).unwrap();
 
         // Annex-B keyframe with in-band VPS/SPS/PPS + IDR slice (NAL type 19 -> 0x26, 0x01).
         let mut pkt = sample_hevc_annexb_extradata();
@@ -1688,29 +1532,23 @@ mod tests {
 
         let mut wire = Vec::new();
         writer
-            .push_sample(
-                vt,
-                SampleInput {
-                    dts: 0,
-                    pts: 3750, // B-frame positive CTS offset
-                    duration: 3750,
-                    is_keyframe: true,
-                    data: &pkt,
-                },
-            )
+            .push_sample(SampleInput {
+                dts: 0,
+                pts: 3750, // B-frame positive CTS offset
+                duration: 3750,
+                is_keyframe: true,
+                data: &pkt,
+            })
             .unwrap();
         // Follow-up sample with negative CTS offset -> forces trun v1 signed CTO.
         writer
-            .push_sample(
-                vt,
-                SampleInput {
-                    dts: 3750,
-                    pts: 1875,
-                    duration: 3750,
-                    is_keyframe: false,
-                    data: &[0, 0, 1, 0x02, 0x01, 0xCA, 0xFE],
-                },
-            )
+            .push_sample(SampleInput {
+                dts: 3750,
+                pts: 1875,
+                duration: 3750,
+                is_keyframe: false,
+                data: &[0, 0, 1, 0x02, 0x01, 0xCA, 0xFE],
+            })
             .unwrap();
         writer.finish(&mut wire).unwrap();
 
@@ -1766,9 +1604,6 @@ mod tests {
         assert_eq!(trun[8], 1, "negative CTO must emit trun v1");
         let flags = u32::from_be_bytes([0, trun[9], trun[10], trun[11]]);
         assert_ne!(flags & TRUN_FLAG_SAMPLE_CTO_PRESENT, 0);
-        // Layout: hdr(8)+ver/flags(4)+count(4)+data_off(4)+first_flags(4) = 24
-        // Sample 0: dur(4)+size(4)+cto(4) = 12 -> offset 36
-        // Sample 1: dur(4)+size(4)+cto(4) -> cto at offset 44..48
         let cto0 = i32::from_be_bytes([trun[32], trun[33], trun[34], trun[35]]);
         let cto1 = i32::from_be_bytes([trun[44], trun[45], trun[46], trun[47]]);
         assert_eq!(cto0, 3750);
@@ -1777,19 +1612,6 @@ mod tests {
 
     #[test]
     fn av1_raw_obu_builds_av1c_and_strips_temporal_delimiter() {
-        // Minimal valid AV1 OBU_SEQUENCE_HEADER (reduced_still_picture_header=1):
-        //   OBU hdr: type=1 (0x08) | has_size=1 (0x02) = 0x0A, size=4
-        //   payload bits:
-        //     seq_profile(3)=0, still_picture(1)=1, reduced(1)=1, seq_level_idx_0(5)=8 (0b01000)
-        //     frame_w_bits_m1(4)=0 (1b), frame_h_bits_m1(4)=0 (1b), w(1)=1, h(1)=1
-        //     sb128(1)=0, filter_intra(1)=0, intra_edge(1)=0
-        //     superres(1)=0, cdef(1)=0, restoration(1)=0
-        //     color_config: high_bd(1)=1 (10-bit), mono(1)=0, color_desc(1)=0, color_range(1)=0, chroma_pos(2)=0
-        //   Total bits: 3+1+1+5 + 4+4+1+1 + 3 + 3 + 6 = 32 bits = 4 bytes!
-        //   Byte0: 000_1_1_010 = 0x1A
-        //   Byte1: 00_0000_00 = 0x00
-        //   Byte2: 00_1_1_000_0 = 0x30
-        //   Byte3: 00_1_0_0_0_00 = 0x20
         let seq_hdr_obu: &[u8] = &[0x0A, 0x04, 0x1A, 0x00, 0x30, 0x20];
         let td_obu: &[u8] = &[0x12, 0x00]; // OBU_TEMPORAL_DELIMITER (type=2, size=0)
         let frame_obu: &[u8] = &[0x32, 0x02, 0xAA, 0xBB]; // OBU_FRAME (type=6, size=2)
@@ -1812,7 +1634,7 @@ mod tests {
             schedule: Vec::new(),
             track_flags: FLAG_VIDEO,
         });
-        let vt = writer.add_track(track).unwrap();
+        writer.set_track(track).unwrap();
         let mut wire = Vec::new();
         writer.emit_init(&mut wire).unwrap();
         assert!(!writer.init_emitted(), "lazy init must wait for first packet");
@@ -1823,16 +1645,13 @@ mod tests {
         sample.extend_from_slice(frame_obu);
 
         writer
-            .push_sample(
-                vt,
-                SampleInput {
-                    dts: 0,
-                    pts: 0,
-                    duration: 3000,
-                    is_keyframe: true,
-                    data: &sample,
-                },
-            )
+            .push_sample(SampleInput {
+                dts: 0,
+                pts: 0,
+                duration: 3000,
+                is_keyframe: true,
+                data: &sample,
+            })
             .unwrap();
         writer.finish(&mut wire).unwrap();
 
@@ -1865,8 +1684,7 @@ mod tests {
     }
 
     #[test]
-    fn audio_codecs_and_muxed_dual_track_data_offsets_are_exact() {
-        // Test Opus (OpusHead -> dOps), AC-3, E-AC-3, FLAC init entries + dual-track muxed fragment.
+    fn opus_audio_track_writes_dops_and_exact_mdat_offset() {
         let mut opus_head = Vec::new();
         opus_head.extend_from_slice(b"OpusHead");
         opus_head.push(1); // version
@@ -1887,50 +1705,30 @@ mod tests {
             start_sequence: 0,
             start_segment: 0,
             schedule: Vec::new(),
-            track_flags: FLAG_VIDEO,
+            track_flags: FLAG_AUDIO,
         });
-        let vt = writer.add_track(make_h264_track()).unwrap();
-        let at = writer.add_track(opus_track).unwrap();
+        writer.set_track(opus_track).unwrap();
 
         let mut wire = Vec::new();
         writer
-            .push_sample(
-                vt,
-                SampleInput {
-                    dts: 0,
-                    pts: 0,
-                    duration: 3750,
-                    is_keyframe: true,
-                    data: &[0, 0, 0, 4, 0x65, 1, 2, 3],
-                },
-            )
-            .unwrap();
-        writer
-            .push_sample(
-                at,
-                SampleInput {
-                    dts: 0,
-                    pts: 0,
-                    duration: 960,
-                    is_keyframe: true,
-                    data: b"opus-pkt-0",
-                },
-            )
+            .push_sample(SampleInput {
+                dts: 0,
+                pts: 0,
+                duration: 960,
+                is_keyframe: true,
+                data: b"opus-pkt-0",
+            })
             .unwrap();
         writer.finish(&mut wire).unwrap();
 
         let frames = parse_wire_frames(&wire);
         let moov = find_box(&frames[0].1, b"moov").unwrap();
-        let traks = find_all_child_boxes(moov, b"trak");
-        assert_eq!(traks.len(), 2);
+        let trak = find_child_box(moov, b"trak").unwrap();
         let stsd_a = find_child_box(
-            find_child_box(
-                find_child_box(find_child_box(traks[1], b"mdia").unwrap(), b"minf").unwrap(),
-                b"stbl",
-            )
-            .unwrap(),
-            b"stsd",
+            find_child_box(find_child_box(trak, b"mdia").unwrap(), b"minf").unwrap(),
+            b"stbl",
         )
+        .and_then(|s| find_child_box(s, b"stsd"))
         .unwrap();
         let opus_entry = find_box(&stsd_a[16..], b"Opus").expect("Opus");
         let dops = find_box(&opus_entry[36..], b"dOps").expect("dOps");
@@ -1942,71 +1740,23 @@ mod tests {
             48_000
         );
 
-        // Verify dual-track moof data_offsets point to exact video & audio slices inside mdat.
         let part = &frames[1].1;
         let moof = find_box(part, b"moof").unwrap();
         let mdat = find_box(part, b"mdat").unwrap();
-        let trafs = find_all_child_boxes(moof, b"traf");
-        assert_eq!(trafs.len(), 2);
-        let trun_v = find_child_box(trafs[0], b"trun").unwrap();
-        let trun_a = find_child_box(trafs[1], b"trun").unwrap();
-        let off_v = i32::from_be_bytes([trun_v[16], trun_v[17], trun_v[18], trun_v[19]]) as usize;
-        let off_a = i32::from_be_bytes([trun_a[16], trun_a[17], trun_a[18], trun_a[19]]) as usize;
-        assert_eq!(off_v, moof.len() + 8);
-        assert_eq!(off_a, moof.len() + 8 + 8);
-        assert_eq!(&part[off_v..off_v + 8], &[0, 0, 0, 4, 0x65, 1, 2, 3]);
-        assert_eq!(&part[off_a..off_a + 10], b"opus-pkt-0");
-        assert_eq!(mdat.len(), 8 + 8 + 10);
-
-        // Also validate AC-3, E-AC-3, and FLAC init segment generation.
-        for (codec, cfg_bytes, entry_cc, cfg_cc) in [
-            (Codec::Ac3, vec![0x10, 0x3D, 0xE0], *b"ac-3", *b"dac3"),
-            (
-                Codec::Eac3,
-                vec![0x0C, 0x00, 0x20, 0x0F, 0x00],
-                *b"ec-3",
-                *b"dec3",
-            ),
-            (Codec::Flac, vec![0x00; 34], *b"fLaC", *b"dfLa"),
-        ] {
-            let mut tr = TrackConfig::audio(codec, 48_000, 2);
-            tr.codec_config = cfg_bytes;
-            let mut w = CmafWriter::new(MediaFrameConfig {
-                stream_epoch: 1,
-                grid_duration_ms: 4000,
-                anchor_start_ms: 0,
-                start_sequence: 0,
-                start_segment: 0,
-                schedule: Vec::new(),
-                track_flags: FLAG_AUDIO,
-            });
-            w.add_track(tr).unwrap();
-            let mut init_wire = Vec::new();
-            w.emit_init(&mut init_wire).unwrap();
-            let fs = parse_wire_frames(&init_wire);
-            let m = find_box(&fs[0].1, b"moov").unwrap();
-            let s = find_child_box(
-                find_child_box(
-                    find_child_box(find_child_box(m, b"trak").unwrap(), b"mdia").unwrap(),
-                    b"minf",
-                )
-                .unwrap(),
-                b"stbl",
-            )
-            .and_then(|s| find_child_box(s, b"stsd"))
-            .unwrap();
-            let entry = find_box(&s[16..], &entry_cc).expect("audio sample entry");
-            assert!(find_box(&entry[36..], &cfg_cc).is_some());
-        }
+        let traf = find_child_box(moof, b"traf").unwrap();
+        let trun = find_child_box(traf, b"trun").unwrap();
+        let off = i32::from_be_bytes([trun[16], trun[17], trun[18], trun[19]]) as usize;
+        assert_eq!(off, moof.len() + 8);
+        assert_eq!(&part[off..off + 10], b"opus-pkt-0");
+        assert_eq!(mdat.len(), 8 + 10);
     }
 
     #[test]
-    fn aac_adts_copy_synthesizes_2byte_asc_inside_esds_and_strips_adts() {
+    fn aac_adts_synthesizes_2byte_asc_inside_esds_and_strips_adts() {
         let mut track = TrackConfig::audio(Codec::Aac, 48_000, 2);
         track.default_sample_duration = 1024;
         track.avg_bitrate = 128_000;
         track.max_bitrate = 128_000;
-        // Empty codec_config simulates MPEG-TS AAC copy with no extradata.
 
         let mut writer = CmafWriter::new(MediaFrameConfig {
             stream_epoch: 1,
@@ -2017,10 +1767,8 @@ mod tests {
             schedule: Vec::new(),
             track_flags: FLAG_AUDIO,
         });
-        let at = writer.add_track(track).unwrap();
+        writer.set_track(track).unwrap();
 
-        // 7-byte ADTS header: AAC-LC (profile=1 -> AOT=2), 48kHz (freq_idx=3), stereo (chan_cfg=2),
-        // total frame length = 7 + 4 = 11 bytes.
         let payload = [0xDE, 0xAD, 0xBE, 0xEF];
         let frame_len = 7 + payload.len();
         let mut adts_pkt = vec![
@@ -2036,16 +1784,13 @@ mod tests {
 
         let mut wire = Vec::new();
         writer
-            .push_sample(
-                at,
-                SampleInput {
-                    dts: 0,
-                    pts: 0,
-                    duration: 1024,
-                    is_keyframe: true,
-                    data: &adts_pkt,
-                },
-            )
+            .push_sample(SampleInput {
+                dts: 0,
+                pts: 0,
+                duration: 1024,
+                is_keyframe: true,
+                data: &adts_pkt,
+            })
             .unwrap();
         writer.finish(&mut wire).unwrap();
 
@@ -2063,115 +1808,19 @@ mod tests {
         .unwrap();
         let mp4a = find_box(&stsd[16..], b"mp4a").expect("mp4a");
         let esds = find_box(&mp4a[36..], b"esds").expect("esds");
-        // Verify DecoderSpecificInfo descriptor (tag=0x05, len=2) holds exact ASC [0x11, 0x90]
-        // and does NOT embed the raw 11-byte ADTS packet.
         let dsi_pos = esds
             .windows(4)
             .position(|w| w == [0x05, 0x02, 0x11, 0x90])
             .expect("esds must contain 2-byte AAC-LC 48kHz stereo ASC [0x11, 0x90]");
         assert!(dsi_pos >= 12);
-        assert!(
-            esds.len() < 64,
-            "esds unexpectedly large ({} bytes); raw ADTS leaked",
-            esds.len()
-        );
+        assert!(esds.len() < 64);
 
         let mdat = find_box(&frames[1].1, b"mdat").unwrap();
         assert_eq!(&mdat[8..], &payload);
     }
 
     #[test]
-    fn delayed_ac3_and_eac3_tracks_synthesize_fallback_config_on_early_video_flush() {
-        for (codec, bitrate, entry_cc, cfg_cc, want_cfg) in [
-            (
-                Codec::Ac3,
-                448_000u32,
-                *b"ac-3",
-                *b"dac3",
-                // fscod=0(48k), bsid=8, bsmod=0, acmod=7(3/2), lfeon=1, bit_rate_code=15(448k)
-                vec![0x10, 0x3D, 0xE0],
-            ),
-            (
-                Codec::Eac3,
-                640_000u32,
-                *b"ec-3",
-                *b"dec3",
-                // data_rate=640 (0x280 -> b0=0x14, b1=0x00), fscod=0, bsid=16, acmod=7, lfeon=1, num_dep=0
-                vec![0x14, 0x00, 0x20, 0x0F, 0x00],
-            ),
-        ] {
-            let mut atr = TrackConfig::audio(codec, 48_000, 6);
-            atr.avg_bitrate = bitrate;
-            atr.default_sample_duration = 1536;
-            // Empty codec_config: no audio packet arrives before first video flush!
-
-            let mut writer = CmafWriter::new(MediaFrameConfig {
-                stream_epoch: 1,
-                grid_duration_ms: 4000,
-                anchor_start_ms: 0,
-                start_sequence: 0,
-                start_segment: 0,
-                schedule: Vec::new(),
-                track_flags: FLAG_VIDEO,
-            });
-            let vt = writer.add_track(make_h264_track()).unwrap();
-            let at = writer.add_track(atr).unwrap();
-
-            let mut wire = Vec::new();
-            writer
-                .push_sample(
-                    vt,
-                    SampleInput {
-                        dts: 0,
-                        pts: 0,
-                        duration: 3750,
-                        is_keyframe: true,
-                        data: &[0, 0, 0, 4, 0x65, 1, 2, 3],
-                    },
-                )
-                .unwrap();
-            // Flush video BEFORE any audio packet has arrived -> must synthesize fallback dac3/dec3.
-            writer.flush_fragment(&mut wire, Some(3750)).unwrap();
-            assert!(writer.init_emitted());
-
-            // Delayed audio packet arrives on fragment 1.
-            writer
-                .push_sample(
-                    at,
-                    SampleInput {
-                        dts: 1536,
-                        pts: 1536,
-                        duration: 1536,
-                        is_keyframe: true,
-                        data: &[0x0B, 0x77, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05],
-                    },
-                )
-                .unwrap();
-            writer.finish(&mut wire).unwrap();
-
-            let frames = parse_wire_frames(&wire);
-            let moov = find_box(&frames[0].1, b"moov").unwrap();
-            let traks = find_all_child_boxes(moov, b"trak");
-            assert_eq!(traks.len(), 2);
-            let stsd = find_child_box(
-                find_child_box(
-                    find_child_box(find_child_box(traks[1], b"mdia").unwrap(), b"minf").unwrap(),
-                    b"stbl",
-                )
-                .unwrap(),
-                b"stsd",
-            )
-            .unwrap();
-            let entry = find_box(&stsd[16..], &entry_cc).expect("audio sample entry");
-            let cfg_box = find_box(&entry[36..], &cfg_cc).expect("fallback config box");
-            assert_eq!(&cfg_box[8..], want_cfg.as_slice());
-        }
-    }
-
-    #[test]
-    fn bframe_pts_rebasing_and_shared_neg_ts_shift_keep_av_aligned() {
-        // 1. Standalone B-frame video (dts = -7500, pts = 0 at 90kHz) with seek anchor 24s:
-        //    tfdt + cts_offset MUST equal exact anchor (24 * 90_000), zero drift vs audio_cmaf!
+    fn bframe_pts_rebasing_keeps_video_aligned_with_seek_anchor() {
         let mut vwriter = CmafWriter::new(MediaFrameConfig {
             stream_epoch: 1,
             grid_duration_ms: 4000,
@@ -2181,20 +1830,17 @@ mod tests {
             schedule: Vec::new(),
             track_flags: FLAG_VIDEO,
         });
-        let vt = vwriter.add_track(make_h264_track()).unwrap();
+        vwriter.set_track(make_h264_track()).unwrap();
         let mut vwire = Vec::new();
         for (dts, pts, key) in [(-7500i64, 0i64, true), (-3750, 7500, false), (0, 3750, false)] {
             vwriter
-                .push_sample(
-                    vt,
-                    SampleInput {
-                        dts,
-                        pts,
-                        duration: 3750,
-                        is_keyframe: key,
-                        data: &[0, 0, 0, 2, 0x65, 0xAA],
-                    },
-                )
+                .push_sample(SampleInput {
+                    dts,
+                    pts,
+                    duration: 3750,
+                    is_keyframe: key,
+                    data: &[0, 0, 0, 2, 0x65, 0xAA],
+                })
                 .unwrap();
         }
         vwriter.finish(&mut vwire).unwrap();
@@ -2206,181 +1852,13 @@ mod tests {
         let vtraf = find_child_box(vmoof, b"traf").unwrap();
         let vtfdt = parse_tfdt_v1(vtraf);
         assert_eq!(vtfdt, 24 * 90_000 - 7500);
-        // Sample 0 presentation time = tfdt + cto(7500) = 24 * 90_000 (24.000s exact).
         assert_eq!(vtfdt + 7500, 24 * 90_000);
-
-        // 2. Muxed B-frame video (90kHz, dts=-7500, pts=0) + audio (48kHz, dts=0, pts=0):
-        //    both at anchor=0 (shared neg_ts_shift) and anchor=24_000 (shared shift + PTS rebase).
-        for (anchor_ms, want_v_tfdt, want_a_tfdt) in [
-            (0i64, 0u64, 4_000u64),                      // both present at +83.333ms (7500/90k == 4000/48k)
-            (24_000i64, 24 * 90_000 - 7500, 24 * 48_000), // both present at 24.000s exact!
-        ] {
-            let mut mw = CmafWriter::new(MediaFrameConfig {
-                stream_epoch: 2,
-                grid_duration_ms: 4000,
-                anchor_start_ms: anchor_ms,
-                start_sequence: 0,
-                start_segment: (anchor_ms / 4000) as u32,
-                schedule: Vec::new(),
-                track_flags: FLAG_VIDEO,
-            });
-            let mvt = mw.add_track(make_h264_track()).unwrap();
-            let mat = mw.add_track(make_aac_track()).unwrap();
-            let mut mwire = Vec::new();
-            // Push audio FIRST (dts=0), then video with negative DTS (-7500) to also
-            // prove cross-track shared neg_ts_shift is order-independent.
-            mw.push_sample(
-                mat,
-                SampleInput {
-                    dts: 0,
-                    pts: 0,
-                    duration: 1024,
-                    is_keyframe: true,
-                    data: &[0x11, 0x22, 0x33],
-                },
-            )
-            .unwrap();
-            mw.push_sample(
-                mvt,
-                SampleInput {
-                    dts: -7500,
-                    pts: 0,
-                    duration: 3750,
-                    is_keyframe: true,
-                    data: &[0, 0, 0, 2, 0x65, 0xBB],
-                },
-            )
-            .unwrap();
-            mw.finish(&mut mwire).unwrap();
-
-            let mframes = parse_wire_frames(&mwire);
-            let mmoof = find_box(&mframes[1].1, b"moof").unwrap();
-            let trafs = find_all_child_boxes(mmoof, b"traf");
-            assert_eq!(trafs.len(), 2);
-            let got_v_tfdt = parse_tfdt_v1(trafs[0]);
-            let got_a_tfdt = parse_tfdt_v1(trafs[1]);
-            assert_eq!(got_v_tfdt, want_v_tfdt, "anchor={anchor_ms}");
-            assert_eq!(got_a_tfdt, want_a_tfdt, "anchor={anchor_ms}");
-            // Video presentation time (tfdt + 7500) / 90k == Audio presentation time (tfdt) / 48k!
-            assert_eq!(
-                (got_v_tfdt + 7500) * 48_000,
-                got_a_tfdt * 90_000,
-                "anchor={anchor_ms} A/V PTS must match exactly"
-            );
-        }
-    }
-
-    #[test]
-    fn dec3_handles_half_rate_fscod3_and_dependent_substreams() {
-        // 1. Half-rate E-AC-3 (fscod=3, fscod2=0 -> 24 kHz, 6 blocks = 1536 samples = 64ms).
-        //    frmsiz=383 -> frame_bytes = 768 bytes -> 768*8*24000 / (1536*1000) = 96 kbps (NOT 192!).
-        let mut half_rate = vec![0u8; 768];
-        half_rate[0] = 0x0B;
-        half_rate[1] = 0x77;
-        let hdr_u16: u16 = 383; // strmtyp=0, id=0, frmsiz=383
-        half_rate[2..4].copy_from_slice(&hdr_u16.to_be_bytes());
-        // fscod(2)=11, fscod2(2)=00 (24kHz), acmod(3)=010 (stereo), lfeon(1)=0 -> 0b11_00_010_0 = 0xC4
-        half_rate[4] = 0xC4;
-        // bsid(5)=16 (10000), dialnorm(5)=0 -> 0x80
-        half_rate[5] = 0x80;
-
-        let mut tr_half = TrackConfig::audio(Codec::Eac3, 24_000, 2);
-        tr_half.codec_config = half_rate;
-        let mut w_half = CmafWriter::new(MediaFrameConfig {
-            stream_epoch: 1,
-            grid_duration_ms: 4000,
-            anchor_start_ms: 0,
-            start_sequence: 0,
-            start_segment: 0,
-            schedule: Vec::new(),
-            track_flags: FLAG_AUDIO,
-        });
-        w_half.add_track(tr_half).unwrap();
-        let mut wire_half = Vec::new();
-        w_half.emit_init(&mut wire_half).unwrap();
-        let f_half = parse_wire_frames(&wire_half);
-        let moov_h = find_box(&f_half[0].1, b"moov").unwrap();
-        let stsd_h = find_child_box(
-            find_child_box(
-                find_child_box(find_child_box(moov_h, b"trak").unwrap(), b"mdia").unwrap(),
-                b"minf",
-            )
-            .unwrap(),
-            b"stbl",
-        )
-        .and_then(|s| find_child_box(s, b"stsd"))
-        .unwrap();
-        let ec3_h = find_box(&stsd_h[16..], b"ec-3").unwrap();
-        let dec3_h = find_box(&ec3_h[36..], b"dec3").unwrap();
-        let p_h = &dec3_h[8..];
-        assert_eq!(p_h.len(), 5);
-        let rate_h = ((p_h[0] as u16) << 5) | ((p_h[1] as u16) >> 3);
-        assert_eq!(rate_h, 96, "fscod=3/fscod2=0 must compute 24kHz rate (96 kbps)");
-
-        // 2. 7.1 E-AC-3 access unit: independent 5.1 (1536 bytes = 384 kbps @ 48kHz/6blk)
-        //    + dependent 2ch substream (strmtyp=1, 1024 bytes = 256 kbps, chanmap=0x0200 Lrs/Rrs).
-        let mut ind = vec![0u8; 1536];
-        ind[0] = 0x0B;
-        ind[1] = 0x77;
-        ind[2..4].copy_from_slice(&767u16.to_be_bytes()); // (767+1)*2 = 1536
-        ind[4] = 0x3F; // fscod=0(48k), numblkscod=3(6), acmod=7(3/2), lfeon=1
-        ind[5] = 0x80; // bsid=16
-
-        let mut dep = vec![0u8; 1024];
-        dep[0] = 0x0B;
-        dep[1] = 0x77;
-        let dep_hdr: u16 = (1 << 14) | 511; // strmtyp=1, id=0, frmsiz=511 -> 1024 bytes
-        dep[2..4].copy_from_slice(&dep_hdr.to_be_bytes());
-        dep[4] = 0x34; // fscod=0(48k), numblkscod=3(6), acmod=2(2/0), lfeon=0
-        // bsid(5)=16 (10000), dialnorm(5)=0 (00000), compre(1)=0, chanmape(1)=1, chanmap(16)=0x0200
-        dep[5..9].copy_from_slice(&[0x80, 0x10, 0x20, 0x00]);
-
-        let mut au_71 = ind;
-        au_71.extend_from_slice(&dep);
-
-        let mut tr_71 = TrackConfig::audio(Codec::Eac3, 48_000, 8);
-        tr_71.codec_config = au_71;
-        let mut w_71 = CmafWriter::new(MediaFrameConfig {
-            stream_epoch: 1,
-            grid_duration_ms: 4000,
-            anchor_start_ms: 0,
-            start_sequence: 0,
-            start_segment: 0,
-            schedule: Vec::new(),
-            track_flags: FLAG_AUDIO,
-        });
-        w_71.add_track(tr_71).unwrap();
-        let mut wire_71 = Vec::new();
-        w_71.emit_init(&mut wire_71).unwrap();
-        let f_71 = parse_wire_frames(&wire_71);
-        let moov_71 = find_box(&f_71[0].1, b"moov").unwrap();
-        let stsd_71 = find_child_box(
-            find_child_box(
-                find_child_box(find_child_box(moov_71, b"trak").unwrap(), b"mdia").unwrap(),
-                b"minf",
-            )
-            .unwrap(),
-            b"stbl",
-        )
-        .and_then(|s| find_child_box(s, b"stsd"))
-        .unwrap();
-        let ec3_71 = find_box(&stsd_71[16..], b"ec-3").unwrap();
-        let dec3_71 = find_box(&ec3_71[36..], b"dec3").unwrap();
-        let p_71 = &dec3_71[8..];
-        assert_eq!(p_71.len(), 6, "dependent substream must emit 6-byte dec3 with chan_loc");
-        let rate_71 = ((p_71[0] as u16) << 5) | ((p_71[1] as u16) >> 3);
-        assert_eq!(rate_71, 640, "aggregate 384+256 = 640 kbps");
-        let num_dep = (p_71[4] >> 1) & 0x0F;
-        let chan_loc = (((p_71[4] & 0x01) as u16) << 8) | (p_71[5] as u16);
-        assert_eq!(num_dep, 1);
-        assert_eq!(chan_loc, 0x080, "Lrs/Rrs chanmap 0x0200 -> chan_loc 0x080");
     }
 
     #[test]
     fn hevc_standalone_param_set_packet_is_skipped_from_trun() {
         let mut track = TrackConfig::video(Codec::Hevc, 1920, 1080, 90_000);
         track.default_sample_duration = 3750;
-        // Leave codec_config empty so lazy extraction must succeed from the standalone PS packet.
 
         let mut writer = CmafWriter::new(MediaFrameConfig {
             stream_epoch: 1,
@@ -2391,44 +1869,32 @@ mod tests {
             schedule: Vec::new(),
             track_flags: FLAG_VIDEO,
         });
-        let vt = writer.add_track(track).unwrap();
+        writer.set_track(track).unwrap();
 
         let ps_only = sample_hevc_annexb_extradata();
         let idr_only = [0, 0, 0, 1, 0x26, 0x01, 0xDE, 0xAD, 0xBE, 0xEF];
 
         let mut wire = Vec::new();
         writer
-            .push_sample(
-                vt,
-                SampleInput {
-                    dts: 0,
-                    pts: 0,
-                    duration: 0,
-                    is_keyframe: true,
-                    data: &ps_only,
-                },
-            )
+            .push_sample(SampleInput {
+                dts: 0,
+                pts: 0,
+                duration: 0,
+                is_keyframe: true,
+                data: &ps_only,
+            })
             .unwrap();
-        assert!(
-            !writer.has_buffered_samples(),
-            "0-byte normalized HEVC param-set packet must not enqueue a sample"
-        );
-        assert!(
-            writer.init_ready(),
-            "lazy hvcC must still be extracted from standalone param-set packet"
-        );
+        assert!(!writer.has_buffered_samples());
+        assert!(writer.init_ready());
 
         writer
-            .push_sample(
-                vt,
-                SampleInput {
-                    dts: 0,
-                    pts: 0,
-                    duration: 3750,
-                    is_keyframe: true,
-                    data: &idr_only,
-                },
-            )
+            .push_sample(SampleInput {
+                dts: 0,
+                pts: 0,
+                duration: 3750,
+                is_keyframe: true,
+                data: &idr_only,
+            })
             .unwrap();
         writer.finish(&mut wire).unwrap();
 

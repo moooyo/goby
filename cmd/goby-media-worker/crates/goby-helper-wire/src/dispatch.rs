@@ -1,3 +1,4 @@
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::os::unix::io::{FromRawFd, RawFd};
 use std::os::unix::net::UnixStream;
@@ -626,6 +627,384 @@ where
     ExitCode::SUCCESS
 }
 
+/// Pure function signature for stateless CPU jobs that can execute concurrently
+/// on any worker thread inside `goby-cpu-worker`.
+pub type StatelessJobFn = fn(
+    &str,
+    serde_json::Value,
+    Option<File>,
+    Option<File>,
+    Option<File>,
+    &Arc<CancelState>,
+) -> (String, JobResult, Option<serde_json::Value>);
+
+struct ConcurrentState {
+    shutdown: bool,
+    max_concurrent: usize,
+    active: HashMap<u64, Arc<CancelState>>,
+    queue: VecDeque<PendingJob>,
+}
+
+/// Bounded multi-slot dispatcher for stateless CPU jobs (`probe`, `analyze_video`,
+/// `build_bif`, `detect_markers`, `extract_subs`, `resize_image`, `subset_font`),
+/// tracking per-job `CancelState` so cancelling one job never disturbs peers.
+pub struct ConcurrentDispatcher {
+    state: Mutex<ConcurrentState>,
+    work_ready: Condvar,
+}
+
+impl ConcurrentDispatcher {
+    pub fn new(max_concurrent: usize) -> Self {
+        Self {
+            state: Mutex::new(ConcurrentState {
+                shutdown: false,
+                max_concurrent: max_concurrent.max(1),
+                active: HashMap::new(),
+                queue: VecDeque::new(),
+            }),
+            work_ready: Condvar::new(),
+        }
+    }
+
+    pub fn dispatch(
+        &self,
+        id: u64,
+        kind: String,
+        fds: Vec<String>,
+        spec: serde_json::Value,
+        files: Vec<File>,
+    ) -> DispatchOutcome {
+        let stream_key = extract_stream_key(&spec);
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if g.shutdown {
+            drop(files);
+            return DispatchOutcome::Shutdown;
+        }
+        if g.active.len() >= g.max_concurrent {
+            drop(files);
+            return DispatchOutcome::Busy;
+        }
+        let cancel = Arc::new(CancelState::new());
+        cancel.set_active_job_id(id);
+        g.active.insert(id, Arc::clone(&cancel));
+        g.queue.push_back(PendingJob {
+            id,
+            kind,
+            stream_key,
+            fds,
+            spec,
+            files,
+            cancel,
+        });
+        self.work_ready.notify_one();
+        DispatchOutcome::Dispatched
+    }
+
+    pub fn cancel_job(&self, id: u64) {
+        let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if id == 0 {
+            for c in g.active.values() {
+                c.set_canceled(true);
+            }
+        } else if let Some(c) = g.active.get(&id) {
+            c.set_canceled(true);
+        }
+    }
+
+    pub fn is_shutdown(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).shutdown
+    }
+
+    pub fn trigger_shutdown(&self, ctrl_writer: Option<&SocketControlWriter>) {
+        {
+            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            g.shutdown = true;
+            for c in g.active.values() {
+                c.set_shutdown(true);
+                c.set_canceled(true);
+            }
+            self.work_ready.notify_all();
+        }
+        if let Some(w) = ctrl_writer {
+            w.shutdown_both();
+        }
+    }
+
+    pub fn take_job(&self) -> Option<PendingJob> {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(job) = g.queue.pop_front() {
+                return Some(job);
+            }
+            if g.shutdown {
+                return None;
+            }
+            g = self.work_ready.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    pub fn finish_job(&self, id: u64) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.active.remove(&id);
+    }
+}
+
+fn execute_stateless_pending(
+    pending: PendingJob,
+    run_stateless: StatelessJobFn,
+    dispatcher: &ConcurrentDispatcher,
+    ctrl_writer: &Arc<SocketControlWriter>,
+) {
+    let cancel = &pending.cancel;
+    let t0 = Instant::now();
+    let req_id = pending.id;
+
+    let (in_file, out_file, arena_file) = match split_job_fds(pending.fds, pending.files) {
+        Ok(triple) => triple,
+        Err(msg) => {
+            dispatcher.finish_job(req_id);
+            emit_job_error(ctrl_writer, req_id, "", "invalid_request", &msg, false);
+            return;
+        }
+    };
+
+    if cancel.is_canceled_or_shutdown() {
+        drop(in_file);
+        drop(out_file);
+        drop(arena_file);
+        dispatcher.finish_job(req_id);
+        emit_job_done(
+            ctrl_writer,
+            req_id,
+            "",
+            true,
+            t0.elapsed().as_millis() as i64,
+            0,
+            None,
+        );
+        return;
+    }
+
+    let (job_id, res, result_json) =
+        run_stateless(&pending.kind, pending.spec, in_file, out_file, arena_file, cancel);
+
+    dispatcher.finish_job(req_id);
+
+    let elapsed_ms = t0.elapsed().as_millis() as i64;
+    if res.canceled || cancel.is_canceled() {
+        emit_job_done(ctrl_writer, req_id, &job_id, true, elapsed_ms, res.frames, None);
+    } else if res.ok {
+        emit_job_done(
+            ctrl_writer,
+            req_id,
+            &job_id,
+            false,
+            elapsed_ms,
+            res.frames,
+            result_json,
+        );
+    } else {
+        let code = if res.code.is_empty() {
+            "job_failed"
+        } else {
+            res.code.as_str()
+        };
+        let msg = if res.message.is_empty() {
+            "job failed"
+        } else {
+            res.message.as_str()
+        };
+        emit_job_error(ctrl_writer, req_id, &job_id, code, msg, res.fallback_ok);
+    }
+}
+
+/// Runs the `goby-cpu-worker` control loop supporting BOTH:
+/// - `max_concurrent_jobs == 1`: single-slot stateful execution (preserving warm
+///   `AudioSessionCache` across consecutive `audio_cmaf` seeks).
+/// - `max_concurrent_jobs > 1`: bounded concurrent thread pool for stateless CPU
+///   jobs (`probe`, `analyze_video`, `build_bif`, `detect_markers`, `extract_subs`,
+///   `resize_image`, `subset_font`), while routing stateful `transcode` jobs onto
+///   the dedicated single-slot audio worker thread.
+pub fn run_cpu_helper_main<H, F>(
+    bin_name: &'static str,
+    init_stateful: F,
+    run_stateless: StatelessJobFn,
+) -> ExitCode
+where
+    H: HelperHandler,
+    F: FnOnce(HelloPayload) -> (H, ReadyInfo) + Send + 'static,
+{
+    let ctrl_stream = unsafe { UnixStream::from_raw_fd(CONTROL_FD) };
+    let mut ctrl_read = match ctrl_stream.try_clone() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!(
+                "{}: failed to clone inherited ctrl socket fd 3: {}",
+                bin_name, e
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let ctrl_writer = Arc::new(SocketControlWriter::new(ctrl_stream));
+
+    let hello = loop {
+        let (msg, _files) = match read_ctrl_message(&mut ctrl_read) {
+            Ok(Some(m)) => m,
+            Ok(None) | Err(_) => return ExitCode::SUCCESS,
+        };
+        match msg {
+            IncomingMessage::Ping => {
+                let _ = ctrl_writer.write_message(&OutgoingMessage::Pong);
+            }
+            IncomingMessage::Shutdown => return ExitCode::SUCCESS,
+            IncomingMessage::Hello(hello) => break hello,
+            other => {
+                eprintln!(
+                    "{}: ignoring pre-hello ctrl message: {:?}",
+                    bin_name, other
+                );
+            }
+        }
+    };
+
+    let requested_concurrency = hello.max_concurrent_jobs.clamp(1, 16) as usize;
+    let stateful_disp = Arc::new(SingleSlotDispatcher::new());
+    let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+    let stateful_worker = {
+        let disp = Arc::clone(&stateful_disp);
+        let cw = Arc::clone(&ctrl_writer);
+        match thread::Builder::new()
+            .name("cpu-audio".to_string())
+            .spawn(move || {
+                let (mut handler, mut ready_info) = init_stateful(hello);
+                ready_info.max_concurrent_jobs = requested_concurrency as u32;
+                let ready_res = emit_ready(&cw, ready_info);
+                let ready_ok = ready_res.is_ok();
+                let _ = ready_tx.send(ready_res);
+                if !ready_ok {
+                    return;
+                }
+                let idle_ttl = resolve_idle_vram_ttl();
+                while let Some(pending) = disp.take_job_with_idle_eviction(idle_ttl, || {
+                    handler.on_idle();
+                }) {
+                    execute_pending(pending, &mut handler, idle_ttl, &disp, &cw);
+                }
+                drop(handler);
+            }) {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!("{}: failed to start stateful worker thread: {}", bin_name, e);
+                return ExitCode::FAILURE;
+            }
+        }
+    };
+
+    match ready_rx.recv() {
+        Ok(Ok(())) => {}
+        _ => {
+            stateful_disp.trigger_shutdown(Some(&ctrl_writer));
+            let _ = stateful_worker.join();
+            return ExitCode::FAILURE;
+        }
+    }
+
+    if requested_concurrency <= 1 {
+        ctrl_reader_main(
+            bin_name,
+            ctrl_read,
+            Arc::clone(&ctrl_writer),
+            Arc::clone(&stateful_disp),
+        );
+        stateful_disp.trigger_shutdown(Some(&ctrl_writer));
+        let _ = stateful_worker.join();
+        return ExitCode::SUCCESS;
+    }
+
+    let stateless_disp = Arc::new(ConcurrentDispatcher::new(requested_concurrency));
+    let mut stateless_workers = Vec::with_capacity(requested_concurrency);
+    for idx in 0..requested_concurrency {
+        let disp = Arc::clone(&stateless_disp);
+        let cw = Arc::clone(&ctrl_writer);
+        if let Ok(handle) = thread::Builder::new()
+            .name(format!("cpu-stateless-{}", idx))
+            .spawn(move || {
+                while let Some(pending) = disp.take_job() {
+                    execute_stateless_pending(pending, run_stateless, &disp, &cw);
+                }
+            })
+        {
+            stateless_workers.push(handle);
+        }
+    }
+
+    loop {
+        let (msg, files) = match read_ctrl_message(&mut ctrl_read) {
+            Ok(Some(m)) => m,
+            Ok(None) => break,
+            Err(e) => {
+                if !stateless_disp.is_shutdown() {
+                    eprintln!("{}: ctrl socket read error: {}", bin_name, e);
+                }
+                break;
+            }
+        };
+        match msg {
+            IncomingMessage::Ping => {
+                drop(files);
+                let _ = ctrl_writer.write_message(&OutgoingMessage::Pong);
+            }
+            IncomingMessage::Cancel { id } => {
+                drop(files);
+                stateful_disp.cancel_job(id);
+                stateless_disp.cancel_job(id);
+            }
+            IncomingMessage::Run {
+                id,
+                kind,
+                fds,
+                spec,
+            } => {
+                let job_id = extract_job_id(&spec);
+                let outcome = if kind == "transcode" {
+                    stateful_disp.dispatch(id, kind, fds, spec, files)
+                } else {
+                    stateless_disp.dispatch(id, kind, fds, spec, files)
+                };
+                match outcome {
+                    DispatchOutcome::Dispatched => {}
+                    DispatchOutcome::Busy => {
+                        emit_job_error(
+                            &ctrl_writer,
+                            id,
+                            &job_id,
+                            "busy",
+                            "worker slot busy",
+                            true,
+                        );
+                    }
+                    DispatchOutcome::Shutdown => break,
+                }
+            }
+            IncomingMessage::Shutdown => {
+                drop(files);
+                break;
+            }
+            IncomingMessage::Hello(_) => {
+                drop(files);
+            }
+        }
+    }
+
+    stateful_disp.trigger_shutdown(Some(&ctrl_writer));
+    stateless_disp.trigger_shutdown(Some(&ctrl_writer));
+    let _ = stateful_worker.join();
+    for w in stateless_workers {
+        let _ = w.join();
+    }
+    ExitCode::SUCCESS
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -845,5 +1224,47 @@ mod tests {
             vec![f4, f5],
         );
         assert!(dup.is_err());
+    }
+
+    #[test]
+    fn concurrent_dispatcher_isolates_per_job_cancel_and_enforces_bound() {
+        let disp = ConcurrentDispatcher::new(2);
+        assert_eq!(
+            disp.dispatch(10, "probe".to_string(), vec![], serde_json::json!({}), vec![]),
+            DispatchOutcome::Dispatched
+        );
+        assert_eq!(
+            disp.dispatch(11, "resize_image".to_string(), vec![], serde_json::json!({}), vec![]),
+            DispatchOutcome::Dispatched
+        );
+        assert_eq!(
+            disp.dispatch(12, "subset_font".to_string(), vec![], serde_json::json!({}), vec![]),
+            DispatchOutcome::Busy
+        );
+
+        let j10 = disp.take_job().expect("j10");
+        let j11 = disp.take_job().expect("j11");
+        assert_eq!(j10.id, 10);
+        assert_eq!(j11.id, 11);
+
+        // Canceling job 10 must not cancel job 11.
+        disp.cancel_job(10);
+        assert!(j10.cancel.is_canceled());
+        assert!(!j11.cancel.is_canceled());
+
+        disp.finish_job(10);
+        assert_eq!(
+            disp.dispatch(12, "subset_font".to_string(), vec![], serde_json::json!({}), vec![]),
+            DispatchOutcome::Dispatched
+        );
+        let j12 = disp.take_job().expect("j12");
+        assert_eq!(j12.id, 12);
+
+        disp.trigger_shutdown(None);
+        assert!(j11.cancel.is_shutdown());
+        assert!(j12.cancel.is_shutdown());
+        disp.finish_job(11);
+        disp.finish_job(12);
+        assert!(disp.take_job().is_none());
     }
 }

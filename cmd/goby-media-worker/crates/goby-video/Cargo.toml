@@ -8,6 +8,6 @@ publish.workspace = true
 serde.workspace = true
 goby-libav.workspace = true
 goby-placebo.workspace = true
-goby-audio.workspace = true
+goby-sub-render.workspace = true
 goby-mediaframe.workspace = true
 goby-helper-wire.workspace = true

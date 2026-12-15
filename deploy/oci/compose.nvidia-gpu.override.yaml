@@ -20,7 +20,7 @@ services:
       NVIDIA_DRIVER_CAPABILITIES: "video,compute,utility,graphics"
       GOBY_HW_BACKEND: nvenc
       GOBY_HW_DEVICE: "${GOBY_NVIDIA_HW_DEVICE:-0}"
-      GOBY_MEDIA_WORKER_BIN: /usr/local/bin/goby-media-worker
+      GOBY_MEDIA_WORKER_BIN: /usr/local/bin/goby-video-worker
       GOBY_GPU_CACHE_DIR: /var/cache/goby-gpu
       GOBY_MAX_JOBS_PER_HELPER: "${GOBY_MAX_JOBS_PER_HELPER:-256}"
       XDG_CACHE_HOME: /var/cache/goby-gpu

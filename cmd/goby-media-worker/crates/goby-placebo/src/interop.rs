@@ -3,7 +3,7 @@ use std::ptr;
 use crate::config::RenderRequest;
 use crate::device::PlGpuContext;
 use crate::ffi;
-use crate::overlay::{AssOverlayRenderer, GpuBitmapOverlayCache};
+use crate::overlay::{GpuBitmapOverlayCache, GpuMonoOverlayCache};
 
 /// Strips HDR10 / HDR10+ / Dolby Vision side data from a tone-mapped SDR
 /// output `AVFrame`, replacing FFmpeg's 5-node `HDR_SIDEDATA_STRIP` filter chain.
@@ -31,11 +31,6 @@ pub unsafe fn check_non_blank_luma(frame: *const goby_libav::ffi::AVFrame) -> bo
 /// Automatically routes rendering between VA-API DMA-BUF zero-copy interop and
 /// `<libplacebo/utils/libav.h>` based on the pixel formats of `src` and `dst`.
 ///
-/// Supports VA-API <-> VA-API, CUDA <-> CUDA (via Vulkan AVVkFrame with SW
-/// fallback), VA-API/CUDA -> SW, SW -> VA-API/CUDA, Vulkan <-> SW/VA-API,
-/// and SW <-> SW in a single `pl_renderer` pass, including GPU BWDIF
-/// deinterlacing when `req.deinterlace` is true.
-///
 /// # Safety
 /// `src` and `dst` must be valid initialized `AVFrame` pointers backed by
 /// allocated buffers.
@@ -45,12 +40,12 @@ pub unsafe fn render_frame_auto(
     dst: *mut goby_libav::ffi::AVFrame,
     req: &RenderRequest,
 ) -> Result<(), String> {
-    render_frame_with_overlays(ctx, src, dst, req, None, None, 0)
+    render_frame_with_overlays(ctx, src, dst, req, None, None)
 }
 
-/// Renders `src` into `dst` through `pl_renderer` with optional GPU subtitle
-/// overlays (`GpuBitmapOverlayCache` for PGS/VobSub/DVBSub and/or
-/// `AssOverlayRenderer` for direct `libass` text subtitles at `frame_ms`).
+/// Renders `src` into `dst` through `pl_renderer` with optional generic GPU
+/// overlays (`GpuBitmapOverlayCache` for RGBA8 and/or `GpuMonoOverlayCache` for
+/// R8 tinted monochrome glyphs).
 ///
 /// # Safety
 /// `src` and `dst` must be valid initialized `AVFrame` pointers backed by
@@ -61,8 +56,7 @@ pub unsafe fn render_frame_with_overlays(
     dst: *mut goby_libav::ffi::AVFrame,
     req: &RenderRequest,
     bmp_cache: Option<&mut GpuBitmapOverlayCache>,
-    ass_renderer: Option<&mut AssOverlayRenderer>,
-    frame_ms: i64,
+    mono_cache: Option<&mut GpuMonoOverlayCache>,
 ) -> Result<(), String> {
     if src.is_null() || dst.is_null() {
         return Err("render_frame_with_overlays received null AVFrame pointer".to_string());
@@ -70,7 +64,7 @@ pub unsafe fn render_frame_with_overlays(
     let vaapi_fmt = goby_libav::ffi::AV_PIX_FMT_VAAPI as i32;
     let allow_vaapi = i32::from((*src).format == vaapi_fmt || (*dst).format == vaapi_fmt);
     let bmp_ptr = bmp_cache.map_or(ptr::null_mut(), |c| c.as_mut_ptr());
-    let ass_ptr = ass_renderer.map_or(ptr::null_mut(), |a| a.as_mut_ptr());
+    let mono_ptr = mono_cache.map_or(ptr::null_mut(), |c| c.as_mut_ptr());
     let rc = ffi::goby_pl_render_with_overlays(
         ctx.renderer(),
         ctx.gpu(),
@@ -81,8 +75,7 @@ pub unsafe fn render_frame_with_overlays(
         i32::from(req.deinterlace),
         allow_vaapi,
         bmp_ptr,
-        ass_ptr,
-        frame_ms,
+        mono_ptr,
     );
     if rc != 0 {
         return Err(format!(

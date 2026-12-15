@@ -3,10 +3,11 @@ mod color;
 mod cpu_pipe;
 mod encoder;
 mod pipeline;
+mod placebo_route;
 
-pub use encoder::can_use_direct_placebo_pipeline;
-pub(crate) use encoder::verify_placebo_codec_ctx_agreement;
 pub use pipeline::run_window_cmaf;
+pub use placebo_route::can_use_direct_placebo_pipeline;
+pub(crate) use placebo_route::verify_placebo_codec_ctx_agreement;
 
 #[cfg(test)]
 mod tests {
@@ -15,9 +16,9 @@ mod tests {
     use super::color::should_preserve_hdr;
     use super::encoder::{resolve_video_encoder_name, VideoEncPipe};
     use super::pipeline::{resolve_chunk_duration_ms, resolve_first_chunk_duration_ms};
+    use crate::hw_device::PersistentHwState;
     use goby_helper_wire::JobStartPayload;
     use goby_libav::{ffi, rational, to_cstring, AvCodecCtx};
-    use crate::hw::PersistentHwState;
 
     #[test]
     fn chunk_duration_resolution_matches_grid_rules() {
@@ -155,7 +156,10 @@ mod tests {
         use std::sync::Arc;
 
         use goby_helper_wire::CancelState;
-        use goby_libav::{av_err_eagain, av_err_eof, av_nopts, AvDict, AvFormatInput, AvFrame, AvPacket};
+        use goby_libav::{
+            av_err_eagain, av_err_eof, av_nopts, AvDict, AvFormatInput, AvFrame, AvPacket,
+            OpenInput,
+        };
         use goby_mediaframe::{
             CmafWriter, Codec, MediaFrameConfig, SampleInput, TrackConfig, VideoColorInfo,
             FLAG_ARENA_OFFSET, FLAG_VIDEO, HEADER_SIZE, NOPTS, TYPE_INIT, TYPE_PART,
@@ -260,7 +264,7 @@ mod tests {
                 },
                 Some(arena_w),
             );
-            let vt = writer.add_track(tc).expect("add_track");
+            writer.set_track(tc).expect("set_track");
             let mut wire = Vec::new();
             writer.emit_init(&mut wire).expect("emit_init");
 
@@ -325,16 +329,13 @@ mod tests {
                         }
                         let data = std::slice::from_raw_parts((*p).data, (*p).size as usize);
                         writer
-                            .push_sample(
-                                vt,
-                                SampleInput {
-                                    dts: if (*p).dts != nopts { (*p).dts } else { NOPTS },
-                                    pts: if (*p).pts != nopts { (*p).pts } else { NOPTS },
-                                    duration: (*p).duration.max(0) as u32,
-                                    is_keyframe: is_kf,
-                                    data,
-                                },
-                            )
+                            .push_sample(SampleInput {
+                                dts: if (*p).dts != nopts { (*p).dts } else { NOPTS },
+                                pts: if (*p).pts != nopts { (*p).pts } else { NOPTS },
+                                duration: (*p).duration.max(0) as u32,
+                                is_keyframe: is_kf,
+                                data,
+                            })
                             .unwrap();
                     }
                     pkt.unref();
@@ -354,16 +355,13 @@ mod tests {
                     let is_kf = ((*p).flags & (ffi::AV_PKT_FLAG_KEY as c_int)) != 0;
                     let data = std::slice::from_raw_parts((*p).data, (*p).size as usize);
                     writer
-                        .push_sample(
-                            vt,
-                            SampleInput {
-                                dts: if (*p).dts != nopts { (*p).dts } else { NOPTS },
-                                pts: if (*p).pts != nopts { (*p).pts } else { NOPTS },
-                                duration: (*p).duration.max(0) as u32,
-                                is_keyframe: is_kf,
-                                data,
-                            },
-                        )
+                        .push_sample(SampleInput {
+                            dts: if (*p).dts != nopts { (*p).dts } else { NOPTS },
+                            pts: if (*p).pts != nopts { (*p).pts } else { NOPTS },
+                            duration: (*p).duration.max(0) as u32,
+                            is_keyframe: is_kf,
+                            data,
+                        })
                         .unwrap();
                 }
                 pkt.unref();
@@ -401,11 +399,7 @@ mod tests {
             let _ = std::fs::remove_file(&mp4_path);
 
             let cancel = Arc::new(CancelState::new());
-            let probe_job = JobStartPayload {
-                input_mode: "fd".to_string(),
-                ..Default::default()
-            };
-            let mut ifmt = AvFormatInput::open(&probe_job, Some(in_file), &cancel)
+            let mut ifmt = AvFormatInput::open(OpenInput::new("", "", Some(in_file)), &cancel)
                 .unwrap_or_else(|e| panic!("libavformat failed to demux {} CMAF: {:?}", enc_name, e));
             unsafe {
                 let fmt = ifmt.as_mut_ptr();

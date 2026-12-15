@@ -5,11 +5,13 @@ members = [
     "crates/goby-mediaframe",
     "crates/goby-libav",
     "crates/goby-placebo",
+    "crates/goby-sub-render",
     "crates/goby-audio",
     "crates/goby-video",
     "crates/goby-cpu-jobs",
     "crates/goby-font-subset",
-    "bins/goby-media-worker",
+    "bins/goby-video-worker",
+    "bins/goby-cpu-worker",
 ]
 
 [workspace.package]
@@ -24,6 +26,7 @@ goby-helper-wire = { path = "crates/goby-helper-wire" }
 goby-mediaframe = { path = "crates/goby-mediaframe" }
 goby-libav = { path = "crates/goby-libav" }
 goby-placebo = { path = "crates/goby-placebo" }
+goby-sub-render = { path = "crates/goby-sub-render" }
 goby-audio = { path = "crates/goby-audio" }
 goby-video = { path = "crates/goby-video" }
 goby-cpu-jobs = { path = "crates/goby-cpu-jobs" }

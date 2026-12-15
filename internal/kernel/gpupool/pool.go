@@ -76,7 +76,12 @@ type Config struct {
 	// above MinWarmProcs are gracefully retired after IdleReapTimeout.
 	IdleReapTimeout    time.Duration
 	MaxJobsPerHelper   int
-	StartupTimeout     time.Duration
+	// MaxConcurrentJobsPerHelper enables bounded in-process concurrency for
+	// stateless CPU worker processes (`goby-cpu-worker`). Values <= 1 enforce
+	// strict single-slot execution (`1 Process = 1 Fault Domain`, required for
+	// GPU video workers and warm stateful audio_cmaf workers).
+	MaxConcurrentJobsPerHelper int
+	StartupTimeout             time.Duration
 	CancelTimeout      time.Duration
 	AcquireWait        time.Duration
 	RespawnBaseBackoff time.Duration
@@ -161,26 +166,30 @@ type warmHelper struct {
 	conn   *helperwire.Conn
 	stderr *syncLimitedBuffer
 
-	readyCh   chan helperReadResult
-	callMu    sync.Mutex
-	activeSeq uint64
-	activeCh  chan helperReadResult
-	readDead  bool
-	readErr   error
+	readyCh    chan helperReadResult
+	callMu     sync.Mutex
+	activeJobs map[uint64]chan helperReadResult
+	readDead   bool
+	readErr    error
 
 	stopRead chan struct{}
 	waitDone chan struct{}
 	waitErr  error
 
-	pid   int
-	ready helperwire.ReadyPayload
+	pid      int
+	maxSlots int
+	ready    helperwire.ReadyPayload
 
-	// Affinity keys are guarded exclusively by Pool.idleMu.
-	lastStreamKey   string
-	activeStreamKey string
+	// Affinity keys, idleList membership, and pinned seek-handoff state are
+	// guarded exclusively by Pool.idleMu.
+	lastStreamKey    string
+	activeStreamKey  string
+	inIdleList       bool
+	handoffCh        chan *warmHelper
+	handoffStreamKey string
 
 	stateMu    sync.Mutex
-	busy       bool
+	inFlight   int
 	jobsServed int
 	lastUsedAt time.Time
 	retired    bool
@@ -464,7 +473,10 @@ func (p *Pool) Close(ctx context.Context) error {
 
 	var shutdownWG sync.WaitGroup
 	p.idleMu.Lock()
-	for i := range p.idleList {
+	for i, h := range p.idleList {
+		if h != nil {
+			h.inIdleList = false
+		}
 		p.idleList[i] = nil
 	}
 	p.idleList = p.idleList[:0]
@@ -474,9 +486,17 @@ func (p *Pool) Close(ctx context.Context) error {
 		if h == nil {
 			continue
 		}
+		p.idleMu.Lock()
+		if h.handoffCh != nil {
+			ch := h.handoffCh
+			h.handoffCh = nil
+			h.handoffStreamKey = ""
+			close(ch)
+		}
+		p.idleMu.Unlock()
 		h.stateMu.Lock()
 		h.retired = true
-		claim := !h.busy && !h.disposed
+		claim := h.inFlight == 0 && !h.disposed
 		if claim {
 			h.disposed = true
 		}
@@ -575,15 +595,18 @@ func (p *Pool) spawnHelper(ctx context.Context) (*warmHelper, error) {
 		close(procDone)
 	}()
 
+	wantSlots := max(1, p.cfg.MaxConcurrentJobsPerHelper)
 	h := &warmHelper{
 		cmd:        cmd,
 		procCancel: procCancel,
 		conn:       parentConn,
 		stderr:     stderrBuf,
 		readyCh:    make(chan helperReadResult, 1),
+		activeJobs: make(map[uint64]chan helperReadResult, wantSlots),
 		stopRead:   make(chan struct{}),
 		waitDone:   make(chan struct{}),
 		pid:        cmd.Process.Pid,
+		maxSlots:   1,
 		lastUsedAt: time.Now(),
 	}
 
@@ -607,11 +630,12 @@ func (p *Pool) spawnHelper(ctx context.Context) (*warmHelper, error) {
 		xdgCacheDir = filepath.Join(p.cacheDir, "xdg_cache")
 	}
 	hello := helperwire.Message{
-		Op:        helperwire.OpHello,
-		Lane:      p.cfg.Lane,
-		HWBackend: p.cfg.Hardware.Backend,
-		HWDevice:  p.cfg.Hardware.DevicePath,
-		CacheDir:  xdgCacheDir,
+		Op:                helperwire.OpHello,
+		Lane:              p.cfg.Lane,
+		HWBackend:         p.cfg.Hardware.Backend,
+		HWDevice:          p.cfg.Hardware.DevicePath,
+		CacheDir:          xdgCacheDir,
+		MaxConcurrentJobs: wantSlots,
 	}
 	if err := h.conn.Send(hello); err != nil {
 		h.kill()
@@ -640,6 +664,9 @@ func (p *Pool) spawnHelper(ctx context.Context) (*warmHelper, error) {
 		if ready.PID > 0 {
 			h.pid = ready.PID
 		}
+		if wantSlots > 1 && ready.MaxConcurrentJobs > 1 {
+			h.maxSlots = min(wantSlots, ready.MaxConcurrentJobs)
+		}
 		return h, nil
 
 	case <-timer.C:
@@ -662,17 +689,13 @@ func (h *warmHelper) registerJob(seq uint64) (chan helperReadResult, error) {
 		return nil, io.ErrUnexpectedEOF
 	}
 	ch := make(chan helperReadResult, 1)
-	h.activeSeq = seq
-	h.activeCh = ch
+	h.activeJobs[seq] = ch
 	return ch, nil
 }
 
 func (h *warmHelper) unregisterJob(seq uint64) {
 	h.callMu.Lock()
-	if h.activeSeq == seq {
-		h.activeSeq = 0
-		h.activeCh = nil
-	}
+	delete(h.activeJobs, seq)
 	h.callMu.Unlock()
 }
 
@@ -698,11 +721,13 @@ func (h *warmHelper) readLoop() {
 			h.callMu.Lock()
 			h.readDead = true
 			h.readErr = err
-			ch := h.activeCh
-			h.activeSeq = 0
-			h.activeCh = nil
+			pending := make([]chan helperReadResult, 0, len(h.activeJobs))
+			for seq, ch := range h.activeJobs {
+				pending = append(pending, ch)
+				delete(h.activeJobs, seq)
+			}
 			h.callMu.Unlock()
-			if ch != nil {
+			for _, ch := range pending {
 				select {
 				case ch <- helperReadResult{err: err}:
 				default:
@@ -729,10 +754,16 @@ func (h *warmHelper) readLoop() {
 
 		h.callMu.Lock()
 		var target chan helperReadResult
-		if h.activeCh != nil && (msg.ID == 0 || msg.ID == h.activeSeq) {
-			target = h.activeCh
-			h.activeSeq = 0
-			h.activeCh = nil
+		if msg.ID != 0 {
+			if ch, ok := h.activeJobs[msg.ID]; ok {
+				target = ch
+				delete(h.activeJobs, msg.ID)
+			}
+		} else if len(h.activeJobs) == 1 {
+			for seq, ch := range h.activeJobs {
+				target = ch
+				delete(h.activeJobs, seq)
+			}
 		}
 		h.callMu.Unlock()
 

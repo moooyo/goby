@@ -2,23 +2,15 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::sync::Arc;
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 
-use goby_helper_wire::{CancelState, JobResult};
+use goby_helper_wire::{deserialize_null_default, CancelState, JobResult};
 
 /// Maximum input font payload accepted for subsetting (128 MiB, covers large CJK TTCs).
 const MAX_FONT_INPUT_BYTES: usize = 128 << 20;
 
 /// Maximum Unicode codepoints per subsetting request.
 const MAX_CODEPOINTS: usize = 65_536;
-
-fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
-where
-    T: Default + Deserialize<'de>,
-    D: Deserializer<'de>,
-{
-    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
-}
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct SubsetFontSpec {
@@ -235,7 +227,28 @@ pub fn run_subset_font(
         return (JobResult::canceled(0), None);
     }
 
-    let mut input = Vec::new();
+    // Fast path for regular files passed via SCM_RIGHTS: validate size before
+    // allocating and pre-size the buffer to avoid reallocations.
+    let mut input = if let Ok(meta) = reader.metadata() {
+        if meta.is_file() {
+            let file_len = meta.len() as usize;
+            if file_len > MAX_FONT_INPUT_BYTES {
+                return (
+                    JobResult::error(
+                        "invalid_request",
+                        true,
+                        format!("font input exceeds {} byte cap", MAX_FONT_INPUT_BYTES),
+                    ),
+                    None,
+                );
+            }
+            Vec::with_capacity(file_len)
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
     let mut limited = Read::by_ref(&mut reader).take((MAX_FONT_INPUT_BYTES + 1) as u64);
     if let Err(e) = limited.read_to_end(&mut input) {
         return (
