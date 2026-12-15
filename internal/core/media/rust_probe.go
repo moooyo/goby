@@ -80,8 +80,8 @@ type RustProbeResult struct {
 
 // RustMediaProber executes zero-fork libavformat media probing on a resident
 // background gpupool.Pool via SCM_RIGHTS file descriptor passing, optionally
-// delegating to a test fallback prober when the pool is disabled or declines a
-// job with gpupool.ErrFallbackRequired.
+// delegating to a test fallback prober when the pool is unavailable or declines
+// an unsupported container.
 type RustMediaProber struct {
 	pool     *gpupool.Pool
 	fallback ingest.Prober
@@ -157,7 +157,7 @@ func (p *RustMediaProber) Probe(ctx context.Context, backend storage.Backend, re
 	}
 
 	if p == nil || p.pool == nil {
-		return p.delegateFallback(ctx, backend, relPath, gpupool.FallbackError{Reason: "rust probe pool unavailable"})
+		return p.delegateFallback(ctx, backend, relPath, fmt.Errorf("%w: rust probe pool unavailable", gpupool.ErrHelperUnavailable))
 	}
 
 	rawResult, err := p.pool.RunJobWithFDs(
@@ -170,7 +170,10 @@ func (p *RustMediaProber) Probe(ctx context.Context, backend storage.Backend, re
 		nil,
 	)
 	if err != nil {
-		if errors.Is(err, gpupool.ErrFallbackRequired) {
+		var jobErr gpupool.JobError
+		if errors.Is(err, gpupool.ErrHelperUnavailable) ||
+			errors.Is(err, gpupool.ErrPoolBusy) ||
+			(errors.As(err, &jobErr) && strings.HasPrefix(jobErr.Code, "unsupported")) {
 			return p.delegateFallback(ctx, backend, relPath, err)
 		}
 		return probe.AssetFacts{}, fmt.Errorf("rust_probe: %s: %w", relPath, err)

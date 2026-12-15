@@ -222,12 +222,12 @@ func TestSchedulerObservableSharedDemandAndSequentialContinuationPriority(t *tes
 			t.Fatalf("canceled coalesced peer err = %v, want context.Canceled", err)
 		}
 
-		// Verify pendingDemand on Asset 2's session is accurately 3 (starter + 2 live peers).
+		// Verify pending producer demand on Asset 2's session is accurately 3 (starter + 2 live peers).
 		sched.mu.RLock()
 		a2Sess := sched.sessions[sessionLaneKey{sessionID: 201, lane: "video"}]
 		gotDemand := 0
-		if a2Sess != nil {
-			gotDemand = a2Sess.pendingDemand
+		if a2Sess != nil && a2Sess.pendingProducer != nil {
+			gotDemand = a2Sess.pendingProducer.demand
 		}
 		sched.mu.RUnlock()
 		if gotDemand != 3 {
@@ -252,7 +252,7 @@ func TestSchedulerObservableSharedDemandAndSequentialContinuationPriority(t *tes
 		}
 	})
 
-	t.Run("contention_drops_to_single_segment_batches", func(t *testing.T) {
+	t.Run("contention_caps_sequential_to_bounded_batch_and_jumps_to_single_segment", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 		defer cancel()
 		cache, err := segcache.NewRingStore(8<<20, "")
@@ -278,7 +278,7 @@ func TestSchedulerObservableSharedDemandAndSequentialContinuationPriority(t *tes
 			MaxPoolSlots:  1,
 			BatchSegments: 4,
 			QueueTimeout:  4 * time.Second,
-				IdleTimeout:   -1,
+			IdleTimeout:   -1,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -287,32 +287,47 @@ func TestSchedulerObservableSharedDemandAndSequentialContinuationPriority(t *tes
 
 		release := holdSchedulerSlot(t, sched)
 
-		done1 := make(chan error, 1)
+		doneSeq := make(chan error, 1)
 		go func() {
 			_, err := sched.FetchSegment(ctx, testSegReq(101, 10, 0, false))
-			done1 <- err
+			doneSeq <- err
 		}()
 		waitForCondition(t, 2*time.Second, "waiter 1", func() bool { return sched.Stats().ForegroundWaiters == 1 })
 
-		done2 := make(chan error, 1)
+		doneJump := make(chan error, 1)
 		go func() {
-			_, err := sched.FetchSegment(ctx, testSegReq(102, 20, 0, false))
-			done2 <- err
+			_, err := sched.FetchSegment(ctx, testSegReq(102, 20, 12, true))
+			doneJump <- err
 		}()
 		waitForCondition(t, 2*time.Second, "waiter 2", func() bool { return sched.Stats().ForegroundWaiters == 2 })
 
+		doneTail := make(chan error, 1)
+		go func() {
+			_, err := sched.FetchSegment(ctx, testSegReq(103, 30, 24, true))
+			doneTail <- err
+		}()
+		waitForCondition(t, 2*time.Second, "waiter 3", func() bool { return sched.Stats().ForegroundWaiters == 3 })
+
 		release()
-		for _, ch := range []chan error{done1, done2} {
+		for _, ch := range []chan error{doneSeq, doneJump, doneTail} {
 			if err := awaitBatchEvent(t, ch); err != nil {
 				t.Fatal(err)
 			}
 		}
+		waitForCondition(t, 2*time.Second, "drain", func() bool {
+			st := sched.Stats()
+			return st.UsedSlots == 0 && st.ActiveStreams == 0
+		})
 
 		mu.Lock()
 		n10 := emittedByID[10]
+		n20 := emittedByID[20]
 		mu.Unlock()
-		if n10 != 1 {
-			t.Fatalf("expected asset 10 to drop to single-segment batch under contention, emitted %d segments", n10)
+		if n10 != contendedSequentialBatchSegments {
+			t.Fatalf("expected sequential asset 10 to cap at %d segments under contention, emitted %d", contendedSequentialBatchSegments, n10)
+		}
+		if n20 != 1 {
+			t.Fatalf("expected jump asset 20 to cap at 1 segment under contention, emitted %d", n20)
 		}
 	})
 }

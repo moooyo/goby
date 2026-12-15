@@ -199,7 +199,11 @@ func isDeterministicInputError(err error) bool {
 }
 
 func isHelperCrashError(err error) bool {
-	if err == nil || errors.Is(err, gpupool.ErrFallbackRequired) || isDeterministicInputError(err) {
+	if err == nil || errors.Is(err, gpupool.ErrPoolBusy) || errors.Is(err, gpupool.ErrHelperUnavailable) || isDeterministicInputError(err) {
+		return false
+	}
+	var jobErr gpupool.JobError
+	if errors.As(err, &jobErr) {
 		return false
 	}
 	if errors.Is(err, io.EOF) ||
@@ -236,7 +240,6 @@ type HelperPoolRunner struct {
 	// Pool when nil or disabled.
 	AudioPool     *gpupool.Pool
 	Hardware      hwspec.HardwareMatrix
-	Fallback      BackendRunner // optional test-only fallback when worker declines a job
 	BatchSegments int           // short-batch size per dispatch; defaults to DefaultRemoteBatchSegments (4), <0 disables batching
 	PoisonTTL     time.Duration // defaults to 5m
 	Now           func() time.Time
@@ -292,15 +295,17 @@ func (r *HelperPoolRunner) BatchSize() int {
 	return DefaultRemoteBatchSegments
 }
 
-// End isolated software jumps at the encoder, rather than waiting for a
-// fragment of the next GOP just to identify the end of the current one.
-// Preserve shorter part windows and leave audio schedules and hardware alone.
-func boundSoftwareJump(p *helperwire.JobStartPayload, seek bool, batch int) {
-	if !seek || batch != 1 || p.Mode != ModeWindowCMAF || p.AudioStreamIndex >= 0 || p.EncodeBackend != hwspec.BackendSoftware || p.GridDurationMS <= 0 {
+// End finite-batch software video windows at the encoder rather than letting
+// the worker encode into the next GOP until Go cancels after observing the
+// batch boundary. Preserve shorter explicit windows and leave audio schedules
+// and hardware pipelines alone.
+func boundSoftwareBatch(p *helperwire.JobStartPayload, batch int) {
+	if batch <= 0 || p.Mode != ModeWindowCMAF || p.AudioStreamIndex >= 0 || p.EncodeBackend != hwspec.BackendSoftware || p.GridDurationMS <= 0 {
 		return
 	}
-	if p.DurationMS <= 0 || p.DurationMS > p.GridDurationMS {
-		p.DurationMS = p.GridDurationMS
+	limitMS := int64(batch) * p.GridDurationMS
+	if p.DurationMS <= 0 || p.DurationMS > limitMS {
+		p.DurationMS = limitMS
 	}
 }
 
@@ -335,18 +340,6 @@ func resolveHelperInput(req SegmentRequest, specInput string) (mode, url string,
 	return "local_file", in, true
 }
 
-func (r *HelperPoolRunner) runFallbackArenaFrames(ctx context.Context, rawReq SegmentRequest, emitPart func(segIndex int, part StreamPart, isFinal bool) error) error {
-	if r != nil && r.Fallback != nil {
-		if ar, ok := r.Fallback.(ArenaBackendRunner); ok {
-			return ar.RunStreamArenaFrames(ctx, rawReq, emitPart)
-		}
-		return r.Fallback.RunStreamFrames(ctx, rawReq, func(segIndex int, hdr mediaframe.Header, payload []byte, isFinal bool) error {
-			return emitPart(segIndex, StreamPart{Header: hdr, Data: payload}, isFinal)
-		})
-	}
-	return errors.New("compute: resident Rust media engine pool is not configured")
-}
-
 // RunStreamFrames executes one continuous local Rust worker transcode stream,
 // preserving verbatim mediaframe.v1 Header metadata on every emitted part.
 func (r *HelperPoolRunner) RunStreamFrames(ctx context.Context, rawReq SegmentRequest, emitPart func(segIndex int, hdr mediaframe.Header, payload []byte, isFinal bool) error) error {
@@ -366,7 +359,7 @@ func (r *HelperPoolRunner) RunStreamFrames(ctx context.Context, rawReq SegmentRe
 func (r *HelperPoolRunner) RunStreamArenaFrames(ctx context.Context, rawReq SegmentRequest, emitPart func(segIndex int, part StreamPart, isFinal bool) error) error {
 	targetPool := r.poolForMode(rawReq.Mode)
 	if r == nil || targetPool == nil || !targetPool.Enabled() {
-		return r.runFallbackArenaFrames(ctx, rawReq, emitPart)
+		return errors.New("compute: resident Rust media engine pool is not configured")
 	}
 	req, err := rawReq.normalized()
 	if err != nil {
@@ -374,7 +367,7 @@ func (r *HelperPoolRunner) RunStreamArenaFrames(ctx context.Context, rawReq Segm
 	}
 	targetPool = r.poolForMode(req.Mode)
 	if targetPool == nil || !targetPool.Enabled() {
-		return r.runFallbackArenaFrames(ctx, rawReq, emitPart)
+		return errors.New("compute: resident Rust media engine pool is not configured")
 	}
 	if r.poison.isPoisoned(req.AssetID, req.MediaRevision, r.poisonNow(), r.poisonTTL()) {
 		return fmt.Errorf("%w: asset %d rev %d blocked by poison-asset circuit breaker after repeated helper crashes",
@@ -420,8 +413,7 @@ func (r *HelperPoolRunner) RunStreamArenaFrames(ctx context.Context, rawReq Segm
 
 	inputMode, inputURL, inputOK := resolveHelperInput(req, specInput)
 	if !inputOK {
-		targetPool.RecordFallback()
-		return r.runFallbackArenaFrames(ctx, rawReq, emitPart)
+		return fmt.Errorf("%w: no usable input for goby-media-worker", ErrUnsupportedInput)
 	}
 
 	startSeg := max(0, req.SegmentIndex)
@@ -438,13 +430,9 @@ func (r *HelperPoolRunner) RunStreamArenaFrames(ctx context.Context, rawReq Segm
 		maxSegs = req.MaxBatchSegments
 	}
 	setActiveBatchSize(ctx, maxSegs)
-	boundSoftwareJump(&basePayload, req.SeekByTime, maxSegs)
+	boundSoftwareBatch(&basePayload, maxSegs)
 
 	if !gpupool.HelperSupportsJob(basePayload, effectiveHW, nil) {
-		targetPool.RecordFallback()
-		if r.Fallback != nil {
-			return r.runFallbackArenaFrames(ctx, rawReq, emitPart)
-		}
 		return fmt.Errorf("%w: goby-media-worker does not support requested transcode pipeline", ErrUnsupportedInput)
 	}
 
@@ -494,14 +482,8 @@ func (r *HelperPoolRunner) RunStreamArenaFrames(ctx context.Context, rawReq Segm
 			r.poison.clear(req.AssetID, req.MediaRevision)
 			return nil
 		}
-		if errors.Is(runErr, gpupool.ErrFallbackRequired) {
-			if r.Fallback == nil && strings.Contains(runErr.Error(), "no idle warm helper") {
-				return fmt.Errorf("%w: %v", ErrPoolBusy, runErr)
-			}
-			if r.Fallback != nil && !emittedAny {
-				return r.runFallbackArenaFrames(ctx, rawReq, emitPart)
-			}
-			return runErr
+		if errors.Is(runErr, gpupool.ErrPoolBusy) {
+			return fmt.Errorf("%w: %v", ErrPoolBusy, runErr)
 		}
 		if ctx.Err() == nil && isHelperCrashError(runErr) {
 			strikes := r.poison.recordCrash(req.AssetID, req.MediaRevision, r.poisonNow(), r.poisonTTL())

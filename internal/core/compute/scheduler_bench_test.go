@@ -266,18 +266,24 @@ func TestSchedulerPendingIndexAndActiveCountInvariants(t *testing.T) {
 
 	sched.mu.RLock()
 	activeFromMap := 0
-	for _, m := range sched.byStream {
-		activeFromMap += len(m)
+	pendingCount := 0
+	for _, entry := range sched.streams {
+		for prod := range entry.producers {
+			if prod.phase == producerRunning {
+				activeFromMap++
+			} else {
+				pendingCount++
+			}
+		}
 	}
-	pendingLen := len(sched.pendingByStream)
 	activeCount := int(sched.activeStreamsCount.Load())
 	sched.mu.RUnlock()
 
-	if pendingLen != 0 {
-		t.Fatalf("pendingByStream leaked %d entries after seeks settled", pendingLen)
+	if pendingCount != 0 {
+		t.Fatalf("streams leaked %d non-running producers after seeks settled", pendingCount)
 	}
 	if activeCount != activeFromMap {
-		t.Fatalf("activeStreamsCount = %d, byStream total = %d", activeCount, activeFromMap)
+		t.Fatalf("activeStreamsCount = %d, streams running total = %d", activeCount, activeFromMap)
 	}
 
 	// Release half the sessions explicitly and verify activeStreamsCount decrements cleanly.
@@ -292,11 +298,10 @@ func TestSchedulerPendingIndexAndActiveCountInvariants(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 	sched.mu.RLock()
-	pendingAfterClose := len(sched.pendingByStream)
-	byStreamAfterClose := len(sched.byStream)
+	streamsAfterClose := len(sched.streams)
 	sched.mu.RUnlock()
-	if pendingAfterClose != 0 || byStreamAfterClose != 0 || sched.activeStreamsCount.Load() != 0 {
-		t.Fatalf("after Close: pendingByStream=%d byStream=%d activeStreamsCount=%d, want all 0",
-			pendingAfterClose, byStreamAfterClose, sched.activeStreamsCount.Load())
+	if streamsAfterClose != 0 || sched.activeStreamsCount.Load() != 0 {
+		t.Fatalf("after Close: streams=%d activeStreamsCount=%d, want all 0",
+			streamsAfterClose, sched.activeStreamsCount.Load())
 	}
 }

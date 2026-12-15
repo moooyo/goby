@@ -300,11 +300,10 @@ func runRustMediaJobsMockHelper() int {
 			default:
 				closeAll()
 				_ = conn.Send(helperwire.Message{
-					Op:         helperwire.OpErr,
-					ID:         msg.ID,
-					Code:       "unsupported",
-					Message:    "unknown job kind",
-					FallbackOK: true,
+					Op:      helperwire.OpErr,
+					ID:      msg.ID,
+					Code:    "unsupported",
+					Message: "unknown job kind",
 				})
 			}
 		}
@@ -468,9 +467,9 @@ func TestRustBuildBIF_EndToEnd(t *testing.T) {
 		t.Fatalf("unexpected MemoryBackend BIF archive: interval=%d frames=%d", archMem.IntervalMS, len(archMem.Frames))
 	}
 
-	// 3. Disabled pool returns ErrFallbackRequired.
-	if _, err := media.RunBuildBIF(ctx, nil, posixBackend, "movie.mp4", 10_000, 320); !errors.Is(err, gpupool.ErrFallbackRequired) {
-		t.Fatalf("expected ErrFallbackRequired for nil pool, got %v", err)
+	// 3. Disabled pool returns ErrHelperUnavailable.
+	if _, err := media.RunBuildBIF(ctx, nil, posixBackend, "movie.mp4", 10_000, 320); !errors.Is(err, gpupool.ErrHelperUnavailable) {
+		t.Fatalf("expected ErrHelperUnavailable for nil pool, got %v", err)
 	}
 }
 

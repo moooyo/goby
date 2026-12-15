@@ -367,6 +367,7 @@ func (a *TranscodeAdapter) BuildSegmentRequest(ctx context.Context, req Transcod
 			wSpec.SourceChroma = v.Chroma
 			wSpec.SourceHDR = classifySourceHDR(v.ColorTransfer, v.DVProfile)
 			wSpec.DVProfile = v.DVProfile
+			wSpec.DVBLCompatID = v.DVBLCompatID
 			wSpec.SourceInterlaced = v.Interlaced
 		}
 		if resolvedSpec != nil && !resolvedSpec.ToneMapSDR &&

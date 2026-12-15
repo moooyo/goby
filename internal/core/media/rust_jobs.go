@@ -283,7 +283,7 @@ func RunExtractSubtitles(
 	extractFonts bool,
 ) ([]ExtractedSub, []ExtractedFont, error) {
 	if pool == nil || !pool.Enabled() {
-		return nil, nil, gpupool.FallbackError{Reason: "background helper pool disabled"}
+		return nil, nil, fmt.Errorf("%w: background helper pool disabled", gpupool.ErrHelperUnavailable)
 	}
 	inFile, rangeURL, cleanup, err := openRustMediaJobInput(ctx, backend, relPath)
 	if err != nil {
@@ -336,7 +336,7 @@ func RunBuildBIF(
 	width int,
 ) ([]byte, error) {
 	if pool == nil || !pool.Enabled() {
-		return nil, gpupool.FallbackError{Reason: "background helper pool disabled"}
+		return nil, fmt.Errorf("%w: background helper pool disabled", gpupool.ErrHelperUnavailable)
 	}
 	if intervalMS <= 0 {
 		intervalMS = DefaultRustBIFIntervalMS
@@ -402,7 +402,7 @@ func RunDetectMarkers(
 	durationMS int64,
 ) ([]DetectedMarker, error) {
 	if pool == nil || !pool.Enabled() {
-		return nil, gpupool.FallbackError{Reason: "background helper pool disabled"}
+		return nil, fmt.Errorf("%w: background helper pool disabled", gpupool.ErrHelperUnavailable)
 	}
 	inFile, rangeURL, cleanup, err := openRustMediaJobInput(ctx, backend, relPath)
 	if err != nil {
@@ -507,7 +507,7 @@ func ResizeImage(
 	format string,
 ) ([]byte, string, error) {
 	if pool == nil || !pool.Enabled() {
-		return nil, "", gpupool.ErrFallbackRequired
+		return nil, "", gpupool.ErrHelperUnavailable
 	}
 	var out bytes.Buffer
 	_, err := pool.RunJobWithFDs(ctx, helperwire.JobKindResizeImage, map[string]any{
@@ -544,7 +544,7 @@ func SubsetFont(
 	outputFormat string,
 ) ([]byte, string, error) {
 	if pool == nil || !pool.Enabled() {
-		return nil, "", gpupool.ErrFallbackRequired
+		return nil, "", gpupool.ErrHelperUnavailable
 	}
 	var out bytes.Buffer
 	rawRes, err := pool.RunJobWithFDs(ctx, helperwire.JobKindSubsetFont, map[string]any{
