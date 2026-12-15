@@ -4,6 +4,7 @@ import type {
   AdminUser,
   HealthResponse,
   InitializeSetupResponse,
+  JobState,
   LibrarySummary,
   LoginResponse,
 } from './api/adminClient';
@@ -71,6 +72,8 @@ export function App() {
   const [healthIssueCount, setHealthIssueCount] = useState(0);
   const [activeJobCount, setActiveJobCount] = useState(0);
   const [paletteLibraries, setPaletteLibraries] = useState<LibrarySummary[]>([]);
+  const [librariesInitialTab, setLibrariesInitialTab] = useState<'libraries' | 'jobs' | 'webhooks' | undefined>(undefined);
+  const [librariesInitialJobFilter, setLibrariesInitialJobFilter] = useState<'' | JobState | undefined>(undefined);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -87,6 +90,10 @@ export function App() {
   }, []);
 
   const handleSelectSection = useCallback((next: AdminSection) => {
+    if (next === 'libraries') {
+      setLibrariesInitialTab(undefined);
+      setLibrariesInitialJobFilter(undefined);
+    }
     setRoute({ section: next });
     const targetHash = formatAdminHash(next);
     if (window.location.hash !== targetHash) {
@@ -395,7 +402,13 @@ export function App() {
       } else if (action.kind === 'metadata_item') {
         handleNavigateToMetadata(action.itemId);
       } else if (action.kind === 'open_failed_jobs') {
-        handleSelectSection('libraries');
+        setLibrariesInitialTab('jobs');
+        setLibrariesInitialJobFilter('failed');
+        setRoute({ section: 'libraries' });
+        const targetHash = formatAdminHash('libraries');
+        if (window.location.hash !== targetHash) {
+          window.location.hash = targetHash;
+        }
       } else if (action.kind === 'scan_library') {
         handleSelectSection('libraries');
         void client
@@ -538,6 +551,8 @@ export function App() {
           <LibrariesPage
             client={client}
             realtimeTick={librariesTick}
+            initialTab={librariesInitialTab}
+            initialJobStateFilter={librariesInitialJobFilter}
             onUnauthorized={handleUnauthorized}
           />
         )}
