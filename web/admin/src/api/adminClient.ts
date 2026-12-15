@@ -57,78 +57,19 @@ import type {
   WebhookIngestResponse,
 } from '../../../shared/generated/adminV1Types.ts';
 
+import type {
+  ItemDetail,
+  ItemSummary,
+  LoginResponse as V1LoginResponse,
+  MediaAsset,
+  MediaStream,
+  MediaVersion,
+} from '../../../shared/nativeSdk.ts';
+
 export { ApiError };
 export type { FetchFn };
-
-export type {
-  ActivePlaybackResponse,
-  ActiveStream,
-  AdminV1OperationId,
-  AdminV1Operations,
-  AdminV1RouteKey,
-  AdminV1Routes,
-  BufferingPolicy,
-  CanonicalMetadata,
-  CodecCap,
-  CreateLibraryInput,
-  CreateUserRequest,
-  EditionState,
-  EditionUpdate,
-  ErrorEnvelope,
-  FilterCap,
-  HardwareMatrix,
-  HealthResponse,
-  InitializeSetupRequest,
-  InitializeSetupResponse,
-  JobsResponse,
-  JobSummary,
-  LibrariesResponse,
-  LibrarySummary,
-  MediaDiagnosticEntry,
-  MediaDiagnosticsReport,
-  MediaDiagnosticsSummary,
-  MediaDuplicateGroup,
-  MediaDuplicateItem,
-  MergeItemsRequest,
-  MergeItemsResult,
-  MetadataCandidate,
-  MetadataDocument,
-  MetadataEntityRef,
-  MetadataOrdering,
-  MetadataProvidersResponse,
-  MetadataSearchResponse,
-  PlaybackDecisionSummary,
-  PlaybackDecisionTrace,
-  PlaybackDiagnosticsResponse,
-  ReimportSidecarsResponse,
-  ReprobeAssetResponse,
-  ReprobeLibraryRequest,
-  ReprobeLibraryResponse,
-  RescrapeItemResponse,
-  ResetPasswordRequest,
-  RotateKeysRequest,
-  RotateKeysResponse,
-  ScanLibraryRequest,
-  ScanLibraryResponse,
-  ScrapeMetadataRequest,
-  SetupStatusResponse,
-  SplitVersionRequest,
-  SplitVersionResult,
-  UnlockMetadataFieldsRequest,
-  UpdateLibraryInput,
-  UpdateMetadataRequest,
-  UpdatePolicyRequest,
-  UserSessionsResponse,
-  UserSessionSummary,
-  UsersResponse,
-  WebhookFileRef,
-  WebhookFolderRef,
-  WebhookIngestRequest,
-  WebhookIngestResponse,
-  WebhookPathRef,
-  WorkerRecord,
-  WorkersResponse,
-} from '../../../shared/generated/adminV1Types.ts';
+export type * from '../../../shared/generated/adminV1Types.ts';
+export type LoginResponse = Omit<V1LoginResponse, 'user'> & { user: AdminUser };
 
 export type AdminUser = User;
 export type UserRole = AdminUser['role'];
@@ -169,100 +110,37 @@ export interface ListJobsOptions {
   kind?: string;
 }
 
-export interface MetadataExportDownload {
-  blob: Blob;
-  filename: string;
-  contentType: string;
+export type CatalogMediaStream = MediaStream;
+
+export type CatalogMediaAsset = Omit<MediaAsset, 'mtime_ns' | 'media_revision'> & {
+  mtime_ns?: number;
+  media_revision?: number;
+};
+
+export interface CatalogMediaVersion extends EditionState, Omit<MediaVersion, 'assets'> {
+  assets?: CatalogMediaAsset[];
 }
 
-export interface LoginResponse {
-  access_token: string;
-  token_type: string;
-  session_id: number;
-  user: AdminUser;
-}
-
-export interface CatalogSearchItem {
-  id: number;
-  library_id: number;
+export type CatalogSearchItem = Omit<ItemSummary, 'kind' | 'sort_title' | 'user_state'> & {
   kind: CanonicalKind;
-  title: string;
   sort_title?: string;
-  original_title?: string;
-  release_year?: number;
-}
+  user_state?: ItemSummary['user_state'];
+};
 
 export interface CatalogSearchResponse {
   items: CatalogSearchItem[];
   total: number;
 }
 
-export interface CatalogMediaStream {
-  asset_id: number;
-  stream_index: number;
-  kind: string;
-  codec: string;
-  profile?: string;
-  bit_depth?: number;
-  chroma?: string;
-  width?: number;
-  height?: number;
-  color_space?: string;
-  color_transfer?: string;
-  dv_profile?: number;
-  channels?: number;
-  channel_layout?: string;
-  language?: string;
-  title?: string;
-  is_default?: boolean;
-  is_forced?: boolean;
-  is_external?: boolean;
-}
-
-export interface CatalogMediaAsset {
-  id: number;
-  version_id: number;
-  part_index: number;
-  library_id: number;
-  rel_path: string;
-  file_size: number;
-  container?: string;
-  duration_ms: number;
-  bitrate_bps: number;
-  status: string;
-  probe_source: string;
-  streams?: CatalogMediaStream[];
-}
-
-export interface CatalogMediaVersion extends EditionState {
-  id: number;
-  item_id: number;
-  label: string;
-  is_default: boolean;
-  assets?: CatalogMediaAsset[];
-}
-
-export interface CatalogItemDetail {
-  id: number;
-  library_id: number;
+export type CatalogItemDetail = Omit<
+  ItemDetail,
+  'kind' | 'sort_title' | 'user_state' | 'versions'
+> & {
   kind: CanonicalKind;
-  title: string;
   sort_title?: string;
-  original_title?: string;
-  release_year?: number;
-  premiere_date?: string;
-  parental_rating?: number;
-  community_rating?: number;
-  duration_ms?: number;
-  poster_blob_key?: string;
-  backdrop_blob_key?: string;
-  poster_url?: string;
-  backdrop_url?: string;
-  artwork_urls?: Record<string, string>;
-  overview?: string;
-  tagline?: string;
+  user_state?: ItemDetail['user_state'];
   versions?: CatalogMediaVersion[];
-}
+};
 
 export const LOCKABLE_METADATA_FIELDS = [
   'title',

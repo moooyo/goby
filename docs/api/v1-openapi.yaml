@@ -1950,30 +1950,6 @@ components:
         reason:
           type: string
           enum: [normal, completed, error, aborted, superseded]
-    WorkerRegisterRequest:
-      type: object
-      required: [worker_id, advertise_url]
-      properties:
-        worker_id:
-          type: string
-        advertise_url:
-          type: string
-        encode_slots:
-          type: integer
-        free_slots:
-          type: integer
-    WorkerHeartbeatRequest:
-      type: object
-      required: [worker_id]
-      properties:
-        worker_id:
-          type: string
-        free_slots:
-          type: integer
-        ewma_load:
-          type: number
-        draining:
-          type: boolean
     Collection:
       type: object
       properties:
@@ -2120,7 +2096,7 @@ components:
       properties:
         type:
           type: string
-          enum: [connected, pong, catalog_changed, playstate_changed, session_revoked, live_sessions_changed, workers_changed, jobs_changed]
+          enum: [connected, catalog_changed, playstate_changed, session_revoked, live_sessions_changed, jobs_changed]
         timestamp_ms:
           type: integer
           format: int64

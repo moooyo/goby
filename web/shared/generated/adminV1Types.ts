@@ -165,13 +165,6 @@ export interface JobsResponse {
   total: number;
 }
 
-export interface BufferingPolicy {
-  /** When disabled, enforce one video download per playback. */
-  enabled: boolean;
-  /** Maximum downloads per playback when enabled. Retained while disabled. */
-  max_parallel_downloads: number;
-}
-
 export interface ActiveStream {
   playback_id?: string;
   state?: 'planned' | 'presenting' | 'paused' | 'seeking' | 'recovering' | 'terminal';
@@ -242,48 +235,6 @@ export interface PlaybackDecisionTrace {
 export interface PlaybackDiagnosticsResponse {
   summary: PlaybackDecisionSummary;
   recent: PlaybackDecisionTrace[];
-}
-
-export interface CodecCap {
-  codec: string;
-  profiles?: string[];
-  max_bit_depth: number;
-  chroma?: string[];
-}
-
-export interface FilterCap {
-  scale_vaapi: boolean;
-  deinterlace_vaapi: boolean;
-  vulkan_libplacebo: boolean;
-  vulkan_yadif: boolean;
-  vaapi_vulkan_reverse_hwmap?: boolean;
-  scale_cuda?: boolean;
-  scale_qsv?: boolean;
-}
-
-export interface HardwareMatrix {
-  backend: string;
-  device_path?: string;
-  vendor?: string;
-  decode?: CodecCap[];
-  encode?: CodecCap[];
-  filters: FilterCap;
-}
-
-export interface WorkerRecord {
-  worker_id: string;
-  advertise_url: string;
-  capabilities: HardwareMatrix;
-  encode_slots: number;
-  free_slots: number;
-  ewma_load: number;
-  draining: boolean;
-  last_heartbeat_at: string;
-}
-
-export interface WorkersResponse {
-  workers: WorkerRecord[];
-  total: number;
 }
 
 export interface MetadataOrdering {
@@ -438,18 +389,6 @@ export interface WebhookIngestResponse {
   jobs_enqueued: number;
   prefixes: string[];
   library_id: number;
-}
-
-export interface RotateKeysRequest {
-  ticket_keys?: string;
-  worker_keys?: string;
-}
-
-export interface RotateKeysResponse {
-  ticket_active_epoch: number;
-  ticket_key_count: number;
-  worker_active_epoch: number;
-  worker_key_count: number;
 }
 
 export interface MediaDiagnosticsSummary {
