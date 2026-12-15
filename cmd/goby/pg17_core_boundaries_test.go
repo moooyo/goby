@@ -25,7 +25,7 @@ func TestPG17CoreBoundaries(t *testing.T) {
 	}
 	t.Run("export takeover", func(t *testing.T) {
 		q := jobs.NewPGQueue(db)
-		kind := jobs.KindMetadataExport
+		kind := jobs.KindMetadataScrape
 		id, ok, err := q.Enqueue(ctx, jobs.EnqueueRequest{Kind: kind, ResourceKey: "export", Payload: map[string]int{"library_id": 1}, MaxAttempts: 3})
 		if err != nil || !ok {
 			t.Fatal(err)

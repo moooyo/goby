@@ -16,8 +16,6 @@ import type {
   CreateLibraryInput,
   CreateUserRequest,
   ErrorEnvelope,
-  ExportLibraryMetadataRequest,
-  ExportLibraryMetadataResponse,
   FilterCap,
   HardwareMatrix,
   HealthResponse,
@@ -89,8 +87,6 @@ export type {
   CreateLibraryInput,
   CreateUserRequest,
   ErrorEnvelope,
-  ExportLibraryMetadataRequest,
-  ExportLibraryMetadataResponse,
   FilterCap,
   HardwareMatrix,
   HealthResponse,
@@ -166,7 +162,7 @@ export type MergeItemsResponse = MergeItemsResult;
 export type SplitVersionResponse = SplitVersionResult;
 export type CanonicalKind = Exclude<CanonicalMetadata['kind'], ''>;
 export type MetadataFormat = NonNullable<
-  AdminV1Operations['exportItemMetadata']['queryParams']['format']
+  AdminV1Operations['importItemMetadata']['queryParams']['format']
 >;
 export type ArtworkSlot = AdminV1Operations['uploadItemArtwork']['pathParams']['slot'];
 export type MediaDiagnosticsCategory = MediaDiagnosticsReport['category'];
@@ -556,42 +552,6 @@ export class AdminClient {
     return this.requestJson<JobsResponse>('GET', `/admin/v1/jobs?${params.toString()}`);
   }
 
-  async exportLibraryMetadata(
-    libraryId: number,
-    req: ExportLibraryMetadataRequest = {},
-  ): Promise<ExportLibraryMetadataResponse> {
-    const payload: ExportLibraryMetadataRequest = {};
-    if (req.codec) {
-      payload.codec = req.codec;
-    }
-    return this.requestJson<ExportLibraryMetadataResponse>(
-      'POST',
-      `/admin/v1/libraries/${encodeId(libraryId)}/metadata/export`,
-      payload,
-    );
-  }
-
-  async downloadMetadataExport(blobKey: string): Promise<MetadataExportDownload> {
-    const trimmed = blobKey.trim();
-    if (!trimmed) {
-      throw new AdminApiError(400, 'invalid_request', 'Export blobKey is required.');
-    }
-    const resp = await this.rawFetch(
-      'GET',
-      `/admin/v1/metadata/exports/${encodeURIComponent(trimmed)}`,
-      { Accept: 'application/gzip, application/octet-stream' },
-      undefined,
-      true,
-    );
-    const contentType = resp.headers.get('Content-Type') ?? 'application/gzip';
-    const disposition = resp.headers.get('Content-Disposition') ?? '';
-    const match = /filename\*?=(?:UTF-8''|"?)([^";]+)/i.exec(disposition);
-    const fallbackName = `goby-metadata-export-${trimmed.slice(0, 12)}.tar.gz`;
-    const filename = match?.[1] ? match[1].replace(/^"+|"+$/g, '').trim() || fallbackName : fallbackName;
-    const blob = await resp.blob();
-    return { blob, filename, contentType };
-  }
-
   async listActivePlayback(): Promise<ActivePlaybackResponse> {
     return this.requestJson<ActivePlaybackResponse>('GET', '/admin/v1/playback/active');
   }
@@ -664,23 +624,6 @@ export class AdminClient {
       true,
     );
     return (await resp.json()) as MetadataDocument;
-  }
-
-  async exportItemMetadata(
-    itemId: number,
-    format: MetadataFormat = 'goby',
-  ): Promise<{ contentType: string; body: string }> {
-    const resp = await this.rawFetch(
-      'GET',
-      `/admin/v1/items/${encodeId(itemId)}/metadata/export?format=${encodeURIComponent(format)}`,
-      { Accept: format === 'emby_nfo' ? 'application/xml, text/plain' : 'application/json, text/plain' },
-      undefined,
-      true,
-    );
-    return {
-      contentType: resp.headers.get('Content-Type') ?? 'text/plain; charset=utf-8',
-      body: await resp.text(),
-    };
   }
 
   async listMetadataProviders(): Promise<MetadataProvidersResponse> {

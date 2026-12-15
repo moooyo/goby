@@ -18,7 +18,6 @@ export const ITEM_KINDS: ReadonlyArray<CanonicalKind> = [
 ];
 
 export const CODEC_FORMATS: ReadonlyArray<{ id: MetadataFormat; label: string; ext: string }> = [
-  { id: 'goby', label: 'Goby Canonical JSON (goby.meta.v1)', ext: '.goby.json' },
   { id: 'emby_nfo', label: 'NFO XML Codec (emby_nfo)', ext: '.nfo' },
   { id: 'plex', label: 'Plex Metadata Codec (plex)', ext: '.plex.json' },
 ];

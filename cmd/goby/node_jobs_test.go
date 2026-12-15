@@ -1,13 +1,10 @@
 package main
 
 import (
-	"archive/tar"
 	"bytes"
-	"compress/gzip"
 	"context"
 	"encoding/binary"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -32,7 +29,6 @@ import (
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
-	"github.com/moooyo/goby/internal/kernel/metacodec"
 	"github.com/moooyo/goby/internal/kernel/probe"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
@@ -848,128 +844,6 @@ func TestBuildMediaIndexJobOnMissSelfHealBlobGCAndColdNode(t *testing.T) {
 	}
 }
 
-func TestMetadataExportJobStreamsIntoBlobStoreAndUpdatesJobPayload(t *testing.T) {
-	ctx := context.Background()
-	metaRepo := metadata.NewMemoryRepository()
-	const libID int64 = 7
-	for i := int64(1); i <= 5; i++ {
-		metaRepo.SetItemLibrary(i*10, libID)
-		if _, err := metaRepo.Save(ctx, i*10, metacodec.CanonicalMetadata{
-			Format:      metacodec.FormatTag,
-			Version:     metacodec.FormatVersion,
-			Kind:        metacodec.KindMovie,
-			Title:       fmt.Sprintf("Exported Movie %d", i),
-			ReleaseYear: 2024,
-		}, nil); err != nil {
-			t.Fatalf("metaRepo.Save(%d): %v", i, err)
-		}
-	}
-
-	blobStore := blob.NewMemoryStore()
-	evBus := bus.NewMemoryBus("export-node")
-	defer func() { _ = evBus.Close() }()
-	jobQueue := jobs.NewMemoryQueue()
-
-	node, err := NewNode(Config{
-		NodeID:       "export-node",
-		TicketSecret: "test-ticket-secret-0123456789abcdef",
-	}, Dependencies{
-		Bus:          evBus,
-		Blobs:        blobStore,
-		MetadataRepo: metaRepo,
-		JobQueue:     jobQueue,
-		JobsConfig: jobs.RunnerConfig{
-			Concurrency:      1,
-			LeaseDuration:    5 * time.Second,
-			FallbackInterval: 10 * time.Millisecond,
-		},
-	})
-	if err != nil {
-		t.Fatalf("NewNode: %v", err)
-	}
-
-	runCtx, cancel := context.WithCancel(ctx)
-	node.jobsRunner.Start(runCtx)
-	defer func() {
-		cancel()
-		node.jobsRunner.Stop()
-	}()
-
-	jobID, inserted, err := node.jobsRunner.Enqueue(ctx, jobs.EnqueueRequest{
-		Kind:        jobs.KindMetadataExport,
-		ResourceKey: "library:7:codec:goby",
-		Payload:     handlers.MetadataExportPayload{LibraryID: libID, Codec: "goby"},
-	})
-	if err != nil || !inserted || jobID <= 0 {
-		t.Fatalf("Enqueue metadata_export: id=%d inserted=%v err=%v", jobID, inserted, err)
-	}
-
-	var doneJob *jobs.Job
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		list, err := jobQueue.ListRecent(ctx, 10, jobs.StateDone, jobs.KindMetadataExport)
-		if err == nil && len(list) == 1 && list[0].ID == jobID {
-			j := list[0]
-			doneJob = &j
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-	if doneJob == nil {
-		t.Fatal("timed out waiting for metadata_export job to complete")
-	}
-
-	var resPayload handlers.MetadataExportPayload
-	if err := json.Unmarshal(doneJob.Payload, &resPayload); err != nil {
-		t.Fatalf("unmarshal completed job payload: %v", err)
-	}
-	if !blob.IsValidKey(resPayload.BlobKey) || resPayload.SizeBytes <= 0 || resPayload.Codec != "goby" {
-		t.Fatalf("unexpected completed export payload: %+v", resPayload)
-	}
-
-	// Verify the stored blob is a valid .tar.gz containing manifest.json + 5 item docs.
-	rc, size, err := blobStore.Get(ctx, resPayload.BlobKey)
-	if err != nil {
-		t.Fatalf("blobs.Get(%s): %v", resPayload.BlobKey, err)
-	}
-	defer func() { _ = rc.Close() }()
-	if size != resPayload.SizeBytes {
-		t.Fatalf("blob size = %d, payload size = %d", size, resPayload.SizeBytes)
-	}
-
-	gzr, err := gzip.NewReader(rc)
-	if err != nil {
-		t.Fatalf("gzip.NewReader: %v", err)
-	}
-	defer func() { _ = gzr.Close() }()
-
-	tr := tar.NewReader(gzr)
-	entries := make(map[string][]byte)
-	for {
-		hdr, err := tr.Next()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			t.Fatalf("tar.Next: %v", err)
-		}
-		data, err := io.ReadAll(tr)
-		if err != nil {
-			t.Fatalf("read tar entry %q: %v", hdr.Name, err)
-		}
-		entries[hdr.Name] = data
-	}
-	if len(entries) != 6 {
-		t.Fatalf("archive entry count = %d, want 6 (manifest + 5 items)", len(entries))
-	}
-	var manifest metadata.ArchiveManifest
-	if err := json.Unmarshal(entries["manifest.json"], &manifest); err != nil {
-		t.Fatalf("unmarshal manifest: %v", err)
-	}
-	if manifest.ItemCount != 5 || manifest.LibraryID != libID || manifest.Codec != "goby" {
-		t.Fatalf("unexpected archive manifest: %+v", manifest)
-	}
-}
 
 func TestMediaAnalysisJobGeneratesBIFAndChapterMarkers(t *testing.T) {
 	ctx := context.Background()

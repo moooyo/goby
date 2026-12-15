@@ -38,16 +38,12 @@ func (h SidecarHints) hasHints() bool {
 	return h.Known || len(h.MetadataPaths) > 0 || len(h.PosterPaths) > 0 || len(h.BackdropPaths) > 0
 }
 
-func sidecarCodecForPath(relPath string) string {
-	lower := strings.ToLower(strings.TrimSpace(relPath))
-	if strings.HasSuffix(lower, ".goby.json") {
-		return "goby"
-	}
+func sidecarCodecForPath(_ string) string {
 	return "emby_nfo"
 }
 
-// ImportSidecar discovers adjacent metadata (.goby.json preferred over .nfo)
-// and artwork (poster/backdrop) files strictly read-only from backend.
+// ImportSidecar discovers adjacent .nfo metadata and artwork (poster/backdrop)
+// files strictly read-only from backend.
 // Artwork bytes are validated via magic-header inspection and committed to
 // blob.Store before persisting their SHA-256 blob keys into Repository.
 func (s *Service) ImportSidecar(
@@ -157,8 +153,6 @@ func (s *Service) ImportSidecarWithHints(
 		stem := strings.TrimSuffix(cleanPath, ext)
 
 		metaCandidates := []sidecarMetadataCandidate{
-			{relPath: stem + ".goby.json", codecName: "goby"},
-			{relPath: joinRel(dir, "metadata.goby.json"), codecName: "goby"},
 			{relPath: stem + ".nfo", codecName: "emby_nfo"},
 			{relPath: joinRel(dir, "movie.nfo"), codecName: "emby_nfo"},
 			{relPath: joinRel(dir, "tvshow.nfo"), codecName: "emby_nfo"},

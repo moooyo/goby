@@ -2,7 +2,6 @@ import { Fragment, useMemo, useState } from 'react';
 import type { BackgroundJob, JobState } from '../../api/adminClient';
 import {
   collectAvailableJobKinds,
-  extractExportBlobKey,
   formatJobTimestamp,
   JOB_STATES,
   jobStateBadgeClass,
@@ -21,9 +20,7 @@ export interface BackgroundJobsPanelProps {
   onJobStateFilterChange: (next: '' | JobState) => void;
   jobKindFilter: string;
   onJobKindFilterChange: (next: string) => void;
-  busyActionKeys: ReadonlySet<string>;
   onRefreshJobs: () => void;
-  onDownloadExportArchive: (job: BackgroundJob, blobKey: string) => void;
 }
 
 export function BackgroundJobsPanel({
@@ -38,9 +35,7 @@ export function BackgroundJobsPanel({
   onJobStateFilterChange,
   jobKindFilter,
   onJobKindFilterChange,
-  busyActionKeys,
   onRefreshJobs,
-  onDownloadExportArchive,
 }: BackgroundJobsPanelProps) {
   const [expandedErrorJobId, setExpandedErrorJobId] = useState<number | null>(null);
 
@@ -139,10 +134,8 @@ export function BackgroundJobsPanel({
             <tbody>
               {jobs.map((job) => {
                 const payloadParts = summarizeJobPayload(job.payload);
-                const exportBlobKey = extractExportBlobKey(job);
                 const hasError = Boolean(job.last_error && job.last_error.trim().length > 0);
                 const errorExpanded = expandedErrorJobId === job.id;
-                const downloading = busyActionKeys.has(`download:${job.id}`);
 
                 return (
                   <Fragment key={job.id}>
@@ -172,16 +165,6 @@ export function BackgroundJobsPanel({
                       <td className="mono">{formatJobTimestamp(job.updated_at)}</td>
                       <td>
                         <div className="action-row">
-                          {exportBlobKey && (
-                            <button
-                              type="button"
-                              className="btn btn-primary btn-sm"
-                              disabled={downloading}
-                              onClick={() => onDownloadExportArchive(job, exportBlobKey)}
-                            >
-                              {downloading ? 'Downloading...' : 'Download Archive'}
-                            </button>
-                          )}
                           {hasError && (
                             <button
                               type="button"
@@ -194,7 +177,7 @@ export function BackgroundJobsPanel({
                               {errorExpanded ? 'Hide Error' : 'Inspect Error'}
                             </button>
                           )}
-                          {!exportBlobKey && !hasError && <span className="muted-mono">—</span>}
+                          {!hasError && <span className="muted-mono">—</span>}
                         </div>
                         {hasError && !errorExpanded && (
                           <div className="job-error-preview" title={job.last_error}>

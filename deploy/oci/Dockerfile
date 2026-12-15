@@ -1,12 +1,12 @@
 # syntax=docker/dockerfile:1.7
-# Hardened rootless multi-arch (amd64 + arm64) OCI image for the Goby homogeneous server (RFC v3.0).
-# Bundles embedded web/player (/) and web/admin (/admin/) SPAs via -tags embed_ui.
+# Hardened rootless multi-arch (amd64 + arm64) OCI image for the single-instance Goby server.
+# Bundles embedded web/player (/) and web/admin (/admin/) SPAs via -tags embed_ui,
+# alongside goby-media-worker (--profile gpu|cpu|font) and goby-search (Tantivy).
 # Multi-target runtime:
 #   - runtime-slim (default `runtime`): lean image without Mesa/LLVM GPU drivers (~300 MB smaller),
 #     including `libvulkan1` (~150 KB loader) so NVIDIA container runtime
 #     (`NVIDIA_DRIVER_CAPABILITIES=compute,video,utility,graphics`) can load the host Vulkan ICD
-#     for `libplacebo` HDR/DoVi tone-mapping without installing Mesa/AMD drivers. Ideal for
-#     Direct Play/Remux, remote goby-worker pools, or NVIDIA hosts.
+#     for `libplacebo` HDR/DoVi tone-mapping without installing Mesa/AMD drivers.
 #   - runtime-gpu: adds Mesa VA-API / Vulkan (`libplacebo`) drivers for local AMD/Intel hardware
 #     transcoding and 4K HDR tone-mapping. Pass `--build-arg ENABLE_INTEL_QSV=1` on amd64 to
 #     install `intel-media-va-driver`, `libvpl2`, and `libmfx-gen1.2` for Intel Quick Sync / Arc.
@@ -75,10 +75,8 @@ COPY cmd/goby-gpu-helper ./cmd/goby-gpu-helper
 COPY cmd/goby-search ./cmd/goby-search
 RUN mkdir -p /out \
     && (cd cmd/goby-gpu-helper \
-        && cargo build --release --locked --bin goby-gpu-helper --bin goby-cpu-helper --bin goby-font-helper \
-        && cp target/release/goby-gpu-helper /out/goby-gpu-helper \
-        && cp target/release/goby-cpu-helper /out/goby-cpu-helper \
-        && cp target/release/goby-font-helper /out/goby-font-helper) \
+        && cargo build --release --bin goby-media-worker \
+        && cp target/release/goby-media-worker /out/goby-media-worker) \
     && (cd cmd/goby-search \
         && cargo build --release --locked \
         && cp target/release/goby-search /out/goby-search)
@@ -102,9 +100,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && install -d -o 10001 -g 10001 /var/cache/goby-gpu \
     && chown -R 10001:10001 /var/lib/goby /var/cache/goby
 COPY --from=builder /out/goby /usr/local/bin/goby
-COPY --from=helper-builder /out/goby-gpu-helper /usr/local/bin/goby-gpu-helper
-COPY --from=helper-builder /out/goby-cpu-helper /usr/local/bin/goby-cpu-helper
-COPY --from=helper-builder /out/goby-font-helper /usr/local/bin/goby-font-helper
+COPY --from=helper-builder /out/goby-media-worker /usr/local/bin/goby-media-worker
 COPY --from=helper-builder /out/goby-search /usr/local/bin/goby-search
 ENV XDG_CACHE_HOME=/tmp
 USER 10001:10001

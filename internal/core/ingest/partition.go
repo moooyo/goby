@@ -226,36 +226,32 @@ func joinDirChild(dir, name string) string {
 }
 
 var (
-	parentSharedFilenames = []string{"tvshow.nfo", "series.goby.json"}
-	seriesMetaFilenames   = []string{"tvshow.nfo", "series.goby.json", "metadata.goby.json"}
+	parentSharedFilenames = []string{"tvshow.nfo"}
+	seriesMetaFilenames   = []string{"tvshow.nfo"}
 	seriesArtStems        = []string{"poster", "folder", "backdrop", "fanart"}
 	artworkExts           = []string{".jpg", ".jpeg", ".png", ".webp"}
 )
 
 type partitionRunState struct {
-	scanner          *Scanner
-	target           LibraryTarget
-	cleanPrefix      string
-	cursor           *pagedExistingCursor
-	libraryWasEmpty  bool
-	resumed          bool
-	canMarkMissing   bool
-	tracksJobs       bool
-	relocRepo        RelocationRepository
-	scopedRepo       ScopedAssetRepository
-	checkpointRepo   ScanCheckpointRepository
-	stats            *ScanStats
-	touchedItemIDs   *touchedItemSet
-	relocatedOld     map[string]struct{}
-	enqueuedParents  map[string]struct{}
-	missingCands     missingPaths
-	openStack        []*dirBuffer
-	readyDirs        []*dirBuffer
-	readyMediaCount  int
-	totalBuffered    int
-	lastWalkedPath   string
-	lastSavedCursor  string
-	unchangedSinceCP int
+	scanner         *Scanner
+	target          LibraryTarget
+	cleanPrefix     string
+	cursor          *pagedExistingCursor
+	libraryWasEmpty bool
+	canMarkMissing  bool
+	tracksJobs      bool
+	relocRepo       RelocationRepository
+	scopedRepo      ScopedAssetRepository
+	stats           *ScanStats
+	touchedItemIDs  *touchedItemSet
+	relocatedOld    map[string]struct{}
+	enqueuedParents map[string]struct{}
+	missingCands    missingPaths
+	openStack       []*dirBuffer
+	readyDirs       []*dirBuffer
+	readyMediaCount int
+	totalBuffered   int
+	lastWalkedPath  string
 
 	parentSharedCache map[string][]bufferedSidecar
 	seriesSharedCache map[string][]bufferedSidecar
@@ -491,15 +487,6 @@ func addBufferedSidecar(idx *sidecarIndex, seen map[string]struct{}, sc buffered
 	}
 }
 
-func (p *partitionRunState) canAdvanceCheckpoint() bool {
-	for _, d := range p.openStack {
-		if d.mediaCount > 0 || len(d.sidecars) > 0 || len(d.closedSeasonChildren) > 0 {
-			return false
-		}
-	}
-	return true
-}
-
 func (p *partitionRunState) flushReady(ctx context.Context, isEOF bool) error {
 	if len(p.readyDirs) == 0 {
 		return nil
@@ -597,7 +584,6 @@ func (p *partitionRunState) flushReady(ctx context.Context, isEOF bool) error {
 		clear(p.enqueuedParents)
 	}
 
-	var partMutated bool
 	if totalMedia > 0 {
 		var changedTasks []probeTask
 		if totalChanged > 0 {
@@ -638,11 +624,11 @@ func (p *partitionRunState) flushReady(ctx context.Context, isEOF bool) error {
 		if err != nil {
 			return err
 		}
-		partMutated = mutated
+		_ = mutated
 		p.stats.Partitions++
 	}
 
-	// Release partition buffers before saving the checkpoint cursor.
+	// Release partition buffers.
 	p.totalBuffered -= totalMedia
 	if p.totalBuffered < 0 {
 		p.totalBuffered = 0
@@ -650,18 +636,8 @@ func (p *partitionRunState) flushReady(ctx context.Context, isEOF bool) error {
 	clear(p.readyDirs)
 	p.readyDirs = p.readyDirs[:0]
 	p.readyMediaCount = 0
-
-	// Persist safe checkpoint cursor between committed partitions on full scans.
-	if !isEOF && p.stats.Errors == 0 && p.cleanPrefix == "" && p.checkpointRepo != nil && maxFlushedPath != "" && maxFlushedPath > p.lastSavedCursor {
-		if p.canAdvanceCheckpoint() && (partMutated || p.resumed || p.unchangedSinceCP >= unchangedCheckpointStride) {
-			if err := p.checkpointRepo.SaveScanCursor(ctx, p.target.LibraryID, maxFlushedPath); err != nil {
-				return fmt.Errorf("ingest: save scan cursor for library %d: %w", p.target.LibraryID, err)
-			}
-			p.lastSavedCursor = maxFlushedPath
-			p.stats.ResumeCursor = maxFlushedPath
-			p.unchangedSinceCP = 0
-		}
-	}
+	_ = maxFlushedPath
+	_ = isEOF
 
 	return nil
 }
@@ -1123,31 +1099,11 @@ func (s *Scanner) scanLibraryPartitioned(
 	sharedRelocatedOld map[string]struct{},
 	publishEvents bool,
 ) error {
-	cpRepo, hasCheckpoint := s.repo.(ScanCheckpointRepository)
 	relocRepo, _ := s.repo.(RelocationRepository)
 	scopedRepo, _ := s.repo.(ScopedAssetRepository)
 	_, tracksJobs := s.repo.(JobSyncRepository)
 
-	resumeCursor := ""
-	if cleanPrefix == "" && hasCheckpoint {
-		if target.ResetCursor {
-			if err := cpRepo.SaveScanCursor(ctx, target.LibraryID, ""); err != nil {
-				return fmt.Errorf("ingest: reset scan cursor for library %d: %w", target.LibraryID, err)
-			}
-		} else {
-			saved, err := cpRepo.LoadScanCursor(ctx, target.LibraryID)
-			if err != nil {
-				return fmt.Errorf("ingest: load scan cursor for library %d: %w", target.LibraryID, err)
-			}
-			resumeCursor = normalizeRelPath(saved)
-		}
-	}
-
-	resumed := resumeCursor != ""
-	stats.Resumed = resumed
-	stats.ResumeCursor = resumeCursor
-
-	cursor := newPagedExistingCursor(s.repo, target.LibraryID, cleanPrefix, resumeCursor, s.cfg.DBPageSize)
+	cursor := newPagedExistingCursor(s.repo, target.LibraryID, cleanPrefix, "", s.cfg.DBPageSize)
 	libraryWasEmpty, err := cursor.isEmptyLibrary(ctx)
 	if err != nil {
 		return fmt.Errorf("ingest: load existing assets for library %d: %w", target.LibraryID, err)
@@ -1165,17 +1121,14 @@ func (s *Scanner) scanLibraryPartitioned(
 		cleanPrefix:       cleanPrefix,
 		cursor:            cursor,
 		libraryWasEmpty:   libraryWasEmpty,
-		resumed:           resumed,
-		canMarkMissing:    cleanPrefix == "" && !resumed,
+		canMarkMissing:    cleanPrefix == "",
 		tracksJobs:        tracksJobs,
 		relocRepo:         relocRepo,
 		scopedRepo:        scopedRepo,
-		checkpointRepo:    cpRepo,
 		stats:             stats,
 		touchedItemIDs:    &touchedItemIDs,
 		relocatedOld:      relocatedOld,
 		enqueuedParents:   make(map[string]struct{}),
-		lastSavedCursor:   resumeCursor,
 		parentSharedCache: make(map[string][]bufferedSidecar),
 		seriesSharedCache: make(map[string][]bufferedSidecar),
 		seasonPosterCache: make(map[string]map[int][]bufferedSidecar),
@@ -1220,7 +1173,6 @@ func (s *Scanner) scanLibraryPartitioned(
 				needsJobRecovery := s.queue != nil && tracksJobs && prev.JobsRevision < prev.MediaRevision
 				if !needsJobRecovery {
 					stats.UnchangedSkipped++
-					state.unchangedSinceCP++
 					if s.queue != nil {
 						dbuf.unchanged = append(dbuf.unchanged, prev)
 					}
@@ -1280,33 +1232,8 @@ func (s *Scanner) scanLibraryPartitioned(
 		return nil
 	}
 
-	// Phase 1: Walk storage. When resuming from a persisted checkpoint cursor,
-	// use Backend.Walk(ctx, "", resumeCursor, ...) so POSIX/S3/Memory backends
-	// prune/skip already-committed partitions before the cursor.
-	if resumed {
-		walkCursor := resumeCursor
-		for {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			page, err := target.Backend.Walk(ctx, "", walkCursor, s.cfg.WalkPageSize)
-			if err != nil {
-				return fmt.Errorf("ingest: walk library %d: %w", target.LibraryID, err)
-			}
-			for _, entry := range page.Entries {
-				if err := visitEntry(entry); err != nil {
-					return err
-				}
-			}
-			if page.Done || page.NextCursor == "" {
-				break
-			}
-			if page.NextCursor <= walkCursor {
-				return fmt.Errorf("ingest: non-advancing walk cursor %q after %q", page.NextCursor, walkCursor)
-			}
-			walkCursor = page.NextCursor
-		}
-	} else if fsw, ok := target.Backend.(storage.FilteredStreamWalker); ok {
+	// Phase 1: Walk storage using the fastest streaming walker available.
+	if fsw, ok := target.Backend.(storage.FilteredStreamWalker); ok {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -1378,14 +1305,6 @@ func (s *Scanner) scanLibraryPartitioned(
 		}
 		stats.CompleteEnumeration = true
 	}
-
-	// Clear persisted checkpoint once the pass reaches EOF cleanly.
-	if cleanPrefix == "" && hasCheckpoint && (resumed || state.lastSavedCursor != "") {
-		if err := cpRepo.SaveScanCursor(ctx, target.LibraryID, ""); err != nil {
-			return fmt.Errorf("ingest: clear scan cursor for library %d: %w", target.LibraryID, err)
-		}
-	}
-	stats.ResumeCursor = ""
 
 	if publishEvents {
 		s.finalizeScanStatsAndNotify(ctx, target.LibraryID, stats, &touchedItemIDs)

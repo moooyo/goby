@@ -338,8 +338,16 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	scanner := ingest.NewScanner(deps.IngestRepo, jobQueue, eventBus, mediaProber, ingest.ScannerConfig{})
 
 	jobsCfg := deps.JobsConfig
-	governor := obs.NewGovernor(deps.Pools, jobsCfg.ClaimLimit)
-	jobsCfg.ClaimLimit = governor.Limit
+	priorClaimLimit := jobsCfg.ClaimLimit
+	jobsCfg.ClaimLimit = func(maxJobs int) int {
+		if scheduler.PlaybackPressure() {
+			return 0
+		}
+		if priorClaimLimit != nil {
+			return priorClaimLimit(maxJobs)
+		}
+		return maxJobs
+	}
 	if jobsCfg.NodeID == "" {
 		jobsCfg.NodeID = cfg.NodeID
 	}
@@ -442,7 +450,6 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		Jobs:            jobsRunner,
 		JobsQueue:       jobQueue,
 		Metadata:        adminapi.NewMetadataAdmin(metadataSvc),
-		ExportBlobs:     blobs,
 		IdentityGraph:   adminapi.NewIdentityGraphAdmin(catalogSvc),
 		Libraries:       deps.LibraryAdmin,
 		OnLibraryDeleted: func(libraryID int64) {
@@ -498,7 +505,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		Identity:       identitySvc,
 		Admin:          adminAPIHandler.Routes(),
 		APIV1:          apiV1Handler.Routes(),
-		Media:          governor.Media(mediaPlaneSvc.Handler()),
+		Media:          mediaPlaneSvc.Handler(),
 		Emby:           embyHandler,
 		HTTPStats:      httpStats,
 		Logger:         logger,

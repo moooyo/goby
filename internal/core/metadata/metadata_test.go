@@ -15,7 +15,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/moooyo/goby/internal/kernel/metacodec"
 	"github.com/moooyo/goby/internal/platform/blob"
@@ -170,25 +169,17 @@ func TestImportSidecarNFOAndArtwork(t *testing.T) {
 	}
 }
 
-func TestImportSidecarPrefersGobyJSONAndRejectsBadImage(t *testing.T) {
+func TestImportSidecarUsesNFOAndRejectsBadImage(t *testing.T) {
 	ctx := context.Background()
 	repo := NewMemoryRepository()
 	blobs := blob.NewMemoryStore()
 	svc := NewService(repo, blobs, nil)
 
-	gobyJSON := `{
-  "format": "goby.meta.v1",
-  "version": 1,
-  "kind": "movie",
-  "title": "Preferred Goby Title",
-  "release_year": 2024
-}`
 	nfo := `<movie><title>Fallback NFO Title</title><year>2020</year></movie>`
 
 	backend, err := storage.NewMemoryBackendFromMap(map[string][]byte{
-		"Movies/Demo/Demo.mkv":       []byte("mkv"),
-		"Movies/Demo/Demo.goby.json": []byte(gobyJSON),
-		"Movies/Demo/Demo.nfo":       []byte(nfo),
+		"Movies/Demo/Demo.mkv": []byte("mkv"),
+		"Movies/Demo/Demo.nfo": []byte(nfo),
 	})
 	if err != nil {
 		t.Fatalf("NewMemoryBackendFromMap: %v", err)
@@ -198,8 +189,8 @@ func TestImportSidecarPrefersGobyJSONAndRejectsBadImage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ImportSidecar: %v", err)
 	}
-	if stored.Canonical.Title != "Preferred Goby Title" || stored.Canonical.ReleaseYear != 2024 {
-		t.Fatalf("expected .goby.json precedence over .nfo, got %+v", stored.Canonical)
+	if stored.Canonical.Title != "Fallback NFO Title" || stored.Canonical.ReleaseYear != 2020 {
+		t.Fatalf("expected .nfo sidecar import, got %+v", stored.Canonical)
 	}
 
 	// Corrupted poster.jpg should fail magic-header validation with zero blobs stored.
@@ -338,147 +329,6 @@ func TestManualEditLocksPreservedAcrossImportsAndUnlock(t *testing.T) {
 	}
 }
 
-func TestExportItemAndLibraryArchiveRoundTrip(t *testing.T) {
-	ctx := context.Background()
-	repo := NewMemoryRepository()
-	fixedTime := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
-	repo.SetClock(func() time.Time { return fixedTime })
-
-	repo.SetItemLibrary(10, 42)
-	repo.SetItemLibrary(20, 42)
-	repo.SetItemLibrary(30, 99) // Different library; must be excluded from library 42 export.
-
-	svc := NewService(repo, blob.NewMemoryStore(), nil)
-
-	doc1 := metacodec.CanonicalMetadata{
-		Format:          metacodec.FormatTag,
-		Version:         metacodec.FormatVersion,
-		Kind:            metacodec.KindMovie,
-		Title:           "Blade Runner 2049",
-		SortTitle:       "Blade Runner 2049",
-		OriginalTitle:   "Blade Runner 2049",
-		Overview:        "A young blade runner unearths a long-buried secret.",
-		Tagline:         "More human than human.",
-		ReleaseYear:     2017,
-		PremiereDate:    "2017-10-06",
-		ParentalRating:  "R",
-		CommunityRating: 8.0,
-		Genres:          []string{"Sci-Fi", "Drama"},
-		Tags:            []string{"cyberpunk"},
-		Studios:         []string{"Alcon Entertainment"},
-		ExternalIDs:     map[string]string{"tmdb": "335984", "imdb": "tt1856101"},
-		Entities: []metacodec.EntityRef{
-			{Kind: metacodec.EntityPerson, Name: "Denis Villeneuve", Role: "director"},
-			{Kind: metacodec.EntityPerson, Name: "Ryan Gosling", Role: "actor", Character: "K", SortOrder: 0},
-		},
-	}
-	doc2 := metacodec.CanonicalMetadata{
-		Format:          metacodec.FormatTag,
-		Version:         metacodec.FormatVersion,
-		Kind:            metacodec.KindSeries,
-		Title:           "Severance",
-		SortTitle:       "Severance",
-		Overview:        "Mark leads a team of office workers whose memories have been surgically divided.",
-		ReleaseYear:     2022,
-		PremiereDate:    "2022-02-18",
-		ParentalRating:  "TV-MA",
-		CommunityRating: 8.7,
-		Genres:          []string{"Drama", "Sci-Fi"},
-		Studios:         []string{"Apple Studios"},
-		ExternalIDs:     map[string]string{"tmdb": "95396"},
-	}
-	docOther := metacodec.CanonicalMetadata{
-		Format:  metacodec.FormatTag,
-		Version: metacodec.FormatVersion,
-		Kind:    metacodec.KindMovie,
-		Title:   "Other Library Film",
-	}
-
-	if _, err := repo.Save(ctx, 10, doc1, nil); err != nil {
-		t.Fatalf("save doc1: %v", err)
-	}
-	if _, err := repo.Save(ctx, 20, doc2, nil); err != nil {
-		t.Fatalf("save doc2: %v", err)
-	}
-	if _, err := repo.Save(ctx, 30, docOther, nil); err != nil {
-		t.Fatalf("save docOther: %v", err)
-	}
-
-	codecs := []struct {
-		name string
-		ext  string
-	}{
-		{name: "goby", ext: ".goby.json"},
-		{name: "emby_nfo", ext: ".nfo"},
-		{name: "plex", ext: ".plex.json"},
-	}
-
-	for _, tc := range codecs {
-		t.Run(tc.name, func(t *testing.T) {
-			// 1. ExportItem + round-trip re-import.
-			var itemBuf bytes.Buffer
-			if err := svc.ExportItem(ctx, 10, tc.name, &itemBuf); err != nil {
-				t.Fatalf("ExportItem(%s): %v", tc.name, err)
-			}
-
-			reimportRepo := NewMemoryRepository()
-			reimportSvc := NewService(reimportRepo, blob.NewMemoryStore(), nil)
-			reimported, err := reimportSvc.ImportReader(ctx, 1000, tc.name, bytes.NewReader(itemBuf.Bytes()))
-			if err != nil {
-				t.Fatalf("round-trip ImportReader(%s): %v", tc.name, err)
-			}
-			if reimported.Canonical.Title != doc1.Title ||
-				reimported.Canonical.Kind != doc1.Kind ||
-				reimported.Canonical.ReleaseYear != doc1.ReleaseYear ||
-				reimported.Canonical.Overview != doc1.Overview ||
-				reimported.Canonical.ParentalRating != doc1.ParentalRating {
-				t.Fatalf("round-trip mismatch for %s: got %+v", tc.name, reimported.Canonical)
-			}
-			if reimported.Canonical.ExternalIDs["tmdb"] != "335984" {
-				t.Fatalf("round-trip tmdb id lost for %s: %+v", tc.name, reimported.Canonical.ExternalIDs)
-			}
-
-			// 2. ExportLibraryArchive (.tar.gz) for library 42.
-			var archiveBuf bytes.Buffer
-			if err := svc.ExportLibraryArchive(ctx, 42, tc.name, &archiveBuf); err != nil {
-				t.Fatalf("ExportLibraryArchive(%s): %v", tc.name, err)
-			}
-
-			files := readTarGz(t, archiveBuf.Bytes())
-			manifestRaw, ok := files["manifest.json"]
-			if !ok {
-				t.Fatalf("missing manifest.json in %s archive", tc.name)
-			}
-			var manifest ArchiveManifest
-			if err := json.Unmarshal(manifestRaw, &manifest); err != nil {
-				t.Fatalf("unmarshal manifest: %v", err)
-			}
-			if manifest.Format != ArchiveFormatTag || manifest.LibraryID != 42 || manifest.Codec != tc.name || manifest.ItemCount != 2 {
-				t.Fatalf("unexpected manifest: %+v", manifest)
-			}
-			if len(files) != 3 { // manifest.json + items/10 + items/20 (excludes item 30 from lib 99)
-				t.Fatalf("archive file count = %d, want 3", len(files))
-			}
-
-			for _, entry := range manifest.Items {
-				if !strings.HasSuffix(entry.Path, tc.ext) {
-					t.Fatalf("entry path %q missing expected suffix %q", entry.Path, tc.ext)
-				}
-				payload, exists := files[entry.Path]
-				if !exists {
-					t.Fatalf("archive missing entry %q listed in manifest", entry.Path)
-				}
-				roundTrip, err := reimportSvc.ImportReader(ctx, entry.ItemID+5000, tc.name, bytes.NewReader(payload))
-				if err != nil {
-					t.Fatalf("re-import archive entry %q (%s): %v", entry.Path, tc.name, err)
-				}
-				if roundTrip.Canonical.Title != entry.Title {
-					t.Fatalf("re-imported title %q != manifest title %q", roundTrip.Canonical.Title, entry.Title)
-				}
-			}
-		})
-	}
-}
 
 func TestRunScraperInvalidImageRejectionAndValidPNG(t *testing.T) {
 	ctx := context.Background()
@@ -598,9 +448,8 @@ func TestServiceConcurrentAccess(t *testing.T) {
 					t.Errorf("ImportReader: %v", err)
 					return
 				}
-				var buf bytes.Buffer
-				if err := svc.ExportItem(ctx, 701, "goby", &buf); err != nil {
-					t.Errorf("ExportItem: %v", err)
+				if _, err := svc.Get(ctx, 701); err != nil {
+					t.Errorf("Get: %v", err)
 					return
 				}
 			}
@@ -859,7 +708,7 @@ func (r *pageSpyRepo) ListByLibraryPage(ctx context.Context, libraryID, afterIte
 func TestListByLibraryPageAndStreamingMultiPageExport(t *testing.T) {
 	ctx := context.Background()
 	mem := NewMemoryRepository()
-	spy := &pageSpyRepo{MemoryRepository: mem}
+	_ = &pageSpyRepo{MemoryRepository: mem}
 
 	// Seed 10 items in library 7 (with non-contiguous IDs) + 2 items in library 8.
 	const libID int64 = 7
@@ -902,72 +751,5 @@ func TestListByLibraryPageAndStreamingMultiPageExport(t *testing.T) {
 	}
 	if pages != 4 || !slices.Equal(collected, itemIDs) {
 		t.Fatalf("cursor pagination mismatch: pages=%d collected=%v want=%v", pages, collected, itemIDs)
-	}
-
-	// 2. ExportLibraryArchive streams across multiple pages using ListByLibraryPage only (0 ListByLibrary calls).
-	svc := NewService(spy, blob.NewMemoryStore(), nil, WithExportPageSize(3))
-	var archiveBuf bytes.Buffer
-	if err := svc.ExportLibraryArchive(ctx, libID, "goby", &archiveBuf); err != nil {
-		t.Fatalf("ExportLibraryArchive: %v", err)
-	}
-	if spy.fullListCalls != 0 {
-		t.Fatalf("expected 0 ListByLibrary calls during streaming export, got %d", spy.fullListCalls)
-	}
-	if spy.pageCalls != 4 {
-		t.Fatalf("expected 4 ListByLibraryPage calls (10 items / pageSize 3), got %d (cursors=%v)", spy.pageCalls, spy.cursors)
-	}
-	wantCursors := []int64{0, 30, 60, 90}
-	if !slices.Equal(spy.cursors, wantCursors) {
-		t.Fatalf("cursors = %v, want %v", spy.cursors, wantCursors)
-	}
-
-	files := readTarGz(t, archiveBuf.Bytes())
-	var manifest ArchiveManifest
-	if err := json.Unmarshal(files["manifest.json"], &manifest); err != nil {
-		t.Fatalf("unmarshal manifest: %v", err)
-	}
-	if manifest.ItemCount != len(itemIDs) || len(manifest.Items) != len(itemIDs) {
-		t.Fatalf("manifest item count = (%d, %d), want %d", manifest.ItemCount, len(manifest.Items), len(itemIDs))
-	}
-	if len(files) != len(itemIDs)+1 {
-		t.Fatalf("archive entry count = %d, want %d", len(files), len(itemIDs)+1)
-	}
-	for i, wantID := range itemIDs {
-		gotItem := manifest.Items[i]
-		if gotItem.ItemID != wantID || gotItem.Title != fmt.Sprintf("Film %03d", wantID) {
-			t.Fatalf("manifest item[%d] = %+v, want id=%d", i, gotItem, wantID)
-		}
-		if _, ok := files[gotItem.Path]; !ok {
-			t.Fatalf("missing tar entry %q", gotItem.Path)
-		}
-	}
-
-	// 3. Default page size (250) streaming across >1 full page (300 items -> 2 pages).
-	largeMem := NewMemoryRepository()
-	largeSpy := &pageSpyRepo{MemoryRepository: largeMem}
-	for i := int64(1); i <= 300; i++ {
-		largeMem.SetItemLibrary(i, 99)
-		if _, err := largeMem.Save(ctx, i, metacodec.CanonicalMetadata{
-			Kind:  metacodec.KindMovie,
-			Title: fmt.Sprintf("Large %03d", i),
-		}, nil); err != nil {
-			t.Fatalf("Save large %d: %v", i, err)
-		}
-	}
-	largeSvc := NewService(largeSpy, blob.NewMemoryStore(), nil)
-	var largeBuf bytes.Buffer
-	if err := largeSvc.ExportLibraryArchive(ctx, 99, "goby", &largeBuf); err != nil {
-		t.Fatalf("ExportLibraryArchive(300): %v", err)
-	}
-	if largeSpy.pageCalls != 2 || largeSpy.fullListCalls != 0 {
-		t.Fatalf("expected 2 pages for 300 items (default page size 250), got pageCalls=%d fullListCalls=%d", largeSpy.pageCalls, largeSpy.fullListCalls)
-	}
-	largeFiles := readTarGz(t, largeBuf.Bytes())
-	var largeManifest ArchiveManifest
-	if err := json.Unmarshal(largeFiles["manifest.json"], &largeManifest); err != nil {
-		t.Fatalf("unmarshal large manifest: %v", err)
-	}
-	if largeManifest.ItemCount != 300 || len(largeFiles) != 301 {
-		t.Fatalf("unexpected large archive counts: manifest=%d files=%d", largeManifest.ItemCount, len(largeFiles))
 	}
 }

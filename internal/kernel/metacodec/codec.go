@@ -63,11 +63,10 @@ func NewRegistry() *Registry {
 	}
 }
 
-// DefaultRegistry returns a Registry pre-populated with Goby's built-in codecs:
-// "goby", "emby_nfo", and "plex".
+// DefaultRegistry returns a Registry pre-populated with Goby's built-in
+// read-only import codecs: "emby_nfo" and "plex".
 func DefaultRegistry() *Registry {
 	r := NewRegistry()
-	_ = r.Register(GobyCodec{})
 	_ = r.Register(EmbyNFOCodec{})
 	_ = r.Register(PlexCodec{})
 	return r

@@ -80,7 +80,6 @@ CREATE TABLE IF NOT EXISTS libraries (
     storage_uri             TEXT NOT NULL,
     default_ordering_scheme TEXT NOT NULL DEFAULT 'aired' CHECK (default_ordering_scheme IN ('aired', 'dvd', 'absolute', 'custom')),
     metadata_config         JSONB NOT NULL DEFAULT '{}'::jsonb,
-    scan_cursor             TEXT NOT NULL DEFAULT '',
     deleted_at              TIMESTAMPTZ,
     created_at              TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at              TIMESTAMPTZ NOT NULL DEFAULT now()

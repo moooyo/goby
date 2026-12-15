@@ -145,30 +145,22 @@ func TestEmbyCollectionsAndPlaylistsLifecycle(t *testing.T) {
 	item1Hex := idcodec.EncodeHex32(1)
 	item2Hex := idcodec.EncodeHex32(2)
 
-	// 1. Alice creates a BoxSet via POST /emby/Collections.
-	rec := env.do(t, http.MethodPost, "/emby/Collections?Name=Sci-Fi+Box&Ids="+item1Hex, env.aliceToken, nil)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("POST /emby/Collections: want 200, got %d (%s)", rec.Code, rec.Body.String())
-	}
-	var boxCreate struct {
-		ID   string `json:"Id"`
-		Name string `json:"Name"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &boxCreate); err != nil {
-		t.Fatalf("decode boxset create: %v", err)
-	}
-	if len(boxCreate.ID) != 32 || boxCreate.Name != "Sci-Fi Box" {
-		t.Fatalf("unexpected boxset create result: %+v", boxCreate)
-	}
+	ctx := context.Background()
+	aliceActor := collections.Actor{UserID: env.aliceID}
 
-	// Add item 2 to BoxSet.
-	rec = env.do(t, http.MethodPost, fmt.Sprintf("/emby/Collections/%s/Items?Ids=%s", boxCreate.ID, item2Hex), env.aliceToken, nil)
-	if rec.Code != http.StatusNoContent {
-		t.Fatalf("POST collection items: want 204, got %d (%s)", rec.Code, rec.Body.String())
+	// 1. Seed Alice's private BoxSet via native collections.Service and browse read-only via Emby.
+	boxCol, err := env.colSvc.Create(ctx, aliceActor, collections.CreateInput{
+		Kind:       collections.KindBoxSet,
+		Visibility: collections.VisibilityPrivate,
+		Title:      "Sci-Fi Box",
+		ItemIDs:    []int64{1, 2},
+	})
+	if err != nil {
+		t.Fatalf("seed boxset: %v", err)
 	}
 
 	// List BoxSets via GET /emby/Users/{u}/Items?IncludeItemTypes=BoxSet.
-	rec = env.do(t, http.MethodGet, fmt.Sprintf("/emby/Users/%s/Items?IncludeItemTypes=BoxSet", aliceHex), env.aliceToken, nil)
+	rec := env.do(t, http.MethodGet, fmt.Sprintf("/emby/Users/%s/Items?IncludeItemTypes=BoxSet", aliceHex), env.aliceToken, nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET BoxSets: want 200, got %d (%s)", rec.Code, rec.Body.String())
 	}
@@ -185,12 +177,13 @@ func TestEmbyCollectionsAndPlaylistsLifecycle(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &listRes); err != nil {
 		t.Fatalf("decode boxset list: %v", err)
 	}
-	if listRes.TotalRecordCount != 1 || len(listRes.Items) != 1 || listRes.Items[0].Type != "BoxSet" || listRes.Items[0].ChildCount != 2 {
+	if listRes.TotalRecordCount != 1 || len(listRes.Items) != 1 || listRes.Items[0].Type != "BoxSet" || listRes.Items[0].ChildCount != 2 || listRes.Items[0].Name != boxCol.Title {
 		t.Fatalf("unexpected boxset list: %+v", listRes)
 	}
+	boxEmbyID := listRes.Items[0].ID
 
-	// Fetch BoxSet children via GET /emby/Users/{u}/Items?ParentId=<boxsetId> (no collision with library 1 / item 1!).
-	rec = env.do(t, http.MethodGet, fmt.Sprintf("/emby/Users/%s/Items?ParentId=%s", aliceHex, boxCreate.ID), env.aliceToken, nil)
+	// Fetch BoxSet children via GET /emby/Users/{u}/Items?ParentId=<boxsetId>.
+	rec = env.do(t, http.MethodGet, fmt.Sprintf("/emby/Users/%s/Items?ParentId=%s", aliceHex, boxEmbyID), env.aliceToken, nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET boxset children: want 200, got %d (%s)", rec.Code, rec.Body.String())
 	}
@@ -208,38 +201,19 @@ func TestEmbyCollectionsAndPlaylistsLifecycle(t *testing.T) {
 		t.Fatalf("unexpected boxset children: %+v", childrenRes)
 	}
 
-	// Remove item 1 from BoxSet.
-	rec = env.do(t, http.MethodDelete, fmt.Sprintf("/emby/Collections/%s/Items?Ids=%s", boxCreate.ID, item1Hex), env.aliceToken, nil)
-	if rec.Code != http.StatusNoContent {
-		t.Fatalf("DELETE collection items: want 204, got %d (%s)", rec.Code, rec.Body.String())
-	}
-	rec = env.do(t, http.MethodGet, fmt.Sprintf("/emby/Users/%s/Items?ParentId=%s", aliceHex, boxCreate.ID), env.aliceToken, nil)
-	if err := json.Unmarshal(rec.Body.Bytes(), &childrenRes); err != nil {
-		t.Fatalf("decode children after delete: %v", err)
-	}
-	if childrenRes.TotalRecordCount != 1 || childrenRes.Items[0].Name != "Dune" {
-		t.Fatalf("expected only Dune after delete, got %+v", childrenRes)
-	}
-
 	// Bob cannot access Alice's private BoxSet.
-	if rec := env.do(t, http.MethodGet, fmt.Sprintf("/emby/Users/%s/Items?ParentId=%s", bobHex, boxCreate.ID), env.bobToken, nil); rec.Code != http.StatusForbidden {
+	if rec := env.do(t, http.MethodGet, fmt.Sprintf("/emby/Users/%s/Items?ParentId=%s", bobHex, boxEmbyID), env.bobToken, nil); rec.Code != http.StatusForbidden {
 		t.Fatalf("bob get alice private boxset: want 403, got %d", rec.Code)
 	}
 
-	// 2. Alice creates a Playlist via POST /emby/Playlists.
-	rec = env.do(t, http.MethodPost, "/emby/Playlists", env.aliceToken, map[string]any{
-		"Name": "Late Night",
-		"Ids":  []string{item1Hex, item2Hex},
-	})
-	if rec.Code != http.StatusOK {
-		t.Fatalf("POST /emby/Playlists: want 200, got %d (%s)", rec.Code, rec.Body.String())
-	}
-	var plCreate struct {
-		ID   string `json:"Id"`
-		Name string `json:"Name"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &plCreate); err != nil {
-		t.Fatalf("decode playlist create: %v", err)
+	// 2. Seed Alice's Playlist via native collections.Service and browse read-only via Emby.
+	if _, err := env.colSvc.Create(ctx, aliceActor, collections.CreateInput{
+		Kind:       collections.KindPlaylist,
+		Visibility: collections.VisibilityPrivate,
+		Title:      "Late Night",
+		ItemIDs:    []int64{1, 2},
+	}); err != nil {
+		t.Fatalf("seed playlist: %v", err)
 	}
 
 	// List Playlists via IncludeItemTypes=Playlist.
@@ -253,9 +227,10 @@ func TestEmbyCollectionsAndPlaylistsLifecycle(t *testing.T) {
 	if listRes.TotalRecordCount != 1 || listRes.Items[0].Type != "Playlist" || listRes.Items[0].ChildCount != 2 {
 		t.Fatalf("unexpected playlist list: %+v", listRes)
 	}
+	plEmbyID := listRes.Items[0].ID
 
 	// GET /emby/Playlists/{id}/Items returns PlaylistItemId.
-	rec = env.do(t, http.MethodGet, fmt.Sprintf("/emby/Playlists/%s/Items", plCreate.ID), env.aliceToken, nil)
+	rec = env.do(t, http.MethodGet, fmt.Sprintf("/emby/Playlists/%s/Items", plEmbyID), env.aliceToken, nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET playlist items: want 200, got %d (%s)", rec.Code, rec.Body.String())
 	}
@@ -273,19 +248,7 @@ func TestEmbyCollectionsAndPlaylistsLifecycle(t *testing.T) {
 	if plItems.TotalRecordCount != 2 || plItems.Items[0].PlaylistItemID == "" {
 		t.Fatalf("unexpected playlist items: %+v", plItems)
 	}
-
-	// DELETE /emby/Playlists/{id}/Items?EntryIds=<PlaylistItemId>.
-	rec = env.do(t, http.MethodDelete, fmt.Sprintf("/emby/Playlists/%s/Items?EntryIds=%s", plCreate.ID, plItems.Items[0].PlaylistItemID), env.aliceToken, nil)
-	if rec.Code != http.StatusNoContent {
-		t.Fatalf("DELETE playlist entry: want 204, got %d (%s)", rec.Code, rec.Body.String())
-	}
-	rec = env.do(t, http.MethodGet, fmt.Sprintf("/emby/Playlists/%s/Items", plCreate.ID), env.aliceToken, nil)
-	if err := json.Unmarshal(rec.Body.Bytes(), &plItems); err != nil {
-		t.Fatalf("decode playlist items after delete: %v", err)
-	}
-	if plItems.TotalRecordCount != 1 || plItems.Items[0].Name != "Dune" {
-		t.Fatalf("expected only Dune in playlist, got %+v", plItems)
-	}
+	_, _ = item1Hex, item2Hex
 
 	// 3. Admin creates public BoxSet with allowed item 1 and restricted item 3 -> Bob sees only item 1.
 	pubCol, err := env.colSvc.Create(context.Background(), collections.Actor{UserID: env.adminID, IsAdmin: true}, collections.CreateInput{

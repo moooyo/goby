@@ -116,7 +116,7 @@ var (
 	_ RelocationRepository          = (*PGRepository)(nil)
 	_ ScopedAssetRepository         = (*PGRepository)(nil)
 	_ PagedAssetRepository          = (*PGRepository)(nil)
-	_ ScanCheckpointRepository      = (*PGRepository)(nil)
+	_ CountRefreshRepository        = (*PGRepository)(nil)
 	_ JobSyncRepository             = (*PGRepository)(nil)
 	_ AtomicJobRepository           = (*PGRepository)(nil)
 	_ SidecarDigestRepository       = (*PGRepository)(nil)
@@ -262,41 +262,59 @@ func (r *PGRepository) LoadExistingAssetsPage(
 	return scanExistingAssetSlice(rows, limit)
 }
 
-// LoadScanCursor reads the persisted safe lexical scan checkpoint for libraryID
-// from libraries.scan_cursor.
-func (r *PGRepository) LoadScanCursor(ctx context.Context, libraryID int64) (string, error) {
-	if r == nil || r.pool == nil {
-		return "", errors.New("ingest: nil pg pool")
-	}
-	var cursor string
-	err := r.pool.QueryRow(ctx, `
-		SELECT scan_cursor
-		FROM libraries
-		WHERE id = $1 AND deleted_at IS NULL`,
-		libraryID,
-	).Scan(&cursor)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return "", nil
-	}
-	if err != nil {
-		return "", err
-	}
-	return cursor, nil
-}
-
-// SaveScanCursor persists (or clears when empty) libraries.scan_cursor for libraryID.
-func (r *PGRepository) SaveScanCursor(ctx context.Context, libraryID int64, cursor string) error {
+// RefreshLibraryCounts recomputes library_item_counts and container_item_counts
+// for libraryID once after scan completion so per-batch ingest transactions
+// never contend on shared count rows.
+func (r *PGRepository) RefreshLibraryCounts(ctx context.Context, libraryID int64) error {
 	if r == nil || r.pool == nil {
 		return errors.New("ingest: nil pg pool")
 	}
-	_, err := r.pool.Exec(ctx, `
-		UPDATE libraries
-		SET scan_cursor = $2,
-		    updated_at  = now()
-		WHERE id = $1 AND deleted_at IS NULL`,
-		libraryID, cursor,
-	)
-	return err
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM library_item_counts WHERE library_id = $1`, libraryID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO library_item_counts (library_id, kind, item_count)
+		SELECT library_id, kind, COUNT(*)::int
+		FROM catalog_items
+		WHERE library_id = $1 AND deleted_at IS NULL
+		GROUP BY library_id, kind`, libraryID); err != nil {
+		return err
+	}
+
+	rows, err := tx.Query(ctx, `
+		SELECT id FROM catalog_items
+		WHERE library_id = $1 AND deleted_at IS NULL
+		  AND kind IN ('series', 'season', 'artist', 'album')
+		ORDER BY id ASC`, libraryID)
+	if err != nil {
+		return err
+	}
+	var containerIDs []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		containerIDs = append(containerIDs, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(containerIDs) > 0 {
+		if err := r.refreshContainerItemCountsTx(ctx, tx, containerIDs); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
 }
 
 // LoadRelocationCandidates resolves cross-directory move/rename candidates in
@@ -449,9 +467,7 @@ func (r *PGRepository) upsertBatchInternal(
 		affectedAssetIDs = append(affectedAssetIDs, missingAssetIDs...)
 	}
 
-	if err := pg.ApplyLibraryItemCountDeltasTx(ctx, tx, countDeltas); err != nil {
-		return nil, 0, err
-	}
+	_ = countDeltas
 	if len(affectedItemIDs) > 0 {
 		if err := pg.TouchSearchUpdatedAtTx(ctx, tx, affectedItemIDs); err != nil {
 			return nil, 0, err

@@ -5,7 +5,6 @@ import type {
   BackgroundJob,
   JobState,
   LibrarySummary,
-  MetadataFormat,
 } from '../api/adminClient';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { useToast } from '../components/ToastStack';
@@ -29,7 +28,6 @@ export function LibrariesPage({ client, realtimeTick = 0, onUnauthorized }: Libr
   const [initialLibsLoading, setInitialLibsLoading] = useState(true);
   const [manualLibsRefreshing, setManualLibsRefreshing] = useState(false);
   const [busyActionKeys, setBusyActionKeys] = useState<ReadonlySet<string>>(() => new Set());
-  const [exportCodec, setExportCodec] = useState<MetadataFormat>('goby');
   const [forceScan, setForceScan] = useState(false);
   const [expandedPrefixLibId, setExpandedPrefixLibId] = useState<number | null>(null);
   const [scanPrefixes, setScanPrefixes] = useState<Record<number, string>>({});
@@ -231,59 +229,6 @@ export function LibrariesPage({ client, realtimeTick = 0, onUnauthorized }: Libr
     }
   }
 
-  async function handleExportLibraryMetadata(library: LibrarySummary) {
-    const busyKey = `export:${library.id}`;
-    markBusy(busyKey);
-    setError(null);
-    setSuccess(null);
-    try {
-      const res = await client.exportLibraryMetadata(library.id, { codec: exportCodec });
-      const msg = res.enqueued
-        ? `Enqueued metadata export job #${res.job_id} (${res.codec}) for "${library.name}".`
-        : `Metadata export for "${library.name}" (${res.codec}) already queued as job #${res.job_id}.`;
-      reportSuccess(msg, true);
-      void loadJobs({ silent: true });
-    } catch (err: unknown) {
-      if (err instanceof AdminApiError && err.status === 401) {
-        onUnauthorized();
-        return;
-      }
-      const msg = err instanceof Error ? err.message : 'Failed to enqueue metadata export.';
-      reportError(msg, true);
-    } finally {
-      clearBusy(busyKey);
-    }
-  }
-
-  async function handleDownloadExportArchive(job: BackgroundJob, blobKey: string) {
-    const busyKey = `download:${job.id}`;
-    markBusy(busyKey);
-    setJobsError(null);
-    try {
-      const { blob, filename } = await client.downloadMetadataExport(blobKey);
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = filename;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      URL.revokeObjectURL(url);
-      pushToast('ok', `Downloaded archive ${filename}.`);
-    } catch (err: unknown) {
-      if (err instanceof AdminApiError && err.status === 401) {
-        onUnauthorized();
-        return;
-      }
-      const msg =
-        err instanceof Error ? err.message : 'Failed to download metadata export archive.';
-      setJobsError(msg);
-      pushToast('err', msg);
-    } finally {
-      clearBusy(busyKey);
-    }
-  }
-
   function startEditLibrary(lib: LibrarySummary) {
     setEditingLibrary(lib);
     setError(null);
@@ -366,8 +311,6 @@ export function LibrariesPage({ client, realtimeTick = 0, onUnauthorized }: Libr
         initialLoading={initialLibsLoading}
         forceScan={forceScan}
         onForceScanChange={setForceScan}
-        exportCodec={exportCodec}
-        onExportCodecChange={setExportCodec}
         busyActionKeys={busyActionKeys}
         deletingId={deletingId}
         editingLibraryId={editingLibrary?.id ?? null}
@@ -380,7 +323,6 @@ export function LibrariesPage({ client, realtimeTick = 0, onUnauthorized }: Libr
           setScanPrefixes((prev) => ({ ...prev, [libId]: value }))
         }
         onScanLibrary={(lib, force, prefix) => void handleScanLibrary(lib, force, prefix)}
-        onExportLibraryMetadata={(lib) => void handleExportLibraryMetadata(lib)}
         onStartEditLibrary={startEditLibrary}
         onRequestDeleteLibrary={setPendingDeleteLib}
       />
@@ -414,9 +356,7 @@ export function LibrariesPage({ client, realtimeTick = 0, onUnauthorized }: Libr
         onJobStateFilterChange={setJobStateFilter}
         jobKindFilter={jobKindFilter}
         onJobKindFilterChange={setJobKindFilter}
-        busyActionKeys={busyActionKeys}
         onRefreshJobs={() => void loadJobs({ silent: false })}
-        onDownloadExportArchive={(job, blobKey) => void handleDownloadExportArchive(job, blobKey)}
       />
 
       <LibraryCreatePanel

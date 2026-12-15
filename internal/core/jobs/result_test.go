@@ -13,13 +13,13 @@ func TestResultLeaseTakeover(t *testing.T) {
 	q := NewMemoryQueue()
 	const input = `{"library_id":1}`
 	const result = `{"blob_key":"new"}`
-	id, ok, err := q.Enqueue(ctx, EnqueueRequest{Kind: KindMetadataExport, ResourceKey: "export", Payload: json.RawMessage(input), MaxAttempts: 3})
+	id, ok, err := q.Enqueue(ctx, EnqueueRequest{Kind: KindMetadataScrape, ResourceKey: "export", Payload: json.RawMessage(input), MaxAttempts: 3})
 	if err != nil || !ok {
 		t.Fatalf("enqueue: %v %v", ok, err)
 	}
 	claim := func(owner string, lease time.Duration) *Job {
 		t.Helper()
-		j, err := q.ClaimNext(ctx, owner, []string{KindMetadataExport}, lease)
+		j, err := q.ClaimNext(ctx, owner, []string{KindMetadataScrape}, lease)
 		if err != nil || j == nil || j.ID != id || string(j.Payload) != input {
 			t.Fatalf("claim: %+v %v", j, err)
 		}
@@ -54,7 +54,7 @@ func TestResultLeaseTakeover(t *testing.T) {
 	}
 	data[0] = '!'
 	stale()
-	jobs, err := q.ListRecent(ctx, 1, StateDone, KindMetadataExport)
+	jobs, err := q.ListRecent(ctx, 1, StateDone, KindMetadataScrape)
 	if err != nil || len(jobs) != 1 || string(jobs[0].Payload) != result || jobs[0].LeaseOwner != "" || !jobs[0].LeaseUntil.IsZero() {
 		t.Fatalf("result: %+v %v", jobs, err)
 	}
@@ -63,20 +63,20 @@ func TestResultLeaseTakeover(t *testing.T) {
 func TestFailedResultPreservesInput(t *testing.T) {
 	q := NewMemoryQueue()
 	ctx := t.Context()
-	_, ok, err := q.Enqueue(ctx, EnqueueRequest{Kind: KindMetadataExport, ResourceKey: "export", Payload: "input", MaxAttempts: 1})
+	_, ok, err := q.Enqueue(ctx, EnqueueRequest{Kind: KindMetadataScrape, ResourceKey: "export", Payload: "input", MaxAttempts: 1})
 	if !ok || err != nil {
 		t.Fatalf("enqueue: %v %v", ok, err)
 	}
-	j, err := q.ClaimNext(ctx, "worker", []string{KindMetadataExport}, time.Minute)
+	j, err := q.ClaimNext(ctx, "worker", []string{KindMetadataScrape}, time.Minute)
 	if err != nil || j == nil {
 		t.Fatalf("claim: %v", err)
 	}
 	r := NewRunner(q, nil, RunnerConfig{})
-	r.RegisterResult(KindMetadataExport, func(context.Context, Job) (json.RawMessage, error) {
+	r.RegisterResult(KindMetadataScrape, func(context.Context, Job) (json.RawMessage, error) {
 		return json.RawMessage(`"output"`), errors.New("export failed")
 	})
 	r.executeOne(ctx, "worker", *j)
-	failed, err := q.ListRecent(ctx, 1, StateFailed, KindMetadataExport)
+	failed, err := q.ListRecent(ctx, 1, StateFailed, KindMetadataScrape)
 	if err != nil || len(failed) != 1 || string(failed[0].Payload) != `"input"` {
 		t.Fatalf("failed: %+v %v", failed, err)
 	}
@@ -87,8 +87,8 @@ func TestWorkerOwnerChangesAcrossRestarts(t *testing.T) {
 		t.Helper()
 		r := NewRunner(NewMemoryQueue(), nil, RunnerConfig{NodeID: "same", Concurrency: 1})
 		owner := make(chan string, 1)
-		r.Register(KindMetadataExport, func(_ context.Context, j Job) error { owner <- j.LeaseOwner; return nil })
-		if _, ok, err := r.Enqueue(t.Context(), EnqueueRequest{Kind: KindMetadataExport, ResourceKey: "export"}); err != nil || !ok {
+		r.Register(KindMetadataScrape, func(_ context.Context, j Job) error { owner <- j.LeaseOwner; return nil })
+		if _, ok, err := r.Enqueue(t.Context(), EnqueueRequest{Kind: KindMetadataScrape, ResourceKey: "export"}); err != nil || !ok {
 			t.Fatalf("enqueue: %v %v", ok, err)
 		}
 		r.Start(t.Context())

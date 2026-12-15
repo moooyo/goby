@@ -3,7 +3,6 @@ import test from 'node:test';
 import {
   buildWebhookEndpointSnippet,
   collectAvailableJobKinds,
-  extractExportBlobKey,
   formatJobTimestamp,
   jobStateBadgeClass,
   parseWebhookPaths,
@@ -30,28 +29,6 @@ test('formatJobTimestamp handles empty, invalid, and valid ISO strings', () => {
   assert.equal(formatJobTimestamp('not-a-timestamp'), 'not-a-timestamp');
   const formatted = formatJobTimestamp('2026-05-01T12:34:56Z');
   assert.ok(formatted.length > 0 && formatted !== '—' && formatted !== '2026-05-01T12:34:56Z');
-});
-
-test('extractExportBlobKey only returns trimmed blob_key for done metadata_export jobs', () => {
-  const baseJob = {
-    id: 10,
-    kind: 'metadata_export',
-    resource_key: 'library:1',
-    priority: 0,
-    state: 'done' as const,
-    attempts: 1,
-    max_attempts: 3,
-    created_at: '2026-01-01T00:00:00Z',
-    updated_at: '2026-01-01T00:00:00Z',
-  };
-
-  assert.equal(
-    extractExportBlobKey({ ...baseJob, payload: { blob_key: '  exports/lib1.tar.gz  ' } }),
-    'exports/lib1.tar.gz',
-  );
-  assert.equal(extractExportBlobKey({ ...baseJob, payload: { blob_key: '   ' } }), null);
-  assert.equal(extractExportBlobKey({ ...baseJob, state: 'running', payload: { blob_key: 'a' } }), null);
-  assert.equal(extractExportBlobKey({ ...baseJob, kind: 'library_scan', payload: { blob_key: 'a' } }), null);
 });
 
 test('summarizeJobPayload formats library, prefix, force, codec, size, and truncated blob key', () => {

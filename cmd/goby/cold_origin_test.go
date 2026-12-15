@@ -556,9 +556,6 @@ func TestSteadyStateZeroColdOriginAccess(t *testing.T) {
 	if rec := doHTTP(http.MethodPut, "/admin/v1/items/101/metadata", `{"metadata":{"kind":"movie","title":"Inception","release_year":2010,"overview":"Edited locally"}}`, nil); rec.Code != http.StatusOK {
 		t.Fatalf("PUT metadata = %d: %s", rec.Code, rec.Body.String())
 	}
-	if rec := doHTTP(http.MethodPost, "/admin/v1/libraries/1/metadata/export", `{"codec":"goby"}`, nil); rec.Code != http.StatusAccepted {
-		t.Fatalf("POST metadata export = %d: %s", rec.Code, rec.Body.String())
-	}
 	if rec := doHTTP(http.MethodGet, "/admin/v1/metrics", "", nil); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "goby_storage_posix_root_opens_total") {
 		t.Fatalf("GET /admin/v1/metrics = %d, missing goby_storage_posix_root_opens_total", rec.Code)
 	}

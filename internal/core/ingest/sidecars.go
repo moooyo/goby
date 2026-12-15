@@ -171,32 +171,18 @@ func (idx *sidecarIndex) addMetadata(relPath string, size, mtimeNS int64) {
 	entry := metaSidecarEntry{
 		file:      sidecarFile{relPath: relPath, size: size, mtimeNS: mtimeNS},
 		lowerBase: lowerBase,
+		lowerStem: strings.TrimSuffix(lowerBase, path.Ext(lowerBase)),
 	}
-	if strings.HasSuffix(lowerBase, ".goby.json") {
-		entry.isGobyJSON = true
-		entry.lowerStem = strings.TrimSuffix(lowerBase, ".goby.json")
-		switch lowerBase {
-		case "metadata.goby.json":
-			entry.sharedRank = 2
-		case "series.goby.json":
-			entry.sharedRank = 3
-			entry.parentRank = 50
-		case "movie.goby.json", "season.goby.json", "album.goby.json":
-			entry.sharedRank = 3
-		}
-	} else {
-		entry.lowerStem = strings.TrimSuffix(lowerBase, path.Ext(lowerBase))
-		switch lowerBase {
-		case "movie.nfo":
-			entry.sharedRank = 20
-		case "season.nfo":
-			entry.sharedRank = 25
-		case "tvshow.nfo":
-			entry.sharedRank = 30
-			entry.parentRank = 55
-		case "album.nfo", "artist.nfo":
-			entry.sharedRank = 35
-		}
+	switch lowerBase {
+	case "movie.nfo":
+		entry.sharedRank = 20
+	case "season.nfo":
+		entry.sharedRank = 25
+	case "tvshow.nfo":
+		entry.sharedRank = 30
+		entry.parentRank = 55
+	case "album.nfo", "artist.nfo":
+		entry.sharedRank = 35
 	}
 
 	b := idx.dirMetadata[dir]
@@ -730,12 +716,7 @@ func (idx *sidecarIndex) matchSeriesSidecars(episodeRelPath string) (meta, poste
 	var rankedMeta []rankedSidecar
 	if mb := idx.dirMetadata[seriesDir]; mb != nil {
 		for _, m := range mb.shared {
-			switch m.lowerBase {
-			case "series.goby.json":
-				rankedMeta = append(rankedMeta, rankedSidecar{relPath: m.file.relPath, rank: 1, mtimeNS: m.file.mtimeNS})
-			case "metadata.goby.json":
-				rankedMeta = append(rankedMeta, rankedSidecar{relPath: m.file.relPath, rank: 2, mtimeNS: m.file.mtimeNS})
-			case "tvshow.nfo":
+			if m.lowerBase == "tvshow.nfo" {
 				rankedMeta = append(rankedMeta, rankedSidecar{relPath: m.file.relPath, rank: 10, mtimeNS: m.file.mtimeNS})
 			}
 		}
@@ -770,12 +751,7 @@ func (idx *sidecarIndex) matchSeasonSidecars(episodeRelPath string, seasonNum in
 	if hasSeasonDir {
 		if mb := idx.dirMetadata[seasonDir]; mb != nil {
 			for _, m := range mb.shared {
-				switch m.lowerBase {
-				case "season.goby.json":
-					rankedMeta = append(rankedMeta, rankedSidecar{relPath: m.file.relPath, rank: 1, mtimeNS: m.file.mtimeNS})
-				case "metadata.goby.json":
-					rankedMeta = append(rankedMeta, rankedSidecar{relPath: m.file.relPath, rank: 2, mtimeNS: m.file.mtimeNS})
-				case "season.nfo":
+				if m.lowerBase == "season.nfo" {
 					rankedMeta = append(rankedMeta, rankedSidecar{relPath: m.file.relPath, rank: 10, mtimeNS: m.file.mtimeNS})
 				}
 			}
