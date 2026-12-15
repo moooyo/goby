@@ -16,6 +16,7 @@ import (
 
 const (
 	defaultSearchFlushInterval = 250 * time.Millisecond
+	defaultSearchWakeDebounce  = 25 * time.Millisecond
 	defaultSearchBatchSize     = 1000
 	defaultSearchSweepInterval = 5 * time.Minute
 	searchSweepOverlap         = 10 * time.Second
@@ -77,6 +78,12 @@ type SearchEngine interface {
 
 type restartAwareSearchEngine interface {
 	SetOnRestart(fn func())
+}
+
+// searchClockStore is an optional SearchStore extension returning PostgreSQL's
+// current server timestamp so sync.ts stays strictly in PostgreSQL's clock domain.
+type searchClockStore interface {
+	SearchServerNow(ctx context.Context) (time.Time, error)
 }
 
 // SearchStore extends Repository with timestamp-based sweep queries,
@@ -203,14 +210,15 @@ type SearchSyncer struct {
 
 	syncMu sync.Mutex // serializes Tantivy writes / rebuilds
 
-	mu                 sync.Mutex
-	pendingUpsert      map[int64]struct{}
-	pendingDelete      map[int64]struct{}
-	pendingDeleteLibs  map[int64]struct{}
-	pendingReindexLibs map[int64]struct{}
-	needsSweep         bool
-	needsFullRebuild   bool
-	dirtySince         time.Time
+	mu                   sync.Mutex
+	pendingUpsert        map[int64]struct{}
+	pendingDelete        map[int64]struct{}
+	pendingDeleteLibs    map[int64]struct{}
+	pendingReindexLibs   map[int64]struct{}
+	needsSweep           bool
+	needsRestartRecovery bool
+	needsFullRebuild     bool
+	dirtySince           time.Time
 	lastIndexedAt      time.Time
 	lastCommitAt       time.Time
 	commits            int64
@@ -254,7 +262,10 @@ func NewSearchSyncer(store SearchStore, engine SearchEngine, cfg SearchSyncerCon
 	if ra, ok := engine.(restartAwareSearchEngine); ok {
 		ra.SetOnRestart(func() {
 			sy.mu.Lock()
-			sy.needsFullRebuild = true
+			sy.needsRestartRecovery = true
+			if sy.dirtySince.IsZero() {
+				sy.dirtySince = time.Now()
+			}
 			sy.mu.Unlock()
 			sy.signalWake()
 		})
@@ -328,7 +339,7 @@ func (sy *SearchSyncer) EnqueueItems(itemIDs []int64) {
 		return
 	}
 	sy.mu.Lock()
-	if len(sy.pendingUpsert)+len(itemIDs) > maxCoalescedDirtyItems {
+	if len(sy.pendingUpsert)+len(sy.pendingDelete)+len(itemIDs) > maxCoalescedDirtyItems {
 		clear(sy.pendingUpsert)
 		clear(sy.pendingDelete)
 		sy.needsFullRebuild = true
@@ -353,10 +364,16 @@ func (sy *SearchSyncer) EnqueueDeleteItems(itemIDs []int64) {
 		return
 	}
 	sy.mu.Lock()
-	for _, id := range itemIDs {
-		if id > 0 {
-			delete(sy.pendingUpsert, id)
-			sy.pendingDelete[id] = struct{}{}
+	if len(sy.pendingUpsert)+len(sy.pendingDelete)+len(itemIDs) > maxCoalescedDirtyItems {
+		clear(sy.pendingUpsert)
+		clear(sy.pendingDelete)
+		sy.needsFullRebuild = true
+	} else {
+		for _, id := range itemIDs {
+			if id > 0 {
+				delete(sy.pendingUpsert, id)
+				sy.pendingDelete[id] = struct{}{}
+			}
 		}
 	}
 	if sy.dirtySince.IsZero() {
@@ -428,6 +445,23 @@ func (sy *SearchSyncer) EnqueueDelta(delta CatalogDelta) {
 	}
 }
 
+func (sy *SearchSyncer) wakeDebounce() time.Duration {
+	d := min(defaultSearchWakeDebounce, sy.flushInterval/4)
+	if d <= 0 {
+		return time.Millisecond
+	}
+	return d
+}
+
+func (sy *SearchSyncer) shouldFlushNow() bool {
+	sy.mu.Lock()
+	defer sy.mu.Unlock()
+	if sy.needsFullRebuild || sy.needsRestartRecovery {
+		return true
+	}
+	return len(sy.pendingUpsert)+len(sy.pendingDelete) >= sy.batchSize
+}
+
 // Start launches the in-process coalescing flusher and 5-minute safety-net sweep.
 func (sy *SearchSyncer) Start(ctx context.Context) {
 	if sy == nil {
@@ -449,16 +483,57 @@ func (sy *SearchSyncer) Start(ctx context.Context) {
 		sweepTicker := time.NewTicker(sy.sweepInterval)
 		defer sweepTicker.Stop()
 
+		debounce := sy.wakeDebounce()
+		var (
+			wakeTimer       *time.Timer
+			wakeTimerC      <-chan time.Time
+			lastFlushFailed bool
+		)
+		stopWakeTimer := func() {
+			if wakeTimer != nil {
+				if !wakeTimer.Stop() {
+					select {
+					case <-wakeTimer.C:
+					default:
+					}
+				}
+				wakeTimer = nil
+				wakeTimerC = nil
+			}
+		}
+		defer stopWakeTimer()
+
+		runFlush := func() {
+			stopWakeTimer()
+			if !sy.hasPendingWork() {
+				return
+			}
+			lastFlushFailed = sy.FlushDirty(runCtx) != nil
+		}
+
 		for {
 			select {
 			case <-runCtx.Done():
 				return
 			case <-flushTicker.C:
-				if sy.hasPendingWork() {
-					_ = sy.FlushDirty(runCtx)
-				}
+				runFlush()
+			case <-wakeTimerC:
+				wakeTimer = nil
+				wakeTimerC = nil
+				runFlush()
 			case <-sy.wakeCh:
-				// Coalesce bursts briefly via the flushTicker, or flush after one interval.
+				// Pace retries via flushTicker after transient errors so bursts cannot busy-loop.
+				if lastFlushFailed || !sy.hasPendingWork() {
+					continue
+				}
+				if sy.shouldFlushNow() {
+					runFlush()
+					continue
+				}
+				if wakeTimer == nil {
+					wakeTimer = time.NewTimer(debounce)
+					wakeTimerC = wakeTimer.C
+				}
 			case <-sweepTicker.C:
 				_ = sy.SweepUpdated(runCtx)
 			}
@@ -486,6 +561,7 @@ func (sy *SearchSyncer) hasPendingWork() bool {
 	sy.mu.Lock()
 	defer sy.mu.Unlock()
 	return sy.needsFullRebuild ||
+		sy.needsRestartRecovery ||
 		sy.needsSweep ||
 		len(sy.pendingUpsert) > 0 ||
 		len(sy.pendingDelete) > 0 ||
@@ -497,6 +573,19 @@ func (sy *SearchSyncer) getEngine() SearchEngine {
 	sy.mu.Lock()
 	defer sy.mu.Unlock()
 	return sy.engine
+}
+
+func (sy *SearchSyncer) serverNow(ctx context.Context) (time.Time, error) {
+	if clk, ok := sy.store.(searchClockStore); ok {
+		ts, err := clk.SearchServerNow(ctx)
+		if err != nil {
+			return time.Time{}, err
+		}
+		if !ts.IsZero() {
+			return ts.UTC(), nil
+		}
+	}
+	return time.Now().UTC(), nil
 }
 
 func (sy *SearchSyncer) loadPersistedTimestamp(eng SearchEngine) (time.Time, bool) {
@@ -526,6 +615,13 @@ func (sy *SearchSyncer) persistTimestamp(eng SearchEngine, ts time.Time) {
 	_ = os.Rename(tmp, path)
 }
 
+func (sy *SearchSyncer) removePersistedTimestamp(eng SearchEngine) {
+	if eng == nil || strings.TrimSpace(eng.IndexDir()) == "" {
+		return
+	}
+	_ = os.Remove(filepath.Join(eng.IndexDir(), searchTimestampFileName))
+}
+
 func (sy *SearchSyncer) recordError(err error) {
 	sy.mu.Lock()
 	sy.consecutiveErrs++
@@ -534,7 +630,7 @@ func (sy *SearchSyncer) recordError(err error) {
 	sy.mu.Unlock()
 }
 
-func (sy *SearchSyncer) recordCommit(ts time.Time) {
+func (sy *SearchSyncer) persistCommitWatermark(eng SearchEngine, ts time.Time) {
 	sy.mu.Lock()
 	sy.consecutiveErrs = 0
 	sy.degraded = false
@@ -544,10 +640,86 @@ func (sy *SearchSyncer) recordCommit(ts time.Time) {
 	if !ts.IsZero() && ts.After(sy.lastIndexedAt) {
 		sy.lastIndexedAt = ts.UTC()
 	}
-	if !sy.needsFullRebuild && !sy.needsSweep && len(sy.pendingUpsert) == 0 && len(sy.pendingDelete) == 0 && len(sy.pendingDeleteLibs) == 0 && len(sy.pendingReindexLibs) == 0 {
+	effectiveTS := sy.lastIndexedAt
+	if !sy.needsFullRebuild && !sy.needsRestartRecovery && !sy.needsSweep &&
+		len(sy.pendingUpsert) == 0 && len(sy.pendingDelete) == 0 &&
+		len(sy.pendingDeleteLibs) == 0 && len(sy.pendingReindexLibs) == 0 {
 		sy.dirtySince = time.Time{}
 	}
 	sy.mu.Unlock()
+
+	if !effectiveTS.IsZero() {
+		sy.persistTimestamp(eng, effectiveTS)
+	}
+}
+
+func (sy *SearchSyncer) requeueDirty(delLibs, reindexLibs, deletes, upserts []int64) {
+	sy.mu.Lock()
+	defer sy.mu.Unlock()
+	if sy.needsFullRebuild {
+		return
+	}
+	for _, libID := range delLibs {
+		if _, newerReindex := sy.pendingReindexLibs[libID]; !newerReindex {
+			sy.pendingDeleteLibs[libID] = struct{}{}
+		}
+	}
+	for _, libID := range reindexLibs {
+		if _, newerDel := sy.pendingDeleteLibs[libID]; !newerDel {
+			sy.pendingReindexLibs[libID] = struct{}{}
+		}
+	}
+	if len(sy.pendingUpsert)+len(sy.pendingDelete)+len(upserts)+len(deletes) > maxCoalescedDirtyItems {
+		clear(sy.pendingUpsert)
+		clear(sy.pendingDelete)
+		sy.needsFullRebuild = true
+	} else {
+		for _, id := range upserts {
+			if _, newerDel := sy.pendingDelete[id]; !newerDel {
+				sy.pendingUpsert[id] = struct{}{}
+			}
+		}
+		for _, id := range deletes {
+			if _, newerUpsert := sy.pendingUpsert[id]; !newerUpsert {
+				sy.pendingDelete[id] = struct{}{}
+			}
+		}
+	}
+	if sy.dirtySince.IsZero() {
+		sy.dirtySince = time.Now()
+	}
+}
+
+func (sy *SearchSyncer) recoverAfterRestart(ctx context.Context, eng SearchEngine) error {
+	persisted, hasTS := sy.loadPersistedTimestamp(eng)
+	if !hasTS {
+		sy.mu.Lock()
+		sy.needsRestartRecovery = false
+		sy.lastIndexedAt = time.Time{}
+		sy.mu.Unlock()
+		return sy.FullRebuild(ctx)
+	}
+
+	stats, err := eng.Stats(ctx)
+	if err != nil {
+		sy.recordError(err)
+		return err
+	}
+	if stats.DocCount == 0 {
+		sy.mu.Lock()
+		sy.needsRestartRecovery = false
+		sy.lastIndexedAt = time.Time{}
+		sy.mu.Unlock()
+		return sy.FullRebuild(ctx)
+	}
+
+	sy.mu.Lock()
+	sy.needsRestartRecovery = false
+	sy.lastIndexedAt = persisted
+	sy.needsSweep = true
+	sy.mu.Unlock()
+
+	return sy.SweepUpdated(ctx)
 }
 
 // CatchUp initializes the local Tantivy index (running FullRebuild when the
@@ -562,7 +734,18 @@ func (sy *SearchSyncer) CatchUp(ctx context.Context) error {
 	sy.mu.Lock()
 	lastTS := sy.lastIndexedAt
 	needsRebuild := sy.needsFullRebuild
+	needsRestart := sy.needsRestartRecovery
 	sy.mu.Unlock()
+
+	if needsRebuild {
+		return sy.FullRebuild(ctx)
+	}
+	if needsRestart {
+		if err := sy.recoverAfterRestart(ctx, eng); err != nil {
+			return err
+		}
+		return sy.FlushDirty(ctx)
+	}
 
 	if lastTS.IsZero() {
 		if persisted, ok := sy.loadPersistedTimestamp(eng); ok {
@@ -576,7 +759,8 @@ func (sy *SearchSyncer) CatchUp(ctx context.Context) error {
 	}
 
 	if !needsRebuild {
-		if _, err := eng.Stats(ctx); err != nil {
+		stats, err := eng.Stats(ctx)
+		if err != nil || stats.DocCount == 0 {
 			needsRebuild = true
 		}
 	}
@@ -584,10 +768,10 @@ func (sy *SearchSyncer) CatchUp(ctx context.Context) error {
 	if needsRebuild {
 		return sy.FullRebuild(ctx)
 	}
-	if err := sy.FlushDirty(ctx); err != nil {
+	if err := sy.SweepUpdated(ctx); err != nil {
 		return err
 	}
-	if err := sy.SweepUpdated(ctx); err != nil {
+	if err := sy.FlushDirty(ctx); err != nil {
 		return err
 	}
 	eng.SetReady(true)
@@ -602,11 +786,43 @@ func (sy *SearchSyncer) FlushDirty(ctx context.Context) error {
 	}
 
 	sy.mu.Lock()
+	needsRebuild := sy.needsFullRebuild
+	needsRestart := sy.needsRestartRecovery
+	sy.mu.Unlock()
+
+	if needsRebuild {
+		return sy.FullRebuild(ctx)
+	}
+	if needsRestart {
+		if err := sy.recoverAfterRestart(ctx, eng); err != nil {
+			return err
+		}
+		if !sy.hasPendingWork() {
+			return nil
+		}
+	}
+
+	sy.mu.Lock()
 	if sy.needsFullRebuild {
 		sy.mu.Unlock()
 		return sy.FullRebuild(ctx)
 	}
 	needsSweep := sy.needsSweep
+	sy.mu.Unlock()
+
+	// Run any pending sweep before explicit dirty flushes so explicit flushes
+	// cannot advance sync.ts past an un-swept window.
+	if needsSweep {
+		if err := sy.SweepUpdated(ctx); err != nil {
+			return err
+		}
+	}
+
+	sy.mu.Lock()
+	if sy.needsFullRebuild {
+		sy.mu.Unlock()
+		return sy.FullRebuild(ctx)
+	}
 	upserts := mapKeysInt64(sy.pendingUpsert)
 	deletes := mapKeysInt64(sy.pendingDelete)
 	delLibs := mapKeysInt64(sy.pendingDeleteLibs)
@@ -619,11 +835,9 @@ func (sy *SearchSyncer) FlushDirty(ctx context.Context) error {
 
 	if len(upserts) > 0 || len(deletes) > 0 || len(delLibs) > 0 || len(reindexLibs) > 0 {
 		if err := sy.flushExplicitDirty(ctx, eng, delLibs, reindexLibs, deletes, upserts); err != nil {
+			sy.requeueDirty(delLibs, reindexLibs, deletes, upserts)
 			return err
 		}
-	}
-	if needsSweep {
-		return sy.SweepUpdated(ctx)
 	}
 	return nil
 }
@@ -631,6 +845,12 @@ func (sy *SearchSyncer) FlushDirty(ctx context.Context) error {
 func (sy *SearchSyncer) flushExplicitDirty(ctx context.Context, eng SearchEngine, delLibs, reindexLibs, deletes, upserts []int64) error {
 	sy.syncMu.Lock()
 	defer sy.syncMu.Unlock()
+
+	watermark, err := sy.serverNow(ctx)
+	if err != nil {
+		sy.recordError(err)
+		return err
+	}
 
 	var dirty bool
 	for _, libID := range delLibs {
@@ -684,9 +904,7 @@ func (sy *SearchSyncer) flushExplicitDirty(ctx context.Context, eng SearchEngine
 			return err
 		}
 		eng.SetReady(true)
-		now := time.Now().UTC()
-		sy.persistTimestamp(eng, now)
-		sy.recordCommit(now)
+		sy.persistCommitWatermark(eng, watermark)
 	}
 	return nil
 }
@@ -712,9 +930,12 @@ func (sy *SearchSyncer) SweepUpdated(ctx context.Context) error {
 	since = since.Add(-searchSweepOverlap)
 
 	restoreSweepOnErr := func(err error) error {
-		if hadSweep && ctx.Err() == nil {
+		if hadSweep {
 			sy.mu.Lock()
 			sy.needsSweep = true
+			if sy.dirtySince.IsZero() {
+				sy.dirtySince = time.Now()
+			}
 			sy.mu.Unlock()
 		}
 		sy.recordError(err)
@@ -724,6 +945,9 @@ func (sy *SearchSyncer) SweepUpdated(ctx context.Context) error {
 	upsertIDs, deleteIDs, serverNow, err := sy.store.FetchSearchItemIDsUpdatedSince(ctx, since, 0)
 	if err != nil {
 		return restoreSweepOnErr(err)
+	}
+	if serverNow.IsZero() {
+		serverNow = time.Now().UTC()
 	}
 
 	dirty := false
@@ -758,8 +982,7 @@ func (sy *SearchSyncer) SweepUpdated(ctx context.Context) error {
 		}
 	}
 	eng.SetReady(true)
-	sy.persistTimestamp(eng, serverNow)
-	sy.recordCommit(serverNow)
+	sy.persistCommitWatermark(eng, serverNow)
 	return nil
 }
 
@@ -779,6 +1002,7 @@ func (sy *SearchSyncer) fullRebuildLocked(ctx context.Context, eng SearchEngine)
 	sy.mu.Lock()
 	sy.rebuilding = true
 	sy.needsFullRebuild = false
+	sy.needsRestartRecovery = false
 	sy.needsSweep = false
 	clear(sy.pendingUpsert)
 	clear(sy.pendingDelete)
@@ -791,29 +1015,42 @@ func (sy *SearchSyncer) fullRebuildLocked(ctx context.Context, eng SearchEngine)
 		sy.mu.Unlock()
 	}()
 
-	rebuildStart := time.Now().UTC()
-	if err := eng.Reset(ctx); err != nil {
+	failRebuild := func(err error) error {
+		sy.mu.Lock()
+		sy.needsFullRebuild = true
+		if sy.dirtySince.IsZero() {
+			sy.dirtySince = time.Now()
+		}
+		sy.mu.Unlock()
 		sy.recordError(err)
 		return err
+	}
+
+	rebuildStart, err := sy.serverNow(ctx)
+	if err != nil {
+		return failRebuild(err)
+	}
+	sy.removePersistedTimestamp(eng)
+	if err := eng.Reset(ctx); err != nil {
+		return failRebuild(err)
 	}
 	libIDs, err := sy.store.ListActiveSearchLibraryIDs(ctx)
 	if err != nil {
-		sy.recordError(err)
-		return err
+		return failRebuild(err)
 	}
 	for _, libID := range libIDs {
 		if err := sy.streamLibraryLocked(ctx, eng, libID); err != nil {
-			sy.recordError(err)
-			return err
+			return failRebuild(err)
 		}
 	}
 	if err := eng.Commit(ctx); err != nil {
-		sy.recordError(err)
-		return err
+		return failRebuild(err)
 	}
+	sy.mu.Lock()
+	sy.lastIndexedAt = time.Time{}
+	sy.mu.Unlock()
 	eng.SetReady(true)
-	sy.persistTimestamp(eng, rebuildStart)
-	sy.recordCommit(rebuildStart)
+	sy.persistCommitWatermark(eng, rebuildStart)
 	return nil
 }
 
