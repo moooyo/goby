@@ -702,9 +702,7 @@ func TestProgressBatchDeletedItemDoesNotPoisonSurvivingItems(t *testing.T) {
 	if _, okDel, _ := store.Get(ctx, 7, 999); okDel {
 		t.Fatal("deleted item 999 should have been silently skipped")
 	}
-	svc.pendingMu.Lock()
-	remaining := len(svc.pendingProgress)
-	svc.pendingMu.Unlock()
+	remaining := svc.pendingProgressCount()
 	if remaining != 0 {
 		t.Fatalf("expected pendingProgress to drain to 0 after Flush, got %d", remaining)
 	}

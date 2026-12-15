@@ -126,8 +126,9 @@ type Service struct {
 	userPlaystateGen  [playstateGenBuckets]atomic.Uint64
 	playstateAllGen   atomic.Uint64
 
-	homeFlight    *singleflight.Group[homeFlightKey, HomeResult]
-	sectionFlight *singleflight.Group[homeFlightKey, []ItemSummary]
+	homeFlight        *singleflight.Group[homeFlightKey, HomeResult]
+	sectionFlight     *singleflight.Group[homeFlightKey, []ItemSummary]
+	sharedLatestFlight *singleflight.Group[sharedLatestFlightKey, []ItemSummary]
 
 	libsMu           sync.RWMutex
 	cachedLibs       []LibraryView
@@ -144,9 +145,10 @@ func NewService(repo Repository) *Service {
 		repo:              repo,
 		detailCache:       newDetailCache(defaultDetailCacheCap),
 		homeCache:         newUserHomeCache(defaultHomeCacheCap),
-		homeFlight:        singleflight.New[homeFlightKey, HomeResult](singleflightLoadTimeout),
-		sectionFlight:     singleflight.New[homeFlightKey, []ItemSummary](singleflightLoadTimeout),
-		detailFlight:      singleflight.New[int64, *ItemDetail](singleflightLoadTimeout),
+		homeFlight:         singleflight.New[homeFlightKey, HomeResult](singleflightLoadTimeout),
+		sectionFlight:      singleflight.New[homeFlightKey, []ItemSummary](singleflightLoadTimeout),
+		sharedLatestFlight: singleflight.New[sharedLatestFlightKey, []ItemSummary](singleflightLoadTimeout),
+		detailFlight:       singleflight.New[int64, *ItemDetail](singleflightLoadTimeout),
 		batchDetailFlight: singleflight.New[string, map[int64]*ItemDetail](singleflightLoadTimeout),
 	}
 }
@@ -276,13 +278,19 @@ func (s *Service) currentPlaystateGen(userID int64) uint64 {
 	return s.userPlaystateGen[slot].Load() + s.playstateAllGen.Load()
 }
 
-// InvalidateDetail evicts a single item's cached ItemDetail on catalog delta events.
+// InvalidateDetail evicts a single item's cached ItemDetail on catalog delta
+// events and advances only that item's library catalog generation when known.
 func (s *Service) InvalidateDetail(itemID int64) {
 	if s == nil {
 		return
 	}
+	var libID int64
 	if s.detailCache != nil {
-		s.detailCache.InvalidateItem(itemID)
+		libID, _ = s.detailCache.InvalidateItem(itemID)
+	}
+	if libID > 0 {
+		s.bumpLibraryCatalogGen(libID)
+		return
 	}
 	s.bumpGlobalCatalogGen()
 }

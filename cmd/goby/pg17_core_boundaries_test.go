@@ -80,8 +80,8 @@ func TestPG17CoreBoundaries(t *testing.T) {
 		INSERT INTO users(id,username,password_hash,role) VALUES(1,'one','unused','user'),(2,'two','unused','user');
 		INSERT INTO catalog_items(id,library_id,kind,title,sort_title,parental_rating) VALUES(1,1,'movie','Title','title',15);
 		INSERT INTO catalog_metadata(item_id,overview,tags,external_ids) VALUES(1,'Description',ARRAY['blocked'],'{"provider":"demo"}');
-		INSERT INTO media_versions(id,item_id,is_default) VALUES(1,1,true);
-		INSERT INTO media_assets(id,version_id,library_id,rel_path,file_size,mtime_ns,duration_ms) VALUES(1,1,1,'first.mp4',123,1,5000),(2,NULL,1,'next.mp4',123,1,6000);
+		INSERT INTO media_assets(id,library_id,rel_path,file_size,mtime_ns,duration_ms) VALUES(1,1,'first.mp4',123,1,5000),(2,1,'next.mp4',123,1,6000);
+		INSERT INTO media_versions(id,item_id,is_default,duration_ms,primary_asset_id) VALUES(1,1,true,11000,1);
 		INSERT INTO playable_segments(version_id,part_index,asset_id,start_ms,end_ms) VALUES(1,0,1,0,5000),(1,1,2,0,6000);
 		INSERT INTO media_streams(asset_id,stream_index,kind,codec) SELECT id,0,'video','h264' FROM media_assets;
 		INSERT INTO media_attachments(asset_id,filename,blob_key) VALUES(2,'face.ttf','test');

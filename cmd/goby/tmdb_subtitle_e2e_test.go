@@ -72,14 +72,31 @@ func seedPGSubtitleFixture(t *testing.T, pool *pgxpool.Pool, lib catalog.Library
 			}
 			if _, err := pool.Exec(ctx, `
 				INSERT INTO media_assets (
-					id, version_id, part_index, library_id, rel_path, file_size, mtime_ns,
+					id, library_id, rel_path, file_size, mtime_ns,
 					container, duration_ms, bitrate_bps, media_revision, status, probe_source
-				) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+				) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 				ON CONFLICT (id) DO NOTHING`,
-				a.ID, v.ID, a.PartIndex, lib.ID, a.RelPath, a.FileSize, a.MtimeNS,
+				a.ID, lib.ID, a.RelPath, a.FileSize, a.MtimeNS,
 				a.Container, a.DurationMS, a.BitrateBPS, rev, status, probe,
 			); err != nil {
 				t.Fatalf("seed media_asset %d: %v", a.ID, err)
+			}
+			if _, err := pool.Exec(ctx, `
+				INSERT INTO playable_segments (version_id, part_index, asset_id, start_ms, end_ms)
+				VALUES ($1, $2, $3, 0, $4)
+				ON CONFLICT (version_id, part_index) DO NOTHING`,
+				v.ID, a.PartIndex, a.ID, a.DurationMS,
+			); err != nil {
+				t.Fatalf("seed playable_segment %d/%d: %v", v.ID, a.PartIndex, err)
+			}
+			if _, err := pool.Exec(ctx, `
+				UPDATE media_versions
+				SET duration_ms = duration_ms + $2,
+				    primary_asset_id = COALESCE(primary_asset_id, $3)
+				WHERE id = $1`,
+				v.ID, a.DurationMS, a.ID,
+			); err != nil {
+				t.Fatalf("update version summary %d: %v", v.ID, err)
 			}
 			for _, st := range a.Streams {
 				if _, err := pool.Exec(ctx, `

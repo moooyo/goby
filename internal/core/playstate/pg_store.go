@@ -245,111 +245,118 @@ const (
 		RETURNING user_id, item_id, watched, position_ms, play_count, favorite, last_played_at, active_playback_id, last_playback_id, last_stop_reason`
 
 	pgRecordStoppedCompletedSQL = `
-		INSERT INTO user_item_state (
-			user_id, item_id, watched, position_ms, play_count,
-			last_played_at, position_updated_at, watched_updated_at,
-			active_playback_id, last_playback_id, last_stop_reason, last_stopped_at, updated_at
+		WITH up AS (
+			INSERT INTO user_item_state (
+				user_id, item_id, watched, position_ms, play_count,
+				last_played_at, position_updated_at, watched_updated_at,
+				active_playback_id, last_playback_id, last_stop_reason, last_stopped_at, updated_at
+			)
+			VALUES ($1::bigint, $2::bigint, TRUE, 0, 1, COALESCE($3::timestamptz, now()), COALESCE($3::timestamptz, now()), COALESCE($3::timestamptz, now()), 0, $4::bigint, $5::text, COALESCE($3::timestamptz, now()), now())
+			ON CONFLICT (user_id, item_id) DO UPDATE SET
+				watched = CASE
+					WHEN user_item_state.watched_updated_at IS NULL
+					  OR user_item_state.watched_updated_at <= EXCLUDED.watched_updated_at
+					THEN TRUE
+					ELSE user_item_state.watched
+				END,
+				play_count = CASE
+					WHEN user_item_state.watched_updated_at IS NULL
+					  OR user_item_state.watched_updated_at <= EXCLUDED.watched_updated_at
+					THEN user_item_state.play_count + 1
+					ELSE user_item_state.play_count
+				END,
+				watched_updated_at = GREATEST(COALESCE(user_item_state.watched_updated_at, '-infinity'::timestamptz), EXCLUDED.watched_updated_at),
+				position_ms = CASE
+					WHEN COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) IS NULL
+					  OR COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) <= EXCLUDED.position_updated_at
+					THEN 0
+					ELSE user_item_state.position_ms
+				END,
+				active_playback_id = CASE
+					WHEN $4::bigint > 0 AND user_item_state.active_playback_id = $4::bigint THEN 0
+					WHEN $4::bigint = 0 THEN 0
+					ELSE user_item_state.active_playback_id
+				END,
+				last_playback_id = CASE
+					WHEN $4::bigint > 0 THEN $4::bigint
+					ELSE user_item_state.last_playback_id
+				END,
+				last_stop_reason = CASE
+					WHEN $5::text <> '' THEN $5::text
+					ELSE user_item_state.last_stop_reason
+				END,
+				last_stopped_at = COALESCE($3::timestamptz, now()),
+				last_played_at = GREATEST(COALESCE(user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.last_played_at),
+				position_updated_at = GREATEST(COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.position_updated_at),
+				updated_at = now()
+			WHERE NOT ($4::bigint > 0 AND user_item_state.last_playback_id = $4::bigint)
+			RETURNING user_id, item_id, watched, position_ms, play_count, favorite, last_played_at, active_playback_id, last_playback_id, last_stop_reason
 		)
-		VALUES ($1::bigint, $2::bigint, TRUE, 0, 1, COALESCE($3::timestamptz, now()), COALESCE($3::timestamptz, now()), COALESCE($3::timestamptz, now()), 0, $4::bigint, $5::text, COALESCE($3::timestamptz, now()), now())
-		ON CONFLICT (user_id, item_id) DO UPDATE SET
-			watched = CASE
-				WHEN $4::bigint > 0 AND user_item_state.last_playback_id = $4::bigint THEN user_item_state.watched
-				WHEN user_item_state.watched_updated_at IS NULL
-				  OR user_item_state.watched_updated_at <= EXCLUDED.watched_updated_at
-				THEN TRUE
-				ELSE user_item_state.watched
-			END,
-			play_count = CASE
-				WHEN $4::bigint > 0 AND user_item_state.last_playback_id = $4::bigint THEN user_item_state.play_count
-				WHEN user_item_state.watched_updated_at IS NULL
-				  OR user_item_state.watched_updated_at <= EXCLUDED.watched_updated_at
-				THEN user_item_state.play_count + 1
-				ELSE user_item_state.play_count
-			END,
-			watched_updated_at = CASE
-				WHEN $4::bigint > 0 AND user_item_state.last_playback_id = $4::bigint THEN user_item_state.watched_updated_at
-				ELSE GREATEST(COALESCE(user_item_state.watched_updated_at, '-infinity'::timestamptz), EXCLUDED.watched_updated_at)
-			END,
-			position_ms = CASE
-				WHEN $4::bigint > 0 AND user_item_state.last_playback_id = $4::bigint THEN user_item_state.position_ms
-				WHEN COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) IS NULL
-				  OR COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) <= EXCLUDED.position_updated_at
-				THEN 0
-				ELSE user_item_state.position_ms
-			END,
-			active_playback_id = CASE
-				WHEN $4::bigint > 0 AND user_item_state.active_playback_id = $4::bigint THEN 0
-				WHEN $4::bigint = 0 THEN 0
-				ELSE user_item_state.active_playback_id
-			END,
-			last_playback_id = CASE
-				WHEN $4::bigint > 0 THEN $4::bigint
-				ELSE user_item_state.last_playback_id
-			END,
-			last_stop_reason = CASE
-				WHEN $4::bigint > 0 AND user_item_state.last_playback_id = $4::bigint THEN user_item_state.last_stop_reason
-				WHEN $5::text <> '' THEN $5::text
-				ELSE user_item_state.last_stop_reason
-			END,
-			last_stopped_at = CASE
-				WHEN $4::bigint > 0 AND user_item_state.last_playback_id = $4::bigint THEN user_item_state.last_stopped_at
-				ELSE COALESCE($3::timestamptz, now())
-			END,
-			last_played_at = GREATEST(COALESCE(user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.last_played_at),
-			position_updated_at = GREATEST(COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.position_updated_at),
-			updated_at = now()
-		RETURNING user_id, item_id, watched, position_ms, play_count, favorite, last_played_at, active_playback_id, last_playback_id, last_stop_reason`
+		SELECT user_id, item_id, watched, position_ms, play_count, favorite, last_played_at, active_playback_id, last_playback_id, last_stop_reason, FALSE AS duplicate
+		FROM up
+		UNION ALL
+		SELECT u.user_id, u.item_id, u.watched, u.position_ms, u.play_count, u.favorite, u.last_played_at, u.active_playback_id, u.last_playback_id, u.last_stop_reason, TRUE AS duplicate
+		FROM user_item_state u
+		WHERE u.user_id = $1::bigint AND u.item_id = $2::bigint
+		  AND NOT EXISTS (SELECT 1 FROM up)`
 
 	pgRecordStoppedProgressSQL = `
-		INSERT INTO user_item_state (
-			user_id, item_id, position_ms, last_played_at, position_updated_at,
-			active_playback_id, last_playback_id, last_stop_reason, last_stopped_at, updated_at
+		WITH up AS (
+			INSERT INTO user_item_state (
+				user_id, item_id, position_ms, last_played_at, position_updated_at,
+				active_playback_id, last_playback_id, last_stop_reason, last_stopped_at, updated_at
+			)
+			VALUES ($1::bigint, $2::bigint, $3::bigint, COALESCE($4::timestamptz, now()), COALESCE($4::timestamptz, now()), 0, $5::bigint, $6::text, COALESCE($4::timestamptz, now()), now())
+			ON CONFLICT (user_id, item_id) DO UPDATE SET
+				position_ms = CASE
+					WHEN $5::bigint > 0 AND user_item_state.active_playback_id > 0 AND user_item_state.active_playback_id <> $5::bigint
+					THEN user_item_state.position_ms
+					WHEN COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) IS NULL
+					  OR COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) <= EXCLUDED.position_updated_at
+					THEN EXCLUDED.position_ms
+					ELSE user_item_state.position_ms
+				END,
+				active_playback_id = CASE
+					WHEN $5::bigint > 0 AND user_item_state.active_playback_id = $5::bigint THEN 0
+					WHEN $5::bigint = 0 THEN 0
+					ELSE user_item_state.active_playback_id
+				END,
+				last_playback_id = CASE
+					WHEN $5::bigint > 0 AND (user_item_state.active_playback_id = 0 OR user_item_state.active_playback_id = $5::bigint)
+					THEN $5::bigint
+					ELSE user_item_state.last_playback_id
+				END,
+				last_stop_reason = CASE
+					WHEN $6::text <> '' AND ($5::bigint = 0 OR user_item_state.active_playback_id = 0 OR user_item_state.active_playback_id = $5::bigint)
+					THEN $6::text
+					ELSE user_item_state.last_stop_reason
+				END,
+				last_stopped_at = CASE
+					WHEN $5::bigint = 0 OR user_item_state.active_playback_id = 0 OR user_item_state.active_playback_id = $5::bigint
+					THEN COALESCE($4::timestamptz, now())
+					ELSE user_item_state.last_stopped_at
+				END,
+				last_played_at = CASE
+					WHEN $5::bigint > 0 AND user_item_state.active_playback_id > 0 AND user_item_state.active_playback_id <> $5::bigint
+					THEN user_item_state.last_played_at
+					ELSE GREATEST(COALESCE(user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.last_played_at)
+				END,
+				position_updated_at = CASE
+					WHEN $5::bigint > 0 AND user_item_state.active_playback_id > 0 AND user_item_state.active_playback_id <> $5::bigint
+					THEN user_item_state.position_updated_at
+					ELSE GREATEST(COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.position_updated_at)
+				END,
+				updated_at = now()
+			WHERE NOT ($5::bigint > 0 AND user_item_state.last_playback_id = $5::bigint)
+			RETURNING user_id, item_id, watched, position_ms, play_count, favorite, last_played_at, active_playback_id, last_playback_id, last_stop_reason
 		)
-		VALUES ($1::bigint, $2::bigint, $3::bigint, COALESCE($4::timestamptz, now()), COALESCE($4::timestamptz, now()), 0, $5::bigint, $6::text, COALESCE($4::timestamptz, now()), now())
-		ON CONFLICT (user_id, item_id) DO UPDATE SET
-			position_ms = CASE
-				WHEN $5::bigint > 0 AND user_item_state.last_playback_id = $5::bigint THEN user_item_state.position_ms
-				WHEN $5::bigint > 0 AND user_item_state.active_playback_id > 0 AND user_item_state.active_playback_id <> $5::bigint
-				THEN user_item_state.position_ms
-				WHEN COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) IS NULL
-				  OR COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) <= EXCLUDED.position_updated_at
-				THEN EXCLUDED.position_ms
-				ELSE user_item_state.position_ms
-			END,
-			active_playback_id = CASE
-				WHEN $5::bigint > 0 AND user_item_state.active_playback_id = $5::bigint THEN 0
-				WHEN $5::bigint = 0 THEN 0
-				ELSE user_item_state.active_playback_id
-			END,
-			last_playback_id = CASE
-				WHEN $5::bigint > 0 AND (user_item_state.active_playback_id = 0 OR user_item_state.active_playback_id = $5::bigint)
-				THEN $5::bigint
-				ELSE user_item_state.last_playback_id
-			END,
-			last_stop_reason = CASE
-				WHEN $5::bigint > 0 AND user_item_state.last_playback_id = $5::bigint THEN user_item_state.last_stop_reason
-				WHEN $6::text <> '' AND ($5::bigint = 0 OR user_item_state.active_playback_id = 0 OR user_item_state.active_playback_id = $5::bigint)
-				THEN $6::text
-				ELSE user_item_state.last_stop_reason
-			END,
-			last_stopped_at = CASE
-				WHEN $5::bigint > 0 AND user_item_state.last_playback_id = $5::bigint THEN user_item_state.last_stopped_at
-				WHEN $5::bigint = 0 OR user_item_state.active_playback_id = 0 OR user_item_state.active_playback_id = $5::bigint
-				THEN COALESCE($4::timestamptz, now())
-				ELSE user_item_state.last_stopped_at
-			END,
-			last_played_at = CASE
-				WHEN $5::bigint > 0 AND user_item_state.active_playback_id > 0 AND user_item_state.active_playback_id <> $5::bigint
-				THEN user_item_state.last_played_at
-				ELSE GREATEST(COALESCE(user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.last_played_at)
-			END,
-			position_updated_at = CASE
-				WHEN $5::bigint > 0 AND user_item_state.active_playback_id > 0 AND user_item_state.active_playback_id <> $5::bigint
-				THEN user_item_state.position_updated_at
-				ELSE GREATEST(COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.position_updated_at)
-			END,
-			updated_at = now()
-		RETURNING user_id, item_id, watched, position_ms, play_count, favorite, last_played_at, active_playback_id, last_playback_id, last_stop_reason`
+		SELECT user_id, item_id, watched, position_ms, play_count, favorite, last_played_at, active_playback_id, last_playback_id, last_stop_reason, FALSE AS duplicate
+		FROM up
+		UNION ALL
+		SELECT u.user_id, u.item_id, u.watched, u.position_ms, u.play_count, u.favorite, u.last_played_at, u.active_playback_id, u.last_playback_id, u.last_stop_reason, TRUE AS duplicate
+		FROM user_item_state u
+		WHERE u.user_id = $1::bigint AND u.item_id = $2::bigint
+		  AND NOT EXISTS (SELECT 1 FROM up)`
 
 	pgLockContainerRollupsSQL = `
 		WITH ordered AS MATERIALIZED (
@@ -753,6 +760,24 @@ func scanItemState(row pgx.Row) (ItemState, error) {
 		st.LastPlayedUnix = lp.UTC().UnixMilli()
 	}
 	return st, nil
+}
+
+func scanStopItemState(row pgx.Row) (ItemState, bool, error) {
+	var st ItemState
+	var lp *time.Time
+	var duplicate bool
+	if err := row.Scan(
+		&st.UserID, &st.ItemID, &st.Watched, &st.PositionMS,
+		&st.PlayCount, &st.Favorite, &lp,
+		&st.ActivePlaybackID, &st.LastPlaybackID, &st.LastStopReason,
+		&duplicate,
+	); err != nil {
+		return ItemState{}, false, err
+	}
+	if lp != nil {
+		st.LastPlayedUnix = lp.UTC().UnixMilli()
+	}
+	return st, duplicate, nil
 }
 
 func nullableUTC(t time.Time) *time.Time {
@@ -1429,22 +1454,17 @@ func (p *PGStore) CommitPlaybackStop(ctx context.Context, req StopPlaybackReques
 	pos := max(req.PositionMS, 0)
 	dur := max(req.LogicalDurationMS, 0)
 
-	existing, found, err := p.Get(ctx, req.UserID, req.ItemID)
-	if err != nil {
-		return ItemState{}, false, err
-	}
-	if found && req.PlaybackID > 0 && existing.LastPlaybackID == req.PlaybackID {
-		existing.EventUnixMS = eventUnixMS(now)
-		existing.TerminalPlaybackID = req.PlaybackID
-		return existing, true, nil
-	}
-
 	if !wasPresented {
 		// Unpresented planned instances never mutate watch history or resume.
+		existing, found, err := p.Get(ctx, req.UserID, req.ItemID)
+		if err != nil {
+			return ItemState{}, false, err
+		}
 		if found {
 			existing.EventUnixMS = eventUnixMS(now)
 			existing.TerminalPlaybackID = req.PlaybackID
-			return existing, false, nil
+			dup := req.PlaybackID > 0 && existing.LastPlaybackID == req.PlaybackID
+			return existing, dup, nil
 		}
 		return ItemState{
 			UserID:             req.UserID,
@@ -1455,17 +1475,24 @@ func (p *PGStore) CommitPlaybackStop(ctx context.Context, req StopPlaybackReques
 	}
 
 	tsArg := nullableUTC(now)
-	var st ItemState
+	var (
+		st        ItemState
+		duplicate bool
+		err       error
+	)
 	if completed {
-		st, err = scanItemState(p.pool.QueryRow(ctx, pgRecordStoppedCompletedSQL, req.UserID, req.ItemID, tsArg, req.PlaybackID, string(req.Reason)))
+		st, duplicate, err = scanStopItemState(p.pool.QueryRow(ctx, pgRecordStoppedCompletedSQL, req.UserID, req.ItemID, tsArg, req.PlaybackID, string(req.Reason)))
 	} else {
-		st, err = scanItemState(p.pool.QueryRow(ctx, pgRecordStoppedProgressSQL, req.UserID, req.ItemID, pos, tsArg, req.PlaybackID, string(req.Reason)))
+		st, duplicate, err = scanStopItemState(p.pool.QueryRow(ctx, pgRecordStoppedProgressSQL, req.UserID, req.ItemID, pos, tsArg, req.PlaybackID, string(req.Reason)))
 	}
 	if err != nil {
 		return ItemState{}, false, err
 	}
 	st.EventUnixMS = eventUnixMS(now)
 	st.TerminalPlaybackID = req.PlaybackID
+	if duplicate {
+		return st, true, nil
+	}
 	if completed {
 		p.scheduleContainerRollup(ctx, req.UserID, []int64{req.ItemID})
 	}

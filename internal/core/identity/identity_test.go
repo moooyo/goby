@@ -1556,11 +1556,15 @@ func TestResolveTokenSingleflightCoalescesConcurrentColdMisses(t *testing.T) {
 				errCh <- errors.New("principal mismatch")
 				return
 			}
-			// Mutate returned map/slice to prove per-caller clone isolation under -race.
-			p.User.UIPrefs["caller"] = idx
-			if len(p.User.AllowedLibraries) > 0 {
-				p.User.AllowedLibraries[0] = int64(100 + idx)
+			// Read returned immutable fields concurrently under -race; callers
+			// needing mutation must call User.Clone().
+			if p.User.UIPrefs["theme"] != "dark" || !slices.Equal(p.User.AllowedLibraries, []int64{1, 2}) {
+				errCh <- errors.New("principal prefs/libraries mismatch")
+				return
 			}
+			cloned := p.User.Clone()
+			cloned.UIPrefs["caller"] = idx
+			cloned.AllowedLibraries[0] = int64(100 + idx)
 		}(i)
 	}
 	close(start)

@@ -78,11 +78,16 @@ func (r *PGRepository) Create(ctx context.Context, col Collection, itemIDs []int
 	out.Kind = Kind(kindRaw)
 	out.Visibility = Visibility(visRaw)
 
-	for pos, itemID := range itemIDs {
+	if len(itemIDs) > 0 {
+		positions := make([]int, len(itemIDs))
+		for pos := range itemIDs {
+			positions[pos] = pos
+		}
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO collection_entries (collection_id, item_id, position, added_at)
-			VALUES ($1, $2, $3, $4)`,
-			out.ID, itemID, pos, out.CreatedAt.UTC(),
+			SELECT $1, u.item_id, u.pos, $4
+			FROM unnest($2::bigint[], $3::integer[]) AS u(item_id, pos)`,
+			out.ID, itemIDs, positions, out.CreatedAt.UTC(),
 		); err != nil {
 			return Collection{}, mapPGError(err)
 		}
@@ -100,18 +105,79 @@ func (r *PGRepository) GetDetail(ctx context.Context, collectionID int64) (Colle
 		return CollectionDetail{}, errors.New("collections: nil pg pool")
 	}
 
-	col, err := queryCollectionRow(ctx, r.pool, collectionID, false)
-	if err != nil {
-		return CollectionDetail{}, err
+	batch := &pgx.Batch{}
+	batch.Queue(`
+		SELECT
+			id, kind, COALESCE(owner_user_id, 0), visibility,
+			title, sort_title, overview, poster_blob_key,
+			created_at, updated_at
+		FROM collections
+		WHERE id = $1`, collectionID)
+	batch.Queue(`
+		SELECT collection_id, item_id, position, added_at
+		FROM collection_entries
+		WHERE collection_id = $1
+		ORDER BY position ASC, item_id ASC`, collectionID)
+	batch.Queue(`
+		SELECT collection_id, user_id, can_edit
+		FROM collection_shares
+		WHERE collection_id = $1
+		ORDER BY user_id ASC`, collectionID)
+
+	br := r.pool.SendBatch(ctx, batch)
+	defer func() { _ = br.Close() }()
+
+	var (
+		col     Collection
+		kindRaw string
+		visRaw  string
+	)
+	if err := br.QueryRow().Scan(
+		&col.ID, &kindRaw, &col.OwnerUserID, &visRaw,
+		&col.Title, &col.SortTitle, &col.Overview, &col.PosterBlobKey,
+		&col.CreatedAt, &col.UpdatedAt,
+	); err != nil {
+		return CollectionDetail{}, mapPGError(err)
 	}
-	entries, err := queryEntries(ctx, r.pool, collectionID)
+	col.Kind = Kind(kindRaw)
+	col.Visibility = Visibility(visRaw)
+
+	entRows, err := br.Query()
 	if err != nil {
-		return CollectionDetail{}, err
+		return CollectionDetail{}, mapPGError(err)
 	}
-	shares, err := queryShares(ctx, r.pool, collectionID)
+	entries := make([]Entry, 0)
+	for entRows.Next() {
+		var e Entry
+		if err := entRows.Scan(&e.CollectionID, &e.ItemID, &e.Position, &e.AddedAt); err != nil {
+			entRows.Close()
+			return CollectionDetail{}, mapPGError(err)
+		}
+		entries = append(entries, e)
+	}
+	entRows.Close()
+	if err := entRows.Err(); err != nil {
+		return CollectionDetail{}, mapPGError(err)
+	}
+
+	shareRows, err := br.Query()
 	if err != nil {
-		return CollectionDetail{}, err
+		return CollectionDetail{}, mapPGError(err)
 	}
+	var shares []Share
+	for shareRows.Next() {
+		var s Share
+		if err := shareRows.Scan(&s.CollectionID, &s.UserID, &s.CanEdit); err != nil {
+			shareRows.Close()
+			return CollectionDetail{}, mapPGError(err)
+		}
+		shares = append(shares, s)
+	}
+	shareRows.Close()
+	if err := shareRows.Err(); err != nil {
+		return CollectionDetail{}, mapPGError(err)
+	}
+
 	col.ItemCount = len(entries)
 	return CollectionDetail{
 		Collection: col,
@@ -683,14 +749,24 @@ func replaceEntriesTx(ctx context.Context, tx pgx.Tx, collectionID int64, entrie
 	if _, err := tx.Exec(ctx, `DELETE FROM collection_entries WHERE collection_id = $1`, collectionID); err != nil {
 		return mapPGError(err)
 	}
-	for _, e := range entries {
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO collection_entries (collection_id, item_id, position, added_at)
-			VALUES ($1, $2, $3, $4)`,
-			collectionID, e.ItemID, e.Position, e.AddedAt.UTC(),
-		); err != nil {
-			return mapPGError(err)
-		}
+	if len(entries) == 0 {
+		return nil
+	}
+	itemIDs := make([]int64, len(entries))
+	positions := make([]int, len(entries))
+	addedAts := make([]time.Time, len(entries))
+	for i, e := range entries {
+		itemIDs[i] = e.ItemID
+		positions[i] = e.Position
+		addedAts[i] = e.AddedAt.UTC()
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO collection_entries (collection_id, item_id, position, added_at)
+		SELECT $1, u.item_id, u.pos, u.added_at
+		FROM unnest($2::bigint[], $3::integer[], $4::timestamptz[]) AS u(item_id, pos, added_at)`,
+		collectionID, itemIDs, positions, addedAts,
+	); err != nil {
+		return mapPGError(err)
 	}
 	return nil
 }

@@ -511,10 +511,13 @@ func TestPG17Wave1AScopedPrefixETagDurableJobsAndCuration(t *testing.T) {
 	// 5. Manual split preservation + anti-hijack in PostgreSQL.
 	var duneItemID, ver4KID, asset4KID int64
 	if err := direct.QueryRow(ctx, `
-		SELECT mv.item_id, ma.version_id, ma.id
+		SELECT mv.item_id, ps.version_id, ma.id
 		FROM media_assets ma
-		JOIN media_versions mv ON mv.id = ma.version_id
-		WHERE ma.library_id = $1 AND ma.rel_path = 'Dune/Dune (2021) - 4K.mkv'`, libID).Scan(&duneItemID, &ver4KID, &asset4KID); err != nil {
+		JOIN playable_segments ps ON ps.asset_id = ma.id
+		JOIN media_versions mv ON mv.id = ps.version_id
+		WHERE ma.library_id = $1 AND ma.rel_path = 'Dune/Dune (2021) - 4K.mkv'
+		ORDER BY ps.version_id ASC, ps.part_index ASC
+		LIMIT 1`, libID).Scan(&duneItemID, &ver4KID, &asset4KID); err != nil {
 		t.Fatalf("query dune 4k binding: %v", err)
 	}
 	var splitItemID int64
@@ -540,7 +543,7 @@ func TestPG17Wave1AScopedPrefixETagDurableJobsAndCuration(t *testing.T) {
 		t.Fatalf("split replace rescan #2: stats=%+v err=%v", st, err)
 	}
 	var gotItemAfter, gotVerAfter int64
-	_ = direct.QueryRow(ctx, `SELECT mv.item_id, ma.version_id FROM media_assets ma JOIN media_versions mv ON mv.id = ma.version_id WHERE ma.id = $1`, asset4KID).Scan(&gotItemAfter, &gotVerAfter)
+	_ = direct.QueryRow(ctx, `SELECT mv.item_id, ps.version_id FROM playable_segments ps JOIN media_versions mv ON mv.id = ps.version_id WHERE ps.asset_id = $1 ORDER BY ps.version_id ASC, ps.part_index ASC LIMIT 1`, asset4KID).Scan(&gotItemAfter, &gotVerAfter)
 	if gotItemAfter != splitItemID || gotVerAfter != ver4KID {
 		t.Fatalf("split binding lost in PG: got (item=%d, ver=%d), want (item=%d, ver=%d)", gotItemAfter, gotVerAfter, splitItemID, ver4KID)
 	}
@@ -583,8 +586,8 @@ func TestPG17Wave1AScopedPrefixETagDurableJobsAndCuration(t *testing.T) {
 
 	// 6. Manual merge preservation in PostgreSQL.
 	var extItemID, zeroItemID, zeroVerID, zeroAssetID int64
-	_ = direct.QueryRow(ctx, `SELECT mv.item_id FROM media_assets ma JOIN media_versions mv ON mv.id = ma.version_id WHERE ma.library_id = $1 AND ma.rel_path = 'Dune Extended/Extra (2021).mkv'`, libID).Scan(&extItemID)
-	_ = direct.QueryRow(ctx, `SELECT mv.item_id, ma.version_id, ma.id FROM media_assets ma JOIN media_versions mv ON mv.id = ma.version_id WHERE ma.library_id = $1 AND ma.rel_path = 'Dune0/Zero (2021).mkv'`, libID).Scan(&zeroItemID, &zeroVerID, &zeroAssetID)
+	_ = direct.QueryRow(ctx, `SELECT mv.item_id FROM media_assets ma JOIN playable_segments ps ON ps.asset_id = ma.id JOIN media_versions mv ON mv.id = ps.version_id WHERE ma.library_id = $1 AND ma.rel_path = 'Dune Extended/Extra (2021).mkv' LIMIT 1`, libID).Scan(&extItemID)
+	_ = direct.QueryRow(ctx, `SELECT mv.item_id, ps.version_id, ma.id FROM media_assets ma JOIN playable_segments ps ON ps.asset_id = ma.id JOIN media_versions mv ON mv.id = ps.version_id WHERE ma.library_id = $1 AND ma.rel_path = 'Dune0/Zero (2021).mkv' LIMIT 1`, libID).Scan(&zeroItemID, &zeroVerID, &zeroAssetID)
 	if _, err := direct.Exec(ctx, `UPDATE media_versions SET item_id = $1, label = 'default (2)', is_default = FALSE WHERE id = $2`, extItemID, zeroVerID); err != nil {
 		t.Fatalf("move version for merge: %v", err)
 	}
@@ -600,7 +603,7 @@ func TestPG17Wave1AScopedPrefixETagDurableJobsAndCuration(t *testing.T) {
 		t.Fatalf("merge replace rescan #2: stats=%+v err=%v", st, err)
 	}
 	var mergedItemAfter, mergedVerAfter int64
-	_ = direct.QueryRow(ctx, `SELECT mv.item_id, ma.version_id FROM media_assets ma JOIN media_versions mv ON mv.id = ma.version_id WHERE ma.id = $1`, zeroAssetID).Scan(&mergedItemAfter, &mergedVerAfter)
+	_ = direct.QueryRow(ctx, `SELECT mv.item_id, ps.version_id FROM playable_segments ps JOIN media_versions mv ON mv.id = ps.version_id WHERE ps.asset_id = $1 ORDER BY ps.version_id ASC, ps.part_index ASC LIMIT 1`, zeroAssetID).Scan(&mergedItemAfter, &mergedVerAfter)
 	if mergedItemAfter != extItemID || mergedVerAfter != zeroVerID {
 		t.Fatalf("merge binding lost in PG: got (item=%d, ver=%d), want (item=%d, ver=%d)", mergedItemAfter, mergedVerAfter, extItemID, zeroVerID)
 	}

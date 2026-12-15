@@ -15,12 +15,12 @@ import (
 var _ Repository = (*PGRepository)(nil)
 
 const pageDurationsCTE = `page_durations AS (
-				SELECT DISTINCT ON (vps.item_id)
-					vps.item_id,
-					vps.duration_ms
+				SELECT DISTINCT ON (mv.item_id)
+					mv.item_id,
+					mv.duration_ms
 				FROM page p
-				JOIN v_version_playable_summary vps ON vps.item_id = p.id
-				ORDER BY vps.item_id, vps.is_default DESC, vps.version_id ASC
+				JOIN media_versions mv ON mv.item_id = p.id AND mv.primary_asset_id IS NOT NULL
+				ORDER BY mv.item_id, mv.is_default DESC, mv.id ASC
 			)`
 
 const itemSummarySelectCols = `ci.id,
@@ -44,14 +44,13 @@ const itemSummarySelectCols = `ci.id,
 			COALESCE(cm.tags, '{}'::text[]) AS tags`
 
 const (
-	rollupWatchedExprSQL  = `CASE WHEN ci.kind IN ('series', 'season', 'album') AND COALESCE(cic.total_count, 0) > 0 THEN COALESCE(ucs.watched_count, 0) >= cic.total_count ELSE COALESCE(uis.watched, FALSE) END`
-	rollupSelectColsSQL   = `GREATEST(0, COALESCE(cic.total_count, 0) - COALESCE(ucs.watched_count, 0)), CASE WHEN COALESCE(cic.total_count, 0) > 0 THEN LEAST(100.0::real, COALESCE(ucs.watched_count, 0)::real * 100.0 / cic.total_count::real) ELSE 0::real END`
+	rollupWatchedExprSQL  = `CASE WHEN ci.kind IN ('series', 'season', 'album') AND COALESCE(cic.leaf_count, 0) > 0 THEN COALESCE(ucs.watched_count, 0) >= cic.leaf_count ELSE COALESCE(uis.watched, FALSE) END`
+	rollupSelectColsSQL   = `GREATEST(0, COALESCE(cic.leaf_count, 0) - COALESCE(ucs.watched_count, 0)), CASE WHEN COALESCE(cic.leaf_count, 0) > 0 THEN LEAST(100.0::real, COALESCE(ucs.watched_count, 0)::real * 100.0 / cic.leaf_count::real) ELSE 0::real END`
 	noRollupSelectColsSQL = `0::integer, 0::real`
 )
 
-var liveContainerCountJoinSQL = "LEFT JOIN LATERAL (\n\t\t\t\t" +
-	buildContainerTotalCountSelectSQL("ci.kind", "ci.id", "l.default_ordering_scheme") +
-	"\n\t\t\t) cic ON TRUE"
+const liveContainerCountJoinSQL = `LEFT JOIN catalog_container_counts cic
+				ON cic.container_id = ci.id AND cic.scheme = l.default_ordering_scheme`
 
 func buildPageItemWithUserTail(userArg string, includeRollup bool) string {
 	watchedExpr := `COALESCE(uis.watched, FALSE)`
@@ -338,49 +337,37 @@ func (r *PGRepository) GetItemDetails(ctx context.Context, itemIDs []int64) (map
 
 	const assetsQ = `
 		WITH item_assets AS (
-			SELECT DISTINCT ON (target_version_id, asset_id)
-				target_version_id, seg_part_index, asset_id
-			FROM (
-				SELECT ps.version_id AS target_version_id, ps.part_index AS seg_part_index, ps.asset_id, 0 AS src_ord
-				FROM playable_segments ps
-				JOIN media_versions mv ON mv.id = ps.version_id
-				WHERE mv.item_id = ANY($1::bigint[])
-				UNION ALL
-				SELECT ma.version_id AS target_version_id, ma.part_index AS seg_part_index, ma.id AS asset_id, 1 AS src_ord
-				FROM media_assets ma
-				JOIN media_versions mv ON mv.id = ma.version_id
-				WHERE mv.item_id = ANY($1::bigint[])
-			) combined
-			ORDER BY target_version_id, asset_id, src_ord ASC, seg_part_index ASC
+			SELECT DISTINCT ON (ps.version_id, ps.asset_id)
+				ps.version_id, ps.part_index, ps.asset_id
+			FROM playable_segments ps
+			JOIN media_versions mv ON mv.id = ps.version_id
+			WHERE mv.item_id = ANY($1::bigint[])
+			ORDER BY ps.version_id ASC, ps.asset_id ASC, ps.part_index ASC
 		)
 		SELECT
-			ma.id, ia.target_version_id, ia.seg_part_index, ma.library_id, ma.rel_path, ma.file_size, ma.mtime_ns,
+			ma.id, ia.version_id, ia.part_index, ma.library_id, ma.rel_path, ma.file_size, ma.mtime_ns,
 			ma.fingerprint, ma.container, ma.duration_ms, ma.bitrate_bps, ma.media_revision, ma.status, ma.probe_source
 		FROM item_assets ia
 		JOIN media_assets ma ON ma.id = ia.asset_id
-		ORDER BY ia.target_version_id ASC, ia.seg_part_index ASC, ma.id ASC
+		ORDER BY ia.version_id ASC, ia.part_index ASC, ma.id ASC
 	`
 
 	// A freshly scanned library may not have planner statistics yet. Resolve
-	// one item's versions first, then probe the version/asset indexes for just
-	// those rows. OFFSET 0 keeps the correlated lookups from being flattened
-	// into repeated full-table scans. Bulk queries keep their normal joins.
+	// one item's versions first, then probe playable_segments for just those
+	// rows. OFFSET 0 keeps the correlated lookups from being flattened into
+	// repeated full-table scans. Bulk queries keep their normal joins.
 	const pointAssetIDs = `
 		FROM (
-			SELECT DISTINCT src.asset_id
+			SELECT DISTINCT ps.asset_id
 			FROM media_versions mv
 			CROSS JOIN LATERAL (
-				SELECT id AS asset_id FROM media_assets WHERE version_id = mv.id
-				UNION ALL
 				SELECT asset_id FROM playable_segments WHERE version_id = mv.id
 				OFFSET 0
-			) src
+			) ps
 			WHERE mv.item_id = $1
 		) ids
 		CROSS JOIN LATERAL `
 	const bulkAssetIDs = ` IN (
-		SELECT ma.id FROM media_assets ma JOIN media_versions mv ON mv.id = ma.version_id WHERE mv.item_id = ANY($1::bigint[])
-		UNION
 		SELECT ps.asset_id FROM playable_segments ps JOIN media_versions mv ON mv.id = ps.version_id WHERE mv.item_id = ANY($1::bigint[])
 	)`
 	const streamsQ = `
@@ -787,18 +774,18 @@ func (r *PGRepository) LoadUserItemStates(ctx context.Context, userID int64, ite
 		SELECT
 			ci.id,
 			CASE
-				WHEN ci.kind IN ('series', 'season', 'album') AND COALESCE(cic.total_count, 0) > 0
-				THEN COALESCE(ucs.watched_count, 0) >= cic.total_count
+				WHEN ci.kind IN ('series', 'season', 'album') AND COALESCE(cic.leaf_count, 0) > 0
+				THEN COALESCE(ucs.watched_count, 0) >= cic.leaf_count
 				ELSE COALESCE(uis.watched, FALSE)
 			END AS watched,
 			COALESCE(uis.position_ms, 0) AS position_ms,
 			COALESCE(uis.play_count, 0) AS play_count,
 			COALESCE(uis.favorite, FALSE) AS favorite,
 			COALESCE(uis.last_played_at, ucs.last_played_at) AS last_played_at,
-			GREATEST(0, COALESCE(cic.total_count, 0) - COALESCE(ucs.watched_count, 0)) AS unplayed_count,
+			GREATEST(0, COALESCE(cic.leaf_count, 0) - COALESCE(ucs.watched_count, 0)) AS unplayed_count,
 			CASE
-				WHEN COALESCE(cic.total_count, 0) > 0
-				THEN LEAST(100.0::real, COALESCE(ucs.watched_count, 0)::real * 100.0 / cic.total_count::real)
+				WHEN COALESCE(cic.leaf_count, 0) > 0
+				THEN LEAST(100.0::real, COALESCE(ucs.watched_count, 0)::real * 100.0 / cic.leaf_count::real)
 				ELSE 0::real
 			END AS played_percent
 		FROM catalog_items ci

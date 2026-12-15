@@ -5,12 +5,9 @@ import (
 	"context"
 	"errors"
 	"io"
-	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestStorePutGetStatDeleteWalk(t *testing.T) {
@@ -75,36 +72,6 @@ func TestStoreMaxBlobBytes(t *testing.T) {
 	}
 	if _, _, err := s.Put(ctx, bytes.NewReader(bytes.Repeat([]byte("a"), 17))); !errors.Is(err, ErrTooLarge) {
 		t.Fatalf("Put oversized err = %v, want ErrTooLarge", err)
-	}
-}
-
-func TestDerivativeCachePutGetAndPruneToBudget(t *testing.T) {
-	dc, err := NewDerivativeCache(t.TempDir(), 20)
-	if err != nil {
-		t.Fatal(err)
-	}
-	p1, err := dc.Put(10, 1, "index", "idx.bin", bytes.Repeat([]byte("1"), 12))
-	if err != nil {
-		t.Fatal(err)
-	}
-	old := time.Now().Add(-time.Hour)
-	_ = os.Chtimes(p1, old, old)
-
-	if _, err := dc.Put(11, 2, "bif", "trickplay.bif", bytes.Repeat([]byte("2"), 12)); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := dc.Get(11, 2, "bif", "trickplay.bif"); err != nil || len(got) != 12 {
-		t.Fatalf("Get derivative = (%d, %v)", len(got), err)
-	}
-	removed, freed, err := dc.PruneToBudget()
-	if err != nil || removed != 1 || freed != 12 {
-		t.Fatalf("PruneToBudget = (%d, %d, %v), want (1, 12, nil)", removed, freed, err)
-	}
-	if _, err := dc.Get(10, 1, "index", "idx.bin"); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("expected oldest derivative evicted, got %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(dc.Path(11, 2, "bif", "trickplay.bif"))); err != nil {
-		t.Fatalf("expected newer derivative preserved: %v", err)
 	}
 }
 

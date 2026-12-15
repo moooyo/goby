@@ -11,6 +11,7 @@ import (
 	"github.com/moooyo/goby/internal/core/ingest"
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/probe"
+	"github.com/moooyo/goby/internal/platform/pg"
 )
 
 // TestPG17GoMaintainedNextUpRollups verifies against real PostgreSQL 17 that:
@@ -83,6 +84,10 @@ func TestPG17GoMaintainedNextUpRollups(t *testing.T) {
 		`, ord.itemID, ord.parentID, ord.seriesID, ord.g, ord.n); err != nil {
 			t.Fatalf("insert ordering: %v", err)
 		}
+	}
+
+	if err := pg.RefreshAllMaterializedSummaries(ctx, pool); err != nil {
+		t.Fatalf("refresh materialized summaries: %v", err)
 	}
 
 	psStore := playstate.NewPGStore(pool)
@@ -197,6 +202,10 @@ func TestPG17ConcurrentSetWatchedRollupsNoLostUpdates(t *testing.T) {
 		`, epID, seasonID, seriesID, i+1); err != nil {
 			t.Fatalf("insert ep ordering %d: %v", i+1, err)
 		}
+	}
+
+	if err := pg.RefreshAllMaterializedSummaries(ctx, pool); err != nil {
+		t.Fatalf("refresh materialized summaries: %v", err)
 	}
 
 	psStore := playstate.NewPGStore(pool)
@@ -382,6 +391,9 @@ func TestPG17MergeItemsCrossSeasonClearsSourceUserContainerState(t *testing.T) {
 	insertOrdering(seasonB, seriesID, seriesID, 2, 0)
 	insertOrdering(epA, seasonA, seriesID, 1, 1)
 	insertOrdering(epB, seasonB, seriesID, 2, 1)
+	if err := pg.RefreshAllMaterializedSummaries(ctx, pool); err != nil {
+		t.Fatalf("refresh materialized summaries: %v", err)
+	}
 
 	// Attach one media_version to each episode so MergeItems moves a version cleanly.
 	for _, epID := range []int64{epA, epB} {

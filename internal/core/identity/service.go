@@ -30,8 +30,9 @@ const (
 	DefaultRevocationTTL = ticket.MaxTTL + time.Minute
 
 	// DefaultTokenCacheTTL bounds how long a resolved session remains in the
-	// in-process token LRU before revalidation (evicted synchronously on logout/disable).
-	DefaultTokenCacheTTL = 60 * time.Second
+	// in-process token SIEVE cache before revalidation (evicted synchronously on
+	// logout/disable/policy update via RevocationCache).
+	DefaultTokenCacheTTL = 15 * time.Minute
 
 	// DefaultRevocationPruneInterval is the default period between background
 	// sweeps that purge expired revocation entries from memory and storage.
@@ -46,9 +47,17 @@ const (
 
 	sessionTokenBytes    = 32
 	touchSessionInterval = time.Minute
+	touchShardCount      = 64
 	maxPendingTouches    = 65536
+	maxTouchesPerShard   = maxPendingTouches / touchShardCount
 	tokenFlightTimeout   = 15 * time.Second
 )
+
+type touchShard struct {
+	mu      sync.Mutex
+	pending map[int64]time.Time
+	_pad    [24]byte
+}
 
 var errNilRepository = errors.New("identity: nil repository")
 
@@ -174,8 +183,7 @@ type Service struct {
 	requireAuthGen     bool
 	now                func() time.Time
 
-	touchMu        sync.Mutex
-	pendingTouches map[int64]time.Time
+	touchShards [touchShardCount]touchShard
 
 	reconcileMu sync.Mutex
 
@@ -200,7 +208,9 @@ func NewService(repo Repository, opts ...Option) *Service {
 		tokenCacheTTL:      DefaultTokenCacheTTL,
 		touchFlushInterval: DefaultTouchFlushInterval,
 		now:                func() time.Time { return time.Now().UTC() },
-		pendingTouches:     make(map[int64]time.Time),
+	}
+	for i := range s.touchShards {
+		s.touchShards[i].pending = make(map[int64]time.Time)
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -244,21 +254,23 @@ func (s *Service) Close() error {
 	return nil
 }
 
-// recordTouch coalesces a session last_seen_at update in memory so hot-path
-// ResolveToken calls perform zero synchronous database writes.
+// recordTouch coalesces a session last_seen_at update in memory across 64
+// shards so hot-path ResolveToken calls perform zero synchronous DB writes
+// without contending on a single global mutex.
 func (s *Service) recordTouch(sessionID int64, seenAt time.Time) {
 	if sessionID <= 0 || s.repo == nil {
 		return
 	}
-	s.touchMu.Lock()
-	if prev, ok := s.pendingTouches[sessionID]; ok {
+	sh := &s.touchShards[revocationShardIndex(sessionID)]
+	sh.mu.Lock()
+	if prev, ok := sh.pending[sessionID]; ok {
 		if seenAt.After(prev) {
-			s.pendingTouches[sessionID] = seenAt
+			sh.pending[sessionID] = seenAt
 		}
-	} else if len(s.pendingTouches) < maxPendingTouches {
-		s.pendingTouches[sessionID] = seenAt
+	} else if len(sh.pending) < maxTouchesPerShard {
+		sh.pending[sessionID] = seenAt
 	}
-	s.touchMu.Unlock()
+	sh.mu.Unlock()
 }
 
 // FlushPendingTouches persists all coalesced session last_seen_at updates to
@@ -267,14 +279,28 @@ func (s *Service) FlushPendingTouches(ctx context.Context) int {
 	if s.repo == nil {
 		return 0
 	}
-	s.touchMu.Lock()
-	if len(s.pendingTouches) == 0 {
-		s.touchMu.Unlock()
+	var batch map[int64]time.Time
+	for i := range s.touchShards {
+		sh := &s.touchShards[i]
+		sh.mu.Lock()
+		if len(sh.pending) == 0 {
+			sh.mu.Unlock()
+			continue
+		}
+		shardBatch := sh.pending
+		sh.pending = make(map[int64]time.Time)
+		sh.mu.Unlock()
+		if batch == nil {
+			batch = shardBatch
+		} else {
+			for sid, ts := range shardBatch {
+				batch[sid] = ts
+			}
+		}
+	}
+	if len(batch) == 0 {
 		return 0
 	}
-	batch := s.pendingTouches
-	s.pendingTouches = make(map[int64]time.Time)
-	s.touchMu.Unlock()
 
 	if batcher, ok := s.repo.(SessionTouchBatcher); ok {
 		if err := batcher.TouchSessionsBatch(ctx, batch); err == nil {
@@ -848,9 +874,11 @@ func (s *Service) Authenticate(
 }
 
 // ResolveToken hashes rawToken with SHA-256 and resolves the active Principal,
-// using a bounded sharded in-memory session cache strictly gated by
-// RevocationCache (user/session/policy) with singleflight deduplication on cold
-// misses so hot API requests avoid per-request PostgreSQL lookups and stampedes.
+// using a bounded 64-sharded read-lock-free SIEVE session cache strictly gated
+// by RevocationCache (user/session/policy) with singleflight deduplication on
+// cold misses so hot API requests avoid per-request PostgreSQL lookups, write
+// locks, and deep User clones. Callers must treat returned Principal.User
+// slices and UIPrefs maps as read-only (call User.Clone() if mutating).
 func (s *Service) ResolveToken(ctx context.Context, rawToken string) (Principal, error) {
 	if rawToken == "" {
 		return Principal{}, ErrUnauthorized
@@ -863,7 +891,7 @@ func (s *Service) ResolveToken(ctx context.Context, rawToken string) (Principal,
 	}
 
 	if s.tokenFlight != nil {
-		res, err, shared := s.tokenFlight.DoShared(ctx, sum, func(flightCtx context.Context) (tokenFlightResult, error) {
+		res, err, _ := s.tokenFlight.DoShared(ctx, sum, func(flightCtx context.Context) (tokenFlightResult, error) {
 			flightNow := s.now().UTC()
 			if p, ok := s.resolveTokenFromCache(sum, flightNow); ok {
 				return tokenFlightResult{principal: p}, nil
@@ -877,11 +905,7 @@ func (s *Service) ResolveToken(ctx context.Context, rawToken string) (Principal,
 		if err != nil {
 			return Principal{}, err
 		}
-		p := res.principal
-		if shared {
-			p.User = p.User.Clone()
-		}
-		return p, nil
+		return res.principal, nil
 	}
 
 	return s.resolveTokenFromRepo(ctx, sum, now)
@@ -903,20 +927,12 @@ func (s *Service) resolveTokenFromCache(sum [32]byte, now time.Time) (Principal,
 		PolicyVersion: p.User.PolicyVersion,
 	}, now)
 	if !revoked && entry.cachedUntil.After(now) && entry.expiresAt.After(now) {
-		if now.Sub(entry.lastSeenAt) >= touchSessionInterval {
+		nowNano := now.UnixNano()
+		prevNano := entry.lastSeenAtNano.Load()
+		if nowNano-prevNano >= int64(touchSessionInterval) && entry.lastSeenAtNano.CompareAndSwap(prevNano, nowNano) {
 			s.recordTouch(p.SessionID, now)
-			entry.lastSeenAt = now
-			// Preserve entry.cachedUntil so TouchSession never extends
-			// the mandatory repository revalidation deadline.
-			s.tokens.put(sum, entry)
 		}
-		return Principal{
-			User:       p.User.Clone(),
-			SessionID:  p.SessionID,
-			Protocol:   p.Protocol,
-			DeviceID:   p.DeviceID,
-			ClientName: p.ClientName,
-		}, true
+		return p, true
 	}
 	// Stale, expired, or revoked: evict and fall through to authoritative repo.
 	s.tokens.delete(sum)
@@ -959,18 +975,16 @@ func (s *Service) resolveTokenFromRepo(ctx context.Context, sum [32]byte, now ti
 		if sess.ExpiresAt.Before(cachedUntil) {
 			cachedUntil = sess.ExpiresAt
 		}
-		s.tokens.put(sum, cachedSession{
-			principal: Principal{
-				User:       user.Clone(),
-				SessionID:  sess.ID,
-				Protocol:   sess.Protocol,
-				DeviceID:   sess.DeviceID,
-				ClientName: sess.ClientName,
-			},
-			expiresAt:   sess.ExpiresAt,
-			cachedUntil: cachedUntil,
-			lastSeenAt:  sess.LastSeenAt,
-		})
+		// Clone once on cache insertion so the cached Principal is isolated from
+		// any external references while serving read-only hits with zero clones.
+		cachedPrincipal := Principal{
+			User:       user.Clone(),
+			SessionID:  sess.ID,
+			Protocol:   sess.Protocol,
+			DeviceID:   sess.DeviceID,
+			ClientName: sess.ClientName,
+		}
+		s.tokens.put(sum, newCachedSession(cachedPrincipal, sess.ExpiresAt, cachedUntil, sess.LastSeenAt))
 	}
 	return principal, nil
 }

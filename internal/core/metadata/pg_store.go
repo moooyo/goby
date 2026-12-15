@@ -83,7 +83,32 @@ func (r *PGRepository) Get(ctx context.Context, itemID int64) (StoredMetadata, e
 		WHERE ci.id = $1
 	`
 
-	stored, err := scanStoredMetadataRow(r.pool.QueryRow(ctx, q, itemID))
+	batch := &pgx.Batch{}
+	batch.Queue(q, itemID)
+	batch.Queue(`
+		SELECT
+			ie.item_id,
+			e.kind,
+			e.name,
+			ie.role,
+			ie.character_name,
+			ie.sort_order
+		FROM item_entities ie
+		JOIN entities e ON e.id = ie.entity_id
+		WHERE ie.item_id = $1
+		ORDER BY ie.sort_order ASC, e.id ASC
+	`, itemID)
+	batch.Queue(`
+		SELECT item_id, scheme, group_num, item_num
+		FROM catalog_orderings
+		WHERE item_id = $1
+		ORDER BY scheme ASC
+	`, itemID)
+
+	br := r.pool.SendBatch(ctx, batch)
+	defer func() { _ = br.Close() }()
+
+	stored, err := scanStoredMetadataRow(br.QueryRow())
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return StoredMetadata{}, fmt.Errorf("%w: item %d", ErrNotFound, itemID)
@@ -91,20 +116,52 @@ func (r *PGRepository) Get(ctx context.Context, itemID int64) (StoredMetadata, e
 		return StoredMetadata{}, fmt.Errorf("metadata: get item %d: %w", itemID, err)
 	}
 
-	entities, err := r.loadEntities(ctx, []int64{itemID})
+	entRows, err := br.Query()
 	if err != nil {
-		return StoredMetadata{}, err
+		return StoredMetadata{}, fmt.Errorf("metadata: load entities %d: %w", itemID, err)
 	}
-	if list := entities[itemID]; len(list) > 0 {
-		stored.Canonical.Entities = list
+	var entList []metacodec.EntityRef
+	for entRows.Next() {
+		var (
+			id  int64
+			ref metacodec.EntityRef
+		)
+		if err := entRows.Scan(&id, &ref.Kind, &ref.Name, &ref.Role, &ref.Character, &ref.SortOrder); err != nil {
+			entRows.Close()
+			return StoredMetadata{}, fmt.Errorf("metadata: scan entity: %w", err)
+		}
+		entList = append(entList, ref)
+	}
+	entRows.Close()
+	if err := entRows.Err(); err != nil {
+		return StoredMetadata{}, fmt.Errorf("metadata: iterate entities: %w", err)
+	}
+	if len(entList) > 0 {
+		stored.Canonical.Entities = entList
 	}
 
-	orderings, err := r.loadOrderings(ctx, []int64{itemID})
+	ordRows, err := br.Query()
 	if err != nil {
-		return StoredMetadata{}, err
+		return StoredMetadata{}, fmt.Errorf("metadata: load orderings %d: %w", itemID, err)
 	}
-	if list := orderings[itemID]; len(list) > 0 {
-		stored.Canonical.Orderings = list
+	var ordList []metacodec.Ordering
+	for ordRows.Next() {
+		var (
+			id int64
+			o  metacodec.Ordering
+		)
+		if err := ordRows.Scan(&id, &o.Scheme, &o.GroupNum, &o.ItemNum); err != nil {
+			ordRows.Close()
+			return StoredMetadata{}, fmt.Errorf("metadata: scan ordering: %w", err)
+		}
+		ordList = append(ordList, o)
+	}
+	ordRows.Close()
+	if err := ordRows.Err(); err != nil {
+		return StoredMetadata{}, fmt.Errorf("metadata: iterate orderings: %w", err)
+	}
+	if len(ordList) > 0 {
+		stored.Canonical.Orderings = ordList
 	}
 
 	return stored, nil
@@ -454,6 +511,9 @@ func saveTx(
 			`, itemID, o.Scheme, existingParentID, existingSeriesID, o.GroupNum, o.ItemNum); err != nil {
 				return StoredMetadata{}, fmt.Errorf("metadata: upsert catalog_orderings %d (%s): %w", itemID, o.Scheme, err)
 			}
+		}
+		if err := pg.RefreshContainerCountsForItemsTx(ctx, tx, []int64{itemID}); err != nil {
+			return StoredMetadata{}, fmt.Errorf("metadata: refresh container counts %d: %w", itemID, err)
 		}
 	}
 

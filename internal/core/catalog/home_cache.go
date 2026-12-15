@@ -1,18 +1,19 @@
 package catalog
 
 import (
-	"container/list"
 	"slices"
-	"sync"
 	"time"
+
+	"github.com/moooyo/goby/internal/kernel/cache"
 )
 
 const (
-	homeCacheShards     = 16
-	defaultHomeCacheCap = 2048 // 128 entries per shard
-	defaultHomeCacheTTL = 15 * time.Second
-	playstateGenBuckets = 4096
-	libraryGenBuckets   = 256
+	homeCacheShards       = 64
+	defaultHomeCacheCap   = 4096
+	defaultSharedLatestCap = 512
+	defaultHomeCacheTTL   = 15 * time.Second
+	playstateGenBuckets   = 4096
+	libraryGenBuckets     = 256
 )
 
 type homeCacheKind uint8
@@ -38,30 +39,58 @@ type homeFlightKey struct {
 	psGen    uint64
 }
 
+type sharedLatestKey struct {
+	allLibs  bool
+	limit    int
+	libsHash uint64
+}
+
+type sharedLatestFlightKey struct {
+	key    sharedLatestKey
+	catGen uint64
+}
+
 type homeCacheEntry struct {
-	key      homeCacheKey
-	libIDs   []int64
-	catGen   uint64
-	psGen    uint64
-	storedAt time.Time
-	full     HomeResult
-	items    []ItemSummary
-	elem     *list.Element
+	libIDs []int64
+	catGen uint64
+	psGen  uint64
+	full   HomeResult
+	items  []ItemSummary
 }
 
-type homeCacheShard struct {
-	mu    sync.Mutex
-	cap   int
-	items map[homeCacheKey]*homeCacheEntry
-	lru   *list.List
+type sharedLatestEntry struct {
+	libIDs []int64
+	catGen uint64
+	items  []ItemSummary
 }
 
-// userHomeCache is a 16-shard bounded per-user LRU cache for PostgreSQL-direct
-// Home queries with short TTL and generation-fenced invalidation.
+func hashHomeKey(key homeCacheKey) uint64 {
+	h := uint64(key.userID) ^ (uint64(key.kind) * 0x9e3779b97f4a7c15) ^ key.libsHash
+	h ^= h >> 33
+	h *= 0xff51afd7ed558ccd
+	h ^= h >> 33
+	return h
+}
+
+func hashSharedLatestKey(key sharedLatestKey) uint64 {
+	h := key.libsHash ^ (uint64(key.limit) * 0x9e3779b97f4a7c15)
+	if key.allLibs {
+		h ^= 1
+	}
+	h ^= h >> 33
+	h *= 0xff51afd7ed558ccd
+	h ^= h >> 33
+	return h
+}
+
+// userHomeCache is a read-lock-free SIEVE cache for per-user Home queries plus
+// a cross-user shared base cache for static HomeLatest shelves (keyed only by
+// sorted library set + limit + catalog generation, unaffected by playstate churn).
 type userHomeCache struct {
-	shards [homeCacheShards]homeCacheShard
-	ttl    time.Duration
-	now    func() time.Time
+	inner        *cache.ShardedSIEVE[homeCacheKey, *homeCacheEntry]
+	sharedLatest *cache.ShardedSIEVE[sharedLatestKey, *sharedLatestEntry]
+	ttl          time.Duration
+	now          func() time.Time
 }
 
 func newUserHomeCache(totalCap int) *userHomeCache {
@@ -78,30 +107,16 @@ func newUserHomeCacheWithOptions(totalCap int, ttl time.Duration, now func() tim
 	if now == nil {
 		now = time.Now
 	}
-	perShard := (totalCap + homeCacheShards - 1) / homeCacheShards
-	if perShard < 1 {
-		perShard = 1
+	shards := homeCacheShards
+	if totalCap < shards {
+		shards = 1
 	}
-	c := &userHomeCache{
-		ttl: ttl,
-		now: now,
+	return &userHomeCache{
+		inner:        cache.NewShardedSIEVE[homeCacheKey, *homeCacheEntry](shards, totalCap, hashHomeKey),
+		sharedLatest: cache.NewShardedSIEVE[sharedLatestKey, *sharedLatestEntry](16, defaultSharedLatestCap, hashSharedLatestKey),
+		ttl:          ttl,
+		now:          now,
 	}
-	for i := range c.shards {
-		c.shards[i] = homeCacheShard{
-			cap:   perShard,
-			items: make(map[homeCacheKey]*homeCacheEntry, min(perShard, 32)),
-			lru:   list.New(),
-		}
-	}
-	return c
-}
-
-func (c *userHomeCache) shard(key homeCacheKey) *homeCacheShard {
-	h := uint64(key.userID) ^ (uint64(key.kind) * 0x9e3779b97f4a7c15)
-	h ^= h >> 33
-	h *= 0xff51afd7ed558ccd
-	h ^= h >> 33
-	return &c.shards[h&(homeCacheShards-1)]
 }
 
 func hashLibraryIDs(sortedLibs []int64) uint64 {
@@ -133,6 +148,18 @@ func cloneItemSummaries(src []ItemSummary) []ItemSummary {
 	return out
 }
 
+func cloneStaticItemSummaries(src []ItemSummary) []ItemSummary {
+	if len(src) == 0 {
+		return nil
+	}
+	out := slices.Clone(src)
+	for i := range out {
+		out[i].Tags = slices.Clone(out[i].Tags)
+		out[i].UserState = UserItemSummary{}
+	}
+	return out
+}
+
 func cloneLibraryViews(src []LibraryView) []LibraryView {
 	if len(src) == 0 {
 		return nil
@@ -149,165 +176,118 @@ func cloneHomeResult(src HomeResult) HomeResult {
 	}
 }
 
-// Len returns the total number of cached entries across all shards.
+// Len returns the total number of per-user cached entries across all shards.
 func (c *userHomeCache) Len() int {
-	if c == nil {
+	if c == nil || c.inner == nil {
 		return 0
 	}
-	total := 0
-	for i := range c.shards {
-		sh := &c.shards[i]
-		sh.mu.Lock()
-		total += len(sh.items)
-		sh.mu.Unlock()
-	}
-	return total
+	return c.inner.Len()
 }
 
 func (c *userHomeCache) GetFull(key homeCacheKey, sortedLibs []int64, catGen, psGen uint64) (HomeResult, bool) {
-	if c == nil {
+	if c == nil || c.inner == nil {
 		return HomeResult{}, false
 	}
-	now := c.now()
-	sh := c.shard(key)
-	sh.mu.Lock()
-	ent, ok := sh.items[key]
-	if !ok {
-		sh.mu.Unlock()
+	ent, ok := c.inner.Get(key, c.now().UnixNano())
+	if !ok || ent == nil {
 		return HomeResult{}, false
 	}
-	if (c.ttl > 0 && now.Sub(ent.storedAt) >= c.ttl) || ent.catGen != catGen || ent.psGen != psGen {
-		delete(sh.items, key)
-		sh.lru.Remove(ent.elem)
-		sh.mu.Unlock()
+	if ent.catGen != catGen || ent.psGen != psGen || !slices.Equal(ent.libIDs, sortedLibs) {
 		return HomeResult{}, false
 	}
-	if !slices.Equal(ent.libIDs, sortedLibs) {
-		sh.mu.Unlock()
-		return HomeResult{}, false
-	}
-	sh.lru.MoveToFront(ent.elem)
-	snapshot := ent.full
-	sh.mu.Unlock()
-	return cloneHomeResult(snapshot), true
+	return cloneHomeResult(ent.full), true
 }
 
 func (c *userHomeCache) SetFull(key homeCacheKey, sortedLibs []int64, catGen, psGen uint64, res HomeResult) {
-	if c == nil {
+	if c == nil || c.inner == nil {
 		return
 	}
 	cloned := cloneHomeResult(res)
 	libsCopy := slices.Clone(sortedLibs)
-	now := c.now()
-
-	sh := c.shard(key)
-	sh.mu.Lock()
-	defer sh.mu.Unlock()
-
-	if existing, ok := sh.items[key]; ok {
-		if slices.Equal(existing.libIDs, libsCopy) && (existing.catGen > catGen || existing.psGen > psGen) {
-			return
-		}
-		existing.libIDs = libsCopy
-		existing.catGen = catGen
-		existing.psGen = psGen
-		existing.storedAt = now
-		existing.full = cloned
-		existing.items = nil
-		sh.lru.MoveToFront(existing.elem)
-		return
-	}
-
-	if len(sh.items) >= sh.cap {
-		if tail := sh.lru.Back(); tail != nil {
-			evicted := tail.Value.(*homeCacheEntry)
-			delete(sh.items, evicted.key)
-			sh.lru.Remove(tail)
-		}
-	}
-
+	exp := c.now().Add(c.ttl).UnixNano()
 	ent := &homeCacheEntry{
-		key:      key,
-		libIDs:   libsCopy,
-		catGen:   catGen,
-		psGen:    psGen,
-		storedAt: now,
-		full:     cloned,
+		libIDs: libsCopy,
+		catGen: catGen,
+		psGen:  psGen,
+		full:   cloned,
 	}
-	ent.elem = sh.lru.PushFront(ent)
-	sh.items[key] = ent
+	c.inner.PutConditional(key, false, 0, func(existing *homeCacheEntry, exists bool) (*homeCacheEntry, int64, bool) {
+		if exists && existing != nil && slices.Equal(existing.libIDs, libsCopy) && (existing.catGen > catGen || existing.psGen > psGen) {
+			return existing, 0, false
+		}
+		return ent, exp, true
+	}, nil)
 }
 
 func (c *userHomeCache) GetSection(key homeCacheKey, sortedLibs []int64, catGen, psGen uint64) ([]ItemSummary, bool) {
-	if c == nil {
+	if c == nil || c.inner == nil {
 		return nil, false
 	}
-	now := c.now()
-	sh := c.shard(key)
-	sh.mu.Lock()
-	ent, ok := sh.items[key]
-	if !ok {
-		sh.mu.Unlock()
+	ent, ok := c.inner.Get(key, c.now().UnixNano())
+	if !ok || ent == nil {
 		return nil, false
 	}
-	if (c.ttl > 0 && now.Sub(ent.storedAt) >= c.ttl) || ent.catGen != catGen || ent.psGen != psGen {
-		delete(sh.items, key)
-		sh.lru.Remove(ent.elem)
-		sh.mu.Unlock()
+	if ent.catGen != catGen || ent.psGen != psGen || !slices.Equal(ent.libIDs, sortedLibs) {
 		return nil, false
 	}
-	if !slices.Equal(ent.libIDs, sortedLibs) {
-		sh.mu.Unlock()
-		return nil, false
-	}
-	sh.lru.MoveToFront(ent.elem)
-	snapshot := ent.items
-	sh.mu.Unlock()
-	return cloneItemSummaries(snapshot), true
+	return cloneItemSummaries(ent.items), true
 }
 
 func (c *userHomeCache) SetSection(key homeCacheKey, sortedLibs []int64, catGen, psGen uint64, items []ItemSummary) {
-	if c == nil {
+	if c == nil || c.inner == nil {
 		return
 	}
 	cloned := cloneItemSummaries(items)
 	libsCopy := slices.Clone(sortedLibs)
-	now := c.now()
-
-	sh := c.shard(key)
-	sh.mu.Lock()
-	defer sh.mu.Unlock()
-
-	if existing, ok := sh.items[key]; ok {
-		if slices.Equal(existing.libIDs, libsCopy) && (existing.catGen > catGen || existing.psGen > psGen) {
-			return
+	exp := c.now().Add(c.ttl).UnixNano()
+	ent := &homeCacheEntry{
+		libIDs: libsCopy,
+		catGen: catGen,
+		psGen:  psGen,
+		items:  cloned,
+	}
+	c.inner.PutConditional(key, false, 0, func(existing *homeCacheEntry, exists bool) (*homeCacheEntry, int64, bool) {
+		if exists && existing != nil && slices.Equal(existing.libIDs, libsCopy) && (existing.catGen > catGen || existing.psGen > psGen) {
+			return existing, 0, false
 		}
-		existing.libIDs = libsCopy
-		existing.catGen = catGen
-		existing.psGen = psGen
-		existing.storedAt = now
-		existing.full = HomeResult{}
-		existing.items = cloned
-		sh.lru.MoveToFront(existing.elem)
+		return ent, exp, true
+	}, nil)
+}
+
+// GetSharedLatest returns a cloned user-state-free Latest shelf shared across
+// all users with the exact same library set and limit.
+func (c *userHomeCache) GetSharedLatest(key sharedLatestKey, sortedLibs []int64, catGen uint64) ([]ItemSummary, bool) {
+	if c == nil || c.sharedLatest == nil {
+		return nil, false
+	}
+	ent, ok := c.sharedLatest.Get(key, c.now().UnixNano())
+	if !ok || ent == nil {
+		return nil, false
+	}
+	if ent.catGen != catGen || !slices.Equal(ent.libIDs, sortedLibs) {
+		return nil, false
+	}
+	return cloneStaticItemSummaries(ent.items), true
+}
+
+// SetSharedLatest stores a user-state-free Latest shelf shared across all users
+// with the same library set and limit.
+func (c *userHomeCache) SetSharedLatest(key sharedLatestKey, sortedLibs []int64, catGen uint64, items []ItemSummary) {
+	if c == nil || c.sharedLatest == nil {
 		return
 	}
-
-	if len(sh.items) >= sh.cap {
-		if tail := sh.lru.Back(); tail != nil {
-			evicted := tail.Value.(*homeCacheEntry)
-			delete(sh.items, evicted.key)
-			sh.lru.Remove(tail)
+	cloned := cloneStaticItemSummaries(items)
+	libsCopy := slices.Clone(sortedLibs)
+	exp := c.now().Add(c.ttl).UnixNano()
+	ent := &sharedLatestEntry{
+		libIDs: libsCopy,
+		catGen: catGen,
+		items:  cloned,
+	}
+	c.sharedLatest.PutConditional(key, false, 0, func(existing *sharedLatestEntry, exists bool) (*sharedLatestEntry, int64, bool) {
+		if exists && existing != nil && slices.Equal(existing.libIDs, libsCopy) && existing.catGen > catGen {
+			return existing, 0, false
 		}
-	}
-
-	ent := &homeCacheEntry{
-		key:      key,
-		libIDs:   libsCopy,
-		catGen:   catGen,
-		psGen:    psGen,
-		storedAt: now,
-		items:    cloned,
-	}
-	ent.elem = sh.lru.PushFront(ent)
-	sh.items[key] = ent
+		return ent, exp, true
+	}, nil)
 }

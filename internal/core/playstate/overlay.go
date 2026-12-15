@@ -1,7 +1,6 @@
 package playstate
 
 import (
-	"container/list"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -10,18 +9,18 @@ import (
 )
 
 const (
-	// DefaultMaxCachedUsers is the default active-user LRU capacity for the
+	// DefaultMaxCachedUsers is the default active-user SIEVE capacity for the
 	// in-memory live playstate overlay.
 	DefaultMaxCachedUsers int = 16384
 	// DefaultOverlayTTL bounds retention of live overlay entries in memory for
 	// already-persisted transitions and idle sessions.
 	DefaultOverlayTTL = 15 * time.Second
 	// overlayShards shards per-user live playstate overlay state across 64
-	// independent mutexes to eliminate cross-user lock contention on hot catalog
-	// reads and playback heartbeats.
+	// independent RWMutexes to eliminate cross-user lock contention on hot
+	// catalog reads and playback heartbeats.
 	overlayShards = 64
 	// maxLockedOverlayPage bounds how many items may be overlaid while holding
-	// a single shard mutex; larger exports snapshot the user's entries first.
+	// a single shard RLock; larger exports snapshot the user's entries first.
 	maxLockedOverlayPage = 128
 )
 
@@ -43,14 +42,68 @@ type overlayUserEntry struct {
 	nextExpiry time.Time // lower bound; overwrites may delay but never advance an expiry
 	userID     int64
 	deltas     map[int64]overlayDelta
-	elem       *list.Element
+	visited    atomic.Bool
+	prev, next *overlayUserEntry
 }
 
 type overlayShard struct {
-	mu      sync.Mutex
-	cap     int
-	users   map[int64]*overlayUserEntry
-	userLRU *list.List
+	mu    sync.RWMutex
+	cap   int
+	users map[int64]*overlayUserEntry
+	head  *overlayUserEntry // newest insertions
+	tail  *overlayUserEntry // oldest insertions
+	hand  *overlayUserEntry // SIEVE eviction hand (walks tail -> head)
+	_pad  [16]byte
+}
+
+func (sh *overlayShard) pushHeadLocked(u *overlayUserEntry) {
+	u.prev = nil
+	u.next = sh.head
+	if sh.head != nil {
+		sh.head.prev = u
+	} else {
+		sh.tail = u
+	}
+	sh.head = u
+}
+
+func (sh *overlayShard) removeLocked(u *overlayUserEntry) {
+	if sh.hand == u {
+		sh.hand = u.prev
+	}
+	if u.prev != nil {
+		u.prev.next = u.next
+	} else {
+		sh.head = u.next
+	}
+	if u.next != nil {
+		u.next.prev = u.prev
+	} else {
+		sh.tail = u.prev
+	}
+	u.prev = nil
+	u.next = nil
+}
+
+func (sh *overlayShard) evictOneLocked() bool {
+	o := sh.hand
+	if o == nil {
+		o = sh.tail
+	}
+	if o == nil {
+		return false
+	}
+	for o.visited.Load() {
+		o.visited.Store(false)
+		o = o.prev
+		if o == nil {
+			o = sh.tail
+		}
+	}
+	sh.hand = o.prev
+	sh.removeLocked(o)
+	delete(sh.users, o.userID)
+	return true
 }
 
 type liveOverlay struct {
@@ -81,9 +134,8 @@ func newLiveOverlay(maxCachedUsers int, ttl time.Duration, nowFn func() time.Tim
 	}
 	for i := range o.shards {
 		o.shards[i] = overlayShard{
-			cap:     perShardCap,
-			users:   make(map[int64]*overlayUserEntry),
-			userLRU: list.New(),
+			cap:   perShardCap,
+			users: make(map[int64]*overlayUserEntry),
 		}
 	}
 	return o
@@ -123,8 +175,6 @@ func (u *overlayUserEntry) noteExpiry(at time.Time) {
 	}
 }
 
-// Avoid scanning all recent updates on every heartbeat. A refresh can leave
-// an early deadline, which costs one extra scan but never masks an expiry.
 func (o *liveOverlay) pruneExpiredLocked(u *overlayUserEntry, now time.Time) {
 	if u == nil || len(u.deltas) == 0 || now.Before(u.nextExpiry) {
 		return
@@ -141,24 +191,22 @@ func (o *liveOverlay) pruneExpiredLocked(u *overlayUserEntry, now time.Time) {
 
 func (o *liveOverlay) ensureUserLocked(sh *overlayShard, userID int64) (*overlayUserEntry, bool) {
 	if u, ok := sh.users[userID]; ok {
-		sh.userLRU.MoveToFront(u.elem)
+		if !u.visited.Load() {
+			u.visited.Store(true)
+		}
 		return u, false
 	}
 	u := &overlayUserEntry{
 		userID: userID,
 		deltas: make(map[int64]overlayDelta),
 	}
-	u.elem = sh.userLRU.PushFront(u)
+	sh.pushHeadLocked(u)
 	sh.users[userID] = u
 	var delta int64 = 1
 	for len(sh.users) > sh.cap {
-		back := sh.userLRU.Back()
-		if back == nil {
+		if !sh.evictOneLocked() {
 			break
 		}
-		old := back.Value.(*overlayUserEntry)
-		sh.userLRU.Remove(back)
-		delete(sh.users, old.userID)
 		delta--
 	}
 	if delta != 0 {
@@ -187,10 +235,7 @@ func (o *liveOverlay) evictGlobalOverflow(skipShard int) {
 				sh.mu.Unlock()
 				return
 			}
-			if back := sh.userLRU.Back(); back != nil {
-				old := back.Value.(*overlayUserEntry)
-				sh.userLRU.Remove(back)
-				delete(sh.users, old.userID)
+			if sh.evictOneLocked() {
 				o.cachedUsers.Add(-1)
 				evicted = true
 				sh.mu.Unlock()
@@ -279,10 +324,10 @@ func (o *liveOverlay) hasUser(userID int64) bool {
 		return false
 	}
 	sh := o.userShard(userID)
-	sh.mu.Lock()
+	sh.mu.RLock()
 	u := sh.users[userID]
 	has := u != nil && len(u.deltas) > 0
-	sh.mu.Unlock()
+	sh.mu.RUnlock()
 	return has
 }
 
@@ -291,24 +336,27 @@ func (o *liveOverlay) lookup(userID, itemID int64) (OverlayEntry, bool) {
 		return OverlayEntry{}, false
 	}
 	sh := o.userShard(userID)
-	sh.mu.Lock()
+	sh.mu.RLock()
 	u := sh.users[userID]
 	if u == nil {
-		sh.mu.Unlock()
+		sh.mu.RUnlock()
 		return OverlayEntry{}, false
 	}
 	d, ok := u.deltas[itemID]
 	if !ok {
-		sh.mu.Unlock()
+		sh.mu.RUnlock()
 		return OverlayEntry{}, false
 	}
 	if !d.expiresAt.IsZero() && !o.now().Before(d.expiresAt) {
-		delete(u.deltas, itemID)
-		sh.mu.Unlock()
+		sh.mu.RUnlock()
 		return OverlayEntry{}, false
 	}
-	sh.mu.Unlock()
-	return d.entry, true
+	if !u.visited.Load() {
+		u.visited.Store(true)
+	}
+	entry := d.entry
+	sh.mu.RUnlock()
+	return entry, true
 }
 
 func (o *liveOverlay) recentUserDeltas(userID int64) map[int64]OverlayEntry {
@@ -316,23 +364,27 @@ func (o *liveOverlay) recentUserDeltas(userID int64) map[int64]OverlayEntry {
 		return nil
 	}
 	sh := o.userShard(userID)
-	sh.mu.Lock()
+	sh.mu.RLock()
 	u := sh.users[userID]
 	if u == nil || len(u.deltas) == 0 {
-		sh.mu.Unlock()
+		sh.mu.RUnlock()
 		return nil
 	}
 	now := o.now()
-	o.pruneExpiredLocked(u, now)
-	if len(u.deltas) == 0 {
-		sh.mu.Unlock()
-		return nil
+	if !u.visited.Load() {
+		u.visited.Store(true)
 	}
-	cp := make(map[int64]OverlayEntry, len(u.deltas))
+	var cp map[int64]OverlayEntry
 	for id, d := range u.deltas {
+		if !d.expiresAt.IsZero() && !now.Before(d.expiresAt) {
+			continue
+		}
+		if cp == nil {
+			cp = make(map[int64]OverlayEntry, len(u.deltas))
+		}
 		cp[id] = d.entry
 	}
-	sh.mu.Unlock()
+	sh.mu.RUnlock()
 	return cp
 }
 
@@ -343,7 +395,7 @@ func (o *liveOverlay) invalidateUser(userID int64) {
 	sh := o.userShard(userID)
 	sh.mu.Lock()
 	if u, ok := sh.users[userID]; ok {
-		sh.userLRU.Remove(u.elem)
+		sh.removeLocked(u)
 		delete(sh.users, userID)
 		o.cachedUsers.Add(-1)
 	}
@@ -358,8 +410,10 @@ func (o *liveOverlay) invalidateAllUsers() {
 		sh := &o.shards[i]
 		sh.mu.Lock()
 		if n := len(sh.users); n > 0 {
-			sh.users = make(map[int64]*overlayUserEntry)
-			sh.userLRU.Init()
+			clear(sh.users)
+			sh.head = nil
+			sh.tail = nil
+			sh.hand = nil
 			o.cachedUsers.Add(-int64(n))
 		}
 		sh.mu.Unlock()
@@ -372,12 +426,12 @@ func (o *liveOverlay) stats() (cachedUsers int, approxBytes int64) {
 	}
 	for i := range o.shards {
 		sh := &o.shards[i]
-		sh.mu.Lock()
+		sh.mu.RLock()
 		cachedUsers += len(sh.users)
 		for _, u := range sh.users {
 			approxBytes += 128 + int64(len(u.deltas))*64
 		}
-		sh.mu.Unlock()
+		sh.mu.RUnlock()
 	}
 	return cachedUsers, approxBytes
 }
@@ -437,7 +491,7 @@ func (s *Service) LookupOverlay(userID, itemID int64) (OverlayEntry, bool) {
 }
 
 // OverlaySlice applies live playstate overlay entries onto items in place.
-// Pages up to 128 items hold a single shard mutex once with 0 heap allocations;
+// Pages up to 128 items hold a single shard RLock once with 0 heap allocations;
 // larger slices take a snapshot first so unbounded walks cannot pin a shard lock.
 func OverlaySlice[T any](s *Service, userID int64, items []T, itemID func(*T) int64, apply func(*T, OverlayEntry)) {
 	if s == nil || s.overlay == nil || userID == 0 || len(items) == 0 {
@@ -457,24 +511,26 @@ func OverlaySlice[T any](s *Service, userID int64, items []T, itemID func(*T) in
 		return
 	}
 	sh := o.userShard(userID)
-	sh.mu.Lock()
+	sh.mu.RLock()
 	u := sh.users[userID]
 	if u == nil || len(u.deltas) == 0 {
-		sh.mu.Unlock()
+		sh.mu.RUnlock()
 		return
+	}
+	if !u.visited.Load() {
+		u.visited.Store(true)
 	}
 	now := o.now()
 	for i := range items {
 		id := itemID(&items[i])
 		if d, ok := u.deltas[id]; ok {
 			if !d.expiresAt.IsZero() && !now.Before(d.expiresAt) {
-				delete(u.deltas, id)
 				continue
 			}
 			apply(&items[i], d.entry)
 		}
 	}
-	sh.mu.Unlock()
+	sh.mu.RUnlock()
 }
 
 // RecentUserDeltas returns a snapshot of live overlay entries for userID, or

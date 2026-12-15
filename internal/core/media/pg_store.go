@@ -1,7 +1,6 @@
 package media
 
 import (
-	"container/list"
 	"context"
 	"errors"
 	"fmt"
@@ -15,14 +14,15 @@ import (
 
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/ingest"
+	"github.com/moooyo/goby/internal/kernel/cache"
 	"github.com/moooyo/goby/internal/kernel/probe"
 	"github.com/moooyo/goby/internal/kernel/singleflight"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
 const (
-	assetCacheShards          = 16
-	assetCachePerShard        = 256 // 4,096 hot assets bounded in memory
+	assetCacheShards          = 64
+	assetCachePerShard        = 64 // 4,096 hot assets bounded in memory across 64 read-lock-free shards
 	defaultAssetCacheTTL      = 10 * time.Minute
 	defaultAssetFlightTimeout = 10 * time.Second
 )
@@ -47,30 +47,28 @@ type libraryURIFlightKey struct {
 
 type cachedAssetEntry struct {
 	directOnly bool
-	assetID    int64
 	meta       AssetMeta
-	storedAt   time.Time
-	el         *list.Element
 }
 
-type assetCacheShard struct {
-	mu    sync.Mutex
-	epoch uint64
-	items map[int64]*cachedAssetEntry
-	order *list.List // front = newest, back = oldest
+func hashAssetID(assetID int64) uint64 {
+	h := uint64(assetID)
+	h ^= h >> 33
+	h *= 0xff51afd7ed558ccd
+	h ^= h >> 33
+	return h
 }
 
-// PGAssetResolver resolves active media assets from PostgreSQL with a 16-shard
-// epoch-fenced true-LRU cache, TTL expiration, and singleflight coalescing.
-// ResolveAssetMeta serves purely from PostgreSQL and memory without opening any
-// storage backend; ResolveAsset / BackendForURI open storage lazily on demand.
+// PGAssetResolver resolves active media assets from PostgreSQL with a 64-shard
+// epoch-fenced read-lock-free SIEVE cache, TTL expiration, and singleflight
+// coalescing. ResolveAssetMeta serves purely from PostgreSQL and memory without
+// opening any storage backend; ResolveAsset / BackendForURI open storage lazily.
 type PGAssetResolver struct {
 	pool      *pgxpool.Pool
 	storage   storage.BackendOpener
 	ttl       time.Duration
 	now       func() time.Time
 	flight    *singleflight.Group[assetFlightKey, AssetMeta]
-	shards    [assetCacheShards]assetCacheShard
+	cache     *cache.ShardedSIEVE[int64, cachedAssetEntry]
 	libMu     sync.RWMutex
 	libEpoch  uint64
 	libURIs   map[int64]string
@@ -79,20 +77,16 @@ type PGAssetResolver struct {
 
 // NewPGAssetResolver constructs a PGAssetResolver backed by pool and storageOpener.
 func NewPGAssetResolver(pool *pgxpool.Pool, storageOpener storage.BackendOpener) *PGAssetResolver {
-	r := &PGAssetResolver{
+	return &PGAssetResolver{
 		pool:      pool,
 		storage:   storageOpener,
 		ttl:       defaultAssetCacheTTL,
 		now:       time.Now,
 		flight:    singleflight.New[assetFlightKey, AssetMeta](defaultAssetFlightTimeout),
+		cache:     cache.NewShardedSIEVE[int64, cachedAssetEntry](assetCacheShards, assetCacheShards*assetCachePerShard, hashAssetID),
 		libURIs:   make(map[int64]string, 16),
 		libFlight: singleflight.New[libraryURIFlightKey, string](defaultAssetFlightTimeout),
 	}
-	for i := range r.shards {
-		r.shards[i].items = make(map[int64]*cachedAssetEntry, 64)
-		r.shards[i].order = list.New()
-	}
-	return r
 }
 
 // SetTTL overrides the asset cache TTL.
@@ -115,15 +109,10 @@ func (r *PGAssetResolver) Stats() AssetCacheStats {
 		Shards:           assetCacheShards,
 		CapacityPerShard: assetCachePerShard,
 	}
-	if r == nil {
+	if r == nil || r.cache == nil {
 		return st
 	}
-	for i := range r.shards {
-		sh := &r.shards[i]
-		sh.mu.Lock()
-		st.CachedItems += len(sh.items)
-		sh.mu.Unlock()
-	}
+	st.CachedItems = r.cache.Len()
 	return st
 }
 
@@ -141,125 +130,52 @@ func (r *PGAssetResolver) effectiveTTL() time.Duration {
 	return defaultAssetCacheTTL
 }
 
-func (r *PGAssetResolver) shard(assetID int64) *assetCacheShard {
-	h := uint64(assetID)
-	h ^= h >> 33
-	h *= 0xff51afd7ed558ccd
-	h ^= h >> 33
-	return &r.shards[h&(assetCacheShards-1)]
-}
-
 func (r *PGAssetResolver) getCached(assetID int64) (AssetMeta, uint64, bool) {
 	return r.lookup(assetID, false)
 }
 
 func (r *PGAssetResolver) lookup(assetID int64, direct bool) (AssetMeta, uint64, bool) {
-	sh := r.shard(assetID)
-	now := r.nowFn()
-	ttl := r.effectiveTTL()
-
-	sh.mu.Lock()
-	epoch := sh.epoch
-	if ent, ok := sh.items[assetID]; ok && (direct || !ent.directOnly) {
-		if ttl > 0 && !ent.storedAt.IsZero() && now.Sub(ent.storedAt) > ttl {
-			if sh.order != nil && ent.el != nil {
-				sh.order.Remove(ent.el)
-				ent.el = nil
-			}
-			delete(sh.items, assetID)
-			sh.mu.Unlock()
-			return AssetMeta{}, epoch, false
-		}
-		if sh.order != nil && ent.el != nil {
-			sh.order.MoveToFront(ent.el)
-		}
-		meta := ent.meta
-		sh.mu.Unlock()
-		return meta, epoch, true
+	if r == nil || r.cache == nil {
+		return AssetMeta{}, 0, false
 	}
-	sh.mu.Unlock()
-	return AssetMeta{}, epoch, false
+	ent, epoch, ok := r.cache.GetWithEpoch(assetID, r.nowFn().UnixNano())
+	if !ok || (!direct && ent.directOnly) {
+		return AssetMeta{}, epoch, false
+	}
+	return ent.meta, epoch, true
 }
 
 func (r *PGAssetResolver) putCached(assetID int64, meta AssetMeta) {
-	if r == nil || assetID <= 0 {
-		return
-	}
-	sh := r.shard(assetID)
-	sh.mu.Lock()
-	r.putCachedLocked(sh, assetID, meta, r.nowFn(), false)
-	sh.mu.Unlock()
+	r.putAsset(assetID, false, 0, meta, false)
 }
 
 func (r *PGAssetResolver) putCachedIfEpoch(assetID int64, expectEpoch uint64, meta AssetMeta) {
-	if r == nil || assetID <= 0 {
-		return
-	}
-	sh := r.shard(assetID)
-	sh.mu.Lock()
-	if sh.epoch == expectEpoch {
-		r.putCachedLocked(sh, assetID, meta, r.nowFn(), false)
-	}
-	sh.mu.Unlock()
+	r.putAsset(assetID, true, expectEpoch, meta, false)
 }
 
-func (r *PGAssetResolver) putCachedLocked(sh *assetCacheShard, assetID int64, meta AssetMeta, now time.Time, directOnly bool) {
-	if sh.items == nil {
-		sh.items = make(map[int64]*cachedAssetEntry, 64)
-	}
-	if sh.order == nil {
-		sh.order = list.New()
-	}
-	if existing, exists := sh.items[assetID]; exists {
-		// A late direct load never downgrades full technical metadata.
-		if directOnly {
-			return
-		}
-		existing.directOnly = false
-		existing.meta = meta
-		existing.storedAt = now
-		if existing.el != nil {
-			sh.order.MoveToFront(existing.el)
-		} else {
-			existing.el = sh.order.PushFront(existing)
-		}
+func (r *PGAssetResolver) putAsset(assetID int64, checkEpoch bool, expectEpoch uint64, meta AssetMeta, directOnly bool) {
+	if r == nil || r.cache == nil || assetID <= 0 {
 		return
 	}
-	for len(sh.items) >= assetCachePerShard {
-		back := sh.order.Back()
-		if back == nil {
-			break
+	var exp int64
+	if ttl := r.effectiveTTL(); ttl > 0 {
+		exp = r.nowFn().Add(ttl).UnixNano()
+	}
+	r.cache.PutConditional(assetID, checkEpoch, expectEpoch, func(cur cachedAssetEntry, exists bool) (cachedAssetEntry, int64, bool) {
+		if exists && directOnly && !cur.directOnly {
+			// A late direct load never downgrades full technical metadata.
+			return cur, 0, false
 		}
-		evict := back.Value.(*cachedAssetEntry)
-		sh.order.Remove(back)
-		delete(sh.items, evict.assetID)
-	}
-	ent := &cachedAssetEntry{
-		directOnly: directOnly,
-		assetID:    assetID,
-		meta:       meta,
-		storedAt:   now,
-	}
-	ent.el = sh.order.PushFront(ent)
-	sh.items[assetID] = ent
+		return cachedAssetEntry{directOnly: directOnly, meta: meta}, exp, true
+	}, nil)
 }
 
 // InvalidateAsset evicts assetID and advances its shard epoch to fence concurrent loads.
 func (r *PGAssetResolver) InvalidateAsset(assetID int64) {
-	if r == nil || assetID <= 0 {
+	if r == nil || r.cache == nil || assetID <= 0 {
 		return
 	}
-	sh := r.shard(assetID)
-	sh.mu.Lock()
-	sh.epoch++
-	if ent, ok := sh.items[assetID]; ok {
-		if sh.order != nil && ent.el != nil {
-			sh.order.Remove(ent.el)
-			ent.el = nil
-		}
-		delete(sh.items, assetID)
-	}
-	sh.mu.Unlock()
+	r.cache.DeleteAndBumpEpoch(assetID)
 }
 
 // InvalidateLibrary evicts all cached assets belonging to libraryID.
@@ -271,20 +187,10 @@ func (r *PGAssetResolver) InvalidateLibrary(libraryID int64) {
 	r.libEpoch++
 	delete(r.libURIs, libraryID)
 	r.libMu.Unlock()
-	for i := range r.shards {
-		sh := &r.shards[i]
-		sh.mu.Lock()
-		sh.epoch++
-		for id, ent := range sh.items {
-			if ent.meta.LibraryID == libraryID {
-				if sh.order != nil && ent.el != nil {
-					sh.order.Remove(ent.el)
-					ent.el = nil
-				}
-				delete(sh.items, id)
-			}
-		}
-		sh.mu.Unlock()
+	if r.cache != nil {
+		r.cache.DeleteIfAndBumpEpoch(func(_ int64, ent cachedAssetEntry) bool {
+			return ent.meta.LibraryID == libraryID
+		}, nil)
 	}
 }
 
@@ -297,15 +203,8 @@ func (r *PGAssetResolver) InvalidateAll() {
 	r.libEpoch++
 	clear(r.libURIs)
 	r.libMu.Unlock()
-	for i := range r.shards {
-		sh := &r.shards[i]
-		sh.mu.Lock()
-		sh.epoch++
-		clear(sh.items)
-		if sh.order != nil {
-			sh.order.Init()
-		}
-		sh.mu.Unlock()
+	if r.cache != nil {
+		r.cache.ClearAndBumpEpoch()
 	}
 }
 
@@ -442,22 +341,16 @@ func (r *PGAssetResolver) resolveMeta(ctx context.Context, assetID int64, direct
 				return AssetMeta{}, err
 			}
 			r.putLibraryURIIfEpoch(m.LibraryID, libEpoch, m.StorageURI)
-			sh := r.shard(assetID)
-			sh.mu.Lock()
-			if sh.epoch == startEpoch {
-				r.putCachedLocked(sh, assetID, m, r.nowFn(), true)
-			}
-			sh.mu.Unlock()
+			r.putAsset(assetID, true, startEpoch, m, true)
 			return m, nil
 		}
 
 		var batch pgx.Batch
 		batch.Queue(`
 			SELECT
-				ma.id, COALESCE(mv.item_id, ps_mv.item_id, 0), ma.library_id, ma.rel_path, ma.file_size, ma.mtime_ns,
+				ma.id, COALESCE(ps_mv.item_id, 0), ma.library_id, ma.rel_path, ma.file_size, ma.mtime_ns,
 				ma.container, ma.duration_ms, ma.media_revision, ma.probe_source, l.storage_uri
 			FROM media_assets ma
-			LEFT JOIN media_versions mv ON mv.id = ma.version_id
 			LEFT JOIN LATERAL (
 				SELECT mv2.item_id
 				FROM playable_segments ps
@@ -465,7 +358,7 @@ func (r *PGAssetResolver) resolveMeta(ctx context.Context, assetID int64, direct
 				WHERE ps.asset_id = ma.id
 				ORDER BY ps.version_id ASC, ps.part_index ASC
 				LIMIT 1
-			) ps_mv ON mv.item_id IS NULL
+			) ps_mv ON TRUE
 			JOIN libraries l ON l.id = ma.library_id AND l.deleted_at IS NULL
 			WHERE ma.id = $1 AND ma.status = 'active'
 		`, assetID)
@@ -636,26 +529,17 @@ func (r *PGAssetResolver) ResolveAsset(ctx context.Context, assetID int64) (Asse
 }
 
 // ResolveAssetItemIDs returns all distinct catalog item IDs referencing assetID
-// via either media_versions or playable_segments.
+// via playable_segments.
 func (r *PGAssetResolver) ResolveAssetItemIDs(ctx context.Context, assetID int64) ([]int64, error) {
 	if r == nil || r.pool == nil || assetID <= 0 {
 		return nil, nil
 	}
 	rows, err := r.pool.Query(ctx, `
-		SELECT DISTINCT item_id
-		FROM (
-			SELECT mv.item_id
-			FROM media_assets ma
-			JOIN media_versions mv ON mv.id = ma.version_id
-			WHERE ma.id = $1 AND ma.version_id IS NOT NULL
-			UNION
-			SELECT mv.item_id
-			FROM playable_segments ps
-			JOIN media_versions mv ON mv.id = ps.version_id
-			WHERE ps.asset_id = $1
-		) items
-		WHERE item_id > 0
-		ORDER BY item_id ASC
+		SELECT DISTINCT mv.item_id
+		FROM playable_segments ps
+		JOIN media_versions mv ON mv.id = ps.version_id
+		WHERE ps.asset_id = $1 AND mv.item_id > 0
+		ORDER BY mv.item_id ASC
 	`, assetID)
 	if err != nil {
 		return nil, err
@@ -699,18 +583,12 @@ func (r *PGAssetResolver) ResolveAssetItemID(ctx context.Context, assetID int64)
 
 	var itemID int64
 	if err := r.pool.QueryRow(ctx, `
-		SELECT COALESCE(mv.item_id, ps_mv.item_id, 0)
-		FROM media_assets ma
-		LEFT JOIN media_versions mv ON mv.id = ma.version_id
-		LEFT JOIN LATERAL (
-			SELECT mv2.item_id
-			FROM playable_segments ps
-			JOIN media_versions mv2 ON mv2.id = ps.version_id
-			WHERE ps.asset_id = ma.id
-			ORDER BY ps.version_id ASC, ps.part_index ASC
-			LIMIT 1
-		) ps_mv ON mv.item_id IS NULL
-		WHERE ma.id = $1
+		SELECT COALESCE(mv.item_id, 0)
+		FROM playable_segments ps
+		JOIN media_versions mv ON mv.id = ps.version_id
+		WHERE ps.asset_id = $1
+		ORDER BY ps.version_id ASC, ps.part_index ASC
+		LIMIT 1
 	`, assetID).Scan(&itemID); err != nil {
 		return 0, false
 	}
@@ -1004,18 +882,12 @@ func (s *PGMediaStore) ResolveAssetItemID(ctx context.Context, assetID int64) (i
 	}
 	var itemID int64
 	err := s.pool.QueryRow(ctx, `
-		SELECT COALESCE(mv.item_id, ps_mv.item_id, 0)
-		FROM media_assets ma
-		LEFT JOIN media_versions mv ON mv.id = ma.version_id
-		LEFT JOIN LATERAL (
-			SELECT mv2.item_id
-			FROM playable_segments ps
-			JOIN media_versions mv2 ON mv2.id = ps.version_id
-			WHERE ps.asset_id = ma.id
-			ORDER BY ps.version_id ASC, ps.part_index ASC
-			LIMIT 1
-		) ps_mv ON mv.item_id IS NULL
-		WHERE ma.id = $1
+		SELECT COALESCE(mv.item_id, 0)
+		FROM playable_segments ps
+		JOIN media_versions mv ON mv.id = ps.version_id
+		WHERE ps.asset_id = $1
+		ORDER BY ps.version_id ASC, ps.part_index ASC
+		LIMIT 1
 	`, assetID).Scan(&itemID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {

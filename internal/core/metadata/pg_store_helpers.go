@@ -201,66 +201,125 @@ func syncItemEntitiesTx(ctx context.Context, tx pgx.Tx, itemID int64, entities [
 		uNormNames = append(uNormNames, e.normName)
 	}
 
-	// Lock any existing matching entities in deterministic (kind, norm_name) order
-	// and record their prior display names so we detect entity renames.
+	// Read existing matching entities lock-free first so unchanged shared entities
+	// (common genres/actors/studios) never take FOR UPDATE locks or generate WAL.
 	prevRows, err := tx.Query(ctx, `
-		SELECT e.kind, e.norm_name, e.name
+		SELECT e.id, e.kind, e.norm_name, e.name
 		FROM entities e
 		JOIN unnest($1::text[], $2::text[]) AS u(kind, norm_name)
-		  ON e.kind = u.kind AND e.norm_name = u.norm_name
-		ORDER BY e.kind ASC, e.norm_name ASC
-		FOR UPDATE`,
+		  ON e.kind = u.kind AND e.norm_name = u.norm_name`,
 		uKinds, uNormNames,
 	)
 	if err != nil {
-		return nil, fmt.Errorf("metadata: lock existing entities for item %d: %w", itemID, err)
+		return nil, fmt.Errorf("metadata: lookup existing entities for item %d: %w", itemID, err)
 	}
+	entityIDs := make(map[entityLookupKey]int64, len(uKinds))
 	prevNames := make(map[entityLookupKey]string, len(uKinds))
 	for prevRows.Next() {
-		var k, nn, n string
-		if err := prevRows.Scan(&k, &nn, &n); err != nil {
+		var (
+			id       int64
+			k, nn, n string
+		)
+		if err := prevRows.Scan(&id, &k, &nn, &n); err != nil {
 			prevRows.Close()
 			return nil, fmt.Errorf("metadata: scan existing entity: %w", err)
 		}
-		prevNames[entityLookupKey{kind: k, normName: nn}] = n
+		lk := entityLookupKey{kind: k, normName: nn}
+		entityIDs[lk] = id
+		prevNames[lk] = n
 	}
 	prevRows.Close()
 	if err := prevRows.Err(); err != nil {
 		return nil, fmt.Errorf("metadata: iterate existing entities: %w", err)
 	}
 
-	// Bulk UNNEST upsert entities in one round-trip.
-	upRows, err := tx.Query(ctx, `
-		INSERT INTO entities (kind, name, norm_name)
-		SELECT k, n, nn
-		FROM unnest($1::text[], $2::text[], $3::text[]) AS u(k, n, nn)
-		ON CONFLICT (kind, norm_name) DO UPDATE SET name = EXCLUDED.name
-		RETURNING id, kind, norm_name, name`,
-		uKinds, uNames, uNormNames,
+	var (
+		insKinds, insNames, insNormNames []string
+		updIDs                           []int64
+		updNames                         []string
+		renamedEntityIDs                 []int64
 	)
-	if err != nil {
-		return nil, fmt.Errorf("metadata: bulk upsert entities for item %d: %w", itemID, err)
-	}
-	entityIDs := make(map[entityLookupKey]int64, len(uKinds))
-	var renamedEntityIDs []int64
-	for upRows.Next() {
-		var (
-			id       int64
-			k, nn, n string
-		)
-		if err := upRows.Scan(&id, &k, &nn, &n); err != nil {
-			upRows.Close()
-			return nil, fmt.Errorf("metadata: scan upserted entity: %w", err)
+	for i := range uKinds {
+		lk := entityLookupKey{kind: uKinds[i], normName: uNormNames[i]}
+		id, exists := entityIDs[lk]
+		if !exists {
+			insKinds = append(insKinds, uKinds[i])
+			insNames = append(insNames, uNames[i])
+			insNormNames = append(insNormNames, uNormNames[i])
+		} else if prevNames[lk] != uNames[i] {
+			updIDs = append(updIDs, id)
+			updNames = append(updNames, uNames[i])
 		}
-		lk := entityLookupKey{kind: k, normName: nn}
-		entityIDs[lk] = id
-		if oldName, existed := prevNames[lk]; existed && oldName != n {
+	}
+
+	if len(insKinds) > 0 {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO entities (kind, name, norm_name)
+			SELECT k, n, nn
+			FROM unnest($1::text[], $2::text[], $3::text[]) AS u(k, n, nn)
+			ON CONFLICT (kind, norm_name) DO NOTHING`,
+			insKinds, insNames, insNormNames,
+		); err != nil {
+			return nil, fmt.Errorf("metadata: insert missing entities for item %d: %w", itemID, err)
+		}
+		insRows, err := tx.Query(ctx, `
+			SELECT e.id, e.kind, e.norm_name, e.name
+			FROM entities e
+			JOIN unnest($1::text[], $2::text[]) AS u(kind, norm_name)
+			  ON e.kind = u.kind AND e.norm_name = u.norm_name`,
+			insKinds, insNormNames,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("metadata: resolve inserted entities for item %d: %w", itemID, err)
+		}
+		for insRows.Next() {
+			var (
+				id       int64
+				k, nn, n string
+			)
+			if err := insRows.Scan(&id, &k, &nn, &n); err != nil {
+				insRows.Close()
+				return nil, fmt.Errorf("metadata: scan inserted entity: %w", err)
+			}
+			lk := entityLookupKey{kind: k, normName: nn}
+			entityIDs[lk] = id
+			// If a concurrent worker inserted the same (kind, norm_name) with a different display name, update below.
+			if idx := uniqueIdx[lk]; n != uNames[idx] {
+				updIDs = append(updIDs, id)
+				updNames = append(updNames, uNames[idx])
+			}
+		}
+		insRows.Close()
+		if err := insRows.Err(); err != nil {
+			return nil, fmt.Errorf("metadata: iterate inserted entities: %w", err)
+		}
+	}
+
+	if len(updIDs) > 0 {
+		renRows, err := tx.Query(ctx, `
+			UPDATE entities e
+			SET name = u.name
+			FROM unnest($1::bigint[], $2::text[]) AS u(id, name)
+			WHERE e.id = u.id
+			  AND e.name IS DISTINCT FROM u.name
+			RETURNING e.id`,
+			updIDs, updNames,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("metadata: update renamed entities for item %d: %w", itemID, err)
+		}
+		for renRows.Next() {
+			var id int64
+			if err := renRows.Scan(&id); err != nil {
+				renRows.Close()
+				return nil, fmt.Errorf("metadata: scan renamed entity: %w", err)
+			}
 			renamedEntityIDs = append(renamedEntityIDs, id)
 		}
-	}
-	upRows.Close()
-	if err := upRows.Err(); err != nil {
-		return nil, fmt.Errorf("metadata: iterate upserted entities: %w", err)
+		renRows.Close()
+		if err := renRows.Err(); err != nil {
+			return nil, fmt.Errorf("metadata: iterate renamed entities: %w", err)
+		}
 	}
 
 	// Bulk UNNEST insert item_entities in one round-trip.

@@ -187,14 +187,23 @@ func scanExistingAssetSlice(rows pgx.Rows, limit int) (ExistingAssetPage, error)
 	}, nil
 }
 
-const existingAssetColumnsSQL = `a.id, COALESCE(v.item_id, 0), COALESCE(a.version_id, 0), a.part_index, a.source_key,
+const existingAssetColumnsSQL = `a.id, COALESCE(v.item_id, 0), COALESCE(ps0.version_id, 0), COALESCE(ps0.part_index, 0), a.source_key,
 	       a.rel_path, a.file_size, a.mtime_ns, a.etag,
 	       a.media_revision, a.jobs_revision, a.fingerprint, a.status, a.sidecar_digest`
 
+const existingAssetVersionJoinSQL = `
+	LEFT JOIN LATERAL (
+		SELECT ps.version_id, ps.part_index
+		FROM playable_segments ps
+		WHERE ps.asset_id = a.id
+		ORDER BY ps.version_id ASC, ps.part_index ASC
+		LIMIT 1
+	) ps0 ON TRUE
+	LEFT JOIN media_versions v ON v.id = ps0.version_id`
+
 const existingAssetSelectPrefixSQL = `
 	SELECT ` + existingAssetColumnsSQL + `
-	FROM media_assets a
-	LEFT JOIN media_versions v ON v.id = a.version_id
+	FROM media_assets a` + existingAssetVersionJoinSQL + `
 	WHERE a.library_id = $1`
 
 const existingAssetOrderLimitSuffixSQL = `
@@ -436,8 +445,7 @@ func (r *PGRepository) LoadRelocationCandidates(ctx context.Context, libraryID i
 			JOIN media_assets a
 			  ON a.library_id = $1
 			 AND a.fingerprint = u.fp
-			 AND a.file_size = u.fs
-			LEFT JOIN media_versions v ON v.id = a.version_id
+			 AND a.file_size = u.fs` + existingAssetVersionJoinSQL + `
 			WHERE a.fingerprint <> ''
 			  AND a.status IN ('active', 'missing')`,
 			libraryID, fps, sizes,
@@ -600,6 +608,7 @@ func markMissingAssetsTx(ctx context.Context, tx pgx.Tx, libraryID int64, relPat
 		var (
 			markedCount int
 			itemIDs     []int64
+			versionIDs  []int64
 		)
 		err := tx.QueryRow(ctx, `
 			WITH updated AS (
@@ -608,26 +617,27 @@ func markMissingAssetsTx(ctx context.Context, tx pgx.Tx, libraryID int64, relPat
 				WHERE library_id = $1
 				  AND status = 'active'
 				  AND rel_path = ANY($2::text[])
-				RETURNING id, version_id
+				RETURNING id
 			),
 			affected AS (
-				SELECT mv.item_id
-				FROM updated u
-				JOIN media_versions mv ON mv.id = u.version_id
-				WHERE u.version_id IS NOT NULL
-				UNION
-				SELECT mv.item_id
+				SELECT DISTINCT mv.item_id, ps.version_id
 				FROM updated u
 				JOIN playable_segments ps ON ps.asset_id = u.id
 				JOIN media_versions mv ON mv.id = ps.version_id
 			)
 			SELECT
 				(SELECT COUNT(*)::int FROM updated),
-				COALESCE(ARRAY(SELECT item_id FROM affected WHERE item_id > 0 ORDER BY item_id ASC), '{}'::bigint[])`,
+				COALESCE(ARRAY(SELECT DISTINCT item_id FROM affected WHERE item_id > 0 ORDER BY item_id ASC), '{}'::bigint[]),
+				COALESCE(ARRAY(SELECT DISTINCT version_id FROM affected WHERE version_id > 0 ORDER BY version_id ASC), '{}'::bigint[])`,
 			libraryID, chunk,
-		).Scan(&markedCount, &itemIDs)
+		).Scan(&markedCount, &itemIDs, &versionIDs)
 		if err != nil {
 			return 0, nil, err
+		}
+		if len(versionIDs) > 0 {
+			if err := pg.RefreshVersionSummariesTx(ctx, tx, versionIDs); err != nil {
+				return 0, nil, err
+			}
 		}
 		totalMarked += markedCount
 		allItemIDs = append(allItemIDs, itemIDs...)
@@ -699,6 +709,7 @@ func (r *PGRepository) RelocateAssets(ctx context.Context, libraryID int64, move
 	records := make([]UpsertedRecord, 0, len(sortedMoves))
 	err := r.runTx(ctx, func(tx pgx.Tx) error {
 		var outboxItemIDs []int64
+		var restoredVersionIDs []int64
 		for start := 0; start < len(sortedMoves); start += maxBulkUnnestRows {
 			end := min(start+maxBulkUnnestRows, len(sortedMoves))
 			rows, err := tx.Query(ctx, `
@@ -722,14 +733,10 @@ func (r *PGRepository) RelocateAssets(ctx context.Context, libraryID int64, move
 					JOIN prev p ON p.id = u.asset_id
 					WHERE a.id = u.asset_id
 					  AND a.library_id = $1
-					RETURNING a.id AS asset_id, a.version_id, a.rel_path, a.media_revision, (p.old_status <> 'active') AS status_changed
+					RETURNING a.id AS asset_id, a.rel_path, a.media_revision, (p.old_status <> 'active') AS status_changed
 				),
 				affected AS (
-					SELECT v.item_id, v.id AS version_id, u.asset_id, u.rel_path, u.media_revision, u.status_changed
-					FROM updated u
-					JOIN media_versions v ON v.id = u.version_id
-					UNION
-					SELECT v.item_id, v.id AS version_id, u.asset_id, u.rel_path, u.media_revision, u.status_changed
+					SELECT DISTINCT v.item_id, v.id AS version_id, u.asset_id, u.rel_path, u.media_revision, u.status_changed
 					FROM updated u
 					JOIN playable_segments ps ON ps.asset_id = u.asset_id
 					JOIN media_versions v ON v.id = ps.version_id
@@ -752,8 +759,13 @@ func (r *PGRepository) RelocateAssets(ctx context.Context, libraryID int64, move
 					return err
 				}
 				records = append(records, rec)
-				if statusChanged && rec.ItemID > 0 {
-					outboxItemIDs = append(outboxItemIDs, rec.ItemID)
+				if statusChanged {
+					if rec.ItemID > 0 {
+						outboxItemIDs = append(outboxItemIDs, rec.ItemID)
+					}
+					if rec.VersionID > 0 {
+						restoredVersionIDs = append(restoredVersionIDs, rec.VersionID)
+					}
 				}
 			}
 			rows.Close()
@@ -762,6 +774,11 @@ func (r *PGRepository) RelocateAssets(ctx context.Context, libraryID int64, move
 			}
 		}
 
+		if len(restoredVersionIDs) > 0 {
+			if err := pg.RefreshVersionSummariesTx(ctx, tx, restoredVersionIDs); err != nil {
+				return err
+			}
+		}
 		if len(outboxItemIDs) > 0 {
 			return pg.TouchSearchUpdatedAtTx(ctx, tx, outboxItemIDs)
 		}
@@ -1012,19 +1029,11 @@ func (r *PGRepository) UpdateAssetProbeFacts(
 			})
 		}
 		readBatch.Queue(`
-			SELECT DISTINCT item_id FROM (
-				SELECT mv.item_id
-				FROM media_assets ma
-				JOIN media_versions mv ON mv.id = ma.version_id
-				WHERE ma.id = $1
-				UNION
-				SELECT mv.item_id
-				FROM playable_segments ps
-				JOIN media_versions mv ON mv.id = ps.version_id
-				WHERE ps.asset_id = $1
-			) affected
-			WHERE item_id > 0
-			ORDER BY item_id ASC`,
+			SELECT DISTINCT mv.item_id
+			FROM playable_segments ps
+			JOIN media_versions mv ON mv.id = ps.version_id
+			WHERE ps.asset_id = $1 AND mv.item_id > 0
+			ORDER BY mv.item_id ASC`,
 			assetID,
 		).Query(func(rows pgx.Rows) error {
 			for rows.Next() {
@@ -1067,6 +1076,7 @@ func (r *PGRepository) UpdateAssetProbeFacts(
 			queueBulkContainerChapters(writeBatch, buildBulkChapterColumnsForAsset(assetID, facts.Chapters))
 		}
 
+		pg.QueueRefreshVersionSummariesByAssetIDs(writeBatch, singleAsset)
 		queueBulkTouchSearchUpdatedAt(writeBatch, itemIDs)
 
 		if err := execPGXBatchTx(ctx, tx, writeBatch); err != nil {

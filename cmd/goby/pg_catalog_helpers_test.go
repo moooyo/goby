@@ -15,7 +15,7 @@ const pgTestSummarySelect = `
 	SELECT ci.id, ci.library_id, ci.kind, ci.title, ci.sort_title, ci.original_title,
 		ci.release_year, ci.premiere_date, ci.parental_rating, ci.community_rating, ci.added_at,
 		COALESCE(cm.artwork->>'poster', ''), COALESCE(cm.artwork->>'backdrop', ''),
-		COALESCE((SELECT vps.duration_ms FROM v_version_playable_summary vps WHERE vps.item_id = ci.id ORDER BY vps.is_default DESC, vps.version_id ASC LIMIT 1), 0),
+		COALESCE((SELECT mv.duration_ms FROM media_versions mv WHERE mv.item_id = ci.id AND mv.primary_asset_id IS NOT NULL ORDER BY mv.is_default DESC, mv.id ASC LIMIT 1), 0),
 		co.series_id, co.parent_id, co.group_num, co.item_num, COALESCE(cm.tags, '{}'::text[])
 	FROM catalog_items ci
 	JOIN libraries l ON l.id = ci.library_id

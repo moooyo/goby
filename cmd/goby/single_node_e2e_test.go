@@ -37,6 +37,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/metacodec"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
+	"github.com/moooyo/goby/internal/platform/pg"
 	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 	"github.com/moooyo/goby/internal/platform/storage"
 	"golang.org/x/crypto/bcrypt"
@@ -691,11 +692,20 @@ func (s *pgTestCatalogStore) insertMP4Asset(ctx context.Context, itemID, library
 	}
 	if err := s.pool.QueryRow(ctx, `
 		INSERT INTO media_assets (
-			version_id, part_index, library_id, rel_path, file_size, mtime_ns,
+			library_id, rel_path, file_size, mtime_ns,
 			container, duration_ms, bitrate_bps, media_revision, status, probe_source
-		) VALUES ($1, 0, $2, $3, $4, 1, 'mp4', 8000, 2000000, 1, 'active', 'rust')
-		RETURNING id`, verID, libraryID, relPath, size).Scan(&assetID); err != nil {
+		) VALUES ($1, $2, $3, 1, 'mp4', 8000, 2000000, 1, 'active', 'rust')
+		RETURNING id`, libraryID, relPath, size).Scan(&assetID); err != nil {
 		s.t.Fatalf("insert media_asset: %v", err)
+	}
+	if _, err := s.pool.Exec(ctx, `
+		INSERT INTO playable_segments (version_id, part_index, asset_id, start_ms, end_ms)
+		VALUES ($1, 0, $2, 0, 8000)`, verID, assetID); err != nil {
+		s.t.Fatalf("insert playable_segment: %v", err)
+	}
+	if _, err := s.pool.Exec(ctx, `
+		UPDATE media_versions SET duration_ms = 8000, primary_asset_id = $2 WHERE id = $1`, verID, assetID); err != nil {
+		s.t.Fatalf("update media_version summary: %v", err)
 	}
 	if _, err := s.pool.Exec(ctx, `
 		INSERT INTO media_streams (asset_id, stream_index, kind, codec, width, height, bit_depth, is_default)
@@ -781,6 +791,10 @@ func (s *pgTestCatalogStore) SeedSeriesTwoEpisodes(
 	ep1ID, ep1AssetID = addEp(1, "Kassa", ep1Path)
 	ep2ID, ep2AssetID = addEp(2, "That Would Be Me", ep2Path)
 
+	if err := pg.RefreshAllMaterializedSummaries(ctx, s.pool); err != nil {
+		s.t.Fatalf("SeedSeries refresh materialized summaries: %v", err)
+	}
+
 	return seriesID, seasonID, ep1ID, ep1AssetID, ep2ID, ep2AssetID
 }
 
@@ -788,10 +802,17 @@ func (s *pgTestCatalogStore) ResolveAsset(ctx context.Context, assetID int64) (m
 	var meta mediaplane.AssetMeta
 	err := s.pool.QueryRow(ctx, `
 		SELECT
-			ma.id, COALESCE(mv.item_id, 0), ma.library_id, ma.rel_path,
+			ma.id, COALESCE(ps_mv.item_id, 0), ma.library_id, ma.rel_path,
 			ma.file_size, ma.mtime_ns, ma.container, ma.duration_ms, ma.media_revision
 		FROM media_assets ma
-		LEFT JOIN media_versions mv ON mv.id = ma.version_id
+		LEFT JOIN LATERAL (
+			SELECT mv.item_id
+			FROM playable_segments ps
+			JOIN media_versions mv ON mv.id = ps.version_id
+			WHERE ps.asset_id = ma.id
+			ORDER BY ps.version_id ASC, ps.part_index ASC
+			LIMIT 1
+		) ps_mv ON TRUE
 		WHERE ma.id = $1`, assetID).Scan(
 		&meta.AssetID, &meta.ItemID, &meta.LibraryID, &meta.RelPath,
 		&meta.FileSize, &meta.MtimeNS, &meta.Container, &meta.DurationMS, &meta.MediaRevision,
