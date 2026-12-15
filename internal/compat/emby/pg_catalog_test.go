@@ -148,11 +148,6 @@ func (r *testCatalogRepo) syncToPG(t testing.TB) {
 		}
 	}
 
-	type libKind struct {
-		libID int64
-		kind  string
-	}
-	counts := make(map[libKind]int)
 	var batch pgx.Batch
 	for _, it := range itemsByID {
 		kind := optStr(string(it.Kind), "movie")
@@ -174,15 +169,8 @@ func (r *testCatalogRepo) syncToPG(t testing.TB) {
 		if batch.Len() >= 1000 {
 			flushSeedBatch(t, ctx, tx, &batch)
 		}
-		counts[libKind{it.LibraryID, kind}]++
 	}
 	flushSeedBatch(t, ctx, tx, &batch)
-	_, _ = tx.Exec(ctx, `DELETE FROM library_item_counts`)
-	for lk, cnt := range counts {
-		if _, err := tx.Exec(ctx, `INSERT INTO library_item_counts (library_id, kind, item_count) VALUES ($1,$2,$3)`, lk.libID, lk.kind, cnt); err != nil {
-			t.Fatalf("seed counts: %v", err)
-		}
-	}
 
 	for _, it := range itemsByID {
 		if it.SeriesID == 0 && it.ParentID == 0 && it.GroupNum == 0 && it.ItemNum == 0 {
@@ -204,17 +192,6 @@ func (r *testCatalogRepo) syncToPG(t testing.TB) {
 		}
 	}
 	flushSeedBatch(t, ctx, tx, &batch)
-
-	if _, err := tx.Exec(ctx, `
-		DELETE FROM container_item_counts;
-		INSERT INTO container_item_counts (container_id, scheme, total_count, max_parental_rating)
-		SELECT container_id, scheme, COUNT(*)::int, COALESCE(MAX(COALESCE(parental_rating,0)),0)::smallint FROM (
-			SELECT co.series_id AS container_id, co.scheme, ci.parental_rating FROM catalog_orderings co JOIN catalog_items ci ON ci.id=co.item_id WHERE ci.deleted_at IS NULL AND ci.kind='episode' AND co.series_id IS NOT NULL
-			UNION ALL
-			SELECT co.parent_id AS container_id, co.scheme, ci.parental_rating FROM catalog_orderings co JOIN catalog_items ci ON ci.id=co.item_id WHERE ci.deleted_at IS NULL AND ci.kind IN ('episode','track') AND co.parent_id IS NOT NULL AND (co.series_id IS NULL OR co.parent_id<>co.series_id)
-		) t GROUP BY container_id, scheme`); err != nil {
-		t.Fatalf("seed container_item_counts: %v", err)
-	}
 
 	entIDs := make(map[string]int64)
 	for _, it := range itemsByID {

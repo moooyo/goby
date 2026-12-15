@@ -385,7 +385,7 @@ func (r *PGRepository) LoadUserStatesForSummaries(ctx context.Context, userID in
 		return err
 	}
 
-	// 2. Only when the page contains Series/Season/Album containers, fetch sparse rollup counts.
+	// 2. Only when the page contains Series/Season/Album containers, fetch live container counts + user rollups.
 	if len(containerIDs) > 0 {
 		cRows, err := r.pool.Query(ctx, `
 			SELECT
@@ -395,8 +395,24 @@ func (r *PGRepository) LoadUserStatesForSummaries(ctx context.Context, userID in
 				ucs.last_played_at
 			FROM unnest($2::bigint[], $3::bigint[]) AS u(cid, lid)
 			JOIN libraries l ON l.id = u.lid
-			LEFT JOIN container_item_counts cic
-				ON cic.container_id = u.cid AND cic.scheme = l.default_ordering_scheme
+			LEFT JOIN LATERAL (
+				SELECT COUNT(*)::integer AS total_count
+				FROM (
+					SELECT child_co.item_id
+					FROM catalog_orderings child_co
+					WHERE child_co.scheme = l.default_ordering_scheme
+					  AND child_co.parent_id = u.cid
+					UNION
+					SELECT child_co.item_id
+					FROM catalog_orderings child_co
+					WHERE child_co.scheme = l.default_ordering_scheme
+					  AND child_co.series_id = u.cid
+				) child_co
+				JOIN catalog_items child_ci
+				  ON child_ci.id = child_co.item_id
+				 AND child_ci.deleted_at IS NULL
+				 AND child_ci.kind IN ('movie', 'episode', 'track', 'other')
+			) cic ON TRUE
 			LEFT JOIN user_container_state ucs
 				ON ucs.user_id = $1 AND ucs.container_id = u.cid AND ucs.scheme = l.default_ordering_scheme`,
 			userID, containerIDs, containerLibIDs,
@@ -470,11 +486,27 @@ func (r *PGRepository) FetchUserWatchedItemIDs(ctx context.Context, userID int64
 		FROM user_container_state ucs
 		JOIN catalog_items ci ON ci.id = ucs.container_id
 		JOIN libraries l ON l.id = ci.library_id
-		JOIN container_item_counts cic
-		  ON cic.container_id = ci.id
-		 AND cic.scheme = l.default_ordering_scheme
+		CROSS JOIN LATERAL (
+			SELECT COUNT(*)::integer AS total_count
+			FROM (
+				SELECT child_co.item_id
+				FROM catalog_orderings child_co
+				WHERE child_co.scheme = l.default_ordering_scheme
+				  AND child_co.parent_id = ci.id
+				UNION
+				SELECT child_co.item_id
+				FROM catalog_orderings child_co
+				WHERE child_co.scheme = l.default_ordering_scheme
+				  AND child_co.series_id = ci.id
+			) child_co
+			JOIN catalog_items child_ci
+			  ON child_ci.id = child_co.item_id
+			 AND child_ci.deleted_at IS NULL
+			 AND child_ci.kind IN ('movie', 'episode', 'track', 'other')
+		) cic
 		WHERE ucs.user_id = $1
 		  AND ucs.scheme = l.default_ordering_scheme
+		  AND ucs.watched_count > 0
 		  AND cic.total_count > 0
 		  AND ucs.watched_count >= cic.total_count
 		  AND ci.deleted_at IS NULL

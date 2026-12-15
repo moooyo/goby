@@ -45,7 +45,7 @@ func (r *PGRepository) ListLibraryAdminRecords(ctx context.Context) ([]LibraryAd
 	}
 	rows, err := r.pool.Query(ctx, `
 		SELECT l.id, l.name, l.kind, l.storage_uri, l.default_ordering_scheme,
-		       COALESCE((SELECT SUM(lic.item_count) FROM library_item_counts lic WHERE lic.library_id = l.id), 0)::int
+		       (SELECT COUNT(*)::int FROM catalog_items ci WHERE ci.library_id = l.id AND ci.deleted_at IS NULL)
 		FROM libraries l
 		WHERE l.deleted_at IS NULL
 		ORDER BY l.id ASC`)
@@ -123,7 +123,7 @@ func (r *PGRepository) UpdateLibraryRecord(ctx context.Context, libraryID int64,
 		WHERE l.id = old.id
 		RETURNING l.id, l.name, l.kind, l.storage_uri, l.default_ordering_scheme,
 		          old.default_ordering_scheme,
-		          COALESCE((SELECT SUM(lic.item_count) FROM library_item_counts lic WHERE lic.library_id = l.id), 0)::int`,
+		          (SELECT COUNT(*)::int FROM catalog_items ci WHERE ci.library_id = l.id AND ci.deleted_at IS NULL)`,
 		libraryID, name, defaultOrderingScheme,
 	).Scan(&rec.ID, &rec.Name, &rec.Kind, &rec.StorageURI, &rec.DefaultOrderingScheme, &oldScheme, &rec.ItemCount)
 	if err != nil {

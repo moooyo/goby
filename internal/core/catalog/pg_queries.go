@@ -225,7 +225,7 @@ func buildItemSummaryRawSQL(includeRollup bool) string {
 		lastPlayedExpr = `COALESCE(uis.last_played_at, ucs.last_played_at)`
 		rollupCols = rollupSelectColsSQL
 		rollupJoin = `
-	LEFT JOIN container_item_counts cic ON cic.container_id = ci.id AND cic.scheme = l.default_ordering_scheme
+	` + liveContainerCountJoinSQL + `
 	LEFT JOIN user_container_state ucs ON ucs.user_id = $2 AND ucs.container_id = ci.id AND ucs.scheme = l.default_ordering_scheme`
 	}
 	return fmt.Sprintf(`

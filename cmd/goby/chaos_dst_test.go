@@ -539,10 +539,8 @@ func (r *pgChaosCatalogRepo) SetLibrary(ctx context.Context, lib catalog.Library
 	}
 
 	var b pgx.Batch
-	counts := make(map[string]int)
 	for _, it := range items {
 		k := string(it.Kind)
-		counts[k]++
 		addedAt := time.UnixMilli(it.AddedAtUnix).UTC()
 		if it.AddedAtUnix <= 0 {
 			addedAt = time.Now().UTC()
@@ -592,14 +590,6 @@ func (r *pgChaosCatalogRepo) SetLibrary(ctx context.Context, lib catalog.Library
 				group_num = EXCLUDED.group_num,
 				item_num = EXCLUDED.item_num`,
 			it.ID, parentID, seriesID, it.GroupNum, it.ItemNum,
-		)
-	}
-	for k, c := range counts {
-		ob.Queue(`
-			INSERT INTO library_item_counts (library_id, kind, item_count)
-			VALUES ($1, $2, $3)
-			ON CONFLICT (library_id, kind) DO UPDATE SET item_count = EXCLUDED.item_count`,
-			lib.ID, k, c,
 		)
 	}
 	obr := tx.SendBatch(ctx, &ob)
