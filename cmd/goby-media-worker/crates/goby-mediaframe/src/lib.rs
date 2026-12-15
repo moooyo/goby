@@ -1,4 +1,5 @@
-//! Unified 32-byte big-endian mediaframe.v1 producer for goby-media-engine.
+//! Unified 32-byte big-endian `mediaframe.v1` producer and zero-copy pure-Rust
+//! ISO-BMFF / CMAF fragment writer for `goby-media-worker`.
 //!
 //! Matches `internal/kernel/mediaframe` byte-for-byte:
 //!   Bytes  0..2  : magic ("GF" = 0x47, 0x46)
@@ -14,15 +15,27 @@
 
 #![forbid(unsafe_code)]
 
+mod box_writer;
+mod codec;
+
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, IoSlice, Write};
+use std::sync::Arc;
+
+use goby_helper_wire::CancelState;
+
+use crate::box_writer::BoxWriter;
+pub use crate::codec::{Codec, TrackConfig, VideoColorInfo};
+use crate::codec::{normalize_sample_into, write_init_segment, PreparedCodecBox};
 
 pub const HEADER_SIZE: usize = 32;
 pub const VERSION_1: u8 = 1;
 pub const MAGIC: [u8; 2] = *b"GF";
 #[allow(dead_code)]
 pub const FRAMING_MEDIAFRAME_V1: &str = "mediaframe.v1";
-pub const FRAMING_RAW_FMP4: &str = "raw_fmp4";
+
+/// Sentinel indicating an unset timestamp (matches FFmpeg `AV_NOPTS_VALUE`).
+pub const NOPTS: i64 = i64::MIN;
 
 /// Matches Go StreamSplitter's 20ms lip-sync deadband before rebasing fragment tfdt.
 const TIMESTAMP_REBASE_DEADBAND_US: i64 = 20_000;
@@ -53,6 +66,22 @@ pub const FLAG_FINAL_PART: u8 = 0x08;
 pub const FLAG_AUDIO: u8 = 0x10;
 pub const FLAG_VIDEO: u8 = 0x20;
 pub const FLAG_ARENA_OFFSET: u8 = 0x40;
+
+// ISO/IEC 14496-12 Section 8.8.7 `tfhd` flags.
+const TFHD_FLAG_DEFAULT_SAMPLE_FLAGS_PRESENT: u32 = 0x00_0020;
+const TFHD_FLAG_DEFAULT_BASE_IS_MOOF: u32 = 0x02_0000;
+
+// ISO/IEC 14496-12 Section 8.8.8 `trun` flags.
+const TRUN_FLAG_DATA_OFFSET_PRESENT: u32 = 0x00_0001;
+const TRUN_FLAG_FIRST_SAMPLE_FLAGS_PRESENT: u32 = 0x00_0004;
+const TRUN_FLAG_SAMPLE_DURATION_PRESENT: u32 = 0x00_0100;
+const TRUN_FLAG_SAMPLE_SIZE_PRESENT: u32 = 0x00_0200;
+const TRUN_FLAG_SAMPLE_FLAGS_PRESENT: u32 = 0x00_0400;
+const TRUN_FLAG_SAMPLE_CTO_PRESENT: u32 = 0x00_0800;
+
+// ISO/IEC 14496-12 Section 8.8.3.1 `sample_flags`.
+const SAMPLE_FLAG_SYNC: u32 = 0x0200_0000;
+const SAMPLE_FLAG_NON_SYNC: u32 = 0x0101_0000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Header {
@@ -95,24 +124,95 @@ pub struct MediaFrameConfig {
     pub track_flags: u8, // FLAG_VIDEO or FLAG_AUDIO
 }
 
-/// Captures raw fMP4 boxes produced by libavformat inside `file_avio_write`,
-/// applies canonical seek-anchor tfdt rebasing and monotonic mfhd sequencing
-/// in-place, and emits structured 32-byte `mediaframe.v1` frames (`INIT`,
-/// `PART`, `SEG_DONE`, `EOS`) immediately without 1-chunk buffering so Go
-/// receives the first chunk as soon as it finishes encoding.
-pub struct MediaFrameMuxSink {
+/// Encoded access unit passed directly from `libavcodec` into `CmafWriter`.
+#[derive(Debug, Clone, Copy)]
+pub struct SampleInput<'a> {
+    /// Decode timestamp in track timescale ticks, or `NOPTS` to fall back to `pts`.
+    pub dts: i64,
+    /// Presentation timestamp in track timescale ticks, or `NOPTS` to fall back to `dts`.
+    pub pts: i64,
+    /// Duration in track timescale ticks (`0` -> computed from the next sample's DTS).
+    pub duration: u32,
+    /// True if this sample is an IDR / random-access sync sample (ignored for audio,
+    /// where every frame is a sync sample).
+    pub is_keyframe: bool,
+    /// Raw encoded packet bytes.
+    pub data: &'a [u8],
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BufferedSample {
+    dts: i64,
+    duration: u32,
+    size: u32,
+    cts_offset: i32,
+    is_sync: bool,
+}
+
+struct TrackState {
+    cfg: TrackConfig,
+    prepared: Option<PreparedCodecBox>,
+    samples: Vec<BufferedSample>,
+    mdat_buf: Vec<u8>,
+    neg_ts_shift: i64,
+    neg_ts_decided: bool,
+    last_dts: Option<i64>,
+    last_duration: u32,
+    rebase_delta_ticks: i128,
+}
+
+impl TrackState {
+    fn new(cfg: TrackConfig) -> Self {
+        let prepared = PreparedCodecBox::from_track_config(&cfg);
+        let default_dur = cfg.default_sample_duration;
+        let mdat_cap = if cfg.codec.is_video() {
+            256 * 1024
+        } else {
+            32 * 1024
+        };
+        Self {
+            cfg,
+            prepared,
+            samples: Vec::with_capacity(64),
+            mdat_buf: Vec::with_capacity(mdat_cap),
+            neg_ts_shift: 0,
+            neg_ts_decided: false,
+            last_dts: None,
+            last_duration: default_dur,
+            rebase_delta_ticks: 0,
+        }
+    }
+
+    fn effective_default_duration(&self) -> u32 {
+        if self.last_duration > 0 {
+            self.last_duration
+        } else if self.cfg.default_sample_duration > 0 {
+            self.cfg.default_sample_duration
+        } else {
+            1
+        }
+    }
+}
+
+/// Pure-Rust zero-copy CMAF fragment builder and `mediaframe.v1` producer.
+///
+/// Builds ISO-BMFF `ftyp`+`moov` init segments and `moof`+`mdat` media fragments
+/// directly from encoded packets with canonical seek-anchor `tfdt` rebasing and
+/// monotonic `mfhd.sequence_number` assignment, writing fragments via vectored
+/// I/O straight into the shared `ArenaFile` FD (or inline `out` pipe) with zero
+/// `libavformat` muxing, zero post-hoc box re-parsing, and zero full-`mdat`
+/// `.to_vec()` allocations.
+pub struct CmafWriter {
     cfg: MediaFrameConfig,
     arena: Option<File>,
     arena_offset: u64,
-    buf: Vec<u8>,
-    init_acc: Vec<u8>,
+    tracks: Vec<TrackState>,
+    primary_track: usize,
     init_emitted: bool,
-    pending_moof: Option<Vec<u8>>,
-    timescale: u32,
-    default_sample_duration: u32,
+    /// Reusable serialization buffer for `ftyp`+`moov` and `moof` headers.
+    box_buf: Vec<u8>,
     anchor_us: i64,
     rebase_decided: bool,
-    rebase_delta_ticks: i128,
     next_seq: u32,
     current_seg: Option<u32>,
     current_seg_start_us: i64,
@@ -121,7 +221,7 @@ pub struct MediaFrameMuxSink {
     finished: bool,
 }
 
-impl MediaFrameMuxSink {
+impl CmafWriter {
     pub fn new(cfg: MediaFrameConfig) -> Self {
         Self::with_arena(cfg, None)
     }
@@ -139,15 +239,12 @@ impl MediaFrameMuxSink {
             cfg,
             arena,
             arena_offset: 0,
-            buf: Vec::with_capacity(64 * 1024),
-            init_acc: Vec::with_capacity(4096),
+            tracks: Vec::with_capacity(2),
+            primary_track: 0,
             init_emitted: false,
-            pending_moof: None,
-            timescale: 90_000,
-            default_sample_duration: 0,
-            anchor_us: anchor_ms * 1000,
+            box_buf: Vec::with_capacity(8 * 1024),
+            anchor_us: anchor_ms.saturating_mul(1000),
             rebase_decided: false,
-            rebase_delta_ticks: 0,
             next_seq,
             current_seg: None,
             current_seg_start_us: 0,
@@ -155,6 +252,516 @@ impl MediaFrameMuxSink {
             next_part_index: 0,
             finished: false,
         }
+    }
+
+    /// Registers a video or audio track before emitting the init segment.
+    /// Returns the 0-based track handle for `push_sample`.
+    pub fn add_track(&mut self, mut cfg: TrackConfig) -> Result<usize, String> {
+        if self.init_emitted {
+            return Err("cannot add CMAF track after init segment has been emitted".to_string());
+        }
+        if cfg.timescale == 0 {
+            return Err("CMAF track timescale must be > 0".to_string());
+        }
+        if cfg.track_id == 0 {
+            cfg.track_id = (self.tracks.len() + 1) as u32;
+        }
+        if self.tracks.iter().any(|t| t.cfg.track_id == cfg.track_id) {
+            return Err(format!("duplicate CMAF track_id {}", cfg.track_id));
+        }
+        let idx = self.tracks.len();
+        let is_video = cfg.codec.is_video();
+        self.tracks.push(TrackState::new(cfg));
+        // Primary track is the first video track if any, else track 0.
+        if is_video && !self.tracks[self.primary_track].cfg.codec.is_video() {
+            self.primary_track = idx;
+        }
+        Ok(idx)
+    }
+
+    /// Returns true if all registered tracks have their codec configuration ready.
+    pub fn init_ready(&self) -> bool {
+        !self.tracks.is_empty() && self.tracks.iter().all(|t| t.prepared.is_some())
+    }
+
+    /// Returns true if the `TYPE_INIT` frame has already been written.
+    pub fn init_emitted(&self) -> bool {
+        self.init_emitted
+    }
+
+    /// Returns true if any registered track currently holds unflushed samples.
+    pub fn has_buffered_samples(&self) -> bool {
+        self.tracks.iter().any(|t| !t.samples.is_empty())
+    }
+
+    /// Emits `TYPE_INIT` (`ftyp` + `moov`) immediately if all tracks have ready
+    /// codec configs. If a track relies on lazy extradata from its first keyframe
+    /// packet, this is a no-op and `flush_fragment` emits `TYPE_INIT` right before
+    /// the first `TYPE_PART`.
+    pub fn emit_init<W: Write>(&mut self, out: &mut W) -> io::Result<()> {
+        if self.init_emitted || !self.init_ready() {
+            return Ok(());
+        }
+        self.emit_init_now(out)
+    }
+
+    fn emit_init_now<W: Write>(&mut self, out: &mut W) -> io::Result<()> {
+        let mut prepared_refs: Vec<(&TrackConfig, &PreparedCodecBox)> =
+            Vec::with_capacity(self.tracks.len());
+        for t in &self.tracks {
+            let Some(ref p) = t.prepared else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "CMAF track {} ({:?}) missing codec configuration for init segment",
+                        t.cfg.track_id, t.cfg.codec
+                    ),
+                ));
+            };
+            prepared_refs.push((&t.cfg, p));
+        }
+        write_init_segment(&prepared_refs, &mut self.box_buf)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+
+        let hdr = Header {
+            frame_type: TYPE_INIT,
+            flags: self.cfg.track_flags,
+            stream_epoch: self.cfg.stream_epoch,
+            seg_index: NO_SEGMENT,
+            part_index: NO_PART,
+            start_us: 0,
+            duration_us: 0,
+            payload_len: self.box_buf.len() as u32,
+        };
+        // Temporarily split borrow by writing via raw slice of box_buf.
+        let init_len = self.box_buf.len();
+        write_payload_frame_inner(
+            &mut self.arena,
+            &mut self.arena_offset,
+            out,
+            hdr,
+            &[&self.box_buf[..init_len]],
+        )?;
+        self.init_emitted = true;
+        Ok(())
+    }
+
+    /// Appends an encoded sample into the target track's reusable fragment buffer.
+    ///
+    /// Sample payload normalization (Annex-B -> 4-byte length-prefixed AVCC/HVCC,
+    /// HEVC in-band VPS/SPS/PPS stripping, AV1 TD stripping, AAC ADTS stripping)
+    /// writes directly into the track's reusable `mdat_buf` without intermediate
+    /// allocations.
+    pub fn push_sample(&mut self, track_idx: usize, sample: SampleInput<'_>) -> Result<(), String> {
+        let Some(track) = self.tracks.get_mut(track_idx) else {
+            return Err(format!("invalid CMAF track index {}", track_idx));
+        };
+
+        // Lazy codec config extraction if encoder left extradata empty at open time.
+        if track.prepared.is_none() && !sample.data.is_empty() {
+            if let Some(prep) = PreparedCodecBox::from_raw(&track.cfg, sample.data) {
+                track.prepared = Some(prep);
+            }
+        }
+
+        let src_nal_len = track
+            .prepared
+            .as_ref()
+            .map(|p| p.src_nal_len_size)
+            .unwrap_or(0);
+        let written = normalize_sample_into(
+            track.cfg.codec,
+            src_nal_len,
+            sample.data,
+            &mut track.mdat_buf,
+        );
+        let size = u32::try_from(written).map_err(|_| "CMAF sample size exceeds u32".to_string())?;
+
+        let (mut dts, mut pts) = match (sample.dts != NOPTS, sample.pts != NOPTS) {
+            (true, true) => (sample.dts, sample.pts),
+            (true, false) => (sample.dts, sample.dts),
+            (false, true) => (sample.pts, sample.pts),
+            (false, false) => {
+                let synth = match track.last_dts {
+                    Some(prev) => prev.saturating_add(track.effective_default_duration() as i64),
+                    None => 0,
+                };
+                (synth, synth)
+            }
+        };
+
+        if !track.neg_ts_decided {
+            track.neg_ts_decided = true;
+            if dts < 0 {
+                track.neg_ts_shift = -dts;
+            }
+        }
+        if track.neg_ts_shift > 0 {
+            dts = dts.saturating_add(track.neg_ts_shift);
+            pts = pts.saturating_add(track.neg_ts_shift);
+        }
+        if dts < 0 {
+            let bump = -dts;
+            dts = 0;
+            pts = pts.saturating_add(bump);
+        }
+
+        // Guarantee strictly monotonic DTS within the track.
+        if let Some(prev_dts) = track.last_dts {
+            if dts <= prev_dts {
+                dts = prev_dts.saturating_add(1);
+            }
+        }
+        track.last_dts = Some(dts);
+
+        // Back-patch the preceding buffered sample's duration so consecutive
+        // samples sum to the exact DTS delta with zero rounding gap.
+        if let Some(prev) = track.samples.last_mut() {
+            let delta = dts.saturating_sub(prev.dts);
+            if delta > 0 && delta <= u32::MAX as i64 {
+                prev.duration = delta as u32;
+                track.last_duration = delta as u32;
+            }
+        }
+
+        let cts_offset = pts
+            .saturating_sub(dts)
+            .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+        if sample.duration > 0 {
+            track.last_duration = sample.duration;
+        }
+        let is_sync = if track.cfg.codec.is_video() {
+            sample.is_keyframe
+        } else {
+            true
+        };
+
+        track.samples.push(BufferedSample {
+            dts,
+            duration: sample.duration,
+            size,
+            cts_offset,
+            is_sync,
+        });
+        Ok(())
+    }
+
+    /// Serializes all currently buffered samples into one atomic `moof`+`mdat`
+    /// CMAF fragment and writes a `TYPE_PART` frame (preceded by `TYPE_INIT` if
+    /// deferred and `TYPE_SEG_DONE` if the segment index advanced) straight into
+    /// the shared `ArenaFile` FD or inline `out` writer.
+    ///
+    /// Pass `next_primary_dts` when flushing ahead of a newly arrived packet so
+    /// the last sample of the primary track receives its exact inter-fragment
+    /// duration (`next_primary_dts - last.dts`).
+    pub fn flush_fragment<W: Write>(
+        &mut self,
+        out: &mut W,
+        next_primary_dts: Option<i64>,
+    ) -> io::Result<()> {
+        if !self.has_buffered_samples() {
+            return Ok(());
+        }
+        if !self.init_emitted {
+            self.emit_init_now(out)?;
+        }
+
+        // Collect active tracks (those with buffered samples).
+        let mut active_indices: Vec<usize> = Vec::with_capacity(self.tracks.len());
+        for (i, t) in self.tracks.iter().enumerate() {
+            if !t.samples.is_empty() {
+                active_indices.push(i);
+            }
+        }
+        if active_indices.is_empty() {
+            return Ok(());
+        }
+
+        // Finalize last sample durations for every active track.
+        for &ti in &active_indices {
+            let track = &mut self.tracks[ti];
+            let fallback_dur = track.effective_default_duration();
+            let shifted_next = if ti == self.primary_track {
+                next_primary_dts.map(|nd| nd.saturating_add(track.neg_ts_shift))
+            } else {
+                None
+            };
+            if let Some(last) = track.samples.last_mut() {
+                if let Some(nd) = shifted_next {
+                    let delta = nd.saturating_sub(last.dts);
+                    if delta > 0 && delta <= u32::MAX as i64 {
+                        last.duration = delta as u32;
+                    }
+                }
+                if last.duration == 0 {
+                    last.duration = fallback_dur;
+                }
+                track.last_duration = last.duration;
+            }
+        }
+
+        // Decide one-time seek-anchor tfdt rebase from the lead track's first sample.
+        let lead_idx = if !self.tracks[self.primary_track].samples.is_empty() {
+            self.primary_track
+        } else {
+            active_indices[0]
+        };
+
+        if !self.rebase_decided {
+            self.rebase_decided = true;
+            let (raw_ticks, lead_timescale) = {
+                let lead = &self.tracks[lead_idx];
+                (lead.samples[0].dts.max(0) as u64, lead.cfg.timescale)
+            };
+            let lead_ts = lead_timescale.max(1) as u64;
+            let raw_us = ((raw_ticks as u128) * 1_000_000u128 / (lead_ts as u128)) as i64;
+            if self.anchor_us > 0 {
+                let delta_us = self.anchor_us.saturating_sub(raw_us);
+                if delta_us.abs() > TIMESTAMP_REBASE_DEADBAND_US {
+                    let anchor_ticks =
+                        (self.anchor_us as i128) * (lead_ts as i128) / 1_000_000i128;
+                    let lead_delta = anchor_ticks - (raw_ticks as i128);
+                    for t in &mut self.tracks {
+                        if t.cfg.timescale == lead_timescale {
+                            t.rebase_delta_ticks = lead_delta;
+                        } else {
+                            t.rebase_delta_ticks =
+                                lead_delta * (t.cfg.timescale as i128) / (lead_ts as i128);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Compute lead track timing & sync flag for mediaframe.v1 Header.
+        let (start_us, duration_us, is_idr) = {
+            let lead = &self.tracks[lead_idx];
+            let lead_ts = lead.cfg.timescale.max(1) as u128;
+            let raw_base = lead.samples[0].dts.max(0) as i128;
+            let eff_base = (raw_base + lead.rebase_delta_ticks).clamp(0, u64::MAX as i128) as u64;
+            let dur_ticks: u64 = lead
+                .samples
+                .iter()
+                .fold(0u64, |acc, s| acc.saturating_add(s.duration as u64));
+            let s_us = ((eff_base as u128) * 1_000_000u128 / lead_ts) as i64;
+            let d_us = (((dur_ticks as u128) * 1_000_000u128 / lead_ts).min(u32::MAX as u128))
+                as u32;
+            (s_us, d_us, lead.samples[0].is_sync)
+        };
+
+        let seg_index = self.resolve_seg_index(start_us, is_idr);
+        if self.current_seg != Some(seg_index) {
+            if let Some(prev_seg) = self.current_seg {
+                self.write_seg_done(out, prev_seg)?;
+            }
+            self.current_seg = Some(seg_index);
+            self.current_seg_start_us = start_us;
+            self.current_seg_dur_us = 0;
+            self.next_part_index = 0;
+        }
+        let part_index = self.next_part_index;
+        self.next_part_index = self.next_part_index.saturating_add(1);
+        self.current_seg_dur_us = self.current_seg_dur_us.saturating_add(duration_us as u64);
+
+        let seq = if self.cfg.start_sequence == 0 {
+            seg_index
+                .saturating_mul(CHUNKED_SEQUENCE_STRIDE)
+                .saturating_add(1)
+                .saturating_add(part_index as u32)
+        } else {
+            let s = self.next_seq.max(1);
+            self.next_seq = s.saturating_add(1);
+            s
+        };
+
+        // Serialize `moof` directly into reusable `self.box_buf` with exact rebased
+        // `tfdt` and canonical `mfhd.sequence_number` (zero post-hoc patching).
+        let mut total_mdat_payload: usize = 0;
+        for &ti in &active_indices {
+            total_mdat_payload = total_mdat_payload
+                .checked_add(self.tracks[ti].mdat_buf.len())
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "CMAF mdat size overflow")
+                })?;
+        }
+        let mdat_box_size = u32::try_from(8usize.checked_add(total_mdat_payload).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "CMAF mdat box size overflow")
+        })?)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "CMAF mdat exceeds 4 GiB"))?;
+
+        self.box_buf.clear();
+        let mut data_offset_positions: Vec<(usize, usize)> =
+            Vec::with_capacity(active_indices.len());
+        {
+            let mut w = BoxWriter::new(&mut self.box_buf);
+            let moof_start = w.begin_box(b"moof");
+
+            // mfhd
+            let mfhd = w.begin_full_box(b"mfhd", 0, 0);
+            w.u32(seq);
+            w.end_box(mfhd);
+
+            let mut running_payload_off = 0usize;
+            for &ti in &active_indices {
+                let track = &self.tracks[ti];
+                let is_video = track.cfg.codec.is_video();
+                let samples = &track.samples;
+                let raw_base = samples[0].dts.max(0) as i128;
+                let base_dts =
+                    (raw_base + track.rebase_delta_ticks).clamp(0, u64::MAX as i128) as u64;
+
+                let first_is_sync = samples[0].is_sync;
+                let has_later_sync = samples[1..].iter().any(|s| s.is_sync);
+                let has_cto = samples.iter().any(|s| s.cts_offset != 0);
+                let has_neg_cto = samples.iter().any(|s| s.cts_offset < 0);
+
+                let traf = w.begin_box(b"traf");
+
+                // tfhd: default-base-is-moof | default-sample-flags-present
+                let tfhd = w.begin_full_box(
+                    b"tfhd",
+                    0,
+                    TFHD_FLAG_DEFAULT_BASE_IS_MOOF | TFHD_FLAG_DEFAULT_SAMPLE_FLAGS_PRESENT,
+                );
+                w.u32(track.cfg.track_id);
+                w.u32(if is_video {
+                    SAMPLE_FLAG_NON_SYNC
+                } else {
+                    SAMPLE_FLAG_SYNC
+                });
+                w.end_box(tfhd);
+
+                // tfdt v1 (64-bit baseMediaDecodeTime)
+                let tfdt = w.begin_full_box(b"tfdt", 1, 0);
+                w.u64(base_dts);
+                w.end_box(tfdt);
+
+                let mut trun_flags = TRUN_FLAG_DATA_OFFSET_PRESENT
+                    | TRUN_FLAG_SAMPLE_DURATION_PRESENT
+                    | TRUN_FLAG_SAMPLE_SIZE_PRESENT;
+                let mut use_first_flags = false;
+                let mut use_per_sample_flags = false;
+                if is_video {
+                    if has_later_sync {
+                        trun_flags |= TRUN_FLAG_SAMPLE_FLAGS_PRESENT;
+                        use_per_sample_flags = true;
+                    } else if first_is_sync {
+                        trun_flags |= TRUN_FLAG_FIRST_SAMPLE_FLAGS_PRESENT;
+                        use_first_flags = true;
+                    }
+                }
+                if has_cto {
+                    trun_flags |= TRUN_FLAG_SAMPLE_CTO_PRESENT;
+                }
+                let trun_version = if has_neg_cto { 1u8 } else { 0u8 };
+
+                let trun = w.begin_full_box(b"trun", trun_version, trun_flags);
+                w.u32(samples.len() as u32);
+                let doff_pos = w.len();
+                w.i32(0); // patched once moof_size is finalized
+                if use_first_flags {
+                    w.u32(SAMPLE_FLAG_SYNC);
+                }
+                for s in samples {
+                    w.u32(s.duration);
+                    w.u32(s.size);
+                    if use_per_sample_flags {
+                        w.u32(if s.is_sync {
+                            SAMPLE_FLAG_SYNC
+                        } else {
+                            SAMPLE_FLAG_NON_SYNC
+                        });
+                    }
+                    if has_cto {
+                        if trun_version == 1 {
+                            w.i32(s.cts_offset);
+                        } else {
+                            w.u32(s.cts_offset as u32);
+                        }
+                    }
+                }
+                w.end_box(trun);
+                w.end_box(traf);
+
+                data_offset_positions.push((doff_pos, running_payload_off));
+                running_payload_off += track.mdat_buf.len();
+            }
+
+            w.end_box(moof_start);
+            let moof_size = w.len();
+            for (pos, rel_payload_off) in data_offset_positions {
+                let data_off = i32::try_from(moof_size + 8 + rel_payload_off).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "trun data_offset exceeds i32")
+                })?;
+                w.patch_i32_at(pos, data_off);
+            }
+        }
+
+        let mut mdat_hdr = [0u8; 8];
+        mdat_hdr[0..4].copy_from_slice(&mdat_box_size.to_be_bytes());
+        mdat_hdr[4..8].copy_from_slice(b"mdat");
+
+        let mut flags = self.cfg.track_flags;
+        if is_idr {
+            flags |= FLAG_IDR;
+        }
+        let hdr = Header {
+            frame_type: TYPE_PART,
+            flags,
+            stream_epoch: self.cfg.stream_epoch,
+            seg_index,
+            part_index,
+            start_us,
+            duration_us,
+            payload_len: (self.box_buf.len() + mdat_box_size as usize) as u32,
+        };
+
+        // Zero-copy vectored write: [moof, mdat_hdr, track0.mdat_buf, track1.mdat_buf, ...]
+        let mut chunks: Vec<&[u8]> = Vec::with_capacity(2 + active_indices.len());
+        chunks.push(&self.box_buf);
+        chunks.push(&mdat_hdr);
+        for &ti in &active_indices {
+            chunks.push(&self.tracks[ti].mdat_buf);
+        }
+        write_payload_frame_inner(
+            &mut self.arena,
+            &mut self.arena_offset,
+            out,
+            hdr,
+            &chunks,
+        )?;
+
+        // Clear per-track fragment buffers while preserving allocated heap capacity.
+        for &ti in &active_indices {
+            self.tracks[ti].samples.clear();
+            self.tracks[ti].mdat_buf.clear();
+        }
+        Ok(())
+    }
+
+    /// Flushes any remaining buffered samples, emits `TYPE_SEG_DONE` for the
+    /// last active segment (if any), and emits terminal `TYPE_EOS`.
+    pub fn finish<W: Write>(&mut self, out: &mut W) -> io::Result<()> {
+        if self.finished {
+            return Ok(());
+        }
+        self.finished = true;
+        self.flush_fragment(out, None)?;
+        if let Some(last_seg) = self.current_seg.take() {
+            self.write_seg_done(out, last_seg)?;
+        }
+        let eos = Header {
+            frame_type: TYPE_EOS,
+            flags: FLAG_FINAL_PART | self.cfg.track_flags,
+            stream_epoch: self.cfg.stream_epoch,
+            seg_index: NO_SEGMENT,
+            part_index: NO_PART,
+            start_us: 0,
+            duration_us: 0,
+            payload_len: 0,
+        };
+        out.write_all(&eos.encode())?;
+        out.flush()
     }
 
     fn resolve_seg_index(&self, start_us: i64, is_idr: bool) -> u32 {
@@ -191,259 +798,6 @@ impl MediaFrameMuxSink {
         current.max(slot)
     }
 
-    /// Feeds raw fMP4 bytes from libavformat and writes completed mediaframe.v1
-    /// frames into `out`.
-    pub fn push_bytes<W: Write>(&mut self, data: &[u8], out: &mut W) -> io::Result<()> {
-        self.buf.extend_from_slice(data);
-        self.drain_boxes(out)
-    }
-
-    /// Flushes any trailing boxes, emits `TYPE_SEG_DONE` for the last active
-    /// segment (if any), and emits terminal `TYPE_EOS`.
-    pub fn finish<W: Write>(&mut self, out: &mut W) -> io::Result<()> {
-        if self.finished {
-            return Ok(());
-        }
-        self.finished = true;
-        self.drain_boxes(out)?;
-        if let Some(last_seg) = self.current_seg.take() {
-            self.write_seg_done(out, last_seg)?;
-        }
-        let eos = Header {
-            frame_type: TYPE_EOS,
-            flags: FLAG_FINAL_PART | self.cfg.track_flags,
-            stream_epoch: self.cfg.stream_epoch,
-            seg_index: NO_SEGMENT,
-            part_index: NO_PART,
-            start_us: 0,
-            duration_us: 0,
-            payload_len: 0,
-        };
-        out.write_all(&eos.encode())?;
-        out.flush()
-    }
-
-    fn drain_boxes<W: Write>(&mut self, out: &mut W) -> io::Result<()> {
-        let mut cursor = 0usize;
-        while self.buf.len() - cursor >= 8 {
-            let slice = &self.buf[cursor..];
-            let sz32 = u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]) as usize;
-            let box_type = [slice[4], slice[5], slice[6], slice[7]];
-            let box_size = if sz32 == 1 {
-                if slice.len() < 16 {
-                    break;
-                }
-                u64::from_be_bytes([
-                    slice[8], slice[9], slice[10], slice[11], slice[12], slice[13], slice[14],
-                    slice[15],
-                ]) as usize
-            } else if sz32 == 0 {
-                break;
-            } else {
-                sz32
-            };
-            if box_size < 8 || slice.len() < box_size {
-                break;
-            }
-
-            let box_bytes = slice[..box_size].to_vec();
-            cursor += box_size;
-
-            match &box_type {
-                b"ftyp" | b"styp" => {
-                    if !self.init_emitted {
-                        self.init_acc.extend_from_slice(&box_bytes);
-                    }
-                }
-                b"moov" => {
-                    if !self.init_emitted {
-                        if let Some((ts, def_dur)) = parse_moov_timing(&box_bytes) {
-                            if ts > 0 {
-                                self.timescale = ts;
-                            }
-                            self.default_sample_duration = def_dur;
-                        }
-                        self.init_acc.extend_from_slice(&box_bytes);
-                        let init_payload = std::mem::take(&mut self.init_acc);
-                        let hdr = Header {
-                            frame_type: TYPE_INIT,
-                            flags: self.cfg.track_flags,
-                            stream_epoch: self.cfg.stream_epoch,
-                            seg_index: NO_SEGMENT,
-                            part_index: NO_PART,
-                            start_us: 0,
-                            duration_us: 0,
-                            payload_len: init_payload.len() as u32,
-                        };
-                        self.write_payload_frame(out, hdr, &[&init_payload])?;
-                        self.init_emitted = true;
-                    }
-                }
-                b"moof" => {
-                    self.pending_moof = Some(box_bytes);
-                }
-                b"mdat" => {
-                    if let Some(mut moof) = self.pending_moof.take() {
-                        let meta = parse_moof_meta(&moof, self.timescale, self.default_sample_duration);
-                        let raw_us = meta.start_us;
-                        if !self.rebase_decided {
-                            self.rebase_decided = true;
-                            if self.anchor_us > 0 {
-                                let delta_us = self.anchor_us - raw_us;
-                                if delta_us.abs() > TIMESTAMP_REBASE_DEADBAND_US {
-                                    let anchor_ticks =
-                                        (self.anchor_us as i128) * (self.timescale as i128) / 1_000_000;
-                                    self.rebase_delta_ticks =
-                                        anchor_ticks - (meta.start_ticks as i128);
-                                }
-                            }
-                        }
-
-                        let effective_ticks = if self.rebase_delta_ticks != 0 {
-                            (meta.start_ticks as i128 + self.rebase_delta_ticks)
-                                .clamp(0, u64::MAX as i128) as u64
-                        } else {
-                            meta.start_ticks
-                        };
-                        let start_us = if self.timescale > 0 {
-                            ((effective_ticks as u128) * 1_000_000u128 / (self.timescale as u128))
-                                as i64
-                        } else {
-                            raw_us
-                        };
-
-                        let seg_index = self.resolve_seg_index(start_us, meta.is_idr);
-
-                        if self.current_seg != Some(seg_index) {
-                            if let Some(prev_seg) = self.current_seg {
-                                self.write_seg_done(out, prev_seg)?;
-                            }
-                            self.current_seg = Some(seg_index);
-                            self.current_seg_start_us = start_us;
-                            self.current_seg_dur_us = 0;
-                            self.next_part_index = 0;
-                        }
-                        let part_index = self.next_part_index;
-                        self.next_part_index = self.next_part_index.saturating_add(1);
-                        self.current_seg_dur_us =
-                            self.current_seg_dur_us.saturating_add(meta.duration_us as u64);
-
-                        let seq = if self.cfg.start_sequence == 0 {
-                            seg_index
-                                .saturating_mul(CHUNKED_SEQUENCE_STRIDE)
-                                .saturating_add(1)
-                                .saturating_add(part_index as u32)
-                        } else {
-                            let s = self.next_seq.max(1);
-                            self.next_seq = s.saturating_add(1);
-                            s
-                        };
-                        let _ = patch_moof_in_place(&mut moof, seq, self.rebase_delta_ticks);
-
-                        self.write_part(
-                            out,
-                            seg_index,
-                            part_index,
-                            start_us,
-                            meta.duration_us,
-                            meta.is_idr,
-                            &moof,
-                            &box_bytes,
-                        )?;
-                    }
-                }
-                _ => {
-                    // Ignore trailing mfra/free/skip boxes cleanly.
-                }
-            }
-        }
-        if cursor > 0 {
-            self.buf.drain(..cursor);
-        }
-        Ok(())
-    }
-
-    fn write_payload_frame<W: Write>(
-        &mut self,
-        out: &mut W,
-        mut hdr: Header,
-        chunks: &[&[u8]],
-    ) -> io::Result<()> {
-        let mut total_len: usize = 0;
-        for c in chunks {
-            total_len = total_len.checked_add(c.len()).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "mediaframe payload length overflow",
-                )
-            })?;
-        }
-        hdr.payload_len = u32::try_from(total_len).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "mediaframe payload exceeds u32",
-            )
-        })?;
-
-        if let Some(ref mut arena_file) = self.arena {
-            let offset = self.arena_offset;
-            for c in chunks {
-                if !c.is_empty() {
-                    arena_file.write_all(c)?;
-                }
-            }
-            self.arena_offset = self
-                .arena_offset
-                .checked_add(total_len as u64)
-                .ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "arena offset overflow")
-                })?;
-            hdr.flags |= FLAG_ARENA_OFFSET;
-            let mut frame = [0u8; HEADER_SIZE + 8];
-            frame[..HEADER_SIZE].copy_from_slice(&hdr.encode());
-            frame[HEADER_SIZE..].copy_from_slice(&offset.to_be_bytes());
-            out.write_all(&frame)?;
-            out.flush()
-        } else {
-            out.write_all(&hdr.encode())?;
-            for c in chunks {
-                if !c.is_empty() {
-                    out.write_all(c)?;
-                }
-            }
-            Ok(())
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn write_part<W: Write>(
-        &mut self,
-        out: &mut W,
-        seg_index: u32,
-        part_index: u16,
-        start_us: i64,
-        duration_us: u32,
-        is_idr: bool,
-        moof: &[u8],
-        mdat: &[u8],
-    ) -> io::Result<()> {
-        let mut flags = self.cfg.track_flags;
-        if is_idr {
-            flags |= FLAG_IDR;
-        }
-        let hdr = Header {
-            frame_type: TYPE_PART,
-            flags,
-            stream_epoch: self.cfg.stream_epoch,
-            seg_index,
-            part_index,
-            start_us,
-            duration_us,
-            payload_len: (moof.len() + mdat.len()) as u32,
-        };
-        self.write_payload_frame(out, hdr, &[moof, mdat])
-    }
-
     fn write_seg_done<W: Write>(&self, out: &mut W, seg_index: u32) -> io::Result<()> {
         let hdr = Header {
             frame_type: TYPE_SEG_DONE,
@@ -460,274 +814,326 @@ impl MediaFrameMuxSink {
     }
 }
 
-struct MoofMeta {
-    start_ticks: u64,
-    start_us: i64,
-    duration_us: u32,
-    is_idr: bool,
-}
+/// Writes `slices` completely using `write_vectored` (`writev` on Unix),
+/// handling partial writes and `EINTR` with zero intermediate heap allocation.
+fn write_all_vectored<W: Write>(w: &mut W, slices: &[&[u8]]) -> io::Result<()> {
+    let mut cur_idx = 0usize;
+    let mut cur_off = 0usize;
 
-fn find_child_box_range(parent: &[u8], child_type: &[u8; 4]) -> Option<(usize, usize)> {
-    let mut off = 8usize;
-    while off + 8 <= parent.len() {
-        let sz = u32::from_be_bytes([
-            parent[off],
-            parent[off + 1],
-            parent[off + 2],
-            parent[off + 3],
-        ]) as usize;
-        if sz < 8 || off + sz > parent.len() {
+    while cur_idx < slices.len() {
+        while cur_idx < slices.len() && cur_off >= slices[cur_idx].len() {
+            cur_idx += 1;
+            cur_off = 0;
+        }
+        if cur_idx >= slices.len() {
             break;
         }
-        if &parent[off + 4..off + 8] == child_type {
-            return Some((off, off + sz));
+        let mut io_bufs: [IoSlice<'_>; 8] = [IoSlice::new(&[]); 8];
+        let mut count = 0usize;
+        for (i, s) in slices[cur_idx..].iter().enumerate() {
+            let slice = if i == 0 { &s[cur_off..] } else { s };
+            if slice.is_empty() {
+                continue;
+            }
+            io_bufs[count] = IoSlice::new(slice);
+            count += 1;
+            if count == io_bufs.len() {
+                break;
+            }
         }
-        off += sz;
-    }
-    None
-}
-
-/// Rewrites `mfhd.sequence_number` and (when `rebase_delta_ticks != 0`) shifts
-/// `traf/tfdt.baseMediaDecodeTime` in-place inside `moof`, returning the
-/// resulting baseMediaDecodeTime in track timescale ticks.
-fn patch_moof_in_place(moof: &mut [u8], seq: u32, rebase_delta_ticks: i128) -> Option<u64> {
-    if let Some((m_start, m_end)) = find_child_box_range(moof, b"mfhd") {
-        if m_end - m_start >= 16 {
-            moof[m_start + 12..m_start + 16].copy_from_slice(&seq.to_be_bytes());
-        }
-    }
-    let (t_start, t_end) = find_child_box_range(moof, b"traf")?;
-    let (d_rel_start, d_rel_end) = find_child_box_range(&moof[t_start..t_end], b"tfdt")?;
-    let d_start = t_start + d_rel_start;
-    let d_len = d_rel_end - d_rel_start;
-    if d_len < 16 {
-        return None;
-    }
-    let version = moof[d_start + 8];
-    if version == 0 && d_len >= 16 {
-        let cur = u32::from_be_bytes([
-            moof[d_start + 12],
-            moof[d_start + 13],
-            moof[d_start + 14],
-            moof[d_start + 15],
-        ]) as u64;
-        let next = if rebase_delta_ticks != 0 {
-            let shifted = (cur as i128 + rebase_delta_ticks).clamp(0, u32::MAX as i128) as u32;
-            moof[d_start + 12..d_start + 16].copy_from_slice(&shifted.to_be_bytes());
-            shifted as u64
-        } else {
-            cur
-        };
-        return Some(next);
-    }
-    if version == 1 && d_len >= 20 {
-        let cur = u64::from_be_bytes([
-            moof[d_start + 12],
-            moof[d_start + 13],
-            moof[d_start + 14],
-            moof[d_start + 15],
-            moof[d_start + 16],
-            moof[d_start + 17],
-            moof[d_start + 18],
-            moof[d_start + 19],
-        ]);
-        let next = if rebase_delta_ticks != 0 {
-            let shifted = (cur as i128 + rebase_delta_ticks).clamp(0, u64::MAX as i128) as u64;
-            moof[d_start + 12..d_start + 20].copy_from_slice(&shifted.to_be_bytes());
-            shifted
-        } else {
-            cur
-        };
-        return Some(next);
-    }
-    None
-}
-
-fn find_child_box<'a>(container: &'a [u8], want: &[u8; 4]) -> Option<&'a [u8]> {
-    let mut off = 8usize;
-    while off + 8 <= container.len() {
-        let sz = u32::from_be_bytes([
-            container[off],
-            container[off + 1],
-            container[off + 2],
-            container[off + 3],
-        ]) as usize;
-        if sz < 8 || off + sz > container.len() {
+        if count == 0 {
             break;
         }
-        if &container[off + 4..off + 8] == want {
-            return Some(&container[off..off + sz]);
-        }
-        off += sz;
-    }
-    None
-}
-
-/// Extracts (timescale, default_sample_duration) from moov/trak/mdia/mdhd and moov/mvex/trex.
-fn parse_moov_timing(moov: &[u8]) -> Option<(u32, u32)> {
-    let mut timescale = 0u32;
-    if let Some(trak) = find_child_box(moov, b"trak") {
-        if let Some(mdia) = find_child_box(trak, b"mdia") {
-            if let Some(mdhd) = find_child_box(mdia, b"mdhd") {
-                if mdhd.len() >= 24 {
-                    let version = mdhd[8];
-                    if version == 0 && mdhd.len() >= 24 {
-                        timescale = u32::from_be_bytes([mdhd[20], mdhd[21], mdhd[22], mdhd[23]]);
-                    } else if version == 1 && mdhd.len() >= 32 {
-                        timescale = u32::from_be_bytes([mdhd[28], mdhd[29], mdhd[30], mdhd[31]]);
-                    }
-                }
+        match w.write_vectored(&io_bufs[..count]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write whole vectored buffer",
+                ));
             }
-        }
-    }
-    let mut def_dur = 0u32;
-    if let Some(mvex) = find_child_box(moov, b"mvex") {
-        if let Some(trex) = find_child_box(mvex, b"trex") {
-            if trex.len() >= 24 {
-                def_dur = u32::from_be_bytes([trex[20], trex[21], trex[22], trex[23]]);
-            }
-        }
-    }
-    if timescale > 0 || def_dur > 0 {
-        Some((timescale, def_dur))
-    } else {
-        None
-    }
-}
-
-/// Extracts (start_us, duration_us, is_idr) from the first traf inside moof.
-fn parse_moof_meta(moof: &[u8], timescale: u32, trex_def_dur: u32) -> MoofMeta {
-    let ts = timescale.max(1) as u64;
-    let mut start_ticks = 0u64;
-    let mut dur_ticks = 0u64;
-    let mut tfhd_def_dur = trex_def_dur;
-    let mut tfhd_def_flags = 0u32;
-    let mut is_idr = false;
-
-    if let Some(traf) = find_child_box(moof, b"traf") {
-        if let Some(tfhd) = find_child_box(traf, b"tfhd") {
-            if tfhd.len() >= 16 {
-                let flags = u32::from_be_bytes([0, tfhd[9], tfhd[10], tfhd[11]]);
-                let mut pos = 16usize;
-                if flags & 0x000001 != 0 {
-                    pos += 8; // base_data_offset
-                }
-                if flags & 0x000002 != 0 {
-                    pos += 4; // sample_description_index
-                }
-                if flags & 0x000008 != 0 && pos + 4 <= tfhd.len() {
-                    tfhd_def_dur = u32::from_be_bytes([
-                        tfhd[pos],
-                        tfhd[pos + 1],
-                        tfhd[pos + 2],
-                        tfhd[pos + 3],
-                    ]);
-                    pos += 4;
-                }
-                if flags & 0x000010 != 0 {
-                    pos += 4; // default_sample_size
-                }
-                if flags & 0x000020 != 0 && pos + 4 <= tfhd.len() {
-                    tfhd_def_flags = u32::from_be_bytes([
-                        tfhd[pos],
-                        tfhd[pos + 1],
-                        tfhd[pos + 2],
-                        tfhd[pos + 3],
-                    ]);
-                }
-            }
-        }
-        if let Some(tfdt) = find_child_box(traf, b"tfdt") {
-            if tfdt.len() >= 16 {
-                let version = tfdt[8];
-                if version == 0 && tfdt.len() >= 16 {
-                    start_ticks =
-                        u32::from_be_bytes([tfdt[12], tfdt[13], tfdt[14], tfdt[15]]) as u64;
-                } else if version == 1 && tfdt.len() >= 20 {
-                    start_ticks = u64::from_be_bytes([
-                        tfdt[12], tfdt[13], tfdt[14], tfdt[15], tfdt[16], tfdt[17], tfdt[18],
-                        tfdt[19],
-                    ]);
-                }
-            }
-        }
-        if let Some(trun) = find_child_box(traf, b"trun") {
-            if trun.len() >= 16 {
-                let flags = u32::from_be_bytes([0, trun[9], trun[10], trun[11]]);
-                let sample_count =
-                    u32::from_be_bytes([trun[12], trun[13], trun[14], trun[15]]) as usize;
-                let mut pos = 16usize;
-                if flags & 0x000001 != 0 {
-                    pos += 4; // data_offset
-                }
-                let mut first_sample_flags = tfhd_def_flags;
-                let has_first_flags = (flags & 0x000004) != 0;
-                if has_first_flags && pos + 4 <= trun.len() {
-                    first_sample_flags = u32::from_be_bytes([
-                        trun[pos],
-                        trun[pos + 1],
-                        trun[pos + 2],
-                        trun[pos + 3],
-                    ]);
-                    pos += 4;
-                }
-                let has_dur = (flags & 0x000100) != 0;
-                let has_size = (flags & 0x000200) != 0;
-                let has_flags = (flags & 0x000400) != 0;
-                let has_cto = (flags & 0x000800) != 0;
-
-                for i in 0..sample_count {
-                    if has_dur {
-                        if pos + 4 > trun.len() {
-                            break;
-                        }
-                        dur_ticks += u32::from_be_bytes([
-                            trun[pos],
-                            trun[pos + 1],
-                            trun[pos + 2],
-                            trun[pos + 3],
-                        ]) as u64;
-                        pos += 4;
+            Ok(mut written) => {
+                while written > 0 && cur_idx < slices.len() {
+                    let rem = slices[cur_idx].len() - cur_off;
+                    if written < rem {
+                        cur_off += written;
+                        written = 0;
                     } else {
-                        dur_ticks += tfhd_def_dur as u64;
-                    }
-                    if has_size {
-                        pos += 4;
-                    }
-                    if has_flags {
-                        if pos + 4 <= trun.len() && i == 0 && !has_first_flags {
-                            first_sample_flags = u32::from_be_bytes([
-                                trun[pos],
-                                trun[pos + 1],
-                                trun[pos + 2],
-                                trun[pos + 3],
-                            ]);
-                        }
-                        pos += 4;
-                    }
-                    if has_cto {
-                        pos += 4;
+                        written -= rem;
+                        cur_idx += 1;
+                        cur_off = 0;
                     }
                 }
-                // ISO BMFF sample_is_non_sync_sample bit = 0x0001_0000.
-                is_idr = sample_count > 0 && (first_sample_flags & 0x0001_0000) == 0;
             }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn write_payload_frame_inner<W: Write>(
+    arena: &mut Option<File>,
+    arena_offset: &mut u64,
+    out: &mut W,
+    mut hdr: Header,
+    chunks: &[&[u8]],
+) -> io::Result<()> {
+    let mut total_len: usize = 0;
+    for c in chunks {
+        total_len = total_len.checked_add(c.len()).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "mediaframe payload length overflow",
+            )
+        })?;
+    }
+    hdr.payload_len = u32::try_from(total_len).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "mediaframe payload exceeds u32",
+        )
+    })?;
+
+    if let Some(ref mut arena_file) = arena {
+        let offset = *arena_offset;
+        write_all_vectored(arena_file, chunks)?;
+        *arena_offset = arena_offset
+            .checked_add(total_len as u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "arena offset overflow"))?;
+        hdr.flags |= FLAG_ARENA_OFFSET;
+        let mut frame = [0u8; HEADER_SIZE + 8];
+        frame[..HEADER_SIZE].copy_from_slice(&hdr.encode());
+        frame[HEADER_SIZE..].copy_from_slice(&offset.to_be_bytes());
+        out.write_all(&frame)?;
+        out.flush()
+    } else {
+        let encoded_hdr = hdr.encode();
+        let mut all: Vec<&[u8]> = Vec::with_capacity(1 + chunks.len());
+        all.push(&encoded_hdr);
+        all.extend_from_slice(chunks);
+        write_all_vectored(out, &all)
+    }
+}
+
+/// Owned file-backed pure-Rust CMAF output sink used by `goby-video` and `goby-audio`.
+pub struct CmafFileOutput {
+    writer: CmafWriter,
+    out_file: File,
+    cancel: Arc<CancelState>,
+    write_failed: bool,
+}
+
+impl CmafFileOutput {
+    pub fn new(
+        out_file: File,
+        arena_file: Option<File>,
+        cfg: MediaFrameConfig,
+        cancel: &Arc<CancelState>,
+    ) -> Self {
+        Self {
+            writer: CmafWriter::with_arena(cfg, arena_file),
+            out_file,
+            cancel: Arc::clone(cancel),
+            write_failed: false,
         }
     }
 
-    let start_us = ((start_ticks as u128 * 1_000_000) / ts as u128) as i64;
-    let duration_us = (((dur_ticks as u128 * 1_000_000) / ts as u128).min(u32::MAX as u128)) as u32;
-    MoofMeta {
-        start_ticks,
-        start_us,
-        duration_us,
-        is_idr,
+    pub fn add_track(&mut self, cfg: TrackConfig) -> Result<usize, String> {
+        self.writer.add_track(cfg)
+    }
+
+    pub fn emit_init(&mut self) -> io::Result<()> {
+        if self.cancel.is_canceled_or_shutdown() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "canceled"));
+        }
+        let res = self.writer.emit_init(&mut self.out_file);
+        if res.is_err() {
+            self.write_failed = true;
+        }
+        res
+    }
+
+    pub fn push_sample(&mut self, track_idx: usize, sample: SampleInput<'_>) -> Result<(), String> {
+        self.writer.push_sample(track_idx, sample)
+    }
+
+    pub fn flush_fragment(&mut self, next_primary_dts: Option<i64>) -> io::Result<()> {
+        if self.cancel.is_canceled_or_shutdown() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "canceled"));
+        }
+        let res = self
+            .writer
+            .flush_fragment(&mut self.out_file, next_primary_dts);
+        if res.is_err() {
+            self.write_failed = true;
+        }
+        res
+    }
+
+    pub fn finish(&mut self) -> io::Result<()> {
+        if self.cancel.is_canceled_or_shutdown() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "canceled"));
+        }
+        let res = self.writer.finish(&mut self.out_file);
+        if res.is_err() {
+            self.write_failed = true;
+        }
+        res
+    }
+
+    pub fn write_failed(&self) -> bool {
+        self.write_failed
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn find_box<'a>(mut data: &'a [u8], want: &[u8; 4]) -> Option<&'a [u8]> {
+        while data.len() >= 8 {
+            let sz = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
+            if sz < 8 || sz > data.len() {
+                return None;
+            }
+            if &data[4..8] == want {
+                return Some(&data[..sz]);
+            }
+            data = &data[sz..];
+        }
+        None
+    }
+
+    fn find_child_box<'a>(parent: &'a [u8], want: &[u8; 4]) -> Option<&'a [u8]> {
+        if parent.len() < 8 {
+            return None;
+        }
+        find_box(&parent[8..], want)
+    }
+
+    fn find_all_child_boxes<'a>(parent: &'a [u8], want: &[u8; 4]) -> Vec<&'a [u8]> {
+        let mut out = Vec::new();
+        if parent.len() < 8 {
+            return out;
+        }
+        let mut data = &parent[8..];
+        while data.len() >= 8 {
+            let sz = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
+            if sz < 8 || sz > data.len() {
+                break;
+            }
+            if &data[4..8] == want {
+                out.push(&data[..sz]);
+            }
+            data = &data[sz..];
+        }
+        out
+    }
+
+    fn parse_wire_frames(wire: &[u8]) -> Vec<(Header, Vec<u8>)> {
+        let mut off = 0usize;
+        let mut frames = Vec::new();
+        while off < wire.len() {
+            let hdr = &wire[off..off + HEADER_SIZE];
+            assert_eq!(&hdr[0..2], b"GF");
+            assert_eq!(hdr[2] >> 4, VERSION_1);
+            let plen = u32::from_be_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]);
+            let h = Header {
+                frame_type: hdr[2] & 0x0F,
+                flags: hdr[3],
+                stream_epoch: u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]),
+                seg_index: u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]),
+                part_index: u16::from_be_bytes([hdr[12], hdr[13]]),
+                start_us: i64::from_be_bytes([
+                    hdr[16], hdr[17], hdr[18], hdr[19], hdr[20], hdr[21], hdr[22], hdr[23],
+                ]),
+                duration_us: u32::from_be_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]),
+                payload_len: plen,
+            };
+            let payload = wire[off + HEADER_SIZE..off + HEADER_SIZE + plen as usize].to_vec();
+            frames.push((h, payload));
+            off += HEADER_SIZE + plen as usize;
+        }
+        assert_eq!(off, wire.len());
+        frames
+    }
+
+    fn parse_mfhd_seq(moof: &[u8]) -> u32 {
+        let mfhd = find_child_box(moof, b"mfhd").expect("mfhd");
+        u32::from_be_bytes([mfhd[12], mfhd[13], mfhd[14], mfhd[15]])
+    }
+
+    fn parse_tfdt_v1(traf: &[u8]) -> u64 {
+        let tfdt = find_child_box(traf, b"tfdt").expect("tfdt");
+        assert_eq!(tfdt[8], 1, "tfdt must be v1");
+        u64::from_be_bytes([
+            tfdt[12], tfdt[13], tfdt[14], tfdt[15], tfdt[16], tfdt[17], tfdt[18], tfdt[19],
+        ])
+    }
+
+    /// Minimal valid H.264 High profile (profile_idc=100, 4:2:0, 8-bit) Annex-B SPS + PPS.
+    fn sample_h264_annexb_extradata() -> Vec<u8> {
+        // SPS: NAL hdr 0x67, profile_idc=100 (0x64), compat=0x00, level=31 (0x1F),
+        // ue(sps_id=0)=1, ue(chroma=1)=010, ue(bd_luma_m8=0)=1, ue(bd_chroma_m8=0)=1 -> 0b10101100 = 0xAC
+        vec![
+            0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x1F, 0xAC, 0xD9, 0x40,
+            0x00, 0x00, 0x00, 0x01, 0x68, 0xEE, 0x3C, 0xB0,
+        ]
+    }
+
+    /// Minimal valid HEVC Main10 Annex-B VPS + SPS + PPS (4:2:0, 10-bit).
+    fn sample_hevc_annexb_extradata() -> Vec<u8> {
+        // VPS (type 32 -> 0x40, 0x01)
+        let vps: &[u8] = &[0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF, 0x02, 0x20, 0x00, 0x00];
+        // SPS (type 33 -> 0x42, 0x01):
+        //   vps_id(4)=0, max_sub_layers_m1(3)=0, temporal_id_nesting(1)=1 -> 0x01
+        //   profile_space(2)=0, tier(1)=0, profile_idc(5)=2 (Main10) -> 0x02
+        //   profile_compat_flags(32) = 0x20000000
+        //   constraint_flags(48) = 0x900000000000
+        //   level_idc(8) = 120 (Level 4.0)
+        //   ue(sps_id=0)=1, ue(chroma=1)=010, ue(w=1920), ue(h=1080), conf_win=0,
+        //   ue(bd_luma_m8=2)=011, ue(bd_chroma_m8=2)=011
+        // Build SPS bit-exact:
+        //   sps_id=0: 1 (1b)
+        //   chroma=1: 010 (3b)
+        //   w=16 (ue=16 -> 17=0b10001 -> 000010001, 9b)
+        //   h=16 (ue=16 -> 000010001, 9b)
+        //   conf_win=0 (1b)
+        //   bd_luma_m8=2 (ue=2 -> 011, 3b)
+        //   bd_chroma_m8=2 (ue=2 -> 011, 3b)
+        //   pad 3 zeros -> total 32 bits:
+        //   1_010_0000 | 10001_000 | 010001_0_0 | 11_011_000
+        //   = 0xA0, 0x88, 0x44, 0xD8
+        let sps: &[u8] = &[
+            0x42, 0x01, 0x01, 0x02, 0x20, 0x00, 0x00, 0x00, 0x90, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x78, 0xA0, 0x88, 0x44, 0xD8,
+        ];
+        // PPS (type 34 -> 0x44, 0x01)
+        let pps: &[u8] = &[0x44, 0x01, 0xC1, 0x72, 0xB4, 0x62, 0x40];
+
+        let mut out = Vec::new();
+        for nal in [vps, sps, pps] {
+            out.extend_from_slice(&[0, 0, 0, 1]);
+            out.extend_from_slice(nal);
+        }
+        out
+    }
+
+    fn make_h264_track() -> TrackConfig {
+        let mut t = TrackConfig::video(Codec::H264, 1280, 720, 90_000);
+        t.default_sample_duration = 3_750;
+        t.codec_config = sample_h264_annexb_extradata();
+        t
+    }
+
+    fn make_aac_track() -> TrackConfig {
+        let mut t = TrackConfig::audio(Codec::Aac, 48_000, 2);
+        t.default_sample_duration = 1024;
+        t.avg_bitrate = 192_000;
+        t.max_bitrate = 192_000;
+        t.codec_config = vec![0x11, 0x90]; // AAC-LC 48kHz stereo ASC
+        t
+    }
 
     /// Exact byte-for-byte mirror of Go `TestGolden32ByteHeaderLayout`.
     #[test]
@@ -743,73 +1149,16 @@ mod tests {
             payload_len: 65_536,
         };
         let want: [u8; HEADER_SIZE] = [
-            0x47, 0x46, 0x12, 0x29,
-            0x00, 0x00, 0x00, 0x07,
-            0x00, 0x00, 0x00, 0x1E,
-            0x00, 0x03, 0x00, 0x00,
-            0x00, 0x00, 0x00, 0x00, 0x07, 0x27, 0x0E, 0x00,
-            0x00, 0x07, 0xA1, 0x20,
+            0x47, 0x46, 0x12, 0x29, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x1E, 0x00, 0x03,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, 0x27, 0x0E, 0x00, 0x00, 0x07, 0xA1, 0x20,
             0x00, 0x01, 0x00, 0x00,
         ];
         assert_eq!(h.encode(), want);
     }
 
-    fn make_box(fourcc: &[u8; 4], body: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(8 + body.len());
-        out.extend_from_slice(&((8 + body.len()) as u32).to_be_bytes());
-        out.extend_from_slice(fourcc);
-        out.extend_from_slice(body);
-        out
-    }
-
-    fn make_moof(tfdt_ticks: u64, sample_dur: u32, is_idr: bool) -> Vec<u8> {
-        let mut tfdt_body = Vec::new();
-        tfdt_body.extend_from_slice(&[1, 0, 0, 0]); // v1
-        tfdt_body.extend_from_slice(&tfdt_ticks.to_be_bytes());
-        let tfdt = make_box(b"tfdt", &tfdt_body);
-
-        let mut trun_body = Vec::new();
-        // flags: 0x000104 = first_sample_flags | sample_duration
-        trun_body.extend_from_slice(&[0, 0x00, 0x01, 0x04]);
-        trun_body.extend_from_slice(&1u32.to_be_bytes()); // sample_count = 1
-        let sample_flags: u32 = if is_idr { 0x0200_0000 } else { 0x0101_0000 };
-        trun_body.extend_from_slice(&sample_flags.to_be_bytes());
-        trun_body.extend_from_slice(&sample_dur.to_be_bytes());
-        let trun = make_box(b"trun", &trun_body);
-
-        let mut mfhd_body = Vec::new();
-        mfhd_body.extend_from_slice(&[0, 0, 0, 0]); // v0 flags=0
-        mfhd_body.extend_from_slice(&1u32.to_be_bytes()); // initial seq=1
-        let mfhd = make_box(b"mfhd", &mfhd_body);
-
-        let mut traf_body = Vec::new();
-        traf_body.extend_from_slice(&tfdt);
-        traf_body.extend_from_slice(&trun);
-        let traf = make_box(b"traf", &traf_body);
-        let mut moof_body = Vec::new();
-        moof_body.extend_from_slice(&mfhd);
-        moof_body.extend_from_slice(&traf);
-        make_box(b"moof", &moof_body)
-    }
-
     #[test]
-    fn mux_sink_frames_init_parts_seg_done_and_eos() {
-        let mut mdhd_body = vec![0u8; 16]; // v0
-        mdhd_body[12..16].copy_from_slice(&90_000u32.to_be_bytes());
-        let mdhd = make_box(b"mdhd", &mdhd_body);
-        let mdia = make_box(b"mdia", &mdhd);
-        let trak = make_box(b"trak", &mdia);
-        let ftyp = make_box(b"ftyp", b"iso5");
-        let moov = make_box(b"moov", &trak);
-
-        let moof0 = make_moof(0, 22_500, true); // 0s, 250ms, IDR -> seg 0 part 0
-        let mdat0 = make_box(b"mdat", b"aaaa");
-        let moof1 = make_moof(22_500, 45_000, false); // 0.25s, 500ms -> seg 0 part 1
-        let mdat1 = make_box(b"mdat", b"bbbb");
-        let moof2 = make_moof(360_000, 45_000, true); // 4.0s, 500ms, IDR -> seg 1 part 0
-        let mdat2 = make_box(b"mdat", b"cccc");
-
-        let mut sink = MediaFrameMuxSink::new(MediaFrameConfig {
+    fn cmaf_writer_emits_valid_init_parts_seg_done_and_eos_immediately() {
+        let mut writer = CmafWriter::new(MediaFrameConfig {
             stream_epoch: 5,
             grid_duration_ms: 4000,
             anchor_start_ms: 0,
@@ -818,86 +1167,98 @@ mod tests {
             schedule: Vec::new(),
             track_flags: FLAG_VIDEO,
         });
+        let vtrack = writer.add_track(make_h264_track()).unwrap();
 
-        let parse_frames = |wire: &[u8]| -> Vec<Header> {
-            let mut off = 0usize;
-            let mut frames = Vec::new();
-            while off < wire.len() {
-                let hdr = &wire[off..off + HEADER_SIZE];
-                assert_eq!(&hdr[0..2], b"GF");
-                assert_eq!(hdr[2] >> 4, VERSION_1);
-                let plen = u32::from_be_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]);
-                frames.push(Header {
-                    frame_type: hdr[2] & 0x0F,
-                    flags: hdr[3],
-                    stream_epoch: u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]),
-                    seg_index: u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]),
-                    part_index: u16::from_be_bytes([hdr[12], hdr[13]]),
-                    start_us: i64::from_be_bytes([
-                        hdr[16], hdr[17], hdr[18], hdr[19], hdr[20], hdr[21], hdr[22], hdr[23],
-                    ]),
-                    duration_us: u32::from_be_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]),
-                    payload_len: plen,
-                });
-                off += HEADER_SIZE + plen as usize;
-            }
-            assert_eq!(off, wire.len());
-            frames
-        };
-
-        // Pushing only ftyp+moov+moof0+mdat0 must emit TYPE_INIT and TYPE_PART immediately
-        // without waiting for a 2nd fragment or finish() (zero 1-chunk TTFS delay).
         let mut wire = Vec::new();
-        for chunk in [&ftyp, &moov, &moof0, &mdat0] {
-            sink.push_bytes(chunk, &mut wire).unwrap();
-        }
-        let immediate = parse_frames(&wire);
+        writer.emit_init(&mut wire).unwrap();
+
+        // Annex-B IDR sample -> must normalize to 4-byte length-prefixed AVCC.
+        let idr_annexb = [0x00, 0x00, 0x00, 0x01, 0x65, 0xAA, 0xBB, 0xCC];
+        writer
+            .push_sample(
+                vtrack,
+                SampleInput {
+                    dts: 0,
+                    pts: 0,
+                    duration: 22_500,
+                    is_keyframe: true,
+                    data: &idr_annexb,
+                },
+            )
+            .unwrap();
+        writer.flush_fragment(&mut wire, Some(22_500)).unwrap();
+
+        let immediate = parse_wire_frames(&wire);
         assert_eq!(
-            immediate.iter().map(|f| f.frame_type).collect::<Vec<_>>(),
+            immediate.iter().map(|(h, _)| h.frame_type).collect::<Vec<_>>(),
             vec![TYPE_INIT, TYPE_PART]
         );
-        assert_eq!(immediate[1].seg_index, 0);
-        assert_eq!(immediate[1].part_index, 0);
-        assert_eq!(immediate[1].start_us, 0);
-        assert_eq!(immediate[1].duration_us, 250_000);
-        assert_ne!(immediate[1].flags & FLAG_IDR, 0);
-        assert_eq!(immediate[1].flags & FLAG_FINAL_PART, 0);
+        // Verify init segment boxes: ftyp + moov -> trak -> mdia -> minf -> stbl -> stsd -> avc1 -> avcC.
+        let init_bytes = &immediate[0].1;
+        let ftyp = find_box(init_bytes, b"ftyp").expect("ftyp");
+        assert_eq!(&ftyp[8..12], b"iso5");
+        let moov = find_box(init_bytes, b"moov").expect("moov");
+        let trak = find_child_box(moov, b"trak").expect("trak");
+        let mdia = find_child_box(trak, b"mdia").expect("mdia");
+        let minf = find_child_box(mdia, b"minf").expect("minf");
+        let stbl = find_child_box(minf, b"stbl").expect("stbl");
+        let stsd = find_child_box(stbl, b"stsd").expect("stsd");
+        let avc1 = find_box(&stsd[16..], b"avc1").expect("avc1");
+        let avcc = find_box(&avc1[86..], b"avcC").expect("avcC");
+        assert_eq!(avcc[8], 1); // configurationVersion
+        assert_eq!(avcc[9], 100); // High profile_idc
+        assert_eq!(avcc[12] & 0x03, 3); // 4-byte NAL length
 
-        // Push 2nd fragment in seg 0 -> emitted immediately without SEG_DONE.
-        for chunk in [&moof1, &mdat1] {
-            sink.push_bytes(chunk, &mut wire).unwrap();
-        }
-        let after_second = parse_frames(&wire);
-        assert_eq!(
-            after_second.iter().map(|f| f.frame_type).collect::<Vec<_>>(),
-            vec![TYPE_INIT, TYPE_PART, TYPE_PART]
-        );
-        assert_eq!(after_second[2].seg_index, 0);
-        assert_eq!(after_second[2].part_index, 1);
-        assert_eq!(after_second[2].flags & (FLAG_IDR | FLAG_FINAL_PART), 0);
+        // Verify PART 0 header & mdat payload (Annex-B -> 4-byte length-prefixed).
+        assert_eq!(immediate[1].0.seg_index, 0);
+        assert_eq!(immediate[1].0.part_index, 0);
+        assert_eq!(immediate[1].0.start_us, 0);
+        assert_eq!(immediate[1].0.duration_us, 250_000);
+        assert_ne!(immediate[1].0.flags & FLAG_IDR, 0);
+        let p0 = &immediate[1].1;
+        let moof0 = find_box(p0, b"moof").expect("moof0");
+        let mdat0 = find_box(p0, b"mdat").expect("mdat0");
+        assert_eq!(&mdat0[8..], &[0, 0, 0, 4, 0x65, 0xAA, 0xBB, 0xCC]);
+        // Verify trun data_offset points directly to mdat[8..].
+        let traf0 = find_child_box(moof0, b"traf").unwrap();
+        let trun0 = find_child_box(traf0, b"trun").unwrap();
+        let data_off = i32::from_be_bytes([trun0[16], trun0[17], trun0[18], trun0[19]]) as usize;
+        assert_eq!(data_off, moof0.len() + 8);
 
-        // Push 1st fragment in seg 1 -> emits SEG_DONE(seg 0) immediately before PART(seg 1, p0).
-        for chunk in [&moof2, &mdat2] {
-            sink.push_bytes(chunk, &mut wire).unwrap();
-        }
-        let after_seg1 = parse_frames(&wire);
-        assert_eq!(
-            after_seg1.iter().map(|f| f.frame_type).collect::<Vec<_>>(),
-            vec![TYPE_INIT, TYPE_PART, TYPE_PART, TYPE_SEG_DONE, TYPE_PART]
-        );
-        assert_eq!(after_seg1[3].seg_index, 0);
-        assert_eq!(after_seg1[3].start_us, 0);
-        assert_eq!(after_seg1[3].duration_us, 750_000);
-        assert_eq!(after_seg1[4].seg_index, 1);
-        assert_eq!(after_seg1[4].part_index, 0);
-        assert_ne!(after_seg1[4].flags & FLAG_IDR, 0);
-        assert_eq!(after_seg1[4].flags & FLAG_FINAL_PART, 0);
+        // Part 1 in seg 0 (non-IDR).
+        writer
+            .push_sample(
+                vtrack,
+                SampleInput {
+                    dts: 22_500,
+                    pts: 22_500,
+                    duration: 45_000,
+                    is_keyframe: false,
+                    data: &[0, 0, 0, 3, 0x41, 0x11, 0x22],
+                },
+            )
+            .unwrap();
+        writer.flush_fragment(&mut wire, None).unwrap();
 
-        // finish() emits SEG_DONE(seg 1) followed by terminal EOS.
-        sink.finish(&mut wire).unwrap();
-        let all = parse_frames(&wire);
+        // Part 0 in seg 1 (4.0s IDR -> emits SEG_DONE(0) before PART(1, 0)).
+        writer
+            .push_sample(
+                vtrack,
+                SampleInput {
+                    dts: 360_000,
+                    pts: 360_000,
+                    duration: 45_000,
+                    is_keyframe: true,
+                    data: &[0, 0, 0, 3, 0x65, 0x33, 0x44],
+                },
+            )
+            .unwrap();
+        writer.flush_fragment(&mut wire, None).unwrap();
+        writer.finish(&mut wire).unwrap();
+
+        let all = parse_wire_frames(&wire);
         assert_eq!(
-            all.iter().map(|f| f.frame_type).collect::<Vec<_>>(),
+            all.iter().map(|(h, _)| h.frame_type).collect::<Vec<_>>(),
             vec![
                 TYPE_INIT,
                 TYPE_PART,
@@ -909,16 +1270,17 @@ mod tests {
             ]
         );
         assert_eq!(
-            all.iter().map(|f| f.seg_index).collect::<Vec<_>>(),
+            all.iter().map(|(h, _)| h.seg_index).collect::<Vec<_>>(),
             vec![NO_SEGMENT, 0, 0, 0, 1, 1, NO_SEGMENT]
         );
-        assert_eq!(all[5].start_us, 4_000_000);
-        assert_eq!(all[5].duration_us, 500_000);
+        assert_eq!(all[3].0.duration_us, 750_000);
+        assert_eq!(all[5].0.start_us, 4_000_000);
+        assert_eq!(all[5].0.duration_us, 500_000);
     }
 
     #[test]
     fn early_grid_idr_starts_the_next_video_segment_without_retiming() {
-        let mut sink = MediaFrameMuxSink::new(MediaFrameConfig {
+        let mut writer = CmafWriter::new(MediaFrameConfig {
             stream_epoch: 1,
             grid_duration_ms: 4000,
             anchor_start_ms: 96_000,
@@ -927,42 +1289,56 @@ mod tests {
             schedule: Vec::new(),
             track_flags: FLAG_VIDEO,
         });
+        let vt = writer.add_track(make_h264_track()).unwrap();
         let mut wire = Vec::new();
-        let mdat = make_box(b"mdat", b"sample");
+        writer.emit_init(&mut wire).unwrap();
+
         for (ticks, sync) in [(0, true), (180_000, true), (355_500, false)] {
-            sink.push_bytes(&make_moof(ticks, 900, sync), &mut wire).unwrap();
-            sink.push_bytes(&mdat, &mut wire).unwrap();
-            assert_eq!(sink.current_seg, Some(24));
+            writer
+                .push_sample(
+                    vt,
+                    SampleInput {
+                        dts: ticks,
+                        pts: ticks,
+                        duration: 900,
+                        is_keyframe: sync,
+                        data: &[0, 0, 0, 2, 0x41, 0x01],
+                    },
+                )
+                .unwrap();
+            writer.flush_fragment(&mut wire, None).unwrap();
+            assert_eq!(writer.current_seg, Some(24));
         }
+
         wire.clear();
-        sink.push_bytes(&make_moof(358_176, 45_000, true), &mut wire).unwrap();
-        sink.push_bytes(&mdat, &mut wire).unwrap();
-        assert_eq!(wire[2] & 0x0f, TYPE_SEG_DONE);
-        assert_eq!(sink.current_seg, Some(25));
-        assert_eq!(sink.current_seg_start_us, 99_979_733);
-        assert_eq!(wire[HEADER_SIZE + 2] & 0x0f, TYPE_PART);
+        writer
+            .push_sample(
+                vt,
+                SampleInput {
+                    dts: 358_176,
+                    pts: 358_176,
+                    duration: 45_000,
+                    is_keyframe: true,
+                    data: &[0, 0, 0, 2, 0x65, 0x02],
+                },
+            )
+            .unwrap();
+        writer.flush_fragment(&mut wire, None).unwrap();
+
+        assert_eq!(wire[2] & 0x0F, TYPE_SEG_DONE);
+        assert_eq!(writer.current_seg, Some(25));
+        assert_eq!(writer.current_seg_start_us, 99_979_733);
+        assert_eq!(wire[HEADER_SIZE + 2] & 0x0F, TYPE_PART);
         assert_ne!(wire[HEADER_SIZE + 3] & FLAG_IDR, 0);
-        assert_eq!(sink.resolve_seg_index(99_990_000, false), 25);
-        assert_eq!(sink.resolve_seg_index(100_479_733, false), 25);
-        sink.cfg.track_flags = FLAG_AUDIO;
-        assert_eq!(sink.resolve_seg_index(99_979_733, true), 24);
+        assert_eq!(writer.resolve_seg_index(99_990_000, false), 25);
+        assert_eq!(writer.resolve_seg_index(100_479_733, false), 25);
+        writer.cfg.track_flags = FLAG_AUDIO;
+        assert_eq!(writer.resolve_seg_index(99_979_733, true), 24);
     }
 
     #[test]
-    fn mux_sink_rebases_tfdt_and_sequence_on_seek_anchor() {
-        let mut mdhd_body = vec![0u8; 16];
-        mdhd_body[12..16].copy_from_slice(&90_000u32.to_be_bytes());
-        let mdhd = make_box(b"mdhd", &mdhd_body);
-        let mdia = make_box(b"mdia", &mdhd);
-        let trak = make_box(b"trak", &mdia);
-        let ftyp = make_box(b"ftyp", b"iso5");
-        let moov = make_box(b"moov", &trak);
-
-        // Encoder starts at tfdt=0 for a seek to 24_000ms (seg 6).
-        let moof0 = make_moof(0, 45_000, true);
-        let mdat0 = make_box(b"mdat", b"seekdata");
-
-        let mut sink = MediaFrameMuxSink::new(MediaFrameConfig {
+    fn cmaf_writer_rebases_tfdt_and_sequence_on_seek_anchor() {
+        let mut writer = CmafWriter::new(MediaFrameConfig {
             stream_epoch: 9,
             grid_duration_ms: 4000,
             anchor_start_ms: 24_000,
@@ -971,70 +1347,49 @@ mod tests {
             schedule: Vec::new(),
             track_flags: FLAG_VIDEO,
         });
+        let vt = writer.add_track(make_h264_track()).unwrap();
         let mut wire = Vec::new();
-        for chunk in [&ftyp, &moov, &moof0, &mdat0] {
-            sink.push_bytes(chunk, &mut wire).unwrap();
-        }
-        sink.finish(&mut wire).unwrap();
+        writer
+            .push_sample(
+                vt,
+                SampleInput {
+                    dts: 0,
+                    pts: 0,
+                    duration: 45_000,
+                    is_keyframe: true,
+                    data: &[0, 0, 0, 4, 0x65, 1, 2, 3],
+                },
+            )
+            .unwrap();
+        writer.finish(&mut wire).unwrap();
 
-        // Skip INIT frame and inspect PART frame header + rebased moof bytes.
-        let init_len = u32::from_be_bytes([wire[28], wire[29], wire[30], wire[31]]) as usize;
-        let part_off = HEADER_SIZE + init_len;
-        let hdr = &wire[part_off..part_off + HEADER_SIZE];
-        assert_eq!(hdr[2] & 0x0F, TYPE_PART);
-        assert_eq!(u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]), 6);
-        assert_eq!(
-            i64::from_be_bytes([
-                hdr[16], hdr[17], hdr[18], hdr[19], hdr[20], hdr[21], hdr[22], hdr[23]
-            ]),
-            24_000_000
-        );
-        let plen = u32::from_be_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]) as usize;
-        let payload = &wire[part_off + HEADER_SIZE..part_off + HEADER_SIZE + plen];
-        let moof_sz = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
-        let rebased_moof = &payload[..moof_sz];
-        let meta = parse_moof_meta(rebased_moof, 90_000, 0);
-        assert_eq!(meta.start_ticks, 24 * 90_000);
-        let (ms, me) = find_child_box_range(rebased_moof, b"mfhd").unwrap();
-        assert_eq!(
-            u32::from_be_bytes([
-                rebased_moof[ms + 12],
-                rebased_moof[ms + 13],
-                rebased_moof[ms + 14],
-                rebased_moof[ms + 15]
-            ]),
-            7
-        );
-        assert!(me > ms);
+        let frames = parse_wire_frames(&wire);
+        assert_eq!(frames[1].0.frame_type, TYPE_PART);
+        assert_eq!(frames[1].0.seg_index, 6);
+        assert_eq!(frames[1].0.start_us, 24_000_000);
+        let moof = find_box(&frames[1].1, b"moof").unwrap();
+        assert_eq!(parse_mfhd_seq(moof), 7);
+        let traf = find_child_box(moof, b"traf").unwrap();
+        assert_eq!(parse_tfdt_v1(traf), 24 * 90_000);
     }
 
     #[test]
-    fn mux_sink_aligns_variable_hybrid_audio_schedule() {
-        let mut mdhd_body = vec![0u8; 16];
-        mdhd_body[12..16].copy_from_slice(&48_000u32.to_be_bytes());
-        let mdhd = make_box(b"mdhd", &mdhd_body);
-        let mdia = make_box(b"mdia", &mdhd);
-        let trak = make_box(b"trak", &mdia);
-        let ftyp = make_box(b"ftyp", b"iso5");
-        let moov = make_box(b"moov", &trak);
-
-        // Variable MKV keyframe schedule starting at segment 10:
-        // slot 0 -> [40_000, 43_200), slot 1 -> [43_200, 47_900), slot 2 -> [47_900, 50_500)
+    fn cmaf_writer_aligns_variable_hybrid_audio_schedule() {
         let schedule = vec![
-            goby_helper_wire::SegmentWindow { start_ms: 40_000, end_ms: 43_200 },
-            goby_helper_wire::SegmentWindow { start_ms: 43_200, end_ms: 47_900 },
-            goby_helper_wire::SegmentWindow { start_ms: 47_900, end_ms: 50_500 },
+            goby_helper_wire::SegmentWindow {
+                start_ms: 40_000,
+                end_ms: 43_200,
+            },
+            goby_helper_wire::SegmentWindow {
+                start_ms: 43_200,
+                end_ms: 47_900,
+            },
+            goby_helper_wire::SegmentWindow {
+                start_ms: 47_900,
+                end_ms: 50_500,
+            },
         ];
-
-        // Encoder starts at tfdt=0; sink rebases to 40_000ms and maps to segs 10, 11, 12.
-        let moof0 = make_moof(0, 3_200 * 48, true);
-        let mdat0 = make_box(b"mdat", b"aud0");
-        let moof1 = make_moof(3_200 * 48, 4_700 * 48, true);
-        let mdat1 = make_box(b"mdat", b"aud1");
-        let moof2 = make_moof(7_900 * 48, 2_600 * 48, true);
-        let mdat2 = make_box(b"mdat", b"aud2");
-
-        let mut sink = MediaFrameMuxSink::new(MediaFrameConfig {
+        let mut writer = CmafWriter::new(MediaFrameConfig {
             stream_epoch: 12,
             grid_duration_ms: 4000,
             anchor_start_ms: 40_000,
@@ -1043,55 +1398,52 @@ mod tests {
             schedule,
             track_flags: FLAG_AUDIO,
         });
+        let at = writer.add_track(make_aac_track()).unwrap();
         let mut wire = Vec::new();
-        for chunk in [&ftyp, &moov, &moof0, &mdat0, &moof1, &mdat1, &moof2, &mdat2] {
-            sink.push_bytes(chunk, &mut wire).unwrap();
-        }
-        sink.finish(&mut wire).unwrap();
 
-        let mut off = 0usize;
-        let mut part_segs = Vec::new();
-        let mut part_flags = Vec::new();
-        let mut done_segs = Vec::new();
-        while off < wire.len() {
-            let hdr = &wire[off..off + HEADER_SIZE];
-            let ftype = hdr[2] & 0x0F;
-            let seg = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
-            let plen = u32::from_be_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]) as usize;
-            if ftype == TYPE_PART {
-                part_segs.push(seg);
-                part_flags.push(hdr[3]);
-            } else if ftype == TYPE_SEG_DONE {
-                done_segs.push(seg);
-            }
-            off += HEADER_SIZE + plen;
+        for (dts, dur, tag) in [
+            (0i64, 3_200 * 48u32, b"aud0"),
+            (3_200 * 48, 4_700 * 48, b"aud1"),
+            (7_900 * 48, 2_600 * 48, b"aud2"),
+        ] {
+            writer
+                .push_sample(
+                    at,
+                    SampleInput {
+                        dts,
+                        pts: dts,
+                        duration: dur,
+                        is_keyframe: true,
+                        data: tag,
+                    },
+                )
+                .unwrap();
+            writer.flush_fragment(&mut wire, None).unwrap();
         }
+        writer.finish(&mut wire).unwrap();
+
+        let frames = parse_wire_frames(&wire);
+        let part_segs: Vec<u32> = frames
+            .iter()
+            .filter(|(h, _)| h.frame_type == TYPE_PART)
+            .map(|(h, _)| h.seg_index)
+            .collect();
+        let done_segs: Vec<u32> = frames
+            .iter()
+            .filter(|(h, _)| h.frame_type == TYPE_SEG_DONE)
+            .map(|(h, _)| h.seg_index)
+            .collect();
         assert_eq!(part_segs, vec![10, 11, 12]);
         assert_eq!(done_segs, vec![10, 11, 12]);
-        for fl in part_flags {
-            assert_ne!(fl & FLAG_AUDIO, 0);
-            assert_eq!(fl & FLAG_FINAL_PART, 0);
+        for (h, _) in frames.iter().filter(|(h, _)| h.frame_type == TYPE_PART) {
+            assert_ne!(h.flags & FLAG_AUDIO, 0);
+            assert_eq!(h.flags & FLAG_FINAL_PART, 0);
         }
     }
 
     #[test]
-    fn mux_sink_uses_canonical_chunked_sequence_stride() {
-        let mut mdhd_body = vec![0u8; 16];
-        mdhd_body[12..16].copy_from_slice(&90_000u32.to_be_bytes());
-        let mdhd = make_box(b"mdhd", &mdhd_body);
-        let mdia = make_box(b"mdia", &mdhd);
-        let trak = make_box(b"trak", &mdia);
-        let ftyp = make_box(b"ftyp", b"iso5");
-        let moov = make_box(b"moov", &trak);
-
-        let moof0 = make_moof(0, 22_500, true); // seg 0 part 0 -> seq 1
-        let mdat0 = make_box(b"mdat", b"aaaa");
-        let moof1 = make_moof(22_500, 45_000, false); // seg 0 part 1 -> seq 2
-        let mdat1 = make_box(b"mdat", b"bbbb");
-        let moof2 = make_moof(360_000, 22_500, true); // seg 1 part 0 -> seq 65
-        let mdat2 = make_box(b"mdat", b"cccc");
-
-        let mut sink = MediaFrameMuxSink::new(MediaFrameConfig {
+    fn cmaf_writer_uses_canonical_chunked_sequence_stride() {
+        let mut writer = CmafWriter::new(MediaFrameConfig {
             stream_epoch: 1,
             grid_duration_ms: 4000,
             anchor_start_ms: 0,
@@ -1100,55 +1452,37 @@ mod tests {
             schedule: Vec::new(),
             track_flags: FLAG_VIDEO,
         });
+        let vt = writer.add_track(make_h264_track()).unwrap();
         let mut wire = Vec::new();
-        for chunk in [&ftyp, &moov, &moof0, &mdat0, &moof1, &mdat1, &moof2, &mdat2] {
-            sink.push_bytes(chunk, &mut wire).unwrap();
+        for (dts, dur, idr) in [(0, 22_500, true), (22_500, 45_000, false), (360_000, 22_500, true)]
+        {
+            writer
+                .push_sample(
+                    vt,
+                    SampleInput {
+                        dts,
+                        pts: dts,
+                        duration: dur,
+                        is_keyframe: idr,
+                        data: &[0, 0, 0, 2, 0x65, 0xAA],
+                    },
+                )
+                .unwrap();
+            writer.flush_fragment(&mut wire, None).unwrap();
         }
-        sink.finish(&mut wire).unwrap();
+        writer.finish(&mut wire).unwrap();
 
-        let mut off = 0usize;
-        let mut seqs = Vec::new();
-        while off < wire.len() {
-            let hdr = &wire[off..off + HEADER_SIZE];
-            let ftype = hdr[2] & 0x0F;
-            let plen = u32::from_be_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]) as usize;
-            if ftype == TYPE_PART {
-                let payload = &wire[off + HEADER_SIZE..off + HEADER_SIZE + plen];
-                let moof_sz =
-                    u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
-                let moof = &payload[..moof_sz];
-                let (ms, _) = find_child_box_range(moof, b"mfhd").unwrap();
-                let seq = u32::from_be_bytes([
-                    moof[ms + 12],
-                    moof[ms + 13],
-                    moof[ms + 14],
-                    moof[ms + 15],
-                ]);
-                seqs.push(seq);
-            }
-            off += HEADER_SIZE + plen;
-        }
+        let seqs: Vec<u32> = parse_wire_frames(&wire)
+            .into_iter()
+            .filter(|(h, _)| h.frame_type == TYPE_PART)
+            .map(|(_, payload)| parse_mfhd_seq(find_box(&payload, b"moof").unwrap()))
+            .collect();
         assert_eq!(seqs, vec![1, 2, 65]);
     }
 
     #[test]
-    fn mux_sink_with_arena_writes_contiguous_payloads_and_40b_descriptors() {
+    fn cmaf_writer_with_arena_writes_contiguous_payloads_and_40b_descriptors() {
         use std::io::{Read, Seek, SeekFrom};
-
-        let mut mdhd_body = vec![0u8; 16];
-        mdhd_body[12..16].copy_from_slice(&90_000u32.to_be_bytes());
-        let mdhd = make_box(b"mdhd", &mdhd_body);
-        let mdia = make_box(b"mdia", &mdhd);
-        let trak = make_box(b"trak", &mdia);
-        let ftyp = make_box(b"ftyp", b"iso5");
-        let moov = make_box(b"moov", &trak);
-
-        let moof0 = make_moof(0, 22_500, true);
-        let mdat0 = make_box(b"mdat", b"part-zero-bytes");
-        let moof1 = make_moof(22_500, 45_000, false);
-        let mdat1 = make_box(b"mdat", b"part-one-bytes");
-        let moof2 = make_moof(360_000, 45_000, true);
-        let mdat2 = make_box(b"mdat", b"seg-one-part-zero");
 
         let cfg = MediaFrameConfig {
             stream_epoch: 11,
@@ -1160,37 +1494,45 @@ mod tests {
             track_flags: FLAG_VIDEO,
         };
 
-        // Run inline baseline first to compare exact payloads.
-        let mut inline_sink = MediaFrameMuxSink::new(cfg.clone());
-        let mut inline_wire = Vec::new();
-        for chunk in [&ftyp, &moov, &moof0, &mdat0, &moof1, &mdat1, &moof2, &mdat2] {
-            inline_sink.push_bytes(chunk, &mut inline_wire).unwrap();
-        }
-        inline_sink.finish(&mut inline_wire).unwrap();
-
-        let mut expected_payloads: Vec<(u8, u32, Vec<u8>)> = Vec::new();
-        {
-            let mut off = 0usize;
-            while off < inline_wire.len() {
-                let hdr = &inline_wire[off..off + HEADER_SIZE];
-                let ftype = hdr[2] & 0x0F;
-                let seg = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
-                let plen = u32::from_be_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]) as usize;
-                assert_eq!(hdr[3] & FLAG_ARENA_OFFSET, 0);
-                if ftype == TYPE_INIT || ftype == TYPE_PART {
-                    expected_payloads.push((
-                        ftype,
-                        seg,
-                        inline_wire[off + HEADER_SIZE..off + HEADER_SIZE + plen].to_vec(),
-                    ));
-                }
-                off += HEADER_SIZE + plen;
+        let run = |arena: Option<File>| -> Vec<u8> {
+            let mut w = CmafWriter::with_arena(cfg.clone(), arena);
+            let vt = w.add_track(make_h264_track()).unwrap();
+            let mut wire = Vec::new();
+            w.emit_init(&mut wire).unwrap();
+            for (dts, dur, idr, payload) in [
+                (0, 22_500, true, &b"\x00\x00\x00\x05\x65zero"[..]),
+                (22_500, 45_000, false, &b"\x00\x00\x00\x04\x41one"[..]),
+                (360_000, 45_000, true, &b"\x00\x00\x00\x05\x65seg1"[..]),
+            ] {
+                w.push_sample(
+                    vt,
+                    SampleInput {
+                        dts,
+                        pts: dts,
+                        duration: dur,
+                        is_keyframe: idr,
+                        data: payload,
+                    },
+                )
+                .unwrap();
+                w.flush_fragment(&mut wire, None).unwrap();
             }
-        }
+            w.finish(&mut wire).unwrap();
+            wire
+        };
 
-        // Run Arena mode with an unlinked temp file.
+        let inline_wire = run(None);
+        let expected_payloads: Vec<(u8, u32, Vec<u8>)> = parse_wire_frames(&inline_wire)
+            .into_iter()
+            .filter(|(h, _)| h.frame_type == TYPE_INIT || h.frame_type == TYPE_PART)
+            .map(|(h, p)| {
+                assert_eq!(h.flags & FLAG_ARENA_OFFSET, 0);
+                (h.frame_type, h.seg_index, p)
+            })
+            .collect();
+
         let tmp_path = std::env::temp_dir().join(format!(
-            "goby-mediaframe-arena-test-{}.bin",
+            "goby-mediaframe-cmaf-arena-test-{}.bin",
             std::process::id()
         ));
         let arena_w = std::fs::OpenOptions::new()
@@ -1203,17 +1545,10 @@ mod tests {
         let mut arena_r = arena_w.try_clone().unwrap();
         let _ = std::fs::remove_file(&tmp_path);
 
-        let mut arena_sink = MediaFrameMuxSink::with_arena(cfg, Some(arena_w));
-        let mut arena_wire = Vec::new();
-        for chunk in [&ftyp, &moov, &moof0, &mdat0, &moof1, &mdat1, &moof2, &mdat2] {
-            arena_sink.push_bytes(chunk, &mut arena_wire).unwrap();
-        }
-        arena_sink.finish(&mut arena_wire).unwrap();
-
-        // Parse 40-byte arena descriptors and verify exact byte parity + contiguity.
+        let arena_wire = run(Some(arena_w));
         let mut off = 0usize;
         let mut expected_arena_off = 0u64;
-        let mut got_payloads: Vec<(u8, u32, Vec<u8>)> = Vec::new();
+        let mut got_payloads = Vec::new();
         while off < arena_wire.len() {
             let hdr = &arena_wire[off..off + HEADER_SIZE];
             assert_eq!(&hdr[0..2], b"GF");
@@ -1222,23 +1557,12 @@ mod tests {
             let seg = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
             let plen = u32::from_be_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]) as usize;
             off += HEADER_SIZE;
-
             if ftype == TYPE_INIT || ftype == TYPE_PART {
                 assert_ne!(flags & FLAG_ARENA_OFFSET, 0);
-                let desc = u64::from_be_bytes([
-                    arena_wire[off],
-                    arena_wire[off + 1],
-                    arena_wire[off + 2],
-                    arena_wire[off + 3],
-                    arena_wire[off + 4],
-                    arena_wire[off + 5],
-                    arena_wire[off + 6],
-                    arena_wire[off + 7],
-                ]);
+                let desc = u64::from_be_bytes(arena_wire[off..off + 8].try_into().unwrap());
                 off += 8;
                 assert_eq!(desc, expected_arena_off);
                 expected_arena_off += plen as u64;
-
                 arena_r.seek(SeekFrom::Start(desc)).unwrap();
                 let mut payload = vec![0u8; plen];
                 arena_r.read_exact(&mut payload).unwrap();
@@ -1250,5 +1574,349 @@ mod tests {
         }
         assert_eq!(off, arena_wire.len());
         assert_eq!(got_payloads, expected_payloads);
+    }
+
+    #[test]
+    fn hevc_annexb_builds_hvcc_strips_inband_param_sets_and_writes_hdr_metadata() {
+        let mut track = TrackConfig::video(Codec::Hevc, 3840, 2160, 90_000);
+        track.bit_depth = 10;
+        track.pixel_aspect = Some((1, 1));
+        track.color_info = Some(VideoColorInfo {
+            primaries: 9,  // BT.2020
+            transfer: 16,  // SMPTE ST 2084 (PQ)
+            matrix: 9,     // BT.2020 NCL
+            full_range: false,
+        });
+        track.mastering_display = Some([0x11; 24]);
+        track.content_light_level = Some([0x03, 0xE8, 0x01, 0x90]); // 1000 / 400 nits
+        track.codec_config = sample_hevc_annexb_extradata();
+
+        let mut writer = CmafWriter::new(MediaFrameConfig {
+            stream_epoch: 1,
+            grid_duration_ms: 4000,
+            anchor_start_ms: 0,
+            start_sequence: 0,
+            start_segment: 0,
+            schedule: Vec::new(),
+            track_flags: FLAG_VIDEO,
+        });
+        let vt = writer.add_track(track).unwrap();
+
+        // Annex-B keyframe with in-band VPS/SPS/PPS + IDR slice (NAL type 19 -> 0x26, 0x01).
+        let mut pkt = sample_hevc_annexb_extradata();
+        pkt.extend_from_slice(&[0, 0, 0, 1, 0x26, 0x01, 0xDE, 0xAD, 0xBE, 0xEF]);
+
+        let mut wire = Vec::new();
+        writer
+            .push_sample(
+                vt,
+                SampleInput {
+                    dts: 0,
+                    pts: 3750, // B-frame positive CTS offset
+                    duration: 3750,
+                    is_keyframe: true,
+                    data: &pkt,
+                },
+            )
+            .unwrap();
+        // Follow-up sample with negative CTS offset -> forces trun v1 signed CTO.
+        writer
+            .push_sample(
+                vt,
+                SampleInput {
+                    dts: 3750,
+                    pts: 1875,
+                    duration: 3750,
+                    is_keyframe: false,
+                    data: &[0, 0, 1, 0x02, 0x01, 0xCA, 0xFE],
+                },
+            )
+            .unwrap();
+        writer.finish(&mut wire).unwrap();
+
+        let frames = parse_wire_frames(&wire);
+        let moov = find_box(&frames[0].1, b"moov").unwrap();
+        let stsd = find_child_box(
+            find_child_box(
+                find_child_box(find_child_box(moov, b"trak").unwrap(), b"mdia").unwrap(),
+                b"minf",
+            )
+            .unwrap(),
+            b"stbl",
+        )
+        .and_then(|s| find_child_box(s, b"stsd"))
+        .unwrap();
+        let hvc1 = find_box(&stsd[16..], b"hvc1").expect("hvc1");
+        let hvcc = find_box(&hvc1[86..], b"hvcC").expect("hvcC");
+        assert_eq!(hvcc[8], 1); // version
+        assert_eq!(hvcc[9] & 0x1F, 2); // Main10 profile_idc = 2
+        assert_eq!(hvcc[20], 120); // level 4.0
+        assert_eq!(hvcc[24] & 0x03, 1); // chroma 4:2:0
+        assert_eq!(hvcc[25] & 0x07, 2); // 10-bit luma (minus8 = 2)
+        assert_eq!(hvcc[26] & 0x07, 2); // 10-bit chroma (minus8 = 2)
+        assert_eq!(hvcc[29] & 0x03, 3); // 4-byte NAL length
+        assert_eq!(hvcc[30], 3); // 3 NAL arrays (VPS, SPS, PPS)
+
+        let colr = find_box(&hvc1[86..], b"colr").expect("colr");
+        assert_eq!(&colr[8..12], b"nclx");
+        assert_eq!(u16::from_be_bytes([colr[12], colr[13]]), 9);
+        assert_eq!(u16::from_be_bytes([colr[14], colr[15]]), 16);
+        assert_eq!(u16::from_be_bytes([colr[16], colr[17]]), 9);
+        assert_eq!(colr[18], 0x00);
+        assert!(find_box(&hvc1[86..], b"pasp").is_some());
+        assert_eq!(&find_box(&hvc1[86..], b"mdcv").unwrap()[8..], &[0x11; 24]);
+        assert_eq!(
+            &find_box(&hvc1[86..], b"clli").unwrap()[8..],
+            &[0x03, 0xE8, 0x01, 0x90]
+        );
+
+        // Verify mdat stripped VPS/SPS/PPS and kept only IDR + P-slice as 4-byte length-prefixed!
+        let part_payload = &frames[1].1;
+        let moof = find_box(part_payload, b"moof").unwrap();
+        let mdat = find_box(part_payload, b"mdat").unwrap();
+        assert_eq!(
+            &mdat[8..],
+            &[
+                0, 0, 0, 6, 0x26, 0x01, 0xDE, 0xAD, 0xBE, 0xEF, 0, 0, 0, 4, 0x02, 0x01, 0xCA, 0xFE,
+            ]
+        );
+        // Verify trun version=1 and signed negative CTO on sample 1 (-1875).
+        let traf = find_child_box(moof, b"traf").unwrap();
+        let trun = find_child_box(traf, b"trun").unwrap();
+        assert_eq!(trun[8], 1, "negative CTO must emit trun v1");
+        let flags = u32::from_be_bytes([0, trun[9], trun[10], trun[11]]);
+        assert_ne!(flags & TRUN_FLAG_SAMPLE_CTO_PRESENT, 0);
+        // Layout: hdr(8)+ver/flags(4)+count(4)+data_off(4)+first_flags(4) = 24
+        // Sample 0: dur(4)+size(4)+cto(4) = 12 -> offset 36
+        // Sample 1: dur(4)+size(4)+cto(4) -> cto at offset 44..48
+        let cto0 = i32::from_be_bytes([trun[32], trun[33], trun[34], trun[35]]);
+        let cto1 = i32::from_be_bytes([trun[44], trun[45], trun[46], trun[47]]);
+        assert_eq!(cto0, 3750);
+        assert_eq!(cto1, -1875);
+    }
+
+    #[test]
+    fn av1_raw_obu_builds_av1c_and_strips_temporal_delimiter() {
+        // Minimal valid AV1 OBU_SEQUENCE_HEADER (reduced_still_picture_header=1):
+        //   OBU hdr: type=1 (0x08) | has_size=1 (0x02) = 0x0A, size=4
+        //   payload bits:
+        //     seq_profile(3)=0, still_picture(1)=1, reduced(1)=1, seq_level_idx_0(5)=8 (0b01000)
+        //     frame_w_bits_m1(4)=0 (1b), frame_h_bits_m1(4)=0 (1b), w(1)=1, h(1)=1
+        //     sb128(1)=0, filter_intra(1)=0, intra_edge(1)=0
+        //     superres(1)=0, cdef(1)=0, restoration(1)=0
+        //     color_config: high_bd(1)=1 (10-bit), mono(1)=0, color_desc(1)=0, color_range(1)=0, chroma_pos(2)=0
+        //   Total bits: 3+1+1+5 + 4+4+1+1 + 3 + 3 + 6 = 32 bits = 4 bytes!
+        //   Byte0: 000_1_1_010 = 0x1A
+        //   Byte1: 00_0000_00 = 0x00
+        //   Byte2: 00_1_1_000_0 = 0x30
+        //   Byte3: 00_1_0_0_0_00 = 0x20
+        let seq_hdr_obu: &[u8] = &[0x0A, 0x04, 0x1A, 0x00, 0x30, 0x20];
+        let td_obu: &[u8] = &[0x12, 0x00]; // OBU_TEMPORAL_DELIMITER (type=2, size=0)
+        let frame_obu: &[u8] = &[0x32, 0x02, 0xAA, 0xBB]; // OBU_FRAME (type=6, size=2)
+
+        let mut track = TrackConfig::video(Codec::Av1, 1920, 1080, 90_000);
+        // Leave codec_config EMPTY to also verify lazy extraction from first keyframe!
+        track.color_info = Some(VideoColorInfo {
+            primaries: 9,
+            transfer: 16,
+            matrix: 9,
+            full_range: false,
+        });
+
+        let mut writer = CmafWriter::new(MediaFrameConfig {
+            stream_epoch: 1,
+            grid_duration_ms: 4000,
+            anchor_start_ms: 0,
+            start_sequence: 0,
+            start_segment: 0,
+            schedule: Vec::new(),
+            track_flags: FLAG_VIDEO,
+        });
+        let vt = writer.add_track(track).unwrap();
+        let mut wire = Vec::new();
+        writer.emit_init(&mut wire).unwrap();
+        assert!(!writer.init_emitted(), "lazy init must wait for first packet");
+
+        let mut sample = Vec::new();
+        sample.extend_from_slice(td_obu);
+        sample.extend_from_slice(seq_hdr_obu);
+        sample.extend_from_slice(frame_obu);
+
+        writer
+            .push_sample(
+                vt,
+                SampleInput {
+                    dts: 0,
+                    pts: 0,
+                    duration: 3000,
+                    is_keyframe: true,
+                    data: &sample,
+                },
+            )
+            .unwrap();
+        writer.finish(&mut wire).unwrap();
+
+        let frames = parse_wire_frames(&wire);
+        assert_eq!(frames[0].0.frame_type, TYPE_INIT);
+        let moov = find_box(&frames[0].1, b"moov").unwrap();
+        let stsd = find_child_box(
+            find_child_box(
+                find_child_box(find_child_box(moov, b"trak").unwrap(), b"mdia").unwrap(),
+                b"minf",
+            )
+            .unwrap(),
+            b"stbl",
+        )
+        .and_then(|s| find_child_box(s, b"stsd"))
+        .unwrap();
+        let av01 = find_box(&stsd[16..], b"av01").expect("av01");
+        let av1c = find_box(&av01[86..], b"av1C").expect("av1C");
+        assert_eq!(av1c[8], 0x81);
+        assert_eq!(av1c[9], 0x08); // profile=0, level=8
+        assert_eq!(av1c[10], 0x4C); // high_bd=1 (0x40) | sub_x=1 (0x08) | sub_y=1 (0x04)
+        assert_eq!(&av1c[12..], seq_hdr_obu);
+
+        // TD OBU must be stripped from mdat sample payload.
+        let mdat = find_box(&frames[1].1, b"mdat").unwrap();
+        let mut want_sample = Vec::new();
+        want_sample.extend_from_slice(seq_hdr_obu);
+        want_sample.extend_from_slice(frame_obu);
+        assert_eq!(&mdat[8..], &want_sample);
+    }
+
+    #[test]
+    fn audio_codecs_and_muxed_dual_track_data_offsets_are_exact() {
+        // Test Opus (OpusHead -> dOps), AC-3, E-AC-3, FLAC init entries + dual-track muxed fragment.
+        let mut opus_head = Vec::new();
+        opus_head.extend_from_slice(b"OpusHead");
+        opus_head.push(1); // version
+        opus_head.push(2); // channels
+        opus_head.extend_from_slice(&312u16.to_le_bytes()); // pre_skip
+        opus_head.extend_from_slice(&48_000u32.to_le_bytes()); // input_sr
+        opus_head.extend_from_slice(&0u16.to_le_bytes()); // gain
+        opus_head.push(0); // mapping_family
+
+        let mut opus_track = TrackConfig::audio(Codec::Opus, 48_000, 2);
+        opus_track.codec_config = opus_head;
+        opus_track.default_sample_duration = 960;
+
+        let mut writer = CmafWriter::new(MediaFrameConfig {
+            stream_epoch: 3,
+            grid_duration_ms: 4000,
+            anchor_start_ms: 0,
+            start_sequence: 0,
+            start_segment: 0,
+            schedule: Vec::new(),
+            track_flags: FLAG_VIDEO,
+        });
+        let vt = writer.add_track(make_h264_track()).unwrap();
+        let at = writer.add_track(opus_track).unwrap();
+
+        let mut wire = Vec::new();
+        writer
+            .push_sample(
+                vt,
+                SampleInput {
+                    dts: 0,
+                    pts: 0,
+                    duration: 3750,
+                    is_keyframe: true,
+                    data: &[0, 0, 0, 4, 0x65, 1, 2, 3],
+                },
+            )
+            .unwrap();
+        writer
+            .push_sample(
+                at,
+                SampleInput {
+                    dts: 0,
+                    pts: 0,
+                    duration: 960,
+                    is_keyframe: true,
+                    data: b"opus-pkt-0",
+                },
+            )
+            .unwrap();
+        writer.finish(&mut wire).unwrap();
+
+        let frames = parse_wire_frames(&wire);
+        let moov = find_box(&frames[0].1, b"moov").unwrap();
+        let traks = find_all_child_boxes(moov, b"trak");
+        assert_eq!(traks.len(), 2);
+        let stsd_a = find_child_box(
+            find_child_box(
+                find_child_box(find_child_box(traks[1], b"mdia").unwrap(), b"minf").unwrap(),
+                b"stbl",
+            )
+            .unwrap(),
+            b"stsd",
+        )
+        .unwrap();
+        let opus_entry = find_box(&stsd_a[16..], b"Opus").expect("Opus");
+        let dops = find_box(&opus_entry[36..], b"dOps").expect("dOps");
+        assert_eq!(dops[8], 0); // dOps v0
+        assert_eq!(dops[9], 2); // 2 channels
+        assert_eq!(u16::from_be_bytes([dops[10], dops[11]]), 312); // BE pre_skip
+        assert_eq!(
+            u32::from_be_bytes([dops[12], dops[13], dops[14], dops[15]]),
+            48_000
+        );
+
+        // Verify dual-track moof data_offsets point to exact video & audio slices inside mdat.
+        let part = &frames[1].1;
+        let moof = find_box(part, b"moof").unwrap();
+        let mdat = find_box(part, b"mdat").unwrap();
+        let trafs = find_all_child_boxes(moof, b"traf");
+        assert_eq!(trafs.len(), 2);
+        let trun_v = find_child_box(trafs[0], b"trun").unwrap();
+        let trun_a = find_child_box(trafs[1], b"trun").unwrap();
+        let off_v = i32::from_be_bytes([trun_v[16], trun_v[17], trun_v[18], trun_v[19]]) as usize;
+        let off_a = i32::from_be_bytes([trun_a[16], trun_a[17], trun_a[18], trun_a[19]]) as usize;
+        assert_eq!(off_v, moof.len() + 8);
+        assert_eq!(off_a, moof.len() + 8 + 8);
+        assert_eq!(&part[off_v..off_v + 8], &[0, 0, 0, 4, 0x65, 1, 2, 3]);
+        assert_eq!(&part[off_a..off_a + 10], b"opus-pkt-0");
+        assert_eq!(mdat.len(), 8 + 8 + 10);
+
+        // Also validate AC-3, E-AC-3, and FLAC init segment generation.
+        for (codec, cfg_bytes, entry_cc, cfg_cc) in [
+            (Codec::Ac3, vec![0x10, 0x3D, 0xE0], *b"ac-3", *b"dac3"),
+            (
+                Codec::Eac3,
+                vec![0x0C, 0x00, 0x20, 0x0F, 0x00],
+                *b"ec-3",
+                *b"dec3",
+            ),
+            (Codec::Flac, vec![0x00; 34], *b"fLaC", *b"dfLa"),
+        ] {
+            let mut tr = TrackConfig::audio(codec, 48_000, 2);
+            tr.codec_config = cfg_bytes;
+            let mut w = CmafWriter::new(MediaFrameConfig {
+                stream_epoch: 1,
+                grid_duration_ms: 4000,
+                anchor_start_ms: 0,
+                start_sequence: 0,
+                start_segment: 0,
+                schedule: Vec::new(),
+                track_flags: FLAG_AUDIO,
+            });
+            w.add_track(tr).unwrap();
+            let mut init_wire = Vec::new();
+            w.emit_init(&mut init_wire).unwrap();
+            let fs = parse_wire_frames(&init_wire);
+            let m = find_box(&fs[0].1, b"moov").unwrap();
+            let s = find_child_box(
+                find_child_box(
+                    find_child_box(find_child_box(m, b"trak").unwrap(), b"mdia").unwrap(),
+                    b"minf",
+                )
+                .unwrap(),
+                b"stbl",
+            )
+            .and_then(|s| find_child_box(s, b"stsd"))
+            .unwrap();
+            let entry = find_box(&s[16..], &entry_cc).expect("audio sample entry");
+            assert!(find_box(&entry[36..], &cfg_cc).is_some());
+        }
     }
 }

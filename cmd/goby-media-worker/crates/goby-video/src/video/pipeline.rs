@@ -6,9 +6,10 @@ use std::sync::Arc;
 use goby_audio::AudioPipe;
 use goby_helper_wire::{CancelState, JobResult, JobStartPayload};
 use goby_libav::{
-    av_err_eagain, av_err_eof, av_err_string, av_nopts, ffi, mktag_hvc1, rational, to_cstring,
-    AvCodecCtx, AvDict, AvFormatInput, AvFormatOutput, AvFrame, AvPacket,
+    av_err_eagain, av_err_eof, av_err_string, av_nopts, ffi, rational, to_cstring, AvCodecCtx,
+    AvFormatInput, AvFrame, AvPacket,
 };
+use goby_mediaframe::{CmafFileOutput, MediaFrameConfig};
 use crate::hw::{
     hw_get_format, is_hw_backend_name, parse_hw_backend_type, HwDecodeOpaque, PersistentHwState,
 };
@@ -48,23 +49,36 @@ pub fn resolve_first_chunk_duration_ms(chunk_ms: i64) -> i64 {
     }
 }
 
-fn write_output_header(ofmt: *mut ffi::AVFormatContext, chunk_ms: i64) -> c_int {
-    let mut mux_opts = AvDict::new();
-    if chunk_ms > 0 {
-        mux_opts.set(
-            "movflags",
-            "frag_custom+empty_moov+default_base_moof+frag_discont",
-        );
-        unsafe {
-            (*ofmt).flush_packets = 1;
-        }
-    } else {
-        mux_opts.set(
-            "movflags",
-            "frag_keyframe+empty_moov+delay_moov+default_base_moof+frag_discont",
-        );
+fn attach_cmaf_tracks_and_emit_init(
+    cmaf: &mut CmafFileOutput,
+    vp: &mut VideoEncPipe<'_>,
+    ap: &mut AudioPipe,
+    vcodec: &str,
+    cancel: &CancelState,
+) -> Result<(), JobResult> {
+    let vcfg = vp.track_config(vcodec)?;
+    let vt = cmaf
+        .add_track(vcfg)
+        .map_err(|e| JobResult::error("mux_init_failed", true, e))?;
+    vp.set_output_track(vt);
+    if ap.enabled {
+        let acfg = ap.track_config()?;
+        let at = cmaf
+            .add_track(acfg)
+            .map_err(|e| JobResult::error("mux_init_failed", true, e))?;
+        ap.set_output_track(at);
     }
-    unsafe { ffi::avformat_write_header(ofmt, mux_opts.as_mut_ptr_ptr()) }
+    if let Err(e) = cmaf.emit_init() {
+        if cancel.is_canceled_or_shutdown() {
+            return Err(JobResult::canceled(vp.encoded_frames));
+        }
+        return Err(JobResult::error(
+            "mux_header_failed",
+            true,
+            format!("emit CMAF video init failed: {}", e),
+        ));
+    }
+    Ok(())
 }
 
 /// Tier 3: `window_cmaf` execution (SW & zero-copy GPU VA-API / NVENC / QSV / VideoToolbox + Vulkan HDR).
@@ -175,37 +189,27 @@ pub fn run_window_cmaf(
         direct_placebo_eligible,
     );
 
-    let framing = if !job
-        .output_framing
-        .eq_ignore_ascii_case(goby_mediaframe::FRAMING_RAW_FMP4)
-    {
-        let grid_ms = if job.grid_duration_ms > 0 {
-            job.grid_duration_ms
-        } else {
-            4000
-        };
-        let start_seg = if job.start_segment >= 0 {
-            job.start_segment as u32
-        } else {
-            (job.start_ms.max(0) / grid_ms) as u32
-        };
-        Some(goby_mediaframe::MediaFrameConfig {
-            stream_epoch: job.stream_epoch,
-            grid_duration_ms: grid_ms,
-            anchor_start_ms: job.start_ms,
-            start_sequence: 0,
-            start_segment: start_seg,
-            schedule: Vec::new(),
-            track_flags: goby_mediaframe::FLAG_VIDEO,
-        })
+    let grid_ms = if job.grid_duration_ms > 0 {
+        job.grid_duration_ms
     } else {
-        None
+        4000
+    };
+    let start_seg = if job.start_segment >= 0 {
+        job.start_segment as u32
+    } else {
+        (job.start_ms.max(0) / grid_ms) as u32
+    };
+    let framing = MediaFrameConfig {
+        stream_epoch: job.stream_epoch,
+        grid_duration_ms: grid_ms,
+        anchor_start_ms: job.start_ms,
+        start_sequence: 0,
+        start_segment: start_seg,
+        schedule: Vec::new(),
+        track_flags: goby_mediaframe::FLAG_VIDEO,
     };
 
-    let mut ofmt = match AvFormatOutput::open_cmaf_framed(out_file, arena_file, cancel, framing) {
-        Ok(o) => o,
-        Err(res) => return res,
-    };
+    let mut cmaf = CmafFileOutput::new(out_file, arena_file, framing, cancel);
 
     // Fast path: check out a matching warm CachedStreamSession to skip
     // avformat_open_input, avformat_find_stream_info, and all avcodec_open2 calls.
@@ -216,39 +220,40 @@ pub fn run_window_cmaf(
     let (mut ifmt, vidx, in_vstream, mut vdec_ctx, hw_dec_op, mut ap) =
         if let Some(mut sess) = session_key.as_ref().and_then(|k| hw.take_cached_stream(k)) {
             let mut attached = false;
-            if let Some(v_out) =
-                sess.attach_video_out_stream(ofmt.as_mut_ptr(), vcodec, mktag_hvc1())
-            {
-                if sess.audio.prepare_for_seek(job, ofmt.as_mut_ptr()).is_ok() {
-                    if let (Some(placebo), Some(venc_ctx)) =
-                        (sess.placebo.take(), sess.venc_ctx.take())
+            if sess.audio.prepare_for_seek(job).is_ok() {
+                if let (Some(placebo), Some(venc_ctx)) =
+                    (sess.placebo.take(), sess.venc_ctx.take())
+                {
+                    if vp
+                        .attach_cached_session(
+                            job,
+                            sess.in_vstream,
+                            placebo,
+                            venc_ctx,
+                            sess.dec_frames_epoch,
+                            sess.pl_output_pool_epoch,
+                            sess.venc_last_internal_pts,
+                            sess.venc_name,
+                            sess.venc_use_hw,
+                        )
+                        .is_ok()
                     {
-                        if vp
-                            .attach_cached_session(
-                                job,
-                                sess.in_vstream,
-                                v_out,
-                                placebo,
-                                venc_ctx,
-                                sess.dec_frames_epoch,
-                                sess.pl_output_pool_epoch,
-                                sess.venc_last_internal_pts,
-                                sess.venc_name,
-                                sess.venc_use_hw,
-                            )
-                            .is_ok()
+                        sess.ifmt.reset_for_seek();
+                        unsafe {
+                            ffi::avcodec_flush_buffers(sess.vdec_ctx.as_mut_ptr());
+                        }
+                        if attach_cmaf_tracks_and_emit_init(
+                            &mut cmaf,
+                            &mut vp,
+                            &mut sess.audio,
+                            vcodec,
+                            cancel,
+                        )
+                        .is_ok()
                         {
-                            sess.ifmt.reset_for_seek();
-                            unsafe {
-                                ffi::avcodec_flush_buffers(sess.vdec_ctx.as_mut_ptr());
-                            }
-                            let herr = write_output_header(ofmt.as_mut_ptr(), vp.chunk_ms);
-                            if herr >= 0 {
-                                ofmt.flush_pb();
-                                header_written = true;
-                                reused_session = true;
-                                attached = true;
-                            }
+                            header_written = true;
+                            reused_session = true;
+                            attached = true;
                         }
                     }
                 }
@@ -382,23 +387,10 @@ pub fn run_window_cmaf(
                 );
             }
 
-            // Reserve stream 0 for video before adding optional audio track (stream 1).
-            vp.out_stream = unsafe { ffi::avformat_new_stream(ofmt.as_mut_ptr(), ptr::null()) };
-            if vp.out_stream.is_null() {
-                return JobResult::error("oom", false, "failed to allocate output video stream");
-            }
-
             // Optional audio track in window_cmaf (enabled only if audio_codec && audio_stream_index >= 0).
             let audio_idx = job.audio_stream_index.unwrap_or(-1);
             let ap = if !job.audio_codec.is_empty() && audio_idx >= 0 {
-                match AudioPipe::init(
-                    job,
-                    audio_idx,
-                    &job.audio_codec,
-                    ifmt.as_mut_ptr(),
-                    ofmt.as_mut_ptr(),
-                    false,
-                ) {
+                match AudioPipe::init(job, audio_idx, &job.audio_codec, ifmt.as_mut_ptr(), false) {
                     Ok(pipe) => pipe,
                     Err(res) => return res,
                 }
@@ -412,13 +404,14 @@ pub fn run_window_cmaf(
     let res = run_window_cmaf_body(
         job,
         hw,
+        vcodec,
         enc_name,
         use_hw_encode,
         burn_bitmap,
         reused_session,
         header_written,
         &mut ifmt,
-        &mut ofmt,
+        &mut cmaf,
         vidx,
         in_vstream,
         &mut vdec_ctx,
@@ -469,10 +462,11 @@ pub fn run_window_cmaf(
 #[allow(clippy::too_many_arguments)]
 fn composite_and_encode_frame(
     job: &JobStartPayload,
+    vcodec: &str,
     enc_name: &'static str,
     use_hw_encode: bool,
     ifmt: &mut AvFormatInput,
-    ofmt: &mut AvFormatOutput,
+    cmaf: &mut CmafFileOutput,
     in_vstream: *mut ffi::AVStream,
     vp: &mut VideoEncPipe<'_>,
     ap: &mut AudioPipe,
@@ -493,26 +487,14 @@ fn composite_and_encode_frame(
             job,
             ifmt.as_mut_ptr(),
             in_vstream,
-            ofmt.as_mut_ptr(),
             frame as *const ffi::AVFrame,
             enc_name,
             use_hw_encode,
         )?;
-        let herr = write_output_header(ofmt.as_mut_ptr(), vp.chunk_ms);
-        if herr < 0 {
-            if cancel.is_canceled_or_shutdown() {
-                return Err(JobResult::canceled(vp.encoded_frames));
-            }
-            return Err(JobResult::error(
-                "mux_header_failed",
-                true,
-                format!("avformat_write_header failed: {}", av_err_string(herr)),
-            ));
-        }
-        ofmt.flush_pb();
+        attach_cmaf_tracks_and_emit_init(cmaf, vp, ap, vcodec, cancel)?;
         *header_written = true;
         if ap.enabled {
-            let aerr = ap.flush_pending(ofmt.as_mut_ptr());
+            let aerr = ap.flush_pending(cmaf);
             if aerr < 0 {
                 if cancel.is_canceled_or_shutdown() {
                     return Err(JobResult::canceled(vp.encoded_frames));
@@ -528,7 +510,7 @@ fn composite_and_encode_frame(
 
     vp.push_and_encode_frame(
         job,
-        ofmt.as_mut_ptr(),
+        cmaf,
         sub_burner,
         frame,
         frame_us,
@@ -546,13 +528,14 @@ fn composite_and_encode_frame(
 fn run_window_cmaf_body(
     job: &JobStartPayload,
     hw: &PersistentHwState,
+    vcodec: &str,
     enc_name: &'static str,
     use_hw_encode: bool,
     burn_bitmap: bool,
     reused_session: bool,
     mut header_written: bool,
     ifmt: &mut AvFormatInput,
-    ofmt: &mut AvFormatOutput,
+    cmaf: &mut CmafFileOutput,
     vidx: i32,
     in_vstream: *mut ffi::AVStream,
     vdec_ctx: &mut AvCodecCtx,
@@ -752,10 +735,11 @@ fn run_window_cmaf_body(
 
                     let res = composite_and_encode_frame(
                         job,
+                        vcodec,
                         enc_name,
                         use_hw_encode,
                         ifmt,
-                        ofmt,
+                        cmaf,
                         in_vstream,
                         vp,
                         ap,
@@ -814,7 +798,7 @@ fn run_window_cmaf_body(
             }
             let aerr = ap.process_packet(
                 pkt.as_mut_ptr(),
-                ofmt.as_mut_ptr(),
+                cmaf,
                 header_written,
                 trim_enabled,
                 target_start_us,
@@ -889,10 +873,11 @@ fn run_window_cmaf_body(
             let was_init = vp.initialized;
             let res = composite_and_encode_frame(
                 job,
+                vcodec,
                 enc_name,
                 use_hw_encode,
                 ifmt,
-                ofmt,
+                cmaf,
                 in_vstream,
                 vp,
                 ap,
@@ -926,8 +911,11 @@ fn run_window_cmaf_body(
         unsafe {
             let _ = ffi::avcodec_send_frame(vp.enc_ctx.as_mut().unwrap().as_mut_ptr(), ptr::null());
         }
-        let derr = vp.drain_encoder(ofmt.as_mut_ptr(), venc_pkt.as_mut_ptr(), cancel);
+        let derr = vp.drain_encoder(cmaf, venc_pkt.as_mut_ptr(), cancel);
         if derr < 0 && !cancel.is_canceled_or_shutdown() {
+            if cmaf.write_failed() {
+                return JobResult::error("output_write_failed", false, "output pipe write failed");
+            }
             return JobResult::error(
                 "video_flush_failed",
                 false,
@@ -940,14 +928,11 @@ fn run_window_cmaf_body(
     }
 
     if header_written && ap.enabled && !cancel.is_canceled_or_shutdown() {
-        let aerr = ap.flush(
-            ofmt.as_mut_ptr(),
-            true,
-            trim_enabled,
-            target_start_us,
-            cancel,
-        );
+        let aerr = ap.flush(cmaf, true, trim_enabled, target_start_us, cancel);
         if aerr < 0 && !cancel.is_canceled_or_shutdown() {
+            if cmaf.write_failed() {
+                return JobResult::error("output_write_failed", false, "output pipe write failed");
+            }
             return JobResult::error(
                 "audio_flush_failed",
                 false,
@@ -957,22 +942,13 @@ fn run_window_cmaf_body(
     }
 
     if header_written && !cancel.is_canceled_or_shutdown() {
-        let terr = unsafe { ffi::av_write_trailer(ofmt.as_mut_ptr()) };
-        if terr < 0 && !cancel.is_canceled_or_shutdown() {
-            return JobResult::error(
-                "mux_trailer_failed",
-                false,
-                format!("av_write_trailer failed: {}", av_err_string(terr)),
-            );
-        }
-        ofmt.flush_pb();
-        ofmt.finish_framing();
+        let _ = cmaf.finish();
     }
 
     let frames = vp.encoded_frames;
     if cancel.is_canceled_or_shutdown() {
         JobResult::canceled(frames)
-    } else if ofmt.write_failed() {
+    } else if cmaf.write_failed() {
         JobResult::error("output_write_failed", false, "output pipe write failed")
     } else if !header_written {
         JobResult::error(

@@ -1638,30 +1638,6 @@ cleanup:
     return rc;
 }
 
-int goby_pl_render_avframe(
-    pl_renderer rr,
-    pl_gpu gpu,
-    const struct AVFrame *src,
-    struct AVFrame *dst,
-    int preset,
-    int preserve_hdr,
-    int deinterlace
-) {
-    return goby_pl_render_internal(rr, gpu, src, dst, preset, preserve_hdr, deinterlace, 0, NULL, NULL, 0);
-}
-
-int goby_pl_render_vaapi_to_vaapi(
-    pl_renderer rr,
-    pl_gpu gpu,
-    const struct AVFrame *src,
-    struct AVFrame *dst,
-    int preset,
-    int preserve_hdr,
-    int deinterlace
-) {
-    return goby_pl_render_internal(rr, gpu, src, dst, preset, preserve_hdr, deinterlace, 1, NULL, NULL, 0);
-}
-
 int goby_pl_render_with_overlays(
     pl_renderer rr,
     pl_gpu gpu,

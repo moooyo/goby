@@ -15,8 +15,7 @@ pub use device::{
     DEFAULT_CACHE_MAX_TOTAL_BYTES,
 };
 pub use interop::{
-    check_non_blank_luma, render_avframe, render_frame_auto, render_frame_with_overlays,
-    strip_hdr_side_data, FrameMappingKind,
+    check_non_blank_luma, render_frame_auto, render_frame_with_overlays, strip_hdr_side_data,
 };
 pub use overlay::{
     srt_or_vtt_to_ass, AssOverlayRenderer, BitmapOverlayCue, BitmapOverlayRectRef,

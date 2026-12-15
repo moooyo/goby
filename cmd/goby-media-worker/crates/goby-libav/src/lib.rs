@@ -1,10 +1,9 @@
-use std::cell::RefCell;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::os::unix::fs::FileExt;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 pub use goby_helper_wire::CancelState;
@@ -37,10 +36,6 @@ pub fn av_err_enomem() -> c_int {
     unsafe { ffi::goby_averror_enomem() }
 }
 
-pub fn av_err_epipe() -> c_int {
-    unsafe { ffi::goby_averror_epipe() }
-}
-
 pub fn av_err_eof() -> c_int {
     unsafe { ffi::goby_averror_eof() }
 }
@@ -55,10 +50,6 @@ pub fn av_err_unknown() -> c_int {
 
 pub fn av_nopts() -> i64 {
     unsafe { ffi::goby_av_nopts_value() }
-}
-
-pub fn mktag_hvc1() -> u32 {
-    unsafe { ffi::goby_mktag_hvc1() }
 }
 
 pub fn rational(num: i32, den: i32) -> ffi::AVRational {
@@ -704,41 +695,6 @@ enum InputAvioOpaque {
     SeekableFile(Box<FileSeekableAvioOpaque>),
 }
 
-pub struct OutputAvioState {
-    file: File,
-    cancel: Arc<CancelState>,
-    write_failed: AtomicBool,
-    framer: Option<RefCell<goby_mediaframe::MediaFrameMuxSink>>,
-}
-
-unsafe extern "C" fn file_avio_write(
-    opaque: *mut c_void,
-    buf: *const u8,
-    buf_size: c_int,
-) -> c_int {
-    if opaque.is_null() {
-        return av_err_epipe();
-    }
-    let st = &*(opaque as *const OutputAvioState);
-    if st.cancel.is_canceled_or_shutdown() {
-        return av_err_exit();
-    }
-    if buf_size <= 0 {
-        return 0;
-    }
-    let slice = std::slice::from_raw_parts(buf, buf_size as usize);
-    let mut f = &st.file;
-    let res = match &st.framer {
-        Some(cell) => cell.borrow_mut().push_bytes(slice, &mut f),
-        None => f.write_all(slice),
-    };
-    if res.is_err() {
-        st.write_failed.store(true, Ordering::SeqCst);
-        return av_err_epipe();
-    }
-    buf_size
-}
-
 /// RAII wrapper around an opened input `AVFormatContext` and optional custom `AVIOContext`.
 /// Guarantees `avformat_close_input` runs BEFORE freeing custom `AVIOContext` and opaques.
 pub struct AvFormatInput {
@@ -990,135 +946,6 @@ impl Drop for AvFormatInput {
     }
 }
 
-/// RAII wrapper around an output CMAF MP4 `AVFormatContext` and custom `AVIOContext`
-/// writing directly to an inherited/SCM_RIGHTS output pipe/file descriptor.
-/// Guarantees `avformat_free_context` runs BEFORE freeing `AVIOContext` and `OutputAvioState`
-/// (which closes the write-end fd to signal clean EOF to the host).
-pub struct AvFormatOutput {
-    fmt: *mut ffi::AVFormatContext,
-    pb: Option<AvIoCtx>,
-    io_state: Box<OutputAvioState>,
-}
-
-impl AvFormatOutput {
-    pub fn open_cmaf_framed(
-        out_file: File,
-        arena_file: Option<File>,
-        cancel: &Arc<CancelState>,
-        framing: Option<goby_mediaframe::MediaFrameConfig>,
-    ) -> Result<Self, JobResult> {
-        let mut ofmt: *mut ffi::AVFormatContext = ptr::null_mut();
-        let fmt_cstr = CString::new("mp4").unwrap();
-        let err = unsafe {
-            ffi::avformat_alloc_output_context2(
-                &mut ofmt,
-                ptr::null(),
-                fmt_cstr.as_ptr(),
-                ptr::null(),
-            )
-        };
-        if err < 0 || ofmt.is_null() {
-            return Err(JobResult::error(
-                "mux_init_failed",
-                true,
-                format!("alloc mp4 output failed: {}", av_err_string(err)),
-            ));
-        }
-
-        let out_buf = unsafe { ffi::av_malloc(AVIO_BUF_SIZE) as *mut u8 };
-        if out_buf.is_null() {
-            unsafe { ffi::avformat_free_context(ofmt) };
-            return Err(JobResult::error(
-                "oom",
-                false,
-                "failed to allocate output AVIO buffer",
-            ));
-        }
-
-        let io_state = Box::new(OutputAvioState {
-            file: out_file,
-            cancel: Arc::clone(cancel),
-            write_failed: AtomicBool::new(false),
-            framer: framing.map(move |cfg| {
-                RefCell::new(goby_mediaframe::MediaFrameMuxSink::with_arena(
-                    cfg, arena_file,
-                ))
-            }),
-        });
-        let opaque_ptr = (&*io_state as *const OutputAvioState) as *mut c_void;
-
-        let pb = unsafe {
-            ffi::goby_avio_alloc_write_ctx(
-                out_buf,
-                AVIO_BUF_SIZE as c_int,
-                opaque_ptr,
-                Some(file_avio_write),
-            )
-        };
-        if pb.is_null() {
-            unsafe {
-                ffi::av_free(out_buf as *mut c_void);
-                ffi::avformat_free_context(ofmt);
-            }
-            return Err(JobResult::error(
-                "oom",
-                false,
-                "failed to allocate output AVIOContext",
-            ));
-        }
-
-        unsafe {
-            (*ofmt).pb = pb;
-            (*ofmt).flags |= ffi::AVFMT_FLAG_CUSTOM_IO as c_int;
-            (*ofmt).avoid_negative_ts = ffi::AVFMT_AVOID_NEG_TS_MAKE_NON_NEGATIVE as c_int;
-        }
-
-        Ok(Self {
-            fmt: ofmt,
-            pb: AvIoCtx::from_raw(pb),
-            io_state,
-        })
-    }
-
-    pub fn as_mut_ptr(&mut self) -> *mut ffi::AVFormatContext {
-        self.fmt
-    }
-
-    pub fn flush_pb(&mut self) {
-        unsafe {
-            if !self.fmt.is_null() && !(*self.fmt).pb.is_null() {
-                ffi::avio_flush((*self.fmt).pb);
-            }
-        }
-    }
-
-    /// Emits final PART (with FLAG_FINAL_PART), SEG_DONE, and EOS when mediaframe.v1
-    /// framing is enabled; a no-op for raw fMP4 output.
-    pub fn finish_framing(&mut self) {
-        if let Some(cell) = &self.io_state.framer {
-            let mut f = &self.io_state.file;
-            if cell.borrow_mut().finish(&mut f).is_err() {
-                self.io_state.write_failed.store(true, Ordering::SeqCst);
-            }
-        }
-    }
-
-    pub fn write_failed(&self) -> bool {
-        self.io_state.write_failed.load(Ordering::SeqCst)
-    }
-}
-
-impl Drop for AvFormatOutput {
-    fn drop(&mut self) {
-        if !self.fmt.is_null() {
-            unsafe { ffi::avformat_free_context(self.fmt) };
-            self.fmt = ptr::null_mut();
-        }
-        // Drop custom AVIOContext AFTER avformat_free_context, BEFORE io_state.
-        let _ = self.pb.take();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1130,7 +957,6 @@ mod tests {
         assert!(av_err_eof() < 0);
         assert!(av_err_eagain() < 0);
         assert!(av_err_exit() < 0);
-        assert_eq!(mktag_hvc1(), u32::from_le_bytes(*b"hvc1"));
         assert!(!av_err_string(av_err_eof()).is_empty());
     }
 
