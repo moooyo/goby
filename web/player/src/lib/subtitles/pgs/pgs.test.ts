@@ -12,9 +12,20 @@ import {
   PGS_SEG_PDS,
   PGS_SEG_WDS,
 } from './parser.ts';
-import { computeVideoContentRect, findDecodedPgsCueAtTime, PgsCanvasRenderer } from './renderer.ts';
+import {
+  computeVideoContentRect,
+  findParsedPgsCueAtTime,
+  PgsCanvasRenderer,
+  PgsTrackSource,
+} from './renderer.ts';
 import { decodePgsRle, ycbcrToRgba } from './rle.ts';
-import { decodePgsBufferToTrack } from './worker.ts';
+import {
+  createBitmapWorkerMessageHandler,
+  decodePgsCueFromTrack,
+  type BitmapWorkerDecodeRequest,
+  type BitmapWorkerDecodeResponse,
+} from '../bitmap/worker.ts';
+import { BitmapDecodeWorkerClient } from '../bitmap/workerClient.ts';
 
 function buildSegment(segType: number, pts: number, payload: Uint8Array, dts = 0): Uint8Array {
   const out = new Uint8Array(13 + payload.length);
@@ -642,12 +653,25 @@ test('PgsCanvasRenderer streams chunked windows on demand and prefetches next wi
     buildSegment(PGS_SEG_END, pts0, new Uint8Array(0)),
   );
 
-  // Also verify decodePgsBufferToTrack produces RGBA fallback cleanly in Node.
+  // Also verify lazy worker client loads descriptors and decodes cues on demand in Node.
   const win0Buf = new Uint8Array(supWin0).buffer;
-  const decoded = await decodePgsBufferToTrack(win0Buf.slice(0));
-  assert.equal(decoded.cues.length, 1);
-  assert.equal(findDecodedPgsCueAtTime(decoded, 2.5).index, 0);
-  assert.deepEqual(Array.from(decoded.cues[0]!.objects[0]!.rgba!), [255, 255, 255, 255]);
+  const parsedWin0 = parsePgsSup(win0Buf.slice(0));
+  const directCue = await decodePgsCueFromTrack(parsedWin0, 0);
+  assert.equal(directCue.objects.length, 1);
+  assert.deepEqual(Array.from(directCue.objects[0]!.rgba!), [255, 255, 255, 255]);
+
+  const inlineClient = new BitmapDecodeWorkerClient();
+  try {
+    const loaded = await inlineClient.loadPgs(win0Buf.slice(0));
+    assert.equal(loaded.cues.length, 1);
+    assert.equal(findParsedPgsCueAtTime(loaded, 2.5).index, 0);
+    const decoded = await inlineClient.decodePgsCue(loaded.trackId, 0);
+    assert.deepEqual(Array.from(decoded.objects[0]!.rgba!), [255, 255, 255, 255]);
+    inlineClient.releasePgs(loaded.trackId);
+    assert.equal(inlineClient.decodePgsCueSync(loaded.trackId, 0), null);
+  } finally {
+    inlineClient.dispose();
+  }
 
   const requestedUrls: string[] = [];
   const origFetch = globalThis.fetch;
@@ -762,5 +786,259 @@ test('PgsCanvasRenderer streams chunked windows on demand and prefetches next wi
     assert.equal(canvas.height, 0);
   } finally {
     globalThis.fetch = origFetch;
+  }
+});
+
+test('PgsTrackSource loads descriptors lazily without upfront ImageBitmap decode and closes LRU-evicted bitmaps', async () => {
+  // Build a 6-display-set PGS .sup with 5 non-empty cues (at 1s, 5s, 9s, 13s, 17s)
+  // interleaved with a clear cue (at 3s) so we verify clear cues trigger zero decode RPCs.
+  const segments: Uint8Array[] = [];
+  const makeNonEmptyCue = (startSec: number, objId: number): Uint8Array => {
+    const pts = startSec * PGS_CLOCK_HZ;
+    return concatBytes(
+      buildSegment(
+        PGS_SEG_PCS,
+        pts,
+        buildPcsPayload({
+          videoWidth: 1920,
+          videoHeight: 1080,
+          compositionState: 0x80,
+          paletteId: 0,
+          objects: [{ objectId: objId, windowId: 0, x: 100, y: 900 }],
+        }),
+      ),
+      buildSegment(PGS_SEG_PDS, pts, buildPdsPayload(0, 0, [[1, 235, 128, 128, 255]])),
+      buildSegment(
+        PGS_SEG_ODS,
+        pts,
+        buildOdsFirstPayload({
+          objectId: objId,
+          seqFlag: 0xc0,
+          totalRleLen: 3,
+          width: 1,
+          height: 1,
+          rleChunk: new Uint8Array([1, 0, 0]),
+        }),
+      ),
+      buildSegment(PGS_SEG_END, pts, new Uint8Array(0)),
+    );
+  };
+  const makeClearCue = (startSec: number): Uint8Array => {
+    const pts = startSec * PGS_CLOCK_HZ;
+    return concatBytes(
+      buildSegment(
+        PGS_SEG_PCS,
+        pts,
+        buildPcsPayload({
+          videoWidth: 1920,
+          videoHeight: 1080,
+          compositionState: 0x00,
+          paletteId: 0,
+          objects: [],
+        }),
+      ),
+      buildSegment(PGS_SEG_END, pts, new Uint8Array(0)),
+    );
+  };
+
+  segments.push(
+    makeNonEmptyCue(1, 1),  // cue 0 at 1s
+    makeClearCue(3),        // cue 1 at 3s (empty clear cue)
+    makeNonEmptyCue(5, 2),  // cue 2 at 5s
+    makeNonEmptyCue(9, 3),  // cue 3 at 9s
+    makeNonEmptyCue(13, 4), // cue 4 at 13s
+    makeNonEmptyCue(17, 5), // cue 5 at 17s
+  );
+  const supBytes = concatBytes(...segments);
+
+  interface FakeBitmap {
+    readonly id: number;
+    readonly width: number;
+    readonly height: number;
+    closed: boolean;
+    close: () => void;
+  }
+  const createdBitmaps: FakeBitmap[] = [];
+  const postedRequests: BitmapWorkerDecodeRequest[] = [];
+  const transferredPerResponse: Transferable[][] = [];
+  let workerTerminated = false;
+
+  class MockBitmapWorker {
+    onmessage: ((ev: MessageEvent<BitmapWorkerDecodeResponse>) => void) | null = null;
+    onerror: ((ev: Event) => void) | null = null;
+    private readonly handleWorkerMessage: (ev: MessageEvent<BitmapWorkerDecodeRequest>) => void;
+
+    constructor() {
+      this.handleWorkerMessage = createBitmapWorkerMessageHandler((msg, transfer) => {
+        transferredPerResponse.push(transfer);
+        queueMicrotask(() => {
+          if (!workerTerminated) {
+            this.onmessage?.({ data: msg } as MessageEvent<BitmapWorkerDecodeResponse>);
+          }
+        });
+      });
+    }
+
+    postMessage(req: BitmapWorkerDecodeRequest): void {
+      postedRequests.push(req);
+      this.handleWorkerMessage({ data: req } as MessageEvent<BitmapWorkerDecodeRequest>);
+    }
+
+    terminate(): void {
+      workerTerminated = true;
+    }
+  }
+
+  const prevWindow = (globalThis as Record<string, unknown>).window;
+  const prevWorker = (globalThis as Record<string, unknown>).Worker;
+  const prevImageData = (globalThis as Record<string, unknown>).ImageData;
+  const prevCreateImageBitmap = (globalThis as Record<string, unknown>).createImageBitmap;
+  const prevFetch = globalThis.fetch;
+
+  (globalThis as Record<string, unknown>).window = {};
+  (globalThis as Record<string, unknown>).Worker = MockBitmapWorker;
+  (globalThis as Record<string, unknown>).ImageData = class MockImageData {
+    readonly data: Uint8ClampedArray;
+    readonly width: number;
+    readonly height: number;
+    constructor(data: Uint8ClampedArray, width: number, height: number) {
+      this.data = data;
+      this.width = width;
+      this.height = height;
+    }
+  };
+  (globalThis as Record<string, unknown>).createImageBitmap = async (src: {
+    width: number;
+    height: number;
+  }) => {
+    const bmp: FakeBitmap = {
+      id: createdBitmaps.length,
+      width: src.width,
+      height: src.height,
+      closed: false,
+      close() {
+        bmp.closed = true;
+      },
+    };
+    createdBitmaps.push(bmp);
+    return bmp as unknown as ImageBitmap;
+  };
+  globalThis.fetch = (async () =>
+    ({
+      ok: true,
+      status: 200,
+      arrayBuffer: async () =>
+        supBytes.buffer.slice(supBytes.byteOffset, supBytes.byteOffset + supBytes.byteLength),
+    }) as unknown as Response) as typeof fetch;
+
+  const flushWorker = async (): Promise<void> => {
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+  };
+
+  try {
+    const ac = new AbortController();
+    let repaintCount = 0;
+    const evictedKeys: Array<object | string> = [];
+
+    const source = new PgsTrackSource({
+      url: 'http://localhost/movie.sup',
+      maxCachedCues: 2,
+    });
+    await source.load({
+      signal: ac.signal,
+      getInitialTimeSec: () => 0,
+      requestRepaint: () => {
+        repaintCount += 1;
+      },
+      evictTexture: (key) => {
+        evictedKeys.push(key);
+      },
+    });
+
+    // 1. load() MUST NOT eagerly decode any PGS cue or call createImageBitmap!
+    assert.equal(source.isReady(), true);
+    assert.equal(createdBitmaps.length, 0, 'pgs-load must not eagerly decode ImageBitmaps');
+    assert.equal(source.cachedCueCount, 0);
+    assert.equal(postedRequests.length, 1);
+    assert.equal(postedRequests[0]!.type, 'pgs-load');
+
+    // 2. Empty clear cue (cue 1 at 3.5s) resolves immediately with zero worker RPCs!
+    const clearRes = source.resolveCue(3.5, 1920, 1080);
+    assert.equal(clearRes.key, 'full:1');
+    assert.equal(clearRes.items.length, 0);
+    assert.equal(postedRequests.length, 1);
+
+    // 3. Request cue 0 (1.5s) -> pending, decoded lazily off-thread, duplicate deduped.
+    const pending0 = source.resolveCue(1.5, 1920, 1080);
+    assert.equal(pending0.key, 'full:pending:0');
+    assert.equal(pending0.items.length, 0);
+    source.resolveCue(1.8, 1920, 1080); // deduped while inflight
+    await flushWorker();
+
+    assert.equal(createdBitmaps.length, 1);
+    assert.equal(repaintCount, 1);
+    assert.equal(source.cachedCueCount, 1);
+    assert.equal(transferredPerResponse[transferredPerResponse.length - 1]?.[0], createdBitmaps[0]);
+
+    const hit0 = source.resolveCue(1.5, 1920, 1080);
+    assert.equal(hit0.key, 'full:0');
+    assert.equal(hit0.items.length, 1);
+    const tex0 = hit0.items[0]!.decodeSource?.();
+    assert.equal(tex0?.kind, 'imageBitmap');
+    assert.equal(tex0?.kind === 'imageBitmap' && tex0.bitmap, createdBitmaps[0]);
+
+    // 4. Decode cue 2 (5.5s) -> cache full (2/2), touch cue 0 so cue 2 becomes LRU victim, then decode cue 3 (9.5s) -> cue 2 evicted & closed!
+    source.resolveCue(5.5, 1920, 1080);
+    await flushWorker();
+    assert.equal(source.cachedCueCount, 2);
+    assert.equal(createdBitmaps[0]!.closed, false);
+    assert.equal(createdBitmaps[1]!.closed, false);
+
+    // Refresh cue 0 recency
+    assert.equal(source.resolveCue(1.5, 1920, 1080).key, 'full:0');
+    source.resolveCue(9.5, 1920, 1080); // cue 3
+    await flushWorker();
+
+    assert.equal(createdBitmaps.length, 3);
+    assert.equal(source.cachedCueCount, 2);
+    assert.equal(createdBitmaps[0]!.closed, false, 'recently touched cue 0 must stay cached');
+    assert.equal(createdBitmaps[1]!.closed, true, 'LRU cue 2 bitmap must be closed on eviction');
+    assert.equal(createdBitmaps[2]!.closed, false, 'newly decoded cue 3 must stay cached');
+    assert.equal(evictedKeys.length, 1);
+
+    // 5. dispose() closes remaining bitmaps, sends pgs-release, and terminates worker.
+    source.dispose();
+    assert.equal(source.cachedCueCount, 0);
+    for (const bmp of createdBitmaps) {
+      assert.equal(bmp.closed, true, `bitmap ${bmp.id} must be closed on dispose()`);
+    }
+    assert.ok(
+      postedRequests.some((r) => r.type === 'pgs-release'),
+      'dispose() must send pgs-release to free worker track descriptors',
+    );
+    assert.equal(workerTerminated, true);
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevWindow === undefined) {
+      delete (globalThis as Record<string, unknown>).window;
+    } else {
+      (globalThis as Record<string, unknown>).window = prevWindow;
+    }
+    if (prevWorker === undefined) {
+      delete (globalThis as Record<string, unknown>).Worker;
+    } else {
+      (globalThis as Record<string, unknown>).Worker = prevWorker;
+    }
+    if (prevImageData === undefined) {
+      delete (globalThis as Record<string, unknown>).ImageData;
+    } else {
+      (globalThis as Record<string, unknown>).ImageData = prevImageData;
+    }
+    if (prevCreateImageBitmap === undefined) {
+      delete (globalThis as Record<string, unknown>).createImageBitmap;
+    } else {
+      (globalThis as Record<string, unknown>).createImageBitmap = prevCreateImageBitmap;
+    }
   }
 });

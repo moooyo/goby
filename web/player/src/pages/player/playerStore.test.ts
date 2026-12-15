@@ -29,7 +29,11 @@ import {
   type PlaybackPhase,
   type TimerHandle,
 } from './playerStore.ts';
-import { RecoveryBudget } from './sessionNegotiator.ts';
+import {
+  computeSubtitleOffsetMs,
+  computeTimelineOffsets,
+  RecoveryBudget,
+} from './sessionNegotiator.ts';
 
 interface Deferred<T> {
   promise: Promise<T>;
@@ -1640,4 +1644,91 @@ test('RecoveryBudget bounds one-shot fallbacks and resets cleanly on part switch
   assert.equal(budget.consumePlanRefresh(), true);
   assert.deepEqual(budget.filterWasmCodecs(['flac', 'opus']), ['flac', 'opus']);
   assert.equal(budget.hasRefreshedGrant('ticket-1'), false);
+});
+
+test('computeTimelineOffsets and computeSubtitleOffsetMs unify preroll, part, and source-start math', () => {
+  const empty = computeTimelineOffsets(null);
+  assert.deepEqual(empty, {
+    prerollMs: 0,
+    partOffsetMs: 0,
+    sourceStartMs: 0,
+    mediaSessionPrerollMs: 0,
+  });
+  assert.equal(computeSubtitleOffsetMs(null, 250), 250);
+
+  const session = makeSession({
+    part_offset_ms: 120_000,
+    source_start_ms: 5_000,
+    native_stream: {
+      duration_ms: 600_000,
+      grid_duration_ms: 2_000,
+      preroll_ms: 300,
+      video_variants: [],
+      audio_tracks: [],
+    },
+  });
+  const offsets = computeTimelineOffsets(session);
+  assert.deepEqual(offsets, {
+    prerollMs: 300,
+    partOffsetMs: 120_000,
+    sourceStartMs: 5_000,
+    mediaSessionPrerollMs: -119_700,
+  });
+  // Primary server subtitle: user + preroll - sourceStart
+  assert.equal(computeSubtitleOffsetMs(session, 500), 500 + 300 - 5_000);
+  // Primary local subtitle: user + preroll - partOffset
+  assert.equal(computeSubtitleOffsetMs(session, 500, { isLocal: true }), 500 + 300 - 120_000);
+  // Secondary subtitle (presentation clock): user - sourceStart
+  assert.equal(computeSubtitleOffsetMs(session, 500, { isSecondary: true }), 500 - 5_000);
+});
+
+test('PlayerController mountVideo binds and cleans up <video> media DOM events directly', async () => {
+  const harness = createHarness();
+  const { controller } = harness;
+  const video = createFakeVideo({ canPlayHls: false });
+
+  controller.loadMedia({ itemId: 101, restart: false });
+  await flushMicrotasks();
+  controller.mountVideo(video.asHtmlVideoElement());
+
+  // Media events drive controller state directly without React JSX handlers.
+  video.playbackRate = 1;
+  controller.updatePlaybackRate(1.5);
+  video.emit('play');
+  assert.equal(controller.getSnapshot().paused, false);
+  assert.equal(video.playbackRate, 1.5);
+
+  video.currentTime = 42.5;
+  video.emit('timeupdate');
+  assert.equal(controller.getLatestPositionMs(), 42_500);
+
+  video.videoHeight = 1080;
+  video.emit('resize');
+  assert.equal(controller.getSnapshot().videoHeightPx, 1080);
+
+  video.emit('pause');
+  assert.equal(controller.getSnapshot().paused, true);
+
+  // Unmounting removes every bound media and PiP event listener cleanly.
+  controller.mountVideo(null);
+  for (const ev of [
+    'play',
+    'waiting',
+    'playing',
+    'canplay',
+    'pause',
+    'error',
+    'loadeddata',
+    'timeupdate',
+    'durationchange',
+    'resize',
+    'seeked',
+    'ended',
+    'enterpictureinpicture',
+    'leavepictureinpicture',
+  ]) {
+    assert.equal(video.listenerCount(ev), 0, `expected zero '${ev}' listeners after unmount`);
+  }
+
+  controller.dispose();
 });

@@ -1,16 +1,21 @@
-// Unified Worker RPC client for off-main-thread Blu-ray PGS and DVD VobSub decoding,
-// with graceful inline fallback when Web Workers are unavailable (e.g. Node unit tests).
+// Unified Worker RPC client for lazy off-main-thread Blu-ray PGS and DVD VobSub
+// decoding, with graceful inline fallback when Web Workers are unavailable
+// (e.g. Node unit tests).
 
+import { parsePgsSup, type PgsTrack } from '../pgs/parser.ts';
 import { parseGvob, type VobSubTrack } from '../vobsub/parser.ts';
 import {
-  decodePgsBufferToTrack,
+  decodePgsCueFromTrack,
+  decodePgsCueFromTrackSync,
   decodeVobSubCueFromTrack,
   decodeVobSubCueFromTrackSync,
+  toParsedPgsTrack,
   toParsedVobSubTrack,
   type BitmapWorkerDecodeRequest,
   type BitmapWorkerDecodeResponse,
-  type DecodedPgsTrack,
+  type DecodedPgsCue,
   type DecodedVobSubCueBitmap,
+  type ParsedPgsTrack,
   type ParsedVobSubTrack,
 } from './worker.ts';
 
@@ -24,12 +29,10 @@ function closeBitmap(bitmap: ImageBitmap | null | undefined): void {
   }
 }
 
-export function disposeDecodedPgsTrack(track: DecodedPgsTrack | null | undefined): void {
-  if (!track) return;
-  for (const cue of track.cues) {
-    for (const obj of cue.objects) {
-      closeBitmap(obj.bitmap);
-    }
+export function disposeDecodedPgsCue(cue: DecodedPgsCue | null | undefined): void {
+  if (!cue) return;
+  for (const obj of cue.objects) {
+    closeBitmap(obj.bitmap);
   }
 }
 
@@ -41,8 +44,10 @@ export function disposeDecodedVobSubCueBitmap(
 }
 
 interface PendingJob {
-  readonly kind: 'pgs' | 'vobsub-load' | 'vobsub-decode-cue';
-  resolve: (result: DecodedPgsTrack | ParsedVobSubTrack | DecodedVobSubCueBitmap) => void;
+  readonly kind: 'pgs-load' | 'pgs-decode-cue' | 'vobsub-load' | 'vobsub-decode-cue';
+  resolve: (
+    result: ParsedPgsTrack | DecodedPgsCue | ParsedVobSubTrack | DecodedVobSubCueBitmap,
+  ) => void;
   reject: (err: Error) => void;
 }
 
@@ -51,6 +56,7 @@ export class BitmapDecodeWorkerClient {
   private nextId = 1;
   private nextTrackId = 1;
   private readonly pending = new Map<number, PendingJob>();
+  private readonly inlinePgsTracks = new Map<number, PgsTrack>();
   private readonly inlineVobSubTracks = new Map<number, VobSubTrack>();
   private disposed = false;
 
@@ -62,40 +68,62 @@ export class BitmapDecodeWorkerClient {
           const msg = ev.data;
           const job = this.pending.get(msg.id);
           if (!job) {
-            if ('format' in msg) {
-              disposeDecodedPgsTrack(msg.track);
-            } else if (msg.type === 'vobsub-decode-cue') {
-              disposeDecodedVobSubCueBitmap(msg.decoded);
-            } else if (msg.type === 'vobsub-load' && msg.track) {
-              this.releaseVobSub(msg.track.trackId);
+            switch (msg.type) {
+              case 'pgs-load':
+                if (msg.track) this.releasePgs(msg.track.trackId);
+                break;
+              case 'pgs-decode-cue':
+                disposeDecodedPgsCue(msg.decoded);
+                break;
+              case 'vobsub-load':
+                if (msg.track) this.releaseVobSub(msg.track.trackId);
+                break;
+              case 'vobsub-decode-cue':
+                disposeDecodedVobSubCueBitmap(msg.decoded);
+                break;
             }
             return;
           }
           this.pending.delete(msg.id);
-          if ('format' in msg) {
-            if (msg.error || !msg.track) {
-              job.reject(new Error(msg.error ?? 'Bitmap (pgs) worker decode returned empty track'));
-            } else {
-              job.resolve(msg.track);
-            }
-            return;
-          }
-          if (msg.type === 'vobsub-load') {
-            if (msg.error || !msg.track) {
-              job.reject(
-                new Error(msg.error ?? 'Bitmap (vobsub-load) worker parse returned empty track'),
-              );
-            } else {
-              job.resolve(msg.track);
-            }
-            return;
-          }
-          if (msg.error || !msg.decoded) {
-            job.reject(
-              new Error(msg.error ?? 'Bitmap (vobsub-decode-cue) worker decode returned empty cue'),
-            );
-          } else {
-            job.resolve(msg.decoded);
+          switch (msg.type) {
+            case 'pgs-load':
+              if (msg.error || !msg.track) {
+                job.reject(
+                  new Error(msg.error ?? 'Bitmap (pgs-load) worker parse returned empty track'),
+                );
+              } else {
+                job.resolve(msg.track);
+              }
+              return;
+            case 'pgs-decode-cue':
+              if (msg.error || !msg.decoded) {
+                job.reject(
+                  new Error(msg.error ?? 'Bitmap (pgs-decode-cue) worker decode returned empty cue'),
+                );
+              } else {
+                job.resolve(msg.decoded);
+              }
+              return;
+            case 'vobsub-load':
+              if (msg.error || !msg.track) {
+                job.reject(
+                  new Error(msg.error ?? 'Bitmap (vobsub-load) worker parse returned empty track'),
+                );
+              } else {
+                job.resolve(msg.track);
+              }
+              return;
+            case 'vobsub-decode-cue':
+              if (msg.error || !msg.decoded) {
+                job.reject(
+                  new Error(
+                    msg.error ?? 'Bitmap (vobsub-decode-cue) worker decode returned empty cue',
+                  ),
+                );
+              } else {
+                job.resolve(msg.decoded);
+              }
+              return;
           }
         };
         this.worker.onerror = () => {
@@ -112,29 +140,95 @@ export class BitmapDecodeWorkerClient {
     return this.worker !== null;
   }
 
-  async decodePgs(buffer: ArrayBuffer): Promise<DecodedPgsTrack> {
+  async loadPgs(buffer: ArrayBuffer): Promise<ParsedPgsTrack> {
     if (this.disposed) {
-      return { cues: [] };
+      return { trackId: 0, cues: [] };
     }
+    const trackId = this.nextTrackId++;
     if (!this.worker) {
-      return decodePgsBufferToTrack(buffer);
+      const parsed = parsePgsSup(buffer);
+      this.inlinePgsTracks.set(trackId, parsed);
+      return toParsedPgsTrack(trackId, parsed);
     }
     const id = this.nextId++;
-    return new Promise<DecodedPgsTrack>((resolve, reject) => {
+    return new Promise<ParsedPgsTrack>((resolve, reject) => {
       this.pending.set(id, {
-        kind: 'pgs',
+        kind: 'pgs-load',
         resolve: resolve as PendingJob['resolve'],
         reject,
       });
       try {
-        const req: BitmapWorkerDecodeRequest = { id, format: 'pgs', buffer };
+        const req: BitmapWorkerDecodeRequest = { id, type: 'pgs-load', trackId, buffer };
         this.worker!.postMessage(req, [buffer]);
       } catch {
         this.pending.delete(id);
         this.terminateWorker(new Error('Bitmap subtitle worker postMessage failed'));
-        void decodePgsBufferToTrack(buffer).then(resolve, reject);
+        try {
+          const parsed = parsePgsSup(buffer);
+          this.inlinePgsTracks.set(trackId, parsed);
+          resolve(toParsedPgsTrack(trackId, parsed));
+        } catch (err) {
+          reject(err instanceof Error ? err : new Error(String(err)));
+        }
       }
     });
+  }
+
+  async decodePgsCue(trackId: number, cueIndex: number): Promise<DecodedPgsCue> {
+    if (this.disposed) {
+      throw new Error('Bitmap subtitle decode worker disposed');
+    }
+    const inlineTrack = this.inlinePgsTracks.get(trackId);
+    if (inlineTrack) {
+      return decodePgsCueFromTrack(inlineTrack, cueIndex);
+    }
+    if (!this.worker) {
+      throw new Error(`PGS track ${trackId} is not available`);
+    }
+    const id = this.nextId++;
+    return new Promise<DecodedPgsCue>((resolve, reject) => {
+      this.pending.set(id, {
+        kind: 'pgs-decode-cue',
+        resolve: resolve as PendingJob['resolve'],
+        reject,
+      });
+      try {
+        const req: BitmapWorkerDecodeRequest = {
+          id,
+          type: 'pgs-decode-cue',
+          trackId,
+          cueIndex,
+        };
+        this.worker!.postMessage(req);
+      } catch (err) {
+        this.pending.delete(id);
+        this.terminateWorker(new Error('Bitmap subtitle worker postMessage failed'));
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  decodePgsCueSync(trackId: number, cueIndex: number): DecodedPgsCue | null {
+    if (this.disposed) {
+      return null;
+    }
+    const inlineTrack = this.inlinePgsTracks.get(trackId);
+    if (!inlineTrack || cueIndex < 0 || cueIndex >= inlineTrack.cues.length) {
+      return null;
+    }
+    return decodePgsCueFromTrackSync(inlineTrack, cueIndex);
+  }
+
+  releasePgs(trackId: number): void {
+    this.inlinePgsTracks.delete(trackId);
+    if (this.worker && !this.disposed) {
+      try {
+        const req: BitmapWorkerDecodeRequest = { type: 'pgs-release', trackId };
+        this.worker.postMessage(req);
+      } catch {
+        // Ignore postMessage failure during cleanup.
+      }
+    }
   }
 
   async loadVobSub(buffer: ArrayBuffer): Promise<ParsedVobSubTrack> {
@@ -231,6 +325,7 @@ export class BitmapDecodeWorkerClient {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.inlinePgsTracks.clear();
     this.inlineVobSubTracks.clear();
     this.terminateWorker(new Error('Bitmap subtitle decode worker disposed'));
   }

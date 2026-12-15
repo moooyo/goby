@@ -142,21 +142,92 @@ export class PlayerController {
     this.videoElement = video;
     if (!video) return;
 
-    if (options?.pipSupported !== false && typeof video.addEventListener === 'function') {
-      const onEnterPip = () => this.setPip(true);
-      const onLeavePip = () => this.setPip(false);
-      video.addEventListener('enterpictureinpicture', onEnterPip);
-      video.addEventListener('leavepictureinpicture', onLeavePip);
-      this.videoListenersCleanup = () => {
-        video.removeEventListener('enterpictureinpicture', onEnterPip);
-        video.removeEventListener('leavepictureinpicture', onLeavePip);
-      };
-    }
+    this.videoListenersCleanup = this.bindVideoEvents(video, options);
 
     video.playbackRate = this.state.playbackRate;
     if (this.isSessionAttached(this.state.sessionEpoch)) {
       this.attachActiveSession();
     }
+  }
+
+  private bindVideoEvents(
+    video: HTMLVideoElement,
+    options?: { readonly pipSupported?: boolean },
+  ): (() => void) | null {
+    if (typeof video.addEventListener !== 'function') {
+      return null;
+    }
+
+    const onPlay = () => {
+      this.onVideoPlay();
+      video.playbackRate = this.state.playbackRate;
+    };
+    const onWaiting = () => this.onVideoWaiting();
+    const onPlaying = () => this.onVideoPlaying();
+    const onCanPlay = () => this.onVideoCanPlay();
+    const onPause = () => this.onVideoPause();
+    const onError = () => {
+      const hasSrc =
+        (typeof video.getAttribute === 'function' ? video.getAttribute('src') : video.src) ||
+        video.srcObject;
+      if (!hasSrc) {
+        this.clearBuffering();
+        return;
+      }
+      this.handleVideoElementError(this.state.sessionEpoch, video.error);
+    };
+    const onLoadedData = () => this.scheduleBifPrefetch();
+    const onTimeUpdate = () => this.onVideoTimeUpdate(this.toPresentationMs(video.currentTime));
+    const onDurationChange = () => {
+      if (Number.isFinite(video.duration) && video.duration > 0) {
+        this.onVideoDurationChange(secondsToMs(video.duration));
+      }
+    };
+    const onResize = () => {
+      if (video.videoHeight > 0) {
+        this.onVideoResize(video.videoHeight);
+      }
+    };
+    const onSeeked = () => {
+      const isPaused = video.paused;
+      this.onVideoSeeked(
+        this.toPresentationMs(video.currentTime),
+        video.ended,
+        isPaused,
+        () => this.videoElement?.paused ?? isPaused,
+      );
+    };
+    const onEnded = () => this.onVideoEnded(video.currentTime);
+
+    const bindings: Array<readonly [string, () => void]> = [
+      ['play', onPlay],
+      ['waiting', onWaiting],
+      ['playing', onPlaying],
+      ['canplay', onCanPlay],
+      ['pause', onPause],
+      ['error', onError],
+      ['loadeddata', onLoadedData],
+      ['timeupdate', onTimeUpdate],
+      ['durationchange', onDurationChange],
+      ['resize', onResize],
+      ['seeked', onSeeked],
+      ['ended', onEnded],
+    ];
+
+    if (options?.pipSupported !== false) {
+      bindings.push(['enterpictureinpicture', () => this.setPip(true)]);
+      bindings.push(['leavepictureinpicture', () => this.setPip(false)]);
+    }
+
+    for (const [ev, fn] of bindings) {
+      video.addEventListener(ev, fn);
+    }
+
+    return () => {
+      for (const [ev, fn] of bindings) {
+        video.removeEventListener(ev, fn);
+      }
+    };
   }
 
   toPresentationMs(elementSec: number): number {

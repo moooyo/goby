@@ -10,7 +10,10 @@
 #include <libswresample/swresample.h>
 
 #define GBRA_HEADER_SIZE 32
-#define GBFO_HEADER_SIZE 58
+#define FLAC_STREAMINFO_SIZE 34
+#define FLAC_INIT_SEGMENT_SIZE 611
+#define MAX_WASM_BUF_BYTES (1 << 26)
+#define MAX_WASM_FRAME_COUNT (1 << 20)
 
 typedef struct {
     int codec_tag;
@@ -29,8 +32,25 @@ typedef struct {
     AVFrame *dec_frame;
     AVFrame *enc_frame;
 
-    uint8_t *out_buf;
-    int out_cap;
+    // Reusable swresample output buffer (grown only on demand, freed in destroy).
+    uint8_t **swr_buf;
+    int swr_buf_cap;
+    int swr_buf_channels;
+    int swr_buf_linesize;
+
+    // Reusable per-segment FLAC frame staging buffers.
+    uint32_t *frame_durations;
+    uint32_t *frame_sizes;
+    int frame_cap;
+    uint8_t *payload_buf;
+    int payload_cap;
+
+    // Output ISO-BMFF CMAF FLAC init (ftyp+moov) and media (moof+mdat) buffers.
+    uint8_t init_buf[FLAC_INIT_SEGMENT_SIZE];
+    int init_len;
+    uint8_t *media_buf;
+    int media_cap;
+    int media_len;
 } GobyAudioCtx;
 
 static uint16_t read_be16(const uint8_t *p) {
@@ -62,6 +82,15 @@ static void write_be64(uint8_t *p, uint64_t v) {
     write_be32(p + 4, (uint32_t)(v & 0xFFFFFFFFu));
 }
 
+static void write_tag(uint8_t *p, char a, char b, char c, char d) {
+    p[0] = (uint8_t)a;
+    p[1] = (uint8_t)b;
+    p[2] = (uint8_t)c;
+    p[3] = (uint8_t)d;
+}
+
+// Aligned strictly with the decoders enabled in scripts/build-audio-wasm.sh:
+// truehd, mlp, dca (DTS), ac3, eac3.
 static enum AVCodecID map_codec_tag(int tag) {
     switch (tag) {
     case 1: return AV_CODEC_ID_AC3;
@@ -69,9 +98,75 @@ static enum AVCodecID map_codec_tag(int tag) {
     case 3: return AV_CODEC_ID_DTS;
     case 4: return AV_CODEC_ID_TRUEHD;
     case 5: return AV_CODEC_ID_MLP;
-    case 6: return AV_CODEC_ID_FLAC;
     default: return AV_CODEC_ID_NONE;
     }
+}
+
+static void free_swr_buf(GobyAudioCtx *ctx) {
+    if (ctx->swr_buf) {
+        av_freep(&ctx->swr_buf[0]);
+        av_freep(&ctx->swr_buf);
+    }
+    ctx->swr_buf_cap = 0;
+    ctx->swr_buf_channels = 0;
+    ctx->swr_buf_linesize = 0;
+}
+
+static int ensure_swr_buf(GobyAudioCtx *ctx, int channels, int nb_samples) {
+    if (ctx->swr_buf && ctx->swr_buf_channels == channels && ctx->swr_buf_cap >= nb_samples) {
+        return 0;
+    }
+    free_swr_buf(ctx);
+    int cap = nb_samples < 4096 ? 4096 : nb_samples;
+    if (av_samples_alloc_array_and_samples(
+            &ctx->swr_buf, &ctx->swr_buf_linesize, channels, cap, AV_SAMPLE_FMT_S16, 0) < 0) {
+        ctx->swr_buf = NULL;
+        return -1;
+    }
+    ctx->swr_buf_cap = cap;
+    ctx->swr_buf_channels = channels;
+    return 0;
+}
+
+static int ensure_u8_buf(uint8_t **buf, int *cap, int need) {
+    if (need <= *cap) return 0;
+    if (need > MAX_WASM_BUF_BYTES) return -1;
+    int next = *cap > 0 ? *cap : 65536;
+    while (next < need) {
+        if (next > (MAX_WASM_BUF_BYTES / 2)) {
+            next = MAX_WASM_BUF_BYTES;
+            break;
+        }
+        next *= 2;
+    }
+    if (next < need) return -1;
+    uint8_t *grown = (uint8_t *)realloc(*buf, (size_t)next);
+    if (!grown) return -1;
+    *buf = grown;
+    *cap = next;
+    return 0;
+}
+
+static int ensure_frame_cap(GobyAudioCtx *ctx, int need) {
+    if (need <= ctx->frame_cap) return 0;
+    if (need > MAX_WASM_FRAME_COUNT) return -1;
+    int next = ctx->frame_cap > 0 ? ctx->frame_cap : 256;
+    while (next < need) {
+        if (next > (MAX_WASM_FRAME_COUNT / 2)) {
+            next = MAX_WASM_FRAME_COUNT;
+            break;
+        }
+        next *= 2;
+    }
+    if (next < need) return -1;
+    uint32_t *durs = (uint32_t *)realloc(ctx->frame_durations, (size_t)next * sizeof(uint32_t));
+    if (!durs) return -1;
+    ctx->frame_durations = durs;
+    uint32_t *sizes = (uint32_t *)realloc(ctx->frame_sizes, (size_t)next * sizeof(uint32_t));
+    if (!sizes) return -1;
+    ctx->frame_sizes = sizes;
+    ctx->frame_cap = next;
+    return 0;
 }
 
 static void close_codecs(GobyAudioCtx *ctx) {
@@ -94,34 +189,292 @@ static void close_codecs(GobyAudioCtx *ctx) {
     ctx->out_channels = 0;
     ctx->next_sample_pts = 0;
     ctx->has_pts = 0;
+    ctx->init_len = 0;
+    ctx->media_len = 0;
 }
 
-static int ensure_out_cap(GobyAudioCtx *ctx, int need) {
-    if (need <= ctx->out_cap) return 0;
-    int next = ctx->out_cap > 0 ? ctx->out_cap : 65536;
-    while (next < need) {
-        if (next > (1 << 26)) return -1;
-        next *= 2;
+// Writes an ISO/IEC 14496-12 + ISO-BMFF-FLAC CMAF audio-only init segment
+// (`ftyp` + `moov`) into `out` (which must hold at least FLAC_INIT_SEGMENT_SIZE bytes).
+static int write_flac_init_segment(
+    uint8_t *out,
+    uint32_t sample_rate,
+    uint16_t channels,
+    uint16_t bits_per_sample,
+    const uint8_t *streaminfo34
+) {
+    memset(out, 0, FLAC_INIT_SEGMENT_SIZE);
+    int off = 0;
+
+    // ftyp (32 bytes)
+    write_be32(out + off, 32);
+    write_tag(out + off + 4, 'f', 't', 'y', 'p');
+    write_tag(out + off + 8, 'i', 's', 'o', '5');
+    write_be32(out + off + 12, 0x00000200u);
+    write_tag(out + off + 16, 'i', 's', 'o', '5');
+    write_tag(out + off + 20, 'i', 's', 'o', '6');
+    write_tag(out + off + 24, 'm', 'p', '4', '1');
+    write_tag(out + off + 28, 'c', 'm', 'f', 'c');
+    off += 32;
+
+    // moov (579 bytes)
+    write_be32(out + off, 579);
+    write_tag(out + off + 4, 'm', 'o', 'o', 'v');
+    off += 8;
+
+    // mvhd v0 (108 bytes = 12 hdr + 96 body)
+    write_be32(out + off, 108);
+    write_tag(out + off + 4, 'm', 'v', 'h', 'd');
+    // version/flags = 0 at off+8
+    uint8_t *mvhd_body = out + off + 12;
+    write_be32(mvhd_body + 8, sample_rate);
+    write_be32(mvhd_body + 16, 0x00010000u); // rate 1.0
+    write_be16(mvhd_body + 20, 0x0100u);     // volume 1.0
+    write_be32(mvhd_body + 32, 0x00010000u); // identity matrix
+    write_be32(mvhd_body + 48, 0x00010000u);
+    write_be32(mvhd_body + 64, 0x40000000u);
+    write_be32(mvhd_body + 92, 2u);          // next_track_ID
+    off += 108;
+
+    // trak (423 bytes)
+    write_be32(out + off, 423);
+    write_tag(out + off + 4, 't', 'r', 'a', 'k');
+    off += 8;
+
+    // tkhd v0, flags=3 (92 bytes = 12 hdr + 80 body)
+    write_be32(out + off, 92);
+    write_tag(out + off + 4, 't', 'k', 'h', 'd');
+    write_be32(out + off + 8, 3u);
+    uint8_t *tkhd_body = out + off + 12;
+    write_be32(tkhd_body + 8, 1u);           // track_ID = 1
+    write_be16(tkhd_body + 32, 0x0100u);     // volume = 1.0
+    write_be32(tkhd_body + 36, 0x00010000u); // identity matrix
+    write_be32(tkhd_body + 52, 0x00010000u);
+    write_be32(tkhd_body + 68, 0x40000000u);
+    off += 92;
+
+    // mdia (323 bytes)
+    write_be32(out + off, 323);
+    write_tag(out + off + 4, 'm', 'd', 'i', 'a');
+    off += 8;
+
+    // mdhd v0 (32 bytes = 12 hdr + 20 body)
+    write_be32(out + off, 32);
+    write_tag(out + off + 4, 'm', 'd', 'h', 'd');
+    uint8_t *mdhd_body = out + off + 12;
+    write_be32(mdhd_body + 8, sample_rate);
+    write_be16(mdhd_body + 16, 0x55c4u); // 'und'
+    off += 32;
+
+    // hdlr v0 (45 bytes = 12 hdr + 4 pre_defined + 4 handler_type + 12 reserved + 13 "SoundHandler\0")
+    write_be32(out + off, 45);
+    write_tag(out + off + 4, 'h', 'd', 'l', 'r');
+    write_tag(out + off + 16, 's', 'o', 'u', 'n');
+    memcpy(out + off + 32, "SoundHandler", 13);
+    off += 45;
+
+    // minf (238 bytes)
+    write_be32(out + off, 238);
+    write_tag(out + off + 4, 'm', 'i', 'n', 'f');
+    off += 8;
+
+    // smhd v0 (16 bytes)
+    write_be32(out + off, 16);
+    write_tag(out + off + 4, 's', 'm', 'h', 'd');
+    off += 16;
+
+    // dinf (36 bytes) -> dref (28 bytes) -> url  (12 bytes)
+    write_be32(out + off, 36);
+    write_tag(out + off + 4, 'd', 'i', 'n', 'f');
+    off += 8;
+
+    write_be32(out + off, 28);
+    write_tag(out + off + 4, 'd', 'r', 'e', 'f');
+    write_be32(out + off + 12, 1u); // entry_count = 1
+    off += 16;
+
+    write_be32(out + off, 12);
+    write_tag(out + off + 4, 'u', 'r', 'l', ' ');
+    write_be32(out + off + 8, 1u); // flags = 1 (self-contained)
+    off += 12;
+
+    // stbl (178 bytes)
+    write_be32(out + off, 178);
+    write_tag(out + off + 4, 's', 't', 'b', 'l');
+    off += 8;
+
+    // stsd v0 (102 bytes = 12 hdr + 4 entry_count + 86 fLaC)
+    write_be32(out + off, 102);
+    write_tag(out + off + 4, 's', 't', 's', 'd');
+    write_be32(out + off + 12, 1u);
+    off += 16;
+
+    // fLaC AudioSampleEntry (86 bytes = 8 hdr + 28 fixed fields + 50 dfLa)
+    write_be32(out + off, 86);
+    write_tag(out + off + 4, 'f', 'L', 'a', 'C');
+    uint8_t *ase = out + off + 8;
+    write_be16(ase + 6, 1u); // data_reference_index = 1
+    write_be16(ase + 16, channels);
+    write_be16(ase + 18, bits_per_sample ? bits_per_sample : 16u);
+    // ISO-BMFF-FLAC: AudioSampleEntry samplerate is 16.16 fixed point; write 0 when
+    // sample_rate > 65535 (e.g. 96kHz/192kHz) so decoders read the 20-bit STREAMINFO rate.
+    write_be32(ase + 24, sample_rate <= 0xFFFFu ? (sample_rate << 16) : 0u);
+    off += 36;
+
+    // dfLa v0 (50 bytes = 12 hdr + 4 FLAC metadata block header + 34 STREAMINFO)
+    write_be32(out + off, 50);
+    write_tag(out + off + 4, 'd', 'f', 'L', 'a');
+    write_be32(out + off + 12, 0x80000022u); // last=1, type=0 (STREAMINFO), len=34
+    memcpy(out + off + 16, streaminfo34, FLAC_STREAMINFO_SIZE);
+    off += 50;
+
+    // stts v0 (16 bytes)
+    write_be32(out + off, 16);
+    write_tag(out + off + 4, 's', 't', 't', 's');
+    off += 16;
+
+    // stsc v0 (16 bytes)
+    write_be32(out + off, 16);
+    write_tag(out + off + 4, 's', 't', 's', 'c');
+    off += 16;
+
+    // stsz v0 (20 bytes)
+    write_be32(out + off, 20);
+    write_tag(out + off + 4, 's', 't', 's', 'z');
+    off += 20;
+
+    // stco v0 (16 bytes)
+    write_be32(out + off, 16);
+    write_tag(out + off + 4, 's', 't', 'c', 'o');
+    off += 16;
+
+    // mvex (40 bytes) -> trex v0 (32 bytes)
+    write_be32(out + off, 40);
+    write_tag(out + off + 4, 'm', 'v', 'e', 'x');
+    off += 8;
+
+    write_be32(out + off, 32);
+    write_tag(out + off + 4, 't', 'r', 'e', 'x');
+    write_be32(out + off + 12, 1u); // track_ID = 1
+    write_be32(out + off + 16, 1u); // default_sample_description_index = 1
+    off += 32;
+
+    return off;
+}
+
+// Writes one CMAF media segment (`moof` + `mdat`) into `ctx->media_buf`.
+static int build_flac_media_segment(
+    GobyAudioCtx *ctx,
+    uint32_t sequence_number,
+    uint64_t base_sample_pts,
+    uint32_t frame_count,
+    uint32_t total_payload_bytes
+) {
+    if (frame_count == 0 || total_payload_bytes == 0) {
+        ctx->media_len = 0;
+        return 0;
     }
-    uint8_t *grown = (uint8_t *)realloc(ctx->out_buf, (size_t)next);
-    if (!grown) return -1;
-    ctx->out_buf = grown;
-    ctx->out_cap = next;
-    return 0;
+
+    const uint32_t mfhd_size = 16;
+    const uint32_t tfhd_size = 16;
+    const uint32_t tfdt_size = 20;
+    const uint32_t trun_size = 20u + frame_count * 8u;
+    const uint32_t traf_size = 8u + tfhd_size + tfdt_size + trun_size;
+    const uint32_t moof_size = 8u + mfhd_size + traf_size;
+    const uint32_t mdat_size = 8u + total_payload_bytes;
+    const uint32_t data_offset = moof_size + 8u;
+    const uint32_t total_size = moof_size + mdat_size;
+
+    if (total_size > (uint32_t)MAX_WASM_BUF_BYTES || ensure_u8_buf(&ctx->media_buf, &ctx->media_cap, (int)total_size) < 0) {
+        return -30;
+    }
+
+    uint8_t *out = ctx->media_buf;
+    uint32_t off = 0;
+
+    // moof
+    write_be32(out + off, moof_size);
+    write_tag(out + off + 4, 'm', 'o', 'o', 'f');
+    off += 8;
+
+    // mfhd v0
+    write_be32(out + off, mfhd_size);
+    write_tag(out + off + 4, 'm', 'f', 'h', 'd');
+    write_be32(out + off + 8, 0u);
+    write_be32(out + off + 12, sequence_number);
+    off += mfhd_size;
+
+    // traf
+    write_be32(out + off, traf_size);
+    write_tag(out + off + 4, 't', 'r', 'a', 'f');
+    off += 8;
+
+    // tfhd v0, flags = 0x020000 (default-base-is-moof)
+    write_be32(out + off, tfhd_size);
+    write_tag(out + off + 4, 't', 'f', 'h', 'd');
+    write_be32(out + off + 8, 0x00020000u);
+    write_be32(out + off + 12, 1u); // track_ID = 1
+    off += tfhd_size;
+
+    // tfdt v1 (64-bit baseMediaDecodeTime)
+    write_be32(out + off, tfdt_size);
+    write_tag(out + off + 4, 't', 'f', 'd', 't');
+    write_be32(out + off + 8, 0x01000000u); // version=1, flags=0
+    write_be64(out + off + 12, base_sample_pts);
+    off += tfdt_size;
+
+    // trun v0, flags = 0x000301 (data-offset | sample-duration | sample-size)
+    write_be32(out + off, trun_size);
+    write_tag(out + off + 4, 't', 'r', 'u', 'n');
+    write_be32(out + off + 8, 0x00000301u);
+    write_be32(out + off + 12, frame_count);
+    write_be32(out + off + 16, data_offset);
+    off += 20;
+
+    for (uint32_t i = 0; i < frame_count; i++) {
+        write_be32(out + off, ctx->frame_durations[i]);
+        write_be32(out + off + 4, ctx->frame_sizes[i]);
+        off += 8;
+    }
+
+    // mdat
+    write_be32(out + off, mdat_size);
+    write_tag(out + off + 4, 'm', 'd', 'a', 't');
+    off += 8;
+    memcpy(out + off, ctx->payload_buf, (size_t)total_payload_bytes);
+    off += total_payload_bytes;
+
+    ctx->media_len = (int)off;
+    return ctx->media_len;
 }
 
-static int append_flac_packet(GobyAudioCtx *ctx, int *out_pos, uint32_t *frame_count, const AVPacket *pkt, uint32_t nb_samples) {
-    int need = *out_pos + 8 + pkt->size;
-    if (ensure_out_cap(ctx, need) < 0) return -1;
-    write_be32(ctx->out_buf + *out_pos, nb_samples);
-    write_be32(ctx->out_buf + *out_pos + 4, (uint32_t)pkt->size);
-    memcpy(ctx->out_buf + *out_pos + 8, pkt->data, (size_t)pkt->size);
-    *out_pos += 8 + pkt->size;
+static int stage_flac_packet(
+    GobyAudioCtx *ctx,
+    uint32_t *payload_pos,
+    uint32_t *frame_count,
+    const AVPacket *pkt,
+    uint32_t nb_samples
+) {
+    if (pkt->size <= 0 || nb_samples == 0) return 0;
+    if (ensure_frame_cap(ctx, (int)(*frame_count + 1)) < 0) return -1;
+    uint32_t need_payload = *payload_pos + (uint32_t)pkt->size;
+    if (need_payload < *payload_pos || ensure_u8_buf(&ctx->payload_buf, &ctx->payload_cap, (int)need_payload) < 0) {
+        return -1;
+    }
+    ctx->frame_durations[*frame_count] = nb_samples;
+    ctx->frame_sizes[*frame_count] = (uint32_t)pkt->size;
+    memcpy(ctx->payload_buf + *payload_pos, pkt->data, (size_t)pkt->size);
+    *payload_pos = need_payload;
     (*frame_count)++;
     return 0;
 }
 
-static int drain_fifo_to_flac(GobyAudioCtx *ctx, int *out_pos, uint32_t *frame_count, uint64_t *emitted_samples, int drain_partial) {
+static int drain_fifo_to_flac(
+    GobyAudioCtx *ctx,
+    uint32_t *payload_pos,
+    uint32_t *frame_count,
+    uint64_t *emitted_samples,
+    int drain_partial
+) {
     if (!ctx->enc_ctx || !ctx->fifo) return 0;
     int fs = ctx->enc_ctx->frame_size > 0 ? ctx->enc_ctx->frame_size : 1152;
     while (av_audio_fifo_size(ctx->fifo) >= fs || (drain_partial && av_audio_fifo_size(ctx->fifo) > 0)) {
@@ -143,7 +496,7 @@ static int drain_fifo_to_flac(GobyAudioCtx *ctx, int *out_pos, uint32_t *frame_c
                 continue;
             }
             uint32_t dur = ctx->out_pkt->duration > 0 ? (uint32_t)ctx->out_pkt->duration : (uint32_t)read_n;
-            if (append_flac_packet(ctx, out_pos, frame_count, ctx->out_pkt, dur) < 0) {
+            if (stage_flac_packet(ctx, payload_pos, frame_count, ctx->out_pkt, dur) < 0) {
                 av_packet_unref(ctx->out_pkt);
                 return -13;
             }
@@ -159,7 +512,7 @@ static int drain_fifo_to_flac(GobyAudioCtx *ctx, int *out_pos, uint32_t *frame_c
                 continue;
             }
             uint32_t dur = ctx->out_pkt->duration > 0 ? (uint32_t)ctx->out_pkt->duration : (uint32_t)fs;
-            if (append_flac_packet(ctx, out_pos, frame_count, ctx->out_pkt, dur) < 0) {
+            if (stage_flac_packet(ctx, payload_pos, frame_count, ctx->out_pkt, dur) < 0) {
                 av_packet_unref(ctx->out_pkt);
                 return -14;
             }
@@ -200,31 +553,72 @@ EMSCRIPTEN_KEEPALIVE
 void goby_audio_destroy(GobyAudioCtx *ctx) {
     if (!ctx) return;
     close_codecs(ctx);
+    free_swr_buf(ctx);
     if (ctx->in_pkt) av_packet_free(&ctx->in_pkt);
     if (ctx->out_pkt) av_packet_free(&ctx->out_pkt);
     if (ctx->dec_frame) av_frame_free(&ctx->dec_frame);
     if (ctx->enc_frame) av_frame_free(&ctx->enc_frame);
-    if (ctx->out_buf) free(ctx->out_buf);
+    if (ctx->frame_durations) free(ctx->frame_durations);
+    if (ctx->frame_sizes) free(ctx->frame_sizes);
+    if (ctx->payload_buf) free(ctx->payload_buf);
+    if (ctx->media_buf) free(ctx->media_buf);
     free(ctx);
 }
 
 EMSCRIPTEN_KEEPALIVE
-uint8_t *goby_audio_output_ptr(GobyAudioCtx *ctx) {
-    return ctx ? ctx->out_buf : NULL;
+uint8_t *goby_audio_init_ptr(GobyAudioCtx *ctx) {
+    return ctx ? ctx->init_buf : NULL;
 }
 
-// Transcodes one GBRA v1 segment into a GBFO v1 FLAC frame envelope stored in
-// ctx->out_buf. Returns total output byte length (>0), or negative on error.
+EMSCRIPTEN_KEEPALIVE
+int goby_audio_init_len(GobyAudioCtx *ctx) {
+    return ctx ? ctx->init_len : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE
+uint8_t *goby_audio_media_ptr(GobyAudioCtx *ctx) {
+    return ctx ? ctx->media_buf : NULL;
+}
+
+EMSCRIPTEN_KEEPALIVE
+int goby_audio_media_len(GobyAudioCtx *ctx) {
+    return ctx ? ctx->media_len : 0;
+}
+
+// Standalone helper exported for direct ISO-BMFF FLAC init segment verification.
+EMSCRIPTEN_KEEPALIVE
+int goby_audio_build_flac_init(
+    GobyAudioCtx *ctx,
+    uint32_t sample_rate,
+    uint16_t channels,
+    uint16_t bits_per_sample,
+    const uint8_t *streaminfo,
+    int streaminfo_len
+) {
+    if (!ctx || !streaminfo || streaminfo_len != FLAC_STREAMINFO_SIZE) return -1;
+    ctx->init_len = write_flac_init_segment(
+        ctx->init_buf, sample_rate, channels, bits_per_sample, streaminfo);
+    return ctx->init_len;
+}
+
+// Transcodes one GBRA v1 segment directly into ISO-BMFF FLAC CMAF init (ftyp+moov
+// when need_init != 0) and media (moof+mdat) segments stored in ctx->init_buf and
+// ctx->media_buf. Returns media segment byte length (>=0), or negative on error.
 EMSCRIPTEN_KEEPALIVE
 int goby_audio_transcode_gbra(
     GobyAudioCtx *ctx,
     const uint8_t *gbra,
     int gbra_len,
+    uint32_t sequence_number,
     int target_channels,
     int reset_state,
-    int flush_eof
+    int flush_eof,
+    int need_init
 ) {
-    if (!ctx || !gbra || gbra_len < GBRA_HEADER_SIZE) return -1;
+    if (!ctx) return -1;
+    ctx->init_len = 0;
+    ctx->media_len = 0;
+    if (!gbra || gbra_len < GBRA_HEADER_SIZE) return -1;
     if (gbra[0] != 'G' || gbra[1] != 'B' || gbra[2] != 'R' || gbra[3] != 'A' || gbra[4] != 1) {
         return -2;
     }
@@ -270,8 +664,7 @@ int goby_audio_transcode_gbra(
         ctx->target_channels = desired_ch;
     }
 
-    if (ensure_out_cap(ctx, GBFO_HEADER_SIZE + 4096) < 0) return -8;
-    int out_pos = GBFO_HEADER_SIZE;
+    uint32_t payload_pos = 0;
     uint32_t frame_count = 0;
     uint64_t emitted_samples = 0;
     uint64_t segment_base_pts = 0;
@@ -335,65 +728,50 @@ int goby_audio_transcode_gbra(
 
             int max_out = swr_get_out_samples(ctx->swr_ctx, ctx->dec_frame->nb_samples);
             if (max_out <= 0) continue;
-            uint8_t **conv_data = NULL;
-            int conv_linesize = 0;
-            if (av_samples_alloc_array_and_samples(
-                    &conv_data, &conv_linesize, ctx->out_channels, max_out, ctx->enc_ctx->sample_fmt, 0) < 0) {
+            if (ensure_swr_buf(ctx, ctx->out_channels, max_out) < 0) {
                 return -25;
             }
             int conv_n = swr_convert(
                 ctx->swr_ctx,
-                conv_data,
+                ctx->swr_buf,
                 max_out,
                 (const uint8_t **)ctx->dec_frame->data,
                 ctx->dec_frame->nb_samples);
             if (conv_n > 0) {
                 if (av_audio_fifo_realloc(ctx->fifo, av_audio_fifo_size(ctx->fifo) + conv_n) < 0) {
-                    av_freep(&conv_data[0]);
-                    av_freep(&conv_data);
                     return -26;
                 }
-                av_audio_fifo_write(ctx->fifo, (void **)conv_data, conv_n);
+                av_audio_fifo_write(ctx->fifo, (void **)ctx->swr_buf, conv_n);
             }
-            av_freep(&conv_data[0]);
-            av_freep(&conv_data);
 
-            int derr = drain_fifo_to_flac(ctx, &out_pos, &frame_count, &emitted_samples, 0);
+            int derr = drain_fifo_to_flac(ctx, &payload_pos, &frame_count, &emitted_samples, 0);
             if (derr < 0) return derr;
         }
     }
 
     if (flush_eof && ctx->enc_ctx) {
-        int derr = drain_fifo_to_flac(ctx, &out_pos, &frame_count, &emitted_samples, 1);
+        int derr = drain_fifo_to_flac(ctx, &payload_pos, &frame_count, &emitted_samples, 1);
         if (derr < 0) return derr;
     }
 
-    if (!ctx->enc_ctx || ctx->enc_ctx->extradata_size < 34) {
-        // Segment decoded 0 frames (e.g. tail or preroll); return valid 0-frame GBFO header.
-        ctx->out_buf[0] = 'G';
-        ctx->out_buf[1] = 'B';
-        ctx->out_buf[2] = 'F';
-        ctx->out_buf[3] = 'O';
-        write_be32(ctx->out_buf + 4, sample_rate);
-        write_be16(ctx->out_buf + 8, (uint16_t)desired_ch);
-        write_be16(ctx->out_buf + 10, 16);
-        write_be64(ctx->out_buf + 12, segment_base_pts);
-        write_be32(ctx->out_buf + 20, 0);
-        memset(ctx->out_buf + 24, 0, 34);
-        return GBFO_HEADER_SIZE;
+    if (!ctx->enc_ctx || ctx->enc_ctx->extradata_size < FLAC_STREAMINFO_SIZE || frame_count == 0) {
+        // Segment decoded 0 frames (e.g. tail or preroll); caller skips append.
+        ctx->init_len = 0;
+        ctx->media_len = 0;
+        return 0;
     }
 
     ctx->next_sample_pts += emitted_samples;
 
-    ctx->out_buf[0] = 'G';
-    ctx->out_buf[1] = 'B';
-    ctx->out_buf[2] = 'F';
-    ctx->out_buf[3] = 'O';
-    write_be32(ctx->out_buf + 4, (uint32_t)ctx->sample_rate);
-    write_be16(ctx->out_buf + 8, (uint16_t)ctx->out_channels);
-    write_be16(ctx->out_buf + 10, 16);
-    write_be64(ctx->out_buf + 12, segment_base_pts);
-    write_be32(ctx->out_buf + 20, frame_count);
-    memcpy(ctx->out_buf + 24, ctx->enc_ctx->extradata, 34);
-    return out_pos;
+    if (need_init) {
+        ctx->init_len = write_flac_init_segment(
+            ctx->init_buf,
+            (uint32_t)ctx->sample_rate,
+            (uint16_t)ctx->out_channels,
+            16u,
+            ctx->enc_ctx->extradata);
+    }
+
+    return build_flac_media_segment(
+        ctx, sequence_number, segment_base_pts, frame_count, payload_pos);
 }
