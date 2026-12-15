@@ -536,6 +536,11 @@ func TestChaosDST_CatalogConcurrentMutationsEvictionAndHeartbeats(t *testing.T) 
 		MaxCachedUsers: 16,
 	})
 	svc := catalog.NewService(idx, repo)
+	psSvc := playstate.NewService(playstate.NewMemoryStore(), playstate.Config{
+		NodeID:         "chaos-node",
+		MaxCachedUsers: 16,
+	})
+	svc.SetPlaystateOverlay(newPlaystateOverlayAdapter(psSvc))
 
 	const numLibs = 6
 	for libID := int64(1); libID <= numLibs; libID++ {
@@ -585,15 +590,16 @@ func TestChaosDST_CatalogConcurrentMutationsEvictionAndHeartbeats(t *testing.T) 
 					baseID := libID * 10_000
 					epID := baseID + 700 + int64((1+wRNG.IntN(2))*10+(1+wRNG.IntN(3)))
 					if op%2 == 0 {
-						svc.ApplyPlaystate(userID, epID, catalog.UserItemSummary{
+						psSvc.ApplyOverlayState(userID, epID, playstate.OverlayState{
 							Watched:        wRNG.IntN(2) == 1,
 							PositionMS:     int64(wRNG.IntN(600_000)),
 							Favorite:       wRNG.IntN(3) == 0,
 							LastPlayedUnix: 1700020000000 + int64(op*1000),
 						})
 					} else {
-						svc.ApplyProgressDelta(userID, epID, int64(10_000+wRNG.IntN(500_000)), 1700020000000+int64(op*1000))
+						psSvc.ApplyOverlayProgress(userID, epID, int64(10_000+wRNG.IntN(500_000)), 1700020000000+int64(op*1000))
 					}
+					svc.BumpUserPlaystateGen(userID)
 
 				case 3:
 					switch op % 4 {
@@ -644,13 +650,14 @@ func TestChaosDST_CatalogConcurrentMutationsEvictionAndHeartbeats(t *testing.T) 
 	const verifyUserID int64 = 77
 	svc.InvalidateUser(verifyUserID)
 	verifyAccess := catalog.UserAccess{UserID: verifyUserID, AllLibraries: true}
-	svc.ApplyPlaystate(verifyUserID, 10001, catalog.UserItemSummary{
+	psSvc.ApplyOverlayState(verifyUserID, 10001, playstate.OverlayState{
 		Watched:        false,
 		Favorite:       true,
 		PlayCount:      2,
 		PositionMS:     120_000,
 		LastPlayedUnix: 1800000000000,
 	})
+	svc.BumpUserPlaystateGen(verifyUserID)
 	sum, err := svc.GetItemSummary(ctx, verifyAccess, 10001)
 	if err != nil {
 		t.Fatalf("GetItemSummary(10001): %v", err)

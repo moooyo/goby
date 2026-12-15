@@ -137,13 +137,17 @@ type asyncRollupStore interface {
 	StopAsyncRollups(ctx context.Context)
 }
 
-// Config controls coalesced heartbeat flush cadence, active stream TTL, and
-// daily retention pruning for playback_events and audit_logs.
+// Config controls coalesced heartbeat flush cadence, active stream TTL,
+// bounded in-memory live overlay sizing, and daily retention pruning for
+// playback_events and audit_logs.
 type Config struct {
-	NodeID        string
-	FlushInterval time.Duration
-	ActiveTTL     time.Duration
-	RetentionDays int
+	NodeID         string
+	FlushInterval  time.Duration
+	ActiveTTL      time.Duration
+	RetentionDays  int
+	MaxCachedUsers int
+	OverlayTTL     time.Duration
+	Now            func() time.Time
 }
 
 type userOpKey struct {
@@ -154,8 +158,9 @@ type userOpKey struct {
 // Service coordinates single-instance in-memory active playback streams,
 // coalesced bulk PostgreSQL progress flushes, and synchronous terminal stops.
 type Service struct {
-	store Store
-	cfg   Config
+	store   Store
+	cfg     Config
+	overlay *liveOverlay
 
 	activeMu       sync.RWMutex
 	active         map[int64]ActiveStream
@@ -191,9 +196,16 @@ func NewService(store Store, cfg Config) *Service {
 	if cfg.RetentionDays <= 0 {
 		cfg.RetentionDays = DefaultRetentionDays
 	}
+	if cfg.MaxCachedUsers <= 0 {
+		cfg.MaxCachedUsers = DefaultMaxCachedUsers
+	}
+	if cfg.OverlayTTL <= 0 {
+		cfg.OverlayTTL = DefaultOverlayTTL
+	}
 	return &Service{
 		store:           store,
 		cfg:             cfg,
+		overlay:         newLiveOverlay(cfg.MaxCachedUsers, cfg.OverlayTTL, cfg.Now),
 		active:          make(map[int64]ActiveStream),
 		userActive:      make(map[int64]map[int64]struct{}),
 		createOps:       make(map[userOpKey]int64),
@@ -662,6 +674,7 @@ func (s *Service) ReportPlaybackProgress(ctx context.Context, req PlaybackProgre
 			LastPlayedUnix: now.UTC().UnixMilli(),
 		}
 		if s.enqueueProgressDelta(delta) {
+			s.overlay.applyProgress(delta.UserID, delta.ItemID, delta.PositionMS, delta.LastPlayedUnix)
 			s.emitProgressHooks(delta)
 		}
 	}
@@ -849,6 +862,7 @@ func (s *Service) StopPlayback(ctx context.Context, req StopPlaybackRequest) (St
 	s.recordTerminalReceipt(receipt)
 
 	if effectivePresented && !deduplicated {
+		s.overlay.applyState(st.UserID, st.ItemID, overlayStateFromItemState(st))
 		s.emitLocalHooks(st)
 	}
 
@@ -1050,6 +1064,7 @@ func (s *Service) SetWatched(ctx context.Context, userID, itemID int64, watched 
 		s.pendingMu.Unlock()
 	}
 
+	s.overlay.applyState(st.UserID, st.ItemID, overlayStateFromItemState(st))
 	s.emitLocalHooks(st)
 	return st, nil
 }
@@ -1089,6 +1104,7 @@ func (s *Service) SetFavorite(ctx context.Context, userID, itemID int64, favorit
 	}
 	s.pendingMu.Unlock()
 
+	s.overlay.applyState(st.UserID, st.ItemID, overlayStateFromItemState(st))
 	s.emitLocalHooks(st)
 	return st, nil
 }
@@ -1168,6 +1184,7 @@ func (s *Service) Flush(ctx context.Context) error {
 		s.requeueProgress(deltas)
 		return err
 	}
+	s.overlay.evictFlushedProgress(deltas)
 	return nil
 }
 

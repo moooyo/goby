@@ -444,8 +444,8 @@ export function MetadataPage({
         <div>
           <h1 className="page-title">Canonical Metadata (goby.meta.v1)</h1>
           <p className="page-subtitle">
-            Inspect, edit, field-lock, re-identify, and import/export item metadata using the{' '}
-            <code>goby</code>, <code>emby_nfo</code>, and <code>plex</code> codecs.
+            Inspect, edit, field-lock, re-identify, and import item metadata using the{' '}
+            <code>emby_nfo</code> codec.
           </p>
         </div>
       </header>

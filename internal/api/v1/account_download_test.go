@@ -187,6 +187,19 @@ func TestAuthorizedOriginalFileDownload(t *testing.T) {
 	if dlMeta.AssetID != 501 || dlMeta.Filename != "arrival.mp4" || !strings.HasPrefix(dlMeta.DownloadURL, "/media/v1/assets/501/download?ticket=") {
 		t.Fatalf("unexpected ItemDownloadResponse: %+v", dlMeta)
 	}
+	dlClaims, err := env.mpSvc.AuthorizeRequest(httptest.NewRequest(http.MethodGet, dlMeta.DownloadURL, nil))
+	if err != nil {
+		t.Fatalf("AuthorizeRequest(downloadURL): %v", err)
+	}
+	if !dlClaims.HasDirectRoute(501) ||
+		dlClaims.LibraryID != 1 ||
+		dlClaims.RelPath != "movies/arrival.mp4" ||
+		dlClaims.FileSize != int64(len(env.movieBytes)) ||
+		dlClaims.ETag != ticket.DirectETag(501, 2, int64(len(env.movieBytes))) ||
+		dlClaims.Container != "mp4" ||
+		dlClaims.MediaRevision != 2 {
+		t.Fatalf("download ticket missing stateless route claims: %+v", dlClaims)
+	}
 
 	// 4. Download the signed URL -> 200 OK with Content-Disposition: attachment + exact original bytes.
 	reqDL := httptest.NewRequest(http.MethodGet, dlMeta.DownloadURL, nil)

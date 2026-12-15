@@ -31,11 +31,14 @@ func NewPGCustomBlobStore(pool *pgxpool.Pool, opts ...Option) *PGCustomBlobStore
 }
 
 func (s *PGCustomBlobStore) Put(ctx context.Context, r io.Reader) (string, int64, error) {
-	if s == nil || s.pool == nil {
-		return "", 0, errors.New("blob: nil pg pool")
+	if err := ctx.Err(); err != nil {
+		return "", 0, err
 	}
 	if r == nil {
 		return "", 0, io.ErrUnexpectedEOF
+	}
+	if s == nil || s.pool == nil {
+		return "", 0, errors.New("blob: nil pg pool")
 	}
 	var buf bytes.Buffer
 	h := sha256.New()
@@ -43,12 +46,16 @@ func (s *PGCustomBlobStore) Put(ctx context.Context, r io.Reader) (string, int64
 	if err != nil {
 		return "", 0, err
 	}
+	data := buf.Bytes()
+	if data == nil {
+		data = []byte{}
+	}
 	key := hex.EncodeToString(h.Sum(nil))
 	if _, err := s.pool.Exec(ctx, `
 		INSERT INTO custom_blobs (key, data, size_bytes, updated_at)
 		VALUES ($1, $2, $3, now())
 		ON CONFLICT (key) DO UPDATE SET updated_at = now()`,
-		key, buf.Bytes(), n,
+		key, data, n,
 	); err != nil {
 		return "", 0, err
 	}
@@ -56,11 +63,14 @@ func (s *PGCustomBlobStore) Put(ctx context.Context, r io.Reader) (string, int64
 }
 
 func (s *PGCustomBlobStore) Get(ctx context.Context, key string) (io.ReadCloser, int64, error) {
-	if s == nil || s.pool == nil {
-		return nil, 0, errors.New("blob: nil pg pool")
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
 	}
 	if !IsValidKey(key) {
 		return nil, 0, ErrInvalidKey
+	}
+	if s == nil || s.pool == nil {
+		return nil, 0, errors.New("blob: nil pg pool")
 	}
 	var data []byte
 	err := s.pool.QueryRow(ctx, `SELECT data FROM custom_blobs WHERE key = $1`, key).Scan(&data)
@@ -74,11 +84,14 @@ func (s *PGCustomBlobStore) Get(ctx context.Context, key string) (io.ReadCloser,
 }
 
 func (s *PGCustomBlobStore) Stat(ctx context.Context, key string) (BlobInfo, error) {
-	if s == nil || s.pool == nil {
-		return BlobInfo{}, errors.New("blob: nil pg pool")
+	if err := ctx.Err(); err != nil {
+		return BlobInfo{}, err
 	}
 	if !IsValidKey(key) {
 		return BlobInfo{}, ErrInvalidKey
+	}
+	if s == nil || s.pool == nil {
+		return BlobInfo{}, errors.New("blob: nil pg pool")
 	}
 	var (
 		size    int64
@@ -95,11 +108,14 @@ func (s *PGCustomBlobStore) Stat(ctx context.Context, key string) (BlobInfo, err
 }
 
 func (s *PGCustomBlobStore) Delete(ctx context.Context, key string) error {
-	if s == nil || s.pool == nil {
-		return errors.New("blob: nil pg pool")
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if !IsValidKey(key) {
 		return ErrInvalidKey
+	}
+	if s == nil || s.pool == nil {
+		return errors.New("blob: nil pg pool")
 	}
 	tag, err := s.pool.Exec(ctx, `DELETE FROM custom_blobs WHERE key = $1`, key)
 	if err != nil {
@@ -112,8 +128,14 @@ func (s *PGCustomBlobStore) Delete(ctx context.Context, key string) error {
 }
 
 func (s *PGCustomBlobStore) Walk(ctx context.Context, fn func(BlobInfo) error) error {
-	if s == nil || s.pool == nil || fn == nil {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if fn == nil {
 		return nil
+	}
+	if s == nil || s.pool == nil {
+		return errors.New("blob: nil pg pool")
 	}
 	rows, err := s.pool.Query(ctx, `SELECT key, size_bytes, updated_at FROM custom_blobs ORDER BY key ASC`)
 	if err != nil {
@@ -121,6 +143,9 @@ func (s *PGCustomBlobStore) Walk(ctx context.Context, fn func(BlobInfo) error) e
 	}
 	defer rows.Close()
 	for rows.Next() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		var info BlobInfo
 		if err := rows.Scan(&info.Key, &info.Size, &info.ModTime); err != nil {
 			return err

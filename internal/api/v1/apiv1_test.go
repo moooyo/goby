@@ -641,6 +641,19 @@ func TestEndToEndNativeLoginBrowsePlaybackAndPlaystateRYW(t *testing.T) {
 	if !strings.HasPrefix(sessResp.StreamURL, "/media/v1/assets/501/direct?ticket=") {
 		t.Fatalf("unexpected stream_url: %s", sessResp.StreamURL)
 	}
+	sessClaims, err := env.mpSvc.AuthorizeRequest(httptest.NewRequest(http.MethodGet, sessResp.StreamURL, nil))
+	if err != nil {
+		t.Fatalf("AuthorizeRequest(StreamURL): %v", err)
+	}
+	if !sessClaims.HasDirectRoute(501) ||
+		sessClaims.LibraryID != 1 ||
+		sessClaims.RelPath != "movies/arrival.mp4" ||
+		sessClaims.FileSize != int64(len(env.movieBytes)) ||
+		sessClaims.ETag != ticket.DirectETag(501, 2, int64(len(env.movieBytes))) ||
+		sessClaims.Container != "mp4" ||
+		sessClaims.MediaRevision != 2 {
+		t.Fatalf("playback session ticket missing stateless route claims: %+v", sessClaims)
+	}
 	if len(sessResp.AudioTracks) != 1 || len(sessResp.SubtitleTracks) != 1 || len(sessResp.Markers) != 2 {
 		t.Fatalf("unexpected tracks/markers: audio=%d sub=%d markers=%d",
 			len(sessResp.AudioTracks), len(sessResp.SubtitleTracks), len(sessResp.Markers))

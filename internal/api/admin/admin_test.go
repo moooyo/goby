@@ -113,30 +113,6 @@ func (m *memMetadataAdmin) ImportMetadata(_ context.Context, itemID int64, forma
 	}, nil
 }
 
-func (m *memMetadataAdmin) ExportMetadata(_ context.Context, itemID int64, format string, w io.Writer) (string, error) {
-	codec, ok := m.registry.Get(format)
-	if !ok {
-		return "", metacodec.ErrUnknownCodec
-	}
-	m.mu.RLock()
-	cur, exists := m.docs[itemID]
-	m.mu.RUnlock()
-	if !exists {
-		return "", adminapi.ErrMetadataNotFound
-	}
-	if err := codec.Encode(w, cur.Metadata); err != nil {
-		return "", err
-	}
-	if format == "emby_nfo" {
-		return "application/xml; charset=utf-8", nil
-	}
-	if format == "plex" {
-		// Return empty content type so handleExportMetadata exercises defaultExportContentType("plex").
-		return "", nil
-	}
-	return "application/json; charset=utf-8", nil
-}
-
 func (m *memMetadataAdmin) ListMetadataProviders(_ context.Context) []string {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -703,7 +679,17 @@ func TestAdminMetadataGetUpdateLockImportExport(t *testing.T) {
 		t.Fatalf("unlocked fields were not imported: %+v", imported.Metadata)
 	}
 
-	// 4. Missing item -> 404.
+	// 4. Unsupported format ("plex") -> 400.
+	badFmtReq := httptest.NewRequest(http.MethodPost, "/admin/v1/items/42/metadata/import?format=plex", strings.NewReader(`{}`))
+	badFmtReq.Header.Set("Authorization", "Bearer "+env.adminToken)
+	badFmtReq.Header.Set("Content-Type", "application/json")
+	badFmtRec := httptest.NewRecorder()
+	env.routes.ServeHTTP(badFmtRec, badFmtReq)
+	if badFmtRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unsupported plex format, got %d body=%s", badFmtRec.Code, badFmtRec.Body.String())
+	}
+
+	// 5. Missing item -> 404.
 	missing := doAdminJSON(t, env.routes, http.MethodGet, "/admin/v1/items/999/metadata", env.adminToken, nil)
 	if missing.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 for missing item metadata, got %d", missing.Code)

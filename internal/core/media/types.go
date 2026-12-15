@@ -145,10 +145,6 @@ type DirectMediaIndexBuilder interface {
 // LibraryTargetResolver resolves a library ID into its read-only ingest scan target.
 type LibraryTargetResolver func(ctx context.Context, libraryID int64) (ingest.LibraryTarget, error)
 
-// LiveBlobKeyLister returns the set of all currently referenced SHA-256 blob keys
-// for Mark-and-Sweep garbage collection.
-type LiveBlobKeyLister func(ctx context.Context) (map[string]struct{}, error)
-
 // ExternalSubtitleRecord describes one sidecar subtitle file ingested into
 // blob.Store and registered on a media asset.
 type ExternalSubtitleRecord struct {

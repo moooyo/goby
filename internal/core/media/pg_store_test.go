@@ -1,8 +1,12 @@
 package media
 
 import (
+	"context"
+	"errors"
 	"testing"
 	"time"
+
+	"github.com/moooyo/goby/internal/platform/storage"
 )
 
 func TestPGAssetResolverEpochFenceTTLAndTrueLRU(t *testing.T) {
@@ -163,4 +167,76 @@ func TestPGAssetResolverBoundedEvictionUnderRepeatedInvalidateInsert(t *testing.
 		t.Fatalf("InvalidateAll did not clear shard cleanly")
 	}
 	targetShard.mu.Unlock()
+}
+
+type stubBackendOpener struct {
+	backends map[string]storage.Backend
+	opens    int
+}
+
+func (o *stubBackendOpener) BackendForURI(uri string) (storage.Backend, error) {
+	o.opens++
+	b, ok := o.backends[uri]
+	if !ok {
+		return nil, storage.ErrNotFound
+	}
+	return b, nil
+}
+
+func TestPGAssetResolverBackendForLibraryCacheAndEpochFence(t *testing.T) {
+	b1 := storage.NewMemoryBackend()
+	defer b1.Close()
+	b2 := storage.NewMemoryBackend()
+	defer b2.Close()
+
+	opener := &stubBackendOpener{
+		backends: map[string]storage.Backend{
+			"file:///media/movies": b1,
+			"file:///media/tv":     b2,
+		},
+	}
+	r := NewPGAssetResolver(nil, opener)
+
+	// Cold miss with nil pool returns ErrAssetNotFound without calling opener.
+	if _, err := r.BackendForLibrary(context.Background(), 10); !errors.Is(err, ErrAssetNotFound) {
+		t.Fatalf("cold BackendForLibrary(10) err = %v, want ErrAssetNotFound", err)
+	}
+
+	// Epoch fence: stale putLibraryURIIfEpoch after InvalidateLibrary must not populate cache.
+	_, staleEpoch, _ := r.lookupLibraryURI(10)
+	r.InvalidateLibrary(10)
+	r.putLibraryURIIfEpoch(10, staleEpoch, "file:///media/movies")
+	if _, _, ok := r.lookupLibraryURI(10); ok {
+		t.Fatal("stale library URI bypassed epoch fence")
+	}
+
+	// Fresh epoch populates both libraries and serves O(1) without touching PG.
+	_, freshEpoch, _ := r.lookupLibraryURI(10)
+	r.putLibraryURIIfEpoch(10, freshEpoch, "file:///media/movies")
+	r.putLibraryURIIfEpoch(20, freshEpoch, "file:///media/tv")
+
+	got1, err := r.BackendForLibrary(context.Background(), 10)
+	if err != nil || got1 != b1 {
+		t.Fatalf("BackendForLibrary(10) = (%v, %v), want b1", got1, err)
+	}
+	got2, err := r.BackendForLibrary(context.Background(), 20)
+	if err != nil || got2 != b2 {
+		t.Fatalf("BackendForLibrary(20) = (%v, %v), want b2", got2, err)
+	}
+
+	// InvalidateLibrary(10) evicts library 10 while keeping library 20 warm.
+	r.InvalidateLibrary(10)
+	if _, err := r.BackendForLibrary(context.Background(), 10); !errors.Is(err, ErrAssetNotFound) {
+		t.Fatalf("after InvalidateLibrary(10): err = %v, want ErrAssetNotFound", err)
+	}
+	got2Again, err := r.BackendForLibrary(context.Background(), 20)
+	if err != nil || got2Again != b2 {
+		t.Fatalf("library 20 should stay cached after InvalidateLibrary(10): (%v, %v)", got2Again, err)
+	}
+
+	// InvalidateAll clears all remaining library URIs.
+	r.InvalidateAll()
+	if _, err := r.BackendForLibrary(context.Background(), 20); !errors.Is(err, ErrAssetNotFound) {
+		t.Fatalf("after InvalidateAll: err = %v, want ErrAssetNotFound", err)
+	}
 }

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  CODEC_FORMATS,
   csvToList,
   describeMediaVersion,
   formatConfidencePercent,
@@ -130,4 +131,10 @@ test('METADATA_WORKSPACE_TABS defines all 4 workspace tabs in order', () => {
     METADATA_WORKSPACE_TABS.map((t) => t.id),
     ['details', 'match', 'versions', 'codec'],
   );
+});
+
+test('CODEC_FORMATS exposes only read-only emby_nfo import', () => {
+  assert.deepEqual(CODEC_FORMATS, [
+    { id: 'emby_nfo', label: 'NFO XML Codec (emby_nfo)', ext: '.nfo' },
+  ]);
 });

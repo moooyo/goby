@@ -10,8 +10,8 @@ import (
 	"strings"
 )
 
-// EmbyNFOCodec decodes and encodes Emby/Kodi XML NFO documents (<movie>,
-// <tvshow>, <season>, and <episodedetails>).
+// EmbyNFOCodec decodes Emby/Kodi XML NFO documents (<movie>, <tvshow>,
+// <season>, and <episodedetails>).
 type EmbyNFOCodec struct{}
 
 // Name returns the codec identifier "emby_nfo".
@@ -306,130 +306,6 @@ func (EmbyNFOCodec) Decode(r io.Reader) (CanonicalMetadata, error) {
 	return doc, nil
 }
 
-// Encode serializes CanonicalMetadata into an Emby/Kodi XML NFO document.
-func (EmbyNFOCodec) Encode(w io.Writer, doc CanonicalMetadata) error {
-	if w == nil {
-		return errors.New("metacodec: nil writer")
-	}
-
-	rootName, ok := kindToNFORoot(doc.Kind)
-	if !ok {
-		return fmt.Errorf("%w: NFO does not support kind %q", ErrInvalidFormat, doc.Kind)
-	}
-
-	nfo := nfoDocument{
-		XMLName:       xml.Name{Local: rootName},
-		Title:         doc.Title,
-		SortTitle:     doc.SortTitle,
-		OriginalTitle: doc.OriginalTitle,
-		Plot:          doc.Overview,
-		Tagline:       doc.Tagline,
-		Premiered:     doc.PremiereDate,
-		MPAA:          doc.ParentalRating,
-		Genres:        doc.Genres,
-		Tags:          doc.Tags,
-		Studios:       doc.Studios,
-	}
-
-	if doc.ReleaseYear > 0 {
-		nfo.Year = strconv.Itoa(doc.ReleaseYear)
-	}
-	if doc.CommunityRating != 0 {
-		nfo.Rating = strconv.FormatFloat(doc.CommunityRating, 'f', -1, 64)
-	}
-	if len(doc.Ratings) > 0 {
-		keys := sortedKeys(doc.Ratings)
-		items := make([]nfoRatingItem, 0, len(keys))
-		for _, k := range keys {
-			items = append(items, nfoRatingItem{
-				Name:  k,
-				Max:   10,
-				Value: strconv.FormatFloat(doc.Ratings[k], 'f', -1, 64),
-			})
-		}
-		nfo.Ratings = &nfoRatings{Items: items}
-	}
-
-	if ord, found := selectPrimaryOrdering(doc.Orderings); found {
-		switch rootName {
-		case "episodedetails":
-			nfo.Season = strconv.Itoa(ord.GroupNum)
-			nfo.Episode = strconv.Itoa(ord.ItemNum)
-		case "season":
-			nfo.SeasonNumber = strconv.Itoa(ord.GroupNum)
-		}
-	}
-
-	if len(doc.ExternalIDs) > 0 {
-		keys := sortedKeys(doc.ExternalIDs)
-		for _, k := range keys {
-			v := strings.TrimSpace(doc.ExternalIDs[k])
-			if v == "" {
-				continue
-			}
-			nfo.UniqueIDs = append(nfo.UniqueIDs, nfoUniqueID{
-				Type:  k,
-				Value: v,
-			})
-			switch k {
-			case "tmdb":
-				nfo.TMDBID = v
-			case "imdb":
-				nfo.IMDBID = v
-			case "tvdb":
-				nfo.TVDBID = v
-			}
-		}
-	}
-
-	for _, e := range doc.Entities {
-		if e.Kind != EntityPerson || strings.TrimSpace(e.Name) == "" {
-			continue
-		}
-		switch strings.ToLower(strings.TrimSpace(e.Role)) {
-		case "director":
-			nfo.Directors = append(nfo.Directors, e.Name)
-		case "writer":
-			nfo.Writers = append(nfo.Writers, e.Name)
-		default:
-			nfo.Actors = append(nfo.Actors, nfoActor{
-				Name:  e.Name,
-				Role:  e.Character,
-				Order: strconv.Itoa(e.SortOrder),
-			})
-		}
-	}
-
-	if len(doc.Artwork) > 0 {
-		keys := sortedKeys(doc.Artwork)
-		for _, k := range keys {
-			v := strings.TrimSpace(doc.Artwork[k])
-			if v == "" {
-				continue
-			}
-			if k == "backdrop" {
-				nfo.Fanart = &nfoFanart{Thumbs: []nfoThumb{{Value: v}}}
-				continue
-			}
-			nfo.Thumbs = append(nfo.Thumbs, nfoThumb{
-				Aspect: k,
-				Value:  v,
-			})
-		}
-	}
-
-	if _, err := io.WriteString(w, xml.Header); err != nil {
-		return err
-	}
-	enc := xml.NewEncoder(w)
-	enc.Indent("", "  ")
-	if err := enc.Encode(nfo); err != nil {
-		return err
-	}
-	_, err := io.WriteString(w, "\n")
-	return err
-}
-
 func nfoRootToKind(local string) (string, bool) {
 	switch strings.ToLower(strings.TrimSpace(local)) {
 	case "movie":
@@ -443,33 +319,6 @@ func nfoRootToKind(local string) (string, bool) {
 	default:
 		return "", false
 	}
-}
-
-func kindToNFORoot(kind string) (string, bool) {
-	switch kind {
-	case "", KindMovie:
-		return "movie", true
-	case KindSeries:
-		return "tvshow", true
-	case KindSeason:
-		return "season", true
-	case KindEpisode:
-		return "episodedetails", true
-	default:
-		return "", false
-	}
-}
-
-func selectPrimaryOrdering(orderings []Ordering) (Ordering, bool) {
-	if len(orderings) == 0 {
-		return Ordering{}, false
-	}
-	for _, o := range orderings {
-		if o.Scheme == OrderingAired {
-			return o, true
-		}
-	}
-	return orderings[0], true
 }
 
 func firstNonEmpty(values ...string) string {

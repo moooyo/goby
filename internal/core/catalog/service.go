@@ -66,8 +66,8 @@ type LongTailCapableRepository interface {
 
 // Service serves protocol-neutral catalog queries directly against the backing
 // Repository (PostgreSQL 17 in production) while keeping DetailCache for hot
-// ItemDetail reads, HomeCache for Home/Resume/NextUp shelves, and the 64-shard
-// write-through playstate overlay in Index for instant Read-Your-Writes.
+// ItemDetail reads, HomeCache for Home/Resume/NextUp shelves, and delegating
+// Read-Your-Writes playstate overlays to the attached LivePlaystateOverlay.
 type Service struct {
 	index        *Index
 	repo         Repository
@@ -102,6 +102,21 @@ func (s *Service) SetCatalogNotifier(n CatalogNotifier) {
 	if s != nil {
 		s.notifier = n
 	}
+}
+
+// SetPlaystateOverlay attaches the authoritative LivePlaystateOverlay (owned by
+// playstate.Service in production) for zero-allocation Read-Your-Writes queries.
+func (s *Service) SetPlaystateOverlay(overlay LivePlaystateOverlay) {
+	if s != nil && s.index != nil {
+		s.index.SetPlaystateOverlay(overlay)
+	}
+}
+
+// BumpUserPlaystateGen advances userID's playstate cache-fencing generation so
+// HomeCache and UserStateSetCache refresh on the next read without copying
+// playstate records into catalog.
+func (s *Service) BumpUserPlaystateGen(userID int64) {
+	s.bumpUserPlaystateGen(userID)
 }
 
 func (s *Service) notifyCatalogChanged(ctx context.Context, delta CatalogDelta) {
@@ -414,61 +429,36 @@ func (s *Service) ApplyProgressDelta(userID, itemID, positionMS, lastPlayedUnix 
 }
 
 func (s *Service) overlayWriteThroughList(userID int64, items []ItemSummary) {
-	if userID == 0 || len(items) == 0 {
+	if userID == 0 || len(items) == 0 || s == nil || s.index == nil {
 		return
 	}
-	// Keep a consistent overlay for the whole page. Large exports still take
-	// a snapshot so an unbounded list cannot hold a shard lock for its walk.
-	const maxLockedPage = 128
-	if len(items) > maxLockedPage {
-		deltas := s.index.getWriteThroughDeltas(userID)
-		if len(deltas) == 0 {
-			return
-		}
-		for i := range items {
-			if d, ok := deltas[items[i].ID]; ok {
-				applyWriteThroughDelta(&items[i], d)
-			}
-		}
-		return
-	}
-	sh := s.index.userShard(userID)
-	sh.mu.Lock()
-	defer sh.mu.Unlock()
-	u := sh.users[userID]
-	if u == nil || len(u.deltas) == 0 {
-		return
-	}
-	now := s.index.now()
-	for i := range items {
-		id := items[i].ID
-		if d, ok := u.deltas[id]; ok {
-			if !d.expiresAt.IsZero() && !now.Before(d.expiresAt) {
-				delete(u.deltas, id)
-				continue
-			}
-			applyWriteThroughDelta(&items[i], d)
-		}
+	if ov := s.index.playstateOverlay(); ov != nil {
+		ov.OverlayItems(userID, items)
 	}
 }
 
 func (s *Service) overlayWriteThroughItem(userID int64, it *ItemSummary) {
-	if it == nil || userID == 0 {
+	if it == nil || userID == 0 || s == nil || s.index == nil {
 		return
 	}
-	// Point reads must not clone or scan the user's entire recent history.
-	sh := s.index.userShard(userID)
-	sh.mu.Lock()
-	defer sh.mu.Unlock()
-	if u := sh.users[userID]; u != nil {
-		if d, ok := u.deltas[it.ID]; ok {
-			if !d.expiresAt.IsZero() && !s.index.now().Before(d.expiresAt) {
-				delete(u.deltas, it.ID)
-				return
-			}
-			applyWriteThroughDelta(it, d)
-		}
+	ov := s.index.playstateOverlay()
+	if ov == nil {
+		return
 	}
+	if it.Kind.IsContainer() {
+		prevUnplayed := it.UserState.UnplayedCount
+		prevPct := it.UserState.PlayedPercent
+		prevWatched := it.UserState.Watched
+		if ov.OverlayItem(userID, it.ID, &it.UserState) {
+			it.UserState.UnplayedCount = prevUnplayed
+			it.UserState.PlayedPercent = prevPct
+			if prevWatched {
+				it.UserState.Watched = true
+			}
+		}
+		return
+	}
+	ov.OverlayItem(userID, it.ID, &it.UserState)
 }
 
 // UserItemStatePointLoader is an optional Repository capability that loads

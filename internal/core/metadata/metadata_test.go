@@ -269,37 +269,36 @@ func TestManualEditLocksPreservedAcrossImportsAndUnlock(t *testing.T) {
 		t.Fatalf("unlocked rating/genres failed to update: %+v", afterNFO.Canonical)
 	}
 
-	// Subsequent Plex JSON import must also preserve locked "title" and "overview".
-	plexJSON := `{
-  "MediaContainer": {
-    "size": 1,
-    "Metadata": [{
-      "type": "movie",
-      "title": "Plex Overwrite Attempt",
-      "summary": "Plex summary overwrite attempt.",
-      "tagline": "Updated Plex tagline",
-      "year": 2016,
-      "contentRating": "R",
-      "studio": "A24",
-      "Genre": [{"tag": "Mystery"}]
-    }]
-  }
-}`
-	afterPlex, err := svc.ImportReader(ctx, 301, "plex", strings.NewReader(plexJSON))
-	if err != nil {
-		t.Fatalf("ImportReader(plex): %v", err)
-	}
-	if afterPlex.Canonical.Title != "Admin Curated Title" || afterPlex.Canonical.Overview != "Admin curated overview." {
-		t.Fatalf("locked fields overwritten by Plex import: title=%q overview=%q", afterPlex.Canonical.Title, afterPlex.Canonical.Overview)
-	}
-	if afterPlex.Canonical.Tagline != "Updated Plex tagline" || afterPlex.Canonical.ReleaseYear != 2016 || afterPlex.Canonical.ParentalRating != "R" {
-		t.Fatalf("unlocked fields failed to update from Plex: %+v", afterPlex.Canonical)
-	}
-	if !slices.Equal(afterPlex.Canonical.Studios, []string{"A24"}) || !slices.Equal(afterPlex.Canonical.Genres, []string{"Mystery"}) {
-		t.Fatalf("unlocked studios/genres failed to update from Plex: %+v", afterPlex.Canonical)
+	// Unsupported codec names such as "plex" must be rejected with ErrUnknownCodec.
+	if _, err := svc.ImportReader(ctx, 301, "plex", strings.NewReader(`{}`)); !errors.Is(err, metacodec.ErrUnknownCodec) {
+		t.Fatalf("ImportReader(plex) error = %v, want %v", err, metacodec.ErrUnknownCodec)
 	}
 
-	// Unlock "overview" and re-import Plex JSON -> overview updates while title stays locked.
+	// Another NFO import with additional unlocked fields must preserve locked "title" and "overview".
+	thirdNFO := `<movie>
+  <title>Third Overwrite Attempt</title>
+  <plot>Third summary overwrite attempt.</plot>
+  <tagline>Updated third tagline</tagline>
+  <year>2016</year>
+  <mpaa>R</mpaa>
+  <studio>A24</studio>
+  <genre>Mystery</genre>
+</movie>`
+	afterThird, err := svc.ImportReader(ctx, 301, "emby_nfo", strings.NewReader(thirdNFO))
+	if err != nil {
+		t.Fatalf("third ImportReader(emby_nfo): %v", err)
+	}
+	if afterThird.Canonical.Title != "Admin Curated Title" || afterThird.Canonical.Overview != "Admin curated overview." {
+		t.Fatalf("locked fields overwritten by NFO import: title=%q overview=%q", afterThird.Canonical.Title, afterThird.Canonical.Overview)
+	}
+	if afterThird.Canonical.Tagline != "Updated third tagline" || afterThird.Canonical.ReleaseYear != 2016 || afterThird.Canonical.ParentalRating != "R" {
+		t.Fatalf("unlocked fields failed to update from NFO: %+v", afterThird.Canonical)
+	}
+	if !slices.Equal(afterThird.Canonical.Studios, []string{"A24"}) || !slices.Equal(afterThird.Canonical.Genres, []string{"Mystery"}) {
+		t.Fatalf("unlocked studios/genres failed to update from NFO: %+v", afterThird.Canonical)
+	}
+
+	// Unlock "overview" and re-import NFO -> overview updates while title stays locked.
 	unlocked, err := svc.UnlockFields(ctx, 301, []string{"OVERVIEW"})
 	if err != nil {
 		t.Fatalf("UnlockFields: %v", err)
@@ -308,14 +307,14 @@ func TestManualEditLocksPreservedAcrossImportsAndUnlock(t *testing.T) {
 		t.Fatalf("LockedFields after unlock = %v, want [title]", unlocked.LockedFields)
 	}
 
-	afterUnlock, err := svc.ImportReader(ctx, 301, "plex", strings.NewReader(plexJSON))
+	afterUnlock, err := svc.ImportReader(ctx, 301, "emby_nfo", strings.NewReader(thirdNFO))
 	if err != nil {
 		t.Fatalf("ImportReader after unlock: %v", err)
 	}
 	if afterUnlock.Canonical.Title != "Admin Curated Title" {
 		t.Fatalf("still-locked title changed: %q", afterUnlock.Canonical.Title)
 	}
-	if afterUnlock.Canonical.Overview != "Plex summary overwrite attempt." {
+	if afterUnlock.Canonical.Overview != "Third summary overwrite attempt." {
 		t.Fatalf("unlocked overview did not update: %q", afterUnlock.Canonical.Overview)
 	}
 }

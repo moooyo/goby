@@ -412,12 +412,9 @@ test('AdminClient covers library scan, playback, worker drain/evict, metadata co
   });
 
   await client.importItemMetadata(500, 'emby_nfo', '<movie><title>NFO</title></movie>');
-  await client.importItemMetadata(500, 'plex', '{"title":"Plex"}');
 
   assert.equal(calls[4].url, '/admin/v1/items/500/metadata/import?format=emby_nfo');
   assert.equal(calls[4].headers['Content-Type'], 'application/xml; charset=utf-8');
-  assert.equal(calls[5].url, '/admin/v1/items/500/metadata/import?format=plex');
-  assert.equal(calls[5].headers['Content-Type'], 'application/json; charset=utf-8');
 
   const metricsRaw = await client.getMetrics();
   const parsed = parseOpenMetrics(metricsRaw);

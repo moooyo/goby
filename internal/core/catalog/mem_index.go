@@ -1,7 +1,6 @@
 package catalog
 
 import (
-	"container/list"
 	"maps"
 	"sync"
 	"sync/atomic"
@@ -11,19 +10,12 @@ import (
 const (
 	// DefaultMaxMemoryBytes is the default memory budget reported by IndexStats (256 MiB).
 	DefaultMaxMemoryBytes int64 = 256 << 20
-	// DefaultMaxCachedUsers is the default active-user LRU capacity for the
-	// write-through Read-Your-Writes playstate overlay.
+	// DefaultMaxCachedUsers is the default active-user LRU capacity budget for
+	// live playstate overlays.
 	DefaultMaxCachedUsers int = 16384
 	// singleflightLoadTimeout bounds singleflight DB loads so first-caller
 	// cancellation cannot cascade to coalesced waiters.
 	singleflightLoadTimeout = 30 * time.Second
-	// defaultUserDeltaTTL bounds write-through Read-Your-Writes deltas so stale
-	// entries expire automatically and never mask cross-node DB updates forever.
-	defaultUserDeltaTTL = 15 * time.Second
-	// userOverlayShards shards per-user playstate/write-through overlay state
-	// across 64 independent mutexes to eliminate cross-user lock contention on
-	// hot catalog reads and playstate heartbeats.
-	userOverlayShards = 64
 )
 
 // IndexConfig configures memory and user-cache budgets for Index.
@@ -32,8 +24,8 @@ type IndexConfig struct {
 	MaxCachedUsers int
 }
 
-// IndexStats reports live operational metrics for the user playstate overlay
-// and DetailCache.
+// IndexStats reports live operational metrics for the attached live playstate
+// overlay and DetailCache.
 type IndexStats struct {
 	CachedUsers      int
 	UserStateBytes   int64
@@ -49,38 +41,62 @@ func DefaultIndexConfig() IndexConfig {
 	}
 }
 
-type writeThroughDelta struct {
-	state        UserItemSummary
-	progressOnly bool
-	expiresAt    time.Time
+// PlaystateOverlayEntry represents one live, potentially uncommitted user
+// playstate mutation served by an attached LivePlaystateOverlay.
+type PlaystateOverlayEntry struct {
+	State        UserItemSummary
+	ProgressOnly bool
 }
 
-type userEntry struct {
-	nextExpiry time.Time // lower bound; overwrites may delay but never advance an expiry
-	userID     int64
-	deltas     map[int64]writeThroughDelta
-	elem       *list.Element
+// LivePlaystateOverlay exposes zero-allocation Read-Your-Writes playstate
+// lookups owned by internal/core/playstate without importing playstate into
+// internal/core/catalog.
+type LivePlaystateOverlay interface {
+	OverlayItem(userID, itemID int64, dst *UserItemSummary) bool
+	OverlayItems(userID int64, items []ItemSummary)
+	RecentUserDeltas(userID int64) map[int64]PlaystateOverlayEntry
+	InvalidateUser(userID int64)
+	InvalidateAllUsers()
+	Stats() (cachedUsers int, approxBytes int64)
 }
 
-type userOverlayShard struct {
-	mu      sync.Mutex
-	cap     int
-	users   map[int64]*userEntry
-	userLRU *list.List
+// ApplyOverlayEntry merges a live playstate overlay entry into it, preserving
+// SQL-computed container rollups and ignoring stale progress-only deltas.
+func ApplyOverlayEntry(it *ItemSummary, d PlaystateOverlayEntry) {
+	if it == nil {
+		return
+	}
+	if d.ProgressOnly {
+		if d.State.LastPlayedUnix >= it.UserState.LastPlayedUnix || it.UserState.LastPlayedUnix == 0 {
+			it.UserState.PositionMS = d.State.PositionMS
+			it.UserState.LastPlayedUnix = d.State.LastPlayedUnix
+		}
+		return
+	}
+	st := d.State
+	if it.Kind.IsContainer() {
+		st.UnplayedCount = it.UserState.UnplayedCount
+		st.PlayedPercent = it.UserState.PlayedPercent
+		if it.UserState.Watched {
+			st.Watched = true
+		}
+	}
+	it.UserState = st
 }
 
-// Index owns the 64-shard write-through Read-Your-Writes playstate overlay and
-// shared DetailCache. All catalog queries execute directly against PostgreSQL 17
-// (or the configured Repository) via Service.
+type overlayHolder struct {
+	ov LivePlaystateOverlay
+}
+
+// Index owns the shared DetailCache, per-user playstate invalidation generation
+// counters for HomeCache/UserStateSetCache fencing, and a reference to the
+// authoritative LivePlaystateOverlay (owned by playstate.Service in production).
 type Index struct {
 	cfg         IndexConfig
 	detailCache *detailCache
 
-	userShards        [userOverlayShards]userOverlayShard
-	cachedUsers       atomic.Int64
-	evictCursor       atomic.Uint64
-	deltaTTL          time.Duration
-	nowFn             func() time.Time
+	overlay           atomic.Pointer[overlayHolder]
+	fallbackMu        sync.Mutex
 	userInvalidGen    [playstateGenBuckets]atomic.Uint64
 	userInvalidAllGen atomic.Uint64
 }
@@ -93,91 +109,44 @@ func NewIndex(cfg IndexConfig) *Index {
 	if cfg.MaxCachedUsers <= 0 {
 		cfg.MaxCachedUsers = DefaultMaxCachedUsers
 	}
-	perShardCap := max(1, (cfg.MaxCachedUsers+userOverlayShards-1)/userOverlayShards)
-	idx := &Index{
+	return &Index{
 		cfg:         cfg,
 		detailCache: newDetailCache(defaultDetailCacheCap),
-		deltaTTL:    defaultUserDeltaTTL,
-		nowFn:       time.Now,
-	}
-	for i := range idx.userShards {
-		idx.userShards[i] = userOverlayShard{
-			cap:     perShardCap,
-			users:   make(map[int64]*userEntry),
-			userLRU: list.New(),
-		}
-	}
-	return idx
-}
-
-func userOverlayShardIndex(userID int64) int {
-	h := uint64(userID)
-	h ^= h >> 33
-	h *= 0xff51afd7ed558ccd
-	h ^= h >> 33
-	h *= 0xc4ceb9fe1a85ec53
-	h ^= h >> 33
-	return int(h & (userOverlayShards - 1))
-}
-
-func (idx *Index) userShard(userID int64) *userOverlayShard {
-	return &idx.userShards[userOverlayShardIndex(userID)]
-}
-
-func (idx *Index) now() time.Time {
-	if idx.nowFn != nil {
-		return idx.nowFn()
-	}
-	return time.Now()
-}
-
-func (idx *Index) userDeltaTTL() time.Duration {
-	if idx.deltaTTL > 0 {
-		return idx.deltaTTL
-	}
-	return defaultUserDeltaTTL
-}
-
-func (u *userEntry) noteExpiry(at time.Time) {
-	if !at.IsZero() && (u.nextExpiry.IsZero() || at.Before(u.nextExpiry)) {
-		u.nextExpiry = at
 	}
 }
 
-// Avoid scanning all recent updates on every heartbeat. A refresh can leave
-// an early deadline, which costs one extra scan but never masks an expiry.
-func (idx *Index) pruneExpiredDeltasLocked(u *userEntry, now time.Time) {
-	if u == nil || len(u.deltas) == 0 || now.Before(u.nextExpiry) {
+// SetPlaystateOverlay attaches the authoritative LivePlaystateOverlay used for
+// all catalog Read-Your-Writes reads, invalidations, and Stats reporting.
+func (idx *Index) SetPlaystateOverlay(overlay LivePlaystateOverlay) {
+	if idx == nil {
 		return
 	}
-	u.nextExpiry = time.Time{}
-	for id, d := range u.deltas {
-		if !d.expiresAt.IsZero() && !now.Before(d.expiresAt) {
-			delete(u.deltas, id)
-		} else {
-			u.noteExpiry(d.expiresAt)
-		}
+	if overlay == nil {
+		idx.overlay.Store(nil)
+		return
 	}
+	idx.overlay.Store(&overlayHolder{ov: overlay})
 }
 
-// Stats returns live operational metrics for Index and DetailCache.
+func (idx *Index) playstateOverlay() LivePlaystateOverlay {
+	if idx == nil {
+		return nil
+	}
+	if h := idx.overlay.Load(); h != nil {
+		return h.ov
+	}
+	return nil
+}
+
+// Stats returns live operational metrics for the attached playstate overlay and DetailCache.
 func (idx *Index) Stats() IndexStats {
 	var st IndexStats
-
-	var cachedUsers int
-	var userBytes int64
-	for i := range idx.userShards {
-		sh := &idx.userShards[i]
-		sh.mu.Lock()
-		cachedUsers += len(sh.users)
-		for _, u := range sh.users {
-			userBytes += 128 + int64(len(u.deltas))*64
-		}
-		sh.mu.Unlock()
+	if idx == nil {
+		return st
 	}
-
-	st.CachedUsers = cachedUsers
-	st.UserStateBytes = userBytes
+	if ov := idx.playstateOverlay(); ov != nil {
+		st.CachedUsers, st.UserStateBytes = ov.Stats()
+	}
 	if idx.detailCache != nil {
 		st.DetailCacheBytes = idx.detailCache.EstimatedBytes()
 	}
@@ -185,156 +154,41 @@ func (idx *Index) Stats() IndexStats {
 	return st
 }
 
-// --- User State & Write-Through Read-Your-Writes Overlay ---
-
-func (idx *Index) ensureUserLocked(sh *userOverlayShard, userID int64) (*userEntry, bool) {
-	if u, ok := sh.users[userID]; ok {
-		sh.userLRU.MoveToFront(u.elem)
-		return u, false
-	}
-	u := &userEntry{
-		userID: userID,
-		deltas: make(map[int64]writeThroughDelta),
-	}
-	u.elem = sh.userLRU.PushFront(u)
-	sh.users[userID] = u
-	var delta int64 = 1
-	for len(sh.users) > sh.cap {
-		back := sh.userLRU.Back()
-		if back == nil {
-			break
-		}
-		old := back.Value.(*userEntry)
-		sh.userLRU.Remove(back)
-		delete(sh.users, old.userID)
-		delta--
-	}
-	if delta != 0 {
-		newTotal := idx.cachedUsers.Add(delta)
-		return u, newTotal > int64(idx.cfg.MaxCachedUsers)
-	}
-	return u, false
-}
-
-// evictGlobalOverflow enforces the global MaxCachedUsers bound when
-// cfg.MaxCachedUsers is smaller than or not evenly divisible by userOverlayShards.
-// Caller must not hold any shard mutex.
-func (idx *Index) evictGlobalOverflow(skipShard int) {
-	maxUsers := int64(idx.cfg.MaxCachedUsers)
-	for attempts := 0; attempts < userOverlayShards && idx.cachedUsers.Load() > maxUsers; attempts++ {
-		evicted := false
-		start := int(idx.evictCursor.Add(1)-1) & (userOverlayShards - 1)
-		for step := 0; step < userOverlayShards; step++ {
-			i := (start + step) & (userOverlayShards - 1)
-			if i == skipShard {
-				continue
-			}
-			sh := &idx.userShards[i]
-			sh.mu.Lock()
-			if idx.cachedUsers.Load() <= maxUsers {
-				sh.mu.Unlock()
-				return
-			}
-			if back := sh.userLRU.Back(); back != nil {
-				old := back.Value.(*userEntry)
-				sh.userLRU.Remove(back)
-				delete(sh.users, old.userID)
-				idx.cachedUsers.Add(-1)
-				evicted = true
-				sh.mu.Unlock()
-				break
-			}
-			sh.mu.Unlock()
-		}
-		if !evicted {
-			return
-		}
-	}
-}
-
-// ApplyUserStateDelta synchronously writes a full UserItemSummary for (userID, itemID),
-// preserving exact PlayCount and LastPlayedUnix values.
+// ApplyUserStateDelta writes a full UserItemSummary into the standalone fallback
+// overlay when no external LivePlaystateOverlay is attached (for isolated unit
+// tests) and advances userID's invalidation generation.
 func (idx *Index) ApplyUserStateDelta(userID, itemID int64, state UserItemSummary) {
-	if userID == 0 || itemID <= 0 {
+	if idx == nil || userID == 0 || itemID <= 0 {
 		return
 	}
-	now := idx.now()
-	shardIdx := userOverlayShardIndex(userID)
-	sh := &idx.userShards[shardIdx]
-	sh.mu.Lock()
-	u, overflow := idx.ensureUserLocked(sh, userID)
-	idx.pruneExpiredDeltasLocked(u, now)
-	expiresAt := now.Add(idx.userDeltaTTL())
-	u.noteExpiry(expiresAt)
-	u.deltas[itemID] = writeThroughDelta{
-		state:        state,
-		progressOnly: false,
-		expiresAt:    expiresAt,
+	if so := idx.ensureStandaloneOverlay(); so != nil {
+		so.applyState(userID, itemID, state)
 	}
-	sh.mu.Unlock()
 	idx.userInvalidGen[uint64(userID)&(playstateGenBuckets-1)].Add(1)
-	if overflow {
-		idx.evictGlobalOverflow(shardIdx)
-	}
 }
 
-// ApplyProgressDelta synchronously merges an incremental playback position update
-// without overwriting Watched, Favorite, or PlayCount. Stale deltas with an older
-// LastPlayedUnix than the current state are ignored.
+// ApplyProgressDelta merges an incremental playback position update into the
+// standalone fallback overlay when no external LivePlaystateOverlay is attached
+// (for isolated unit tests) and advances userID's invalidation generation.
 func (idx *Index) ApplyProgressDelta(userID, itemID, positionMS, lastPlayedUnix int64) {
-	if userID == 0 || itemID <= 0 {
+	if idx == nil || userID == 0 || itemID <= 0 {
 		return
 	}
-	now := idx.now()
-	shardIdx := userOverlayShardIndex(userID)
-	sh := &idx.userShards[shardIdx]
-	sh.mu.Lock()
-	u, overflow := idx.ensureUserLocked(sh, userID)
-	idx.pruneExpiredDeltasLocked(u, now)
-
-	expiresAt := now.Add(idx.userDeltaTTL())
-	if existing, ok := u.deltas[itemID]; ok {
-		if lastPlayedUnix > 0 && existing.state.LastPlayedUnix > lastPlayedUnix {
-			sh.mu.Unlock()
-			if overflow {
-				idx.evictGlobalOverflow(shardIdx)
-			}
-			return
-		}
-		existing.state.PositionMS = positionMS
-		if lastPlayedUnix > 0 || existing.state.LastPlayedUnix == 0 {
-			existing.state.LastPlayedUnix = lastPlayedUnix
-		}
-		existing.expiresAt = expiresAt
-		u.deltas[itemID] = existing
-	} else {
-		u.deltas[itemID] = writeThroughDelta{
-			state: UserItemSummary{
-				PositionMS:     positionMS,
-				LastPlayedUnix: lastPlayedUnix,
-			},
-			progressOnly: true,
-			expiresAt:    expiresAt,
-		}
+	if so := idx.ensureStandaloneOverlay(); so != nil {
+		so.applyProgress(userID, itemID, positionMS, lastPlayedUnix)
 	}
-	u.noteExpiry(expiresAt)
-	sh.mu.Unlock()
 	idx.userInvalidGen[uint64(userID)&(playstateGenBuckets-1)].Add(1)
-	if overflow {
-		idx.evictGlobalOverflow(shardIdx)
-	}
 }
 
-// InvalidateUser evicts cached write-through deltas for userID.
+// InvalidateUser evicts live playstate overlay entries for userID and advances
+// userID's cache-fencing generation.
 func (idx *Index) InvalidateUser(userID int64) {
-	sh := idx.userShard(userID)
-	sh.mu.Lock()
-	if u, ok := sh.users[userID]; ok {
-		sh.userLRU.Remove(u.elem)
-		delete(sh.users, userID)
-		idx.cachedUsers.Add(-1)
+	if idx == nil {
+		return
 	}
-	sh.mu.Unlock()
+	if ov := idx.playstateOverlay(); ov != nil {
+		ov.InvalidateUser(userID)
+	}
 	if userID == 0 {
 		idx.userInvalidAllGen.Add(1)
 	} else {
@@ -342,58 +196,168 @@ func (idx *Index) InvalidateUser(userID int64) {
 	}
 }
 
-// InvalidateAllUsers evicts all cached user playstate overlay entries.
+// InvalidateAllUsers evicts all live playstate overlay entries and advances the
+// global cache-fencing generation.
 func (idx *Index) InvalidateAllUsers() {
-	for i := range idx.userShards {
-		sh := &idx.userShards[i]
-		sh.mu.Lock()
-		if n := len(sh.users); n > 0 {
-			sh.users = make(map[int64]*userEntry)
-			sh.userLRU.Init()
-			idx.cachedUsers.Add(-int64(n))
-		}
-		sh.mu.Unlock()
+	if idx == nil {
+		return
+	}
+	if ov := idx.playstateOverlay(); ov != nil {
+		ov.InvalidateAllUsers()
 	}
 	idx.userInvalidAllGen.Add(1)
 }
 
-func (idx *Index) getWriteThroughDeltas(userID int64) map[int64]writeThroughDelta {
+func (idx *Index) getWriteThroughDeltas(userID int64) map[int64]PlaystateOverlayEntry {
+	if idx == nil || userID == 0 {
+		return nil
+	}
+	if ov := idx.playstateOverlay(); ov != nil {
+		return ov.RecentUserDeltas(userID)
+	}
+	return nil
+}
+
+func (idx *Index) ensureStandaloneOverlay() *standaloneOverlay {
+	if h := idx.overlay.Load(); h != nil {
+		if so, ok := h.ov.(*standaloneOverlay); ok {
+			return so
+		}
+		return nil
+	}
+	idx.fallbackMu.Lock()
+	defer idx.fallbackMu.Unlock()
+	if h := idx.overlay.Load(); h != nil {
+		if so, ok := h.ov.(*standaloneOverlay); ok {
+			return so
+		}
+		return nil
+	}
+	so := &standaloneOverlay{
+		users: make(map[int64]map[int64]PlaystateOverlayEntry),
+	}
+	idx.overlay.Store(&overlayHolder{ov: so})
+	return so
+}
+
+// standaloneOverlay is a minimal single-mutex LivePlaystateOverlay lazily
+// allocated only when isolated tests invoke ApplyPlaystate/ApplyProgressDelta
+// without wiring playstate.Service via SetPlaystateOverlay.
+type standaloneOverlay struct {
+	mu    sync.Mutex
+	users map[int64]map[int64]PlaystateOverlayEntry
+}
+
+func (o *standaloneOverlay) applyState(userID, itemID int64, state UserItemSummary) {
+	o.mu.Lock()
+	u := o.users[userID]
+	if u == nil {
+		u = make(map[int64]PlaystateOverlayEntry)
+		o.users[userID] = u
+	}
+	u[itemID] = PlaystateOverlayEntry{State: state, ProgressOnly: false}
+	o.mu.Unlock()
+}
+
+func (o *standaloneOverlay) applyProgress(userID, itemID, positionMS, lastPlayedUnix int64) {
+	o.mu.Lock()
+	u := o.users[userID]
+	if u == nil {
+		u = make(map[int64]PlaystateOverlayEntry)
+		o.users[userID] = u
+	}
+	if existing, ok := u[itemID]; ok {
+		if lastPlayedUnix > 0 && existing.State.LastPlayedUnix > lastPlayedUnix {
+			o.mu.Unlock()
+			return
+		}
+		existing.State.PositionMS = positionMS
+		if lastPlayedUnix > 0 || existing.State.LastPlayedUnix == 0 {
+			existing.State.LastPlayedUnix = lastPlayedUnix
+		}
+		u[itemID] = existing
+	} else {
+		u[itemID] = PlaystateOverlayEntry{
+			State:        UserItemSummary{PositionMS: positionMS, LastPlayedUnix: lastPlayedUnix},
+			ProgressOnly: true,
+		}
+	}
+	o.mu.Unlock()
+}
+
+func (o *standaloneOverlay) OverlayItem(userID, itemID int64, dst *UserItemSummary) bool {
+	if dst == nil || userID == 0 || itemID <= 0 {
+		return false
+	}
+	o.mu.Lock()
+	d, ok := o.users[userID][itemID]
+	o.mu.Unlock()
+	if !ok {
+		return false
+	}
+	if d.ProgressOnly {
+		if d.State.LastPlayedUnix >= dst.LastPlayedUnix || dst.LastPlayedUnix == 0 {
+			dst.PositionMS = d.State.PositionMS
+			dst.LastPlayedUnix = d.State.LastPlayedUnix
+			return true
+		}
+		return false
+	}
+	*dst = d.State
+	return true
+}
+
+func (o *standaloneOverlay) OverlayItems(userID int64, items []ItemSummary) {
+	if userID == 0 || len(items) == 0 {
+		return
+	}
+	o.mu.Lock()
+	deltas := o.users[userID]
+	if len(deltas) == 0 {
+		o.mu.Unlock()
+		return
+	}
+	for i := range items {
+		if d, ok := deltas[items[i].ID]; ok {
+			ApplyOverlayEntry(&items[i], d)
+		}
+	}
+	o.mu.Unlock()
+}
+
+func (o *standaloneOverlay) RecentUserDeltas(userID int64) map[int64]PlaystateOverlayEntry {
 	if userID == 0 {
 		return nil
 	}
-	sh := idx.userShard(userID)
-	sh.mu.Lock()
-	u := sh.users[userID]
-	if u == nil || len(u.deltas) == 0 {
-		sh.mu.Unlock()
+	o.mu.Lock()
+	deltas := o.users[userID]
+	if len(deltas) == 0 {
+		o.mu.Unlock()
 		return nil
 	}
-	now := idx.now()
-	idx.pruneExpiredDeltasLocked(u, now)
-	if len(u.deltas) == 0 {
-		sh.mu.Unlock()
-		return nil
-	}
-	cp := maps.Clone(u.deltas)
-	sh.mu.Unlock()
+	cp := maps.Clone(deltas)
+	o.mu.Unlock()
 	return cp
 }
 
-func applyWriteThroughDelta(it *ItemSummary, d writeThroughDelta) {
-	if d.progressOnly {
-		if d.state.LastPlayedUnix >= it.UserState.LastPlayedUnix || it.UserState.LastPlayedUnix == 0 {
-			it.UserState.PositionMS = d.state.PositionMS
-			it.UserState.LastPlayedUnix = d.state.LastPlayedUnix
-		}
-		return
+func (o *standaloneOverlay) InvalidateUser(userID int64) {
+	o.mu.Lock()
+	delete(o.users, userID)
+	o.mu.Unlock()
+}
+
+func (o *standaloneOverlay) InvalidateAllUsers() {
+	o.mu.Lock()
+	clear(o.users)
+	o.mu.Unlock()
+}
+
+func (o *standaloneOverlay) Stats() (cachedUsers int, approxBytes int64) {
+	o.mu.Lock()
+	cachedUsers = len(o.users)
+	for _, deltas := range o.users {
+		approxBytes += 128 + int64(len(deltas))*64
 	}
-	st := d.state
-	if it.Kind.IsContainer() {
-		st.UnplayedCount = it.UserState.UnplayedCount
-		st.PlayedPercent = it.UserState.PlayedPercent
-		if it.UserState.Watched {
-			st.Watched = true
-		}
-	}
-	it.UserState = st
+	o.mu.Unlock()
+	return cachedUsers, approxBytes
 }

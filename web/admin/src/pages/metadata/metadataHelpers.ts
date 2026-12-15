@@ -19,7 +19,6 @@ export const ITEM_KINDS: ReadonlyArray<CanonicalKind> = [
 
 export const CODEC_FORMATS: ReadonlyArray<{ id: MetadataFormat; label: string; ext: string }> = [
   { id: 'emby_nfo', label: 'NFO XML Codec (emby_nfo)', ext: '.nfo' },
-  { id: 'plex', label: 'Plex Metadata Codec (plex)', ext: '.plex.json' },
 ];
 
 export type MetadataWorkspaceTab = 'details' | 'match' | 'versions' | 'codec';
@@ -31,7 +30,7 @@ export const METADATA_WORKSPACE_TABS: ReadonlyArray<{
   { id: 'details', label: 'Details' },
   { id: 'match', label: 'Match & Scrape' },
   { id: 'versions', label: 'Versions & Graph' },
-  { id: 'codec', label: 'Import / Export' },
+  { id: 'codec', label: 'Import' },
 ];
 
 export const INSTANT_SEARCH_MIN_CHARS = 2;

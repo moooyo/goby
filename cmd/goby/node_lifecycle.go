@@ -58,9 +58,9 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 		return nil, fmt.Errorf("goby-next: migrate postgres schema: %w", err)
 	}
 
-	blobStore, err := blob.BuildStore(blob.StoreConfig{
+	customBlobs, derivedBlobs, _, err := blob.BuildStores(blob.StoreConfig{
 		BlobDir: cfg.BlobDir,
-	})
+	}, pools.Foreground)
 	if err != nil {
 		return nil, fmt.Errorf("goby-next: %w", err)
 	}
@@ -84,7 +84,8 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 	deps := Dependencies{
 		Logger:            logger,
 		Pools:             pools,
-		Blobs:             blobStore,
+		CustomBlobs:       customBlobs,
+		Blobs:             derivedBlobs,
 		IdentityRepo:      identity.NewPGRepositoryWithMaintenance(pools.Foreground, pools.Background),
 		IdentityOpts:      []identity.Option{identity.WithRequireAuthGen(true)},
 		CatalogRepo:       catalog.NewPGRepository(pools.Foreground),

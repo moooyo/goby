@@ -76,7 +76,7 @@ func (a *Adapter) handleVideoSubtitle(w http.ResponseWriter, r *http.Request) {
 			writeEmbyError(w, http.StatusUnauthorized, "invalid or expired token")
 			return
 		}
-		detail, err := a.catalog.GetDetail(r.Context(), userAccessFromUser(p.User), itemID)
+		detail, err := a.catalog.GetDetailStatic(r.Context(), userAccessFromUser(p.User), itemID)
 		if err != nil {
 			writeCatalogError(w, err)
 			return
@@ -110,7 +110,7 @@ func (a *Adapter) handleVideoSubtitle(w http.ResponseWriter, r *http.Request) {
 
 		// Resolve subtitle blobKey and verify the object-bound HMAC + revocation
 		// cache BEFORE touching identity.GetUser.
-		detail, err := a.catalog.GetDetail(r.Context(), catalog.UserAccess{AllLibraries: true}, itemID)
+		detail, err := a.catalog.GetDetailStatic(r.Context(), catalog.UserAccess{AllLibraries: true}, itemID)
 		if err != nil {
 			writeEmbyError(w, http.StatusUnauthorized, "invalid or expired ticket")
 			return

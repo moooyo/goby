@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -43,6 +44,7 @@ type Dependencies struct {
 	Now    func() time.Time
 
 	Pools        *pg.Pools
+	CustomBlobs  blob.Store
 	Blobs        blob.Store
 	Segments     segcache.Store
 	TicketSigner *ticket.Signer
@@ -52,6 +54,7 @@ type Dependencies struct {
 	CatalogRepo       catalog.Repository
 	SearchCatalogRepo catalog.SearchStore
 	CollectionsRepo   collections.Repository
+	CuratorStore      apiv1.CuratorStore
 	PlaystateStore    playstate.Store
 	MetadataRepo      metadata.Repository
 	IngestRepo        ingest.Repository
@@ -86,7 +89,9 @@ type Node struct {
 	ownsPools    bool
 	ownedStorage *storage.BackendRegistry
 
+	customBlobs   blob.Store
 	blobs         blob.Store
+	readBlobs     blob.Store
 	segments      segcache.Store
 	segStack      *segcache.Stack
 	ticketSigner  *ticket.Signer
@@ -109,9 +114,6 @@ type Node struct {
 	embyAdapter *emby.Adapter
 
 	primaryHandler http.Handler
-
-	hasBlobGC      bool
-	blobGCInterval time.Duration
 
 	mu         sync.Mutex
 	started    bool
@@ -150,9 +152,9 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		}
 	}()
 
-	blobs := deps.Blobs
-	if blobs == nil {
-		blobs = blob.NewMemoryStore()
+	customBlobs, derivedBlobs, readBlobs, err := resolveNodeBlobs(cfg, deps)
+	if err != nil {
+		return nil, fmt.Errorf("goby-next: %w", err)
 	}
 
 	signer := deps.TicketSigner
@@ -237,28 +239,19 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		psCfg.RetentionDays = cfg.RetentionDays
 	}
 	playstateSvc := playstate.NewService(psStore, psCfg)
+	catalogSvc.SetPlaystateOverlay(newPlaystateOverlayAdapter(playstateSvc))
 	playstateSvc.OnDelta(func(st playstate.ItemState) {
-		if st.PartialProgress {
-			catalogSvc.ApplyProgressDelta(st.UserID, st.ItemID, st.PositionMS, st.LastPlayedUnix)
-			return
-		}
-		catalogSvc.ApplyPlaystate(st.UserID, st.ItemID, catalog.UserItemSummary{
-			Watched:        st.Watched,
-			PositionMS:     st.PositionMS,
-			PlayCount:      st.PlayCount,
-			Favorite:       st.Favorite,
-			LastPlayedUnix: st.LastPlayedUnix,
-		})
+		catalogSvc.BumpUserPlaystateGen(st.UserID)
 	})
 	playstateSvc.OnProgressDelta(func(delta playstate.ProgressDelta) {
-		catalogSvc.ApplyProgressDelta(delta.UserID, delta.ItemID, delta.PositionMS, delta.LastPlayedUnix)
+		catalogSvc.BumpUserPlaystateGen(delta.UserID)
 	})
 
 	metaRepo := deps.MetadataRepo
 	if metaRepo == nil {
 		metaRepo = metadata.NewMemoryRepository()
 	}
-	metadataSvc := metadata.NewService(metaRepo, blobs, metadata.WithCatalogDeltaHook(func(evCtx context.Context, ev metadata.CatalogDeltaEvent) {
+	metadataSvc := metadata.NewService(metaRepo, customBlobs, metadata.WithCatalogDeltaHook(func(evCtx context.Context, ev metadata.CatalogDeltaEvent) {
 		projector.NotifyCatalogChanged(evCtx, catalog.CatalogDelta{
 			LibraryID: ev.LibraryID,
 			ItemIDs:   []int64{ev.ItemID},
@@ -323,7 +316,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 
 	transcodeAdapter := mediaplane.NewTranscodeAdapter(mediaplane.TranscodeAdapterConfig{
 		Scheduler:   scheduler,
-		Blobs:       blobs,
+		Blobs:       readBlobs,
 		SharedFonts: sharedFonts,
 		Now:         nowFn,
 		Logger:      logger,
@@ -384,12 +377,12 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		Revocations:                     identitySvc.RevocationCache(),
 		Assets:                          deps.AssetResolver,
 		Segments:                        segments,
-		Blobs:                           blobs,
+		Blobs:                           readBlobs,
 		SharedFonts:                     sharedFonts,
 		Transcoder:                      transcodeAdapter,
 		GridDurationMS:                  cfg.TranscodeGridMS,
 		OnIndexMiss: handlers.OnIndexMiss(handlers.Deps{
-			Runner: jobsRunner, Logger: logger, NodeID: cfg.NodeID, Blobs: blobs, MediaIndexStore: deps.MediaIndexStore,
+			Runner: jobsRunner, Logger: logger, NodeID: cfg.NodeID, Blobs: derivedBlobs, MediaIndexStore: deps.MediaIndexStore,
 			AssetResolver: deps.AssetResolver, Catalog: catalogSvc, Notifier: projector,
 		}),
 		Now: nowFn,
@@ -423,9 +416,13 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	loginRLCfg.Now = nowFn
 	loginLimiter := identity.NewLoginRateLimiter(loginRLCfg)
 
+	curatorStore := deps.CuratorStore
+	if curatorStore == nil && deps.Pools != nil && deps.Pools.Foreground != nil {
+		curatorStore = catalog.NewPGRepository(deps.Pools.Foreground)
+	}
 	var mediaCurator apiv1.MediaCurator
-	if deps.Pools != nil && deps.Pools.Foreground != nil {
-		mediaCurator = apiv1.NewMediaCurator(catalog.NewPGRepository(deps.Pools.Foreground), blobs, catalogSvc, projector)
+	if curatorStore != nil {
+		mediaCurator = apiv1.NewMediaCurator(curatorStore, customBlobs, catalogSvc, projector)
 	}
 
 	apiV1Handler = apiv1.NewHandler(apiv1.Config{
@@ -525,7 +522,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 
 	pCfg := media.PipelinesConfig{
 		Logger:         logger,
-		Blobs:          blobs,
+		Blobs:          derivedBlobs,
 		BGPool:         helperRT.BackgroundCPUPool,
 		Prober:         mediaProber,
 		ProbeRepo:      probeRepo,
@@ -546,7 +543,9 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		cfg:            cfg,
 		logger:         logger,
 		pools:          deps.Pools,
-		blobs:          blobs,
+		customBlobs:    customBlobs,
+		blobs:          derivedBlobs,
+		readBlobs:      readBlobs,
 		segments:       segments,
 		segStack:       segStack,
 		ticketSigner:   signer,
@@ -595,7 +594,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		Scanner:               scanner,
 		Catalog:               catalogSvc,
 		Metadata:              metadataSvc,
-		Blobs:                 blobs,
+		Blobs:                 derivedBlobs,
 		Notifier:              projector,
 		AssetResolver:         deps.AssetResolver,
 		IndexBuilder:          bgIndexBuilder,
@@ -609,6 +608,35 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 
 	ok = true
 	return n, nil
+}
+
+func resolveNodeBlobs(cfg Config, deps Dependencies) (custom, derived, reader blob.Store, err error) {
+	derived = deps.Blobs
+	if deps.CustomBlobs != nil {
+		if derived == nil {
+			derived = blob.NewMemoryStore()
+		}
+		custom = deps.CustomBlobs
+		return custom, derived, blob.NewLayeredStore(custom, derived), nil
+	}
+	if deps.Pools != nil && deps.Pools.Foreground != nil {
+		if derived == nil {
+			if strings.TrimSpace(cfg.BlobDir) != "" {
+				derived, err = blob.BuildStore(blob.StoreConfig{BlobDir: cfg.BlobDir})
+				if err != nil {
+					return nil, nil, nil, err
+				}
+			} else {
+				derived = blob.NewMemoryStore()
+			}
+		}
+		custom = blob.NewPGCustomBlobStore(deps.Pools.Foreground)
+		return custom, derived, blob.NewLayeredStore(custom, derived), nil
+	}
+	if derived == nil {
+		derived = blob.NewMemoryStore()
+	}
+	return derived, derived, derived, nil
 }
 
 func buildPGAdminProviders(
@@ -707,4 +735,103 @@ func (n *Node) WarmPoolStats() *gpupool.Stats {
 	}
 	st := n.warmPool.Stats()
 	return &st
+}
+
+// playstateCatalogOverlay adapts *playstate.Service to catalog.LivePlaystateOverlay
+// so catalog reads directly from playstate's authoritative 64-shard in-memory
+// overlay with zero duplicate writes and zero package coupling.
+type playstateCatalogOverlay struct {
+	svc *playstate.Service
+}
+
+var _ catalog.LivePlaystateOverlay = (*playstateCatalogOverlay)(nil)
+
+func newPlaystateOverlayAdapter(svc *playstate.Service) *playstateCatalogOverlay {
+	return &playstateCatalogOverlay{svc: svc}
+}
+
+func catalogItemID(it *catalog.ItemSummary) int64 { return it.ID }
+
+func toCatalogOverlayEntry(e playstate.OverlayEntry) catalog.PlaystateOverlayEntry {
+	return catalog.PlaystateOverlayEntry{
+		State: catalog.UserItemSummary{
+			Watched:        e.State.Watched,
+			PositionMS:     e.State.PositionMS,
+			PlayCount:      e.State.PlayCount,
+			Favorite:       e.State.Favorite,
+			LastPlayedUnix: e.State.LastPlayedUnix,
+		},
+		ProgressOnly: e.ProgressOnly,
+	}
+}
+
+func applyCatalogOverlayItem(it *catalog.ItemSummary, e playstate.OverlayEntry) {
+	catalog.ApplyOverlayEntry(it, toCatalogOverlayEntry(e))
+}
+
+func (a *playstateCatalogOverlay) OverlayItem(userID, itemID int64, dst *catalog.UserItemSummary) bool {
+	if a == nil || a.svc == nil || dst == nil {
+		return false
+	}
+	entry, ok := a.svc.LookupOverlay(userID, itemID)
+	if !ok {
+		return false
+	}
+	if entry.ProgressOnly {
+		if entry.State.LastPlayedUnix >= dst.LastPlayedUnix || dst.LastPlayedUnix == 0 {
+			dst.PositionMS = entry.State.PositionMS
+			dst.LastPlayedUnix = entry.State.LastPlayedUnix
+			return true
+		}
+		return false
+	}
+	*dst = catalog.UserItemSummary{
+		Watched:        entry.State.Watched,
+		PositionMS:     entry.State.PositionMS,
+		PlayCount:      entry.State.PlayCount,
+		Favorite:       entry.State.Favorite,
+		LastPlayedUnix: entry.State.LastPlayedUnix,
+	}
+	return true
+}
+
+func (a *playstateCatalogOverlay) OverlayItems(userID int64, items []catalog.ItemSummary) {
+	if a == nil || a.svc == nil {
+		return
+	}
+	playstate.OverlaySlice(a.svc, userID, items, catalogItemID, applyCatalogOverlayItem)
+}
+
+func (a *playstateCatalogOverlay) RecentUserDeltas(userID int64) map[int64]catalog.PlaystateOverlayEntry {
+	if a == nil || a.svc == nil {
+		return nil
+	}
+	raw := a.svc.RecentUserDeltas(userID)
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make(map[int64]catalog.PlaystateOverlayEntry, len(raw))
+	for id, e := range raw {
+		out[id] = toCatalogOverlayEntry(e)
+	}
+	return out
+}
+
+func (a *playstateCatalogOverlay) InvalidateUser(userID int64) {
+	if a != nil && a.svc != nil {
+		a.svc.InvalidateUserOverlay(userID)
+	}
+}
+
+func (a *playstateCatalogOverlay) InvalidateAllUsers() {
+	if a != nil && a.svc != nil {
+		a.svc.InvalidateAllUserOverlays()
+	}
+}
+
+func (a *playstateCatalogOverlay) Stats() (int, int64) {
+	if a == nil || a.svc == nil {
+		return 0, 0
+	}
+	return a.svc.OverlayStats()
 }
