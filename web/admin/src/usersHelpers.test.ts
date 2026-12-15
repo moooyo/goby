@@ -7,10 +7,12 @@ import {
   hasActiveUserFilters,
   initialUsersPaginationState,
   parseCsvStrings,
+  parseManualSessionId,
   ratingPresetValue,
   retreatUsersPage,
   toggleLibraryId,
   userToPolicyDraft,
+  validateResetPassword,
 } from './pages/users/usersHelpers.ts';
 
 test('userToPolicyDraft maps AdminUser fields and library restriction mode accurately', () => {
@@ -106,4 +108,23 @@ test('Users cursor pagination helpers track forward/backward navigation and filt
   assert.equal(hasActiveUserFilters('ali', '', ''), true);
   assert.equal(hasActiveUserFilters('', 'admin', ''), true);
   assert.equal(hasActiveUserFilters('', '', 'disabled'), true);
+});
+
+test('parseManualSessionId and validateResetPassword validate user management inputs', () => {
+  assert.equal(parseManualSessionId('42'), 42);
+  assert.equal(parseManualSessionId('  109 '), 109);
+  assert.equal(parseManualSessionId('0'), null);
+  assert.equal(parseManualSessionId('-5'), null);
+  assert.equal(parseManualSessionId('12abc'), null);
+  assert.equal(parseManualSessionId(''), null);
+
+  assert.equal(
+    validateResetPassword('short', 'short'),
+    'New password must be at least 8 characters.',
+  );
+  assert.equal(
+    validateResetPassword('longpassword', 'differentpass'),
+    'Password confirmation does not match.',
+  );
+  assert.equal(validateResetPassword('longpassword', 'longpassword'), null);
 });

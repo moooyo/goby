@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { AdminApiError, mbpsInputToBps } from '../../api/adminClient';
 import type {
@@ -16,9 +16,10 @@ export interface UserCreatePanelProps {
   client: AdminClient;
   libraries: LibrarySummary[];
   librariesError: string | null;
+  focusNonce?: number;
   onUserCreated: (user: AdminUser) => void;
-  onError: (message: string | null, toast?: boolean) => void;
-  onClearNotice: () => void;
+  onError: (message: string) => void;
+  onClose?: () => void;
   onUnauthorized: () => void;
 }
 
@@ -26,9 +27,10 @@ export function UserCreatePanel({
   client,
   libraries,
   librariesError,
+  focusNonce = 0,
   onUserCreated,
   onError,
-  onClearNotice,
+  onClose,
   onUnauthorized,
 }: UserCreatePanelProps) {
   const [newUsername, setNewUsername] = useState('');
@@ -43,24 +45,33 @@ export function UserCreatePanel({
   const [newLibraryAccessMode, setNewLibraryAccessMode] = useState<LibraryAccessMode>('all');
   const [newAllowedLibraryIds, setNewAllowedLibraryIds] = useState<number[]>([]);
   const [creating, setCreating] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+  const usernameInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (focusNonce > 0) {
+      usernameInputRef.current?.focus({ preventScroll: true });
+    }
+  }, [focusNonce]);
 
   async function handleCreateUser(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    onError(null);
-    onClearNotice();
+    setFormError(null);
 
     const maxBitrate = mbpsInputToBps(newMaxBitrateMbps);
     const maxSessions = Number.parseInt(newMaxActiveSessions.trim() || '0', 10);
     if (maxBitrate === null) {
-      onError('Max bitrate (Mbps) must be a valid non-negative number (or blank for unlimited).');
+      setFormError(
+        'Max bitrate (Mbps) must be a valid non-negative number (or blank for unlimited).',
+      );
       return;
     }
     if (!Number.isFinite(maxSessions) || maxSessions < 0) {
-      onError('Max active sessions must be a non-negative integer.');
+      setFormError('Max active sessions must be a non-negative integer.');
       return;
     }
     if (newLibraryAccessMode === 'restricted' && newAllowedLibraryIds.length === 0) {
-      onError(
+      setFormError(
         'Select at least one library when restricting library access, or choose "All libraries (unrestricted)".',
       );
       return;
@@ -81,7 +92,7 @@ export function UserCreatePanel({
     if (newMaxParentalRating.trim() !== '') {
       const parsedRating = Number.parseInt(newMaxParentalRating.trim(), 10);
       if (!Number.isFinite(parsedRating) || parsedRating < 0) {
-        onError('Max parental rating must be a non-negative integer.');
+        setFormError('Max parental rating must be a non-negative integer.');
         return;
       }
       req.max_parental_rating = parsedRating;
@@ -104,14 +115,14 @@ export function UserCreatePanel({
         return;
       }
       const msg = err instanceof Error ? err.message : 'Failed to create user.';
-      onError(msg, true);
+      onError(msg);
     } finally {
       setCreating(false);
     }
   }
 
   return (
-    <div className="panel">
+    <div className="panel panel-highlight">
       <div className="panel-header">
         <div>
           <h2 className="panel-title">Create Managed User</h2>
@@ -119,12 +130,24 @@ export function UserCreatePanel({
             <code>POST /admin/v1/users</code>
           </p>
         </div>
+        {onClose && (
+          <button type="button" className="btn btn-ghost btn-sm" onClick={onClose}>
+            Close
+          </button>
+        )}
       </div>
+
+      {formError && (
+        <div className="alert alert-err" role="alert">
+          {formError}
+        </div>
+      )}
 
       <form className="form-grid" onSubmit={handleCreateUser}>
         <div className="field">
           <label htmlFor="create-username">Username</label>
           <input
+            ref={usernameInputRef}
             id="create-username"
             type="text"
             value={newUsername}
@@ -236,6 +259,11 @@ export function UserCreatePanel({
           >
             {creating ? 'Creating...' : 'Create User'}
           </button>
+          {onClose && (
+            <button type="button" className="btn btn-ghost" onClick={onClose} disabled={creating}>
+              Cancel
+            </button>
+          )}
         </div>
       </form>
     </div>
