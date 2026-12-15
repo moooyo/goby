@@ -319,10 +319,10 @@ func (s *Service) applyWriteThroughWatchedSet(userID int64, base []int64) []int6
 		set[id] = struct{}{}
 	}
 	for id, d := range deltas {
-		if d.progressOnly {
+		if d.ProgressOnly {
 			continue
 		}
-		if d.state.Watched {
+		if d.State.Watched {
 			set[id] = struct{}{}
 		} else {
 			delete(set, id)
@@ -345,10 +345,10 @@ func (s *Service) applyWriteThroughFavoriteSet(userID int64, base []int64) []int
 		set[id] = struct{}{}
 	}
 	for id, d := range deltas {
-		if d.progressOnly {
+		if d.ProgressOnly {
 			continue
 		}
-		if d.state.Favorite {
+		if d.State.Favorite {
 			set[id] = struct{}{}
 		} else {
 			delete(set, id)

@@ -237,21 +237,12 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		psCfg.RetentionDays = cfg.RetentionDays
 	}
 	playstateSvc := playstate.NewService(psStore, psCfg)
+	catalogSvc.SetPlaystateOverlay(newPlaystateOverlayAdapter(playstateSvc))
 	playstateSvc.OnDelta(func(st playstate.ItemState) {
-		if st.PartialProgress {
-			catalogSvc.ApplyProgressDelta(st.UserID, st.ItemID, st.PositionMS, st.LastPlayedUnix)
-			return
-		}
-		catalogSvc.ApplyPlaystate(st.UserID, st.ItemID, catalog.UserItemSummary{
-			Watched:        st.Watched,
-			PositionMS:     st.PositionMS,
-			PlayCount:      st.PlayCount,
-			Favorite:       st.Favorite,
-			LastPlayedUnix: st.LastPlayedUnix,
-		})
+		catalogSvc.BumpUserPlaystateGen(st.UserID)
 	})
 	playstateSvc.OnProgressDelta(func(delta playstate.ProgressDelta) {
-		catalogSvc.ApplyProgressDelta(delta.UserID, delta.ItemID, delta.PositionMS, delta.LastPlayedUnix)
+		catalogSvc.BumpUserPlaystateGen(delta.UserID)
 	})
 
 	metaRepo := deps.MetadataRepo
@@ -707,4 +698,103 @@ func (n *Node) WarmPoolStats() *gpupool.Stats {
 	}
 	st := n.warmPool.Stats()
 	return &st
+}
+
+// playstateCatalogOverlay adapts *playstate.Service to catalog.LivePlaystateOverlay
+// so catalog reads directly from playstate's authoritative 64-shard in-memory
+// overlay with zero duplicate writes and zero package coupling.
+type playstateCatalogOverlay struct {
+	svc *playstate.Service
+}
+
+var _ catalog.LivePlaystateOverlay = (*playstateCatalogOverlay)(nil)
+
+func newPlaystateOverlayAdapter(svc *playstate.Service) *playstateCatalogOverlay {
+	return &playstateCatalogOverlay{svc: svc}
+}
+
+func catalogItemID(it *catalog.ItemSummary) int64 { return it.ID }
+
+func toCatalogOverlayEntry(e playstate.OverlayEntry) catalog.PlaystateOverlayEntry {
+	return catalog.PlaystateOverlayEntry{
+		State: catalog.UserItemSummary{
+			Watched:        e.State.Watched,
+			PositionMS:     e.State.PositionMS,
+			PlayCount:      e.State.PlayCount,
+			Favorite:       e.State.Favorite,
+			LastPlayedUnix: e.State.LastPlayedUnix,
+		},
+		ProgressOnly: e.ProgressOnly,
+	}
+}
+
+func applyCatalogOverlayItem(it *catalog.ItemSummary, e playstate.OverlayEntry) {
+	catalog.ApplyOverlayEntry(it, toCatalogOverlayEntry(e))
+}
+
+func (a *playstateCatalogOverlay) OverlayItem(userID, itemID int64, dst *catalog.UserItemSummary) bool {
+	if a == nil || a.svc == nil || dst == nil {
+		return false
+	}
+	entry, ok := a.svc.LookupOverlay(userID, itemID)
+	if !ok {
+		return false
+	}
+	if entry.ProgressOnly {
+		if entry.State.LastPlayedUnix >= dst.LastPlayedUnix || dst.LastPlayedUnix == 0 {
+			dst.PositionMS = entry.State.PositionMS
+			dst.LastPlayedUnix = entry.State.LastPlayedUnix
+			return true
+		}
+		return false
+	}
+	*dst = catalog.UserItemSummary{
+		Watched:        entry.State.Watched,
+		PositionMS:     entry.State.PositionMS,
+		PlayCount:      entry.State.PlayCount,
+		Favorite:       entry.State.Favorite,
+		LastPlayedUnix: entry.State.LastPlayedUnix,
+	}
+	return true
+}
+
+func (a *playstateCatalogOverlay) OverlayItems(userID int64, items []catalog.ItemSummary) {
+	if a == nil || a.svc == nil {
+		return
+	}
+	playstate.OverlaySlice(a.svc, userID, items, catalogItemID, applyCatalogOverlayItem)
+}
+
+func (a *playstateCatalogOverlay) RecentUserDeltas(userID int64) map[int64]catalog.PlaystateOverlayEntry {
+	if a == nil || a.svc == nil {
+		return nil
+	}
+	raw := a.svc.RecentUserDeltas(userID)
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make(map[int64]catalog.PlaystateOverlayEntry, len(raw))
+	for id, e := range raw {
+		out[id] = toCatalogOverlayEntry(e)
+	}
+	return out
+}
+
+func (a *playstateCatalogOverlay) InvalidateUser(userID int64) {
+	if a != nil && a.svc != nil {
+		a.svc.InvalidateUserOverlay(userID)
+	}
+}
+
+func (a *playstateCatalogOverlay) InvalidateAllUsers() {
+	if a != nil && a.svc != nil {
+		a.svc.InvalidateAllUserOverlays()
+	}
+}
+
+func (a *playstateCatalogOverlay) Stats() (int, int64) {
+	if a == nil || a.svc == nil {
+		return 0, 0
+	}
+	return a.svc.OverlayStats()
 }
