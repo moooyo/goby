@@ -107,6 +107,20 @@ struct AVBufferRef *goby_pl_cuda_create_output_frames(
 );
 
 /*
+ * Allocates a native Vulkan Video AVHWFramesContext output surface pool
+ * (`AV_PIX_FMT_VULKAN`, `sw_format` = `NV12` or `P010LE`, `initial_pool_size = pool_size`)
+ * for zero-copy `libplacebo` -> `h264_vulkan`/`hevc_vulkan`/`av1_vulkan` encoding.
+ * Returns a newly allocated AVBufferRef owned by the caller, or NULL on error.
+ */
+struct AVBufferRef *goby_pl_vulkan_create_output_frames(
+    struct AVBufferRef *vk_dev_ref,
+    int sw_pix_fmt,
+    int width,
+    int height,
+    int pool_size
+);
+
+/*
  * Exports a VA-API AVFrame via `vaExportSurfaceHandle` (DRM_PRIME_2, separate
  * layers) and imports each plane into a `pl_tex` (`PL_HANDLE_DMA_BUF`).
  * Closes all exported DMA-BUF FDs on both success and error paths.

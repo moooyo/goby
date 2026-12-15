@@ -159,12 +159,13 @@ impl PersistentHwState {
                     None
                 }
             }
+            goby_placebo::OutputPoolKind::Vulkan => self.vulkan_ctx.as_ref(),
         }
     }
 
-    /// Reuses or allocates a typed `OutputSurfacePool` (Software, VA-API, or CUDA)
-    /// matching `key`. Returns `Ok(Some(frames_ref))` for hardware pools and
-    /// `Ok(None)` for software pools.
+    /// Reuses or allocates a typed `OutputSurfacePool` (Software, VA-API, CUDA,
+    /// or native Vulkan Video) matching `key`. Returns `Ok(Some(frames_ref))`
+    /// for hardware pools and `Ok(None)` for software pools.
     pub fn ensure_placebo_output_pool(
         &self,
         key: goby_placebo::OutputPoolKey,
@@ -183,6 +184,12 @@ impl PersistentHwState {
                 self.output_pool_device_ref(goby_placebo::OutputPoolKind::Cuda)
                     .ok_or_else(|| {
                         "no CUDA device context available for placebo output pool".to_string()
+                    })?,
+            ),
+            goby_placebo::OutputPoolKind::Vulkan => Some(
+                self.output_pool_device_ref(goby_placebo::OutputPoolKind::Vulkan)
+                    .ok_or_else(|| {
+                        "no Vulkan device context available for placebo output pool".to_string()
                     })?,
             ),
         };
@@ -227,6 +234,13 @@ impl PersistentHwState {
             )?,
             goby_placebo::OutputPoolKind::Cuda => goby_placebo::OutputSurfacePool::new_cuda(
                 expected_dev.expect("cuda device validated above"),
+                key.sw_format,
+                key.width,
+                key.height,
+                pool_size,
+            )?,
+            goby_placebo::OutputPoolKind::Vulkan => goby_placebo::OutputSurfacePool::new_vulkan(
+                expected_dev.expect("vulkan device validated above"),
                 key.sw_format,
                 key.width,
                 key.height,
@@ -1060,6 +1074,9 @@ fn hw_encoder_name(backend: &str, codec: &str) -> Option<&'static str> {
         ("qsv", "av1") => Some("av1_qsv"),
         ("videotoolbox", "h264") => Some("h264_videotoolbox"),
         ("videotoolbox", "hevc") => Some("hevc_videotoolbox"),
+        ("vulkan", "h264") => Some("h264_vulkan"),
+        ("vulkan", "hevc") => Some("hevc_vulkan"),
+        ("vulkan", "av1") => Some("av1_vulkan"),
         _ => None,
     }
 }
@@ -1104,12 +1121,16 @@ fn micro_probe_hw_encoder_with_opt(
         let hw_pix_fmt = match hw.hw_device_type {
             ffi::AV_HWDEVICE_TYPE_VAAPI => ffi::AV_PIX_FMT_VAAPI,
             ffi::AV_HWDEVICE_TYPE_QSV => ffi::AV_PIX_FMT_QSV,
+            ffi::AV_HWDEVICE_TYPE_VULKAN => ffi::AV_PIX_FMT_VULKAN,
             _ => sw_fmt,
         };
         (*ctx).pix_fmt = hw_pix_fmt;
 
         let mut frames_ok = true;
-        if hw_pix_fmt == ffi::AV_PIX_FMT_VAAPI || hw_pix_fmt == ffi::AV_PIX_FMT_QSV {
+        if hw_pix_fmt == ffi::AV_PIX_FMT_VAAPI
+            || hw_pix_fmt == ffi::AV_PIX_FMT_QSV
+            || hw_pix_fmt == ffi::AV_PIX_FMT_VULKAN
+        {
             if let Some(ref dev) = hw.hw_device_ctx {
                 let mut fref = ffi::av_hwframe_ctx_alloc(dev.as_ptr());
                 if fref.is_null() {

@@ -1248,6 +1248,46 @@ struct AVBufferRef *goby_pl_cuda_create_output_frames(
     return frames_ref;
 }
 
+struct AVBufferRef *goby_pl_vulkan_create_output_frames(
+    struct AVBufferRef *vk_dev_ref,
+    int sw_pix_fmt,
+    int width,
+    int height,
+    int pool_size
+) {
+#if defined(PL_HAVE_VULKAN) && PL_HAVE_VULKAN
+    if (!vk_dev_ref || width <= 0 || height <= 0) {
+        return NULL;
+    }
+    AVBufferRef *frames_ref = av_hwframe_ctx_alloc(vk_dev_ref);
+    if (!frames_ref) {
+        return NULL;
+    }
+    AVHWFramesContext *fc = (AVHWFramesContext *)frames_ref->data;
+    fc->format = AV_PIX_FMT_VULKAN;
+    fc->sw_format = (enum AVPixelFormat)sw_pix_fmt;
+    fc->width = width;
+    fc->height = height;
+    fc->initial_pool_size = (pool_size > 0) ? pool_size : 16;
+
+    /* Leave AVVulkanFramesContext.usage at 0 so FFmpeg's hwcontext_vulkan
+     * selects the full driver-supported image usage mask (SAMPLED | STORAGE |
+     * TRANSFER_SRC | TRANSFER_DST | VIDEO_ENCODE_SRC_BIT_KHR when available). */
+    if (av_hwframe_ctx_init(frames_ref) < 0) {
+        av_buffer_unref(&frames_ref);
+        return NULL;
+    }
+    return frames_ref;
+#else
+    (void)vk_dev_ref;
+    (void)sw_pix_fmt;
+    (void)width;
+    (void)height;
+    (void)pool_size;
+    return NULL;
+#endif
+}
+
 static void goby_pl_init_render_params(
     struct pl_render_params *render_params,
     struct pl_color_map_params *color_map,

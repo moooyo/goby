@@ -640,7 +640,10 @@ func HelperSupportsJob(payload helperwire.JobStartPayload, hw ffmpeg.HardwareMat
 		isDV := hdr == "dolbyvision" || hdr == "dolby_vision" || hdr == "dovi" || hdr == "dv"
 		preserveHDR := payload.PreserveHDR && isHDR && !isDV && vcodec != "h264" && vcodec != "avc"
 
-		if sel.Filter == ffmpeg.BackendVulkan && payload.SourceInterlaced {
+		if sel.Filter == ffmpeg.BackendVulkan && !hw.Filters.VulkanLibplacebo {
+			return false
+		}
+		if sel.Filter == ffmpeg.BackendVulkan && payload.SourceInterlaced && !hw.Filters.VulkanYadif {
 			return false
 		}
 		if isHDR && !preserveHDR {
@@ -653,7 +656,7 @@ func HelperSupportsJob(payload helperwire.JobStartPayload, hw ffmpeg.HardwareMat
 					return false
 				}
 			}
-		} else if sel.Filter == ffmpeg.BackendVulkan {
+		} else if sel.Filter == ffmpeg.BackendVulkan && sel.Encode != ffmpeg.BackendVulkan {
 			return false
 		}
 

@@ -66,13 +66,15 @@ impl PlaceboPreset {
 }
 
 /// Typed backing of a direct `libplacebo` output surface pool.
-/// Replaces untyped hardware booleans so VA-API, CUDA/NVENC, and software pools
-/// always derive their matching `AVPixelFormat` and `AVHWDeviceType` unambiguously.
+/// Replaces untyped hardware booleans so VA-API, CUDA/NVENC, native Vulkan Video,
+/// and software pools always derive their matching `AVPixelFormat` and
+/// `AVHWDeviceType` unambiguously.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OutputPoolKind {
     Software,
     Vaapi,
     Cuda,
+    Vulkan,
 }
 
 impl OutputPoolKind {
@@ -87,6 +89,8 @@ impl OutputPoolKind {
             Some(Self::Vaapi)
         } else if trimmed.eq_ignore_ascii_case("cuda") || trimmed.eq_ignore_ascii_case("nvenc") {
             Some(Self::Cuda)
+        } else if trimmed.eq_ignore_ascii_case("vulkan") {
+            Some(Self::Vulkan)
         } else {
             None
         }
@@ -99,6 +103,8 @@ impl OutputPoolKind {
             Some(Self::Vaapi)
         } else if hw_type == goby_libav::ffi::AV_HWDEVICE_TYPE_CUDA {
             Some(Self::Cuda)
+        } else if hw_type == goby_libav::ffi::AV_HWDEVICE_TYPE_VULKAN {
+            Some(Self::Vulkan)
         } else {
             None
         }
@@ -109,6 +115,7 @@ impl OutputPoolKind {
             Self::Software => goby_libav::ffi::AV_HWDEVICE_TYPE_NONE,
             Self::Vaapi => goby_libav::ffi::AV_HWDEVICE_TYPE_VAAPI,
             Self::Cuda => goby_libav::ffi::AV_HWDEVICE_TYPE_CUDA,
+            Self::Vulkan => goby_libav::ffi::AV_HWDEVICE_TYPE_VULKAN,
         }
     }
 
@@ -121,6 +128,7 @@ impl OutputPoolKind {
             Self::Software => sw_format,
             Self::Vaapi => goby_libav::ffi::AV_PIX_FMT_VAAPI,
             Self::Cuda => goby_libav::ffi::AV_PIX_FMT_CUDA,
+            Self::Vulkan => goby_libav::ffi::AV_PIX_FMT_VULKAN,
         }
     }
 
@@ -133,6 +141,7 @@ impl OutputPoolKind {
             Self::Software => "software",
             Self::Vaapi => "vaapi",
             Self::Cuda => "cuda",
+            Self::Vulkan => "vulkan",
         }
     }
 }
@@ -217,6 +226,19 @@ impl OutputPoolKey {
     ) -> Self {
         Self {
             kind: OutputPoolKind::Cuda,
+            sw_format,
+            width,
+            height,
+        }
+    }
+
+    pub fn vulkan(
+        sw_format: goby_libav::ffi::AVPixelFormat,
+        width: i32,
+        height: i32,
+    ) -> Self {
+        Self {
+            kind: OutputPoolKind::Vulkan,
             sw_format,
             width,
             height,

@@ -1156,6 +1156,24 @@ func TestHelperSupportsJobInterlacedAndVideoToolbox(t *testing.T) {
 			want:  true,
 		},
 		{
+			name: "native vulkan video progressive and interlaced supported when warm",
+			payload: func() helperwire.JobStartPayload {
+				p := baseInterlaced
+				p.DecodeBackend = ffmpeg.BackendVulkan
+				p.FilterBackend = ffmpeg.BackendVulkan
+				p.EncodeBackend = ffmpeg.BackendVulkan
+				return p
+			}(),
+			hw: ffmpeg.HardwareMatrix{
+				Backend: ffmpeg.BackendVulkan,
+				Decode:  []ffmpeg.CodecCap{{Codec: "h264", MaxBitDepth: 8, Chroma: []string{ffmpeg.Chroma420}}},
+				Encode:  []ffmpeg.CodecCap{{Codec: "h264", MaxBitDepth: 8, Chroma: []string{ffmpeg.Chroma420}}},
+				Filters: ffmpeg.FilterCap{VulkanLibplacebo: true, VulkanYadif: true},
+			},
+			ready: &helperwire.ReadyPayload{HWBackend: ffmpeg.BackendVulkan, HWContextWarm: true},
+			want:  true,
+		},
+		{
 			name: "progressive videotoolbox hevc auto-selected via HardwareMatrix",
 			payload: helperwire.JobStartPayload{
 				Mode:             "window_cmaf",

@@ -64,6 +64,18 @@ mod tests {
             Some("hevc_videotoolbox")
         );
         assert_eq!(resolve_video_encoder_name("av1", "videotoolbox"), None);
+        assert_eq!(
+            resolve_video_encoder_name("h264", "vulkan"),
+            Some("h264_vulkan")
+        );
+        assert_eq!(
+            resolve_video_encoder_name("hevc", "vulkan"),
+            Some("hevc_vulkan")
+        );
+        assert_eq!(
+            resolve_video_encoder_name("av1", "vulkan"),
+            Some("av1_vulkan")
+        );
         assert_eq!(resolve_video_encoder_name("vp9", "vaapi"), None);
     }
 

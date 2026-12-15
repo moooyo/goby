@@ -144,6 +144,51 @@ impl OutputSurfacePool {
         Ok(pool)
     }
 
+    /// Allocates a native Vulkan Video `AVHWFramesContext` output pool (`NV12`
+    /// or `P010LE`) owned by the shared `AV_HWDEVICE_TYPE_VULKAN` device for
+    /// zero-copy `libplacebo` -> `h264_vulkan`/`hevc_vulkan`/`av1_vulkan` encoding.
+    pub fn new_vulkan(
+        vk_dev_ref: &AvBufferRef,
+        sw_format: av_ffi::AVPixelFormat,
+        width: i32,
+        height: i32,
+        pool_size: usize,
+    ) -> Result<Self, String> {
+        if width <= 0 || height <= 0 {
+            return Err(format!(
+                "invalid Vulkan output pool dimensions {}x{}",
+                width, height
+            ));
+        }
+        validate_output_pool_sw_format(OutputPoolKind::Vulkan, sw_format)?;
+        let capacity = pool_size.max(4);
+        let raw = unsafe {
+            ffi::goby_pl_vulkan_create_output_frames(
+                vk_dev_ref.as_ptr().cast::<ffi::AVBufferRef>(),
+                sw_format as c_int,
+                width,
+                height,
+                capacity as c_int,
+            )
+        };
+        let frames_ctx = AvBufferRef::from_raw(raw.cast::<av_ffi::AVBufferRef>()).ok_or_else(
+            || {
+                format!(
+                    "goby_pl_vulkan_create_output_frames failed for {}x{} sw_fmt={}",
+                    width, height, sw_format as i32
+                )
+            },
+        )?;
+        let pool = Self {
+            key: OutputPoolKey::vulkan(sw_format, width, height),
+            capacity,
+            next_slot: 0,
+            hw_frames_ctx: Some(frames_ctx),
+        };
+        pool.verify_frames_ctx()?;
+        Ok(pool)
+    }
+
     pub fn key(&self) -> OutputPoolKey {
         self.key
     }

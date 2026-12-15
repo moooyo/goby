@@ -120,19 +120,31 @@ mod tests {
             OutputPoolKind::from_encode_backend("NVENC"),
             Some(OutputPoolKind::Cuda)
         );
+        assert_eq!(
+            OutputPoolKind::from_encode_backend("vulkan"),
+            Some(OutputPoolKind::Vulkan)
+        );
+        assert_eq!(
+            OutputPoolKind::from_encode_backend("VULKAN"),
+            Some(OutputPoolKind::Vulkan)
+        );
         assert_eq!(OutputPoolKind::from_encode_backend("qsv"), None);
         assert_eq!(OutputPoolKind::from_encode_backend("videotoolbox"), None);
         assert_eq!(OutputPoolKind::from_encode_backend("unknown"), None);
 
         let cuda_key = OutputPoolKey::cuda(goby_libav::ffi::AV_PIX_FMT_NV12, 1920, 1080);
         let vaapi_key = OutputPoolKey::vaapi(goby_libav::ffi::AV_PIX_FMT_NV12, 1920, 1080);
+        let vk_key = OutputPoolKey::vulkan(goby_libav::ffi::AV_PIX_FMT_NV12, 1920, 1080);
         let sw_key = OutputPoolKey::software(goby_libav::ffi::AV_PIX_FMT_YUV420P, 1920, 1080);
         let sw_10_key =
             OutputPoolKey::software(goby_libav::ffi::AV_PIX_FMT_YUV420P10LE, 1920, 1080);
 
         assert_ne!(cuda_key, vaapi_key);
+        assert_ne!(cuda_key, vk_key);
+        assert_ne!(vaapi_key, vk_key);
         assert_ne!(cuda_key, sw_key);
         assert_ne!(vaapi_key, sw_key);
+        assert_ne!(vk_key, sw_key);
 
         // Regression guard for RFC v6 Wave 0: CUDA pool must derive AV_PIX_FMT_CUDA, never VAAPI.
         assert_eq!(cuda_key.encoder_pix_fmt(), goby_libav::ffi::AV_PIX_FMT_CUDA);
@@ -143,6 +155,10 @@ mod tests {
         assert_eq!(
             vaapi_key.encoder_pix_fmt(),
             goby_libav::ffi::AV_PIX_FMT_VAAPI
+        );
+        assert_eq!(
+            vk_key.encoder_pix_fmt(),
+            goby_libav::ffi::AV_PIX_FMT_VULKAN
         );
         assert_eq!(
             sw_key.encoder_pix_fmt(),
@@ -162,9 +178,29 @@ mod tests {
             goby_libav::ffi::AV_HWDEVICE_TYPE_VAAPI
         );
         assert_eq!(
+            vk_key.hw_device_type(),
+            goby_libav::ffi::AV_HWDEVICE_TYPE_VULKAN
+        );
+        assert_eq!(
             sw_key.hw_device_type(),
             goby_libav::ffi::AV_HWDEVICE_TYPE_NONE
         );
+
+        assert!(validate_output_pool_sw_format(
+            OutputPoolKind::Vulkan,
+            goby_libav::ffi::AV_PIX_FMT_NV12
+        )
+        .is_ok());
+        assert!(validate_output_pool_sw_format(
+            OutputPoolKind::Vulkan,
+            goby_libav::ffi::AV_PIX_FMT_P010LE
+        )
+        .is_ok());
+        assert!(validate_output_pool_sw_format(
+            OutputPoolKind::Vulkan,
+            goby_libav::ffi::AV_PIX_FMT_VULKAN
+        )
+        .is_err());
 
         assert!(validate_output_pool_sw_format(
             OutputPoolKind::Cuda,
