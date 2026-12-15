@@ -1,12 +1,10 @@
 package handlers
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"strings"
 	"time"
@@ -16,21 +14,16 @@ import (
 	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/core/media"
 	"github.com/moooyo/goby/internal/core/metadata"
-	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/probe"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/storage"
-)
-
-const (
-	MaxMetadataExportBytes = blob.DefaultMaxBlobBytes
 )
 
 // MediaAnalysisPayload is the JSON payload for jobs.KindMediaAnalysis.
 type MediaAnalysisPayload = media.AnalysisPayload
 
 // Deps supplies the clean-room core and platform dependencies required to
-// register all homogeneous background job handlers on a jobs.Runner.
+// register all single-instance background job handlers on a jobs.Runner.
 type Deps struct {
 	NodeID       string
 	Logger       *slog.Logger
@@ -46,30 +39,11 @@ type Deps struct {
 	Notifier catalog.CatalogNotifier
 
 	AssetResolver         media.AssetResolver
-	IndexBuilder          media.MediaIndexBuilder
 	TargetResolver        media.LibraryTargetResolver
 	ExternalSubtitleStore media.ExternalSubtitleStore
-	MediaIndexStore       media.MediaIndexStore
 	AssetItemIDResolver   media.AssetItemIDResolver
 	Analyzer              *media.Analyzer
 	Subtitles             *media.SubtitlePipeline
-}
-
-// BoundedFileWriter wraps an io.Writer and aborts writes once Limit bytes have
-// been exceeded.
-type BoundedFileWriter struct {
-	W       io.Writer
-	Limit   int64
-	Written int64
-}
-
-func (b *BoundedFileWriter) Write(p []byte) (int, error) {
-	if b.Limit > 0 && b.Written+int64(len(p)) > b.Limit {
-		return 0, fmt.Errorf("metadata export exceeds %d byte limit", b.Limit)
-	}
-	n, err := b.W.Write(p)
-	b.Written += int64(n)
-	return n, err
 }
 
 // InvalidateAssetAndItems performs targeted DetailCache + AssetResolver
@@ -83,49 +57,6 @@ func InvalidateAssetAndItems(
 	reason string,
 ) {
 	media.InvalidateAssetAndItems(ctx, assetResolver, cat, notifier, assetID, libraryID, fallbackItemID, reason)
-}
-
-// OnIndexMiss publishes the already validated foreground index, then schedules
-// chapter/subtitle work independently. On publication failure the job repairs it.
-func OnIndexMiss(deps Deps) func(context.Context, media.AssetMeta, []byte) {
-	return func(missCtx context.Context, asset media.AssetMeta, raw []byte) {
-		if deps.Runner == nil || asset.AssetID <= 0 {
-			return
-		}
-		if deps.Blobs != nil && deps.MediaIndexStore != nil && len(raw) > 0 {
-			ctx, cancel := context.WithTimeout(missCtx, 10*time.Second)
-			key, _, err := deps.Blobs.Put(ctx, bytes.NewReader(raw))
-			if err == nil {
-				err = deps.MediaIndexStore.SetMediaIndexBlob(ctx, asset.AssetID, asset.MediaRevision, key, int16(cmaf.IndexFormatVersion))
-			}
-			if err == nil {
-				InvalidateAssetAndItems(ctx, deps.AssetResolver, deps.Catalog, deps.Notifier, asset.AssetID, asset.LibraryID, asset.ItemID, "build_media_index")
-			} else if deps.Logger != nil {
-				deps.Logger.Warn("publish foreground index failed", "asset_id", asset.AssetID, "err", err)
-			}
-			cancel()
-		}
-		enqCtx, cancel := context.WithTimeout(missCtx, 5*time.Second)
-		defer cancel()
-		_, _, enqErr := deps.Runner.Enqueue(enqCtx, jobs.EnqueueRequest{
-			Kind:        jobs.KindBuildMediaIndex,
-			ResourceKey: fmt.Sprintf("asset:%d:rev:%d", asset.AssetID, asset.MediaRevision),
-			Priority:    130,
-			Payload: ingest.BuildMediaIndexPayload{
-				LibraryID:     asset.LibraryID,
-				AssetID:       asset.AssetID,
-				RelPath:       asset.RelPath,
-				MediaRevision: asset.MediaRevision,
-			},
-		})
-		if enqErr != nil && !errors.Is(enqErr, context.Canceled) && deps.Logger != nil {
-			deps.Logger.Warn("enqueue build_media_index on miss failed",
-				"node_id", deps.NodeID,
-				"asset_id", asset.AssetID,
-				"err", enqErr,
-			)
-		}
-	}
 }
 
 // RegisterAll registers all single-instance background job handlers on deps.Runner.
@@ -268,22 +199,6 @@ func RegisterAll(deps Deps) {
 		return runOnlineScrape(ctx, payload, "")
 	})
 
-	// Restored jobs refer to an immutable revision, never a replacement at
-	// the same path. Missing execution dependencies must not report success.
-	checkRestoredAsset := func(ctx context.Context, id int64, revision int32, path string) error {
-		if deps.AssetResolver == nil {
-			return errors.New("restore: no asset resolver")
-		}
-		asset, _, err := deps.AssetResolver.ResolveAsset(ctx, id)
-		if err != nil {
-			return err
-		}
-		if asset.MediaRevision != revision || asset.RelPath != path {
-			return jobs.PermanentError(fmt.Errorf("restore: asset %d changed before rebuild", id))
-		}
-		return nil
-	}
-
 	deps.Runner.Register(jobs.KindSubtitleExtract, func(ctx context.Context, job jobs.Job) error {
 		const maxSubtitleBytes = 8 << 20
 		var payload ingest.SubtitleExtractPayload
@@ -293,18 +208,10 @@ func RegisterAll(deps Deps) {
 			}
 		}
 		if payload.AssetID <= 0 || deps.TargetResolver == nil || deps.Blobs == nil || deps.Subtitles == nil {
-			if payload.RestoreRequired {
-				return errors.New("jobs: restored subtitle extraction unavailable")
-			}
 			return nil
 		}
-		if len(payload.SidecarSubtitles) == 0 && len(payload.EmbeddedStreamIndices) == 0 && len(payload.RequiredAttachments) == 0 {
+		if len(payload.SidecarSubtitles) == 0 && len(payload.EmbeddedStreamIndices) == 0 {
 			return nil
-		}
-		if payload.RestoreRequired {
-			if err := checkRestoredAsset(ctx, payload.AssetID, payload.MediaRevision, payload.RelPath); err != nil {
-				return err
-			}
 		}
 		target, err := deps.TargetResolver(ctx, payload.LibraryID)
 		if err != nil {
@@ -320,9 +227,6 @@ func RegisterAll(deps Deps) {
 			return err
 		}
 
-		if payload.RestoreRequired && !embeddedUpdated {
-			return errors.New("jobs: restored extraction produced no assets")
-		}
 		if (sidecarUpdated || embeddedUpdated) && deps.Notifier != nil && payload.LibraryID > 0 {
 			itemID := payload.ItemID
 			if itemID <= 0 {
@@ -342,36 +246,30 @@ func RegisterAll(deps Deps) {
 		return nil
 	})
 
-	deps.Runner.Register(jobs.KindBuildMediaIndex, func(ctx context.Context, job jobs.Job) error {
-		var payload ingest.BuildMediaIndexPayload
+	deps.Runner.Register(jobs.KindProbeMedia, func(ctx context.Context, job jobs.Job) error {
+		var payload ingest.ProbeMediaPayload
 		if len(job.Payload) > 0 {
 			if err := json.Unmarshal(job.Payload, &payload); err != nil {
-				return fmt.Errorf("jobs: decode build_media_index payload: %w", err)
+				return fmt.Errorf("jobs: decode probe_media payload: %w", err)
 			}
 		}
-		if payload.AssetID <= 0 || deps.Blobs == nil || deps.AssetResolver == nil {
-			if payload.RestoreRequired {
-				return errors.New("restore: no media index dependencies")
-			}
+		if payload.AssetID <= 0 || deps.AssetResolver == nil {
 			return nil
 		}
 
 		asset, backend, err := deps.AssetResolver.ResolveAsset(ctx, payload.AssetID)
 		if err != nil {
-			if !payload.RestoreRequired && errors.Is(err, media.ErrAssetNotFound) {
+			if errors.Is(err, media.ErrAssetNotFound) {
 				return nil
 			}
 			return err
-		}
-		if payload.RestoreRequired && (asset.MediaRevision != payload.MediaRevision || asset.RelPath != payload.RelPath || backend == nil || deps.MediaIndexStore == nil) {
-			return fmt.Errorf("restore: media index target %d changed or unavailable", payload.AssetID)
 		}
 		if payload.MediaRevision > 0 && asset.MediaRevision < payload.MediaRevision {
 			if inv, ok := deps.AssetResolver.(interface{ InvalidateAsset(int64) }); ok {
 				inv.InvalidateAsset(payload.AssetID)
 				asset, backend, err = deps.AssetResolver.ResolveAsset(ctx, payload.AssetID)
 				if err != nil {
-					if !payload.RestoreRequired && errors.Is(err, media.ErrAssetNotFound) {
+					if errors.Is(err, media.ErrAssetNotFound) {
 						return nil
 					}
 					return err
@@ -382,17 +280,14 @@ func RegisterAll(deps Deps) {
 			return nil
 		}
 
-		// Phase 2 authoritative Rust media probe (+ fused goby.idx.v2 build in
-		// one helper IPC round-trip when backed by the warm Rust pool), followed
-		// immediately by inline embedded subtitle/font extraction so all origin
-		// reads for this asset complete within a single disk wake-up window.
+		// Phase 2 authoritative Rust media probe, followed immediately by inline
+		// embedded subtitle/font extraction and chapter/marker detection so all
+		// origin reads for this asset complete within a single disk wake-up window.
 		var (
-			probedChapters        []probe.ChapterFacts
-			alreadyProbed         bool
-			fusedIndexBlob        []byte
-			fusedIndexUnsupported bool
-			inlineSubIndices      []int
-			inlineSubItemID       int64
+			probedChapters   []probe.ChapterFacts
+			alreadyProbed    bool
+			inlineSubIndices []int
+			inlineSubItemID  int64
 		)
 		if deps.Analyzer != nil && (asset.ProbeSource == probe.SourcePending || (asset.ProbeSource == "" && asset.Video == nil && len(asset.AudioTracks) == 0)) {
 			probeRes, probeErr := deps.Analyzer.EnsureAssetProbedEx(
@@ -400,11 +295,9 @@ func RegisterAll(deps Deps) {
 				asset.AssetID,
 				asset.LibraryID,
 				asset.RelPath,
-				asset.MtimeNS,
 				asset.MediaRevision,
 				backend,
 				media.DefaultRustProbeLimit,
-				true,
 				false,
 			)
 			if probeErr != nil && deps.Logger != nil {
@@ -417,8 +310,6 @@ func RegisterAll(deps Deps) {
 			if probeRes.Updated {
 				alreadyProbed = true
 				probedChapters = probeRes.Facts.Chapters
-				fusedIndexBlob = probeRes.IndexBlob
-				fusedIndexUnsupported = probeRes.IndexUnsupported
 				inlineSubIndices = probeRes.EmbeddedSubIndices
 				inlineSubItemID = probeRes.PrimaryItemID
 				if refreshed, refreshedBE, rerr := deps.AssetResolver.ResolveAsset(ctx, payload.AssetID); rerr == nil {
@@ -452,12 +343,9 @@ func RegisterAll(deps Deps) {
 		}
 
 		// Extract/promote container chapters and run fast background Intro/Credits
-		// detection for full-length videos (>= 3 minutes) regardless of whether the
-		// container/codec supports Tier 1 CMAF remux indexing.
-		markersUpdated := false
+		// detection for full-length videos (>= 3 minutes).
 		if deps.Analyzer != nil {
-			var mErr error
-			markersUpdated, mErr = deps.Analyzer.AnalyzeChaptersAndMarkers(
+			markersUpdated, mErr := deps.Analyzer.AnalyzeChaptersAndMarkers(
 				ctx,
 				asset.AssetID,
 				backend,
@@ -474,92 +362,10 @@ func RegisterAll(deps Deps) {
 					"err", mErr,
 				)
 			}
-		}
-
-		if !media.IsCMAFIndexableContainer(asset.Container, asset.RelPath) {
-			if payload.RestoreRequired {
-				return cmaf.ErrUnsupported
-			}
 			if markersUpdated {
-				InvalidateAssetAndItems(ctx, deps.AssetResolver, deps.Catalog, deps.Notifier, asset.AssetID, asset.LibraryID, asset.ItemID, "build_media_index")
-			}
-			return nil
-		}
-
-		publishMarkersIfUpdated := func() {
-			if !markersUpdated {
-				return
-			}
-			InvalidateAssetAndItems(ctx, deps.AssetResolver, deps.Catalog, deps.Notifier, asset.AssetID, asset.LibraryID, asset.ItemID, "build_media_index")
-		}
-
-		// A foreground miss may have completed before this job acquired its lease.
-		// Do not skip marker analysis or reuse an invalid or missing CAS reference.
-		if !alreadyProbed && asset.IndexBlobKey != "" && asset.IndexVersion == int16(cmaf.IndexFormatVersion) {
-			video, audios := media.ResolveIndexTrackSelection(asset)
-			if _, _, ok := media.LoadIndexBlob(ctx, deps.Blobs, asset, video, audios); ok {
-				publishMarkersIfUpdated()
-				return nil
+				InvalidateAssetAndItems(ctx, deps.AssetResolver, deps.Catalog, deps.Notifier, asset.AssetID, asset.LibraryID, asset.ItemID, "probe_media")
 			}
 		}
-		var raw []byte
-		switch {
-		case len(fusedIndexBlob) > 0:
-			raw = fusedIndexBlob
-		case fusedIndexUnsupported:
-			if payload.RestoreRequired {
-				return cmaf.ErrUnsupported
-			}
-			publishMarkersIfUpdated()
-			return nil
-		default:
-			if deps.IndexBuilder == nil {
-				if payload.RestoreRequired {
-					return media.ErrIndexBuilderUnavailable
-				}
-				publishMarkersIfUpdated()
-				return nil
-			}
-			videoIdx, audioIdxs := media.ResolveIndexTrackSelection(asset)
-			var buildErr error
-			raw, buildErr = deps.IndexBuilder.BuildMediaIndex(
-				ctx,
-				backend,
-				asset.RelPath,
-				asset.MtimeNS,
-				videoIdx,
-				audioIdxs,
-			)
-			if buildErr != nil {
-				if payload.RestoreRequired {
-					return buildErr
-				}
-				if errors.Is(buildErr, storage.ErrNotFound) {
-					return nil
-				}
-				if errors.Is(buildErr, cmaf.ErrUnsupported) || errors.Is(buildErr, media.ErrIndexBuilderUnavailable) {
-					publishMarkersIfUpdated()
-					return nil
-				}
-				return buildErr
-			}
-		}
-
-		if payload.RestoreRequired && len(raw) == 0 {
-			return fmt.Errorf("restore: empty index for asset %d", asset.AssetID)
-		}
-		blobKey, _, err := deps.Blobs.Put(ctx, bytes.NewReader(raw))
-		if err != nil {
-			return fmt.Errorf("jobs: store media index blob for asset %d: %w", asset.AssetID, err)
-		}
-
-		if deps.MediaIndexStore != nil {
-			if err := deps.MediaIndexStore.SetMediaIndexBlob(ctx, asset.AssetID, asset.MediaRevision, blobKey, int16(cmaf.IndexFormatVersion)); err != nil {
-				return fmt.Errorf("jobs: persist media index blob key for asset %d: %w", asset.AssetID, err)
-			}
-		}
-
-		InvalidateAssetAndItems(ctx, deps.AssetResolver, deps.Catalog, deps.Notifier, asset.AssetID, asset.LibraryID, asset.ItemID, "build_media_index")
 		return nil
 	})
 
@@ -568,14 +374,6 @@ func RegisterAll(deps Deps) {
 		if len(job.Payload) > 0 {
 			if err := json.Unmarshal(job.Payload, &payload); err != nil {
 				return fmt.Errorf("jobs: decode media_analysis payload: %w", err)
-			}
-		}
-		if payload.RestoreRequired {
-			if deps.Blobs == nil || deps.Analyzer == nil {
-				return errors.New("restore: trickplay dependencies unavailable")
-			}
-			if err := checkRestoredAsset(ctx, payload.AssetID, payload.MediaRevision, payload.RelPath); err != nil {
-				return err
 			}
 		}
 		if payload.AssetID <= 0 || deps.Blobs == nil || deps.Analyzer == nil {

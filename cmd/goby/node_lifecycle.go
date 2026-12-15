@@ -100,7 +100,6 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 			return media.ResolveLibraryTarget(resolveCtx, pools.Background, storageReg, libraryID)
 		},
 		ExternalSubtitleStore: media.NewPGExternalSubtitleStore(pools.Background),
-		MediaIndexStore:       media.NewPGMediaIndexStore(pools.Background),
 		AssetLibraryResolver:  assetResolver.ResolveAssetLibraryID,
 		AssetItemResolver:     assetResolver.ResolveAssetItemID,
 		LibraryAdmin:          libAdmin,

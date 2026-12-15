@@ -105,10 +105,10 @@ func (a *mediaDiagnosticsAdminAdapter) ReprobeAsset(
 	}
 
 	jobID, inserted, err := a.jobsRunner.Enqueue(ctx, jobs.EnqueueRequest{
-		Kind:        jobs.KindBuildMediaIndex,
+		Kind:        jobs.KindProbeMedia,
 		ResourceKey: fmt.Sprintf("reprobe:asset:%d", target.AssetID),
 		Priority:    priorityReprobeAsset,
-		Payload: ingest.BuildMediaIndexPayload{
+		Payload: ingest.ProbeMediaPayload{
 			LibraryID:     target.LibraryID,
 			AssetID:       target.AssetID,
 			RelPath:       target.RelPath,
@@ -124,7 +124,7 @@ func (a *mediaDiagnosticsAdminAdapter) ReprobeAsset(
 		LibraryID: target.LibraryID,
 		RelPath:   target.RelPath,
 		JobID:     jobID,
-		Kind:      jobs.KindBuildMediaIndex,
+		Kind:      jobs.KindProbeMedia,
 		Enqueued:  inserted,
 	}, nil
 }
@@ -147,10 +147,10 @@ func (a *mediaDiagnosticsAdminAdapter) ReprobeLibrary(
 	for _, target := range targets {
 		a.invalidate(target.AssetID)
 		_, inserted, enqErr := a.jobsRunner.Enqueue(ctx, jobs.EnqueueRequest{
-			Kind:        jobs.KindBuildMediaIndex,
+			Kind:        jobs.KindProbeMedia,
 			ResourceKey: fmt.Sprintf("reprobe:asset:%d", target.AssetID),
 			Priority:    priorityReprobeLibrary,
-			Payload: ingest.BuildMediaIndexPayload{
+			Payload: ingest.ProbeMediaPayload{
 				LibraryID:     target.LibraryID,
 				AssetID:       target.AssetID,
 				RelPath:       target.RelPath,
@@ -178,7 +178,7 @@ func (a *mediaDiagnosticsAdminAdapter) ReprobeLibrary(
 		Scope:         scope,
 		MatchedAssets: len(targets),
 		JobsEnqueued:  enqueued,
-		Kind:          jobs.KindBuildMediaIndex,
+		Kind:          jobs.KindProbeMedia,
 	}, nil
 }
 

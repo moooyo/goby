@@ -52,7 +52,7 @@ The [block cache](../../internal/mediaplane/block_cache.go) maps `(asset, media_
 
 ### Packaged media
 
-The [CMAF kernel](../../internal/kernel/cmaf) and [delivery handlers](../../internal/mediaplane/cmaf_delivery.go) produce initialization and media fragments. On an L3 container index miss, `DirectMediaIndexBuilder` ([internal/kernel/cmaf/indexer](../../internal/kernel/cmaf/indexer)) parses MP4 (`moov`) or MKV (`Cues`/`Cluster`) directly into an in-memory `(*cmaf.MultiAudioIndex, *cmaf.PrebuiltInits)` with zero `goby.idx.v2` marshal/unmarshal round-trip on the hot TTFS path; optional blob persistence runs asynchronously in a background goroutine.
+The [CMAF kernel](../../internal/kernel/cmaf) and [delivery handlers](../../internal/mediaplane/cmaf_delivery.go) produce initialization and media fragments. On an in-memory container index cache miss, `MediaIndexBuilder` ([internal/kernel/cmaf/indexer](../../internal/kernel/cmaf/indexer)) parses MP4 (`moov`) or MKV (`Cues`/`Cluster`) directly into an in-memory `(*cmaf.MultiAudioIndex, *cmaf.PrebuiltInits)` with zero binary index serialization or disk blob persistence.
 
 [Segment identity](../../internal/platform/segcache/segcache.go) keys on `(asset, media_revision, timeline, profile, track, segment_index)`. The server keeps a bounded local segment ring supporting zero-copy shared Arena file descriptors (`PutArenaSegment`) and optional NVMe disk spill. Warm hits serve via `OpenSegment` -> `SegmentHandle.WriteTo` (using independent `/proc/self/fd` descriptors on Linux to invoke kernel `sendfile(2)` without copying segment bytes into Go heap), while still updating local session intent so superseded producers can yield promptly.
 

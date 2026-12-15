@@ -277,10 +277,9 @@ export function extractAssetIdFromJob(
 function isProbeJobKind(kind: string): boolean {
   const normalized = kind.trim().toLowerCase();
   return (
-    normalized === 'build_media_index' ||
+    normalized === 'probe_media' ||
     normalized === 'media_analysis' ||
-    normalized.includes('probe') ||
-    normalized.includes('index')
+    normalized.includes('probe')
   );
 }
 

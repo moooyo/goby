@@ -392,7 +392,7 @@ func TestPostReprobeAsset(t *testing.T) {
 			LibraryID: 3,
 			RelPath:   "Movies/Test.mkv",
 			JobID:     9001,
-			Kind:      jobs.KindBuildMediaIndex,
+			Kind:      jobs.KindProbeMedia,
 			Enqueued:  true,
 		},
 	}
@@ -410,7 +410,7 @@ func TestPostReprobeAsset(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
 		t.Fatalf("decode response: %v", err)
 	}
-	if got.JobID != 9001 || !got.Enqueued || got.Kind != jobs.KindBuildMediaIndex {
+	if got.JobID != 9001 || !got.Enqueued || got.Kind != jobs.KindProbeMedia {
 		t.Fatalf("unexpected response: %+v", got)
 	}
 	logText := env.auditBuf.String()
@@ -448,7 +448,7 @@ func TestPostReprobeLibrary(t *testing.T) {
 			Scope:         "failed",
 			MatchedAssets: 5,
 			JobsEnqueued:  5,
-			Kind:          jobs.KindBuildMediaIndex,
+			Kind:          jobs.KindProbeMedia,
 		},
 	}
 	env := setupMediaDiagnosticsEnv(t, stub)

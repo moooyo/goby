@@ -478,10 +478,7 @@ func TestCoalescePolicy_RemoteVsDefault(t *testing.T) {
 	t.Parallel()
 
 	mp4Bytes := buildMultiGOPSyntheticAVMP4(2, 4, 2048, 512)
-	idx, _, err := cmaf.UnmarshalMultiAudioIndex(mustBuildTestMP4Index(t, mp4Bytes), int64(len(mp4Bytes)))
-	if err != nil {
-		t.Fatalf("UnmarshalMultiAudioIndex: %v", err)
-	}
+	idx := mustBuildTestMP4Index(t, mp4Bytes)
 	segs := idx.Segments(4000)
 	if len(segs) == 0 {
 		t.Fatal("expected >= 1 segment")
@@ -507,18 +504,18 @@ func TestCoalescePolicy_RemoteVsDefault(t *testing.T) {
 	}
 }
 
-func mustBuildTestMP4Index(t *testing.T, mp4Bytes []byte) []byte {
+func mustBuildTestMP4Index(t *testing.T, mp4Bytes []byte) *cmaf.MultiAudioIndex {
 	t.Helper()
 	mem, err := storage.NewMemoryBackendFromMap(map[string][]byte{"t.mp4": mp4Bytes})
 	if err != nil {
 		t.Fatalf("NewMemoryBackendFromMap: %v", err)
 	}
 	defer func() { _ = mem.Close() }()
-	blob, err := (testGoMediaIndexBuilder{}).BuildMediaIndex(context.Background(), mem, "t.mp4", 0, 0, []int{1})
+	idx, _, err := (testGoMediaIndexBuilder{}).BuildDirectMediaIndex(context.Background(), mem, "t.mp4", 0, []int{1})
 	if err != nil {
-		t.Fatalf("BuildMediaIndex: %v", err)
+		t.Fatalf("BuildDirectMediaIndex: %v", err)
 	}
-	return blob
+	return idx
 }
 
 func TestBlockReadAheadCache_LargeOffsetContinuousSeekStress(t *testing.T) {
@@ -1195,11 +1192,6 @@ func TestRemuxLargeOffsetCO64InterleavedMP4AndDemuxPipeCancel(t *testing.T) {
 			},
 		},
 	}
-	idxBlob, err := cmaftest.MarshalMultiAudioIndex(built, 1000, cmaftest.IndexEncodeOptions{IncludePrebuiltInits: true})
-	if err != nil {
-		t.Fatalf("MarshalMultiAudioIndex: %v", err)
-	}
-
 	segStore, err := segcache.NewRingStore(32<<20, "")
 	if err != nil {
 		t.Fatalf("NewRingStore: %v", err)
@@ -1211,7 +1203,7 @@ func TestRemuxLargeOffsetCO64InterleavedMP4AndDemuxPipeCancel(t *testing.T) {
 		Segments:            segStore,
 		BlockCacheBlockSize: 2 << 20,
 		BlockCacheMaxBytes:  8 << 20,
-		IndexBuilder:        &staticIndexBuilder{blobs: map[string][]byte{"movies/40gib-4k.mp4": idxBlob}},
+		IndexBuilder:        &staticIndexBuilder{blobs: map[string]*cmaftest.BuiltIndex{"movies/40gib-4k.mp4": built}},
 		Assets: &mapAssetResolver{
 			backend: backend,
 			assets: map[int64]AssetMeta{
@@ -1278,10 +1270,6 @@ func TestRemuxLargeOffsetCO64InterleavedMP4AndDemuxPipeCancel(t *testing.T) {
 	loadCanceled := make(chan struct{})
 	var startOnce sync.Once
 	mkvBytes, mkvBuilt := buildMultiClusterBlockTestMKV(t)
-	mkvIdxBlob, err := cmaftest.MarshalMultiAudioIndex(mkvBuilt, 1000, cmaftest.IndexEncodeOptions{})
-	if err != nil {
-		t.Fatalf("MarshalMultiAudioIndex(mkv): %v", err)
-	}
 	memMKV, err := storage.NewMemoryBackendFromMap(map[string][]byte{"movies/pipe.mkv": mkvBytes})
 	if err != nil {
 		t.Fatalf("NewMemoryBackendFromMap: %v", err)
@@ -1300,7 +1288,7 @@ func TestRemuxLargeOffsetCO64InterleavedMP4AndDemuxPipeCancel(t *testing.T) {
 		Signer:              newTestSigner(t),
 		BlockCacheBlockSize: 64 << 10,
 		BlockCacheMaxBytes:  4 << 20,
-		IndexBuilder:        &staticIndexBuilder{blobs: map[string][]byte{"movies/pipe.mkv": mkvIdxBlob}},
+		IndexBuilder:        &staticIndexBuilder{blobs: map[string]*cmaftest.BuiltIndex{"movies/pipe.mkv": mkvBuilt}},
 		Assets: &mapAssetResolver{
 			backend: blockingMKV,
 			assets: map[int64]AssetMeta{

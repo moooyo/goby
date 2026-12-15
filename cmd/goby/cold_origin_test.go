@@ -27,8 +27,6 @@ import (
 	"github.com/moooyo/goby/internal/core/media"
 	"github.com/moooyo/goby/internal/core/metadata"
 	"github.com/moooyo/goby/internal/core/playstate"
-	"github.com/moooyo/goby/internal/kernel/cmaf"
-	"github.com/moooyo/goby/internal/kernel/cmaf/cmaftest"
 	"github.com/moooyo/goby/internal/kernel/idcodec"
 	"github.com/moooyo/goby/internal/kernel/metacodec"
 	"github.com/moooyo/goby/internal/kernel/probe"
@@ -250,47 +248,6 @@ func TestSteadyStateZeroColdOriginAccess(t *testing.T) {
 		t.Fatalf("put font blob: %v", err)
 	}
 
-	// Precomputed goby.idx.v2 index blob stored in BlobStore (L2 index hit, 0 origin reads).
-	builtIdx := &cmaftest.BuiltIndex{
-		Container:  "mp4",
-		DurationMS: 60_000,
-		VideoTrack: &cmaf.TrackConfig{
-			TrackID:     1,
-			Codec:       cmaf.CodecH264,
-			Timescale:   1000,
-			Duration:    60_000,
-			Width:       1920,
-			Height:      1080,
-			CodecConfig: []byte{0x01, 0x64, 0x00, 0x28, 0xff, 0xe1, 0x00, 0x04, 0x67, 0x64, 0x00, 0x28, 0x01, 0x00, 0x04, 0x68, 0xee, 0x3c, 0x80},
-		},
-		Keyframes: []cmaf.Keyframe{
-			{SampleIndex: 0, TimeMS: 0},
-		},
-		MP4: &cmaftest.MP4IndexData{
-			FileSize:       1 << 20,
-			MovieTimescale: 1000,
-			MovieDuration:  60_000,
-			Video: &cmaftest.MP4TrackTable{
-				SampleCount:   1,
-				ConstSize:     100,
-				STCO32:        []uint32{64},
-				STSC:          []cmaftest.MP4STSCEntry{{FirstChunk: 1, SamplesPerChunk: 1}},
-				STSS:          []uint32{1},
-				HasSTSS:       true,
-				STTS:          []cmaftest.MP4STTSEntry{{Count: 1, Delta: 60_000}},
-				TotalDuration: 60_000,
-			},
-		},
-	}
-	rawIdx, err := cmaftest.MarshalMultiAudioIndex(builtIdx, 0, cmaftest.IndexEncodeOptions{IncludePrebuiltInits: true})
-	if err != nil {
-		t.Fatalf("MarshalMultiAudioIndex: %v", err)
-	}
-	indexBlobKey, _, err := memBlobs.Put(ctx, bytes.NewReader(rawIdx))
-	if err != nil {
-		t.Fatalf("put index blob: %v", err)
-	}
-
 	// Mock TMDB server for pure online metadata_scrape.
 	var tmdbHits atomic.Int32
 	tmdbSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -403,8 +360,6 @@ func TestSteadyStateZeroColdOriginAccess(t *testing.T) {
 				DurationMS:    60_000,
 				MediaRevision: 1,
 				ProbeSource:   probe.SourceRust,
-				IndexBlobKey:  indexBlobKey,
-				IndexVersion:  int16(cmaf.IndexFormatVersion),
 				Video:         &media.VideoTrackMeta{Index: 0, Codec: "h264", Width: 1920, Height: 1080},
 				Subtitles:     []media.SubtitleMeta{{Index: 2, Codec: "webvtt", Language: "en", IsExternal: true, BlobKey: subKey}},
 				Attachments: []media.AttachmentMeta{
@@ -547,8 +502,6 @@ func TestSteadyStateZeroColdOriginAccess(t *testing.T) {
 		"/media/v1/assets/1001/sub/2/main.m3u8" + q,
 		"/media/v1/assets/1001/sub/2/sub.vtt" + q,
 		"/media/v1/assets/1001/sub/2/fonts/" + fontKey + q,
-		"/media/v1/assets/1001/remux/master.m3u8" + q,
-		"/media/v1/assets/1001/remux/video/init.mp4" + q,
 	} {
 		if rec := doHTTP(http.MethodGet, p, "", nil); rec.Code != http.StatusOK {
 			t.Fatalf("GET %s = %d: %s", p, rec.Code, rec.Body.String())

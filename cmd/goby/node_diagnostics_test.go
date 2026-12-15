@@ -110,7 +110,7 @@ func TestNodeMediaDiagnosticsAdapterActions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReprobeAsset: %v", err)
 	}
-	if aResp.AssetID != 55 || !aResp.Enqueued || aResp.Kind != jobs.KindBuildMediaIndex || aResp.JobID <= 0 {
+	if aResp.AssetID != 55 || !aResp.Enqueued || aResp.Kind != jobs.KindProbeMedia || aResp.JobID <= 0 {
 		t.Fatalf("unexpected ReprobeAsset response: %+v", aResp)
 	}
 
@@ -128,7 +128,7 @@ func TestNodeMediaDiagnosticsAdapterActions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReprobeLibrary: %v", err)
 	}
-	if lResp.MatchedAssets != 2 || lResp.JobsEnqueued != 2 || lResp.Kind != jobs.KindBuildMediaIndex {
+	if lResp.MatchedAssets != 2 || lResp.JobsEnqueued != 2 || lResp.Kind != jobs.KindProbeMedia {
 		t.Fatalf("unexpected ReprobeLibrary response: %+v", lResp)
 	}
 
@@ -179,8 +179,8 @@ func TestNodeMediaDiagnosticsAdapterActions(t *testing.T) {
 			if p.ItemID == 88 && !p.SidecarHintsKnown && p.SidecarOnly && p.SeriesTitle == "Dark" && p.RelPath == "TV/Dark/Season 01/S01E01.mkv" {
 				foundSidecar = true
 			}
-		case jobs.KindBuildMediaIndex:
-			var p ingest.BuildMediaIndexPayload
+		case jobs.KindProbeMedia:
+			var p ingest.ProbeMediaPayload
 			if err := json.Unmarshal(j.Payload, &p); err != nil {
 				t.Fatalf("unmarshal build_media_index payload: %v", err)
 			}

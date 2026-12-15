@@ -623,16 +623,15 @@ func (s *Scanner) buildBatchJobs(
 			})
 		}
 
-		// Enqueue Phase 2 Rust media probe + precomputed CMAF container index build
-		// once per physical asset revision (all pending assets get probed; indexable
-		// containers additionally build goby.idx.v2).
-		if asset.Facts.ProbeSource == probe.SourcePending || isCMAFIndexableContainer(asset.Facts.Container, asset.RelPath) {
-			idxKey := formatAssetRevKey(libraryID, primaryRec.AssetID, asset.RelPath, rev)
+		// Enqueue Phase 2 authoritative Rust media probe (plus inline embedded
+		// subtitle extraction and chapter/marker detection) once per physical asset revision.
+		if asset.Facts.ProbeSource == probe.SourcePending {
+			probeKey := formatAssetRevKey(libraryID, primaryRec.AssetID, asset.RelPath, rev)
 			pendingJobs = append(pendingJobs, jobs.EnqueueRequest{
-				Kind:        jobs.KindBuildMediaIndex,
-				ResourceKey: idxKey,
-				Priority:    priorityBuildMediaIndex,
-				Payload: BuildMediaIndexPayload{
+				Kind:        jobs.KindProbeMedia,
+				ResourceKey: probeKey,
+				Priority:    priorityProbeMedia,
+				Payload: ProbeMediaPayload{
 					LibraryID:     libraryID,
 					AssetID:       primaryRec.AssetID,
 					RelPath:       asset.RelPath,
@@ -643,26 +642,6 @@ func (s *Scanner) buildBatchJobs(
 	}
 
 	return pendingJobs
-}
-
-func isCMAFIndexableContainer(container, relPath string) bool {
-	key := strings.TrimSpace(container)
-	if key == "" {
-		ext := cleanExt(relPath)
-		if len(ext) > 1 {
-			key = ext[1:]
-		}
-	}
-	switch len(key) {
-	case 3:
-		return equalFoldASCII(key, "mp4") || equalFoldASCII(key, "m4v") || equalFoldASCII(key, "mov") || equalFoldASCII(key, "mkv")
-	case 4:
-		return equalFoldASCII(key, "webm")
-	case 8:
-		return equalFoldASCII(key, "matroska")
-	default:
-		return false
-	}
 }
 
 func isMKVAssetContainer(container, relPath string) bool {

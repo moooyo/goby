@@ -14,7 +14,6 @@ import (
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/jobs"
-	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/obs"
 	"github.com/moooyo/goby/internal/platform/search"
 )
@@ -132,29 +131,6 @@ func (f PGPoolStatsFunc) PGPoolStats() []PGPoolStatsSnapshot {
 		return nil
 	}
 	return f()
-}
-
-// --- Adapter: mediaplane.Service -> IndexBlobStatsProvider ---
-
-type indexBlobStatsAdapter struct {
-	svc *mediaplane.Service
-}
-
-// NewIndexBlobStatsProvider wraps a *mediaplane.Service as an IndexBlobStatsProvider.
-func NewIndexBlobStatsProvider(svc *mediaplane.Service) IndexBlobStatsProvider {
-	return indexBlobStatsAdapter{svc: svc}
-}
-
-func (a indexBlobStatsAdapter) IndexBlobStats() IndexBlobStatsSnapshot {
-	if a.svc == nil {
-		return IndexBlobStatsSnapshot{}
-	}
-	st := a.svc.IndexStats()
-	return IndexBlobStatsSnapshot{
-		Hits:    st.BlobHits,
-		Misses:  st.BlobMisses,
-		Corrupt: st.BlobCorrupt,
-	}
 }
 
 // --- Adapter: RestartCountingSearchEngine ---

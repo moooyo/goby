@@ -79,7 +79,7 @@ func TestWave1RealFFmpegMKVIdxV2RawWindowAndSubtitles(t *testing.T) {
 	}
 	defer func() { _ = f.Close() }()
 
-	_, idx2, _ := buildIndexPureGo(t, ctx, mkvPath, 0, nil)
+	idx2, _ := buildIndexPureGo(t, ctx, mkvPath, 0, nil)
 	if len(idx2.AudioTracks) != 1 || idx2.AudioTracks[0].CMAFMuxable {
 		t.Fatalf("expected 1 non-CMAF PCM audio track, got %+v", idx2.AudioTracks)
 	}

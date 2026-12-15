@@ -64,7 +64,7 @@ export const STANDARD_JOB_KINDS: readonly string[] = [
   'sidecar_import',
   'metadata_scrape',
   'subtitle_extract',
-  'build_media_index',
+  'probe_media',
   'media_analysis',
 ];
 

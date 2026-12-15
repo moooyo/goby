@@ -1368,7 +1368,7 @@ func TestScannerColdWarmDeltaAndMultiVersion(t *testing.T) {
 
 	var metaJobs, subJobs, idxJobs int
 	for {
-		j, err := queue.ClaimNext(ctx, "test-worker", []string{jobs.KindSidecarImport, jobs.KindMetadataScrape, jobs.KindSubtitleExtract, jobs.KindBuildMediaIndex}, time.Minute)
+		j, err := queue.ClaimNext(ctx, "test-worker", []string{jobs.KindSidecarImport, jobs.KindMetadataScrape, jobs.KindSubtitleExtract, jobs.KindProbeMedia}, time.Minute)
 		if err != nil {
 			t.Fatalf("ClaimNext: %v", err)
 		}
@@ -1380,10 +1380,10 @@ func TestScannerColdWarmDeltaAndMultiVersion(t *testing.T) {
 			metaJobs++
 		case jobs.KindSubtitleExtract:
 			subJobs++
-		case jobs.KindBuildMediaIndex:
+		case jobs.KindProbeMedia:
 			idxJobs++
-			if j.Priority != priorityBuildMediaIndex {
-				t.Fatalf("build_media_index priority = %d, want %d", j.Priority, priorityBuildMediaIndex)
+			if j.Priority != priorityProbeMedia {
+				t.Fatalf("build_media_index priority = %d, want %d", j.Priority, priorityProbeMedia)
 			}
 			if !strings.HasPrefix(j.ResourceKey, "asset:") {
 				t.Fatalf("build_media_index resource_key = %q, want asset:<id>", j.ResourceKey)
@@ -1841,7 +1841,7 @@ func TestScannerRelocatesRenamedAndMovedAssetPreservingAssetID(t *testing.T) {
 
 	// Drain initial jobs and clear delta events before moving the file.
 	for {
-		j, err := queue.ClaimNext(ctx, "worker-1", []string{jobs.KindSidecarImport, jobs.KindMetadataScrape, jobs.KindSubtitleExtract, jobs.KindBuildMediaIndex}, time.Minute)
+		j, err := queue.ClaimNext(ctx, "worker-1", []string{jobs.KindSidecarImport, jobs.KindMetadataScrape, jobs.KindSubtitleExtract, jobs.KindProbeMedia}, time.Minute)
 		if err != nil {
 			t.Fatalf("ClaimNext: %v", err)
 		}
@@ -3076,7 +3076,7 @@ func TestScannerSidecarDigestPreventsInfiniteRescanStorm(t *testing.T) {
 
 	drainAll := func() (metaCnt, subCnt int) {
 		for {
-			j, err := queue.ClaimNext(ctx, "w1", []string{jobs.KindSidecarImport, jobs.KindMetadataScrape, jobs.KindSubtitleExtract, jobs.KindBuildMediaIndex}, time.Minute)
+			j, err := queue.ClaimNext(ctx, "w1", []string{jobs.KindSidecarImport, jobs.KindMetadataScrape, jobs.KindSubtitleExtract, jobs.KindProbeMedia}, time.Minute)
 			if err != nil || j == nil {
 				break
 			}
@@ -3190,10 +3190,10 @@ func TestScannerTwoPhasePendingAndAllContainerJobs(t *testing.T) {
 		}
 	}
 
-	// Both the MP4 and the non-CMAF AVI must enqueue Phase 2 KindBuildMediaIndex jobs.
+	// Both the MP4 and the non-CMAF AVI must enqueue Phase 2 KindProbeMedia jobs.
 	var idxJobs int
 	for {
-		j, err := queue.ClaimNext(ctx, "w1", []string{jobs.KindBuildMediaIndex}, time.Minute)
+		j, err := queue.ClaimNext(ctx, "w1", []string{jobs.KindProbeMedia}, time.Minute)
 		if err != nil {
 			t.Fatalf("ClaimNext: %v", err)
 		}
@@ -3955,7 +3955,7 @@ func TestScannerDurableJobRegistrationAfterQueueFailure(t *testing.T) {
 	recent, _ := baseQ.ListRecent(ctx, 20, jobs.StateQueued, "")
 	var foundIdxRevKey, foundSubRevKey bool
 	for _, j := range recent {
-		if j.Kind == jobs.KindBuildMediaIndex && strings.HasPrefix(j.ResourceKey, fmt.Sprintf("asset:%d:rev:", a.ID)) {
+		if j.Kind == jobs.KindProbeMedia && strings.HasPrefix(j.ResourceKey, fmt.Sprintf("asset:%d:rev:", a.ID)) {
 			foundIdxRevKey = true
 		}
 		if j.Kind == jobs.KindSubtitleExtract && strings.HasPrefix(j.ResourceKey, fmt.Sprintf("asset:%d:rev:", a.ID)) {

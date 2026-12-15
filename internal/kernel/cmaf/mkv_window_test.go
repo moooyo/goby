@@ -301,29 +301,9 @@ func TestIndexV2FullTrackMKVRoundTripAndV1Rejection(t *testing.T) {
 		t.Fatal("expected non-empty MKVRawHeader on v2 MKV index")
 	}
 
-	// Round-trip through goby.idx.v2 with prebuilt inits.
-	if cmaf.IndexFormatVersion != 2 {
-		t.Fatalf("IndexFormatVersion = %d, want 2", cmaf.IndexFormatVersion)
-	}
-	blob, err := cmaftest.MarshalMultiAudioIndex(orig, 987654321, cmaftest.IndexEncodeOptions{IncludePrebuiltInits: true})
+	got, prebuilt, err := cmaftest.BuildDirectIndex(orig)
 	if err != nil {
-		t.Fatalf("MarshalMultiAudioIndex: %v", err)
-	}
-	if gotVer := binary.LittleEndian.Uint16(blob[0x04:0x06]); gotVer != 2 {
-		t.Fatalf("header version = %d, want 2", gotVer)
-	}
-
-	// Clean cut: v1 blobs must be rejected.
-	v1Mut := append([]byte(nil), blob...)
-	binary.LittleEndian.PutUint16(v1Mut[0x04:0x06], 1)
-	recomputeBlobCRCs(v1Mut)
-	if _, _, err := cmaf.UnmarshalMultiAudioIndex(v1Mut, int64(len(mkvData))); !errors.Is(err, cmaf.ErrInvalidIndexBlob) {
-		t.Fatalf("expected ErrInvalidIndexBlob for legacy v1 version, got %v", err)
-	}
-
-	got, prebuilt, err := cmaf.UnmarshalMultiAudioIndex(blob, int64(len(mkvData)))
-	if err != nil {
-		t.Fatalf("UnmarshalMultiAudioIndex(v2): %v", err)
+		t.Fatalf("BuildDirectIndex: %v", err)
 	}
 	if _, err := got.BuildAudioInitSegment(1); !errors.Is(err, cmaf.ErrUnsupported) {
 		t.Fatalf("expected ErrUnsupported for TrueHD BuildAudioInitSegment on decoded index, got %v", err)
@@ -339,13 +319,13 @@ func TestIndexV2FullTrackMKVRoundTripAndV1Rejection(t *testing.T) {
 			len(prebuilt.Audios[0]), len(prebuilt.Audios[1]), len(prebuilt.Audios[2]))
 	}
 	if !reflect.DeepEqual(got.AudioTracks, orig.AudioTracks) {
-		t.Fatalf("AudioTracks mismatch after v2 round-trip:\n got=%+v\nwant=%+v", got.AudioTracks, orig.AudioTracks)
+		t.Fatalf("AudioTracks mismatch:\n got=%+v\nwant=%+v", got.AudioTracks, orig.AudioTracks)
 	}
 	if !reflect.DeepEqual(got.SubtitleTracks, orig.SubtitleTracks) {
-		t.Fatalf("SubtitleTracks mismatch after v2 round-trip:\n got=%+v\nwant=%+v", got.SubtitleTracks, orig.SubtitleTracks)
+		t.Fatalf("SubtitleTracks mismatch:\n got=%+v\nwant=%+v", got.SubtitleTracks, orig.SubtitleTracks)
 	}
 	if !bytes.Equal(got.MKVRawHeader(), orig.MKVRawHeader()) {
-		t.Fatal("MKVRawHeader mismatch after v2 round-trip")
+		t.Fatal("MKVRawHeader mismatch")
 	}
 }
 
@@ -605,17 +585,12 @@ func TestMKVGlobalBFrameReorderPreventsCrossSegmentTFDTOverlap(t *testing.T) {
 
 	r := bytes.NewReader(mkvData)
 
-	// Verify goby.idx.v2 preserves GlobalMaxReorderDepth and VideoReorderShift.
-	blob, err := cmaftest.MarshalMultiAudioIndex(orig, 111, cmaftest.IndexEncodeOptions{})
+	idx, err := cmaftest.UnmarshalBuiltIndex(orig)
 	if err != nil {
-		t.Fatalf("MarshalMultiAudioIndex: %v", err)
-	}
-	idx, _, err := cmaf.UnmarshalMultiAudioIndex(blob, int64(len(mkvData)))
-	if err != nil {
-		t.Fatalf("UnmarshalMultiAudioIndex: %v", err)
+		t.Fatalf("UnmarshalBuiltIndex: %v", err)
 	}
 	if idx.GlobalMaxReorderDepth != 3 || idx.VideoReorderShift != 600 {
-		t.Fatalf("round-trip reorder mismatch: depth=%d shift=%d", idx.GlobalMaxReorderDepth, idx.VideoReorderShift)
+		t.Fatalf("reorder mismatch: depth=%d shift=%d", idx.GlobalMaxReorderDepth, idx.VideoReorderShift)
 	}
 
 	segs := idx.Segments(4000)

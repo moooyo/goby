@@ -18,7 +18,6 @@ import (
 	"github.com/moooyo/goby/internal/kernel/cmaf/indexer"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
-	"github.com/moooyo/goby/internal/kernel/probe"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
@@ -447,22 +446,11 @@ func RunDetectMarkers(
 // using pure-Go on-demand MP4 moov / MKV Cues indexing with zero subprocess IPC.
 type PureGoMediaIndexBuilder struct{}
 
-var _ DirectMediaIndexBuilder = PureGoMediaIndexBuilder{}
+var _ MediaIndexBuilder = PureGoMediaIndexBuilder{}
 
 // NewPureGoMediaIndexBuilder returns the pure-Go MediaIndexBuilder.
 func NewPureGoMediaIndexBuilder() MediaIndexBuilder {
 	return PureGoMediaIndexBuilder{}
-}
-
-func (PureGoMediaIndexBuilder) BuildMediaIndex(
-	ctx context.Context,
-	backend storage.Backend,
-	relPath string,
-	sourceMtimeNS int64,
-	videoIdx int,
-	audioIdxs []int,
-) ([]byte, error) {
-	return BuildMediaIndexPureGo(ctx, backend, relPath, sourceMtimeNS, videoIdx, audioIdxs)
 }
 
 // BuildDirectMediaIndex parses an MP4/MOV or MKV/WebM container directly into an
@@ -475,19 +463,6 @@ func (PureGoMediaIndexBuilder) BuildDirectMediaIndex(
 	audioIdxs []int,
 ) (*cmaf.MultiAudioIndex, *cmaf.PrebuiltInits, error) {
 	return BuildDirectMediaIndexPureGo(ctx, backend, relPath, videoIdx, audioIdxs)
-}
-
-// MarshalMediaIndex serializes an in-memory *cmaf.MultiAudioIndex and optional
-// *cmaf.PrebuiltInits into a goby.idx.v2 binary blob for persistent L2 storage.
-func (PureGoMediaIndexBuilder) MarshalMediaIndex(
-	idx *cmaf.MultiAudioIndex,
-	prebuilt *cmaf.PrebuiltInits,
-	sourceMtimeNS int64,
-) ([]byte, error) {
-	return cmaf.MarshalMultiAudioIndex(idx, sourceMtimeNS, cmaf.IndexEncodeOptions{
-		IncludePrebuiltInits: true,
-		PrebuiltInits:        prebuilt,
-	})
 }
 
 // BuildDirectMediaIndexPureGo parses an MP4/MOV or MKV/WebM container directly
@@ -521,68 +496,6 @@ func BuildDirectMediaIndexPureGo(
 		return nil, nil, err
 	}
 	return idx, prebuilt, nil
-}
-
-// BuildMediaIndexPureGo parses an MP4/MOV or MKV/WebM container directly from
-// backend in pure Go and returns the serialized binary index blob.
-func BuildMediaIndexPureGo(
-	ctx context.Context,
-	backend storage.Backend,
-	relPath string,
-	sourceMtimeNS int64,
-	videoIdx int,
-	audioIdxs []int,
-) ([]byte, error) {
-	idx, prebuilt, err := BuildDirectMediaIndexPureGo(ctx, backend, relPath, videoIdx, audioIdxs)
-	if err != nil {
-		return nil, err
-	}
-	return cmaf.MarshalMultiAudioIndex(idx, sourceMtimeNS, cmaf.IndexEncodeOptions{
-		IncludePrebuiltInits: true,
-		PrebuiltInits:        prebuilt,
-	})
-}
-
-// RunProbeAndBuildMediaIndex executes deep libavformat probing in the local
-// goby-media-worker subprocess and builds the CMAF container index in pure Go.
-func RunProbeAndBuildMediaIndex(
-	ctx context.Context,
-	pool *gpupool.Pool,
-	backend storage.Backend,
-	relPath string,
-	sourceMtimeNS int64,
-) (facts probe.AssetFacts, indexBlob []byte, indexUnsupportedReason string, err error) {
-	if pool == nil || !pool.Enabled() {
-		return probe.AssetFacts{}, nil, "", gpupool.FallbackError{Reason: "background helper pool disabled"}
-	}
-	facts, err = NewRustMediaProber(pool, nil).Probe(ctx, backend, relPath)
-	if err != nil {
-		return probe.AssetFacts{}, nil, "", err
-	}
-	videoIdx := -1
-	var audioIdxs []int
-	for _, st := range facts.Streams {
-		switch st.Kind {
-		case probe.KindVideo:
-			if videoIdx < 0 {
-				videoIdx = st.Index
-			}
-		case probe.KindAudio:
-			audioIdxs = append(audioIdxs, st.Index)
-		}
-	}
-	if videoIdx < 0 && len(audioIdxs) == 0 {
-		return facts, nil, "no_playable_tracks", nil
-	}
-	raw, idxErr := BuildMediaIndexPureGo(ctx, backend, relPath, sourceMtimeNS, videoIdx, audioIdxs)
-	if idxErr != nil {
-		var fb cmaf.ErrFallback
-		if errors.As(idxErr, &fb) {
-			return facts, nil, strings.TrimSpace(fb.Reason), nil
-		}
-		return facts, nil, idxErr.Error(), nil
-	}
-	return facts, raw, "", nil
 }
 
 // ResizeImage dispatches an image resize/transcode job to the resident Rust

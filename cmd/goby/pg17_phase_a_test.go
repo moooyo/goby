@@ -203,7 +203,6 @@ func TestPG17SingleInstanceCatalogWakeupSyncE2E(t *testing.T) {
 	fg := pools.Foreground
 	catRepo := catalog.NewPGRepository(fg)
 	ingestRepo := ingest.NewPGRepository(fg)
-	indexStore := media.NewPGMediaIndexStore(fg)
 
 	mediaDir := t.TempDir()
 	storageCache := storage.NewConfinedCache(mediaDir)
@@ -246,12 +245,12 @@ func TestPG17SingleInstanceCatalogWakeupSyncE2E(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResolveAsset before: %v", err)
 	}
-	if metaBefore.IndexBlobKey != "" {
-		t.Fatalf("expected empty initial IndexBlobKey, got %q", metaBefore.IndexBlobKey)
+	if metaBefore.DurationMS != 0 {
+		t.Fatalf("expected initial DurationMS=0, got %d", metaBefore.DurationMS)
 	}
 
-	if err := indexStore.SetMediaIndexBlob(ctx, assetID, recs[0].MediaRevision, "sha256:idxblob-unified", 2); err != nil {
-		t.Fatalf("SetMediaIndexBlob: %v", err)
+	if _, err := fg.Exec(ctx, `UPDATE media_assets SET duration_ms = 6960000 WHERE id = $1`, assetID); err != nil {
+		t.Fatalf("update duration_ms: %v", err)
 	}
 	projector.NotifyCatalogChanged(ctx, catalog.CatalogDelta{
 		LibraryID: libRec.ID,
@@ -263,7 +262,7 @@ func TestPG17SingleInstanceCatalogWakeupSyncE2E(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResolveAsset after: %v", err)
 	}
-	if metaAfter.IndexBlobKey != "sha256:idxblob-unified" {
-		t.Fatalf("PGAssetResolver stayed stale: got %q, want %q", metaAfter.IndexBlobKey, "sha256:idxblob-unified")
+	if metaAfter.DurationMS != 6960000 {
+		t.Fatalf("PGAssetResolver stayed stale: got duration_ms=%d, want 6960000", metaAfter.DurationMS)
 	}
 }

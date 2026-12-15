@@ -4,23 +4,22 @@ import "github.com/moooyo/goby/internal/kernel/cmaf"
 
 // Type aliases to exported cmaf domain types.
 type (
-	Codec              = cmaf.Codec
-	ColorInfo          = cmaf.ColorInfo
-	ErrFallback        = cmaf.ErrFallback
-	IndexEncodeOptions = cmaf.IndexEncodeOptions
-	Keyframe           = cmaf.Keyframe
-	MKVCueEntry        = cmaf.MKVCueEntry
-	MKVDecodedBlock    = cmaf.MKVDecodedBlock
-	MP4Box             = cmaf.MP4Box
-	MP4CTTSEntry       = cmaf.MP4CTTSEntry
-	MP4STSCEntry       = cmaf.MP4STSCEntry
-	MP4STTSEntry       = cmaf.MP4STTSEntry
-	MP4TrackTable      = cmaf.MP4TrackTable
-	MultiAudioIndex    = cmaf.MultiAudioIndex
-	MultiAudioTrack    = cmaf.MultiAudioTrack
-	PrebuiltInits      = cmaf.PrebuiltInits
-	SubtitleTrack      = cmaf.SubtitleTrack
-	TrackConfig        = cmaf.TrackConfig
+	Codec           = cmaf.Codec
+	ColorInfo       = cmaf.ColorInfo
+	ErrFallback     = cmaf.ErrFallback
+	Keyframe        = cmaf.Keyframe
+	MKVCueEntry     = cmaf.MKVCueEntry
+	MKVDecodedBlock = cmaf.MKVDecodedBlock
+	MP4Box          = cmaf.MP4Box
+	MP4CTTSEntry    = cmaf.MP4CTTSEntry
+	MP4STSCEntry    = cmaf.MP4STSCEntry
+	MP4STTSEntry    = cmaf.MP4STTSEntry
+	MP4TrackTable   = cmaf.MP4TrackTable
+	MultiAudioIndex = cmaf.MultiAudioIndex
+	MultiAudioTrack = cmaf.MultiAudioTrack
+	PrebuiltInits   = cmaf.PrebuiltInits
+	SubtitleTrack   = cmaf.SubtitleTrack
+	TrackConfig     = cmaf.TrackConfig
 )
 
 const (
@@ -40,8 +39,6 @@ const (
 	CodecPCM    = cmaf.CodecPCM
 	CodecOther  = cmaf.CodecOther
 
-	IndexFormatVersion       = cmaf.IndexFormatVersion
-	IndexFlagPrebuiltInits   = cmaf.IndexFlagPrebuiltInits
 	MaxIndexMemoryBytes      = cmaf.MaxIndexMemoryBytes
 	MaxMP4MoovBytes          = cmaf.MaxMP4MoovBytes
 	MaxMKVHeaderElementBytes = cmaf.MaxMKVHeaderElementBytes
@@ -68,9 +65,6 @@ const (
 )
 
 var (
-	ErrInvalidIndexBlob    = cmaf.ErrInvalidIndexBlob
-	MarshalMultiAudioIndex = cmaf.MarshalMultiAudioIndex
-
 	BuildDFLaPayload     = cmaf.BuildDFLaPayload
 	OpusHeadToDOps       = cmaf.OpusHeadToDOps
 	RescaleInt64         = cmaf.RescaleInt64

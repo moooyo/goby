@@ -158,7 +158,6 @@ func TestServePGSManifestAndChunkedWindows(t *testing.T) {
 }
 
 func TestServeLiveMKVPGSManifestAndWindowsWithoutBlob(t *testing.T) {
-	ctx := context.Background()
 	mkvBytes, builtIdx := buildSyntheticLivePGSMKVForService(t)
 	memBackend, err := storage.NewMemoryBackendFromMap(map[string][]byte{
 		"BluRay/Movie.mkv": mkvBytes,
@@ -167,15 +166,7 @@ func TestServeLiveMKVPGSManifestAndWindowsWithoutBlob(t *testing.T) {
 		t.Fatalf("NewMemoryBackendFromMap: %v", err)
 	}
 
-	idxBytes, err := cmaftest.MarshalMultiAudioIndex(builtIdx, 1000, cmaftest.IndexEncodeOptions{})
-	if err != nil {
-		t.Fatalf("MarshalMultiAudioIndex: %v", err)
-	}
 	blobs := blob.NewMemoryStore()
-	idxBlobKey, _, err := blobs.Put(ctx, bytes.NewReader(idxBytes))
-	if err != nil {
-		t.Fatalf("put index blob: %v", err)
-	}
 
 	// Note: Subtitles[0].BlobKey is intentionally EMPTY (not yet extracted!).
 	asset := AssetMeta{
@@ -186,8 +177,6 @@ func TestServeLiveMKVPGSManifestAndWindowsWithoutBlob(t *testing.T) {
 		MtimeNS:       1000,
 		DurationMS:    180_000,
 		MediaRevision: 2,
-		IndexBlobKey:  idxBlobKey,
-		IndexVersion:  2,
 		Subtitles: []SubtitleMeta{
 			{Index: 1, Codec: "hdmv_pgs_subtitle", Language: "eng"},
 		},
@@ -201,9 +190,10 @@ func TestServeLiveMKVPGSManifestAndWindowsWithoutBlob(t *testing.T) {
 		t.Fatalf("NewSigner: %v", err)
 	}
 	svc, err := NewService(Config{
-		Signer: signer,
-		Assets: &mapAssetResolver{assets: map[int64]AssetMeta{88: asset}, backend: memBackend},
-		Blobs:  blobs,
+		Signer:       signer,
+		Assets:       &mapAssetResolver{assets: map[int64]AssetMeta{88: asset}, backend: memBackend},
+		Blobs:        blobs,
+		IndexBuilder: &staticIndexBuilder{blobs: map[string]*cmaftest.BuiltIndex{"BluRay/Movie.mkv": builtIdx}},
 	})
 	if err != nil {
 		t.Fatalf("NewService: %v", err)

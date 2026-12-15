@@ -28,27 +28,19 @@ func buildIndexPureGo(
 	filePath string,
 	videoIdx int,
 	audioIdxs []int,
-) ([]byte, *cmaf.MultiAudioIndex, *cmaf.PrebuiltInits) {
+) (*cmaf.MultiAudioIndex, *cmaf.PrebuiltInits) {
 	t.Helper()
-	fi, err := os.Stat(filePath)
-	if err != nil {
-		t.Fatalf("stat %s: %v", filePath, err)
-	}
 	backend, err := storage.NewPOSIXBackend(filepath.Dir(filePath))
 	if err != nil {
 		t.Fatalf("NewPOSIXBackend: %v", err)
 	}
 	defer func() { _ = backend.Close() }()
 
-	blobBytes, err := media.BuildMediaIndexPureGo(ctx, backend, filepath.Base(filePath), fi.ModTime().UnixNano(), videoIdx, audioIdxs)
+	idx, prebuilt, err := media.BuildDirectMediaIndexPureGo(ctx, backend, filepath.Base(filePath), videoIdx, audioIdxs)
 	if err != nil {
-		t.Fatalf("media.BuildMediaIndexPureGo(%s): %v", filepath.Base(filePath), err)
+		t.Fatalf("media.BuildDirectMediaIndexPureGo(%s): %v", filepath.Base(filePath), err)
 	}
-	idx, prebuilt, err := cmaf.UnmarshalMultiAudioIndex(blobBytes, fi.Size())
-	if err != nil {
-		t.Fatalf("UnmarshalMultiAudioIndex(%s): %v", filepath.Base(filePath), err)
-	}
-	return blobBytes, idx, prebuilt
+	return idx, prebuilt
 }
 
 func TestPureGoBuildMediaIndex_CorruptAndL3MissRemux(t *testing.T) {
@@ -66,7 +58,7 @@ func TestPureGoBuildMediaIndex_CorruptAndL3MissRemux(t *testing.T) {
 	}
 	defer func() { _ = backend.Close() }()
 
-	if _, err := media.BuildMediaIndexPureGo(ctx, backend, "corrupt.mkv", 0, 0, nil); !errors.Is(err, cmaf.ErrUnsupported) {
+	if _, _, err := media.BuildDirectMediaIndexPureGo(ctx, backend, "corrupt.mkv", 0, nil); !errors.Is(err, cmaf.ErrUnsupported) {
 		t.Fatalf("corrupt container err = %v, want cmaf.ErrUnsupported", err)
 	}
 
@@ -172,22 +164,21 @@ type testGoMediaIndexBuilder struct{}
 
 var _ mediaplane.MediaIndexBuilder = testGoMediaIndexBuilder{}
 
-func (testGoMediaIndexBuilder) BuildMediaIndex(
+func (testGoMediaIndexBuilder) BuildDirectMediaIndex(
 	ctx context.Context,
 	backend storage.Backend,
 	relPath string,
-	sourceMtimeNS int64,
 	videoIdx int,
 	audioIdxs []int,
-) ([]byte, error) {
+) (*cmaf.MultiAudioIndex, *cmaf.PrebuiltInits, error) {
 	ra, size, err := backend.OpenReaderAt(ctx, relPath)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	blob, regErr := cmaftest.BuildRegisteredIndexBlob(ra, size, videoIdx, audioIdxs, sourceMtimeNS, cmaftest.IndexEncodeOptions{IncludePrebuiltInits: true})
+	idx, prebuilt, regErr := cmaftest.BuildRegisteredDirectIndex(ra, size, videoIdx, audioIdxs)
 	_ = ra.Close()
 	if regErr == nil {
-		return blob, nil
+		return idx, prebuilt, nil
 	}
-	return media.BuildMediaIndexPureGo(ctx, backend, relPath, sourceMtimeNS, videoIdx, audioIdxs)
+	return media.BuildDirectMediaIndexPureGo(ctx, backend, relPath, videoIdx, audioIdxs)
 }

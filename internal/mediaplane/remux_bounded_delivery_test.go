@@ -93,17 +93,17 @@ func (c *countingVirtualRA) ReadAt(p []byte, off int64) (int, error) {
 	return n, err
 }
 
-// staticIndexBuilder returns pre-encoded goby.idx.v2 blobs keyed by relPath.
+// staticIndexBuilder returns pre-built in-memory synthetic indices keyed by relPath.
 type staticIndexBuilder struct {
-	blobs map[string][]byte
+	blobs map[string]*cmaftest.BuiltIndex
 }
 
-func (b *staticIndexBuilder) BuildMediaIndex(_ context.Context, _ storage.Backend, relPath string, _ int64, _ int, _ []int) ([]byte, error) {
-	raw, ok := b.blobs[relPath]
+func (b *staticIndexBuilder) BuildDirectMediaIndex(_ context.Context, _ storage.Backend, relPath string, _ int, _ []int) (*cmaf.MultiAudioIndex, *cmaf.PrebuiltInits, error) {
+	built, ok := b.blobs[relPath]
 	if !ok {
-		return nil, ErrAssetNotFound
+		return nil, nil, ErrAssetNotFound
 	}
-	return raw, nil
+	return cmaftest.BuildDirectIndex(built)
 }
 
 // mpVirtualMP4RA synthesizes deterministic AVCC4 H.264 samples across multiple
@@ -120,7 +120,7 @@ type mpVirtualMP4RA struct {
 	maxOffRead   atomic.Int64
 }
 
-func buildVirtualMP4Asset(t testing.TB, segFrameCounts []int, segFrameSizes []uint32, segDursMS []int64) (*mpVirtualMP4RA, []byte, int64) {
+func buildVirtualMP4Asset(t testing.TB, segFrameCounts []int, segFrameSizes []uint32, segDursMS []int64) (*mpVirtualMP4RA, *cmaftest.BuiltIndex, int64) {
 	t.Helper()
 	const (
 		baseOff   int64  = 4096
@@ -201,11 +201,7 @@ func buildVirtualMP4Asset(t testing.TB, segFrameCounts []int, segFrameSizes []ui
 			},
 		},
 	}
-	blob, err := cmaftest.MarshalMultiAudioIndex(built, 1, cmaftest.IndexEncodeOptions{IncludePrebuiltInits: true})
-	if err != nil {
-		t.Fatalf("MarshalMultiAudioIndex(MP4): %v", err)
-	}
-	return ra, blob, curMS
+	return ra, built, curMS
 }
 
 func (v *mpVirtualMP4RA) ReadAt(p []byte, off int64) (int, error) {
@@ -322,7 +318,7 @@ func appendTestEBMLVINT4(dst []byte, v int64) []byte {
 	return binary.BigEndian.AppendUint32(dst, uint32(v)|0x10000000)
 }
 
-func buildVirtualMKVAsset(t *testing.T, videoSizes []int, audioSize int, frameDurMS int64) (*mpVirtualMKVRA, []byte, int64) {
+func buildVirtualMKVAsset(t *testing.T, videoSizes []int, audioSize int, frameDurMS int64) (*mpVirtualMKVRA, *cmaftest.BuiltIndex, int64) {
 	t.Helper()
 	const (
 		clusterOff     int64  = 256
@@ -434,11 +430,7 @@ func buildVirtualMKVAsset(t *testing.T, videoSizes []int, audioSize int, frameDu
 			Cues:           []cmaftest.MKVCueEntry{{CueTime: 0, TimeMS: 0, ClusterOffset: clusterOff}},
 		},
 	}
-	blob, err := cmaftest.MarshalMultiAudioIndex(built, 1, cmaftest.IndexEncodeOptions{IncludePrebuiltInits: true})
-	if err != nil {
-		t.Fatalf("MarshalMultiAudioIndex(MKV): %v", err)
-	}
-	return ra, blob, durMS
+	return ra, built, durMS
 }
 
 func (v *mpVirtualMKVRA) ReadAt(p []byte, off int64) (int, error) {
@@ -717,7 +709,7 @@ func TestRemuxBoundedDelivery_LargeMP4OverHTTPBoundedMemoryAndCachePreserved(t *
 		Segments:            ring,
 		BlockCacheBlockSize: 2 << 20,
 		BlockCacheMaxBytes:  8 << 20,
-		IndexBuilder:        &staticIndexBuilder{blobs: map[string][]byte{"movies/huge.mp4": idxBlob}},
+		IndexBuilder:        &staticIndexBuilder{blobs: map[string]*cmaftest.BuiltIndex{"movies/huge.mp4": idxBlob}},
 		Assets: &mapAssetResolver{
 			backend: backend,
 			assets: map[int64]AssetMeta{
@@ -923,7 +915,7 @@ func TestRemuxBoundedDelivery_LargeMKVVideoBypassesCacheWhileSmallAudioCaches(t 
 		Segments:            ring,
 		BlockCacheBlockSize: 2 << 20,
 		BlockCacheMaxBytes:  8 << 20,
-		IndexBuilder:        &staticIndexBuilder{blobs: map[string][]byte{"movies/huge.mkv": idxBlob}},
+		IndexBuilder:        &staticIndexBuilder{blobs: map[string]*cmaftest.BuiltIndex{"movies/huge.mkv": idxBlob}},
 		Assets: &mapAssetResolver{
 			backend: backend,
 			assets: map[int64]AssetMeta{
@@ -1085,7 +1077,7 @@ func TestRemuxBoundedDelivery_CacheAdmissionLimitIndependentOfBoxLimit(t *testin
 	svc, err := NewService(Config{
 		Signer:       signer,
 		Segments:     ring,
-		IndexBuilder: &staticIndexBuilder{blobs: map[string][]byte{"movies/tightcache.mp4": idxBlob}},
+		IndexBuilder: &staticIndexBuilder{blobs: map[string]*cmaftest.BuiltIndex{"movies/tightcache.mp4": idxBlob}},
 		Assets: &mapAssetResolver{
 			backend: backend,
 			assets: map[int64]AssetMeta{
@@ -1192,10 +1184,7 @@ func TestRemuxBoundedDelivery_OversizedSingleSampleReturns422ZeroPartialBytes(t 
 				},
 			},
 		}
-		blob, err := cmaftest.MarshalMultiAudioIndex(built, 1, cmaftest.IndexEncodeOptions{IncludePrebuiltInits: true})
-		if err != nil {
-			t.Fatalf("MarshalMultiAudioIndex: %v", err)
-		}
+		blob := built
 		backend := &virtualFileBackend{files: map[string]virtualFileEntry{"oversize.mp4": {ra: ra, size: cur}}}
 		ring, err := segcache.NewRingStore(16<<20, "")
 		if err != nil {
@@ -1207,7 +1196,7 @@ func TestRemuxBoundedDelivery_OversizedSingleSampleReturns422ZeroPartialBytes(t 
 		svc, err := NewService(Config{
 			Signer:       signer,
 			Segments:     ring,
-			IndexBuilder: &staticIndexBuilder{blobs: map[string][]byte{"oversize.mp4": blob}},
+			IndexBuilder: &staticIndexBuilder{blobs: map[string]*cmaftest.BuiltIndex{"oversize.mp4": blob}},
 			Assets: &mapAssetResolver{
 				backend: backend,
 				assets: map[int64]AssetMeta{
@@ -1256,7 +1245,7 @@ func TestRemuxBoundedDelivery_OversizedSingleSampleReturns422ZeroPartialBytes(t 
 			Segments:            ring,
 			BlockCacheBlockSize: 2 << 20,
 			BlockCacheMaxBytes:  8 << 20,
-			IndexBuilder:        &staticIndexBuilder{blobs: map[string][]byte{"oversize.mkv": blob}},
+			IndexBuilder:        &staticIndexBuilder{blobs: map[string]*cmaftest.BuiltIndex{"oversize.mkv": blob}},
 			Assets: &mapAssetResolver{
 				backend: backend,
 				assets: map[int64]AssetMeta{
@@ -1332,7 +1321,7 @@ func TestRemuxBoundedDelivery_MidStreamFailureAbortsHTTPNeverFalseEOS(t *testing
 			Segments:            ring,
 			BlockCacheBlockSize: 2 << 20,
 			BlockCacheMaxBytes:  8 << 20,
-			IndexBuilder:        &staticIndexBuilder{blobs: map[string][]byte{"fail.mp4": blob}},
+			IndexBuilder:        &staticIndexBuilder{blobs: map[string]*cmaftest.BuiltIndex{"fail.mp4": blob}},
 			Assets: &mapAssetResolver{
 				backend: backend,
 				assets: map[int64]AssetMeta{
@@ -1368,7 +1357,7 @@ func TestRemuxBoundedDelivery_MidStreamFailureAbortsHTTPNeverFalseEOS(t *testing
 		svc, err := NewService(Config{
 			Signer:       signer,
 			Segments:     ring,
-			IndexBuilder: &staticIndexBuilder{blobs: map[string][]byte{"trunc.mp4": blob}},
+			IndexBuilder: &staticIndexBuilder{blobs: map[string]*cmaftest.BuiltIndex{"trunc.mp4": blob}},
 			Assets: &mapAssetResolver{
 				backend: backend,
 				assets: map[int64]AssetMeta{
@@ -1417,7 +1406,7 @@ func TestRemuxBoundedDelivery_MidStreamFailureAbortsHTTPNeverFalseEOS(t *testing
 			Segments:            ring,
 			BlockCacheBlockSize: 2 << 20,
 			BlockCacheMaxBytes:  4 << 20, // small block cache so Pass 2 re-reads frame 60
-			IndexBuilder:        &staticIndexBuilder{blobs: map[string][]byte{"fail.mkv": blob}},
+			IndexBuilder:        &staticIndexBuilder{blobs: map[string]*cmaftest.BuiltIndex{"fail.mkv": blob}},
 			Assets: &mapAssetResolver{
 				backend: backend,
 				assets: map[int64]AssetMeta{
@@ -1465,7 +1454,7 @@ func TestRemuxBoundedDelivery_MidStreamFailureAbortsHTTPNeverFalseEOS(t *testing
 			Segments:            ring,
 			BlockCacheBlockSize: 2 << 20,
 			BlockCacheMaxBytes:  2 << 20,
-			IndexBuilder:        &staticIndexBuilder{blobs: map[string][]byte{"fail_raw.mkv": blob}},
+			IndexBuilder:        &staticIndexBuilder{blobs: map[string]*cmaftest.BuiltIndex{"fail_raw.mkv": blob}},
 			Assets: &mapAssetResolver{
 				backend: backend,
 				assets: map[int64]AssetMeta{
@@ -1538,7 +1527,7 @@ func TestRemuxBoundedDelivery_ProgressiveBackpressureAndWindowedTimeline(t *test
 		Segments:            ring,
 		BlockCacheBlockSize: 2 << 20,
 		BlockCacheMaxBytes:  8 << 20,
-		IndexBuilder:        &staticIndexBuilder{blobs: map[string][]byte{"win.mp4": blob}},
+		IndexBuilder:        &staticIndexBuilder{blobs: map[string]*cmaftest.BuiltIndex{"win.mp4": blob}},
 		Assets: &mapAssetResolver{
 			backend: backend,
 			assets: map[int64]AssetMeta{
@@ -1658,7 +1647,7 @@ func TestRemuxBoundedDelivery_WarmHitHotPathNoStatsOrExtraGet(t *testing.T) {
 	svc, err := NewService(Config{
 		Signer:       signer,
 		Segments:     store,
-		IndexBuilder: &staticIndexBuilder{blobs: map[string][]byte{"hot.mp4": blob}},
+		IndexBuilder: &staticIndexBuilder{blobs: map[string]*cmaftest.BuiltIndex{"hot.mp4": blob}},
 		Assets: &mapAssetResolver{
 			backend: backend,
 			assets: map[int64]AssetMeta{

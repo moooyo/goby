@@ -67,7 +67,6 @@ type Dependencies struct {
 	Prober                ingest.Prober
 	LibraryTargetResolver media.LibraryTargetResolver
 	ExternalSubtitleStore media.ExternalSubtitleStore
-	MediaIndexStore       media.MediaIndexStore
 	MediaIndexBuilder     media.MediaIndexBuilder
 	AssetLibraryResolver  func(ctx context.Context, assetID int64) (int64, bool)
 	AssetItemResolver     func(ctx context.Context, assetID int64) (int64, bool)
@@ -385,11 +384,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		SharedFonts:                     sharedFonts,
 		Transcoder:                      transcodeAdapter,
 		GridDurationMS:                  cfg.TranscodeGridMS,
-		OnIndexMiss: handlers.OnIndexMiss(handlers.Deps{
-			Runner: jobsRunner, Logger: logger, NodeID: cfg.NodeID, Blobs: derivedBlobs, MediaIndexStore: deps.MediaIndexStore,
-			AssetResolver: deps.AssetResolver, Catalog: catalogSvc, Notifier: projector,
-		}),
-		Now: nowFn,
+		Now:                             nowFn,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("goby-next: init mediaplane: %w", err)
@@ -409,10 +404,6 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		interactiveIndexBuilder = media.NewPureGoMediaIndexBuilder()
 	}
 	mediaPlaneSvc.SetMediaIndexBuilder(interactiveIndexBuilder)
-	bgIndexBuilder := deps.MediaIndexBuilder
-	if bgIndexBuilder == nil {
-		bgIndexBuilder = media.NewPureGoMediaIndexBuilder()
-	}
 
 	codecProvider := compute.NewServerVideoCodecProvider(helperRT.LocalSWEncoders, helperRT.LocalHW)
 	loginRLCfg := identity.DefaultLoginRateLimiterConfig()
@@ -479,7 +470,6 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		CatalogStats:     adminapi.NewCatalogMetricsProvider(catalogSvc),
 		HTTPMetrics:      adminapi.NewHTTPMetricsProvider(httpStats),
 		PGPoolStats:      pgPoolStats,
-		IndexBlobStats:   adminapi.NewIndexBlobStatsProvider(mediaPlaneSvc),
 		Diagnostics:      diagnostics,
 		MediaDiagnostics: mediaDiag,
 		HealthChecker:    healthChecker,
@@ -600,10 +590,8 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		Blobs:                 derivedBlobs,
 		Notifier:              projector,
 		AssetResolver:         deps.AssetResolver,
-		IndexBuilder:          bgIndexBuilder,
 		TargetResolver:        deps.LibraryTargetResolver,
 		ExternalSubtitleStore: deps.ExternalSubtitleStore,
-		MediaIndexStore:       deps.MediaIndexStore,
 		AssetItemIDResolver:   pipelines.AssetItemIDResolver,
 		Analyzer:              pipelines.Analyzer,
 		Subtitles:             pipelines.Subtitles,

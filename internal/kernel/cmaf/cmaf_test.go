@@ -922,13 +922,9 @@ func TestMP4ELSTBFrameZeroStartDriftAndAudioPriming(t *testing.T) {
 		})
 
 		r := bytes.NewReader(mp4Bytes)
-		blob, err := cmaftest.MarshalMultiAudioIndex(built, 1, cmaftest.IndexEncodeOptions{IncludePrebuiltInits: true})
+		idx, err := cmaftest.UnmarshalBuiltIndex(built)
 		if err != nil {
-			t.Fatalf("MarshalMultiAudioIndex: %v", err)
-		}
-		idx, _, err := cmaf.UnmarshalMultiAudioIndex(blob, int64(len(mp4Bytes)))
-		if err != nil {
-			t.Fatalf("UnmarshalMultiAudioIndex: %v", err)
+			t.Fatalf("UnmarshalBuiltIndex: %v", err)
 		}
 
 		segs := idx.Segments(2000)
