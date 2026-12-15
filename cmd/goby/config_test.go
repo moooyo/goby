@@ -421,34 +421,26 @@ func TestLoadConfigLogLevelAndMetricsToken(t *testing.T) {
 	}
 }
 
-func TestLoadConfigSpecializedHelperBins(t *testing.T) {
+func TestLoadConfigMediaWorkerBin(t *testing.T) {
 	cfg, err := LoadConfig(func(k string) string {
-		switch k {
-		case "GOBY_HELPER_BIN":
-			return "/usr/local/bin/goby-gpu-helper"
-		case "GOBY_CPU_HELPER_BIN":
-			return "/usr/local/bin/goby-cpu-helper"
-		case "GOBY_FONT_HELPER_BIN":
-			return "/usr/local/bin/goby-font-helper"
-		default:
-			return ""
+		if k == "GOBY_MEDIA_WORKER_BIN" {
+			return "/usr/local/bin/goby-media-worker"
 		}
+		return ""
 	})
 	if err != nil {
-		t.Fatalf("LoadConfig specialized helpers: %v", err)
+		t.Fatalf("LoadConfig media worker bin: %v", err)
 	}
-	if cfg.HelperBin != "/usr/local/bin/goby-gpu-helper" ||
-		cfg.CPUHelperBin != "/usr/local/bin/goby-cpu-helper" ||
-		cfg.FontHelperBin != "/usr/local/bin/goby-font-helper" {
-		t.Fatalf("unexpected helper bins: gpu=%q cpu=%q font=%q", cfg.HelperBin, cfg.CPUHelperBin, cfg.FontHelperBin)
+	if cfg.HelperBin != "/usr/local/bin/goby-media-worker" {
+		t.Fatalf("unexpected helper bin: %q", cfg.HelperBin)
 	}
 
 	for _, tc := range []struct {
 		env string
 		val string
 	}{
-		{"GOBY_CPU_HELPER_BIN", "/tmp/bad\ncpu"},
-		{"GOBY_FONT_HELPER_BIN", "/tmp/bad\rfont"},
+		{"GOBY_MEDIA_WORKER_BIN", "/tmp/bad\nworker"},
+		{"GOBY_HELPER_BIN", "/tmp/bad\rhelper"},
 	} {
 		if _, err := LoadConfig(func(k string) string {
 			if k == tc.env {

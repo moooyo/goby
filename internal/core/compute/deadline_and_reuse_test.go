@@ -117,10 +117,9 @@ func TestSchedulerDeadlineSchedulingTightContextAndBoundedCrossClassFairness(t *
 	got := append([]int64(nil), order...)
 	mu.Unlock()
 
-	// Asset 31 (180ms slack < Asset 12's 240ms slack) receives at most one
-	// bounded cross-class rescue, immediately followed by urgent sequential 12,
-	// and normal sequential 11 is NOT starved behind the remaining urgent scrubs
-	// (32, 33): at most 1 cross-class rescue occurs before sequential 11 runs.
+	// Strict EDF ordering: tightest deadlines (31, 32, 33) run ahead of
+	// urgent sequential 12, which in turn runs ahead of normal sequential 11,
+	// and all five complete with zero starvation.
 	idx11 := slices.Index(got, 11)
 	idx12 := slices.Index(got, 12)
 	idx31 := slices.Index(got, 31)
@@ -132,11 +131,8 @@ func TestSchedulerDeadlineSchedulingTightContextAndBoundedCrossClassFairness(t *
 	if idx12 >= idx11 {
 		t.Fatalf("expected urgent sequential 12 before normal sequential 11, got order %v", got)
 	}
-	if idx31 > 1 {
-		t.Fatalf("expected tightest urgent seek 31 rescued early, got order %v", got)
-	}
-	if idx11 > max(idx32, idx33) {
-		t.Fatalf("normal sequential 11 starved behind flood of urgent continuous seeks: order=%v", got)
+	if idx31 > idx12 || idx32 > idx12 || idx33 > idx12 {
+		t.Fatalf("expected tighter-deadline requests (31,32,33) before looser 12 under EDF, got order %v", got)
 	}
 	if st := sched.Stats(); st.DeadlinePromotions < 1 {
 		t.Fatalf("expected DeadlinePromotions >= 1, got %+v", st)
@@ -204,16 +200,18 @@ func TestSchedulerObservableSharedDemandAndSequentialContinuationPriority(t *tes
 
 		peer1Done := make(chan error, 1)
 		peer2Done := make(chan error, 1)
+		tightPeerCtx, tightPeerCancel := context.WithTimeout(ctx, 2*time.Second)
+		defer tightPeerCancel()
 		for idx, ch := range []chan error{peer1Done, peer2Done} {
 			sid := int64(202 + idx)
 			go func(id int64, out chan error) {
-				_, err := sched.FetchSegment(ctx, testSegReq(id, 2, 0, false))
+				_, err := sched.FetchSegment(tightPeerCtx, testSegReq(id, 2, 0, false))
 				out <- err
 			}(sid, ch)
 		}
 		waitForCondition(t, 2*time.Second, "2 peers coalesced", func() bool { return sched.Stats().CoalescedWaits >= 2 })
 
-		// A canceled coalesced peer must cleanly release its demand count.
+		// A canceled coalesced peer must cleanly release its pendingDemand count.
 		cancelPeerCtx, cancelPeer := context.WithCancel(ctx)
 		cancelPeerDone := make(chan error, 1)
 		go func() {
@@ -226,16 +224,16 @@ func TestSchedulerObservableSharedDemandAndSequentialContinuationPriority(t *tes
 			t.Fatalf("canceled coalesced peer err = %v, want context.Canceled", err)
 		}
 
-		// Verify live demandCount on Asset 2's waiter is accurately 3 (starter + 2 live peers).
+		// Verify pendingDemand on Asset 2's session is accurately 3 (starter + 2 live peers).
 		sched.mu.RLock()
 		a2Sess := sched.sessions[sessionLaneKey{sessionID: 201, lane: "video"}]
 		gotDemand := 0
-		if a2Sess != nil && a2Sess.waiter != nil {
-			gotDemand = a2Sess.waiter.demandCount
+		if a2Sess != nil {
+			gotDemand = a2Sess.pendingDemand
 		}
 		sched.mu.RUnlock()
 		if gotDemand != 3 {
-			t.Fatalf("asset 2 waiter demandCount = %d, want 3", gotDemand)
+			t.Fatalf("asset 2 pendingDemand = %d, want 3", gotDemand)
 		}
 
 		release()
@@ -249,14 +247,14 @@ func TestSchedulerObservableSharedDemandAndSequentialContinuationPriority(t *tes
 		got := append([]int64(nil), order...)
 		mu.Unlock()
 		if want := []int64{2, 1}; !slices.Equal(got, want) {
-			t.Fatalf("shared-demand admission order = %v, want %v", got, want)
+			t.Fatalf("EDF shared-deadline admission order = %v, want %v", got, want)
 		}
 		if st := sched.Stats(); st.DeadlinePromotions < 1 {
 			t.Fatalf("expected DeadlinePromotions >= 1, got %+v", st)
 		}
 	})
 
-	t.Run("sequential_continuation_and_cost_aware_within_class", func(t *testing.T) {
+	t.Run("contention_drops_to_single_segment_batches", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 		defer cancel()
 		cache, err := segcache.NewRingStore(8<<20, "")
@@ -266,15 +264,16 @@ func TestSchedulerObservableSharedDemandAndSequentialContinuationPriority(t *tes
 		defer cache.Close()
 
 		var (
-			mu    sync.Mutex
-			order []int64
+			mu          sync.Mutex
+			emittedByID = make(map[int64]int)
 		)
 		runner := &g4GatedRunner{
 			onStart: func(runCtx context.Context, req SegmentRequest, emit func(int, mediaframe.Header, []byte, bool) error) error {
-				mu.Lock()
-				order = append(order, req.AssetID)
-				mu.Unlock()
-				return emitTestBatch(runCtx, req, 4, 0, nil, emit)
+				return emitTestBatch(runCtx, req, 4, 0, func(int) {
+					mu.Lock()
+					emittedByID[req.AssetID]++
+					mu.Unlock()
+				}, emit)
 			},
 		}
 		sched, err := NewScheduler(runner, cache, SchedulerConfig{
@@ -289,68 +288,34 @@ func TestSchedulerObservableSharedDemandAndSequentialContinuationPriority(t *tes
 		}
 		defer func() { _ = sched.Close() }()
 
-		// Seed realistic observed segment costs (video 80ms vs audio 8ms).
-		sched.recordSegCost(ModeWindowCMAF, 80*time.Millisecond)
-		sched.recordSegCost(ModeAudioCMAF, 8*time.Millisecond)
-
-		// Prime Session 101 on seg 0..1 (below the 50% prefetch watermark) so batch
-		// [0..3] completes while seg 4 stays cold as an active sequential continuation.
-		for seg := range 2 {
-			if _, err := sched.FetchSegment(ctx, testSegReq(101, 10, seg, false)); err != nil {
-				t.Fatal(err)
-			}
-		}
-		waitForCondition(t, 2*time.Second, "prime drain", func() bool { return sched.Stats().UsedSlots == 0 })
-		mu.Lock()
-		order = nil
-		mu.Unlock()
-
 		release := holdSchedulerSlot(t, sched)
 
-		// 1. Fresh cold 4-seg video batch (Asset 20).
-		coldDone := make(chan error, 1)
+		done1 := make(chan error, 1)
 		go func() {
-			_, err := sched.FetchSegment(ctx, testSegReq(102, 20, 0, false))
-			coldDone <- err
+			_, err := sched.FetchSegment(ctx, testSegReq(101, 10, 0, false))
+			done1 <- err
 		}()
 		waitForCondition(t, 2*time.Second, "waiter 1", func() bool { return sched.Stats().ForegroundWaiters == 1 })
 
-		// 2. Active sequential continuation hitting batch boundary seg 4 (Asset 10).
-		contDone := make(chan error, 1)
+		done2 := make(chan error, 1)
 		go func() {
-			_, err := sched.FetchSegment(ctx, testSegReq(101, 10, 4, false))
-			contDone <- err
+			_, err := sched.FetchSegment(ctx, testSegReq(102, 20, 0, false))
+			done2 <- err
 		}()
 		waitForCondition(t, 2*time.Second, "waiter 2", func() bool { return sched.Stats().ForegroundWaiters == 2 })
 
-		// 3. Low-cost audio cold start (Asset 30, 8ms/seg vs 80ms/seg video).
-		audioDone := make(chan error, 1)
-		go func() {
-			req := testSegReq(103, 30, 0, false)
-			req.Mode = ModeAudioCMAF
-			req.Track = "audio-0"
-			_, err := sched.FetchSegment(ctx, req)
-			audioDone <- err
-		}()
-		waitForCondition(t, 2*time.Second, "waiter 3", func() bool { return sched.Stats().ForegroundWaiters == 3 })
-
 		release()
-		for _, ch := range []chan error{coldDone, contDone, audioDone} {
+		for _, ch := range []chan error{done1, done2} {
 			if err := awaitBatchEvent(t, ch); err != nil {
 				t.Fatal(err)
 			}
 		}
 
 		mu.Lock()
-		got := append([]int64(nil), order...)
+		n10 := emittedByID[10]
 		mu.Unlock()
-		// Both active sequential continuation (10) and low-cost audio (30) beat
-		// the cold 4-segment video batch (20), while 20 still completes cleanly.
-		if slices.Index(got, 10) >= slices.Index(got, 20) {
-			t.Fatalf("expected sequential continuation 10 before cold video batch 20, got %v", got)
-		}
-		if slices.Index(got, 30) >= slices.Index(got, 20) {
-			t.Fatalf("expected low-cost audio 30 before heavy 4-seg video batch 20, got %v", got)
+		if n10 != 1 {
+			t.Fatalf("expected asset 10 to drop to single-segment batch under contention, emitted %d segments", n10)
 		}
 	})
 }
@@ -653,20 +618,15 @@ func BenchmarkSchedulerDeadlineContention(b *testing.B) {
 	b.ReportMetric(float64(st.DeadlinePromotions), "deadline_promotions")
 }
 
-// TestRemoteReuseKeyDeterminismAndSensitivity verifies canonical cross-node
-// key invariance across node-local fields and sensitivity across asset,
-// revision, spec, and aligned segment window.
-func TestUrgentSequentialBurstStillServesOrdinarySeek(t *testing.T) {
+func TestEDFOrdersTighterDeadlineFirst(t *testing.T) {
 	now := time.Now()
 	s := &Scheduler{now: func() time.Time { return now }}
-	seek := s.enqueueSlotWaiterLocked(slotDemandSpec{class: slotClassSeek, hardDeadline: now.Add(time.Minute)}, now)
-	for range maxSeqUrgentBurst + 2 {
-		s.enqueueSlotWaiterLocked(slotDemandSpec{class: slotClassSequential, hardDeadline: now.Add(time.Millisecond)}, now)
+	later := s.enqueueSlotWaiterLocked(slotDemandSpec{deadline: now.Add(time.Minute)}, now)
+	sooner := s.enqueueSlotWaiterLocked(slotDemandSpec{deadline: now.Add(time.Millisecond)}, now)
+	if got := s.pickNextWaiterLocked(); got != sooner {
+		t.Fatalf("expected EDF to pick sooner deadline first, got %v", got)
 	}
-	for range maxSeqUrgentBurst + 1 {
-		if s.pickNextWaiterLocked() == seek {
-			return
-		}
+	if got := s.pickNextWaiterLocked(); got != later {
+		t.Fatalf("expected EDF to pick later deadline second, got %v", got)
 	}
-	t.Fatal("urgent playback bypassed the seek fairness ceiling")
 }

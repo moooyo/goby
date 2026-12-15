@@ -25,7 +25,7 @@ func ProbeHardwareWithHelper(ctx context.Context, helperBin, backend, devicePath
 	swOnly := ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}
 	bin := strings.TrimSpace(helperBin)
 	if bin == "" {
-		if found, err := exec.LookPath("goby-gpu-helper"); err == nil {
+		if found, err := exec.LookPath("goby-media-worker"); err == nil {
 			bin = found
 		}
 	}

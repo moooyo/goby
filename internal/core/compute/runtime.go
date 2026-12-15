@@ -4,9 +4,6 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -15,14 +12,12 @@ import (
 	"github.com/moooyo/goby/internal/kernel/helperwire"
 )
 
-// HelperRuntimeConfig configures local resident Rust helper pool construction,
-// startup hardware probing, and local transcode runner assembly.
+// HelperRuntimeConfig configures local resident Rust goby-media-worker pool
+// construction, startup hardware probing, and local transcode runner assembly.
 type HelperRuntimeConfig struct {
 	DatasetGeneration string
 	NodeID            string
 	HelperBin         string
-	CPUHelperBin      string
-	FontHelperBin     string
 	HelperArgs        []string
 	HWBackend         string
 	HWDevice          string
@@ -35,17 +30,15 @@ type HelperRuntimeConfig struct {
 	Logger            *slog.Logger
 }
 
-// HelperRuntime holds the five latency- and dependency-isolated resident Rust
-// helper pools:
-//   - WarmPool    (`goby-gpu-helper`): interactive GPU/video transcoding
-//   - AudioPool   (`goby-cpu-helper`): interactive CPU-only audio_cmaf transcoding
-//   - FastCPUPool (`goby-cpu-helper`): interactive low-latency resize_image & playback L3-miss build_index
-//   - BGPool      (`goby-cpu-helper`): background batch probe, ingest build_index, extract_subs, build_bif, detect_markers
-//   - FontPool    (`goby-font-helper`): interactive ASS subset_font (zero libav* footprint)
+// HelperRuntime holds the five latency- and profile-isolated resident Rust
+// goby-media-worker pools:
+//   - WarmPool    (`--profile gpu`): interactive GPU/video transcoding
+//   - AudioPool   (`--profile cpu`): interactive CPU-only audio_cmaf transcoding
+//   - FastCPUPool (`--profile cpu`): interactive low-latency resize_image
+//   - BGPool      (`--profile cpu`): background batch probe, extract_subs, build_bif, detect_markers
+//   - FontPool    (`--profile font`): interactive ASS subset_font (zero libav* footprint)
 type HelperRuntime struct {
 	HelperBin       string
-	CPUHelperBin    string
-	FontHelperBin   string
 	LocalHW         ffmpeg.HardwareMatrix
 	LocalSWEncoders []string
 	WarmPool        *gpupool.Pool
@@ -59,45 +52,11 @@ type HelperRuntime struct {
 	logger *slog.Logger
 }
 
-// ResolveSiblingHelperBin resolves a specialized helper binary (such as
-// goby-cpu-helper or goby-font-helper) with deterministic fallback:
-//  1. Explicit configuredBin when non-empty.
-//  2. primaryHelperBin directly when helperArgs are provided (test subprocess harnesses).
-//  3. Sibling file `<dir(primaryHelperBin)>/<binaryName>` if it exists as a regular file.
-//  4. PATH lookup for binaryName when primaryHelperBin is empty or named goby-gpu-helper.
-//  5. Fallback to primaryHelperBin so single-binary mock harnesses remain compatible.
-func ResolveSiblingHelperBin(configuredBin, primaryHelperBin, binaryName string, helperArgs []string) string {
-	if explicit := strings.TrimSpace(configuredBin); explicit != "" {
-		return explicit
-	}
-	if len(helperArgs) > 0 {
-		return primaryHelperBin
-	}
-	if primaryHelperBin != "" {
-		sibling := filepath.Join(filepath.Dir(primaryHelperBin), binaryName)
-		if info, err := os.Stat(sibling); err == nil && !info.IsDir() {
-			return sibling
-		}
-		if filepath.Base(primaryHelperBin) == "goby-gpu-helper" {
-			if found, err := exec.LookPath(binaryName); err == nil {
-				return found
-			}
-		}
-		return primaryHelperBin
-	}
-	if found, err := exec.LookPath(binaryName); err == nil {
-		return found
-	}
-	return ""
-}
-
 // BuildHelperPoolsAndRunner probes local hardware/software encoders, constructs
-// the five lane- and dependency-isolated resident Rust helper pools, and wires
-// the local or hybrid remote+local transcode BackendRunner.
+// the five lane- and profile-isolated resident goby-media-worker pools, and
+// wires the local transcode BackendRunner.
 func BuildHelperPoolsAndRunner(cfg HelperRuntimeConfig) *HelperRuntime {
 	helperBin := ResolveLocalHelperBin(cfg.HelperBin)
-	cpuHelperBin := ResolveSiblingHelperBin(cfg.CPUHelperBin, helperBin, "goby-cpu-helper", cfg.HelperArgs)
-	fontHelperBin := ResolveSiblingHelperBin(cfg.FontHelperBin, helperBin, "goby-font-helper", cfg.HelperArgs)
 
 	var (
 		localHW         ffmpeg.HardwareMatrix
@@ -143,7 +102,7 @@ func BuildHelperPoolsAndRunner(cfg HelperRuntimeConfig) *HelperRuntime {
 		bgPool      *gpupool.Pool
 		fontPool    *gpupool.Pool
 	)
-	if helperBin != "" || cpuHelperBin != "" || fontHelperBin != "" {
+	if helperBin != "" {
 		resolvedCacheDir, _, cacheErr := gpupool.PrepareGPUCacheEnv(cfg.GPUCacheDir)
 		if cacheErr != nil && cfg.Logger != nil {
 			cfg.Logger.Warn("failed to prepare local GPU shader cache directory",
@@ -152,89 +111,85 @@ func BuildHelperPoolsAndRunner(cfg HelperRuntimeConfig) *HelperRuntime {
 				"err", cacheErr,
 			)
 		}
-		argsFor := func(bin string) []string {
-			if bin == helperBin {
+		// When HelperArgs are supplied (test mock subprocess harnesses), pass
+		// them verbatim; otherwise select the goby-media-worker profile flag.
+		profileArgs := func(profile string) []string {
+			if len(cfg.HelperArgs) > 0 {
 				return cfg.HelperArgs
 			}
-			return nil
+			return []string{"--profile", profile}
 		}
 		swHW := ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}
-		if helperBin != "" {
-			warmPool = gpupool.New(gpupool.Config{
-				HelperBin:        helperBin,
-				HelperArgs:       cfg.HelperArgs,
-				Lane:             helperwire.LaneInteractive,
-				PoolSize:         cfg.WarmPoolSize,
-				MinWarmProcs:     1,
-				IdleReapTimeout:  5 * time.Minute,
-				MaxJobsPerHelper: cfg.MaxJobsPerHelper,
-				AcquireWait:      3 * time.Second,
-				CacheDir:         resolvedCacheDir,
-				Hardware:         localHW,
-				Logger:           cfg.Logger,
-			})
-		}
-		if cpuHelperBin != "" {
-			// Dedicated elastic CPU pool for interactive audio_cmaf transcoding.
-			audioPool = gpupool.New(gpupool.Config{
-				HelperBin:        cpuHelperBin,
-				HelperArgs:       argsFor(cpuHelperBin),
-				Lane:             helperwire.LaneInteractive,
-				PoolSize:         4,
-				MinWarmProcs:     0,
-				IdleReapTimeout:  60 * time.Second,
-				MaxJobsPerHelper: cfg.MaxJobsPerHelper,
-				AcquireWait:      3 * time.Second,
-				CacheDir:         resolvedCacheDir,
-				Hardware:         swHW,
-				Logger:           cfg.Logger,
-			})
-			// Dedicated elastic CPU pool for interactive low-latency resize_image
-			// and playback L3-miss build_index so batch scans/BIF never head-of-line block UI or playback.
-			fastCPUPool = gpupool.New(gpupool.Config{
-				HelperBin:        cpuHelperBin,
-				HelperArgs:       argsFor(cpuHelperBin),
-				Lane:             helperwire.LaneInteractive,
-				PoolSize:         4,
-				MinWarmProcs:     0,
-				IdleReapTimeout:  60 * time.Second,
-				MaxJobsPerHelper: cfg.MaxJobsPerHelper,
-				AcquireWait:      3 * time.Second,
-				CacheDir:         resolvedCacheDir,
-				Hardware:         swHW,
-				Logger:           cfg.Logger,
-			})
-			// Background batch pool for probe, ingest build_index, extract_subs, build_bif, detect_markers.
-			bgPool = gpupool.New(gpupool.Config{
-				HelperBin:        cpuHelperBin,
-				HelperArgs:       argsFor(cpuHelperBin),
-				Lane:             helperwire.LaneBackground,
-				PoolSize:         4,
-				MinWarmProcs:     0,
-				IdleReapTimeout:  60 * time.Second,
-				MaxJobsPerHelper: cfg.MaxJobsPerHelper,
-				AcquireWait:      3 * time.Second,
-				CacheDir:         resolvedCacheDir,
-				Hardware:         swHW,
-				Logger:           cfg.Logger,
-			})
-		}
-		if fontHelperBin != "" {
-			// Dedicated zero-libav elastic pool for interactive ASS font subsetting.
-			fontPool = gpupool.New(gpupool.Config{
-				HelperBin:        fontHelperBin,
-				HelperArgs:       argsFor(fontHelperBin),
-				Lane:             helperwire.LaneInteractive,
-				PoolSize:         4,
-				MinWarmProcs:     0,
-				IdleReapTimeout:  60 * time.Second,
-				MaxJobsPerHelper: cfg.MaxJobsPerHelper,
-				AcquireWait:      3 * time.Second,
-				CacheDir:         resolvedCacheDir,
-				Hardware:         swHW,
-				Logger:           cfg.Logger,
-			})
-		}
+		warmPool = gpupool.New(gpupool.Config{
+			HelperBin:        helperBin,
+			HelperArgs:       profileArgs("gpu"),
+			Lane:             helperwire.LaneInteractive,
+			PoolSize:         cfg.WarmPoolSize,
+			MinWarmProcs:     1,
+			IdleReapTimeout:  5 * time.Minute,
+			MaxJobsPerHelper: cfg.MaxJobsPerHelper,
+			AcquireWait:      3 * time.Second,
+			CacheDir:         resolvedCacheDir,
+			Hardware:         localHW,
+			Logger:           cfg.Logger,
+		})
+		// Dedicated elastic CPU pool for interactive audio_cmaf transcoding.
+		audioPool = gpupool.New(gpupool.Config{
+			HelperBin:        helperBin,
+			HelperArgs:       profileArgs("cpu"),
+			Lane:             helperwire.LaneInteractive,
+			PoolSize:         4,
+			MinWarmProcs:     0,
+			IdleReapTimeout:  60 * time.Second,
+			MaxJobsPerHelper: cfg.MaxJobsPerHelper,
+			AcquireWait:      3 * time.Second,
+			CacheDir:         resolvedCacheDir,
+			Hardware:         swHW,
+			Logger:           cfg.Logger,
+		})
+		// Dedicated elastic CPU pool for interactive low-latency resize_image
+		// so batch scans/BIF never head-of-line block UI responses.
+		fastCPUPool = gpupool.New(gpupool.Config{
+			HelperBin:        helperBin,
+			HelperArgs:       profileArgs("cpu"),
+			Lane:             helperwire.LaneInteractive,
+			PoolSize:         4,
+			MinWarmProcs:     0,
+			IdleReapTimeout:  60 * time.Second,
+			MaxJobsPerHelper: cfg.MaxJobsPerHelper,
+			AcquireWait:      3 * time.Second,
+			CacheDir:         resolvedCacheDir,
+			Hardware:         swHW,
+			Logger:           cfg.Logger,
+		})
+		// Background batch pool for probe, extract_subs, build_bif, detect_markers.
+		bgPool = gpupool.New(gpupool.Config{
+			HelperBin:        helperBin,
+			HelperArgs:       profileArgs("cpu"),
+			Lane:             helperwire.LaneBackground,
+			PoolSize:         4,
+			MinWarmProcs:     0,
+			IdleReapTimeout:  60 * time.Second,
+			MaxJobsPerHelper: cfg.MaxJobsPerHelper,
+			AcquireWait:      3 * time.Second,
+			CacheDir:         resolvedCacheDir,
+			Hardware:         swHW,
+			Logger:           cfg.Logger,
+		})
+		// Dedicated zero-libav elastic pool for interactive ASS font subsetting.
+		fontPool = gpupool.New(gpupool.Config{
+			HelperBin:        helperBin,
+			HelperArgs:       profileArgs("font"),
+			Lane:             helperwire.LaneInteractive,
+			PoolSize:         4,
+			MinWarmProcs:     0,
+			IdleReapTimeout:  60 * time.Second,
+			MaxJobsPerHelper: cfg.MaxJobsPerHelper,
+			AcquireWait:      3 * time.Second,
+			CacheDir:         resolvedCacheDir,
+			Hardware:         swHW,
+			Logger:           cfg.Logger,
+		})
 	}
 
 	tcRunner := cfg.TranscodeRunner
@@ -248,8 +203,6 @@ func BuildHelperPoolsAndRunner(cfg HelperRuntimeConfig) *HelperRuntime {
 
 	return &HelperRuntime{
 		HelperBin:       helperBin,
-		CPUHelperBin:    cpuHelperBin,
-		FontHelperBin:   fontHelperBin,
 		LocalHW:         localHW,
 		LocalSWEncoders: localSWEncoders,
 		WarmPool:        warmPool,

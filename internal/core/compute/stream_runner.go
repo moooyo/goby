@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"runtime"
 	"sync/atomic"
 	"time"
 
@@ -410,7 +409,6 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 	runCtx := withBatchModeRecorder(st.ctx, &st.batchSize)
 
 	recordedBatch := false
-	segStart := s.nowTime()
 	emitPart := func(segIdx int, hdr mediaframe.Header, chunk []byte, isFinal bool) error {
 		if err := st.ctx.Err(); err != nil {
 			return err
@@ -497,11 +495,6 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 		seg.mu.Unlock()
 
 		st.recordEmit(segIdx)
-		if segIdx >= 0 {
-			now := s.nowTime()
-			s.recordSegCost(req.Mode, now.Sub(segStart))
-			segStart = now
-		}
 
 		// If the initiating owner detached while other subscribers kept this
 		// producer alive, finish only demanded segments and trim unneeded lookahead.
@@ -517,7 +510,7 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 		curBatch = int(st.batchSize.Load())
 		if curBatch > 0 {
 			if segIdx+1 < st.startSeg+curBatch && s.fgWaiters.Load() > 0 {
-				if (st.startedAsPrefetch || st.jumpStart || st.isContinuousSeek) && s.yieldSpeculativeLookahead(st, segIdx) {
+				if s.yieldSpeculativeLookahead(st, segIdx) {
 					return errBatchComplete
 				}
 			}
@@ -562,7 +555,6 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 				return errBatchComplete
 			}
 			if segIdx < st.getCursor()+s.cfg.LookaheadSegments {
-				segStart = s.nowTime()
 				return nil
 			}
 			if s.cfg.IdleTimeout > 0 {
@@ -605,9 +597,6 @@ func (s *Scheduler) yieldSpeculativeLookahead(st *activeStream, segIdx int) bool
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	isBg := st.isPrefetch
-	if !isBg && !st.jumpStart && !st.isContinuousSeek {
-		return false
-	}
 	if st.hasUnemittedSubscriberLocked() {
 		return false
 	}
@@ -1138,15 +1127,7 @@ func (s *Scheduler) acquireSlotForSegment(
 	req SegmentRequest,
 	sKey streamIdentity,
 	key segcache.SegmentKey,
-	cls slotClass,
-	seqContinuation bool,
 ) (cachedData []byte, peerReady bool, acquired bool, err error) {
-	// At a cold burst the fair queues are still empty. Give already-runnable
-	// sequential requests one turn before a jump/scrub can take a slot.
-	// Never sleep, hold a slot or disturb the order of existing waiters.
-	if (cls == slotClassSeek || cls == slotClassContinuousSeek) && s.fgWaiters.Load() == 0 {
-		runtime.Gosched()
-	}
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -1157,7 +1138,7 @@ func (s *Scheduler) acquireSlotForSegment(
 		return nil, false, true, nil
 	}
 	now := s.nowTime()
-	spec := s.buildSlotDemandSpecLocked(ctx, sess, req, cls, seqContinuation, now)
+	spec := s.buildSlotDemandSpecLocked(ctx, sess, now)
 	w := s.enqueueSlotWaiterLocked(spec, now)
 	s.mu.Unlock()
 

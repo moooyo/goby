@@ -100,13 +100,13 @@ func MergeVideoCodecs(groups ...[]string) []string {
 	return out
 }
 
-// ResolveLocalHelperBin resolves the configured goby-gpu-helper binary path,
+// ResolveLocalHelperBin resolves the configured goby-media-worker binary path,
 // falling back to PATH discovery when configuredBin is empty.
 func ResolveLocalHelperBin(configuredBin string) string {
 	if explicit := strings.TrimSpace(configuredBin); explicit != "" {
 		return explicit
 	}
-	if found, err := exec.LookPath("goby-gpu-helper"); err == nil {
+	if found, err := exec.LookPath("goby-media-worker"); err == nil {
 		return found
 	}
 	return ""

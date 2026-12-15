@@ -71,23 +71,31 @@ func percentileMS(samples []float64, p float64) float64 {
 	return cp[min(len(cp)-1, max(0, int(math.Floor(float64(len(cp)-1)*p))))]
 }
 
-func TestSchedulerSequentialBoundaryWhilePriorSlotDrains(t *testing.T) {
-	s := &Scheduler{cfg: SchedulerConfig{BatchSegments: 4}, intentStates: make(map[sessionLaneKey]laneIntentState)}
-	lane := sessionLaneKey{sessionID: 1, lane: "video"}
-	sess := &sessionState{laneKey: lane}
-	s.sessions = map[sessionLaneKey]*sessionState{lane: sess}
+func TestSchedulerEDFOrdersEarliestDeadlineBeforePrefetch(t *testing.T) {
 	now := time.Now()
-	for _, step := range []struct {
-		seg    int
-		byTime bool
-		want   slotClass
-	}{{0, false, slotClassSequential}, {4, false, slotClassSequential}, {8, false, slotClassSequential},
-		{48, false, slotClassSeek}, {16, false, slotClassContinuousSeek}, {17, false, slotClassSequential}, {18, true, slotClassSeek}} {
-		req := testSegReq(1, 1, step.seg, step.byTime)
-		if got := s.classifySlotDemandLocked(sess, req, streamIdentityFor(req), step.seg != 0, now); got != step.want {
-			t.Fatalf("segment %d class=%d want=%d", step.seg, got, step.want)
-		}
-		now = now.Add(time.Millisecond)
+	s := &Scheduler{
+		cfg: SchedulerConfig{MaxPoolSlots: 2, QueueTimeout: 10 * time.Second},
+		now: func() time.Time { return now },
+	}
+	wLate := s.enqueueSlotWaiterLocked(slotDemandSpec{deadline: now.Add(5 * time.Second)}, now)
+	wEarly := s.enqueueSlotWaiterLocked(slotDemandSpec{deadline: now.Add(1 * time.Second)}, now)
+	wMid := s.enqueueSlotWaiterLocked(slotDemandSpec{deadline: now.Add(3 * time.Second)}, now)
+
+	// Speculative prefetch must never acquire while any playhead demand waits.
+	if s.tryAcquirePrefetchSlotLocked() {
+		t.Fatal("prefetch acquired a slot while foreground waiters were queued")
+	}
+	if got := s.pickNextWaiterLocked(); got != wEarly {
+		t.Fatalf("first EDF pick = %v, want earliest deadline", got)
+	}
+	if got := s.pickNextWaiterLocked(); got != wMid {
+		t.Fatalf("second EDF pick = %v, want middle deadline", got)
+	}
+	if got := s.pickNextWaiterLocked(); got != wLate {
+		t.Fatalf("third EDF pick = %v, want latest deadline", got)
+	}
+	if !s.tryAcquirePrefetchSlotLocked() {
+		t.Fatal("expected prefetch to acquire once foreground queue drained")
 	}
 }
 
@@ -256,8 +264,10 @@ func TestSchedulerWeightedFairnessOrderAndNoSeekerStarvation(t *testing.T) {
 	mu.Lock()
 	got := append([]int64(nil), order...)
 	mu.Unlock()
-	if want := []int64{11, 12, 13, 20, 14, 30}; !slices.Equal(got, want) {
-		t.Fatalf("admission order = %v, want %v", got, want)
+	// With identical QueueTimeout deadlines and zero barging across cacheNotify
+	// wakeups, strict EDF preserves exact FIFO arrival order with zero starvation.
+	if want := []int64{30, 20, 11, 12, 13, 14}; !slices.Equal(got, want) {
+		t.Fatalf("EDF FIFO admission order = %v, want %v", got, want)
 	}
 }
 

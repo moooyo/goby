@@ -60,7 +60,6 @@ const (
 const (
 	JobKindTranscode     = "transcode"
 	JobKindProbe         = "probe"
-	JobKindBuildIndex    = "build_index"
 	JobKindExtractSubs   = "extract_subs"
 	JobKindBuildBIF      = "build_bif"
 	JobKindResizeImage   = "resize_image"

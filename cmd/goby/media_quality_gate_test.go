@@ -665,18 +665,19 @@ type mqGatedLocalRunner struct {
 
 func newMQHelperRunner(t *testing.T, ctx context.Context) *compute.HelperPoolRunner {
 	t.Helper()
-	helperBin, err := exec.LookPath("goby-gpu-helper")
-	if err != nil {
-		t.Skip("goby-gpu-helper not found on PATH; skipping Rust transcode quality gate")
+	helperBin := compute.ResolveLocalHelperBin(strings.TrimSpace(os.Getenv("GOBY_MEDIA_WORKER_BIN")))
+	if helperBin == "" {
+		t.Skip("goby-media-worker not found on PATH; skipping Rust transcode quality gate")
 	}
 	pool := gpupool.New(gpupool.Config{
-		HelperBin: helperBin,
-		PoolSize:  2,
-		CacheDir:  t.TempDir(),
-		Hardware:  ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+		HelperBin:  helperBin,
+		HelperArgs: []string{"--profile", "gpu"},
+		PoolSize:   2,
+		CacheDir:   t.TempDir(),
+		Hardware:   ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
 	})
 	if err := pool.Start(ctx); err != nil {
-		t.Fatalf("start goby-gpu-helper pool: %v", err)
+		t.Fatalf("start goby-media-worker pool: %v", err)
 	}
 	t.Cleanup(func() { _ = pool.Close(context.Background()) })
 	return &compute.HelperPoolRunner{Pool: pool, Hardware: ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}}
@@ -885,7 +886,7 @@ func TestMediaQualityRegressionGate(t *testing.T) {
 		}
 		defer func() { _ = f.Close() }()
 
-		_, rtIdx, prebuilt := buildIndexViaRealRustHelper(t, ctx, sdrFixturePath, 0, []int{1})
+		_, rtIdx, prebuilt := buildIndexPureGo(t, ctx, sdrFixturePath, 0, []int{1})
 		var videoInit, audioInit []byte
 		if prebuilt != nil && len(prebuilt.Video) > 0 {
 			videoInit = prebuilt.Video
@@ -1155,7 +1156,7 @@ func TestMediaQualityRegressionGate(t *testing.T) {
 		}
 		defer func() { _ = f.Close() }()
 
-		_, rtIdx, prebuilt := buildIndexViaRealRustHelper(t, ctx, hdrSrcPath, 0, nil)
+		_, rtIdx, prebuilt := buildIndexPureGo(t, ctx, hdrSrcPath, 0, nil)
 		if rtIdx.VideoTrack == nil || rtIdx.VideoTrack.ColorInfo == nil {
 			t.Fatalf("expected non-nil VideoTrack.ColorInfo after indexing HDR10 MP4")
 		}

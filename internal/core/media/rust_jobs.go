@@ -11,10 +11,11 @@ import (
 	"os"
 	"strings"
 	"sync/atomic"
+	"time"
 
-	"github.com/moooyo/goby/internal/core/ingest"
 	"github.com/moooyo/goby/internal/kernel/bif"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
+	"github.com/moooyo/goby/internal/kernel/cmaf/indexer"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
 	"github.com/moooyo/goby/internal/kernel/probe"
@@ -100,31 +101,6 @@ type RustDetectMarkersOutput struct {
 	Markers       []DetectedMarker `json:"markers"`
 	FramesScanned int              `json:"frames_scanned"`
 	DurationMS    int64            `json:"duration_ms"`
-}
-
-// RustBuildIndexSpec mirrors cmd/goby-gpu-helper/src/build_index.rs BuildIndexSpec.
-type RustBuildIndexSpec struct {
-	JobID             string `json:"job_id"`
-	InputMode         string `json:"input_mode,omitempty"`
-	InputURL          string `json:"input_url,omitempty"`
-	SourceMtimeNS     int64  `json:"source_mtime_ns"`
-	VideoTrackIdx     int    `json:"video_track_idx"`
-	AudioTrackIdxs    []int  `json:"audio_track_idxs,omitempty"`
-	FallbackAutoAudio bool   `json:"fallback_auto_audio"`
-	IncludeProbe      bool   `json:"include_probe,omitempty"`
-}
-
-// RustBuildIndexOutput mirrors cmd/goby-gpu-helper/src/build_index.rs BuildIndexOutput.
-type RustBuildIndexOutput struct {
-	Container              string          `json:"container"`
-	DurationMS             int64           `json:"duration_ms"`
-	VideoTrackIdx          int             `json:"video_track_idx"`
-	AudioTrackCount        int             `json:"audio_track_count"`
-	SubtitleTrackCount     int             `json:"subtitle_track_count"`
-	KeyframeCount          int             `json:"keyframe_count"`
-	BlobBytes              int             `json:"blob_bytes"`
-	Probe                  json.RawMessage `json:"probe,omitempty"`
-	IndexUnsupportedReason string          `json:"index_unsupported_reason,omitempty"`
 }
 
 // ParseExtractedSubStream decodes the binary record stream produced by
@@ -235,10 +211,10 @@ func ParseExtractedSubStream(r io.Reader) (subs []ExtractedSub, fonts []Extracte
 }
 
 // openRustMediaJobInput opens a read-only *os.File for zero-copy SCM_RIGHTS
-// pread when the storage backend is POSIX-backed, or starts an ephemeral
-// 127.0.0.1:0 LoopbackRangeProxy (input_mode="range_url") for non-POSIX remote
-// or in-memory backends so arbitrarily large files remain seekable with zero
-// 32 MiB pipe buffering cap.
+// pread when the storage backend is POSIX-backed, passes a direct presigned URL
+// when the backend supports presigning, or streams non-POSIX input into an
+// immediately unlinked seekable temp file so libavformat stays seekable with
+// zero loopback HTTP server overhead.
 func openRustMediaJobInput(
 	ctx context.Context,
 	backend storage.Backend,
@@ -266,11 +242,35 @@ func openRustMediaJobInput(
 		}
 	}
 
-	proxyURL, _, closeFn, err := OpenRangeProxy(ctx, backend, relPath)
-	if err != nil {
-		return nil, "", nil, err
+	type presigner interface {
+		PresignGetURL(ctx context.Context, relPath string, ttl time.Duration) (string, error)
 	}
-	return nil, proxyURL, closeFn, nil
+	if ps, ok := backend.(presigner); ok {
+		if u, uerr := ps.PresignGetURL(ctx, relPath, 15*time.Minute); uerr == nil && u != "" {
+			return nil, u, func() {}, nil
+		}
+	}
+
+	rc, oerr := backend.OpenRange(ctx, relPath, 0, -1)
+	if oerr != nil {
+		return nil, "", nil, oerr
+	}
+	defer func() { _ = rc.Close() }()
+
+	tmp, terr := os.CreateTemp("", "goby-media-input-*")
+	if terr != nil {
+		return nil, "", nil, terr
+	}
+	_ = os.Remove(tmp.Name())
+	if _, cerr := io.Copy(tmp, rc); cerr != nil {
+		_ = tmp.Close()
+		return nil, "", nil, cerr
+	}
+	if _, serr := tmp.Seek(0, io.SeekStart); serr != nil {
+		_ = tmp.Close()
+		return nil, "", nil, serr
+	}
+	return tmp, "", func() { _ = tmp.Close() }, nil
 }
 
 // RunExtractSubtitles dispatches an extract_subs job to the warm Rust helper
@@ -447,8 +447,61 @@ func RunDetectMarkers(
 // goby.idx.v2 index building in a single Rust helper IPC round-trip over one
 // SCM_RIGHTS input file descriptor (POSIX) or ephemeral loopback range_url
 // (remote S3/WebDAV). When the container/codec cannot be Tier 1 indexed,
-// indexBlob is nil and indexUnsupportedReason carries the reason while facts
-// still contains the complete probed stream and chapter metadata.
+// PureGoMediaIndexBuilder implements MediaIndexBuilder using pure-Go on-demand
+// MP4 moov / MKV Cues indexing with zero subprocess IPC.
+type PureGoMediaIndexBuilder struct{}
+
+// NewPureGoMediaIndexBuilder returns the pure-Go MediaIndexBuilder.
+func NewPureGoMediaIndexBuilder() MediaIndexBuilder {
+	return PureGoMediaIndexBuilder{}
+}
+
+func (PureGoMediaIndexBuilder) BuildMediaIndex(
+	ctx context.Context,
+	backend storage.Backend,
+	relPath string,
+	sourceMtimeNS int64,
+	videoIdx int,
+	audioIdxs []int,
+) ([]byte, error) {
+	return BuildMediaIndexPureGo(ctx, backend, relPath, sourceMtimeNS, videoIdx, audioIdxs)
+}
+
+// BuildMediaIndexPureGo parses an MP4/MOV or MKV/WebM container directly from
+// backend in pure Go and returns the serialized binary index blob.
+func BuildMediaIndexPureGo(
+	ctx context.Context,
+	backend storage.Backend,
+	relPath string,
+	sourceMtimeNS int64,
+	videoIdx int,
+	audioIdxs []int,
+) ([]byte, error) {
+	if backend == nil {
+		return nil, cmaf.ErrFallback{Reason: "storage_backend_unavailable"}
+	}
+	ra, size, err := backend.OpenReaderAt(ctx, relPath)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = ra.Close() }()
+
+	raw, err := indexer.BuildIndexBlob(ra, size, videoIdx, audioIdxs, sourceMtimeNS)
+	if err != nil {
+		// If explicit audio indices failed, retry with video-only / auto-detected tracks.
+		if len(audioIdxs) > 0 {
+			var fb cmaf.ErrFallback
+			if errors.As(err, &fb) && fb.Reason == "audio_track_not_found" {
+				return indexer.BuildIndexBlob(ra, size, videoIdx, nil, sourceMtimeNS)
+			}
+		}
+		return nil, err
+	}
+	return raw, nil
+}
+
+// RunProbeAndBuildMediaIndex executes deep libavformat probing in the local
+// goby-media-worker subprocess and builds the CMAF container index in pure Go.
 func RunProbeAndBuildMediaIndex(
 	ctx context.Context,
 	pool *gpupool.Pool,
@@ -459,136 +512,34 @@ func RunProbeAndBuildMediaIndex(
 	if pool == nil || !pool.Enabled() {
 		return probe.AssetFacts{}, nil, "", gpupool.FallbackError{Reason: "background helper pool disabled"}
 	}
-	inFile, rangeURL, cleanup, err := openRustMediaJobInput(ctx, backend, relPath)
+	facts, err = NewRustMediaProber(pool, nil).Probe(ctx, backend, relPath)
 	if err != nil {
 		return probe.AssetFacts{}, nil, "", err
 	}
-	defer cleanup()
-
-	spec := RustBuildIndexSpec{
-		JobID:         fmt.Sprintf("probe-idx-%d", rustMediaJobSeq.Add(1)),
-		SourceMtimeNS: sourceMtimeNS,
-		IncludeProbe:  true,
-	}
-	if inFile == nil && rangeURL != "" {
-		spec.InputMode = "range_url"
-		spec.InputURL = rangeURL
-	}
-
-	var raw []byte
-	rawRes, err := pool.RunJobWithFDs(
-		ctx,
-		helperwire.JobKindBuildIndex,
-		spec,
-		inFile,
-		nil,
-		true,
-		func(r io.Reader) (bool, error) {
-			data, rerr := io.ReadAll(io.LimitReader(r, cmaf.MaxIndexMemoryBytes+1))
-			if rerr != nil {
-				return false, rerr
+	videoIdx := -1
+	var audioIdxs []int
+	for _, st := range facts.Streams {
+		switch st.Kind {
+		case probe.KindVideo:
+			if videoIdx < 0 {
+				videoIdx = st.Index
 			}
-			if int64(len(data)) > cmaf.MaxIndexMemoryBytes {
-				return false, cmaf.ErrFallback{Reason: "index_blob_too_large"}
-			}
-			raw = data
-			return false, nil
-		},
-	)
-	if err != nil {
-		return probe.AssetFacts{}, nil, "", err
-	}
-	if len(rawRes) == 0 {
-		return probe.AssetFacts{}, nil, "", gpupool.FallbackError{Reason: "empty fused probe+index result payload"}
-	}
-	var out RustBuildIndexOutput
-	if err := json.Unmarshal(rawRes, &out); err != nil {
-		return probe.AssetFacts{}, nil, "", fmt.Errorf("rust_media_jobs: decode fused probe+index result: %w", err)
-	}
-	if len(out.Probe) == 0 {
-		return probe.AssetFacts{}, nil, "", gpupool.FallbackError{Reason: "missing probe payload in fused build_index result"}
-	}
-	facts, _, err = DecodeRustProbeResult(out.Probe, ingest.ContainerHint(relPath))
-	if err != nil {
-		return probe.AssetFacts{}, nil, "", fmt.Errorf("rust_media_jobs: decode fused probe facts: %w", err)
-	}
-	if len(raw) > 0 {
-		if _, _, verr := cmaf.UnmarshalMultiAudioSummary(raw, 0); verr != nil {
-			return facts, nil, "invalid_index_blob", nil
+		case probe.KindAudio:
+			audioIdxs = append(audioIdxs, st.Index)
 		}
-		indexBlob = raw
 	}
-	return facts, indexBlob, strings.TrimSpace(out.IndexUnsupportedReason), nil
-}
-
-// RunBuildMediaIndex dispatches a build_index job to the resident Rust helper
-// pool over zero-copy SCM_RIGHTS file descriptors (POSIX) or ephemeral
-// loopback range_url (remote), returning a validated binary goby.idx.v2 blob
-// ready for direct BlobStore persistence or L1 decoding.
-func RunBuildMediaIndex(
-	ctx context.Context,
-	pool *gpupool.Pool,
-	backend storage.Backend,
-	relPath string,
-	sourceMtimeNS int64,
-	videoIdx int,
-	audioIdxs []int,
-) ([]byte, error) {
-	if pool == nil || !pool.Enabled() {
-		return nil, gpupool.FallbackError{Reason: "background helper pool disabled"}
+	if videoIdx < 0 && len(audioIdxs) == 0 {
+		return facts, nil, "no_playable_tracks", nil
 	}
-	inFile, rangeURL, cleanup, err := openRustMediaJobInput(ctx, backend, relPath)
-	if err != nil {
-		return nil, err
-	}
-	defer cleanup()
-
-	spec := RustBuildIndexSpec{
-		JobID:             fmt.Sprintf("idx-%d", rustMediaJobSeq.Add(1)),
-		SourceMtimeNS:     sourceMtimeNS,
-		VideoTrackIdx:     videoIdx,
-		AudioTrackIdxs:    append([]int(nil), audioIdxs...),
-		FallbackAutoAudio: len(audioIdxs) > 0,
-	}
-	if inFile == nil && rangeURL != "" {
-		spec.InputMode = "range_url"
-		spec.InputURL = rangeURL
-	}
-
-	var raw []byte
-	_, err = pool.RunJobWithFDs(
-		ctx,
-		helperwire.JobKindBuildIndex,
-		spec,
-		inFile,
-		nil,
-		true,
-		func(r io.Reader) (bool, error) {
-			data, rerr := io.ReadAll(io.LimitReader(r, cmaf.MaxIndexMemoryBytes+1))
-			if rerr != nil {
-				return false, rerr
-			}
-			if int64(len(data)) > cmaf.MaxIndexMemoryBytes {
-				return false, cmaf.ErrFallback{Reason: "index_blob_too_large"}
-			}
-			raw = data
-			return false, nil
-		},
-	)
-	if err != nil {
-		var jerr gpupool.JobError
-		if errors.As(err, &jerr) && jerr.Code == "unsupported" {
-			return nil, cmaf.ErrFallback{Reason: strings.TrimSpace(jerr.Message)}
+	raw, idxErr := BuildMediaIndexPureGo(ctx, backend, relPath, sourceMtimeNS, videoIdx, audioIdxs)
+	if idxErr != nil {
+		var fb cmaf.ErrFallback
+		if errors.As(idxErr, &fb) {
+			return facts, nil, strings.TrimSpace(fb.Reason), nil
 		}
-		return nil, err
+		return facts, nil, idxErr.Error(), nil
 	}
-	if len(raw) == 0 {
-		return nil, gpupool.FallbackError{Reason: "empty build_index payload from helper"}
-	}
-	if _, _, verr := cmaf.UnmarshalMultiAudioSummary(raw, 0); verr != nil {
-		return nil, fmt.Errorf("rust_media_jobs: invalid goby.idx.v2 blob from helper: %w", verr)
-	}
-	return raw, nil
+	return facts, raw, "", nil
 }
 
 // ResizeImage dispatches an image resize/transcode job to the resident Rust
@@ -663,38 +614,4 @@ func SubsetFont(
 		}
 	}
 	return out.Bytes(), ct, nil
-}
-
-// RustMediaIndexBuilder adapts the resident background gpupool.Pool to
-// MediaIndexBuilder for L3 index misses.
-type RustMediaIndexBuilder struct {
-	pool *gpupool.Pool
-}
-
-// NewRustMediaIndexBuilder wraps pool as a MediaIndexBuilder.
-func NewRustMediaIndexBuilder(pool *gpupool.Pool) *RustMediaIndexBuilder {
-	return &RustMediaIndexBuilder{pool: pool}
-}
-
-var _ MediaIndexBuilder = (*RustMediaIndexBuilder)(nil)
-
-func (b *RustMediaIndexBuilder) BuildMediaIndex(
-	ctx context.Context,
-	backend storage.Backend,
-	relPath string,
-	sourceMtimeNS int64,
-	videoIdx int,
-	audioIdxs []int,
-) ([]byte, error) {
-	if b == nil || b.pool == nil || !b.pool.Enabled() {
-		return nil, ErrIndexBuilderUnavailable
-	}
-	raw, err := RunBuildMediaIndex(ctx, b.pool, backend, relPath, sourceMtimeNS, videoIdx, audioIdxs)
-	if err != nil {
-		if errors.Is(err, gpupool.ErrFallbackRequired) {
-			return nil, ErrIndexBuilderUnavailable
-		}
-		return nil, err
-	}
-	return raw, nil
 }

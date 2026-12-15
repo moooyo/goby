@@ -143,14 +143,12 @@ func TestEmbeddedSubtitleExtractionJobWithRealFFmpeg(t *testing.T) {
 	if err != nil {
 		t.Skip("ffmpeg not installed on local workstation (needed to synthesize MKV fixture)")
 	}
-	helperBin := strings.TrimSpace(os.Getenv("GOBY_GPU_HELPER_BIN"))
+	helperBin := compute.ResolveLocalHelperBin(firstNonEmpty(
+		strings.TrimSpace(os.Getenv("GOBY_MEDIA_WORKER_BIN")),
+		strings.TrimSpace(os.Getenv("GOBY_HELPER_BIN")),
+	))
 	if helperBin == "" {
-		if p, lookErr := exec.LookPath("goby-gpu-helper"); lookErr == nil {
-			helperBin = p
-		}
-	}
-	if helperBin == "" {
-		t.Skip("goby-gpu-helper not installed; set GOBY_GPU_HELPER_BIN to run real embedded subtitle extraction E2E")
+		t.Skip("goby-media-worker not installed; set GOBY_MEDIA_WORKER_BIN to run real embedded subtitle extraction E2E")
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)

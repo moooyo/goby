@@ -134,27 +134,19 @@ func (p *RustMediaProber) Probe(ctx context.Context, backend storage.Backend, re
 		inFile      *os.File
 		inputReader io.Reader
 		closer      io.Closer
-		closeProxy  func()
 		err         error
 	)
-	useRangeProxy := false
+	type presigner interface {
+		PresignGetURL(ctx context.Context, relPath string, ttl time.Duration) (string, error)
+	}
 	if storage.BackendProfile(backend) == storage.ProfileRemoteObject {
-		useRangeProxy = true
-	} else if _, isSeekable := backend.(storage.SeekableOpener); !isSeekable {
-		if st, statErr := backend.Stat(runCtx, relPath); statErr == nil && st.Size > MaxRustProbePipeBytes {
-			useRangeProxy = true
+		if ps, ok := backend.(presigner); ok {
+			if u, uerr := ps.PresignGetURL(runCtx, relPath, 5*time.Minute); uerr == nil && u != "" {
+				spec.InputURL = u
+			}
 		}
 	}
-
-	if useRangeProxy {
-		var rangeURL string
-		rangeURL, _, closeProxy, err = OpenRangeProxy(runCtx, backend, relPath)
-		if err != nil {
-			return probe.AssetFacts{}, fmt.Errorf("rust_probe: open range proxy %s: %w", relPath, err)
-		}
-		defer closeProxy()
-		spec.InputURL = rangeURL
-	} else {
+	if spec.InputURL == "" {
 		inFile, inputReader, closer, err = OpenProbeInput(runCtx, backend, relPath)
 		if err != nil {
 			return probe.AssetFacts{}, fmt.Errorf("rust_probe: open %s: %w", relPath, err)
