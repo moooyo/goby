@@ -418,6 +418,10 @@ type TrackConfig struct {
 	NALLengthSize int
 }
 
+func (c TrackConfig) approxMemBytes() int64 {
+	return int64(256 + len(c.CodecConfig) + len(c.MasteringDisplay) + len(c.ContentLightLevel) + len(c.DVConfig))
+}
+
 // Sample represents a single encoded media frame ready to be muxed into a trun/mdat.
 type Sample struct {
 	Data      []byte

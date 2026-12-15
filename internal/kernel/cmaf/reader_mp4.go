@@ -70,6 +70,82 @@ type mp4TrackTable struct {
 	ctsShift  int32
 }
 
+// MP4TrackTableSpec carries raw parsed MP4 sample-table slices used to build a
+// checkpointed MP4TrackTable in place without intermediate copies.
+type MP4TrackTableSpec struct {
+	Config      TrackConfig
+	SampleCount uint32
+	ConstSize   uint32
+	SampleSizes []uint32
+	STCO32      []uint32
+	CO64        []uint64
+	STSC        []MP4STSCEntry
+	STSS        []uint32
+	HasSTSS     bool
+	STTS        []MP4STTSEntry
+	CTTS        []MP4CTTSEntry
+	EditShift   int64
+	DTSShift    int64
+	CTSShift    int32
+}
+
+// NewMP4TrackTable validates STSC, builds O(log N) STTS/CTTS checkpoints, and
+// returns a ready-to-use MP4TrackTable plus the additional checkpoint memory bytes.
+func NewMP4TrackTable(spec MP4TrackTableSpec, memSoFar int64) (*MP4TrackTable, int64, error) {
+	if err := populateSTSCFirstSamples(spec.STSC); err != nil {
+		return nil, 0, err
+	}
+	sttsCk, totalDur, sttsCkMem, err := buildSTTSCheckpoints(spec.STTS, memSoFar)
+	if err != nil {
+		return nil, 0, err
+	}
+	var cttsCk []mp4CTSCheckpoint
+	var cttsCkMem int64
+	if len(spec.CTTS) > 0 {
+		cttsCk, cttsCkMem, err = buildCTTSCheckpoints(spec.CTTS, memSoFar+sttsCkMem)
+		if err != nil {
+			return nil, 0, err
+		}
+	}
+	if len(spec.SampleSizes) == 0 {
+		spec.SampleSizes = nil
+	}
+	if len(spec.STCO32) == 0 {
+		spec.STCO32 = nil
+	}
+	if len(spec.CO64) == 0 {
+		spec.CO64 = nil
+	}
+	if len(spec.STSS) == 0 {
+		spec.STSS = nil
+	}
+	if len(spec.STTS) == 0 {
+		spec.STTS = nil
+	}
+	if len(spec.CTTS) == 0 {
+		spec.CTTS = nil
+	}
+	return &mp4TrackTable{
+		cfg:           spec.Config,
+		sampleCount:   spec.SampleCount,
+		constSize:     spec.ConstSize,
+		sampleSizes:   spec.SampleSizes,
+		stco32:        spec.STCO32,
+		co64:          spec.CO64,
+		stsc:          spec.STSC,
+		stss:          spec.STSS,
+		hasSTSS:       spec.HasSTSS,
+		stts:          spec.STTS,
+		sttsCheckpts:  sttsCk,
+		ctts:          spec.CTTS,
+		cttsCheckpts:  cttsCk,
+		totalDuration: totalDur,
+		editShift:     spec.EditShift,
+		dtsShift:      spec.DTSShift,
+		ctsShift:      spec.CTSShift,
+	}, sttsCkMem + cttsCkMem, nil
+}
+
 func (t *mp4TrackTable) chunkCount() uint32 {
 	if len(t.co64) > 0 {
 		return uint32(len(t.co64))

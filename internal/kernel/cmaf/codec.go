@@ -650,18 +650,40 @@ func writeSampleEntry(w *boxWriter, cfg TrackConfig) error {
 	return ErrFallback{Reason: "unsupported_codec"}
 }
 
+func validateVideoCodecConfig(codec Codec, data []byte) (nalLengthSize int, err error) {
+	switch codec {
+	case CodecH264:
+		if len(data) < 7 || data[0] != 1 {
+			return 0, ErrFallback{Reason: "h264_invalid_avcc"}
+		}
+		return int(data[4]&0x03) + 1, nil
+	case CodecHEVC:
+		if len(data) < 23 || data[0] != 1 {
+			return 0, ErrFallback{Reason: "hevc_invalid_hvcc"}
+		}
+		return int(data[21]&0x03) + 1, nil
+	case CodecAV1:
+		if len(data) < 4 || data[0] != 0x81 {
+			return 0, ErrFallback{Reason: "av1_invalid_av1c"}
+		}
+		return 0, nil
+	default:
+		return 0, ErrFallback{Reason: "unsupported_video_codec"}
+	}
+}
+
 func writeVideoSampleEntry(w *boxWriter, cfg TrackConfig) error {
 	if cfg.Width == 0 || cfg.Height == 0 {
 		return ErrFallback{Reason: "video_missing_dimensions"}
+	}
+	if _, err := validateVideoCodecConfig(cfg.Codec, cfg.CodecConfig); err != nil {
+		return err
 	}
 	var entryType, cfgBoxType string
 	var cfgPayload []byte
 
 	switch cfg.Codec {
 	case CodecH264:
-		if len(cfg.CodecConfig) < 7 || cfg.CodecConfig[0] != 1 {
-			return ErrFallback{Reason: "h264_invalid_avcc"}
-		}
 		entryType = "avc1"
 		cfgBoxType = "avcC"
 		cfgPayload = make([]byte, len(cfg.CodecConfig))
@@ -669,9 +691,6 @@ func writeVideoSampleEntry(w *boxWriter, cfg TrackConfig) error {
 		cfgPayload[4] = (cfgPayload[4] & 0xFC) | 0x03
 
 	case CodecHEVC:
-		if len(cfg.CodecConfig) < 23 || cfg.CodecConfig[0] != 1 {
-			return ErrFallback{Reason: "hevc_invalid_hvcc"}
-		}
 		if cfg.SampleEntryType == "dvh1" || cfg.SampleEntryType == "dvhe" {
 			entryType = "dvh1"
 		} else {
@@ -683,9 +702,6 @@ func writeVideoSampleEntry(w *boxWriter, cfg TrackConfig) error {
 		cfgPayload[21] = (cfgPayload[21] & 0xFC) | 0x03
 
 	case CodecAV1:
-		if len(cfg.CodecConfig) < 4 || cfg.CodecConfig[0] != 0x81 {
-			return ErrFallback{Reason: "av1_invalid_av1c"}
-		}
 		if cfg.SampleEntryType == "dav1" {
 			entryType = "dav1"
 		} else {
@@ -693,9 +709,6 @@ func writeVideoSampleEntry(w *boxWriter, cfg TrackConfig) error {
 		}
 		cfgBoxType = "av1C"
 		cfgPayload = cfg.CodecConfig
-
-	default:
-		return ErrFallback{Reason: "unsupported_video_codec"}
 	}
 
 	entry := w.beginBox(entryType)
@@ -853,4 +866,168 @@ func writeAudioSampleEntry(w *boxWriter, cfg TrackConfig) error {
 
 	w.endBox(entry)
 	return nil
+}
+
+type cmafBitReader struct {
+	data []byte
+	pos  int // bit offset
+}
+
+func (r *cmafBitReader) readBits(n int) (uint32, bool) {
+	if n < 0 || n > 32 || r.pos+n > len(r.data)*8 {
+		return 0, false
+	}
+	var out uint32
+	for range n {
+		b := r.data[r.pos>>3]
+		bit := (b >> uint(7-(r.pos&7))) & 1
+		out = (out << 1) | uint32(bit)
+		r.pos++
+	}
+	return out, true
+}
+
+func (r *cmafBitReader) skipBits(n int) bool {
+	if n < 0 || r.pos+n > len(r.data)*8 {
+		return false
+	}
+	r.pos += n
+	return true
+}
+
+var aacSampleRateTable = [...]int{
+	96000, 88200, 64000, 48000, 44100, 32000,
+	24000, 22050, 16000, 12000, 11025, 8000, 7350,
+}
+
+func synthesizeAACAudioSpecificConfig(aot, sampleRate, channels int) ([]byte, error) {
+	if aot <= 0 || aot > 30 || channels <= 0 || channels > 8 {
+		return nil, ErrFallback{Reason: "aac_invalid_params"}
+	}
+	srIdx := -1
+	for i, sr := range aacSampleRateTable {
+		if sr == sampleRate {
+			srIdx = i
+			break
+		}
+	}
+	if srIdx < 0 {
+		return nil, ErrFallback{Reason: "aac_unsupported_sample_rate"}
+	}
+	chCfg := channels
+	if channels == 8 {
+		chCfg = 7
+	}
+	b0 := byte(aot<<3) | byte((srIdx>>1)&0x07)
+	b1 := byte((srIdx&0x01)<<7) | byte((chCfg&0x0F)<<3)
+	return []byte{b0, b1}, nil
+}
+
+var ac3SampleRateTable = [...]uint32{48000, 44100, 32000}
+
+var ac3ChannelCounts = [...]uint16{2, 1, 2, 3, 3, 4, 4, 5}
+
+func synthesizeDAC3FromFrame(frame []byte) (dac3 []byte, sampleRate uint32, channels uint16, err error) {
+	if len(frame) < 8 || frame[0] != 0x0B || frame[1] != 0x77 {
+		return nil, 0, 0, ErrFallback{Reason: "ac3_invalid_syncframe"}
+	}
+	fscod := (frame[4] >> 6) & 0x03
+	frmsizecod := frame[4] & 0x3F
+	bsid := (frame[5] >> 3) & 0x1F
+	bsmod := frame[5] & 0x07
+	if bsid > 10 || int(fscod) >= len(ac3SampleRateTable) {
+		return nil, 0, 0, ErrFallback{Reason: "ac3_invalid_header"}
+	}
+	br := cmafBitReader{data: frame[6:]}
+	acmod, ok := br.readBits(3)
+	if !ok {
+		return nil, 0, 0, ErrFallback{Reason: "ac3_truncated_header"}
+	}
+	if (acmod&0x01) != 0 && acmod != 1 {
+		if !br.skipBits(2) {
+			return nil, 0, 0, ErrFallback{Reason: "ac3_truncated_header"}
+		}
+	}
+	if (acmod & 0x04) != 0 {
+		if !br.skipBits(2) {
+			return nil, 0, 0, ErrFallback{Reason: "ac3_truncated_header"}
+		}
+	}
+	if acmod == 2 {
+		if !br.skipBits(2) {
+			return nil, 0, 0, ErrFallback{Reason: "ac3_truncated_header"}
+		}
+	}
+	lfeon, ok := br.readBits(1)
+	if !ok {
+		return nil, 0, 0, ErrFallback{Reason: "ac3_truncated_header"}
+	}
+	bitRateCode := frmsizecod >> 1
+	val := uint32(fscod)<<22 |
+		uint32(bsid)<<17 |
+		uint32(bsmod)<<14 |
+		uint32(acmod)<<11 |
+		uint32(lfeon)<<10 |
+		uint32(bitRateCode)<<5
+	dac3 = []byte{byte(val >> 16), byte(val >> 8), byte(val)}
+	ch := ac3ChannelCounts[acmod]
+	if lfeon != 0 {
+		ch++
+	}
+	return dac3, ac3SampleRateTable[fscod], ch, nil
+}
+
+func synthesizeDEC3FromFrame(frame []byte) (dec3 []byte, sampleRate uint32, channels uint16, err error) {
+	if len(frame) < 8 || frame[0] != 0x0B || frame[1] != 0x77 {
+		return nil, 0, 0, ErrFallback{Reason: "eac3_invalid_syncframe"}
+	}
+	br := cmafBitReader{data: frame[2:]}
+	strmtyp, ok1 := br.readBits(2)
+	_, ok2 := br.readBits(3)
+	frmsiz, ok3 := br.readBits(11)
+	fscod, ok4 := br.readBits(2)
+	fscod2OrBlk, ok5 := br.readBits(2)
+	acmod, ok6 := br.readBits(3)
+	lfeon, ok7 := br.readBits(1)
+	bsid, ok8 := br.readBits(5)
+	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 || !ok7 || !ok8 {
+		return nil, 0, 0, ErrFallback{Reason: "eac3_truncated_header"}
+	}
+	if strmtyp != 0 || bsid < 11 || bsid > 16 || int(fscod) >= len(ac3SampleRateTable) {
+		return nil, 0, 0, ErrFallback{Reason: "eac3_unsupported_header"}
+	}
+	frameBytes := int(frmsiz+1) * 2
+	if len(frame) > frameBytes+2 && frame[frameBytes] == 0x0B && frame[frameBytes+1] == 0x77 {
+		return nil, 0, 0, ErrFallback{Reason: "eac3_dependent_substream"}
+	}
+	var numBlocks uint32
+	switch fscod2OrBlk {
+	case 0:
+		numBlocks = 1
+	case 1:
+		numBlocks = 2
+	case 2:
+		numBlocks = 3
+	default:
+		numBlocks = 6
+	}
+	sr := ac3SampleRateTable[fscod]
+	dataRateKbps := (uint64(frameBytes) * 8 * uint64(sr)) / (uint64(numBlocks) * 256 * 1000)
+	if dataRateKbps > 0x1FFF {
+		dataRateKbps = 0x1FFF
+	}
+	b01 := uint16(dataRateKbps) << 3
+	b234 := uint32(fscod)<<22 |
+		uint32(bsid)<<17 |
+		uint32(acmod)<<10 |
+		uint32(lfeon)<<9
+	dec3 = []byte{
+		byte(b01 >> 8), byte(b01),
+		byte(b234 >> 16), byte(b234 >> 8), byte(b234),
+	}
+	ch := ac3ChannelCounts[acmod]
+	if lfeon != 0 {
+		ch++
+	}
+	return dec3, sr, ch, nil
 }
