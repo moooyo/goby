@@ -17,7 +17,9 @@ import type {
   ItemDownloadResponse,
   LoginResponse,
   MeResponse,
+  PlaybackClientCapability,
   PlaybackProgressRequest,
+  PlaybackSessionRequest as GeneratedPlaybackSessionRequest,
   PlaybackSessionResponse as GeneratedPlaybackSessionResponse,
   PlaybackStopRequest,
   UploadExternalSubtitleRequest,
@@ -45,6 +47,7 @@ export type {
   LoginRequest,
   LoginResponse,
   MeResponse,
+  PlaybackClientCapability,
   PlaybackProgressRequest,
   PlaybackStopRequest,
   RealtimeEvent,
@@ -57,8 +60,6 @@ export type {
   V1Operations,
   V1RouteKey,
   V1Routes,
-  WorkerHeartbeatRequest,
-  WorkerRegisterRequest,
 } from './generated/v1Types.ts';
 
 export type CollectionKind = NonNullable<Collection['kind']>;
@@ -235,27 +236,11 @@ export type DeliveryTier = NonNullable<GeneratedPlaybackSessionResponse['tier']>
 
 export type SubtitleDelivery = 'none' | 'external' | 'burn_in';
 
-export interface ClientCapability {
+export type ClientCapability = PlaybackClientCapability & {
   containers: string[];
   video_codecs: string[];
   audio_codecs: string[];
-  max_width?: number;
-  max_height?: number;
-  max_bitrate_bps?: number;
-  max_audio_channels?: number;
-  supports_hdr?: boolean;
-  supports_dv?: boolean;
-  supports_10bit?: boolean;
-  client_ass?: boolean;
-  client_pgs?: boolean;
-  client_vobsub?: boolean;
-  client_vtt?: boolean;
-  client_wasm_audio_codecs?: string[];
-  prefer_cmaf_hls?: boolean;
-  prefer_parallel_buffering?: boolean;
-  supports_direct_ranges?: boolean;
-  require_audio_selection?: boolean;
-}
+};
 
 export interface RenditionInfo {
   name: string;
@@ -318,22 +303,9 @@ export interface MarkerDTO {
   source?: string;
 }
 
-export interface PlaybackSessionRequest {
-  track_source_asset_id?: number;
-  selection?: 'auto' | 'version' | 'asset';
-  playback_id?: string;
-  create_op_id?: string;
-  intent_revision?: number;
-  item_id: number;
-  version_id?: number;
-  asset_id?: number;
-  preferred_audio_idx?: number;
-  preferred_sub_idx?: number;
-  require_subtitle?: boolean;
-  start_position_ms?: number;
-  force_transcode?: boolean;
+export type PlaybackSessionRequest = Omit<GeneratedPlaybackSessionRequest, 'client'> & {
   client: ClientCapability;
-}
+};
 
 export interface NativeStreamTrackDTO {
   codec: string;
@@ -504,7 +476,7 @@ export class NativeApiError extends ApiError {
   }
 }
 
-export class GobyNativeClientBase {
+export class GobyNativeClient {
   protected readonly http: HttpClient;
 
   constructor(baseUrl = '', onUnauthorized?: () => void, fetchImpl?: FetchFn) {
@@ -941,17 +913,5 @@ export class GobyNativeClientBase {
     options: HttpRequestOptions = {},
   ): Promise<T> {
     return this.http.requestJson<T>(method, path, body, options);
-  }
-}
-
-export class GobyNativeClient extends GobyNativeClientBase {
-  login(
-    username: string,
-    password: string,
-    clientName = 'goby-web-player',
-    deviceId = 'web',
-    signal?: AbortSignal,
-  ): Promise<LoginResponse> {
-    return this.authenticate(username, password, clientName, deviceId, signal);
   }
 }

@@ -2,7 +2,7 @@
 // 100% protocol-neutral: uses ONLY /api/v1/* and /media/v1/* with millisecond timestamps.
 
 import {
-  GobyNativeClientBase,
+  GobyNativeClient,
   type MeResponse,
   type NativeUser,
 } from '../../../shared/nativeSdk.ts';
@@ -83,7 +83,7 @@ function loadStoredSession(storage: StorageLike | null): PlayerAuthSession | nul
   return null;
 }
 
-export class PlayerApiClient extends GobyNativeClientBase {
+export class PlayerApiClient extends GobyNativeClient {
   private readonly storage: StorageLike | null;
   private session: PlayerAuthSession | null;
 

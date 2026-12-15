@@ -258,20 +258,6 @@ export interface PlaybackStopRequest {
   reason: 'normal' | 'completed' | 'error' | 'aborted' | 'superseded';
 }
 
-export interface WorkerRegisterRequest {
-  worker_id: string;
-  advertise_url: string;
-  encode_slots?: number;
-  free_slots?: number;
-}
-
-export interface WorkerHeartbeatRequest {
-  worker_id: string;
-  free_slots?: number;
-  ewma_load?: number;
-  draining?: boolean;
-}
-
 export interface Collection {
   id?: number;
   kind?: 'boxset' | 'playlist';
@@ -341,7 +327,7 @@ export interface CollectionShareRequest {
 }
 
 export interface RealtimeEvent {
-  type: 'connected' | 'pong' | 'catalog_changed' | 'playstate_changed' | 'session_revoked' | 'live_sessions_changed' | 'workers_changed' | 'jobs_changed';
+  type: 'connected' | 'catalog_changed' | 'playstate_changed' | 'session_revoked' | 'live_sessions_changed' | 'jobs_changed';
   timestamp_ms: number;
   session_id?: number;
   library_id?: number;

@@ -1406,19 +1406,6 @@ components:
             $ref: '#/components/schemas/JobSummary'
         total:
           type: integer
-    BufferingPolicy:
-      type: object
-      required: [enabled, max_parallel_downloads]
-      properties:
-        enabled:
-          type: boolean
-          description: When disabled, enforce one video download per playback.
-        max_parallel_downloads:
-          type: integer
-          minimum: 2
-          maximum: 4
-          default: 4
-          description: Maximum downloads per playback when enabled. Retained while disabled.
     ActiveStream:
       type: object
       required: [session_id, user_id, item_id, asset_id, tier, position_ms, paused, node_id, updated_at]
@@ -1585,91 +1572,6 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/PlaybackDecisionTrace'
-    CodecCap:
-      type: object
-      required: [codec, max_bit_depth]
-      properties:
-        codec:
-          type: string
-        profiles:
-          type: array
-          items:
-            type: string
-        max_bit_depth:
-          type: integer
-        chroma:
-          type: array
-          items:
-            type: string
-    FilterCap:
-      type: object
-      required: [scale_vaapi, deinterlace_vaapi, vulkan_libplacebo, vulkan_yadif]
-      properties:
-        scale_vaapi:
-          type: boolean
-        deinterlace_vaapi:
-          type: boolean
-        vulkan_libplacebo:
-          type: boolean
-        vulkan_yadif:
-          type: boolean
-        vaapi_vulkan_reverse_hwmap:
-          type: boolean
-        scale_cuda:
-          type: boolean
-        scale_qsv:
-          type: boolean
-    HardwareMatrix:
-      type: object
-      required: [backend, filters]
-      properties:
-        backend:
-          type: string
-        device_path:
-          type: string
-        vendor:
-          type: string
-        decode:
-          type: array
-          items:
-            $ref: '#/components/schemas/CodecCap'
-        encode:
-          type: array
-          items:
-            $ref: '#/components/schemas/CodecCap'
-        filters:
-          $ref: '#/components/schemas/FilterCap'
-    WorkerRecord:
-      type: object
-      required: [worker_id, advertise_url, capabilities, encode_slots, free_slots, ewma_load, draining, last_heartbeat_at]
-      properties:
-        worker_id:
-          type: string
-        advertise_url:
-          type: string
-        capabilities:
-          $ref: '#/components/schemas/HardwareMatrix'
-        encode_slots:
-          type: integer
-        free_slots:
-          type: integer
-        ewma_load:
-          type: number
-        draining:
-          type: boolean
-        last_heartbeat_at:
-          type: string
-          format: date-time
-    WorkersResponse:
-      type: object
-      required: [workers, total]
-      properties:
-        workers:
-          type: array
-          items:
-            $ref: '#/components/schemas/WorkerRecord'
-        total:
-          type: integer
     MetadataOrdering:
       type: object
       required: [scheme]
@@ -1986,29 +1888,6 @@ components:
         library_id:
           type: integer
           format: int64
-    RotateKeysRequest:
-      type: object
-      properties:
-        ticket_keys:
-          type: string
-          format: password
-        worker_keys:
-          type: string
-          format: password
-    RotateKeysResponse:
-      type: object
-      required: [ticket_active_epoch, ticket_key_count, worker_active_epoch, worker_key_count]
-      properties:
-        ticket_active_epoch:
-          type: integer
-          format: uint32
-        ticket_key_count:
-          type: integer
-        worker_active_epoch:
-          type: integer
-          format: uint32
-        worker_key_count:
-          type: integer
     MediaDiagnosticsSummary:
       type: object
       required: [unmatched_items, missing_artwork_items, probe_failed_assets, probe_pending_assets, missing_assets, orphan_assets, duplicate_groups]
