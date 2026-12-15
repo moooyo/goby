@@ -99,7 +99,7 @@ docker run -d --name "$CID_NODE" --network "$NET" \
   -e "GOBY_BOOTSTRAP_LIBRARY_NAME=Movies" \
   -e "GOBY_BOOTSTRAP_LIBRARY_KIND=movie" \
   -e "GOBY_BOOTSTRAP_LIBRARY_PATH=/media" \
-  -e "GOBY_HELPER_BIN=/usr/local/bin/goby-gpu-helper" \
+  -e "GOBY_HELPER_BIN=/usr/local/bin/goby-media-worker" \
   -e "GOBY_MAX_POOL_SLOTS=${MAX_POOL_SLOTS}" \
   "$IMG_NODE" >/dev/null
 
@@ -120,7 +120,7 @@ for ((w = 1; w <= WORKER_COUNT; w++)); do
     -e "GOBY_WORKER_ENCODE_SLOTS=${WORKER_SLOTS}" \
     -e "GOBY_WORKER_HEARTBEAT_INTERVAL=3s" \
     -e "GOBY_WORKER_HW_BACKEND=software" \
-    -e "GOBY_WORKER_HELPER_BIN=/usr/local/bin/goby-gpu-helper" \
+    -e "GOBY_WORKER_HELPER_BIN=/usr/local/bin/goby-media-worker" \
     "$IMG_WORKER" >/dev/null
 done
 

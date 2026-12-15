@@ -27,7 +27,7 @@ import (
 	"github.com/moooyo/goby/internal/core/metadata"
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/core/playstate"
-	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/hwspec"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
@@ -62,7 +62,7 @@ type Dependencies struct {
 	AssetResolver     media.AssetResolver
 
 	TranscodeRunner       compute.BackendRunner
-	LocalHardware         *ffmpeg.HardwareMatrix
+	LocalHardware         *hwspec.HardwareMatrix
 	SchedulerConfig       compute.SchedulerConfig
 	Prober                ingest.Prober
 	LibraryTargetResolver media.LibraryTargetResolver
@@ -97,7 +97,7 @@ type Node struct {
 	ticketSigner  *ticket.Signer
 	codecProvider *compute.ServerVideoCodecProvider
 	helperRuntime *compute.HelperRuntime
-	localHW       ffmpeg.HardwareMatrix
+	localHW       hwspec.HardwareMatrix
 	warmPool      *gpupool.Pool
 	bgPool        *gpupool.Pool
 	searchRuntime *catalog.SearchRuntime
@@ -445,7 +445,6 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		GridDurationMS:            cfg.TranscodeGridMS,
 		Now:                       nowFn,
 	})
-	apiV1Handler.SetTrustedProxies(cfg.TrustedProxies)
 	identitySvc.OnRevocation(apiV1Handler.NotifyRevocation)
 	playstateSvc.OnDelta(apiV1Handler.NotifyPlaystateChanged)
 	playstateSvc.OnLiveSessionChanged(apiV1Handler.NotifyLiveSessionsChanged)
@@ -729,7 +728,7 @@ func (n *Node) Scheduler() *compute.Scheduler { return n.scheduler }
 
 // LocalHardware returns the probed local GPU hardware matrix for single-node
 // hardware transcoding (or a software matrix when GPU acceleration is disabled).
-func (n *Node) LocalHardware() ffmpeg.HardwareMatrix { return n.localHW }
+func (n *Node) LocalHardware() hwspec.HardwareMatrix { return n.localHW }
 
 // WarmPoolStats returns live operational stats for the local resident Rust GPU
 // helper pool when configured, or nil when running CLI FFmpeg only.

@@ -16,7 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/hwspec"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
 )
 
@@ -61,7 +61,7 @@ func (e FallbackError) Error() string {
 func (e FallbackError) Unwrap() error { return ErrFallbackRequired }
 
 // JobError carries a deterministic non-fallback error code and message emitted
-// by goby-gpu-helper (e.g. code="unsupported" for non-indexable media).
+// by goby-media-worker (e.g. code="unsupported" for non-indexable media).
 type JobError struct {
 	Code    string
 	Message string
@@ -71,7 +71,7 @@ func (e JobError) Error() string {
 	return fmt.Sprintf("gpu helper job error (%s): %s", e.Code, e.Message)
 }
 
-// Config configures a persistent resident goby-gpu-helper Pool communicating
+// Config configures a persistent resident goby-media-worker Pool communicating
 // over an inherited anonymous AF_UNIX socketpair with SCM_RIGHTS fd passing.
 type Config struct {
 	HelperBin  string
@@ -95,7 +95,7 @@ type Config struct {
 	RespawnBaseBackoff time.Duration
 	RespawnMaxBackoff  time.Duration
 	CacheDir           string
-	Hardware           ffmpeg.HardwareMatrix
+	Hardware           hwspec.HardwareMatrix
 	Logger             *slog.Logger
 }
 
@@ -117,7 +117,7 @@ type Stats struct {
 	CacheDir        string `json:"cache_dir,omitempty"`
 }
 
-// Pool manages resident goby-gpu-helper subprocesses that keep GPU device
+// Pool manages resident goby-media-worker subprocesses that keep GPU device
 // contexts, Vulkan derivations, shader caches, decoder surface pools,
 // and stateful StreamSessions warm across jobs and seeks, with multi-session
 // micro-sharding and session-pinned LRU acquisition.
@@ -366,7 +366,7 @@ func (p *Pool) Enabled() bool {
 }
 
 // Hardware returns the hardware matrix bound to this pool.
-func (p *Pool) Hardware() ffmpeg.HardwareMatrix {
+func (p *Pool) Hardware() hwspec.HardwareMatrix {
 	return p.cfg.Hardware
 }
 

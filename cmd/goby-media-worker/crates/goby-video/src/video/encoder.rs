@@ -915,7 +915,7 @@ impl<'a> VideoEncPipe<'a> {
                 Ok(output_key) => {
                     if output_key.kind.is_hardware() != use_hw_encode {
                         eprintln!(
-                            "goby-gpu-helper: direct libplacebo pool kind '{}' disagrees with use_hw_encode={}; falling back to CPU pipeline",
+                            "goby-media-worker: direct libplacebo pool kind '{}' disagrees with use_hw_encode={}; falling back to CPU pipeline",
                             output_key.kind.as_str(),
                             use_hw_encode
                         );
@@ -928,7 +928,7 @@ impl<'a> VideoEncPipe<'a> {
                             }
                             Err(err) => {
                                 eprintln!(
-                                    "goby-gpu-helper: direct libplacebo {} output pool failed ({}); falling back to CPU pipeline",
+                                    "goby-media-worker: direct libplacebo {} output pool failed ({}); falling back to CPU pipeline",
                                     output_key.kind.as_str(),
                                     err
                                 );
@@ -938,7 +938,7 @@ impl<'a> VideoEncPipe<'a> {
                 }
                 Err(err) => {
                     eprintln!(
-                        "goby-gpu-helper: direct libplacebo output key invalid ({}); falling back to CPU pipeline",
+                        "goby-media-worker: direct libplacebo output key invalid ({}); falling back to CPU pipeline",
                         err
                     );
                 }
@@ -963,7 +963,7 @@ impl<'a> VideoEncPipe<'a> {
                 }
                 Err(err) => {
                     eprintln!(
-                        "goby-gpu-helper: direct libplacebo libass init failed ({}); falling back to CPU pipeline",
+                        "goby-media-worker: direct libplacebo libass init failed ({}); falling back to CPU pipeline",
                         err
                     );
                     direct_placebo_active = false;

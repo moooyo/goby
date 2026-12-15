@@ -54,7 +54,7 @@ type ExtractedFont struct {
 	Data        []byte
 }
 
-// RustExtractSubsSpec mirrors cmd/goby-gpu-helper/src/extract_subs.rs ExtractSubsSpec.
+// RustExtractSubsSpec mirrors cmd/goby-media-worker/src/extract_subs.rs ExtractSubsSpec.
 type RustExtractSubsSpec struct {
 	JobID              string `json:"job_id"`
 	InputMode          string `json:"input_mode,omitempty"`
@@ -64,7 +64,7 @@ type RustExtractSubsSpec struct {
 	ExtractAttachments bool   `json:"extract_attachments"`
 }
 
-// RustBuildBIFSpec mirrors cmd/goby-gpu-helper/src/bif.rs BuildBIFSpec.
+// RustBuildBIFSpec mirrors cmd/goby-media-worker/src/bif.rs BuildBIFSpec.
 type RustBuildBIFSpec struct {
 	JobID       string `json:"job_id"`
 	InputMode   string `json:"input_mode,omitempty"`
@@ -75,7 +75,7 @@ type RustBuildBIFSpec struct {
 	MaxFrames   int    `json:"max_frames"`
 }
 
-// RustDetectMarkersSpec mirrors cmd/goby-gpu-helper/src/markers.rs DetectMarkersSpec.
+// RustDetectMarkersSpec mirrors cmd/goby-media-worker/src/markers.rs DetectMarkersSpec.
 type RustDetectMarkersSpec struct {
 	JobID              string  `json:"job_id"`
 	InputMode          string  `json:"input_mode,omitempty"`
@@ -96,7 +96,7 @@ type DetectedMarker struct {
 	Confidence float32 `json:"confidence"`
 }
 
-// RustDetectMarkersOutput mirrors cmd/goby-gpu-helper/src/markers.rs DetectMarkersOutput.
+// RustDetectMarkersOutput mirrors cmd/goby-media-worker/src/markers.rs DetectMarkersOutput.
 type RustDetectMarkersOutput struct {
 	Markers       []DetectedMarker `json:"markers"`
 	FramesScanned int              `json:"frames_scanned"`
@@ -104,7 +104,7 @@ type RustDetectMarkersOutput struct {
 }
 
 // ParseExtractedSubStream decodes the binary record stream produced by
-// cmd/goby-gpu-helper/src/extract_subs.rs:
+// cmd/goby-media-worker/src/extract_subs.rs:
 //   - record_kind == 1 (subtitle):
 //     [1B kind=1][4B BE stream_index (i32)][2B BE codec_len][codec_utf8][4B BE data_len][raw_bytes]
 //   - record_kind == 2 (attachment):

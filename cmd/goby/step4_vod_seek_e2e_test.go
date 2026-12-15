@@ -18,7 +18,7 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/core/compute"
-	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/hwspec"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
@@ -161,10 +161,10 @@ func measureStep4StreamSegment(
 // latency benchmark for the Step 4 resident Rust StreamSession engine,
 // session-pinned LRU gpupool, 250ms fast first chunk, and adaptive seek debounce.
 //
-// Set GOBY_GPU_HELPER_BIN (path to compiled goby-gpu-helper) and
+// Set GOBY_GPU_HELPER_BIN (path to compiled goby-media-worker) and
 // GOBY_STEP4_FIXTURES (local directory containing synthetic 60s fixtures:
 // h264_1080p_60s.mp4, hevc10_1080p_60s.mp4, av1_720p_60s.mp4, h264_1080p_60s.mkv)
-// to execute against the real Rust libav engine with zero CLI ffmpeg.
+// to execute against the real Rust libav engine with zero CLI hwspec.
 func TestStep4RustStatefulVODAndSeekE2E(t *testing.T) {
 	helperBin := strings.TrimSpace(os.Getenv("GOBY_GPU_HELPER_BIN"))
 	fixDir := strings.TrimSpace(os.Getenv("GOBY_STEP4_FIXTURES"))
@@ -173,7 +173,7 @@ func TestStep4RustStatefulVODAndSeekE2E(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	hw := ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}
+	hw := hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware}
 
 	makeStack := func(poolSize int) (*gpupool.Pool, *compute.Scheduler, func()) {
 		t.Helper()
@@ -244,7 +244,7 @@ func TestStep4RustStatefulVODAndSeekE2E(t *testing.T) {
 			Mode:            cc.mode,
 		}
 		if cc.mode == compute.ModeWindowCMAF {
-			req.WindowSpec = &ffmpeg.WindowTranscodeSpec{
+			req.WindowSpec = &hwspec.WindowTranscodeSpec{
 				Input:            inputPath,
 				VideoStreamIndex: 0,
 				AudioStreamIndex: 1,
@@ -264,7 +264,7 @@ func TestStep4RustStatefulVODAndSeekE2E(t *testing.T) {
 			}
 		} else {
 			req.Track = "audio-1"
-			req.AudioSpec = &ffmpeg.AudioTranscodeSpec{
+			req.AudioSpec = &hwspec.AudioTranscodeSpec{
 				Input:             inputPath,
 				AudioStreamIndex:  1,
 				SegmentDurationMS: 4000,

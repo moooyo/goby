@@ -96,9 +96,6 @@ func newEventHub(nowFn func() time.Time, pingInterval, _ time.Duration) *eventHu
 	}
 }
 
-// SetTrustedProxies is a no-op retained for Handler wiring compatibility.
-func (h *Handler) SetTrustedProxies(_ []string) {}
-
 // NotifyCatalogProjected pushes post-projection catalog_changed events to
 // authorized connected SSE clients.
 func (h *Handler) NotifyCatalogProjected(batch catalog.CatalogProjectionBatch) {

@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/hwspec"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
 )
 
@@ -18,7 +18,7 @@ func TestBuildHelperPoolsAndRunnerInitializesThreeIsolatedPools(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	sw := ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}
+	sw := hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware}
 	rt := BuildHelperPoolsAndRunner(HelperRuntimeConfig{
 		NodeID:        "test-3-pools",
 		HelperBin:     workerBin,

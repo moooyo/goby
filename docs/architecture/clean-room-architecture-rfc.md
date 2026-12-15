@@ -10,7 +10,7 @@ Goby runs as one Go server process backed by PostgreSQL 17 and two locally manag
 | --- | --- | --- |
 | [goby](../../cmd/goby) | Configuration, dependency wiring, HTTP listener (Native, Admin, Media, Emby, embedded UI), job runner and shutdown | Public HTTP handlers, PostgreSQL pools, local subprocess supervision |
 | [goby-search](../../cmd/goby-search) | Local Tantivy full-text index, query and commit operations | [Search client](../../internal/platform/search) over local Unix/loopback IPC |
-| [goby-media-worker](../../cmd/goby-gpu-helper) | Probing, GPU/CPU video & audio transcoding, subtitle burn-in, thumbnails/BIF, marker detection and font subsetting (`--profile gpu\|cpu\|font`) | Local [helperwire](../../internal/kernel/helperwire) Unix socket, passed `in`/`out`/`arena` file descriptors (`SCM_RIGHTS`), `mediaframe.v1` stream (inline or zero-copy `FlagArenaOffset` descriptors) |
+| [goby-media-worker](../../cmd/goby-media-worker) | Probing, GPU/CPU video & audio transcoding, subtitle burn-in, thumbnails/BIF, marker detection and font subsetting (`--profile gpu\|cpu\|font`) | Local [helperwire](../../internal/kernel/helperwire) Unix socket, passed `in`/`out`/`arena` file descriptors (`SCM_RIGHTS`), `mediaframe.v1` stream (inline or zero-copy `FlagArenaOffset` descriptors) |
 | PostgreSQL 17 | Sole transactional store for catalog, identity, playstate, curation, irreplaceable custom blobs (`custom_blobs`) and durable jobs | Foreground and background `pgxpool` pools |
 | Storage backends | Read-only source media bytes and disposable local NVMe derivative cache | Read-only source interface; split `blob.Store` (`PGCustomBlobStore` + local `LocalCAS` unified for reads by `LayeredStore`) |
 

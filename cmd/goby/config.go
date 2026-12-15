@@ -11,7 +11,7 @@ import (
 
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/metadata"
-	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/hwspec"
 	"github.com/moooyo/goby/internal/platform/pg"
 )
 
@@ -297,7 +297,7 @@ func (c Config) Validate() error {
 		return fmt.Errorf("config: GOBY_TICKET_PREVIOUS_SECRET must be at least %d bytes", minSecretBytes)
 	}
 	switch strings.ToLower(strings.TrimSpace(c.HWBackend)) {
-	case "", ffmpeg.BackendSoftware, ffmpeg.BackendVAAPI, ffmpeg.BackendNVENC, ffmpeg.BackendCUDA, ffmpeg.BackendQSV, ffmpeg.BackendVulkan, ffmpeg.BackendVideoToolbox:
+	case "", hwspec.BackendSoftware, hwspec.BackendVAAPI, hwspec.BackendNVENC, hwspec.BackendCUDA, hwspec.BackendQSV, hwspec.BackendVulkan, hwspec.BackendVideoToolbox:
 	default:
 		return fmt.Errorf("config: unsupported GOBY_HW_BACKEND %q", c.HWBackend)
 	}

@@ -141,7 +141,7 @@ type ReadyPayload struct {
 
 // SegmentWindow describes one variable-duration target segment boundary [StartMS, EndMS)
 // used by Tier 2 Demuxed Hybrid audio transcode to align audio fragments directly onto
-// Tier 1 natural-GOP video keyframes inside goby-gpu-helper.
+// Tier 1 natural-GOP video keyframes inside goby-media-worker.
 type SegmentWindow struct {
 	StartMS int64 `json:"start_ms"`
 	EndMS   int64 `json:"end_ms"`
@@ -193,7 +193,7 @@ type JobStartPayload struct {
 	// StartSegment is the starting logical segment index for this job window.
 	StartSegment int `json:"start_segment,omitempty"`
 	// SegmentSchedule carries explicit variable-duration [StartMS, EndMS) slots
-	// for Tier 2 Demuxed Hybrid audio alignment inside goby-gpu-helper.
+	// for Tier 2 Demuxed Hybrid audio alignment inside goby-media-worker.
 	SegmentSchedule []SegmentWindow `json:"segment_schedule,omitempty"`
 }
 

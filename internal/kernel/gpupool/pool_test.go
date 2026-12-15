@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/hwspec"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
 )
 
@@ -400,13 +400,13 @@ func runGPUPoolMockHelper() int {
 	return 0
 }
 
-func testVAAPIMatrix(_ bool) ffmpeg.HardwareMatrix {
-	return ffmpeg.HardwareMatrix{
-		Backend:    ffmpeg.BackendVAAPI,
+func testVAAPIMatrix(_ bool) hwspec.HardwareMatrix {
+	return hwspec.HardwareMatrix{
+		Backend:    hwspec.BackendVAAPI,
 		DevicePath: "/dev/dri/renderD128",
-		Decode:     []ffmpeg.CodecCap{{Codec: "h264", MaxBitDepth: 8, Chroma: []string{ffmpeg.Chroma420}}},
-		Encode:     []ffmpeg.CodecCap{{Codec: "h264", MaxBitDepth: 8, Chroma: []string{ffmpeg.Chroma420}}},
-		Filters: ffmpeg.FilterCap{
+		Decode:     []hwspec.CodecCap{{Codec: "h264", MaxBitDepth: 8, Chroma: []string{hwspec.Chroma420}}},
+		Encode:     []hwspec.CodecCap{{Codec: "h264", MaxBitDepth: 8, Chroma: []string{hwspec.Chroma420}}},
+		Filters: hwspec.FilterCap{
 			ScaleVAAPI:       true,
 			VulkanLibplacebo: true,
 		},
@@ -1033,44 +1033,44 @@ func TestHelperSupportsJobInterlacedAndVideoToolbox(t *testing.T) {
 	cases := []struct {
 		name    string
 		payload helperwire.JobStartPayload
-		hw      ffmpeg.HardwareMatrix
+		hw      hwspec.HardwareMatrix
 		ready   *helperwire.ReadyPayload
 		want    bool
 	}{
 		{
 			name:    "interlaced software",
 			payload: baseInterlaced,
-			hw:      ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+			hw:      hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware},
 			want:    true,
 		},
 		{
 			name:    "interlaced vaapi without external filter graph",
 			payload: baseInterlaced,
 			hw:      testVAAPIMatrix(false),
-			ready:   &helperwire.ReadyPayload{HWBackend: ffmpeg.BackendVAAPI, HWContextWarm: true},
+			ready:   &helperwire.ReadyPayload{HWBackend: hwspec.BackendVAAPI, HWContextWarm: true},
 			want:    true,
 		},
 		{
 			name:    "interlaced vaapi with VulkanYadif enabled stays supported without Vulkan filter",
 			payload: baseInterlaced,
-			hw: func() ffmpeg.HardwareMatrix {
+			hw: func() hwspec.HardwareMatrix {
 				m := testVAAPIMatrix(false)
 				m.Filters.VulkanYadif = true
 				return m
 			}(),
-			ready: &helperwire.ReadyPayload{HWBackend: ffmpeg.BackendVAAPI, HWContextWarm: true},
+			ready: &helperwire.ReadyPayload{HWBackend: hwspec.BackendVAAPI, HWContextWarm: true},
 			want:  true,
 		},
 		{
 			name: "interlaced HDR10 with explicit Vulkan filter rejected",
 			payload: func() helperwire.JobStartPayload {
 				p := baseInterlaced
-				p.SourceHDR = ffmpeg.HDR10
-				p.FilterBackend = ffmpeg.BackendVulkan
+				p.SourceHDR = hwspec.HDR10
+				p.FilterBackend = hwspec.BackendVulkan
 				return p
 			}(),
 			hw:    testVAAPIMatrix(false),
-			ready: &helperwire.ReadyPayload{HWBackend: ffmpeg.BackendVAAPI, HWContextWarm: true},
+			ready: &helperwire.ReadyPayload{HWBackend: hwspec.BackendVAAPI, HWContextWarm: true},
 			want:  false,
 		},
 		{
@@ -1121,56 +1121,56 @@ func TestHelperSupportsJobInterlacedAndVideoToolbox(t *testing.T) {
 			name: "interlaced cuda",
 			payload: func() helperwire.JobStartPayload {
 				p := baseInterlaced
-				p.DecodeBackend = ffmpeg.BackendCUDA
-				p.FilterBackend = ffmpeg.BackendCUDA
-				p.EncodeBackend = ffmpeg.BackendNVENC
+				p.DecodeBackend = hwspec.BackendCUDA
+				p.FilterBackend = hwspec.BackendCUDA
+				p.EncodeBackend = hwspec.BackendNVENC
 				return p
 			}(),
-			hw:    ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendCUDA},
-			ready: &helperwire.ReadyPayload{HWBackend: ffmpeg.BackendCUDA, HWContextWarm: true},
+			hw:    hwspec.HardwareMatrix{Backend: hwspec.BackendCUDA},
+			ready: &helperwire.ReadyPayload{HWBackend: hwspec.BackendCUDA, HWContextWarm: true},
 			want:  true,
 		},
 		{
 			name: "interlaced qsv",
 			payload: func() helperwire.JobStartPayload {
 				p := baseInterlaced
-				p.DecodeBackend = ffmpeg.BackendQSV
-				p.FilterBackend = ffmpeg.BackendQSV
-				p.EncodeBackend = ffmpeg.BackendQSV
+				p.DecodeBackend = hwspec.BackendQSV
+				p.FilterBackend = hwspec.BackendQSV
+				p.EncodeBackend = hwspec.BackendQSV
 				return p
 			}(),
-			hw:    ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendQSV},
-			ready: &helperwire.ReadyPayload{HWBackend: ffmpeg.BackendQSV, HWContextWarm: true},
+			hw:    hwspec.HardwareMatrix{Backend: hwspec.BackendQSV},
+			ready: &helperwire.ReadyPayload{HWBackend: hwspec.BackendQSV, HWContextWarm: true},
 			want:  true,
 		},
 		{
 			name: "interlaced videotoolbox h264",
 			payload: func() helperwire.JobStartPayload {
 				p := baseInterlaced
-				p.DecodeBackend = ffmpeg.BackendVideoToolbox
-				p.EncodeBackend = ffmpeg.BackendVideoToolbox
+				p.DecodeBackend = hwspec.BackendVideoToolbox
+				p.EncodeBackend = hwspec.BackendVideoToolbox
 				return p
 			}(),
-			hw:    ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendVideoToolbox},
-			ready: &helperwire.ReadyPayload{HWBackend: ffmpeg.BackendVideoToolbox, HWContextWarm: true},
+			hw:    hwspec.HardwareMatrix{Backend: hwspec.BackendVideoToolbox},
+			ready: &helperwire.ReadyPayload{HWBackend: hwspec.BackendVideoToolbox, HWContextWarm: true},
 			want:  true,
 		},
 		{
 			name: "native vulkan video progressive and interlaced supported when warm",
 			payload: func() helperwire.JobStartPayload {
 				p := baseInterlaced
-				p.DecodeBackend = ffmpeg.BackendVulkan
-				p.FilterBackend = ffmpeg.BackendVulkan
-				p.EncodeBackend = ffmpeg.BackendVulkan
+				p.DecodeBackend = hwspec.BackendVulkan
+				p.FilterBackend = hwspec.BackendVulkan
+				p.EncodeBackend = hwspec.BackendVulkan
 				return p
 			}(),
-			hw: ffmpeg.HardwareMatrix{
-				Backend: ffmpeg.BackendVulkan,
-				Decode:  []ffmpeg.CodecCap{{Codec: "h264", MaxBitDepth: 8, Chroma: []string{ffmpeg.Chroma420}}},
-				Encode:  []ffmpeg.CodecCap{{Codec: "h264", MaxBitDepth: 8, Chroma: []string{ffmpeg.Chroma420}}},
-				Filters: ffmpeg.FilterCap{VulkanLibplacebo: true, VulkanYadif: true},
+			hw: hwspec.HardwareMatrix{
+				Backend: hwspec.BackendVulkan,
+				Decode:  []hwspec.CodecCap{{Codec: "h264", MaxBitDepth: 8, Chroma: []string{hwspec.Chroma420}}},
+				Encode:  []hwspec.CodecCap{{Codec: "h264", MaxBitDepth: 8, Chroma: []string{hwspec.Chroma420}}},
+				Filters: hwspec.FilterCap{VulkanLibplacebo: true, VulkanYadif: true},
 			},
-			ready: &helperwire.ReadyPayload{HWBackend: ffmpeg.BackendVulkan, HWContextWarm: true},
+			ready: &helperwire.ReadyPayload{HWBackend: hwspec.BackendVulkan, HWContextWarm: true},
 			want:  true,
 		},
 		{
@@ -1181,12 +1181,12 @@ func TestHelperSupportsJobInterlacedAndVideoToolbox(t *testing.T) {
 				SourceCodec:      "hevc",
 				AudioStreamIndex: -1,
 			},
-			hw: ffmpeg.HardwareMatrix{
-				Backend: ffmpeg.BackendVideoToolbox,
-				Decode:  []ffmpeg.CodecCap{{Codec: "hevc", MaxBitDepth: 10, Chroma: []string{ffmpeg.Chroma420}}},
-				Encode:  []ffmpeg.CodecCap{{Codec: "hevc", MaxBitDepth: 10}},
+			hw: hwspec.HardwareMatrix{
+				Backend: hwspec.BackendVideoToolbox,
+				Decode:  []hwspec.CodecCap{{Codec: "hevc", MaxBitDepth: 10, Chroma: []string{hwspec.Chroma420}}},
+				Encode:  []hwspec.CodecCap{{Codec: "hevc", MaxBitDepth: 10}},
 			},
-			ready: &helperwire.ReadyPayload{HWBackend: ffmpeg.BackendVideoToolbox, HWContextWarm: true},
+			ready: &helperwire.ReadyPayload{HWBackend: hwspec.BackendVideoToolbox, HWContextWarm: true},
 			want:  true,
 		},
 		{
@@ -1198,7 +1198,7 @@ func TestHelperSupportsJobInterlacedAndVideoToolbox(t *testing.T) {
 				EncodeBackend:    "videotoolbox",
 				AudioStreamIndex: -1,
 			},
-			hw:   ffmpeg.HardwareMatrix{Backend: "videotoolbox"},
+			hw:   hwspec.HardwareMatrix{Backend: "videotoolbox"},
 			want: false,
 		},
 		{
@@ -1210,8 +1210,8 @@ func TestHelperSupportsJobInterlacedAndVideoToolbox(t *testing.T) {
 				EncodeBackend:    "videotoolbox",
 				AudioStreamIndex: -1,
 			},
-			hw:    ffmpeg.HardwareMatrix{Backend: "videotoolbox"},
-			ready: &helperwire.ReadyPayload{HWBackend: ffmpeg.BackendVAAPI, HWContextWarm: true},
+			hw:    hwspec.HardwareMatrix{Backend: "videotoolbox"},
+			ready: &helperwire.ReadyPayload{HWBackend: hwspec.BackendVAAPI, HWContextWarm: true},
 			want:  false,
 		},
 	}
@@ -1353,7 +1353,7 @@ func TestPoolProcessIsolatedFaultDomainsConcurrencyAndCrash(t *testing.T) {
 		AcquireWait:        2 * time.Second,
 		RespawnBaseBackoff: 10 * time.Millisecond,
 		RespawnMaxBackoff:  50 * time.Millisecond,
-		Hardware:           ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+		Hardware:           hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware},
 		Logger:             slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	if err := pool.Start(context.Background()); err != nil {
@@ -1499,7 +1499,7 @@ func TestPoolShadowSpawnRecyclingNoBlackout(t *testing.T) {
 		AcquireWait:        2 * time.Second,
 		RespawnBaseBackoff: 10 * time.Millisecond,
 		RespawnMaxBackoff:  50 * time.Millisecond,
-		Hardware:           ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+		Hardware:           hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware},
 		Logger:             slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	if err := pool.Start(context.Background()); err != nil {
@@ -1661,7 +1661,7 @@ func TestPoolElasticScaleToZeroAndIdleReap(t *testing.T) {
 		StartupTimeout:    5 * time.Second,
 		CancelTimeout:     2 * time.Second,
 		AcquireWait:       3 * time.Second,
-		Hardware:          ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+		Hardware:          hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware},
 		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	if err := pool.Start(context.Background()); err != nil {
@@ -1786,7 +1786,7 @@ func TestPoolElasticMinWarmKeptAfterBurstReap(t *testing.T) {
 		StartupTimeout:    5 * time.Second,
 		CancelTimeout:     2 * time.Second,
 		AcquireWait:       3 * time.Second,
-		Hardware:          ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+		Hardware:          hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware},
 		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	if err := pool.Start(context.Background()); err != nil {
@@ -1892,7 +1892,7 @@ func TestRunJobCancelAndIPCErrorDoNotHangOnStuckInputReader(t *testing.T) {
 		StartupTimeout: 5 * time.Second,
 		CancelTimeout:  500 * time.Millisecond,
 		CacheDir:       filepath.Join(t.TempDir(), "cache"),
-		Hardware:       ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+		Hardware:       hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware},
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -1961,7 +1961,7 @@ func TestRunJobPassesOSFileFDDirectlyForInputModeFD(t *testing.T) {
 		StartupTimeout: 5 * time.Second,
 		CancelTimeout:  time.Second,
 		CacheDir:       filepath.Join(t.TempDir(), "cache"),
-		Hardware:       ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+		Hardware:       hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware},
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

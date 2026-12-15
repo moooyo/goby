@@ -8,7 +8,7 @@ import (
 )
 
 // TestGolden32ByteHeaderLayout locks the exact big-endian byte layout shared
-// between Go (internal/kernel/mediaframe) and Rust (cmd/goby-gpu-helper/src/mediaframe.rs).
+// between Go (internal/kernel/mediaframe) and Rust (cmd/goby-media-worker/src/mediaframe.rs).
 func TestGolden32ByteHeaderLayout(t *testing.T) {
 	h := Header{
 		Version:     Version1,

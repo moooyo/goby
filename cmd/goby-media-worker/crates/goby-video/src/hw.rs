@@ -425,7 +425,7 @@ impl PersistentHwState {
             }
             .or_else(|import_err| {
                 eprintln!(
-                    "goby-gpu-helper: pl_vulkan_import failed ({}); retrying headless pl_vulkan",
+                    "goby-media-worker: pl_vulkan_import failed ({}); retrying headless pl_vulkan",
                     import_err
                 );
                 goby_placebo::PlGpuContext::new_headless(allow_sw, cache_path.as_deref())
@@ -440,7 +440,7 @@ impl PersistentHwState {
             }
             Err(err) => {
                 eprintln!(
-                    "goby-gpu-helper: direct libplacebo init skipped (falling back to CPU pipeline): {}",
+                    "goby-media-worker: direct libplacebo init skipped (falling back to CPU pipeline): {}",
                     err
                 );
                 self.pl_ctx = None;
@@ -551,7 +551,7 @@ impl PersistentHwState {
 
         if err < 0 {
             eprintln!(
-                "goby-gpu-helper: failed to init {} device '{}': {}",
+                "goby-media-worker: failed to init {} device '{}': {}",
                 self.hw_backend,
                 self.hw_device,
                 av_err_string(err)
@@ -605,7 +605,7 @@ impl PersistentHwState {
                 };
                 if vk_err < 0 {
                     eprintln!(
-                        "goby-gpu-helper: optional Vulkan derive skipped for {}: {}",
+                        "goby-media-worker: optional Vulkan derive skipped for {}: {}",
                         self.hw_backend,
                         av_err_string(vk_err)
                     );
@@ -1361,7 +1361,7 @@ pub fn warmup_gpu_caches(requested_backend: &str, requested_device: &str, cache_
             Ok(n) => warmed += n,
             Err(err) => {
                 eprintln!(
-                    "goby-gpu-helper: direct libplacebo warmup passes failed: {}",
+                    "goby-media-worker: direct libplacebo warmup passes failed: {}",
                     err
                 );
             }

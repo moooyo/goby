@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/hwspec"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/platform/segcache"
 )
@@ -108,11 +108,11 @@ func dstWaitForDrain(t *testing.T, sched *Scheduler, timeout time.Duration) {
 
 func dstMakeRequest(sessionID, assetID int64, track string, segIndex int) SegmentRequest {
 	mode := ModeWindowCMAF
-	var winSpec *ffmpeg.WindowTranscodeSpec
-	var audSpec *ffmpeg.AudioTranscodeSpec
+	var winSpec *hwspec.WindowTranscodeSpec
+	var audSpec *hwspec.AudioTranscodeSpec
 	if strings.HasPrefix(track, "audio") {
 		mode = ModeAudioCMAF
-		audSpec = &ffmpeg.AudioTranscodeSpec{
+		audSpec = &hwspec.AudioTranscodeSpec{
 			Input:             fmt.Sprintf("/media/dst/asset-%d.mp4", assetID),
 			AudioStreamIndex:  1,
 			AudioCodec:        "aac",
@@ -120,7 +120,7 @@ func dstMakeRequest(sessionID, assetID int64, track string, segIndex int) Segmen
 			SegmentDurationMS: dstGridMS,
 		}
 	} else {
-		winSpec = &ffmpeg.WindowTranscodeSpec{
+		winSpec = &hwspec.WindowTranscodeSpec{
 			Input:            fmt.Sprintf("/media/dst/asset-%d.mp4", assetID),
 			VideoStreamIndex: 0,
 			AudioStreamIndex: -1,

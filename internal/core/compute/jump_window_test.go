@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/hwspec"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/platform/segcache"
@@ -22,15 +22,15 @@ func TestBoundSoftwareJump(t *testing.T) {
 		mode, backend  string
 		duration, want int64
 	}{
-		{"jump", true, 1, -1, ModeWindowCMAF, ffmpeg.BackendSoftware, 0, 4000},
-		{"capped", true, 1, -1, ModeWindowCMAF, ffmpeg.BackendSoftware, 9100, 4000},
-		{"part", true, 1, -1, ModeWindowCMAF, ffmpeg.BackendSoftware, 3300, 3300},
-		{"numbered", false, 1, -1, ModeWindowCMAF, ffmpeg.BackendSoftware, 0, 0},
-		{"continuous", true, 0, -1, ModeWindowCMAF, ffmpeg.BackendSoftware, 0, 0},
-		{"first", true, 4, -1, ModeWindowCMAF, ffmpeg.BackendSoftware, 0, 0},
-		{"audio", true, 1, 0, ModeAudioCMAF, ffmpeg.BackendSoftware, 0, 0},
-		{"muxed", true, 1, 1, ModeWindowCMAF, ffmpeg.BackendSoftware, 0, 0},
-		{"hardware", true, 1, -1, ModeWindowCMAF, ffmpeg.BackendVAAPI, 0, 0},
+		{"jump", true, 1, -1, ModeWindowCMAF, hwspec.BackendSoftware, 0, 4000},
+		{"capped", true, 1, -1, ModeWindowCMAF, hwspec.BackendSoftware, 9100, 4000},
+		{"part", true, 1, -1, ModeWindowCMAF, hwspec.BackendSoftware, 3300, 3300},
+		{"numbered", false, 1, -1, ModeWindowCMAF, hwspec.BackendSoftware, 0, 0},
+		{"continuous", true, 0, -1, ModeWindowCMAF, hwspec.BackendSoftware, 0, 0},
+		{"first", true, 4, -1, ModeWindowCMAF, hwspec.BackendSoftware, 0, 0},
+		{"audio", true, 1, 0, ModeAudioCMAF, hwspec.BackendSoftware, 0, 0},
+		{"muxed", true, 1, 1, ModeWindowCMAF, hwspec.BackendSoftware, 0, 0},
+		{"hardware", true, 1, -1, ModeWindowCMAF, hwspec.BackendVAAPI, 0, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := helperwire.JobStartPayload{Mode: tc.mode, AudioStreamIndex: tc.audio, EncodeBackend: tc.backend, GridDurationMS: 4000, DurationMS: tc.duration, StartMS: 32000}

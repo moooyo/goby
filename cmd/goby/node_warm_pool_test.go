@@ -14,7 +14,7 @@ import (
 
 	"github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
-	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/hwspec"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
@@ -270,13 +270,13 @@ func TestSingleNodeWarmPoolWiringAndFallback(t *testing.T) {
 	t.Setenv(envWantNodeWarmHelper, "1")
 	t.Setenv(envNodeWarmHelperLog, logPath)
 
-	hw := ffmpeg.HardwareMatrix{
-		Backend:    ffmpeg.BackendVAAPI,
+	hw := hwspec.HardwareMatrix{
+		Backend:    hwspec.BackendVAAPI,
 		DevicePath: "/dev/dri/renderD128",
-		Vendor:     ffmpeg.VendorAMD,
-		Decode:     []ffmpeg.CodecCap{{Codec: "h264", MaxBitDepth: 8, Chroma: []string{ffmpeg.Chroma420}}},
-		Encode:     []ffmpeg.CodecCap{{Codec: "h264", MaxBitDepth: 8, Chroma: []string{ffmpeg.Chroma420}}},
-		Filters: ffmpeg.FilterCap{
+		Vendor:     hwspec.VendorAMD,
+		Decode:     []hwspec.CodecCap{{Codec: "h264", MaxBitDepth: 8, Chroma: []string{hwspec.Chroma420}}},
+		Encode:     []hwspec.CodecCap{{Codec: "h264", MaxBitDepth: 8, Chroma: []string{hwspec.Chroma420}}},
+		Filters: hwspec.FilterCap{
 			ScaleVAAPI:       true,
 			VulkanLibplacebo: true,
 		},
@@ -319,7 +319,7 @@ func TestSingleNodeWarmPoolWiringAndFallback(t *testing.T) {
 		GridDurationMS:  4000,
 		TotalDurationMS: 8000,
 		Mode:            compute.ModeWindowCMAF,
-		WindowSpec: &ffmpeg.WindowTranscodeSpec{
+		WindowSpec: &hwspec.WindowTranscodeSpec{
 			Input:            "/media/movie.mkv",
 			VideoStreamIndex: 0,
 			AudioStreamIndex: -1,
@@ -388,7 +388,7 @@ func TestSingleNodeWarmPoolWiringAndFallback(t *testing.T) {
 		GridDurationMS:  4000,
 		TotalDurationMS: 4000,
 		Mode:            compute.ModeWindowCMAF,
-		WindowSpec: &ffmpeg.WindowTranscodeSpec{
+		WindowSpec: &hwspec.WindowTranscodeSpec{
 			Input:            "/media/decline-fallback.mkv",
 			VideoStreamIndex: 0,
 			AudioStreamIndex: -1,
@@ -410,7 +410,7 @@ func TestSingleNodeWarmPoolWiringAndFallback(t *testing.T) {
 	noHelperNode, err := NewNode(Config{
 		NodeID:       "single-node-no-helper",
 		TicketSecret: "0123456789abcdef0123456789abcdef",
-		HelperBin:    "/nonexistent/goby-gpu-helper-absent",
+		HelperBin:    "/nonexistent/goby-media-worker-absent",
 	}, Dependencies{LocalHardware: &hw})
 	if err != nil {
 		t.Fatalf("NewNode (absent helper): %v", err)
@@ -456,7 +456,7 @@ func TestNodeTranscodePureOSRootFDPassing(t *testing.T) {
 	t.Setenv(envWantNodeWarmHelper, "1")
 	t.Setenv(envNodeWarmHelperLog, logPath)
 
-	hw := ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}
+	hw := hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware}
 	node, err := NewNode(Config{
 		NodeID:       "fd-pass-node",
 		TicketSecret: "0123456789abcdef0123456789abcdef",

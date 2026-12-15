@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/kernel/cmaf"
-	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/hwspec"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/kernel/reqid"
 	"github.com/moooyo/goby/internal/platform/segcache"
@@ -90,8 +90,8 @@ type SegmentRequest struct {
 	TotalDurationMS int64
 
 	Mode       string // "audio_cmaf" | "window_cmaf"
-	WindowSpec *ffmpeg.WindowTranscodeSpec
-	AudioSpec  *ffmpeg.AudioTranscodeSpec
+	WindowSpec *hwspec.WindowTranscodeSpec
+	AudioSpec  *hwspec.AudioTranscodeSpec
 
 	// DemuxWindowReader optionally supplies a Demux-at-Edge container chunk stream
 	// for mainstream (~95%) indexable containers (MP4/MKV), returning the reader
@@ -183,7 +183,7 @@ func (r SegmentRequest) normalized() (SegmentRequest, error) {
 type SegmentChunkSink func(chunk []byte) error
 
 // SegmentPartSink receives progressive CMAF parts paired with verbatim
-// mediaframe.v1 Header metadata (when produced by Rust goby-gpu-helper or
+// mediaframe.v1 Header metadata (when produced by Rust goby-media-worker or
 // served from warm segcache; hdr.Type == 0 when absent).
 type SegmentPartSink func(hdr mediaframe.Header, payload []byte) error
 
@@ -221,7 +221,7 @@ func (p StreamPart) Bytes() ([]byte, error) {
 }
 
 // BackendRunner executes a CMAF transcode stream (either via local resident
-// Rust goby-gpu-helper or a remote goby-worker) and invokes emitPart for each
+// Rust goby-media-worker) and invokes emitPart for each
 // init (-1) and media (>=0) part with verbatim mediaframe.v1 Header metadata.
 // Blocking inside emitPart applies stdout/TCP backpressure when lookahead
 // reaches the configured watermark.

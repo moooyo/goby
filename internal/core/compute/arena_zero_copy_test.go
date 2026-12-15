@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/hwspec"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
@@ -188,7 +188,7 @@ func TestArenaZeroCopyEndToEndProgressiveAndFanout(t *testing.T) {
 		CancelTimeout:  time.Second,
 		AcquireWait:    2 * time.Second,
 		CacheDir:       filepath.Join(tmpDir, "cache"),
-		Hardware:       ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+		Hardware:       hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware},
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -205,7 +205,7 @@ func TestArenaZeroCopyEndToEndProgressiveAndFanout(t *testing.T) {
 
 	runner := &HelperPoolRunner{
 		Pool:          pool,
-		Hardware:      ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+		Hardware:      hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware},
 		BatchSegments: 2,
 	}
 	sched, err := NewScheduler(runner, cache, SchedulerConfig{
@@ -227,13 +227,13 @@ func TestArenaZeroCopyEndToEndProgressiveAndFanout(t *testing.T) {
 			SegmentIndex:   segIdx,
 			GridDurationMS: 4000,
 			Mode:           ModeWindowCMAF,
-			WindowSpec: &ffmpeg.WindowTranscodeSpec{
+			WindowSpec: &hwspec.WindowTranscodeSpec{
 				Input:          "/tmp/fake-arena-input.mp4",
 				GridDurationMS: 4000,
 				VideoCodec:     "h264",
 				TargetWidth:    1920,
 				TargetHeight:   1080,
-				Hardware:       ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+				Hardware:       hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware},
 			},
 		}
 	}
