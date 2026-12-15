@@ -70,7 +70,6 @@ func BenchmarkSchedulerWarmCacheHitParallel(b *testing.B) {
 		sched, err := NewScheduler(runner, cache, SchedulerConfig{
 			MaxPoolSlots:  max(bgSessions+16, 32),
 			BatchSegments: batchSegments,
-			SeekDebounce:  -1,
 			IdleTimeout:   -1,
 		})
 		if err != nil {
@@ -164,7 +163,6 @@ func BenchmarkSchedulerConcurrentContinuousSeek(b *testing.B) {
 	runner := &benchStreamRunner{payload: payload, hold: true}
 	sched, err := NewScheduler(runner, cache, SchedulerConfig{
 		MaxPoolSlots:           numSessions * 2,
-		SeekDebounce:           -1,
 		IdleTimeout:            -1,
 		LookaheadSegments:      6,
 		MaxForwardSkipSegments: 1,
@@ -233,7 +231,6 @@ func TestSchedulerPendingIndexAndActiveCountInvariants(t *testing.T) {
 	sched, err := NewScheduler(runner, cache, SchedulerConfig{
 		MaxPoolSlots:  64,
 		BatchSegments: 8,
-		SeekDebounce:  -1,
 		IdleTimeout:   -1,
 	})
 	if err != nil {

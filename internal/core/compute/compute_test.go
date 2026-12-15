@@ -170,7 +170,6 @@ func TestSchedulerSequentialPlaybackAndBackpressureWatermark(t *testing.T) {
 	sched, err := NewScheduler(runner, cache, SchedulerConfig{
 		MaxPoolSlots:      4,
 		QueueTimeout:      500 * time.Millisecond,
-		SeekDebounce:      5 * time.Millisecond,
 		LookaheadSegments: 6, // 24s lookahead on 4s grid
 		IdleTimeout:       5 * time.Second,
 	})
@@ -269,7 +268,6 @@ func TestScheduler100ConcurrencyContinuousSeekPreemptionAndReuse(t *testing.T) {
 	sched, err := NewScheduler(runner, cache, SchedulerConfig{
 		MaxPoolSlots:      poolSlots,
 		QueueTimeout:      2 * time.Second,
-		SeekDebounce:      5 * time.Millisecond,
 		LookaheadSegments: 6,
 		IdleTimeout:       10 * time.Second,
 	})
@@ -447,7 +445,6 @@ func TestSchedulerCrossUserPoolSaturationReturnsErrPoolBusy(t *testing.T) {
 	sched, err := NewScheduler(runner, cache, SchedulerConfig{
 		MaxPoolSlots:      2,
 		QueueTimeout:      60 * time.Millisecond,
-		SeekDebounce:      5 * time.Millisecond,
 		LookaheadSegments: 4,
 		IdleTimeout:       5 * time.Second,
 	})
@@ -524,7 +521,6 @@ func TestSchedulerColdStartInitAndSeg0NoSelfPreemption(t *testing.T) {
 		sched, err := NewScheduler(runner, cache, SchedulerConfig{
 			MaxPoolSlots:      1,
 			QueueTimeout:      2 * time.Second,
-			SeekDebounce:      80 * time.Millisecond,
 			LookaheadSegments: 6,
 			IdleTimeout:       5 * time.Second,
 		})
@@ -631,7 +627,6 @@ func TestSchedulerColdStartInitAndSeg0NoSelfPreemption(t *testing.T) {
 		sched, err := NewScheduler(runner, cache, SchedulerConfig{
 			MaxPoolSlots:      4,
 			QueueTimeout:      2 * time.Second,
-			SeekDebounce:      15 * time.Millisecond,
 			LookaheadSegments: 6,
 			IdleTimeout:       5 * time.Second,
 		})
@@ -1677,7 +1672,6 @@ func TestSchedulerProgressiveFirstChunkLatencyAndCoalescing(t *testing.T) {
 	}
 	sched, err := NewScheduler(runner, cache, SchedulerConfig{
 		MaxPoolSlots: 2,
-		SeekDebounce: -1,
 		IdleTimeout:  -1,
 	})
 	if err != nil {
@@ -1843,7 +1837,6 @@ func TestSchedulerMidSegmentSeekPreemptionDoesNotPolluteCache(t *testing.T) {
 	}
 	sched, err := NewScheduler(runner, cache, SchedulerConfig{
 		MaxPoolSlots: 1, // single slot proves zero-429 same-session slot reuse
-		SeekDebounce: -1,
 		IdleTimeout:  -1,
 	})
 	if err != nil {
@@ -1923,7 +1916,6 @@ func TestSchedulerCachedSeekFarAheadRetiresObsoleteStreamWithoutRunaway(t *testi
 	sched, err := NewScheduler(runner, cache, SchedulerConfig{
 		MaxPoolSlots:      4,
 		QueueTimeout:      500 * time.Millisecond,
-		SeekDebounce:      5 * time.Millisecond,
 		LookaheadSegments: 6,
 		IdleTimeout:       5 * time.Second,
 	})
@@ -2031,7 +2023,6 @@ func TestSchedulerZeroSessionConcurrentRequestsDoNotPreemptEachOther(t *testing.
 	sched, err := NewScheduler(runner, cache, SchedulerConfig{
 		MaxPoolSlots:      4,
 		QueueTimeout:      time.Second,
-		SeekDebounce:      -1,
 		LookaheadSegments: 4,
 		IdleTimeout:       time.Second,
 	})
@@ -2174,7 +2165,6 @@ func TestSchedulerSlotHolderCoalescesOntoPeerInFlightStream(t *testing.T) {
 	sched, err := NewScheduler(runner, cache, SchedulerConfig{
 		MaxPoolSlots:      4,
 		QueueTimeout:      time.Second,
-		SeekDebounce:      5 * time.Millisecond,
 		LookaheadSegments: 4,
 		IdleTimeout:       5 * time.Second,
 	})
@@ -2274,98 +2264,243 @@ func TestSchedulerSlotHolderCoalescesOntoPeerInFlightStream(t *testing.T) {
 }
 
 
-func TestSchedulerAdaptiveSeekDebounce(t *testing.T) {
-	ctx := context.Background()
-	cache, err := segcache.NewRingStore(16<<20, "")
-	if err != nil {
-		t.Fatalf("NewRingStore: %v", err)
-	}
-	runner := newSyntheticStreamRunner(400, 1*time.Millisecond)
-	sched, err := NewScheduler(runner, cache, SchedulerConfig{
-		MaxPoolSlots:      2,
-		QueueTimeout:      2 * time.Second,
-		SeekDebounce:      80 * time.Millisecond,
-		SeekBurstWindow:   120 * time.Millisecond,
-		LookaheadSegments: 4,
-		IdleTimeout:       5 * time.Second,
-	})
-	if err != nil {
-		t.Fatalf("NewScheduler: %v", err)
-	}
-	defer sched.Close()
+func TestSchedulerImmediateSeekPreemptionAndBurstBatchClamping(t *testing.T) {
+	t.Run("batch_mode_zero_debounce_preemption_and_burst_clamping", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
 
-	reqAt := func(seg int) SegmentRequest {
-		return SegmentRequest{
-			SessionID:      901,
-			AssetID:        901,
-			MediaRevision:  1,
-			ProfileHash:    "720p-h264",
-			Track:          "muxed",
-			SegmentIndex:   seg,
-			GridDurationMS: 4000,
-			Mode:           ModeWindowCMAF,
+		cache, err := segcache.NewRingStore(16<<20, "")
+		if err != nil {
+			t.Fatalf("NewRingStore: %v", err)
 		}
-	}
 
-	// Prime playback at seg 0.
-	if _, err := sched.FetchSegment(ctx, reqAt(0)); err != nil {
-		t.Fatalf("prime seg0: %v", err)
-	}
+		seg50Started := make(chan struct{}, 1)
+		var (
+			mu         sync.Mutex
+			dispatched []SegmentRequest
+		)
+		runner := &g4GatedRunner{
+			onStart: func(runCtx context.Context, req SegmentRequest, emitPart func(segIndex int, hdr mediaframe.Header, payload []byte, isFinal bool) error) error {
+				mu.Lock()
+				dispatched = append(dispatched, req)
+				mu.Unlock()
+				if err := emitPart(-1, mediaframe.Header{Type: mediaframe.TypeInit}, []byte("init"), true); err != nil {
+					return err
+				}
+				if req.SegmentIndex == 50 {
+					select {
+					case seg50Started <- struct{}{}:
+					default:
+					}
+					<-runCtx.Done()
+					return runCtx.Err()
+				}
+				limit := 4
+				if req.MaxBatchSegments > 0 && req.MaxBatchSegments < limit {
+					limit = req.MaxBatchSegments
+				}
+				for seg := req.SegmentIndex; seg < req.SegmentIndex+limit; seg++ {
+					if err := emitPart(seg, mediaframe.Header{Type: mediaframe.TypePart, Flags: mediaframe.FlagFinalPart}, []byte(fmt.Sprintf("seg-%d", seg)), true); err != nil {
+						return err
+					}
+				}
+				return nil
+			},
+		}
 
-	// 1. Isolated first seek MUST start immediately (0ms debounce, well under 80ms).
-	tFirst := time.Now()
-	if _, err := sched.FetchSegment(ctx, reqAt(50)); err != nil {
-		t.Fatalf("isolated seek seg50: %v", err)
-	}
-	firstDur := time.Since(tFirst)
-	if firstDur >= 60*time.Millisecond {
-		t.Fatalf("isolated first seek waited %v (expected immediate 0ms debounce < 60ms)", firstDur)
-	}
+		sched, err := NewScheduler(runner, cache, SchedulerConfig{
+			MaxPoolSlots:      2,
+			BatchSegments:     4,
+			QueueTimeout:      2 * time.Second,
+			SeekBurstWindow:   150 * time.Millisecond,
+			LookaheadSegments: 4,
+			IdleTimeout:       5 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("NewScheduler: %v", err)
+		}
+		defer sched.Close()
 
-	// 2. Rapid back-to-back scrub burst within SeekBurstWindow MUST coalesce via SeekDebounce
-	//    so intermediate ticks return ErrPreempted without launching wasted runners.
-	startsBeforeBurst := runner.starts.Load()
-	var wg sync.WaitGroup
-	var preempted atomic.Int64
-	for _, seg := range []int{100, 150, 200, 250} {
-		wg.Add(1)
-		go func(target int) {
-			defer wg.Done()
-			_, err := sched.FetchSegment(ctx, reqAt(target))
-			if errors.Is(err, ErrPreempted) {
-				preempted.Add(1)
-			} else if err != nil {
-				t.Errorf("burst seek seg=%d unexpected err: %v", target, err)
+		reqAt := func(seg int, rev int64) SegmentRequest {
+			return SegmentRequest{
+				SessionID:       901,
+				IntentRevision:  rev,
+				AssetID:         901,
+				MediaRevision:   1,
+				ProfileHash:     "720p-h264",
+				Track:           "video",
+				SegmentIndex:    seg,
+				GridDurationMS:  4000,
+				TotalDurationMS: 400 * 4000,
+				Mode:            ModeWindowCMAF,
 			}
-		}(seg)
-		time.Sleep(8 * time.Millisecond)
-	}
-	tFinal := time.Now()
-	if _, err := sched.FetchSegment(ctx, reqAt(300)); err != nil {
-		t.Fatalf("final burst seek seg300: %v", err)
-	}
-	finalDur := time.Since(tFinal)
-	wg.Wait()
+		}
 
-	if preempted.Load() < 3 {
-		t.Fatalf("expected >=3 coalesced ErrPreempted ticks during rapid scrub burst, got %d", preempted.Load())
-	}
-	if delta := runner.starts.Load() - startsBeforeBurst; delta > 2 {
-		t.Fatalf("expected rapid scrub burst to coalesce to <=2 runner starts, got %d", delta)
-	}
-	if finalDur < 70*time.Millisecond {
-		t.Fatalf("rapid burst final seek completed in %v, expected ~80ms SeekDebounce coalescing", finalDur)
-	}
+		// Prime playback at seg 0.
+		if _, err := sched.FetchSegment(ctx, reqAt(0, 1)); err != nil {
+			t.Fatalf("prime seg0: %v", err)
+		}
+		waitForCondition(t, 2*time.Second, "prime batch completes", func() bool {
+			return segcache.Resident(cache, reqAt(0, 1).CacheKey(3)) && sched.Stats().ActiveStreams == 0
+		})
+		mu.Lock()
+		dispatched = nil
+		mu.Unlock()
 
-	// 3. After waiting past SeekBurstWindow, the next isolated seek is immediate again.
-	time.Sleep(140 * time.Millisecond)
-	tAfterCool := time.Now()
-	if _, err := sched.FetchSegment(ctx, reqAt(350)); err != nil {
-		t.Fatalf("post-cooldown isolated seek seg350: %v", err)
-	}
-	if coolDur := time.Since(tAfterCool); coolDur >= 60*time.Millisecond {
-		t.Fatalf("post-cooldown isolated seek waited %v (expected immediate 0ms debounce)", coolDur)
-	}
+		// 1. Isolated seek to seg 50 starts immediately (0ms debounce) with full batch (MaxBatchSegments==0).
+		seg50ErrCh := make(chan error, 1)
+		go func() {
+			_, ferr := sched.FetchSegment(ctx, reqAt(50, 2))
+			seg50ErrCh <- ferr
+		}()
+		select {
+		case <-seg50Started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for seg 50 to start")
+		}
+
+		// 2. Rapid follow-up seek to seg 100 within SeekBurstWindow MUST immediately preempt seg 50
+		//    with zero blind debounce sleep AND clamp batch size to 1 segment.
+		tBurst := time.Now()
+		if _, err := sched.FetchSegment(ctx, reqAt(100, 3)); err != nil {
+			t.Fatalf("rapid burst seek seg100: %v", err)
+		}
+		burstDur := time.Since(tBurst)
+		if burstDur >= 30*time.Millisecond {
+			t.Fatalf("rapid burst seek waited %v (expected zero blind debounce < 30ms)", burstDur)
+		}
+		if err := <-seg50ErrCh; !errors.Is(err, ErrPreempted) {
+			t.Fatalf("superseded seg50 err = %v, want ErrPreempted", err)
+		}
+		waitForCondition(t, 2*time.Second, "seg100 single-segment stream exits", func() bool {
+			return sched.Stats().ActiveStreams == 0 && sched.Stats().UsedSlots == 0
+		})
+		if segcache.Resident(cache, reqAt(100, 3).CacheKey(101)) {
+			t.Fatal("rapid burst seek seg100 speculatively encoded seg101; expected single-segment clamp")
+		}
+
+		// 3. Another rapid jump to seg 150 after seg100 exited (still within SeekBurstWindow)
+		//    MUST remain clamped to 1 segment and start immediately.
+		tBurst2 := time.Now()
+		if _, err := sched.FetchSegment(ctx, reqAt(150, 4)); err != nil {
+			t.Fatalf("rapid burst seek seg150: %v", err)
+		}
+		if d := time.Since(tBurst2); d >= 30*time.Millisecond {
+			t.Fatalf("second rapid burst seek waited %v (expected zero blind debounce < 30ms)", d)
+		}
+		waitForCondition(t, 2*time.Second, "seg150 single-segment stream exits", func() bool {
+			return sched.Stats().ActiveStreams == 0 && sched.Stats().UsedSlots == 0
+		})
+		if segcache.Resident(cache, reqAt(150, 4).CacheKey(151)) {
+			t.Fatal("rapid burst seek seg150 speculatively encoded seg151; expected single-segment clamp")
+		}
+
+		// 4. Sequential continuation to seg 151 resumes full 4-segment batching immediately.
+		if _, err := sched.FetchSegment(ctx, reqAt(151, 4)); err != nil {
+			t.Fatalf("sequential continuation seg151: %v", err)
+		}
+		waitForCondition(t, 2*time.Second, "sequential continuation fills [151..154]", func() bool {
+			return segcache.Resident(cache, reqAt(151, 4).CacheKey(154)) && sched.Stats().ActiveStreams == 0
+		})
+
+		// 5. After waiting past SeekBurstWindow, the next isolated seek starts immediately with full batching.
+		time.Sleep(170 * time.Millisecond)
+		tCool := time.Now()
+		if _, err := sched.FetchSegment(ctx, reqAt(250, 5)); err != nil {
+			t.Fatalf("post-cooldown isolated seek seg250: %v", err)
+		}
+		if coolDur := time.Since(tCool); coolDur >= 30*time.Millisecond {
+			t.Fatalf("post-cooldown isolated seek waited %v (expected immediate < 30ms)", coolDur)
+		}
+		waitForCondition(t, 2*time.Second, "post-cooldown isolated seek fills [250..253]", func() bool {
+			return segcache.Resident(cache, reqAt(250, 5).CacheKey(253)) && sched.Stats().ActiveStreams == 0
+		})
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(dispatched) != 5 {
+			t.Fatalf("dispatched %d requests, want 5: %+v", len(dispatched), dispatched)
+		}
+		wantClamp := []struct {
+			seg   int
+			clamp int
+		}{
+			{50, 0},
+			{100, 1},
+			{150, 1},
+			{151, 0},
+			{250, 0},
+		}
+		for i, w := range wantClamp {
+			if dispatched[i].SegmentIndex != w.seg || dispatched[i].MaxBatchSegments != w.clamp {
+				t.Fatalf("dispatch[%d] = (seg=%d MaxBatchSegments=%d), want (seg=%d MaxBatchSegments=%d)",
+					i, dispatched[i].SegmentIndex, dispatched[i].MaxBatchSegments, w.seg, w.clamp)
+			}
+		}
+	})
+
+	t.Run("continuous_mode_burst_clamps_to_single_segment", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		cache, err := segcache.NewRingStore(16<<20, "")
+		if err != nil {
+			t.Fatalf("NewRingStore: %v", err)
+		}
+		runner := newSyntheticStreamRunner(400, 1*time.Millisecond)
+		sched, err := NewScheduler(runner, cache, SchedulerConfig{
+			MaxPoolSlots:      2,
+			QueueTimeout:      2 * time.Second,
+			SeekBurstWindow:   150 * time.Millisecond,
+			LookaheadSegments: 4,
+			IdleTimeout:       5 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("NewScheduler: %v", err)
+		}
+		defer sched.Close()
+
+		reqAt := func(seg int) SegmentRequest {
+			return SegmentRequest{
+				SessionID:      902,
+				AssetID:        902,
+				MediaRevision:  1,
+				ProfileHash:    "720p-h264",
+				Track:          "muxed",
+				SegmentIndex:   seg,
+				GridDurationMS: 4000,
+				Mode:           ModeWindowCMAF,
+			}
+		}
+
+		// Prime seg 0 -> continuous stream active.
+		if _, err := sched.FetchSegment(ctx, reqAt(0)); err != nil {
+			t.Fatalf("prime seg0: %v", err)
+		}
+		// Isolated first seek to seg 50 -> immediate, continuous lookahead active.
+		tFirst := time.Now()
+		if _, err := sched.FetchSegment(ctx, reqAt(50)); err != nil {
+			t.Fatalf("isolated seek seg50: %v", err)
+		}
+		if d := time.Since(tFirst); d >= 30*time.Millisecond {
+			t.Fatalf("isolated seek waited %v (expected immediate < 30ms)", d)
+		}
+
+		// Rapid follow-up seek to seg 100 within SeekBurstWindow -> immediate preemption + 1-seg clamp.
+		tBurst := time.Now()
+		if _, err := sched.FetchSegment(ctx, reqAt(100)); err != nil {
+			t.Fatalf("burst seek seg100: %v", err)
+		}
+		if d := time.Since(tBurst); d >= 30*time.Millisecond {
+			t.Fatalf("burst seek waited %v (expected zero blind debounce < 30ms)", d)
+		}
+		waitForCondition(t, 2*time.Second, "clamped continuous burst exits cleanly", func() bool {
+			return sched.Stats().ActiveStreams == 0 && sched.Stats().UsedSlots == 0
+		})
+		if segcache.Resident(cache, reqAt(100).CacheKey(101)) {
+			t.Fatal("continuous mode rapid burst seek speculatively encoded seg101; expected single-segment clamp")
+		}
+	})
 }
 
 func TestSchedulerDemuxedVideoAndAudioLanesNeverPreemptEachOther(t *testing.T) {
@@ -2378,7 +2513,6 @@ func TestSchedulerDemuxedVideoAndAudioLanesNeverPreemptEachOther(t *testing.T) {
 	sched, err := NewScheduler(runner, cache, SchedulerConfig{
 		MaxPoolSlots:      4,
 		QueueTimeout:      2 * time.Second,
-		SeekDebounce:      -1,
 		LookaheadSegments: 4,
 		IdleTimeout:       5 * time.Second,
 	})
@@ -2506,7 +2640,6 @@ func TestSchedulerShortForwardSeekPreemptsInsteadOfLinearWait(t *testing.T) {
 	sched, err := NewScheduler(runner, cache, SchedulerConfig{
 		MaxPoolSlots:      4,
 		LookaheadSegments: 6, // 24s backpressure watermark
-		SeekDebounce:      -1,
 	})
 	if err != nil {
 		t.Fatalf("NewScheduler: %v", err)
@@ -2615,7 +2748,6 @@ func TestSchedulerShortBatchClampsAtCachedBoundaryForStaggeredSessions(t *testin
 	runner := &batchCountingRunner{batchSize: 4, emits: make(map[int]int)}
 	sched, err := NewScheduler(runner, cache, SchedulerConfig{
 		MaxPoolSlots: 4,
-		SeekDebounce: -1,
 		IdleTimeout:  -1,
 	})
 	if err != nil {
@@ -2702,7 +2834,6 @@ func TestSchedulerContinuousModeStopsAtCachedBoundaryForStaggeredSessions(t *tes
 	}}
 	sched, err := NewScheduler(runner, cache, SchedulerConfig{
 		MaxPoolSlots:      4,
-		SeekDebounce:      -1,
 		IdleTimeout:       -1,
 		LookaheadSegments: 6,
 	})
@@ -2778,7 +2909,6 @@ func TestSchedulerCrossSessionPendingStartCoalescesInitAndSeg0(t *testing.T) {
 	sched, err := NewScheduler(runner, cache, SchedulerConfig{
 		MaxPoolSlots: 1,
 		QueueTimeout: 2 * time.Second,
-		SeekDebounce: -1,
 		IdleTimeout:  -1,
 	})
 	if err != nil {
@@ -2862,7 +2992,6 @@ func TestSchedulerPrefetchSkipsCachedPrefixAndClampsAtNextCachedIsland(t *testin
 	runner := &batchCountingRunner{batchSize: 4, emits: make(map[int]int)}
 	sched, err := NewScheduler(runner, cache, SchedulerConfig{
 		MaxPoolSlots: 4,
-		SeekDebounce: -1,
 		IdleTimeout:  -1,
 	})
 	if err != nil {
@@ -2959,7 +3088,6 @@ func TestSchedulerCrossSessionFullBatchCoalescing(t *testing.T) {
 	sched, err := NewScheduler(br, cache, SchedulerConfig{
 		MaxPoolSlots:           4,
 		MaxForwardSkipSegments: 1,
-		SeekDebounce:           -1,
 		IdleTimeout:            -1,
 	})
 	if err != nil {
@@ -3059,7 +3187,6 @@ func TestSchedulerAcquireSlotWakesImmediatelyOnCacheFill(t *testing.T) {
 	sched, err := NewScheduler(runner, cache, SchedulerConfig{
 		MaxPoolSlots: 1,
 		QueueTimeout: 5 * time.Second,
-		SeekDebounce: -1,
 		IdleTimeout:  -1,
 	})
 	if err != nil {
@@ -3140,7 +3267,6 @@ func TestSchedulerRetriesTransientRunnerPoolBusy(t *testing.T) {
 	sched, err := NewScheduler(runner, cache, SchedulerConfig{
 		MaxPoolSlots: 2,
 		QueueTimeout: 2 * time.Second,
-		SeekDebounce: -1,
 		IdleTimeout:  -1,
 	})
 	if err != nil {

@@ -281,7 +281,6 @@ func TestSchedulerTranscodeAdapterSpecDemuxAndBurnSubtitle(t *testing.T) {
 	runner := &captureComputeRunner{}
 	sched, err := compute.NewScheduler(runner, nil, compute.SchedulerConfig{
 		MaxPoolSlots: 2,
-		SeekDebounce: -1,
 	})
 	if err != nil {
 		t.Fatalf("NewScheduler: %v", err)
@@ -602,7 +601,7 @@ func TestSchedulerTranscodeAdapterScheduleForwarding(t *testing.T) {
 
 	// Verify schedulerTranscodeAdapter forwards Tier 2 SegmentSchedule verbatim.
 	runner := &captureComputeRunner{}
-	sched, err := compute.NewScheduler(runner, nil, compute.SchedulerConfig{MaxPoolSlots: 2, SeekDebounce: -1})
+	sched, err := compute.NewScheduler(runner, nil, compute.SchedulerConfig{MaxPoolSlots: 2})
 	if err != nil {
 		t.Fatalf("NewScheduler: %v", err)
 	}
@@ -702,7 +701,6 @@ func TestSchedulerTranscodeAdapterZeroDoublePutEndToEnd(t *testing.T) {
 	})
 	sched, err := compute.NewScheduler(runner, segStore, compute.SchedulerConfig{
 		MaxPoolSlots: 2,
-		SeekDebounce: -1,
 	})
 	if err != nil {
 		t.Fatalf("NewScheduler: %v", err)

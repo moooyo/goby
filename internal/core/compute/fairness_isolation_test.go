@@ -134,7 +134,7 @@ func TestSchedulerContinuousSeekYieldsSlotToSequentialPlayback(t *testing.T) {
 				},
 			}
 			sched, err := NewScheduler(runner, cache, SchedulerConfig{
-				MaxPoolSlots: 1, BatchSegments: 4, QueueTimeout: 4 * time.Second, SeekDebounce: -1, IdleTimeout: -1,
+				MaxPoolSlots: 1, BatchSegments: 4, QueueTimeout: 4 * time.Second, IdleTimeout: -1,
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -212,7 +212,7 @@ func TestSchedulerWeightedFairnessOrderAndNoSeekerStarvation(t *testing.T) {
 		},
 	}
 	sched, err := NewScheduler(runner, cache, SchedulerConfig{
-		MaxPoolSlots: 1, BatchSegments: 1, QueueTimeout: 4 * time.Second, SeekDebounce: -1, IdleTimeout: -1,
+		MaxPoolSlots: 1, BatchSegments: 1, QueueTimeout: 4 * time.Second, IdleTimeout: -1,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -286,7 +286,7 @@ func TestSchedulerAffinityAwareEDFAndDedicatedAudioSlots(t *testing.T) {
 	defer cache.Close()
 
 	sched, err := NewScheduler(&g4GatedRunner{}, cache, SchedulerConfig{
-		MaxPoolSlots: 1, QueueTimeout: 10 * time.Second, SeekDebounce: -1, IdleTimeout: -1,
+		MaxPoolSlots: 1, QueueTimeout: 10 * time.Second, IdleTimeout: -1,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -360,7 +360,7 @@ func TestSchedulerAffinityAwareEDFAndDedicatedAudioSlots(t *testing.T) {
 		},
 	}
 	audioSched, err := NewScheduler(audioRunner, cache, SchedulerConfig{
-		MaxPoolSlots: 1, BatchSegments: 1, QueueTimeout: 4 * time.Second, SeekDebounce: -1, IdleTimeout: -1,
+		MaxPoolSlots: 1, BatchSegments: 1, QueueTimeout: 4 * time.Second, IdleTimeout: -1,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -445,8 +445,10 @@ func TestSchedulerSpeculativeYieldProtectsSharedSubscribers(t *testing.T) {
 					return emitTestBatch(runCtx, req, 4, 0, onEmit, emit)
 				},
 			}
+			// Disable burst single-segment clamping so the rapid 0->20->40 setup
+			// starts a full 4-segment batch and exercises mid-batch lookahead yielding.
 			sched, err := NewScheduler(runner, cache, SchedulerConfig{
-				MaxPoolSlots: 1, BatchSegments: 4, QueueTimeout: 4 * time.Second, SeekDebounce: -1, IdleTimeout: -1,
+				MaxPoolSlots: 1, BatchSegments: 4, QueueTimeout: 4 * time.Second, SeekBurstWindow: -1, IdleTimeout: -1,
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -562,7 +564,7 @@ func TestSchedulerPrefetchHeadroomAndPlaybackPressure(t *testing.T) {
 	}
 
 	sched, err := NewScheduler(runner, cache, SchedulerConfig{
-		MaxPoolSlots: 2, BatchSegments: 4, QueueTimeout: 4 * time.Second, SeekDebounce: -1, IdleTimeout: -1,
+		MaxPoolSlots: 2, BatchSegments: 4, QueueTimeout: 4 * time.Second, IdleTimeout: -1,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -659,7 +661,7 @@ func TestSchedulerFairnessAndIsolationContentionMetrics(t *testing.T) {
 		},
 	}
 	sched, err := NewScheduler(runner, cache, SchedulerConfig{
-		MaxPoolSlots: maxSlots, BatchSegments: batchSize, QueueTimeout: 8 * time.Second, SeekDebounce: -1, IdleTimeout: -1,
+		MaxPoolSlots: maxSlots, BatchSegments: batchSize, QueueTimeout: 8 * time.Second, IdleTimeout: -1,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -786,7 +788,7 @@ func BenchmarkSchedulerMixedSeekSequentialContention(b *testing.B) {
 		},
 	}
 	sched, err := NewScheduler(runner, cache, SchedulerConfig{
-		MaxPoolSlots: 2, BatchSegments: 4, QueueTimeout: 8 * time.Second, SeekDebounce: -1, IdleTimeout: -1,
+		MaxPoolSlots: 2, BatchSegments: 4, QueueTimeout: 8 * time.Second, IdleTimeout: -1,
 	})
 	if err != nil {
 		b.Fatal(err)

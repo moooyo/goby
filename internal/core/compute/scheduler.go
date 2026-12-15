@@ -30,7 +30,6 @@ const (
 	defaultGridDurationMS         int64 = 4000
 	defaultMaxPoolSlots                 = 8
 	defaultQueueTimeout                 = 8 * time.Second
-	defaultSeekDebounce                 = 30 * time.Millisecond
 	defaultSeekBurstWindow              = 300 * time.Millisecond
 	defaultLookaheadSegments            = 6 // 24s lookahead on a 4s deterministic grid
 	defaultMaxForwardSkipSegments       = 1 // preempt forward jumps skipping >=2 un-encoded segments (>=8s) instead of waiting linearly
@@ -245,14 +244,13 @@ type BatchRunner interface {
 	BatchSize() int
 }
 
-// SchedulerConfig configures capacity governance, seek debouncing,
-// lookahead backpressure, short-batch prefetching, and optional cross-node seek
-// preemption for Scheduler.
+// SchedulerConfig configures capacity governance, burst-seek batch clamping,
+// lookahead backpressure, short-batch prefetching, and immediate same-session
+// seek preemption for Scheduler.
 type SchedulerConfig struct {
 	MaxPoolSlots           int           // defaults to 8
 	QueueTimeout           time.Duration // defaults to 8s
-	SeekDebounce           time.Duration // burst-seek debounce (defaults to 30ms; negative disables debounce)
-	SeekBurstWindow        time.Duration // adaptive window for rapid back-to-back seeks (defaults to 300ms; negative forces unconditional debounce)
+	SeekBurstWindow        time.Duration // rapid back-to-back seek window for single-segment batch clamping (defaults to 300ms; negative disables burst clamping)
 	LookaheadSegments      int           // defaults to 6 (24s on 4s grid)
 	MaxForwardSkipSegments int           // max un-encoded segments to wait through ahead of encode frontier before preempting (defaults to 1)
 	BatchSegments          int           // optional short-batch length override (inferred from BatchRunner when 0)
@@ -260,19 +258,25 @@ type SchedulerConfig struct {
 	NodeID                 string        // local node identifier for diagnostics
 }
 
-// laneIntentState tracks playback intent ordering per (sessionID, lane)
-// independently of sessionState lifetime so removing an idle sessionState
-// entry never resets intent monotonicity.
+// laneIntentState tracks playback intent ordering and rapid seek-burst history
+// per (sessionID, lane) independently of sessionState lifetime so removing an
+// idle or short-batch sessionState entry never resets intent monotonicity or
+// burst clamping state.
 type laneIntentState struct {
-	lastJumpAt    time.Time // cold, time-addressed starts only; bounded by intent history
-	lastJumpIndex int
-	intentRev     int64
-	stoppedRev    int64
-	history       *list.Element
+	lastJumpAt       time.Time // cold, time-addressed starts only; bounded by intent history
+	lastJumpIndex    int
+	hasStreamHistory bool      // true once this lane has started at least one media segment
+	lastStartSeg     int       // starting segment of the most recent cold/seek stream
+	lastNextSeq      int       // expected next sequential segment after the most recent stream/batch
+	lastSeekAt       time.Time // rapid back-to-back seek burst detection across stream restarts
+	intentRev        int64
+	stoppedRev       int64
+	history          *list.Element
 }
 
 // Allow enough time to finish a software segment between jumps. Unlike
-// SeekBurstWindow (request debounce), this window bounds speculative work.
+// SeekBurstWindow (rapid back-to-back scrub burst clamping), this longer window
+// bounds speculative work across slower SeekByTime jumps.
 func (st *laneIntentState) noteJump(now time.Time, index int) bool {
 	const window = 4 * time.Second
 	repeated := !st.lastJumpAt.IsZero() && now.Sub(st.lastJumpAt) < window && st.lastJumpIndex != index
@@ -303,7 +307,7 @@ type SchedulerStats struct {
 //   - shared segcache.Store reuse and cross-user in-flight coalescing,
 //   - continuous sequential streaming paused at the lookahead watermark via emit backpressure,
 //   - short-batch worker production with 50%-watermark async prefetching,
-//   - seek debounce and same-session preemption with zero-429 slot reuse,
+//   - immediate same-session seek preemption, rapid-burst single-segment batch clamping, and zero-429 slot reuse,
 //   - bounded cross-user hardware pool protection returning ErrPoolBusy on saturation.
 type Scheduler struct {
 	runner BackendRunner
@@ -373,11 +377,6 @@ func NewScheduler(runner BackendRunner, cache segcache.Store, cfg SchedulerConfi
 	}
 	if cfg.QueueTimeout <= 0 {
 		cfg.QueueTimeout = defaultQueueTimeout
-	}
-	if cfg.SeekDebounce == 0 {
-		cfg.SeekDebounce = defaultSeekDebounce
-	} else if cfg.SeekDebounce < 0 {
-		cfg.SeekDebounce = 0
 	}
 	if cfg.SeekBurstWindow == 0 {
 		cfg.SeekBurstWindow = defaultSeekBurstWindow
@@ -868,16 +867,25 @@ func (s *Scheduler) streamSegment(
 		}
 		isSeek := sess.stream != nil || sess.teardownStream != nil || sess.pendingCount > 0 || sess.holdsSlot || len(sess.subs) > 0
 		now := s.nowTime()
-		applyDebounce := false
-		if isSeek && s.cfg.SeekDebounce > 0 {
-			if s.cfg.SeekBurstWindow == 0 {
-				// Explicit unconditional debounce mode (SeekBurstWindow < 0 configured).
-				applyDebounce = true
-			} else if !sess.lastSeekAt.IsZero() && now.Sub(sess.lastSeekAt) <= s.cfg.SeekBurstWindow {
-				// Rapid back-to-back scrub burst: coalesce via SeekDebounce.
-				applyDebounce = true
+		inSeekBurst := false
+		recordedStart := false
+		if s.cfg.SeekBurstWindow > 0 && req.SegmentIndex >= 0 && req.SessionID > 0 {
+			state := s.intentStates[sess.laneKey]
+			isNonSequentialJump := state.hasStreamHistory &&
+				(req.SegmentIndex < state.lastStartSeg || req.SegmentIndex > state.lastNextSeq)
+			isSeekEvent := isSeek || req.SeekByTime || isNonSequentialJump
+			recentSeek := !state.lastSeekAt.IsZero() && now.Sub(state.lastSeekAt) <= s.cfg.SeekBurstWindow
+			if isSeekEvent {
+				if recentSeek {
+					inSeekBurst = true
+				}
+				state.lastSeekAt = now
 			}
-			sess.lastSeekAt = now
+			state.hasStreamHistory = true
+			state.lastStartSeg = req.SegmentIndex
+			state.lastNextSeq = req.SegmentIndex + 1
+			s.setIntentStateLocked(sess.laneKey, state)
+			recordedStart = true
 		}
 		sess.gen++
 		myGen := sess.gen
@@ -939,23 +947,6 @@ func (s *Scheduler) streamSegment(
 			s.mu.Unlock()
 		}
 
-		// Coalesce rapid back-to-back scrub ticks during the adaptive SeekDebounce window.
-		// Isolated first seeks start immediately (0ms debounce).
-		if applyDebounce {
-			timer := time.NewTimer(s.cfg.SeekDebounce)
-			select {
-			case <-timer.C:
-			case <-myGenCh:
-				timer.Stop()
-				abortPending()
-				return false, 0, ErrPreempted
-			case <-ctx.Done():
-				timer.Stop()
-				abortPending()
-				return false, 0, ctx.Err()
-			}
-		}
-
 		// Wait cleanly for any preempted stream's FFmpeg/worker teardown so there are
 		// zero overlapping processes for this session.
 		if oldStream != nil {
@@ -970,7 +961,7 @@ func (s *Scheduler) streamSegment(
 			}
 		}
 
-		// Re-check segcache in case another session filled this segment during debounce.
+		// Re-check segcache in case another session filled this segment during teardown.
 		if cachedHandle, cachedData, hit := s.lookupCachedForDelivery(ctx, key, preferHandle); hit {
 			s.cacheHits.Add(1)
 			abortPending()
@@ -1170,6 +1161,11 @@ func (s *Scheduler) streamSegment(
 				startReq.SeekByTime = false // record the normal prefetch window
 			}
 		}
+		// Rapid back-to-back seeks within SeekBurstWindow clamp to a single segment
+		// so scrubbing never wastes GPU time on speculative lookahead.
+		if inSeekBurst && req.SegmentIndex >= 0 {
+			startReq.MaxBatchSegments = 1
+		}
 		// Probe the cache outside s.mu, then refine against in-flight peers.
 		var cacheLimit int
 		if b := s.effectiveBatchSize(startReq); b > 1 {
@@ -1206,8 +1202,17 @@ func (s *Scheduler) streamSegment(
 		st := newActiveStream(streamParent, sess.id, sKey, startReq.SegmentIndex)
 		st.warmStreamKey = StreamKeyForRequest(startReq)
 		st.jumpStart = req.SeekByTime
+		st.burstClamped = inSeekBurst
 		if b := s.effectiveBatchSize(startReq); b > 0 {
 			st.batchSize.Store(int32(b))
+		}
+		if recordedStart && req.SessionID > 0 {
+			state := s.intentStates[sess.laneKey]
+			if state.lastStartSeg == req.SegmentIndex {
+				span := max(s.effectiveBatchSize(startReq), 1)
+				state.lastNextSeq = req.SegmentIndex + span
+				s.setIntentStateLocked(sess.laneKey, state)
+			}
 		}
 		if acquiredAudioSlot {
 			acquiredAudioSlot = false

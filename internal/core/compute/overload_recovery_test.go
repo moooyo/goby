@@ -73,7 +73,6 @@ func TestTeardownDetachDoesNotLeakSessionOrSlot(t *testing.T) {
 				MaxPoolSlots:  maxSlots,
 				BatchSegments: 1,
 				QueueTimeout:  2 * time.Second,
-				SeekDebounce:  -1,
 				IdleTimeout:   -1,
 			})
 			if err != nil {
@@ -228,7 +227,6 @@ func TestErrPoolBusyRetryHonorsBackoffUnderConcurrentOverload(t *testing.T) {
 			MaxPoolSlots:  4,
 			BatchSegments: 4,
 			QueueTimeout:  queueTimeout,
-			SeekDebounce:  -1,
 			IdleTimeout:   -1,
 		})
 		if err != nil {
@@ -302,7 +300,6 @@ func TestErrPoolBusyRetryHonorsBackoffUnderConcurrentOverload(t *testing.T) {
 			MaxPoolSlots:  2,
 			BatchSegments: 4,
 			QueueTimeout:  2 * time.Second,
-			SeekDebounce:  -1,
 			IdleTimeout:   -1,
 		})
 		if err != nil {
@@ -375,7 +372,6 @@ func TestOwnerCancelAndEphemeralSessionReleaseComputeSlotsImmediately(t *testing
 		sched, err := NewScheduler(runner, cache, SchedulerConfig{
 			MaxPoolSlots: 1,
 			QueueTimeout: 2 * time.Second,
-			SeekDebounce: -1,
 			IdleTimeout:  -1,
 		})
 		if err != nil {
@@ -455,7 +451,6 @@ func TestOwnerCancelAndEphemeralSessionReleaseComputeSlotsImmediately(t *testing
 		sched, err := NewScheduler(runner, cache, SchedulerConfig{
 			MaxPoolSlots: 1,
 			QueueTimeout: 2 * time.Second,
-			SeekDebounce: -1,
 			IdleTimeout:  -1,
 		})
 		if err != nil {
@@ -553,7 +548,6 @@ func TestOwnerCancelAndEphemeralSessionReleaseComputeSlotsImmediately(t *testing
 			MaxPoolSlots:      1,
 			LookaheadSegments: 2,
 			QueueTimeout:      2 * time.Second,
-			SeekDebounce:      -1,
 			IdleTimeout:       -1, // would pin forever if ephemeral owner were not detached
 		})
 		if err != nil {
@@ -597,7 +591,6 @@ func TestPrefetchContentionYieldRaceAndFailedPrefetchRetry(t *testing.T) {
 			MaxPoolSlots:  1,
 			BatchSegments: 4,
 			QueueTimeout:  4 * time.Second,
-			SeekDebounce:  -1,
 			IdleTimeout:   -1,
 		})
 		if err != nil {
@@ -670,7 +663,6 @@ func TestPrefetchContentionYieldRaceAndFailedPrefetchRetry(t *testing.T) {
 			MaxPoolSlots:  2,
 			BatchSegments: 4,
 			QueueTimeout:  2 * time.Second,
-			SeekDebounce:  -1,
 			IdleTimeout:   -1,
 		})
 		if err != nil {

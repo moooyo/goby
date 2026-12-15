@@ -7,7 +7,7 @@ export const MAX_GAP_JUMP_SEC = 1.5;
 export const GAP_JUMP_NUDGE_SEC = 0.01;
 export const GAP_JUMP_COOLDOWN_MS = 500;
 export const RAPID_SEEK_BURST_WINDOW_MS = 180;
-export const DEFAULT_RAPID_SEEK_DEBOUNCE_MS = 90;
+export const DEFAULT_RAPID_SEEK_DEBOUNCE_MS = 60;
 
 export interface InitialPullPosition {
   readonly segIdx: number;
@@ -466,6 +466,9 @@ export class SeekCoordinator {
     if (callbacks.isBuffered(targetSec)) {
       const hadPendingAbort = this.seekDebounceTimer !== null;
       this.clearDebounceTimer();
+      if (hadPendingAbort) {
+        this.seekEpoch += 1;
+      }
       callbacks.onBufferedSeek?.(targetSec, hadPendingAbort);
       return 'buffered';
     }

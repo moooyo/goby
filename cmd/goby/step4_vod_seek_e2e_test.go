@@ -175,7 +175,7 @@ func TestStep4RustStatefulVODAndSeekE2E(t *testing.T) {
 	ctx := context.Background()
 	hw := ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}
 
-	makeStack := func(poolSize int, debounce time.Duration) (*gpupool.Pool, *compute.Scheduler, func()) {
+	makeStack := func(poolSize int) (*gpupool.Pool, *compute.Scheduler, func()) {
 		t.Helper()
 		pool := gpupool.New(gpupool.Config{
 			HelperBin:        helperBin,
@@ -198,7 +198,6 @@ func TestStep4RustStatefulVODAndSeekE2E(t *testing.T) {
 		}
 		sched, err := compute.NewScheduler(runner, cache, compute.SchedulerConfig{
 			MaxPoolSlots:      poolSize,
-			SeekDebounce:      debounce,
 			LookaheadSegments: 4,
 			IdleTimeout:       15 * time.Second,
 		})
@@ -286,7 +285,7 @@ func TestStep4RustStatefulVODAndSeekE2E(t *testing.T) {
 		var initLat, seg0TTFC, seg0TTCS []float64
 		var seg0Chunks int
 		for trial := 0; trial < 3; trial++ {
-			_, sched, done := makeStack(2, -1)
+			_, sched, done := makeStack(2)
 			assetID := int64(100 + idx*10 + trial)
 			sessID := int64(1000 + idx*10 + trial)
 
@@ -315,59 +314,49 @@ func TestStep4RustStatefulVODAndSeekE2E(t *testing.T) {
 			cc.name, si.p50, sf.p50, sf.mean, sc.p50, sc.mean, seg0Chunks)
 	}
 
-	// B. Single-session continuous random seek (14 uncached jumps, production default adaptive debounce & 0ms).
+	// B. Single-session continuous random seek (14 uncached jumps, immediate preemption).
 	t.Log("=== B. SINGLE-SESSION CONTINUOUS RANDOM SEEK (14 uncached jumps + TFDT verified) ===")
 	uniqueSeeks := []int{10, 2, 13, 5, 11, 3, 14, 6, 12, 4, 9, 1, 8, 7}
 	for _, cc := range cases[:2] {
-		for _, deb := range []time.Duration{0, -1} {
-			debLabel := "adaptive_prod(30ms)"
-			if deb < 0 {
-				debLabel = "debounce=0ms(engine)"
-			}
-			pool, sched, done := makeStack(1, deb)
-			if _, err := sched.FetchSegment(ctx, buildReq(cc, 42, 42, -1)); err != nil {
-				done()
-				t.Fatalf("prime init %s: %v", cc.name, err)
-			}
-			if _, _, _, _, err := measureStep4StreamSegment(ctx, sched, buildReq(cc, 42, 42, 0), true); err != nil {
-				done()
-				t.Fatalf("prime seg0 %s: %v", cc.name, err)
-			}
-
-			rssBefore := readStep4HelperRSSMB(helperBin)
-			var ttfcVals, ttcsVals []float64
-			for _, targetSeg := range uniqueSeeks {
-				ttfc, ttcs, _, _, err := measureStep4StreamSegment(ctx, sched, buildReq(cc, 42, 42, targetSeg), true)
-				if err != nil {
-					done()
-					t.Fatalf("seek %s seg=%d: %v", cc.name, targetSeg, err)
-				}
-				ttfcVals = append(ttfcVals, ttfc)
-				ttcsVals = append(ttcsVals, ttcs)
-			}
-			rssAfter := readStep4HelperRSSMB(helperBin)
-			st := pool.Stats()
-			if st.SessionHits != int64(len(uniqueSeeks)) {
-				done()
-				t.Fatalf("%s (%s): expected SessionHits=%d, got %d (misses=%d)",
-					cc.name, debLabel, len(uniqueSeeks), st.SessionHits, st.SessionMisses)
-			}
-			sf := summarizeStep4MS(ttfcVals)
-			sc := summarizeStep4MS(ttcsVals)
-			t.Logf("SEEK %-28s %-21s TTFC p50=%6.1fms p95=%6.1fms max=%6.1fms mean=%6.1fms | TTCS p50=%6.1fms p95=%6.1fms | hits=%d/%d rss=%.1f->%.1fMiB",
-				cc.name, debLabel, sf.p50, sf.p95, sf.max, sf.mean, sc.p50, sc.p95, st.SessionHits, st.SessionHits+st.SessionMisses, rssBefore, rssAfter)
+		pool, sched, done := makeStack(1)
+		if _, err := sched.FetchSegment(ctx, buildReq(cc, 42, 42, -1)); err != nil {
 			done()
+			t.Fatalf("prime init %s: %v", cc.name, err)
 		}
+		if _, _, _, _, err := measureStep4StreamSegment(ctx, sched, buildReq(cc, 42, 42, 0), true); err != nil {
+			done()
+			t.Fatalf("prime seg0 %s: %v", cc.name, err)
+		}
+
+		rssBefore := readStep4HelperRSSMB(helperBin)
+		var ttfcVals, ttcsVals []float64
+		for _, targetSeg := range uniqueSeeks {
+			ttfc, ttcs, _, _, err := measureStep4StreamSegment(ctx, sched, buildReq(cc, 42, 42, targetSeg), true)
+			if err != nil {
+				done()
+				t.Fatalf("seek %s seg=%d: %v", cc.name, targetSeg, err)
+			}
+			ttfcVals = append(ttfcVals, ttfc)
+			ttcsVals = append(ttcsVals, ttcs)
+		}
+		rssAfter := readStep4HelperRSSMB(helperBin)
+		st := pool.Stats()
+		if st.SessionHits != int64(len(uniqueSeeks)) {
+			done()
+			t.Fatalf("%s: expected SessionHits=%d, got %d (misses=%d)",
+				cc.name, len(uniqueSeeks), st.SessionHits, st.SessionMisses)
+		}
+		sf := summarizeStep4MS(ttfcVals)
+		sc := summarizeStep4MS(ttcsVals)
+		t.Logf("SEEK %-28s TTFC p50=%6.1fms p95=%6.1fms max=%6.1fms mean=%6.1fms | TTCS p50=%6.1fms p95=%6.1fms | hits=%d/%d rss=%.1f->%.1fMiB",
+			cc.name, sf.p50, sf.p95, sf.max, sf.mean, sc.p50, sc.p95, st.SessionHits, st.SessionHits+st.SessionMisses, rssBefore, rssAfter)
+		done()
 	}
 
 	// C. Concurrent 4-session continuous seek (4 sessions x 10 uncached seeks, pool=4).
 	t.Log("=== C. CONCURRENT 4-SESSION CONTINUOUS SEEK (4x10 uncached jumps + TFDT verified) ===")
-	for _, deb := range []time.Duration{0, -1} {
-		debLabel := "adaptive_prod(30ms)"
-		if deb < 0 {
-			debLabel = "debounce=0ms(engine)"
-		}
-		pool, sched, done := makeStack(4, deb)
+	{
+		pool, sched, done := makeStack(4)
 		cc := cases[0]
 		for s := 0; s < 4; s++ {
 			if _, err := sched.FetchSegment(ctx, buildReq(cc, int64(500+s), int64(500+s), -1)); err != nil {
@@ -409,16 +398,16 @@ func TestStep4RustStatefulVODAndSeekE2E(t *testing.T) {
 		st := pool.Stats()
 		if errCnt.Load() != 0 {
 			done()
-			t.Fatalf("CONC_4x10 (%s) had %d errors", debLabel, errCnt.Load())
+			t.Fatalf("CONC_4x10 had %d errors", errCnt.Load())
 		}
 		if st.SessionHits < 36 {
 			done()
-			t.Fatalf("CONC_4x10 (%s) expected >=36/40 SessionHits, got %d (misses=%d)", debLabel, st.SessionHits, st.SessionMisses)
+			t.Fatalf("CONC_4x10 expected >=36/40 SessionHits, got %d (misses=%d)", st.SessionHits, st.SessionMisses)
 		}
 		sf := summarizeStep4MS(ttfcAll)
 		sc := summarizeStep4MS(ttcsAll)
-		t.Logf("CONC_4x10 %-21s TTFC p50=%6.1fms p95=%6.1fms max=%6.1fms | TTCS p50=%6.1fms p95=%6.1fms | errs=0 hits=%d/%d rss=%.1f->%.1fMiB",
-			debLabel, sf.p50, sf.p95, sf.max, sc.p50, sc.p95, st.SessionHits, st.SessionHits+st.SessionMisses, rssBefore, rssAfter)
+		t.Logf("CONC_4x10 TTFC p50=%6.1fms p95=%6.1fms max=%6.1fms | TTCS p50=%6.1fms p95=%6.1fms | errs=0 hits=%d/%d rss=%.1f->%.1fMiB",
+			sf.p50, sf.p95, sf.max, sc.p50, sc.p95, st.SessionHits, st.SessionHits+st.SessionMisses, rssBefore, rssAfter)
 		done()
 	}
 

@@ -19,7 +19,7 @@ func TestNodePlaybackPressureGatesBackgroundClaims(t *testing.T) {
 	q := jobs.NewPGQueue(pgtest.Open(t))
 	n, err := NewNode(Config{NodeID: "pressure", TicketSecret: testTicketSecret, SegCacheMaxMB: 16}, Dependencies{
 		TranscodeRunner: producer, JobQueue: q, JobsConfig: jobs.RunnerConfig{Concurrency: 3},
-		SchedulerConfig: compute.SchedulerConfig{MaxPoolSlots: 1, IdleTimeout: -1, SeekDebounce: -1},
+		SchedulerConfig: compute.SchedulerConfig{MaxPoolSlots: 1, IdleTimeout: -1},
 	})
 	if err != nil {
 		t.Fatal(err)

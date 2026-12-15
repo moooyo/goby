@@ -247,7 +247,7 @@ func TestTranscodeAdapterObserveCachedSegmentIntentOrdering(t *testing.T) {
 	}
 
 	schedA, err := compute.NewScheduler(stubAdapterFrameRunner{}, cache, compute.SchedulerConfig{
-		MaxPoolSlots: 2, SeekDebounce: -1, LookaheadSegments: 2, IdleTimeout: 30 * time.Second, NodeID: "adapter-node",
+		MaxPoolSlots: 2, LookaheadSegments: 2, IdleTimeout: 30 * time.Second, NodeID: "adapter-node",
 	})
 	if err != nil {
 		t.Fatalf("NewScheduler A: %v", err)
@@ -408,7 +408,6 @@ func TestTranscodeAdapterSeekByTimeClampsSingleSegmentThenNumberedResumesBatch(t
 	sched, err := compute.NewScheduler(runner, cache, compute.SchedulerConfig{
 		MaxPoolSlots:  2,
 		BatchSegments: 4,
-		SeekDebounce:  -1,
 		IdleTimeout:   -1,
 	})
 	if err != nil {
