@@ -8,6 +8,8 @@ import (
 	"hash"
 	"slices"
 	"strings"
+
+	"github.com/moooyo/goby/internal/kernel/sidecar"
 )
 
 const sidecarIndexMapThreshold = 8
@@ -44,18 +46,14 @@ type metaDirBucket struct {
 	indexed      bool
 }
 
-const (
-	artworkSlotPoster   uint8 = 1
-	artworkSlotBackdrop uint8 = 2
-)
-
 type artSidecarEntry struct {
 	file            sidecarFile
 	lowerStem       string
 	targetMediaStem string
-	slot            uint8
+	slot            sidecar.ArtworkSlot
 	extRank         int
 	rank            int
+	containerRank   int
 	isShared        bool
 }
 
@@ -205,22 +203,14 @@ func (idx *sidecarIndex) addMetadata(relPath string, size, mtimeNS int64) {
 	dir := cleanDir(relPath)
 	lowerBase := strings.ToLower(cleanBase(relPath))
 	ext := cleanExt(lowerBase)
+	sharedRank, parentRank := sidecar.ClassifyMetadataBase(lowerBase)
 
 	entry := metaSidecarEntry{
-		file:      sidecarFile{relPath: relPath, size: size, mtimeNS: mtimeNS},
-		lowerBase: lowerBase,
-		lowerStem: lowerBase[:len(lowerBase)-len(ext)],
-	}
-	switch lowerBase {
-	case "movie.nfo":
-		entry.sharedRank = 20
-	case "season.nfo":
-		entry.sharedRank = 25
-	case "tvshow.nfo":
-		entry.sharedRank = 30
-		entry.parentRank = 55
-	case "album.nfo", "artist.nfo":
-		entry.sharedRank = 35
+		file:       sidecarFile{relPath: relPath, size: size, mtimeNS: mtimeNS},
+		lowerBase:  lowerBase,
+		lowerStem:  lowerBase[:len(lowerBase)-len(ext)],
+		sharedRank: sharedRank,
+		parentRank: parentRank,
 	}
 
 	if idx.dirMetadata == nil {
@@ -246,31 +236,22 @@ func (idx *sidecarIndex) addArtwork(relPath string, size, mtimeNS int64) {
 	dir := cleanDir(relPath)
 	base := cleanBase(relPath)
 	ext := cleanExt(base)
-	extRank := artworkExtRank(ext)
+	extRank := sidecar.ArtworkExtRank(ext)
 	lowerStem := strings.ToLower(base[:len(base)-len(ext)])
 
-	entry := artSidecarEntry{
-		file:      sidecarFile{relPath: relPath, size: size, mtimeNS: mtimeNS},
-		lowerStem: lowerStem,
-		extRank:   extRank,
-	}
-	switch {
-	case lowerStem == "poster":
-		entry.slot, entry.rank, entry.isShared = artworkSlotPoster, 20+extRank, true
-	case lowerStem == "folder":
-		entry.slot, entry.rank, entry.isShared = artworkSlotPoster, 30+extRank, true
-	case lowerStem == "backdrop":
-		entry.slot, entry.rank, entry.isShared = artworkSlotBackdrop, 20+extRank, true
-	case lowerStem == "fanart":
-		entry.slot, entry.rank, entry.isShared = artworkSlotBackdrop, 30+extRank, true
-	case strings.HasSuffix(lowerStem, "-poster"):
-		entry.slot, entry.rank, entry.targetMediaStem = artworkSlotPoster, 10+extRank, lowerStem[:len(lowerStem)-len("-poster")]
-	case strings.HasSuffix(lowerStem, "-backdrop"):
-		entry.slot, entry.rank, entry.targetMediaStem = artworkSlotBackdrop, 10+extRank, lowerStem[:len(lowerStem)-len("-backdrop")]
-	case strings.HasSuffix(lowerStem, "-fanart"):
-		entry.slot, entry.rank, entry.targetMediaStem = artworkSlotBackdrop, 15+extRank, lowerStem[:len(lowerStem)-len("-fanart")]
-	default:
+	match, ok := sidecar.ClassifyArtworkStem(lowerStem, extRank)
+	if !ok {
 		return
+	}
+	entry := artSidecarEntry{
+		file:            sidecarFile{relPath: relPath, size: size, mtimeNS: mtimeNS},
+		lowerStem:       lowerStem,
+		targetMediaStem: match.TargetStem,
+		slot:            match.Slot,
+		extRank:         extRank,
+		rank:            match.Rank,
+		containerRank:   match.ContainerRank,
+		isShared:        match.IsShared,
 	}
 
 	if idx.dirArtwork == nil {
@@ -292,21 +273,7 @@ func (idx *sidecarIndex) addArtwork(relPath string, size, mtimeNS int64) {
 // lowerStemInto lowers the filename stem of a normalized relPath into dst without
 // heap allocation for ASCII filenames.
 func lowerStemInto(relPath string, dst []byte) []byte {
-	base := cleanBase(relPath)
-	ext := cleanExt(base)
-	stem := base[:len(base)-len(ext)]
-	dst = dst[:0]
-	for i := 0; i < len(stem); i++ {
-		c := stem[i]
-		if c >= 0x80 {
-			return append(dst[:0], strings.ToLower(stem)...)
-		}
-		if c >= 'A' && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		dst = append(dst, c)
-	}
-	return dst
+	return sidecar.LowerStemInto(relPath, dst)
 }
 
 // sidecarScratch holds reusable per-goroutine buffers and a SHA-256 hasher to
@@ -510,26 +477,6 @@ type rankedSidecar struct {
 	mtimeNS int64
 }
 
-func artworkExtRank(ext string) int {
-	switch len(ext) {
-	case 4:
-		if equalFoldASCII(ext, ".jpg") {
-			return 0
-		}
-		if equalFoldASCII(ext, ".png") {
-			return 2
-		}
-	case 5:
-		if equalFoldASCII(ext, ".jpeg") {
-			return 1
-		}
-		if equalFoldASCII(ext, ".webp") {
-			return 3
-		}
-	}
-	return 4
-}
-
 func sortRankedPaths(items []rankedSidecar) ([]string, int64) {
 	if len(items) == 0 {
 		return nil, 0
@@ -552,9 +499,9 @@ func sortRankedPaths(items []rankedSidecar) ([]string, int64) {
 
 func (sc *sidecarScratch) appendArt(a artSidecarEntry) {
 	rs := rankedSidecar{relPath: a.file.relPath, rank: a.rank, size: a.file.size, mtimeNS: a.file.mtimeNS}
-	if a.slot == artworkSlotPoster {
+	if a.slot == sidecar.SlotPoster {
 		sc.rankedPost = append(sc.rankedPost, rs)
-	} else if a.slot == artworkSlotBackdrop {
+	} else if a.slot == sidecar.SlotBackdrop {
 		sc.rankedBack = append(sc.rankedBack, rs)
 	}
 }
@@ -719,15 +666,12 @@ func appendSharedContainerArtwork(ab *artDirBucket, rankedPosters, rankedBackdro
 		return
 	}
 	for _, a := range ab.shared {
-		switch a.lowerStem {
-		case "poster":
-			*rankedPosters = append(*rankedPosters, rankedSidecar{relPath: a.file.relPath, rank: 10 + a.extRank, mtimeNS: a.file.mtimeNS})
-		case "folder":
-			*rankedPosters = append(*rankedPosters, rankedSidecar{relPath: a.file.relPath, rank: 20 + a.extRank, mtimeNS: a.file.mtimeNS})
-		case "backdrop":
-			*rankedBackdrops = append(*rankedBackdrops, rankedSidecar{relPath: a.file.relPath, rank: 10 + a.extRank, mtimeNS: a.file.mtimeNS})
-		case "fanart":
-			*rankedBackdrops = append(*rankedBackdrops, rankedSidecar{relPath: a.file.relPath, rank: 20 + a.extRank, mtimeNS: a.file.mtimeNS})
+		rs := rankedSidecar{relPath: a.file.relPath, rank: a.containerRank, mtimeNS: a.file.mtimeNS}
+		switch a.slot {
+		case sidecar.SlotPoster:
+			*rankedPosters = append(*rankedPosters, rs)
+		case sidecar.SlotBackdrop:
+			*rankedBackdrops = append(*rankedBackdrops, rs)
 		}
 	}
 }
@@ -753,13 +697,7 @@ func (idx *sidecarIndex) matchSeriesSidecars(episodeRelPath string) (meta, poste
 }
 
 func formatSeasonPosterTarget(seasonNum int) string {
-	if seasonNum == 0 {
-		return "season-specials"
-	}
-	var buf [24]byte
-	b := append(buf[:0], "season"...)
-	b = appendTwoDigits(b, seasonNum)
-	return string(b)
+	return sidecar.FormatSeasonPosterTarget(seasonNum)
 }
 
 func (idx *sidecarIndex) matchSeasonSidecars(episodeRelPath string, seasonNum int) (meta, posters, backdrops []string) {
@@ -783,7 +721,7 @@ func (idx *sidecarIndex) matchSeasonSidecars(episodeRelPath string, seasonNum in
 	wantTarget := formatSeasonPosterTarget(seasonNum)
 	if ab := idx.dirArtwork[seriesDir]; ab != nil {
 		addPoster := func(a artSidecarEntry) {
-			if a.slot == artworkSlotPoster {
+			if a.slot == sidecar.SlotPoster {
 				rankedPosters = append(rankedPosters, rankedSidecar{relPath: a.file.relPath, rank: 5 + a.extRank, mtimeNS: a.file.mtimeNS})
 			}
 		}

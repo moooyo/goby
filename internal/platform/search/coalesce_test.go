@@ -3,7 +3,6 @@ package search
 import (
 	"context"
 	"encoding/binary"
-	"encoding/json"
 	"io"
 	"os"
 	"testing"
@@ -28,21 +27,23 @@ func TestConcurrentStaticSearchVisibilityAndIsolation(t *testing.T) {
 	c := NewClient(Config{})
 	c.conn = w
 	c.started = true
-	next := func(op string) uint64 {
+	next := func(wantOp uint8) uint64 {
 		t.Helper()
 		var n uint32
 		if err := binary.Read(r, binary.BigEndian, &n); err != nil {
 			t.Fatal(err)
 		}
+		if n < 9 {
+			t.Fatalf("short request frame: %d", n)
+		}
 		body := make([]byte, n)
 		if _, err := io.ReadFull(r, body); err != nil {
 			t.Fatal(err)
 		}
-		var req wireRequest
-		if err := json.Unmarshal(body, &req); err != nil || req.Op != op {
-			t.Fatalf("request %q: %v", req.Op, err)
+		if body[0] != wantOp {
+			t.Fatalf("request op=%s, want %s", opName(body[0]), opName(wantOp))
 		}
-		return req.Seq
+		return binary.LittleEndian.Uint64(body[1:9])
 	}
 	reply := func(seq uint64, id int64) {
 		c.pendingMu.Lock()
@@ -67,7 +68,7 @@ func TestConcurrentStaticSearchVisibilityAndIsolation(t *testing.T) {
 	leaderCtx, stop := context.WithCancel(ctx)
 	defer stop()
 	leader := issue(leaderCtx, q)
-	first := next("search")
+	first := next(opSearch)
 	a, b := issue(ctx, q), issue(ctx, q)
 	for c.reads.Coalesced() < 2 && ctx.Err() == nil {
 		time.Sleep(time.Millisecond)
@@ -86,19 +87,19 @@ func TestConcurrentStaticSearchVisibilityAndIsolation(t *testing.T) {
 		{Q: q.Q, Limit: 1, Access: q.Access},
 	} {
 		ch := issue(ctx, other)
-		reply(next("search"), 2)
+		reply(next(opSearch), 2)
 		if got := <-ch; len(got) != 1 || got[0] != 2 {
 			t.Fatal("query filter lost")
 		}
 	}
 	committed := make(chan error, 1)
 	go func() { committed <- c.Commit(ctx) }()
-	reply(next("commit"), 0)
+	reply(next(opCommit), 0)
 	if err := <-committed; err != nil {
 		t.Fatal(err)
 	}
 	after := issue(ctx, q)
-	reply(next("search"), 3)
+	reply(next(opSearch), 3)
 	reply(first, 1)
 	one, two, fresh := <-a, <-b, <-after
 	if len(one) != 1 || len(two) != 1 || len(fresh) != 1 || one[0] != 1 || two[0] != 1 || fresh[0] != 3 {
@@ -109,7 +110,7 @@ func TestConcurrentStaticSearchVisibilityAndIsolation(t *testing.T) {
 		t.Fatal("callers share mutable item_ids slice")
 	}
 	nonOverlapping := issue(ctx, q)
-	reply(next("search"), 4)
+	reply(next(opSearch), 4)
 	if got := <-nonOverlapping; len(got) != 1 || got[0] != 4 {
 		t.Fatal("retained result beyond flight")
 	}

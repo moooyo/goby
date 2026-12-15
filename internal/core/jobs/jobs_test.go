@@ -185,8 +185,8 @@ func TestRunnerPeriodicPruneFinished(t *testing.T) {
 
 	// Default retention should be 24h when omitted.
 	defaultRunner := NewRunner(q, RunnerConfig{NodeID: "node-default"})
-	if defaultRunner.cfg.FinishedRetention != 24*time.Hour {
-		t.Fatalf("default FinishedRetention = %v, want 24h", defaultRunner.cfg.FinishedRetention)
+	if defaultRunner.cfg.FinishedRetention != time.Hour {
+		t.Fatalf("default FinishedRetention = %v, want 1h", defaultRunner.cfg.FinishedRetention)
 	}
 
 	r := NewRunner(q, RunnerConfig{

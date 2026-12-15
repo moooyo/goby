@@ -149,6 +149,237 @@ func RegisterAll(deps Deps) {
 		return nil
 	})
 
+	deps.Runner.Register(jobs.KindAssetLocalIngest, func(ctx context.Context, job jobs.Job) error {
+		const maxSubtitleBytes = 8 << 20
+		var payload ingest.AssetLocalIngestPayload
+		if len(job.Payload) > 0 {
+			if err := json.Unmarshal(job.Payload, &payload); err != nil {
+				return jobs.PermanentError(fmt.Errorf("jobs: decode asset_local_ingest payload: %w", err))
+			}
+		}
+		if payload.AssetID <= 0 && len(payload.SidecarItems) == 0 {
+			return nil
+		}
+
+		var (
+			asset      media.AssetMeta
+			backend    storage.Backend
+			targetKind string
+		)
+		if payload.AssetID > 0 && deps.AssetResolver != nil {
+			resolved, be, err := deps.AssetResolver.ResolveAsset(ctx, payload.AssetID)
+			if err != nil {
+				if errors.Is(err, media.ErrAssetNotFound) {
+					return nil
+				}
+				return err
+			}
+			if payload.MediaRevision > 0 && resolved.MediaRevision < payload.MediaRevision {
+				if inv, ok := deps.AssetResolver.(interface{ InvalidateAsset(int64) }); ok {
+					inv.InvalidateAsset(payload.AssetID)
+					resolved, be, err = deps.AssetResolver.ResolveAsset(ctx, payload.AssetID)
+					if err != nil {
+						if errors.Is(err, media.ErrAssetNotFound) {
+							return nil
+						}
+						return err
+					}
+				}
+			}
+			asset = resolved
+			backend = be
+		}
+		if backend == nil && payload.LibraryID > 0 && deps.TargetResolver != nil {
+			target, err := deps.TargetResolver(ctx, payload.LibraryID)
+			if err != nil {
+				return err
+			}
+			backend = target.Backend
+			targetKind = target.Kind
+		}
+		if backend == nil {
+			return nil
+		}
+
+		assetID := payload.AssetID
+		if assetID <= 0 {
+			assetID = asset.AssetID
+		}
+		libraryID := payload.LibraryID
+		if libraryID <= 0 {
+			libraryID = asset.LibraryID
+		}
+		relPath := payload.RelPath
+		if relPath == "" {
+			relPath = asset.RelPath
+		}
+		mediaRev := payload.MediaRevision
+		if mediaRev <= 0 {
+			mediaRev = asset.MediaRevision
+		}
+
+		// 1. Authoritative Rust media probe (if pending).
+		var (
+			probedChapters   []probe.ChapterFacts
+			alreadyProbed    bool
+			inlineSubIndices []int
+			inlineSubItemID  int64
+		)
+		if payload.NeedsProbe && deps.Analyzer != nil && asset.AssetID > 0 &&
+			(asset.ProbeSource == probe.SourcePending || (asset.ProbeSource == "" && asset.Video == nil && len(asset.AudioTracks) == 0)) {
+			probeRes, probeErr := deps.Analyzer.EnsureAssetProbedEx(
+				ctx,
+				asset.AssetID,
+				asset.LibraryID,
+				asset.RelPath,
+				asset.MediaRevision,
+				backend,
+				media.DefaultRustProbeLimit,
+				false,
+			)
+			if probeErr != nil && deps.Logger != nil {
+				deps.Logger.Warn("background rust media probe failed",
+					"asset_id", asset.AssetID,
+					"rel_path", asset.RelPath,
+					"err", probeErr,
+				)
+			}
+			if probeRes.Updated {
+				alreadyProbed = true
+				probedChapters = probeRes.Facts.Chapters
+				inlineSubIndices = probeRes.EmbeddedSubIndices
+				inlineSubItemID = probeRes.PrimaryItemID
+				if deps.AssetResolver != nil {
+					if refreshed, refreshedBE, rerr := deps.AssetResolver.ResolveAsset(ctx, asset.AssetID); rerr == nil {
+						asset = refreshed
+						if refreshedBE != nil {
+							backend = refreshedBE
+						}
+					}
+				}
+			}
+		}
+
+		// 2. Sidecar + embedded subtitle/font extraction within the same disk wake-up.
+		var subChanged bool
+		mergedEmbedded := mergeUniqueInts(payload.EmbeddedStreamIndices, inlineSubIndices)
+		if assetID > 0 && deps.Subtitles != nil && (len(payload.SidecarSubtitles) > 0 || len(mergedEmbedded) > 0) {
+			subPayload := ingest.SubtitleExtractPayload{
+				LibraryID:             libraryID,
+				ItemID:                firstPositiveInt64(payload.ItemID, inlineSubItemID, asset.ItemID),
+				AssetID:               assetID,
+				RelPath:               relPath,
+				MediaRevision:         mediaRev,
+				EmbeddedStreamIndices: mergedEmbedded,
+				SidecarSubtitles:      payload.SidecarSubtitles,
+			}
+			if len(subPayload.SidecarSubtitles) > 0 {
+				sidecarUpdated, err := deps.Subtitles.IngestSidecarSubtitles(ctx, backend, subPayload, deps.ExternalSubtitleStore, maxSubtitleBytes)
+				if err != nil {
+					return err
+				}
+				if sidecarUpdated {
+					subChanged = true
+				}
+			}
+			if len(subPayload.EmbeddedStreamIndices) > 0 && deps.ExternalSubtitleStore != nil {
+				embUpdated, embErr := deps.Subtitles.ExtractEmbeddedSubtitles(ctx, backend, subPayload, deps.ExternalSubtitleStore, maxSubtitleBytes)
+				if embErr != nil {
+					if alreadyProbed {
+						if deps.Logger != nil {
+							deps.Logger.Warn("inline embedded subtitle extraction failed",
+								"asset_id", assetID,
+								"rel_path", relPath,
+								"err", embErr,
+							)
+						}
+					} else {
+						return embErr
+					}
+				} else if embUpdated {
+					subChanged = true
+				}
+			}
+		}
+
+		// 3. Container chapter promotion and fast Intro/Credits marker analysis.
+		var markersChanged bool
+		if payload.NeedsProbe && deps.Analyzer != nil && asset.AssetID > 0 {
+			markersUpdated, mErr := deps.Analyzer.AnalyzeChaptersAndMarkers(
+				ctx,
+				asset.AssetID,
+				backend,
+				asset.RelPath,
+				asset.DurationMS,
+				probedChapters,
+				alreadyProbed,
+				deps.ExternalSubtitleStore,
+			)
+			if mErr != nil && deps.Logger != nil {
+				deps.Logger.Debug("background chapter/marker analysis skipped",
+					"asset_id", asset.AssetID,
+					"rel_path", asset.RelPath,
+					"err", mErr,
+				)
+			}
+			if markersUpdated {
+				markersChanged = true
+			}
+		}
+
+		// 4. Local sidecar NFO metadata and artwork import.
+		if len(payload.SidecarItems) > 0 && deps.Metadata != nil {
+			for _, item := range payload.SidecarItems {
+				if item.ItemID <= 0 || item.RelPath == "" {
+					continue
+				}
+				hints := metadata.SidecarHints{
+					Known:         item.SidecarHintsKnown,
+					MetadataPaths: item.SidecarMetadata,
+					PosterPaths:   item.SidecarPosters,
+					BackdropPaths: item.SidecarBackdrops,
+				}
+				if _, err := deps.Metadata.ImportSidecarWithHints(ctx, item.ItemID, backend, item.RelPath, hints); err != nil {
+					if !errors.Is(err, metadata.ErrNotFound) {
+						return err
+					}
+					if !item.SidecarOnly {
+						if scrapeErr := runOnlineScrape(ctx, item, targetKind); scrapeErr != nil {
+							return scrapeErr
+						}
+					}
+				}
+			}
+		}
+
+		// 5. Single consolidated CatalogDelta invalidation for probe/subtitles/markers.
+		if (subChanged || markersChanged) && libraryID > 0 && assetID > 0 {
+			itemID := firstPositiveInt64(payload.ItemID, inlineSubItemID, asset.ItemID)
+			if itemID <= 0 {
+				itemID = resolveAssetItemID(ctx, assetID, deps.ExternalSubtitleStore, deps.AssetItemIDResolver)
+			}
+			reason := "asset_local_ingest"
+			if subChanged && !alreadyProbed && !markersChanged {
+				reason = "subtitle_extract"
+			}
+			if deps.AssetResolver != nil {
+				InvalidateAssetAndItems(ctx, deps.AssetResolver, deps.Catalog, deps.Notifier, assetID, libraryID, itemID, reason)
+			} else if deps.Notifier != nil {
+				var itemIDs []int64
+				if itemID > 0 {
+					itemIDs = []int64{itemID}
+				}
+				deps.Notifier.NotifyCatalogChanged(ctx, catalog.CatalogDelta{
+					LibraryID: libraryID,
+					ItemIDs:   itemIDs,
+					AssetIDs:  []int64{assetID},
+					Reason:    reason,
+				})
+			}
+		}
+		return nil
+	})
+
 	deps.Runner.Register(jobs.KindSidecarImport, func(ctx context.Context, job jobs.Job) error {
 		var payload ingest.MetadataImportPayload
 		if len(job.Payload) > 0 {
@@ -490,4 +721,37 @@ func resolveAssetItemID(
 		}
 	}
 	return 0
+}
+
+func firstPositiveInt64(vals ...int64) int64 {
+	for _, v := range vals {
+		if v > 0 {
+			return v
+		}
+	}
+	return 0
+}
+
+func mergeUniqueInts(a, b []int) []int {
+	if len(a) == 0 {
+		return b
+	}
+	if len(b) == 0 {
+		return a
+	}
+	seen := make(map[int]struct{}, len(a)+len(b))
+	out := make([]int, 0, len(a)+len(b))
+	for _, v := range a {
+		if _, dup := seen[v]; !dup {
+			seen[v] = struct{}{}
+			out = append(out, v)
+		}
+	}
+	for _, v := range b {
+		if _, dup := seen[v]; !dup {
+			seen[v] = struct{}{}
+			out = append(out, v)
+		}
+	}
+	return out
 }

@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"encoding/binary"
-	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -67,35 +66,33 @@ func TestHelperSearchProcess(t *testing.T) {
 			os.Exit(0)
 		}
 		n := binary.BigEndian.Uint32(hdr[:])
+		if n < 9 {
+			os.Exit(2)
+		}
 		payload := make([]byte, n)
 		if _, err := io.ReadFull(br, payload); err != nil {
 			os.Exit(0)
 		}
-		var req struct {
-			Op  string `json:"op"`
-			Seq uint64 `json:"seq"`
-		}
-		if err := json.Unmarshal(payload, &req); err != nil {
-			os.Exit(2)
-		}
-		if req.Op == "reset" {
+		op := payload[0]
+		seq := binary.LittleEndian.Uint64(payload[1:9])
+		if op == opReset {
 			// Simulate abrupt subprocess crash with stderr message.
 			_, _ = fmt.Fprintln(os.Stderr, "simulated fatal crash on reset")
 			os.Exit(137)
 		}
 		resp := wireResponse{
-			Seq:           req.Seq,
+			Seq:           seq,
 			OK:            true,
 			SchemaVersion: SchemaVersion,
 			DocCount:      7,
 			SegmentCount:  1,
 		}
-		raw, _ := json.Marshal(resp)
-		var outHdr [4]byte
-		binary.BigEndian.PutUint32(outHdr[:], uint32(len(raw)))
-		_, _ = f.Write(outHdr[:])
-		_, _ = f.Write(raw)
-		if req.Op == "hello" {
+		framed, err := encodeResponse(resp)
+		if err != nil {
+			os.Exit(2)
+		}
+		_, _ = f.Write(framed)
+		if op == opHello {
 			if marker := os.Getenv("GOBY_TEST_CRASH_AFTER_HELLO_FILE"); marker != "" {
 				if mf, err := os.OpenFile(marker, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600); err == nil {
 					_ = mf.Close()
@@ -103,7 +100,7 @@ func TestHelperSearchProcess(t *testing.T) {
 				}
 			}
 		}
-		if req.Op == "shutdown" {
+		if op == opShutdown {
 			os.Exit(0)
 		}
 	}

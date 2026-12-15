@@ -483,27 +483,27 @@ func TestPG17Wave1AScopedPrefixETagDurableJobsAndCuration(t *testing.T) {
 		t.Fatalf("relocated asset = (id=%d, etag=%q), want (id=%d, etag=%q)", movedID, movedETag, origCrossAssetID, `"etag-cross-v2"`)
 	}
 
-	// 4. Non-transactional queue failure + ordinary unchanged rescan recovery via jobs_revision.
+	// 4. Atomic transactional rollback on queue failure leaves zero partial assets or jobs,
+	//    and the subsequent healthy scan commits assets + coalesced jobs cleanly.
 	if _, err := direct.Exec(ctx, `DELETE FROM jobs`); err != nil {
 		t.Fatalf("clear jobs: %v", err)
 	}
 	_ = mem.Put("Recover/JobRecover (2024).mkv", []byte("recover-job-bytes"), t0, `"etag-rec-1"`)
-	nonTxFailQ := &faultInjectingQueue{Queue: pgQueue, failErr: errors.New("non-tx queue down")}
-	nonTxFailQ.failRemaining.Store(1)
-	nonTxScanner := NewScanner(repo, nonTxFailQ, nil, ScannerConfig{Workers: 2, BatchSize: 16})
-	if _, err := nonTxScanner.ScanLibrary(ctx, LibraryTarget{LibraryID: libID, Kind: LibraryKindMovie, Prefix: "Recover", Backend: mem}); err == nil {
-		t.Fatal("expected non-tx scan to fail on queue error")
+	failTxQ.fail = true
+	if _, err := txScanner.ScanLibrary(ctx, LibraryTarget{LibraryID: libID, Kind: LibraryKindMovie, Prefix: "Recover", Backend: mem}); err == nil {
+		t.Fatal("expected atomic scan to fail on EnqueueBatchTx error")
 	}
-	var recJobsRev, recMediaRev int32
-	_ = direct.QueryRow(ctx, `SELECT media_revision, jobs_revision FROM media_assets WHERE library_id = $1 AND rel_path = 'Recover/JobRecover (2024).mkv'`, libID).Scan(&recMediaRev, &recJobsRev)
-	if recMediaRev != 1 || recJobsRev != 0 {
-		t.Fatalf("unsynced asset revisions = (media=%d, jobs=%d), want (1, 0)", recMediaRev, recJobsRev)
+	var recCnt int
+	_ = direct.QueryRow(ctx, `SELECT count(*) FROM media_assets WHERE library_id = $1 AND rel_path = 'Recover/JobRecover (2024).mkv'`, libID).Scan(&recCnt)
+	if recCnt != 0 {
+		t.Fatalf("rolled-back asset count = %d, want 0", recCnt)
 	}
-	stRec, err := nonTxScanner.ScanLibrary(ctx, LibraryTarget{LibraryID: libID, Kind: LibraryKindMovie, Prefix: "Recover", Backend: mem})
+	failTxQ.fail = false
+	stRec, err := txScanner.ScanLibrary(ctx, LibraryTarget{LibraryID: libID, Kind: LibraryKindMovie, Prefix: "Recover", Backend: mem})
 	if err != nil || stRec.JobsEnqueued < 2 {
-		t.Fatalf("ordinary recovery rescan: stats=%+v err=%v", stRec, err)
+		t.Fatalf("healthy recovery rescan: stats=%+v err=%v", stRec, err)
 	}
-	stRecWarm, err := nonTxScanner.ScanLibrary(ctx, LibraryTarget{LibraryID: libID, Kind: LibraryKindMovie, Prefix: "Recover", Backend: mem})
+	stRecWarm, err := txScanner.ScanLibrary(ctx, LibraryTarget{LibraryID: libID, Kind: LibraryKindMovie, Prefix: "Recover", Backend: mem})
 	if err != nil || stRecWarm.UnchangedSkipped != 1 || stRecWarm.JobsEnqueued != 0 {
 		t.Fatalf("warm rescan after recovery: stats=%+v err=%v", stRecWarm, err)
 	}

@@ -18,8 +18,6 @@ type reconcilePlan struct {
 	cleanPrefix       string
 	libraryWasEmpty   bool
 	libraryTrulyEmpty bool
-	relocRepo         RelocationRepository
-	scopedRepo        ScopedAssetRepository
 	changedTasks      []probeTask
 	unchanged         []ExistingAsset
 	sidecars          *sidecarIndex
@@ -37,7 +35,7 @@ func (s *Scanner) reconcileBatch(ctx context.Context, plan reconcilePlan) error 
 	sortProbeTasksIfNeeded(changedTasks)
 
 	// 1. Bounded (size, partial_fingerprint) move/rename relocation.
-	if plan.relocRepo != nil && plan.scopedRepo != nil && !plan.libraryWasEmpty && len(changedTasks) > 0 {
+	if !plan.libraryWasEmpty && len(changedTasks) > 0 {
 		var err error
 		changedTasks, err = s.relocateBatchAssets(ctx, plan, changedTasks)
 		if err != nil {
@@ -156,7 +154,7 @@ func (s *Scanner) relocateBatchAssets(
 
 	var byFPSize map[fpSizeKey][]ExistingAsset
 	if len(lookupKeys) > 0 {
-		cands, err := plan.scopedRepo.LoadRelocationCandidates(ctx, plan.target.LibraryID, lookupKeys)
+		cands, err := s.repo.LoadRelocationCandidates(ctx, plan.target.LibraryID, lookupKeys)
 		if err != nil {
 			return nil, fmt.Errorf("ingest: load relocation candidates for library %d: %w", plan.target.LibraryID, err)
 		}
@@ -253,7 +251,7 @@ func (s *Scanner) relocateBatchAssets(
 	changedTasks = remainingTasks
 
 	if len(relocations) > 0 {
-		relocRecords, err := plan.relocRepo.RelocateAssets(ctx, plan.target.LibraryID, relocations)
+		relocRecords, err := s.repo.RelocateAssets(ctx, plan.target.LibraryID, relocations)
 		if err != nil {
 			return nil, fmt.Errorf("ingest: relocate assets for library %d: %w", plan.target.LibraryID, err)
 		}
@@ -506,10 +504,8 @@ func (s *Scanner) reconcileUnchangedSidecars(ctx context.Context, plan reconcile
 		return nil
 	}
 
-	atomicDigestRepo, isAtomicDigest := s.repo.(AtomicSidecarDigestRepository)
-	_, isTxQueue := s.queue.(jobs.TxBatchEnqueuer)
-	if isAtomicDigest && isTxQueue {
-		inserted, err := atomicDigestRepo.UpdateSidecarDigestsWithQueue(ctx, plan.target.LibraryID, digestUpdates, s.queue, sidecarJobs)
+	if _, isTxQueue := s.queue.(jobs.TxBatchEnqueuer); isTxQueue {
+		inserted, err := s.repo.UpdateSidecarDigestsWithQueue(ctx, plan.target.LibraryID, digestUpdates, s.queue, sidecarJobs)
 		if err != nil {
 			return fmt.Errorf("ingest: update sidecar digests and enqueue jobs for library %d: %w", plan.target.LibraryID, err)
 		}
@@ -522,10 +518,8 @@ func (s *Scanner) reconcileUnchangedSidecars(ctx context.Context, plan reconcile
 		}
 	}
 	if len(digestUpdates) > 0 {
-		if digestRepo, ok := s.repo.(SidecarDigestRepository); ok {
-			if err := digestRepo.UpdateSidecarDigests(ctx, plan.target.LibraryID, digestUpdates); err != nil {
-				return fmt.Errorf("ingest: update sidecar digests for library %d: %w", plan.target.LibraryID, err)
-			}
+		if err := s.repo.UpdateSidecarDigests(ctx, plan.target.LibraryID, digestUpdates); err != nil {
+			return fmt.Errorf("ingest: update sidecar digests for library %d: %w", plan.target.LibraryID, err)
 		}
 	}
 	return nil

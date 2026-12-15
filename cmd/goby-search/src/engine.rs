@@ -4,6 +4,7 @@ use std::fs;
 use std::io;
 use std::ops::Bound;
 use std::path::Path;
+use std::sync::atomic::{AtomicI64, Ordering as AtomicOrdering};
 use std::sync::Arc;
 
 use tantivy::collector::TopDocs;
@@ -24,7 +25,7 @@ use crate::wire::{AccessFilter, SearchDocument, SearchRequest};
 
 /// On-disk Tantivy index format version. Tracks Tantivy schema and tokenizer rules.
 /// Bump whenever an incompatible indexing change requires wiping local segments
-/// and `sync.ts` for a clean rebuild.
+/// for a clean rebuild.
 pub const INDEX_FORMAT_VERSION: u32 = 4;
 const FORMAT_VERSION_FILE: &str = "format.ver";
 
@@ -62,6 +63,7 @@ pub struct Fields {
 pub struct SearchReader {
     reader: IndexReader,
     fields: Fields,
+    sync_watermark_ns: AtomicI64,
 }
 
 /// Dedicated single-thread writer handle that lazily opens IndexWriter on the
@@ -72,8 +74,28 @@ pub struct SearchWriter {
     writer_heap_bytes: usize,
     writer: Option<IndexWriter>,
     dirty: bool,
+    last_watermark_ns: i64,
     reader: Arc<SearchReader>,
     fields: Fields,
+}
+
+fn parse_commit_watermark(payload: Option<&str>) -> i64 {
+    payload
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(0)
+}
+
+fn commit_writer_with_watermark(
+    writer: &mut IndexWriter,
+    watermark_ns: i64,
+) -> tantivy::Result<()> {
+    let mut prepared = writer.prepare_commit()?;
+    if watermark_ns > 0 {
+        prepared.set_payload(&watermark_ns.to_string());
+    }
+    prepared.commit()?;
+    Ok(())
 }
 
 fn dir_has_entries(dir: &Path) -> io::Result<bool> {
@@ -161,16 +183,26 @@ pub fn open_engine(
         None => Index::create_in_ram(schema),
     };
     register_tokenizers(&index);
+    let initial_watermark = index
+        .load_metas()
+        .ok()
+        .map(|m| parse_commit_watermark(m.payload.as_deref()))
+        .unwrap_or(0);
     let reader = index
         .reader_builder()
         .reload_policy(ReloadPolicy::Manual)
         .try_into()?;
-    let shared_reader = Arc::new(SearchReader { reader, fields });
+    let shared_reader = Arc::new(SearchReader {
+        reader,
+        fields,
+        sync_watermark_ns: AtomicI64::new(initial_watermark),
+    });
     let search_writer = SearchWriter {
         index,
         writer_heap_bytes: heap,
         writer: None,
         dirty: false,
+        last_watermark_ns: initial_watermark,
         reader: Arc::clone(&shared_reader),
         fields,
     };
@@ -194,9 +226,10 @@ impl SearchWriter {
     pub fn release_idle_writer(&mut self) -> tantivy::Result<bool> {
         if let Some(mut writer) = self.writer.take() {
             if self.dirty {
-                writer.commit()?;
+                commit_writer_with_watermark(&mut writer, self.last_watermark_ns)?;
                 self.dirty = false;
                 self.reader.reload()?;
+                self.reader.set_watermark_ns(self.last_watermark_ns);
             }
             let _ = writer.wait_merging_threads();
             trim_glibc_heap();
@@ -206,59 +239,73 @@ impl SearchWriter {
     }
 
     pub fn reset(&mut self) -> tantivy::Result<()> {
-        if self.writer.is_none() && self.reader.stats().0 == 0 {
+        let (docs, _, watermark) = self.reader.stats();
+        if self.writer.is_none() && docs == 0 && watermark == 0 {
             return Ok(());
         }
         let w = self.ensure_writer()?;
         w.delete_all_documents()?;
-        w.commit()?;
+        commit_writer_with_watermark(w, 0)?;
         self.dirty = false;
+        self.last_watermark_ns = 0;
         self.reader.reload()?;
+        self.reader.set_watermark_ns(0);
         Ok(())
     }
 
-    pub fn upsert_batch(&mut self, docs: &[SearchDocument], commit: bool) -> tantivy::Result<()> {
-        let fields = self.fields;
-        let mut wrote_any = false;
-        for doc in docs {
-            if doc.item_id <= 0 {
-                continue;
-            }
+    pub fn upsert_batch(
+        &mut self,
+        docs: &[SearchDocument],
+        commit: bool,
+        watermark_ns: Option<i64>,
+    ) -> tantivy::Result<()> {
+        if docs.iter().any(|d| d.item_id > 0) {
+            let fields = self.fields;
             let w = self.ensure_writer()?;
-            let id_term = Term::from_field_i64(fields.item_id, doc.item_id);
-            w.delete_term(id_term);
-            w.add_document(to_tantivy_doc(fields, doc))?;
-            wrote_any = true;
-        }
-        if wrote_any {
-            self.dirty = true;
-        }
-        if commit {
-            self.commit()?;
-        }
-        Ok(())
-    }
-
-    pub fn delete_items(&mut self, item_ids: &[i64], commit: bool) -> tantivy::Result<()> {
-        let fields = self.fields;
-        let mut wrote_any = false;
-        for &id in item_ids {
-            if id > 0 {
-                let w = self.ensure_writer()?;
-                w.delete_term(Term::from_field_i64(fields.item_id, id));
-                wrote_any = true;
+            for doc in docs {
+                if doc.item_id <= 0 {
+                    continue;
+                }
+                let id_term = Term::from_field_i64(fields.item_id, doc.item_id);
+                w.delete_term(id_term);
+                w.add_document(to_tantivy_doc(fields, doc))?;
             }
-        }
-        if wrote_any {
             self.dirty = true;
         }
         if commit {
-            self.commit()?;
+            self.commit(watermark_ns)?;
         }
         Ok(())
     }
 
-    pub fn delete_library(&mut self, library_id: i64, commit: bool) -> tantivy::Result<()> {
+    pub fn delete_items(
+        &mut self,
+        item_ids: &[i64],
+        commit: bool,
+        watermark_ns: Option<i64>,
+    ) -> tantivy::Result<()> {
+        if item_ids.iter().any(|&id| id > 0) {
+            let fields = self.fields;
+            let w = self.ensure_writer()?;
+            for &id in item_ids {
+                if id > 0 {
+                    w.delete_term(Term::from_field_i64(fields.item_id, id));
+                }
+            }
+            self.dirty = true;
+        }
+        if commit {
+            self.commit(watermark_ns)?;
+        }
+        Ok(())
+    }
+
+    pub fn delete_library(
+        &mut self,
+        library_id: i64,
+        commit: bool,
+        watermark_ns: Option<i64>,
+    ) -> tantivy::Result<()> {
         if library_id > 0 {
             let fields = self.fields;
             let w = self.ensure_writer()?;
@@ -266,17 +313,26 @@ impl SearchWriter {
             self.dirty = true;
         }
         if commit {
-            self.commit()?;
+            self.commit(watermark_ns)?;
         }
         Ok(())
     }
 
-    pub fn commit(&mut self) -> tantivy::Result<()> {
-        if let Some(w) = self.writer.as_mut() {
-            w.commit()?;
+    pub fn commit(&mut self, watermark_ns: Option<i64>) -> tantivy::Result<()> {
+        let next_watermark = match watermark_ns {
+            Some(ts) if ts > 0 => ts,
+            _ => self.last_watermark_ns,
+        };
+        let watermark_changed = next_watermark != self.last_watermark_ns;
+
+        if self.writer.is_some() || watermark_changed {
+            let w = self.ensure_writer()?;
+            commit_writer_with_watermark(w, next_watermark)?;
             self.dirty = false;
+            self.last_watermark_ns = next_watermark;
         }
         self.reader.reload()?;
+        self.reader.set_watermark_ns(self.last_watermark_ns);
         Ok(())
     }
 }
@@ -286,9 +342,17 @@ impl SearchReader {
         self.reader.reload()
     }
 
-    pub fn stats(&self) -> (u64, usize) {
+    fn set_watermark_ns(&self, ts: i64) {
+        self.sync_watermark_ns.store(ts, AtomicOrdering::Release);
+    }
+
+    pub fn stats(&self) -> (u64, usize, i64) {
         let searcher = self.reader.searcher();
-        (searcher.num_docs(), searcher.segment_readers().len())
+        (
+            searcher.num_docs(),
+            searcher.segment_readers().len(),
+            self.sync_watermark_ns.load(AtomicOrdering::Acquire),
+        )
     }
 
     pub fn search(&self, req: &SearchRequest) -> tantivy::Result<Vec<i64>> {
@@ -628,6 +692,7 @@ mod tests {
                     spirited,
                 ],
                 true,
+                None,
             )
             .expect("index");
 
@@ -651,7 +716,7 @@ mod tests {
         actor_doc.entity_names = vec!["Christopher Nolan".into(), "Leonardo DiCaprio".into()];
 
         writer
-            .upsert_batch(&[direct_title, actor_doc], true)
+            .upsert_batch(&[direct_title, actor_doc], true, None)
             .expect("index");
 
         // Title match (boost 3.0 + prefix boost 5.0) outranks search_extra match (boost 1.0).
@@ -690,7 +755,7 @@ mod tests {
         lib2_movie.parental_rating = 7;
 
         writer
-            .upsert_batch(&[lib1_kid, lib1_adult, lib1_series, lib2_movie], true)
+            .upsert_batch(&[lib1_kid, lib1_adult, lib1_series, lib2_movie], true, None)
             .expect("index");
 
         // Library restriction
@@ -742,7 +807,7 @@ mod tests {
         let (reader, mut writer) = open_engine(None, 16).expect("open_engine");
         for id in [30, 10, 40, 20] {
             writer
-                .upsert_batch(&[make_doc(id, "Identical")], true)
+                .upsert_batch(&[make_doc(id, "Identical")], true, None)
                 .expect("index");
         }
         assert_eq!(
@@ -758,16 +823,20 @@ mod tests {
         assert_eq!(reader.stats().0, 0);
 
         // No-op commit/reset/empty upsert must keep writer unallocated.
-        writer.commit().expect("noop commit");
+        writer.commit(None).expect("noop commit");
         writer.reset().expect("noop reset");
-        writer.upsert_batch(&[], true).expect("empty upsert");
+        writer.upsert_batch(&[], true, None).expect("empty upsert");
         assert!(!writer.has_writer(), "no-op writes must not allocate writer");
 
         // First mutation allocates writer lazily (uncommitted until release or commit).
         let mut lib2 = make_doc(3, "Alpha Lib2");
         lib2.library_id = 2;
         writer
-            .upsert_batch(&[make_doc(1, "Alpha One"), make_doc(2, "Alpha Two"), lib2], false)
+            .upsert_batch(
+                &[make_doc(1, "Alpha One"), make_doc(2, "Alpha Two"), lib2],
+                false,
+                None,
+            )
             .expect("upsert");
         assert!(writer.has_writer());
         assert_eq!(reader.stats().0, 0);
@@ -779,24 +848,29 @@ mod tests {
         assert_eq!(reader.stats().0, 3);
         assert_eq!(reader.search(&open_search("Alpha")).expect("all").len(), 3);
 
-        // Upsert replaces existing doc by item_id.
+        // Upsert replaces existing doc by item_id and atomically records commit watermark.
+        let wm = 1_765_000_000_123_456_789i64;
         writer
-            .upsert_batch(&[make_doc(1, "Replacement Title")], true)
+            .upsert_batch(&[make_doc(1, "Replacement Title")], true, Some(wm))
             .expect("replace");
+        assert_eq!(reader.stats().2, wm);
         assert_eq!(reader.search(&open_search("Replacement")).expect("rep"), vec![1]);
         assert!(!reader.search(&open_search("Alpha")).expect("alpha").contains(&1));
 
-        // Delete item & delete library.
-        writer.delete_items(&[2], true).expect("delete_items");
+        // Delete item & delete library preserve watermark when None is passed.
+        writer.delete_items(&[2], true, None).expect("delete_items");
+        assert_eq!(reader.stats().2, wm);
         assert_eq!(reader.search(&open_search("Alpha")).expect("after del"), vec![3]);
 
-        writer.delete_library(2, true).expect("delete_library");
+        writer.delete_library(2, true, None).expect("delete_library");
         assert!(reader.search(&open_search("Alpha")).expect("after del lib").is_empty());
         assert_eq!(reader.stats().0, 1);
+        assert_eq!(reader.stats().2, wm);
 
-        // Reset wipes everything.
+        // Reset wipes documents and watermark atomically.
         writer.reset().expect("reset");
         assert_eq!(reader.stats().0, 0);
+        assert_eq!(reader.stats().2, 0);
         assert!(writer.release_idle_writer().expect("final release"));
         assert!(!writer.has_writer());
     }
@@ -831,13 +905,14 @@ mod tests {
     }
 
     #[test]
-    fn format_version_mismatch_wipes_index_and_sync_ts_while_matching_preserves_docs() {
+    fn format_version_mismatch_wipes_index_and_commit_watermark_persists_across_reopen() {
         let tmp = TestTempDir::new("format-ver");
         let dir = tmp.path();
         let ver_path = dir.join(FORMAT_VERSION_FILE);
-        let ts_path = dir.join("sync.ts");
+        let wm1 = 1_765_000_000_111_222_333i64;
+        let wm2 = 1_765_000_100_444_555_666i64;
 
-        // 1. Fresh open writes INDEX_FORMAT_VERSION and indexes a doc.
+        // 1. Fresh open writes INDEX_FORMAT_VERSION and atomically commits doc + watermark.
         {
             let (reader, mut writer) = open_engine(Some(dir), 16).expect("fresh open");
             assert_eq!(
@@ -845,44 +920,53 @@ mod tests {
                 INDEX_FORMAT_VERSION.to_string()
             );
             writer
-                .upsert_batch(&[make_doc(1, "Alpha")], true)
+                .upsert_batch(&[make_doc(1, "Alpha")], true, Some(wm1))
                 .expect("upsert");
             assert_eq!(reader.stats().0, 1);
+            assert_eq!(reader.stats().2, wm1);
             writer.release_idle_writer().expect("release writer 1");
-            fs::write(&ts_path, "2026-12-16T00:00:00Z\n").expect("write sync.ts");
         }
 
-        // 2. Reopen with matching format.ver preserves existing docs and sync.ts.
+        // 2. Reopen with matching format.ver preserves existing docs and atomic commit watermark.
         {
-            let (reader, _writer) = open_engine(Some(dir), 16).expect("matching reopen");
+            let (reader, mut writer) = open_engine(Some(dir), 16).expect("matching reopen");
             assert_eq!(reader.stats().0, 1);
-            assert!(ts_path.exists(), "sync.ts must be preserved on matching format.ver");
+            assert_eq!(reader.stats().2, wm1);
+            // Advancing watermark with no doc changes persists cleanly.
+            writer.commit(Some(wm2)).expect("advance watermark");
+            assert_eq!(reader.stats().2, wm2);
+            writer.release_idle_writer().expect("release writer 1b");
+        }
+        {
+            let (reader, _writer) = open_engine(Some(dir), 16).expect("reopen after wm2");
+            assert_eq!(reader.stats().0, 1);
+            assert_eq!(reader.stats().2, wm2);
         }
 
-        // 3. Reopen with older format.ver (e.g. v3) wipes stale docs and sync.ts, then writes current version.
+        // 3. Reopen with older format.ver (e.g. v3) wipes stale docs and watermark, then writes current version.
         fs::write(&ver_path, "3\n").expect("write old format.ver");
         {
             let (reader, mut writer) = open_engine(Some(dir), 16).expect("older ver reopen");
             assert_eq!(reader.stats().0, 0, "stale docs must be wiped on version mismatch");
-            assert!(!ts_path.exists(), "sync.ts must be wiped on version mismatch");
+            assert_eq!(reader.stats().2, 0, "watermark must be wiped on version mismatch");
             assert_eq!(
                 fs::read_to_string(&ver_path).expect("read rewritten format.ver").trim(),
                 INDEX_FORMAT_VERSION.to_string()
             );
             writer
-                .upsert_batch(&[make_doc(2, "Beta")], true)
+                .upsert_batch(&[make_doc(2, "Beta")], true, Some(wm2))
                 .expect("upsert beta");
             assert_eq!(reader.stats().0, 1);
+            assert_eq!(reader.stats().2, wm2);
             writer.release_idle_writer().expect("release writer 2");
-            fs::write(&ts_path, "2026-12-16T01:00:00Z\n").expect("write sync.ts 2");
         }
 
-        // 4. Reopen with missing format.ver also wipes stale docs and sync.ts.
+        // 4. Reopen with missing format.ver also wipes stale docs and watermark.
         fs::remove_file(&ver_path).expect("remove format.ver");
         {
             let (reader, _writer) = open_engine(Some(dir), 16).expect("missing ver reopen");
             assert_eq!(reader.stats().0, 0, "stale docs must be wiped when format.ver is missing");
-            assert!(!ts_path.exists(), "sync.ts must be wiped when format.ver is missing");
+            assert_eq!(reader.stats().2, 0, "watermark must be wiped when format.ver is missing");
             assert_eq!(
                 fs::read_to_string(&ver_path).expect("read recreated format.ver").trim(),
                 INDEX_FORMAT_VERSION.to_string()

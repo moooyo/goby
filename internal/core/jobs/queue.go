@@ -74,31 +74,27 @@ const (
 		WHERE id = $1 AND state = 'running' AND lease_owner = $2 AND lease_until > now()`
 
 	pgReleaseSQL = `
+		WITH target AS (
+			SELECT j.id,
+			       EXISTS (
+			           SELECT 1 FROM jobs q
+			           WHERE q.state = 'queued'
+			             AND q.kind = j.kind
+			             AND q.resource_key = j.resource_key
+			             AND q.id <> j.id
+			       ) AS superseded
+			FROM jobs j
+			WHERE j.id = $1 AND j.state = 'running' AND j.lease_owner = $2 AND j.lease_until > now()
+			FOR UPDATE
+		)
 		UPDATE jobs j
-		SET state = CASE
-				WHEN EXISTS (
-					SELECT 1 FROM jobs q
-					WHERE q.state = 'queued'
-					  AND q.kind = j.kind
-					  AND q.resource_key = j.resource_key
-					  AND q.id <> j.id
-				) THEN 'done'
-				ELSE 'queued'
-			END,
-		    attempts = CASE
-				WHEN EXISTS (
-					SELECT 1 FROM jobs q
-					WHERE q.state = 'queued'
-					  AND q.kind = j.kind
-					  AND q.resource_key = j.resource_key
-					  AND q.id <> j.id
-				) THEN j.attempts
-				ELSE GREATEST(j.attempts - 1, 0)
-			END,
+		SET state = CASE WHEN t.superseded THEN 'done' ELSE 'queued' END,
+		    attempts = CASE WHEN t.superseded THEN j.attempts ELSE GREATEST(j.attempts - 1, 0) END,
 		    lease_owner = '',
 		    lease_until = NULL,
 		    updated_at = now()
-		WHERE j.id = $1 AND j.state = 'running' AND j.lease_owner = $2 AND j.lease_until > now()`
+		FROM target t
+		WHERE j.id = t.id`
 
 	pgReleaseSupersededSQL = `
 		UPDATE jobs
@@ -106,34 +102,28 @@ const (
 		WHERE id = $1 AND state = 'running' AND lease_owner = $2 AND lease_until > now()`
 
 	pgFailSQL = `
+		WITH target AS (
+			SELECT j.id,
+			       (j.attempts >= j.max_attempts OR EXISTS (
+			           SELECT 1 FROM jobs q
+			           WHERE q.state = 'queued'
+			             AND q.kind = j.kind
+			             AND q.resource_key = j.resource_key
+			             AND q.id <> j.id
+			       )) AS terminal
+			FROM jobs j
+			WHERE j.id = $1 AND j.state = 'running' AND j.lease_owner = $2 AND j.lease_until > now()
+			FOR UPDATE
+		)
 		UPDATE jobs j
-		SET state = CASE
-				WHEN j.attempts >= j.max_attempts THEN 'failed'
-				WHEN EXISTS (
-					SELECT 1 FROM jobs q
-					WHERE q.state = 'queued'
-					  AND q.kind = j.kind
-					  AND q.resource_key = j.resource_key
-					  AND q.id <> j.id
-				) THEN 'failed'
-				ELSE 'queued'
-			END,
-		    run_after = CASE
-				WHEN j.attempts >= j.max_attempts THEN j.run_after
-				WHEN EXISTS (
-					SELECT 1 FROM jobs q
-					WHERE q.state = 'queued'
-					  AND q.kind = j.kind
-					  AND q.resource_key = j.resource_key
-					  AND q.id <> j.id
-				) THEN j.run_after
-				ELSE now() + ($4::double precision * interval '1 second')
-			END,
+		SET state = CASE WHEN t.terminal THEN 'failed' ELSE 'queued' END,
+		    run_after = CASE WHEN t.terminal THEN j.run_after ELSE now() + ($4::double precision * interval '1 second') END,
 		    lease_owner = '',
 		    lease_until = NULL,
 		    last_error = $3,
 		    updated_at = now()
-		WHERE j.id = $1 AND j.state = 'running' AND j.lease_owner = $2 AND j.lease_until > now()`
+		FROM target t
+		WHERE j.id = t.id`
 
 	pgFailSupersededSQL = `
 		UPDATE jobs

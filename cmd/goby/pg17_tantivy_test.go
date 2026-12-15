@@ -524,7 +524,7 @@ func TestPG17TantivySearchAndFacetParity(t *testing.T) {
 	syncer2.Start(ctx)
 	defer syncer2.Close()
 
-	// Wait briefly for Start() to load sync.ts and sweep the offline insert.
+	// Wait briefly for Start() to load the atomic Tantivy commit watermark and sweep the offline insert.
 	deadline := time.Now().Add(5 * time.Second)
 	for !client2.Ready() || syncer2.LastSeq() == 0 {
 		if time.Now().After(deadline) {

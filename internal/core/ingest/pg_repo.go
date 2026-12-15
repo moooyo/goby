@@ -113,17 +113,8 @@ func ExpandMultiEpisodeParsed(parsed ParsedMedia, ep int) ParsedMedia {
 }
 
 var (
-	_ Repository                    = (*PGRepository)(nil)
-	_ RelocationRepository          = (*PGRepository)(nil)
-	_ ScopedAssetRepository         = (*PGRepository)(nil)
-	_ PagedAssetRepository          = (*PGRepository)(nil)
-	_ BatchPathAssetRepository      = (*PGRepository)(nil)
-	_ ActiveAssetPageRepository     = (*PGRepository)(nil)
-	_ JobSyncRepository             = (*PGRepository)(nil)
-	_ AtomicJobRepository           = (*PGRepository)(nil)
-	_ SidecarDigestRepository       = (*PGRepository)(nil)
-	_ AtomicSidecarDigestRepository = (*PGRepository)(nil)
-	_ AssetProbeRepository          = (*PGRepository)(nil)
+	_ Repository           = (*PGRepository)(nil)
+	_ AssetProbeRepository = (*PGRepository)(nil)
 )
 
 // PGRepository implements Repository against the RFC v1.2 PostgreSQL 17 schema
@@ -153,7 +144,7 @@ func scanExistingAssetRow(rows pgx.Rows, dst *ExistingAsset) error {
 	return rows.Scan(
 		&dst.AssetID, &dst.ItemID, &dst.VersionID, &dst.PartIndex, &dst.SourceKey,
 		&dst.RelPath, &dst.FileSize, &dst.MtimeNS, &dst.ETag,
-		&dst.MediaRevision, &dst.JobsRevision, &dst.Fingerprint, &dst.Status, &dst.SidecarDigest,
+		&dst.MediaRevision, &dst.Fingerprint, &dst.Status, &dst.SidecarDigest,
 	)
 }
 
@@ -189,7 +180,7 @@ func scanExistingAssetSlice(rows pgx.Rows, limit int) (ExistingAssetPage, error)
 
 const existingAssetColumnsSQL = `a.id, COALESCE(v.item_id, 0), COALESCE(ps0.version_id, 0), COALESCE(ps0.part_index, 0), a.source_key,
 	       a.rel_path, a.file_size, a.mtime_ns, a.etag,
-	       a.media_revision, a.jobs_revision, a.fingerprint, a.status, a.sidecar_digest`
+	       a.media_revision, a.fingerprint, a.status, a.sidecar_digest`
 
 const existingAssetVersionJoinSQL = `
 	LEFT JOIN LATERAL (
@@ -559,40 +550,6 @@ func (r *PGRepository) upsertBatchInternal(
 		return nil, 0, err
 	}
 	return records, enqueued, nil
-}
-
-// MarkJobsSynced records that derived background jobs have been durably
-// registered for each asset revision in acks.
-func (r *PGRepository) MarkJobsSynced(ctx context.Context, libraryID int64, acks []JobSyncAck) error {
-	if r == nil || r.pool == nil {
-		return errors.New("ingest: nil pg pool")
-	}
-	if len(acks) == 0 {
-		return nil
-	}
-	sorted := make([]JobSyncAck, len(acks))
-	copy(sorted, acks)
-	slices.SortFunc(sorted, func(a, b JobSyncAck) int { return cmp.Compare(a.AssetID, b.AssetID) })
-	for start := 0; start < len(sorted); start += maxBulkUnnestRows {
-		chunk := sorted[start:min(start+maxBulkUnnestRows, len(sorted))]
-		assetIDs := make([]int64, len(chunk))
-		revs := make([]int32, len(chunk))
-		for i, a := range chunk {
-			assetIDs[i] = a.AssetID
-			revs[i] = a.MediaRevision
-		}
-		if _, err := r.pool.Exec(ctx, `
-			UPDATE media_assets AS a
-			SET jobs_revision = GREATEST(a.jobs_revision, u.rev),
-			    updated_at    = now()
-			FROM unnest($2::bigint[], $3::integer[]) AS u(asset_id, rev)
-			WHERE a.id = u.asset_id AND a.library_id = $1`,
-			libraryID, assetIDs, revs,
-		); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func markMissingAssetsTx(ctx context.Context, tx pgx.Tx, libraryID int64, relPaths []string) (int, []int64, error) {

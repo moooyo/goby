@@ -48,12 +48,13 @@ const (
 
 // Common job kinds across homogeneous goby nodes.
 const (
-	KindLibraryScan     = "library_scan"
-	KindSidecarImport   = "sidecar_import"
-	KindMetadataScrape  = "metadata_scrape"
-	KindSubtitleExtract = "subtitle_extract"
-	KindProbeMedia      = "probe_media"
-	KindMediaAnalysis   = "media_analysis"
+	KindLibraryScan      = "library_scan"
+	KindAssetLocalIngest = "asset_local_ingest"
+	KindSidecarImport    = "sidecar_import"
+	KindMetadataScrape   = "metadata_scrape"
+	KindSubtitleExtract  = "subtitle_extract"
+	KindProbeMedia       = "probe_media"
+	KindMediaAnalysis    = "media_analysis"
 )
 
 // Job represents one unit of work claimed via PostgreSQL FOR UPDATE SKIP LOCKED.
@@ -104,7 +105,7 @@ type PrunableQueue interface {
 	PruneFinished(ctx context.Context, olderThan time.Duration) (int64, error)
 }
 
-const defaultFinishedRetention = 24 * time.Hour
+const defaultFinishedRetention = time.Hour
 
 // shutdownReleaseTimeout bounds final Complete/Release calls during Runner.Stop.
 var shutdownReleaseTimeout = 5 * time.Second
@@ -131,7 +132,7 @@ type RunnerConfig struct {
 	FallbackInterval    time.Duration // Long safety fallback only; primary wake is Runner.Wake().
 	MaintenanceInterval time.Duration // Interval for the single maintenance loop; defaults to FallbackInterval.
 	RetryBaseDelay      time.Duration
-	FinishedRetention   time.Duration // Retention for done/failed jobs; defaults to 24h when 0, disabled when < 0.
+	FinishedRetention   time.Duration // Retention for done/failed jobs; defaults to 1h when 0, disabled when < 0.
 	Logger              *slog.Logger
 }
 

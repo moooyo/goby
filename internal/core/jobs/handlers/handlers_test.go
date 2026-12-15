@@ -3,15 +3,19 @@ package handlers
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/ingest"
 	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/core/media"
+	"github.com/moooyo/goby/internal/core/metadata"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/pg/pgtest"
+	"github.com/moooyo/goby/internal/platform/storage"
 )
 
 func TestSubtitleExtractHandlerSkipsEmptyPayload(t *testing.T) {
@@ -79,4 +83,138 @@ func TestSubtitleExtractHandlerSkipsEmptyPayload(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("job %d did not reach state %q in time", emptyID, jobs.StateDone)
+}
+
+type stubExtSubStore struct {
+	mu   sync.Mutex
+	subs map[int64][]media.ExternalSubtitleRecord
+}
+
+func (s *stubExtSubStore) ReplaceExternalSubtitles(_ context.Context, assetID int64, subs []media.ExternalSubtitleRecord) error {
+	s.mu.Lock()
+	if s.subs == nil {
+		s.subs = make(map[int64][]media.ExternalSubtitleRecord)
+	}
+	s.subs[assetID] = append([]media.ExternalSubtitleRecord(nil), subs...)
+	s.mu.Unlock()
+	return nil
+}
+
+func TestAssetLocalIngestCoalescesSubtitlesAndSidecarNFO(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	pool := pgtest.Open(t)
+	var libID, itemID int64
+	if err := pool.QueryRow(ctx, `INSERT INTO libraries (name, kind, storage_uri) VALUES ('LocalIngestLib', 'movie', 'file:///tmp/local') RETURNING id`).Scan(&libID); err != nil {
+		t.Fatalf("insert library: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `INSERT INTO catalog_items (library_id, kind, canonical_key, title, sort_title) VALUES ($1, 'movie', 'movie:arrival:2016', 'Arrival', 'arrival') RETURNING id`, libID).Scan(&itemID); err != nil {
+		t.Fatalf("insert item: %v", err)
+	}
+
+	mem := storage.NewMemoryBackend()
+	t0 := time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC).UnixNano()
+	_ = mem.Put("Arrival (2016)/Arrival.mkv", []byte("media-bytes"), t0, "")
+	_ = mem.Put("Arrival (2016)/Arrival.en.srt", []byte("1\n00:00:01,000 --> 00:00:02,000\nHello\n"), t0, "")
+	_ = mem.Put("Arrival (2016)/Arrival.nfo", []byte("<movie><title>Arrival Coalesced</title><year>2016</year><plot>First contact.</plot></movie>"), t0, "")
+
+	q := jobs.NewPGQueue(pool)
+	runner := jobs.NewRunner(q, jobs.RunnerConfig{
+		NodeID:              "test-node",
+		Concurrency:         1,
+		FallbackInterval:    10 * time.Millisecond,
+		MaintenanceInterval: time.Hour,
+		RetryBaseDelay:      time.Millisecond,
+	})
+
+	blobs := blob.NewMemoryStore()
+	metaSvc := metadata.NewService(metadata.NewPGRepository(pool), blobs)
+	subStore := &stubExtSubStore{}
+
+	var (
+		deltaMu sync.Mutex
+		deltas  []catalog.CatalogDelta
+	)
+	var targetCalls atomic.Int32
+
+	RegisterAll(Deps{
+		NodeID:                "test-node",
+		Runner:                runner,
+		Blobs:                 blobs,
+		Metadata:              metaSvc,
+		ExternalSubtitleStore: subStore,
+		Subtitles:             media.NewSubtitlePipeline(media.SubtitlePipelineConfig{Blobs: blobs}),
+		Notifier: catalog.CatalogNotifierFunc(func(_ context.Context, d catalog.CatalogDelta) {
+			deltaMu.Lock()
+			deltas = append(deltas, d)
+			deltaMu.Unlock()
+		}),
+		TargetResolver: func(_ context.Context, libraryID int64) (ingest.LibraryTarget, error) {
+			targetCalls.Add(1)
+			return ingest.LibraryTarget{LibraryID: libraryID, Kind: ingest.LibraryKindMovie, Backend: mem}, nil
+		},
+	})
+
+	runner.Start(ctx)
+	defer runner.Stop()
+
+	jobID, inserted, err := runner.Enqueue(ctx, jobs.EnqueueRequest{
+		Kind:        jobs.KindAssetLocalIngest,
+		ResourceKey: "asset:42:rev:1",
+		Payload: ingest.AssetLocalIngestPayload{
+			LibraryID:        libID,
+			AssetID:          42,
+			ItemID:           itemID,
+			RelPath:          "Arrival (2016)/Arrival.mkv",
+			MediaRevision:    1,
+			SidecarSubtitles: []string{"Arrival (2016)/Arrival.en.srt"},
+			SidecarItems: []ingest.MetadataImportPayload{{
+				LibraryID:         libID,
+				ItemID:            itemID,
+				CanonicalKey:      "movie:arrival:2016",
+				Kind:              ingest.ItemKindMovie,
+				RelPath:           "Arrival (2016)/Arrival.mkv",
+				SidecarMetadata:   []string{"Arrival (2016)/Arrival.nfo"},
+				SidecarHintsKnown: true,
+			}},
+		},
+		MaxAttempts: 1,
+	})
+	if err != nil || !inserted {
+		t.Fatalf("enqueue asset_local_ingest: inserted=%v err=%v", inserted, err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		list, err := q.ListRecent(ctx, 20, jobs.StateDone, jobs.KindAssetLocalIngest)
+		if err == nil {
+			for _, j := range list {
+				if j.ID == jobID {
+					if got := targetCalls.Load(); got != 1 {
+						t.Fatalf("TargetResolver calls = %d, want 1", got)
+					}
+					subStore.mu.Lock()
+					gotSubs := len(subStore.subs[42])
+					subStore.mu.Unlock()
+					if gotSubs != 1 {
+						t.Fatalf("extracted sidecar subtitles = %d, want 1", gotSubs)
+					}
+					stored, err := metaSvc.Get(ctx, itemID)
+					if err != nil || stored.Canonical.Title != "Arrival Coalesced" {
+						t.Fatalf("imported sidecar metadata = (%+v, %v), want Title='Arrival Coalesced'", stored, err)
+					}
+					deltaMu.Lock()
+					gotDeltas := len(deltas)
+					deltaMu.Unlock()
+					if gotDeltas != 1 {
+						t.Fatalf("CatalogDelta notifications = %d, want 1 consolidated notification", gotDeltas)
+					}
+					return
+				}
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("job %d did not reach state %q in time", jobID, jobs.StateDone)
 }

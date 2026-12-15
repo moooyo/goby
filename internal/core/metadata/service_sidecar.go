@@ -5,17 +5,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path"
-	"strings"
 
 	"github.com/moooyo/goby/internal/kernel/metacodec"
+	"github.com/moooyo/goby/internal/kernel/sidecar"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
-
-type sidecarMetadataCandidate struct {
-	relPath   string
-	codecName string
-}
 
 type sidecarArtworkSlot struct {
 	slot       string
@@ -145,40 +139,27 @@ func (s *Service) ImportSidecarWithHints(
 			}
 		}
 	} else {
-		dir := path.Dir(cleanPath)
-		if dir == "." {
-			dir = ""
-		}
-		ext := path.Ext(cleanPath)
-		stem := strings.TrimSuffix(cleanPath, ext)
-
-		metaCandidates := []sidecarMetadataCandidate{
-			{relPath: stem + ".nfo", codecName: "emby_nfo"},
-			{relPath: joinRel(dir, "movie.nfo"), codecName: "emby_nfo"},
-			{relPath: joinRel(dir, "tvshow.nfo"), codecName: "emby_nfo"},
-			{relPath: joinRel(dir, "season.nfo"), codecName: "emby_nfo"},
-		}
-
-		for _, cand := range metaCandidates {
-			exists, err := sidecarFileExists(ctx, backend, cand.relPath)
+		for _, candPath := range sidecar.MetadataCandidates(cleanPath) {
+			exists, err := sidecarFileExists(ctx, backend, candPath)
 			if err != nil {
 				return StoredMetadata{}, err
 			}
 			if !exists {
 				continue
 			}
-			codec, ok := s.registry.Get(cand.codecName)
+			codecName := sidecarCodecForPath(candPath)
+			codec, ok := s.registry.Get(codecName)
 			if !ok {
-				return StoredMetadata{}, fmt.Errorf("%w: %q", metacodec.ErrUnknownCodec, cand.codecName)
+				return StoredMetadata{}, fmt.Errorf("%w: %q", metacodec.ErrUnknownCodec, codecName)
 			}
-			rc, err := backend.OpenRange(ctx, cand.relPath, 0, 0)
+			rc, err := backend.OpenRange(ctx, candPath, 0, 0)
 			if err != nil {
-				return StoredMetadata{}, fmt.Errorf("metadata: open sidecar %q: %w", cand.relPath, err)
+				return StoredMetadata{}, fmt.Errorf("metadata: open sidecar %q: %w", candPath, err)
 			}
 			decoded, decErr := codec.Decode(rc)
 			_ = rc.Close()
 			if decErr != nil {
-				return StoredMetadata{}, fmt.Errorf("metadata: decode sidecar %q: %w", cand.relPath, decErr)
+				return StoredMetadata{}, fmt.Errorf("metadata: decode sidecar %q: %w", candPath, decErr)
 			}
 			incoming = decoded
 			foundMetadata = true
@@ -187,36 +168,12 @@ func (s *Service) ImportSidecarWithHints(
 
 		artworkSlots := []sidecarArtworkSlot{
 			{
-				slot: "poster",
-				candidates: []string{
-					stem + "-poster.jpg",
-					stem + "-poster.jpeg",
-					stem + "-poster.png",
-					stem + "-poster.webp",
-					joinRel(dir, "poster.jpg"),
-					joinRel(dir, "poster.jpeg"),
-					joinRel(dir, "poster.png"),
-					joinRel(dir, "poster.webp"),
-					joinRel(dir, "folder.jpg"),
-					joinRel(dir, "folder.png"),
-				},
+				slot:       sidecar.SlotPoster.Name(),
+				candidates: sidecar.PosterCandidates(cleanPath),
 			},
 			{
-				slot: "backdrop",
-				candidates: []string{
-					stem + "-backdrop.jpg",
-					stem + "-backdrop.jpeg",
-					stem + "-backdrop.png",
-					stem + "-backdrop.webp",
-					stem + "-fanart.jpg",
-					stem + "-fanart.png",
-					joinRel(dir, "backdrop.jpg"),
-					joinRel(dir, "backdrop.jpeg"),
-					joinRel(dir, "backdrop.png"),
-					joinRel(dir, "backdrop.webp"),
-					joinRel(dir, "fanart.jpg"),
-					joinRel(dir, "fanart.png"),
-				},
+				slot:       sidecar.SlotBackdrop.Name(),
+				candidates: sidecar.BackdropCandidates(cleanPath),
 			},
 		}
 

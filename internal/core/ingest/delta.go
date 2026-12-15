@@ -253,10 +253,6 @@ func (s *Scanner) reconcileRootDeltaMedia(
 	stats *ScanStats,
 	touchedItemIDs *touchedItemSet,
 ) error {
-	relocRepo, _ := s.repo.(RelocationRepository)
-	scopedRepo, _ := s.repo.(ScopedAssetRepository)
-	_, tracksJobs := s.repo.(JobSyncRepository)
-
 	partSidecars := newSidecarIndex()
 	for _, sc := range rootSidecars {
 		addBufferedSidecar(partSidecars, nil, sc)
@@ -276,23 +272,10 @@ func (s *Scanner) reconcileRootDeltaMedia(
 			return fmt.Errorf("ingest: load existing asset %q for library %d: %w", rel, target.LibraryID, err)
 		}
 		if hasPrev && isUnchangedMedia(prev, entry, s.cfg.MtimeTolerance) {
-			needsJobRecovery := s.queue != nil && tracksJobs && prev.JobsRevision < prev.MediaRevision
-			if !needsJobRecovery {
-				stats.UnchangedSkipped++
-				if s.queue != nil && !partSidecars.isEmpty() {
-					unchanged = append(unchanged, prev)
-				}
-				continue
+			stats.UnchangedSkipped++
+			if s.queue != nil && !partSidecars.isEmpty() {
+				unchanged = append(unchanged, prev)
 			}
-			nextRev := max(prev.MediaRevision+1, int32(1))
-			changedTasks = append(changedTasks, probeTask{
-				entry:        entry,
-				relPath:      rel,
-				nextRevision: nextRev,
-				fingerprint:  prev.Fingerprint,
-				existsAtPath: true,
-				existing:     prev,
-			})
 			continue
 		}
 		nextRev := int32(1)
@@ -315,8 +298,6 @@ func (s *Scanner) reconcileRootDeltaMedia(
 	}
 	if err := s.reconcileBatch(ctx, reconcilePlan{
 		target:          lt,
-		relocRepo:       relocRepo,
-		scopedRepo:      scopedRepo,
 		changedTasks:    changedTasks,
 		unchanged:       unchanged,
 		sidecars:        partSidecars,

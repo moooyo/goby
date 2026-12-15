@@ -2,15 +2,17 @@ package search
 
 import (
 	"bytes"
+	"encoding/binary"
 	"testing"
 )
 
 func TestWireFrameRoundTrip(t *testing.T) {
 	var buf bytes.Buffer
 	req := wireRequest{
-		Op:     "upsert_batch",
-		Seq:    42,
-		Commit: true,
+		Op:          opUpsertBatch,
+		Seq:         42,
+		Commit:      true,
+		WatermarkNS: 1_765_000_000_123_456_789,
 		Docs: []Document{
 			{
 				ItemID:         1001,
@@ -28,18 +30,40 @@ func TestWireFrameRoundTrip(t *testing.T) {
 	if err := writeFrame(&buf, req); err != nil {
 		t.Fatalf("writeFrame: %v", err)
 	}
+	raw := buf.Bytes()
+	if len(raw) < 14 {
+		t.Fatalf("frame too short: %d", len(raw))
+	}
+	frameLen := binary.BigEndian.Uint32(raw[:4])
+	if int(frameLen) != len(raw)-4 {
+		t.Fatalf("frameLen=%d != bodyLen=%d", frameLen, len(raw)-4)
+	}
+	if raw[4] != opUpsertBatch || binary.LittleEndian.Uint64(raw[5:13]) != 42 {
+		t.Fatalf("unexpected header: op=%d seq=%d", raw[4], binary.LittleEndian.Uint64(raw[5:13]))
+	}
 
-	// Verify response frame decoder handles valid JSON payload.
-	var respBuf bytes.Buffer
-	rawResp := `{"seq":42,"ok":true,"item_ids":[1001,1002]}`
-	respBuf.Write([]byte{0, 0, 0, byte(len(rawResp))})
-	respBuf.WriteString(rawResp)
-
-	got, err := readFrame(&respBuf)
+	// Verify binary response frame round-trip including stats + watermark + item_ids.
+	wantResp := wireResponse{
+		Seq:             42,
+		OK:              true,
+		SchemaVersion:   SchemaVersion,
+		DocCount:        99,
+		SegmentCount:    3,
+		SyncWatermarkNS: 1_765_000_000_123_456_789,
+		ItemIDs:         []int64{1001, 1002},
+	}
+	framedResp, err := encodeResponse(wantResp)
+	if err != nil {
+		t.Fatalf("encodeResponse: %v", err)
+	}
+	got, err := readFrame(bytes.NewReader(framedResp))
 	if err != nil {
 		t.Fatalf("readFrame: %v", err)
 	}
-	if !got.OK || got.Seq != 42 || len(got.ItemIDs) != 2 || got.ItemIDs[0] != 1001 || got.ItemIDs[1] != 1002 {
+	if !got.OK || got.Seq != 42 || got.SchemaVersion != SchemaVersion ||
+		got.DocCount != 99 || got.SegmentCount != 3 ||
+		got.SyncWatermarkNS != 1_765_000_000_123_456_789 ||
+		len(got.ItemIDs) != 2 || got.ItemIDs[0] != 1001 || got.ItemIDs[1] != 1002 {
 		t.Fatalf("unexpected decoded response: %+v", got)
 	}
 }
