@@ -229,16 +229,16 @@ func (s *Service) queryGridViaEngine(
 	if len(allowedLibs) == 0 {
 		return nil, 0, true, nil
 	}
+	allowedLibs = normalizeSortedUniqueIDs(allowedLibs)
 
 	var includeIDs *[]int64
 	var excludeIDs []int64
 
 	if filter.Watched != nil && access.UserID > 0 {
-		watchedIDs, err := store.FetchUserWatchedItemIDs(ctx, access.UserID, allowedLibs)
+		watchedIDs, err := s.loadUserStateIDSet(ctx, store, access.UserID, allowedLibs, userSetWatched)
 		if err != nil {
 			return nil, 0, false, err
 		}
-		watchedIDs = s.applyWriteThroughWatchedSet(access.UserID, watchedIDs)
 		if *filter.Watched {
 			cp := watchedIDs
 			includeIDs = &cp
@@ -248,21 +248,22 @@ func (s *Service) queryGridViaEngine(
 	}
 
 	if filter.Favorite != nil && access.UserID > 0 {
-		favIDs, err := store.FetchUserFavoriteItemIDs(ctx, access.UserID, allowedLibs)
+		favIDs, err := s.loadUserStateIDSet(ctx, store, access.UserID, allowedLibs, userSetFavorite)
 		if err != nil {
 			return nil, 0, false, err
 		}
-		favIDs = s.applyWriteThroughFavoriteSet(access.UserID, favIDs)
 		if *filter.Favorite {
 			if includeIDs != nil {
-				inter := intersectIDs(*includeIDs, favIDs)
+				inter := intersectSortedIDs(*includeIDs, favIDs)
 				includeIDs = &inter
 			} else {
 				cp := favIDs
 				includeIDs = &cp
 			}
-		} else {
-			excludeIDs = append(excludeIDs, favIDs...)
+		} else if len(excludeIDs) == 0 {
+			excludeIDs = favIDs
+		} else if len(favIDs) > 0 {
+			excludeIDs = unionSortedIDs(excludeIDs, favIDs)
 		}
 	}
 
@@ -360,20 +361,106 @@ func (s *Service) applyWriteThroughFavoriteSet(userID int64, base []int64) []int
 	return out
 }
 
-func intersectIDs(a, b []int64) []int64 {
+func (s *Service) loadUserStateIDSet(
+	ctx context.Context,
+	store SearchStore,
+	userID int64,
+	sortedLibs []int64,
+	kind userSetKind,
+) ([]int64, error) {
+	if userID <= 0 || len(sortedLibs) == 0 {
+		return nil, nil
+	}
+	loadFresh := func(work context.Context) ([]int64, error) {
+		var (
+			raw []int64
+			err error
+		)
+		if kind == userSetWatched {
+			raw, err = store.FetchUserWatchedItemIDs(work, userID, sortedLibs)
+			if err != nil {
+				return nil, err
+			}
+			raw = s.applyWriteThroughWatchedSet(userID, raw)
+		} else {
+			raw, err = store.FetchUserFavoriteItemIDs(work, userID, sortedLibs)
+			if err != nil {
+				return nil, err
+			}
+			raw = s.applyWriteThroughFavoriteSet(userID, raw)
+		}
+		return normalizeSortedUniqueIDs(raw), nil
+	}
+	if s.userSetCache == nil || s.userSetFlight == nil {
+		return loadFresh(ctx)
+	}
+	catGen := s.effectiveCatalogGenForLibs(sortedLibs)
+	psGen := s.currentPlaystateGen(userID)
+	key := userSetCacheKey{
+		userID:   userID,
+		kind:     kind,
+		libsHash: hashLibraryIDs(sortedLibs),
+	}
+	if cached, hit := s.userSetCache.Get(key, sortedLibs, catGen, psGen); hit {
+		return cached, nil
+	}
+	flightKey := userSetFlightKey{cacheKey: key, catGen: catGen, psGen: psGen}
+	ids, err, _ := s.userSetFlight.DoShared(ctx, flightKey, func(work context.Context) ([]int64, error) {
+		if cached, hit := s.userSetCache.Get(key, sortedLibs, catGen, psGen); hit {
+			return cached, nil
+		}
+		loaded, err := loadFresh(work)
+		if err != nil {
+			return nil, err
+		}
+		if s.effectiveCatalogGenForLibs(sortedLibs) == catGen && s.currentPlaystateGen(userID) == psGen {
+			s.userSetCache.Set(key, sortedLibs, catGen, psGen, loaded)
+		}
+		return loaded, nil
+	})
+	return ids, err
+}
+
+func intersectSortedIDs(a, b []int64) []int64 {
 	if len(a) == 0 || len(b) == 0 {
 		return nil
 	}
-	set := make(map[int64]struct{}, len(b))
-	for _, id := range b {
-		set[id] = struct{}{}
-	}
 	out := make([]int64, 0, min(len(a), len(b)))
-	for _, id := range a {
-		if _, ok := set[id]; ok {
-			out = append(out, id)
+	i, j := 0, 0
+	for i < len(a) && j < len(b) {
+		switch {
+		case a[i] < b[j]:
+			i++
+		case a[i] > b[j]:
+			j++
+		default:
+			out = append(out, a[i])
+			i++
+			j++
 		}
 	}
+	return out
+}
+
+func unionSortedIDs(a, b []int64) []int64 {
+	out := make([]int64, 0, len(a)+len(b))
+	i, j := 0, 0
+	for i < len(a) && j < len(b) {
+		switch {
+		case a[i] < b[j]:
+			out = append(out, a[i])
+			i++
+		case a[i] > b[j]:
+			out = append(out, b[j])
+			j++
+		default:
+			out = append(out, a[i])
+			i++
+			j++
+		}
+	}
+	out = append(out, a[i:]...)
+	out = append(out, b[j:]...)
 	return out
 }
 
@@ -478,8 +565,7 @@ func NewSearchSyncer(store SearchStore, engine SearchEngine, eventBus bus.Bus, c
 	return sy
 }
 
-// DetachEngine detaches the Tantivy engine (e.g. when goby-search fails to start)
-// so searches fall back cleanly to PostgreSQL.
+// DetachEngine detaches the Tantivy engine (e.g. when goby-search fails to start).
 func (sy *SearchSyncer) DetachEngine() {
 	if sy == nil {
 		return

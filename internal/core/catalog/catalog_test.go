@@ -659,7 +659,7 @@ func TestConcurrentShardedUserStateRace(t *testing.T) {
 }
 
 func TestSQLFallbackBlockedTagsCaseInsensitiveAndSingleSearchEngineContract(t *testing.T) {
-	// 1. Verify case-insensitive BlockedTags normalization and SQL predicate generation on library browse.
+	// 1. Verify case-insensitive BlockedTags normalization and SQL predicate generation on Home Latest.
 	norm := normalizeBlockedTagsLower([]string{"NSFW", " Spoiler ", "nsfw", ""})
 	if len(norm) != 2 || norm[0] != "nsfw" || norm[1] != "spoiler" {
 		t.Fatalf("normalizeBlockedTagsLower = %v, want [nsfw spoiler]", norm)
@@ -670,13 +670,13 @@ func TestSQLFallbackBlockedTagsCaseInsensitiveAndSingleSearchEngineContract(t *t
 		AllLibraries: true,
 		BlockedTags:  []string{"NSFW", "Adult"},
 	}
-	sqlText, args := buildLibraryFallbackQuery(access, 1, KindMovie, SortBySortTitle, false, 0, 2)
+	sqlText, args := buildHomeLatestQuery(access, []int64{1}, 2)
 
 	if strings.Contains(sqlText, "unnest(cm.tags)") {
-		t.Fatalf("library browse SQL must use native GIN overlap instead of unnest(cm.tags):\n%s", sqlText)
+		t.Fatalf("home latest SQL must use array overlap instead of unnest(cm.tags):\n%s", sqlText)
 	}
 	if !strings.Contains(sqlText, "(cm.tags IS NULL OR NOT (cm.tags && ") {
-		t.Fatalf("library browse SQL missing native GIN BlockedTags predicate:\n%s", sqlText)
+		t.Fatalf("home latest SQL missing BlockedTags predicate:\n%s", sqlText)
 	}
 	foundLowerBlockedArg := false
 	for _, a := range args {
@@ -688,27 +688,28 @@ func TestSQLFallbackBlockedTagsCaseInsensitiveAndSingleSearchEngineContract(t *t
 		t.Fatalf("expected lowercased blocked tags arg [nsfw adult], got args=%#v", args)
 	}
 
-	// 2. Single search engine contract: PGRepository does NOT implement SearchFallbackRepository
-	//    and returns ErrSearchUnavailable for static multi-facet QueryLongTail when Tantivy is not ready.
+	// 2. Unified Tantivy search & grid contract: PGRepository does NOT implement
+	//    SearchFallbackRepository, GridFallbackRepository, or LongTailCapableRepository,
+	//    and returns ErrSearchUnavailable for Search/BrowseLibrary/QueryLongTail without Tantivy.
 	var pgRepo any = &PGRepository{}
 	if _, ok := pgRepo.(SearchFallbackRepository); ok {
 		t.Fatal("PGRepository must not implement retired SearchFallbackRepository")
 	}
-	for _, tc := range []struct {
-		name   string
-		filter LongTailFilter
-	}{
-		{"genres", LongTailFilter{Genres: []string{"Sci-Fi"}}},
-		{"tags", LongTailFilter{Tags: []string{"4K"}}},
-		{"entity", LongTailFilter{EntityID: 12}},
-		{"years", LongTailFilter{Years: []int16{2024}}},
-		{"codec", LongTailFilter{Codec: "hevc"}},
-		{"min_height", LongTailFilter{MinHeight: 1080}},
-		{"name_starts_with", LongTailFilter{NameStartsWith: "A"}},
-	} {
-		if !HasStaticFacet(tc.filter) {
-			t.Fatalf("HasStaticFacet(%s) = false, want true", tc.name)
-		}
+	if _, ok := pgRepo.(GridFallbackRepository); ok {
+		t.Fatal("PGRepository must not implement retired GridFallbackRepository")
+	}
+	if _, ok := pgRepo.(LongTailCapableRepository); ok {
+		t.Fatal("PGRepository must not implement LongTailCapableRepository")
+	}
+	pgOnlySvc := NewService(NewIndex(DefaultIndexConfig()), &PGRepository{})
+	if pgOnlySvc.SupportsLongTail() {
+		t.Fatal("expected SupportsLongTail()=false on PGRepository without Tantivy attached")
+	}
+	if _, _, err := pgOnlySvc.BrowseLibrary(context.Background(), access, 1, KindMovie, SortBySortTitle, false, 0, 10); !errors.Is(err, ErrSearchUnavailable) {
+		t.Fatalf("BrowseLibrary without Tantivy: got %v, want ErrSearchUnavailable", err)
+	}
+	if _, _, err := pgOnlySvc.QueryLongTail(context.Background(), access, LongTailFilter{LibraryIDs: []int64{1}, Limit: 10}); !errors.Is(err, ErrSearchUnavailable) {
+		t.Fatalf("QueryLongTail without Tantivy: got %v, want ErrSearchUnavailable", err)
 	}
 
 	// 3. In-memory unit-test repo implementing SearchFallbackRepository continues to work cleanly.
@@ -754,8 +755,6 @@ func TestSQLFallbackBlockedTagsCaseInsensitiveAndSingleSearchEngineContract(t *t
 
 func TestAllSQLQueriesUsePlayableSegmentsSummary(t *testing.T) {
 	maxRating := int16(13)
-	watchedTrue := true
-	favTrue := true
 	acc := UserAccess{
 		UserID:            7,
 		AllLibraries:      true,
@@ -763,31 +762,15 @@ func TestAllSQLQueriesUsePlayableSegmentsSummary(t *testing.T) {
 		BlockedTags:       []string{" NSFW ", "Adult"},
 	}
 
-	libSQL, _ := buildLibraryFallbackQuery(acc, 1, KindMovie, SortBySortTitle, false, 0, 50)
 	resumeSQL, _ := buildHomeResumeQuery(acc, []int64{1, 2}, 20)
 	latestSQL, _ := buildHomeLatestQuery(acc, []int64{1, 2}, 20)
 	nextUpSQL, _ := buildHomeNextUpQuery(acc, []int64{1, 2}, 20)
-	longTailSQL, _, ok := buildLongTailQuery(acc, LongTailFilter{
-		LibraryIDs: []int64{1, 2},
-		Kinds:      []ItemKind{KindEpisode, KindMovie},
-		Watched:    &watchedTrue,
-		Favorite:   &favTrue,
-		SortBy:     SortByPremiereDate,
-		Desc:       true,
-		Offset:     0,
-		Limit:      25,
-	})
-	if !ok {
-		t.Fatalf("buildLongTailQuery unexpectedly returned ok=false")
-	}
 	drillSQL, _ := buildSeriesChildrenQuery(acc, 1, 100, KindEpisode, true)
 
 	queries := map[string]string{
-		"QueryLibraryFallback":         libSQL,
 		"queryHomeResume":              resumeSQL,
 		"queryHomeLatest":              latestSQL,
 		"queryHomeNextUp":              nextUpSQL,
-		"QueryLongTail":                longTailSQL,
 		"QuerySeriesDrillDownFallback": drillSQL,
 		"loadItemSummaryRaw":           buildItemSummaryRawSQL(true),
 	}
@@ -800,7 +783,8 @@ func TestAllSQLQueriesUsePlayableSegmentsSummary(t *testing.T) {
 		}
 	}
 
-	// Verify squashed 0001_baseline.sql defines playable-segments view/index and clean-room invariants.
+	// Verify squashed 0001_baseline.sql defines playable-segments view/index and clean-room invariants,
+	// and omits retired PG grid sort indexes and dead catalog_metadata GIN indexes.
 	migPath := filepath.Join("..", "..", "platform", "pg", "migrations", "0001_baseline.sql")
 	migBytes, err := os.ReadFile(migPath)
 	if err != nil {
@@ -810,12 +794,28 @@ func TestAllSQLQueriesUsePlayableSegmentsSummary(t *testing.T) {
 	for _, must := range []string{
 		"CREATE OR REPLACE VIEW v_version_playable_summary",
 		"playable_segments_version_part_idx",
+		"catalog_items_lib_added_active_idx",
 	} {
 		if !strings.Contains(migSQL, must) {
 			t.Errorf("baseline migration missing required clause %q", must)
 		}
 	}
-	for _, forbidden := range []string{"ticks", "EnableAllFolders", "is_hidden", "notification_journal_state", "auth_epoch", "catalog_epoch", "UNLOGGED"} {
+	for _, forbidden := range []string{
+		"ticks",
+		"EnableAllFolders",
+		"is_hidden",
+		"notification_journal_state",
+		"auth_epoch",
+		"catalog_epoch",
+		"UNLOGGED",
+		"catalog_items_lib_sort_active_idx",
+		"catalog_items_lib_kind_sort_active_idx",
+		"catalog_items_lib_added_all_active_idx",
+		"catalog_items_lib_premiere_year_idx",
+		"catalog_items_lib_rating_active_idx",
+		"catalog_metadata_genres_gin_idx",
+		"catalog_metadata_tags_gin_idx",
+	} {
 		if strings.Contains(migSQL, forbidden) {
 			t.Errorf("baseline migration contains forbidden clean-room token %q", forbidden)
 		}
@@ -824,7 +824,6 @@ func TestAllSQLQueriesUsePlayableSegmentsSummary(t *testing.T) {
 
 func TestWave3NativeGINTagsSoftDeleteAndContainerRollups(t *testing.T) {
 	maxRating := int16(13)
-	watchedTrue := true
 	acc := UserAccess{
 		UserID:            7,
 		AllLibraries:      true,
@@ -832,57 +831,44 @@ func TestWave3NativeGINTagsSoftDeleteAndContainerRollups(t *testing.T) {
 		BlockedTags:       []string{"NSFW", "Spoiler"},
 	}
 
-	libSQL, _ := buildLibraryFallbackQuery(acc, 1, KindSeries, SortBySortTitle, false, 0, 25)
 	resumeSQL, _ := buildHomeResumeQuery(acc, []int64{1}, 10)
 	latestSQL, _ := buildHomeLatestQuery(acc, []int64{1}, 10)
 	nextUpSQL, _ := buildHomeNextUpQuery(acc, []int64{1}, 10)
-	longTailSQL, _, ok := buildLongTailQuery(acc, LongTailFilter{
-		LibraryIDs: []int64{1},
-		Watched:    &watchedTrue,
-		Limit:      25,
-	})
-	if !ok {
-		t.Fatalf("buildLongTailQuery returned ok=false")
-	}
 	drillSQL, _ := buildSeriesChildrenQuery(acc, 1, 100, KindSeason, false)
 	itemSQL := buildItemSummaryRawSQL(true)
 	itemNoUserSQL := buildItemSummaryRawSQL(false)
 
 	allQueries := map[string]string{
-		"QueryLibraryFallback":         libSQL,
 		"queryHomeResume":              resumeSQL,
 		"queryHomeLatest":              latestSQL,
 		"queryHomeNextUp":              nextUpSQL,
-		"QueryLongTail":                longTailSQL,
 		"QuerySeriesDrillDownFallback": drillSQL,
 		"QueryItemSummaryFallback":     itemSQL,
 	}
 
-	// 1. Every catalog query must filter soft-deleted items and never bypass GIN with unnest(cm.tags).
+	// 1. Every catalog query must filter soft-deleted items and avoid unnest(cm.tags).
 	for name, q := range allQueries {
 		if !strings.Contains(q, "ci.deleted_at IS NULL") {
 			t.Errorf("%s SQL missing soft-delete predicate ci.deleted_at IS NULL:\n%s", name, q)
 		}
 		if strings.Contains(q, "unnest(cm.tags)") || strings.Contains(q, "unnest(sm.tags)") {
-			t.Errorf("%s SQL still uses GIN-bypassing unnest on tags:\n%s", name, q)
+			t.Errorf("%s SQL still uses unnest on tags:\n%s", name, q)
 		}
 	}
 
-	// 2. Native GIN && operator (zero COALESCE wrapper) for blocked tags.
+	// 2. Native array overlap && operator (zero COALESCE wrapper) for blocked tags.
 	for name, q := range map[string]string{
-		"QueryLibraryFallback":         libSQL,
 		"queryHomeResume":              resumeSQL,
 		"queryHomeLatest":              latestSQL,
 		"queryHomeNextUp":              nextUpSQL,
-		"QueryLongTail":                longTailSQL,
 		"QuerySeriesDrillDownFallback": drillSQL,
 	} {
 		if !strings.Contains(q, "(cm.tags IS NULL OR NOT (cm.tags && ") {
-			t.Errorf("%s SQL missing native GIN blocked-tags predicate:\n%s", name, q)
+			t.Errorf("%s SQL missing blocked-tags overlap predicate:\n%s", name, q)
 		}
 	}
 	if !strings.Contains(nextUpSQL, "(sm.tags IS NULL OR NOT (sm.tags && ") {
-		t.Errorf("queryHomeNextUp SQL missing native GIN series blocked-tags predicate:\n%s", nextUpSQL)
+		t.Errorf("queryHomeNextUp SQL missing series blocked-tags overlap predicate:\n%s", nextUpSQL)
 	}
 	for _, must := range []string{
 		"WITH last_watched AS (",
@@ -910,7 +896,6 @@ func TestWave3NativeGINTagsSoftDeleteAndContainerRollups(t *testing.T) {
 	// 3. Decoupled sparse container rollup hydration (container_item_counts + user_container_state)
 	// keyed by l.default_ordering_scheme when UserID > 0, omitted when UserID == 0.
 	for name, q := range map[string]string{
-		"QueryLibraryFallback":         libSQL,
 		"queryHomeLatest":              latestSQL,
 		"QuerySeriesDrillDownFallback": drillSQL,
 		"QueryItemSummaryFallback":     itemSQL,
@@ -927,9 +912,9 @@ func TestWave3NativeGINTagsSoftDeleteAndContainerRollups(t *testing.T) {
 	}
 
 	anonAcc := UserAccess{UserID: 0, AllLibraries: true}
-	anonLibSQL, _ := buildLibraryFallbackQuery(anonAcc, 1, KindSeries, SortBySortTitle, false, 0, 10)
-	if strings.Contains(anonLibSQL, "user_container_state") {
-		t.Errorf("anonymous QueryLibraryFallback should omit user_container_state join:\n%s", anonLibSQL)
+	anonLatestSQL, _ := buildHomeLatestQuery(anonAcc, []int64{1}, 10)
+	if strings.Contains(anonLatestSQL, "user_container_state") {
+		t.Errorf("anonymous queryHomeLatest should omit user_container_state join:\n%s", anonLatestSQL)
 	}
 	if strings.Contains(itemNoUserSQL, "user_container_state") {
 		t.Errorf("anonymous QueryItemSummaryFallback should omit user_container_state join:\n%s", itemNoUserSQL)
@@ -1360,88 +1345,6 @@ func TestServicePGDirectSingleSourceOfTruth(t *testing.T) {
 	}
 }
 
-func TestBuildLongTailQueryUnfilteredUsesO1CountsAndDirectIndexScan(t *testing.T) {
-	// 1. Single library + single kind, no facets/access filters -> O(1) library_item_counts,
-	//    scalar library_id/kind equality, and NO doubly-referenced matched CTE.
-	acc1 := UserAccess{UserID: 7, AllowedLibraries: map[int64]struct{}{1: {}}}
-	sql1, _, ok := buildLongTailQuery(acc1, LongTailFilter{
-		Kinds:  []ItemKind{KindMovie},
-		SortBy: SortBySortTitle,
-		Offset: 5000,
-		Limit:  50,
-	})
-	if !ok {
-		t.Fatal("expected buildLongTailQuery(single lib) ok=true")
-	}
-	if strings.Contains(sql1, "WITH matched AS") {
-		t.Fatalf("unfiltered QueryLongTail must not materialize doubly-referenced matched CTE:\n%s", sql1)
-	}
-	if !strings.Contains(sql1, "FROM library_item_counts") {
-		t.Fatalf("unfiltered QueryLongTail must use O(1) library_item_counts:\n%s", sql1)
-	}
-	if !strings.Contains(sql1, "ci.library_id = $2") || !strings.Contains(sql1, "ci.kind = $3") {
-		t.Fatalf("expected scalar library_id/kind equality for partial index matching:\n%s", sql1)
-	}
-
-	// 2. AllLibraries + single kind, no facets -> O(1) SUM(item_count) and direct page scan.
-	accAll := UserAccess{UserID: 7, AllLibraries: true}
-	sqlAll, _, ok := buildLongTailQuery(accAll, LongTailFilter{
-		Kinds:  []ItemKind{KindMovie},
-		SortBy: SortBySortTitle,
-		Offset: 25000,
-		Limit:  50,
-	})
-	if !ok || strings.Contains(sqlAll, "WITH matched AS") || !strings.Contains(sqlAll, "SUM(item_count) FROM library_item_counts") {
-		t.Fatalf("expected O(1) SUM(item_count) direct scan for AllLibraries browse:\n%s", sqlAll)
-	}
-
-	// 3. Unwatched filter uses O(1) library_item_counts minus watched count + NOT EXISTS anti-join.
-	watchedFalse := false
-	sqlUnwatched, unwArgs, ok := buildLongTailQuery(acc1, LongTailFilter{
-		Kinds:   []ItemKind{KindMovie},
-		Watched: &watchedFalse,
-		Limit:   50,
-	})
-	if !ok || strings.Contains(sqlUnwatched, "WITH matched AS") || !strings.Contains(sqlUnwatched, "library_item_counts") || !strings.Contains(sqlUnwatched, "AND NOT EXISTS") {
-		t.Fatalf("expected O(LIMIT) unwatched anti-join fastpath:\n%s", sqlUnwatched)
-	}
-	for i := 1; i <= len(unwArgs); i++ {
-		if !strings.Contains(sqlUnwatched, fmt.Sprintf("$%d", i)) {
-			t.Fatalf("unused arg $%d in unwatched SQL:\n%s", i, sqlUnwatched)
-		}
-	}
-
-	// 4. Favorite filter uses filtered matched CTE on user_item_state.
-	favTrue := true
-	sqlFav, favArgs, ok := buildLongTailQuery(acc1, LongTailFilter{
-		Kinds:    []ItemKind{KindMovie},
-		Favorite: &favTrue,
-		Limit:    50,
-	})
-	if !ok || !strings.Contains(sqlFav, "WITH matched AS") || !strings.Contains(sqlFav, "uis.favorite") {
-		t.Fatalf("expected favorite matched CTE:\n%s", sqlFav)
-	}
-	for i := 1; i <= len(favArgs); i++ {
-		if !strings.Contains(sqlFav, fmt.Sprintf("$%d", i)) {
-			t.Fatalf("unused arg $%d in favorite SQL:\n%s", i, sqlFav)
-		}
-	}
-}
-
-func TestBuildLibraryFallbackOuterRowNumber(t *testing.T) {
-	acc := UserAccess{UserID: 7, AllowedLibraries: map[int64]struct{}{1: {}}}
-
-	// Standard fallback query should compute ROW_NUMBER() outside LIMIT/OFFSET via page_ids
-	// and must not reference retired library_grid_versions.
-	stdSQL, _ := buildLibraryFallbackQuery(acc, 1, KindMovie, SortBySortTitle, false, 25000, 50)
-	if !strings.Contains(stdSQL, "page_ids AS (") || !strings.Contains(stdSQL, "ROW_NUMBER() OVER () AS rn") {
-		t.Fatalf("expected page_ids + outer ROW_NUMBER() in standard library fallback SQL:\n%s", stdSQL)
-	}
-	if strings.Contains(stdSQL, "library_grid_versions") {
-		t.Fatalf("library fallback SQL must not reference retired library_grid_versions:\n%s", stdSQL)
-	}
-}
-
 func TestBuildHomeResumeQueryStreamsOrderedPrefixWithoutDuplicatePKLookup(t *testing.T) {
 	acc := UserAccess{UserID: 7, AllowedLibraries: map[int64]struct{}{1: {}}}
 	sqlText, args := buildHomeResumeQuery(acc, []int64{1}, 20)
@@ -1742,7 +1645,7 @@ type pgDirectWithSearchStore struct {
 	*stubSearchStore
 }
 
-func TestQueryLongTailRoutesPureUserStateDirectlyToPG(t *testing.T) {
+func TestQueryLongTailAndBrowseRouteAllGridsThroughTantivy(t *testing.T) {
 	base := newMemRepo()
 	base.setLibrary(LibraryView{ID: 1, Name: "Movies", Kind: LibraryKindMovie, ItemCount: 1}, []ItemSummary{
 		{ID: 101, LibraryID: 1, Kind: KindMovie, Title: "Dune", SortTitle: "dune"},
@@ -1760,7 +1663,11 @@ func TestQueryLongTailRoutesPureUserStateDirectlyToPG(t *testing.T) {
 	boolFalse := false
 	boolTrue := true
 
-	// Pure Watched=false grid must route directly to PG17 (0 Tantivy QueryGrid calls).
+	// 1. Unfiltered BrowseLibrary routes through Tantivy.
+	if _, _, err := svc.BrowseLibrary(ctx, acc, 1, KindMovie, SortBySortTitle, false, 0, 20); err != nil {
+		t.Fatalf("BrowseLibrary: %v", err)
+	}
+	// 2. Pure Watched=false grid routes through Tantivy.
 	if _, _, err := svc.QueryLongTail(ctx, acc, LongTailFilter{
 		LibraryIDs: []int64{1},
 		Watched:    &boolFalse,
@@ -1768,7 +1675,7 @@ func TestQueryLongTailRoutesPureUserStateDirectlyToPG(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("pure Watched=false QueryLongTail: %v", err)
 	}
-	// Pure Favorite=true grid must also route directly to PG17.
+	// 3. Pure Favorite=true grid routes through Tantivy.
 	if _, _, err := svc.QueryLongTail(ctx, acc, LongTailFilter{
 		LibraryIDs: []int64{1},
 		Favorite:   &boolTrue,
@@ -1776,11 +1683,7 @@ func TestQueryLongTailRoutesPureUserStateDirectlyToPG(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("pure Favorite=true QueryLongTail: %v", err)
 	}
-	if eng.gridCalls != 0 {
-		t.Fatalf("expected 0 Tantivy QueryGrid calls for pure user-state grids, got %d", eng.gridCalls)
-	}
-
-	// Multi-facet Genre + Watched=false grid must route through Tantivy.
+	// 4. Multi-facet Genre + Watched=false grid routes through Tantivy.
 	if _, _, err := svc.QueryLongTail(ctx, acc, LongTailFilter{
 		LibraryIDs: []int64{1},
 		Genres:     []string{"sci-fi"},
@@ -1789,119 +1692,22 @@ func TestQueryLongTailRoutesPureUserStateDirectlyToPG(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("multi-facet QueryLongTail: %v", err)
 	}
-	if eng.gridCalls != 1 {
-		t.Fatalf("expected 1 Tantivy QueryGrid call for multi-facet grid, got %d", eng.gridCalls)
+	if eng.gridCalls != 4 {
+		t.Fatalf("expected 4 Tantivy QueryGrid calls across all grid shapes, got %d", eng.gridCalls)
+	}
+
+	// 5. While Tantivy is rebuilding/not ready, BrowseLibrary and QueryLongTail fail fast.
+	eng.ready = false
+	if _, _, err := svc.BrowseLibrary(ctx, acc, 1, KindMovie, SortBySortTitle, false, 0, 20); !errors.Is(err, ErrSearchUnavailable) {
+		t.Fatalf("BrowseLibrary while not ready: got %v, want ErrSearchUnavailable", err)
+	}
+	if _, _, err := svc.QueryLongTail(ctx, acc, LongTailFilter{LibraryIDs: []int64{1}, Watched: &boolFalse, Limit: 20}); !errors.Is(err, ErrSearchUnavailable) {
+		t.Fatalf("QueryLongTail while not ready: got %v, want ErrSearchUnavailable", err)
 	}
 }
 
-
-func TestPGSearchParityWatchedContainersAndCommunityRatingSentinel(t *testing.T) {
-	acc := UserAccess{UserID: 42, AllowedLibraries: map[int64]struct{}{1: {}}}
-	watchedTrue := true
-	watchedFalse := false
-
-	checkAllArgsUsed := func(name, sqlText string, args []any) {
-		t.Helper()
-		for i := 1; i <= len(args); i++ {
-			if !strings.Contains(sqlText, fmt.Sprintf("$%d", i)) {
-				t.Fatalf("%s: unused arg $%d in SQL:\n%s", name, i, sqlText)
-			}
-		}
-	}
-
-	// 1. Fast-path Watched=true must union user_item_state and fully-watched containers.
-	sqlFastWatched, argsFastWatched, ok := buildLongTailQuery(acc, LongTailFilter{
-		Kinds:   []ItemKind{KindSeries},
-		Watched: &watchedTrue,
-		Limit:   25,
-	})
-	if !ok {
-		t.Fatal("expected fast-path Watched=true ok=true")
-	}
-	checkAllArgsUsed("fast-watched", sqlFastWatched, argsFastWatched)
-	for _, must := range []string{
-		"FROM user_item_state uis",
-		"UNION",
-		"FROM user_container_state ucs",
-		"JOIN container_item_counts cic",
-		"l.default_ordering_scheme",
-		"cic.total_count > 0",
-		"ucs.watched_count >= cic.total_count",
-	} {
-		if !strings.Contains(sqlFastWatched, must) {
-			t.Errorf("fast-path Watched=true SQL missing %q:\n%s", must, sqlFastWatched)
-		}
-	}
-
-	// 2. Fast-path Watched=false must subtract UNION watched count and anti-join both tables.
-	sqlFastUnwatched, argsFastUnwatched, ok := buildLongTailQuery(acc, LongTailFilter{
-		Kinds:   []ItemKind{KindSeries},
-		Watched: &watchedFalse,
-		Limit:   25,
-	})
-	if !ok {
-		t.Fatal("expected fast-path Watched=false ok=true")
-	}
-	checkAllArgsUsed("fast-unwatched", sqlFastUnwatched, argsFastUnwatched)
-	for _, must := range []string{
-		"library_item_counts",
-		"UNION",
-		"AND NOT EXISTS (SELECT 1 FROM user_item_state uis",
-		"FROM user_container_state ucs",
-		"JOIN container_item_counts cic",
-		"ucs.watched_count >= cic.total_count",
-	} {
-		if !strings.Contains(sqlFastUnwatched, must) {
-			t.Errorf("fast-path Watched=false SQL missing %q:\n%s", must, sqlFastUnwatched)
-		}
-	}
-
-	// 3. Access-filtered Watched=true uses (EXISTS(uis) OR EXISTS(ucs+cic)).
-	accBlocked := UserAccess{UserID: 42, AllowedLibraries: map[int64]struct{}{1: {}}, BlockedTags: []string{"nsfw"}}
-	sqlMultiWatched, argsMultiWatched, ok := buildLongTailQuery(accBlocked, LongTailFilter{
-		Kinds:   []ItemKind{KindSeries},
-		Watched: &watchedTrue,
-		Limit:   25,
-	})
-	if !ok {
-		t.Fatal("expected access-filtered Watched=true ok=true")
-	}
-	checkAllArgsUsed("blocked-watched", sqlMultiWatched, argsMultiWatched)
-	for _, must := range []string{
-		"(EXISTS (SELECT 1 FROM user_item_state uis",
-		"OR EXISTS (",
-		"FROM user_container_state ucs",
-		"JOIN container_item_counts cic",
-		"ucs.watched_count >= cic.total_count",
-	} {
-		if !strings.Contains(sqlMultiWatched, must) {
-			t.Errorf("access-filtered Watched=true SQL missing %q:\n%s", must, sqlMultiWatched)
-		}
-	}
-
-	// 4. Access-filtered Watched=false uses exact negation (NOT EXISTS(uis) AND NOT EXISTS(ucs+cic)).
-	sqlMultiUnwatched, argsMultiUnwatched, ok := buildLongTailQuery(accBlocked, LongTailFilter{
-		Kinds:   []ItemKind{KindSeries},
-		Watched: &watchedFalse,
-		Limit:   25,
-	})
-	if !ok {
-		t.Fatal("expected access-filtered Watched=false ok=true")
-	}
-	checkAllArgsUsed("blocked-unwatched", sqlMultiUnwatched, argsMultiUnwatched)
-	for _, must := range []string{
-		"(NOT EXISTS (SELECT 1 FROM user_item_state uis",
-		"AND NOT EXISTS (",
-		"FROM user_container_state ucs",
-		"JOIN container_item_counts cic",
-		"ucs.watched_count >= cic.total_count",
-	} {
-		if !strings.Contains(sqlMultiUnwatched, must) {
-			t.Errorf("access-filtered Watched=false SQL missing %q:\n%s", must, sqlMultiUnwatched)
-		}
-	}
-
-	// 5. Tantivy document SQL must emit -1::real sentinel for NULL community_rating so ASC NULLS LAST works.
+func TestTantivyCommunityRatingNullSentinelSQL(t *testing.T) {
+	// Tantivy document SQL must emit -1::real sentinel for NULL community_rating so ASC NULLS LAST works.
 	if !strings.Contains(searchDocSelectColsSQL, "COALESCE(ci.community_rating, -1)::real") {
 		t.Fatalf("searchDocSelectColsSQL must use -1::real NULL sentinel for community_rating:\n%s", searchDocSelectColsSQL)
 	}

@@ -61,7 +61,7 @@ PostgreSQL is the commit point. The [baseline schema](../../internal/platform/pg
 
 ### Catalog reads and search visibility
 
-A catalog mutation invalidates affected item details, navigation and home caches immediately without waiting for Tantivy, and notifies the [catalog search engine](../../internal/core/catalog/search_engine.go) to re-index changed item IDs from committed PostgreSQL rows. Tantivy is a derived read projection, never the authority for user entitlements or watch state. Library access and per-user overlays apply at query time. Deleting the local Tantivy directory triggers an automatic full rebuild on startup.
+A catalog mutation invalidates affected item details, navigation, home and user-state ID-set caches immediately without waiting for Tantivy, and notifies the [catalog search engine](../../internal/core/catalog/search_engine.go) to re-index changed item IDs from committed PostgreSQL rows. Tantivy (`goby-search`) is the sole production read engine for full-text search and all catalog grids (unfiltered, multi-facet, and watched/favorite grids via generation-fenced cached sparse user ID sets); PostgreSQL 17 serves Home shelves (`Resume`, `NextUp`, `Latest`), item details, and series/album drill-downs directly. Tantivy is a derived read projection, never the authority for user entitlements or watch state. Library access and per-user overlays apply at query time. Deleting the local Tantivy directory triggers an automatic full rebuild on startup; search and grid endpoints fail fast with `ErrSearchUnavailable` while rebuilding, while Home and detail reads remain available.
 
 ### Identity and policy
 

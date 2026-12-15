@@ -36,29 +36,40 @@ func (s *Service) BrowseLibrary(
 		return nil, 0, ErrNotFound
 	}
 
-	if s.searchEngine != nil && s.searchEngine.Ready() {
+	if s.searchEngine != nil {
+		if !s.searchEngine.Ready() {
+			return nil, 0, ErrSearchUnavailable
+		}
 		var kinds []ItemKind
 		if kind != "" {
 			kinds = []ItemKind{kind}
 		}
-		if items, total, used, err := s.queryGridViaEngine(ctx, access, LongTailFilter{
+		items, total, used, err := s.queryGridViaEngine(ctx, access, LongTailFilter{
 			LibraryIDs: []int64{libraryID},
 			Kinds:      kinds,
 			SortBy:     sortBy,
 			Desc:       desc,
 			Offset:     offset,
 			Limit:      limit,
-		}); err == nil && used {
+		})
+		if err != nil {
+			return nil, 0, err
+		}
+		if used {
 			return items, total, nil
 		}
+		return nil, 0, ErrSearchUnavailable
 	}
 
-	items, total, err := s.repo.QueryLibraryFallback(ctx, access, libraryID, kind, sortBy, desc, offset, limit)
-	if err != nil {
-		return nil, 0, err
+	if fbRepo, ok := s.repo.(GridFallbackRepository); ok {
+		items, total, err := fbRepo.QueryLibraryFallback(ctx, access, libraryID, kind, sortBy, desc, offset, limit)
+		if err != nil {
+			return nil, 0, err
+		}
+		s.overlayWriteThroughList(access.UserID, items)
+		return items, total, nil
 	}
-	s.overlayWriteThroughList(access.UserID, items)
-	return items, total, nil
+	return nil, 0, ErrSearchUnavailable
 }
 
 // SeriesDrillDown returns the seasons of seriesID (when seasonID == 0) or the episodes
@@ -473,65 +484,35 @@ func (s *Service) SupportsLongTail() bool {
 	return false
 }
 
-// HasStaticFacet reports whether f carries any static multi-facet predicate
-// (genres, tags, entity, codec, resolution, year, or title prefix) that belongs
-// exclusively to Tantivy rather than PostgreSQL.
-func HasStaticFacet(f LongTailFilter) bool {
-	return len(f.Genres) > 0 ||
-		len(f.Tags) > 0 ||
-		f.EntityID != 0 ||
-		f.Codec != "" ||
-		f.MinHeight > 0 ||
-		f.MaxHeight > 0 ||
-		len(f.Years) > 0 ||
-		f.YearMin != nil ||
-		f.YearMax != nil ||
-		strings.TrimSpace(f.NameStartsWith) != ""
-}
-
-// isPureUserStateGridFilter reports whether filter is a pure user-state browse
-// (Watched / Favorite only, without static multi-facet predicates). Such queries
-// execute directly on PG17's indexed streaming semi/anti-joins instead of
-// fetching all user watched/favorite IDs and shipping them over IPC to Tantivy.
-func isPureUserStateGridFilter(f LongTailFilter) bool {
-	if f.Watched == nil && f.Favorite == nil {
-		return false
-	}
-	return !HasStaticFacet(f)
-}
-
-// QueryLongTail routes static/hybrid multi-facet grids strictly to Tantivy when
-// attached (failing fast with ErrSearchUnavailable or the engine error instead
-// of falling back to PG), while routing pure user-state (Watched/Favorite) and
-// unfiltered browses directly to PostgreSQL 17 indexes.
+// QueryLongTail routes all production catalog grids (unfiltered, static-facet,
+// hybrid, and pure Watched/Favorite) strictly to Tantivy when attached, failing
+// fast with ErrSearchUnavailable while Tantivy is unavailable or rebuilding.
+// In-memory unit-test repositories implementing GridFallbackRepository remain
+// supported when no SearchEngine is attached.
 func (s *Service) QueryLongTail(ctx context.Context, access UserAccess, filter LongTailFilter) ([]ItemSummary, int, error) {
 	if s.repo == nil {
 		return nil, 0, ErrNotFound
 	}
-	if s.searchEngine != nil && !isPureUserStateGridFilter(filter) {
-		if HasStaticFacet(filter) {
-			if !s.searchEngine.Ready() {
-				return nil, 0, ErrSearchUnavailable
-			}
-			items, total, used, err := s.queryGridViaEngine(ctx, access, filter)
-			if err != nil {
-				return nil, 0, err
-			}
-			if used {
-				return items, total, nil
-			}
+	if s.searchEngine != nil {
+		if !s.searchEngine.Ready() {
 			return nil, 0, ErrSearchUnavailable
 		}
-		if s.searchEngine.Ready() {
-			if items, total, used, err := s.queryGridViaEngine(ctx, access, filter); err == nil && used {
-				return items, total, nil
-			}
+		items, total, used, err := s.queryGridViaEngine(ctx, access, filter)
+		if err != nil {
+			return nil, 0, err
 		}
+		if used {
+			return items, total, nil
+		}
+		return nil, 0, ErrSearchUnavailable
 	}
-	items, total, err := s.repo.QueryLongTail(ctx, access, filter)
-	if err != nil {
-		return nil, 0, err
+	if fbRepo, ok := s.repo.(GridFallbackRepository); ok {
+		items, total, err := fbRepo.QueryLongTail(ctx, access, filter)
+		if err != nil {
+			return nil, 0, err
+		}
+		s.overlayWriteThroughList(access.UserID, items)
+		return items, total, nil
 	}
-	s.overlayWriteThroughList(access.UserID, items)
-	return items, total, nil
+	return nil, 0, ErrSearchUnavailable
 }

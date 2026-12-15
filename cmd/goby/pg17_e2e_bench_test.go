@@ -1460,12 +1460,15 @@ func TestPG17CJKBigramOrderedSearchAccuracy(t *testing.T) {
 		AllowedLibraries: map[int64]struct{}{libAllowed: {}},
 	}
 
-	// Without Tantivy attached, full-text Search and static-facet QueryLongTail must fail-fast with ErrSearchUnavailable.
+	// Without Tantivy attached, Search, BrowseLibrary, and QueryLongTail must fail fast with ErrSearchUnavailable.
 	if _, err := catSvc.Search(ctx, access, "星际", nil, 10); !errors.Is(err, catalog.ErrSearchUnavailable) {
 		t.Fatalf("expected ErrSearchUnavailable for Search without Tantivy, got %v", err)
 	}
+	if _, _, err := catSvc.BrowseLibrary(ctx, access, libAllowed, "", catalog.SortBySortTitle, false, 0, 10); !errors.Is(err, catalog.ErrSearchUnavailable) {
+		t.Fatalf("expected ErrSearchUnavailable for BrowseLibrary without Tantivy, got %v", err)
+	}
 	if _, _, err := catSvc.QueryLongTail(ctx, access, catalog.LongTailFilter{NameStartsWith: "星", Limit: 10}); !errors.Is(err, catalog.ErrSearchUnavailable) {
-		t.Fatalf("expected ErrSearchUnavailable for static-facet QueryLongTail without Tantivy, got %v", err)
+		t.Fatalf("expected ErrSearchUnavailable for QueryLongTail without Tantivy, got %v", err)
 	}
 
 	// Verify Tantivy search document export streams all 6 accessible CJK items cleanly.
