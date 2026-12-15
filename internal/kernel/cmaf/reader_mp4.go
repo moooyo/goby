@@ -61,6 +61,37 @@ type mp4TrackTable struct {
 	editShift int64
 	dtsShift  int64
 	ctsShift  int32
+	rawELST   []byte
+}
+
+func (t *mp4TrackTable) chunkCount() uint32 {
+	if len(t.co64) > 0 {
+		return uint32(len(t.co64))
+	}
+	return uint32(len(t.stco32))
+}
+
+func (t *mp4TrackTable) sampleOffsetAndSize(idx int) (int64, uint32, error) {
+	if idx < 0 || uint32(idx) >= t.sampleCount {
+		return 0, 0, ErrFallback{Reason: "mp4_sample_out_of_range"}
+	}
+	chunkIdx, chunkFirstSample, _, ok := t.locateSampleChunk(uint32(idx))
+	if !ok {
+		return 0, 0, ErrFallback{Reason: "mp4_invalid_stsc_lookup"}
+	}
+	base, ok := t.chunkOffset(chunkIdx)
+	if !ok {
+		return 0, 0, ErrFallback{Reason: "mp4_chunk_out_of_range"}
+	}
+	if t.constSize != 0 {
+		off := base + int64(uint32(idx)-chunkFirstSample)*int64(t.constSize)
+		return off, t.constSize, nil
+	}
+	off := base
+	for s := int(chunkFirstSample); s < idx; s++ {
+		off += int64(t.sampleSizes[s])
+	}
+	return off, t.sampleSizes[idx], nil
 }
 
 func readFullAt(r io.ReaderAt, buf []byte, off int64) (int, error) {

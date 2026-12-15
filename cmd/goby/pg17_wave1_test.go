@@ -14,9 +14,6 @@ import (
 )
 
 func TestWave1RealFFmpegMKVIdxV2RawWindowAndSubtitles(t *testing.T) {
-	if resolveTestCPUHelperBin() == "" {
-		t.Skip("goby-cpu-helper not available (set GOBY_CPU_HELPER_BIN/GOBY_HELPER_BIN or put on PATH)")
-	}
 	ffmpegBin, err := exec.LookPath("ffmpeg")
 	if err != nil {
 		t.Skip("ffmpeg not available")
@@ -82,7 +79,7 @@ func TestWave1RealFFmpegMKVIdxV2RawWindowAndSubtitles(t *testing.T) {
 	}
 	defer func() { _ = f.Close() }()
 
-	_, idx2, _ := buildIndexViaRealRustHelper(t, ctx, mkvPath, 0, nil)
+	_, idx2, _ := buildIndexPureGo(t, ctx, mkvPath, 0, nil)
 	if len(idx2.AudioTracks) != 1 || idx2.AudioTracks[0].CMAFMuxable {
 		t.Fatalf("expected 1 non-CMAF PCM audio track, got %+v", idx2.AudioTracks)
 	}

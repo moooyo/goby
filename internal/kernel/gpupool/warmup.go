@@ -96,7 +96,7 @@ func WarmupGPUCaches(ctx context.Context, helperBin string, hw ffmpeg.HardwareMa
 
 	bin := strings.TrimSpace(helperBin)
 	if bin == "" {
-		if found, lookErr := exec.LookPath("goby-gpu-helper"); lookErr == nil {
+		if found, lookErr := exec.LookPath("goby-media-worker"); lookErr == nil {
 			bin = found
 		}
 	}

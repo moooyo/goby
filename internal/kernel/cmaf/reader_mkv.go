@@ -55,12 +55,13 @@ type mkvCueEntry struct {
 }
 
 type mkvTrackInfo struct {
-	cfg          TrackConfig
-	trackNumber  uint64
-	defaultDurNs uint64
-	codecID      string
-	title        string
-	cmafMuxable  bool
+	cfg             TrackConfig
+	trackNumber     uint64
+	defaultDurNs    uint64
+	needFrameConfig bool
+	codecID         string
+	title           string
+	cmafMuxable     bool
 }
 
 // DecodeMKVBlock decodes an MKV SimpleBlock (0xA3) or Block (0xA1) payload,

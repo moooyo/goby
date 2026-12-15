@@ -1531,9 +1531,9 @@ func TestLocalFFmpegRunnerAudioScheduleAlignment(t *testing.T) {
 	})
 
 	t.Run("real_ffmpeg_audio_schedule_alignment", func(t *testing.T) {
-		helperBin, err := exec.LookPath("goby-gpu-helper")
-		if err != nil {
-			t.Skip("goby-gpu-helper not found on PATH")
+		helperBin := ResolveLocalHelperBin("")
+		if helperBin == "" {
+			t.Skip("goby-media-worker not found on PATH")
 		}
 		ffmpegBin, err := exec.LookPath("ffmpeg")
 		if err != nil {
@@ -1551,10 +1551,11 @@ func TestLocalFFmpegRunnerAudioScheduleAlignment(t *testing.T) {
 		}
 
 		pool := gpupool.New(gpupool.Config{
-			HelperBin: helperBin,
-			PoolSize:  1,
-			CacheDir:  filepath.Join(dir, "cache"),
-			Hardware:  ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+			HelperBin:  helperBin,
+			HelperArgs: []string{"--profile", "cpu"},
+			PoolSize:   1,
+			CacheDir:   filepath.Join(dir, "cache"),
+			Hardware:   ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
 		})
 		if err := pool.Start(ctx); err != nil {
 			t.Fatalf("start goby-gpu-helper pool: %v", err)

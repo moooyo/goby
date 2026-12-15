@@ -53,9 +53,8 @@ func (s *Service) getOrLoadIndex(ctx context.Context, asset AssetMeta) (*cachedM
 			s.indexBlobCorrupt.Add(1)
 		}
 
-		// L3: build goby.idx.v2 via the attached MediaIndexBuilder (the resident
-		// Rust goby-gpu-helper background pool in production). Production Go
-		// code never runs container index parsers directly.
+		// L3: build media index on demand via the attached MediaIndexBuilder
+		// (pure Go in production via media.NewPureGoMediaIndexBuilder).
 		s.indexBlobMisses.Add(1)
 		if s.indexBuilder == nil {
 			return nil, cmaf.ErrFallback{Reason: "index_builder_unavailable"}

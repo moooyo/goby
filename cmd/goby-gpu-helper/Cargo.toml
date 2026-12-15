@@ -3,19 +3,13 @@ resolver = "2"
 members = [
     "crates/goby-helper-wire",
     "crates/goby-mediaframe",
-    "crates/goby-index",
     "crates/goby-libav",
     "crates/goby-placebo",
     "crates/goby-audio",
     "crates/goby-video",
     "crates/goby-cpu-jobs",
     "crates/goby-font-subset",
-    "bins/goby-gpu-helper",
-    "bins/goby-cpu-helper",
-    "bins/goby-font-helper",
-]
-exclude = [
-    "crates/goby-index/fuzz",
+    "bins/goby-media-worker",
 ]
 
 [workspace.package]
@@ -28,7 +22,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 goby-helper-wire = { path = "crates/goby-helper-wire" }
 goby-mediaframe = { path = "crates/goby-mediaframe" }
-goby-index = { path = "crates/goby-index" }
 goby-libav = { path = "crates/goby-libav" }
 goby-placebo = { path = "crates/goby-placebo" }
 goby-audio = { path = "crates/goby-audio" }

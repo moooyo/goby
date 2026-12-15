@@ -329,16 +329,17 @@ func TestPG17TwoNodeE2EAndRealFFmpeg(t *testing.T) {
 		t.Fatalf("expected Node B to reject revoked ticket via real PG LISTEN/NOTIFY within 2s")
 	}
 
-	// 4. Real Rust goby-gpu-helper execution test: Tier 2 Audio-Only CMAF + Tier 3 4s Grid AV1 CMAF via HelperPoolRunner!
-	if helperBin, hErr := exec.LookPath("goby-gpu-helper"); hasRealFFmpeg && hErr == nil {
+	// 4. Real Rust goby-media-worker execution test: Tier 2 Audio-Only CMAF + Tier 3 4s Grid AV1 CMAF via HelperPoolRunner!
+	if helperBin := compute.ResolveLocalHelperBin(""); hasRealFFmpeg && helperBin != "" {
 		helperPool := gpupool.New(gpupool.Config{
-			HelperBin: helperBin,
-			PoolSize:  1,
-			CacheDir:  t.TempDir(),
-			Hardware:  ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+			HelperBin:  helperBin,
+			HelperArgs: []string{"--profile", "gpu"},
+			PoolSize:   1,
+			CacheDir:   t.TempDir(),
+			Hardware:   ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
 		})
 		if err := helperPool.Start(ctx); err != nil {
-			t.Fatalf("start goby-gpu-helper pool: %v", err)
+			t.Fatalf("start goby-media-worker pool: %v", err)
 		}
 		defer func() { _ = helperPool.Close(context.Background()) }()
 		runner := &compute.HelperPoolRunner{Pool: helperPool, Hardware: ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}}
@@ -581,15 +582,16 @@ func TestPG17ArchHardeningVerification(t *testing.T) {
 		if out, err := synth.CombinedOutput(); err != nil {
 			t.Fatalf("synth 10s mp4: %v\n%s", err, string(out))
 		}
-		if helperBin, hErr := exec.LookPath("goby-gpu-helper"); hErr == nil {
+		if helperBin := compute.ResolveLocalHelperBin(""); helperBin != "" {
 			helperPool := gpupool.New(gpupool.Config{
-				HelperBin: helperBin,
-				PoolSize:  1,
-				CacheDir:  t.TempDir(),
-				Hardware:  ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+				HelperBin:  helperBin,
+				HelperArgs: []string{"--profile", "gpu"},
+				PoolSize:   1,
+				CacheDir:   t.TempDir(),
+				Hardware:   ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
 			})
 			if err := helperPool.Start(ctx); err != nil {
-				t.Fatalf("start goby-gpu-helper pool: %v", err)
+				t.Fatalf("start goby-media-worker pool: %v", err)
 			}
 			defer func() { _ = helperPool.Close(context.Background()) }()
 			runner := &compute.HelperPoolRunner{Pool: helperPool, Hardware: ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}}

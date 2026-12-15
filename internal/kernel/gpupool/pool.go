@@ -26,7 +26,7 @@ const (
 	DefaultPoolSize           = 4
 	DefaultMaxJobsPerHelper   = 256
 	defaultStartupTimeout     = 10 * time.Second
-	defaultCancelTimeout      = 1 * time.Second
+	defaultCancelTimeout      = 250 * time.Millisecond
 	defaultInputPumpDrainWait = 50 * time.Millisecond
 	defaultAcquireWait        = 250 * time.Millisecond
 	defaultAffinityGraceWait  = 15 * time.Millisecond

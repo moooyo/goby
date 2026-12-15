@@ -68,7 +68,6 @@ type activeStream struct {
 	streamKey         streamIdentity
 	startSeg          int
 	jumpStart         bool // immutable after registration; only yield speculative work
-	isContinuousSeek  bool // immutable after registration; repeated jump eligible to yield lookahead
 	startedAsPrefetch bool // immutable after registration; gates speculative prefetch yield check without locking
 
 	ctx    context.Context
@@ -828,7 +827,6 @@ func (s *Scheduler) observeCachedDemand(req SegmentRequest, sKey streamIdentity)
 		return
 	}
 	intentAdvanced := req.IntentRevision > 0 && s.recordLocalIntentLocked(req.SessionID, lane, req.IntentRevision)
-	s.noteCachedDemandFairnessLocked(sessionLaneKey{sessionID: req.SessionID, lane: lane}, sKey, req.SegmentIndex, time.Now())
 
 	sess := s.sessions[sessionLaneKey{sessionID: req.SessionID, lane: lane}]
 	retired := false

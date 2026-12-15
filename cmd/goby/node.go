@@ -275,12 +275,10 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	}
 
 	helperRT := compute.BuildHelperPoolsAndRunner(compute.HelperRuntimeConfig{
-		NodeID:            cfg.NodeID,
-		HelperBin:         cfg.HelperBin,
-		CPUHelperBin:      cfg.CPUHelperBin,
-		FontHelperBin:     cfg.FontHelperBin,
-		HelperArgs:        cfg.HelperArgs,
-		HWBackend:         cfg.HWBackend,
+		NodeID:           cfg.NodeID,
+		HelperBin:        cfg.HelperBin,
+		HelperArgs:       cfg.HelperArgs,
+		HWBackend:        cfg.HWBackend,
 		HWDevice:          cfg.HWDevice,
 		LocalHardware:     deps.LocalHardware,
 		GPUCacheDir:       cfg.GPUCacheDir,
@@ -391,15 +389,13 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		})
 	}
 	interactiveIndexBuilder := deps.MediaIndexBuilder
-	if interactiveIndexBuilder == nil && helperRT.FastCPUPool != nil {
-		interactiveIndexBuilder = media.NewRustMediaIndexBuilder(helperRT.FastCPUPool)
+	if interactiveIndexBuilder == nil {
+		interactiveIndexBuilder = media.NewPureGoMediaIndexBuilder()
 	}
-	if interactiveIndexBuilder != nil {
-		mediaPlaneSvc.SetMediaIndexBuilder(interactiveIndexBuilder)
-	}
+	mediaPlaneSvc.SetMediaIndexBuilder(interactiveIndexBuilder)
 	bgIndexBuilder := deps.MediaIndexBuilder
-	if bgIndexBuilder == nil && helperRT.BGPool != nil {
-		bgIndexBuilder = media.NewRustMediaIndexBuilder(helperRT.BGPool)
+	if bgIndexBuilder == nil {
+		bgIndexBuilder = media.NewPureGoMediaIndexBuilder()
 	}
 
 	codecProvider := compute.NewServerVideoCodecProvider(helperRT.LocalSWEncoders, helperRT.LocalHW)
