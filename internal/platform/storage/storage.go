@@ -128,6 +128,13 @@ type DirStreamWalker interface {
 	WalkDirs(ctx context.Context, prefix string, opts WalkOptions, fn func(dir string, entries []FileEntry) error) error
 }
 
+// DirReader is an optional fast-path interface implemented by backends that can
+// list immediate children of a single directory (relDir == "" or "." for root)
+// without recursive traversal or repeated Stat probes.
+type DirReader interface {
+	ReadDir(ctx context.Context, relDir string) ([]FileEntry, error)
+}
+
 // CleanRelPath validates and slash-normalizes a storage-relative path.
 // It rejects empty paths, NUL bytes, absolute paths, backslashes, root dots,
 // and any ".." path traversal segments.
@@ -164,6 +171,25 @@ func cleanWalkPrefix(prefix string) (string, error) {
 		return "", nil
 	}
 	return CleanRelPath(prefix)
+}
+
+func cleanDirArg(relDir string) (string, error) {
+	if relDir == "" || relDir == "." {
+		return "", nil
+	}
+	return CleanRelPath(relDir)
+}
+
+func isImmediateChild(relPath, cleanDir string) bool {
+	if cleanDir == "" {
+		return relPath != "" && !strings.Contains(relPath, "/")
+	}
+	prefix := cleanDir + "/"
+	if !strings.HasPrefix(relPath, prefix) {
+		return false
+	}
+	rest := relPath[len(prefix):]
+	return rest != "" && !strings.Contains(rest, "/")
 }
 
 func normalizePageSize(pageSize int) int {

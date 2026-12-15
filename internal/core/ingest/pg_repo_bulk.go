@@ -142,64 +142,27 @@ func (r *PGRepository) loadActiveItemsByCanonicalKeysTx(
 	return out, nil
 }
 
-// selectBindingLookupPaths determines which paths in assets require an in-transaction
-// FOR UPDATE lookup in media_assets to check manual split/merge preservation.
-// When existingChecked is true (Scanner already queried LoadExistingAssetsByPaths or
-// verified the library was empty):
-//   - Genuinely new paths (a.Existing == nil) need zero binding lookups.
-//   - Multi-episode assets never preserve manual single-version bindings or run
-//     single-version stale-segment cleanup, so they need zero binding lookups.
-//   - Existing assets whose preloaded active item canonical key, version label, and
-//     part index match the incoming parse are guaranteed not to trigger binding
-//     preservation and reuse their preloaded binding for Stage-4 stale-segment checks.
-//   - Only suspect paths (split/merge/relabel/work-replacement/inactive) query PG.
-func selectBindingLookupPaths(assets []ScannedAsset, existingChecked bool) ([]string, map[string]existingAssetBinding) {
-	if !existingChecked {
-		relPaths := make([]string, len(assets))
-		for i := range assets {
-			relPaths[i] = assets[i].RelPath
-		}
-		return relPaths, nil
+// selectBindingLookupPaths returns the relative paths in assets that require an
+// in-transaction FOR UPDATE lookup in media_assets to preserve manual split/merge
+// bindings and clean up stale playable_segments on rebind.
+//
+// Only when libraryEmpty is true (verified via EXISTS (SELECT 1 FROM media_assets
+// WHERE library_id = $1) without status or fingerprint exclusions) can the lookup
+// be skipped safely. Non-empty libraries always query PG inside the transaction so
+// concurrent SplitVersion/MergeItems edits and missing rows without fingerprints
+// are never clobbered.
+func selectBindingLookupPaths(assets []ScannedAsset, libraryEmpty bool) []string {
+	if libraryEmpty || len(assets) == 0 {
+		return nil
 	}
-
-	var (
-		queryPaths []string
-		preloaded  map[string]existingAssetBinding
-	)
+	relPaths := make([]string, 0, len(assets))
 	for i := range assets {
-		a := &assets[i]
-		if a.Existing == nil || MultiEpisodeSpan(a.Parsed) > 1 {
+		if MultiEpisodeSpan(assets[i].Parsed) > 1 {
 			continue
 		}
-		ex := a.Existing
-		parsedLabel := a.Parsed.VersionLabel
-		if parsedLabel == "" {
-			parsedLabel = DefaultVersionLabel
-		}
-		parsedPart := max(a.Parsed.PartIndex, 0)
-		if ex.VersionID > 0 && ex.ItemActive && ex.ItemCanonicalKey != "" &&
-			ex.ItemCanonicalKey == a.Parsed.CanonicalKey &&
-			ex.VersionLabel == parsedLabel &&
-			ex.PartIndex == parsedPart {
-			if preloaded == nil {
-				preloaded = make(map[string]existingAssetBinding, 8)
-			}
-			preloaded[a.RelPath] = existingAssetBinding{
-				AssetID:          ex.AssetID,
-				RelPath:          a.RelPath,
-				VersionID:        ex.VersionID,
-				PartIndex:        ex.PartIndex,
-				SourceKey:        ex.SourceKey,
-				ItemID:           ex.ItemID,
-				VersionLabel:     ex.VersionLabel,
-				ItemCanonicalKey: ex.ItemCanonicalKey,
-				ItemActive:       true,
-			}
-			continue
-		}
-		queryPaths = append(queryPaths, a.RelPath)
+		relPaths = append(relPaths, assets[i].RelPath)
 	}
-	return queryPaths, preloaded
+	return relPaths
 }
 
 // partitionPreservedAssetsTx inspects existing media_assets at rel_path and splits
@@ -210,11 +173,11 @@ func (r *PGRepository) partitionPreservedAssetsTx(
 	tx pgx.Tx,
 	libraryID int64,
 	assets []ScannedAsset,
-	existingChecked bool,
+	libraryEmpty bool,
 ) (map[string]existingAssetBinding, []ScannedAsset, []preservedAssetWork, error) {
-	queryPaths, preloaded := selectBindingLookupPaths(assets, existingChecked)
+	queryPaths := selectBindingLookupPaths(assets, libraryEmpty)
 	if len(queryPaths) == 0 {
-		return preloaded, assets, nil, nil
+		return nil, assets, nil, nil
 	}
 
 	existingBindings, err := r.loadExistingAssetBindingsTx(ctx, tx, libraryID, queryPaths)
@@ -222,7 +185,7 @@ func (r *PGRepository) partitionPreservedAssetsTx(
 		return nil, nil, nil, err
 	}
 	if len(existingBindings) == 0 {
-		return preloaded, assets, nil, nil
+		return nil, assets, nil, nil
 	}
 
 	var mergeCandidateKeys []string
@@ -271,11 +234,6 @@ func (r *PGRepository) partitionPreservedAssetsTx(
 	for i := range preservedAssets {
 		preservedAssets[i] = preservedByPath[preservedAssets[i].Asset.RelPath]
 	}
-	for k, v := range preloaded {
-		if _, exists := existingBindings[k]; !exists {
-			existingBindings[k] = v
-		}
-	}
 	return existingBindings, normalAssets, preservedAssets, nil
 }
 
@@ -288,7 +246,7 @@ func (r *PGRepository) upsertAssetsBulkTx(
 	tx pgx.Tx,
 	libraryID int64,
 	assets []ScannedAsset,
-	existingChecked bool,
+	libraryEmpty bool,
 	markJobsSynced bool,
 	touchSearchInBatch bool,
 	extraUnstampedItemIDs *[]int64,
@@ -299,7 +257,7 @@ func (r *PGRepository) upsertAssetsBulkTx(
 
 	// Stage 0: Inspect existing media_assets at rel_path so safe manual split/merge
 	// bindings are preserved in-place instead of being undone by path parsing.
-	existingBindings, normalAssets, preservedAssets, err := r.partitionPreservedAssetsTx(ctx, tx, libraryID, assets, existingChecked)
+	existingBindings, normalAssets, preservedAssets, err := r.partitionPreservedAssetsTx(ctx, tx, libraryID, assets, libraryEmpty)
 	if err != nil {
 		return nil, err
 	}
@@ -1062,42 +1020,43 @@ func queueBulkPlayableSegments(pgBatch *pgx.Batch, segments []bulkPlayableSegmen
 const bulkInsertMediaStreamsSQL = `
 	INSERT INTO media_streams (
 		asset_id, stream_index, kind, codec, profile, codec_level, bit_depth, chroma,
-		width, height, bitrate_bps, frame_rate, is_interlaced, color_space, color_transfer, dv_profile,
+		width, height, bitrate_bps, frame_rate, is_interlaced, color_space, color_transfer, dv_profile, dv_bl_compat_id,
 		channels, channel_layout, sample_rate, language, title,
 		is_default, is_forced, is_external, blob_key
 	)
-	SELECT aid, idx, k, c, pr, lvl, bd, chm, w, h, bps, fps, intl, cs, ct, dv, ch, cl, sr, lang, ttl, def, frc, ext, bk
+	SELECT aid, idx, k, c, pr, lvl, bd, chm, w, h, bps, fps, intl, cs, ct, dv, dvbc, ch, cl, sr, lang, ttl, def, frc, ext, bk
 	FROM unnest(
 		$1::bigint[], $2::integer[], $3::text[], $4::text[], $5::text[],
 		$6::integer[], $7::smallint[], $8::text[], $9::integer[], $10::integer[],
 		$11::bigint[], $12::real[], $13::boolean[], $14::text[], $15::text[],
-		$16::smallint[], $17::smallint[], $18::text[], $19::integer[], $20::text[],
-		$21::text[], $22::boolean[], $23::boolean[], $24::boolean[], $25::text[]
-	) AS u(aid, idx, k, c, pr, lvl, bd, chm, w, h, bps, fps, intl, cs, ct, dv, ch, cl, sr, lang, ttl, def, frc, ext, bk)
+		$16::smallint[], $17::smallint[], $18::smallint[], $19::text[], $20::integer[], $21::text[],
+		$22::text[], $23::boolean[], $24::boolean[], $25::boolean[], $26::text[]
+	) AS u(aid, idx, k, c, pr, lvl, bd, chm, w, h, bps, fps, intl, cs, ct, dv, dvbc, ch, cl, sr, lang, ttl, def, frc, ext, bk)
 	ON CONFLICT (asset_id, stream_index) DO UPDATE SET
-		kind           = EXCLUDED.kind,
-		codec          = EXCLUDED.codec,
-		profile        = EXCLUDED.profile,
-		codec_level    = EXCLUDED.codec_level,
-		bit_depth      = EXCLUDED.bit_depth,
-		chroma         = EXCLUDED.chroma,
-		width          = EXCLUDED.width,
-		height         = EXCLUDED.height,
-		bitrate_bps    = EXCLUDED.bitrate_bps,
-		frame_rate     = EXCLUDED.frame_rate,
-		is_interlaced  = EXCLUDED.is_interlaced,
-		color_space    = EXCLUDED.color_space,
-		color_transfer = EXCLUDED.color_transfer,
-		dv_profile     = EXCLUDED.dv_profile,
-		channels       = EXCLUDED.channels,
-		channel_layout = EXCLUDED.channel_layout,
-		sample_rate    = EXCLUDED.sample_rate,
-		language       = EXCLUDED.language,
-		title          = EXCLUDED.title,
-		is_default     = EXCLUDED.is_default,
-		is_forced      = EXCLUDED.is_forced,
-		is_external    = EXCLUDED.is_external,
-		blob_key       = EXCLUDED.blob_key`
+		kind            = EXCLUDED.kind,
+		codec           = EXCLUDED.codec,
+		profile         = EXCLUDED.profile,
+		codec_level     = EXCLUDED.codec_level,
+		bit_depth       = EXCLUDED.bit_depth,
+		chroma          = EXCLUDED.chroma,
+		width           = EXCLUDED.width,
+		height          = EXCLUDED.height,
+		bitrate_bps     = EXCLUDED.bitrate_bps,
+		frame_rate      = EXCLUDED.frame_rate,
+		is_interlaced   = EXCLUDED.is_interlaced,
+		color_space     = EXCLUDED.color_space,
+		color_transfer  = EXCLUDED.color_transfer,
+		dv_profile      = EXCLUDED.dv_profile,
+		dv_bl_compat_id = EXCLUDED.dv_bl_compat_id,
+		channels        = EXCLUDED.channels,
+		channel_layout  = EXCLUDED.channel_layout,
+		sample_rate     = EXCLUDED.sample_rate,
+		language        = EXCLUDED.language,
+		title           = EXCLUDED.title,
+		is_default      = EXCLUDED.is_default,
+		is_forced       = EXCLUDED.is_forced,
+		is_external     = EXCLUDED.is_external,
+		blob_key        = EXCLUDED.blob_key`
 
 func queueBulkMediaStreams(pgBatch *pgx.Batch, cols bulkMediaStreamColumns) {
 	for start := 0; start < len(cols.assetIDs); start += maxBulkUnnestRows {
@@ -1106,7 +1065,7 @@ func queueBulkMediaStreams(pgBatch *pgx.Batch, cols bulkMediaStreamColumns) {
 			cols.assetIDs[start:end], cols.indices[start:end], cols.kinds[start:end], cols.codecs[start:end], cols.profiles[start:end],
 			cols.codecLevels[start:end], cols.bitDepths[start:end], cols.chromas[start:end], cols.widths[start:end], cols.heights[start:end],
 			cols.bitrates[start:end], cols.frameRates[start:end], cols.interlaced[start:end], cols.colorSpaces[start:end], cols.colorTransfers[start:end],
-			cols.dvProfiles[start:end], cols.channels[start:end], cols.channelLayouts[start:end], cols.sampleRates[start:end], cols.languages[start:end],
+			cols.dvProfiles[start:end], cols.dvBLCompatIDs[start:end], cols.channels[start:end], cols.channelLayouts[start:end], cols.sampleRates[start:end], cols.languages[start:end],
 			cols.titles[start:end], cols.isDefaults[start:end], cols.isForced[start:end], cols.isExternal[start:end], cols.blobKeys[start:end],
 		)
 	}

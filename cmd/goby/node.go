@@ -493,9 +493,6 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 			Playstate:                 playstateSvc,
 			MediaPlane:                mediaPlaneSvc,
 			Diagnostics:               diagnostics,
-			ObserveMediaRequest: func(method string, status int, dur time.Duration, recordHistogram bool) {
-				httpStats.Observe("/media/v1", method, status, dur, recordHistogram)
-			},
 			ReleaseSession:            scheduler.ReleaseSession,
 			Now:                       nowFn,
 		})

@@ -1129,3 +1129,155 @@ func TestTelemetryBatcherMicroBatchFlushAndGracefulStop(t *testing.T) {
 	}
 }
 
+func TestAdmitPlaybackConcurrentPreMintedIDCollisionAndSameShardExpiry(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	svc := NewService(nil, Config{
+		ActiveTTL: 30 * time.Second,
+		NodeID:    "node-shard-race",
+	})
+
+	// 1. Concurrent cross-user collision on the SAME pre-minted PlaybackID across
+	//    distinct activeShards: strictly ONE user must win, all others must get
+	//    ErrPlaybackMismatch, and pidShard + activeShards must stay 100% consistent.
+	var diffUsers []int64
+	seenShards := make(map[int]bool)
+	for uid := int64(1); len(diffUsers) < 8; uid++ {
+		idx := overlayShardIndex(uid)
+		if !seenShards[idx] {
+			seenShards[idx] = true
+			diffUsers = append(diffUsers, uid)
+		}
+	}
+
+	for round := 0; round < 20; round++ {
+		pid := int64(900_000 + round)
+		startCh := make(chan struct{})
+		var (
+			wg        sync.WaitGroup
+			mu        sync.Mutex
+			winners   []int64
+			mismatches int
+			otherErrs []error
+		)
+		for _, uid := range diffUsers {
+			wg.Add(1)
+			go func(u int64) {
+				defer wg.Done()
+				<-startCh
+				_, err := svc.AdmitPlayback(ctx, AdmitPlaybackRequest{
+					PlaybackID:        pid,
+					AuthSessionID:     u * 100,
+					UserID:            u,
+					ItemID:            42,
+					AssetID:           420,
+					MaxActiveSessions: 5,
+					Now:               t0,
+				})
+				mu.Lock()
+				switch {
+				case err == nil:
+					winners = append(winners, u)
+				case errors.Is(err, ErrPlaybackMismatch):
+					mismatches++
+				default:
+					otherErrs = append(otherErrs, err)
+				}
+				mu.Unlock()
+			}(uid)
+		}
+		close(startCh)
+		wg.Wait()
+
+		if len(otherErrs) > 0 {
+			t.Fatalf("round %d unexpected errors: %v", round, otherErrs)
+		}
+		if len(winners) != 1 || mismatches != len(diffUsers)-1 {
+			t.Fatalf("round %d winners=%v mismatches=%d, want 1 winner and %d mismatches", round, winners, mismatches, len(diffUsers)-1)
+		}
+		winner := winners[0]
+		ownerUID, ok := svc.lookupPlaybackUser(pid)
+		if !ok || ownerUID != winner {
+			t.Fatalf("round %d pidShard owner=(%d,%v), want (%d,true)", round, ownerUID, ok, winner)
+		}
+		activeCount := 0
+		for _, uid := range diffUsers {
+			sh := svc.activeShardForUser(uid)
+			sh.mu.RLock()
+			if st, exists := sh.active[pid]; exists {
+				activeCount++
+				if st.UserID != winner {
+					t.Errorf("round %d stale cross-user entry in shard for uid=%d: %+v", round, uid, st)
+				}
+			}
+			sh.mu.RUnlock()
+		}
+		if activeCount != 1 {
+			t.Fatalf("round %d playbackID %d present in %d shards, want exactly 1", round, pid, activeCount)
+		}
+	}
+
+	// 2. Same-shard expired cross-user entry must be evicted identically to
+	//    cross-shard expired entries (never ErrPlaybackMismatch).
+	userA := int64(10)
+	targetShard := overlayShardIndex(userA)
+	var userB int64
+	for uid := int64(11); uid < 10_000; uid++ {
+		if overlayShardIndex(uid) == targetShard {
+			userB = uid
+			break
+		}
+	}
+	if userB == 0 {
+		t.Fatal("failed to find two users hashing to the same activeShard")
+	}
+
+	const sharedPID int64 = 777_001
+	if _, err := svc.AdmitPlayback(ctx, AdmitPlaybackRequest{
+		PlaybackID:        sharedPID,
+		AuthSessionID:     1000,
+		UserID:            userA,
+		ItemID:            55,
+		AssetID:           550,
+		MaxActiveSessions: 2,
+		Now:               t0,
+	}); err != nil {
+		t.Fatalf("userA admit: %v", err)
+	}
+	// While live: userB gets ErrPlaybackMismatch.
+	if _, err := svc.AdmitPlayback(ctx, AdmitPlaybackRequest{
+		PlaybackID:        sharedPID,
+		AuthSessionID:     2000,
+		UserID:            userB,
+		ItemID:            56,
+		AssetID:           560,
+		MaxActiveSessions: 2,
+		Now:               t0.Add(10 * time.Second),
+	}); !errors.Is(err, ErrPlaybackMismatch) {
+		t.Fatalf("same-shard live collision err = %v, want ErrPlaybackMismatch", err)
+	}
+	// Once expired (beyond ActiveTTL=30s): userB evicts userA's expired entry and succeeds!
+	tExpired := t0.Add(60 * time.Second)
+	res, err := svc.AdmitPlayback(ctx, AdmitPlaybackRequest{
+		PlaybackID:        sharedPID,
+		AuthSessionID:     2000,
+		UserID:            userB,
+		ItemID:            56,
+		AssetID:           560,
+		MaxActiveSessions: 2,
+		Now:               tExpired,
+	})
+	if err != nil {
+		t.Fatalf("same-shard expired cross-user admit err = %v, want nil", err)
+	}
+	if res.UserID != userB || res.PlaybackID != sharedPID {
+		t.Fatalf("unexpected admit result: %+v", res)
+	}
+	if got := len(svc.ActiveStreamsForUser(userA, tExpired)); got != 0 {
+		t.Fatalf("userA active stream count = %d, want 0", got)
+	}
+	if got := len(svc.ActiveStreamsForUser(userB, tExpired)); got != 1 {
+		t.Fatalf("userB active stream count = %d, want 1", got)
+	}
+}
+

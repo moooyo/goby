@@ -82,9 +82,12 @@ func buildDirectWatchedExistsSQL(userArg string) string {
 	)
 }
 
-// buildContainerTotalCountSelectSQL returns a kind-dispatched single-index
-// child count query that eliminates per-row UNION deduplication inside LATERAL:
-//   - series -> catalog_orderings_series_idx(scheme, series_id, ...)
+// buildContainerTotalCountSelectSQL returns a kind-dispatched indexed child
+// count query with exact parity to pgRefreshContainerRollupsSQL and zero
+// per-row UNION deduplication inside LATERAL:
+//   - series -> catalog_orderings_series_idx(scheme, series_id, ...) plus any
+//     direct children via catalog_orderings_parent_idx(scheme, parent_id, ...)
+//     whose series_id IS NULL or differs from the series id
 //   - season/album -> catalog_orderings_parent_idx(scheme, parent_id, ...)
 //   - leaf kinds -> 0 with zero index probes.
 func buildContainerTotalCountSelectSQL(kindExpr, idExpr, schemeExpr string) string {
@@ -98,6 +101,16 @@ func buildContainerTotalCountSelectSQL(kindExpr, idExpr, schemeExpr string) stri
 			 AND child_ci.kind IN ('movie', 'episode', 'track', 'other')
 			WHERE child_co.scheme = %s
 			  AND child_co.series_id = %s
+		) + (
+			SELECT COUNT(*)::integer
+			FROM catalog_orderings child_co
+			JOIN catalog_items child_ci
+			  ON child_ci.id = child_co.item_id
+			 AND child_ci.deleted_at IS NULL
+			 AND child_ci.kind IN ('movie', 'episode', 'track', 'other')
+			WHERE child_co.scheme = %s
+			  AND child_co.parent_id = %s
+			  AND (child_co.series_id IS NULL OR child_co.series_id <> %s)
 		)
 		WHEN %s IN ('season', 'album') THEN (
 			SELECT COUNT(*)::integer
@@ -110,7 +123,7 @@ func buildContainerTotalCountSelectSQL(kindExpr, idExpr, schemeExpr string) stri
 			  AND child_co.parent_id = %s
 		)
 		ELSE 0
-	END AS total_count`, kindExpr, schemeExpr, idExpr, kindExpr, schemeExpr, idExpr)
+	END AS total_count`, kindExpr, schemeExpr, idExpr, schemeExpr, idExpr, idExpr, kindExpr, schemeExpr, idExpr)
 }
 
 func buildContainerWatchedFromWhereSQL(userArg, extraJoin, extraWhere string) string {

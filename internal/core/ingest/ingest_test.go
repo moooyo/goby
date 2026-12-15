@@ -251,39 +251,37 @@ func (r *memoryRepo) allocID() int64 {
 }
 
 func (r *memoryRepo) toExistingAssetLocked(a *memAsset) ExistingAsset {
-	var (
-		itemID           int64
-		versionLabel     string
-		itemCanonicalKey string
-		itemActive       bool
-	)
+	var itemID int64
 	if v := r.versionsByID[a.VersionID]; v != nil {
 		itemID = v.ItemID
-		versionLabel = v.Label
-		if it := r.itemsByID[v.ItemID]; it != nil {
-			itemCanonicalKey = it.CanonicalKey
-			itemActive = true
-		}
 	}
 	return ExistingAsset{
-		ItemID:           itemID,
-		AssetID:          a.ID,
-		VersionID:        a.VersionID,
-		PartIndex:        a.PartIndex,
-		SourceKey:        a.SourceKey,
-		VersionLabel:     versionLabel,
-		ItemCanonicalKey: itemCanonicalKey,
-		ItemActive:       itemActive,
-		RelPath:          a.RelPath,
-		FileSize:         a.FileSize,
-		MtimeNS:          a.MtimeNS,
-		ETag:             a.ETag,
-		MediaRevision:    a.MediaRevision,
-		JobsRevision:     a.JobsRevision,
-		Fingerprint:      a.Fingerprint,
-		Status:           a.Status,
-		SidecarDigest:    a.SidecarDigest,
+		ItemID:        itemID,
+		AssetID:       a.ID,
+		VersionID:     a.VersionID,
+		PartIndex:     a.PartIndex,
+		SourceKey:     a.SourceKey,
+		RelPath:       a.RelPath,
+		FileSize:      a.FileSize,
+		MtimeNS:       a.MtimeNS,
+		ETag:          a.ETag,
+		MediaRevision: a.MediaRevision,
+		JobsRevision:  a.JobsRevision,
+		Fingerprint:   a.Fingerprint,
+		Status:        a.Status,
+		SidecarDigest: a.SidecarDigest,
 	}
+}
+
+func (r *memoryRepo) HasAnyAssets(_ context.Context, libraryID int64) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, a := range r.assetsByLibPath {
+		if a.LibraryID == libraryID {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (r *memoryRepo) LoadExistingAssets(_ context.Context, libraryID int64) (map[string]ExistingAsset, error) {
@@ -552,6 +550,11 @@ func (r *memoryRepo) UpsertBatch(_ context.Context, libraryID int64, batch Inges
 	r.upsertCalls++
 	r.batchSizes = append(r.batchSizes, len(batch.Assets))
 
+	lookupSet := make(map[string]struct{}, len(batch.Assets))
+	for _, p := range selectBindingLookupPaths(batch.Assets, batch.LibraryWasEmpty) {
+		lookupSet[p] = struct{}{}
+	}
+
 	records := make([]UpsertedRecord, 0, len(batch.Assets))
 	for _, asset := range batch.Assets {
 		mapKey := fmt.Sprintf("%d:%s", libraryID, asset.RelPath)
@@ -564,7 +567,7 @@ func (r *memoryRepo) UpsertBatch(_ context.Context, libraryID int64, batch Inges
 			sourceKey                             string
 			preserved                             bool
 		)
-		if existing != nil {
+		if _, checkBinding := lookupSet[asset.RelPath]; checkBinding && existing != nil {
 			if exBinding, ok := r.existingBindingLocked(libraryID, existing); ok {
 				scoped := dbScopedCanonicalKey(libraryID, asset.Parsed.CanonicalKey)
 				activeItem, hasActive := r.itemsByKey[scoped]
@@ -6199,6 +6202,7 @@ type bindingInspectRepo struct {
 	batches            []IngestBatch
 	loadByPathsCalls   int
 	requiredLookupList [][]string
+	beforeUpsert       func()
 }
 
 func (r *bindingInspectRepo) LoadExistingAssetsByPaths(ctx context.Context, libraryID int64, relPaths []string) (map[string]ExistingAsset, error) {
@@ -6209,7 +6213,14 @@ func (r *bindingInspectRepo) LoadExistingAssetsByPaths(ctx context.Context, libr
 }
 
 func (r *bindingInspectRepo) UpsertBatch(ctx context.Context, libraryID int64, batch IngestBatch) ([]UpsertedRecord, error) {
-	queryPaths, _ := selectBindingLookupPaths(batch.Assets, batch.ExistingChecked)
+	r.mu.Lock()
+	hook := r.beforeUpsert
+	r.beforeUpsert = nil
+	r.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	queryPaths := selectBindingLookupPaths(batch.Assets, batch.LibraryWasEmpty)
 	r.mu.Lock()
 	r.batches = append(r.batches, batch)
 	r.requiredLookupList = append(r.requiredLookupList, queryPaths)
@@ -6227,16 +6238,6 @@ func TestSelectBindingLookupPathsAndSingleQueryReuse(t *testing.T) {
 		normalExisting := ScannedAsset{
 			RelPath: "Movies/Normal (2021).mkv",
 			Parsed:  ParsedMedia{Kind: ItemKindMovie, CanonicalKey: "movie:normal:2021", VersionLabel: "4K"},
-			Existing: &ExistingAsset{
-				AssetID:          10,
-				ItemID:           100,
-				VersionID:        200,
-				PartIndex:        0,
-				SourceKey:        "movie:normal:2021",
-				VersionLabel:     "4K",
-				ItemCanonicalKey: "movie:normal:2021",
-				ItemActive:       true,
-			},
 		}
 		multiEpExisting := ScannedAsset{
 			RelPath: "TV/Show/S01E01-E02.mkv",
@@ -6246,71 +6247,31 @@ func TestSelectBindingLookupPathsAndSingleQueryReuse(t *testing.T) {
 				EpisodeNumber:    1,
 				EndEpisodeNumber: 2,
 			},
-			Existing: &ExistingAsset{
-				AssetID:          11,
-				ItemID:           101,
-				VersionID:        201,
-				ItemCanonicalKey: "split:1:9",
-				ItemActive:       true,
-			},
 		}
 		splitExisting := ScannedAsset{
 			RelPath: "Movies/Split (2021) - 4K.mkv",
 			Parsed:  ParsedMedia{Kind: ItemKindMovie, CanonicalKey: "movie:split:2021", VersionLabel: "4K"},
-			Existing: &ExistingAsset{
-				AssetID:          12,
-				ItemID:           102,
-				VersionID:        202,
-				PartIndex:        0,
-				SourceKey:        "movie:split:2021",
-				VersionLabel:     "4K",
-				ItemCanonicalKey: "split:1:2",
-				ItemActive:       true,
-			},
-		}
-		relabeledExisting := ScannedAsset{
-			RelPath: "Movies/Relabeled (2021).mkv",
-			Parsed:  ParsedMedia{Kind: ItemKindMovie, CanonicalKey: "movie:relabeled:2021"},
-			Existing: &ExistingAsset{
-				AssetID:          13,
-				ItemID:           103,
-				VersionID:        203,
-				PartIndex:        0,
-				VersionLabel:     "Director's Cut",
-				ItemCanonicalKey: "movie:relabeled:2021",
-				ItemActive:       true,
-			},
 		}
 
-		// Direct caller (ExistingChecked == false): must inspect all paths.
-		qAll, preAll := selectBindingLookupPaths([]ScannedAsset{newAsset, normalExisting}, false)
-		if len(qAll) != 2 || preAll != nil {
-			t.Fatalf("unchecked batch: queryPaths=%v preloaded=%v, want 2 paths and nil preloaded", qAll, preAll)
+		// Verified empty library: ZERO in-tx binding lookups.
+		if qEmpty := selectBindingLookupPaths([]ScannedAsset{newAsset, normalExisting, multiEpExisting, splitExisting}, true); len(qEmpty) != 0 {
+			t.Fatalf("empty library lookup paths = %v, want 0", qEmpty)
 		}
 
-		// Checked batch with only new + normal existing + multi-episode: ZERO DB lookups!
-		qNone, preNone := selectBindingLookupPaths([]ScannedAsset{newAsset, normalExisting, multiEpExisting}, true)
-		if len(qNone) != 0 {
-			t.Fatalf("expected 0 lookup paths for new+normal+multiEp batch, got %v", qNone)
-		}
-		if len(preNone) != 1 || preNone[normalExisting.RelPath].VersionID != 200 || preNone[normalExisting.RelPath].ItemID != 100 {
-			t.Fatalf("expected preloaded binding for normal existing asset, got %+v", preNone)
-		}
-
-		// Mixed checked batch with split + relabeled: ONLY those 2 paths queried!
-		qMixed, preMixed := selectBindingLookupPaths([]ScannedAsset{newAsset, normalExisting, splitExisting, relabeledExisting}, true)
-		wantMixed := []string{splitExisting.RelPath, relabeledExisting.RelPath}
-		if !slices.Equal(qMixed, wantMixed) {
-			t.Fatalf("mixed queryPaths = %v, want %v", qMixed, wantMixed)
-		}
-		if _, ok := preMixed[normalExisting.RelPath]; !ok {
-			t.Fatalf("normalExisting missing from preloaded map: %+v", preMixed)
+		// Non-empty library: EVERY single-version path must be checked in-transaction
+		// (only multi-episode spans are skipped).
+		qNonEmpty := selectBindingLookupPaths([]ScannedAsset{newAsset, normalExisting, multiEpExisting, splitExisting}, false)
+		wantNonEmpty := []string{newAsset.RelPath, normalExisting.RelPath, splitExisting.RelPath}
+		if !slices.Equal(qNonEmpty, wantNonEmpty) {
+			t.Fatalf("non-empty lookup paths = %v, want %v", qNonEmpty, wantNonEmpty)
 		}
 	})
 
-	// 2. End-to-end Scanner flow verifying single-query reuse across cold scan,
-	//    normal modification, and manual split modification.
-	t.Run("EndToEndScannerSingleLookup", func(t *testing.T) {
+	// 2. End-to-end Scanner flow verifying:
+	//    - cold library skip (0 in-tx binding lookups when truly empty)
+	//    - non-empty library always checks bindings in-tx (zero TOCTOU on concurrent SplitVersion)
+	//    - status='missing' AND fingerprint='' row prevents false empty-library skip & preserves split binding.
+	t.Run("EndToEndScannerBindingSafetyAndColdSkip", func(t *testing.T) {
 		ctx := context.Background()
 		t0 := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC).UnixNano()
 
@@ -6322,54 +6283,259 @@ func TestSelectBindingLookupPathsAndSingleQueryReuse(t *testing.T) {
 		sc := NewScanner(repo, nil, nil, ScannerConfig{Workers: 2, BatchSize: 16, PartitionSize: 16})
 		target := LibraryTarget{LibraryID: 1, Kind: LibraryKindMovie, Backend: mem}
 
-		// Cold scan: ExistingChecked=true, Existing=nil -> 0 in-tx media_assets lookups.
+		// (a) Cold scan on truly empty library: LibraryWasEmpty=true -> 0 in-tx binding lookups.
 		if st, err := sc.ScanLibrary(ctx, target); err != nil || st.Upserted != 2 {
 			t.Fatalf("cold scan: stats=%+v err=%v", st, err)
 		}
-		if len(repo.batches) != 1 || !repo.batches[0].ExistingChecked {
-			t.Fatalf("expected 1 checked batch on cold scan, got %+v", repo.batches)
+		if len(repo.batches) != 1 || !repo.batches[0].LibraryWasEmpty {
+			t.Fatalf("expected 1 empty-library batch on cold scan, got %+v", repo.batches)
 		}
 		if len(repo.requiredLookupList[0]) != 0 {
 			t.Fatalf("cold scan required in-tx binding lookups %v, want 0", repo.requiredLookupList[0])
 		}
 
-		// Modify 1080p normally (no split/merge) + add brand-new file -> LoadExistingAssetsByPaths
-		// runs ONCE, and UpsertBatch requires 0 in-tx binding lookups!
-		_ = mem.Put("Dune (2021)/Dune (2021) - 1080p.mkv", []byte("dune-1080p-v2-updated"), t0+1000, `"v2"`)
+		// (b) Concurrent SplitVersion between pre-probe LoadExistingAssetsByPaths and
+		//     in-transaction UpsertBatch MUST be preserved (zero TOCTOU race).
+		_ = mem.Put("Dune (2021)/Dune (2021) - 4K.mkv", []byte("dune-4k-v2-concurrent"), t0+1000, `"v2"`)
 		_ = mem.Put("Arrival (2016)/Arrival (2016).mkv", []byte("arrival-v1"), t0+1000, `"a1"`)
 		repo.batches = nil
 		repo.requiredLookupList = nil
 		repo.loadByPathsCalls = 0
+		var concurrentSplitItemID int64
+		repo.beforeUpsert = func() {
+			repo.memoryRepo.mu.Lock()
+			a4k := repo.assetsByLibPath["1:Dune (2021)/Dune (2021) - 4K.mkv"]
+			v4k := repo.versionsByID[a4k.VersionID]
+			repo.memoryRepo.mu.Unlock()
+			concurrentSplitItemID = repo.simulateSplitVersion(v4k.ItemID, v4k.ID, "Dune 4K Concurrent Split")
+		}
 
 		if st, err := sc.ScanLibrary(ctx, target); err != nil || st.Upserted != 2 || st.UnchangedSkipped != 1 {
-			t.Fatalf("normal modify + new scan: stats=%+v err=%v", st, err)
+			t.Fatalf("concurrent split scan: stats=%+v err=%v", st, err)
 		}
 		if repo.loadByPathsCalls != 1 {
 			t.Fatalf("LoadExistingAssetsByPaths calls = %d, want 1", repo.loadByPathsCalls)
 		}
-		if len(repo.requiredLookupList) != 1 || len(repo.requiredLookupList[0]) != 0 {
-			t.Fatalf("normal modify + new required second media_assets lookup %v, want 0", repo.requiredLookupList)
+		if len(repo.batches) != 1 || repo.batches[0].LibraryWasEmpty {
+			t.Fatalf("non-empty library must pass LibraryWasEmpty=false, got %+v", repo.batches)
+		}
+		if len(repo.requiredLookupList[0]) != 2 {
+			t.Fatalf("non-empty library must run in-tx binding lookup for all single-version paths, got %v", repo.requiredLookupList[0])
+		}
+		if gotItem := repo.versionsByID[repo.assetsByLibPath["1:Dune (2021)/Dune (2021) - 4K.mkv"].VersionID].ItemID; gotItem != concurrentSplitItemID {
+			t.Fatalf("concurrent SplitVersion binding lost (TOCTOU): got item %d, want %d", gotItem, concurrentSplitItemID)
 		}
 
-		// Manually split Dune 4K, modify both 1080p (normal) and 4K (split) ->
-		// ONLY the split 4K path triggers an in-tx FOR UPDATE binding lookup!
-		a4k := repo.assetsByLibPath["1:Dune (2021)/Dune (2021) - 4K.mkv"]
-		v4k := repo.versionsByID[a4k.VersionID]
-		splitItemID := repo.simulateSplitVersion(v4k.ItemID, v4k.ID, "Dune 4K Special")
-		_ = mem.Put("Dune (2021)/Dune (2021) - 1080p.mkv", []byte("dune-1080p-v3-updated"), t0+2000, `"v3"`)
-		_ = mem.Put("Dune (2021)/Dune (2021) - 4K.mkv", []byte("dune-4k-v2-repaired"), t0+2000, `"v2"`)
-		repo.batches = nil
-		repo.requiredLookupList = nil
+		// (c) Library with ONLY a status='missing' AND fingerprint='' manually split row:
+		//     HasAnyAssets MUST detect it so LibraryWasEmpty is false and the split binding
+		//     is preserved when the file reappears on disk!
+		memMissing := storage.NewMemoryBackend()
+		_ = memMissing.Put("Solo (2024)/Solo (2024) - 4K.mkv", []byte("solo-v1"), t0, `"s1"`)
+		repoMissing := &bindingInspectRepo{memoryRepo: newMemoryRepo()}
+		scMissing := NewScanner(repoMissing, nil, nil, ScannerConfig{Workers: 2, BatchSize: 16, PartitionSize: 16})
+		targetMissing := LibraryTarget{LibraryID: 2, Kind: LibraryKindMovie, Backend: memMissing}
+		if _, err := scMissing.ScanLibrary(ctx, targetMissing); err != nil {
+			t.Fatalf("solo initial scan: %v", err)
+		}
+		soloAsset := repoMissing.assetsByLibPath["2:Solo (2024)/Solo (2024) - 4K.mkv"]
+		soloVer := repoMissing.versionsByID[soloAsset.VersionID]
+		soloSplitItemID := repoMissing.simulateSplitVersion(soloVer.ItemID, soloVer.ID, "Solo 4K Split")
+		// Simulate status='missing' AND fingerprint='' (invisible to LoadExistingAssetsPage!).
+		soloAsset.Status = "missing"
+		soloAsset.Fingerprint = ""
 
-		if st, err := sc.ScanLibrary(ctx, target); err != nil || st.Upserted != 2 {
-			t.Fatalf("split modify scan: stats=%+v err=%v", st, err)
+		// Sanity-check: LoadExistingAssetsPage sees 0 rows, while HasAnyAssets sees true!
+		if page, err := repoMissing.LoadExistingAssetsPage(ctx, 2, "", "", 1); err != nil || len(page.Assets) != 0 {
+			t.Fatalf("expected LoadExistingAssetsPage to skip missing+empty-fingerprint row, got (%+v, %v)", page, err)
 		}
-		wantLookup := []string{"Dune (2021)/Dune (2021) - 4K.mkv"}
-		if len(repo.requiredLookupList) != 1 || !slices.Equal(repo.requiredLookupList[0], wantLookup) {
-			t.Fatalf("split modify lookup paths = %v, want %v", repo.requiredLookupList, wantLookup)
+		if hasAny, err := repoMissing.HasAnyAssets(ctx, 2); err != nil || !hasAny {
+			t.Fatalf("expected HasAnyAssets=true for missing+empty-fingerprint row, got (%v, %v)", hasAny, err)
 		}
-		if gotItem := repo.versionsByID[repo.assetsByLibPath["1:Dune (2021)/Dune (2021) - 4K.mkv"].VersionID].ItemID; gotItem != splitItemID {
-			t.Fatalf("split item binding lost: got %d, want %d", gotItem, splitItemID)
+
+		_ = memMissing.Put("Solo (2024)/Solo (2024) - 4K.mkv", []byte("solo-v2-reappeared"), t0+3000, `"s2"`)
+		repoMissing.batches = nil
+		repoMissing.requiredLookupList = nil
+		if st, err := scMissing.ScanLibrary(ctx, targetMissing); err != nil || st.Upserted != 1 {
+			t.Fatalf("solo reappear scan: stats=%+v err=%v", st, err)
+		}
+		if len(repoMissing.batches) != 1 || repoMissing.batches[0].LibraryWasEmpty {
+			t.Fatalf("missing+empty-fingerprint library must NOT set LibraryWasEmpty=true")
+		}
+		if gotItem := repoMissing.versionsByID[repoMissing.assetsByLibPath["2:Solo (2024)/Solo (2024) - 4K.mkv"].VersionID].ItemID; gotItem != soloSplitItemID {
+			t.Fatalf("missing+empty-fingerprint split binding destroyed: got %d, want %d", gotItem, soloSplitItemID)
 		}
 	})
+}
+
+type statCountingDirReaderBackend struct {
+	storage.Backend
+	statCalls atomic.Int64
+	readDirs  atomic.Int64
+}
+
+func (b *statCountingDirReaderBackend) Stat(ctx context.Context, relPath string) (storage.FileEntry, error) {
+	b.statCalls.Add(1)
+	return b.Backend.Stat(ctx, relPath)
+}
+
+func (b *statCountingDirReaderBackend) ReadDir(ctx context.Context, relDir string) ([]storage.FileEntry, error) {
+	b.readDirs.Add(1)
+	return b.Backend.(storage.DirReader).ReadDir(ctx, relDir)
+}
+
+func TestTryListParentDirUsesRealPOSIXAndMemoryReadDir(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("POSIXBackend", func(t *testing.T) {
+		root := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(root, "Andor (2022)", "Season 01"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for rel, body := range map[string]string{
+			"Andor (2022)/tvshow.nfo":                    "<tvshow/>",
+			"Andor (2022)/poster.jpg":                    "jpg",
+			"Andor (2022)/season01-poster.jpg":           "s01",
+			"Andor (2022)/Season 01/Andor - S01E01.mkv":  "ep1",
+		} {
+			if err := os.WriteFile(filepath.Join(root, filepath.FromSlash(rel)), []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		pb, err := storage.NewPOSIXBackend(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pb.Close()
+
+		wrapped := &statCountingDirReaderBackend{Backend: pb}
+		st := &treeScanState{
+			scanner: NewScanner(newMemoryRepo(), nil, nil, ScannerConfig{}),
+			target:  LibraryTarget{LibraryID: 1, Kind: LibraryKindTV, Backend: wrapped},
+		}
+		sidecars, listed, err := st.tryListParentDir(ctx, "Andor (2022)")
+		if err != nil || !listed {
+			t.Fatalf("tryListParentDir(POSIX) = (listed=%v, err=%v), want listed=true", listed, err)
+		}
+		if wrapped.readDirs.Load() != 1 || wrapped.statCalls.Load() != 0 {
+			t.Fatalf("expected 1 ReadDir and 0 Stat calls, got readDirs=%d stats=%d", wrapped.readDirs.Load(), wrapped.statCalls.Load())
+		}
+		if len(sidecars) != 3 {
+			t.Fatalf("expected 3 parent-inheritable sidecars, got %+v", sidecars)
+		}
+	})
+
+	t.Run("MemoryBackend", func(t *testing.T) {
+		mem := storage.NewMemoryBackend()
+		_ = mem.Put("Severance (2022)/tvshow.nfo", []byte("<tvshow/>"), 100, "")
+		_ = mem.Put("Severance (2022)/fanart.jpg", []byte("art"), 100, "")
+		_ = mem.Put("Severance (2022)/Season 01/S01E01.mkv", []byte("ep1"), 100, "")
+
+		wrapped := &statCountingDirReaderBackend{Backend: mem}
+		st := &treeScanState{
+			scanner: NewScanner(newMemoryRepo(), nil, nil, ScannerConfig{}),
+			target:  LibraryTarget{LibraryID: 1, Kind: LibraryKindTV, Backend: wrapped},
+		}
+		sidecars, listed, err := st.tryListParentDir(ctx, "Severance (2022)")
+		if err != nil || !listed {
+			t.Fatalf("tryListParentDir(Memory) = (listed=%v, err=%v), want listed=true", listed, err)
+		}
+		if wrapped.readDirs.Load() != 1 || wrapped.statCalls.Load() != 0 {
+			t.Fatalf("expected 1 ReadDir and 0 Stat calls, got readDirs=%d stats=%d", wrapped.readDirs.Load(), wrapped.statCalls.Load())
+		}
+		if len(sidecars) != 2 {
+			t.Fatalf("expected 2 parent-inheritable sidecars, got %+v", sidecars)
+		}
+	})
+}
+
+func TestAddStreamEntryMidDirFlushKeepsSiblingMediaAndSidecars(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC).UnixNano()
+
+	mem := storage.NewMemoryBackend()
+	// PartitionSize = 2: Alpha.mkv (#1), Film.mkv (#2 hits partSize), followed by
+	// same-stem Film.mp4, Film.nfo, Film.srt, then Gamma.mkv (#3 starts next batch).
+	// Film.mkv, Film.mp4, Film.nfo, and Film.srt MUST stay in the same batch!
+	_ = mem.Put("Flat/Alpha (2020).mkv", []byte("alpha"), t0, "")
+	_ = mem.Put("Flat/Film (2021).mkv", []byte("film-mkv"), t0, "")
+	_ = mem.Put("Flat/Film (2021).mp4", []byte("film-mp4"), t0, "")
+	_ = mem.Put("Flat/Film (2021).nfo", []byte("<movie/>"), t0, "")
+	_ = mem.Put("Flat/Film (2021).en.srt", []byte("1\n00:00:01,000 --> 00:00:02,000\nhi\n"), t0, "")
+	_ = mem.Put("Flat/Gamma (2022).mkv", []byte("gamma"), t0, "")
+
+	repo := &bindingInspectRepo{memoryRepo: newMemoryRepo()}
+	sc := NewScanner(repo, nil, nil, ScannerConfig{Workers: 1, BatchSize: 16, PartitionSize: 2})
+	if st, err := sc.ScanLibrary(ctx, LibraryTarget{LibraryID: 1, Kind: LibraryKindMovie, Backend: mem}); err != nil || st.Upserted != 4 {
+		t.Fatalf("ScanLibrary: stats=%+v err=%v", st, err)
+	}
+
+	var mkvAsset, mp4Asset *ScannedAsset
+	for bi := range repo.batches {
+		for ai := range repo.batches[bi].Assets {
+			a := &repo.batches[bi].Assets[ai]
+			switch a.RelPath {
+			case "Flat/Film (2021).mkv":
+				mkvAsset = a
+			case "Flat/Film (2021).mp4":
+				mp4Asset = a
+			}
+		}
+	}
+	if mkvAsset == nil || mp4Asset == nil {
+		t.Fatalf("missing Film assets in batches: %+v", repo.batches)
+	}
+	if len(mkvAsset.SidecarMetadata) != 1 || len(mkvAsset.SidecarSubtitles) != 1 {
+		t.Fatalf("Film.mkv lost sidecars across mid-dir flush: meta=%v subs=%v", mkvAsset.SidecarMetadata, mkvAsset.SidecarSubtitles)
+	}
+	if len(mp4Asset.SidecarMetadata) != 1 || len(mp4Asset.SidecarSubtitles) != 1 {
+		t.Fatalf("Film.mp4 lost sidecars across mid-dir flush: meta=%v subs=%v", mp4Asset.SidecarMetadata, mp4Asset.SidecarSubtitles)
+	}
+}
+
+func TestPreindexedDirSidecarsPerChunk(t *testing.T) {
+	sidecars := []bufferedSidecar{
+		{kind: sidecarKindMetadata, relPath: "Flat/movie.nfo"},
+		{kind: sidecarKindArtwork, relPath: "Flat/poster.jpg"},
+		{kind: sidecarKindMetadata, relPath: "Flat/Film.2021.1080p.nfo"},
+		{kind: sidecarKindArtwork, relPath: "Flat/Film.2021.1080p-poster.jpg"},
+		{kind: sidecarKindSubtitle, relPath: "Flat/Film.2021.1080p.srt"},
+		{kind: sidecarKindSubtitle, relPath: "Flat/Film.2021.1080p.en.forced.srt"},
+		{kind: sidecarKindMetadata, relPath: "Flat/Other.2022.nfo"},
+		{kind: sidecarKindSubtitle, relPath: "Flat/Other.2022.en.srt"},
+	}
+	idx := newPreindexedDirSidecars(sidecars)
+
+	chunk1 := idx.forMediaChunk([]storage.FileEntry{{RelPath: "Flat/Film.2021.1080p.mkv"}})
+	got1 := make([]string, 0, len(chunk1))
+	for _, sc := range chunk1 {
+		got1 = append(got1, sc.relPath)
+	}
+	slices.Sort(got1)
+	want1 := []string{
+		"Flat/Film.2021.1080p-poster.jpg",
+		"Flat/Film.2021.1080p.en.forced.srt",
+		"Flat/Film.2021.1080p.nfo",
+		"Flat/Film.2021.1080p.srt",
+		"Flat/movie.nfo",
+		"Flat/poster.jpg",
+	}
+	if !slices.Equal(got1, want1) {
+		t.Fatalf("chunk1 sidecars = %v, want %v", got1, want1)
+	}
+
+	chunk2 := idx.forMediaChunk([]storage.FileEntry{{RelPath: "Flat/Other.2022.mkv"}})
+	got2 := make([]string, 0, len(chunk2))
+	for _, sc := range chunk2 {
+		got2 = append(got2, sc.relPath)
+	}
+	slices.Sort(got2)
+	want2 := []string{
+		"Flat/Other.2022.en.srt",
+		"Flat/Other.2022.nfo",
+		"Flat/movie.nfo",
+		"Flat/poster.jpg",
+	}
+	if !slices.Equal(got2, want2) {
+		t.Fatalf("chunk2 sidecars = %v, want %v", got2, want2)
+	}
 }

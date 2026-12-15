@@ -436,19 +436,11 @@ func (p *Pool) Start(ctx context.Context) error {
 			"err", errors.Join(errs...),
 		)
 		for range errs {
-			p.bgWG.Add(1)
-			go func() {
-				defer p.bgWG.Done()
-				p.respawnOne()
-			}()
+			p.startBg(p.respawnOne)
 		}
 	}
 	if p.cfg.IdleReapTimeout > 0 {
-		p.bgWG.Add(1)
-		go func() {
-			defer p.bgWG.Done()
-			p.reapIdleHelpersLoop()
-		}()
+		p.startBg(p.reapIdleHelpersLoop)
 	}
 	return nil
 }
@@ -493,10 +485,10 @@ func (p *Pool) Close(ctx context.Context) error {
 			continue
 		}
 
-		p.unregisterHelper(h)
 		shutdownWG.Add(1)
 		go func(helper *warmHelper) {
 			defer shutdownWG.Done()
+			defer p.unregisterHelper(helper)
 			helper.shutdown(p.shutdownTimeoutFor(ctx))
 		}(h)
 	}

@@ -226,24 +226,24 @@ func (p *Pool) releaseHelper(h *warmHelper, countJob bool) {
 	h.stateMu.Unlock()
 	p.idleMu.Unlock()
 
-	if needRespawn && p.shouldRespawn() {
-		p.respawns.Add(1)
-		p.bgWG.Add(1)
-		go func() {
-			defer p.bgWG.Done()
-			p.respawnOne()
-		}()
+	if needRespawn {
+		p.mu.Lock()
+		if p.shouldRespawnLocked() && p.startBgLocked(p.respawnOne) {
+			p.respawns.Add(1)
+		}
+		p.mu.Unlock()
 	}
 
 	if !claim {
 		return
 	}
-	p.unregisterHelper(h)
-	p.bgWG.Add(1)
-	go func() {
-		defer p.bgWG.Done()
+	if !p.startBg(func() {
+		defer p.unregisterHelper(h)
 		h.shutdown(p.cfg.CancelTimeout)
-	}()
+	}) {
+		defer p.unregisterHelper(h)
+		h.shutdown(p.cfg.CancelTimeout)
+	}
 }
 
 func (p *Pool) retireHelperAndRespawn(h *warmHelper) {
@@ -266,23 +266,48 @@ func (p *Pool) retireHelperAndRespawn(h *warmHelper) {
 	h.stateMu.Unlock()
 	p.idleMu.Unlock()
 
-	p.unregisterHelper(h)
 	if !claim {
 		h.kill()
 		return
 	}
-	doRespawn := needRespawn && p.shouldRespawn()
-	if doRespawn {
+	doRespawn := false
+	p.mu.Lock()
+	if needRespawn && p.shouldRespawnLocked() {
+		doRespawn = true
+	}
+	started := p.startBgLocked(func() {
+		h.kill()
+		p.unregisterHelper(h)
+		if doRespawn && !p.isClosed() {
+			p.respawnOne()
+		}
+	})
+	if started && doRespawn {
 		p.respawns.Add(1)
+	}
+	p.mu.Unlock()
+	if !started {
+		h.kill()
+		p.unregisterHelper(h)
+	}
+}
+
+func (p *Pool) startBgLocked(fn func()) bool {
+	if p.closed {
+		return false
 	}
 	p.bgWG.Add(1)
 	go func() {
 		defer p.bgWG.Done()
-		h.kill()
-		if doRespawn && !p.isClosed() {
-			p.respawnOne()
-		}
+		fn()
 	}()
+	return true
+}
+
+func (p *Pool) startBg(fn func()) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.startBgLocked(fn)
 }
 
 func (p *Pool) countActiveHelpersLocked() int {
@@ -298,9 +323,7 @@ func (p *Pool) countActiveHelpersLocked() int {
 	return activeHelpers
 }
 
-func (p *Pool) shouldRespawn() bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+func (p *Pool) shouldRespawnLocked() bool {
 	if p.closed {
 		return false
 	}
@@ -431,13 +454,13 @@ func (p *Pool) reapIdleHelpersOnce(now time.Time) {
 	p.idleMu.Unlock()
 
 	for _, h := range toReap {
-		p.unregisterHelper(h)
 		p.cfg.Logger.Info("reaping idle GPU helper",
 			"lane", p.cfg.Lane,
 			"pid", h.pid,
 			"idle_timeout", p.cfg.IdleReapTimeout.String(),
 		)
 		h.shutdown(p.cfg.CancelTimeout)
+		p.unregisterHelper(h)
 	}
 }
 
@@ -514,6 +537,7 @@ func (p *Pool) addHelper(h *warmHelper, decSpawning bool) bool {
 	p.idleMu.Unlock()
 
 	if !added {
+		h.shutdown(p.cfg.CancelTimeout)
 		p.unregisterHelper(h)
 		return false
 	}

@@ -32,26 +32,22 @@ const (
 )
 
 // ExistingAsset captures the persisted file metadata needed for O(1) skip
-// comparison, move/rename relocation, and single-query binding reuse during
-// incremental library rescans.
+// comparison and move/rename relocation during incremental library rescans.
 type ExistingAsset struct {
-	ItemID           int64
-	AssetID          int64
-	VersionID        int64
-	PartIndex        int
-	SourceKey        string
-	VersionLabel     string
-	ItemCanonicalKey string
-	ItemActive       bool
-	RelPath          string
-	FileSize         int64
-	MtimeNS          int64
-	ETag             string
-	MediaRevision    int32
-	JobsRevision     int32
-	Fingerprint      string
-	Status           string
-	SidecarDigest    string
+	ItemID        int64
+	AssetID       int64
+	VersionID     int64
+	PartIndex     int
+	SourceKey     string
+	RelPath       string
+	FileSize      int64
+	MtimeNS       int64
+	ETag          string
+	MediaRevision int32
+	JobsRevision  int32
+	Fingerprint   string
+	Status        string
+	SidecarDigest string
 }
 
 // ScannedAsset holds a newly discovered or modified media file along with its
@@ -70,9 +66,6 @@ type ScannedAsset struct {
 	SidecarBackdrops []string
 	SidecarDigest    string
 	MediaRevision    int32
-	// Existing carries the preloaded media_assets row when the scanner already
-	// checked this path (nil when the path did not exist or was not pre-checked).
-	Existing *ExistingAsset
 }
 
 // IngestBatch carries a bounded batch of probed assets (and optional missing paths)
@@ -80,11 +73,11 @@ type ScannedAsset struct {
 type IngestBatch struct {
 	Assets       []ScannedAsset
 	MissingPaths []string
-	// ExistingChecked indicates that the caller already queried existing
-	// media_assets rows for Assets and attached any found row to ScannedAsset.Existing.
-	// When true, PGRepository skips redundant media_assets binding lookups for
-	// genuinely new paths and normal unmodified bindings.
-	ExistingChecked bool
+	// LibraryWasEmpty indicates that the caller verified via LibraryPresenceRepository
+	// (without excluding status='missing' rows with empty fingerprints) that the
+	// library had zero persisted media_assets rows before the scan started.
+	// Only when true may PGRepository skip in-transaction FOR UPDATE binding lookups.
+	LibraryWasEmpty bool
 }
 
 // UpsertedRecord reports the persisted database identifiers for an upserted asset.
@@ -157,6 +150,13 @@ type PagedAssetRepository interface {
 // indexed query regardless of directory walk order.
 type BatchPathAssetRepository interface {
 	LoadExistingAssetsByPaths(ctx context.Context, libraryID int64, relPaths []string) (map[string]ExistingAsset, error)
+}
+
+// LibraryPresenceRepository is an optional Repository extension that checks
+// whether a library contains any persisted media_assets row at all (including
+// status='missing' rows with empty fingerprints) in one indexed probe.
+type LibraryPresenceRepository interface {
+	HasAnyAssets(ctx context.Context, libraryID int64) (bool, error)
 }
 
 // ActiveAssetRef carries the minimal identifier pair required for EOF absence

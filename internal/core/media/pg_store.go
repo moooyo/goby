@@ -472,7 +472,7 @@ func (r *PGAssetResolver) resolveMeta(ctx context.Context, assetID int64, direct
 		batch.Queue(`
 			SELECT
 				stream_index, kind, codec, profile, bit_depth, chroma, width, height,
-				color_space, color_transfer, dv_profile, is_interlaced,
+				color_space, color_transfer, dv_profile, dv_bl_compat_id, is_interlaced,
 				language, title, channels, is_default, is_forced, is_external, blob_key
 			FROM media_streams
 			WHERE asset_id = $1
@@ -526,6 +526,7 @@ func (r *PGAssetResolver) resolveMeta(ctx context.Context, assetID int64, direct
 				colorSpace    string
 				colorTransfer string
 				dvProfile     int16
+				dvBLCompatID  int16
 				isInterlaced  bool
 				language      string
 				title         string
@@ -537,7 +538,7 @@ func (r *PGAssetResolver) resolveMeta(ctx context.Context, assetID int64, direct
 			)
 			if err := rows.Scan(
 				&idx, &kind, &codec, &profile, &bitDepth, &chroma, &width, &height,
-				&colorSpace, &colorTransfer, &dvProfile, &isInterlaced,
+				&colorSpace, &colorTransfer, &dvProfile, &dvBLCompatID, &isInterlaced,
 				&language, &title, &channels, &isDefault, &isForced, &isExternal, &blobKey,
 			); err != nil {
 				rows.Close()
@@ -557,6 +558,7 @@ func (r *PGAssetResolver) resolveMeta(ctx context.Context, assetID int64, direct
 						ColorSpace:    colorSpace,
 						ColorTransfer: colorTransfer,
 						DVProfile:     int(dvProfile),
+						DVBLCompatID:  int(dvBLCompatID),
 						Interlaced:    isInterlaced,
 					}
 				}

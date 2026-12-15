@@ -506,6 +506,7 @@ func (sy *SearchSyncer) Start(ctx context.Context) {
 		runFlush := func() {
 			stopWakeTimer()
 			if !sy.hasPendingWork() {
+				lastFlushFailed = false
 				return
 			}
 			lastFlushFailed = sy.FlushDirty(runCtx) != nil
@@ -768,6 +769,9 @@ func (sy *SearchSyncer) CatchUp(ctx context.Context) error {
 	if needsRebuild {
 		return sy.FullRebuild(ctx)
 	}
+	sy.mu.Lock()
+	sy.needsSweep = true
+	sy.mu.Unlock()
 	if err := sy.SweepUpdated(ctx); err != nil {
 		return err
 	}

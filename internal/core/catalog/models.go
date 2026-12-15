@@ -129,6 +129,7 @@ type MediaStream struct {
 	ColorSpace    string `json:"color_space,omitempty"`
 	ColorTransfer string `json:"color_transfer,omitempty"`
 	DVProfile     int16  `json:"dv_profile,omitempty"`
+	DVBLCompatID  int16  `json:"-"`
 	IsInterlaced  bool   `json:"is_interlaced,omitempty"`
 	Channels      int16  `json:"channels,omitempty"`
 	ChannelLayout string `json:"channel_layout,omitempty"`

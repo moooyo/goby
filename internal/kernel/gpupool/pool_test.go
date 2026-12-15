@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -2131,6 +2132,99 @@ func TestProbeHardwareWithHelperFallbackToSoftware(t *testing.T) {
 	}
 	if hw, _ := ProbeHardwareWithHelper(context.Background(), "", hwspec.BackendSoftware, ""); hw.Backend != hwspec.BackendSoftware {
 		t.Fatalf("software backend = %q, want software", hw.Backend)
+	}
+}
+
+func TestPoolCloseConcurrentWithRetirementAndRespawn(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("AF_UNIX socketpair helper pool requires Unix")
+	}
+
+	t.Setenv(envWantGPUPoolMock, "1")
+	t.Setenv(envGPUPoolMockLog, filepath.Join(t.TempDir(), "close-race.log"))
+
+	for round := 0; round < 6; round++ {
+		pool := New(Config{
+			HelperBin:          os.Args[0],
+			HelperArgs:         []string{"-test.run=^TestGPUPoolMockHelper$", "--"},
+			PoolSize:           3,
+			MaxJobsPerHelper:   1, // force retirement + respawn on every normal completion
+			StartupTimeout:     5 * time.Second,
+			CancelTimeout:      2 * time.Second,
+			AcquireWait:        500 * time.Millisecond,
+			RespawnBaseBackoff: 5 * time.Millisecond,
+			RespawnMaxBackoff:  25 * time.Millisecond,
+			Hardware:           hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware},
+			Logger:             slog.New(slog.NewTextHandler(io.Discard, nil)),
+		})
+		if err := pool.Start(context.Background()); err != nil {
+			t.Fatalf("round %d pool.Start: %v", round, err)
+		}
+
+		var (
+			pidMu   sync.Mutex
+			seenPID = make(map[int]struct{})
+		)
+		recordPIDs := func() {
+			pidMu.Lock()
+			for _, pid := range pool.ActiveHelperPIDs() {
+				if pid > 0 {
+					seenPID[pid] = struct{}{}
+				}
+			}
+			if pid := pool.LastHelperPID(); pid > 0 {
+				seenPID[pid] = struct{}{}
+			}
+			pidMu.Unlock()
+		}
+		recordPIDs()
+
+		var jobWG sync.WaitGroup
+		for i := 0; i < 6; i++ {
+			jobWG.Add(1)
+			go func(idx int) {
+				defer jobWG.Done()
+				jobID := fmt.Sprintf("ok-close-%d-%d", round, idx)
+				if idx%3 == 0 {
+					jobID = "crash"
+				}
+				_ = pool.RunJob(context.Background(), helperwire.JobStartPayload{
+					JobID:      jobID,
+					StreamKey:  fmt.Sprintf("close-stream-%d", idx),
+					Mode:       "window_cmaf",
+					InputMode:  "local_file",
+					VideoCodec: "h264",
+				}, nil, func(r io.Reader) (bool, error) {
+					_, rerr := io.ReadAll(r)
+					return false, rerr
+				})
+				recordPIDs()
+			}(i)
+		}
+
+		// Close concurrently while jobs are completing, crashing, retiring, and respawning.
+		time.Sleep(time.Duration(round%3) * 10 * time.Millisecond)
+		recordPIDs()
+
+		closeCtx, cancelClose := context.WithTimeout(context.Background(), 5*time.Second)
+		closeErr := pool.Close(closeCtx)
+		cancelClose()
+		jobWG.Wait()
+		if closeErr != nil {
+			t.Fatalf("round %d pool.Close: %v", round, closeErr)
+		}
+
+		if rem := pool.ActiveHelperPIDs(); len(rem) != 0 {
+			t.Fatalf("round %d helpers still registered after Close: %v", round, rem)
+		}
+		if st := pool.Stats(); st.HelperProcesses != 0 {
+			t.Fatalf("round %d HelperProcesses=%d after Close, want 0", round, st.HelperProcesses)
+		}
+		for pid := range seenPID {
+			if err := syscall.Kill(pid, 0); err == nil {
+				t.Fatalf("round %d helper pid %d still alive after Close returned nil", round, pid)
+			}
+		}
 	}
 }
 
