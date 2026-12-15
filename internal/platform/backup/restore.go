@@ -239,15 +239,6 @@ func Restore(ctx context.Context, pool *pgxpool.Pool, blobStore blob.Store, opts
 		return RestoreResult{}, err
 	}
 
-	// Clear ephemeral playback leases if present so stale leases never survive restore.
-	if hasLeases, err := pgTableExists(ctx, tx, "playback_active_leases"); err != nil {
-		return RestoreResult{}, fmt.Errorf("restore: check playback_active_leases: %w", err)
-	} else if hasLeases {
-		if _, err := tx.Exec(ctx, `TRUNCATE TABLE playback_active_leases`); err != nil {
-			return RestoreResult{}, fmt.Errorf("restore: clear playback_active_leases: %w", err)
-		}
-	}
-
 	// Clear ephemeral background jobs so pre-restore or prior-generation jobs
 	// never execute against the restored dataset, then transactionally enqueue
 	// durable rebuild jobs for every missing rebuildable blob obligation.
@@ -257,33 +248,6 @@ func Restore(ctx context.Context, pool *pgxpool.Pool, blobStore blob.Store, opts
 	scheduledJobs, err := scheduleRestoreRebuildJobsTx(ctx, tx, missingRebuildable)
 	if err != nil {
 		return RestoreResult{}, err
-	}
-
-	// Ensure search_outbox is empty and reset the pruned floor watermark;
-	// every replica detects the new dataset generation and cold-rebuilds cleanly.
-	if _, err := tx.Exec(ctx, `TRUNCATE TABLE search_outbox RESTART IDENTITY`); err != nil {
-		return RestoreResult{}, fmt.Errorf("restore: clear search_outbox: %w", err)
-	}
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO search_outbox_state (id, pruned_txid, pruned_seq, updated_at)
-		VALUES (1, '0'::xid8, 0, now())
-		ON CONFLICT (id) DO UPDATE SET
-			pruned_txid = '0'::xid8,
-			pruned_seq = 0,
-			updated_at = now()`); err != nil {
-		return RestoreResult{}, fmt.Errorf("restore: reset search_outbox_state: %w", err)
-	}
-	if _, err := tx.Exec(ctx, `TRUNCATE TABLE cluster_events RESTART IDENTITY`); err != nil {
-		return RestoreResult{}, fmt.Errorf("restore: clear cluster_events: %w", err)
-	}
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO cluster_events_state (id, pruned_txid, pruned_seq, updated_at)
-		VALUES (1, '0'::xid8, 0, now())
-		ON CONFLICT (id) DO UPDATE SET
-			pruned_txid = '0'::xid8,
-			pruned_seq = 0,
-			updated_at = now()`); err != nil {
-		return RestoreResult{}, fmt.Errorf("restore: reset cluster_events_state: %w", err)
 	}
 
 	datasetGen, err := assignFreshDatasetGenerationTx(ctx, tx, prevDatasetEpoch, verified.Manifest.DatasetGeneration)

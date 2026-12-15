@@ -62,7 +62,7 @@ func (r *PGRepository) UpdateEdition(ctx context.Context, itemID, versionID, rev
 		if err != nil {
 			return err
 		}
-		return pg.RecordCatalogOutboxTx(ctx, tx, pg.CatalogOutboxRecord{Op: pg.SearchOutboxUpsert, LibraryID: libraryID, ItemIDs: []int64{itemID}})
+		return pg.TouchSearchUpdatedAtTx(ctx, tx, []int64{itemID})
 	})
 	return state, libraryID, err
 }

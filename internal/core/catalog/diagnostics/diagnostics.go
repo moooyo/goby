@@ -11,7 +11,6 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/moooyo/goby/internal/core/catalog"
-	"github.com/moooyo/goby/internal/platform/pg"
 )
 
 // Diagnostic category constants accepted by DiagnosticsStore.QueryMediaDiagnostics.
@@ -931,13 +930,6 @@ func (s *DiagnosticsStore) ResetAssetProbePending(ctx context.Context, assetID i
 	if err != nil {
 		return AssetReprobeTarget{}, fmt.Errorf("catalog: reset asset %d probe_source: %w", assetID, err)
 	}
-	if err := pg.RecordCatalogOutboxTx(ctx, tx, pg.CatalogOutboxRecord{
-		Op:        pg.SearchOutboxInvalidate,
-		LibraryID: target.LibraryID,
-		AssetIDs:  []int64{target.AssetID},
-	}); err != nil {
-		return AssetReprobeTarget{}, fmt.Errorf("catalog: record asset %d reprobe outbox: %w", assetID, err)
-	}
 	if err := tx.Commit(ctx); err != nil {
 		return AssetReprobeTarget{}, fmt.Errorf("catalog: commit reset asset %d probe_source: %w", assetID, err)
 	}
@@ -1058,15 +1050,7 @@ func (s *DiagnosticsStore) ResetLibraryProbesPending(
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	if len(assetIDs) > 0 && normScope != ReprobeScopePending {
-		if err := pg.RecordCatalogOutboxTx(ctx, tx, pg.CatalogOutboxRecord{
-			Op:        pg.SearchOutboxInvalidate,
-			LibraryID: libraryID,
-			AssetIDs:  assetIDs,
-		}); err != nil {
-			return nil, fmt.Errorf("catalog: record library %d reprobe outbox: %w", libraryID, err)
-		}
-	}
+	_ = assetIDs
 	if err := tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("catalog: commit reset library %d probes: %w", libraryID, err)
 	}

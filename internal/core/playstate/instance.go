@@ -349,36 +349,18 @@ type TerminalReceipt struct {
 	CommittedAtUnixMS  int64      `json:"committed_at_unix_ms"`
 }
 
-// StopPlaybackResult is returned by Service.StopPlayback and PlaybackInstanceStore.CommitPlaybackStop.
+// StopPlaybackResult is returned by Service.StopPlayback.
 type StopPlaybackResult struct {
 	State        ItemState       `json:"state"`
 	Receipt      TerminalReceipt `json:"receipt"`
 	Deduplicated bool            `json:"deduplicated"`
 }
 
-// LeaseHeartbeatUpdate carries coalesced lease state synced by Service.Flush
-// so cross-node stops observe the latest state, monotonic revisions, and
-// heartbeat-derived lease expiry without extending idle streams.
-type LeaseHeartbeatUpdate struct {
-	PlaybackID     int64
-	State          PlaybackState
-	EventSeq       int64
-	IntentRevision int64
-	PlanRevision   int64
-	ExpiresAt      time.Time
-}
-
-// PlaybackInstanceStore is an optional extension of Store supporting atomic
-// cross-node per-user playback admission leases, monotonic resume ownership
-// versions, and durable idempotent terminal receipts with progress fencing.
-type PlaybackInstanceStore interface {
-	AdmitPlaybackLease(ctx context.Context, req AdmitPlaybackRequest, expiresAt time.Time) (AdmitPlaybackResult, error)
-	LookupActivePlaybackLease(ctx context.Context, playbackID int64, now time.Time) (ActiveStream, bool, error)
-	ConfirmPlaybackPresented(ctx context.Context, playbackID, authSessionID, userID, itemID int64, now time.Time) (int64, error)
-	RenewPlaybackLeases(ctx context.Context, updates []LeaseHeartbeatUpdate) error
-	ReleasePlaybackLease(ctx context.Context, playbackID int64) error
-	CommitPlaybackStop(ctx context.Context, req StopPlaybackRequest, wasPresented bool, ownerVersion int64) (StopPlaybackResult, error)
-	GetTerminalReceipt(ctx context.Context, playbackID int64) (TerminalReceipt, bool, error)
+// StopStore is an optional extension of Store supporting idempotent terminal
+// stop persistence directly on user_item_state via last_playback_id and
+// active_playback_id fencing (zero separate lease or receipt tables).
+type StopStore interface {
+	CommitPlaybackStop(ctx context.Context, req StopPlaybackRequest, wasPresented, completed bool) (ItemState, bool, error)
 }
 
 func authSessionMatches(expected, actual int64) bool {

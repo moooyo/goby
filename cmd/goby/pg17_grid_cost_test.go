@@ -119,12 +119,12 @@ func TestPG17GridCost(t *testing.T) {
 		syncer := catalog.NewSearchSyncer(repo, c, nil, catalog.SearchSyncerConfig{BatchSize: 2000})
 		end := benchCPUPhase(t, "build")
 		now := time.Now()
-		n, err := syncer.FullRebuild(ctx)
+		err := syncer.FullRebuild(ctx)
 		end()
-		if err != nil || n != size {
-			t.Fatalf("index: %d/%d: %v", n, size, err)
+		if err != nil {
+			t.Fatalf("index: %v", err)
 		}
-		t.Logf("GRID indexed=%d users=%d build=%s", n, size, time.Since(now))
+		t.Logf("GRID indexed=%d users=%d build=%s", size, size, time.Since(now))
 	}()
 	for i, bin := range arms {
 		label := fmt.Sprintf("%d-%d", size, i)

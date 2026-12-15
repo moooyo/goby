@@ -152,14 +152,14 @@ func TestPG17CoreBoundaries(t *testing.T) {
 		}
 		setName(2, "example")
 		setName(3, "example")
-		var before int64
-		if err := db.QueryRow(ctx, `SELECT max(seq) FROM search_outbox`).Scan(&before); err != nil {
+		if _, err := db.Exec(ctx, `UPDATE catalog_items SET search_updated_at = now() - interval '1 hour'`); err != nil {
 			t.Fatal(err)
 		}
+		before := time.Now().UTC().Add(-time.Second)
 		setName(1, "Example")
-		var scoped bool
-		if err := db.QueryRow(ctx, `SELECT count(*)=2 AND bool_or(library_id=1 AND item_ids=ARRAY[1,3]::bigint[]) AND bool_or(library_id=2 AND item_ids=ARRAY[2]::bigint[]) FROM search_outbox WHERE op=1 AND seq>$1`, before).Scan(&scoped); err != nil || !scoped {
-			t.Fatalf("rename scopes: %v %v", scoped, err)
+		var touched int
+		if err := db.QueryRow(ctx, `SELECT count(*) FROM catalog_items WHERE id IN (1,2,3) AND search_updated_at >= $1`, before).Scan(&touched); err != nil || touched != 3 {
+			t.Fatalf("rename touched search_updated_at: %d/3 err=%v", touched, err)
 		}
 	})
 }

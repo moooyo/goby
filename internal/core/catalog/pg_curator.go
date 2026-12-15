@@ -3,8 +3,6 @@ package catalog
 import (
 	"context"
 	"fmt"
-
-	"github.com/moooyo/goby/internal/platform/pg"
 )
 
 // UpsertManualMarker atomically replaces any existing marker of the same kind
@@ -31,9 +29,6 @@ func (r *PGRepository) UpsertManualMarker(ctx context.Context, assetID int64, ma
 	`, assetID, marker.Kind, marker.StartMS, marker.EndMS, marker.Title); err != nil {
 		return MediaMarker{}, fmt.Errorf("curator: insert manual marker: %w", err)
 	}
-	if err := pg.RecordAssetInvalidationTx(ctx, tx, assetID); err != nil {
-		return MediaMarker{}, fmt.Errorf("curator: record marker outbox: %w", err)
-	}
 	if err := tx.Commit(ctx); err != nil {
 		return MediaMarker{}, fmt.Errorf("curator: commit marker: %w", err)
 	}
@@ -59,9 +54,6 @@ func (r *PGRepository) DeleteMarker(ctx context.Context, assetID int64, kind str
 		WHERE asset_id = $1 AND kind = $2
 	`, assetID, kind); err != nil {
 		return fmt.Errorf("curator: delete marker: %w", err)
-	}
-	if err := pg.RecordAssetInvalidationTx(ctx, tx, assetID); err != nil {
-		return fmt.Errorf("curator: record delete marker outbox: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("curator: commit delete marker: %w", err)
@@ -110,10 +102,6 @@ func (r *PGRepository) AddExternalSubtitleStream(ctx context.Context, assetID in
 	`, assetID, nextIndex, stream.Codec, stream.Language, stream.Title, stream.IsDefault, stream.IsForced, stream.BlobKey); err != nil {
 		return MediaStream{}, fmt.Errorf("curator: insert external subtitle stream: %w", err)
 	}
-	if err := pg.RecordAssetInvalidationTx(ctx, tx, assetID); err != nil {
-		return MediaStream{}, fmt.Errorf("curator: record external subtitle outbox: %w", err)
-	}
-
 	if err := tx.Commit(ctx); err != nil {
 		return MediaStream{}, fmt.Errorf("curator: commit external subtitle: %w", err)
 	}

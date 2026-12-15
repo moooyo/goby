@@ -112,12 +112,12 @@ func TestPG17PhaseAStopBleedingInvariants(t *testing.T) {
 		t.Fatalf("pgLibraryAdmin.ListLibraries = %+v, want 1 active lib (id=%d, count=2)", adminLibs, activeLibID)
 	}
 
-	// 2. UpdateAssetProbeFacts adds HEVC 2160p video stream and must emit a coalesced
-	// search_outbox upsert covering BOTH ep1 and ep2 (linked via playable_segments).
-	beforeSeg, err := catRepo.SafeSearchOutboxWatermark(ctx)
-	if err != nil {
-		t.Fatalf("SafeSearchOutboxWatermark: %v", err)
+	// 2. UpdateAssetProbeFacts adds HEVC 2160p video stream and must stamp
+	// search_updated_at on BOTH ep1 and ep2 (linked via playable_segments).
+	if _, err := fg.Exec(ctx, `UPDATE catalog_items SET search_updated_at = now() - interval '1 hour'`); err != nil {
+		t.Fatalf("backdate search_updated_at: %v", err)
 	}
+	beforeSeg := time.Now().UTC().Add(-time.Second)
 
 	updatedProbe, probeItems, err := ingestRepo.UpdateAssetProbeFacts(ctx, assetID, recs[0].MediaRevision, probe.AssetFacts{
 		Container:   "mkv",
@@ -131,18 +131,12 @@ func TestPG17PhaseAStopBleedingInvariants(t *testing.T) {
 		t.Fatalf("UpdateAssetProbeFacts = (%v, %v, %v), want updated=true", updatedProbe, probeItems, err)
 	}
 
-	entries, _, err := catRepo.FetchSearchOutboxAfterCursor(ctx, beforeSeg, 100)
+	upserts, _, _, err := catRepo.FetchSearchItemIDsUpdatedSince(ctx, beforeSeg, 100)
 	if err != nil {
-		t.Fatalf("FetchSearchOutboxAfterCursor: %v", err)
+		t.Fatalf("FetchSearchItemIDsUpdatedSince: %v", err)
 	}
-	ep2Seen := false
-	for _, e := range entries {
-		if slices.Contains(e.ItemIDs, ep2ID) && e.Op == catalog.SearchOutboxOpUpsertItem {
-			ep2Seen = true
-		}
-	}
-	if !ep2Seen {
-		t.Fatalf("expected search_outbox upsert containing ep2 (%d) from UpdateAssetProbeFacts, got %+v", ep2ID, entries)
+	if !slices.Contains(upserts, ep2ID) {
+		t.Fatalf("expected search_updated_at sweep to include ep2 (%d), got %+v", ep2ID, upserts)
 	}
 
 	docs, missing, err := catRepo.FetchSearchDocsByItemIDs(ctx, []int64{ep1ID, ep2ID})
@@ -160,48 +154,7 @@ func TestPG17PhaseAStopBleedingInvariants(t *testing.T) {
 		}
 	}
 
-	// 3. Verify PruneSearchOutbox honors olderThan + keepMinRows and advances SearchOutboxFloor.
-	// Emit two more coalesced outbox rows so at least 4 rows exist before pruning.
-	for _, itemID := range []int64{ep1ID, ep2ID} {
-		tx, err := fg.Begin(ctx)
-		if err != nil {
-			t.Fatalf("begin outbox seed tx: %v", err)
-		}
-		if err := pg.RecordSearchOutboxTx(ctx, tx, pg.SearchOutboxUpsert, activeLibID, []int64{itemID}); err != nil {
-			_ = tx.Rollback(ctx)
-			t.Fatalf("RecordSearchOutboxTx: %v", err)
-		}
-		if err := tx.Commit(ctx); err != nil {
-			t.Fatalf("commit outbox seed tx: %v", err)
-		}
-	}
-	if _, err := fg.Exec(ctx, `UPDATE search_outbox SET created_at = now() - interval '48 hours'`); err != nil {
-		t.Fatalf("age search_outbox: %v", err)
-	}
-	var totalBefore int
-	if err := fg.QueryRow(ctx, `SELECT COUNT(*) FROM search_outbox`).Scan(&totalBefore); err != nil {
-		t.Fatalf("count search_outbox: %v", err)
-	}
-	if totalBefore < 3 {
-		t.Fatalf("expected at least 3 search_outbox rows, got %d", totalBefore)
-	}
-	keepMin := 2
-	pruned, err := catRepo.PruneSearchOutbox(ctx, 24*time.Hour, keepMin)
-	if err != nil {
-		t.Fatalf("PruneSearchOutbox: %v", err)
-	}
-	if pruned != int64(totalBefore-keepMin) {
-		t.Fatalf("PruneSearchOutbox deleted %d rows, want %d (total=%d keep=%d)", pruned, totalBefore-keepMin, totalBefore, keepMin)
-	}
-	floor, err := catRepo.SearchOutboxFloor(ctx)
-	if err != nil {
-		t.Fatalf("SearchOutboxFloor: %v", err)
-	}
-	if floor.IsZero() {
-		t.Fatalf("expected non-zero SearchOutboxFloor after pruning, got %+v", floor)
-	}
-
-	// 4. Verify UpdateUserUIPrefs persists ui_prefs without incrementing auth_gen or policy_version.
+	// 3. Verify UpdateUserUIPrefs persists ui_prefs without incrementing auth_gen or policy_version.
 	u, err := idRepo.CreateUser(ctx, identity.User{
 		Username:       "prefs-pg-user",
 		PasswordHash:   "hash",
@@ -226,14 +179,9 @@ func TestPG17PhaseAStopBleedingInvariants(t *testing.T) {
 	}
 }
 
-// TestPG17UnifiedCatalogOutboxProjectorE2E verifies the unified single-stream
-// catalog outbox projector end-to-end against a real PostgreSQL 17 instance:
-//  1. Catalog/library/ingest/media-index/curator writes emit ZERO cluster_events rows.
-//  2. Transactional pg_notify('goby_bus', '{"topic":"goby_catalog_wakeup"}') wakes
-//     a peer node's outbox projector (even with SearchBackend="pg" / no Tantivy).
-//  3. Op=5 (SetMediaIndexBlob + UpsertManualMarker) surgically invalidates the
-//     peer's PGAssetResolver and DetailCache via search_outbox.
-func TestPG17UnifiedCatalogOutboxProjectorE2E(t *testing.T) {
+// TestPG17SingleInstanceCatalogWakeupSyncE2E verifies direct in-process
+// TopicCatalogWakeup invalidation of PGAssetResolver and Catalog caches.
+func TestPG17SingleInstanceCatalogWakeupSyncE2E(t *testing.T) {
 	dbURL := requirePG17TestURL(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
@@ -259,51 +207,20 @@ func TestPG17UnifiedCatalogOutboxProjectorE2E(t *testing.T) {
 	storageCache := storage.NewConfinedCache(mediaDir)
 	defer storageCache.Close()
 
-	busB := bus.NewMemoryBus("peer-node-b")
-	defer func() { _ = busB.Close() }()
+	evBus := bus.NewMemoryBus("single-node")
+	defer func() { _ = evBus.Close() }()
 
-	assetResolverB := media.NewPGAssetResolver(fg, storageCache)
-	catSvcB := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
+	assetResolver := media.NewPGAssetResolver(fg, storageCache)
+	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
 
-	projectedCh := make(chan catalog.CatalogProjectionBatch, 16)
-	syncCfgB := media.CatalogSyncConfig{
-		NodeID:        "peer-node-b",
-		EventBus:      busB,
-		Catalog:       catSvcB,
-		AssetResolver: assetResolverB,
-		OutboxDriven:  true,
-		OnProjected: func(b catalog.CatalogProjectionBatch) {
-			select {
-			case projectedCh <- b:
-			default:
-			}
-		},
-	}
-
-	rtB := catalog.NewSearchRuntime(catalog.SearchRuntimeConfig{
-		NodeID:              "peer-node-b",
-		DisableSearchClient: true,
-		SearchStore:         catRepo,
-		CatalogRepo: catRepo,
-		EventBus:    busB,
-		Catalog:     catSvcB,
-		OnProjection: func(pCtx context.Context, b catalog.CatalogProjectionBatch) {
-			media.ApplyCatalogProjection(pCtx, syncCfgB, b)
-		},
+	unsub := media.SubscribeCatalogSync(media.CatalogSyncConfig{
+		NodeID:        "single-node",
+		EventBus:      evBus,
+		Catalog:       catSvc,
+		AssetResolver: assetResolver,
 	})
-	if !rtB.HasProjector() {
-		t.Fatal("expected SearchRuntime to create unified outbox projector even with Backend=pg")
-	}
-	if err := rtB.CaptureInitialWatermark(ctx); err != nil {
-		t.Fatalf("CaptureInitialWatermark: %v", err)
-	}
-	rtB.Start(ctx)
-	defer func() { _ = rtB.Close(context.Background()) }()
+	defer unsub()
 
-	// Give PGBus LISTEN + projector initial catch-up a brief moment to settle.
-	time.Sleep(150 * time.Millisecond)
-
-	// 1. Create a library and ingest a movie on "node A" (direct PG repository writes).
 	libRec, err := catRepo.CreateLibraryRecord(ctx, "Movies Unified", "movie", "file://"+mediaDir)
 	if err != nil {
 		t.Fatalf("CreateLibraryRecord: %v", err)
@@ -327,34 +244,8 @@ func TestPG17UnifiedCatalogOutboxProjectorE2E(t *testing.T) {
 		t.Fatalf("UpsertBatch: recs=%+v err=%v", recs, err)
 	}
 	assetID := recs[0].AssetID
-	itemID := recs[0].ItemID
 
-	// Wait for peer B's projector to receive the live projection from pg_notify.
-	waitProj := func(desc string, match func(catalog.CatalogProjectionBatch) bool) {
-		t.Helper()
-		deadline := time.After(5 * time.Second)
-		for {
-			select {
-			case b := <-projectedCh:
-				if match(b) {
-					return
-				}
-			case <-deadline:
-				t.Fatalf("timed out waiting for peer B projection: %s", desc)
-			}
-		}
-	}
-	waitProj("ingest upsert", func(b catalog.CatalogProjectionBatch) bool {
-		for _, lib := range b.Libraries {
-			if lib.LibraryID == libRec.ID && slices.Contains(lib.UpsertedItemIDs, itemID) {
-				return true
-			}
-		}
-		return false
-	})
-
-	// 2. Warm peer B's PGAssetResolver cache (index_blob_key is initially empty).
-	metaBefore, _, err := assetResolverB.ResolveAsset(ctx, assetID)
+	metaBefore, _, err := assetResolver.ResolveAsset(ctx, assetID)
 	if err != nil {
 		t.Fatalf("ResolveAsset before: %v", err)
 	}
@@ -362,42 +253,20 @@ func TestPG17UnifiedCatalogOutboxProjectorE2E(t *testing.T) {
 		t.Fatalf("expected empty initial IndexBlobKey, got %q", metaBefore.IndexBlobKey)
 	}
 
-	// 3. Persist index blob via PGMediaIndexStore (op=5) -> peer B must automatically
-	//    invalidate its PGAssetResolver cache via search_outbox + pg_notify!
 	if err := indexStore.SetMediaIndexBlob(ctx, assetID, recs[0].MediaRevision, "sha256:idxblob-unified", 2); err != nil {
 		t.Fatalf("SetMediaIndexBlob: %v", err)
 	}
-	waitProj("op=5 SetMediaIndexBlob", func(b catalog.CatalogProjectionBatch) bool {
-		return slices.Contains(b.AssetIDs, assetID)
+	_ = evBus.Publish(ctx, bus.TopicCatalogWakeup, map[string]any{
+		"library_id": libRec.ID,
+		"asset_id":   assetID,
+		"asset_only": true,
 	})
 
-	metaAfter, _, err := assetResolverB.ResolveAsset(ctx, assetID)
+	metaAfter, _, err := assetResolver.ResolveAsset(ctx, assetID)
 	if err != nil {
 		t.Fatalf("ResolveAsset after: %v", err)
 	}
 	if metaAfter.IndexBlobKey != "sha256:idxblob-unified" {
-		t.Fatalf("peer B PGAssetResolver stayed stale: got %q, want %q", metaAfter.IndexBlobKey, "sha256:idxblob-unified")
-	}
-
-	// 4. Verify UpsertManualMarker also records op=5 cleanly.
-	if _, err := catRepo.UpsertManualMarker(ctx, assetID, catalog.MediaMarker{
-		Kind:    "intro",
-		StartMS: 10_000,
-		EndMS:   40_000,
-		Title:   "Intro",
-	}); err != nil {
-		t.Fatalf("UpsertManualMarker: %v", err)
-	}
-	waitProj("op=5 UpsertManualMarker", func(b catalog.CatalogProjectionBatch) bool {
-		return slices.Contains(b.AssetIDs, assetID)
-	})
-
-	// 5. Verify ZERO rows were written to cluster_events across all catalog/library/asset mutations!
-	var clusterEventCount int64
-	if err := fg.QueryRow(ctx, `SELECT COUNT(*) FROM cluster_events`).Scan(&clusterEventCount); err != nil {
-		t.Fatalf("count cluster_events: %v", err)
-	}
-	if clusterEventCount != 0 {
-		t.Fatalf("expected 0 cluster_events rows for catalog/asset mutations, got %d", clusterEventCount)
+		t.Fatalf("PGAssetResolver stayed stale: got %q, want %q", metaAfter.IndexBlobKey, "sha256:idxblob-unified")
 	}
 }

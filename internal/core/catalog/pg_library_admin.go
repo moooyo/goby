@@ -87,21 +87,13 @@ func (r *PGRepository) CreateLibraryRecord(ctx context.Context, name, kind, stor
 	if err != nil {
 		return LibraryAdminRecord{}, mapLibraryAdminPGError(err)
 	}
-	if err := pg.RecordCatalogOutboxTx(ctx, tx, pg.CatalogOutboxRecord{
-		Op:        pg.SearchOutboxInvalidate,
-		LibraryID: rec.ID,
-	}); err != nil {
-		return LibraryAdminRecord{}, fmt.Errorf("catalog: record create library outbox: %w", err)
-	}
 	if err := tx.Commit(ctx); err != nil {
 		return LibraryAdminRecord{}, mapLibraryAdminPGError(err)
 	}
 	return rec, nil
 }
 
-// UpdateLibraryRecord updates mutable attributes on an active media library
-// inside a transaction and emits SearchOutboxReindexLibrary (op=4) when
-// default_ordering_scheme changes, or SearchOutboxInvalidate (op=5) otherwise.
+// UpdateLibraryRecord updates mutable attributes on an active media library.
 func (r *PGRepository) UpdateLibraryRecord(ctx context.Context, libraryID int64, name, defaultOrderingScheme *string) (LibraryAdminRecord, error) {
 	if err := r.ensurePool(); err != nil {
 		return LibraryAdminRecord{}, err
@@ -138,15 +130,10 @@ func (r *PGRepository) UpdateLibraryRecord(ctx context.Context, libraryID int64,
 	if err != nil {
 		return LibraryAdminRecord{}, mapLibraryAdminPGError(err)
 	}
-	outboxOp := pg.SearchOutboxInvalidate
 	if oldScheme != rec.DefaultOrderingScheme {
-		outboxOp = pg.SearchOutboxReindexLibrary
-	}
-	if err := pg.RecordCatalogOutboxTx(ctx, tx, pg.CatalogOutboxRecord{
-		Op:        outboxOp,
-		LibraryID: rec.ID,
-	}); err != nil {
-		return LibraryAdminRecord{}, fmt.Errorf("catalog: record update library outbox: %w", err)
+		if err := pg.TouchLibrarySearchUpdatedAtTx(ctx, tx, rec.ID); err != nil {
+			return LibraryAdminRecord{}, fmt.Errorf("catalog: touch library search_updated_at: %w", err)
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return LibraryAdminRecord{}, mapLibraryAdminPGError(err)
@@ -154,9 +141,7 @@ func (r *PGRepository) UpdateLibraryRecord(ctx context.Context, libraryID int64,
 	return rec, nil
 }
 
-// DeleteLibraryRecord deletes a media library by ID inside a transaction and
-// emits SearchOutboxDeleteLibrary (op=3) so all nodes evict Tantivy docs and
-// local library caches.
+// DeleteLibraryRecord deletes a media library by ID.
 func (r *PGRepository) DeleteLibraryRecord(ctx context.Context, libraryID int64) error {
 	if err := r.ensurePool(); err != nil {
 		return err
@@ -173,9 +158,6 @@ func (r *PGRepository) DeleteLibraryRecord(ctx context.Context, libraryID int64)
 	}
 	if tag.RowsAffected() == 0 {
 		return ErrLibraryNotFound
-	}
-	if err := pg.RecordSearchOutboxTx(ctx, tx, pg.SearchOutboxDeleteLibrary, libraryID, nil); err != nil {
-		return fmt.Errorf("catalog: record library delete outbox: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return mapLibraryAdminPGError(err)

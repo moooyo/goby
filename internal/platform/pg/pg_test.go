@@ -53,7 +53,7 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 		"goby_schema_migrations",
 		"users", "user_library_grants", "auth_sessions",
 		"libraries",
-		"catalog_items", "catalog_orderings", "catalog_item_external_ids", "library_item_counts", "search_outbox",
+		"catalog_items", "catalog_orderings", "catalog_item_external_ids", "library_item_counts",
 		"media_versions", "media_assets", "playable_segments", "media_streams", "media_attachments", "media_markers",
 		"collections", "collection_entries", "collection_shares",
 		"catalog_metadata", "entities", "item_entities",
@@ -119,12 +119,11 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 		"CREATE INDEX IF NOT EXISTS audit_logs_created_idx",
 		"CREATE INDEX IF NOT EXISTS audit_logs_actor_created_idx",
 		"CREATE OR REPLACE VIEW v_version_playable_summary AS",
-		"item_ids          BIGINT[] NOT NULL DEFAULT '{}'",
-		"asset_ids         BIGINT[] NOT NULL DEFAULT '{}'",
-		"affected_user_ids BIGINT[] NOT NULL DEFAULT '{}'",
-		"CREATE INDEX IF NOT EXISTS search_outbox_created_at_idx",
-		"CREATE INDEX IF NOT EXISTS search_outbox_txid_seq_idx",
-		"CREATE TABLE IF NOT EXISTS search_outbox_state",
+		"search_updated_at TIMESTAMPTZ NOT NULL DEFAULT now()",
+		"CREATE INDEX IF NOT EXISTS catalog_items_search_updated_at_idx",
+		"active_playback_id  BIGINT NOT NULL DEFAULT 0",
+		"last_playback_id    BIGINT NOT NULL DEFAULT 0",
+		"CREATE INDEX IF NOT EXISTS playback_events_created_idx",
 	} {
 		if !strings.Contains(sql, mustContain) {
 			t.Errorf("baseline schema missing required clause %q", mustContain)

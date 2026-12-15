@@ -247,6 +247,9 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	if psCfg.NodeID == "" {
 		psCfg.NodeID = cfg.NodeID
 	}
+	if psCfg.RetentionDays <= 0 && cfg.RetentionDays > 0 {
+		psCfg.RetentionDays = cfg.RetentionDays
+	}
 	playstateSvc := playstate.NewService(psStore, eventBus, psCfg)
 	playstateSvc.OnDelta(func(st playstate.ItemState) {
 		if st.PartialProgress {
@@ -591,16 +594,12 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		EventBus:      eventBus,
 		Catalog:       catalogSvc,
 		AssetResolver: deps.AssetResolver,
-		OutboxDriven:  searchRuntime.HasProjector(),
 		OnProjected: func(batch catalog.CatalogProjectionBatch) {
 			apiV1Handler.NotifyCatalogProjected(batch)
 		},
 		EpochResets: &n.busEpochResets,
 		Logger:      logger,
 	}
-	searchRuntime.SetOnProjection(func(projCtx context.Context, batch catalog.CatalogProjectionBatch) {
-		media.ApplyCatalogProjection(projCtx, syncCfg, batch)
-	})
 	n.unsubCatalog = media.SubscribeCatalogSync(syncCfg)
 
 	handlers.RegisterAll(handlers.Deps{

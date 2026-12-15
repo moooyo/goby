@@ -52,7 +52,7 @@ func TestPG17ScopedHomeRefresh(t *testing.T) {
 			if _, err := tx.Exec(ctx, `UPDATE catalog_items SET title=$1 WHERE id=1`, title); err != nil {
 				return err
 			}
-			return pg.RecordSearchOutboxTx(ctx, tx, pg.SearchOutboxUpsert, 1, []int64{1})
+			return pg.TouchSearchUpdatedAtTx(ctx, tx, []int64{1})
 		})
 		if err != nil {
 			t.Fatal(err)

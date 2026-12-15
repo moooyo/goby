@@ -448,16 +448,8 @@ func (r *PGRepository) MergeItems(ctx context.Context, targetItemID int64, sourc
 	if err := pg.ApplyLibraryItemCountDeltasTx(ctx, tx, countDeltas); err != nil {
 		return MergeResult{}, nil, fmt.Errorf("catalog: apply library_item_counts on merge: %w", err)
 	}
-	if err := pg.RecordCatalogOutboxTx(ctx, tx, pg.CatalogOutboxRecord{
-		Op:              pg.SearchOutboxUpsert,
-		LibraryID:       target.libraryID,
-		ItemIDs:         upsertItemIDs,
-		AffectedUserIDs: affectedUserIDs,
-	}); err != nil {
-		return MergeResult{}, nil, fmt.Errorf("catalog: record search outbox upsert on merge: %w", err)
-	}
-	if err := pg.RecordSearchOutboxTx(ctx, tx, pg.SearchOutboxDelete, target.libraryID, dedupSources); err != nil {
-		return MergeResult{}, nil, fmt.Errorf("catalog: record search outbox delete on merge: %w", err)
+	if err := pg.TouchSearchUpdatedAtTx(ctx, tx, upsertItemIDs); err != nil {
+		return MergeResult{}, nil, fmt.Errorf("catalog: touch search_updated_at on merge: %w", err)
 	}
 
 	if err := tx.Commit(ctx); err != nil {
@@ -699,13 +691,8 @@ func (r *PGRepository) SplitVersion(ctx context.Context, sourceItemID int64, ver
 	}); err != nil {
 		return SplitResult{}, fmt.Errorf("catalog: apply library_item_counts on split: %w", err)
 	}
-	if err := pg.RecordCatalogOutboxTx(ctx, tx, pg.CatalogOutboxRecord{
-		Op:              pg.SearchOutboxUpsert,
-		LibraryID:       libraryID,
-		ItemIDs:         []int64{sourceItemID, newItemID},
-		AffectedUserIDs: affectedUserIDs,
-	}); err != nil {
-		return SplitResult{}, fmt.Errorf("catalog: record search outbox on split: %w", err)
+	if err := pg.TouchSearchUpdatedAtTx(ctx, tx, []int64{sourceItemID, newItemID}); err != nil {
+		return SplitResult{}, fmt.Errorf("catalog: touch search_updated_at on split: %w", err)
 	}
 
 	if err := tx.Commit(ctx); err != nil {

@@ -476,23 +476,14 @@ func saveTx(
 		}
 	}
 
-	op := pg.SearchOutboxUpsert
-	if deletedAt != nil {
-		op = pg.SearchOutboxDelete
-	}
 	ids := []int64{itemID}
 	for _, refs := range references {
-		if refs.libraryID == libraryID && op == pg.SearchOutboxUpsert {
-			ids = append(ids, refs.itemIDs...)
-			continue
-		}
-		if err := pg.RecordSearchOutboxTx(ctx, tx, pg.SearchOutboxUpsert, refs.libraryID, refs.itemIDs); err != nil {
-			return StoredMetadata{}, fmt.Errorf("metadata: record renamed entities in library %d: %w", refs.libraryID, err)
-		}
+		ids = append(ids, refs.itemIDs...)
 	}
-	if err := pg.RecordSearchOutboxTx(ctx, tx, op, libraryID, ids); err != nil {
-		return StoredMetadata{}, fmt.Errorf("metadata: record search outbox %d: %w", itemID, err)
+	if err := pg.TouchSearchUpdatedAtTx(ctx, tx, ids); err != nil {
+		return StoredMetadata{}, fmt.Errorf("metadata: touch search_updated_at %d: %w", itemID, err)
 	}
+	_ = deletedAt
 
 	updatedAt := metaUpdatedAt
 	if updatedAt.IsZero() {

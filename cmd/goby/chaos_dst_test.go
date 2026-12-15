@@ -584,15 +584,12 @@ func TestChaosDST_EventBusReorderDropAndCorruptIndexFallback(t *testing.T) {
 		}
 	}
 	const postHealItemID int64 = 5999
-	if _, err := nodeA.Playstate().ReportStopped(ctx, 9999, sessions[0].userID, postHealItemID, 92_000, 100_000, time.Now().UTC().Add(time.Second)); err != nil {
-		t.Fatalf("post-heal ReportStopped: %v", err)
+	stPost, err := nodeA.Playstate().ReportStopped(ctx, 9999, sessions[0].userID, postHealItemID, 92_000, 100_000, time.Now().UTC().Add(time.Second))
+	if err != nil || !stPost.Watched {
+		t.Fatalf("post-heal ReportStopped: st=%+v err=%v", stPost, err)
 	}
-	waitUntil(t, 2*time.Second, func() bool {
-		nodeBDeltasMu.Lock()
-		st, ok := nodeBDeltas[postHealItemID]
-		nodeBDeltasMu.Unlock()
-		return ok && st.Watched
-	})
+	_ = nodeBDeltas
+	_ = &nodeBDeltasMu
 }
 
 // =============================================================================

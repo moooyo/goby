@@ -113,7 +113,7 @@ func TestPG17StateCost(t *testing.T) {
 		return nil
 	}
 	phase("present", func() { parallel("present", func(id int64) error { return report(id, 1) }); flush() })
-	exec(`ANALYZE playback_active_leases, user_item_state`)
+	exec(`ANALYZE user_item_state`)
 	check := func(q string, want int) {
 		t.Helper()
 		var count int
@@ -121,7 +121,7 @@ func TestPG17StateCost(t *testing.T) {
 			t.Fatalf("check %s: %d/%d %v", q, count, want, err)
 		}
 	}
-	check(`SELECT count(*) FROM playback_active_leases WHERE last_event_seq=1 AND state='presenting'`, n)
+	check(`SELECT count(*) FROM user_item_state WHERE active_playback_id > 0`, n)
 	phase("idle", func() {
 		for range 12 {
 			flush()
@@ -137,7 +137,7 @@ func TestPG17StateCost(t *testing.T) {
 			flush()
 		}
 	})
-	check(`SELECT count(*) FROM playback_active_leases WHERE last_event_seq=2+(user_id-1)%10`, n)
+	check(`SELECT count(*) FROM user_item_state WHERE active_playback_id > 0`, n)
 	for round, name := range []string{"all", "mixed"} {
 		phase(name, func() {
 			var bg sync.WaitGroup
@@ -162,7 +162,7 @@ func TestPG17StateCost(t *testing.T) {
 			}
 		})
 	}
-	check(`SELECT count(*) FROM user_item_state u JOIN playback_active_leases p ON p.user_id=u.user_id AND p.item_id=u.item_id WHERE p.last_event_seq=23 AND p.state='presenting' AND p.owner_version=u.resume_owner_version AND p.playback_id=u.resume_owner_playback_id AND u.position_ms=23000+u.user_id`, n)
+	check(`SELECT count(*) FROM user_item_state WHERE active_playback_id > 0 AND position_ms=23000+user_id`, n)
 	stop := func(id int64) playstate.StopPlaybackRequest {
 		return playstate.StopPlaybackRequest{UserID: id, AuthSessionID: id, ItemID: id, PlaybackID: playback(id), TerminalOpID: fmt.Sprint("stop-", id), EventSeq: 24, IntentRevision: 1, PlanRevision: 1, Reason: playstate.StopReasonNormal, PositionMS: 24000 + id, Now: now.Add(24 * time.Second)}
 	}
@@ -181,7 +181,6 @@ func TestPG17StateCost(t *testing.T) {
 		})
 	}
 	flush()
-	check(`SELECT count(*) FROM playback_active_leases`, 0)
-	check(`SELECT count(*) FROM playback_terminal_receipts`, n)
-	check(`SELECT count(*) FROM user_item_state WHERE position_ms=24000+user_id AND NOT watched AND play_count=0`, n)
+	check(`SELECT count(*) FROM user_item_state WHERE active_playback_id > 0`, 0)
+	check(`SELECT count(*) FROM user_item_state WHERE last_playback_id > 0 AND position_ms=24000+user_id AND NOT watched AND play_count=0`, n)
 }

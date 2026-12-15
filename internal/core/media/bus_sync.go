@@ -26,7 +26,6 @@ type CatalogSyncConfig struct {
 	EventBus      bus.Bus
 	Catalog       *catalog.Service
 	AssetResolver AssetResolver
-	OutboxDriven  bool
 	OnProjected   func(catalog.CatalogProjectionBatch)
 	EpochResets   *atomic.Int64
 	OnEpochReset  func(ctx context.Context) error
@@ -149,59 +148,60 @@ func mergeUniquePositiveIDs(a, b []int64) []int64 {
 	return out
 }
 
-// SubscribeCatalogSync subscribes to bus.TopicEpochReset (and, when not driven
-// by PostgreSQL's search_outbox projector, ephemeral bus.TopicCatalogWakeup)
-// and returns an unsubscribe function that detaches all subscriptions.
+// SubscribeCatalogSync subscribes to in-process bus.TopicCatalogWakeup to
+// invalidate local catalog/detail/home/asset caches and notify SSE clients.
 func SubscribeCatalogSync(cfg CatalogSyncConfig) func() {
 	if cfg.EventBus == nil || cfg.Catalog == nil {
 		return func() {}
 	}
 
-	unsubWakeup := func() {}
-	if !cfg.OutboxDriven {
-		unsubWakeup = cfg.EventBus.Subscribe(bus.TopicCatalogWakeup, func(evCtx context.Context, ev bus.Event) {
-			var payload struct {
-				LibraryID       int64   `json:"library_id"`
-				Deleted         bool    `json:"deleted"`
-				ItemID          int64   `json:"item_id"`
-				ItemIDs         []int64 `json:"item_ids"`
-				AssetID         int64   `json:"asset_id"`
-				AssetIDs        []int64 `json:"asset_ids"`
-				AssetOnly       bool    `json:"asset_only"`
-				AffectedUserIDs []int64 `json:"affected_user_ids"`
-				InvalidateUsers bool    `json:"invalidate_users"`
-				Reason          string  `json:"reason"`
-			}
-			if len(ev.Payload) > 0 {
-				_ = json.Unmarshal(ev.Payload, &payload)
-			}
-			itemIDs := mergeUniquePositiveIDs(payload.ItemIDs, []int64{payload.ItemID})
-			assetIDs := mergeUniquePositiveIDs(payload.AssetIDs, []int64{payload.AssetID})
+	unsubWakeup := cfg.EventBus.Subscribe(bus.TopicCatalogWakeup, func(evCtx context.Context, ev bus.Event) {
+		var payload struct {
+			LibraryID       int64   `json:"library_id"`
+			Deleted         bool    `json:"deleted"`
+			Reindexed       bool    `json:"reindexed"`
+			ItemID          int64   `json:"item_id"`
+			ItemIDs         []int64 `json:"item_ids"`
+			DeletedItemIDs  []int64 `json:"deleted_item_ids"`
+			AssetID         int64   `json:"asset_id"`
+			AssetIDs        []int64 `json:"asset_ids"`
+			AssetOnly       bool    `json:"asset_only"`
+			AffectedUserIDs []int64 `json:"affected_user_ids"`
+			InvalidateUsers bool    `json:"invalidate_users"`
+			Reason          string  `json:"reason"`
+		}
+		if len(ev.Payload) > 0 {
+			_ = json.Unmarshal(ev.Payload, &payload)
+		}
+		itemIDs := mergeUniquePositiveIDs(payload.ItemIDs, []int64{payload.ItemID})
+		deletedItemIDs := mergeUniquePositiveIDs(payload.DeletedItemIDs, nil)
+		assetIDs := mergeUniquePositiveIDs(payload.AssetIDs, []int64{payload.AssetID})
 
-			libDelta := catalog.LibraryProjectionDelta{
-				LibraryID: payload.LibraryID,
-				Deleted:   payload.Deleted,
-				AssetIDs:  assetIDs,
-				AssetOnly: payload.AssetOnly,
-			}
-			if payload.AssetOnly {
-				libDelta.InvalidatedItems = itemIDs
-			} else if len(itemIDs) > 0 {
-				libDelta.UpsertedItemIDs = itemIDs
-			} else if payload.LibraryID > 0 && !payload.Deleted {
-				libDelta.LibraryOnly = true
-			}
+		libDelta := catalog.LibraryProjectionDelta{
+			LibraryID:      payload.LibraryID,
+			Deleted:        payload.Deleted,
+			Reindexed:      payload.Reindexed,
+			DeletedItemIDs: deletedItemIDs,
+			AssetIDs:       assetIDs,
+			AssetOnly:      payload.AssetOnly,
+		}
+		if payload.AssetOnly {
+			libDelta.InvalidatedItems = itemIDs
+		} else if len(itemIDs) > 0 {
+			libDelta.UpsertedItemIDs = itemIDs
+		} else if payload.LibraryID > 0 && !payload.Deleted && !payload.Reindexed && len(deletedItemIDs) == 0 {
+			libDelta.LibraryOnly = true
+		}
 
-			batch := catalog.CatalogProjectionBatch{
-				InvalidateAllUsers: payload.InvalidateUsers,
-				AssetIDs:           assetIDs,
-				AffectedUserIDs:    payload.AffectedUserIDs,
-				Reason:             payload.Reason,
-				Libraries:          []catalog.LibraryProjectionDelta{libDelta},
-			}
-			ApplyCatalogProjection(evCtx, cfg, batch)
-		})
-	}
+		batch := catalog.CatalogProjectionBatch{
+			InvalidateAllUsers: payload.InvalidateUsers,
+			AssetIDs:           assetIDs,
+			AffectedUserIDs:    payload.AffectedUserIDs,
+			Reason:             payload.Reason,
+			Libraries:          []catalog.LibraryProjectionDelta{libDelta},
+		}
+		ApplyCatalogProjection(evCtx, cfg, batch)
+	})
 
 	return func() {
 		unsubWakeup()

@@ -180,7 +180,6 @@ func TestBackupTableCoverageMatchesBaselineSchema(t *testing.T) {
 		"cluster_events":          true,
 		"cluster_events_state":    true,
 		"compute_workers":         true,
-		"playback_active_leases":  true,
 	}
 
 	persistentSet := make(map[string]bool, len(backupPersistentTables))
@@ -2129,15 +2128,6 @@ func TestPG17RestoreSchedulesDurableRebuildJobsAndIsolatesGenerations(t *testing
 	}
 	if _, err := pool.Exec(ctx, `INSERT INTO search_outbox (op, library_id) VALUES (4, $1)`, libID); err != nil {
 		t.Fatalf("seed stale search_outbox: %v", err)
-	}
-	if _, err := pool.Exec(ctx, `INSERT INTO cluster_events (topic, node_id) VALUES ('jobs.wakeup', 'old-node')`); err != nil {
-		t.Fatalf("seed stale cluster_events: %v", err)
-	}
-	if _, err := pool.Exec(ctx, `
-		INSERT INTO playback_active_leases (playback_id, user_id, item_id, expires_at)
-		VALUES (9001, $1, $2, now() + interval '1 hour')
-	`, userID, item1ID); err != nil {
-		t.Fatalf("seed stale playback_active_leases: %v", err)
 	}
 	if _, err := pool.Exec(ctx, `
 		UPDATE goby_security_key_rings

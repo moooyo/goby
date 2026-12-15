@@ -63,7 +63,6 @@ var backupPersistentTables = []string{
 	"collection_entries",
 	"collection_shares",
 	"user_item_state",
-	"playback_terminal_receipts",
 	"container_item_counts",
 	"user_container_state",
 	"library_item_counts",

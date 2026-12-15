@@ -1,32 +1,37 @@
 package playstate
 
 import (
+	"context"
 	"testing"
 	"time"
 )
 
-func TestReceiptRetentionBoundAndLateProgress(t *testing.T) {
-	m := NewMemoryStore()
-	now := time.Now().UTC()
-	cutoff := now.Add(-TerminalReceiptRetention).UnixMilli()
-	for i := int64(1); i <= receiptBatch+1; i++ {
-		op := FormatPlaybackID(i)
-		m.receipts[i] = TerminalReceipt{UserID: 1, PlaybackID: i, TerminalOpID: op, CommittedAtUnixMS: cutoff - 1}
-		m.terminalOps[userOpKey{userID: 1, opID: op}] = i
+type fakeRetentionStore struct {
+	*MemoryStore
+	prunedCutoffs []time.Time
+}
+
+func (f *fakeRetentionStore) PruneRetention(_ context.Context, cutoff time.Time) (int64, error) {
+	f.prunedCutoffs = append(f.prunedCutoffs, cutoff)
+	return 0, nil
+}
+
+func TestRetentionWindowDefaultAndCustom(t *testing.T) {
+	svcDefault := NewService(NewMemoryStore(), nil, Config{})
+	if got := svcDefault.retentionWindow(); got != 90*24*time.Hour {
+		t.Fatalf("default retentionWindow = %v, want 90d", got)
 	}
-	m.receipts[0] = TerminalReceipt{CommittedAtUnixMS: cutoff}
-	for _, want := range []int64{receiptBatch, 1, 0} {
-		if n, err := m.PruneTerminalReceipts(t.Context(), now); n != want || err != nil {
-			t.Fatalf("pruned %d, want %d: %v", n, want, err)
-		}
+
+	svcCustom := NewService(NewMemoryStore(), nil, Config{RetentionDays: 30})
+	if got := svcCustom.retentionWindow(); got != 30*24*time.Hour {
+		t.Fatalf("custom retentionWindow = %v, want 30d", got)
 	}
-	if len(m.receipts) != 1 || len(m.terminalOps) != 0 {
-		t.Fatal("receipt or operation lifetime mismatch")
-	}
-	if err := m.UpsertProgressBatch(t.Context(), []ProgressDelta{{PlaybackID: 1, UserID: 1, ItemID: 2, PositionMS: 1000, LastPlayedUnix: now.UnixMilli()}}); err != nil {
-		t.Fatal(err)
-	}
-	if len(m.data) != 0 {
-		t.Fatal("late progress resurrected an expired instance")
+}
+
+func TestPGStoreNilPoolRetentionNoOp(t *testing.T) {
+	store := NewPGStore(nil)
+	n, err := store.PruneRetention(context.Background(), time.Now().UTC().Add(-90*24*time.Hour))
+	if err != nil || n != 0 {
+		t.Fatalf("nil-pool PruneRetention = (%d, %v), want (0, nil)", n, err)
 	}
 }

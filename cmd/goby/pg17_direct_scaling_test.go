@@ -281,15 +281,14 @@ func TestPG17DirectScaling(t *testing.T) {
 				t.Logf("DIRECT phase=%s viewers=%d workers=%d ranges=%d wall_us=%d p99_us=%d detail_bytes=%d selects=%d rich_queries=%d", label, n, workers, len(lats), wall.Microseconds(), lats[len(lats)*99/100], node.Catalog().Stats().DetailCacheBytes, selects, trackReads)
 			}
 			if protocol == "negotiated" {
-				var leases int
-				if err := db.QueryRow(ctx, `SELECT count(DISTINCT user_id) FROM playback_active_leases WHERE user_id=item_id AND asset_id=item_id`).Scan(&leases); err != nil || leases != n {
-					t.Fatalf("independent leases: %d/%d %v", leases, n, err)
+				if active := len(node.Playstate().ActiveStreams(time.Now().UTC())); active != n {
+					t.Fatalf("independent active streams: %d/%d", active, n)
 				}
 				for i, id := range plays {
 					pgTestPostEmby(t, srv.URL+"/emby/Sessions/Playing/Stopped", tokens[i], map[string]any{"ItemId": idcodec.EncodeHex32(int64(i + 1)), "PlaySessionId": id, "PositionTicks": 0})
 				}
-				if err := db.QueryRow(ctx, `SELECT count(*) FROM playback_active_leases`).Scan(&leases); err != nil || leases != 0 {
-					t.Fatalf("leaks: %d %v", leases, err)
+				if active := len(node.Playstate().ActiveStreams(time.Now().UTC())); active != 0 {
+					t.Fatalf("leaked active streams: %d", active)
 				}
 			}
 		})

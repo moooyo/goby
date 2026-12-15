@@ -55,6 +55,7 @@ type Config struct {
 	RemuxInFlightMB        int32
 	MaxDownloadsPerUser    int
 	MaxBandwidthMBps       int
+	RetentionDays          int
 	SegCacheSpillDir       string
 	SearchBin              string
 	SearchIndexDir         string
@@ -244,6 +245,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		RemuxInFlightMB:        p.posInt32("GOBY_REMUX_INFLIGHT_MB", 0),
 		MaxDownloadsPerUser:    p.intRange("GOBY_MAX_DOWNLOADS_PER_USER", 4, 1, 32),
 		MaxBandwidthMBps:       p.intRange("GOBY_MAX_BANDWIDTH_MBPS_PER_USER", 0, 0, 10000),
+		RetentionDays:          p.intRange("GOBY_RETENTION_DAYS", 90, 1, 3650),
 		SegCacheMaxMB:          p.posInt("GOBY_SEGCACHE_MAX_MB", defaultSegCacheMaxMB),
 		SegCacheSpillDir:       p.str("GOBY_SEGCACHE_SPILL_DIR", ""),
 		SearchBin:              p.str("GOBY_SEARCH_BIN", ""),

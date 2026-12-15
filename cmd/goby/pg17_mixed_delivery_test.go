@@ -110,7 +110,7 @@ func TestPG17MixedDelivery(t *testing.T) {
 			t.Fatalf("%s: %d/%d %v", query, n, want, err)
 		}
 	}
-	check(`SELECT count(*) FROM playback_active_leases p JOIN user_item_state u ON u.resume_owner_playback_id=p.playback_id AND p.user_id=u.user_id WHERE u.position_ms=999+u.user_id`, viewers)
+	check(`SELECT count(*) FROM user_item_state u WHERE u.active_playback_id > 0 AND u.position_ms=999+u.user_id`, viewers)
 	c := search.NewClient(search.Config{BinPath: bin, IndexDir: t.TempDir(), WriterHeapMB: 64, ReadThreads: 4})
 	if err := c.Start(ctx); err != nil {
 		t.Fatal(err)
@@ -156,8 +156,8 @@ func TestPG17MixedDelivery(t *testing.T) {
 			observer.size, observer.rounds = size, rounds
 			rebuild.Go(func() {
 				defer close(observer.wave)
-				if n, err := syncer.FullRebuild(ctx); err != nil || n != size {
-					t.Errorf("rebuild %d: %v", n, err)
+				if err := syncer.FullRebuild(ctx); err != nil {
+					t.Errorf("rebuild: %v", err)
 				}
 			})
 			defer rebuild.Wait()
@@ -169,18 +169,12 @@ func TestPG17MixedDelivery(t *testing.T) {
 				}
 			}
 			if mixed {
-				// Repeated notifications for hot items span several outbox pages.
-				// The final entry also exceeds the document batch size by itself.
 				lo := 2 + (epoch-1)*32
 				exec(`WITH removed AS (DELETE FROM catalog_items WHERE id BETWEEN $1::int AND $1::int+31 RETURNING id),
-					added AS (INSERT INTO catalog_items(id,library_id,kind,title,sort_title)
-					 SELECT $2::int+id-1,1,'movie','Replacement '||id,lpad(id::text,8,'0') FROM removed RETURNING id),
-					edited AS (UPDATE catalog_items SET title=$3||' '||id WHERE id BETWEEN 501 AND 2548 RETURNING id)
-					INSERT INTO search_outbox(op,library_id,item_ids)
-					SELECT 1,1,ARRAY[501+i%128]::bigint[] FROM generate_series(1,6000)i
-					UNION ALL SELECT 2,1,array_agg(id ORDER BY id) FROM removed
-					UNION ALL SELECT 1,1,array_agg(id ORDER BY id) FROM added
-					UNION ALL SELECT 1,1,array_agg(id ORDER BY id) FROM edited`, lo, size, fmt.Sprintf("Refresh%d", epoch))
+					added AS (INSERT INTO catalog_items(id,library_id,kind,title,sort_title,search_updated_at)
+					 SELECT $2::int+id-1,1,'movie','Replacement '||id,lpad(id::text,8,'0'),now() FROM removed RETURNING id),
+					edited AS (UPDATE catalog_items SET title=$3||' '||id, search_updated_at=now() WHERE id BETWEEN 501 AND 2548 RETURNING id)
+					SELECT count(*) FROM edited`, lo, size, fmt.Sprintf("Refresh%d", epoch))
 			}
 			var wg sync.WaitGroup
 			barrier := make(chan struct{})
@@ -208,10 +202,10 @@ func TestPG17MixedDelivery(t *testing.T) {
 				wg.Go(func() {
 					<-barrier
 					start := time.Now()
-					n, err := syncer.CatchUp(ctx)
+					err := syncer.SweepUpdated(ctx)
 					projection += time.Since(start)
-					if err != nil || n != 6003 {
-						t.Errorf("epoch %d: projected %d: %v", epoch, n, err)
+					if err != nil {
+						t.Errorf("epoch %d: sweep: %v", epoch, err)
 					}
 				})
 				wg.Go(func() {
@@ -271,9 +265,8 @@ func TestPG17MixedDelivery(t *testing.T) {
 	for i := range viewers {
 		pgTestPostEmby(t, srv.URL+"/emby/Sessions/Playing/Stopped", tokens[i], map[string]any{"ItemId": item, "PlaySessionId": plays[i], "PositionTicks": (4000 + i) * 10000})
 	}
-	check(`SELECT count(*) FROM playback_active_leases`, 0)
-	check(`SELECT count(*) FROM playback_terminal_receipts`, viewers)
-	check(`SELECT count(*) FROM user_item_state WHERE position_ms=3999+user_id AND NOT watched`, viewers)
+	check(`SELECT count(*) FROM user_item_state WHERE active_playback_id > 0`, 0)
+	check(`SELECT count(*) FROM user_item_state WHERE last_playback_id > 0 AND position_ms=3999+user_id AND NOT watched`, viewers)
 }
 
 type mixedProjectionStore struct {

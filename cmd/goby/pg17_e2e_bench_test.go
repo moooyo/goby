@@ -936,7 +936,7 @@ func TestPG17ScaleBenchmarks(t *testing.T) {
 	}
 	node.helperRuntime.Start(ctx)
 	node.searchRuntime.Start(ctx)
-	if _, err := node.searchRuntime.Syncer.CatchUp(ctx); err != nil {
+	if err := node.searchRuntime.Syncer.CatchUp(ctx); err != nil {
 		t.Fatal(err)
 	}
 	cqrsWarmWall := time.Since(tWarm)
@@ -1484,35 +1484,23 @@ func TestPG17CJKBigramOrderedSearchAccuracy(t *testing.T) {
 		t.Fatalf("FetchSearchDocsPage len=%d want=%d", len(docs), len(wantIDs))
 	}
 
-	// Soft-delete idToDelete and verify search_outbox records a delete tombstone (op=2) for Tantivy sync.
-	var seqBefore int64
-	if err := pool.QueryRow(ctx, `SELECT COALESCE(MAX(seq), 0) FROM search_outbox`).Scan(&seqBefore); err != nil {
-		t.Fatalf("read search_outbox max seq before delete: %v", err)
+	// Soft-delete idToDelete and verify FetchSearchItemIDsUpdatedSince surfaces it for Tantivy deletion.
+	beforeDel := time.Now().UTC().Add(-time.Second)
+	if _, err := pool.Exec(ctx, `UPDATE catalog_items SET deleted_at = NOW(), search_updated_at = NOW() WHERE id = $1`, idToDelete); err != nil {
+		t.Fatalf("soft-delete: %v", err)
 	}
-	{
-		tx, err := pool.Begin(ctx)
-		if err != nil {
-			t.Fatalf("begin soft-delete tx: %v", err)
-		}
-		if _, err := tx.Exec(ctx, `UPDATE catalog_items SET deleted_at = NOW() WHERE id = $1`, idToDelete); err != nil {
-			_ = tx.Rollback(ctx)
-			t.Fatalf("soft-delete: %v", err)
-		}
-		if err := pg.RecordSearchOutboxTx(ctx, tx, pg.SearchOutboxDelete, libAllowed, []int64{idToDelete}); err != nil {
-			_ = tx.Rollback(ctx)
-			t.Fatalf("RecordSearchOutboxTx soft-delete: %v", err)
-		}
-		if err := tx.Commit(ctx); err != nil {
-			t.Fatalf("commit soft-delete tx: %v", err)
+	_, delIDs, _, err := repo.FetchSearchItemIDsUpdatedSince(ctx, beforeDel, 100)
+	if err != nil {
+		t.Fatalf("FetchSearchItemIDsUpdatedSince after delete: %v", err)
+	}
+	foundDel := false
+	for _, id := range delIDs {
+		if id == idToDelete {
+			foundDel = true
 		}
 	}
-	var seqAfter int64
-	var opAfter int16
-	if err := pool.QueryRow(ctx, `SELECT seq, op FROM search_outbox WHERE $1 = ANY(item_ids) ORDER BY seq DESC LIMIT 1`, idToDelete).Scan(&seqAfter, &opAfter); err != nil {
-		t.Fatalf("read search_outbox after delete: %v", err)
-	}
-	if seqAfter <= seqBefore || opAfter != 2 {
-		t.Fatalf("expected search_outbox op=2 with seq > %d on soft-delete (got seq=%d op=%d)", seqBefore, seqAfter, opAfter)
+	if !foundDel {
+		t.Fatalf("expected soft-deleted id %d in deleteIDs=%v", idToDelete, delIDs)
 	}
 
 	// Rename idSubZ sort_title and verify FetchSearchDocsByItemIDs reflects the update and marks idToDelete missing.

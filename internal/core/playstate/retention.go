@@ -6,64 +6,74 @@ import (
 	"time"
 )
 
-// Keep retries replayable well beyond the maximum media ticket and lease TTL.
-// Once the receipt is gone, the absent lease still rejects progress and stops.
-const TerminalReceiptRetention = 7 * 24 * time.Hour
-const receiptBatch = 1024
+const (
+	// DefaultRetentionDays is the default retention window for append-only
+	// playback_events and audit_logs rows.
+	DefaultRetentionDays = 90
 
-type receiptPruner interface {
-	PruneTerminalReceipts(context.Context, time.Time) (int64, error)
+	retentionBatchSize = 1024
+	retentionInterval  = 24 * time.Hour
+)
+
+type retentionPruner interface {
+	PruneRetention(ctx context.Context, cutoff time.Time) (int64, error)
 }
 
-// PruneTerminalReceipts removes one indexed batch. Replicas skip one another's
-// locks; a backlog never requires a single long-running delete transaction.
-func (p *PGStore) PruneTerminalReceipts(ctx context.Context, now time.Time) (int64, error) {
-	tag, err := p.maintenance.Exec(ctx, `WITH expired AS (
-		SELECT playback_id FROM playback_terminal_receipts
-		WHERE committed_at < $1 ORDER BY committed_at LIMIT $2 FOR UPDATE SKIP LOCKED
-	) DELETE FROM playback_terminal_receipts r USING expired e WHERE r.playback_id = e.playback_id`, now.Add(-TerminalReceiptRetention), receiptBatch)
-	return tag.RowsAffected(), err
-}
-
-// PruneAbandonedLeases reclaims crashed or disconnected viewers even if the
-// user never comes back. Leave a grace period for delayed flushes. This is
-// storage reclamation, not a stop: never synthesize history or completion.
-func (p *PGStore) PruneAbandonedLeases(ctx context.Context) (int64, error) {
-	tag, err := p.maintenance.Exec(ctx, `WITH abandoned AS (
-		SELECT playback_id FROM playback_active_leases
-		WHERE expires_at < now() - interval '5 minutes'
-		ORDER BY expires_at LIMIT $1 FOR UPDATE SKIP LOCKED
-	) DELETE FROM playback_active_leases l USING abandoned a WHERE l.playback_id=a.playback_id`, receiptBatch)
-	return tag.RowsAffected(), err
-}
-
-func pruneReceipts(receipts map[int64]TerminalReceipt, ops map[userOpKey]int64, now time.Time) int64 {
-	cutoff := now.Add(-TerminalReceiptRetention).UnixMilli()
-	var removed int64
-	for id, receipt := range receipts {
-		if receipt.CommittedAtUnixMS >= cutoff {
-			continue
-		}
-		delete(receipts, id)
-		if receipt.TerminalOpID != "" {
-			delete(ops, userOpKey{userID: receipt.UserID, opID: receipt.TerminalOpID})
-		}
-		removed++
-		if removed == receiptBatch {
-			break
-		}
+// PrunePlaybackEvents removes one bounded batch of playback_events older than cutoff.
+func (p *PGStore) PrunePlaybackEvents(ctx context.Context, cutoff time.Time) (int64, error) {
+	if p == nil || p.maintenance == nil {
+		return 0, nil
 	}
-	return removed
+	tag, err := p.maintenance.Exec(ctx, `WITH expired AS (
+		SELECT id FROM playback_events
+		WHERE created_at < $1
+		ORDER BY created_at ASC
+		LIMIT $2
+	) DELETE FROM playback_events e USING expired x WHERE e.id = x.id`, cutoff.UTC(), retentionBatchSize)
+	return tag.RowsAffected(), err
 }
 
-func (m *MemoryStore) PruneTerminalReceipts(_ context.Context, now time.Time) (int64, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return pruneReceipts(m.receipts, m.terminalOps, now), nil
+// PruneAuditLogs removes one bounded batch of audit_logs older than cutoff.
+func (p *PGStore) PruneAuditLogs(ctx context.Context, cutoff time.Time) (int64, error) {
+	if p == nil || p.maintenance == nil {
+		return 0, nil
+	}
+	tag, err := p.maintenance.Exec(ctx, `WITH expired AS (
+		SELECT id FROM audit_logs
+		WHERE created_at < $1
+		ORDER BY created_at ASC
+		LIMIT $2
+	) DELETE FROM audit_logs a USING expired x WHERE a.id = x.id`, cutoff.UTC(), retentionBatchSize)
+	return tag.RowsAffected(), err
 }
 
-func (s *Service) runReceiptRetention(ctx context.Context) {
+// PruneRetention deletes bounded batches of aged playback_events and audit_logs
+// older than cutoff, returning the total number of rows removed in this step.
+func (p *PGStore) PruneRetention(ctx context.Context, cutoff time.Time) (int64, error) {
+	evRemoved, err := p.PrunePlaybackEvents(ctx, cutoff)
+	if err != nil {
+		return evRemoved, err
+	}
+	auditRemoved, err := p.PruneAuditLogs(ctx, cutoff)
+	return evRemoved + auditRemoved, err
+}
+
+func (s *Service) retentionWindow() time.Duration {
+	days := s.cfg.RetentionDays
+	if days <= 0 {
+		days = DefaultRetentionDays
+	}
+	return time.Duration(days) * 24 * time.Hour
+}
+
+func (s *Service) runRetentionLoop(ctx context.Context) {
 	defer s.wg.Done()
+	pruner, ok := s.store.(retentionPruner)
+	if !ok {
+		return
+	}
+
+	// Run an initial sweep shortly after startup, then daily.
 	timer := time.NewTimer(time.Minute)
 	defer timer.Stop()
 	for {
@@ -71,35 +81,17 @@ func (s *Service) runReceiptRetention(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case now := <-timer.C:
-			var n int64
-			if store, ok := s.store.(receiptPruner); ok {
-				job, cancel := context.WithTimeout(ctx, 5*time.Second)
-				var err error
-				n, err = store.PruneTerminalReceipts(job, now.UTC())
-				cancel()
-				if err != nil && ctx.Err() == nil {
-					slog.Warn("terminal receipt cleanup failed", "err", err)
-				}
-			} else {
-				s.pendingMu.Lock()
-				n = pruneReceipts(s.localReceipts, nil, now)
-				s.pendingMu.Unlock()
+			cutoff := now.UTC().Add(-s.retentionWindow())
+			jobCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			removed, err := pruner.PruneRetention(jobCtx, cutoff)
+			cancel()
+			if err != nil && ctx.Err() == nil {
+				slog.Warn("retention cleanup failed", "err", err)
 			}
-			if store, ok := s.store.(interface {
-				PruneAbandonedLeases(context.Context) (int64, error)
-			}); ok && ctx.Err() == nil {
-				job, cancel := context.WithTimeout(ctx, 5*time.Second)
-				removed, err := store.PruneAbandonedLeases(job)
-				cancel()
-				if err != nil && ctx.Err() == nil {
-					slog.Warn("abandoned playback lease cleanup failed", "err", err)
-				}
-				n = max(n, removed)
-			}
-			if n == receiptBatch {
+			if removed >= retentionBatchSize {
 				timer.Reset(time.Second)
 			} else {
-				timer.Reset(time.Minute)
+				timer.Reset(retentionInterval)
 			}
 		}
 	}

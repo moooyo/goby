@@ -13,24 +13,15 @@ import (
 
 const (
 	homeLatestCacheMaxKeys = 64
-	homeLatestCacheTTL     = 30 * time.Second
+	homeLatestCacheTTL     = 5 * time.Second
 )
 
 type homeLatestCacheEntry struct {
-	version       SearchOutboxCursor
 	items         []ItemSummary
 	itemIDs       []int64
 	hasContainers bool
 	hasSeries     bool
 	cachedAt      time.Time
-}
-
-func parseHomeLatestVersion(txidText string, seq int64) (SearchOutboxCursor, error) {
-	txid, err := strconv.ParseUint(txidText, 10, 64)
-	if err != nil {
-		return SearchOutboxCursor{}, fmt.Errorf("catalog: parse home latest watermark txid %q: %w", txidText, err)
-	}
-	return SearchOutboxCursor{TxID: txid, Seq: seq}, nil
 }
 
 func homeLatestCacheKey(sortedLibs []int64, limit int) string {
@@ -46,8 +37,6 @@ func homeLatestCacheKey(sortedLibs []int64, limit int) string {
 	return b.String()
 }
 
-// Outbox cursors can repeat across restored datasets. Partition both cached
-// pages and in-flight reads by the local reset epoch, not just the cursor.
 func (r *PGRepository) resetHomeLatest() {
 	r.homeLatestMu.Lock()
 	r.homeLatestEpoch++
@@ -88,7 +77,6 @@ func (r *PGRepository) storeHomeLatestCache(key latestFlightKey, items []ItemSum
 		}
 	}
 	entry := &homeLatestCacheEntry{
-		version:       key.version,
 		items:         staticItems,
 		itemIDs:       ids,
 		hasContainers: hasContainers,
@@ -111,39 +99,17 @@ func (r *PGRepository) storeHomeLatestCache(key latestFlightKey, items []ItemSum
 	r.homeLatestCache[key.scope] = entry
 }
 
-const latestVersionAndSeriesSQL = `
-		WITH wm AS (
-			SELECT txid, seq
-			FROM search_outbox
-			WHERE txid < pg_snapshot_xmin(pg_current_snapshot())
-			  AND op <> 5
-			ORDER BY txid DESC, seq DESC
-			LIMIT 1
-		)
-		SELECT
-			COALESCE((SELECT txid::text FROM wm), '0'),
-			COALESCE((SELECT seq FROM wm), 0)::bigint,
-			EXISTS (
-				SELECT 1
-				FROM search_outbox
-				WHERE txid >= pg_snapshot_xmin(pg_current_snapshot())
-				  AND op <> 5
-				LIMIT 1
-			),
-			COALESCE((SELECT SUM(item_count) FROM library_item_counts WHERE library_id = ANY($1::bigint[]) AND kind = 'series'), 0)::int`
+const latestSeriesCountSQL = `
+	SELECT COALESCE((SELECT SUM(item_count) FROM library_item_counts WHERE library_id = ANY($1::bigint[]) AND kind = 'series'), 0)::int`
 
 type latestFlightKey struct {
-	epoch   uint64
-	scope   string
-	version SearchOutboxCursor
+	epoch uint64
+	scope string
 }
 
-// Coalesce static top-N work only after each caller checks the exact access
-// scope and the settled outbox version. A concurrent uncommitted change must
-// not get cached. User state and container rollups never enter the flight.
-func (r *PGRepository) latestAtVersion(ctx context.Context, access UserAccess, libs []int64, limit int, key latestFlightKey, hasSeries bool) ([]ItemSummary, error) {
+func (r *PGRepository) latestCached(ctx context.Context, access UserAccess, libs []int64, limit int, key latestFlightKey, hasSeries bool) ([]ItemSummary, error) {
 	items, err, shared := r.latestFlight.DoShared(ctx, key, func(work context.Context) ([]ItemSummary, error) {
-		if entry := r.getHomeLatestCache(key); entry != nil && entry.version == key.version {
+		if entry := r.getHomeLatestCache(key); entry != nil {
 			return cloneItemSummaries(entry.items), nil
 		}
 		staticAccess := access
@@ -168,7 +134,7 @@ func (r *PGRepository) latestAtVersion(ctx context.Context, access UserAccess, l
 }
 
 // QueryHomeFallback serves Home Resume, NextUp, and Latest sections directly from
-// PostgreSQL 17 for degraded or unloaded libraries while enforcing UserAccess RBAC.
+// PostgreSQL 17 while enforcing UserAccess RBAC.
 func (r *PGRepository) QueryHomeFallback(
 	ctx context.Context,
 	access UserAccess,
@@ -205,9 +171,6 @@ func (r *PGRepository) QueryHomeFallback(
 		}
 	}
 
-	// Pipeline Resume, NextUp (skipped when MVCC-verified library_item_counts
-	// proves zero series exist in allowedLibs), and Latest (or MVCC-verified
-	// Latest user-state hydration) in a single pgx.Batch (1 RTT).
 	batch := &pgx.Batch{}
 	hasUser := access.UserID != 0
 	useLatestFastPath := cachedLatest != nil
@@ -222,52 +185,20 @@ func (r *PGRepository) QueryHomeFallback(
 		}
 	}
 
-	// MVCC-safe watermark strictly behind pg_snapshot_xmin(pg_current_snapshot())
-	// paired with an unsettled-commit probe so out-of-order concurrent commits
-	// can never pin a stale Latest list or stale hasSeries flag.
-	const latestVersionHydrateSQL = `
-		WITH wm AS (
-			SELECT txid, seq
-			FROM search_outbox
-			WHERE txid < pg_snapshot_xmin(pg_current_snapshot())
-			  AND op <> 5
-			ORDER BY txid DESC, seq DESC
-			LIMIT 1
-		)
-		SELECT
-			COALESCE((SELECT txid::text FROM wm), '0') AS cur_txid,
-			COALESCE((SELECT seq FROM wm), 0)::bigint AS cur_seq,
-			EXISTS (
-				SELECT 1
-				FROM search_outbox
-				WHERE txid >= pg_snapshot_xmin(pg_current_snapshot())
-				  AND op <> 5
-				LIMIT 1
-			) AS has_unsettled,
-			uis.item_id,
-			uis.watched,
-			uis.position_ms,
-			uis.play_count,
-			uis.favorite,
-			uis.last_played_at
-		FROM (SELECT 1) _anchor
-		LEFT JOIN user_item_state uis ON uis.user_id = $1 AND uis.item_id = ANY($2::bigint[])`
+	const latestHydrateSQL = `
+		SELECT item_id, watched, position_ms, play_count, favorite, last_played_at
+		FROM user_item_state
+		WHERE user_id = $1 AND item_id = ANY($2::bigint[])`
 
 	if useLatestFastPath {
 		if hasUser && len(cachedLatest.itemIDs) > 0 {
-			batch.Queue(latestVersionHydrateSQL, access.UserID, cachedLatest.itemIDs)
-		} else {
-			batch.Queue(latestVersionAndSeriesSQL, allowedLibs)
+			batch.Queue(latestHydrateSQL, access.UserID, cachedLatest.itemIDs)
 		}
+	} else if canCacheLatest {
+		batch.Queue(latestSeriesCountSQL, allowedLibs)
 	} else {
-		// Snapshot the MVCC watermark BEFORE querying Latest so a concurrent
-		// commit landing between statements never gets pinned under a newer watermark.
-		if canCacheLatest {
-			batch.Queue(latestVersionAndSeriesSQL, allowedLibs)
-		} else {
-			latestSQL, latestArgs := buildHomeLatestQuery(access, allowedLibs, limit)
-			batch.Queue(latestSQL, latestArgs...)
-		}
+		latestSQL, latestArgs := buildHomeLatestQuery(access, allowedLibs, limit)
+		batch.Queue(latestSQL, latestArgs...)
 	}
 
 	br := r.pool.SendBatch(ctx, batch)
@@ -306,134 +237,61 @@ func (r *PGRepository) QueryHomeFallback(
 		}
 	}
 
-	needLatestRefetch := false
+	var seriesCount int
 	if useLatestFastPath {
+		latest = cloneItemSummaries(cachedLatest.items)
 		if hasUser && len(cachedLatest.itemIDs) > 0 {
 			rows, err := br.Query()
 			if err != nil {
 				return nil, nil, nil, fmt.Errorf("catalog: home fallback latest hydrate: %w", err)
 			}
-			var (
-				curTxidText  = "0"
-				curSeq       int64
-				hasUnsettled bool
-				states       map[int64]UserItemSummary
-			)
+			states := make(map[int64]UserItemSummary, len(cachedLatest.itemIDs))
 			for rows.Next() {
 				var (
-					txidText   string
-					seq        int64
-					unsettled  bool
-					itemID     *int64
-					watched    *bool
-					posMS      *int64
-					playCount  *int32
-					favorite   *bool
+					itemID     int64
+					st         UserItemSummary
 					lastPlayed *time.Time
 				)
-				if err := rows.Scan(&txidText, &seq, &unsettled, &itemID, &watched, &posMS, &playCount, &favorite, &lastPlayed); err != nil {
+				if err := rows.Scan(&itemID, &st.Watched, &st.PositionMS, &st.PlayCount, &st.Favorite, &lastPlayed); err != nil {
 					rows.Close()
 					return nil, nil, nil, fmt.Errorf("catalog: scan home fallback latest hydrate: %w", err)
 				}
-				curTxidText = txidText
-				curSeq = seq
-				hasUnsettled = unsettled
-				if itemID != nil {
-					if states == nil {
-						states = make(map[int64]UserItemSummary, len(cachedLatest.itemIDs))
-					}
-					var st UserItemSummary
-					if watched != nil {
-						st.Watched = *watched
-					}
-					if posMS != nil {
-						st.PositionMS = *posMS
-					}
-					if playCount != nil {
-						st.PlayCount = *playCount
-					}
-					if favorite != nil {
-						st.Favorite = *favorite
-					}
-					if lastPlayed != nil {
-						st.LastPlayedUnix = lastPlayed.UTC().UnixMilli()
-					}
-					states[*itemID] = st
+				if lastPlayed != nil {
+					st.LastPlayedUnix = lastPlayed.UTC().UnixMilli()
 				}
+				states[itemID] = st
 			}
 			if err := rows.Err(); err != nil {
 				rows.Close()
 				return nil, nil, nil, err
 			}
 			rows.Close()
-			curVer, parseErr := parseHomeLatestVersion(curTxidText, curSeq)
-			if parseErr == nil && !hasUnsettled && curVer == cachedLatest.version {
-				latest = cloneItemSummaries(cachedLatest.items)
-				for i := range latest {
-					if st, ok := states[latest[i].ID]; ok {
-						latest[i].UserState = st
-					}
+			for i := range latest {
+				if st, ok := states[latest[i].ID]; ok {
+					latest[i].UserState = st
 				}
-			} else {
-				needLatestRefetch = true
-			}
-		} else {
-			var (
-				curTxidText  string
-				curSeq       int64
-				hasUnsettled bool
-				seriesCount  int
-			)
-			if err := br.QueryRow().Scan(&curTxidText, &curSeq, &hasUnsettled, &seriesCount); err != nil {
-				return nil, nil, nil, fmt.Errorf("catalog: home fallback latest version: %w", err)
-			}
-			curVer, parseErr := parseHomeLatestVersion(curTxidText, curSeq)
-			if parseErr == nil && !hasUnsettled && curVer == cachedLatest.version {
-				latest = cloneItemSummaries(cachedLatest.items)
-			} else {
-				needLatestRefetch = true
 			}
 		}
-	} else if !canCacheLatest {
+	} else if canCacheLatest {
+		if err := br.QueryRow().Scan(&seriesCount); err != nil {
+			return nil, nil, nil, err
+		}
+	} else {
 		latest, err = scanRows("latest")
 		if err != nil {
 			return nil, nil, nil, err
 		}
 	}
-	var txid string
-	var seq int64
-	var unsettled bool
-	var seriesCount int
-	cold := canCacheLatest && !useLatestFastPath
-	if cold {
-		if err := br.QueryRow().Scan(&txid, &seq, &unsettled, &seriesCount); err != nil {
-			return nil, nil, nil, err
-		}
-	}
-	// Release the pooled connection before waiting for a shared load.
+
 	if err := br.Close(); err != nil {
 		return nil, nil, nil, fmt.Errorf("catalog: home fallback batch close: %w", err)
 	}
-	if needLatestRefetch {
-		if err := r.pool.QueryRow(ctx, latestVersionAndSeriesSQL, allowedLibs).Scan(&txid, &seq, &unsettled, &seriesCount); err != nil {
-			return nil, nil, nil, err
-		}
-	}
-	if cold || needLatestRefetch {
-		if unsettled {
-			latest, err = r.queryHomeLatest(ctx, access, allowedLibs, limit)
-		} else {
-			version, parseErr := parseHomeLatestVersion(txid, seq)
-			if parseErr != nil {
-				return nil, nil, nil, parseErr
-			}
-			cacheKey.version = version
-			latest, err = r.latestAtVersion(ctx, access, allowedLibs, limit, cacheKey, seriesCount > 0)
-		}
+	if !useLatestFastPath && canCacheLatest {
+		latest, err = r.latestCached(ctx, access, allowedLibs, limit, cacheKey, seriesCount > 0)
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		if hasUser && !runNextUpInBatch && (seriesCount > 0 || unsettled) {
+		if hasUser && !runNextUpInBatch && seriesCount > 0 {
 			nextUp, err = r.queryHomeNextUp(ctx, access, allowedLibs, limit)
 			if err != nil {
 				return nil, nil, nil, err
@@ -499,21 +357,11 @@ func (r *PGRepository) QueryHomeLatest(ctx context.Context, access UserAccess, l
 	if !access.HasItemFilters() && limit <= 100 {
 		slices.Sort(allowedLibs)
 		key := r.latestKey(allowedLibs, limit)
-		var txid string
-		var seq int64
-		var unsettled bool
 		var seriesCount int
-		if err := r.pool.QueryRow(ctx, latestVersionAndSeriesSQL, allowedLibs).Scan(&txid, &seq, &unsettled, &seriesCount); err != nil {
+		if err := r.pool.QueryRow(ctx, latestSeriesCountSQL, allowedLibs).Scan(&seriesCount); err != nil {
 			return nil, err
 		}
-		if !unsettled {
-			version, err := parseHomeLatestVersion(txid, seq)
-			if err != nil {
-				return nil, err
-			}
-			key.version = version
-			return r.latestAtVersion(ctx, access, allowedLibs, limit, key, seriesCount > 0)
-		}
+		return r.latestCached(ctx, access, allowedLibs, limit, key, seriesCount > 0)
 	}
 	return r.queryHomeLatest(ctx, access, allowedLibs, limit)
 }

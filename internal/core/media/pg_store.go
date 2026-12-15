@@ -17,7 +17,6 @@ import (
 	"github.com/moooyo/goby/internal/core/ingest"
 	"github.com/moooyo/goby/internal/kernel/probe"
 	"github.com/moooyo/goby/internal/kernel/singleflight"
-	"github.com/moooyo/goby/internal/platform/pg"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
@@ -723,9 +722,6 @@ func (s *PGExternalSubtitleStore) ReplaceExternalSubtitles(ctx context.Context, 
 			return err
 		}
 	}
-	if err := pg.RecordAssetInvalidationTx(ctx, tx, assetID); err != nil {
-		return err
-	}
 	return tx.Commit(ctx)
 }
 
@@ -733,26 +729,12 @@ func (s *PGExternalSubtitleStore) SetEmbeddedSubtitleBlob(ctx context.Context, a
 	if s == nil || s.pool == nil || assetID <= 0 || strings.TrimSpace(blobKey) == "" {
 		return nil
 	}
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	tag, err := tx.Exec(ctx, `
+	_, err := s.pool.Exec(ctx, `
 		UPDATE media_streams
 		SET blob_key = $3
 		WHERE asset_id = $1 AND stream_index = $2 AND kind = 'subtitle' AND is_external = FALSE
 	`, assetID, streamIndex, blobKey)
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() > 0 {
-		if err := pg.RecordAssetInvalidationTx(ctx, tx, assetID); err != nil {
-			return err
-		}
-	}
-	return tx.Commit(ctx)
+	return err
 }
 
 // PGMediaIndexStore persists precomputed goby.idx.v2 blob keys on media_assets.
@@ -771,28 +753,14 @@ func (s *PGMediaIndexStore) SetMediaIndexBlob(ctx context.Context, assetID int64
 	if s == nil || s.pool == nil || assetID <= 0 || strings.TrimSpace(blobKey) == "" {
 		return nil
 	}
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	tag, err := tx.Exec(ctx, `
+	_, err := s.pool.Exec(ctx, `
 		UPDATE media_assets
 		SET index_blob_key = $3,
 		    index_version  = $4,
 		    updated_at     = now()
 		WHERE id = $1 AND media_revision = $2
 	`, assetID, mediaRev, blobKey, indexVersion)
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() > 0 {
-		if err := pg.RecordAssetInvalidationTx(ctx, tx, assetID); err != nil {
-			return err
-		}
-	}
-	return tx.Commit(ctx)
+	return err
 }
 
 // PGMediaStore persists container chapters, auto-detected intro/credits markers,
@@ -863,9 +831,6 @@ func (s *PGMediaStore) ReplaceContainerChapters(ctx context.Context, assetID int
 			}
 		}
 	}
-	if err := pg.RecordAssetInvalidationTx(ctx, tx, assetID); err != nil {
-		return err
-	}
 	return tx.Commit(ctx)
 }
 
@@ -922,9 +887,6 @@ func (s *PGMediaStore) UpsertAutoDetectedMarkers(ctx context.Context, assetID in
 			return fmt.Errorf("jobs: upsert auto_detect %s marker: %w", m.Kind, err)
 		}
 	}
-	if err := pg.RecordAssetInvalidationTx(ctx, tx, assetID); err != nil {
-		return err
-	}
 	return tx.Commit(ctx)
 }
 
@@ -956,9 +918,6 @@ func (s *PGMediaStore) UpsertMediaAttachments(ctx context.Context, assetID int64
 		`, assetID, att.Filename, mimeType, att.BlobKey); err != nil {
 			return fmt.Errorf("jobs: upsert media_attachment %q: %w", att.Filename, err)
 		}
-	}
-	if err := pg.RecordAssetInvalidationTx(ctx, tx, assetID); err != nil {
-		return err
 	}
 	return tx.Commit(ctx)
 }

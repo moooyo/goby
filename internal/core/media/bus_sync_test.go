@@ -119,9 +119,9 @@ func TestApplyCatalogProjectionAssetOnlyAndInitialCatchUpSuppression(t *testing.
 	}
 }
 
-func TestSubscribeCatalogSyncOutboxDrivenIgnoresDirectWakeups(t *testing.T) {
+func TestSubscribeCatalogSyncAppliesDirectWakeups(t *testing.T) {
 	ctx := context.Background()
-	evBus := bus.NewMemoryBus("node-outbox-driven")
+	evBus := bus.NewMemoryBus("node-single")
 	defer func() { _ = evBus.Close() }()
 
 	repo := &spyCatalogRepo{}
@@ -130,11 +130,10 @@ func TestSubscribeCatalogSyncOutboxDrivenIgnoresDirectWakeups(t *testing.T) {
 	projectedCount := 0
 
 	unsub := SubscribeCatalogSync(CatalogSyncConfig{
-		NodeID:        "node-outbox-driven",
+		NodeID:        "node-single",
 		EventBus:      evBus,
 		Catalog:       catSvc,
 		AssetResolver: assetSpy,
-		OutboxDriven:  true,
 		OnProjected: func(catalog.CatalogProjectionBatch) {
 			projectedCount++
 		},
@@ -148,7 +147,7 @@ func TestSubscribeCatalogSyncOutboxDrivenIgnoresDirectWakeups(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Publish wakeup: %v", err)
 	}
-	if len(assetSpy.assets) != 0 || projectedCount != 0 {
-		t.Fatalf("OutboxDriven sync must ignore direct TopicCatalogWakeup bus events; assets=%v projected=%d", assetSpy.assets, projectedCount)
+	if len(assetSpy.assets) != 1 || assetSpy.assets[0] != 55 || projectedCount != 1 {
+		t.Fatalf("SubscribeCatalogSync did not apply direct wakeup; assets=%v projected=%d", assetSpy.assets, projectedCount)
 	}
 }

@@ -15,11 +15,11 @@ import (
 
 const defaultSearchStartTimeout = 15 * time.Second
 
-// SearchRuntimeConfig configures the unified catalog outbox projector and
-// embedded node-local Tantivy search & multi-facet engine.
+// SearchRuntimeConfig configures the local single-node Tantivy search sidecar
+// and its in-process dirty-queue / timestamp-sweep syncer.
 type SearchRuntimeConfig struct {
 	NodeID              string
-	DisableSearchClient bool // test-only: run cache/WS outbox projector without spawning goby-search
+	DisableSearchClient bool // test-only: skip spawning goby-search
 	BinPath             string
 	IndexDir            string
 	BlobDir             string
@@ -27,14 +27,11 @@ type SearchRuntimeConfig struct {
 	CatalogRepo         Repository
 	EventBus            bus.Bus
 	Catalog             *Service
-	OnProjection        func(context.Context, CatalogProjectionBatch)
-	OnCacheInvalidation func(context.Context, CatalogProjectionBatch)
 	Logger              *slog.Logger
 }
 
-// SearchRuntime owns the unified search_outbox projector, optional Tantivy
-// search client, and restart counter. A nil *SearchRuntime is safe to Start
-// and Close as a no-op.
+// SearchRuntime owns the local Tantivy search client, SearchSyncer, and restart
+// counter. A nil *SearchRuntime is safe to Start and Close as a no-op.
 type SearchRuntime struct {
 	Client   *search.Client
 	Syncer   *SearchSyncer
@@ -61,9 +58,7 @@ func (e *restartCountingSearchEngine) SetOnRestart(fn func()) {
 	})
 }
 
-// NewSearchRuntime initializes the unified search_outbox projector whenever a
-// SearchStore is available and attaches the embedded Tantivy search client
-// unless DisableSearchClient is set (tests only).
+// NewSearchRuntime initializes the local Tantivy client and SearchSyncer.
 func NewSearchRuntime(cfg SearchRuntimeConfig) *SearchRuntime {
 	logger := cfg.Logger
 	if logger == nil {
@@ -109,39 +104,12 @@ func NewSearchRuntime(cfg SearchRuntimeConfig) *SearchRuntime {
 		searchStore,
 		engine,
 		cfg.EventBus,
-		SearchSyncerConfig{
-			OnProjection:        cfg.OnProjection,
-			OnCacheInvalidation: cfg.OnCacheInvalidation,
-			Logger:              logger,
-		},
+		SearchSyncerConfig{Logger: logger},
 	)
 	return rt
 }
 
-// HasProjector reports whether the unified PostgreSQL search_outbox projector
-// is active for this node.
-func (r *SearchRuntime) HasProjector() bool {
-	return r != nil && r.Syncer != nil
-}
-
-// SetOnProjection attaches the post-commit local cache & WebSocket projection
-// callback before Start.
-func (r *SearchRuntime) SetOnProjection(fn func(context.Context, CatalogProjectionBatch)) {
-	if r != nil && r.Syncer != nil {
-		r.Syncer.SetOnProjection(fn)
-	}
-}
-
-// SetOnCacheInvalidation attaches a dedicated cache/media invalidation hook
-// that runs independently of Tantivy commit latency or failures.
-func (r *SearchRuntime) SetOnCacheInvalidation(fn func(context.Context, CatalogProjectionBatch)) {
-	if r != nil && r.Syncer != nil {
-		r.Syncer.SetOnCacheInvalidation(fn)
-	}
-}
-
-// Status returns independent invalidation age, search visibility lag, dataset
-// generation, and rebuild/degraded state for this node's search projector.
+// Status returns the local Tantivy syncer status.
 func (r *SearchRuntime) Status() SearchSyncerStatus {
 	if r == nil || r.Syncer == nil {
 		return SearchSyncerStatus{}
@@ -149,24 +117,8 @@ func (r *SearchRuntime) Status() SearchSyncerStatus {
 	return r.Syncer.Status()
 }
 
-// CaptureInitialWatermark snapshots the safe MVCC search_outbox watermark
-// before the node loads its initial catalog snapshot (RefreshAll) so cache-only
-// projectors never miss concurrent mutations committed during startup.
-func (r *SearchRuntime) CaptureInitialWatermark(ctx context.Context) error {
-	if r == nil || r.Syncer == nil || r.store == nil {
-		return nil
-	}
-	wm, err := r.store.SafeSearchOutboxWatermark(ctx)
-	if err != nil {
-		return err
-	}
-	r.Syncer.SetInitialWatermark(wm)
-	return nil
-}
-
-// Start launches the optional Tantivy search subprocess and starts the unified
-// outbox projector. If Tantivy fails to start, the projector detaches the search
-// engine and continues driving local cache invalidation and WebSocket updates.
+// Start launches the local Tantivy search subprocess and starts the syncer.
+// If goby-search fails to start, searches fall back cleanly to PostgreSQL.
 func (r *SearchRuntime) Start(ctx context.Context) {
 	if r == nil || r.Syncer == nil {
 		return
@@ -176,7 +128,7 @@ func (r *SearchRuntime) Start(ctx context.Context) {
 		err := r.Client.Start(startCtx)
 		cancel()
 		if err != nil {
-			r.logger.Warn("tantivy goby-search startup failed; falling back to PostgreSQL search while keeping outbox projector active",
+			r.logger.Warn("tantivy goby-search startup failed; falling back to PostgreSQL search",
 				"node_id", r.nodeID,
 				"err", err,
 			)
@@ -189,7 +141,7 @@ func (r *SearchRuntime) Start(ctx context.Context) {
 	r.Syncer.Start(ctx)
 }
 
-// Close stops the outbox syncer and terminates the Tantivy search subprocess.
+// Close stops the syncer and terminates the local Tantivy search subprocess.
 func (r *SearchRuntime) Close(ctx context.Context) error {
 	if r == nil {
 		return nil

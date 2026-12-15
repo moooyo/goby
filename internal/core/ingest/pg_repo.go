@@ -453,23 +453,11 @@ func (r *PGRepository) upsertBatchInternal(
 		return nil, 0, err
 	}
 	if len(affectedItemIDs) > 0 {
-		if err := pg.RecordCatalogOutboxTx(ctx, tx, pg.CatalogOutboxRecord{
-			Op:        pg.SearchOutboxUpsert,
-			LibraryID: libraryID,
-			ItemIDs:   affectedItemIDs,
-			AssetIDs:  affectedAssetIDs,
-		}); err != nil {
-			return nil, 0, err
-		}
-	} else if len(affectedAssetIDs) > 0 {
-		if err := pg.RecordCatalogOutboxTx(ctx, tx, pg.CatalogOutboxRecord{
-			Op:        pg.SearchOutboxInvalidate,
-			LibraryID: libraryID,
-			AssetIDs:  affectedAssetIDs,
-		}); err != nil {
+		if err := pg.TouchSearchUpdatedAtTx(ctx, tx, affectedItemIDs); err != nil {
 			return nil, 0, err
 		}
 	}
+	_ = affectedAssetIDs
 
 	enqueued := 0
 	if txEnq != nil && buildJobs != nil {
@@ -597,25 +585,12 @@ func (r *PGRepository) MarkMissing(ctx context.Context, libraryID int64, relPath
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	marked, itemIDs, assetIDs, err := markMissingAssetsTx(ctx, tx, libraryID, relPaths)
+	marked, itemIDs, _, err := markMissingAssetsTx(ctx, tx, libraryID, relPaths)
 	if err != nil {
 		return 0, err
 	}
 	if len(itemIDs) > 0 {
-		if err := pg.RecordCatalogOutboxTx(ctx, tx, pg.CatalogOutboxRecord{
-			Op:        pg.SearchOutboxUpsert,
-			LibraryID: libraryID,
-			ItemIDs:   itemIDs,
-			AssetIDs:  assetIDs,
-		}); err != nil {
-			return 0, err
-		}
-	} else if len(assetIDs) > 0 {
-		if err := pg.RecordCatalogOutboxTx(ctx, tx, pg.CatalogOutboxRecord{
-			Op:        pg.SearchOutboxInvalidate,
-			LibraryID: libraryID,
-			AssetIDs:  assetIDs,
-		}); err != nil {
+		if err := pg.TouchSearchUpdatedAtTx(ctx, tx, itemIDs); err != nil {
 			return 0, err
 		}
 	}
@@ -736,24 +711,12 @@ func (r *PGRepository) RelocateAssets(ctx context.Context, libraryID int64, move
 		}
 	}
 	if len(outboxItemIDs) > 0 {
-		if err := pg.RecordCatalogOutboxTx(ctx, tx, pg.CatalogOutboxRecord{
-			Op:        pg.SearchOutboxUpsert,
-			LibraryID: libraryID,
-			ItemIDs:   outboxItemIDs,
-			AssetIDs:  relocatedAssetIDs,
-		}); err != nil {
-			return nil, err
-		}
-	} else if len(relocatedAssetIDs) > 0 {
-		if err := pg.RecordCatalogOutboxTx(ctx, tx, pg.CatalogOutboxRecord{
-			Op:        pg.SearchOutboxInvalidate,
-			LibraryID: libraryID,
-			ItemIDs:   relocatedItemIDs,
-			AssetIDs:  relocatedAssetIDs,
-		}); err != nil {
+		if err := pg.TouchSearchUpdatedAtTx(ctx, tx, outboxItemIDs); err != nil {
 			return nil, err
 		}
 	}
+	_ = relocatedAssetIDs
+	_ = relocatedItemIDs
 
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
@@ -1142,23 +1105,11 @@ func (r *PGRepository) UpdateAssetProbeFacts(
 	idRows.Close()
 
 	if len(itemIDs) > 0 {
-		if err := pg.RecordCatalogOutboxTx(ctx, tx, pg.CatalogOutboxRecord{
-			Op:        pg.SearchOutboxUpsert,
-			LibraryID: assetLibraryID,
-			ItemIDs:   itemIDs,
-			AssetIDs:  []int64{assetID},
-		}); err != nil {
-			return false, nil, fmt.Errorf("ingest: record search outbox for probe facts: %w", err)
-		}
-	} else {
-		if err := pg.RecordCatalogOutboxTx(ctx, tx, pg.CatalogOutboxRecord{
-			Op:        pg.SearchOutboxInvalidate,
-			LibraryID: assetLibraryID,
-			AssetIDs:  []int64{assetID},
-		}); err != nil {
-			return false, nil, fmt.Errorf("ingest: record asset invalidation outbox for probe facts: %w", err)
+		if err := pg.TouchSearchUpdatedAtTx(ctx, tx, itemIDs); err != nil {
+			return false, nil, fmt.Errorf("ingest: touch search_updated_at for probe facts: %w", err)
 		}
 	}
+	_ = assetLibraryID
 
 	if err := tx.Commit(ctx); err != nil {
 		return false, nil, fmt.Errorf("ingest: commit probe update tx: %w", err)

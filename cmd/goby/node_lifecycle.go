@@ -170,9 +170,6 @@ func (n *Node) Start(ctx context.Context) error {
 		return fmt.Errorf("goby-next: warm revocations: %w", err)
 	}
 	n.identity.StartPruneLoop(ctx, 0)
-	if err := n.searchRuntime.CaptureInitialWatermark(ctx); err != nil {
-		return fmt.Errorf("goby-next: capture catalog outbox watermark: %w", err)
-	}
 	if err := n.catalog.RefreshAll(ctx); err != nil {
 		return fmt.Errorf("goby-next: initial catalog refresh: %w", err)
 	}
@@ -258,9 +255,13 @@ func (n *Node) Close(ctx context.Context) error {
 	n.srvWG.Wait()
 
 	if started {
+		// Synchronously flush dirty in-memory playstate rows to PostgreSQL
+		// immediately after HTTP listeners drain, before stopping jobs/pools.
+		n.playstate.Stop()
 		n.stopPeriodicJobs()
 		n.jobsRunner.Stop()
-		n.playstate.Stop()
+	} else if n.playstate != nil {
+		_ = n.playstate.Flush(ctx)
 	}
 	if n.scheduler != nil {
 		addErr(n.scheduler.Close())
