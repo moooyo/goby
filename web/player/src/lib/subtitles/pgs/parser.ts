@@ -280,7 +280,7 @@ export function parsePgsSup(input: ArrayBuffer | Uint8Array): PgsTrack {
           const width = view.getUint16(payloadStart + 7, false);
           const height = view.getUint16(payloadStart + 9, false);
           const expectedRleLen = Math.max(0, dataLen - 4);
-          const fragment = bytes.slice(payloadStart + 11, payloadEnd);
+          const fragment = bytes.subarray(payloadStart + 11, payloadEnd);
 
           if (isLast) {
             const rle =
@@ -301,7 +301,7 @@ export function parsePgsSup(input: ArrayBuffer | Uint8Array): PgsTrack {
         } else {
           const pending = pendingOds.get(objectId);
           if (!pending) break;
-          const fragment = bytes.slice(payloadStart + 4, payloadEnd);
+          const fragment = bytes.subarray(payloadStart + 4, payloadEnd);
           pending.chunks.push(fragment);
           pending.totalLen += fragment.length;
 

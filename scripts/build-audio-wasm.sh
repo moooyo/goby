@@ -12,7 +12,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 FFMPEG_VERSION="${GOBY_FFMPEG_WASM_VERSION:-7.1.1}"
-EMSDK_IMAGE="${GOBY_EMSDK_IMAGE:-emscripten/emsdk:latest}"
+EMSDK_IMAGE="${GOBY_EMSDK_IMAGE:-emscripten/emsdk:7.0.5}"
 OUT_DIR="${ROOT_DIR}/web/player/src/assets/wasm"
 
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/goby-audio-wasm-XXXXXX")"
@@ -49,7 +49,7 @@ emcc -O3 -flto goby_audio_wasm.c \
   -I/work/ff/include /work/ff/lib/libavcodec.a /work/ff/lib/libswresample.a /work/ff/lib/libavutil.a \
   -sMODULARIZE=1 -sEXPORT_ES6=1 -sALLOW_MEMORY_GROWTH=1 \
   -sENVIRONMENT=web,worker,node \
-  -sEXPORTED_FUNCTIONS='["_goby_audio_create","_goby_audio_reset","_goby_audio_destroy","_goby_audio_output_ptr","_goby_audio_transcode_gbra","_malloc","_free"]' \
+  -sEXPORTED_FUNCTIONS='["_goby_audio_create","_goby_audio_reset","_goby_audio_destroy","_goby_audio_init_ptr","_goby_audio_init_len","_goby_audio_media_ptr","_goby_audio_media_len","_goby_audio_build_flac_init","_goby_audio_transcode_gbra","_malloc","_free"]' \
   -sEXPORTED_RUNTIME_METHODS='["HEAPU8"]' \
   -o /work/goby_audio.mjs
 EOF

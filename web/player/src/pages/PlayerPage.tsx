@@ -1,6 +1,16 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react';
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type RefObject,
+} from 'react';
 import { api } from '../lib/api.ts';
-import { formatSubtitleLabel, secondsToMs } from '../lib/format.ts';
+import { formatSubtitleLabel } from '../lib/format.ts';
 import { DEFAULT_USER_PREFS, type UserPlaybackPrefs } from '../lib/preferences.ts';
 import { formatVideoFitLabel, formatVideoFitShortBadge } from '../lib/videoFit.ts';
 import { Icon, type IconName } from '../components/Icons';
@@ -10,6 +20,7 @@ import {
   usePlayerController,
   usePlayerSelector,
 } from './player/playerContext.tsx';
+import { computeSubtitleOffsetMs, computeTimelineOffsets } from './player/sessionNegotiator.ts';
 import type { PlayerPageProps, ScrubPreviewState } from './player/types.ts';
 import { useLocalSubtitleDrop } from './player/useLocalSubtitleDrop.ts';
 import { useMediaSession } from './player/useMediaSession.ts';
@@ -43,7 +54,7 @@ const SecondarySubtitleOverlay = memo(function SecondarySubtitleOverlay() {
     session,
     secondarySubIdx,
     playbackClock: controller.playbackClock,
-    subtitleOffsetMs: subtitleOffsetMs - (session?.source_start_ms ?? 0),
+    subtitleOffsetMs: computeSubtitleOffsetMs(session, subtitleOffsetMs, { isSecondary: true }),
   });
   if (lines.length === 0) return null;
   return (
@@ -170,7 +181,7 @@ function PlayerPageBody({
   const subTuneAnchorRef = useRef<HTMLDivElement>(null);
 
   const mediaKey = `${itemId}:${assetId ?? 0}:${versionId ?? 0}:${restart ? 'restart' : 'resume'}`;
-  const [trackedMediaKey, setTrackedMediaKey] = useState(mediaKey);
+  const prevMediaKeyRef = useRef(mediaKey);
 
   // Pure UI / modal state local to the page shell.
   const [hoveringControls, setHoveringControls] = useState(false);
@@ -200,10 +211,11 @@ function PlayerPageBody({
     dragHandlers,
   } = useLocalSubtitleDrop({ flashHudRef, onNotify });
 
-  // Reset per-episode modal/UI state synchronously when switching episodes so
+  // Reset per-episode modal/UI state before paint when switching episodes so
   // PlayerPage never needs to remount (preserving active fullscreen across Up Next).
-  if (trackedMediaKey !== mediaKey) {
-    setTrackedMediaKey(mediaKey);
+  useLayoutEffect(() => {
+    if (prevMediaKeyRef.current === mediaKey) return;
+    prevMediaKeyRef.current = mediaKey;
     setControlsFocused(false);
     setShowShortcuts(false);
     setShowEpisodes(false);
@@ -212,7 +224,7 @@ function PlayerPageBody({
     setShowSubTune(false);
     setScrubPreview(null);
     setScrubbingMs(null);
-  }
+  }, [mediaKey, setLocalSubtitle]);
 
   const {
     subFontScale,
@@ -276,7 +288,9 @@ function PlayerPageBody({
     session,
     selectedSubIdx,
     localSubtitle,
-    subtitleOffsetMs: subtitleOffsetMs + (session?.native_stream?.preroll_ms ?? 0) - (localSubtitle ? session?.part_offset_ms ?? 0 : session?.source_start_ms ?? 0),
+    subtitleOffsetMs: computeSubtitleOffsetMs(session, subtitleOffsetMs, {
+      isLocal: Boolean(localSubtitle),
+    }),
     subBottomOffset,
     onNotify,
     onFallbackRenegotiate: controller.requestRenegotiate,
@@ -515,13 +529,15 @@ function PlayerPageBody({
     }
   }, [item?.backdrop_url, item?.poster_url]);
 
+  const timelineOffsets = computeTimelineOffsets(session);
+
   useMediaSession({
     itemId,
     item,
     artworkUrl: mediaArtworkUrl,
     videoRef,
     getLatestPositionMs: controller.getLatestPositionMs,
-    prerollMs: (session?.native_stream?.preroll_ms ?? 0) - (session?.part_offset_ms ?? 0),
+    prerollMs: timelineOffsets.mediaSessionPrerollMs,
     paused,
     durationMs: effectiveDurationMs,
     playbackRate,
@@ -660,48 +676,6 @@ function PlayerPageBody({
           onPointerCancel={handleVideoPointerUpOrCancel}
           onPointerLeave={handleVideoPointerUpOrCancel}
           onClick={handleVideoClick}
-          onPlay={(e) => {
-            controller.onVideoPlay();
-            e.currentTarget.playbackRate = controller.getSnapshot().playbackRate;
-          }}
-          onWaiting={() => controller.onVideoWaiting()}
-          onPlaying={() => controller.onVideoPlaying()}
-          onCanPlay={() => controller.onVideoCanPlay()}
-          onPause={() => controller.onVideoPause()}
-          onError={(e) => {
-            const el = e.currentTarget;
-            if (!el.getAttribute('src') && !el.srcObject) {
-              controller.clearBuffering();
-              return;
-            }
-            controller.handleVideoElementError(controller.getSnapshot().sessionEpoch, el.error);
-          }}
-          onLoadedData={() => {
-            controller.scheduleBifPrefetch();
-          }}
-          onTimeUpdate={(e) => {
-            controller.onVideoTimeUpdate(controller.toPresentationMs(e.currentTarget.currentTime));
-          }}
-          onDurationChange={(e) => {
-            if (Number.isFinite(e.currentTarget.duration) && e.currentTarget.duration > 0) {
-              controller.onVideoDurationChange(secondsToMs(e.currentTarget.duration));
-            }
-          }}
-          onResize={(e) => {
-            if (e.currentTarget.videoHeight > 0) {
-              controller.onVideoResize(e.currentTarget.videoHeight);
-            }
-          }}
-          onSeeked={(e) => {
-            const isPaused = e.currentTarget.paused;
-            controller.onVideoSeeked(
-              controller.toPresentationMs(e.currentTarget.currentTime),
-              e.currentTarget.ended,
-              isPaused,
-              () => videoRef.current?.paused ?? isPaused,
-            );
-          }}
-          onEnded={(e) => controller.onVideoEnded(e.currentTarget.currentTime)}
         >
           {vttBlobUrl && (
             <track

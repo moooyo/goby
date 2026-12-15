@@ -1,31 +1,39 @@
 // Dedicated Web Worker that lazily loads the trimmed LGPL FFmpeg WASM audio
-// decoder (Vite-hashed goby_audio.mjs + goby_audio.wasm) on first use, decodes
-// GBRA v1 TrueHD/MLP/DTS/AC-3/E-AC-3 packets into 16-bit lossless FLAC frames,
-// and muxes them into standard CMAF fLaC init + media segments for MSE.
+// decoder (Vite-hashed goby_audio.mjs + goby_audio.wasm) on first use and
+// transcodes GBRA v1 TrueHD/MLP/DTS/AC-3/E-AC-3 packets directly into standard
+// ISO-BMFF CMAF fLaC init + media segments for MSE.
 
 import defaultWasmModuleUrl from '../../assets/wasm/goby_audio.mjs?url';
 import defaultWasmBinaryUrl from '../../assets/wasm/goby_audio.wasm?url';
-import {
-  buildFlacInitSegment,
-  buildFlacMediaSegment,
-  parseGbfoResult,
-} from './flacCmafMuxer.ts';
 
-interface GobyAudioWasmModule {
+export interface GobyAudioWasmModule {
   HEAPU8: Uint8Array;
   _malloc(size: number): number;
   _free(ptr: number): void;
   _goby_audio_create(): number;
   _goby_audio_reset(ctx: number): void;
   _goby_audio_destroy(ctx: number): void;
-  _goby_audio_output_ptr(ctx: number): number;
+  _goby_audio_init_ptr(ctx: number): number;
+  _goby_audio_init_len(ctx: number): number;
+  _goby_audio_media_ptr(ctx: number): number;
+  _goby_audio_media_len(ctx: number): number;
+  _goby_audio_build_flac_init(
+    ctx: number,
+    sampleRate: number,
+    channels: number,
+    bitsPerSample: number,
+    streaminfoPtr: number,
+    streaminfoLen: number,
+  ): number;
   _goby_audio_transcode_gbra(
     ctx: number,
     gbraPtr: number,
     gbraLen: number,
+    sequenceNumber: number,
     targetChannels: number,
     resetState: number,
     flushEof: number,
+    needInit: number,
   ): number;
 }
 
@@ -183,45 +191,35 @@ function handleRequest(req: WasmAudioWorkerRequest): Promise<{
       audioCtxPtr,
       inPtr,
       input.byteLength,
+      req.sequenceNumber >>> 0,
       req.targetChannels,
       req.reset ? 1 : 0,
       req.flushEof ? 1 : 0,
+      req.needInit ? 1 : 0,
     );
     if (outLen < 0) {
       throw new Error(`WASM audio transcode failed (code ${outLen})`);
     }
-    const outPtr = mod._goby_audio_output_ptr(audioCtxPtr);
-    if (!outPtr || outLen === 0) {
+    if (outLen === 0) {
       return { resp: { id: req.id, ok: true }, transfer: [] };
     }
 
-    // Parse directly from a zero-copy subarray view; buildFlacInitSegment and
-    // buildFlacMediaSegment synchronously copy bytes into fresh output buffers
-    // before any subsequent WASM call can grow or mutate linear memory.
-    const gbfoView = mod.HEAPU8.subarray(outPtr, outPtr + outLen);
-    const parsed = parseGbfoResult(gbfoView);
-
     const transfer: Transferable[] = [];
     let initBuf: ArrayBuffer | undefined;
-    if (req.needInit && parsed.frames.length > 0) {
-      const initSeg = buildFlacInitSegment(
-        parsed.sampleRate,
-        parsed.channels,
-        parsed.bitsPerSample,
-        parsed.streaminfo,
-      );
-      initBuf = initSeg.buffer as ArrayBuffer;
-      transfer.push(initBuf);
+    if (req.needInit) {
+      const initPtr = mod._goby_audio_init_ptr(audioCtxPtr);
+      const initLen = mod._goby_audio_init_len(audioCtxPtr);
+      if (initPtr && initLen > 0) {
+        initBuf = mod.HEAPU8.slice(initPtr, initPtr + initLen).buffer as ArrayBuffer;
+        transfer.push(initBuf);
+      }
     }
 
     let mediaBuf: ArrayBuffer | undefined;
-    if (parsed.frames.length > 0) {
-      const mediaSeg = buildFlacMediaSegment(
-        req.sequenceNumber,
-        parsed.baseSamplePts,
-        parsed.frames,
-      );
-      mediaBuf = mediaSeg.buffer as ArrayBuffer;
+    const mediaPtr = mod._goby_audio_media_ptr(audioCtxPtr);
+    const mediaLen = mod._goby_audio_media_len(audioCtxPtr);
+    if (mediaPtr && mediaLen > 0) {
+      mediaBuf = mod.HEAPU8.slice(mediaPtr, mediaPtr + mediaLen).buffer as ArrayBuffer;
       transfer.push(mediaBuf);
     }
 

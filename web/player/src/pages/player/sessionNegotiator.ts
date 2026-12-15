@@ -32,6 +32,57 @@ export type EndedTransition =
   | { readonly kind: 'next_part'; readonly nextOffsetMs: number }
   | { readonly kind: 'completed' };
 
+export type TimelineOffsetSession = Pick<
+  PlaybackSessionResponse,
+  'native_stream' | 'part_offset_ms' | 'source_start_ms'
+>;
+
+export interface TimelineOffsets {
+  readonly prerollMs: number;
+  readonly partOffsetMs: number;
+  readonly sourceStartMs: number;
+  readonly mediaSessionPrerollMs: number;
+}
+
+/**
+ * Single source of truth for session preroll, multi-part offset, and source
+ * start coordinates shared by primary/secondary subtitles and MediaSession.
+ */
+export function computeTimelineOffsets(
+  session: TimelineOffsetSession | null | undefined,
+): TimelineOffsets {
+  const prerollMs = session?.native_stream?.preroll_ms ?? 0;
+  const partOffsetMs = session?.part_offset_ms ?? 0;
+  const sourceStartMs = session?.source_start_ms ?? 0;
+  return {
+    prerollMs,
+    partOffsetMs,
+    sourceStartMs,
+    mediaSessionPrerollMs: prerollMs - partOffsetMs,
+  };
+}
+
+/**
+ * Computes the effective subtitle timing offset (in milliseconds) aligning a
+ * subtitle track with the active playback clock / video element timeline.
+ */
+export function computeSubtitleOffsetMs(
+  session: TimelineOffsetSession | null | undefined,
+  userOffsetMs: number,
+  options: { readonly isLocal?: boolean; readonly isSecondary?: boolean } = {},
+): number {
+  const offsets = computeTimelineOffsets(session);
+  if (options.isSecondary) {
+    // Secondary subtitles track the presentation clock (already preroll-adjusted).
+    return userOffsetMs - offsets.sourceStartMs;
+  }
+  return (
+    userOffsetMs +
+    offsets.prerollMs -
+    (options.isLocal ? offsets.partOffsetMs : offsets.sourceStartMs)
+  );
+}
+
 /**
  * Bounded per-playback recovery budget grouping one-shot fallback flags so
  * fallback rules are easy to inspect and reset atomically on media load or part switch.
