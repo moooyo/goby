@@ -477,7 +477,7 @@ func TestJobHandlersPrefixScanSmallDeltaAndSubtitleDeltaItemID(t *testing.T) {
 		},
 		OnJobsEnqueued: runner.Wake,
 	})
-	metaSvc := metadata.NewService(metadata.NewMemoryRepository(), blob.NewMemoryStore())
+	metaSvc := metadata.NewService(nil, blob.NewMemoryStore())
 
 	blobs := blob.NewMemoryStore()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))

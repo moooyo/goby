@@ -279,33 +279,6 @@ func (o *liveOverlay) applyProgress(userID, itemID, positionMS, lastPlayedUnix i
 	}
 }
 
-// evictFlushedProgress reclaims flushed progress-only overlay entries that have
-// been persisted to PostgreSQL without disturbing newer heartbeats or full-state
-// transitions that arrived while the batch flush was in flight.
-func (o *liveOverlay) evictFlushedProgress(deltas []ProgressDelta) {
-	if o == nil || len(deltas) == 0 {
-		return
-	}
-	for _, d := range deltas {
-		if d.UserID == 0 || d.ItemID <= 0 {
-			continue
-		}
-		sh := o.userShard(d.UserID)
-		sh.mu.Lock()
-		if u := sh.users[d.UserID]; u != nil {
-			if cur, ok := u.deltas[d.ItemID]; ok && cur.entry.ProgressOnly && cur.entry.State.LastPlayedUnix <= d.LastPlayedUnix {
-				delete(u.deltas, d.ItemID)
-				if len(u.deltas) == 0 {
-					sh.userLRU.Remove(u.elem)
-					delete(sh.users, d.UserID)
-					o.cachedUsers.Add(-1)
-				}
-			}
-		}
-		sh.mu.Unlock()
-	}
-}
-
 func (o *liveOverlay) lookup(userID, itemID int64) (OverlayEntry, bool) {
 	if o == nil || userID == 0 || itemID <= 0 {
 		return OverlayEntry{}, false

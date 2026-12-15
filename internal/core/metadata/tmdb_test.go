@@ -18,6 +18,7 @@ import (
 
 	"github.com/moooyo/goby/internal/kernel/metacodec"
 	"github.com/moooyo/goby/internal/platform/blob"
+	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 )
 
 func TestTMDBScraperMovieSearchDetailsAndServiceIntegration(t *testing.T) {
@@ -147,8 +148,9 @@ func TestTMDBScraperMovieSearchDetailsAndServiceIntegration(t *testing.T) {
 		t.Fatalf("Name() = %q, want tmdb", scraper.Name())
 	}
 
-	repo := NewMemoryRepository()
-	repo.SetItemLibrary(401, 9)
+	pool := pgtest.Open(t)
+	pgtest.SeedItem(t, pool, 401, 9, "movie", "Inception")
+	repo := NewPGRepository(pool)
 	blobs := blob.NewMemoryStore()
 
 	var (
@@ -888,10 +890,15 @@ func TestTMDBScraper429RetryContentRatingsAndParentSeriesIDReuse(t *testing.T) {
 	}
 
 	// 2. Series fetch populates ParentalRating from content_ratings.
-	repo := NewMemoryRepository()
-	repo.SetItemLibrary(100, 1) // Series
-	repo.SetItemLibrary(102, 1) // Episode
-	repo.SetItemSeries(102, 100)
+	pool := pgtest.Open(t)
+	pgtest.SeedItem(t, pool, 100, 1, "series", "Breaking Bad")
+	pgtest.SeedItem(t, pool, 102, 1, "episode", "Cat's in the Bag...")
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO catalog_orderings (item_id, scheme, series_id, group_num, item_num)
+		VALUES (102, 'aired', 100, 1, 2)`); err != nil {
+		t.Fatalf("seed episode ordering: %v", err)
+	}
+	repo := NewPGRepository(pool)
 	svc := NewService(repo, blob.NewMemoryStore(), WithScraper(scraper))
 
 	seriesStored, err := svc.RunScraper(ctx, 100, "tmdb", ScrapeRequest{

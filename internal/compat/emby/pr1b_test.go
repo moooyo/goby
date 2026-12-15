@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/core/catalog"
-	"github.com/moooyo/goby/internal/core/catalog/catalogtest"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/bif"
@@ -94,8 +93,8 @@ func TestEmbyTrickplayBIFAndDirectDownloadRoutes(t *testing.T) {
 	movie2 := catalog.ItemSummary{ID: 102, LibraryID: 1, Kind: catalog.KindMovie, Title: "No BIF", SortTitle: "No BIF"}
 	hidden := catalog.ItemSummary{ID: 201, LibraryID: 2, Kind: catalog.KindMovie, Title: "Hidden", SortTitle: "Hidden"}
 
-	catRepo := &testCatalogRepo{
-		shards: map[int64]catalogtest.LibraryData{
+	catRepo := (&testCatalogRepo{
+		shards: map[int64]testLibraryData{
 			1: {
 				Library: catalog.LibraryView{ID: 1, Name: "Movies", Kind: catalog.LibraryKindMovie, ItemCount: 2},
 				Items:   []catalog.ItemSummary{movie1, movie2},
@@ -134,7 +133,7 @@ func TestEmbyTrickplayBIFAndDirectDownloadRoutes(t *testing.T) {
 				}},
 			},
 		},
-	}
+	}).initPG(t)
 
 	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
 	if err := catSvc.RefreshAll(ctx); err != nil {
@@ -404,8 +403,8 @@ func TestEmbyTrickplayBIFRejectsStalePolicyVersionAndNilIdentity(t *testing.T) {
 	t.Cleanup(func() { _ = memBackend.Close() })
 
 	movie := catalog.ItemSummary{ID: 101, LibraryID: 1, Kind: catalog.KindMovie, Title: "Arrival", SortTitle: "Arrival", ReleaseYear: 2016}
-	catRepo := &testCatalogRepo{
-		shards: map[int64]catalogtest.LibraryData{
+	catRepo := (&testCatalogRepo{
+		shards: map[int64]testLibraryData{
 			1: {
 				Library: catalog.LibraryView{ID: 1, Name: "Movies", Kind: catalog.LibraryKindMovie, ItemCount: 1},
 				Items:   []catalog.ItemSummary{movie},
@@ -422,7 +421,7 @@ func TestEmbyTrickplayBIFRejectsStalePolicyVersionAndNilIdentity(t *testing.T) {
 				}},
 			},
 		},
-	}
+	}).initPG(t)
 	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
 	if err := catSvc.RefreshAll(ctx); err != nil {
 		t.Fatalf("RefreshAll: %v", err)

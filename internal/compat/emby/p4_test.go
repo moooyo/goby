@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/core/catalog"
-	"github.com/moooyo/goby/internal/core/catalog/catalogtest"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/idcodec"
@@ -187,8 +186,8 @@ func newP4EmbyEnv(t *testing.T) *p4EmbyEnv {
 		AddedAtUnix: 1700000600000, DurationMS: 5400000,
 	}
 
-	catRepo := &testCatalogRepo{
-		shards: map[int64]catalogtest.LibraryData{
+	catRepo := (&testCatalogRepo{
+		shards: map[int64]testLibraryData{
 			1: {
 				Library: catalog.LibraryView{ID: 1, Name: "Movies", Kind: catalog.LibraryKindMovie, ItemCount: 3},
 				Items:   []catalog.ItemSummary{movie1, movie2, movie3},
@@ -242,7 +241,7 @@ func newP4EmbyEnv(t *testing.T) *p4EmbyEnv {
 				Markers:     []catalog.MediaMarker{{AssetID: 5003, Kind: "intro", StartMS: 10_000, EndMS: 60_000}},
 			},
 		},
-	}
+	}).initPG(t)
 
 	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
 	if err := catSvc.RefreshAll(ctx); err != nil {
@@ -716,18 +715,21 @@ func TestEmbyParentIDLibraryCollisionWithSeriesItem1(t *testing.T) {
 
 	// Simulate fresh PostgreSQL sequence collision:
 	// libraries.id = 1 AND catalog_items.id = 1 (a Series!).
-	catRepo := catalogtest.NewMemoryRepository()
-	catRepo.SetLibrary(
-		catalog.LibraryView{ID: 1, Name: "Mixed Media", Kind: catalog.LibraryKindMixed, ItemCount: 6},
-		[]catalog.ItemSummary{
-			{ID: 1, LibraryID: 1, Kind: catalog.KindSeries, Title: "Andor", SortTitle: "andor"},
-			{ID: 2, LibraryID: 1, Kind: catalog.KindSeason, ParentID: 1, SeriesID: 1, GroupNum: 1, Title: "Season 1", SortTitle: "season 01"},
-			{ID: 3, LibraryID: 1, Kind: catalog.KindEpisode, ParentID: 2, SeriesID: 1, GroupNum: 1, ItemNum: 1, Title: "Kassa", SortTitle: "kassa"},
-			{ID: 4, LibraryID: 1, Kind: catalog.KindMovie, Title: "Rogue One", SortTitle: "rogue one", ReleaseYear: 2016},
-			{ID: 100, LibraryID: 1, Kind: catalog.KindSeries, Title: "Severance", SortTitle: "severance"},
-			{ID: 101, LibraryID: 1, Kind: catalog.KindSeason, ParentID: 100, SeriesID: 100, GroupNum: 1, Title: "Season 1", SortTitle: "season 01"},
+	catRepo := (&testCatalogRepo{
+		shards: map[int64]testLibraryData{
+			1: {
+				Library: catalog.LibraryView{ID: 1, Name: "Mixed Media", Kind: catalog.LibraryKindMixed, ItemCount: 6},
+				Items: []catalog.ItemSummary{
+					{ID: 1, LibraryID: 1, Kind: catalog.KindSeries, Title: "Andor", SortTitle: "andor"},
+					{ID: 2, LibraryID: 1, Kind: catalog.KindSeason, ParentID: 1, SeriesID: 1, GroupNum: 1, Title: "Season 1", SortTitle: "season 01"},
+					{ID: 3, LibraryID: 1, Kind: catalog.KindEpisode, ParentID: 2, SeriesID: 1, GroupNum: 1, ItemNum: 1, Title: "Kassa", SortTitle: "kassa"},
+					{ID: 4, LibraryID: 1, Kind: catalog.KindMovie, Title: "Rogue One", SortTitle: "rogue one", ReleaseYear: 2016},
+					{ID: 100, LibraryID: 1, Kind: catalog.KindSeries, Title: "Severance", SortTitle: "severance"},
+					{ID: 101, LibraryID: 1, Kind: catalog.KindSeason, ParentID: 100, SeriesID: 100, GroupNum: 1, Title: "Season 1", SortTitle: "season 01"},
+				},
+			},
 		},
-	)
+	}).initPG(t)
 	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
 
 	adapter := NewAdapter(Config{

@@ -217,12 +217,8 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	}
 
 	collectionsRepo := deps.CollectionsRepo
-	if collectionsRepo == nil {
-		if deps.Pools != nil && deps.Pools.Foreground != nil {
-			collectionsRepo = collections.NewPGRepository(deps.Pools.Foreground)
-		} else {
-			collectionsRepo = collections.NewMemoryRepository()
-		}
+	if collectionsRepo == nil && deps.Pools != nil && deps.Pools.Foreground != nil {
+		collectionsRepo = collections.NewPGRepository(deps.Pools.Foreground)
 	}
 	collectionsSvc := collections.NewService(collectionsRepo)
 	collectionsSvc.SetClock(nowFn)
@@ -248,8 +244,8 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	})
 
 	metaRepo := deps.MetadataRepo
-	if metaRepo == nil {
-		metaRepo = metadata.NewMemoryRepository()
+	if metaRepo == nil && deps.Pools != nil && deps.Pools.Foreground != nil {
+		metaRepo = metadata.NewPGRepository(deps.Pools.Foreground)
 	}
 	metadataSvc := metadata.NewService(metaRepo, customBlobs, metadata.WithCatalogDeltaHook(func(evCtx context.Context, ev metadata.CatalogDeltaEvent) {
 		projector.NotifyCatalogChanged(evCtx, catalog.CatalogDelta{

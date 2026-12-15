@@ -1184,7 +1184,9 @@ func (s *Service) Flush(ctx context.Context) error {
 		s.requeueProgress(deltas)
 		return err
 	}
-	s.overlay.evictFlushedProgress(deltas)
+	// Keep flushed progress entries in the bounded TTL/LRU overlay so concurrent
+	// catalog reads whose PG MVCC snapshot predated this flush still observe
+	// Read-Your-Writes without a snapshot-vs-eviction race.
 	return nil
 }
 

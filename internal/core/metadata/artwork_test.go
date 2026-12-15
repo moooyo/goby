@@ -8,12 +8,14 @@ import (
 
 	"github.com/moooyo/goby/internal/kernel/metacodec"
 	"github.com/moooyo/goby/internal/platform/blob"
+	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 )
 
 func TestUploadAndDeleteArtwork(t *testing.T) {
 	ctx := context.Background()
-	repo := NewMemoryRepository()
-	repo.SetItemLibrary(42, 7)
+	pool := pgtest.Open(t)
+	pgtest.SeedItem(t, pool, 42, 7, "movie", "Arrival")
+	repo := NewPGRepository(pool)
 	blobs := blob.NewMemoryStore()
 	svc := NewService(repo, blobs)
 

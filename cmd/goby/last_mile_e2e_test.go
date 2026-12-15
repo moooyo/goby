@@ -27,6 +27,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
+	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 	"github.com/moooyo/goby/internal/platform/segcache"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
@@ -530,9 +531,12 @@ func TestFFprobeFallbackFieldOrderInterlaced(t *testing.T) {
 
 func TestNodeHeartbeatPreservesFavoriteInCQRS(t *testing.T) {
 	ctx := context.Background()
-	psStore := playstate.NewMemoryStore()
-	metaRepo := metadata.NewMemoryRepository()
-	catRepo := newMemCatalogStore(psStore, metaRepo)
+	pool := pgtest.Open(t)
+	pgtest.SeedUser(t, pool, 42, "u42", "user")
+	pgtest.SeedLibrary(t, pool, 1, "Movies", "movie", "/media/movies")
+	psStore := playstate.NewPGStore(pool)
+	metaRepo := metadata.NewPGRepository(pool)
+	catRepo := newPGTestCatalogStore(t, pool, metaRepo)
 	itemID, _ := catRepo.SeedMovie(1, "Interstellar", 2014, "Movies/Interstellar (2014).mp4", []byte("stub"))
 
 	node, err := NewNode(Config{

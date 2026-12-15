@@ -12,9 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
-	"sort"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -22,7 +20,6 @@ import (
 
 	apiv1 "github.com/moooyo/goby/internal/api/v1"
 	"github.com/moooyo/goby/internal/core/catalog"
-	"github.com/moooyo/goby/internal/core/catalog/catalogtest"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/core/playstate"
@@ -34,119 +31,6 @@ import (
 	"github.com/moooyo/goby/internal/platform/segcache"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
-
-type stubCatalogRepo struct {
-	mu            sync.RWMutex
-	libs          map[int64]catalog.LibraryView
-	shards        map[int64][]catalog.ItemSummary
-	details       map[int64]*catalog.ItemDetail
-	states        map[int64]map[int64]catalog.UserItemSummary
-	longTailCalls int
-	lastLongTail  catalog.LongTailFilter
-	longTailFn    func(catalog.UserAccess, catalog.LongTailFilter) ([]catalog.ItemSummary, int, error)
-}
-
-func newStubCatalogRepo() *stubCatalogRepo {
-	return &stubCatalogRepo{
-		libs:    make(map[int64]catalog.LibraryView),
-		shards:  make(map[int64][]catalog.ItemSummary),
-		details: make(map[int64]*catalog.ItemDetail),
-		states:  make(map[int64]map[int64]catalog.UserItemSummary),
-	}
-}
-
-func (r *stubCatalogRepo) upsertUserState(userID, itemID int64, st catalog.UserItemSummary) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.states[userID] == nil {
-		r.states[userID] = make(map[int64]catalog.UserItemSummary)
-	}
-	r.states[userID][itemID] = st
-}
-
-func (r *stubCatalogRepo) ListLibraries(_ context.Context) ([]catalog.LibraryView, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	out := make([]catalog.LibraryView, 0, len(r.libs))
-	for _, l := range r.libs {
-		out = append(out, l)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
-	return out, nil
-}
-
-func (r *stubCatalogRepo) GetItemDetail(_ context.Context, itemID int64) (*catalog.ItemDetail, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	if d, ok := r.details[itemID]; ok {
-		cp := *d
-		return &cp, nil
-	}
-	for _, items := range r.shards {
-		for _, it := range items {
-			if it.ID == itemID {
-				return &catalog.ItemDetail{ItemSummary: it, Tags: slices.Clone(it.Tags)}, nil
-			}
-		}
-	}
-	return nil, catalog.ErrNotFound
-}
-
-func (r *stubCatalogRepo) QueryLongTail(_ context.Context, access catalog.UserAccess, filter catalog.LongTailFilter) ([]catalog.ItemSummary, int, error) {
-	r.mu.Lock()
-	r.longTailCalls++
-	r.lastLongTail = filter
-	fn := r.longTailFn
-	r.mu.Unlock()
-	if fn != nil {
-		return fn(access, filter)
-	}
-	return nil, 0, nil
-}
-
-func (r *stubCatalogRepo) QueryLibraryFallback(_ context.Context, access catalog.UserAccess, libraryID int64, kind catalog.ItemKind, sortBy catalog.SortField, desc bool, offset, limit int) ([]catalog.ItemSummary, int, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	items, total := catalogtest.QueryLibrary(r.shards[libraryID], r.states[access.UserID], access, kind, sortBy, desc, offset, limit)
-	return items, total, nil
-}
-
-func (r *stubCatalogRepo) QueryHomeFallback(_ context.Context, access catalog.UserAccess, libraryIDs []int64, limit int) ([]catalog.ItemSummary, []catalog.ItemSummary, []catalog.ItemSummary, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	resume, nextUp, latest := catalogtest.QueryHome(r.shards, r.states[access.UserID], access, libraryIDs, limit)
-	return resume, nextUp, latest, nil
-}
-
-func (r *stubCatalogRepo) QuerySearchFallback(_ context.Context, access catalog.UserAccess, libraryIDs []int64, query string, kinds []catalog.ItemKind, limit int) ([]catalog.ItemSummary, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return catalogtest.QuerySearch(r.shards, r.states[access.UserID], access, libraryIDs, query, kinds, limit), nil
-}
-
-func (r *stubCatalogRepo) QuerySeriesDrillDownFallback(_ context.Context, access catalog.UserAccess, seriesID, seasonID int64) ([]catalog.ItemSummary, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return catalogtest.QuerySeriesDrillDown(r.shards, r.states[access.UserID], access, seriesID, seasonID)
-}
-
-func (r *stubCatalogRepo) QueryAlbumDrillDownFallback(_ context.Context, access catalog.UserAccess, albumID int64) ([]catalog.ItemSummary, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return catalogtest.QueryAlbumDrillDown(r.shards, r.states[access.UserID], access, albumID)
-}
-
-func (r *stubCatalogRepo) QueryItemSummaryFallback(_ context.Context, access catalog.UserAccess, itemID int64) (catalog.ItemSummary, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return catalogtest.QueryItemSummary(r.shards, r.states[access.UserID], access, itemID)
-}
-
-func (r *stubCatalogRepo) LoadUserItemStates(_ context.Context, userID int64, itemIDs []int64) (map[int64]catalog.UserItemSummary, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return catalogtest.LoadUserItemStates(r.shards, r.states[userID], catalog.UserAccess{UserID: userID, AllLibraries: true}, itemIDs), nil
-}
 
 type stubAssetResolver struct {
 	assets  map[int64]mediaplane.AssetMeta
@@ -260,7 +144,7 @@ func setupTestEnv(t *testing.T) *testEnv {
 		t.Fatalf("put secret poster blob: %v", err)
 	}
 
-	catRepo := newStubCatalogRepo()
+	catRepo := newStubCatalogRepo(t)
 	catRepo.libs[1] = catalog.LibraryView{ID: 1, Name: "Movies", Kind: catalog.LibraryKindMovie, ItemCount: 1}
 	catRepo.libs[2] = catalog.LibraryView{ID: 2, Name: "TV Shows", Kind: catalog.LibraryKindTV, ItemCount: 4}
 	catRepo.libs[3] = catalog.LibraryView{ID: 3, Name: "Restricted", Kind: catalog.LibraryKindMovie, ItemCount: 1}
@@ -346,6 +230,7 @@ func setupTestEnv(t *testing.T) *testEnv {
 	catRepo.shards[3] = []catalog.ItemSummary{
 		{ID: 301, LibraryID: 3, Kind: catalog.KindMovie, Title: "Secret Vault", SortTitle: "Secret Vault", PosterBlobKey: secretPosterKey, AddedAtUnix: now.UnixMilli()},
 	}
+	catRepo.syncToPG(t)
 
 	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
 	if err := catSvc.RefreshAll(context.Background()); err != nil {
@@ -1024,7 +909,7 @@ func TestPlaybackSessionGridInterlacedAndFontURLs(t *testing.T) {
 		t.Fatalf("put cover: %v", err)
 	}
 
-	catRepo := newStubCatalogRepo()
+	catRepo := newStubCatalogRepo(t)
 	catRepo.libs[1] = catalog.LibraryView{ID: 1, Name: "Anime", Kind: catalog.LibraryKindMovie, ItemCount: 1}
 	summary := catalog.ItemSummary{
 		ID:          202,
@@ -1070,6 +955,8 @@ func TestPlaybackSessionGridInterlacedAndFontURLs(t *testing.T) {
 			},
 		},
 	}
+
+	catRepo.syncToPG(t)
 
 	catIdx := catalog.NewIndex(catalog.IndexConfig{MaxMemoryBytes: 8 << 20})
 	catSvc := catalog.NewService(catIdx, catRepo)
@@ -1197,7 +1084,7 @@ func TestPlaybackSessionPerTrackSubtitleFontURLs(t *testing.T) {
 		t.Fatalf("put font1: %v", err)
 	}
 
-	catRepo := newStubCatalogRepo()
+	catRepo := newStubCatalogRepo(t)
 	catRepo.libs[1] = catalog.LibraryView{ID: 1, Name: "Anime", Kind: catalog.LibraryKindMovie, ItemCount: 1}
 	summary := catalog.ItemSummary{
 		ID:          303,
@@ -1227,6 +1114,8 @@ func TestPlaybackSessionPerTrackSubtitleFontURLs(t *testing.T) {
 			}},
 		}},
 	}
+	catRepo.syncToPG(t)
+
 	catIdx := catalog.NewIndex(catalog.IndexConfig{MaxMemoryBytes: 8 << 20})
 	catSvc := catalog.NewService(catIdx, catRepo)
 	if err := catSvc.RefreshAll(context.Background()); err != nil {
@@ -1439,7 +1328,7 @@ func TestCreatePlaybackSessionPlayableSegmentsWindowTicket(t *testing.T) {
 	// of a 60s physical MP4 asset.
 	const ep2ItemID int64 = 8202
 	const sharedAssetID int64 = 9202
-	catRepo := newStubCatalogRepo()
+	catRepo := newStubCatalogRepo(t)
 	catRepo.libs[1] = catalog.LibraryView{ID: 1, Name: "Shows", Kind: catalog.LibraryKindTV}
 	catRepo.shards[1] = []catalog.ItemSummary{{
 		ID: ep2ItemID, LibraryID: 1, Kind: catalog.KindEpisode, Title: "Episode 2", SortTitle: "episode 2", DurationMS: 30_000,
@@ -1463,6 +1352,7 @@ func TestCreatePlaybackSessionPlayableSegmentsWindowTicket(t *testing.T) {
 			}},
 		}},
 	}
+	catRepo.syncToPG(t)
 	catSvc := catalog.NewService(catalog.NewIndex(catalog.IndexConfig{MaxMemoryBytes: 8 << 20}), catRepo)
 	if err := catSvc.RefreshAll(ctx); err != nil {
 		t.Fatalf("RefreshAll: %v", err)

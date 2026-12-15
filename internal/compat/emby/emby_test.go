@@ -9,8 +9,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,7 +16,6 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/core/catalog"
-	"github.com/moooyo/goby/internal/core/catalog/catalogtest"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/core/playstate"
@@ -30,117 +27,6 @@ import (
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
-
-// --- In-memory test doubles for catalog.Repository & mediaplane.AssetResolver ---
-
-type testCatalogRepo struct {
-	mu          sync.RWMutex
-	shards      map[int64]catalogtest.LibraryData
-	details     map[int64]*catalog.ItemDetail
-	states      map[int64]map[int64]catalog.UserItemSummary
-	detailCalls atomic.Int64
-}
-
-func (r *testCatalogRepo) upsertUserState(userID, itemID int64, st catalog.UserItemSummary) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.states == nil {
-		r.states = make(map[int64]map[int64]catalog.UserItemSummary)
-	}
-	if r.states[userID] == nil {
-		r.states[userID] = make(map[int64]catalog.UserItemSummary)
-	}
-	r.states[userID][itemID] = st
-}
-
-func (r *testCatalogRepo) itemsByLibLocked() map[int64][]catalog.ItemSummary {
-	out := make(map[int64][]catalog.ItemSummary, len(r.shards))
-	for id, sh := range r.shards {
-		out[id] = sh.Items
-	}
-	return out
-}
-
-func (r *testCatalogRepo) ListLibraries(_ context.Context) ([]catalog.LibraryView, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	out := make([]catalog.LibraryView, 0, len(r.shards))
-	for _, s := range r.shards {
-		out = append(out, s.Library)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
-	return out, nil
-}
-
-func (r *testCatalogRepo) GetItemDetail(_ context.Context, itemID int64) (*catalog.ItemDetail, error) {
-	r.detailCalls.Add(1)
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	if d, ok := r.details[itemID]; ok {
-		cp := *d
-		return &cp, nil
-	}
-	for _, sh := range r.shards {
-		for _, it := range sh.Items {
-			if it.ID == itemID {
-				return &catalog.ItemDetail{ItemSummary: it, Tags: slices.Clone(it.Tags)}, nil
-			}
-		}
-	}
-	return nil, catalog.ErrNotFound
-}
-
-func (r *testCatalogRepo) QueryLongTail(_ context.Context, _ catalog.UserAccess, _ catalog.LongTailFilter) ([]catalog.ItemSummary, int, error) {
-	return nil, 0, nil
-}
-
-func (r *testCatalogRepo) QueryLibraryFallback(_ context.Context, access catalog.UserAccess, libraryID int64, kind catalog.ItemKind, sortBy catalog.SortField, desc bool, offset, limit int) ([]catalog.ItemSummary, int, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	sh, ok := r.shards[libraryID]
-	if !ok {
-		return nil, 0, nil
-	}
-	items, total := catalogtest.QueryLibrary(sh.Items, r.states[access.UserID], access, kind, sortBy, desc, offset, limit)
-	return items, total, nil
-}
-
-func (r *testCatalogRepo) QueryHomeFallback(_ context.Context, access catalog.UserAccess, libraryIDs []int64, limit int) ([]catalog.ItemSummary, []catalog.ItemSummary, []catalog.ItemSummary, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	resume, nextUp, latest := catalogtest.QueryHome(r.itemsByLibLocked(), r.states[access.UserID], access, libraryIDs, limit)
-	return resume, nextUp, latest, nil
-}
-
-func (r *testCatalogRepo) QuerySearchFallback(_ context.Context, access catalog.UserAccess, libraryIDs []int64, query string, kinds []catalog.ItemKind, limit int) ([]catalog.ItemSummary, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return catalogtest.QuerySearch(r.itemsByLibLocked(), r.states[access.UserID], access, libraryIDs, query, kinds, limit), nil
-}
-
-func (r *testCatalogRepo) QuerySeriesDrillDownFallback(_ context.Context, access catalog.UserAccess, seriesID, seasonID int64) ([]catalog.ItemSummary, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return catalogtest.QuerySeriesDrillDown(r.itemsByLibLocked(), r.states[access.UserID], access, seriesID, seasonID)
-}
-
-func (r *testCatalogRepo) QueryAlbumDrillDownFallback(_ context.Context, access catalog.UserAccess, albumID int64) ([]catalog.ItemSummary, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return catalogtest.QueryAlbumDrillDown(r.itemsByLibLocked(), r.states[access.UserID], access, albumID)
-}
-
-func (r *testCatalogRepo) QueryItemSummaryFallback(_ context.Context, access catalog.UserAccess, itemID int64) (catalog.ItemSummary, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return catalogtest.QueryItemSummary(r.itemsByLibLocked(), r.states[access.UserID], access, itemID)
-}
-
-func (r *testCatalogRepo) LoadUserItemStates(_ context.Context, userID int64, itemIDs []int64) (map[int64]catalog.UserItemSummary, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return catalogtest.LoadUserItemStates(r.itemsByLibLocked(), r.states[userID], catalog.UserAccess{UserID: userID, AllLibraries: true}, itemIDs), nil
-}
 
 type testAssetResolver struct {
 	assets  map[int64]mediaplane.AssetMeta
@@ -300,7 +186,7 @@ func TestEmbyEndToEndPlaybackBrowseAndPlaystate(t *testing.T) {
 	}
 
 	catRepo := &testCatalogRepo{
-		shards: map[int64]catalogtest.LibraryData{
+		shards: map[int64]testLibraryData{
 			1: {
 				Library: catalog.LibraryView{ID: 1, Name: "Movies", Kind: catalog.LibraryKindMovie, ItemCount: 2},
 				Items:   []catalog.ItemSummary{movieSummary, movie2Summary},
@@ -382,6 +268,7 @@ func TestEmbyEndToEndPlaybackBrowseAndPlaystate(t *testing.T) {
 		},
 	}
 
+	catRepo.initPG(t)
 	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
 	if err := catSvc.RefreshAll(ctx); err != nil {
 		t.Fatalf("RefreshAll: %v", err)
@@ -1079,7 +966,7 @@ func TestEmbySubtitleStreamingAndRealClientCompat(t *testing.T) {
 	}
 
 	catRepo := &testCatalogRepo{
-		shards: map[int64]catalogtest.LibraryData{
+		shards: map[int64]testLibraryData{
 			1: {
 				Library: catalog.LibraryView{ID: 1, Name: "Movies", Kind: catalog.LibraryKindMovie, ItemCount: 1},
 				Items:   []catalog.ItemSummary{movieSummary},
@@ -1161,6 +1048,7 @@ func TestEmbySubtitleStreamingAndRealClientCompat(t *testing.T) {
 		},
 	}
 
+	catRepo.initPG(t)
 	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
 	if err := catSvc.RefreshAll(ctx); err != nil {
 		t.Fatalf("RefreshAll: %v", err)
@@ -1748,7 +1636,7 @@ func TestEmbyPlaybackInfoRegistersStructuredTranscodeSpec(t *testing.T) {
 		AddedAtUnix: now.UnixMilli(),
 	}
 	catRepo := &testCatalogRepo{
-		shards: map[int64]catalogtest.LibraryData{
+		shards: map[int64]testLibraryData{
 			1: {
 				Library: catalog.LibraryView{ID: 1, Name: "Movies", Kind: catalog.LibraryKindMovie, ItemCount: 1},
 				Items:   []catalog.ItemSummary{summary},
@@ -1817,6 +1705,7 @@ func TestEmbyPlaybackInfoRegistersStructuredTranscodeSpec(t *testing.T) {
 			},
 		},
 	}
+	catRepo.initPG(t)
 	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
 	if err := catSvc.RefreshAll(ctx); err != nil {
 		t.Fatalf("catSvc.RefreshAll: %v", err)
@@ -1949,7 +1838,7 @@ func TestEmbyPlaybackInfoServerVideoCodecsAndInterlaced(t *testing.T) {
 	const itemID int64 = 5501
 	const assetID int64 = 6501
 	catRepo := &testCatalogRepo{
-		shards: map[int64]catalogtest.LibraryData{
+		shards: map[int64]testLibraryData{
 			1: {
 				Library: catalog.LibraryView{ID: 1, Name: "Movies", Kind: catalog.LibraryKindMovie},
 				Items:   []catalog.ItemSummary{{ID: itemID, LibraryID: 1, Kind: catalog.KindMovie, Title: "Interlaced", SortTitle: "Interlaced", DurationMS: 60_000}},
@@ -1972,6 +1861,7 @@ func TestEmbyPlaybackInfoServerVideoCodecsAndInterlaced(t *testing.T) {
 			},
 		},
 	}
+	catRepo.initPG(t)
 	catSvc := catalog.NewService(catalog.NewIndex(catalog.IndexConfig{MaxMemoryBytes: 8 << 20}), catRepo)
 	if err := catSvc.RefreshAll(ctx); err != nil {
 		t.Fatalf("RefreshAll: %v", err)
@@ -2082,7 +1972,7 @@ func TestEmbyRemoteControlOwnershipAndImageAuthorization(t *testing.T) {
 		privItemID int64 = 2002
 	)
 	catRepo := &testCatalogRepo{
-		shards: map[int64]catalogtest.LibraryData{
+		shards: map[int64]testLibraryData{
 			1: {
 				Library: catalog.LibraryView{ID: 1, Name: "Public Movies", Kind: catalog.LibraryKindMovie, ItemCount: 1},
 				Items: []catalog.ItemSummary{
@@ -2097,6 +1987,7 @@ func TestEmbyRemoteControlOwnershipAndImageAuthorization(t *testing.T) {
 			},
 		},
 	}
+	catRepo.initPG(t)
 	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
 	if err := catSvc.RefreshAll(ctx); err != nil {
 		t.Fatalf("RefreshAll: %v", err)
@@ -2248,7 +2139,7 @@ func TestEmbyBlobTicketPreAuthNoIdentityLookupAndNilIdentityFailClosed(t *testin
 		assetID int64 = 201
 	)
 	catRepo := &testCatalogRepo{
-		shards: map[int64]catalogtest.LibraryData{
+		shards: map[int64]testLibraryData{
 			1: {
 				Library: catalog.LibraryView{ID: 1, Name: "Movies", Kind: "movie"},
 				Items: []catalog.ItemSummary{{
@@ -2284,6 +2175,7 @@ func TestEmbyBlobTicketPreAuthNoIdentityLookupAndNilIdentityFailClosed(t *testin
 			},
 		},
 	}
+	catRepo.initPG(t)
 	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
 	if err := catSvc.RefreshAll(ctx); err != nil {
 		t.Fatalf("RefreshAll: %v", err)
@@ -2370,6 +2262,11 @@ func (r *countingCatalogRepo) GetItemDetail(ctx context.Context, itemID int64) (
 	return r.testCatalogRepo.GetItemDetail(ctx, itemID)
 }
 
+func (r *countingCatalogRepo) GetItemDetails(ctx context.Context, itemIDs []int64) (map[int64]catalog.ItemDetail, error) {
+	r.getDetailCalls.Add(1)
+	return r.testCatalogRepo.GetItemDetails(ctx, itemIDs)
+}
+
 func TestEmbyBlobTicketPreAuthNoCatalogLookupAndCrossObjectReplay(t *testing.T) {
 	ctx := context.Background()
 	now := time.Unix(1_730_000_000, 0).UTC()
@@ -2414,7 +2311,7 @@ func TestEmbyBlobTicketPreAuthNoCatalogLookupAndCrossObjectReplay(t *testing.T) 
 		assetBID  int64 = 402
 	)
 	baseCatRepo := &testCatalogRepo{
-		shards: map[int64]catalogtest.LibraryData{
+		shards: map[int64]testLibraryData{
 			1: {
 				Library: catalog.LibraryView{ID: 1, Name: "Movies", Kind: "movie"},
 				Items: []catalog.ItemSummary{
@@ -2450,6 +2347,7 @@ func TestEmbyBlobTicketPreAuthNoCatalogLookupAndCrossObjectReplay(t *testing.T) 
 			},
 		},
 	}
+	baseCatRepo.initPG(t)
 	countCatRepo := &countingCatalogRepo{testCatalogRepo: baseCatRepo}
 	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), countCatRepo)
 	if err := catSvc.RefreshAll(ctx); err != nil {
@@ -2603,7 +2501,7 @@ func TestEmbyBaseItemChaptersExcludeNonChapterMarkers(t *testing.T) {
 		segmentsOnlyID int64 = 502
 	)
 	catRepo := &testCatalogRepo{
-		shards: map[int64]catalogtest.LibraryData{
+		shards: map[int64]testLibraryData{
 			1: {
 				Library: catalog.LibraryView{ID: 1, Name: "Shows", Kind: "series"},
 				Items: []catalog.ItemSummary{
@@ -2632,6 +2530,7 @@ func TestEmbyBaseItemChaptersExcludeNonChapterMarkers(t *testing.T) {
 			},
 		},
 	}
+	catRepo.initPG(t)
 	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
 	if err := catSvc.RefreshAll(ctx); err != nil {
 		t.Fatalf("RefreshAll: %v", err)
@@ -2728,21 +2627,12 @@ func (r *batchLongTailCatalogRepo) SupportsLongTail() bool {
 	return r.supportsLongTail
 }
 
-func (r *batchLongTailCatalogRepo) GetItemDetails(_ context.Context, itemIDs []int64) (map[int64]catalog.ItemDetail, error) {
+func (r *batchLongTailCatalogRepo) GetItemDetails(ctx context.Context, itemIDs []int64) (map[int64]catalog.ItemDetail, error) {
 	r.batchCalls.Add(1)
 	r.muState.Lock()
 	r.lastBatchLen = len(itemIDs)
 	r.muState.Unlock()
-
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	out := make(map[int64]catalog.ItemDetail, len(itemIDs))
-	for _, id := range itemIDs {
-		if d, ok := r.details[id]; ok {
-			out[id] = *d
-		}
-	}
-	return out, nil
+	return r.testCatalogRepo.pg.GetItemDetails(ctx, itemIDs)
 }
 
 func (r *batchLongTailCatalogRepo) QueryLongTail(_ context.Context, access catalog.UserAccess, filter catalog.LongTailFilter) ([]catalog.ItemSummary, int, error) {
@@ -2883,7 +2773,7 @@ func TestEmbyProjectItemsBatchGetDetailsAndLongTailDeN1(t *testing.T) {
 	}
 
 	baseRepo := &testCatalogRepo{
-		shards: map[int64]catalogtest.LibraryData{
+		shards: map[int64]testLibraryData{
 			1: {
 				Library: catalog.LibraryView{ID: 1, Name: "Movies", Kind: catalog.LibraryKindMovie, ItemCount: totalItems},
 				Items:   items,
@@ -2898,6 +2788,7 @@ func TestEmbyProjectItemsBatchGetDetailsAndLongTailDeN1(t *testing.T) {
 	// 1. LongTail-capable repo (production PostgreSQL path):
 	//    - projectItems with Fields=Overview,Genres,People,MediaSources issues 1 batch GetDetails call (0 serial GetItemDetail calls!)
 	//    - Genres=Action&Years=2025 routes through QueryLongTail with 0 N+1 and finds all 50 items beyond index 10,000!
+	baseRepo.initPG(t)
 	ltRepo := &batchLongTailCatalogRepo{testCatalogRepo: baseRepo, supportsLongTail: true}
 	ltCatSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), ltRepo)
 	if err := ltCatSvc.RefreshAll(ctx); err != nil {
@@ -3075,7 +2966,7 @@ func TestEmbyRFCv6E1AndE2DeviceProfileAndPlaybackInfo(t *testing.T) {
 	}
 
 	catRepo := &testCatalogRepo{
-		shards: map[int64]catalogtest.LibraryData{
+		shards: map[int64]testLibraryData{
 			1: {
 				Library: catalog.LibraryView{ID: 1, Name: "Movies", Kind: catalog.LibraryKindMovie},
 				Items: []catalog.ItemSummary{
@@ -3095,12 +2986,13 @@ func TestEmbyRFCv6E1AndE2DeviceProfileAndPlaybackInfo(t *testing.T) {
 			itemOrderB: {
 				ItemSummary: catalog.ItemSummary{ID: itemOrderB, LibraryID: 1, Kind: catalog.KindMovie, Title: "Order B", DurationMS: 600_000},
 				Versions: []catalog.MediaVersion{
-					{ID: 2, ItemID: itemOrderB, Label: "1080p", IsDefault: false, Assets: []catalog.MediaAsset{h2641080}},
-					{ID: 1, ItemID: itemOrderB, Label: "4K", IsDefault: true, Assets: []catalog.MediaAsset{hevc4K}},
+					{ID: 3, ItemID: itemOrderB, Label: "1080p", IsDefault: false, Assets: []catalog.MediaAsset{h2641080}},
+					{ID: 4, ItemID: itemOrderB, Label: "4K", IsDefault: true, Assets: []catalog.MediaAsset{hevc4K}},
 				},
 			},
 		},
 	}
+	catRepo.initPG(t)
 	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
 	if err := catSvc.RefreshAll(ctx); err != nil {
 		t.Fatalf("RefreshAll: %v", err)

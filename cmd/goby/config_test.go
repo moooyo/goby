@@ -19,6 +19,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/pg"
+	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
@@ -485,7 +486,9 @@ func TestConfigAndNodeWireMetadataProvidersEndToEnd(t *testing.T) {
 		t.Fatalf("LoadConfig valid providers: %v", err)
 	}
 
-	metaRepo := metadata.NewMemoryRepository()
+	pool := pgtest.Open(t)
+	pgtest.SeedItem(t, pool, 101, 1, "movie", "Original")
+	metaRepo := metadata.NewPGRepository(pool)
 	ctx := context.Background()
 	node, err := NewNode(cfg, Dependencies{MetadataRepo: metaRepo})
 	if err != nil {

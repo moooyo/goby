@@ -21,6 +21,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
+	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 	"github.com/moooyo/goby/internal/platform/segcache"
 )
 
@@ -46,7 +47,7 @@ func setupCollectionsAPITestEnv(t *testing.T) *collectionsAPITestEnv {
 	)
 	t.Cleanup(func() { _ = idSvc.Close() })
 
-	_, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
+	admin, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
 		Username: "admin",
 		Password: "password123",
 		Role:     identity.RoleAdmin,
@@ -79,7 +80,10 @@ func setupCollectionsAPITestEnv(t *testing.T) *collectionsAPITestEnv {
 		t.Fatalf("put poster blob: %v", err)
 	}
 
-	catRepo := newStubCatalogRepo()
+	catRepo := newStubCatalogRepo(t)
+	pgtest.SeedUser(t, catRepo.pool, admin.ID, "admin", "admin")
+	pgtest.SeedUser(t, catRepo.pool, alice.ID, "alice", "user")
+	pgtest.SeedUser(t, catRepo.pool, bob.ID, "bob", "user")
 	catRepo.libs[1] = catalog.LibraryView{ID: 1, Name: "Movies", Kind: catalog.LibraryKindMovie, ItemCount: 2}
 	catRepo.libs[2] = catalog.LibraryView{ID: 2, Name: "Restricted", Kind: catalog.LibraryKindMovie, ItemCount: 1}
 	catRepo.shards[1] = []catalog.ItemSummary{
@@ -89,12 +93,13 @@ func setupCollectionsAPITestEnv(t *testing.T) *collectionsAPITestEnv {
 	catRepo.shards[2] = []catalog.ItemSummary{
 		{ID: 201, LibraryID: 2, Kind: catalog.KindMovie, Title: "Secret Film", SortTitle: "secret film", ReleaseYear: 2024},
 	}
+	catRepo.syncToPG(t)
 	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
 	if err := catSvc.RefreshAll(ctx); err != nil {
 		t.Fatalf("RefreshAll: %v", err)
 	}
 
-	colSvc := collections.NewService(collections.NewMemoryRepository())
+	colSvc := collections.NewService(collections.NewPGRepository(catRepo.pool))
 	colSvc.SetClock(nowFn)
 
 	signer, err := ticket.NewSigner(ticket.KeyRing{
