@@ -63,6 +63,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libavfilter-dev \
       libavutil-dev \
       libswresample-dev \
+      libswscale-dev \
       libplacebo-dev \
       libvulkan-dev \
       libdrm-dev \
@@ -89,6 +90,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libavfilter10 \
       libavutil59 \
       libswresample5 \
+      libswscale8 \
       libplacebo349 \
       libass9 \
       libvulkan1 \
