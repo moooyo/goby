@@ -31,7 +31,7 @@ import (
 	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
-	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/hwspec"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/idcodec"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
@@ -327,13 +327,13 @@ func TestPG17TwoNodeE2EAndRealFFmpeg(t *testing.T) {
 			HelperArgs: []string{"--profile", "gpu"},
 			PoolSize:   1,
 			CacheDir:   t.TempDir(),
-			Hardware:   ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+			Hardware:   hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware},
 		})
 		if err := helperPool.Start(ctx); err != nil {
 			t.Fatalf("start goby-media-worker pool: %v", err)
 		}
 		defer func() { _ = helperPool.Close(context.Background()) }()
-		runner := &compute.HelperPoolRunner{Pool: helperPool, Hardware: ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}}
+		runner := &compute.HelperPoolRunner{Pool: helperPool, Hardware: hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware}}
 
 		// Tier 2: Audio-Only CMAF transcode (AAC -> Opus CMAF).
 		var audioInit []byte
@@ -348,7 +348,7 @@ func TestPG17TwoNodeE2EAndRealFFmpeg(t *testing.T) {
 			GridDurationMS:  4000,
 			TotalDurationMS: 6000,
 			Mode:            "audio_cmaf",
-			AudioSpec: &ffmpeg.AudioTranscodeSpec{
+			AudioSpec: &hwspec.AudioTranscodeSpec{
 				Input:             mp4Path,
 				AudioStreamIndex:  1,
 				AudioCodec:        "opus",
@@ -388,7 +388,7 @@ func TestPG17TwoNodeE2EAndRealFFmpeg(t *testing.T) {
 			GridDurationMS:  4000,
 			TotalDurationMS: 6000,
 			Mode:            "window_cmaf",
-			WindowSpec: &ffmpeg.WindowTranscodeSpec{
+			WindowSpec: &hwspec.WindowTranscodeSpec{
 				Input:            mp4Path,
 				VideoStreamIndex: 0,
 				AudioStreamIndex: 1,
@@ -406,7 +406,7 @@ func TestPG17TwoNodeE2EAndRealFFmpeg(t *testing.T) {
 				AudioCodec:       "aac",
 				AudioChannels:    2,
 				AudioBitrateBPS:  96_000,
-				Hardware:         ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+				Hardware:         hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware},
 				Threads:          2,
 			},
 		}, func(segIdx int, _ mediaframe.Header, data []byte, isFinal bool) error {
@@ -577,13 +577,13 @@ func TestPG17ArchHardeningVerification(t *testing.T) {
 				HelperArgs: []string{"--profile", "gpu"},
 				PoolSize:   1,
 				CacheDir:   t.TempDir(),
-				Hardware:   ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+				Hardware:   hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware},
 			})
 			if err := helperPool.Start(ctx); err != nil {
 				t.Fatalf("start goby-media-worker pool: %v", err)
 			}
 			defer func() { _ = helperPool.Close(context.Background()) }()
-			runner := &compute.HelperPoolRunner{Pool: helperPool, Hardware: ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}}
+			runner := &compute.HelperPoolRunner{Pool: helperPool, Hardware: hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware}}
 			var (
 				initSeg []byte
 				seg1    []byte
@@ -597,7 +597,7 @@ func TestPG17ArchHardeningVerification(t *testing.T) {
 				SegmentIndex:   1, // 4000ms
 				GridDurationMS: 4000,
 				Mode:           compute.ModeWindowCMAF,
-				WindowSpec: &ffmpeg.WindowTranscodeSpec{
+				WindowSpec: &hwspec.WindowTranscodeSpec{
 					Input:            clipPath,
 					VideoStreamIndex: 0,
 					AudioStreamIndex: 1,
@@ -615,7 +615,7 @@ func TestPG17ArchHardeningVerification(t *testing.T) {
 					AudioCodec:       "aac",
 					AudioChannels:    2,
 					AudioBitrateBPS:  64_000,
-					Hardware:         ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+					Hardware:         hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware},
 					Threads:          2,
 				},
 			}, func(segIdx int, _ mediaframe.Header, data []byte, _ bool) error {

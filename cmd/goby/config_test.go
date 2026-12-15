@@ -15,7 +15,7 @@ import (
 
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/metadata"
-	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/hwspec"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/pg"
@@ -126,15 +126,15 @@ func TestLoadConfigQueueTimeout(t *testing.T) {
 func TestLoadConfigVideoToolbox(t *testing.T) {
 	explicitCfg, err := LoadConfig(func(k string) string {
 		if k == "GOBY_HW_BACKEND" {
-			return ffmpeg.BackendVideoToolbox
+			return hwspec.BackendVideoToolbox
 		}
 		return ""
 	})
 	if err != nil {
 		t.Fatalf("LoadConfig videotoolbox: %v", err)
 	}
-	if explicitCfg.HWBackend != ffmpeg.BackendVideoToolbox {
-		t.Fatalf("HWBackend = %q, want %q", explicitCfg.HWBackend, ffmpeg.BackendVideoToolbox)
+	if explicitCfg.HWBackend != hwspec.BackendVideoToolbox {
+		t.Fatalf("HWBackend = %q, want %q", explicitCfg.HWBackend, hwspec.BackendVideoToolbox)
 	}
 }
 

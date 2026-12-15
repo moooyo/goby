@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/hwspec"
 )
 
 const (
@@ -81,16 +81,16 @@ func ApplyGPUCacheEnv(cacheDir string) (resolvedDir string, env []string, err er
 }
 
 // WarmupGPUCaches prepares the persistent shader cache directory and invokes
-// `goby-gpu-helper --warmup` to pre-warm primary hardware encoder contexts and
+// `goby-media-worker --warmup` to pre-warm primary hardware encoder contexts and
 // Vulkan libplacebo shaders directly in-process via libav (zero CLI ffmpeg forks).
 // Any command failure is ignored so startup never fails due to warmup.
-func WarmupGPUCaches(ctx context.Context, helperBin string, hw ffmpeg.HardwareMatrix, cacheDir string) WarmupResult {
+func WarmupGPUCaches(ctx context.Context, helperBin string, hw hwspec.HardwareMatrix, cacheDir string) WarmupResult {
 	start := time.Now()
 	resolvedDir, envOverlay, err := PrepareGPUCacheEnv(cacheDir)
 	if err != nil {
 		return WarmupResult{CacheDir: resolvedDir, Duration: time.Since(start)}
 	}
-	if hw.Backend == "" || hw.Backend == ffmpeg.BackendSoftware {
+	if hw.Backend == "" || hw.Backend == hwspec.BackendSoftware {
 		return WarmupResult{CacheDir: resolvedDir, Duration: time.Since(start)}
 	}
 
@@ -162,17 +162,17 @@ func MergeEnv(base, overlay []string) []string {
 
 func normalizeHWBackend(backend string) string {
 	switch strings.ToLower(strings.TrimSpace(backend)) {
-	case ffmpeg.BackendNVENC, ffmpeg.BackendCUDA:
-		return ffmpeg.BackendCUDA
-	case ffmpeg.BackendVAAPI:
-		return ffmpeg.BackendVAAPI
-	case ffmpeg.BackendQSV:
-		return ffmpeg.BackendQSV
-	case ffmpeg.BackendVulkan:
-		return ffmpeg.BackendVulkan
-	case ffmpeg.BackendVideoToolbox:
-		return ffmpeg.BackendVideoToolbox
+	case hwspec.BackendNVENC, hwspec.BackendCUDA:
+		return hwspec.BackendCUDA
+	case hwspec.BackendVAAPI:
+		return hwspec.BackendVAAPI
+	case hwspec.BackendQSV:
+		return hwspec.BackendQSV
+	case hwspec.BackendVulkan:
+		return hwspec.BackendVulkan
+	case hwspec.BackendVideoToolbox:
+		return hwspec.BackendVideoToolbox
 	default:
-		return ffmpeg.BackendSoftware
+		return hwspec.BackendSoftware
 	}
 }

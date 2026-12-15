@@ -19,7 +19,7 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/core/compute"
-	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/hwspec"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/platform/segcache"
@@ -674,13 +674,13 @@ func newMQHelperRunner(t *testing.T, ctx context.Context) *compute.HelperPoolRun
 		HelperArgs: []string{"--profile", "gpu"},
 		PoolSize:   2,
 		CacheDir:   t.TempDir(),
-		Hardware:   ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+		Hardware:   hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware},
 	})
 	if err := pool.Start(ctx); err != nil {
 		t.Fatalf("start goby-media-worker pool: %v", err)
 	}
 	t.Cleanup(func() { _ = pool.Close(context.Background()) })
-	return &compute.HelperPoolRunner{Pool: pool, Hardware: ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}}
+	return &compute.HelperPoolRunner{Pool: pool, Hardware: hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware}}
 }
 
 func (g *mqGatedLocalRunner) RunStreamFrames(ctx context.Context, req compute.SegmentRequest, emitFrame func(segIndex int, hdr mediaframe.Header, payload []byte, isFinal bool) error) error {
@@ -758,7 +758,7 @@ func TestMediaQualityRegressionGate(t *testing.T) {
 			SegmentIndex:   0,
 			GridDurationMS: 4000,
 			Mode:           compute.ModeWindowCMAF,
-			WindowSpec: &ffmpeg.WindowTranscodeSpec{
+			WindowSpec: &hwspec.WindowTranscodeSpec{
 				Input:            sdrFixturePath,
 				VideoStreamIndex: 0,
 				AudioStreamIndex: 1,
@@ -970,7 +970,7 @@ func TestMediaQualityRegressionGate(t *testing.T) {
 			SegmentIndex:   0,
 			GridDurationMS: 4000,
 			Mode:           compute.ModeAudioCMAF,
-			AudioSpec: &ffmpeg.AudioTranscodeSpec{
+			AudioSpec: &hwspec.AudioTranscodeSpec{
 				Input:             sdrFixturePath,
 				AudioStreamIndex:  1,
 				AudioCodec:        tier2AudioCodec,
@@ -1039,7 +1039,7 @@ func TestMediaQualityRegressionGate(t *testing.T) {
 				SegmentIndex:   targetSeg,
 				GridDurationMS: 4000,
 				Mode:           compute.ModeWindowCMAF,
-				WindowSpec: &ffmpeg.WindowTranscodeSpec{
+				WindowSpec: &hwspec.WindowTranscodeSpec{
 					Input:            sdrFixturePath,
 					VideoStreamIndex: 0,
 					AudioStreamIndex: 1,
@@ -1262,7 +1262,7 @@ func TestMediaQualityRegressionGate(t *testing.T) {
 				SegmentIndex:   segIdx,
 				GridDurationMS: 4000,
 				Mode:           compute.ModeWindowCMAF,
-				WindowSpec: &ffmpeg.WindowTranscodeSpec{
+				WindowSpec: &hwspec.WindowTranscodeSpec{
 					Input:            sdrFixturePath,
 					VideoStreamIndex: 0,
 					AudioStreamIndex: 1,
@@ -1451,7 +1451,7 @@ func makeSyntheticPGSBoxSUP(canvasW, canvasH, boxX, boxY, boxW, boxH uint16) []b
 }
 
 // TestRustPGSBitmapSubtitleBurnIn_EndToEnd verifies real libavcodec PGS bitmap
-// subtitle decoding + YUV alpha compositing inside goby-gpu-helper end-to-end.
+// subtitle decoding + YUV alpha compositing inside goby-media-worker end-to-end.
 func TestRustPGSBitmapSubtitleBurnIn_EndToEnd(t *testing.T) {
 	env := probeMQEnv(t)
 	if !env.encoders["libx264"] {
@@ -1491,7 +1491,7 @@ func TestRustPGSBitmapSubtitleBurnIn_EndToEnd(t *testing.T) {
 		SegmentIndex:   0,
 		GridDurationMS: 4000,
 		Mode:           compute.ModeWindowCMAF,
-		WindowSpec: &ffmpeg.WindowTranscodeSpec{
+		WindowSpec: &hwspec.WindowTranscodeSpec{
 			Input:                   mkvPath,
 			VideoStreamIndex:        0,
 			AudioStreamIndex:        -1,
@@ -1613,7 +1613,7 @@ Dialogue: 0,0:00:00.50,0:00:03.00,Default,,0,0,0,,{\p1\c&HFFFFFF&\bord0\shad0\an
 		SegmentIndex:   0,
 		GridDurationMS: 4000,
 		Mode:           compute.ModeWindowCMAF,
-		WindowSpec: &ffmpeg.WindowTranscodeSpec{
+		WindowSpec: &hwspec.WindowTranscodeSpec{
 			Input:            mkvPath,
 			VideoStreamIndex: 0,
 			AudioStreamIndex: -1,
@@ -1791,7 +1791,7 @@ func TestRustSRTAndWebVTTSubtitleBurnIn_EndToEnd(t *testing.T) {
 				SegmentIndex:   0,
 				GridDurationMS: 4000,
 				Mode:           compute.ModeWindowCMAF,
-				WindowSpec: &ffmpeg.WindowTranscodeSpec{
+				WindowSpec: &hwspec.WindowTranscodeSpec{
 					Input:                mkvPath,
 					VideoStreamIndex:     0,
 					AudioStreamIndex:     -1,
@@ -1915,7 +1915,7 @@ Dialogue: 0,0:00:04.50,0:00:07.00,Default,,0,0,0,,{\p1\c&HFFFFFF&\bord0\shad0\an
 			SegmentIndex:   0,
 			GridDurationMS: 4000,
 			Mode:           compute.ModeWindowCMAF,
-			WindowSpec: &ffmpeg.WindowTranscodeSpec{
+			WindowSpec: &hwspec.WindowTranscodeSpec{
 				Input:                   hdrPgsMKV,
 				VideoStreamIndex:        0,
 				AudioStreamIndex:        -1,
@@ -1987,7 +1987,7 @@ Dialogue: 0,0:00:04.50,0:00:07.00,Default,,0,0,0,,{\p1\c&HFFFFFF&\bord0\shad0\an
 			SegmentIndex:   0,
 			GridDurationMS: 4000,
 			Mode:           compute.ModeWindowCMAF,
-			WindowSpec: &ffmpeg.WindowTranscodeSpec{
+			WindowSpec: &hwspec.WindowTranscodeSpec{
 				Input:            hdrPgsMKV,
 				VideoStreamIndex: 0,
 				AudioStreamIndex: -1,
@@ -2069,7 +2069,7 @@ Dialogue: 0,0:00:04.50,0:00:07.00,Default,,0,0,0,,{\p1\c&HFFFFFF&\bord0\shad0\an
 				SegmentIndex:   segIdx,
 				GridDurationMS: 4000,
 				Mode:           compute.ModeWindowCMAF,
-				WindowSpec: &ffmpeg.WindowTranscodeSpec{
+				WindowSpec: &hwspec.WindowTranscodeSpec{
 					Input:            seekMKV,
 					VideoStreamIndex: 0,
 					AudioStreamIndex: -1,

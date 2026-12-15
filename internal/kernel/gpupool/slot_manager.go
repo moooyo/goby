@@ -5,7 +5,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/hwspec"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
 )
 
@@ -590,11 +590,11 @@ func (p *Pool) isClosed() bool {
 	return p.closed
 }
 
-// HelperSupportsJob reports whether the resident goby-gpu-helper can execute
+// HelperSupportsJob reports whether the resident goby-media-worker can execute
 // payload without rejecting it with FallbackOK. Running this check BEFORE
 // starting input pumping ensures single-pass demux_stream bodies are never
 // partially consumed before falling back to CLI FFmpeg.
-func HelperSupportsJob(payload helperwire.JobStartPayload, hw ffmpeg.HardwareMatrix, ready *helperwire.ReadyPayload) bool {
+func HelperSupportsJob(payload helperwire.JobStartPayload, hw hwspec.HardwareMatrix, ready *helperwire.ReadyPayload) bool {
 	switch payload.Mode {
 	case "audio_cmaf":
 		ac := strings.ToLower(strings.TrimSpace(payload.AudioCodec))
@@ -615,7 +615,7 @@ func HelperSupportsJob(payload helperwire.JobStartPayload, hw ffmpeg.HardwareMat
 		if vcodec == "" {
 			vcodec = "h264"
 		}
-		sel := hw.SelectBackend(ffmpeg.BackendRequest{
+		sel := hw.SelectBackend(hwspec.BackendRequest{
 			SourceCodec:      payload.SourceCodec,
 			SourceBitDepth:   payload.SourceBitDepth,
 			SourceHDR:        payload.SourceHDR,
@@ -640,23 +640,23 @@ func HelperSupportsJob(payload helperwire.JobStartPayload, hw ffmpeg.HardwareMat
 		isDV := hdr == "dolbyvision" || hdr == "dolby_vision" || hdr == "dovi" || hdr == "dv"
 		preserveHDR := payload.PreserveHDR && isHDR && !isDV && vcodec != "h264" && vcodec != "avc"
 
-		if sel.Filter == ffmpeg.BackendVulkan && !hw.Filters.VulkanLibplacebo {
+		if sel.Filter == hwspec.BackendVulkan && !hw.Filters.VulkanLibplacebo {
 			return false
 		}
-		if sel.Filter == ffmpeg.BackendVulkan && payload.SourceInterlaced && !hw.Filters.VulkanYadif {
+		if sel.Filter == hwspec.BackendVulkan && payload.SourceInterlaced && !hw.Filters.VulkanYadif {
 			return false
 		}
 		if isHDR && !preserveHDR {
-			if isDV && (sel.Filter != ffmpeg.BackendVulkan || !hw.Filters.VulkanLibplacebo) {
+			if isDV && (sel.Filter != hwspec.BackendVulkan || !hw.Filters.VulkanLibplacebo) {
 				return false
 			}
-			if sel.Filter == ffmpeg.BackendVulkan && ready != nil {
+			if sel.Filter == hwspec.BackendVulkan && ready != nil {
 				rb := normalizePoolHWBackend(ready.HWBackend)
-				if !ready.HWContextWarm || (rb != ffmpeg.BackendVAAPI && rb != ffmpeg.BackendVulkan && rb != ffmpeg.BackendCUDA && rb != ffmpeg.BackendQSV) {
+				if !ready.HWContextWarm || (rb != hwspec.BackendVAAPI && rb != hwspec.BackendVulkan && rb != hwspec.BackendCUDA && rb != hwspec.BackendQSV) {
 					return false
 				}
 			}
-		} else if sel.Filter == ffmpeg.BackendVulkan && sel.Encode != ffmpeg.BackendVulkan {
+		} else if sel.Filter == hwspec.BackendVulkan && sel.Encode != hwspec.BackendVulkan {
 			return false
 		}
 
@@ -664,12 +664,12 @@ func HelperSupportsJob(payload helperwire.JobStartPayload, hw ffmpeg.HardwareMat
 			return false
 		}
 		if ready != nil {
-			if sel.Encode != "" && sel.Encode != ffmpeg.BackendSoftware {
+			if sel.Encode != "" && sel.Encode != hwspec.BackendSoftware {
 				if !ready.HWContextWarm || normalizePoolHWBackend(ready.HWBackend) != normalizePoolHWBackend(sel.Encode) {
 					return false
 				}
 			}
-			if sel.Decode != "" && sel.Decode != ffmpeg.BackendSoftware {
+			if sel.Decode != "" && sel.Decode != hwspec.BackendSoftware {
 				if !ready.HWContextWarm || normalizePoolHWBackend(ready.HWBackend) != normalizePoolHWBackend(sel.Decode) {
 					return false
 				}
@@ -700,7 +700,7 @@ func helperSupportsBitmapSubtitleCodec(codec string) bool {
 func helperSupportsVideoCodec(codec, encodeBackend string) bool {
 	c := strings.ToLower(strings.TrimSpace(codec))
 	eb := normalizePoolHWBackend(encodeBackend)
-	if eb == "" || eb == ffmpeg.BackendSoftware {
+	if eb == "" || eb == hwspec.BackendSoftware {
 		switch c {
 		case "h264", "avc", "hevc", "h265", "av1", "vp9", "mpeg4":
 			return true
@@ -708,7 +708,7 @@ func helperSupportsVideoCodec(codec, encodeBackend string) bool {
 			return false
 		}
 	}
-	if eb == ffmpeg.BackendVideoToolbox {
+	if eb == hwspec.BackendVideoToolbox {
 		switch c {
 		case "h264", "avc", "hevc", "h265":
 			return true

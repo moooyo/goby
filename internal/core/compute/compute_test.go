@@ -16,7 +16,7 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/kernel/cmaf"
-	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/hwspec"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
@@ -911,13 +911,13 @@ func newFakeHelperPoolRunner(t *testing.T, streamBytes []byte) *HelperPoolRunner
 		HelperBin: scriptPath,
 		PoolSize:  1,
 		CacheDir:  filepath.Join(dir, "cache"),
-		Hardware:  ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+		Hardware:  hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware},
 	})
 	if err := pool.Start(context.Background()); err != nil {
 		t.Fatalf("start fake helper pool: %v", err)
 	}
 	t.Cleanup(func() { _ = pool.Close(context.Background()) })
-	return &HelperPoolRunner{Pool: pool, Hardware: ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}}
+	return &HelperPoolRunner{Pool: pool, Hardware: hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware}}
 }
 
 type computeParsedFragment struct {
@@ -1216,7 +1216,7 @@ func TestLocalFFmpegRunnerSeekedWindowCanonicalTiming(t *testing.T) {
 			SegmentIndex:   startSeg,
 			GridDurationMS: gridMS,
 			Mode:           ModeWindowCMAF,
-			WindowSpec: &ffmpeg.WindowTranscodeSpec{
+			WindowSpec: &hwspec.WindowTranscodeSpec{
 				Input:            "/tmp/fake-input.mkv",
 				VideoStreamIndex: 0,
 				AudioStreamIndex: 1,
@@ -1277,7 +1277,7 @@ func TestLocalFFmpegRunnerSeekedWindowCanonicalTiming(t *testing.T) {
 			SegmentIndex:   startSeg,
 			GridDurationMS: gridMS,
 			Mode:           ModeWindowCMAF,
-			WindowSpec: &ffmpeg.WindowTranscodeSpec{
+			WindowSpec: &hwspec.WindowTranscodeSpec{
 				Input:            "/tmp/fake-input.mkv",
 				VideoStreamIndex: 0,
 				AudioStreamIndex: 1,
@@ -1333,7 +1333,7 @@ func TestLocalFFmpegRunnerSeekedWindowCanonicalTiming(t *testing.T) {
 			SegmentIndex:   startSeg,
 			GridDurationMS: gridMS,
 			Mode:           ModeAudioCMAF,
-			AudioSpec: &ffmpeg.AudioTranscodeSpec{
+			AudioSpec: &hwspec.AudioTranscodeSpec{
 				Input:            "/tmp/fake-input.mkv",
 				AudioStreamIndex: 1,
 				AudioCodec:       "aac",
@@ -1487,7 +1487,7 @@ func TestLocalFFmpegRunnerAudioScheduleAlignment(t *testing.T) {
 			GridDurationMS:  4000,
 			Mode:            ModeAudioCMAF,
 			SegmentSchedule: schedule,
-			AudioSpec: &ffmpeg.AudioTranscodeSpec{
+			AudioSpec: &hwspec.AudioTranscodeSpec{
 				Input:            "/tmp/fake-input.mp4",
 				AudioStreamIndex: 1,
 				AudioCodec:       "aac",
@@ -1549,13 +1549,13 @@ func TestLocalFFmpegRunnerAudioScheduleAlignment(t *testing.T) {
 			HelperArgs: []string{"--profile", "cpu"},
 			PoolSize:   1,
 			CacheDir:   filepath.Join(dir, "cache"),
-			Hardware:   ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+			Hardware:   hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware},
 		})
 		if err := pool.Start(ctx); err != nil {
-			t.Fatalf("start goby-gpu-helper pool: %v", err)
+			t.Fatalf("start goby-media-worker pool: %v", err)
 		}
 		defer func() { _ = pool.Close(context.Background()) }()
-		runner := &HelperPoolRunner{Pool: pool, Hardware: ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}}
+		runner := &HelperPoolRunner{Pool: pool, Hardware: hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware}}
 		var (
 			initSeg []byte
 			order   []int
@@ -1571,7 +1571,7 @@ func TestLocalFFmpegRunnerAudioScheduleAlignment(t *testing.T) {
 			GridDurationMS:  4000,
 			Mode:            ModeAudioCMAF,
 			SegmentSchedule: schedule,
-			AudioSpec: &ffmpeg.AudioTranscodeSpec{
+			AudioSpec: &hwspec.AudioTranscodeSpec{
 				Input:            wavPath,
 				AudioStreamIndex: 0,
 				AudioCodec:       "aac",

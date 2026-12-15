@@ -358,7 +358,7 @@ func NewService(cfg Config) (*Service, error) {
 }
 
 // SetMediaIndexBuilder attaches an external goby.idx.v2 builder (the resident
-// Rust goby-gpu-helper background pool in production) used on L2 index misses.
+// Rust goby-media-worker background pool in production) used on L2 index misses.
 func (s *Service) SetMediaIndexBuilder(b MediaIndexBuilder) {
 	if s == nil {
 		return

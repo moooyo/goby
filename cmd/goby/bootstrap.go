@@ -2,29 +2,28 @@ package main
 
 import (
 	"context"
+	"sync"
 
 	adminapi "github.com/moooyo/goby/internal/api/admin"
-	"github.com/moooyo/goby/internal/platform/pg"
 )
 
-const pgSetupAdvisoryLockKey int64 = 0x676f6279_73657475 // "gobysetu"
-
-// pgSetupLock serializes first-run initialization across homogeneous goby
-// replicas using a PostgreSQL session advisory lock on a direct session-mode
-// connection (pools.Direct, falling back to pools.Background in tests).
-type pgSetupLock struct {
-	pools *pg.Pools
+// localSetupLock serializes concurrent first-run initialization requests inside
+// the single-instance goby process.
+type localSetupLock struct {
+	mu sync.Mutex
 }
 
-func newPGSetupLock(pools *pg.Pools) *pgSetupLock {
-	return &pgSetupLock{pools: pools}
+func newLocalSetupLock() *localSetupLock {
+	return &localSetupLock{}
 }
 
-func (l *pgSetupLock) WithSetupLock(ctx context.Context, fn func(context.Context) error) error {
-	if l == nil || l.pools == nil {
+func (l *localSetupLock) WithSetupLock(ctx context.Context, fn func(context.Context) error) error {
+	if l == nil {
 		return fn(ctx)
 	}
-	return l.pools.WithAdvisoryLock(ctx, pgSetupAdvisoryLockKey, fn)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return fn(ctx)
 }
 
 func applyEnvBootstrap(ctx context.Context, cfg Config, node *Node, lock adminapi.SetupLock, libs adminapi.LibraryAdmin) error {

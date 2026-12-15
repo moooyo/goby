@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/core/compute"
-	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/hwspec"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
@@ -59,7 +59,7 @@ func TestSoftwareJumpOutputCost(t *testing.T) {
 		t.Run(fmt.Sprintf("time_addressed_%t_resume_%t", seek, resume), func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 			defer cancel()
-			hw := ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}
+			hw := hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware}
 			pool := gpupool.New(gpupool.Config{HelperBin: helper, Lane: helperwire.LaneInteractive, PoolSize: slots, MaxJobsPerHelper: 256, Hardware: hw})
 			if err := pool.Start(ctx); err != nil {
 				t.Fatal(err)
@@ -97,7 +97,7 @@ func TestSoftwareJumpOutputCost(t *testing.T) {
 					for i, idx := range targets {
 						jump := w != 0 && (!resume || i == 0)
 						req := compute.SegmentRequest{SessionID: id, IntentRevision: 1, AssetID: id, MediaRevision: 1, Track: "video", Mode: compute.ModeWindowCMAF, ProfileHash: "cost", GridDurationMS: 4000, TotalDurationMS: 160000, SegmentIndex: idx, SeekByTime: seek && jump,
-							WindowSpec: &ffmpeg.WindowTranscodeSpec{Input: path, VideoStreamIndex: 0, AudioStreamIndex: -1, GridDurationMS: 4000, ChunkDurationMS: 500, VideoCodec: "h264", TargetWidth: 960, TargetHeight: 540, VideoBitrateBPS: 1500000, SourceCodec: "h264", SourceBitDepth: 8, Threads: 1}}
+							WindowSpec: &hwspec.WindowTranscodeSpec{Input: path, VideoStreamIndex: 0, AudioStreamIndex: -1, GridDurationMS: 4000, ChunkDurationMS: 500, VideoCodec: "h264", TargetWidth: 960, TargetHeight: 540, VideoBitrateBPS: 1500000, SourceCodec: "h264", SourceBitDepth: 8, Threads: 1}}
 						t0 := time.Now()
 						data, e := sched.FetchSegment(ctx, req)
 						if e != nil {

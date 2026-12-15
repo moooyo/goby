@@ -79,7 +79,7 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 	addCleanup(storageReg.Close)
 	assetResolver := media.NewPGAssetResolver(pools.Foreground, storageReg)
 	libAdmin := adminapi.NewLibraryAdmin(catalog.NewPGRepository(pools.Foreground), nil, cfg.MediaRoot)
-	setupLock := newPGSetupLock(pools)
+	setupLock := newLocalSetupLock()
 
 	deps := Dependencies{
 		Logger:            logger,

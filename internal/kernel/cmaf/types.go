@@ -1,6 +1,6 @@
 // Package cmaf provides a pure Go standard-library CMAF/fMP4 demuxer (MP4/MOV
 // and Matroska/WebM), muxer, index codec, and multi-track demuxer.
-// Live fMP4 timing/alignment runs in Rust (cmd/goby-gpu-helper/src/mediaframe.rs)
+// Live fMP4 timing/alignment runs in Rust (cmd/goby-media-worker/src/mediaframe.rs)
 // and HLS v7 CMAF manifest generation lives in internal/kernel/cmaf/hls.
 package cmaf
 

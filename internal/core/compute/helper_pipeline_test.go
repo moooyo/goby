@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/kernel/cmaf"
-	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/hwspec"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
@@ -25,13 +25,13 @@ func TestBuildHelperPayloadDefaultsToMediaFrameV1(t *testing.T) {
 		Mode:         ModeWindowCMAF,
 		InputMode:    "local_file",
 		StartSegment: 3,
-		WindowSpec: &ffmpeg.WindowTranscodeSpec{
+		WindowSpec: &hwspec.WindowTranscodeSpec{
 			Input:        "/tmp/movie.mkv",
 			VideoCodec:   "h264",
 			TargetWidth:  1920,
 			TargetHeight: 1080,
 		},
-	}, ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware})
+	}, hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware})
 	if err != nil {
 		t.Fatalf("BuildHelperPayload(window): %v", err)
 	}
@@ -49,11 +49,11 @@ func TestBuildHelperPayloadDefaultsToMediaFrameV1(t *testing.T) {
 			{StartMS: 40_000, EndMS: 43_200},
 			{StartMS: 43_200, EndMS: 47_900},
 		},
-		AudioSpec: &ffmpeg.AudioTranscodeSpec{
+		AudioSpec: &hwspec.AudioTranscodeSpec{
 			Input:      "/tmp/movie.mkv",
 			AudioCodec: "aac",
 		},
-	}, ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware})
+	}, hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware})
 	if err != nil {
 		t.Fatalf("BuildHelperPayload(audio schedule): %v", err)
 	}
@@ -244,7 +244,7 @@ func TestHelperPoolRunnerSingleRetryAndPoisonAssetCircuitBreaker(t *testing.T) {
 		AcquireWait:        2 * time.Second,
 		RespawnBaseBackoff: 10 * time.Millisecond,
 		CacheDir:           filepath.Join(tmpDir, "cache"),
-		Hardware:           ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+		Hardware:           hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware},
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -256,7 +256,7 @@ func TestHelperPoolRunnerSingleRetryAndPoisonAssetCircuitBreaker(t *testing.T) {
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	runner := &HelperPoolRunner{
 		Pool:      pool,
-		Hardware:  ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+		Hardware:  hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware},
 		PoisonTTL: 5 * time.Minute,
 		Now:       func() time.Time { return now },
 	}
@@ -271,7 +271,7 @@ func TestHelperPoolRunnerSingleRetryAndPoisonAssetCircuitBreaker(t *testing.T) {
 			SegmentIndex:   0,
 			GridDurationMS: 4000,
 			Mode:           ModeWindowCMAF,
-			WindowSpec: &ffmpeg.WindowTranscodeSpec{
+			WindowSpec: &hwspec.WindowTranscodeSpec{
 				Input:        "/tmp/test.mkv",
 				VideoCodec:   "h264",
 				TargetWidth:  1280,
@@ -481,7 +481,7 @@ func TestHelperPoolRunnerBatchRunnerShortBatchCap(t *testing.T) {
 		SegmentIndex:   0,
 		GridDurationMS: 4000,
 		Mode:           ModeWindowCMAF,
-		WindowSpec: &ffmpeg.WindowTranscodeSpec{
+		WindowSpec: &hwspec.WindowTranscodeSpec{
 			Input:            "/tmp/fake-short-batch.mkv",
 			VideoStreamIndex: 0,
 			AudioStreamIndex: 1,

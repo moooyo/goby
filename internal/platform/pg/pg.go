@@ -100,34 +100,6 @@ func (p *Pools) Stats() []PoolStats {
 	return out
 }
 
-// WithAdvisoryLock executes fn while holding a PostgreSQL session advisory lock
-// keyed by lockKey on the background pool (falling back to foreground when unset).
-func (p *Pools) WithAdvisoryLock(ctx context.Context, lockKey int64, fn func(context.Context) error) error {
-	if p == nil {
-		return fn(ctx)
-	}
-	pool := p.Background
-	if pool == nil {
-		pool = p.Foreground
-	}
-	if pool == nil {
-		return fn(ctx)
-	}
-	conn, err := pool.Acquire(ctx)
-	if err != nil {
-		return fmt.Errorf("pg: advisory lock acquire: %w", err)
-	}
-	defer conn.Release()
-
-	if _, err := conn.Exec(ctx, "SELECT pg_advisory_lock($1)", lockKey); err != nil {
-		return fmt.Errorf("pg: acquire advisory lock: %w", err)
-	}
-	defer func() {
-		_, _ = conn.Exec(context.Background(), "SELECT pg_advisory_unlock($1)", lockKey)
-	}()
-	return fn(ctx)
-}
-
 // Open initializes isolated foreground and background PostgreSQL 17 connection pools.
 func Open(ctx context.Context, cfg Config) (*Pools, error) {
 	dbURL := strings.TrimSpace(cfg.DatabaseURL)

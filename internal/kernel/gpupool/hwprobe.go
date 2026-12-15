@@ -8,21 +8,21 @@ import (
 	"strings"
 	"time"
 
-	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/hwspec"
 )
 
 const defaultHelperProbeTimeout = 15 * time.Second
 
 type helperProbeOutput struct {
-	ffmpeg.HardwareMatrix
+	hwspec.HardwareMatrix
 	SoftwareEncoders []string `json:"software_encoders,omitempty"`
 }
 
-// ProbeHardwareWithHelper executes `goby-gpu-helper --probe-hw` to query live
+// ProbeHardwareWithHelper executes `goby-media-worker --probe-hw` to query live
 // libavcodec/libplacebo/libavutil software and hardware encode/decode/filter
 // capabilities directly in-process (zero CLI ffmpeg forks).
-func ProbeHardwareWithHelper(ctx context.Context, helperBin, backend, devicePath string) (ffmpeg.HardwareMatrix, []string) {
-	swOnly := ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}
+func ProbeHardwareWithHelper(ctx context.Context, helperBin, backend, devicePath string) (hwspec.HardwareMatrix, []string) {
+	swOnly := hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware}
 	bin := strings.TrimSpace(helperBin)
 	if bin == "" {
 		if found, err := exec.LookPath("goby-media-worker"); err == nil {
@@ -61,7 +61,7 @@ func ProbeHardwareWithHelper(ctx context.Context, helperBin, backend, devicePath
 		return swOnly, nil
 	}
 	if strings.TrimSpace(out.HardwareMatrix.Backend) == "" {
-		out.HardwareMatrix.Backend = ffmpeg.BackendSoftware
+		out.HardwareMatrix.Backend = hwspec.BackendSoftware
 	}
 	return out.HardwareMatrix, out.SoftwareEncoders
 }

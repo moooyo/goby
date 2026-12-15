@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/kernel/cmaf"
-	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/hwspec"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
@@ -131,8 +131,8 @@ func WriteEphemeralBurnSubtitle(data []byte, ext string) (string, error) {
 	if len(data) == 0 {
 		return "", nil
 	}
-	if len(data) > ffmpeg.MaxInlineBurnSubtitleBytes {
-		return "", fmt.Errorf("subtitle data exceeds %d byte cap", ffmpeg.MaxInlineBurnSubtitleBytes)
+	if len(data) > hwspec.MaxInlineBurnSubtitleBytes {
+		return "", fmt.Errorf("subtitle data exceeds %d byte cap", hwspec.MaxInlineBurnSubtitleBytes)
 	}
 	cleanExt := ".srt"
 	switch strings.ToLower(strings.TrimPrefix(strings.TrimSpace(ext), ".")) {
@@ -236,7 +236,7 @@ type HelperPoolRunner struct {
 	// so audio transcodes never occupy GPU video worker slots. Falls back to
 	// Pool when nil or disabled.
 	AudioPool     *gpupool.Pool
-	Hardware      ffmpeg.HardwareMatrix
+	Hardware      hwspec.HardwareMatrix
 	Fallback      BackendRunner // optional test-only fallback when worker declines a job
 	BatchSegments int           // short-batch size per dispatch; defaults to DefaultRemoteBatchSegments (4), <0 disables batching
 	PoisonTTL     time.Duration // defaults to 5m
@@ -297,7 +297,7 @@ func (r *HelperPoolRunner) BatchSize() int {
 // fragment of the next GOP just to identify the end of the current one.
 // Preserve shorter part windows and leave audio schedules and hardware alone.
 func boundSoftwareJump(p *helperwire.JobStartPayload, seek bool, batch int) {
-	if !seek || batch != 1 || p.Mode != ModeWindowCMAF || p.AudioStreamIndex >= 0 || p.EncodeBackend != ffmpeg.BackendSoftware || p.GridDurationMS <= 0 {
+	if !seek || batch != 1 || p.Mode != ModeWindowCMAF || p.AudioStreamIndex >= 0 || p.EncodeBackend != hwspec.BackendSoftware || p.GridDurationMS <= 0 {
 		return
 	}
 	if p.DurationMS <= 0 || p.DurationMS > p.GridDurationMS {
@@ -401,8 +401,8 @@ func (r *HelperPoolRunner) RunStreamArenaFrames(ctx context.Context, rawReq Segm
 	}()
 
 	var (
-		winSpec   *ffmpeg.WindowTranscodeSpec
-		audSpec   *ffmpeg.AudioTranscodeSpec
+		winSpec   *hwspec.WindowTranscodeSpec
+		audSpec   *hwspec.AudioTranscodeSpec
 		specInput string
 	)
 	switch req.Mode {

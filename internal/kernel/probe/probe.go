@@ -9,7 +9,7 @@ const (
 	SourcePending = "pending"
 
 	// SourceRust marks an asset probed by the authoritative resident Rust
-	// libavformat media engine (`goby-gpu-helper`).
+	// libavformat media engine (`goby-media-worker`).
 	SourceRust = "rust"
 
 	// SourceFailed marks an asset that failed deterministic container probing

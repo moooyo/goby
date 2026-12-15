@@ -7,7 +7,7 @@ import (
 	"strings"
 
 	"github.com/moooyo/goby/internal/kernel/cmaf"
-	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/hwspec"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/platform/segcache"
@@ -29,15 +29,15 @@ type HelperPayloadInput struct {
 	GridDurationMS   int64
 	UseAudioSchedule bool
 	AudioSchedule    []cmaf.SegmentSpec
-	WindowSpec       *ffmpeg.WindowTranscodeSpec
-	AudioSpec        *ffmpeg.AudioTranscodeSpec
+	WindowSpec       *hwspec.WindowTranscodeSpec
+	AudioSpec        *hwspec.AudioTranscodeSpec
 }
 
 // BuildHelperPayload translates a Window/Audio transcode spec + HardwareMatrix
 // into a helperwire.JobStartPayload for Rust goby-media-worker.
 func BuildHelperPayload(
 	in HelperPayloadInput,
-	defaultHW ffmpeg.HardwareMatrix,
+	defaultHW hwspec.HardwareMatrix,
 ) (payload helperwire.JobStartPayload, durMS int64, chunked bool, err error) {
 	gridMS := in.GridDurationMS
 	if gridMS <= 0 {
@@ -80,7 +80,7 @@ func BuildHelperPayload(
 		if s.StartMS == 0 && in.StartMS > 0 {
 			s.StartMS = in.StartMS
 		}
-		if chunkMS := ffmpeg.EffectiveChunkDurationMS(s.GridDurationMS, s.ChunkDurationMS); chunkMS > 0 && chunkMS < s.GridDurationMS {
+		if chunkMS := hwspec.EffectiveChunkDurationMS(s.GridDurationMS, s.ChunkDurationMS); chunkMS > 0 && chunkMS < s.GridDurationMS {
 			chunked = true
 		}
 
@@ -88,7 +88,7 @@ func BuildHelperPayload(
 		if s.Hardware.Backend != "" {
 			hw = s.Hardware
 		}
-		sel := hw.SelectBackend(ffmpeg.BackendRequest{
+		sel := hw.SelectBackend(hwspec.BackendRequest{
 			SourceCodec:      s.SourceCodec,
 			SourceBitDepth:   s.SourceBitDepth,
 			SourceChroma:     s.SourceChroma,
@@ -164,9 +164,9 @@ func BuildHelperPayload(
 		payload.AudioChannels = s.Channels
 		payload.AudioBitrateBPS = s.BitrateBPS
 		payload.AudioSampleRate = s.SampleRate
-		payload.DecodeBackend = ffmpeg.BackendSoftware
-		payload.FilterBackend = ffmpeg.BackendSoftware
-		payload.EncodeBackend = ffmpeg.BackendSoftware
+		payload.DecodeBackend = hwspec.BackendSoftware
+		payload.FilterBackend = hwspec.BackendSoftware
+		payload.EncodeBackend = hwspec.BackendSoftware
 		payload.Threads = s.Threads
 		return payload, s.DurationMS, false, nil
 

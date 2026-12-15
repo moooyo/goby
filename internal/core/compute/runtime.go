@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/hwspec"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
 )
@@ -20,7 +20,7 @@ type HelperRuntimeConfig struct {
 	HelperArgs        []string
 	HWBackend         string
 	HWDevice          string
-	LocalHardware     *ffmpeg.HardwareMatrix
+	LocalHardware     *hwspec.HardwareMatrix
 	GPUCacheDir       string
 	WarmPoolSize      int
 	MaxJobsPerHelper  int
@@ -36,7 +36,7 @@ type HelperRuntimeConfig struct {
 //   - BackgroundCPUPool  (`--profile cpu`, background):  probe, extract_subs, build_bif, detect_markers
 type HelperRuntime struct {
 	HelperBin          string
-	LocalHW            ffmpeg.HardwareMatrix
+	LocalHW            hwspec.HardwareMatrix
 	LocalSWEncoders    []string
 	VideoPool          *gpupool.Pool
 	InteractiveCPUPool *gpupool.Pool
@@ -54,26 +54,26 @@ func BuildHelperPoolsAndRunner(cfg HelperRuntimeConfig) *HelperRuntime {
 	helperBin := ResolveLocalHelperBin(cfg.HelperBin)
 
 	var (
-		localHW         ffmpeg.HardwareMatrix
+		localHW         hwspec.HardwareMatrix
 		localSWEncoders []string
 	)
 	if cfg.LocalHardware != nil {
 		localHW = *cfg.LocalHardware
 		if helperBin != "" {
 			probeCtx, probeCancel := context.WithTimeout(context.Background(), 5*time.Second)
-			_, localSWEncoders = ProbeHardwareWithEncoders(probeCtx, helperBin, ffmpeg.BackendSoftware, "")
+			_, localSWEncoders = ProbeHardwareWithEncoders(probeCtx, helperBin, hwspec.BackendSoftware, "")
 			probeCancel()
 		}
 	} else {
 		backend := strings.ToLower(strings.TrimSpace(cfg.HWBackend))
 		if backend == "" {
-			backend = ffmpeg.BackendSoftware
+			backend = hwspec.BackendSoftware
 		}
 		if helperBin != "" {
 			probeCtx, probeCancel := context.WithTimeout(context.Background(), 30*time.Second)
 			localHW, localSWEncoders = ProbeHardwareWithEncoders(probeCtx, helperBin, backend, cfg.HWDevice)
 			probeCancel()
-			if backend != ffmpeg.BackendSoftware && cfg.Logger != nil {
+			if backend != hwspec.BackendSoftware && cfg.Logger != nil {
 				cfg.Logger.Info("local hardware probe complete",
 					"node_id", cfg.NodeID,
 					"helper_bin", helperBin,
@@ -86,7 +86,7 @@ func BuildHelperPoolsAndRunner(cfg HelperRuntimeConfig) *HelperRuntime {
 				)
 			}
 		} else {
-			localHW = ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}
+			localHW = hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware}
 		}
 	}
 
@@ -112,7 +112,7 @@ func BuildHelperPoolsAndRunner(cfg HelperRuntimeConfig) *HelperRuntime {
 			}
 			return []string{"--profile", profile}
 		}
-		swHW := ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}
+		swHW := hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware}
 		videoPool = gpupool.New(gpupool.Config{
 			HelperBin:        helperBin,
 			HelperArgs:       profileArgs("gpu"),
@@ -201,7 +201,7 @@ func (rt *HelperRuntime) Start(ctx context.Context) {
 		return
 	}
 	if rt.VideoPool != nil {
-		if rt.LocalHW.Backend != "" && rt.LocalHW.Backend != ffmpeg.BackendSoftware {
+		if rt.LocalHW.Backend != "" && rt.LocalHW.Backend != hwspec.BackendSoftware {
 			warmCtx, warmCancel := context.WithTimeout(ctx, 15*time.Second)
 			warmRes := gpupool.WarmupGPUCaches(warmCtx, rt.HelperBin, rt.LocalHW, rt.VideoPool.CacheDir())
 			warmCancel()

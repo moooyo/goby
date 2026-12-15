@@ -311,7 +311,7 @@ func TestDependencyPolicy(t *testing.T) {
 // TestNoCLIFfmpegInProductionCode guarantees that production Go code never
 // invokes CLI ffmpeg or ffprobe binaries via os/exec; all native media probing,
 // transcoding, subtitle extraction, trickplay BIF, and imaging run through the
-// isolated resident Rust goby-gpu-helper engine (RFC v2.0 Step 3).
+// isolated resident Rust goby-media-worker engine (RFC v2.0 Step 3).
 func TestNoCLIFfmpegInProductionCode(t *testing.T) {
 	root := repoRoot(t)
 	allowedExecFiles := map[string]bool{
@@ -347,7 +347,7 @@ func TestNoCLIFfmpegInProductionCode(t *testing.T) {
 						return nil
 					}
 					if strings.Contains(string(data), "exec.Command") {
-						t.Errorf("%s invokes exec.Command in production code; only internal/kernel/gpupool may spawn goby-gpu-helper", rel)
+						t.Errorf("%s invokes exec.Command in production code; only internal/kernel/gpupool may spawn goby-media-worker", rel)
 					}
 				}
 			}

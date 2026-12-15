@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/hwspec"
 	"github.com/moooyo/goby/internal/kernel/subtitle"
 	"github.com/moooyo/goby/internal/platform/blob"
 )
@@ -81,14 +81,14 @@ func NewBurnSubtitleCache(cfg BurnSubtitleCacheConfig) *BurnSubtitleCache {
 }
 
 // ReadInlineBurnSubtitleFile reads a materialized text subtitle file into memory
-// when its size fits within ffmpeg.MaxInlineBurnSubtitleBytes (4 MiB).
+// when its size fits within hwspec.MaxInlineBurnSubtitleBytes (4 MiB).
 func ReadInlineBurnSubtitleFile(path string) ([]byte, string, bool) {
 	info, err := os.Stat(path)
-	if err != nil || info.IsDir() || info.Size() <= 0 || info.Size() > ffmpeg.MaxInlineBurnSubtitleBytes {
+	if err != nil || info.IsDir() || info.Size() <= 0 || info.Size() > hwspec.MaxInlineBurnSubtitleBytes {
 		return nil, "", false
 	}
 	raw, err := os.ReadFile(path)
-	if err != nil || len(raw) == 0 || len(raw) > ffmpeg.MaxInlineBurnSubtitleBytes {
+	if err != nil || len(raw) == 0 || len(raw) > hwspec.MaxInlineBurnSubtitleBytes {
 		return nil, "", false
 	}
 	ext := strings.ToLower(filepath.Ext(path))

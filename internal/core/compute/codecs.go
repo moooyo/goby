@@ -8,7 +8,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/hwspec"
 )
 
 // ServerVideoCodecProvider returns the canonical local video encode codecs
@@ -20,7 +20,7 @@ type ServerVideoCodecProvider struct {
 // NewServerVideoCodecProvider constructs a local ServerVideoCodecProvider.
 func NewServerVideoCodecProvider(
 	localSWEncoders []string,
-	localHW ffmpeg.HardwareMatrix,
+	localHW hwspec.HardwareMatrix,
 ) *ServerVideoCodecProvider {
 	return &ServerVideoCodecProvider{
 		localCodecs: MergeVideoCodecs(MergeHardwareEncodeCodecs(localSWEncoders, localHW)),
@@ -40,7 +40,7 @@ func (p *ServerVideoCodecProvider) Codecs() []string {
 
 // MergeHardwareEncodeCodecs appends verified hardware encode codecs from hw
 // onto swCodecs without duplicates.
-func MergeHardwareEncodeCodecs(swCodecs []string, hw ffmpeg.HardwareMatrix) []string {
+func MergeHardwareEncodeCodecs(swCodecs []string, hw hwspec.HardwareMatrix) []string {
 	if len(hw.Encode) == 0 {
 		return swCodecs
 	}
@@ -56,7 +56,7 @@ func MergeHardwareEncodeCodecs(swCodecs []string, hw ffmpeg.HardwareMatrix) []st
 
 // ProbeServerVideoCodecs returns locally compiled Rust media engine video encoders.
 func ProbeServerVideoCodecs(ctx context.Context, helperBin string) []string {
-	_, localCodecs := ProbeHardwareWithEncoders(ctx, helperBin, ffmpeg.BackendSoftware, "")
+	_, localCodecs := ProbeHardwareWithEncoders(ctx, helperBin, hwspec.BackendSoftware, "")
 	return MergeVideoCodecs(localCodecs)
 }
 

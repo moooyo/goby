@@ -26,7 +26,7 @@ import (
 	"github.com/moooyo/goby/internal/core/metadata"
 	"github.com/moooyo/goby/internal/kernel/bif"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
-	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/hwspec"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
 	"github.com/moooyo/goby/internal/kernel/probe"
@@ -267,7 +267,7 @@ func TestSinglePassEmbeddedSubtitleAndFontExtraction(t *testing.T) {
 		Lane:      helperwire.LaneBackground,
 		PoolSize:  1,
 		CacheDir:  t.TempDir(),
-		Hardware:  ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+		Hardware:  hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware},
 	})
 	if err := bgPool.Start(ctx); err != nil {
 		t.Fatalf("start fake bgPool: %v", err)

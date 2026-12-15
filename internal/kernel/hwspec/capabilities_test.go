@@ -1,4 +1,4 @@
-package ffmpeg
+package hwspec
 
 import "testing"
 

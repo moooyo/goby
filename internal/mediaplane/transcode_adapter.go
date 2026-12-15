@@ -12,7 +12,7 @@ import (
 	"github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
-	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/hwspec"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/segcache"
@@ -248,7 +248,7 @@ func (a *TranscodeAdapter) BuildSegmentRequest(ctx context.Context, req Transcod
 		if len(req.SegmentSchedule) == 0 && req.Claims.SegmentEndMS > 0 && req.Claims.SegmentEndMS > req.StartMS {
 			audioDurCapMS = req.Claims.SegmentEndMS - req.StartMS
 		}
-		segReq.AudioSpec = &ffmpeg.AudioTranscodeSpec{
+		segReq.AudioSpec = &hwspec.AudioTranscodeSpec{
 			Input:             inputPath,
 			AudioStreamIndex:  audioIdx,
 			AudioCodec:        audioCodec,
@@ -358,7 +358,7 @@ func (a *TranscodeAdapter) BuildSegmentRequest(ctx context.Context, req Transcod
 			audioBitrateBPS = DefaultAudioBitrateBPS(acodec, audioChannels)
 		}
 
-		wSpec := &ffmpeg.WindowTranscodeSpec{
+		wSpec := &hwspec.WindowTranscodeSpec{
 			Input:                   inputPath,
 			VideoStreamIndex:        0,
 			AudioStreamIndex:        audioIdx,
@@ -390,8 +390,8 @@ func (a *TranscodeAdapter) BuildSegmentRequest(ctx context.Context, req Transcod
 			wSpec.SourceInterlaced = v.Interlaced
 		}
 		if resolvedSpec != nil && !resolvedSpec.ToneMapSDR &&
-			(wSpec.SourceHDR == ffmpeg.HDR10 || wSpec.SourceHDR == ffmpeg.HDRHLG ||
-				(wSpec.SourceHDR == ffmpeg.HDRDolbyVision && ffmpeg.IsHDR10CompatibleDolbyVision(wSpec.DVProfile, wSpec.DVBLCompatID))) &&
+			(wSpec.SourceHDR == hwspec.HDR10 || wSpec.SourceHDR == hwspec.HDRHLG ||
+				(wSpec.SourceHDR == hwspec.HDRDolbyVision && hwspec.IsHDR10CompatibleDolbyVision(wSpec.DVProfile, wSpec.DVBLCompatID))) &&
 			wSpec.TargetBitDepth >= 10 {
 			wSpec.PreserveHDR = true
 		}
@@ -531,14 +531,14 @@ func DefaultAudioBitrateBPS(codec string, channels int) int64 {
 
 func classifySourceHDR(colorTransfer string, dvProfile int) string {
 	if dvProfile > 0 {
-		return ffmpeg.HDRDolbyVision
+		return hwspec.HDRDolbyVision
 	}
 	switch strings.ToLower(strings.TrimSpace(colorTransfer)) {
 	case "smpte2084", "pq":
-		return ffmpeg.HDR10
+		return hwspec.HDR10
 	case "arib-std-b67", "hlg":
-		return ffmpeg.HDRHLG
+		return hwspec.HDRHLG
 	default:
-		return ffmpeg.HDRNone
+		return hwspec.HDRNone
 	}
 }

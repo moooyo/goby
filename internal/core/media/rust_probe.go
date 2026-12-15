@@ -23,7 +23,7 @@ const (
 	MaxRustProbePipeBytes = 16 << 20
 )
 
-// RustProbeSpec mirrors cmd/goby-gpu-helper/src/probe.rs ProbeSpec.
+// RustProbeSpec mirrors cmd/goby-media-worker/src/probe.rs ProbeSpec.
 type RustProbeSpec struct {
 	JobID            string `json:"job_id,omitempty"`
 	InputURL         string `json:"input_url,omitempty"`
@@ -31,7 +31,7 @@ type RustProbeSpec struct {
 	ScanReorderDepth bool   `json:"scan_reorder_depth,omitempty"`
 }
 
-// RustProbeStreamFact mirrors cmd/goby-gpu-helper/src/probe.rs ProbeStreamFact.
+// RustProbeStreamFact mirrors cmd/goby-media-worker/src/probe.rs ProbeStreamFact.
 type RustProbeStreamFact struct {
 	StreamIndex   int     `json:"stream_index"`
 	Kind          string  `json:"kind"`
@@ -61,14 +61,14 @@ type RustProbeStreamFact struct {
 	IsForced      bool    `json:"is_forced"`
 }
 
-// RustProbeChapterFact mirrors cmd/goby-gpu-helper/src/probe.rs ProbeChapterFact.
+// RustProbeChapterFact mirrors cmd/goby-media-worker/src/probe.rs ProbeChapterFact.
 type RustProbeChapterFact struct {
 	StartMS int64  `json:"start_ms"`
 	EndMS   int64  `json:"end_ms"`
 	Title   string `json:"title"`
 }
 
-// RustProbeResult mirrors cmd/goby-gpu-helper/src/probe.rs ProbeResult.
+// RustProbeResult mirrors cmd/goby-media-worker/src/probe.rs ProbeResult.
 type RustProbeResult struct {
 	Container            string                 `json:"container"`
 	DurationMS           int64                  `json:"duration_ms"`
