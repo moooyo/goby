@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -43,6 +44,7 @@ type Dependencies struct {
 	Now    func() time.Time
 
 	Pools        *pg.Pools
+	CustomBlobs  blob.Store
 	Blobs        blob.Store
 	Segments     segcache.Store
 	TicketSigner *ticket.Signer
@@ -52,6 +54,7 @@ type Dependencies struct {
 	CatalogRepo       catalog.Repository
 	SearchCatalogRepo catalog.SearchStore
 	CollectionsRepo   collections.Repository
+	CuratorStore      apiv1.CuratorStore
 	PlaystateStore    playstate.Store
 	MetadataRepo      metadata.Repository
 	IngestRepo        ingest.Repository
@@ -86,7 +89,9 @@ type Node struct {
 	ownsPools    bool
 	ownedStorage *storage.BackendRegistry
 
+	customBlobs   blob.Store
 	blobs         blob.Store
+	readBlobs     blob.Store
 	segments      segcache.Store
 	segStack      *segcache.Stack
 	ticketSigner  *ticket.Signer
@@ -109,9 +114,6 @@ type Node struct {
 	embyAdapter *emby.Adapter
 
 	primaryHandler http.Handler
-
-	hasBlobGC      bool
-	blobGCInterval time.Duration
 
 	mu         sync.Mutex
 	started    bool
@@ -150,9 +152,9 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		}
 	}()
 
-	blobs := deps.Blobs
-	if blobs == nil {
-		blobs = blob.NewMemoryStore()
+	customBlobs, derivedBlobs, readBlobs, err := resolveNodeBlobs(cfg, deps)
+	if err != nil {
+		return nil, fmt.Errorf("goby-next: %w", err)
 	}
 
 	signer := deps.TicketSigner
@@ -258,7 +260,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	if metaRepo == nil {
 		metaRepo = metadata.NewMemoryRepository()
 	}
-	metadataSvc := metadata.NewService(metaRepo, blobs, metadata.WithCatalogDeltaHook(func(evCtx context.Context, ev metadata.CatalogDeltaEvent) {
+	metadataSvc := metadata.NewService(metaRepo, customBlobs, metadata.WithCatalogDeltaHook(func(evCtx context.Context, ev metadata.CatalogDeltaEvent) {
 		projector.NotifyCatalogChanged(evCtx, catalog.CatalogDelta{
 			LibraryID: ev.LibraryID,
 			ItemIDs:   []int64{ev.ItemID},
@@ -323,7 +325,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 
 	transcodeAdapter := mediaplane.NewTranscodeAdapter(mediaplane.TranscodeAdapterConfig{
 		Scheduler:   scheduler,
-		Blobs:       blobs,
+		Blobs:       readBlobs,
 		SharedFonts: sharedFonts,
 		Now:         nowFn,
 		Logger:      logger,
@@ -384,12 +386,12 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		Revocations:                     identitySvc.RevocationCache(),
 		Assets:                          deps.AssetResolver,
 		Segments:                        segments,
-		Blobs:                           blobs,
+		Blobs:                           readBlobs,
 		SharedFonts:                     sharedFonts,
 		Transcoder:                      transcodeAdapter,
 		GridDurationMS:                  cfg.TranscodeGridMS,
 		OnIndexMiss: handlers.OnIndexMiss(handlers.Deps{
-			Runner: jobsRunner, Logger: logger, NodeID: cfg.NodeID, Blobs: blobs, MediaIndexStore: deps.MediaIndexStore,
+			Runner: jobsRunner, Logger: logger, NodeID: cfg.NodeID, Blobs: derivedBlobs, MediaIndexStore: deps.MediaIndexStore,
 			AssetResolver: deps.AssetResolver, Catalog: catalogSvc, Notifier: projector,
 		}),
 		Now: nowFn,
@@ -423,9 +425,13 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	loginRLCfg.Now = nowFn
 	loginLimiter := identity.NewLoginRateLimiter(loginRLCfg)
 
+	curatorStore := deps.CuratorStore
+	if curatorStore == nil && deps.Pools != nil && deps.Pools.Foreground != nil {
+		curatorStore = catalog.NewPGRepository(deps.Pools.Foreground)
+	}
 	var mediaCurator apiv1.MediaCurator
-	if deps.Pools != nil && deps.Pools.Foreground != nil {
-		mediaCurator = apiv1.NewMediaCurator(catalog.NewPGRepository(deps.Pools.Foreground), blobs, catalogSvc, projector)
+	if curatorStore != nil {
+		mediaCurator = apiv1.NewMediaCurator(curatorStore, customBlobs, catalogSvc, projector)
 	}
 
 	apiV1Handler = apiv1.NewHandler(apiv1.Config{
@@ -525,7 +531,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 
 	pCfg := media.PipelinesConfig{
 		Logger:         logger,
-		Blobs:          blobs,
+		Blobs:          derivedBlobs,
 		BGPool:         helperRT.BackgroundCPUPool,
 		Prober:         mediaProber,
 		ProbeRepo:      probeRepo,
@@ -546,7 +552,9 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		cfg:            cfg,
 		logger:         logger,
 		pools:          deps.Pools,
-		blobs:          blobs,
+		customBlobs:    customBlobs,
+		blobs:          derivedBlobs,
+		readBlobs:      readBlobs,
 		segments:       segments,
 		segStack:       segStack,
 		ticketSigner:   signer,
@@ -595,7 +603,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		Scanner:               scanner,
 		Catalog:               catalogSvc,
 		Metadata:              metadataSvc,
-		Blobs:                 blobs,
+		Blobs:                 derivedBlobs,
 		Notifier:              projector,
 		AssetResolver:         deps.AssetResolver,
 		IndexBuilder:          bgIndexBuilder,
@@ -609,6 +617,35 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 
 	ok = true
 	return n, nil
+}
+
+func resolveNodeBlobs(cfg Config, deps Dependencies) (custom, derived, reader blob.Store, err error) {
+	derived = deps.Blobs
+	if deps.CustomBlobs != nil {
+		if derived == nil {
+			derived = blob.NewMemoryStore()
+		}
+		custom = deps.CustomBlobs
+		return custom, derived, blob.NewLayeredStore(custom, derived), nil
+	}
+	if deps.Pools != nil && deps.Pools.Foreground != nil {
+		if derived == nil {
+			if strings.TrimSpace(cfg.BlobDir) != "" {
+				derived, err = blob.BuildStore(blob.StoreConfig{BlobDir: cfg.BlobDir})
+				if err != nil {
+					return nil, nil, nil, err
+				}
+			} else {
+				derived = blob.NewMemoryStore()
+			}
+		}
+		custom = blob.NewPGCustomBlobStore(deps.Pools.Foreground)
+		return custom, derived, blob.NewLayeredStore(custom, derived), nil
+	}
+	if derived == nil {
+		derived = blob.NewMemoryStore()
+	}
+	return derived, derived, derived, nil
 }
 
 func buildPGAdminProviders(
