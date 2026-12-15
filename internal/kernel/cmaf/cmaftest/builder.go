@@ -1,7 +1,5 @@
-// Package cmaftest provides test-only goby.idx.v2 binary index serialization
-// and lockstep synthetic MP4/MKV fixture builders for unit tests without
-// parsing container headers in Go. Production goby.idx.v2 index building runs
-// exclusively in the resident Rust goby-cpu-helper (enforced by internal/archlint).
+// Package cmaftest provides lockstep synthetic MP4/MKV fixture builders and
+// in-memory MultiAudioIndex construction helpers for unit tests.
 package cmaftest
 
 import (
@@ -12,12 +10,6 @@ import (
 
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 )
-
-// IndexEncodeOptions controls serialization options for MarshalMultiAudioIndex.
-type IndexEncodeOptions struct {
-	IncludePrebuiltInits bool
-	Flags                uint16
-}
 
 // MP4STTSEntry is a run-length entry in an MP4 stts table.
 type MP4STTSEntry struct{ Count, Delta uint32 }
@@ -146,19 +138,167 @@ func (idx *BuiltIndex) BuildAudioInitSegment(audioPos int) ([]byte, error) {
 	return cmaf.BuildAudioOnlyInitSegment(idx.AudioTracks[audioPos].Config)
 }
 
-// UnmarshalBuiltIndex round-trips idx through MarshalMultiAudioIndex and
-// cmaf.UnmarshalMultiAudioIndex so unit tests exercise the exact production
-// decoded *cmaf.MultiAudioIndex representation.
+// UnmarshalBuiltIndex converts idx directly into an in-memory *cmaf.MultiAudioIndex
+// so unit tests exercise the exact production representation.
 func UnmarshalBuiltIndex(idx *BuiltIndex) (*cmaf.MultiAudioIndex, error) {
-	blob, err := MarshalMultiAudioIndex(idx, 0, IndexEncodeOptions{})
-	if err != nil {
-		return nil, err
+	out, _, err := BuildDirectIndex(idx)
+	return out, err
+}
+
+// BuildDirectIndex converts idx directly into an in-memory *cmaf.MultiAudioIndex
+// and *cmaf.PrebuiltInits without binary serialization.
+func BuildDirectIndex(idx *BuiltIndex) (*cmaf.MultiAudioIndex, *cmaf.PrebuiltInits, error) {
+	if idx == nil {
+		return nil, nil, cmaf.ErrInvalidIndex
 	}
-	decoded, _, err := cmaf.UnmarshalMultiAudioIndex(blob, idx.SourceFileSize())
-	if err != nil {
-		return nil, err
+	var out *cmaf.MultiAudioIndex
+	switch idx.Container {
+	case "mp4":
+		if idx.MP4 == nil {
+			return nil, nil, cmaf.ErrInvalidIndex
+		}
+		convertTable := func(cfg cmaf.TrackConfig, tbl *MP4TrackTable) (*cmaf.MP4TrackTable, error) {
+			if tbl == nil {
+				return nil, nil
+			}
+			stsc := make([]cmaf.MP4STSCEntry, len(tbl.STSC))
+			for i, e := range tbl.STSC {
+				stsc[i] = cmaf.MP4STSCEntry{FirstChunk: e.FirstChunk, SamplesPerChunk: e.SamplesPerChunk}
+			}
+			stts := make([]cmaf.MP4STTSEntry, len(tbl.STTS))
+			for i, e := range tbl.STTS {
+				stts[i] = cmaf.MP4STTSEntry{Count: e.Count, Delta: e.Delta}
+			}
+			ctts := make([]cmaf.MP4CTTSEntry, len(tbl.CTTS))
+			for i, e := range tbl.CTTS {
+				ctts[i] = cmaf.MP4CTTSEntry{Count: e.Count, Offset: e.Offset}
+			}
+			t, _, err := cmaf.NewMP4TrackTable(cmaf.MP4TrackTableSpec{
+				Config:      cfg,
+				SampleCount: tbl.SampleCount,
+				ConstSize:   tbl.ConstSize,
+				SampleSizes: tbl.SampleSizes,
+				STCO32:      tbl.STCO32,
+				CO64:        tbl.CO64,
+				STSC:        stsc,
+				STSS:        tbl.STSS,
+				HasSTSS:     tbl.HasSTSS,
+				STTS:        stts,
+				CTTS:        ctts,
+				EditShift:   tbl.EditShift,
+				DTSShift:    tbl.DTSShift,
+				CTSShift:    tbl.CTSShift,
+			}, 0)
+			return t, err
+		}
+		var videoTbl *cmaf.MP4TrackTable
+		if idx.VideoTrack != nil && idx.MP4.Video != nil {
+			var err error
+			videoTbl, err = convertTable(*idx.VideoTrack, idx.MP4.Video)
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+		var audioTbls []*cmaf.MP4TrackTable
+		if len(idx.AudioTracks) > 0 {
+			audioTbls = make([]*cmaf.MP4TrackTable, len(idx.AudioTracks))
+			for i, tr := range idx.AudioTracks {
+				if i < len(idx.MP4.Audios) && idx.MP4.Audios[i] != nil {
+					t, err := convertTable(tr.Config, idx.MP4.Audios[i])
+					if err != nil {
+						return nil, nil, err
+					}
+					audioTbls[i] = t
+				}
+			}
+		}
+		out = cmaf.NewMP4MultiAudioIndex(cmaf.MP4MultiAudioIndexSpec{
+			FileSize:       idx.MP4.FileSize,
+			MovieTimescale: idx.MP4.MovieTimescale,
+			MovieDuration:  idx.MP4.MovieDuration,
+			DurationMS:     idx.DurationMS,
+			OriginMS:       idx.OriginMS,
+			VideoTrackIdx:  idx.VideoTrackIdx,
+			VideoTable:     videoTbl,
+			AudioTracks:    idx.AudioTracks,
+			AudioTables:    audioTbls,
+			Keyframes:      idx.Keyframes,
+		})
+	case "mkv":
+		if idx.MKV == nil {
+			return nil, nil, cmaf.ErrInvalidIndex
+		}
+		var videoSpec *cmaf.MKVTrackSpec
+		if idx.VideoTrack != nil && idx.MKV.Video != nil {
+			videoSpec = &cmaf.MKVTrackSpec{
+				Config:       *idx.VideoTrack,
+				TrackNumber:  idx.MKV.Video.TrackNumber,
+				DefaultDurNs: idx.MKV.Video.DefaultDurNs,
+				CMAFMuxable:  true,
+			}
+		}
+		var audioSpecs []cmaf.MKVTrackSpec
+		if len(idx.AudioTracks) > 0 {
+			audioSpecs = make([]cmaf.MKVTrackSpec, len(idx.AudioTracks))
+			for i, tr := range idx.AudioTracks {
+				var tn, dur uint64
+				if i < len(idx.MKV.Audios) && idx.MKV.Audios[i] != nil {
+					tn = idx.MKV.Audios[i].TrackNumber
+					dur = idx.MKV.Audios[i].DefaultDurNs
+				}
+				audioSpecs[i] = cmaf.MKVTrackSpec{
+					Config:       tr.Config,
+					TrackNumber:  tn,
+					DefaultDurNs: dur,
+					CodecID:      tr.CodecID,
+					Title:        tr.Title,
+					CMAFMuxable:  tr.CMAFMuxable,
+				}
+			}
+		}
+		cues := make([]cmaf.MKVCueEntry, len(idx.MKV.Cues))
+		for i, c := range idx.MKV.Cues {
+			cues[i] = cmaf.MKVCueEntry{CueTime: c.CueTime, TimeMS: c.TimeMS, ClusterOffset: c.ClusterOffset}
+		}
+		out = cmaf.NewMKVMultiAudioIndex(cmaf.MKVMultiAudioIndexSpec{
+			FileSize:              idx.MKV.FileSize,
+			SegDataOffset:         idx.MKV.SegDataOffset,
+			SegEndOffset:          idx.MKV.SegEndOffset,
+			TimestampScale:        idx.MKV.TimestampScale,
+			DurationMS:            idx.DurationMS,
+			OriginMS:              idx.OriginMS,
+			VideoTrackIdx:         idx.VideoTrackIdx,
+			Video:                 videoSpec,
+			AudioTracks:           idx.AudioTracks,
+			Audios:                audioSpecs,
+			SubtitleTracks:        idx.SubtitleTracks,
+			RawHeader:             idx.MKV.RawHeader,
+			Cues:                  cues,
+			Keyframes:             idx.Keyframes,
+			GlobalMaxReorderDepth: idx.GlobalMaxReorderDepth,
+			VideoReorderShift:     idx.VideoReorderShift,
+		})
+	default:
+		return nil, nil, cmaf.ErrInvalidIndex
 	}
-	return decoded, nil
+
+	prebuilt := &cmaf.PrebuiltInits{}
+	if out.VideoTrack != nil {
+		if vInit, err := out.BuildVideoInitSegment(); err == nil {
+			prebuilt.Video = vInit
+		}
+	}
+	if len(out.AudioTracks) > 0 {
+		prebuilt.Audios = make([][]byte, len(out.AudioTracks))
+		for i, tr := range out.AudioTracks {
+			if tr.CMAFMuxable {
+				if aInit, err := out.BuildAudioInitSegment(i); err == nil {
+					prebuilt.Audios[i] = aInit
+				}
+			}
+		}
+	}
+	return out, prebuilt, nil
 }
 
 // BuildMKVRawHeader assembles the pre-built Matroska header prefix expected by
@@ -514,29 +654,30 @@ func RegisterFixture(data []byte, built *BuiltIndex) {
 	fixtureReg[sz] = append(fixtureReg[sz], registeredFixture{data: cp, built: built})
 }
 
-// BuildRegisteredIndexBlob looks up a registered synthetic fixture from r,
-// applies videoIdx/audioIdxs selection, and serializes it to goby.idx.v2.
-func BuildRegisteredIndexBlob(r io.ReaderAt, size int64, videoIdx int, audioIdxs []int, sourceMtimeNS int64, opts IndexEncodeOptions) ([]byte, error) {
+// BuildRegisteredDirectIndex looks up a registered synthetic fixture from r,
+// applies videoIdx/audioIdxs selection, and returns the in-memory MultiAudioIndex
+// and PrebuiltInits.
+func BuildRegisteredDirectIndex(r io.ReaderAt, size int64, videoIdx int, audioIdxs []int) (*cmaf.MultiAudioIndex, *cmaf.PrebuiltInits, error) {
 	if r == nil || size <= 0 {
-		return nil, cmaf.ErrFallback{Reason: "container_too_small"}
+		return nil, nil, cmaf.ErrFallback{Reason: "container_too_small"}
 	}
 	fixtureRegMu.RLock()
 	candidates := fixtureReg[size]
 	fixtureRegMu.RUnlock()
 	if len(candidates) == 0 {
-		return nil, cmaf.ErrFallback{Reason: "unregistered_test_fixture"}
+		return nil, nil, cmaf.ErrFallback{Reason: "unregistered_test_fixture"}
 	}
 	buf := make([]byte, size)
 	n, err := r.ReadAt(buf, 0)
 	if err != nil && !(err == io.EOF && n == len(buf)) {
-		return nil, err
+		return nil, nil, err
 	}
 	for _, entry := range candidates {
 		if bytes.Equal(entry.data, buf) {
-			return MarshalMultiAudioIndex(selectFixtureTracks(entry.built, videoIdx, audioIdxs), sourceMtimeNS, opts)
+			return BuildDirectIndex(selectFixtureTracks(entry.built, videoIdx, audioIdxs))
 		}
 	}
-	return nil, cmaf.ErrFallback{Reason: "unregistered_test_fixture"}
+	return nil, nil, cmaf.ErrFallback{Reason: "unregistered_test_fixture"}
 }
 
 func selectFixtureTracks(src *BuiltIndex, videoIdx int, audioIdxs []int) *BuiltIndex {

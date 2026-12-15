@@ -29,21 +29,18 @@ const (
 
 // AnalysisPayload is the JSON payload for jobs.KindMediaAnalysis.
 type AnalysisPayload struct {
-	RestoreRequired bool   `json:"restore_required,omitempty"`
-	MediaRevision   int32  `json:"media_revision,omitempty"`
-	AssetID         int64  `json:"asset_id"`
-	LibraryID       int64  `json:"library_id,omitempty"`
-	RelPath         string `json:"rel_path,omitempty"`
-	IntervalMS      uint32 `json:"interval_ms,omitempty"`
+	MediaRevision int32  `json:"media_revision,omitempty"`
+	AssetID       int64  `json:"asset_id"`
+	LibraryID     int64  `json:"library_id,omitempty"`
+	RelPath       string `json:"rel_path,omitempty"`
+	IntervalMS    uint32 `json:"interval_ms,omitempty"`
 }
 
 // ProbeFlightResult carries the coalesced outcome of a singleflight probe
-// (and optional fused goby.idx.v2 build) for one asset.
+// for one asset.
 type ProbeFlightResult struct {
 	Facts              probe.AssetFacts
 	Updated            bool
-	IndexBlob          []byte
-	IndexUnsupported   bool
 	EmbeddedSubIndices []int
 	PrimaryItemID      int64
 }
@@ -189,7 +186,7 @@ func (a *Analyzer) RunMediaAnalysis(
 	} else if a.assetResolver != nil {
 		meta, b, err := a.assetResolver.ResolveAsset(ctx, payload.AssetID)
 		if err != nil {
-			if !payload.RestoreRequired && errors.Is(err, ErrAssetNotFound) {
+			if errors.Is(err, ErrAssetNotFound) {
 				return nil
 			}
 			return err
@@ -203,9 +200,6 @@ func (a *Analyzer) RunMediaAnalysis(
 		}
 	}
 	if backend == nil || relPath == "" {
-		if payload.RestoreRequired {
-			return fmt.Errorf("restore: trickplay input unavailable for asset %d", payload.AssetID)
-		}
 		return nil
 	}
 
@@ -224,10 +218,6 @@ func (a *Analyzer) RunMediaAnalysis(
 		)
 	}
 
-	_, hasStore := subStore.(MediaAttachmentStore)
-	if payload.RestoreRequired && (len(bifBytes) == 0 || a.blobs == nil || (!hasStore && a.attachmentStore == nil)) {
-		return fmt.Errorf("restore: no trickplay output for asset %d", payload.AssetID)
-	}
 	updated := false
 	if len(bifBytes) > 0 && a.blobs != nil {
 		blobKey, _, err := a.blobs.Put(ctx, bytes.NewReader(bifBytes))
@@ -335,27 +325,23 @@ func (a *Analyzer) EnsureAssetProbed(
 	backend storage.Backend,
 	timeout time.Duration,
 ) (probe.AssetFacts, bool, error) {
-	res, err := a.EnsureAssetProbedEx(ctx, assetID, libraryID, relPath, 0, mediaRevision, backend, timeout, false, true)
+	res, err := a.EnsureAssetProbedEx(ctx, assetID, libraryID, relPath, mediaRevision, backend, timeout, true)
 	return res.Facts, res.Updated, err
 }
 
-// EnsureAssetProbedEx runs singleflight-coalesced probing and, when wantIndex
-// is true against a resident *RustMediaProber, fuses libavformat probing and
-// goby.idx.v2 index building into a single Rust helper IPC round-trip.
+// EnsureAssetProbedEx runs singleflight-coalesced libavformat probing.
 // When enqueueEmbeddedSubs is true (playback on-demand path), discovered
 // embedded text subtitle tracks are enqueued asynchronously as KindSubtitleExtract;
-// when false (background KindBuildMediaIndex), callers extract them inline in
+// when false (background KindProbeMedia), callers extract them inline in
 // the same wake-up window using ProbeFlightResult.EmbeddedSubIndices.
 func (a *Analyzer) EnsureAssetProbedEx(
 	ctx context.Context,
 	assetID int64,
 	libraryID int64,
 	relPath string,
-	sourceMtimeNS int64,
 	mediaRevision int32,
 	backend storage.Backend,
 	timeout time.Duration,
-	wantIndex bool,
 	enqueueEmbeddedSubs bool,
 ) (ProbeFlightResult, error) {
 	if a == nil || assetID <= 0 || backend == nil || a.mediaProber == nil || a.probeRepo == nil {
@@ -368,37 +354,7 @@ func (a *Analyzer) EnsureAssetProbedEx(
 	defer cancel()
 
 	run := func(flightCtx context.Context) (ProbeFlightResult, error) {
-		var (
-			facts            probe.AssetFacts
-			indexBlob        []byte
-			indexUnsupported bool
-			err              error
-			usedFused        bool
-		)
-		// When running Phase 2 background probe+index against the resident Rust
-		// helper pool (default *RustMediaProber), fuse libavformat probe and
-		// goby.idx.v2 build into one single helper IPC round-trip.
-		if wantIndex && a.bgPool != nil && a.bgPool.Enabled() {
-			if _, isRustProber := a.mediaProber.(*RustMediaProber); isRustProber {
-				var unsupReason string
-				facts, indexBlob, unsupReason, err = RunProbeAndBuildMediaIndex(
-					flightCtx,
-					a.bgPool,
-					backend,
-					relPath,
-					sourceMtimeNS,
-				)
-				if err == nil {
-					usedFused = true
-					indexUnsupported = len(indexBlob) == 0 && unsupReason != ""
-				} else if !errors.Is(err, gpupool.ErrFallbackRequired) {
-					usedFused = true
-				}
-			}
-		}
-		if !usedFused {
-			facts, err = a.mediaProber.Probe(flightCtx, backend, relPath)
-		}
+		facts, err := a.mediaProber.Probe(flightCtx, backend, relPath)
 		if err != nil {
 			if !isTransientProbeError(err) {
 				if ok, merr := a.probeRepo.MarkAssetProbeFailed(flightCtx, assetID, mediaRevision); merr == nil && ok {
@@ -475,8 +431,6 @@ func (a *Analyzer) EnsureAssetProbedEx(
 		return ProbeFlightResult{
 			Facts:              facts,
 			Updated:            updated,
-			IndexBlob:          indexBlob,
-			IndexUnsupported:   indexUnsupported,
 			EmbeddedSubIndices: embeddedSubIndices,
 			PrimaryItemID:      primaryItemID,
 		}, nil

@@ -47,9 +47,14 @@ func startBackgroundMediaCost(t *testing.T, ctx context.Context, dir string, pre
 				close(done)
 			}
 		}()
-		facts, index, reason, err := media.RunProbeAndBuildMediaIndex(ctx, pool, backend, "sample.mp4", 1)
-		if err != nil || reason != "" || len(index) == 0 || facts.DurationMS < 15000 {
-			t.Errorf("probe/index: bytes=%d reason=%s err=%v", len(index), reason, err)
+		facts, err := media.NewRustMediaProber(pool, nil).Probe(ctx, backend, "sample.mp4")
+		if err != nil || facts.DurationMS < 15000 {
+			t.Errorf("probe: dur=%d err=%v", facts.DurationMS, err)
+			return jobs.PermanentError(fmt.Errorf("bad probe"))
+		}
+		idx, _, idxErr := media.BuildDirectMediaIndexPureGo(ctx, backend, "sample.mp4", 0, []int{1})
+		if idxErr != nil || idx == nil {
+			t.Errorf("direct index: err=%v", idxErr)
 			return jobs.PermanentError(fmt.Errorf("bad index"))
 		}
 		subs, _, err := media.RunExtractSubtitles(ctx, pool, backend, "caption.mkv", []int{2}, false)

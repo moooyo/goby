@@ -979,8 +979,6 @@ func (r *PGRepository) bulkUpsertMediaAssets(
 					WHEN $17::boolean THEN GREATEST(media_assets.media_revision + 1, EXCLUDED.media_revision)
 					ELSE 0
 				END,
-				index_blob_key = '',
-				index_version  = 0,
 				status         = 'active',
 				probe_source   = EXCLUDED.probe_source,
 				sidecar_digest = EXCLUDED.sidecar_digest,

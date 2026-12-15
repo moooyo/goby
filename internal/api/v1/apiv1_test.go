@@ -1384,22 +1384,21 @@ func TestCreatePlaybackSessionPlayableSegmentsWindowTicket(t *testing.T) {
 			Samples: samples, STTS: []cmaftest.MP4STTSEntry{{Count: 15, Delta: 192000}},
 		}},
 	})
-	raw, err := cmaftest.MarshalMultiAudioIndex(built, 0, cmaftest.IndexEncodeOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	blobs := blob.NewMemoryStore()
-	key, _, err := blobs.Put(ctx, bytes.NewReader(raw))
-	if err != nil {
-		t.Fatal(err)
-	}
 	backend := storage.NewMemoryBackend()
 	defer backend.Close()
+	if err := backend.Put("shows/S01E01-E02.mp4", body, 0, "video/mp4"); err != nil {
+		t.Fatal(err)
+	}
 	assets := &staticTestAssetResolver{backend: backend, meta: mediaplane.AssetMeta{
-		AssetID: sharedAssetID, MediaRevision: 1, Container: "mp4", RelPath: "shows/S01E01-E02.mp4", DurationMS: 60000, FileSize: int64(len(body)), IndexBlobKey: key,
+		AssetID: sharedAssetID, MediaRevision: 1, Container: "mp4", RelPath: "shows/S01E01-E02.mp4", DurationMS: 60000, FileSize: int64(len(body)),
 		Video: &mediaplane.VideoTrackMeta{Index: 0, Codec: "h264"}, AudioTracks: []mediaplane.TrackMeta{{Index: 1, Codec: "aac"}},
 	}}
-	mpSvc, err := mediaplane.NewService(mediaplane.Config{Signer: signer, Now: nowFn, Assets: assets, Blobs: blobs})
+	mpSvc, err := mediaplane.NewService(mediaplane.Config{
+		Signer:       signer,
+		Now:          nowFn,
+		Assets:       assets,
+		IndexBuilder: staticBuiltIndexBuilder{built: built},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1439,6 +1438,14 @@ func TestCreatePlaybackSessionPlayableSegmentsWindowTicket(t *testing.T) {
 	if claims.SegmentStartMS != 30_000 || claims.SegmentEndMS != 60_000 {
 		t.Fatalf("expected ticket window [30000, 60000), got [%d, %d)", claims.SegmentStartMS, claims.SegmentEndMS)
 	}
+}
+
+type staticBuiltIndexBuilder struct {
+	built *cmaftest.BuiltIndex
+}
+
+func (b staticBuiltIndexBuilder) BuildDirectMediaIndex(_ context.Context, _ storage.Backend, _ string, _ int, _ []int) (*cmaf.MultiAudioIndex, *cmaf.PrebuiltInits, error) {
+	return cmaftest.BuildDirectIndex(b.built)
 }
 
 func TestLibraryItemsMultiFacetFilteringAndValidation(t *testing.T) {

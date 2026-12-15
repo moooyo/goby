@@ -43,7 +43,7 @@ func TestNodePlaybackPressureGatesBackgroundClaims(t *testing.T) {
 		}
 	}
 	entered := make(chan string, 3)
-	for _, kind := range []string{jobs.KindLibraryScan, jobs.KindBuildMediaIndex, jobs.KindSubtitleExtract} {
+	for _, kind := range []string{jobs.KindLibraryScan, jobs.KindProbeMedia, jobs.KindSubtitleExtract} {
 		n.Jobs().Register(kind, func(ctx context.Context, j jobs.Job) error { entered <- j.Kind; <-ctx.Done(); return ctx.Err() })
 		if _, ok, err := n.Jobs().Enqueue(ctx, jobs.EnqueueRequest{Kind: kind, ResourceKey: kind}); err != nil || !ok {
 			t.Fatalf("enqueue: %v", err)

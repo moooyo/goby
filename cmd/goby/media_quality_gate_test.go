@@ -879,14 +879,14 @@ func TestMediaQualityRegressionGate(t *testing.T) {
 	t.Run("AVSyncAndPTSMonotonicity_AcrossTiersAndRandomSeek", func(t *testing.T) {
 		workDir := t.TempDir()
 
-		// --- Tier 1: Real Rust goby-cpu-helper goby.idx.v2 + Pure-Go CMAF Remux ---
+		// --- Tier 1: Pure-Go Direct CMAF Indexing + Remux ---
 		f, err := os.Open(sdrFixturePath)
 		if err != nil {
 			t.Fatalf("open SDR fixture: %v", err)
 		}
 		defer func() { _ = f.Close() }()
 
-		_, rtIdx, prebuilt := buildIndexPureGo(t, ctx, sdrFixturePath, 0, []int{1})
+		rtIdx, prebuilt := buildIndexPureGo(t, ctx, sdrFixturePath, 0, []int{1})
 		var videoInit, audioInit []byte
 		if prebuilt != nil && len(prebuilt.Video) > 0 {
 			videoInit = prebuilt.Video
@@ -1135,7 +1135,7 @@ func TestMediaQualityRegressionGate(t *testing.T) {
 		}
 	})
 
-	t.Run("HDR10MetadataPreservation_PureGoCMAFAndIndexBlob", func(t *testing.T) {
+	t.Run("HDR10MetadataPreservation_PureGoCMAF", func(t *testing.T) {
 		workDir := t.TempDir()
 		hdrSrcPath := filepath.Join(workDir, "hdr10_4s_10bit.mp4")
 		hdrEnc := env.synthesizeHDR10FixtureMP4(t, ctx, hdrSrcPath)
@@ -1156,7 +1156,7 @@ func TestMediaQualityRegressionGate(t *testing.T) {
 		}
 		defer func() { _ = f.Close() }()
 
-		_, rtIdx, prebuilt := buildIndexPureGo(t, ctx, hdrSrcPath, 0, nil)
+		rtIdx, prebuilt := buildIndexPureGo(t, ctx, hdrSrcPath, 0, nil)
 		if rtIdx.VideoTrack == nil || rtIdx.VideoTrack.ColorInfo == nil {
 			t.Fatalf("expected non-nil VideoTrack.ColorInfo after indexing HDR10 MP4")
 		}

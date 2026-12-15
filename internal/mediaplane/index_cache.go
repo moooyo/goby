@@ -42,20 +42,6 @@ func (s *Service) gridSlotBounds(durationMS int64, segIndex int) (startMS, durMS
 func (s *Service) getOrLoadIndex(ctx context.Context, asset AssetMeta) (*cachedMediaIndex, error) {
 	key := indexCacheKey{assetID: asset.AssetID, mediaRev: asset.MediaRevision}
 	return s.indexCache.getOrLoad(ctx, key, func(loadCtx context.Context) (*cachedMediaIndex, error) {
-		videoIdx, audioIdxs := ResolveIndexTrackSelection(asset)
-
-		// L2: load precomputed goby.idx.v2 from BlobStore without opening source media.
-		if s.blobs != nil && asset.IndexBlobKey != "" {
-			if idx, prebuilt, ok := media.LoadIndexBlob(loadCtx, s.blobs, asset, videoIdx, audioIdxs); ok {
-				s.indexBlobHits.Add(1)
-				return s.buildCachedMediaIndex(idx, prebuilt), nil
-			}
-			s.indexBlobCorrupt.Add(1)
-		}
-
-		// L3: build media index on demand via the attached MediaIndexBuilder
-		// (pure Go in production via media.NewPureGoMediaIndexBuilder).
-		s.indexBlobMisses.Add(1)
 		if s.indexBuilder == nil {
 			return nil, cmaf.ErrFallback{Reason: "index_builder_unavailable"}
 		}
@@ -63,68 +49,20 @@ func (s *Service) getOrLoadIndex(ctx context.Context, asset AssetMeta) (*cachedM
 		if beErr != nil {
 			return nil, beErr
 		}
-
-		var (
-			idx      *cmaf.MultiAudioIndex
-			prebuilt *cmaf.PrebuiltInits
-			raw      []byte
-			direct   DirectMediaIndexBuilder
+		videoIdx, audioIdxs := ResolveIndexTrackSelection(asset)
+		idx, prebuilt, buildErr := s.indexBuilder.BuildDirectMediaIndex(
+			loadCtx,
+			backend,
+			asset.RelPath,
+			videoIdx,
+			audioIdxs,
 		)
-		if db, ok := s.indexBuilder.(DirectMediaIndexBuilder); ok {
-			direct = db
-			var buildErr error
-			idx, prebuilt, buildErr = db.BuildDirectMediaIndex(
-				loadCtx,
-				backend,
-				asset.RelPath,
-				videoIdx,
-				audioIdxs,
-			)
-			if buildErr != nil {
-				return nil, mapIndexBuildError(buildErr)
-			}
-			if asset.FileSize > 0 && idx.SourceFileSize() != asset.FileSize {
-				return nil, fmt.Errorf("%w: file size mismatch (index=%d expected=%d)", cmaf.ErrInvalidIndexBlob, idx.SourceFileSize(), asset.FileSize)
-			}
-		} else {
-			var buildErr error
-			raw, buildErr = s.indexBuilder.BuildMediaIndex(
-				loadCtx,
-				backend,
-				asset.RelPath,
-				asset.MtimeNS,
-				videoIdx,
-				audioIdxs,
-			)
-			if buildErr != nil {
-				return nil, mapIndexBuildError(buildErr)
-			}
-			var decErr error
-			idx, prebuilt, decErr = cmaf.UnmarshalMultiAudioIndex(raw, asset.FileSize)
-			if decErr != nil {
-				return nil, decErr
-			}
+		if buildErr != nil {
+			return nil, mapIndexBuildError(buildErr)
 		}
-
-		if s.onIndexMiss != nil && isCMAFIndexableContainer(asset.Container, asset.RelPath) {
-			select {
-			case s.onIndexMissSem <- struct{}{}:
-				missCtx := context.WithoutCancel(loadCtx)
-				go func(a AssetMeta, directBuilder DirectMediaIndexBuilder, builtIdx *cmaf.MultiAudioIndex, builtInits *cmaf.PrebuiltInits, rawBlob []byte) {
-					defer func() { <-s.onIndexMissSem }()
-					if len(rawBlob) == 0 && directBuilder != nil {
-						var merr error
-						rawBlob, merr = directBuilder.MarshalMediaIndex(builtIdx, builtInits, a.MtimeNS)
-						if merr != nil {
-							return
-						}
-					}
-					s.onIndexMiss(missCtx, a, rawBlob)
-				}(asset, direct, idx, prebuilt, raw)
-			default:
-			}
+		if asset.FileSize > 0 && idx.SourceFileSize() != asset.FileSize {
+			return nil, fmt.Errorf("%w: file size mismatch (index=%d expected=%d)", cmaf.ErrInvalidIndex, idx.SourceFileSize(), asset.FileSize)
 		}
-
 		return s.buildCachedMediaIndex(idx, prebuilt), nil
 	})
 }

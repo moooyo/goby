@@ -18,7 +18,6 @@ import (
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/cmaf/cmaftest"
 	"github.com/moooyo/goby/internal/kernel/ticket"
-	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
@@ -326,17 +325,6 @@ func TestMKVClusterLRUCacheDeduplicatesVideoAudioAndSubtitleReads(t *testing.T) 
 	// Single-cluster MKV with video (H.264), AAC, TrueHD, and SRT/ASS subtitles.
 	mkvBytes, origIdx := buildTestMultiTrackMKVFixture(t, 1)
 
-	idxBlobBytes, err := cmaftest.MarshalMultiAudioIndex(origIdx, 1000, cmaftest.IndexEncodeOptions{IncludePrebuiltInits: true})
-	if err != nil {
-		t.Fatalf("MarshalMultiAudioIndex: %v", err)
-	}
-
-	memBlobs := blob.NewMemoryStore()
-	idxBlobKey, _, err := memBlobs.Put(context.Background(), bytes.NewReader(idxBlobBytes))
-	if err != nil {
-		t.Fatalf("blobs.Put: %v", err)
-	}
-
 	memStore, err := storage.NewMemoryBackendFromMap(map[string][]byte{"movies/single.mkv": mkvBytes})
 	if err != nil {
 		t.Fatalf("NewMemoryBackendFromMap: %v", err)
@@ -346,8 +334,8 @@ func TestMKVClusterLRUCacheDeduplicatesVideoAudioAndSubtitleReads(t *testing.T) 
 
 	svc, err := NewService(Config{
 		Signer:             newTestSigner(t),
-		Blobs:              memBlobs,
 		BlockCacheMaxBytes: 8 << 20,
+		IndexBuilder:       &staticIndexBuilder{blobs: map[string]*cmaftest.BuiltIndex{"movies/single.mkv": origIdx}},
 		Assets: &mapAssetResolver{
 			assets: map[int64]AssetMeta{
 				701: {
@@ -358,8 +346,6 @@ func TestMKVClusterLRUCacheDeduplicatesVideoAudioAndSubtitleReads(t *testing.T) 
 					Container:     "mkv",
 					DurationMS:    4000,
 					MediaRevision: 1,
-					IndexBlobKey:  idxBlobKey,
-					IndexVersion:  int16(cmaf.IndexFormatVersion),
 					Video:         &VideoTrackMeta{Index: 0, Codec: "h264", Width: 1920, Height: 1080},
 					AudioTracks: []TrackMeta{
 						{Index: 1, Codec: "aac", Language: "eng", Channels: 2, IsDefault: true},
@@ -525,15 +511,6 @@ func TestUnifiedBlockCacheDefaultBudgetAndSingleflightSurvivesCancel(t *testing.
 func TestUnifiedBlockCacheMKVPrefetchWarmsNextSegment(t *testing.T) {
 	// Build a 2-cluster MKV where cluster 0 and cluster 1 live in separate aligned blocks.
 	mkvBytes, built := buildMultiClusterBlockTestMKV(t)
-	idxBlobBytes, err := cmaftest.MarshalMultiAudioIndex(built, 1000, cmaftest.IndexEncodeOptions{})
-	if err != nil {
-		t.Fatalf("MarshalMultiAudioIndex: %v", err)
-	}
-	memBlobs := blob.NewMemoryStore()
-	idxBlobKey, _, err := memBlobs.Put(context.Background(), bytes.NewReader(idxBlobBytes))
-	if err != nil {
-		t.Fatalf("blobs.Put: %v", err)
-	}
 	memStore, err := storage.NewMemoryBackendFromMap(map[string][]byte{"movies/prefetch.mkv": mkvBytes})
 	if err != nil {
 		t.Fatalf("NewMemoryBackendFromMap: %v", err)
@@ -543,10 +520,10 @@ func TestUnifiedBlockCacheMKVPrefetchWarmsNextSegment(t *testing.T) {
 
 	svc, err := NewService(Config{
 		Signer:              newTestSigner(t),
-		Blobs:               memBlobs,
 		GridDurationMS:      4000,
 		BlockCacheBlockSize: 64 << 10, // 64 KiB aligned blocks so cluster 0 & cluster 1 span distinct blocks
 		BlockCacheMaxBytes:  8 << 20,
+		IndexBuilder:        &staticIndexBuilder{blobs: map[string]*cmaftest.BuiltIndex{"movies/prefetch.mkv": built}},
 		Assets: &mapAssetResolver{
 			assets: map[int64]AssetMeta{
 				702: {
@@ -557,8 +534,6 @@ func TestUnifiedBlockCacheMKVPrefetchWarmsNextSegment(t *testing.T) {
 					Container:     "mkv",
 					DurationMS:    12000,
 					MediaRevision: 1,
-					IndexBlobKey:  idxBlobKey,
-					IndexVersion:  int16(cmaf.IndexFormatVersion),
 					Video:         &VideoTrackMeta{Index: 0, Codec: "h264", Width: 1920, Height: 1080},
 					AudioTracks: []TrackMeta{
 						{Index: 1, Codec: "aac", Language: "eng", Channels: 2, IsDefault: true},

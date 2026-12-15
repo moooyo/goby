@@ -52,7 +52,7 @@ const (
 	KindSidecarImport   = "sidecar_import"
 	KindMetadataScrape  = "metadata_scrape"
 	KindSubtitleExtract = "subtitle_extract"
-	KindBuildMediaIndex = "build_media_index"
+	KindProbeMedia      = "probe_media"
 	KindMediaAnalysis   = "media_analysis"
 )
 

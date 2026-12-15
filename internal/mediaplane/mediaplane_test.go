@@ -1035,11 +1035,6 @@ type customStreamIdleErr struct{}
 func (customStreamIdleErr) Error() string    { return "idle" }
 func (customStreamIdleErr) StreamIdle() bool { return true }
 
-type customWorkerUnavailableErr struct{}
-
-func (customWorkerUnavailableErr) Error() string           { return "no worker" }
-func (customWorkerUnavailableErr) WorkerUnavailable() bool { return true }
-
 func TestWriteErrorComputeSentinelAndInterfaceMapping(t *testing.T) {
 	cases := []struct {
 		name           string
@@ -1051,8 +1046,6 @@ func TestWriteErrorComputeSentinelAndInterfaceMapping(t *testing.T) {
 		{name: "iface_preempted", err: fmt.Errorf("wrapped: %w", customPreemptedErr{}), wantStatus: http.StatusConflict},
 		{name: "sentinel_stream_idle", err: ErrStreamIdle, wantStatus: http.StatusGatewayTimeout},
 		{name: "iface_stream_idle", err: fmt.Errorf("wrapped: %w", customStreamIdleErr{}), wantStatus: http.StatusGatewayTimeout},
-		{name: "sentinel_worker_unavailable", err: ErrWorkerUnavailable, wantStatus: http.StatusServiceUnavailable, wantRetryAfter: "2"},
-		{name: "iface_worker_unavailable", err: fmt.Errorf("wrapped: %w", customWorkerUnavailableErr{}), wantStatus: http.StatusServiceUnavailable, wantRetryAfter: "2"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -209,8 +209,6 @@ CREATE TABLE IF NOT EXISTS media_assets (
     container      TEXT NOT NULL DEFAULT '',
     duration_ms    BIGINT NOT NULL DEFAULT 0 CHECK (duration_ms >= 0),
     bitrate_bps    BIGINT NOT NULL DEFAULT 0 CHECK (bitrate_bps >= 0),
-    index_blob_key TEXT NOT NULL DEFAULT '',
-    index_version  SMALLINT NOT NULL DEFAULT 0,
     media_revision INTEGER NOT NULL DEFAULT 1,
     jobs_revision  INTEGER NOT NULL DEFAULT 0,
     status         TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'missing')),

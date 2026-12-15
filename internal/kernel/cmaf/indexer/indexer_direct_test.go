@@ -569,7 +569,6 @@ func TestDirectBuildParityMP4(t *testing.T) {
 			mp4Data := buildRealSyntheticMP4(2500, 250, tc.useCO64)
 			r := bytes.NewReader(mp4Data)
 			size := int64(len(mp4Data))
-			const mtimeNS int64 = 1735689600_000000000
 
 			directIdx, directPrebuilt, err := indexer.BuildMultiAudioIndex(r, size, 0, []int{1, 2})
 			if err != nil {
@@ -582,69 +581,30 @@ func TestDirectBuildParityMP4(t *testing.T) {
 			if !reflect.DeepEqual(directIdx, directMP4Idx) || !reflect.DeepEqual(directPrebuilt, directMP4Prebuilt) {
 				t.Fatal("BuildMultiAudioIndex and BuildMP4MultiAudioIndex diverged")
 			}
-
-			blob, err := indexer.BuildIndexBlob(r, size, 0, []int{1, 2}, mtimeNS)
-			if err != nil {
-				t.Fatalf("BuildIndexBlob(mp4): %v", err)
-			}
-			rtIdx, rtPrebuilt, err := cmaf.UnmarshalMultiAudioIndex(blob, size)
-			if err != nil {
-				t.Fatalf("UnmarshalMultiAudioIndex(mp4): %v", err)
-			}
-
-			if !reflect.DeepEqual(directIdx, rtIdx) {
-				t.Fatalf("MP4 direct MultiAudioIndex differs from round-tripped index:\ndirect=%+v\nroundtrip=%+v", directIdx, rtIdx)
-			}
-			if !reflect.DeepEqual(directPrebuilt, rtPrebuilt) {
-				t.Fatal("MP4 direct PrebuiltInits differs from round-tripped PrebuiltInits")
-			}
 			if directIdx.SourceFileSize() != size {
 				t.Fatalf("SourceFileSize() = %d, want %d", directIdx.SourceFileSize(), size)
 			}
-			if directIdx.MemoryBytes() != rtIdx.MemoryBytes() {
-				t.Fatalf("MemoryBytes() = %d, want %d", directIdx.MemoryBytes(), rtIdx.MemoryBytes())
+			if directIdx.MemoryBytes() <= 0 {
+				t.Fatalf("MemoryBytes() = %d, want > 0", directIdx.MemoryBytes())
+			}
+			if directPrebuilt == nil || len(directPrebuilt.Video) == 0 || len(directPrebuilt.Audios) != 2 {
+				t.Fatalf("unexpected MP4 PrebuiltInits: %+v", directPrebuilt)
 			}
 
-			// Verify marshaling directIdx + directPrebuilt produces byte-identical goby.idx.v2 blob.
-			reBlob, err := cmaf.MarshalMultiAudioIndex(directIdx, mtimeNS, cmaf.IndexEncodeOptions{
-				IncludePrebuiltInits: true,
-				PrebuiltInits:        directPrebuilt,
-			})
-			if err != nil {
-				t.Fatalf("MarshalMultiAudioIndex(direct mp4): %v", err)
-			}
-			if !bytes.Equal(reBlob, blob) {
-				t.Fatalf("marshaled direct MP4 blob differs from BuildIndexBlob (%d vs %d bytes)", len(reBlob), len(blob))
-			}
-
-			// Verify segment schedule and actual remuxed video + audio media segments are byte-identical.
+			// Verify segment schedule and actual remuxed video + audio media segments build cleanly.
 			segs := directIdx.Segments(4000)
-			if !reflect.DeepEqual(segs, rtIdx.Segments(4000)) || len(segs) == 0 {
-				t.Fatalf("Segments mismatch or empty (len=%d)", len(segs))
+			if len(segs) == 0 {
+				t.Fatal("Segments empty")
 			}
 			for _, segIdx := range []int{0, len(segs) / 2, len(segs) - 1} {
 				vDirect, err := directIdx.BuildVideoMediaSegment(r, uint32(segIdx+1), segs[segIdx])
-				if err != nil {
-					t.Fatalf("direct BuildVideoMediaSegment(%d): %v", segIdx, err)
-				}
-				vRT, err := rtIdx.BuildVideoMediaSegment(r, uint32(segIdx+1), segs[segIdx])
-				if err != nil {
-					t.Fatalf("rt BuildVideoMediaSegment(%d): %v", segIdx, err)
-				}
-				if !bytes.Equal(vDirect, vRT) {
-					t.Fatalf("video segment %d bytes differ between direct and round-trip", segIdx)
+				if err != nil || len(vDirect) == 0 {
+					t.Fatalf("direct BuildVideoMediaSegment(%d): err=%v len=%d", segIdx, err, len(vDirect))
 				}
 				for audioPos := range directIdx.AudioTracks {
 					aDirect, err := directIdx.BuildAudioMediaSegment(r, audioPos, uint32(segIdx+1), segs[segIdx])
-					if err != nil {
-						t.Fatalf("direct BuildAudioMediaSegment(track=%d, seg=%d): %v", audioPos, segIdx, err)
-					}
-					aRT, err := rtIdx.BuildAudioMediaSegment(r, audioPos, uint32(segIdx+1), segs[segIdx])
-					if err != nil {
-						t.Fatalf("rt BuildAudioMediaSegment(track=%d, seg=%d): %v", audioPos, segIdx, err)
-					}
-					if !bytes.Equal(aDirect, aRT) {
-						t.Fatalf("audio %d segment %d bytes differ between direct and round-trip", audioPos, segIdx)
+					if err != nil || len(aDirect) == 0 {
+						t.Fatalf("direct BuildAudioMediaSegment(track=%d, seg=%d): err=%v len=%d", audioPos, segIdx, err, len(aDirect))
 					}
 				}
 			}
@@ -653,12 +613,11 @@ func TestDirectBuildParityMP4(t *testing.T) {
 }
 
 func TestDirectBuildParityMKV(t *testing.T) {
-	// 250 clusters (> 4 KiB Section 2 to exercise deflate compression) with B-frame reorder,
-	// CMAF audio, non-CMAF TrueHD audio, and embedded UTF-8 subtitle track.
+	// 250 clusters with B-frame reorder, CMAF audio, non-CMAF TrueHD audio,
+	// and embedded UTF-8 subtitle track.
 	mkvData := buildRealSyntheticMKV(250)
 	r := bytes.NewReader(mkvData)
 	size := int64(len(mkvData))
-	const mtimeNS int64 = 1735689600_000000000
 
 	directIdx, directPrebuilt, err := indexer.BuildMultiAudioIndex(r, size, 0, []int{1, 2})
 	if err != nil {
@@ -671,22 +630,6 @@ func TestDirectBuildParityMKV(t *testing.T) {
 	if !reflect.DeepEqual(directIdx, directMKVIdx) || !reflect.DeepEqual(directPrebuilt, directMKVPrebuilt) {
 		t.Fatal("BuildMultiAudioIndex and BuildMKVMultiAudioIndex diverged")
 	}
-
-	blob, err := indexer.BuildIndexBlob(r, size, 0, []int{1, 2}, mtimeNS)
-	if err != nil {
-		t.Fatalf("BuildIndexBlob(mkv): %v", err)
-	}
-	rtIdx, rtPrebuilt, err := cmaf.UnmarshalMultiAudioIndex(blob, size)
-	if err != nil {
-		t.Fatalf("UnmarshalMultiAudioIndex(mkv): %v", err)
-	}
-
-	if !reflect.DeepEqual(directIdx, rtIdx) {
-		t.Fatalf("MKV direct MultiAudioIndex differs from round-tripped index:\ndirect=%+v\nroundtrip=%+v", directIdx, rtIdx)
-	}
-	if !reflect.DeepEqual(directPrebuilt, rtPrebuilt) {
-		t.Fatal("MKV direct PrebuiltInits differs from round-tripped PrebuiltInits")
-	}
 	if directIdx.GlobalMaxReorderDepth != 1 || directIdx.VideoReorderShift <= 0 {
 		t.Fatalf("expected MKV B-frame reorder detection, got depth=%d shift=%d", directIdx.GlobalMaxReorderDepth, directIdx.VideoReorderShift)
 	}
@@ -696,55 +639,30 @@ func TestDirectBuildParityMKV(t *testing.T) {
 	if len(directIdx.SubtitleTracks) != 1 || directIdx.SubtitleTracks[0].CodecID != "S_TEXT/UTF8" {
 		t.Fatalf("unexpected MKV subtitle tracks: %+v", directIdx.SubtitleTracks)
 	}
-	if !bytes.Equal(directIdx.MKVRawHeader(), rtIdx.MKVRawHeader()) {
-		t.Fatal("MKVRawHeader differs between direct and round-trip")
+	if !directIdx.HasMKVRawHeader() || len(directIdx.MKVRawHeader()) == 0 {
+		t.Fatal("expected non-empty MKVRawHeader")
 	}
-	if directIdx.MemoryBytes() != rtIdx.MemoryBytes() {
-		t.Fatalf("MemoryBytes() = %d, want %d", directIdx.MemoryBytes(), rtIdx.MemoryBytes())
-	}
-
-	reBlob, err := cmaf.MarshalMultiAudioIndex(directIdx, mtimeNS, cmaf.IndexEncodeOptions{
-		IncludePrebuiltInits: true,
-		PrebuiltInits:        directPrebuilt,
-	})
-	if err != nil {
-		t.Fatalf("MarshalMultiAudioIndex(direct mkv): %v", err)
-	}
-	if !bytes.Equal(reBlob, blob) {
-		t.Fatalf("marshaled direct MKV blob differs from BuildIndexBlob (%d vs %d bytes)", len(reBlob), len(blob))
+	if directIdx.MemoryBytes() <= 0 {
+		t.Fatalf("MemoryBytes() = %d, want > 0", directIdx.MemoryBytes())
 	}
 
 	segs := directIdx.Segments(4000)
-	if !reflect.DeepEqual(segs, rtIdx.Segments(4000)) || len(segs) == 0 {
-		t.Fatalf("MKV Segments mismatch or empty (len=%d)", len(segs))
+	if len(segs) == 0 {
+		t.Fatal("MKV Segments empty")
 	}
 	for _, segIdx := range []int{0, len(segs) / 2, len(segs) - 1} {
 		vDirect, err := directIdx.BuildVideoMediaSegment(r, uint32(segIdx+1), segs[segIdx])
-		if err != nil {
-			t.Fatalf("direct MKV BuildVideoMediaSegment(%d): %v", segIdx, err)
-		}
-		vRT, err := rtIdx.BuildVideoMediaSegment(r, uint32(segIdx+1), segs[segIdx])
-		if err != nil {
-			t.Fatalf("rt MKV BuildVideoMediaSegment(%d): %v", segIdx, err)
-		}
-		if !bytes.Equal(vDirect, vRT) {
-			t.Fatalf("MKV video segment %d bytes differ between direct and round-trip", segIdx)
+		if err != nil || len(vDirect) == 0 {
+			t.Fatalf("direct MKV BuildVideoMediaSegment(%d): err=%v len=%d", segIdx, err, len(vDirect))
 		}
 		aDirect, err := directIdx.BuildAudioMediaSegment(r, 0, uint32(segIdx+1), segs[segIdx])
-		if err != nil {
-			t.Fatalf("direct MKV BuildAudioMediaSegment(%d): %v", segIdx, err)
-		}
-		aRT, err := rtIdx.BuildAudioMediaSegment(r, 0, uint32(segIdx+1), segs[segIdx])
-		if err != nil {
-			t.Fatalf("rt MKV BuildAudioMediaSegment(%d): %v", segIdx, err)
-		}
-		if !bytes.Equal(aDirect, aRT) {
-			t.Fatalf("MKV audio segment %d bytes differ between direct and round-trip", segIdx)
+		if err != nil || len(aDirect) == 0 {
+			t.Fatalf("direct MKV BuildAudioMediaSegment(%d): err=%v len=%d", segIdx, err, len(aDirect))
 		}
 	}
 }
 
-// --- Cold L3 Indexing Benchmarks: Direct vs Binary Round-Trip ---
+// --- Cold L3 Direct Indexing Benchmarks ---
 
 func BenchmarkColdL3IndexMP4_Direct(b *testing.B) {
 	mp4Data := buildRealSyntheticMP4(12000, 1200, true)
@@ -762,26 +680,6 @@ func BenchmarkColdL3IndexMP4_Direct(b *testing.B) {
 	}
 }
 
-func BenchmarkColdL3IndexMP4_RoundTrip(b *testing.B) {
-	mp4Data := buildRealSyntheticMP4(12000, 1200, true)
-	r := bytes.NewReader(mp4Data)
-	size := int64(len(mp4Data))
-	audioIdxs := []int{1, 2}
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		raw, err := indexer.BuildIndexBlob(r, size, 0, audioIdxs, 1735689600_000000000)
-		if err != nil {
-			b.Fatalf("BuildIndexBlob: %v", err)
-		}
-		idx, prebuilt, err := cmaf.UnmarshalMultiAudioIndex(raw, size)
-		if err != nil || idx == nil || prebuilt == nil {
-			b.Fatalf("UnmarshalMultiAudioIndex: %v", err)
-		}
-	}
-}
-
 func BenchmarkColdL3IndexMKV_Direct(b *testing.B) {
 	mkvData := buildRealSyntheticMKV(500)
 	r := bytes.NewReader(mkvData)
@@ -794,26 +692,6 @@ func BenchmarkColdL3IndexMKV_Direct(b *testing.B) {
 		idx, prebuilt, err := indexer.BuildMultiAudioIndex(r, size, 0, audioIdxs)
 		if err != nil || idx == nil || prebuilt == nil {
 			b.Fatalf("BuildMultiAudioIndex: %v", err)
-		}
-	}
-}
-
-func BenchmarkColdL3IndexMKV_RoundTrip(b *testing.B) {
-	mkvData := buildRealSyntheticMKV(500)
-	r := bytes.NewReader(mkvData)
-	size := int64(len(mkvData))
-	audioIdxs := []int{1, 2}
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		raw, err := indexer.BuildIndexBlob(r, size, 0, audioIdxs, 1735689600_000000000)
-		if err != nil {
-			b.Fatalf("BuildIndexBlob: %v", err)
-		}
-		idx, prebuilt, err := cmaf.UnmarshalMultiAudioIndex(raw, size)
-		if err != nil || idx == nil || prebuilt == nil {
-			b.Fatalf("UnmarshalMultiAudioIndex: %v", err)
 		}
 	}
 }

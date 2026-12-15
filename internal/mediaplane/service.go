@@ -9,7 +9,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/moooyo/goby/internal/core/media"
@@ -197,25 +196,13 @@ func (s *Service) authorizeTranscodeProfile(claims ticket.Claims, profile string
 	return nil
 }
 
-// IndexStats captures precomputed goby.idx.v2 L2 index cache telemetry.
-type IndexStats struct {
-	BlobHits    uint64
-	BlobMisses  uint64
-	BlobCorrupt uint64
-}
-
-// ErrIndexBuilderUnavailable is returned by a MediaIndexBuilder when the
-// resident Rust helper pool is disabled or temporarily unavailable, allowing
-// mediaplane L3 fallback to index directly in Go.
+// ErrIndexBuilderUnavailable is returned by a MediaIndexBuilder when on-demand
+// container indexing is unavailable.
 var ErrIndexBuilderUnavailable = media.ErrIndexBuilderUnavailable
 
-// MediaIndexBuilder constructs a binary goby.idx.v2 index blob for an asset
+// MediaIndexBuilder constructs an in-memory CMAF container index on demand
 // (implemented in production by media.PureGoMediaIndexBuilder).
 type MediaIndexBuilder = media.MediaIndexBuilder
-
-// DirectMediaIndexBuilder optionally constructs in-memory CMAF indices without
-// a goby.idx.v2 marshal/unmarshal round-trip on the hot L3 miss path.
-type DirectMediaIndexBuilder = media.DirectMediaIndexBuilder
 
 // Config configures a protocol-neutral mediaplane Service.
 type Config struct {
@@ -240,7 +227,6 @@ type Config struct {
 	MediaInFlightMaxBytes           int64 // max concurrent in-flight remux/assembly media bytes (default 64 MiB)
 	GridDurationMS                  int64
 	IndexBuilder                    MediaIndexBuilder
-	OnIndexMiss                     func(ctx context.Context, asset AssetMeta, raw []byte)
 	Now                             func() time.Time
 }
 
@@ -271,13 +257,7 @@ type Service struct {
 	imaging             *imageService
 	fonts               *fontService
 	pgs                 *pgsStreamService
-
-	onIndexMiss      func(ctx context.Context, asset AssetMeta, raw []byte)
-	onIndexMissSem   chan struct{}
-	indexBuilder     MediaIndexBuilder
-	indexBlobHits    atomic.Uint64
-	indexBlobMisses  atomic.Uint64
-	indexBlobCorrupt atomic.Uint64
+	indexBuilder        MediaIndexBuilder
 }
 
 // NewService constructs a Service with bounded index caching, isolated image L2
@@ -350,15 +330,13 @@ func NewService(cfg Config) (*Service, error) {
 		mediaInFlight:  newMediaMemoryBudget(cfg.MediaInFlightMaxBytes),
 		imaging:        newImageService(defaultImageCacheEntries, defaultImageCacheBytes),
 		fonts:          newFontService(),
-		pgs:            newPGSStreamService(),
-		indexBuilder:   cfg.IndexBuilder,
-		onIndexMiss:    cfg.OnIndexMiss,
-		onIndexMissSem: make(chan struct{}, 4),
+		pgs:           newPGSStreamService(),
+		indexBuilder:  cfg.IndexBuilder,
 	}, nil
 }
 
-// SetMediaIndexBuilder attaches an external goby.idx.v2 builder (the resident
-// Rust goby-media-worker background pool in production) used on L2 index misses.
+// SetMediaIndexBuilder attaches the on-demand container index builder used on
+// in-memory index cache misses.
 func (s *Service) SetMediaIndexBuilder(b MediaIndexBuilder) {
 	if s == nil {
 		return
@@ -398,18 +376,6 @@ func (s *Service) newMKVReaderAt(ctx context.Context, backend storage.Backend, a
 		return nil
 	}
 	return s.blockCache.WrapReaderAt(ctx, asset.AssetID, asset.MediaRevision, asset.FileSize, backend, asset.RelPath)
-}
-
-// IndexStats returns cumulative precomputed goby.idx.v2 L2 index blob counters.
-func (s *Service) IndexStats() IndexStats {
-	if s == nil {
-		return IndexStats{}
-	}
-	return IndexStats{
-		BlobHits:    s.indexBlobHits.Load(),
-		BlobMisses:  s.indexBlobMisses.Load(),
-		BlobCorrupt: s.indexBlobCorrupt.Load(),
-	}
 }
 
 // LookupTranscodeSpec statelessly reconstructs the structured TranscodeSpec

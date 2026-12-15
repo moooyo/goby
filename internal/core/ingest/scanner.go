@@ -28,7 +28,7 @@ const (
 	prioritySeasonMetadataImport int16 = 75
 	priorityMetadataImport       int16 = 80
 	prioritySubtitleExtract      int16 = 120
-	priorityBuildMediaIndex      int16 = 130
+	priorityProbeMedia           int16 = 130
 )
 
 // ExistingAsset captures the persisted file metadata needed for O(1) skip
@@ -281,8 +281,6 @@ type MetadataImportPayload struct {
 
 // SubtitleExtractPayload is the job payload enqueued for jobs.KindSubtitleExtract.
 type SubtitleExtractPayload struct {
-	RequiredAttachments   []string `json:"required_attachments,omitempty"`
-	RestoreRequired       bool     `json:"restore_required,omitempty"`
 	LibraryID             int64    `json:"library_id"`
 	ItemID                int64    `json:"item_id,omitempty"`
 	AssetID               int64    `json:"asset_id,omitempty"`
@@ -292,13 +290,12 @@ type SubtitleExtractPayload struct {
 	SidecarSubtitles      []string `json:"sidecar_subtitles,omitempty"`
 }
 
-// BuildMediaIndexPayload is the job payload enqueued for jobs.KindBuildMediaIndex.
-type BuildMediaIndexPayload struct {
-	RestoreRequired bool   `json:"restore_required,omitempty"`
-	LibraryID       int64  `json:"library_id"`
-	AssetID         int64  `json:"asset_id"`
-	RelPath         string `json:"rel_path"`
-	MediaRevision   int32  `json:"media_revision"`
+// ProbeMediaPayload is the job payload enqueued for jobs.KindProbeMedia.
+type ProbeMediaPayload struct {
+	LibraryID     int64  `json:"library_id"`
+	AssetID       int64  `json:"asset_id"`
+	RelPath       string `json:"rel_path"`
+	MediaRevision int32  `json:"media_revision"`
 }
 
 // ScannerConfig tunes worker concurrency, transaction batch size, and Walk pagination.

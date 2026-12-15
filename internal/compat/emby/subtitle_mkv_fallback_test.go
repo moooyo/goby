@@ -24,22 +24,20 @@ type testGoMediaIndexBuilder struct{}
 
 var _ mediaplane.MediaIndexBuilder = testGoMediaIndexBuilder{}
 
-func (testGoMediaIndexBuilder) BuildMediaIndex(
+func (testGoMediaIndexBuilder) BuildDirectMediaIndex(
 	ctx context.Context,
 	backend storage.Backend,
 	relPath string,
-	sourceMtimeNS int64,
 	videoIdx int,
 	audioIdxs []int,
-) ([]byte, error) {
+) (*cmaf.MultiAudioIndex, *cmaf.PrebuiltInits, error) {
 	ra, size, err := backend.OpenReaderAt(ctx, relPath)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer func() { _ = ra.Close() }()
 
-	opts := cmaftest.IndexEncodeOptions{IncludePrebuiltInits: true}
-	return cmaftest.BuildRegisteredIndexBlob(ra, size, videoIdx, audioIdxs, sourceMtimeNS, opts)
+	return cmaftest.BuildRegisteredDirectIndex(ra, size, videoIdx, audioIdxs)
 }
 
 func buildMinimalSubtitleMKV(t *testing.T) []byte {

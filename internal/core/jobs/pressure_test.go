@@ -28,7 +28,7 @@ func TestPlaybackPressureLimitsClaimsBeforeLeaseAndRecovers(t *testing.T) {
 	}})
 	entered := make(chan string, 4)
 	finish := make(chan struct{})
-	for _, kind := range []string{KindLibraryScan, KindSubtitleExtract, KindMediaAnalysis, KindBuildMediaIndex} {
+	for _, kind := range []string{KindLibraryScan, KindSubtitleExtract, KindMediaAnalysis, KindProbeMedia} {
 		r.Register(kind, func(ctx context.Context, j Job) error {
 			entered <- j.Kind
 			select {

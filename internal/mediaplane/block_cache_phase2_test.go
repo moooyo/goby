@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/moooyo/goby/internal/kernel/cmaf/cmaftest"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/segcache"
 	"github.com/moooyo/goby/internal/platform/storage"
@@ -723,7 +724,7 @@ func TestServiceMediaInFlightMemoryBudgetRemuxFallbackAndPressure(t *testing.T) 
 		Signer:                signer,
 		Segments:              ring,
 		MediaInFlightMaxBytes: 1 << 20, // 1 MiB strict in-flight remux memory budget
-		IndexBuilder:          &staticIndexBuilder{blobs: map[string][]byte{"movies/budget.mp4": idxBlob}},
+		IndexBuilder:          &staticIndexBuilder{blobs: map[string]*cmaftest.BuiltIndex{"movies/budget.mp4": idxBlob}},
 		Assets: &mapAssetResolver{
 			backend: backend,
 			assets: map[int64]AssetMeta{

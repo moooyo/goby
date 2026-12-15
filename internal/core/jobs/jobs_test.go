@@ -687,7 +687,7 @@ func TestRunnerPermanentErrorSkipsRetries(t *testing.T) {
 		FallbackInterval: 10 * time.Millisecond,
 		RetryBaseDelay:   10 * time.Millisecond,
 	})
-	r.Register(KindBuildMediaIndex, func(_ context.Context, _ Job) error {
+	r.Register(KindProbeMedia, func(_ context.Context, _ Job) error {
 		attempts.Add(1)
 		select {
 		case doneCh <- struct{}{}:
@@ -699,7 +699,7 @@ func TestRunnerPermanentErrorSkipsRetries(t *testing.T) {
 	defer r.Stop()
 
 	id, ok, err := r.Enqueue(ctx, EnqueueRequest{
-		Kind:        KindBuildMediaIndex,
+		Kind:        KindProbeMedia,
 		ResourceKey: "asset:corrupt",
 		MaxAttempts: 5,
 	})
@@ -719,7 +719,7 @@ func TestRunnerPermanentErrorSkipsRetries(t *testing.T) {
 	if got := attempts.Load(); got != 1 {
 		t.Fatalf("permanent-error job ran %d times, want exactly 1", got)
 	}
-	failed, err := q.ListRecent(ctx, 10, StateFailed, KindBuildMediaIndex)
+	failed, err := q.ListRecent(ctx, 10, StateFailed, KindProbeMedia)
 	if err != nil || len(failed) != 1 || failed[0].ID != id {
 		t.Fatalf("expected job %d in StateFailed, got %+v err=%v", id, failed, err)
 	}
@@ -894,7 +894,7 @@ func TestEnqueueBatchExecDedupDefaultsChunkingAndErrors(t *testing.T) {
 	}
 
 	// Non-empty batch with nil execer fails fast.
-	if _, err := enqueueBatchExec(ctx, nil, []EnqueueRequest{{Kind: KindBuildMediaIndex, ResourceKey: "asset:1:rev:1"}}); err == nil {
+	if _, err := enqueueBatchExec(ctx, nil, []EnqueueRequest{{Kind: KindProbeMedia, ResourceKey: "asset:1:rev:1"}}); err == nil {
 		t.Fatal("expected error for nil execer")
 	}
 
@@ -902,15 +902,15 @@ func TestEnqueueBatchExecDedupDefaultsChunkingAndErrors(t *testing.T) {
 	if _, err := prepareEnqueueBatchColumns([]EnqueueRequest{{Kind: "", ResourceKey: "k"}}); err == nil {
 		t.Fatal("expected error for missing kind")
 	}
-	if _, err := prepareEnqueueBatchColumns([]EnqueueRequest{{Kind: KindBuildMediaIndex, ResourceKey: ""}}); err == nil {
+	if _, err := prepareEnqueueBatchColumns([]EnqueueRequest{{Kind: KindProbeMedia, ResourceKey: ""}}); err == nil {
 		t.Fatal("expected error for missing resource_key")
 	}
 
 	// Deduplicates duplicate (kind, resource_key) within the same batch and normalizes defaults.
 	ts := time.Date(2026, 12, 14, 12, 0, 0, 0, time.FixedZone("UTC+8", 8*3600))
 	cols, err := prepareEnqueueBatchColumns([]EnqueueRequest{
-		{Kind: KindBuildMediaIndex, ResourceKey: "asset:1:rev:1", Payload: map[string]int{"v": 1}, RunAfter: ts},
-		{Kind: KindBuildMediaIndex, ResourceKey: "asset:1:rev:1", Priority: 10, Payload: map[string]int{"v": 2}},
+		{Kind: KindProbeMedia, ResourceKey: "asset:1:rev:1", Payload: map[string]int{"v": 1}, RunAfter: ts},
+		{Kind: KindProbeMedia, ResourceKey: "asset:1:rev:1", Priority: 10, Payload: map[string]int{"v": 2}},
 		{Kind: KindSubtitleExtract, ResourceKey: "asset:1:rev:1", Priority: 120, MaxAttempts: 3},
 	})
 	if err != nil {
@@ -930,7 +930,7 @@ func TestEnqueueBatchExecDedupDefaultsChunkingAndErrors(t *testing.T) {
 	totalReqs := maxEnqueueBatchRows + 7
 	big := make([]EnqueueRequest, totalReqs)
 	for i := range big {
-		big[i] = EnqueueRequest{Kind: KindBuildMediaIndex, ResourceKey: fmt.Sprintf("asset:%d:rev:1", i+1)}
+		big[i] = EnqueueRequest{Kind: KindProbeMedia, ResourceKey: fmt.Sprintf("asset:%d:rev:1", i+1)}
 	}
 	execer := &stubPGExecer{}
 	inserted, err := enqueueBatchExec(ctx, execer, big)

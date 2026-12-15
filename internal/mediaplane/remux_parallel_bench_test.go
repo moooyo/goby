@@ -6,7 +6,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/moooyo/goby/internal/kernel/cmaf"
+	"github.com/moooyo/goby/internal/kernel/cmaf/cmaftest"
 	"github.com/moooyo/goby/internal/platform/segcache"
 )
 
@@ -21,8 +21,8 @@ func (*remuxSink) WriteHeader(int)       {}
 // Each request produces its own cold segment from the same synthetic input.
 // This times muxing and cache publication, not network writes or source I/O.
 func BenchmarkParallelRemuxAdmission(b *testing.B) {
-	ra, raw, duration := buildVirtualMP4Asset(b, []int{64}, []uint32{32 << 10}, []int64{4000})
-	idx, init, err := cmaf.UnmarshalMultiAudioIndex(raw, ra.fileSize)
+	ra, built, duration := buildVirtualMP4Asset(b, []int{64}, []uint32{32 << 10}, []int64{4000})
+	idx, init, err := cmaftest.BuildDirectIndex(built)
 	if err != nil {
 		b.Fatal(err)
 	}

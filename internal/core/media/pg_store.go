@@ -455,8 +455,7 @@ func (r *PGAssetResolver) resolveMeta(ctx context.Context, assetID int64, direct
 		batch.Queue(`
 			SELECT
 				ma.id, COALESCE(mv.item_id, ps_mv.item_id, 0), ma.library_id, ma.rel_path, ma.file_size, ma.mtime_ns,
-				ma.container, ma.duration_ms, ma.media_revision, ma.probe_source,
-				ma.index_blob_key, ma.index_version, l.storage_uri
+				ma.container, ma.duration_ms, ma.media_revision, ma.probe_source, l.storage_uri
 			FROM media_assets ma
 			LEFT JOIN media_versions mv ON mv.id = ma.version_id
 			LEFT JOIN LATERAL (
@@ -501,8 +500,6 @@ func (r *PGAssetResolver) resolveMeta(ctx context.Context, assetID int64, direct
 			&meta.DurationMS,
 			&meta.MediaRevision,
 			&meta.ProbeSource,
-			&meta.IndexBlobKey,
-			&meta.IndexVersion,
 			&meta.StorageURI,
 		)
 		if err != nil {
@@ -836,32 +833,6 @@ func (s *PGExternalSubtitleStore) SetEmbeddedSubtitleBlob(ctx context.Context, a
 		SET blob_key = $3
 		WHERE asset_id = $1 AND stream_index = $2 AND kind = 'subtitle' AND is_external = FALSE
 	`, assetID, streamIndex, blobKey)
-	return err
-}
-
-// PGMediaIndexStore persists precomputed goby.idx.v2 blob keys on media_assets.
-type PGMediaIndexStore struct {
-	pool *pgxpool.Pool
-}
-
-// NewPGMediaIndexStore constructs a PGMediaIndexStore backed by pool.
-func NewPGMediaIndexStore(pool *pgxpool.Pool) *PGMediaIndexStore {
-	return &PGMediaIndexStore{pool: pool}
-}
-
-var _ MediaIndexStore = (*PGMediaIndexStore)(nil)
-
-func (s *PGMediaIndexStore) SetMediaIndexBlob(ctx context.Context, assetID int64, mediaRev int32, blobKey string, indexVersion int16) error {
-	if s == nil || s.pool == nil || assetID <= 0 || strings.TrimSpace(blobKey) == "" {
-		return nil
-	}
-	_, err := s.pool.Exec(ctx, `
-		UPDATE media_assets
-		SET index_blob_key = $3,
-		    index_version  = $4,
-		    updated_at     = now()
-		WHERE id = $1 AND media_revision = $2
-	`, assetID, mediaRev, blobKey, indexVersion)
 	return err
 }
 

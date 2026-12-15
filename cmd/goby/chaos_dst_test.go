@@ -172,50 +172,32 @@ func (r *chaosProgressiveChunkRunner) RunStreamFrames(
 	return nil
 }
 
-type chaosRecordingJobQueue struct {
-	*jobs.PGQueue
-	indexMissJobs atomic.Int64
-}
-
-func (q *chaosRecordingJobQueue) Enqueue(ctx context.Context, req jobs.EnqueueRequest) (int64, bool, error) {
-	if req.Kind == jobs.KindBuildMediaIndex {
-		q.indexMissJobs.Add(1)
-	}
-	return q.PGQueue.Enqueue(ctx, req)
-}
-
-func TestChaosDST_CorruptIndexFallbackAndConcurrentRevocations(t *testing.T) {
+func TestChaosDST_OnDemandRemuxAndConcurrentRevocations(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	// Shared storage with valid synthetic MP4 + BlobStore containing a CORRUPT goby.idx.v1 blob!
+	// Shared storage with valid synthetic MP4 indexed directly on demand.
 	mp4Bytes := buildSyntheticAVMP4()
 	memStorage := storage.NewMemoryBackend()
-	if err := memStorage.Put("movies/corrupt_idx.mp4", mp4Bytes, 1735689600_000000000, "video/mp4"); err != nil {
+	if err := memStorage.Put("movies/on_demand_idx.mp4", mp4Bytes, 1735689600_000000000, "video/mp4"); err != nil {
 		t.Fatalf("memStorage.Put: %v", err)
 	}
 	blobStore := blob.NewMemoryStore()
-	corruptKey, _, err := blobStore.Put(ctx, bytes.NewReader([]byte("GBIX\x01\x00corrupt-index-payload-chaos-dst")))
-	if err != nil {
-		t.Fatalf("blobStore.Put: %v", err)
-	}
 
-	const corruptAssetID int64 = 8801
+	const assetID int64 = 8801
 	resolver := &staticAssetResolver{
 		backend: memStorage,
 		assets: map[int64]mediaplane.AssetMeta{
-			corruptAssetID: {
-				AssetID:       corruptAssetID,
+			assetID: {
+				AssetID:       assetID,
 				ItemID:        8801,
 				LibraryID:     1,
-				RelPath:       "movies/corrupt_idx.mp4",
+				RelPath:       "movies/on_demand_idx.mp4",
 				FileSize:      int64(len(mp4Bytes)),
 				MtimeNS:       1735689600_000000000,
 				Container:     "mp4",
 				DurationMS:    4000,
 				MediaRevision: 1,
-				IndexBlobKey:  corruptKey,
-				IndexVersion:  1,
 				Video:         &mediaplane.VideoTrackMeta{Index: 0, Codec: "h264", Width: 1280, Height: 720},
 				AudioTracks:   []mediaplane.TrackMeta{{Index: 1, Codec: "aac", Language: "eng", Channels: 2, IsDefault: true}},
 			},
@@ -228,7 +210,7 @@ func TestChaosDST_CorruptIndexFallbackAndConcurrentRevocations(t *testing.T) {
 	}
 	idRepo := identity.NewPGRepository(pool)
 	psStore := playstate.NewPGStore(pool)
-	jobQueue := &chaosRecordingJobQueue{PGQueue: jobs.NewPGQueue(pool)}
+	jobQueue := jobs.NewPGQueue(pool)
 
 	node, err := NewNode(Config{
 		NodeID:        "chaos-node",
@@ -288,7 +270,7 @@ func TestChaosDST_CorruptIndexFallbackAndConcurrentRevocations(t *testing.T) {
 		tok, _, err := node.MediaPlane().MintAssetTicket(ticket.Claims{
 			UserID:        u.ID,
 			SessionID:     principal.SessionID,
-			AssetID:       corruptAssetID,
+			AssetID:       assetID,
 			MediaRevision: 1,
 			PolicyVersion: u.PolicyVersion,
 		}, 5*time.Minute)
@@ -312,7 +294,7 @@ func TestChaosDST_CorruptIndexFallbackAndConcurrentRevocations(t *testing.T) {
 		pbWG.Add(1)
 		go func() {
 			defer pbWG.Done()
-			u := fmt.Sprintf("%s/media/v1/assets/%d/%s?%s=%s", srv.URL, corruptAssetID, rel, ticket.QueryParam, activeTok)
+			u := fmt.Sprintf("%s/media/v1/assets/%d/%s?%s=%s", srv.URL, assetID, rel, ticket.QueryParam, activeTok)
 			resp, err := httpClient.Get(u)
 			if err != nil {
 				pbErrs <- fmt.Errorf("GET %s: %w", u, err)
@@ -346,13 +328,6 @@ func TestChaosDST_CorruptIndexFallbackAndConcurrentRevocations(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if gotCorrupt := node.MediaPlane().IndexStats().BlobCorrupt; gotCorrupt < 1 {
-		t.Fatalf("node IndexStats.BlobCorrupt = %d, want >= 1", gotCorrupt)
-	}
-	waitUntil(t, 3*time.Second, func() bool {
-		return jobQueue.indexMissJobs.Load() >= 1
-	})
-
 	// 2. Concurrent session revocations + critical Stopped playstate writes.
 	var chaosWG sync.WaitGroup
 	chaosErrs := make(chan error, 32)
@@ -381,7 +356,7 @@ func TestChaosDST_CorruptIndexFallbackAndConcurrentRevocations(t *testing.T) {
 				AuthSessionID:     sessID,
 				UserID:            userID,
 				ItemID:            itemID,
-				AssetID:           corruptAssetID,
+				AssetID:           assetID,
 				LogicalDurationMS: 100_000,
 				Tier:              "cmaf_remux",
 				Now:               baseTS,
@@ -397,7 +372,7 @@ func TestChaosDST_CorruptIndexFallbackAndConcurrentRevocations(t *testing.T) {
 					AuthSessionID: sessID,
 					UserID:        userID,
 					ItemID:        itemID,
-					AssetID:       corruptAssetID,
+					AssetID:       assetID,
 					Tier:          "cmaf_remux",
 					EventSeq:      int64(step + 1),
 					PositionMS:    int64((step + 1) * 10_000),
@@ -414,7 +389,7 @@ func TestChaosDST_CorruptIndexFallbackAndConcurrentRevocations(t *testing.T) {
 				AuthSessionID:     sessID,
 				UserID:            userID,
 				ItemID:            itemID,
-				AssetID:           corruptAssetID,
+				AssetID:           assetID,
 				LogicalDurationMS: 100_000,
 				EventSeq:          6,
 				PositionMS:        95_000,
@@ -440,7 +415,7 @@ func TestChaosDST_CorruptIndexFallbackAndConcurrentRevocations(t *testing.T) {
 	// Every revoked session ticket (0..5) MUST be rejected immediately.
 	for i, s := range sessions {
 		req := httptest.NewRequest(http.MethodGet,
-			fmt.Sprintf("/media/v1/assets/%d/remux/master.m3u8?%s=%s", corruptAssetID, ticket.QueryParam, s.ticketTok),
+			fmt.Sprintf("/media/v1/assets/%d/remux/master.m3u8?%s=%s", assetID, ticket.QueryParam, s.ticketTok),
 			nil)
 		if _, err := node.MediaPlane().AuthorizeRequest(req); !errors.Is(err, mediaplane.ErrTicketRevoked) {
 			t.Fatalf("node accepted revoked session[%d]: err=%v, want ErrTicketRevoked", i, err)

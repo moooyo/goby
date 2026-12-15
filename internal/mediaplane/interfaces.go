@@ -32,9 +32,8 @@ var (
 	ErrInvalidSegment    = errors.New("mediaplane: invalid segment")
 	ErrPoolExhausted     = errors.New("mediaplane: transcode pool exhausted")
 	ErrNoTranscoder      = errors.New("mediaplane: transcode provider unavailable")
-	ErrRequestPreempted  = errors.New("mediaplane: request preempted")
-	ErrStreamIdle        = errors.New("mediaplane: stream idle timeout")
-	ErrWorkerUnavailable = errors.New("mediaplane: no matching worker available")
+	ErrRequestPreempted = errors.New("mediaplane: request preempted")
+	ErrStreamIdle       = errors.New("mediaplane: stream idle timeout")
 )
 
 // Canonical pure media asset metadata types aliased from internal/core/media so
@@ -63,27 +62,6 @@ type TranscodeSpec struct {
 	ToneMapSDR       bool
 	SelectedAudioIdx int
 	BurnSubtitleIdx  int // -1 if no burn-in
-}
-
-// InternalTranscodeParams carries compact, zero-media-byte parameters forwarded
-// between homogeneous goby nodes to execute a segment transcode locally on the
-// stream's consistent-hash Compute Owner.
-type InternalTranscodeParams struct {
-	SessionID     int64
-	UserID        int64
-	PolicyVersion int32
-	AuthGen       int64
-	AssetID       int64
-	MediaRevision int32
-	ProfileHash   string
-	Track         string
-	AudioTrackIdx int
-	SegmentIndex  int
-	GridMS        int64
-	StartMS       int64
-	DurationMS    int64
-	Mode          string
-	Spec          *TranscodeSpec
 }
 
 // TranscodeRequest describes one on-demand Tier 2 (audio_cmaf) or Tier 3
@@ -169,11 +147,4 @@ type requestPreemptedError interface {
 type streamIdleError interface {
 	error
 	StreamIdle() bool
-}
-
-// workerUnavailableError allows decoupled compute providers to signal that no
-// matching remote worker is currently available.
-type workerUnavailableError interface {
-	error
-	WorkerUnavailable() bool
 }

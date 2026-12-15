@@ -1,6 +1,6 @@
 // Package cmaf provides a pure Go standard-library CMAF/fMP4 demuxer (MP4/MOV
-// and Matroska/WebM), muxer, index codec, and multi-track demuxer.
-// Live fMP4 timing/alignment runs in Rust (cmd/goby-media-worker/src/mediaframe.rs)
+// and Matroska/WebM), muxer, and multi-track demuxer.
+// Live fMP4 timing/alignment runs in Rust (cmd/goby-media-worker)
 // and HLS v7 CMAF manifest generation lives in internal/kernel/cmaf/hls.
 package cmaf
 
@@ -558,4 +558,15 @@ func nsToMS(ns int64) int64 {
 		return (ns + 500_000) / 1_000_000
 	}
 	return (ns - 500_000) / 1_000_000
+}
+
+// ErrInvalidIndex is returned when an indexed container fails bounds or
+// source-file-size consistency verification.
+var ErrInvalidIndex = errors.New("cmaf: invalid media index")
+
+// PrebuiltInits holds pre-muxed single-track CMAF init.mp4 byte slices
+// built alongside an in-memory MultiAudioIndex for zero-compute serving.
+type PrebuiltInits struct {
+	Video  []byte
+	Audios [][]byte
 }

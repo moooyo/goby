@@ -81,8 +81,6 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 		"CREATE UNIQUE INDEX IF NOT EXISTS media_versions_item_label_uidx",
 		"version_id     BIGINT REFERENCES media_versions(id) ON DELETE SET NULL",
 		"sidecar_digest TEXT NOT NULL DEFAULT ''",
-		"index_blob_key TEXT NOT NULL DEFAULT ''",
-		"index_version  SMALLINT NOT NULL DEFAULT 0",
 		"CREATE INDEX IF NOT EXISTS media_assets_version_active_idx",
 		"CREATE INDEX IF NOT EXISTS media_assets_orphan_gc_idx",
 		"CREATE INDEX IF NOT EXISTS playable_segments_asset_idx",

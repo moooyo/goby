@@ -40,8 +40,6 @@ type AssetMeta struct {
 	DurationMS    int64
 	MediaRevision int32
 	ProbeSource   string
-	IndexBlobKey  string
-	IndexVersion  int16
 	ContentType   string
 	Video         *VideoTrackMeta
 	AudioTracks   []TrackMeta
@@ -109,25 +107,10 @@ type AssetResolver interface {
 	ResolveAsset(ctx context.Context, assetID int64) (AssetMeta, storage.Backend, error)
 }
 
-// MediaIndexBuilder constructs a binary goby.idx.v2 index blob for an asset
-// (implemented in production by PureGoMediaIndexBuilder).
+// MediaIndexBuilder parses an MP4/MOV or MKV/WebM container on demand into an
+// in-memory *cmaf.MultiAudioIndex and *cmaf.PrebuiltInits (implemented in
+// production by PureGoMediaIndexBuilder).
 type MediaIndexBuilder interface {
-	BuildMediaIndex(
-		ctx context.Context,
-		backend storage.Backend,
-		relPath string,
-		sourceMtimeNS int64,
-		videoIdx int,
-		audioIdxs []int,
-	) ([]byte, error)
-}
-
-// DirectMediaIndexBuilder is optionally implemented by in-process
-// MediaIndexBuilder implementations to return a ready-to-use in-memory
-// *cmaf.MultiAudioIndex and *cmaf.PrebuiltInits directly on the hot L3 miss
-// path without a goby.idx.v2 binary marshal/unmarshal round-trip.
-type DirectMediaIndexBuilder interface {
-	MediaIndexBuilder
 	BuildDirectMediaIndex(
 		ctx context.Context,
 		backend storage.Backend,
@@ -135,11 +118,6 @@ type DirectMediaIndexBuilder interface {
 		videoIdx int,
 		audioIdxs []int,
 	) (*cmaf.MultiAudioIndex, *cmaf.PrebuiltInits, error)
-	MarshalMediaIndex(
-		idx *cmaf.MultiAudioIndex,
-		prebuilt *cmaf.PrebuiltInits,
-		sourceMtimeNS int64,
-	) ([]byte, error)
 }
 
 // LibraryTargetResolver resolves a library ID into its read-only ingest scan target.
@@ -189,11 +167,6 @@ type MediaMarkerStore interface {
 // AutoMarkerStore optionally persists automatically detected intro/credits markers.
 type AutoMarkerStore interface {
 	UpsertAutoDetectedMarkers(ctx context.Context, assetID int64, markers []DetectedMarker) error
-}
-
-// MediaIndexStore persists precomputed goby.idx.v2 blob keys on media_assets.
-type MediaIndexStore interface {
-	SetMediaIndexBlob(ctx context.Context, assetID int64, mediaRev int32, blobKey string, indexVersion int16) error
 }
 
 // AssetItemIDResolver optionally resolves a media_assets.id to its owning catalog item_id.

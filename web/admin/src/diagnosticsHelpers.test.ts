@@ -193,7 +193,7 @@ function makeDiagEntry(overrides: Partial<MediaDiagnosticEntry> = {}): MediaDiag
 function makeJob(overrides: Partial<BackgroundJob> = {}): BackgroundJob {
   return {
     id: 1,
-    kind: 'build_media_index',
+    kind: 'probe_media',
     resource_key: 'asset:500:rev:1',
     priority: 50,
     state: 'failed',
@@ -282,7 +282,7 @@ test('truncateErrorPreview and resolveProbeFailureDetail handle both job errors 
   const entry = makeDiagEntry({ asset_id: 500, rel_path: 'Movies/Corrupt.mkv' });
   const withJob = resolveProbeFailureDetail(entry, {
     jobId: 88,
-    kind: 'build_media_index',
+    kind: 'probe_media',
     error: 'ffmpeg stderr: invalid data found when processing input\nfull trace',
     attempts: 3,
     maxAttempts: 3,
