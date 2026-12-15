@@ -23,18 +23,24 @@ import (
 // a confined *os.File), http.ServeContent receives *os.File directly so net/http
 // preserves kernel sendfile(2) zero-copy for both full and bounded HTTP 206 ranges.
 func (s *Service) ServeDirect(ctx context.Context, w http.ResponseWriter, r *http.Request, assetID int64) error {
-	return s.serveOriginal(ctx, w, r, assetID, ticket.Claims{}, false)
+	claims, _ := requestClaimsFromContext(ctx)
+	return s.serveOriginal(ctx, w, r, assetID, claims, false)
 }
 
 // ServeDownload serves the original asset bytes as an RFC 5987 attachment with
 // zero-copy HTTP Range / sendfile(2) support.
 func (s *Service) ServeDownload(ctx context.Context, w http.ResponseWriter, r *http.Request, assetID int64) error {
-	return s.serveOriginal(ctx, w, r, assetID, ticket.Claims{}, true)
+	claims, _ := requestClaimsFromContext(ctx)
+	return s.serveOriginal(ctx, w, r, assetID, claims, true)
 }
 
 type directResolver interface {
 	storage.BackendOpener
 	ResolveDirectMeta(context.Context, int64) (AssetMeta, error)
+}
+
+type libraryBackendResolver interface {
+	BackendForLibrary(ctx context.Context, libraryID int64) (storage.Backend, error)
 }
 
 // Share only overlapping remote size probes. The backend instance is part of
@@ -60,9 +66,10 @@ func (s *Service) originSize(ctx context.Context, backend storage.Backend, asset
 	}
 }
 
-// Direct and download routes use the same snapshot for revision validation,
-// file name, storage location and response headers. Resolve after admission:
-// a waiting range must not reuse a revision checked before queueing.
+// Direct and download routes serve directly from signed ticket route claims when
+// available and the resolver supports O(1) BackendForLibrary, avoiding any
+// per-Range-request AssetResolver or database lookup. Legacy tickets without
+// embedded route facts fall back to resolving a fresh snapshot after admission.
 func (s *Service) serveOriginal(ctx context.Context, w http.ResponseWriter, r *http.Request, assetID int64, claims ticket.Claims, download bool) error {
 	if assetID <= 0 {
 		return ErrInvalidRequest
@@ -70,38 +77,51 @@ func (s *Service) serveOriginal(ctx context.Context, w http.ResponseWriter, r *h
 	var asset AssetMeta
 	var backend storage.Backend
 	var err error
-	resolver, projected := s.assets.(directResolver)
-	if projected {
-		asset, err = resolver.ResolveDirectMeta(ctx, assetID)
-	} else {
-		asset, backend, err = s.resolveAsset(ctx, assetID)
-	}
-	if err != nil {
-		return err
-	}
-	if asset.RelPath == "" || asset.AssetID != assetID {
-		return ErrAssetNotFound
-	}
-	if err := validateTicketAssetRevision(claims, asset); err != nil {
-		return err
-	}
-	if projected {
-		backend, err = resolver.BackendForURI(asset.StorageURI)
+	if libResolver, ok := s.assets.(libraryBackendResolver); ok && claims.HasDirectRoute(assetID) {
+		cleanRel, cleanErr := storage.CleanRelPath(claims.RelPath)
+		if cleanErr != nil {
+			return mapStorageError(cleanErr)
+		}
+		backend, err = libResolver.BackendForLibrary(ctx, claims.LibraryID)
 		if err != nil {
 			return mapStorageError(err)
 		}
 		if backend == nil {
 			return ErrAssetNotFound
 		}
-	}
-	if download {
-		name := path.Base(asset.RelPath)
-		if name == "" || name == "." || name == "/" {
-			name = fmt.Sprintf("media-%d", assetID)
+		asset = AssetMeta{
+			AssetID:       claims.AssetID,
+			LibraryID:     claims.LibraryID,
+			RelPath:       cleanRel,
+			FileSize:      claims.FileSize,
+			Container:     claims.Container,
+			MediaRevision: claims.MediaRevision,
 		}
-		w.Header().Set("Content-Disposition", formatAttachmentDisposition(name))
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("Cache-Control", "private, no-store")
+	} else {
+		resolver, projected := s.assets.(directResolver)
+		if projected {
+			asset, err = resolver.ResolveDirectMeta(ctx, assetID)
+		} else {
+			asset, backend, err = s.resolveAsset(ctx, assetID)
+		}
+		if err != nil {
+			return err
+		}
+		if asset.RelPath == "" || asset.AssetID != assetID {
+			return ErrAssetNotFound
+		}
+		if err := validateTicketAssetRevision(claims, asset); err != nil {
+			return err
+		}
+		if projected {
+			backend, err = resolver.BackendForURI(asset.StorageURI)
+			if err != nil {
+				return mapStorageError(err)
+			}
+			if backend == nil {
+				return ErrAssetNotFound
+			}
+		}
 	}
 
 	var (
@@ -138,11 +158,25 @@ func (s *Service) serveOriginal(ctx context.Context, w http.ResponseWriter, r *h
 	}
 	defer func() { _ = closer.Close() }()
 
+	if download {
+		name := path.Base(asset.RelPath)
+		if name == "" || name == "." || name == "/" {
+			name = fmt.Sprintf("media-%d", assetID)
+		}
+		w.Header().Set("Content-Disposition", formatAttachmentDisposition(name))
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Cache-Control", "private, no-store")
+	}
+
 	if ct := resolveAssetContentType(asset); ct != "" {
 		w.Header().Set("Content-Type", ct)
 	}
 	w.Header().Set("Accept-Ranges", "bytes")
-	w.Header().Set("ETag", fmt.Sprintf("\"a%d-r%d-%x\"", asset.AssetID, asset.MediaRevision, size))
+	etag := ticket.DirectETag(asset.AssetID, asset.MediaRevision, size)
+	if isQuotedETag(claims.ETag) && (claims.FileSize <= 0 || claims.FileSize == size) {
+		etag = claims.ETag
+	}
+	w.Header().Set("ETag", etag)
 
 	var modTime time.Time
 	if asset.MtimeNS > 0 {
@@ -151,6 +185,13 @@ func (s *Service) serveOriginal(ctx context.Context, w http.ResponseWriter, r *h
 	name := path.Base(asset.RelPath)
 	http.ServeContent(w, r, name, modTime, rs)
 	return nil
+}
+
+func isQuotedETag(v string) bool {
+	if strings.HasPrefix(v, "W/") {
+		v = v[2:]
+	}
+	return len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"'
 }
 
 func formatAttachmentDisposition(filename string) string {

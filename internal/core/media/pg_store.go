@@ -40,6 +40,11 @@ type assetFlightKey struct {
 	direct  bool
 }
 
+type libraryURIFlightKey struct {
+	libraryID int64
+	epoch     uint64
+}
+
 type cachedAssetEntry struct {
 	directOnly bool
 	assetID    int64
@@ -60,22 +65,28 @@ type assetCacheShard struct {
 // ResolveAssetMeta serves purely from PostgreSQL and memory without opening any
 // storage backend; ResolveAsset / BackendForURI open storage lazily on demand.
 type PGAssetResolver struct {
-	pool    *pgxpool.Pool
-	storage storage.BackendOpener
-	ttl     time.Duration
-	now     func() time.Time
-	flight  *singleflight.Group[assetFlightKey, AssetMeta]
-	shards  [assetCacheShards]assetCacheShard
+	pool      *pgxpool.Pool
+	storage   storage.BackendOpener
+	ttl       time.Duration
+	now       func() time.Time
+	flight    *singleflight.Group[assetFlightKey, AssetMeta]
+	shards    [assetCacheShards]assetCacheShard
+	libMu     sync.RWMutex
+	libEpoch  uint64
+	libURIs   map[int64]string
+	libFlight *singleflight.Group[libraryURIFlightKey, string]
 }
 
 // NewPGAssetResolver constructs a PGAssetResolver backed by pool and storageOpener.
 func NewPGAssetResolver(pool *pgxpool.Pool, storageOpener storage.BackendOpener) *PGAssetResolver {
 	r := &PGAssetResolver{
-		pool:    pool,
-		storage: storageOpener,
-		ttl:     defaultAssetCacheTTL,
-		now:     time.Now,
-		flight:  singleflight.New[assetFlightKey, AssetMeta](defaultAssetFlightTimeout),
+		pool:      pool,
+		storage:   storageOpener,
+		ttl:       defaultAssetCacheTTL,
+		now:       time.Now,
+		flight:    singleflight.New[assetFlightKey, AssetMeta](defaultAssetFlightTimeout),
+		libURIs:   make(map[int64]string, 16),
+		libFlight: singleflight.New[libraryURIFlightKey, string](defaultAssetFlightTimeout),
 	}
 	for i := range r.shards {
 		r.shards[i].items = make(map[int64]*cachedAssetEntry, 64)
@@ -256,6 +267,10 @@ func (r *PGAssetResolver) InvalidateLibrary(libraryID int64) {
 	if r == nil || libraryID <= 0 {
 		return
 	}
+	r.libMu.Lock()
+	r.libEpoch++
+	delete(r.libURIs, libraryID)
+	r.libMu.Unlock()
 	for i := range r.shards {
 		sh := &r.shards[i]
 		sh.mu.Lock()
@@ -278,6 +293,10 @@ func (r *PGAssetResolver) InvalidateAll() {
 	if r == nil {
 		return
 	}
+	r.libMu.Lock()
+	r.libEpoch++
+	clear(r.libURIs)
+	r.libMu.Unlock()
 	for i := range r.shards {
 		sh := &r.shards[i]
 		sh.mu.Lock()
@@ -288,6 +307,31 @@ func (r *PGAssetResolver) InvalidateAll() {
 		}
 		sh.mu.Unlock()
 	}
+}
+
+func (r *PGAssetResolver) lookupLibraryURI(libraryID int64) (string, uint64, bool) {
+	r.libMu.RLock()
+	epoch := r.libEpoch
+	uri, ok := r.libURIs[libraryID]
+	r.libMu.RUnlock()
+	if ok && uri != "" {
+		return uri, epoch, true
+	}
+	return "", epoch, false
+}
+
+func (r *PGAssetResolver) putLibraryURIIfEpoch(libraryID int64, expectEpoch uint64, uri string) {
+	if r == nil || libraryID <= 0 || uri == "" {
+		return
+	}
+	r.libMu.Lock()
+	if r.libEpoch == expectEpoch {
+		if r.libURIs == nil {
+			r.libURIs = make(map[int64]string, 16)
+		}
+		r.libURIs[libraryID] = uri
+	}
+	r.libMu.Unlock()
 }
 
 var (
@@ -303,6 +347,61 @@ func (r *PGAssetResolver) BackendForURI(storageURI string) (storage.Backend, err
 		return nil, ErrAssetNotFound
 	}
 	return r.storage.BackendForURI(storageURI)
+}
+
+// BackendForLibrary resolves libraryID into its read-only storage.Backend using
+// an epoch-fenced in-memory libraryID -> storage_uri map with singleflight cold
+// loads, eliminating per-Range-request PostgreSQL lookups on stateless tickets.
+func (r *PGAssetResolver) BackendForLibrary(ctx context.Context, libraryID int64) (storage.Backend, error) {
+	if r == nil || r.storage == nil || libraryID <= 0 {
+		return nil, ErrAssetNotFound
+	}
+	uri, startEpoch, ok := r.lookupLibraryURI(libraryID)
+	if !ok {
+		if r.pool == nil {
+			return nil, ErrAssetNotFound
+		}
+		load := func(loadCtx context.Context) (string, error) {
+			if cached, _, hit := r.lookupLibraryURI(libraryID); hit {
+				return cached, nil
+			}
+			var loaded string
+			err := r.pool.QueryRow(loadCtx, `
+				SELECT storage_uri
+				FROM libraries
+				WHERE id = $1 AND deleted_at IS NULL
+			`, libraryID).Scan(&loaded)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return "", ErrAssetNotFound
+			}
+			if err != nil {
+				return "", err
+			}
+			loaded = strings.TrimSpace(loaded)
+			if loaded == "" {
+				return "", ErrAssetNotFound
+			}
+			r.putLibraryURIIfEpoch(libraryID, startEpoch, loaded)
+			return loaded, nil
+		}
+		var err error
+		if r.libFlight != nil {
+			uri, err = r.libFlight.Do(ctx, libraryURIFlightKey{libraryID: libraryID, epoch: startEpoch}, load)
+		} else {
+			uri, err = load(ctx)
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	backend, err := r.storage.BackendForURI(uri)
+	if err != nil {
+		return nil, err
+	}
+	if backend == nil {
+		return nil, ErrAssetNotFound
+	}
+	return backend, nil
 }
 
 // ResolveAssetMeta returns pure AssetMeta (including StorageURI) from memory
@@ -329,6 +428,7 @@ func (r *PGAssetResolver) resolveMeta(ctx context.Context, assetID int64, direct
 		if meta, _, ok := r.lookup(assetID, direct); ok {
 			return meta, nil
 		}
+		_, libEpoch, _ := r.lookupLibraryURI(0)
 		if direct {
 			var m AssetMeta
 			err := r.pool.QueryRow(loadCtx, `
@@ -341,6 +441,7 @@ func (r *PGAssetResolver) resolveMeta(ctx context.Context, assetID int64, direct
 			if err != nil {
 				return AssetMeta{}, err
 			}
+			r.putLibraryURIIfEpoch(m.LibraryID, libEpoch, m.StorageURI)
 			sh := r.shard(assetID)
 			sh.mu.Lock()
 			if sh.epoch == startEpoch {
@@ -508,6 +609,7 @@ func (r *PGAssetResolver) resolveMeta(ctx context.Context, assetID int64, direct
 		}
 		attRows.Close()
 
+		r.putLibraryURIIfEpoch(meta.LibraryID, libEpoch, meta.StorageURI)
 		r.putCachedIfEpoch(assetID, startEpoch, meta)
 		return meta, nil
 	}
