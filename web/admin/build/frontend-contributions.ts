@@ -152,7 +152,16 @@ export function frontendContributions(): Plugin {
         need(lstatSync(reportPath).isFile(), 'the old report must be a regular file');
         unlinkSync(reportPath);
       }
-      for (const path of [join(config.root, 'package.json'), join(config.root, 'package-lock.json'),
+      const localLockfile = join(config.root, 'package-lock.json');
+      const workspaceRoot = dirname(config.root);
+      const workspaceLockfile = join(workspaceRoot, 'package-lock.json');
+      const workspaceManifest = join(workspaceRoot, 'package.json');
+      const lockfileInputs = existsSync(localLockfile)
+        ? [localLockfile]
+        : existsSync(workspaceLockfile)
+          ? [...(existsSync(workspaceManifest) ? [workspaceManifest] : []), workspaceLockfile]
+          : [localLockfile];
+      for (const path of [join(config.root, 'package.json'), ...lockfileInputs,
         ...(config.configFile ? [config.configFile] : []), ...config.configFileDependencies]) remember(path);
       const fromRoot = createRequire(join(config.root, 'package.json'));
       const viteEntry = fromRoot.resolve('vite');

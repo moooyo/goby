@@ -136,16 +136,13 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Test and build standalone web/player
-        working-directory: web/player
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install, typecheck, test, and build web workspace
+        working-directory: web
         run: |
           npm ci --no-audit --no-fund
-          npm run test:unit
-          npm run build
-      - name: Test and build standalone web/admin
-        working-directory: web/admin
-        run: |
-          npm ci --no-audit --no-fund
+          npm run typecheck
           npm run test:unit
           npm run build
 

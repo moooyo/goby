@@ -1,14 +1,12 @@
 import { readFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
 import { expect, test } from '@playwright/test';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = dirname(__filename);
+const require = createRequire(import.meta.url);
 
 const PLAYER_URL = (process.env.GOBY_PLAYER_URL || 'http://127.0.0.1:18181').replace(/\/+$/, '');
 const REAL_MP4_PATH = process.env.GOBY_E2E_MP4_PATH || '';
-const REAL_WOFF2_PATH = resolve(__dirname, '../node_modules/jassub/dist/default.woff2');
+const REAL_WOFF2_PATH = require.resolve('jassub/dist/default.woff2');
 
 /** Builds a valid Blu-ray PGS .sup Epoch Start display set with one solid rectangle. */
 function buildPgsRectSup(opts: {

@@ -240,6 +240,20 @@ test('buildStart removes the previous report before a new input failure', (t) =>
   assert.equal(previous.requiresSuccessfulBuildReceipt, true);
 });
 
+test('observes workspace-hoisted package-lock.json and manifest when package lockfile lives in parent workspace', (t) => {
+  const f = fixture(t);
+  unlinkSync(f.lockfile);
+  const workspaceManifest = join(f.scope, 'package.json');
+  const workspaceLockfile = join(f.scope, 'package-lock.json');
+  write(workspaceManifest, JSON.stringify({ name: 'synthetic-web', private: true, workspaces: ['admin'] }));
+  write(workspaceLockfile, f.lockBytes);
+  f.observe();
+  f.publish();
+  const report = f.readReport();
+  assert.equal(report.observedInputs.some((pin) => pin.path === workspaceManifest), true);
+  assert.equal(report.observedInputs.some((pin) => pin.path === workspaceLockfile), true);
+});
+
 test('preserves incomplete package identity boundaries and type-only scopes', async (t) => {
   for (const incomplete of [true, false]) {
     await t.test(incomplete ? 'named package without version' : 'type-only subdirectory', (subtest) => {
