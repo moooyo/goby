@@ -291,6 +291,7 @@ func (s *Scanner) reconcileRootDeltaMedia(
 				nextRevision: nextRev,
 				fingerprint:  prev.Fingerprint,
 				existsAtPath: true,
+				existing:     prev,
 			})
 			continue
 		}
@@ -303,6 +304,7 @@ func (s *Scanner) reconcileRootDeltaMedia(
 			relPath:      rel,
 			nextRevision: nextRev,
 			existsAtPath: hasPrev,
+			existing:     prev,
 		})
 	}
 

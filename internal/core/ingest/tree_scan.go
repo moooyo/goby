@@ -3,6 +3,7 @@ package ingest
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/moooyo/goby/internal/platform/storage"
 )
@@ -14,6 +15,7 @@ const (
 
 	missingMarkBatchSize   = 2048
 	maxParentSidecarsCache = 4096
+	maxActiveDirShared     = 256
 )
 
 var (
@@ -22,6 +24,120 @@ var (
 	seriesArtStems        = []string{"poster", "folder", "backdrop", "fanart"}
 	artworkExts           = []string{".jpg", ".jpeg", ".png", ".webp"}
 )
+
+// dirReader and dirLister are optional single-directory listing interfaces that
+// storage backends may implement so parent-sidecar prefetch resolves a directory
+// in 1 I/O instead of up to 21 sequential Stat probes.
+type dirReader interface {
+	ReadDir(ctx context.Context, dir string) ([]storage.FileEntry, error)
+}
+
+type dirLister interface {
+	ListDir(ctx context.Context, dir string) ([]storage.FileEntry, error)
+}
+
+type lruNode[K comparable, V any] struct {
+	key        K
+	val        V
+	prev, next *lruNode[K, V]
+}
+
+// boundedLRU is a single-goroutine O(1) fixed-capacity LRU cache that evicts
+// cold entries incrementally instead of cliff-clearing the entire map.
+type boundedLRU[K comparable, V any] struct {
+	cap   int
+	items map[K]*lruNode[K, V]
+	head  *lruNode[K, V] // MRU
+	tail  *lruNode[K, V] // LRU
+}
+
+func newBoundedLRU[K comparable, V any](capacity int) *boundedLRU[K, V] {
+	if capacity < 1 {
+		capacity = 1
+	}
+	return &boundedLRU[K, V]{cap: capacity}
+}
+
+func (c *boundedLRU[K, V]) Len() int {
+	if c == nil {
+		return 0
+	}
+	return len(c.items)
+}
+
+func (c *boundedLRU[K, V]) Get(key K) (V, bool) {
+	var zero V
+	if c == nil || c.items == nil {
+		return zero, false
+	}
+	n, ok := c.items[key]
+	if !ok {
+		return zero, false
+	}
+	c.moveToFront(n)
+	return n.val, true
+}
+
+func (c *boundedLRU[K, V]) Put(key K, val V) {
+	if c == nil || c.cap <= 0 {
+		return
+	}
+	if c.items == nil {
+		c.items = make(map[K]*lruNode[K, V], min(c.cap, 64))
+	}
+	if n, ok := c.items[key]; ok {
+		n.val = val
+		c.moveToFront(n)
+		return
+	}
+	if len(c.items) >= c.cap && c.tail != nil {
+		evict := c.tail
+		c.remove(evict)
+		delete(c.items, evict.key)
+		evict.key = key
+		evict.val = val
+		c.pushFront(evict)
+		c.items[key] = evict
+		return
+	}
+	n := &lruNode[K, V]{key: key, val: val}
+	c.pushFront(n)
+	c.items[key] = n
+}
+
+func (c *boundedLRU[K, V]) pushFront(n *lruNode[K, V]) {
+	n.prev = nil
+	n.next = c.head
+	if c.head != nil {
+		c.head.prev = n
+	} else {
+		c.tail = n
+	}
+	c.head = n
+}
+
+func (c *boundedLRU[K, V]) remove(n *lruNode[K, V]) {
+	if n.prev != nil {
+		n.prev.next = n.next
+	} else {
+		c.head = n.next
+	}
+	if n.next != nil {
+		n.next.prev = n.prev
+	} else {
+		c.tail = n.prev
+	}
+	n.prev = nil
+	n.next = nil
+}
+
+func (c *boundedLRU[K, V]) moveToFront(n *lruNode[K, V]) {
+	if c.head == n {
+		return
+	}
+	c.remove(n)
+	c.pushFront(n)
+}
 
 type bufferedSidecar struct {
 	kind    uint8
@@ -42,6 +158,124 @@ func joinDirChild(dir, name string) string {
 		return name
 	}
 	return dir + "/" + name
+}
+
+func lowerStemOfRelPath(relPath string) string {
+	base := cleanBase(relPath)
+	ext := cleanExt(base)
+	return strings.ToLower(base[:len(base)-len(ext)])
+}
+
+func isIndexedArtworkRelPath(relPath string) bool {
+	stem := lowerStemOfRelPath(relPath)
+	switch {
+	case stem == "poster", stem == "folder", stem == "backdrop", stem == "fanart":
+		return true
+	case strings.HasSuffix(stem, "-poster"), strings.HasSuffix(stem, "-backdrop"), strings.HasSuffix(stem, "-fanart"):
+		return true
+	default:
+		return false
+	}
+}
+
+func isSharedContainerArtworkStem(stem string) bool {
+	switch stem {
+	case "poster", "folder", "backdrop", "fanart":
+		return true
+	}
+	return strings.HasPrefix(stem, "season") && strings.HasSuffix(stem, "-poster")
+}
+
+func isParentInheritableSidecar(sc bufferedSidecar) bool {
+	switch sc.kind {
+	case sidecarKindMetadata:
+		return equalFoldASCII(cleanBase(sc.relPath), "tvshow.nfo")
+	case sidecarKindArtwork:
+		return isSharedContainerArtworkStem(lowerStemOfRelPath(sc.relPath))
+	default:
+		return false
+	}
+}
+
+func isDirSharedSidecar(sc bufferedSidecar) bool {
+	switch sc.kind {
+	case sidecarKindMetadata:
+		return containsFoldASCII(cleanBase(sc.relPath), dirMetadataFilenames)
+	case sidecarKindArtwork:
+		return isSharedContainerArtworkStem(lowerStemOfRelPath(sc.relPath))
+	default:
+		return false
+	}
+}
+
+func filterParentInheritableSidecars(sidecars []bufferedSidecar) []bufferedSidecar {
+	var out []bufferedSidecar
+	for _, sc := range sidecars {
+		if isParentInheritableSidecar(sc) {
+			out = append(out, sc)
+		}
+	}
+	return out
+}
+
+func mergeBufferedSidecars(existing, added []bufferedSidecar) []bufferedSidecar {
+	if len(added) == 0 {
+		return existing
+	}
+	if len(existing) == 0 {
+		return added
+	}
+	seen := make(map[string]struct{}, len(existing)+len(added))
+	out := make([]bufferedSidecar, 0, len(existing)+len(added))
+	for _, sc := range existing {
+		seen[sc.relPath] = struct{}{}
+		out = append(out, sc)
+	}
+	for _, sc := range added {
+		if _, dup := seen[sc.relPath]; dup {
+			continue
+		}
+		seen[sc.relPath] = struct{}{}
+		out = append(out, sc)
+	}
+	return out
+}
+
+func isDescendantDir(dir, ancestor string) bool {
+	if ancestor == "" || dir == ancestor {
+		return false
+	}
+	if ancestor == "." {
+		return dir != "."
+	}
+	return len(dir) > len(ancestor) && strings.HasPrefix(dir, ancestor) && dir[len(ancestor)] == '/'
+}
+
+func sidecarMatchesMediaStem(cls scanFileClass, relPath, mediaLowerStem string) bool {
+	if mediaLowerStem == "" {
+		return false
+	}
+	stem := lowerStemOfRelPath(relPath)
+	switch cls {
+	case scanFileSubtitle:
+		return stem == mediaLowerStem ||
+			(len(stem) > len(mediaLowerStem) && stem[len(mediaLowerStem)] == '.' && strings.HasPrefix(stem, mediaLowerStem))
+	case scanFileMetadata:
+		return stem == mediaLowerStem
+	case scanFileArtwork:
+		switch {
+		case strings.HasSuffix(stem, "-poster"):
+			return stem[:len(stem)-len("-poster")] == mediaLowerStem
+		case strings.HasSuffix(stem, "-backdrop"):
+			return stem[:len(stem)-len("-backdrop")] == mediaLowerStem
+		case strings.HasSuffix(stem, "-fanart"):
+			return stem[:len(stem)-len("-fanart")] == mediaLowerStem
+		default:
+			return false
+		}
+	default:
+		return false
+	}
 }
 
 func addBufferedSidecar(idx *sidecarIndex, seen map[string]struct{}, sc bufferedSidecar) {
@@ -79,15 +313,40 @@ type treeScanState struct {
 	relocatedOld    map[string]struct{}
 	enqueuedParents map[string]struct{}
 
-	pendingByDir map[string]*dirGroup
-	pendingOrder []*dirGroup
-	pendingMedia int
-	prevDir      string
+	pendingByDir    map[string]*dirGroup
+	pendingOrder    []*dirGroup
+	pendingMedia    int
+	prevDir         string
+	prevDirMaxRel   string
+	lastMediaDir    string
+	lastMediaStem   string
+	activeDirShared []bufferedSidecar
 
-	completeDirSidecars map[string][]bufferedSidecar
-	parentSharedCache   map[string][]bufferedSidecar
-	seriesSharedCache   map[string][]bufferedSidecar
-	seasonPosterCache   map[string]map[int][]bufferedSidecar
+	parentSidecarCacheCap int
+	completeDirSidecars   *boundedLRU[string, []bufferedSidecar]
+	parentSharedCache     *boundedLRU[string, []bufferedSidecar]
+	seriesSharedCache     *boundedLRU[string, []bufferedSidecar]
+	seasonPosterCache     *boundedLRU[string, map[int][]bufferedSidecar]
+}
+
+func (st *treeScanState) sidecarCacheCap() int {
+	if st.parentSidecarCacheCap > 0 {
+		return st.parentSidecarCacheCap
+	}
+	return maxParentSidecarsCache
+}
+
+func (st *treeScanState) recordCompleteDirSidecars(dir string, inheritable []bufferedSidecar) {
+	if dir == "" {
+		return
+	}
+	if st.completeDirSidecars == nil {
+		st.completeDirSidecars = newBoundedLRU[string, []bufferedSidecar](st.sidecarCacheCap())
+	}
+	if prev, ok := st.completeDirSidecars.Get(dir); ok && len(prev) > 0 {
+		inheritable = mergeBufferedSidecars(prev, inheritable)
+	}
+	st.completeDirSidecars.Put(dir, inheritable)
 }
 
 func (st *treeScanState) statSidecarIfPresent(ctx context.Context, relPath string, kind uint8) (bufferedSidecar, bool, error) {
@@ -109,11 +368,76 @@ func (st *treeScanState) statSidecarIfPresent(ctx context.Context, relPath strin
 	}, true, nil
 }
 
-func (st *treeScanState) prefetchParentShared(ctx context.Context, parentDir string) ([]bufferedSidecar, error) {
-	if st.parentSharedCache != nil {
-		if cached, ok := st.parentSharedCache[parentDir]; ok {
-			return cached, nil
+func (st *treeScanState) tryListParentDir(ctx context.Context, parentDir string) ([]bufferedSidecar, bool, error) {
+	listPath := parentDir
+	if listPath == "." {
+		listPath = ""
+	}
+	var (
+		entries []storage.FileEntry
+		err     error
+	)
+	switch b := st.target.Backend.(type) {
+	case dirReader:
+		entries, err = b.ReadDir(ctx, listPath)
+	case dirLister:
+		entries, err = b.ListDir(ctx, listPath)
+	default:
+		return nil, false, nil
+	}
+	if err != nil {
+		if isContextError(err) {
+			return nil, false, err
 		}
+		if isStorageNotFound(err) {
+			st.recordCompleteDirSidecars(parentDir, nil)
+			return nil, true, nil
+		}
+		// Fall back to targeted Stat probes if directory listing fails.
+		return nil, false, nil
+	}
+
+	var sidecars []bufferedSidecar
+	for _, entry := range entries {
+		if entry.IsDir {
+			continue
+		}
+		rel := normalizeRelPath(entry.RelPath)
+		if rel == "" {
+			continue
+		}
+		if cleanDir(rel) == "." && parentDir != "." {
+			rel = joinDirChild(parentDir, rel)
+		}
+		if cleanDir(rel) != parentDir {
+			continue
+		}
+		var kind uint8
+		switch classifyCleanPath(rel) {
+		case scanFileMetadata:
+			kind = sidecarKindMetadata
+		case scanFileArtwork:
+			kind = sidecarKindArtwork
+		default:
+			continue
+		}
+		sc := bufferedSidecar{
+			kind:    kind,
+			relPath: rel,
+			size:    entry.Size,
+			mtimeNS: entry.MtimeNS,
+		}
+		if isParentInheritableSidecar(sc) {
+			sidecars = append(sidecars, sc)
+		}
+	}
+	st.recordCompleteDirSidecars(parentDir, sidecars)
+	return sidecars, true, nil
+}
+
+func (st *treeScanState) prefetchParentShared(ctx context.Context, parentDir string) ([]bufferedSidecar, error) {
+	if cached, ok := st.parentSharedCache.Get(parentDir); ok {
+		return cached, nil
 	}
 	var found []bufferedSidecar
 	for _, name := range parentSharedFilenames {
@@ -126,29 +450,35 @@ func (st *treeScanState) prefetchParentShared(ctx context.Context, parentDir str
 		}
 	}
 	if st.parentSharedCache == nil {
-		st.parentSharedCache = make(map[string][]bufferedSidecar)
-	} else if len(st.parentSharedCache) >= maxParentSidecarsCache {
-		clear(st.parentSharedCache)
+		st.parentSharedCache = newBoundedLRU[string, []bufferedSidecar](st.sidecarCacheCap())
 	}
-	st.parentSharedCache[parentDir] = found
+	st.parentSharedCache.Put(parentDir, found)
 	return found, nil
 }
 
 func (st *treeScanState) prefetchSeriesShared(ctx context.Context, seriesDir string) ([]bufferedSidecar, error) {
-	if st.seriesSharedCache != nil {
-		if cached, ok := st.seriesSharedCache[seriesDir]; ok {
-			return cached, nil
-		}
+	if cached, ok := st.seriesSharedCache.Get(seriesDir); ok {
+		return cached, nil
 	}
 	var found []bufferedSidecar
-	for _, name := range seriesMetaFilenames {
-		sc, ok, err := st.statSidecarIfPresent(ctx, joinDirChild(seriesDir, name), sidecarKindMetadata)
-		if err != nil {
-			return nil, err
+	if cachedParent, ok := st.parentSharedCache.Get(seriesDir); ok {
+		found = append(found, cachedParent...)
+	} else {
+		var metaFound []bufferedSidecar
+		for _, name := range seriesMetaFilenames {
+			sc, ok, err := st.statSidecarIfPresent(ctx, joinDirChild(seriesDir, name), sidecarKindMetadata)
+			if err != nil {
+				return nil, err
+			}
+			if ok {
+				metaFound = append(metaFound, sc)
+			}
 		}
-		if ok {
-			found = append(found, sc)
+		if st.parentSharedCache == nil {
+			st.parentSharedCache = newBoundedLRU[string, []bufferedSidecar](st.sidecarCacheCap())
 		}
+		st.parentSharedCache.Put(seriesDir, metaFound)
+		found = append(found, metaFound...)
 	}
 	for _, stem := range seriesArtStems {
 		for _, ext := range artworkExts {
@@ -162,20 +492,16 @@ func (st *treeScanState) prefetchSeriesShared(ctx context.Context, seriesDir str
 		}
 	}
 	if st.seriesSharedCache == nil {
-		st.seriesSharedCache = make(map[string][]bufferedSidecar)
-	} else if len(st.seriesSharedCache) >= maxParentSidecarsCache {
-		clear(st.seriesSharedCache)
+		st.seriesSharedCache = newBoundedLRU[string, []bufferedSidecar](st.sidecarCacheCap())
 	}
-	st.seriesSharedCache[seriesDir] = found
+	st.seriesSharedCache.Put(seriesDir, found)
 	return found, nil
 }
 
 func (st *treeScanState) prefetchSeasonPosters(ctx context.Context, seriesDir string, seasonNum int) ([]bufferedSidecar, error) {
-	if st.seasonPosterCache != nil {
-		if bySeason := st.seasonPosterCache[seriesDir]; bySeason != nil {
-			if cached, ok := bySeason[seasonNum]; ok {
-				return cached, nil
-			}
+	if bySeason, ok := st.seasonPosterCache.Get(seriesDir); ok && bySeason != nil {
+		if cached, hasSeason := bySeason[seasonNum]; hasSeason {
+			return cached, nil
 		}
 	}
 	target := formatSeasonPosterTarget(seasonNum) + "-poster"
@@ -190,47 +516,64 @@ func (st *treeScanState) prefetchSeasonPosters(ctx context.Context, seriesDir st
 		}
 	}
 	if st.seasonPosterCache == nil {
-		st.seasonPosterCache = make(map[string]map[int][]bufferedSidecar)
-	} else if len(st.seasonPosterCache) >= maxParentSidecarsCache {
-		clear(st.seasonPosterCache)
+		st.seasonPosterCache = newBoundedLRU[string, map[int][]bufferedSidecar](st.sidecarCacheCap())
 	}
-	bySeason := st.seasonPosterCache[seriesDir]
+	bySeason, _ := st.seasonPosterCache.Get(seriesDir)
 	if bySeason == nil {
 		bySeason = make(map[int][]bufferedSidecar, 4)
-		st.seasonPosterCache[seriesDir] = bySeason
 	}
 	bySeason[seasonNum] = found
+	st.seasonPosterCache.Put(seriesDir, bySeason)
 	return found, nil
 }
 
-func (st *treeScanState) buildBatchSidecars(ctx context.Context, dirs []*dirGroup, totalMedia int) (*sidecarIndex, error) {
+func (st *treeScanState) buildBatchSidecars(
+	ctx context.Context,
+	dirs []*dirGroup,
+	dirHasChanged []bool,
+	totalMedia int,
+) (*sidecarIndex, error) {
 	partSidecars := newSidecarIndex()
+	var seenInBatch map[string]struct{}
 	for _, d := range dirs {
 		for _, sc := range d.sidecars {
 			addBufferedSidecar(partSidecars, nil, sc)
+			if !d.complete {
+				if seenInBatch == nil {
+					seenInBatch = make(map[string]struct{}, 8)
+				}
+				seenInBatch[sc.relPath] = struct{}{}
+			}
 		}
 	}
 	if totalMedia == 0 {
 		return partSidecars, nil
 	}
 
-	readySet := make(map[string]struct{}, len(dirs))
+	readyComplete := make(map[string]bool, len(dirs))
 	for _, d := range dirs {
-		readySet[d.dir] = struct{}{}
+		if d.complete {
+			readyComplete[d.dir] = true
+		}
 	}
 
-	// Ensure shared sidecars from a parent directory not present in this batch
-	// (e.g. show root tvshow.nfo/poster.jpg/seasonXX-poster.jpg for a Season XX
+	// Ensure shared sidecars from a parent directory not already complete in this
+	// batch (e.g. show root tvshow.nfo/poster.jpg/seasonXX-poster.jpg for a Season XX
 	// child directory) are visible regardless of directory walk order.
 	var seenParentSidecars map[string]struct{}
 	addParentSC := func(sc bufferedSidecar) {
+		if seenInBatch != nil {
+			if _, already := seenInBatch[sc.relPath]; already {
+				return
+			}
+		}
 		if seenParentSidecars == nil {
 			seenParentSidecars = make(map[string]struct{}, 8)
 		}
 		addBufferedSidecar(partSidecars, seenParentSidecars, sc)
 	}
 
-	for _, d := range dirs {
+	for i, d := range dirs {
 		if len(d.media) == 0 || d.dir == "." {
 			continue
 		}
@@ -239,18 +582,32 @@ func (st *treeScanState) buildBatchSidecars(ctx context.Context, dirs []*dirGrou
 			continue
 		}
 		parentDir := cleanDir(d.dir)
-		if _, inReady := readySet[parentDir]; inReady {
+		if readyComplete[parentDir] {
 			continue
 		}
-		if cachedParent, hasCompleteParent := st.completeDirSidecars[parentDir]; hasCompleteParent {
+		if cachedParent, hasCompleteParent := st.completeDirSidecars.Get(parentDir); hasCompleteParent {
 			for _, sc := range cachedParent {
 				addParentSC(sc)
 			}
 			continue
 		}
 
+		// When the backend supports single-directory listing (ReadDir / ListDir),
+		// populate completeDirSidecars[parentDir] in 1 I/O instead of up to 21 Stat calls.
+		if listedParent, listed, err := st.tryListParentDir(ctx, parentDir); err != nil {
+			return nil, err
+		} else if listed {
+			for _, sc := range listedParent {
+				addParentSC(sc)
+			}
+			continue
+		}
+
 		seasonNum, isSeason := seasonFromDirName(cleanBase(d.dir))
-		if isSeason && parentDir != "." {
+		// Series and season artwork in the parent directory are only read when
+		// enqueueing Series/Season MetadataImport jobs for changed episodes.
+		needSeriesArt := st.scanner.queue != nil && i < len(dirHasChanged) && dirHasChanged[i]
+		if isSeason && parentDir != "." && needSeriesArt {
 			seriesSCs, err := st.prefetchSeriesShared(ctx, parentDir)
 			if err != nil {
 				return nil, err
@@ -312,7 +669,8 @@ func (st *treeScanState) flushPending(ctx context.Context) error {
 		changedTasks []probeTask
 		unchanged    []ExistingAsset
 	)
-	for _, d := range dirs {
+	dirHasChanged := make([]bool, len(dirs))
+	for di, d := range dirs {
 		for _, entry := range d.media {
 			rel := entry.RelPath
 			prev, found := existingByPath[rel]
@@ -333,7 +691,9 @@ func (st *treeScanState) flushPending(ctx context.Context) error {
 					nextRevision: nextRev,
 					fingerprint:  prev.Fingerprint,
 					existsAtPath: true,
+					existing:     prev,
 				})
+				dirHasChanged[di] = true
 				continue
 			}
 
@@ -346,11 +706,18 @@ func (st *treeScanState) flushPending(ctx context.Context) error {
 				relPath:      rel,
 				nextRevision: nextRev,
 				existsAtPath: found,
+				existing:     prev,
 			})
+			dirHasChanged[di] = true
 		}
 	}
 
-	partSidecars, err := st.buildBatchSidecars(ctx, dirs, totalMedia)
+	if len(changedTasks) == 0 && len(unchanged) == 0 {
+		st.stats.Partitions++
+		return nil
+	}
+
+	partSidecars, err := st.buildBatchSidecars(ctx, dirs, dirHasChanged, totalMedia)
 	if err != nil {
 		return err
 	}
@@ -383,7 +750,10 @@ func (st *treeScanState) addDirEntries(ctx context.Context, rawDir string, entri
 		normDir = "."
 	}
 
-	dg := &dirGroup{dir: normDir, complete: true}
+	var (
+		dirSidecars []bufferedSidecar
+		mediaCount  int
+	)
 	for _, entry := range entries {
 		if entry.IsDir {
 			continue
@@ -393,54 +763,126 @@ func (st *treeScanState) addDirEntries(ctx context.Context, rawDir string, entri
 		if rel == "" {
 			continue
 		}
-		entry.RelPath = rel
 		switch classifyCleanPath(rel) {
 		case scanFileMedia:
-			dg.media = append(dg.media, entry)
+			mediaCount++
 		case scanFileSubtitle:
-			dg.sidecars = append(dg.sidecars, bufferedSidecar{
+			dirSidecars = append(dirSidecars, bufferedSidecar{
 				kind: sidecarKindSubtitle, relPath: rel, size: entry.Size, mtimeNS: entry.MtimeNS,
 			})
 		case scanFileMetadata:
-			dg.sidecars = append(dg.sidecars, bufferedSidecar{
+			dirSidecars = append(dirSidecars, bufferedSidecar{
 				kind: sidecarKindMetadata, relPath: rel, size: entry.Size, mtimeNS: entry.MtimeNS,
 			})
 		case scanFileArtwork:
-			dg.sidecars = append(dg.sidecars, bufferedSidecar{
-				kind: sidecarKindArtwork, relPath: rel, size: entry.Size, mtimeNS: entry.MtimeNS,
-			})
+			if isIndexedArtworkRelPath(rel) {
+				dirSidecars = append(dirSidecars, bufferedSidecar{
+					kind: sidecarKindArtwork, relPath: rel, size: entry.Size, mtimeNS: entry.MtimeNS,
+				})
+			}
 		}
 	}
 
-	if len(dg.sidecars) > 0 {
-		if st.completeDirSidecars == nil {
-			st.completeDirSidecars = make(map[string][]bufferedSidecar)
-		} else if len(st.completeDirSidecars) >= maxParentSidecarsCache {
-			clear(st.completeDirSidecars)
-		}
-		st.completeDirSidecars[normDir] = dg.sidecars
-	}
-	if len(dg.media) == 0 && len(dg.sidecars) == 0 {
+	// Always record complete directory sidecars (even empty) so child directories
+	// never issue redundant parent Stat probes for directories already traversed.
+	st.recordCompleteDirSidecars(normDir, filterParentInheritableSidecars(dirSidecars))
+
+	if mediaCount == 0 {
 		return nil
 	}
 
-	if st.pendingByDir == nil {
-		st.pendingByDir = make(map[string]*dirGroup, 16)
+	partSize := st.scanner.cfg.PartitionSize
+	if st.pendingMedia > 0 && st.pendingMedia+mediaCount > partSize {
+		if err := st.flushPending(ctx); err != nil {
+			return err
+		}
 	}
-	if existing := st.pendingByDir[normDir]; existing != nil {
-		existing.media = append(existing.media, dg.media...)
-		existing.sidecars = append(existing.sidecars, dg.sidecars...)
-		existing.complete = true
-	} else {
-		st.pendingByDir[normDir] = dg
-		st.pendingOrder = append(st.pendingOrder, dg)
-	}
-	st.pendingMedia += len(dg.media)
 
-	if st.pendingMedia >= st.scanner.cfg.PartitionSize || len(st.pendingOrder) >= st.scanner.cfg.PartitionSize {
-		return st.flushPending(ctx)
+	enqueueChunk := func(mediaChunk []storage.FileEntry) error {
+		if len(mediaChunk) == 0 {
+			return nil
+		}
+		if st.pendingByDir == nil {
+			st.pendingByDir = make(map[string]*dirGroup, 16)
+		}
+		if existing := st.pendingByDir[normDir]; existing != nil {
+			existing.media = append(existing.media, mediaChunk...)
+			existing.sidecars = mergeBufferedSidecars(existing.sidecars, dirSidecars)
+			existing.complete = true
+		} else {
+			dg := &dirGroup{
+				dir:      normDir,
+				media:    mediaChunk,
+				sidecars: dirSidecars,
+				complete: true,
+			}
+			st.pendingByDir[normDir] = dg
+			st.pendingOrder = append(st.pendingOrder, dg)
+		}
+		st.pendingMedia += len(mediaChunk)
+		if st.pendingMedia >= partSize || len(st.pendingOrder) >= partSize {
+			return st.flushPending(ctx)
+		}
+		return nil
+	}
+
+	remaining := mediaCount
+	chunk := make([]storage.FileEntry, 0, min(remaining, partSize))
+	for _, entry := range entries {
+		if entry.IsDir {
+			continue
+		}
+		rel := normalizeRelPath(entry.RelPath)
+		if rel == "" || classifyCleanPath(rel) != scanFileMedia {
+			continue
+		}
+		entry.RelPath = rel
+		chunk = append(chunk, entry)
+		remaining--
+		if len(chunk) >= partSize {
+			if err := enqueueChunk(chunk); err != nil {
+				return err
+			}
+			if remaining > 0 {
+				chunk = make([]storage.FileEntry, 0, min(remaining, partSize))
+			} else {
+				chunk = nil
+			}
+		}
+	}
+	if len(chunk) > 0 {
+		return enqueueChunk(chunk)
 	}
 	return nil
+}
+
+func (st *treeScanState) completeStreamDir(dir string) {
+	if dir == "" {
+		return
+	}
+	var inheritable []bufferedSidecar
+	if dg := st.pendingByDir[dir]; dg != nil {
+		dg.complete = true
+		inheritable = filterParentInheritableSidecars(dg.sidecars)
+	}
+	if len(st.activeDirShared) > 0 && dir == st.prevDir {
+		inheritable = mergeBufferedSidecars(inheritable, filterParentInheritableSidecars(st.activeDirShared))
+	}
+	st.recordCompleteDirSidecars(dir, inheritable)
+}
+
+func (st *treeScanState) finishStreamDirs() {
+	for _, dg := range st.pendingOrder {
+		dg.complete = true
+	}
+	if st.prevDir != "" {
+		st.completeStreamDir(st.prevDir)
+		st.prevDir = ""
+		st.prevDirMaxRel = ""
+	}
+	st.activeDirShared = nil
+	st.lastMediaDir = ""
+	st.lastMediaStem = ""
 }
 
 func (st *treeScanState) addStreamEntry(ctx context.Context, entry storage.FileEntry) error {
@@ -455,18 +897,53 @@ func (st *treeScanState) addStreamEntry(ctx context.Context, entry storage.FileE
 	entry.RelPath = rel
 
 	dir := cleanDir(rel)
+	partSize := st.scanner.cfg.PartitionSize
 	if st.prevDir != "" && dir != st.prevDir {
-		if st.pendingMedia >= st.scanner.cfg.PartitionSize || len(st.pendingOrder) >= st.scanner.cfg.PartitionSize {
+		// In an ascending UTF-8 lexical stream, entering a descendant directory
+		// (e.g. "Show" -> "Show/Season 01") can occur before trailing direct files
+		// of the parent (like "Show/poster.jpg" or "Show/tvshow.nfo"). Only mark
+		// prevDir complete when leaving its subtree or when the stream is not ascending.
+		if !isDescendantDir(dir, st.prevDir) || st.prevDirMaxRel > rel {
+			st.completeStreamDir(st.prevDir)
+		}
+		st.activeDirShared = nil
+		st.lastMediaDir = ""
+		st.lastMediaStem = ""
+		st.prevDirMaxRel = ""
+		if st.pendingMedia >= partSize || len(st.pendingOrder) >= partSize {
 			if err := st.flushPending(ctx); err != nil {
 				return err
 			}
 		}
 	}
 	st.prevDir = dir
+	if rel > st.prevDirMaxRel {
+		st.prevDirMaxRel = rel
+	}
 
 	cls := classifyCleanPath(rel)
 	if cls == scanFileNone {
 		return nil
+	}
+	if cls == scanFileArtwork && !isIndexedArtworkRelPath(rel) {
+		return nil
+	}
+
+	// Bound memory on huge flat directories by flushing mid-directory once
+	// pendingMedia reaches PartitionSize. Immediate trailing sidecars for the
+	// last buffered media stem (e.g. Film.nfo / Film.srt right after Film.mkv)
+	// are absorbed into the current batch before flushing.
+	if st.pendingMedia >= partSize {
+		sameStemSidecar := cls != scanFileMedia &&
+			st.lastMediaDir == dir &&
+			sidecarMatchesMediaStem(cls, rel, st.lastMediaStem)
+		if !sameStemSidecar {
+			if err := st.flushPending(ctx); err != nil {
+				return err
+			}
+			st.lastMediaDir = ""
+			st.lastMediaStem = ""
+		}
 	}
 
 	if st.pendingByDir == nil {
@@ -475,6 +952,9 @@ func (st *treeScanState) addStreamEntry(ctx context.Context, entry storage.FileE
 	dg := st.pendingByDir[dir]
 	if dg == nil {
 		dg = &dirGroup{dir: dir}
+		if len(st.activeDirShared) > 0 {
+			dg.sidecars = append(dg.sidecars, st.activeDirShared...)
+		}
 		st.pendingByDir[dir] = dg
 		st.pendingOrder = append(st.pendingOrder, dg)
 	}
@@ -483,18 +963,28 @@ func (st *treeScanState) addStreamEntry(ctx context.Context, entry storage.FileE
 	case scanFileMedia:
 		dg.media = append(dg.media, entry)
 		st.pendingMedia++
+		st.lastMediaDir = dir
+		st.lastMediaStem = lowerStemOfRelPath(rel)
 	case scanFileSubtitle:
 		dg.sidecars = append(dg.sidecars, bufferedSidecar{
 			kind: sidecarKindSubtitle, relPath: rel, size: entry.Size, mtimeNS: entry.MtimeNS,
 		})
 	case scanFileMetadata:
-		dg.sidecars = append(dg.sidecars, bufferedSidecar{
+		sc := bufferedSidecar{
 			kind: sidecarKindMetadata, relPath: rel, size: entry.Size, mtimeNS: entry.MtimeNS,
-		})
+		}
+		dg.sidecars = append(dg.sidecars, sc)
+		if isDirSharedSidecar(sc) && len(st.activeDirShared) < maxActiveDirShared {
+			st.activeDirShared = append(st.activeDirShared, sc)
+		}
 	case scanFileArtwork:
-		dg.sidecars = append(dg.sidecars, bufferedSidecar{
+		sc := bufferedSidecar{
 			kind: sidecarKindArtwork, relPath: rel, size: entry.Size, mtimeNS: entry.MtimeNS,
-		})
+		}
+		dg.sidecars = append(dg.sidecars, sc)
+		if isDirSharedSidecar(sc) && len(st.activeDirShared) < maxActiveDirShared {
+			st.activeDirShared = append(st.activeDirShared, sc)
+		}
 	}
 	return nil
 }
@@ -799,6 +1289,7 @@ func (s *Scanner) scanLibraryTree(
 	if err := s.walkStorage(ctx, target, state); err != nil {
 		return err
 	}
+	state.finishStreamDirs()
 	if err := state.flushPending(ctx); err != nil {
 		return err
 	}

@@ -151,7 +151,9 @@ func (r *PGRepository) runTx(ctx context.Context, fn func(pgx.Tx) error) error {
 
 func scanExistingAssetRow(rows pgx.Rows, dst *ExistingAsset) error {
 	return rows.Scan(
-		&dst.AssetID, &dst.ItemID, &dst.RelPath, &dst.FileSize, &dst.MtimeNS, &dst.ETag,
+		&dst.AssetID, &dst.ItemID, &dst.VersionID, &dst.PartIndex, &dst.SourceKey,
+		&dst.VersionLabel, &dst.ItemCanonicalKey, &dst.ItemActive,
+		&dst.RelPath, &dst.FileSize, &dst.MtimeNS, &dst.ETag,
 		&dst.MediaRevision, &dst.JobsRevision, &dst.Fingerprint, &dst.Status, &dst.SidecarDigest,
 	)
 }
@@ -186,13 +188,16 @@ func scanExistingAssetSlice(rows pgx.Rows, limit int) (ExistingAssetPage, error)
 	}, nil
 }
 
-const existingAssetColumnsSQL = `a.id, COALESCE(v.item_id, 0), a.rel_path, a.file_size, a.mtime_ns, a.etag,
+const existingAssetColumnsSQL = `a.id, COALESCE(v.item_id, 0), COALESCE(a.version_id, 0), a.part_index, a.source_key,
+	       COALESCE(v.label, ''), COALESCE(ci.canonical_key, ''), (ci.id IS NOT NULL AND ci.deleted_at IS NULL),
+	       a.rel_path, a.file_size, a.mtime_ns, a.etag,
 	       a.media_revision, a.jobs_revision, a.fingerprint, a.status, a.sidecar_digest`
 
 const existingAssetSelectPrefixSQL = `
 	SELECT ` + existingAssetColumnsSQL + `
 	FROM media_assets a
 	LEFT JOIN media_versions v ON v.id = a.version_id
+	LEFT JOIN catalog_items ci ON ci.id = v.item_id
 	WHERE a.library_id = $1`
 
 const existingAssetOrderLimitSuffixSQL = `
@@ -422,6 +427,7 @@ func (r *PGRepository) LoadRelocationCandidates(ctx context.Context, libraryID i
 			 AND a.fingerprint = u.fp
 			 AND a.file_size = u.fs
 			LEFT JOIN media_versions v ON v.id = a.version_id
+			LEFT JOIN catalog_items ci ON ci.id = v.item_id
 			WHERE a.fingerprint <> ''
 			  AND a.status IN ('active', 'missing')`,
 			libraryID, fps, sizes,
@@ -500,7 +506,7 @@ func (r *PGRepository) upsertBatchInternal(
 		var unstampedItemIDs []int64
 		if len(batch.Assets) > 0 {
 			var err error
-			records, err = r.upsertAssetsBulkTx(ctx, tx, libraryID, batch.Assets, markJobsSynced, touchSearchInBatch, &unstampedItemIDs)
+			records, err = r.upsertAssetsBulkTx(ctx, tx, libraryID, batch.Assets, batch.ExistingChecked, markJobsSynced, touchSearchInBatch, &unstampedItemIDs)
 			if err != nil {
 				return err
 			}
