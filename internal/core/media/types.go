@@ -8,6 +8,7 @@ import (
 
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/ingest"
+	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/probe"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
@@ -109,7 +110,7 @@ type AssetResolver interface {
 }
 
 // MediaIndexBuilder constructs a binary goby.idx.v2 index blob for an asset
-// (implemented in production by the resident Rust goby-gpu-helper pool).
+// (implemented in production by PureGoMediaIndexBuilder).
 type MediaIndexBuilder interface {
 	BuildMediaIndex(
 		ctx context.Context,
@@ -118,6 +119,26 @@ type MediaIndexBuilder interface {
 		sourceMtimeNS int64,
 		videoIdx int,
 		audioIdxs []int,
+	) ([]byte, error)
+}
+
+// DirectMediaIndexBuilder is optionally implemented by in-process
+// MediaIndexBuilder implementations to return a ready-to-use in-memory
+// *cmaf.MultiAudioIndex and *cmaf.PrebuiltInits directly on the hot L3 miss
+// path without a goby.idx.v2 binary marshal/unmarshal round-trip.
+type DirectMediaIndexBuilder interface {
+	MediaIndexBuilder
+	BuildDirectMediaIndex(
+		ctx context.Context,
+		backend storage.Backend,
+		relPath string,
+		videoIdx int,
+		audioIdxs []int,
+	) (*cmaf.MultiAudioIndex, *cmaf.PrebuiltInits, error)
+	MarshalMediaIndex(
+		idx *cmaf.MultiAudioIndex,
+		prebuilt *cmaf.PrebuiltInits,
+		sourceMtimeNS int64,
 	) ([]byte, error)
 }
 

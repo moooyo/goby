@@ -5,10 +5,11 @@ import (
 	"sort"
 )
 
-type mkvCueEntry struct {
-	cueTime       int64 // in TimestampScale units
-	timeMS        int64 // in milliseconds
-	clusterOffset int64 // absolute file offset of Cluster element
+// MKVCueEntry is a single Matroska cue point pointing to a Cluster offset.
+type MKVCueEntry struct {
+	CueTime       int64 // in TimestampScale units
+	TimeMS        int64 // in milliseconds
+	ClusterOffset int64 // absolute file offset of Cluster element
 }
 
 type mkvTrackInfo struct {
@@ -63,7 +64,7 @@ func resolveMKVSegmentScanBounds(m *mkvMultiAudioIndex, durationMS int64, seg Se
 		startCue = 0
 	} else {
 		pos := sort.Search(len(m.cues), func(i int) bool {
-			return m.cues[i].timeMS > seg.StartMS
+			return m.cues[i].TimeMS > seg.StartMS
 		}) - 1
 		if pos > 0 {
 			startCue = pos
@@ -79,7 +80,7 @@ func resolveMKVSegmentScanBounds(m *mkvMultiAudioIndex, durationMS int64, seg Se
 			endCue = seg.EndCueIndex
 		} else {
 			cand := sort.Search(len(m.cues), func(i int) bool {
-				return m.cues[i].timeMS >= seg.EndMS
+				return m.cues[i].TimeMS >= seg.EndMS
 			})
 			if cand <= startCue && startCue+1 < len(m.cues) {
 				cand = startCue + 1
@@ -92,10 +93,10 @@ func resolveMKVSegmentScanBounds(m *mkvMultiAudioIndex, durationMS int64, seg Se
 		}
 	}
 
-	startClusterOffset := m.cues[startCue].clusterOffset
+	startClusterOffset := m.cues[startCue].ClusterOffset
 	endClusterOffset := m.segEndOffset
 	if !isLastSeg && endCue < len(m.cues) {
-		endClusterOffset = m.cues[endCue].clusterOffset
+		endClusterOffset = m.cues[endCue].ClusterOffset
 	}
 
 	scanStartCue := startCue
@@ -105,7 +106,7 @@ func resolveMKVSegmentScanBounds(m *mkvMultiAudioIndex, durationMS int64, seg Se
 
 	scanEndOffset := m.segEndOffset
 	if !isLastSeg && endCue+1 < len(m.cues) {
-		scanEndOffset = m.cues[endCue+1].clusterOffset
+		scanEndOffset = m.cues[endCue+1].ClusterOffset
 	}
 
 	return mkvSegmentScanBounds{
@@ -156,13 +157,13 @@ func scanMKVSegmentFrameRefs(
 	}
 
 	for cueIdx := bounds.scanStartCue; cueIdx < len(m.cues); cueIdx++ {
-		spanStart := m.cues[cueIdx].clusterOffset
+		spanStart := m.cues[cueIdx].ClusterOffset
 		if spanStart >= bounds.scanEndOffset {
 			break
 		}
 		spanEnd := m.segEndOffset
-		if cueIdx+1 < len(m.cues) && m.cues[cueIdx+1].clusterOffset > spanStart {
-			spanEnd = m.cues[cueIdx+1].clusterOffset
+		if cueIdx+1 < len(m.cues) && m.cues[cueIdx+1].ClusterOffset > spanStart {
+			spanEnd = m.cues[cueIdx+1].ClusterOffset
 		}
 		if spanEnd > bounds.scanEndOffset {
 			spanEnd = bounds.scanEndOffset

@@ -52,21 +52,21 @@ func ResolveMKVWindowSpanWithExtraCues(idx *MultiAudioIndex, startMS, endMS int6
 	startMS = max(startMS, 0)
 	extraLeadingCues = max(extraLeadingCues, 0)
 
-	startCue := max(sort.Search(len(m.cues), func(i int) bool { return m.cues[i].timeMS > startMS })-1-extraLeadingCues, 0)
+	startCue := max(sort.Search(len(m.cues), func(i int) bool { return m.cues[i].TimeMS > startMS })-1-extraLeadingCues, 0)
 
 	endCue := len(m.cues)
 	if endMS > 0 {
-		cand := max(sort.Search(len(m.cues), func(i int) bool { return m.cues[i].timeMS >= endMS }), startCue+1)
+		cand := max(sort.Search(len(m.cues), func(i int) bool { return m.cues[i].TimeMS >= endMS }), startCue+1)
 		if cand < len(m.cues) {
 			endCue = cand
 		}
 	}
 
-	actualStartMS := m.cues[startCue].timeMS
+	actualStartMS := m.cues[startCue].TimeMS
 	preRollMS := max(startMS-actualStartMS, 0)
-	startOff, endOff := m.cues[startCue].clusterOffset, m.segEndOffset
+	startOff, endOff := m.cues[startCue].ClusterOffset, m.segEndOffset
 	if endCue < len(m.cues) {
-		endOff = m.cues[endCue].clusterOffset
+		endOff = m.cues[endCue].ClusterOffset
 	}
 	return MKVWindowSpan{
 		StartCue: startCue, EndCue: endCue, StartMS: actualStartMS,
@@ -105,11 +105,11 @@ func WriteMKVRawWindowWithExtraCues(ctx context.Context, r io.ReaderAt, idx *Mul
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		spanStart := m.cues[cueIdx].clusterOffset
+		spanStart := m.cues[cueIdx].ClusterOffset
 		spanEnd := m.segEndOffset
 		isLastCue := cueIdx+1 >= len(m.cues)
-		if !isLastCue && m.cues[cueIdx+1].clusterOffset > spanStart {
-			spanEnd = m.cues[cueIdx+1].clusterOffset
+		if !isLastCue && m.cues[cueIdx+1].ClusterOffset > spanStart {
+			spanEnd = m.cues[cueIdx+1].ClusterOffset
 		}
 		if spanEnd <= spanStart {
 			continue
@@ -260,10 +260,10 @@ func walkMKVCueSpans(
 	onBlock func(blk MKVDecodedBlock, clusterTS int64, blockDur uint64, clusterOffset int64) bool,
 ) error {
 	for cueIdx := startCue; cueIdx < endCue; cueIdx++ {
-		spanStart := m.cues[cueIdx].clusterOffset
+		spanStart := m.cues[cueIdx].ClusterOffset
 		spanEnd := m.segEndOffset
-		if cueIdx+1 < len(m.cues) && m.cues[cueIdx+1].clusterOffset > spanStart {
-			spanEnd = m.cues[cueIdx+1].clusterOffset
+		if cueIdx+1 < len(m.cues) && m.cues[cueIdx+1].ClusterOffset > spanStart {
+			spanEnd = m.cues[cueIdx+1].ClusterOffset
 		}
 		if spanEnd <= spanStart {
 			continue
@@ -302,7 +302,7 @@ func ExtractMKVTextSubtitles(
 	endCue := len(m.cues)
 	if startMS > 0 {
 		pos := sort.Search(len(m.cues), func(i int) bool {
-			return m.cues[i].timeMS > startMS
+			return m.cues[i].TimeMS > startMS
 		}) - 1
 		if pos > 0 {
 			// Back up one cue so subtitles starting before startMS and overlapping
@@ -312,7 +312,7 @@ func ExtractMKVTextSubtitles(
 	}
 	if endMS > 0 {
 		cand := sort.Search(len(m.cues), func(i int) bool {
-			return m.cues[i].timeMS >= endMS
+			return m.cues[i].TimeMS >= endMS
 		})
 		if cand < endCue {
 			endCue = cand

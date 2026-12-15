@@ -6,14 +6,16 @@ import (
 	"sort"
 )
 
-type mp4STTSEntry struct {
-	count uint32
-	delta uint32
+// MP4STTSEntry is a run-length entry in an MP4 stts (decoding time-to-sample) table.
+type MP4STTSEntry struct {
+	Count uint32
+	Delta uint32
 }
 
-type mp4CTTSEntry struct {
-	count  uint32
-	offset int32
+// MP4CTTSEntry is a run-length entry in an MP4 ctts (composition time offset) table.
+type MP4CTTSEntry struct {
+	Count  uint32
+	Offset int32
 }
 
 type mp4TimeCheckpoint struct {
@@ -29,11 +31,16 @@ type mp4CTSCheckpoint struct {
 	entryOffset uint32
 }
 
-type mp4STSCEntry struct {
-	firstChunk      uint32 // 1-based
-	samplesPerChunk uint32
-	firstSample     uint32 // 0-based cumulative sample index at firstChunk
+// MP4STSCEntry maps a starting 1-based chunk index to its samples-per-chunk count
+// and cumulative 0-based first sample index.
+type MP4STSCEntry struct {
+	FirstChunk      uint32 // 1-based
+	SamplesPerChunk uint32
+	FirstSample     uint32 // 0-based cumulative sample index at FirstChunk
 }
+
+// MP4TrackTable holds the parsed, checkpointed sample tables for one MP4 track.
+type MP4TrackTable = mp4TrackTable
 
 type mp4TrackTable struct {
 	cfg           TrackConfig
@@ -42,12 +49,12 @@ type mp4TrackTable struct {
 	sampleSizes   []uint32 // nil when constSize != 0
 	stco32        []uint32 // populated when stco is present
 	co64          []uint64 // populated when co64 is present
-	stsc          []mp4STSCEntry
+	stsc          []MP4STSCEntry
 	stss          []uint32 // 1-based sync sample indices; nil means all samples are sync
 	hasSTSS       bool
-	stts          []mp4STTSEntry
+	stts          []MP4STTSEntry
 	sttsCheckpts  []mp4TimeCheckpoint
-	ctts          []mp4CTTSEntry
+	ctts          []MP4CTTSEntry
 	cttsCheckpts  []mp4CTSCheckpoint
 	totalDuration int64
 
@@ -61,7 +68,6 @@ type mp4TrackTable struct {
 	editShift int64
 	dtsShift  int64
 	ctsShift  int32
-	rawELST   []byte
 }
 
 func (t *mp4TrackTable) chunkCount() uint32 {
@@ -79,40 +85,40 @@ func readFullAt(r io.ReaderAt, buf []byte, off int64) (int, error) {
 	return n, err
 }
 
-func populateSTSCFirstSamples(entries []mp4STSCEntry) error {
+func populateSTSCFirstSamples(entries []MP4STSCEntry) error {
 	if len(entries) == 0 {
 		return ErrFallback{Reason: "mp4_truncated_stsc"}
 	}
 	var cumSamples uint64
 	for i := range entries {
-		firstChunk := entries[i].firstChunk
-		spc := entries[i].samplesPerChunk
-		if firstChunk == 0 || spc == 0 || (i > 0 && firstChunk <= entries[i-1].firstChunk) {
+		firstChunk := entries[i].FirstChunk
+		spc := entries[i].SamplesPerChunk
+		if firstChunk == 0 || spc == 0 || (i > 0 && firstChunk <= entries[i-1].FirstChunk) {
 			return ErrFallback{Reason: "mp4_invalid_stsc"}
 		}
 		if i > 0 {
-			chunksInPrev := uint64(firstChunk - entries[i-1].firstChunk)
-			cumSamples += chunksInPrev * uint64(entries[i-1].samplesPerChunk)
+			chunksInPrev := uint64(firstChunk - entries[i-1].FirstChunk)
+			cumSamples += chunksInPrev * uint64(entries[i-1].SamplesPerChunk)
 			if cumSamples > math.MaxUint32 {
 				return ErrFallback{Reason: "mp4_invalid_stsc"}
 			}
 		}
-		entries[i].firstSample = uint32(cumSamples)
+		entries[i].FirstSample = uint32(cumSamples)
 	}
 	return nil
 }
 
-func buildSTTSCheckpoints(entries []mp4STTSEntry, memSoFar int64) ([]mp4TimeCheckpoint, int64, int64, error) {
+func buildSTTSCheckpoints(entries []MP4STTSEntry, memSoFar int64) ([]mp4TimeCheckpoint, int64, int64, error) {
 	var checkpoints []mp4TimeCheckpoint
 	var curSample uint32
 	var curDTS int64
 	var nextCk uint32
 
 	for i, e := range entries {
-		if e.count == 0 {
+		if e.Count == 0 {
 			continue
 		}
-		runEnd := curSample + e.count
+		runEnd := curSample + e.Count
 		if runEnd < curSample {
 			return nil, 0, 0, ErrFallback{Reason: "mp4_invalid_stts"}
 		}
@@ -122,7 +128,7 @@ func buildSTTSCheckpoints(entries []mp4STTSEntry, memSoFar int64) ([]mp4TimeChec
 				sampleIdx:   nextCk,
 				entryIdx:    uint32(i),
 				entryOffset: inRun,
-				cumDTS:      curDTS + int64(inRun)*int64(e.delta),
+				cumDTS:      curDTS + int64(inRun)*int64(e.Delta),
 			})
 			if memSoFar+int64(len(checkpoints))*24 > MaxIndexMemoryBytes {
 				return nil, 0, 0, ErrFallback{Reason: "mp4_index_too_large"}
@@ -134,21 +140,21 @@ func buildSTTSCheckpoints(entries []mp4STTSEntry, memSoFar int64) ([]mp4TimeChec
 			nextCk += MP4TimeCheckpointInterval
 		}
 		curSample = runEnd
-		curDTS += int64(e.count) * int64(e.delta)
+		curDTS += int64(e.Count) * int64(e.Delta)
 	}
 	return checkpoints, curDTS, int64(len(checkpoints)) * 24, nil
 }
 
-func buildCTTSCheckpoints(entries []mp4CTTSEntry, memSoFar int64) ([]mp4CTSCheckpoint, int64, error) {
+func buildCTTSCheckpoints(entries []MP4CTTSEntry, memSoFar int64) ([]mp4CTSCheckpoint, int64, error) {
 	var checkpoints []mp4CTSCheckpoint
 	var curSample uint32
 	var nextCk uint32
 
 	for i, e := range entries {
-		if e.count == 0 {
+		if e.Count == 0 {
 			continue
 		}
-		runEnd := curSample + e.count
+		runEnd := curSample + e.Count
 		if runEnd < curSample {
 			return nil, 0, ErrFallback{Reason: "mp4_invalid_ctts"}
 		}
@@ -217,13 +223,13 @@ func (t *mp4TrackTable) dtsAt(idx int) int64 {
 		dts = ck.cumDTS
 	}
 	for int(eIdx) < len(t.stts) && curSample < uIdx {
-		avail := t.stts[eIdx].count - eOff
+		avail := t.stts[eIdx].Count - eOff
 		need := uIdx - curSample
 		if need < avail {
-			dts += int64(need) * int64(t.stts[eIdx].delta)
+			dts += int64(need) * int64(t.stts[eIdx].Delta)
 			return dts
 		}
-		dts += int64(avail) * int64(t.stts[eIdx].delta)
+		dts += int64(avail) * int64(t.stts[eIdx].Delta)
 		curSample += avail
 		eIdx++
 		eOff = 0
@@ -250,15 +256,15 @@ func (t *mp4TrackTable) durationAt(idx int) uint32 {
 		curSample = ck.sampleIdx
 	}
 	for int(eIdx) < len(t.stts) {
-		avail := t.stts[eIdx].count - eOff
+		avail := t.stts[eIdx].Count - eOff
 		if uIdx < curSample+avail {
-			return t.stts[eIdx].delta
+			return t.stts[eIdx].Delta
 		}
 		curSample += avail
 		eIdx++
 		eOff = 0
 	}
-	return t.stts[len(t.stts)-1].delta
+	return t.stts[len(t.stts)-1].Delta
 }
 
 func (t *mp4TrackTable) ctsAt(idx int) int32 {
@@ -280,9 +286,9 @@ func (t *mp4TrackTable) ctsAt(idx int) int32 {
 		curSample = ck.sampleIdx
 	}
 	for int(eIdx) < len(t.ctts) {
-		avail := t.ctts[eIdx].count - eOff
+		avail := t.ctts[eIdx].Count - eOff
 		if uIdx < curSample+avail {
-			return t.ctts[eIdx].offset
+			return t.ctts[eIdx].Offset
 		}
 		curSample += avail
 		eIdx++
@@ -315,14 +321,14 @@ func (t *mp4TrackTable) sampleAtDTS(targetDTS int64) int {
 	}
 	for int(eIdx) < len(t.stts) {
 		e := t.stts[eIdx]
-		avail := e.count - eOff
-		runDur := int64(avail) * int64(e.delta)
+		avail := e.Count - eOff
+		runDur := int64(avail) * int64(e.Delta)
 		if dts+runDur > targetDTS {
-			if e.delta == 0 {
+			if e.Delta == 0 {
 				return int(curSample)
 			}
 			rem := targetDTS - dts
-			step := uint32((rem + int64(e.delta) - 1) / int64(e.delta))
+			step := uint32((rem + int64(e.Delta) - 1) / int64(e.Delta))
 			return int(curSample + step)
 		}
 		dts += runDur
@@ -349,17 +355,17 @@ func (t *mp4TrackTable) locateSampleChunk(sampleIdx uint32) (chunkIdx uint32, ch
 		return 0, 0, 0, false
 	}
 	pos := sort.Search(len(t.stsc), func(i int) bool {
-		return t.stsc[i].firstSample > sampleIdx
+		return t.stsc[i].FirstSample > sampleIdx
 	}) - 1
 	if pos < 0 {
 		return 0, 0, 0, false
 	}
 	e := t.stsc[pos]
-	rel := sampleIdx - e.firstSample
-	chunkDelta := rel / e.samplesPerChunk
-	chunkIdx = (e.firstChunk - 1) + chunkDelta
-	chunkFirstSample = e.firstSample + chunkDelta*e.samplesPerChunk
-	return chunkIdx, chunkFirstSample, e.samplesPerChunk, true
+	rel := sampleIdx - e.FirstSample
+	chunkDelta := rel / e.SamplesPerChunk
+	chunkIdx = (e.FirstChunk - 1) + chunkDelta
+	chunkFirstSample = e.FirstSample + chunkDelta*e.SamplesPerChunk
+	return chunkIdx, chunkFirstSample, e.SamplesPerChunk, true
 }
 
 // mp4ChunkCursor walks sequential sample file offsets in amortized O(1) per sample.
@@ -836,13 +842,13 @@ func (idx *MultiAudioIndex) SegmentByteRange(seg SegmentSpec) (offset int64, len
 		if endCue <= startCue {
 			endCue = startCue + 1
 		}
-		startOff := m.cues[startCue].clusterOffset
+		startOff := m.cues[startCue].ClusterOffset
 		// Match readMKVSegmentTracks's +1 lookahead cue scan span so
 		// BlockReadAheadCache.PrefetchRange warms every block the next
 		// sequential MKV segment will read.
 		endOff := m.segEndOffset
-		if endCue+1 < len(m.cues) && m.cues[endCue+1].clusterOffset > startOff {
-			endOff = m.cues[endCue+1].clusterOffset
+		if endCue+1 < len(m.cues) && m.cues[endCue+1].ClusterOffset > startOff {
+			endOff = m.cues[endCue+1].ClusterOffset
 		}
 		if endOff <= startOff {
 			return 0, 0, false
