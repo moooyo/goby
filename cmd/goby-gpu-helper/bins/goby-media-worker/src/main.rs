@@ -30,6 +30,7 @@ impl HelperHandler for GpuHandler {
         spec: serde_json::Value,
         in_file: Option<File>,
         out_file: Option<File>,
+        arena_file: Option<File>,
         cancel: &Arc<CancelState>,
     ) -> (String, JobResult, Option<serde_json::Value>) {
         if kind != "transcode" {
@@ -58,8 +59,8 @@ impl HelperHandler for GpuHandler {
         };
         let jid = job.job_id.clone();
         let res = match job.mode.as_str() {
-            "audio_cmaf" => run_audio_cmaf(&job, &self.hw.audio_cache, in_file, out_file, cancel),
-            "window_cmaf" => run_window_cmaf(&job, &self.hw, in_file, out_file, cancel),
+            "audio_cmaf" => run_audio_cmaf(&job, &self.hw.audio_cache, in_file, out_file, arena_file, cancel),
+            "window_cmaf" => run_window_cmaf(&job, &self.hw, in_file, out_file, arena_file, cancel),
             other => JobResult::error("unsupported", true, format!("unsupported mode '{}'", other)),
         };
         (jid, res, None)
@@ -86,6 +87,7 @@ impl HelperHandler for CpuHandler {
         spec: serde_json::Value,
         in_file: Option<File>,
         out_file: Option<File>,
+        arena_file: Option<File>,
         cancel: &Arc<CancelState>,
     ) -> (String, JobResult, Option<serde_json::Value>) {
         match kind {
@@ -109,7 +111,7 @@ impl HelperHandler for CpuHandler {
                 };
                 let jid = job.job_id.clone();
                 let res = match job.mode.as_str() {
-                    "audio_cmaf" => run_audio_cmaf(&job, &self.audio_cache, in_file, out_file, cancel),
+                    "audio_cmaf" => run_audio_cmaf(&job, &self.audio_cache, in_file, out_file, arena_file, cancel),
                     other => JobResult::error("unsupported", true, format!("unsupported mode '{}' for cpu profile", other)),
                 };
                 (jid, res, None)
@@ -257,6 +259,7 @@ impl HelperHandler for FontHandler {
         spec: serde_json::Value,
         in_file: Option<File>,
         out_file: Option<File>,
+        _arena_file: Option<File>,
         cancel: &Arc<CancelState>,
     ) -> (String, JobResult, Option<serde_json::Value>) {
         if kind != "subset_font" {

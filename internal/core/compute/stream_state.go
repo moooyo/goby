@@ -42,6 +42,16 @@ type inFlightPart struct {
 	hdr    mediaframe.Header
 	hasHdr bool
 	data   []byte
+	arena  *segcache.ArenaFile
+	offset int64
+	length int64
+}
+
+func (p inFlightPart) byteLen() int {
+	if p.arena != nil {
+		return int(p.length)
+	}
+	return len(p.data)
 }
 
 type inFlightSegment struct {
@@ -88,6 +98,8 @@ type activeStream struct {
 	batchSize     atomic.Int32
 	emitted       map[int]struct{}
 	inFlight      map[int]*inFlightSegment
+	arenas        []*segcache.ArenaFile // retained while producer or activeReaders reference in-flight Arena parts
+	activeReaders int
 	ownerAttached bool
 	isPrefetch    bool
 	trimmed       bool
@@ -118,6 +130,50 @@ func newActiveStream(parent context.Context, sessionID int64, key streamIdentity
 		emitCh:        make(chan struct{}),
 		cursorWake:    make(chan struct{}, 1),
 	}
+}
+
+func (st *activeStream) retainArena(a *segcache.ArenaFile) {
+	if a == nil {
+		return
+	}
+	st.mu.Lock()
+	for _, existing := range st.arenas {
+		if existing == a {
+			st.mu.Unlock()
+			return
+		}
+	}
+	if a.Acquire() {
+		st.arenas = append(st.arenas, a)
+	}
+	st.mu.Unlock()
+}
+
+func (st *activeStream) enterReader() {
+	st.mu.Lock()
+	st.activeReaders++
+	st.mu.Unlock()
+}
+
+func (st *activeStream) leaveReader() {
+	st.mu.Lock()
+	if st.activeReaders > 0 {
+		st.activeReaders--
+	}
+	toRelease := st.releaseArenasIfIdleLocked()
+	st.mu.Unlock()
+	for _, a := range toRelease {
+		_ = a.Release()
+	}
+}
+
+func (st *activeStream) releaseArenasIfIdleLocked() []*segcache.ArenaFile {
+	if !st.finished || st.activeReaders > 0 || len(st.arenas) == 0 {
+		return nil
+	}
+	out := st.arenas
+	st.arenas = nil
+	return out
 }
 
 func (st *activeStream) addSubscriber(sessionID int64, lane string, segIdx int, intentRev int64, cancelCh chan struct{}) uint64 {
@@ -440,26 +496,57 @@ type batchTracker struct {
 	cancels         map[uint64]func() *activeStream
 }
 
+func cachedHeaderForSegment(segIdx int, size int64) mediaframe.Header {
+	hdr := mediaframe.Header{
+		Version:    mediaframe.Version1,
+		Type:       mediaframe.TypePart,
+		Flags:      mediaframe.FlagCached | mediaframe.FlagFinalPart,
+		SegIndex:   uint32(max(0, segIdx)),
+		PartIndex:  0,
+		PayloadLen: uint32(size),
+	}
+	if segIdx < 0 {
+		hdr.Type = mediaframe.TypeInit
+		hdr.Flags = mediaframe.FlagCached
+		hdr.SegIndex = mediaframe.NoSegment
+		hdr.PartIndex = mediaframe.NoPart
+	}
+	return hdr
+}
+
+func deliverCached(
+	segIdx int,
+	handle *segcache.SegmentHandle,
+	data []byte,
+	writeChunk SegmentChunkSink,
+	writePart SegmentPartSink,
+	writeHandle SegmentHandlePartSink,
+) (int, error) {
+	if writeHandle != nil {
+		if handle == nil {
+			if len(data) == 0 {
+				return 0, nil
+			}
+			b := segcache.BorrowedBytesHandle(data)
+			handle = &b
+		}
+		if handle.Len() == 0 {
+			return 0, nil
+		}
+		if werr := writeHandle(cachedHeaderForSegment(segIdx, handle.Len()), handle); werr != nil {
+			return 0, werr
+		}
+		return int(handle.Len()), nil
+	}
+	return deliverCachedSegment(segIdx, data, writeChunk, writePart)
+}
+
 func deliverCachedSegment(segIdx int, data []byte, writeChunk SegmentChunkSink, writePart SegmentPartSink) (int, error) {
 	if writePart != nil {
 		if len(data) == 0 {
 			return 0, nil
 		}
-		hdr := mediaframe.Header{
-			Version:    mediaframe.Version1,
-			Type:       mediaframe.TypePart,
-			Flags:      mediaframe.FlagCached | mediaframe.FlagFinalPart,
-			SegIndex:   uint32(max(0, segIdx)),
-			PartIndex:  0,
-			PayloadLen: uint32(len(data)),
-		}
-		if segIdx < 0 {
-			hdr.Type = mediaframe.TypeInit
-			hdr.Flags = mediaframe.FlagCached
-			hdr.SegIndex = mediaframe.NoSegment
-			hdr.PartIndex = mediaframe.NoPart
-		}
-		if werr := writePart(hdr, data); werr != nil {
+		if werr := writePart(cachedHeaderForSegment(segIdx, int64(len(data))), data); werr != nil {
 			return 0, werr
 		}
 		return len(data), nil
@@ -470,14 +557,37 @@ func deliverCachedSegment(segIdx int, data []byte, writeChunk SegmentChunkSink, 
 	return len(data), nil
 }
 
-func deliverInFlightPart(p inFlightPart, writeChunk SegmentChunkSink, writePart SegmentPartSink) error {
-	if writePart != nil {
-		if p.hasHdr {
-			return writePart(p.hdr, p.data)
-		}
-		return writePart(mediaframe.Header{}, p.data)
+func deliverInFlightPart(
+	p inFlightPart,
+	writeChunk SegmentChunkSink,
+	writePart SegmentPartSink,
+	writeHandle SegmentHandlePartSink,
+) error {
+	var hdr mediaframe.Header
+	if p.hasHdr {
+		hdr = p.hdr
 	}
-	return writeChunk(p.data)
+	if writeHandle != nil {
+		var h segcache.SegmentHandle
+		if p.arena != nil {
+			h = segcache.BorrowedArenaHandle(p.arena, p.offset, p.length)
+		} else {
+			h = segcache.BorrowedBytesHandle(p.data)
+		}
+		return writeHandle(hdr, &h)
+	}
+	data := p.data
+	if p.arena != nil {
+		raw, err := p.arena.ReadRange(p.offset, p.length)
+		if err != nil {
+			return err
+		}
+		data = raw
+	}
+	if writePart != nil {
+		return writePart(hdr, data)
+	}
+	return writeChunk(data)
 }
 
 func (s *Scheduler) subscribeToStreamLocked(
@@ -688,13 +798,18 @@ func (s *Scheduler) streamFromActive(
 	key segcache.SegmentKey,
 	writeChunk SegmentChunkSink,
 	writePart SegmentPartSink,
+	writeHandle SegmentHandlePartSink,
 ) (wroteBytes int, ok bool, err error) {
+	st.enterReader()
+	defer st.leaveReader()
+
 	var writeFailed bool
 	defer func() {
 		detachOwner := sess != nil && (sess.id < 0 || (!ok && (ctx.Err() != nil || writeFailed)))
 		s.unsubscribeFromStream(sess, ref, detachOwner)
 	}()
 
+	preferHandle := writeHandle != nil
 	var subCancelCh <-chan struct{}
 	if ref != nil {
 		subCancelCh = ref.cancelCh
@@ -702,8 +817,9 @@ func (s *Scheduler) streamFromActive(
 
 	seg, alreadyEmitted := st.getOrCreateInFlight(key.Index)
 	if alreadyEmitted {
-		if data, cerr := segcache.LocalStore(s.cache).Get(ctx, key); cerr == nil {
-			wrote, werr := deliverCachedSegment(key.Index, data, writeChunk, writePart)
+		if cachedHandle, cachedData, hit := s.lookupCachedForDelivery(ctx, key, preferHandle); hit {
+			wrote, werr := deliverCached(key.Index, cachedHandle, cachedData, writeChunk, writePart, writeHandle)
+			_ = cachedHandle.Close()
 			if werr != nil {
 				writeFailed = true
 				return wrote, false, werr
@@ -727,14 +843,15 @@ func (s *Scheduler) streamFromActive(
 		seg.mu.Unlock()
 
 		for _, part := range pending {
-			if len(part.data) == 0 {
+			plen := part.byteLen()
+			if plen == 0 {
 				continue
 			}
-			if werr := deliverInFlightPart(part, writeChunk, writePart); werr != nil {
+			if werr := deliverInFlightPart(part, writeChunk, writePart, writeHandle); werr != nil {
 				writeFailed = true
 				return wroteBytes, false, werr
 			}
-			wroteBytes += len(part.data)
+			wroteBytes += plen
 		}
 
 		if complete {
@@ -765,21 +882,23 @@ func (s *Scheduler) streamFromActive(
 			seg.mu.Unlock()
 
 			for _, part := range tail {
-				if len(part.data) == 0 {
+				plen := part.byteLen()
+				if plen == 0 {
 					continue
 				}
-				if werr := deliverInFlightPart(part, writeChunk, writePart); werr != nil {
+				if werr := deliverInFlightPart(part, writeChunk, writePart, writeHandle); werr != nil {
 					writeFailed = true
 					return wroteBytes, false, werr
 				}
-				wroteBytes += len(part.data)
+				wroteBytes += plen
 			}
 			if complete {
 				return wroteBytes, true, nil
 			}
 			if wroteBytes == 0 {
-				if data, cerr := segcache.LocalStore(s.cache).Get(ctx, key); cerr == nil {
-					wrote, werr := deliverCachedSegment(key.Index, data, writeChunk, writePart)
+				if cachedHandle, cachedData, hit := s.lookupCachedForDelivery(ctx, key, preferHandle); hit {
+					wrote, werr := deliverCached(key.Index, cachedHandle, cachedData, writeChunk, writePart, writeHandle)
+					_ = cachedHandle.Close()
 					if werr != nil {
 						writeFailed = true
 						return wrote, false, werr

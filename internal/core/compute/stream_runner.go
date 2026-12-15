@@ -127,7 +127,7 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 	runCtx := withBatchModeRecorder(st.ctx, &st.batchSize)
 
 	recordedBatch := false
-	emitPart := func(segIdx int, hdr mediaframe.Header, chunk []byte, isFinal bool) error {
+	emitArenaPart := func(segIdx int, part StreamPart, isFinal bool) error {
 		if err := st.ctx.Err(); err != nil {
 			return err
 		}
@@ -145,13 +145,26 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 			return nil
 		}
 
+		if part.Arena != nil {
+			st.retainArena(part.Arena)
+		}
+
+		hdr := part.Header
 		hasHdr := segIdx >= 0 && hdr.Type == mediaframe.TypePart
+		plen := int(part.Len())
 
 		if !isFinal {
-			if len(chunk) > 0 {
+			if plen > 0 {
 				seg.mu.Lock()
-				seg.parts = append(seg.parts, inFlightPart{hdr: hdr, hasHdr: hasHdr, data: chunk})
-				seg.totalSize += len(chunk)
+				seg.parts = append(seg.parts, inFlightPart{
+					hdr:    hdr,
+					hasHdr: hasHdr,
+					data:   part.Data,
+					arena:  part.Arena,
+					offset: part.Offset,
+					length: part.Length,
+				})
+				seg.totalSize += plen
 				close(seg.notify)
 				seg.notify = make(chan struct{})
 				seg.mu.Unlock()
@@ -159,27 +172,78 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 			return nil
 		}
 
-		// Final chunk/marker for segIdx: assemble the complete immutable raw fMP4
-		// segment bytes, verify the stream was not canceled/preempted, commit ONCE
-		// to segcache, then mark complete and wake all progressive subscribers.
+		// Final chunk/marker for segIdx: if all parts are contiguous in the same
+		// ArenaFile, register directly into segcache with zero Go heap allocation
+		// or byte copying; otherwise assemble the immutable byte slice once.
 		seg.mu.Lock()
-		if len(chunk) > 0 {
-			seg.parts = append(seg.parts, inFlightPart{hdr: hdr, hasHdr: hasHdr, data: chunk})
-			seg.totalSize += len(chunk)
+		if plen > 0 {
+			seg.parts = append(seg.parts, inFlightPart{
+				hdr:    hdr,
+				hasHdr: hasHdr,
+				data:   part.Data,
+				arena:  part.Arena,
+				offset: part.Offset,
+				length: part.Length,
+			})
+			seg.totalSize += plen
 		}
-		var completeBytes []byte
-		assembled := len(seg.parts) > 1
-		switch len(seg.parts) {
-		case 0:
-		case 1:
-			completeBytes = seg.parts[0].data
-		default:
-			completeBytes = make([]byte, 0, seg.totalSize)
+		var (
+			contiguousArena  *segcache.ArenaFile
+			contiguousOffset int64
+			contiguousLen    int64
+			completeBytes    []byte
+			assembled        bool
+			readErr          error
+		)
+		if len(seg.parts) > 0 && seg.parts[0].arena != nil {
+			a := seg.parts[0].arena
+			startOff := seg.parts[0].offset
+			curOff := startOff
+			allContiguous := true
 			for _, p := range seg.parts {
-				completeBytes = append(completeBytes, p.data...)
+				if p.arena != a || p.offset != curOff || p.length <= 0 {
+					allContiguous = false
+					break
+				}
+				curOff += p.length
+			}
+			if allContiguous && curOff > startOff {
+				contiguousArena = a
+				contiguousOffset = startOff
+				contiguousLen = curOff - startOff
+			}
+		}
+		if contiguousArena == nil {
+			assembled = len(seg.parts) > 1
+			switch len(seg.parts) {
+			case 0:
+			case 1:
+				if seg.parts[0].arena != nil {
+					completeBytes, readErr = seg.parts[0].arena.ReadRange(seg.parts[0].offset, seg.parts[0].length)
+					assembled = true
+				} else {
+					completeBytes = seg.parts[0].data
+				}
+			default:
+				completeBytes = make([]byte, 0, seg.totalSize)
+				for _, p := range seg.parts {
+					if p.arena != nil {
+						raw, rerr := p.arena.ReadRange(p.offset, p.length)
+						if rerr != nil {
+							readErr = rerr
+							break
+						}
+						completeBytes = append(completeBytes, raw...)
+					} else {
+						completeBytes = append(completeBytes, p.data...)
+					}
+				}
 			}
 		}
 		seg.mu.Unlock()
+		if readErr != nil {
+			return readErr
+		}
 
 		if err := st.ctx.Err(); err != nil {
 			return err
@@ -189,7 +253,15 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 		}
 
 		key := req.CacheKey(segIdx)
-		if len(completeBytes) > 0 {
+		if contiguousArena != nil && contiguousLen > 0 {
+			putCtx := context.WithoutCancel(st.ctx)
+			if err := segcache.PutArenaSegment(putCtx, s.cache, key, contiguousArena, contiguousOffset, contiguousLen); err != nil {
+				return err
+			}
+			s.mu.Lock()
+			s.notifyCacheUpdateLocked()
+			s.mu.Unlock()
+		} else if len(completeBytes) > 0 {
 			putCtx := context.WithoutCancel(st.ctx)
 			var err error
 			if assembled {
@@ -296,7 +368,14 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 		}
 	}
 
-	runErr := s.runner.RunStreamFrames(runCtx, req, emitPart)
+	var runErr error
+	if ar, ok := s.runner.(ArenaBackendRunner); ok {
+		runErr = ar.RunStreamArenaFrames(runCtx, req, emitArenaPart)
+	} else {
+		runErr = s.runner.RunStreamFrames(runCtx, req, func(segIdx int, hdr mediaframe.Header, chunk []byte, isFinal bool) error {
+			return emitArenaPart(segIdx, StreamPart{Header: hdr, Data: chunk}, isFinal)
+		})
+	}
 	if errors.Is(runErr, errBatchComplete) {
 		return nil
 	}
@@ -350,7 +429,11 @@ func (s *Scheduler) finishStream(st *activeStream, runErr error) {
 		seg.mu.Unlock()
 		delete(st.inFlight, idx)
 	}
+	releaseArenas := st.releaseArenasIfIdleLocked()
 	st.mu.Unlock()
+	for _, a := range releaseArenas {
+		_ = a.Release()
+	}
 	st.cancel()
 
 	// Detach stream and release capacity exactly once AFTER executor exit and
@@ -849,15 +932,16 @@ func (s *Scheduler) acquireSlotForSegment(
 	req SegmentRequest,
 	sKey streamIdentity,
 	key segcache.SegmentKey,
-) (cachedData []byte, peerReady bool, acquired bool, err error) {
+	preferHandle bool,
+) (cachedHandle *segcache.SegmentHandle, cachedData []byte, peerReady bool, acquired bool, err error) {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		return nil, false, false, ErrSchedulerClosed
+		return nil, nil, false, false, ErrSchedulerClosed
 	}
 	if s.tryFastAcquireForegroundSlotLocked() {
 		s.mu.Unlock()
-		return nil, false, true, nil
+		return nil, nil, false, true, nil
 	}
 	now := s.nowTime()
 	spec := s.buildSlotDemandSpecLocked(ctx, sess, req, now)
@@ -869,40 +953,40 @@ func (s *Scheduler) acquireSlotForSegment(
 
 	for {
 		notifyCh := s.cacheNotifyCh()
-		if data, cerr := segcache.LocalStore(s.cache).Get(ctx, key); cerr == nil {
+		if h, data, hit := s.lookupCachedForDelivery(ctx, key, preferHandle); hit {
 			s.cancelSlotWaiter(w)
-			return data, false, false, nil
+			return h, data, false, false, nil
 		}
 		s.mu.RLock()
 		hasPeer := !s.closed && s.findCoveringPeerLocked(sKey, key.Index, nil) != nil
 		s.mu.RUnlock()
 		if hasPeer {
 			s.cancelSlotWaiter(w)
-			return nil, true, false, nil
+			return nil, nil, true, false, nil
 		}
 
 		select {
 		case <-w.grantCh:
-			return nil, false, true, nil
+			return nil, nil, false, true, nil
 		case <-notifyCh:
 			continue
 		case <-preemptCh:
 			s.cancelSlotWaiter(w)
-			return nil, false, false, ErrPreempted
+			return nil, nil, false, false, ErrPreempted
 		case <-ctx.Done():
 			s.cancelSlotWaiter(w)
-			return nil, false, false, ctx.Err()
+			return nil, nil, false, false, ctx.Err()
 		case <-s.baseCtx.Done():
 			s.cancelSlotWaiter(w)
-			return nil, false, false, ErrSchedulerClosed
+			return nil, nil, false, false, ErrSchedulerClosed
 		case <-timer.C:
-			if data, cerr := segcache.LocalStore(s.cache).Get(ctx, key); cerr == nil {
+			if h, data, hit := s.lookupCachedForDelivery(ctx, key, preferHandle); hit {
 				s.cancelSlotWaiter(w)
-				return data, false, false, nil
+				return h, data, false, false, nil
 			}
 			s.cancelSlotWaiter(w)
 			s.poolBusyRejects.Add(1)
-			return nil, false, false, ErrPoolBusy
+			return nil, nil, false, false, ErrPoolBusy
 		}
 	}
 }

@@ -1,0 +1,374 @@
+package segcache
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"io"
+	"sync"
+	"testing"
+)
+
+func TestArenaFileRefCountAndWriteRangeTo(t *testing.T) {
+	arena, err := NewArenaFile()
+	if err != nil {
+		t.Fatalf("NewArenaFile: %v", err)
+	}
+	if got := arena.Refs(); got != 1 {
+		t.Fatalf("initial Refs = %d, want 1", got)
+	}
+
+	payload := make([]byte, 256<<10)
+	if _, err := rand.Read(payload); err != nil {
+		t.Fatalf("rand.Read: %v", err)
+	}
+	if _, err := arena.File().Write(payload); err != nil {
+		t.Fatalf("arena Write: %v", err)
+	}
+
+	// Concurrent WriteRangeTo on overlapping/disjoint ranges must preserve exact bytes.
+	var wg sync.WaitGroup
+	ranges := [][2]int64{
+		{0, 64 << 10},
+		{17, 131071},
+		{64 << 10, 128 << 10},
+		{192 << 10, 64 << 10},
+	}
+	for _, rg := range ranges {
+		wg.Add(1)
+		go func(off, length int64) {
+			defer wg.Done()
+			var buf bytes.Buffer
+			n, werr := arena.WriteRangeTo(&buf, off, length)
+			if werr != nil {
+				t.Errorf("WriteRangeTo(%d, %d): %v", off, length, werr)
+				return
+			}
+			if n != length {
+				t.Errorf("WriteRangeTo(%d, %d) wrote %d", off, length, n)
+				return
+			}
+			if !bytes.Equal(buf.Bytes(), payload[off:off+length]) {
+				t.Errorf("WriteRangeTo(%d, %d) byte mismatch", off, length)
+			}
+		}(rg[0], rg[1])
+	}
+	wg.Wait()
+
+	if !arena.Acquire() {
+		t.Fatal("Acquire failed while live")
+	}
+	if got := arena.Refs(); got != 2 {
+		t.Fatalf("Refs after Acquire = %d, want 2", got)
+	}
+	if err := arena.Release(); err != nil {
+		t.Fatalf("first Release: %v", err)
+	}
+	if got := arena.Refs(); got != 1 {
+		t.Fatalf("Refs after first Release = %d, want 1", got)
+	}
+	if err := arena.Release(); err != nil {
+		t.Fatalf("final Release: %v", err)
+	}
+	if got := arena.Refs(); got != 0 {
+		t.Fatalf("Refs after final Release = %d, want 0", got)
+	}
+	// Extra Release and post-close Acquire must be safe no-ops.
+	if err := arena.Release(); err != nil {
+		t.Fatalf("extra Release: %v", err)
+	}
+	if arena.Acquire() {
+		t.Fatal("Acquire succeeded after Refs reached 0")
+	}
+}
+
+func TestRingStoreArenaSegmentPutOpenWriteToEvictionAndSpill(t *testing.T) {
+	ctx := context.Background()
+	spillDir := t.TempDir()
+	// Budget holds 2 segments of 128 KiB each; inserting a 3rd evicts and spills the oldest.
+	store, err := NewRingStoreWithConfig(Config{
+		MaxBytes:      256 << 10,
+		SpillDir:      spillDir,
+		MaxSpillBytes: 2 << 20,
+	})
+	if err != nil {
+		t.Fatalf("NewRingStoreWithConfig: %v", err)
+	}
+	defer store.Close()
+
+	arena, err := NewArenaFile()
+	if err != nil {
+		t.Fatalf("NewArenaFile: %v", err)
+	}
+
+	seg0 := bytes.Repeat([]byte("A0123456"), 16<<10) // 128 KiB
+	seg1 := bytes.Repeat([]byte("B7654321"), 16<<10) // 128 KiB
+	if _, err := arena.File().Write(seg0); err != nil {
+		t.Fatalf("write seg0: %v", err)
+	}
+	if _, err := arena.File().Write(seg1); err != nil {
+		t.Fatalf("write seg1: %v", err)
+	}
+
+	k0 := SegmentKey{AssetID: 10, MediaRevision: 1, ProfileHash: "p1", Track: "video", Index: 0}
+	k1 := SegmentKey{AssetID: 10, MediaRevision: 1, ProfileHash: "p1", Track: "video", Index: 1}
+	k2 := SegmentKey{AssetID: 10, MediaRevision: 1, ProfileHash: "p1", Track: "video", Index: 2}
+
+	if err := store.PutArenaSegment(ctx, k0, arena, 0, int64(len(seg0))); err != nil {
+		t.Fatalf("PutArenaSegment(k0): %v", err)
+	}
+	if !store.Resident(k0) {
+		t.Fatal("expected arena-backed k0 to report Resident=true")
+	}
+
+	// OpenSegment on k0 must return an Arena-backed handle with exact WriteTo parity.
+	h0, err := store.OpenSegment(ctx, k0)
+	if err != nil {
+		t.Fatalf("OpenSegment(k0): %v", err)
+	}
+	if !h0.IsArenaBacked() || h0.Len() != int64(len(seg0)) {
+		t.Fatalf("h0 arena=%v len=%d, want true %d", h0.IsArenaBacked(), h0.Len(), len(seg0))
+	}
+	var out0 bytes.Buffer
+	if _, err := h0.WriteTo(&out0); err != nil {
+		t.Fatalf("h0.WriteTo: %v", err)
+	}
+	if err := h0.Close(); err != nil {
+		t.Fatalf("h0.Close: %v", err)
+	}
+	if !bytes.Equal(out0.Bytes(), seg0) {
+		t.Fatal("h0.WriteTo bytes mismatch")
+	}
+
+	// Put k1 AFTER touching k0 so k0 has a strictly older touchSeq than k1 across shards.
+	if err := store.PutArenaSegment(ctx, k1, arena, int64(len(seg0)), int64(len(seg1))); err != nil {
+		t.Fatalf("PutArenaSegment(k1): %v", err)
+	}
+	// Producer drops its own ref; RingStore owns 2 refs (k0 and k1).
+	if err := arena.Release(); err != nil {
+		t.Fatalf("producer Release: %v", err)
+	}
+	if got := arena.Refs(); got != 2 {
+		t.Fatalf("arena Refs after 2 puts = %d, want 2", got)
+	}
+	if !store.Resident(k1) {
+		t.Fatal("expected arena-backed k1 to report Resident=true")
+	}
+
+	// Fallback Store.Get must materialize exact bytes for Arena-backed entries too.
+	got1, err := store.Get(ctx, k1)
+	if err != nil {
+		t.Fatalf("Get(k1): %v", err)
+	}
+	if !bytes.Equal(got1, seg1) {
+		t.Fatal("Get(k1) bytes mismatch")
+	}
+
+	// Insert k2 (128 KiB) to evict k0 (strictly oldest) to NVMe spill!
+	seg2 := bytes.Repeat([]byte("C9999999"), 16<<10)
+	if err := store.Put(ctx, k2, seg2); err != nil {
+		t.Fatalf("Put(k2): %v", err)
+	}
+	if err := store.WaitSpills(ctx); err != nil {
+		t.Fatalf("WaitSpills: %v", err)
+	}
+	// k0 spilled to NVMe and released its arena ref; only k1 holds arena now.
+	if got := arena.Refs(); got != 1 {
+		t.Fatalf("arena Refs after spilling k0 = %d, want 1", got)
+	}
+
+	// OpenSegment on spilled k0 must return an NVMe file-backed handle with exact bytes.
+	h0Spill, err := store.OpenSegment(ctx, k0)
+	if err != nil {
+		t.Fatalf("OpenSegment(spilled k0): %v", err)
+	}
+	if !h0Spill.IsFileBacked() || h0Spill.IsArenaBacked() {
+		t.Fatalf("spilled handle file=%v arena=%v, want true false", h0Spill.IsFileBacked(), h0Spill.IsArenaBacked())
+	}
+	var spillOut bytes.Buffer
+	if _, err := h0Spill.WriteTo(&spillOut); err != nil {
+		t.Fatalf("spilled WriteTo: %v", err)
+	}
+	if err := h0Spill.Close(); err != nil {
+		t.Fatalf("spilled Close: %v", err)
+	}
+	if !bytes.Equal(spillOut.Bytes(), seg0) {
+		t.Fatal("spilled k0 WriteTo bytes mismatch")
+	}
+
+	// DeletePrefix removes k1 (and k0, k2) and must drop arena refcount to 0!
+	if err := store.DeletePrefix(ctx, 10, 1); err != nil {
+		t.Fatalf("DeletePrefix: %v", err)
+	}
+	if got := arena.Refs(); got != 0 {
+		t.Fatalf("arena Refs after DeletePrefix = %d, want 0", got)
+	}
+}
+
+func TestArenaOpenAndWriteToAvoidsFullSegmentHeapAlloc(t *testing.T) {
+	ctx := context.Background()
+	const segSize = 2 << 20 // 2 MiB
+	store, err := NewRingStore(16<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	defer store.Close()
+
+	arena, err := NewArenaFile()
+	if err != nil {
+		t.Fatalf("NewArenaFile: %v", err)
+	}
+	defer arena.Release()
+	if _, err := arena.File().Write(bytes.Repeat([]byte("Z"), segSize)); err != nil {
+		t.Fatalf("write arena: %v", err)
+	}
+
+	k := SegmentKey{AssetID: 42, MediaRevision: 1, ProfileHash: "1080p", Track: "video", Index: 0}
+	if err := store.PutArenaSegment(ctx, k, arena, 0, segSize); err != nil {
+		t.Fatalf("PutArenaSegment: %v", err)
+	}
+
+	// Warm sync.Pool before measuring.
+	hWarm, err := store.OpenSegment(ctx, k)
+	if err != nil {
+		t.Fatalf("OpenSegment warmup: %v", err)
+	}
+	_, _ = hWarm.WriteTo(io.Discard)
+	_ = hWarm.Close()
+
+	allocs := testing.AllocsPerRun(50, func() {
+		h, oerr := store.OpenSegment(ctx, k)
+		if oerr != nil {
+			t.Fatalf("OpenSegment: %v", oerr)
+		}
+		n, werr := h.WriteTo(io.Discard)
+		if werr != nil || n != segSize {
+			t.Fatalf("WriteTo: n=%d err=%v", n, werr)
+		}
+		_ = h.Close()
+	})
+	if allocs > 10 {
+		t.Fatalf("OpenSegment+WriteTo(2MiB) allocs/op = %.1f, want <= 10 (zero full-segment heap alloc)", allocs)
+	}
+}
+
+func BenchmarkRingStorePutAndGetBytes_2MiB(b *testing.B) {
+	ctx := context.Background()
+	const segSize = 2 << 20
+	payload := bytes.Repeat([]byte{0x5A}, segSize)
+	store, err := NewRingStore(64<<20, "")
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer store.Close()
+
+	k := SegmentKey{AssetID: 1, MediaRevision: 1, ProfileHash: "1080p", Track: "video", Index: 0}
+	b.SetBytes(segSize)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := store.Put(ctx, k, payload); err != nil {
+			b.Fatal(err)
+		}
+		got, err := store.Get(ctx, k)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if _, err := io.Discard.Write(got); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkRingStorePutAndOpenArena_2MiB(b *testing.B) {
+	ctx := context.Background()
+	const segSize = 2 << 20
+	store, err := NewRingStore(64<<20, "")
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer store.Close()
+
+	arena, err := NewArenaFile()
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer arena.Release()
+	if _, err := arena.File().Write(bytes.Repeat([]byte{0x5A}, segSize)); err != nil {
+		b.Fatal(err)
+	}
+
+	k := SegmentKey{AssetID: 1, MediaRevision: 1, ProfileHash: "1080p", Track: "video", Index: 0}
+	b.SetBytes(segSize)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := store.PutArenaSegment(ctx, k, arena, 0, segSize); err != nil {
+			b.Fatal(err)
+		}
+		h, err := store.OpenSegment(ctx, k)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if _, err := h.WriteTo(io.Discard); err != nil {
+			b.Fatal(err)
+		}
+		_ = h.Close()
+	}
+}
+
+func BenchmarkRingStoreSpillOpenWriteTo_2MiB(b *testing.B) {
+	ctx := context.Background()
+	const segSize = 2 << 20
+	store, err := NewRingStoreWithConfig(Config{
+		MaxBytes:      segSize,
+		SpillDir:      b.TempDir(),
+		MaxSpillBytes: 16 << 20,
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer store.Close()
+
+	k0 := SegmentKey{AssetID: 1, MediaRevision: 1, ProfileHash: "1080p", Track: "video", Index: 0}
+	k1 := SegmentKey{AssetID: 1, MediaRevision: 1, ProfileHash: "1080p", Track: "video", Index: 1}
+	payload := bytes.Repeat([]byte{0x3C}, segSize)
+	if err := store.Put(ctx, k0, payload); err != nil {
+		b.Fatal(err)
+	}
+	if err := store.Put(ctx, k1, payload); err != nil {
+		b.Fatal(err)
+	}
+	if err := store.WaitSpills(ctx); err != nil {
+		b.Fatal(err)
+	}
+
+	b.Run("OpenSegment_WriteTo", func(b *testing.B) {
+		b.SetBytes(segSize)
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			h, err := store.OpenSegment(ctx, k0)
+			if err != nil {
+				b.Fatal(err)
+			}
+			if _, err := h.WriteTo(io.Discard); err != nil {
+				b.Fatal(err)
+			}
+			_ = h.Close()
+		}
+	})
+
+	b.Run("Get_ReadFile", func(b *testing.B) {
+		b.SetBytes(segSize)
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			got, err := store.Get(ctx, k0)
+			if err != nil {
+				b.Fatal(err)
+			}
+			if _, err := io.Discard.Write(got); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}

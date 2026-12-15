@@ -167,9 +167,10 @@ func (s *Service) serveRemuxSegmentStreaming(
 	// (e.g., an audio track in a large MKV cluster). Segments known to exceed
 	// admissionLimit never issue a remote L2 lookup.
 	if s.segments != nil && !p.knownExceeds {
-		if data, hitErr := s.segments.Get(ctx, p.key); hitErr == nil {
+		if handle, hitErr := segcache.OpenSegment(ctx, s.segments, p.key); hitErr == nil {
+			defer handle.Close()
 			setCMAFSegmentHeaders(w, "HIT", p.segIndex, p.segCount, p.relEndMS)
-			writeBytesResponse(w, r, p.contentType, p.cacheControl, data)
+			writeSegmentHandleResponse(w, r, p.contentType, p.cacheControl, handle)
 			return nil
 		}
 	}
@@ -315,9 +316,10 @@ func (s *Service) serveRemuxRawAudioStreaming(
 	const rawAudioContentType = "application/vnd.goby.raw-audio"
 
 	if s.segments != nil && !p.knownExceeds {
-		if data, hitErr := s.segments.Get(ctx, p.key); hitErr == nil {
+		if handle, hitErr := segcache.OpenSegment(ctx, s.segments, p.key); hitErr == nil {
+			defer handle.Close()
 			setCMAFSegmentHeaders(w, "HIT", p.segIndex, p.segCount, p.relEndMS)
-			writeBytesResponse(w, r, rawAudioContentType, p.cacheControl, data)
+			writeSegmentHandleResponse(w, r, rawAudioContentType, p.cacheControl, handle)
 			return nil
 		}
 	}

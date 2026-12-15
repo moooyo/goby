@@ -32,8 +32,9 @@ pub const MAX_CONTROL_FRAME_BYTES: usize = 1024 * 1024;
 /// stay well below Linux AF_UNIX SOCK_SEQPACKET SO_SNDBUF limits (~212 KiB).
 const SEQPACKET_CHUNK_BYTES: usize = 64 * 1024;
 
-/// Maximum number of file descriptors passed via SCM_RIGHTS per control frame.
-pub const MAX_CTRL_FDS: usize = 2;
+/// Maximum number of file descriptors passed via SCM_RIGHTS per control frame
+/// ("in", "out", and optional "arena").
+pub const MAX_CTRL_FDS: usize = 3;
 
 #[derive(Debug)]
 pub enum WireError {

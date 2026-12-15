@@ -41,8 +41,9 @@ type TranscodeAdapter struct {
 }
 
 var (
-	_ TranscodeProvider           = (*TranscodeAdapter)(nil)
-	_ MediaFrameTranscodeProvider = (*TranscodeAdapter)(nil)
+	_ TranscodeProvider                   = (*TranscodeAdapter)(nil)
+	_ MediaFrameTranscodeProvider         = (*TranscodeAdapter)(nil)
+	_ ZeroCopyMediaFrameTranscodeProvider = (*TranscodeAdapter)(nil)
 )
 
 // NewTranscodeAdapter constructs a mediaplane TranscodeAdapter.
@@ -135,6 +136,28 @@ func (a *TranscodeAdapter) StreamSegmentFrames(
 		return false, err
 	}
 	fromCache, _, err := a.scheduler.StreamSegmentFrames(ctx, segReq, writePart)
+	if err != nil {
+		return fromCache, mapComputeError(err)
+	}
+	return fromCache, nil
+}
+
+// StreamSegmentHandles streams verbatim mediaframe.v1 parts as borrowed
+// zero-copy *segcache.SegmentHandles directly via compute.Scheduler so HTTP
+// delivery can flush live Arena parts and warm segcache hits via sendfile(2).
+func (a *TranscodeAdapter) StreamSegmentHandles(
+	ctx context.Context,
+	req TranscodeRequest,
+	writePart func(hdr mediaframe.Header, part *segcache.SegmentHandle) error,
+) (bool, error) {
+	if a.scheduler == nil {
+		return false, ErrNoTranscoder
+	}
+	segReq, err := a.BuildSegmentRequest(ctx, req)
+	if err != nil {
+		return false, err
+	}
+	fromCache, _, err := a.scheduler.StreamSegmentHandles(ctx, segReq, writePart)
 	if err != nil {
 		return fromCache, mapComputeError(err)
 	}

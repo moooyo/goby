@@ -33,7 +33,7 @@ const (
 
 	FrameHeaderBytes     = 4
 	MaxControlFrameBytes = 1 << 20 // 1 MiB max JSON control message
-	MaxControlFDs        = 2       // at most "in" and "out" per job
+	MaxControlFDs        = 3       // at most "in", "out", and "arena" per job
 	seqpacketChunkBytes  = 64 << 10
 )
 
@@ -69,8 +69,9 @@ const (
 
 // File descriptor role constants carried in Message.FDs.
 const (
-	FDRoleIn  = "in"
-	FDRoleOut = "out"
+	FDRoleIn    = "in"
+	FDRoleOut   = "out"
+	FDRoleArena = "arena"
 )
 
 var (

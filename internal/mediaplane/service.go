@@ -659,6 +659,25 @@ func writeBytesResponse(w http.ResponseWriter, r *http.Request, contentType, cac
 	_, _ = w.Write(body)
 }
 
+// writeSegmentHandleResponse serves an immutable SegmentHandle with exact
+// Content-Length, triggering kernel sendfile(2) when backed by an ArenaFile
+// or NVMe spill file.
+func writeSegmentHandleResponse(w http.ResponseWriter, r *http.Request, contentType, cacheControl string, handle *segcache.SegmentHandle) {
+	if contentType != "" {
+		w.Header().Set("Content-Type", contentType)
+	}
+	if cacheControl != "" {
+		w.Header().Set("Cache-Control", cacheControl)
+	}
+	w.Header().Set("Content-Length", strconv.FormatInt(handle.Len(), 10))
+	if r != nil && r.Method == http.MethodHead {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = handle.WriteTo(w)
+}
+
 func mapStorageError(err error) error {
 	if errors.Is(err, storage.ErrNotFound) {
 		return ErrAssetNotFound
