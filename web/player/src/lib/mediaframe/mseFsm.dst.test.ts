@@ -1,0 +1,1050 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  assertMseFsmInvariants,
+  createInitialMseFsmState,
+  isTerminalPhase,
+  MSE_DEFAULT_RAPID_SEEK_DEBOUNCE_MS,
+  MSE_RAPID_SEEK_BURST_WINDOW_MS,
+  transitionMseFsm,
+  type MseFsmEffect,
+  type MseFsmEvent,
+  type MseFsmState,
+  type TrackKind,
+} from './mseFsm.ts';
+
+function step(
+  state: MseFsmState,
+  event: MseFsmEvent,
+): { readonly state: MseFsmState; readonly effects: MseFsmEffect[] } {
+  const result = transitionMseFsm(state, event);
+  assertMseFsmInvariants(result.state);
+  assert.ok(
+    result.state.epoch >= state.epoch,
+    `epoch regressed from ${state.epoch} to ${result.state.epoch} on ${event.type}`,
+  );
+  return result;
+}
+
+function bootDualTrack(startSec = 0): MseFsmState {
+  let state = createInitialMseFsmState({
+    hasVideo: true,
+    hasAudio: true,
+    startSec,
+    initialVideoVariantIdx: 0,
+    initialAudioTrackIdx: 1,
+  });
+  assertMseFsmInvariants(state);
+  state = step(state, { type: 'START' }).state;
+  state = step(state, { type: 'SOURCE_OPEN' }).state;
+  return state;
+}
+
+test('lifecycle boot emits ATTACH_MEDIA_SOURCE, initial track pumps, and NOTIFY_READY strictly once', () => {
+  const init = createInitialMseFsmState({
+    hasVideo: true,
+    hasAudio: true,
+    startSec: 12.5,
+    initialVideoVariantIdx: 0,
+    initialAudioTrackIdx: 2,
+  });
+  assertMseFsmInvariants(init);
+  assert.equal(init.phase, 'idle');
+
+  const s1 = step(init, { type: 'START' });
+  assert.equal(s1.state.phase, 'opening');
+  assert.deepEqual(s1.effects, [{ type: 'ATTACH_MEDIA_SOURCE' }]);
+
+  // Duplicate START is a pure no-op.
+  const dupStart = step(s1.state, { type: 'START' });
+  assert.equal(dupStart.state, s1.state);
+  assert.deepEqual(dupStart.effects, []);
+
+  const s2 = step(s1.state, { type: 'SOURCE_OPEN' });
+  assert.equal(s2.state.phase, 'ready');
+  assert.equal(s2.state.epoch, 1);
+  assert.equal(s2.state.readyNotified, true);
+  assert.equal(s2.state.tracks.video.phase, 'pumping');
+  assert.equal(s2.state.tracks.audio.phase, 'pumping');
+  assert.deepEqual(
+    s2.effects.map((e) => e.type),
+    [
+      'START_TRACK_PUMP',
+      'START_TRACK_PUMP',
+      'NOTIFY_VIDEO_VARIANT_CHANGED',
+      'NOTIFY_READY',
+    ],
+  );
+
+  // Duplicate SOURCE_OPEN is a pure no-op and never re-emits NOTIFY_READY.
+  const dupOpen = step(s2.state, { type: 'SOURCE_OPEN' });
+  assert.equal(dupOpen.state, s2.state);
+  assert.deepEqual(dupOpen.effects, []);
+
+  // Config with zero enabled tracks falls back cleanly on START.
+  const empty = createInitialMseFsmState({ hasVideo: false, hasAudio: false });
+  const emptyRes = step(empty, { type: 'START' });
+  assert.equal(emptyRes.state.phase, 'fallback');
+  assert.equal(emptyRes.state.fallbackReason, 'no_enabled_tracks');
+  assert.deepEqual(
+    emptyRes.effects.map((e) => e.type),
+    ['TEARDOWN_RESOURCES', 'NOTIFY_FALLBACK'],
+  );
+});
+
+test('isolated unbuffered seek and buffered seek commit immediately (0ms); rapid unbuffered burst coalesces into one timer commit', () => {
+  let state = bootDualTrack(0);
+
+  // 1. Buffered seek commits immediately with zero buffer reset and zero debounce timer.
+  const bufSeek = step(state, {
+    type: 'SEEK_REQUESTED',
+    targetSec: 3.5,
+    nowMs: 1000,
+    buffered: true,
+  });
+  assert.equal(bufSeek.state.phase, 'ready');
+  assert.equal(bufSeek.state.seek.timerActive, false);
+  assert.deepEqual(bufSeek.effects, [
+    { type: 'VERIFY_BUFFERED_SUPPLY', targetSec: 3.5, hadPendingAbort: false },
+  ]);
+  state = bufSeek.state;
+
+  // 2. Isolated unbuffered seek commits synchronously (0ms).
+  const isoSeek = step(state, {
+    type: 'SEEK_REQUESTED',
+    targetSec: 100,
+    nowMs: 1000,
+    buffered: false,
+    debounceMs: MSE_DEFAULT_RAPID_SEEK_DEBOUNCE_MS,
+  });
+  assert.equal(isoSeek.state.phase, 'seeking');
+  assert.equal(isoSeek.state.seek.timerActive, false);
+  assert.equal(isoSeek.state.seek.pendingSec, null);
+  assert.equal(isoSeek.state.epoch, 2);
+  assert.deepEqual(
+    isoSeek.effects.map((e) => e.type),
+    ['ABORT_ACTIVE_PUMPS', 'RESET_BUFFERS_AND_SEEK', 'START_TRACK_PUMP', 'START_TRACK_PUMP'],
+  );
+  state = isoSeek.state;
+
+  // 3. Rapid burst inside 180ms window aborts immediately and coalesces onto 180s.
+  const rapid1 = step(state, {
+    type: 'SEEK_REQUESTED',
+    targetSec: 130,
+    nowMs: 1000 + MSE_RAPID_SEEK_BURST_WINDOW_MS - 100,
+    buffered: false,
+    debounceMs: 60,
+  });
+  assert.equal(rapid1.state.phase, 'seeking');
+  assert.equal(rapid1.state.seek.timerActive, true);
+  assert.equal(rapid1.state.seek.pendingSec, 130);
+  assert.equal(rapid1.state.seek.burstCount, 1);
+  assert.deepEqual(
+    rapid1.effects.map((e) => e.type),
+    ['ABORT_ACTIVE_PUMPS', 'SCHEDULE_SEEK_TIMER'],
+  );
+  const timerEpoch1 = rapid1.state.epoch;
+
+  const rapid2 = step(rapid1.state, {
+    type: 'SEEK_REQUESTED',
+    targetSec: 180,
+    nowMs: 1110,
+    buffered: false,
+    debounceMs: 60,
+  });
+  assert.equal(rapid2.state.seek.timerActive, true);
+  assert.equal(rapid2.state.seek.pendingSec, 180);
+  assert.equal(rapid2.state.seek.burstCount, 2);
+  assert.deepEqual(
+    rapid2.effects.map((e) => e.type),
+    ['CLEAR_SEEK_TIMER', 'ABORT_ACTIVE_PUMPS', 'SCHEDULE_SEEK_TIMER'],
+  );
+
+  // Stale timer callback from rapid1 epoch is strictly ignored.
+  const staleTimer = step(rapid2.state, {
+    type: 'SEEK_TIMER_FIRED',
+    epoch: timerEpoch1,
+    nowMs: 1140,
+  });
+  assert.equal(staleTimer.state, rapid2.state);
+  assert.deepEqual(staleTimer.effects, []);
+
+  // Live timer fires and commits ONCE onto 180s.
+  const committed = step(rapid2.state, {
+    type: 'SEEK_TIMER_FIRED',
+    epoch: rapid2.state.epoch,
+    nowMs: 1170,
+  });
+  assert.equal(committed.state.phase, 'seeking');
+  assert.equal(committed.state.seek.timerActive, false);
+  assert.equal(committed.state.seek.pendingSec, null);
+  assert.equal(committed.state.seek.burstCount, 0);
+  const pumpEffects = committed.effects.filter((e) => e.type === 'START_TRACK_PUMP');
+  assert.equal(pumpEffects.length, 2);
+  for (const eff of pumpEffects) {
+    assert.equal(eff.startSec, 180);
+    assert.equal(eff.epoch, committed.state.epoch);
+  }
+});
+
+test('buffered seek during pending rapid burst cancels timer and stale timer after destroy/fallback is ignored', () => {
+  let state = bootDualTrack(0);
+
+  // Isolated commit at t=1000, then rapid burst at t=1020.
+  state = step(state, {
+    type: 'SEEK_REQUESTED',
+    targetSec: 200,
+    nowMs: 1000,
+    buffered: false,
+  }).state;
+  const debounced = step(state, {
+    type: 'SEEK_REQUESTED',
+    targetSec: 260,
+    nowMs: 1020,
+    buffered: false,
+  });
+  const pendingTimerEpoch = debounced.state.epoch;
+  assert.equal(debounced.state.seek.timerActive, true);
+
+  // Buffered seek cancels pending timer immediately and bumps epoch.
+  const bufCancel = step(debounced.state, {
+    type: 'SEEK_REQUESTED',
+    targetSec: 1.5,
+    nowMs: 1040,
+    buffered: true,
+  });
+  assert.equal(bufCancel.state.seek.timerActive, false);
+  assert.equal(bufCancel.state.phase, 'ready');
+  assert.ok(bufCancel.state.epoch > pendingTimerEpoch);
+  assert.deepEqual(bufCancel.effects, [
+    { type: 'CLEAR_SEEK_TIMER' },
+    { type: 'VERIFY_BUFFERED_SUPPLY', targetSec: 1.5, hadPendingAbort: true },
+  ]);
+
+  // Late timer callback from cancelled burst is ignored.
+  const lateAfterCancel = step(bufCancel.state, {
+    type: 'SEEK_TIMER_FIRED',
+    epoch: pendingTimerEpoch,
+  });
+  assert.deepEqual(lateAfterCancel.effects, []);
+
+  // Debounced target becoming buffered before timer expires emits VERIFY_BUFFERED_SUPPLY (no reset).
+  state = step(bufCancel.state, {
+    type: 'SEEK_REQUESTED',
+    targetSec: 300,
+    nowMs: 2000,
+    buffered: false,
+  }).state;
+  const debounced2 = step(state, {
+    type: 'SEEK_REQUESTED',
+    targetSec: 340,
+    nowMs: 2030,
+    buffered: false,
+  });
+  const timerBuf = step(debounced2.state, {
+    type: 'SEEK_TIMER_FIRED',
+    epoch: debounced2.state.epoch,
+    buffered: true,
+    nowMs: 2090,
+  });
+  assert.equal(timerBuf.state.phase, 'ready');
+  assert.deepEqual(timerBuf.effects, [
+    { type: 'VERIFY_BUFFERED_SUPPLY', targetSec: 340, hadPendingAbort: true },
+  ]);
+
+  // Stale timer after DESTROY and FALLBACK_TRIGGERED produces zero effects.
+  const debounced3 = step(
+    step(timerBuf.state, {
+      type: 'SEEK_REQUESTED',
+      targetSec: 400,
+      nowMs: 3000,
+      buffered: false,
+    }).state,
+    {
+      type: 'SEEK_REQUESTED',
+      targetSec: 440,
+      nowMs: 3020,
+      buffered: false,
+    },
+  );
+  const timerEpoch3 = debounced3.state.epoch;
+  const destroyed = step(debounced3.state, { type: 'DESTROY' });
+  assert.ok(destroyed.effects.some((e) => e.type === 'CLEAR_SEEK_TIMER'));
+  assert.deepEqual(
+    step(destroyed.state, { type: 'SEEK_TIMER_FIRED', epoch: timerEpoch3 }).effects,
+    [],
+  );
+
+  const fallback = step(debounced3.state, {
+    type: 'FALLBACK_TRIGGERED',
+    reason: 'http_422',
+  });
+  assert.ok(fallback.effects.some((e) => e.type === 'CLEAR_SEEK_TIMER'));
+  assert.deepEqual(
+    step(fallback.state, { type: 'SEEK_TIMER_FIRED', epoch: timerEpoch3 }).effects,
+    [],
+  );
+});
+
+test('seek racing with in-flight ABR video variant switch & audio track switch queues cleanly and never double-pumps', () => {
+  // 1. Switches queued during opening apply cleanly on SOURCE_OPEN without double-pumping.
+  let opening = createInitialMseFsmState({
+    hasVideo: true,
+    hasAudio: true,
+    startSec: 5,
+    initialVideoVariantIdx: 0,
+    initialAudioTrackIdx: 0,
+  });
+  opening = step(opening, { type: 'START' }).state;
+  opening = step(opening, { type: 'SWITCH_VIDEO_VARIANT', variantIdx: 2 }).state;
+  opening = step(opening, { type: 'SWITCH_AUDIO_TRACK', audioTrackIdx: 3 }).state;
+  assert.equal(opening.pendingVideoVariantIdx, 2);
+  assert.equal(opening.pendingAudioTrackIdx, 3);
+  const opened = step(opening, { type: 'SOURCE_OPEN' });
+  assert.equal(opened.state.activeVideoVariantIdx, 2);
+  assert.equal(opened.state.activeAudioTrackIdx, 3);
+  assert.equal(opened.state.pendingVideoVariantIdx, null);
+  assert.equal(opened.state.pendingAudioTrackIdx, null);
+  assert.equal(
+    opened.effects.filter((e) => e.type === 'START_TRACK_PUMP').length,
+    2,
+    'exactly one initial pump per track',
+  );
+
+  // 2. Video switch in ready leaves audio track epoch untouched; concurrent audio switch queues until video settles.
+  let state = opened.state;
+  state = step(state, {
+    type: 'TRACK_INIT_APPENDED',
+    track: 'video',
+    epoch: state.tracks.video.epoch,
+  }).state;
+  state = step(state, {
+    type: 'TRACK_INIT_APPENDED',
+    track: 'audio',
+    epoch: state.tracks.audio.epoch,
+  }).state;
+  const audioEpochBeforeVideoSwitch = state.tracks.audio.epoch;
+
+  const vidSwitch = step(state, {
+    type: 'SWITCH_VIDEO_VARIANT',
+    variantIdx: 1,
+    currentTimeSec: 10,
+  });
+  assert.equal(vidSwitch.state.phase, 'switching');
+  assert.equal(vidSwitch.state.activeVideoVariantIdx, 1);
+  assert.equal(vidSwitch.state.tracks.audio.epoch, audioEpochBeforeVideoSwitch);
+  assert.equal(
+    vidSwitch.effects.filter((e) => e.type === 'START_TRACK_PUMP').length,
+    1,
+  );
+
+  // Queue another video switch + an audio switch while video switch is in-flight.
+  const q1 = step(vidSwitch.state, {
+    type: 'SWITCH_VIDEO_VARIANT',
+    variantIdx: 0,
+    currentTimeSec: 10.5,
+  });
+  assert.deepEqual(q1.effects, []);
+  assert.equal(q1.state.pendingVideoVariantIdx, 0);
+
+  const q2 = step(q1.state, {
+    type: 'SWITCH_AUDIO_TRACK',
+    audioTrackIdx: 1,
+    currentTimeSec: 10.5,
+  });
+  assert.deepEqual(q2.effects, []);
+  assert.equal(q2.state.pendingAudioTrackIdx, 1);
+
+  // When video switch appends init, FSM drains pending video switch first (no double pump!).
+  const drainedVid = step(q2.state, {
+    type: 'TRACK_INIT_APPENDED',
+    track: 'video',
+    epoch: q2.state.tracks.video.epoch,
+  });
+  assert.equal(drainedVid.state.phase, 'switching');
+  assert.equal(drainedVid.state.activeVideoVariantIdx, 0);
+  assert.equal(drainedVid.state.pendingVideoVariantIdx, null);
+  assert.equal(drainedVid.state.pendingAudioTrackIdx, 1);
+  assert.equal(
+    drainedVid.effects.filter((e) => e.type === 'START_TRACK_PUMP').length,
+    1,
+  );
+
+  // When that video switch appends init, FSM drains pending audio switch next.
+  const drainedAudio = step(drainedVid.state, {
+    type: 'TRACK_INIT_APPENDED',
+    track: 'video',
+    epoch: drainedVid.state.tracks.video.epoch,
+  });
+  assert.equal(drainedAudio.state.phase, 'switching');
+  assert.equal(drainedAudio.state.activeAudioTrackIdx, 1);
+  assert.equal(drainedAudio.state.pendingAudioTrackIdx, null);
+  assert.equal(
+    drainedAudio.effects.filter((e) => e.type === 'START_TRACK_PUMP').length,
+    1,
+  );
+
+  // Audio switch settles -> back to ready!
+  const settled = step(drainedAudio.state, {
+    type: 'TRACK_INIT_APPENDED',
+    track: 'audio',
+    epoch: drainedAudio.state.tracks.audio.epoch,
+  });
+  assert.equal(settled.state.phase, 'ready');
+  assert.deepEqual(settled.effects, []);
+
+  // 3. Rapid seek debouncing with queued video+audio switches merges BOTH into a single seek commit!
+  const sIso = step(settled.state, {
+    type: 'SEEK_REQUESTED',
+    targetSec: 50,
+    nowMs: 5000,
+    buffered: false,
+  }).state;
+  let sBurst = step(sIso, {
+    type: 'SEEK_REQUESTED',
+    targetSec: 90,
+    nowMs: 5025,
+    buffered: false,
+  }).state;
+  sBurst = step(sBurst, { type: 'SWITCH_VIDEO_VARIANT', variantIdx: 2 }).state;
+  sBurst = step(sBurst, { type: 'SWITCH_AUDIO_TRACK', audioTrackIdx: 4 }).state;
+  const merged = step(sBurst, {
+    type: 'SEEK_TIMER_FIRED',
+    epoch: sBurst.epoch,
+    nowMs: 5090,
+  });
+  assert.equal(merged.state.activeVideoVariantIdx, 2);
+  assert.equal(merged.state.activeAudioTrackIdx, 4);
+  assert.equal(merged.state.pendingVideoVariantIdx, null);
+  assert.equal(merged.state.pendingAudioTrackIdx, null);
+  assert.equal(
+    merged.effects.filter((e) => e.type === 'START_TRACK_PUMP').length,
+    2,
+    'merged seek+switches starts exactly one video pump and one audio pump',
+  );
+  assert.ok(merged.effects.some((e) => e.type === 'NOTIFY_VIDEO_VARIANT_CHANGED'));
+  assert.ok(merged.effects.some((e) => e.type === 'NOTIFY_AUDIO_TRACK_CHANGED'));
+
+  // 4. Re-selecting the active index cancels a queued pending switch cleanly.
+  let sCancel = step(merged.state, {
+    type: 'SWITCH_VIDEO_VARIANT',
+    variantIdx: 0,
+  }).state;
+  assert.equal(sCancel.pendingVideoVariantIdx, 0);
+  const cancelled = step(sCancel, {
+    type: 'SWITCH_VIDEO_VARIANT',
+    variantIdx: 2,
+  });
+  assert.equal(cancelled.state.pendingVideoVariantIdx, null);
+  assert.deepEqual(cancelled.effects, []);
+
+  // 5. Unbuffered seek mid-switch supersedes the switch and drops late switch callbacks.
+  let readyAgain = step(cancelled.state, {
+    type: 'TRACK_INIT_APPENDED',
+    track: 'video',
+    epoch: cancelled.state.tracks.video.epoch,
+  }).state;
+  readyAgain = step(readyAgain, {
+    type: 'TRACK_INIT_APPENDED',
+    track: 'audio',
+    epoch: readyAgain.tracks.audio.epoch,
+  }).state;
+  const switching = step(readyAgain, {
+    type: 'SWITCH_VIDEO_VARIANT',
+    variantIdx: 1,
+    currentTimeSec: 95,
+  }).state;
+  const oldSwitchEpoch = switching.tracks.video.epoch;
+  const superseded = step(switching, {
+    type: 'SEEK_REQUESTED',
+    targetSec: 210,
+    nowMs: 6000,
+    buffered: false,
+  });
+  assert.equal(superseded.state.phase, 'seeking');
+  assert.ok(superseded.state.tracks.video.epoch > oldSwitchEpoch);
+  assert.deepEqual(
+    step(superseded.state, {
+      type: 'TRACK_INIT_APPENDED',
+      track: 'video',
+      epoch: oldSwitchEpoch,
+    }).effects,
+    [],
+  );
+});
+
+test('forward eviction abort and single-track resume preserve sibling epoch and respect active seek debounce', () => {
+  let state = bootDualTrack(0);
+  const initialAudioEpoch = state.tracks.audio.epoch;
+
+  // Video eviction aborts only video; audio stays pumping at its original epoch.
+  const evicted = step(state, { type: 'TRACK_ABORT_FOR_EVICTION', track: 'video' });
+  assert.equal(evicted.state.tracks.video.phase, 'idle');
+  assert.equal(evicted.state.tracks.audio.phase, 'pumping');
+  assert.equal(evicted.state.tracks.audio.epoch, initialAudioEpoch);
+  assert.deepEqual(evicted.effects, [
+    { type: 'ABORT_ACTIVE_PUMPS', epoch: evicted.state.epoch, tracks: ['video'] },
+  ]);
+
+  // Rewind resumes only video without touching audio.
+  const rewound = step(evicted.state, {
+    type: 'TRACK_RESUME',
+    track: 'video',
+    startSec: 14,
+    mode: 'rewind',
+  });
+  assert.equal(rewound.state.tracks.video.phase, 'pumping');
+  assert.equal(rewound.state.tracks.audio.epoch, initialAudioEpoch);
+  assert.deepEqual(
+    rewound.effects.map((e) => e.type),
+    ['ABORT_ACTIVE_PUMPS', 'START_TRACK_PUMP'],
+  );
+
+  // TRACK_RESUME is ignored while a rapid seek debounce timer is active.
+  let s = step(rewound.state, {
+    type: 'SEEK_REQUESTED',
+    targetSec: 100,
+    nowMs: 1000,
+    buffered: false,
+  }).state;
+  s = step(s, {
+    type: 'SEEK_REQUESTED',
+    targetSec: 140,
+    nowMs: 1020,
+    buffered: false,
+  }).state;
+  assert.equal(s.seek.timerActive, true);
+  const ignoredResume = step(s, {
+    type: 'TRACK_RESUME',
+    track: 'video',
+    startSec: 12,
+    mode: 'resume',
+  });
+  assert.equal(ignoredResume.state, s);
+  assert.deepEqual(ignoredResume.effects, []);
+});
+
+test('late TRACK_EOS, TRACK_ERROR, TRACK_PROGRESS, and TRACK_INIT_APPENDED from superseded epochs are strictly ignored', () => {
+  let state = bootDualTrack(0);
+  const oldEpoch = state.epoch;
+  assert.equal(oldEpoch, 1);
+
+  // Unbuffered seek advances epoch to 2.
+  state = step(state, {
+    type: 'SEEK_REQUESTED',
+    targetSec: 42,
+    nowMs: 1000,
+    buffered: false,
+  }).state;
+  assert.equal(state.epoch, 2);
+
+  const staleEvents: MseFsmEvent[] = [
+    { type: 'TRACK_INIT_APPENDED', track: 'video', epoch: oldEpoch },
+    { type: 'TRACK_INIT_APPENDED', track: 'audio', epoch: oldEpoch },
+    { type: 'TRACK_PROGRESS', track: 'video', epoch: oldEpoch, supplyCursorSec: 99 },
+    { type: 'TRACK_EOS', track: 'video', epoch: oldEpoch },
+    { type: 'TRACK_EOS', track: 'audio', epoch: oldEpoch },
+    { type: 'TRACK_QUEUE_IDLE', track: 'video', epoch: oldEpoch, queueIdle: true },
+    {
+      type: 'TRACK_ERROR',
+      track: 'video',
+      epoch: oldEpoch,
+      recoverable: false,
+      fallbackReason: 'stale_404',
+    },
+    {
+      type: 'TRACK_ERROR',
+      track: 'audio',
+      epoch: 999,
+      recoverable: false,
+      fallbackReason: 'future_epoch_error',
+    },
+  ];
+
+  for (const ev of staleEvents) {
+    const res = step(state, ev);
+    assert.equal(res.state, state, `stale event ${ev.type} must not mutate state`);
+    assert.deepEqual(res.effects, [], `stale event ${ev.type} must emit zero effects`);
+  }
+});
+
+test('FINALIZE_END_OF_STREAM fires only when all enabled tracks reach eos+idle and backward seek reopens cleanly', () => {
+  let state = bootDualTrack(0);
+
+  // Video EOS alone does not finalize EOS.
+  const vEos = step(state, {
+    type: 'TRACK_EOS',
+    track: 'video',
+    epoch: state.tracks.video.epoch,
+    queueIdle: true,
+  });
+  assert.equal(vEos.state.phase, 'ready');
+  assert.equal(vEos.state.endOfStreamSignaled, false);
+  assert.deepEqual(vEos.effects, []);
+
+  // Audio EOS while SourceBuffer queue is still updating waits for TRACK_QUEUE_IDLE.
+  const aEosBusy = step(vEos.state, {
+    type: 'TRACK_EOS',
+    track: 'audio',
+    epoch: vEos.state.tracks.audio.epoch,
+    queueIdle: false,
+  });
+  assert.equal(aEosBusy.state.phase, 'ready');
+  assert.equal(aEosBusy.state.endOfStreamSignaled, false);
+  assert.deepEqual(aEosBusy.effects, []);
+
+  // Once audio queue drains to idle, FINALIZE_END_OF_STREAM fires once.
+  const aIdle = step(aEosBusy.state, {
+    type: 'TRACK_QUEUE_IDLE',
+    track: 'audio',
+    epoch: aEosBusy.state.tracks.audio.epoch,
+    queueIdle: true,
+  });
+  assert.equal(aIdle.state.phase, 'ended');
+  assert.equal(aIdle.state.endOfStreamSignaled, true);
+  assert.deepEqual(aIdle.effects, [{ type: 'FINALIZE_END_OF_STREAM' }]);
+
+  // Backward unbuffered seek reopens MediaSource cleanly with endOfStreamSignaled = false.
+  const reopen = step(aIdle.state, {
+    type: 'SEEK_REQUESTED',
+    targetSec: 12,
+    nowMs: 10_000,
+    buffered: false,
+  });
+  assert.equal(reopen.state.phase, 'seeking');
+  assert.equal(reopen.state.endOfStreamSignaled, false);
+  assert.equal(reopen.state.tracks.video.phase, 'pumping');
+  assert.equal(reopen.state.tracks.audio.phase, 'pumping');
+
+  // Re-finishing both tracks emits FINALIZE_END_OF_STREAM again.
+  let s = step(reopen.state, {
+    type: 'TRACK_EOS',
+    track: 'video',
+    epoch: reopen.state.tracks.video.epoch,
+  }).state;
+  const endedAgain = step(s, {
+    type: 'TRACK_EOS',
+    track: 'audio',
+    epoch: s.tracks.audio.epoch,
+  });
+  assert.equal(endedAgain.state.phase, 'ended');
+  assert.equal(endedAgain.state.endOfStreamSignaled, true);
+  assert.deepEqual(endedAgain.effects, [{ type: 'FINALIZE_END_OF_STREAM' }]);
+});
+
+test('error routing distinguishes fallback vs fatal error and terminal fallback/destroyed states are strictly absorbing', () => {
+  // 1. Pre-playback fatal track error -> fallback with TEARDOWN_RESOURCES before NOTIFY_FALLBACK.
+  const prePlay = bootDualTrack(0);
+  const fbRes = step(prePlay, {
+    type: 'TRACK_ERROR',
+    track: 'video',
+    epoch: prePlay.tracks.video.epoch,
+    recoverable: false,
+    fallbackReason: 'init_failed',
+    detail: { httpStatus: 500 },
+  });
+  assert.equal(fbRes.state.phase, 'fallback');
+  assert.equal(fbRes.state.fallbackReason, 'init_failed');
+  assert.ok(
+    fbRes.effects.findIndex((e) => e.type === 'TEARDOWN_RESOURCES') <
+      fbRes.effects.findIndex((e) => e.type === 'NOTIFY_FALLBACK'),
+  );
+
+  // 2. Post-playback HTTP 422 still triggers fallback, whereas post-playback 404 surfaces fatal error -> destroyed.
+  let playing = step(bootDualTrack(0), { type: 'PLAYING' }).state;
+  const recov = step(playing, {
+    type: 'TRACK_ERROR',
+    track: 'video',
+    epoch: playing.tracks.video.epoch,
+    recoverable: true,
+    fallbackReason: 'transient_retry',
+  });
+  assert.equal(recov.state, playing);
+  assert.deepEqual(recov.effects, []);
+
+  const fb422 = step(playing, {
+    type: 'TRACK_ERROR',
+    track: 'audio',
+    epoch: playing.tracks.audio.epoch,
+    recoverable: false,
+    fallbackReason: 'force_transcode',
+    detail: { httpStatus: 422 },
+  });
+  assert.equal(fb422.state.phase, 'fallback');
+
+  const fatal404 = step(playing, {
+    type: 'TRACK_ERROR',
+    track: 'video',
+    epoch: playing.tracks.video.epoch,
+    recoverable: false,
+    fallbackReason: 'CMAF segment HTTP 404',
+    detail: { httpStatus: 404 },
+  });
+  assert.equal(fatal404.state.phase, 'destroyed');
+  assert.ok(
+    fatal404.effects.findIndex((e) => e.type === 'TEARDOWN_RESOURCES') <
+      fatal404.effects.findIndex((e) => e.type === 'NOTIFY_ERROR'),
+  );
+
+  // 3. Strictly absorbing check across EVERY event type for both 'fallback' and 'destroyed'.
+  const allEvents: MseFsmEvent[] = [
+    { type: 'START' },
+    { type: 'SOURCE_OPEN' },
+    { type: 'PLAYING' },
+    { type: 'SEEK_REQUESTED', targetSec: 10, nowMs: 5000, buffered: false },
+    { type: 'SEEK_REQUESTED', targetSec: 2, nowMs: 5050, buffered: true },
+    { type: 'SEEK_TIMER_FIRED', epoch: fbRes.state.epoch, nowMs: 5110 },
+    { type: 'SWITCH_VIDEO_VARIANT', variantIdx: 1, currentTimeSec: 10 },
+    { type: 'SWITCH_AUDIO_TRACK', audioTrackIdx: 2, currentTimeSec: 10 },
+    { type: 'TRACK_INIT_APPENDED', track: 'video', epoch: fbRes.state.epoch },
+    { type: 'TRACK_PROGRESS', track: 'audio', epoch: fbRes.state.epoch, supplyCursorSec: 14 },
+    { type: 'TRACK_EOS', track: 'video', epoch: fbRes.state.epoch },
+    { type: 'TRACK_QUEUE_IDLE', track: 'audio', epoch: fbRes.state.epoch, queueIdle: true },
+    { type: 'TRACK_ABORT_FOR_EVICTION', track: 'video' },
+    { type: 'TRACK_RESUME', track: 'video', startSec: 8, mode: 'rewind' },
+    {
+      type: 'TRACK_ERROR',
+      track: 'video',
+      epoch: fbRes.state.epoch,
+      recoverable: false,
+      fallbackReason: 'again',
+    },
+    { type: 'FALLBACK_TRIGGERED', reason: 'second_fallback' },
+    { type: 'FATAL_ERROR', message: 'second_error' },
+    { type: 'DESTROY' },
+  ];
+
+  for (const terminalState of [fbRes.state, fatal404.state]) {
+    for (const ev of allEvents) {
+      const res = step(terminalState, ev);
+      assert.equal(
+        res.state,
+        terminalState,
+        `terminal '${terminalState.phase}' must absorb ${ev.type}`,
+      );
+      assert.deepEqual(
+        res.effects,
+        [],
+        `terminal '${terminalState.phase}' must emit zero effects on ${ev.type}`,
+      );
+    }
+  }
+});
+
+// Deterministic Mulberry32 PRNG for reproducible simulation testing.
+function createPrng(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function randInt(rng: () => number, minInclusive: number, maxInclusive: number): number {
+  return minInclusive + Math.floor(rng() * (maxInclusive - minInclusive + 1));
+}
+
+function pick<T>(rng: () => number, items: readonly T[]): T {
+  return items[Math.floor(rng() * items.length)]!;
+}
+
+test('DST seeded simulation: 60 seeds x 300 randomized interleaved events (18,000 steps) satisfy all state & effect invariants', () => {
+  const SEEDS = 60;
+  const STEPS_PER_SEED = 300;
+  const startedAt = performance.now();
+
+  let totalSteps = 0;
+  let totalSeekCommits = 0;
+  let totalSwitches = 0;
+  let totalEosFinalized = 0;
+  let totalFallbacks = 0;
+  let totalDestroys = 0;
+
+  for (let seed = 1; seed <= SEEDS; seed += 1) {
+    const rng = createPrng(seed * 0x9e3779b1);
+
+    // Rotate across dual-track (70%), video-only (15%), and audio-only (15%) topologies.
+    const topo = seed % 20;
+    const hasVideo = topo !== 17 && topo !== 18 && topo !== 19;
+    const hasAudio = topo !== 14 && topo !== 15 && topo !== 16;
+
+    let state = createInitialMseFsmState({
+      hasVideo,
+      hasAudio,
+      startSec: randInt(rng, 0, 30),
+      initialVideoVariantIdx: 0,
+      initialAudioTrackIdx: hasAudio ? 0 : -1,
+    });
+    assertMseFsmInvariants(state);
+
+    let clockMs = 1000;
+    let attachCount = 0;
+    let readyCount = 0;
+    let teardownCount = 0;
+    let fallbackNotifyCount = 0;
+    let errorNotifyCount = 0;
+    let scheduledTimerEpoch: number | null = null;
+    const staleTimerEpochs: number[] = [];
+
+    for (let stepIdx = 0; stepIdx < STEPS_PER_SEED; stepIdx += 1) {
+      clockMs += randInt(rng, 5, 240);
+      const trackKind: TrackKind = rng() < 0.5 ? 'video' : 'audio';
+
+      // Pick either live track epoch, stale epoch, or future epoch to exercise epoch gating.
+      const liveTrackEpoch = state.tracks[trackKind].epoch;
+      const epochRoll = rng();
+      const chosenEpoch =
+        epochRoll < 0.65
+          ? liveTrackEpoch
+          : epochRoll < 0.9
+            ? Math.max(0, liveTrackEpoch - randInt(rng, 1, 3))
+            : state.epoch + randInt(rng, 1, 3);
+
+      let event: MseFsmEvent;
+
+      // Bias early steps toward opening so most of the 300 steps exercise active races;
+      // also exercise late terminal absorption once a terminal phase is reached.
+      if (state.phase === 'idle' && stepIdx < 4 && rng() < 0.85) {
+        event = { type: 'START' };
+      } else if (state.phase === 'opening' && stepIdx < 8 && rng() < 0.75) {
+        event = { type: 'SOURCE_OPEN' };
+      } else {
+        const roll = rng();
+        if (roll < 0.04) {
+          event = { type: 'START' };
+        } else if (roll < 0.08) {
+          event = { type: 'SOURCE_OPEN' };
+        } else if (roll < 0.13) {
+          event = { type: 'PLAYING' };
+        } else if (roll < 0.30) {
+          event = {
+            type: 'SEEK_REQUESTED',
+            targetSec: randInt(rng, 0, 600) + rng(),
+            nowMs: clockMs,
+            buffered: rng() < 0.3,
+            debounceMs: pick(rng, [0, 30, 60]),
+          };
+        } else if (roll < 0.41) {
+          const activeTimerEpoch: number | null = scheduledTimerEpoch;
+          const useLiveTimer = activeTimerEpoch !== null && rng() < 0.75;
+          const timerEpoch: number = useLiveTimer
+            ? activeTimerEpoch
+            : staleTimerEpochs.length > 0
+              ? pick(rng, staleTimerEpochs)
+              : chosenEpoch;
+          event = {
+            type: 'SEEK_TIMER_FIRED',
+            epoch: timerEpoch,
+            buffered: rng() < 0.2,
+            nowMs: clockMs,
+          };
+        } else if (roll < 0.51) {
+          event = {
+            type: 'SWITCH_VIDEO_VARIANT',
+            variantIdx: randInt(rng, 0, 3),
+            currentTimeSec: randInt(rng, 0, 600),
+            isAutoUpgrade: rng() < 0.5,
+          };
+        } else if (roll < 0.60) {
+          event = {
+            type: 'SWITCH_AUDIO_TRACK',
+            audioTrackIdx: randInt(rng, 0, 3),
+            currentTimeSec: randInt(rng, 0, 600),
+          };
+        } else if (roll < 0.71) {
+          event = {
+            type: 'TRACK_INIT_APPENDED',
+            track: trackKind,
+            epoch: chosenEpoch,
+          };
+        } else if (roll < 0.80) {
+          event = {
+            type: 'TRACK_PROGRESS',
+            track: trackKind,
+            epoch: chosenEpoch,
+            supplyCursorSec: randInt(rng, 0, 600),
+            queueIdle: rng() < 0.5,
+          };
+        } else if (roll < 0.87) {
+          event = {
+            type: 'TRACK_EOS',
+            track: trackKind,
+            epoch: chosenEpoch,
+            queueIdle: rng() < 0.7,
+          };
+        } else if (roll < 0.91) {
+          event = {
+            type: 'TRACK_QUEUE_IDLE',
+            track: trackKind,
+            epoch: chosenEpoch,
+            queueIdle: rng() < 0.8,
+          };
+        } else if (roll < 0.94) {
+          event = {
+            type: 'TRACK_ABORT_FOR_EVICTION',
+            track: trackKind,
+          };
+        } else if (roll < 0.97) {
+          event = {
+            type: 'TRACK_RESUME',
+            track: trackKind,
+            startSec: randInt(rng, 0, 600),
+            mode: rng() < 0.5 ? 'resume' : 'rewind',
+          };
+        } else if (roll < 0.992) {
+          event = {
+            type: 'TRACK_ERROR',
+            track: trackKind,
+            epoch: chosenEpoch,
+            recoverable: rng() < 0.45,
+            fallbackReason: `err_${seed}_${stepIdx}`,
+            detail: rng() < 0.3 ? { httpStatus: 422 } : { httpStatus: 500 },
+            canFallback: rng() < 0.8,
+          };
+        } else if (roll < 0.996) {
+          event = {
+            type: 'FALLBACK_TRIGGERED',
+            reason: `manual_fallback_${seed}_${stepIdx}`,
+          };
+        } else {
+          event = { type: 'DESTROY' };
+        }
+      }
+
+      const prevState = state;
+      const { state: nextState, effects } = transitionMseFsm(prevState, event);
+      totalSteps += 1;
+
+      // 1. State invariants always hold.
+      assertMseFsmInvariants(nextState);
+
+      // 2. Monotonic epochs.
+      assert.ok(nextState.epoch >= prevState.epoch);
+      assert.ok(nextState.tracks.video.epoch >= prevState.tracks.video.epoch);
+      assert.ok(nextState.tracks.audio.epoch >= prevState.tracks.audio.epoch);
+
+      // 3. Terminal phases are strictly absorbing.
+      if (isTerminalPhase(prevState.phase)) {
+        assert.equal(nextState, prevState);
+        assert.equal(effects.length, 0);
+        state = nextState;
+        continue;
+      }
+
+      // 4. Effect-level safety assertions.
+      const startedInThisStep = new Set<TrackKind>();
+      let sawTeardown = false;
+
+      for (const eff of effects) {
+        switch (eff.type) {
+          case 'ATTACH_MEDIA_SOURCE':
+            attachCount += 1;
+            assert.equal(attachCount, 1, 'ATTACH_MEDIA_SOURCE emitted more than once');
+            break;
+
+          case 'NOTIFY_READY':
+            readyCount += 1;
+            assert.equal(readyCount, 1, 'NOTIFY_READY emitted more than once');
+            break;
+
+          case 'CLEAR_SEEK_TIMER':
+            if (scheduledTimerEpoch !== null) {
+              staleTimerEpochs.push(scheduledTimerEpoch);
+              scheduledTimerEpoch = null;
+            }
+            break;
+
+          case 'SCHEDULE_SEEK_TIMER':
+            assert.equal(nextState.seek.timerActive, true);
+            assert.equal(eff.epoch, nextState.epoch);
+            scheduledTimerEpoch = eff.epoch;
+            break;
+
+          case 'RESET_BUFFERS_AND_SEEK':
+            totalSeekCommits += 1;
+            scheduledTimerEpoch = null;
+            assert.equal(eff.epoch, nextState.epoch);
+            break;
+
+          case 'START_TRACK_PUMP':
+            assert.notEqual(
+              nextState.tracks[eff.track].phase,
+              'disabled',
+              `START_TRACK_PUMP emitted for disabled ${eff.track} track`,
+            );
+            assert.equal(
+              startedInThisStep.has(eff.track),
+              false,
+              `double-pump detected on ${eff.track} track in single transition (${event.type})`,
+            );
+            startedInThisStep.add(eff.track);
+            assert.equal(
+              eff.epoch,
+              nextState.tracks[eff.track].epoch,
+              `START_TRACK_PUMP epoch mismatch on ${eff.track}`,
+            );
+            if (eff.mode === 'switch') {
+              totalSwitches += 1;
+            }
+            break;
+
+          case 'FINALIZE_END_OF_STREAM':
+            totalEosFinalized += 1;
+            assert.equal(prevState.endOfStreamSignaled, false);
+            assert.equal(nextState.endOfStreamSignaled, true);
+            assert.equal(nextState.phase, 'ended');
+            break;
+
+          case 'TEARDOWN_RESOURCES':
+            teardownCount += 1;
+            sawTeardown = true;
+            assert.equal(teardownCount, 1, 'TEARDOWN_RESOURCES emitted more than once');
+            break;
+
+          case 'NOTIFY_FALLBACK':
+            fallbackNotifyCount += 1;
+            totalFallbacks += 1;
+            assert.equal(sawTeardown, true, 'NOTIFY_FALLBACK must follow TEARDOWN_RESOURCES');
+            assert.equal(fallbackNotifyCount, 1);
+            assert.equal(errorNotifyCount, 0);
+            break;
+
+          case 'NOTIFY_ERROR':
+            errorNotifyCount += 1;
+            assert.equal(sawTeardown, true, 'NOTIFY_ERROR must follow TEARDOWN_RESOURCES');
+            assert.equal(errorNotifyCount, 1);
+            assert.equal(fallbackNotifyCount, 0);
+            break;
+
+          default:
+            break;
+        }
+      }
+
+      if (nextState.phase === 'destroyed' && prevState.phase !== 'destroyed') {
+        totalDestroys += 1;
+      }
+      if (!nextState.seek.timerActive) {
+        scheduledTimerEpoch = null;
+      }
+
+      state = nextState;
+    }
+  }
+
+  const elapsedMs = performance.now() - startedAt;
+  assert.equal(totalSteps, SEEDS * STEPS_PER_SEED);
+  assert.ok(totalSeekCommits > 100, `expected broad seek coverage, got ${totalSeekCommits}`);
+  assert.ok(totalSwitches > 100, `expected broad switch coverage, got ${totalSwitches}`);
+  assert.ok(totalEosFinalized > 10, `expected EOS coverage, got ${totalEosFinalized}`);
+  assert.ok(
+    totalFallbacks + totalDestroys > 20,
+    `expected terminal coverage, got fallback=${totalFallbacks} destroy=${totalDestroys}`,
+  );
+  assert.ok(
+    elapsedMs < 500,
+    `DST 18,000-step suite must run in < 500ms, took ${elapsedMs.toFixed(1)}ms`,
+  );
+});
