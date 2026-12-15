@@ -581,6 +581,7 @@ export function App() {
           <PlaybackPage
             client={client}
             realtimeTick={playbackTick}
+            realtimeStatus={realtimeStatus}
             onInspectItem={handleNavigateToMetadata}
             onUnauthorized={handleUnauthorized}
           />

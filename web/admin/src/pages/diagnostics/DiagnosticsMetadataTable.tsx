@@ -113,7 +113,7 @@ export function DiagnosticsMetadataTable({
                   >
                     {entry.has_overview ? 'Overview' : 'No overview'}
                   </span>
-                  {entry.issues.map((issue) => (
+                  {(entry.issues ?? []).map((issue) => (
                     <span key={issue} className="badge badge-err">
                       {formatIssueLabel(issue)}
                     </span>
