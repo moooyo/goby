@@ -587,22 +587,30 @@ func TestAdminScanActivePlaybackWorkersAndOpenMetrics(t *testing.T) {
 	}
 
 	// 2. Active playback listing.
-	env.psSvc.ReportHeartbeat(context.Background(), playstate.ActiveStream{
-		SessionID:  11,
-		UserID:     env.userID,
-		ItemID:     101,
-		AssetID:    501,
-		Tier:       "direct_play",
-		PositionMS: 55_000,
-	}, env.now)
-	env.psSvc.ReportHeartbeat(context.Background(), playstate.ActiveStream{
-		SessionID:  12,
-		UserID:     env.userID,
-		ItemID:     102,
-		AssetID:    502,
-		Tier:       "demuxed_hybrid",
-		PositionMS: 12_000,
-	}, env.now)
+	if _, err := env.psSvc.AdmitPlayback(context.Background(), playstate.AdmitPlaybackRequest{
+		PlaybackID:    11,
+		AuthSessionID: 11,
+		UserID:        env.userID,
+		ItemID:        101,
+		AssetID:       501,
+		Tier:          "direct_play",
+		PositionMS:    55_000,
+		Now:           env.now,
+	}); err != nil {
+		t.Fatalf("AdmitPlayback 11: %v", err)
+	}
+	if _, err := env.psSvc.AdmitPlayback(context.Background(), playstate.AdmitPlaybackRequest{
+		PlaybackID:    12,
+		AuthSessionID: 12,
+		UserID:        env.userID,
+		ItemID:        102,
+		AssetID:       502,
+		Tier:          "demuxed_hybrid",
+		PositionMS:    12_000,
+		Now:           env.now,
+	}); err != nil {
+		t.Fatalf("AdmitPlayback 12: %v", err)
+	}
 
 	activeRec := doAdminJSON(t, env.routes, http.MethodGet, "/admin/v1/playback/active", env.adminToken, nil)
 	if activeRec.Code != http.StatusOK {
@@ -1053,9 +1061,11 @@ func TestAdminOperationalEndpointsMetricsTokenAndAuditLog(t *testing.T) {
 	}
 
 	psSvc := playstate.NewService(playstate.NewMemoryStore(), evBus, playstate.Config{NodeID: "admin-p4-node"})
-	psSvc.ReportHeartbeat(ctx, playstate.ActiveStream{
-		SessionID: 4242, UserID: viewer.ID, ItemID: 99, AssetID: 100, Tier: "transcode", PositionMS: 5000,
-	}, now)
+	if _, err := psSvc.AdmitPlayback(ctx, playstate.AdmitPlaybackRequest{
+		PlaybackID: 4242, AuthSessionID: 4242, UserID: viewer.ID, ItemID: 99, AssetID: 100, Tier: "transcode", PositionMS: 5000, Now: now,
+	}); err != nil {
+		t.Fatalf("AdmitPlayback 4242: %v", err)
+	}
 
 	jobQ := jobs.NewMemoryQueue()
 	jobRunner := jobs.NewRunner(jobQ, evBus, jobs.RunnerConfig{NodeID: "admin-p4-node"})

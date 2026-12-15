@@ -6,9 +6,9 @@ import (
 	"sort"
 )
 
-// HomeSectionRepository is an optional Repository capability allowing Emby and
-// Native callers that need only one home shelf (Resume, NextUp, or Latest) to
-// execute a single targeted SQL query instead of all three home queries.
+// HomeSectionRepository is an optional Repository capability allowing callers
+// that need only one home shelf (Resume, NextUp, or Latest) to execute a single
+// targeted SQL query instead of all three home queries.
 type HomeSectionRepository interface {
 	QueryHomeResume(ctx context.Context, access UserAccess, libraryIDs []int64, limit int) ([]ItemSummary, error)
 	QueryHomeNextUp(ctx context.Context, access UserAccess, libraryIDs []int64, limit int) ([]ItemSummary, error)

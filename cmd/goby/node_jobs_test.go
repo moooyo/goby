@@ -409,14 +409,6 @@ func (r *countingCatalogRepo) GetItemDetail(context.Context, int64) (*catalog.It
 	return nil, catalog.ErrNotFound
 }
 
-func (r *countingCatalogRepo) QueryLongTail(context.Context, catalog.UserAccess, catalog.LongTailFilter) ([]catalog.ItemSummary, int, error) {
-	return nil, 0, nil
-}
-
-func (r *countingCatalogRepo) QueryLibraryFallback(context.Context, catalog.UserAccess, int64, catalog.ItemKind, catalog.SortField, bool, int, int) ([]catalog.ItemSummary, int, error) {
-	return nil, 0, nil
-}
-
 type stubIngestRepoForJobTest struct {
 	nextID int64
 }

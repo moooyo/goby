@@ -559,21 +559,38 @@ func TestNodeHeartbeatPreservesFavoriteInCQRS(t *testing.T) {
 	if _, err := node.playstate.SetFavorite(ctx, 42, itemID, true); err != nil {
 		t.Fatalf("SetFavorite: %v", err)
 	}
-	node.playstate.ReportHeartbeat(ctx, playstate.ActiveStream{
-		SessionID:  99,
-		UserID:     42,
-		ItemID:     itemID,
-		AssetID:    itemID,
-		Tier:       "direct_play",
-		PositionMS: 120_000,
-	}, now.Add(time.Second))
+	admitted, err := node.playstate.AdmitPlayback(ctx, playstate.AdmitPlaybackRequest{
+		AuthSessionID: 99,
+		UserID:        42,
+		ItemID:        itemID,
+		AssetID:       itemID,
+		Tier:          "direct_play",
+		Now:           now,
+	})
+	if err != nil {
+		t.Fatalf("AdmitPlayback: %v", err)
+	}
+	if res := node.playstate.ReportPlaybackProgress(ctx, playstate.PlaybackProgressReport{
+		PlaybackID:    admitted.PlaybackID,
+		AuthSessionID: 99,
+		UserID:        42,
+		ItemID:        itemID,
+		AssetID:       itemID,
+		Tier:          "direct_play",
+		PositionMS:    120_000,
+		EventSeq:      1,
+		Presented:     true,
+		Now:           now.Add(time.Second),
+	}); !res.Accepted {
+		t.Fatalf("ReportPlaybackProgress rejected: %+v", res)
+	}
 
 	detail, err := node.catalog.GetDetail(ctx, catalog.UserAccess{UserID: 42, AllowedLibraries: map[int64]struct{}{1: {}}}, itemID)
 	if err != nil {
 		t.Fatalf("GetDetail: %v", err)
 	}
 	if !detail.UserState.Favorite {
-		t.Fatal("expected ReportHeartbeat via OnProgressDelta to preserve Favorite=true in CQRS")
+		t.Fatal("expected ReportPlaybackProgress via OnProgressDelta to preserve Favorite=true in CQRS")
 	}
 	if detail.UserState.PositionMS != 120_000 {
 		t.Fatalf("expected PositionMS=120000 in CQRS, got %d", detail.UserState.PositionMS)

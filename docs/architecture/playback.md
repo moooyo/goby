@@ -88,7 +88,7 @@ The [frame definition](../../internal/kernel/mediaframe/mediaframe.go) uses a fi
 
 The [player](../../web/player/src/pages/player) negotiates capabilities and renders the chosen plan.
 
-**Direct playback.** A [same-origin Service Worker bridge](../../web/player/src/lib/directRange.ts) can turn eligible file playback into validated 2 MiB ranges on a secure context.
+**Direct playback.** Native `<video>` fetches direct byte ranges straight from the authorized media URL without any Service Worker interception.
 
 **MSE and MMS.** The [segment pump](../../web/player/src/lib/mediaframe/segmentPump.ts) fetches independent remux segments ahead while keeping live video transcode appends sequential. The [seek coordinator](../../web/player/src/lib/mediaframe/seekCoordinator.ts) reuses buffered data when covered, otherwise aborts obsolete pulls and restarts at the new anchor.
 

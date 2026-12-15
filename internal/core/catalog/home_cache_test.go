@@ -75,14 +75,6 @@ func (r *homeCacheTestRepo) GetItemDetail(_ context.Context, itemID int64) (*Ite
 	return cloneItemDetail(d), nil
 }
 
-func (r *homeCacheTestRepo) QueryLongTail(context.Context, UserAccess, LongTailFilter) ([]ItemSummary, int, error) {
-	return nil, 0, nil
-}
-
-func (r *homeCacheTestRepo) QueryLibraryFallback(context.Context, UserAccess, int64, ItemKind, SortField, bool, int, int) ([]ItemSummary, int, error) {
-	return nil, 0, nil
-}
-
 func filterTestItems(items []ItemSummary, access UserAccess, libIDs []int64, limit int) []ItemSummary {
 	libSet := make(map[int64]struct{}, len(libIDs))
 	for _, id := range libIDs {

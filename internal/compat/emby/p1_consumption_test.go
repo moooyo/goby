@@ -390,18 +390,10 @@ func TestEmbyP1ConsumptionGapsAndMaxActiveSessions(t *testing.T) {
 		t.Fatalf("unexpected /Items/Filters DTO: %+v", filtersDTO)
 	}
 
-	// 6. PlaybackInfo enforces MaxActiveSessions=1 via playstate.ActiveCountForUser.
-	psSvc.ReportHeartbeat(ctx, playstate.ActiveStream{
-		SessionID: sess1.SessionID,
-		UserID:    u.ID,
-		ItemID:    100,
-		AssetID:   500,
-		Tier:      "direct_play",
-	}, now)
-
-	// Same active session can re-negotiate PlaybackInfo.
-	if recSame := doReq(http.MethodPost, "/emby/Items/"+movieHex+"/PlaybackInfo", tok1, map[string]any{}); recSame.Code != http.StatusOK {
-		t.Fatalf("same-session PlaybackInfo status=%d, want 200 (body=%s)", recSame.Code, recSame.Body.String())
+	// 6. PlaybackInfo enforces MaxActiveSessions=1 via playstate admission.
+	_ = sess1
+	if recFirst := doReq(http.MethodPost, "/emby/Items/"+movieHex+"/PlaybackInfo", tok1, map[string]any{}); recFirst.Code != http.StatusOK {
+		t.Fatalf("first-session PlaybackInfo status=%d, want 200 (body=%s)", recFirst.Code, recFirst.Body.String())
 	}
 	// Second concurrent session is blocked with 429 + Retry-After.
 	recLimit := doReq(http.MethodPost, "/emby/Items/"+movieHex+"/PlaybackInfo", tok2, map[string]any{})

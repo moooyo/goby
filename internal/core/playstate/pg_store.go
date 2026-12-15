@@ -1375,38 +1375,6 @@ func (p *PGStore) SetWatchedState(ctx context.Context, userID, itemID int64, wat
 	return st, nil
 }
 
-func (p *PGStore) RecordStoppedState(ctx context.Context, userID, itemID, positionMS, durationMS int64, updatedAt time.Time) (ItemState, error) {
-	pos := max(positionMS, 0)
-	completed := durationMS > 0 && pos*100 >= durationMS*90
-	tsArg := nullableUTC(updatedAt)
-
-	var (
-		st  ItemState
-		err error
-	)
-	if completed {
-		st, err = scanItemState(p.pool.QueryRow(ctx, pgRecordStoppedCompletedSQL, userID, itemID, tsArg, int64(0), string(StopReasonNormal)))
-	} else {
-		st, err = scanItemState(p.pool.QueryRow(ctx, pgRecordStoppedProgressSQL, userID, itemID, pos, tsArg, int64(0), string(StopReasonNormal)))
-	}
-	if err != nil {
-		return ItemState{}, err
-	}
-	st.EventUnixMS = eventUnixMS(updatedAt)
-	if completed {
-		p.scheduleContainerRollup(ctx, userID, []int64{itemID})
-	}
-
-	_ = p.RecordPlaybackEvent(ctx, PlaybackEvent{
-		UserID:     userID,
-		ItemID:     itemID,
-		EventKind:  "stop",
-		PositionMS: pos,
-		DurationMS: max(durationMS, 0),
-	})
-	return st, nil
-}
-
 // CommitPlaybackStop persists a terminal playback transition directly on
 // user_item_state, using last_playback_id for cross-restart idempotency and
 // active_playback_id to prevent superseded instances from overwriting progress.

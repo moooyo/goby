@@ -98,20 +98,6 @@ func (f *memSubtitleCatalogFixture) GetItemDetail(_ context.Context, itemID int6
 	return &cp, nil
 }
 
-func (f *memSubtitleCatalogFixture) QueryLongTail(context.Context, catalog.UserAccess, catalog.LongTailFilter) ([]catalog.ItemSummary, int, error) {
-	return nil, 0, nil
-}
-
-func (f *memSubtitleCatalogFixture) QueryLibraryFallback(_ context.Context, access catalog.UserAccess, libraryID int64, kind catalog.ItemKind, sortBy catalog.SortField, desc bool, offset, limit int) ([]catalog.ItemSummary, int, error) {
-	f.mu.RLock()
-	defer f.mu.RUnlock()
-	if libraryID != f.library.ID {
-		return nil, 0, nil
-	}
-	items, total := catalogtest.QueryLibrary([]catalog.ItemSummary{f.summaryLocked()}, nil, access, kind, sortBy, desc, offset, limit)
-	return items, total, nil
-}
-
 func (f *memSubtitleCatalogFixture) QueryHomeFallback(_ context.Context, access catalog.UserAccess, libraryIDs []int64, limit int) ([]catalog.ItemSummary, []catalog.ItemSummary, []catalog.ItemSummary, error) {
 	f.mu.RLock()
 	defer f.mu.RUnlock()

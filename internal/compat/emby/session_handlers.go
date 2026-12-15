@@ -2,11 +2,10 @@ package emby
 
 import (
 	"context"
-	"errors"
 	"net/http"
 	"strings"
+	"time"
 
-	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/core/playstate"
@@ -34,6 +33,40 @@ func (a *Adapter) handleSessionPlaying(w http.ResponseWriter, r *http.Request) {
 // POST /emby/Sessions/Playing/Progress
 func (a *Adapter) handleSessionPlayingProgress(w http.ResponseWriter, r *http.Request) {
 	a.handlePlaybackHeartbeat(w, r)
+}
+
+func (a *Adapter) resolveOrAdmitPlaybackID(
+	ctx context.Context,
+	principal identity.Principal,
+	itemID, assetID, logicalDurationMS, positionMS int64,
+	tier string,
+	now time.Time,
+) (int64, error) {
+	var best playstate.ActiveStream
+	for _, st := range a.playstate.ActiveStreamsForUser(principal.User.ID, now) {
+		if st.SessionID == principal.SessionID && st.ItemID == itemID && st.PlaybackID > 0 {
+			if best.PlaybackID == 0 || st.UpdatedAt >= best.UpdatedAt {
+				best = st
+			}
+		}
+	}
+	if best.PlaybackID > 0 {
+		return best.PlaybackID, nil
+	}
+	admitted, err := a.playstate.AdmitPlayback(ctx, playstate.AdmitPlaybackRequest{
+		AuthSessionID:     principal.SessionID,
+		UserID:            principal.User.ID,
+		ItemID:            itemID,
+		AssetID:           assetID,
+		LogicalDurationMS: logicalDurationMS,
+		Tier:              tier,
+		PositionMS:        positionMS,
+		Now:               now,
+	})
+	if err != nil {
+		return 0, err
+	}
+	return admitted.PlaybackID, nil
 }
 
 func (a *Adapter) handlePlaybackHeartbeat(w http.ResponseWriter, r *http.Request) {
@@ -69,39 +102,51 @@ func (a *Adapter) handlePlaybackHeartbeat(w http.ResponseWriter, r *http.Request
 		}
 	}
 
+	now := a.now().UTC()
+	tier := mapPlayMethodToTier(req.PlayMethod)
+	posMS := ticksToMS(req.PositionTicks)
+
+	var playbackID int64
 	if req.PlaySessionID != "" {
 		id, err := idcodec.ParseFlexibleID(req.PlaySessionID)
 		if err != nil {
 			writeEmbyError(w, http.StatusBadRequest, "invalid PlaySessionId")
 			return
 		}
-		result := a.playstate.ReportPlaybackProgress(r.Context(), playstate.PlaybackProgressReport{
-			PlaybackID: id, AuthSessionID: principal.SessionID, UserID: principal.User.ID, ItemID: itemID, AssetID: assetID, Tier: mapPlayMethodToTier(req.PlayMethod), PositionMS: ticksToMS(req.PositionTicks), Paused: req.IsPaused, Presented: true, Now: a.now().UTC(),
-		})
-		if !result.Accepted && result.RejectReason == playstate.RejectPrincipalMismatch {
-			writeEmbyError(w, http.StatusNotFound, "unknown playback")
+		playbackID = id
+	} else {
+		// Clients that omit PlaySessionId reuse or mint a per-session playback instance.
+		id, err := a.resolveOrAdmitPlaybackID(r.Context(), principal, itemID, assetID, 0, posMS, tier, now)
+		if err != nil {
+			writeEmbyError(w, http.StatusInternalServerError, "failed to record playback progress")
 			return
 		}
-		w.WriteHeader(http.StatusNoContent)
+		playbackID = id
+	}
+
+	result := a.playstate.ReportPlaybackProgress(r.Context(), playstate.PlaybackProgressReport{
+		PlaybackID:    playbackID,
+		AuthSessionID: principal.SessionID,
+		UserID:        principal.User.ID,
+		ItemID:        itemID,
+		AssetID:       assetID,
+		Tier:          tier,
+		PositionMS:    posMS,
+		Paused:        req.IsPaused,
+		Presented:     true,
+		Now:           now,
+	})
+	if !result.Accepted && result.RejectReason == playstate.RejectPrincipalMismatch {
+		writeEmbyError(w, http.StatusNotFound, "unknown playback")
 		return
 	}
-	// Clients that omit PlaySessionId cannot identify an individual tab.
-	a.playstate.ReportHeartbeat(r.Context(), playstate.ActiveStream{
-		SessionID:  principal.SessionID,
-		UserID:     principal.User.ID,
-		ItemID:     itemID,
-		AssetID:    assetID,
-		Tier:       mapPlayMethodToTier(req.PlayMethod),
-		PositionMS: ticksToMS(req.PositionTicks),
-		Paused:     req.IsPaused,
-	}, a.now().UTC())
 
 	w.WriteHeader(http.StatusNoContent)
 }
 
 // POST /emby/Sessions/Playing/Stopped
 func (a *Adapter) handleSessionPlayingStopped(w http.ResponseWriter, r *http.Request) {
-	if a.playbackFacade == nil || a.playstate == nil {
+	if a.playstate == nil {
 		writeEmbyError(w, http.StatusServiceUnavailable, "playstate service unavailable")
 		return
 	}
@@ -118,22 +163,42 @@ func (a *Adapter) handleSessionPlayingStopped(w http.ResponseWriter, r *http.Req
 		return
 	}
 
+	var assetID int64
+	if strings.TrimSpace(req.MediaSourceID) != "" {
+		if id, err := idcodec.ParseFlexibleID(req.MediaSourceID); err == nil {
+			assetID = id
+		}
+	}
+
+	reason := playstate.StopReasonNormal
+	if req.Failed {
+		reason = playstate.StopReasonError
+	}
+	now := a.now().UTC()
+	posMS := ticksToMS(req.PositionTicks)
+
 	if req.PlaySessionID != "" {
 		id, err := idcodec.ParseFlexibleID(req.PlaySessionID)
 		if err != nil {
 			writeEmbyError(w, http.StatusBadRequest, "invalid PlaySessionId")
 			return
 		}
-		if err := a.catalog.CheckItemAccess(r.Context(), userAccessFromUser(principal.User), itemID); err != nil {
-			writeCatalogError(w, err)
-			return
-		}
-		reason := playstate.StopReasonNormal
-		if req.Failed {
-			reason = playstate.StopReasonError
+		if a.catalog != nil {
+			if err := a.catalog.CheckItemAccess(r.Context(), userAccessFromUser(principal.User), itemID); err != nil {
+				writeCatalogError(w, err)
+				return
+			}
 		}
 		result, err := a.playstate.StopPlayback(r.Context(), playstate.StopPlaybackRequest{
-			PlaybackID: id, AuthSessionID: principal.SessionID, UserID: principal.User.ID, ItemID: itemID, Reason: reason, TerminalOpID: "emby:" + playstate.FormatPlaybackID(id), PositionMS: ticksToMS(req.PositionTicks), Now: a.now().UTC(),
+			PlaybackID:    id,
+			AuthSessionID: principal.SessionID,
+			UserID:        principal.User.ID,
+			ItemID:        itemID,
+			AssetID:       assetID,
+			Reason:        reason,
+			TerminalOpID:  "emby:" + playstate.FormatPlaybackID(id),
+			PositionMS:    posMS,
+			Now:           now,
 		})
 		if err != nil {
 			writeEmbyError(w, http.StatusConflict, "could not stop playback")
@@ -145,23 +210,55 @@ func (a *Adapter) handleSessionPlayingStopped(w http.ResponseWriter, r *http.Req
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	if _, err := a.playbackFacade.StopSession(
+
+	var durationMS int64
+	if a.catalog != nil {
+		sum, err := a.catalog.GetItemStaticSummary(r.Context(), userAccessFromUser(principal.User), itemID)
+		if err != nil {
+			writeCatalogError(w, err)
+			return
+		}
+		durationMS = sum.DurationMS
+	}
+	playbackID, err := a.resolveOrAdmitPlaybackID(
 		r.Context(),
 		principal,
-		userAccessFromUser(principal.User),
 		itemID,
-		ticksToMS(req.PositionTicks),
-		0,
-	); err != nil {
-		switch {
-		case errors.Is(err, playback.ErrServiceUnavailable):
-			writeEmbyError(w, http.StatusServiceUnavailable, "playstate service unavailable")
-		case errors.Is(err, catalog.ErrNotFound), errors.Is(err, catalog.ErrForbidden):
-			writeCatalogError(w, err)
-		default:
-			writeEmbyError(w, http.StatusInternalServerError, "failed to record playback stop")
-		}
+		assetID,
+		durationMS,
+		posMS,
+		mapPlayMethodToTier(req.PlayMethod),
+		now,
+	)
+	if err != nil {
+		writeEmbyError(w, http.StatusInternalServerError, "failed to record playback stop")
 		return
+	}
+	presented := true
+	result, err := a.playstate.StopPlayback(r.Context(), playstate.StopPlaybackRequest{
+		PlaybackID:        playbackID,
+		AuthSessionID:     principal.SessionID,
+		UserID:            principal.User.ID,
+		ItemID:            itemID,
+		AssetID:           assetID,
+		LogicalDurationMS: durationMS,
+		Reason:            reason,
+		TerminalOpID:      "emby:" + playstate.FormatPlaybackID(playbackID),
+		PositionMS:        posMS,
+		Presented:         &presented,
+		Now:               now,
+	})
+	if err != nil {
+		writeEmbyError(w, http.StatusInternalServerError, "failed to record playback stop")
+		return
+	}
+	if a.releaseSession != nil {
+		if !result.Deduplicated {
+			a.releaseSession(playbackID)
+		}
+		if principal.SessionID > 0 && principal.SessionID != playbackID {
+			a.releaseSession(principal.SessionID)
+		}
 	}
 
 	w.WriteHeader(http.StatusNoContent)

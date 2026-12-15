@@ -123,14 +123,6 @@ func (r *stubCatalogRepo) GetItemDetail(_ context.Context, itemID int64) (*catal
 	return d, nil
 }
 
-func (r *stubCatalogRepo) QueryLongTail(context.Context, catalog.UserAccess, catalog.LongTailFilter) ([]catalog.ItemSummary, int, error) {
-	return nil, 0, nil
-}
-
-func (r *stubCatalogRepo) QueryLibraryFallback(context.Context, catalog.UserAccess, int64, catalog.ItemKind, catalog.SortField, bool, int, int) ([]catalog.ItemSummary, int, error) {
-	return nil, 0, nil
-}
-
 type stubTicketMinter struct {
 	err    error
 	minted []ticket.Claims

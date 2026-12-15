@@ -206,8 +206,16 @@ func TestPG17Wave0Hardening(t *testing.T) {
 	psStore := playstate.NewPGStore(pool)
 	psSvc := playstate.NewService(psStore, memBus, playstate.Config{NodeID: "node-a"})
 	t0 := time.Now().UTC()
-	psSvc.ReportHeartbeat(ctx, playstate.ActiveStream{SessionID: 100, UserID: user.ID, ItemID: liveItemID, PositionMS: 45_000}, t0)
-	psSvc.ReportHeartbeat(ctx, playstate.ActiveStream{SessionID: 101, UserID: user.ID, ItemID: 999_999_999, PositionMS: 12_000}, t0) // non-existent item_id
+	admLive, err := psSvc.AdmitPlayback(ctx, playstate.AdmitPlaybackRequest{AuthSessionID: 100, UserID: user.ID, ItemID: liveItemID, Now: t0})
+	if err != nil {
+		t.Fatalf("AdmitPlayback live: %v", err)
+	}
+	admMissing, err := psSvc.AdmitPlayback(ctx, playstate.AdmitPlaybackRequest{AuthSessionID: 101, UserID: user.ID, ItemID: 999_999_999, Now: t0})
+	if err != nil {
+		t.Fatalf("AdmitPlayback missing: %v", err)
+	}
+	psSvc.ReportPlaybackProgress(ctx, playstate.PlaybackProgressReport{PlaybackID: admLive.PlaybackID, AuthSessionID: 100, UserID: user.ID, ItemID: liveItemID, PositionMS: 45_000, EventSeq: 1, Presented: true, Now: t0})
+	psSvc.ReportPlaybackProgress(ctx, playstate.PlaybackProgressReport{PlaybackID: admMissing.PlaybackID, AuthSessionID: 101, UserID: user.ID, ItemID: 999_999_999, PositionMS: 12_000, EventSeq: 1, Presented: true, Now: t0}) // non-existent item_id
 	if err := psSvc.Flush(ctx); err != nil {
 		t.Fatalf("Flush with deleted/nonexistent item_id failed (FK poison-pill): %v", err)
 	}
@@ -219,7 +227,7 @@ func TestPG17Wave0Hardening(t *testing.T) {
 		t.Fatalf("SetWatched(true): %v", err)
 	}
 	// Advance progress heartbeat timestamp ahead in DB, then toggle favorite & unwatched.
-	psSvc.ReportHeartbeat(ctx, playstate.ActiveStream{SessionID: 100, UserID: user.ID, ItemID: liveItemID, PositionMS: 50_000}, t0.Add(10*time.Second))
+	psSvc.ReportPlaybackProgress(ctx, playstate.PlaybackProgressReport{PlaybackID: admLive.PlaybackID, AuthSessionID: 100, UserID: user.ID, ItemID: liveItemID, PositionMS: 50_000, EventSeq: 2, Presented: true, Now: t0.Add(10 * time.Second)})
 	if err := psSvc.Flush(ctx); err != nil {
 		t.Fatalf("Flush #2: %v", err)
 	}
