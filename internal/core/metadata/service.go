@@ -13,7 +13,6 @@ import (
 
 	"github.com/moooyo/goby/internal/kernel/metacodec"
 	"github.com/moooyo/goby/internal/platform/blob"
-	"github.com/moooyo/goby/internal/platform/bus"
 )
 
 const (
@@ -38,8 +37,8 @@ var (
 	webpMagic = []byte{'W', 'E', 'B', 'P'}
 )
 
-// CatalogDeltaEvent is published on bus.TopicCatalogWakeup whenever metadata
-// mutations change a catalog item so CQRS shards refresh incrementally.
+// CatalogDeltaEvent is emitted via WithCatalogDeltaHook whenever metadata
+// mutations change a catalog item so local caches and search refresh incrementally.
 type CatalogDeltaEvent struct {
 	LibraryID int64  `json:"library_id,omitempty"`
 	ItemID    int64  `json:"item_id"`
@@ -108,6 +107,13 @@ func WithProviderSearchTimeout(timeout time.Duration) Option {
 	}
 }
 
+// WithCatalogDeltaHook registers a callback invoked after metadata mutations commit.
+func WithCatalogDeltaHook(fn func(ctx context.Context, ev CatalogDeltaEvent)) Option {
+	return func(s *Service) {
+		s.onCatalogDelta = fn
+	}
+}
+
 type providerEntry struct {
 	provider MetadataProvider
 	scraper  Scraper
@@ -119,7 +125,7 @@ type providerEntry struct {
 type Service struct {
 	repo                  Repository
 	blobs                 blob.Store
-	bus                   bus.Bus
+	onCatalogDelta        func(ctx context.Context, ev CatalogDeltaEvent)
 	registry              *metacodec.Registry
 	providerSearchTimeout time.Duration
 
@@ -127,12 +133,11 @@ type Service struct {
 	providers map[string]providerEntry
 }
 
-// NewService constructs a metadata Service wired to repo, blobs, and eventBus.
-func NewService(repo Repository, blobs blob.Store, eventBus bus.Bus, opts ...Option) *Service {
+// NewService constructs a metadata Service wired to repo and blobs.
+func NewService(repo Repository, blobs blob.Store, opts ...Option) *Service {
 	s := &Service{
 		repo:                  repo,
 		blobs:                 blobs,
-		bus:                   eventBus,
 		registry:              metacodec.DefaultRegistry(),
 		providerSearchTimeout: defaultProviderSearchTimeout,
 		providers:             make(map[string]providerEntry),

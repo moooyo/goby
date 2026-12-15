@@ -37,7 +37,7 @@ func startBackgroundMediaCost(t *testing.T, ctx context.Context, dir string, pre
 	t.Cleanup(func() { _ = pool.Close(context.Background()) })
 	const count = 128
 	queue := jobs.NewMemoryQueue()
-	r := jobs.NewRunner(queue, nil, jobs.RunnerConfig{Concurrency: 4, PlaybackPressure: pressure})
+	r := jobs.NewRunner(queue, jobs.RunnerConfig{Concurrency: 4, PlaybackPressure: pressure})
 	var finished atomic.Int64
 	done := make(chan struct{})
 	r.Register(jobs.KindMediaAnalysis, func(ctx context.Context, _ jobs.Job) error {

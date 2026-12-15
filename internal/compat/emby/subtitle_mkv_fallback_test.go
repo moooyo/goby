@@ -211,7 +211,7 @@ func TestEmbySubtitleOnTheFlyMKVFallbackWhenBlobKeyEmpty(t *testing.T) {
 		t.Fatalf("mediaplane.NewService: %v", err)
 	}
 
-	idSvc := identity.NewService(identity.NewMemoryRepository(), nil, identity.WithBcryptCost(4))
+	idSvc := identity.NewService(identity.NewMemoryRepository(), identity.WithBcryptCost(4))
 	defer func() { _ = idSvc.Close() }()
 	if _, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
 		Username:         "viewer",

@@ -36,7 +36,6 @@ import (
 	"github.com/moooyo/goby/internal/kernel/metacodec"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
-	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/storage"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -86,9 +85,6 @@ func TestZeroCompatNativeLoop(t *testing.T) {
 		DefaultOrdering: catalog.OrderingAired,
 	}, posixBackend)
 
-	eventBus := bus.NewMemoryBus("node-native")
-	defer func() { _ = eventBus.Close() }()
-
 	node, err := NewNode(Config{
 		NodeID:        "node-native",
 		ListenAddr:    "", // served via httptest.NewServer
@@ -96,7 +92,6 @@ func TestZeroCompatNativeLoop(t *testing.T) {
 		TicketSecret:  testTicketSecret,
 		SegCacheMaxMB: 32,
 	}, Dependencies{
-		Bus:                   eventBus,
 		Blobs:                 localBlobs,
 		IdentityRepo:          idRepo,
 		IdentityOpts:          []identity.Option{identity.WithBcryptCost(bcrypt.MinCost)},

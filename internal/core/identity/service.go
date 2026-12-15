@@ -18,7 +18,6 @@ import (
 
 	"github.com/moooyo/goby/internal/kernel/singleflight"
 	"github.com/moooyo/goby/internal/kernel/ticket"
-	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/pg"
 )
 
@@ -163,7 +162,6 @@ func WithRequireAuthGen(require bool) Option {
 // normalized RBAC policy updates, and in-process revocation tracking.
 type Service struct {
 	repo               Repository
-	bus                bus.Bus
 	revocations        *RevocationCache
 	tokens             *tokenCache
 	tokenFlight        *singleflight.Group[[32]byte, tokenFlightResult]
@@ -179,8 +177,8 @@ type Service struct {
 
 	reconcileMu sync.Mutex
 
-	unsubOnce sync.Once
-	unsub     func()
+	hooksMu         sync.RWMutex
+	revocationHooks []func(RevocationEntry)
 
 	pruneMu     sync.Mutex
 	pruneCancel context.CancelFunc
@@ -188,13 +186,10 @@ type Service struct {
 	closed      bool
 }
 
-// NewService constructs a Service wired to repo and optional eventBus.
-// When eventBus is non-nil, the service's RevocationCache immediately subscribes
-// to bus.TopicRevocation. Call Close to detach the subscription.
-func NewService(repo Repository, eventBus bus.Bus, opts ...Option) *Service {
+// NewService constructs a Service wired to repo.
+func NewService(repo Repository, opts ...Option) *Service {
 	s := &Service{
 		repo:               repo,
-		bus:                eventBus,
 		revocations:        NewRevocationCache(),
 		tokens:             newTokenCache(),
 		tokenFlight:        singleflight.New[[32]byte, tokenFlightResult](tokenFlightTimeout),
@@ -213,30 +208,22 @@ func NewService(repo Repository, eventBus bus.Bus, opts ...Option) *Service {
 	if s.requireAuthGen {
 		s.revocations.SetRequireAuthGen(true)
 	}
-	if s.bus != nil {
-		unsubRev := s.revocations.Subscribe(s.bus)
-		unsubTokenRefresh := s.bus.Subscribe(bus.TopicRevocation, func(_ context.Context, ev bus.Event) {
-			if len(ev.Payload) == 0 || s.tokens == nil {
-				return
-			}
-			var entry RevocationEntry
-			if err := json.Unmarshal(ev.Payload, &entry); err != nil {
-				return
-			}
-			if entry.RefreshTokenOnly && entry.TargetID > 0 {
-				s.tokens.DeleteUser(entry.TargetID)
-			}
-		})
-		s.unsub = func() {
-			unsubRev()
-			unsubTokenRefresh()
-		}
-	}
 	return s
 }
 
-// Close detaches any event-bus subscriptions, stops background loops owned by
-// the service, and flushes any pending coalesced session touches.
+// OnRevocation registers a synchronous callback invoked after each committed
+// revocation, authorization-state change, or token-cache refresh.
+func (s *Service) OnRevocation(fn func(RevocationEntry)) {
+	if s == nil || fn == nil {
+		return
+	}
+	s.hooksMu.Lock()
+	s.revocationHooks = append(s.revocationHooks, fn)
+	s.hooksMu.Unlock()
+}
+
+// Close stops background loops owned by the service and flushes any pending
+// coalesced session touches.
 func (s *Service) Close() error {
 	s.pruneMu.Lock()
 	s.closed = true
@@ -252,11 +239,6 @@ func (s *Service) Close() error {
 	_ = s.FlushPendingTouches(flushCtx)
 	cancelFlush()
 
-	s.unsubOnce.Do(func() {
-		if s.unsub != nil {
-			s.unsub()
-		}
-	})
 	return nil
 }
 
@@ -513,8 +495,8 @@ func (s *Service) ListUsers(ctx context.Context) ([]User, error) {
 }
 
 // UpdateUserPolicy updates normalized RBAC/playback policy attributes, atomically
-// increments policy_version and auth_gen, and broadcasts the monotonic
-// UserAuthState over bus.TopicRevocation so peer nodes invalidate stale tickets immediately.
+// increments policy_version and auth_gen, and applies the monotonic UserAuthState
+// immediately so stale tickets are invalidated.
 func (s *Service) UpdateUserPolicy(ctx context.Context, userID int64, update PolicyUpdate) (User, error) {
 	if userID <= 0 {
 		return User{}, ErrNotFound
@@ -529,15 +511,13 @@ func (s *Service) UpdateUserPolicy(ctx context.Context, userID int64, update Pol
 		return User{}, err
 	}
 
-	if err := s.broadcastUserAuthState(ctx, RevocationPolicy, updated.AuthState()); err != nil {
-		return updated, err
-	}
+	s.broadcastUserAuthState(RevocationPolicy, updated.AuthState())
 	return updated, nil
 }
 
 // SetLibraryGrants replaces userID's normalized library grants, atomically
-// increments auth_gen and policy_version, and broadcasts the monotonic
-// UserAuthState over bus.TopicRevocation so prior tickets are invalidated immediately.
+// increments auth_gen and policy_version, and applies the monotonic UserAuthState
+// immediately so prior tickets are invalidated.
 func (s *Service) SetLibraryGrants(ctx context.Context, userID int64, libraryIDs []int64) (User, error) {
 	if userID <= 0 {
 		return User{}, ErrNotFound
@@ -547,14 +527,12 @@ func (s *Service) SetLibraryGrants(ctx context.Context, userID int64, libraryIDs
 	if err != nil {
 		return User{}, err
 	}
-	if err := s.broadcastUserAuthState(ctx, RevocationPolicy, updated.AuthState()); err != nil {
-		return updated, err
-	}
+	s.broadcastUserAuthState(RevocationPolicy, updated.AuthState())
 	return updated, nil
 }
 
 // DisableUser disables the user account, atomically increments auth_gen, and
-// broadcasts the monotonic UserAuthState (Disabled=true) over bus.TopicRevocation.
+// applies the monotonic UserAuthState (Disabled=true).
 func (s *Service) DisableUser(ctx context.Context, userID int64) error {
 	if userID <= 0 {
 		return ErrNotFound
@@ -564,13 +542,14 @@ func (s *Service) DisableUser(ctx context.Context, userID int64) error {
 	if err != nil {
 		return err
 	}
-	return s.broadcastUserAuthState(ctx, RevocationUser, st)
+	s.broadcastUserAuthState(RevocationUser, st)
+	return nil
 }
 
 // EnableUser re-enables a previously disabled user account, atomically increments
 // auth_gen so all pre-enable tickets remain revoked while new tickets minted at
-// the higher auth_gen are immediately accepted across all peers and restarts,
-// clears any explicit user-scoped revocation rows, and broadcasts UserAuthState.
+// the higher auth_gen are immediately accepted, clears any explicit user-scoped
+// revocation rows, and applies UserAuthState.
 func (s *Service) EnableUser(ctx context.Context, userID int64) error {
 	if userID <= 0 {
 		return ErrNotFound
@@ -581,7 +560,8 @@ func (s *Service) EnableUser(ctx context.Context, userID int64) error {
 		return err
 	}
 	s.revocations.ClearUser(userID)
-	return s.broadcastUserAuthState(ctx, RevocationUser, st)
+	s.broadcastUserAuthState(RevocationUser, st)
+	return nil
 }
 
 // DeleteUser removes the user account, invalidates all existing tickets and
@@ -600,12 +580,13 @@ func (s *Service) DeleteUser(ctx context.Context, userID int64) error {
 		TargetID:  userID,
 		ExpiresAt: now.Add(s.revocationTTL),
 	})
-	return s.broadcastUserAuthState(ctx, RevocationUser, st)
+	s.broadcastUserAuthState(RevocationUser, st)
+	return nil
 }
 
 // ResetPassword hashes newPassword with bcrypt, updates users.password_hash
-// while incrementing auth_gen, broadcasts the updated UserAuthState, and revokes
-// all active sessions for userID across the cluster for security.
+// while incrementing auth_gen, applies the updated UserAuthState, and revokes
+// all active sessions for userID for security.
 func (s *Service) ResetPassword(ctx context.Context, userID int64, newPassword string) error {
 	if userID <= 0 {
 		return ErrNotFound
@@ -622,9 +603,7 @@ func (s *Service) ResetPassword(ctx context.Context, userID int64, newPassword s
 	if err != nil {
 		return err
 	}
-	if err := s.broadcastUserAuthState(ctx, RevocationUser, st); err != nil {
-		return err
-	}
+	s.broadcastUserAuthState(RevocationUser, st)
 	sessions, err := s.repo.ListUserSessions(ctx, userID, now)
 	if err != nil {
 		return err
@@ -745,19 +724,11 @@ func (s *Service) UpdateOwnPreferences(ctx context.Context, userID int64, patch 
 	if err != nil {
 		return User{}, err
 	}
-	if s.tokens != nil {
-		s.tokens.DeleteUser(userID)
-	}
-	if s.bus != nil {
-		entry := RevocationEntry{
-			Scope:            RevocationUser,
-			TargetID:         userID,
-			RefreshTokenOnly: true,
-		}
-		if err := s.bus.Publish(ctx, bus.TopicRevocation, entry); err != nil {
-			return updated, fmt.Errorf("identity: broadcast preference refresh: %w", err)
-		}
-	}
+	s.applyRevocation(RevocationEntry{
+		Scope:            RevocationUser,
+		TargetID:         userID,
+		RefreshTokenOnly: true,
+	})
 	return updated, nil
 }
 
@@ -957,8 +928,8 @@ func (s *Service) resolveTokenFromRepo(ctx context.Context, sum [32]byte, now ti
 	return principal, nil
 }
 
-// RevokeSession marks the session revoked in storage, persists a session-scoped
-// revocation entry, and broadcasts it over bus.TopicRevocation.
+// RevokeSession marks the session revoked in storage, records a session-scoped
+// revocation entry in memory, and notifies revocation listeners.
 func (s *Service) RevokeSession(ctx context.Context, sessionID int64) error {
 	if sessionID <= 0 {
 		return ErrNotFound
@@ -968,40 +939,50 @@ func (s *Service) RevokeSession(ctx context.Context, sessionID int64) error {
 		return err
 	}
 
-	entry := RevocationEntry{
+	s.applyRevocation(RevocationEntry{
 		Scope:     RevocationSession,
 		TargetID:  sessionID,
 		ExpiresAt: now.Add(s.revocationTTL),
-	}
-	return s.recordAndBroadcastRevocation(ctx, entry)
-}
-
-func (s *Service) broadcastUserAuthState(ctx context.Context, scope RevocationScope, st UserAuthState) error {
-	// Apply locally right away so read-your-writes holds even without a bus.
-	s.revocations.ApplyUserAuthState(st)
-	if s.bus != nil {
-		stCopy := st
-		entry := RevocationEntry{
-			Scope:     scope,
-			TargetID:  st.UserID,
-			MinEpoch:  st.PolicyVersion,
-			AuthState: &stCopy,
-		}
-		if err := s.bus.Publish(ctx, bus.TopicRevocation, entry); err != nil {
-			return fmt.Errorf("identity: broadcast auth state: %w", err)
-		}
-	}
+	})
 	return nil
 }
 
-func (s *Service) recordAndBroadcastRevocation(ctx context.Context, entry RevocationEntry) error {
-	s.revocations.Record(entry)
-	if s.bus != nil {
-		if err := s.bus.Publish(ctx, bus.TopicRevocation, entry); err != nil {
-			return fmt.Errorf("identity: broadcast revocation: %w", err)
+func (s *Service) broadcastUserAuthState(scope RevocationScope, st UserAuthState) {
+	stCopy := st
+	s.applyRevocation(RevocationEntry{
+		Scope:     scope,
+		TargetID:  st.UserID,
+		MinEpoch:  st.PolicyVersion,
+		AuthState: &stCopy,
+	})
+}
+
+func (s *Service) applyRevocation(entry RevocationEntry) {
+	if entry.RefreshTokenOnly {
+		if s.tokens != nil && entry.TargetID > 0 {
+			s.tokens.DeleteUser(entry.TargetID)
+		}
+	} else if s.revocations != nil {
+		switch {
+		case entry.AuthState != nil:
+			s.revocations.ApplyUserAuthState(*entry.AuthState)
+			if !entry.AuthState.Disabled {
+				s.revocations.ClearUser(entry.AuthState.UserID)
+			}
+		case entry.Clear:
+			if entry.Scope == RevocationUser {
+				s.revocations.ClearUser(entry.TargetID)
+			}
+		default:
+			s.revocations.Record(entry)
 		}
 	}
-	return nil
+	s.hooksMu.RLock()
+	hooks := slices.Clone(s.revocationHooks)
+	s.hooksMu.RUnlock()
+	for _, fn := range hooks {
+		fn(entry)
+	}
 }
 
 var (

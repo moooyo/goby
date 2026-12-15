@@ -9,7 +9,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/search"
 )
 
@@ -25,7 +24,6 @@ type SearchRuntimeConfig struct {
 	BlobDir             string
 	SearchStore         SearchStore
 	CatalogRepo         Repository
-	EventBus            bus.Bus
 	Catalog             *Service
 	Logger              *slog.Logger
 }
@@ -103,7 +101,6 @@ func NewSearchRuntime(cfg SearchRuntimeConfig) *SearchRuntime {
 	rt.Syncer = NewSearchSyncer(
 		searchStore,
 		engine,
-		cfg.EventBus,
 		SearchSyncerConfig{Logger: logger},
 	)
 	return rt

@@ -158,12 +158,11 @@ func (s RevocationScope) Valid() bool {
 	return s == RevocationUser || s == RevocationSession || s == RevocationPolicy
 }
 
-// RevocationEntry is a compact revocation event stored in the revocations table
-// and broadcast over bus.TopicRevocation. When AuthState is non-nil, peer nodes
-// apply the monotonic UserAuthState snapshot directly; when Clear is true, peer
-// nodes remove any explicit user-scoped revocation entry; when RefreshTokenOnly
-// is true, peer nodes evict cached session views for TargetID without mutating
-// auth_gen, policy_version, media tickets, or open WebSocket connections.
+// RevocationEntry is an in-process revocation or auth-state mutation event.
+// When AuthState is non-nil, listeners apply the monotonic UserAuthState
+// snapshot directly; when Clear is true, explicit user-scoped revocation entries
+// are removed; when RefreshTokenOnly is true, cached session views for TargetID
+// are evicted without mutating auth_gen, policy_version, media tickets, or SSE connections.
 type RevocationEntry struct {
 	Scope            RevocationScope `json:"scope"`
 	TargetID         int64           `json:"target_id"`

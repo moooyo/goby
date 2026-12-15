@@ -26,7 +26,6 @@ import (
 	"github.com/moooyo/goby/internal/kernel/idcodec"
 	"github.com/moooyo/goby/internal/kernel/metacodec"
 	"github.com/moooyo/goby/internal/platform/blob"
-	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
@@ -276,8 +275,6 @@ func TestNodeAutoTMDBFallbackAndExternalSubtitleDeliveryE2E(t *testing.T) {
 		},
 	}
 
-	memBus := bus.NewMemoryBus("node-e2e")
-	defer func() { _ = memBus.Close() }()
 	memBlobs := blob.NewMemoryStore()
 	memQueue := jobs.NewMemoryQueue()
 
@@ -290,7 +287,6 @@ func TestNodeAutoTMDBFallbackAndExternalSubtitleDeliveryE2E(t *testing.T) {
 		TMDBBaseURL:      tmdbSrv.URL,
 		TMDBImageBaseURL: tmdbSrv.URL + "/img",
 	}, Dependencies{
-		Bus:                   memBus,
 		Blobs:                 memBlobs,
 		IdentityOpts:          []identity.Option{identity.WithBcryptCost(bcrypt.MinCost)},
 		CatalogRepo:           fixture,

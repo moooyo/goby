@@ -16,7 +16,6 @@ import (
 
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/jobs"
-	"github.com/moooyo/goby/internal/platform/bus"
 )
 
 type memLibraryAdmin struct {
@@ -90,11 +89,9 @@ func (m *memLibraryAdmin) DeleteLibrary(_ context.Context, libraryID int64) erro
 
 func TestFirstRunSetupConcurrencyAndLibraries(t *testing.T) {
 	idRepo := identity.NewMemoryRepository()
-	evBus := bus.NewMemoryBus("test-node")
-	defer evBus.Close()
-	idSvc := identity.NewService(idRepo, evBus)
+	idSvc := identity.NewService(idRepo)
 	jobQ := jobs.NewMemoryQueue()
-	jobRunner := jobs.NewRunner(jobQ, evBus, jobs.RunnerConfig{NodeID: "test-node"})
+	jobRunner := jobs.NewRunner(jobQ, jobs.RunnerConfig{NodeID: "test-node"})
 	libAdmin := &memLibraryAdmin{}
 
 	h := NewHandler(Config{
@@ -279,9 +276,7 @@ func TestHealthzReadinessCheck(t *testing.T) {
 
 func TestSetupStatusUsesFastExistenceCheck(t *testing.T) {
 	repo := &noScanIdentityRepo{MemoryRepository: identity.NewMemoryRepository()}
-	evBus := bus.NewMemoryBus("test-node")
-	defer evBus.Close()
-	idSvc := identity.NewService(repo, evBus, identity.WithBcryptCost(4))
+	idSvc := identity.NewService(repo, identity.WithBcryptCost(4))
 	defer idSvc.Close()
 
 	h := NewHandler(Config{NodeID: "test-node", Identity: idSvc})
@@ -328,9 +323,7 @@ func TestSetupStatusUsesFastExistenceCheck(t *testing.T) {
 
 func TestResetPasswordEnforcesMinLengthAndCreateLibraryErrorMapping(t *testing.T) {
 	idRepo := identity.NewMemoryRepository()
-	evBus := bus.NewMemoryBus("test-node")
-	defer evBus.Close()
-	idSvc := identity.NewService(idRepo, evBus, identity.WithBcryptCost(4))
+	idSvc := identity.NewService(idRepo, identity.WithBcryptCost(4))
 	defer idSvc.Close()
 
 	ctx := context.Background()

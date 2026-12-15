@@ -13,19 +13,17 @@ import (
 	apiv1 "github.com/moooyo/goby/internal/api/v1"
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
-	"github.com/moooyo/goby/internal/platform/bus"
 )
 
 type stubMediaCurator struct {
 	mu      sync.Mutex
 	repo    *stubCatalogRepo
 	catSvc  *catalog.Service
-	evBus   bus.Bus
 	uploads int
 }
 
-func newStubMediaCurator(repo *stubCatalogRepo, catSvc *catalog.Service, evBus bus.Bus) *stubMediaCurator {
-	return &stubMediaCurator{repo: repo, catSvc: catSvc, evBus: evBus}
+func newStubMediaCurator(repo *stubCatalogRepo, catSvc *catalog.Service) *stubMediaCurator {
+	return &stubMediaCurator{repo: repo, catSvc: catSvc}
 }
 
 func (c *stubMediaCurator) UpsertManualMarker(ctx context.Context, itemID, libraryID, assetID int64, marker catalog.MediaMarker) (catalog.MediaMarker, error) {
@@ -46,7 +44,6 @@ func (c *stubMediaCurator) UpsertManualMarker(ctx context.Context, itemID, libra
 	}
 	c.repo.mu.Unlock()
 	c.catSvc.InvalidateDetail(itemID)
-	_ = c.evBus.Publish(ctx, bus.TopicCatalogWakeup, map[string]any{"library_id": libraryID, "item_id": itemID, "reason": "manual_marker"})
 	return marker, nil
 }
 
@@ -66,7 +63,6 @@ func (c *stubMediaCurator) DeleteMarker(ctx context.Context, itemID, libraryID, 
 	}
 	c.repo.mu.Unlock()
 	c.catSvc.InvalidateDetail(itemID)
-	_ = c.evBus.Publish(ctx, bus.TopicCatalogWakeup, map[string]any{"library_id": libraryID, "item_id": itemID, "reason": "delete_marker"})
 	return nil
 }
 
@@ -98,7 +94,6 @@ func (c *stubMediaCurator) AddExternalSubtitle(ctx context.Context, itemID, libr
 	}
 	c.repo.mu.Unlock()
 	c.catSvc.InvalidateDetail(itemID)
-	_ = c.evBus.Publish(ctx, bus.TopicCatalogWakeup, map[string]any{"library_id": libraryID, "item_id": itemID, "reason": "upload_subtitle"})
 	return stream, nil
 }
 
@@ -225,9 +220,9 @@ func TestAdminOnlySSETelemetrySignals(t *testing.T) {
 	_ = adminR.next(t, 2*time.Second)
 	_ = userR.next(t, 2*time.Second)
 
-	// Publish telemetry topics: admin receives both, standard user receives NONE.
-	_ = env.bus.Publish(ctx, bus.TopicLiveSession, map[string]any{"session_id": 1})
-	_ = env.bus.Publish(ctx, bus.TopicJobsWakeup, map[string]any{"jobs_enqueued": 1})
+	// Emit telemetry signals: admin receives both, standard user receives NONE.
+	env.handler.NotifyLiveSessionsChanged()
+	env.handler.NotifyJobsChanged()
 
 	got := []apiv1.RealtimeEventType{
 		adminR.next(t, 2*time.Second).Type,

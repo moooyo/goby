@@ -23,7 +23,6 @@ import (
 	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/reqid"
-	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/obs"
 )
 
@@ -735,8 +734,6 @@ func TestPprofAuthenticationAndNodeMount(t *testing.T) {
 
 func TestNodeExtendedOpenMetricsAndEpochResetCounter(t *testing.T) {
 	ctx := context.Background()
-	evBus := bus.NewMemoryBus("node-ext-1")
-	defer func() { _ = evBus.Close() }()
 
 	jobQueue := jobs.NewMemoryQueue()
 	if _, _, err := jobQueue.Enqueue(ctx, jobs.EnqueueRequest{
@@ -752,7 +749,6 @@ func TestNodeExtendedOpenMetricsAndEpochResetCounter(t *testing.T) {
 		MetricsToken: "ext-node-scrape-token",
 		TicketSecret: strings.Repeat("e", 32),
 	}, Dependencies{
-		Bus:      evBus,
 		JobQueue: jobQueue,
 	})
 	if err != nil {

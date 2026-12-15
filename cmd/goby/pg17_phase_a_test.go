@@ -12,7 +12,6 @@ import (
 	"github.com/moooyo/goby/internal/core/ingest"
 	"github.com/moooyo/goby/internal/core/media"
 	"github.com/moooyo/goby/internal/kernel/probe"
-	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/pg"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
@@ -210,19 +209,14 @@ func TestPG17SingleInstanceCatalogWakeupSyncE2E(t *testing.T) {
 	storageCache := storage.NewConfinedCache(mediaDir)
 	defer storageCache.Close()
 
-	evBus := bus.NewMemoryBus("single-node")
-	defer func() { _ = evBus.Close() }()
-
 	assetResolver := media.NewPGAssetResolver(fg, storageCache)
 	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
 
-	unsub := media.SubscribeCatalogSync(media.CatalogSyncConfig{
+	projector := media.NewCatalogProjector(media.CatalogSyncConfig{
 		NodeID:        "single-node",
-		EventBus:      evBus,
 		Catalog:       catSvc,
 		AssetResolver: assetResolver,
 	})
-	defer unsub()
 
 	libRec, err := catRepo.CreateLibraryRecord(ctx, "Movies Unified", "movie", "file://"+mediaDir)
 	if err != nil {
@@ -259,10 +253,10 @@ func TestPG17SingleInstanceCatalogWakeupSyncE2E(t *testing.T) {
 	if err := indexStore.SetMediaIndexBlob(ctx, assetID, recs[0].MediaRevision, "sha256:idxblob-unified", 2); err != nil {
 		t.Fatalf("SetMediaIndexBlob: %v", err)
 	}
-	_ = evBus.Publish(ctx, bus.TopicCatalogWakeup, map[string]any{
-		"library_id": libRec.ID,
-		"asset_id":   assetID,
-		"asset_only": true,
+	projector.NotifyCatalogChanged(ctx, catalog.CatalogDelta{
+		LibraryID: libRec.ID,
+		AssetIDs:  []int64{assetID},
+		AssetOnly: true,
 	})
 
 	metaAfter, _, err := assetResolver.ResolveAsset(ctx, assetID)

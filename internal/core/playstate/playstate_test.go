@@ -2,23 +2,18 @@ package playstate
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/moooyo/goby/internal/platform/bus"
 )
 
 func TestWriteThroughCoalescingAndReadYourWrites(t *testing.T) {
 	store := NewMemoryStore()
-	b := bus.NewMemoryBus("node-1")
-	defer b.Close()
 
-	svc := NewService(store, b, Config{
+	svc := NewService(store, Config{
 		NodeID:        "node-1",
 		FlushInterval: time.Hour,
 		ActiveTTL:     time.Minute,
@@ -105,7 +100,7 @@ func TestWriteThroughCoalescingAndReadYourWrites(t *testing.T) {
 
 func TestHeartbeatZeroDBReadsAndProgressHooks(t *testing.T) {
 	store := NewMemoryStore()
-	svc := NewService(store, nil, Config{
+	svc := NewService(store, Config{
 		NodeID:        "node-1",
 		FlushInterval: time.Hour,
 		ActiveTTL:     time.Minute,
@@ -226,7 +221,7 @@ func TestConcurrentFavoriteWatchedAndFlushNeverClobbers(t *testing.T) {
 		t.Fatalf("seed UpsertBatch: %v", err)
 	}
 
-	svc := NewService(store, nil, Config{
+	svc := NewService(store, Config{
 		NodeID:        "node-1",
 		FlushInterval: time.Hour,
 		ActiveTTL:     time.Minute,
@@ -336,7 +331,7 @@ func TestConcurrentFavoriteWatchedAndFlushNeverClobbers(t *testing.T) {
 			},
 		},
 	}
-	legacySvc := NewService(legacy, nil, Config{NodeID: "node-legacy", FlushInterval: time.Hour})
+	legacySvc := NewService(legacy, Config{NodeID: "node-legacy", FlushInterval: time.Hour})
 	legacyAdm, err := legacySvc.AdmitPlayback(ctx, AdmitPlaybackRequest{
 		AuthSessionID: 300, UserID: 5, ItemID: 55, Now: now,
 	})
@@ -395,7 +390,7 @@ func TestTransientDBReadErrorNeverWipesWatchHistory(t *testing.T) {
 
 	dbErr := errors.New("connection timeout")
 	store := &errorInjectingStore{inner: inner, getErr: dbErr}
-	svc := NewService(store, nil, Config{NodeID: "node-1", FlushInterval: time.Hour})
+	svc := NewService(store, Config{NodeID: "node-1", FlushInterval: time.Hour})
 
 	var hookCalls atomic.Int64
 	svc.OnDelta(func(ItemState) { hookCalls.Add(1) })
@@ -459,7 +454,7 @@ func TestTransientDBReadErrorNeverWipesWatchHistory(t *testing.T) {
 func TestSameSecondStopPlaybackBeatsDelayedProgress(t *testing.T) {
 	ctx := context.Background()
 	store := NewMemoryStore()
-	svc := NewService(store, nil, Config{NodeID: "node-1", FlushInterval: time.Hour})
+	svc := NewService(store, Config{NodeID: "node-1", FlushInterval: time.Hour})
 
 	var progressCalls atomic.Int64
 	svc.OnProgressDelta(func(ProgressDelta) { progressCalls.Add(1) })
@@ -546,13 +541,11 @@ func TestSameSecondStopPlaybackBeatsDelayedProgress(t *testing.T) {
 	}
 }
 
-func TestStalePeerDeltaAndUpsertBatchDoNotClobberNewerState(t *testing.T) {
+func TestStaleUpsertBatchDoesNotClobberNewerState(t *testing.T) {
 	ctx := context.Background()
-	sharedBus := bus.NewMemoryBus("node-a")
-	defer sharedBus.Close()
 
 	store := NewMemoryStore()
-	svc := NewService(store, sharedBus, Config{NodeID: "node-a", FlushInterval: time.Hour})
+	svc := NewService(store, Config{NodeID: "node-a", FlushInterval: time.Hour})
 	svc.Start(ctx)
 	defer svc.Stop()
 
@@ -562,6 +555,10 @@ func TestStalePeerDeltaAndUpsertBatchDoNotClobberNewerState(t *testing.T) {
 		mu.Lock()
 		hookStates = append(hookStates, st)
 		mu.Unlock()
+	})
+	var liveChanges atomic.Int32
+	svc.OnLiveSessionChanged(func() {
+		liveChanges.Add(1)
 	})
 
 	tNewer := time.Unix(1_700_000_010, 500*int64(time.Millisecond)).UTC()
@@ -600,26 +597,14 @@ func TestStalePeerDeltaAndUpsertBatchDoNotClobberNewerState(t *testing.T) {
 		t.Fatalf("stale UpsertBatch clobbered newer state: %+v", got)
 	}
 
-	// Stale peer delta arriving over bus from node-b must be ignored and not emitted to local hooks.
-	rawStale, err := json.Marshal(ItemState{
-		UserID: 7, ItemID: 42, Watched: false, PositionMS: 500_000, LastPlayedUnix: tStale.UnixMilli(),
-	})
-	if err != nil {
-		t.Fatalf("json.Marshal: %v", err)
-	}
-	if err := sharedBus.Dispatch(ctx, bus.Event{
-		Topic:     bus.TopicPlaystate,
-		NodeID:    "node-b",
-		Timestamp: tStale,
-		Payload:   rawStale,
-	}); err != nil {
-		t.Fatalf("Dispatch stale peer delta: %v", err)
-	}
 	mu.Lock()
 	count := len(hookStates)
 	mu.Unlock()
 	if count != 1 {
-		t.Fatalf("expected stale peer delta to be ignored (hook count=1), got %d", count)
+		t.Fatalf("expected hook count=1, got %d", count)
+	}
+	if liveChanges.Load() < 2 {
+		t.Fatalf("expected OnLiveSessionChanged to fire on admit and stop, got %d", liveChanges.Load())
 	}
 }
 
@@ -630,7 +615,7 @@ func TestProgressBatchDeletedItemDoesNotPoisonSurvivingItems(t *testing.T) {
 
 	ctx := context.Background()
 	store := NewMemoryStore()
-	svc := NewService(store, nil, Config{NodeID: "node-1", FlushInterval: time.Hour})
+	svc := NewService(store, Config{NodeID: "node-1", FlushInterval: time.Hour})
 
 	now := time.Unix(1_700_000_000, 0).UTC()
 	a1, _ := svc.AdmitPlayback(ctx, AdmitPlaybackRequest{AuthSessionID: 1, UserID: 7, ItemID: 101, Now: now})
@@ -678,7 +663,7 @@ func TestSetFavoriteAndSetWatchedFalseSucceedDuringNewerHeartbeats(t *testing.T)
 
 	ctx := context.Background()
 	store := NewMemoryStore()
-	svc := NewService(store, nil, Config{NodeID: "node-1", FlushInterval: time.Hour})
+	svc := NewService(store, Config{NodeID: "node-1", FlushInterval: time.Hour})
 
 	tSeed := time.Now().UTC().Add(-10 * time.Minute)
 	if err := store.UpsertBatch(ctx, []ItemState{{
@@ -791,7 +776,7 @@ func TestShutdownFlushRespectsTimeout(t *testing.T) {
 		MemoryStore: NewMemoryStore(),
 		entered:     make(chan struct{}, 1),
 	}
-	svc := NewService(store, nil, Config{
+	svc := NewService(store, Config{
 		NodeID:        "node-timeout",
 		FlushInterval: time.Hour,
 	})
@@ -996,7 +981,7 @@ func TestTelemetryBatcherMicroBatchFlushAndGracefulStop(t *testing.T) {
 	mu.Unlock()
 	total.Store(0)
 
-	svc := NewService(store, nil, Config{NodeID: "node-telem", FlushInterval: time.Hour})
+	svc := NewService(store, Config{NodeID: "node-telem", FlushInterval: time.Hour})
 	svc.Start(ctx)
 
 	// 2. Enqueue 5 events: first 4 must flush immediately on batch-size threshold,

@@ -10,7 +10,6 @@ import (
 	"github.com/moooyo/goby/internal/core/catalog/diagnostics"
 	"github.com/moooyo/goby/internal/core/ingest"
 	"github.com/moooyo/goby/internal/core/jobs"
-	"github.com/moooyo/goby/internal/platform/bus"
 )
 
 const (
@@ -32,19 +31,19 @@ type mediaDiagnosticsAdminAdapter struct {
 	store           DiagnosticsStore
 	jobsRunner      *jobs.Runner
 	invalidateAsset func(int64)
-	eventBus        bus.Bus
+	notifier        catalog.CatalogNotifier
 }
 
 var _ MediaDiagnosticsAdmin = (*mediaDiagnosticsAdminAdapter)(nil)
 
 // NewMediaDiagnosticsAdmin constructs a MediaDiagnosticsAdmin backed by store,
-// job runner, an optional asset cache invalidation callback, and event bus.
+// job runner, an optional asset cache invalidation callback, and catalog notifier.
 // Returns nil when store is nil.
 func NewMediaDiagnosticsAdmin(
 	store DiagnosticsStore,
 	jobsRunner *jobs.Runner,
 	invalidateAsset func(int64),
-	eventBus bus.Bus,
+	notifier catalog.CatalogNotifier,
 ) MediaDiagnosticsAdmin {
 	if store == nil {
 		return nil
@@ -53,7 +52,7 @@ func NewMediaDiagnosticsAdmin(
 		store:           store,
 		jobsRunner:      jobsRunner,
 		invalidateAsset: invalidateAsset,
-		eventBus:        eventBus,
+		notifier:        notifier,
 	}
 }
 
@@ -96,12 +95,14 @@ func (a *mediaDiagnosticsAdminAdapter) ReprobeAsset(
 		return ReprobeAssetResponse{}, mapDiagnosticsError(err)
 	}
 	a.invalidate(target.AssetID)
-	_ = bus.PublishCatalogWakeup(ctx, a.eventBus, map[string]any{
-		"asset_id":   target.AssetID,
-		"library_id": target.LibraryID,
-		"asset_only": true,
-		"reason":     "reprobe",
-	})
+	if a.notifier != nil {
+		a.notifier.NotifyCatalogChanged(ctx, catalog.CatalogDelta{
+			LibraryID: target.LibraryID,
+			AssetIDs:  []int64{target.AssetID},
+			AssetOnly: true,
+			Reason:    "reprobe",
+		})
+	}
 
 	jobID, inserted, err := a.jobsRunner.Enqueue(ctx, jobs.EnqueueRequest{
 		Kind:        jobs.KindBuildMediaIndex,
@@ -164,11 +165,11 @@ func (a *mediaDiagnosticsAdminAdapter) ReprobeLibrary(
 		}
 	}
 
-	if len(targets) > 0 {
-		_ = bus.PublishCatalogWakeup(ctx, a.eventBus, map[string]any{
-			"library_id": libraryID,
-			"asset_only": true,
-			"reason":     "reprobe_library",
+	if len(targets) > 0 && a.notifier != nil {
+		a.notifier.NotifyCatalogChanged(ctx, catalog.CatalogDelta{
+			LibraryID: libraryID,
+			AssetOnly: true,
+			Reason:    "reprobe_library",
 		})
 	}
 

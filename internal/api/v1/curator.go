@@ -8,7 +8,6 @@ import (
 
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/platform/blob"
-	"github.com/moooyo/goby/internal/platform/bus"
 )
 
 // CuratorStore abstracts persistence for admin-only manual marker calibrations
@@ -23,15 +22,15 @@ type mediaCurator struct {
 	store    CuratorStore
 	blobs    blob.Store
 	catalog  *catalog.Service
-	eventBus bus.Bus
+	notifier catalog.CatalogNotifier
 }
 
 var _ MediaCurator = (*mediaCurator)(nil)
 
 // NewMediaCurator constructs a MediaCurator backed by store and blobs,
-// invalidating item detail caches and publishing catalog-delta events on change.
+// invalidating item detail caches and notifying catalog listeners on change.
 // Returns nil when store is nil.
-func NewMediaCurator(store CuratorStore, blobs blob.Store, cat *catalog.Service, evBus bus.Bus) MediaCurator {
+func NewMediaCurator(store CuratorStore, blobs blob.Store, cat *catalog.Service, notifier catalog.CatalogNotifier) MediaCurator {
 	if store == nil {
 		return nil
 	}
@@ -39,7 +38,7 @@ func NewMediaCurator(store CuratorStore, blobs blob.Store, cat *catalog.Service,
 		store:    store,
 		blobs:    blobs,
 		catalog:  cat,
-		eventBus: evBus,
+		notifier: notifier,
 	}
 }
 
@@ -47,13 +46,14 @@ func (c *mediaCurator) notifyItemUpdated(ctx context.Context, itemID, libraryID 
 	if c.catalog != nil {
 		c.catalog.InvalidateDetail(itemID)
 	}
-	_ = bus.PublishCatalogWakeup(ctx, c.eventBus, map[string]any{
-		"library_id": libraryID,
-		"item_id":    itemID,
-		"item_ids":   []int64{itemID},
-		"asset_only": true,
-		"reason":     reason,
-	})
+	if c.notifier != nil {
+		c.notifier.NotifyCatalogChanged(ctx, catalog.CatalogDelta{
+			LibraryID: libraryID,
+			ItemIDs:   []int64{itemID},
+			AssetOnly: true,
+			Reason:    reason,
+		})
+	}
 }
 
 func (c *mediaCurator) UpsertManualMarker(

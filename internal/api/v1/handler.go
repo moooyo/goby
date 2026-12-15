@@ -17,7 +17,6 @@ import (
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
-	"github.com/moooyo/goby/internal/platform/bus"
 )
 
 const (
@@ -34,7 +33,6 @@ type Config struct {
 	Playstate                 *playstate.Service
 	MediaPlane                *mediaplane.Service
 	Curator                   MediaCurator
-	EventBus                  bus.Bus
 	WSPingInterval            time.Duration
 	WSReadTimeout             time.Duration
 	Diagnostics               *playback.DecisionLog
@@ -123,7 +121,7 @@ func NewHandler(cfg Config) *Handler {
 		playstate:                 cfg.Playstate,
 		mediaPlane:                cfg.MediaPlane,
 		curator:                   cfg.Curator,
-		events:                    newEventHub(cfg.EventBus, nowFn, cfg.WSPingInterval, cfg.WSReadTimeout),
+		events:                    newEventHub(nowFn, cfg.WSPingInterval, cfg.WSReadTimeout),
 		diagnostics:               cfg.Diagnostics,
 		releaseSession:            cfg.ReleaseSession,
 		releaseSessionIntent:      cfg.ReleaseSessionIntent,

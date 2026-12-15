@@ -20,7 +20,6 @@ import (
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
-	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
@@ -29,11 +28,8 @@ func TestEmbyTrickplayBIFAndDirectDownloadRoutes(t *testing.T) {
 	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
 
-	evBus := bus.NewMemoryBus("node-pr1b")
-	t.Cleanup(func() { _ = evBus.Close() })
-
 	idRepo := identity.NewMemoryRepository()
-	idSvc := identity.NewService(idRepo, evBus, identity.WithBcryptCost(4), identity.WithClock(clock))
+	idSvc := identity.NewService(idRepo, identity.WithBcryptCost(4), identity.WithClock(clock))
 	t.Cleanup(func() { _ = idSvc.Close() })
 
 	allowTC := true
@@ -368,11 +364,8 @@ func TestEmbyTrickplayBIFRejectsStalePolicyVersionAndNilIdentity(t *testing.T) {
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
 
-	evBus := bus.NewMemoryBus("node-trickplay-policy")
-	t.Cleanup(func() { _ = evBus.Close() })
-
 	idRepo := identity.NewMemoryRepository()
-	idSvc := identity.NewService(idRepo, evBus, identity.WithBcryptCost(4), identity.WithClock(clock))
+	idSvc := identity.NewService(idRepo, identity.WithBcryptCost(4), identity.WithClock(clock))
 	t.Cleanup(func() { _ = idSvc.Close() })
 
 	allowTC := true

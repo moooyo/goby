@@ -21,7 +21,7 @@ func TestNativeLoginRateLimitReturns429WithRetryAfter(t *testing.T) {
 	now := time.Date(2026, 12, 11, 13, 0, 0, 0, time.UTC)
 	nowFn := func() time.Time { return now }
 
-	idSvc := identity.NewService(identity.NewMemoryRepository(), nil,
+	idSvc := identity.NewService(identity.NewMemoryRepository(),
 		identity.WithBcryptCost(bcrypt.MinCost),
 		identity.WithClock(nowFn),
 	)

@@ -17,7 +17,6 @@ import (
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/metadata"
 	"github.com/moooyo/goby/internal/kernel/metacodec"
-	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/pg"
 	"github.com/moooyo/goby/internal/platform/search"
 )
@@ -165,8 +164,6 @@ func TestPG17TantivySearchAndFacetParity(t *testing.T) {
 	}
 
 	pgRepo := catalog.NewPGRepository(pool)
-	evBus := bus.NewMemoryBus("test-tantivy")
-	defer func() { _ = evBus.Close() }()
 
 	// Baseline PG-only service vs Tantivy-accelerated service sharing the same PG truth.
 	pgSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), pgRepo)
@@ -181,7 +178,7 @@ func TestPG17TantivySearchAndFacetParity(t *testing.T) {
 	}
 	defer func() { _ = client.Close(ctx) }()
 
-	syncer := catalog.NewSearchSyncer(pgRepo, client, evBus, catalog.SearchSyncerConfig{
+	syncer := catalog.NewSearchSyncer(pgRepo, client, catalog.SearchSyncerConfig{
 		FlushInterval: 25 * time.Millisecond,
 	})
 	if err := syncer.FullRebuild(ctx); err != nil {
@@ -536,7 +533,7 @@ func TestPG17TantivySearchAndFacetParity(t *testing.T) {
 	}
 	defer func() { _ = client2.Close(ctx) }()
 
-	syncer2 := catalog.NewSearchSyncer(pgRepo, client2, evBus, catalog.SearchSyncerConfig{})
+	syncer2 := catalog.NewSearchSyncer(pgRepo, client2, catalog.SearchSyncerConfig{})
 	syncer2.Start(ctx)
 	defer syncer2.Close()
 
@@ -654,7 +651,7 @@ func TestPG17Tantivy10kLatencyComparison(t *testing.T) {
 	}
 	defer func() { _ = client.Close(ctx) }()
 
-	syncer := catalog.NewSearchSyncer(pgRepo, client, nil, catalog.SearchSyncerConfig{BatchSize: 2000})
+	syncer := catalog.NewSearchSyncer(pgRepo, client, catalog.SearchSyncerConfig{BatchSize: 2000})
 	t0 := time.Now()
 	err := syncer.FullRebuild(ctx)
 	buildDur := time.Since(t0)
@@ -785,12 +782,9 @@ func TestPG17SearchOutboxHardDeletesAndLibraryOps(t *testing.T) {
 	}
 
 	pgRepo := catalog.NewPGRepository(pool)
-	evBus := bus.NewMemoryBus("test-outbox")
-	defer func() { _ = evBus.Close() }()
 
 	pgSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), pgRepo)
 	tantivySvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), pgRepo)
-	tantivySvc.SetEventBus(evBus)
 
 	client := search.NewClient(search.Config{
 		BinPath:  searchBin,
@@ -801,7 +795,10 @@ func TestPG17SearchOutboxHardDeletesAndLibraryOps(t *testing.T) {
 	}
 	defer func() { _ = client.Close(ctx) }()
 
-	syncer := catalog.NewSearchSyncer(pgRepo, client, evBus, catalog.SearchSyncerConfig{FlushInterval: 20 * time.Millisecond})
+	syncer := catalog.NewSearchSyncer(pgRepo, client, catalog.SearchSyncerConfig{FlushInterval: 20 * time.Millisecond})
+	tantivySvc.SetCatalogNotifier(catalog.CatalogNotifierFunc(func(_ context.Context, d catalog.CatalogDelta) {
+		syncer.EnqueueDelta(d)
+	}))
 	if err := syncer.FullRebuild(ctx); err != nil {
 		t.Fatalf("FullRebuild: %v", err)
 	}

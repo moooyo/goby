@@ -71,7 +71,7 @@ func TestFailedResultPreservesInput(t *testing.T) {
 	if err != nil || j == nil {
 		t.Fatalf("claim: %v", err)
 	}
-	r := NewRunner(q, nil, RunnerConfig{})
+	r := NewRunner(q, RunnerConfig{})
 	r.RegisterResult(KindMetadataScrape, func(context.Context, Job) (json.RawMessage, error) {
 		return json.RawMessage(`"output"`), errors.New("export failed")
 	})
@@ -85,7 +85,7 @@ func TestFailedResultPreservesInput(t *testing.T) {
 func TestWorkerOwnerChangesAcrossRestarts(t *testing.T) {
 	start := func() string {
 		t.Helper()
-		r := NewRunner(NewMemoryQueue(), nil, RunnerConfig{NodeID: "same", Concurrency: 1})
+		r := NewRunner(NewMemoryQueue(), RunnerConfig{NodeID: "same", Concurrency: 1})
 		owner := make(chan string, 1)
 		r.Register(KindMetadataScrape, func(_ context.Context, j Job) error { owner <- j.LeaseOwner; return nil })
 		if _, ok, err := r.Enqueue(t.Context(), EnqueueRequest{Kind: KindMetadataScrape, ResourceKey: "export"}); err != nil || !ok {

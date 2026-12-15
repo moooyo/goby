@@ -166,7 +166,6 @@ func TestCompatAdapterOneWayBoundary(t *testing.T) {
 		modulePath + "/internal/kernel/idcodec":   true,
 		modulePath + "/internal/kernel/subtitle":  true,
 		modulePath + "/internal/kernel/ticket":    true,
-		modulePath + "/internal/platform/bus":     true,
 		modulePath + "/internal/platform/wshub":   true,
 	}
 

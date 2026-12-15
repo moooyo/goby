@@ -45,7 +45,7 @@ func TestPG17StateCost(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pools.Close()
-	svc := playstate.NewService(playstate.NewPGStore(pools.Foreground), nil, playstate.Config{NodeID: "test", ActiveTTL: 90 * time.Second})
+	svc := playstate.NewService(playstate.NewPGStore(pools.Foreground), playstate.Config{NodeID: "test", ActiveTTL: 90 * time.Second})
 	background := catalog.NewPGRepository(pools.Background)
 	now := time.Now().UTC().Truncate(time.Second)
 	phase := func(label string, work func()) {

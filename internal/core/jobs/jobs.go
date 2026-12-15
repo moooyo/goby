@@ -8,11 +8,10 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"github.com/moooyo/goby/internal/platform/bus"
 )
 
 // ErrLeaseLost is returned by Queue.ExtendLease, Queue.Complete, and Queue.Fail
@@ -129,22 +128,24 @@ type RunnerConfig struct {
 	// a queue lease. Under contention let one job make forward progress.
 	PlaybackPressure    func() bool
 	LeaseDuration       time.Duration
-	FallbackInterval    time.Duration // Long safety fallback only; primary wake is bus.TopicJobsWakeup.
+	FallbackInterval    time.Duration // Long safety fallback only; primary wake is Runner.Wake().
 	MaintenanceInterval time.Duration // Interval for the single maintenance loop; defaults to FallbackInterval.
 	RetryBaseDelay      time.Duration
 	FinishedRetention   time.Duration // Retention for done/failed jobs; defaults to 24h when 0, disabled when < 0.
 	Logger              *slog.Logger
 }
 
-// Runner executes jobs claimed from Queue, waking immediately via bus.TopicJobsWakeup
+// Runner executes jobs claimed from Queue, waking immediately via Wake()
 // instead of high-frequency empty polling.
 type Runner struct {
-	queue    Queue
-	eventBus bus.Bus
-	cfg      RunnerConfig
+	queue Queue
+	cfg   RunnerConfig
 
 	mu       sync.RWMutex
 	handlers map[string]ResultHandler
+
+	hooksMu   sync.RWMutex
+	onChanged []func()
 
 	claiming atomic.Int32 // workers in ClaimNext or executing a job
 	wakeup   chan struct{}
@@ -152,8 +153,8 @@ type Runner struct {
 	wg       sync.WaitGroup
 }
 
-// NewRunner constructs a distributed job runner for a homogeneous goby node.
-func NewRunner(queue Queue, eventBus bus.Bus, cfg RunnerConfig) *Runner {
+// NewRunner constructs a background job runner for a single-instance goby node.
+func NewRunner(queue Queue, cfg RunnerConfig) *Runner {
 	if cfg.NodeID == "" {
 		cfg.NodeID = "goby-node"
 	}
@@ -177,10 +178,38 @@ func NewRunner(queue Queue, eventBus bus.Bus, cfg RunnerConfig) *Runner {
 	}
 	return &Runner{
 		queue:    queue,
-		eventBus: eventBus,
 		cfg:      cfg,
 		handlers: make(map[string]ResultHandler),
 		wakeup:   make(chan struct{}, cfg.Concurrency),
+	}
+}
+
+// OnChanged registers a callback invoked whenever jobs are enqueued, reclaimed,
+// released, or Wake is called.
+func (r *Runner) OnChanged(fn func()) {
+	if r == nil || fn == nil {
+		return
+	}
+	r.hooksMu.Lock()
+	r.onChanged = append(r.onChanged, fn)
+	r.hooksMu.Unlock()
+}
+
+// Wake non-blockingly signals idle workers and invokes registered onChanged callbacks.
+func (r *Runner) Wake() {
+	if r == nil {
+		return
+	}
+	r.signalAll()
+	r.emitChanged()
+}
+
+func (r *Runner) emitChanged() {
+	r.hooksMu.RLock()
+	hooks := slices.Clone(r.onChanged)
+	r.hooksMu.RUnlock()
+	for _, fn := range hooks {
+		fn()
 	}
 }
 
@@ -215,15 +244,13 @@ func (r *Runner) Enqueue(ctx context.Context, req EnqueueRequest) (int64, bool, 
 	}
 	if inserted {
 		r.signalLocalN(1)
-		if r.eventBus != nil {
-			_ = r.eventBus.Publish(ctx, bus.TopicJobsWakeup, map[string]any{"kind": req.Kind, "job_id": id})
-		}
+		r.emitChanged()
 	}
 	return id, inserted, nil
 }
 
 // EnqueueBatch persists a slice of deduplicated jobs and wakes up to inserted
-// idle workers in parallel across the local runner and peer nodes.
+// idle workers in parallel.
 func (r *Runner) EnqueueBatch(ctx context.Context, reqs []EnqueueRequest) (int, error) {
 	if len(reqs) == 0 {
 		return 0, nil
@@ -251,9 +278,7 @@ func (r *Runner) EnqueueBatch(ctx context.Context, reqs []EnqueueRequest) (int, 
 	}
 	if inserted > 0 {
 		r.signalLocalN(inserted)
-		if r.eventBus != nil {
-			_ = r.eventBus.Publish(ctx, bus.TopicJobsWakeup, map[string]any{"jobs_enqueued": inserted})
-		}
+		r.emitChanged()
 	}
 	return inserted, nil
 }
@@ -262,13 +287,6 @@ func (r *Runner) EnqueueBatch(ctx context.Context, reqs []EnqueueRequest) (int, 
 func (r *Runner) Start(ctx context.Context) {
 	runCtx, cancel := context.WithCancel(ctx)
 	r.cancel = cancel
-
-	var unsub func()
-	if r.eventBus != nil {
-		unsub = r.eventBus.Subscribe(bus.TopicJobsWakeup, func(_ context.Context, ev bus.Event) {
-			r.handleWakeupEvent(ev)
-		})
-	}
 
 	r.signalAll()
 	for i := 0; i < r.cfg.Concurrency; i++ {
@@ -281,15 +299,6 @@ func (r *Runner) Start(ctx context.Context) {
 
 	r.wg.Add(1)
 	go r.maintenanceLoop(runCtx)
-
-	r.wg.Add(1)
-	go func() {
-		defer r.wg.Done()
-		<-runCtx.Done()
-		if unsub != nil {
-			unsub()
-		}
-	}()
 }
 
 // Stop gracefully stops claiming new jobs, halts maintenance, and waits for
@@ -299,30 +308,6 @@ func (r *Runner) Stop() {
 		r.cancel()
 	}
 	r.wg.Wait()
-}
-
-func (r *Runner) handleWakeupEvent(ev bus.Event) {
-	if len(ev.Payload) > 0 {
-		var payload struct {
-			JobsEnqueued int   `json:"jobs_enqueued"`
-			Count        int   `json:"count"`
-			JobID        int64 `json:"job_id"`
-		}
-		if err := json.Unmarshal(ev.Payload, &payload); err == nil {
-			switch {
-			case payload.JobsEnqueued > 0:
-				r.signalLocalN(payload.JobsEnqueued)
-				return
-			case payload.Count > 0:
-				r.signalLocalN(payload.Count)
-				return
-			case payload.JobID > 0:
-				r.signalLocalN(1)
-				return
-			}
-		}
-	}
-	r.signalAll()
 }
 
 func (r *Runner) signalLocalN(n int) {
@@ -405,9 +390,7 @@ func (r *Runner) maintenanceLoop(ctx context.Context) {
 				r.logWarn("jobs: reclaim expired leases failed", "node_id", r.cfg.NodeID, "err", err)
 			} else if reclaimed > 0 {
 				r.signalLocalN(int(reclaimed))
-				if r.eventBus != nil {
-					_ = r.eventBus.Publish(ctx, bus.TopicJobsWakeup, map[string]any{"count": int(reclaimed)})
-				}
+				r.emitChanged()
 			}
 
 			if r.cfg.FinishedRetention > 0 {
@@ -581,8 +564,8 @@ func (r *Runner) executeOne(ctx context.Context, workerID string, job Job) {
 			if !errors.Is(rErr, ErrLeaseLost) {
 				r.logWarn("jobs: release job on shutdown failed", "job_id", job.ID, "kind", job.Kind, "worker_id", workerID, "err", rErr)
 			}
-		} else if r.eventBus != nil {
-			_ = r.eventBus.Publish(relCtx, bus.TopicJobsWakeup, map[string]any{"kind": job.Kind, "job_id": job.ID})
+		} else {
+			r.Wake()
 		}
 		relCancel()
 		return

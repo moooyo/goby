@@ -6,8 +6,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"github.com/moooyo/goby/internal/platform/bus"
 )
 
 const (
@@ -157,7 +155,6 @@ type userOpKey struct {
 // coalesced bulk PostgreSQL progress flushes, and synchronous terminal stops.
 type Service struct {
 	store Store
-	bus   bus.Bus
 	cfg   Config
 
 	activeMu       sync.RWMutex
@@ -175,15 +172,16 @@ type Service struct {
 	terminalSet     map[int64]TerminalReceipt
 	terminalOps     map[userOpKey]int64 // (userID, terminalOpID) -> playbackID
 
-	hooksMu       sync.RWMutex
-	hooks         []DeltaHook
-	progressHooks []ProgressDeltaHook
+	hooksMu          sync.RWMutex
+	hooks            []DeltaHook
+	progressHooks    []ProgressDeltaHook
+	liveSessionHooks []func()
 
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 }
 
-func NewService(store Store, eventBus bus.Bus, cfg Config) *Service {
+func NewService(store Store, cfg Config) *Service {
 	if cfg.FlushInterval <= 0 {
 		cfg.FlushInterval = defaultFlushInterval
 	}
@@ -195,7 +193,6 @@ func NewService(store Store, eventBus bus.Bus, cfg Config) *Service {
 	}
 	return &Service{
 		store:           store,
-		bus:             eventBus,
 		cfg:             cfg,
 		active:          make(map[int64]ActiveStream),
 		userActive:      make(map[int64]map[int64]struct{}),
@@ -210,7 +207,7 @@ func NewService(store Store, eventBus bus.Bus, cfg Config) *Service {
 }
 
 func (s *Service) OnDelta(hook DeltaHook) {
-	if hook == nil {
+	if s == nil || hook == nil {
 		return
 	}
 	s.hooksMu.Lock()
@@ -219,11 +216,22 @@ func (s *Service) OnDelta(hook DeltaHook) {
 }
 
 func (s *Service) OnProgressDelta(hook ProgressDeltaHook) {
-	if hook == nil {
+	if s == nil || hook == nil {
 		return
 	}
 	s.hooksMu.Lock()
 	s.progressHooks = append(s.progressHooks, hook)
+	s.hooksMu.Unlock()
+}
+
+// OnLiveSessionChanged registers a callback invoked whenever the set or
+// presentation state of active playback streams changes.
+func (s *Service) OnLiveSessionChanged(fn func()) {
+	if s == nil || fn == nil {
+		return
+	}
+	s.hooksMu.Lock()
+	s.liveSessionHooks = append(s.liveSessionHooks, fn)
 	s.hooksMu.Unlock()
 }
 
@@ -299,10 +307,19 @@ func (s *Service) AdmitPlayback(_ context.Context, req AdmitPlaybackRequest) (Ad
 		return AdmitPlaybackResult{}, ErrPlaybackTerminal
 	}
 
+	var liveChanged bool
+	defer func() {
+		if liveChanged {
+			s.emitLiveSessionChanged()
+		}
+	}()
+
 	s.activeMu.Lock()
 	defer s.activeMu.Unlock()
 
-	s.pruneActiveLocked(now)
+	if s.pruneActiveLocked(now) {
+		liveChanged = true
+	}
 
 	// 1. Explicit renegotiation of an existing active playback instance.
 	if req.Renegotiate {
@@ -341,6 +358,7 @@ func (s *Service) AdmitPlayback(_ context.Context, req AdmitPlaybackRequest) (Ad
 		}
 		cur.UpdatedAt = now.UTC().Unix()
 		s.setActiveLocked(req.PlaybackID, cur)
+		liveChanged = true
 		return AdmitPlaybackResult{
 			PlaybackID:        cur.PlaybackID,
 			AuthSessionID:     cur.SessionID,
@@ -436,6 +454,7 @@ func (s *Service) AdmitPlayback(_ context.Context, req AdmitPlaybackRequest) (Ad
 		UpdatedAt:         now.UTC().Unix(),
 	}
 	s.setActiveLocked(playbackID, stream)
+	liveChanged = true
 	if req.CreateOpID != "" {
 		s.createOps[userOpKey{userID: req.UserID, opID: req.CreateOpID}] = playbackID
 	}
@@ -468,6 +487,13 @@ func (s *Service) ConfirmPlaybackPresented(_ context.Context, req ConfirmPresent
 		now = time.Now().UTC()
 	}
 
+	var liveChanged bool
+	defer func() {
+		if liveChanged {
+			s.emitLiveSessionChanged()
+		}
+	}()
+
 	s.activeMu.Lock()
 	defer s.activeMu.Unlock()
 
@@ -489,6 +515,7 @@ func (s *Service) ConfirmPlaybackPresented(_ context.Context, req ConfirmPresent
 	if !cur.Presented || s.activeOwners[uiKey] != req.PlaybackID {
 		cur.OwnerVersion = s.nextOwnerVersionLocked(uiKey)
 		s.activeOwners[uiKey] = req.PlaybackID
+		liveChanged = true
 	}
 	cur.Presented = true
 	cur.State = PlaybackStatePresenting
@@ -558,6 +585,7 @@ func (s *Service) ReportPlaybackProgress(ctx context.Context, req PlaybackProgre
 				s.activeOwners[userItemKey{userID: req.UserID, itemID: req.ItemID}] = req.PlaybackID
 				s.setActiveLocked(req.PlaybackID, cur)
 				s.activeMu.Unlock()
+				s.emitLiveSessionChanged()
 				exists = true
 			}
 		}
@@ -782,11 +810,14 @@ func (s *Service) StopPlayback(ctx context.Context, req StopPlaybackRequest) (St
 
 	// Remove active stream and purge any queued progress delta for this playback.
 	s.activeMu.Lock()
-	s.deleteActiveLocked(req.PlaybackID)
+	_, removedActive := s.deleteActiveLocked(req.PlaybackID)
 	if s.activeOwners[uiKey] == req.PlaybackID {
 		delete(s.activeOwners, uiKey)
 	}
 	s.activeMu.Unlock()
+	if removedActive {
+		s.emitLiveSessionChanged()
+	}
 
 	s.pendingMu.Lock()
 	if cur, ok := s.pendingProgress[uiKey]; ok && (cur.PlaybackID == req.PlaybackID || effectivePresented) {
@@ -819,7 +850,6 @@ func (s *Service) StopPlayback(ctx context.Context, req StopPlaybackRequest) (St
 
 	if effectivePresented && !deduplicated {
 		s.emitLocalHooks(st)
-		s.publishPlaystate(ctx, st)
 	}
 
 	return StopPlaybackResult{
@@ -874,6 +904,9 @@ func (s *Service) ReleasePlayback(_ context.Context, playbackID int64) bool {
 		}
 	}
 	s.activeMu.Unlock()
+	if existed {
+		s.emitLiveSessionChanged()
+	}
 	return existed
 }
 
@@ -902,6 +935,9 @@ func (s *Service) ClearActiveStreamsByAuthSession(_ context.Context, authSession
 		}
 	}
 	s.activeMu.Unlock()
+	if len(ids) > 0 {
+		s.emitLiveSessionChanged()
+	}
 	return len(ids)
 }
 
@@ -1015,7 +1051,6 @@ func (s *Service) SetWatched(ctx context.Context, userID, itemID int64, watched 
 	}
 
 	s.emitLocalHooks(st)
-	s.publishPlaystate(ctx, st)
 	return st, nil
 }
 
@@ -1055,7 +1090,6 @@ func (s *Service) SetFavorite(ctx context.Context, userID, itemID int64, favorit
 	s.pendingMu.Unlock()
 
 	s.emitLocalHooks(st)
-	s.publishPlaystate(ctx, st)
 	return st, nil
 }
 
@@ -1254,11 +1288,14 @@ func (s *Service) deleteActiveLocked(playbackID int64) (ActiveStream, bool) {
 
 func (s *Service) pruneActive(now time.Time) {
 	s.activeMu.Lock()
-	s.pruneActiveLocked(now)
+	pruned := s.pruneActiveLocked(now)
 	s.activeMu.Unlock()
+	if pruned {
+		s.emitLiveSessionChanged()
+	}
 }
 
-func (s *Service) pruneActiveLocked(now time.Time) {
+func (s *Service) pruneActiveLocked(now time.Time) bool {
 	cutoff := now.Add(-s.cfg.ActiveTTL).Unix()
 	var expired []int64
 	for id, st := range s.active {
@@ -1282,6 +1319,7 @@ func (s *Service) pruneActiveLocked(now time.Time) {
 			}
 		}
 	}
+	return len(expired) > 0
 }
 
 func (s *Service) loadCurrent(ctx context.Context, userID, itemID int64) (ItemState, error) {
@@ -1297,11 +1335,13 @@ func (s *Service) loadCurrent(ctx context.Context, userID, itemID int64) (ItemSt
 	return ItemState{UserID: userID, ItemID: itemID}, nil
 }
 
-func (s *Service) publishPlaystate(ctx context.Context, st ItemState) {
-	if s.bus == nil {
-		return
+func (s *Service) emitLiveSessionChanged() {
+	s.hooksMu.RLock()
+	hooks := slices.Clone(s.liveSessionHooks)
+	s.hooksMu.RUnlock()
+	for _, fn := range hooks {
+		fn()
 	}
-	_ = s.bus.Publish(ctx, bus.TopicPlaystate, st)
 }
 
 func (s *Service) emitLocalHooks(st ItemState) {

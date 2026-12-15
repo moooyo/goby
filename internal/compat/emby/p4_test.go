@@ -24,7 +24,6 @@ import (
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
-	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
@@ -64,7 +63,6 @@ type p4EmbyEnv struct {
 	playstate   *playstate.Service
 	mediaPlane  *mediaplane.Service
 	blobStore   blob.Store
-	eventBus    bus.Bus
 
 	aliceToken     string
 	alicePrincipal identity.Principal
@@ -87,11 +85,8 @@ func newP4EmbyEnv(t *testing.T) *p4EmbyEnv {
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
 
-	evBus := bus.NewMemoryBus("node-p4")
-	t.Cleanup(func() { _ = evBus.Close() })
-
 	idRepo := identity.NewMemoryRepository()
-	idSvc := identity.NewService(idRepo, evBus, identity.WithBcryptCost(4), identity.WithClock(clock))
+	idSvc := identity.NewService(idRepo, identity.WithBcryptCost(4), identity.WithClock(clock))
 	t.Cleanup(func() { _ = idSvc.Close() })
 
 	allowTC := true
@@ -258,7 +253,7 @@ func newP4EmbyEnv(t *testing.T) *p4EmbyEnv {
 	catSvc.ApplyPlaystate(aliceP.User.ID, 101, catalog.UserItemSummary{Watched: true, Favorite: true, PlayCount: 1})
 	catSvc.ApplyPlaystate(aliceP.User.ID, 103, catalog.UserItemSummary{Watched: true, PlayCount: 1})
 
-	psSvc := playstate.NewService(playstate.NewMemoryStore(), evBus, playstate.Config{
+	psSvc := playstate.NewService(playstate.NewMemoryStore(), playstate.Config{
 		NodeID:        "node-p4",
 		FlushInterval: time.Hour,
 		ActiveTTL:     5 * time.Minute,
@@ -297,7 +292,6 @@ func newP4EmbyEnv(t *testing.T) *p4EmbyEnv {
 		playstate:      psSvc,
 		mediaPlane:     mpSvc,
 		blobStore:      blobStore,
-		eventBus:       evBus,
 		aliceToken:     aliceTok,
 		alicePrincipal: aliceP,
 		bobToken:       bobTok,
@@ -701,11 +695,8 @@ func TestEmbySubtitleConversionAndStartPosTicksShift(t *testing.T) {
 
 func TestEmbyParentIDLibraryCollisionWithSeriesItem1(t *testing.T) {
 	ctx := context.Background()
-	evBus := bus.NewMemoryBus("node-parent-collision")
-	defer evBus.Close()
-
 	idRepo := identity.NewMemoryRepository()
-	idSvc := identity.NewService(idRepo, evBus, identity.WithBcryptCost(4))
+	idSvc := identity.NewService(idRepo, identity.WithBcryptCost(4))
 	defer idSvc.Close()
 
 	allowTC := true

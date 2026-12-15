@@ -2,19 +2,20 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/ingest"
 	"github.com/moooyo/goby/internal/core/jobs"
+	"github.com/moooyo/goby/internal/core/jobs/handlers"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
-	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
@@ -42,7 +43,7 @@ func (r *trackingAssetResolver) InvalidateAsset(assetID int64) {
 func (r *trackingAssetResolver) InvalidateLibrary(int64) {}
 func (r *trackingAssetResolver) InvalidateAll()          {}
 
-func TestBuildMediaIndexBroadcastsCatalogDeltaToPeerAssetCache(t *testing.T) {
+func TestBuildMediaIndexInvalidatesAssetCacheAndEmitsAssetOnlyDelta(t *testing.T) {
 	ctx := context.Background()
 	mediaDir := t.TempDir()
 	mp4Bytes := buildSyntheticAVMP4()
@@ -55,8 +56,6 @@ func TestBuildMediaIndexBroadcastsCatalogDeltaToPeerAssetCache(t *testing.T) {
 	}
 	defer func() { _ = backend.Close() }()
 
-	sharedBus := bus.NewMemoryBus("cluster")
-	defer func() { _ = sharedBus.Close() }()
 	blobStore := blob.NewMemoryStore()
 	jobQ := jobs.NewMemoryQueue()
 
@@ -70,30 +69,13 @@ func TestBuildMediaIndexBroadcastsCatalogDeltaToPeerAssetCache(t *testing.T) {
 		MediaRevision: 1,
 	}
 	resolverA := &trackingAssetResolver{meta: meta, backend: backend}
-	resolverB := &trackingAssetResolver{meta: meta, backend: backend}
 
-	var deltaPayloads []map[string]any
-	var deltaMu sync.Mutex
-	unsub := sharedBus.Subscribe(bus.TopicCatalogWakeup, func(_ context.Context, ev bus.Event) {
-		var m map[string]any
-		if json.Unmarshal(ev.Payload, &m) == nil {
-			deltaMu.Lock()
-			deltaPayloads = append(deltaPayloads, m)
-			deltaMu.Unlock()
-		}
-	})
-	defer unsub()
-
-	baseCfg := Config{
+	nodeA, err := NewNode(Config{
+		NodeID:       "node-idx-a",
 		TicketSecret: "0123456789abcdef0123456789abcdef-idx-broadcast",
 		ListenAddr:   "",
 		EnableEmby:   false,
-	}
-
-	cfgA := baseCfg
-	cfgA.NodeID = "node-idx-a"
-	nodeA, err := NewNode(cfgA, Dependencies{
-		Bus:               sharedBus,
+	}, Dependencies{
 		Blobs:             blobStore,
 		JobQueue:          jobQ,
 		AssetResolver:     resolverA,
@@ -108,18 +90,6 @@ func TestBuildMediaIndexBroadcastsCatalogDeltaToPeerAssetCache(t *testing.T) {
 		t.Fatalf("NewNode A: %v", err)
 	}
 	defer func() { _ = nodeA.Close(ctx) }()
-
-	cfgB := baseCfg
-	cfgB.NodeID = "node-idx-b"
-	nodeB, err := NewNode(cfgB, Dependencies{
-		Bus:           sharedBus,
-		Blobs:         blobStore,
-		AssetResolver: resolverB,
-	})
-	if err != nil {
-		t.Fatalf("NewNode B: %v", err)
-	}
-	defer func() { _ = nodeB.Close(ctx) }()
 
 	if err := nodeA.Start(ctx); err != nil {
 		t.Fatalf("nodeA.Start: %v", err)
@@ -139,24 +109,29 @@ func TestBuildMediaIndexBroadcastsCatalogDeltaToPeerAssetCache(t *testing.T) {
 	}
 
 	deadline := time.Now().Add(3 * time.Second)
-	for resolverB.invalidated.Load() == 0 && time.Now().Before(deadline) {
+	for resolverA.invalidated.Load() == 0 && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
-	if resolverB.invalidated.Load() == 0 || resolverB.lastInvAsset.Load() != 777 {
-		t.Fatalf("peer node B assetResolver was not invalidated on build_media_index: count=%d asset=%d",
-			resolverB.invalidated.Load(), resolverB.lastInvAsset.Load())
+	if resolverA.invalidated.Load() == 0 || resolverA.lastInvAsset.Load() != 777 {
+		t.Fatalf("node A assetResolver was not invalidated on build_media_index: count=%d asset=%d",
+			resolverA.invalidated.Load(), resolverA.lastInvAsset.Load())
 	}
 
-	deltaMu.Lock()
-	gotEvents := len(deltaPayloads)
-	var sawAssetOnly bool
-	for _, ev := range deltaPayloads {
-		if v, ok := ev["asset_only"].(bool); ok && v {
-			sawAssetOnly = true
-		}
-	}
-	deltaMu.Unlock()
-	if gotEvents == 0 || !sawAssetOnly {
-		t.Fatalf("expected TopicCatalogWakeup with asset_only=true, got %+v", deltaPayloads)
+	// Verify handlers.InvalidateAssetAndItems emits a typed AssetOnly CatalogDelta.
+	var gotDeltas []catalog.CatalogDelta
+	handlers.InvalidateAssetAndItems(
+		ctx,
+		resolverA,
+		nodeA.Catalog(),
+		catalog.CatalogNotifierFunc(func(_ context.Context, d catalog.CatalogDelta) {
+			gotDeltas = append(gotDeltas, d)
+		}),
+		777,
+		5,
+		0,
+		"build_media_index",
+	)
+	if len(gotDeltas) != 1 || !gotDeltas[0].AssetOnly || !slices.Contains(gotDeltas[0].AssetIDs, int64(777)) {
+		t.Fatalf("expected asset-only CatalogDelta for asset 777, got %+v", gotDeltas)
 	}
 }

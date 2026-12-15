@@ -8,7 +8,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/pg"
 )
 
@@ -41,7 +40,7 @@ func (s *Service) UpdateEdition(ctx context.Context, itemID, versionID, revision
 		return EditionState{}, err
 	}
 	s.InvalidateDetail(itemID)
-	_ = bus.PublishCatalogWakeup(ctx, s.eventBus, map[string]any{"library_id": libraryID, "item_ids": []int64{itemID}, "immediate": true})
+	s.notifyCatalogChanged(ctx, CatalogDelta{LibraryID: libraryID, ItemIDs: []int64{itemID}})
 	return state, nil
 }
 

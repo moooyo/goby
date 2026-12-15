@@ -14,7 +14,6 @@ import (
 	"github.com/moooyo/goby/internal/core/ingest"
 	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/mediaplane"
-	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
@@ -69,19 +68,17 @@ func TestNewNodeMediaDiagnosticsAdapterNilPools(t *testing.T) {
 
 func TestNodeMediaDiagnosticsAdapterActions(t *testing.T) {
 	ctx := context.Background()
-	evBus := bus.NewMemoryBus("diag-test-node")
 	q := jobs.NewMemoryQueue()
-	runner := jobs.NewRunner(q, evBus, jobs.RunnerConfig{NodeID: "diag-test-node"})
+	runner := jobs.NewRunner(q, jobs.RunnerConfig{NodeID: "diag-test-node"})
 	resolver := &diagTrackingAssetResolver{}
 
-	var deltaEvents []bus.Event
+	var deltaEvents []catalog.CatalogDelta
 	var deltaMu sync.Mutex
-	unsub := evBus.Subscribe(bus.TopicCatalogWakeup, func(_ context.Context, ev bus.Event) {
+	notifier := catalog.CatalogNotifierFunc(func(_ context.Context, d catalog.CatalogDelta) {
 		deltaMu.Lock()
-		deltaEvents = append(deltaEvents, ev)
+		deltaEvents = append(deltaEvents, d)
 		deltaMu.Unlock()
 	})
-	defer unsub()
 
 	store := &fakeDiagnosticsStore{
 		resetAsset: diagnostics.AssetReprobeTarget{
@@ -105,7 +102,7 @@ func TestNodeMediaDiagnosticsAdapterActions(t *testing.T) {
 		},
 	}
 
-	adapter := adminapi.NewMediaDiagnosticsAdmin(store, runner, resolver.InvalidateAsset, evBus)
+	adapter := adminapi.NewMediaDiagnosticsAdmin(store, runner, resolver.InvalidateAsset, notifier)
 
 	// 1. ReprobeAsset resets probe, invalidates cache, publishes delta, enqueues build_media_index.
 	aResp, err := adapter.ReprobeAsset(ctx, 55)

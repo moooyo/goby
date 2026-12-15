@@ -35,7 +35,6 @@ import (
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/idcodec"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
-	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/pg"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
@@ -478,9 +477,7 @@ func TestPG17ArchHardeningVerification(t *testing.T) {
 	}
 	defer func() { _ = be2.Close() }()
 
-	busA := bus.NewMemoryBus("pg-node-a")
-	defer func() { _ = busA.Close() }()
-	scanner := ingest.NewScanner(ingest.NewPGRepository(adminPool), jobs.NewPGQueue(adminPool), busA, nil, ingest.ScannerConfig{})
+	scanner := ingest.NewScanner(ingest.NewPGRepository(adminPool), jobs.NewPGQueue(adminPool), nil, ingest.ScannerConfig{})
 	if _, err := scanner.ScanLibrary(ctx, ingest.LibraryTarget{LibraryID: lib1ID, Kind: "movie", Backend: be1}); err != nil {
 		t.Fatalf("scan lib1: %v", err)
 	}

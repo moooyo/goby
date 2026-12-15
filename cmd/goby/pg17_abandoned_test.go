@@ -40,7 +40,7 @@ func TestPG17PlaystateRetentionAndRestartResume(t *testing.T) {
 
 	// 2. Graceful shutdown flushes dirty progress; fresh service after restart resumes & deduplicates stop.
 	now := time.Now().UTC()
-	svc1 := playstate.NewService(store, nil, playstate.Config{NodeID: "single-1", FlushInterval: time.Hour})
+	svc1 := playstate.NewService(store, playstate.Config{NodeID: "single-1", FlushInterval: time.Hour})
 	svc1.Start(ctx)
 	admitted, err := svc1.AdmitPlayback(ctx, playstate.AdmitPlaybackRequest{
 		UserID: 1, AuthSessionID: 11, ItemID: 1, LogicalDurationMS: 30_000, MaxActiveSessions: 1, Now: now,
@@ -61,7 +61,7 @@ func TestPG17PlaystateRetentionAndRestartResume(t *testing.T) {
 		t.Fatalf("post-shutdown flush state: %+v ok=%v err=%v", st, ok, err)
 	}
 
-	svc2 := playstate.NewService(store, nil, playstate.Config{NodeID: "single-1", FlushInterval: time.Hour})
+	svc2 := playstate.NewService(store, playstate.Config{NodeID: "single-1", FlushInterval: time.Hour})
 	if res := svc2.ReportPlaybackProgress(ctx, playstate.PlaybackProgressReport{
 		PlaybackID: admitted.PlaybackID, AuthSessionID: 11, UserID: 1, ItemID: 1,
 		EventSeq: 2, IntentRevision: 1, PlanRevision: 1, PositionMS: 28_000, Presented: true, Now: now.Add(2 * time.Second),
@@ -78,7 +78,7 @@ func TestPG17PlaystateRetentionAndRestartResume(t *testing.T) {
 		t.Fatalf("first stop: %+v %v", r1, err)
 	}
 
-	svc3 := playstate.NewService(store, nil, playstate.Config{NodeID: "single-1", FlushInterval: time.Hour})
+	svc3 := playstate.NewService(store, playstate.Config{NodeID: "single-1", FlushInterval: time.Hour})
 	r2, err := svc3.StopPlayback(ctx, stopReq)
 	if err != nil || !r2.Deduplicated || r2.State.PlayCount != 1 {
 		t.Fatalf("cross-restart idempotent stop: %+v %v", r2, err)

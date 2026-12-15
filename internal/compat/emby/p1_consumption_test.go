@@ -76,7 +76,7 @@ func TestEmbyP1ConsumptionGapsAndMaxActiveSessions(t *testing.T) {
 	nowFn := func() time.Time { return now }
 
 	// Identity with MaxActiveSessions=1 (for concurrency enforcement test).
-	idSvc := identity.NewService(identity.NewMemoryRepository(), nil,
+	idSvc := identity.NewService(identity.NewMemoryRepository(),
 		identity.WithBcryptCost(4),
 		identity.WithClock(nowFn),
 	)
@@ -229,7 +229,7 @@ func TestEmbyP1ConsumptionGapsAndMaxActiveSessions(t *testing.T) {
 		t.Fatalf("RefreshAll: %v", err)
 	}
 
-	psSvc := playstate.NewService(playstate.NewMemoryStore(), nil, playstate.Config{NodeID: "emby-p1"})
+	psSvc := playstate.NewService(playstate.NewMemoryStore(), playstate.Config{NodeID: "emby-p1"})
 
 	signer, err := ticket.NewSigner(ticket.KeyRing{
 		ActiveEpoch: 1,

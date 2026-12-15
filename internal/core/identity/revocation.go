@@ -1,15 +1,12 @@
 package identity
 
 import (
-	"context"
-	"encoding/json"
 	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/moooyo/goby/internal/kernel/ticket"
-	"github.com/moooyo/goby/internal/platform/bus"
 )
 
 var (
@@ -60,48 +57,6 @@ func (c *RevocationCache) SetRequireAuthGen(require bool) {
 		return
 	}
 	c.requireAuthGen.Store(require)
-}
-
-// Subscribe attaches the cache to bus.TopicRevocation so cross-node auth state
-// updates and session revocations are applied within milliseconds. It returns
-// an idempotent unsubscribe function.
-func (c *RevocationCache) Subscribe(eventBus bus.Bus) func() {
-	if c == nil || eventBus == nil {
-		return func() {}
-	}
-	return eventBus.Subscribe(bus.TopicRevocation, func(_ context.Context, ev bus.Event) {
-		if len(ev.Payload) == 0 {
-			return
-		}
-		var entry RevocationEntry
-		if err := json.Unmarshal(ev.Payload, &entry); err != nil {
-			return
-		}
-		if entry.RefreshTokenOnly {
-			return
-		}
-		if entry.AuthState != nil {
-			c.ApplyUserAuthState(*entry.AuthState)
-			if !entry.AuthState.Disabled {
-				c.ClearUser(entry.AuthState.UserID)
-			}
-			return
-		}
-		if entry.Scope == "" {
-			var st UserAuthState
-			if err := json.Unmarshal(ev.Payload, &st); err == nil && st.UserID > 0 && st.AuthGen > 0 {
-				c.ApplyUserAuthState(st)
-				return
-			}
-		}
-		if entry.Clear {
-			if entry.Scope == RevocationUser {
-				c.ClearUser(entry.TargetID)
-			}
-			return
-		}
-		c.Record(entry)
-	})
 }
 
 func (c *RevocationCache) updateCountsLocked() {

@@ -35,7 +35,7 @@ func TestPG17Population(t *testing.T) {
 	exec(`INSERT INTO catalog_items(id,library_id,kind,title,sort_title) SELECT i,1,'movie','Movie '||i,'movie' FROM generate_series(1,$1::int) i`, depth)
 	exec(`INSERT INTO user_item_state(user_id,item_id,position_ms,last_played_at) SELECT u,i,u*100000::bigint+i,now()-i*interval '1 minute' FROM generate_series(3,66) u CROSS JOIN generate_series(1,$1::int) i`, depth)
 	exec(`ANALYZE users; ANALYZE user_item_state; ANALYZE catalog_items`)
-	svc := identity.NewService(identity.NewPGRepository(db), nil)
+	svc := identity.NewService(identity.NewPGRepository(db))
 	defer svc.Close()
 	repo := catalog.NewPGRepository(db)
 	for _, phase := range []string{"startup", "reconcile", "history"} {

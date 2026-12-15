@@ -26,7 +26,7 @@ func TestSubtitleExtractHandlerRunsAttachmentOnlyRestorePayload(t *testing.T) {
 	defer cancel()
 
 	q := jobs.NewMemoryQueue()
-	runner := jobs.NewRunner(q, nil, jobs.RunnerConfig{
+	runner := jobs.NewRunner(q, jobs.RunnerConfig{
 		NodeID:              "test-node",
 		Concurrency:         1,
 		FallbackInterval:    10 * time.Millisecond,

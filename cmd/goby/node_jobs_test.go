@@ -32,7 +32,6 @@ import (
 	"github.com/moooyo/goby/internal/kernel/probe"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
-	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
@@ -444,36 +443,41 @@ func TestJobHandlersPrefixScanSmallDeltaAndSubtitleDeltaItemID(t *testing.T) {
 	_ = memBackend.Put("Scoped/Movie (2024).en.srt", []byte("1\n00:00:01,000 --> 00:00:02,000\nHi\n"), t0, "")
 	_ = memBackend.Put("Other/Ignored (2024).mp4", []byte("synthetic"), t0, "")
 
-	evBus := bus.NewMemoryBus("test-node")
-	defer func() { _ = evBus.Close() }()
-
 	var (
 		mu          sync.Mutex
-		deltaEvents []map[string]any
+		deltaEvents []catalog.CatalogDelta
 	)
-	unsub := evBus.Subscribe(bus.TopicCatalogWakeup, func(_ context.Context, ev bus.Event) {
-		var m map[string]any
-		if err := json.Unmarshal(ev.Payload, &m); err == nil {
-			mu.Lock()
-			deltaEvents = append(deltaEvents, m)
-			mu.Unlock()
-		}
+	notifier := catalog.CatalogNotifierFunc(func(_ context.Context, d catalog.CatalogDelta) {
+		mu.Lock()
+		deltaEvents = append(deltaEvents, d)
+		mu.Unlock()
 	})
-	defer unsub()
 
 	catRepo := &countingCatalogRepo{}
 	catIdx := catalog.NewIndex(catalog.IndexConfig{})
 	catSvc := catalog.NewService(catIdx, catRepo)
 	q := jobs.NewMemoryQueue()
-	runner := jobs.NewRunner(q, evBus, jobs.RunnerConfig{
+	runner := jobs.NewRunner(q, jobs.RunnerConfig{
 		NodeID:           "test-worker",
 		Concurrency:      1,
 		LeaseDuration:    5 * time.Second,
 		FallbackInterval: 10 * time.Millisecond,
 	})
 	ingestRepo := &stubIngestRepoForJobTest{}
-	scanner := ingest.NewScanner(ingestRepo, q, evBus, nil, ingest.ScannerConfig{Workers: 2, BatchSize: 16})
-	metaSvc := metadata.NewService(metadata.NewMemoryRepository(), blob.NewMemoryStore(), evBus)
+	scanner := ingest.NewScanner(ingestRepo, q, nil, ingest.ScannerConfig{
+		Workers:   2,
+		BatchSize: 16,
+		OnCatalogDelta: func(evCtx context.Context, ev ingest.CatalogDeltaEvent) {
+			notifier.NotifyCatalogChanged(evCtx, catalog.CatalogDelta{
+				LibraryID:     ev.LibraryID,
+				ItemIDs:       ev.ItemIDs,
+				Upserted:      ev.Upserted,
+				MarkedMissing: ev.MarkedMissing,
+			})
+		},
+		OnJobsEnqueued: runner.Wake,
+	})
+	metaSvc := metadata.NewService(metadata.NewMemoryRepository(), blob.NewMemoryStore())
 
 	blobs := blob.NewMemoryStore()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -488,7 +492,7 @@ func TestJobHandlersPrefixScanSmallDeltaAndSubtitleDeltaItemID(t *testing.T) {
 		NodeID:                "test-node",
 		Logger:                logger,
 		Blobs:                 blobs,
-		EventBus:              evBus,
+		Notifier:              notifier,
 		Catalog:               catSvc,
 		Scanner:               scanner,
 		Metadata:              metaSvc,
@@ -521,7 +525,7 @@ func TestJobHandlersPrefixScanSmallDeltaAndSubtitleDeltaItemID(t *testing.T) {
 		t.Fatalf("Enqueue scan: %v", err)
 	}
 
-	// 2. SubtitleExtract resolves item_id via AssetItemIDResolver when absent from payload and publishes it on TopicCatalogWakeup.
+	// 2. SubtitleExtract resolves item_id via AssetItemIDResolver when absent from payload and notifies CatalogNotifier.
 	_, _, err = runner.Enqueue(ctx, jobs.EnqueueRequest{
 		Kind:        jobs.KindSubtitleExtract,
 		ResourceKey: "sub:99",
@@ -543,17 +547,15 @@ func TestJobHandlersPrefixScanSmallDeltaAndSubtitleDeltaItemID(t *testing.T) {
 	for time.Now().Before(deadline) {
 		mu.Lock()
 		for _, ev := range deltaEvents {
-			if _, hasUpserted := ev["upserted"]; hasUpserted {
+			if ev.Upserted > 0 {
 				foundScanDelta = true
 			}
-			if ev["reason"] == "subtitle_extract" {
-				if aid, ok := ev["asset_id"].(float64); ok {
-					switch int64(aid) {
-					case 1:
-						foundSubDelta1 = true
-					case 99:
-						foundSubDelta99 = true
-					}
+			if ev.Reason == "subtitle_extract" && len(ev.AssetIDs) > 0 {
+				switch ev.AssetIDs[0] {
+				case 1:
+					foundSubDelta1 = true
+				case 99:
+					foundSubDelta99 = true
 				}
 			}
 		}
@@ -565,30 +567,33 @@ func TestJobHandlersPrefixScanSmallDeltaAndSubtitleDeltaItemID(t *testing.T) {
 	}
 
 	if !foundScanDelta {
-		t.Fatalf("expected library_scan TopicCatalogWakeup event")
+		t.Fatalf("expected library_scan CatalogDelta notification")
 	}
 	if catRepo.listLibrariesCalls.Load() != 0 {
 		t.Fatalf("small delta scan should not force full RefreshLibrary, got %d ListLibraries calls", catRepo.listLibrariesCalls.Load())
 	}
 	if !foundSubDelta1 || !foundSubDelta99 {
-		t.Fatalf("expected both subtitle_extract TopicCatalogWakeup events (asset 1=%v, asset 99=%v)", foundSubDelta1, foundSubDelta99)
+		t.Fatalf("expected both subtitle_extract CatalogDelta notifications (asset 1=%v, asset 99=%v)", foundSubDelta1, foundSubDelta99)
 	}
 
 	mu.Lock()
 	defer mu.Unlock()
 	for _, ev := range deltaEvents {
-		if ev["reason"] == "subtitle_extract" {
-			aid, _ := ev["asset_id"].(float64)
-			gotID, ok := ev["item_id"].(float64)
-			if int64(aid) == 1 && (!ok || int64(gotID) != 1) {
+		if ev.Reason == "subtitle_extract" && len(ev.AssetIDs) > 0 {
+			aid := ev.AssetIDs[0]
+			var gotID int64
+			if len(ev.ItemIDs) > 0 {
+				gotID = ev.ItemIDs[0]
+			}
+			if aid == 1 && gotID != 1 {
 				t.Fatalf("subtitle_extract delta for asset 1 missing expected item_id=1: %+v", ev)
 			}
-			if int64(aid) == 99 && (!ok || int64(gotID) != 555) {
+			if aid == 99 && gotID != 555 {
 				t.Fatalf("subtitle_extract delta for asset 99 missing expected item_id=555: %+v", ev)
 			}
 		}
-		if up, ok := ev["upserted"].(float64); ok && int(up) != 1 {
-			t.Fatalf("prefix scan should only upsert 1 file under Scoped/, got upserted=%v", up)
+		if ev.Upserted > 0 && ev.Upserted != 1 {
+			t.Fatalf("prefix scan should only upsert 1 file under Scoped/, got upserted=%v", ev.Upserted)
 		}
 	}
 }
@@ -680,8 +685,6 @@ func TestBuildMediaIndexJobOnMissSelfHealBlobGCAndColdNode(t *testing.T) {
 	}
 
 	blobStore := blob.NewMemoryStore()
-	evBus := bus.NewMemoryBus("node-1")
-	defer func() { _ = evBus.Close() }()
 	jobQueue := jobs.NewMemoryQueue()
 
 	now := time.Now().UTC()
@@ -700,7 +703,6 @@ func TestBuildMediaIndexJobOnMissSelfHealBlobGCAndColdNode(t *testing.T) {
 
 	node1, err := NewNode(baseCfg, Dependencies{
 		Now:               nowFn,
-		Bus:               evBus,
 		Blobs:             blobStore,
 		JobQueue:          jobQueue,
 		AssetResolver:     resolverStore,
@@ -782,7 +784,6 @@ func TestBuildMediaIndexJobOnMissSelfHealBlobGCAndColdNode(t *testing.T) {
 	node2Cfg.NodeID = "node-2"
 	node2, err := NewNode(node2Cfg, Dependencies{
 		Now:           nowFn,
-		Bus:           evBus,
 		Blobs:         blobStore,
 		AssetResolver: resolverStore,
 	})
@@ -858,8 +859,6 @@ func TestMediaAnalysisJobGeneratesBIFAndChapterMarkers(t *testing.T) {
 
 	helperScript := writeNodeJobsFakeBGHelperScript(t, "")
 	blobStore := blob.NewMemoryStore()
-	evBus := bus.NewMemoryBus("analysis-node")
-	defer func() { _ = evBus.Close() }()
 	jobQueue := jobs.NewMemoryQueue()
 	attAndMarkerStore := &memEmbeddedSubtitleAndAttachmentStore{}
 
@@ -868,7 +867,6 @@ func TestMediaAnalysisJobGeneratesBIFAndChapterMarkers(t *testing.T) {
 		TicketSecret: "test-ticket-secret-0123456789abcdef",
 		HelperBin:    helperScript,
 	}, Dependencies{
-		Bus:                   evBus,
 		Blobs:                 blobStore,
 		JobQueue:              jobQueue,
 		ExternalSubtitleStore: attAndMarkerStore,

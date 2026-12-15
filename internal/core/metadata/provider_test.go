@@ -16,7 +16,6 @@ import (
 
 	"github.com/moooyo/goby/internal/kernel/metacodec"
 	"github.com/moooyo/goby/internal/platform/blob"
-	"github.com/moooyo/goby/internal/platform/bus"
 )
 
 func TestHTTPProviderSearchFetchAndSubtitles(t *testing.T) {
@@ -346,7 +345,7 @@ func TestTMDBProviderAdapterSearchFetchAndAutoRegister(t *testing.T) {
 	}
 
 	repo := NewMemoryRepository()
-	svc := NewService(repo, nil, nil, WithScraper(tmdb))
+	svc := NewService(repo, nil, WithScraper(tmdb))
 
 	// Auto-registered TMDBProviderAdapter
 	if got := svc.ProviderNames(); !slices.Equal(got, []string{"tmdb"}) {
@@ -439,25 +438,16 @@ func TestServiceReidentifyFanOutAndUnlockAll(t *testing.T) {
 		t.Fatalf("NewHTTPProvider: %v", err)
 	}
 
-	evBus := bus.NewMemoryBus("test-meta")
-	defer func() { _ = evBus.Close() }()
-
 	var (
 		mu      sync.Mutex
 		reasons []string
 	)
-	unsub := evBus.Subscribe(bus.TopicCatalogWakeup, func(_ context.Context, ev bus.Event) {
-		var d CatalogDeltaEvent
-		if json.Unmarshal(ev.Payload, &d) == nil {
-			mu.Lock()
-			reasons = append(reasons, d.Reason)
-			mu.Unlock()
-		}
-	})
-	defer unsub()
-
 	repo := NewMemoryRepository()
-	svc := NewService(repo, nil, evBus, WithProvider(hp))
+	svc := NewService(repo, nil, WithProvider(hp), WithCatalogDeltaHook(func(_ context.Context, d CatalogDeltaEvent) {
+		mu.Lock()
+		reasons = append(reasons, d.Reason)
+		mu.Unlock()
+	}))
 
 	ctx := context.Background()
 	if _, err := repo.Save(ctx, 55, metacodec.CanonicalMetadata{
@@ -574,7 +564,7 @@ func TestHTTPProviderSecurityBoundaries(t *testing.T) {
 	}
 
 	repo := NewMemoryRepository()
-	svc := NewService(repo, nil, nil, WithProvider(hp))
+	svc := NewService(repo, nil, WithProvider(hp))
 	if _, err := repo.Save(ctx, 88, metacodec.CanonicalMetadata{
 		Format:       metacodec.FormatTag,
 		Version:      metacodec.FormatVersion,
@@ -640,7 +630,7 @@ func TestReidentifyItemPreservesTMDBArtworkAndRespectsArtworkLock(t *testing.T) 
 
 	repo := NewMemoryRepository()
 	blobStore := blob.NewMemoryStore()
-	svc := NewService(repo, blobStore, nil, WithScraper(tmdb))
+	svc := NewService(repo, blobStore, WithScraper(tmdb))
 	ctx := context.Background()
 
 	// 1. Unlocked item: ReidentifyItem downloads, validates, stores, and wires poster & backdrop blob keys.
@@ -775,7 +765,7 @@ func TestReidentifyItemHTTPProviderArtworkSafetyAndPersistence(t *testing.T) {
 
 	repo := NewMemoryRepository()
 	blobStore := blob.NewMemoryStore()
-	svc := NewService(repo, blobStore, nil, WithProvider(hp))
+	svc := NewService(repo, blobStore, WithProvider(hp))
 	ctx := context.Background()
 
 	if _, err := repo.Save(ctx, 201, metacodec.CanonicalMetadata{

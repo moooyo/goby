@@ -27,7 +27,6 @@ import (
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
-	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/segcache"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
@@ -180,8 +179,6 @@ func TestEmbeddedSubtitleExtractionJobWithRealFFmpeg(t *testing.T) {
 	}
 	memBlobs := blob.NewMemoryStore()
 	memQueue := jobs.NewMemoryQueue()
-	memBus := bus.NewMemoryBus("node-sub")
-	defer func() { _ = memBus.Close() }()
 
 	node, err := NewNode(Config{
 		NodeID:       "node-sub",
@@ -189,7 +186,6 @@ func TestEmbeddedSubtitleExtractionJobWithRealFFmpeg(t *testing.T) {
 		HelperBin:    helperBin,
 		WarmPoolSize: 1,
 	}, Dependencies{
-		Bus:                   memBus,
 		Blobs:                 memBlobs,
 		JobQueue:              memQueue,
 		ExternalSubtitleStore: subStore,
