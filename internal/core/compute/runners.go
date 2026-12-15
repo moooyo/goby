@@ -303,6 +303,17 @@ func (r *HelperPoolRunner) HasWarmStream(streamKey string) bool {
 	return r.Pool.HasWarmStream(streamKey)
 }
 
+// ReserveSeekHandoff pins the currently busy warm helper serving streamKey on
+// the target pool for mode so a same-session seek reuses that exact helper
+// process without releasing and re-acquiring a pool slot.
+func (r *HelperPoolRunner) ReserveSeekHandoff(mode, streamKey string) *gpupool.SeekHandoff {
+	pool := r.poolForMode(mode)
+	if pool == nil || !pool.Enabled() {
+		return nil
+	}
+	return pool.ReserveSeekHandoff(streamKey)
+}
+
 // BatchSize returns the bounded short-batch segment count produced per local
 // worker dispatch (defaulting to DefaultRemoteBatchSegments = 4).
 func (r *HelperPoolRunner) BatchSize() int {
@@ -450,6 +461,9 @@ func (r *HelperPoolRunner) RunStreamArenaFrames(ctx context.Context, rawReq Segm
 		MaxSegments: maxSegs,
 	}
 
+	handoff := seekHandoffFromContext(ctx)
+	defer handoff.Cancel()
+
 	for attempt := range 2 {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -473,8 +487,13 @@ func (r *HelperPoolRunner) RunStreamArenaFrames(ctx context.Context, rawReq Segm
 			arenaOSFile = a.File()
 		}
 
+		var attemptHandoff *gpupool.SeekHandoff
+		if attempt == 0 && handoff != nil {
+			attemptHandoff = handoff
+			handoff = nil
+		}
 		emittedAny := false
-		runErr := targetPool.RunJobWithArena(ctx, payload, inputReader, arenaOSFile, func(outR io.Reader) (bool, error) {
+		runErr := targetPool.RunJobWithArenaPinned(ctx, payload, inputReader, arenaOSFile, attemptHandoff, func(outR io.Reader) (bool, error) {
 			return ConsumeMediaFrameArenaParts(outR, arena, consumeOpts, func(segIndex int, part StreamPart, isFinal bool) error {
 				emittedAny = true
 				return emitPart(segIndex, part, isFinal)

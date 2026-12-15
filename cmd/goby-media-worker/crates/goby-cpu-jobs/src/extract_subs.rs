@@ -5,11 +5,12 @@ use std::io::{self, Write};
 use std::ptr;
 use std::sync::Arc;
 
-use serde::{Deserialize, Deserializer};
+use serde::Deserialize;
 
-use goby_helper_wire::{CancelState, JobResult, JobStartPayload, WireError};
+use goby_helper_wire::{deserialize_null_default, CancelState, JobResult, WireError};
 use goby_libav::{
     av_err_eof, av_err_string, av_nopts, ffi, rational, to_cstring, AvFormatInput, AvPacket,
+    OpenInput,
 };
 
 /// Binary stream record kind for a complete extracted subtitle track payload.
@@ -27,14 +28,6 @@ const MAX_ATTACHMENT_BYTES: usize = 32 * 1024 * 1024;
 
 /// Fallback cue display duration when a container packet omits duration.
 const DEFAULT_CUE_DURATION_MS: i64 = 2_000;
-
-fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
-where
-    T: Default + Deserialize<'de>,
-    D: Deserializer<'de>,
-{
-    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
-}
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 pub struct ExtractSubsSpec {
@@ -578,21 +571,10 @@ pub fn run_extract_subs(
         return JobResult::canceled(0);
     }
 
-    let open_job = JobStartPayload {
-        job_id: spec.job_id.clone(),
-        input_mode: if in_file.is_some() {
-            "demux_stream".to_string()
-        } else if spec.input_url.starts_with("http://") || spec.input_url.starts_with("https://") {
-            "range_url".to_string()
-        } else {
-            "local_file".to_string()
-        },
-        input_url: spec.input_url.clone(),
-        input_format: spec.input_format.clone(),
-        ..Default::default()
-    };
-
-    let mut ifmt = match AvFormatInput::open_headers(&open_job, in_file, cancel) {
+    let mut ifmt = match AvFormatInput::open_headers(
+        OpenInput::new(&spec.input_url, &spec.input_format, in_file),
+        cancel,
+    ) {
         Ok(i) => i,
         Err(res) => return res,
     };

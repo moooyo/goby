@@ -1,16 +1,14 @@
 use std::ffi::c_int;
 use std::fs::File;
 use std::io;
-use std::ptr;
 use std::sync::Arc;
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 
-use goby_helper_wire::{CancelState, JobResult, JobStartPayload, WireError};
-use goby_libav::{
-    av_err_eagain, av_err_eof, av_err_string, av_nopts, ffi, rational, AvCodecCtx, AvFormatInput,
-    AvFrame, AvPacket,
-};
+use goby_helper_wire::{deserialize_null_default, CancelState, JobResult, WireError};
+use goby_libav::{ffi, OpenInput};
+
+use crate::analyze_video::KeyframeVideoDecoder;
 
 const DEFAULT_MIN_MEDIA_DURATION_MS: i64 = 180_000; // 3 minutes
 const DEFAULT_INTRO_MAX_MS: i64 = 600_000; // first 10 minutes
@@ -21,16 +19,8 @@ const DEFAULT_MAX_CREDITS_MS: i64 = 600_000;
 const DEFAULT_BLACK_LUMA_THRESHOLD: f32 = 28.0;
 const DEFAULT_DARK_PIXEL_THRESHOLD: u8 = 32;
 const DEFAULT_CREDITS_DARK_LUMA: f32 = 48.0;
-const MAX_SCAN_FRAMES: usize = 600;
-const MAX_SCAN_PACKETS: usize = 250_000;
-
-fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
-where
-    T: Default + Deserialize<'de>,
-    D: Deserializer<'de>,
-{
-    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
-}
+pub(crate) const MAX_SCAN_FRAMES: usize = 600;
+pub(crate) const MAX_SCAN_PACKETS: usize = 250_000;
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 pub struct DetectMarkersSpec {
@@ -192,7 +182,6 @@ pub fn detect_markers_from_samples(
         .collect();
     let intro_runs = extract_black_runs(&intro_samples, cfg.black_luma_threshold);
 
-    // Candidate start points: t=0 (opening starts immediately) + end of each black run <= 5 min.
     let mut starts: Vec<(i64, bool)> = vec![(0, false)];
     for r in &intro_runs {
         if r.end_ms <= 300_000 && r.end_ms > 2_000 {
@@ -208,7 +197,6 @@ pub fn detect_markers_from_samples(
             if span < cfg.min_intro_ms || span > cfg.max_intro_ms {
                 continue;
             }
-            // Verify the interior between st_ms and end_ms is active non-black visual content.
             let mut active = 0usize;
             let mut total_in = 0usize;
             for s in &intro_samples {
@@ -224,11 +212,9 @@ pub fn detect_markers_from_samples(
             }
 
             let mut conf: f32 = if has_leading_black { 0.80 } else { 0.70 };
-            // Classic TV/anime OP length bonus (30s..105s).
             if (30_000..=105_000).contains(&span) {
                 conf += 0.12;
             }
-            // Slight penalty if intro starts very late (> 3 min cold open).
             if st_ms > 180_000 {
                 conf -= 0.08;
             }
@@ -271,7 +257,6 @@ pub fn detect_markers_from_samples(
         if rem < cfg.min_credits_ms || rem > cfg.max_credits_ms {
             continue;
         }
-        // Require non-black main content shortly before the credits transition.
         let had_bright_before = credits_samples.iter().any(|s| {
             s.ts_ms < cred_start
                 && cred_start - s.ts_ms <= 30_000
@@ -281,7 +266,6 @@ pub fn detect_markers_from_samples(
             continue;
         }
 
-        // Measure how dark the tail after cred_start is (scrolling credits on dark/black bg).
         let mut tail_total = 0usize;
         let mut tail_dark = 0usize;
         for s in &credits_samples {
@@ -330,10 +314,8 @@ pub fn detect_markers_from_samples(
     out
 }
 
-/// Computes fast strided luma statistics directly from a decoded video frame's
-/// Y plane (supporting 8-bit and 10/12/16-bit planar/semi-planar YUV formats
-/// without `swscale` overhead).
-unsafe fn sample_frame_luma(frame: *const ffi::AVFrame) -> Option<(f32, f32)> {
+/// Computes fast strided luma statistics directly from a decoded video frame's Y plane.
+pub(crate) unsafe fn sample_frame_luma(frame: *const ffi::AVFrame) -> Option<(f32, f32)> {
     if frame.is_null() {
         return None;
     }
@@ -357,7 +339,7 @@ unsafe fn sample_frame_luma(frame: *const ffi::AVFrame) -> Option<(f32, f32)> {
     } else if fmt == (ffi::AV_PIX_FMT_YUV420P12LE as c_int) {
         4u32
     } else {
-        2u32 // 10-bit LE -> 8-bit luma
+        2u32
     };
 
     let row_step = (h / 32).max(1);
@@ -407,117 +389,74 @@ unsafe fn sample_frame_luma(frame: *const ffi::AVFrame) -> Option<(f32, f32)> {
     ))
 }
 
-unsafe fn scan_window_keyframes(
-    fmt_ptr: *mut ffi::AVFormatContext,
-    vidx: i32,
-    tb: ffi::AVRational,
-    dec: &mut AvCodecCtx,
-    pkt: &mut AvPacket,
-    frame: &mut AvFrame,
-    win_start_ms: i64,
-    win_end_ms: i64,
+pub(crate) fn collect_marker_samples_from_decoder(
+    dec: &mut KeyframeVideoDecoder,
+    duration_ms: i64,
+    cfg: DetectionConfig,
     cancel: &CancelState,
-    out: &mut Vec<FrameLumaSample>,
-) -> Result<(), String> {
-    let nopts = av_nopts();
-    let ms_tb = rational(1, 1000);
+    samples: &mut Vec<FrameLumaSample>,
+) -> Result<(), JobResult> {
+    let intro_end_ms = cfg.intro_max_ms.min((duration_ms * 45) / 100);
+    let credits_start_ms = ((duration_ms * 72) / 100).max(intro_end_ms);
 
-    if win_start_ms > 0 {
-        let seek_ts = ffi::av_rescale_q(win_start_ms, ms_tb, tb);
-        let _ = ffi::av_seek_frame(fmt_ptr, vidx, seek_ts, ffi::AVSEEK_FLAG_BACKWARD as c_int);
-        ffi::avcodec_flush_buffers(dec.as_mut_ptr());
-    }
-
-    let mut pkts_seen = 0usize;
-    while out.len() < MAX_SCAN_FRAMES && pkts_seen < MAX_SCAN_PACKETS {
-        if cancel.is_canceled_or_shutdown() {
-            return Ok(());
-        }
-        let rc = ffi::av_read_frame(fmt_ptr, pkt.as_mut_ptr());
-        if rc < 0 {
-            if rc == av_err_eof() {
-                break;
-            }
-            return Err(format!("av_read_frame: {}", av_err_string(rc)));
-        }
-        pkts_seen += 1;
-
-        let p = &*pkt.as_ptr();
-        if p.stream_index != vidx {
-            pkt.unref();
-            continue;
-        }
-        if (p.flags & (ffi::AV_PKT_FLAG_KEY as c_int)) == 0 {
-            pkt.unref();
-            continue;
-        }
-
-        let raw_ts = if p.pts != nopts {
-            p.pts
-        } else if p.dts != nopts {
-            p.dts
-        } else {
-            nopts
-        };
-        if raw_ts != nopts && tb.den > 0 {
-            let pkt_ms = ffi::av_rescale_q(raw_ts, tb, ms_tb);
-            if pkt_ms > win_end_ms + 2_000 {
-                pkt.unref();
-                break;
-            }
-        }
-
-        let send_rc = ffi::avcodec_send_packet(dec.as_mut_ptr(), pkt.as_ptr());
-        pkt.unref();
-        if send_rc < 0 && send_rc != av_err_eagain() {
-            continue;
-        }
-
-        loop {
-            let recv_rc = ffi::avcodec_receive_frame(dec.as_mut_ptr(), frame.as_mut_ptr());
-            if recv_rc == av_err_eagain() || recv_rc == av_err_eof() {
-                break;
-            }
-            if recv_rc < 0 {
-                break;
-            }
-            let fts = (*frame.as_ptr()).best_effort_timestamp;
-            let ts_ms = if fts != nopts && tb.den > 0 {
-                ffi::av_rescale_q(fts, tb, ms_tb).max(0)
-            } else {
-                0
-            };
-            if ts_ms >= win_start_ms.saturating_sub(2_000) && ts_ms <= win_end_ms + 2_000 {
-                if let Some((mean_luma, dark_ratio)) = sample_frame_luma(frame.as_ptr()) {
-                    out.push(FrameLumaSample {
+    dec.scan_keyframes(
+        0,
+        intro_end_ms,
+        true,
+        MAX_SCAN_FRAMES,
+        cancel,
+        |ts_opt, frame_ptr, _| {
+            let ts_ms = ts_opt.unwrap_or(0);
+            if ts_ms <= intro_end_ms + 2_000 {
+                if let Some((mean_luma, dark_ratio)) = unsafe { sample_frame_luma(frame_ptr) } {
+                    samples.push(FrameLumaSample {
                         ts_ms,
                         mean_luma,
                         dark_ratio,
                     });
                 }
             }
-            frame.unref();
-        }
+            Ok(samples.len() < MAX_SCAN_FRAMES)
+        },
+    )?;
+
+    if !cancel.is_canceled_or_shutdown()
+        && dec.is_seekable()
+        && credits_start_ms < duration_ms
+        && samples.len() < MAX_SCAN_FRAMES
+    {
+        let remaining = MAX_SCAN_FRAMES.saturating_sub(samples.len());
+        let _ = dec.scan_keyframes(
+            credits_start_ms,
+            duration_ms,
+            true,
+            remaining,
+            cancel,
+            |ts_opt, frame_ptr, _| {
+                let ts_ms = ts_opt.unwrap_or(credits_start_ms);
+                if ts_ms >= credits_start_ms.saturating_sub(2_000) && ts_ms <= duration_ms + 2_000 {
+                    if let Some((mean_luma, dark_ratio)) = unsafe { sample_frame_luma(frame_ptr) } {
+                        samples.push(FrameLumaSample {
+                            ts_ms,
+                            mean_luma,
+                            dark_ratio,
+                        });
+                    }
+                }
+                Ok(samples.len() < MAX_SCAN_FRAMES)
+            },
+        );
     }
     Ok(())
 }
 
-/// Executes an in-process keyframe luma scan on the background helper lane to
-/// automatically detect TV/movie Intro and Credits intervals (zero CLI ffmpeg).
+/// Executes an in-process keyframe luma scan using the shared `KeyframeVideoDecoder`.
 pub fn run_detect_markers(
     spec: &DetectMarkersSpec,
     in_file: Option<File>,
     cancel: &Arc<CancelState>,
 ) -> (JobResult, Option<serde_json::Value>) {
-    let input_mode = if in_file.is_some() {
-        "local_file".to_string()
-    } else if !spec.input_url.is_empty() {
-        if spec.input_url.starts_with("http://") || spec.input_url.starts_with("https://") {
-            "range_url".to_string()
-        } else {
-            "local_file".to_string()
-        }
-    } else {
+    if in_file.is_none() && spec.input_url.is_empty() {
         return (
             JobResult::error(
                 "invalid_request",
@@ -526,38 +465,35 @@ pub fn run_detect_markers(
             ),
             None,
         );
-    };
+    }
 
-    let open_job = JobStartPayload {
-        job_id: spec.job_id.clone(),
-        input_mode,
-        input_url: spec.input_url.clone(),
-        input_format: spec.input_format.clone(),
-        ..Default::default()
-    };
-
-    let mut ifmt = match AvFormatInput::open(&open_job, in_file, cancel) {
-        Ok(f) => f,
-        Err(e) => {
+    let cfg = DetectionConfig::from_spec(spec);
+    let mut dec = match KeyframeVideoDecoder::open(
+        OpenInput::new(&spec.input_url, &spec.input_format, in_file),
+        2,
+        cancel,
+    ) {
+        Ok(d) => d,
+        Err(res) => {
             if cancel.is_canceled_or_shutdown() {
                 return (JobResult::canceled(0), None);
             }
-            return (e, None);
+            if res.code == "invalid_stream" {
+                let out = DetectMarkersOutput {
+                    markers: Vec::new(),
+                    frames_scanned: 0,
+                    duration_ms: spec.duration_ms.max(0),
+                };
+                return (JobResult::success(0), serde_json::to_value(out).ok());
+            }
+            return (res, None);
         }
     };
-
-    let fmt_ptr = ifmt.as_mut_ptr();
-    let cfg = DetectionConfig::from_spec(spec);
 
     let duration_ms = if spec.duration_ms > 0 {
         spec.duration_ms
     } else {
-        let d = unsafe { (*fmt_ptr).duration };
-        if d > 0 && d != av_nopts() {
-            (d / 1_000).max(0)
-        } else {
-            0
-        }
+        dec.duration_ms()
     };
 
     if duration_ms < cfg.min_media_duration_ms {
@@ -569,121 +505,12 @@ pub fn run_detect_markers(
         return (JobResult::success(0), serde_json::to_value(out).ok());
     }
 
-    let vidx = unsafe {
-        ffi::av_find_best_stream(
-            fmt_ptr,
-            ffi::AVMEDIA_TYPE_VIDEO,
-            -1,
-            -1,
-            ptr::null_mut(),
-            0,
-        )
-    };
-    if vidx < 0 {
-        let out = DetectMarkersOutput {
-            markers: Vec::new(),
-            frames_scanned: 0,
-            duration_ms,
-        };
-        return (JobResult::success(0), serde_json::to_value(out).ok());
-    }
-
-    let nb_streams = unsafe { (*fmt_ptr).nb_streams };
-    for idx in 0..nb_streams {
-        let st = unsafe { *(*fmt_ptr).streams.add(idx as usize) };
-        if !st.is_null() && (idx as i32) != vidx {
-            unsafe {
-                (*st).discard = ffi::AVDISCARD_ALL;
-            }
-        }
-    }
-
-    let vstream = unsafe { *(*fmt_ptr).streams.add(vidx as usize) };
-    let vpar = unsafe { (*vstream).codecpar };
-    let vtb = unsafe { (*vstream).time_base };
-
-    let codec = unsafe { ffi::avcodec_find_decoder((*vpar).codec_id) };
-    if codec.is_null() {
-        return (
-            JobResult::error("decoder_missing", true, "no software decoder for video stream"),
-            None,
-        );
-    }
-
-    let Some(mut dec) = AvCodecCtx::alloc(codec) else {
-        return (
-            JobResult::error("oom", false, "failed to allocate decoder context"),
-            None,
-        );
-    };
-    if unsafe { ffi::avcodec_parameters_to_context(dec.as_mut_ptr(), vpar) } < 0 {
-        return (
-            JobResult::error("decoder_init_failed", true, "avcodec_parameters_to_context failed"),
-            None,
-        );
-    }
-    unsafe {
-        (*dec.as_mut_ptr()).thread_count = 2;
-        (*dec.as_mut_ptr()).skip_frame = ffi::AVDISCARD_NONKEY;
-    }
-    let open_rc = unsafe { ffi::avcodec_open2(dec.as_mut_ptr(), codec, ptr::null_mut()) };
-    if open_rc < 0 {
-        return (
-            JobResult::error(
-                "decoder_open_failed",
-                true,
-                format!("avcodec_open2 failed: {}", av_err_string(open_rc)),
-            ),
-            None,
-        );
-    }
-
-    let (Some(mut pkt), Some(mut frame)) = (AvPacket::alloc(), AvFrame::alloc()) else {
-        return (
-            JobResult::error("oom", false, "failed to allocate AVPacket/AVFrame"),
-            None,
-        );
-    };
-
-    let intro_end_ms = cfg.intro_max_ms.min((duration_ms * 45) / 100);
-    let credits_start_ms = ((duration_ms * 72) / 100).max(intro_end_ms);
-
     let mut samples: Vec<FrameLumaSample> = Vec::with_capacity(128);
-    if let Err(e) = unsafe {
-        scan_window_keyframes(
-            fmt_ptr,
-            vidx,
-            vtb,
-            &mut dec,
-            &mut pkt,
-            &mut frame,
-            0,
-            intro_end_ms,
-            cancel,
-            &mut samples,
-        )
-    } {
+    if let Err(res) = collect_marker_samples_from_decoder(&mut dec, duration_ms, cfg, cancel, &mut samples) {
         if cancel.is_canceled_or_shutdown() {
             return (JobResult::canceled(samples.len() as i64), None);
         }
-        return (JobResult::error("scan_failed", true, e), None);
-    }
-
-    if !cancel.is_canceled_or_shutdown() && ifmt.is_seekable() && credits_start_ms < duration_ms {
-        let _ = unsafe {
-            scan_window_keyframes(
-                fmt_ptr,
-                vidx,
-                vtb,
-                &mut dec,
-                &mut pkt,
-                &mut frame,
-                credits_start_ms,
-                duration_ms,
-                cancel,
-                &mut samples,
-            )
-        };
+        return (res, None);
     }
 
     if cancel.is_canceled_or_shutdown() {
@@ -733,13 +560,6 @@ mod tests {
 
     #[test]
     fn detects_tv_episode_cold_open_intro_and_end_credits() {
-        // 24-minute episode (1,440,000 ms):
-        // - Cold open: 0s..60s (bright)
-        // - Black transition at 60s
-        // - Opening theme (Intro): 60s..148s (88s bright content)
-        // - Black transition at 148s
-        // - Main episode continues...
-        // - Credits start at 1340s (22m20s) to 1440s (100s dark credits scroll)
         let mut samples = Vec::new();
         for sec in (0..60).step_by(4) {
             samples.push(bright(sec * 1000));
@@ -752,7 +572,6 @@ mod tests {
         for sec in (152..300).step_by(4) {
             samples.push(bright(sec * 1000));
         }
-        // Credits window samples (last 28%: >= 1036s)
         for sec in (1300..1340).step_by(4) {
             samples.push(bright(sec * 1000));
         }
@@ -784,7 +603,6 @@ mod tests {
 
     #[test]
     fn detects_immediate_opening_starting_at_zero() {
-        // Episode starts directly with 85s opening theme, black fade at 85s, then main show.
         let mut samples = Vec::new();
         for sec in (0..85).step_by(5) {
             samples.push(bright(sec * 1000));

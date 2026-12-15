@@ -13,11 +13,16 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/kernel/cmaf"
+	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/hwspec"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/kernel/reqid"
 	"github.com/moooyo/goby/internal/platform/segcache"
 )
+
+type seekHandoffProvider interface {
+	ReserveSeekHandoff(mode, streamKey string) *gpupool.SeekHandoff
+}
 
 var schedulerNodeSeq atomic.Uint64
 
@@ -792,6 +797,23 @@ func (s *Scheduler) streamSegment(
 		normalizedStartSeg := max(0, req.SegmentIndex)
 		myProd := s.registerPendingProducerLocked(sess, sKey, normalizedStartSeg)
 
+		// Reserve pinned warm-helper handoff BEFORE canceling oldStream so
+		// same-session seeks reuse the exact warm helper process without
+		// releasing/re-acquiring its pool slot.
+		var seekHandoff *gpupool.SeekHandoff
+		wantWarmKey := StreamKeyForRequest(req)
+		if wantWarmKey != "" && sess.stream != nil && sess.stream.warmStreamKey == wantWarmKey && !s.shouldYieldReusedSlotLocked() {
+			if hp, ok := s.runner.(seekHandoffProvider); ok {
+				seekHandoff = hp.ReserveSeekHandoff(req.Mode, wantWarmKey)
+			}
+		}
+		cancelHandoff := func() {
+			if seekHandoff != nil {
+				seekHandoff.Cancel()
+				seekHandoff = nil
+			}
+		}
+
 		oldStream := s.detachSessionStreamLocked(sess, true, true)
 		if oldStream == nil {
 			oldStream = sess.teardownStream
@@ -803,6 +825,7 @@ func (s *Scheduler) streamSegment(
 		s.mu.Unlock()
 
 		abortPending := func() {
+			cancelHandoff()
 			s.mu.Lock()
 			sess.pendingCount--
 			if s.fgPendingStarts > 0 {
@@ -845,7 +868,9 @@ func (s *Scheduler) streamSegment(
 			abortPending()
 			return false, 0, ErrPreempted
 		}
+		yieldedSlot := false
 		if sess.holdsSlot && s.shouldYieldReusedSlotLocked() {
+			yieldedSlot = true
 			sess.holdsSlot = false
 			releasedWarmKey := StreamKeyForRequest(req)
 			if oldStream != nil && oldStream.warmStreamKey != "" {
@@ -856,6 +881,9 @@ func (s *Scheduler) streamSegment(
 		useAudioPool := s.usesDedicatedAudioPool(req.Mode)
 		needSlot := !useAudioPool && !sess.holdsSlot
 		s.mu.Unlock()
+		if yieldedSlot {
+			cancelHandoff()
+		}
 
 		acquiredAudioSlot := false
 		releaseAudioIfHeld := func() {
@@ -1034,6 +1062,8 @@ func (s *Scheduler) streamSegment(
 		streamParent := reqid.WithContext(s.baseCtx, reqid.FromContext(ctx))
 		st := newActiveStream(streamParent, sess.id, sKey, startReq.SegmentIndex)
 		st.warmStreamKey = StreamKeyForRequest(startReq)
+		st.seekHandoff = seekHandoff
+		seekHandoff = nil
 		st.jumpStart = isJumpStart
 		st.burstClamped = inSeekBurst
 		if b := s.effectiveBatchSize(startReq); b > 0 {

@@ -4,7 +4,7 @@ Goby runs as a single hardened rootless container (`goby`, UID/GID `10001:10001`
 
 ## Included Artifacts
 
-- **`deploy/oci/Dockerfile`**: Multi-arch (`linux/amd64`, `linux/arm64`) OCI image containing `goby` (`CGO_ENABLED=0`, `-tags embed_ui` with Web Player at `/` and Web Admin at `/admin/`), `goby-media-worker` (`--profile gpu|cpu|font`), and `goby-search` (Tantivy). Targets: `runtime-slim` (default, includes Vulkan loader for NVIDIA) and `runtime-gpu` (adds Mesa VA-API/Vulkan + optional `--build-arg ENABLE_INTEL_QSV=1`).
+- **`deploy/oci/Dockerfile`**: Multi-arch (`linux/amd64`, `linux/arm64`) OCI image containing `goby` (`CGO_ENABLED=0`, `-tags embed_ui` with Web Player at `/` and Web Admin at `/admin/`), `goby-video-worker` (GPU/SW video CMAF), `goby-cpu-worker` (CPU audio/media/font jobs), and `goby-search` (Tantivy). Targets: `runtime-slim` (default, includes Vulkan loader for NVIDIA) and `runtime-gpu` (adds Mesa VA-API/Vulkan + optional `--build-arg ENABLE_INTEL_QSV=1`).
 - **`deploy/oci/compose.yaml`**: Default 2-container stack (`goby` + `postgres:17`).
 - **`deploy/oci/compose.{amd,intel,nvidia}-gpu.override.yaml`**: Optional local hardware transcoding overlays for AMD VA-API/Vulkan, Intel QSV/VA-API, and NVIDIA NVENC.
 - **`deploy/oci/goby.env.example`**: Environment configuration template.

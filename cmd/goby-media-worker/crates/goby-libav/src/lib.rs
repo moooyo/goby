@@ -1,13 +1,65 @@
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::fs::File;
 use std::io::{self, Read};
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 pub use goby_helper_wire::CancelState;
-use goby_helper_wire::{JobResult, JobStartPayload};
+use goby_helper_wire::JobResult;
+
+/// File identity fingerprint so a cached `AvFormatInput` is automatically
+/// invalidated if the underlying local media file is replaced or modified.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileIdentity {
+    pub dev: u64,
+    pub ino: u64,
+    pub size: u64,
+    pub mtime_sec: i64,
+    pub mtime_nsec: i64,
+}
+
+impl FileIdentity {
+    pub fn from_file(f: &File) -> Option<Self> {
+        let meta = f.metadata().ok()?;
+        Some(Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.len(),
+            mtime_sec: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+        })
+    }
+
+    pub fn from_path(path: &str) -> Option<Self> {
+        if path.is_empty() {
+            return None;
+        }
+        let meta = std::fs::metadata(path).ok()?;
+        Some(Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.len(),
+            mtime_sec: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+        })
+    }
+}
+
+/// Minimal input descriptor for `AvFormatInput::open` and `open_headers`,
+/// decoupling `goby-libav` from transcode-specific `JobStartPayload`.
+pub struct OpenInput<'a> {
+    pub url: &'a str,
+    pub format: &'a str,
+    pub file: Option<File>,
+}
+
+impl<'a> OpenInput<'a> {
+    pub fn new(url: &'a str, format: &'a str, file: Option<File>) -> Self {
+        Self { url, format, file }
+    }
+}
 
 #[allow(
     non_upper_case_globals,
@@ -706,21 +758,16 @@ pub struct AvFormatInput {
 }
 
 impl AvFormatInput {
-    pub fn open(
-        job: &JobStartPayload,
-        in_file: Option<File>,
-        cancel: &Arc<CancelState>,
-    ) -> Result<Self, JobResult> {
-        let mut input = Self::open_headers(job, in_file, cancel)?;
-        input.find_stream_info()?;
-        Ok(input)
+    pub fn open(input: OpenInput<'_>, cancel: &Arc<CancelState>) -> Result<Self, JobResult> {
+        let mut fmt_input = Self::open_headers(input, cancel)?;
+        fmt_input.find_stream_info()?;
+        Ok(fmt_input)
     }
 
     /// Only for consumers which can validate all required parameters from
     /// demuxer headers. Fall back to find_stream_info on the same input.
     pub fn open_headers(
-        job: &JobStartPayload,
-        in_file: Option<File>,
+        input: OpenInput<'_>,
         cancel: &Arc<CancelState>,
     ) -> Result<Self, JobResult> {
         let mut fmt = unsafe { ffi::avformat_alloc_context() };
@@ -737,8 +784,8 @@ impl AvFormatInput {
             (*fmt).interrupt_callback.opaque = Arc::as_ptr(cancel) as *mut c_void;
         }
 
-        let ifmt = if !job.input_format.is_empty() {
-            to_cstring(&job.input_format)
+        let ifmt = if !input.format.is_empty() {
+            to_cstring(input.format)
                 .map(|cs| unsafe { ffi::av_find_input_format(cs.as_ptr()) })
                 .unwrap_or(ptr::null())
         } else {
@@ -749,7 +796,7 @@ impl AvFormatInput {
         let mut read_opaque: Option<InputAvioOpaque> = None;
         let seekable: bool;
 
-        let err = if let Some(file) = in_file {
+        let err = if let Some(file) = input.file {
             let io_buf = unsafe { ffi::av_malloc(AVIO_BUF_SIZE) as *mut u8 };
             if io_buf.is_null() {
                 unsafe { ffi::avformat_free_context(fmt) };
@@ -825,17 +872,9 @@ impl AvFormatInput {
             pb_guard = AvIoCtx::from_raw(pb);
 
             unsafe { ffi::avformat_open_input(&mut fmt, ptr::null(), ifmt, ptr::null_mut()) }
-        } else if job.input_mode == "range_url" || job.input_mode == "local_file" {
+        } else if !input.url.is_empty() {
             seekable = true;
-            if job.input_url.is_empty() {
-                unsafe { ffi::avformat_free_context(fmt) };
-                return Err(JobResult::error(
-                    "invalid_request",
-                    false,
-                    format!("{} requires non-empty input_url", job.input_mode),
-                ));
-            }
-            let url = match to_cstring(&job.input_url) {
+            let url = match to_cstring(input.url) {
                 Some(u) => u,
                 None => {
                     unsafe { ffi::avformat_free_context(fmt) };
@@ -847,7 +886,8 @@ impl AvFormatInput {
                 }
             };
             let mut opts = AvDict::new();
-            if job.input_mode == "range_url" {
+            let is_http = input.url.starts_with("http://") || input.url.starts_with("https://");
+            if is_http {
                 opts.set("protocol_whitelist", "http,https,tcp,tls");
                 opts.set("reconnect", "1");
                 opts.set("reconnect_streamed", "1");
@@ -864,10 +904,7 @@ impl AvFormatInput {
             return Err(JobResult::error(
                 "invalid_request",
                 false,
-                format!(
-                    "input_mode '{}' requires an attached 'in' fd",
-                    job.input_mode
-                ),
+                "input requires an attached 'in' fd or non-empty input_url",
             ));
         };
 

@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/platform/segcache"
 )
@@ -103,7 +104,8 @@ type streamEntry struct {
 type activeStream struct {
 	sessionID         int64
 	streamKey         streamIdentity
-	warmStreamKey     string // helper stream_key for warm CachedStreamSession affinity on release
+	warmStreamKey     string               // helper stream_key for warm CachedStreamSession affinity on release
+	seekHandoff       *gpupool.SeekHandoff // optional pinned warm helper reserved from preempted same-session stream
 	startSeg          int
 	jumpStart         bool // immutable after registration; only yield speculative work
 	burstClamped      bool // immutable after registration; rapid back-to-back seek clamped to 1 segment

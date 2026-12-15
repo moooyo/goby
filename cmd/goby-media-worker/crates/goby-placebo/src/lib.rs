@@ -18,8 +18,8 @@ pub use interop::{
     check_non_blank_luma, render_frame_auto, render_frame_with_overlays, strip_hdr_side_data,
 };
 pub use overlay::{
-    srt_or_vtt_to_ass, AssOverlayRenderer, BitmapOverlayCue, BitmapOverlayRectRef,
-    GpuBitmapOverlayCache, OverlayRect,
+    BitmapOverlayCue, BitmapOverlayRectRef, GpuBitmapOverlayCache, GpuMonoOverlayCache,
+    MonoOverlayRectRef, OverlayRect,
 };
 pub use pool::OutputSurfacePool;
 pub use probe::warmup_passes;
@@ -411,63 +411,6 @@ mod tests {
                 }
             }
             assert!(check_non_blank_luma(p010.as_ptr()));
-        }
-    }
-
-    #[test]
-    fn srt_and_vtt_conversion_produces_valid_ass_dialogues() {
-        let srt = "\u{feff}1\r\n00:00:01,250 --> 00:00:03,500\r\n<i>Hello</i> <b>World</b>\r\nSecond line\r\n\r\n2\r\n00:01:02,000 --> 00:01:05,100\r\nNext cue\r\n";
-        let ass = srt_or_vtt_to_ass(srt, 1280, 720);
-        assert!(ass.contains("[Script Info]"));
-        assert!(ass.contains("PlayResX: 1280"));
-        assert!(ass.contains("PlayResY: 720"));
-        assert!(ass.contains("Dialogue: 0,0:00:01.25,0:00:03.50,Default,,0,0,0,,{\\i1}Hello{\\i0} {\\b1}World{\\b0}\\NSecond line"));
-        assert!(ass.contains("Dialogue: 0,0:01:02.00,0:01:05.10,Default,,0,0,0,,Next cue"));
-
-        let vtt = "WEBVTT\n\nNOTE ignore me\n\n00:02.500 --> 00:04.750 align:middle\nWebVTT line\n";
-        let ass_vtt = srt_or_vtt_to_ass(vtt, 1920, 1080);
-        assert!(!ass_vtt.contains("ignore me"));
-        assert!(ass_vtt.contains("Dialogue: 0,0:00:02.50,0:00:04.75,Default,,0,0,0,,WebVTT line"));
-    }
-
-    #[test]
-    fn cpu_libass_renders_onto_yuv420p_frame_without_gpu() {
-        if !ffi::has_libass() {
-            return;
-        }
-        let ass_script = srt_or_vtt_to_ass(
-            "1\n00:00:01,000 --> 00:00:03,000\nHELLO GOBY\n",
-            320,
-            180,
-        );
-        let mut renderer =
-            AssOverlayRenderer::from_memory_cpu(ass_script.as_bytes(), "", 320, 180)
-                .expect("AssOverlayRenderer::from_memory_cpu");
-
-        unsafe {
-            let mut frame = goby_libav::AvFrame::alloc().expect("alloc yuv420p");
-            let fp = frame.as_mut_ptr();
-            (*fp).format = goby_libav::ffi::AV_PIX_FMT_YUV420P as i32;
-            (*fp).width = 320;
-            (*fp).height = 180;
-            assert!(goby_libav::ffi::av_frame_get_buffer(fp, 32) >= 0);
-
-            let ls = (*fp).linesize[0] as usize;
-            for r in 0..180usize {
-                std::slice::from_raw_parts_mut((*fp).data[0].add(r * ls), 320).fill(16);
-            }
-            // Inactive timestamp leaves frame untouched.
-            renderer
-                .render_onto_cpu_frame(100, fp)
-                .expect("render inactive timestamp");
-            // Active timestamp renders cleanly without requiring Vulkan pl_gpu.
-            renderer
-                .render_onto_cpu_frame(1500, fp)
-                .expect("render active timestamp");
-            assert!(
-                check_non_blank_luma(fp),
-                "expected libass CPU subtitle blend to paint non-blank luma pixels"
-            );
         }
     }
 }

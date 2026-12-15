@@ -1,7 +1,8 @@
 # syntax=docker/dockerfile:1.7
 # Hardened rootless multi-arch (amd64 + arm64) OCI image for the single-instance Goby server.
 # Bundles embedded web/player (/) and web/admin (/admin/) SPAs via -tags embed_ui,
-# alongside goby-media-worker (--profile gpu|cpu|font) and goby-search (Tantivy).
+# alongside goby-video-worker (GPU video CMAF), goby-cpu-worker (CPU audio/media/font jobs),
+# and goby-search (Tantivy).
 # Multi-target runtime:
 #   - runtime-slim (default `runtime`): lean image without Mesa/LLVM GPU drivers (~300 MB smaller),
 #     including `libvulkan1` (~150 KB loader) so NVIDIA container runtime
@@ -70,8 +71,9 @@ COPY cmd/goby-media-worker ./cmd/goby-media-worker
 COPY cmd/goby-search ./cmd/goby-search
 RUN mkdir -p /out \
     && (cd cmd/goby-media-worker \
-        && cargo build --release --locked --bin goby-media-worker \
-        && cp target/release/goby-media-worker /out/goby-media-worker) \
+        && cargo build --release --locked --bin goby-video-worker --bin goby-cpu-worker \
+        && cp target/release/goby-video-worker /out/goby-video-worker \
+        && cp target/release/goby-cpu-worker /out/goby-cpu-worker) \
     && (cd cmd/goby-search \
         && cargo build --release --locked \
         && cp target/release/goby-search /out/goby-search)
@@ -95,7 +97,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && install -d -o 10001 -g 10001 /var/cache/goby-gpu \
     && chown -R 10001:10001 /var/lib/goby /var/cache/goby
 COPY --from=builder /out/goby /usr/local/bin/goby
-COPY --from=helper-builder /out/goby-media-worker /usr/local/bin/goby-media-worker
+COPY --from=helper-builder /out/goby-video-worker /usr/local/bin/goby-video-worker
+COPY --from=helper-builder /out/goby-cpu-worker /usr/local/bin/goby-cpu-worker
 COPY --from=helper-builder /out/goby-search /usr/local/bin/goby-search
 ENV XDG_CACHE_HOME=/tmp
 USER 10001:10001

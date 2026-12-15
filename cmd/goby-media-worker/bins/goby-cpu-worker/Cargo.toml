@@ -1,0 +1,18 @@
+[package]
+name = "goby-cpu-worker"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "goby-cpu-worker"
+path = "src/main.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+goby-helper-wire.workspace = true
+goby-libav.workspace = true
+goby-audio.workspace = true
+goby-cpu-jobs.workspace = true
+goby-font-subset.workspace = true

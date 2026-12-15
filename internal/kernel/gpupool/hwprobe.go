@@ -18,15 +18,18 @@ type helperProbeOutput struct {
 	SoftwareEncoders []string `json:"software_encoders,omitempty"`
 }
 
-// ProbeHardwareWithHelper executes `goby-media-worker --probe-hw` to query live
-// libavcodec/libplacebo/libavutil software and hardware encode/decode/filter
-// capabilities directly in-process (zero CLI ffmpeg forks).
+// ProbeHardwareWithHelper executes `goby-video-worker --probe-hw` (falling back
+// to `goby-media-worker` when only a legacy single binary is present) to query
+// live libavcodec/libplacebo/libavutil capabilities directly in-process.
 func ProbeHardwareWithHelper(ctx context.Context, helperBin, backend, devicePath string) (hwspec.HardwareMatrix, []string) {
 	swOnly := hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware}
 	bin := strings.TrimSpace(helperBin)
 	if bin == "" {
-		if found, err := exec.LookPath("goby-media-worker"); err == nil {
-			bin = found
+		for _, candidate := range []string{"goby-video-worker", "goby-media-worker"} {
+			if found, err := exec.LookPath(candidate); err == nil {
+				bin = found
+				break
+			}
 		}
 	}
 	if bin == "" {

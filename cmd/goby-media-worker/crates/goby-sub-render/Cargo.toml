@@ -1,0 +1,8 @@
+[package]
+name = "goby-sub-render"
+version.workspace = true
+edition.workspace = true
+build = "build.rs"
+
+[dependencies]
+goby-libav = { path = "../goby-libav" }

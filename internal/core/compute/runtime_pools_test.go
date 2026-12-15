@@ -79,3 +79,44 @@ func TestBuildHelperPoolsAndRunnerInitializesThreeIsolatedPools(t *testing.T) {
 		t.Fatalf("HelperRuntime.Close: %v", err)
 	}
 }
+
+func TestResolveWorkerBinsAndBuildHelperPoolsWithSplitBinaries(t *testing.T) {
+	dir := t.TempDir()
+	videoBin := filepath.Join(dir, "goby-video-worker")
+	cpuBin := filepath.Join(dir, "goby-cpu-worker")
+	if err := os.WriteFile(videoBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cpuBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Passing goby-video-worker auto-discovers sibling goby-cpu-worker.
+	gotV, gotC := ResolveWorkerBins(videoBin)
+	if gotV != videoBin || gotC != cpuBin {
+		t.Fatalf("ResolveWorkerBins(%q) = (%q, %q), want (%q, %q)", videoBin, gotV, gotC, videoBin, cpuBin)
+	}
+	// Passing legacy goby-media-worker path in a dir containing split siblings auto-upgrades both.
+	legacyPath := filepath.Join(dir, "goby-media-worker")
+	gotV, gotC = ResolveWorkerBins(legacyPath)
+	if gotV != videoBin || gotC != cpuBin {
+		t.Fatalf("ResolveWorkerBins(%q) = (%q, %q), want (%q, %q)", legacyPath, gotV, gotC, videoBin, cpuBin)
+	}
+
+	sw := hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware}
+	rt := BuildHelperPoolsAndRunner(HelperRuntimeConfig{
+		NodeID:        "test-split-bins",
+		HelperBin:     videoBin,
+		LocalHardware: &sw,
+		GPUCacheDir:   filepath.Join(dir, "cache"),
+		WarmPoolSize:  2,
+	})
+	if rt.VideoWorkerBin != videoBin || rt.CPUWorkerBin != cpuBin {
+		t.Fatalf("resolved bins = (%q, %q), want (%q, %q)", rt.VideoWorkerBin, rt.CPUWorkerBin, videoBin, cpuBin)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := rt.Close(ctx); err != nil {
+		t.Fatalf("HelperRuntime.Close: %v", err)
+	}
+}

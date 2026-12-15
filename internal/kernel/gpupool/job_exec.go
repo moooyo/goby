@@ -41,21 +41,38 @@ func (p *Pool) RunJobWithArena(
 	arenaFile *os.File,
 	consumeOutput func(r io.Reader) (earlyStop bool, err error),
 ) error {
+	return p.RunJobWithArenaPinned(ctx, payload, input, arenaFile, nil, consumeOutput)
+}
+
+// RunJobWithArenaPinned executes one transcode job on a pre-warmed resident
+// helper subprocess. When handoff is non-nil, it takes direct ownership of the
+// pinned warm helper reserved from the preempted job for the same stream
+// without releasing/re-acquiring the pool slot (falling back transparently to
+// normal pool acquisition if the reserved helper retired).
+func (p *Pool) RunJobWithArenaPinned(
+	ctx context.Context,
+	payload helperwire.JobStartPayload,
+	input io.Reader,
+	arenaFile *os.File,
+	handoff *SeekHandoff,
+	consumeOutput func(r io.Reader) (earlyStop bool, err error),
+) error {
 	if consumeOutput == nil {
+		handoff.Cancel()
 		return errors.New("gpupool: consumeOutput callback is required")
 	}
 	if p.cfg.HelperBin == "" {
+		handoff.Cancel()
 		return fmt.Errorf("%w: helper disabled", ErrHelperUnavailable)
 	}
 	sel, needVulkanToneMap, supported := helperSupportsPipeline(payload, p.cfg.Hardware)
 	if !supported {
+		handoff.Cancel()
 		return JobError{Code: "unsupported", Message: "job unsupported by helper"}
 	}
 
 	var inFile *os.File
 	if f, ok := input.(*os.File); ok && f != nil && (payload.InputMode == "fd" || payload.InputMode == "local_file") {
-		// Pass caller-owned confined *os.File directly via SCM_RIGHTS without
-		// spawning an input pipe or reopening by path (eliminates symlink TOCTOU).
 		inFile = f
 		input = nil
 	} else if payload.InputMode == "local_file" && input == nil && payload.InputURL != "" {
@@ -75,6 +92,7 @@ func (p *Pool) RunJobWithArena(
 		inFile,
 		input,
 		arenaFile,
+		handoff,
 		true,
 		consumeOutput,
 		func(ready *helperwire.ReadyPayload) bool {
@@ -97,7 +115,7 @@ func (p *Pool) RunJobWithFDs(
 	wantOutput bool,
 	consumeOutput func(io.Reader) (bool, error),
 ) (json.RawMessage, error) {
-	return p.runJobWithFDs(ctx, kind, spec, inFile, input, nil, wantOutput, consumeOutput, nil)
+	return p.runJobWithFDs(ctx, kind, spec, inFile, input, nil, nil, wantOutput, consumeOutput, nil)
 }
 
 type jobPipes struct {
@@ -182,6 +200,7 @@ func (p *Pool) runJobWithFDs(
 	inFile *os.File,
 	input io.Reader,
 	arenaFile *os.File,
+	handoff *SeekHandoff,
 	wantOutput bool,
 	consumeOutput func(io.Reader) (bool, error),
 	validateReady func(*helperwire.ReadyPayload) bool,
@@ -190,20 +209,32 @@ func (p *Pool) runJobWithFDs(
 		ctx = context.Background()
 	}
 	if wantOutput && consumeOutput == nil {
+		handoff.Cancel()
 		return nil, errors.New("gpupool: consumeOutput callback is required when wantOutput is true")
 	}
 	if p.cfg.HelperBin == "" {
+		handoff.Cancel()
 		return nil, fmt.Errorf("%w: helper disabled", ErrHelperUnavailable)
 	}
 
 	specJSON, err := marshalJobSpec(spec)
 	if err != nil {
+		handoff.Cancel()
 		return nil, err
 	}
 
-	h, err := p.acquireHelperForStream(ctx, extractStreamKeyFromSpec(spec))
-	if err != nil {
-		return nil, err
+	var h *warmHelper
+	if handoff != nil {
+		h = handoff.take(ctx)
+		if h == nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+	}
+	if h == nil {
+		h, err = p.acquireHelperForStream(ctx, extractStreamKeyFromSpec(spec))
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	// Guard against helpers that exited while sitting idle in the pool.

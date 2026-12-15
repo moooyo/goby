@@ -100,7 +100,14 @@ func runRustMediaJobsMockHelper() int {
 		HWBackend:     "software",
 		HWContextWarm: true,
 		LibavVersion:  "rust-media-jobs-mock/1.0",
-		SupportedJobs: []string{helperwire.JobKindExtractSubs, helperwire.JobKindBuildBIF, helperwire.JobKindDetectMarkers},
+		SupportedJobs: []string{
+			helperwire.JobKindExtractSubs,
+			helperwire.JobKindBuildBIF,
+			helperwire.JobKindAnalyzeVideo,
+			helperwire.JobKindDetectMarkers,
+			helperwire.JobKindResizeImage,
+			helperwire.JobKindSubsetFont,
+		},
 	}); err != nil {
 		return 7
 	}
@@ -158,7 +165,7 @@ func runRustMediaJobsMockHelper() int {
 			}
 			_ = json.Unmarshal(msg.Spec, &inputMeta)
 
-			if (inFD == nil && inputMeta.InputURL == "") || (msg.Kind != helperwire.JobKindDetectMarkers && outFD == nil) {
+			if (inFD == nil && inputMeta.InputURL == "") || (msg.Kind != helperwire.JobKindDetectMarkers && msg.Kind != helperwire.JobKindAnalyzeVideo && outFD == nil) {
 				closeAll()
 				_ = conn.Send(helperwire.Message{
 					Op:      helperwire.OpErr,
@@ -272,6 +279,65 @@ func runRustMediaJobsMockHelper() int {
 					ID:     msg.ID,
 					JobID:  spec.JobID,
 					Frames: int64(len(fakeFrames)),
+				})
+
+			case helperwire.JobKindAnalyzeVideo:
+				var spec media.RustAnalyzeVideoSpec
+				if err := json.Unmarshal(msg.Spec, &spec); err != nil {
+					closeAll()
+					_ = conn.Send(helperwire.Message{
+						Op:      helperwire.OpErr,
+						ID:      msg.ID,
+						Code:    "invalid_request",
+						Message: err.Error(),
+					})
+					continue
+				}
+				bifFrames := 0
+				if spec.GenerateBIF && outFD != nil {
+					fakeFrames := [][]byte{
+						{0xFF, 0xD8, 0xFF, 0xE0, byte(spec.Width & 0xFF), 0xFF, 0xD9},
+						{0xFF, 0xD8, 0xFF, 0xE0, byte(len(inPayload) & 0xFF), 0xFF, 0xD9},
+					}
+					bifFrames = len(fakeFrames)
+					_ = bif.Encode(outFD, uint32(spec.IntervalMS), fakeFrames)
+				}
+				closeAll()
+				resBytes, _ := json.Marshal(media.RustAnalyzeVideoOutput{
+					BIFFrames:     bifFrames,
+					BIFIntervalMS: uint32(spec.IntervalMS),
+					Markers: []media.DetectedMarker{
+						{Kind: "intro", StartMS: 60_000, EndMS: 145_000, Title: "Intro", Confidence: 0.92},
+						{Kind: "credits", StartMS: 1_320_000, EndMS: 1_440_000, Title: "Credits", Confidence: 0.88},
+					},
+					FramesScanned: 48,
+					DurationMS:    1_440_000,
+				})
+				_ = conn.Send(helperwire.Message{
+					Op:     helperwire.OpDone,
+					ID:     msg.ID,
+					JobID:  spec.JobID,
+					Frames: 48,
+					Result: resBytes,
+				})
+
+			case helperwire.JobKindResizeImage:
+				_, _ = outFD.Write(append([]byte("RESIZED:"), inPayload...))
+				closeAll()
+				_ = conn.Send(helperwire.Message{
+					Op:     helperwire.OpDone,
+					ID:     msg.ID,
+					Frames: 1,
+				})
+
+			case helperwire.JobKindSubsetFont:
+				_, _ = outFD.Write(append([]byte("SUBSET:"), inPayload...))
+				closeAll()
+				_ = conn.Send(helperwire.Message{
+					Op:     helperwire.OpDone,
+					ID:     msg.ID,
+					Frames: 1,
+					Result: json.RawMessage(`{"content_type":"font/woff2"}`),
 				})
 
 			case helperwire.JobKindDetectMarkers:
@@ -500,5 +566,67 @@ func TestRustDetectMarkers_EndToEnd(t *testing.T) {
 	}
 	if markers[1].Kind != "credits" || markers[1].StartMS != 1_320_000 || markers[1].EndMS != 1_440_000 {
 		t.Fatalf("unexpected credits marker: %+v", markers[1])
+	}
+}
+
+func TestRustAnalyzeVideoAndSCMRightsFileJobs_EndToEnd(t *testing.T) {
+	pool := startMockRustMediaPool(t)
+	rootDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(rootDir, "ep01.mkv"), []byte("FAKE-EPISODE"), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	backend, err := storage.NewPOSIXBackend(rootDir)
+	if err != nil {
+		t.Fatalf("NewPOSIXBackend: %v", err)
+	}
+	defer backend.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	bifRaw, out, err := media.RunAnalyzeVideo(ctx, pool, backend, "ep01.mkv", 10_000, 320, 1_440_000, true, true)
+	if err != nil {
+		t.Fatalf("RunAnalyzeVideo: %v", err)
+	}
+	if len(bifRaw) == 0 || out.BIFFrames != 2 {
+		t.Fatalf("unexpected BIF result: bytes=%d frames=%d", len(bifRaw), out.BIFFrames)
+	}
+	if len(out.Markers) != 2 || out.Markers[0].Kind != "intro" || out.Markers[1].Kind != "credits" {
+		t.Fatalf("unexpected markers from analyze_video: %+v", out.Markers)
+	}
+
+	// Verify SCM_RIGHTS file FD passing for ResizeImageFile and SubsetFontFile.
+	imgPath := filepath.Join(rootDir, "poster.jpg")
+	if err := os.WriteFile(imgPath, []byte("IMG-BYTES"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	imgF, err := os.Open(imgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer imgF.Close()
+	resized, ct, err := media.ResizeImageFile(ctx, pool, imgF, 320, 0, 85, "webp")
+	if err != nil {
+		t.Fatalf("ResizeImageFile: %v", err)
+	}
+	if string(resized) != "RESIZED:IMG-BYTES" || ct != "image/webp" {
+		t.Fatalf("ResizeImageFile = (%q, %q)", string(resized), ct)
+	}
+
+	fontPath := filepath.Join(rootDir, "sub.ttf")
+	if err := os.WriteFile(fontPath, []byte("TTF-BYTES"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fontF, err := os.Open(fontPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fontF.Close()
+	subset, fct, err := media.SubsetFontFile(ctx, pool, fontF, 0, []uint32{65, 66}, "woff2")
+	if err != nil {
+		t.Fatalf("SubsetFontFile: %v", err)
+	}
+	if string(subset) != "SUBSET:TTF-BYTES" || fct != "font/woff2" {
+		t.Fatalf("SubsetFontFile = (%q, %q)", string(subset), fct)
 	}
 }

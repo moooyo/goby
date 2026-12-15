@@ -62,6 +62,7 @@ const (
 	JobKindProbe         = "probe"
 	JobKindExtractSubs   = "extract_subs"
 	JobKindBuildBIF      = "build_bif"
+	JobKindAnalyzeVideo  = "analyze_video"
 	JobKindResizeImage   = "resize_image"
 	JobKindDetectMarkers = "detect_markers"
 	JobKindSubsetFont    = "subset_font"
@@ -96,9 +97,10 @@ type Message struct {
 	Result json.RawMessage `json:"result,omitempty"`
 
 	// Hello / Ready shared fields
-	HWBackend string `json:"hw_backend,omitempty"`
-	HWDevice  string `json:"hw_device,omitempty"`
-	CacheDir  string `json:"cache_dir,omitempty"`
+	HWBackend         string `json:"hw_backend,omitempty"`
+	HWDevice          string `json:"hw_device,omitempty"`
+	CacheDir          string `json:"cache_dir,omitempty"`
+	MaxConcurrentJobs int    `json:"max_concurrent_jobs,omitempty"`
 
 	// Ready fields
 	PID           int      `json:"pid,omitempty"`
@@ -117,13 +119,14 @@ type Message struct {
 
 // ReadyPayload is emitted by the helper once its persistent GPU/libav context is warm.
 type ReadyPayload struct {
-	Op            string   `json:"op,omitempty"`
-	PID           int      `json:"pid"`
-	HWBackend     string   `json:"hw_backend"`
-	HWDevice      string   `json:"hw_device,omitempty"`
-	HWContextWarm bool     `json:"hw_context_warm"`
-	LibavVersion  string   `json:"libav_version,omitempty"`
-	SupportedJobs []string `json:"supported_jobs,omitempty"`
+	Op                string   `json:"op,omitempty"`
+	PID               int      `json:"pid"`
+	HWBackend         string   `json:"hw_backend"`
+	HWDevice          string   `json:"hw_device,omitempty"`
+	HWContextWarm     bool     `json:"hw_context_warm"`
+	LibavVersion      string   `json:"libav_version,omitempty"`
+	SupportedJobs     []string `json:"supported_jobs,omitempty"`
+	MaxConcurrentJobs int      `json:"max_concurrent_jobs,omitempty"`
 }
 
 // SegmentWindow describes one variable-duration target segment boundary [StartMS, EndMS)
@@ -193,13 +196,14 @@ const (
 // ReadyPayload extracts a ReadyPayload view from a ready Message.
 func (m Message) ReadyPayload() ReadyPayload {
 	return ReadyPayload{
-		Op:            m.Op,
-		PID:           m.PID,
-		HWBackend:     m.HWBackend,
-		HWDevice:      m.HWDevice,
-		HWContextWarm: m.HWContextWarm,
-		LibavVersion:  m.LibavVersion,
-		SupportedJobs: append([]string(nil), m.SupportedJobs...),
+		Op:                m.Op,
+		PID:               m.PID,
+		HWBackend:         m.HWBackend,
+		HWDevice:          m.HWDevice,
+		HWContextWarm:     m.HWContextWarm,
+		LibavVersion:      m.LibavVersion,
+		SupportedJobs:     append([]string(nil), m.SupportedJobs...),
+		MaxConcurrentJobs: m.MaxConcurrentJobs,
 	}
 }
 

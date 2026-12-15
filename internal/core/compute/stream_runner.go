@@ -7,14 +7,31 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/kernel/cmaf/hls"
+	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/platform/segcache"
 )
 
 type batchModeContextKey struct{}
+type seekHandoffContextKey struct{}
 
 func withBatchModeRecorder(ctx context.Context, rec *atomic.Int32) context.Context {
 	return context.WithValue(ctx, batchModeContextKey{}, rec)
+}
+
+func withSeekHandoff(ctx context.Context, h *gpupool.SeekHandoff) context.Context {
+	if h == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, seekHandoffContextKey{}, h)
+}
+
+func seekHandoffFromContext(ctx context.Context) *gpupool.SeekHandoff {
+	if ctx == nil {
+		return nil
+	}
+	h, _ := ctx.Value(seekHandoffContextKey{}).(*gpupool.SeekHandoff)
+	return h
 }
 
 func setActiveBatchSize(ctx context.Context, batchSize int) {
@@ -128,7 +145,10 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 	if b := s.effectiveBatchSize(req); b > 0 {
 		st.batchSize.Store(int32(b))
 	}
-	runCtx := withBatchModeRecorder(st.ctx, &st.batchSize)
+	handoff := st.seekHandoff
+	st.seekHandoff = nil
+	defer handoff.Cancel()
+	runCtx := withSeekHandoff(withBatchModeRecorder(st.ctx, &st.batchSize), handoff)
 
 	recordedBatch := false
 	emitArenaPart := func(segIdx int, part StreamPart, isFinal bool) error {

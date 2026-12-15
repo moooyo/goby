@@ -78,8 +78,11 @@ func WarmupGPUCaches(ctx context.Context, helperBin string, hw hwspec.HardwareMa
 
 	bin := strings.TrimSpace(helperBin)
 	if bin == "" {
-		if found, lookErr := exec.LookPath("goby-media-worker"); lookErr == nil {
-			bin = found
+		for _, candidate := range []string{"goby-video-worker", "goby-media-worker"} {
+			if found, lookErr := exec.LookPath(candidate); lookErr == nil {
+				bin = found
+				break
+			}
 		}
 	}
 	if bin == "" {

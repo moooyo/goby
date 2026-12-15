@@ -23,7 +23,7 @@ services:
     environment:
       GOBY_HW_BACKEND: vaapi
       GOBY_HW_DEVICE: "${GOBY_HW_DEVICE:-/dev/dri/renderD128}"
-      GOBY_MEDIA_WORKER_BIN: /usr/local/bin/goby-media-worker
+      GOBY_MEDIA_WORKER_BIN: /usr/local/bin/goby-video-worker
       GOBY_GPU_CACHE_DIR: /var/cache/goby-gpu
       GOBY_MAX_JOBS_PER_HELPER: "${GOBY_MAX_JOBS_PER_HELPER:-256}"
       LIBVA_DRIVER_NAME: "${GOBY_LIBVA_DRIVER:-radeonsi}"

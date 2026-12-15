@@ -17,6 +17,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
+	"github.com/moooyo/goby/internal/kernel/probe"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
@@ -94,11 +95,38 @@ type DetectedMarker struct {
 	Confidence float32 `json:"confidence"`
 }
 
-// RustDetectMarkersOutput mirrors cmd/goby-media-worker/src/markers.rs DetectMarkersOutput.
+// RustDetectMarkersOutput mirrors cmd/goby-media-worker/crates/goby-cpu-jobs/src/detect_markers.rs DetectMarkersOutput.
 type RustDetectMarkersOutput struct {
 	Markers       []DetectedMarker `json:"markers"`
 	FramesScanned int              `json:"frames_scanned"`
 	DurationMS    int64            `json:"duration_ms"`
+}
+
+// RustAnalyzeVideoSpec mirrors cmd/goby-media-worker/crates/goby-cpu-jobs/src/analyze_video.rs AnalyzeVideoSpec.
+type RustAnalyzeVideoSpec struct {
+	JobID              string  `json:"job_id"`
+	InputMode          string  `json:"input_mode,omitempty"`
+	InputURL           string  `json:"input_url,omitempty"`
+	InputFormat        string  `json:"input_format,omitempty"`
+	DurationMS         int64   `json:"duration_ms,omitempty"`
+	GenerateBIF        bool    `json:"generate_bif"`
+	IntervalMS         int64   `json:"interval_ms,omitempty"`
+	Width              int     `json:"width,omitempty"`
+	MaxFrames          int     `json:"max_frames,omitempty"`
+	DetectMarkers      bool    `json:"detect_markers"`
+	MinMediaDurationMS int64   `json:"min_media_duration_ms,omitempty"`
+	IntroMaxMS         int64   `json:"intro_max_ms,omitempty"`
+	BlackLumaThreshold float32 `json:"black_luma_threshold,omitempty"`
+}
+
+// RustAnalyzeVideoOutput mirrors cmd/goby-media-worker/crates/goby-cpu-jobs/src/analyze_video.rs AnalyzeVideoOutput.
+type RustAnalyzeVideoOutput struct {
+	BIFFrames     int                  `json:"bif_frames"`
+	BIFIntervalMS uint32               `json:"bif_interval_ms"`
+	Markers       []DetectedMarker     `json:"markers"`
+	Chapters      []probe.ChapterFacts `json:"chapters"`
+	FramesScanned int                  `json:"frames_scanned"`
+	DurationMS    int64                `json:"duration_ms"`
 }
 
 // ParseExtractedSubStream decodes the binary record stream produced by
@@ -441,6 +469,96 @@ func RunDetectMarkers(
 	return parsed.Markers, nil
 }
 
+// RunAnalyzeVideo dispatches a fused single-pass analyze_video job to the warm
+// Rust CPU helper pool, generating a validated BIF v0 archive (when wantBIF is
+// true) AND detecting intro/credits markers (when wantMarkers is true) plus
+// extracting container chapters and duration in a single container open &
+// keyframe decode pass.
+func RunAnalyzeVideo(
+	ctx context.Context,
+	pool *gpupool.Pool,
+	backend storage.Backend,
+	relPath string,
+	intervalMS int64,
+	width int,
+	durationMS int64,
+	wantBIF bool,
+	wantMarkers bool,
+) ([]byte, RustAnalyzeVideoOutput, error) {
+	if pool == nil || !pool.Enabled() {
+		return nil, RustAnalyzeVideoOutput{}, fmt.Errorf("%w: background helper pool disabled", gpupool.ErrHelperUnavailable)
+	}
+	if intervalMS <= 0 {
+		intervalMS = DefaultRustBIFIntervalMS
+	}
+	if width <= 0 {
+		width = DefaultRustBIFWidth
+	}
+
+	inFile, rangeURL, cleanup, err := openRustMediaJobInput(ctx, backend, relPath)
+	if err != nil {
+		return nil, RustAnalyzeVideoOutput{}, err
+	}
+	defer cleanup()
+
+	spec := RustAnalyzeVideoSpec{
+		JobID:         fmt.Sprintf("analyze-%d", rustMediaJobSeq.Add(1)),
+		DurationMS:    durationMS,
+		GenerateBIF:   wantBIF,
+		IntervalMS:    intervalMS,
+		Width:         width,
+		MaxFrames:     DefaultRustBIFMaxFrames,
+		DetectMarkers: wantMarkers,
+	}
+	if inFile == nil && rangeURL != "" {
+		spec.InputMode = "range_url"
+		spec.InputURL = rangeURL
+	}
+
+	var rawBIF []byte
+	var consumeFn func(io.Reader) (bool, error)
+	if wantBIF {
+		consumeFn = func(r io.Reader) (bool, error) {
+			data, rerr := io.ReadAll(io.LimitReader(r, bif.MaxArchiveBytes+1))
+			if rerr != nil {
+				return false, rerr
+			}
+			if len(data) > bif.MaxArchiveBytes {
+				return false, fmt.Errorf("rust_media_jobs: BIF archive exceeds %d bytes", bif.MaxArchiveBytes)
+			}
+			rawBIF = data
+			return false, nil
+		}
+	}
+
+	rawRes, err := pool.RunJobWithFDs(
+		ctx,
+		helperwire.JobKindAnalyzeVideo,
+		spec,
+		inFile,
+		nil,
+		wantBIF,
+		consumeFn,
+	)
+	if err != nil {
+		return nil, RustAnalyzeVideoOutput{}, err
+	}
+
+	if wantBIF && len(rawBIF) > 0 {
+		if _, err := bif.Validate(rawBIF); err != nil {
+			return nil, RustAnalyzeVideoOutput{}, fmt.Errorf("rust_media_jobs: invalid BIF archive from analyze_video: %w", err)
+		}
+	}
+
+	var out RustAnalyzeVideoOutput
+	if len(rawRes) > 0 {
+		if err := json.Unmarshal(rawRes, &out); err != nil {
+			return nil, RustAnalyzeVideoOutput{}, fmt.Errorf("rust_media_jobs: decode analyze_video output: %w", err)
+		}
+	}
+	return rawBIF, out, nil
+}
+
 // PureGoMediaIndexBuilder implements MediaIndexBuilder and DirectMediaIndexBuilder
 // using pure-Go on-demand MP4 moov / MKV Cues indexing with zero subprocess IPC.
 type PureGoMediaIndexBuilder struct{}
@@ -498,11 +616,37 @@ func BuildDirectMediaIndexPureGo(
 }
 
 // ResizeImage dispatches an image resize/transcode job to the resident Rust
-// background helper pool and returns the encoded image bytes and MIME type.
+// CPU helper pool using a streaming pipe for in-memory src bytes.
 func ResizeImage(
 	ctx context.Context,
 	pool *gpupool.Pool,
 	src []byte,
+	width, height, quality int,
+	format string,
+) ([]byte, string, error) {
+	return resizeImageWithInput(ctx, pool, nil, bytes.NewReader(src), width, height, quality, format)
+}
+
+// ResizeImageFile dispatches an image resize/transcode job passing an open
+// read-only *os.File directly via SCM_RIGHTS (zero pipe copy) to goby-cpu-worker.
+func ResizeImageFile(
+	ctx context.Context,
+	pool *gpupool.Pool,
+	inFile *os.File,
+	width, height, quality int,
+	format string,
+) ([]byte, string, error) {
+	if inFile == nil {
+		return nil, "", errors.New("rust_media_jobs: nil image input file")
+	}
+	return resizeImageWithInput(ctx, pool, inFile, nil, width, height, quality, format)
+}
+
+func resizeImageWithInput(
+	ctx context.Context,
+	pool *gpupool.Pool,
+	inFile *os.File,
+	input io.Reader,
 	width, height, quality int,
 	format string,
 ) ([]byte, string, error) {
@@ -516,7 +660,7 @@ func ResizeImage(
 		"target_height": height,
 		"quality":       quality,
 		"output_format": format,
-	}, nil, bytes.NewReader(src), true, func(r io.Reader) (bool, error) {
+	}, inFile, input, true, func(r io.Reader) (bool, error) {
 		_, cerr := io.Copy(&out, r)
 		return false, cerr
 	})
@@ -534,11 +678,39 @@ func ResizeImage(
 }
 
 // SubsetFont dispatches a font subsetting + optional WOFF2 encoding job to the
-// resident Rust background helper pool.
+// resident Rust CPU helper pool using a streaming pipe for in-memory src bytes.
 func SubsetFont(
 	ctx context.Context,
 	pool *gpupool.Pool,
 	src []byte,
+	faceIndex uint32,
+	codepoints []uint32,
+	outputFormat string,
+) ([]byte, string, error) {
+	return subsetFontWithInput(ctx, pool, nil, bytes.NewReader(src), faceIndex, codepoints, outputFormat)
+}
+
+// SubsetFontFile dispatches a font subsetting job passing an open read-only
+// *os.File directly via SCM_RIGHTS (zero pipe copy) to goby-cpu-worker.
+func SubsetFontFile(
+	ctx context.Context,
+	pool *gpupool.Pool,
+	inFile *os.File,
+	faceIndex uint32,
+	codepoints []uint32,
+	outputFormat string,
+) ([]byte, string, error) {
+	if inFile == nil {
+		return nil, "", errors.New("rust_media_jobs: nil font input file")
+	}
+	return subsetFontWithInput(ctx, pool, inFile, nil, faceIndex, codepoints, outputFormat)
+}
+
+func subsetFontWithInput(
+	ctx context.Context,
+	pool *gpupool.Pool,
+	inFile *os.File,
+	input io.Reader,
 	faceIndex uint32,
 	codepoints []uint32,
 	outputFormat string,
@@ -552,7 +724,7 @@ func SubsetFont(
 		"face_index":    faceIndex,
 		"codepoints":    codepoints,
 		"output_format": outputFormat,
-	}, nil, bytes.NewReader(src), true, func(r io.Reader) (bool, error) {
+	}, inFile, input, true, func(r io.Reader) (bool, error) {
 		_, cerr := io.Copy(&out, r)
 		return false, cerr
 	})

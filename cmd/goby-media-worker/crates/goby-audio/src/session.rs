@@ -1,49 +1,10 @@
 use std::cell::RefCell;
 use std::ffi::c_int;
 use std::fs::File;
-use std::os::unix::fs::MetadataExt;
 use std::time::{Duration, Instant};
 
 use goby_helper_wire::JobStartPayload;
-use goby_libav::{AvCodecCtx, AvFormatInput};
-
-/// File identity fingerprint so a cached `AvFormatInput` is automatically
-/// invalidated if the underlying local media file is replaced or modified.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FileIdentity {
-    pub dev: u64,
-    pub ino: u64,
-    pub size: u64,
-    pub mtime_sec: i64,
-    pub mtime_nsec: i64,
-}
-
-impl FileIdentity {
-    pub fn from_file(f: &File) -> Option<Self> {
-        let meta = f.metadata().ok()?;
-        Some(Self {
-            dev: meta.dev(),
-            ino: meta.ino(),
-            size: meta.len(),
-            mtime_sec: meta.mtime(),
-            mtime_nsec: meta.mtime_nsec(),
-        })
-    }
-
-    pub fn from_path(path: &str) -> Option<Self> {
-        if path.is_empty() {
-            return None;
-        }
-        let meta = std::fs::metadata(path).ok()?;
-        Some(Self {
-            dev: meta.dev(),
-            ino: meta.ino(),
-            size: meta.len(),
-            mtime_sec: meta.mtime(),
-            mtime_nsec: meta.mtime_nsec(),
-        })
-    }
-}
+use goby_libav::{AvCodecCtx, AvFormatInput, FileIdentity};
 
 /// Exact matching key for a resident `CachedAudioSession` reused across
 /// consecutive seekable `audio_cmaf` windows/seeks for the same stream.
@@ -111,7 +72,7 @@ impl CachedAudioSession {
 }
 
 /// Single-threaded cache for one warm `CachedAudioSession` (`1 Process = 1 Session`),
-/// decoupled from GPU device state so `goby-cpu-helper` can reuse audio demuxers
+/// decoupled from GPU device state so `goby-cpu-worker` can reuse audio demuxers
 /// and decoders without linking any GPU or video code.
 pub struct AudioSessionCache {
     slot: RefCell<Option<CachedAudioSession>>,
