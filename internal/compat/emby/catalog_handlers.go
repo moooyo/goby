@@ -347,71 +347,6 @@ func buildLongTailFilter(
 	return lt
 }
 
-func (a *Adapter) browseLibraryFiltered(
-	ctx context.Context,
-	access catalog.UserAccess,
-	libraryID int64,
-	kinds []catalog.ItemKind,
-	f itemListFilter,
-	sortBy catalog.SortField,
-	desc bool,
-	startIndex, limit int,
-) ([]catalog.ItemSummary, int, error) {
-	singleKind := singleItemKind(kinds)
-	var (
-		paged   []catalog.ItemSummary
-		total   int
-		pending []catalog.ItemSummary
-	)
-	if limit > 0 {
-		paged = make([]catalog.ItemSummary, 0, min(limit, embyBrowseChunkSize))
-	}
-	summaryFilter := f
-	summaryFilter.genres = nil
-	collect := func(items []catalog.ItemSummary) {
-		for _, it := range items {
-			if total >= startIndex && len(paged) < limit {
-				paged = append(paged, it)
-			}
-			total++
-		}
-	}
-	flushPending := func() {
-		if len(pending) == 0 {
-			return
-		}
-		collect(a.filterByGenresBatch(ctx, access, pending, f.genres))
-		pending = pending[:0]
-	}
-	for offset := 0; ; offset += embyBrowseChunkSize {
-		chunk, libTotal, err := a.catalog.BrowseLibrary(ctx, access, libraryID, singleKind, sortBy, desc, offset, embyBrowseChunkSize)
-		if err != nil {
-			return nil, 0, err
-		}
-		if len(chunk) == 0 {
-			break
-		}
-		filtered := chunk
-		if len(kinds) > 1 {
-			filtered = filterSummaries(filtered, 0, kinds)
-		}
-		filtered = a.applyItemListFilter(ctx, access, filtered, summaryFilter)
-		if len(f.genres) > 0 {
-			pending = append(pending, filtered...)
-			if len(pending) >= embyBrowseChunkSize {
-				flushPending()
-			}
-		} else {
-			collect(filtered)
-		}
-		if offset+len(chunk) >= libTotal {
-			break
-		}
-	}
-	flushPending()
-	return paged, total, nil
-}
-
 // GET /emby/Users/{userId}/Items (and GET /emby/Items)
 func (a *Adapter) handleUserItems(w http.ResponseWriter, r *http.Request) {
 	_, access, ok := a.requireCatalogAccess(w, r, pathOrQueryUserID(r))
@@ -526,21 +461,12 @@ func (a *Adapter) handleUserItems(w http.ResponseWriter, r *http.Request) {
 			writeCatalogError(w, catalog.ErrForbidden)
 			return
 		}
-		if a.catalog.SupportsLongTail() {
-			items, total, err := a.catalog.QueryLongTail(r.Context(), access, buildLongTailFilter(parentID, kinds, listFilter, sortBy, desc, startIndex, limit))
-			if err != nil {
-				writeCatalogError(w, err)
-				return
-			}
-			a.writePagedItems(w, r, access, items, total, startIndex, fields)
-			return
-		}
-		paged, total, err := a.browseLibraryFiltered(r.Context(), access, parentID, kinds, listFilter, sortBy, desc, startIndex, limit)
+		items, total, err := a.catalog.QueryLongTail(r.Context(), access, buildLongTailFilter(parentID, kinds, listFilter, sortBy, desc, startIndex, limit))
 		if err != nil {
 			writeCatalogError(w, err)
 			return
 		}
-		a.writePagedItems(w, r, access, paged, total, startIndex, fields)
+		a.writePagedItems(w, r, access, items, total, startIndex, fields)
 		return
 	}
 
@@ -558,39 +484,12 @@ func (a *Adapter) handleUserItems(w http.ResponseWriter, r *http.Request) {
 		a.writePagedItems(w, r, access, items, total, startIndex, fields)
 		return
 	}
-	if a.catalog.SupportsLongTail() {
-		items, total, err := a.catalog.QueryLongTail(r.Context(), access, buildLongTailFilter(0, kinds, listFilter, sortBy, desc, startIndex, limit))
-		if err != nil {
-			writeCatalogError(w, err)
-			return
-		}
-		a.writePagedItems(w, r, access, items, total, startIndex, fields)
-		return
-	}
-	views, err := a.catalog.ListLibraries(r.Context(), access)
+	items, total, err := a.catalog.QueryLongTail(r.Context(), access, buildLongTailFilter(0, kinds, listFilter, sortBy, desc, startIndex, limit))
 	if err != nil {
 		writeCatalogError(w, err)
 		return
 	}
-	singleKind := singleItemKind(kinds)
-	var merged []catalog.ItemSummary
-	for _, view := range views {
-		for offset := 0; ; offset += embyBrowseChunkSize {
-			chunk, libTotal, err := a.catalog.BrowseLibrary(r.Context(), access, view.ID, singleKind, sortBy, desc, offset, embyBrowseChunkSize)
-			if err != nil || len(chunk) == 0 {
-				break
-			}
-			if len(kinds) > 1 {
-				chunk = filterSummaries(chunk, 0, kinds)
-			}
-			merged = append(merged, a.applyItemListFilter(r.Context(), access, chunk, listFilter)...)
-			if offset+len(chunk) >= libTotal {
-				break
-			}
-		}
-	}
-	sortItemSummaries(merged, sortBy, desc)
-	a.writeSlicedItems(w, r, access, merged, startIndex, limit, fields)
+	a.writePagedItems(w, r, access, items, total, startIndex, fields)
 }
 
 // GET /emby/Users/{userId}/Items/{itemId}

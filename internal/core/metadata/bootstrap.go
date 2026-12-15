@@ -15,29 +15,28 @@ type DefaultRegistryConfig struct {
 	MetadataProviders string
 }
 
-// ProviderRegistry holds pre-constructed metadata scrapers and external HTTP
+// ProviderRegistry holds pre-constructed built-in and external HTTP metadata
 // providers ready to attach to a metadata.Service.
 type ProviderRegistry struct {
-	Scrapers  []Scraper
 	Providers []MetadataProvider
 }
 
-// NewDefaultRegistry parses and constructs the configured built-in scrapers and
-// external HTTP metadata providers.
+// NewDefaultRegistry parses and constructs the configured built-in and external
+// HTTP metadata providers.
 func NewDefaultRegistry(cfg DefaultRegistryConfig) (*ProviderRegistry, error) {
 	reg := &ProviderRegistry{}
 
 	if strings.TrimSpace(cfg.TMDBAPIKey) != "" {
-		tmdbScraper, err := NewTMDBScraper(TMDBConfig{
+		tmdbProvider, err := NewTMDBScraper(TMDBConfig{
 			APIKey:       cfg.TMDBAPIKey,
 			Language:     cfg.TMDBLanguage,
 			BaseURL:      cfg.TMDBBaseURL,
 			ImageBaseURL: cfg.TMDBImageBaseURL,
 		})
 		if err != nil {
-			return nil, fmt.Errorf("init tmdb scraper: %w", err)
+			return nil, fmt.Errorf("init tmdb provider: %w", err)
 		}
-		reg.Scrapers = append(reg.Scrapers, tmdbScraper)
+		reg.Providers = append(reg.Providers, tmdbProvider)
 	}
 
 	if strings.TrimSpace(cfg.MetadataProviders) != "" {
@@ -57,15 +56,10 @@ func NewDefaultRegistry(cfg DefaultRegistryConfig) (*ProviderRegistry, error) {
 	return reg, nil
 }
 
-// Register attaches all configured scrapers and providers to svc.
+// Register attaches all configured providers to svc.
 func (r *ProviderRegistry) Register(svc *Service) error {
 	if r == nil || svc == nil {
 		return nil
-	}
-	for _, sc := range r.Scrapers {
-		if err := svc.RegisterScraper(sc); err != nil {
-			return fmt.Errorf("register metadata scraper %q: %w", sc.Name(), err)
-		}
 	}
 	for _, p := range r.Providers {
 		if err := svc.RegisterProvider(p); err != nil {

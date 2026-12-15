@@ -1,11 +1,11 @@
-import {
-  BITRATE_PRESETS_MBPS,
-  formatBitrate,
-  mbpsInputToBps,
-  PARENTAL_RATING_PRESETS,
-} from '../../api/adminClient';
 import type { LibrarySummary } from '../../api/adminClient';
 import type { LibraryAccessMode } from '../../lib/adminHelpers';
+import { formatBitrate } from '../../lib/format';
+import {
+  BITRATE_PRESETS_MBPS,
+  mbpsInputToBps,
+  PARENTAL_RATING_PRESETS,
+} from '../../lib/presets';
 import { ratingPresetValue, toggleLibraryId } from './usersHelpers';
 
 export interface BitrateFieldProps {

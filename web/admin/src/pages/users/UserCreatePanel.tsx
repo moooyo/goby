@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
-import { AdminApiError, mbpsInputToBps } from '../../api/adminClient';
+import { AdminApiError } from '../../api/adminClient';
+import { mbpsInputToBps } from '../../lib/presets';
 import type {
   AdminClient,
   AdminUser,

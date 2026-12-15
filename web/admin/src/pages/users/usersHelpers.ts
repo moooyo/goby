@@ -1,6 +1,6 @@
-import { bpsToMbpsInput, PARENTAL_RATING_PRESETS } from '../../api/adminClient.ts';
 import type { AdminUser, UpdateUserPolicyRequest, UserRole } from '../../api/adminClient.ts';
 import type { LibraryAccessMode } from '../../lib/adminHelpers.ts';
+import { bpsToMbpsInput, PARENTAL_RATING_PRESETS } from '../../lib/presets.ts';
 
 export interface PolicyDraft {
   role: UserRole;

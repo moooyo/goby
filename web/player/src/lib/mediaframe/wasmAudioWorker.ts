@@ -1,8 +1,10 @@
 // Dedicated Web Worker that lazily loads the trimmed LGPL FFmpeg WASM audio
-// decoder (/wasm/goby_audio.mjs + /wasm/goby_audio.wasm) on first use, decodes
+// decoder (Vite-hashed goby_audio.mjs + goby_audio.wasm) on first use, decodes
 // GBRA v1 TrueHD/MLP/DTS/AC-3/E-AC-3 packets into 16-bit lossless FLAC frames,
 // and muxes them into standard CMAF fLaC init + media segments for MSE.
 
+import defaultWasmModuleUrl from '../../assets/wasm/goby_audio.mjs?url';
+import defaultWasmBinaryUrl from '../../assets/wasm/goby_audio.wasm?url';
 import {
   buildFlacInitSegment,
   buildFlacMediaSegment,
@@ -39,11 +41,13 @@ export type WasmAudioWorkerRequest =
       readonly flushEof: boolean;
       readonly needInit: boolean;
       readonly wasmModuleUrl?: string;
+      readonly wasmBinaryUrl?: string;
     }
   | {
       readonly id: number;
       readonly kind: 'prewarm';
       readonly wasmModuleUrl?: string;
+      readonly wasmBinaryUrl?: string;
     }
   | {
       readonly id: number;
@@ -95,7 +99,10 @@ function ensureScratchBuffer(mod: GobyAudioWasmModule, neededBytes: number): num
   return ptr;
 }
 
-async function ensureModule(moduleUrl = '/wasm/goby_audio.mjs'): Promise<GobyAudioWasmModule> {
+async function ensureModule(
+  moduleUrl = defaultWasmModuleUrl,
+  binaryUrl = defaultWasmBinaryUrl,
+): Promise<GobyAudioWasmModule> {
   if (modInstance) return modInstance;
   if (!modPromise) {
     modPromise = (async () => {
@@ -104,6 +111,9 @@ async function ensureModule(moduleUrl = '/wasm/goby_audio.mjs'): Promise<GobyAud
       };
       const mod = await factoryMod.default({
         locateFile: (file: string) => {
+          if (file.endsWith('.wasm') && binaryUrl) {
+            return binaryUrl;
+          }
           const base = moduleUrl.slice(0, moduleUrl.lastIndexOf('/') + 1);
           return `${base}${file}`;
         },
@@ -124,7 +134,10 @@ function handleRequest(req: WasmAudioWorkerRequest): Promise<{
   transfer: Transferable[];
 }> {
   if (req.kind === 'prewarm') {
-    return ensureModule(req.wasmModuleUrl ?? '/wasm/goby_audio.mjs').then(() => ({
+    return ensureModule(
+      req.wasmModuleUrl ?? defaultWasmModuleUrl,
+      req.wasmBinaryUrl ?? (req.wasmModuleUrl ? undefined : defaultWasmBinaryUrl),
+    ).then(() => ({
       resp: { id: req.id, ok: true },
       transfer: [],
     }));
@@ -156,7 +169,10 @@ function handleRequest(req: WasmAudioWorkerRequest): Promise<{
   }
 
   return (async () => {
-    const mod = await ensureModule(req.wasmModuleUrl ?? '/wasm/goby_audio.mjs');
+    const mod = await ensureModule(
+      req.wasmModuleUrl ?? defaultWasmModuleUrl,
+      req.wasmBinaryUrl ?? (req.wasmModuleUrl ? undefined : defaultWasmBinaryUrl),
+    );
     if (req.epoch !== undefined && req.epoch < latestEpoch) {
       return { resp: { id: req.id, ok: true }, transfer: [] };
     }

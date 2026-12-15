@@ -1,6 +1,7 @@
 // Pure, side-effect-free admin UX logic helpers shared between React pages and unit tests.
 
-import { AdminApiError, mbpsInputToBps } from '../api/adminClient.ts';
+import { AdminApiError } from '../api/adminClient.ts';
+import { mbpsInputToBps } from './presets.ts';
 import type {
   MediaDiagnosticsCategory,
   MediaDiagnosticsSummary,

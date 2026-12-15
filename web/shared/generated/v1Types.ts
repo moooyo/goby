@@ -16,15 +16,15 @@ export interface User {
   max_parental_rating?: number | null;
   blocked_tags?: string[];
   max_bitrate_bps: number;
-  max_active_sessions?: number;
+  max_active_sessions: number;
   allow_transcode: boolean;
   allow_download: boolean;
   ui_prefs?: Record<string, unknown>;
   policy_version: number;
   auth_gen?: number;
   allowed_libraries?: number[];
-  created_at?: string;
-  updated_at?: string;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface LoginRequest {
@@ -115,6 +115,7 @@ export interface MediaStream {
   color_space?: string;
   color_transfer?: string;
   dv_profile?: number;
+  is_interlaced?: boolean;
   channels?: number;
   channel_layout?: string;
   sample_rate?: number;
@@ -124,6 +125,13 @@ export interface MediaStream {
   is_forced?: boolean;
   is_external?: boolean;
   blob_key?: string;
+}
+
+export interface MediaAttachment {
+  asset_id: number;
+  filename: string;
+  mime_type?: string;
+  blob_key: string;
 }
 
 export interface MediaAsset {
@@ -142,6 +150,16 @@ export interface MediaAsset {
   status: string;
   probe_source: string;
   streams?: MediaStream[];
+  attachments?: MediaAttachment[];
+}
+
+export interface PlayableSegment {
+  version_id: number;
+  part_index: number;
+  asset_id: number;
+  start_ms: number;
+  end_ms: number;
+  playlist_ref?: string;
 }
 
 export interface MediaVersion {
@@ -149,7 +167,11 @@ export interface MediaVersion {
   item_id: number;
   label: string;
   is_default: boolean;
+  edition_key: string;
+  edition_revision: number;
+  can_undo_edition: boolean;
   assets?: MediaAsset[];
+  segments?: PlayableSegment[];
 }
 
 export interface EntityCredit {
@@ -439,6 +461,7 @@ export interface PlaybackStopRequest {
   position_ms: number;
   asset_id?: number;
   tier?: string;
+  paused?: boolean;
   duration_ms?: number;
   terminal_op_id: string;
   reason: 'normal' | 'completed' | 'error' | 'aborted' | 'superseded';

@@ -39,16 +39,37 @@ func sha256Hex(data []byte) string {
 }
 
 type mockScraper struct {
-	name    string
-	doc     metacodec.CanonicalMetadata
-	artwork map[string][]byte
-	err     error
-	lastReq ScrapeRequest
+	name       string
+	doc        metacodec.CanonicalMetadata
+	artwork    map[string][]byte
+	err        error
+	lastReq    ProviderMetadataRequest
+	searchable bool
 }
+
+var (
+	_ MetadataProvider        = (*mockScraper)(nil)
+	_ ArtworkMetadataProvider = (*mockScraper)(nil)
+	_ searchableProvider      = (*mockScraper)(nil)
+)
 
 func (m *mockScraper) Name() string { return m.name }
 
-func (m *mockScraper) Fetch(_ context.Context, req ScrapeRequest) (metacodec.CanonicalMetadata, map[string][]byte, error) {
+func (m *mockScraper) supportsSearch() bool { return m.searchable }
+
+func (m *mockScraper) Search(ctx context.Context, _ ProviderSearchRequest) ([]ProviderCandidate, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return []ProviderCandidate{}, nil
+}
+
+func (m *mockScraper) Fetch(ctx context.Context, req ProviderMetadataRequest) (metacodec.CanonicalMetadata, error) {
+	doc, _, err := m.FetchWithArtwork(ctx, req)
+	return doc, err
+}
+
+func (m *mockScraper) FetchWithArtwork(_ context.Context, req ProviderMetadataRequest) (metacodec.CanonicalMetadata, map[string][]byte, error) {
 	m.lastReq = req
 	if m.err != nil {
 		return metacodec.CanonicalMetadata{}, nil, m.err
@@ -365,7 +386,7 @@ func TestRunScraperInvalidImageRejectionAndValidPNG(t *testing.T) {
 		},
 	}
 
-	svc := NewService(repo, blobs, WithScraper(badScraper), WithScraper(goodScraper))
+	svc := NewService(repo, blobs, WithProvider(badScraper), WithProvider(goodScraper))
 
 	// Pre-seed locked title to ensure scraper also respects locked_fields.
 	if _, err := svc.UpdateManual(ctx, 501, metacodec.CanonicalMetadata{
@@ -418,9 +439,9 @@ func TestRunScraperInvalidImageRejectionAndValidPNG(t *testing.T) {
 		t.Fatalf("stored PNG mismatch: size=%d err=%v", size, err)
 	}
 
-	// Unknown scraper returns ErrUnknownScraper.
-	if _, err := svc.RunScraper(ctx, 501, "does_not_exist", ScrapeRequest{}); !errors.Is(err, ErrUnknownScraper) {
-		t.Fatalf("expected ErrUnknownScraper, got %v", err)
+	// Unknown provider returns ErrUnknownProvider.
+	if _, err := svc.RunScraper(ctx, 501, "does_not_exist", ScrapeRequest{}); !errors.Is(err, ErrUnknownProvider) {
+		t.Fatalf("expected ErrUnknownProvider, got %v", err)
 	}
 }
 

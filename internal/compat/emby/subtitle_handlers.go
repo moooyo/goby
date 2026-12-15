@@ -3,12 +3,14 @@ package emby
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
 
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
+	"github.com/moooyo/goby/internal/kernel/idcodec"
 	"github.com/moooyo/goby/internal/kernel/subtitle"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
@@ -75,36 +77,61 @@ func (a *Adapter) handleVideoSubtitle(w http.ResponseWriter, r *http.Request) {
 			writeEmbyError(w, http.StatusNotFound, "subtitle stream not found")
 			return
 		}
-	} else if ticket.ExtractQueryParam(r.URL.RawQuery, ticket.QueryParam) != "" {
+	} else if ticketTok := ticket.ExtractQueryParam(r.URL.RawQuery, ticket.QueryParam); ticketTok != "" {
 		if a.identity == nil {
 			writeEmbyError(w, http.StatusServiceUnavailable, "identity service unavailable")
 			return
 		}
-		// Fast-reject malformed, unknown-epoch, and expired b1 tickets BEFORE any
-		// catalog or identity lookup to prevent pre-auth DB lookup amplification.
-		if !a.precheckBlobTicket(r) {
-			writeEmbyError(w, http.StatusUnauthorized, "invalid or expired ticket")
-			return
+		var (
+			u               identity.User
+			suppliedBlobKey string
+			ok              bool
+		)
+		if strings.HasPrefix(ticketTok, "b1.") {
+			q := r.URL.Query()
+			suppliedBlobKey = firstNonEmpty(queryParam(q, "tag"), queryParam(q, "blob"))
+			if suppliedBlobKey == "" {
+				writeEmbyError(w, http.StatusUnauthorized, "invalid or expired ticket")
+				return
+			}
+			// Verify object-bound b1 HMAC + revocation cache BEFORE any catalog or identity lookup.
+			u, ok = a.authorizeBlobTicketForUser(w, r, suppliedBlobKey)
+			if !ok {
+				return
+			}
+		} else {
+			// Verify path-scoped t1 HMAC + revocation cache BEFORE any catalog or identity lookup.
+			claims, err := a.mediaPlane.AuthorizeRequest(r)
+			if err != nil {
+				if errors.Is(err, mediaplane.ErrForbidden) {
+					writeEmbyError(w, http.StatusForbidden, "ticket scope mismatch")
+				} else {
+					writeEmbyError(w, http.StatusUnauthorized, "invalid or expired ticket")
+				}
+				return
+			}
+			if claims.AssetID != mediaSourceID {
+				writeEmbyError(w, http.StatusForbidden, "ticket scope mismatch")
+				return
+			}
+			u, ok = a.verifyTicketUser(w, r, claims.UserID, claims.PolicyVersion, false)
+			if !ok {
+				return
+			}
 		}
-		// Resolve subtitle blobKey and verify the object-bound HMAC + revocation
-		// cache BEFORE touching identity.GetUser.
-		detail, err := a.catalog.GetDetailStatic(r.Context(), catalog.UserAccess{AllLibraries: true}, itemID)
+		detail, err := a.catalog.GetDetailStatic(r.Context(), userAccessFromUser(u), itemID)
 		if err != nil {
-			writeEmbyError(w, http.StatusUnauthorized, "invalid or expired ticket")
+			writeCatalogError(w, err)
 			return
 		}
 		var found bool
 		subStream, found = findSubtitleStream(detail.Versions, mediaSourceID, streamIndex)
 		if !found || subStream.BlobKey == "" {
-			writeEmbyError(w, http.StatusUnauthorized, "invalid or expired ticket")
+			writeEmbyError(w, http.StatusNotFound, "subtitle stream not found")
 			return
 		}
-		u, ok := a.authorizeBlobTicketForUser(w, r, subStream.BlobKey)
-		if !ok {
-			return
-		}
-		if !userAccessFromUser(u).AllowsItem(&detail.ItemSummary) {
-			writeEmbyError(w, http.StatusForbidden, "forbidden")
+		if suppliedBlobKey != "" && subStream.BlobKey != suppliedBlobKey {
+			writeEmbyError(w, http.StatusForbidden, "ticket scope mismatch")
 			return
 		}
 	} else {
@@ -166,57 +193,22 @@ func (a *Adapter) handleVideoSubtitle(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (a *Adapter) mintSubtitleBlobTicket(principal identity.Principal, blobKey string) string {
-	if a.mediaPlane == nil || principal.User.ID <= 0 || blobKey == "" {
+func (a *Adapter) mintSubtitleTicket(principal identity.Principal, itemID, assetID int64, streamIndex int32) string {
+	if a.mediaPlane == nil || principal.User.ID <= 0 || itemID <= 0 || assetID <= 0 || streamIndex < 0 {
 		return ""
 	}
-	tok, _, err := a.mediaPlane.MintScopedBlobTicket(ticket.BlobClaims{
+	tok, _, err := a.mediaPlane.MintAssetTicket(ticket.Claims{
 		UserID:        principal.User.ID,
 		SessionID:     principal.SessionID,
+		AssetID:       assetID,
 		PolicyVersion: principal.User.PolicyVersion,
 		AuthGen:       principal.User.AuthGen,
-		BlobKey:       blobKey,
+		AllowedPrefix: fmt.Sprintf("/emby/videos/%s/%s/subtitles/%d/", idcodec.EncodeHex32(itemID), idcodec.EncodeHex32(assetID), streamIndex),
 	}, a.ticketTTL)
 	if err != nil {
 		return ""
 	}
 	return tok
-}
-
-// precheckBlobTicket validates b1 blob-ticket syntax, key-epoch membership, and
-// expiry via MediaPlane strictly before any catalog or identity lookup.
-func (a *Adapter) precheckBlobTicket(r *http.Request) bool {
-	if a.mediaPlane == nil || r == nil || r.URL == nil {
-		return false
-	}
-	blobPrefix, ok := extractBlobTicketPrefix(ticket.ExtractQueryParam(r.URL.RawQuery, ticket.QueryParam))
-	if !ok {
-		return false
-	}
-	probeKey := "a"
-	if blobPrefix == "a" {
-		probeKey = "b"
-	}
-	_, err := a.mediaPlane.AuthorizeBlobRequest(r, probeKey)
-	return errors.Is(err, mediaplane.ErrForbidden)
-}
-
-func extractBlobTicketPrefix(tok string) (string, bool) {
-	rest, ok := strings.CutPrefix(tok, "b1.")
-	if !ok {
-		return "", false
-	}
-	// b1.<epoch>.<userID>.<sessionID>.<policyVer>.<authGen>.<expUnix>.<blobPrefix8>.<mac22>
-	for range 6 {
-		if _, rest, ok = strings.Cut(rest, "."); !ok {
-			return "", false
-		}
-	}
-	prefix, mac, ok := strings.Cut(rest, ".")
-	if !ok || prefix == "" || len(prefix) > 8 || mac == "" || strings.IndexByte(mac, '.') >= 0 {
-		return "", false
-	}
-	return prefix, true
 }
 
 func (a *Adapter) readSubtitleBlobBytes(ctx context.Context, blobKey string, isExternal bool) ([]byte, error) {

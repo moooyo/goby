@@ -26,9 +26,6 @@ var (
 
 	// ErrInvalidImage is returned when artwork bytes fail magic-header validation.
 	ErrInvalidImage = errors.New("metadata: invalid image header")
-
-	// ErrUnknownScraper is returned when a requested built-in scraper is not registered.
-	ErrUnknownScraper = errors.New("metadata: unknown scraper")
 )
 
 // StoredMetadata holds the canonical goby.meta.v1 metadata document alongside

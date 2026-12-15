@@ -1,49 +1,16 @@
 // Protocol-neutral millisecond formatting and metadata display helpers.
 
+import {
+  formatBitrate,
+  formatBytes,
+  formatDurationMs,
+  formatTimestampMs,
+  msToSeconds,
+  secondsToMs,
+} from '../../../shared/format.ts';
 import type { DeliveryTier, ItemKind, ItemSummary, SubtitleTrackDTO } from '../../../shared/nativeSdk.ts';
 
-export function msToSeconds(ms: number | undefined): number {
-  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) {
-    return 0;
-  }
-  return ms / 1000;
-}
-
-export function secondsToMs(seconds: number | undefined): number {
-  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) {
-    return 0;
-  }
-  return Math.round(seconds * 1000);
-}
-
-export function formatDurationMs(ms: number | undefined): string {
-  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) {
-    return '';
-  }
-  if (ms < 60_000) {
-    return `${Math.max(1, Math.round(ms / 1000))}s`;
-  }
-  const totalMinutes = Math.round(ms / 60_000);
-  const hours = Math.floor(totalMinutes / 60);
-  const minutes = totalMinutes % 60;
-  if (hours > 0) {
-    return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`;
-  }
-  return `${minutes}m`;
-}
-
-export function formatTimestampMs(ms: number | undefined): string {
-  const safeMs = typeof ms === 'number' && Number.isFinite(ms) && ms > 0 ? ms : 0;
-  const totalSeconds = Math.floor(safeMs / 1000);
-  const hours = Math.floor(totalSeconds / 3600);
-  const minutes = Math.floor((totalSeconds % 3600) / 60);
-  const seconds = totalSeconds % 60;
-  const pad = (n: number) => String(n).padStart(2, '0');
-  if (hours > 0) {
-    return `${hours}:${pad(minutes)}:${pad(seconds)}`;
-  }
-  return `${pad(minutes)}:${pad(seconds)}`;
-}
+export { formatBytes, formatDurationMs, formatTimestampMs, msToSeconds, secondsToMs };
 
 export function formatRemainingMs(positionMs: number | undefined, durationMs: number | undefined): string {
   if (typeof durationMs !== 'number' || !Number.isFinite(durationMs) || durationMs <= 0) {
@@ -85,13 +52,7 @@ export function formatEpisodeCode(groupNum?: number, itemNum?: number): string {
 }
 
 export function formatBitrateBps(bps: number | undefined): string {
-  if (typeof bps !== 'number' || !Number.isFinite(bps) || bps <= 0) {
-    return '';
-  }
-  if (bps >= 1_000_000) {
-    return `${(bps / 1_000_000).toFixed(1)} Mbps`;
-  }
-  return `${Math.round(bps / 1000)} kbps`;
+  return formatBitrate(bps, { kbpsUnit: 'kbps' });
 }
 
 export function formatKindLabel(kind: ItemKind | string): string {

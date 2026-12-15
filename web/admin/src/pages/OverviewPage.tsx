@@ -1,22 +1,22 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  AdminApiError,
-  evaluateHealthAlerts,
-  formatBytes,
-  parseOpenMetrics,
-} from '../api/adminClient';
+import { AdminApiError } from '../api/adminClient';
 import type {
   ActiveStream,
   AdminClient,
   BackgroundJob,
-  HealthAlertSeverity,
   HealthResponse,
   MediaDiagnosticsCategory,
   MediaDiagnosticsSummary,
-  OpenMetricSample,
 } from '../api/adminClient';
 import { pickPrimaryDiagnosticsCategory } from '../lib/adminHelpers';
 import type { AdminRealtimeStatus } from '../lib/events';
+import { formatBytes } from '../lib/format';
+import {
+  evaluateHealthAlerts,
+  parseOpenMetrics,
+  type HealthAlertSeverity,
+  type OpenMetricSample,
+} from '../lib/metrics';
 import type { AdminSection } from '../router';
 import { formatAdminHash } from '../router';
 

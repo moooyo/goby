@@ -385,12 +385,12 @@ func TestTMDBScraperCircuitBreakerAndRecovery(t *testing.T) {
 	}
 	tmdb.breaker.now = clk.Now
 
-	svc := NewService(nil, nil, WithScraper(tmdb))
+	svc := NewService(nil, nil, WithProvider(tmdb))
 	ctx := context.Background()
 
 	// 5 consecutive 502 failures open the TMDB breaker.
 	for i := 0; i < 5; i++ {
-		if _, _, err := tmdb.Fetch(ctx, ScrapeRequest{
+		if _, _, err := tmdb.FetchWithArtwork(ctx, ProviderMetadataRequest{
 			Kind:        metacodec.KindMovie,
 			ExternalIDs: map[string]string{"tmdb": "603"},
 		}); err == nil {
@@ -405,8 +405,8 @@ func TestTMDBScraperCircuitBreakerAndRecovery(t *testing.T) {
 		t.Fatalf("tmdb hits before open = %d, want 15 (5 calls * 3 attempts)", hitsWhenOpened)
 	}
 
-	// Both direct Fetch and SearchProviders short-circuit immediately without hitting HTTP server.
-	if _, _, err := tmdb.Fetch(ctx, ScrapeRequest{
+	// Both direct FetchWithArtwork and SearchProviders short-circuit immediately without hitting HTTP server.
+	if _, _, err := tmdb.FetchWithArtwork(ctx, ProviderMetadataRequest{
 		Kind:        metacodec.KindMovie,
 		ExternalIDs: map[string]string{"tmdb": "603"},
 	}); !errors.Is(err, ErrProviderCircuitOpen) {
@@ -488,7 +488,7 @@ func TestClientErrors404And400DoNotTripCircuitBreaker(t *testing.T) {
 				t.Fatalf("HTTPProvider 404 err = %v, want ErrNotFound", hpErr)
 			}
 
-			_, _, tmdbErr := tmdb.Fetch(ctx, ScrapeRequest{
+			_, _, tmdbErr := tmdb.FetchWithArtwork(ctx, ProviderMetadataRequest{
 				Kind:        metacodec.KindMovie,
 				ExternalIDs: map[string]string{"tmdb": "999999"},
 			})
@@ -590,7 +590,7 @@ func TestBoundedTransientRetryRecoversFrom503WithoutOpeningCircuit(t *testing.T)
 	}
 
 	// TMDBScraper recovers after a transient 503 on its 1st retry (2nd attempt).
-	doc, _, err := tmdb.Fetch(ctx, ScrapeRequest{
+	doc, _, err := tmdb.FetchWithArtwork(ctx, ProviderMetadataRequest{
 		Kind:        metacodec.KindMovie,
 		ExternalIDs: map[string]string{"tmdb": "603"},
 	})
@@ -633,22 +633,19 @@ func TestRegisterScraperBridgesIntoUnifiedProviderPipeline(t *testing.T) {
 		err:  errors.New("upstream unavailable"),
 	}
 
-	svc := NewService(repo, blobs, WithScraper(customScraper), WithProvider(failingSearch))
+	svc := NewService(repo, blobs, WithProvider(customScraper), WithProvider(failingSearch))
 
-	if got := svc.ScraperNames(); !slices.Equal(got, []string{"musicbrainz"}) {
-		t.Fatalf("ScraperNames() = %v, want [musicbrainz]", got)
-	}
 	if got := svc.ProviderNames(); !slices.Equal(got, []string{"failing", "musicbrainz"}) {
 		t.Fatalf("ProviderNames() = %v, want [failing musicbrainz]", got)
 	}
 
-	// Fetch-only bridged scrapers are skipped during SearchProviders("") fan-out so
+	// Fetch-only providers are skipped during SearchProviders("") fan-out so
 	// they never mask errors from searchable providers.
 	if _, err := svc.SearchProviders(ctx, "", ProviderSearchRequest{Query: "test"}); err == nil {
 		t.Fatal("expected SearchProviders fan-out to propagate error from sole searchable provider")
 	}
 
-	// ReidentifyItem works seamlessly against any bridged Scraper including artwork persistence.
+	// ReidentifyItem works seamlessly against any ArtworkMetadataProvider including artwork persistence.
 	if _, err := repo.Save(ctx, 301, metacodec.CanonicalMetadata{
 		Format:  metacodec.FormatTag,
 		Version: metacodec.FormatVersion,
@@ -660,13 +657,13 @@ func TestRegisterScraperBridgesIntoUnifiedProviderPipeline(t *testing.T) {
 
 	doc, _, err := svc.ReidentifyItem(ctx, 301, "musicbrainz", "mbid-42", false)
 	if err != nil {
-		t.Fatalf("ReidentifyItem via bridged scraper: %v", err)
+		t.Fatalf("ReidentifyItem via custom provider: %v", err)
 	}
 	if doc.Title != "Bridged Title" || doc.ExternalIDs["musicbrainz"] != "mbid-42" {
 		t.Fatalf("unexpected reidentified doc: %+v", doc)
 	}
-	if customScraper.lastReq.ExternalIDs["musicbrainz"] != "mbid-42" {
-		t.Fatalf("bridged scraper did not receive external_id hint: %+v", customScraper.lastReq)
+	if customScraper.lastReq.ExternalID != "mbid-42" {
+		t.Fatalf("provider did not receive external_id hint: %+v", customScraper.lastReq)
 	}
 	if doc.Artwork["poster"] != sha256Hex(pngBytes) {
 		t.Fatalf("expected bridged scraper poster blob key %q, got %q", sha256Hex(pngBytes), doc.Artwork["poster"])

@@ -25,7 +25,7 @@ use crate::wire::{AccessFilter, SearchDocument, SearchRequest};
 /// On-disk Tantivy index format version. Tracks Tantivy schema and tokenizer rules.
 /// Bump whenever an incompatible indexing change requires wiping local segments
 /// and `sync.ts` for a clean rebuild.
-pub const INDEX_FORMAT_VERSION: u32 = 3;
+pub const INDEX_FORMAT_VERSION: u32 = 4;
 const FORMAT_VERSION_FILE: &str = "format.ver";
 
 const DEFAULT_WRITER_HEAP_BYTES: usize = 16 * 1024 * 1024;
@@ -475,10 +475,7 @@ fn build_schema() -> (Schema, Fields) {
 
     let item_id = sb.add_i64_field(
         "item_id",
-        NumericOptions::default()
-            .set_indexed()
-            .set_fast()
-            .set_stored(),
+        NumericOptions::default().set_indexed().set_fast(),
     );
     let library_id = sb.add_i64_field("library_id", NumericOptions::default().set_indexed());
     let kind = sb.add_text_field("kind", STRING);
@@ -862,8 +859,8 @@ mod tests {
             assert!(ts_path.exists(), "sync.ts must be preserved on matching format.ver");
         }
 
-        // 3. Reopen with older format.ver (e.g. v2) wipes stale docs and sync.ts, then writes v3.
-        fs::write(&ver_path, "2\n").expect("write old format.ver");
+        // 3. Reopen with older format.ver (e.g. v3) wipes stale docs and sync.ts, then writes current version.
+        fs::write(&ver_path, "3\n").expect("write old format.ver");
         {
             let (reader, mut writer) = open_engine(Some(dir), 16).expect("older ver reopen");
             assert_eq!(reader.stats().0, 0, "stale docs must be wiped on version mismatch");
@@ -891,5 +888,14 @@ mod tests {
                 INDEX_FORMAT_VERSION.to_string()
             );
         }
+    }
+
+    #[test]
+    fn item_id_field_is_fast_and_indexed_but_not_stored() {
+        let (schema, fields) = build_schema();
+        let entry = schema.get_field_entry(fields.item_id);
+        assert!(entry.is_indexed(), "item_id must be indexed for delete_term");
+        assert!(entry.is_fast(), "item_id must be a fast field for search extraction");
+        assert!(!entry.is_stored(), "item_id must not be stored in the doc store");
     }
 }

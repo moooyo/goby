@@ -22,6 +22,8 @@ import {
   VOBSUB_FALLBACK_DURATION_MS,
 } from './parser.ts';
 import { VobSubCanvasRenderer } from './renderer.ts';
+import { decodeVobSubBufferToTrack } from '../bitmap/worker.ts';
+import { BitmapDecodeWorkerClient } from '../bitmap/workerClient.ts';
 import { decodeVobSubField, decodeVobSubRle, MAX_VOBSUB_DIM } from './rle.ts';
 
 function encodeNibbles(nibbles: readonly number[]): Uint8Array {
@@ -922,3 +924,65 @@ test('VobSubCanvasRenderer falls back to requestAnimationFrame and scales letter
     }
   }
 });
+
+test('unified bitmap worker decodes GVOB cues off-thread with inline fallback and supports setBrightness', async () => {
+  const palette = makeTestPalette();
+  const row = encodeNibbles([0x0, 0x0, 0x0, 0x1]);
+  const spu = buildSpuPacket({
+    evenRle: row,
+    oddRle: row,
+    autoDspxa: true,
+    dcsqs: [
+      {
+        stm: 0,
+        commands: [
+          SPU_CMD_STA_DSP,
+          ...encodeSetColor(15, 7, 1, 0),
+          ...encodeSetContr(15, 15, 15, 0),
+          ...encodeDarea(10, 17, 20, 23), // 8x4
+          SPU_CMD_END,
+        ],
+      },
+    ],
+  });
+  const gvobBytes = buildGvob({
+    canvasWidth: 720,
+    canvasHeight: 480,
+    paletteRgb: palette,
+    cues: [{ ptsMs: 500, durationMs: 1500, spuData: spu }],
+  });
+  const ab = gvobBytes.buffer.slice(
+    gvobBytes.byteOffset,
+    gvobBytes.byteOffset + gvobBytes.byteLength,
+  ) as ArrayBuffer;
+
+  const direct = await decodeVobSubBufferToTrack(ab);
+  assert.equal(direct.canvasWidth, 720);
+  assert.equal(direct.canvasHeight, 480);
+  assert.equal(direct.cues.length, 1);
+  assert.equal(direct.cues[0]!.width, 8);
+  assert.equal(direct.cues[0]!.height, 4);
+  assert.equal(direct.cues[0]!.rgba?.length, 8 * 4 * 4);
+
+  const client = new BitmapDecodeWorkerClient();
+  try {
+    const viaClient = await client.decodeVobSub(ab);
+    assert.equal(viaClient.cues.length, 1);
+    assert.deepEqual(viaClient.cues[0]!.rgba, direct.cues[0]!.rgba);
+  } finally {
+    client.dispose();
+  }
+
+  const mockCanvas = { style: { pointerEvents: '', filter: '' } };
+  const renderer = new VobSubCanvasRenderer({
+    video: {} as unknown as HTMLVideoElement,
+    canvas: mockCanvas as unknown as HTMLCanvasElement,
+    url: 'http://localhost/sub.gvob',
+    brightness: 0.75,
+  });
+  assert.equal(mockCanvas.style.filter, 'brightness(0.75)');
+  renderer.setBrightness(1);
+  assert.equal(mockCanvas.style.filter, '');
+  renderer.dispose();
+});
+

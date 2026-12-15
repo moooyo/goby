@@ -11,7 +11,8 @@ import (
 )
 
 var (
-	_ SearchStore = (*PGRepository)(nil)
+	_ SearchStore      = (*PGRepository)(nil)
+	_ searchClockStore = (*PGRepository)(nil)
 )
 
 const searchDocFromJoinsSQL = `
@@ -71,6 +72,19 @@ func scanSearchDocument(rows pgx.Rows) (search.Document, error) {
 	return doc, nil
 }
 
+// SearchServerNow returns PostgreSQL's current UTC timestamp so search sync
+// watermarks (sync.ts) remain strictly in PostgreSQL's clock domain.
+func (r *PGRepository) SearchServerNow(ctx context.Context) (time.Time, error) {
+	if err := r.ensurePool(); err != nil {
+		return time.Time{}, err
+	}
+	var serverNow time.Time
+	if err := r.pool.QueryRow(ctx, `SELECT now()`).Scan(&serverNow); err != nil {
+		return time.Time{}, fmt.Errorf("catalog: fetch pg now for search sync: %w", err)
+	}
+	return serverNow.UTC(), nil
+}
+
 // FetchSearchItemIDsUpdatedSince queries catalog_items whose search_updated_at
 // is at or after since (used by the startup and periodic 5-minute safety-net
 // sweep with a 10s overlap window). Returns active IDs to upsert, soft-deleted
@@ -80,11 +94,9 @@ func (r *PGRepository) FetchSearchItemIDsUpdatedSince(
 	since time.Time,
 	limit int,
 ) (upsertIDs []int64, deleteIDs []int64, serverNow time.Time, err error) {
-	if err := r.ensurePool(); err != nil {
+	serverNow, err = r.SearchServerNow(ctx)
+	if err != nil {
 		return nil, nil, time.Time{}, err
-	}
-	if err := r.pool.QueryRow(ctx, `SELECT now()`).Scan(&serverNow); err != nil {
-		return nil, nil, time.Time{}, fmt.Errorf("catalog: fetch pg now for search sweep: %w", err)
 	}
 	var rows pgx.Rows
 	if limit > 0 {

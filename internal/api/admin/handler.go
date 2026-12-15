@@ -3,16 +3,15 @@ package adminapi
 import (
 	"context"
 	"crypto/subtle"
-	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
 	"net/http"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/moooyo/goby/internal/api/httpedge"
 	"github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/jobs"
@@ -24,7 +23,6 @@ import (
 )
 
 const (
-	maxJSONBodyBytes      = 1 << 20        // 1 MiB for admin JSON commands
 	maxImportBodyBytes    = (4 << 20) + 16 // slightly above metacodec 4 MiB cap so codec reports ErrPayloadTooLarge
 	maxArtworkUploadBytes = 32 << 20       // 32 MiB cap for uploaded poster/backdrop/logo artwork
 )
@@ -422,72 +420,27 @@ func requestIDFromHTTP(w http.ResponseWriter, r *http.Request) string {
 	return ""
 }
 
+type (
+	apiErrorEnvelope = httpedge.ErrorEnvelope
+	apiErrorDetail   = httpedge.ErrorDetail
+)
+
 func extractBearerToken(authHeader string) (string, bool) {
-	authHeader = strings.TrimSpace(authHeader)
-	if len(authHeader) < 7 || !strings.EqualFold(authHeader[:7], "Bearer ") {
-		return "", false
-	}
-	tok := strings.TrimSpace(authHeader[7:])
-	if tok == "" {
-		return "", false
-	}
-	return tok, true
-}
-
-type apiErrorEnvelope struct {
-	Error apiErrorDetail `json:"error"`
-}
-
-type apiErrorDetail struct {
-	Code    string `json:"code"`
-	Message string `json:"message"`
+	return httpedge.ExtractBearerToken(authHeader)
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
-	data, err := json.Marshal(payload)
-	if err != nil {
-		http.Error(w, `{"error":{"code":"internal_error","message":"failed to encode response"}}`, http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(status)
-	_, _ = w.Write(data)
+	httpedge.WriteJSON(w, status, payload)
 }
 
 func writeError(w http.ResponseWriter, status int, code, message string) {
-	writeJSON(w, status, apiErrorEnvelope{
-		Error: apiErrorDetail{
-			Code:    code,
-			Message: message,
-		},
-	})
+	httpedge.WriteError(w, status, code, message)
 }
 
 func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any, allowEmpty bool) error {
-	if r.Body == nil {
-		if allowEmpty {
-			return nil
-		}
-		return io.EOF
-	}
-	limited := http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
-	raw, err := io.ReadAll(limited)
-	if err != nil {
-		return err
-	}
-	if len(strings.TrimSpace(string(raw))) == 0 {
-		if allowEmpty {
-			return nil
-		}
-		return io.EOF
-	}
-	return json.Unmarshal(raw, dst)
+	return httpedge.DecodeJSONBody(w, r, dst, allowEmpty)
 }
 
 func parsePositiveID(raw string) (int64, bool) {
-	id, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
-	if err != nil || id <= 0 {
-		return 0, false
-	}
-	return id, true
+	return httpedge.ParsePositiveID(raw)
 }
