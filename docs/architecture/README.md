@@ -29,7 +29,7 @@ flowchart LR
     Web -->|"stateless signed media requests"| Media["Media delivery"]
     Emby --> Media
     Media --> Origin[("Read-only media")]
-    Media --> Blobs[("LayeredStore: PG custom_blobs + local NVMe derivatives")]
+    Media --> Blobs[("Explicit split blobs: PG custom_blobs & local NVMe derivatives")]
     Media --> Cache["Local segment cache (Arena FD + sendfile)"]
     Media --> Scheduler["Compute scheduler"]
     Scheduler -->|"SCM_RIGHTS (in/out/arena FD)"| Worker["goby-media-worker (--profile gpu|cpu|font)"]

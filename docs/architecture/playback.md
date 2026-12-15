@@ -21,7 +21,7 @@ Tier describes the resulting plan, not a fallback ladder climbed during delivery
 | Tier | Picture | Audio and subtitles | Data path |
 | --- | --- | --- | --- |
 | 0 `direct_play` | Original file | Browser/device handles compatible embedded streams; eligible external captions remain separate | Original file, HTTP byte ranges, no server media conversion |
-| 1 `cmaf_remux` | Copy indexed samples | Copy compatible audio or use negotiated client-side WASM audio; external subtitles | Pure-Go indexer ([internal/kernel/cmaf/indexer](../../internal/kernel/cmaf/indexer)) + fMP4 packager without video encoding |
+| 1 `cmaf_remux` | Copy indexed samples | Copy compatible audio or use negotiated client-side WASM audio; external subtitles | Unified pure-Go container indexer & fMP4 packager ([internal/kernel/cmaf](../../internal/kernel/cmaf)) without video encoding |
 | 2 `demuxed_hybrid` | Copy compatible video | Server converts audio separately via `goby-media-worker`; external subtitles | Preserve the video path and compute only the audio output |
 | 3 `window_transcode` | Encode a bounded presentation window | Plan compatible audio independently; burn-in is a picture transformation | Local `goby-media-worker` (`--profile gpu` / `--profile cpu`), progressive `mediaframe.v1` output |
 
@@ -52,7 +52,7 @@ The [block cache](../../internal/mediaplane/block_cache.go) maps `(asset, media_
 
 ### Packaged media
 
-The [CMAF kernel](../../internal/kernel/cmaf) and [delivery handlers](../../internal/mediaplane/cmaf_delivery.go) produce initialization and media fragments. On an in-memory container index cache miss, `MediaIndexBuilder` ([internal/kernel/cmaf/indexer](../../internal/kernel/cmaf/indexer)) parses MP4 (`moov`) or MKV (`Cues`/`Cluster`) directly into an in-memory `(*cmaf.MultiAudioIndex, *cmaf.PrebuiltInits)` with zero binary index serialization or disk blob persistence.
+The [CMAF kernel](../../internal/kernel/cmaf) and [delivery handlers](../../internal/mediaplane/cmaf_delivery.go) produce initialization and media fragments. On an in-memory container index cache miss, `MediaIndexBuilder` ([internal/kernel/cmaf](../../internal/kernel/cmaf)) parses MP4 (`moov`) or MKV (`Cues`/`Cluster`) directly into an in-memory `(*cmaf.MultiAudioIndex, *cmaf.PrebuiltInits)` with zero binary index serialization or disk blob persistence. For local POSIX sources, Tier 2 and Tier 3 transcode jobs bypass `DemuxWindowReader` (and Tier 3 skips Go container indexing altogether), passing a confined read-only `*os.File` FD directly to `goby-media-worker` via `SCM_RIGHTS`.
 
 [Segment identity](../../internal/platform/segcache/segcache.go) keys on `(asset, media_revision, timeline, profile, track, segment_index)`. The server keeps a bounded local segment ring supporting zero-copy shared Arena file descriptors (`PutArenaSegment`) and optional NVMe disk spill. Warm hits serve via `OpenSegment` -> `SegmentHandle.WriteTo` (using independent `/proc/self/fd` descriptors on Linux to invoke kernel `sendfile(2)` without copying segment bytes into Go heap), while still updating local session intent so superseded producers can yield promptly.
 
