@@ -286,3 +286,61 @@ func TestBuildMasterPlaylistNonZeroDefaultAudioAndSubtitles(t *testing.T) {
 		t.Fatalf("missing SUBTITLES=\"subs\" on EXT-X-STREAM-INF:\n%s", got)
 	}
 }
+
+func TestBuildMasterPlaylistSubtitleDeduplicationAndSingleDefault(t *testing.T) {
+	raw, err := BuildMasterPlaylist(MasterPlaylistSpec{
+		Video: VideoRendition{URI: "video/main.m3u8"},
+		Subtitles: []SubtitleRendition{
+			{Name: "English", Language: "en", Default: true, URI: "sub/1/main.m3u8"},
+			{Name: "English", Language: "en", Default: true, URI: "sub/2/main.m3u8"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildMasterPlaylist: %v", err)
+	}
+	got := string(raw)
+	if !strings.Contains(got, `NAME="English",LANGUAGE="en",DEFAULT=YES,AUTOSELECT=YES,FORCED=NO,URI="sub/1/main.m3u8"`) {
+		t.Fatalf("expected first default subtitle to emit DEFAULT=YES:\n%s", got)
+	}
+	if !strings.Contains(got, `NAME="English (2)",LANGUAGE="en",DEFAULT=NO,AUTOSELECT=NO,FORCED=NO,URI="sub/2/main.m3u8"`) {
+		t.Fatalf("expected second subtitle to be deduplicated and DEFAULT=NO:\n%s", got)
+	}
+}
+
+func TestBuildNaturalGOPPlaylistTargetDurationAndByteLimit(t *testing.T) {
+	segs := []cmaf.SegmentSpec{
+		{StartMS: 0, EndMS: 4500}, // rounds to 5s
+	}
+	if _, err := BuildNaturalGOPPlaylist(NaturalGOPPlaylistSpec{
+		InitURI:           "init.mp4",
+		Segments:          segs,
+		TargetDurationSec: 4,
+		SegmentURI:        func(i int, _ cmaf.SegmentSpec) string { return fmt.Sprintf("seg/%d.m4s", i) },
+	}); !errors.Is(err, ErrInvalidManifest) {
+		t.Fatalf("expected ErrInvalidManifest for TargetDurationSec < computed, got %v", err)
+	}
+
+	raw, err := BuildNaturalGOPPlaylist(NaturalGOPPlaylistSpec{
+		InitURI:           "init.mp4",
+		Segments:          segs,
+		TargetDurationSec: 6,
+		SegmentURI:        func(i int, _ cmaf.SegmentSpec) string { return fmt.Sprintf("seg/%d.m4s", i) },
+	})
+	if err != nil {
+		t.Fatalf("BuildNaturalGOPPlaylist(TargetDurationSec=6): %v", err)
+	}
+	if !strings.Contains(string(raw), "#EXT-X-TARGETDURATION:6\n") {
+		t.Fatalf("expected explicit TargetDurationSec=6:\n%s", string(raw))
+	}
+
+	// Verify MaxManifestBytes cap is enforced by the shared VOD formatter.
+	longSeg := strings.Repeat("a", 2048) + ".m4s"
+	_, err = BuildFixedGridPlaylist(FixedGridPlaylistSpec{
+		DurationMS: 1200 * DefaultGridDurationMS,
+		InitURI:    "init.mp4",
+		SegmentURI: func(i int, _, _ int64) string { return fmt.Sprintf("%d-%s", i, longSeg) },
+	})
+	if !errors.Is(err, ErrManifestLimit) {
+		t.Fatalf("expected ErrManifestLimit for oversized playlist body, got %v", err)
+	}
+}
