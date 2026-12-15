@@ -437,8 +437,7 @@ func (r *PGRepository) MergeItems(ctx context.Context, targetItemID int64, sourc
 		return MergeResult{}, nil, fmt.Errorf("catalog: refresh user_container_state on merge: %w", err)
 	}
 
-	// 11. Apply deferred library_item_counts decrements, coalesced search_outbox
-	// mutations (1 upsert row + 1 delete row), and transactional PGBus notification.
+	// 11. Apply deferred library_item_counts decrements and stamp search_updated_at.
 	countDeltas := make(map[pg.LibraryCountKey]int, 1)
 	for _, id := range dedupSources {
 		if src := found[id]; src.deletedAt == nil {
@@ -906,7 +905,7 @@ func (r *PGRepository) FindItemsByExternalID(ctx context.Context, libraryID int6
 }
 
 // MergeItems executes a transactional lossless merge, evicts affected item details
-// and user playstate caches, refreshes the library CQRS shard, and publishes search_outbox + TopicCatalogWakeup.
+// and user playstate caches, and notifies local catalog listeners.
 func (s *Service) MergeItems(ctx context.Context, targetItemID int64, sourceItemIDs []int64) (MergeResult, error) {
 	igRepo, ok := s.repo.(IdentityGraphRepository)
 	if !ok {

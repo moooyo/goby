@@ -18,6 +18,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/moooyo/goby/internal/core/catalog"
+	"github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/ingest"
 	"github.com/moooyo/goby/internal/core/media"
@@ -741,9 +742,9 @@ func TestOnDemandProbeSingleflightAndCorruptFailure(t *testing.T) {
 
 func TestPG17TwoPhaseColdScanAndOnDemandRustProbe(t *testing.T) {
 	dbURL := strings.TrimSpace(os.Getenv("GOBY_PG17_TEST_URL"))
-	helperBin := strings.TrimSpace(os.Getenv("GOBY_HELPER_BIN"))
+	helperBin := compute.ResolveLocalHelperBin("")
 	if dbURL == "" || helperBin == "" {
-		t.Skip("set GOBY_PG17_TEST_URL and GOBY_HELPER_BIN to run real PG17 + Rust two-phase probe E2E")
+		t.Skip("set GOBY_PG17_TEST_URL and GOBY_MEDIA_WORKER_BIN to run real PG17 + Rust two-phase probe E2E")
 	}
 	ffmpegBin, err := exec.LookPath("ffmpeg")
 	if err != nil {

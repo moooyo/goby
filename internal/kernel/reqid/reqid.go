@@ -6,8 +6,7 @@ import (
 	"strings"
 )
 
-// Header is the canonical HTTP correlation request ID header propagated across
-// homogeneous goby nodes and stateless goby-worker processes.
+// Header is the canonical HTTP correlation request ID header propagated across requests.
 const Header = "X-Request-Id"
 
 const maxIDLength = 128

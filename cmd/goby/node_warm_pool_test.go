@@ -421,7 +421,7 @@ func TestSingleNodeWarmPoolWiringAndFallback(t *testing.T) {
 
 func TestConfigWarmPoolSingleNodeEnvVars(t *testing.T) {
 	env := map[string]string{
-		"GOBY_HELPER_BIN":          "/usr/local/bin/goby-gpu-helper",
+		"GOBY_MEDIA_WORKER_BIN":    "/usr/local/bin/goby-media-worker",
 		"GOBY_WARM_POOL_SIZE":      "4",
 		"GOBY_MAX_JOBS_PER_HELPER": "128",
 		"GOBY_GPU_CACHE_DIR":       "/var/cache/goby-gpu",
@@ -430,7 +430,7 @@ func TestConfigWarmPoolSingleNodeEnvVars(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadConfig: %v", err)
 	}
-	if cfg.HelperBin != "/usr/local/bin/goby-gpu-helper" ||
+	if cfg.HelperBin != "/usr/local/bin/goby-media-worker" ||
 		cfg.WarmPoolSize != 4 ||
 		cfg.MaxJobsPerHelper != 128 ||
 		cfg.GPUCacheDir != "/var/cache/goby-gpu" {

@@ -273,7 +273,7 @@ export function PlaybackPage({
         <div>
           <h1 className="page-title">Active Playback &amp; Diagnostics</h1>
           <p className="page-subtitle">
-            Observe cluster-wide live streams from <code>GET /admin/v1/playback/active</code>, stop active sessions, and inspect planning decisions from <code>GET /admin/v1/playback/diagnostics</code>.
+            Observe active live streams from <code>GET /admin/v1/playback/active</code>, stop active sessions, and inspect planning decisions from <code>GET /admin/v1/playback/diagnostics</code>.
           </p>
         </div>
         <div className="page-actions">

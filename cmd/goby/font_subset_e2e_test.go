@@ -22,10 +22,7 @@ import (
 )
 
 func TestRealRustHelperFontSubsetEndToEnd(t *testing.T) {
-	helperBin := compute.ResolveLocalHelperBin(firstNonEmpty(
-		strings.TrimSpace(os.Getenv("GOBY_MEDIA_WORKER_BIN")),
-		strings.TrimSpace(os.Getenv("GOBY_HELPER_BIN")),
-	))
+	helperBin := compute.ResolveLocalHelperBin("")
 	if helperBin == "" {
 		t.Skip("goby-media-worker not found; skipping real Rust font subset E2E")
 	}

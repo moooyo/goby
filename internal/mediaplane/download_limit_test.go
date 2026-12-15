@@ -35,8 +35,8 @@ func TestDownloadLimitOnLiveHTTPRanges(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		url := func(id int64, worker bool) string {
-			tok, _, err := s.MintAssetTicket(ticket.Claims{UserID: 1, SessionID: 2, PlaybackID: id, WorkerSource: worker, AssetID: 7, MediaRevision: 1, AllowDirect: true}, time.Minute)
+		url := func(id int64) string {
+			tok, _, err := s.MintAssetTicket(ticket.Claims{UserID: 1, SessionID: 2, PlaybackID: id, AssetID: 7, MediaRevision: 1, AllowDirect: true}, time.Minute)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -74,7 +74,7 @@ func TestDownloadLimitOnLiveHTTPRanges(t *testing.T) {
 				t.Fatalf("incorrect partial response: %q", w.Body.String())
 			}
 		}
-		path := url(8, false)
+		path := url(8)
 		a0 := begin(t.Context(), path)
 		check(a0, "2")
 		a1 := begin(t.Context(), path)
@@ -84,11 +84,7 @@ func TestDownloadLimitOnLiveHTTPRanges(t *testing.T) {
 		finish(a0)
 		check(next, "2")
 
-		// A worker source read bypasses user download lanes.
-		source := begin(t.Context(), url(8, true))
-		finish(source)
-
-		other := begin(t.Context(), url(9, false))
+		other := begin(t.Context(), url(9))
 		check(other, "2")
 		finish(other)
 

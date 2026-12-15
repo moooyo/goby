@@ -32,7 +32,7 @@ func TestPG17UnifiedBulkUpsertBatchAllShapes(t *testing.T) {
 	}
 	defer pools.Close()
 
-	direct := pools.DirectPool()
+	direct := pools.Background
 	if err := pg.Migrate(ctx, direct); err != nil {
 		t.Fatalf("pg.Migrate: %v", err)
 	}
@@ -370,7 +370,7 @@ func TestPG17Wave1AScopedPrefixETagDurableJobsAndCuration(t *testing.T) {
 	}
 	defer pools.Close()
 
-	direct := pools.DirectPool()
+	direct := pools.Background
 	if err := pg.Migrate(ctx, direct); err != nil {
 		t.Fatalf("pg.Migrate: %v", err)
 	}
@@ -618,7 +618,7 @@ func TestPG17PartitionedIncrementalScanResumeAndDelta(t *testing.T) {
 	}
 	defer pools.Close()
 
-	direct := pools.DirectPool()
+	direct := pools.Background
 	if err := pg.Migrate(ctx, direct); err != nil {
 		t.Fatalf("pg.Migrate: %v", err)
 	}

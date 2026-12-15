@@ -27,8 +27,6 @@ Tier describes the resulting plan, not a fallback ladder climbed during delivery
 
 External subtitle rendering is preferred when feasible. A subwindow cannot be implemented by handing out unrestricted direct-file bytes and trusting the player to stop.
 
-Three environment controls are independent and off by default: `GOBY_AUTO_OPTIMIZE_SOURCE`, `GOBY_WEB_SIMPLE_DIRECT`, and `GOBY_REUSE_TRANSCODE_AUDIO`. See [configuration](../../cmd/goby/config.go).
-
 ## Time coordinates
 
 Domain positions use milliseconds; convert at protocol boundaries. Let `[s,e)` be the visible interval in a physical source, `a` the decode anchor at or before `s`, `S` an absolute source timestamp, and `p` the accumulated duration of earlier parts. For an anchored fragment stream:

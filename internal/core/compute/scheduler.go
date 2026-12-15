@@ -90,8 +90,8 @@ type SegmentRequest struct {
 
 	// DemuxWindowReader optionally supplies a Demux-at-Edge container chunk stream
 	// for mainstream (~95%) indexable containers (MP4/MKV), returning the reader
-	// and exact keyframe preRollMS before startMS. When nil, runners fall back
-	// to local direct-read or SourceRangeURL for ~5% exotic containers.
+	// and exact keyframe preRollMS before startMS. When nil, the local worker
+	// falls back to direct POSIX fd / URL reads.
 	DemuxWindowReader func(ctx context.Context, startMS int64, windowMS int64) (rc io.ReadCloser, preRollMS int64, err error)
 
 	// DemuxInputFormat optionally specifies the FFmpeg input format (e.g. "mp4")
@@ -107,10 +107,6 @@ type SegmentRequest struct {
 	// storage backend's os.Root so local HelperPoolRunner passes it directly via
 	// SCM_RIGHTS (InputMode: "fd") with zero symlink TOCTOU window.
 	OpenLocalFile func(ctx context.Context) (*os.File, error)
-
-	// SourceRangeURL optionally carries a scoped read-only HTTP Range fallback ticket
-	// for ~5% exotic containers dispatched to remote workers.
-	SourceRangeURL string
 
 	// SegmentSchedule optionally provides exact natural-GOP [StartMS, EndMS)
 	// boundaries per segment index. When non-empty in ModeAudioCMAF, runners

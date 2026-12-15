@@ -94,7 +94,7 @@ func (s *Service) authorizeAssetRequest(r *http.Request) (ticket.Claims, int64, 
 }
 
 func (s *Service) observeRoute(r *http.Request, claims ticket.Claims, video, audio string) {
-	if r.Method == http.MethodGet && !claims.WorkerSource && r.Context().Err() == nil {
+	if r.Method == http.MethodGet && r.Context().Err() == nil {
 		s.diagnostics.Observe(claims.PlaybackID, claims.IntentRevision, claims.AssetID, video, audio, false)
 	}
 }
@@ -109,17 +109,13 @@ func (s *Service) handleDirect(w http.ResponseWriter, r *http.Request) {
 		writeError(w, ErrForbidden)
 		return
 	}
-	// A transcode holds the viewer lane while its worker reads this source.
-	// Only the scheduler can mint a signed worker-source grant.
-	if !claims.WorkerSource {
-		tw, release, err := s.admitDownload(w, r, claims)
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		defer release()
-		w = tw
+	tw, release, err := s.admitDownload(w, r, claims)
+	if err != nil {
+		writeError(w, err)
+		return
 	}
+	defer release()
+	w = tw
 	if err := s.serveOriginal(r.Context(), w, r, assetID, claims, false); err != nil {
 		writeError(w, err)
 	} else {

@@ -202,7 +202,6 @@ type ExtendedOpsMetricsConfig struct {
 	SearchSyncer   *catalog.SearchSyncer
 	SearchRestarts *atomic.Int64
 	Identity       *identity.Service
-	BusEpochResets *atomic.Int64
 	JobQueue       jobs.Queue
 	JobCacheTTL    time.Duration
 	Now            func() time.Time
@@ -212,8 +211,6 @@ type extendedOpsMetricsCollector struct {
 	searchClient   *search.Client
 	searchSyncer   *catalog.SearchSyncer
 	searchRestarts *atomic.Int64
-	identity       *identity.Service
-	busEpochResets *atomic.Int64
 	jobQueue       jobs.Queue
 	now            func() time.Time
 
@@ -226,14 +223,12 @@ type extendedOpsMetricsCollector struct {
 }
 
 // NewExtendedOpsMetricsCollector constructs an ExtendedOpsMetricsProvider that
-// aggregates search, revocation, event-bus, and job queue stats.
+// aggregates search and job queue stats.
 func NewExtendedOpsMetricsCollector(cfg ExtendedOpsMetricsConfig) ExtendedOpsMetricsProvider {
 	return &extendedOpsMetricsCollector{
 		searchClient:   cfg.SearchClient,
 		searchSyncer:   cfg.SearchSyncer,
 		searchRestarts: cfg.SearchRestarts,
-		identity:       cfg.Identity,
-		busEpochResets: cfg.BusEpochResets,
 		jobQueue:       cfg.JobQueue,
 		now:            cfg.Now,
 		jobCacheTTL:    cfg.JobCacheTTL,
@@ -263,9 +258,6 @@ func (a *extendedOpsMetricsCollector) ExtendedOpsMetrics() ExtendedOpsMetricsSna
 	}
 	if a.searchRestarts != nil {
 		snap.SearchRestarts = a.searchRestarts.Load()
-	}
-	if a.busEpochResets != nil {
-		snap.BusEpochResets = a.busEpochResets.Load()
 	}
 	snap.JobsQueued, snap.JobsRunning, snap.JobsFailed = a.sampleJobCounts(now)
 	return snap

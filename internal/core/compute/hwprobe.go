@@ -8,16 +8,14 @@ import (
 )
 
 // ProbeHardware runs real startup hardware encode, decode, and GPU filter
-// micro-probes in-process via the Rust goby-gpu-helper (`--probe-hw`) so both
-// single-node goby deployments and stateless goby-worker processes share the
-// exact same zero-CLI-ffmpeg capability probing implementation.
+// micro-probes via the Rust goby-media-worker (`--probe-hw`).
 func ProbeHardware(ctx context.Context, helperBin, backend, devicePath string) ffmpeg.HardwareMatrix {
 	hw, _ := gpupool.ProbeHardwareWithHelper(ctx, helperBin, backend, devicePath)
 	return hw
 }
 
 // ProbeHardwareWithEncoders probes both the local hardware capability matrix
-// and the compiled-in software video encoders via goby-gpu-helper `--probe-hw`.
+// and the compiled-in software video encoders via goby-media-worker `--probe-hw`.
 func ProbeHardwareWithEncoders(ctx context.Context, helperBin, backend, devicePath string) (ffmpeg.HardwareMatrix, []string) {
 	return gpupool.ProbeHardwareWithHelper(ctx, helperBin, backend, devicePath)
 }

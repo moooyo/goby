@@ -13,8 +13,8 @@ import (
 	"syscall"
 )
 
-// Control channel wire format shared between goby / goby-worker (Go) and
-// resident goby-gpu-helper subprocesses (Rust/libav) over an inherited
+// Control channel wire format shared between goby (Go) and resident
+// goby-media-worker subprocesses (Rust/libav) over an inherited
 // anonymous AF_UNIX socketpair (SOCK_SEQPACKET on Linux, SOCK_STREAM on other
 // platforms; fd 3 in child):
 //

@@ -21,8 +21,8 @@ import (
 
 const openMetricsContentType = "application/openmetrics-text; version=1.0.0; charset=utf-8"
 
-// ExtendedOpsMetricsSnapshot captures point-in-time search sync,
-// background job queue, revocation freshness, and event-bus epoch reset telemetry.
+// ExtendedOpsMetricsSnapshot captures point-in-time search sync and background
+// job queue telemetry.
 type ExtendedOpsMetricsSnapshot struct {
 	InvalidationAge     time.Duration
 	SearchVisibilityLag time.Duration
@@ -34,8 +34,6 @@ type ExtendedOpsMetricsSnapshot struct {
 	JobsQueued          int64
 	JobsRunning         int64
 	JobsFailed          int64
-	RevocationStale     bool
-	BusEpochResets      int64
 }
 
 // ExtendedOpsMetricsProvider exposes extended operational telemetry for
@@ -570,10 +568,6 @@ func (h *Handler) handleMetrics(w http.ResponseWriter, r *http.Request, _ identi
 		if ext.SearchReady {
 			searchReady = 1
 		}
-		revocationStale := 0
-		if ext.RevocationStale {
-			revocationStale = 1
-		}
 
 		sb.WriteString("# HELP goby_search_ready Whether the local Tantivy search index is running and caught up (1=ready, 0=not ready).\n")
 		sb.WriteString("# TYPE goby_search_ready gauge\n")
@@ -609,14 +603,6 @@ func (h *Handler) handleMetrics(w http.ResponseWriter, r *http.Request, _ identi
 		sb.WriteString("# HELP goby_jobs_failed Number of failed background jobs.\n")
 		sb.WriteString("# TYPE goby_jobs_failed gauge\n")
 		fmt.Fprintf(&sb, "goby_jobs_failed %d\n", ext.JobsFailed)
-
-		sb.WriteString("# HELP goby_identity_revocation_stale Whether the identity revocation cache freshness fuse has tripped (1=stale, 0=fresh).\n")
-		sb.WriteString("# TYPE goby_identity_revocation_stale gauge\n")
-		fmt.Fprintf(&sb, "goby_identity_revocation_stale %d\n", revocationStale)
-
-		sb.WriteString("# HELP goby_bus_epoch_resets_total Total event-bus epoch reset notifications observed by this node.\n")
-		sb.WriteString("# TYPE goby_bus_epoch_resets_total counter\n")
-		fmt.Fprintf(&sb, "goby_bus_epoch_resets_total %d\n", ext.BusEpochResets)
 	}
 
 	samples := []runtimemetrics.Sample{

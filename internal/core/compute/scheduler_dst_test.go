@@ -144,7 +144,6 @@ func dstMakeRequest(sessionID, assetID int64, track string, segIndex int) Segmen
 		Mode:            mode,
 		WindowSpec:      winSpec,
 		AudioSpec:       audSpec,
-		SourceRangeURL:  fmt.Sprintf("http://127.0.0.1:8096/media/v1/assets/%d/direct", assetID),
 	}
 }
 
