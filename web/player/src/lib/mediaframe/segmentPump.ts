@@ -59,29 +59,30 @@ export class RetryableSegmentError extends Error {
   }
 }
 
-interface PrefetchedFetch {
-  readonly controller: AbortController;
-  readonly promise: Promise<Response>;
+interface ConsumerHandle {
+  readonly kind: 'prefetch' | 'caller';
+  readonly cleanup?: () => void;
+  response?: Response;
 }
 
-interface ActiveHandoff {
+interface InflightEntry {
+  readonly url: string;
   readonly controller: AbortController;
-  readonly cleanup: () => void;
+  readonly promise: Promise<Response>;
+  readonly consumers: Set<ConsumerHandle>;
+  prefetchToken: ConsumerHandle | null;
 }
 
 /**
- * Manages cached `init.mp4` byte payloads and in-flight speculative startup
- * prefetches (init + first media segment overlapped with `MediaSource` `sourceopen`),
- * preserving caller cancellation from prefetch handoff all the way through
- * response-body consumption.
+ * Manages cached `init.mp4` byte payloads and a single ref-counted in-flight
+ * fetch table (`url -> InflightEntry`) for speculative startup prefetches and
+ * caller-driven pulls, preserving cancellation from prefetch handoff all the
+ * way through response-body consumption.
  */
 export class SegmentFetchStore {
   readonly media = new MediaFetch();
   private readonly initCache = new Map<string, Uint8Array>();
-  private readonly prefetchedInit = new Map<string, PrefetchedFetch>();
-  private readonly prefetchedSeg = new Map<string, PrefetchedFetch>();
-  private readonly pendingHandoffControllers = new Set<AbortController>();
-  private readonly activeHandoffs = new Map<Response, ActiveHandoff>();
+  private readonly inflight = new Map<string, InflightEntry>();
 
   getCachedInit(url: string): Uint8Array | undefined {
     return this.initCache.get(url);
@@ -93,119 +94,209 @@ export class SegmentFetchStore {
 
   prefetchInit(url: string): void {
     if (this.initCache.has(url)) return;
-    this.startPrefetch(this.prefetchedInit, url);
+    this.startPrefetch(url);
   }
 
   prefetchSegment(url: string): void {
-    this.startPrefetch(this.prefetchedSeg, url);
+    this.startPrefetch(url);
   }
 
   fetchInit(url: string, signal: AbortSignal): Promise<Response> {
-    return this.fetchWithPrefetch(this.prefetchedInit, url, signal);
+    return this.fetchOrAttach(url, signal);
   }
 
   fetchSegment(url: string, signal: AbortSignal): Promise<Response> {
-    return this.fetchWithPrefetch(this.prefetchedSeg, url, signal);
+    return this.fetchOrAttach(url, signal);
   }
 
   /**
-   * Releases abort forwarding for a completed response whose body has been
-   * fully consumed or closed.
+   * Releases a consumer cleanly after its response body has been fully
+   * consumed or closed without aborting the underlying fetch controller.
    */
   releaseResponse(resp: Response | null | undefined): void {
     if (!resp) return;
-    const entry = this.activeHandoffs.get(resp);
-    if (!entry) return;
-    this.activeHandoffs.delete(resp);
-    entry.cleanup();
+    const match = this.findConsumerByResponse(resp);
+    if (!match) return;
+    this.detachConsumer(match.entry, match.consumer, false);
   }
 
   /**
-   * Aborts the underlying prefetch controller for a handed-off response before
-   * releasing ownership (used when body reading stops early or fails).
+   * Detaches a consumer whose body reading stopped early or failed, aborting
+   * the underlying fetch controller once zero consumers remain.
    */
   abortResponse(resp: Response | null | undefined): void {
     if (!resp) return;
-    const entry = this.activeHandoffs.get(resp);
-    if (!entry) return;
-    this.activeHandoffs.delete(resp);
-    entry.controller.abort();
-    entry.cleanup();
+    const match = this.findConsumerByResponse(resp);
+    if (!match) return;
+    this.detachConsumer(match.entry, match.consumer, true);
+  }
+
+  /**
+   * Aborts every in-flight fetch (unclaimed prefetches and active consumers)
+   * and clears the inflight table.
+   */
+  abortAll(): void {
+    for (const entry of this.inflight.values()) {
+      for (const consumer of entry.consumers) {
+        consumer.cleanup?.();
+      }
+      entry.consumers.clear();
+      entry.prefetchToken = null;
+      entry.controller.abort();
+    }
+    this.inflight.clear();
   }
 
   abortAllPrefetches(): void {
-    for (const entry of this.prefetchedInit.values()) {
-      entry.controller.abort();
-    }
-    this.prefetchedInit.clear();
-    for (const entry of this.prefetchedSeg.values()) {
-      entry.controller.abort();
-    }
-    this.prefetchedSeg.clear();
-    for (const entry of this.activeHandoffs.values()) {
-      entry.controller.abort();
-      entry.cleanup();
-    }
-    this.activeHandoffs.clear();
-    for (const controller of this.pendingHandoffControllers) {
-      controller.abort();
-    }
-    this.pendingHandoffControllers.clear();
+    this.abortAll();
   }
 
-  private startPrefetch(cache: Map<string, PrefetchedFetch>, url: string): void {
-    if (cache.has(url)) return;
+  private startPrefetch(url: string): void {
+    if (this.inflight.has(url)) return;
     const controller = new AbortController();
     const promise = this.media.get(url, controller.signal);
-    // Prevent unhandled rejection if destroyed or aborted before consumption.
-    promise.catch(() => undefined);
-    cache.set(url, { controller, promise });
-  }
-
-  private fetchWithPrefetch(
-    cache: Map<string, PrefetchedFetch>,
-    url: string,
-    signal: AbortSignal,
-  ): Promise<Response> {
-    const prefetched = cache.get(url);
-    if (!prefetched) {
-      return this.media.get(url, signal);
-    }
-    cache.delete(url);
-    if (signal.aborted) {
-      prefetched.controller.abort();
-      return Promise.reject(new DOMException('Aborted', 'AbortError'));
-    }
-    const forwardAbort = () => prefetched.controller.abort();
-    signal.addEventListener('abort', forwardAbort, { once: true });
-    this.pendingHandoffControllers.add(prefetched.controller);
-
-    const cleanup = () => {
-      signal.removeEventListener('abort', forwardAbort);
-      this.pendingHandoffControllers.delete(prefetched.controller);
+    const prefetchToken: ConsumerHandle = { kind: 'prefetch' };
+    const entry: InflightEntry = {
+      url,
+      controller,
+      promise,
+      consumers: new Set([prefetchToken]),
+      prefetchToken,
     };
+    this.inflight.set(url, entry);
 
-    return prefetched.promise.then(
-      (resp) => {
-        if (signal.aborted) {
-          prefetched.controller.abort();
-          cleanup();
-          void resp.body?.cancel().catch(() => undefined);
-          throw new DOMException('Aborted', 'AbortError');
+    // Prevent unhandled rejections if destroyed/aborted before consumption, and
+    // evict a failed unclaimed prefetch so a subsequent pull starts fresh.
+    promise.then(
+      () => undefined,
+      () => {
+        if (
+          entry.prefetchToken === prefetchToken &&
+          entry.consumers.size === 1 &&
+          entry.consumers.has(prefetchToken)
+        ) {
+          this.detachConsumer(entry, prefetchToken, false);
         }
-        // Keep forwardAbort connected across response-body consumption until
-        // the caller invokes releaseResponse() or abortResponse().
-        this.activeHandoffs.set(resp, {
-          controller: prefetched.controller,
-          cleanup,
-        });
-        return resp;
-      },
-      (err) => {
-        cleanup();
-        throw err;
       },
     );
+  }
+
+  private fetchOrAttach(url: string, signal: AbortSignal): Promise<Response> {
+    const existing = this.inflight.get(url);
+    if (existing && existing.prefetchToken) {
+      if (signal.aborted) {
+        this.detachConsumer(existing, existing.prefetchToken, true);
+        return Promise.reject(new DOMException('Aborted', 'AbortError'));
+      }
+      return this.attachConsumer(existing, signal);
+    }
+
+    if (signal.aborted) {
+      return Promise.reject(new DOMException('Aborted', 'AbortError'));
+    }
+
+    if (existing) {
+      return this.media.get(url, signal);
+    }
+
+    const controller = new AbortController();
+    const promise = this.media.get(url, controller.signal);
+    promise.catch(() => undefined);
+    const entry: InflightEntry = {
+      url,
+      controller,
+      promise,
+      consumers: new Set(),
+      prefetchToken: null,
+    };
+    this.inflight.set(url, entry);
+    return this.attachConsumer(entry, signal);
+  }
+
+  private attachConsumer(entry: InflightEntry, signal: AbortSignal): Promise<Response> {
+    return new Promise<Response>((resolve, reject) => {
+      let settled = false;
+      const onAbort = () => {
+        this.detachConsumer(entry, consumer, true);
+        if (!settled) {
+          settled = true;
+          reject(new DOMException('Aborted', 'AbortError'));
+        }
+      };
+      const consumer: ConsumerHandle = {
+        kind: 'caller',
+        cleanup: () => {
+          signal.removeEventListener('abort', onAbort);
+        },
+      };
+
+      // Attach caller before removing the prefetch token so the ref-count never
+      // dips to zero during handoff.
+      entry.consumers.add(consumer);
+      if (entry.prefetchToken) {
+        this.detachConsumer(entry, entry.prefetchToken, false);
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+
+      entry.promise.then(
+        (resp) => {
+          if (settled || signal.aborted || !entry.consumers.has(consumer)) {
+            this.detachConsumer(entry, consumer, true);
+            if (entry.consumers.size === 0) {
+              void resp.body?.cancel().catch(() => undefined);
+            }
+            if (!settled) {
+              settled = true;
+              reject(new DOMException('Aborted', 'AbortError'));
+            }
+            return;
+          }
+          consumer.response = resp;
+          settled = true;
+          resolve(resp);
+        },
+        (err) => {
+          this.detachConsumer(entry, consumer, false);
+          if (!settled) {
+            settled = true;
+            reject(err);
+          }
+        },
+      );
+    });
+  }
+
+  private detachConsumer(
+    entry: InflightEntry,
+    consumer: ConsumerHandle,
+    abortIfLast: boolean,
+  ): void {
+    if (!entry.consumers.delete(consumer)) return;
+    consumer.cleanup?.();
+    if (entry.prefetchToken === consumer) {
+      entry.prefetchToken = null;
+    }
+    if (entry.consumers.size === 0) {
+      if (this.inflight.get(entry.url) === entry) {
+        this.inflight.delete(entry.url);
+      }
+      if (abortIfLast) {
+        entry.controller.abort();
+      }
+    }
+  }
+
+  private findConsumerByResponse(
+    resp: Response,
+  ): { readonly entry: InflightEntry; readonly consumer: ConsumerHandle } | null {
+    for (const entry of this.inflight.values()) {
+      for (const consumer of entry.consumers) {
+        if (consumer.response === resp) {
+          return { entry, consumer };
+        }
+      }
+    }
+    return null;
   }
 }
 

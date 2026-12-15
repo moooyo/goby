@@ -14,14 +14,21 @@ import { DEFAULT_USER_PREFS } from '../../lib/preferences.ts';
 import type { QualityOption } from '../../lib/quality.ts';
 import type { TrackMemoryEntry } from '../../lib/trackMemory.ts';
 import {
+  createDefaultPlaybackAdapter,
+  DirectPlaybackAdapter,
+  SafariHlsPlaybackAdapter,
+  type PlaybackAdapter,
+  type PlaybackAdapterContext,
+} from './playbackAdapter.ts';
+import {
   initialPartPositionMs,
   PlayerController,
-  type NativePlayerHandle,
   type PlayerApiLike,
   type PlayerControllerDeps,
   type PlaybackPhase,
   type TimerHandle,
 } from './playerStore.ts';
+import { RecoveryBudget } from './sessionNegotiator.ts';
 
 interface Deferred<T> {
   promise: Promise<T>;
@@ -113,6 +120,138 @@ class FakeClock {
   pendingCount(): number {
     return this.timeouts.size + this.intervals.size;
   }
+}
+
+interface FakeVideoElement {
+  src: string;
+  currentTime: number;
+  duration: number;
+  videoWidth: number;
+  videoHeight: number;
+  volume: number;
+  muted: boolean;
+  playbackRate: number;
+  paused: boolean;
+  playCount: number;
+  pauseCount: number;
+  loadCount: number;
+  removedSrcCount: number;
+  canPlayHls: boolean;
+  frameCallbacks: Map<number, () => void>;
+  cancelledFrames: number[];
+  emit: (event: string) => void;
+  listenerCount: (event: string) => number;
+  asHtmlVideoElement: () => HTMLVideoElement;
+}
+
+function createFakeVideo(options: { canPlayHls?: boolean; withRvfc?: boolean } = {}): FakeVideoElement {
+  const listeners = new Map<string, Set<{ fn: () => void; once: boolean }>>();
+  let nextFrameId = 1;
+  const frameCallbacks = new Map<number, () => void>();
+  const cancelledFrames: number[] = [];
+
+  const fake: FakeVideoElement = {
+    src: '',
+    currentTime: 0,
+    duration: 120,
+    videoWidth: 1920,
+    videoHeight: 1080,
+    volume: 1,
+    muted: false,
+    playbackRate: 1,
+    paused: true,
+    playCount: 0,
+    pauseCount: 0,
+    loadCount: 0,
+    removedSrcCount: 0,
+    canPlayHls: options.canPlayHls ?? false,
+    frameCallbacks,
+    cancelledFrames,
+    emit(event: string) {
+      const set = listeners.get(event);
+      if (!set) return;
+      for (const entry of [...set]) {
+        if (entry.once) set.delete(entry);
+        entry.fn();
+      }
+    },
+    listenerCount(event: string) {
+      return listeners.get(event)?.size ?? 0;
+    },
+    asHtmlVideoElement() {
+      return element as unknown as HTMLVideoElement;
+    },
+  };
+
+  const element: Record<string, unknown> = {
+    get src() { return fake.src; },
+    set src(v: string) { fake.src = v; },
+    get currentTime() { return fake.currentTime; },
+    set currentTime(v: number) { fake.currentTime = v; },
+    get duration() { return fake.duration; },
+    get videoWidth() { return fake.videoWidth; },
+    get videoHeight() { return fake.videoHeight; },
+    get volume() { return fake.volume; },
+    set volume(v: number) { fake.volume = v; },
+    get muted() { return fake.muted; },
+    set muted(v: boolean) { fake.muted = v; },
+    get playbackRate() { return fake.playbackRate; },
+    set playbackRate(v: number) { fake.playbackRate = v; },
+    get paused() { return fake.paused; },
+    canPlayType(type: string) {
+      return type === 'application/vnd.apple.mpegurl' && fake.canPlayHls ? 'maybe' : '';
+    },
+    play() {
+      fake.playCount += 1;
+      fake.paused = false;
+      return Promise.resolve();
+    },
+    pause() {
+      fake.pauseCount += 1;
+      fake.paused = true;
+    },
+    removeAttribute(name: string) {
+      if (name === 'src') {
+        fake.src = '';
+        fake.removedSrcCount += 1;
+      }
+    },
+    load() {
+      fake.loadCount += 1;
+    },
+    addEventListener(event: string, fn: () => void, opts?: { once?: boolean }) {
+      let set = listeners.get(event);
+      if (!set) {
+        set = new Set();
+        listeners.set(event, set);
+      }
+      set.add({ fn, once: Boolean(opts?.once) });
+    },
+    removeEventListener(event: string, fn: () => void) {
+      const set = listeners.get(event);
+      if (!set) return;
+      for (const entry of set) {
+        if (entry.fn === fn) {
+          set.delete(entry);
+          break;
+        }
+      }
+    },
+  };
+
+  if (options.withRvfc) {
+    element.requestVideoFrameCallback = (cb: () => void) => {
+      const id = nextFrameId++;
+      frameCallbacks.set(id, cb);
+      return id;
+    };
+    element.cancelVideoFrameCallback = (id: number) => {
+      cancelledFrames.push(id);
+      frameCallbacks.delete(id);
+    };
+  }
+
+  return fake;
 }
 
 function makeItemDetail(overrides: Partial<ItemDetail> = {}): ItemDetail {
@@ -312,6 +451,7 @@ function createHarness(options: {
       last_played_unix: 0,
     }),
     getTrickplayBifUrl: (assetId, ticket) => `/media/v1/trickplay/${assetId}/trickplay.bif?ticket=${ticket}`,
+    resolveMediaUrl: (raw) => raw,
     ...options.apiOverrides,
   };
 
@@ -410,7 +550,7 @@ test('PlayerController progresses cleanly through idle -> loading_item -> negoti
   assert.equal(attachingSnap.renditionLadder.length, 2);
   assert.equal(controller.playbackClock.getPositionMs(), 12_000);
 
-  controller.handleAttachReady(attachingSnap.sessionAttachedEpoch, [
+  controller.handleAttachReady(attachingSnap.sessionEpoch, [
     { width: 1920, height: 1080, bitrate_bps: 8_000_000 },
     { width: 1280, height: 720, bitrate_bps: 4_000_000 },
   ]);
@@ -499,23 +639,36 @@ test('PlayerController epoch guards cancel and ignore stale async responses acro
 });
 
 test('PlayerController audio switching uses zero-RTT MSE hot-switch when supported and renegotiates otherwise', async () => {
-  const harness = createHarness();
+  const hotSwitchedTracks: number[] = [];
+  let allowHotSwitch = true;
+  let attachCount = 0;
+  let disposeCount = 0;
+
+  const harness = createHarness({
+    depsOverrides: {
+      createAdapter: (): PlaybackAdapter => ({
+        kind: 'mse',
+        attach() {
+          attachCount += 1;
+        },
+        selectAudioTrack(idx) {
+          hotSwitchedTracks.push(idx);
+          return allowHotSwitch;
+        },
+        selectVideoVariant: () => true,
+        dispose() {
+          disposeCount += 1;
+        },
+      }),
+    },
+  });
   const { controller } = harness;
+  const video = createFakeVideo();
+  controller.mountVideo(video.asHtmlVideoElement());
 
   controller.loadMedia({ itemId: 101, restart: false });
   await flushMicrotasks();
-
-  const epoch1 = controller.getSnapshot().sessionAttachedEpoch;
-  const hotSwitchedTracks: number[] = [];
-  let allowHotSwitch = true;
-  const mockNativePlayer: NativePlayerHandle = {
-    selectAudioTrack: (idx) => {
-      hotSwitchedTracks.push(idx);
-      return allowHotSwitch;
-    },
-    selectVideoVariant: () => true,
-  };
-  assert.equal(controller.registerNativePlayer(epoch1, mockNativePlayer), true);
+  assert.equal(attachCount, 1);
 
   // Hot-switch path: no renegotiation.
   const hotRes = controller.selectAudioTrack(1);
@@ -534,13 +687,16 @@ test('PlayerController audio switching uses zero-RTT MSE hot-switch when support
   assert.equal(renegRes.mode, 'renegotiate');
   assert.equal(controller.getSnapshot().negotiatedAudioIdx, 0);
   assert.equal(controller.getSnapshot().renegotiateCount, 1);
+  assert.equal(disposeCount, 1);
   await flushMicrotasks();
 
   assert.equal(harness.sessionCalls.length, 2);
   assert.equal(harness.sessionCalls[1]!.req.preferred_audio_idx, 0);
   assert.equal(harness.sessionCalls[1]!.req.start_position_ms, 88_000);
+  assert.equal(attachCount, 2);
 
   controller.dispose();
+  assert.equal(disposeCount, 2);
 });
 
 test('PlayerController subtitle switching distinguishes client-side render vs burn-in renegotiation', async () => {
@@ -576,22 +732,26 @@ test('PlayerController subtitle switching distinguishes client-side render vs bu
 });
 
 test('PlayerController quality switching supports instant ABR lock, server cap renegotiation, and Auto reset', async () => {
-  const harness = createHarness();
+  const variantSelections: Array<'auto' | number> = [];
+  const harness = createHarness({
+    depsOverrides: {
+      createAdapter: (): PlaybackAdapter => ({
+        kind: 'mse',
+        attach() {},
+        selectAudioTrack: () => false,
+        selectVideoVariant(target) {
+          variantSelections.push(target);
+          return true;
+        },
+        dispose() {},
+      }),
+    },
+  });
   const { controller } = harness;
+  controller.mountVideo(createFakeVideo().asHtmlVideoElement());
 
   controller.loadMedia({ itemId: 101, restart: false });
   await flushMicrotasks();
-
-  const epoch1 = controller.getSnapshot().sessionAttachedEpoch;
-  const variantSelections: Array<'auto' | number> = [];
-  const mockNativePlayer: NativePlayerHandle = {
-    selectAudioTrack: () => false,
-    selectVideoVariant: (target) => {
-      variantSelections.push(target);
-      return true;
-    },
-  };
-  controller.registerNativePlayer(epoch1, mockNativePlayer);
 
   // Instant ABR level switch when hlsLevelIndex is bound.
   const abrOpt: QualityOption = {
@@ -688,7 +848,7 @@ test('PlayerController handles expired ticket refresh, HTTP 422 force_transcode,
   // 1) Expired ticket (401 after expires_at_unix_ms) refreshes transparently once.
   controller.onVideoTimeUpdate(120_000);
   clock.advance(4_000_000); // past expires_at_unix_ms (1_700_003_600_000)
-  const epoch1 = controller.getSnapshot().sessionAttachedEpoch;
+  const epoch1 = controller.getSnapshot().sessionEpoch;
   const ticketOutcome = controller.handleNativeFallback(
     epoch1,
     'http_401',
@@ -701,7 +861,7 @@ test('PlayerController handles expired ticket refresh, HTTP 422 force_transcode,
   assert.equal(harness.sessionCalls[1]!.req.start_position_ms, 120_000);
 
   // 2) HTTP 422 on cmaf_remux triggers Tier 3 force_transcode renegotiation.
-  const epoch2 = controller.getSnapshot().sessionAttachedEpoch;
+  const epoch2 = controller.getSnapshot().sessionEpoch;
   const outcome422 = controller.handleNativeFallback(
     epoch2,
     'init_422',
@@ -715,7 +875,7 @@ test('PlayerController handles expired ticket refresh, HTTP 422 force_transcode,
   assert.equal(harness.sessionCalls[2]!.req.force_transcode, true);
 
   // 3) Safari native HLS fallback returns 'safari_hls' without erroring.
-  const epoch3 = controller.getSnapshot().sessionAttachedEpoch;
+  const epoch3 = controller.getSnapshot().sessionEpoch;
   assert.equal(
     controller.handleNativeFallback(epoch3, 'mse_unsupported', undefined, true),
     'safari_hls',
@@ -768,7 +928,7 @@ test('PlayerController coordinates transport state, buffering debounce, heartbea
 
   controller.loadMedia({ itemId: 101, restart: false });
   await flushMicrotasks();
-  controller.handleAttachReady(controller.getSnapshot().sessionAttachedEpoch);
+  controller.handleAttachReady(controller.getSnapshot().sessionEpoch);
 
   // Volume, mute, playbackRate, subtitle offset clamping.
   assert.deepEqual(controller.setVolume(0), { volume: 0, muted: true });
@@ -862,6 +1022,7 @@ test('PlayerController coordinates transport state, buffering debounce, heartbea
 });
 
 test('PlayerController auto-selects hot-switchable preferred audio track without extra renegotiation RTT', async () => {
+  const receivedInitialAudio: Array<number | undefined> = [];
   const harness = createHarness({
     prefs: { ...DEFAULT_USER_PREFS, preferred_audio_lang: 'jpn' },
     apiOverrides: {
@@ -886,9 +1047,21 @@ test('PlayerController auto-selects hot-switchable preferred audio track without
           kind: 'standard',
           ctor: { isTypeSupported: () => true } as unknown as typeof MediaSource,
         }) as ReturnType<PlayerControllerDeps['detectMseEngine']>,
+      createAdapter: (ctx): PlaybackAdapter => {
+        receivedInitialAudio.push(ctx.initialAudioTrackIdx);
+        return {
+          kind: 'mse',
+          attach() {},
+          selectAudioTrack: () => true,
+          selectVideoVariant: () => true,
+          dispose() {},
+        };
+      },
     },
   });
   const { controller } = harness;
+  const video = createFakeVideo();
+  controller.mountVideo(video.asHtmlVideoElement());
 
   controller.loadMedia({ itemId: 101, restart: false });
   await flushMicrotasks();
@@ -896,15 +1069,11 @@ test('PlayerController auto-selects hot-switchable preferred audio track without
   assert.equal(harness.sessionCalls.length, 1);
   assert.equal(controller.getSnapshot().phase, 'attaching');
   assert.equal(controller.getSnapshot().selectedAudioIdx, 1);
-  assert.equal(
-    controller.consumePendingInitialAudioTrackIdx(controller.getSnapshot().sessionAttachedEpoch),
-    1,
-  );
-  // Consuming a second time returns undefined.
-  assert.equal(
-    controller.consumePendingInitialAudioTrackIdx(controller.getSnapshot().sessionAttachedEpoch),
-    undefined,
-  );
+  assert.deepEqual(receivedInitialAudio, [1]);
+
+  // Remounting a new <video> element for the same session does not re-consume the one-shot initial track.
+  controller.mountVideo(createFakeVideo().asHtmlVideoElement());
+  assert.deepEqual(receivedInitialAudio, [1, undefined]);
 
   controller.dispose();
 });
@@ -915,19 +1084,24 @@ test('PlayerController respects manual track selection over late series memory a
     apiOverrides: {
       getItem: () => itemDef.promise,
     },
+    depsOverrides: {
+      createAdapter: (): PlaybackAdapter => ({
+        kind: 'mse',
+        attach() {},
+        selectAudioTrack: () => true,
+        selectVideoVariant: () => true,
+        dispose() {},
+      }),
+    },
   });
   const { controller, clock } = harness;
+  controller.mountVideo(createFakeVideo().asHtmlVideoElement());
 
   controller.loadMedia({ itemId: 101, restart: false });
   await flushMicrotasks();
 
   // User explicitly selects audio track 0 and subtitle track 0 before item detail resolves.
   controller.selectSubtitleTrack(0);
-  const epoch1 = controller.getSnapshot().sessionAttachedEpoch;
-  controller.registerNativePlayer(epoch1, {
-    selectAudioTrack: () => true,
-    selectVideoVariant: () => true,
-  });
   controller.selectAudioTrack(0);
 
   // Late item detail carries series memory pointing to Japanese audio & PGS sub.
@@ -974,7 +1148,7 @@ test('PlayerController respects manual track selection over late series memory a
   fixedHarness.clock.advance(10_000);
 
   const firstOutcome = fixedHarness.controller.handleNativeError(
-    fixedHarness.controller.getSnapshot().sessionAttachedEpoch,
+    fixedHarness.controller.getSnapshot().sessionEpoch,
     'segment_403',
     { httpStatus: 403 },
   );
@@ -983,7 +1157,7 @@ test('PlayerController respects manual track selection over late series memory a
   assert.equal(fixedHarness.sessionCalls.length, 2);
 
   const secondOutcome = fixedHarness.controller.handleNativeError(
-    fixedHarness.controller.getSnapshot().sessionAttachedEpoch,
+    fixedHarness.controller.getSnapshot().sessionEpoch,
     'segment_403',
     { httpStatus: 403 },
   );
@@ -1209,4 +1383,215 @@ test('cross-part initial seeks stay inside the last file, including the exact en
   assert.equal(initialPartPositionMs({ ...session, position_ms: 9100 }), 1100);
   assert.equal(initialPartPositionMs({ ...session, position_ms: 12000 }), 3999);
   assert.equal(initialPartPositionMs(makeSession({ position_ms: 1000 })), 1000);
+});
+
+test('PlayerController mountVideo manages adapter attach, Safari HLS fallback, PiP, download meter, and teardown without React effects', async () => {
+  const events: string[] = [];
+  const createdContexts: Array<{ ctx: PlaybackAdapterContext; forceSafariHls: boolean }> = [];
+
+  const harness = createHarness({
+    apiOverrides: {
+      startPlaybackSession: async (req) => {
+        harness.sessionCalls.push({ req });
+        return makeSession({
+          session_id: harness.sessionCalls.length,
+          item_id: req.item_id,
+          parallel_limit: 4,
+          position_ms: req.start_position_ms ?? 15_000,
+        });
+      },
+    },
+    depsOverrides: {
+      createAdapter: (ctx, options): PlaybackAdapter => {
+        const forceSafariHls = Boolean(options?.forceSafariHls);
+        createdContexts.push({ ctx, forceSafariHls });
+        const kind = forceSafariHls ? 'safari_hls' : 'mse';
+        return {
+          kind,
+          attach() {
+            events.push(`attach:${kind}:${ctx.parallelDownloads}`);
+          },
+          selectAudioTrack: () => false,
+          selectVideoVariant: () => false,
+          dispose() {
+            events.push(`dispose:${kind}`);
+          },
+        };
+      },
+    },
+  });
+  const { controller } = harness;
+  controller.setParallelDownloads(3);
+
+  // Negotiate before mounting <video>; mounting afterwards attaches immediately.
+  controller.loadMedia({ itemId: 101, restart: false });
+  await flushMicrotasks();
+  assert.deepEqual(events, []);
+
+  const video = createFakeVideo({ canPlayHls: true });
+  controller.mountVideo(video.asHtmlVideoElement());
+  assert.deepEqual(events, ['attach:mse:3']);
+
+  // DownloadMeter receives bytes recorded through adapter callback and resets per session.
+  const meter1 = controller.getDownloadMeter();
+  createdContexts[0]!.ctx.onBytes(16_384);
+  assert.notEqual(meter1.bytesPerSecond(), null);
+
+  // PiP events and playbackRate stay synced with the mounted element.
+  video.emit('enterpictureinpicture');
+  assert.equal(controller.getSnapshot().isPip, true);
+  video.emit('leavepictureinpicture');
+  assert.equal(controller.getSnapshot().isPip, false);
+  controller.updatePlaybackRate(1.75);
+  assert.equal(video.playbackRate, 1.75);
+
+  // MSE fallback to Safari HLS disposes MSE adapter and attaches Safari HLS adapter on the same epoch.
+  createdContexts[0]!.ctx.onFallback('mse_unsupported', undefined, true);
+  assert.deepEqual(events, ['attach:mse:3', 'dispose:mse', 'attach:safari_hls:3']);
+  assert.equal(createdContexts[1]!.forceSafariHls, true);
+
+  // Switching media tears down current adapter and replaces the download meter.
+  controller.loadMedia({ itemId: 102, restart: true });
+  await flushMicrotasks();
+  assert.notEqual(controller.getDownloadMeter(), meter1);
+  assert.deepEqual(events, [
+    'attach:mse:3',
+    'dispose:mse',
+    'attach:safari_hls:3',
+    'dispose:safari_hls',
+    'attach:mse:3',
+  ]);
+
+  // Unmounting video tears down adapter and PiP listeners cleanly.
+  controller.mountVideo(null);
+  assert.equal(video.listenerCount('enterpictureinpicture'), 0);
+  assert.equal(video.listenerCount('leavepictureinpicture'), 0);
+  assert.deepEqual(events.at(-1), 'dispose:mse');
+
+  controller.dispose();
+});
+
+test('DirectPlaybackAdapter and SafariHlsPlaybackAdapter handle initial seek, rVFC confirmation, unsupported HLS, and dispose', () => {
+  const video = createFakeVideo({ canPlayHls: false, withRvfc: true });
+  let confirmed = 0;
+  let metaSeen: { durationSec: number; videoHeight: number } | null = null;
+  let unsupportedMsg = '';
+  const prefs = { volume: 0.7, muted: false, playbackRate: 1.25 };
+
+  const baseCtx = (overrides: Partial<PlaybackAdapterContext> = {}): PlaybackAdapterContext => ({
+    video: video.asHtmlVideoElement(),
+    session: makeSession({ tier: 'direct_play', stream_url: '/media/v1/direct/501.mp4' }),
+    resolvedUrl: '/media/v1/direct/501.mp4',
+    startSec: 25,
+    parallelDownloads: 1,
+    initialAudioTrackIdx: undefined,
+    resolveUrl: (raw) => raw,
+    getPlaybackPrefs: () => prefs,
+    isStillCurrent: () => true,
+    onBytes: () => {},
+    onPresentationConfirmed: () => {
+      confirmed += 1;
+    },
+    onLoadedMetadata: (durationSec, videoHeight) => {
+      metaSeen = { durationSec, videoHeight };
+    },
+    onReady: () => {},
+    onVideoVariantChanged: () => {},
+    onFallback: () => {},
+    onError: () => {},
+    onUnsupported: (msg) => {
+      unsupportedMsg = msg;
+    },
+    ...overrides,
+  });
+
+  // 1) Direct Play attaches src, seeks on loadedmetadata, confirms via rVFC, and cleans up on dispose.
+  const factory = createDefaultPlaybackAdapter(() => null);
+  const direct = factory(baseCtx());
+  assert.equal(direct instanceof DirectPlaybackAdapter, true);
+  direct.attach();
+  assert.equal(video.src, '/media/v1/direct/501.mp4');
+  assert.equal(video.volume, 0.7);
+  assert.equal(video.playbackRate, 1.25);
+  assert.equal(video.playCount, 1);
+
+  video.emit('loadedmetadata');
+  assert.equal(video.currentTime, 25);
+  assert.deepEqual(metaSeen, { durationSec: 120, videoHeight: 1080 });
+
+  video.emit('playing');
+  assert.equal(confirmed, 0);
+  assert.equal(video.frameCallbacks.size, 1);
+  const [frameId, cb] = [...video.frameCallbacks.entries()][0]!;
+  video.frameCallbacks.delete(frameId);
+  cb();
+  assert.equal(confirmed, 1);
+  assert.ok(frameId > 0);
+
+  direct.dispose();
+  assert.equal(video.pauseCount, 1);
+  assert.equal(video.removedSrcCount, 1);
+  assert.equal(video.loadCount, 1);
+  assert.equal(video.listenerCount('playing'), 0);
+  assert.equal(video.listenerCount('loadedmetadata'), 0);
+
+  // 2) Safari HLS reports unsupported when browser lacks native HLS, without touching video.src.
+  const hlsCtx = baseCtx({
+    session: makeSession({ tier: 'cmaf_remux', stream_url: '/media/v1/remux/501/master.m3u8' }),
+    resolvedUrl: '/media/v1/remux/501/master.m3u8',
+  });
+  const safariUnsupported = factory(hlsCtx);
+  assert.equal(safariUnsupported instanceof SafariHlsPlaybackAdapter, true);
+  safariUnsupported.attach();
+  assert.match(unsupportedMsg, /does not support/);
+  assert.equal(video.src, '');
+  safariUnsupported.dispose();
+  assert.equal(video.loadCount, 1); // never attached, so no spurious load()
+
+  // 3) Safari HLS attaches when canPlayType returns non-empty and cancels pending rVFC on dispose.
+  video.canPlayHls = true;
+  const safari = factory(hlsCtx, { forceSafariHls: true });
+  safari.attach();
+  assert.equal(video.src, '/media/v1/remux/501/master.m3u8');
+  video.emit('playing');
+  assert.equal(video.frameCallbacks.size, 1);
+  safari.dispose();
+  assert.equal(video.cancelledFrames.length, 1);
+  assert.equal(confirmed, 1);
+});
+
+test('RecoveryBudget bounds one-shot fallbacks and resets cleanly on part switch vs media load', () => {
+  const budget = new RecoveryBudget();
+  assert.equal(budget.directPlayFailed, false);
+  assert.equal(budget.consumeDirectPlayFallback(), true);
+  assert.equal(budget.directPlayFailed, true);
+  assert.equal(budget.consumeDirectPlayFallback(), false);
+
+  assert.equal(budget.consumePlanRefresh(), true);
+  assert.equal(budget.consumePlanRefresh(), false);
+
+  assert.equal(budget.rejectWasmCodec('FLAC'), true);
+  assert.equal(budget.rejectWasmCodec('flac'), false);
+  assert.equal(budget.rejectWasmCodec(undefined), false);
+  assert.deepEqual(budget.filterWasmCodecs(['flac', 'opus']), ['opus']);
+
+  assert.equal(budget.hasRefreshedGrant('ticket-1'), false);
+  budget.markGrantRefreshed('ticket-1');
+  assert.equal(budget.hasRefreshedGrant('ticket-1'), true);
+  assert.equal(budget.hasRefreshedGrant('ticket-2'), false);
+
+  // Part switch resets direct-play failure only while preserving session-level recovery caps.
+  budget.resetForPartSwitch();
+  assert.equal(budget.directPlayFailed, false);
+  assert.equal(budget.consumeDirectPlayFallback(), true);
+  assert.equal(budget.consumePlanRefresh(), false);
+  assert.deepEqual(budget.filterWasmCodecs(['flac', 'opus']), ['opus']);
+  assert.equal(budget.hasRefreshedGrant('ticket-1'), true);
+
+  // Full media load resets every recovery budget atomically.
+  budget.resetForMediaLoad();
+  assert.equal(budget.directPlayFailed, false);
+  assert.equal(budget.consumePlanRefresh(), true);
+  assert.deepEqual(budget.filterWasmCodecs(['flac', 'opus']), ['flac', 'opus']);
+  assert.equal(budget.hasRefreshedGrant('ticket-1'), false);
 });

@@ -1,0 +1,299 @@
+import type { PlaybackSessionResponse } from '../../lib/api.ts';
+import {
+  NativeMediaFramePlayer,
+  type DetectedMseEngine,
+} from '../../lib/mediaframe/msePlayer.ts';
+import { isHlsStream } from './types.ts';
+
+export type PlaybackAdapterKind = 'direct' | 'mse' | 'safari_hls';
+
+export interface PlaybackAdapter {
+  readonly kind: PlaybackAdapterKind;
+  attach(): void;
+  selectAudioTrack(trackIndex: number): boolean;
+  selectVideoVariant(target: 'auto' | number): boolean;
+  dispose(): void;
+}
+
+export interface PlaybackElementPrefs {
+  readonly volume: number;
+  readonly muted: boolean;
+  readonly playbackRate: number;
+}
+
+export interface PlaybackAdapterContext {
+  readonly video: HTMLVideoElement;
+  readonly session: PlaybackSessionResponse;
+  readonly resolvedUrl: string;
+  readonly startSec: number;
+  readonly parallelDownloads: number;
+  readonly initialAudioTrackIdx: number | undefined;
+  readonly resolveUrl: (rawPath: string) => string;
+  readonly getPlaybackPrefs: () => PlaybackElementPrefs;
+  readonly isStillCurrent: () => boolean;
+  readonly onBytes: (bytes: number) => void;
+  readonly onPresentationConfirmed: () => void;
+  readonly onLoadedMetadata: (durationSec: number, videoHeight: number) => void;
+  readonly onReady: (
+    variants?: readonly { width: number; height: number; bitrate_bps: number }[],
+  ) => void;
+  readonly onVideoVariantChanged: (variant: { readonly height: number }, index: number) => void;
+  readonly onFallback: (
+    reason: string,
+    detail: { readonly httpStatus?: number; readonly code?: string } | undefined,
+    supportsNativeHls: boolean,
+  ) => void;
+  readonly onError: (
+    message: string,
+    detail?: { readonly httpStatus?: number; readonly code?: string },
+  ) => void;
+  readonly onUnsupported: (message: string) => void;
+}
+
+export type PlaybackAdapterFactory = (
+  ctx: PlaybackAdapterContext,
+  options?: { readonly forceSafariHls?: boolean },
+) => PlaybackAdapter;
+
+abstract class BaseVideoPlaybackAdapter implements PlaybackAdapter {
+  abstract readonly kind: PlaybackAdapterKind;
+  protected readonly ctx: PlaybackAdapterContext;
+  protected attached = false;
+  protected disposed = false;
+
+  private readonly ownsInitialSeek: boolean;
+  private frameHandle: number | undefined;
+
+  constructor(ctx: PlaybackAdapterContext, ownsInitialSeek: boolean) {
+    this.ctx = ctx;
+    this.ownsInitialSeek = ownsInitialSeek;
+  }
+
+  abstract attach(): void;
+
+  selectAudioTrack(_trackIndex: number): boolean {
+    return false;
+  }
+
+  selectVideoVariant(_target: 'auto' | number): boolean {
+    return false;
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.unbindElement();
+    this.teardownEngine();
+    if (this.attached) {
+      this.resetVideoElement();
+    }
+  }
+
+  protected teardownEngine(): void {
+    // Subclasses with an underlying engine override this hook.
+  }
+
+  protected bindElement(): void {
+    const { video } = this.ctx;
+    this.applyPlaybackPrefs();
+    video.addEventListener('playing', this.onPlaying, { once: true });
+    video.addEventListener('loadedmetadata', this.onLoadedMetadata, { once: true });
+    this.attached = true;
+  }
+
+  protected unbindElement(): void {
+    const { video } = this.ctx;
+    video.removeEventListener('playing', this.onPlaying);
+    video.removeEventListener('loadedmetadata', this.onLoadedMetadata);
+    if (this.frameHandle !== undefined) {
+      video.cancelVideoFrameCallback?.(this.frameHandle);
+      this.frameHandle = undefined;
+    }
+  }
+
+  protected resetVideoElement(): void {
+    const { video } = this.ctx;
+    video.pause();
+    video.removeAttribute('src');
+    video.load();
+  }
+
+  private applyPlaybackPrefs(): void {
+    const { video, getPlaybackPrefs } = this.ctx;
+    const prefs = getPlaybackPrefs();
+    video.volume = prefs.volume;
+    video.muted = prefs.muted;
+    video.playbackRate = prefs.playbackRate;
+  }
+
+  private readonly onPlaying = (): void => {
+    if (this.disposed) return;
+    const { video, onPresentationConfirmed } = this.ctx;
+    if (!video.videoWidth || typeof video.requestVideoFrameCallback !== 'function') {
+      onPresentationConfirmed();
+      return;
+    }
+    this.frameHandle = video.requestVideoFrameCallback(() => {
+      this.frameHandle = undefined;
+      if (!this.disposed) {
+        onPresentationConfirmed();
+      }
+    });
+  };
+
+  private readonly onLoadedMetadata = (): void => {
+    if (this.disposed) return;
+    const { video, startSec, onLoadedMetadata } = this.ctx;
+    // NativeMediaFramePlayer owns initial seeking in handleSourceOpen(); setting
+    // video.currentTime a second time here can restart MSE pipelines on non-zero PTS.
+    if (
+      !this.ownsInitialSeek &&
+      startSec > 0 &&
+      Number.isFinite(video.duration) &&
+      startSec < video.duration
+    ) {
+      video.currentTime = startSec;
+    }
+    onLoadedMetadata(video.duration, video.videoHeight);
+    this.applyPlaybackPrefs();
+  };
+}
+
+/**
+ * Direct progressive playback against `<video src="...">`.
+ */
+export class DirectPlaybackAdapter extends BaseVideoPlaybackAdapter {
+  readonly kind = 'direct' as const;
+
+  constructor(ctx: PlaybackAdapterContext) {
+    super(ctx, false);
+  }
+
+  attach(): void {
+    if (this.disposed || !this.ctx.isStillCurrent()) return;
+    this.bindElement();
+    this.ctx.video.src = this.ctx.resolvedUrl;
+    void this.ctx.video.play().catch(() => undefined);
+  }
+}
+
+/**
+ * Native Apple HLS playback against `<video src="...master.m3u8">`.
+ */
+export class SafariHlsPlaybackAdapter extends BaseVideoPlaybackAdapter {
+  readonly kind = 'safari_hls' as const;
+
+  constructor(ctx: PlaybackAdapterContext) {
+    super(ctx, false);
+  }
+
+  attach(): void {
+    if (this.disposed || !this.ctx.isStillCurrent()) return;
+    if (!this.ctx.video.canPlayType('application/vnd.apple.mpegurl')) {
+      this.ctx.onUnsupported(
+        'This browser does not support native MSE/ManagedMediaSource or HLS playback.',
+      );
+      return;
+    }
+    this.bindElement();
+    this.ctx.video.src = this.ctx.resolvedUrl;
+    void this.ctx.video.play().catch(() => undefined);
+  }
+}
+
+/**
+ * Native mediaframe.v1 MSE / ManagedMediaSource playback wrapping `NativeMediaFramePlayer`.
+ */
+export class MsePlaybackAdapter extends BaseVideoPlaybackAdapter {
+  readonly kind = 'mse' as const;
+  private readonly engine: DetectedMseEngine;
+  private nativePlayer: NativeMediaFramePlayer | null = null;
+
+  constructor(ctx: PlaybackAdapterContext, engine: DetectedMseEngine) {
+    super(ctx, true);
+    this.engine = engine;
+  }
+
+  attach(): void {
+    if (this.disposed || !this.ctx.isStillCurrent()) return;
+    const manifest = this.ctx.session.native_stream;
+    if (!manifest) {
+      this.ctx.onUnsupported('Missing native_stream manifest for MSE playback.');
+      return;
+    }
+    this.bindElement();
+    const player = new NativeMediaFramePlayer(
+      {
+        video: this.ctx.video,
+        manifest,
+        resolveUrl: this.ctx.resolveUrl,
+        startSec: this.ctx.startSec,
+        parallelDownloads: this.ctx.parallelDownloads,
+        onBytes: this.ctx.onBytes,
+        initialAudioTrackIdx: this.ctx.initialAudioTrackIdx,
+        onReady: () => {
+          if (this.disposed) return;
+          this.ctx.onReady(this.nativePlayer?.getVideoVariants());
+          void this.ctx.video.play().catch(() => undefined);
+        },
+        onVideoVariantChanged: (variant, index) => {
+          if (this.disposed) return;
+          this.ctx.onVideoVariantChanged(variant, index);
+        },
+        onFallback: (reason, detail) => {
+          if (this.disposed) return;
+          this.nativePlayer = null;
+          this.ctx.onFallback(
+            reason,
+            detail,
+            this.ctx.video.canPlayType('application/vnd.apple.mpegurl') !== '',
+          );
+        },
+        onError: (msg, detail) => {
+          if (this.disposed) return;
+          this.nativePlayer = null;
+          this.ctx.onError(msg, detail);
+        },
+      },
+      this.engine,
+    );
+    this.nativePlayer = player;
+    player.attach();
+  }
+
+  override selectAudioTrack(trackIndex: number): boolean {
+    return this.nativePlayer?.selectAudioTrack(trackIndex) ?? false;
+  }
+
+  override selectVideoVariant(target: 'auto' | number): boolean {
+    return this.nativePlayer?.selectVideoVariant(target) ?? false;
+  }
+
+  protected override teardownEngine(): void {
+    if (this.nativePlayer) {
+      this.nativePlayer.destroy();
+      this.nativePlayer = null;
+    }
+  }
+}
+
+export function createDefaultPlaybackAdapter(
+  detectMseEngine: (
+    manifest: PlaybackSessionResponse['native_stream'],
+  ) => DetectedMseEngine | null,
+): PlaybackAdapterFactory {
+  return (ctx, options) => {
+    if (options?.forceSafariHls) {
+      return new SafariHlsPlaybackAdapter(ctx);
+    }
+    const useHls = isHlsStream(ctx.session, ctx.resolvedUrl);
+    if (!useHls) {
+      return new DirectPlaybackAdapter(ctx);
+    }
+    const nativeEngine = detectMseEngine(ctx.session.native_stream);
+    if (nativeEngine && ctx.session.native_stream) {
+      return new MsePlaybackAdapter(ctx, nativeEngine);
+    }
+    return new SafariHlsPlaybackAdapter(ctx);
+  };
+}
