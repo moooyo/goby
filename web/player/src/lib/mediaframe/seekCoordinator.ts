@@ -433,17 +433,11 @@ export class SeekCoordinator {
   }
 
   /**
-   * Handles a `<video>` `seeking` event: suppresses duplicate startup seeks and
-   * self-triggered gap jumps, skips buffered seeks, coalesces rapid unbuffered
-   * seek bursts via `rapidSeekDebounceMs`, and commits isolated unbuffered seeks
-   * immediately.
+   * Returns `'ignored_initial'` or `'ignored_gap_jump'` when a `<video>`
+   * `seeking` event is a self-triggered startup seek or PTS gap jump nudge;
+   * otherwise clears pending startup/gap markers and returns `null`.
    */
-  handleSeeking(
-    targetSec: number,
-    callbacks: SeekHandlingCallbacks,
-  ): SeekHandlingOutcome {
-    if (this.destroyed) return 'buffered';
-
+  shouldIgnoreSeeking(targetSec: number): 'ignored_initial' | 'ignored_gap_jump' | null {
     if (
       this.pendingInitialSeekSec !== null &&
       Math.abs(targetSec - this.pendingInitialSeekSec) < 0.5
@@ -462,6 +456,25 @@ export class SeekCoordinator {
     }
     this.lastGapJumpTarget = null;
     this.stallPendingGapCheck = false;
+    return null;
+  }
+
+  /**
+   * Handles a `<video>` `seeking` event: suppresses duplicate startup seeks and
+   * self-triggered gap jumps, skips buffered seeks, coalesces rapid unbuffered
+   * seek bursts via `rapidSeekDebounceMs`, and commits isolated unbuffered seeks
+   * immediately.
+   */
+  handleSeeking(
+    targetSec: number,
+    callbacks: SeekHandlingCallbacks,
+  ): SeekHandlingOutcome {
+    if (this.destroyed) return 'buffered';
+
+    const ignored = this.shouldIgnoreSeeking(targetSec);
+    if (ignored) {
+      return ignored;
+    }
 
     if (callbacks.isBuffered(targetSec)) {
       const hadPendingAbort = this.seekDebounceTimer !== null;
