@@ -2,7 +2,7 @@ use std::io::{self, Read, Write};
 use serde::{Deserialize, Serialize};
 
 pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -44,10 +44,6 @@ pub enum Request {
         seq: u64,
         query: SearchRequest,
     },
-    QueryGrid {
-        seq: u64,
-        query: GridRequest,
-    },
     Shutdown {
         seq: u64,
     },
@@ -65,7 +61,6 @@ impl Request {
             | Request::DeleteLibrary { seq, .. }
             | Request::Commit { seq }
             | Request::Search { seq, .. }
-            | Request::QueryGrid { seq, .. }
             | Request::Shutdown { seq } => *seq,
         }
     }
@@ -82,6 +77,7 @@ impl Request {
     }
 }
 
+/// Lean full-text search + RBAC access document indexed into Tantivy.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchDocument {
     pub item_id: i64,
@@ -89,130 +85,15 @@ pub struct SearchDocument {
     pub kind: String,
     pub title: String,
     #[serde(default)]
-    pub sort_title: String,
-    #[serde(default)]
     pub original_title: String,
     #[serde(default)]
-    pub release_year: i16,
-    #[serde(default)]
-    pub premiere_date: String,
-    #[serde(default)]
-    pub premiere_day: Option<i64>,
-    #[serde(default)]
-    pub added_at_ms: i64,
-    #[serde(default)]
-    pub community_rating: f32,
-    #[serde(default)]
     pub parental_rating: i16,
-    #[serde(default)]
-    pub poster_blob_key: String,
-    #[serde(default)]
-    pub backdrop_blob_key: String,
-    #[serde(default)]
-    pub duration_ms: i64,
-    #[serde(default)]
-    pub series_id: i64,
-    #[serde(default)]
-    pub parent_id: i64,
-    #[serde(default)]
-    pub group_num: i32,
-    #[serde(default)]
-    pub item_num: i32,
     #[serde(default)]
     pub genres: Vec<String>,
     #[serde(default)]
     pub tags: Vec<String>,
     #[serde(default)]
-    pub entity_ids: Vec<i64>,
-    #[serde(default)]
     pub entity_names: Vec<String>,
-    #[serde(default)]
-    pub video_codecs: Vec<String>,
-    #[serde(default)]
-    pub max_height: i32,
-}
-
-/// Static ItemSummary projection stored directly inside Tantivy so search and
-/// grid queries require ZERO PostgreSQL static-table JOINs.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct StoredSummary {
-    pub id: i64,
-    pub library_id: i64,
-    pub kind: String,
-    pub title: String,
-    pub sort_title: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub original_title: String,
-    #[serde(default, skip_serializing_if = "is_zero_i16")]
-    pub release_year: i16,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub premiere_date: String,
-    #[serde(default, skip_serializing_if = "is_zero_i16")]
-    pub parental_rating: i16,
-    #[serde(default, skip_serializing_if = "is_zero_f32")]
-    pub community_rating: f32,
-    #[serde(default)]
-    pub added_at_unix: i64,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub poster_blob_key: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub backdrop_blob_key: String,
-    #[serde(default, skip_serializing_if = "is_zero_i64")]
-    pub duration_ms: i64,
-    #[serde(default, skip_serializing_if = "is_zero_i64")]
-    pub series_id: i64,
-    #[serde(default, skip_serializing_if = "is_zero_i64")]
-    pub parent_id: i64,
-    #[serde(default, skip_serializing_if = "is_zero_i32")]
-    pub group_num: i32,
-    #[serde(default, skip_serializing_if = "is_zero_i32")]
-    pub item_num: i32,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tags: Vec<String>,
-}
-
-fn is_zero_i16(v: &i16) -> bool {
-    *v == 0
-}
-fn is_zero_i32(v: &i32) -> bool {
-    *v == 0
-}
-fn is_zero_i64(v: &i64) -> bool {
-    *v == 0
-}
-fn is_zero_f32(v: &f32) -> bool {
-    *v == 0.0
-}
-
-impl From<&SearchDocument> for StoredSummary {
-    fn from(d: &SearchDocument) -> Self {
-        let clamped_rating = if d.community_rating.is_finite() && d.community_rating >= 0.0 {
-            d.community_rating
-        } else {
-            0.0
-        };
-        Self {
-            id: d.item_id,
-            library_id: d.library_id,
-            kind: d.kind.clone(),
-            title: d.title.clone(),
-            sort_title: d.sort_title.clone(),
-            original_title: d.original_title.clone(),
-            release_year: d.release_year,
-            premiere_date: d.premiere_date.clone(),
-            parental_rating: d.parental_rating,
-            community_rating: clamped_rating,
-            added_at_unix: d.added_at_ms,
-            poster_blob_key: d.poster_blob_key.clone(),
-            backdrop_blob_key: d.backdrop_blob_key.clone(),
-            duration_ms: d.duration_ms,
-            series_id: d.series_id,
-            parent_id: d.parent_id,
-            group_num: d.group_num,
-            item_num: d.item_num,
-            tags: d.tags.clone(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -242,52 +123,6 @@ fn default_search_limit() -> usize {
     25
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct GridRequest {
-    #[serde(default)]
-    pub access: AccessFilter,
-    #[serde(default)]
-    pub library_ids: Vec<i64>,
-    #[serde(default)]
-    pub kinds: Vec<String>,
-    #[serde(default)]
-    pub genres: Vec<String>,
-    #[serde(default)]
-    pub tags: Vec<String>,
-    #[serde(default)]
-    pub entity_id: i64,
-    #[serde(default)]
-    pub year_min: Option<i16>,
-    #[serde(default)]
-    pub year_max: Option<i16>,
-    #[serde(default)]
-    pub years: Vec<i16>,
-    #[serde(default)]
-    pub name_starts_with: String,
-    #[serde(default)]
-    pub codec: String,
-    #[serde(default)]
-    pub min_height: i32,
-    #[serde(default)]
-    pub max_height: i32,
-    #[serde(default)]
-    pub include_ids: Option<Vec<i64>>,
-    #[serde(default)]
-    pub exclude_ids: Vec<i64>,
-    #[serde(default)]
-    pub sort_by: String,
-    #[serde(default)]
-    pub desc: bool,
-    #[serde(default)]
-    pub offset: usize,
-    #[serde(default = "default_grid_limit")]
-    pub limit: usize,
-}
-
-fn default_grid_limit() -> usize {
-    50
-}
-
 #[derive(Debug, Clone, Serialize)]
 pub struct Response {
     pub seq: u64,
@@ -302,10 +137,6 @@ pub struct Response {
     pub segment_count: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub item_ids: Option<Vec<i64>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub summaries: Option<Vec<StoredSummary>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub total: Option<usize>,
 }
 
 impl Response {
@@ -318,8 +149,6 @@ impl Response {
             doc_count: None,
             segment_count: None,
             item_ids: None,
-            summaries: None,
-            total: None,
         }
     }
 
@@ -332,8 +161,6 @@ impl Response {
             doc_count: None,
             segment_count: None,
             item_ids: None,
-            summaries: None,
-            total: None,
         }
     }
 }
@@ -370,4 +197,87 @@ pub fn write_frame<W: Write>(w: &mut W, resp: &Response) -> io::Result<()> {
     w.write_all(&len_buf)?;
     w.write_all(&payload)?;
     w.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn request_decode_and_lane_classification() {
+        let upsert: Request = serde_json::from_str(
+            r#"{
+                "op": "upsert_batch",
+                "seq": 7,
+                "commit": true,
+                "docs": [{
+                    "item_id": 101,
+                    "library_id": 2,
+                    "kind": "movie",
+                    "title": "进击的巨人",
+                    "original_title": "進撃の巨人",
+                    "parental_rating": 16,
+                    "genres": ["action"],
+                    "tags": ["anime"],
+                    "entity_names": ["Hajime Isayama"]
+                }]
+            }"#,
+        )
+        .expect("decode upsert_batch");
+        assert_eq!(upsert.seq(), 7);
+        assert!(upsert.is_write());
+
+        let search_req: Request = serde_json::from_str(
+            r#"{
+                "op": "search",
+                "seq": 8,
+                "query": {
+                    "q": "巨人",
+                    "access": {
+                        "allowed_library_ids": [2],
+                        "max_parental_rating": 16,
+                        "blocked_tags": ["nsfw"]
+                    },
+                    "kinds": ["movie"]
+                }
+            }"#,
+        )
+        .expect("decode search");
+        assert_eq!(search_req.seq(), 8);
+        assert!(!search_req.is_write());
+        match search_req {
+            Request::Search { query, .. } => {
+                assert_eq!(query.limit, 25);
+                assert_eq!(query.access.max_parental_rating, Some(16));
+                assert_eq!(query.access.blocked_tags, vec!["nsfw"]);
+            }
+            _ => panic!("expected Search"),
+        }
+    }
+
+    #[test]
+    fn response_frame_round_trip_and_length_bounds() {
+        let mut resp = Response::ok(42);
+        resp.item_ids = Some(vec![10, 20, 30]);
+
+        let mut buf = Vec::new();
+        write_frame(&mut buf, &resp).expect("write_frame");
+
+        let mut cur = Cursor::new(buf);
+        let payload = read_frame(&mut cur).expect("read_frame").expect("frame");
+        let v: serde_json::Value = serde_json::from_slice(&payload).expect("json");
+        assert_eq!(v["seq"], 42);
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["item_ids"], serde_json::json!([10, 20, 30]));
+        assert!(v.get("summaries").is_none());
+        assert!(v.get("total").is_none());
+        assert!(read_frame(&mut cur).expect("eof").is_none());
+
+        let mut zero_len = Cursor::new(0u32.to_be_bytes().to_vec());
+        assert!(read_frame(&mut zero_len).is_err());
+
+        let mut oversized = Cursor::new(((MAX_FRAME_BYTES as u32) + 1).to_be_bytes().to_vec());
+        assert!(read_frame(&mut oversized).is_err());
+    }
 }

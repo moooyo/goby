@@ -11,17 +11,18 @@ import (
 
 // Repository defines the persistence boundary for core/catalog.
 // Production deployments backed by PostgreSQL 17 (*PGRepository) own
-// transactional truth, Home shelves, ItemDetail, and drill-down queries while
-// Tantivy (SearchEngine) owns all full-text search and catalog grids.
+// transactional truth, deterministic catalog grids, multi-facet filtering,
+// Home shelves, ItemDetail, and drill-down queries, while Tantivy (SearchEngine)
+// serves pure full-text / CJK / prefix search ranking.
 type Repository interface {
 	ListLibraries(ctx context.Context) ([]LibraryView, error)
 	GetItemDetail(ctx context.Context, itemID int64) (*ItemDetail, error)
 }
 
-// GridFallbackRepository is an optional extension of Repository used by
-// in-memory unit-test doubles to serve BrowseLibrary and QueryLongTail without
-// spawning a goby-search Tantivy subprocess. Production *PGRepository does NOT
-// implement this interface; all production catalog grids execute in Tantivy.
+// GridFallbackRepository is an optional extension of Repository that serves
+// deterministic BrowseLibrary and multi-facet QueryLongTail catalog grids
+// directly from persistence (implemented by production *PGRepository and
+// in-memory unit-test doubles).
 type GridFallbackRepository interface {
 	QueryLongTail(ctx context.Context, access UserAccess, filter LongTailFilter) ([]ItemSummary, int, error)
 	QueryLibraryFallback(ctx context.Context, access UserAccess, libraryID int64, kind ItemKind, sortBy SortField, desc bool, offset, limit int) ([]ItemSummary, int, error)
@@ -73,7 +74,6 @@ type Service struct {
 	repo         Repository
 	detailCache  *detailCache
 	homeCache    *userHomeCache
-	userSetCache *userStateSetCache
 	notifier     CatalogNotifier
 	searchEngine SearchEngine
 
@@ -85,7 +85,6 @@ type Service struct {
 
 	homeFlight    *singleflight.Group[homeFlightKey, HomeResult]
 	sectionFlight *singleflight.Group[homeFlightKey, []ItemSummary]
-	userSetFlight *singleflight.Group[userSetFlightKey, []int64]
 
 	libsMu           sync.RWMutex
 	cachedLibs       []LibraryView
@@ -113,8 +112,8 @@ func (s *Service) SetPlaystateOverlay(overlay LivePlaystateOverlay) {
 }
 
 // BumpUserPlaystateGen advances userID's playstate cache-fencing generation so
-// HomeCache and UserStateSetCache refresh on the next read without copying
-// playstate records into catalog.
+// HomeCache refreshes on the next read without copying playstate records into
+// catalog.
 func (s *Service) BumpUserPlaystateGen(userID int64) {
 	s.bumpUserPlaystateGen(userID)
 }
@@ -132,14 +131,12 @@ func NewService(idx *Index, repo Repository) *Service {
 		idx = NewIndex(DefaultIndexConfig())
 	}
 	return &Service{
-		index:         idx,
-		repo:          repo,
+		index:             idx,
+		repo:              repo,
 		detailCache:       idx.detailCache,
 		homeCache:         newUserHomeCache(defaultHomeCacheCap),
-		userSetCache:      newUserStateSetCache(defaultUserSetCacheCap),
 		homeFlight:        singleflight.New[homeFlightKey, HomeResult](singleflightLoadTimeout),
 		sectionFlight:     singleflight.New[homeFlightKey, []ItemSummary](singleflightLoadTimeout),
-		userSetFlight:     singleflight.New[userSetFlightKey, []int64](singleflightLoadTimeout),
 		detailFlight:      singleflight.New[int64, *ItemDetail](singleflightLoadTimeout),
 		batchDetailFlight: singleflight.New[string, map[int64]*ItemDetail](singleflightLoadTimeout),
 	}
@@ -172,19 +169,6 @@ func (s *Service) effectiveCatalogGen(access UserAccess) uint64 {
 		return gen + s.allLibsCatalogGen.Load()
 	}
 	for libID := range access.AllowedLibraries {
-		if libID > 0 {
-			gen += s.libCatalogGen[uint64(libID)&(libraryGenBuckets-1)].Load()
-		}
-	}
-	return gen
-}
-
-func (s *Service) effectiveCatalogGenForLibs(sortedLibs []int64) uint64 {
-	if s == nil {
-		return 0
-	}
-	gen := s.globalCatalogGen.Load()
-	for _, libID := range sortedLibs {
 		if libID > 0 {
 			gen += s.libCatalogGen[uint64(libID)&(libraryGenBuckets-1)].Load()
 		}

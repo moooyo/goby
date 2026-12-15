@@ -53,7 +53,8 @@ func (s *Service) CountItemsByKind(ctx context.Context, access UserAccess) (map[
 	return out, nil
 }
 
-// BrowseLibrary returns a sorted, paginated slice of items in libraryID.
+// BrowseLibrary returns a sorted, paginated slice of items in libraryID directly
+// from the backing Repository (PostgreSQL 17 in production).
 func (s *Service) BrowseLibrary(
 	ctx context.Context,
 	access UserAccess,
@@ -79,31 +80,6 @@ func (s *Service) BrowseLibrary(
 		return nil, 0, ErrNotFound
 	}
 
-	if s.searchEngine != nil {
-		if !s.searchEngine.Ready() {
-			return nil, 0, ErrSearchUnavailable
-		}
-		var kinds []ItemKind
-		if kind != "" {
-			kinds = []ItemKind{kind}
-		}
-		items, total, used, err := s.queryGridViaEngine(ctx, access, LongTailFilter{
-			LibraryIDs: []int64{libraryID},
-			Kinds:      kinds,
-			SortBy:     sortBy,
-			Desc:       desc,
-			Offset:     offset,
-			Limit:      limit,
-		})
-		if err != nil {
-			return nil, 0, err
-		}
-		if used {
-			return items, total, nil
-		}
-		return nil, 0, ErrSearchUnavailable
-	}
-
 	if fbRepo, ok := s.repo.(GridFallbackRepository); ok {
 		items, total, err := fbRepo.QueryLibraryFallback(ctx, access, libraryID, kind, sortBy, desc, offset, limit)
 		if err != nil {
@@ -112,7 +88,7 @@ func (s *Service) BrowseLibrary(
 		s.overlayWriteThroughList(access.UserID, items)
 		return items, total, nil
 	}
-	return nil, 0, ErrSearchUnavailable
+	return nil, 0, ErrNotFound
 }
 
 // SeriesDrillDown returns the seasons of seriesID (when seasonID == 0) or the episodes
@@ -180,6 +156,13 @@ func (s *Service) Search(ctx context.Context, access UserAccess, query string, k
 	if textfold.NormalizeSearchText(query) == "" {
 		return nil, nil
 	}
+	if s.searchEngine != nil {
+		if !s.searchEngine.Ready() {
+			return nil, ErrSearchUnavailable
+		}
+	} else if _, ok := s.repo.(SearchFallbackRepository); !ok {
+		return nil, ErrSearchUnavailable
+	}
 
 	var buf [16]int64
 	libIDs, err := s.collectAllowedLibIDsPG(ctx, access, buf[:0])
@@ -190,9 +173,6 @@ func (s *Service) Search(ctx context.Context, access UserAccess, query string, k
 		return nil, nil
 	}
 	if s.searchEngine != nil {
-		if !s.searchEngine.Ready() {
-			return nil, ErrSearchUnavailable
-		}
 		items, used, err := s.searchViaEngine(ctx, access, libIDs, query, kinds, limit)
 		if err != nil {
 			return nil, err
@@ -506,14 +486,11 @@ func (s *Service) GetDetails(ctx context.Context, access UserAccess, itemIDs []i
 	return out, nil
 }
 
-// SupportsLongTail reports whether multi-facet QueryLongTail filtering is available
-// (via the attached Tantivy search engine or a LongTailCapableRepository).
+// SupportsLongTail reports whether multi-facet QueryLongTail filtering is
+// supported by the backing Repository (PostgreSQL 17 in production).
 func (s *Service) SupportsLongTail() bool {
 	if s == nil || s.repo == nil {
 		return false
-	}
-	if s.searchEngine != nil {
-		return true
 	}
 	if capRepo, ok := s.repo.(LongTailCapableRepository); ok {
 		return capRepo.SupportsLongTail()
@@ -521,27 +498,11 @@ func (s *Service) SupportsLongTail() bool {
 	return false
 }
 
-// QueryLongTail routes all production catalog grids (unfiltered, static-facet,
-// hybrid, and pure Watched/Favorite) strictly to Tantivy when attached, failing
-// fast with ErrSearchUnavailable while Tantivy is unavailable or rebuilding.
-// In-memory unit-test repositories implementing GridFallbackRepository remain
-// supported when no SearchEngine is attached.
+// QueryLongTail executes deterministic catalog grids, sorting, and multi-facet
+// filtering directly against the backing Repository (PostgreSQL 17 in production).
 func (s *Service) QueryLongTail(ctx context.Context, access UserAccess, filter LongTailFilter) ([]ItemSummary, int, error) {
 	if s.repo == nil {
 		return nil, 0, ErrNotFound
-	}
-	if s.searchEngine != nil {
-		if !s.searchEngine.Ready() {
-			return nil, 0, ErrSearchUnavailable
-		}
-		items, total, used, err := s.queryGridViaEngine(ctx, access, filter)
-		if err != nil {
-			return nil, 0, err
-		}
-		if used {
-			return items, total, nil
-		}
-		return nil, 0, ErrSearchUnavailable
 	}
 	if fbRepo, ok := s.repo.(GridFallbackRepository); ok {
 		items, total, err := fbRepo.QueryLongTail(ctx, access, filter)
@@ -551,5 +512,5 @@ func (s *Service) QueryLongTail(ctx context.Context, access UserAccess, filter L
 		s.overlayWriteThroughList(access.UserID, items)
 		return items, total, nil
 	}
-	return nil, 0, ErrSearchUnavailable
+	return nil, 0, ErrNotFound
 }

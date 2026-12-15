@@ -676,28 +676,25 @@ func TestSQLFallbackBlockedTagsCaseInsensitiveAndSingleSearchEngineContract(t *t
 		t.Fatalf("expected lowercased blocked tags arg [nsfw adult], got args=%#v", args)
 	}
 
-	// 2. Unified Tantivy search & grid contract: PGRepository does NOT implement
-	//    SearchFallbackRepository, GridFallbackRepository, or LongTailCapableRepository,
-	//    and returns ErrSearchUnavailable for Search/BrowseLibrary/QueryLongTail without Tantivy.
+	// 2. Decision 1B search vs grid boundary:
+	//    - PGRepository owns deterministic catalog grids (GridFallbackRepository + LongTailCapableRepository).
+	//    - PGRepository does NOT implement retired SearchFallbackRepository; full-text Search requires Tantivy.
 	var pgRepo any = &PGRepository{}
 	if _, ok := pgRepo.(SearchFallbackRepository); ok {
 		t.Fatal("PGRepository must not implement retired SearchFallbackRepository")
 	}
-	if _, ok := pgRepo.(GridFallbackRepository); ok {
-		t.Fatal("PGRepository must not implement retired GridFallbackRepository")
+	if _, ok := pgRepo.(GridFallbackRepository); !ok {
+		t.Fatal("PGRepository must implement GridFallbackRepository")
 	}
-	if _, ok := pgRepo.(LongTailCapableRepository); ok {
-		t.Fatal("PGRepository must not implement LongTailCapableRepository")
+	if _, ok := pgRepo.(LongTailCapableRepository); !ok {
+		t.Fatal("PGRepository must implement LongTailCapableRepository")
 	}
 	pgOnlySvc := NewService(NewIndex(DefaultIndexConfig()), &PGRepository{})
 	if pgOnlySvc.SupportsLongTail() {
-		t.Fatal("expected SupportsLongTail()=false on PGRepository without Tantivy attached")
+		t.Fatal("expected SupportsLongTail()=false on nil-pool PGRepository")
 	}
-	if _, _, err := pgOnlySvc.BrowseLibrary(context.Background(), access, 1, KindMovie, SortBySortTitle, false, 0, 10); !errors.Is(err, ErrSearchUnavailable) {
-		t.Fatalf("BrowseLibrary without Tantivy: got %v, want ErrSearchUnavailable", err)
-	}
-	if _, _, err := pgOnlySvc.QueryLongTail(context.Background(), access, LongTailFilter{LibraryIDs: []int64{1}, Limit: 10}); !errors.Is(err, ErrSearchUnavailable) {
-		t.Fatalf("QueryLongTail without Tantivy: got %v, want ErrSearchUnavailable", err)
+	if _, err := pgOnlySvc.Search(context.Background(), access, "matrix", nil, 10); !errors.Is(err, ErrSearchUnavailable) {
+		t.Fatalf("Search without Tantivy: got %v, want ErrSearchUnavailable", err)
 	}
 
 	// 3. In-memory unit-test repo implementing SearchFallbackRepository continues to work cleanly.
@@ -783,6 +780,13 @@ func TestAllSQLQueriesUsePlayableSegmentsSummary(t *testing.T) {
 		"CREATE OR REPLACE VIEW v_version_playable_summary",
 		"playable_segments_version_part_idx",
 		"catalog_items_lib_added_active_idx",
+		"catalog_items_lib_sort_active_idx",
+		"catalog_items_lib_kind_sort_active_idx",
+		"catalog_items_lib_added_all_active_idx",
+		"catalog_items_lib_premiere_year_idx",
+		"catalog_items_lib_rating_active_idx",
+		"catalog_metadata_genres_gin_idx",
+		"catalog_metadata_tags_gin_idx",
 	} {
 		if !strings.Contains(migSQL, must) {
 			t.Errorf("baseline migration missing required clause %q", must)
@@ -796,13 +800,6 @@ func TestAllSQLQueriesUsePlayableSegmentsSummary(t *testing.T) {
 		"auth_epoch",
 		"catalog_epoch",
 		"UNLOGGED",
-		"catalog_items_lib_sort_active_idx",
-		"catalog_items_lib_kind_sort_active_idx",
-		"catalog_items_lib_added_all_active_idx",
-		"catalog_items_lib_premiere_year_idx",
-		"catalog_items_lib_rating_active_idx",
-		"catalog_metadata_genres_gin_idx",
-		"catalog_metadata_tags_gin_idx",
 	} {
 		if strings.Contains(migSQL, forbidden) {
 			t.Errorf("baseline migration contains forbidden clean-room token %q", forbidden)
@@ -1580,7 +1577,8 @@ type stubSearchEngine struct {
 	mu           sync.Mutex
 	indexDir     string
 	ready        bool
-	gridCalls    int
+	searchCalls  int
+	searchIDs    []int64
 	deletedLibs  []int64
 	deletedItems []int64
 	upsertedIDs  []int64
@@ -1589,7 +1587,6 @@ type stubSearchEngine struct {
 	resetCalls   int
 	docCount     uint64
 	searchErr    error
-	gridErr      error
 }
 
 func (e *stubSearchEngine) IndexDir() string { return e.indexDir }
@@ -1645,32 +1642,26 @@ func (e *stubSearchEngine) Commit(context.Context) error {
 	}
 	return nil
 }
-func (e *stubSearchEngine) Search(context.Context, search.SearchQuery) ([]search.Summary, error) {
+func (e *stubSearchEngine) Search(context.Context, search.SearchQuery) ([]int64, error) {
 	e.mu.Lock()
+	e.searchCalls++
 	err := e.searchErr
+	ids := slices.Clone(e.searchIDs)
 	e.mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
-	return nil, nil
-}
-func (e *stubSearchEngine) QueryGrid(context.Context, search.GridQuery) ([]search.Summary, int, error) {
-	e.mu.Lock()
-	e.gridCalls++
-	err := e.gridErr
-	e.mu.Unlock()
-	if err != nil {
-		return nil, 0, err
-	}
-	return nil, 0, nil
+	return ids, nil
 }
 
 type stubSearchStore struct {
-	mu         sync.Mutex
-	docsByID   map[int64]search.Document
-	updatedAt  map[int64]time.Time
-	deletedAt  map[int64]time.Time
-	activeLibs []int64
+	mu          sync.Mutex
+	docsByID    map[int64]search.Document
+	summaries   map[int64]ItemSummary
+	updatedAt   map[int64]time.Time
+	deletedAt   map[int64]time.Time
+	activeLibs  []int64
+	hydrateCall int
 }
 
 func (s *stubSearchStore) FetchSearchItemIDsUpdatedSince(_ context.Context, since time.Time, limit int) ([]int64, []int64, time.Time, error) {
@@ -1733,14 +1724,17 @@ func (s *stubSearchStore) ListActiveSearchLibraryIDs(context.Context) ([]int64, 
 	defer s.mu.Unlock()
 	return slices.Clone(s.activeLibs), nil
 }
-func (s *stubSearchStore) LoadUserStatesForSummaries(context.Context, int64, []ItemSummary) error {
-	return nil
-}
-func (s *stubSearchStore) FetchUserWatchedItemIDs(context.Context, int64, []int64) ([]int64, error) {
-	return nil, nil
-}
-func (s *stubSearchStore) FetchUserFavoriteItemIDs(context.Context, int64, []int64) ([]int64, error) {
-	return nil, nil
+func (s *stubSearchStore) LoadItemSummariesByIDs(_ context.Context, _ UserAccess, itemIDs []int64) ([]ItemSummary, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.hydrateCall++
+	out := make([]ItemSummary, 0, len(itemIDs))
+	for _, id := range itemIDs {
+		if it, ok := s.summaries[id]; ok {
+			out = append(out, it)
+		}
+	}
+	return out, nil
 }
 
 type pgDirectWithSearchStore struct {
@@ -1748,16 +1742,24 @@ type pgDirectWithSearchStore struct {
 	*stubSearchStore
 }
 
-func TestQueryLongTailAndBrowseRouteAllGridsThroughTantivy(t *testing.T) {
+func TestGridsRouteDirectlyToRepoWhileSearchUsesTantivyAndHydratesInOrder(t *testing.T) {
 	base := newMemRepo()
-	base.setLibrary(LibraryView{ID: 1, Name: "Movies", Kind: LibraryKindMovie, ItemCount: 1}, []ItemSummary{
+	base.setLibrary(LibraryView{ID: 1, Name: "Movies", Kind: LibraryKindMovie, ItemCount: 2}, []ItemSummary{
 		{ID: 101, LibraryID: 1, Kind: KindMovie, Title: "Dune", SortTitle: "dune"},
+		{ID: 102, LibraryID: 1, Kind: KindMovie, Title: "Arrival", SortTitle: "arrival"},
 	})
+	store := &stubSearchStore{
+		activeLibs: []int64{1},
+		summaries: map[int64]ItemSummary{
+			101: {ID: 101, LibraryID: 1, Kind: KindMovie, Title: "Dune", SortTitle: "dune"},
+			102: {ID: 102, LibraryID: 1, Kind: KindMovie, Title: "Arrival", SortTitle: "arrival"},
+		},
+	}
 	repo := &pgDirectWithSearchStore{
 		memRepo:         base,
-		stubSearchStore: &stubSearchStore{activeLibs: []int64{1}},
+		stubSearchStore: store,
 	}
-	eng := &stubSearchEngine{ready: true}
+	eng := &stubSearchEngine{ready: false, searchIDs: []int64{102, 101}}
 	svc := NewService(NewIndex(DefaultIndexConfig()), repo)
 	svc.SetSearchEngine(eng)
 
@@ -1766,53 +1768,132 @@ func TestQueryLongTailAndBrowseRouteAllGridsThroughTantivy(t *testing.T) {
 	boolFalse := false
 	boolTrue := true
 
-	// 1. Unfiltered BrowseLibrary routes through Tantivy.
+	// 1. Even while Tantivy is not ready, BrowseLibrary and QueryLongTail serve directly from Repository.
 	if _, _, err := svc.BrowseLibrary(ctx, acc, 1, KindMovie, SortBySortTitle, false, 0, 20); err != nil {
-		t.Fatalf("BrowseLibrary: %v", err)
+		t.Fatalf("BrowseLibrary while Tantivy unready: %v", err)
 	}
-	// 2. Pure Watched=false grid routes through Tantivy.
 	if _, _, err := svc.QueryLongTail(ctx, acc, LongTailFilter{
 		LibraryIDs: []int64{1},
 		Watched:    &boolFalse,
 		Limit:      20,
 	}); err != nil {
-		t.Fatalf("pure Watched=false QueryLongTail: %v", err)
+		t.Fatalf("pure Watched=false QueryLongTail while Tantivy unready: %v", err)
 	}
-	// 3. Pure Favorite=true grid routes through Tantivy.
 	if _, _, err := svc.QueryLongTail(ctx, acc, LongTailFilter{
 		LibraryIDs: []int64{1},
 		Favorite:   &boolTrue,
 		Limit:      20,
 	}); err != nil {
-		t.Fatalf("pure Favorite=true QueryLongTail: %v", err)
+		t.Fatalf("pure Favorite=true QueryLongTail while Tantivy unready: %v", err)
 	}
-	// 4. Multi-facet Genre + Watched=false grid routes through Tantivy.
 	if _, _, err := svc.QueryLongTail(ctx, acc, LongTailFilter{
 		LibraryIDs: []int64{1},
 		Genres:     []string{"sci-fi"},
 		Watched:    &boolFalse,
 		Limit:      20,
 	}); err != nil {
-		t.Fatalf("multi-facet QueryLongTail: %v", err)
+		t.Fatalf("multi-facet QueryLongTail while Tantivy unready: %v", err)
 	}
-	if eng.gridCalls != 4 {
-		t.Fatalf("expected 4 Tantivy QueryGrid calls across all grid shapes, got %d", eng.gridCalls)
+	if base.fallbackCalls.Load() != 1 || base.longTailCalls.Load() != 3 {
+		t.Fatalf("expected grids to hit repo directly (fallback=1, longTail=3), got fallback=%d longTail=%d",
+			base.fallbackCalls.Load(), base.longTailCalls.Load())
 	}
 
-	// 5. While Tantivy is rebuilding/not ready, BrowseLibrary and QueryLongTail fail fast.
-	eng.ready = false
-	if _, _, err := svc.BrowseLibrary(ctx, acc, 1, KindMovie, SortBySortTitle, false, 0, 20); !errors.Is(err, ErrSearchUnavailable) {
-		t.Fatalf("BrowseLibrary while not ready: got %v, want ErrSearchUnavailable", err)
+	// 2. Search uses Tantivy ranked IDs -> LoadItemSummariesByIDs preserving order + live playstate overlay.
+	eng.SetReady(true)
+	svc.ApplyProgressDelta(acc.UserID, 102, 42_000, 999)
+	hits, err := svc.Search(ctx, acc, "dune", nil, 10)
+	if err != nil {
+		t.Fatalf("Search: %v", err)
 	}
-	if _, _, err := svc.QueryLongTail(ctx, acc, LongTailFilter{LibraryIDs: []int64{1}, Watched: &boolFalse, Limit: 20}); !errors.Is(err, ErrSearchUnavailable) {
-		t.Fatalf("QueryLongTail while not ready: got %v, want ErrSearchUnavailable", err)
+	if len(hits) != 2 || hits[0].ID != 102 || hits[1].ID != 101 {
+		t.Fatalf("Search did not preserve Tantivy rank order [102, 101]: %+v", hits)
+	}
+	if hits[0].UserState.PositionMS != 42_000 {
+		t.Fatalf("Search did not apply live playstate overlay: %+v", hits[0].UserState)
+	}
+	if eng.searchCalls != 1 || store.hydrateCall != 1 {
+		t.Fatalf("expected 1 search + 1 hydration call, got search=%d hydrate=%d", eng.searchCalls, store.hydrateCall)
 	}
 }
 
-func TestTantivyCommunityRatingNullSentinelSQL(t *testing.T) {
-	// Tantivy document SQL must emit -1::real sentinel for NULL community_rating so ASC NULLS LAST works.
-	if !strings.Contains(searchDocSelectColsSQL, "COALESCE(ci.community_rating, -1)::real") {
-		t.Fatalf("searchDocSelectColsSQL must use -1::real NULL sentinel for community_rating:\n%s", searchDocSelectColsSQL)
+func TestBuildLongTailQueryAndRankedHydrationSQL(t *testing.T) {
+	yMin := int16(2010)
+	yMax := int16(2024)
+	watched := false
+	fav := true
+	maxRating := int16(13)
+	acc := UserAccess{
+		UserID:            5,
+		AllowedLibraries:  map[int64]struct{}{1: {}, 2: {}},
+		MaxParentalRating: &maxRating,
+		BlockedTags:       []string{"NSFW"},
+	}
+
+	sqlText, args, ok := buildLongTailQuery(acc, LongTailFilter{
+		LibraryIDs:     []int64{1, 2},
+		Kinds:          []ItemKind{KindMovie, KindSeries},
+		Genres:         []string{"Sci-Fi"},
+		Tags:           []string{"IMAX"},
+		EntityID:       42,
+		Years:          []int16{2014, 2020},
+		YearMin:        &yMin,
+		YearMax:        &yMax,
+		NameStartsWith: "Star",
+		Codec:          "hevc",
+		MinHeight:      1080,
+		MaxHeight:      2160,
+		Watched:        &watched,
+		Favorite:       &fav,
+		SortBy:         SortByCommunityRating,
+		Desc:           true,
+		Offset:         24,
+		Limit:          48,
+	})
+	if !ok || len(args) == 0 {
+		t.Fatalf("expected valid long-tail query, got ok=%v args=%v", ok, args)
+	}
+	for _, want := range []string{
+		"cm.genres &&",
+		"cm.tags &&",
+		"item_entities ie",
+		"ci.release_year = ANY(",
+		"ci.release_year >=",
+		"ci.release_year <=",
+		"lower(btrim(ci.sort_title)) LIKE",
+		"ms.kind = 'video'",
+		"lower(ms.codec) = lower(",
+		"ms.height >=",
+		"ms.height <=",
+		"uis.watched",
+		"uis.favorite",
+		"ci.community_rating DESC NULLS LAST",
+	} {
+		if !strings.Contains(sqlText, want) {
+			t.Errorf("buildLongTailQuery missing clause %q:\n%s", want, sqlText)
+		}
+	}
+
+	hashSQL, _, ok := buildLongTailQuery(acc, LongTailFilter{NameStartsWith: "#", Limit: 10})
+	if !ok || !strings.Contains(hashSQL, `~ '^[^[:alpha:]]'`) {
+		t.Fatalf("expected # prefix regex in SQL, got ok=%v sql=%s", ok, hashSQL)
+	}
+
+	// Ranked search hydration must preserve unnest WITH ORDINALITY rank order and enforce RBAC.
+	hydSQL, hydArgs, ok := buildLoadItemSummariesByIDsQuery(acc, []int64{9, 3, 7})
+	if !ok || len(hydArgs) == 0 {
+		t.Fatalf("expected valid hydration query, got ok=%v args=%v", ok, hydArgs)
+	}
+	for _, want := range []string{
+		"WITH ORDINALITY AS u(id, rn)",
+		"ci.deleted_at IS NULL",
+		"l.deleted_at IS NULL",
+		"ci.parental_rating <= ",
+		"ORDER BY p.rn ASC",
+	} {
+		if !strings.Contains(hydSQL, want) {
+			t.Errorf("buildLoadItemSummariesByIDsQuery missing %q:\n%s", want, hydSQL)
+		}
 	}
 }
 
@@ -1831,7 +1912,7 @@ func TestIndexColdOverlayFastPathZeroAllocs(t *testing.T) {
 	}
 }
 
-func TestSearchAndStaticFacetFailFastWithoutPGFallback(t *testing.T) {
+func TestSearchFailFastWithoutPGFallback(t *testing.T) {
 	ctx := context.Background()
 	base := newMemRepo()
 	base.setLibrary(LibraryView{ID: 1, Name: "Movies", Kind: LibraryKindMovie, ItemCount: 1}, []ItemSummary{
@@ -1846,39 +1927,19 @@ func TestSearchAndStaticFacetFailFastWithoutPGFallback(t *testing.T) {
 	svc.SetSearchEngine(eng)
 	acc := allAccess(7)
 
-	if !svc.SupportsLongTail() {
-		t.Fatal("expected SupportsLongTail()=true when Tantivy searchEngine is attached")
-	}
-
-	// 1. When Tantivy is attached but not yet ready, full-text Search and static-facet QueryLongTail
-	// must fail fast with ErrSearchUnavailable instead of falling through to repo fallback.
+	// 1. When Tantivy is attached but not yet ready, full-text Search fails fast
+	//    with ErrSearchUnavailable instead of falling through to repo fallback.
 	if _, err := svc.Search(ctx, acc, "dune", nil, 10); !errors.Is(err, ErrSearchUnavailable) {
 		t.Fatalf("Search while unready = %v, want ErrSearchUnavailable", err)
 	}
-	if _, _, err := svc.QueryLongTail(ctx, acc, LongTailFilter{
-		LibraryIDs: []int64{1},
-		Genres:     []string{"Sci-Fi"},
-		Limit:      10,
-	}); !errors.Is(err, ErrSearchUnavailable) {
-		t.Fatalf("static-facet QueryLongTail while unready = %v, want ErrSearchUnavailable", err)
-	}
 
-	// 2. When Tantivy is ready and returns an error, propagate the error instead of silently falling back.
+	// 2. When Tantivy is ready and returns an error, propagate the error instead of falling back.
 	wantSearchErr := errors.New("tantivy search ipc broken")
-	wantGridErr := errors.New("tantivy grid ipc broken")
 	eng.SetReady(true)
 	eng.searchErr = wantSearchErr
-	eng.gridErr = wantGridErr
 
 	if _, err := svc.Search(ctx, acc, "dune", nil, 10); !errors.Is(err, wantSearchErr) {
 		t.Fatalf("Search engine error = %v, want %v", err, wantSearchErr)
-	}
-	if _, _, err := svc.QueryLongTail(ctx, acc, LongTailFilter{
-		LibraryIDs: []int64{1},
-		Genres:     []string{"Sci-Fi"},
-		Limit:      10,
-	}); !errors.Is(err, wantGridErr) {
-		t.Fatalf("static-facet QueryLongTail engine error = %v, want %v", err, wantGridErr)
 	}
 }
 

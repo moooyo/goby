@@ -13,11 +13,15 @@ func TestWireFrameRoundTrip(t *testing.T) {
 		Commit: true,
 		Docs: []Document{
 			{
-				ItemID:    1001,
-				LibraryID: 1,
-				Kind:      "movie",
-				Title:     "进击的巨人",
-				Genres:    []string{"action", "drama"},
+				ItemID:         1001,
+				LibraryID:      1,
+				Kind:           "movie",
+				Title:          "进击的巨人",
+				OriginalTitle:  "進撃の巨人",
+				ParentalRating: 16,
+				Genres:         []string{"action", "drama"},
+				Tags:           []string{"anime"},
+				EntityNames:    []string{"Hajime Isayama"},
 			},
 		},
 	}
@@ -27,7 +31,7 @@ func TestWireFrameRoundTrip(t *testing.T) {
 
 	// Verify response frame decoder handles valid JSON payload.
 	var respBuf bytes.Buffer
-	rawResp := `{"seq":42,"ok":true,"item_ids":[1001,1002],"total":2}`
+	rawResp := `{"seq":42,"ok":true,"item_ids":[1001,1002]}`
 	respBuf.Write([]byte{0, 0, 0, byte(len(rawResp))})
 	respBuf.WriteString(rawResp)
 
@@ -35,7 +39,7 @@ func TestWireFrameRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("readFrame: %v", err)
 	}
-	if !got.OK || got.Seq != 42 || got.Total != 2 || len(got.ItemIDs) != 2 || got.ItemIDs[0] != 1001 {
+	if !got.OK || got.Seq != 42 || len(got.ItemIDs) != 2 || got.ItemIDs[0] != 1001 || got.ItemIDs[1] != 1002 {
 		t.Fatalf("unexpected decoded response: %+v", got)
 	}
 }
