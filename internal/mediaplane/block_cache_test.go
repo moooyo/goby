@@ -214,16 +214,27 @@ func TestBlockReadAheadCache_SingleflightAndEviction(t *testing.T) {
 		t.Fatalf("concurrent singleflight OpenRange calls = %d, want 1", got)
 	}
 
-	// 2. Load block 1 and block 2 -> block 0 must be evicted (LRU budget = 2 blocks).
+	// 2. Deterministic LRU eviction (budget = 2 blocks) on a clean cache so
+	//    concurrent singleflight scheduling in step 1 cannot promote block 0
+	//    into SLRU protected before step 2 begins.
+	evictCache := NewBlockReadAheadCache(blockSize, 2*blockSize)
+	defer func() { _ = evictCache.Close() }()
 	cb.gate = nil
+	cb.rangeCalls.Store(0)
+	evictRA := evictCache.WrapReaderAt(context.Background(), 102, 1, totalSize, cb, "file.bin")
+	defer func() { _ = evictRA.Close() }()
+
 	buf := make([]byte, 512)
-	if _, err := ra.ReadAt(buf, blockSize+100); err != nil {
+	if _, err := evictRA.ReadAt(buf, 0); err != nil {
+		t.Fatalf("ReadAt block 0: %v", err)
+	}
+	if _, err := evictRA.ReadAt(buf, blockSize+100); err != nil {
 		t.Fatalf("ReadAt block 1: %v", err)
 	}
-	if _, err := ra.ReadAt(buf, 2*blockSize+200); err != nil {
+	if _, err := evictRA.ReadAt(buf, 2*blockSize+200); err != nil {
 		t.Fatalf("ReadAt block 2: %v", err)
 	}
-	st := cache.Stats()
+	st := evictCache.Stats()
 	if st.UsedBytes > 2*blockSize {
 		t.Fatalf("LRU UsedBytes = %d exceeds budget %d", st.UsedBytes, 2*blockSize)
 	}
@@ -233,7 +244,7 @@ func TestBlockReadAheadCache_SingleflightAndEviction(t *testing.T) {
 
 	// Re-reading evicted block 0 must trigger a fresh OpenRange call.
 	before := cb.rangeCalls.Load()
-	if _, err := ra.ReadAt(buf, 0); err != nil {
+	if _, err := evictRA.ReadAt(buf, 0); err != nil {
 		t.Fatalf("ReadAt evicted block 0: %v", err)
 	}
 	if cb.rangeCalls.Load() != before+1 {

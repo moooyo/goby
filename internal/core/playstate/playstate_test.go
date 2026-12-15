@@ -1215,6 +1215,12 @@ func TestAdmitPlaybackConcurrentPreMintedIDCollisionAndSameShardExpiry(t *testin
 		if activeCount != 1 {
 			t.Fatalf("round %d playbackID %d present in %d shards, want exactly 1", round, pid, activeCount)
 		}
+		if !svc.ReleasePlayback(ctx, pid) {
+			t.Fatalf("round %d ReleasePlayback(%d) returned false, want true", round, pid)
+		}
+		if _, exists := svc.lookupPlaybackUser(pid); exists {
+			t.Fatalf("round %d pidShard still contains released playbackID %d", round, pid)
+		}
 	}
 
 	// 2. Same-shard expired cross-user entry must be evicted identically to
