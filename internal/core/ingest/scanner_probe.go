@@ -104,6 +104,15 @@ func recordTouchedItemIDs(records []UpsertedRecord, touchedItemIDs *touchedItemS
 	}
 }
 
+func recordSeenAssetIDs(records []UpsertedRecord, seenIDs *seenIDSet) {
+	if seenIDs == nil {
+		return
+	}
+	for _, rec := range records {
+		seenIDs.Add(rec.AssetID)
+	}
+}
+
 func (s *Scanner) probeAndUpsert(
 	ctx context.Context,
 	target LibraryTarget,
@@ -113,6 +122,7 @@ func (s *Scanner) probeAndUpsert(
 	workHasSidecar map[string]bool,
 	stats *ScanStats,
 	touchedItemIDs *touchedItemSet,
+	seenIDs *seenIDSet,
 ) error {
 	workerCount := min(s.cfg.Workers, len(tasks))
 	if workerCount < 1 {
@@ -222,10 +232,11 @@ func (s *Scanner) probeAndUpsert(
 				stats.Upserted += len(batch)
 				stats.JobsEnqueued += inserted
 				recordTouchedItemIDs(records, touchedItemIDs)
+				recordSeenAssetIDs(records, seenIDs)
 				continue
 			}
 
-			pendingJobs, syncAcks, err := s.upsertBatchAndBuildJobs(ctx, target.LibraryID, batch, sidecars, enqueuedParents, workHasSidecar, stats, touchedItemIDs)
+			pendingJobs, syncAcks, err := s.upsertBatchAndBuildJobs(ctx, target.LibraryID, batch, sidecars, enqueuedParents, workHasSidecar, stats, touchedItemIDs, seenIDs)
 			if err != nil {
 				flushErr = err
 				cancelWorkers()
@@ -400,6 +411,7 @@ func (s *Scanner) upsertBatchAndBuildJobs(
 	workHasSidecar map[string]bool,
 	stats *ScanStats,
 	touchedItemIDs *touchedItemSet,
+	seenIDs *seenIDSet,
 ) ([]jobs.EnqueueRequest, []JobSyncAck, error) {
 	if len(assets) == 0 {
 		return nil, nil, nil
@@ -411,6 +423,7 @@ func (s *Scanner) upsertBatchAndBuildJobs(
 	}
 	stats.Upserted += len(assets)
 	recordTouchedItemIDs(records, touchedItemIDs)
+	recordSeenAssetIDs(records, seenIDs)
 
 	if s.queue == nil {
 		return nil, nil, nil

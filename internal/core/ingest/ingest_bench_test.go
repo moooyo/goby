@@ -115,6 +115,7 @@ func (b *benchStorageBackend) Close() error { return nil }
 // and JobSyncRepository with minimal overhead to isolate Scanner CPU/memory costs.
 type benchNoopRepo struct {
 	sortedExisting []ExistingAsset
+	byPath         map[string]ExistingAsset
 	cursor         string
 	nextID         atomic.Int64
 }
@@ -166,7 +167,20 @@ func newBenchPagedRepo(captured map[string]ExistingAsset) *benchNoopRepo {
 	slices.SortFunc(sorted, func(a, b ExistingAsset) int {
 		return strings.Compare(a.RelPath, b.RelPath)
 	})
-	return &benchNoopRepo{sortedExisting: sorted}
+	return &benchNoopRepo{sortedExisting: sorted, byPath: captured}
+}
+
+func (r *benchNoopRepo) LoadExistingAssetsByPaths(_ context.Context, _ int64, relPaths []string) (map[string]ExistingAsset, error) {
+	if len(r.byPath) == 0 || len(relPaths) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]ExistingAsset, len(relPaths))
+	for _, rp := range relPaths {
+		if a, ok := r.byPath[rp]; ok {
+			out[rp] = a
+		}
+	}
+	return out, nil
 }
 
 func (r *benchNoopRepo) LoadExistingAssetsPage(_ context.Context, _ int64, prefix, afterRelPath string, limit int) (ExistingAssetPage, error) {

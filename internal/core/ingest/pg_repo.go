@@ -117,6 +117,8 @@ var (
 	_ RelocationRepository          = (*PGRepository)(nil)
 	_ ScopedAssetRepository         = (*PGRepository)(nil)
 	_ PagedAssetRepository          = (*PGRepository)(nil)
+	_ BatchPathAssetRepository      = (*PGRepository)(nil)
+	_ ActiveAssetPageRepository     = (*PGRepository)(nil)
 	_ CountRefreshRepository        = (*PGRepository)(nil)
 	_ JobSyncRepository             = (*PGRepository)(nil)
 	_ AtomicJobRepository           = (*PGRepository)(nil)
@@ -241,6 +243,125 @@ func (r *PGRepository) LoadExistingAssetsPage(
 	}
 	defer rows.Close()
 	return scanExistingAssetSlice(rows, limit)
+}
+
+// LoadExistingAssetsByPaths fetches persisted media_assets for an arbitrary
+// batch of relative paths in bounded indexed lookups over UNIQUE (library_id, rel_path).
+func (r *PGRepository) LoadExistingAssetsByPaths(
+	ctx context.Context,
+	libraryID int64,
+	relPaths []string,
+) (map[string]ExistingAsset, error) {
+	if r == nil || r.pool == nil {
+		return nil, errors.New("ingest: nil pg pool")
+	}
+	paths := dedupSortedNonEmptyStrings(relPaths)
+	if len(paths) == 0 {
+		return nil, nil
+	}
+
+	out := make(map[string]ExistingAsset, len(paths))
+	for start := 0; start < len(paths); start += maxBulkUnnestRows {
+		chunk := paths[start:min(start+maxBulkUnnestRows, len(paths))]
+		rows, err := r.pool.Query(ctx,
+			existingAssetSelectPrefixSQL+`
+			  AND a.rel_path = ANY($2::text[])`,
+			libraryID, chunk,
+		)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var a ExistingAsset
+			if err := rows.Scan(
+				&a.AssetID, &a.ItemID, &a.RelPath, &a.FileSize, &a.MtimeNS, &a.ETag,
+				&a.MediaRevision, &a.JobsRevision, &a.Fingerprint, &a.Status, &a.SidecarDigest,
+			); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out[a.RelPath] = a
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+	}
+	return out, nil
+}
+
+// LoadActiveAssetsPage streams only (id, rel_path) for active assets in bounded
+// keyset pages over media_assets_lib_rel_path_c_idx with zero joins.
+func (r *PGRepository) LoadActiveAssetsPage(
+	ctx context.Context,
+	libraryID int64,
+	afterRelPath string,
+	limit int,
+) (ActiveAssetPage, error) {
+	if r == nil || r.pool == nil {
+		return ActiveAssetPage{}, errors.New("ingest: nil pg pool")
+	}
+	if limit <= 0 {
+		limit = defaultScanDBPageSize
+	}
+	fetchLimit := limit + 1
+	after := normalizeRelPath(afterRelPath)
+
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if after == "" {
+		rows, err = r.pool.Query(ctx, `
+			SELECT id, rel_path
+			FROM media_assets
+			WHERE library_id = $1
+			  AND status = 'active'
+			ORDER BY rel_path COLLATE "C" ASC
+			LIMIT $2`,
+			libraryID, fetchLimit,
+		)
+	} else {
+		rows, err = r.pool.Query(ctx, `
+			SELECT id, rel_path
+			FROM media_assets
+			WHERE library_id = $1
+			  AND status = 'active'
+			  AND rel_path COLLATE "C" > $2
+			ORDER BY rel_path COLLATE "C" ASC
+			LIMIT $3`,
+			libraryID, after, fetchLimit,
+		)
+	}
+	if err != nil {
+		return ActiveAssetPage{}, err
+	}
+	defer rows.Close()
+
+	assets := make([]ActiveAssetRef, 0, min(limit, 256))
+	for rows.Next() {
+		var ref ActiveAssetRef
+		if err := rows.Scan(&ref.AssetID, &ref.RelPath); err != nil {
+			return ActiveAssetPage{}, err
+		}
+		assets = append(assets, ref)
+	}
+	if err := rows.Err(); err != nil {
+		return ActiveAssetPage{}, err
+	}
+	if len(assets) > limit {
+		assets = assets[:limit]
+		return ActiveAssetPage{
+			Assets:     assets,
+			NextCursor: assets[len(assets)-1].RelPath,
+			Done:       false,
+		}, nil
+	}
+	return ActiveAssetPage{
+		Assets: assets,
+		Done:   true,
+	}, nil
 }
 
 // RefreshLibraryCounts recomputes library_item_counts and container_item_counts

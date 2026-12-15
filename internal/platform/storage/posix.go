@@ -23,6 +23,7 @@ var (
 	_ Backend              = (*POSIXBackend)(nil)
 	_ StreamWalker         = (*POSIXBackend)(nil)
 	_ FilteredStreamWalker = (*POSIXBackend)(nil)
+	_ DirStreamWalker      = (*POSIXBackend)(nil)
 	_ SeekableOpener       = (*POSIXBackend)(nil)
 
 	posixRootOpens atomic.Int64
@@ -634,6 +635,278 @@ func (b *POSIXBackend) WalkStreamFiltered(
 	defer walker.close()
 
 	return walker.walkDir(cleanPrefix, nil, nil, fn)
+}
+
+type dirWalkTask struct {
+	relPath   string
+	ancestors []fs.FileInfo
+}
+
+type dirWalkBatch struct {
+	dir     string
+	entries []FileEntry
+}
+
+// WalkDirs traverses directories beneath prefix concurrently without imposing
+// global lexical ordering across sibling subtrees, preserving os.Root symlink
+// confinement, ancestor cycle detection, and opts.NameFilter pre-stat filtering.
+// Each fn invocation delivers all matching regular files for one directory on
+// the caller's goroutine.
+func (b *POSIXBackend) WalkDirs(
+	ctx context.Context,
+	prefix string,
+	opts WalkOptions,
+	fn func(dir string, entries []FileEntry) error,
+) (retErr error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if fn == nil {
+		return errors.New("storage: nil walk callback")
+	}
+
+	cleanPrefix, err := cleanWalkPrefix(prefix)
+	if err != nil {
+		return err
+	}
+
+	h, err := b.acquireRoot()
+	if err != nil {
+		return err
+	}
+	defer func() { b.releaseRoot(h, retErr) }()
+
+	if cleanPrefix != "" {
+		info, err := b.statPathWithRoot(h.root, cleanPrefix)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return mapPOSIXError(err)
+		}
+		if !info.IsDir() {
+			if info.Mode().IsRegular() {
+				if opts.NameFilter != nil && !opts.NameFilter(path.Base(cleanPrefix)) {
+					return nil
+				}
+				dir := path.Dir(cleanPrefix)
+				if dir == "." {
+					dir = ""
+				}
+				return fn(dir, []FileEntry{fileEntryFromInfo(cleanPrefix, info)})
+			}
+			return nil
+		}
+	}
+
+	workers := opts.Workers
+	if workers <= 0 {
+		workers = b.effectiveWalkWorkers()
+	}
+	if workers < 1 {
+		workers = 1
+	}
+
+	walkCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var (
+		mu        sync.Mutex
+		pending   = []dirWalkTask{{relPath: cleanPrefix}}
+		inFlight  int
+		done      bool
+		workerErr error
+	)
+	cond := sync.NewCond(&mu)
+	stopAfter := context.AfterFunc(walkCtx, func() {
+		mu.Lock()
+		done = true
+		cond.Broadcast()
+		mu.Unlock()
+	})
+	defer stopAfter()
+
+	outCh := make(chan dirWalkBatch, workers*2)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				mu.Lock()
+				for len(pending) == 0 && !done && inFlight > 0 {
+					cond.Wait()
+				}
+				if done || len(pending) == 0 {
+					done = true
+					cond.Broadcast()
+					mu.Unlock()
+					return
+				}
+				task := pending[len(pending)-1]
+				pending = pending[:len(pending)-1]
+				inFlight++
+				mu.Unlock()
+
+				entries, subdirs, readErr := b.readDirUnordered(walkCtx, h.root, task.relPath, task.ancestors, opts.NameFilter)
+				if readErr == nil && len(entries) > 0 {
+					select {
+					case outCh <- dirWalkBatch{dir: task.relPath, entries: entries}:
+					case <-walkCtx.Done():
+						readErr = walkCtx.Err()
+					}
+				}
+
+				mu.Lock()
+				inFlight--
+				if readErr != nil {
+					if workerErr == nil {
+						workerErr = readErr
+					}
+					done = true
+					cancel()
+					cond.Broadcast()
+					mu.Unlock()
+					return
+				}
+				if len(subdirs) > 0 && !done {
+					pending = append(pending, subdirs...)
+				}
+				if len(pending) == 0 && inFlight == 0 {
+					done = true
+				}
+				cond.Broadcast()
+				mu.Unlock()
+			}
+		}()
+	}
+
+	go func() {
+		wg.Wait()
+		close(outCh)
+	}()
+
+	var cbErr error
+	for batch := range outCh {
+		if cbErr != nil {
+			continue
+		}
+		if err := fn(batch.dir, batch.entries); err != nil {
+			cbErr = err
+			cancel()
+		}
+	}
+
+	if cbErr != nil {
+		return cbErr
+	}
+	if workerErr != nil {
+		return workerErr
+	}
+	return ctx.Err()
+}
+
+func (b *POSIXBackend) readDirUnordered(
+	ctx context.Context,
+	root *os.Root,
+	dirRel string,
+	ancestors []fs.FileInfo,
+	nameFilter func(name string) bool,
+) ([]FileEntry, []dirWalkTask, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+
+	openPath := "."
+	if dirRel != "" {
+		openPath = dirRel
+	}
+
+	dirFile, err := root.Open(openPath)
+	if err != nil {
+		if dirRel != "" && isSkippableWalkError(err) {
+			return nil, nil, nil
+		}
+		return nil, nil, mapPOSIXError(err)
+	}
+
+	dirInfo, statErr := dirFile.Stat()
+	rawEntries, readErr := dirFile.ReadDir(-1)
+	_ = dirFile.Close()
+	if statErr != nil {
+		if dirRel != "" && isSkippableWalkError(statErr) {
+			return nil, nil, nil
+		}
+		return nil, nil, mapPOSIXError(statErr)
+	}
+	if readErr != nil {
+		if dirRel != "" && isSkippableWalkError(readErr) {
+			return nil, nil, nil
+		}
+		return nil, nil, mapPOSIXError(readErr)
+	}
+
+	nextAncestors := make([]fs.FileInfo, len(ancestors)+1)
+	copy(nextAncestors, ancestors)
+	nextAncestors[len(ancestors)] = dirInfo
+
+	var (
+		files   []FileEntry
+		subdirs []dirWalkTask
+	)
+	for _, d := range rawEntries {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		name := d.Name()
+		childPath := name
+		if dirRel != "" {
+			childPath = dirRel + "/" + name
+		}
+
+		mode := d.Type()
+		switch {
+		case mode.IsDir():
+			subdirs = append(subdirs, dirWalkTask{relPath: childPath, ancestors: nextAncestors})
+
+		case mode.IsRegular():
+			if nameFilter != nil && !nameFilter(name) {
+				continue
+			}
+			info, err := b.statPathWithRoot(root, childPath)
+			if err != nil {
+				if isSkippableWalkError(err) {
+					continue
+				}
+				return nil, nil, mapPOSIXError(err)
+			}
+			if !info.Mode().IsRegular() {
+				continue
+			}
+			files = append(files, fileEntryFromInfo(childPath, info))
+
+		case mode&fs.ModeSymlink != 0 || mode == 0:
+			info, err := b.statPathWithRoot(root, childPath)
+			if err != nil {
+				if isSkippableWalkError(err) {
+					continue
+				}
+				return nil, nil, mapPOSIXError(err)
+			}
+			if info.IsDir() {
+				if mode&fs.ModeSymlink != 0 && sameFileAny(info, nextAncestors) {
+					continue
+				}
+				subdirs = append(subdirs, dirWalkTask{relPath: childPath, ancestors: nextAncestors})
+			} else if info.Mode().IsRegular() {
+				if nameFilter != nil && !nameFilter(name) {
+					continue
+				}
+				files = append(files, fileEntryFromInfo(childPath, info))
+			}
+		}
+	}
+	return files, subdirs, nil
 }
 
 type walkItem struct {

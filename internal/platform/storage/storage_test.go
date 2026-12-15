@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -1246,5 +1247,110 @@ func TestPOSIXBackendLazyOpenIdleCloseAndSelfHeal(t *testing.T) {
 	}
 	if pb.RootOpenCount() != 3 {
 		t.Fatalf("expected fresh reopen after ESTALE (count=3), got %d", pb.RootOpenCount())
+	}
+}
+
+func TestPOSIXBackendWalkDirsConcurrentFilteredAndSafe(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "secret.mkv"), []byte("nope"), 0o644); err != nil {
+		t.Fatalf("write outside: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "root_movie.mkv"), []byte("root"), 0o644); err != nil {
+		t.Fatalf("write root_movie: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "ignored.txt"), []byte("txt"), 0o644); err != nil {
+		t.Fatalf("write ignored: %v", err)
+	}
+	for i := 0; i < 12; i++ {
+		dir := filepath.Join(root, fmt.Sprintf("Show_%02d", i), "Season 01")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+		if err := os.WriteFile(filepath.Join(root, fmt.Sprintf("Show_%02d", i), "tvshow.nfo"), []byte("<tvshow/>"), 0o644); err != nil {
+			t.Fatalf("write tvshow.nfo: %v", err)
+		}
+		for ep := 1; ep <= 3; ep++ {
+			if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("S01E%02d.mkv", ep)), []byte("ep"), 0o644); err != nil {
+				t.Fatalf("write ep: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("S01E%02d.txt", ep)), []byte("skip"), 0o644); err != nil {
+				t.Fatalf("write txt: %v", err)
+			}
+		}
+	}
+	// Symlink cycle + escaping symlink must be safely skipped.
+	_ = os.Symlink(root, filepath.Join(root, "Show_00", "loop_root"))
+	_ = os.Symlink(outside, filepath.Join(root, "escape_dir"))
+
+	b, err := NewPOSIXBackend(root)
+	if err != nil {
+		t.Fatalf("NewPOSIXBackend: %v", err)
+	}
+	defer b.Close()
+
+	filter := func(name string) bool {
+		return strings.HasSuffix(name, ".mkv") || strings.HasSuffix(name, ".nfo")
+	}
+
+	ctx := context.Background()
+	var wantPaths []string
+	if err := b.WalkStreamFiltered(ctx, "", WalkOptions{NameFilter: filter, Workers: 4}, func(e FileEntry) error {
+		wantPaths = append(wantPaths, e.RelPath)
+		return nil
+	}); err != nil {
+		t.Fatalf("WalkStreamFiltered: %v", err)
+	}
+
+	var gotPaths []string
+	seenDirs := make(map[string]int)
+	if err := b.WalkDirs(ctx, "", WalkOptions{NameFilter: filter, Workers: 4}, func(dir string, entries []FileEntry) error {
+		seenDirs[dir]++
+		for _, e := range entries {
+			gotPaths = append(gotPaths, e.RelPath)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("WalkDirs: %v", err)
+	}
+
+	for dir, count := range seenDirs {
+		if count != 1 {
+			t.Fatalf("directory %q delivered %d times, want 1", dir, count)
+		}
+	}
+	slices.Sort(gotPaths)
+	slices.Sort(wantPaths)
+	if !slices.Equal(gotPaths, wantPaths) {
+		t.Fatalf("WalkDirs mismatch: got %d files, want %d files", len(gotPaths), len(wantPaths))
+	}
+
+	// Single-file prefix walk.
+	var single []FileEntry
+	if err := b.WalkDirs(ctx, "Show_03/Season 01/S01E02.mkv", WalkOptions{NameFilter: filter, Workers: 2}, func(dir string, entries []FileEntry) error {
+		if dir != "Show_03/Season 01" {
+			t.Fatalf("single-file prefix dir = %q, want %q", dir, "Show_03/Season 01")
+		}
+		single = append(single, entries...)
+		return nil
+	}); err != nil {
+		t.Fatalf("WalkDirs single-file: %v", err)
+	}
+	if len(single) != 1 || single[0].RelPath != "Show_03/Season 01/S01E02.mkv" {
+		t.Fatalf("single-file entries = %+v", single)
+	}
+
+	// Early callback abort stops cleanly without leaking goroutines.
+	stopErr := errors.New("stop early")
+	abortCount := 0
+	err = b.WalkDirs(ctx, "", WalkOptions{NameFilter: filter, Workers: 4}, func(_ string, _ []FileEntry) error {
+		abortCount++
+		if abortCount >= 2 {
+			return stopErr
+		}
+		return nil
+	})
+	if !errors.Is(err, stopErr) {
+		t.Fatalf("WalkDirs abort err = %v, want %v", err, stopErr)
 	}
 }

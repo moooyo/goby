@@ -118,6 +118,16 @@ type FilteredStreamWalker interface {
 	WalkStreamFiltered(ctx context.Context, prefix string, opts WalkOptions, fn func(FileEntry) error) error
 }
 
+// DirStreamWalker is an optional fast-path interface implemented by backends
+// that can traverse directories concurrently without imposing global lexical
+// ordering across sibling subtrees. Each invocation of fn delivers the complete
+// set of matching regular files discovered in one directory (dir is "" for the
+// storage root or the slash-normalized directory path) on a single consumer
+// goroutine, so fn does not need internal synchronization.
+type DirStreamWalker interface {
+	WalkDirs(ctx context.Context, prefix string, opts WalkOptions, fn func(dir string, entries []FileEntry) error) error
+}
+
 // CleanRelPath validates and slash-normalizes a storage-relative path.
 // It rejects empty paths, NUL bytes, absolute paths, backslashes, root dots,
 // and any ".." path traversal segments.
