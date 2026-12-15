@@ -314,16 +314,18 @@ func TestPG17TantivySearchAndFacetParity(t *testing.T) {
 		t.Fatalf("kid Search('Deadpool') = %+v, err=%v; want 0 hits", gotDeadpool, err)
 	}
 
-	// 4. Multi-facet LongTailFilter parity vs PG17.
+	// 4. Unified Tantivy grid verification across multi-facet, pure user-state, and paginated queries.
 	boolTrue := true
 	boolFalse := false
 	yMin := int16(2010)
 	yMax := int16(2020)
 
 	cases := []struct {
-		name   string
-		access catalog.UserAccess
-		filter catalog.LongTailFilter
+		name      string
+		access    catalog.UserAccess
+		filter    catalog.LongTailFilter
+		wantTotal int
+		wantIDs   []int64
 	}{
 		{
 			name:   "multi-genre + year range + sort community_rating desc",
@@ -336,6 +338,8 @@ func TestPG17TantivySearchAndFacetParity(t *testing.T) {
 				Desc:    true,
 				Limit:   20,
 			},
+			wantTotal: 4,
+			wantIDs:   []int64{ids[6], ids[1], ids[0], ids[2]},
 		},
 		{
 			name:   "4K HEVC filter",
@@ -346,6 +350,8 @@ func TestPG17TantivySearchAndFacetParity(t *testing.T) {
 				SortBy:    catalog.SortBySortTitle,
 				Limit:     20,
 			},
+			wantTotal: 3,
+			wantIDs:   []int64{ids[2], ids[0], ids[6]},
 		},
 		{
 			name:   "sparse Watched=true filter",
@@ -356,6 +362,8 @@ func TestPG17TantivySearchAndFacetParity(t *testing.T) {
 				Desc:    true,
 				Limit:   20,
 			},
+			wantTotal: 2,
+			wantIDs:   []int64{ids[4], ids[0]},
 		},
 		{
 			name:   "sparse Watched=false (unwatched) + RBAC kid filter",
@@ -365,6 +373,8 @@ func TestPG17TantivySearchAndFacetParity(t *testing.T) {
 				SortBy:  catalog.SortBySortTitle,
 				Limit:   20,
 			},
+			wantTotal: 4,
+			wantIDs:   []int64{ids[1], ids[2], ids[6], ids[5]},
 		},
 		{
 			name:   "sparse Favorite=true + Watched=false intersection",
@@ -376,6 +386,8 @@ func TestPG17TantivySearchAndFacetParity(t *testing.T) {
 				Desc:     true,
 				Limit:    20,
 			},
+			wantTotal: 2,
+			wantIDs:   []int64{ids[1], ids[5]},
 		},
 		{
 			name:   "NameStartsWith I + pagination offset=1 limit=2",
@@ -387,6 +399,8 @@ func TestPG17TantivySearchAndFacetParity(t *testing.T) {
 				Offset:         1,
 				Limit:          2,
 			},
+			wantTotal: 3,
+			wantIDs:   []int64{ids[2], ids[0]},
 		},
 	}
 
@@ -404,20 +418,13 @@ func TestPG17TantivySearchAndFacetParity(t *testing.T) {
 			if err != nil {
 				t.Fatalf("tantivySvc.QueryLongTail: %v", err)
 			}
-			if catalog.HasStaticFacet(tc.filter) {
-				if _, _, pgErr := pgSvc.QueryLongTail(ctx, tc.access, tc.filter); !errors.Is(pgErr, catalog.ErrSearchUnavailable) {
-					t.Fatalf("expected ErrSearchUnavailable on PG static-facet QueryLongTail, got %v", pgErr)
-				}
-				return
-			}
-			pgItems, pgTotal, err := pgSvc.QueryLongTail(ctx, tc.access, tc.filter)
-			if err != nil {
-				t.Fatalf("pgSvc.QueryLongTail: %v", err)
-			}
-			pgIDs := extractIDs(pgItems)
 			tIDs := extractIDs(tItems)
-			if tTotal != pgTotal || !slices.Equal(tIDs, pgIDs) {
-				t.Fatalf("parity mismatch: tantivy=(total=%d ids=%v) vs pg=(total=%d ids=%v)", tTotal, tIDs, pgTotal, pgIDs)
+			if tTotal != tc.wantTotal || !slices.Equal(tIDs, tc.wantIDs) {
+				t.Fatalf("tantivy grid mismatch: got=(total=%d ids=%v), want=(total=%d ids=%v)", tTotal, tIDs, tc.wantTotal, tc.wantIDs)
+			}
+			// Without Tantivy attached, PG-only Service must fail fast with ErrSearchUnavailable for all grids.
+			if _, _, pgErr := pgSvc.QueryLongTail(ctx, tc.access, tc.filter); !errors.Is(pgErr, catalog.ErrSearchUnavailable) {
+				t.Fatalf("expected ErrSearchUnavailable on PG-only QueryLongTail, got %v", pgErr)
 			}
 		})
 	}
@@ -807,27 +814,32 @@ func TestPG17SearchOutboxHardDeletesAndLibraryOps(t *testing.T) {
 	if err != nil || len(matrHits) == 0 || matrHits[0].ID != targetID {
 		t.Fatalf("Search('matr') = %+v (err=%v), want The Matrix (%d) first", matrHits, err, targetID)
 	}
-	for _, desc := range []bool{false, true} {
+	for _, tc := range []struct {
+		desc    bool
+		wantIDs []int64
+	}{
+		{desc: false, wantIDs: []int64{sourceID, targetID, undatedID}},
+		{desc: true, wantIDs: []int64{targetID, sourceID, undatedID}},
+	} {
 		f := catalog.LongTailFilter{
 			LibraryIDs: []int64{libMain},
 			SortBy:     catalog.SortByPremiereDate,
-			Desc:       desc,
+			Desc:       tc.desc,
 			Limit:      10,
 		}
-		pgItems, pgTot, err := pgSvc.QueryLongTail(ctx, allAccess, f)
-		if err != nil {
-			t.Fatalf("pgSvc premiere sort desc=%v: %v", desc, err)
+		if _, _, err := pgSvc.QueryLongTail(ctx, allAccess, f); !errors.Is(err, catalog.ErrSearchUnavailable) {
+			t.Fatalf("expected ErrSearchUnavailable on PG-only QueryLongTail (desc=%v), got %v", tc.desc, err)
 		}
 		tItems, tTot, err := tantivySvc.QueryLongTail(ctx, allAccess, f)
 		if err != nil {
-			t.Fatalf("tantivySvc premiere sort desc=%v: %v", desc, err)
+			t.Fatalf("tantivySvc premiere sort desc=%v: %v", tc.desc, err)
 		}
-		if tTot != pgTot || len(tItems) != len(pgItems) || tItems[len(tItems)-1].ID != undatedID {
-			t.Fatalf("premiere NULLS LAST mismatch (desc=%v): tantivy=%+v vs pg=%+v", desc, tItems, pgItems)
+		if tTot != len(tc.wantIDs) || len(tItems) != len(tc.wantIDs) {
+			t.Fatalf("premiere NULLS LAST count mismatch (desc=%v): got total=%d len=%d, want %d", tc.desc, tTot, len(tItems), len(tc.wantIDs))
 		}
-		for i := range pgItems {
-			if tItems[i].ID != pgItems[i].ID {
-				t.Fatalf("premiere order mismatch at %d (desc=%v): tantivy=%d vs pg=%d", i, desc, tItems[i].ID, pgItems[i].ID)
+		for i, wantID := range tc.wantIDs {
+			if tItems[i].ID != wantID {
+				t.Fatalf("premiere order mismatch at %d (desc=%v): got %d, want %d", i, tc.desc, tItems[i].ID, wantID)
 			}
 		}
 	}

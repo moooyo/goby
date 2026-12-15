@@ -118,7 +118,9 @@ func (r *SearchRuntime) Status() SearchSyncerStatus {
 }
 
 // Start launches the local Tantivy search subprocess and starts the syncer.
-// If goby-search fails to start, searches fall back cleanly to PostgreSQL.
+// If goby-search fails to start, search and catalog grid queries fail fast with
+// ErrSearchUnavailable while PostgreSQL-backed Home, detail, and drill-down
+// reads continue serving normally.
 func (r *SearchRuntime) Start(ctx context.Context) {
 	if r == nil || r.Syncer == nil {
 		return
@@ -128,7 +130,7 @@ func (r *SearchRuntime) Start(ctx context.Context) {
 		err := r.Client.Start(startCtx)
 		cancel()
 		if err != nil {
-			r.logger.Warn("tantivy goby-search startup failed; falling back to PostgreSQL search",
+			r.logger.Warn("tantivy goby-search startup failed; search and catalog grids will return ErrSearchUnavailable",
 				"node_id", r.nodeID,
 				"err", err,
 			)

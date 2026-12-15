@@ -255,31 +255,42 @@ func TestPG17Wave0Hardening(t *testing.T) {
 		t.Fatalf("insert second item: %v", err)
 	}
 	catRepo := catalog.NewPGRepository(pool)
+	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
 	accessBlocked := catalog.UserAccess{
 		UserID:           user.ID,
 		AllowedLibraries: map[int64]struct{}{libID: {}},
 		BlockedTags:      []string{"nsfw"}, // lowercase vs DB 'NSFW'
 	}
-	fbItems, _, err := catRepo.QueryLibraryFallback(ctx, accessBlocked, libID, "", catalog.SortBySortTitle, false, 0, 10)
+	// PG-backed Home Latest enforces case-insensitive BlockedTags filtering.
+	latestItems, err := catRepo.QueryHomeLatest(ctx, accessBlocked, []int64{libID}, 10)
 	if err != nil {
-		t.Fatalf("QueryLibraryFallback(blocked): %v", err)
+		t.Fatalf("QueryHomeLatest(blocked): %v", err)
 	}
-	for _, it := range fbItems {
+	for _, it := range latestItems {
 		if it.ID == liveItemID {
 			t.Fatalf("BlockedTags case-insensitive SQL filter failed: leaked item %d tagged NSFW", liveItemID)
 		}
 	}
-	// Kind pushdown on QueryLibraryFallback returns only the series item.
+	// PG-backed Home Latest with open access includes both items (series + movie).
 	accessOpen := catalog.UserAccess{UserID: user.ID, AllowedLibraries: map[int64]struct{}{libID: {}}}
-	seriesOnly, _, err := catRepo.QueryLibraryFallback(ctx, accessOpen, libID, catalog.KindSeries, catalog.SortBySortTitle, false, 0, 1)
+	openLatest, err := catRepo.QueryHomeLatest(ctx, accessOpen, []int64{libID}, 10)
 	if err != nil {
-		t.Fatalf("QueryLibraryFallback(kind=series, limit=1): %v", err)
+		t.Fatalf("QueryHomeLatest(open): %v", err)
 	}
-	if len(seriesOnly) != 1 || seriesOnly[0].ID != seriesID || seriesOnly[0].Kind != catalog.KindSeries {
-		t.Fatalf("QueryLibraryFallback(kind=series, limit=1) = %+v, want only series %d", seriesOnly, seriesID)
+	foundSeries := false
+	for _, it := range openLatest {
+		if it.ID == seriesID && it.Kind == catalog.KindSeries {
+			foundSeries = true
+		}
 	}
-	// Static-facet QueryLongTail without Tantivy must return ErrSearchUnavailable.
-	if _, _, err := catRepo.QueryLongTail(ctx, accessOpen, catalog.LongTailFilter{Genres: []string{"Sci-Fi"}, Limit: 10}); !errors.Is(err, catalog.ErrSearchUnavailable) {
-		t.Fatalf("expected ErrSearchUnavailable for static-facet PG QueryLongTail, got %v", err)
+	if !foundSeries {
+		t.Fatalf("QueryHomeLatest(open) = %+v, want series %d included", openLatest, seriesID)
+	}
+	// All catalog grids without Tantivy attached must fail fast with ErrSearchUnavailable.
+	if _, _, err := catSvc.BrowseLibrary(ctx, accessOpen, libID, "", catalog.SortBySortTitle, false, 0, 10); !errors.Is(err, catalog.ErrSearchUnavailable) {
+		t.Fatalf("expected ErrSearchUnavailable for BrowseLibrary without Tantivy, got %v", err)
+	}
+	if _, _, err := catSvc.QueryLongTail(ctx, accessOpen, catalog.LongTailFilter{Genres: []string{"Sci-Fi"}, Limit: 10}); !errors.Is(err, catalog.ErrSearchUnavailable) {
+		t.Fatalf("expected ErrSearchUnavailable for QueryLongTail without Tantivy, got %v", err)
 	}
 }
