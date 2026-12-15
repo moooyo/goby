@@ -1115,29 +1115,6 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
-  /admin/v1/recovery/readiness:
-    get:
-      operationId: getRecoveryReadiness
-      summary: Read-only cluster readiness telemetry for the Backup & Offline Restore Wizard (never executes backup or restore online)
-      responses:
-        '200':
-          description: Live non-secret recovery readiness snapshot
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/RecoveryReadinessResponse'
-        '401':
-          description: Missing or invalid administrator bearer token
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorEnvelope'
-        '403':
-          description: Administrator privileges required
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorEnvelope'
   /admin/v1/metrics:
     get:
       operationId: getAdminMetrics
@@ -2136,96 +2113,6 @@ components:
           format: uint32
         worker_key_count:
           type: integer
-    RecoverySearchStatus:
-      type: object
-      required: [available, ready, rebuilding, degraded, last_seq, visibility_lag_seconds]
-      properties:
-        available:
-          type: boolean
-        ready:
-          type: boolean
-        rebuilding:
-          type: boolean
-        degraded:
-          type: boolean
-        last_seq:
-          type: integer
-          format: int64
-        visibility_lag_seconds:
-          type: number
-    RecoveryKeyRingSummary:
-      type: object
-      required: [configured, ticket_active_epoch, ticket_key_count, worker_active_epoch, worker_key_count]
-      properties:
-        configured:
-          type: boolean
-        ticket_active_epoch:
-          type: integer
-          format: uint32
-        ticket_key_count:
-          type: integer
-        worker_active_epoch:
-          type: integer
-          format: uint32
-        worker_key_count:
-          type: integer
-    RecoveryReadinessResponse:
-      type: object
-      required:
-        - node_id
-        - checked_at
-        - health_status
-        - online_restore_supported
-        - backup_format
-        - blob_store_configured
-        - active_streams
-        - active_workers
-        - jobs_queued
-        - jobs_running
-        - jobs_failed
-        - libraries_count
-        - users_count
-        - revocation_stale
-        - search
-        - key_ring
-      properties:
-        node_id:
-          type: string
-        checked_at:
-          type: string
-          format: date-time
-        health_status:
-          type: string
-          enum: [ok, unavailable]
-        online_restore_supported:
-          type: boolean
-        backup_format:
-          type: string
-        blob_store_configured:
-          type: boolean
-        active_streams:
-          type: integer
-        active_workers:
-          type: integer
-        jobs_queued:
-          type: integer
-          format: int64
-        jobs_running:
-          type: integer
-          format: int64
-        jobs_failed:
-          type: integer
-          format: int64
-        libraries_count:
-          type: integer
-        users_count:
-          type: integer
-        revocation_stale:
-          type: boolean
-        search:
-          $ref: '#/components/schemas/RecoverySearchStatus'
-        key_ring:
-          $ref: '#/components/schemas/RecoveryKeyRingSummary'
     MediaDiagnosticsSummary:
       type: object
       required: [unmatched_items, missing_artwork_items, probe_failed_assets, probe_pending_assets, missing_assets, orphan_assets, duplicate_groups]

@@ -169,7 +169,7 @@ func BenchmarkRingStorePutOwnedEvictHighChurnParallel(b *testing.B) {
 }
 
 func BenchmarkPrefixDeleteTrackerHighChurn(b *testing.B) {
-	tracker := newPrefixDeleteTracker(maxDeletedPrefixEntries, deletedPrefixRetention)
+	tracker := newPrefixDeleteTracker(4096, 10*time.Minute)
 	now := time.Now()
 	b.ReportAllocs()
 	b.ResetTimer()

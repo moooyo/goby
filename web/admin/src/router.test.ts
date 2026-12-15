@@ -86,12 +86,4 @@ test('parseAdminRoute resolves #/diagnostics, category query params, and shortha
   assert.equal(formatAdminHash('diagnostics'), '#/diagnostics');
   assert.equal(isAdminSection('diagnostics'), true);
   assert.equal(isAdminSection('health'), false);
-
-  assert.deepEqual(parseAdminRoute('#/recovery'), { section: 'recovery' });
-  assert.deepEqual(parseAdminRoute('#/backup'), { section: 'recovery' });
-  assert.deepEqual(parseAdminRoute('#/restore'), { section: 'recovery' });
-  assert.deepEqual(parseAdminRoute('#/backup-restore'), { section: 'recovery' });
-  assert.equal(formatAdminHash('recovery'), '#/recovery');
-  assert.equal(isAdminSection('recovery'), true);
-  assert.equal(isAdminSection('backup'), false);
 });

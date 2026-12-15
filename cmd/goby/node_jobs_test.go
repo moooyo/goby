@@ -718,9 +718,6 @@ func TestBuildMediaIndexJobOnMissSelfHealBlobGCAndColdNode(t *testing.T) {
 		AssetResolver:     resolverStore,
 		MediaIndexStore:   resolverStore,
 		MediaIndexBuilder: testGoMediaIndexBuilder{},
-		LiveBlobKeyLister: func(_ context.Context) (map[string]struct{}, error) {
-			return resolverStore.liveKeys(), nil
-		},
 		JobsConfig: jobs.RunnerConfig{
 			Concurrency:      1,
 			LeaseDuration:    5 * time.Second,
@@ -784,36 +781,11 @@ func TestBuildMediaIndexJobOnMissSelfHealBlobGCAndColdNode(t *testing.T) {
 		t.Fatalf("unexpected decoded index/prebuilt inits: video=%v prebuilt=%+v", decodedIdx.VideoTrack != nil, prebuilt)
 	}
 
-	// 2. Verify Blob GC protects live index_blob_key while sweeping orphan blobs.
-	orphanKey, _, err := blobStore.Put(ctx, bytes.NewReader([]byte("orphan-blob")))
-	if err != nil {
-		t.Fatalf("blobs.Put(orphan): %v", err)
-	}
-	nowMu.Lock()
-	now = now.Add(48 * time.Hour)
-	nowMu.Unlock()
-	if _, _, err := node1.jobsRunner.Enqueue(ctx, jobs.EnqueueRequest{
-		Kind:        jobs.KindBlobGC,
-		ResourceKey: "gc-test",
-		Payload:     map[string]any{"grace_period_seconds": 60},
-	}); err != nil {
-		t.Fatalf("Enqueue blob_gc: %v", err)
-	}
-	deadline = time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, err := blobStore.Stat(ctx, orphanKey); err != nil {
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-	if _, err := blobStore.Stat(ctx, orphanKey); err == nil {
-		t.Fatal("expected orphan blob to be swept by blob_gc")
-	}
 	if _, err := blobStore.Stat(ctx, persistedKey); err != nil {
-		t.Fatalf("live index_blob_key was unexpectedly deleted by blob_gc: %v", err)
+		t.Fatalf("persisted index_blob_key missing: %v", err)
 	}
 
-	// 3. Spin up a brand-new cold Node2 (empty L1 cache) sharing BlobStore + resolverStore.
+	// 2. Spin up a brand-new cold Node2 (empty L1 cache) sharing BlobStore + resolverStore.
 	// Reset storage open counter and verify master.m3u8, main.m3u8, and init.mp4 require 0 source opens!
 	if opens := counting.opens.Swap(0); opens != 1 {
 		t.Fatalf("foreground plus repair opened the source %d times, want 1", opens)

@@ -7,8 +7,6 @@ import (
 	"os/signal"
 	"syscall"
 	"time"
-
-	"github.com/moooyo/goby/internal/platform/backup"
 )
 
 const (
@@ -17,17 +15,6 @@ const (
 )
 
 func main() {
-	if len(os.Args) > 1 {
-		switch os.Args[1] {
-		case "backup":
-			os.Exit(backup.RunBackupCLI(os.Args[2:]))
-		case "verify-backup":
-			os.Exit(backup.RunVerifyCLI(os.Args[2:]))
-		case "restore":
-			os.Exit(backup.RunRestoreCLI(os.Args[2:]))
-		}
-	}
-
 	bootLogger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
 	cfg, err := LoadConfigFromEnv()

@@ -43,9 +43,6 @@ import type {
   PlaybackDecisionSummary,
   PlaybackDecisionTrace,
   PlaybackDiagnosticsResponse,
-  RecoveryKeyRingSummary,
-  RecoveryReadinessResponse,
-  RecoverySearchStatus,
   ReimportSidecarsResponse,
   ReprobeAssetResponse,
   ReprobeLibraryRequest,
@@ -119,9 +116,6 @@ export type {
   PlaybackDecisionSummary,
   PlaybackDecisionTrace,
   PlaybackDiagnosticsResponse,
-  RecoveryKeyRingSummary,
-  RecoveryReadinessResponse,
-  RecoverySearchStatus,
   ReimportSidecarsResponse,
   ReprobeAssetResponse,
   ReprobeLibraryRequest,
@@ -933,13 +927,6 @@ export class AdminClient {
     return this.requestJson<ReimportSidecarsResponse>(
       'POST',
       `/admin/v1/items/${encodeId(itemId)}/reimport-sidecars`,
-    );
-  }
-
-  async getRecoveryReadiness(): Promise<RecoveryReadinessResponse> {
-    return this.requestJson<RecoveryReadinessResponse>(
-      'GET',
-      '/admin/v1/recovery/readiness',
     );
   }
 

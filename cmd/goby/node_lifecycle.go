@@ -18,11 +18,9 @@ import (
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/ingest"
 	"github.com/moooyo/goby/internal/core/jobs"
-	"github.com/moooyo/goby/internal/core/jobs/handlers"
 	"github.com/moooyo/goby/internal/core/media"
 	"github.com/moooyo/goby/internal/core/metadata"
 	"github.com/moooyo/goby/internal/core/playstate"
-	"github.com/moooyo/goby/internal/platform/backup"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/pg"
@@ -62,23 +60,11 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 		return nil, fmt.Errorf("goby-next: migrate postgres schema: %w", err)
 	}
 
-	generation, err := backup.LoadDatasetGeneration(ctx, directPool)
-	if err != nil {
-		return nil, fmt.Errorf("read dataset generation: %w", err)
-	}
 	eventBus := bus.NewMemoryBus(cfg.NodeID)
 	addCleanup(func() { _ = eventBus.Close() })
 
-	blobStore, s3c, err := blob.BuildStore(blob.StoreConfig{
-		BlobDir:        cfg.BlobDir,
-		S3Endpoint:     cfg.S3Endpoint,
-		S3Region:       cfg.S3Region,
-		S3Bucket:       cfg.S3Bucket,
-		S3AccessKey:    cfg.S3AccessKey,
-		S3SecretKey:    cfg.S3SecretKey,
-		S3SessionToken: cfg.S3SessionToken,
-		S3Prefix:       cfg.S3Prefix,
-		S3PathStyle:    cfg.S3PathStyle,
+	blobStore, err := blob.BuildStore(blob.StoreConfig{
+		BlobDir: cfg.BlobDir,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("goby-next: %w", err)
@@ -105,9 +91,6 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 		Pools:             pools,
 		Bus:               eventBus,
 		Blobs:             blobStore,
-		SegmentS3Client:   s3c,
-		SegmentS3Prefix:   cfg.S3Prefix,
-		DatasetGeneration: generation,
 		IdentityRepo:      identity.NewPGRepositoryWithMaintenance(pools.Foreground, pools.Background),
 		IdentityOpts:      []identity.Option{identity.WithRequireAuthGen(true)},
 		CatalogRepo:       catalog.NewPGRepository(pools.Foreground),
@@ -120,10 +103,6 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 		AssetResolver:     assetResolver,
 		LibraryTargetResolver: func(resolveCtx context.Context, libraryID int64) (ingest.LibraryTarget, error) {
 			return media.ResolveLibraryTarget(resolveCtx, pools.Background, storageReg, libraryID)
-		},
-		RunBlobGC: func(gcCtx context.Context, now time.Time, grace time.Duration) error {
-			_, err := blob.MarkAndSweepPG(gcCtx, pools.Background, blobStore, now, grace)
-			return err
 		},
 		ExternalSubtitleStore: media.NewPGExternalSubtitleStore(pools.Background),
 		MediaIndexStore:       media.NewPGMediaIndexStore(pools.Background),
@@ -297,25 +276,7 @@ func (n *Node) Close(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-func (n *Node) startPeriodicJobs(ctx context.Context) {
-	runBlobGC := n.blobs != nil && n.hasBlobGC && n.jobsRunner != nil
-	if !runBlobGC {
-		return
-	}
-
-	bgCtx, cancel := context.WithCancel(ctx)
-	n.mu.Lock()
-	n.bgCancel = cancel
-	n.mu.Unlock()
-
-	if runBlobGC {
-		n.bgWG.Add(1)
-		go func() {
-			defer n.bgWG.Done()
-			handlers.RunPeriodicBlobGC(bgCtx, n.jobsRunner, n.blobGCInterval, n.logger, n.cfg.NodeID)
-		}()
-	}
-}
+func (n *Node) startPeriodicJobs(_ context.Context) {}
 
 func (n *Node) stopPeriodicJobs() {
 	n.mu.Lock()

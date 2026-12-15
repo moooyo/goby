@@ -331,9 +331,6 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("POST /admin/v1/items/{itemId}/rescrape", h.requireAdmin(h.handleRescrapeItem))
 	mux.HandleFunc("POST /admin/v1/items/{itemId}/reimport-sidecars", h.requireAdmin(h.handleReimportItemSidecars))
 
-	// Read-only backup & offline restore readiness telemetry (never executes CLI or online restore)
-	mux.HandleFunc("GET /admin/v1/recovery/readiness", h.requireAdmin(h.handleRecoveryReadiness))
-
 	// Compact OpenMetrics runtime telemetry (admin session OR static metrics scrape token)
 	mux.HandleFunc("GET /admin/v1/metrics", h.requireAdminOrMetricsToken(h.handleMetrics))
 

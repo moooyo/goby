@@ -464,42 +464,6 @@ export interface RotateKeysResponse {
   worker_key_count: number;
 }
 
-export interface RecoverySearchStatus {
-  available: boolean;
-  ready: boolean;
-  rebuilding: boolean;
-  degraded: boolean;
-  last_seq: number;
-  visibility_lag_seconds: number;
-}
-
-export interface RecoveryKeyRingSummary {
-  configured: boolean;
-  ticket_active_epoch: number;
-  ticket_key_count: number;
-  worker_active_epoch: number;
-  worker_key_count: number;
-}
-
-export interface RecoveryReadinessResponse {
-  node_id: string;
-  checked_at: string;
-  health_status: 'ok' | 'unavailable';
-  online_restore_supported: boolean;
-  backup_format: string;
-  blob_store_configured: boolean;
-  active_streams: number;
-  active_workers: number;
-  jobs_queued: number;
-  jobs_running: number;
-  jobs_failed: number;
-  libraries_count: number;
-  users_count: number;
-  revocation_stale: boolean;
-  search: RecoverySearchStatus;
-  key_ring: RecoveryKeyRingSummary;
-}
-
 export interface MediaDiagnosticsSummary {
   unmatched_items: number;
   missing_artwork_items: number;
@@ -1108,16 +1072,6 @@ export interface AdminV1Operations {
       503: ErrorEnvelope;
     };
   };
-  /** Read-only cluster readiness telemetry for the Backup & Offline Restore Wizard (never executes backup or restore online) */
-  getRecoveryReadiness: {
-    method: 'GET';
-    path: '/admin/v1/recovery/readiness';
-    responses: {
-      200: RecoveryReadinessResponse;
-      401: ErrorEnvelope;
-      403: ErrorEnvelope;
-    };
-  };
   /** OpenMetrics 1.0.0 runtime telemetry (HTTP, PG pools, CQRS, segcache, scheduler, playback, Go runtime) */
   getAdminMetrics: {
     method: 'GET';
@@ -1170,7 +1124,6 @@ export interface AdminV1Routes {
   'POST /admin/v1/libraries/{libraryId}/reprobe': AdminV1Operations['reprobeLibraryAssets'];
   'POST /admin/v1/items/{itemId}/rescrape': AdminV1Operations['rescrapeCatalogItem'];
   'POST /admin/v1/items/{itemId}/reimport-sidecars': AdminV1Operations['reimportCatalogItemSidecars'];
-  'GET /admin/v1/recovery/readiness': AdminV1Operations['getRecoveryReadiness'];
   'GET /admin/v1/metrics': AdminV1Operations['getAdminMetrics'];
 }
 

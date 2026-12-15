@@ -57,18 +57,6 @@ type LongTailCapableRepository interface {
 	SupportsLongTail() bool
 }
 
-type detailLoadKey struct {
-	itemID int64
-	epoch  uint64
-	level  detailLevel
-}
-
-type detailLoadCall struct {
-	done   chan struct{}
-	detail *ItemDetail // immutable canonical detail (UserState cleared)
-	err    error
-}
-
 // Service serves protocol-neutral catalog queries directly against the backing
 // Repository (PostgreSQL 17 in production) while keeping DetailCache for hot
 // ItemDetail reads, HomeCache for Home/Resume/NextUp shelves, and the 64-shard
@@ -95,9 +83,8 @@ type Service struct {
 	cachedLibsLoaded bool
 	libsEpoch        uint64
 
-	deliveryFlight singleflight.Group[deliveryFlightKey, deliverySnapshot]
-	detailFlightMu sync.Mutex
-	detailInflight map[detailLoadKey]*detailLoadCall
+	detailFlight      *singleflight.Group[int64, *ItemDetail]
+	batchDetailFlight *singleflight.Group[string, map[int64]*ItemDetail]
 }
 
 // SetEventBus attaches a cluster event bus so in-memory test deployments receive
@@ -115,14 +102,14 @@ func NewService(idx *Index, repo Repository) *Service {
 		idx = NewIndex(DefaultIndexConfig())
 	}
 	return &Service{
-		index:          idx,
-		repo:           repo,
-		detailCache:    idx.detailCache,
-		homeCache:      newUserHomeCache(defaultHomeCacheCap),
-		homeFlight:     singleflight.New[homeFlightKey, HomeResult](singleflightLoadTimeout),
-		sectionFlight:  singleflight.New[homeFlightKey, []ItemSummary](singleflightLoadTimeout),
-		deliveryFlight: singleflight.Group[deliveryFlightKey, deliverySnapshot]{Timeout: singleflightLoadTimeout},
-		detailInflight: make(map[detailLoadKey]*detailLoadCall),
+		index:         idx,
+		repo:          repo,
+		detailCache:   idx.detailCache,
+		homeCache:     newUserHomeCache(defaultHomeCacheCap),
+		homeFlight:    singleflight.New[homeFlightKey, HomeResult](singleflightLoadTimeout),
+		sectionFlight: singleflight.New[homeFlightKey, []ItemSummary](singleflightLoadTimeout),
+		detailFlight:      singleflight.New[int64, *ItemDetail](singleflightLoadTimeout),
+		batchDetailFlight: singleflight.New[string, map[int64]*ItemDetail](singleflightLoadTimeout),
 	}
 }
 

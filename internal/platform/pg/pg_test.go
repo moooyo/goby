@@ -59,7 +59,7 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 		"catalog_metadata", "entities", "item_entities",
 		"user_item_state", "container_item_counts", "user_container_state",
 		"jobs",
-		"playback_events", "audit_logs",
+		"playback_events", "audit_logs", "custom_blobs",
 	}
 	for _, tbl := range required {
 		if !tables[tbl] {

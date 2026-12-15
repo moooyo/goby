@@ -20,7 +20,6 @@ import { LoginPage } from './pages/LoginPage';
 import { MetadataPage } from './pages/MetadataPage';
 import { OverviewPage } from './pages/OverviewPage';
 import { PlaybackPage } from './pages/PlaybackPage';
-import { RecoveryPage } from './pages/RecoveryPage';
 import { SetupPage } from './pages/SetupPage';
 import { UsersPage } from './pages/UsersPage';
 
@@ -66,7 +65,6 @@ export function App() {
   const [librariesTick, setLibrariesTick] = useState(0);
   const [diagnosticsTick, setDiagnosticsTick] = useState(0);
   const [playbackTick, setPlaybackTick] = useState(0);
-  const [recoveryTick, setRecoveryTick] = useState(0);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [activeStreamCount, setActiveStreamCount] = useState(0);
   const [healthIssueCount, setHealthIssueCount] = useState(0);
@@ -240,7 +238,6 @@ export function App() {
       libraries: false,
       diagnostics: false,
       playback: false,
-      recovery: false,
     };
 
     const scheduleFlush = () => {
@@ -263,10 +260,6 @@ export function App() {
           pending.playback = false;
           setPlaybackTick((v) => v + 1);
         }
-        if (pending.recovery) {
-          pending.recovery = false;
-          setRecoveryTick((v) => v + 1);
-        }
       }, 300);
     };
 
@@ -281,14 +274,12 @@ export function App() {
             pending.libraries = true;
             pending.diagnostics = true;
             pending.overview = true;
-            pending.recovery = true;
             scheduleFlush();
             break;
           case 'live_sessions_changed':
           case 'playstate_changed':
             pending.playback = true;
             pending.overview = true;
-            pending.recovery = true;
             scheduleFlush();
             break;
         }
@@ -515,14 +506,6 @@ export function App() {
             client={client}
             realtimeTick={playbackTick}
             onInspectItem={handleNavigateToMetadata}
-            onUnauthorized={handleUnauthorized}
-          />
-        )}
-        {section === 'recovery' && (
-          <RecoveryPage
-            client={client}
-            realtimeTick={recoveryTick}
-            onSelectSection={handleSelectSection}
             onUnauthorized={handleUnauthorized}
           />
         )}

@@ -436,15 +436,6 @@ func TestSteadyStateZeroColdOriginAccess(t *testing.T) {
 			t.Errorf("unexpected LibraryTargetResolver(%d) call during non-playback steady state", libID)
 			return ingest.LibraryTarget{LibraryID: libID, Kind: "movie", Backend: origin}, nil
 		},
-		LiveBlobKeyLister: func(context.Context) (map[string]struct{}, error) {
-			return map[string]struct{}{
-				posterKey:    {},
-				bifKey:       {},
-				subKey:       {},
-				fontKey:      {},
-				indexBlobKey: {},
-			}, nil
-		},
 		JobsConfig: jobs.RunnerConfig{
 			NodeID:           "node-cold-origin",
 			Concurrency:      2,
@@ -586,12 +577,6 @@ func TestSteadyStateZeroColdOriginAccess(t *testing.T) {
 		},
 	}); err != nil {
 		t.Fatalf("enqueue metadata_scrape: %v", err)
-	}
-	if _, _, err := node.Jobs().Enqueue(ctx, jobs.EnqueueRequest{
-		Kind:        jobs.KindBlobGC,
-		ResourceKey: "global",
-	}); err != nil {
-		t.Fatalf("enqueue blob_gc: %v", err)
 	}
 
 	// Wait for all background jobs to finish cleanly.

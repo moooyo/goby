@@ -590,6 +590,14 @@ CREATE INDEX IF NOT EXISTS audit_logs_created_idx
 CREATE INDEX IF NOT EXISTS audit_logs_actor_created_idx
     ON audit_logs (actor_user_id, created_at DESC);
 
+CREATE TABLE IF NOT EXISTS custom_blobs (
+    key        TEXT PRIMARY KEY,
+    data       BYTEA NOT NULL,
+    size_bytes BIGINT NOT NULL CHECK (size_bytes >= 0),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 -- ============================================================================
 -- I. Views
 -- ============================================================================

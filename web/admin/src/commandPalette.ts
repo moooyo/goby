@@ -65,14 +65,6 @@ export function buildAdminCommands(theme: 'dark' | 'light'): readonly CommandPal
       action: { kind: 'section', section: 'playback' },
     },
     {
-      id: 'nav:recovery',
-      label: 'Backup & Offline Restore',
-      hint: 'Coordinated PG17 + CAS CLI runbooks & rollback',
-      group: 'Navigate',
-      keywords: ['backup', 'restore', 'recovery', 'snapshot', 'rollback', 'offline', 'cli', 'archive'],
-      action: { kind: 'section', section: 'recovery' },
-    },
-    {
       id: 'diag:unmatched',
       label: 'Media Health: Unmatched Items',
       hint: 'Items missing TMDB/IMDb external IDs',

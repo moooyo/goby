@@ -573,12 +573,21 @@ func (s *RingStore) Get(_ context.Context, key SegmentKey) ([]byte, error) {
 	return s.get(key, false)
 }
 
+// LocalStore returns the underlying local Store (identity in single-node mode).
+func LocalStore(store Store) Store { return store }
+
+// Resident reports whether key is currently resident in local RAM or NVMe spill.
+func Resident(store Store, key SegmentKey) bool {
+	if s, ok := store.(interface{ Resident(SegmentKey) bool }); ok {
+		return s.Resident(key)
+	}
+	return false
+}
+
 // GetResident reads immutable bytes in a single shard critical section. A
-// failed probe is not a cache miss: normal lookup may still hit disk or L2.
+// failed probe is not a cache miss: normal lookup may still hit disk spill.
 func GetResident(store Store, key SegmentKey) ([]byte, bool) {
-	local, ok := LocalStore(store).(interface {
-		get(SegmentKey, bool) ([]byte, error)
-	})
+	local, ok := store.(*RingStore)
 	if !ok {
 		return nil, false
 	}
@@ -689,14 +698,46 @@ func (s *RingStore) Put(_ context.Context, key SegmentKey, data []byte) error {
 // and for wrappers that may need to observe Put.
 func PutOwned(ctx context.Context, store Store, key SegmentKey, data []byte) error {
 	if len(data) != 0 && len(data) == cap(data) {
-		switch s := store.(type) {
-		case *RingStore:
+		if s, ok := store.(*RingStore); ok {
 			return s.putOwned(key, data)
-		case *TieredStore:
-			return s.putOwned(ctx, key, data, s.nextGen())
 		}
 	}
 	return store.Put(ctx, key, data)
+}
+
+// StackConfig configures the single-node local segment cache (memory ring +
+// optional local NVMe disk spill directory).
+type StackConfig struct {
+	Base     Store
+	MaxBytes int64
+	SpillDir string
+}
+
+// Stack owns the local segment cache store and its lifecycle.
+type Stack struct {
+	Store     Store
+	RingStore *RingStore
+}
+
+// BuildStack constructs the local memory ring + optional NVMe spill segment cache.
+func BuildStack(cfg StackConfig) (*Stack, error) {
+	if cfg.Base != nil {
+		ring, _ := cfg.Base.(*RingStore)
+		return &Stack{Store: cfg.Base, RingStore: ring}, nil
+	}
+	ring, err := NewRingStore(cfg.MaxBytes, cfg.SpillDir)
+	if err != nil {
+		return nil, err
+	}
+	return &Stack{Store: ring, RingStore: ring}, nil
+}
+
+// Close releases resources owned by the segment cache stack.
+func (s *Stack) Close(_ context.Context) error {
+	if s == nil || s.RingStore == nil {
+		return nil
+	}
+	return s.RingStore.Close()
 }
 
 func (s *RingStore) removeExistingForOversized(key SegmentKey, gen uint64) {

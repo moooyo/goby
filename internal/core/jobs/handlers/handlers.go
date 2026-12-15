@@ -26,8 +26,6 @@ import (
 )
 
 const (
-	DefaultBlobGCInterval  = 24 * time.Hour
-	BlobGCResourceKey      = "global"
 	MaxMetadataExportBytes = blob.DefaultMaxBlobBytes
 )
 
@@ -64,8 +62,6 @@ type Deps struct {
 	AssetResolver         media.AssetResolver
 	IndexBuilder          media.MediaIndexBuilder
 	TargetResolver        media.LibraryTargetResolver
-	LiveBlobLister        media.LiveBlobKeyLister
-	RunBlobGC             func(context.Context, time.Time, time.Duration) error
 	ExternalSubtitleStore media.ExternalSubtitleStore
 	MediaIndexStore       media.MediaIndexStore
 	AssetItemIDResolver   media.AssetItemIDResolver
@@ -146,36 +142,7 @@ func OnIndexMiss(deps Deps) func(context.Context, media.AssetMeta, []byte) {
 	}
 }
 
-// RunPeriodicBlobGC enqueues a global blob_gc job on interval until ctx is canceled.
-func RunPeriodicBlobGC(ctx context.Context, runner *jobs.Runner, interval time.Duration, logger *slog.Logger, nodeID string) {
-	if runner == nil {
-		return
-	}
-	if interval <= 0 {
-		interval = DefaultBlobGCInterval
-	}
-	tk := time.NewTicker(interval)
-	defer tk.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-tk.C:
-			enqCtx, enqCancel := context.WithTimeout(ctx, 10*time.Second)
-			_, _, err := runner.Enqueue(enqCtx, jobs.EnqueueRequest{
-				Kind:        jobs.KindBlobGC,
-				ResourceKey: BlobGCResourceKey,
-				Priority:    200,
-			})
-			enqCancel()
-			if err != nil && !errors.Is(err, context.Canceled) && logger != nil {
-				logger.Warn("periodic blob_gc enqueue failed", "node_id", nodeID, "err", err)
-			}
-		}
-	}
-}
-
-// RegisterAll registers all homogeneous background job handlers on deps.Runner.
+// RegisterAll registers all single-instance background job handlers on deps.Runner.
 func RegisterAll(deps Deps) {
 	if deps.Runner == nil {
 		return
@@ -387,33 +354,6 @@ func RegisterAll(deps Deps) {
 			_ = bus.PublishCatalogWakeup(ctx, deps.EventBus, ev)
 		}
 		return nil
-	})
-
-	deps.Runner.Register(jobs.KindBlobGC, func(ctx context.Context, job jobs.Job) error {
-		if deps.Blobs == nil || (deps.RunBlobGC == nil && deps.LiveBlobLister == nil) {
-			return nil
-		}
-		var payload struct {
-			GracePeriodSeconds int64 `json:"grace_period_seconds,omitempty"`
-		}
-		if len(job.Payload) > 0 {
-			if err := json.Unmarshal(job.Payload, &payload); err != nil {
-				return fmt.Errorf("jobs: decode blob_gc payload: %w", err)
-			}
-		}
-		grace := blob.DefaultGCGracePeriod
-		if payload.GracePeriodSeconds > 0 {
-			grace = time.Duration(payload.GracePeriodSeconds) * time.Second
-		}
-		if deps.RunBlobGC != nil {
-			return deps.RunBlobGC(ctx, nowFn().UTC(), grace)
-		}
-		liveKeys, err := deps.LiveBlobLister(ctx)
-		if err != nil {
-			return err
-		}
-		_, err = blob.MarkAndSweep(ctx, deps.Blobs, liveKeys, nowFn().UTC(), grace)
-		return err
 	})
 
 	deps.Runner.Register(jobs.KindBuildMediaIndex, func(ctx context.Context, job jobs.Job) error {

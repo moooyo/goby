@@ -36,26 +36,20 @@ import (
 	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/obs"
 	"github.com/moooyo/goby/internal/platform/pg"
-	"github.com/moooyo/goby/internal/platform/s3client"
 	"github.com/moooyo/goby/internal/platform/segcache"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
-// Dependencies supplies clean-room substrates for constructing a homogeneous Node.
-// NewPGNode wires production PostgreSQL 17 substrates; tests construct Dependencies
-// with shared in-memory substrates to verify multi-node HA behavior.
+// Dependencies supplies clean-room substrates for constructing a single-instance Node.
 type Dependencies struct {
 	Logger *slog.Logger
 	Now    func() time.Time
 
-	Pools             *pg.Pools
-	Bus               bus.Bus
-	Blobs             blob.Store
-	Segments          segcache.Store
-	SegmentS3Client   *s3client.Client
-	SegmentS3Prefix   string
-	DatasetGeneration string
-	TicketSigner      *ticket.Signer
+	Pools        *pg.Pools
+	Bus          bus.Bus
+	Blobs        blob.Store
+	Segments     segcache.Store
+	TicketSigner *ticket.Signer
 
 	IdentityRepo      identity.Repository
 	IdentityOpts      []identity.Option
@@ -73,8 +67,6 @@ type Dependencies struct {
 	SchedulerConfig       compute.SchedulerConfig
 	Prober                ingest.Prober
 	LibraryTargetResolver media.LibraryTargetResolver
-	LiveBlobKeyLister     media.LiveBlobKeyLister
-	RunBlobGC             func(context.Context, time.Time, time.Duration) error
 	ExternalSubtitleStore media.ExternalSubtitleStore
 	MediaIndexStore       media.MediaIndexStore
 	MediaIndexBuilder     media.MediaIndexBuilder
@@ -85,7 +77,6 @@ type Dependencies struct {
 
 	PlaystateConfig playstate.Config
 	JobsConfig      jobs.RunnerConfig
-	BlobGCInterval  time.Duration
 }
 
 // Node is a complete, homogeneous, stateless goby-next server node. Every node
@@ -191,13 +182,9 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	}
 
 	segStack, err := segcache.BuildStack(segcache.StackConfig{
-		Base:              deps.Segments,
-		MaxBytes:          int64(cfg.SegCacheMaxMB) << 20,
-		SpillDir:          cfg.SegCacheSpillDir,
-		NodeID:            cfg.NodeID,
-		S3Client:          deps.SegmentS3Client,
-		S3Prefix:          deps.SegmentS3Prefix,
-		DatasetGeneration: deps.DatasetGeneration,
+		Base:     deps.Segments,
+		MaxBytes: int64(cfg.SegCacheMaxMB) << 20,
+		SpillDir: cfg.SegCacheSpillDir,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("goby-next: %w", err)
@@ -288,7 +275,6 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	}
 
 	helperRT := compute.BuildHelperPoolsAndRunner(compute.HelperRuntimeConfig{
-		DatasetGeneration: deps.DatasetGeneration,
 		NodeID:            cfg.NodeID,
 		HelperBin:         cfg.HelperBin,
 		CPUHelperBin:      cfg.CPUHelperBin,
@@ -568,8 +554,6 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		apiV1:          apiV1Handler,
 		embyAdapter:    embyAdapter,
 		primaryHandler: primaryHandler,
-		hasBlobGC:      deps.RunBlobGC != nil || deps.LiveBlobKeyLister != nil,
-		blobGCInterval: deps.BlobGCInterval,
 	}
 
 	adminAPIHandler.SetExtendedOpsMetrics(adminapi.NewExtendedOpsMetricsCollector(adminapi.ExtendedOpsMetricsConfig{
@@ -617,8 +601,6 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		AssetResolver:         deps.AssetResolver,
 		IndexBuilder:          bgIndexBuilder,
 		TargetResolver:        deps.LibraryTargetResolver,
-		LiveBlobLister:        deps.LiveBlobKeyLister,
-		RunBlobGC:             deps.RunBlobGC,
 		ExternalSubtitleStore: deps.ExternalSubtitleStore,
 		MediaIndexStore:       deps.MediaIndexStore,
 		AssetItemIDResolver:   pipelines.AssetItemIDResolver,

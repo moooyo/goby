@@ -4,8 +4,7 @@ export type AdminSection =
   | 'libraries'
   | 'metadata'
   | 'diagnostics'
-  | 'playback'
-  | 'recovery';
+  | 'playback';
 
 export type DiagnosticsRouteCategory =
   | 'unmatched'
@@ -45,7 +44,6 @@ export const ADMIN_SECTIONS: readonly AdminSection[] = [
   'metadata',
   'diagnostics',
   'playback',
-  'recovery',
 ] as const;
 
 const ADMIN_SECTION_SET: ReadonlySet<string> = new Set<string>(ADMIN_SECTIONS);
@@ -53,9 +51,6 @@ const ADMIN_SECTION_SET: ReadonlySet<string> = new Set<string>(ADMIN_SECTIONS);
 const ADMIN_SECTION_ALIASES: Readonly<Record<string, AdminSection>> = {
   health: 'diagnostics',
   'media-health': 'diagnostics',
-  backup: 'recovery',
-  restore: 'recovery',
-  'backup-restore': 'recovery',
 };
 
 export function isAdminSection(value: string): value is AdminSection {
