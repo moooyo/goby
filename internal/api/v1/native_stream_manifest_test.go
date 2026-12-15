@@ -1,11 +1,17 @@
 package apiv1
 
 import (
+	"bytes"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/moooyo/goby/internal/core/catalog"
+	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/playback"
+	"github.com/moooyo/goby/internal/kernel/ticket"
+	"github.com/moooyo/goby/internal/mediaplane"
 )
 
 func TestBuildNativeStreamManifestVariantsAndAudioTracks(t *testing.T) {
@@ -393,5 +399,73 @@ func TestNativeTranscodePrimaryAudioUsesApprovedCopy(t *testing.T) {
 	m := buildNativeStreamManifest(asset, plan, playback.ClientCapability{AudioCodecs: []string{"aac"}}, "test", 8000)
 	if m.Audio == nil || len(m.AudioTracks) != 1 || m.Audio.SegmentURLTemplate != m.AudioTracks[0].SegmentURLTemplate || !strings.Contains(m.Audio.InitURL, "/remux/audio-1/") {
 		t.Fatalf("primary track unexpectedly re-encoded: %+v", m)
+	}
+}
+
+func TestSignItemDetailPreservesSharedEntities(t *testing.T) {
+	signer, err := ticket.NewSigner(ticket.KeyRing{
+		ActiveEpoch: 1,
+		Keys:        map[uint32][]byte{1: bytes.Repeat([]byte("k"), 32)},
+	})
+	if err != nil {
+		t.Fatalf("NewSigner: %v", err)
+	}
+	mpSvc, err := mediaplane.NewService(mediaplane.Config{
+		Signer: signer,
+		Now:    func() time.Time { return time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC) },
+	})
+	if err != nil {
+		t.Fatalf("mediaplane.NewService: %v", err)
+	}
+	h := NewHandler(Config{MediaPlane: mpSvc, TicketTTL: 5 * time.Minute})
+
+	// Shared immutable DetailCache snapshot template.
+	shared := catalog.ItemDetail{
+		ItemSummary: catalog.ItemSummary{
+			ID:              101,
+			LibraryID:       1,
+			Title:           "Dune",
+			PosterBlobKey:   "blob-poster-101",
+			BackdropBlobKey: "blob-backdrop-101",
+		},
+		Entities: []catalog.EntityCredit{
+			{EntityID: 1, Kind: "person", Name: "Actor A", ImageBlobKey: "blob-actor-1"},
+			{EntityID: 2, Kind: "person", Name: "Actor B"},
+		},
+	}
+
+	const workers = 8
+	urls := make([]string, workers)
+	var wg sync.WaitGroup
+	for i := range workers {
+		idx := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			// Each caller gets a shallow copy sharing shared.Entities, matching DetailCache.Get.
+			cp := shared
+			p := identity.Principal{
+				User:      identity.User{ID: int64(idx + 1), PolicyVersion: 1, AuthGen: 1},
+				SessionID: int64(100 + idx),
+			}
+			h.signItemDetail(p, &cp)
+			if cp.Entities[0].ImageURL == "" {
+				t.Errorf("worker %d: expected signed entity ImageURL", idx)
+				return
+			}
+			if cp.Entities[1].ImageURL != "" {
+				t.Errorf("worker %d: unexpected ImageURL for entity without blob key: %q", idx, cp.Entities[1].ImageURL)
+				return
+			}
+			urls[idx] = cp.Entities[0].ImageURL
+		}()
+	}
+	wg.Wait()
+
+	if shared.Entities[0].ImageURL != "" {
+		t.Fatalf("shared immutable Entities slice was mutated: %q", shared.Entities[0].ImageURL)
+	}
+	if urls[0] == "" || urls[1] == "" || urls[0] == urls[1] {
+		t.Fatalf("expected distinct per-principal signed URLs, got u0=%q u1=%q", urls[0], urls[1])
 	}
 }

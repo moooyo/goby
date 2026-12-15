@@ -3,6 +3,7 @@ package apiv1
 import (
 	"errors"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -96,12 +97,21 @@ func (h *Handler) signItemDetail(principal identity.Principal, detail *catalog.I
 		detail.ArtworkURLs = artworkURLs
 	}
 
+	// Copy detail.Entities lazily before writing per-principal signed URLs so the
+	// shared immutable DetailCache slice is never mutated in place.
+	var signedEntities []catalog.EntityCredit
 	for i := range detail.Entities {
 		if detail.Entities[i].ImageBlobKey != "" {
 			if u, err := h.mediaPlane.SignedImageURL(detail.Entities[i].ImageBlobKey, defaultPortraitSignWidth, 0, defaultArtworkQuality, claims, ttl); err == nil {
-				detail.Entities[i].ImageURL = u
+				if signedEntities == nil {
+					signedEntities = slices.Clone(detail.Entities)
+				}
+				signedEntities[i].ImageURL = u
 			}
 		}
+	}
+	if signedEntities != nil {
+		detail.Entities = signedEntities
 	}
 }
 
