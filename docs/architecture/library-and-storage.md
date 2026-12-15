@@ -24,49 +24,50 @@ A technical version label, equal title or similar bitrate does not prove the sam
 
 ## Reconciliation pipeline
 
-The [scanner](../../internal/core/ingest/scanner.go) owns traversal and reconciliation. The [repository](../../internal/core/ingest/pg_repo.go) owns SQL, transaction boundaries and durable changes. [Job handlers](../../internal/core/jobs/handlers/handlers.go) resolve a library target and invoke the same scanner; there is no second importer.
+The [scanner](../../internal/core/ingest/scanner.go) and [directory-tree walker](../../internal/core/ingest/tree_scan.go) own traversal and reconciliation; [reconcile.go](../../internal/core/ingest/reconcile.go) owns batch matching and relocation; [pg_repo.go](../../internal/core/ingest/pg_repo.go) owns SQL, transaction boundaries and durable changes. [Job handlers](../../internal/core/jobs/handlers/handlers.go) resolve a library target and invoke the same scanner; there is no second importer.
 
 1. **Establish scope.** Resolve the read-only backend and normalize the optional relative prefix. A prefix pass reconciles only the requested subtree and is not evidence about the rest of the library.
-2. **Merge two ordered streams.** Walk source files in UTF-8 byte order. Load persisted rows using keyset pagination on library and `rel_path COLLATE "C"`, normally 4,096 rows at a time. Advance the database cursor up to each source path. A skipped active row is a potential absence, not an immediate deletion. Treat a non-advancing page or out-of-order walk as an error.
-3. **Classify evidence.** Compare size, modification time and applicable validators. A changed strong ETag can invalidate an apparently unchanged file. Sidecars have independent evidence. A row with `jobs_revision < media_revision` still needs work even when the file has not changed.
-4. **Reconcile a directory-aligned partition.** Group media and adjacent subtitle, metadata (`.nfo`) and artwork entries. Close eligible child directories as the walk advances. Compare new candidates by size, partial fingerprint and compatible path semantics; check that an active old location has disappeared before treating a copy as a move.
-5. **Publish committed work.** Probe when configured or mark technical facts pending for on-demand probing. Write asset and version relationships, follow-up jobs and catalog updates in bulk batches (`UpsertBatch`) without running aggregate count queries on the hot path.
-6. **Refresh library counts and decide absence at EOF.** After a clean full enumeration, apply missing-asset updates in batches of 2,048 (spilling large candidate sets via [missing_paths.go](../../internal/core/ingest/missing_paths.go)) and refresh `library_item_counts` / `container_item_counts` once at scan completion via `RefreshLibraryCounts`. Marking an asset missing preserves logical items and watch history.
+2. **Walk directories concurrently without global ordering.** On POSIX libraries, `POSIXBackend.WalkDirs` traverses directories concurrently using a bounded worker pool with `os.Root` symlink confinement, ancestor-cycle detection and pre-stat `NameFilter` pruning. Remote backends (S3, WebDAV) stream via `WalkStream`/`Walk` in any order—no global UTF-8 `COLLATE "C"` lexical ordering is required.
+3. **Group by directory and batch-load existing rows.** Media entries and adjacent sidecars (subtitles, `.nfo` metadata, artwork, including TV show parent-directory sidecar inheritance into `Season` folders) are grouped by parent directory and reconciled in bounded batches against PostgreSQL via `LoadExistingAssetsByPaths` (reusing the `UNIQUE (library_id, rel_path)` index with zero schema changes).
+4. **Classify evidence with zero WAL writes for unchanged files.** Compare size, modification time, applicable strong ETag validators and sidecar digest. Unchanged active rows are recorded directly in the compact chunked [seenIDSet](../../internal/core/ingest/seen_ids.go) bitmap (65,536 IDs per 8 KiB chunk; ~1.25 MiB for 10M files) with zero PostgreSQL writes; rows with `jobs_revision < media_revision` still recover missing follow-up jobs.
+5. **Relocate moves and publish committed work.** For newly discovered paths in non-empty libraries, query `LoadRelocationCandidates` by size, fast-filter already-seen IDs via `seenIDSet`, verify via `Backend.Stat` that the old location disappeared, and relocate in place via `RelocateAssets` to preserve `asset_id` and watch history. Remaining new or modified files are probed (or marked pending) and committed in bulk batches (`UpsertBatch` / `UpsertBatchWithQueue`).
+6. **Diff absence via `seenIDSet` and refresh counts at EOF.** After a clean full enumeration (`prefix == ""` and zero scan errors), stream active asset IDs via keyset pagination (`LoadActiveAssetsPage`), diff against `seenIDSet`, mark absent assets missing in batches of 2,048 (`MarkMissing`), and refresh `library_item_counts` / `container_item_counts` once via `RefreshLibraryCounts`. Marking an asset missing preserves logical items and watch history.
 
 ### Scope and failure semantics
 
 | Input | Work allowed | Missing-file rule |
 | --- | --- | --- |
-| Uninterrupted full pass | Discover, update, relocate, recover jobs and reconcile absence | Only after complete enumeration without scan errors |
+| Uninterrupted full pass | Discover, update, relocate, recover jobs and reconcile absence (any walk order) | Only after complete enumeration without scan errors |
 | Prefix or single-file scan | Reconcile the requested subtree or file and look up potential moves | Do not infer library-wide absence |
 | Trusted `ScanDelta` input | Process changed locations before explicit deletions | Confirm absence against storage |
-| Interrupted or unordered traversal | Keep already committed partitions | No absence sweep from incomplete evidence |
+| Interrupted or errored traversal | Keep already committed directory batches | No absence sweep from incomplete evidence |
 
 ### Metadata and derived work
 
-Local `.nfo` sidecars and external metadata scrapers feed the [metadata service](../../internal/core/metadata), which normalizes inputs into canonical fields in PostgreSQL. Provider results and local imports respect administrator-locked fields. Artwork updates store blobs and update database references without modifying the read-only media source tree.
+Local `.nfo` sidecars (via the read-only `emby_nfo` `Importer` in [internal/kernel/metacodec](../../internal/kernel/metacodec)) and external metadata scrapers feed the [metadata service](../../internal/core/metadata), which normalizes inputs into canonical fields in PostgreSQL. Provider results and local imports respect administrator-locked fields. User-uploaded and scraped curated artwork writes directly into PostgreSQL `custom_blobs` without modifying the read-only media source tree.
 
 A library scan can enqueue follow-up jobs for sidecar import, scraping, media probing/analysis, subtitle extraction and thumbnail/BIF generation. Publication authority is more important than execution count: before publishing results, handlers verify the job lease and target `media_revision`.
 
 ## Reading without rebuilding the library
 
-The [detail cache](../../internal/core/catalog/detail_cache.go) is a single-level sharded LRU with a safety TTL and epoch-based invalidation. It caches full static item details (`ItemDetail`) independently of user identity. Permission checks and per-user watch overlays are applied at read time so grant changes never duplicate static item facts per user. Library-local edits invalidate only the affected library; shared entity edits invalidate affected libraries.
+The [detail cache](../../internal/core/catalog/detail_cache.go) is a single-level sharded LRU with a safety TTL and epoch-based invalidation. It caches full static item details (`ItemDetail`) independently of user identity. Permission checks and per-user watch overlays are applied at read time—reading uncommitted and recent live progress directly from `playstate`'s single authoritative 64-shard [live overlay](../../internal/core/playstate/overlay.go) via `catalog.LivePlaystateOverlay` (zero allocation on standard pages, retained within its bounded TTL across flushes to avoid MVCC snapshot Read-Your-Writes races). Library-local edits invalidate only the affected library via `CatalogProjector`; shared entity edits invalidate affected libraries.
 
 ## Storage classes
 
 | Class | Implementations and purpose | Loss and replacement |
 | --- | --- | --- |
-| Source | [POSIX, S3 or WebDAV](../../internal/platform/storage) behind walk, stat, range and random-access operations | External read-only origin of media bytes. Preserve separately. |
-| Blob store | [Local directory or S3](../../internal/platform/blob), keyed by content | Holds custom/fetched artwork, extracted subtitles and generated BIF/thumbnails. Back up alongside PostgreSQL. |
-| Media index | Pure-Go on-demand MP4/MKV sample/keyframe index built by [internal/kernel/cmaf/indexer](../../internal/kernel/cmaf/indexer) and cached in memory/local cache | Derived accelerator; rebuilt transparently on cache miss or `media_revision` bump. |
-| Delivery cache | Local 64 KiB page [block cache](../../internal/mediaplane/block_cache.go) and local [segment ring](../../internal/platform/segcache/segcache.go) with optional disk spill | Pure accelerator; safe to discard at any time. |
+| Source | [POSIX, S3 or WebDAV](../../internal/platform/storage) behind concurrent directory walk, stat, range and random-access operations | External read-only origin of media bytes. Preserve separately. |
+| Curated custom blobs | PostgreSQL `custom_blobs` TOAST table ([PGCustomBlobStore](../../internal/platform/blob/custom_pg.go)) | Holds irreplaceable user-uploaded/curated posters, backdrops, avatars and uploaded external subtitles. Backed up atomically with PostgreSQL. |
+| Rebuildable local derivatives | Local NVMe directory ([LocalCAS](../../internal/platform/blob/local_cas.go)), unified with custom blobs for HTTP reads by [LayeredStore](../../internal/platform/blob/layered.go) | Holds extracted subtitles, generated BIF/thumbnails and persisted `goby.idx.v2` index blobs. Safe to wipe; rebuilt automatically on demand or rescan. |
+| Media index | Pure-Go on-demand MP4/MKV sample/keyframe index built directly in memory by [internal/kernel/cmaf/indexer](../../internal/kernel/cmaf/indexer) (zero hot-path marshal/unmarshal; async background blob persistence) | Derived accelerator; rebuilt transparently on cache miss or `media_revision` bump. |
+| Delivery cache | Local 64 KiB page [block cache](../../internal/mediaplane/block_cache.go) and zero-copy Arena FD / NVMe-spill [segment ring](../../internal/platform/segcache/segcache.go) | Pure accelerator; safe to discard at any time. |
 | Search | Local `goby-search` Tantivy index directory | Pure projection; rebuilt automatically from PostgreSQL when absent or reset. |
 
 ## Backup, restore and schema boundary
 
-Disaster recovery uses standard operational primitives rather than a custom archive format:
+Disaster recovery uses standard PostgreSQL operational primitives rather than a custom archive format:
 
-1. Take a consistent PostgreSQL 17 logical dump (`pg_dump -Fc`) or filesystem snapshot alongside a snapshot of the blob directory (`GOBY_BLOB_DIR` / S3 bucket) and environment secrets (`GOBY_SIGNING_SECRET`).
-2. To restore, stop `goby`, restore PostgreSQL (`pg_restore`) and the blob directory, clear derived caches (`GOBY_SEARCH_DIR`, `GOBY_SEGCACHE_DIR`), and start `goby`. Tantivy and delivery caches rebuild cleanly from committed PostgreSQL rows.
+1. Take a consistent PostgreSQL 17 backup (`pgBackRest` WAL-incremental backup or `pg_dump -Fc`), which automatically captures 100% of authoritative state including `custom_blobs`, alongside your environment secret (`GOBY_SIGNING_SECRET`).
+2. To restore, stop `goby`, restore PostgreSQL (`pgBackRest` / `pg_restore`), clear local derived directories (`GOBY_BLOB_DIR`, `GOBY_SEARCH_DIR`, `GOBY_SEGCACHE_DIR`), and start `goby`. Tantivy, derived artifacts and delivery caches rebuild cleanly from committed PostgreSQL rows.
 
-The project maintains one flattened pre-release [PG17 baseline](../../internal/platform/pg/migrations/0001_baseline.sql) rather than a legacy migration chain. See the [deployment guide](../../deploy/oci/README.md) for operational setup.
+The project maintains one flattened pre-release [PG17 baseline](../../internal/platform/pg/migrations/0001_baseline.sql) rather than a legacy migration chain. Repository tests run against real ephemeral PG17 template databases via [internal/platform/pg/pgtest](../../internal/platform/pg/pgtest) rather than hand-written in-memory database emulators. See the [deployment guide](../../deploy/oci/README.md) for operational setup.

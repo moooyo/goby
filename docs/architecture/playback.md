@@ -46,55 +46,55 @@ The media plane checks the requested route, signed grant, current account state 
 
 ### Original files
 
-[Original delivery](../../internal/mediaplane/direct_delivery.go) preserves HTTP range and conditional semantics via `ServeContent`. POSIX sources use independently positioned handles to keep the OS fast path safe under concurrent seeks.
+[Original delivery](../../internal/mediaplane/direct_delivery.go) preserves HTTP range and conditional semantics via `ServeContent`. Both Native (`/api/v1/playback/sessions`, `/api/v1/items/{id}/download`) and Emby (`PlaybackInfo`) embed immutable route facts (`LibraryID`, `RelPath`, `FileSize`, `ETag`, `Container`, `MediaRevision`) inside signed [capability tickets](../../internal/kernel/ticket/ticket.go). On steady-state Range and download requests, `mediaplane` confines `RelPath`, resolves the storage backend via `PGAssetResolver`'s epoch-fenced `BackendForLibrary` cache (without exposing `storage_uri` in URLs), and serves bytes with **zero database or asset-resolver lookups**. POSIX sources use independently positioned handles to keep kernel `sendfile(2)` safe under concurrent seeks.
 
 The [block cache](../../internal/mediaplane/block_cache.go) maps `(asset, media_revision, path, page_index)` to immutable 64 KiB pages (default 128 MiB retained, up to 2 MiB adaptive read-ahead). Cold pages register before origin I/O so overlapping readers coalesce onto in-flight loads, each waiter cancels independently, and one-pass downloads do not pollute the hot protected set.
 
 ### Packaged media
 
-The [CMAF kernel](../../internal/kernel/cmaf) and [delivery handlers](../../internal/mediaplane/cmaf_delivery.go) produce initialization and media fragments. On a container index miss, `internal/kernel/cmaf/indexer` parses MP4 (`moov`) or MKV (`Cues`/`Cluster`) directly in Go without spawning a subprocess.
+The [CMAF kernel](../../internal/kernel/cmaf) and [delivery handlers](../../internal/mediaplane/cmaf_delivery.go) produce initialization and media fragments. On an L3 container index miss, `DirectMediaIndexBuilder` ([internal/kernel/cmaf/indexer](../../internal/kernel/cmaf/indexer)) parses MP4 (`moov`) or MKV (`Cues`/`Cluster`) directly into an in-memory `(*cmaf.MultiAudioIndex, *cmaf.PrebuiltInits)` with zero `goby.idx.v2` marshal/unmarshal round-trip on the hot TTFS path; optional blob persistence runs asynchronously in a background goroutine.
 
-[Segment identity](../../internal/platform/segcache/segcache.go) keys on `(asset, media_revision, timeline, profile, track, segment_index)`. The server keeps a bounded local segment ring with optional disk spill. A cache hit satisfies demand without opening a producer, while still updating local session intent so superseded producers can yield promptly.
+[Segment identity](../../internal/platform/segcache/segcache.go) keys on `(asset, media_revision, timeline, profile, track, segment_index)`. The server keeps a bounded local segment ring supporting zero-copy shared Arena file descriptors (`PutArenaSegment`) and optional NVMe disk spill. Warm hits serve via `OpenSegment` -> `SegmentHandle.WriteTo` (using independent `/proc/self/fd` descriptors on Linux to invoke kernel `sendfile(2)` without copying segment bytes into Go heap), while still updating local session intent so superseded producers can yield promptly.
 
 | Resource | Default or rule | When constrained |
 | --- | --- | --- |
 | In-flight origin bytes | `GOBY_ORIGIN_INFLIGHT_MB`, 32 MiB | Bound read-ahead extent, wait cancellably and recheck shared work |
 | Foreground origin calls | `GOBY_ORIGIN_REQUESTS`, 16 | Speculative reads yield to foreground demand |
 | Remux assembly and cache fills | `GOBY_REMUX_INFLIGHT_MB`, 64 MiB | Abandon optional cache fill and continue streaming |
-| Viewer video downloads | Live admin policy, effective 1–4 | Limit concurrent video range/segment requests per user/playback |
+| Viewer video downloads | Server-side Go middleware (`GOBY_MAX_DOWNLOADS_PER_USER`, optional bandwidth token bucket) | Enforce concurrent download and bitrate caps across both `/media/v1/*` and Emby routes |
 | Compute slots | Configured `goby-media-worker` pool capacity | Queue by 2-tier EDF deadline and return overload when exhausted |
 
 ## Producer and local worker lifecycle
 
-The [scheduler](../../internal/core/compute/scheduler.go) owns active transcode streams and subscriptions. On demand, it checks cached output, a covering running stream, and a compatible pending start before taking a slot. Session intent revision (`IntentRevision`) immediately detaches stale streams on seek without cancelling a producer still serving another viewer.
+The [scheduler](../../internal/core/compute/scheduler.go) owns active transcode streams and subscriptions. On demand, it checks cached output, a covering running stream, and a compatible pending start before taking a slot. Session intent revision (`IntentRevision`) immediately detaches stale streams on seek—with **zero blind server-side `SeekDebounce` sleep**—without cancelling a producer still serving another viewer.
 
 The [slot pool](../../internal/core/compute/slot_pool.go) implements strict 2-tier earliest-deadline-first (EDF) scheduling:
 
-1. **Tier 1 (Immediate playhead demand):** Scheduled strictly ahead of background prefetch, ordered by request deadline (FIFO tie-break). Under contention or repeated time-addressed scrubbing (`SeekByTime`), batch size clamps to a single segment so fast seeks return first-frame immediately without wasting encoder time on discarded lookahead.
+1. **Tier 1 (Immediate playhead demand):** Scheduled strictly ahead of background prefetch, ordered by request deadline (FIFO tie-break). Under contention or rapid back-to-back seeks within `SeekBurstWindow` (default 300 ms), batch size clamps to a single segment so fast seeks return first-frame immediately without wasting encoder time on discarded lookahead.
 2. **Tier 2 (Prefetch):** Runs only when no immediate demand is waiting.
 
 ### Execution and IPC
 
 | Boundary | Input and control | Output |
 | --- | --- | --- |
-| Server to `goby-media-worker` | Warm [gpupool](../../internal/kernel/gpupool) (`--profile gpu\|cpu\|font`), [helperwire](../../internal/kernel/helperwire) Unix socket, passed POSIX fd / presigned URL / unlinked temp fd | Structured JSON/binary results or `mediaframe.v1` stream |
-| Server to browser | Native plan, authorized direct URL, HLS manifest or independent CMAF segment URLs | Ordinary file bytes, HLS or standard fMP4 init/media fragments |
+| Server to `goby-media-worker` | Warm [gpupool](../../internal/kernel/gpupool) (`--profile gpu\|cpu\|font`), [helperwire](../../internal/kernel/helperwire) Unix socket, passed `in` / `out` / optional shared `arena` FD (`memfd_create` on Linux, unlinked temp file fallback) via `SCM_RIGHTS` | Structured JSON/binary results or `mediaframe.v1` stream (40-byte `FlagArenaOffset` descriptors on `out` pipe with contiguous payloads written directly to `arena` FD) |
+| Server to browser | Native plan, stateless signed direct URL, HLS manifest or independent CMAF segment URLs | Ordinary file bytes, HLS or standard fMP4 init/media fragments via `sendfile(2)` |
 
-When a stream is cancelled or preempted, `gpupool` signals cancellation and enforces a 250 ms `SIGKILL` deadline so a stale encode frees GPU/CPU capacity immediately.
+When a stream is cancelled or preempted, `gpupool` signals cancellation and enforces a 250 ms `SIGKILL` deadline so a stale encode frees GPU/CPU capacity immediately while in-flight Arena FD readers finish safely via ref-counting.
 
-The [frame definition](../../internal/kernel/mediaframe/mediaframe.go) uses a fixed 32-byte big-endian header (`INIT`, `PART`, `SEG_DONE`, `EOS`, `ERROR`, `HEARTBEAT`, payload cap 32 MiB). Once a downstream HTTP response has written bytes, a failed producer is terminated cleanly rather than splicing an alternate encoder mid-stream.
+The [frame definition](../../internal/kernel/mediaframe/mediaframe.go) uses a fixed 32-byte big-endian header (`INIT`, `PART`, `SEG_DONE`, `EOS`, `ERROR`, `HEARTBEAT`, payload cap 32 MiB). When `FlagArenaOffset` (`0x40`) is set, Rust writes `init`/`moof+mdat` bytes directly to the shared `arena` FD (`#![forbid(unsafe_code)]`) and sends only the 32-byte header plus an 8-byte offset on the control output pipe, preserving sub-100 ms progressive TTFS while allowing Go to fan out via `sendfile(2)` and commit contiguous completed segments to `segcache` with zero heap copying. Once a downstream HTTP response has written bytes, a failed producer is terminated cleanly rather than splicing an alternate encoder mid-stream.
 
 ## Browser ownership
 
 The [player](../../web/player/src/pages/player) negotiates capabilities and renders the chosen plan.
 
+**Adapter lifecycle.** [PlayerController](../../web/player/src/pages/player/playerStore.ts) owns `<video>` mounting (`mountVideo`) and drives a unified [PlaybackAdapter](../../web/player/src/pages/player/playbackAdapter.ts) (`DirectPlaybackAdapter`, `MsePlaybackAdapter`, `SafariHlsPlaybackAdapter`) directly without a React `useEffect` render round-trip. [SessionNegotiator](../../web/player/src/pages/player/sessionNegotiator.ts) tracks fallback eligibility in an explicit `RecoveryBudget`.
+
 **Direct playback.** Native `<video>` fetches direct byte ranges straight from the authorized media URL without any Service Worker interception.
 
-**MSE and MMS.** The [segment pump](../../web/player/src/lib/mediaframe/segmentPump.ts) fetches independent remux segments ahead while keeping live video transcode appends sequential. The [seek coordinator](../../web/player/src/lib/mediaframe/seekCoordinator.ts) reuses buffered data when covered, otherwise aborts obsolete pulls and restarts at the new anchor.
+**MSE, MMS and single-point seek coalescing.** The [segment pump](../../web/player/src/lib/mediaframe/segmentPump.ts) manages prefetches and caller pulls in a single ref-counted `inflight` table (`SegmentFetchStore`), fetching independent remux segments ahead while keeping live video transcode appends sequential. Pointer drags preview locally via `ScrubCommitTracker` and commit once on release; the [seek coordinator](../../web/player/src/lib/mediaframe/seekCoordinator.ts) commits isolated and buffered seeks immediately (0 ms) and coalesces rapid unbuffered discrete seek bursts in a single 60 ms client window while immediately aborting obsolete pulls.
 
 **Audio and subtitles.** Compatible audio is copied; negotiated raw audio is decoded in a [WASM worker](../../web/player/src/lib/mediaframe/wasmAudioWorker.ts). [Subtitle adapters](../../web/player/src/lib/subtitles) render text, ASS, PGS and VobSub tracks with frame-accurate GPU compositing on the client.
-
-**Parallel buffering.** Admin configures the parallel video buffering ceiling (disabled = 1, or 2–4). The player uses the lower of its preference and the server policy.
 
 ## What gets persisted
 
