@@ -875,12 +875,6 @@ func TestPG17ScaleBenchmarks(t *testing.T) {
 		t.Fatalf("seed 50k items: %v", err)
 	}
 	if _, err := adminPool.Exec(ctx, `
-		INSERT INTO library_item_counts (library_id, kind, item_count)
-		VALUES ($1, 'movie', 39500)
-		ON CONFLICT (library_id, kind) DO UPDATE SET item_count = library_item_counts.item_count + EXCLUDED.item_count`, movieLibID); err != nil {
-		t.Fatalf("seed 50k library_item_counts: %v", err)
-	}
-	if _, err := adminPool.Exec(ctx, `
 		INSERT INTO users (username, password_hash, role, allow_transcode)
 		SELECT 'user_' || g, '$2a$10$aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'user', true
 		FROM generate_series(1, $1::integer) g`, registered); err != nil {
@@ -939,7 +933,7 @@ func TestPG17ScaleBenchmarks(t *testing.T) {
 		endPhase = benchCPUPhase(t, "analyze")
 		if _, err := adminPool.Exec(ctx, `ANALYZE catalog_items, libraries, media_versions, media_assets,
 			playable_segments, media_streams, catalog_metadata, catalog_orderings, users,
-			user_library_grants, user_item_state, user_container_state, container_item_counts`); err != nil {
+			user_library_grants, user_item_state, user_container_state`); err != nil {
 			t.Fatal(err)
 		}
 		endPhase()

@@ -309,7 +309,7 @@ func (r *PGRepository) upsertAssetsBulkTx(
 	}
 
 	// Stage 4: Single pipelined pgx.Batch for stale segment cleanup, playable_segments,
-	// media_streams, media_markers, container_item_counts, and search_updated_at.
+	// media_streams, media_markers, and search_updated_at.
 	pgBatch := &pgx.Batch{}
 
 	// Clean up stale playable_segments in one UNNEST DELETE when existing assets
@@ -393,23 +393,16 @@ func (r *PGRepository) upsertAssetsBulkTx(
 	}
 	queueBulkContainerChapters(pgBatch, chapCols)
 
-	// Collect UpsertedRecords and pipeline container_item_counts + search_updated_at.
-	var touchedContainers []int64
+	// Collect UpsertedRecords and pipeline search_updated_at.
 	records := make([]UpsertedRecord, 0, len(graph.entries)+len(preservedAssets))
 	for _, e := range graph.entries {
 		itemID := itemIDByKey[e.ItemKey]
 		var seriesID, seasonID int64
 		if e.SeriesKey != "" {
 			seriesID = itemIDByKey[e.SeriesKey]
-			if seriesID > 0 {
-				touchedContainers = append(touchedContainers, seriesID)
-			}
 		}
 		if e.SeasonKey != "" {
 			seasonID = itemIDByKey[e.SeasonKey]
-			if seasonID > 0 {
-				touchedContainers = append(touchedContainers, seasonID)
-			}
 		}
 		records = append(records, UpsertedRecord{
 			ItemID:        itemID,
@@ -424,12 +417,6 @@ func (r *PGRepository) upsertAssetsBulkTx(
 		})
 	}
 	for _, pw := range preservedAssets {
-		if pw.Binding.SeriesID > 0 {
-			touchedContainers = append(touchedContainers, pw.Binding.SeriesID)
-		}
-		if pw.Binding.SeasonID > 0 {
-			touchedContainers = append(touchedContainers, pw.Binding.SeasonID)
-		}
 		records = append(records, UpsertedRecord{
 			ItemID:        pw.Binding.ItemID,
 			SeriesID:      pw.Binding.SeriesID,
@@ -441,9 +428,6 @@ func (r *PGRepository) upsertAssetsBulkTx(
 			CanonicalKey:  pw.Binding.ItemCanonicalKey,
 			EpisodeNumber: pw.Asset.Parsed.EpisodeNumber,
 		})
-	}
-	if len(touchedContainers) > 0 {
-		queueRefreshContainerItemCounts(pgBatch, touchedContainers)
 	}
 
 	if len(unstampedIDs) > 0 {
@@ -1131,103 +1115,4 @@ func queueBulkContainerChapters(pgBatch *pgx.Batch, chapCols bulkChapterColumns)
 			chapCols.assetIDs[start:end], chapCols.startMS[start:end], chapCols.endMS[start:end], chapCols.titles[start:end],
 		)
 	}
-}
-
-const advisoryLockContainerCountsSQL = `
-	WITH ordered AS MATERIALIZED (
-		SELECT cid
-		FROM unnest($1::bigint[]) AS cid
-		ORDER BY cid ASC
-	)
-	SELECT pg_advisory_xact_lock(
-		hashtextextended('goby_container_counts:' || cid::text, 0)
-	)
-	FROM ordered`
-
-const advisoryLockLibraryContainerCountsSQL = `
-	WITH ordered AS MATERIALIZED (
-		SELECT id AS cid
-		FROM catalog_items
-		WHERE library_id = $1
-		  AND deleted_at IS NULL
-		  AND kind IN ('series', 'season', 'artist', 'album')
-		ORDER BY id ASC
-	)
-	SELECT pg_advisory_xact_lock(
-		hashtextextended('goby_container_counts:' || cid::text, 0)
-	)
-	FROM ordered`
-
-const refreshContainerCountsBodySQL = `
-	edges AS (
-		SELECT co.parent_id AS container_id, co.scheme, co.item_id, COALESCE(ci.parental_rating, 0) AS parental_rating
-		FROM catalog_orderings co
-		JOIN target_ids t ON t.cid = co.parent_id
-		JOIN catalog_items ci ON ci.id = co.item_id
-		WHERE ci.deleted_at IS NULL
-		  AND ci.kind IN ('movie', 'episode', 'track', 'other')
-		UNION ALL
-		SELECT co.series_id AS container_id, co.scheme, co.item_id, COALESCE(ci.parental_rating, 0) AS parental_rating
-		FROM catalog_orderings co
-		JOIN target_ids t ON t.cid = co.series_id
-		JOIN catalog_items ci ON ci.id = co.item_id
-		WHERE co.series_id IS DISTINCT FROM co.parent_id
-		  AND ci.deleted_at IS NULL
-		  AND ci.kind IN ('movie', 'episode', 'track', 'other')
-	),
-	agg AS (
-		SELECT
-			e.container_id,
-			e.scheme,
-			COUNT(*)::integer AS total_count,
-			COALESCE(MAX(e.parental_rating), 0)::smallint AS max_parental_rating
-		FROM edges e
-		GROUP BY e.container_id, e.scheme
-		ORDER BY e.container_id ASC, e.scheme ASC
-	),
-	prune_empty AS (
-		DELETE FROM container_item_counts cic
-		WHERE cic.container_id IN (SELECT cid FROM target_ids)
-		  AND NOT EXISTS (
-			  SELECT 1
-			  FROM agg a
-			  WHERE a.container_id = cic.container_id
-			    AND a.scheme = cic.scheme
-		  )
-	)
-	INSERT INTO container_item_counts (container_id, scheme, total_count, max_parental_rating, updated_at)
-	SELECT container_id, scheme, total_count, max_parental_rating, now()
-	FROM agg
-	ON CONFLICT (container_id, scheme) DO UPDATE SET
-		total_count         = EXCLUDED.total_count,
-		max_parental_rating = EXCLUDED.max_parental_rating,
-		updated_at          = now()
-	WHERE container_item_counts.total_count IS DISTINCT FROM EXCLUDED.total_count
-	   OR container_item_counts.max_parental_rating IS DISTINCT FROM EXCLUDED.max_parental_rating`
-
-const refreshContainerCountsSQL = `
-	WITH target_ids AS MATERIALIZED (
-		SELECT cid FROM unnest($1::bigint[]) AS cid
-	),` + refreshContainerCountsBodySQL
-
-const refreshLibraryContainerCountsSQL = `
-	WITH target_ids AS MATERIALIZED (
-		SELECT id AS cid
-		FROM catalog_items
-		WHERE library_id = $1
-		  AND deleted_at IS NULL
-		  AND kind IN ('series', 'season', 'artist', 'album')
-	),` + refreshContainerCountsBodySQL
-
-// queueRefreshContainerItemCounts appends advisory locking (in strict ascending
-// container_id order) and container_item_counts recomputation to pgBatch.
-func queueRefreshContainerItemCounts(pgBatch *pgx.Batch, rawContainerIDs []int64) {
-	ids := dedupSortedPositiveIDs(rawContainerIDs)
-	if len(ids) == 0 {
-		return
-	}
-	// Serialize concurrent READ COMMITTED scan batches touching the same containers
-	// in strict ascending container_id lock order to prevent lost updates and deadlocks.
-	pgBatch.Queue(advisoryLockContainerCountsSQL, ids)
-	pgBatch.Queue(refreshContainerCountsSQL, ids)
 }

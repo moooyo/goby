@@ -1,4 +1,4 @@
-package indexer
+package cmaf
 
 // Pure-Go MP4/MOV container index builder and MultiAudioIndex dispatcher.
 
@@ -6,8 +6,6 @@ import (
 	"encoding/binary"
 	"io"
 	"math"
-
-	"github.com/moooyo/goby/internal/kernel/cmaf"
 )
 
 func validateIndexArgs(r io.ReaderAt, size int64, videoTrackIdx int, audioTrackIdxs []int) error {
@@ -34,6 +32,17 @@ func validateIndexArgs(r io.ReaderAt, size int64, videoTrackIdx int, audioTrackI
 	return nil
 }
 
+func finishBuiltIndex(idx *MultiAudioIndex, err error) (*MultiAudioIndex, *PrebuiltInits, error) {
+	if err != nil {
+		return nil, nil, err
+	}
+	prebuilt, err := idx.BuildPrebuiltInits()
+	if err != nil {
+		return nil, nil, err
+	}
+	return idx, prebuilt, nil
+}
+
 // IndexMultiAudio parses an MP4/MOV or MKV/WebM container via bounded
 // io.ReaderAt calls and indexes videoTrackIdx (pass < 0 to omit video) alongside
 // all 0-based audio track indices in audioTrackIdxs.
@@ -53,52 +62,30 @@ func IndexMultiAudio(r io.ReaderAt, size int64, videoTrackIdx int, audioTrackIdx
 }
 
 // BuildMultiAudioIndex parses an MP4/MOV or MKV/WebM container directly into an
-// in-memory *cmaf.MultiAudioIndex and synthesized *cmaf.PrebuiltInits with zero
-// goby.idx.v2 binary marshal/unmarshal overhead.
+// in-memory *MultiAudioIndex and synthesized *PrebuiltInits.
 func BuildMultiAudioIndex(r io.ReaderAt, size int64, videoTrackIdx int, audioTrackIdxs []int) (*MultiAudioIndex, *PrebuiltInits, error) {
 	idx, err := IndexMultiAudio(r, size, videoTrackIdx, audioTrackIdxs)
-	if err != nil {
-		return nil, nil, err
-	}
-	prebuilt, err := idx.BuildPrebuiltInits()
-	if err != nil {
-		return nil, nil, err
-	}
-	return idx, prebuilt, nil
+	return finishBuiltIndex(idx, err)
 }
 
 // BuildMP4MultiAudioIndex parses an MP4/MOV container directly into an in-memory
-// *cmaf.MultiAudioIndex and synthesized *cmaf.PrebuiltInits.
+// *MultiAudioIndex and synthesized *PrebuiltInits.
 func BuildMP4MultiAudioIndex(r io.ReaderAt, size int64, videoTrackIdx int, audioTrackIdxs []int) (*MultiAudioIndex, *PrebuiltInits, error) {
 	if err := validateIndexArgs(r, size, videoTrackIdx, audioTrackIdxs); err != nil {
 		return nil, nil, err
 	}
 	idx, err := indexMultiAudioMP4(r, size, videoTrackIdx, audioTrackIdxs)
-	if err != nil {
-		return nil, nil, err
-	}
-	prebuilt, err := idx.BuildPrebuiltInits()
-	if err != nil {
-		return nil, nil, err
-	}
-	return idx, prebuilt, nil
+	return finishBuiltIndex(idx, err)
 }
 
 // BuildMKVMultiAudioIndex parses an MKV/WebM container directly into an in-memory
-// *cmaf.MultiAudioIndex and synthesized *cmaf.PrebuiltInits.
+// *MultiAudioIndex and synthesized *PrebuiltInits.
 func BuildMKVMultiAudioIndex(r io.ReaderAt, size int64, videoTrackIdx int, audioTrackIdxs []int) (*MultiAudioIndex, *PrebuiltInits, error) {
 	if err := validateIndexArgs(r, size, videoTrackIdx, audioTrackIdxs); err != nil {
 		return nil, nil, err
 	}
 	idx, err := indexMultiAudioMKV(r, size, videoTrackIdx, audioTrackIdxs)
-	if err != nil {
-		return nil, nil, err
-	}
-	prebuilt, err := idx.BuildPrebuiltInits()
-	if err != nil {
-		return nil, nil, err
-	}
-	return idx, prebuilt, nil
+	return finishBuiltIndex(idx, err)
 }
 
 // --- MP4 multi-audio indexing ---
@@ -180,14 +167,14 @@ func indexMultiAudioMP4(r io.ReaderAt, size int64, videoTrackIdx int, audioTrack
 		movieDuration  uint64
 		hasMVHD        bool
 		trakIdx        int
-		videoTable     *MP4TrackTable
+		videoTable     *mp4TrackTable
 		videoELST      []byte
-		audioTables    = make([]*MP4TrackTable, len(audioTrackIdxs))
+		audioTables    = make([]*mp4TrackTable, len(audioTrackIdxs))
 		audioELSTs     = make([][]byte, len(audioTrackIdxs))
 		memUsed        int64
 	)
 
-	err := walkMP4Boxes(moov, func(box MP4Box) error {
+	err := WalkMP4Boxes(moov, func(box MP4Box) error {
 		switch box.Type {
 		case "mvex":
 			return ErrFallback{Reason: "mp4_fragmented"}
@@ -257,16 +244,16 @@ func indexMultiAudioMP4(r io.ReaderAt, size int64, videoTrackIdx int, audioTrack
 	if movieDuration > 0 {
 		durationMS = RescaleInt64(int64(movieDuration), MillisecondsPerSecond, int64(movieTimescale))
 	}
-	if videoTable != nil && videoTable.TotalDuration() > 0 {
-		vt := RescaleInt64(videoTable.TotalDuration()+videoTable.EditShift(), MillisecondsPerSecond, int64(videoTable.Config().Timescale))
+	if videoTable != nil && videoTable.totalDuration > 0 {
+		vt := RescaleInt64(videoTable.totalDuration+videoTable.editShift, MillisecondsPerSecond, int64(videoTable.cfg.Timescale))
 		if vt > durationMS {
 			durationMS = vt
 		}
 	}
 	if durationMS <= 0 {
 		for _, tbl := range audioTables {
-			if tbl.TotalDuration() > 0 {
-				at := RescaleInt64(tbl.TotalDuration()+tbl.EditShift(), MillisecondsPerSecond, int64(tbl.Config().Timescale))
+			if tbl.totalDuration > 0 {
+				at := RescaleInt64(tbl.totalDuration+tbl.editShift, MillisecondsPerSecond, int64(tbl.cfg.Timescale))
 				if at > durationMS {
 					durationMS = at
 				}
@@ -275,10 +262,10 @@ func indexMultiAudioMP4(r io.ReaderAt, size int64, videoTrackIdx int, audioTrack
 	}
 
 	var keyframes []Keyframe
-	if videoTable != nil && videoTable.SampleCount() > 0 {
-		kfCount := int(videoTable.SampleCount())
-		if videoTable.HasSTSS() {
-			kfCount = len(videoTable.STSS())
+	if videoTable != nil && videoTable.sampleCount > 0 {
+		kfCount := int(videoTable.sampleCount)
+		if videoTable.hasSTSS {
+			kfCount = len(videoTable.stss)
 		}
 		if kfCount > 0 {
 			kfMem := int64(kfCount) * 40
@@ -288,15 +275,16 @@ func indexMultiAudioMP4(r io.ReaderAt, size int64, videoTrackIdx int, audioTrack
 			memUsed += kfMem
 			keyframes = make([]Keyframe, 0, kfCount)
 
-			videoTS := int64(videoTable.Config().Timescale)
-			videoEditShift := videoTable.EditShift()
-			videoDTSShift := videoTable.DTSShift()
+			videoTS := int64(videoTable.cfg.Timescale)
+			videoEditShift := videoTable.editShift
+			videoDTSShift := videoTable.dtsShift
+			cursor := mp4ChunkCursor{tbl: videoTable}
 
 			appendKF := func(sampleIdx int) error {
-				dts := videoTable.DTSAt(sampleIdx)
-				cts := int64(videoTable.CTSAt(sampleIdx))
+				dts := videoTable.dtsAt(sampleIdx)
+				cts := int64(videoTable.ctsAt(sampleIdx))
 				pts := dts + cts + videoEditShift
-				off, _, err := videoTable.SampleOffsetAndSize(sampleIdx)
+				off, _, err := cursor.nextOffset(sampleIdx)
 				if err != nil {
 					return err
 				}
@@ -310,9 +298,9 @@ func indexMultiAudioMP4(r io.ReaderAt, size int64, videoTrackIdx int, audioTrack
 				return nil
 			}
 
-			if videoTable.HasSTSS() {
-				for _, syncOneBased := range videoTable.STSS() {
-					if syncOneBased == 0 || syncOneBased > videoTable.SampleCount() {
+			if videoTable.hasSTSS {
+				for _, syncOneBased := range videoTable.stss {
+					if syncOneBased == 0 || syncOneBased > videoTable.sampleCount {
 						continue
 					}
 					if err := appendKF(int(syncOneBased - 1)); err != nil {
@@ -320,7 +308,7 @@ func indexMultiAudioMP4(r io.ReaderAt, size int64, videoTrackIdx int, audioTrack
 					}
 				}
 			} else {
-				for sampleIdx := 0; sampleIdx < int(videoTable.SampleCount()); sampleIdx++ {
+				for sampleIdx := 0; sampleIdx < int(videoTable.sampleCount); sampleIdx++ {
 					if err := appendKF(sampleIdx); err != nil {
 						return nil, err
 					}
@@ -336,10 +324,10 @@ func indexMultiAudioMP4(r io.ReaderAt, size int64, videoTrackIdx int, audioTrack
 	var originMS int64
 	if len(keyframes) > 0 && keyframes[0].TimeMS > 0 {
 		originMS = keyframes[0].TimeMS
-	} else if len(keyframes) == 0 && len(audioTables) > 0 && audioTables[0].SampleCount() > 0 {
-		firstPTS := audioTables[0].DTSAt(0) + int64(audioTables[0].CTSAt(0)) + audioTables[0].EditShift()
+	} else if len(keyframes) == 0 && len(audioTables) > 0 && audioTables[0].sampleCount > 0 {
+		firstPTS := audioTables[0].dtsAt(0) + int64(audioTables[0].ctsAt(0)) + audioTables[0].editShift
 		if firstPTS > 0 {
-			originMS = RescaleInt64(firstPTS, MillisecondsPerSecond, int64(audioTables[0].Config().Timescale))
+			originMS = RescaleInt64(firstPTS, MillisecondsPerSecond, int64(audioTables[0].cfg.Timescale))
 		}
 	}
 
@@ -350,12 +338,12 @@ func indexMultiAudioMP4(r io.ReaderAt, size int64, videoTrackIdx int, audioTrack
 			audioOut[i] = MultiAudioTrack{
 				ContainerTrackIndex: audioTrackIdxs[i],
 				CMAFMuxable:         true,
-				Config:              tbl.Config(),
+				Config:              tbl.cfg,
 			}
 		}
 	}
 
-	return cmaf.NewMP4MultiAudioIndex(cmaf.MP4MultiAudioIndexSpec{
+	return NewMP4MultiAudioIndex(MP4MultiAudioIndexSpec{
 		FileSize:       size,
 		MovieTimescale: movieTimescale,
 		MovieDuration:  movieDuration,
@@ -391,7 +379,7 @@ func parseMVHDBox(b []byte) (timescale uint32, duration uint64, ok bool) {
 	}
 }
 
-func parseMP4TrakTable(trak []byte, expectedHandler string, memAlready int64) (*MP4TrackTable, []byte, int64, error) {
+func parseMP4TrakTable(trak []byte, expectedHandler string, memAlready int64) (*mp4TrackTable, []byte, int64, error) {
 	var (
 		hasTKHD     bool
 		tkhdW       uint16
@@ -405,7 +393,7 @@ func parseMP4TrakTable(trak []byte, expectedHandler string, memAlready int64) (*
 		stblPayload []byte
 	)
 
-	err := walkMP4Boxes(trak, func(box MP4Box) error {
+	err := WalkMP4Boxes(trak, func(box MP4Box) error {
 		switch box.Type {
 		case "tkhd":
 			w, h, rot, ok := parseTKHDMatrix(box.Payload)
@@ -414,7 +402,7 @@ func parseMP4TrakTable(trak []byte, expectedHandler string, memAlready int64) (*
 			}
 			hasTKHD, tkhdW, tkhdH, rotated = true, w, h, rot
 		case "edts":
-			return walkMP4Boxes(box.Payload, func(eb MP4Box) error {
+			return WalkMP4Boxes(box.Payload, func(eb MP4Box) error {
 				if eb.Type == "elst" {
 					if rawELST != nil {
 						return ErrFallback{Reason: "mp4_complex_elst"}
@@ -424,7 +412,7 @@ func parseMP4TrakTable(trak []byte, expectedHandler string, memAlready int64) (*
 				return nil
 			})
 		case "mdia":
-			return walkMP4Boxes(box.Payload, func(mb MP4Box) error {
+			return WalkMP4Boxes(box.Payload, func(mb MP4Box) error {
 				switch mb.Type {
 				case "mdhd":
 					ts, dur, l, ok := parseMDHDBox(mb.Payload)
@@ -438,7 +426,7 @@ func parseMP4TrakTable(trak []byte, expectedHandler string, memAlready int64) (*
 					}
 					handlerType = string(mb.Payload[8:12])
 				case "minf":
-					return walkMP4Boxes(mb.Payload, func(minfBox MP4Box) error {
+					return WalkMP4Boxes(mb.Payload, func(minfBox MP4Box) error {
 						if minfBox.Type == "stbl" {
 							stblPayload = minfBox.Payload
 						}
@@ -476,7 +464,7 @@ func parseMP4TrakTable(trak []byte, expectedHandler string, memAlready int64) (*
 		co64Payload []byte
 		stszPayload []byte
 	)
-	err = walkMP4Boxes(stblPayload, func(box MP4Box) error {
+	err = WalkMP4Boxes(stblPayload, func(box MP4Box) error {
 		switch box.Type {
 		case "stsd":
 			stsdPayload = box.Payload
@@ -532,8 +520,8 @@ func parseMP4TrakTable(trak []byte, expectedHandler string, memAlready int64) (*
 		cfg.Language = normalizeISO639Lang(cfg.Language)
 	}
 
-	spec := cmaf.MP4TrackTableSpec{Config: cfg}
-	mem := int64(256 + len(cfg.CodecConfig) + len(cfg.MasteringDisplay) + len(cfg.ContentLightLevel) + len(cfg.DVConfig))
+	spec := MP4TrackTableSpec{Config: cfg}
+	mem := cfg.approxMemBytes()
 
 	constSize, sampleCount, sampleSizes, stszMem, err := parseSTSZBox(stszPayload, memAlready+mem)
 	if err != nil {
@@ -552,7 +540,7 @@ func parseMP4TrakTable(trak []byte, expectedHandler string, memAlready int64) (*
 		spec.CO64 = offsets
 		mem += m
 	} else {
-		offsets, m, err := parseSTCOBox(stcoPayload, memAlready+mem)
+		offsets, m, err := parseMP4Uint32Table(stcoPayload, memAlready+mem, "mp4_invalid_stco", "mp4_truncated_stco")
 		if err != nil {
 			return nil, nil, 0, err
 		}
@@ -584,7 +572,7 @@ func parseMP4TrakTable(trak []byte, expectedHandler string, memAlready int64) (*
 	}
 
 	if len(stssPayload) > 0 {
-		stss, stssMem, err := parseSTSSBox(stssPayload, memAlready+mem)
+		stss, stssMem, err := parseMP4Uint32Table(stssPayload, memAlready+mem, "mp4_invalid_stss", "mp4_truncated_stss")
 		if err != nil {
 			return nil, nil, 0, err
 		}
@@ -593,7 +581,7 @@ func parseMP4TrakTable(trak []byte, expectedHandler string, memAlready int64) (*
 		mem += stssMem
 	}
 
-	tbl, ckMem, err := cmaf.NewMP4TrackTable(spec, memAlready+mem)
+	tbl, ckMem, err := NewMP4TrackTable(spec, memAlready+mem)
 	if err != nil {
 		return nil, nil, 0, err
 	}
@@ -663,7 +651,7 @@ func parseMDHDBox(b []byte) (timescale uint32, duration uint64, lang string, ok 
 	return timescale, duration, lang, true
 }
 
-func resolveMP4ELST(t *MP4TrackTable, rawELST []byte, movieTimescale uint32) error {
+func resolveMP4ELST(t *mp4TrackTable, rawELST []byte, movieTimescale uint32) error {
 	if len(rawELST) == 0 {
 		return nil
 	}
@@ -733,14 +721,14 @@ func resolveMP4ELST(t *MP4TrackTable, rawELST []byte, movieTimescale uint32) err
 		if e1.mediaTime < 0 || e1.mediaRateInt != 1 || e1.mediaRateFrac != 0 {
 			return ErrFallback{Reason: "mp4_complex_elst"}
 		}
-		emptyDelayMedia = RescaleInt64(int64(e0.segDur), int64(t.Config().Timescale), int64(movieTimescale))
+		emptyDelayMedia = RescaleInt64(int64(e0.segDur), int64(t.cfg.Timescale), int64(movieTimescale))
 		mediaStart = e1.mediaTime
 	}
 
 	editShift := emptyDelayMedia - mediaStart
 	var dtsShift int64
 	var ctsShift int32
-	ctts := t.CTTS()
+	ctts := t.ctts
 	if editShift >= 0 {
 		dtsShift = editShift
 		ctsShift = 0
@@ -766,7 +754,9 @@ func resolveMP4ELST(t *MP4TrackTable, rawELST []byte, movieTimescale uint32) err
 		dtsShift = editShift
 		ctsShift = 0
 	}
-	t.SetEditShifts(editShift, dtsShift, ctsShift)
+	t.editShift = editShift
+	t.dtsShift = dtsShift
+	t.ctsShift = ctsShift
 	return nil
 }
 
@@ -797,7 +787,7 @@ func parseSTSDBox(b []byte, handlerType string, cfg *TrackConfig) error {
 		cfg.Height = binary.BigEndian.Uint16(entry[26:28])
 		children := entry[78:]
 		var foundCfg bool
-		err := walkMP4Boxes(children, func(child MP4Box) error {
+		err := WalkMP4Boxes(children, func(child MP4Box) error {
 			switch child.Type {
 			case "sinf":
 				return ErrFallback{Reason: "mp4_encrypted"}
@@ -837,23 +827,25 @@ func parseSTSDBox(b []byte, handlerType string, cfg *TrackConfig) error {
 				if fourCC != "avc1" && fourCC != "avc3" {
 					return ErrFallback{Reason: "mp4_unsupported_video_codec"}
 				}
-				if len(child.Payload) < 7 || child.Payload[0] != 1 {
-					return ErrFallback{Reason: "h264_invalid_avcc"}
+				nalLen, err := validateVideoCodecConfig(CodecH264, child.Payload)
+				if err != nil {
+					return err
 				}
 				cfg.Codec = CodecH264
 				cfg.CodecConfig = append([]byte(nil), child.Payload...)
-				cfg.NALLengthSize = int(child.Payload[4]&0x03) + 1
+				cfg.NALLengthSize = nalLen
 				foundCfg = true
 			case "hvcC":
 				if fourCC != "hvc1" && fourCC != "hev1" && fourCC != "dvh1" && fourCC != "dvhe" {
 					return ErrFallback{Reason: "mp4_unsupported_video_codec"}
 				}
-				if len(child.Payload) < 23 || child.Payload[0] != 1 {
-					return ErrFallback{Reason: "hevc_invalid_hvcc"}
+				nalLen, err := validateVideoCodecConfig(CodecHEVC, child.Payload)
+				if err != nil {
+					return err
 				}
 				cfg.Codec = CodecHEVC
 				cfg.CodecConfig = append([]byte(nil), child.Payload...)
-				cfg.NALLengthSize = int(child.Payload[21]&0x03) + 1
+				cfg.NALLengthSize = nalLen
 				if fourCC == "dvh1" || fourCC == "dvhe" {
 					cfg.SampleEntryType = "dvh1"
 				}
@@ -862,8 +854,8 @@ func parseSTSDBox(b []byte, handlerType string, cfg *TrackConfig) error {
 				if fourCC != "av01" && fourCC != "dav1" {
 					return ErrFallback{Reason: "mp4_unsupported_video_codec"}
 				}
-				if len(child.Payload) < 4 || child.Payload[0] != 0x81 {
-					return ErrFallback{Reason: "av1_invalid_av1c"}
+				if _, err := validateVideoCodecConfig(CodecAV1, child.Payload); err != nil {
+					return err
 				}
 				cfg.Codec = CodecAV1
 				cfg.CodecConfig = append([]byte(nil), child.Payload...)
@@ -921,7 +913,7 @@ func parseSTSDBox(b []byte, handlerType string, cfg *TrackConfig) error {
 		}
 		children := entry[childOff:]
 		var foundCfg bool
-		err := walkMP4Boxes(children, func(child MP4Box) error {
+		err := WalkMP4Boxes(children, func(child MP4Box) error {
 			if child.Type == "sinf" {
 				return ErrFallback{Reason: "mp4_encrypted"}
 			}
@@ -1024,13 +1016,13 @@ func parseSTSZBox(b []byte, memSoFar int64) (constSize uint32, sampleCount uint3
 	return 0, sampleCount, sizes, mem, nil
 }
 
-func parseSTCOBox(b []byte, memSoFar int64) ([]uint32, int64, error) {
+func parseMP4Uint32Table(b []byte, memSoFar int64, invalidReason, truncReason string) ([]uint32, int64, error) {
 	if len(b) < 8 {
-		return nil, 0, ErrFallback{Reason: "mp4_invalid_stco"}
+		return nil, 0, ErrFallback{Reason: invalidReason}
 	}
 	count := binary.BigEndian.Uint32(b[4:8])
 	if uint64(len(b)) < 8+uint64(count)*4 {
-		return nil, 0, ErrFallback{Reason: "mp4_truncated_stco"}
+		return nil, 0, ErrFallback{Reason: truncReason}
 	}
 	if count == 0 {
 		return nil, 0, nil
@@ -1039,13 +1031,13 @@ func parseSTCOBox(b []byte, memSoFar int64) ([]uint32, int64, error) {
 	if memSoFar+mem > MaxIndexMemoryBytes {
 		return nil, 0, ErrFallback{Reason: "mp4_index_too_large"}
 	}
-	offsets := make([]uint32, count)
+	vals := make([]uint32, count)
 	off := 8
 	for i := uint32(0); i < count; i++ {
-		offsets[i] = binary.BigEndian.Uint32(b[off : off+4])
+		vals[i] = binary.BigEndian.Uint32(b[off : off+4])
 		off += 4
 	}
-	return offsets, mem, nil
+	return vals, mem, nil
 }
 
 func parseCO64Box(b []byte, memSoFar int64) ([]uint64, int64, error) {
@@ -1156,28 +1148,4 @@ func parseCTTSBox(b []byte, memSoFar int64) ([]MP4CTTSEntry, int64, error) {
 		return nil, 0, nil
 	}
 	return entries, int64(len(entries)) * 8, nil
-}
-
-func parseSTSSBox(b []byte, memSoFar int64) ([]uint32, int64, error) {
-	if len(b) < 8 {
-		return nil, 0, ErrFallback{Reason: "mp4_invalid_stss"}
-	}
-	count := binary.BigEndian.Uint32(b[4:8])
-	if uint64(len(b)) < 8+uint64(count)*4 {
-		return nil, 0, ErrFallback{Reason: "mp4_truncated_stss"}
-	}
-	if count == 0 {
-		return nil, 0, nil
-	}
-	mem := int64(count) * 4
-	if memSoFar+mem > MaxIndexMemoryBytes {
-		return nil, 0, ErrFallback{Reason: "mp4_index_too_large"}
-	}
-	syncs := make([]uint32, count)
-	off := 8
-	for i := uint32(0); i < count; i++ {
-		syncs[i] = binary.BigEndian.Uint32(b[off : off+4])
-		off += 4
-	}
-	return syncs, mem, nil
 }

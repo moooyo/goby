@@ -78,7 +78,7 @@ func TestImageQuantizationSingleflightAndTwoTierCache(t *testing.T) {
 
 	svc, err := NewService(Config{
 		Signer:   newTestSigner(t),
-		Blobs:    blobStore,
+		CustomBlobs: blobStore,
 		Segments: segStore,
 	})
 	if err != nil {
@@ -200,7 +200,7 @@ func TestScopedBlobTicketCrossObjectForbiddenAndRevocation(t *testing.T) {
 	svc, err := NewService(Config{
 		Signer:      newTestSigner(t),
 		Revocations: revocations,
-		Blobs:       blobStore,
+		CustomBlobs: blobStore,
 		Now:         func() time.Time { return now },
 	})
 	if err != nil {
@@ -293,7 +293,7 @@ func TestImagePassthroughAndPNGFormat(t *testing.T) {
 
 	svc, err := NewService(Config{
 		Signer: newTestSigner(t),
-		Blobs:  blobStore,
+		CustomBlobs: blobStore,
 	})
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
@@ -370,7 +370,7 @@ func TestServeImageRejectsPNGPixelBomb(t *testing.T) {
 
 	svc, err := NewService(Config{
 		Signer: newTestSigner(t),
-		Blobs:  blobs,
+		CustomBlobs: blobs,
 	})
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
@@ -418,7 +418,7 @@ func TestImagingL2IsolationNeverEvictsVideoSegments(t *testing.T) {
 
 	svc, err := NewService(Config{
 		Signer:          newTestSigner(t),
-		Blobs:           blobStore,
+		CustomBlobs:     blobStore,
 		Segments:        videoSegCache,
 		ImageL2MaxBytes: 16 << 10, // intentionally small image L2 to force heavy image evictions
 	})
@@ -549,7 +549,7 @@ func TestExternalImageResizerCacheMissWebPAndL1L2Hits(t *testing.T) {
 
 	svc, err := NewService(Config{
 		Signer: newTestSigner(t),
-		Blobs:  blobStore,
+		CustomBlobs: blobStore,
 	})
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
@@ -637,7 +637,7 @@ func TestExternalImageResizerErrorFallsBackToPureGo(t *testing.T) {
 
 	svc, err := NewService(Config{
 		Signer: newTestSigner(t),
-		Blobs:  blobStore,
+		CustomBlobs: blobStore,
 	})
 	if err != nil {
 		t.Fatalf("NewService: %v", err)

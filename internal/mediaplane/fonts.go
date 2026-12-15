@@ -315,16 +315,16 @@ func (s *Service) analyzeSubtitleASS(ctx context.Context, asset AssetMeta, sub S
 		if cached, ok := s.fonts.getASS(sub.BlobKey); ok {
 			return cached, nil
 		}
-		if s.blobs == nil {
+		if !s.hasSubtitleBlobStore(sub.IsExternal) {
 			return subtitle.ASSFontAnalysis{}, ErrBlobNotFound
 		}
 		return s.fonts.assGroup.Do(ctx, sub.BlobKey, func(fctx context.Context) (subtitle.ASSFontAnalysis, error) {
 			if cached, ok := s.fonts.getASS(sub.BlobKey); ok {
 				return cached, nil
 			}
-			rc, _, err := s.blobs.Get(fctx, sub.BlobKey)
+			rc, _, err := s.openSubtitleBlob(fctx, sub.BlobKey, sub.IsExternal)
 			if err != nil {
-				return subtitle.ASSFontAnalysis{}, mapBlobError(err)
+				return subtitle.ASSFontAnalysis{}, err
 			}
 			defer func() { _ = rc.Close() }()
 			raw, err := io.ReadAll(io.LimitReader(rc, maxFontSubsetSubBytes+1))
@@ -352,14 +352,14 @@ func (s *Service) inspectFontAttachmentNames(ctx context.Context, blobKey string
 	if cached, ok := s.fonts.getSFNT(blobKey); ok {
 		return cached, nil
 	}
-	if s.blobs == nil {
+	if s.derivedBlobs == nil {
 		return sfntNameEntry{key: blobKey}, ErrBlobNotFound
 	}
 	return s.fonts.sfntGroup.Do(ctx, blobKey, func(fctx context.Context) (sfntNameEntry, error) {
 		if cached, ok := s.fonts.getSFNT(blobKey); ok {
 			return cached, nil
 		}
-		rc, size, err := s.blobs.Get(fctx, blobKey)
+		rc, size, err := s.derivedBlobs.Get(fctx, blobKey)
 		if err != nil {
 			return sfntNameEntry{key: blobKey}, mapBlobError(err)
 		}
@@ -431,7 +431,7 @@ func (s *Service) PlanSubtitleFontURLs(
 
 	// Only attempt SFNT filtering & shared-font lookup when the subtitle is
 	// stored in BlobStore so session creation stays sub-millisecond.
-	if sub.BlobKey == "" || s.blobs == nil {
+	if sub.BlobKey == "" || !s.hasSubtitleBlobStore(sub.IsExternal) {
 		return allFallback()
 	}
 
@@ -576,10 +576,10 @@ func (s *Service) ServeSubtitleFont(
 			data, _, rErr := s.sharedFonts.ReadFont(fontBlobKey)
 			return data, rErr
 		}
-		if s.blobs == nil {
+		if s.derivedBlobs == nil {
 			return nil, ErrBlobNotFound
 		}
-		rc, size, gErr := s.blobs.Get(rctx, fontBlobKey)
+		rc, size, gErr := s.derivedBlobs.Get(rctx, fontBlobKey)
 		if gErr != nil {
 			return nil, mapBlobError(gErr)
 		}
@@ -601,7 +601,7 @@ func (s *Service) ServeSubtitleFont(
 	passthrough := func() error {
 		w.Header().Set("X-Goby-Font-Subset", "passthrough")
 		if !isShared {
-			return s.ServeBlob(ctx, w, r, fontBlobKey)
+			return s.ServeDerivedBlob(ctx, w, r, fontBlobKey)
 		}
 		raw, rErr := readOriginalFont(ctx)
 		if rErr != nil {
@@ -637,7 +637,7 @@ func (s *Service) ServeSubtitleFont(
 	}
 
 	subsetter := s.fonts.getSubsetter()
-	if subsetter == nil || s.blobs == nil {
+	if subsetter == nil || (!isShared && s.derivedBlobs == nil) {
 		return passthrough()
 	}
 

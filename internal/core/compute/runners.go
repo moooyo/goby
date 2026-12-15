@@ -319,11 +319,11 @@ func StreamKeyForRequest(req SegmentRequest) string {
 }
 
 func resolveHelperInput(req SegmentRequest, specInput string) (mode, url string, ok bool) {
-	if req.DemuxWindowReader != nil {
-		return InputModeDemuxStream, "", true
-	}
 	if req.OpenLocalFile != nil {
 		return "fd", "", true
+	}
+	if req.DemuxWindowReader != nil {
+		return InputModeDemuxStream, "", true
 	}
 	in := strings.TrimSpace(specInput)
 	if in == "" || in == "pipe:0" {
@@ -561,6 +561,15 @@ func openRunnerInput(
 	startSeg int,
 	startMS int64,
 ) (io.Reader, func(), error) {
+	if req.OpenLocalFile != nil {
+		f, err := req.OpenLocalFile(ctx)
+		if err != nil {
+			return nil, nil, fmt.Errorf("compute: open confined local file: %w", err)
+		}
+		payload.InputMode = "fd"
+		payload.InputURL = ""
+		return f, func() { _ = f.Close() }, nil
+	}
 	if req.DemuxWindowReader != nil {
 		demuxWinMS := durMS
 		if demuxWinMS <= 0 && maxSegs > 0 {
@@ -593,15 +602,6 @@ func openRunnerInput(
 			}
 		}
 		return rc, func() { _ = rc.Close() }, nil
-	}
-	if req.OpenLocalFile != nil {
-		f, err := req.OpenLocalFile(ctx)
-		if err != nil {
-			return nil, nil, fmt.Errorf("compute: open confined local file: %w", err)
-		}
-		payload.InputMode = "fd"
-		payload.InputURL = ""
-		return f, func() { _ = f.Close() }, nil
 	}
 	return nil, nil, nil
 }

@@ -23,7 +23,8 @@ import (
 // directly to mediaplane.TranscodeProvider and MediaFrameTranscodeProvider.
 type TranscodeAdapterConfig struct {
 	Scheduler       *compute.Scheduler
-	Blobs           blob.Store
+	CustomBlobs     blob.Store
+	DerivedBlobs    blob.Store
 	SharedFonts     *SharedFontLibrary
 	Now             func() time.Time
 	Logger          *slog.Logger
@@ -55,12 +56,13 @@ func NewTranscodeAdapter(cfg TranscodeAdapterConfig) *TranscodeAdapter {
 	return &TranscodeAdapter{
 		scheduler: cfg.Scheduler,
 		burnCache: compute.NewBurnSubtitleCache(compute.BurnSubtitleCacheConfig{
-			Blobs:       cfg.Blobs,
-			SharedFonts: sharedFonts,
-			Dir:         cfg.BurnSubDir,
-			MaxBytes:    cfg.BurnSubMaxBytes,
-			MaxFiles:    cfg.BurnSubMaxFiles,
-			Now:         cfg.Now,
+			CustomBlobs:  cfg.CustomBlobs,
+			DerivedBlobs: cfg.DerivedBlobs,
+			SharedFonts:  sharedFonts,
+			Dir:          cfg.BurnSubDir,
+			MaxBytes:     cfg.BurnSubMaxBytes,
+			MaxFiles:     cfg.BurnSubMaxFiles,
+			Now:          cfg.Now,
 		}),
 		logger: cfg.Logger,
 	}
@@ -100,7 +102,7 @@ func (a *TranscodeAdapter) MaterializeBurnSubtitle(ctx context.Context, subs []S
 	}
 	inputs := make([]compute.BurnSubtitleInput, len(subs))
 	for i, s := range subs {
-		inputs[i] = compute.BurnSubtitleInput{Index: s.Index, Codec: s.Codec, BlobKey: s.BlobKey}
+		inputs[i] = compute.BurnSubtitleInput{Index: s.Index, Codec: s.Codec, BlobKey: s.BlobKey, IsExternal: s.IsExternal}
 	}
 	return a.burnCache.MaterializeSubtitle(ctx, inputs, subIdx)
 }
@@ -215,7 +217,7 @@ func (a *TranscodeAdapter) BuildSegmentRequest(ctx context.Context, req Transcod
 		OpenLocalFile:   openLocalFile,
 	}
 
-	if req.DemuxWindowReader != nil {
+	if openLocalFile == nil && req.DemuxWindowReader != nil {
 		segReq.DemuxWindowReader = req.DemuxWindowReader
 		segReq.DemuxInputFormat = req.DemuxInputFormat
 		segReq.DemuxRemapped = req.DemuxInputFormat != "matroska"

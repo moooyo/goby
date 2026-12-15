@@ -41,7 +41,7 @@ func TestPG17GoMaintainedNextUpRollups(t *testing.T) {
 		t.Fatalf("expected 0 triggers on user_item_state after v21, got %d", trgCount)
 	}
 
-	// 2. Seed a TV library with 1 series -> 1 season -> 3 episodes + container_item_counts.
+	// 2. Seed a TV library with 1 series -> 1 season -> 3 episodes.
 	var libID, userID, seriesID, seasonID, ep1, ep2, ep3 int64
 	if err := pool.QueryRow(ctx, `INSERT INTO libraries (name, kind, storage_uri) VALUES ('TV', 'tv', 'file:///tmp/tv') RETURNING id`).Scan(&libID); err != nil {
 		t.Fatalf("insert library: %v", err)
@@ -83,18 +83,6 @@ func TestPG17GoMaintainedNextUpRollups(t *testing.T) {
 		`, ord.itemID, ord.parentID, ord.seriesID, ord.g, ord.n); err != nil {
 			t.Fatalf("insert ordering: %v", err)
 		}
-	}
-	if _, err := pool.Exec(ctx, `
-		INSERT INTO container_item_counts (container_id, scheme, total_count)
-		VALUES ($1, 'aired', 3), ($2, 'aired', 3)
-	`, seriesID, seasonID); err != nil {
-		t.Fatalf("insert container_item_counts: %v", err)
-	}
-	if _, err := pool.Exec(ctx, `
-		INSERT INTO library_item_counts (library_id, kind, item_count)
-		VALUES ($1, 'series', 1), ($1, 'season', 1), ($1, 'episode', 3)
-	`, libID); err != nil {
-		t.Fatalf("insert library_item_counts: %v", err)
 	}
 
 	psStore := playstate.NewPGStore(pool)
@@ -210,12 +198,6 @@ func TestPG17ConcurrentSetWatchedRollupsNoLostUpdates(t *testing.T) {
 			t.Fatalf("insert ep ordering %d: %v", i+1, err)
 		}
 	}
-	if _, err := pool.Exec(ctx, `
-		INSERT INTO container_item_counts (container_id, scheme, total_count)
-		VALUES ($1, 'aired', $3), ($2, 'aired', $3)
-	`, seriesID, seasonID, numEpisodes); err != nil {
-		t.Fatalf("insert container_item_counts: %v", err)
-	}
 
 	psStore := playstate.NewPGStore(pool)
 	var wg sync.WaitGroup
@@ -254,7 +236,7 @@ func TestPG17ConcurrentSetWatchedRollupsNoLostUpdates(t *testing.T) {
 }
 
 // TestPG17MusicAlbumContainerItemCounts verifies that ingesting music tracks
-// populates container_item_counts for the parent album so album progress and
+// wires catalog_orderings for the parent album so live album progress and
 // UnplayedCount hydrate accurately.
 func TestPG17MusicAlbumContainerItemCounts(t *testing.T) {
 	dbURL := requirePG17TestURL(t)
@@ -323,14 +305,15 @@ func TestPG17MusicAlbumContainerItemCounts(t *testing.T) {
 	}
 	albumID := recs[0].SeriesID
 
-	var totalCount int
-	if err := pool.QueryRow(ctx, `
-		SELECT total_count FROM container_item_counts WHERE container_id = $1 AND scheme = 'aired'
-	`, albumID).Scan(&totalCount); err != nil {
-		t.Fatalf("query music album container_item_counts: %v", err)
+	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catalog.NewPGRepository(pool))
+	access := catalog.UserAccess{UserID: userID, AllLibraries: true}
+
+	albumSum, err := catSvc.GetItemSummary(ctx, access, albumID)
+	if err != nil {
+		t.Fatalf("GetItemSummary(album before watch): %v", err)
 	}
-	if totalCount != 2 {
-		t.Fatalf("album container_item_counts.total_count = %d, want 2", totalCount)
+	if albumSum.UserState.UnplayedCount != 2 || albumSum.UserState.PlayedPercent != 0 {
+		t.Fatalf("album UserState before watch = %+v, want UnplayedCount=2 PlayedPercent=0", albumSum.UserState)
 	}
 
 	// Mark track 1 watched and verify album UnplayedCount = 1 and PlayedPercent = 50%.
@@ -338,8 +321,7 @@ func TestPG17MusicAlbumContainerItemCounts(t *testing.T) {
 	if _, err := psStore.SetWatchedState(ctx, userID, recs[0].ItemID, true, time.Time{}); err != nil {
 		t.Fatalf("SetWatchedState(track1): %v", err)
 	}
-	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catalog.NewPGRepository(pool))
-	albumSum, err := catSvc.GetItemSummary(ctx, catalog.UserAccess{UserID: userID, AllLibraries: true}, albumID)
+	albumSum, err = catSvc.GetItemSummary(ctx, access, albumID)
 	if err != nil {
 		t.Fatalf("GetItemSummary(album): %v", err)
 	}
@@ -408,18 +390,6 @@ func TestPG17MergeItemsCrossSeasonClearsSourceUserContainerState(t *testing.T) {
 		`, epID); err != nil {
 			t.Fatalf("insert version for ep %d: %v", epID, err)
 		}
-	}
-	if _, err := pool.Exec(ctx, `
-		INSERT INTO container_item_counts (container_id, scheme, total_count)
-		VALUES ($1, 'aired', 2), ($2, 'aired', 1), ($3, 'aired', 1)
-	`, seriesID, seasonA, seasonB); err != nil {
-		t.Fatalf("insert container_item_counts: %v", err)
-	}
-	if _, err := pool.Exec(ctx, `
-		INSERT INTO library_item_counts (library_id, kind, item_count)
-		VALUES ($1, 'series', 1), ($1, 'season', 2), ($1, 'episode', 2)
-	`, libID); err != nil {
-		t.Fatalf("insert library_item_counts: %v", err)
 	}
 
 	psStore := playstate.NewPGStore(pool)

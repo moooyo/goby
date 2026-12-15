@@ -122,14 +122,14 @@ func (s *Service) loadPGSManifest(ctx context.Context, blobKey string) (subtitle
 	if cached, ok := s.pgs.get(blobKey); ok {
 		return cached, nil
 	}
-	if s.blobs == nil {
+	if s.derivedBlobs == nil {
 		return subtitle.PGSWindowManifest{}, ErrBlobNotFound
 	}
 	return s.pgs.flights.Do(ctx, blobKey, func(fctx context.Context) (subtitle.PGSWindowManifest, error) {
 		if cached, ok := s.pgs.get(blobKey); ok {
 			return cached, nil
 		}
-		rc, size, err := s.blobs.Get(fctx, blobKey)
+		rc, size, err := s.derivedBlobs.Get(fctx, blobKey)
 		if err != nil {
 			return subtitle.PGSWindowManifest{}, mapBlobError(err)
 		}
@@ -366,10 +366,10 @@ func (s *Service) ServePGSWindow(
 			}
 		}
 		if slice == nil {
-			if s.blobs == nil {
+			if s.derivedBlobs == nil {
 				return ErrBlobNotFound
 			}
-			rc, _, gErr := s.blobs.Get(ctx, sub.BlobKey)
+			rc, _, gErr := s.derivedBlobs.Get(ctx, sub.BlobKey)
 			if gErr != nil {
 				return mapBlobError(gErr)
 			}

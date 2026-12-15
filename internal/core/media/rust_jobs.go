@@ -15,7 +15,6 @@ import (
 
 	"github.com/moooyo/goby/internal/kernel/bif"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
-	"github.com/moooyo/goby/internal/kernel/cmaf/indexer"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
 	"github.com/moooyo/goby/internal/platform/storage"
@@ -484,13 +483,13 @@ func BuildDirectMediaIndexPureGo(
 	}
 	defer func() { _ = ra.Close() }()
 
-	idx, prebuilt, err := indexer.BuildMultiAudioIndex(ra, size, videoIdx, audioIdxs)
+	idx, prebuilt, err := cmaf.BuildMultiAudioIndex(ra, size, videoIdx, audioIdxs)
 	if err != nil {
 		// If explicit audio indices failed, retry with video-only / auto-detected tracks.
 		if len(audioIdxs) > 0 {
 			var fb cmaf.ErrFallback
 			if errors.As(err, &fb) && fb.Reason == "audio_track_not_found" {
-				return indexer.BuildMultiAudioIndex(ra, size, videoIdx, nil)
+				return cmaf.BuildMultiAudioIndex(ra, size, videoIdx, nil)
 			}
 		}
 		return nil, nil, err

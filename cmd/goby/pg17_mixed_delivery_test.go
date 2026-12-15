@@ -58,7 +58,6 @@ func TestPG17MixedDelivery(t *testing.T) {
 		exec(`INSERT INTO catalog_items(id,library_id,kind,title,sort_title)
 			SELECT i,1,'movie','Movie '||i,lpad(i::text,8,'0') FROM generate_series($1::int,$2::int) i`, low, min(size, low+19999))
 	}
-	exec(`INSERT INTO library_item_counts(library_id,kind,item_count) VALUES(1,'movie',$1)`, size)
 	exec(`INSERT INTO media_versions(id,item_id,is_default) VALUES(1,1,true)`)
 	exec(`INSERT INTO media_assets(id,version_id,library_id,rel_path,file_size,mtime_ns,container,duration_ms,probe_source)
 		VALUES(1,1,1,'movie.mp4',$1,1,'mp4',96000,'rust')`, len(media))

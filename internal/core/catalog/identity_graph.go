@@ -405,7 +405,7 @@ func (r *PGRepository) MergeItems(ctx context.Context, targetItemID int64, sourc
 	}
 
 	// 8.5. Collect all parent/series containers affected by target and sources
-	// BEFORE deleting sources so container_item_counts stays exact after merge.
+	// BEFORE deleting sources so user_container_state rollups stay exact after merge.
 	affectedContainers, err := collectAffectedContainersTx(ctx, tx, allIDs)
 	if err != nil {
 		return MergeResult{}, nil, fmt.Errorf("catalog: collect merge affected containers: %w", err)
@@ -419,33 +419,19 @@ func (r *PGRepository) MergeItems(ctx context.Context, targetItemID int64, sourc
 		return MergeResult{}, nil, fmt.Errorf("catalog: delete merged source items: %w", err)
 	}
 
-	// 9.5. Refresh container_item_counts for all surviving affected containers.
+	// 10. Refresh Go-maintained sparse user_container_state rollups for all surviving
+	// affected containers (both target and source seasons/series) across affected users.
 	survivingContainers := make([]int64, 0, len(affectedContainers))
 	for _, cid := range affectedContainers {
 		if _, wasDeleted := seenSrc[cid]; !wasDeleted && cid > 0 {
 			survivingContainers = append(survivingContainers, cid)
 		}
 	}
-	if err := refreshContainerItemCountsTx(ctx, tx, survivingContainers); err != nil {
-		return MergeResult{}, nil, fmt.Errorf("catalog: refresh container_item_counts on merge: %w", err)
-	}
-
-	// 10. Refresh Go-maintained sparse user_container_state rollups for all surviving
-	// affected containers (both target and source seasons/series) across affected users.
 	if err := refreshUserContainerStateByContainerIDsTx(ctx, tx, affectedUserIDs, survivingContainers); err != nil {
 		return MergeResult{}, nil, fmt.Errorf("catalog: refresh user_container_state on merge: %w", err)
 	}
 
-	// 11. Apply deferred library_item_counts decrements and stamp search_updated_at.
-	countDeltas := make(map[pg.LibraryCountKey]int, 1)
-	for _, id := range dedupSources {
-		if src := found[id]; src.deletedAt == nil {
-			countDeltas[pg.LibraryCountKey{LibraryID: src.libraryID, Kind: src.kind}]--
-		}
-	}
-	if err := pg.ApplyLibraryItemCountDeltasTx(ctx, tx, countDeltas); err != nil {
-		return MergeResult{}, nil, fmt.Errorf("catalog: apply library_item_counts on merge: %w", err)
-	}
+	// 11. Stamp search_updated_at.
 	if err := pg.TouchSearchUpdatedAtTx(ctx, tx, upsertItemIDs); err != nil {
 		return MergeResult{}, nil, fmt.Errorf("catalog: touch search_updated_at on merge: %w", err)
 	}
@@ -672,22 +658,8 @@ func (r *PGRepository) SplitVersion(ctx context.Context, sourceItemID int64, ver
 	}
 	sort.Slice(affectedUserIDs, func(i, j int) bool { return affectedUserIDs[i] < affectedUserIDs[j] })
 
-	splitContainers, err := collectAffectedContainersTx(ctx, tx, []int64{sourceItemID, newItemID})
-	if err != nil {
-		return SplitResult{}, fmt.Errorf("catalog: collect split affected containers: %w", err)
-	}
-	if err := refreshContainerItemCountsTx(ctx, tx, splitContainers); err != nil {
-		return SplitResult{}, fmt.Errorf("catalog: refresh container_item_counts on split: %w", err)
-	}
-
 	if err := refreshUserContainerStateTx(ctx, tx, affectedUserIDs, []int64{sourceItemID, newItemID}); err != nil {
 		return SplitResult{}, fmt.Errorf("catalog: refresh user_container_state on split: %w", err)
-	}
-
-	if err := pg.ApplyLibraryItemCountDeltasTx(ctx, tx, map[pg.LibraryCountKey]int{
-		{LibraryID: libraryID, Kind: kind}: 1,
-	}); err != nil {
-		return SplitResult{}, fmt.Errorf("catalog: apply library_item_counts on split: %w", err)
 	}
 	if err := pg.TouchSearchUpdatedAtTx(ctx, tx, []int64{sourceItemID, newItemID}); err != nil {
 		return SplitResult{}, fmt.Errorf("catalog: touch search_updated_at on split: %w", err)
@@ -739,94 +711,6 @@ func collectAffectedContainersTx(ctx context.Context, tx pgx.Tx, itemIDs []int64
 		}
 	}
 	return ids, rows.Err()
-}
-
-func refreshContainerItemCountsTx(ctx context.Context, tx pgx.Tx, rawContainerIDs []int64) error {
-	if len(rawContainerIDs) == 0 {
-		return nil
-	}
-	seen := make(map[int64]struct{}, len(rawContainerIDs))
-	ids := make([]int64, 0, len(rawContainerIDs))
-	for _, id := range rawContainerIDs {
-		if id <= 0 {
-			continue
-		}
-		if _, dup := seen[id]; dup {
-			continue
-		}
-		seen[id] = struct{}{}
-		ids = append(ids, id)
-	}
-	if len(ids) == 0 {
-		return nil
-	}
-	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
-
-	if _, err := tx.Exec(ctx, `
-		WITH ordered AS MATERIALIZED (
-			SELECT cid
-			FROM unnest($1::bigint[]) AS cid
-			ORDER BY cid ASC
-		)
-		SELECT pg_advisory_xact_lock(
-			hashtextextended('goby_container_counts:' || cid::text, 0)
-		)
-		FROM ordered`,
-		ids,
-	); err != nil {
-		return err
-	}
-
-	_, err := tx.Exec(ctx, `
-		WITH target_ids AS (
-			SELECT DISTINCT cid FROM unnest($1::bigint[]) AS cid
-		),
-		edges AS (
-			SELECT co.parent_id AS container_id, co.scheme, co.item_id
-			FROM catalog_orderings co
-			JOIN target_ids t ON t.cid = co.parent_id
-			JOIN catalog_items ci ON ci.id = co.item_id
-			WHERE ci.deleted_at IS NULL
-			  AND ci.kind IN ('movie', 'episode', 'track', 'other')
-			UNION
-			SELECT co.series_id AS container_id, co.scheme, co.item_id
-			FROM catalog_orderings co
-			JOIN target_ids t ON t.cid = co.series_id
-			JOIN catalog_items ci ON ci.id = co.item_id
-			WHERE ci.deleted_at IS NULL
-			  AND ci.kind IN ('movie', 'episode', 'track', 'other')
-		),
-		agg AS (
-			SELECT
-				e.container_id,
-				e.scheme,
-				COUNT(e.item_id)::integer AS total_count,
-				COALESCE(MAX(COALESCE(ci.parental_rating, 0)), 0)::smallint AS max_parental_rating
-			FROM edges e
-			JOIN catalog_items ci ON ci.id = e.item_id
-			GROUP BY e.container_id, e.scheme
-			ORDER BY e.container_id ASC, e.scheme ASC
-		),
-		prune_empty AS (
-			DELETE FROM container_item_counts cic
-			WHERE cic.container_id = ANY($1::bigint[])
-			  AND NOT EXISTS (
-				  SELECT 1
-				  FROM agg a
-				  WHERE a.container_id = cic.container_id
-				    AND a.scheme = cic.scheme
-			  )
-		)
-		INSERT INTO container_item_counts (container_id, scheme, total_count, max_parental_rating, updated_at)
-		SELECT container_id, scheme, total_count, max_parental_rating, now()
-		FROM agg
-		ON CONFLICT (container_id, scheme) DO UPDATE SET
-			total_count         = EXCLUDED.total_count,
-			max_parental_rating = EXCLUDED.max_parental_rating,
-			updated_at          = now()`,
-		ids,
-	)
-	return err
 }
 
 func refreshUserContainerStateTx(ctx context.Context, tx pgx.Tx, userIDs, itemIDs []int64) error {

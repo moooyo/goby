@@ -601,7 +601,7 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 				BlobKey:    st.BlobKey,
 			}
 			if st.BlobKey != "" {
-				if signedURL, bErr := h.mediaPlane.SignedBlobURL(st.BlobKey, blobClaims, h.ticketTTL); bErr == nil {
+				if signedURL, bErr := h.mediaPlane.SignedSubtitleBlobURL(r.Context(), st.BlobKey, st.IsExternal, blobClaims, h.ticketTTL); bErr == nil {
 					subDTO.URL = signedURL
 				}
 			}
@@ -633,7 +633,7 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 			continue
 		}
 		seenFontBlobs[att.BlobKey] = struct{}{}
-		if signedURL, bErr := h.mediaPlane.SignedBlobURL(att.BlobKey, blobClaims, h.ticketTTL); bErr == nil {
+		if signedURL, bErr := h.mediaPlane.SignedDerivedBlobURL(att.BlobKey, blobClaims, h.ticketTTL); bErr == nil {
 			fontURLs = append(fontURLs, signedURL)
 		}
 	}

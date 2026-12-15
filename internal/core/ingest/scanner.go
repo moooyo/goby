@@ -165,13 +165,6 @@ type ActiveAssetPageRepository interface {
 	LoadActiveAssetsPage(ctx context.Context, libraryID int64, afterRelPath string, limit int) (ActiveAssetPage, error)
 }
 
-// CountRefreshRepository is an optional Repository extension that refreshes
-// library_item_counts and container_item_counts once after scan completion so
-// per-batch ingest transactions never contend on shared count rows.
-type CountRefreshRepository interface {
-	RefreshLibraryCounts(ctx context.Context, libraryID int64) error
-}
-
 // JobSyncAck records that all required background jobs for AssetID at
 // MediaRevision have been durably registered.
 type JobSyncAck struct {
@@ -618,12 +611,6 @@ func (s *Scanner) finalizeScanStatsAndNotify(
 			stats.ItemIDs = append(stats.ItemIDs, id)
 		}
 		slices.Sort(stats.ItemIDs)
-	}
-
-	if stats.Upserted > 0 || stats.Relocated > 0 || stats.MarkedMissing > 0 {
-		if cr, ok := s.repo.(CountRefreshRepository); ok {
-			_ = cr.RefreshLibraryCounts(ctx, libraryID)
-		}
 	}
 
 	if stats.Upserted > 0 || stats.Relocated > 0 || stats.MarkedMissing > 0 {

@@ -246,8 +246,9 @@ func TestEmbyP1ConsumptionGapsAndMaxActiveSessions(t *testing.T) {
 				601: {AssetID: 601, ItemID: 201, LibraryID: 2, RelPath: "track01.flac", FileSize: int64(len(audioBytes)), Container: "flac", ContentType: "audio/flac"},
 			},
 		},
-		Blobs: blobStore,
-		Now:   nowFn,
+		CustomBlobs:  blobStore,
+		DerivedBlobs: blobStore,
+		Now:          nowFn,
 	})
 	if err != nil {
 		t.Fatalf("mediaplane.NewService: %v", err)

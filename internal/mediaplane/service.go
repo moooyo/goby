@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"path"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -215,7 +217,8 @@ type Config struct {
 	Segments                        segcache.Store
 	ImageL2Cache                    segcache.Store // optional dedicated L2 image cache; defaults to an isolated bounded RingStore
 	ImageL2MaxBytes                 int64          // defaults to 64 MiB when ImageL2Cache is nil
-	Blobs                           blob.Store
+	CustomBlobs                     blob.Store     // authoritative custom blobs (artwork and user-uploaded subtitles)
+	DerivedBlobs                    blob.Store     // rebuildable local derivative blobs (extracted subtitles, fonts, PGS, trickplay.bif)
 	SharedFonts                     *SharedFontLibrary // optional read-only operator font directory (GOBY_FONT_DIR)
 	Transcoder                      TranscodeProvider
 	IndexCacheMaxItems              int
@@ -246,7 +249,8 @@ type Service struct {
 	segments            segcache.Store
 	remuxAdmissionLimit int64
 	imageL2             segcache.Store
-	blobs               blob.Store
+	customBlobs         blob.Store
+	derivedBlobs        blob.Store
 	sharedFonts         *SharedFontLibrary
 	transcoder          TranscodeProvider
 	gridMS              int64
@@ -315,7 +319,8 @@ func NewService(cfg Config) (*Service, error) {
 		assets:              cfg.Assets,
 		segments:            segStore,
 		imageL2:             imageL2,
-		blobs:               cfg.Blobs,
+		customBlobs:         cfg.CustomBlobs,
+		derivedBlobs:        cfg.DerivedBlobs,
 		sharedFonts:         cfg.SharedFonts,
 		transcoder:          cfg.Transcoder,
 		gridMS:              gridMS,
@@ -662,4 +667,58 @@ func mapBlobError(err error) error {
 		return fmt.Errorf("%w: %v", ErrInvalidRequest, err)
 	}
 	return err
+}
+
+func sameBlobStore(a, b blob.Store) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	va, vb := reflect.ValueOf(a), reflect.ValueOf(b)
+	if va.Type() != vb.Type() {
+		return false
+	}
+	if va.Kind() == reflect.Pointer {
+		return va.Pointer() == vb.Pointer()
+	}
+	return va.Comparable() && va.Interface() == vb.Interface()
+}
+
+func (s *Service) hasSubtitleBlobStore(isExternal bool) bool {
+	if !isExternal {
+		return s.derivedBlobs != nil
+	}
+	return s.derivedBlobs != nil || s.customBlobs != nil
+}
+
+// openSubtitleBlob routes embedded subtitle reads strictly to s.derivedBlobs,
+// while external subtitles check local s.derivedBlobs (sidecar subtitles) first
+// and fall back to s.customBlobs (user-uploaded curated subtitles) on ErrNotFound.
+func (s *Service) openSubtitleBlob(ctx context.Context, blobKey string, isExternal bool) (io.ReadCloser, int64, error) {
+	if !isExternal {
+		if s.derivedBlobs == nil {
+			return nil, 0, ErrBlobNotFound
+		}
+		rc, size, err := s.derivedBlobs.Get(ctx, blobKey)
+		if err != nil {
+			return nil, 0, mapBlobError(err)
+		}
+		return rc, size, nil
+	}
+	if s.derivedBlobs != nil {
+		rc, size, err := s.derivedBlobs.Get(ctx, blobKey)
+		if err == nil {
+			return rc, size, nil
+		}
+		if !errors.Is(err, blob.ErrNotFound) || s.customBlobs == nil || sameBlobStore(s.derivedBlobs, s.customBlobs) {
+			return nil, 0, mapBlobError(err)
+		}
+	}
+	if s.customBlobs != nil {
+		rc, size, err := s.customBlobs.Get(ctx, blobKey)
+		if err != nil {
+			return nil, 0, mapBlobError(err)
+		}
+		return rc, size, nil
+	}
+	return nil, 0, ErrBlobNotFound
 }

@@ -731,7 +731,7 @@ func TestBlobServingImmutableAnd304NotModified(t *testing.T) {
 
 	svc, err := NewService(Config{
 		Signer: newTestSigner(t),
-		Blobs:  blobStore,
+		CustomBlobs: blobStore,
 	})
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
@@ -1492,6 +1492,178 @@ func TestDemuxWindowReaderBoundedGOPStream(t *testing.T) {
 	cancel()
 	_, _ = io.ReadAll(streamRC)
 	_ = streamRC.Close()
+}
+
+func TestLocalPOSIXBackendSkipsDemuxWindowReaderAndTier3IndexBuild(t *testing.T) {
+	mp4Bytes := buildMultiGOPSyntheticAVMP4(4, 4, 2048, 256)
+	mkvBytes := buildTestMultiTrackMKV(t, 3)
+
+	tmpDir := t.TempDir()
+	moviesDir := filepath.Join(tmpDir, "movies")
+	if err := os.MkdirAll(moviesDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(moviesDir, "4gop.mp4"), mp4Bytes, 0o644); err != nil {
+		t.Fatalf("WriteFile mp4: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(moviesDir, "remux.mkv"), mkvBytes, 0o644); err != nil {
+		t.Fatalf("WriteFile mkv: %v", err)
+	}
+
+	posixBackend, err := storage.NewPOSIXBackend(tmpDir)
+	if err != nil {
+		t.Fatalf("NewPOSIXBackend: %v", err)
+	}
+	defer func() { _ = posixBackend.Close() }()
+
+	memBackend, err := storage.NewMemoryBackendFromMap(map[string][]byte{
+		"movies/4gop.mp4":  mp4Bytes,
+		"movies/remux.mkv": mkvBytes,
+	})
+	if err != nil {
+		t.Fatalf("NewMemoryBackendFromMap: %v", err)
+	}
+	defer func() { _ = memBackend.Close() }()
+
+	makeAssets := func() map[int64]AssetMeta {
+		return map[int64]AssetMeta{
+			801: {
+				AssetID:       801,
+				LibraryID:     1,
+				RelPath:       "movies/4gop.mp4",
+				FileSize:      int64(len(mp4Bytes)),
+				Container:     "mp4",
+				DurationMS:    16_000,
+				MediaRevision: 1,
+				Video:         &VideoTrackMeta{Index: 0, Codec: "h264", Width: 1920, Height: 1080},
+				AudioTracks:   []TrackMeta{{Index: 1, Codec: "aac", Language: "eng", Channels: 2, IsDefault: true}},
+			},
+			802: {
+				AssetID:       802,
+				LibraryID:     1,
+				RelPath:       "movies/remux.mkv",
+				FileSize:      int64(len(mkvBytes)),
+				Container:     "mkv",
+				DurationMS:    12_000,
+				MediaRevision: 1,
+				Video:         &VideoTrackMeta{Index: 0, Codec: "h264", Width: 1920, Height: 1080},
+				AudioTracks: []TrackMeta{
+					{Index: 1, Codec: "aac", Language: "eng", Channels: 2, IsDefault: true},
+					{Index: 2, Codec: "truehd", Language: "eng", Channels: 8},
+				},
+			},
+		}
+	}
+
+	t.Run("POSIX backend never attaches DemuxWindowReader and skips Tier 3 index build", func(t *testing.T) {
+		spy := &countingDirectIndexBuilder{inner: testGoMediaIndexBuilder{}}
+		mockTC := &mockTranscodeProvider{nodeTag: "posix-node"}
+		svc, err := NewService(Config{
+			Signer:       newTestSigner(t),
+			Transcoder:   mockTC,
+			IndexBuilder: spy,
+			Assets:       &mapAssetResolver{assets: makeAssets(), backend: posixBackend},
+		})
+		if err != nil {
+			t.Fatalf("NewService(posix): %v", err)
+		}
+
+		// Tier 3 video transcode on POSIX MP4 and MKV must NOT attach DemuxWindowReader
+		// and must NOT invoke MediaIndexBuilder.
+		for _, assetID := range []int64{801, 802} {
+			claims := ticket.Claims{UserID: 1, SessionID: 1, AssetID: assetID, MediaRevision: 1, AllowTranscode: true}
+			rec := httptest.NewRecorder()
+			if err := svc.ServeTranscodeSegment(context.Background(), rec, httptest.NewRequest(http.MethodGet, "/", nil), claims, assetID, "1080p-8m-h264-aac-111111", 1); err != nil {
+				t.Fatalf("ServeTranscodeSegment(asset=%d): %v", assetID, err)
+			}
+			calls := mockTC.snapshotCalls()
+			last := calls[len(calls)-1]
+			if last.DemuxWindowReader != nil || last.DemuxInputFormat != "" {
+				t.Fatalf("Tier 3 POSIX asset=%d attached DemuxWindowReader=%v fmt=%q, want nil/empty",
+					assetID, last.DemuxWindowReader != nil, last.DemuxInputFormat)
+			}
+		}
+		if got := spy.calls.Load(); got != 0 {
+			t.Fatalf("Tier 3 POSIX transcode invoked MediaIndexBuilder %d times, want 0", got)
+		}
+
+		// Tier 2 hybrid audio on POSIX MP4 and MKV must NOT attach DemuxWindowReader,
+		// while preserving natural-GOP SegmentSchedule alignment.
+		for _, tc := range []struct {
+			assetID int64
+			track   string
+		}{
+			{801, "audio-1"},
+			{802, "audio-2"},
+		} {
+			claims := ticket.Claims{UserID: 1, SessionID: 1, AssetID: tc.assetID, MediaRevision: 1, AllowTranscode: true}
+			rec := httptest.NewRecorder()
+			if err := svc.ServeHybridAudioSegment(context.Background(), rec, httptest.NewRequest(http.MethodGet, "/", nil), claims, tc.assetID, "hybrid-h264-aac-222222", tc.track, 1); err != nil {
+				t.Fatalf("ServeHybridAudioSegment(asset=%d): %v", tc.assetID, err)
+			}
+			calls := mockTC.snapshotCalls()
+			last := calls[len(calls)-1]
+			if last.DemuxWindowReader != nil || last.DemuxInputFormat != "" {
+				t.Fatalf("Tier 2 POSIX asset=%d attached DemuxWindowReader=%v fmt=%q, want nil/empty",
+					tc.assetID, last.DemuxWindowReader != nil, last.DemuxInputFormat)
+			}
+			if len(last.SegmentSchedule) == 0 {
+				t.Fatalf("Tier 2 POSIX asset=%d expected natural-GOP SegmentSchedule to be preserved", tc.assetID)
+			}
+		}
+	})
+
+	t.Run("non-POSIX MemoryBackend still attaches DemuxWindowReader in Tier 2 and Tier 3", func(t *testing.T) {
+		spy := &countingDirectIndexBuilder{inner: testGoMediaIndexBuilder{}}
+		mockTC := &mockTranscodeProvider{nodeTag: "remote-node"}
+		svc, err := NewService(Config{
+			Signer:       newTestSigner(t),
+			Transcoder:   mockTC,
+			IndexBuilder: spy,
+			Assets:       &mapAssetResolver{assets: makeAssets(), backend: memBackend},
+		})
+		if err != nil {
+			t.Fatalf("NewService(mem): %v", err)
+		}
+
+		for _, tc := range []struct {
+			assetID int64
+			track   string
+			wantFmt string
+		}{
+			{801, "audio-1", "mp4"},
+			{802, "audio-2", "matroska"},
+		} {
+			claims := ticket.Claims{UserID: 1, SessionID: 1, AssetID: tc.assetID, MediaRevision: 1, AllowTranscode: true}
+			rec := httptest.NewRecorder()
+			if err := svc.ServeTranscodeSegment(context.Background(), rec, httptest.NewRequest(http.MethodGet, "/", nil), claims, tc.assetID, "1080p-8m-h264-aac-111111", 1); err != nil {
+				t.Fatalf("ServeTranscodeSegment(mem asset=%d): %v", tc.assetID, err)
+			}
+			calls := mockTC.snapshotCalls()
+			last := calls[len(calls)-1]
+			if last.DemuxWindowReader == nil || last.DemuxInputFormat != tc.wantFmt {
+				t.Fatalf("Tier 3 non-POSIX asset=%d got reader=%v fmt=%q, want non-nil/%q",
+					tc.assetID, last.DemuxWindowReader != nil, last.DemuxInputFormat, tc.wantFmt)
+			}
+
+			rec = httptest.NewRecorder()
+			if err := svc.ServeHybridAudioSegment(context.Background(), rec, httptest.NewRequest(http.MethodGet, "/", nil), claims, tc.assetID, "hybrid-h264-aac-222222", tc.track, 1); err != nil {
+				t.Fatalf("ServeHybridAudioSegment(mem asset=%d): %v", tc.assetID, err)
+			}
+			calls = mockTC.snapshotCalls()
+			last = calls[len(calls)-1]
+			if last.DemuxWindowReader == nil || last.DemuxInputFormat != tc.wantFmt {
+				t.Fatalf("Tier 2 non-POSIX asset=%d got reader=%v fmt=%q, want non-nil/%q",
+					tc.assetID, last.DemuxWindowReader != nil, last.DemuxInputFormat, tc.wantFmt)
+			}
+			if len(last.SegmentSchedule) == 0 {
+				t.Fatalf("Tier 2 non-POSIX asset=%d expected SegmentSchedule", tc.assetID)
+			}
+		}
+		if got := spy.calls.Load(); got != 2 {
+			t.Fatalf("non-POSIX transcode invoked MediaIndexBuilder %d times, want 2", got)
+		}
+	})
 }
 
 func buildMultiGOPSyntheticAVMP4Fixture(numGOPs, framesPerGOP, videoPayloadBytes, audioPayloadBytes int) ([]byte, *cmaftest.BuiltIndex) {
@@ -2991,7 +3163,7 @@ func TestServeTrickplayBIF(t *testing.T) {
 	svc, err := NewService(Config{
 		Signer: signer,
 		Assets: resolver,
-		Blobs:  blobs,
+		DerivedBlobs: blobs,
 	})
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
@@ -3055,5 +3227,245 @@ func TestServeTrickplayBIF(t *testing.T) {
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/media/v1/assets/101/trickplay.bif?ticket="+tok102, nil))
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("cross-asset ticket status = %d, want 403", rec.Code)
+	}
+}
+
+type spyBlobStore struct {
+	inner blob.Store
+	reads atomic.Int64
+}
+
+func (s *spyBlobStore) Put(ctx context.Context, r io.Reader) (string, int64, error) {
+	return s.inner.Put(ctx, r)
+}
+
+func (s *spyBlobStore) Get(ctx context.Context, key string) (io.ReadCloser, int64, error) {
+	s.reads.Add(1)
+	return s.inner.Get(ctx, key)
+}
+
+func (s *spyBlobStore) Stat(ctx context.Context, key string) (blob.BlobInfo, error) {
+	s.reads.Add(1)
+	return s.inner.Stat(ctx, key)
+}
+
+func (s *spyBlobStore) Delete(ctx context.Context, key string) error {
+	return s.inner.Delete(ctx, key)
+}
+
+func (s *spyBlobStore) Walk(ctx context.Context, fn func(blob.BlobInfo) error) error {
+	return s.inner.Walk(ctx, fn)
+}
+
+func TestExplicitCustomAndDerivedBlobRouting(t *testing.T) {
+	ctx := context.Background()
+	customStore := &spyBlobStore{inner: blob.NewMemoryStore()}
+	derivedStore := &spyBlobStore{inner: blob.NewMemoryStore()}
+
+	posterBytes := []byte("custom-poster-bytes")
+	posterKey, _, err := customStore.Put(ctx, bytes.NewReader(posterBytes))
+	if err != nil {
+		t.Fatalf("put poster: %v", err)
+	}
+	uploadedSubBytes := []byte("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nCurated upload\n")
+	uploadedSubKey, _, err := customStore.Put(ctx, bytes.NewReader(uploadedSubBytes))
+	if err != nil {
+		t.Fatalf("put uploaded sub: %v", err)
+	}
+
+	embeddedSubBytes := []byte("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nEmbedded derived\n")
+	embeddedSubKey, _, err := derivedStore.Put(ctx, bytes.NewReader(embeddedSubBytes))
+	if err != nil {
+		t.Fatalf("put embedded sub: %v", err)
+	}
+	sidecarSubBytes := []byte("WEBVTT\n\n00:00:02.000 --> 00:00:03.000\nSidecar derived\n")
+	sidecarSubKey, _, err := derivedStore.Put(ctx, bytes.NewReader(sidecarSubBytes))
+	if err != nil {
+		t.Fatalf("put sidecar sub: %v", err)
+	}
+	fontBytes := []byte{0x00, 0x01, 0x00, 0x00, 'f', 'o', 'n', 't'}
+	fontKey, _, err := derivedStore.Put(ctx, bytes.NewReader(fontBytes))
+	if err != nil {
+		t.Fatalf("put font: %v", err)
+	}
+	var bifBuf bytes.Buffer
+	if err := bif.Encode(&bifBuf, 10_000, [][]byte{{0xFF, 0xD8, 0xFF, 0xD9}}); err != nil {
+		t.Fatalf("bif.Encode: %v", err)
+	}
+	bifBytes := bifBuf.Bytes()
+	bifKey, _, err := derivedStore.Put(ctx, bytes.NewReader(bifBytes))
+	if err != nil {
+		t.Fatalf("put bif: %v", err)
+	}
+
+	memBackend, err := storage.NewMemoryBackendFromMap(map[string][]byte{"movie.mp4": []byte("mp4")})
+	if err != nil {
+		t.Fatalf("NewMemoryBackendFromMap: %v", err)
+	}
+	asset := AssetMeta{
+		AssetID:       777,
+		LibraryID:     1,
+		RelPath:       "movie.mp4",
+		Container:     "mp4",
+		DurationMS:    60_000,
+		MediaRevision: 1,
+		Subtitles: []SubtitleMeta{
+			{Index: 2, Codec: "vtt", Language: "en", IsExternal: false, BlobKey: embeddedSubKey},
+			{Index: 3, Codec: "vtt", Language: "en", IsExternal: true, BlobKey: sidecarSubKey},
+			{Index: 4, Codec: "vtt", Language: "fr", IsExternal: true, BlobKey: uploadedSubKey},
+		},
+		Attachments: []AttachmentMeta{
+			{Filename: TrickplayBIFFilename, MimeType: ContentTypeBIF, BlobKey: bifKey},
+			{Filename: "SubFont.ttf", MimeType: "font/ttf", BlobKey: fontKey},
+		},
+	}
+
+	signer := newTestSigner(t)
+	svc, err := NewService(Config{
+		Signer:       signer,
+		Assets:       &mapAssetResolver{assets: map[int64]AssetMeta{777: asset}, backend: memBackend},
+		CustomBlobs:  customStore,
+		DerivedBlobs: derivedStore,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	h := svc.Handler()
+	blobClaims := ticket.BlobClaims{UserID: 1, SessionID: 1}
+	assetTok, _, err := svc.MintAssetTicket(ticket.Claims{UserID: 1, SessionID: 1, AssetID: 777, MediaRevision: 1}, time.Hour)
+	if err != nil {
+		t.Fatalf("MintAssetTicket: %v", err)
+	}
+
+	// 1. Custom blob route reads strictly from CustomBlobs (never touches DerivedBlobs).
+	derivedBefore := derivedStore.reads.Load()
+	posterURL, err := svc.SignedBlobURL(posterKey, blobClaims, time.Hour)
+	if err != nil {
+		t.Fatalf("SignedBlobURL(poster): %v", err)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, posterURL, nil))
+	if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), posterBytes) {
+		t.Fatalf("GET custom poster = (%d, %q), want (200, %q)", rec.Code, rec.Body.Bytes(), posterBytes)
+	}
+	derivedAsCustomURL, err := svc.SignedBlobURL(embeddedSubKey, blobClaims, time.Hour)
+	if err != nil {
+		t.Fatalf("SignedBlobURL(embeddedSub): %v", err)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, derivedAsCustomURL, nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("GET derived key via custom ServeBlob status = %d, want 404", rec.Code)
+	}
+	if delta := derivedStore.reads.Load() - derivedBefore; delta != 0 {
+		t.Fatalf("custom ServeBlob touched derivedStore %d times, want 0", delta)
+	}
+
+	// 2. Derived routes (ServeDerivedBlob, BIF, embedded subtitle VTT, embedded font)
+	//    read strictly from DerivedBlobs (never touch CustomBlobs).
+	customBefore := customStore.reads.Load()
+
+	derivedSubURL, err := svc.SignedSubtitleBlobURL(ctx, embeddedSubKey, false, blobClaims, time.Hour)
+	if err != nil {
+		t.Fatalf("SignedSubtitleBlobURL(embedded): %v", err)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, derivedSubURL, nil))
+	if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), embeddedSubBytes) {
+		t.Fatalf("GET derived embedded sub = (%d, %q)", rec.Code, rec.Body.Bytes())
+	}
+
+	sidecarURL, err := svc.SignedSubtitleBlobURL(ctx, sidecarSubKey, true, blobClaims, time.Hour)
+	if err != nil {
+		t.Fatalf("SignedSubtitleBlobURL(sidecar): %v", err)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, sidecarURL, nil))
+	if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), sidecarSubBytes) {
+		t.Fatalf("GET derived sidecar sub = (%d, %q)", rec.Code, rec.Body.Bytes())
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/media/v1/assets/777/trickplay.bif?ticket="+assetTok, nil))
+	if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), bifBytes) {
+		t.Fatalf("GET trickplay.bif = (%d, len=%d)", rec.Code, rec.Body.Len())
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/media/v1/assets/777/sub/2/sub.vtt?ticket="+assetTok, nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Embedded derived") {
+		t.Fatalf("GET embedded sub.vtt = (%d, %q)", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/media/v1/assets/777/sub/3/sub.vtt?ticket="+assetTok, nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Sidecar derived") {
+		t.Fatalf("GET sidecar sub.vtt = (%d, %q)", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/media/v1/assets/777/sub/2/fonts/"+fontKey+"?ticket="+assetTok, nil))
+	if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), fontBytes) {
+		t.Fatalf("GET embedded font = (%d, %q)", rec.Code, rec.Body.Bytes())
+	}
+
+	if got, err := svc.ReadSubtitleBlob(ctx, embeddedSubKey, false, 1<<20); err != nil || !bytes.Equal(got, embeddedSubBytes) {
+		t.Fatalf("ReadSubtitleBlob(embedded) = (%q, %v)", got, err)
+	}
+	if _, err := svc.ReadSubtitleBlob(ctx, uploadedSubKey, false, 1<<20); !errors.Is(err, ErrBlobNotFound) {
+		t.Fatalf("ReadSubtitleBlob(embedded, customKey) = %v, want ErrBlobNotFound", err)
+	}
+
+	if delta := customStore.reads.Load() - customBefore; delta != 0 {
+		t.Fatalf("derived delivery paths touched customStore %d times, want 0", delta)
+	}
+
+	// 3. External curated subtitle falls back from derivedStore to customStore cleanly.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/media/v1/assets/777/sub/4/sub.vtt?ticket="+assetTok, nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Curated upload") {
+		t.Fatalf("GET uploaded external sub.vtt = (%d, %q)", rec.Code, rec.Body.String())
+	}
+	if got, err := svc.ReadSubtitleBlob(ctx, uploadedSubKey, true, 1<<20); err != nil || !bytes.Equal(got, uploadedSubBytes) {
+		t.Fatalf("ReadSubtitleBlob(external uploaded) = (%q, %v)", got, err)
+	}
+	uploadedURL, err := svc.SignedSubtitleBlobURL(ctx, uploadedSubKey, true, blobClaims, time.Hour)
+	if err != nil {
+		t.Fatalf("SignedSubtitleBlobURL(uploaded): %v", err)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, uploadedURL, nil))
+	if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), uploadedSubBytes) {
+		t.Fatalf("GET uploaded external sub blob = (%d, %q)", rec.Code, rec.Body.Bytes())
+	}
+
+	// 4. Ticket scope isolation between custom raw and derived blob stores.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, posterURL+"&store=derived", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("replaying custom raw ticket with store=derived status = %d, want 401", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, strings.Replace(derivedSubURL, "store=derived&", "", 1), nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("replaying derived ticket on custom route status = %d, want 401", rec.Code)
+	}
+
+	// 5. BurnSubtitleCache routes embedded subtitles & fonts strictly to DerivedBlobs,
+	//    and external curated subtitles to CustomBlobs.
+	adapter := NewTranscodeAdapter(TranscodeAdapterConfig{
+		CustomBlobs:  customStore,
+		DerivedBlobs: derivedStore,
+		BurnSubDir:   t.TempDir(),
+	})
+	customBefore = customStore.reads.Load()
+	if p, err := adapter.MaterializeBurnSubtitle(ctx, asset.Subtitles, 2); err != nil || p == "" {
+		t.Fatalf("MaterializeBurnSubtitle(embedded) = (%q, %v)", p, err)
+	}
+	if delta := customStore.reads.Load() - customBefore; delta != 0 {
+		t.Fatalf("embedded burn subtitle touched customStore %d times, want 0", delta)
+	}
+	if p, err := adapter.MaterializeBurnSubtitle(ctx, asset.Subtitles, 4); err != nil || p == "" {
+		t.Fatalf("MaterializeBurnSubtitle(uploaded external) = (%q, %v)", p, err)
 	}
 }

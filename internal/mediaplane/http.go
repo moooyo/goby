@@ -449,6 +449,16 @@ func (s *Service) handlePGSWindow(w http.ResponseWriter, r *http.Request) {
 
 func (s *Service) handleBlob(w http.ResponseWriter, r *http.Request) {
 	blobKey := r.PathValue("blobKey")
+	if r.URL.Query().Get("store") == "derived" {
+		if _, err := s.AuthorizeBlobRequestScoped(r, blobKey, ticket.BlobScopeDerived); err != nil {
+			writeError(w, err)
+			return
+		}
+		if err := s.ServeDerivedBlob(r.Context(), w, r, blobKey); err != nil {
+			writeError(w, err)
+		}
+		return
+	}
 	if _, err := s.AuthorizeBlobRequestScoped(r, blobKey, ticket.BlobScopeRaw); err != nil {
 		writeError(w, err)
 		return
