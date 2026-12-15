@@ -37,6 +37,7 @@ type mkvMultiAudioIndex struct {
 	video                 *mkvTrackInfo
 	audios                []*mkvTrackInfo
 	subtitles             []SubtitleTrack
+	trackCompression      map[uint64]mkvTrackCompression
 	rawHeader             []byte // EBML Header + unknown-size Segment + Info + Tracks
 	cues                  []MKVCueEntry
 	globalMaxReorderDepth int
@@ -181,8 +182,11 @@ func NewMKVMultiAudioIndex(spec MKVMultiAudioIndexSpec) *MultiAudioIndex {
 		}
 	}
 	subtitleTracks := spec.SubtitleTracks
+	var trackCompression map[uint64]mkvTrackCompression
 	if len(subtitleTracks) == 0 {
 		subtitleTracks = nil
+	} else if len(spec.RawHeader) > 0 {
+		trackCompression = parseMKVAllTrackCompressions(spec.RawHeader)
 	}
 	keyframes := spec.Keyframes
 	if len(keyframes) == 0 {
@@ -208,6 +212,7 @@ func NewMKVMultiAudioIndex(spec MKVMultiAudioIndexSpec) *MultiAudioIndex {
 			video:                 videoInfo,
 			audios:                audioInfos,
 			subtitles:             subtitleTracks,
+			trackCompression:      trackCompression,
 			rawHeader:             spec.RawHeader,
 			cues:                  spec.Cues,
 			globalMaxReorderDepth: spec.GlobalMaxReorderDepth,
@@ -361,35 +366,6 @@ func (idx *MultiAudioIndex) BuildAudioInitSegment(audioPos int) ([]byte, error) 
 		return nil, ErrFallback{Reason: "audio_track_not_cmaf_muxable"}
 	}
 	return BuildAudioOnlyInitSegment(idx.AudioTracks[audioPos].Config)
-}
-
-// ReadVideoSegment extracts and normalizes video-only samples for seg with TrackID = 1.
-func (idx *MultiAudioIndex) ReadVideoSegment(r io.ReaderAt, seg SegmentSpec) (SegmentTrack, error) {
-	return idx.ReadVideoSegmentWithPolicy(r, seg, DefaultCoalescePolicy())
-}
-
-// ReadAudioSegment extracts and normalizes audio-only samples for the audio track
-// at 0-based position audioPos in idx.AudioTracks, with TrackID = 1.
-func (idx *MultiAudioIndex) ReadAudioSegment(r io.ReaderAt, audioPos int, seg SegmentSpec) (SegmentTrack, error) {
-	return idx.ReadAudioSegmentWithPolicy(r, audioPos, seg, DefaultCoalescePolicy())
-}
-
-// ReadTrackSegment extracts and normalizes samples for the single track
-// identified by its 0-based containerTrackIdx, returning a SegmentTrack with
-// TrackID = 1 ready for BuildSingleTrackMediaSegment.
-func (idx *MultiAudioIndex) ReadTrackSegment(r io.ReaderAt, containerTrackIdx int, seg SegmentSpec) (SegmentTrack, error) {
-	if idx == nil || r == nil {
-		return SegmentTrack{}, ErrFallback{Reason: "nil_index_or_reader"}
-	}
-	if idx.VideoTrack != nil && containerTrackIdx == idx.VideoTrackIdx {
-		return idx.ReadVideoSegment(r, seg)
-	}
-	for i, tr := range idx.AudioTracks {
-		if tr.ContainerTrackIndex == containerTrackIdx {
-			return idx.ReadAudioSegment(r, i, seg)
-		}
-	}
-	return SegmentTrack{}, ErrFallback{Reason: "track_not_found"}
 }
 
 // BuildVideoMediaSegment reads and muxes a single video-only media segment (track_ID = 1).

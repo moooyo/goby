@@ -40,12 +40,21 @@ type mkvSegmentScanBounds struct {
 	scanEndOffset      int64
 }
 
+const (
+	// maxMKVRetainedSpanBytes bounds the total bytes of <=8 MiB MKV cluster
+	// spans retained in memory between frame-ref scanning and fragment emission
+	// so single-read clusters avoid a second ReadAt without unbounded heap growth
+	// on long multi-cluster segments.
+	maxMKVRetainedSpanBytes int64 = 16 << 20
+)
+
 type mkvVideoFrameRef struct {
 	off   int64
 	size  int
 	ptsMS int64
 	ptsTS int64
 	isKey bool
+	data  []byte // non-nil when sliced from a retained <=8 MiB cluster span
 }
 
 type mkvAudioFrameRef struct {
@@ -54,6 +63,7 @@ type mkvAudioFrameRef struct {
 	ptsNs int64
 	ptsMS int64
 	durNs int64
+	data  []byte // non-nil when sliced from a retained <=8 MiB cluster span
 }
 
 func resolveMKVSegmentScanBounds(m *mkvMultiAudioIndex, durationMS int64, seg SegmentSpec, hasAudio bool) mkvSegmentScanBounds {
@@ -126,12 +136,16 @@ func scanMKVSegmentFrameRefs(
 	r io.ReaderAt,
 	seg SegmentSpec,
 	video, audio *mkvTrackInfo,
+	retainPayloads bool,
 ) (mkvSegmentScanBounds, []mkvVideoFrameRef, []mkvAudioFrameRef, error) {
 	bounds := resolveMKVSegmentScanBounds(m, durationMS, seg, audio != nil)
 	var (
-		videoRefs  []mkvVideoFrameRef
-		audioRefs  []mkvAudioFrameRef
-		videoState = mkvVideoBeforeStart
+		videoRefs         []mkvVideoFrameRef
+		audioRefs         []mkvAudioFrameRef
+		videoState        = mkvVideoBeforeStart
+		retainedSpanBytes int64
+		cueSpanAccounted  bool
+		cueSpanAllowed    bool
 	)
 	targetTrackNum := uint64(0)
 	if video != nil && audio == nil {
@@ -146,8 +160,21 @@ func scanMKVSegmentFrameRefs(
 			mkvTimeToMS(clusterTS, m.timestampScale) > seg.EndMS+postEndMarginMS
 	}
 	onBlock := func(blk mkvDecodedBlockSpans, clusterTS int64, blockDur uint64, clusterOffset int64, spanBuf []byte, spanStart int64) (bool, error) {
+		allowSpan := func() bool {
+			if !retainPayloads || spanBuf == nil {
+				return false
+			}
+			if !cueSpanAccounted {
+				cueSpanAccounted = true
+				if retainedSpanBytes+int64(len(spanBuf)) <= maxMKVRetainedSpanBytes {
+					retainedSpanBytes += int64(len(spanBuf))
+					cueSpanAllowed = true
+				}
+			}
+			return cueSpanAllowed
+		}
 		if err := collectMKVBlockFrameRefs(
-			r, spanBuf, spanStart, m.timestampScale, video, audio, blk, clusterTS, blockDur, clusterOffset,
+			r, spanBuf, spanStart, allowSpan, m.timestampScale, video, audio, blk, clusterTS, blockDur, clusterOffset,
 			bounds.startClusterOffset, bounds.endClusterOffset, seg, bounds.isLastSeg,
 			&videoState, &videoRefs, &audioRefs,
 		); err != nil {
@@ -171,6 +198,8 @@ func scanMKVSegmentFrameRefs(
 		if spanEnd <= spanStart {
 			continue
 		}
+		cueSpanAccounted = false
+		cueSpanAllowed = false
 		stopped, err := walkMKVClusterSpanRefs(r, spanStart, spanEnd, m.segEndOffset, m.fileSize, targetTrackNum, onClusterTS, onBlock)
 		if err != nil {
 			return bounds, nil, nil, err
@@ -182,94 +211,11 @@ func scanMKVSegmentFrameRefs(
 	return bounds, videoRefs, audioRefs, nil
 }
 
-func readMKVSingleTrackWithPolicy(
-	m *mkvMultiAudioIndex,
-	durationMS int64,
-	r io.ReaderAt,
-	seg SegmentSpec,
-	video, audio *mkvTrackInfo,
-	policy CoalescePolicy,
-) (SegmentTrack, error) {
-	if m == nil || len(m.cues) == 0 {
-		return SegmentTrack{}, ErrFallback{Reason: "mkv_not_indexed"}
-	}
-	bounds, videoRefs, audioRefs, err := scanMKVSegmentFrameRefs(m, durationMS, r, seg, video, audio)
-	if err != nil {
-		return SegmentTrack{}, err
-	}
-	if video != nil {
-		if len(videoRefs) == 0 {
-			return SegmentTrack{}, ErrFallback{Reason: "segment_empty"}
-		}
-		baseDTS, dur, cts, err := computeMKVVideoRefTimings(video, videoRefs, seg, bounds.isLastSeg, m.videoReorderShift)
-		if err != nil {
-			return SegmentTrack{}, err
-		}
-		return readSampleRefs(r, video.cfg, baseDTS, len(videoRefs), policy, func(i int) (int64, int, uint32, int32, bool) {
-			return videoRefs[i].off, videoRefs[i].size, dur[i], cts[i], videoRefs[i].isKey
-		})
-	}
-	if audio != nil {
-		if len(audioRefs) == 0 {
-			return SegmentTrack{}, ErrFallback{Reason: "segment_empty"}
-		}
-		baseDTS, dur := computeMKVAudioRefTimings(audio, audioRefs)
-		return readSampleRefs(r, audio.cfg, baseDTS, len(audioRefs), policy, func(i int) (int64, int, uint32, int32, bool) {
-			return audioRefs[i].off, audioRefs[i].size, dur[i], 0, true
-		})
-	}
-	return SegmentTrack{}, ErrFallback{Reason: "segment_empty"}
-}
-
-func readSampleRefs(
-	r io.ReaderAt,
-	cfg TrackConfig,
-	baseDTS uint64,
-	count int,
-	policy CoalescePolicy,
-	getRef func(i int) (off int64, size int, dur uint32, cts int32, isSync bool),
-) (SegmentTrack, error) {
-	reqs := make([]sampleReadReq, count)
-	for i := range count {
-		off, sz, _, _, _ := getRef(i)
-		reqs[i] = sampleReadReq{
-			trackRole: 0,
-			samplePos: i,
-			offset:    off,
-			size:      sz,
-		}
-	}
-	rawBufs := make([][]byte, count)
-	if err := executeCoalescedReadsWithPolicy(r, reqs, rawBufs, nil, policy); err != nil {
-		return SegmentTrack{}, err
-	}
-	samples := make([]Sample, count)
-	for i, raw := range rawBufs {
-		norm, err := NormalizeSample(cfg, raw)
-		if err != nil {
-			return SegmentTrack{}, err
-		}
-		_, _, dur, cts, isSync := getRef(i)
-		samples[i] = Sample{
-			Data:      norm,
-			Duration:  dur,
-			CTSOffset: cts,
-			IsSync:    isSync,
-		}
-	}
-	return SegmentTrack{
-		TrackID:             1,
-		Codec:               cfg.Codec,
-		Timescale:           cfg.Timescale,
-		BaseMediaDecodeTime: baseDTS,
-		Samples:             samples,
-	}, nil
-}
-
 func collectMKVBlockFrameRefs(
 	r io.ReaderAt,
 	spanBuf []byte,
 	spanStart int64,
+	allowSpan func() bool,
 	timestampScale uint64,
 	video *mkvTrackInfo,
 	audio *mkvTrackInfo,
@@ -311,6 +257,11 @@ func collectMKVBlockFrameRefs(
 				*videoState = mkvVideoDone
 				return nil
 			}
+			var data []byte
+			if allowSpan() {
+				rel := int(sp.off - spanStart)
+				data = spanBuf[rel : rel+sp.size]
+			}
 			ptsNs := baseNs + int64(i)*frameDurNs
 			*videoOut = append(*videoOut, mkvVideoFrameRef{
 				off:   sp.off,
@@ -318,6 +269,7 @@ func collectMKVBlockFrameRefs(
 				ptsMS: nsToMS(ptsNs),
 				ptsTS: RescaleInt64(ptsNs, vTS, 1_000_000_000),
 				isKey: isKey,
+				data:  data,
 			})
 		}
 		return nil
@@ -344,12 +296,18 @@ func collectMKVBlockFrameRefs(
 			}
 			ptsMS := nsToMS(curNs)
 			if ptsMS >= seg.StartMS && (isLastSeg || ptsMS < seg.EndMS) {
+				var data []byte
+				if allowSpan() {
+					rel := int(sp.off - spanStart)
+					data = spanBuf[rel : rel+sp.size]
+				}
 				*audioOut = append(*audioOut, mkvAudioFrameRef{
 					off:   sp.off,
 					size:  sp.size,
 					ptsNs: curNs,
 					ptsMS: ptsMS,
 					durNs: fDurNs,
+					data:  data,
 				})
 			}
 			curNs += fDurNs

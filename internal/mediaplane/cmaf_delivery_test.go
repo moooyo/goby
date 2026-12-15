@@ -3,11 +3,17 @@ package mediaplane
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/moooyo/goby/internal/kernel/cmaf"
+	"github.com/moooyo/goby/internal/kernel/cmaf/cmaftest"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/segcache"
 	"github.com/moooyo/goby/internal/platform/storage"
@@ -366,5 +372,258 @@ func TestSeekByTimeAliasColdPathMarksSeekByTimeAndSharesCacheKey(t *testing.T) {
 				t.Fatalf("warm numbered Cache-Control = %q, want %q", got, cacheControlImmutable)
 			}
 		})
+	}
+}
+
+func TestLocalPOSIXBackendBypassesBlockCacheOnTier1Remux(t *testing.T) {
+	t.Parallel()
+
+	mp4Bytes, mp4Built := buildMultiGOPSyntheticAVMP4Fixture(3, 4, 2048, 256)
+	mkvBytes, mkvBuilt := buildTestMultiTrackMKVFixture(t, 3)
+
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "local.mp4"), mp4Bytes, 0o600); err != nil {
+		t.Fatalf("write local.mp4: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "local.mkv"), mkvBytes, 0o600); err != nil {
+		t.Fatalf("write local.mkv: %v", err)
+	}
+	posix, err := storage.NewPOSIXBackend(root)
+	if err != nil {
+		t.Fatalf("NewPOSIXBackend: %v", err)
+	}
+	defer func() { _ = posix.Close() }()
+
+	ring, err := segcache.NewRingStore(16<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	defer func() { _ = ring.Close() }()
+
+	signer := newTestSigner(t)
+	svc, err := NewService(Config{
+		Signer:              signer,
+		Segments:            ring,
+		BlockCacheBlockSize: 256 << 10,
+		BlockCacheMaxBytes:  8 << 20,
+		IndexBuilder: &staticIndexBuilder{blobs: map[string]*cmaftest.BuiltIndex{
+			"local.mp4": mp4Built,
+			"local.mkv": mkvBuilt,
+		}},
+		Assets: &mapAssetResolver{
+			backend: posix,
+			assets: map[int64]AssetMeta{
+				801: {
+					AssetID: 801, LibraryID: 1, RelPath: "local.mp4", Container: "mp4",
+					FileSize: int64(len(mp4Bytes)), DurationMS: 12_000, MediaRevision: 1,
+					Video:       &VideoTrackMeta{Index: 0, Codec: "h264", Width: 640, Height: 360},
+					AudioTracks: []TrackMeta{{Index: 1, Codec: "aac", Channels: 2, Language: "eng", IsDefault: true}},
+				},
+				802: {
+					AssetID: 802, LibraryID: 1, RelPath: "local.mkv", Container: "mkv",
+					FileSize: int64(len(mkvBytes)), DurationMS: 12_000, MediaRevision: 1,
+					Video:       &VideoTrackMeta{Index: 0, Codec: "h264", Width: 640, Height: 360},
+					AudioTracks: []TrackMeta{{Index: 1, Codec: "aac", Channels: 2, Language: "eng", IsDefault: true}},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer func() { _ = svc.Close() }()
+
+	for _, tc := range []struct {
+		assetID int64
+		path    string
+	}{
+		{801, "/media/v1/assets/801/remux/video/seg/0.m4s"},
+		{801, "/media/v1/assets/801/remux/audio-1/seg/0.m4s"},
+		{802, "/media/v1/assets/802/remux/video/seg/0.m4s"},
+		{802, "/media/v1/assets/802/remux/audio-1/seg/0.m4s"},
+	} {
+		tok := mintRemuxTestTicket(t, signer, tc.assetID, 0, 0)
+		rec := httptest.NewRecorder()
+		svc.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.path+"?ticket="+tok, nil))
+		if rec.Code != http.StatusOK || rec.Body.Len() == 0 {
+			t.Fatalf("GET %s status=%d len=%d body=%q", tc.path, rec.Code, rec.Body.Len(), rec.Body.String())
+		}
+	}
+
+	// Give any hypothetical background prefetch goroutine a chance to run.
+	time.Sleep(20 * time.Millisecond)
+	bcStats := svc.BlockCache().Stats()
+	if bcStats.Entries != 0 || bcStats.Misses != 0 || bcStats.Prefetches != 0 {
+		t.Fatalf("local POSIX Tier-1 remux must bypass BlockReadAheadCache completely, got stats=%+v", bcStats)
+	}
+
+	// Verify non-POSIX (remote/synthetic) backends still populate BlockReadAheadCache.
+	mem, err := storage.NewMemoryBackendFromMap(map[string][]byte{"remote.mkv": mkvBytes})
+	if err != nil {
+		t.Fatalf("NewMemoryBackendFromMap: %v", err)
+	}
+	defer func() { _ = mem.Close() }()
+	remoteSvc, err := NewService(Config{
+		Signer:              signer,
+		BlockCacheBlockSize: 256 << 10,
+		BlockCacheMaxBytes:  8 << 20,
+		IndexBuilder:        &staticIndexBuilder{blobs: map[string]*cmaftest.BuiltIndex{"remote.mkv": mkvBuilt}},
+		Assets: &mapAssetResolver{
+			backend: mem,
+			assets: map[int64]AssetMeta{
+				803: {
+					AssetID: 803, LibraryID: 1, RelPath: "remote.mkv", Container: "mkv",
+					FileSize: int64(len(mkvBytes)), DurationMS: 12_000, MediaRevision: 1,
+					Video:       &VideoTrackMeta{Index: 0, Codec: "h264", Width: 640, Height: 360},
+					AudioTracks: []TrackMeta{{Index: 1, Codec: "aac", Channels: 2, Language: "eng", IsDefault: true}},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewService(remote): %v", err)
+	}
+	defer func() { _ = remoteSvc.Close() }()
+	tok803 := mintRemuxTestTicket(t, signer, 803, 0, 0)
+	recRemote := httptest.NewRecorder()
+	remoteSvc.Handler().ServeHTTP(recRemote, httptest.NewRequest(http.MethodGet, "/media/v1/assets/803/remux/video/seg/0.m4s?ticket="+tok803, nil))
+	if recRemote.Code != http.StatusOK || recRemote.Body.Len() == 0 {
+		t.Fatalf("remote MKV remux status=%d len=%d", recRemote.Code, recRemote.Body.Len())
+	}
+	if remoteSvc.BlockCache().Stats().Entries == 0 {
+		t.Fatalf("expected non-POSIX backend to populate BlockReadAheadCache, got %+v", remoteSvc.BlockCache().Stats())
+	}
+}
+
+func TestStreamDemuxWindowMP4ModesAndMKV(t *testing.T) {
+	t.Parallel()
+
+	mp4Bytes, mp4Built := buildMultiGOPSyntheticAVMP4Fixture(3, 4, 2048, 256)
+	memMP4, err := storage.NewMemoryBackendFromMap(map[string][]byte{"movies/av.mp4": mp4Bytes})
+	if err != nil {
+		t.Fatalf("NewMemoryBackendFromMap: %v", err)
+	}
+	defer func() { _ = memMP4.Close() }()
+
+	idxMP4, err := cmaftest.UnmarshalBuiltIndex(mp4Built)
+	if err != nil {
+		t.Fatalf("UnmarshalBuiltIndex: %v", err)
+	}
+	svc, err := NewService(Config{Signer: newTestSigner(t), BlockCacheMaxBytes: 4 << 20})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer func() { _ = svc.Close() }()
+	cachedMP4 := svc.buildCachedMediaIndex(idxMP4, nil)
+	assetMP4 := AssetMeta{AssetID: 810, RelPath: "movies/av.mp4", Container: "mp4", FileSize: int64(len(mp4Bytes))}
+
+	for _, tc := range []struct {
+		name         string
+		includeVideo bool
+		audioPos     int
+		wantTrackIDs map[uint32]int // trackID -> expected moof count across 2 selected GOPs
+	}{
+		{"video_only", true, -1, map[uint32]int{1: 2}},
+		{"audio_only", false, 0, map[uint32]int{1: 2}},
+		{"video_and_audio", true, 0, map[uint32]int{1: 2, 2: 2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rc, preRoll, err := svc.streamDemuxWindow(context.Background(), assetMP4, memMP4, cachedMP4, tc.includeVideo, tc.audioPos, 0, 8_000)
+			if err != nil {
+				t.Fatalf("streamDemuxWindow(%s): %v", tc.name, err)
+			}
+			raw, readErr := io.ReadAll(rc)
+			_ = rc.Close()
+			if readErr != nil || preRoll != 0 {
+				t.Fatalf("read=%v preRoll=%d", readErr, preRoll)
+			}
+
+			var (
+				sawFtyp, sawMoov bool
+				lastSeq          uint32
+				moofByTrack      = make(map[uint32]int)
+				mdatCount        int
+			)
+			if err := cmaf.WalkMP4Boxes(raw, func(box cmaf.MP4Box) error {
+				switch box.Type {
+				case "ftyp":
+					sawFtyp = true
+				case "moov":
+					sawMoov = true
+				case "moof":
+					return cmaf.WalkMP4Boxes(box.Payload, func(child cmaf.MP4Box) error {
+						switch child.Type {
+						case "mfhd":
+							seq := binary.BigEndian.Uint32(child.Payload[4:8])
+							if seq <= lastSeq {
+								t.Fatalf("%s non-monotonic sequence_number %d after %d", tc.name, seq, lastSeq)
+							}
+							lastSeq = seq
+						case "traf":
+							return cmaf.WalkMP4Boxes(child.Payload, func(tb cmaf.MP4Box) error {
+								if tb.Type == "tfhd" {
+									tid := binary.BigEndian.Uint32(tb.Payload[4:8])
+									moofByTrack[tid]++
+								}
+								return nil
+							})
+						}
+						return nil
+					})
+				case "mdat":
+					if len(box.Payload) == 0 {
+						t.Fatalf("%s empty mdat", tc.name)
+					}
+					mdatCount++
+				}
+				return nil
+			}); err != nil {
+				t.Fatalf("%s WalkMP4Boxes: %v", tc.name, err)
+			}
+			if !sawFtyp || !sawMoov {
+				t.Fatalf("%s missing init boxes: ftyp=%v moov=%v", tc.name, sawFtyp, sawMoov)
+			}
+			totalWantMoofs := 0
+			for tid, want := range tc.wantTrackIDs {
+				if moofByTrack[tid] != want {
+					t.Fatalf("%s track %d moof count = %d, want %d (all=%v)", tc.name, tid, moofByTrack[tid], want, moofByTrack)
+				}
+				totalWantMoofs += want
+			}
+			if mdatCount != totalWantMoofs {
+				t.Fatalf("%s mdat count = %d, want %d", tc.name, mdatCount, totalWantMoofs)
+			}
+		})
+	}
+
+	// Verify MKV raw window also bypasses BlockReadAheadCache for local POSIX backend.
+	mkvBytes, mkvBuilt := buildTestMultiTrackMKVFixture(t, 2)
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "win.mkv"), mkvBytes, 0o600); err != nil {
+		t.Fatalf("write win.mkv: %v", err)
+	}
+	posix, err := storage.NewPOSIXBackend(root)
+	if err != nil {
+		t.Fatalf("NewPOSIXBackend: %v", err)
+	}
+	defer func() { _ = posix.Close() }()
+	idxMKV, err := cmaftest.UnmarshalBuiltIndex(mkvBuilt)
+	if err != nil {
+		t.Fatalf("UnmarshalBuiltIndex(mkv): %v", err)
+	}
+	cachedMKV := svc.buildCachedMediaIndex(idxMKV, nil)
+	rcMKV, _, err := svc.streamMKVRawWindow(context.Background(), AssetMeta{
+		AssetID: 811, RelPath: "win.mkv", Container: "mkv", FileSize: int64(len(mkvBytes)),
+	}, posix, cachedMKV, 0, 4_000, 0)
+	if err != nil {
+		t.Fatalf("streamMKVRawWindow: %v", err)
+	}
+	winBytes, err := io.ReadAll(rcMKV)
+	_ = rcMKV.Close()
+	if err != nil || len(winBytes) < 4 || !bytes.Equal(winBytes[:4], []byte{0x1A, 0x45, 0xDF, 0xA3}) {
+		t.Fatalf("streamMKVRawWindow invalid output: len=%d err=%v", len(winBytes), err)
+	}
+	if svc.BlockCache().Stats().Entries != 0 {
+		t.Fatalf("local POSIX streamMKVRawWindow populated BlockReadAheadCache: %+v", svc.BlockCache().Stats())
 	}
 }

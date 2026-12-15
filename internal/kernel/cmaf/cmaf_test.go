@@ -1233,9 +1233,9 @@ func TestMP4CheckpointsAndCoalesceGapCap(t *testing.T) {
 		t.Fatalf("UnmarshalBuiltIndex: %v", err)
 	}
 
-	fullTrk, err := idx.ReadVideoSegment(r, cmaf.SegmentSpec{StartVideoSample: 0, EndVideoSample: n})
+	fullTrk, err := testReadVideoTrack(idx, r, cmaf.SegmentSpec{StartVideoSample: 0, EndVideoSample: n})
 	if err != nil {
-		t.Fatalf("ReadVideoSegment(full): %v", err)
+		t.Fatalf("testReadVideoTrack(full): %v", err)
 	}
 	if len(fullTrk.Samples) != n {
 		t.Fatalf("full segment sample count = %d, want %d", len(fullTrk.Samples), n)
@@ -1265,9 +1265,9 @@ func TestMP4CheckpointsAndCoalesceGapCap(t *testing.T) {
 		// Spot-check single-sample checkpoint lookups across all 3 checkpoint buckets
 		// (0, 1024, 2048) including exact boundaries and i%137 strides.
 		if i%137 == 0 || i == 1023 || i == 1024 || i == 1025 || i == 2047 || i == 2048 || i == 2049 || i == n-1 {
-			one, err := idx.ReadVideoSegment(r, cmaf.SegmentSpec{StartVideoSample: i, EndVideoSample: i + 1})
+			one, err := testReadVideoTrack(idx, r, cmaf.SegmentSpec{StartVideoSample: i, EndVideoSample: i + 1})
 			if err != nil {
-				t.Fatalf("ReadVideoSegment(%d): %v", i, err)
+				t.Fatalf("testReadVideoTrack(%d): %v", i, err)
 			}
 			if one.BaseMediaDecodeTime != uint64(wantDTS) {
 				t.Fatalf("dtsAt(%d) = %d, want %d", i, one.BaseMediaDecodeTime, wantDTS)
@@ -1280,14 +1280,14 @@ func TestMP4CheckpointsAndCoalesceGapCap(t *testing.T) {
 	}
 	// Verify time-based lookup (sampleAtDTS) across checkpoint boundaries.
 	for _, sampleIdx := range []int{0, 1024, 1500, 2048} {
-		one, err := idx.ReadVideoSegment(r, cmaf.SegmentSpec{StartVideoSample: sampleIdx, EndVideoSample: sampleIdx + 1})
+		one, err := testReadVideoTrack(idx, r, cmaf.SegmentSpec{StartVideoSample: sampleIdx, EndVideoSample: sampleIdx + 1})
 		if err != nil {
-			t.Fatalf("ReadVideoSegment(%d): %v", sampleIdx, err)
+			t.Fatalf("testReadVideoTrack(%d): %v", sampleIdx, err)
 		}
 		startMS := cmaf.RescaleInt64(int64(one.BaseMediaDecodeTime), cmaf.MillisecondsPerSecond, 90000)
-		byTime, err := idx.ReadVideoSegment(r, cmaf.SegmentSpec{StartMS: startMS, EndMS: startMS + 100})
+		byTime, err := testReadVideoTrack(idx, r, cmaf.SegmentSpec{StartMS: startMS, EndMS: startMS + 100})
 		if err != nil {
-			t.Fatalf("ReadVideoSegment(time %dms): %v", startMS, err)
+			t.Fatalf("testReadVideoTrack(time %dms): %v", startMS, err)
 		}
 		if len(byTime.Samples) == 0 || !bytes.Equal(byTime.Samples[0].Data, samples[sampleIdx]) {
 			// Allow 1-sample rounding tolerance when ms -> 90kHz rounds slightly past sampleIdx.
@@ -2469,17 +2469,146 @@ func testIndexTracks(idx *cmaf.MultiAudioIndex) []cmaf.TrackConfig {
 	return tracks
 }
 
+func decodeSingleTrackCMAFBytes(segBytes []byte, codec cmaf.Codec, timescale uint32) (cmaf.SegmentTrack, error) {
+	out := cmaf.SegmentTrack{
+		Codec:     codec,
+		Timescale: timescale,
+	}
+	var (
+		hasBaseDTS bool
+		pending    []cmaf.Sample
+		sizes      []int
+	)
+	err := cmaf.WalkMP4Boxes(segBytes, func(box cmaf.MP4Box) error {
+		switch box.Type {
+		case "moof":
+			pending = pending[:0]
+			sizes = sizes[:0]
+			return cmaf.WalkMP4Boxes(box.Payload, func(child cmaf.MP4Box) error {
+				if child.Type != "traf" {
+					return nil
+				}
+				var (
+					defFlags uint32
+					hasDef   bool
+				)
+				return cmaf.WalkMP4Boxes(child.Payload, func(tb cmaf.MP4Box) error {
+					switch tb.Type {
+					case "tfhd":
+						flags := uint32(tb.Payload[1])<<16 | uint32(tb.Payload[2])<<8 | uint32(tb.Payload[3])
+						out.TrackID = binary.BigEndian.Uint32(tb.Payload[4:8])
+						if flags&tfhdFlagDefaultSampleFlagsPresent != 0 && len(tb.Payload) >= 12 {
+							defFlags = binary.BigEndian.Uint32(tb.Payload[8:12])
+							hasDef = true
+						}
+					case "tfdt":
+						if !hasBaseDTS {
+							if tb.Payload[0] == 1 {
+								out.BaseMediaDecodeTime = binary.BigEndian.Uint64(tb.Payload[4:12])
+							} else {
+								out.BaseMediaDecodeTime = uint64(binary.BigEndian.Uint32(tb.Payload[4:8]))
+							}
+							hasBaseDTS = true
+						}
+					case "trun":
+						ver := tb.Payload[0]
+						flags := uint32(tb.Payload[1])<<16 | uint32(tb.Payload[2])<<8 | uint32(tb.Payload[3])
+						count := int(binary.BigEndian.Uint32(tb.Payload[4:8]))
+						pos := 8
+						if flags&trunFlagDataOffsetPresent != 0 {
+							pos += 4
+						}
+						var firstFlags uint32
+						hasFirstFlags := false
+						if flags&trunFlagFirstSampleFlagsPresent != 0 {
+							firstFlags = binary.BigEndian.Uint32(tb.Payload[pos : pos+4])
+							hasFirstFlags = true
+							pos += 4
+						}
+						for i := range count {
+							var s cmaf.Sample
+							if flags&trunFlagSampleDurationPresent != 0 {
+								s.Duration = binary.BigEndian.Uint32(tb.Payload[pos : pos+4])
+								pos += 4
+							}
+							sz := 0
+							if flags&trunFlagSampleSizePresent != 0 {
+								sz = int(binary.BigEndian.Uint32(tb.Payload[pos : pos+4]))
+								pos += 4
+							}
+							sf := defFlags
+							if i == 0 && hasFirstFlags {
+								sf = firstFlags
+							} else if !hasDef {
+								sf = 0x02000000
+							}
+							if flags&0x000400 != 0 {
+								sf = binary.BigEndian.Uint32(tb.Payload[pos : pos+4])
+								pos += 4
+							}
+							s.IsSync = (sf & 0x00010000) == 0
+							if flags&trunFlagSampleCTOPresent != 0 {
+								if ver == 0 {
+									s.CTSOffset = int32(binary.BigEndian.Uint32(tb.Payload[pos : pos+4]))
+								} else {
+									s.CTSOffset = int32(binary.BigEndian.Uint32(tb.Payload[pos : pos+4]))
+								}
+								pos += 4
+							}
+							pending = append(pending, s)
+							sizes = append(sizes, sz)
+						}
+					}
+					return nil
+				})
+			})
+		case "mdat":
+			off := 0
+			for i, s := range pending {
+				sz := sizes[i]
+				s.Data = append([]byte(nil), box.Payload[off:off+sz]...)
+				off += sz
+				out.Samples = append(out.Samples, s)
+			}
+			pending = pending[:0]
+			sizes = sizes[:0]
+		}
+		return nil
+	})
+	if err != nil {
+		return cmaf.SegmentTrack{}, err
+	}
+	return out, nil
+}
+
+func testReadVideoTrack(idx *cmaf.MultiAudioIndex, r io.ReaderAt, seg cmaf.SegmentSpec) (cmaf.SegmentTrack, error) {
+	segBytes, err := idx.BuildVideoMediaSegment(r, 1, seg)
+	if err != nil {
+		return cmaf.SegmentTrack{}, err
+	}
+	return decodeSingleTrackCMAFBytes(segBytes, idx.VideoTrack.Codec, idx.VideoTrack.Timescale)
+}
+
+func testReadAudioTrack(idx *cmaf.MultiAudioIndex, r io.ReaderAt, audioPos int, seg cmaf.SegmentSpec) (cmaf.SegmentTrack, error) {
+	segBytes, err := idx.BuildAudioMediaSegment(r, audioPos, 1, seg)
+	if err != nil {
+		return cmaf.SegmentTrack{}, err
+	}
+	cfg := idx.AudioTracks[audioPos].Config
+	return decodeSingleTrackCMAFBytes(segBytes, cfg.Codec, cfg.Timescale)
+}
+
 func testReadSegment(idx *cmaf.MultiAudioIndex, r io.ReaderAt, seg cmaf.SegmentSpec) ([]cmaf.SegmentTrack, error) {
 	var out []cmaf.SegmentTrack
 	if idx.VideoTrack != nil {
-		vt, err := idx.ReadVideoSegment(r, seg)
+		vt, err := testReadVideoTrack(idx, r, seg)
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, vt)
 	}
 	if len(idx.AudioTracks) > 0 {
-		at, err := idx.ReadAudioSegment(r, 0, seg)
+		at, err := testReadAudioTrack(idx, r, 0, seg)
 		if err != nil && !errors.Is(err, cmaf.ErrFallback{Reason: "segment_empty"}) {
 			return nil, err
 		}

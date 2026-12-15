@@ -409,92 +409,21 @@ type mkvTrackCompression struct {
 	encrypted      bool
 }
 
-// parseMKVTrackCompression inspects idx.mkv.rawHeader for ContentEncodings on
-// trackNumber so compressed Matroska subtitle tracks (e.g. zlib-compressed
-// S_HDMV/PGS blocks written by mkvmerge/FFmpeg) are decoded transparently.
-func parseMKVTrackCompression(rawHeader []byte, trackNumber uint64) (mkvTrackCompression, error) {
-	pos := 0
-	for pos < len(rawHeader) {
-		elID, elSize, hdrLen, unknown, ok := readEBMLHeader(rawHeader, pos)
-		if !ok {
-			break
-		}
-		if elID == mkvIDSegment {
-			pos += hdrLen
-			continue
-		}
-		if unknown || elSize < 0 {
-			break
-		}
-		bodyStart := pos + hdrLen
-		bodyEnd := bodyStart + int(elSize)
-		if bodyEnd > len(rawHeader) {
-			break
-		}
-		if elID == mkvIDTracks {
-			return parseTracksCompression(rawHeader[bodyStart:bodyEnd], trackNumber)
-		}
-		pos = bodyEnd
-	}
-	return mkvTrackCompression{}, nil
+func (c mkvTrackCompression) active() bool {
+	return c.hasCompression || c.encrypted
 }
 
-func parseTracksCompression(tracksBuf []byte, targetTrack uint64) (mkvTrackCompression, error) {
-	var (
-		result mkvTrackCompression
-		retErr error
-	)
-	walkEBML(tracksBuf, func(id uint32, payload []byte) bool {
-		if id != mkvIDTrackEntry {
-			return true
-		}
-		comp, matched, err := parseTrackEntryCompression(payload, targetTrack)
-		if err != nil {
-			retErr = err
-			return false
-		}
-		if matched {
-			result = comp
-			return false
-		}
-		return true
-	})
-	return result, retErr
-}
-
-func parseTrackEntryCompression(entryBuf []byte, targetTrack uint64) (mkvTrackCompression, bool, error) {
-	var (
-		tNum    uint64
-		encBody []byte
-	)
-	walkEBML(entryBuf, func(id uint32, payload []byte) bool {
-		switch id {
-		case mkvIDTrackNumber:
-			if v, ok := ebmlUint(payload); ok {
-				tNum = v
-			}
-		case mkvIDContentEncodings:
-			encBody = payload
-		}
-		return true
-	})
-	if tNum != targetTrack {
-		return mkvTrackCompression{}, false, nil
-	}
-	if len(encBody) == 0 {
-		return mkvTrackCompression{}, true, nil
-	}
-
-	var (
-		comp   mkvTrackCompression
-		retErr error
-	)
+// parseMKVContentEncodings parses a single Matroska ContentEncodings (0x6D80)
+// payload into its compression/encryption descriptor.
+func parseMKVContentEncodings(encBody []byte) mkvTrackCompression {
+	var comp mkvTrackCompression
 	walkEBML(encBody, func(id uint32, payload []byte) bool {
 		if id != mkvIDContentEncoding {
 			return true
 		}
 		var (
 			encType  uint64
+			sawEnc   bool
 			compBody []byte
 		)
 		walkEBML(payload, func(cid uint32, cp []byte) bool {
@@ -503,14 +432,15 @@ func parseTrackEntryCompression(entryBuf []byte, targetTrack uint64) (mkvTrackCo
 				if v, ok := ebmlUint(cp); ok {
 					encType = v
 				}
+			case mkvIDContentEncryption:
+				sawEnc = true
 			case mkvIDContentCompression:
 				compBody = cp
 			}
 			return true
 		})
-		if encType == 1 {
+		if encType == 1 || sawEnc {
 			comp.encrypted = true
-			retErr = ErrFallback{Reason: "mkv_pgs_encrypted"}
 			return false
 		}
 		if len(compBody) > 0 {
@@ -530,7 +460,66 @@ func parseTrackEntryCompression(entryBuf []byte, targetTrack uint64) (mkvTrackCo
 		}
 		return true
 	})
-	return comp, true, retErr
+	return comp
+}
+
+// parseMKVAllTrackCompressions extracts ContentEncodings descriptors for all
+// tracks from a pre-assembled Matroska rawHeader once at index load time.
+func parseMKVAllTrackCompressions(rawHeader []byte) map[uint64]mkvTrackCompression {
+	pos := 0
+	for pos < len(rawHeader) {
+		elID, elSize, hdrLen, unknown, ok := readEBMLHeader(rawHeader, pos)
+		if !ok {
+			break
+		}
+		if elID == mkvIDSegment {
+			pos += hdrLen
+			continue
+		}
+		if unknown || elSize < 0 {
+			break
+		}
+		bodyStart := pos + hdrLen
+		bodyEnd := bodyStart + int(elSize)
+		if bodyEnd > len(rawHeader) {
+			break
+		}
+		if elID == mkvIDTracks {
+			var out map[uint64]mkvTrackCompression
+			walkEBML(rawHeader[bodyStart:bodyEnd], func(id uint32, payload []byte) bool {
+				if id != mkvIDTrackEntry {
+					return true
+				}
+				var (
+					tNum    uint64
+					encBody []byte
+				)
+				walkEBML(payload, func(cid uint32, cp []byte) bool {
+					switch cid {
+					case mkvIDTrackNumber:
+						if v, ok := ebmlUint(cp); ok {
+							tNum = v
+						}
+					case mkvIDContentEncodings:
+						encBody = cp
+					}
+					return true
+				})
+				if tNum != 0 && len(encBody) > 0 {
+					if comp := parseMKVContentEncodings(encBody); comp.active() {
+						if out == nil {
+							out = make(map[uint64]mkvTrackCompression)
+						}
+						out[tNum] = comp
+					}
+				}
+				return true
+			})
+			return out
+		}
+		pos = bodyEnd
+	}
+	return nil
 }
 
 func decodeMKVPGSFrame(frame []byte, comp mkvTrackCompression) ([]byte, error) {
@@ -594,9 +583,9 @@ func ExtractMKVPGSSubtitleWindow(
 		return nil, ErrFallback{Reason: "mkv_subtitle_not_pgs"}
 	}
 
-	comp, err := parseMKVTrackCompression(m.rawHeader, trackNumber)
-	if err != nil {
-		return nil, err
+	comp := m.trackCompression[trackNumber]
+	if comp.encrypted {
+		return nil, ErrFallback{Reason: "mkv_pgs_encrypted"}
 	}
 
 	startMS = max(int64(0), startMS)

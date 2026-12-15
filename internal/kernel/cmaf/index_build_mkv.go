@@ -19,7 +19,7 @@ func indexMultiAudioMKV(r io.ReaderAt, size int64, videoTrackIdx int, audioTrack
 		return nil, err
 	}
 
-	videoTrack, audioTracks, resolvedAudioIdxs, subtitleTracks, err := parseMKVTracksBoxMulti(meta.tracksPayload, meta.timestampScale, videoTrackIdx, audioTrackIdxs)
+	videoTrack, audioTracks, resolvedAudioIdxs, subtitleTracks, trackCompression, err := parseMKVTracksBoxMulti(meta.tracksPayload, meta.timestampScale, videoTrackIdx, audioTrackIdxs)
 	if err != nil {
 		return nil, err
 	}
@@ -150,6 +150,7 @@ func indexMultiAudioMKV(r io.ReaderAt, size int64, videoTrackIdx int, audioTrack
 			video:                 videoTrack,
 			audios:                audioTracks,
 			subtitles:             subtitleTracks,
+			trackCompression:      trackCompression,
 			rawHeader:             rawHeader,
 			cues:                  cues,
 			globalMaxReorderDepth: globalMaxReorderDepth,
@@ -163,7 +164,7 @@ func parseMKVTracksBoxMulti(
 	timestampScale uint64,
 	videoTrackIdx int,
 	audioTrackIdxs []int,
-) (*mkvTrackInfo, []*mkvTrackInfo, []int, []SubtitleTrack, error) {
+) (*mkvTrackInfo, []*mkvTrackInfo, []int, []SubtitleTrack, map[uint64]mkvTrackCompression, error) {
 	explicitAudio := len(audioTrackIdxs) > 0
 	audioSlotByIdx := make(map[int]int, len(audioTrackIdxs))
 	for slot, idx := range audioTrackIdxs {
@@ -171,12 +172,13 @@ func parseMKVTracksBoxMulti(
 	}
 
 	var (
-		entryIdx       int
-		videoTrack     *mkvTrackInfo
-		audioTracks    []*mkvTrackInfo
-		resolvedIdxs   []int
-		subtitleTracks []SubtitleTrack
-		parseErr       error
+		entryIdx         int
+		videoTrack       *mkvTrackInfo
+		audioTracks      []*mkvTrackInfo
+		resolvedIdxs     []int
+		subtitleTracks   []SubtitleTrack
+		trackCompression map[uint64]mkvTrackCompression
+		parseErr         error
 	)
 	if explicitAudio {
 		audioTracks = make([]*mkvTrackInfo, len(audioTrackIdxs))
@@ -190,8 +192,14 @@ func parseMKVTracksBoxMulti(
 		curIdx := entryIdx
 		entryIdx++
 
-		if sub, isSub := parseMKVSubtitleTrackEntry(payload, curIdx); isSub {
+		if sub, comp, isSub := parseMKVSubtitleTrackEntry(payload, curIdx); isSub {
 			subtitleTracks = append(subtitleTracks, sub)
+			if comp.active() {
+				if trackCompression == nil {
+					trackCompression = make(map[uint64]mkvTrackCompression)
+				}
+				trackCompression[sub.TrackNumber] = comp
+			}
 			if curIdx == videoTrackIdx {
 				parseErr = ErrFallback{Reason: "video_track_not_found"}
 				return false
@@ -240,20 +248,20 @@ func parseMKVTracksBoxMulti(
 		return true
 	})
 	if parseErr != nil {
-		return nil, nil, nil, nil, parseErr
+		return nil, nil, nil, nil, nil, parseErr
 	}
 	if !ok {
-		return nil, nil, nil, nil, ErrFallback{Reason: "mkv_invalid_tracks"}
+		return nil, nil, nil, nil, nil, ErrFallback{Reason: "mkv_invalid_tracks"}
 	}
 	if videoTrackIdx >= 0 && videoTrack == nil {
-		return nil, nil, nil, nil, ErrFallback{Reason: "video_track_not_found"}
+		return nil, nil, nil, nil, nil, ErrFallback{Reason: "video_track_not_found"}
 	}
 	for _, a := range audioTracks {
 		if a == nil {
-			return nil, nil, nil, nil, ErrFallback{Reason: "audio_track_not_found"}
+			return nil, nil, nil, nil, nil, ErrFallback{Reason: "audio_track_not_found"}
 		}
 	}
-	return videoTrack, audioTracks, resolvedIdxs, subtitleTracks, nil
+	return videoTrack, audioTracks, resolvedIdxs, subtitleTracks, trackCompression, nil
 }
 
 type mkvContainerMeta struct {
@@ -940,7 +948,7 @@ func mapMKVNonCMAFAudioCodec(codecID string) Codec {
 	}
 }
 
-func parseMKVSubtitleTrackEntry(data []byte, containerIdx int) (SubtitleTrack, bool) {
+func parseMKVSubtitleTrackEntry(data []byte, containerIdx int) (SubtitleTrack, mkvTrackCompression, bool) {
 	var (
 		trackNumber  uint64
 		trackType    uint64
@@ -950,6 +958,7 @@ func parseMKVSubtitleTrackEntry(data []byte, containerIdx int) (SubtitleTrack, b
 		langBCP47    string
 		codecID      string
 		codecPrivate []byte
+		encBody      []byte
 		isDefault    bool
 		isForced     bool
 	)
@@ -977,6 +986,8 @@ func parseMKVSubtitleTrackEntry(data []byte, containerIdx int) (SubtitleTrack, b
 			codecID = strings.TrimRight(string(payload), "\x00")
 		case mkvIDCodecPrivate:
 			codecPrivate = append([]byte(nil), payload...)
+		case mkvIDContentEncodings:
+			encBody = payload
 		case mkvIDFlagDefault:
 			if v, ok := ebmlUint(payload); ok {
 				isDefault = v != 0
@@ -989,7 +1000,11 @@ func parseMKVSubtitleTrackEntry(data []byte, containerIdx int) (SubtitleTrack, b
 		return true
 	})
 	if !ok || trackType != 17 || trackNumber == 0 || codecID == "" {
-		return SubtitleTrack{}, false
+		return SubtitleTrack{}, mkvTrackCompression{}, false
+	}
+	var comp mkvTrackCompression
+	if len(encBody) > 0 {
+		comp = parseMKVContentEncodings(encBody)
 	}
 	return SubtitleTrack{
 		ContainerTrackIndex: containerIdx,
@@ -1001,7 +1016,7 @@ func parseMKVSubtitleTrackEntry(data []byte, containerIdx int) (SubtitleTrack, b
 		DefaultDurationNs:   defaultDurNs,
 		IsDefault:           isDefault,
 		IsForced:            isForced,
-	}, true
+	}, comp, true
 }
 
 func classifyMKVContentEncodings(data []byte) string {
