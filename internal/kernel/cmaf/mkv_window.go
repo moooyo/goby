@@ -14,20 +14,10 @@ import (
 const (
 	defaultSubtitleCueDurationMS int64 = 2_000
 	mkvWindowCopyChunkBytes      int64 = 256 << 10
-	maxMKVPGSFrameBytes          int64 = 4 << 20 // 4 MiB decompressed single-block cap
+	maxMKVPGSFrameBytes          int64 = 4 << 20  // 4 MiB decompressed single-block cap
 	maxMKVPGSWindowBytes         int   = 16 << 20 // 16 MiB cap for one 60s window
 	mkvPGSTailMarginMS           int64 = 2_000
 	mkvPGSExtraLeadingCues             = 3
-
-	mkvIDSegment             uint32 = 0x18538067
-	mkvIDTrackEntry          uint32 = 0xAE
-	mkvIDTrackNumber         uint32 = 0xD7
-	mkvIDContentEncodings    uint32 = 0x6D80
-	mkvIDContentEncoding     uint32 = 0x6240
-	mkvIDContentEncodingType uint32 = 0x5033
-	mkvIDContentCompression  uint32 = 0x5034
-	mkvIDContentCompAlgo     uint32 = 0x4254
-	mkvIDContentCompSettings uint32 = 0x4255
 )
 
 // MKVWindowSpan describes the cue-aligned raw Matroska Cluster range covering
@@ -246,6 +236,49 @@ func streamRawMKVClusters(ctx context.Context, r io.ReaderAt, spanStart, spanEnd
 	return nil
 }
 
+func findMKVSubtitleTrack(r io.ReaderAt, idx *MultiAudioIndex, trackNumber uint64) (*mkvMultiAudioIndex, SubtitleTrack, error) {
+	if r == nil || idx == nil || idx.Container != "mkv" || idx.mkv == nil {
+		return nil, SubtitleTrack{}, ErrFallback{Reason: "mkv_not_indexed"}
+	}
+	if len(idx.mkv.cues) == 0 {
+		return nil, SubtitleTrack{}, ErrFallback{Reason: "mkv_no_cues"}
+	}
+	for _, st := range idx.SubtitleTracks {
+		if st.TrackNumber == trackNumber {
+			return idx.mkv, st, nil
+		}
+	}
+	return nil, SubtitleTrack{}, ErrFallback{Reason: "mkv_subtitle_track_not_found"}
+}
+
+func walkMKVCueSpans(
+	r io.ReaderAt,
+	m *mkvMultiAudioIndex,
+	startCue, endCue int,
+	targetTrackNum uint64,
+	onClusterTS func(clusterTS int64) bool,
+	onBlock func(blk MKVDecodedBlock, clusterTS int64, blockDur uint64, clusterOffset int64) bool,
+) error {
+	for cueIdx := startCue; cueIdx < endCue; cueIdx++ {
+		spanStart := m.cues[cueIdx].clusterOffset
+		spanEnd := m.segEndOffset
+		if cueIdx+1 < len(m.cues) && m.cues[cueIdx+1].clusterOffset > spanStart {
+			spanEnd = m.cues[cueIdx+1].clusterOffset
+		}
+		if spanEnd <= spanStart {
+			continue
+		}
+		stopped, err := walkMKVClusterSpanForTrack(r, spanStart, spanEnd, m.segEndOffset, targetTrackNum, onClusterTS, onBlock)
+		if err != nil {
+			return err
+		}
+		if stopped {
+			break
+		}
+	}
+	return nil
+}
+
 // ExtractMKVTextSubtitles extracts decoded text subtitle cues for trackNumber
 // directly from Matroska clusters covering [startMS, endMS) without spawning
 // FFmpeg. Passing startMS <= 0 and endMS <= 0 extracts all cues in the file.
@@ -257,27 +290,9 @@ func ExtractMKVTextSubtitles(
 	trackNumber uint64,
 	startMS, endMS int64,
 ) ([]SubtitleCue, error) {
-	if r == nil || idx == nil || idx.Container != "mkv" || idx.mkv == nil {
-		return nil, ErrFallback{Reason: "mkv_not_indexed"}
-	}
-	m := idx.mkv
-	if len(m.cues) == 0 {
-		return nil, ErrFallback{Reason: "mkv_no_cues"}
-	}
-
-	var (
-		subTrack SubtitleTrack
-		found    bool
-	)
-	for _, st := range idx.SubtitleTracks {
-		if st.TrackNumber == trackNumber {
-			subTrack = st
-			found = true
-			break
-		}
-	}
-	if !found {
-		return nil, ErrFallback{Reason: "mkv_subtitle_track_not_found"}
+	m, subTrack, err := findMKVSubtitleTrack(r, idx, trackNumber)
+	if err != nil {
+		return nil, err
 	}
 	if !subTrack.IsText() {
 		return nil, ErrFallback{Reason: "mkv_subtitle_not_text"}
@@ -315,15 +330,12 @@ func ExtractMKVTextSubtitles(
 	}
 	var rawCues []rawSubCue
 
-	addBlock := func(blk MKVDecodedBlock, clusterTS int64, blockDur uint64) {
-		if blk.TrackNumber != trackNumber {
-			return
-		}
+	onClusterTS := func(clusterTS int64) bool {
+		return endMS > 0 && mkvTimeToMS(clusterTS, m.timestampScale) >= endMS
+	}
+	onBlock := func(blk MKVDecodedBlock, clusterTS int64, blockDur uint64, _ int64) bool {
 		baseNs := (clusterTS + int64(blk.RelativeTS)) * int64(m.timestampScale)
-		cueStartMS := nsToMS(baseNs)
-		if cueStartMS < 0 {
-			cueStartMS = 0
-		}
+		cueStartMS := max(int64(0), nsToMS(baseNs))
 
 		var durMS int64
 		hasDur := false
@@ -336,9 +348,7 @@ func ExtractMKVTextSubtitles(
 		} else {
 			durMS = defaultSubtitleCueDurationMS
 		}
-		if durMS < 0 {
-			durMS = 0
-		}
+		durMS = max(int64(0), durMS)
 
 		for _, frame := range blk.Frames {
 			text := strings.TrimRight(string(bytes.TrimRight(frame, "\x00")), "\r\n")
@@ -352,32 +362,11 @@ func ExtractMKVTextSubtitles(
 				text:    text,
 			})
 		}
-	}
-
-	onClusterTS := func(clusterTS int64) bool {
-		return endMS > 0 && mkvTimeToMS(clusterTS, m.timestampScale) >= endMS
-	}
-	onBlock := func(blk MKVDecodedBlock, clusterTS int64, blockDur uint64, _ int64) bool {
-		addBlock(blk, clusterTS, blockDur)
 		return false
 	}
 
-	for cueIdx := startCue; cueIdx < endCue; cueIdx++ {
-		spanStart := m.cues[cueIdx].clusterOffset
-		spanEnd := m.segEndOffset
-		if cueIdx+1 < len(m.cues) && m.cues[cueIdx+1].clusterOffset > spanStart {
-			spanEnd = m.cues[cueIdx+1].clusterOffset
-		}
-		if spanEnd <= spanStart {
-			continue
-		}
-		stopped, err := walkMKVClusterSpan(r, spanStart, spanEnd, m.segEndOffset, onClusterTS, onBlock)
-		if err != nil {
-			return nil, err
-		}
-		if stopped {
-			break
-		}
+	if err := walkMKVCueSpans(r, m, startCue, endCue, trackNumber, onClusterTS, onBlock); err != nil {
+		return nil, err
 	}
 
 	sort.SliceStable(rawCues, func(i, j int) bool {
@@ -420,14 +409,6 @@ type mkvTrackCompression struct {
 	encrypted      bool
 }
 
-func readEBMLUint(buf []byte) uint64 {
-	var v uint64
-	for _, b := range buf {
-		v = (v << 8) | uint64(b)
-	}
-	return v
-}
-
 // parseMKVTrackCompression inspects idx.mkv.rawHeader for ContentEncodings on
 // trackNumber so compressed Matroska subtitle tracks (e.g. zlib-compressed
 // S_HDMV/PGS blocks written by mkvmerge/FFmpeg) are decoded transparently.
@@ -459,29 +440,26 @@ func parseMKVTrackCompression(rawHeader []byte, trackNumber uint64) (mkvTrackCom
 }
 
 func parseTracksCompression(tracksBuf []byte, targetTrack uint64) (mkvTrackCompression, error) {
-	pos := 0
-	for pos < len(tracksBuf) {
-		elID, elSize, hdrLen, unknown, ok := readEBMLHeader(tracksBuf, pos)
-		if !ok || unknown || elSize < 0 {
-			break
+	var (
+		result mkvTrackCompression
+		retErr error
+	)
+	walkEBML(tracksBuf, func(id uint32, payload []byte) bool {
+		if id != mkvIDTrackEntry {
+			return true
 		}
-		bodyStart := pos + hdrLen
-		bodyEnd := bodyStart + int(elSize)
-		if bodyEnd > len(tracksBuf) {
-			break
+		comp, matched, err := parseTrackEntryCompression(payload, targetTrack)
+		if err != nil {
+			retErr = err
+			return false
 		}
-		if elID == mkvIDTrackEntry {
-			comp, matched, err := parseTrackEntryCompression(tracksBuf[bodyStart:bodyEnd], targetTrack)
-			if err != nil {
-				return mkvTrackCompression{}, err
-			}
-			if matched {
-				return comp, nil
-			}
+		if matched {
+			result = comp
+			return false
 		}
-		pos = bodyEnd
-	}
-	return mkvTrackCompression{}, nil
+		return true
+	})
+	return result, retErr
 }
 
 func parseTrackEntryCompression(entryBuf []byte, targetTrack uint64) (mkvTrackCompression, bool, error) {
@@ -489,25 +467,17 @@ func parseTrackEntryCompression(entryBuf []byte, targetTrack uint64) (mkvTrackCo
 		tNum    uint64
 		encBody []byte
 	)
-	pos := 0
-	for pos < len(entryBuf) {
-		elID, elSize, hdrLen, unknown, ok := readEBMLHeader(entryBuf, pos)
-		if !ok || unknown || elSize < 0 {
-			break
-		}
-		bodyStart := pos + hdrLen
-		bodyEnd := bodyStart + int(elSize)
-		if bodyEnd > len(entryBuf) {
-			break
-		}
-		switch elID {
+	walkEBML(entryBuf, func(id uint32, payload []byte) bool {
+		switch id {
 		case mkvIDTrackNumber:
-			tNum = readEBMLUint(entryBuf[bodyStart:bodyEnd])
+			if v, ok := ebmlUint(payload); ok {
+				tNum = v
+			}
 		case mkvIDContentEncodings:
-			encBody = entryBuf[bodyStart:bodyEnd]
+			encBody = payload
 		}
-		pos = bodyEnd
-	}
+		return true
+	})
 	if tNum != targetTrack {
 		return mkvTrackCompression{}, false, nil
 	}
@@ -515,73 +485,52 @@ func parseTrackEntryCompression(entryBuf []byte, targetTrack uint64) (mkvTrackCo
 		return mkvTrackCompression{}, true, nil
 	}
 
-	var comp mkvTrackCompression
-	ep := 0
-	for ep < len(encBody) {
-		elID, elSize, hdrLen, unknown, ok := readEBMLHeader(encBody, ep)
-		if !ok || unknown || elSize < 0 {
-			break
+	var (
+		comp   mkvTrackCompression
+		retErr error
+	)
+	walkEBML(encBody, func(id uint32, payload []byte) bool {
+		if id != mkvIDContentEncoding {
+			return true
 		}
-		bodyStart := ep + hdrLen
-		bodyEnd := bodyStart + int(elSize)
-		if bodyEnd > len(encBody) {
-			break
+		var (
+			encType  uint64
+			compBody []byte
+		)
+		walkEBML(payload, func(cid uint32, cp []byte) bool {
+			switch cid {
+			case mkvIDContentEncodingType:
+				if v, ok := ebmlUint(cp); ok {
+					encType = v
+				}
+			case mkvIDContentCompression:
+				compBody = cp
+			}
+			return true
+		})
+		if encType == 1 {
+			comp.encrypted = true
+			retErr = ErrFallback{Reason: "mkv_pgs_encrypted"}
+			return false
 		}
-		if elID == mkvIDContentEncoding {
-			var (
-				encType  uint64
-				compBody []byte
-			)
-			cp := bodyStart
-			for cp < bodyEnd {
-				cid, csz, chl, cunk, cok := readEBMLHeader(encBody, cp)
-				if !cok || cunk || csz < 0 {
-					break
-				}
-				cs := cp + chl
-				ce := cs + int(csz)
-				if ce > bodyEnd {
-					break
-				}
-				switch cid {
-				case mkvIDContentEncodingType:
-					encType = readEBMLUint(encBody[cs:ce])
-				case mkvIDContentCompression:
-					compBody = encBody[cs:ce]
-				}
-				cp = ce
-			}
-			if encType == 1 {
-				comp.encrypted = true
-				return comp, true, ErrFallback{Reason: "mkv_pgs_encrypted"}
-			}
-			if len(compBody) > 0 {
-				comp.hasCompression = true
-				comp.algo = 0 // RFC 9559 default ContentCompAlgo = 0 (zlib)
-				pp := 0
-				for pp < len(compBody) {
-					pid, psz, phl, punk, pok := readEBMLHeader(compBody, pp)
-					if !pok || punk || psz < 0 {
-						break
+		if len(compBody) > 0 {
+			comp.hasCompression = true
+			comp.algo = 0 // RFC 9559 default ContentCompAlgo = 0 (zlib)
+			walkEBML(compBody, func(pid uint32, pp []byte) bool {
+				switch pid {
+				case mkvIDContentCompAlgo:
+					if v, ok := ebmlUint(pp); ok {
+						comp.algo = v
 					}
-					ps := pp + phl
-					pe := ps + int(psz)
-					if pe > len(compBody) {
-						break
-					}
-					switch pid {
-					case mkvIDContentCompAlgo:
-						comp.algo = readEBMLUint(compBody[ps:pe])
-					case mkvIDContentCompSettings:
-						comp.settings = append([]byte(nil), compBody[ps:pe]...)
-					}
-					pp = pe
+				case mkvIDContentCompSettings:
+					comp.settings = append([]byte(nil), pp...)
 				}
-			}
+				return true
+			})
 		}
-		ep = bodyEnd
-	}
-	return comp, true, nil
+		return true
+	})
+	return comp, true, retErr
 }
 
 func decodeMKVPGSFrame(frame []byte, comp mkvTrackCompression) ([]byte, error) {
@@ -637,27 +586,9 @@ func ExtractMKVPGSSubtitleWindow(
 	trackNumber uint64,
 	startMS, endMS int64,
 ) ([]byte, error) {
-	if r == nil || idx == nil || idx.Container != "mkv" || idx.mkv == nil {
-		return nil, ErrFallback{Reason: "mkv_not_indexed"}
-	}
-	m := idx.mkv
-	if len(m.cues) == 0 {
-		return nil, ErrFallback{Reason: "mkv_no_cues"}
-	}
-
-	var (
-		subTrack SubtitleTrack
-		found    bool
-	)
-	for _, st := range idx.SubtitleTracks {
-		if st.TrackNumber == trackNumber {
-			subTrack = st
-			found = true
-			break
-		}
-	}
-	if !found {
-		return nil, ErrFallback{Reason: "mkv_subtitle_track_not_found"}
+	m, subTrack, err := findMKVSubtitleTrack(r, idx, trackNumber)
+	if err != nil {
+		return nil, err
 	}
 	if subTrack.NormalizedCodec() != "pgs" {
 		return nil, ErrFallback{Reason: "mkv_subtitle_not_pgs"}
@@ -784,25 +715,11 @@ func ExtractMKVPGSSubtitleWindow(
 		return false
 	}
 
-	for cueIdx := span.StartCue; cueIdx < span.EndCue; cueIdx++ {
-		spanStart := m.cues[cueIdx].clusterOffset
-		spanEnd := m.segEndOffset
-		if cueIdx+1 < len(m.cues) && m.cues[cueIdx+1].clusterOffset > spanStart {
-			spanEnd = m.cues[cueIdx+1].clusterOffset
-		}
-		if spanEnd <= spanStart {
-			continue
-		}
-		stopped, err := walkMKVClusterSpan(r, spanStart, spanEnd, m.segEndOffset, onClusterTS, onBlock)
-		if err != nil {
-			return nil, err
-		}
-		if walkErr != nil {
-			return nil, walkErr
-		}
-		if stopped {
-			break
-		}
+	if err := walkMKVCueSpans(r, m, span.StartCue, span.EndCue, trackNumber, onClusterTS, onBlock); err != nil {
+		return nil, err
+	}
+	if walkErr != nil {
+		return nil, walkErr
 	}
 
 	if dsStart >= 0 && dsStart < len(supBuf) {
@@ -1025,31 +942,20 @@ func extractMKVASSTextForPlain(block string) string {
 	return strings.TrimSpace(out.String())
 }
 
-func formatVTTTime(ms int64) string {
-	if ms < 0 {
-		ms = 0
-	}
+func formatSubTime(ms int64, sep byte) string {
+	ms = max(int64(0), ms)
 	h := ms / 3_600_000
 	ms %= 3_600_000
 	m := ms / 60_000
 	ms %= 60_000
 	s := ms / 1_000
 	rem := ms % 1_000
-	return fmt.Sprintf("%02d:%02d:%02d.%03d", h, m, s, rem)
+	return fmt.Sprintf("%02d:%02d:%02d%c%03d", h, m, s, sep, rem)
 }
 
-func formatSRTTime(ms int64) string {
-	if ms < 0 {
-		ms = 0
-	}
-	h := ms / 3_600_000
-	ms %= 3_600_000
-	m := ms / 60_000
-	ms %= 60_000
-	s := ms / 1_000
-	rem := ms % 1_000
-	return fmt.Sprintf("%02d:%02d:%02d,%03d", h, m, s, rem)
-}
+func formatVTTTime(ms int64) string { return formatSubTime(ms, '.') }
+
+func formatSRTTime(ms int64) string { return formatSubTime(ms, ',') }
 
 func formatASSTime(ms int64) string {
 	if ms < 0 {

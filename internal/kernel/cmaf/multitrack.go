@@ -168,42 +168,13 @@ func (idx *MultiAudioIndex) BuildAudioInitSegment(audioPos int) ([]byte, error) 
 
 // ReadVideoSegment extracts and normalizes video-only samples for seg with TrackID = 1.
 func (idx *MultiAudioIndex) ReadVideoSegment(r io.ReaderAt, seg SegmentSpec) (SegmentTrack, error) {
-	if idx == nil || r == nil {
-		return SegmentTrack{}, ErrFallback{Reason: "nil_index_or_reader"}
-	}
-	if idx.VideoTrack == nil {
-		return SegmentTrack{}, ErrFallback{Reason: "video_track_not_found"}
-	}
-	switch idx.Container {
-	case "mp4":
-		return idx.readMP4VideoSegment(r, seg)
-	case "mkv":
-		return idx.readMKVVideoSegment(r, seg)
-	default:
-		return SegmentTrack{}, ErrFallback{Reason: "unknown_container"}
-	}
+	return idx.ReadVideoSegmentWithPolicy(r, seg, DefaultCoalescePolicy())
 }
 
 // ReadAudioSegment extracts and normalizes audio-only samples for the audio track
 // at 0-based position audioPos in idx.AudioTracks, with TrackID = 1.
 func (idx *MultiAudioIndex) ReadAudioSegment(r io.ReaderAt, audioPos int, seg SegmentSpec) (SegmentTrack, error) {
-	if idx == nil || r == nil {
-		return SegmentTrack{}, ErrFallback{Reason: "nil_index_or_reader"}
-	}
-	if audioPos < 0 || audioPos >= len(idx.AudioTracks) {
-		return SegmentTrack{}, ErrFallback{Reason: "audio_track_not_found"}
-	}
-	if !idx.AudioTracks[audioPos].CMAFMuxable {
-		return SegmentTrack{}, ErrFallback{Reason: "audio_track_not_cmaf_muxable"}
-	}
-	switch idx.Container {
-	case "mp4":
-		return idx.readMP4AudioSegment(r, audioPos, seg)
-	case "mkv":
-		return idx.readMKVAudioSegment(r, audioPos, seg)
-	default:
-		return SegmentTrack{}, ErrFallback{Reason: "unknown_container"}
-	}
+	return idx.ReadAudioSegmentWithPolicy(r, audioPos, seg, DefaultCoalescePolicy())
 }
 
 // ReadTrackSegment extracts and normalizes samples for the single track
@@ -233,109 +204,6 @@ func (idx *MultiAudioIndex) BuildVideoMediaSegment(r io.ReaderAt, seq uint32, se
 // for the audio track at 0-based position audioPos within idx.AudioTracks.
 func (idx *MultiAudioIndex) BuildAudioMediaSegment(r io.ReaderAt, audioPos int, seq uint32, seg SegmentSpec) ([]byte, error) {
 	return idx.BuildAudioMediaSegmentWithPolicy(r, audioPos, seq, seg, DefaultCoalescePolicy())
-}
-
-func (idx *MultiAudioIndex) readMP4VideoSegment(r io.ReaderAt, seg SegmentSpec) (SegmentTrack, error) {
-	m := idx.mp4
-	if m == nil || m.video == nil {
-		return SegmentTrack{}, ErrFallback{Reason: "mp4_not_indexed"}
-	}
-	vStart, vEnd := selectMP4VideoRange(m.video, seg)
-	vCount := vEnd - vStart
-	if vCount <= 0 {
-		return SegmentTrack{}, ErrFallback{Reason: "segment_empty"}
-	}
-	reqs, err := m.video.appendReadReqs(make([]sampleReadReq, 0, vCount), 0, vStart, vEnd, m.fileSize)
-	if err != nil {
-		return SegmentTrack{}, err
-	}
-	videoBufs := make([][]byte, vCount)
-	if err := executeCoalescedReads(r, reqs, videoBufs, nil); err != nil {
-		return SegmentTrack{}, err
-	}
-	return buildMP4SegmentTrack(m.video, 1, vStart, videoBufs, false)
-}
-
-func (idx *MultiAudioIndex) readMP4AudioSegment(r io.ReaderAt, audioPos int, seg SegmentSpec) (SegmentTrack, error) {
-	m := idx.mp4
-	if m == nil || audioPos < 0 || audioPos >= len(m.audios) || m.audios[audioPos] == nil {
-		return SegmentTrack{}, ErrFallback{Reason: "mp4_not_indexed"}
-	}
-	audio := m.audios[audioPos]
-	_, _, winStartMS, winEndMS, isLastSeg := resolveMP4SegmentWindow(m.video, seg, idx.DurationMS)
-	aStart, aEnd := selectMP4AudioRange(audio, winStartMS, winEndMS, isLastSeg)
-	aCount := aEnd - aStart
-	if aCount <= 0 {
-		return SegmentTrack{}, ErrFallback{Reason: "segment_empty"}
-	}
-	reqs, err := audio.appendReadReqs(make([]sampleReadReq, 0, aCount), 1, aStart, aEnd, m.fileSize)
-	if err != nil {
-		return SegmentTrack{}, err
-	}
-	audioBufs := make([][]byte, aCount)
-	if err := executeCoalescedReads(r, reqs, nil, audioBufs); err != nil {
-		return SegmentTrack{}, err
-	}
-	return buildMP4SegmentTrack(audio, 1, aStart, audioBufs, true)
-}
-
-func selectMP4VideoRange(video *mp4TrackTable, seg SegmentSpec) (int, int) {
-	if video == nil || video.sampleCount == 0 {
-		return 0, 0
-	}
-	var vStart, vEnd int
-	if seg.EndVideoSample > seg.StartVideoSample {
-		vStart = seg.StartVideoSample
-		vEnd = seg.EndVideoSample
-	} else {
-		targetStartDTS := RescaleInt64(seg.StartMS, int64(video.cfg.Timescale), MillisecondsPerSecond) - video.editShift
-		vStart = video.sampleAtDTS(targetStartDTS)
-		if seg.EndMS > seg.StartMS {
-			targetEndDTS := RescaleInt64(seg.EndMS, int64(video.cfg.Timescale), MillisecondsPerSecond) - video.editShift
-			vEnd = video.sampleAtDTS(targetEndDTS)
-		} else {
-			vEnd = int(video.sampleCount)
-		}
-	}
-	if vStart < 0 {
-		vStart = 0
-	}
-	if vEnd > int(video.sampleCount) {
-		vEnd = int(video.sampleCount)
-	}
-	if vEnd < vStart {
-		vEnd = vStart
-	}
-	return vStart, vEnd
-}
-
-func (idx *MultiAudioIndex) readMKVVideoSegment(r io.ReaderAt, seg SegmentSpec) (SegmentTrack, error) {
-	m := idx.mkv
-	if m == nil || m.video == nil || len(m.cues) == 0 {
-		return SegmentTrack{}, ErrFallback{Reason: "mkv_not_indexed"}
-	}
-	return idx.readMKVSingleTrack(r, seg, m.video, nil)
-}
-
-func (idx *MultiAudioIndex) readMKVAudioSegment(r io.ReaderAt, audioPos int, seg SegmentSpec) (SegmentTrack, error) {
-	m := idx.mkv
-	if m == nil || audioPos < 0 || audioPos >= len(m.audios) || m.audios[audioPos] == nil || len(m.cues) == 0 {
-		return SegmentTrack{}, ErrFallback{Reason: "mkv_not_indexed"}
-	}
-	return idx.readMKVSingleTrack(r, seg, nil, m.audios[audioPos])
-}
-
-func (idx *MultiAudioIndex) readMKVSingleTrack(r io.ReaderAt, seg SegmentSpec, video, audio *mkvTrackInfo) (SegmentTrack, error) {
-	tracks, err := readMKVTrackSegment(idx.mkv, idx.DurationMS, r, seg, video, audio)
-	if err != nil {
-		return SegmentTrack{}, err
-	}
-	if len(tracks) == 0 {
-		return SegmentTrack{}, ErrFallback{Reason: "segment_empty"}
-	}
-	tr := tracks[0]
-	tr.TrackID = 1
-	return tr, nil
 }
 
 var iso639TwoToThree = map[string]string{

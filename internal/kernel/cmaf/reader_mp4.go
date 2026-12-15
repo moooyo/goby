@@ -71,29 +71,6 @@ func (t *mp4TrackTable) chunkCount() uint32 {
 	return uint32(len(t.stco32))
 }
 
-func (t *mp4TrackTable) sampleOffsetAndSize(idx int) (int64, uint32, error) {
-	if idx < 0 || uint32(idx) >= t.sampleCount {
-		return 0, 0, ErrFallback{Reason: "mp4_sample_out_of_range"}
-	}
-	chunkIdx, chunkFirstSample, _, ok := t.locateSampleChunk(uint32(idx))
-	if !ok {
-		return 0, 0, ErrFallback{Reason: "mp4_invalid_stsc_lookup"}
-	}
-	base, ok := t.chunkOffset(chunkIdx)
-	if !ok {
-		return 0, 0, ErrFallback{Reason: "mp4_chunk_out_of_range"}
-	}
-	if t.constSize != 0 {
-		off := base + int64(uint32(idx)-chunkFirstSample)*int64(t.constSize)
-		return off, t.constSize, nil
-	}
-	off := base
-	for s := int(chunkFirstSample); s < idx; s++ {
-		off += int64(t.sampleSizes[s])
-	}
-	return off, t.sampleSizes[idx], nil
-}
-
 func readFullAt(r io.ReaderAt, buf []byte, off int64) (int, error) {
 	n, err := r.ReadAt(buf, off)
 	if err == io.EOF && n == len(buf) {
@@ -385,6 +362,171 @@ func (t *mp4TrackTable) locateSampleChunk(sampleIdx uint32) (chunkIdx uint32, ch
 	return chunkIdx, chunkFirstSample, e.samplesPerChunk, true
 }
 
+// mp4ChunkCursor walks sequential sample file offsets in amortized O(1) per sample.
+type mp4ChunkCursor struct {
+	tbl               *mp4TrackTable
+	fileSize          int64
+	nextSample        uint32
+	curChunkEndSample uint32
+	curOffset         int64
+	haveChunk         bool
+}
+
+func (c *mp4ChunkCursor) nextOffset(sampleIdx int) (off int64, sz int, err error) {
+	sz = int(c.tbl.sampleSize(sampleIdx))
+	if c.haveChunk && uint32(sampleIdx) == c.nextSample && uint32(sampleIdx) < c.curChunkEndSample {
+		off = c.curOffset
+		c.curOffset += int64(sz)
+		c.nextSample++
+	} else {
+		chunkIdx, chunkFirstSample, spc, ok := c.tbl.locateSampleChunk(uint32(sampleIdx))
+		if !ok {
+			return 0, 0, ErrFallback{Reason: "mp4_invalid_stsc_lookup"}
+		}
+		base, ok := c.tbl.chunkOffset(chunkIdx)
+		if !ok {
+			return 0, 0, ErrFallback{Reason: "mp4_chunk_out_of_range"}
+		}
+		off = base
+		if c.tbl.constSize != 0 {
+			off += int64(uint32(sampleIdx)-chunkFirstSample) * int64(c.tbl.constSize)
+		} else {
+			for s := int(chunkFirstSample); s < sampleIdx; s++ {
+				off += int64(c.tbl.sampleSizes[s])
+			}
+		}
+		c.curChunkEndSample = chunkFirstSample + spc
+		c.curOffset = off + int64(sz)
+		c.nextSample = uint32(sampleIdx) + 1
+		c.haveChunk = true
+	}
+	if off < 0 || (c.fileSize > 0 && off+int64(sz) > c.fileSize) {
+		return 0, 0, ErrFallback{Reason: "mp4_sample_past_eof"}
+	}
+	return off, sz, nil
+}
+
+// mp4TimingIter computes exact per-sample Duration, CTSOffset, and IsSync in
+// O(1) memory for both non-negative and clamped negative-DTS edit-list timelines.
+type mp4TimingIter struct {
+	tbl     *mp4TrackTable
+	start   int
+	count   int
+	isAudio bool
+
+	negativeClamp bool
+	minStep       int64
+	segEndRawDTS  int64
+
+	idx        int
+	curRawDTS  int64
+	curWantPTS int64
+	curOrigDur uint32
+	curAdjDTS  int64
+	baseDTS    uint64
+}
+
+func computeMP4SegEndRawDTS(tbl *mp4TrackTable, start, end int) int64 {
+	rawBaseDTS := tbl.dtsAt(start) + tbl.dtsShift
+	segEndRawDTS := rawBaseDTS
+	if rawBaseDTS < 0 {
+		for i := start; i < end; i++ {
+			segEndRawDTS += int64(tbl.durationAt(i))
+		}
+	}
+	return segEndRawDTS
+}
+
+func newMP4TimingIter(tbl *mp4TrackTable, start, end int, isAudio bool, segEndRawDTS int64) mp4TimingIter {
+	n := end - start
+	it := mp4TimingIter{
+		tbl:          tbl,
+		start:        start,
+		count:        n,
+		isAudio:      isAudio,
+		segEndRawDTS: segEndRawDTS,
+	}
+	if n <= 0 {
+		return it
+	}
+	rawBaseDTS := tbl.dtsAt(start) + tbl.dtsShift
+	if rawBaseDTS >= 0 {
+		it.baseDTS = uint64(rawBaseDTS)
+		return it
+	}
+	// When a negative dtsShift (from an edit list skipping initial B-frame
+	// reorder delay or pre-roll) pushes the leading decode times below 0,
+	// tfdt cannot encode negative timestamps. Clamp only the leading negative
+	// DTS prefix monotonically starting at 0 while preserving every sample's
+	// exact presentation time (adjDTS + adjCTS == wantPTS) and keeping
+	// adjCTS >= 0 so the segment emits trun v0 with exact cross-segment continuity.
+	it.negativeClamp = true
+	it.minStep = 1
+	if tbl.cfg.Timescale > 90_000 {
+		it.minStep = (int64(tbl.cfg.Timescale) + 89_999) / 90_000
+	}
+	it.curWantPTS, it.curAdjDTS, it.curOrigDur, it.curRawDTS = it.computeStep(0, rawBaseDTS, 0)
+	it.baseDTS = uint64(it.curAdjDTS)
+	return it
+}
+
+func (it *mp4TimingIter) computeStep(i int, rawDTS, prevAdjDTS int64) (wantPTS, adjDTS int64, origDur uint32, nextRawDTS int64) {
+	sIdx := it.start + i
+	origDur = it.tbl.durationAt(sIdx)
+	wantPTS = rawDTS + int64(it.tbl.ctsAt(sIdx)) + int64(it.tbl.ctsShift)
+	nextRawDTS = rawDTS + int64(origDur)
+	d := rawDTS
+	if i == 0 {
+		if d < 0 {
+			d = 0
+		}
+	} else if d <= prevAdjDTS {
+		step := it.minStep
+		if step > 1 && prevAdjDTS+step > wantPTS {
+			step = 1
+		}
+		d = prevAdjDTS + step
+	}
+	adjDTS = d
+	return wantPTS, adjDTS, origDur, nextRawDTS
+}
+
+func (it *mp4TimingIter) next() (dur uint32, cts int32, isSync bool) {
+	i := it.idx
+	sIdx := it.start + i
+	it.idx++
+	if it.isAudio {
+		isSync = true
+	} else {
+		isSync = it.tbl.isSyncSample(sIdx)
+	}
+	if !it.negativeClamp {
+		return it.tbl.durationAt(sIdx), it.tbl.ctsAt(sIdx) + it.tbl.ctsShift, isSync
+	}
+	cts64 := it.curWantPTS - it.curAdjDTS
+	if cts64 < 0 {
+		cts64 = 0
+	} else if cts64 > math.MaxInt32 {
+		cts64 = math.MaxInt32
+	}
+	cts = int32(cts64)
+	if i+1 < it.count {
+		nextWantPTS, nextAdjDTS, nextOrigDur, nextRawDTS := it.computeStep(i+1, it.curRawDTS, it.curAdjDTS)
+		dur = uint32(nextAdjDTS - it.curAdjDTS)
+		it.curWantPTS = nextWantPTS
+		it.curAdjDTS = nextAdjDTS
+		it.curOrigDur = nextOrigDur
+		it.curRawDTS = nextRawDTS
+		return dur, cts, isSync
+	}
+	if it.segEndRawDTS > it.curAdjDTS {
+		dur = uint32(it.segEndRawDTS - it.curAdjDTS)
+	} else {
+		dur = it.curOrigDur
+	}
+	return dur, cts, isSync
+}
+
 type sampleReadReq struct {
 	trackRole int // 0 = video, 1 = audio
 	samplePos int // index into the track's output sample slice
@@ -396,41 +538,11 @@ func (t *mp4TrackTable) appendReadReqs(reqs []sampleReadReq, role, start, end in
 	if start >= end {
 		return reqs, nil
 	}
-	var curChunk uint32
-	var curChunkEndSample uint32
-	var curOffset int64
-	haveChunk := false
-
+	cursor := mp4ChunkCursor{tbl: t, fileSize: fileSize}
 	for i := start; i < end; i++ {
-		sz := int(t.sampleSize(i))
-		var off int64
-		if haveChunk && uint32(i) < curChunkEndSample {
-			off = curOffset
-			curOffset += int64(sz)
-		} else {
-			chunkIdx, chunkFirstSample, spc, ok := t.locateSampleChunk(uint32(i))
-			if !ok {
-				return nil, ErrFallback{Reason: "mp4_invalid_stsc_lookup"}
-			}
-			base, ok := t.chunkOffset(chunkIdx)
-			if !ok {
-				return nil, ErrFallback{Reason: "mp4_chunk_out_of_range"}
-			}
-			off = base
-			if t.constSize != 0 {
-				off += int64(uint32(i)-chunkFirstSample) * int64(t.constSize)
-			} else {
-				for s := int(chunkFirstSample); s < i; s++ {
-					off += int64(t.sampleSizes[s])
-				}
-			}
-			curChunk = chunkIdx
-			curChunkEndSample = chunkFirstSample + spc
-			curOffset = off + int64(sz)
-			haveChunk = true
-		}
-		if off < 0 || off+int64(sz) > fileSize {
-			return nil, ErrFallback{Reason: "mp4_sample_past_eof"}
+		off, sz, err := cursor.nextOffset(i)
+		if err != nil {
+			return nil, err
 		}
 		reqs = append(reqs, sampleReadReq{
 			trackRole: role,
@@ -439,12 +551,7 @@ func (t *mp4TrackTable) appendReadReqs(reqs []sampleReadReq, role, start, end in
 			size:      sz,
 		})
 	}
-	_ = curChunk
 	return reqs, nil
-}
-
-func executeCoalescedReads(r io.ReaderAt, reqs []sampleReadReq, videoBufs, audioBufs [][]byte) error {
-	return executeCoalescedReadsWithPolicy(r, reqs, videoBufs, audioBufs, DefaultCoalescePolicy())
 }
 
 func executeCoalescedReadsWithPolicy(r io.ReaderAt, reqs []sampleReadReq, videoBufs, audioBufs [][]byte, policy CoalescePolicy) error {
@@ -500,7 +607,7 @@ func executeCoalescedReadsWithPolicy(r io.ReaderAt, reqs []sampleReadReq, videoB
 }
 
 // ReadVideoSegmentWithPolicy extracts and normalizes video-only samples for seg
-// using the caller-provided MP4 read coalescing policy.
+// using the caller-provided read coalescing policy.
 func (idx *MultiAudioIndex) ReadVideoSegmentWithPolicy(r io.ReaderAt, seg SegmentSpec, policy CoalescePolicy) (SegmentTrack, error) {
 	if idx == nil || r == nil {
 		return SegmentTrack{}, ErrFallback{Reason: "nil_index_or_reader"}
@@ -508,14 +615,22 @@ func (idx *MultiAudioIndex) ReadVideoSegmentWithPolicy(r io.ReaderAt, seg Segmen
 	if idx.VideoTrack == nil {
 		return SegmentTrack{}, ErrFallback{Reason: "video_track_not_found"}
 	}
-	if idx.Container == "mp4" {
+	switch idx.Container {
+	case "mp4":
 		return idx.readMP4VideoSegmentWithPolicy(r, seg, policy)
+	case "mkv":
+		m := idx.mkv
+		if m == nil || m.video == nil || len(m.cues) == 0 {
+			return SegmentTrack{}, ErrFallback{Reason: "mkv_not_indexed"}
+		}
+		return readMKVSingleTrackWithPolicy(m, idx.DurationMS, r, seg, m.video, nil, policy)
+	default:
+		return SegmentTrack{}, ErrFallback{Reason: "unknown_container"}
 	}
-	return idx.ReadVideoSegment(r, seg)
 }
 
 // ReadAudioSegmentWithPolicy extracts and normalizes audio-only samples for
-// audioPos using the caller-provided MP4 read coalescing policy.
+// audioPos using the caller-provided read coalescing policy.
 func (idx *MultiAudioIndex) ReadAudioSegmentWithPolicy(r io.ReaderAt, audioPos int, seg SegmentSpec, policy CoalescePolicy) (SegmentTrack, error) {
 	if idx == nil || r == nil {
 		return SegmentTrack{}, ErrFallback{Reason: "nil_index_or_reader"}
@@ -526,10 +641,18 @@ func (idx *MultiAudioIndex) ReadAudioSegmentWithPolicy(r io.ReaderAt, audioPos i
 	if !idx.AudioTracks[audioPos].CMAFMuxable {
 		return SegmentTrack{}, ErrFallback{Reason: "audio_track_not_cmaf_muxable"}
 	}
-	if idx.Container == "mp4" {
+	switch idx.Container {
+	case "mp4":
 		return idx.readMP4AudioSegmentWithPolicy(r, audioPos, seg, policy)
+	case "mkv":
+		m := idx.mkv
+		if m == nil || audioPos >= len(m.audios) || m.audios[audioPos] == nil || len(m.cues) == 0 {
+			return SegmentTrack{}, ErrFallback{Reason: "mkv_not_indexed"}
+		}
+		return readMKVSingleTrackWithPolicy(m, idx.DurationMS, r, seg, nil, m.audios[audioPos], policy)
+	default:
+		return SegmentTrack{}, ErrFallback{Reason: "unknown_container"}
 	}
-	return idx.ReadAudioSegment(r, audioPos, seg)
 }
 
 // BuildVideoMediaSegmentWithPolicy reads and muxes a single video-only CMAF
@@ -546,12 +669,9 @@ func (idx *MultiAudioIndex) BuildAudioMediaSegmentWithPolicy(r io.ReaderAt, audi
 	return idx.BuildAudioMediaSegmentWithBudget(r, audioPos, seq, seg, policy, DefaultFragmentBudget())
 }
 
-// BuildVideoMediaSegmentWithBudget reads and muxes a single video-only CMAF
-// media segment (track_ID = 1) using policy for MP4 read coalescing and budget
-// for bounded multi-fragment packaging.
-func (idx *MultiAudioIndex) BuildVideoMediaSegmentWithBudget(r io.ReaderAt, seq uint32, seg SegmentSpec, policy CoalescePolicy, budget FragmentBudget) ([]byte, error) {
+func collectStreamedMediaSegment(stream func(emit func(frag []byte, meta FragmentMeta) error) (SegmentBuildResult, error)) ([]byte, error) {
 	var out []byte
-	_, err := idx.StreamVideoMediaSegmentWithBudget(r, seq, seg, policy, budget, func(frag []byte, meta FragmentMeta) error {
+	_, err := stream(func(frag []byte, meta FragmentMeta) error {
 		if out == nil && meta.SegmentEstimatedBytes > 0 {
 			out = make([]byte, 0, int(meta.SegmentEstimatedBytes))
 		}
@@ -564,22 +684,22 @@ func (idx *MultiAudioIndex) BuildVideoMediaSegmentWithBudget(r io.ReaderAt, seq 
 	return out, nil
 }
 
+// BuildVideoMediaSegmentWithBudget reads and muxes a single video-only CMAF
+// media segment (track_ID = 1) using policy for MP4 read coalescing and budget
+// for bounded multi-fragment packaging.
+func (idx *MultiAudioIndex) BuildVideoMediaSegmentWithBudget(r io.ReaderAt, seq uint32, seg SegmentSpec, policy CoalescePolicy, budget FragmentBudget) ([]byte, error) {
+	return collectStreamedMediaSegment(func(emit func(frag []byte, meta FragmentMeta) error) (SegmentBuildResult, error) {
+		return idx.StreamVideoMediaSegmentWithBudget(r, seq, seg, policy, budget, emit)
+	})
+}
+
 // BuildAudioMediaSegmentWithBudget reads and muxes a single audio-only CMAF
 // media segment (track_ID = 1) using policy for MP4 read coalescing and budget
 // for bounded multi-fragment packaging.
 func (idx *MultiAudioIndex) BuildAudioMediaSegmentWithBudget(r io.ReaderAt, audioPos int, seq uint32, seg SegmentSpec, policy CoalescePolicy, budget FragmentBudget) ([]byte, error) {
-	var out []byte
-	_, err := idx.StreamAudioMediaSegmentWithBudget(r, audioPos, seq, seg, policy, budget, func(frag []byte, meta FragmentMeta) error {
-		if out == nil && meta.SegmentEstimatedBytes > 0 {
-			out = make([]byte, 0, int(meta.SegmentEstimatedBytes))
-		}
-		out = append(out, frag...)
-		return nil
+	return collectStreamedMediaSegment(func(emit func(frag []byte, meta FragmentMeta) error) (SegmentBuildResult, error) {
+		return idx.StreamAudioMediaSegmentWithBudget(r, audioPos, seq, seg, policy, budget, emit)
 	})
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
 }
 
 func (idx *MultiAudioIndex) readMP4VideoSegmentWithPolicy(r io.ReaderAt, seg SegmentSpec, policy CoalescePolicy) (SegmentTrack, error) {
@@ -630,24 +750,12 @@ func (t *mp4TrackTable) sampleByteOffset(sampleIdx int) (int64, int64, bool) {
 	if t == nil || sampleIdx < 0 || uint32(sampleIdx) >= t.sampleCount {
 		return 0, 0, false
 	}
-	chunkIdx, chunkFirstSample, _, ok := t.locateSampleChunk(uint32(sampleIdx))
-	if !ok {
+	c := mp4ChunkCursor{tbl: t}
+	off, sz, err := c.nextOffset(sampleIdx)
+	if err != nil {
 		return 0, 0, false
 	}
-	base, ok := t.chunkOffset(chunkIdx)
-	if !ok {
-		return 0, 0, false
-	}
-	off := base
-	if t.constSize != 0 {
-		off += int64(uint32(sampleIdx)-chunkFirstSample) * int64(t.constSize)
-	} else {
-		for s := int(chunkFirstSample); s < sampleIdx; s++ {
-			off += int64(t.sampleSizes[s])
-		}
-	}
-	sz := int64(t.sampleSize(sampleIdx))
-	return off, sz, true
+	return off, int64(sz), true
 }
 
 // SegmentByteRange returns the approximate bounding container byte span
@@ -765,104 +873,18 @@ func buildMP4SegmentTrack(tbl *mp4TrackTable, trackID uint32, start int, bufs []
 		}, nil
 	}
 
-	rawBaseDTS := tbl.dtsAt(start) + tbl.dtsShift
-	if rawBaseDTS >= 0 {
-		for i, raw := range bufs {
-			sIdx := start + i
-			norm, err := NormalizeSample(tbl.cfg, raw)
-			if err != nil {
-				return SegmentTrack{}, err
-			}
-			isSync := true
-			if !isAudio {
-				isSync = tbl.isSyncSample(sIdx)
-			}
-			samples[i] = Sample{
-				Data:      norm,
-				Duration:  tbl.durationAt(sIdx),
-				CTSOffset: tbl.ctsAt(sIdx) + tbl.ctsShift,
-				IsSync:    isSync,
-			}
-		}
-		return SegmentTrack{
-			TrackID:             trackID,
-			Codec:               tbl.cfg.Codec,
-			Timescale:           tbl.cfg.Timescale,
-			BaseMediaDecodeTime: uint64(rawBaseDTS),
-			Samples:             samples,
-		}, nil
-	}
-
-	// When a negative dtsShift (from an edit list skipping initial B-frame
-	// reorder delay or pre-roll) pushes the leading decode times below 0,
-	// tfdt cannot encode negative timestamps. Clamp only the leading negative
-	// DTS prefix monotonically starting at 0 while preserving every sample's
-	// exact presentation time (adjDTS + adjCTS == wantPTS) and keeping
-	// adjCTS >= 0 so the segment emits trun v0 with zero FFmpeg/MSE dts_shift
-	// drift and exact cross-segment tfdt continuity.
-	minStep := int64(1)
-	if tbl.cfg.Timescale > 90_000 {
-		minStep = (int64(tbl.cfg.Timescale) + 89_999) / 90_000
-	}
-
-	wantDTS := make([]int64, n)
-	wantPTS := make([]int64, n)
-	origDur := make([]uint32, n)
-	adjDTS := make([]int64, n)
-
-	curRawDTS := rawBaseDTS
-	for i := 0; i < n; i++ {
-		sIdx := start + i
-		dur := tbl.durationAt(sIdx)
-		origDur[i] = dur
-		wantDTS[i] = curRawDTS
-		wantPTS[i] = curRawDTS + int64(tbl.ctsAt(sIdx)) + int64(tbl.ctsShift)
-		curRawDTS += int64(dur)
-
-		d := wantDTS[i]
-		if i == 0 {
-			if d < 0 {
-				d = 0
-			}
-		} else if d <= adjDTS[i-1] {
-			step := minStep
-			if step > 1 && adjDTS[i-1]+step > wantPTS[i] {
-				step = 1
-			}
-			d = adjDTS[i-1] + step
-		}
-		adjDTS[i] = d
-	}
-
-	segEndRawDTS := curRawDTS
+	end := start + n
+	timing := newMP4TimingIter(tbl, start, end, isAudio, computeMP4SegEndRawDTS(tbl, start, end))
 	for i, raw := range bufs {
-		sIdx := start + i
 		norm, err := NormalizeSample(tbl.cfg, raw)
 		if err != nil {
 			return SegmentTrack{}, err
 		}
-		isSync := true
-		if !isAudio {
-			isSync = tbl.isSyncSample(sIdx)
-		}
-		var dur uint32
-		if i+1 < n {
-			dur = uint32(adjDTS[i+1] - adjDTS[i])
-		} else if segEndRawDTS > adjDTS[i] {
-			dur = uint32(segEndRawDTS - adjDTS[i])
-		} else {
-			dur = origDur[i]
-		}
-		cts64 := wantPTS[i] - adjDTS[i]
-		if cts64 < 0 {
-			cts64 = 0
-		} else if cts64 > math.MaxInt32 {
-			cts64 = math.MaxInt32
-		}
+		dur, cts, isSync := timing.next()
 		samples[i] = Sample{
 			Data:      norm,
 			Duration:  dur,
-			CTSOffset: int32(cts64),
+			CTSOffset: cts,
 			IsSync:    isSync,
 		}
 	}
@@ -870,9 +892,39 @@ func buildMP4SegmentTrack(tbl *mp4TrackTable, trackID uint32, start int, bufs []
 		TrackID:             trackID,
 		Codec:               tbl.cfg.Codec,
 		Timescale:           tbl.cfg.Timescale,
-		BaseMediaDecodeTime: uint64(adjDTS[0]),
+		BaseMediaDecodeTime: timing.baseDTS,
 		Samples:             samples,
 	}, nil
+}
+
+func selectMP4VideoRange(video *mp4TrackTable, seg SegmentSpec) (int, int) {
+	if video == nil || video.sampleCount == 0 {
+		return 0, 0
+	}
+	var vStart, vEnd int
+	if seg.EndVideoSample > seg.StartVideoSample {
+		vStart = seg.StartVideoSample
+		vEnd = seg.EndVideoSample
+	} else {
+		targetStartDTS := RescaleInt64(seg.StartMS, int64(video.cfg.Timescale), MillisecondsPerSecond) - video.editShift
+		vStart = video.sampleAtDTS(targetStartDTS)
+		if seg.EndMS > seg.StartMS {
+			targetEndDTS := RescaleInt64(seg.EndMS, int64(video.cfg.Timescale), MillisecondsPerSecond) - video.editShift
+			vEnd = video.sampleAtDTS(targetEndDTS)
+		} else {
+			vEnd = int(video.sampleCount)
+		}
+	}
+	if vStart < 0 {
+		vStart = 0
+	}
+	if vEnd > int(video.sampleCount) {
+		vEnd = int(video.sampleCount)
+	}
+	if vEnd < vStart {
+		vEnd = vStart
+	}
+	return vStart, vEnd
 }
 
 func resolveMP4SegmentWindow(video *mp4TrackTable, seg SegmentSpec, durationMS int64) (vStart, vEnd int, winStartMS, winEndMS int64, isLastSeg bool) {

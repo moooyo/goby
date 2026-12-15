@@ -11,11 +11,11 @@ import (
 // RawAudioFormatVersion is the wire format version of Goby's GBRA raw-audio
 // segment envelope delivered to browser WASM audio decoders.
 const (
-	RawAudioFormatVersion uint8 = 1
-	rawAudioHeaderSize          = 32
-	maxRawAudioCodecCfg         = 1 << 20
-	maxRawAudioSamples          = 250_000
-	maxRawAudioPacketBytes      = 4 << 20
+	RawAudioFormatVersion  uint8 = 1
+	rawAudioHeaderSize           = 32
+	maxRawAudioCodecCfg          = 1 << 20
+	maxRawAudioSamples           = 250_000
+	maxRawAudioPacketBytes       = 4 << 20
 )
 
 // RawAudioMagic identifies a Goby raw audio segment envelope ("GBRA").
@@ -118,7 +118,11 @@ func (idx *MultiAudioIndex) ReadRawAudioSegmentWithPolicy(
 	case "mp4":
 		return idx.readMP4AudioSegmentWithPolicy(r, audioPos, seg, policy)
 	case "mkv":
-		return idx.readMKVAudioSegment(r, audioPos, seg)
+		m := idx.mkv
+		if m == nil || audioPos >= len(m.audios) || m.audios[audioPos] == nil || len(m.cues) == 0 {
+			return SegmentTrack{}, ErrFallback{Reason: "mkv_not_indexed"}
+		}
+		return readMKVSingleTrackWithPolicy(m, idx.DurationMS, r, seg, nil, m.audios[audioPos], policy)
 	default:
 		return SegmentTrack{}, ErrFallback{Reason: "unknown_container"}
 	}
@@ -138,15 +142,18 @@ func (idx *MultiAudioIndex) BuildRawAudioSegmentWithPolicy(
 	seg SegmentSpec,
 	policy CoalescePolicy,
 ) ([]byte, error) {
-	if idx == nil || audioPos < 0 || audioPos >= len(idx.AudioTracks) {
-		return nil, ErrFallback{Reason: "audio_track_not_found"}
-	}
-	tr, err := idx.ReadRawAudioSegmentWithPolicy(r, audioPos, seg, policy)
+	var out []byte
+	_, err := idx.StreamRawAudioSegmentWithPolicy(r, audioPos, seg, policy, func(chunk []byte, totalBytes int64) error {
+		if out == nil && totalBytes > 0 {
+			out = make([]byte, 0, int(totalBytes))
+		}
+		out = append(out, chunk...)
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	at := idx.AudioTracks[audioPos]
-	return MarshalRawAudioSegment(at.Config, at.CodecID, tr)
+	return out, nil
 }
 
 // MarshalRawAudioSegment encodes cfg and track into the deterministic GBRA v1
@@ -163,30 +170,11 @@ func (idx *MultiAudioIndex) BuildRawAudioSegmentWithPolicy(
 //	[28:32] codecConfigLen (uint32 BE)
 //	[32..]  codecConfig bytes, then packetCount * (duration u32 BE, size u32 BE, payload)
 func MarshalRawAudioSegment(cfg TrackConfig, containerCodecID string, track SegmentTrack) ([]byte, error) {
-	cid := RawAudioCodecIDFromCodec(cfg.Codec, containerCodecID)
-	if cid == RawAudioCodecUnknown {
-		return nil, ErrFallback{Reason: "raw_audio_codec_unsupported"}
+	hdr, err := buildRawAudioHeaderBytes(cfg, containerCodecID, track.BaseMediaDecodeTime, len(track.Samples))
+	if err != nil {
+		return nil, err
 	}
-	if len(cfg.CodecConfig) > maxRawAudioCodecCfg {
-		return nil, ErrFallback{Reason: "raw_audio_codec_config_too_large"}
-	}
-	if len(track.Samples) > maxRawAudioSamples {
-		return nil, ErrFallback{Reason: "raw_audio_too_many_samples"}
-	}
-	sampleRate := cfg.Timescale
-	if sampleRate == 0 {
-		sampleRate = 48000
-	}
-	timescale := cfg.Timescale
-	if timescale == 0 {
-		timescale = sampleRate
-	}
-	channels := cfg.Channels
-	if channels == 0 {
-		channels = 2
-	}
-
-	totalBytes := rawAudioHeaderSize + len(cfg.CodecConfig)
+	totalBytes := len(hdr)
 	for _, s := range track.Samples {
 		if len(s.Data) > maxRawAudioPacketBytes {
 			return nil, ErrFallback{Reason: "raw_audio_packet_too_large"}
@@ -195,18 +183,7 @@ func MarshalRawAudioSegment(cfg TrackConfig, containerCodecID string, track Segm
 	}
 
 	buf := make([]byte, totalBytes)
-	copy(buf[0:4], RawAudioMagic[:])
-	buf[4] = RawAudioFormatVersion
-	buf[5] = byte(cid)
-	binary.BigEndian.PutUint16(buf[6:8], channels)
-	binary.BigEndian.PutUint32(buf[8:12], sampleRate)
-	binary.BigEndian.PutUint32(buf[12:16], timescale)
-	binary.BigEndian.PutUint64(buf[16:24], track.BaseMediaDecodeTime)
-	binary.BigEndian.PutUint32(buf[24:28], uint32(len(track.Samples)))
-	binary.BigEndian.PutUint32(buf[28:32], uint32(len(cfg.CodecConfig)))
-
-	pos := rawAudioHeaderSize
-	pos += copy(buf[pos:], cfg.CodecConfig)
+	pos := copy(buf, hdr)
 	for _, s := range track.Samples {
 		binary.BigEndian.PutUint32(buf[pos:pos+4], s.Duration)
 		binary.BigEndian.PutUint32(buf[pos+4:pos+8], uint32(len(s.Data)))
