@@ -3,7 +3,9 @@ import test from 'node:test';
 import {
   ApiError,
   HttpClient,
+  buildOperationPath,
   buildPathWithQuery,
+  interpolatePath,
   nonNegativeInt,
   parseErrorResponse,
   positiveInt,
@@ -176,4 +178,67 @@ test('buildPathWithQuery and numeric/string sanitizers serialize clean query str
     '/api/v1/items?q=dune&genre=Sci-Fi%2CDrama&year=2021%2C2024&watched=false&limit=25&offset=0',
   );
   assert.equal(buildPathWithQuery('/api/v1/items', { q: undefined, list: [] }), '/api/v1/items');
+});
+
+test('interpolatePath, buildOperationPath, and HttpClient.callOp dispatch typed OpenAPI operations', async () => {
+  assert.equal(
+    interpolatePath('/api/v1/items/{itemId}/markers/{kind}', { itemId: 42, kind: 'intro' }),
+    '/api/v1/items/42/markers/intro',
+  );
+  assert.equal(
+    interpolatePath('/media/v1/blobs/{blobKey}', { blobKey: 'a/b c' }),
+    '/media/v1/blobs/a%2Fb%20c',
+  );
+  assert.throws(() => interpolatePath('/api/v1/items/{itemId}', {}), /Missing required path parameter: itemId/);
+  assert.equal(
+    buildOperationPath('/api/v1/libraries/{libraryId}/items', { libraryId: 7 }, { limit: 25, watched: false }),
+    '/api/v1/libraries/7/items?limit=25&watched=false',
+  );
+
+  interface SampleOps {
+    getItem: {
+      method: 'GET';
+      path: '/api/items/{id}';
+      pathParams: { id: number };
+      queryParams: { detail?: boolean };
+      responses: { 200: { id: number; name: string } };
+    };
+    deleteItem: {
+      method: 'DELETE';
+      path: '/api/items/{id}';
+      pathParams: { id: number };
+      responses: { 204: void };
+    };
+  }
+
+  const SPECS = {
+    getItem: { method: 'GET', path: '/api/items/{id}' },
+    deleteItem: { method: 'DELETE', path: '/api/items/{id}' },
+  } as const;
+
+  const calls: Array<{ url: string; method?: string }> = [];
+  const client = new HttpClient({
+    baseUrl: 'https://goby.example',
+    fetchImpl: async (input, init) => {
+      calls.push({ url: input, method: init?.method });
+      if (init?.method === 'DELETE') {
+        return new Response(null, { status: 204 });
+      }
+      return new Response(JSON.stringify({ id: 9, name: 'Dune' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    },
+  });
+
+  const op = client.op<SampleOps>(SPECS);
+  const item = await op('getItem', { path: { id: 9 }, query: { detail: true } });
+  assert.deepEqual(item, { id: 9, name: 'Dune' });
+  const deleted = await op('deleteItem', { path: { id: 9 } });
+  assert.equal(deleted, undefined);
+
+  assert.deepEqual(calls, [
+    { url: 'https://goby.example/api/items/9?detail=true', method: 'GET' },
+    { url: 'https://goby.example/api/items/9', method: 'DELETE' },
+  ]);
 });
