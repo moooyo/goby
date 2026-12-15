@@ -65,6 +65,7 @@ type streamSubscription struct {
 type activeStream struct {
 	sessionID         int64
 	streamKey         streamIdentity
+	warmStreamKey     string // helper stream_key for warm CachedStreamSession affinity on release
 	startSeg          int
 	jumpStart         bool // immutable after registration; only yield speculative work
 	startedAsPrefetch bool // immutable after registration; gates speculative prefetch yield check without locking
@@ -76,6 +77,7 @@ type activeStream struct {
 	// Slot ownership fields are guarded exclusively by Scheduler.mu.
 	holdsSlot        bool
 	holdsBgSlot      bool
+	holdsAudioSlot   bool
 	slotOwner        *sessionState
 	retainSlotOnExit bool
 

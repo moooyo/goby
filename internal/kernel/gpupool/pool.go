@@ -2,6 +2,7 @@ package gpupool
 
 import (
 	"bytes"
+	"container/list"
 	"context"
 	"errors"
 	"fmt"
@@ -29,7 +30,6 @@ const (
 	defaultCancelTimeout      = 250 * time.Millisecond
 	defaultInputPumpDrainWait = 50 * time.Millisecond
 	defaultAcquireWait        = 250 * time.Millisecond
-	defaultAffinityGraceWait  = 15 * time.Millisecond
 	defaultRespawnBaseBackoff = 25 * time.Millisecond
 	defaultRespawnMaxBackoff  = 30 * time.Second
 	defaultSpawnFailCooldown  = 250 * time.Millisecond
@@ -129,7 +129,7 @@ type Pool struct {
 	idleMu       sync.Mutex
 	idleList     []*helperSlot // LRU ordered: index 0 = oldest, len-1 = most recently used
 	busyByStream map[string]*helperSlot
-	idleWake     chan struct{} // closed and replaced under idleMu whenever idleList changes
+	waiters      list.List // FIFO directed handoff queue of *poolSlotWaiter (protected by idleMu)
 
 	mu                 sync.Mutex
 	started            bool
@@ -169,6 +169,14 @@ type helperSlot struct {
 	helper          *warmHelper
 	lastStreamKey   string // protected by Pool.idleMu
 	activeStreamKey string // protected by Pool.idleMu
+}
+
+type poolSlotWaiter struct {
+	streamKey string
+	grantCh   chan *helperSlot
+	elem      *list.Element
+	granted   bool
+	removed   bool
 }
 
 type warmHelper struct {
@@ -309,7 +317,6 @@ func New(cfg Config) *Pool {
 		cacheEnv:     cacheEnv,
 		idleList:     make([]*helperSlot, 0, cfg.PoolSize),
 		busyByStream: make(map[string]*helperSlot, cfg.PoolSize),
-		idleWake:     make(chan struct{}),
 		allHelpers:   make(map[*warmHelper]struct{}, cfg.PoolSize),
 		poolCtx:      poolCtx,
 		poolCancel:   poolCancel,
@@ -513,7 +520,6 @@ func (p *Pool) Close(ctx context.Context) error {
 	var shutdownWG sync.WaitGroup
 	p.idleMu.Lock()
 	p.idleList = p.idleList[:0]
-	p.notifyIdleLocked()
 	p.idleMu.Unlock()
 
 	for _, h := range p.snapshotHelpers() {

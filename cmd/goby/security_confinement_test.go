@@ -13,7 +13,6 @@ import (
 	"github.com/moooyo/goby/internal/core/media"
 	"github.com/moooyo/goby/internal/core/metadata"
 	"github.com/moooyo/goby/internal/mediaplane"
-	mpcompute "github.com/moooyo/goby/internal/mediaplane/compute"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/netguard"
 	"github.com/moooyo/goby/internal/platform/storage"
@@ -219,7 +218,7 @@ func TestMaterializeBurnSubtitleBoundedLRUEviction(t *testing.T) {
 	cacheDir := t.TempDir()
 
 	curTime := time.Unix(1_730_000_000, 0).UTC()
-	adapter := mpcompute.NewAdapter(mpcompute.AdapterConfig{
+	adapter := mediaplane.NewTranscodeAdapter(mediaplane.TranscodeAdapterConfig{
 		Blobs:           blobs,
 		BurnSubDir:      cacheDir,
 		BurnSubMaxBytes: 500,

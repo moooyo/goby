@@ -1,4 +1,4 @@
-package compute
+package mediaplane
 
 import (
 	"context"
@@ -9,35 +9,22 @@ import (
 	"strings"
 	"time"
 
-	corecompute "github.com/moooyo/goby/internal/core/compute"
+	"github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
-	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/segcache"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
-// --- Adapter: compute.Scheduler -> mediaplane.TranscodeProvider ---
-
-type poolBusyError struct {
-	err           error
-	retryAfterSec int
-}
-
-func (e poolBusyError) Error() string          { return e.err.Error() }
-func (e poolBusyError) Unwrap() error          { return e.err }
-func (e poolBusyError) PoolExhausted() bool    { return true }
-func (e poolBusyError) RetryAfterSeconds() int { return e.retryAfterSec }
-
-// AdapterConfig configures an Adapter bridging compute.Scheduler to
-// mediaplane.TranscodeProvider.
-type AdapterConfig struct {
-	Scheduler       *corecompute.Scheduler
+// TranscodeAdapterConfig configures a TranscodeAdapter bridging compute.Scheduler
+// directly to mediaplane.TranscodeProvider and MediaFrameTranscodeProvider.
+type TranscodeAdapterConfig struct {
+	Scheduler       *compute.Scheduler
 	Blobs           blob.Store
-	SharedFonts     *mediaplane.SharedFontLibrary
+	SharedFonts     *SharedFontLibrary
 	Now             func() time.Time
 	Logger          *slog.Logger
 	BurnSubDir      string
@@ -45,64 +32,82 @@ type AdapterConfig struct {
 	BurnSubMaxFiles int
 }
 
-// Adapter implements mediaplane.TranscodeProvider and
-// mediaplane.MediaFrameTranscodeProvider on top of compute.Scheduler and
-// burn-in subtitle/font tmpfs caching.
-type Adapter struct {
-	scheduler   *corecompute.Scheduler
-	blobs       blob.Store
-	sharedFonts *mediaplane.SharedFontLibrary
-	now         func() time.Time
-	logger      *slog.Logger
-
-	burnSubDir      string
-	burnSubMaxBytes int64
-	burnSubMaxFiles int
+// TranscodeAdapter implements TranscodeProvider and MediaFrameTranscodeProvider
+// directly on top of compute.Scheduler and compute.BurnSubtitleCache.
+type TranscodeAdapter struct {
+	scheduler *compute.Scheduler
+	burnCache *compute.BurnSubtitleCache
+	logger    *slog.Logger
 }
 
 var (
-	_ mediaplane.TranscodeProvider           = (*Adapter)(nil)
-	_ mediaplane.MediaFrameTranscodeProvider = (*Adapter)(nil)
+	_ TranscodeProvider           = (*TranscodeAdapter)(nil)
+	_ MediaFrameTranscodeProvider = (*TranscodeAdapter)(nil)
 )
 
-// NewAdapter constructs a mediaplane transcode Adapter.
-func NewAdapter(cfg AdapterConfig) *Adapter {
-	return &Adapter{
-		scheduler:       cfg.Scheduler,
-		blobs:           cfg.Blobs,
-		sharedFonts:     cfg.SharedFonts,
-		now:             cfg.Now,
-		logger:          cfg.Logger,
-		burnSubDir:      cfg.BurnSubDir,
-		burnSubMaxBytes: cfg.BurnSubMaxBytes,
-		burnSubMaxFiles: cfg.BurnSubMaxFiles,
+// NewTranscodeAdapter constructs a mediaplane TranscodeAdapter.
+func NewTranscodeAdapter(cfg TranscodeAdapterConfig) *TranscodeAdapter {
+	var sharedFonts compute.FontMaterializer
+	if cfg.SharedFonts != nil {
+		sharedFonts = cfg.SharedFonts
+	}
+	return &TranscodeAdapter{
+		scheduler: cfg.Scheduler,
+		burnCache: compute.NewBurnSubtitleCache(compute.BurnSubtitleCacheConfig{
+			Blobs:       cfg.Blobs,
+			SharedFonts: sharedFonts,
+			Dir:         cfg.BurnSubDir,
+			MaxBytes:    cfg.BurnSubMaxBytes,
+			MaxFiles:    cfg.BurnSubMaxFiles,
+			Now:         cfg.Now,
+		}),
+		logger: cfg.Logger,
 	}
 }
 
-// CachesSegments reports that compute.Scheduler already writes emitted segments
-// into the shared segcache.Store and coalesces in-flight segment requests, so
-// mediaplane skips wrapping EnsureSegment in segcache.GetOrCompute (avoiding
-// duplicate L1/S3 Put writes).
-func (a *Adapter) CachesSegments() bool {
+// CachesSegments reports that compute.Scheduler writes emitted segments into
+// segcache.Store and coalesces in-flight requests directly.
+func (a *TranscodeAdapter) CachesSegments() bool {
 	return a.scheduler != nil
 }
 
 // ObserveCachedSegmentIntent forwards versioned cached-segment demand to the
 // compute Scheduler without performing cache, origin, or worker I/O.
-func (a *Adapter) ObserveCachedSegmentIntent(sessionID int64, intentRevision int64, key segcache.SegmentKey, mode string, schedule []cmaf.SegmentSpec) {
+func (a *TranscodeAdapter) ObserveCachedSegmentIntent(sessionID int64, intentRevision int64, key segcache.SegmentKey, mode string, schedule []cmaf.SegmentSpec) {
 	if a.scheduler == nil {
 		return
 	}
-	a.scheduler.ObserveCachedSegment(corecompute.SegmentRequest{
-		SessionID: sessionID, IntentRevision: intentRevision, AssetID: key.AssetID, MediaRevision: key.MediaRevision, ProfileHash: key.ProfileHash, Track: key.Track, SegmentIndex: key.Index,
-		GridDurationMS: key.Timeline.GridMS, Mode: mode, SegmentSchedule: schedule,
+	a.scheduler.ObserveCachedSegment(compute.SegmentRequest{
+		SessionID:       sessionID,
+		IntentRevision:  intentRevision,
+		AssetID:         key.AssetID,
+		MediaRevision:   key.MediaRevision,
+		ProfileHash:     key.ProfileHash,
+		Track:           key.Track,
+		SegmentIndex:    key.Index,
+		GridDurationMS:  key.Timeline.GridMS,
+		Mode:            mode,
+		SegmentSchedule: schedule,
 	})
 }
 
-// EnsureSegment produces or fetches a transcoded segment via the node's compute.Scheduler.
-func (a *Adapter) EnsureSegment(ctx context.Context, req mediaplane.TranscodeRequest) ([]byte, error) {
+// MaterializeBurnSubtitle materializes a text subtitle blob into the bounded
+// tmpfs burn-in cache.
+func (a *TranscodeAdapter) MaterializeBurnSubtitle(ctx context.Context, subs []SubtitleMeta, subIdx int) (string, error) {
+	if a.burnCache == nil {
+		return "", nil
+	}
+	inputs := make([]compute.BurnSubtitleInput, len(subs))
+	for i, s := range subs {
+		inputs[i] = compute.BurnSubtitleInput{Index: s.Index, Codec: s.Codec, BlobKey: s.BlobKey}
+	}
+	return a.burnCache.MaterializeSubtitle(ctx, inputs, subIdx)
+}
+
+// EnsureSegment produces or fetches a transcoded segment via compute.Scheduler.
+func (a *TranscodeAdapter) EnsureSegment(ctx context.Context, req TranscodeRequest) ([]byte, error) {
 	if a.scheduler == nil {
-		return nil, mediaplane.ErrNoTranscoder
+		return nil, ErrNoTranscoder
 	}
 	segReq, err := a.BuildSegmentRequest(ctx, req)
 	if err != nil {
@@ -116,14 +121,14 @@ func (a *Adapter) EnsureSegment(ctx context.Context, req mediaplane.TranscodeReq
 }
 
 // StreamSegmentFrames streams verbatim mediaframe.v1 parts for a transcoded
-// segment directly via the node's compute.Scheduler.
-func (a *Adapter) StreamSegmentFrames(
+// segment directly via compute.Scheduler.
+func (a *TranscodeAdapter) StreamSegmentFrames(
 	ctx context.Context,
-	req mediaplane.TranscodeRequest,
+	req TranscodeRequest,
 	writePart func(hdr mediaframe.Header, payload []byte) error,
 ) (bool, error) {
 	if a.scheduler == nil {
-		return false, mediaplane.ErrNoTranscoder
+		return false, ErrNoTranscoder
 	}
 	segReq, err := a.BuildSegmentRequest(ctx, req)
 	if err != nil {
@@ -138,31 +143,26 @@ func (a *Adapter) StreamSegmentFrames(
 
 func mapComputeError(err error) error {
 	switch {
-	case errors.Is(err, corecompute.ErrPoolBusy):
-		return poolBusyError{err: err, retryAfterSec: 2}
-	case errors.Is(err, corecompute.ErrPreempted):
-		return fmt.Errorf("%w: %w", mediaplane.ErrRequestPreempted, err)
-	case errors.Is(err, corecompute.ErrStreamIdle):
-		return fmt.Errorf("%w: %w", mediaplane.ErrStreamIdle, err)
+	case errors.Is(err, compute.ErrPreempted):
+		return fmt.Errorf("%w: %w", ErrRequestPreempted, err)
+	case errors.Is(err, compute.ErrStreamIdle):
+		return fmt.Errorf("%w: %w", ErrStreamIdle, err)
 	default:
 		return err
 	}
 }
 
-// BuildSegmentRequest translates a mediaplane.TranscodeRequest into a
-// compute.SegmentRequest with confined POSIX FD opening, scoped internal Range
-// URLs, Demux-at-Edge window metadata, and materialized burn-in subtitles/fonts.
-func (a *Adapter) BuildSegmentRequest(ctx context.Context, req mediaplane.TranscodeRequest) (corecompute.SegmentRequest, error) {
+// BuildSegmentRequest translates a TranscodeRequest into a compute.SegmentRequest
+// with confined POSIX FD opening, Demux-at-Edge window metadata, and materialized
+// burn-in subtitles/fonts.
+func (a *TranscodeAdapter) BuildSegmentRequest(ctx context.Context, req TranscodeRequest) (compute.SegmentRequest, error) {
 	var (
 		inputPath     string
 		openLocalFile func(context.Context) (*os.File, error)
 	)
 	if posix, ok := req.Backend.(*storage.POSIXBackend); ok && posix != nil {
-		// Validate path confinement via os.Root Stat and open read-only *os.File
-		// handles directly inside os.Root on dispatch (eliminating ConfinedPath
-		// symlink TOCTOU windows).
 		if _, err := posix.Stat(ctx, req.Asset.RelPath); err != nil {
-			return corecompute.SegmentRequest{}, err
+			return compute.SegmentRequest{}, err
 		}
 		relPath := req.Asset.RelPath
 		openLocalFile = func(openCtx context.Context) (*os.File, error) {
@@ -176,7 +176,7 @@ func (a *Adapter) BuildSegmentRequest(ctx context.Context, req mediaplane.Transc
 	} else if req.Claims.SegmentStartMS > 0 && req.Asset.DurationMS > req.Claims.SegmentStartMS {
 		totalDurMS = req.Asset.DurationMS - req.Claims.SegmentStartMS
 	}
-	segReq := corecompute.SegmentRequest{
+	segReq := compute.SegmentRequest{
 		SeekByTime:      req.SeekByTime,
 		SessionID:       req.Claims.PlaybackSession(),
 		IntentRevision:  req.Claims.IntentRevision,
@@ -192,14 +192,9 @@ func (a *Adapter) BuildSegmentRequest(ctx context.Context, req mediaplane.Transc
 		OpenLocalFile:   openLocalFile,
 	}
 
-	// Prefer true Demux-at-Edge bounded GOP window streaming from mediaplane
-	// when available; otherwise fall back to local POSIX direct read. Never pipe a
-	// whole file from t=0 via OpenRange as a fake DemuxWindowReader.
 	if req.DemuxWindowReader != nil {
 		segReq.DemuxWindowReader = req.DemuxWindowReader
 		segReq.DemuxInputFormat = req.DemuxInputFormat
-		// Raw Matroska windows preserve original container Tracks and stream indices
-		// verbatim; remuxed fMP4 windows remap selected video/audio to stream 0/1.
 		segReq.DemuxRemapped = req.DemuxInputFormat != "matroska"
 		if inputPath == "" {
 			inputPath = "pipe:0"
@@ -209,7 +204,7 @@ func (a *Adapter) BuildSegmentRequest(ctx context.Context, req mediaplane.Transc
 	resolvedSpec := resolveTranscodeSpec(req.Spec, req.ProfileHash)
 
 	switch req.Mode {
-	case mediaplane.TranscodeModeAudioCMAF:
+	case TranscodeModeAudioCMAF:
 		audioCodec := "aac"
 		channels := 2
 		if resolvedSpec != nil {
@@ -240,7 +235,7 @@ func (a *Adapter) BuildSegmentRequest(ctx context.Context, req mediaplane.Transc
 			DurationMS:        audioDurCapMS,
 			SegmentDurationMS: req.GridMS,
 		}
-	case mediaplane.TranscodeModeWindowCMAF:
+	case TranscodeModeWindowCMAF:
 		vcodec, acodec, w, h, bps := inferTranscodeProfile(req.ProfileHash)
 		targetBitDepth := 8
 		audioChannels := 2
@@ -285,9 +280,6 @@ func (a *Adapter) BuildSegmentRequest(ctx context.Context, req mediaplane.Transc
 				if sub, ok := findSubtitleMeta(req.Asset.Subtitles, resolvedSpec.BurnSubtitleIdx); ok && isBitmapSubtitleCodec(sub.Codec) {
 					burnSubStreamIdx = sub.Index
 					burnSubCodec = canonicalBitmapSubtitleCodec(sub.Codec)
-					// Bitmap subtitle burn-in reads the embedded subtitle track directly from the container.
-					// Raw Matroska windows preserve all original tracks (including PGS/VobSub) verbatim;
-					// remuxed fMP4 windows strip subtitles and must fall back to the original container.
 					if segReq.DemuxInputFormat != "matroska" {
 						segReq.DemuxWindowReader = nil
 						segReq.DemuxInputFormat = ""
@@ -295,8 +287,16 @@ func (a *Adapter) BuildSegmentRequest(ctx context.Context, req mediaplane.Transc
 					}
 				} else if p, bErr := a.MaterializeBurnSubtitle(ctx, req.Asset.Subtitles, resolvedSpec.BurnSubtitleIdx); bErr == nil && p != "" {
 					burnSubPath = p
-					if len(req.Asset.Attachments) > 0 || (a.sharedFonts != nil && a.sharedFonts.Count() > 0) {
-						if fdir, fErr := a.materializeBurnSubtitleFonts(ctx, req.Asset.AssetID, req.Asset.MediaRevision, req.Asset.Attachments, p); fErr == nil && fdir != "" {
+					if len(req.Asset.Attachments) > 0 || a.burnCache.HasSharedFonts() {
+						atts := make([]compute.BurnAttachmentInput, len(req.Asset.Attachments))
+						for i, att := range req.Asset.Attachments {
+							atts[i] = compute.BurnAttachmentInput{
+								Filename: att.Filename,
+								MimeType: att.MimeType,
+								BlobKey:  att.BlobKey,
+							}
+						}
+						if fdir, fErr := a.burnCache.MaterializeFonts(ctx, req.Asset.AssetID, req.Asset.MediaRevision, atts, p); fErr == nil && fdir != "" {
 							burnSubFontsDir = fdir
 						} else if fErr != nil && a.logger != nil {
 							a.logger.Warn("failed to materialize burn subtitle fonts",
@@ -305,11 +305,10 @@ func (a *Adapter) BuildSegmentRequest(ctx context.Context, req mediaplane.Transc
 							)
 						}
 					}
-					if inlineBytes, ext, ok := readInlineBurnSubtitleFile(p); ok {
+					if inlineBytes, ext, ok := compute.ReadInlineBurnSubtitleFile(p); ok {
 						burnSubData = inlineBytes
 						burnSubExt = ext
 					} else {
-						// Subtitle exceeds the 4 MiB inline cap and must run locally.
 						segReq.DemuxWindowReader = nil
 						segReq.DemuxInputFormat = ""
 						segReq.DemuxRemapped = false
@@ -375,13 +374,13 @@ func (a *Adapter) BuildSegmentRequest(ctx context.Context, req mediaplane.Transc
 		}
 		segReq.WindowSpec = wSpec
 	default:
-		return corecompute.SegmentRequest{}, mediaplane.ErrInvalidRequest
+		return compute.SegmentRequest{}, ErrInvalidRequest
 	}
 
 	return segReq, nil
 }
 
-func resolveTranscodeSpec(spec *mediaplane.TranscodeSpec, profileHash string) *mediaplane.TranscodeSpec {
+func resolveTranscodeSpec(spec *TranscodeSpec, profileHash string) *TranscodeSpec {
 	if spec != nil {
 		return spec
 	}
@@ -389,7 +388,7 @@ func resolveTranscodeSpec(spec *mediaplane.TranscodeSpec, profileHash string) *m
 	if !ok {
 		return nil
 	}
-	return &mediaplane.TranscodeSpec{
+	return &TranscodeSpec{
 		VideoCodec:       decoded.VideoCodec,
 		AudioCodec:       decoded.AudioCodec,
 		TargetWidth:      decoded.TargetWidth,
@@ -403,13 +402,13 @@ func resolveTranscodeSpec(spec *mediaplane.TranscodeSpec, profileHash string) *m
 	}
 }
 
-func findSubtitleMeta(subs []mediaplane.SubtitleMeta, idx int) (mediaplane.SubtitleMeta, bool) {
+func findSubtitleMeta(subs []SubtitleMeta, idx int) (SubtitleMeta, bool) {
 	for _, sub := range subs {
 		if sub.Index == idx {
 			return sub, true
 		}
 	}
-	return mediaplane.SubtitleMeta{}, false
+	return SubtitleMeta{}, false
 }
 
 func isBitmapSubtitleCodec(codec string) bool {
@@ -429,9 +428,6 @@ func canonicalBitmapSubtitleCodec(codec string) string {
 	}
 }
 
-// openConfinedLocalFile opens a read-only *os.File directly inside the storage
-// backend's os.Root (when backed by POSIXBackend / storage.SeekableOpener) so
-// goby-gpu-helper receives the descriptor via SCM_RIGHTS with zero symlink TOCTOU.
 func openConfinedLocalFile(ctx context.Context, backend storage.Backend, relPath string) (*os.File, bool, error) {
 	so, ok := backend.(storage.SeekableOpener)
 	if !ok || so == nil {

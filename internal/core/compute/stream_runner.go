@@ -377,6 +377,10 @@ func (s *Scheduler) finishStream(st *activeStream, runErr error) {
 			owner.teardownStream = nil
 		}
 	}
+	if st.holdsAudioSlot {
+		st.holdsAudioSlot = false
+		s.releaseAudioSlot()
+	}
 	if st.holdsSlot {
 		st.holdsSlot = false
 		isBg := st.holdsBgSlot
@@ -384,7 +388,7 @@ func (s *Scheduler) finishStream(st *activeStream, runErr error) {
 		if owner != nil && retainSlot && !s.closed && owner.pendingCount > 0 && !owner.holdsSlot && !isBg && !s.shouldYieldReusedSlotLocked() {
 			owner.holdsSlot = true
 		} else {
-			s.releaseSlotLocked(isBg)
+			s.releaseSlotWithAffinityLocked(isBg, st.warmStreamKey)
 		}
 	}
 	if owner != nil {
@@ -856,7 +860,7 @@ func (s *Scheduler) acquireSlotForSegment(
 		return nil, false, true, nil
 	}
 	now := s.nowTime()
-	spec := s.buildSlotDemandSpecLocked(ctx, sess, now)
+	spec := s.buildSlotDemandSpecLocked(ctx, sess, req, now)
 	w := s.enqueueSlotWaiterLocked(spec, now)
 	s.mu.Unlock()
 

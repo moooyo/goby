@@ -30,7 +30,6 @@ import (
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
-	mpcompute "github.com/moooyo/goby/internal/mediaplane/compute"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/obs"
@@ -289,6 +288,9 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	if schedCfg.MaxPoolSlots <= 0 && cfg.MaxPoolSlots > 0 {
 		schedCfg.MaxPoolSlots = cfg.MaxPoolSlots
 	}
+	if schedCfg.MaxPoolSlots <= 0 && helperRT.VideoPool != nil {
+		schedCfg.MaxPoolSlots = helperRT.VideoPool.PoolSize()
+	}
 	if schedCfg.QueueTimeout <= 0 && cfg.QueueTimeout > 0 {
 		schedCfg.QueueTimeout = cfg.QueueTimeout
 	}
@@ -310,7 +312,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		logger.Info("goby-next shared font library loaded", "dir", cfg.FontDir, "fonts", sharedFonts.Count())
 	}
 
-	transcodeAdapter := mpcompute.NewAdapter(mpcompute.AdapterConfig{
+	transcodeAdapter := mediaplane.NewTranscodeAdapter(mediaplane.TranscodeAdapterConfig{
 		Scheduler:   scheduler,
 		Blobs:       blobs,
 		SharedFonts: sharedFonts,
@@ -323,8 +325,8 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		jobQueue = jobs.NewMemoryQueue()
 	}
 	mediaProber := deps.Prober
-	if helperRT.BGPool != nil {
-		mediaProber = media.NewRustMediaProber(helperRT.BGPool, mediaProber)
+	if helperRT.BackgroundCPUPool != nil {
+		mediaProber = media.NewRustMediaProber(helperRT.BackgroundCPUPool, mediaProber)
 	}
 	probeRepo, _ := deps.IngestRepo.(ingest.AssetProbeRepository)
 	scanner := ingest.NewScanner(deps.IngestRepo, jobQueue, eventBus, mediaProber, ingest.ScannerConfig{})
@@ -376,16 +378,13 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		return nil, fmt.Errorf("goby-next: init mediaplane: %w", err)
 	}
 	addCleanup(func() { _ = mediaPlaneSvc.Close() })
-	if helperRT.FastCPUPool != nil {
-		fastPool := helperRT.FastCPUPool
+	if helperRT.InteractiveCPUPool != nil {
+		interactiveCPU := helperRT.InteractiveCPUPool
 		mediaPlaneSvc.SetExternalResizer(func(rctx context.Context, src []byte, width, height, quality int, format string) ([]byte, string, error) {
-			return media.ResizeImage(rctx, fastPool, src, width, height, quality, format)
+			return media.ResizeImage(rctx, interactiveCPU, src, width, height, quality, format)
 		})
-	}
-	if helperRT.FontPool != nil {
-		fontPool := helperRT.FontPool
 		mediaPlaneSvc.SetExternalFontSubsetter(func(rctx context.Context, src []byte, faceIndex uint32, codepoints []uint32, outputFormat string) ([]byte, string, error) {
-			return media.SubsetFont(rctx, fontPool, src, faceIndex, codepoints, outputFormat)
+			return media.SubsetFont(rctx, interactiveCPU, src, faceIndex, codepoints, outputFormat)
 		})
 	}
 	interactiveIndexBuilder := deps.MediaIndexBuilder
@@ -504,7 +503,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	pCfg := media.PipelinesConfig{
 		Logger:         logger,
 		Blobs:          blobs,
-		BGPool:         helperRT.BGPool,
+		BGPool:         helperRT.BackgroundCPUPool,
 		Prober:         mediaProber,
 		ProbeRepo:      probeRepo,
 		TargetResolver: deps.LibraryTargetResolver,
@@ -533,8 +532,8 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		codecProvider:  codecProvider,
 		helperRuntime:  helperRT,
 		localHW:        helperRT.LocalHW,
-		warmPool:       helperRT.WarmPool,
-		bgPool:         helperRT.BGPool,
+		warmPool:       helperRT.VideoPool,
+		bgPool:         helperRT.BackgroundCPUPool,
 		searchRuntime:  searchRuntime,
 		identity:       identitySvc,
 		catalog:        catalogSvc,

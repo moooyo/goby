@@ -255,6 +255,16 @@ func (r *HelperPoolRunner) poolForMode(mode string) *gpupool.Pool {
 	return r.Pool
 }
 
+// DedicatedAudioSlots reports the independent interactive CPU pool capacity
+// available for ModeAudioCMAF when a separate AudioPool is enabled, allowing
+// Scheduler to account audio transcodes without consuming video GPU slots.
+func (r *HelperPoolRunner) DedicatedAudioSlots() int {
+	if r == nil || r.AudioPool == nil || !r.AudioPool.Enabled() {
+		return 0
+	}
+	return r.AudioPool.PoolSize()
+}
+
 func (r *HelperPoolRunner) poisonNow() time.Time {
 	if r != nil && r.Now != nil {
 		return r.Now()

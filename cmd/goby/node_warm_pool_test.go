@@ -19,7 +19,6 @@ import (
 	"github.com/moooyo/goby/internal/kernel/helperwire"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/mediaplane"
-	mpcompute "github.com/moooyo/goby/internal/mediaplane/compute"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
@@ -476,7 +475,7 @@ func TestNodeTranscodePureOSRootFDPassing(t *testing.T) {
 	}
 	defer func() { _ = node.Close(context.Background()) }()
 
-	adapter := mpcompute.NewAdapter(mpcompute.AdapterConfig{
+	adapter := mediaplane.NewTranscodeAdapter(mediaplane.TranscodeAdapterConfig{
 		Scheduler: node.Scheduler(),
 	})
 

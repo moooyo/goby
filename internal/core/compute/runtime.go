@@ -29,23 +29,19 @@ type HelperRuntimeConfig struct {
 	Logger            *slog.Logger
 }
 
-// HelperRuntime holds the five latency- and profile-isolated resident Rust
+// HelperRuntime holds the three latency- and profile-isolated resident Rust
 // goby-media-worker pools:
-//   - WarmPool    (`--profile gpu`): interactive GPU/video transcoding
-//   - AudioPool   (`--profile cpu`): interactive CPU-only audio_cmaf transcoding
-//   - FastCPUPool (`--profile cpu`): interactive low-latency resize_image
-//   - BGPool      (`--profile cpu`): background batch probe, extract_subs, build_bif, detect_markers
-//   - FontPool    (`--profile font`): interactive ASS subset_font (zero libav* footprint)
+//   - VideoPool          (`--profile gpu`, interactive): video/muxed window_cmaf transcoding
+//   - InteractiveCPUPool (`--profile cpu`, interactive): audio_cmaf, resize_image, subset_font
+//   - BackgroundCPUPool  (`--profile cpu`, background):  probe, extract_subs, build_bif, detect_markers
 type HelperRuntime struct {
-	HelperBin       string
-	LocalHW         ffmpeg.HardwareMatrix
-	LocalSWEncoders []string
-	WarmPool        *gpupool.Pool
-	AudioPool       *gpupool.Pool
-	FastCPUPool     *gpupool.Pool
-	BGPool          *gpupool.Pool
-	FontPool        *gpupool.Pool
-	Runner          BackendRunner
+	HelperBin          string
+	LocalHW            ffmpeg.HardwareMatrix
+	LocalSWEncoders    []string
+	VideoPool          *gpupool.Pool
+	InteractiveCPUPool *gpupool.Pool
+	BackgroundCPUPool  *gpupool.Pool
+	Runner             BackendRunner
 
 	nodeID string
 	logger *slog.Logger
@@ -95,11 +91,9 @@ func BuildHelperPoolsAndRunner(cfg HelperRuntimeConfig) *HelperRuntime {
 	}
 
 	var (
-		warmPool    *gpupool.Pool
-		audioPool   *gpupool.Pool
-		fastCPUPool *gpupool.Pool
-		bgPool      *gpupool.Pool
-		fontPool    *gpupool.Pool
+		videoPool          *gpupool.Pool
+		interactiveCPUPool *gpupool.Pool
+		backgroundCPUPool  *gpupool.Pool
 	)
 	if helperBin != "" {
 		resolvedCacheDir, _, cacheErr := gpupool.PrepareGPUCacheEnv(cfg.GPUCacheDir)
@@ -119,7 +113,7 @@ func BuildHelperPoolsAndRunner(cfg HelperRuntimeConfig) *HelperRuntime {
 			return []string{"--profile", profile}
 		}
 		swHW := ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}
-		warmPool = gpupool.New(gpupool.Config{
+		videoPool = gpupool.New(gpupool.Config{
 			HelperBin:        helperBin,
 			HelperArgs:       profileArgs("gpu"),
 			Lane:             helperwire.LaneInteractive,
@@ -132,23 +126,10 @@ func BuildHelperPoolsAndRunner(cfg HelperRuntimeConfig) *HelperRuntime {
 			Hardware:         localHW,
 			Logger:           cfg.Logger,
 		})
-		// Dedicated elastic CPU pool for interactive audio_cmaf transcoding.
-		audioPool = gpupool.New(gpupool.Config{
-			HelperBin:        helperBin,
-			HelperArgs:       profileArgs("cpu"),
-			Lane:             helperwire.LaneInteractive,
-			PoolSize:         4,
-			MinWarmProcs:     0,
-			IdleReapTimeout:  60 * time.Second,
-			MaxJobsPerHelper: cfg.MaxJobsPerHelper,
-			AcquireWait:      3 * time.Second,
-			CacheDir:         resolvedCacheDir,
-			Hardware:         swHW,
-			Logger:           cfg.Logger,
-		})
-		// Dedicated elastic CPU pool for interactive low-latency resize_image
-		// so batch scans/BIF never head-of-line block UI responses.
-		fastCPUPool = gpupool.New(gpupool.Config{
+		// Unified elastic interactive CPU pool for audio_cmaf, resize_image,
+		// and subset_font so GPU video slots stay dedicated and batch jobs
+		// never head-of-line block interactive UI/playback operations.
+		interactiveCPUPool = gpupool.New(gpupool.Config{
 			HelperBin:        helperBin,
 			HelperArgs:       profileArgs("cpu"),
 			Lane:             helperwire.LaneInteractive,
@@ -162,24 +143,10 @@ func BuildHelperPoolsAndRunner(cfg HelperRuntimeConfig) *HelperRuntime {
 			Logger:           cfg.Logger,
 		})
 		// Background batch pool for probe, extract_subs, build_bif, detect_markers.
-		bgPool = gpupool.New(gpupool.Config{
+		backgroundCPUPool = gpupool.New(gpupool.Config{
 			HelperBin:        helperBin,
 			HelperArgs:       profileArgs("cpu"),
 			Lane:             helperwire.LaneBackground,
-			PoolSize:         4,
-			MinWarmProcs:     0,
-			IdleReapTimeout:  60 * time.Second,
-			MaxJobsPerHelper: cfg.MaxJobsPerHelper,
-			AcquireWait:      3 * time.Second,
-			CacheDir:         resolvedCacheDir,
-			Hardware:         swHW,
-			Logger:           cfg.Logger,
-		})
-		// Dedicated zero-libav elastic pool for interactive ASS font subsetting.
-		fontPool = gpupool.New(gpupool.Config{
-			HelperBin:        helperBin,
-			HelperArgs:       profileArgs("font"),
-			Lane:             helperwire.LaneInteractive,
 			PoolSize:         4,
 			MinWarmProcs:     0,
 			IdleReapTimeout:  60 * time.Second,
@@ -194,24 +161,22 @@ func BuildHelperPoolsAndRunner(cfg HelperRuntimeConfig) *HelperRuntime {
 	tcRunner := cfg.TranscodeRunner
 	if tcRunner == nil {
 		tcRunner = &HelperPoolRunner{
-			Pool:      warmPool,
-			AudioPool: audioPool,
+			Pool:      videoPool,
+			AudioPool: interactiveCPUPool,
 			Hardware:  localHW,
 		}
 	}
 
 	return &HelperRuntime{
-		HelperBin:       helperBin,
-		LocalHW:         localHW,
-		LocalSWEncoders: localSWEncoders,
-		WarmPool:        warmPool,
-		AudioPool:       audioPool,
-		FastCPUPool:     fastCPUPool,
-		BGPool:          bgPool,
-		FontPool:        fontPool,
-		Runner:          tcRunner,
-		nodeID:          cfg.NodeID,
-		logger:          cfg.Logger,
+		HelperBin:          helperBin,
+		LocalHW:            localHW,
+		LocalSWEncoders:    localSWEncoders,
+		VideoPool:          videoPool,
+		InteractiveCPUPool: interactiveCPUPool,
+		BackgroundCPUPool:  backgroundCPUPool,
+		Runner:             tcRunner,
+		nodeID:             cfg.NodeID,
+		logger:             cfg.Logger,
 	}
 }
 
@@ -235,23 +200,23 @@ func (rt *HelperRuntime) Start(ctx context.Context) {
 	if rt == nil {
 		return
 	}
-	if rt.WarmPool != nil {
+	if rt.VideoPool != nil {
 		if rt.LocalHW.Backend != "" && rt.LocalHW.Backend != ffmpeg.BackendSoftware {
 			warmCtx, warmCancel := context.WithTimeout(ctx, 15*time.Second)
-			warmRes := gpupool.WarmupGPUCaches(warmCtx, rt.HelperBin, rt.LocalHW, rt.WarmPool.CacheDir())
+			warmRes := gpupool.WarmupGPUCaches(warmCtx, rt.HelperBin, rt.LocalHW, rt.VideoPool.CacheDir())
 			warmCancel()
-			rt.WarmPool.SetWarmupResult(warmRes)
+			rt.VideoPool.SetWarmupResult(warmRes)
 		}
 		startCtx, startCancel := context.WithTimeout(ctx, 15*time.Second)
-		if startErr := rt.WarmPool.Start(startCtx); startErr != nil {
+		if startErr := rt.VideoPool.Start(startCtx); startErr != nil {
 			if rt.logger != nil {
-				rt.logger.Error("resident Rust media engine interactive pool startup had errors",
+				rt.logger.Error("resident Rust media engine video pool startup had errors",
 					"node_id", rt.nodeID,
 					"err", startErr,
 				)
 			}
 		} else if rt.logger != nil {
-			st := rt.WarmPool.Stats()
+			st := rt.VideoPool.Stats()
 			rt.logger.Info("local warm GPU helper pool initialized",
 				"node_id", rt.nodeID,
 				"pool_size", st.PoolSize,
@@ -263,10 +228,8 @@ func (rt *HelperRuntime) Start(ctx context.Context) {
 		startCancel()
 	}
 
-	rt.startElasticPool(ctx, rt.AudioPool, "audio CPU")
-	rt.startElasticPool(ctx, rt.FastCPUPool, "fast interactive CPU")
-	rt.startElasticPool(ctx, rt.BGPool, "background CPU")
-	rt.startElasticPool(ctx, rt.FontPool, "font subset")
+	rt.startElasticPool(ctx, rt.InteractiveCPUPool, "interactive CPU")
+	rt.startElasticPool(ctx, rt.BackgroundCPUPool, "background CPU")
 }
 
 // Close gracefully terminates all configured resident helper pools.
@@ -276,11 +239,9 @@ func (rt *HelperRuntime) Close(ctx context.Context) error {
 	}
 	var errs []error
 	for _, pool := range []*gpupool.Pool{
-		rt.BGPool,
-		rt.FastCPUPool,
-		rt.FontPool,
-		rt.AudioPool,
-		rt.WarmPool,
+		rt.BackgroundCPUPool,
+		rt.InteractiveCPUPool,
+		rt.VideoPool,
 	} {
 		if pool != nil {
 			if err := pool.Close(ctx); err != nil {

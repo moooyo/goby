@@ -6,11 +6,29 @@ import (
 	"time"
 )
 
+const (
+	// urgentDeadlineSlack forces strict Earliest Deadline First ordering whenever
+	// the tightest queued waiter has little remaining deadline slack.
+	urgentDeadlineSlack = 2 * time.Second
+	// sameDeadlineBand groups waiters whose deadlines fall in the same non-urgent
+	// band (e.g., concurrent viewers sharing default QueueTimeout) so warm helper
+	// session affinity and sequential-playback protection can break ties cleanly.
+	sameDeadlineBand = 500 * time.Millisecond
+	// maxConsecutiveAffinity bounds consecutive affinity promotions for the same
+	// streamKey to prevent starving other streams in the same deadline band.
+	maxConsecutiveAffinity = 2
+	// maxConsecutiveSeqPromotions bounds how many consecutive sequential requests
+	// may jump ahead of earlier-arrived scrubbing requests in the same band.
+	maxConsecutiveSeqPromotions = 2
+)
+
 // slotDemandSpec describes a queued foreground playhead demand awaiting a
-// compute slot in strict Earliest Deadline First (EDF) order.
+// compute slot in affinity-aware Earliest Deadline First (EDF) order.
 type slotDemandSpec struct {
-	owner    *sessionState
-	deadline time.Time
+	owner     *sessionState
+	deadline  time.Time
+	streamKey string
+	isJump    bool
 }
 
 // slotWaiter represents a queued foreground playhead request in the single EDF
@@ -21,6 +39,8 @@ type slotWaiter struct {
 	seq        uint64
 	enqueuedAt time.Time
 	deadline   time.Time
+	streamKey  string
+	isJump     bool
 	grantCh    chan struct{}
 	elem       *list.Element
 	granted    bool
@@ -34,9 +54,50 @@ func (s *Scheduler) nowTime() time.Time {
 	return time.Now()
 }
 
+func (s *Scheduler) usesDedicatedAudioPool(mode string) bool {
+	return s != nil && s.audioSem != nil && mode == ModeAudioCMAF
+}
+
+func (s *Scheduler) acquireAudioSlot(ctx context.Context, preemptCh <-chan struct{}) error {
+	if s == nil || s.audioSem == nil {
+		return nil
+	}
+	select {
+	case s.audioSem <- struct{}{}:
+		return nil
+	default:
+	}
+	timer := time.NewTimer(s.cfg.QueueTimeout)
+	defer timer.Stop()
+	select {
+	case s.audioSem <- struct{}{}:
+		return nil
+	case <-preemptCh:
+		return ErrPreempted
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-s.baseCtx.Done():
+		return ErrSchedulerClosed
+	case <-timer.C:
+		s.poolBusyRejects.Add(1)
+		return ErrPoolBusy
+	}
+}
+
+func (s *Scheduler) releaseAudioSlot() {
+	if s == nil || s.audioSem == nil {
+		return
+	}
+	select {
+	case <-s.audioSem:
+	default:
+	}
+}
+
 func (s *Scheduler) buildSlotDemandSpecLocked(
 	ctx context.Context,
 	sess *sessionState,
+	req SegmentRequest,
 	now time.Time,
 ) slotDemandSpec {
 	queueTimeout := s.cfg.QueueTimeout
@@ -50,14 +111,17 @@ func (s *Scheduler) buildSlotDemandSpecLocked(
 		}
 	}
 	return slotDemandSpec{
-		owner:    sess,
-		deadline: deadline,
+		owner:     sess,
+		deadline:  deadline,
+		streamKey: StreamKeyForRequest(req),
+		isJump:    req.SeekByTime,
 	}
 }
 
-// PlaybackPressure reports whether interactive foreground playback currently
-// has queued waiters or saturates all scheduler compute slots. Idle sessions
-// without held compute slots and background prefetch work alone return false.
+// PlaybackPressure reports whether interactive foreground video playback
+// currently has queued waiters or saturates all scheduler compute slots. Idle
+// sessions without held compute slots, dedicated interactive audio pool jobs,
+// and background prefetch work alone return false.
 // This method is lock-free and allocation-free.
 func (s *Scheduler) PlaybackPressure() bool {
 	if s == nil {
@@ -108,6 +172,8 @@ func (s *Scheduler) enqueueSlotWaiterLocked(spec slotDemandSpec, now time.Time) 
 		seq:        s.waiterSeq,
 		enqueuedAt: now,
 		deadline:   spec.deadline,
+		streamKey:  spec.streamKey,
+		isJump:     spec.isJump,
 		grantCh:    make(chan struct{}, 1),
 	}
 	w.elem = s.waitQueue.PushBack(w)
@@ -162,9 +228,24 @@ func (s *Scheduler) removeWaiterLocked(w *slotWaiter) *slotWaiter {
 	return w
 }
 
-// pickNextWaiterLocked selects the queued immediate-playhead waiter with the
-// earliest deadline (EDF), breaking ties by FIFO arrival sequence.
+func waiterEarlierEDF(a, b *slotWaiter) bool {
+	return a.deadline.Before(b.deadline) || (a.deadline.Equal(b.deadline) && a.seq < b.seq)
+}
+
 func (s *Scheduler) pickNextWaiterLocked() *slotWaiter {
+	return s.pickNextWaiterWithAffinityLocked("")
+}
+
+// pickNextWaiterWithAffinityLocked selects the next queued immediate-playhead waiter:
+//  1. Strict EDF whenever the tightest waiter has <= urgentDeadlineSlack left
+//     or strictly leads the next candidate by > sameDeadlineBand.
+//  2. Within the same non-urgent deadline band, prefers a warm helper affinity
+//     match (w.streamKey == warmStreamKey, bounded to maxConsecutiveAffinity)
+//     so Rust CachedStreamSession state stays hot across segments/seeks.
+//  3. Within the same non-urgent deadline band, protects steady sequential
+//     playback (!isJump) ahead of scrubbing jumps (isJump) up to
+//     maxConsecutiveSeqPromotions before falling back to strict EDF.
+func (s *Scheduler) pickNextWaiterWithAffinityLocked(warmStreamKey string) *slotWaiter {
 	if s.closed {
 		return nil
 	}
@@ -172,26 +253,97 @@ func (s *Scheduler) pickNextWaiterLocked() *slotWaiter {
 	if front == nil {
 		return nil
 	}
-	best := front.Value.(*slotWaiter)
+	earliest := front.Value.(*slotWaiter)
 	for e := front.Next(); e != nil; e = e.Next() {
 		w := e.Value.(*slotWaiter)
-		if w.deadline.Before(best.deadline) || (w.deadline.Equal(best.deadline) && w.seq < best.seq) {
-			best = w
+		if waiterEarlierEDF(w, earliest) {
+			earliest = w
 		}
 	}
-	if best.elem != front {
+
+	now := s.nowTime()
+	chosen := earliest
+	usedAffinity := false
+	usedSeqProtection := false
+
+	if earliest.deadline.Sub(now) > urgentDeadlineSlack {
+		bandCutoff := earliest.deadline.Add(sameDeadlineBand)
+		var (
+			bestAffSeq  *slotWaiter
+			bestAffJump *slotWaiter
+			bestSeq     *slotWaiter
+		)
+		allowAffinity := warmStreamKey != "" &&
+			!(s.lastAffinityKey == warmStreamKey && s.consecutiveAffinity >= maxConsecutiveAffinity)
+
+		for e := front; e != nil; e = e.Next() {
+			w := e.Value.(*slotWaiter)
+			if w.deadline.After(bandCutoff) {
+				continue
+			}
+			if !w.isJump && (bestSeq == nil || waiterEarlierEDF(w, bestSeq)) {
+				bestSeq = w
+			}
+			if allowAffinity && w.streamKey == warmStreamKey {
+				if !w.isJump {
+					if bestAffSeq == nil || waiterEarlierEDF(w, bestAffSeq) {
+						bestAffSeq = w
+					}
+				} else if bestAffJump == nil || waiterEarlierEDF(w, bestAffJump) {
+					bestAffJump = w
+				}
+			}
+		}
+
+		switch {
+		case bestAffSeq != nil:
+			chosen = bestAffSeq
+			usedAffinity = true
+		case bestSeq != nil && earliest.isJump && s.consecutiveSeqPromotions < maxConsecutiveSeqPromotions:
+			chosen = bestSeq
+			usedSeqProtection = true
+		case bestAffJump != nil && (!earliest.isJump || bestSeq == nil || s.consecutiveSeqPromotions >= maxConsecutiveSeqPromotions):
+			if earliest.isJump {
+				chosen = bestAffJump
+				usedAffinity = true
+			}
+		}
+	}
+
+	if usedAffinity {
+		if s.lastAffinityKey == warmStreamKey {
+			s.consecutiveAffinity++
+		} else {
+			s.lastAffinityKey = warmStreamKey
+			s.consecutiveAffinity = 1
+		}
+	} else {
+		s.consecutiveAffinity = 0
+		s.lastAffinityKey = ""
+	}
+	if usedSeqProtection {
+		s.consecutiveSeqPromotions++
+	} else if chosen.isJump {
+		s.consecutiveSeqPromotions = 0
+	}
+
+	if chosen.elem != front {
 		s.deadlinePromotions.Add(1)
 	}
-	return s.removeWaiterLocked(best)
+	return s.removeWaiterLocked(chosen)
 }
 
 func (s *Scheduler) releaseSlot(isBg bool) {
 	s.mu.Lock()
-	s.releaseSlotLocked(isBg)
+	s.releaseSlotWithAffinityLocked(isBg, "")
 	s.mu.Unlock()
 }
 
 func (s *Scheduler) releaseSlotLocked(isBg bool) {
+	s.releaseSlotWithAffinityLocked(isBg, "")
+}
+
+func (s *Scheduler) releaseSlotWithAffinityLocked(isBg bool, warmStreamKey string) {
 	if s.usedSlots > 0 {
 		s.usedSlots--
 	}
@@ -199,7 +351,7 @@ func (s *Scheduler) releaseSlotLocked(isBg bool) {
 		s.bgUsedSlots--
 	}
 
-	if w := s.pickNextWaiterLocked(); w != nil {
+	if w := s.pickNextWaiterWithAffinityLocked(warmStreamKey); w != nil {
 		s.usedSlots++
 		s.fgUsedSlots.Store(int64(s.usedSlots - s.bgUsedSlots))
 		w.grantCh <- struct{}{}

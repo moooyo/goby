@@ -26,7 +26,6 @@ import (
 	"github.com/moooyo/goby/internal/kernel/probe"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
-	mpcompute "github.com/moooyo/goby/internal/mediaplane/compute"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/segcache"
@@ -292,7 +291,7 @@ func TestSchedulerTranscodeAdapterSpecDemuxAndBurnSubtitle(t *testing.T) {
 	}
 	defer func() { _ = sched.Close() }()
 
-	adapter := mpcompute.NewAdapter(mpcompute.AdapterConfig{
+	adapter := mediaplane.NewTranscodeAdapter(mediaplane.TranscodeAdapterConfig{
 		Scheduler: sched,
 		Blobs:     memBlobs,
 	})
@@ -401,7 +400,7 @@ func TestSchedulerTranscodeAdapterSpecDemuxAndBurnSubtitle(t *testing.T) {
 	}
 	defer func() { _ = memBackend.Close() }()
 
-	adapterWithRange := mpcompute.NewAdapter(mpcompute.AdapterConfig{
+	adapterWithRange := mediaplane.NewTranscodeAdapter(mediaplane.TranscodeAdapterConfig{
 		Scheduler: sched,
 		Blobs:     memBlobs,
 	})
@@ -591,7 +590,7 @@ func TestSchedulerTranscodeAdapterScheduleForwarding(t *testing.T) {
 		t.Fatalf("NewScheduler: %v", err)
 	}
 	defer func() { _ = sched.Close() }()
-	adapter := mpcompute.NewAdapter(mpcompute.AdapterConfig{Scheduler: sched})
+	adapter := mediaplane.NewTranscodeAdapter(mediaplane.TranscodeAdapterConfig{Scheduler: sched})
 	schedule := []cmaf.SegmentSpec{
 		{StartMS: 0, EndMS: 3840},
 		{StartMS: 3840, EndMS: 8120},
@@ -693,7 +692,7 @@ func TestSchedulerTranscodeAdapterZeroDoublePutEndToEnd(t *testing.T) {
 	}
 	defer sched.Close()
 
-	adapter := mpcompute.NewAdapter(mpcompute.AdapterConfig{Scheduler: sched})
+	adapter := mediaplane.NewTranscodeAdapter(mediaplane.TranscodeAdapterConfig{Scheduler: sched})
 	if !adapter.CachesSegments() {
 		t.Fatalf("expected schedulerTranscodeAdapter.CachesSegments() == true")
 	}

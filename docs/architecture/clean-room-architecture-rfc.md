@@ -38,7 +38,7 @@ The [node lifecycle](../../cmd/goby/node_lifecycle.go) separates construction fr
 
 1. Opens foreground and background PostgreSQL pools and runs baseline schema initialization.
 2. Loads signing keys, buffering policy, and warms the in-memory revocation cache.
-3. Starts the in-process [event bus](../../internal/platform/bus), `goby-search` subprocess, warm `goby-media-worker` profiles (`gpu`, `cpu`, `font`), catalog synchronization, playstate flusher, and background job consumers.
+3. Starts the in-process [event bus](../../internal/platform/bus), `goby-search` subprocess, the three isolated `goby-media-worker` pools (`VideoPool` on `--profile gpu`, `InteractiveCPUPool` and `BackgroundCPUPool` on `--profile cpu`), catalog synchronization, playstate flusher, and background job consumers.
 4. Exposes the HTTP listener (default `:8096`) with `/healthz` and `/readyz`.
 
 On shutdown, the server stops accepting HTTP requests, cancels periodic loops, lets active handlers and background jobs exit cleanly, flushes dirty playstate, and closes helper subprocesses, caches and database pools. Any interrupted durable job remains recoverable via lease expiry on restart.
