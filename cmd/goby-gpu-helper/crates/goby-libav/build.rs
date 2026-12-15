@@ -8,6 +8,7 @@ const LIBAV_PKGS: &[&str] = &[
     "libavfilter",
     "libavutil",
     "libswresample",
+    "libswscale",
 ];
 
 fn run_pkg_config(flag: &str, pkgs: &[&str]) -> Vec<String> {
@@ -100,12 +101,12 @@ fn main() {
         .arg("--default-enum-style=consts")
         .args([
             "--allowlist-function",
-            "av_.*|avcodec_.*|avformat_.*|avio_.*|avfilter_.*|swr_.*|goby_.*",
+            "av_.*|avcodec_.*|avformat_.*|avio_.*|avfilter_.*|swr_.*|sws_.*|goby_.*",
         ])
-        .args(["--allowlist-type", "AV.*|SwrContext"])
+        .args(["--allowlist-type", "AV.*|SwrContext|SwsContext"])
         .args([
             "--allowlist-var",
-            "AV_.*|AVFMT_.*|AVCODEC_.*|AVMEDIA_.*|AVCOL_.*|AVSEEK_.*",
+            "AV_.*|AVFMT_.*|AVCODEC_.*|AVMEDIA_.*|AVCOL_.*|AVSEEK_.*|SWS_.*",
         ])
         .arg("--")
         .args(&cflags)

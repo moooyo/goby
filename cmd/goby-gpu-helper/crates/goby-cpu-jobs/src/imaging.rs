@@ -1,4 +1,4 @@
-use std::ffi::{c_int, c_void};
+use std::ffi::c_int;
 use std::fs::File;
 use std::io::Write;
 use std::ptr;
@@ -9,7 +9,7 @@ use serde::{Deserialize, Deserializer};
 use goby_helper_wire::{CancelState, JobResult, JobStartPayload};
 use goby_libav::{
     av_err_eagain, av_err_eof, av_err_string, ffi, rational, to_cstring, AvCodecCtx, AvDict,
-    AvFilterGraph, AvFormatInput, AvFrame, AvPacket,
+    AvFormatInput, AvFrame, AvPacket, SwsScaler,
 };
 
 const DEFAULT_QUALITY: i32 = 85;
@@ -238,7 +238,7 @@ fn decode_single_frame(
     Ok(false)
 }
 
-/// Decodes a single image from `in_file`, downscales via `libavfilter` SIMD `scale=flags=area`,
+/// Decodes a single image from `in_file`, downscales via direct `libswscale` (`SWS_AREA`),
 /// encodes to JPEG/WebP/PNG, and writes the encoded image directly to `out_file`.
 pub fn run_resize_image(
     spec: &ResizeImageSpec,
@@ -418,14 +418,12 @@ pub fn run_resize_image(
         Err(res) => return res,
     }
 
-    let (frame_w, frame_h, frame_fmt, frame_sar, color_space, color_range) = unsafe {
+    let (frame_w, frame_h, color_space, color_range) = unsafe {
         let f = &*frame.as_ptr();
         let par = &*(*in_vstream).codecpar;
         (
             f.width,
             f.height,
-            f.format,
-            f.sample_aspect_ratio,
             if f.colorspace != ffi::AVCOL_SPC_UNSPECIFIED {
                 f.colorspace
             } else {
@@ -451,162 +449,23 @@ pub fn run_resize_image(
         spec.target_height,
         require_even,
     );
-    let target_pixfmt = match fmt_norm {
-        "webp" => "yuv420p",
-        "png" => "rgba",
-        _ => "yuvj420p",
+    let (dst_pix_fmt, dst_color_space, dst_color_range) = match fmt_norm {
+        "webp" => (
+            ffi::AV_PIX_FMT_YUV420P,
+            ffi::AVCOL_SPC_BT470BG,
+            ffi::AVCOL_RANGE_MPEG,
+        ),
+        "png" => (
+            ffi::AV_PIX_FMT_RGBA,
+            ffi::AVCOL_SPC_RGB,
+            ffi::AVCOL_RANGE_JPEG,
+        ),
+        _ => (
+            ffi::AV_PIX_FMT_YUVJ420P,
+            ffi::AVCOL_SPC_BT470BG,
+            ffi::AVCOL_RANGE_JPEG,
+        ),
     };
-
-    let Some(mut graph) = AvFilterGraph::alloc() else {
-        return JobResult::error("oom", false, "failed to allocate AVFilterGraph");
-    };
-    unsafe {
-        (*graph.as_mut_ptr()).nb_threads = 2;
-    }
-
-    let buf_name = to_cstring("buffer").unwrap();
-    let sink_name = to_cstring("buffersink").unwrap();
-    let buffersrc = unsafe { ffi::avfilter_get_by_name(buf_name.as_ptr()) };
-    let buffersink = unsafe { ffi::avfilter_get_by_name(sink_name.as_ptr()) };
-    if buffersrc.is_null() || buffersink.is_null() {
-        return JobResult::error(
-            "filter_init_failed",
-            true,
-            "buffer/buffersink filters unavailable",
-        );
-    }
-
-    let in_label = to_cstring("in").unwrap();
-    let out_label = to_cstring("out").unwrap();
-    let src_ctx = unsafe {
-        ffi::avfilter_graph_alloc_filter(graph.as_mut_ptr(), buffersrc, in_label.as_ptr())
-    };
-    if src_ctx.is_null() {
-        return JobResult::error("oom", false, "failed to alloc buffer filter");
-    }
-
-    let par = unsafe { ffi::av_buffersrc_parameters_alloc() };
-    if par.is_null() {
-        return JobResult::error("oom", false, "failed to alloc AVBufferSrcParameters");
-    }
-    let set_err = unsafe {
-        (*par).format = frame_fmt;
-        (*par).time_base = rational(1, 25);
-        (*par).width = frame_w;
-        (*par).height = frame_h;
-        (*par).sample_aspect_ratio = frame_sar;
-        (*par).frame_rate = rational(25, 1);
-        ffi::goby_buffersrc_set_color(par, color_space, color_range);
-        let rc = ffi::av_buffersrc_parameters_set(src_ctx, par);
-        ffi::av_free(par as *mut c_void);
-        rc
-    };
-    if set_err < 0 {
-        return JobResult::error(
-            "filter_init_failed",
-            true,
-            format!("buffersrc_parameters_set failed: {}", av_err_string(set_err)),
-        );
-    }
-
-    let init_err = unsafe { ffi::avfilter_init_str(src_ctx, ptr::null()) };
-    if init_err < 0 {
-        return JobResult::error(
-            "filter_init_failed",
-            true,
-            format!("buffersrc init failed: {}", av_err_string(init_err)),
-        );
-    }
-
-    let mut sink_ctx: *mut ffi::AVFilterContext = ptr::null_mut();
-    let sink_err = unsafe {
-        ffi::avfilter_graph_create_filter(
-            &mut sink_ctx,
-            buffersink,
-            out_label.as_ptr(),
-            ptr::null(),
-            ptr::null_mut(),
-            graph.as_mut_ptr(),
-        )
-    };
-    if sink_err < 0 {
-        return JobResult::error(
-            "filter_init_failed",
-            true,
-            format!("buffersink create failed: {}", av_err_string(sink_err)),
-        );
-    }
-
-    let mut outputs = unsafe { ffi::avfilter_inout_alloc() };
-    let mut inputs = unsafe { ffi::avfilter_inout_alloc() };
-    if outputs.is_null() || inputs.is_null() {
-        unsafe {
-            ffi::avfilter_inout_free(&mut outputs);
-            ffi::avfilter_inout_free(&mut inputs);
-        }
-        return JobResult::error("oom", false, "failed to alloc AVFilterInOut");
-    }
-    unsafe {
-        (*outputs).name = ffi::av_strdup(in_label.as_ptr());
-        (*outputs).filter_ctx = src_ctx;
-        (*outputs).pad_idx = 0;
-        (*outputs).next = ptr::null_mut();
-
-        (*inputs).name = ffi::av_strdup(out_label.as_ptr());
-        (*inputs).filter_ctx = sink_ctx;
-        (*inputs).pad_idx = 0;
-        (*inputs).next = ptr::null_mut();
-    }
-    if unsafe { (*outputs).name.is_null() || (*inputs).name.is_null() } {
-        unsafe {
-            ffi::avfilter_inout_free(&mut inputs);
-            ffi::avfilter_inout_free(&mut outputs);
-        }
-        return JobResult::error("oom", false, "failed to duplicate filter pad names");
-    }
-
-    let filter_descr = format!(
-        "scale=w={}:h={}:flags=area,format={}",
-        dst_w, dst_h, target_pixfmt
-    );
-    let descr_cstr = to_cstring(&filter_descr).unwrap();
-    let parse_err = unsafe {
-        ffi::avfilter_graph_parse_ptr(
-            graph.as_mut_ptr(),
-            descr_cstr.as_ptr(),
-            &mut inputs,
-            &mut outputs,
-            ptr::null_mut(),
-        )
-    };
-    unsafe {
-        ffi::avfilter_inout_free(&mut inputs);
-        ffi::avfilter_inout_free(&mut outputs);
-    }
-    if parse_err < 0 {
-        return JobResult::error(
-            "filter_init_failed",
-            true,
-            format!(
-                "image filter graph '{}' parse failed: {}",
-                filter_descr,
-                av_err_string(parse_err)
-            ),
-        );
-    }
-
-    let cfg_err = unsafe { ffi::avfilter_graph_config(graph.as_mut_ptr(), ptr::null_mut()) };
-    if cfg_err < 0 {
-        return JobResult::error(
-            "filter_init_failed",
-            true,
-            format!(
-                "image filter graph '{}' config failed: {}",
-                filter_descr,
-                av_err_string(cfg_err)
-            ),
-        );
-    }
 
     let Some(mut enc_ctx) = AvCodecCtx::alloc(enc) else {
         return JobResult::error("oom", false, "failed to alloc image encoder context");
@@ -615,15 +474,16 @@ pub fn run_resize_image(
     let mut enc_opts = AvDict::new();
     unsafe {
         let ctx = enc_ctx.as_mut_ptr();
-        (*ctx).width = ffi::av_buffersink_get_w(sink_ctx);
-        (*ctx).height = ffi::av_buffersink_get_h(sink_ctx);
-        (*ctx).pix_fmt = ffi::av_buffersink_get_format(sink_ctx) as ffi::AVPixelFormat;
-        (*ctx).sample_aspect_ratio = ffi::av_buffersink_get_sample_aspect_ratio(sink_ctx);
+        (*ctx).width = dst_w;
+        (*ctx).height = dst_h;
+        (*ctx).pix_fmt = dst_pix_fmt;
+        (*ctx).sample_aspect_ratio = rational(1, 1);
+        (*ctx).colorspace = dst_color_space;
+        (*ctx).color_range = dst_color_range;
         (*ctx).time_base = rational(1, 25);
         (*ctx).thread_count = 1;
         match fmt_norm {
             "jpeg" => {
-                (*ctx).color_range = ffi::AVCOL_RANGE_JPEG;
                 (*ctx).flags |= ffi::AV_CODEC_FLAG_QSCALE as c_int;
                 (*ctx).global_quality = qscale * QP2LAMBDA;
             }
@@ -649,52 +509,51 @@ pub fn run_resize_image(
         );
     }
 
-    let Some(mut filt_frame) = AvFrame::alloc() else {
-        return JobResult::error("oom", false, "failed to allocate filter AVFrame");
+    let Some(mut dst_frame) = AvFrame::alloc() else {
+        return JobResult::error("oom", false, "failed to allocate resized AVFrame");
     };
+    unsafe {
+        let f = dst_frame.as_mut_ptr();
+        (*f).width = dst_w;
+        (*f).height = dst_h;
+        (*f).format = dst_pix_fmt as c_int;
+        (*f).sample_aspect_ratio = rational(1, 1);
+        let buf_err = ffi::av_frame_get_buffer(f, 0);
+        if buf_err < 0 {
+            return JobResult::error(
+                "oom",
+                false,
+                format!("failed to alloc resized frame buffer: {}", av_err_string(buf_err)),
+            );
+        }
+    }
     let Some(mut enc_pkt) = AvPacket::alloc() else {
         return JobResult::error("oom", false, "failed to allocate encoder AVPacket");
     };
 
-    unsafe {
-        let f = frame.as_mut_ptr();
-        (*f).pts = 0;
-        (*f).pict_type = ffi::AV_PICTURE_TYPE_NONE;
-    }
-    let push_err = unsafe {
-        ffi::av_buffersrc_add_frame_flags(
-            src_ctx,
-            frame.as_mut_ptr(),
-            (ffi::AV_BUFFERSRC_FLAG_KEEP_REF | ffi::AV_BUFFERSRC_FLAG_PUSH) as c_int,
-        )
-    };
-    if push_err < 0 {
-        return JobResult::error(
-            "filter_failed",
-            true,
-            format!("buffersrc_add_frame failed: {}", av_err_string(push_err)),
-        );
-    }
-
-    let pull_err = unsafe { ffi::av_buffersink_get_frame(sink_ctx, filt_frame.as_mut_ptr()) };
-    if pull_err < 0 {
-        return JobResult::error(
-            "filter_failed",
-            true,
-            format!("buffersink_get_frame failed: {}", av_err_string(pull_err)),
-        );
+    let mut scaler = SwsScaler::new();
+    if let Err(err) = scaler.scale_frame(
+        frame.as_ptr(),
+        dst_frame.as_mut_ptr(),
+        color_space,
+        color_range,
+        dst_color_space,
+        dst_color_range,
+        ffi::SWS_AREA as c_int,
+    ) {
+        return JobResult::error("scale_failed", true, err);
     }
 
     unsafe {
-        let f = filt_frame.as_mut_ptr();
+        let f = dst_frame.as_mut_ptr();
         (*f).pts = 0;
         (*f).pict_type = ffi::AV_PICTURE_TYPE_NONE;
         if fmt_norm == "jpeg" {
             (*f).quality = qscale * QP2LAMBDA;
         }
     }
-    let send_err = unsafe { ffi::avcodec_send_frame(enc_ctx.as_mut_ptr(), filt_frame.as_ptr()) };
-    filt_frame.unref();
+    let send_err = unsafe { ffi::avcodec_send_frame(enc_ctx.as_mut_ptr(), dst_frame.as_ptr()) };
+    dst_frame.unref();
     if send_err < 0 {
         return JobResult::error(
             "encode_failed",
@@ -857,5 +716,54 @@ mod tests {
         assert!(validate_pixel_budget(10000, 10000, 0).is_err());
         assert!(validate_pixel_budget(0, 100, 64_000_000).is_err());
         assert!(validate_pixel_budget(100, -1, 64_000_000).is_err());
+    }
+
+    #[test]
+    fn sws_scaler_resizes_rgba_to_yuvj420p_and_png_rgba() {
+        let mut src = AvFrame::alloc().expect("alloc src");
+        unsafe {
+            let f = src.as_mut_ptr();
+            (*f).width = 64;
+            (*f).height = 36;
+            (*f).format = ffi::AV_PIX_FMT_RGBA as c_int;
+            assert!(ffi::av_frame_get_buffer(f, 0) >= 0);
+            let linesize = (*f).linesize[0] as usize;
+            let buf = std::slice::from_raw_parts_mut((*f).data[0], linesize * 36);
+            for y in 0..36 {
+                for x in 0..64 {
+                    let off = y * linesize + x * 4;
+                    buf[off] = 200;
+                    buf[off + 1] = 100;
+                    buf[off + 2] = 50;
+                    buf[off + 3] = 255;
+                }
+            }
+        }
+
+        let mut scaler = SwsScaler::new();
+        for (dst_fmt, dst_cs, dst_range) in [
+            (ffi::AV_PIX_FMT_YUVJ420P, ffi::AVCOL_SPC_BT470BG, ffi::AVCOL_RANGE_JPEG),
+            (ffi::AV_PIX_FMT_RGBA, ffi::AVCOL_SPC_RGB, ffi::AVCOL_RANGE_JPEG),
+        ] {
+            let mut dst = AvFrame::alloc().expect("alloc dst");
+            unsafe {
+                let f = dst.as_mut_ptr();
+                (*f).width = 32;
+                (*f).height = 18;
+                (*f).format = dst_fmt as c_int;
+                assert!(ffi::av_frame_get_buffer(f, 0) >= 0);
+            }
+            scaler
+                .scale_frame(
+                    src.as_ptr(),
+                    dst.as_mut_ptr(),
+                    ffi::AVCOL_SPC_RGB,
+                    ffi::AVCOL_RANGE_JPEG,
+                    dst_cs,
+                    dst_range,
+                    ffi::SWS_AREA as c_int,
+                )
+                .expect("sws scale_frame");
+        }
     }
 }

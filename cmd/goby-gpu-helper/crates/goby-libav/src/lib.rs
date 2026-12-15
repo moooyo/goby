@@ -343,6 +343,162 @@ impl Drop for SwrCtx {
     }
 }
 
+fn is_yuvj_pix_fmt(fmt: ffi::AVPixelFormat) -> bool {
+    matches!(
+        fmt,
+        ffi::AV_PIX_FMT_YUVJ420P
+            | ffi::AV_PIX_FMT_YUVJ422P
+            | ffi::AV_PIX_FMT_YUVJ444P
+            | ffi::AV_PIX_FMT_YUVJ440P
+            | ffi::AV_PIX_FMT_YUVJ411P
+    )
+}
+
+fn sws_cs_from_av_colorspace(cs: ffi::AVColorSpace) -> c_int {
+    match cs {
+        ffi::AVCOL_SPC_BT709 => ffi::SWS_CS_ITU709 as c_int,
+        ffi::AVCOL_SPC_FCC => ffi::SWS_CS_FCC as c_int,
+        ffi::AVCOL_SPC_SMPTE240M => ffi::SWS_CS_SMPTE240M as c_int,
+        ffi::AVCOL_SPC_BT2020_NCL | ffi::AVCOL_SPC_BT2020_CL => ffi::SWS_CS_BT2020 as c_int,
+        _ => ffi::SWS_CS_ITU601 as c_int,
+    }
+}
+
+/// RAII wrapper around `libswscale`'s `SwsContext` for direct SIMD scaling and
+/// pixel-format conversion without constructing an `AVFilterGraph`.
+pub struct SwsScaler {
+    ptr: *mut ffi::SwsContext,
+}
+
+impl SwsScaler {
+    pub fn new() -> Self {
+        Self {
+            ptr: ptr::null_mut(),
+        }
+    }
+
+    /// Scales and converts `src` into `dst` (which must already have its target
+    /// `width`, `height`, `format`, and allocated plane buffers). Reuses the
+    /// cached `SwsContext` whenever input/output geometry and formats match.
+    pub fn scale_frame(
+        &mut self,
+        src: *const ffi::AVFrame,
+        dst: *mut ffi::AVFrame,
+        src_color_space: ffi::AVColorSpace,
+        src_color_range: ffi::AVColorRange,
+        dst_color_space: ffi::AVColorSpace,
+        dst_color_range: ffi::AVColorRange,
+        flags: c_int,
+    ) -> Result<(), String> {
+        if src.is_null() || dst.is_null() {
+            return Err("sws_scale: null src or dst AVFrame".to_string());
+        }
+        unsafe {
+            let s = &*src;
+            let d = &mut *dst;
+            let src_fmt = s.format as ffi::AVPixelFormat;
+            let dst_fmt = d.format as ffi::AVPixelFormat;
+            if s.width <= 0 || s.height <= 0 || d.width <= 0 || d.height <= 0 {
+                return Err(format!(
+                    "sws_scale: invalid dimensions {}x{} -> {}x{}",
+                    s.width, s.height, d.width, d.height
+                ));
+            }
+            let ctx = ffi::sws_getCachedContext(
+                self.ptr,
+                s.width,
+                s.height,
+                src_fmt,
+                d.width,
+                d.height,
+                dst_fmt,
+                flags,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null(),
+            );
+            if ctx.is_null() {
+                return Err(format!(
+                    "sws_getCachedContext failed ({}x{} {} -> {}x{} {})",
+                    s.width,
+                    s.height,
+                    pix_fmt_name(src_fmt).unwrap_or_else(|| src_fmt.to_string()),
+                    d.width,
+                    d.height,
+                    pix_fmt_name(dst_fmt).unwrap_or_else(|| dst_fmt.to_string())
+                ));
+            }
+            self.ptr = ctx;
+
+            let eff_src_cs = if s.colorspace != ffi::AVCOL_SPC_UNSPECIFIED {
+                s.colorspace
+            } else {
+                src_color_space
+            };
+            let eff_src_range = if s.color_range != ffi::AVCOL_RANGE_UNSPECIFIED {
+                s.color_range
+            } else {
+                src_color_range
+            };
+            let src_full: c_int = if eff_src_range == ffi::AVCOL_RANGE_JPEG || is_yuvj_pix_fmt(src_fmt) {
+                1
+            } else {
+                0
+            };
+            let dst_full: c_int = if dst_color_range == ffi::AVCOL_RANGE_JPEG || is_yuvj_pix_fmt(dst_fmt) {
+                1
+            } else {
+                0
+            };
+            let inv_table = ffi::sws_getCoefficients(sws_cs_from_av_colorspace(eff_src_cs));
+            let table = ffi::sws_getCoefficients(sws_cs_from_av_colorspace(dst_color_space));
+            // Best-effort: sws_setColorspaceDetails returns -1 for non-YUV formats (e.g. RGBA/PAL8),
+            // which libswscale converts directly via its internal format table.
+            let _ = ffi::sws_setColorspaceDetails(
+                self.ptr,
+                inv_table,
+                src_full,
+                table,
+                dst_full,
+                0,
+                1 << 16,
+                1 << 16,
+            );
+
+            let out_h = ffi::sws_scale(
+                self.ptr,
+                s.data.as_ptr() as *const *const u8,
+                s.linesize.as_ptr(),
+                0,
+                s.height,
+                d.data.as_mut_ptr(),
+                d.linesize.as_ptr(),
+            );
+            if out_h <= 0 {
+                return Err(format!("sws_scale returned {}", out_h));
+            }
+            d.colorspace = dst_color_space;
+            d.color_range = dst_color_range;
+        }
+        Ok(())
+    }
+}
+
+impl Default for SwsScaler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for SwsScaler {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { ffi::sws_freeContext(self.ptr) };
+            self.ptr = ptr::null_mut();
+        }
+    }
+}
+
 pub struct AvAudioFifo {
     ptr: *mut ffi::AVAudioFifo,
 }
