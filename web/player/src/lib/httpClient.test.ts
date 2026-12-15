@@ -1,0 +1,179 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  ApiError,
+  HttpClient,
+  buildPathWithQuery,
+  nonNegativeInt,
+  parseErrorResponse,
+  positiveInt,
+  trimNonEmpty,
+  type FetchFn,
+} from '../../../shared/httpClient.ts';
+import { NativeApiError } from '../../../shared/nativeSdk.ts';
+
+test('HttpClient injects Bearer token, skips auth on anonymous requests, and triggers onUnauthorized on 401', async () => {
+  const calls: Array<{ url: string; init?: RequestInit }> = [];
+  let unauthorizedCalls = 0;
+
+  const fetchImpl: FetchFn = async (input, init) => {
+    calls.push({ url: input, init });
+    if (input.endsWith('/api/v1/public')) {
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (input.endsWith('/api/v1/expired')) {
+      return new Response(
+        JSON.stringify({ error: { code: 'token_expired', message: 'session expired' } }),
+        { status: 401, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    if (input.endsWith('/api/v1/empty')) {
+      return new Response(null, { status: 204 });
+    }
+    if (input.endsWith('/api/v1/text')) {
+      return new Response('hello text', { status: 200 });
+    }
+    if (input.endsWith('/api/v1/blob')) {
+      return new Response(new Uint8Array([1, 2, 3]), {
+        status: 200,
+        headers: { 'Content-Type': 'application/octet-stream' },
+      });
+    }
+    return new Response(JSON.stringify({ value: 42 }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  };
+
+  const client = new HttpClient({
+    baseUrl: 'https://goby.example///',
+    fetchImpl,
+    credentials: 'omit',
+    cache: 'no-store',
+    onUnauthorized: () => {
+      unauthorizedCalls += 1;
+    },
+    createError: (status, code, message) => new NativeApiError(status, code, message),
+  });
+
+  assert.equal(client.getBaseUrl(), 'https://goby.example');
+  assert.equal(client.hasToken(), false);
+  assert.equal(client.buildEventsUrl(), null);
+
+  client.setToken('  tok-abc  ');
+  assert.equal(client.getToken(), 'tok-abc');
+  assert.equal(client.hasToken(), true);
+  assert.equal(
+    client.buildEventsUrl(),
+    'https://goby.example/api/v1/events?access_token=tok-abc',
+  );
+
+  // Anonymous request does not send Authorization header.
+  const pub = await client.requestJson<{ ok: boolean }>('GET', '/api/v1/public', undefined, {
+    anonymous: true,
+  });
+  assert.equal(pub.ok, true);
+  assert.equal((calls[0].init?.headers as Record<string, string>).Authorization, undefined);
+  assert.equal(calls[0].init?.credentials, 'omit');
+  assert.equal(calls[0].init?.cache, 'no-store');
+
+  // Authenticated JSON request sends Bearer token and forwards AbortSignal.
+  const controller = new AbortController();
+  const data = await client.requestJson<{ value: number }>(
+    'POST',
+    '/api/v1/data',
+    { a: 1 },
+    { signal: controller.signal },
+  );
+  assert.equal(data.value, 42);
+  assert.equal((calls[1].init?.headers as Record<string, string>).Authorization, 'Bearer tok-abc');
+  assert.equal(
+    (calls[1].init?.headers as Record<string, string>)['Content-Type'],
+    'application/json',
+  );
+  assert.equal(calls[1].init?.signal, controller.signal);
+
+  // 204 returns undefined, text and blob helpers decode cleanly.
+  assert.equal(await client.requestJson<void>('DELETE', '/api/v1/empty'), undefined);
+  await client.requestVoid('POST', '/api/v1/empty', { done: true });
+  assert.equal(await client.requestText('GET', '/api/v1/text'), 'hello text');
+  const blob = await client.requestBlob('GET', '/api/v1/blob');
+  assert.equal(blob.size, 3);
+
+  // 401 on authenticated request fires onUnauthorized and throws custom ApiError subclass.
+  await assert.rejects(
+    () => client.requestJson('GET', '/api/v1/expired'),
+    (err: unknown) =>
+      err instanceof NativeApiError &&
+      err instanceof ApiError &&
+      err.status === 401 &&
+      err.code === 'token_expired' &&
+      err.message === 'session expired',
+  );
+  assert.equal(unauthorizedCalls, 1);
+
+  // 401 on anonymous request does NOT fire onUnauthorized.
+  await assert.rejects(
+    () => client.requestJson('GET', '/api/v1/expired', undefined, { anonymous: true }),
+    (err: unknown) => err instanceof NativeApiError && err.status === 401,
+  );
+  assert.equal(unauthorizedCalls, 1);
+
+  // Keepalive fire-and-forget posts with keepalive=true when token is present.
+  client.sendJsonKeepalive('/api/v1/playback/progress', { position_ms: 1234 });
+  const keepaliveCall = calls[calls.length - 1];
+  assert.equal(keepaliveCall.url, 'https://goby.example/api/v1/playback/progress');
+  assert.equal(keepaliveCall.init?.keepalive, true);
+  assert.equal(
+    (keepaliveCall.init?.headers as Record<string, string>).Authorization,
+    'Bearer tok-abc',
+  );
+
+  // Blank token clears session.
+  client.setToken('   ');
+  assert.equal(client.hasToken(), false);
+  const countBefore = calls.length;
+  client.sendJsonKeepalive('/api/v1/playback/progress', { position_ms: 5678 });
+  assert.equal(calls.length, countBefore);
+});
+
+test('parseErrorResponse falls back cleanly for non-JSON and empty error bodies', async () => {
+  const plainErr = await parseErrorResponse(new Response('Bad Gateway upstream', { status: 502 }));
+  assert.ok(plainErr instanceof ApiError);
+  assert.equal(plainErr.status, 502);
+  assert.equal(plainErr.code, 'http_502');
+  assert.equal(plainErr.message, 'Bad Gateway upstream');
+
+  const emptyErr = await parseErrorResponse(new Response('', { status: 500 }));
+  assert.equal(emptyErr.status, 500);
+  assert.equal(emptyErr.code, 'http_500');
+  assert.equal(emptyErr.message, 'Request failed with HTTP 500');
+});
+
+test('buildPathWithQuery and numeric/string sanitizers serialize clean query strings', () => {
+  assert.equal(trimNonEmpty('  hello  '), 'hello');
+  assert.equal(trimNonEmpty('   '), undefined);
+  assert.equal(positiveInt(12.9), 12);
+  assert.equal(positiveInt(0), undefined);
+  assert.equal(positiveInt(Number.NaN), undefined);
+  assert.equal(nonNegativeInt(0), 0);
+  assert.equal(nonNegativeInt(-1), undefined);
+
+  assert.equal(
+    buildPathWithQuery('/api/v1/items', {
+      q: trimNonEmpty('  dune  '),
+      genre: ['Sci-Fi', ' Drama ', ''],
+      year: [2021, Number.NaN, 2024],
+      watched: false,
+      limit: positiveInt(25),
+      offset: nonNegativeInt(0),
+      empty: undefined,
+      blank: '',
+    }),
+    '/api/v1/items?q=dune&genre=Sci-Fi%2CDrama&year=2021%2C2024&watched=false&limit=25&offset=0',
+  );
+  assert.equal(buildPathWithQuery('/api/v1/items', { q: undefined, list: [] }), '/api/v1/items');
+});
