@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/moooyo/goby/internal/kernel/playstateoverlay"
 	"github.com/moooyo/goby/internal/platform/search"
 )
 
@@ -38,9 +39,7 @@ func TestActiveUserLRUScalesPast5000Users(t *testing.T) {
 		}
 	}
 
-	// Default config has MaxCachedUsers = 16,384 (explicitly proving no 4,096 ceiling).
-	idx := NewIndex(DefaultIndexConfig())
-	svc := NewService(idx, repo)
+	svc := NewService(repo)
 	ctx := context.Background()
 	if err := svc.RefreshAll(ctx); err != nil {
 		t.Fatalf("RefreshAll: %v", err)
@@ -85,7 +84,7 @@ func TestActiveUserLRUScalesPast5000Users(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if got := idx.Stats().CachedUsers; got != numUsers {
+	if got := svc.Stats().CachedUsers; got != numUsers {
 		t.Fatalf("expected all %d users resident in overlay, got %d", numUsers, got)
 	}
 }
@@ -127,7 +126,7 @@ func TestHomeResumeAndNextUpLastPlayedUnixForContinueWatching(t *testing.T) {
 		403: {Watched: true, PlayCount: 1, LastPlayedUnix: 1500},
 	})
 
-	svc := NewService(NewIndex(DefaultIndexConfig()), repo)
+	svc := NewService(repo)
 	ctx := context.Background()
 	if err := svc.RefreshAll(ctx); err != nil {
 		t.Fatalf("RefreshAll: %v", err)
@@ -223,7 +222,7 @@ func TestSearchENCJKAndAccessIsolation(t *testing.T) {
 		Overview:    "Restricted bonus feature",
 	})
 
-	svc := NewService(NewIndex(DefaultIndexConfig()), repo)
+	svc := NewService(repo)
 	ctx := context.Background()
 	if err := svc.RefreshAll(ctx); err != nil {
 		t.Fatalf("RefreshAll: %v", err)
@@ -351,7 +350,7 @@ func TestApplyProgressDeltaPreservesWatchedAndFavorite(t *testing.T) {
 		101: {Watched: false, Favorite: true, PlayCount: 0, PositionMS: 5_000, LastPlayedUnix: 500},
 	})
 
-	svc := NewService(NewIndex(DefaultIndexConfig()), repo)
+	svc := NewService(repo)
 	ctx := context.Background()
 	if err := svc.RefreshAll(ctx); err != nil {
 		t.Fatalf("RefreshAll: %v", err)
@@ -457,7 +456,7 @@ func TestBrowseLibraryUnfilteredO1FastPathParity(t *testing.T) {
 	}
 	repo.setLibrary(LibraryView{ID: 1, Name: "Movies", Kind: LibraryKindMovie}, items)
 
-	svc := NewService(NewIndex(DefaultIndexConfig()), repo)
+	svc := NewService(repo)
 	ctx := context.Background()
 	if err := svc.RefreshAll(ctx); err != nil {
 		t.Fatalf("RefreshAll: %v", err)
@@ -512,7 +511,7 @@ func TestSearchRichFoldingInteriorBigramsMetadataAndFuzzy(t *testing.T) {
 	}
 	repo.setLibrary(LibraryView{ID: 1, Name: "Main", Kind: LibraryKindMixed}, items)
 
-	svc := NewService(NewIndex(DefaultIndexConfig()), repo)
+	svc := NewService(repo)
 	ctx := context.Background()
 	if err := svc.RefreshAll(ctx); err != nil {
 		t.Fatalf("RefreshAll: %v", err)
@@ -596,7 +595,7 @@ func TestConcurrentShardedUserStateRace(t *testing.T) {
 		})
 	}
 
-	svc := NewService(NewIndex(DefaultIndexConfig()), repo)
+	svc := NewService(repo)
 	ctx := context.Background()
 	if err := svc.RefreshAll(ctx); err != nil {
 		t.Fatalf("RefreshAll: %v", err)
@@ -677,19 +676,16 @@ func TestSQLFallbackBlockedTagsCaseInsensitiveAndSingleSearchEngineContract(t *t
 	}
 
 	// 2. Decision 1B search vs grid boundary:
-	//    - PGRepository owns deterministic catalog grids (GridFallbackRepository + LongTailCapableRepository).
-	//    - PGRepository does NOT implement retired SearchFallbackRepository; full-text Search requires Tantivy.
+	//    - PGRepository implements the unified Repository contract.
+	//    - PGRepository does NOT implement SearchFallbackRepository; full-text Search requires Tantivy.
 	var pgRepo any = &PGRepository{}
 	if _, ok := pgRepo.(SearchFallbackRepository); ok {
 		t.Fatal("PGRepository must not implement retired SearchFallbackRepository")
 	}
-	if _, ok := pgRepo.(GridFallbackRepository); !ok {
-		t.Fatal("PGRepository must implement GridFallbackRepository")
+	if _, ok := pgRepo.(Repository); !ok {
+		t.Fatal("PGRepository must implement unified Repository")
 	}
-	if _, ok := pgRepo.(LongTailCapableRepository); !ok {
-		t.Fatal("PGRepository must implement LongTailCapableRepository")
-	}
-	pgOnlySvc := NewService(NewIndex(DefaultIndexConfig()), &PGRepository{})
+	pgOnlySvc := NewService(&PGRepository{})
 	if pgOnlySvc.SupportsLongTail() {
 		t.Fatal("expected SupportsLongTail()=false on nil-pool PGRepository")
 	}
@@ -717,8 +713,7 @@ func TestSQLFallbackBlockedTagsCaseInsensitiveAndSingleSearchEngineContract(t *t
 	)
 	base.setLibrary(LibraryView{ID: 1, Name: "Mixed", Kind: LibraryKindMixed}, items)
 
-	idx := NewIndex(IndexConfig{MaxMemoryBytes: DefaultMaxMemoryBytes, MaxCachedUsers: 16})
-	svc := NewService(idx, base)
+	svc := NewService(base)
 	ctx := context.Background()
 	if err := svc.RefreshAll(ctx); err != nil {
 		t.Fatalf("RefreshAll: %v", err)
@@ -893,10 +888,14 @@ func TestWave3NativeGINTagsSoftDeleteAndContainerRollups(t *testing.T) {
 			t.Errorf("%s SQL must not reference retired container_item_counts table:\n%s", name, q)
 		}
 		if !strings.Contains(q, "LEFT JOIN LATERAL (") ||
-			!strings.Contains(q, "WHERE ci.kind IN ('series', 'season', 'album')") ||
+			!strings.Contains(q, "WHEN ci.kind = 'series' THEN") ||
+			!strings.Contains(q, "WHEN ci.kind IN ('season', 'album') THEN") ||
 			!strings.Contains(q, "LEFT JOIN user_container_state ucs ON ucs.user_id = ") ||
 			!strings.Contains(q, "AND ucs.container_id = ci.id AND ucs.scheme = l.default_ordering_scheme") {
-			t.Errorf("%s SQL missing live container rollup LATERAL/user_container_state LEFT JOIN:\n%s", name, q)
+			t.Errorf("%s SQL missing kind-dispatched live container rollup LATERAL/user_container_state LEFT JOIN:\n%s", name, q)
+		}
+		if strings.Contains(q, "UNION\n") {
+			t.Errorf("%s SQL must not perform per-row UNION deduplication inside LATERAL:\n%s", name, q)
 		}
 		if !strings.Contains(q, "GREATEST(0, COALESCE(cic.total_count, 0) - COALESCE(ucs.watched_count, 0))") ||
 			!strings.Contains(q, "COALESCE(ucs.watched_count, 0)::real * 100.0 / cic.total_count::real") {
@@ -911,6 +910,34 @@ func TestWave3NativeGINTagsSoftDeleteAndContainerRollups(t *testing.T) {
 	}
 	if strings.Contains(itemNoUserSQL, "user_container_state") {
 		t.Errorf("anonymous QueryItemSummaryFallback should omit user_container_state join:\n%s", itemNoUserSQL)
+	}
+
+	// 4. Container-watched EXISTS and UNION builders share kind-dispatched single-index
+	//    counting without per-row UNION deduplication inside CROSS JOIN LATERAL.
+	existsSQL := buildContainerWatchedExistsSQL("$1")
+	unionSQL := buildUserWatchedItemIDsUnionSQL("$1", "ci.deleted_at IS NULL")
+	for name, q := range map[string]string{
+		"buildContainerWatchedExistsSQL":  existsSQL,
+		"buildUserWatchedItemIDsUnionSQL": unionSQL,
+	} {
+		for _, want := range []string{
+			"WHEN ci.kind = 'series' THEN",
+			"AND child_co.series_id = ci.id",
+			"WHEN ci.kind IN ('season', 'album') THEN",
+			"AND child_co.parent_id = ci.id",
+		} {
+			if !strings.Contains(q, want) {
+				t.Errorf("%s missing kind-dispatched clause %q:\n%s", name, want, q)
+			}
+		}
+		if strings.Contains(q, "container_item_counts") {
+			t.Errorf("%s must not reference retired container_item_counts:\n%s", name, q)
+		}
+		if latIdx := strings.Index(q, "CROSS JOIN LATERAL"); latIdx >= 0 {
+			if strings.Contains(q[latIdx:], "UNION") {
+				t.Errorf("%s must not perform UNION inside CROSS JOIN LATERAL:\n%s", name, q)
+			}
+		}
 	}
 }
 
@@ -967,7 +994,7 @@ func TestServiceGetDetailsBatchingCacheAndRBAC(t *testing.T) {
 	}
 
 	repo := &batchCountingRepo{memRepo: base}
-	svc := NewService(NewIndex(DefaultIndexConfig()), repo)
+	svc := NewService(repo)
 	if err := svc.RefreshAll(ctx); err != nil {
 		t.Fatalf("RefreshAll: %v", err)
 	}
@@ -1165,7 +1192,7 @@ func TestIdentityGraphMergeMetadataPlaystateAndTargetedSplitInvalidation(t *test
 		},
 	}
 
-	svc := NewService(NewIndex(DefaultIndexConfig()), igRepo)
+	svc := NewService(igRepo)
 
 	var gotDelta *CatalogDelta
 	var deltaMu sync.Mutex
@@ -1183,7 +1210,7 @@ func TestIdentityGraphMergeMetadataPlaystateAndTargetedSplitInvalidation(t *test
 	svc.ApplyPlaystate(1, 10, UserItemSummary{Watched: true, PlayCount: 1})
 	svc.ApplyPlaystate(2, 10, UserItemSummary{PositionMS: 60_000})
 	svc.ApplyPlaystate(3, 99, UserItemSummary{Watched: true, PlayCount: 1})
-	if got := svc.Index().Stats().CachedUsers; got != 3 {
+	if got := svc.Stats().CachedUsers; got != 3 {
 		t.Fatalf("expected 3 cached overlay users before SplitVersion, got %d", got)
 	}
 
@@ -1196,14 +1223,14 @@ func TestIdentityGraphMergeMetadataPlaystateAndTargetedSplitInvalidation(t *test
 	}
 
 	// Unrelated user 3 MUST remain cached in the write-through overlay while affected users 1 & 2 are evicted!
-	if got := svc.Index().Stats().CachedUsers; got != 1 {
+	if got := svc.Stats().CachedUsers; got != 1 {
 		t.Fatalf("expected only unrelated user 3 cached after SplitVersion, got CachedUsers=%d", got)
 	}
-	if deltas := svc.Index().getWriteThroughDeltas(3); len(deltas) != 1 || !deltas[99].State.Watched {
+	if deltas := svc.getWriteThroughDeltas(3); len(deltas) != 1 || !deltas[99].State.Watched {
 		t.Fatalf("unrelated user 3 delta was evicted by SplitVersion: %+v", deltas)
 	}
 	for _, uid := range []int64{1, 2} {
-		if deltas := svc.Index().getWriteThroughDeltas(uid); len(deltas) != 0 {
+		if deltas := svc.getWriteThroughDeltas(uid); len(deltas) != 0 {
 			t.Fatalf("affected user %d delta was not evicted by SplitVersion: %+v", uid, deltas)
 		}
 	}
@@ -1235,7 +1262,7 @@ func TestServicePGDirectSingleSourceOfTruth(t *testing.T) {
 		101: {Watched: false, Favorite: true, PlayCount: 3, PositionMS: 12_000, LastPlayedUnix: 5000},
 	})
 
-	svc := NewService(NewIndex(DefaultIndexConfig()), repo)
+	svc := NewService(repo)
 	ctx := context.Background()
 	acc := allAccess(7)
 
@@ -1357,9 +1384,6 @@ func TestBuildHomeResumeQueryStreamsOrderedPrefixWithoutDuplicatePKLookup(t *tes
 	if len(args) != 3 {
 		t.Fatalf("expected 3 args (user, libs, limit), got %d (%#v)", len(args), args)
 	}
-	if got := homeLatestCacheKey([]int64{1, 3}, 20); got != "1,3|20" {
-		t.Fatalf("unexpected homeLatestCacheKey: %q", got)
-	}
 }
 
 type batchPGDirectStubRepo struct {
@@ -1394,7 +1418,7 @@ func TestHomePGWriteThroughPromotionAvoidsNPlusOne(t *testing.T) {
 		{ID: 103, LibraryID: 1, Kind: KindMovie, Title: "Blade Runner", SortTitle: "blade runner", DurationMS: 8_000_000},
 	})
 	repo := &batchPGDirectStubRepo{memRepo: base}
-	svc := NewService(NewIndex(DefaultIndexConfig()), repo)
+	svc := NewService(repo)
 	ctx := context.Background()
 	acc := allAccess(7)
 
@@ -1437,84 +1461,68 @@ func TestHomePGWriteThroughPromotionAvoidsNPlusOne(t *testing.T) {
 
 type testExternalOverlay struct {
 	mu          sync.Mutex
-	entries     map[int64]map[int64]PlaystateOverlayEntry
+	entries     map[int64]map[int64]playstateoverlay.Entry
 	invUser     []int64
 	invAllCalls int
 }
 
-func (o *testExternalOverlay) set(userID, itemID int64, entry PlaystateOverlayEntry) {
+func (o *testExternalOverlay) set(userID, itemID int64, entry playstateoverlay.Entry) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if o.entries == nil {
-		o.entries = make(map[int64]map[int64]PlaystateOverlayEntry)
+		o.entries = make(map[int64]map[int64]playstateoverlay.Entry)
 	}
 	u := o.entries[userID]
 	if u == nil {
-		u = make(map[int64]PlaystateOverlayEntry)
+		u = make(map[int64]playstateoverlay.Entry)
 		o.entries[userID] = u
 	}
 	u[itemID] = entry
 }
 
-func (o *testExternalOverlay) OverlayItem(userID, itemID int64, dst *UserItemSummary) bool {
+func (o *testExternalOverlay) HasUserOverlay(userID int64) bool {
+	o.mu.Lock()
+	has := len(o.entries[userID]) > 0
+	o.mu.Unlock()
+	return has
+}
+
+func (o *testExternalOverlay) LookupOverlay(userID, itemID int64) (playstateoverlay.Entry, bool) {
 	o.mu.Lock()
 	d, ok := o.entries[userID][itemID]
 	o.mu.Unlock()
-	if !ok || dst == nil {
-		return false
-	}
-	if d.ProgressOnly {
-		if d.State.LastPlayedUnix >= dst.LastPlayedUnix || dst.LastPlayedUnix == 0 {
-			dst.PositionMS = d.State.PositionMS
-			dst.LastPlayedUnix = d.State.LastPlayedUnix
-			return true
-		}
-		return false
-	}
-	*dst = d.State
-	return true
+	return d, ok
 }
 
-func (o *testExternalOverlay) OverlayItems(userID int64, items []ItemSummary) {
-	o.mu.Lock()
-	u := o.entries[userID]
-	for i := range items {
-		if d, ok := u[items[i].ID]; ok {
-			ApplyOverlayEntry(&items[i], d)
-		}
-	}
-	o.mu.Unlock()
-}
-
-func (o *testExternalOverlay) RecentUserDeltas(userID int64) map[int64]PlaystateOverlayEntry {
+func (o *testExternalOverlay) RecentUserDeltas(userID int64) map[int64]playstateoverlay.Entry {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	u := o.entries[userID]
 	if len(u) == 0 {
 		return nil
 	}
-	cp := make(map[int64]PlaystateOverlayEntry, len(u))
+	cp := make(map[int64]playstateoverlay.Entry, len(u))
 	for k, v := range u {
 		cp[k] = v
 	}
 	return cp
 }
 
-func (o *testExternalOverlay) InvalidateUser(userID int64) {
+func (o *testExternalOverlay) InvalidateUserOverlay(userID int64) {
 	o.mu.Lock()
 	delete(o.entries, userID)
 	o.invUser = append(o.invUser, userID)
 	o.mu.Unlock()
 }
 
-func (o *testExternalOverlay) InvalidateAllUsers() {
+func (o *testExternalOverlay) InvalidateAllUserOverlays() {
 	o.mu.Lock()
 	clear(o.entries)
 	o.invAllCalls++
 	o.mu.Unlock()
 }
 
-func (o *testExternalOverlay) Stats() (int, int64) {
+func (o *testExternalOverlay) OverlayStats() (int, int64) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	var bytes int64
@@ -1530,16 +1538,16 @@ func TestSetPlaystateOverlayDelegatesReadsInvalidationAndStats(t *testing.T) {
 		{ID: 101, LibraryID: 1, Kind: KindMovie, Title: "Dune", SortTitle: "dune", AddedAtUnix: 2000},
 		{ID: 102, LibraryID: 1, Kind: KindMovie, Title: "Arrival", SortTitle: "arrival", AddedAtUnix: 1000},
 	})
-	svc := NewService(NewIndex(DefaultIndexConfig()), repo)
+	svc := NewService(repo)
 	ext := &testExternalOverlay{}
 	svc.SetPlaystateOverlay(ext)
 
-	ext.set(7, 101, PlaystateOverlayEntry{
-		State:        UserItemSummary{PositionMS: 55_000, LastPlayedUnix: 9000},
+	ext.set(7, 101, playstateoverlay.Entry{
+		State:        playstateoverlay.State{PositionMS: 55_000, LastPlayedUnix: 9000},
 		ProgressOnly: true,
 	})
-	ext.set(7, 102, PlaystateOverlayEntry{
-		State: UserItemSummary{Watched: true, Favorite: true, PlayCount: 3, LastPlayedUnix: 9500},
+	ext.set(7, 102, playstateoverlay.Entry{
+		State: playstateoverlay.State{Watched: true, Favorite: true, PlayCount: 3, LastPlayedUnix: 9500},
 	})
 	svc.BumpUserPlaystateGen(7)
 
@@ -1760,7 +1768,7 @@ func TestGridsRouteDirectlyToRepoWhileSearchUsesTantivyAndHydratesInOrder(t *tes
 		stubSearchStore: store,
 	}
 	eng := &stubSearchEngine{ready: false, searchIDs: []int64{102, 101}}
-	svc := NewService(NewIndex(DefaultIndexConfig()), repo)
+	svc := NewService(repo)
 	svc.SetSearchEngine(eng)
 
 	ctx := context.Background()
@@ -1897,13 +1905,13 @@ func TestBuildLongTailQueryAndRankedHydrationSQL(t *testing.T) {
 	}
 }
 
-func TestIndexColdOverlayFastPathZeroAllocs(t *testing.T) {
-	idx := NewIndex(DefaultIndexConfig())
-	if got := idx.getWriteThroughDeltas(1); got != nil {
-		t.Fatalf("expected nil deltas for cold index, got %+v", got)
+func TestServiceColdOverlayFastPathZeroAllocs(t *testing.T) {
+	svc := NewService(nil)
+	if got := svc.getWriteThroughDeltas(1); got != nil {
+		t.Fatalf("expected nil deltas for cold service, got %+v", got)
 	}
 	allocs := testing.AllocsPerRun(100, func() {
-		if d := idx.getWriteThroughDeltas(1); d != nil {
+		if d := svc.getWriteThroughDeltas(1); d != nil {
 			t.Fatalf("expected nil deltas on fast path")
 		}
 	})
@@ -1923,7 +1931,7 @@ func TestSearchFailFastWithoutPGFallback(t *testing.T) {
 		stubSearchStore: &stubSearchStore{activeLibs: []int64{1}},
 	}
 	eng := &stubSearchEngine{ready: false}
-	svc := NewService(NewIndex(DefaultIndexConfig()), repo)
+	svc := NewService(repo)
 	svc.SetSearchEngine(eng)
 	acc := allAccess(7)
 
@@ -2019,6 +2027,7 @@ func TestSingleNodeSearchSyncerQueueSweepAndRebuild(t *testing.T) {
 }
 
 type countingKindRepo struct {
+	UnimplementedRepository
 	libs        []LibraryView
 	countsByLib map[int64]map[ItemKind]int
 	countCalls  atomic.Int64
@@ -2051,7 +2060,7 @@ func (r *countingKindRepo) QueryLongTail(context.Context, UserAccess, LongTailFi
 	return nil, 0, nil
 }
 
-func (r *countingKindRepo) QueryLibraryFallback(context.Context, UserAccess, int64, ItemKind, SortField, bool, int, int) ([]ItemSummary, int, error) {
+func (r *countingKindRepo) QueryLibrary(context.Context, UserAccess, int64, ItemKind, SortField, bool, int, int) ([]ItemSummary, int, error) {
 	r.browseCalls.Add(1)
 	return nil, 0, nil
 }
@@ -2098,7 +2107,7 @@ func TestServiceCountItemsByKindSingleQueryAndFallback(t *testing.T) {
 			3: {KindAlbum: 5, KindTrack: 48},
 		},
 	}
-	svc := NewService(nil, repo)
+	svc := NewService(repo)
 
 	allCounts, err := svc.CountItemsByKind(ctx, UserAccess{UserID: 1, AllLibraries: true})
 	if err != nil {
@@ -2133,7 +2142,7 @@ func TestServiceCountItemsByKindSingleQueryAndFallback(t *testing.T) {
 		{ID: 3, LibraryID: 20, Kind: KindAlbum, Title: "Al", SortTitle: "al"},
 		{ID: 4, LibraryID: 20, Kind: KindTrack, Title: "Tr", SortTitle: "tr"},
 	})
-	fbSvc := NewService(nil, mem)
+	fbSvc := NewService(mem)
 	fbCounts, err := fbSvc.CountItemsByKind(ctx, UserAccess{UserID: 1, AllLibraries: true})
 	if err != nil {
 		t.Fatalf("CountItemsByKind(fallback): %v", err)

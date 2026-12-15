@@ -215,7 +215,7 @@ func (s *Scanner) probeAndUpsert(
 				records, inserted, err := atomicRepo.UpsertBatchWithQueue(
 					ctx,
 					target.LibraryID,
-					IngestBatch{Assets: batch},
+					IngestBatch{Assets: batch, ExistingChecked: true},
 					s.queue,
 					func(recs []UpsertedRecord) []jobs.EnqueueRequest {
 						return s.buildBatchJobs(target.LibraryID, batch, recs, sidecars, enqueuedParents, batchParents, workHasSidecar)
@@ -374,6 +374,12 @@ func (s *Scanner) probeOne(ctx context.Context, target LibraryTarget, task probe
 		pendingProbe = true
 	}
 
+	var existingPtr *ExistingAsset
+	if task.existsAtPath {
+		ex := task.existing
+		existingPtr = &ex
+	}
+
 	return probeResult{
 		asset: ScannedAsset{
 			RelPath:          task.relPath,
@@ -389,6 +395,7 @@ func (s *Scanner) probeOne(ctx context.Context, target LibraryTarget, task probe
 			SidecarBackdrops: task.sidecarBackdrops,
 			SidecarDigest:    task.sidecarDigest,
 			MediaRevision:    task.nextRevision,
+			Existing:         existingPtr,
 		},
 		probed:       probed,
 		pendingProbe: pendingProbe,
@@ -417,7 +424,7 @@ func (s *Scanner) upsertBatchAndBuildJobs(
 		return nil, nil, nil
 	}
 
-	records, err := s.repo.UpsertBatch(ctx, libraryID, IngestBatch{Assets: assets})
+	records, err := s.repo.UpsertBatch(ctx, libraryID, IngestBatch{Assets: assets, ExistingChecked: true})
 	if err != nil {
 		return nil, nil, fmt.Errorf("ingest: upsert batch for library %d: %w", libraryID, err)
 	}

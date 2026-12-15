@@ -78,19 +78,21 @@ func (s *Service) authorizeAssetScope(r *http.Request) (ticket.Claims, int64, er
 	return claims, assetID, nil
 }
 
-func (s *Service) authorizeAssetRequest(r *http.Request) (ticket.Claims, int64, error) {
+func (s *Service) authorizeAssetRequest(r *http.Request) (context.Context, ticket.Claims, int64, error) {
 	claims, assetID, err := s.authorizeAssetScope(r)
 	if err != nil {
-		return ticket.Claims{}, 0, err
+		return nil, ticket.Claims{}, 0, err
 	}
+	ctx := withRequestClaims(r.Context(), claims)
 	if claims.MediaRevision > 0 && s.assets != nil {
-		if meta, rErr := s.resolveAssetMeta(r.Context(), assetID); rErr == nil {
+		if meta, backend, rErr := s.resolveAssetMetaForAuth(ctx, assetID); rErr == nil {
 			if revErr := validateTicketAssetRevision(claims, meta); revErr != nil {
-				return ticket.Claims{}, 0, revErr
+				return nil, ticket.Claims{}, 0, revErr
 			}
+			ctx = withResolvedAsset(ctx, assetID, meta, backend)
 		}
 	}
-	return claims, assetID, nil
+	return ctx, claims, assetID, nil
 }
 
 func (s *Service) observeRoute(r *http.Request, claims ticket.Claims, video, audio string) {
@@ -146,42 +148,42 @@ func (s *Service) handleDownload(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) handleRemuxMaster(w http.ResponseWriter, r *http.Request) {
-	claims, assetID, err := s.authorizeAssetRequest(r)
+	ctx, _, assetID, err := s.authorizeAssetRequest(r)
 	if err != nil {
 		writeError(w, err)
 		return
 	}
-	if err := s.ServeRemuxMaster(withRequestClaims(r.Context(), claims), w, r, assetID, r.URL.RawQuery); err != nil {
+	if err := s.ServeRemuxMaster(ctx, w, r, assetID, r.URL.RawQuery); err != nil {
 		writeError(w, err)
 	}
 }
 
 func (s *Service) handleRemuxPlaylist(w http.ResponseWriter, r *http.Request) {
-	claims, assetID, err := s.authorizeAssetRequest(r)
+	ctx, _, assetID, err := s.authorizeAssetRequest(r)
 	if err != nil {
 		writeError(w, err)
 		return
 	}
 	track := r.PathValue("track")
-	if err := s.ServeRemuxPlaylist(withRequestClaims(r.Context(), claims), w, r, assetID, track, r.URL.RawQuery); err != nil {
+	if err := s.ServeRemuxPlaylist(ctx, w, r, assetID, track, r.URL.RawQuery); err != nil {
 		writeError(w, err)
 	}
 }
 
 func (s *Service) handleRemuxInit(w http.ResponseWriter, r *http.Request) {
-	claims, assetID, err := s.authorizeAssetRequest(r)
+	ctx, _, assetID, err := s.authorizeAssetRequest(r)
 	if err != nil {
 		writeError(w, err)
 		return
 	}
 	track := r.PathValue("track")
-	if err := s.ServeRemuxInit(withRequestClaims(r.Context(), claims), w, r, assetID, track); err != nil {
+	if err := s.ServeRemuxInit(ctx, w, r, assetID, track); err != nil {
 		writeError(w, err)
 	}
 }
 
 func (s *Service) handleRemuxSegment(w http.ResponseWriter, r *http.Request) {
-	claims, assetID, err := s.authorizeAssetRequest(r)
+	ctx, claims, assetID, err := s.authorizeAssetRequest(r)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -193,7 +195,7 @@ func (s *Service) handleRemuxSegment(w http.ResponseWriter, r *http.Request) {
 			writeError(w, pErr)
 			return
 		}
-		if err := s.ServeRemuxRawAudioSegment(withRequestClaims(r.Context(), claims), w, r, assetID, track, segIdx); err != nil {
+		if err := s.ServeRemuxRawAudioSegment(ctx, w, r, assetID, track, segIdx); err != nil {
 			writeError(w, err)
 		} else {
 			s.observeRoute(r, claims, "", "raw audio")
@@ -214,7 +216,7 @@ func (s *Service) handleRemuxSegment(w http.ResponseWriter, r *http.Request) {
 		defer release()
 		w = tw
 	}
-	if err := s.ServeRemuxSegment(withRequestClaims(r.Context(), claims), w, r, assetID, track, segIdx); err != nil {
+	if err := s.ServeRemuxSegment(ctx, w, r, assetID, track, segIdx); err != nil {
 		writeError(w, err)
 	} else {
 		if track == "video" {
@@ -226,7 +228,7 @@ func (s *Service) handleRemuxSegment(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) handleHybridMaster(w http.ResponseWriter, r *http.Request) {
-	claims, assetID, err := s.authorizeAssetRequest(r)
+	ctx, claims, assetID, err := s.authorizeAssetRequest(r)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -236,13 +238,13 @@ func (s *Service) handleHybridMaster(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	if err := s.ServeHybridMaster(withRequestClaims(r.Context(), claims), w, r, assetID, profile, r.URL.RawQuery); err != nil {
+	if err := s.ServeHybridMaster(ctx, w, r, assetID, profile, r.URL.RawQuery); err != nil {
 		writeError(w, err)
 	}
 }
 
 func (s *Service) handleHybridAudioPlaylist(w http.ResponseWriter, r *http.Request) {
-	claims, assetID, err := s.authorizeAssetRequest(r)
+	ctx, claims, assetID, err := s.authorizeAssetRequest(r)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -253,26 +255,26 @@ func (s *Service) handleHybridAudioPlaylist(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	track := r.PathValue("track")
-	if err := s.ServeHybridAudioPlaylist(withRequestClaims(r.Context(), claims), w, r, assetID, profile, track, r.URL.RawQuery); err != nil {
+	if err := s.ServeHybridAudioPlaylist(ctx, w, r, assetID, profile, track, r.URL.RawQuery); err != nil {
 		writeError(w, err)
 	}
 }
 
 func (s *Service) handleHybridAudioInit(w http.ResponseWriter, r *http.Request) {
-	claims, assetID, err := s.authorizeAssetRequest(r)
+	ctx, claims, assetID, err := s.authorizeAssetRequest(r)
 	if err != nil {
 		writeError(w, err)
 		return
 	}
 	profile := r.PathValue("profile")
 	track := r.PathValue("track")
-	if err := s.ServeHybridAudioSegment(withRequestClaims(r.Context(), claims), w, r, claims, assetID, profile, track, -1); err != nil {
+	if err := s.ServeHybridAudioSegment(ctx, w, r, claims, assetID, profile, track, -1); err != nil {
 		writeError(w, err)
 	}
 }
 
 func (s *Service) handleHybridAudioSegment(w http.ResponseWriter, r *http.Request) {
-	claims, assetID, err := s.authorizeAssetRequest(r)
+	ctx, claims, assetID, err := s.authorizeAssetRequest(r)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -284,7 +286,7 @@ func (s *Service) handleHybridAudioSegment(w http.ResponseWriter, r *http.Reques
 		writeError(w, err)
 		return
 	}
-	if err := s.ServeHybridAudioSegment(withRequestClaims(r.Context(), claims), w, r, claims, assetID, profile, track, segIdx); err != nil {
+	if err := s.ServeHybridAudioSegment(ctx, w, r, claims, assetID, profile, track, segIdx); err != nil {
 		writeError(w, err)
 	} else {
 		s.observeRoute(r, claims, "", "transcode")
@@ -292,7 +294,7 @@ func (s *Service) handleHybridAudioSegment(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *Service) handleTranscodeMaster(w http.ResponseWriter, r *http.Request) {
-	claims, assetID, err := s.authorizeAssetRequest(r)
+	ctx, claims, assetID, err := s.authorizeAssetRequest(r)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -302,13 +304,13 @@ func (s *Service) handleTranscodeMaster(w http.ResponseWriter, r *http.Request) 
 		writeError(w, err)
 		return
 	}
-	if err := s.ServeTranscodeMaster(withRequestClaims(r.Context(), claims), w, r, assetID, profile, r.URL.RawQuery); err != nil {
+	if err := s.ServeTranscodeMaster(ctx, w, r, assetID, profile, r.URL.RawQuery); err != nil {
 		writeError(w, err)
 	}
 }
 
 func (s *Service) handleTranscodePlaylist(w http.ResponseWriter, r *http.Request) {
-	claims, assetID, err := s.authorizeAssetRequest(r)
+	ctx, claims, assetID, err := s.authorizeAssetRequest(r)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -318,25 +320,25 @@ func (s *Service) handleTranscodePlaylist(w http.ResponseWriter, r *http.Request
 		writeError(w, err)
 		return
 	}
-	if err := s.ServeTranscodePlaylist(withRequestClaims(r.Context(), claims), w, r, assetID, profile, r.URL.RawQuery); err != nil {
+	if err := s.ServeTranscodePlaylist(ctx, w, r, assetID, profile, r.URL.RawQuery); err != nil {
 		writeError(w, err)
 	}
 }
 
 func (s *Service) handleTranscodeInit(w http.ResponseWriter, r *http.Request) {
-	claims, assetID, err := s.authorizeAssetRequest(r)
+	ctx, claims, assetID, err := s.authorizeAssetRequest(r)
 	if err != nil {
 		writeError(w, err)
 		return
 	}
 	profile := r.PathValue("profile")
-	if err := s.ServeTranscodeSegment(withRequestClaims(r.Context(), claims), w, r, claims, assetID, profile, -1); err != nil {
+	if err := s.ServeTranscodeSegment(ctx, w, r, claims, assetID, profile, -1); err != nil {
 		writeError(w, err)
 	}
 }
 
 func (s *Service) handleTranscodeSegment(w http.ResponseWriter, r *http.Request) {
-	claims, assetID, err := s.authorizeAssetRequest(r)
+	ctx, claims, assetID, err := s.authorizeAssetRequest(r)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -355,7 +357,7 @@ func (s *Service) handleTranscodeSegment(w http.ResponseWriter, r *http.Request)
 	}
 	defer release()
 	w = tw
-	if err := s.ServeTranscodeSegment(withRequestClaims(r.Context(), claims), w, r, claims, assetID, profile, segIdx); err != nil {
+	if err := s.ServeTranscodeSegment(ctx, w, r, claims, assetID, profile, segIdx); err != nil {
 		writeError(w, err)
 	} else {
 		s.observeRoute(r, claims, "transcode", "")
@@ -363,42 +365,42 @@ func (s *Service) handleTranscodeSegment(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Service) handleSubtitlePlaylist(w http.ResponseWriter, r *http.Request) {
-	claims, assetID, err := s.authorizeAssetRequest(r)
+	ctx, _, assetID, err := s.authorizeAssetRequest(r)
 	if err != nil {
 		writeError(w, err)
 		return
 	}
 	track := r.PathValue("track")
-	if err := s.ServeSubtitlePlaylist(withRequestClaims(r.Context(), claims), w, r, assetID, track, r.URL.RawQuery); err != nil {
+	if err := s.ServeSubtitlePlaylist(ctx, w, r, assetID, track, r.URL.RawQuery); err != nil {
 		writeError(w, err)
 	}
 }
 
 func (s *Service) handleSubtitleVTT(w http.ResponseWriter, r *http.Request) {
-	claims, assetID, err := s.authorizeAssetRequest(r)
+	ctx, _, assetID, err := s.authorizeAssetRequest(r)
 	if err != nil {
 		writeError(w, err)
 		return
 	}
 	track := r.PathValue("track")
-	if err := s.ServeSubtitleVTT(withRequestClaims(r.Context(), claims), w, r, assetID, track); err != nil {
+	if err := s.ServeSubtitleVTT(ctx, w, r, assetID, track); err != nil {
 		writeError(w, err)
 	}
 }
 
 func (s *Service) handleTrickplayBIF(w http.ResponseWriter, r *http.Request) {
-	_, assetID, err := s.authorizeAssetRequest(r)
+	ctx, _, assetID, err := s.authorizeAssetRequest(r)
 	if err != nil {
 		writeError(w, err)
 		return
 	}
-	if err := s.ServeTrickplayBIF(r.Context(), w, r, assetID); err != nil {
+	if err := s.ServeTrickplayBIF(ctx, w, r, assetID); err != nil {
 		writeError(w, err)
 	}
 }
 
 func (s *Service) handleSubtitleFont(w http.ResponseWriter, r *http.Request) {
-	_, assetID, err := s.authorizeAssetRequest(r)
+	ctx, _, assetID, err := s.authorizeAssetRequest(r)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -413,7 +415,7 @@ func (s *Service) handleSubtitleFont(w http.ResponseWriter, r *http.Request) {
 		faceIndex = uint32(v)
 	}
 	if err := s.ServeSubtitleFont(
-		r.Context(),
+		ctx,
 		w,
 		r,
 		assetID,
@@ -426,23 +428,23 @@ func (s *Service) handleSubtitleFont(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) handlePGSManifest(w http.ResponseWriter, r *http.Request) {
-	_, assetID, err := s.authorizeAssetRequest(r)
+	ctx, _, assetID, err := s.authorizeAssetRequest(r)
 	if err != nil {
 		writeError(w, err)
 		return
 	}
-	if err := s.ServePGSManifest(r.Context(), w, r, assetID, r.PathValue("track")); err != nil {
+	if err := s.ServePGSManifest(ctx, w, r, assetID, r.PathValue("track")); err != nil {
 		writeError(w, err)
 	}
 }
 
 func (s *Service) handlePGSWindow(w http.ResponseWriter, r *http.Request) {
-	_, assetID, err := s.authorizeAssetRequest(r)
+	ctx, _, assetID, err := s.authorizeAssetRequest(r)
 	if err != nil {
 		writeError(w, err)
 		return
 	}
-	if err := s.ServePGSWindow(r.Context(), w, r, assetID, r.PathValue("track"), r.PathValue("window")); err != nil {
+	if err := s.ServePGSWindow(ctx, w, r, assetID, r.PathValue("track"), r.PathValue("window")); err != nil {
 		writeError(w, err)
 	}
 }

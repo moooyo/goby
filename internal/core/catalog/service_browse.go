@@ -10,16 +10,8 @@ import (
 	"github.com/moooyo/goby/internal/kernel/textfold"
 )
 
-// ItemKindCountRepository is an optional extension of Repository that counts
-// active items grouped by ItemKind across authorized libraries in a single query.
-type ItemKindCountRepository interface {
-	CountItemsByKind(ctx context.Context, access UserAccess, libraryIDs []int64) (map[ItemKind]int, error)
-}
-
 // CountItemsByKind returns active item counts grouped by ItemKind across all
-// libraries authorized by access. When the backing repository implements
-// ItemKindCountRepository (such as *PGRepository), it runs a single grouped
-// indexed query instead of per-library, per-kind BrowseLibrary calls.
+// libraries authorized by access in a single grouped indexed query.
 func (s *Service) CountItemsByKind(ctx context.Context, access UserAccess) (map[ItemKind]int, error) {
 	out := make(map[ItemKind]int)
 	if s == nil || s.repo == nil {
@@ -33,24 +25,14 @@ func (s *Service) CountItemsByKind(ctx context.Context, access UserAccess) (map[
 	if len(libIDs) == 0 {
 		return out, nil
 	}
-	if cntRepo, ok := s.repo.(ItemKindCountRepository); ok {
-		counts, err := cntRepo.CountItemsByKind(ctx, access, libIDs)
-		if err != nil {
-			return nil, err
-		}
-		if counts == nil {
-			return out, nil
-		}
-		return counts, nil
+	counts, err := s.repo.CountItemsByKind(ctx, access, libIDs)
+	if err != nil {
+		return nil, err
 	}
-	for _, libID := range libIDs {
-		for _, kind := range []ItemKind{KindMovie, KindSeries, KindEpisode, KindAlbum, KindTrack, KindOther} {
-			if _, n, err := s.BrowseLibrary(ctx, access, libID, kind, SortBySortTitle, false, 0, 0); err == nil && n > 0 {
-				out[kind] += n
-			}
-		}
+	if counts == nil {
+		return out, nil
 	}
-	return out, nil
+	return counts, nil
 }
 
 // BrowseLibrary returns a sorted, paginated slice of items in libraryID directly
@@ -80,32 +62,26 @@ func (s *Service) BrowseLibrary(
 		return nil, 0, ErrNotFound
 	}
 
-	if fbRepo, ok := s.repo.(GridFallbackRepository); ok {
-		items, total, err := fbRepo.QueryLibraryFallback(ctx, access, libraryID, kind, sortBy, desc, offset, limit)
-		if err != nil {
-			return nil, 0, err
-		}
-		s.overlayWriteThroughList(access.UserID, items)
-		return items, total, nil
+	items, total, err := s.repo.QueryLibrary(ctx, access, libraryID, kind, sortBy, desc, offset, limit)
+	if err != nil {
+		return nil, 0, err
 	}
-	return nil, 0, ErrNotFound
+	s.overlayWriteThroughList(access.UserID, items)
+	return items, total, nil
 }
 
 // SeriesDrillDown returns the seasons of seriesID (when seasonID == 0) or the episodes
 // of seasonID (when seasonID != 0), each hydrated with live UserState and container progress.
 func (s *Service) SeriesDrillDown(ctx context.Context, access UserAccess, seriesID, seasonID int64) ([]ItemSummary, error) {
-	if seriesID <= 0 {
+	if seriesID <= 0 || s.repo == nil {
 		return nil, ErrNotFound
 	}
-	if fbRepo, ok := s.repo.(DrillDownFallbackRepository); ok {
-		items, err := fbRepo.QuerySeriesDrillDownFallback(ctx, access, seriesID, seasonID)
-		if err != nil {
-			return nil, err
-		}
-		s.overlayWriteThroughList(access.UserID, items)
-		return items, nil
+	items, err := s.repo.QuerySeriesDrillDown(ctx, access, seriesID, seasonID)
+	if err != nil {
+		return nil, err
 	}
-	return nil, ErrNotFound
+	s.overlayWriteThroughList(access.UserID, items)
+	return items, nil
 }
 
 // GetItemStaticSummary includes logical duration but never a viewer overlay.
@@ -128,21 +104,18 @@ func (s *Service) GetItemStaticSummary(ctx context.Context, access UserAccess, i
 
 // GetItemSummary returns a single item's compact summary with live UserState.
 func (s *Service) GetItemSummary(ctx context.Context, access UserAccess, itemID int64) (ItemSummary, error) {
-	if itemID <= 0 {
+	if itemID <= 0 || s.repo == nil {
 		return ItemSummary{}, ErrNotFound
 	}
-	if fbRepo, ok := s.repo.(DrillDownFallbackRepository); ok {
-		it, err := fbRepo.QueryItemSummaryFallback(ctx, access, itemID)
-		if err != nil {
-			return ItemSummary{}, err
-		}
-		if !access.AllowsItem(&it) {
-			return ItemSummary{}, ErrForbidden
-		}
-		s.overlayWriteThroughItem(access.UserID, &it)
-		return it, nil
+	it, err := s.repo.QueryItemSummary(ctx, access, itemID)
+	if err != nil {
+		return ItemSummary{}, err
 	}
-	return ItemSummary{}, ErrNotFound
+	if !access.AllowsItem(&it) {
+		return ItemSummary{}, ErrForbidden
+	}
+	s.overlayWriteThroughItem(access.UserID, &it)
+	return it, nil
 }
 
 // Search executes full-text catalog search across authorized libraries via the
@@ -292,7 +265,7 @@ func (s *Service) GetDetail(ctx context.Context, access UserAccess, itemID int64
 func (s *Service) withViewerState(ctx context.Context, access UserAccess, detail *ItemDetail) (*ItemDetail, error) {
 	itemID := detail.ID
 	var err error
-	if access.UserID != 0 {
+	if access.UserID != 0 && s.repo != nil {
 		if leaf, ok := s.repo.(interface {
 			loadPlayableState(context.Context, int64, int64) (UserItemSummary, error)
 		}); ok && detail.Kind.IsPlayable() {
@@ -300,8 +273,8 @@ func (s *Service) withViewerState(ctx context.Context, access UserAccess, detail
 			if err != nil {
 				return nil, err
 			}
-		} else if ptLoader, ok := s.repo.(UserItemStatePointLoader); ok {
-			states, err := ptLoader.LoadUserItemStates(ctx, access.UserID, []int64{itemID})
+		} else {
+			states, err := s.repo.LoadUserItemStates(ctx, access.UserID, []int64{itemID})
 			if err != nil {
 				return nil, err
 			}
@@ -355,8 +328,7 @@ func (s *Service) fetchBatchDetailsToCache(
 	ctx context.Context,
 	misses []int64,
 ) (map[int64]*ItemDetail, error) {
-	batchRepo, ok := s.repo.(BatchDetailRepository)
-	if !ok || len(misses) == 0 {
+	if s.repo == nil || len(misses) == 0 {
 		return nil, nil
 	}
 	sorted := slices.Clone(misses)
@@ -369,7 +341,7 @@ func (s *Service) fetchBatchDetailsToCache(
 		kb.WriteString(strconv.FormatInt(id, 10))
 	}
 	return s.batchDetailFlight.Do(ctx, kb.String(), func(loadCtx context.Context) (map[int64]*ItemDetail, error) {
-		fetched, err := batchRepo.GetItemDetails(loadCtx, sorted)
+		fetched, err := s.repo.GetItemDetails(loadCtx, sorted)
 		if err != nil {
 			return nil, err
 		}
@@ -388,8 +360,8 @@ func (s *Service) fetchBatchDetailsToCache(
 }
 
 // GetDetails hydrates multiple ItemDetail records, serving hits from detailCache,
-// fetching all uncached misses in a single bulk repository round-trip when supported,
-// enforcing UserAccess RBAC, and overlaying live UserState on per-call shallow copies.
+// fetching all uncached misses in a single bulk repository round-trip, enforcing
+// UserAccess RBAC, and overlaying live UserState on per-call shallow copies.
 // Nested slices, maps, and media structures are shared immutable snapshots;
 // callers MUST NOT mutate them in place.
 func (s *Service) GetDetails(ctx context.Context, access UserAccess, itemIDs []int64) (map[int64]ItemDetail, error) {
@@ -436,40 +408,25 @@ func (s *Service) GetDetails(ctx context.Context, access UserAccess, itemIDs []i
 			raw[misses[0]] = loaded
 		}
 	} else if len(misses) > 1 {
-		if _, ok := s.repo.(BatchDetailRepository); ok {
-			fetched, err := s.fetchBatchDetailsToCache(ctx, misses)
-			if err != nil {
-				return nil, err
-			}
-			for id, det := range fetched {
-				raw[id] = det
-			}
-		} else {
-			for _, id := range misses {
-				loaded, err := s.loadDetailSnapshot(ctx, id)
-				if err != nil {
-					if errors.Is(err, ErrNotFound) {
-						continue
-					}
-					return nil, err
-				}
-				raw[id] = loaded
-			}
+		fetched, err := s.fetchBatchDetailsToCache(ctx, misses)
+		if err != nil {
+			return nil, err
+		}
+		for id, det := range fetched {
+			raw[id] = det
 		}
 	}
 
 	var states map[int64]UserItemSummary
 	if access.UserID != 0 && len(raw) > 0 {
-		if ptLoader, ok := s.repo.(UserItemStatePointLoader); ok {
-			ids := make([]int64, 0, len(raw))
-			for id := range raw {
-				ids = append(ids, id)
-			}
-			var err error
-			states, err = ptLoader.LoadUserItemStates(ctx, access.UserID, ids)
-			if err != nil {
-				return nil, err
-			}
+		ids := make([]int64, 0, len(raw))
+		for id := range raw {
+			ids = append(ids, id)
+		}
+		var err error
+		states, err = s.repo.LoadUserItemStates(ctx, access.UserID, ids)
+		if err != nil {
+			return nil, err
 		}
 	}
 	for id, det := range raw {
@@ -492,10 +449,7 @@ func (s *Service) SupportsLongTail() bool {
 	if s == nil || s.repo == nil {
 		return false
 	}
-	if capRepo, ok := s.repo.(LongTailCapableRepository); ok {
-		return capRepo.SupportsLongTail()
-	}
-	return false
+	return s.repo.SupportsLongTail()
 }
 
 // QueryLongTail executes deterministic catalog grids, sorting, and multi-facet
@@ -504,13 +458,10 @@ func (s *Service) QueryLongTail(ctx context.Context, access UserAccess, filter L
 	if s.repo == nil {
 		return nil, 0, ErrNotFound
 	}
-	if fbRepo, ok := s.repo.(GridFallbackRepository); ok {
-		items, total, err := fbRepo.QueryLongTail(ctx, access, filter)
-		if err != nil {
-			return nil, 0, err
-		}
-		s.overlayWriteThroughList(access.UserID, items)
-		return items, total, nil
+	items, total, err := s.repo.QueryLongTail(ctx, access, filter)
+	if err != nil {
+		return nil, 0, err
 	}
-	return nil, 0, ErrNotFound
+	s.overlayWriteThroughList(access.UserID, items)
+	return items, total, nil
 }

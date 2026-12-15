@@ -61,7 +61,7 @@ func TestPG17DeliveryPointAndBatchParity(t *testing.T) {
 		INSERT INTO catalog_items(id,library_id,kind,title,sort_title) VALUES(4,1,'movie','Empty','empty')`); err != nil {
 		t.Fatal(err)
 	}
-	service := catalog.NewService(nil, repo)
+	service := catalog.NewService(repo)
 	allowed := catalog.UserAccess{AllowedLibraries: map[int64]struct{}{1: {}}}
 	limit := int16(14)
 	check := func() []catalog.DeliveryAsset {

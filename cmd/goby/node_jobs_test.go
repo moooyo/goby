@@ -394,6 +394,7 @@ func (s *stubSubtitleItemResolverStore) ResolveAssetItemID(_ context.Context, as
 }
 
 type countingCatalogRepo struct {
+	catalog.UnimplementedRepository
 	listLibrariesCalls atomic.Int32
 }
 
@@ -452,8 +453,7 @@ func TestJobHandlersPrefixScanSmallDeltaAndSubtitleDeltaItemID(t *testing.T) {
 	})
 
 	catRepo := &countingCatalogRepo{}
-	catIdx := catalog.NewIndex(catalog.IndexConfig{})
-	catSvc := catalog.NewService(catIdx, catRepo)
+	catSvc := catalog.NewService(catRepo)
 	q := jobs.NewPGQueue(pgtest.Open(t))
 	runner := jobs.NewRunner(q, jobs.RunnerConfig{
 		NodeID:           "test-worker",

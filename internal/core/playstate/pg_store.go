@@ -137,7 +137,47 @@ const (
 				WHEN EXCLUDED.position_updated_at IS NULL THEN user_item_state.position_updated_at
 				ELSE GREATEST(COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.position_updated_at)
 			END,
-			updated_at = now()`
+			updated_at = now()
+		WHERE NOT (EXCLUDED.active_playback_id > 0 AND user_item_state.last_playback_id = EXCLUDED.active_playback_id)
+		  AND (
+			(
+				user_item_state.position_ms IS DISTINCT FROM EXCLUDED.position_ms
+				AND (
+					(
+						EXCLUDED.active_playback_id > 0
+						AND (
+							user_item_state.active_playback_id = EXCLUDED.active_playback_id
+							OR user_item_state.active_playback_id = 0
+							OR COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at, '-infinity'::timestamptz) <= COALESCE(EXCLUDED.position_updated_at, now())
+						)
+					)
+					OR (
+						EXCLUDED.active_playback_id = 0
+						AND (
+							COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) IS NULL
+							OR EXCLUDED.position_updated_at IS NULL
+							OR COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) < EXCLUDED.position_updated_at
+						)
+					)
+				)
+			)
+			OR (
+				EXCLUDED.active_playback_id > 0
+				AND user_item_state.active_playback_id IS DISTINCT FROM EXCLUDED.active_playback_id
+				AND (
+					user_item_state.active_playback_id = 0
+					OR COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at, '-infinity'::timestamptz) <= COALESCE(EXCLUDED.position_updated_at, now())
+				)
+			)
+			OR (
+				EXCLUDED.last_played_at IS NOT NULL
+				AND (user_item_state.last_played_at IS NULL OR EXCLUDED.last_played_at > user_item_state.last_played_at)
+			)
+			OR (
+				EXCLUDED.position_updated_at IS NOT NULL
+				AND (user_item_state.position_updated_at IS NULL OR EXCLUDED.position_updated_at > user_item_state.position_updated_at)
+			)
+		  )`
 
 	pgSetFavoriteStateSQL = `
 		INSERT INTO user_item_state (user_id, item_id, favorite, favorite_updated_at, updated_at)

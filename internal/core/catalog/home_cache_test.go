@@ -9,6 +9,7 @@ import (
 )
 
 type homeCacheTestRepo struct {
+	UnimplementedRepository
 	mu           sync.RWMutex
 	libs         []LibraryView
 	resumeByUser map[int64][]ItemSummary
@@ -96,7 +97,19 @@ func filterTestItems(items []ItemSummary, access UserAccess, libIDs []int64, lim
 	return out
 }
 
-func (r *homeCacheTestRepo) QueryHomeFallback(_ context.Context, access UserAccess, libraryIDs []int64, limit int) ([]ItemSummary, []ItemSummary, []ItemSummary, error) {
+func (r *homeCacheTestRepo) GetItemDetails(_ context.Context, itemIDs []int64) (map[int64]ItemDetail, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make(map[int64]ItemDetail, len(itemIDs))
+	for _, id := range itemIDs {
+		if d, ok := r.details[id]; ok {
+			out[id] = *shallowCopyItemDetail(d)
+		}
+	}
+	return out, nil
+}
+
+func (r *homeCacheTestRepo) QueryHome(_ context.Context, access UserAccess, libraryIDs []int64, limit int) ([]ItemSummary, []ItemSummary, []ItemSummary, error) {
 	r.homeFallbackCalls.Add(1)
 	if r.onQueryHomeFallback != nil {
 		r.onQueryHomeFallback()
@@ -139,7 +152,7 @@ func (r *homeCacheTestRepo) QueryHomeLatest(_ context.Context, access UserAccess
 func TestHomePGCacheHitsAndSliceIsolation(t *testing.T) {
 	ctx := context.Background()
 	repo := newHomeCacheTestRepo()
-	svc := NewService(NewIndex(DefaultIndexConfig()), repo)
+	svc := NewService(repo)
 	acc := UserAccess{UserID: 1, AllLibraries: true}
 
 	// 1. Home() cache hit avoids repeat QueryHomeFallback.
@@ -212,7 +225,7 @@ func TestHomePGCacheHitsAndSliceIsolation(t *testing.T) {
 func TestHomePGCachePerUserPlaystateInvalidationIsolation(t *testing.T) {
 	ctx := context.Background()
 	repo := newHomeCacheTestRepo()
-	svc := NewService(NewIndex(DefaultIndexConfig()), repo)
+	svc := NewService(repo)
 
 	accA := UserAccess{UserID: 1, AllLibraries: true} // bucket 1
 	accB := UserAccess{UserID: 2, AllLibraries: true} // bucket 2
@@ -334,7 +347,7 @@ func TestHomePGCachePerUserPlaystateInvalidationIsolation(t *testing.T) {
 		t.Fatalf("expected user A miss after InvalidateUser(1), got %d", repo.homeFallbackCalls.Load())
 	}
 
-	svc.Index().InvalidateAllUsers()
+	svc.InvalidateAllUsers()
 	if _, err := svc.Home(ctx, accA, 10); err != nil {
 		t.Fatalf("Home(A) #5: %v", err)
 	}
@@ -349,7 +362,7 @@ func TestHomePGCachePerUserPlaystateInvalidationIsolation(t *testing.T) {
 func TestHomePGCacheCatalogInvalidation(t *testing.T) {
 	ctx := context.Background()
 	repo := newHomeCacheTestRepo()
-	svc := NewService(NewIndex(DefaultIndexConfig()), repo)
+	svc := NewService(repo)
 
 	accA := UserAccess{UserID: 1, AllLibraries: true}
 	accB := UserAccess{UserID: 2, AllLibraries: true}
@@ -406,7 +419,7 @@ func TestHomePGCacheCatalogInvalidation(t *testing.T) {
 func TestHomePGCacheBypassesItemFilters(t *testing.T) {
 	ctx := context.Background()
 	repo := newHomeCacheTestRepo()
-	svc := NewService(NewIndex(DefaultIndexConfig()), repo)
+	svc := NewService(repo)
 
 	maxRating := int16(13)
 	accRating := UserAccess{UserID: 1, AllLibraries: true, MaxParentalRating: &maxRating}
@@ -466,7 +479,7 @@ func TestHomePGCacheBypassesItemFilters(t *testing.T) {
 func TestHomePGCacheTTLAndBoundedLRUAndInFlightFence(t *testing.T) {
 	ctx := context.Background()
 	repo := newHomeCacheTestRepo()
-	svc := NewService(NewIndex(DefaultIndexConfig()), repo)
+	svc := NewService(repo)
 
 	// Custom clock + small bounded cap to verify TTL expiry and LRU cap.
 	var clockMu sync.Mutex
@@ -511,7 +524,7 @@ func TestHomePGCacheTTLAndBoundedLRUAndInFlightFence(t *testing.T) {
 
 	// Generation fence test: mutation during an in-flight PG query must prevent caching stale result.
 	repo2 := newHomeCacheTestRepo()
-	svc2 := NewService(NewIndex(DefaultIndexConfig()), repo2)
+	svc2 := NewService(repo2)
 	var injected atomic.Bool
 	repo2.onQueryHomeFallback = func() {
 		if injected.CompareAndSwap(false, true) {
@@ -536,7 +549,7 @@ func TestHomePGCacheTTLAndBoundedLRUAndInFlightFence(t *testing.T) {
 func TestHomePGCacheConcurrentRaceStress(t *testing.T) {
 	ctx := context.Background()
 	repo := newHomeCacheTestRepo()
-	svc := NewService(NewIndex(DefaultIndexConfig()), repo)
+	svc := NewService(repo)
 
 	const (
 		numReaders = 32
@@ -635,7 +648,7 @@ func BenchmarkHomePGCached(b *testing.B) {
 
 	b.Run("Uncached", func(b *testing.B) {
 		repo := newHomeCacheTestRepo()
-		svc := NewService(NewIndex(DefaultIndexConfig()), repo)
+		svc := NewService(repo)
 		svc.homeCache = nil // disable cache for baseline comparison
 		if _, err := svc.Home(ctx, acc, 20); err != nil {
 			b.Fatalf("warmup Home: %v", err)
@@ -651,7 +664,7 @@ func BenchmarkHomePGCached(b *testing.B) {
 
 	b.Run("Cached", func(b *testing.B) {
 		repo := newHomeCacheTestRepo()
-		svc := NewService(NewIndex(DefaultIndexConfig()), repo)
+		svc := NewService(repo)
 		if _, err := svc.Home(ctx, acc, 20); err != nil {
 			b.Fatalf("warmup Home: %v", err)
 		}
@@ -668,7 +681,7 @@ func BenchmarkHomePGCached(b *testing.B) {
 func TestHomePGCachePerLibraryCatalogGenIsolation(t *testing.T) {
 	ctx := context.Background()
 	repo := newHomeCacheTestRepo()
-	svc := NewService(NewIndex(DefaultIndexConfig()), repo)
+	svc := NewService(repo)
 
 	accLib1 := UserAccess{UserID: 10, AllowedLibraries: map[int64]struct{}{1: {}}}
 	accLib2 := UserAccess{UserID: 20, AllowedLibraries: map[int64]struct{}{2: {}}}
@@ -767,7 +780,7 @@ func TestHomePGCache4096PlaystateBuckets(t *testing.T) {
 	}
 	ctx := context.Background()
 	repo := newHomeCacheTestRepo()
-	svc := NewService(NewIndex(DefaultIndexConfig()), repo)
+	svc := NewService(repo)
 
 	// User 1 and User 257 collided under the old 256-bucket table; under 4096 buckets they are distinct.
 	acc1 := UserAccess{UserID: 1, AllLibraries: true}
@@ -817,7 +830,7 @@ func TestHomePGCacheSingleflightCoalescing(t *testing.T) {
 
 	t.Run("Home", func(t *testing.T) {
 		repo := newHomeCacheTestRepo()
-		svc := NewService(NewIndex(DefaultIndexConfig()), repo)
+		svc := NewService(repo)
 		repo.onQueryHomeFallback = func() {
 			waitCoalesced(svc.homeFlight.Coalesced, workers-1)
 		}
@@ -864,7 +877,7 @@ func TestHomePGCacheSingleflightCoalescing(t *testing.T) {
 
 	t.Run("HomeResume", func(t *testing.T) {
 		repo := newHomeCacheTestRepo()
-		svc := NewService(NewIndex(DefaultIndexConfig()), repo)
+		svc := NewService(repo)
 		repo.onQueryHomeResume = func() {
 			waitCoalesced(svc.sectionFlight.Coalesced, workers-1)
 		}
@@ -901,7 +914,7 @@ func TestHomePGCacheSingleflightCoalescing(t *testing.T) {
 
 	t.Run("HomeNextUp", func(t *testing.T) {
 		repo := newHomeCacheTestRepo()
-		svc := NewService(NewIndex(DefaultIndexConfig()), repo)
+		svc := NewService(repo)
 		repo.onQueryHomeNextUp = func() {
 			waitCoalesced(svc.sectionFlight.Coalesced, workers-1)
 		}
@@ -985,7 +998,7 @@ func TestGetDetailsSingleflightCoalescing(t *testing.T) {
 			}
 			<-release
 		}
-		svc := NewService(NewIndex(DefaultIndexConfig()), repo)
+		svc := NewService(repo)
 
 		start := make(chan struct{})
 		var wg sync.WaitGroup
@@ -1044,7 +1057,7 @@ func TestGetDetailsSingleflightCoalescing(t *testing.T) {
 			}
 			<-release
 		}
-		svc := NewService(NewIndex(DefaultIndexConfig()), repo)
+		svc := NewService(repo)
 
 		start := make(chan struct{})
 		var wg sync.WaitGroup
@@ -1081,7 +1094,7 @@ func TestGetDetailsSingleflightCoalescing(t *testing.T) {
 
 func TestLatestShelfFencesAndIsolation(t *testing.T) {
 	repo := newHomeCacheTestRepo()
-	svc := NewService(nil, repo)
+	svc := NewService(repo)
 	access := UserAccess{UserID: 1, AllLibraries: true}
 	load := func(a UserAccess, limit int, calls int64) []ItemSummary {
 		t.Helper()

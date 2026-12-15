@@ -195,7 +195,7 @@ func TestEmbyP1ConsumptionGapsAndMaxActiveSessions(t *testing.T) {
 			9003: {ID: 9003, Kind: "studio", Name: "Paramount Pictures", ItemCount: 1},
 		},
 	}
-	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
+	catSvc := catalog.NewService(catRepo)
 	if err := catSvc.RefreshAll(ctx); err != nil {
 		t.Fatalf("RefreshAll: %v", err)
 	}

@@ -483,6 +483,7 @@ func TestRustProbe_FallbackOnHelperDeclined(t *testing.T) {
 }
 
 type memOnDemandProbeStore struct {
+	catalog.UnimplementedRepository
 	mu      sync.Mutex
 	details map[int64]*catalog.ItemDetail
 }
@@ -619,7 +620,7 @@ func TestOnDemandProbeSingleflightAndCorruptFailure(t *testing.T) {
 		}, nil
 	}}
 
-	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), store)
+	catSvc := catalog.NewService(store)
 	analyzer := media.NewAnalyzer(media.AnalyzerConfig{
 		Catalog:   catSvc,
 		Prober:    prober,

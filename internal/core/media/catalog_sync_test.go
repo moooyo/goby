@@ -40,6 +40,7 @@ func (s *spyAssetInvalidator) InvalidateAll() {
 }
 
 type spyCatalogRepo struct {
+	catalog.UnimplementedRepository
 	mu           sync.Mutex
 	listLibCalls int
 }
@@ -58,7 +59,7 @@ func (r *spyCatalogRepo) GetItemDetail(context.Context, int64) (*catalog.ItemDet
 func TestApplyCatalogProjectionAssetOnlyAndInitialCatchUpSuppression(t *testing.T) {
 	ctx := context.Background()
 	repo := &spyCatalogRepo{}
-	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), repo)
+	catSvc := catalog.NewService(repo)
 	assetSpy := &spyAssetInvalidator{}
 
 	var projected []catalog.CatalogProjectionBatch
@@ -113,7 +114,7 @@ func TestApplyCatalogProjectionAssetOnlyAndInitialCatchUpSuppression(t *testing.
 func TestCatalogProjectorAppliesDeltasAndSearchHook(t *testing.T) {
 	ctx := context.Background()
 	repo := &spyCatalogRepo{}
-	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), repo)
+	catSvc := catalog.NewService(repo)
 	assetSpy := &spyAssetInvalidator{}
 	projectedCount := 0
 	var searchDeltas []catalog.CatalogDelta

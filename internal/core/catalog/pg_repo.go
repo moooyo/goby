@@ -6,26 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-
-	"github.com/moooyo/goby/internal/kernel/singleflight"
 )
 
-var (
-	_ Repository                       = (*PGRepository)(nil)
-	_ GridFallbackRepository           = (*PGRepository)(nil)
-	_ LongTailCapableRepository        = (*PGRepository)(nil)
-	_ HomeFallbackRepository           = (*PGRepository)(nil)
-	_ DrillDownFallbackRepository      = (*PGRepository)(nil)
-	_ AlbumDrillDownFallbackRepository = (*PGRepository)(nil)
-	_ BatchDetailRepository            = (*PGRepository)(nil)
-	_ ItemKindCountRepository          = (*PGRepository)(nil)
-	_ UserItemStatePointLoader         = (*PGRepository)(nil)
-)
+var _ Repository = (*PGRepository)(nil)
 
 const pageDurationsCTE = `page_durations AS (
 				SELECT DISTINCT ON (vps.item_id)
@@ -57,30 +44,14 @@ const itemSummarySelectCols = `ci.id,
 			COALESCE(cm.tags, '{}'::text[]) AS tags`
 
 const (
-	rollupWatchedExprSQL      = `CASE WHEN ci.kind IN ('series', 'season', 'album') AND COALESCE(cic.total_count, 0) > 0 THEN COALESCE(ucs.watched_count, 0) >= cic.total_count ELSE COALESCE(uis.watched, FALSE) END`
-	rollupSelectColsSQL       = `GREATEST(0, COALESCE(cic.total_count, 0) - COALESCE(ucs.watched_count, 0)), CASE WHEN COALESCE(cic.total_count, 0) > 0 THEN LEAST(100.0::real, COALESCE(ucs.watched_count, 0)::real * 100.0 / cic.total_count::real) ELSE 0::real END`
-	noRollupSelectColsSQL     = `0::integer, 0::real`
-	liveContainerCountJoinSQL = `LEFT JOIN LATERAL (
-				SELECT COUNT(*)::integer AS total_count
-				FROM (
-					SELECT child_co.item_id
-					FROM catalog_orderings child_co
-					WHERE ci.kind IN ('series', 'season', 'album')
-					  AND child_co.scheme = l.default_ordering_scheme
-					  AND child_co.parent_id = ci.id
-					UNION
-					SELECT child_co.item_id
-					FROM catalog_orderings child_co
-					WHERE ci.kind IN ('series', 'season', 'album')
-					  AND child_co.scheme = l.default_ordering_scheme
-					  AND child_co.series_id = ci.id
-				) child_co
-				JOIN catalog_items child_ci
-				  ON child_ci.id = child_co.item_id
-				 AND child_ci.deleted_at IS NULL
-				 AND child_ci.kind IN ('movie', 'episode', 'track', 'other')
-			) cic ON TRUE`
+	rollupWatchedExprSQL  = `CASE WHEN ci.kind IN ('series', 'season', 'album') AND COALESCE(cic.total_count, 0) > 0 THEN COALESCE(ucs.watched_count, 0) >= cic.total_count ELSE COALESCE(uis.watched, FALSE) END`
+	rollupSelectColsSQL   = `GREATEST(0, COALESCE(cic.total_count, 0) - COALESCE(ucs.watched_count, 0)), CASE WHEN COALESCE(cic.total_count, 0) > 0 THEN LEAST(100.0::real, COALESCE(ucs.watched_count, 0)::real * 100.0 / cic.total_count::real) ELSE 0::real END`
+	noRollupSelectColsSQL = `0::integer, 0::real`
 )
+
+var liveContainerCountJoinSQL = "LEFT JOIN LATERAL (\n\t\t\t\t" +
+	buildContainerTotalCountSelectSQL("ci.kind", "ci.id", "l.default_ordering_scheme") +
+	"\n\t\t\t) cic ON TRUE"
 
 func buildPageItemWithUserTail(userArg string, includeRollup bool) string {
 	watchedExpr := `COALESCE(uis.watched, FALSE)`
@@ -167,16 +138,11 @@ func buildCountedPageWithUserTail(userArg string, includeRollup bool) string {
 // PGRepository implements Repository against Goby's RFC v2.0 normalized PostgreSQL 17 schema.
 type PGRepository struct {
 	pool *pgxpool.Pool
-
-	latestFlight    singleflight.Group[latestFlightKey, []ItemSummary]
-	homeLatestMu    sync.RWMutex
-	homeLatestEpoch uint64
-	homeLatestCache map[string]*homeLatestCacheEntry
 }
 
 // NewPGRepository constructs a PostgreSQL 17 catalog repository using pool.
 func NewPGRepository(pool *pgxpool.Pool) *PGRepository {
-	return &PGRepository{pool: pool, latestFlight: singleflight.Group[latestFlightKey, []ItemSummary]{Timeout: singleflightLoadTimeout}}
+	return &PGRepository{pool: pool}
 }
 
 // SupportsLongTail reports that PGRepository executes full multi-facet SQL grids.

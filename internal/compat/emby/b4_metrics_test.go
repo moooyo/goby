@@ -59,6 +59,7 @@ func (r *stubIdentityRepo) GetSessionByTokenHash(_ context.Context, tokenHash []
 func (r *stubIdentityRepo) TouchSession(_ context.Context, _ int64, _ time.Time) error { return nil }
 
 type stubCatalogRepo struct {
+	catalog.UnimplementedRepository
 	libs            []catalog.LibraryView
 	items           map[int64]catalog.ItemSummary
 	details         map[int64]*catalog.ItemDetail
@@ -85,7 +86,7 @@ func (r *stubCatalogRepo) GetItemDetail(_ context.Context, itemID int64) (*catal
 	return &cp, nil
 }
 
-func (r *stubCatalogRepo) QueryItemSummaryFallback(_ context.Context, access catalog.UserAccess, itemID int64) (catalog.ItemSummary, error) {
+func (r *stubCatalogRepo) QueryItemSummary(_ context.Context, access catalog.UserAccess, itemID int64) (catalog.ItemSummary, error) {
 	r.summaryCalls.Add(1)
 	if access.AllLibraries {
 		r.seenAllLibs.Store(true)
@@ -100,7 +101,7 @@ func (r *stubCatalogRepo) QueryItemSummaryFallback(_ context.Context, access cat
 	return sum, nil
 }
 
-func (r *stubCatalogRepo) QuerySeriesDrillDownFallback(_ context.Context, _ catalog.UserAccess, _, _ int64) ([]catalog.ItemSummary, error) {
+func (r *stubCatalogRepo) QuerySeriesDrillDown(_ context.Context, _ catalog.UserAccess, _, _ int64) ([]catalog.ItemSummary, error) {
 	return nil, nil
 }
 
@@ -145,7 +146,7 @@ func (r *stubCatalogRepo) QueryLongTail(_ context.Context, access catalog.UserAc
 	return out, len(out), nil
 }
 
-func (r *stubCatalogRepo) QueryLibraryFallback(_ context.Context, _ catalog.UserAccess, _ int64, _ catalog.ItemKind, _ catalog.SortField, _ bool, _, _ int) ([]catalog.ItemSummary, int, error) {
+func (r *stubCatalogRepo) QueryLibrary(_ context.Context, _ catalog.UserAccess, _ int64, _ catalog.ItemKind, _ catalog.SortField, _ bool, _, _ int) ([]catalog.ItemSummary, int, error) {
 	r.browseLibCalls.Add(1)
 	return nil, 0, nil
 }
@@ -230,7 +231,7 @@ func TestEmbyB4PreAuthTicketVerificationZeroCatalogCalls(t *testing.T) {
 			},
 		},
 	}
-	catSvc := catalog.NewService(nil, catRepo)
+	catSvc := catalog.NewService(catRepo)
 
 	idRepo := &stubIdentityRepo{
 		users: map[int64]identity.User{
@@ -435,7 +436,7 @@ func TestEmbyQueryLongTailAndMediaMetricsUnification(t *testing.T) {
 			},
 		},
 	}
-	catSvc := catalog.NewService(nil, catRepo)
+	catSvc := catalog.NewService(catRepo)
 
 	idRepo := &stubIdentityRepo{
 		users: map[int64]identity.User{

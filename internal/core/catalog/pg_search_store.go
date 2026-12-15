@@ -376,11 +376,13 @@ func (r *PGRepository) LoadUserStatesForSummaries(ctx context.Context, userID in
 	allIDs := make([]int64, len(items))
 	var containerIDs []int64
 	var containerLibIDs []int64
+	var containerKinds []string
 	for i, it := range items {
 		allIDs[i] = it.ID
 		if it.Kind.IsContainer() {
 			containerIDs = append(containerIDs, it.ID)
 			containerLibIDs = append(containerLibIDs, it.LibraryID)
+			containerKinds = append(containerKinds, string(it.Kind))
 		}
 	}
 
@@ -418,36 +420,20 @@ func (r *PGRepository) LoadUserStatesForSummaries(ctx context.Context, userID in
 
 	// 2. Only when the page contains Series/Season/Album containers, fetch live container counts + user rollups.
 	if len(containerIDs) > 0 {
-		cRows, err := r.pool.Query(ctx, `
+		containerRollupSQL := `
 			SELECT
 				u.cid,
 				COALESCE(cic.total_count, 0),
 				COALESCE(ucs.watched_count, 0),
 				ucs.last_played_at
-			FROM unnest($2::bigint[], $3::bigint[]) AS u(cid, lid)
+			FROM unnest($2::bigint[], $3::bigint[], $4::text[]) AS u(cid, lid, ckind)
 			JOIN libraries l ON l.id = u.lid
 			LEFT JOIN LATERAL (
-				SELECT COUNT(*)::integer AS total_count
-				FROM (
-					SELECT child_co.item_id
-					FROM catalog_orderings child_co
-					WHERE child_co.scheme = l.default_ordering_scheme
-					  AND child_co.parent_id = u.cid
-					UNION
-					SELECT child_co.item_id
-					FROM catalog_orderings child_co
-					WHERE child_co.scheme = l.default_ordering_scheme
-					  AND child_co.series_id = u.cid
-				) child_co
-				JOIN catalog_items child_ci
-				  ON child_ci.id = child_co.item_id
-				 AND child_ci.deleted_at IS NULL
-				 AND child_ci.kind IN ('movie', 'episode', 'track', 'other')
+				` + buildContainerTotalCountSelectSQL("u.ckind", "u.cid", "l.default_ordering_scheme") + `
 			) cic ON TRUE
 			LEFT JOIN user_container_state ucs
-				ON ucs.user_id = $1 AND ucs.container_id = u.cid AND ucs.scheme = l.default_ordering_scheme`,
-			userID, containerIDs, containerLibIDs,
-		)
+				ON ucs.user_id = $1 AND ucs.container_id = u.cid AND ucs.scheme = l.default_ordering_scheme`
+		cRows, err := r.pool.Query(ctx, containerRollupSQL, userID, containerIDs, containerLibIDs, containerKinds)
 		if err != nil {
 			return fmt.Errorf("catalog: load container rollup states: %w", err)
 		}

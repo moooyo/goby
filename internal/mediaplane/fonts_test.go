@@ -2,7 +2,6 @@ package mediaplane
 
 import (
 	"bytes"
-	"container/list"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -287,20 +286,22 @@ Dialogue: Sign,看板文字
 		t.Fatalf("If-None-Match status = %d, want 304", rec304.Code)
 	}
 
-	// Clear L1 -> L2 hit with 0 new subsetter calls.
-	svc.fonts.l1Mu.Lock()
-	svc.fonts.l1Map = make(map[string]*list.Element)
-	svc.fonts.l1Order.Init()
-	svc.fonts.l1Bytes = 0
-	svc.fonts.l1Mu.Unlock()
+	// Unified cache check: subset bytes live solely in imageL2 (no redundant fallback RAM copy).
+	if got := svc.fonts.fallback.UsedBytes(); got != 0 {
+		t.Fatalf("expected 0 fallback bytes when imageL2 is active, got %d", got)
+	}
+	if st := svc.imageL2.Stats(); st.Entries < 1 {
+		t.Fatalf("expected unified imageL2 cache to hold font subset, stats=%+v", st)
+	}
 
+	// Subsequent request hits unified cache with 0 new subsetter calls.
 	recL2 := httptest.NewRecorder()
 	handler.ServeHTTP(recL2, httptest.NewRequest(http.MethodGet, planned[1], nil))
 	if recL2.Code != http.StatusOK || recL2.Header().Get("X-Goby-Font-Subset") != "hit" {
-		t.Fatalf("L2 hit status=%d header=%q", recL2.Code, recL2.Header().Get("X-Goby-Font-Subset"))
+		t.Fatalf("unified cache hit status=%d header=%q", recL2.Code, recL2.Header().Get("X-Goby-Font-Subset"))
 	}
 	if calls.Load() != 1 {
-		t.Fatalf("expected L2 hit with 0 new subsetter calls, got %d", calls.Load())
+		t.Fatalf("expected unified cache hit with 0 new subsetter calls, got %d", calls.Load())
 	}
 
 	// 3. Singleflight coalescing under concurrent cold requests on fontSC.

@@ -6,7 +6,7 @@ import (
 )
 
 func TestOverlayPointRespectsOrderingAndContainerRollups(t *testing.T) {
-	svc := NewService(nil, nil)
+	svc := NewService(nil)
 	svc.ApplyProgressDelta(1, 7, 4000, 2000)
 	svc.ApplyPlaystate(1, 8, UserItemSummary{Favorite: true, LastPlayedUnix: 2500})
 
@@ -42,7 +42,7 @@ func TestOverlayPointRespectsOrderingAndContainerRollups(t *testing.T) {
 func BenchmarkPointPlaybackOverlay(b *testing.B) {
 	for _, size := range []int{1, 64, 1024} {
 		b.Run(fmt.Sprint(size), func(b *testing.B) {
-			svc := NewService(nil, nil)
+			svc := NewService(nil)
 			for i := 1; i <= size; i++ {
 				svc.ApplyProgressDelta(1, int64(i), 4000, 2000)
 			}

@@ -25,7 +25,7 @@ func TestPG17ScopedHomeRefresh(t *testing.T) {
 		SELECT i,i,'movie','Original','original' FROM generate_series(1,8) i`); err != nil {
 		t.Fatal(err)
 	}
-	svc := catalog.NewService(nil, catalog.NewPGRepository(db))
+	svc := catalog.NewService(catalog.NewPGRepository(db))
 	cfg := media.CatalogSyncConfig{Catalog: svc}
 	read := func(title string) {
 		t.Helper()

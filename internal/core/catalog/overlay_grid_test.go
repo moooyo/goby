@@ -8,7 +8,7 @@ import (
 func TestPageOverlayDelegationAndIsolation(t *testing.T) {
 	for _, n := range []int{24, 128, 129} {
 		t.Run(fmt.Sprint(n), func(t *testing.T) {
-			s := NewService(nil, nil)
+			s := NewService(nil)
 			s.ApplyPlaystate(1, 7, UserItemSummary{Watched: true, Favorite: true, LastPlayedUnix: 200})
 			s.ApplyProgressDelta(1, 8, 1000, 500)
 			s.ApplyPlaystate(1, 90, UserItemSummary{Watched: true})
@@ -27,7 +27,7 @@ func TestPageOverlayDelegationAndIsolation(t *testing.T) {
 				t.Fatalf("bad page overlay: %+v", page[:3])
 			}
 
-			s.index.InvalidateUser(1)
+			s.InvalidateUser(1)
 			clear(page)
 			page[0].ID = 7
 			s.overlayWriteThroughList(1, page)
@@ -35,7 +35,7 @@ func TestPageOverlayDelegationAndIsolation(t *testing.T) {
 				t.Fatal("invalidated state visible")
 			}
 			// User 2 must remain isolated and untouched.
-			if deltas := s.index.getWriteThroughDeltas(2); len(deltas) != 1 || !deltas[8].State.Favorite {
+			if deltas := s.getWriteThroughDeltas(2); len(deltas) != 1 || !deltas[8].State.Favorite {
 				t.Fatalf("user 2 state unexpectedly affected: %+v", deltas)
 			}
 		})
@@ -44,7 +44,7 @@ func TestPageOverlayDelegationAndIsolation(t *testing.T) {
 
 func BenchmarkGridPlaybackOverlay(b *testing.B) {
 	for _, size := range []int{0, 8, 1024, 8192} {
-		s := NewService(nil, nil)
+		s := NewService(nil)
 		for i := 1; i <= size; i++ {
 			s.ApplyProgressDelta(1, int64(i), 4000, 2000)
 		}

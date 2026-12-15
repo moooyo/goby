@@ -1,13 +1,11 @@
 package mediaplane
 
 import (
-	"container/list"
 	"context"
 	"errors"
 	"fmt"
 	"strconv"
 	"strings"
-	"sync"
 
 	"github.com/moooyo/goby/internal/core/media"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
@@ -254,20 +252,8 @@ type cachedMediaIndex struct {
 	sizeBytes     int64
 }
 
-type indexCacheEntry struct {
-	key   indexCacheKey
-	value *cachedMediaIndex
-}
-
 type mediaIndexCache struct {
-	maxItems int
-	maxBytes int64
-
-	mu        sync.Mutex
-	usedBytes int64
-	items     map[indexCacheKey]*list.Element
-	lru       *list.List
-
+	cache   *byteLRU[indexCacheKey, *cachedMediaIndex]
 	flights *singleflight.Group[indexCacheKey, *cachedMediaIndex]
 }
 
@@ -279,54 +265,17 @@ func newMediaIndexCache(maxItems int, maxBytes int64) *mediaIndexCache {
 		maxBytes = defaultIndexCacheMaxBytes
 	}
 	return &mediaIndexCache{
-		maxItems: maxItems,
-		maxBytes: maxBytes,
-		items:    make(map[indexCacheKey]*list.Element),
-		lru:      list.New(),
-		flights:  singleflight.New[indexCacheKey, *cachedMediaIndex](defaultIndexLoadTimeout),
+		cache:   newByteLRU[indexCacheKey, *cachedMediaIndex](maxItems, maxBytes, true),
+		flights: singleflight.New[indexCacheKey, *cachedMediaIndex](defaultIndexLoadTimeout),
 	}
 }
 
 func (c *mediaIndexCache) get(key indexCacheKey) (*cachedMediaIndex, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	el, ok := c.items[key]
-	if !ok {
-		return nil, false
-	}
-	c.lru.MoveToFront(el)
-	return el.Value.(*indexCacheEntry).value, true
+	return c.cache.Get(key)
 }
 
 func (c *mediaIndexCache) put(key indexCacheKey, val *cachedMediaIndex) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if el, ok := c.items[key]; ok {
-		old := el.Value.(*indexCacheEntry)
-		c.usedBytes -= old.value.sizeBytes
-		old.value = val
-		c.usedBytes += val.sizeBytes
-		c.lru.MoveToFront(el)
-		c.evictLocked()
-		return
-	}
-	el := c.lru.PushFront(&indexCacheEntry{key: key, value: val})
-	c.items[key] = el
-	c.usedBytes += val.sizeBytes
-	c.evictLocked()
-}
-
-func (c *mediaIndexCache) evictLocked() {
-	for (c.lru.Len() > c.maxItems || c.usedBytes > c.maxBytes) && c.lru.Len() > 1 {
-		victim := c.lru.Back()
-		if victim == nil {
-			break
-		}
-		ent := victim.Value.(*indexCacheEntry)
-		c.usedBytes -= ent.value.sizeBytes
-		delete(c.items, ent.key)
-		c.lru.Remove(victim)
-	}
+	c.cache.Put(key, val, val.sizeBytes)
 }
 
 func (c *mediaIndexCache) getOrLoad(

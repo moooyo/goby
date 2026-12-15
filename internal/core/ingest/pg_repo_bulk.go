@@ -142,6 +142,66 @@ func (r *PGRepository) loadActiveItemsByCanonicalKeysTx(
 	return out, nil
 }
 
+// selectBindingLookupPaths determines which paths in assets require an in-transaction
+// FOR UPDATE lookup in media_assets to check manual split/merge preservation.
+// When existingChecked is true (Scanner already queried LoadExistingAssetsByPaths or
+// verified the library was empty):
+//   - Genuinely new paths (a.Existing == nil) need zero binding lookups.
+//   - Multi-episode assets never preserve manual single-version bindings or run
+//     single-version stale-segment cleanup, so they need zero binding lookups.
+//   - Existing assets whose preloaded active item canonical key, version label, and
+//     part index match the incoming parse are guaranteed not to trigger binding
+//     preservation and reuse their preloaded binding for Stage-4 stale-segment checks.
+//   - Only suspect paths (split/merge/relabel/work-replacement/inactive) query PG.
+func selectBindingLookupPaths(assets []ScannedAsset, existingChecked bool) ([]string, map[string]existingAssetBinding) {
+	if !existingChecked {
+		relPaths := make([]string, len(assets))
+		for i := range assets {
+			relPaths[i] = assets[i].RelPath
+		}
+		return relPaths, nil
+	}
+
+	var (
+		queryPaths []string
+		preloaded  map[string]existingAssetBinding
+	)
+	for i := range assets {
+		a := &assets[i]
+		if a.Existing == nil || MultiEpisodeSpan(a.Parsed) > 1 {
+			continue
+		}
+		ex := a.Existing
+		parsedLabel := a.Parsed.VersionLabel
+		if parsedLabel == "" {
+			parsedLabel = DefaultVersionLabel
+		}
+		parsedPart := max(a.Parsed.PartIndex, 0)
+		if ex.VersionID > 0 && ex.ItemActive && ex.ItemCanonicalKey != "" &&
+			ex.ItemCanonicalKey == a.Parsed.CanonicalKey &&
+			ex.VersionLabel == parsedLabel &&
+			ex.PartIndex == parsedPart {
+			if preloaded == nil {
+				preloaded = make(map[string]existingAssetBinding, 8)
+			}
+			preloaded[a.RelPath] = existingAssetBinding{
+				AssetID:          ex.AssetID,
+				RelPath:          a.RelPath,
+				VersionID:        ex.VersionID,
+				PartIndex:        ex.PartIndex,
+				SourceKey:        ex.SourceKey,
+				ItemID:           ex.ItemID,
+				VersionLabel:     ex.VersionLabel,
+				ItemCanonicalKey: ex.ItemCanonicalKey,
+				ItemActive:       true,
+			}
+			continue
+		}
+		queryPaths = append(queryPaths, a.RelPath)
+	}
+	return queryPaths, preloaded
+}
+
 // partitionPreservedAssetsTx inspects existing media_assets at rel_path and splits
 // assets into normal graph-driven assets vs assets whose manual split/merge bindings
 // must be preserved in-place.
@@ -150,14 +210,19 @@ func (r *PGRepository) partitionPreservedAssetsTx(
 	tx pgx.Tx,
 	libraryID int64,
 	assets []ScannedAsset,
+	existingChecked bool,
 ) (map[string]existingAssetBinding, []ScannedAsset, []preservedAssetWork, error) {
-	relPaths := make([]string, len(assets))
-	for i := range assets {
-		relPaths[i] = assets[i].RelPath
+	queryPaths, preloaded := selectBindingLookupPaths(assets, existingChecked)
+	if len(queryPaths) == 0 {
+		return preloaded, assets, nil, nil
 	}
-	existingBindings, err := r.loadExistingAssetBindingsTx(ctx, tx, libraryID, relPaths)
-	if err != nil || len(existingBindings) == 0 {
-		return existingBindings, assets, nil, err
+
+	existingBindings, err := r.loadExistingAssetBindingsTx(ctx, tx, libraryID, queryPaths)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if len(existingBindings) == 0 {
+		return preloaded, assets, nil, nil
 	}
 
 	var mergeCandidateKeys []string
@@ -206,6 +271,11 @@ func (r *PGRepository) partitionPreservedAssetsTx(
 	for i := range preservedAssets {
 		preservedAssets[i] = preservedByPath[preservedAssets[i].Asset.RelPath]
 	}
+	for k, v := range preloaded {
+		if _, exists := existingBindings[k]; !exists {
+			existingBindings[k] = v
+		}
+	}
 	return existingBindings, normalAssets, preservedAssets, nil
 }
 
@@ -218,6 +288,7 @@ func (r *PGRepository) upsertAssetsBulkTx(
 	tx pgx.Tx,
 	libraryID int64,
 	assets []ScannedAsset,
+	existingChecked bool,
 	markJobsSynced bool,
 	touchSearchInBatch bool,
 	extraUnstampedItemIDs *[]int64,
@@ -228,7 +299,7 @@ func (r *PGRepository) upsertAssetsBulkTx(
 
 	// Stage 0: Inspect existing media_assets at rel_path so safe manual split/merge
 	// bindings are preserved in-place instead of being undone by path parsing.
-	existingBindings, normalAssets, preservedAssets, err := r.partitionPreservedAssetsTx(ctx, tx, libraryID, assets)
+	existingBindings, normalAssets, preservedAssets, err := r.partitionPreservedAssetsTx(ctx, tx, libraryID, assets, existingChecked)
 	if err != nil {
 		return nil, err
 	}
