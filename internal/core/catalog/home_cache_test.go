@@ -1131,3 +1131,74 @@ func TestLatestShelfFencesAndIsolation(t *testing.T) {
 	load(other, 101, 8)
 	load(other, 101, 9)
 }
+
+type sharedLatestTestRepo struct {
+	*homeCacheTestRepo
+	overlayCalls atomic.Int64
+	userWatched  map[int64]map[int64]bool
+}
+
+func (r *sharedLatestTestRepo) LoadUserStatesForSummaries(_ context.Context, userID int64, items []ItemSummary) error {
+	r.overlayCalls.Add(1)
+	w := r.userWatched[userID]
+	for i := range items {
+		if w[items[i].ID] {
+			items[i].UserState.Watched = true
+			items[i].UserState.PlayCount = 1
+		}
+	}
+	return nil
+}
+
+func TestSharedHomeLatestCrossUserAndPerLibraryInvalidation(t *testing.T) {
+	base := newHomeCacheTestRepo()
+	repo := &sharedLatestTestRepo{
+		homeCacheTestRepo: base,
+		userWatched: map[int64]map[int64]bool{
+			1: {101: true},
+			2: {201: true},
+		},
+	}
+	svc := NewService(repo)
+	ctx := t.Context()
+
+	// 20 distinct users with the same library grant must share a single QueryHomeLatest base scan.
+	for uid := int64(1); uid <= 20; uid++ {
+		got, err := svc.HomeLatest(ctx, UserAccess{UserID: uid, AllLibraries: true}, 10)
+		if err != nil || len(got) == 0 {
+			t.Fatalf("HomeLatest(uid=%d) = (%d, %v)", uid, len(got), err)
+		}
+		if uid == 1 && !got[0].UserState.Watched {
+			t.Fatalf("expected user 1 item %d watched", got[0].ID)
+		}
+		if uid == 2 && got[0].UserState.Watched {
+			t.Fatalf("user 1 watched state leaked to user 2")
+		}
+	}
+	if calls := repo.homeLatestCalls.Load(); calls != 1 {
+		t.Fatalf("QueryHomeLatest calls across 20 users = %d, want 1", calls)
+	}
+	if ov := repo.overlayCalls.Load(); ov != 20 {
+		t.Fatalf("LoadUserStatesForSummaries calls = %d, want 20", ov)
+	}
+
+	// Prime detailCache for item 101 (library 1) and HomeLatest for a library-2-only user.
+	if _, err := svc.GetDetail(ctx, UserAccess{UserID: 1, AllLibraries: true}, 101); err != nil {
+		t.Fatalf("GetDetail(101): %v", err)
+	}
+	lib2Access := UserAccess{UserID: 99, AllowedLibraries: map[int64]struct{}{2: {}}}
+	if _, err := svc.HomeLatest(ctx, lib2Access, 10); err != nil {
+		t.Fatalf("HomeLatest(lib2): %v", err)
+	}
+	callsBefore := repo.homeLatestCalls.Load()
+
+	// Invalidating item 101 (in library 1) must NOT invalidate library 2's HomeLatest cache.
+	svc.InvalidateDetail(101)
+	if _, err := svc.HomeLatest(ctx, lib2Access, 10); err != nil {
+		t.Fatalf("HomeLatest(lib2 after lib1 invalidate): %v", err)
+	}
+	if repo.homeLatestCalls.Load() != callsBefore {
+		t.Fatalf("InvalidateDetail(lib1 item) unexpectedly evicted lib2 HomeLatest cache")
+	}
+}
+

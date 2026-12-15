@@ -427,6 +427,9 @@ func (r *PGRepository) MergeItems(ctx context.Context, targetItemID int64, sourc
 			survivingContainers = append(survivingContainers, cid)
 		}
 	}
+	if err := pg.RefreshContainerCountsTx(ctx, tx, survivingContainers); err != nil {
+		return MergeResult{}, nil, fmt.Errorf("catalog: refresh catalog_container_counts on merge: %w", err)
+	}
 	if err := refreshUserContainerStateByContainerIDsTx(ctx, tx, affectedUserIDs, survivingContainers); err != nil {
 		return MergeResult{}, nil, fmt.Errorf("catalog: refresh user_container_state on merge: %w", err)
 	}
@@ -658,6 +661,9 @@ func (r *PGRepository) SplitVersion(ctx context.Context, sourceItemID int64, ver
 	}
 	sort.Slice(affectedUserIDs, func(i, j int) bool { return affectedUserIDs[i] < affectedUserIDs[j] })
 
+	if err := pg.RefreshContainerCountsForItemsTx(ctx, tx, []int64{sourceItemID, newItemID}); err != nil {
+		return SplitResult{}, fmt.Errorf("catalog: refresh catalog_container_counts on split: %w", err)
+	}
 	if err := refreshUserContainerStateTx(ctx, tx, affectedUserIDs, []int64{sourceItemID, newItemID}); err != nil {
 		return SplitResult{}, fmt.Errorf("catalog: refresh user_container_state on split: %w", err)
 	}

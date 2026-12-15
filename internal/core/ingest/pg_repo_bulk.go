@@ -8,6 +8,8 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/moooyo/goby/internal/platform/pg"
 )
 
 // maxBulkUnnestRows bounds per-statement UNNEST array sizes so even unusually
@@ -30,7 +32,7 @@ func (r *PGRepository) loadExistingAssetBindingsTx(
 		chunk := sortedPaths[start:min(start+maxBulkUnnestRows, len(sortedPaths))]
 		rows, err := tx.Query(ctx, `
 			WITH locked AS MATERIALIZED (
-				SELECT a.id, a.rel_path, a.version_id, a.part_index, a.source_key
+				SELECT a.id, a.rel_path, a.source_key
 				FROM media_assets a
 				WHERE a.library_id = $1
 				  AND a.rel_path = ANY($2::text[])
@@ -40,8 +42,8 @@ func (r *PGRepository) loadExistingAssetBindingsTx(
 			SELECT
 				a.id,
 				a.rel_path,
-				COALESCE(a.version_id, 0),
-				a.part_index,
+				COALESCE(ps0.version_id, 0),
+				COALESCE(ps0.part_index, 0),
 				a.source_key,
 				COALESCE(v.item_id, 0),
 				COALESCE(co.series_id, 0),
@@ -56,7 +58,14 @@ func (r *PGRepository) loadExistingAssetBindingsTx(
 					'{}'::jsonb
 				)::text
 			FROM locked a
-			LEFT JOIN media_versions v ON v.id = a.version_id
+			LEFT JOIN LATERAL (
+				SELECT ps.version_id, ps.part_index
+				FROM playable_segments ps
+				WHERE ps.asset_id = a.id
+				ORDER BY ps.version_id ASC, ps.part_index ASC
+				LIMIT 1
+			) ps0 ON TRUE
+			LEFT JOIN media_versions v ON v.id = ps0.version_id
 			LEFT JOIN catalog_items ci ON ci.id = v.item_id
 			LEFT JOIN catalog_orderings co ON co.item_id = ci.id AND co.scheme = 'aired'
 			LEFT JOIN catalog_items p ON p.id = co.parent_id
@@ -339,6 +348,7 @@ func (r *PGRepository) upsertAssetsBulkTx(
 
 	// Clean up stale playable_segments in one UNNEST DELETE when existing assets
 	// were rebound to a different version or part (e.g. a different work replaced the path).
+	var affectedVersionIDs []int64
 	if len(existingBindings) > 0 {
 		var staleAssetIDs, staleVersionIDs []int64
 		for i := range graph.physicalAssets {
@@ -354,6 +364,7 @@ func (r *PGRepository) upsertAssetsBulkTx(
 			if aid > 0 && newVID > 0 && (newVID != ex.VersionID || newPart != ex.PartIndex) {
 				staleAssetIDs = append(staleAssetIDs, aid)
 				staleVersionIDs = append(staleVersionIDs, ex.VersionID)
+				affectedVersionIDs = append(affectedVersionIDs, ex.VersionID)
 				if ex.ItemID > 0 {
 					unstampedIDs = append(unstampedIDs, ex.ItemID)
 				}
@@ -389,6 +400,23 @@ func (r *PGRepository) upsertAssetsBulkTx(
 		})
 	}
 	queueBulkPlayableSegments(pgBatch, segments)
+	for _, seg := range segments {
+		affectedVersionIDs = append(affectedVersionIDs, seg.VersionID)
+	}
+	pg.QueueRefreshVersionSummaries(pgBatch, affectedVersionIDs)
+
+	if len(orderings) > 0 {
+		affectedContainers := make([]int64, 0, len(orderings)*2)
+		for _, o := range orderings {
+			if o.ParentID != nil && *o.ParentID > 0 {
+				affectedContainers = append(affectedContainers, *o.ParentID)
+			}
+			if o.SeriesID != nil && *o.SeriesID > 0 {
+				affectedContainers = append(affectedContainers, *o.SeriesID)
+			}
+		}
+		pg.QueueRefreshContainerCounts(pgBatch, affectedContainers)
+	}
 
 	// Reorder allPhysicalAssets in-place by ascending asset_id so stream and chapter
 	// writes lock rows deterministically without copying ScannedAsset structs.
@@ -870,8 +898,6 @@ func (r *PGRepository) bulkUpsertMediaAssets(
 	for start := 0; start < len(physicalAssets); start += maxBulkUnnestRows {
 		chunk := physicalAssets[start:min(start+maxBulkUnnestRows, len(physicalAssets))]
 		n := len(chunk)
-		verIDs := make([]int64, n)
-		partIdx := make([]int, n)
 		relPaths := make([]string, n)
 		fileSizes := make([]int64, n)
 		mtimes := make([]int64, n)
@@ -890,13 +916,8 @@ func (r *PGRepository) bulkUpsertMediaAssets(
 			pa := &chunk[i]
 			a := &pa.Asset
 			if pa.PreservedVersionID > 0 {
-				verIDs[i] = pa.PreservedVersionID
-				partIdx[i] = max(pa.PreservedPartIndex, 0)
 				sourceKeys[i] = pa.PreservedSourceKey
 			} else {
-				iid := itemIDByKey[pa.PrimaryItemKey]
-				verIDs[i] = versionIDByKey[versionCacheKey{itemID: iid, label: pa.PrimaryVersionLabel}]
-				partIdx[i] = max(a.Parsed.PartIndex, 0)
 				sourceKeys[i] = a.Parsed.CanonicalKey
 			}
 			relPaths[i] = a.RelPath
@@ -922,19 +943,17 @@ func (r *PGRepository) bulkUpsertMediaAssets(
 
 		aRows, err := tx.Query(ctx, `
 			INSERT INTO media_assets (
-				version_id, part_index, library_id, rel_path, file_size, mtime_ns, etag,
+				library_id, rel_path, file_size, mtime_ns, etag,
 				fingerprint, source_key, container, duration_ms, bitrate_bps, media_revision,
 				jobs_revision, status, probe_source, sidecar_digest, updated_at
 			)
-			SELECT vid, pi, $1, rp, fs, mt, et, fp, sk, c, dur, br, rev, jrev, 'active', ps, sd, now()
+			SELECT $1, rp, fs, mt, et, fp, sk, c, dur, br, rev, jrev, 'active', ps, sd, now()
 			FROM unnest(
-				$2::bigint[], $3::integer[], $4::text[], $5::bigint[], $6::bigint[], $7::text[],
-				$8::text[], $9::text[], $10::text[], $11::bigint[], $12::bigint[], $13::integer[],
-				$14::integer[], $15::text[], $16::text[]
-			) AS u(vid, pi, rp, fs, mt, et, fp, sk, c, dur, br, rev, jrev, ps, sd)
+				$2::text[], $3::bigint[], $4::bigint[], $5::text[],
+				$6::text[], $7::text[], $8::text[], $9::bigint[], $10::bigint[], $11::integer[],
+				$12::integer[], $13::text[], $14::text[]
+			) AS u(rp, fs, mt, et, fp, sk, c, dur, br, rev, jrev, ps, sd)
 			ON CONFLICT (library_id, rel_path) DO UPDATE SET
-				version_id     = EXCLUDED.version_id,
-				part_index     = EXCLUDED.part_index,
 				file_size      = EXCLUDED.file_size,
 				mtime_ns       = EXCLUDED.mtime_ns,
 				etag           = EXCLUDED.etag,
@@ -945,7 +964,7 @@ func (r *PGRepository) bulkUpsertMediaAssets(
 				bitrate_bps    = EXCLUDED.bitrate_bps,
 				media_revision = GREATEST(media_assets.media_revision + 1, EXCLUDED.media_revision),
 				jobs_revision  = CASE
-					WHEN $17::boolean THEN GREATEST(media_assets.media_revision + 1, EXCLUDED.media_revision)
+					WHEN $15::boolean THEN GREATEST(media_assets.media_revision + 1, EXCLUDED.media_revision)
 					ELSE 0
 				END,
 				status         = 'active',
@@ -953,7 +972,7 @@ func (r *PGRepository) bulkUpsertMediaAssets(
 				sidecar_digest = EXCLUDED.sidecar_digest,
 				updated_at     = now()
 			RETURNING rel_path, id, media_revision, (xmax = 0)`,
-			libraryID, verIDs, partIdx, relPaths, fileSizes, mtimes, etags,
+			libraryID, relPaths, fileSizes, mtimes, etags,
 			fps, sourceKeys, containers, durations, bitrates, revs, jobsRevs,
 			probeSrcs, sidecarDigests, markJobsSynced,
 		)

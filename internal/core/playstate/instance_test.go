@@ -226,26 +226,31 @@ func TestTerminalRingBoundedNoLeakAndFIFO(t *testing.T) {
 	}
 
 	svc := NewService(nil, Config{NodeID: "ring-svc"})
-	svc.terminalRing = newTerminalRing(3)
-	for i := int64(1); i <= 5; i++ {
+	// Configure shard 0 ring cap=3 and pick 5 playback IDs that all hash to shard 0.
+	svc.pidShards[0].terminalRing = newTerminalRing(3)
+	var ids []int64
+	for cand := int64(1); len(ids) < 5; cand++ {
+		if overlayShardIndex(cand) == 0 {
+			ids = append(ids, cand)
+		}
+	}
+	for i, pid := range ids {
 		svc.recordTerminalReceipt(TerminalReceipt{
-			PlaybackID:   i,
+			PlaybackID:   pid,
 			UserID:       10,
 			ItemID:       20,
-			TerminalOpID: fmt.Sprintf("op-%d", i),
+			TerminalOpID: fmt.Sprintf("op-%d", i+1),
 		})
 	}
-	if svc.IsPlaybackTerminal(1) || svc.IsPlaybackTerminal(2) {
+	if svc.IsPlaybackTerminal(ids[0]) || svc.IsPlaybackTerminal(ids[1]) {
 		t.Fatal("expected oldest terminal receipts 1 and 2 to be evicted")
 	}
-	for _, id := range []int64{3, 4, 5} {
+	for _, id := range ids[2:] {
 		if !svc.IsPlaybackTerminal(id) {
 			t.Fatalf("expected receipt %d to remain tracked", id)
 		}
 	}
-	svc.pendingMu.Lock()
-	opsLen := len(svc.terminalOps)
-	svc.pendingMu.Unlock()
+	opsLen := svc.terminalOpsCount()
 	if opsLen != 3 {
 		t.Fatalf("terminalOps len = %d, want 3", opsLen)
 	}

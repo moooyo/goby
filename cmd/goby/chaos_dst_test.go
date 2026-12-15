@@ -29,6 +29,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
+	"github.com/moooyo/goby/internal/platform/pg"
 	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 	"github.com/moooyo/goby/internal/platform/storage"
 	"golang.org/x/crypto/bcrypt"
@@ -603,6 +604,9 @@ func (r *pgChaosCatalogRepo) SetLibrary(ctx context.Context, lib catalog.Library
 		return err
 	}
 	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	if err := pg.RefreshAllMaterializedSummaries(ctx, r.pool); err != nil {
 		return err
 	}
 	return nil

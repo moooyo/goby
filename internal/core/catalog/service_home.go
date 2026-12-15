@@ -47,7 +47,7 @@ func (s *Service) homeSection(ctx context.Context, access UserAccess, limit int,
 		slices.Sort(ids)
 	}
 	if !cacheable {
-		return s.loadHomeSection(ctx, kind, access, ids, limit)
+		return s.loadHomeSection(ctx, kind, access, ids, limit, catGen)
 	}
 	key := homeCacheKey{userID: access.UserID, kind: kind, allLibs: access.AllLibraries, limit: limit, libsHash: hashLibraryIDs(ids)}
 	if cached, hit := s.homeCache.GetSection(key, ids, catGen, psGen); hit {
@@ -58,7 +58,7 @@ func (s *Service) homeSection(ctx context.Context, access UserAccess, limit int,
 		if cached, hit := s.homeCache.GetSection(key, ids, catGen, psGen); hit {
 			return cached, nil
 		}
-		loaded, err := s.loadHomeSection(work, kind, access, ids, limit)
+		loaded, err := s.loadHomeSection(work, kind, access, ids, limit, catGen)
 		if err != nil {
 			return nil, err
 		}
@@ -73,7 +73,72 @@ func (s *Service) homeSection(ctx context.Context, access UserAccess, limit int,
 	return items, err
 }
 
-func (s *Service) loadHomeSection(ctx context.Context, kind homeCacheKind, access UserAccess, ids []int64, limit int) ([]ItemSummary, error) {
+type userStateSummaryLoader interface {
+	LoadUserStatesForSummaries(ctx context.Context, userID int64, items []ItemSummary) error
+}
+
+func (s *Service) loadHomeLatestShared(ctx context.Context, access UserAccess, ids []int64, limit int, catGen uint64) ([]ItemSummary, error) {
+	loader, canOverlay := s.repo.(userStateSummaryLoader)
+	if !canOverlay || s.homeCache == nil || access.HasItemFilters() || limit > 100 {
+		items, err := s.repo.QueryHomeLatest(ctx, access, ids, limit)
+		if err != nil {
+			return nil, err
+		}
+		s.overlayWriteThroughList(access.UserID, items)
+		return items, nil
+	}
+
+	sKey := sharedLatestKey{allLibs: access.AllLibraries, limit: limit, libsHash: hashLibraryIDs(ids)}
+	base, hit := s.homeCache.GetSharedLatest(sKey, ids, catGen)
+	if !hit {
+		anonAccess := UserAccess{
+			AllLibraries:     access.AllLibraries,
+			AllowedLibraries: access.AllowedLibraries,
+		}
+		var err error
+		if s.sharedLatestFlight != nil {
+			fKey := sharedLatestFlightKey{key: sKey, catGen: catGen}
+			var shared bool
+			base, err, shared = s.sharedLatestFlight.DoShared(ctx, fKey, func(work context.Context) ([]ItemSummary, error) {
+				if cached, ok := s.homeCache.GetSharedLatest(sKey, ids, catGen); ok {
+					return cached, nil
+				}
+				loaded, qErr := s.repo.QueryHomeLatest(work, anonAccess, ids, limit)
+				if qErr != nil {
+					return nil, qErr
+				}
+				if s.effectiveCatalogGen(access) == catGen {
+					s.homeCache.SetSharedLatest(sKey, ids, catGen, loaded)
+				}
+				return loaded, nil
+			})
+			if err != nil {
+				return nil, err
+			}
+			if shared {
+				base = cloneStaticItemSummaries(base)
+			}
+		} else {
+			base, err = s.repo.QueryHomeLatest(ctx, anonAccess, ids, limit)
+			if err != nil {
+				return nil, err
+			}
+			if s.effectiveCatalogGen(access) == catGen {
+				s.homeCache.SetSharedLatest(sKey, ids, catGen, base)
+			}
+		}
+	}
+
+	if access.UserID > 0 && len(base) > 0 {
+		if err := loader.LoadUserStatesForSummaries(ctx, access.UserID, base); err != nil {
+			return nil, err
+		}
+	}
+	s.overlayWriteThroughList(access.UserID, base)
+	return base, nil
+}
+
+func (s *Service) loadHomeSection(ctx context.Context, kind homeCacheKind, access UserAccess, ids []int64, limit int, catGen uint64) ([]ItemSummary, error) {
 	switch kind {
 	case homeKindResume:
 		items, err := s.repo.QueryHomeResume(ctx, access, ids, limit)
@@ -88,12 +153,7 @@ func (s *Service) loadHomeSection(ctx context.Context, kind homeCacheKind, acces
 		}
 		return filterWriteThroughNextUp(items, s.getWriteThroughDeltas(access.UserID)), nil
 	default:
-		items, err := s.repo.QueryHomeLatest(ctx, access, ids, limit)
-		if err != nil {
-			return nil, err
-		}
-		s.overlayWriteThroughList(access.UserID, items)
-		return items, nil
+		return s.loadHomeLatestShared(ctx, access, ids, limit, catGen)
 	}
 }
 

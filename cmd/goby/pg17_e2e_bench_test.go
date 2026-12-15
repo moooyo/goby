@@ -1006,7 +1006,7 @@ func TestPG17ScaleBenchmarks(t *testing.T) {
 	// -------------------------------------------------------------------------
 	var playableItemID int64
 	if err := adminPool.QueryRow(ctx, `
-		SELECT v.item_id FROM media_assets a JOIN media_versions v ON v.id = a.version_id
+		SELECT v.item_id FROM media_assets a JOIN playable_segments ps ON ps.asset_id = a.id JOIN media_versions v ON v.id = ps.version_id
 		WHERE a.status = 'active' ORDER BY a.id LIMIT 1`).Scan(&playableItemID); err != nil {
 		t.Fatalf("find playable item: %v", err)
 	}

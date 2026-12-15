@@ -82,66 +82,21 @@ func buildDirectWatchedExistsSQL(userArg string) string {
 	)
 }
 
-// buildContainerTotalCountSelectSQL returns a kind-dispatched indexed child
-// count query with exact parity to pgRefreshContainerRollupsSQL and zero
-// per-row UNION deduplication inside LATERAL:
-//   - series -> catalog_orderings_series_idx(scheme, series_id, ...) plus any
-//     direct children via catalog_orderings_parent_idx(scheme, parent_id, ...)
-//     whose series_id IS NULL or differs from the series id
-//   - season/album -> catalog_orderings_parent_idx(scheme, parent_id, ...)
-//   - leaf kinds -> 0 with zero index probes.
-func buildContainerTotalCountSelectSQL(kindExpr, idExpr, schemeExpr string) string {
-	return fmt.Sprintf(`SELECT CASE
-		WHEN %s = 'series' THEN (
-			SELECT COUNT(*)::integer
-			FROM catalog_orderings child_co
-			JOIN catalog_items child_ci
-			  ON child_ci.id = child_co.item_id
-			 AND child_ci.deleted_at IS NULL
-			 AND child_ci.kind IN ('movie', 'episode', 'track', 'other')
-			WHERE child_co.scheme = %s
-			  AND child_co.series_id = %s
-		) + (
-			SELECT COUNT(*)::integer
-			FROM catalog_orderings child_co
-			JOIN catalog_items child_ci
-			  ON child_ci.id = child_co.item_id
-			 AND child_ci.deleted_at IS NULL
-			 AND child_ci.kind IN ('movie', 'episode', 'track', 'other')
-			WHERE child_co.scheme = %s
-			  AND child_co.parent_id = %s
-			  AND (child_co.series_id IS NULL OR child_co.series_id <> %s)
-		)
-		WHEN %s IN ('season', 'album') THEN (
-			SELECT COUNT(*)::integer
-			FROM catalog_orderings child_co
-			JOIN catalog_items child_ci
-			  ON child_ci.id = child_co.item_id
-			 AND child_ci.deleted_at IS NULL
-			 AND child_ci.kind IN ('movie', 'episode', 'track', 'other')
-			WHERE child_co.scheme = %s
-			  AND child_co.parent_id = %s
-		)
-		ELSE 0
-	END AS total_count`, kindExpr, schemeExpr, idExpr, schemeExpr, idExpr, idExpr, kindExpr, schemeExpr, idExpr)
-}
-
 func buildContainerWatchedFromWhereSQL(userArg, extraJoin, extraWhere string) string {
 	return fmt.Sprintf(`
 		FROM user_container_state ucs%s
 		JOIN libraries l ON l.id = ci.library_id
-		CROSS JOIN LATERAL (
-			%s
-		) cic
+		JOIN catalog_container_counts cic
+		  ON cic.container_id = ci.id
+		 AND cic.scheme = l.default_ordering_scheme
 		WHERE ci.kind IN ('series', 'season', 'album')
 		  AND ucs.user_id = %s
 		  AND ucs.container_id = ci.id
 		  AND ucs.scheme = l.default_ordering_scheme
 		  AND ucs.watched_count > 0
-		  AND cic.total_count > 0
-		  AND ucs.watched_count >= cic.total_count%s`,
+		  AND cic.leaf_count > 0
+		  AND ucs.watched_count >= cic.leaf_count%s`,
 		extraJoin,
-		buildContainerTotalCountSelectSQL("ci.kind", "ci.id", "l.default_ordering_scheme"),
 		userArg,
 		extraWhere,
 	)
@@ -431,20 +386,12 @@ func buildLongTailQuery(access UserAccess, filter LongTailFilter) (string, []any
 		}
 		conds = append(conds, fmt.Sprintf(`EXISTS (
 			SELECT 1
-			FROM (
-				SELECT ps.asset_id
-				FROM media_versions mv
-				JOIN playable_segments ps ON ps.version_id = mv.id
-				WHERE mv.item_id = ci.id
-				UNION ALL
-				SELECT ma.id AS asset_id
-				FROM media_versions mv
-				JOIN media_assets ma ON ma.version_id = mv.id
-				WHERE mv.item_id = ci.id
-			) va
-			JOIN media_assets ma ON ma.id = va.asset_id AND ma.status = 'active'
+			FROM media_versions mv
+			JOIN playable_segments ps ON ps.version_id = mv.id
+			JOIN media_assets ma ON ma.id = ps.asset_id AND ma.status = 'active'
 			JOIN media_streams ms ON ms.asset_id = ma.id
-			WHERE %s
+			WHERE mv.item_id = ci.id
+			  AND %s
 		)`, strings.Join(streamConds, " AND ")))
 	}
 
@@ -769,12 +716,12 @@ func buildItemSummaryRawSQL(includeRollup bool) string {
 	}
 	return fmt.Sprintf(`
 	WITH item_durations AS (
-		SELECT DISTINCT ON (vps.item_id)
-			vps.item_id,
-			vps.duration_ms
-		FROM v_version_playable_summary vps
-		WHERE vps.item_id = $1
-		ORDER BY vps.item_id, vps.is_default DESC, vps.version_id ASC
+		SELECT DISTINCT ON (mv.item_id)
+			mv.item_id,
+			mv.duration_ms
+		FROM media_versions mv
+		WHERE mv.item_id = $1 AND mv.primary_asset_id IS NOT NULL
+		ORDER BY mv.item_id, mv.is_default DESC, mv.id ASC
 	)
 	SELECT `+itemSummarySelectCols+`,
 		%s,

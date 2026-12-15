@@ -409,6 +409,7 @@ func buildHomeNextUpQuery(access UserAccess, libraryIDs []int64, limit int) (str
 		seriesAccessConds = append(seriesAccessConds, blockedTagsNotMatchSQL("sm.tags", p))
 	}
 	limitArg := addArg(limit)
+	candidateCapArg := addArg(max(limit*8, 64))
 
 	epFilterSQL := ""
 	if len(epAccessConds) > 0 {
@@ -421,9 +422,9 @@ func buildHomeNextUpQuery(access UserAccess, libraryIDs []int64, limit int) (str
 
 	// Stream directly from user_container_state_nextup_idx in exact
 	// (last_watched_at DESC NULLS LAST, container_id ASC) order. Filter
-	// library_id, deleted_at, RBAC, and incomplete-series via indexed LATERAL
-	// lookups on catalog_orderings + catalog_items BEFORE probing next_candidate
-	// and BEFORE applying LIMIT (zero pre-filter truncation).
+	// library_id, deleted_at, RBAC, and incomplete-series via materialized
+	// catalog_container_counts BEFORE probing next_candidate, with a generous
+	// bounded candidate cap to protect PG CPU for users with hundreds of watched series.
 	selectSQL := fmt.Sprintf(`
 		WITH last_watched AS (
 			SELECT
@@ -440,11 +441,15 @@ func buildHomeNextUpQuery(access UserAccess, libraryIDs []int64, limit int) (str
 				JOIN libraries l
 					ON l.id = s.library_id
 				   AND l.default_ordering_scheme = ucs.scheme
+				JOIN catalog_container_counts ccc
+					ON ccc.container_id = s.id
+				   AND ccc.scheme = ucs.scheme
 				%s
 				WHERE s.id = ucs.container_id
 				  AND s.deleted_at IS NULL
 				  AND s.kind = 'series'
 				  AND s.library_id = ANY(%s)%s
+				  AND ccc.leaf_count > ucs.watched_count
 				  AND EXISTS (
 					SELECT 1
 					FROM catalog_orderings co
@@ -452,16 +457,6 @@ func buildHomeNextUpQuery(access UserAccess, libraryIDs []int64, limit int) (str
 					  AND co.series_id = s.id
 					  AND (co.group_num, co.item_num, co.item_id) > (ucs.last_watched_group_num, ucs.last_watched_item_num, ucs.last_watched_item_id)
 				  )
-				  AND (
-					SELECT COUNT(*)::integer
-					FROM catalog_orderings co
-					JOIN catalog_items ci
-					  ON ci.id = co.item_id
-					 AND ci.kind = 'episode'
-					 AND ci.deleted_at IS NULL
-					WHERE co.scheme = ucs.scheme
-					  AND co.series_id = s.id
-				  ) > ucs.watched_count
 				LIMIT 1
 			) s
 			WHERE ucs.user_id = %s
@@ -469,6 +464,7 @@ func buildHomeNextUpQuery(access UserAccess, libraryIDs []int64, limit int) (str
 			  AND ucs.watched_count > 0
 			  AND ucs.last_watched_item_id IS NOT NULL
 			ORDER BY ucs.last_watched_at DESC NULLS LAST, ucs.container_id ASC
+			LIMIT %s
 		),
 		next_candidate AS (
 			SELECT
@@ -533,7 +529,7 @@ func buildHomeNextUpQuery(access UserAccess, libraryIDs []int64, limit int) (str
 		LEFT JOIN user_item_state uis ON uis.item_id = ci.id AND uis.user_id = %s
 		LEFT JOIN page_durations dur ON dur.item_id = ci.id
 		ORDER BY p.rn ASC
-	`, seriesMetaJoin, libsArg, seriesFilterSQL, userArg,
+	`, seriesMetaJoin, libsArg, seriesFilterSQL, userArg, candidateCapArg,
 		epMetaJoin, epFilterSQL, userArg, limitArg, pageDurationsCTE, userArg)
 	return selectSQL, args
 }

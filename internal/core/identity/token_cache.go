@@ -1,40 +1,47 @@
 package identity
 
 import (
-	"container/list"
-	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/moooyo/goby/internal/kernel/cache"
 )
 
 const (
-	tokenCacheShards   = 16
-	tokenShardCapacity = 1024 // 16,384 active sessions total
+	tokenCacheShards   = 64
+	tokenShardCapacity = 1024 // 65,536 active sessions total
 )
 
+// cachedSession stores an immutable resolved Principal plus atomic lastSeenAt
+// tracking so hot ResolveToken hits require neither an exclusive write lock nor
+// a per-request User.Clone().
 type cachedSession struct {
-	principal   Principal
-	expiresAt   time.Time
-	cachedUntil time.Time
-	lastSeenAt  time.Time
+	principal      Principal
+	expiresAt      time.Time
+	cachedUntil    time.Time
+	lastSeenAtNano *atomic.Int64
 }
 
-type tokenCacheItem struct {
-	key   [32]byte
-	value cachedSession
+func newCachedSession(principal Principal, expiresAt, cachedUntil, lastSeenAt time.Time) cachedSession {
+	ts := &atomic.Int64{}
+	ts.Store(lastSeenAt.UnixNano())
+	return cachedSession{
+		principal:      principal,
+		expiresAt:      expiresAt,
+		cachedUntil:    cachedUntil,
+		lastSeenAtNano: ts,
+	}
 }
 
-type tokenCacheShard struct {
-	mu      sync.Mutex
-	entries map[[32]byte]*list.Element
-	lru     *list.List // front = most recently used, back = least recently used
-}
-
-// tokenCache is a bounded, sharded LRU in-memory session cache gated by both
-// RevocationCache (user/session/policy scopes) and a short per-entry cachedUntil
-// revalidation deadline.
+// tokenCache is a bounded, 64-sharded read-lock-free SIEVE session cache gated
+// by both RevocationCache (user/session/policy scopes) and a per-entry
+// cachedUntil revalidation deadline.
 type tokenCache struct {
-	shardCap int
-	shards   [tokenCacheShards]tokenCacheShard
+	inner *cache.ShardedSIEVE[[32]byte, cachedSession]
+}
+
+func hashTokenSum(sum [32]byte) uint64 {
+	return uint64(sum[0])
 }
 
 func newTokenCache() *tokenCache {
@@ -45,61 +52,33 @@ func newTokenCacheWithCapacity(shardCap int) *tokenCache {
 	if shardCap <= 0 {
 		shardCap = tokenShardCapacity
 	}
-	c := &tokenCache{shardCap: shardCap}
-	for i := range c.shards {
-		c.shards[i].entries = make(map[[32]byte]*list.Element, min(shardCap, 64))
-		c.shards[i].lru = list.New()
+	return &tokenCache{
+		inner: cache.NewShardedSIEVE[[32]byte, cachedSession](tokenCacheShards, shardCap*tokenCacheShards, hashTokenSum),
 	}
-	return c
-}
-
-func (c *tokenCache) shard(sum [32]byte) *tokenCacheShard {
-	return &c.shards[sum[0]&(tokenCacheShards-1)]
 }
 
 func (c *tokenCache) get(sum [32]byte) (cachedSession, bool) {
-	sh := c.shard(sum)
-	sh.mu.Lock()
-	elem, ok := sh.entries[sum]
-	if !ok {
-		sh.mu.Unlock()
+	if c == nil {
 		return cachedSession{}, false
 	}
-	sh.lru.MoveToFront(elem)
-	entry := elem.Value.(*tokenCacheItem).value
-	sh.mu.Unlock()
-	return entry, true
+	return c.inner.Get(sum, 0)
 }
 
 func (c *tokenCache) put(sum [32]byte, entry cachedSession) {
-	sh := c.shard(sum)
-	sh.mu.Lock()
-	defer sh.mu.Unlock()
-
-	if elem, exists := sh.entries[sum]; exists {
-		elem.Value.(*tokenCacheItem).value = entry
-		sh.lru.MoveToFront(elem)
+	if c == nil {
 		return
 	}
-	if sh.lru.Len() >= c.shardCap {
-		if back := sh.lru.Back(); back != nil {
-			evicted := back.Value.(*tokenCacheItem)
-			delete(sh.entries, evicted.key)
-			sh.lru.Remove(back)
-		}
+	if entry.lastSeenAtNano == nil {
+		entry.lastSeenAtNano = &atomic.Int64{}
 	}
-	elem := sh.lru.PushFront(&tokenCacheItem{key: sum, value: entry})
-	sh.entries[sum] = elem
+	c.inner.Put(sum, entry, 0)
 }
 
 func (c *tokenCache) delete(sum [32]byte) {
-	sh := c.shard(sum)
-	sh.mu.Lock()
-	if elem, ok := sh.entries[sum]; ok {
-		sh.lru.Remove(elem)
-		delete(sh.entries, sum)
+	if c == nil {
+		return
 	}
-	sh.mu.Unlock()
+	c.inner.Delete(sum)
 }
 
 // DeleteUser evicts all cached session entries belonging to userID across all shards.
@@ -107,26 +86,15 @@ func (c *tokenCache) DeleteUser(userID int64) {
 	if c == nil || userID <= 0 {
 		return
 	}
-	for i := range c.shards {
-		sh := &c.shards[i]
-		sh.mu.Lock()
-		for k, elem := range sh.entries {
-			if elem.Value.(*tokenCacheItem).value.principal.User.ID == userID {
-				sh.lru.Remove(elem)
-				delete(sh.entries, k)
-			}
-		}
-		sh.mu.Unlock()
-	}
+	c.inner.DeleteIf(func(_ [32]byte, v cachedSession) bool {
+		return v.principal.User.ID == userID
+	})
 }
 
 func (c *tokenCache) stats() (mapLen, listLen int) {
-	for i := range c.shards {
-		sh := &c.shards[i]
-		sh.mu.Lock()
-		mapLen += len(sh.entries)
-		listLen += sh.lru.Len()
-		sh.mu.Unlock()
+	if c == nil {
+		return 0, 0
 	}
-	return mapLen, listLen
+	n := c.inner.Len()
+	return n, n
 }

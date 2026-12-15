@@ -249,6 +249,8 @@ func newP4EmbyEnv(t *testing.T) *p4EmbyEnv {
 	}
 
 	// Set Alice playstate: movie1 played & favorite, movie2 unplayed, movie3 played.
+	catRepo.upsertUserState(aliceP.User.ID, 101, catalog.UserItemSummary{Watched: true, Favorite: true, PlayCount: 1})
+	catRepo.upsertUserState(aliceP.User.ID, 103, catalog.UserItemSummary{Watched: true, PlayCount: 1})
 	catSvc.ApplyPlaystate(aliceP.User.ID, 101, catalog.UserItemSummary{Watched: true, Favorite: true, PlayCount: 1})
 	catSvc.ApplyPlaystate(aliceP.User.ID, 103, catalog.UserItemSummary{Watched: true, PlayCount: 1})
 

@@ -15,6 +15,7 @@ import (
 
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/playstate"
+	"github.com/moooyo/goby/internal/platform/pg"
 	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 )
 
@@ -22,7 +23,7 @@ const pgEmbySummarySelect = `
 	SELECT ci.id, ci.library_id, ci.kind, ci.title, ci.sort_title, ci.original_title,
 		ci.release_year, ci.premiere_date, ci.parental_rating, ci.community_rating, ci.added_at,
 		COALESCE(cm.artwork->>'poster', ''), COALESCE(cm.artwork->>'backdrop', ''),
-		COALESCE((SELECT vps.duration_ms FROM v_version_playable_summary vps WHERE vps.item_id = ci.id ORDER BY vps.is_default DESC, vps.version_id ASC LIMIT 1), 0),
+		COALESCE((SELECT mv.duration_ms FROM media_versions mv WHERE mv.item_id = ci.id AND mv.primary_asset_id IS NOT NULL ORDER BY mv.is_default DESC, mv.id ASC LIMIT 1), 0),
 		co.series_id, co.parent_id, co.group_num, co.item_num, COALESCE(cm.tags, '{}'::text[])
 	FROM catalog_items ci
 	JOIN libraries l ON l.id = ci.library_id
@@ -255,9 +256,8 @@ func (r *testCatalogRepo) syncToPG(t testing.TB) {
 		if backdrop != "" {
 			art["backdrop"] = backdrop
 		}
-		if tags == nil {
-			tags = []string{}
-		}
+		genres = pg.NormalizeLowerTags(genres)
+		tags = pg.NormalizeLowerTags(tags)
 		artJ, _ := json.Marshal(art)
 		extJ, _ := json.Marshal(extIDs)
 		ratJ, _ := json.Marshal(ratings)
@@ -304,9 +304,13 @@ func (r *testCatalogRepo) syncToPG(t testing.TB) {
 							verID, a.PartIndex, aID, a.DurationMS)
 						continue
 					}
-					batch.Queue(`INSERT INTO media_assets (id, version_id, part_index, library_id, rel_path, file_size, mtime_ns, fingerprint, container, duration_ms, bitrate_bps, media_revision, status, probe_source) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) ON CONFLICT (id) DO NOTHING`,
-						aID, verID, a.PartIndex, libID, optStr(a.RelPath, fmt.Sprintf("syn/%d-%d-%d.mp4", it.ID, aID, ai)),
+					batch.Queue(`INSERT INTO media_assets (id, library_id, rel_path, file_size, mtime_ns, fingerprint, container, duration_ms, bitrate_bps, media_revision, status, probe_source) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT (id) DO NOTHING`,
+						aID, libID, optStr(a.RelPath, fmt.Sprintf("syn/%d-%d-%d.mp4", it.ID, aID, ai)),
 						a.FileSize, a.MtimeNS, a.Fingerprint, a.Container, a.DurationMS, a.BitrateBPS, rev, optStr(a.Status, "active"), optStr(a.ProbeSource, "rust"))
+					if len(v.Segments) == 0 {
+						batch.Queue(`INSERT INTO playable_segments (version_id, part_index, asset_id, start_ms, end_ms) VALUES ($1,$2,$3,0,$4) ON CONFLICT DO NOTHING`,
+							verID, a.PartIndex, aID, a.DurationMS)
+					}
 					seededAssets[aID] = true
 					for _, st := range a.Streams {
 						batch.Queue(`INSERT INTO media_streams (asset_id, stream_index, kind, codec, profile, bit_depth, chroma, width, height, color_space, color_transfer, dv_profile, is_interlaced, channels, channel_layout, sample_rate, language, title, is_default, is_forced, is_external, blob_key) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22) ON CONFLICT DO NOTHING`,
@@ -330,8 +334,10 @@ func (r *testCatalogRepo) syncToPG(t testing.TB) {
 			batch.Queue(`INSERT INTO media_versions (id, item_id, label, is_default) VALUES ($1,$2,'default',TRUE) ON CONFLICT DO NOTHING`, verID, it.ID)
 			for mi, mk := range d.Markers {
 				if mk.AssetID > 0 && !seededAssets[mk.AssetID] {
-					batch.Queue(`INSERT INTO media_assets (id, version_id, part_index, library_id, rel_path, file_size, mtime_ns, container, duration_ms, status, probe_source) VALUES ($1,$2,$3,$4,$5,1,1,'mp4',$6,'active','rust') ON CONFLICT (id) DO NOTHING`,
-						mk.AssetID, verID, mi, it.LibraryID, fmt.Sprintf("syn/%d-mk-%d.mp4", it.ID, mk.AssetID), it.DurationMS)
+					batch.Queue(`INSERT INTO media_assets (id, library_id, rel_path, file_size, mtime_ns, container, duration_ms, status, probe_source) VALUES ($1,$2,$3,1,1,'mp4',$4,'active','rust') ON CONFLICT (id) DO NOTHING`,
+						mk.AssetID, it.LibraryID, fmt.Sprintf("syn/%d-mk-%d.mp4", it.ID, mk.AssetID), it.DurationMS)
+					batch.Queue(`INSERT INTO playable_segments (version_id, part_index, asset_id, start_ms, end_ms) VALUES ($1,$2,$3,0,$4) ON CONFLICT DO NOTHING`,
+						verID, mi, mk.AssetID, it.DurationMS)
 					seededAssets[mk.AssetID] = true
 				}
 			}
@@ -339,8 +345,10 @@ func (r *testCatalogRepo) syncToPG(t testing.TB) {
 			nextVerID++
 			nextAssetID++
 			batch.Queue(`INSERT INTO media_versions (id, item_id, label, is_default) VALUES ($1,$2,'default',TRUE) ON CONFLICT DO NOTHING`, nextVerID, it.ID)
-			batch.Queue(`INSERT INTO media_assets (id, version_id, part_index, library_id, rel_path, file_size, mtime_ns, container, duration_ms, status, probe_source) VALUES ($1,$2,0,$3,$4,1,1,'mp4',$5,'active','rust') ON CONFLICT DO NOTHING`,
-				nextAssetID, nextVerID, it.LibraryID, fmt.Sprintf("syn/item-%d.mp4", it.ID), it.DurationMS)
+			batch.Queue(`INSERT INTO media_assets (id, library_id, rel_path, file_size, mtime_ns, container, duration_ms, status, probe_source) VALUES ($1,$2,$3,1,1,'mp4',$4,'active','rust') ON CONFLICT DO NOTHING`,
+				nextAssetID, it.LibraryID, fmt.Sprintf("syn/item-%d.mp4", it.ID), it.DurationMS)
+			batch.Queue(`INSERT INTO playable_segments (version_id, part_index, asset_id, start_ms, end_ms) VALUES ($1,0,$2,0,$3) ON CONFLICT DO NOTHING`,
+				nextVerID, nextAssetID, it.DurationMS)
 			seededAssets[nextAssetID] = true
 		}
 		if d != nil {
@@ -356,6 +364,9 @@ func (r *testCatalogRepo) syncToPG(t testing.TB) {
 	flushSeedBatch(t, ctx, tx, &batch)
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatalf("commit seed tx: %v", err)
+	}
+	if err := pg.RefreshAllMaterializedSummaries(ctx, r.pool); err != nil {
+		t.Fatalf("refresh materialized summaries: %v", err)
 	}
 	for _, tbl := range []string{"libraries", "catalog_items", "media_versions", "media_assets", "entities"} {
 		pgtest.SyncTableSequence(t, r.pool, tbl)

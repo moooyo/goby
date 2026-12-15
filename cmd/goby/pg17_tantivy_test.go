@@ -126,15 +126,20 @@ func TestPG17TantivySearchAndFacetParity(t *testing.T) {
 
 		var verID, assetID int64
 		if err := pool.QueryRow(ctx, `
-			INSERT INTO media_versions (item_id, label, is_default) VALUES ($1, 'default', TRUE) RETURNING id
-		`, id).Scan(&verID); err != nil {
-			t.Fatalf("insert version %s: %v", s.key, err)
+			INSERT INTO media_assets (library_id, rel_path, file_size, mtime_ns, duration_ms, status)
+			VALUES ($1, $2, 1000, 1, 7200000, 'active') RETURNING id
+		`, s.libID, fmt.Sprintf("%s.mkv", s.key)).Scan(&assetID); err != nil {
+			t.Fatalf("insert asset %s: %v", s.key, err)
 		}
 		if err := pool.QueryRow(ctx, `
-			INSERT INTO media_assets (version_id, library_id, rel_path, file_size, mtime_ns, duration_ms, status)
-			VALUES ($1, $2, $3, 1000, 1, 7200000, 'active') RETURNING id
-		`, verID, s.libID, fmt.Sprintf("%s.mkv", s.key)).Scan(&assetID); err != nil {
-			t.Fatalf("insert asset %s: %v", s.key, err)
+			INSERT INTO media_versions (item_id, label, is_default, duration_ms, primary_asset_id) VALUES ($1, 'default', TRUE, 7200000, $2) RETURNING id
+		`, id, assetID).Scan(&verID); err != nil {
+			t.Fatalf("insert version %s: %v", s.key, err)
+		}
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO playable_segments (version_id, part_index, asset_id, start_ms, end_ms) VALUES ($1, 0, $2, 0, 7200000)
+		`, verID, assetID); err != nil {
+			t.Fatalf("insert segment %s: %v", s.key, err)
 		}
 		if _, err := pool.Exec(ctx, `
 			INSERT INTO media_streams (asset_id, stream_index, kind, codec, width, height)
@@ -721,16 +726,22 @@ func TestPG17SearchOutboxHardDeletesAndLibraryOps(t *testing.T) {
 		`, libID, key, title, p).Scan(&itemID); err != nil {
 			t.Fatalf("insert movie %s: %v", key, err)
 		}
+		var assetID int64
 		if err := pool.QueryRow(ctx, `
-			INSERT INTO media_versions (item_id, label, is_default) VALUES ($1, '1080p', TRUE) RETURNING id
-		`, itemID).Scan(&verID); err != nil {
+			INSERT INTO media_assets (library_id, rel_path, file_size, mtime_ns, duration_ms, status)
+			VALUES ($1, $2, 1000, 1, 5400000, 'active') RETURNING id
+		`, libID, key+".mkv").Scan(&assetID); err != nil {
+			t.Fatalf("insert asset %s: %v", key, err)
+		}
+		if err := pool.QueryRow(ctx, `
+			INSERT INTO media_versions (item_id, label, is_default, duration_ms, primary_asset_id) VALUES ($1, '1080p', TRUE, 5400000, $2) RETURNING id
+		`, itemID, assetID).Scan(&verID); err != nil {
 			t.Fatalf("insert version %s: %v", key, err)
 		}
 		if _, err := pool.Exec(ctx, `
-			INSERT INTO media_assets (version_id, library_id, rel_path, file_size, mtime_ns, duration_ms, status)
-			VALUES ($1, $2, $3, 1000, 1, 5400000, 'active')
-		`, verID, libID, key+".mkv"); err != nil {
-			t.Fatalf("insert asset %s: %v", key, err)
+			INSERT INTO playable_segments (version_id, part_index, asset_id, start_ms, end_ms) VALUES ($1, 0, $2, 0, 5400000)
+		`, verID, assetID); err != nil {
+			t.Fatalf("insert segment %s: %v", key, err)
 		}
 		return itemID, verID
 	}

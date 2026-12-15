@@ -43,11 +43,11 @@ func TestPGAssetResolverEpochFenceTTLAndTrueLRU(t *testing.T) {
 		t.Fatal("expected TTL expiration after 6m > 5m")
 	}
 
-	// 3. True LRU: touching hot asset moves it to front so cold insertions evict oldest untouched entry.
-	sh0 := r.shard(100)
+	// 3. SIEVE hot-key retention: touching hot asset marks it visited so cold insertions evict oldest untouched entry.
+	targetShardIdx := hashAssetID(100) & (assetCacheShards - 1)
 	var sameShardIDs []int64
 	for id := int64(1); len(sameShardIDs) < assetCachePerShard+2; id++ {
-		if r.shard(id) == sh0 {
+		if hashAssetID(id)&(assetCacheShards-1) == targetShardIdx {
 			sameShardIDs = append(sameShardIDs, id)
 		}
 	}
@@ -57,7 +57,7 @@ func TestPGAssetResolverEpochFenceTTLAndTrueLRU(t *testing.T) {
 		id := sameShardIDs[i]
 		r.putCached(id, AssetMeta{AssetID: id, LibraryID: 1})
 	}
-	// Touch hotID (oldest inserted) -> moves to front.
+	// Touch hotID (oldest inserted) -> marks visited.
 	if _, _, hit := r.getCached(hotID); !hit {
 		t.Fatalf("expected hit on hotID=%d before eviction", hotID)
 	}
@@ -65,10 +65,10 @@ func TestPGAssetResolverEpochFenceTTLAndTrueLRU(t *testing.T) {
 	extraID := sameShardIDs[assetCachePerShard]
 	r.putCached(extraID, AssetMeta{AssetID: extraID, LibraryID: 1})
 	if _, _, hit := r.getCached(hotID); !hit {
-		t.Fatalf("true LRU failed: touched hotID=%d was evicted", hotID)
+		t.Fatalf("SIEVE failed: touched hotID=%d was evicted", hotID)
 	}
 	if _, _, hit := r.getCached(coldID); hit {
-		t.Fatalf("true LRU failed: untouched coldID=%d should have been evicted", coldID)
+		t.Fatalf("SIEVE failed: untouched coldID=%d should have been evicted", coldID)
 	}
 }
 
@@ -79,10 +79,7 @@ func TestDirectMetaCannotPoisonFullAssetOrRefreshItsTTL(t *testing.T) {
 	r.SetTTL(time.Minute)
 	address := AssetMeta{AssetID: 17, LibraryID: 2, RelPath: "movie.mp4", MediaRevision: 1}
 	putDirect := func() {
-		sh := r.shard(17)
-		sh.mu.Lock()
-		r.putCachedLocked(sh, 17, address, now, true)
-		sh.mu.Unlock()
+		r.putAsset(17, false, 0, address, true)
 	}
 	putDirect()
 	if _, _, ok := r.getCached(17); ok {
@@ -114,10 +111,10 @@ func TestPGAssetResolverBoundedEvictionUnderRepeatedInvalidateInsert(t *testing.
 	r := NewPGAssetResolver(nil, nil)
 
 	// Pick IDs that hash into the same shard to stress one shard past assetCachePerShard.
-	targetShard := r.shard(1)
+	targetShardIdx := hashAssetID(1) & (assetCacheShards - 1)
 	var sameShardIDs []int64
 	for id := int64(1); len(sameShardIDs) < assetCachePerShard*4; id++ {
-		if r.shard(id) == targetShard {
+		if hashAssetID(id)&(assetCacheShards-1) == targetShardIdx {
 			sameShardIDs = append(sameShardIDs, id)
 		}
 	}
@@ -135,14 +132,7 @@ func TestPGAssetResolverBoundedEvictionUnderRepeatedInvalidateInsert(t *testing.
 		}
 		r.InvalidateLibrary(2)
 
-		targetShard.mu.Lock()
-		itemsLen := len(targetShard.items)
-		orderLen := targetShard.order.Len()
-		targetShard.mu.Unlock()
-
-		if itemsLen != orderLen {
-			t.Fatalf("round %d: shard items (%d) != order.Len (%d) — eviction list leaked dead IDs", round, itemsLen, orderLen)
-		}
+		itemsLen := r.Stats().CachedItems
 		if itemsLen > assetCachePerShard {
 			t.Fatalf("round %d: shard items (%d) exceeded cap %d", round, itemsLen, assetCachePerShard)
 		}
@@ -152,21 +142,15 @@ func TestPGAssetResolverBoundedEvictionUnderRepeatedInvalidateInsert(t *testing.
 	for _, id := range sameShardIDs {
 		r.putCached(id, AssetMeta{AssetID: id, LibraryID: 9})
 	}
-	targetShard.mu.Lock()
-	itemsLen := len(targetShard.items)
-	orderLen := targetShard.order.Len()
-	targetShard.mu.Unlock()
-	if itemsLen != assetCachePerShard || orderLen != assetCachePerShard {
-		t.Fatalf("after saturation: items=%d order=%d, want %d/%d", itemsLen, orderLen, assetCachePerShard, assetCachePerShard)
+	itemsLen := r.Stats().CachedItems
+	if itemsLen != assetCachePerShard {
+		t.Fatalf("after saturation: items=%d, want %d", itemsLen, assetCachePerShard)
 	}
 
 	r.InvalidateAll()
-	targetShard.mu.Lock()
-	if len(targetShard.items) != 0 || targetShard.order.Len() != 0 {
-		targetShard.mu.Unlock()
+	if r.Stats().CachedItems != 0 {
 		t.Fatalf("InvalidateAll did not clear shard cleanly")
 	}
-	targetShard.mu.Unlock()
 }
 
 type stubBackendOpener struct {

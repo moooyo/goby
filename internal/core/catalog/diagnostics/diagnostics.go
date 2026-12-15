@@ -380,7 +380,7 @@ func (s *DiagnosticsStore) querySummary(ctx context.Context, libraryID int64) (M
 				SELECT COUNT(*)::int
 				FROM media_assets ma
 				JOIN libraries l ON l.id = ma.library_id AND l.deleted_at IS NULL
-				WHERE ma.version_id IS NULL
+				WHERE NOT EXISTS (SELECT 1 FROM playable_segments ps WHERE ps.asset_id = ma.id)
 				  AND ($1::bigint = 0 OR ma.library_id = $1)
 			) AS orphan_assets,
 			(
@@ -432,7 +432,8 @@ func (s *DiagnosticsStore) queryItemDiagnostics(
 			  OR EXISTS (
 				  SELECT 1
 				  FROM media_versions mv2
-				  JOIN media_assets ma2 ON ma2.version_id = mv2.id
+				  JOIN playable_segments ps2 ON ps2.version_id = mv2.id
+				  JOIN media_assets ma2 ON ma2.id = ps2.asset_id
 				  WHERE mv2.item_id = ci.id
 				    AND ma2.rel_path ILIKE $3 ESCAPE '\'
 			  )
@@ -485,9 +486,10 @@ func (s *DiagnosticsStore) queryItemDiagnostics(
 				ma.duration_ms,
 				ma.file_size
 			FROM media_versions mv
-			JOIN media_assets ma ON ma.version_id = mv.id
+			JOIN playable_segments ps ON ps.version_id = mv.id
+			JOIN media_assets ma ON ma.id = ps.asset_id
 			WHERE mv.item_id = ci.id
-			ORDER BY (ma.status = 'active') DESC, mv.is_default DESC, ma.part_index ASC, ma.id ASC
+			ORDER BY (ma.status = 'active') DESC, mv.is_default DESC, ps.part_index ASC, ma.id ASC
 			LIMIT 1
 		) pa ON TRUE
 	` + whereClause + `
@@ -550,7 +552,7 @@ func (s *DiagnosticsStore) queryAssetDiagnostics(
 	case DiagCategoryProbePending:
 		catPredicate = `ma.status = 'active' AND ma.probe_source = 'pending'`
 	case DiagCategoryMissingFiles:
-		catPredicate = `(ma.status = 'missing' OR ma.version_id IS NULL)`
+		catPredicate = `(ma.status = 'missing' OR ps0.version_id IS NULL)`
 	default:
 		return nil, 0, fmt.Errorf("%w: invalid asset category %q", ErrInvalidDiagnosticsFilter, category)
 	}
@@ -566,12 +568,21 @@ func (s *DiagnosticsStore) queryAssetDiagnostics(
 		  )
 	`
 
+	const primarySegJoin = `
+		LEFT JOIN LATERAL (
+			SELECT ps.version_id
+			FROM playable_segments ps
+			WHERE ps.asset_id = ma.id
+			ORDER BY ps.version_id ASC, ps.part_index ASC
+			LIMIT 1
+		) ps0 ON TRUE
+		LEFT JOIN media_versions mv ON mv.id = ps0.version_id`
+
 	var total int
 	countSQL := `
 		SELECT COUNT(*)::int
 		FROM media_assets ma
-		JOIN libraries l ON l.id = ma.library_id AND l.deleted_at IS NULL
-		LEFT JOIN media_versions mv ON mv.id = ma.version_id
+		JOIN libraries l ON l.id = ma.library_id AND l.deleted_at IS NULL` + primarySegJoin + `
 		LEFT JOIN catalog_items ci ON ci.id = mv.item_id AND ci.deleted_at IS NULL
 	` + whereClause
 	if err := s.pool.QueryRow(ctx, countSQL, libraryID, kind, pattern).Scan(&total); err != nil {
@@ -590,7 +601,7 @@ func (s *DiagnosticsStore) queryAssetDiagnostics(
 			COALESCE(ci.title, ''),
 			COALESCE(ci.release_year, 0)::int,
 			ma.id,
-			COALESCE(ma.version_id, 0),
+			COALESCE(ps0.version_id, 0),
 			ma.rel_path,
 			ma.status,
 			ma.probe_source,
@@ -603,8 +614,7 @@ func (s *DiagnosticsStore) queryAssetDiagnostics(
 			END AS external_id_count,
 			ma.updated_at
 		FROM media_assets ma
-		JOIN libraries l ON l.id = ma.library_id AND l.deleted_at IS NULL
-		LEFT JOIN media_versions mv ON mv.id = ma.version_id
+		JOIN libraries l ON l.id = ma.library_id AND l.deleted_at IS NULL` + primarySegJoin + `
 		LEFT JOIN catalog_items ci ON ci.id = mv.item_id AND ci.deleted_at IS NULL
 		LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id
 	` + whereClause + `
@@ -724,7 +734,8 @@ func (s *DiagnosticsStore) queryDuplicates(
 					     OR EXISTS (
 						     SELECT 1
 						     FROM media_versions mv
-						     JOIN media_assets ma ON ma.version_id = mv.id
+						     JOIN playable_segments ps ON ps.version_id = mv.id
+						     JOIN media_assets ma ON ma.id = ps.asset_id
 						     WHERE mv.item_id = ci.id
 						       AND ma.rel_path ILIKE $3 ESCAPE '\'
 					     )
@@ -820,18 +831,19 @@ func (s *DiagnosticsStore) loadDuplicateItems(ctx context.Context, itemIDs []int
 			COALESCE(ci.release_year, 0)::int,
 			(SELECT COUNT(*)::int FROM media_versions mv WHERE mv.item_id = ci.id) AS version_count,
 			(
-				SELECT COUNT(*)::int
+				SELECT COUNT(DISTINCT ps.asset_id)::int
 				FROM media_versions mv
-				JOIN media_assets ma ON ma.version_id = mv.id
+				JOIN playable_segments ps ON ps.version_id = mv.id
 				WHERE mv.item_id = ci.id
 			) AS asset_count,
 			COALESCE(
 				(
 					SELECT ma.rel_path
 					FROM media_versions mv
-					JOIN media_assets ma ON ma.version_id = mv.id
+					JOIN playable_segments ps ON ps.version_id = mv.id
+					JOIN media_assets ma ON ma.id = ps.asset_id
 					WHERE mv.item_id = ci.id
-					ORDER BY (ma.status = 'active') DESC, mv.is_default DESC, ma.part_index ASC, ma.id ASC
+					ORDER BY (ma.status = 'active') DESC, mv.is_default DESC, ps.part_index ASC, ma.id ASC
 					LIMIT 1
 				),
 				''
@@ -1080,10 +1092,11 @@ func (s *DiagnosticsStore) GetItemRescrapeTarget(ctx context.Context, itemID int
 				(
 					SELECT ma.rel_path
 					FROM media_versions mv
-					JOIN media_assets ma ON ma.version_id = mv.id
+					JOIN playable_segments ps ON ps.version_id = mv.id
+					JOIN media_assets ma ON ma.id = ps.asset_id
 					WHERE mv.item_id = ci.id
 					  AND ma.status = 'active'
-					ORDER BY mv.is_default DESC, ma.part_index ASC, ma.id ASC
+					ORDER BY mv.is_default DESC, ps.part_index ASC, ma.id ASC
 					LIMIT 1
 				),
 				(
@@ -1091,10 +1104,11 @@ func (s *DiagnosticsStore) GetItemRescrapeTarget(ctx context.Context, itemID int
 					FROM catalog_orderings co
 					JOIN catalog_items child ON child.id = co.item_id AND child.deleted_at IS NULL
 					JOIN media_versions mv ON mv.item_id = child.id
-					JOIN media_assets ma ON ma.version_id = mv.id
+					JOIN playable_segments ps ON ps.version_id = mv.id
+					JOIN media_assets ma ON ma.id = ps.asset_id
 					WHERE (co.series_id = ci.id OR co.parent_id = ci.id)
 					  AND ma.status = 'active'
-					ORDER BY co.group_num ASC, co.item_num ASC, mv.is_default DESC, ma.part_index ASC, ma.id ASC
+					ORDER BY co.group_num ASC, co.item_num ASC, mv.is_default DESC, ps.part_index ASC, ma.id ASC
 					LIMIT 1
 				),
 				''

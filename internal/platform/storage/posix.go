@@ -45,10 +45,11 @@ func POSIXRootOpens() int64 {
 }
 
 type rootHandle struct {
-	root     *os.Root
-	resolved string
-	refs     int
-	retired  bool
+	root         *os.Root
+	resolved     string
+	refs         atomic.Int64 // >= 1 while installed in b.cur (1 = backend owner ref + active callers); 0 = retired & closed
+	timerArmed   atomic.Bool
+	lastUsedNano atomic.Int64
 }
 
 // POSIXBackend implements Backend over a local directory tree confined by
@@ -59,6 +60,8 @@ type rootHandle struct {
 // physical I/O operation and automatically closed after idleTTL of inactivity
 // once all in-flight operations finish, allowing mounted NAS / autofs volumes
 // to spin down or unmount cleanly and self-healing across stale mounts.
+// Warm-path acquireRoot/releaseRoot use atomic reference counting without
+// acquiring mu.
 type POSIXBackend struct {
 	rootDir     string
 	mediaRoot   string
@@ -67,12 +70,12 @@ type POSIXBackend struct {
 	onWalkStat  func(relPath string) // optional unit-test hook invoked before walk root.Stat calls
 	rootOpens   atomic.Int64
 
-	mu           sync.Mutex
-	cur          *rootHandle
-	idleTTL      time.Duration
-	idleTimer    *time.Timer
-	idleDeadline time.Time
-	closed       bool
+	cur    atomic.Pointer[rootHandle]
+	closed atomic.Bool
+
+	mu        sync.Mutex
+	idleTTL   time.Duration
+	idleTimer *time.Timer
 }
 
 // NewPOSIXBackend constructs a lazy, strictly read-only, symlink-confined
@@ -119,8 +122,12 @@ func (b *POSIXBackend) SetIdleTTL(d time.Duration) {
 	b.mu.Lock()
 	b.idleTTL = d
 	b.stopIdleTimerLocked()
-	if b.cur != nil && b.cur.refs == 0 && !b.closed {
-		b.scheduleIdleCloseLocked(b.cur)
+	if h := b.cur.Load(); h != nil && !b.closed.Load() {
+		h.lastUsedNano.Store(time.Now().UnixNano())
+		h.timerArmed.Store(false)
+		if h.refs.Load() == 1 {
+			b.scheduleIdleCloseLocked(h)
+		}
 	}
 	b.mu.Unlock()
 }
@@ -131,10 +138,7 @@ func (b *POSIXBackend) IsRootOpen() bool {
 	if b == nil {
 		return false
 	}
-	b.mu.Lock()
-	open := b.cur != nil
-	b.mu.Unlock()
-	return open
+	return b.cur.Load() != nil
 }
 
 // RootOpenCount returns how many times this backend lazily opened os.Root.
@@ -146,15 +150,38 @@ func (b *POSIXBackend) RootOpenCount() int64 {
 }
 
 func (b *POSIXBackend) acquireRoot() (*rootHandle, error) {
+	if b.closed.Load() {
+		return nil, fs.ErrClosed
+	}
+	// Lock-free warm path: CAS-increment refs while the handle is still active (> 0).
+	if h := b.cur.Load(); h != nil {
+		for {
+			r := h.refs.Load()
+			if r <= 0 {
+				break
+			}
+			if h.refs.CompareAndSwap(r, r+1) {
+				return h, nil
+			}
+		}
+	}
+
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	if b.closed {
+	if b.closed.Load() {
 		return nil, fs.ErrClosed
 	}
-	if b.cur != nil {
-		b.cur.refs++
-		return b.cur, nil
+	if h := b.cur.Load(); h != nil {
+		for {
+			r := h.refs.Load()
+			if r <= 0 {
+				break
+			}
+			if h.refs.CompareAndSwap(r, r+1) {
+				return h, nil
+			}
+		}
 	}
 
 	openDir := b.rootDir
@@ -182,9 +209,10 @@ func (b *POSIXBackend) acquireRoot() (*rootHandle, error) {
 	h := &rootHandle{
 		root:     root,
 		resolved: resolvedDir,
-		refs:     1,
 	}
-	b.cur = h
+	h.refs.Store(2) // 1 owner ref in b.cur + 1 caller ref
+	h.lastUsedNano.Store(time.Now().UnixNano())
+	b.cur.Store(h)
 	b.rootOpens.Add(1)
 	posixRootOpens.Add(1)
 	slog.Debug("storage: lazily opened posix media root", "dir", openDir)
@@ -195,32 +223,41 @@ func (b *POSIXBackend) releaseRoot(h *rootHandle, ioErr error) {
 	if h == nil {
 		return
 	}
-	var toClose *os.Root
-	b.mu.Lock()
-	h.refs--
-	if isStaleMountError(ioErr) && b.cur == h {
-		h.retired = true
-		b.cur = nil
-		b.stopIdleTimerLocked()
+	stale := isStaleMountError(ioErr)
+	if stale {
+		var closeOwner *os.Root
+		b.mu.Lock()
+		if b.cur.Load() == h {
+			b.cur.Store(nil)
+			b.stopIdleTimerLocked()
+			if h.refs.Add(-1) == 0 {
+				closeOwner = h.root
+			}
+		}
+		b.mu.Unlock()
+		if closeOwner != nil {
+			_ = closeOwner.Close()
+		}
 	}
-	if h.retired {
-		if h.refs <= 0 {
-			toClose = h.root
-		}
-	} else if b.cur == h && h.refs <= 0 {
-		if b.closed {
-			h.retired = true
-			b.cur = nil
-			toClose = h.root
-		} else {
-			b.scheduleIdleCloseLocked(h)
-		}
+
+	r := h.refs.Add(-1)
+	if r == 0 {
+		_ = h.root.Close()
+		return
+	}
+	if r > 1 || stale {
+		return
+	}
+	// r == 1: caller was the last active reader and the handle is still owned by b.cur.
+	h.lastUsedNano.Store(time.Now().UnixNano())
+	if h.timerArmed.Load() {
+		return
+	}
+	b.mu.Lock()
+	if b.cur.Load() == h && !b.closed.Load() && b.idleTimer == nil {
+		b.scheduleIdleCloseLocked(h)
 	}
 	b.mu.Unlock()
-
-	if toClose != nil {
-		_ = toClose.Close()
-	}
 }
 
 func (b *POSIXBackend) stopIdleTimerLocked() {
@@ -230,36 +267,47 @@ func (b *POSIXBackend) stopIdleTimerLocked() {
 	}
 }
 
-// Move the deadline, not the timer, on the hot open/close path. A timer
-// that fires during a read is retired; the final release arms the next one.
+// Move the atomic lastUsedNano timestamp, not the timer, on the hot open/close
+// path. When the timer fires, it checks both active refs and the latest
+// lastUsedNano before atomically retiring the idle os.Root handle.
 func (b *POSIXBackend) scheduleIdleCloseLocked(h *rootHandle) {
 	ttl := b.idleTTL
 	if ttl <= 0 {
 		ttl = defaultPOSIXIdleTTL
 	}
-	b.idleDeadline = time.Now().Add(ttl)
+	h.timerArmed.Store(true)
 	if b.idleTimer != nil {
 		return
 	}
 	var timer *time.Timer
 	timer = time.AfterFunc(ttl, func() {
 		b.mu.Lock()
-		if b.idleTimer != timer || b.cur != h {
+		if b.idleTimer != timer || b.cur.Load() != h {
 			b.mu.Unlock()
 			return
 		}
-		if h.refs > 0 {
-			b.idleTimer = nil
+		curTTL := b.idleTTL
+		if curTTL <= 0 {
+			curTTL = defaultPOSIXIdleTTL
+		}
+		if h.refs.Load() > 1 {
+			timer.Reset(curTTL)
 			b.mu.Unlock()
 			return
 		}
-		if left := time.Until(b.idleDeadline); left > 0 {
+		deadline := time.Unix(0, h.lastUsedNano.Load()).Add(curTTL)
+		if left := time.Until(deadline); left > 0 {
 			timer.Reset(left)
 			b.mu.Unlock()
 			return
 		}
-		h.retired = true
-		b.cur = nil
+		if !h.refs.CompareAndSwap(1, 0) {
+			// A concurrent acquireRoot grabbed a ref before retirement; reschedule.
+			timer.Reset(curTTL)
+			b.mu.Unlock()
+			return
+		}
+		b.cur.Store(nil)
 		b.idleTimer = nil
 		b.mu.Unlock()
 		_ = h.root.Close()
@@ -363,14 +411,11 @@ func (b *POSIXBackend) Close() error {
 	}
 	var toClose *os.Root
 	b.mu.Lock()
-	if !b.closed {
-		b.closed = true
+	if !b.closed.Load() {
+		b.closed.Store(true)
 		b.stopIdleTimerLocked()
-		if b.cur != nil {
-			h := b.cur
-			h.retired = true
-			b.cur = nil
-			if h.refs <= 0 {
+		if h := b.cur.Swap(nil); h != nil {
+			if h.refs.Add(-1) == 0 {
 				toClose = h.root
 			}
 		}

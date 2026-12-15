@@ -19,11 +19,11 @@ func TestPG17DeliveryPointAndBatchParity(t *testing.T) {
         INSERT INTO libraries(id,name,kind,storage_uri) VALUES (1,'Demo','movie','file:///tmp/demo');
         INSERT INTO catalog_items(id,library_id,kind,canonical_key,title,sort_title)
           VALUES (2,1,'movie','movie:one','One','one'), (3,1,'movie','movie:two','Two','two');
-        INSERT INTO media_versions(id,item_id) VALUES (10,2),(11,3);
-        INSERT INTO media_assets(id,version_id,part_index,library_id,rel_path,file_size,mtime_ns)
-          VALUES (21,10,0,1,'first.mkv',123,0),(22,NULL,1,1,'second.mkv',123,0),(23,11,0,1,'unrelated.mkv',123,0);
+        INSERT INTO media_assets(id,library_id,rel_path,file_size,mtime_ns)
+          VALUES (21,1,'first.mkv',123,0),(22,1,'second.mkv',123,0),(23,1,'unrelated.mkv',123,0);
+        INSERT INTO media_versions(id,item_id,duration_ms,primary_asset_id) VALUES (10,2,3000,21),(11,3,0,23);
         INSERT INTO playable_segments(version_id,part_index,asset_id,start_ms,end_ms)
-          VALUES (10,0,21,0,1000),(10,1,21,1000,2000),(10,2,22,0,1000);
+          VALUES (10,0,21,0,1000),(10,1,21,1000,2000),(10,2,22,0,1000),(11,0,23,0,0);
         INSERT INTO media_streams(asset_id,stream_index,kind,codec) SELECT id,0,'video','h264' FROM media_assets;
         INSERT INTO media_attachments(asset_id,filename,blob_key) SELECT id,'font.ttf','demo' FROM media_assets;
         INSERT INTO media_markers(asset_id,kind,start_ms,end_ms) SELECT id,'chapter',id,id+1 FROM media_assets;`)
@@ -53,9 +53,9 @@ func TestPG17DeliveryPointAndBatchParity(t *testing.T) {
 	if _, err := pool.Exec(ctx, `
 		UPDATE catalog_items SET parental_rating=15 WHERE id=2;
 		INSERT INTO catalog_metadata(item_id,tags) VALUES (2,ARRAY['Restricted']);
-		INSERT INTO media_versions(id,item_id,label,is_default) VALUES (12,2,'alternate',true);
-		INSERT INTO media_assets(id,version_id,part_index,library_id,rel_path,file_size,mtime_ns,status)
-		VALUES (24,12,0,1,'fourth.mp4',321,4,'missing');
+		INSERT INTO media_assets(id,library_id,rel_path,file_size,mtime_ns,status)
+		VALUES (24,1,'fourth.mp4',321,4,'missing');
+		INSERT INTO media_versions(id,item_id,label,is_default,duration_ms,primary_asset_id) VALUES (12,2,'alternate',true,2000,22);
 		INSERT INTO playable_segments(version_id,part_index,asset_id,start_ms,end_ms)
 		VALUES (12,0,22,0,1000),(12,1,24,0,1000),(12,2,22,1000,2000);
 		INSERT INTO catalog_items(id,library_id,kind,title,sort_title) VALUES(4,1,'movie','Empty','empty')`); err != nil {

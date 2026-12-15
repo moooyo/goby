@@ -83,9 +83,10 @@ func TestPG17DirectScaling(t *testing.T) {
 	exec(`INSERT INTO user_library_grants(user_id,library_id) SELECT id,1 FROM users`)
 	exec(`INSERT INTO catalog_items(id,library_id,kind,title,sort_title) SELECT id,1,'movie','Film '||id,'film-'||id FROM users`)
 	exec(`INSERT INTO catalog_metadata(item_id,tags,overview) SELECT id,ARRAY['sample'],repeat('synopsis ',100) FROM users`)
-	exec(`INSERT INTO media_versions(id,item_id,is_default) SELECT id,id,true FROM users`)
-	exec(`INSERT INTO media_assets(id,version_id,library_id,rel_path,file_size,mtime_ns,container,duration_ms)
-		SELECT id,id,1,id||'.mp4',$1,1,'mp4',5000 FROM users`, len(seed)+16)
+	exec(`INSERT INTO media_assets(id,library_id,rel_path,file_size,mtime_ns,container,duration_ms)
+		SELECT id,1,id||'.mp4',$1,1,'mp4',5000 FROM users`, len(seed)+16)
+	exec(`INSERT INTO media_versions(id,item_id,is_default,duration_ms,primary_asset_id) SELECT id,id,true,5000,id FROM users`)
+	exec(`INSERT INTO playable_segments(version_id,part_index,asset_id,start_ms,end_ms) SELECT id,0,id,0,5000 FROM users`)
 	exec(`INSERT INTO media_streams(asset_id,stream_index,kind,codec)
 		SELECT id,j,CASE WHEN j=0 THEN 'video' WHEN j=1 THEN 'audio' ELSE 'subtitle' END,
 		CASE WHEN j=0 THEN 'mpeg4' WHEN j=1 THEN 'aac' ELSE 'ass' END FROM users CROSS JOIN generate_series(0,13)j`)

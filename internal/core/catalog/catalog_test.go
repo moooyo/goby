@@ -755,16 +755,18 @@ func TestAllSQLQueriesUsePlayableSegmentsSummary(t *testing.T) {
 		"loadItemSummaryRaw":           buildItemSummaryRawSQL(true),
 	}
 	for name, sqlText := range queries {
-		if !strings.Contains(sqlText, "v_version_playable_summary") {
-			t.Errorf("%s SQL does not join v_version_playable_summary:\n%s", name, sqlText)
+		if !strings.Contains(sqlText, "mv.primary_asset_id IS NOT NULL") {
+			t.Errorf("%s SQL does not read materialized media_versions duration:\n%s", name, sqlText)
+		}
+		if strings.Contains(sqlText, "v_version_playable_summary") {
+			t.Errorf("%s SQL still references retired v_version_playable_summary view:\n%s", name, sqlText)
 		}
 		if strings.Contains(sqlText, "SUM(ma.duration_ms)") {
-			t.Errorf("%s SQL still computes duration directly from media_assets instead of playable_segments summary:\n%s", name, sqlText)
+			t.Errorf("%s SQL still computes duration directly from media_assets instead of materialized media_versions:\n%s", name, sqlText)
 		}
 	}
 
-	// Verify squashed 0001_baseline.sql defines playable-segments view/index and clean-room invariants,
-	// and omits retired PG grid sort indexes and dead catalog_metadata GIN indexes.
+	// Verify squashed 0001_baseline.sql defines materialized columns/tables and clean-room invariants.
 	migPath := filepath.Join("..", "..", "platform", "pg", "migrations", "0001_baseline.sql")
 	migBytes, err := os.ReadFile(migPath)
 	if err != nil {
@@ -772,9 +774,8 @@ func TestAllSQLQueriesUsePlayableSegmentsSummary(t *testing.T) {
 	}
 	migSQL := string(migBytes)
 	for _, must := range []string{
-		"CREATE OR REPLACE VIEW v_version_playable_summary",
+		"CREATE TABLE IF NOT EXISTS catalog_container_counts",
 		"playable_segments_version_part_idx",
-		"catalog_items_lib_added_active_idx",
 		"catalog_items_lib_sort_active_idx",
 		"catalog_items_lib_kind_sort_active_idx",
 		"catalog_items_lib_added_all_active_idx",
@@ -858,8 +859,9 @@ func TestWave3NativeGINTagsSoftDeleteAndContainerRollups(t *testing.T) {
 		"AND ucs.last_watched_item_id IS NOT NULL",
 		"ORDER BY ucs.last_watched_at DESC NULLS LAST, ucs.container_id ASC",
 		"AND l.default_ordering_scheme = ucs.scheme",
+		"JOIN catalog_container_counts ccc",
+		"AND ccc.leaf_count > ucs.watched_count",
 		"AND ci.kind = 'episode'",
-		") > ucs.watched_count",
 		"AND s.kind = 'series'",
 		"AND (co.group_num, co.item_num, co.item_id) > (lw.last_group_num, lw.last_item_num, lw.last_ep_id)",
 	} {
@@ -877,7 +879,7 @@ func TestWave3NativeGINTagsSoftDeleteAndContainerRollups(t *testing.T) {
 		t.Errorf("queryHomeNextUp SQL must drive from user_container_state, not full user_item_state watched scan:\n%s", nextUpSQL)
 	}
 
-	// 3. Live indexed container rollup hydration (LATERAL catalog_orderings/catalog_items + user_container_state)
+	// 3. Materialized container rollup hydration (catalog_container_counts + user_container_state)
 	// keyed by l.default_ordering_scheme when UserID > 0, omitted when UserID == 0.
 	for name, q := range map[string]string{
 		"queryHomeLatest":              latestSQL,
@@ -887,18 +889,16 @@ func TestWave3NativeGINTagsSoftDeleteAndContainerRollups(t *testing.T) {
 		if strings.Contains(q, "container_item_counts") {
 			t.Errorf("%s SQL must not reference retired container_item_counts table:\n%s", name, q)
 		}
-		if !strings.Contains(q, "LEFT JOIN LATERAL (") ||
-			!strings.Contains(q, "WHEN ci.kind = 'series' THEN") ||
-			!strings.Contains(q, "WHEN ci.kind IN ('season', 'album') THEN") ||
+		if !strings.Contains(q, "LEFT JOIN catalog_container_counts cic") ||
 			!strings.Contains(q, "LEFT JOIN user_container_state ucs ON ucs.user_id = ") ||
 			!strings.Contains(q, "AND ucs.container_id = ci.id AND ucs.scheme = l.default_ordering_scheme") {
-			t.Errorf("%s SQL missing kind-dispatched live container rollup LATERAL/user_container_state LEFT JOIN:\n%s", name, q)
+			t.Errorf("%s SQL missing materialized catalog_container_counts/user_container_state LEFT JOIN:\n%s", name, q)
 		}
-		if strings.Contains(q, "UNION\n") {
-			t.Errorf("%s SQL must not perform per-row UNION deduplication inside LATERAL:\n%s", name, q)
+		if strings.Contains(q, "LEFT JOIN LATERAL (") {
+			t.Errorf("%s SQL must not perform per-row LATERAL COUNT(*) now that catalog_container_counts is materialized:\n%s", name, q)
 		}
-		if !strings.Contains(q, "GREATEST(0, COALESCE(cic.total_count, 0) - COALESCE(ucs.watched_count, 0))") ||
-			!strings.Contains(q, "COALESCE(ucs.watched_count, 0)::real * 100.0 / cic.total_count::real") {
+		if !strings.Contains(q, "GREATEST(0, COALESCE(cic.leaf_count, 0) - COALESCE(ucs.watched_count, 0))") ||
+			!strings.Contains(q, "COALESCE(ucs.watched_count, 0)::real * 100.0 / cic.leaf_count::real") {
 			t.Errorf("%s SQL missing UnplayedCount/PlayedPercent sparse rollup projection:\n%s", name, q)
 		}
 	}
@@ -912,8 +912,8 @@ func TestWave3NativeGINTagsSoftDeleteAndContainerRollups(t *testing.T) {
 		t.Errorf("anonymous QueryItemSummaryFallback should omit user_container_state join:\n%s", itemNoUserSQL)
 	}
 
-	// 4. Container-watched EXISTS and UNION builders share kind-dispatched single-index
-	//    counting without per-row UNION deduplication inside CROSS JOIN LATERAL.
+	// 4. Container-watched EXISTS and UNION builders join materialized catalog_container_counts
+	//    directly with zero LATERAL COUNT(*) scans.
 	existsSQL := buildContainerWatchedExistsSQL("$1")
 	unionSQL := buildUserWatchedItemIDsUnionSQL("$1", "ci.deleted_at IS NULL")
 	for name, q := range map[string]string{
@@ -921,22 +921,16 @@ func TestWave3NativeGINTagsSoftDeleteAndContainerRollups(t *testing.T) {
 		"buildUserWatchedItemIDsUnionSQL": unionSQL,
 	} {
 		for _, want := range []string{
-			"WHEN ci.kind = 'series' THEN",
-			"AND child_co.series_id = ci.id",
-			"WHEN ci.kind IN ('season', 'album') THEN",
-			"AND child_co.parent_id = ci.id",
+			"JOIN catalog_container_counts cic",
+			"AND cic.leaf_count > 0",
+			"AND ucs.watched_count >= cic.leaf_count",
 		} {
 			if !strings.Contains(q, want) {
-				t.Errorf("%s missing kind-dispatched clause %q:\n%s", name, want, q)
+				t.Errorf("%s missing materialized container count clause %q:\n%s", name, want, q)
 			}
 		}
-		if strings.Contains(q, "container_item_counts") {
-			t.Errorf("%s must not reference retired container_item_counts:\n%s", name, q)
-		}
-		if latIdx := strings.Index(q, "CROSS JOIN LATERAL"); latIdx >= 0 {
-			if strings.Contains(q[latIdx:], "UNION") {
-				t.Errorf("%s must not perform UNION inside CROSS JOIN LATERAL:\n%s", name, q)
-			}
+		if strings.Contains(q, "container_item_counts") || strings.Contains(q, "LATERAL") {
+			t.Errorf("%s must not reference retired container_item_counts or LATERAL:\n%s", name, q)
 		}
 	}
 }

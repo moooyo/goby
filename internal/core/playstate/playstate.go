@@ -157,18 +157,71 @@ type userOpKey struct {
 	opID   string
 }
 
+type criticalRing struct {
+	buf  []userItemKey
+	cap  int
+	head int
+}
+
+func newCriticalRing(capacity int) criticalRing {
+	if capacity < 1 {
+		capacity = 1
+	}
+	return criticalRing{cap: capacity}
+}
+
+func (r *criticalRing) push(k userItemKey) (evicted userItemKey, didEvict bool) {
+	if len(r.buf) < r.cap {
+		if len(r.buf) == cap(r.buf) {
+			nextCap := min(max(cap(r.buf)*2, 16), r.cap)
+			grown := make([]userItemKey, len(r.buf), nextCap)
+			copy(grown, r.buf)
+			r.buf = grown
+		}
+		r.buf = append(r.buf, k)
+		return userItemKey{}, false
+	}
+	evicted = r.buf[r.head]
+	r.buf[r.head] = k
+	r.head++
+	if r.head == r.cap {
+		r.head = 0
+	}
+	return evicted, true
+}
+
+const (
+	maxTerminalPerShard     = max(1, (maxTrackedTerminal+activeShardCount-1)/activeShardCount)
+	maxLastCriticalPerShard = 1024 // 65,536 bounded entries across 64 shards
+)
+
 type activeShard struct {
-	mu            sync.RWMutex
-	active        map[int64]ActiveStream
-	userActive    map[int64]map[int64]struct{}
-	createOps     map[userOpKey]int64   // (userID, createOpID) -> playbackID
-	activeOwners  map[userItemKey]int64 // (userID, itemID) -> latest presenting playbackID
-	ownerVersions map[userItemKey]int64 // (userID, itemID) -> monotonic local version
+	mu              sync.RWMutex
+	active          map[int64]ActiveStream
+	userActive      map[int64]map[int64]struct{}
+	createOps       map[userOpKey]int64         // (userID, createOpID) -> playbackID
+	activeOwners    map[userItemKey]int64       // (userID, itemID) -> latest presenting playbackID
+	ownerVersions   map[userItemKey]int64       // (userID, itemID) -> monotonic local version
+	pendingProgress map[userItemKey]ProgressDelta
+	lastCritical    map[userItemKey]int64
+	criticalRing    criticalRing
+	terminalOps     map[userOpKey]int64         // (userID, terminalOpID) -> playbackID
+}
+
+func (sh *activeShard) recordCriticalLocked(key userItemKey, ts int64) {
+	if _, exists := sh.lastCritical[key]; !exists {
+		if oldKey, evicted := sh.criticalRing.push(key); evicted {
+			delete(sh.lastCritical, oldKey)
+		}
+	}
+	sh.lastCritical[key] = ts
 }
 
 type pidShard struct {
-	mu    sync.RWMutex
-	users map[int64]int64 // playbackID -> userID
+	mu           sync.RWMutex
+	users        map[int64]int64           // playbackID -> userID
+	terminalRing terminalRing              // bounded FIFO ring of terminal playbackIDs
+	terminalSet  map[int64]TerminalReceipt // playbackID -> terminal receipt
 }
 
 // terminalRing is a fixed-capacity FIFO ring buffer of tracked terminal
@@ -220,13 +273,6 @@ type Service struct {
 	pidShards    [activeShardCount]pidShard
 	ownerSeq     atomic.Int64
 
-	pendingMu       sync.Mutex
-	pendingProgress map[userItemKey]ProgressDelta
-	lastCritical    map[userItemKey]int64
-	terminalRing    terminalRing
-	terminalSet     map[int64]TerminalReceipt
-	terminalOps     map[userOpKey]int64 // (userID, terminalOpID) -> playbackID
-
 	hooksMu          sync.RWMutex
 	hooks            []DeltaHook
 	progressHooks    []ProgressDeltaHook
@@ -253,25 +299,26 @@ func NewService(store Store, cfg Config) *Service {
 		cfg.OverlayTTL = DefaultOverlayTTL
 	}
 	s := &Service{
-		store:           store,
-		cfg:             cfg,
-		overlay:         newLiveOverlay(cfg.MaxCachedUsers, cfg.OverlayTTL, cfg.Now),
-		pendingProgress: make(map[userItemKey]ProgressDelta),
-		lastCritical:    make(map[userItemKey]int64),
-		terminalRing:    newTerminalRing(maxTrackedTerminal),
-		terminalSet:     make(map[int64]TerminalReceipt),
-		terminalOps:     make(map[userOpKey]int64),
+		store:   store,
+		cfg:     cfg,
+		overlay: newLiveOverlay(cfg.MaxCachedUsers, cfg.OverlayTTL, cfg.Now),
 	}
 	for i := range s.activeShards {
 		s.activeShards[i] = activeShard{
-			active:        make(map[int64]ActiveStream),
-			userActive:    make(map[int64]map[int64]struct{}),
-			createOps:     make(map[userOpKey]int64),
-			activeOwners:  make(map[userItemKey]int64),
-			ownerVersions: make(map[userItemKey]int64),
+			active:          make(map[int64]ActiveStream),
+			userActive:      make(map[int64]map[int64]struct{}),
+			createOps:       make(map[userOpKey]int64),
+			activeOwners:    make(map[userItemKey]int64),
+			ownerVersions:   make(map[userItemKey]int64),
+			pendingProgress: make(map[userItemKey]ProgressDelta),
+			lastCritical:    make(map[userItemKey]int64),
+			criticalRing:    newCriticalRing(maxLastCriticalPerShard),
+			terminalOps:     make(map[userOpKey]int64),
 		}
 		s.pidShards[i] = pidShard{
-			users: make(map[int64]int64),
+			users:        make(map[int64]int64),
+			terminalRing: newTerminalRing(maxTerminalPerShard),
+			terminalSet:  make(map[int64]TerminalReceipt),
 		}
 	}
 	return s
@@ -881,28 +928,29 @@ func (s *Service) StopPlayback(ctx context.Context, req StopPlaybackRequest) (St
 	}
 	req.Now = now
 
-	// 1. Check in-memory idempotent terminal cache first.
-	s.pendingMu.Lock()
-	if rec, ok := s.terminalSet[req.PlaybackID]; ok {
-		s.pendingMu.Unlock()
+	// 1. Check in-memory idempotent terminal cache first (sharded by playbackID).
+	psh := s.pidShardForPlayback(req.PlaybackID)
+	psh.mu.RLock()
+	rec, alreadyTerminal := psh.terminalSet[req.PlaybackID]
+	psh.mu.RUnlock()
+	if alreadyTerminal {
 		if rec.UserID != req.UserID || rec.ItemID != req.ItemID || !authSessionMatches(rec.AuthSessionID, req.AuthSessionID) {
 			return StopPlaybackResult{}, ErrPlaybackMismatch
 		}
 		return StopPlaybackResult{State: rec.ResultState, Receipt: rec, Deduplicated: true}, nil
 	}
+
+	// 2. Check terminalOp conflict & validate active playback instance under one user shard lock.
+	sh := s.activeShardForUser(req.UserID)
+	sh.mu.Lock()
 	if req.TerminalOpID != "" {
-		if existingPID, ok := s.terminalOps[userOpKey{userID: req.UserID, opID: req.TerminalOpID}]; ok {
+		if existingPID, ok := sh.terminalOps[userOpKey{userID: req.UserID, opID: req.TerminalOpID}]; ok {
 			if existingPID != req.PlaybackID {
-				s.pendingMu.Unlock()
+				sh.mu.Unlock()
 				return StopPlaybackResult{}, ErrTerminalOpConflict
 			}
 		}
 	}
-	s.pendingMu.Unlock()
-
-	// 2. Lookup & validate active playback instance in memory.
-	sh := s.activeShardForUser(req.UserID)
-	sh.mu.Lock()
 	tracked, hadTracked := sh.active[req.PlaybackID]
 	if hadTracked {
 		if tracked.UserID != req.UserID || tracked.ItemID != req.ItemID || !authSessionMatches(tracked.SessionID, req.AuthSessionID) {
@@ -1002,25 +1050,22 @@ func (s *Service) StopPlayback(ctx context.Context, req StopPlaybackRequest) (St
 		}
 	}
 
-	// Remove active stream and purge any queued progress delta for this playback.
+	// Remove active stream and purge any queued progress delta for this playback under one user shard lock.
 	sh.mu.Lock()
 	_, removedActive := s.deleteActiveLocked(sh, req.PlaybackID)
 	if sh.activeOwners[uiKey] == req.PlaybackID {
 		delete(sh.activeOwners, uiKey)
 	}
+	if cur, ok := sh.pendingProgress[uiKey]; ok && (cur.PlaybackID == req.PlaybackID || effectivePresented) {
+		delete(sh.pendingProgress, uiKey)
+	}
+	if effectivePresented {
+		sh.recordCriticalLocked(uiKey, now.UTC().UnixMilli())
+	}
 	sh.mu.Unlock()
 	if removedActive {
 		s.emitLiveSessionChanged()
 	}
-
-	s.pendingMu.Lock()
-	if cur, ok := s.pendingProgress[uiKey]; ok && (cur.PlaybackID == req.PlaybackID || effectivePresented) {
-		delete(s.pendingProgress, uiKey)
-	}
-	if effectivePresented {
-		s.lastCritical[uiKey] = now.UTC().UnixMilli()
-	}
-	s.pendingMu.Unlock()
 
 	receipt := TerminalReceipt{
 		PlaybackID:         req.PlaybackID,
@@ -1177,9 +1222,10 @@ func (s *Service) IsPlaybackTerminal(playbackID int64) bool {
 	if playbackID <= 0 {
 		return false
 	}
-	s.pendingMu.Lock()
-	_, ok := s.terminalSet[playbackID]
-	s.pendingMu.Unlock()
+	psh := s.pidShardForPlayback(playbackID)
+	psh.mu.RLock()
+	_, ok := psh.terminalSet[playbackID]
+	psh.mu.RUnlock()
 	return ok
 }
 
@@ -1187,9 +1233,10 @@ func (s *Service) GetTerminalReceipt(_ context.Context, playbackID int64) (Termi
 	if playbackID <= 0 {
 		return TerminalReceipt{}, false, nil
 	}
-	s.pendingMu.Lock()
-	rec, ok := s.terminalSet[playbackID]
-	s.pendingMu.Unlock()
+	psh := s.pidShardForPlayback(playbackID)
+	psh.mu.RLock()
+	rec, ok := psh.terminalSet[playbackID]
+	psh.mu.RUnlock()
 	return rec, ok, nil
 }
 
@@ -1255,10 +1302,11 @@ func (s *Service) SetWatched(ctx context.Context, userID, itemID int64, watched 
 
 	if watched {
 		uiKey := userItemKey{userID: userID, itemID: itemID}
-		s.pendingMu.Lock()
-		delete(s.pendingProgress, uiKey)
-		s.lastCritical[uiKey] = now.UTC().UnixMilli()
-		s.pendingMu.Unlock()
+		sh := s.activeShardForUser(userID)
+		sh.mu.Lock()
+		delete(sh.pendingProgress, uiKey)
+		sh.recordCriticalLocked(uiKey, now.UTC().UnixMilli())
+		sh.mu.Unlock()
 	}
 
 	s.overlay.applyState(st.UserID, st.ItemID, overlayStateFromItemState(st))
@@ -1294,12 +1342,13 @@ func (s *Service) SetFavorite(ctx context.Context, userID, itemID int64, favorit
 	}
 
 	uiKey := userItemKey{userID: userID, itemID: itemID}
-	s.pendingMu.Lock()
-	if pending, ok := s.pendingProgress[uiKey]; ok && pending.LastPlayedUnix >= st.LastPlayedUnix {
+	sh := s.activeShardForUser(userID)
+	sh.mu.RLock()
+	if pending, ok := sh.pendingProgress[uiKey]; ok && pending.LastPlayedUnix >= st.LastPlayedUnix {
 		st.PositionMS = pending.PositionMS
 		st.LastPlayedUnix = pending.LastPlayedUnix
 	}
-	s.pendingMu.Unlock()
+	sh.mu.RUnlock()
 
 	s.overlay.applyState(st.UserID, st.ItemID, overlayStateFromItemState(st))
 	s.emitLocalHooks(st)
@@ -1393,73 +1442,116 @@ func (s *Service) Flush(ctx context.Context) error {
 
 func (s *Service) enqueueProgressDelta(delta ProgressDelta) bool {
 	uiKey := userItemKey{userID: delta.UserID, itemID: delta.ItemID}
-	s.pendingMu.Lock()
-	if ts, ok := s.lastCritical[uiKey]; ok && delta.LastPlayedUnix <= ts {
-		s.pendingMu.Unlock()
+	sh := s.activeShardForUser(delta.UserID)
+	sh.mu.Lock()
+	if ts, ok := sh.lastCritical[uiKey]; ok && delta.LastPlayedUnix <= ts {
+		sh.mu.Unlock()
 		return false
 	}
-	if prev, ok := s.pendingProgress[uiKey]; ok && delta.PlaybackID == prev.PlaybackID && delta.EventSeq > 0 && delta.EventSeq < prev.EventSeq {
-		s.pendingMu.Unlock()
+	if prev, ok := sh.pendingProgress[uiKey]; ok && delta.PlaybackID == prev.PlaybackID && delta.EventSeq > 0 && delta.EventSeq < prev.EventSeq {
+		sh.mu.Unlock()
 		return false
 	}
-	s.pendingProgress[uiKey] = delta
-	s.pendingMu.Unlock()
+	sh.pendingProgress[uiKey] = delta
+	sh.mu.Unlock()
 	return true
 }
 
 func (s *Service) detachPendingProgress() []ProgressDelta {
-	s.pendingMu.Lock()
-	defer s.pendingMu.Unlock()
-	if len(s.pendingProgress) == 0 {
-		return nil
+	var out []ProgressDelta
+	for i := range s.activeShards {
+		sh := &s.activeShards[i]
+		sh.mu.Lock()
+		if len(sh.pendingProgress) > 0 {
+			for _, d := range sh.pendingProgress {
+				out = append(out, d)
+			}
+			clear(sh.pendingProgress)
+		}
+		sh.mu.Unlock()
 	}
-	out := make([]ProgressDelta, 0, len(s.pendingProgress))
-	for _, d := range s.pendingProgress {
-		out = append(out, d)
-	}
-	clear(s.pendingProgress)
 	return out
 }
 
 func (s *Service) requeueProgress(deltas []ProgressDelta) {
-	s.pendingMu.Lock()
-	defer s.pendingMu.Unlock()
 	for _, d := range deltas {
-		k := userItemKey{userID: d.UserID, itemID: d.ItemID}
-		if ts, ok := s.lastCritical[k]; ok && d.LastPlayedUnix <= ts {
+		if d.PlaybackID > 0 && s.IsPlaybackTerminal(d.PlaybackID) {
 			continue
 		}
-		if d.PlaybackID > 0 {
-			if _, term := s.terminalSet[d.PlaybackID]; term {
-				continue
-			}
+		k := userItemKey{userID: d.UserID, itemID: d.ItemID}
+		sh := s.activeShardForUser(d.UserID)
+		sh.mu.Lock()
+		if ts, ok := sh.lastCritical[k]; ok && d.LastPlayedUnix <= ts {
+			sh.mu.Unlock()
+			continue
 		}
-		if cur, exists := s.pendingProgress[k]; exists {
+		if cur, exists := sh.pendingProgress[k]; exists {
 			if cur.LastPlayedUnix > d.LastPlayedUnix || (cur.PlaybackID == d.PlaybackID && cur.EventSeq > d.EventSeq) {
+				sh.mu.Unlock()
 				continue
 			}
 		}
-		s.pendingProgress[k] = d
+		sh.pendingProgress[k] = d
+		sh.mu.Unlock()
 	}
 }
 
 func (s *Service) recordTerminalReceipt(rec TerminalReceipt) {
-	s.pendingMu.Lock()
-	defer s.pendingMu.Unlock()
-	if _, exists := s.terminalSet[rec.PlaybackID]; !exists {
-		if oldest, evicted := s.terminalRing.push(rec.PlaybackID); evicted {
-			if oldRec, ok := s.terminalSet[oldest]; ok {
-				delete(s.terminalSet, oldest)
+	var evictedOp userOpKey
+	var evictedPID int64
+
+	psh := s.pidShardForPlayback(rec.PlaybackID)
+	psh.mu.Lock()
+	if _, exists := psh.terminalSet[rec.PlaybackID]; !exists {
+		if oldest, evicted := psh.terminalRing.push(rec.PlaybackID); evicted {
+			if oldRec, ok := psh.terminalSet[oldest]; ok {
+				delete(psh.terminalSet, oldest)
 				if oldRec.TerminalOpID != "" {
-					delete(s.terminalOps, userOpKey{userID: oldRec.UserID, opID: oldRec.TerminalOpID})
+					evictedOp = userOpKey{userID: oldRec.UserID, opID: oldRec.TerminalOpID}
+					evictedPID = oldest
 				}
 			}
 		}
 	}
-	s.terminalSet[rec.PlaybackID] = rec
+	psh.terminalSet[rec.PlaybackID] = rec
+	psh.mu.Unlock()
+
 	if rec.TerminalOpID != "" {
-		s.terminalOps[userOpKey{userID: rec.UserID, opID: rec.TerminalOpID}] = rec.PlaybackID
+		sh := s.activeShardForUser(rec.UserID)
+		sh.mu.Lock()
+		sh.terminalOps[userOpKey{userID: rec.UserID, opID: rec.TerminalOpID}] = rec.PlaybackID
+		sh.mu.Unlock()
 	}
+	if evictedOp.opID != "" {
+		sh := s.activeShardForUser(evictedOp.userID)
+		sh.mu.Lock()
+		if curPID, ok := sh.terminalOps[evictedOp]; ok && curPID == evictedPID {
+			delete(sh.terminalOps, evictedOp)
+		}
+		sh.mu.Unlock()
+	}
+}
+
+func (s *Service) pendingProgressCount() int {
+	total := 0
+	for i := range s.activeShards {
+		sh := &s.activeShards[i]
+		sh.mu.RLock()
+		total += len(sh.pendingProgress)
+		sh.mu.RUnlock()
+	}
+	return total
+}
+
+func (s *Service) terminalOpsCount() int {
+	total := 0
+	for i := range s.activeShards {
+		sh := &s.activeShards[i]
+		sh.mu.RLock()
+		total += len(sh.terminalOps)
+		sh.mu.RUnlock()
+	}
+	return total
 }
 
 func (s *Service) nextOwnerVersionLocked(sh *activeShard, key userItemKey) int64 {

@@ -376,13 +376,11 @@ func (r *PGRepository) LoadUserStatesForSummaries(ctx context.Context, userID in
 	allIDs := make([]int64, len(items))
 	var containerIDs []int64
 	var containerLibIDs []int64
-	var containerKinds []string
 	for i, it := range items {
 		allIDs[i] = it.ID
 		if it.Kind.IsContainer() {
 			containerIDs = append(containerIDs, it.ID)
 			containerLibIDs = append(containerLibIDs, it.LibraryID)
-			containerKinds = append(containerKinds, string(it.Kind))
 		}
 	}
 
@@ -418,22 +416,21 @@ func (r *PGRepository) LoadUserStatesForSummaries(ctx context.Context, userID in
 		return err
 	}
 
-	// 2. Only when the page contains Series/Season/Album containers, fetch live container counts + user rollups.
+	// 2. Only when the page contains Series/Season/Album containers, fetch materialized container counts + user rollups.
 	if len(containerIDs) > 0 {
-		containerRollupSQL := `
+		const containerRollupSQL = `
 			SELECT
 				u.cid,
-				COALESCE(cic.total_count, 0),
+				COALESCE(cic.leaf_count, 0),
 				COALESCE(ucs.watched_count, 0),
 				ucs.last_played_at
-			FROM unnest($2::bigint[], $3::bigint[], $4::text[]) AS u(cid, lid, ckind)
+			FROM unnest($2::bigint[], $3::bigint[]) AS u(cid, lid)
 			JOIN libraries l ON l.id = u.lid
-			LEFT JOIN LATERAL (
-				` + buildContainerTotalCountSelectSQL("u.ckind", "u.cid", "l.default_ordering_scheme") + `
-			) cic ON TRUE
+			LEFT JOIN catalog_container_counts cic
+				ON cic.container_id = u.cid AND cic.scheme = l.default_ordering_scheme
 			LEFT JOIN user_container_state ucs
 				ON ucs.user_id = $1 AND ucs.container_id = u.cid AND ucs.scheme = l.default_ordering_scheme`
-		cRows, err := r.pool.Query(ctx, containerRollupSQL, userID, containerIDs, containerLibIDs, containerKinds)
+		cRows, err := r.pool.Query(ctx, containerRollupSQL, userID, containerIDs, containerLibIDs)
 		if err != nil {
 			return fmt.Errorf("catalog: load container rollup states: %w", err)
 		}
