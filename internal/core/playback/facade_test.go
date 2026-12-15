@@ -29,6 +29,7 @@ func TestBuildAssetDescriptorDetectsDVAndHDRConsistently(t *testing.T) {
 				Width:         3840,
 				Height:        2160,
 				DVProfile:     8,
+				DVBLCompatID:  2,
 				ColorTransfer: "unknown",
 			},
 			{
@@ -49,8 +50,25 @@ func TestBuildAssetDescriptorDetectsDVAndHDRConsistently(t *testing.T) {
 		},
 	})
 
-	if desc.Video == nil || !desc.Video.DolbyVision || !desc.Video.HDR || desc.Video.DVProfile != 8 {
-		t.Fatalf("expected DolbyVision + HDR=true + DVProfile=8 when DVProfile=8, got %+v", desc.Video)
+	if desc.Video == nil || !desc.Video.DolbyVision || !desc.Video.HDR || desc.Video.DVProfile != 8 || desc.Video.DVBLCompatID != 2 {
+		t.Fatalf("expected DolbyVision + HDR=true + DVProfile=8 + DVBLCompatID=2, got %+v", desc.Video)
+	}
+	if hasHDR10CompatibleBaseLayer(*desc.Video) {
+		t.Fatalf("DV Profile 8.2 (DVBLCompatID=2) must NOT be classified as HDR10-compatible")
+	}
+	desc84 := BuildAssetDescriptor(catalog.MediaAsset{
+		ID: 43,
+		Streams: []catalog.MediaStream{{
+			StreamIndex:  0,
+			Kind:         "video",
+			Codec:        "hevc",
+			BitDepth:     10,
+			DVProfile:    8,
+			DVBLCompatID: 4,
+		}},
+	})
+	if desc84.Video == nil || desc84.Video.DVBLCompatID != 4 || hasHDR10CompatibleBaseLayer(*desc84.Video) {
+		t.Fatalf("DV Profile 8.4 (DVBLCompatID=4) must preserve compat ID and NOT be HDR10-compatible: %+v", desc84.Video)
 	}
 	if len(desc.AudioStreams) != 1 || desc.AudioStreams[0].Codec != "eac3" {
 		t.Fatalf("unexpected audio streams: %+v", desc.AudioStreams)

@@ -139,6 +139,7 @@ type syncTestStore struct {
 	activeLibs  []int64
 	pgNow       time.Time
 	sweepSince  []time.Time
+	sweepErr    error
 	fetchDocErr error
 }
 
@@ -151,6 +152,9 @@ func (s *syncTestStore) SearchServerNow(context.Context) (time.Time, error) {
 func (s *syncTestStore) FetchSearchItemIDsUpdatedSince(_ context.Context, since time.Time, limit int) ([]int64, []int64, time.Time, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.sweepErr != nil {
+		return nil, nil, time.Time{}, s.sweepErr
+	}
 	s.sweepSince = append(s.sweepSince, since.UTC())
 	var upserts, deletes []int64
 	for id, ts := range s.updatedAt {
@@ -724,6 +728,146 @@ func TestSearchSyncerPGClockWatermarkAndFallback(t *testing.T) {
 		after := time.Now().UTC().Add(time.Second)
 		if got.Before(before) || got.After(after) {
 			t.Fatalf("expected Go UTC fallback timestamp between %s and %s, got %s", before, after, got)
+		}
+	})
+}
+
+func TestSearchSyncerCatchUpRetainsNeedsSweepAndResetsLastFlushFailed(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("CatchUp transient sweep error retains needsSweep until retried", func(t *testing.T) {
+		indexDir := t.TempDir()
+		t0 := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+		t1 := t0.Add(2 * time.Minute)
+
+		// Seed persisted sync.ts and non-empty index so CatchUp takes the sweep path.
+		if err := os.WriteFile(filepath.Join(indexDir, searchTimestampFileName), []byte(t0.Format(time.RFC3339Nano)+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		eng := &syncTestEngine{indexDir: indexDir, docCount: 1}
+		store := &syncTestStore{
+			pgNow: t1,
+			docsByID: map[int64]search.Document{
+				1: {ItemID: 1, LibraryID: 1, Kind: "movie", Title: "Alpha"},
+				2: {ItemID: 2, LibraryID: 1, Kind: "movie", Title: "Downtime Edit"},
+			},
+			updatedAt:  map[int64]time.Time{1: t0, 2: t0.Add(time.Minute)},
+			deletedAt:  map[int64]time.Time{},
+			activeLibs: []int64{1},
+			sweepErr:   errors.New("transient pg timeout"),
+		}
+
+		sy := NewSearchSyncer(store, eng, SearchSyncerConfig{BatchSize: 100})
+		if err := sy.CatchUp(ctx); err == nil {
+			t.Fatal("expected CatchUp error on transient sweep failure")
+		}
+		if eng.Ready() {
+			t.Fatal("engine must not be marked ready after failed CatchUp sweep")
+		}
+		if !sy.hasPendingWork() {
+			t.Fatal("expected needsSweep=true retained after transient CatchUp failure")
+		}
+
+		// Clear transient error and run FlushDirty: must execute the retained sweep,
+		// index downtime item 2, and mark engine ready without waiting 5m for sweepTicker.
+		store.mu.Lock()
+		store.sweepErr = nil
+		store.mu.Unlock()
+
+		if err := sy.FlushDirty(ctx); err != nil {
+			t.Fatalf("FlushDirty retry: %v", err)
+		}
+		if !eng.Ready() {
+			t.Fatal("expected engine ready after retained sweep succeeded")
+		}
+		eng.mu.Lock()
+		has2 := slices.Contains(eng.upsertedIDs, int64(2))
+		eng.mu.Unlock()
+		if !has2 {
+			t.Fatalf("downtime mutation item 2 lost after CatchUp retry; upserted=%v", eng.upsertedIDs)
+		}
+	})
+
+	t.Run("runFlush clears lastFlushFailed when pending work already drained", func(t *testing.T) {
+		indexDir := t.TempDir()
+		t0 := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+		if err := os.WriteFile(filepath.Join(indexDir, searchTimestampFileName), []byte(t0.Format(time.RFC3339Nano)+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		eng := &syncTestEngine{indexDir: indexDir, docCount: 1}
+		store := &syncTestStore{
+			pgNow: t0,
+			docsByID: map[int64]search.Document{
+				1: {ItemID: 1, LibraryID: 1, Kind: "movie", Title: "Alpha"},
+				2: {ItemID: 2, LibraryID: 1, Kind: "movie", Title: "Beta"},
+			},
+			updatedAt:  map[int64]time.Time{},
+			deletedAt:  map[int64]time.Time{},
+			activeLibs: []int64{1},
+		}
+
+		sy := NewSearchSyncer(store, eng, SearchSyncerConfig{
+			BatchSize:     100,
+			FlushInterval: 300 * time.Millisecond,
+			SweepInterval: time.Hour,
+		})
+		sy.Start(ctx)
+		defer sy.Close()
+
+		// Wait for startup CatchUp to finish before injecting transient FlushDirty error.
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) && !eng.Ready() {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if !eng.Ready() {
+			t.Fatal("expected initial CatchUp to mark engine ready")
+		}
+
+		// 1. Trigger a failed background flush so lastFlushFailed becomes true.
+		store.mu.Lock()
+		store.fetchDocErr = errors.New("transient pg error")
+		store.mu.Unlock()
+		sy.EnqueueItems([]int64{1})
+		deadline = time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if sy.Status().SearchConsecutiveErrors > 0 {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if sy.Status().SearchConsecutiveErrors == 0 {
+			t.Fatal("expected background flush to record transient error")
+		}
+
+		// 2. Recover externally via direct FlushDirty so pending work is now empty.
+		store.mu.Lock()
+		store.fetchDocErr = nil
+		store.mu.Unlock()
+		if err := sy.FlushDirty(ctx); err != nil {
+			t.Fatalf("direct FlushDirty: %v", err)
+		}
+
+		// 3. Wait past one FlushInterval so runFlush observes !hasPendingWork() and
+		//    resets lastFlushFailed = false.
+		time.Sleep(350 * time.Millisecond)
+
+		// 4. Enqueue item 2: wakeCh must NOT be suppressed by stale lastFlushFailed;
+		//    it should flush promptly via debounce (well below the 300ms FlushInterval).
+		tEnqueue := time.Now()
+		sy.EnqueueItems([]int64{2})
+		deadline = tEnqueue.Add(180 * time.Millisecond)
+		found2 := false
+		for time.Now().Before(deadline) {
+			eng.mu.Lock()
+			found2 = slices.Contains(eng.upsertedIDs, int64(2))
+			eng.mu.Unlock()
+			if found2 {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if !found2 {
+			t.Fatalf("item 2 did not flush via wakeCh within 180ms (lastFlushFailed was not reset)")
 		}
 	})
 }

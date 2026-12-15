@@ -14,19 +14,20 @@ import (
 // reconcilePlan captures one bounded directory-grouped batch ready for move/rename
 // matching, sidecar attachment, batched probing/upserts, and unchanged sidecar refresh.
 type reconcilePlan struct {
-	target          LibraryTarget
-	cleanPrefix     string
-	libraryWasEmpty bool
-	relocRepo       RelocationRepository
-	scopedRepo      ScopedAssetRepository
-	changedTasks    []probeTask
-	unchanged       []ExistingAsset
-	sidecars        *sidecarIndex
-	enqueuedParents map[string]struct{}
-	relocatedOld    map[string]struct{}
-	seenIDs         *seenIDSet
-	stats           *ScanStats
-	touchedItemIDs  *touchedItemSet
+	target            LibraryTarget
+	cleanPrefix       string
+	libraryWasEmpty   bool
+	libraryTrulyEmpty bool
+	relocRepo         RelocationRepository
+	scopedRepo        ScopedAssetRepository
+	changedTasks      []probeTask
+	unchanged         []ExistingAsset
+	sidecars          *sidecarIndex
+	enqueuedParents   map[string]struct{}
+	relocatedOld      map[string]struct{}
+	seenIDs           *seenIDSet
+	stats             *ScanStats
+	touchedItemIDs    *touchedItemSet
 }
 
 // reconcileBatch executes fingerprint relocation matching, sidecar attachment,
@@ -52,6 +53,7 @@ func (s *Scanner) reconcileBatch(ctx context.Context, plan reconcilePlan) error 
 		if err := s.probeAndUpsert(
 			ctx,
 			plan.target,
+			plan.libraryTrulyEmpty,
 			changedTasks,
 			plan.sidecars,
 			plan.enqueuedParents,

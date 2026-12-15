@@ -365,4 +365,56 @@ func TestGzipCompressionAndCaching(t *testing.T) {
 			t.Fatalf("HEAD Content-Encoding = %q, want empty", got)
 		}
 	})
+
+	t.Run("zero_byte_compressible_file_and_empty_gzip_defense_in_depth", func(t *testing.T) {
+		if err := os.WriteFile(filepath.Join(dir, "player", "assets", "empty.js"), nil, 0o600); err != nil {
+			t.Fatalf("write empty.js: %v", err)
+		}
+		req := httptest.NewRequest(http.MethodGet, "/assets/empty.js", nil)
+		req.Header.Set("Accept-Encoding", "gzip")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET empty.js status = %d, want 200", rec.Code)
+		}
+		if got := rec.Header().Get("Content-Encoding"); got != "" {
+			t.Fatalf("GET empty.js Content-Encoding = %q, want empty (0-byte file must skip gzip)", got)
+		}
+		if rec.Body.Len() != 0 {
+			t.Fatalf("GET empty.js body len = %d, want 0", rec.Body.Len())
+		}
+		if got := rec.Header().Get("Vary"); !strings.Contains(got, "Accept-Encoding") {
+			t.Fatalf("GET empty.js Vary = %q, want Accept-Encoding", got)
+		}
+
+		// Defense-in-depth: gzipResponseWriter.Close() after WriteHeader(200) with zero Write calls
+		// must emit a valid empty gzip stream rather than a truncated 0-byte gzip response.
+		recRaw := httptest.NewRecorder()
+		gzw := &gzipResponseWriter{ResponseWriter: recRaw}
+		gzw.WriteHeader(http.StatusOK)
+		gzw.Close()
+		if got := recRaw.Header().Get("Content-Encoding"); got != "gzip" {
+			t.Fatalf("raw gzw Content-Encoding = %q, want gzip", got)
+		}
+		if got := gunzipBytes(t, recRaw.Body.Bytes()); got != "" {
+			t.Fatalf("raw empty gzip decoded = %q, want empty string", got)
+		}
+	})
+
+	t.Run("multi_header_accept_encoding", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/assets/app-123.js", nil)
+		req.Header.Add("Accept-Encoding", "br")
+		req.Header.Add("Accept-Encoding", "gzip")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET multi-header status = %d, want 200", rec.Code)
+		}
+		if got := rec.Header().Get("Content-Encoding"); got != "gzip" {
+			t.Fatalf("GET multi-header Content-Encoding = %q, want gzip", got)
+		}
+		if body := gunzipBytes(t, rec.Body.Bytes()); body != "console.log('player');" {
+			t.Fatalf("GET multi-header body = %q, want player js", body)
+		}
+	})
 }

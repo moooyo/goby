@@ -21,8 +21,13 @@ import {
   VOBSUB_DEFAULT_WIDTH,
   VOBSUB_FALLBACK_DURATION_MS,
 } from './parser.ts';
-import { VobSubCanvasRenderer } from './renderer.ts';
-import { decodeVobSubBufferToTrack } from '../bitmap/worker.ts';
+import { VobSubCanvasRenderer, VobSubTrackSource } from './renderer.ts';
+import {
+  createBitmapWorkerMessageHandler,
+  decodeVobSubCueFromTrack,
+  type BitmapWorkerDecodeRequest,
+  type BitmapWorkerDecodeResponse,
+} from '../bitmap/worker.ts';
 import { BitmapDecodeWorkerClient } from '../bitmap/workerClient.ts';
 import { decodeVobSubField, decodeVobSubRle, MAX_VOBSUB_DIM } from './rle.ts';
 
@@ -925,7 +930,7 @@ test('VobSubCanvasRenderer falls back to requestAnimationFrame and scales letter
   }
 });
 
-test('unified bitmap worker decodes GVOB cues off-thread with inline fallback and supports setBrightness', async () => {
+test('unified bitmap worker parses GVOB descriptors lazily with inline fallback and supports setBrightness', async () => {
   const palette = makeTestPalette();
   const row = encodeNibbles([0x0, 0x0, 0x0, 0x1]);
   const spu = buildSpuPacket({
@@ -956,19 +961,30 @@ test('unified bitmap worker decodes GVOB cues off-thread with inline fallback an
     gvobBytes.byteOffset + gvobBytes.byteLength,
   ) as ArrayBuffer;
 
-  const direct = await decodeVobSubBufferToTrack(ab);
-  assert.equal(direct.canvasWidth, 720);
-  assert.equal(direct.canvasHeight, 480);
-  assert.equal(direct.cues.length, 1);
-  assert.equal(direct.cues[0]!.width, 8);
-  assert.equal(direct.cues[0]!.height, 4);
-  assert.equal(direct.cues[0]!.rgba?.length, 8 * 4 * 4);
+  const parsed = parseGvob(ab);
+  const directCue = await decodeVobSubCueFromTrack(parsed, 0);
+  assert.equal(directCue.width, 8);
+  assert.equal(directCue.height, 4);
+  assert.equal(directCue.rgba?.length, 8 * 4 * 4);
 
   const client = new BitmapDecodeWorkerClient();
   try {
-    const viaClient = await client.decodeVobSub(ab);
+    const viaClient = await client.loadVobSub(ab);
+    assert.equal(viaClient.canvasWidth, 720);
+    assert.equal(viaClient.canvasHeight, 480);
     assert.equal(viaClient.cues.length, 1);
-    assert.deepEqual(viaClient.cues[0]!.rgba, direct.cues[0]!.rgba);
+    assert.equal(viaClient.cues[0]!.width, 8);
+    assert.equal(viaClient.cues[0]!.height, 4);
+
+    const decodedCue = await client.decodeVobSubCue(viaClient.trackId, 0);
+    assert.deepEqual(decodedCue.rgba, directCue.rgba);
+
+    const syncCue = client.decodeVobSubCueSync(viaClient.trackId, 0);
+    assert.ok(syncCue);
+    assert.deepEqual(syncCue.rgba, directCue.rgba);
+
+    client.releaseVobSub(viaClient.trackId);
+    assert.equal(client.decodeVobSubCueSync(viaClient.trackId, 0), null);
   } finally {
     client.dispose();
   }
@@ -984,5 +1000,249 @@ test('unified bitmap worker decodes GVOB cues off-thread with inline fallback an
   renderer.setBrightness(1);
   assert.equal(mockCanvas.style.filter, '');
   renderer.dispose();
+});
+
+test('VobSubTrackSource loads descriptors lazily without upfront ImageBitmap decode and closes LRU-evicted bitmaps', async () => {
+  const palette = makeTestPalette();
+  const makeSpu = (color: number, x: number): Uint8Array => {
+    const row = encodeNibbles([0x0, 0x0, 0x0, color & 3]);
+    return buildSpuPacket({
+      evenRle: row,
+      oddRle: row,
+      autoDspxa: true,
+      dcsqs: [
+        {
+          stm: 0,
+          commands: [
+            SPU_CMD_STA_DSP,
+            ...encodeSetColor(15, 7, 1, 0),
+            ...encodeSetContr(15, 15, 15, 0),
+            ...encodeDarea(x, x + 7, 20, 23), // 8x4
+            SPU_CMD_END,
+          ],
+        },
+      ],
+    });
+  };
+
+  // Build a 12-cue GVOB track (cues at [1s,2s), [3s,4s), ..., [23s,24s))
+  const totalCues = 12;
+  const gvobBytes = buildGvob({
+    canvasWidth: 720,
+    canvasHeight: 480,
+    paletteRgb: palette,
+    cues: Array.from({ length: totalCues }, (_, i) => ({
+      ptsMs: (i * 2 + 1) * 1000,
+      durationMs: 1000,
+      spuData: makeSpu((i % 3) + 1, 10 + i * 2),
+    })),
+  });
+
+  // Track every createImageBitmap invocation and close() call.
+  interface FakeBitmap {
+    readonly id: number;
+    readonly width: number;
+    readonly height: number;
+    closed: boolean;
+    close: () => void;
+  }
+  const createdBitmaps: FakeBitmap[] = [];
+  const postedRequests: BitmapWorkerDecodeRequest[] = [];
+  const transferredPerResponse: Transferable[][] = [];
+  let workerTerminated = false;
+
+  // Wire a mock Worker straight to the real worker message handler.
+  class MockBitmapWorker {
+    onmessage: ((ev: MessageEvent<BitmapWorkerDecodeResponse>) => void) | null = null;
+    onerror: ((ev: Event) => void) | null = null;
+    private readonly handleWorkerMessage: (ev: MessageEvent<BitmapWorkerDecodeRequest>) => void;
+
+    constructor() {
+      this.handleWorkerMessage = createBitmapWorkerMessageHandler((msg, transfer) => {
+        transferredPerResponse.push(transfer);
+        queueMicrotask(() => {
+          if (!workerTerminated) {
+            this.onmessage?.({ data: msg } as MessageEvent<BitmapWorkerDecodeResponse>);
+          }
+        });
+      });
+    }
+
+    postMessage(req: BitmapWorkerDecodeRequest): void {
+      postedRequests.push(req);
+      this.handleWorkerMessage({ data: req } as MessageEvent<BitmapWorkerDecodeRequest>);
+    }
+
+    terminate(): void {
+      workerTerminated = true;
+    }
+  }
+
+  const prevWindow = (globalThis as Record<string, unknown>).window;
+  const prevWorker = (globalThis as Record<string, unknown>).Worker;
+  const prevImageData = (globalThis as Record<string, unknown>).ImageData;
+  const prevCreateImageBitmap = (globalThis as Record<string, unknown>).createImageBitmap;
+  const prevFetch = globalThis.fetch;
+
+  (globalThis as Record<string, unknown>).window = {};
+  (globalThis as Record<string, unknown>).Worker = MockBitmapWorker;
+  (globalThis as Record<string, unknown>).ImageData = class MockImageData {
+    readonly data: Uint8ClampedArray;
+    readonly width: number;
+    readonly height: number;
+    constructor(data: Uint8ClampedArray, width: number, height: number) {
+      this.data = data;
+      this.width = width;
+      this.height = height;
+    }
+  };
+  (globalThis as Record<string, unknown>).createImageBitmap = async (src: {
+    width: number;
+    height: number;
+  }) => {
+    const bmp: FakeBitmap = {
+      id: createdBitmaps.length,
+      width: src.width,
+      height: src.height,
+      closed: false,
+      close() {
+        bmp.closed = true;
+      },
+    };
+    createdBitmaps.push(bmp);
+    return bmp as unknown as ImageBitmap;
+  };
+  globalThis.fetch = (async () =>
+    ({
+      ok: true,
+      status: 200,
+      arrayBuffer: async () =>
+        gvobBytes.buffer.slice(gvobBytes.byteOffset, gvobBytes.byteOffset + gvobBytes.byteLength),
+    }) as unknown as Response) as typeof fetch;
+
+  const flushWorker = async (): Promise<void> => {
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+  };
+
+  try {
+    const ac = new AbortController();
+    let repaintCount = 0;
+    const evictedKeys: Array<object | string> = [];
+
+    const source = new VobSubTrackSource('http://localhost/movie.gvob', { maxCachedCues: 3 });
+    await source.load({
+      signal: ac.signal,
+      getInitialTimeSec: () => 0,
+      requestRepaint: () => {
+        repaintCount += 1;
+      },
+      evictTexture: (key) => {
+        evictedKeys.push(key);
+      },
+    });
+
+    // 1. load() MUST NOT eagerly decode any cue or call createImageBitmap!
+    assert.equal(source.isReady(), true);
+    assert.equal(createdBitmaps.length, 0, 'load() must not eagerly decode VobSub ImageBitmaps');
+    assert.equal(source.cachedCueCount, 0);
+    assert.equal(postedRequests.length, 1);
+    assert.equal('type' in postedRequests[0]! && postedRequests[0]!.type, 'vobsub-load');
+
+    // 2. Request cue 0 -> pending on first call, decoded lazily off-thread, then hits cache.
+    const pending0 = source.resolveCue(1.5, 720, 480);
+    assert.equal(pending0.key, 'vobsub:pending:0');
+    assert.equal(pending0.items.length, 0);
+    // Duplicate resolveCue while cue 0 is in flight must not send a second RPC.
+    source.resolveCue(1.6, 720, 480);
+    await flushWorker();
+
+    assert.equal(createdBitmaps.length, 1);
+    assert.equal(repaintCount, 1);
+    assert.equal(source.cachedCueCount, 1);
+    // Verify the decoded ImageBitmap was transferred out of the Worker.
+    assert.equal(transferredPerResponse[transferredPerResponse.length - 1]?.[0], createdBitmaps[0]);
+
+    const hit0 = source.resolveCue(1.5, 720, 480);
+    assert.equal(hit0.key, 'vobsub:0');
+    assert.equal(hit0.items.length, 1);
+    const tex0 = hit0.items[0]!.decodeSource?.();
+    assert.equal(tex0?.kind, 'imageBitmap');
+    assert.equal(tex0?.kind === 'imageBitmap' && tex0.bitmap, createdBitmaps[0]);
+
+    // 3. Decode cues 1 and 2 -> cache reaches maxCachedCues (3); nothing evicted yet.
+    source.resolveCue(3.5, 720, 480); // cue 1
+    source.resolveCue(5.5, 720, 480); // cue 2
+    await flushWorker();
+    assert.equal(createdBitmaps.length, 3);
+    assert.equal(source.cachedCueCount, 3);
+    assert.equal(createdBitmaps[0]!.closed, false);
+    assert.equal(createdBitmaps[1]!.closed, false);
+    assert.equal(createdBitmaps[2]!.closed, false);
+
+    // 4. Touch cue 0 so cue 1 becomes the LRU victim, then decode cue 3 -> cue 1 MUST be evicted & closed!
+    const refreshed0 = source.resolveCue(1.5, 720, 480);
+    assert.equal(refreshed0.key, 'vobsub:0');
+    source.resolveCue(7.5, 720, 480); // cue 3
+    await flushWorker();
+
+    assert.equal(createdBitmaps.length, 4);
+    assert.equal(source.cachedCueCount, 3);
+    assert.equal(createdBitmaps[0]!.closed, false, 'recently touched cue 0 must remain cached');
+    assert.equal(createdBitmaps[1]!.closed, true, 'LRU cue 1 bitmap must be closed on eviction');
+    assert.equal(createdBitmaps[2]!.closed, false, 'cue 2 must remain cached');
+    assert.equal(createdBitmaps[3]!.closed, false, 'newly decoded cue 3 must remain cached');
+    assert.equal(evictedKeys.length, 1);
+
+    // 5. Decode cues 4 and 5 -> evicts cues 2 and 0, leaving only cues 3, 4, 5 resident.
+    source.resolveCue(9.5, 720, 480); // cue 4
+    await flushWorker();
+    source.resolveCue(11.5, 720, 480); // cue 5
+    await flushWorker();
+
+    assert.equal(createdBitmaps.length, 6);
+    assert.equal(source.cachedCueCount, 3);
+    assert.equal(createdBitmaps[2]!.closed, true, 'cue 2 must be closed on LRU eviction');
+    assert.equal(createdBitmaps[0]!.closed, true, 'cue 0 must be closed on LRU eviction');
+    assert.equal(createdBitmaps[3]!.closed, false);
+    assert.equal(createdBitmaps[4]!.closed, false);
+    assert.equal(createdBitmaps[5]!.closed, false);
+    // Out of 12 total cues, only the 6 cues actually requested were ever decoded.
+    assert.equal(createdBitmaps.length, 6);
+
+    // 6. dispose() closes all remaining cached bitmaps, sends vobsub-release, and terminates worker.
+    source.dispose();
+    assert.equal(source.cachedCueCount, 0);
+    for (const bmp of createdBitmaps) {
+      assert.equal(bmp.closed, true, `bitmap ${bmp.id} must be closed after dispose()`);
+    }
+    assert.ok(
+      postedRequests.some((r) => 'type' in r && r.type === 'vobsub-release'),
+      'dispose() must send vobsub-release to free worker track descriptors',
+    );
+    assert.equal(workerTerminated, true);
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevWindow === undefined) {
+      delete (globalThis as Record<string, unknown>).window;
+    } else {
+      (globalThis as Record<string, unknown>).window = prevWindow;
+    }
+    if (prevWorker === undefined) {
+      delete (globalThis as Record<string, unknown>).Worker;
+    } else {
+      (globalThis as Record<string, unknown>).Worker = prevWorker;
+    }
+    if (prevImageData === undefined) {
+      delete (globalThis as Record<string, unknown>).ImageData;
+    } else {
+      (globalThis as Record<string, unknown>).ImageData = prevImageData;
+    }
+    if (prevCreateImageBitmap === undefined) {
+      delete (globalThis as Record<string, unknown>).createImageBitmap;
+    } else {
+      (globalThis as Record<string, unknown>).createImageBitmap = prevCreateImageBitmap;
+    }
+  }
 });
 

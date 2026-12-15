@@ -620,6 +620,7 @@ type bulkMediaStreamColumns struct {
 	colorSpaces    []string
 	colorTransfers []string
 	dvProfiles     []int16
+	dvBLCompatIDs  []int16
 	channels       []int16
 	channelLayouts []string
 	sampleRates    []int
@@ -651,6 +652,7 @@ func (cols *bulkMediaStreamColumns) reserve(n int) {
 	cols.colorSpaces = make([]string, 0, n)
 	cols.colorTransfers = make([]string, 0, n)
 	cols.dvProfiles = make([]int16, 0, n)
+	cols.dvBLCompatIDs = make([]int16, 0, n)
 	cols.channels = make([]int16, 0, n)
 	cols.channelLayouts = make([]string, 0, n)
 	cols.sampleRates = make([]int, 0, n)
@@ -686,6 +688,7 @@ func (cols *bulkMediaStreamColumns) appendRow(
 	cols.colorSpaces = append(cols.colorSpaces, st.ColorSpace)
 	cols.colorTransfers = append(cols.colorTransfers, st.ColorTransfer)
 	cols.dvProfiles = append(cols.dvProfiles, int16(st.DVProfile))
+	cols.dvBLCompatIDs = append(cols.dvBLCompatIDs, int16(st.DVBLCompatID))
 	cols.channels = append(cols.channels, int16(st.Channels))
 	cols.channelLayouts = append(cols.channelLayouts, st.ChannelLayout)
 	cols.sampleRates = append(cols.sampleRates, st.SampleRate)
@@ -712,6 +715,7 @@ func (cols *bulkMediaStreamColumns) setEmbeddedAt(pos int, st *probe.StreamFacts
 	cols.colorSpaces[pos] = st.ColorSpace
 	cols.colorTransfers[pos] = st.ColorTransfer
 	cols.dvProfiles[pos] = int16(st.DVProfile)
+	cols.dvBLCompatIDs[pos] = int16(st.DVBLCompatID)
 	cols.channels[pos] = int16(st.Channels)
 	cols.channelLayouts[pos] = st.ChannelLayout
 	cols.sampleRates[pos] = st.SampleRate

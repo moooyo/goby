@@ -518,14 +518,16 @@ func TestStreamDemuxWindowMP4ModesAndMKV(t *testing.T) {
 	assetMP4 := AssetMeta{AssetID: 810, RelPath: "movies/av.mp4", Container: "mp4", FileSize: int64(len(mp4Bytes))}
 
 	for _, tc := range []struct {
-		name         string
-		includeVideo bool
-		audioPos     int
-		wantTrackIDs map[uint32]int // trackID -> expected moof count across 2 selected GOPs
+		name              string
+		includeVideo      bool
+		audioPos          int
+		wantMoofCount     int
+		wantTrackTrafCnts map[uint32]int // trackID -> expected traf count across 2 selected GOPs
+		wantDualTrackMoof bool
 	}{
-		{"video_only", true, -1, map[uint32]int{1: 2}},
-		{"audio_only", false, 0, map[uint32]int{1: 2}},
-		{"video_and_audio", true, 0, map[uint32]int{1: 2, 2: 2}},
+		{"video_only", true, -1, 2, map[uint32]int{1: 2}, false},
+		{"audio_only", false, 0, 2, map[uint32]int{1: 2}, false},
+		{"video_and_audio", true, 0, 8, map[uint32]int{1: 8, 2: 8}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rc, preRoll, err := svc.streamDemuxWindow(context.Background(), assetMP4, memMP4, cachedMP4, tc.includeVideo, tc.audioPos, 0, 8_000)
@@ -541,7 +543,8 @@ func TestStreamDemuxWindowMP4ModesAndMKV(t *testing.T) {
 			var (
 				sawFtyp, sawMoov bool
 				lastSeq          uint32
-				moofByTrack      = make(map[uint32]int)
+				moofCount        int
+				trafByTrack      = make(map[uint32]int)
 				mdatCount        int
 			)
 			if err := cmaf.WalkMP4Boxes(raw, func(box cmaf.MP4Box) error {
@@ -551,7 +554,9 @@ func TestStreamDemuxWindowMP4ModesAndMKV(t *testing.T) {
 				case "moov":
 					sawMoov = true
 				case "moof":
-					return cmaf.WalkMP4Boxes(box.Payload, func(child cmaf.MP4Box) error {
+					moofCount++
+					moofTracks := make(map[uint32]int)
+					if err := cmaf.WalkMP4Boxes(box.Payload, func(child cmaf.MP4Box) error {
 						switch child.Type {
 						case "mfhd":
 							seq := binary.BigEndian.Uint32(child.Payload[4:8])
@@ -563,13 +568,19 @@ func TestStreamDemuxWindowMP4ModesAndMKV(t *testing.T) {
 							return cmaf.WalkMP4Boxes(child.Payload, func(tb cmaf.MP4Box) error {
 								if tb.Type == "tfhd" {
 									tid := binary.BigEndian.Uint32(tb.Payload[4:8])
-									moofByTrack[tid]++
+									trafByTrack[tid]++
+									moofTracks[tid]++
 								}
 								return nil
 							})
 						}
 						return nil
-					})
+					}); err != nil {
+						return err
+					}
+					if tc.wantDualTrackMoof && (moofTracks[1] != 1 || moofTracks[2] != 1) {
+						t.Fatalf("%s moof #%d must interleave track_ID=1 and track_ID=2, got %v", tc.name, moofCount, moofTracks)
+					}
 				case "mdat":
 					if len(box.Payload) == 0 {
 						t.Fatalf("%s empty mdat", tc.name)
@@ -583,15 +594,16 @@ func TestStreamDemuxWindowMP4ModesAndMKV(t *testing.T) {
 			if !sawFtyp || !sawMoov {
 				t.Fatalf("%s missing init boxes: ftyp=%v moov=%v", tc.name, sawFtyp, sawMoov)
 			}
-			totalWantMoofs := 0
-			for tid, want := range tc.wantTrackIDs {
-				if moofByTrack[tid] != want {
-					t.Fatalf("%s track %d moof count = %d, want %d (all=%v)", tc.name, tid, moofByTrack[tid], want, moofByTrack)
-				}
-				totalWantMoofs += want
+			if moofCount != tc.wantMoofCount {
+				t.Fatalf("%s moof count = %d, want %d", tc.name, moofCount, tc.wantMoofCount)
 			}
-			if mdatCount != totalWantMoofs {
-				t.Fatalf("%s mdat count = %d, want %d", tc.name, mdatCount, totalWantMoofs)
+			for tid, want := range tc.wantTrackTrafCnts {
+				if trafByTrack[tid] != want {
+					t.Fatalf("%s track %d traf count = %d, want %d (all=%v)", tc.name, tid, trafByTrack[tid], want, trafByTrack)
+				}
+			}
+			if mdatCount != tc.wantMoofCount {
+				t.Fatalf("%s mdat count = %d, want %d", tc.name, mdatCount, tc.wantMoofCount)
 			}
 		})
 	}
@@ -625,5 +637,193 @@ func TestStreamDemuxWindowMP4ModesAndMKV(t *testing.T) {
 	}
 	if svc.BlockCache().Stats().Entries != 0 {
 		t.Fatalf("local POSIX streamMKVRawWindow populated BlockReadAheadCache: %+v", svc.BlockCache().Stats())
+	}
+}
+
+func TestStreamDemuxWindowMP4InterleavesAudioAndVideoPerFragment(t *testing.T) {
+	t.Parallel()
+
+	// Single 4s GOP: 96 video frames at 24fps (3750 ticks / 90kHz) + 188 AAC frames
+	// at 48kHz (1024 ticks / 48kHz). Verify streamDemuxWindow interleaves video
+	// (track_ID=1) and audio (track_ID=2) inside every <=1s moof+mdat fragment
+	// rather than dumping the full GOP of video before the first audio packet.
+	const (
+		videoFrames = 96
+		audioFrames = 188
+	)
+	videoSamples := make([][]byte, videoFrames)
+	for i := range videoFrames {
+		nal := make([]byte, 512)
+		if i == 0 {
+			nal[0] = 0x65
+		} else {
+			nal[0] = 0x41
+		}
+		nal[1] = byte(i)
+		videoSamples[i] = append(binary.BigEndian.AppendUint32(nil, uint32(len(nal))), nal...)
+	}
+	audioSamples := make([][]byte, audioFrames)
+	for i := range audioFrames {
+		s := make([]byte, 128)
+		s[0] = 0x21
+		s[1] = byte(i)
+		audioSamples[i] = s
+	}
+
+	mp4Bytes, built := cmaftest.BuildSyntheticMP4Fixture(cmaftest.SyntheticMP4Spec{
+		MovieTimescale: 1000,
+		MovieDuration:  4000,
+		Video: &cmaftest.SyntheticMP4TrackSpec{
+			ContainerTrackIndex: 0,
+			Config: cmaf.TrackConfig{
+				TrackID:       1,
+				Codec:         cmaf.CodecH264,
+				Timescale:     90_000,
+				Width:         1280,
+				Height:        720,
+				Language:      "und",
+				CodecConfig:   makeSampleAVCC(),
+				NALLengthSize: 4,
+			},
+			Samples:     videoSamples,
+			STTS:        []cmaftest.MP4STTSEntry{{Count: videoFrames, Delta: 3750}},
+			STSS:        []uint32{1},
+			ChunkStride: 8,
+		},
+		Audios: []cmaftest.SyntheticMP4TrackSpec{
+			{
+				ContainerTrackIndex: 1,
+				Config: cmaf.TrackConfig{
+					TrackID:     2,
+					Codec:       cmaf.CodecAAC,
+					Timescale:   48_000,
+					SampleRate:  48_000,
+					Channels:    2,
+					Language:    "eng",
+					CodecConfig: []byte{0x11, 0x90},
+				},
+				Samples:     audioSamples,
+				STTS:        []cmaftest.MP4STTSEntry{{Count: audioFrames, Delta: 1024}},
+				ChunkStride: 16,
+			},
+		},
+	})
+	mem, err := storage.NewMemoryBackendFromMap(map[string][]byte{"movies/gop4s.mp4": mp4Bytes})
+	if err != nil {
+		t.Fatalf("NewMemoryBackendFromMap: %v", err)
+	}
+	defer func() { _ = mem.Close() }()
+
+	idx, err := cmaftest.UnmarshalBuiltIndex(built)
+	if err != nil {
+		t.Fatalf("UnmarshalBuiltIndex: %v", err)
+	}
+	svc, err := NewService(Config{Signer: newTestSigner(t), BlockCacheMaxBytes: 4 << 20})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer func() { _ = svc.Close() }()
+
+	cached := svc.buildCachedMediaIndex(idx, nil)
+	asset := AssetMeta{AssetID: 812, RelPath: "movies/gop4s.mp4", Container: "mp4", FileSize: int64(len(mp4Bytes))}
+	rc, preRoll, err := svc.streamDemuxWindow(context.Background(), asset, mem, cached, true, 0, 0, 4_000)
+	if err != nil {
+		t.Fatalf("streamDemuxWindow: %v", err)
+	}
+	raw, err := io.ReadAll(rc)
+	_ = rc.Close()
+	if err != nil || preRoll != 0 {
+		t.Fatalf("read=%v preRoll=%d", err, preRoll)
+	}
+
+	type fragInfo struct {
+		seq          uint32
+		hasVideo     bool
+		hasAudio     bool
+		videoTFDTMS  int64
+		audioTFDTMS  int64
+		videoSamples int
+		audioSamples int
+	}
+	var (
+		frags            []fragInfo
+		totalVideoSample int
+		totalAudioSample int
+	)
+	if err := cmaf.WalkMP4Boxes(raw, func(box cmaf.MP4Box) error {
+		if box.Type != "moof" {
+			return nil
+		}
+		var fi fragInfo
+		if err := cmaf.WalkMP4Boxes(box.Payload, func(child cmaf.MP4Box) error {
+			switch child.Type {
+			case "mfhd":
+				fi.seq = binary.BigEndian.Uint32(child.Payload[4:8])
+			case "traf":
+				var tid uint32
+				var tfdt uint64
+				var scnt int
+				if err := cmaf.WalkMP4Boxes(child.Payload, func(tb cmaf.MP4Box) error {
+					switch tb.Type {
+					case "tfhd":
+						tid = binary.BigEndian.Uint32(tb.Payload[4:8])
+					case "tfdt":
+						tfdt = binary.BigEndian.Uint64(tb.Payload[4:12])
+					case "trun":
+						scnt = int(binary.BigEndian.Uint32(tb.Payload[4:8]))
+					}
+					return nil
+				}); err != nil {
+					return err
+				}
+				switch tid {
+				case 1:
+					fi.hasVideo = true
+					fi.videoTFDTMS = int64(tfdt) * 1000 / 90_000
+					fi.videoSamples = scnt
+					totalVideoSample += scnt
+				case 2:
+					fi.hasAudio = true
+					fi.audioTFDTMS = int64(tfdt) * 1000 / 48_000
+					fi.audioSamples = scnt
+					totalAudioSample += scnt
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		frags = append(frags, fi)
+		return nil
+	}); err != nil {
+		t.Fatalf("WalkMP4Boxes: %v", err)
+	}
+
+	if len(frags) < 4 {
+		t.Fatalf("expected >= 4 <=1s interleaved fragments for 4s GOP, got %d", len(frags))
+	}
+	if totalVideoSample != videoFrames || totalAudioSample != audioFrames {
+		t.Fatalf("sample totals video=%d (want %d) audio=%d (want %d)", totalVideoSample, videoFrames, totalAudioSample, audioFrames)
+	}
+	for i, fi := range frags {
+		if i > 0 && fi.seq <= frags[i-1].seq {
+			t.Fatalf("frag %d non-monotonic seq %d after %d", i, fi.seq, frags[i-1].seq)
+		}
+		if fi.hasVideo && !fi.hasAudio {
+			t.Fatalf("frag %d (video=%d samples) missing interleaved audio track_ID=2", i, fi.videoSamples)
+		}
+		if fi.hasVideo && fi.hasAudio {
+			skew := fi.videoTFDTMS - fi.audioTFDTMS
+			if skew < 0 {
+				skew = -skew
+			}
+			if skew > 100 {
+				t.Fatalf("frag %d A/V tfdt skew = %dms (video=%dms audio=%dms), want <= 100ms", i, skew, fi.videoTFDTMS, fi.audioTFDTMS)
+			}
+		}
+	}
+	// Fragment 0 must carry BOTH video and audio (never full-GOP video before first audio).
+	if !frags[0].hasVideo || !frags[0].hasAudio || frags[0].videoSamples >= videoFrames {
+		t.Fatalf("frag 0 must be a sub-GOP interleaved fragment, got %+v", frags[0])
 	}
 }

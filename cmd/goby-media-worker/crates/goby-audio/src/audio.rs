@@ -291,8 +291,9 @@ impl AudioPipe {
     /// Resets decoder/resampler/FIFO buffers and advances the monotonic encoder PTS
     /// epoch for an in-place seek.
     pub fn prepare_for_seek(&mut self, job: &JobStartPayload) -> Result<(), JobResult> {
+        let effective_start_ms = effective_audio_start_ms(job);
         self.pending_pkts.clear();
-        self.start_ms = job.start_ms;
+        self.start_ms = effective_start_ms;
         self.pts_anchored = false;
         self.total_samples = 0;
         self.max_samples = 0;
@@ -343,7 +344,7 @@ impl AudioPipe {
         self.enc_out_origin = 0;
         self.enc_origin_set = false;
         self.next_pts = unsafe {
-            ffi::av_rescale_q(job.start_ms * 1000, rational(1, 1_000_000), enc_tb)
+            ffi::av_rescale_q(effective_start_ms * 1000, rational(1, 1_000_000), enc_tb)
         };
         if job.duration_ms > 0 {
             self.max_samples =
@@ -627,10 +628,11 @@ impl AudioPipe {
         ap.enc_frame = enc_frame;
         ap.enc_pkt = enc_pkt;
         ap.frame_size = frame_size;
-        ap.start_ms = job.start_ms;
+        let effective_start_ms = effective_audio_start_ms(job);
+        ap.start_ms = effective_start_ms;
         ap.pts_anchored = false;
         ap.next_pts = unsafe {
-            ffi::av_rescale_q(job.start_ms * 1000, rational(1, 1_000_000), enc_tb)
+            ffi::av_rescale_q(effective_start_ms * 1000, rational(1, 1_000_000), enc_tb)
         };
         if job.duration_ms > 0 {
             ap.max_samples =
@@ -1394,19 +1396,23 @@ impl AudioPipe {
     }
 }
 
+fn effective_audio_start_ms(job: &JobStartPayload) -> i64 {
+    if job.start_ms > 0 {
+        job.start_ms
+    } else if let Some(first) = job.segment_schedule.first() {
+        first.start_ms.max(0)
+    } else {
+        0
+    }
+}
+
 fn build_audio_cmaf_framing(job: &JobStartPayload) -> MediaFrameConfig {
     let grid_ms = if job.grid_duration_ms > 0 {
         job.grid_duration_ms
     } else {
         4000
     };
-    let anchor_ms = if job.start_ms > 0 {
-        job.start_ms
-    } else if let Some(first) = job.segment_schedule.first() {
-        first.start_ms.max(0)
-    } else {
-        0
-    };
+    let anchor_ms = effective_audio_start_ms(job);
     let start_seg = if job.start_segment >= 0 {
         job.start_segment as u32
     } else {
@@ -1619,7 +1625,7 @@ pub fn run_audio_cmaf(
             true,
             trim_enabled,
             target_start_us,
-            job.start_ms,
+            effective_audio_start_ms(job),
             job.duration_ms,
             cancel,
         );
@@ -2100,6 +2106,43 @@ mod tests {
         assert_eq!(default_audio_bitrate_bps(true, 4), 192_000);
         assert_eq!(default_audio_bitrate_bps(true, 6), 256_000);
         assert_eq!(default_audio_bitrate_bps(true, 8), 384_000);
+    }
+
+    #[test]
+    fn effective_audio_start_ms_matches_schedule_anchor_when_start_ms_is_zero() {
+        let sched_job = JobStartPayload {
+            grid_duration_ms: 4000,
+            start_ms: 0,
+            start_segment: 10,
+            segment_schedule: vec![
+                goby_helper_wire::SegmentWindow {
+                    start_ms: 40_000,
+                    end_ms: 43_200,
+                },
+                goby_helper_wire::SegmentWindow {
+                    start_ms: 43_200,
+                    end_ms: 47_900,
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(effective_audio_start_ms(&sched_job), 40_000);
+        assert_eq!(build_audio_cmaf_framing(&sched_job).anchor_start_ms, 40_000);
+
+        let explicit_job = JobStartPayload {
+            start_ms: 12_000,
+            segment_schedule: sched_job.segment_schedule.clone(),
+            ..Default::default()
+        };
+        assert_eq!(effective_audio_start_ms(&explicit_job), 12_000);
+        assert_eq!(
+            build_audio_cmaf_framing(&explicit_job).anchor_start_ms,
+            12_000
+        );
+
+        let zero_job = JobStartPayload::default();
+        assert_eq!(effective_audio_start_ms(&zero_job), 0);
+        assert_eq!(build_audio_cmaf_framing(&zero_job).anchor_start_ms, 0);
     }
 
     #[test]

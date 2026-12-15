@@ -55,6 +55,10 @@ export class WasmAudioWorkerClient implements WasmAudioDecoder {
     return this.wasmModuleUrl;
   }
 
+  get binaryUrl(): string | undefined {
+    return this.wasmBinaryUrl;
+  }
+
   isHealthy(): boolean {
     return !this.destroyed && !this.unhealthy;
   }
@@ -188,7 +192,12 @@ export function acquireSharedWasmAudioDecoder(
   wasmModuleUrl?: string,
   wasmBinaryUrl?: string,
 ): WasmAudioWorkerClient {
-  if (pooledWasmClient && pooledWasmClient.isHealthy() && pooledWasmClient.moduleUrl === wasmModuleUrl) {
+  if (
+    pooledWasmClient &&
+    pooledWasmClient.isHealthy() &&
+    pooledWasmClient.moduleUrl === wasmModuleUrl &&
+    pooledWasmClient.binaryUrl === wasmBinaryUrl
+  ) {
     const reused = pooledWasmClient;
     pooledWasmClient = null;
     return reused;

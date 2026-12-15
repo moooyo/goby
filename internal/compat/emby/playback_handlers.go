@@ -4,14 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"mime"
 	"net/http"
 	"net/url"
 	"path"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
@@ -358,87 +356,9 @@ func (a *Adapter) serveDirectStream(w http.ResponseWriter, r *http.Request, isAu
 	a.admitAndServeDirect(w, r, principal, asset.ID, "")
 }
 
-type mediaStatusWriter struct {
-	http.ResponseWriter
-	status      int
-	wroteHeader bool
-}
-
-func (mw *mediaStatusWriter) WriteHeader(code int) {
-	if mw.wroteHeader {
-		return
-	}
-	mw.status = code
-	mw.wroteHeader = true
-	mw.ResponseWriter.WriteHeader(code)
-}
-
-func (mw *mediaStatusWriter) Write(p []byte) (int, error) {
-	if !mw.wroteHeader {
-		mw.WriteHeader(http.StatusOK)
-	}
-	return mw.ResponseWriter.Write(p)
-}
-
-type writerOnly struct {
-	io.Writer
-}
-
-// ReadFrom delegates directly to the underlying ResponseWriter when it
-// implements io.ReaderFrom so kernel sendfile(2) zero-copy is preserved.
-func (mw *mediaStatusWriter) ReadFrom(src io.Reader) (int64, error) {
-	if !mw.wroteHeader {
-		mw.WriteHeader(http.StatusOK)
-	}
-	if rf, ok := mw.ResponseWriter.(io.ReaderFrom); ok {
-		return rf.ReadFrom(src)
-	}
-	return io.Copy(writerOnly{mw}, src)
-}
-
-func (mw *mediaStatusWriter) Flush() {
-	if f, ok := mw.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
-	}
-}
-
-func (mw *mediaStatusWriter) Unwrap() http.ResponseWriter {
-	return mw.ResponseWriter
-}
-
-func (a *Adapter) serveMediaObserved(
-	w http.ResponseWriter,
-	r *http.Request,
-	recordHistogram bool,
-	serve func(dst http.ResponseWriter) error,
-) error {
-	if a.observeMediaRequest == nil {
-		err := serve(w)
-		if err != nil {
-			writeMediaPlaneError(w, err)
-		}
-		return err
-	}
-	start := time.Now()
-	mw := &mediaStatusWriter{ResponseWriter: w, status: http.StatusOK}
-	err := serve(mw)
-	if err != nil {
-		writeMediaPlaneError(mw, err)
-	}
-	a.observeMediaRequest(r.Method, mw.status, time.Since(start), recordHistogram)
-	return err
-}
-
 func (a *Adapter) admitAndServeDirect(w http.ResponseWriter, r *http.Request, principal identity.Principal, assetID int64, contentDisposition string) {
 	tw, release, err := a.mediaPlane.AdmitMediaHTTP(w, r, principal.User.ID, principal.SessionID)
 	if err != nil {
-		start := time.Now()
-		if a.observeMediaRequest != nil {
-			mw := &mediaStatusWriter{ResponseWriter: w, status: http.StatusOK}
-			writeMediaPlaneError(mw, err)
-			a.observeMediaRequest(r.Method, mw.status, time.Since(start), false)
-			return
-		}
 		writeMediaPlaneError(w, err)
 		return
 	}
@@ -447,14 +367,15 @@ func (a *Adapter) admitAndServeDirect(w http.ResponseWriter, r *http.Request, pr
 	if contentDisposition != "" {
 		w.Header().Set("Content-Disposition", contentDisposition)
 	}
-	serveErr := a.serveMediaObserved(tw, r, false, func(dst http.ResponseWriter) error {
-		err := a.mediaPlane.ServeDirect(r.Context(), dst, r, assetID)
-		if err != nil && contentDisposition != "" {
+	serveErr := a.mediaPlane.ServeDirect(r.Context(), tw, r, assetID)
+	if serveErr != nil {
+		if contentDisposition != "" {
 			w.Header().Del("Content-Disposition")
 		}
-		return err
-	})
-	if serveErr == nil && contentDisposition == "" && a.diagnostics != nil && r.Method == http.MethodGet && r.Context().Err() == nil {
+		writeMediaPlaneError(tw, serveErr)
+		return
+	}
+	if contentDisposition == "" && a.diagnostics != nil && r.Method == http.MethodGet && r.Context().Err() == nil {
 		a.diagnostics.Observe(principal.SessionID, 0, assetID, "file", "", false)
 	}
 }
@@ -546,9 +467,9 @@ func (a *Adapter) handleItemImage(w http.ResponseWriter, r *http.Request) {
 			writeEmbyError(w, http.StatusNotFound, "image not found")
 			return
 		}
-		_ = a.serveMediaObserved(w, r, true, func(dst http.ResponseWriter) error {
-			return a.mediaPlane.ServeImage(r.Context(), dst, r, parseImageRequest(r, blobKey))
-		})
+		if err := a.mediaPlane.ServeImage(r.Context(), w, r, parseImageRequest(r, blobKey)); err != nil {
+			writeMediaPlaneError(w, err)
+		}
 		return
 	}
 
@@ -617,9 +538,9 @@ func (a *Adapter) handleItemImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_ = a.serveMediaObserved(w, r, true, func(dst http.ResponseWriter) error {
-		return a.mediaPlane.ServeImage(r.Context(), dst, r, parseImageRequest(r, blobKey))
-	})
+	if err := a.mediaPlane.ServeImage(r.Context(), w, r, parseImageRequest(r, blobKey)); err != nil {
+		writeMediaPlaneError(w, err)
+	}
 }
 
 func (a *Adapter) resolveItemSummary(ctx context.Context, access catalog.UserAccess, itemID int64) (catalog.ItemSummary, error) {
@@ -738,9 +659,9 @@ func (a *Adapter) handleTrickplayBIF(w http.ResponseWriter, r *http.Request) {
 		writeEmbyError(w, http.StatusNotFound, "no playable asset found")
 		return
 	}
-	_ = a.serveMediaObserved(w, r, true, func(dst http.ResponseWriter) error {
-		return a.mediaPlane.ServeTrickplayBIF(r.Context(), dst, r, asset.ID)
-	})
+	if err := a.mediaPlane.ServeTrickplayBIF(r.Context(), w, r, asset.ID); err != nil {
+		writeMediaPlaneError(w, err)
+	}
 }
 
 // A ticket-bound asset must match exactly. A client preference instead falls

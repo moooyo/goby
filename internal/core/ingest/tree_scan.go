@@ -3,6 +3,7 @@ package ingest
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/moooyo/goby/internal/platform/storage"
@@ -25,13 +26,8 @@ var (
 	artworkExts           = []string{".jpg", ".jpeg", ".png", ".webp"}
 )
 
-// dirReader and dirLister are optional single-directory listing interfaces that
-// storage backends may implement so parent-sidecar prefetch resolves a directory
-// in 1 I/O instead of up to 21 sequential Stat probes.
-type dirReader interface {
-	ReadDir(ctx context.Context, dir string) ([]storage.FileEntry, error)
-}
-
+// dirLister is a legacy single-directory listing interface retained for test
+// doubles alongside storage.DirReader.
 type dirLister interface {
 	ListDir(ctx context.Context, dir string) ([]storage.FileEntry, error)
 }
@@ -295,15 +291,112 @@ func addBufferedSidecar(idx *sidecarIndex, seen map[string]struct{}, sc buffered
 	}
 }
 
+type stemBufferedSidecar struct {
+	lowerStem string
+	sc        bufferedSidecar
+}
+
+// preindexedDirSidecars partitions a large flat directory's sidecars once so
+// chunking the directory into PartitionSize batches stays O(M log S + S log S)
+// instead of passing all S sidecars into every chunk (O(M/P * S)).
+type preindexedDirSidecars struct {
+	shared      []bufferedSidecar
+	exactByStem map[string][]bufferedSidecar
+	sortedSubs  []stemBufferedSidecar
+}
+
+func newPreindexedDirSidecars(sidecars []bufferedSidecar) preindexedDirSidecars {
+	var idx preindexedDirSidecars
+	for _, sc := range sidecars {
+		if sc.kind == sidecarKindSubtitle {
+			idx.sortedSubs = append(idx.sortedSubs, stemBufferedSidecar{
+				lowerStem: lowerStemOfRelPath(sc.relPath),
+				sc:        sc,
+			})
+			continue
+		}
+		if isDirSharedSidecar(sc) {
+			idx.shared = append(idx.shared, sc)
+			continue
+		}
+		stem := lowerStemOfRelPath(sc.relPath)
+		targetStem := stem
+		if sc.kind == sidecarKindArtwork {
+			switch {
+			case strings.HasSuffix(stem, "-poster"):
+				targetStem = stem[:len(stem)-len("-poster")]
+			case strings.HasSuffix(stem, "-backdrop"):
+				targetStem = stem[:len(stem)-len("-backdrop")]
+			case strings.HasSuffix(stem, "-fanart"):
+				targetStem = stem[:len(stem)-len("-fanart")]
+			default:
+				continue
+			}
+		}
+		if idx.exactByStem == nil {
+			idx.exactByStem = make(map[string][]bufferedSidecar, 16)
+		}
+		idx.exactByStem[targetStem] = append(idx.exactByStem[targetStem], sc)
+	}
+	if len(idx.sortedSubs) > 1 {
+		slices.SortFunc(idx.sortedSubs, func(a, b stemBufferedSidecar) int {
+			return strings.Compare(a.lowerStem, b.lowerStem)
+		})
+	}
+	return idx
+}
+
+func (idx *preindexedDirSidecars) forMediaChunk(mediaChunk []storage.FileEntry) []bufferedSidecar {
+	out := make([]bufferedSidecar, len(idx.shared), len(idx.shared)+len(mediaChunk))
+	copy(out, idx.shared)
+	if len(idx.exactByStem) == 0 && len(idx.sortedSubs) == 0 {
+		return out
+	}
+	seenStems := make(map[string]struct{}, len(mediaChunk))
+	for _, m := range mediaChunk {
+		stem := lowerStemOfRelPath(m.RelPath)
+		if _, dup := seenStems[stem]; dup {
+			continue
+		}
+		seenStems[stem] = struct{}{}
+		if matched := idx.exactByStem[stem]; len(matched) > 0 {
+			out = append(out, matched...)
+		}
+		if len(idx.sortedSubs) > 0 {
+			subs := idx.sortedSubs
+			i, _ := slices.BinarySearchFunc(subs, stem, func(e stemBufferedSidecar, target string) int {
+				return strings.Compare(e.lowerStem, target)
+			})
+			for i < len(subs) && subs[i].lowerStem == stem {
+				out = append(out, subs[i].sc)
+				i++
+			}
+			dotPrefix := stem + "."
+			if i < len(subs) && subs[i].lowerStem < dotPrefix {
+				j, _ := slices.BinarySearchFunc(subs[i:], dotPrefix, func(e stemBufferedSidecar, target string) int {
+					return strings.Compare(e.lowerStem, target)
+				})
+				i += j
+			}
+			for i < len(subs) && strings.HasPrefix(subs[i].lowerStem, dotPrefix) {
+				out = append(out, subs[i].sc)
+				i++
+			}
+		}
+	}
+	return out
+}
+
 // treeScanState coordinates directory-grouped storage traversal, bounded batch
 // reconciliation against PostgreSQL, and compact seen-ID bitmap tracking for
 // order-independent absence detection at clean full-scan EOF.
 type treeScanState struct {
-	scanner         *Scanner
-	target          LibraryTarget
-	cleanPrefix     string
-	libraryWasEmpty bool
-	canMarkMissing  bool
+	scanner           *Scanner
+	target            LibraryTarget
+	cleanPrefix       string
+	libraryWasEmpty   bool
+	libraryTrulyEmpty bool
+	canMarkMissing    bool
 	tracksJobs      bool
 	relocRepo       RelocationRepository
 	scopedRepo      ScopedAssetRepository
@@ -378,7 +471,7 @@ func (st *treeScanState) tryListParentDir(ctx context.Context, parentDir string)
 		err     error
 	)
 	switch b := st.target.Backend.(type) {
-	case dirReader:
+	case storage.DirReader:
 		entries, err = b.ReadDir(ctx, listPath)
 	case dirLister:
 		entries, err = b.ListDir(ctx, listPath)
@@ -723,10 +816,11 @@ func (st *treeScanState) flushPending(ctx context.Context) error {
 	}
 
 	if err := st.scanner.reconcileBatch(ctx, reconcilePlan{
-		target:          st.target,
-		cleanPrefix:     st.cleanPrefix,
-		libraryWasEmpty: st.libraryWasEmpty,
-		relocRepo:       st.relocRepo,
+		target:            st.target,
+		cleanPrefix:       st.cleanPrefix,
+		libraryWasEmpty:   st.libraryWasEmpty,
+		libraryTrulyEmpty: st.libraryTrulyEmpty,
+		relocRepo:         st.relocRepo,
 		scopedRepo:      st.scopedRepo,
 		changedTasks:    changedTasks,
 		unchanged:       unchanged,
@@ -798,22 +892,34 @@ func (st *treeScanState) addDirEntries(ctx context.Context, rawDir string, entri
 		}
 	}
 
+	var (
+		preindexed     preindexedDirSidecars
+		usePreindexed  = mediaCount > partSize && len(dirSidecars) > 0
+	)
+	if usePreindexed {
+		preindexed = newPreindexedDirSidecars(dirSidecars)
+	}
+
 	enqueueChunk := func(mediaChunk []storage.FileEntry) error {
 		if len(mediaChunk) == 0 {
 			return nil
+		}
+		chunkSidecars := dirSidecars
+		if usePreindexed {
+			chunkSidecars = preindexed.forMediaChunk(mediaChunk)
 		}
 		if st.pendingByDir == nil {
 			st.pendingByDir = make(map[string]*dirGroup, 16)
 		}
 		if existing := st.pendingByDir[normDir]; existing != nil {
 			existing.media = append(existing.media, mediaChunk...)
-			existing.sidecars = mergeBufferedSidecars(existing.sidecars, dirSidecars)
+			existing.sidecars = mergeBufferedSidecars(existing.sidecars, chunkSidecars)
 			existing.complete = true
 		} else {
 			dg := &dirGroup{
 				dir:      normDir,
 				media:    mediaChunk,
-				sidecars: dirSidecars,
+				sidecars: chunkSidecars,
 				complete: true,
 			}
 			st.pendingByDir[normDir] = dg
@@ -930,14 +1036,15 @@ func (st *treeScanState) addStreamEntry(ctx context.Context, entry storage.FileE
 	}
 
 	// Bound memory on huge flat directories by flushing mid-directory once
-	// pendingMedia reaches PartitionSize. Immediate trailing sidecars for the
-	// last buffered media stem (e.g. Film.nfo / Film.srt right after Film.mkv)
-	// are absorbed into the current batch before flushing.
+	// pendingMedia reaches PartitionSize. Any consecutive media or sidecar entries
+	// sharing lastMediaStem (e.g. Film.mkv + Film.mp4 + Film.nfo + Film.srt) are
+	// absorbed into the current batch before flushing so sibling formats and
+	// trailing sidecars are never split apart.
 	if st.pendingMedia >= partSize {
-		sameStemSidecar := cls != scanFileMedia &&
-			st.lastMediaDir == dir &&
-			sidecarMatchesMediaStem(cls, rel, st.lastMediaStem)
-		if !sameStemSidecar {
+		sameStem := st.lastMediaDir == dir && st.lastMediaStem != "" &&
+			((cls == scanFileMedia && lowerStemOfRelPath(rel) == st.lastMediaStem) ||
+				(cls != scanFileMedia && sidecarMatchesMediaStem(cls, rel, st.lastMediaStem)))
+		if !sameStem {
 			if err := st.flushPending(ctx); err != nil {
 				return err
 			}
@@ -1252,12 +1359,22 @@ func (s *Scanner) scanLibraryTree(
 	_, tracksJobs := s.repo.(JobSyncRepository)
 
 	libraryWasEmpty := false
+	libraryTrulyEmpty := false
 	if cleanPrefix == "" {
-		page, err := s.repo.LoadExistingAssetsPage(ctx, target.LibraryID, "", "", 1)
-		if err != nil {
-			return fmt.Errorf("ingest: load existing assets for library %d: %w", target.LibraryID, err)
+		if presenceRepo, ok := s.repo.(LibraryPresenceRepository); ok {
+			hasAny, err := presenceRepo.HasAnyAssets(ctx, target.LibraryID)
+			if err != nil {
+				return fmt.Errorf("ingest: check existing assets for library %d: %w", target.LibraryID, err)
+			}
+			libraryWasEmpty = !hasAny
+			libraryTrulyEmpty = !hasAny
+		} else {
+			page, err := s.repo.LoadExistingAssetsPage(ctx, target.LibraryID, "", "", 1)
+			if err != nil {
+				return fmt.Errorf("ingest: load existing assets for library %d: %w", target.LibraryID, err)
+			}
+			libraryWasEmpty = page.Done && len(page.Assets) == 0
 		}
-		libraryWasEmpty = page.Done && len(page.Assets) == 0
 	}
 
 	relocatedOld := sharedRelocatedOld
@@ -1270,11 +1387,12 @@ func (s *Scanner) scanLibraryTree(
 	)
 
 	state := &treeScanState{
-		scanner:         s,
-		target:          target,
-		cleanPrefix:     cleanPrefix,
-		libraryWasEmpty: libraryWasEmpty,
-		canMarkMissing:  cleanPrefix == "",
+		scanner:           s,
+		target:            target,
+		cleanPrefix:       cleanPrefix,
+		libraryWasEmpty:   libraryWasEmpty,
+		libraryTrulyEmpty: libraryTrulyEmpty,
+		canMarkMissing:    cleanPrefix == "",
 		tracksJobs:      tracksJobs,
 		relocRepo:       relocRepo,
 		scopedRepo:      scopedRepo,

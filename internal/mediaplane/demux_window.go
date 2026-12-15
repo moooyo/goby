@@ -2,7 +2,6 @@ package mediaplane
 
 import (
 	"context"
-	"errors"
 	"io"
 
 	"github.com/moooyo/goby/internal/core/media"
@@ -10,6 +9,12 @@ import (
 	"github.com/moooyo/goby/internal/platform/segcache"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
+
+// demuxWindowMuxedTargetDurationMS keeps muxed MP4 Demux-at-Edge fragments
+// tightly time-interleaved (<= 1 s per dual-track moof+mdat) so bounded
+// goby-media-worker reads never hit duration_ms on video before reading
+// corresponding audio packets.
+const demuxWindowMuxedTargetDurationMS int64 = 1_000
 
 func (s *Service) getOrEnsureTranscodedSegment(
 	ctx context.Context,
@@ -363,25 +368,26 @@ func (s *Service) streamDemuxWindow(
 				_ = pw.CloseWithError(err)
 				return
 			}
-			if includeVideo {
+			switch {
+			case includeVideo && audioPos >= 0:
+				muxBudget := budget
+				muxBudget.TargetDurationMS = demuxWindowMuxedTargetDurationMS
+				res, err := cached.index.StreamMuxedMediaSegmentWithBudget(ra, audioPos, seq, seg, policy, muxBudget, writeFrag)
+				if err != nil {
+					_ = pw.CloseWithError(err)
+					return
+				}
+				seq = res.NextSequenceNumber
+			case includeVideo:
 				res, err := cached.index.StreamVideoMediaSegmentWithBudget(ra, seq, seg, policy, budget, writeFrag)
 				if err != nil {
 					_ = pw.CloseWithError(err)
 					return
 				}
 				seq = res.NextSequenceNumber
-			}
-			if audioPos >= 0 {
-				audioTrackID := uint32(1)
-				if includeVideo {
-					audioTrackID = 2
-				}
-				res, err := cached.index.StreamAudioTrackMediaSegmentWithBudget(ra, audioPos, audioTrackID, seq, seg, policy, budget, writeFrag)
-				// An audio track can end before the video. Do not mask malformed data or I/O failures.
+			default:
+				res, err := cached.index.StreamAudioTrackMediaSegmentWithBudget(ra, audioPos, 1, seq, seg, policy, budget, writeFrag)
 				if err != nil {
-					if includeVideo && errors.Is(err, cmaf.ErrFallback{Reason: "segment_empty"}) {
-						continue
-					}
 					_ = pw.CloseWithError(err)
 					return
 				}
