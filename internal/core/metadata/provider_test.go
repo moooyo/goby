@@ -16,6 +16,7 @@ import (
 
 	"github.com/moooyo/goby/internal/kernel/metacodec"
 	"github.com/moooyo/goby/internal/platform/blob"
+	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 )
 
 func TestHTTPProviderSearchFetchAndSubtitles(t *testing.T) {
@@ -344,7 +345,9 @@ func TestTMDBProviderAdapterSearchFetchAndAutoRegister(t *testing.T) {
 		t.Fatalf("NewTMDBScraper: %v", err)
 	}
 
-	repo := NewMemoryRepository()
+	pool := pgtest.Open(t)
+	pgtest.SeedItem(t, pool, 10, 1, "movie", "Wrong Local Title")
+	repo := NewPGRepository(pool)
 	svc := NewService(repo, nil, WithScraper(tmdb))
 
 	// Auto-registered TMDBProviderAdapter
@@ -442,7 +445,9 @@ func TestServiceReidentifyFanOutAndUnlockAll(t *testing.T) {
 		mu      sync.Mutex
 		reasons []string
 	)
-	repo := NewMemoryRepository()
+	pool := pgtest.Open(t)
+	pgtest.SeedItem(t, pool, 55, 1, "movie", "Manual Title")
+	repo := NewPGRepository(pool)
 	svc := NewService(repo, nil, WithProvider(hp), WithCatalogDeltaHook(func(_ context.Context, d CatalogDeltaEvent) {
 		mu.Lock()
 		reasons = append(reasons, d.Reason)
@@ -563,7 +568,9 @@ func TestHTTPProviderSecurityBoundaries(t *testing.T) {
 		t.Fatalf("unexpected sanitized DownloadURLs: %+v", subs)
 	}
 
-	repo := NewMemoryRepository()
+	pool := pgtest.Open(t)
+	pgtest.SeedItem(t, pool, 88, 1, "movie", "Original")
+	repo := NewPGRepository(pool)
 	svc := NewService(repo, nil, WithProvider(hp))
 	if _, err := repo.Save(ctx, 88, metacodec.CanonicalMetadata{
 		Format:       metacodec.FormatTag,
@@ -628,7 +635,10 @@ func TestReidentifyItemPreservesTMDBArtworkAndRespectsArtworkLock(t *testing.T) 
 		t.Fatalf("NewTMDBScraper: %v", err)
 	}
 
-	repo := NewMemoryRepository()
+	pool := pgtest.Open(t)
+	pgtest.SeedItem(t, pool, 101, 1, "movie", "Wrong Title")
+	pgtest.SeedItem(t, pool, 102, 1, "movie", "Old Title")
+	repo := NewPGRepository(pool)
 	blobStore := blob.NewMemoryStore()
 	svc := NewService(repo, blobStore, WithScraper(tmdb))
 	ctx := context.Background()
@@ -763,7 +773,9 @@ func TestReidentifyItemHTTPProviderArtworkSafetyAndPersistence(t *testing.T) {
 		t.Fatalf("NewHTTPProvider: %v", err)
 	}
 
-	repo := NewMemoryRepository()
+	pool := pgtest.Open(t)
+	pgtest.SeedItem(t, pool, 201, 1, "movie", "Old")
+	repo := NewPGRepository(pool)
 	blobStore := blob.NewMemoryStore()
 	svc := NewService(repo, blobStore, WithProvider(hp))
 	ctx := context.Background()

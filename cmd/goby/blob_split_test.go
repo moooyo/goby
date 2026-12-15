@@ -27,6 +27,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/metacodec"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/blob"
+	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 	"github.com/moooyo/goby/internal/platform/storage"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -115,19 +116,10 @@ func TestNodeSplitBlobPersistenceRouting(t *testing.T) {
 		t.Fatalf("NewLocalCAS: %v", err)
 	}
 
-	metaRepo := metadata.NewMemoryRepository()
-	if _, err := metaRepo.Save(ctx, 101, metacodec.CanonicalMetadata{
-		Kind:        "movie",
-		Title:       "Split Blob Film",
-		ReleaseYear: 2026,
-	}, nil); err != nil {
-		t.Fatalf("seed metadata: %v", err)
-	}
-
-	catFixture := &memSubtitleCatalogFixture{
-		library:  catalog.LibraryView{ID: 1, Name: "Movies", Kind: "movie"},
-		metaRepo: metaRepo,
-		item: catalog.ItemDetail{
+	pool := pgtest.Open(t)
+	catFixture := seedPGSubtitleFixture(t, pool,
+		catalog.LibraryView{ID: 1, Name: "Movies", Kind: "movie"},
+		catalog.ItemDetail{
 			ItemSummary: catalog.ItemSummary{
 				ID:          101,
 				LibraryID:   1,
@@ -157,6 +149,14 @@ func TestNodeSplitBlobPersistenceRouting(t *testing.T) {
 				}},
 			}},
 		},
+	)
+	metaRepo := metadata.NewPGRepository(pool)
+	if _, err := metaRepo.Save(ctx, 101, metacodec.CanonicalMetadata{
+		Kind:        "movie",
+		Title:       "Split Blob Film",
+		ReleaseYear: 2026,
+	}, nil); err != nil {
+		t.Fatalf("seed metadata: %v", err)
 	}
 
 	curatorStore := &splitBlobCuratorStore{}

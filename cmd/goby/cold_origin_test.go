@@ -33,6 +33,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/probe"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/blob"
+	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
@@ -109,7 +110,7 @@ type coldOriginCatalogRepo struct {
 	mu       sync.RWMutex
 	lib      catalog.LibraryView
 	items    map[int64]*catalog.ItemDetail
-	metaRepo *metadata.MemoryRepository
+	metaRepo metadata.Repository
 }
 
 func (r *coldOriginCatalogRepo) ListLibraries(context.Context) ([]catalog.LibraryView, error) {
@@ -305,7 +306,11 @@ func TestSteadyStateZeroColdOriginAccess(t *testing.T) {
 	}))
 	defer tmdbSrv.Close()
 
-	metaRepo := metadata.NewMemoryRepository()
+	pool := pgtest.Open(t)
+	pgtest.SeedLibrary(t, pool, 1, "Movies", "movie", "/media/movies")
+	pgtest.SeedItem(t, pool, 101, 1, "movie", "Inception")
+	pgtest.SeedItem(t, pool, 102, 1, "movie", "Pending Movie")
+	metaRepo := metadata.NewPGRepository(pool)
 	if _, err := metaRepo.Save(ctx, 101, metacodec.CanonicalMetadata{
 		Kind:        "movie",
 		Title:       "Inception",

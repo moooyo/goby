@@ -17,6 +17,7 @@ import (
 
 	"github.com/moooyo/goby/internal/kernel/metacodec"
 	"github.com/moooyo/goby/internal/platform/blob"
+	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
@@ -57,8 +58,9 @@ func (m *mockScraper) Fetch(_ context.Context, req ScrapeRequest) (metacodec.Can
 
 func TestImportSidecarNFOAndArtwork(t *testing.T) {
 	ctx := context.Background()
-	repo := NewMemoryRepository()
-	repo.SetItemLibrary(101, 7)
+	pool := pgtest.Open(t)
+	pgtest.SeedItem(t, pool, 101, 7, "movie", "Inception")
+	repo := NewPGRepository(pool)
 	blobs := blob.NewMemoryStore()
 
 	var (
@@ -163,7 +165,10 @@ func TestImportSidecarNFOAndArtwork(t *testing.T) {
 
 func TestImportSidecarUsesNFOAndRejectsBadImage(t *testing.T) {
 	ctx := context.Background()
-	repo := NewMemoryRepository()
+	pool := pgtest.Open(t)
+	pgtest.SeedItem(t, pool, 201, 1, "movie", "Demo")
+	pgtest.SeedItem(t, pool, 202, 1, "movie", "Uncommitted")
+	repo := NewPGRepository(pool)
 	blobs := blob.NewMemoryStore()
 	svc := NewService(repo, blobs)
 
@@ -207,15 +212,20 @@ func TestImportSidecarUsesNFOAndRejectsBadImage(t *testing.T) {
 	if blobCount != 0 {
 		t.Fatalf("expected 0 committed blobs after invalid image rejection, got %d", blobCount)
 	}
-	if _, err := repo.Get(ctx, 202); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("expected item 202 to remain uncommitted, got err=%v", err)
+	var metaRows int
+	if err := pool.QueryRow(ctx, "SELECT COUNT(*) FROM catalog_metadata WHERE item_id = 202").Scan(&metaRows); err != nil {
+		t.Fatalf("count catalog_metadata for 202: %v", err)
+	}
+	if metaRows != 0 {
+		t.Fatalf("expected item 202 to remain uncommitted in catalog_metadata, got %d rows", metaRows)
 	}
 }
 
 func TestManualEditLocksPreservedAcrossImportsAndUnlock(t *testing.T) {
 	ctx := context.Background()
-	repo := NewMemoryRepository()
-	repo.SetItemLibrary(301, 1)
+	pool := pgtest.Open(t)
+	pgtest.SeedItem(t, pool, 301, 1, "movie", "Original")
+	repo := NewPGRepository(pool)
 	svc := NewService(repo, blob.NewMemoryStore())
 
 	// Initial import from Emby NFO.
@@ -265,7 +275,7 @@ func TestManualEditLocksPreservedAcrossImportsAndUnlock(t *testing.T) {
 	if afterNFO.Canonical.Tagline != "Updated NFO tagline" || afterNFO.Canonical.ReleaseYear != 2015 {
 		t.Fatalf("unlocked fields failed to update from NFO: %+v", afterNFO.Canonical)
 	}
-	if afterNFO.Canonical.CommunityRating != 9.1 || !slices.Equal(afterNFO.Canonical.Genres, []string{"Sci-Fi"}) {
+	if afterNFO.Canonical.CommunityRating != 9.1 || !slices.Equal(afterNFO.Canonical.Genres, []string{"sci-fi"}) {
 		t.Fatalf("unlocked rating/genres failed to update: %+v", afterNFO.Canonical)
 	}
 
@@ -294,7 +304,7 @@ func TestManualEditLocksPreservedAcrossImportsAndUnlock(t *testing.T) {
 	if afterThird.Canonical.Tagline != "Updated third tagline" || afterThird.Canonical.ReleaseYear != 2016 || afterThird.Canonical.ParentalRating != "R" {
 		t.Fatalf("unlocked fields failed to update from NFO: %+v", afterThird.Canonical)
 	}
-	if !slices.Equal(afterThird.Canonical.Studios, []string{"A24"}) || !slices.Equal(afterThird.Canonical.Genres, []string{"Mystery"}) {
+	if !slices.Equal(afterThird.Canonical.Studios, []string{"A24"}) || !slices.Equal(afterThird.Canonical.Genres, []string{"mystery"}) {
 		t.Fatalf("unlocked studios/genres failed to update from NFO: %+v", afterThird.Canonical)
 	}
 
@@ -322,8 +332,9 @@ func TestManualEditLocksPreservedAcrossImportsAndUnlock(t *testing.T) {
 
 func TestRunScraperInvalidImageRejectionAndValidPNG(t *testing.T) {
 	ctx := context.Background()
-	repo := NewMemoryRepository()
-	repo.SetItemLibrary(501, 3)
+	pool := pgtest.Open(t)
+	pgtest.SeedItem(t, pool, 501, 3, "movie", "Dune")
+	repo := NewPGRepository(pool)
 	blobs := blob.NewMemoryStore()
 
 	badScraper := &mockScraper{
@@ -415,8 +426,9 @@ func TestRunScraperInvalidImageRejectionAndValidPNG(t *testing.T) {
 
 func TestServiceConcurrentAccess(t *testing.T) {
 	ctx := context.Background()
-	repo := NewMemoryRepository()
-	repo.SetItemLibrary(701, 1)
+	pool := pgtest.Open(t)
+	pgtest.SeedItem(t, pool, 701, 1, "movie", "Concurrent Film")
+	repo := NewPGRepository(pool)
 	svc := NewService(repo, blob.NewMemoryStore())
 
 	if _, err := svc.UpdateManual(ctx, 701, metacodec.CanonicalMetadata{
@@ -529,9 +541,10 @@ func (b *statCountingBackend) Stat(ctx context.Context, relPath string) (storage
 
 func TestImportSidecarWithHintsZeroStatCalls(t *testing.T) {
 	ctx := context.Background()
-	repo := NewMemoryRepository()
-	repo.SetItemLibrary(901, 5)
-	repo.SetItemLibrary(902, 5)
+	pool := pgtest.Open(t)
+	pgtest.SeedItem(t, pool, 901, 5, "movie", "Arrival")
+	pgtest.SeedItem(t, pool, 902, 5, "movie", "Bare")
+	repo := NewPGRepository(pool)
 	blobs := blob.NewMemoryStore()
 	svc := NewService(repo, blobs)
 
@@ -583,8 +596,9 @@ func TestImportSidecarWithHintsZeroStatCalls(t *testing.T) {
 
 func TestConcurrentUpdateManualAndImportReaderPreservesLockedFields(t *testing.T) {
 	ctx := context.Background()
-	repo := NewMemoryRepository()
-	repo.SetItemLibrary(777, 1)
+	pool := pgtest.Open(t)
+	pgtest.SeedItem(t, pool, 777, 1, "movie", "Original")
+	repo := NewPGRepository(pool)
 	svc := NewService(repo, blob.NewMemoryStore())
 
 	// Seed initial metadata.
@@ -676,35 +690,17 @@ func TestPrepareEntitiesForSyncDeterministicOrder(t *testing.T) {
 	}
 }
 
-type pageSpyRepo struct {
-	*MemoryRepository
-	pageCalls     int
-	fullListCalls int
-	cursors       []int64
-}
-
-func (r *pageSpyRepo) ListByLibrary(ctx context.Context, libraryID int64) ([]StoredMetadata, error) {
-	r.fullListCalls++
-	return r.MemoryRepository.ListByLibrary(ctx, libraryID)
-}
-
-func (r *pageSpyRepo) ListByLibraryPage(ctx context.Context, libraryID, afterItemID int64, limit int) ([]StoredMetadata, error) {
-	r.pageCalls++
-	r.cursors = append(r.cursors, afterItemID)
-	return r.MemoryRepository.ListByLibraryPage(ctx, libraryID, afterItemID, limit)
-}
-
 func TestListByLibraryPageAndStreamingMultiPageExport(t *testing.T) {
 	ctx := context.Background()
-	mem := NewMemoryRepository()
-	_ = &pageSpyRepo{MemoryRepository: mem}
+	pool := pgtest.Open(t)
+	repo := NewPGRepository(pool)
 
-	// Seed 10 items in library 7 (with non-contiguous IDs) + 2 items in library 8.
+	// Seed 10 items in library 7 (with non-contiguous IDs) + 1 item in library 8.
 	const libID int64 = 7
 	itemIDs := []int64{10, 20, 30, 40, 50, 60, 70, 80, 90, 100}
 	for _, id := range itemIDs {
-		mem.SetItemLibrary(id, libID)
-		if _, err := mem.Save(ctx, id, metacodec.CanonicalMetadata{
+		pgtest.SeedItem(t, pool, id, libID, "movie", fmt.Sprintf("Film %03d", id))
+		if _, err := repo.Save(ctx, id, metacodec.CanonicalMetadata{
 			Format:      metacodec.FormatTag,
 			Version:     metacodec.FormatVersion,
 			Kind:        metacodec.KindMovie,
@@ -714,15 +710,15 @@ func TestListByLibraryPageAndStreamingMultiPageExport(t *testing.T) {
 			t.Fatalf("Save(%d): %v", id, err)
 		}
 	}
-	mem.SetItemLibrary(55, 8)
-	_, _ = mem.Save(ctx, 55, metacodec.CanonicalMetadata{Kind: metacodec.KindMovie, Title: "Other Lib"}, nil)
+	pgtest.SeedItem(t, pool, 55, 8, "movie", "Other Lib")
+	_, _ = repo.Save(ctx, 55, metacodec.CanonicalMetadata{Kind: metacodec.KindMovie, Title: "Other Lib"}, nil)
 
 	// 1. Direct ListByLibraryPage cursor iteration with limit=3 -> 4 pages (3, 3, 3, 1).
 	var collected []int64
 	var after int64
 	pages := 0
 	for {
-		page, err := mem.ListByLibraryPage(ctx, libID, after, 3)
+		page, err := repo.ListByLibraryPage(ctx, libID, after, 3)
 		if err != nil {
 			t.Fatalf("ListByLibraryPage(after=%d): %v", after, err)
 		}

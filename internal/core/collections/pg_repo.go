@@ -695,6 +695,37 @@ func replaceEntriesTx(ctx context.Context, tx pgx.Tx, collectionID int64, entrie
 	return nil
 }
 
+func buildReorderedEntries(collectionID int64, existing []Entry, orderedItemIDs []int64) ([]Entry, error) {
+	byItem := make(map[int64]Entry, len(existing))
+	for _, e := range existing {
+		byItem[e.ItemID] = e
+	}
+	for _, id := range orderedItemIDs {
+		if _, ok := byItem[id]; !ok {
+			return nil, ErrInvalidInput
+		}
+	}
+
+	placed := make(map[int64]struct{}, len(existing))
+	reordered := make([]Entry, 0, len(existing))
+	for _, id := range orderedItemIDs {
+		e := byItem[id]
+		e.CollectionID = collectionID
+		e.Position = len(reordered)
+		reordered = append(reordered, e)
+		placed[id] = struct{}{}
+	}
+	for _, e := range existing {
+		if _, ok := placed[e.ItemID]; ok {
+			continue
+		}
+		e.CollectionID = collectionID
+		e.Position = len(reordered)
+		reordered = append(reordered, e)
+	}
+	return reordered, nil
+}
+
 func mapPGError(err error) error {
 	if err == nil {
 		return nil

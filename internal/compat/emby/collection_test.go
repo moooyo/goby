@@ -14,10 +14,10 @@ import (
 
 	"github.com/moooyo/goby/internal/compat/emby"
 	"github.com/moooyo/goby/internal/core/catalog"
-	"github.com/moooyo/goby/internal/core/catalog/catalogtest"
 	"github.com/moooyo/goby/internal/core/collections"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/kernel/idcodec"
+	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 )
 
 type embyColTestEnv struct {
@@ -70,22 +70,24 @@ func setupEmbyCollectionTestEnv(t *testing.T) *embyColTestEnv {
 		t.Fatalf("create bob: %v", err)
 	}
 
-	catRepo := catalogtest.NewMemoryRepository()
-	catRepo.SetLibrary(
-		catalog.LibraryView{ID: 1, Name: "Movies", Kind: catalog.LibraryKindMovie, ItemCount: 2},
-		[]catalog.ItemSummary{
-			{ID: 1, LibraryID: 1, Kind: catalog.KindMovie, Title: "Arrival", SortTitle: "arrival", ReleaseYear: 2016},
-			{ID: 2, LibraryID: 1, Kind: catalog.KindMovie, Title: "Dune", SortTitle: "dune", ReleaseYear: 2021},
-		},
-	)
-	catRepo.SetLibrary(
-		catalog.LibraryView{ID: 2, Name: "Restricted", Kind: catalog.LibraryKindMovie, ItemCount: 1},
-		[]catalog.ItemSummary{
-			{ID: 3, LibraryID: 2, Kind: catalog.KindMovie, Title: "Top Secret", SortTitle: "top secret", ReleaseYear: 2025},
-		},
-	)
+	pool := pgtest.Open(t)
+	pgtest.SeedUser(t, pool, admin.ID, "admin", "admin")
+	pgtest.SeedUser(t, pool, alice.ID, "alice", "user")
+	pgtest.SeedUser(t, pool, bob.ID, "bob", "user")
+	pgtest.SeedLibrary(t, pool, 1, "Movies", "movie", "/media/movies")
+	pgtest.SeedLibrary(t, pool, 2, "Restricted", "movie", "/media/restricted")
+	pgtest.SeedItem(t, pool, 1, 1, "movie", "Arrival")
+	pgtest.SeedItem(t, pool, 2, 1, "movie", "Dune")
+	pgtest.SeedItem(t, pool, 3, 2, "movie", "Top Secret")
+	if _, err := pool.Exec(ctx, `
+		UPDATE catalog_items SET release_year = 2016 WHERE id = 1;
+		UPDATE catalog_items SET release_year = 2021 WHERE id = 2;
+		UPDATE catalog_items SET release_year = 2025 WHERE id = 3;`); err != nil {
+		t.Fatalf("seed release years: %v", err)
+	}
+	catRepo := catalog.NewPGRepository(pool)
 	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
-	colSvc := collections.NewService(collections.NewMemoryRepository())
+	colSvc := collections.NewService(collections.NewPGRepository(pool))
 	colSvc.SetClock(nowFn)
 
 	adapter := emby.NewAdapter(emby.Config{

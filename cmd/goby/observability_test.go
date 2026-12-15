@@ -16,14 +16,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	adminapi "github.com/moooyo/goby/internal/api/admin"
 	"github.com/moooyo/goby/internal/core/catalog"
-	"github.com/moooyo/goby/internal/core/catalog/catalogtest"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/reqid"
 	"github.com/moooyo/goby/internal/platform/obs"
+	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 )
 
 func TestObservabilityRequestIDAndTraceparent(t *testing.T) {
@@ -187,6 +189,7 @@ func TestObservabilityHTTPMetricsConcurrencyAndGrouping(t *testing.T) {
 
 type nodeTestLibAdmin struct {
 	mu   sync.Mutex
+	pool *pgxpool.Pool
 	libs map[int64]adminapi.LibrarySummary
 }
 
@@ -226,11 +229,16 @@ func (a *nodeTestLibAdmin) UpdateLibrary(_ context.Context, libraryID int64, inp
 	return lib, nil
 }
 
-func (a *nodeTestLibAdmin) DeleteLibrary(_ context.Context, libraryID int64) error {
+func (a *nodeTestLibAdmin) DeleteLibrary(ctx context.Context, libraryID int64) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if _, ok := a.libs[libraryID]; !ok {
 		return adminapi.ErrLibraryNotFound
+	}
+	if a.pool != nil {
+		if _, err := a.pool.Exec(ctx, `UPDATE libraries SET deleted_at = now() WHERE id = $1`, libraryID); err != nil {
+			return err
+		}
 	}
 	delete(a.libs, libraryID)
 	return nil
@@ -238,17 +246,18 @@ func (a *nodeTestLibAdmin) DeleteLibrary(_ context.Context, libraryID int64) err
 
 func TestNodeMetricsScrapeTokenStopPlaybackAndDeleteLibrary(t *testing.T) {
 	ctx := context.Background()
+	pool := pgtest.Open(t)
+	pgtest.SeedLibrary(t, pool, 10, "Movies", "movie", "/media/movies")
+	pgtest.SeedItem(t, pool, 1001, 10, "movie", "Arrival")
+
 	libAdmin := &nodeTestLibAdmin{
+		pool: pool,
 		libs: map[int64]adminapi.LibrarySummary{
 			10: {ID: 10, Name: "Movies", Kind: "movie", StorageURI: "/media/movies", DefaultOrderingScheme: "aired"},
 		},
 	}
 
-	catRepo := catalogtest.NewMemoryRepository()
-	catRepo.SetLibrary(
-		catalog.LibraryView{ID: 10, Name: "Movies", Kind: "movie"},
-		[]catalog.ItemSummary{{ID: 1001, LibraryID: 10, Kind: catalog.KindMovie, Title: "Arrival", SortTitle: "arrival"}},
-	)
+	catRepo := catalog.NewPGRepository(pool)
 
 	node, err := NewNode(Config{
 		NodeID:       "node-obs-1",

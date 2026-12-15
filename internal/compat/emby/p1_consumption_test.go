@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/core/catalog"
-	"github.com/moooyo/goby/internal/core/catalog/catalogtest"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/idcodec"
@@ -174,8 +173,8 @@ func TestEmbyP1ConsumptionGapsAndMaxActiveSessions(t *testing.T) {
 		AddedAtUnix: now.UnixMilli(),
 	}
 
-	baseRepo := &testCatalogRepo{
-		shards: map[int64]catalogtest.LibraryData{
+	baseRepo := (&testCatalogRepo{
+		shards: map[int64]testLibraryData{
 			1: {
 				Library: catalog.LibraryView{ID: 1, Name: "Movies", Kind: catalog.LibraryKindMovie, ItemCount: 1},
 				Items:   []catalog.ItemSummary{movieSum},
@@ -215,7 +214,7 @@ func TestEmbyP1ConsumptionGapsAndMaxActiveSessions(t *testing.T) {
 				}},
 			},
 		},
-	}
+	}).initPG(t)
 	catRepo := &p1EntityCatalogRepo{
 		testCatalogRepo: baseRepo,
 		entities: map[int64]catalog.EntitySummary{

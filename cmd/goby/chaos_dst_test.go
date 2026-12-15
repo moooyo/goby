@@ -17,8 +17,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/moooyo/goby/internal/core/catalog"
-	"github.com/moooyo/goby/internal/core/catalog/catalogtest"
 	"github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/jobs"
@@ -27,6 +29,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
+	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 	"github.com/moooyo/goby/internal/platform/storage"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -524,13 +527,127 @@ func buildChaosLibraryData(libID int64, variant int) (catalog.LibraryView, []cat
 	}, items
 }
 
+type pgChaosCatalogRepo struct {
+	*pgTestCatalogFallback
+	writeMu sync.Mutex
+}
+
+func newPGChaosCatalogRepo(pool *pgxpool.Pool) *pgChaosCatalogRepo {
+	return &pgChaosCatalogRepo{pgTestCatalogFallback: newPGTestCatalogFallback(pool)}
+}
+
+func (r *pgChaosCatalogRepo) SetLibrary(ctx context.Context, lib catalog.LibraryView, items []catalog.ItemSummary) error {
+	r.writeMu.Lock()
+	defer r.writeMu.Unlock()
+
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	kind := string(lib.Kind)
+	if kind == "" {
+		kind = "mixed"
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO libraries (id, name, kind, storage_uri)
+		VALUES ($1, $2, $3, $4)
+		ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, kind = EXCLUDED.kind`,
+		lib.ID, lib.Name, kind, fmt.Sprintf("/media/chaos-%d", lib.ID),
+	); err != nil {
+		return err
+	}
+
+	var b pgx.Batch
+	counts := make(map[string]int)
+	for _, it := range items {
+		k := string(it.Kind)
+		counts[k]++
+		addedAt := time.UnixMilli(it.AddedAtUnix).UTC()
+		if it.AddedAtUnix <= 0 {
+			addedAt = time.Now().UTC()
+		}
+		b.Queue(`
+			INSERT INTO catalog_items (id, library_id, kind, title, sort_title, release_year, added_at)
+			VALUES ($1, $2, $3, $4, $5, NULLIF($6::smallint, 0), $7)
+			ON CONFLICT (id) DO UPDATE SET
+				title = EXCLUDED.title,
+				sort_title = EXCLUDED.sort_title,
+				release_year = EXCLUDED.release_year,
+				added_at = EXCLUDED.added_at`,
+			it.ID, lib.ID, k, it.Title, it.SortTitle, it.ReleaseYear, addedAt,
+		)
+	}
+	br := tx.SendBatch(ctx, &b)
+	for i := 0; i < b.Len(); i++ {
+		if _, err := br.Exec(); err != nil {
+			_ = br.Close()
+			return err
+		}
+	}
+	if err := br.Close(); err != nil {
+		return err
+	}
+
+	var ob pgx.Batch
+	for _, it := range items {
+		if it.SeriesID == 0 && it.ParentID == 0 && it.GroupNum == 0 && it.ItemNum == 0 {
+			continue
+		}
+		var parentID, seriesID *int64
+		if it.ParentID > 0 {
+			v := it.ParentID
+			parentID = &v
+		}
+		if it.SeriesID > 0 {
+			v := it.SeriesID
+			seriesID = &v
+		}
+		ob.Queue(`
+			INSERT INTO catalog_orderings (item_id, scheme, parent_id, series_id, group_num, item_num)
+			VALUES ($1, 'aired', $2, $3, $4, $5)
+			ON CONFLICT (item_id, scheme) DO UPDATE SET
+				parent_id = EXCLUDED.parent_id,
+				series_id = EXCLUDED.series_id,
+				group_num = EXCLUDED.group_num,
+				item_num = EXCLUDED.item_num`,
+			it.ID, parentID, seriesID, it.GroupNum, it.ItemNum,
+		)
+	}
+	for k, c := range counts {
+		ob.Queue(`
+			INSERT INTO library_item_counts (library_id, kind, item_count)
+			VALUES ($1, $2, $3)
+			ON CONFLICT (library_id, kind) DO UPDATE SET item_count = EXCLUDED.item_count`,
+			lib.ID, k, c,
+		)
+	}
+	obr := tx.SendBatch(ctx, &ob)
+	for i := 0; i < ob.Len(); i++ {
+		if _, err := obr.Exec(); err != nil {
+			_ = obr.Close()
+			return err
+		}
+	}
+	if err := obr.Close(); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	r.PGRepository.InvalidateHomeLatest(lib.ID)
+	return nil
+}
+
 func TestChaosDST_CatalogConcurrentMutationsEvictionAndHeartbeats(t *testing.T) {
 	rng := newChaosRNG(t, 0x04)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	repo := catalogtest.NewMemoryRepository()
+	pool := pgtest.Open(t)
+	repo := newPGChaosCatalogRepo(pool)
 	idx := catalog.NewIndex(catalog.IndexConfig{
 		MaxMemoryBytes: catalog.DefaultMaxMemoryBytes,
 		MaxCachedUsers: 16,
@@ -545,7 +662,9 @@ func TestChaosDST_CatalogConcurrentMutationsEvictionAndHeartbeats(t *testing.T) 
 	const numLibs = 6
 	for libID := int64(1); libID <= numLibs; libID++ {
 		lib, items := buildChaosLibraryData(libID, 0)
-		repo.SetLibrary(lib, items)
+		if err := repo.SetLibrary(ctx, lib, items); err != nil {
+			t.Fatalf("seed chaos library %d: %v", libID, err)
+		}
 	}
 	if err := svc.RefreshAll(ctx); err != nil {
 		t.Fatalf("RefreshAll: %v", err)
@@ -574,7 +693,7 @@ func TestChaosDST_CatalogConcurrentMutationsEvictionAndHeartbeats(t *testing.T) 
 				switch workerID % 4 {
 				case 0:
 					lib, items := buildChaosLibraryData(libID, op+1)
-					repo.SetLibrary(lib, items)
+					_ = repo.SetLibrary(ctx, lib, items)
 					_ = svc.RefreshLibrary(ctx, libID)
 
 				case 1:

@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/core/catalog"
-	"github.com/moooyo/goby/internal/core/catalog/catalogtest"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/cmaf/cmaftest"
@@ -227,10 +226,10 @@ func TestEmbySubtitleOnTheFlyMKVFallbackWhenBlobKeyEmpty(t *testing.T) {
 	}
 
 	summary := catalog.ItemSummary{ID: 901, LibraryID: 1, Kind: "movie", Title: "Sub Test"}
-	catRepo := &testCatalogRepo{
-		shards: map[int64]catalogtest.LibraryData{
+	catRepo := (&testCatalogRepo{
+		shards: map[int64]testLibraryData{
 			1: {
-				Library: catalog.LibraryView{ID: 1, Name: "Movies", Kind: "movies"},
+				Library: catalog.LibraryView{ID: 1, Name: "Movies", Kind: "movie"},
 				Items:   []catalog.ItemSummary{summary},
 			},
 		},
@@ -253,7 +252,7 @@ func TestEmbySubtitleOnTheFlyMKVFallbackWhenBlobKeyEmpty(t *testing.T) {
 				}},
 			},
 		},
-	}
+	}).initPG(t)
 	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
 	if err := catSvc.RefreshAll(ctx); err != nil {
 		t.Fatalf("RefreshAll: %v", err)
