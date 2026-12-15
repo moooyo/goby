@@ -4,6 +4,7 @@ import type {
   AdminUser,
   HealthResponse,
   InitializeSetupResponse,
+  LibrarySummary,
   LoginResponse,
 } from './api/adminClient';
 import gobyIcon from './assets/goby.svg';
@@ -68,6 +69,8 @@ export function App() {
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [activeStreamCount, setActiveStreamCount] = useState(0);
   const [healthIssueCount, setHealthIssueCount] = useState(0);
+  const [activeJobCount, setActiveJobCount] = useState(0);
+  const [paletteLibraries, setPaletteLibraries] = useState<LibrarySummary[]>([]);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -180,7 +183,13 @@ export function App() {
     setSetupState('ready');
     setUser(session.user);
     setAuthNotice(null);
-    const target = parseAdminRoute(window.location.hash);
+    const initializedWithLibrary =
+      'library' in session && session.library !== undefined && session.library !== null;
+    const rawHash = window.location.hash;
+    const target: AdminRoute =
+      initializedWithLibrary && (!rawHash || rawHash === '#' || rawHash === '#/')
+        ? { section: 'libraries' }
+        : parseAdminRoute(rawHash);
     setRoute(target);
     const canonicalHash = formatAdminHash(target.section, {
       itemId: target.itemId,
@@ -350,17 +359,62 @@ export function App() {
     };
   }, [client, user, diagnosticsTick]);
 
+  useEffect(() => {
+    if (!user || !client.hasSession()) {
+      setActiveJobCount(0);
+      setPaletteLibraries([]);
+      return;
+    }
+    let cancelled = false;
+    Promise.all([
+      client.listLibraries().catch(() => null),
+      client.listJobs({ limit: 30 }).catch(() => null),
+    ]).then(([libsRes, jobsRes]) => {
+      if (cancelled) return;
+      if (libsRes) {
+        setPaletteLibraries(libsRes.libraries ?? []);
+      }
+      if (jobsRes) {
+        const runningOrQueued = (jobsRes.jobs ?? []).filter(
+          (j) => j.state === 'running' || j.state === 'queued',
+        ).length;
+        setActiveJobCount(runningOrQueued);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [client, user, librariesTick]);
+
   const handleExecuteCommand = useCallback(
     (action: CommandAction) => {
       if (action.kind === 'section') {
         handleSelectSection(action.section);
       } else if (action.kind === 'diagnostics') {
         handleNavigateToDiagnostics(action.category);
+      } else if (action.kind === 'metadata_item') {
+        handleNavigateToMetadata(action.itemId);
+      } else if (action.kind === 'open_failed_jobs') {
+        handleSelectSection('libraries');
+      } else if (action.kind === 'scan_library') {
+        handleSelectSection('libraries');
+        void client
+          .enqueueLibraryScan(action.libraryId, { force: false })
+          .then(() => {
+            setLibrariesTick((v) => v + 1);
+          })
+          .catch(() => undefined);
       } else if (action.kind === 'toggle_theme') {
         handleToggleTheme();
       }
     },
-    [handleSelectSection, handleNavigateToDiagnostics, handleToggleTheme],
+    [
+      client,
+      handleSelectSection,
+      handleNavigateToDiagnostics,
+      handleNavigateToMetadata,
+      handleToggleTheme,
+    ],
   );
 
   if (!user || !client.hasSession()) {
@@ -442,7 +496,11 @@ export function App() {
         section={section}
         onSelectSection={handleSelectSection}
         onOpenCommandPalette={() => setCommandPaletteOpen(true)}
-        badges={{ activeStreams: activeStreamCount, healthIssues: healthIssueCount }}
+        badges={{
+          activeStreams: activeStreamCount,
+          healthIssues: healthIssueCount,
+          activeJobs: activeJobCount,
+        }}
         user={user}
         health={health}
         realtimeStatus={realtimeStatus}
@@ -453,6 +511,8 @@ export function App() {
         <CommandPalette
           open={commandPaletteOpen}
           theme={theme}
+          client={client}
+          libraries={paletteLibraries}
           onClose={() => setCommandPaletteOpen(false)}
           onExecute={handleExecuteCommand}
         />
@@ -462,6 +522,7 @@ export function App() {
             realtimeTick={overviewTick}
             realtimeStatus={realtimeStatus}
             onHealthUpdate={setHealth}
+            onOpenSection={handleSelectSection}
             onOpenDiagnostics={handleNavigateToDiagnostics}
             onUnauthorized={handleUnauthorized}
           />
