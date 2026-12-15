@@ -605,7 +605,6 @@ func (r *pgChaosCatalogRepo) SetLibrary(ctx context.Context, lib catalog.Library
 	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
-	r.PGRepository.InvalidateHomeLatest(lib.ID)
 	return nil
 }
 
@@ -617,16 +616,12 @@ func TestChaosDST_CatalogConcurrentMutationsEvictionAndHeartbeats(t *testing.T) 
 
 	pool := pgtest.Open(t)
 	repo := newPGChaosCatalogRepo(pool)
-	idx := catalog.NewIndex(catalog.IndexConfig{
-		MaxMemoryBytes: catalog.DefaultMaxMemoryBytes,
-		MaxCachedUsers: 16,
-	})
-	svc := catalog.NewService(idx, repo)
+	svc := catalog.NewService(repo)
 	psSvc := playstate.NewService(playstate.NewPGStore(pool), playstate.Config{
 		NodeID:         "chaos-node",
 		MaxCachedUsers: 16,
 	})
-	svc.SetPlaystateOverlay(newPlaystateOverlayAdapter(psSvc))
+	svc.SetPlaystateOverlay(psSvc.LiveOverlay())
 
 	const numLibs = 6
 	for libID := int64(1); libID <= numLibs; libID++ {
@@ -729,7 +724,7 @@ func TestChaosDST_CatalogConcurrentMutationsEvictionAndHeartbeats(t *testing.T) 
 	}
 
 	// Invariant: bounded 64-shard user overlay LRU (MaxCachedUsers=16).
-	afterStats := idx.Stats()
+	afterStats := svc.Stats()
 	if afterStats.CachedUsers > 16 {
 		t.Fatalf("user overlay LRU exceeded MaxCachedUsers=16: got %d", afterStats.CachedUsers)
 	}

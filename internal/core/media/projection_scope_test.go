@@ -16,14 +16,14 @@ func (r *scopedHomeRepo) ListLibraries(context.Context) ([]catalog.LibraryView, 
 	return []catalog.LibraryView{{ID: 1}, {ID: 2}}, nil
 }
 
-func (r *scopedHomeRepo) QueryHomeFallback(_ context.Context, _ catalog.UserAccess, _ []int64, _ int) ([]catalog.ItemSummary, []catalog.ItemSummary, []catalog.ItemSummary, error) {
+func (r *scopedHomeRepo) QueryHome(_ context.Context, _ catalog.UserAccess, _ []int64, _ int) ([]catalog.ItemSummary, []catalog.ItemSummary, []catalog.ItemSummary, error) {
 	r.loads++
 	return nil, nil, nil, nil
 }
 
 func TestProjectionOnlyInvalidatesAffectedHomes(t *testing.T) {
 	repo := &scopedHomeRepo{}
-	s := catalog.NewService(nil, repo)
+	s := catalog.NewService(repo)
 	notify := 0
 	cfg := CatalogSyncConfig{Catalog: s, OnProjected: func(catalog.CatalogProjectionBatch) { notify++ }}
 	read := func(want int) {
@@ -58,7 +58,7 @@ func TestProjectionOnlyInvalidatesAffectedHomes(t *testing.T) {
 }
 
 func BenchmarkProjectionItemBurst(b *testing.B) {
-	cfg := CatalogSyncConfig{Catalog: catalog.NewService(nil, &scopedHomeRepo{})}
+	cfg := CatalogSyncConfig{Catalog: catalog.NewService(&scopedHomeRepo{})}
 	ids := make([]int64, 4096)
 	for i := range ids {
 		ids[i] = int64(i + 1)

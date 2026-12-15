@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/moooyo/goby/internal/kernel/playstateoverlay"
 	"github.com/moooyo/goby/internal/kernel/singleflight"
 )
 
@@ -17,65 +18,107 @@ import (
 type Repository interface {
 	ListLibraries(ctx context.Context) ([]LibraryView, error)
 	GetItemDetail(ctx context.Context, itemID int64) (*ItemDetail, error)
-}
-
-// GridFallbackRepository is an optional extension of Repository that serves
-// deterministic BrowseLibrary and multi-facet QueryLongTail catalog grids
-// directly from persistence (implemented by production *PGRepository and
-// in-memory unit-test doubles).
-type GridFallbackRepository interface {
+	GetItemDetails(ctx context.Context, itemIDs []int64) (map[int64]ItemDetail, error)
+	LoadUserItemStates(ctx context.Context, userID int64, itemIDs []int64) (map[int64]UserItemSummary, error)
+	CountItemsByKind(ctx context.Context, access UserAccess, libraryIDs []int64) (map[ItemKind]int, error)
+	SupportsLongTail() bool
 	QueryLongTail(ctx context.Context, access UserAccess, filter LongTailFilter) ([]ItemSummary, int, error)
-	QueryLibraryFallback(ctx context.Context, access UserAccess, libraryID int64, kind ItemKind, sortBy SortField, desc bool, offset, limit int) ([]ItemSummary, int, error)
+	QueryLibrary(ctx context.Context, access UserAccess, libraryID int64, kind ItemKind, sortBy SortField, desc bool, offset, limit int) ([]ItemSummary, int, error)
+	QueryHome(ctx context.Context, access UserAccess, libraryIDs []int64, limit int) (resume []ItemSummary, nextUp []ItemSummary, latest []ItemSummary, err error)
+	QueryHomeResume(ctx context.Context, access UserAccess, libraryIDs []int64, limit int) ([]ItemSummary, error)
+	QueryHomeNextUp(ctx context.Context, access UserAccess, libraryIDs []int64, limit int) ([]ItemSummary, error)
+	QueryHomeLatest(ctx context.Context, access UserAccess, libraryIDs []int64, limit int) ([]ItemSummary, error)
+	QuerySeriesDrillDown(ctx context.Context, access UserAccess, seriesID, seasonID int64) ([]ItemSummary, error)
+	QueryAlbumDrillDown(ctx context.Context, access UserAccess, albumID int64) ([]ItemSummary, error)
+	QueryItemSummary(ctx context.Context, access UserAccess, itemID int64) (ItemSummary, error)
 }
 
-// HomeFallbackRepository is an optional extension of Repository that serves Home
-// sections (Resume, NextUp, Latest) directly from persistence.
-type HomeFallbackRepository interface {
-	QueryHomeFallback(ctx context.Context, access UserAccess, libraryIDs []int64, limit int) (resume []ItemSummary, nextUp []ItemSummary, latest []ItemSummary, err error)
-}
-
-// SearchFallbackRepository is an optional extension of Repository that executes
-// search directly against persistence.
+// SearchFallbackRepository is a test-only optional capability for in-memory
+// unit-test repositories executing search without spawning Tantivy. Production
+// *PGRepository deliberately does not implement this interface.
 type SearchFallbackRepository interface {
 	QuerySearchFallback(ctx context.Context, access UserAccess, libraryIDs []int64, query string, kinds []ItemKind, limit int) ([]ItemSummary, error)
 }
 
-// DrillDownFallbackRepository is an optional extension of Repository that serves
-// SeriesDrillDown and GetItemSummary directly from persistence.
-type DrillDownFallbackRepository interface {
-	QuerySeriesDrillDownFallback(ctx context.Context, access UserAccess, seriesID, seasonID int64) ([]ItemSummary, error)
-	QueryItemSummaryFallback(ctx context.Context, access UserAccess, itemID int64) (ItemSummary, error)
+// UnimplementedRepository provides default no-op implementations of Repository
+// methods for minimal test doubles.
+type UnimplementedRepository struct{}
+
+var _ Repository = UnimplementedRepository{}
+
+func (UnimplementedRepository) ListLibraries(context.Context) ([]LibraryView, error) {
+	return nil, nil
 }
 
-// AlbumDrillDownFallbackRepository is an optional extension of Repository that
-// serves AlbumDrillDown directly from persistence.
-type AlbumDrillDownFallbackRepository interface {
-	QueryAlbumDrillDownFallback(ctx context.Context, access UserAccess, albumID int64) ([]ItemSummary, error)
+func (UnimplementedRepository) GetItemDetail(context.Context, int64) (*ItemDetail, error) {
+	return nil, ErrNotFound
 }
 
-// BatchDetailRepository is an optional extension of Repository that hydrates
-// multiple ItemDetail records in a single pipelined database round-trip.
-type BatchDetailRepository interface {
-	GetItemDetails(ctx context.Context, itemIDs []int64) (map[int64]ItemDetail, error)
+func (UnimplementedRepository) GetItemDetails(context.Context, []int64) (map[int64]ItemDetail, error) {
+	return nil, nil
 }
 
-// LongTailCapableRepository is an optional extension of Repository indicating
-// that QueryLongTail executes full multi-facet filtering against persistence.
-type LongTailCapableRepository interface {
-	SupportsLongTail() bool
+func (UnimplementedRepository) LoadUserItemStates(context.Context, int64, []int64) (map[int64]UserItemSummary, error) {
+	return nil, nil
+}
+
+func (UnimplementedRepository) CountItemsByKind(context.Context, UserAccess, []int64) (map[ItemKind]int, error) {
+	return nil, nil
+}
+
+func (UnimplementedRepository) SupportsLongTail() bool {
+	return false
+}
+
+func (UnimplementedRepository) QueryLongTail(context.Context, UserAccess, LongTailFilter) ([]ItemSummary, int, error) {
+	return nil, 0, ErrNotFound
+}
+
+func (UnimplementedRepository) QueryLibrary(context.Context, UserAccess, int64, ItemKind, SortField, bool, int, int) ([]ItemSummary, int, error) {
+	return nil, 0, ErrNotFound
+}
+
+func (UnimplementedRepository) QueryHome(context.Context, UserAccess, []int64, int) ([]ItemSummary, []ItemSummary, []ItemSummary, error) {
+	return nil, nil, nil, nil
+}
+
+func (UnimplementedRepository) QueryHomeResume(context.Context, UserAccess, []int64, int) ([]ItemSummary, error) {
+	return nil, nil
+}
+
+func (UnimplementedRepository) QueryHomeNextUp(context.Context, UserAccess, []int64, int) ([]ItemSummary, error) {
+	return nil, nil
+}
+
+func (UnimplementedRepository) QueryHomeLatest(context.Context, UserAccess, []int64, int) ([]ItemSummary, error) {
+	return nil, nil
+}
+
+func (UnimplementedRepository) QuerySeriesDrillDown(context.Context, UserAccess, int64, int64) ([]ItemSummary, error) {
+	return nil, ErrNotFound
+}
+
+func (UnimplementedRepository) QueryAlbumDrillDown(context.Context, UserAccess, int64) ([]ItemSummary, error) {
+	return nil, ErrNotFound
+}
+
+func (UnimplementedRepository) QueryItemSummary(context.Context, UserAccess, int64) (ItemSummary, error) {
+	return ItemSummary{}, ErrNotFound
 }
 
 // Service serves protocol-neutral catalog queries directly against the backing
-// Repository (PostgreSQL 17 in production) while keeping DetailCache for hot
-// ItemDetail reads, HomeCache for Home/Resume/NextUp shelves, and delegating
-// Read-Your-Writes playstate overlays to the attached LivePlaystateOverlay.
+// Repository (PostgreSQL 17 in production) while owning DetailCache for hot
+// ItemDetail reads, HomeCache as the single generation-fenced Home shelf cache,
+// and delegating Read-Your-Writes playstate overlays to playstateoverlay.Reader.
 type Service struct {
-	index        *Index
 	repo         Repository
 	detailCache  *detailCache
 	homeCache    *userHomeCache
 	notifier     CatalogNotifier
 	searchEngine SearchEngine
+
+	overlay    atomic.Pointer[overlayHolder]
+	fallbackMu sync.Mutex
 
 	globalCatalogGen  atomic.Uint64
 	allLibsCatalogGen atomic.Uint64
@@ -95,6 +138,19 @@ type Service struct {
 	batchDetailFlight *singleflight.Group[string, map[int64]*ItemDetail]
 }
 
+// NewService creates a catalog Service backed by repo.
+func NewService(repo Repository) *Service {
+	return &Service{
+		repo:              repo,
+		detailCache:       newDetailCache(defaultDetailCacheCap),
+		homeCache:         newUserHomeCache(defaultHomeCacheCap),
+		homeFlight:        singleflight.New[homeFlightKey, HomeResult](singleflightLoadTimeout),
+		sectionFlight:     singleflight.New[homeFlightKey, []ItemSummary](singleflightLoadTimeout),
+		detailFlight:      singleflight.New[int64, *ItemDetail](singleflightLoadTimeout),
+		batchDetailFlight: singleflight.New[string, map[int64]*ItemDetail](singleflightLoadTimeout),
+	}
+}
+
 // SetCatalogNotifier attaches a direct in-process CatalogNotifier invoked after
 // identity-graph or edition mutations commit.
 func (s *Service) SetCatalogNotifier(n CatalogNotifier) {
@@ -103,12 +159,49 @@ func (s *Service) SetCatalogNotifier(n CatalogNotifier) {
 	}
 }
 
-// SetPlaystateOverlay attaches the authoritative LivePlaystateOverlay (owned by
-// playstate.Service in production) for zero-allocation Read-Your-Writes queries.
-func (s *Service) SetPlaystateOverlay(overlay LivePlaystateOverlay) {
-	if s != nil && s.index != nil {
-		s.index.SetPlaystateOverlay(overlay)
+// SetPlaystateOverlay attaches the authoritative playstateoverlay.Reader (owned
+// by playstate.Service in production) for zero-allocation Read-Your-Writes queries.
+func (s *Service) SetPlaystateOverlay(overlay playstateoverlay.Reader) {
+	if s == nil {
+		return
 	}
+	if overlay == nil {
+		s.overlay.Store(nil)
+		return
+	}
+	s.overlay.Store(&overlayHolder{ov: overlay})
+}
+
+func (s *Service) playstateOverlay() playstateoverlay.Reader {
+	if s == nil {
+		return nil
+	}
+	if h := s.overlay.Load(); h != nil {
+		return h.ov
+	}
+	return nil
+}
+
+func (s *Service) ensureStandaloneOverlay() *standaloneOverlay {
+	if h := s.overlay.Load(); h != nil {
+		if so, ok := h.ov.(*standaloneOverlay); ok {
+			return so
+		}
+		return nil
+	}
+	s.fallbackMu.Lock()
+	defer s.fallbackMu.Unlock()
+	if h := s.overlay.Load(); h != nil {
+		if so, ok := h.ov.(*standaloneOverlay); ok {
+			return so
+		}
+		return nil
+	}
+	so := &standaloneOverlay{
+		users: make(map[int64]map[int64]playstateoverlay.Entry),
+	}
+	s.overlay.Store(&overlayHolder{ov: so})
+	return so
 }
 
 // BumpUserPlaystateGen advances userID's playstate cache-fencing generation so
@@ -121,24 +214,6 @@ func (s *Service) BumpUserPlaystateGen(userID int64) {
 func (s *Service) notifyCatalogChanged(ctx context.Context, delta CatalogDelta) {
 	if s != nil && s.notifier != nil {
 		s.notifier.NotifyCatalogChanged(ctx, delta)
-	}
-}
-
-// NewService creates a catalog Service backed by idx and repo, sharing idx's
-// detailCache.
-func NewService(idx *Index, repo Repository) *Service {
-	if idx == nil {
-		idx = NewIndex(DefaultIndexConfig())
-	}
-	return &Service{
-		index:             idx,
-		repo:              repo,
-		detailCache:       idx.detailCache,
-		homeCache:         newUserHomeCache(defaultHomeCacheCap),
-		homeFlight:        singleflight.New[homeFlightKey, HomeResult](singleflightLoadTimeout),
-		sectionFlight:     singleflight.New[homeFlightKey, []ItemSummary](singleflightLoadTimeout),
-		detailFlight:      singleflight.New[int64, *ItemDetail](singleflightLoadTimeout),
-		batchDetailFlight: singleflight.New[string, map[int64]*ItemDetail](singleflightLoadTimeout),
 	}
 }
 
@@ -198,11 +273,7 @@ func (s *Service) currentPlaystateGen(userID int64) uint64 {
 		return 0
 	}
 	slot := uint64(userID) & (playstateGenBuckets - 1)
-	gen := s.userPlaystateGen[slot].Load() + s.playstateAllGen.Load()
-	if s.index != nil {
-		gen += s.index.userInvalidGen[slot].Load() + s.index.userInvalidAllGen.Load()
-	}
-	return gen
+	return s.userPlaystateGen[slot].Load() + s.playstateAllGen.Load()
 }
 
 // InvalidateDetail evicts a single item's cached ItemDetail on catalog delta events.
@@ -233,8 +304,8 @@ func (s *Service) InvalidateUser(userID int64) {
 	if s == nil {
 		return
 	}
-	if s.index != nil {
-		s.index.InvalidateUser(userID)
+	if ov := s.playstateOverlay(); ov != nil {
+		ov.InvalidateUserOverlay(userID)
 	}
 	s.bumpUserPlaystateGen(userID)
 }
@@ -244,23 +315,26 @@ func (s *Service) InvalidateAllUsers() {
 	if s == nil {
 		return
 	}
-	if s.index != nil {
-		s.index.InvalidateAllUsers()
+	if ov := s.playstateOverlay(); ov != nil {
+		ov.InvalidateAllUserOverlays()
 	}
 	s.bumpAllPlaystateGen()
 }
 
-// Index returns the underlying Index.
-func (s *Service) Index() *Index {
-	return s.index
-}
-
-// Stats returns live operational metrics from Index and DetailCache.
-func (s *Service) Stats() IndexStats {
-	if s == nil || s.index == nil {
-		return IndexStats{}
+// Stats returns live operational metrics for the attached playstate overlay and DetailCache.
+func (s *Service) Stats() ServiceStats {
+	var st ServiceStats
+	if s == nil {
+		return st
 	}
-	return s.index.Stats()
+	if ov := s.playstateOverlay(); ov != nil {
+		st.CachedUsers, st.UserStateBytes = ov.OverlayStats()
+	}
+	if s.detailCache != nil {
+		st.DetailCacheBytes = s.detailCache.EstimatedBytes()
+	}
+	st.TotalMemoryBytes = st.UserStateBytes + st.DetailCacheBytes
+	return st
 }
 
 func (s *Service) refreshCachedLibraries(ctx context.Context) ([]LibraryView, error) {
@@ -331,9 +405,6 @@ func (s *Service) invalidateNavigation() {
 }
 
 func (s *Service) RefreshAll(ctx context.Context) error {
-	if repo, ok := s.repo.(interface{ resetHomeLatest() }); ok {
-		repo.resetHomeLatest()
-	}
 	s.invalidateNavigation()
 	if s.detailCache != nil {
 		s.detailCache.InvalidateAll()
@@ -344,9 +415,6 @@ func (s *Service) RefreshAll(ctx context.Context) error {
 }
 
 func (s *Service) RefreshLibrary(ctx context.Context, libraryID int64) error {
-	if repo, ok := s.repo.(interface{ InvalidateHomeLatest(int64) }); ok {
-		repo.InvalidateHomeLatest(libraryID)
-	}
 	s.invalidateNavigation()
 	s.InvalidateLibraryDetails(libraryID)
 	if s.repo == nil {
@@ -361,9 +429,6 @@ func (s *Service) RefreshLibrary(ctx context.Context, libraryID int64) error {
 func (s *Service) RemoveLibrary(libraryID int64) {
 	if s == nil {
 		return
-	}
-	if repo, ok := s.repo.(interface{ InvalidateHomeLatest(int64) }); ok {
-		repo.InvalidateHomeLatest(libraryID)
 	}
 	s.libsMu.Lock()
 	s.libsEpoch++
@@ -386,9 +451,6 @@ func (s *Service) RemoveLibrary(libraryID int64) {
 // RefreshItems invalidates cached ItemDetails for itemIDs and advances the
 // library catalog generation so cached Home views refresh on the next read.
 func (s *Service) RefreshItems(_ context.Context, libraryID int64, groups ...[]int64) error {
-	if repo, ok := s.repo.(interface{ InvalidateHomeLatest(int64) }); ok {
-		repo.InvalidateHomeLatest(libraryID)
-	}
 	if s.detailCache != nil {
 		for _, ids := range groups {
 			s.detailCache.invalidateItems(ids)
@@ -398,58 +460,80 @@ func (s *Service) RefreshItems(_ context.Context, libraryID int64, groups ...[]i
 	return nil
 }
 
-// ApplyPlaystate synchronously writes a playstate transition into the write-through
-// overlay for instant Read-Your-Writes across all catalog reads.
+// ApplyPlaystate synchronously writes a playstate transition into the standalone
+// fallback overlay (when no external playstateoverlay.Reader is attached) and
+// advances userID's playstate generation for HomeCache fencing.
 func (s *Service) ApplyPlaystate(userID, itemID int64, state UserItemSummary) {
-	s.index.ApplyUserStateDelta(userID, itemID, state)
+	if s == nil || userID == 0 || itemID <= 0 {
+		return
+	}
+	if so := s.ensureStandaloneOverlay(); so != nil {
+		so.applyState(userID, itemID, state)
+	}
 	s.bumpUserPlaystateGen(userID)
 }
 
 // ApplyProgressDelta synchronously merges an incremental playback position update
-// into the write-through overlay without overwriting Watched, Favorite, or PlayCount.
+// into the standalone fallback overlay (when no external playstateoverlay.Reader
+// is attached) without overwriting Watched, Favorite, or PlayCount.
 func (s *Service) ApplyProgressDelta(userID, itemID, positionMS, lastPlayedUnix int64) {
-	s.index.ApplyProgressDelta(userID, itemID, positionMS, lastPlayedUnix)
+	if s == nil || userID == 0 || itemID <= 0 {
+		return
+	}
+	if so := s.ensureStandaloneOverlay(); so != nil {
+		so.applyProgress(userID, itemID, positionMS, lastPlayedUnix)
+	}
 	s.bumpUserPlaystateGen(userID)
 }
 
-func (s *Service) overlayWriteThroughList(userID int64, items []ItemSummary) {
-	if userID == 0 || len(items) == 0 || s == nil || s.index == nil {
-		return
+func (s *Service) getWriteThroughDeltas(userID int64) map[int64]playstateoverlay.Entry {
+	if s == nil || userID == 0 {
+		return nil
 	}
-	if ov := s.index.playstateOverlay(); ov != nil {
-		ov.OverlayItems(userID, items)
+	if ov := s.playstateOverlay(); ov != nil {
+		return ov.RecentUserDeltas(userID)
 	}
+	return nil
 }
 
-func (s *Service) overlayWriteThroughItem(userID int64, it *ItemSummary) {
-	if it == nil || userID == 0 || s == nil || s.index == nil {
+func (s *Service) overlayWriteThroughList(userID int64, items []ItemSummary) {
+	if userID == 0 || len(items) == 0 || s == nil {
 		return
 	}
-	ov := s.index.playstateOverlay()
-	if ov == nil {
+	ov := s.playstateOverlay()
+	if ov == nil || !ov.HasUserOverlay(userID) {
 		return
 	}
-	if it.Kind.IsContainer() {
-		prevUnplayed := it.UserState.UnplayedCount
-		prevPct := it.UserState.PlayedPercent
-		prevWatched := it.UserState.Watched
-		if ov.OverlayItem(userID, it.ID, &it.UserState) {
-			it.UserState.UnplayedCount = prevUnplayed
-			it.UserState.PlayedPercent = prevPct
-			if prevWatched {
-				it.UserState.Watched = true
+	if len(items) > maxLockedOverlayPage {
+		deltas := ov.RecentUserDeltas(userID)
+		if len(deltas) == 0 {
+			return
+		}
+		for i := range items {
+			if d, ok := deltas[items[i].ID]; ok {
+				ApplyOverlayEntry(&items[i], d)
 			}
 		}
 		return
 	}
-	ov.OverlayItem(userID, it.ID, &it.UserState)
+	for i := range items {
+		if d, ok := ov.LookupOverlay(userID, items[i].ID); ok {
+			ApplyOverlayEntry(&items[i], d)
+		}
+	}
 }
 
-// UserItemStatePointLoader is an optional Repository capability that loads
-// live UserItemSummary records strictly for the requested itemIDs instead of
-// scanning a user's entire watch history.
-type UserItemStatePointLoader interface {
-	LoadUserItemStates(ctx context.Context, userID int64, itemIDs []int64) (map[int64]UserItemSummary, error)
+func (s *Service) overlayWriteThroughItem(userID int64, it *ItemSummary) {
+	if it == nil || userID == 0 || s == nil {
+		return
+	}
+	ov := s.playstateOverlay()
+	if ov == nil {
+		return
+	}
+	if d, ok := ov.LookupOverlay(userID, it.ID); ok {
+		ApplyOverlayEntry(it, d)
+	}
 }
 
 // ListLibraries returns the libraries visible to access from the in-memory

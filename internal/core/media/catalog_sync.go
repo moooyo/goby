@@ -101,11 +101,11 @@ func ApplyCatalogProjection(ctx context.Context, cfg CatalogSyncConfig, batch ca
 	assetInv, _ := cfg.AssetResolver.(AssetCacheInvalidator)
 
 	if batch.InvalidateAllUsers || batch.FullReset {
-		cfg.Catalog.Index().InvalidateAllUsers()
+		cfg.Catalog.InvalidateAllUsers()
 	} else {
 		for _, uid := range batch.AffectedUserIDs {
 			if uid > 0 {
-				cfg.Catalog.Index().InvalidateUser(uid)
+				cfg.Catalog.InvalidateUser(uid)
 			}
 		}
 	}

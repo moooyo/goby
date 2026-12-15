@@ -10,6 +10,7 @@ import (
 )
 
 type deliveryDetailRepo struct {
+	catalog.UnimplementedRepository
 	details     map[int64]*catalog.ItemDetail
 	detailCalls atomic.Int64
 }
@@ -41,7 +42,7 @@ func deliveryRepo() *deliveryDetailRepo {
 
 func TestDeliveryAssetPolicyAndSelection(t *testing.T) {
 	repo := deliveryRepo()
-	a := Adapter{catalog: catalog.NewService(nil, repo)}
+	a := Adapter{catalog: catalog.NewService(repo)}
 	allowed := catalog.UserAccess{AllLibraries: true}
 	denied := catalog.UserAccess{AllLibraries: true, BlockedTags: []string{"restricted"}}
 	for _, access := range []catalog.UserAccess{denied, {}, denied} {
@@ -75,7 +76,7 @@ func TestDeliveryAssetPolicyAndSelection(t *testing.T) {
 }
 
 func BenchmarkDeliveryAsset(b *testing.B) {
-	a := Adapter{catalog: catalog.NewService(nil, deliveryRepo())}
+	a := Adapter{catalog: catalog.NewService(deliveryRepo())}
 	access := catalog.UserAccess{AllLibraries: true}
 	if _, err := a.catalog.GetDetailStatic(b.Context(), access, 42); err != nil {
 		b.Fatal(err)

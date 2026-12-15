@@ -93,16 +93,13 @@ func (s *Service) ListEntities(ctx context.Context, access UserAccess, kind stri
 
 // AlbumDrillDown returns ordered playable tracks belonging to albumID with RBAC and live UserState.
 func (s *Service) AlbumDrillDown(ctx context.Context, access UserAccess, albumID int64) ([]ItemSummary, error) {
-	if albumID <= 0 {
+	if albumID <= 0 || s.repo == nil {
 		return nil, ErrNotFound
 	}
-	if fbRepo, ok := s.repo.(AlbumDrillDownFallbackRepository); ok {
-		items, err := fbRepo.QueryAlbumDrillDownFallback(ctx, access, albumID)
-		if err != nil {
-			return nil, err
-		}
-		s.overlayWriteThroughList(access.UserID, items)
-		return items, nil
+	items, err := s.repo.QueryAlbumDrillDown(ctx, access, albumID)
+	if err != nil {
+		return nil, err
 	}
-	return nil, ErrNotFound
+	s.overlayWriteThroughList(access.UserID, items)
+	return items, nil
 }

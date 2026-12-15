@@ -260,7 +260,7 @@ func TestPG17Wave0Hardening(t *testing.T) {
 		t.Fatalf("insert second item: %v", err)
 	}
 	catRepo := catalog.NewPGRepository(pool)
-	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
+	catSvc := catalog.NewService(catRepo)
 	accessBlocked := catalog.UserAccess{
 		UserID:           user.ID,
 		AllowedLibraries: map[int64]struct{}{libID: {}},

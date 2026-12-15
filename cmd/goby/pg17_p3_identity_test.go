@@ -165,7 +165,7 @@ func TestPG17PlayableSegmentsAndIdentityGraph(t *testing.T) {
 
 	// Verify BOTH episodes hydrate playable assets and non-overlapping segments via catalog.Service.GetDetail.
 	catRepo := catalog.NewPGRepository(pool)
-	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
+	catSvc := catalog.NewService(catRepo)
 	if err := catSvc.RefreshLibrary(ctx, tvLibID); err != nil {
 		t.Fatalf("RefreshLibrary(tv): %v", err)
 	}

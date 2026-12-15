@@ -106,6 +106,7 @@ func (r *coldOriginAssetResolver) ResolveAsset(ctx context.Context, assetID int6
 }
 
 type coldOriginCatalogRepo struct {
+	catalog.UnimplementedRepository
 	mu       sync.RWMutex
 	lib      catalog.LibraryView
 	items    map[int64]*catalog.ItemDetail
@@ -163,7 +164,7 @@ func (r *coldOriginCatalogRepo) QueryLongTail(context.Context, catalog.UserAcces
 	return nil, 0, nil
 }
 
-func (r *coldOriginCatalogRepo) QueryLibraryFallback(context.Context, catalog.UserAccess, int64, catalog.ItemKind, catalog.SortField, bool, int, int) ([]catalog.ItemSummary, int, error) {
+func (r *coldOriginCatalogRepo) QueryLibrary(context.Context, catalog.UserAccess, int64, catalog.ItemKind, catalog.SortField, bool, int, int) ([]catalog.ItemSummary, int, error) {
 	return nil, 0, nil
 }
 

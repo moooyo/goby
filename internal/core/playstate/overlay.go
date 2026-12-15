@@ -5,6 +5,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/moooyo/goby/internal/kernel/playstateoverlay"
 )
 
 const (
@@ -25,19 +27,12 @@ const (
 
 // OverlayState is the compact per-(user, item) live playstate exposed by the
 // in-memory overlay for zero-allocation catalog Read-Your-Writes reads.
-type OverlayState struct {
-	Watched        bool
-	PositionMS     int64
-	PlayCount      int32
-	Favorite       bool
-	LastPlayedUnix int64
-}
+type OverlayState = playstateoverlay.State
 
 // OverlayEntry is one live in-memory playstate entry for a single item.
-type OverlayEntry struct {
-	State        OverlayState
-	ProgressOnly bool
-}
+type OverlayEntry = playstateoverlay.Entry
+
+var _ playstateoverlay.Reader = (*Service)(nil)
 
 type overlayDelta struct {
 	entry     OverlayEntry
@@ -279,6 +274,18 @@ func (o *liveOverlay) applyProgress(userID, itemID, positionMS, lastPlayedUnix i
 	}
 }
 
+func (o *liveOverlay) hasUser(userID int64) bool {
+	if o == nil || userID == 0 {
+		return false
+	}
+	sh := o.userShard(userID)
+	sh.mu.Lock()
+	u := sh.users[userID]
+	has := u != nil && len(u.deltas) > 0
+	sh.mu.Unlock()
+	return has
+}
+
 func (o *liveOverlay) lookup(userID, itemID int64) (OverlayEntry, bool) {
 	if o == nil || userID == 0 || itemID <= 0 {
 		return OverlayEntry{}, false
@@ -400,6 +407,24 @@ func (s *Service) ApplyOverlayProgress(userID, itemID, positionMS, lastPlayedUni
 	if s != nil && s.overlay != nil {
 		s.overlay.applyProgress(userID, itemID, positionMS, lastPlayedUnix)
 	}
+}
+
+// LiveOverlay returns a playstateoverlay.Reader backed directly by this
+// Service's 64-shard live overlay, or nil when s is nil.
+func (s *Service) LiveOverlay() playstateoverlay.Reader {
+	if s == nil {
+		return nil
+	}
+	return s
+}
+
+// HasUserOverlay reports whether userID currently has any live overlay entries
+// with 0 heap allocations.
+func (s *Service) HasUserOverlay(userID int64) bool {
+	if s == nil || s.overlay == nil {
+		return false
+	}
+	return s.overlay.hasUser(userID)
 }
 
 // LookupOverlay returns the live overlay entry for (userID, itemID) with 0

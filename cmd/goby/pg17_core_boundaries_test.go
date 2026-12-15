@@ -87,7 +87,7 @@ func TestPG17CoreBoundaries(t *testing.T) {
 		INSERT INTO media_attachments(asset_id,filename,blob_key) VALUES(2,'face.ttf','test');
 		INSERT INTO media_markers(asset_id,kind,start_ms,end_ms) VALUES(2,'chapter',200,300);
 		INSERT INTO user_item_state(user_id,item_id,position_ms) VALUES(1,1,5500),(2,1,2200)`)
-	svc := catalog.NewService(nil, catalog.NewPGRepository(db))
+	svc := catalog.NewService(catalog.NewPGRepository(db))
 	user := catalog.UserAccess{AllLibraries: true, UserID: 1}
 	deny := catalog.UserAccess{AllLibraries: true, BlockedTags: []string{"BLOCKED"}}
 	if err := svc.CheckItemAccess(ctx, deny, 1); !errors.Is(err, catalog.ErrForbidden) {

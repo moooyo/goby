@@ -122,7 +122,7 @@ func TestEmbyPlaybackInfoDirectRangeIsStatelessAndSubtitleSkipsUserState(t *test
 		},
 	}).initPG(t)
 	catRepo := &countingStateCatalogRepo{testCatalogRepo: baseRepo}
-	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
+	catSvc := catalog.NewService(catRepo)
 	if err := catSvc.RefreshAll(ctx); err != nil {
 		t.Fatalf("RefreshAll: %v", err)
 	}

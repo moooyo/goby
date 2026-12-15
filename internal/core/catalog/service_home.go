@@ -4,16 +4,9 @@ import (
 	"context"
 	"slices"
 	"sort"
-)
 
-// HomeSectionRepository is an optional Repository capability allowing callers
-// that need only one home shelf (Resume, NextUp, or Latest) to execute a single
-// targeted SQL query instead of all three home queries.
-type HomeSectionRepository interface {
-	QueryHomeResume(ctx context.Context, access UserAccess, libraryIDs []int64, limit int) ([]ItemSummary, error)
-	QueryHomeNextUp(ctx context.Context, access UserAccess, libraryIDs []int64, limit int) ([]ItemSummary, error)
-	QueryHomeLatest(ctx context.Context, access UserAccess, libraryIDs []int64, limit int) ([]ItemSummary, error)
-}
+	"github.com/moooyo/goby/internal/kernel/playstateoverlay"
+)
 
 // HomeResume returns only the user's in-progress Resume shelf.
 func (s *Service) HomeResume(ctx context.Context, access UserAccess, limit int) ([]ItemSummary, error) {
@@ -36,20 +29,8 @@ func (s *Service) homeSection(ctx context.Context, access UserAccess, limit int,
 	if limit <= 0 {
 		limit = 20
 	}
-	repo, ok := s.repo.(HomeSectionRepository)
-	if !ok {
-		home, err := s.Home(ctx, access, limit)
-		if err != nil {
-			return nil, err
-		}
-		switch kind {
-		case homeKindResume:
-			return home.Resume, nil
-		case homeKindNextUp:
-			return home.NextUp, nil
-		default:
-			return home.Latest, nil
-		}
+	if s.repo == nil {
+		return nil, nil
 	}
 	cacheable := s.homeCache != nil && !access.HasItemFilters() && limit <= 100
 	var catGen, psGen uint64
@@ -66,7 +47,7 @@ func (s *Service) homeSection(ctx context.Context, access UserAccess, limit int,
 		slices.Sort(ids)
 	}
 	if !cacheable {
-		return s.loadHomeSection(ctx, repo, kind, access, ids, limit)
+		return s.loadHomeSection(ctx, kind, access, ids, limit)
 	}
 	key := homeCacheKey{userID: access.UserID, kind: kind, allLibs: access.AllLibraries, limit: limit, libsHash: hashLibraryIDs(ids)}
 	if cached, hit := s.homeCache.GetSection(key, ids, catGen, psGen); hit {
@@ -77,7 +58,7 @@ func (s *Service) homeSection(ctx context.Context, access UserAccess, limit int,
 		if cached, hit := s.homeCache.GetSection(key, ids, catGen, psGen); hit {
 			return cached, nil
 		}
-		loaded, err := s.loadHomeSection(work, repo, kind, access, ids, limit)
+		loaded, err := s.loadHomeSection(work, kind, access, ids, limit)
 		if err != nil {
 			return nil, err
 		}
@@ -92,22 +73,22 @@ func (s *Service) homeSection(ctx context.Context, access UserAccess, limit int,
 	return items, err
 }
 
-func (s *Service) loadHomeSection(ctx context.Context, repo HomeSectionRepository, kind homeCacheKind, access UserAccess, ids []int64, limit int) ([]ItemSummary, error) {
+func (s *Service) loadHomeSection(ctx context.Context, kind homeCacheKind, access UserAccess, ids []int64, limit int) ([]ItemSummary, error) {
 	switch kind {
 	case homeKindResume:
-		items, err := repo.QueryHomeResume(ctx, access, ids, limit)
+		items, err := s.repo.QueryHomeResume(ctx, access, ids, limit)
 		if err != nil {
 			return nil, err
 		}
-		return s.overlayWriteThroughResume(ctx, access, items, s.index.getWriteThroughDeltas(access.UserID), limit), nil
+		return s.overlayWriteThroughResume(ctx, access, items, s.getWriteThroughDeltas(access.UserID), limit), nil
 	case homeKindNextUp:
-		items, err := repo.QueryHomeNextUp(ctx, access, ids, limit)
+		items, err := s.repo.QueryHomeNextUp(ctx, access, ids, limit)
 		if err != nil {
 			return nil, err
 		}
-		return filterWriteThroughNextUp(items, s.index.getWriteThroughDeltas(access.UserID)), nil
+		return filterWriteThroughNextUp(items, s.getWriteThroughDeltas(access.UserID)), nil
 	default:
-		items, err := repo.QueryHomeLatest(ctx, access, ids, limit)
+		items, err := s.repo.QueryHomeLatest(ctx, access, ids, limit)
 		if err != nil {
 			return nil, err
 		}
@@ -211,8 +192,8 @@ func (s *Service) loadHomePG(ctx context.Context, access UserAccess, limit int) 
 	if len(libIDs) == 0 {
 		return res, nil
 	}
-	if fbRepo, ok := s.repo.(HomeFallbackRepository); ok {
-		resume, nextUp, latest, err := fbRepo.QueryHomeFallback(ctx, access, libIDs, limit)
+	if s.repo != nil {
+		resume, nextUp, latest, err := s.repo.QueryHome(ctx, access, libIDs, limit)
 		if err != nil {
 			return HomeResult{}, err
 		}
@@ -221,7 +202,7 @@ func (s *Service) loadHomePG(ctx context.Context, access UserAccess, limit int) 
 		res.Latest = latest
 	}
 
-	deltas := s.index.getWriteThroughDeltas(access.UserID)
+	deltas := s.getWriteThroughDeltas(access.UserID)
 	if len(deltas) > 0 {
 		res.Resume = s.overlayWriteThroughResume(ctx, access, res.Resume, deltas, limit)
 		res.NextUp = filterWriteThroughNextUp(res.NextUp, deltas)
@@ -238,7 +219,7 @@ func (s *Service) overlayWriteThroughResume(
 	ctx context.Context,
 	access UserAccess,
 	items []ItemSummary,
-	deltas map[int64]PlaystateOverlayEntry,
+	deltas map[int64]playstateoverlay.Entry,
 	limit int,
 ) []ItemSummary {
 	if len(deltas) == 0 {
@@ -260,7 +241,7 @@ func (s *Service) overlayWriteThroughResume(
 
 	// Promote in-flight write-through in-progress items not yet flushed to PG:
 	// serve warm items directly from detailCache (0 DB RTTs, 0 deep clones) and
-	// batch any cold misses via BatchDetailRepository in a single PG round-trip.
+	// batch any cold misses via Repository.GetItemDetails in a single PG round-trip.
 	// For progress-only deltas not returned by PG's Resume query, point-load their
 	// persisted UserState in one batch so already-watched items are not re-promoted
 	// into Resume and Favorite/PlayCount stay intact.
@@ -277,11 +258,9 @@ func (s *Service) overlayWriteThroughResume(
 		}
 	}
 	var baseStates map[int64]UserItemSummary
-	if len(progressOnlyIDs) > 0 && access.UserID != 0 {
-		if ptLoader, ok := s.repo.(UserItemStatePointLoader); ok {
-			if loaded, err := ptLoader.LoadUserItemStates(ctx, access.UserID, progressOnlyIDs); err == nil {
-				baseStates = loaded
-			}
+	if len(progressOnlyIDs) > 0 && access.UserID != 0 && s.repo != nil {
+		if loaded, err := s.repo.LoadUserItemStates(ctx, access.UserID, progressOnlyIDs); err == nil {
+			baseStates = loaded
 		}
 	}
 
@@ -312,30 +291,14 @@ func (s *Service) overlayWriteThroughResume(
 		}
 		coldIDs = append(coldIDs, itemID)
 	}
-	if len(coldIDs) > 0 {
-		if _, ok := s.repo.(BatchDetailRepository); ok {
-			if fetched, err := s.fetchBatchDetailsToCache(ctx, coldIDs); err == nil {
-				for _, itemID := range coldIDs {
-					det := fetched[itemID]
-					if det == nil || !access.AllowsItem(&det.ItemSummary) || !access.AllowsTags(det.Tags) || !det.Kind.IsPlayable() {
-						continue
-					}
-					it := det.ItemSummary
-					if st, ok := baseStates[itemID]; ok {
-						it.UserState = st
-					}
-					ApplyOverlayEntry(&it, deltas[itemID])
-					if it.UserState.PositionMS > 0 && !it.UserState.Watched {
-						items = append(items, it)
-					}
-				}
-			}
-		} else {
+	if len(coldIDs) > 0 && s.repo != nil {
+		if fetched, err := s.fetchBatchDetailsToCache(ctx, coldIDs); err == nil {
 			for _, itemID := range coldIDs {
-				it, err := s.GetItemStaticSummary(ctx, access, itemID)
-				if err != nil || !it.Kind.IsPlayable() {
+				det := fetched[itemID]
+				if det == nil || !access.AllowsItem(&det.ItemSummary) || !access.AllowsTags(det.Tags) || !det.Kind.IsPlayable() {
 					continue
 				}
+				it := det.ItemSummary
 				if st, ok := baseStates[itemID]; ok {
 					it.UserState = st
 				}
@@ -353,7 +316,7 @@ func (s *Service) overlayWriteThroughResume(
 	return items
 }
 
-func filterWriteThroughNextUp(items []ItemSummary, deltas map[int64]PlaystateOverlayEntry) []ItemSummary {
+func filterWriteThroughNextUp(items []ItemSummary, deltas map[int64]playstateoverlay.Entry) []ItemSummary {
 	if len(deltas) == 0 || len(items) == 0 {
 		return items
 	}

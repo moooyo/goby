@@ -6,16 +6,18 @@ import (
 
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/playstate"
+	"github.com/moooyo/goby/internal/kernel/playstateoverlay"
 )
 
-func TestPlaystateCatalogOverlayAdapterZeroAllocAndParity(t *testing.T) {
+func TestPlaystateCatalogOverlayDirectWiringZeroAllocAndParity(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0).UTC()
 	psSvc := playstate.NewService(nil, playstate.Config{
-		NodeID: "adapter-test",
+		NodeID: "direct-overlay-test",
 		Now:    func() time.Time { return now },
 	})
-	adapter := newPlaystateOverlayAdapter(psSvc)
-	var ov catalog.LivePlaystateOverlay = adapter
+	var ov playstateoverlay.Reader = psSvc.LiveOverlay()
+	catSvc := catalog.NewService(nil)
+	catSvc.SetPlaystateOverlay(ov)
 
 	psSvc.ApplyOverlayState(7, 101, playstate.OverlayState{
 		Watched:        true,
@@ -27,19 +29,21 @@ func TestPlaystateCatalogOverlayAdapterZeroAllocAndParity(t *testing.T) {
 	psSvc.ApplyOverlayProgress(7, 102, 45_000, 12_000)
 
 	// Point overlay must be 0 allocs and preserve stale ordering.
-	var dst catalog.UserItemSummary
-	if !ov.OverlayItem(7, 101, &dst) || !dst.Watched || !dst.Favorite || dst.PlayCount != 2 {
-		t.Fatalf("OverlayItem(101) = %+v", dst)
+	entry101, ok := ov.LookupOverlay(7, 101)
+	if !ok || !entry101.State.Watched || !entry101.State.Favorite || entry101.State.PlayCount != 2 {
+		t.Fatalf("LookupOverlay(101) = (%+v, %v)", entry101, ok)
 	}
 	pointAllocs := testing.AllocsPerRun(100, func() {
-		ov.OverlayItem(7, 102, &dst)
+		if e, hit := ov.LookupOverlay(7, 102); !hit || e.State.PositionMS != 45_000 {
+			t.Fatalf("unexpected LookupOverlay(102): %+v hit=%v", e, hit)
+		}
 	})
 	if pointAllocs != 0 {
-		t.Fatalf("expected 0 allocs for OverlayItem through adapter, got %v", pointAllocs)
+		t.Fatalf("expected 0 allocs for LookupOverlay through playstateoverlay.Reader, got %v", pointAllocs)
 	}
 
-	// Page overlay (24 items) through the catalog.LivePlaystateOverlay interface must be 0 allocs
-	// and preserve container rollup fields.
+	// Page overlay (24 items) through playstateoverlay.Reader + catalog.ApplyOverlayEntry
+	// must be 0 allocs and preserve container rollup fields.
 	page := make([]catalog.ItemSummary, 24)
 	for i := range page {
 		page[i].ID = int64(101 + i)
@@ -47,7 +51,17 @@ func TestPlaystateCatalogOverlayAdapterZeroAllocAndParity(t *testing.T) {
 	page[0].Kind = catalog.KindSeries
 	page[0].UserState = catalog.UserItemSummary{UnplayedCount: 3, PlayedPercent: 70}
 
-	ov.OverlayItems(7, page)
+	overlayPage := func(userID int64, items []catalog.ItemSummary) {
+		if !ov.HasUserOverlay(userID) {
+			return
+		}
+		for i := range items {
+			if e, hit := ov.LookupOverlay(userID, items[i].ID); hit {
+				catalog.ApplyOverlayEntry(&items[i], e)
+			}
+		}
+	}
+	overlayPage(7, page)
 	if !page[0].UserState.Favorite || !page[0].UserState.Watched || page[0].UserState.UnplayedCount != 3 || page[0].UserState.PlayedPercent != 70 {
 		t.Fatalf("container overlay mismatch: %+v", page[0].UserState)
 	}
@@ -55,13 +69,13 @@ func TestPlaystateCatalogOverlayAdapterZeroAllocAndParity(t *testing.T) {
 		t.Fatalf("progress overlay mismatch: %+v", page[1].UserState)
 	}
 	pageAllocs := testing.AllocsPerRun(100, func() {
-		ov.OverlayItems(7, page)
+		overlayPage(7, page)
 	})
 	if pageAllocs != 0 {
-		t.Fatalf("expected 0 allocs for OverlayItems(24) through adapter, got %v", pageAllocs)
+		t.Fatalf("expected 0 allocs for 24-item page overlay through playstateoverlay.Reader, got %v", pageAllocs)
 	}
 
-	// RecentUserDeltas, Stats, InvalidateUser, InvalidateAllUsers delegation.
+	// RecentUserDeltas, Stats, InvalidateUser, InvalidateAllUsers delegation via catalog.Service.
 	if deltas := ov.RecentUserDeltas(7); len(deltas) != 2 {
 		t.Fatalf("RecentUserDeltas(7) len = %d, want 2", len(deltas))
 	}
@@ -70,18 +84,18 @@ func TestPlaystateCatalogOverlayAdapterZeroAllocAndParity(t *testing.T) {
 			t.Fatalf("expected nil for cold user")
 		}
 	}); coldAllocs != 0 {
-		t.Fatalf("expected 0 allocs for cold RecentUserDeltas through adapter, got %v", coldAllocs)
+		t.Fatalf("expected 0 allocs for cold RecentUserDeltas, got %v", coldAllocs)
 	}
-	if users, bytes := ov.Stats(); users != 1 || bytes <= 0 {
-		t.Fatalf("unexpected Stats: users=%d bytes=%d", users, bytes)
+	if st := catSvc.Stats(); st.CachedUsers != 1 || st.UserStateBytes <= 0 {
+		t.Fatalf("unexpected catalog Stats: %+v", st)
 	}
-	ov.InvalidateUser(7)
-	if users, _ := ov.Stats(); users != 0 {
-		t.Fatalf("expected 0 users after InvalidateUser, got %d", users)
+	catSvc.InvalidateUser(7)
+	if st := catSvc.Stats(); st.CachedUsers != 0 {
+		t.Fatalf("expected 0 users after InvalidateUser, got %d", st.CachedUsers)
 	}
 	psSvc.ApplyOverlayState(8, 200, playstate.OverlayState{Watched: true})
-	ov.InvalidateAllUsers()
-	if users, _ := ov.Stats(); users != 0 {
-		t.Fatalf("expected 0 users after InvalidateAllUsers, got %d", users)
+	catSvc.InvalidateAllUsers()
+	if st := catSvc.Stats(); st.CachedUsers != 0 {
+		t.Fatalf("expected 0 users after InvalidateAllUsers, got %d", st.CachedUsers)
 	}
 }

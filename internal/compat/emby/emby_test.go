@@ -253,7 +253,7 @@ func TestEmbyEndToEndPlaybackBrowseAndPlaystate(t *testing.T) {
 	}
 
 	catRepo.initPG(t)
-	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
+	catSvc := catalog.NewService(catRepo)
 	if err := catSvc.RefreshAll(ctx); err != nil {
 		t.Fatalf("RefreshAll: %v", err)
 	}
@@ -1034,7 +1034,7 @@ func TestEmbySubtitleStreamingAndRealClientCompat(t *testing.T) {
 	}
 
 	catRepo.initPG(t)
-	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
+	catSvc := catalog.NewService(catRepo)
 	if err := catSvc.RefreshAll(ctx); err != nil {
 		t.Fatalf("RefreshAll: %v", err)
 	}
@@ -1696,7 +1696,7 @@ func TestEmbyPlaybackInfoRegistersStructuredTranscodeSpec(t *testing.T) {
 		},
 	}
 	catRepo.initPG(t)
-	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
+	catSvc := catalog.NewService(catRepo)
 	if err := catSvc.RefreshAll(ctx); err != nil {
 		t.Fatalf("catSvc.RefreshAll: %v", err)
 	}
@@ -1854,7 +1854,7 @@ func TestEmbyPlaybackInfoServerVideoCodecsAndInterlaced(t *testing.T) {
 		},
 	}
 	catRepo.initPG(t)
-	catSvc := catalog.NewService(catalog.NewIndex(catalog.IndexConfig{MaxMemoryBytes: 8 << 20}), catRepo)
+	catSvc := catalog.NewService(catRepo)
 	if err := catSvc.RefreshAll(ctx); err != nil {
 		t.Fatalf("RefreshAll: %v", err)
 	}
@@ -1951,7 +1951,7 @@ func TestEmbyRemoteControlOwnershipAndImageAuthorization(t *testing.T) {
 		},
 	}
 	catRepo.initPG(t)
-	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
+	catSvc := catalog.NewService(catRepo)
 	if err := catSvc.RefreshAll(ctx); err != nil {
 		t.Fatalf("RefreshAll: %v", err)
 	}
@@ -2196,7 +2196,7 @@ func TestEmbyBlobTicketPreAuthNoIdentityLookupAndNilIdentityFailClosed(t *testin
 		},
 	}
 	catRepo.initPG(t)
-	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
+	catSvc := catalog.NewService(catRepo)
 	if err := catSvc.RefreshAll(ctx); err != nil {
 		t.Fatalf("RefreshAll: %v", err)
 	}
@@ -2372,7 +2372,7 @@ func TestEmbyBlobTicketPreAuthNoCatalogLookupAndCrossObjectReplay(t *testing.T) 
 	}
 	baseCatRepo.initPG(t)
 	countCatRepo := &countingCatalogRepo{testCatalogRepo: baseCatRepo}
-	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), countCatRepo)
+	catSvc := catalog.NewService(countCatRepo)
 	if err := catSvc.RefreshAll(ctx); err != nil {
 		t.Fatalf("RefreshAll: %v", err)
 	}
@@ -2562,7 +2562,7 @@ func TestEmbyBaseItemChaptersExcludeNonChapterMarkers(t *testing.T) {
 		},
 	}
 	catRepo.initPG(t)
-	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
+	catSvc := catalog.NewService(catRepo)
 	if err := catSvc.RefreshAll(ctx); err != nil {
 		t.Fatalf("RefreshAll: %v", err)
 	}
@@ -2837,7 +2837,7 @@ func TestEmbyProjectItemsBatchGetDetailsAndLongTailDeN1(t *testing.T) {
 	lib1Hex := idcodec.EncodeHex32(1)
 
 	ltRepo := &batchLongTailCatalogRepo{testCatalogRepo: baseRepo, supportsLongTail: true}
-	ltCatSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), ltRepo)
+	ltCatSvc := catalog.NewService(ltRepo)
 	if err := ltCatSvc.RefreshAll(ctx); err != nil {
 		t.Fatalf("lt RefreshAll: %v", err)
 	}
@@ -2900,7 +2900,7 @@ func TestEmbyProjectItemsBatchGetDetailsAndLongTailDeN1(t *testing.T) {
 
 	// 2. Direct PG17 QueryLongTail via baseRepo MUST find all 50 items beyond 10,000 cap
 	//    with zero serial GetItemDetail calls and zero full-library Go scans.
-	pgCatSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), baseRepo)
+	pgCatSvc := catalog.NewService(baseRepo)
 	if err := pgCatSvc.RefreshAll(ctx); err != nil {
 		t.Fatalf("pg RefreshAll: %v", err)
 	}
@@ -3018,7 +3018,7 @@ func TestEmbyRFCv6E1AndE2DeviceProfileAndPlaybackInfo(t *testing.T) {
 		},
 	}
 	catRepo.initPG(t)
-	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
+	catSvc := catalog.NewService(catRepo)
 	if err := catSvc.RefreshAll(ctx); err != nil {
 		t.Fatalf("RefreshAll: %v", err)
 	}

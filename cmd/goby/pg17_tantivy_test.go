@@ -156,8 +156,8 @@ func TestPG17TantivySearchAndFacetParity(t *testing.T) {
 	pgRepo := catalog.NewPGRepository(pool)
 
 	// Baseline PG-only service vs Tantivy-accelerated service sharing the same PG truth.
-	pgSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), pgRepo)
-	tantivySvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), pgRepo)
+	pgSvc := catalog.NewService(pgRepo)
+	tantivySvc := catalog.NewService(pgRepo)
 
 	client := search.NewClient(search.Config{
 		BinPath:  searchBin,
@@ -230,7 +230,7 @@ func TestPG17TantivySearchAndFacetParity(t *testing.T) {
 		t.Helper()
 		readCtx, stop := context.WithTimeout(ctx, 3*time.Second)
 		defer stop()
-		_, _, latest, err := limited.QueryHomeFallback(readCtx, a, []int64{libMovies}, 16)
+		_, _, latest, err := limited.QueryHome(readCtx, a, []int64{libMovies}, 16)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -266,7 +266,6 @@ func TestPG17TantivySearchAndFacetParity(t *testing.T) {
 		if err := tx.Commit(ctx); err != nil {
 			t.Fatal(err)
 		}
-		limited.InvalidateHomeLatest(libMovies)
 	}
 	rename("Fresh title")
 	readHome(otherAccess, "Fresh title")
@@ -615,8 +614,8 @@ func TestPG17Tantivy10kLatencyComparison(t *testing.T) {
 	_, _ = pool.Exec(ctx, `ANALYZE`)
 
 	pgRepo := catalog.NewPGRepository(pool)
-	pgSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), pgRepo)
-	tantivySvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), pgRepo)
+	pgSvc := catalog.NewService(pgRepo)
+	tantivySvc := catalog.NewService(pgRepo)
 
 	client := search.NewClient(search.Config{
 		BinPath:  searchBin,
@@ -753,8 +752,8 @@ func TestPG17SearchOutboxHardDeletesAndLibraryOps(t *testing.T) {
 
 	pgRepo := catalog.NewPGRepository(pool)
 
-	pgSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), pgRepo)
-	tantivySvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), pgRepo)
+	pgSvc := catalog.NewService(pgRepo)
+	tantivySvc := catalog.NewService(pgRepo)
 
 	client := search.NewClient(search.Config{
 		BinPath:  searchBin,

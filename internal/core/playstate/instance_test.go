@@ -3,7 +3,9 @@ package playstate
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -199,7 +201,194 @@ func TestPGStoreSQLUsesUserItemStateWithoutLeaseOrReceiptTables(t *testing.T) {
 			t.Errorf("%s still references removed lease/receipt table:\n%s", name, q)
 		}
 	}
-	if !strings.Contains(pgUpsertProgressBatchSQL, "active_playback_id") || !strings.Contains(pgUpsertProgressBatchSQL, "last_playback_id") {
-		t.Fatalf("pgUpsertProgressBatchSQL missing active_playback_id/last_playback_id fencing:\n%s", pgUpsertProgressBatchSQL)
+	if !strings.Contains(pgUpsertProgressBatchSQL, "active_playback_id") ||
+		!strings.Contains(pgUpsertProgressBatchSQL, "last_playback_id") ||
+		!strings.Contains(pgUpsertProgressBatchSQL, "WHERE NOT (EXCLUDED.active_playback_id > 0 AND user_item_state.last_playback_id = EXCLUDED.active_playback_id)") {
+		t.Fatalf("pgUpsertProgressBatchSQL missing active_playback_id/last_playback_id fencing or no-op WHERE guard:\n%s", pgUpsertProgressBatchSQL)
+	}
+}
+
+func TestTerminalRingBoundedNoLeakAndFIFO(t *testing.T) {
+	ring := newTerminalRing(4)
+	for i := int64(1); i <= 4; i++ {
+		if evicted, ok := ring.push(i); ok || evicted != 0 {
+			t.Fatalf("push(%d) unexpectedly evicted %d", i, evicted)
+		}
+	}
+	for i := int64(5); i <= 20; i++ {
+		evicted, ok := ring.push(i)
+		if !ok || evicted != i-4 {
+			t.Fatalf("push(%d) evicted=(%d,%v), want (%d,true)", i, evicted, ok, i-4)
+		}
+		if cap(ring.buf) > 4 {
+			t.Fatalf("ring backing array grew beyond cap 4: cap=%d", cap(ring.buf))
+		}
+	}
+
+	svc := NewService(nil, Config{NodeID: "ring-svc"})
+	svc.terminalRing = newTerminalRing(3)
+	for i := int64(1); i <= 5; i++ {
+		svc.recordTerminalReceipt(TerminalReceipt{
+			PlaybackID:   i,
+			UserID:       10,
+			ItemID:       20,
+			TerminalOpID: fmt.Sprintf("op-%d", i),
+		})
+	}
+	if svc.IsPlaybackTerminal(1) || svc.IsPlaybackTerminal(2) {
+		t.Fatal("expected oldest terminal receipts 1 and 2 to be evicted")
+	}
+	for _, id := range []int64{3, 4, 5} {
+		if !svc.IsPlaybackTerminal(id) {
+			t.Fatalf("expected receipt %d to remain tracked", id)
+		}
+	}
+	svc.pendingMu.Lock()
+	opsLen := len(svc.terminalOps)
+	svc.pendingMu.Unlock()
+	if opsLen != 3 {
+		t.Fatalf("terminalOps len = %d, want 3", opsLen)
+	}
+}
+
+func TestShardedActiveSessionsConcurrencyMismatchAndLazyExpiry(t *testing.T) {
+	ctx := context.Background()
+	svc := NewService(nil, Config{NodeID: "sharded", FlushInterval: time.Hour, ActiveTTL: 30 * time.Second})
+	now := time.Unix(1_700_000_000, 0).UTC()
+
+	// Concurrent admissions, confirmations, heartbeats, and stops across 128 users (all 64 shards).
+	const users = 128
+	var wg sync.WaitGroup
+	errCh := make(chan error, users)
+	for u := int64(1); u <= users; u++ {
+		wg.Add(1)
+		go func(uid int64) {
+			defer wg.Done()
+			adm, err := svc.AdmitPlayback(ctx, AdmitPlaybackRequest{
+				UserID: uid, AuthSessionID: uid * 10, ItemID: uid + 1000,
+				MaxActiveSessions: 2, Now: now,
+			})
+			if err != nil {
+				errCh <- fmt.Errorf("admit u=%d: %w", uid, err)
+				return
+			}
+			if _, err := svc.ConfirmPlaybackPresented(ctx, ConfirmPresentedRequest{
+				PlaybackID: adm.PlaybackID, AuthSessionID: uid * 10, UserID: uid, ItemID: uid + 1000,
+				IntentRevision: 1, PlanRevision: 1, Now: now.Add(time.Second),
+			}); err != nil {
+				errCh <- fmt.Errorf("confirm u=%d: %w", uid, err)
+				return
+			}
+			prog := svc.ReportPlaybackProgress(ctx, PlaybackProgressReport{
+				PlaybackID: adm.PlaybackID, AuthSessionID: uid * 10, UserID: uid, ItemID: uid + 1000,
+				EventSeq: 1, IntentRevision: 1, PlanRevision: 1, PositionMS: 5_000, Presented: true,
+				Now: now.Add(2 * time.Second),
+			})
+			if !prog.Accepted {
+				errCh <- fmt.Errorf("progress u=%d rejected: %+v", uid, prog)
+				return
+			}
+			if _, err := svc.StopPlayback(ctx, StopPlaybackRequest{
+				PlaybackID: adm.PlaybackID, AuthSessionID: uid * 10, UserID: uid, ItemID: uid + 1000,
+				EventSeq: 2, IntentRevision: 1, PlanRevision: 1, PositionMS: 6_000, Reason: StopReasonNormal,
+				Now: now.Add(3 * time.Second),
+			}); err != nil {
+				errCh <- fmt.Errorf("stop u=%d: %w", uid, err)
+				return
+			}
+		}(u)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	// Cross-user PlaybackID mismatch across different shards.
+	adm1, err := svc.AdmitPlayback(ctx, AdmitPlaybackRequest{
+		UserID: 1, AuthSessionID: 10, ItemID: 50, MaxActiveSessions: 1, Now: now,
+	})
+	if err != nil {
+		t.Fatalf("admit user 1: %v", err)
+	}
+	if _, err := svc.AdmitPlayback(ctx, AdmitPlaybackRequest{
+		PlaybackID: adm1.PlaybackID, Renegotiate: true, UserID: 2, AuthSessionID: 20, ItemID: 50, Now: now,
+	}); !errors.Is(err, ErrPlaybackMismatch) {
+		t.Fatalf("cross-shard renegotiate err = %v, want ErrPlaybackMismatch", err)
+	}
+	if _, err := svc.ConfirmPlaybackPresented(ctx, ConfirmPresentedRequest{
+		PlaybackID: adm1.PlaybackID, UserID: 2, AuthSessionID: 20, ItemID: 50, Now: now,
+	}); !errors.Is(err, ErrPlaybackMismatch) {
+		t.Fatalf("cross-shard confirm err = %v, want ErrPlaybackMismatch", err)
+	}
+	if res := svc.ReportPlaybackProgress(ctx, PlaybackProgressReport{
+		PlaybackID: adm1.PlaybackID, UserID: 2, AuthSessionID: 20, ItemID: 50, EventSeq: 1, Now: now,
+	}); res.Accepted || res.RejectReason != RejectPrincipalMismatch {
+		t.Fatalf("cross-shard progress = %+v, want RejectPrincipalMismatch", res)
+	}
+	if _, err := svc.StopPlayback(ctx, StopPlaybackRequest{
+		PlaybackID: adm1.PlaybackID, UserID: 2, AuthSessionID: 20, ItemID: 50, Now: now,
+	}); !errors.Is(err, ErrPlaybackMismatch) {
+		t.Fatalf("cross-shard stop err = %v, want ErrPlaybackMismatch", err)
+	}
+
+	// Lazy per-user expiry frees user 1's slot on AdmitPlayback without scanning other shards.
+	if _, err := svc.AdmitPlayback(ctx, AdmitPlaybackRequest{
+		UserID: 1, AuthSessionID: 10, ItemID: 51, MaxActiveSessions: 1, Now: now.Add(31 * time.Second),
+	}); err != nil {
+		t.Fatalf("expected expired user 1 stream to be lazily pruned, got %v", err)
+	}
+}
+
+func TestPGUpsertProgressBatchSkipsNoOpUpdates(t *testing.T) {
+	pool := pgtest.Open(t)
+	ctx := context.Background()
+
+	var userID, libID, itemID int64
+	if err := pool.QueryRow(ctx, `INSERT INTO users (username, password_hash, role) VALUES ('noop-user', 'hash', 'user') RETURNING id`).Scan(&userID); err != nil {
+		t.Fatalf("seed user: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `INSERT INTO libraries (name, kind, storage_uri) VALUES ('Movies', 'movie', 'file:///tmp/noop') RETURNING id`).Scan(&libID); err != nil {
+		t.Fatalf("seed library: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `INSERT INTO catalog_items (library_id, kind, canonical_key, title, sort_title) VALUES ($1, 'movie', 'movie:noop', 'Noop', 'noop') RETURNING id`, libID).Scan(&itemID); err != nil {
+		t.Fatalf("seed item: %v", err)
+	}
+
+	store := NewPGStore(pool)
+	t1 := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	pid := MinPlaybackID + 777
+	if err := store.UpsertProgressBatch(ctx, []ProgressDelta{{
+		UserID: userID, ItemID: itemID, PlaybackID: pid, PositionMS: 30_000, LastPlayedUnix: t1.UnixMilli(),
+	}}); err != nil {
+		t.Fatalf("initial UpsertProgressBatch: %v", err)
+	}
+
+	var firstUpdatedAt time.Time
+	var firstXmin uint32
+	if err := pool.QueryRow(ctx, `SELECT updated_at, xmin::text::bigint FROM user_item_state WHERE user_id = $1 AND item_id = $2`, userID, itemID).Scan(&firstUpdatedAt, &firstXmin); err != nil {
+		t.Fatalf("query initial row: %v", err)
+	}
+
+	// Duplicate flush with identical position, playback_id, and timestamp must be skipped (same xmin & updated_at).
+	if err := store.UpsertProgressBatch(ctx, []ProgressDelta{{
+		UserID: userID, ItemID: itemID, PlaybackID: pid, PositionMS: 30_000, LastPlayedUnix: t1.UnixMilli(),
+	}}); err != nil {
+		t.Fatalf("duplicate UpsertProgressBatch: %v", err)
+	}
+	// Stale un-fenced flush with older timestamp must also be skipped.
+	if err := store.UpsertProgressBatch(ctx, []ProgressDelta{{
+		UserID: userID, ItemID: itemID, PlaybackID: 0, PositionMS: 10_000, LastPlayedUnix: t1.Add(-5 * time.Second).UnixMilli(),
+	}}); err != nil {
+		t.Fatalf("stale UpsertProgressBatch: %v", err)
+	}
+
+	var afterUpdatedAt time.Time
+	var afterXmin uint32
+	if err := pool.QueryRow(ctx, `SELECT updated_at, xmin::text::bigint FROM user_item_state WHERE user_id = $1 AND item_id = $2`, userID, itemID).Scan(&afterUpdatedAt, &afterXmin); err != nil {
+		t.Fatalf("query after no-op flushes: %v", err)
+	}
+	if afterXmin != firstXmin || !afterUpdatedAt.Equal(firstUpdatedAt) {
+		t.Fatalf("no-op progress flush rewrote row: xmin %d->%d, updated_at %v->%v", firstXmin, afterXmin, firstUpdatedAt, afterUpdatedAt)
 	}
 }

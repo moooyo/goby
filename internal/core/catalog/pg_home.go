@@ -4,163 +4,14 @@ import (
 	"context"
 	"fmt"
 	"slices"
-	"strconv"
 	"strings"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 )
 
-const (
-	homeLatestCacheMaxKeys = 64
-	homeLatestCacheTTL     = 5 * time.Second
-)
-
-type homeLatestCacheEntry struct {
-	items         []ItemSummary
-	itemIDs       []int64
-	libs          []int64
-	hasContainers bool
-	hasSeries     bool
-	cachedAt      time.Time
-}
-
-func homeLatestCacheKey(sortedLibs []int64, limit int) string {
-	var b strings.Builder
-	for i, id := range sortedLibs {
-		if i > 0 {
-			b.WriteByte(',')
-		}
-		b.WriteString(strconv.FormatInt(id, 10))
-	}
-	b.WriteByte('|')
-	b.WriteString(strconv.Itoa(limit))
-	return b.String()
-}
-
-func (r *PGRepository) resetHomeLatest() {
-	r.homeLatestMu.Lock()
-	r.homeLatestEpoch++
-	clear(r.homeLatestCache)
-	r.homeLatestMu.Unlock()
-}
-
-// InvalidateHomeLatest evicts cached Home Latest snapshots affected by a
-// mutation in libraryID (or all snapshots when libraryID <= 0).
-func (r *PGRepository) InvalidateHomeLatest(libraryID int64) {
-	if libraryID <= 0 {
-		r.resetHomeLatest()
-		return
-	}
-	r.homeLatestMu.Lock()
-	r.homeLatestEpoch++
-	for k, entry := range r.homeLatestCache {
-		if entry == nil || slices.Contains(entry.libs, libraryID) {
-			delete(r.homeLatestCache, k)
-		}
-	}
-	r.homeLatestMu.Unlock()
-}
-
-func (r *PGRepository) latestKey(libs []int64, limit int) latestFlightKey {
-	key := latestFlightKey{scope: homeLatestCacheKey(libs, limit)}
-	r.homeLatestMu.RLock()
-	key.epoch = r.homeLatestEpoch
-	r.homeLatestMu.RUnlock()
-	return key
-}
-
-func (r *PGRepository) getHomeLatestCache(key latestFlightKey) *homeLatestCacheEntry {
-	r.homeLatestMu.RLock()
-	defer r.homeLatestMu.RUnlock()
-	if key.epoch != r.homeLatestEpoch {
-		return nil
-	}
-	entry := r.homeLatestCache[key.scope]
-	if entry == nil || time.Since(entry.cachedAt) >= homeLatestCacheTTL {
-		return nil
-	}
-	return entry
-}
-
-func (r *PGRepository) storeHomeLatestCache(key latestFlightKey, libs []int64, items []ItemSummary, hasSeries bool) {
-	staticItems := cloneItemSummaries(items)
-	ids := make([]int64, len(items))
-	hasContainers := false
-	for i, it := range items {
-		staticItems[i].UserState = UserItemSummary{}
-		ids[i] = it.ID
-		if it.Kind.IsContainer() {
-			hasContainers = true
-		}
-	}
-	entry := &homeLatestCacheEntry{
-		items:         staticItems,
-		itemIDs:       ids,
-		libs:          slices.Clone(libs),
-		hasContainers: hasContainers,
-		hasSeries:     hasSeries,
-		cachedAt:      time.Now(),
-	}
-	r.homeLatestMu.Lock()
-	defer r.homeLatestMu.Unlock()
-	if key.epoch != r.homeLatestEpoch {
-		return
-	}
-	if r.homeLatestCache == nil {
-		r.homeLatestCache = make(map[string]*homeLatestCacheEntry)
-	}
-	if len(r.homeLatestCache) >= homeLatestCacheMaxKeys {
-		if _, exists := r.homeLatestCache[key.scope]; !exists {
-			clear(r.homeLatestCache)
-		}
-	}
-	r.homeLatestCache[key.scope] = entry
-}
-
-const latestHasSeriesSQL = `
-	SELECT EXISTS (
-		SELECT 1
-		FROM catalog_items
-		WHERE library_id = ANY($1::bigint[])
-		  AND kind = 'series'
-		  AND deleted_at IS NULL
-	)`
-
-type latestFlightKey struct {
-	epoch uint64
-	scope string
-}
-
-func (r *PGRepository) latestCached(ctx context.Context, access UserAccess, libs []int64, limit int, key latestFlightKey, hasSeries bool) ([]ItemSummary, error) {
-	items, err, shared := r.latestFlight.DoShared(ctx, key, func(work context.Context) ([]ItemSummary, error) {
-		if entry := r.getHomeLatestCache(key); entry != nil {
-			return cloneItemSummaries(entry.items), nil
-		}
-		staticAccess := access
-		staticAccess.UserID = 0
-		page, err := r.queryHomeLatest(work, staticAccess, libs, limit)
-		if err != nil {
-			return nil, err
-		}
-		r.storeHomeLatestCache(key, libs, page, hasSeries)
-		return page, nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	if shared {
-		items = cloneItemSummaries(items)
-	}
-	if err := r.LoadUserStatesForSummaries(ctx, access.UserID, items); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-// QueryHomeFallback serves Home Resume, NextUp, and Latest sections directly from
-// PostgreSQL 17 while enforcing UserAccess RBAC.
-func (r *PGRepository) QueryHomeFallback(
+// QueryHome serves Home Resume, NextUp, and Latest sections directly from
+// PostgreSQL 17 in a single pipelined batch while enforcing UserAccess RBAC.
+func (r *PGRepository) QueryHome(
 	ctx context.Context,
 	access UserAccess,
 	libraryIDs []int64,
@@ -173,58 +24,22 @@ func (r *PGRepository) QueryHomeFallback(
 		return nil, nil, nil, nil
 	}
 
-	allowedLibs := make([]int64, 0, len(libraryIDs))
-	for _, id := range libraryIDs {
-		if access.AllowsLibrary(id) {
-			allowedLibs = append(allowedLibs, id)
-		}
-	}
+	allowedLibs := filterAllowedLibraryIDs(access, libraryIDs)
 	if len(allowedLibs) == 0 {
 		return nil, nil, nil, nil
 	}
 	slices.Sort(allowedLibs)
 
-	canCacheLatest := !access.HasItemFilters() && limit <= 100
-	var (
-		cacheKey     latestFlightKey
-		cachedLatest *homeLatestCacheEntry
-	)
-	if canCacheLatest {
-		cacheKey = r.latestKey(allowedLibs, limit)
-		if entry := r.getHomeLatestCache(cacheKey); entry != nil && !entry.hasContainers {
-			cachedLatest = entry
-		}
-	}
-
 	batch := &pgx.Batch{}
 	hasUser := access.UserID != 0
-	useLatestFastPath := cachedLatest != nil
-	runNextUpInBatch := hasUser && (!useLatestFastPath || cachedLatest.hasSeries)
-
 	if hasUser {
 		resumeSQL, resumeArgs := buildHomeResumeQuery(access, allowedLibs, limit)
 		batch.Queue(resumeSQL, resumeArgs...)
-		if runNextUpInBatch {
-			nextSQL, nextArgs := buildHomeNextUpQuery(access, allowedLibs, limit)
-			batch.Queue(nextSQL, nextArgs...)
-		}
+		nextSQL, nextArgs := buildHomeNextUpQuery(access, allowedLibs, limit)
+		batch.Queue(nextSQL, nextArgs...)
 	}
-
-	const latestHydrateSQL = `
-		SELECT item_id, watched, position_ms, play_count, favorite, last_played_at
-		FROM user_item_state
-		WHERE user_id = $1 AND item_id = ANY($2::bigint[])`
-
-	if useLatestFastPath {
-		if hasUser && len(cachedLatest.itemIDs) > 0 {
-			batch.Queue(latestHydrateSQL, access.UserID, cachedLatest.itemIDs)
-		}
-	} else if canCacheLatest {
-		batch.Queue(latestHasSeriesSQL, allowedLibs)
-	} else {
-		latestSQL, latestArgs := buildHomeLatestQuery(access, allowedLibs, limit)
-		batch.Queue(latestSQL, latestArgs...)
-	}
+	latestSQL, latestArgs := buildHomeLatestQuery(access, allowedLibs, limit)
+	batch.Queue(latestSQL, latestArgs...)
 
 	br := r.pool.SendBatch(ctx, batch)
 	defer func() { _ = br.Close() }()
@@ -232,14 +47,14 @@ func (r *PGRepository) QueryHomeFallback(
 	scanRows := func(label string) ([]ItemSummary, error) {
 		rows, err := br.Query()
 		if err != nil {
-			return nil, fmt.Errorf("catalog: home fallback %s: %w", label, err)
+			return nil, fmt.Errorf("catalog: home %s: %w", label, err)
 		}
 		defer rows.Close()
 		var items []ItemSummary
 		for rows.Next() {
 			it, err := scanItemSummaryWithUserRow(rows)
 			if err != nil {
-				return nil, fmt.Errorf("catalog: scan home fallback %s: %w", label, err)
+				return nil, fmt.Errorf("catalog: scan home %s: %w", label, err)
 			}
 			items = append(items, it)
 		}
@@ -254,76 +69,18 @@ func (r *PGRepository) QueryHomeFallback(
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		if runNextUpInBatch {
-			nextUp, err = scanRows("next up")
-			if err != nil {
-				return nil, nil, nil, err
-			}
-		}
-	}
-
-	var hasSeries bool
-	if useLatestFastPath {
-		latest = cloneItemSummaries(cachedLatest.items)
-		if hasUser && len(cachedLatest.itemIDs) > 0 {
-			rows, err := br.Query()
-			if err != nil {
-				return nil, nil, nil, fmt.Errorf("catalog: home fallback latest hydrate: %w", err)
-			}
-			states := make(map[int64]UserItemSummary, len(cachedLatest.itemIDs))
-			for rows.Next() {
-				var (
-					itemID     int64
-					st         UserItemSummary
-					lastPlayed *time.Time
-				)
-				if err := rows.Scan(&itemID, &st.Watched, &st.PositionMS, &st.PlayCount, &st.Favorite, &lastPlayed); err != nil {
-					rows.Close()
-					return nil, nil, nil, fmt.Errorf("catalog: scan home fallback latest hydrate: %w", err)
-				}
-				if lastPlayed != nil {
-					st.LastPlayedUnix = lastPlayed.UTC().UnixMilli()
-				}
-				states[itemID] = st
-			}
-			if err := rows.Err(); err != nil {
-				rows.Close()
-				return nil, nil, nil, err
-			}
-			rows.Close()
-			for i := range latest {
-				if st, ok := states[latest[i].ID]; ok {
-					latest[i].UserState = st
-				}
-			}
-		}
-	} else if canCacheLatest {
-		if err := br.QueryRow().Scan(&hasSeries); err != nil {
-			return nil, nil, nil, err
-		}
-	} else {
-		latest, err = scanRows("latest")
+		nextUp, err = scanRows("next up")
 		if err != nil {
 			return nil, nil, nil, err
 		}
 	}
-
+	latest, err = scanRows("latest")
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	if err := br.Close(); err != nil {
-		return nil, nil, nil, fmt.Errorf("catalog: home fallback batch close: %w", err)
+		return nil, nil, nil, fmt.Errorf("catalog: home batch close: %w", err)
 	}
-	if !useLatestFastPath && canCacheLatest {
-		latest, err = r.latestCached(ctx, access, allowedLibs, limit, cacheKey, hasSeries)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		if hasUser && !runNextUpInBatch && hasSeries {
-			nextUp, err = r.queryHomeNextUp(ctx, access, allowedLibs, limit)
-			if err != nil {
-				return nil, nil, nil, err
-			}
-		}
-	}
-
 	return resume, nextUp, latest, nil
 }
 
@@ -379,15 +136,7 @@ func (r *PGRepository) QueryHomeLatest(ctx context.Context, access UserAccess, l
 	if limit <= 0 {
 		limit = 20
 	}
-	if !access.HasItemFilters() && limit <= 100 {
-		slices.Sort(allowedLibs)
-		key := r.latestKey(allowedLibs, limit)
-		var hasSeries bool
-		if err := r.pool.QueryRow(ctx, latestHasSeriesSQL, allowedLibs).Scan(&hasSeries); err != nil {
-			return nil, err
-		}
-		return r.latestCached(ctx, access, allowedLibs, limit, key, hasSeries)
-	}
+	slices.Sort(allowedLibs)
 	return r.queryHomeLatest(ctx, access, allowedLibs, limit)
 }
 

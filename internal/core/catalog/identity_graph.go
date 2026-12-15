@@ -804,7 +804,7 @@ func (s *Service) MergeItems(ctx context.Context, targetItemID int64, sourceItem
 		s.InvalidateDetail(sid)
 	}
 	for _, uid := range affectedUsers {
-		s.index.InvalidateUser(uid)
+		s.InvalidateUser(uid)
 	}
 	if res.LibraryID > 0 {
 		_ = s.RefreshLibrary(ctx, res.LibraryID)
@@ -834,7 +834,7 @@ func (s *Service) SplitVersion(ctx context.Context, sourceItemID int64, versionI
 	s.InvalidateDetail(res.NewItemID)
 	for _, uid := range res.AffectedUserIDs {
 		if uid > 0 {
-			s.index.InvalidateUser(uid)
+			s.InvalidateUser(uid)
 		}
 	}
 	if res.LibraryID > 0 {
