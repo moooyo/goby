@@ -2,14 +2,12 @@ package compute
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"sync/atomic"
 	"time"
 
 	"github.com/moooyo/goby/internal/kernel/cmaf/hls"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
-	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/segcache"
 )
 
@@ -26,34 +24,6 @@ func setActiveBatchSize(ctx context.Context, batchSize int) {
 	if rec, ok := ctx.Value(batchModeContextKey{}).(*atomic.Int32); ok && rec != nil {
 		rec.Store(int32(batchSize))
 	}
-}
-
-func (s *Scheduler) publishSeekPreempt(ev seekPreemptEvent) {
-	if s.preemptPubCh == nil || ev.SessionID <= 0 {
-		return
-	}
-	select {
-	case s.preemptPubCh <- ev:
-	default:
-	}
-}
-
-func (s *Scheduler) runPreemptPublisher() {
-	defer s.wg.Done()
-	for {
-		select {
-		case <-s.baseCtx.Done():
-			return
-		case ev := <-s.preemptPubCh:
-			pubCtx, cancel := context.WithTimeout(s.baseCtx, 2*time.Second)
-			_ = s.cfg.EventBus.Publish(pubCtx, bus.TopicSeekPreempt, ev)
-			cancel()
-		}
-	}
-}
-
-func (s *Scheduler) nextPeerEventSeq() uint64 {
-	return s.peerEventSeq.Add(1)
 }
 
 func (s *Scheduler) isStaleLocalIntent(sessionID int64, lane string, intentRev int64) bool {
@@ -89,10 +59,6 @@ func (s *Scheduler) isStaleLocalIntentLocked(sessionID int64, lane string, inten
 	return false
 }
 
-// Keep an LRU of historical lanes instead of scanning every viewer under mu
-// on each admission. A lane may become active after being queued; unqueue it
-// lazily and put it back only when its session is released. Live sessions
-// never lose their ordering fence even if they alone exceed the history cap.
 func (s *Scheduler) setIntentStateLocked(key sessionLaneKey, st laneIntentState) {
 	st.history = s.intentStates[key].history
 	if st.history != nil {
@@ -123,256 +89,8 @@ func (s *Scheduler) recordLocalIntentLocked(sessionID int64, lane string, intent
 	if advanced {
 		prev.intentRev = intentRev
 	}
-	prev.lastNodeID = s.nodeID
 	s.setIntentStateLocked(k, prev)
 	return advanced
-}
-
-func (s *Scheduler) isPeerSeqFreshLocked(nodeID string, sessionID int64, lane string, seq uint64) bool {
-	prev := s.peerSeenSeq[peerSeqKey{nodeID: nodeID, sessionID: sessionID, lane: lane}]
-	if seq == 0 {
-		return prev == 0
-	}
-	return seq > prev
-}
-
-func (s *Scheduler) commitPeerSeqLocked(nodeID string, sessionID int64, lane string, seq uint64) {
-	k := peerSeqKey{nodeID: nodeID, sessionID: sessionID, lane: lane}
-	if _, exists := s.peerSeenSeq[k]; !exists && len(s.peerSeenSeq) >= maxPeerSeenEntries {
-		for evictKey := range s.peerSeenSeq {
-			delete(s.peerSeenSeq, evictKey)
-			break
-		}
-	}
-	s.peerSeenSeq[k] = seq
-}
-
-// acceptPeerIntentLocked orders an incoming cross-node control event by
-// playback instance, intent revision, lane, and operation scope alongside
-// per-sender sequence monotonicity. Stale, duplicate, or ambiguous events are
-// rejected before mutating any scheduler state.
-func (s *Scheduler) acceptPeerIntentLocked(
-	pe seekPreemptEvent,
-	op bus.SeekPreemptOp,
-	lane string,
-	sess *sessionState,
-) bool {
-	if !s.isPeerSeqFreshLocked(pe.NodeID, pe.SessionID, lane, pe.Seq) {
-		return false
-	}
-
-	lKey := sessionLaneKey{sessionID: pe.SessionID, lane: lane}
-	state := s.intentStates[lKey]
-	hasPeerRev := pe.IntentRevision > 0
-	hasLocalRev := state.intentRev > 0
-
-	switch {
-	case hasPeerRev && hasLocalRev:
-		if pe.IntentRevision < state.intentRev {
-			return false
-		}
-		if pe.IntentRevision == state.intentRev {
-			if op == bus.SeekPreemptOpStopAll {
-				if state.stoppedRev >= pe.IntentRevision {
-					return false
-				}
-				state.stoppedRev = pe.IntentRevision
-				state.lastNodeID = pe.NodeID
-				s.setIntentStateLocked(lKey, state)
-				s.commitPeerSeqLocked(pe.NodeID, pe.SessionID, lane, pe.Seq)
-				return true
-			}
-			if state.stoppedRev >= pe.IntentRevision {
-				return false
-			}
-			if state.lastNodeID == pe.NodeID {
-				s.setIntentStateLocked(lKey, state)
-				s.commitPeerSeqLocked(pe.NodeID, pe.SessionID, lane, pe.Seq)
-				return true
-			}
-			// Different origin nodes emitting the same intent revision have
-			// ambiguous causal order: preserve the current valid local consumer
-			// and let bounded idle leases expire genuinely abandoned demand.
-			if sess != nil && sess.intentRev < pe.IntentRevision {
-				s.commitPeerSeqLocked(pe.NodeID, pe.SessionID, lane, pe.Seq)
-				return true
-			}
-			return false
-		}
-		state.intentRev = pe.IntentRevision
-		if op == bus.SeekPreemptOpStopAll {
-			state.stoppedRev = pe.IntentRevision
-		}
-		state.lastNodeID = pe.NodeID
-		s.setIntentStateLocked(lKey, state)
-		s.commitPeerSeqLocked(pe.NodeID, pe.SessionID, lane, pe.Seq)
-		return true
-
-	case hasPeerRev && !hasLocalRev:
-		state.intentRev = pe.IntentRevision
-		if op == bus.SeekPreemptOpStopAll {
-			state.stoppedRev = pe.IntentRevision
-		}
-		state.lastNodeID = pe.NodeID
-		s.setIntentStateLocked(lKey, state)
-		s.commitPeerSeqLocked(pe.NodeID, pe.SessionID, lane, pe.Seq)
-		return true
-
-	case !hasPeerRev && hasLocalRev:
-		if op != bus.SeekPreemptOpStopAll {
-			return false
-		}
-		if state.intentRev > state.stoppedRev {
-			state.stoppedRev = state.intentRev
-		}
-		state.lastNodeID = pe.NodeID
-		s.setIntentStateLocked(lKey, state)
-		s.commitPeerSeqLocked(pe.NodeID, pe.SessionID, lane, pe.Seq)
-		return true
-
-	default:
-		if op != bus.SeekPreemptOpStopAll && sess != nil && (len(sess.subs) > 0 || sess.pendingCount > 0) {
-			return false
-		}
-		s.commitPeerSeqLocked(pe.NodeID, pe.SessionID, lane, pe.Seq)
-		return true
-	}
-}
-
-func (s *Scheduler) handleSeekPreemptEvent(_ context.Context, ev bus.Event) {
-	if len(ev.Payload) == 0 {
-		return
-	}
-	var pe seekPreemptEvent
-	if err := json.Unmarshal(ev.Payload, &pe); err != nil {
-		return
-	}
-	if pe.SessionID <= 0 || pe.NodeID == "" || pe.NodeID == s.nodeID || pe.IntentRevision < 0 {
-		return
-	}
-	op := pe.Op
-	switch op {
-	case bus.SeekPreemptOpSeek, bus.SeekPreemptOpDetach, bus.SeekPreemptOpStopAll:
-	default:
-		return
-	}
-
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return
-	}
-	if op == bus.SeekPreemptOpStopAll {
-		if pe.IntentRevision > 0 && s.maxSessionIntentRevLocked(pe.SessionID) > pe.IntentRevision {
-			s.mu.Unlock()
-			return
-		}
-		for _, lane := range []string{"video", "audio"} {
-			sess := s.sessions[sessionLaneKey{sessionID: pe.SessionID, lane: lane}]
-			if !s.acceptPeerIntentLocked(pe, op, lane, sess) {
-				continue
-			}
-			s.cancelSessionPrefetchesForLaneLocked(pe.SessionID, lane)
-			if sess == nil {
-				continue
-			}
-			sess.gen++
-			close(sess.genCh)
-			sess.genCh = make(chan struct{})
-			s.clearPendingStartLocked(sess, nil)
-			s.detachSessionStreamLocked(sess, false, true)
-			if sess.teardownStream != nil && sess.teardownStream.slotOwner == sess {
-				sess.teardownStream.retainSlotOnExit = false
-			}
-			s.detachAllSubsLocked(sess)
-			s.maybeReleaseSlotLocked(sess)
-		}
-		s.mu.Unlock()
-		return
-	}
-
-	lane := pe.Lane
-	if lane == "" {
-		lane = sessionLaneForStreamKey(pe.StreamKey)
-	}
-	if lane != "video" && lane != "audio" {
-		s.mu.Unlock()
-		return
-	}
-	sess := s.sessions[sessionLaneKey{sessionID: pe.SessionID, lane: lane}]
-	if !s.acceptPeerIntentLocked(pe, op, lane, sess) {
-		s.mu.Unlock()
-		return
-	}
-
-	// Whole-lane detach (no replacement StreamKey) detaches all demand on this
-	// lane while leaving sibling lanes and shared producers with other
-	// subscribers intact.
-	if op == bus.SeekPreemptOpDetach && pe.StreamKey == "" {
-		s.cancelSessionPrefetchesForLaneLocked(pe.SessionID, lane)
-		if sess != nil {
-			sess.gen++
-			close(sess.genCh)
-			sess.genCh = make(chan struct{})
-			s.clearPendingStartLocked(sess, nil)
-			s.detachSessionStreamLocked(sess, false, true)
-			if sess.teardownStream != nil && sess.teardownStream.slotOwner == sess {
-				sess.teardownStream.retainSlotOnExit = false
-			}
-			s.detachAllSubsLocked(sess)
-			s.maybeReleaseSlotLocked(sess)
-		}
-		s.mu.Unlock()
-		return
-	}
-
-	s.cancelSessionPrefetchesByKeyLocked(pe.SessionID, lane, pe.StreamKey, pe.TargetSegment, pe.IntentRevision)
-
-	if sess == nil {
-		s.mu.Unlock()
-		return
-	}
-
-	newerIntent := pe.IntentRevision > 0 && sess.intentRev < pe.IntentRevision
-	preemptStream := false
-	if sess.stream != nil {
-		if sess.stream.streamKey.String() != pe.StreamKey ||
-			!sess.stream.covers(pe.TargetSegment, s.cfg.MaxForwardSkipSegments) ||
-			(op == bus.SeekPreemptOpSeek && newerIntent) {
-			preemptStream = true
-		}
-	}
-	preemptPending := false
-	if sess.pendingStartCh != nil {
-		if sess.pendingStreamKey.String() != pe.StreamKey ||
-			(pe.TargetSegment >= 0 && (pe.TargetSegment < sess.pendingStartSeg || pe.TargetSegment > sess.pendingStartSeg+s.cfg.MaxForwardSkipSegments)) ||
-			newerIntent {
-			preemptPending = true
-		}
-	}
-	detachedSubs := s.detachObsoleteSubsByKeyLocked(sess, pe.StreamKey, pe.TargetSegment, pe.IntentRevision)
-	if pe.IntentRevision > sess.intentRev {
-		sess.intentRev = pe.IntentRevision
-	}
-	if !preemptStream && !preemptPending && len(detachedSubs) == 0 {
-		s.mu.Unlock()
-		return
-	}
-
-	if preemptPending {
-		sess.gen++
-		close(sess.genCh)
-		sess.genCh = make(chan struct{})
-		s.clearPendingStartLocked(sess, nil)
-		if sess.teardownStream != nil && sess.teardownStream.slotOwner == sess {
-			sess.teardownStream.slotOwner = nil
-		}
-	}
-	if preemptStream && sess.stream != nil {
-		s.detachSessionStreamLocked(sess, false, true)
-	}
-	s.maybeReleaseSlotLocked(sess)
-	s.mu.Unlock()
 }
 
 var errBatchComplete = errors.New("compute: short batch complete")

@@ -19,6 +19,7 @@ const (
 type homeLatestCacheEntry struct {
 	items         []ItemSummary
 	itemIDs       []int64
+	libs          []int64
 	hasContainers bool
 	hasSeries     bool
 	cachedAt      time.Time
@@ -44,6 +45,23 @@ func (r *PGRepository) resetHomeLatest() {
 	r.homeLatestMu.Unlock()
 }
 
+// InvalidateHomeLatest evicts cached Home Latest snapshots affected by a
+// mutation in libraryID (or all snapshots when libraryID <= 0).
+func (r *PGRepository) InvalidateHomeLatest(libraryID int64) {
+	if libraryID <= 0 {
+		r.resetHomeLatest()
+		return
+	}
+	r.homeLatestMu.Lock()
+	r.homeLatestEpoch++
+	for k, entry := range r.homeLatestCache {
+		if entry == nil || slices.Contains(entry.libs, libraryID) {
+			delete(r.homeLatestCache, k)
+		}
+	}
+	r.homeLatestMu.Unlock()
+}
+
 func (r *PGRepository) latestKey(libs []int64, limit int) latestFlightKey {
 	key := latestFlightKey{scope: homeLatestCacheKey(libs, limit)}
 	r.homeLatestMu.RLock()
@@ -65,7 +83,7 @@ func (r *PGRepository) getHomeLatestCache(key latestFlightKey) *homeLatestCacheE
 	return entry
 }
 
-func (r *PGRepository) storeHomeLatestCache(key latestFlightKey, items []ItemSummary, hasSeries bool) {
+func (r *PGRepository) storeHomeLatestCache(key latestFlightKey, libs []int64, items []ItemSummary, hasSeries bool) {
 	staticItems := cloneItemSummaries(items)
 	ids := make([]int64, len(items))
 	hasContainers := false
@@ -79,6 +97,7 @@ func (r *PGRepository) storeHomeLatestCache(key latestFlightKey, items []ItemSum
 	entry := &homeLatestCacheEntry{
 		items:         staticItems,
 		itemIDs:       ids,
+		libs:          slices.Clone(libs),
 		hasContainers: hasContainers,
 		hasSeries:     hasSeries,
 		cachedAt:      time.Now(),
@@ -118,7 +137,7 @@ func (r *PGRepository) latestCached(ctx context.Context, access UserAccess, libs
 		if err != nil {
 			return nil, err
 		}
-		r.storeHomeLatestCache(key, page, hasSeries)
+		r.storeHomeLatestCache(key, libs, page, hasSeries)
 		return page, nil
 	})
 	if err != nil {

@@ -2,6 +2,7 @@ package compute
 
 import (
 	"context"
+	"os"
 	"os/exec"
 	"slices"
 	"sort"
@@ -101,10 +102,13 @@ func MergeVideoCodecs(groups ...[]string) []string {
 }
 
 // ResolveLocalHelperBin resolves the configured goby-media-worker binary path,
-// falling back to PATH discovery when configuredBin is empty.
+// falling back to GOBY_MEDIA_WORKER_BIN and PATH discovery when configuredBin is empty.
 func ResolveLocalHelperBin(configuredBin string) string {
 	if explicit := strings.TrimSpace(configuredBin); explicit != "" {
 		return explicit
+	}
+	if envBin := strings.TrimSpace(os.Getenv("GOBY_MEDIA_WORKER_BIN")); envBin != "" {
+		return envBin
 	}
 	if found, err := exec.LookPath("goby-media-worker"); err == nil {
 		return found

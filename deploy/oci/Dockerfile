@@ -75,7 +75,7 @@ COPY cmd/goby-gpu-helper ./cmd/goby-gpu-helper
 COPY cmd/goby-search ./cmd/goby-search
 RUN mkdir -p /out \
     && (cd cmd/goby-gpu-helper \
-        && cargo build --release --bin goby-media-worker \
+        && cargo build --release --locked --bin goby-media-worker \
         && cp target/release/goby-media-worker /out/goby-media-worker) \
     && (cd cmd/goby-search \
         && cargo build --release --locked \

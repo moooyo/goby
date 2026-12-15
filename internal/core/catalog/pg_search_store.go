@@ -168,21 +168,32 @@ func (r *PGRepository) FetchSearchItemIDsUpdatedSince(
 	if err := r.ensurePool(); err != nil {
 		return nil, nil, time.Time{}, err
 	}
-	if limit <= 0 {
-		limit = 2000
-	}
 	if err := r.pool.QueryRow(ctx, `SELECT now()`).Scan(&serverNow); err != nil {
 		return nil, nil, time.Time{}, fmt.Errorf("catalog: fetch pg now for search sweep: %w", err)
 	}
-	rows, err := r.pool.Query(ctx, `
-		SELECT ci.id, (ci.deleted_at IS NOT NULL OR l.deleted_at IS NOT NULL) AS is_deleted
-		FROM catalog_items ci
-		JOIN libraries l ON l.id = ci.library_id
-		WHERE ci.search_updated_at >= $1
-		ORDER BY ci.search_updated_at ASC, ci.id ASC
-		LIMIT $2`,
-		since.UTC(), limit,
+	var (
+		rows pgx.Rows
 	)
+	if limit > 0 {
+		rows, err = r.pool.Query(ctx, `
+			SELECT ci.id, (ci.deleted_at IS NOT NULL OR l.deleted_at IS NOT NULL) AS is_deleted
+			FROM catalog_items ci
+			JOIN libraries l ON l.id = ci.library_id
+			WHERE ci.search_updated_at >= $1
+			ORDER BY ci.search_updated_at ASC, ci.id ASC
+			LIMIT $2`,
+			since.UTC(), limit,
+		)
+	} else {
+		rows, err = r.pool.Query(ctx, `
+			SELECT ci.id, (ci.deleted_at IS NOT NULL OR l.deleted_at IS NOT NULL) AS is_deleted
+			FROM catalog_items ci
+			JOIN libraries l ON l.id = ci.library_id
+			WHERE ci.search_updated_at >= $1
+			ORDER BY ci.search_updated_at ASC, ci.id ASC`,
+			since.UTC(),
+		)
+	}
 	if err != nil {
 		return nil, nil, time.Time{}, fmt.Errorf("catalog: fetch search items updated since %s: %w", since.UTC().Format(time.RFC3339), err)
 	}

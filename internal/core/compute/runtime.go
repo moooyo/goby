@@ -15,9 +15,8 @@ import (
 // HelperRuntimeConfig configures local resident Rust goby-media-worker pool
 // construction, startup hardware probing, and local transcode runner assembly.
 type HelperRuntimeConfig struct {
-	DatasetGeneration string
-	NodeID            string
-	HelperBin         string
+	NodeID           string
+	HelperBin        string
 	HelperArgs        []string
 	HWBackend         string
 	HWDevice          string

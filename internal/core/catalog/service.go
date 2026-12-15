@@ -315,6 +315,9 @@ func (s *Service) RefreshAll(ctx context.Context) error {
 }
 
 func (s *Service) RefreshLibrary(ctx context.Context, libraryID int64) error {
+	if repo, ok := s.repo.(interface{ InvalidateHomeLatest(int64) }); ok {
+		repo.InvalidateHomeLatest(libraryID)
+	}
 	s.invalidateNavigation()
 	s.InvalidateLibraryDetails(libraryID)
 	if s.repo == nil {
@@ -329,6 +332,9 @@ func (s *Service) RefreshLibrary(ctx context.Context, libraryID int64) error {
 func (s *Service) RemoveLibrary(libraryID int64) {
 	if s == nil {
 		return
+	}
+	if repo, ok := s.repo.(interface{ InvalidateHomeLatest(int64) }); ok {
+		repo.InvalidateHomeLatest(libraryID)
 	}
 	s.libsMu.Lock()
 	s.libsEpoch++
@@ -351,6 +357,9 @@ func (s *Service) RemoveLibrary(libraryID int64) {
 // RefreshItems invalidates cached ItemDetails for itemIDs and advances the
 // library catalog generation so cached Home views refresh on the next read.
 func (s *Service) RefreshItems(_ context.Context, libraryID int64, groups ...[]int64) error {
+	if repo, ok := s.repo.(interface{ InvalidateHomeLatest(int64) }); ok {
+		repo.InvalidateHomeLatest(libraryID)
+	}
 	if s.detailCache != nil {
 		for _, ids := range groups {
 			s.detailCache.invalidateItems(ids)

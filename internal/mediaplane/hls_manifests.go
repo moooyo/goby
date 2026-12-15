@@ -2,7 +2,6 @@ package mediaplane
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/http"
 	"path"
@@ -23,12 +22,6 @@ func (s *Service) ServeRemuxMaster(ctx context.Context, w http.ResponseWriter, r
 	}
 	cached, err := s.getOrLoadIndex(ctx, asset)
 	if err != nil {
-		if errors.Is(err, cmaf.ErrUnsupported) && s.transcoder != nil && asset.DurationMS > 0 {
-			if rc, ok := requestClaimsFromContext(ctx); ok && !rc.AllowTranscode {
-				return ErrForbidden
-			}
-			return s.serveFallbackTranscodeMaster(ctx, w, r, asset, "", rawQuery)
-		}
 		return err
 	}
 	if cached.index.VideoTrack == nil {
@@ -110,12 +103,6 @@ func (s *Service) ServeRemuxPlaylist(ctx context.Context, w http.ResponseWriter,
 	}
 	cached, err := s.getOrLoadIndex(ctx, asset)
 	if err != nil {
-		if errors.Is(err, cmaf.ErrUnsupported) && s.transcoder != nil && asset.DurationMS > 0 {
-			if rc, ok := requestClaimsFromContext(ctx); ok && !rc.AllowTranscode {
-				return ErrForbidden
-			}
-			return s.serveFallbackTranscodePlaylist(ctx, w, r, asset, track, rawQuery)
-		}
 		return err
 	}
 	if _, _, _, err := resolveRemuxTrack(cached.index, track); err != nil {
@@ -215,12 +202,6 @@ func (s *Service) ServeHybridMaster(ctx context.Context, w http.ResponseWriter, 
 	}
 	cached, err := s.getOrLoadIndex(ctx, asset)
 	if err != nil {
-		if errors.Is(err, cmaf.ErrUnsupported) && s.transcoder != nil && asset.DurationMS > 0 {
-			if rc, ok := requestClaimsFromContext(ctx); ok && !rc.AllowTranscode {
-				return ErrForbidden
-			}
-			return s.serveFallbackTranscodeMaster(ctx, w, r, asset, profile, rawQuery)
-		}
 		return err
 	}
 	if cached.index.VideoTrack == nil {
@@ -594,104 +575,6 @@ func normalizeAudioCodecName(codec string) string {
 	default:
 		return strings.ToLower(strings.TrimSpace(codec))
 	}
-}
-
-// serveFallbackTranscodeMaster seamlessly transitions a Tier 1 (remux) or Tier 2
-// (hybrid) master playlist request to a Tier 3 deterministic-grid transcode
-// master when pure-Go CMAF indexing returns cmaf.ErrUnsupported. All emitted
-// URIs stay under /media/v1/assets/{assetID}/ so the existing ticket authorizes
-// cleanly with zero 403.
-func (s *Service) serveFallbackTranscodeMaster(ctx context.Context, w http.ResponseWriter, r *http.Request, asset AssetMeta, sourceProfile, rawQuery string) error {
-	fallbackProfile := s.buildFallbackTranscodeProfile(ctx, asset, sourceProfile, "")
-	primaryURI := resolveTranscodeAssetURI(r, asset.AssetID, fallbackProfile, "video/main.m3u8")
-	effQuery := rawQuery
-	if sourceProfile != "" && ticket.ExtractQueryParam(rawQuery, "audio_profile") == "" {
-		acodec := ""
-		ch := 2
-		selIdx := -1
-		if spec, ok := s.LookupTranscodeSpec(sourceProfile); ok {
-			acodec = spec.AudioCodec
-			if spec.AudioChannels > 0 {
-				ch = spec.AudioChannels
-			}
-			selIdx = spec.SelectedAudioIdx
-		} else if strings.Contains(strings.ToLower(sourceProfile), "opus") {
-			acodec = "opus"
-		}
-		if acodec != "" {
-			ap := playback.EncodeAudioProfileToken(acodec, ch, selIdx)
-			if effQuery != "" {
-				effQuery += "&audio_profile=" + ap
-			} else {
-				effQuery = "audio_profile=" + ap
-			}
-		}
-	}
-	w.Header().Set("X-Goby-Fallback-Tier", string(playback.TierWindowTranscode))
-	return s.serveTranscodeMaster(ctx, w, r, asset, false, fallbackProfile, effQuery, primaryURI)
-}
-
-// serveFallbackTranscodePlaylist seamlessly transitions a Tier 1 remux media
-// playlist request to a Tier 3 deterministic-grid media playlist when pure-Go
-// CMAF indexing returns cmaf.ErrUnsupported.
-func (s *Service) serveFallbackTranscodePlaylist(ctx context.Context, w http.ResponseWriter, r *http.Request, asset AssetMeta, track, rawQuery string) error {
-	startMS, err := parseStartMSQuery(rawQuery)
-	if err != nil {
-		return err
-	}
-	win := resolveMediaWindow(ctx, nil, asset.DurationMS)
-	if win.durationMS <= 0 {
-		return ErrInvalidRequest
-	}
-	fallbackProfile := s.buildFallbackTranscodeProfile(ctx, asset, "", track)
-	tq := ticketQueryOnly(rawQuery)
-	body, err := hls.BuildFixedGridPlaylist(hls.FixedGridPlaylistSpec{
-		DurationMS: win.durationMS,
-		GridMS:     s.gridMS,
-		StartMS:    startMS,
-		InitURI:    appendQuery(resolveTranscodeAssetURI(r, asset.AssetID, fallbackProfile, "video/init.mp4"), tq),
-		SegmentURI: func(index int, _, _ int64) string {
-			return appendQuery(resolveTranscodeAssetURI(r, asset.AssetID, fallbackProfile, fmt.Sprintf("video/seg/%d.m4s", index)), tq)
-		},
-	})
-	if err != nil {
-		return fmt.Errorf("%w: %v", ErrInvalidRequest, err)
-	}
-	w.Header().Set("X-Goby-Fallback-Tier", string(playback.TierWindowTranscode))
-	writeBytesResponse(w, r, contentTypeHLS, cacheControlPlaylist, body)
-	return nil
-}
-
-func (s *Service) buildFallbackTranscodeProfile(ctx context.Context, asset AssetMeta, sourceProfile, track string) string {
-	srcW, srcH := 1920, 1080
-	if asset.Video != nil && asset.Video.Width > 0 && asset.Video.Height > 0 {
-		srcW, srcH = asset.Video.Width, asset.Video.Height
-	}
-	var maxW, maxH int
-	var maxBPS int64
-	if rc, ok := requestClaimsFromContext(ctx); ok {
-		maxW = rc.MaxVideoWidth
-		maxH = rc.MaxVideoHeight
-		maxBPS = rc.MaxBitrateBPS
-	}
-	rung := playback.SnapToLadder(srcW, srcH, maxW, maxH, maxBPS)
-	targetW, targetH := playback.FitDimensions(srcW, srcH, rung.Width, rung.Height)
-
-	toneMapSDR := false
-	if asset.Video != nil && (asset.Video.DVProfile > 0 || isHDRColorTransfer(asset.Video.ColorTransfer)) {
-		toneMapSDR = true
-	}
-
-	return playback.EncodeVideoProfileToken(playback.ProfileSpec{
-		Label:           rung.Name,
-		VideoCodec:      "h264",
-		TargetWidth:     targetW,
-		TargetHeight:    targetH,
-		VideoBitrateBPS: rung.BitrateBPS,
-		TargetBitDepth:  8,
-		ToneMapSDR:      toneMapSDR,
-		BurnSubtitleIdx: -1,
-	})
 }
 
 func isHDRColorTransfer(transfer string) bool {

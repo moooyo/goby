@@ -170,7 +170,7 @@ func TestPG17MixedDelivery(t *testing.T) {
 			}
 			if mixed {
 				lo := 2 + (epoch-1)*32
-				exec(`WITH removed AS (DELETE FROM catalog_items WHERE id BETWEEN $1::int AND $1::int+31 RETURNING id),
+				exec(`WITH removed AS (UPDATE catalog_items SET deleted_at=now(), search_updated_at=now() WHERE id BETWEEN $1::int AND $1::int+31 RETURNING id),
 					added AS (INSERT INTO catalog_items(id,library_id,kind,title,sort_title,search_updated_at)
 					 SELECT $2::int+id-1,1,'movie','Replacement '||id,lpad(id::text,8,'0'),now() FROM removed RETURNING id),
 					edited AS (UPDATE catalog_items SET title=$3||' '||id, search_updated_at=now() WHERE id BETWEEN 501 AND 2548 RETURNING id)

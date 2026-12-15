@@ -12,34 +12,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "goby-cpu-helper"
-version = "0.1.0"
-dependencies = [
- "goby-audio",
- "goby-cpu-jobs",
- "goby-helper-wire",
- "goby-index",
- "goby-libav",
- "serde_json",
-]
-
-[[package]]
 name = "goby-cpu-jobs"
 version = "0.1.0"
 dependencies = [
  "goby-helper-wire",
- "goby-index",
  "goby-libav",
  "serde",
- "serde_json",
-]
-
-[[package]]
-name = "goby-font-helper"
-version = "0.1.0"
-dependencies = [
- "goby-font-subset",
- "goby-helper-wire",
  "serde_json",
 ]
 
@@ -53,29 +31,9 @@ dependencies = [
 ]
 
 [[package]]
-name = "goby-gpu-helper"
-version = "0.1.0"
-dependencies = [
- "goby-audio",
- "goby-helper-wire",
- "goby-libav",
- "goby-video",
- "serde_json",
-]
-
-[[package]]
 name = "goby-helper-wire"
 version = "0.1.0"
 dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "goby-index"
-version = "0.1.0"
-dependencies = [
- "goby-helper-wire",
  "serde",
  "serde_json",
 ]
@@ -86,6 +44,20 @@ version = "0.1.0"
 dependencies = [
  "goby-helper-wire",
  "goby-mediaframe",
+]
+
+[[package]]
+name = "goby-media-worker"
+version = "0.1.0"
+dependencies = [
+ "goby-audio",
+ "goby-cpu-jobs",
+ "goby-font-subset",
+ "goby-helper-wire",
+ "goby-libav",
+ "goby-video",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
