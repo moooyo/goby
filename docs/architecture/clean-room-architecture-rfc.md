@@ -39,7 +39,7 @@ The [node lifecycle](../../cmd/goby/node_lifecycle.go) separates construction fr
 1. Opens foreground and background PostgreSQL pools and runs baseline schema initialization.
 2. Initializes split blob stores (`PGCustomBlobStore` for curated assets, local NVMe directory for rebuildable derivatives, and `LayeredStore` for unified reads), loads signing keys, and warms the in-memory revocation cache.
 3. Wires direct typed callbacks (`media.CatalogProjector`, `identity.OnRevocation`, `playstate.OnDelta`/`OnLiveSessionChanged`, `jobs.Runner.Wake`/`OnChanged`) and starts the `goby-search` subprocess, the three isolated `goby-media-worker` pools (`VideoPool` on `--profile gpu`, `InteractiveCPUPool` and `BackgroundCPUPool` on `--profile cpu`), playstate flusher, and background job consumers.
-4. Exposes the HTTP listener (default `:8096`) with `/healthz` and `/readyz`.
+4. Exposes the HTTP listener (default `:8096`) with `/healthz` (unauthenticated liveness/readiness check backed by PostgreSQL ping).
 
 On shutdown, the server stops accepting HTTP requests, cancels periodic loops, lets active handlers and background jobs exit cleanly, synchronously flushes dirty playstate, and closes helper subprocesses, caches and database pools. Any interrupted durable job remains recoverable via lease expiry on restart.
 
