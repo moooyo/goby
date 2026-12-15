@@ -112,8 +112,7 @@ func TestSchedulerSeekByTimeSingleSegmentThenResumesNormalBatch(t *testing.T) {
 			sched, err := NewScheduler(runner, cache, SchedulerConfig{
 				MaxPoolSlots:  2,
 				BatchSegments: 4,
-				SeekDebounce:  -1,
-				IdleTimeout:   -1,
+					IdleTimeout:   -1,
 			})
 			if err != nil {
 				t.Fatalf("NewScheduler: %v", err)
@@ -287,7 +286,6 @@ func TestSchedulerSeekByTimeDoesNotTruncateInitOrSharedProducer(t *testing.T) {
 	sched, err := NewScheduler(runner, cache, SchedulerConfig{
 		MaxPoolSlots:  2,
 		BatchSegments: 4,
-		SeekDebounce:  -1,
 		IdleTimeout:   -1,
 	})
 	if err != nil {
@@ -434,8 +432,7 @@ func TestSchedulerMaybePrefetchNextBatchUnlockRelockWindowStaleness(t *testing.T
 			sched, err := NewScheduler(runner, hookStore, SchedulerConfig{
 				MaxPoolSlots:  2,
 				BatchSegments: 4,
-				SeekDebounce:  -1,
-				IdleTimeout:   -1,
+					IdleTimeout:   -1,
 			})
 			if err != nil {
 				t.Fatalf("NewScheduler: %v", err)
@@ -542,7 +539,6 @@ func TestSchedulerPrefetchCancelSharedSubscriberAndNoZombieBatchTracker(t *testi
 		sched, err := NewScheduler(runner, cache, SchedulerConfig{
 			MaxPoolSlots:  2,
 			BatchSegments: 4,
-			SeekDebounce:  -1,
 			IdleTimeout:   -1,
 		})
 		if err != nil {
@@ -655,8 +651,7 @@ func TestSchedulerPrefetchCancelSharedSubscriberAndNoZombieBatchTracker(t *testi
 				sched, err := NewScheduler(runner, cache, SchedulerConfig{
 					MaxPoolSlots:  2,
 					BatchSegments: 4,
-					SeekDebounce:  -1,
-					IdleTimeout:   -1,
+							IdleTimeout:   -1,
 				})
 				if err != nil {
 					t.Fatalf("NewScheduler: %v", err)
@@ -711,7 +706,6 @@ func TestSchedulerBatchLanesIsolationAndCapacity(t *testing.T) {
 	sched, err := NewScheduler(runner, cache, SchedulerConfig{
 		MaxPoolSlots:  4,
 		BatchSegments: 4,
-		SeekDebounce:  -1,
 		IdleTimeout:   -1,
 	})
 	if err != nil {
@@ -771,7 +765,6 @@ func TestSchedulerBatchLanesIsolationAndCapacity(t *testing.T) {
 		sched2, err := NewScheduler(runner, cache, SchedulerConfig{
 			MaxPoolSlots:  4,
 			BatchSegments: 4,
-			SeekDebounce:  -1,
 			IdleTimeout:   -1,
 		})
 		if err != nil {

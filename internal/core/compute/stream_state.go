@@ -8,7 +8,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/platform/segcache"
@@ -78,6 +77,7 @@ type activeStream struct {
 	warmStreamKey     string // helper stream_key for warm CachedStreamSession affinity on release
 	startSeg          int
 	jumpStart         bool // immutable after registration; only yield speculative work
+	burstClamped      bool // immutable after registration; rapid back-to-back seek clamped to 1 segment
 	startedAsPrefetch bool // immutable after registration; gates speculative prefetch yield check without locking
 
 	ctx    context.Context
@@ -470,7 +470,6 @@ type sessionState struct {
 	stream         *activeStream
 	teardownStream *activeStream
 	subs           map[*sessionSubRef]struct{}
-	lastSeekAt     time.Time
 
 	// In-flight start tracking so concurrent cold-start requests for the same
 	// session and stream (e.g., init.mp4 + seg/0.m4s) coalesce instead of

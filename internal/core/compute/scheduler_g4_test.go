@@ -108,7 +108,6 @@ func TestG4_E7_OwnerSeeksMidSegmentRemainingSubscriberCompletesAndTrimsLookahead
 			sched, err := NewScheduler(runner, cache, SchedulerConfig{
 				MaxPoolSlots:      tc.maxSlots,
 				QueueTimeout:      3 * time.Second,
-				SeekDebounce:      -1,
 				LookaheadSegments: 6,
 				IdleTimeout:       30 * time.Second,
 			})
@@ -305,7 +304,6 @@ func TestG4_E7_OwnerReleaseSessionMidSegmentKeepsProducerAliveForSubscriber(t *t
 
 	sched, err := NewScheduler(runner, cache, SchedulerConfig{
 		MaxPoolSlots:      1,
-		SeekDebounce:      -1,
 		LookaheadSegments: 6,
 		IdleTimeout:       30 * time.Second,
 	})
@@ -440,7 +438,6 @@ func TestG4_E7_OwnerSeeksBeforeFirstWriteRemainingSubscriberCompletes(t *testing
 
 	sched, err := NewScheduler(runner, cache, SchedulerConfig{
 		MaxPoolSlots:      2,
-		SeekDebounce:      -1,
 		LookaheadSegments: 4,
 		IdleTimeout:       -1,
 	})
@@ -532,7 +529,7 @@ func TestG4_SubscriberOnlyDepartureAndLastDepartureLifecycle(t *testing.T) {
 			},
 		}
 
-		sched, err := NewScheduler(runner, cache, SchedulerConfig{MaxPoolSlots: 2, SeekDebounce: -1, IdleTimeout: -1})
+		sched, err := NewScheduler(runner, cache, SchedulerConfig{MaxPoolSlots: 2, IdleTimeout: -1})
 		if err != nil {
 			t.Fatalf("NewScheduler: %v", err)
 		}
@@ -645,7 +642,7 @@ func TestG4_SubscriberOnlyDepartureAndLastDepartureLifecycle(t *testing.T) {
 				},
 			}
 
-			sched, err := NewScheduler(runner, cache, SchedulerConfig{MaxPoolSlots: 1, SeekDebounce: -1, IdleTimeout: -1})
+			sched, err := NewScheduler(runner, cache, SchedulerConfig{MaxPoolSlots: 1, IdleTimeout: -1})
 			if err != nil {
 				t.Fatalf("NewScheduler: %v", err)
 			}
@@ -776,7 +773,6 @@ func TestG4_ObserveCachedSegmentSemanticsAndZeroIO(t *testing.T) {
 	runner := newSyntheticStreamRunner(200, 1*time.Millisecond)
 	sched, err := NewScheduler(runner, guardCache, SchedulerConfig{
 		MaxPoolSlots:      4,
-		SeekDebounce:      -1,
 		LookaheadSegments: 4,
 		IdleTimeout:       30 * time.Second,
 	})
@@ -898,7 +894,7 @@ func TestG4_ObserveCachedSegmentProtectsRemainingSubscriber(t *testing.T) {
 		},
 	}
 
-	sched, err := NewScheduler(runner, cache, SchedulerConfig{MaxPoolSlots: 2, SeekDebounce: -1, LookaheadSegments: 6, IdleTimeout: -1})
+	sched, err := NewScheduler(runner, cache, SchedulerConfig{MaxPoolSlots: 2, LookaheadSegments: 6, IdleTimeout: -1})
 	if err != nil {
 		t.Fatalf("NewScheduler: %v", err)
 	}
@@ -1003,7 +999,6 @@ func TestG4_SlowReaderDoesNotBlockFastReaderOrHoldDetachedProducerSlot(t *testin
 
 	sched, err := NewScheduler(runner, cache, SchedulerConfig{
 		MaxPoolSlots:      1,
-		SeekDebounce:      -1,
 		LookaheadSegments: 6,
 		IdleTimeout:       30 * time.Second,
 	})
@@ -1120,7 +1115,7 @@ func TestG4_WorkerCrashMidSegmentNoPartialCacheNoLeakedSlot(t *testing.T) {
 		},
 	}
 
-	sched, err := NewScheduler(runner, cache, SchedulerConfig{MaxPoolSlots: 1, SeekDebounce: -1, IdleTimeout: -1})
+	sched, err := NewScheduler(runner, cache, SchedulerConfig{MaxPoolSlots: 1, IdleTimeout: -1})
 	if err != nil {
 		t.Fatalf("NewScheduler: %v", err)
 	}
@@ -1243,7 +1238,6 @@ func TestG4_PrefetchStreamProtectsCoalescedSubscriberOnOwnerStop(t *testing.T) {
 	sched, err := NewScheduler(runner, cache, SchedulerConfig{
 		MaxPoolSlots:  2,
 		BatchSegments: 4,
-		SeekDebounce:  -1,
 		IdleTimeout:   -1,
 	})
 	if err != nil {

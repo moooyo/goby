@@ -304,7 +304,7 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 					return errBatchComplete
 				}
 			}
-			if !recordedBatch && req.SessionID > 0 && !req.SeekByTime {
+			if !recordedBatch && req.SessionID > 0 && !req.SeekByTime && !st.burstClamped && s.defaultBatchSize() > 0 {
 				recordedBatch = true
 				s.mu.Lock()
 				if st.isAttachedOwner() {

@@ -304,7 +304,6 @@ func TestDSTSchedulerContinuousSeekAndSlotConservation(t *testing.T) {
 			sched, err := NewScheduler(runner, cache, SchedulerConfig{
 				MaxPoolSlots:           maxSlots,
 				QueueTimeout:           150 * time.Millisecond,
-				SeekDebounce:           6 * time.Millisecond,
 				SeekBurstWindow:        60 * time.Millisecond,
 				LookaheadSegments:      4,
 				MaxForwardSkipSegments: 1,
@@ -499,7 +498,6 @@ func TestDSTMultiViewerSingleFlightCacheCoalescing(t *testing.T) {
 	sched, err := NewScheduler(runner, cache, SchedulerConfig{
 		MaxPoolSlots:      2,
 		QueueTimeout:      2 * time.Second,
-		SeekDebounce:      -1,
 		LookaheadSegments: 4,
 		IdleTimeout:       300 * time.Millisecond,
 	})

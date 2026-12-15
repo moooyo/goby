@@ -1535,7 +1535,12 @@ test('rapid unbuffered seeks coalesce onto the final target and evict distant di
   URL.revokeObjectURL = () => undefined;
 
   const requestedSegs: number[] = [];
-  globalThis.fetch = (async (input: string | URL | Request) => {
+  let seg25Aborted = false;
+  let seg25StartedResolve: (() => void) | null = null;
+  const seg25Started = new Promise<void>((resolve) => {
+    seg25StartedResolve = resolve;
+  });
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const urlStr = String(input);
     if (urlStr.includes('/init.mp4')) {
       return makeStreamResponse(makeInitSegment(14));
@@ -1543,6 +1548,15 @@ test('rapid unbuffered seeks coalesce onto the final target and evict distant di
     const match = /\/seg\/(\d+)\.m4s/.exec(urlStr);
     const segIdx = match ? Number(match[1]) : 0;
     requestedSegs.push(segIdx);
+    if (segIdx === 25) {
+      seg25StartedResolve?.();
+      return await new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          seg25Aborted = true;
+          reject(new DOMException('Aborted', 'AbortError'));
+        });
+      });
+    }
     return makeStreamResponse(makeCmafFragment(0x40 + (segIdx & 0x3f)), {
       'X-Goby-Cache': 'HIT',
       'X-Goby-Seg-Index': String(segIdx),
@@ -1567,7 +1581,6 @@ test('rapid unbuffered seeks coalesce onto the final target and evict distant di
         video: video as unknown as HTMLVideoElement,
         manifest,
         resolveUrl: (p) => `http://localhost${p}`,
-        rapidSeekDebounceMs: 40,
       },
       engine,
     );
@@ -1581,12 +1594,14 @@ test('rapid unbuffered seeks coalesce onto the final target and evict distant di
     sb.ranges = [[0, 60], [400, 420]];
     requestedSegs.length = 0;
 
-    // First seek fires immediately (seg 25 = 100s); rapid follow-ups (120s, 140s, 160s)
-    // coalesce onto only 160s (seg 40), skipping intermediate 120s (30) and 140s (35).
+    // Isolated first seek fires immediately (0ms, seg 25 = 100s); rapid follow-ups (120s, 140s, 160s)
+    // immediately abort seg 25 in flight and coalesce onto only 160s (seg 40) after default 60ms debounce.
     video.currentTime = 100;
     video.dispatchEvent(new Event('seeking'));
+    await seg25Started;
     video.currentTime = 120;
     video.dispatchEvent(new Event('seeking'));
+    assert.equal(seg25Aborted, true, 'rapid burst must immediately abort superseded in-flight pull');
     video.currentTime = 140;
     video.dispatchEvent(new Event('seeking'));
     video.currentTime = 160;
@@ -1784,7 +1799,6 @@ test('E9: rapid seeks 8.1s -> 10.1s -> 1.1s back into buffered [0, 2) resumes or
         video: video as unknown as HTMLVideoElement,
         manifest,
         resolveUrl: (p) => `http://localhost${p}`,
-        rapidSeekDebounceMs: 40,
       },
       engine,
     );
@@ -1798,7 +1812,7 @@ test('E9: rapid seeks 8.1s -> 10.1s -> 1.1s back into buffered [0, 2) resumes or
     // Only [0, 2) is buffered (plus an unrelated distant island [10, 12] to verify we pick [0, 2)'s end, not 12!).
     sb.ranges = [[0, 2], [10, 12]];
 
-    // Rapid sequence from E9: 8.1s (commits) -> 10.1s (rapid burst: aborts in-flight + starts debounce) -> 1.1s (buffered!).
+    // Rapid sequence from E9: 8.1s (commits) -> 10.1s (rapid burst: aborts in-flight + starts default 60ms debounce) -> 1.1s (buffered!).
     video.currentTime = 8.1;
     video.dispatchEvent(new Event('seeking'));
     video.currentTime = 10.1;
@@ -1807,8 +1821,14 @@ test('E9: rapid seeks 8.1s -> 10.1s -> 1.1s back into buffered [0, 2) resumes or
     video.dispatchEvent(new Event('seeking'));
 
     // Resumed lane must pull from contiguous end 2.0s (2000ms -> seg 1, then seg 2, seg 3 -> EOS)
-    // WITHOUT re-fetching seg 0!
+    // WITHOUT re-fetching seg 0 or ever firing the cancelled 10.1s debounced seek!
     await waitFor(() => ms.ended, 2000);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(
+      requestedUrls.some((u) => u.includes('from_ms=10100')),
+      false,
+      `cancelled 10.1s debounce timer must never fire after buffered seek, got ${JSON.stringify(requestedUrls)}`,
+    );
     assert.equal(
       requestedUrls.filter((u) => u.includes('/seg/0.m4s')).length,
       1,

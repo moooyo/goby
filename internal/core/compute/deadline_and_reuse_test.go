@@ -47,7 +47,6 @@ func TestSchedulerDeadlineSchedulingTightContextAndBoundedCrossClassFairness(t *
 		MaxPoolSlots:  1,
 		BatchSegments: 1,
 		QueueTimeout:  4 * time.Second,
-		SeekDebounce:  -1,
 		IdleTimeout:   -1,
 	})
 	if err != nil {
@@ -172,8 +171,7 @@ func TestSchedulerObservableSharedDemandAndSequentialContinuationPriority(t *tes
 			MaxPoolSlots:  1,
 			BatchSegments: 1,
 			QueueTimeout:  4 * time.Second,
-			SeekDebounce:  -1,
-			IdleTimeout:   -1,
+				IdleTimeout:   -1,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -280,8 +278,7 @@ func TestSchedulerObservableSharedDemandAndSequentialContinuationPriority(t *tes
 			MaxPoolSlots:  1,
 			BatchSegments: 4,
 			QueueTimeout:  4 * time.Second,
-			SeekDebounce:  -1,
-			IdleTimeout:   -1,
+				IdleTimeout:   -1,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -353,7 +350,6 @@ func TestSchedulerDeadlineUrgencyNeverInterruptsSharedProducer(t *testing.T) {
 		MaxPoolSlots:  1,
 		BatchSegments: 4,
 		QueueTimeout:  4 * time.Second,
-		SeekDebounce:  -1,
 		IdleTimeout:   -1,
 	})
 	if err != nil {
@@ -464,7 +460,6 @@ func TestSchedulerMixedSoftwareContentionDeadlineMetrics(t *testing.T) {
 		MaxPoolSlots:  maxSlots,
 		BatchSegments: batchSize,
 		QueueTimeout:  8 * time.Second,
-		SeekDebounce:  -1,
 		IdleTimeout:   -1,
 	})
 	if err != nil {
@@ -568,7 +563,6 @@ func BenchmarkSchedulerDeadlineContention(b *testing.B) {
 		MaxPoolSlots:  2,
 		BatchSegments: 4,
 		QueueTimeout:  8 * time.Second,
-		SeekDebounce:  -1,
 		IdleTimeout:   -1,
 	})
 	if err != nil {

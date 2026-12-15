@@ -1234,7 +1234,6 @@ func TestMediaQualityRegressionGate(t *testing.T) {
 		sched, err := compute.NewScheduler(gatedRunner, segStore, compute.SchedulerConfig{
 			MaxPoolSlots:      2,
 			QueueTimeout:      5 * time.Second,
-			SeekDebounce:      -1,
 			LookaheadSegments: 2,
 			IdleTimeout:       15 * time.Second,
 		})

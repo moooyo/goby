@@ -34,7 +34,6 @@ func BenchmarkSchedulerCancelLookup4096Sessions(b *testing.B) {
 		sched, err := NewScheduler(cancelLookupBenchRunner{}, cache, SchedulerConfig{
 			MaxPoolSlots:  8,
 			BatchSegments: 4,
-			SeekDebounce:  -1,
 			IdleTimeout:   -1,
 		})
 		if err != nil {

@@ -7,6 +7,7 @@ import {
   computeDisjointRangesToEvict,
   computeInitialPullPosition,
   computeRewindTargetSec,
+  DEFAULT_RAPID_SEEK_DEBOUNCE_MS,
   findBufferGapTarget,
   findContiguousBufferedEndSec,
   findContiguousBufferedRange,
@@ -382,6 +383,118 @@ test('findContiguousBufferedRange selects exact island and SeekCoordinator notif
     { sec: 1.1, hadPendingAbort: true },
     { sec: 10.1, hadPendingAbort: true },
   ]);
+
+  coord.destroy();
+});
+
+test('SeekCoordinator single-point default 60ms coalescing: isolated immediate, buffered immediate cancels pending debounce, rapid burst aborts immediately and commits once', async () => {
+  assert.equal(DEFAULT_RAPID_SEEK_DEBOUNCE_MS, 60);
+
+  let clockMs = 1000;
+  const coord = new SeekCoordinator({
+    nowMs: () => clockMs,
+  });
+
+  const committed: Array<{ sec: number; epoch: number }> = [];
+  const bufferedLandings: Array<{ sec: number; hadPendingAbort: boolean; epoch: number }> = [];
+  let abortCount = 0;
+
+  // 1. Isolated unbuffered seek commits synchronously (0ms delay).
+  assert.equal(
+    coord.handleSeeking(100, {
+      isBuffered: () => false,
+      onAbortInFlight: () => {
+        abortCount += 1;
+      },
+      onCommitSeek: (sec, epoch) => committed.push({ sec, epoch }),
+    }),
+    'committed',
+  );
+  assert.deepEqual(committed, [{ sec: 100, epoch: 1 }]);
+  assert.equal(abortCount, 0);
+
+  // 2. Rapid unbuffered burst aborts in-flight immediately and coalesces into one commit after 60ms.
+  clockMs += 25;
+  assert.equal(
+    coord.handleSeeking(130, {
+      isBuffered: () => false,
+      onAbortInFlight: () => {
+        abortCount += 1;
+      },
+      onCommitSeek: (sec, epoch) => committed.push({ sec, epoch }),
+    }),
+    'debounced',
+  );
+  clockMs += 25;
+  assert.equal(
+    coord.handleSeeking(180, {
+      isBuffered: () => false,
+      onAbortInFlight: () => {
+        abortCount += 1;
+      },
+      onCommitSeek: (sec, epoch) => committed.push({ sec, epoch }),
+    }),
+    'debounced',
+  );
+  assert.equal(abortCount, 2);
+  assert.equal(committed.length, 1);
+
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(committed.length, 1, 'rapid burst must not commit before default 60ms debounce');
+
+  await new Promise((r) => setTimeout(r, 55));
+  assert.equal(committed.length, 2);
+  assert.equal(committed[1]!.sec, 180);
+  assert.ok(committed[1]!.epoch > committed[0]!.epoch);
+
+  // 3. Buffered seek during a pending rapid unbuffered burst commits immediately (0ms),
+  //    cancels the pending debounce timer, and advances seekEpoch cleanly.
+  clockMs += 500;
+  assert.equal(
+    coord.handleSeeking(220, {
+      isBuffered: () => false,
+      onAbortInFlight: () => {
+        abortCount += 1;
+      },
+      onCommitSeek: (sec, epoch) => committed.push({ sec, epoch }),
+    }),
+    'committed',
+  );
+  clockMs += 20;
+  assert.equal(
+    coord.handleSeeking(260, {
+      isBuffered: () => false,
+      onAbortInFlight: () => {
+        abortCount += 1;
+      },
+      onCommitSeek: (sec, epoch) => committed.push({ sec, epoch }),
+    }),
+    'debounced',
+  );
+  const epochBeforeBuffered = coord.getSeekEpoch();
+  assert.equal(
+    coord.handleSeeking(50, {
+      isBuffered: () => true,
+      onAbortInFlight: () => {
+        abortCount += 1;
+      },
+      onCommitSeek: (sec, epoch) => committed.push({ sec, epoch }),
+      onBufferedSeek: (sec, hadPendingAbort) =>
+        bufferedLandings.push({ sec, hadPendingAbort, epoch: coord.getSeekEpoch() }),
+    }),
+    'buffered',
+  );
+  assert.equal(bufferedLandings.length, 1);
+  assert.deepEqual(bufferedLandings[0], {
+    sec: 50,
+    hadPendingAbort: true,
+    epoch: epochBeforeBuffered + 1,
+  });
+
+  // Pending 260s debounce timer was cancelled and must never fire.
+  await new Promise((r) => setTimeout(r, 90));
+  assert.equal(committed.length, 3);
+  assert.equal(committed[2]!.sec, 220);
 
   coord.destroy();
 });
