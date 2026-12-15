@@ -133,35 +133,6 @@ func (f PGPoolStatsFunc) PGPoolStats() []PGPoolStatsSnapshot {
 	return f()
 }
 
-// --- Adapter: RestartCountingSearchEngine ---
-
-// RestartCountingSearchEngine wraps *search.Client so SearchSyncer.Start's
-// SetOnRestart registration also increments the node's search restart counter.
-type RestartCountingSearchEngine struct {
-	*search.Client
-	restarts *atomic.Int64
-}
-
-// NewRestartCountingSearchEngine wraps client so restart callbacks increment restarts.
-func NewRestartCountingSearchEngine(client *search.Client, restarts *atomic.Int64) *RestartCountingSearchEngine {
-	return &RestartCountingSearchEngine{
-		Client:   client,
-		restarts: restarts,
-	}
-}
-
-// SetOnRestart installs a restart callback that increments the restart counter before invoking fn.
-func (e *RestartCountingSearchEngine) SetOnRestart(fn func()) {
-	e.Client.SetOnRestart(func() {
-		if e.restarts != nil {
-			e.restarts.Add(1)
-		}
-		if fn != nil {
-			fn()
-		}
-	})
-}
-
 // --- Adapter: ExtendedOpsMetricsCollector ---
 
 const (
