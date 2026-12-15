@@ -117,16 +117,6 @@ type Message struct {
 	FallbackOK bool   `json:"fallback_ok,omitempty"`
 }
 
-// HelloPayload initializes a resident helper's persistent GPU device context once at startup.
-type HelloPayload struct {
-	Op                string `json:"op,omitempty"`
-	Lane              string `json:"lane,omitempty"`
-	HWBackend         string `json:"hw_backend"`
-	HWDevice          string `json:"hw_device,omitempty"`
-	CacheDir          string `json:"cache_dir,omitempty"`
-	MaxConcurrentJobs int    `json:"max_concurrent_jobs,omitempty"`
-}
-
 // ReadyPayload is emitted by the helper once its persistent GPU/libav context is warm.
 type ReadyPayload struct {
 	Op                string   `json:"op,omitempty"`
@@ -204,24 +194,6 @@ const (
 	FramingRawFMP4 = "raw_fmp4"
 )
 
-// JobDonePayload is sent by the helper when a job finishes cleanly or after OpCancel.
-type JobDonePayload struct {
-	JobID    string `json:"job_id,omitempty"`
-	Canceled bool   `json:"canceled,omitempty"`
-	EncodeMS int64  `json:"encode_ms,omitempty"`
-	Frames   int64  `json:"frames,omitempty"`
-}
-
-// JobErrorPayload is sent by the helper when a job fails. When FallbackOK is true
-// (for example an unsupported filter/codec combination), the caller should fall
-// back to CLI FFmpeg without terminating the warm helper.
-type JobErrorPayload struct {
-	JobID      string `json:"job_id,omitempty"`
-	Code       string `json:"code"`
-	Message    string `json:"message"`
-	FallbackOK bool   `json:"fallback_ok,omitempty"`
-}
-
 // ReadyPayload extracts a ReadyPayload view from a ready Message.
 func (m Message) ReadyPayload() ReadyPayload {
 	return ReadyPayload{
@@ -233,26 +205,6 @@ func (m Message) ReadyPayload() ReadyPayload {
 		LibavVersion:      m.LibavVersion,
 		SupportedJobs:     append([]string(nil), m.SupportedJobs...),
 		MaxConcurrentJobs: m.MaxConcurrentJobs,
-	}
-}
-
-// DonePayload extracts a JobDonePayload view from a done Message.
-func (m Message) DonePayload() JobDonePayload {
-	return JobDonePayload{
-		JobID:    m.JobID,
-		Canceled: m.Canceled,
-		EncodeMS: m.EncodeMS,
-		Frames:   m.Frames,
-	}
-}
-
-// ErrorPayload extracts a JobErrorPayload view from an err Message.
-func (m Message) ErrorPayload() JobErrorPayload {
-	return JobErrorPayload{
-		JobID:      m.JobID,
-		Code:       m.Code,
-		Message:    m.Message,
-		FallbackOK: m.FallbackOK,
 	}
 }
 

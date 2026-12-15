@@ -443,13 +443,6 @@ func sessionLaneForTrack(track string) string {
 	return "video"
 }
 
-func sessionLaneForStreamKey(streamKey string) string {
-	if idx := strings.LastIndex(streamKey, ":"); idx >= 0 {
-		return sessionLaneForTrack(streamKey[idx+1:])
-	}
-	return "video"
-}
-
 type sessionSubRef struct {
 	st        *activeStream
 	subID     uint64
@@ -513,80 +506,28 @@ func cachedHeaderForSegment(segIdx int, size int64) mediaframe.Header {
 	return hdr
 }
 
-func deliverCached(
-	segIdx int,
-	handle *segcache.SegmentHandle,
-	data []byte,
-	writeChunk SegmentChunkSink,
-	writePart SegmentPartSink,
-	writeHandle SegmentHandlePartSink,
-) (int, error) {
-	if writeHandle != nil {
-		if handle == nil {
-			if len(data) == 0 {
-				return 0, nil
-			}
-			b := segcache.BorrowedBytesHandle(data)
-			handle = &b
-		}
-		if handle.Len() == 0 {
-			return 0, nil
-		}
-		if werr := writeHandle(cachedHeaderForSegment(segIdx, handle.Len()), handle); werr != nil {
-			return 0, werr
-		}
-		return int(handle.Len()), nil
+func deliverCachedHandle(segIdx int, handle *segcache.SegmentHandle, writeHandle SegmentHandlePartSink) (int, error) {
+	if handle == nil || handle.Len() == 0 {
+		return 0, nil
 	}
-	return deliverCachedSegment(segIdx, data, writeChunk, writePart)
-}
-
-func deliverCachedSegment(segIdx int, data []byte, writeChunk SegmentChunkSink, writePart SegmentPartSink) (int, error) {
-	if writePart != nil {
-		if len(data) == 0 {
-			return 0, nil
-		}
-		if werr := writePart(cachedHeaderForSegment(segIdx, int64(len(data))), data); werr != nil {
-			return 0, werr
-		}
-		return len(data), nil
-	}
-	if werr := writeChunk(data); werr != nil {
+	if werr := writeHandle(cachedHeaderForSegment(segIdx, handle.Len()), handle); werr != nil {
 		return 0, werr
 	}
-	return len(data), nil
+	return int(handle.Len()), nil
 }
 
-func deliverInFlightPart(
-	p inFlightPart,
-	writeChunk SegmentChunkSink,
-	writePart SegmentPartSink,
-	writeHandle SegmentHandlePartSink,
-) error {
+func deliverInFlightPart(p inFlightPart, writeHandle SegmentHandlePartSink) error {
 	var hdr mediaframe.Header
 	if p.hasHdr {
 		hdr = p.hdr
 	}
-	if writeHandle != nil {
-		var h segcache.SegmentHandle
-		if p.arena != nil {
-			h = segcache.BorrowedArenaHandle(p.arena, p.offset, p.length)
-		} else {
-			h = segcache.BorrowedBytesHandle(p.data)
-		}
-		return writeHandle(hdr, &h)
-	}
-	data := p.data
+	var h segcache.SegmentHandle
 	if p.arena != nil {
-		raw, err := p.arena.ReadRange(p.offset, p.length)
-		if err != nil {
-			return err
-		}
-		data = raw
+		h = segcache.BorrowedArenaHandle(p.arena, p.offset, p.length)
+	} else {
+		h = segcache.BorrowedBytesHandle(p.data)
 	}
-	if writePart != nil {
-		return writePart(hdr, data)
-	}
-	return writeChunk(data)
+	return writeHandle(hdr, &h)
 }
 
 func (s *Scheduler) subscribeToStreamLocked(
@@ -761,42 +702,12 @@ func (s *Scheduler) detachObsoleteSubsLocked(sess *sessionState, targetKey strea
 	return canceled
 }
 
-func (s *Scheduler) detachObsoleteSubsByKeyLocked(sess *sessionState, targetKeyStr string, targetSeg int, targetIntentRev int64) []*activeStream {
-	if sess == nil || len(sess.subs) == 0 {
-		return nil
-	}
-	var canceled []*activeStream
-	for ref := range sess.subs {
-		if targetIntentRev > 0 && ref.intentRev > targetIntentRev {
-			continue
-		}
-		olderIntent := targetIntentRev > 0 && ref.intentRev < targetIntentRev
-		compatible := !olderIntent && targetKeyStr != "" && ref.st.streamKey.String() == targetKeyStr &&
-			(ref.segIdx == targetSeg || ref.segIdx < 0 || targetSeg < 0 || ref.st.covers(targetSeg, s.cfg.MaxForwardSkipSegments))
-		if compatible {
-			continue
-		}
-		delete(sess.subs, ref)
-		if !ref.closed {
-			ref.closed = true
-			close(ref.cancelCh)
-		}
-		if ref.st.removeSubscriber(ref.subID) {
-			ref.st.cancel()
-			canceled = append(canceled, ref.st)
-		}
-	}
-	return canceled
-}
-
 func (s *Scheduler) streamFromActive(
 	ctx context.Context,
 	sess *sessionState,
 	ref *sessionSubRef,
 	st *activeStream,
 	key segcache.SegmentKey,
-	writeChunk SegmentChunkSink,
-	writePart SegmentPartSink,
 	writeHandle SegmentHandlePartSink,
 ) (wroteBytes int, ok bool, err error) {
 	st.enterReader()
@@ -808,37 +719,41 @@ func (s *Scheduler) streamFromActive(
 		s.unsubscribeFromStream(sess, ref, detachOwner)
 	}()
 
-	preferHandle := writeHandle != nil
 	var subCancelCh <-chan struct{}
 	if ref != nil {
 		subCancelCh = ref.cancelCh
 	}
 
+	deliverFromCache := func() (int, bool, error) {
+		h, hit := s.openCachedHandle(ctx, key)
+		if !hit {
+			return 0, false, nil
+		}
+		wrote, werr := deliverCachedHandle(key.Index, h, writeHandle)
+		_ = h.Close()
+		if werr != nil {
+			writeFailed = true
+			return wrote, false, werr
+		}
+		return wrote, true, nil
+	}
+
 	seg, alreadyEmitted := st.getOrCreateInFlight(key.Index)
 	if alreadyEmitted {
-		if cachedHandle, cachedData, hit := s.lookupCachedForDelivery(ctx, key, preferHandle); hit {
-			wrote, werr := deliverCached(key.Index, cachedHandle, cachedData, writeChunk, writePart, writeHandle)
-			_ = cachedHandle.Close()
-			if werr != nil {
-				writeFailed = true
-				return wrote, false, werr
-			}
-			return wrote, true, nil
-		}
-		return 0, false, nil
+		return deliverFromCache()
 	}
 
 	nextIdx := 0
-	for {
+	drainParts := func() (complete bool, segErr error, notify chan struct{}, werr error) {
 		seg.mu.Lock()
 		var pending []inFlightPart
 		if nextIdx < len(seg.parts) {
 			pending = append(pending, seg.parts[nextIdx:]...)
 			nextIdx = len(seg.parts)
 		}
-		complete := seg.complete
-		segErr := seg.err
-		notify := seg.notify
+		complete = seg.complete
+		segErr = seg.err
+		notify = seg.notify
 		seg.mu.Unlock()
 
 		for _, part := range pending {
@@ -846,13 +761,20 @@ func (s *Scheduler) streamFromActive(
 			if plen == 0 {
 				continue
 			}
-			if werr := deliverInFlightPart(part, writeChunk, writePart, writeHandle); werr != nil {
+			if werr = deliverInFlightPart(part, writeHandle); werr != nil {
 				writeFailed = true
-				return wroteBytes, false, werr
+				return complete, segErr, notify, werr
 			}
 			wroteBytes += plen
 		}
+		return complete, segErr, notify, nil
+	}
 
+	for {
+		complete, segErr, notify, werr := drainParts()
+		if werr != nil {
+			return wroteBytes, false, werr
+		}
 		if complete {
 			return wroteBytes, true, nil
 		}
@@ -870,39 +792,16 @@ func (s *Scheduler) streamFromActive(
 			return wroteBytes, false, ErrPreempted
 		case <-notify:
 		case <-st.done:
-			seg.mu.Lock()
-			var tail []inFlightPart
-			if nextIdx < len(seg.parts) {
-				tail = append(tail, seg.parts[nextIdx:]...)
-				nextIdx = len(seg.parts)
-			}
-			complete = seg.complete
-			segErr = seg.err
-			seg.mu.Unlock()
-
-			for _, part := range tail {
-				plen := part.byteLen()
-				if plen == 0 {
-					continue
-				}
-				if werr := deliverInFlightPart(part, writeChunk, writePart, writeHandle); werr != nil {
-					writeFailed = true
-					return wroteBytes, false, werr
-				}
-				wroteBytes += plen
+			complete, segErr, _, werr = drainParts()
+			if werr != nil {
+				return wroteBytes, false, werr
 			}
 			if complete {
 				return wroteBytes, true, nil
 			}
 			if wroteBytes == 0 {
-				if cachedHandle, cachedData, hit := s.lookupCachedForDelivery(ctx, key, preferHandle); hit {
-					wrote, werr := deliverCached(key.Index, cachedHandle, cachedData, writeChunk, writePart, writeHandle)
-					_ = cachedHandle.Close()
-					if werr != nil {
-						writeFailed = true
-						return wrote, false, werr
-					}
-					return wrote, true, nil
+				if wrote, hit, cerr := deliverFromCache(); hit || cerr != nil {
+					return wrote, hit, cerr
 				}
 			}
 			if segErr != nil {

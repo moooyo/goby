@@ -19,6 +19,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/helperwire"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/mediaplane"
+	"github.com/moooyo/goby/internal/platform/segcache"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
@@ -488,9 +489,9 @@ func TestNodeTranscodePureOSRootFDPassing(t *testing.T) {
 		Video:         &mediaplane.VideoTrackMeta{Index: 0, Codec: "h264", Width: 1280, Height: 720, BitDepth: 8},
 	}
 
-	// Windowed CMAF transcode via StreamSegmentFrames passes confined os.Root *os.File via SCM_RIGHTS.
+	// Windowed CMAF transcode via StreamSegmentHandles passes confined os.Root *os.File via SCM_RIGHTS.
 	var gotParts int
-	if _, err := adapter.StreamSegmentFrames(ctx, mediaplane.TranscodeRequest{
+	if _, err := adapter.StreamSegmentHandles(ctx, mediaplane.TranscodeRequest{
 		Mode:          mediaplane.TranscodeModeWindowCMAF,
 		Asset:         asset,
 		Backend:       posixBackend,
@@ -500,17 +501,17 @@ func TestNodeTranscodePureOSRootFDPassing(t *testing.T) {
 		SegmentIndex:  0,
 		GridMS:        4000,
 		DurationMS:    4000,
-	}, func(hdr mediaframe.Header, payload []byte) error {
-		if hdr.Type != mediaframe.TypePart || len(payload) == 0 {
-			t.Fatalf("expected verbatim TypePart, got hdr=%+v len=%d", hdr, len(payload))
+	}, func(hdr mediaframe.Header, part *segcache.SegmentHandle) error {
+		if hdr.Type != mediaframe.TypePart || part == nil || part.Len() == 0 {
+			t.Fatalf("expected verbatim TypePart, got hdr=%+v part=%v", hdr, part)
 		}
 		gotParts++
 		return nil
 	}); err != nil {
-		t.Fatalf("StreamSegmentFrames(os.Root fd): %v", err)
+		t.Fatalf("StreamSegmentHandles(os.Root fd): %v", err)
 	}
 	if gotParts == 0 {
-		t.Fatal("expected >=1 verbatim part from StreamSegmentFrames")
+		t.Fatal("expected >=1 verbatim part from StreamSegmentHandles")
 	}
 
 	rawLog, err := os.ReadFile(logPath)

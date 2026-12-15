@@ -1287,8 +1287,8 @@ func TestMediaQualityRegressionGate(t *testing.T) {
 		var seg1PartialBytes int
 		seg1Done := make(chan error, 1)
 		go func() {
-			_, _, serr := sched.StreamSegment(seg1Ctx, req1, func(chunk []byte) error {
-				seg1PartialBytes += len(chunk)
+			_, _, serr := sched.StreamSegmentHandles(seg1Ctx, req1, func(_ mediaframe.Header, part *segcache.SegmentHandle) error {
+				seg1PartialBytes += int(part.Len())
 				return nil
 			})
 			seg1Done <- serr
@@ -1307,12 +1307,12 @@ func TestMediaQualityRegressionGate(t *testing.T) {
 		seg1Cancel()
 		req0 := makeReq(0)
 		var seg0Streamed bytes.Buffer
-		_, _, err = sched.StreamSegment(ctx, req0, func(chunk []byte) error {
-			_, _ = seg0Streamed.Write(chunk)
-			return nil
+		_, _, err = sched.StreamSegmentHandles(ctx, req0, func(_ mediaframe.Header, part *segcache.SegmentHandle) error {
+			_, werr := part.WriteTo(&seg0Streamed)
+			return werr
 		})
 		if err != nil {
-			t.Fatalf("landed seek StreamSegment(seg/0) failed: %v", err)
+			t.Fatalf("landed seek StreamSegmentHandles(seg/0) failed: %v", err)
 		}
 
 		select {

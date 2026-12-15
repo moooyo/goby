@@ -2833,7 +2833,7 @@ func (s *stubProgressiveTranscoder) EnsureSegment(_ context.Context, _ Transcode
 	return []byte("fallback-full"), nil
 }
 
-func (s *stubProgressiveTranscoder) StreamSegmentFrames(ctx context.Context, req TranscodeRequest, writePart func(mediaframe.Header, []byte) error) (bool, error) {
+func (s *stubProgressiveTranscoder) StreamSegmentHandles(ctx context.Context, req TranscodeRequest, writePart func(mediaframe.Header, *segcache.SegmentHandle) error) (bool, error) {
 	partIdx := uint16(0)
 	return s.streamFn(ctx, req, func(chunk []byte) error {
 		flags := mediaframe.FlagVideo
@@ -2847,7 +2847,8 @@ func (s *stubProgressiveTranscoder) StreamSegmentFrames(ctx context.Context, req
 			PartIndex: partIdx,
 		}
 		partIdx++
-		return writePart(hdr, chunk)
+		h := segcache.BorrowedBytesHandle(chunk)
+		return writePart(hdr, &h)
 	})
 }
 

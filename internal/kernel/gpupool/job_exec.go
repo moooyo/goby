@@ -41,13 +41,9 @@ func (p *Pool) RunJobWithArena(
 	arenaFile *os.File,
 	consumeOutput func(r io.Reader) (earlyStop bool, err error),
 ) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	if consumeOutput == nil {
 		return errors.New("gpupool: consumeOutput callback is required")
 	}
-
 	if p.cfg.HelperBin == "" || !HelperSupportsJob(payload, p.cfg.Hardware, nil) {
 		p.fallbackJobs.Add(1)
 		return FallbackError{Reason: "helper disabled or job unsupported"}
@@ -101,6 +97,81 @@ func (p *Pool) RunJobWithFDs(
 	return p.runJobWithFDs(ctx, kind, spec, inFile, input, nil, wantOutput, consumeOutput, nil)
 }
 
+type jobPipes struct {
+	fdRoles []string
+	sendFDs []*os.File
+	inR     *os.File
+	inW     *os.File
+	outR    *os.File
+	outW    *os.File
+}
+
+func openJobPipes(inFile *os.File, input io.Reader, arenaFile *os.File, wantOutput bool) (jp jobPipes, err error) {
+	if inFile != nil {
+		jp.fdRoles = append(jp.fdRoles, helperwire.FDRoleIn)
+		jp.sendFDs = append(jp.sendFDs, inFile)
+	} else if input != nil {
+		jp.inR, jp.inW, err = os.Pipe()
+		if err != nil {
+			return jobPipes{}, fmt.Errorf("gpupool: create input pipe: %w", err)
+		}
+		jp.fdRoles = append(jp.fdRoles, helperwire.FDRoleIn)
+		jp.sendFDs = append(jp.sendFDs, jp.inR)
+	}
+	if wantOutput {
+		jp.outR, jp.outW, err = os.Pipe()
+		if err != nil {
+			jp.closeAll()
+			return jobPipes{}, fmt.Errorf("gpupool: create output pipe: %w", err)
+		}
+		jp.fdRoles = append(jp.fdRoles, helperwire.FDRoleOut)
+		jp.sendFDs = append(jp.sendFDs, jp.outW)
+	}
+	if arenaFile != nil {
+		jp.fdRoles = append(jp.fdRoles, helperwire.FDRoleArena)
+		jp.sendFDs = append(jp.sendFDs, arenaFile)
+	}
+	return jp, nil
+}
+
+func (jp *jobPipes) closeChildEnds() {
+	closeFiles([]*os.File{jp.inR, jp.outW})
+	jp.inR, jp.outW = nil, nil
+}
+
+func (jp *jobPipes) closeAll() {
+	closeFiles([]*os.File{jp.inR, jp.inW, jp.outR, jp.outW})
+	jp.inR, jp.inW, jp.outR, jp.outW = nil, nil, nil, nil
+}
+
+type ctrlOutcome uint8
+
+const (
+	ctrlMsgIgnore ctrlOutcome = iota
+	ctrlMsgDone
+	ctrlMsgErr
+	ctrlMsgInvalid
+)
+
+func classifyCtrlMessage(msg helperwire.Message, seq uint64) ctrlOutcome {
+	switch msg.Op {
+	case helperwire.OpPong:
+		return ctrlMsgIgnore
+	case helperwire.OpDone:
+		if msg.ID != 0 && msg.ID != seq {
+			return ctrlMsgIgnore
+		}
+		return ctrlMsgDone
+	case helperwire.OpErr:
+		if msg.ID != 0 && msg.ID != seq {
+			return ctrlMsgIgnore
+		}
+		return ctrlMsgErr
+	default:
+		return ctrlMsgInvalid
+	}
+}
+
 func (p *Pool) runJobWithFDs(
 	ctx context.Context,
 	kind string,
@@ -123,21 +194,12 @@ func (p *Pool) runJobWithFDs(
 		return nil, FallbackError{Reason: "helper disabled"}
 	}
 
-	var specJSON json.RawMessage
-	if spec != nil {
-		if raw, ok := spec.(json.RawMessage); ok {
-			specJSON = raw
-		} else {
-			b, err := json.Marshal(spec)
-			if err != nil {
-				return nil, fmt.Errorf("gpupool: marshal job spec: %w", err)
-			}
-			specJSON = b
-		}
+	specJSON, err := marshalJobSpec(spec)
+	if err != nil {
+		return nil, err
 	}
 
-	streamKey := extractStreamKeyFromSpec(spec)
-	slot, ok := p.acquireSlotForStream(ctx, streamKey)
+	slot, ok := p.acquireSlotForStream(ctx, extractStreamKeyFromSpec(spec))
 	if !ok {
 		p.fallbackJobs.Add(1)
 		return nil, FallbackError{Reason: "no idle warm helper available"}
@@ -147,78 +209,29 @@ func (p *Pool) runJobWithFDs(
 	// Guard against helpers that exited while sitting idle in the pool.
 	select {
 	case <-h.waitDone:
-		p.retireSlotAndRespawn(slot, true)
+		p.retireSlotAndRespawn(slot)
 		p.fallbackJobs.Add(1)
 		return nil, FallbackError{Reason: "idle helper exited unexpectedly"}
 	default:
 	}
 
 	if validateReady != nil && !validateReady(&h.ready) {
-		p.releaseSlot(slot, false, false)
+		p.releaseSlot(slot, false)
 		p.fallbackJobs.Add(1)
 		return nil, FallbackError{Reason: "warm helper hardware context mismatch"}
 	}
 
-	var (
-		fdRoles []string
-		sendFDs []*os.File
-		inR     *os.File
-		inW     *os.File
-		outR    *os.File
-		outW    *os.File
-		err     error
-	)
-
-	if inFile != nil {
-		fdRoles = append(fdRoles, helperwire.FDRoleIn)
-		sendFDs = append(sendFDs, inFile)
-	} else if input != nil {
-		inR, inW, err = os.Pipe()
-		if err != nil {
-			p.releaseSlot(slot, false, false)
-			return nil, fmt.Errorf("gpupool: create input pipe: %w", err)
-		}
-		fdRoles = append(fdRoles, helperwire.FDRoleIn)
-		sendFDs = append(sendFDs, inR)
-	}
-
-	if wantOutput {
-		outR, outW, err = os.Pipe()
-		if err != nil {
-			if inR != nil {
-				_ = inR.Close()
-			}
-			if inW != nil {
-				_ = inW.Close()
-			}
-			p.releaseSlot(slot, false, false)
-			return nil, fmt.Errorf("gpupool: create output pipe: %w", err)
-		}
-		fdRoles = append(fdRoles, helperwire.FDRoleOut)
-		sendFDs = append(sendFDs, outW)
-	}
-
-	if arenaFile != nil {
-		fdRoles = append(fdRoles, helperwire.FDRoleArena)
-		sendFDs = append(sendFDs, arenaFile)
+	jp, err := openJobPipes(inFile, input, arenaFile, wantOutput)
+	if err != nil {
+		p.releaseSlot(slot, false)
+		return nil, err
 	}
 
 	seq := p.jobSeq.Add(1)
 	respCh, regErr := h.registerJob(seq)
 	if regErr != nil {
-		if inR != nil {
-			_ = inR.Close()
-		}
-		if inW != nil {
-			_ = inW.Close()
-		}
-		if outR != nil {
-			_ = outR.Close()
-		}
-		if outW != nil {
-			_ = outW.Close()
-		}
-		p.retireSlotAndRespawn(slot, true)
+		jp.closeAll()
+		p.retireSlotAndRespawn(slot)
 		p.fallbackJobs.Add(1)
 		return nil, FallbackError{Reason: fmt.Sprintf("helper closed before dispatch: %v", regErr)}
 	}
@@ -228,29 +241,15 @@ func (p *Pool) runJobWithFDs(
 		Op:   helperwire.OpRun,
 		ID:   seq,
 		Kind: kind,
-		FDs:  fdRoles,
+		FDs:  jp.fdRoles,
 		Spec: specJSON,
-	}, sendFDs...)
-
-	// Immediately close child-side pipe ends in the parent process so EOF and
-	// EPIPE propagate cleanly as soon as the child closes its descriptors.
-	if inR != nil {
-		_ = inR.Close()
-		inR = nil
-	}
-	if outW != nil {
-		_ = outW.Close()
-		outW = nil
-	}
-
+	}, jp.sendFDs...)
+	// Immediately close child-side pipe ends in the parent so EOF and EPIPE
+	// propagate cleanly as soon as the child closes its descriptors.
+	jp.closeChildEnds()
 	if sendErr != nil {
-		if inW != nil {
-			_ = inW.Close()
-		}
-		if outR != nil {
-			_ = outR.Close()
-		}
-		p.retireSlotAndRespawn(slot, true)
+		jp.closeAll()
+		p.retireSlotAndRespawn(slot)
 		p.fallbackJobs.Add(1)
 		return nil, FallbackError{Reason: fmt.Sprintf("send run failed: %v", sendErr)}
 	}
@@ -266,24 +265,20 @@ func (p *Pool) runJobWithFDs(
 		closeOutROnce sync.Once
 	)
 	inputStop := make(chan struct{})
-	signalInputStop := func() {
-		stopInputOnce.Do(func() {
-			close(inputStop)
-		})
-	}
 	closeInW := func() {
-		if inW != nil {
-			closeInWOnce.Do(func() {
-				_ = inW.Close()
-			})
+		if jp.inW != nil {
+			closeInWOnce.Do(func() { _ = jp.inW.Close() })
 		}
 	}
 	closeOutR := func() {
-		if outR != nil {
-			closeOutROnce.Do(func() {
-				_ = outR.Close()
-			})
+		if jp.outR != nil {
+			closeOutROnce.Do(func() { _ = jp.outR.Close() })
 		}
+	}
+	stopIO := func() {
+		stopInputOnce.Do(func() { close(inputStop) })
+		closeInW()
+		closeOutR()
 	}
 
 	type consumeResult struct {
@@ -293,82 +288,46 @@ func (p *Pool) runJobWithFDs(
 	var (
 		consumeDone        chan consumeResult
 		consumeRes         consumeResult
-		consumeResReceived bool
+		consumeResReceived = !wantOutput
 	)
 	if wantOutput {
 		consumeDone = make(chan consumeResult, 1)
 		go func() {
-			tr := &trackingOutputReader{r: outR, emitted: &emittedAny, hitEOF: &outputHitEOF}
+			tr := &trackingOutputReader{r: jp.outR, emitted: &emittedAny, hitEOF: &outputHitEOF}
 			early, cerr := consumeOutput(tr)
 			closeOutR()
 			consumeDone <- consumeResult{earlyStop: early, err: cerr}
 		}()
-	} else {
-		consumeResReceived = true
 	}
 
 	jobFinished := make(chan struct{})
 	go func() {
 		select {
 		case <-ctx.Done():
-			signalInputStop()
-			closeInW()
-			closeOutR()
+			stopIO()
 		case <-jobFinished:
 		}
 	}()
 	defer close(jobFinished)
 
 	var (
-		inputPumpStarted  bool
-		inputPumpFinished bool
 		inputPumpDone     chan error
+		inputPumpFinished = jp.inW == nil
 	)
-	if inW != nil {
-		inputPumpStarted = true
-		inputPumpDone = make(chan error, 1)
-		go func() {
-			defer closeInW()
-			var pumpErr error
-			buf := make([]byte, inputChunkBytes)
-			for {
-				select {
-				case <-inputStop:
-					inputPumpDone <- nil
-					return
-				default:
-				}
-				n, rerr := input.Read(buf)
-				if n > 0 {
-					select {
-					case <-inputStop:
-						inputPumpDone <- nil
-						return
-					default:
-					}
-					inputConsumed.Store(true)
-					if werr := writeAllPipe(inW, buf[:n]); werr != nil {
-						pumpErr = werr
-						inputPumpDone <- pumpErr
-						return
-					}
-				}
-				if rerr != nil {
-					if !errors.Is(rerr, io.EOF) {
-						pumpErr = rerr
-					}
-					break
-				}
-			}
-			inputPumpDone <- pumpErr
-		}()
+	if jp.inW != nil {
+		inputPumpDone = startInputPump(input, jp.inW, inputStop, &inputConsumed, closeInW)
+	}
+	drainInputPump := func() {
+		if !inputPumpFinished && drainInputPumpBounded(inputPumpDone, min(defaultInputPumpDrainWait, p.cfg.CancelTimeout)) {
+			inputPumpFinished = true
+		}
 	}
 
 	var (
-		ctrlDone     bool
-		helperDone   helperwire.Message
-		helperErrPay *helperwire.JobErrorPayload
-		ipcErr       error
+		ctrlDone   bool
+		helperDone helperwire.Message
+		helperErr  *helperwire.Message
+		ipcErr     error
 	)
 
 	for !ctrlDone || !consumeResReceived {
@@ -395,11 +354,10 @@ func (p *Pool) runJobWithFDs(
 				goto handleCancel
 			}
 			if res.err != nil {
-				// If the helper already delivered its terminal control frame
-				// (OpErr/OpDone), or closed outW cleanly with EOF before emitting
-				// any bytes (e.g. right before sending OpErr{FallbackOK: true}),
-				// stay in the loop so normal completion returns helperErrPay
-				// (including FallbackError) without misrouting into handleCancel.
+				// If the helper already delivered its terminal control frame or closed
+				// outW with EOF before emitting any bytes (e.g. right before sending
+				// OpErr{FallbackOK: true}), stay in the loop so normal completion
+				// returns helperErr (including FallbackError).
 				if ctrlDone || (outputHitEOF.Load() && !emittedAny.Load()) {
 					continue
 				}
@@ -416,23 +374,16 @@ func (p *Pool) runJobWithFDs(
 				}
 				goto handleIPCError
 			}
-			switch ctrlRes.msg.Op {
-			case helperwire.OpDone:
-				if ctrlRes.msg.ID != 0 && ctrlRes.msg.ID != seq {
-					continue
-				}
+			switch classifyCtrlMessage(ctrlRes.msg, seq) {
+			case ctrlMsgDone:
 				helperDone = ctrlRes.msg
 				ctrlDone = true
-			case helperwire.OpErr:
-				if ctrlRes.msg.ID != 0 && ctrlRes.msg.ID != seq {
-					continue
-				}
-				ep := ctrlRes.msg.ErrorPayload()
-				helperErrPay = &ep
+			case ctrlMsgErr:
+				m := ctrlRes.msg
+				helperErr = &m
 				ctrlDone = true
-			case helperwire.OpPong:
-				// Ignore keepalive pong frames.
-			default:
+			case ctrlMsgIgnore:
+			case ctrlMsgInvalid:
 				ipcErr = fmt.Errorf("unexpected helper control op %q", ctrlRes.msg.Op)
 				goto handleIPCError
 			}
@@ -440,31 +391,23 @@ func (p *Pool) runJobWithFDs(
 	}
 
 	// Normal helper completion (both control terminal message and output EOF seen).
-	signalInputStop()
-	closeInW()
-	closeOutR()
-	if inputPumpStarted && !inputPumpFinished {
-		drainWait := min(defaultInputPumpDrainWait, p.cfg.CancelTimeout)
-		if drainInputPumpBounded(inputPumpDone, drainWait) {
-			inputPumpFinished = true
-		}
-	}
+	stopIO()
+	drainInputPump()
 
-	if helperErrPay != nil {
-		p.releaseSlot(slot, false, false)
-		canFallback := helperErrPay.FallbackOK &&
+	if helperErr != nil {
+		p.releaseSlot(slot, false)
+		canFallback := helperErr.FallbackOK &&
 			!emittedAny.Load() &&
-			(inW == nil || !inputConsumed.Load())
+			(jp.inW == nil || !inputConsumed.Load())
 		if canFallback {
 			p.fallbackJobs.Add(1)
-			return nil, FallbackError{Reason: fmt.Sprintf("%s: %s", helperErrPay.Code, helperErrPay.Message)}
+			return nil, FallbackError{Reason: fmt.Sprintf("%s: %s", helperErr.Code, helperErr.Message)}
 		}
-		return nil, JobError{Code: helperErrPay.Code, Message: helperErrPay.Message}
+		return nil, JobError{Code: helperErr.Code, Message: helperErr.Message}
 	}
 
 	p.jobsServed.Add(1)
-	p.releaseSlot(slot, true, false)
-
+	p.releaseSlot(slot, true)
 	if consumeRes.err != nil && !consumeRes.earlyStop {
 		return helperDone.Result, consumeRes.err
 	}
@@ -472,9 +415,7 @@ func (p *Pool) runJobWithFDs(
 
 handleCancel:
 	{
-		signalInputStop()
-		closeInW()
-		closeOutR()
+		stopIO()
 		if !consumeResReceived {
 			consumeRes = <-consumeDone
 			consumeResReceived = true
@@ -488,20 +429,16 @@ handleCancel:
 		}
 
 		var cancelSent chan error
-		cancelSendDone := true
+		cancelSendDone := ctrlDone
 		if !ctrlDone {
-			cancelSendDone = false
 			cancelSent = make(chan error, 1)
 			go func() {
-				cancelSent <- h.conn.Send(helperwire.Message{
-					Op: helperwire.OpCancel,
-					ID: seq,
-				})
+				cancelSent <- h.conn.Send(helperwire.Message{Op: helperwire.OpCancel, ID: seq})
 			}()
 		}
 
 		cancelOK := true
-		for !cancelSendDone || !ctrlDone {
+		for cancelOK && (!cancelSendDone || !ctrlDone) {
 			var (
 				ctrlCh <-chan helperReadResult
 				pumpCh <-chan error
@@ -509,7 +446,7 @@ handleCancel:
 			if !ctrlDone {
 				ctrlCh = respCh
 			}
-			if inputPumpStarted && !inputPumpFinished {
+			if !inputPumpFinished {
 				pumpCh = inputPumpDone
 			}
 
@@ -525,49 +462,34 @@ handleCancel:
 				closeFiles(res.fds)
 				if !ok || res.err != nil {
 					cancelOK = false
-				} else {
-					switch res.msg.Op {
-					case helperwire.OpPong:
-					case helperwire.OpDone:
-						if res.msg.ID == 0 || res.msg.ID == seq {
-							helperDone = res.msg
-							ctrlDone = true
-						}
-					case helperwire.OpErr:
-						if res.msg.ID == 0 || res.msg.ID == seq {
-							ctrlDone = true
-						}
-					default:
-						cancelOK = false
-					}
+					break
+				}
+				switch classifyCtrlMessage(res.msg, seq) {
+				case ctrlMsgDone:
+					helperDone = res.msg
+					ctrlDone = true
+				case ctrlMsgErr:
+					ctrlDone = true
+				case ctrlMsgIgnore:
+				case ctrlMsgInvalid:
+					cancelOK = false
 				}
 			case <-pumpCh:
-				// Closing inW intentionally interrupts the input pump with EPIPE/ErrClosed.
 				inputPumpFinished = true
 			case <-cancelTimer.C:
 				cancelOK = false
 			}
-			if !cancelOK {
-				break
-			}
 		}
 
-		if inputPumpStarted && !inputPumpFinished {
-			drainWait := min(defaultInputPumpDrainWait, p.cfg.CancelTimeout)
-			if drainInputPumpBounded(inputPumpDone, drainWait) {
-				inputPumpFinished = true
-			}
-		}
+		drainInputPump()
 
 		if !cancelOK {
 			h.kill()
 			if cancelSent != nil {
 				<-cancelSent
 			}
-			if inputPumpStarted && !inputPumpFinished {
-				_ = drainInputPumpBounded(inputPumpDone, min(defaultInputPumpDrainWait, p.cfg.CancelTimeout))
-			}
-			p.retireSlotAndRespawn(slot, true)
+			drainInputPump()
+			p.retireSlotAndRespawn(slot)
 			return nil, cancelReturnError(consumeRes.earlyStop, consumeRes.err, ctx.Err(), errors.New("gpu helper cancel timed out"))
 		}
 
@@ -576,7 +498,7 @@ handleCancel:
 		} else {
 			p.fastCancels.Add(1)
 		}
-		p.releaseSlot(slot, true, false)
+		p.releaseSlot(slot, true)
 
 		if consumeRes.earlyStop && ctx.Err() == nil {
 			return helperDone.Result, nil
@@ -588,22 +510,77 @@ handleCancel:
 	}
 
 handleIPCError:
-	signalInputStop()
-	closeInW()
-	closeOutR()
+	stopIO()
 	if !consumeResReceived {
 		consumeRes = <-consumeDone
 	}
 	stderrMsg := strings.TrimSpace(h.stderr.String())
 	h.kill()
-	if inputPumpStarted && !inputPumpFinished {
-		_ = drainInputPumpBounded(inputPumpDone, min(defaultInputPumpDrainWait, p.cfg.CancelTimeout))
-	}
-	p.retireSlotAndRespawn(slot, true)
+	drainInputPump()
+	p.retireSlotAndRespawn(slot)
 	if stderrMsg != "" {
 		return nil, fmt.Errorf("gpu helper IPC failed: %w (stderr: %s)", ipcErr, stderrMsg)
 	}
 	return nil, fmt.Errorf("gpu helper IPC failed: %w", ipcErr)
+}
+
+func startInputPump(
+	input io.Reader,
+	inW *os.File,
+	stop <-chan struct{},
+	consumed *atomic.Bool,
+	closeInW func(),
+) chan error {
+	done := make(chan error, 1)
+	go func() {
+		defer closeInW()
+		var pumpErr error
+		buf := make([]byte, inputChunkBytes)
+		for {
+			select {
+			case <-stop:
+				done <- nil
+				return
+			default:
+			}
+			n, rerr := input.Read(buf)
+			if n > 0 {
+				select {
+				case <-stop:
+					done <- nil
+					return
+				default:
+				}
+				consumed.Store(true)
+				if werr := writeAllPipe(inW, buf[:n]); werr != nil {
+					done <- werr
+					return
+				}
+			}
+			if rerr != nil {
+				if !errors.Is(rerr, io.EOF) {
+					pumpErr = rerr
+				}
+				break
+			}
+		}
+		done <- pumpErr
+	}()
+	return done
+}
+
+func marshalJobSpec(spec any) (json.RawMessage, error) {
+	if spec == nil {
+		return nil, nil
+	}
+	if raw, ok := spec.(json.RawMessage); ok {
+		return raw, nil
+	}
+	b, err := json.Marshal(spec)
+	if err != nil {
+		return nil, fmt.Errorf("gpupool: marshal job spec: %w", err)
+	}
+	return b, nil
 }
 
 // drainInputPumpBounded waits briefly for the inputPump goroutine to exit after
@@ -674,18 +651,14 @@ func drainCtrlDoneNonBlocking(msgs <-chan helperReadResult, seq uint64, doneMsg 
 			if !ok || res.err != nil {
 				return false
 			}
-			switch res.msg.Op {
-			case helperwire.OpPong:
+			switch classifyCtrlMessage(res.msg, seq) {
+			case ctrlMsgIgnore:
 				continue
-			case helperwire.OpDone:
-				if res.msg.ID == 0 || res.msg.ID == seq {
-					*doneMsg = res.msg
-					return true
-				}
-			case helperwire.OpErr:
-				if res.msg.ID == 0 || res.msg.ID == seq {
-					return true
-				}
+			case ctrlMsgDone:
+				*doneMsg = res.msg
+				return true
+			case ctrlMsgErr:
+				return true
 			default:
 				return false
 			}

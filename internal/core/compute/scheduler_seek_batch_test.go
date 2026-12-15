@@ -339,7 +339,7 @@ func TestSchedulerSeekByTimeDoesNotTruncateInitOrSharedProducer(t *testing.T) {
 	bErrCh := make(chan error, 1)
 	go func() {
 		var buf bytes.Buffer
-		_, _, err := sched.StreamSegment(ctx, reqB, func(chunk []byte) error {
+		_, _, err := sched.testStreamSegment(ctx, reqB, func(chunk []byte) error {
 			buf.Write(chunk)
 			select {
 			case bGotPart0 <- struct{}{}:

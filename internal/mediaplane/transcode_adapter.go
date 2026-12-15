@@ -20,7 +20,7 @@ import (
 )
 
 // TranscodeAdapterConfig configures a TranscodeAdapter bridging compute.Scheduler
-// directly to mediaplane.TranscodeProvider and MediaFrameTranscodeProvider.
+// directly to mediaplane.TranscodeProvider and ZeroCopyMediaFrameTranscodeProvider.
 type TranscodeAdapterConfig struct {
 	Scheduler       *compute.Scheduler
 	CustomBlobs     blob.Store
@@ -33,7 +33,7 @@ type TranscodeAdapterConfig struct {
 	BurnSubMaxFiles int
 }
 
-// TranscodeAdapter implements TranscodeProvider and MediaFrameTranscodeProvider
+// TranscodeAdapter implements TranscodeProvider and ZeroCopyMediaFrameTranscodeProvider
 // directly on top of compute.Scheduler and compute.BurnSubtitleCache.
 type TranscodeAdapter struct {
 	scheduler *compute.Scheduler
@@ -43,7 +43,6 @@ type TranscodeAdapter struct {
 
 var (
 	_ TranscodeProvider                   = (*TranscodeAdapter)(nil)
-	_ MediaFrameTranscodeProvider         = (*TranscodeAdapter)(nil)
 	_ ZeroCopyMediaFrameTranscodeProvider = (*TranscodeAdapter)(nil)
 )
 
@@ -121,27 +120,6 @@ func (a *TranscodeAdapter) EnsureSegment(ctx context.Context, req TranscodeReque
 		return nil, mapComputeError(err)
 	}
 	return data, nil
-}
-
-// StreamSegmentFrames streams verbatim mediaframe.v1 parts for a transcoded
-// segment directly via compute.Scheduler.
-func (a *TranscodeAdapter) StreamSegmentFrames(
-	ctx context.Context,
-	req TranscodeRequest,
-	writePart func(hdr mediaframe.Header, payload []byte) error,
-) (bool, error) {
-	if a.scheduler == nil {
-		return false, ErrNoTranscoder
-	}
-	segReq, err := a.BuildSegmentRequest(ctx, req)
-	if err != nil {
-		return false, err
-	}
-	fromCache, _, err := a.scheduler.StreamSegmentFrames(ctx, segReq, writePart)
-	if err != nil {
-		return fromCache, mapComputeError(err)
-	}
-	return fromCache, nil
 }
 
 // StreamSegmentHandles streams verbatim mediaframe.v1 parts as borrowed

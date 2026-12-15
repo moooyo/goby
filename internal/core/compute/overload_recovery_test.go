@@ -462,7 +462,7 @@ func TestOwnerCancelAndEphemeralSessionReleaseComputeSlotsImmediately(t *testing
 		ownerGot0 := make(chan struct{}, 1)
 		ownerErr := make(chan error, 1)
 		go func() {
-			_, _, err := sched.StreamSegment(ownerCtx, testSegReq(30, 3, 0, false), func([]byte) error {
+			_, _, err := sched.testStreamSegment(ownerCtx, testSegReq(30, 3, 0, false), func([]byte) error {
 				select {
 				case ownerGot0 <- struct{}{}:
 				default:
@@ -480,7 +480,7 @@ func TestOwnerCancelAndEphemeralSessionReleaseComputeSlotsImmediately(t *testing
 		}, 1)
 		go func() {
 			var buf bytes.Buffer
-			_, _, err := sched.StreamSegment(ctx, testSegReq(31, 3, 0, false), func(c []byte) error {
+			_, _, err := sched.testStreamSegment(ctx, testSegReq(31, 3, 0, false), func(c []byte) error {
 				buf.Write(c)
 				select {
 				case peerGot0 <- struct{}{}:

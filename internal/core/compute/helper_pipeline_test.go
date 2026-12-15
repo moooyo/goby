@@ -19,19 +19,31 @@ import (
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
 )
 
+func consumeMediaFrameInlineParts(
+	r io.Reader,
+	opts MediaFrameConsumeOptions,
+	emit func(segIndex int, hdr mediaframe.Header, data []byte, isFinal bool) error,
+) (bool, error) {
+	return ConsumeMediaFrameArenaParts(r, nil, opts, func(segIndex int, part StreamPart, isFinal bool) error {
+		raw, err := part.Bytes()
+		if err != nil {
+			return err
+		}
+		return emit(segIndex, part.Header, raw, isFinal)
+	})
+}
+
 func TestBuildHelperPayloadDefaultsToMediaFrameV1(t *testing.T) {
-	winPayload, _, _, err := BuildHelperPayload(HelperPayloadInput{
-		JobID:        "j1",
+	winPayload, _, _, err := BuildHelperPayload(SegmentRequest{
 		Mode:         ModeWindowCMAF,
-		InputMode:    "local_file",
-		StartSegment: 3,
+		SegmentIndex: 3,
 		WindowSpec: &hwspec.WindowTranscodeSpec{
 			Input:        "/tmp/movie.mkv",
 			VideoCodec:   "h264",
 			TargetWidth:  1920,
 			TargetHeight: 1080,
 		},
-	}, hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware})
+	}, "j1", "local_file", "", hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware})
 	if err != nil {
 		t.Fatalf("BuildHelperPayload(window): %v", err)
 	}
@@ -39,29 +51,26 @@ func TestBuildHelperPayloadDefaultsToMediaFrameV1(t *testing.T) {
 		t.Fatalf("window payload = %+v", winPayload)
 	}
 
-	audSchedulePayload, _, _, err := BuildHelperPayload(HelperPayloadInput{
-		JobID:            "j2",
-		Mode:             ModeAudioCMAF,
-		InputMode:        "local_file",
-		StartSegment:     10,
-		UseAudioSchedule: true,
-		AudioSchedule: []cmaf.SegmentSpec{
-			{StartMS: 40_000, EndMS: 43_200},
-			{StartMS: 43_200, EndMS: 47_900},
-		},
+	fullSched := make([]cmaf.SegmentSpec, 12)
+	fullSched[10] = cmaf.SegmentSpec{StartMS: 40_000, EndMS: 43_200}
+	fullSched[11] = cmaf.SegmentSpec{StartMS: 43_200, EndMS: 47_900}
+	audSchedulePayload, _, _, err := BuildHelperPayload(SegmentRequest{
+		Mode:            ModeAudioCMAF,
+		SegmentIndex:    10,
+		SegmentSchedule: fullSched,
 		AudioSpec: &hwspec.AudioTranscodeSpec{
 			Input:      "/tmp/movie.mkv",
 			AudioCodec: "aac",
 		},
-	}, hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware})
+	}, "j2", "local_file", "", hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware})
 	if err != nil {
 		t.Fatalf("BuildHelperPayload(audio schedule): %v", err)
 	}
 	if audSchedulePayload.OutputFraming != helperwire.FramingMediaFrameV1 {
 		t.Fatalf("audio schedule OutputFraming = %q, want %q", audSchedulePayload.OutputFraming, helperwire.FramingMediaFrameV1)
 	}
-	if audSchedulePayload.StartSegment != 10 || len(audSchedulePayload.SegmentSchedule) != 2 || audSchedulePayload.SegmentSchedule[1].EndMS != 47_900 {
-		t.Fatalf("audio schedule fields = startSeg:%d schedule:%+v", audSchedulePayload.StartSegment, audSchedulePayload.SegmentSchedule)
+	if audSchedulePayload.StartSegment != 10 || audSchedulePayload.StartMS != 40_000 || len(audSchedulePayload.SegmentSchedule) != 2 || audSchedulePayload.SegmentSchedule[1].EndMS != 47_900 {
+		t.Fatalf("audio schedule fields = startSeg:%d startMS:%d schedule:%+v", audSchedulePayload.StartSegment, audSchedulePayload.StartMS, audSchedulePayload.SegmentSchedule)
 	}
 }
 
@@ -87,12 +96,12 @@ func TestConsumeHelperOutputMediaFrameChunkedAndCoalesced(t *testing.T) {
 
 	// 1. Chunked mode: progressive parts emitted individually, stopping at MaxSegments=1.
 	var gotChunked []emitted
-	reached, err := ConsumeMediaFrameStreamParts(buildStream(), MediaFrameConsumeOptions{Chunked: true, MaxSegments: 1}, func(segIndex int, _ mediaframe.Header, data []byte, isFinal bool) error {
+	reached, err := consumeMediaFrameInlineParts(buildStream(), MediaFrameConsumeOptions{Chunked: true, MaxSegments: 1}, func(segIndex int, _ mediaframe.Header, data []byte, isFinal bool) error {
 		gotChunked = append(gotChunked, emitted{idx: segIndex, data: string(data), final: isFinal})
 		return nil
 	})
 	if err != nil {
-		t.Fatalf("ConsumeMediaFrameStreamParts(chunked): %v", err)
+		t.Fatalf("consumeMediaFrameInlineParts(chunked): %v", err)
 	}
 	if !reached {
 		t.Fatal("expected windowReached=true when MaxSegments=1")
@@ -103,12 +112,12 @@ func TestConsumeHelperOutputMediaFrameChunkedAndCoalesced(t *testing.T) {
 
 	// 2. Non-chunked mode: parts of segment 5 coalesced into one complete segment.
 	var gotCoalesced []emitted
-	reached, err = ConsumeMediaFrameStreamParts(buildStream(), MediaFrameConsumeOptions{Chunked: false}, func(segIndex int, _ mediaframe.Header, data []byte, isFinal bool) error {
+	reached, err = consumeMediaFrameInlineParts(buildStream(), MediaFrameConsumeOptions{Chunked: false}, func(segIndex int, _ mediaframe.Header, data []byte, isFinal bool) error {
 		gotCoalesced = append(gotCoalesced, emitted{idx: segIndex, data: string(data), final: isFinal})
 		return nil
 	})
 	if err != nil {
-		t.Fatalf("ConsumeMediaFrameStreamParts(coalesced): %v", err)
+		t.Fatalf("consumeMediaFrameInlineParts(coalesced): %v", err)
 	}
 	if reached {
 		t.Fatal("expected windowReached=false when MaxSegments=0")
@@ -121,7 +130,7 @@ func TestConsumeHelperOutputMediaFrameChunkedAndCoalesced(t *testing.T) {
 	var errBuf bytes.Buffer
 	ew := mediaframe.NewWriter(&errBuf)
 	_ = ew.WriteError(3, mediaframe.ErrorPayload{Code: "encode_failed", Message: "vaapi surface lost"})
-	_, err = ConsumeMediaFrameStreamParts(&errBuf, MediaFrameConsumeOptions{Chunked: true}, func(int, mediaframe.Header, []byte, bool) error { return nil })
+	_, err = consumeMediaFrameInlineParts(&errBuf, MediaFrameConsumeOptions{Chunked: true}, func(int, mediaframe.Header, []byte, bool) error { return nil })
 	if err == nil || !strings.Contains(err.Error(), "encode_failed") {
 		t.Fatalf("expected encode_failed error, got %v", err)
 	}
@@ -359,7 +368,7 @@ func TestConsumeMediaFrameStreamTypeSegDoneAndDeduplication(t *testing.T) {
 
 		// Chunked mode with MaxSegments=1 must emit INIT, S5P0(non-final), S5P1(non-final), TypeSegDone(empty, final), then stop before seg 6.
 		var gotChunked []emitted
-		reached, err := ConsumeMediaFrameStreamParts(build(), MediaFrameConsumeOptions{Chunked: true, MaxSegments: 1}, func(segIdx int, hdr mediaframe.Header, data []byte, isFinal bool) error {
+		reached, err := consumeMediaFrameInlineParts(build(), MediaFrameConsumeOptions{Chunked: true, MaxSegments: 1}, func(segIdx int, hdr mediaframe.Header, data []byte, isFinal bool) error {
 			gotChunked = append(gotChunked, emitted{idx: segIdx, typ: hdr.Type, data: string(data), final: isFinal})
 			return nil
 		})
@@ -376,7 +385,7 @@ func TestConsumeMediaFrameStreamTypeSegDoneAndDeduplication(t *testing.T) {
 
 		// Coalesced mode must flush accumulated parts on TypeSegDone and emit both seg 5 and seg 6 cleanly.
 		var gotCoalesced []emitted
-		reached, err = ConsumeMediaFrameStreamParts(build(), MediaFrameConsumeOptions{Chunked: false}, func(segIdx int, hdr mediaframe.Header, data []byte, isFinal bool) error {
+		reached, err = consumeMediaFrameInlineParts(build(), MediaFrameConsumeOptions{Chunked: false}, func(segIdx int, hdr mediaframe.Header, data []byte, isFinal bool) error {
 			gotCoalesced = append(gotCoalesced, emitted{idx: segIdx, typ: hdr.Type, data: string(data), final: isFinal})
 			return nil
 		})
@@ -403,7 +412,7 @@ func TestConsumeMediaFrameStreamTypeSegDoneAndDeduplication(t *testing.T) {
 
 		var got []emitted
 		// MaxSegments=2 proves seg 5 only counted once (otherwise seg 6 would never be read!).
-		reached, err := ConsumeMediaFrameStreamParts(&buf, MediaFrameConsumeOptions{Chunked: true, MaxSegments: 2}, func(segIdx int, hdr mediaframe.Header, data []byte, isFinal bool) error {
+		reached, err := consumeMediaFrameInlineParts(&buf, MediaFrameConsumeOptions{Chunked: true, MaxSegments: 2}, func(segIdx int, hdr mediaframe.Header, data []byte, isFinal bool) error {
 			got = append(got, emitted{idx: segIdx, typ: hdr.Type, data: string(data), final: isFinal})
 			return nil
 		})
@@ -428,7 +437,7 @@ func TestConsumeMediaFrameStreamTypeSegDoneAndDeduplication(t *testing.T) {
 		_ = w.WriteFrame(mediaframe.Header{Type: mediaframe.TypeEOS, Flags: mediaframe.FlagFinalPart, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, nil)
 
 		var got []emitted
-		_, err := ConsumeMediaFrameStreamParts(&buf, MediaFrameConsumeOptions{Chunked: true, RequireEOS: true}, func(segIdx int, hdr mediaframe.Header, data []byte, isFinal bool) error {
+		_, err := consumeMediaFrameInlineParts(&buf, MediaFrameConsumeOptions{Chunked: true, RequireEOS: true}, func(segIdx int, hdr mediaframe.Header, data []byte, isFinal bool) error {
 			got = append(got, emitted{idx: segIdx, typ: hdr.Type, data: string(data), final: isFinal})
 			return nil
 		})
@@ -447,7 +456,7 @@ func TestConsumeMediaFrameStreamTypeSegDoneAndDeduplication(t *testing.T) {
 		var trunc bytes.Buffer
 		tw := mediaframe.NewWriter(&trunc)
 		_ = tw.WriteFrame(mediaframe.Header{Type: mediaframe.TypeInit, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, []byte("INIT"))
-		_, err = ConsumeMediaFrameStreamParts(&trunc, MediaFrameConsumeOptions{Chunked: true, RequireEOS: true}, func(int, mediaframe.Header, []byte, bool) error { return nil })
+		_, err = consumeMediaFrameInlineParts(&trunc, MediaFrameConsumeOptions{Chunked: true, RequireEOS: true}, func(int, mediaframe.Header, []byte, bool) error { return nil })
 		if !errors.Is(err, io.ErrUnexpectedEOF) {
 			t.Fatalf("RequireEOS truncated err = %v, want io.ErrUnexpectedEOF", err)
 		}
@@ -554,7 +563,7 @@ func TestHelperInputPrefersLocalFDOverDemuxStream(t *testing.T) {
 		AudioStreamIndex: 4,
 		StartMS:          8000,
 	}
-	reader, cleanup, err := openRunnerInput(context.Background(), req, &payload, 4000, 1, 4000, false, 2, 8000)
+	reader, cleanup, err := openRunnerInput(context.Background(), req, &payload, 4000, 1)
 	if err != nil {
 		t.Fatalf("openRunnerInput(both): %v", err)
 	}
@@ -590,7 +599,7 @@ func TestHelperInputPrefersLocalFDOverDemuxStream(t *testing.T) {
 		AudioStreamIndex: 4,
 		StartMS:          8000,
 	}
-	demuxReader, demuxCleanup, err := openRunnerInput(context.Background(), req, &demuxPayload, 4000, 1, 4000, false, 2, 8000)
+	demuxReader, demuxCleanup, err := openRunnerInput(context.Background(), req, &demuxPayload, 4000, 1)
 	if err != nil {
 		t.Fatalf("openRunnerInput(demux-only): %v", err)
 	}

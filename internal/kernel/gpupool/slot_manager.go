@@ -24,11 +24,8 @@ func (p *Pool) claimSlotForStreamLocked(slot *helperSlot, streamKey string, exac
 		} else {
 			p.sessionMisses.Add(1)
 		}
-		slot.activeStreamKey = streamKey
-		p.busyByStream[streamKey] = slot
-	} else {
-		slot.activeStreamKey = ""
 	}
+	slot.activeStreamKey = streamKey
 }
 
 // handoffSlotLocked delivers a warm or newly spawned helperSlot directly to a
@@ -163,7 +160,7 @@ func (p *Pool) acquireSlotForStream(ctx context.Context, streamKey string) (*hel
 			p.idleMu.Unlock()
 			// A slot was handed off concurrently; return it cleanly so no slot leaks.
 			if slot := <-w.grantCh; slot != nil {
-				p.releaseSlot(slot, false, false)
+				p.releaseSlot(slot, false)
 			}
 			return
 		}
@@ -195,18 +192,6 @@ func (p *Pool) acquireSlotForStream(ctx context.Context, streamKey string) (*hel
 	}
 }
 
-func (p *Pool) clearBusyStreamLocked(slot *helperSlot, preserveAffinity bool) {
-	if slot.activeStreamKey != "" {
-		if p.busyByStream[slot.activeStreamKey] == slot {
-			delete(p.busyByStream, slot.activeStreamKey)
-		}
-		if preserveAffinity {
-			slot.lastStreamKey = slot.activeStreamKey
-		}
-		slot.activeStreamKey = ""
-	}
-}
-
 func (p *Pool) removeIdleSlotsForHelperLocked(h *warmHelper) {
 	n := 0
 	for _, s := range p.idleList {
@@ -223,13 +208,16 @@ func (p *Pool) removeIdleSlotsForHelperLocked(h *warmHelper) {
 	}
 }
 
-func (p *Pool) releaseSlot(slot *helperSlot, countJob bool, forceRecycle bool) {
+func (p *Pool) releaseSlot(slot *helperSlot, countJob bool) {
 	p.busy.Add(-1)
 	h := slot.helper
 	closed := p.isClosed()
 
 	p.idleMu.Lock()
-	p.clearBusyStreamLocked(slot, !closed && !forceRecycle)
+	if !closed && slot.activeStreamKey != "" {
+		slot.lastStreamKey = slot.activeStreamKey
+	}
+	slot.activeStreamKey = ""
 	h.stateMu.Lock()
 	if countJob {
 		h.jobsServed++
@@ -240,8 +228,8 @@ func (p *Pool) releaseSlot(slot *helperSlot, countJob bool, forceRecycle bool) {
 	if h.activeJobs == 0 {
 		h.lastUsedAt = time.Now()
 	}
-	shouldDrain := closed || forceRecycle || h.draining || h.jobsServed >= p.cfg.MaxJobsPerHelper
-	if !shouldDrain && len(p.idleList) < p.maxSlots() {
+	shouldDrain := closed || h.draining || h.jobsServed >= p.cfg.MaxJobsPerHelper
+	if !shouldDrain && len(p.idleList) < p.cfg.PoolSize {
 		h.stateMu.Unlock()
 		if !p.handoffSlotLocked(slot) {
 			p.idleList = append(p.idleList, slot)
@@ -285,13 +273,13 @@ func (p *Pool) releaseSlot(slot *helperSlot, countJob bool, forceRecycle bool) {
 	}()
 }
 
-func (p *Pool) retireSlotAndRespawn(slot *helperSlot, countRespawn bool) {
+func (p *Pool) retireSlotAndRespawn(slot *helperSlot) {
 	p.busy.Add(-1)
 	h := slot.helper
 	closed := p.isClosed()
 
 	p.idleMu.Lock()
-	p.clearBusyStreamLocked(slot, false)
+	slot.activeStreamKey = ""
 	h.stateMu.Lock()
 	if h.activeJobs > 0 {
 		h.activeJobs--
@@ -313,7 +301,7 @@ func (p *Pool) retireSlotAndRespawn(slot *helperSlot, countRespawn bool) {
 		return
 	}
 	doRespawn := needRespawn && p.shouldRespawn()
-	if doRespawn && countRespawn {
+	if doRespawn {
 		p.respawns.Add(1)
 	}
 	p.bgWG.Add(1)
@@ -396,7 +384,7 @@ func (p *Pool) tryStartDemandSpawn() {
 			)
 			return
 		}
-		if !p.addSpawnedHelper(h) {
+		if !p.addHelper(h, true) {
 			h.shutdown(p.cfg.CancelTimeout)
 			return
 		}
@@ -489,7 +477,7 @@ func (p *Pool) respawnOne() {
 		}
 		h, err := p.spawnHelper(p.poolCtx)
 		if err == nil {
-			if !p.addIdleHelper(h) {
+			if !p.addHelper(h, false) {
 				h.shutdown(p.cfg.CancelTimeout)
 				return
 			}
@@ -524,14 +512,6 @@ func (p *Pool) respawnOne() {
 	}
 }
 
-func (p *Pool) addIdleHelper(h *warmHelper) bool {
-	return p.addHelper(h, false)
-}
-
-func (p *Pool) addSpawnedHelper(h *warmHelper) bool {
-	return p.addHelper(h, true)
-}
-
 func (p *Pool) addHelper(h *warmHelper, decSpawning bool) bool {
 	p.mu.Lock()
 	if decSpawning && p.spawning > 0 {
@@ -552,7 +532,7 @@ func (p *Pool) addHelper(h *warmHelper, decSpawning bool) bool {
 
 	p.idleMu.Lock()
 	added := false
-	if len(p.idleList) < p.maxSlots() {
+	if len(p.idleList) < p.cfg.PoolSize {
 		slot := &helperSlot{helper: h}
 		if !p.handoffSlotLocked(slot) {
 			p.idleList = append(p.idleList, slot)
@@ -593,7 +573,7 @@ func (p *Pool) isClosed() bool {
 // HelperSupportsJob reports whether the resident goby-media-worker can execute
 // payload without rejecting it with FallbackOK. Running this check BEFORE
 // starting input pumping ensures single-pass demux_stream bodies are never
-// partially consumed before falling back to CLI FFmpeg.
+// partially consumed before fallback.
 func HelperSupportsJob(payload helperwire.JobStartPayload, hw hwspec.HardwareMatrix, ready *helperwire.ReadyPayload) bool {
 	switch payload.Mode {
 	case "audio_cmaf":
@@ -651,7 +631,7 @@ func HelperSupportsJob(payload helperwire.JobStartPayload, hw hwspec.HardwareMat
 				return false
 			}
 			if sel.Filter == hwspec.BackendVulkan && ready != nil {
-				rb := normalizePoolHWBackend(ready.HWBackend)
+				rb := normalizeHWBackend(ready.HWBackend)
 				if !ready.HWContextWarm || (rb != hwspec.BackendVAAPI && rb != hwspec.BackendVulkan && rb != hwspec.BackendCUDA && rb != hwspec.BackendQSV) {
 					return false
 				}
@@ -665,12 +645,12 @@ func HelperSupportsJob(payload helperwire.JobStartPayload, hw hwspec.HardwareMat
 		}
 		if ready != nil {
 			if sel.Encode != "" && sel.Encode != hwspec.BackendSoftware {
-				if !ready.HWContextWarm || normalizePoolHWBackend(ready.HWBackend) != normalizePoolHWBackend(sel.Encode) {
+				if !ready.HWContextWarm || normalizeHWBackend(ready.HWBackend) != normalizeHWBackend(sel.Encode) {
 					return false
 				}
 			}
 			if sel.Decode != "" && sel.Decode != hwspec.BackendSoftware {
-				if !ready.HWContextWarm || normalizePoolHWBackend(ready.HWBackend) != normalizePoolHWBackend(sel.Decode) {
+				if !ready.HWContextWarm || normalizeHWBackend(ready.HWBackend) != normalizeHWBackend(sel.Decode) {
 					return false
 				}
 			}
@@ -680,10 +660,6 @@ func HelperSupportsJob(payload helperwire.JobStartPayload, hw hwspec.HardwareMat
 	default:
 		return false
 	}
-}
-
-func normalizePoolHWBackend(backend string) string {
-	return normalizeHWBackend(backend)
 }
 
 func helperSupportsBitmapSubtitleCodec(codec string) bool {
@@ -699,7 +675,7 @@ func helperSupportsBitmapSubtitleCodec(codec string) bool {
 
 func helperSupportsVideoCodec(codec, encodeBackend string) bool {
 	c := strings.ToLower(strings.TrimSpace(codec))
-	eb := normalizePoolHWBackend(encodeBackend)
+	eb := normalizeHWBackend(encodeBackend)
 	if eb == "" || eb == hwspec.BackendSoftware {
 		switch c {
 		case "h264", "avc", "hevc", "h265", "av1", "vp9", "mpeg4":

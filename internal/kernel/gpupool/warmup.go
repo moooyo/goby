@@ -62,27 +62,9 @@ func PrepareGPUCacheEnv(cacheDir string) (resolvedDir string, env []string, err 
 	return resolvedDir, env, nil
 }
 
-// ApplyGPUCacheEnv prepares the persistent GPU shader cache directories and
-// applies the cache environment variables to the current process so both
-// resident helpers and CLI FFmpeg fallback share the same disk shader cache.
-func ApplyGPUCacheEnv(cacheDir string) (resolvedDir string, env []string, err error) {
-	resolvedDir, env, err = PrepareGPUCacheEnv(cacheDir)
-	if err != nil {
-		return resolvedDir, nil, err
-	}
-	for _, entry := range env {
-		if k, v, ok := strings.Cut(entry, "="); ok {
-			if setErr := os.Setenv(k, v); setErr != nil {
-				return resolvedDir, env, fmt.Errorf("setenv %s: %w", k, setErr)
-			}
-		}
-	}
-	return resolvedDir, env, nil
-}
-
 // WarmupGPUCaches prepares the persistent shader cache directory and invokes
 // `goby-media-worker --warmup` to pre-warm primary hardware encoder contexts and
-// Vulkan libplacebo shaders directly in-process via libav (zero CLI ffmpeg forks).
+// Vulkan libplacebo shaders directly in-process via libav.
 // Any command failure is ignored so startup never fails due to warmup.
 func WarmupGPUCaches(ctx context.Context, helperBin string, hw hwspec.HardwareMatrix, cacheDir string) WarmupResult {
 	start := time.Now()
