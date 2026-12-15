@@ -45,7 +45,7 @@ type CatalogDeltaEvent struct {
 	Reason    string `json:"reason"`
 }
 
-// ScrapeRequest provides identity hints to a built-in metadata scraper.
+// ScrapeRequest provides identity hints to Service.RunScraper.
 type ScrapeRequest struct {
 	ItemID        int64             `json:"item_id,omitempty"`
 	Kind          string            `json:"kind,omitempty"`
@@ -57,14 +57,6 @@ type ScrapeRequest struct {
 	EpisodeNumber int               `json:"episode_number,omitempty"`
 }
 
-// Scraper fetches canonical metadata and optional raw artwork bytes (keyed by
-// artwork slot such as "poster", "backdrop", "logo") from a built-in metadata
-// source such as TMDB or MusicBrainz.
-type Scraper interface {
-	Name() string
-	Fetch(ctx context.Context, req ScrapeRequest) (metacodec.CanonicalMetadata, map[string][]byte, error)
-}
-
 // Option customizes a Service during construction.
 type Option func(*Service)
 
@@ -74,15 +66,6 @@ func WithRegistry(reg *metacodec.Registry) Option {
 	return func(s *Service) {
 		if reg != nil {
 			s.registry = reg
-		}
-	}
-}
-
-// WithScraper registers a built-in scraper during Service construction.
-func WithScraper(sc Scraper) Option {
-	return func(s *Service) {
-		if sc != nil {
-			_ = s.RegisterScraper(sc)
 		}
 	}
 }
@@ -114,13 +97,8 @@ func WithCatalogDeltaHook(fn func(ctx context.Context, ev CatalogDeltaEvent)) Op
 	}
 }
 
-type providerEntry struct {
-	provider MetadataProvider
-	scraper  Scraper
-}
-
 // Service orchestrates canonical metadata ingestion, read-only .nfo sidecar
-// discovery, admin edits with field locks, and unified metadata providers/scrapers
+// discovery, admin edits with field locks, and unified metadata providers
 // without ever mutating read-only media roots.
 type Service struct {
 	repo                  Repository
@@ -130,7 +108,7 @@ type Service struct {
 	providerSearchTimeout time.Duration
 
 	mu        sync.RWMutex
-	providers map[string]providerEntry
+	providers map[string]MetadataProvider
 }
 
 // NewService constructs a metadata Service wired to repo and blobs.
@@ -140,7 +118,7 @@ func NewService(repo Repository, blobs blob.Store, opts ...Option) *Service {
 		blobs:                 blobs,
 		registry:              metacodec.DefaultRegistry(),
 		providerSearchTimeout: defaultProviderSearchTimeout,
-		providers:             make(map[string]providerEntry),
+		providers:             make(map[string]MetadataProvider),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -172,43 +150,6 @@ func (s *Service) Registry() *metacodec.Registry {
 	return s.registry
 }
 
-// RegisterScraper installs or replaces a built-in scraper by normalized
-// lowercase name and automatically bridges it into the unified MetadataProvider
-// pipeline for search and re-identification.
-func (s *Service) RegisterScraper(sc Scraper) error {
-	if sc == nil {
-		return errors.New("metadata: nil scraper")
-	}
-	name, err := normalizeProviderName(sc.Name())
-	if err != nil {
-		return err
-	}
-	s.mu.Lock()
-	if s.providers == nil {
-		s.providers = make(map[string]providerEntry)
-	}
-	s.providers[name] = providerEntry{
-		provider: bridgeScraperToProvider(sc),
-		scraper:  sc,
-	}
-	s.mu.Unlock()
-	return nil
-}
-
-// ScraperNames returns all registered built-in scraper names in sorted order.
-func (s *Service) ScraperNames() []string {
-	s.mu.RLock()
-	names := make([]string, 0, len(s.providers))
-	for k, entry := range s.providers {
-		if entry.scraper != nil {
-			names = append(names, k)
-		}
-	}
-	s.mu.RUnlock()
-	slices.Sort(names)
-	return names
-}
-
 // RegisterProvider installs or replaces a metadata provider by normalized
 // lowercase name in the unified provider registry.
 func (s *Service) RegisterProvider(p MetadataProvider) error {
@@ -221,16 +162,9 @@ func (s *Service) RegisterProvider(p MetadataProvider) error {
 	}
 	s.mu.Lock()
 	if s.providers == nil {
-		s.providers = make(map[string]providerEntry)
+		s.providers = make(map[string]MetadataProvider)
 	}
-	entry := s.providers[name]
-	entry.provider = p
-	if entry.scraper == nil {
-		if adapter, ok := p.(*TMDBProviderAdapter); ok && adapter.scraper != nil {
-			entry.scraper = adapter.scraper
-		}
-	}
-	s.providers[name] = entry
+	s.providers[name] = p
 	s.mu.Unlock()
 	return nil
 }
@@ -239,8 +173,8 @@ func (s *Service) RegisterProvider(p MetadataProvider) error {
 func (s *Service) ProviderNames() []string {
 	s.mu.RLock()
 	names := make([]string, 0, len(s.providers))
-	for k, entry := range s.providers {
-		if entry.provider != nil {
+	for k, p := range s.providers {
+		if p != nil {
 			names = append(names, k)
 		}
 	}
@@ -264,14 +198,14 @@ func (s *Service) SearchProviders(
 	target := strings.ToLower(strings.TrimSpace(providerName))
 	if target != "" {
 		s.mu.RLock()
-		entry, ok := s.providers[target]
+		p, ok := s.providers[target]
 		s.mu.RUnlock()
-		if !ok || entry.provider == nil {
+		if !ok || p == nil {
 			return nil, fmt.Errorf("%w: %q", ErrUnknownProvider, providerName)
 		}
 		pCtx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
-		cands, err := entry.provider.Search(pCtx, req)
+		cands, err := p.Search(pCtx, req)
 		if err != nil {
 			return nil, err
 		}
@@ -280,15 +214,15 @@ func (s *Service) SearchProviders(
 
 	s.mu.RLock()
 	names := make([]string, 0, len(s.providers))
-	for k, entry := range s.providers {
-		if entry.provider != nil && isSearchableProvider(entry.provider) {
+	for k, p := range s.providers {
+		if p != nil && isSearchableProvider(p) {
 			names = append(names, k)
 		}
 	}
 	slices.Sort(names)
 	providers := make([]MetadataProvider, 0, len(names))
 	for _, n := range names {
-		providers = append(providers, s.providers[n].provider)
+		providers = append(providers, s.providers[n])
 	}
 	s.mu.RUnlock()
 
@@ -397,12 +331,11 @@ func (s *Service) ReidentifyItem(
 
 	providerKey := strings.ToLower(strings.TrimSpace(providerName))
 	s.mu.RLock()
-	entry, ok := s.providers[providerKey]
+	provider, ok := s.providers[providerKey]
 	s.mu.RUnlock()
-	if !ok || entry.provider == nil {
+	if !ok || provider == nil {
 		return metacodec.CanonicalMetadata{}, nil, fmt.Errorf("%w: %q", ErrUnknownProvider, providerName)
 	}
-	provider := entry.provider
 
 	extID := strings.TrimSpace(externalID)
 	if extID == "" {

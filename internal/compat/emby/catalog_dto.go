@@ -373,8 +373,8 @@ func buildPeopleDtos(entities []catalog.EntityCredit) []personDto {
 
 func (a *Adapter) buildSummaryMediaSources(itemID int64, versions []catalog.MediaVersion, principal identity.Principal) []mediaSourceDto {
 	var out []mediaSourceDto
-	signBlob := func(blobKey string) string {
-		return a.mintSubtitleBlobTicket(principal, blobKey)
+	signSub := func(itemID, assetID int64, streamIndex int32) string {
+		return a.mintSubtitleTicket(principal, itemID, assetID, streamIndex)
 	}
 	for _, v := range versions {
 		for _, asset := range v.Assets {
@@ -391,7 +391,7 @@ func (a *Adapter) buildSummaryMediaSources(itemID int64, versions []catalog.Medi
 				SupportsDirectPlay:   true,
 				SupportsDirectStream: true,
 				SupportsTranscoding:  principal.User.AllowTranscode,
-				MediaStreams:         buildEmbyMediaStreams(itemID, asset.ID, asset.Container, asset.Streams, nil, nil, signBlob),
+				MediaStreams:         buildEmbyMediaStreams(itemID, asset.ID, asset.Container, asset.Streams, nil, nil, signSub),
 			})
 		}
 	}

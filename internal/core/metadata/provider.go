@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 
@@ -52,13 +51,17 @@ type ProviderCandidate struct {
 }
 
 // ProviderMetadataRequest requests a full canonical goby.meta.v1 document for a
-// specific external identifier from a metadata provider.
+// specific item or external identifier from a metadata provider.
 type ProviderMetadataRequest struct {
-	ExternalID string `json:"external_id"`
-	Kind       string `json:"kind,omitempty"`
-	Title      string `json:"title,omitempty"`
-	Year       int    `json:"year,omitempty"`
-	Language   string `json:"language,omitempty"`
+	ItemID        int64             `json:"item_id,omitempty"`
+	ExternalID    string            `json:"external_id"`
+	Kind          string            `json:"kind,omitempty"`
+	Title         string            `json:"title,omitempty"`
+	Year          int               `json:"year,omitempty"`
+	Language      string            `json:"language,omitempty"`
+	ExternalIDs   map[string]string `json:"external_ids,omitempty"`
+	SeasonNumber  int               `json:"season_number,omitempty"`
+	EpisodeNumber int               `json:"episode_number,omitempty"`
 }
 
 // ProviderSubtitleSearchRequest carries protocol-neutral hints to an external
@@ -634,220 +637,8 @@ func validateProviderBaseURL(raw string) (string, error) {
 	return normalized, nil
 }
 
-// TMDBProviderAdapter adapts the built-in *TMDBScraper to implement the
-// protocol-neutral MetadataProvider interface for search and re-identification.
-type TMDBProviderAdapter struct {
-	scraper *TMDBScraper
-}
-
-var (
-	_ MetadataProvider        = (*TMDBProviderAdapter)(nil)
-	_ ArtworkMetadataProvider = (*TMDBProviderAdapter)(nil)
-)
-
-// NewTMDBProviderAdapter wraps scraper as a MetadataProvider.
-func NewTMDBProviderAdapter(scraper *TMDBScraper) *TMDBProviderAdapter {
-	return &TMDBProviderAdapter{scraper: scraper}
-}
-
-// Name returns "tmdb".
-func (a *TMDBProviderAdapter) Name() string {
-	if a == nil || a.scraper == nil {
-		return "tmdb"
-	}
-	return a.scraper.Name()
-}
-
-// Search queries TMDB's search API and maps results to protocol-neutral ProviderCandidates.
-func (a *TMDBProviderAdapter) Search(ctx context.Context, req ProviderSearchRequest) ([]ProviderCandidate, error) {
-	if a == nil || a.scraper == nil {
-		return nil, errors.New("metadata: nil tmdb scraper")
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-
-	query := strings.TrimSpace(req.Query)
-	if query == "" {
-		return nil, errors.New("metadata: tmdb search query is required")
-	}
-
-	lang := strings.TrimSpace(req.Language)
-	if lang == "" {
-		lang = a.scraper.language
-	}
-
-	rawKind := strings.ToLower(strings.TrimSpace(req.Kind))
-	var (
-		endpoint    string
-		defaultKind string
-		params      = url.Values{}
-	)
-	params.Set("query", query)
-	params.Set("language", lang)
-
-	switch rawKind {
-	case metacodec.KindMovie:
-		endpoint = "/search/movie"
-		defaultKind = metacodec.KindMovie
-		if req.Year > 0 {
-			params.Set("year", strconv.Itoa(req.Year))
-		}
-	case metacodec.KindSeries, "tv", "tvshow", "show", metacodec.KindSeason, metacodec.KindEpisode:
-		endpoint = "/search/tv"
-		defaultKind = metacodec.KindSeries
-		if req.Year > 0 {
-			params.Set("first_air_date_year", strconv.Itoa(req.Year))
-		}
-	case "":
-		endpoint = "/search/multi"
-	default:
-		return nil, fmt.Errorf("tmdb: unsupported search kind %q", req.Kind)
-	}
-
-	var resp tmdbSearchResponse
-	if err := a.scraper.doJSON(ctx, endpoint, params, &resp); err != nil {
-		return nil, err
-	}
-
-	candidates := make([]ProviderCandidate, 0, min(len(resp.Results), maxTMDBSearchCandidates))
-	for i, r := range resp.Results {
-		if len(candidates) >= maxTMDBSearchCandidates {
-			break
-		}
-		if r.ID <= 0 {
-			continue
-		}
-
-		kind := defaultKind
-		if kind == "" {
-			switch strings.ToLower(strings.TrimSpace(r.MediaType)) {
-			case "movie":
-				kind = metacodec.KindMovie
-			case "tv":
-				kind = metacodec.KindSeries
-			case "":
-				if strings.TrimSpace(r.Title) != "" || strings.TrimSpace(r.ReleaseDate) != "" {
-					kind = metacodec.KindMovie
-				} else if strings.TrimSpace(r.Name) != "" || strings.TrimSpace(r.FirstAirDate) != "" {
-					kind = metacodec.KindSeries
-				} else {
-					continue
-				}
-			default:
-				// Skip non-media entities such as "person".
-				continue
-			}
-		}
-
-		var title, origTitle string
-		var year int
-		if kind == metacodec.KindSeries {
-			title = strings.TrimSpace(r.Name)
-			origTitle = strings.TrimSpace(r.OriginalName)
-			year = parseTMDBYear(r.FirstAirDate)
-		} else {
-			title = strings.TrimSpace(r.Title)
-			origTitle = strings.TrimSpace(r.OriginalTitle)
-			year = parseTMDBYear(r.ReleaseDate)
-		}
-		if title == "" {
-			title = origTitle
-		}
-		if title == "" {
-			continue
-		}
-
-		var posterURL string
-		if p := strings.TrimSpace(r.PosterPath); p != "" &&
-			!strings.Contains(p, "://") &&
-			!strings.HasPrefix(p, "//") &&
-			!strings.Contains(p, "..") {
-			posterURL = a.scraper.imageBaseURL + "/" + strings.TrimPrefix(p, "/")
-		}
-
-		candidates = append(candidates, ProviderCandidate{
-			Provider:      a.Name(),
-			ExternalID:    strconv.Itoa(r.ID),
-			Title:         title,
-			OriginalTitle: origTitle,
-			Year:          year,
-			Overview:      strings.TrimSpace(r.Overview),
-			PosterURL:     posterURL,
-			Kind:          kind,
-			Confidence:    scoreTMDBCandidate(title, origTitle, year, query, req.Year, i),
-		})
-	}
-	return candidates, nil
-}
-
-// Fetch retrieves a validated CanonicalMetadata document from TMDB for req.ExternalID.
-func (a *TMDBProviderAdapter) Fetch(ctx context.Context, req ProviderMetadataRequest) (metacodec.CanonicalMetadata, error) {
-	doc, _, err := a.FetchWithArtwork(ctx, req)
-	return doc, err
-}
-
-// FetchWithArtwork retrieves a validated CanonicalMetadata document and any
-// downloaded raw artwork bytes from TMDB for req.ExternalID.
-func (a *TMDBProviderAdapter) FetchWithArtwork(ctx context.Context, req ProviderMetadataRequest) (metacodec.CanonicalMetadata, map[string][]byte, error) {
-	if a == nil || a.scraper == nil {
-		return metacodec.CanonicalMetadata{}, nil, errors.New("metadata: nil tmdb scraper")
-	}
-	if err := ctx.Err(); err != nil {
-		return metacodec.CanonicalMetadata{}, nil, err
-	}
-	extID := strings.TrimSpace(req.ExternalID)
-	if extID == "" {
-		return metacodec.CanonicalMetadata{}, nil, errors.New("metadata: tmdb external_id is required")
-	}
-
-	scrapeReq := ScrapeRequest{
-		Kind:        req.Kind,
-		Title:       req.Title,
-		ReleaseYear: req.Year,
-		Language:    req.Language,
-		ExternalIDs: map[string]string{
-			"tmdb":        extID,
-			"tmdb_series": extID,
-		},
-	}
-	doc, artwork, err := a.scraper.Fetch(ctx, scrapeReq)
-	if err != nil {
-		return metacodec.CanonicalMetadata{}, nil, err
-	}
-	if err := doc.Validate(); err != nil {
-		return metacodec.CanonicalMetadata{}, nil, fmt.Errorf("metadata: tmdb returned invalid canonical metadata: %w", err)
-	}
-	return doc, artwork, nil
-}
-
-func scoreTMDBCandidate(title, origTitle string, year int, query string, wantYear int, rank int) float64 {
-	titleMatch := strings.EqualFold(title, query) || (origTitle != "" && strings.EqualFold(origTitle, query))
-	yearMatch := wantYear > 0 && year == wantYear
-	switch {
-	case titleMatch && yearMatch:
-		return 1.0
-	case titleMatch:
-		return 0.85
-	case yearMatch:
-		return 0.70
-	default:
-		score := 0.60 - float64(rank)*0.03
-		if score < 0.10 {
-			score = 0.10
-		}
-		return score
-	}
-}
-
-// providerBridge is implemented by built-in scrapers (such as *TMDBScraper)
-// that expose a dedicated MetadataProvider adapter with search support.
-type providerBridge interface {
-	asMetadataProvider() MetadataProvider
-}
-
 // searchableProvider is an optional internal capability check allowing
-// SearchProviders fan-out to skip fetch-only bridged scrapers.
+// SearchProviders fan-out to skip fetch-only providers.
 type searchableProvider interface {
 	supportsSearch() bool
 }
@@ -860,76 +651,5 @@ func isSearchableProvider(p MetadataProvider) bool {
 		return sp.supportsSearch()
 	}
 	return true
-}
-
-func bridgeScraperToProvider(sc Scraper) MetadataProvider {
-	if sc == nil {
-		return nil
-	}
-	if b, ok := sc.(providerBridge); ok {
-		return b.asMetadataProvider()
-	}
-	return &scraperProviderAdapter{scraper: sc}
-}
-
-// scraperProviderAdapter bridges any generic Scraper into the unified
-// ArtworkMetadataProvider pipeline for re-identification by external ID.
-type scraperProviderAdapter struct {
-	scraper Scraper
-}
-
-var (
-	_ MetadataProvider        = (*scraperProviderAdapter)(nil)
-	_ ArtworkMetadataProvider = (*scraperProviderAdapter)(nil)
-	_ searchableProvider      = (*scraperProviderAdapter)(nil)
-)
-
-func (a *scraperProviderAdapter) Name() string {
-	if a == nil || a.scraper == nil {
-		return ""
-	}
-	return strings.ToLower(strings.TrimSpace(a.scraper.Name()))
-}
-
-func (a *scraperProviderAdapter) supportsSearch() bool {
-	return false
-}
-
-func (a *scraperProviderAdapter) Search(ctx context.Context, _ ProviderSearchRequest) ([]ProviderCandidate, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	return []ProviderCandidate{}, nil
-}
-
-func (a *scraperProviderAdapter) Fetch(ctx context.Context, req ProviderMetadataRequest) (metacodec.CanonicalMetadata, error) {
-	doc, _, err := a.FetchWithArtwork(ctx, req)
-	return doc, err
-}
-
-func (a *scraperProviderAdapter) FetchWithArtwork(ctx context.Context, req ProviderMetadataRequest) (metacodec.CanonicalMetadata, map[string][]byte, error) {
-	if a == nil || a.scraper == nil {
-		return metacodec.CanonicalMetadata{}, nil, errors.New("metadata: nil scraper")
-	}
-	if err := ctx.Err(); err != nil {
-		return metacodec.CanonicalMetadata{}, nil, err
-	}
-	extID := strings.TrimSpace(req.ExternalID)
-	if extID == "" {
-		return metacodec.CanonicalMetadata{}, nil, fmt.Errorf("metadata: provider %q: external_id is required", a.Name())
-	}
-	doc, artwork, err := a.scraper.Fetch(ctx, ScrapeRequest{
-		Kind:        req.Kind,
-		Title:       req.Title,
-		ReleaseYear: req.Year,
-		Language:    req.Language,
-		ExternalIDs: map[string]string{
-			a.Name(): extID,
-		},
-	})
-	if err != nil {
-		return metacodec.CanonicalMetadata{}, nil, err
-	}
-	return doc, artwork, nil
 }
 

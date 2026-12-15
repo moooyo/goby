@@ -348,9 +348,9 @@ func TestTMDBProviderAdapterSearchFetchAndAutoRegister(t *testing.T) {
 	pool := pgtest.Open(t)
 	pgtest.SeedItem(t, pool, 10, 1, "movie", "Wrong Local Title")
 	repo := NewPGRepository(pool)
-	svc := NewService(repo, nil, WithScraper(tmdb))
+	svc := NewService(repo, nil, WithProvider(tmdb))
 
-	// Auto-registered TMDBProviderAdapter
+	// Directly registered *TMDBScraper implements ArtworkMetadataProvider.
 	if got := svc.ProviderNames(); !slices.Equal(got, []string{"tmdb"}) {
 		t.Fatalf("ProviderNames() = %v, want [tmdb]", got)
 	}
@@ -640,7 +640,7 @@ func TestReidentifyItemPreservesTMDBArtworkAndRespectsArtworkLock(t *testing.T) 
 	pgtest.SeedItem(t, pool, 102, 1, "movie", "Old Title")
 	repo := NewPGRepository(pool)
 	blobStore := blob.NewMemoryStore()
-	svc := NewService(repo, blobStore, WithScraper(tmdb))
+	svc := NewService(repo, blobStore, WithProvider(tmdb))
 	ctx := context.Background()
 
 	// 1. Unlocked item: ReidentifyItem downloads, validates, stores, and wires poster & backdrop blob keys.

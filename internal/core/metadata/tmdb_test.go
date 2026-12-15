@@ -157,7 +157,7 @@ func TestTMDBScraperMovieSearchDetailsAndServiceIntegration(t *testing.T) {
 		mu     sync.Mutex
 		events []CatalogDeltaEvent
 	)
-	svc := NewService(repo, blobs, WithScraper(scraper), WithCatalogDeltaHook(func(_ context.Context, delta CatalogDeltaEvent) {
+	svc := NewService(repo, blobs, WithProvider(scraper), WithCatalogDeltaHook(func(_ context.Context, delta CatalogDeltaEvent) {
 		mu.Lock()
 		events = append(events, delta)
 		mu.Unlock()
@@ -389,7 +389,7 @@ func TestTMDBScraperSeriesSeasonEpisodeAndStillArtwork(t *testing.T) {
 	}
 
 	// 1. Series fetch by TMDB ID; broken optional backdrop is skipped best-effort.
-	seriesDoc, seriesArt, err := scraper.Fetch(ctx, ScrapeRequest{
+	seriesDoc, seriesArt, err := scraper.FetchWithArtwork(ctx, ProviderMetadataRequest{
 		Kind:        "SERIES",
 		ExternalIDs: map[string]string{"tmdb": "1396"},
 	})
@@ -413,7 +413,7 @@ func TestTMDBScraperSeriesSeasonEpisodeAndStillArtwork(t *testing.T) {
 	}
 
 	// 2. Season fetch by tmdb_series ID.
-	seasonDoc, seasonArt, err := scraper.Fetch(ctx, ScrapeRequest{
+	seasonDoc, seasonArt, err := scraper.FetchWithArtwork(ctx, ProviderMetadataRequest{
 		Kind:         metacodec.KindSeason,
 		ExternalIDs:  map[string]string{"tmdb_series": "1396"},
 		SeasonNumber: 1,
@@ -435,7 +435,7 @@ func TestTMDBScraperSeriesSeasonEpisodeAndStillArtwork(t *testing.T) {
 	}
 
 	// 3. Episode fetch by series TMDB ID + still artwork.
-	epDoc, epArt, err := scraper.Fetch(ctx, ScrapeRequest{
+	epDoc, epArt, err := scraper.FetchWithArtwork(ctx, ProviderMetadataRequest{
 		Kind:          metacodec.KindEpisode,
 		ExternalIDs:   map[string]string{"tmdb_series": "1396"},
 		SeasonNumber:  1,
@@ -527,7 +527,7 @@ func TestTMDBScraperIMDbFindResolution(t *testing.T) {
 		t.Fatalf("NewTMDBScraper: %v", err)
 	}
 
-	movieDoc, _, err := scraper.Fetch(ctx, ScrapeRequest{
+	movieDoc, _, err := scraper.FetchWithArtwork(ctx, ProviderMetadataRequest{
 		Kind:        metacodec.KindMovie,
 		ExternalIDs: map[string]string{"imdb": "tt1375666"},
 	})
@@ -538,7 +538,7 @@ func TestTMDBScraperIMDbFindResolution(t *testing.T) {
 		t.Fatalf("unexpected movie doc via imdb: %+v", movieDoc)
 	}
 
-	epDoc, _, err := scraper.Fetch(ctx, ScrapeRequest{
+	epDoc, _, err := scraper.FetchWithArtwork(ctx, ProviderMetadataRequest{
 		Kind:        metacodec.KindEpisode,
 		ExternalIDs: map[string]string{"imdb": "tt0959621"},
 	})
@@ -615,14 +615,14 @@ func TestTMDBScraperAuthModesAndNoSecretLeak(t *testing.T) {
 		t.Fatalf("NewTMDBScraper(v4): %v", err)
 	}
 
-	if _, _, err := v3Scraper.Fetch(ctx, ScrapeRequest{ExternalIDs: map[string]string{"tmdb": "10"}}); err != nil {
+	if _, _, err := v3Scraper.FetchWithArtwork(ctx, ProviderMetadataRequest{ExternalIDs: map[string]string{"tmdb": "10"}}); err != nil {
 		t.Fatalf("v3 Fetch: %v", err)
 	}
 	if seenV3Query != v3Secret || seenV3Auth != "" {
 		t.Fatalf("v3 auth mismatch: query=%q auth=%q", seenV3Query, seenV3Auth)
 	}
 
-	if _, _, err := v4Scraper.Fetch(ctx, ScrapeRequest{ExternalIDs: map[string]string{"tmdb": "20"}}); err != nil {
+	if _, _, err := v4Scraper.FetchWithArtwork(ctx, ProviderMetadataRequest{ExternalIDs: map[string]string{"tmdb": "20"}}); err != nil {
 		t.Fatalf("v4 Fetch: %v", err)
 	}
 	if seenV4Query != "" || seenV4Auth != "Bearer "+v4Secret {
@@ -632,7 +632,7 @@ func TestTMDBScraperAuthModesAndNoSecretLeak(t *testing.T) {
 	// Verify 401, 429, and 503 errors never leak credentials.
 	for _, code := range []int32{http.StatusUnauthorized, http.StatusTooManyRequests, http.StatusServiceUnavailable} {
 		atomic.StoreInt32(&returnStatus, code)
-		_, _, errV3 := v3Scraper.Fetch(ctx, ScrapeRequest{ExternalIDs: map[string]string{"tmdb": "10"}})
+		_, _, errV3 := v3Scraper.FetchWithArtwork(ctx, ProviderMetadataRequest{ExternalIDs: map[string]string{"tmdb": "10"}})
 		if errV3 == nil {
 			t.Fatalf("expected error for HTTP %d (v3)", code)
 		}
@@ -640,7 +640,7 @@ func TestTMDBScraperAuthModesAndNoSecretLeak(t *testing.T) {
 			t.Fatalf("v3 secret leaked in HTTP %d error: %v", code, errV3)
 		}
 
-		_, _, errV4 := v4Scraper.Fetch(ctx, ScrapeRequest{ExternalIDs: map[string]string{"tmdb": "20"}})
+		_, _, errV4 := v4Scraper.FetchWithArtwork(ctx, ProviderMetadataRequest{ExternalIDs: map[string]string{"tmdb": "20"}})
 		if errV4 == nil {
 			t.Fatalf("expected error for HTTP %d (v4)", code)
 		}
@@ -651,7 +651,7 @@ func TestTMDBScraperAuthModesAndNoSecretLeak(t *testing.T) {
 
 	// Close server to trigger a transport-level *url.Error and verify api_key is never leaked.
 	srv.Close()
-	_, _, transportErr := v3Scraper.Fetch(ctx, ScrapeRequest{ExternalIDs: map[string]string{"tmdb": "10"}})
+	_, _, transportErr := v3Scraper.FetchWithArtwork(ctx, ProviderMetadataRequest{ExternalIDs: map[string]string{"tmdb": "10"}})
 	if transportErr == nil {
 		t.Fatalf("expected transport error against closed server")
 	}
@@ -707,7 +707,7 @@ func TestTMDBScraperLanguageFallback(t *testing.T) {
 		t.Fatalf("NewTMDBScraper: %v", err)
 	}
 
-	doc, _, err := scraper.Fetch(ctx, ScrapeRequest{
+	doc, _, err := scraper.FetchWithArtwork(ctx, ProviderMetadataRequest{
 		Kind:        metacodec.KindMovie,
 		ExternalIDs: map[string]string{"tmdb": "438631"},
 	})
@@ -768,17 +768,17 @@ func TestTMDBScraperNotFoundAndDisableArtwork(t *testing.T) {
 		t.Fatalf("NewTMDBScraper: %v", err)
 	}
 
-	if _, _, err := scraper.Fetch(ctx, ScrapeRequest{ExternalIDs: map[string]string{"tmdb": "999999"}}); !errors.Is(err, ErrNotFound) {
+	if _, _, err := scraper.FetchWithArtwork(ctx, ProviderMetadataRequest{ExternalIDs: map[string]string{"tmdb": "999999"}}); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected ErrNotFound for 404 movie, got %v", err)
 	}
-	if _, _, err := scraper.Fetch(ctx, ScrapeRequest{Title: "Nonexistent Film 9999"}); !errors.Is(err, ErrNotFound) {
+	if _, _, err := scraper.FetchWithArtwork(ctx, ProviderMetadataRequest{Title: "Nonexistent Film 9999"}); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected ErrNotFound for empty search, got %v", err)
 	}
-	if _, _, err := scraper.Fetch(ctx, ScrapeRequest{ExternalIDs: map[string]string{"imdb": "tt0000000"}}); !errors.Is(err, ErrNotFound) {
+	if _, _, err := scraper.FetchWithArtwork(ctx, ProviderMetadataRequest{ExternalIDs: map[string]string{"imdb": "tt0000000"}}); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected ErrNotFound for empty imdb find, got %v", err)
 	}
 
-	doc, art, err := scraper.Fetch(ctx, ScrapeRequest{ExternalIDs: map[string]string{"tmdb": "550"}})
+	doc, art, err := scraper.FetchWithArtwork(ctx, ProviderMetadataRequest{ExternalIDs: map[string]string{"tmdb": "550"}})
 	if err != nil {
 		t.Fatalf("Fetch(550): %v", err)
 	}
@@ -875,7 +875,7 @@ func TestTMDBScraper429RetryContentRatingsAndParentSeriesIDReuse(t *testing.T) {
 	}
 
 	// 1. Movie fetch recovers from two HTTP 429 responses via Retry-After and populates ParentalRating.
-	movieDoc, _, err := scraper.Fetch(ctx, ScrapeRequest{
+	movieDoc, _, err := scraper.FetchWithArtwork(ctx, ProviderMetadataRequest{
 		Kind:        metacodec.KindMovie,
 		ExternalIDs: map[string]string{"tmdb": "603"},
 	})
@@ -899,7 +899,7 @@ func TestTMDBScraper429RetryContentRatingsAndParentSeriesIDReuse(t *testing.T) {
 		t.Fatalf("seed episode ordering: %v", err)
 	}
 	repo := NewPGRepository(pool)
-	svc := NewService(repo, blob.NewMemoryStore(), WithScraper(scraper))
+	svc := NewService(repo, blob.NewMemoryStore(), WithProvider(scraper))
 
 	seriesStored, err := svc.RunScraper(ctx, 100, "tmdb", ScrapeRequest{
 		Kind:        metacodec.KindSeries,
@@ -1006,17 +1006,17 @@ func TestTMDBZeroScoreSearchReturnsNotFoundAndSeasonEpisodeIgnoreOwnTMDBID(t *te
 	}
 
 	// 2. Unmatched movie search must return ErrNotFound rather than stamping results[0].
-	if _, _, err := scraper.Fetch(ctx, ScrapeRequest{
-		Kind:        metacodec.KindMovie,
-		Title:       "Nonexistent Indie Short",
-		ReleaseYear: 2025,
+	if _, _, err := scraper.FetchWithArtwork(ctx, ProviderMetadataRequest{
+		Kind:  metacodec.KindMovie,
+		Title: "Nonexistent Indie Short",
+		Year:  2025,
 	}); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("unmatched movie Fetch err = %v, want ErrNotFound", err)
 	}
 
 	// 3. Episode with only its own "tmdb" ID (no "tmdb_series") must NOT call /tv/62085/...
 	// Instead it falls through to /search/tv using Title and resolves series 1396.
-	epDoc, _, err := scraper.Fetch(ctx, ScrapeRequest{
+	epDoc, _, err := scraper.FetchWithArtwork(ctx, ProviderMetadataRequest{
 		Kind:          metacodec.KindEpisode,
 		Title:         "Breaking Bad",
 		ExternalIDs:   map[string]string{"tmdb": "62085"},
@@ -1032,7 +1032,7 @@ func TestTMDBZeroScoreSearchReturnsNotFoundAndSeasonEpisodeIgnoreOwnTMDBID(t *te
 
 	// 4. Season with only its own "tmdb" ID and no Title/IMDb must return ErrNotFound,
 	// never calling /tv/3572/season/1.
-	if _, _, err := scraper.Fetch(ctx, ScrapeRequest{
+	if _, _, err := scraper.FetchWithArtwork(ctx, ProviderMetadataRequest{
 		Kind:         metacodec.KindSeason,
 		ExternalIDs:  map[string]string{"tmdb": "3572"},
 		SeasonNumber: 1,
