@@ -3,8 +3,532 @@ package catalog
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 )
+
+// QueryLibraryFallback serves deterministic single-library browse grids directly
+// from normalized PostgreSQL 17 partial sort indexes.
+func (r *PGRepository) QueryLibraryFallback(
+	ctx context.Context,
+	access UserAccess,
+	libraryID int64,
+	kind ItemKind,
+	sortBy SortField,
+	desc bool,
+	offset, limit int,
+) ([]ItemSummary, int, error) {
+	if err := r.ensurePool(); err != nil {
+		return nil, 0, err
+	}
+	if !access.AllowsLibrary(libraryID) {
+		return nil, 0, ErrForbidden
+	}
+	var kinds []ItemKind
+	if kind != "" {
+		kinds = []ItemKind{kind}
+	}
+	return r.QueryLongTail(ctx, access, LongTailFilter{
+		LibraryIDs: []int64{libraryID},
+		Kinds:      kinds,
+		SortBy:     sortBy,
+		Desc:       desc,
+		Offset:     offset,
+		Limit:      limit,
+	})
+}
+
+// QueryLongTail executes deterministic catalog browsing, sorting, and multi-facet
+// filtering directly against PostgreSQL 17 indexes.
+func (r *PGRepository) QueryLongTail(ctx context.Context, access UserAccess, filter LongTailFilter) ([]ItemSummary, int, error) {
+	if err := r.ensurePool(); err != nil {
+		return nil, 0, err
+	}
+	selectSQL, args, ok := buildLongTailQuery(access, filter)
+	if !ok {
+		return nil, 0, nil
+	}
+
+	rows, err := r.pool.Query(ctx, selectSQL, args...)
+	if err != nil {
+		return nil, 0, fmt.Errorf("catalog: long-tail query: %w", err)
+	}
+	defer rows.Close()
+
+	var (
+		items []ItemSummary
+		total int
+	)
+	for rows.Next() {
+		it, rowTotal, hasItem, err := scanPagedItemSummaryWithUserRow(rows)
+		if err != nil {
+			return nil, 0, fmt.Errorf("catalog: scan long-tail item: %w", err)
+		}
+		total = rowTotal
+		if hasItem {
+			items = append(items, it)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	return items, total, nil
+}
+
+func buildDirectWatchedExistsSQL(userArg string) string {
+	return fmt.Sprintf(
+		"EXISTS (SELECT 1 FROM user_item_state uis WHERE uis.user_id = %s AND uis.item_id = ci.id AND uis.watched)",
+		userArg,
+	)
+}
+
+func buildContainerWatchedExistsSQL(userArg string) string {
+	return fmt.Sprintf(`EXISTS (
+		SELECT 1
+		FROM user_container_state ucs
+		JOIN libraries l ON l.id = ci.library_id
+		CROSS JOIN LATERAL (
+			SELECT COUNT(*)::integer AS total_count
+			FROM (
+				SELECT child_co.item_id
+				FROM catalog_orderings child_co
+				WHERE child_co.scheme = l.default_ordering_scheme
+				  AND child_co.parent_id = ci.id
+				UNION
+				SELECT child_co.item_id
+				FROM catalog_orderings child_co
+				WHERE child_co.scheme = l.default_ordering_scheme
+				  AND child_co.series_id = ci.id
+			) child_co
+			JOIN catalog_items child_ci
+			  ON child_ci.id = child_co.item_id
+			 AND child_ci.deleted_at IS NULL
+			 AND child_ci.kind IN ('movie', 'episode', 'track', 'other')
+		) cic
+		WHERE ci.kind IN ('series', 'season', 'album')
+		  AND ucs.user_id = %s
+		  AND ucs.container_id = ci.id
+		  AND ucs.scheme = l.default_ordering_scheme
+		  AND ucs.watched_count > 0
+		  AND cic.total_count > 0
+		  AND ucs.watched_count >= cic.total_count
+	)`, userArg)
+}
+
+func buildUserWatchedItemIDsUnionSQL(userArg, baseWhere string) string {
+	return fmt.Sprintf(`
+		SELECT uis.item_id AS item_id
+		FROM user_item_state uis
+		JOIN catalog_items ci ON ci.id = uis.item_id
+		WHERE uis.user_id = %s
+		  AND uis.watched
+		  AND %s
+		UNION
+		SELECT ucs.container_id AS item_id
+		FROM user_container_state ucs
+		JOIN catalog_items ci ON ci.id = ucs.container_id
+		JOIN libraries l ON l.id = ci.library_id
+		CROSS JOIN LATERAL (
+			SELECT COUNT(*)::integer AS total_count
+			FROM (
+				SELECT child_co.item_id
+				FROM catalog_orderings child_co
+				WHERE child_co.scheme = l.default_ordering_scheme
+				  AND child_co.parent_id = ci.id
+				UNION
+				SELECT child_co.item_id
+				FROM catalog_orderings child_co
+				WHERE child_co.scheme = l.default_ordering_scheme
+				  AND child_co.series_id = ci.id
+			) child_co
+			JOIN catalog_items child_ci
+			  ON child_ci.id = child_co.item_id
+			 AND child_ci.deleted_at IS NULL
+			 AND child_ci.kind IN ('movie', 'episode', 'track', 'other')
+		) cic
+		WHERE ucs.user_id = %s
+		  AND ucs.scheme = l.default_ordering_scheme
+		  AND ucs.watched_count > 0
+		  AND cic.total_count > 0
+		  AND ucs.watched_count >= cic.total_count
+		  AND %s`,
+		userArg, baseWhere, userArg, baseWhere,
+	)
+}
+
+func buildLongTailQuery(access UserAccess, filter LongTailFilter) (string, []any, bool) {
+	if filter.Offset < 0 {
+		filter.Offset = 0
+	}
+	if filter.Limit < 0 {
+		filter.Limit = 0
+	}
+
+	if access.UserID <= 0 {
+		if (filter.Watched != nil && *filter.Watched) || (filter.Favorite != nil && *filter.Favorite) {
+			return "", nil, false
+		}
+		filter.Watched = nil
+		filter.Favorite = nil
+	}
+
+	// Intersect requested libraries with user's authorized libraries.
+	var allowedLibs []int64
+	if len(filter.LibraryIDs) > 0 {
+		seen := make(map[int64]struct{}, len(filter.LibraryIDs))
+		for _, id := range filter.LibraryIDs {
+			if id <= 0 || !access.AllowsLibrary(id) {
+				continue
+			}
+			if _, dup := seen[id]; dup {
+				continue
+			}
+			seen[id] = struct{}{}
+			allowedLibs = append(allowedLibs, id)
+		}
+		if len(allowedLibs) == 0 {
+			return "", nil, false
+		}
+	} else if !access.AllLibraries {
+		for id := range access.AllowedLibraries {
+			if id > 0 {
+				allowedLibs = append(allowedLibs, id)
+			}
+		}
+		if len(allowedLibs) == 0 {
+			return "", nil, false
+		}
+	}
+	slices.Sort(allowedLibs)
+
+	var conds []string
+	var args []any
+	addArg := func(v any) string {
+		args = append(args, v)
+		return fmt.Sprintf("$%d", len(args))
+	}
+
+	userArg := addArg(access.UserID)
+
+	conds = append(conds, "ci.deleted_at IS NULL")
+	if len(allowedLibs) == 1 {
+		libArg := addArg(allowedLibs[0])
+		conds = append(conds,
+			"ci.library_id = "+libArg,
+			fmt.Sprintf("EXISTS (SELECT 1 FROM libraries l WHERE l.id = %s AND l.deleted_at IS NULL)", libArg),
+		)
+	} else if len(allowedLibs) > 1 {
+		libArg := addArg(allowedLibs)
+		conds = append(conds,
+			fmt.Sprintf("ci.library_id = ANY(%s::bigint[])", libArg),
+			"EXISTS (SELECT 1 FROM libraries l WHERE l.id = ci.library_id AND l.deleted_at IS NULL)",
+		)
+	} else {
+		conds = append(conds, "EXISTS (SELECT 1 FROM libraries l WHERE l.id = ci.library_id AND l.deleted_at IS NULL)")
+	}
+
+	kinds := normalizeItemKindStrings(filter.Kinds)
+	if len(kinds) == 1 {
+		conds = append(conds, "ci.kind = "+addArg(kinds[0]))
+	} else if len(kinds) > 1 {
+		conds = append(conds, fmt.Sprintf("ci.kind = ANY(%s::text[])", addArg(kinds)))
+	}
+
+	blockedTags := normalizeBlockedTagsLower(access.BlockedTags)
+	hasAccessFilter := access.MaxParentalRating != nil || len(blockedTags) > 0
+	normGenres := normalizeBlockedTagsLower(filter.Genres)
+	normTags := normalizeBlockedTagsLower(filter.Tags)
+	prefix := strings.TrimSpace(filter.NameStartsWith)
+	codec := strings.TrimSpace(filter.Codec)
+	hasStaticFacet := len(normGenres) > 0 ||
+		len(normTags) > 0 ||
+		filter.EntityID > 0 ||
+		len(filter.Years) > 0 ||
+		filter.YearMin != nil ||
+		filter.YearMax != nil ||
+		prefix != "" ||
+		codec != "" ||
+		filter.MinHeight > 0 ||
+		filter.MaxHeight > 0
+
+	// Fast Path 1: pure Watched / Unwatched without static facets or access filters.
+	if !hasAccessFilter && !hasStaticFacet && filter.Watched != nil && filter.Favorite == nil && access.UserID > 0 {
+		limitArg := addArg(filter.Limit)
+		offsetArg := addArg(filter.Offset)
+		orderSQL := buildOrderByClause(filter.SortBy, filter.Desc)
+		baseWhere := strings.Join(conds, " AND ")
+
+		if !*filter.Watched {
+			selectSQL := fmt.Sprintf(`
+				WITH counted AS (
+					SELECT GREATEST(
+						0,
+						(SELECT COUNT(*)::int FROM catalog_items ci WHERE %s) - (
+							SELECT COUNT(*)::int
+							FROM (%s) w
+						)
+					)::int AS total_count
+				),
+				page_ids AS (
+					SELECT ci.id
+					FROM catalog_items ci
+					WHERE %s
+					  AND NOT %s
+					  AND NOT %s
+					ORDER BY %s
+					LIMIT %s OFFSET %s
+				),
+				page AS (
+					SELECT id, ROW_NUMBER() OVER () AS rn
+					FROM page_ids
+				),
+				%s
+				%s`,
+				baseWhere, buildUserWatchedItemIDsUnionSQL(userArg, baseWhere),
+				baseWhere, buildDirectWatchedExistsSQL(userArg), buildContainerWatchedExistsSQL(userArg),
+				orderSQL, limitArg, offsetArg,
+				pageDurationsCTE,
+				buildCountedPageWithUserTail(userArg, true),
+			)
+			return selectSQL, args, true
+		}
+
+		selectSQL := fmt.Sprintf(`
+			WITH watched_ids AS (%s),
+			matched AS (
+				SELECT ci.id, ci.sort_title, ci.added_at, ci.premiere_date, ci.release_year, ci.community_rating
+				FROM watched_ids w
+				JOIN catalog_items ci ON ci.id = w.item_id
+			),
+			counted AS (SELECT COUNT(*)::int AS total_count FROM matched),
+			page_ids AS (
+				SELECT ci.id
+				FROM matched ci
+				ORDER BY %s
+				LIMIT %s OFFSET %s
+			),
+			page AS (
+				SELECT id, ROW_NUMBER() OVER () AS rn
+				FROM page_ids
+			),
+			%s
+			%s`,
+			buildUserWatchedItemIDsUnionSQL(userArg, baseWhere),
+			orderSQL, limitArg, offsetArg, pageDurationsCTE,
+			buildCountedPageWithUserTail(userArg, true),
+		)
+		return selectSQL, args, true
+	}
+
+	// Fast Path 2: pure Favorite=true without static facets or access filters.
+	if !hasAccessFilter && !hasStaticFacet && filter.Watched == nil && filter.Favorite != nil && *filter.Favorite && access.UserID > 0 {
+		limitArg := addArg(filter.Limit)
+		offsetArg := addArg(filter.Offset)
+		orderSQL := buildOrderByClause(filter.SortBy, filter.Desc)
+		baseWhere := strings.Join(conds, " AND ")
+
+		selectSQL := fmt.Sprintf(`
+			WITH matched AS (
+				SELECT ci.id, ci.sort_title, ci.added_at, ci.premiere_date, ci.release_year, ci.community_rating
+				FROM user_item_state uis
+				JOIN catalog_items ci ON ci.id = uis.item_id
+				WHERE uis.user_id = %s
+				  AND uis.favorite
+				  AND %s
+			),
+			counted AS (SELECT COUNT(*)::int AS total_count FROM matched),
+			page_ids AS (
+				SELECT ci.id
+				FROM matched ci
+				ORDER BY %s
+				LIMIT %s OFFSET %s
+			),
+			page AS (
+				SELECT id, ROW_NUMBER() OVER () AS rn
+				FROM page_ids
+			),
+			%s
+			%s`,
+			userArg, baseWhere,
+			orderSQL, limitArg, offsetArg, pageDurationsCTE,
+			buildCountedPageWithUserTail(userArg, true),
+		)
+		return selectSQL, args, true
+	}
+
+	if access.MaxParentalRating != nil {
+		p := addArg(*access.MaxParentalRating)
+		conds = append(conds, fmt.Sprintf("(ci.parental_rating IS NULL OR ci.parental_rating <= %s)", p))
+	}
+
+	needMetaJoin := false
+	requireMetaRow := false
+	if len(blockedTags) > 0 {
+		needMetaJoin = true
+		p := addArg(blockedTags)
+		conds = append(conds, blockedTagsNotMatchSQL("cm.tags", p))
+	}
+	if len(normGenres) > 0 {
+		needMetaJoin = true
+		requireMetaRow = true
+		p := addArg(normGenres)
+		conds = append(conds, fmt.Sprintf("cm.genres && %s::text[]", p))
+	}
+	if len(normTags) > 0 {
+		needMetaJoin = true
+		requireMetaRow = true
+		p := addArg(normTags)
+		conds = append(conds, tagsMatchSQL("cm.tags", p))
+	}
+	if filter.EntityID > 0 {
+		conds = append(conds, fmt.Sprintf(
+			"EXISTS (SELECT 1 FROM item_entities ie WHERE ie.item_id = ci.id AND ie.entity_id = %s)",
+			addArg(filter.EntityID),
+		))
+	}
+	if len(filter.Years) > 0 {
+		conds = append(conds, fmt.Sprintf("ci.release_year = ANY(%s::smallint[])", addArg(filter.Years)))
+	}
+	if filter.YearMin != nil {
+		conds = append(conds, fmt.Sprintf("ci.release_year >= %s", addArg(*filter.YearMin)))
+	}
+	if filter.YearMax != nil {
+		conds = append(conds, fmt.Sprintf("ci.release_year <= %s", addArg(*filter.YearMax)))
+	}
+	if prefix != "" {
+		if prefix == "#" {
+			conds = append(conds, `COALESCE(NULLIF(btrim(ci.sort_title), ''), btrim(ci.title)) ~ '^[^[:alpha:]]'`)
+		} else {
+			p := addArg(escapeILIKE(strings.ToLower(prefix)) + "%")
+			conds = append(conds, fmt.Sprintf(`(lower(btrim(ci.sort_title)) LIKE %s ESCAPE '\' OR lower(btrim(ci.title)) LIKE %s ESCAPE '\')`, p, p))
+		}
+	}
+	if codec != "" || filter.MinHeight > 0 || filter.MaxHeight > 0 {
+		streamConds := []string{"ms.kind = 'video'"}
+		if codec != "" {
+			streamConds = append(streamConds, fmt.Sprintf("lower(ms.codec) = lower(%s)", addArg(codec)))
+		}
+		if filter.MinHeight > 0 {
+			streamConds = append(streamConds, fmt.Sprintf("ms.height >= %s", addArg(filter.MinHeight)))
+		}
+		if filter.MaxHeight > 0 {
+			streamConds = append(streamConds, fmt.Sprintf("ms.height <= %s", addArg(filter.MaxHeight)))
+		}
+		conds = append(conds, fmt.Sprintf(`EXISTS (
+			SELECT 1
+			FROM (
+				SELECT ps.asset_id
+				FROM media_versions mv
+				JOIN playable_segments ps ON ps.version_id = mv.id
+				WHERE mv.item_id = ci.id
+				UNION ALL
+				SELECT ma.id AS asset_id
+				FROM media_versions mv
+				JOIN media_assets ma ON ma.version_id = mv.id
+				WHERE mv.item_id = ci.id
+			) va
+			JOIN media_assets ma ON ma.id = va.asset_id AND ma.status = 'active'
+			JOIN media_streams ms ON ms.asset_id = ma.id
+			WHERE %s
+		)`, strings.Join(streamConds, " AND ")))
+	}
+
+	if filter.Watched != nil {
+		if *filter.Watched {
+			conds = append(conds, fmt.Sprintf(
+				"(%s OR %s)",
+				buildDirectWatchedExistsSQL(userArg),
+				buildContainerWatchedExistsSQL(userArg),
+			))
+		} else {
+			conds = append(conds, fmt.Sprintf(
+				"(NOT %s AND NOT %s)",
+				buildDirectWatchedExistsSQL(userArg),
+				buildContainerWatchedExistsSQL(userArg),
+			))
+		}
+	}
+	if filter.Favorite != nil {
+		if *filter.Favorite {
+			conds = append(conds, fmt.Sprintf(
+				"EXISTS (SELECT 1 FROM user_item_state uis WHERE uis.user_id = %s AND uis.item_id = ci.id AND uis.favorite)",
+				userArg,
+			))
+		} else {
+			conds = append(conds, fmt.Sprintf(
+				"NOT EXISTS (SELECT 1 FROM user_item_state uis WHERE uis.user_id = %s AND uis.item_id = ci.id AND uis.favorite)",
+				userArg,
+			))
+		}
+	}
+
+	var matchedJoins []string
+	if needMetaJoin {
+		if requireMetaRow {
+			matchedJoins = append(matchedJoins, "JOIN catalog_metadata cm ON cm.item_id = ci.id")
+		} else {
+			matchedJoins = append(matchedJoins, "LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id")
+		}
+	}
+
+	whereSQL := strings.Join(conds, " AND ")
+	limitArg := addArg(filter.Limit)
+	offsetArg := addArg(filter.Offset)
+	orderSQL := buildOrderByClause(filter.SortBy, filter.Desc)
+
+	// Fast Path 3: unfiltered library browse streams partial sort indexes directly
+	// without materializing a doubly-referenced matched CTE, stopping after LIMIT+OFFSET.
+	if !hasStaticFacet && !hasAccessFilter && filter.Watched == nil && filter.Favorite == nil {
+		selectSQL := fmt.Sprintf(`
+			WITH counted AS (
+				SELECT COUNT(*)::int AS total_count
+				FROM catalog_items ci
+				WHERE %s
+			),
+			page_ids AS (
+				SELECT ci.id
+				FROM catalog_items ci
+				WHERE %s
+				ORDER BY %s
+				LIMIT %s OFFSET %s
+			),
+			page AS (
+				SELECT id, ROW_NUMBER() OVER () AS rn
+				FROM page_ids
+			),
+			%s
+			%s`,
+			whereSQL, whereSQL, orderSQL, limitArg, offsetArg, pageDurationsCTE,
+			buildCountedPageWithUserTail(userArg, access.UserID > 0),
+		)
+		return selectSQL, args, true
+	}
+
+	selectSQL := fmt.Sprintf(`
+		WITH matched AS (
+			SELECT ci.id, ci.sort_title, ci.added_at, ci.premiere_date, ci.release_year, ci.community_rating
+			FROM catalog_items ci
+			%s
+			WHERE %s
+		),
+		counted AS (SELECT COUNT(*)::int AS total_count FROM matched),
+		page_ids AS (
+			SELECT ci.id
+			FROM matched ci
+			ORDER BY %s
+			LIMIT %s OFFSET %s
+		),
+		page AS (
+			SELECT id, ROW_NUMBER() OVER () AS rn
+			FROM page_ids
+		),
+		%s
+		%s`,
+		strings.Join(matchedJoins, "\n\t\t\t"), whereSQL, orderSQL, limitArg, offsetArg, pageDurationsCTE,
+		buildCountedPageWithUserTail(userArg, access.UserID > 0),
+	)
+	return selectSQL, args, true
+}
 
 // QuerySeriesDrillDownFallback queries seasons of seriesID (when seasonID == 0) or
 // episodes of seasonID (when seasonID > 0) directly from PostgreSQL 17, enforcing

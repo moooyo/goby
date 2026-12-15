@@ -530,39 +530,19 @@ func (c *Client) readStatic(ctx context.Context, op string, query any) (wireResp
 		return c.call(work, wireRequest{Op: op, Query: json.RawMessage(payload)})
 	})
 	if shared && err == nil {
-		resp.Summaries = slices.Clone(resp.Summaries)
-		for i := range resp.Summaries {
-			resp.Summaries[i].Tags = slices.Clone(resp.Summaries[i].Tags)
-		}
+		resp.ItemIDs = slices.Clone(resp.ItemIDs)
 	}
 	return resp, err
 }
 
-// Search executes full-text / CJK bigram / prefix search and returns stored
-// static Summary projections directly from Tantivy (zero PG static JOINs).
-func (c *Client) Search(ctx context.Context, q SearchQuery) ([]Summary, error) {
+// Search executes full-text / CJK bigram / prefix search and returns BM25-ranked
+// item IDs from Tantivy for fresh hydration from PostgreSQL 17.
+func (c *Client) Search(ctx context.Context, q SearchQuery) ([]int64, error) {
 	resp, err := c.readStatic(ctx, "search", q)
 	if err != nil {
 		return nil, err
 	}
-	return resp.Summaries, nil
-}
-
-// QueryGrid executes multi-facet filtering, sorting, and pagination, returning
-// stored static Summary projections and the exact total match count.
-func (c *Client) QueryGrid(ctx context.Context, q GridQuery) ([]Summary, int, error) {
-	// Sparse watched/favorite sets can be large and are user-specific.
-	var resp wireResponse
-	var err error
-	if q.IncludeIDs != nil || len(q.ExcludeIDs) != 0 {
-		resp, err = c.call(ctx, wireRequest{Op: "query_grid", Query: q})
-	} else {
-		resp, err = c.readStatic(ctx, "query_grid", q)
-	}
-	if err != nil {
-		return nil, 0, err
-	}
-	return resp.Summaries, resp.Total, nil
+	return resp.ItemIDs, nil
 }
 
 // Close gracefully shuts down the resident goby-search subprocess and supervisor.

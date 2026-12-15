@@ -17,6 +17,8 @@ import (
 
 var (
 	_ Repository                       = (*PGRepository)(nil)
+	_ GridFallbackRepository           = (*PGRepository)(nil)
+	_ LongTailCapableRepository        = (*PGRepository)(nil)
 	_ HomeFallbackRepository           = (*PGRepository)(nil)
 	_ DrillDownFallbackRepository      = (*PGRepository)(nil)
 	_ AlbumDrillDownFallbackRepository = (*PGRepository)(nil)
@@ -111,6 +113,57 @@ func buildPageItemWithUserTail(userArg string, includeRollup bool) string {
 		ORDER BY p.rn ASC`, watchedExpr, lastPlayedExpr, rollupCols, userArg, rollupJoin)
 }
 
+func buildCountedPageWithUserTail(userArg string, includeRollup bool) string {
+	watchedExpr := `COALESCE(uis.watched, FALSE)`
+	lastPlayedExpr := `uis.last_played_at`
+	rollupCols := noRollupSelectColsSQL
+	rollupJoin := ""
+	if includeRollup {
+		watchedExpr = rollupWatchedExprSQL
+		lastPlayedExpr = `COALESCE(uis.last_played_at, ucs.last_played_at)`
+		rollupCols = rollupSelectColsSQL
+		rollupJoin = fmt.Sprintf(`
+			`+liveContainerCountJoinSQL+`
+			LEFT JOIN user_container_state ucs ON ucs.user_id = %s AND ucs.container_id = ci.id AND ucs.scheme = l.default_ordering_scheme`, userArg)
+	}
+	return fmt.Sprintf(`SELECT
+			c.total_count,
+			ci.id,
+			COALESCE(ci.library_id, 0),
+			COALESCE(ci.kind, ''),
+			COALESCE(ci.title, ''),
+			COALESCE(ci.sort_title, ''),
+			COALESCE(ci.original_title, ''),
+			ci.release_year,
+			ci.premiere_date,
+			ci.parental_rating,
+			ci.community_rating,
+			ci.added_at,
+			COALESCE(cm.artwork->>'poster', '') AS poster_blob_key,
+			COALESCE(cm.artwork->>'backdrop', '') AS backdrop_blob_key,
+			COALESCE(dur.duration_ms, 0) AS duration_ms,
+			co.series_id,
+			co.parent_id,
+			co.group_num,
+			co.item_num,
+			COALESCE(cm.tags, '{}'::text[]) AS tags,
+			%s,
+			COALESCE(uis.position_ms, 0),
+			COALESCE(uis.play_count, 0),
+			COALESCE(uis.favorite, FALSE),
+			%s,
+			%s
+		FROM counted c
+		LEFT JOIN page p ON TRUE
+		LEFT JOIN catalog_items ci ON ci.id = p.id
+		LEFT JOIN libraries l ON l.id = ci.library_id
+		LEFT JOIN catalog_orderings co ON co.item_id = ci.id AND co.scheme = l.default_ordering_scheme
+		LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id
+		LEFT JOIN user_item_state uis ON uis.item_id = ci.id AND uis.user_id = %s%s
+		LEFT JOIN page_durations dur ON dur.item_id = ci.id
+		ORDER BY p.rn ASC NULLS LAST`, watchedExpr, lastPlayedExpr, rollupCols, userArg, rollupJoin)
+}
+
 // PGRepository implements Repository against Goby's RFC v2.0 normalized PostgreSQL 17 schema.
 type PGRepository struct {
 	pool *pgxpool.Pool
@@ -124,6 +177,11 @@ type PGRepository struct {
 // NewPGRepository constructs a PostgreSQL 17 catalog repository using pool.
 func NewPGRepository(pool *pgxpool.Pool) *PGRepository {
 	return &PGRepository{pool: pool, latestFlight: singleflight.Group[latestFlightKey, []ItemSummary]{Timeout: singleflightLoadTimeout}}
+}
+
+// SupportsLongTail reports that PGRepository executes full multi-facet SQL grids.
+func (r *PGRepository) SupportsLongTail() bool {
+	return r != nil && r.pool != nil
 }
 
 func (r *PGRepository) ensurePool() error {
@@ -829,6 +887,11 @@ func (r *PGRepository) loadItemSummaryRaw(ctx context.Context, userID, itemID in
 	return it, nil
 }
 
+func escapeILIKE(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(s)
+}
+
 // normalizeBlockedTagsLower trims, lowercases, and deduplicates blocked tags so
 // SQL filters match in-RAM allowsCompactItem (strings.EqualFold).
 func normalizeBlockedTagsLower(tags []string) []string {
@@ -851,10 +914,42 @@ func normalizeBlockedTagsLower(tags []string) []string {
 	return out
 }
 
+// tagsMatchSQL builds a direct GIN-indexable SQL array-overlap predicate
+// against lowercased catalog_metadata.tags (no COALESCE wrapper) so PostgreSQL
+// hits catalog_metadata_tags_gin_idx.
+func tagsMatchSQL(tagsExpr, paramPlaceholder string) string {
+	return fmt.Sprintf("%s && %s::text[]", tagsExpr, paramPlaceholder)
+}
+
 // blockedTagsNotMatchSQL builds a GIN-indexable SQL predicate against lowercased
 // catalog_metadata.tags and lowercased blocked tags without wrapping tags in COALESCE.
 func blockedTagsNotMatchSQL(tagsExpr, paramPlaceholder string) string {
 	return fmt.Sprintf("(%s IS NULL OR NOT (%s && %s::text[]))", tagsExpr, tagsExpr, paramPlaceholder)
+}
+
+func buildOrderByClause(sortBy SortField, desc bool) string {
+	switch sortBy {
+	case SortByAddedAt:
+		if desc {
+			return "ci.added_at DESC, ci.id DESC"
+		}
+		return "ci.added_at ASC, ci.id ASC"
+	case SortByPremiereDate:
+		if desc {
+			return "ci.premiere_date DESC NULLS LAST, ci.release_year DESC NULLS LAST, ci.id DESC"
+		}
+		return "ci.premiere_date ASC NULLS LAST, ci.release_year ASC NULLS LAST, ci.id ASC"
+	case SortByCommunityRating:
+		if desc {
+			return "ci.community_rating DESC NULLS LAST, ci.id DESC"
+		}
+		return "ci.community_rating ASC NULLS LAST, ci.id ASC"
+	default: // SortBySortTitle
+		if desc {
+			return `lower(ci.sort_title) COLLATE "C" DESC, ci.id DESC`
+		}
+		return `lower(ci.sort_title) COLLATE "C" ASC, ci.id ASC`
+	}
 }
 
 func normalizeItemKindStrings(kinds []ItemKind) []string {
@@ -931,6 +1026,69 @@ func scanItemSummaryWithUserRow(rows rowScanner) (ItemSummary, error) {
 		it.UserState.LastPlayedUnix = lastPlayed.UTC().UnixMilli()
 	}
 	return it, nil
+}
+
+func scanPagedItemSummaryWithUserRow(rows rowScanner) (ItemSummary, int, bool, error) {
+	var (
+		total           int
+		itemID          *int64
+		it              ItemSummary
+		kind            string
+		releaseYear     *int16
+		premiereDate    *time.Time
+		parentalRating  *int16
+		communityRating *float32
+		addedAt         *time.Time
+		seriesID        *int64
+		parentID        *int64
+		groupNum        *int32
+		itemNum         *int32
+		lastPlayed      *time.Time
+	)
+	if err := rows.Scan(
+		&total,
+		&itemID,
+		&it.LibraryID,
+		&kind,
+		&it.Title,
+		&it.SortTitle,
+		&it.OriginalTitle,
+		&releaseYear,
+		&premiereDate,
+		&parentalRating,
+		&communityRating,
+		&addedAt,
+		&it.PosterBlobKey,
+		&it.BackdropBlobKey,
+		&it.DurationMS,
+		&seriesID,
+		&parentID,
+		&groupNum,
+		&itemNum,
+		&it.Tags,
+		&it.UserState.Watched,
+		&it.UserState.PositionMS,
+		&it.UserState.PlayCount,
+		&it.UserState.Favorite,
+		&lastPlayed,
+		&it.UserState.UnplayedCount,
+		&it.UserState.PlayedPercent,
+	); err != nil {
+		return ItemSummary{}, 0, false, err
+	}
+	if itemID == nil {
+		return ItemSummary{}, total, false, nil
+	}
+	it.ID = *itemID
+	var added time.Time
+	if addedAt != nil {
+		added = *addedAt
+	}
+	applyScannedItemFields(&it, kind, releaseYear, premiereDate, parentalRating, communityRating, added, seriesID, parentID, groupNum, itemNum)
+	if lastPlayed != nil {
+		it.UserState.LastPlayedUnix = lastPlayed.UTC().UnixMilli()
+	}
+	return it, total, true, nil
 }
 
 func applyScannedItemFields(

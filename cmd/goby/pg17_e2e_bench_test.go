@@ -1451,15 +1451,16 @@ func TestPG17CJKBigramOrderedSearchAccuracy(t *testing.T) {
 		AllowedLibraries: map[int64]struct{}{libAllowed: {}},
 	}
 
-	// Without Tantivy attached, Search, BrowseLibrary, and QueryLongTail must fail fast with ErrSearchUnavailable.
+	// Without Tantivy attached, full-text Search fails fast with ErrSearchUnavailable,
+	// while deterministic BrowseLibrary and QueryLongTail grids run directly on PG17.
 	if _, err := catSvc.Search(ctx, access, "星际", nil, 10); !errors.Is(err, catalog.ErrSearchUnavailable) {
 		t.Fatalf("expected ErrSearchUnavailable for Search without Tantivy, got %v", err)
 	}
-	if _, _, err := catSvc.BrowseLibrary(ctx, access, libAllowed, "", catalog.SortBySortTitle, false, 0, 10); !errors.Is(err, catalog.ErrSearchUnavailable) {
-		t.Fatalf("expected ErrSearchUnavailable for BrowseLibrary without Tantivy, got %v", err)
+	if items, total, err := catSvc.BrowseLibrary(ctx, access, libAllowed, "", catalog.SortBySortTitle, false, 0, 10); err != nil || total != 6 || len(items) != 6 {
+		t.Fatalf("BrowseLibrary without Tantivy = (len=%d, total=%d, err=%v), want 6", len(items), total, err)
 	}
-	if _, _, err := catSvc.QueryLongTail(ctx, access, catalog.LongTailFilter{NameStartsWith: "星", Limit: 10}); !errors.Is(err, catalog.ErrSearchUnavailable) {
-		t.Fatalf("expected ErrSearchUnavailable for QueryLongTail without Tantivy, got %v", err)
+	if items, total, err := catSvc.QueryLongTail(ctx, access, catalog.LongTailFilter{NameStartsWith: "星", Limit: 10}); err != nil || total != 2 || len(items) != 2 {
+		t.Fatalf("QueryLongTail(NameStartsWith='星') without Tantivy = (len=%d, total=%d, err=%v), want 2", len(items), total, err)
 	}
 
 	// Verify Tantivy search document export streams all 6 accessible CJK items cleanly.
@@ -1491,15 +1492,15 @@ func TestPG17CJKBigramOrderedSearchAccuracy(t *testing.T) {
 		t.Fatalf("expected soft-deleted id %d in deleteIDs=%v", idToDelete, delIDs)
 	}
 
-	// Rename idSubZ sort_title and verify FetchSearchDocsByItemIDs reflects the update and marks idToDelete missing.
-	if _, err := pool.Exec(ctx, `UPDATE catalog_items SET sort_title = '0-renamed-first' WHERE id = $1`, idSubZ); err != nil {
-		t.Fatalf("rename sort_title: %v", err)
+	// Rename idSubZ title and verify FetchSearchDocsByItemIDs reflects the update and marks idToDelete missing.
+	if _, err := pool.Exec(ctx, `UPDATE catalog_items SET title = 'Renamed Interstellar' WHERE id = $1`, idSubZ); err != nil {
+		t.Fatalf("rename title: %v", err)
 	}
 	updatedDocs, missingIDs, err := repo.FetchSearchDocsByItemIDs(ctx, []int64{idSubZ, idToDelete})
 	if err != nil {
 		t.Fatalf("FetchSearchDocsByItemIDs: %v", err)
 	}
-	if len(updatedDocs) != 1 || updatedDocs[0].ItemID != idSubZ || updatedDocs[0].SortTitle != "0-renamed-first" {
+	if len(updatedDocs) != 1 || updatedDocs[0].ItemID != idSubZ || updatedDocs[0].Title != "Renamed Interstellar" {
 		t.Fatalf("unexpected updatedDocs: %+v", updatedDocs)
 	}
 	if len(missingIDs) != 1 || missingIDs[0] != idToDelete {

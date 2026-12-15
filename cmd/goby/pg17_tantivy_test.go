@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -408,11 +407,16 @@ func TestPG17TantivySearchAndFacetParity(t *testing.T) {
 			}
 			tIDs := extractIDs(tItems)
 			if tTotal != tc.wantTotal || !slices.Equal(tIDs, tc.wantIDs) {
-				t.Fatalf("tantivy grid mismatch: got=(total=%d ids=%v), want=(total=%d ids=%v)", tTotal, tIDs, tc.wantTotal, tc.wantIDs)
+				t.Fatalf("grid mismatch: got=(total=%d ids=%v), want=(total=%d ids=%v)", tTotal, tIDs, tc.wantTotal, tc.wantIDs)
 			}
-			// Without Tantivy attached, PG-only Service must fail fast with ErrSearchUnavailable for all grids.
-			if _, _, pgErr := pgSvc.QueryLongTail(ctx, tc.access, tc.filter); !errors.Is(pgErr, catalog.ErrSearchUnavailable) {
-				t.Fatalf("expected ErrSearchUnavailable on PG-only QueryLongTail, got %v", pgErr)
+			// Without Tantivy attached, PG-only Service must serve all deterministic grids cleanly.
+			pgItems, pgTotal, pgErr := pgSvc.QueryLongTail(ctx, tc.access, tc.filter)
+			if pgErr != nil {
+				t.Fatalf("pgSvc.QueryLongTail: %v", pgErr)
+			}
+			pgIDs := extractIDs(pgItems)
+			if pgTotal != tc.wantTotal || !slices.Equal(pgIDs, tc.wantIDs) {
+				t.Fatalf("PG-only grid mismatch: got=(total=%d ids=%v), want=(total=%d ids=%v)", pgTotal, pgIDs, tc.wantTotal, tc.wantIDs)
 			}
 		})
 	}
@@ -790,8 +794,12 @@ func TestPG17SearchOutboxHardDeletesAndLibraryOps(t *testing.T) {
 			Desc:       tc.desc,
 			Limit:      10,
 		}
-		if _, _, err := pgSvc.QueryLongTail(ctx, allAccess, f); !errors.Is(err, catalog.ErrSearchUnavailable) {
-			t.Fatalf("expected ErrSearchUnavailable on PG-only QueryLongTail (desc=%v), got %v", tc.desc, err)
+		pgItems, pgTot, err := pgSvc.QueryLongTail(ctx, allAccess, f)
+		if err != nil {
+			t.Fatalf("pgSvc premiere sort desc=%v: %v", tc.desc, err)
+		}
+		if pgTot != len(tc.wantIDs) || len(pgItems) != len(tc.wantIDs) {
+			t.Fatalf("pgSvc premiere NULLS LAST count mismatch (desc=%v): got total=%d len=%d, want %d", tc.desc, pgTot, len(pgItems), len(tc.wantIDs))
 		}
 		tItems, tTot, err := tantivySvc.QueryLongTail(ctx, allAccess, f)
 		if err != nil {
@@ -801,8 +809,8 @@ func TestPG17SearchOutboxHardDeletesAndLibraryOps(t *testing.T) {
 			t.Fatalf("premiere NULLS LAST count mismatch (desc=%v): got total=%d len=%d, want %d", tc.desc, tTot, len(tItems), len(tc.wantIDs))
 		}
 		for i, wantID := range tc.wantIDs {
-			if tItems[i].ID != wantID {
-				t.Fatalf("premiere order mismatch at %d (desc=%v): got %d, want %d", i, tc.desc, tItems[i].ID, wantID)
+			if pgItems[i].ID != wantID || tItems[i].ID != wantID {
+				t.Fatalf("premiere order mismatch at %d (desc=%v): pg=%d tantivy=%d, want %d", i, tc.desc, pgItems[i].ID, tItems[i].ID, wantID)
 			}
 		}
 	}
@@ -854,7 +862,7 @@ func TestPG17SearchOutboxHardDeletesAndLibraryOps(t *testing.T) {
 }
 
 // An inactive library at a page boundary must never terminate a cold rebuild.
-// The same asset may be linked both directly and via an ordered segment.
+// Search projection loads lean text/RBAC/entity fields only (zero media joins).
 func TestPG17SearchProjectionPageBoundaries(t *testing.T) {
 	ctx := t.Context()
 	pool := resetCleanRoomDB(t, ctx, requirePG17TestURL(t))
@@ -862,17 +870,13 @@ func TestPG17SearchProjectionPageBoundaries(t *testing.T) {
 	_, err := pool.Exec(ctx, `
 		INSERT INTO libraries(name,kind,storage_uri,deleted_at) VALUES
 			('Deleted','movie','file:///tmp/deleted',now()),('Live','movie','file:///tmp/live',NULL),('Other','movie','file:///tmp/other',NULL);
-		INSERT INTO catalog_items(library_id,kind,canonical_key,title,sort_title) VALUES
-			(1,'movie','hidden','Hidden','hidden'),(2,'movie','first','First','first'),
-			(3,'movie','other','Other','other'),(2,'movie','deleted','Deleted','deleted'),(2,'movie','last','Last','last');
+		INSERT INTO catalog_items(library_id,kind,canonical_key,title,sort_title,parental_rating) VALUES
+			(1,'movie','hidden','Hidden','hidden',0),(2,'movie','first','First','first',13),
+			(3,'movie','other','Other','other',0),(2,'movie','deleted','Deleted','deleted',0),(2,'movie','last','Last','last',0);
 		UPDATE catalog_items SET deleted_at=now() WHERE id=4;
-		INSERT INTO media_versions(item_id,is_default) VALUES (2,true);
-		INSERT INTO media_assets(version_id,library_id,rel_path,file_size,mtime_ns,duration_ms,status) VALUES
-			(1,2,'first.mp4',100,1,10000,'active'),(NULL,2,'part2.mp4',100,1,5000,'active'),(1,2,'missing.mp4',100,1,7000,'missing');
-		INSERT INTO playable_segments(version_id,asset_id,part_index,start_ms,end_ms) VALUES
-			(1,1,1,0,9000),(1,2,2,0,4000),(1,3,3,0,5000);
-		INSERT INTO media_streams(asset_id,stream_index,kind,codec,height) VALUES
-			(1,0,'video','H264',720),(2,0,'video','hevc',1080),(3,0,'video','av1',2160);`)
+		INSERT INTO catalog_metadata(item_id,genres,tags) VALUES (2, ARRAY['sci-fi'], ARRAY['imax']);
+		INSERT INTO entities(kind,name,norm_name) VALUES ('person','Denis Villeneuve','denis villeneuve');
+		INSERT INTO item_entities(item_id,entity_id,role) VALUES (2,1,'director');`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -881,8 +885,8 @@ func TestPG17SearchProjectionPageBoundaries(t *testing.T) {
 	if err != nil || len(page) != 2 || page[0].ItemID != 2 || page[1].ItemID != 3 || cursor != 3 {
 		t.Fatalf("first page=%+v cursor=%d err=%v", page, cursor, err)
 	}
-	if page[0].DurationMS != 13000 || page[0].MaxHeight != 1080 || !slices.Equal(page[0].VideoCodecs, []string{"h264", "hevc"}) {
-		t.Fatalf("incorrect linked asset projection: %+v", page[0])
+	if page[0].ParentalRating != 13 || !slices.Equal(page[0].Genres, []string{"sci-fi"}) || !slices.Equal(page[0].Tags, []string{"imax"}) || !slices.Equal(page[0].EntityNames, []string{"Denis Villeneuve"}) {
+		t.Fatalf("incorrect lean search doc projection: %+v", page[0])
 	}
 	last, end, err := repo.FetchSearchDocsPage(ctx, 0, cursor, 2)
 	if err != nil || len(last) != 1 || end != 5 || last[0].ItemID != 5 {
@@ -893,7 +897,7 @@ func TestPG17SearchProjectionPageBoundaries(t *testing.T) {
 		t.Fatalf("library page=%+v err=%v", local, err)
 	}
 	byID, missing, err := repo.FetchSearchDocsByItemIDs(ctx, []int64{1, 2, 4, 5})
-	if err != nil || len(byID) != 2 || !slices.Equal(missing, []int64{1, 4}) || byID[0].DurationMS != page[0].DurationMS || !slices.Equal(byID[0].VideoCodecs, page[0].VideoCodecs) {
+	if err != nil || len(byID) != 2 || !slices.Equal(missing, []int64{1, 4}) || !slices.Equal(byID[0].EntityNames, page[0].EntityNames) {
 		t.Fatalf("by id=%+v missing=%v err=%v", byID, missing, err)
 	}
 }

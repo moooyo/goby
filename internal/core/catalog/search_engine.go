@@ -60,7 +60,8 @@ func (b CatalogProjectionBatch) IsEmpty() bool {
 		len(b.AffectedUserIDs) == 0
 }
 
-// SearchEngine is the protocol-neutral search and multi-facet grid boundary.
+// SearchEngine is the protocol-neutral pure full-text / CJK / prefix matcher
+// boundary backed by node-local Tantivy.
 type SearchEngine interface {
 	IndexDir() string
 	Ready() bool
@@ -71,8 +72,7 @@ type SearchEngine interface {
 	DeleteItems(ctx context.Context, itemIDs []int64, commit bool) error
 	DeleteLibrary(ctx context.Context, libraryID int64, commit bool) error
 	Commit(ctx context.Context) error
-	Search(ctx context.Context, q search.SearchQuery) ([]search.Summary, error)
-	QueryGrid(ctx context.Context, q search.GridQuery) ([]search.Summary, int, error)
+	Search(ctx context.Context, q search.SearchQuery) ([]int64, error)
 }
 
 type restartAwareSearchEngine interface {
@@ -80,16 +80,13 @@ type restartAwareSearchEngine interface {
 }
 
 // SearchStore extends Repository with timestamp-based sweep queries,
-// keyset cold-build streaming, zero-catalog-JOIN user state overlay, and sparse
-// watched/favorite ID sets.
+// keyset cold-build streaming, and ranked PK hydration for search hits.
 type SearchStore interface {
 	FetchSearchItemIDsUpdatedSince(ctx context.Context, since time.Time, limit int) (upsertIDs []int64, deleteIDs []int64, serverNow time.Time, err error)
 	FetchSearchDocsByItemIDs(ctx context.Context, itemIDs []int64) (docs []search.Document, missingIDs []int64, err error)
 	FetchSearchDocsPage(ctx context.Context, libraryID int64, afterItemID int64, limit int) (docs []search.Document, maxItemID int64, err error)
 	ListActiveSearchLibraryIDs(ctx context.Context) ([]int64, error)
-	LoadUserStatesForSummaries(ctx context.Context, userID int64, items []ItemSummary) error
-	FetchUserWatchedItemIDs(ctx context.Context, userID int64, libraryIDs []int64) ([]int64, error)
-	FetchUserFavoriteItemIDs(ctx context.Context, userID int64, libraryIDs []int64) ([]int64, error)
+	LoadItemSummariesByIDs(ctx context.Context, access UserAccess, itemIDs []int64) ([]ItemSummary, error)
 }
 
 // SetSearchEngine attaches the embedded Tantivy SearchEngine to Service.
@@ -97,37 +94,6 @@ func (s *Service) SetSearchEngine(engine SearchEngine) {
 	if s != nil {
 		s.searchEngine = engine
 	}
-}
-
-func summariesToItemSummaries(src []search.Summary) []ItemSummary {
-	if len(src) == 0 {
-		return nil
-	}
-	out := make([]ItemSummary, len(src))
-	for i, ss := range src {
-		out[i] = ItemSummary{
-			ID:              ss.ID,
-			LibraryID:       ss.LibraryID,
-			Kind:            ItemKind(ss.Kind),
-			Title:           ss.Title,
-			SortTitle:       ss.SortTitle,
-			OriginalTitle:   ss.OriginalTitle,
-			ReleaseYear:     ss.ReleaseYear,
-			PremiereDate:    ss.PremiereDate,
-			ParentalRating:  ss.ParentalRating,
-			CommunityRating: ss.CommunityRating,
-			AddedAtUnix:     ss.AddedAtUnix,
-			PosterBlobKey:   ss.PosterBlobKey,
-			BackdropBlobKey: ss.BackdropBlobKey,
-			DurationMS:      ss.DurationMS,
-			SeriesID:        ss.SeriesID,
-			ParentID:        ss.ParentID,
-			GroupNum:        ss.GroupNum,
-			ItemNum:         ss.ItemNum,
-			Tags:            ss.Tags,
-		}
-	}
-	return out
 }
 
 func buildSearchAccessFilter(access UserAccess, allowedLibIDs []int64) search.AccessFilter {
@@ -177,7 +143,7 @@ func (s *Service) searchViaEngine(
 	if !ok {
 		return nil, false, nil
 	}
-	raw, err := s.searchEngine.Search(ctx, search.SearchQuery{
+	itemIDs, err := s.searchEngine.Search(ctx, search.SearchQuery{
 		Q:      query,
 		Access: buildSearchAccessFilter(access, libIDs),
 		Kinds:  itemKindsToStrings(kinds),
@@ -186,282 +152,15 @@ func (s *Service) searchViaEngine(
 	if err != nil {
 		return nil, false, err
 	}
-	if len(raw) == 0 {
+	if len(itemIDs) == 0 {
 		return nil, true, nil
 	}
-	items := summariesToItemSummaries(raw)
-	if access.UserID > 0 {
-		if err := store.LoadUserStatesForSummaries(ctx, access.UserID, items); err != nil {
-			return nil, false, err
-		}
-		s.overlayWriteThroughList(access.UserID, items)
-	}
-	return items, true, nil
-}
-
-func (s *Service) queryGridViaEngine(
-	ctx context.Context,
-	access UserAccess,
-	filter LongTailFilter,
-) ([]ItemSummary, int, bool, error) {
-	if s.searchEngine == nil || !s.searchEngine.Ready() {
-		return nil, 0, false, nil
-	}
-	store, ok := s.repo.(SearchStore)
-	if !ok {
-		return nil, 0, false, nil
-	}
-
-	var allowedLibs []int64
-	if len(filter.LibraryIDs) > 0 {
-		for _, id := range filter.LibraryIDs {
-			if access.AllowsLibrary(id) {
-				allowedLibs = append(allowedLibs, id)
-			}
-		}
-	} else {
-		var err error
-		allowedLibs, err = s.collectAllowedLibIDsPG(ctx, access, nil)
-		if err != nil {
-			return nil, 0, false, err
-		}
-	}
-	if len(allowedLibs) == 0 {
-		return nil, 0, true, nil
-	}
-	allowedLibs = normalizeSortedUniqueIDs(allowedLibs)
-
-	var includeIDs *[]int64
-	var excludeIDs []int64
-
-	if filter.Watched != nil && access.UserID > 0 {
-		watchedIDs, err := s.loadUserStateIDSet(ctx, store, access.UserID, allowedLibs, userSetWatched)
-		if err != nil {
-			return nil, 0, false, err
-		}
-		if *filter.Watched {
-			cp := watchedIDs
-			includeIDs = &cp
-		} else {
-			excludeIDs = watchedIDs
-		}
-	}
-
-	if filter.Favorite != nil && access.UserID > 0 {
-		favIDs, err := s.loadUserStateIDSet(ctx, store, access.UserID, allowedLibs, userSetFavorite)
-		if err != nil {
-			return nil, 0, false, err
-		}
-		if *filter.Favorite {
-			if includeIDs != nil {
-				inter := intersectSortedIDs(*includeIDs, favIDs)
-				includeIDs = &inter
-			} else {
-				cp := favIDs
-				includeIDs = &cp
-			}
-		} else if len(excludeIDs) == 0 {
-			excludeIDs = favIDs
-		} else if len(favIDs) > 0 {
-			excludeIDs = unionSortedIDs(excludeIDs, favIDs)
-		}
-	}
-
-	sortBy := filter.SortBy
-	if sortBy == "" {
-		sortBy = SortBySortTitle
-	}
-
-	raw, total, err := s.searchEngine.QueryGrid(ctx, search.GridQuery{
-		Access:         buildSearchAccessFilter(access, allowedLibs),
-		LibraryIDs:     allowedLibs,
-		Kinds:          itemKindsToStrings(filter.Kinds),
-		Genres:         filter.Genres,
-		Tags:           filter.Tags,
-		EntityID:       filter.EntityID,
-		YearMin:        filter.YearMin,
-		YearMax:        filter.YearMax,
-		Years:          filter.Years,
-		NameStartsWith: filter.NameStartsWith,
-		Codec:          filter.Codec,
-		MinHeight:      filter.MinHeight,
-		MaxHeight:      filter.MaxHeight,
-		IncludeIDs:     includeIDs,
-		ExcludeIDs:     excludeIDs,
-		SortBy:         string(sortBy),
-		Desc:           filter.Desc,
-		Offset:         filter.Offset,
-		Limit:          filter.Limit,
-	})
+	items, err := store.LoadItemSummariesByIDs(ctx, access, itemIDs)
 	if err != nil {
-		return nil, 0, false, err
+		return nil, false, err
 	}
-	if len(raw) == 0 {
-		return nil, total, true, nil
-	}
-	items := summariesToItemSummaries(raw)
-	if access.UserID > 0 {
-		if err := store.LoadUserStatesForSummaries(ctx, access.UserID, items); err != nil {
-			return nil, 0, false, err
-		}
-		s.overlayWriteThroughList(access.UserID, items)
-	}
-	return items, total, true, nil
-}
-
-func (s *Service) applyWriteThroughWatchedSet(userID int64, base []int64) []int64 {
-	deltas := s.index.getWriteThroughDeltas(userID)
-	if len(deltas) == 0 {
-		return base
-	}
-	set := make(map[int64]struct{}, len(base)+len(deltas))
-	for _, id := range base {
-		set[id] = struct{}{}
-	}
-	for id, d := range deltas {
-		if d.ProgressOnly {
-			continue
-		}
-		if d.State.Watched {
-			set[id] = struct{}{}
-		} else {
-			delete(set, id)
-		}
-	}
-	out := make([]int64, 0, len(set))
-	for id := range set {
-		out = append(out, id)
-	}
-	return out
-}
-
-func (s *Service) applyWriteThroughFavoriteSet(userID int64, base []int64) []int64 {
-	deltas := s.index.getWriteThroughDeltas(userID)
-	if len(deltas) == 0 {
-		return base
-	}
-	set := make(map[int64]struct{}, len(base)+len(deltas))
-	for _, id := range base {
-		set[id] = struct{}{}
-	}
-	for id, d := range deltas {
-		if d.ProgressOnly {
-			continue
-		}
-		if d.State.Favorite {
-			set[id] = struct{}{}
-		} else {
-			delete(set, id)
-		}
-	}
-	out := make([]int64, 0, len(set))
-	for id := range set {
-		out = append(out, id)
-	}
-	return out
-}
-
-func (s *Service) loadUserStateIDSet(
-	ctx context.Context,
-	store SearchStore,
-	userID int64,
-	sortedLibs []int64,
-	kind userSetKind,
-) ([]int64, error) {
-	if userID <= 0 || len(sortedLibs) == 0 {
-		return nil, nil
-	}
-	loadFresh := func(work context.Context) ([]int64, error) {
-		var (
-			raw []int64
-			err error
-		)
-		if kind == userSetWatched {
-			raw, err = store.FetchUserWatchedItemIDs(work, userID, sortedLibs)
-			if err != nil {
-				return nil, err
-			}
-			raw = s.applyWriteThroughWatchedSet(userID, raw)
-		} else {
-			raw, err = store.FetchUserFavoriteItemIDs(work, userID, sortedLibs)
-			if err != nil {
-				return nil, err
-			}
-			raw = s.applyWriteThroughFavoriteSet(userID, raw)
-		}
-		return normalizeSortedUniqueIDs(raw), nil
-	}
-	if s.userSetCache == nil || s.userSetFlight == nil {
-		return loadFresh(ctx)
-	}
-	catGen := s.effectiveCatalogGenForLibs(sortedLibs)
-	psGen := s.currentPlaystateGen(userID)
-	key := userSetCacheKey{
-		userID:   userID,
-		kind:     kind,
-		libsHash: hashLibraryIDs(sortedLibs),
-	}
-	if cached, hit := s.userSetCache.Get(key, sortedLibs, catGen, psGen); hit {
-		return cached, nil
-	}
-	flightKey := userSetFlightKey{cacheKey: key, catGen: catGen, psGen: psGen}
-	ids, err, _ := s.userSetFlight.DoShared(ctx, flightKey, func(work context.Context) ([]int64, error) {
-		if cached, hit := s.userSetCache.Get(key, sortedLibs, catGen, psGen); hit {
-			return cached, nil
-		}
-		loaded, err := loadFresh(work)
-		if err != nil {
-			return nil, err
-		}
-		if s.effectiveCatalogGenForLibs(sortedLibs) == catGen && s.currentPlaystateGen(userID) == psGen {
-			s.userSetCache.Set(key, sortedLibs, catGen, psGen, loaded)
-		}
-		return loaded, nil
-	})
-	return ids, err
-}
-
-func intersectSortedIDs(a, b []int64) []int64 {
-	if len(a) == 0 || len(b) == 0 {
-		return nil
-	}
-	out := make([]int64, 0, min(len(a), len(b)))
-	i, j := 0, 0
-	for i < len(a) && j < len(b) {
-		switch {
-		case a[i] < b[j]:
-			i++
-		case a[i] > b[j]:
-			j++
-		default:
-			out = append(out, a[i])
-			i++
-			j++
-		}
-	}
-	return out
-}
-
-func unionSortedIDs(a, b []int64) []int64 {
-	out := make([]int64, 0, len(a)+len(b))
-	i, j := 0, 0
-	for i < len(a) && j < len(b) {
-		switch {
-		case a[i] < b[j]:
-			out = append(out, a[i])
-			i++
-		case a[i] > b[j]:
-			out = append(out, b[j])
-			j++
-		default:
-			out = append(out, a[i])
-			i++
-			j++
-		}
-	}
-	out = append(out, a[i:]...)
-	out = append(out, b[j:]...)
-	return out
+	s.overlayWriteThroughList(access.UserID, items)
+	return items, true, nil
 }
 
 // SearchSyncerConfig tunes the single-node Tantivy dirty-queue flusher and

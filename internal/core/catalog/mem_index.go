@@ -89,7 +89,7 @@ type overlayHolder struct {
 }
 
 // Index owns the shared DetailCache, per-user playstate invalidation generation
-// counters for HomeCache/UserStateSetCache fencing, and a reference to the
+// counters for HomeCache fencing, and a reference to the
 // authoritative LivePlaystateOverlay (owned by playstate.Service in production).
 type Index struct {
 	cfg         IndexConfig

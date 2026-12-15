@@ -118,8 +118,9 @@ func TestPG17MixedDelivery(t *testing.T) {
 	observer := &mixedProjectionStore{PGRepository: catalog.NewPGRepository(node.pools.Background)}
 	syncer := catalog.NewSearchSyncer(observer, c, catalog.SearchSyncerConfig{BatchSize: 1000})
 	access := search.AccessFilter{AllowedLibraryIDs: []int64{1}}
+	catAccess := catalog.UserAccess{AllowedLibraries: map[int64]struct{}{1: {}}}
 	page := func(offset, epoch int) error {
-		items, total, err := c.QueryGrid(ctx, search.GridQuery{Access: access, Kinds: []string{"movie"}, SortBy: "sort_title", Offset: offset, Limit: 24})
+		items, total, err := observer.PGRepository.QueryLibraryFallback(ctx, catAccess, 1, catalog.KindMovie, catalog.SortBySortTitle, false, offset, 24)
 		if err != nil || total != size || len(items) != 24 {
 			return fmt.Errorf("offset %d count=%d total=%d: %v", offset, len(items), total, err)
 		}
@@ -229,13 +230,19 @@ func TestPG17MixedDelivery(t *testing.T) {
 				}
 				for _, e := range []int{epoch - 1, epoch} {
 					q := fmt.Sprintf("refresh%d", e)
-					hits, err := c.Search(ctx, search.SearchQuery{Q: q, Access: access, Limit: 24})
-					if err != nil || (e == epoch && len(hits) != 24) || (e != epoch && len(hits) != 0) {
-						t.Fatalf("search %s hits=%d: %v", q, len(hits), err)
+					hitIDs, err := c.Search(ctx, search.SearchQuery{Q: q, Access: access, Limit: 24})
+					if err != nil || (e == epoch && len(hitIDs) != 24) || (e != epoch && len(hitIDs) != 0) {
+						t.Fatalf("search %s hits=%d: %v", q, len(hitIDs), err)
 					}
-					for _, hit := range hits {
-						if !strings.HasPrefix(strings.ToLower(hit.Title), q+" ") {
-							t.Fatalf("stale title %s", hit.Title)
+					if len(hitIDs) > 0 {
+						hits, err := observer.PGRepository.LoadItemSummariesByIDs(ctx, catAccess, hitIDs)
+						if err != nil || len(hits) != len(hitIDs) {
+							t.Fatalf("hydrate %s hits=%d: %v", q, len(hits), err)
+						}
+						for _, hit := range hits {
+							if !strings.HasPrefix(strings.ToLower(hit.Title), q+" ") {
+								t.Fatalf("stale title %s", hit.Title)
+							}
 						}
 					}
 				}

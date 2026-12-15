@@ -22,9 +22,9 @@ const pgTestSummarySelect = `
 	LEFT JOIN catalog_orderings co ON co.item_id = ci.id AND co.scheme = l.default_ordering_scheme
 	LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id`
 
-// pgTestCatalogFallback wraps *catalog.PGRepository with SQL implementations of
-// GridFallbackRepository and SearchFallbackRepository for cmd/goby tests that
-// run without an external Tantivy subprocess.
+// pgTestCatalogFallback wraps *catalog.PGRepository with a SQL SearchFallbackRepository
+// for cmd/goby tests that run without an external Tantivy subprocess (grid queries
+// are inherited directly from *catalog.PGRepository).
 type pgTestCatalogFallback struct {
 	pool *pgxpool.Pool
 	*catalog.PGRepository
@@ -38,19 +38,6 @@ var (
 	_ catalog.GridFallbackRepository   = (*pgTestCatalogFallback)(nil)
 	_ catalog.SearchFallbackRepository = (*pgTestCatalogFallback)(nil)
 )
-
-func (r *pgTestCatalogFallback) QueryLongTail(
-	ctx context.Context, access catalog.UserAccess, filter catalog.LongTailFilter,
-) ([]catalog.ItemSummary, int, error) {
-	if len(filter.LibraryIDs) == 1 {
-		var kind catalog.ItemKind
-		if len(filter.Kinds) == 1 {
-			kind = filter.Kinds[0]
-		}
-		return r.QueryLibraryFallback(ctx, access, filter.LibraryIDs[0], kind, filter.SortBy, filter.Desc, filter.Offset, filter.Limit)
-	}
-	return nil, 0, nil
-}
 
 func appendAccessConds(conds []string, args *[]any, access catalog.UserAccess) []string {
 	add := func(v any) string { *args = append(*args, v); return fmt.Sprintf("$%d", len(*args)) }
@@ -69,49 +56,6 @@ func appendAccessConds(conds []string, args *[]any, access catalog.UserAccess) [
 		}
 	}
 	return conds
-}
-
-func (r *pgTestCatalogFallback) QueryLibraryFallback(
-	ctx context.Context, access catalog.UserAccess, libraryID int64,
-	kind catalog.ItemKind, sortBy catalog.SortField, desc bool, offset, limit int,
-) ([]catalog.ItemSummary, int, error) {
-	args := []any{libraryID}
-	conds := []string{"ci.library_id = $1", "ci.deleted_at IS NULL", "l.deleted_at IS NULL"}
-	if kind != "" {
-		args = append(args, string(kind))
-		conds = append(conds, fmt.Sprintf("ci.kind = $%d", len(args)))
-	}
-	conds = appendAccessConds(conds, &args, access)
-	where := strings.Join(conds, " AND ")
-
-	var total int
-	if err := r.pool.QueryRow(ctx, `SELECT COUNT(*) FROM catalog_items ci JOIN libraries l ON l.id = ci.library_id LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id WHERE `+where, args...).Scan(&total); err != nil {
-		return nil, 0, err
-	}
-	dir := "ASC"
-	if desc {
-		dir = "DESC"
-	}
-	order := `lower(ci.sort_title) COLLATE "C" ` + dir + ", ci.id ASC"
-	switch sortBy {
-	case catalog.SortByAddedAt:
-		order = "ci.added_at " + dir + ", ci.id " + dir
-	case catalog.SortByPremiereDate:
-		order = "ci.premiere_date " + dir + " NULLS LAST, ci.id ASC"
-	case catalog.SortByCommunityRating:
-		order = "ci.community_rating " + dir + " NULLS LAST, ci.id ASC"
-	}
-	q := pgTestSummarySelect + " WHERE " + where + " ORDER BY " + order
-	if limit > 0 {
-		args = append(args, limit)
-		q += fmt.Sprintf(" LIMIT $%d", len(args))
-	}
-	if offset > 0 {
-		args = append(args, offset)
-		q += fmt.Sprintf(" OFFSET $%d", len(args))
-	}
-	items, err := r.scanSummaries(ctx, access.UserID, q, args...)
-	return items, total, err
 }
 
 func (r *pgTestCatalogFallback) QuerySearchFallback(

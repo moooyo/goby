@@ -145,12 +145,23 @@ func TestPG17PhaseAStopBleedingInvariants(t *testing.T) {
 	if len(missing) != 0 || len(docs) != 2 {
 		t.Fatalf("FetchSearchDocsByItemIDs = (%d docs, missing=%v), want 2 docs", len(docs), missing)
 	}
-	for _, d := range docs {
-		if d.ItemID == ep2ID {
-			if !slices.Contains(d.VideoCodecs, "hevc") || d.MaxHeight != 2160 {
-				t.Fatalf("ep2 search doc missing playable_segments video projection: codecs=%v maxHeight=%d", d.VideoCodecs, d.MaxHeight)
-			}
+	// Verify PG17 QueryLongTail resolves video codec/height through playable_segments for ep2.
+	ltItems, ltTotal, err := catRepo.QueryLongTail(ctx, catalog.UserAccess{AllLibraries: true}, catalog.LongTailFilter{
+		Codec:     "hevc",
+		MinHeight: 2160,
+		Limit:     10,
+	})
+	if err != nil || ltTotal == 0 {
+		t.Fatalf("QueryLongTail(hevc, 2160) = (len=%d, total=%d, err=%v)", len(ltItems), ltTotal, err)
+	}
+	foundEp2 := false
+	for _, it := range ltItems {
+		if it.ID == ep2ID {
+			foundEp2 = true
 		}
+	}
+	if !foundEp2 {
+		t.Fatalf("expected ep2 (%d) in PG17 QueryLongTail(hevc, 2160) via playable_segments, got %+v", ep2ID, ltItems)
 	}
 
 	// 3. Verify UpdateUserUIPrefs persists ui_prefs without incrementing auth_gen or policy_version.
