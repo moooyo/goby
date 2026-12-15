@@ -5,7 +5,6 @@
 #include <stdint.h>
 
 #include <libavcodec/avcodec.h>
-#include <libavfilter/buffersrc.h>
 #include <libavformat/avio.h>
 #include <libavutil/frame.h>
 #include <libavutil/pixfmt.h>
@@ -27,9 +26,6 @@ enum AVSampleFormat goby_pick_audio_sample_fmt(const AVCodecContext *ctx, const 
 int goby_pick_audio_sample_rate(const AVCodecContext *ctx, const AVCodec *enc, int desired);
 
 void goby_frame_set_key(AVFrame *frame, int is_key);
-void goby_buffersrc_set_color(AVBufferSrcParameters *par,
-                              enum AVColorSpace cs,
-                              enum AVColorRange cr);
 
 void goby_libav_version_string(char *buf, size_t cap);
 

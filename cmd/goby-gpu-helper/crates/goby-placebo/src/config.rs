@@ -1,18 +1,18 @@
 use std::env;
 
 /// Selects the active video processing backend via `GOBY_VIDEO_PIPELINE`.
-/// Defaults to `Placebo` (direct `libplacebo` GPU pipeline, RFC Phase 4).
-/// Set `GOBY_VIDEO_PIPELINE=avfilter` to force the legacy CPU/fallback `AVFilterGraph`.
+/// Defaults to `Placebo` (direct `libplacebo` GPU pipeline).
+/// Set `GOBY_VIDEO_PIPELINE=cpu` to force the direct `libswscale` + `libass` CPU pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PipelineMode {
-    AvFilter,
+    Cpu,
     Placebo,
 }
 
 impl PipelineMode {
     pub fn parse(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "avfilter" | "legacy" => Self::AvFilter,
+            "cpu" | "sw" | "software" => Self::Cpu,
             _ => Self::Placebo,
         }
     }

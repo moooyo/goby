@@ -90,8 +90,8 @@ mod tests {
         assert_eq!(PipelineMode::parse(""), PipelineMode::Placebo);
         assert_eq!(PipelineMode::parse("placebo"), PipelineMode::Placebo);
         assert_eq!(PipelineMode::parse("LIBPLACEBO"), PipelineMode::Placebo);
-        assert_eq!(PipelineMode::parse("avfilter"), PipelineMode::AvFilter);
-        assert_eq!(PipelineMode::parse("legacy"), PipelineMode::AvFilter);
+        assert_eq!(PipelineMode::parse("cpu"), PipelineMode::Cpu);
+        assert_eq!(PipelineMode::parse("software"), PipelineMode::Cpu);
 
         assert_eq!(PlaceboPreset::parse(""), PlaceboPreset::Balanced);
         assert_eq!(PlaceboPreset::parse("fast"), PlaceboPreset::Fast);
@@ -393,5 +393,46 @@ mod tests {
         let ass_vtt = srt_or_vtt_to_ass(vtt, 1920, 1080);
         assert!(!ass_vtt.contains("ignore me"));
         assert!(ass_vtt.contains("Dialogue: 0,0:00:02.50,0:00:04.75,Default,,0,0,0,,WebVTT line"));
+    }
+
+    #[test]
+    fn cpu_libass_renders_onto_yuv420p_frame_without_gpu() {
+        if !ffi::has_libass() {
+            return;
+        }
+        let ass_script = srt_or_vtt_to_ass(
+            "1\n00:00:01,000 --> 00:00:03,000\nHELLO GOBY\n",
+            320,
+            180,
+        );
+        let mut renderer =
+            AssOverlayRenderer::from_memory_cpu(ass_script.as_bytes(), "", 320, 180)
+                .expect("AssOverlayRenderer::from_memory_cpu");
+
+        unsafe {
+            let mut frame = goby_libav::AvFrame::alloc().expect("alloc yuv420p");
+            let fp = frame.as_mut_ptr();
+            (*fp).format = goby_libav::ffi::AV_PIX_FMT_YUV420P as i32;
+            (*fp).width = 320;
+            (*fp).height = 180;
+            assert!(goby_libav::ffi::av_frame_get_buffer(fp, 32) >= 0);
+
+            let ls = (*fp).linesize[0] as usize;
+            for r in 0..180usize {
+                std::slice::from_raw_parts_mut((*fp).data[0].add(r * ls), 320).fill(16);
+            }
+            // Inactive timestamp leaves frame untouched.
+            renderer
+                .render_onto_cpu_frame(100, fp)
+                .expect("render inactive timestamp");
+            // Active timestamp renders cleanly without requiring Vulkan pl_gpu.
+            renderer
+                .render_onto_cpu_frame(1500, fp)
+                .expect("render active timestamp");
+            assert!(
+                check_non_blank_luma(fp),
+                "expected libass CPU subtitle blend to paint non-blank luma pixels"
+            );
+        }
     }
 }

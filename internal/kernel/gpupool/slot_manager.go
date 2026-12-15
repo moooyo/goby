@@ -601,10 +601,6 @@ func HelperSupportsJob(payload helperwire.JobStartPayload, hw ffmpeg.HardwareMat
 		return ac == "aac" || ac == "opus" || ac == "libopus"
 
 	case "window_cmaf":
-		fg := payload.FilterGraph
-		if strings.Contains(fg, "overlay=") {
-			return false
-		}
 		if bc := strings.TrimSpace(payload.BurnSubtitleCodec); bc != "" && !helperSupportsBitmapSubtitleCodec(bc) {
 			return false
 		}

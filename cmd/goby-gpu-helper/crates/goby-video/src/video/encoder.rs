@@ -4,7 +4,7 @@ use std::ptr;
 use goby_helper_wire::{CancelState, JobResult, JobStartPayload};
 use goby_libav::{
     av_err_eagain, av_err_eof, av_err_exit, av_err_string, av_inv_q, av_nopts, ffi, mktag_hvc1,
-    rational, to_cstring, AvBufferRef, AvCodecCtx, AvDict, AvFilterGraph, AvPacket,
+    rational, to_cstring, AvBufferRef, AvCodecCtx, AvDict, AvPacket,
 };
 use goby_placebo::{
     validate_output_pool_sw_format, AssOverlayRenderer, GpuBitmapOverlayCache, OutputPoolKey,
@@ -14,11 +14,8 @@ use crate::hw::PersistentHwState;
 use crate::session::CachedPlaceboVideoState;
 
 use super::bitmap_sub::BitmapSubtitleBurner;
-
-use super::filters::{
-    build_fallback_filter_descr, can_run_qsv_hdr, configure_filter_graph, is_hdr_source,
-    is_hlg_source, should_preserve_hdr,
-};
+use super::color::{is_hdr_source, is_hlg_source, should_preserve_hdr};
+use super::cpu_pipe::CpuVideoPipeline;
 use super::pipeline::{resolve_chunk_duration_ms, resolve_first_chunk_duration_ms};
 
 /// Resolves a safe encoder framerate clamped to `[1, 120]` fps.
@@ -222,10 +219,6 @@ pub(crate) fn is_job_eligible_for_direct_placebo(
     }
     // Text subtitle burn-in runs via direct libass GPU overlays (PL_OVERLAY_MONOCHROME).
     if !job.burn_subtitle_path.is_empty() && !has_libass {
-        return false;
-    }
-    // Explicit custom FFmpeg filter_graph strings remain on AVFilterGraph.
-    if !job.filter_graph.trim().is_empty() {
         return false;
     }
     // Target format must resolve to NV12 / P010LE / YUV420P / YUV420P10LE (8-bit or 10-bit).
@@ -522,9 +515,9 @@ pub(crate) unsafe fn verify_placebo_codec_ctx_agreement(
     })
 }
 
-/// Pure eligibility predicate determining whether `job` can bypass
-/// `AVFilterGraph` and run directly through `crates/goby-placebo` when
-/// `GOBY_VIDEO_PIPELINE=placebo` is enabled.
+/// Pure eligibility predicate determining whether `job` can run directly
+/// through `crates/goby-placebo` GPU rendering when `GOBY_VIDEO_PIPELINE=placebo`
+/// (the default) is active. Non-eligible jobs fall back to `CpuVideoPipeline`.
 pub fn can_use_direct_placebo_pipeline(job: &JobStartPayload, hw: &PersistentHwState) -> bool {
     let has_vaapi_device =
         hw.hw_device_type == ffi::AV_HWDEVICE_TYPE_VAAPI && hw.hw_device_ctx.is_some();
@@ -572,11 +565,9 @@ unsafe fn stamp_preserve_hdr_color(
 
 pub(super) struct VideoEncPipe<'a> {
     hw: &'a PersistentHwState,
-    owned_graph: Option<AvFilterGraph>,
+    cpu_pipe: Option<CpuVideoPipeline>,
     init_dec_frames_epoch: u64,
     init_pl_output_pool_epoch: u64,
-    pub(super) src_ctx: *mut ffi::AVFilterContext,
-    sink_ctx: *mut ffi::AVFilterContext,
     pub(super) filter_failed: bool,
     use_direct_placebo: bool,
     placebo_req: RenderRequest,
@@ -610,11 +601,9 @@ impl<'a> VideoEncPipe<'a> {
     pub(super) fn new(hw: &'a PersistentHwState) -> Self {
         Self {
             hw,
-            owned_graph: None,
+            cpu_pipe: None,
             init_dec_frames_epoch: 0,
             init_pl_output_pool_epoch: 0,
-            src_ctx: ptr::null_mut(),
-            sink_ctx: ptr::null_mut(),
             filter_failed: false,
             use_direct_placebo: false,
             placebo_req: RenderRequest::default(),
@@ -717,9 +706,7 @@ impl<'a> VideoEncPipe<'a> {
         self.chunk_ms = resolve_chunk_duration_ms(self.grid_ms, job.chunk_duration_ms);
         self.first_chunk_ms = resolve_first_chunk_duration_ms(self.chunk_ms);
         self.first_chunk_flushed = false;
-        self.src_ctx = ptr::null_mut();
-        self.sink_ctx = ptr::null_mut();
-        self.owned_graph = None;
+        self.cpu_pipe = None;
         self.init_dec_frames_epoch = dec_frames_epoch;
         self.init_pl_output_pool_epoch = pl_output_pool_epoch;
         self.filter_failed = false;
@@ -779,8 +766,7 @@ impl<'a> VideoEncPipe<'a> {
             ass: self.placebo_ass.take(),
         };
         self.placebo_bmp_cache.clear();
-        self.src_ctx = ptr::null_mut();
-        self.sink_ctx = ptr::null_mut();
+        self.cpu_pipe = None;
         self.use_direct_placebo = false;
         self.initialized = false;
         Some((
@@ -792,14 +778,6 @@ impl<'a> VideoEncPipe<'a> {
             self.enc_name,
             self.enc_use_hw,
         ))
-    }
-
-    pub(super) fn owns_graph(&self) -> bool {
-        self.owned_graph.is_some()
-    }
-
-    pub(super) fn uses_direct_placebo(&self) -> bool {
-        self.use_direct_placebo
     }
 
     /// Resets a drained video encoder with `avcodec_flush_buffers` when the codec
@@ -857,23 +835,10 @@ impl<'a> VideoEncPipe<'a> {
         } else {
             8
         };
-        let dst_hw_fmt = if dst_depth == 10 { "p010le" } else { "nv12" };
-        let dst_sw_fmt = if dst_depth == 10 {
-            "yuv420p10le"
-        } else {
-            "yuv420p"
-        };
 
-        let (frame_w, frame_h, frame_fmt, frame_hw_frames, src_sw_fmt) = unsafe {
+        let (frame_w, frame_h, frame_fmt, frame_hw_frames) = unsafe {
             let f = &*first_frame;
-            let mut sw = f.format as ffi::AVPixelFormat;
-            if !f.hw_frames_ctx.is_null() {
-                let hwfc = (*f.hw_frames_ctx).data as *const ffi::AVHWFramesContext;
-                if !hwfc.is_null() {
-                    sw = (*hwfc).sw_format;
-                }
-            }
-            (f.width, f.height, f.format, f.hw_frames_ctx, sw)
+            (f.width, f.height, f.format, f.hw_frames_ctx)
         };
         let decoded_hw = !frame_hw_frames.is_null();
 
@@ -882,24 +847,9 @@ impl<'a> VideoEncPipe<'a> {
         let need_scale = target_w > 0 && target_h > 0 && (target_w != frame_w || target_h != frame_h);
         self.init_dec_frames_epoch = self.hw.dec_frames_epoch();
 
-        let (src_tb, src_sar, src_fr, color_space, color_range) = unsafe {
+        let (src_tb, src_sar) = unsafe {
             let f = &*first_frame;
-            let par = &*(*in_vstream).codecpar;
-            (
-                (*in_vstream).time_base,
-                f.sample_aspect_ratio,
-                ffi::av_guess_frame_rate(ifmt, in_vstream, ptr::null_mut()),
-                if f.colorspace != ffi::AVCOL_SPC_UNSPECIFIED {
-                    f.colorspace
-                } else {
-                    par.color_space
-                },
-                if f.color_range != ffi::AVCOL_RANGE_UNSPECIFIED {
-                    f.color_range
-                } else {
-                    par.color_range
-                },
-            )
+            ((*in_vstream).time_base, f.sample_aspect_ratio)
         };
 
         self.src_tb = src_tb;
@@ -946,7 +896,7 @@ impl<'a> VideoEncPipe<'a> {
                 Ok(output_key) => {
                     if output_key.kind.is_hardware() != use_hw_encode {
                         eprintln!(
-                            "goby-gpu-helper: direct libplacebo pool kind '{}' disagrees with use_hw_encode={}; falling back to avfilter",
+                            "goby-gpu-helper: direct libplacebo pool kind '{}' disagrees with use_hw_encode={}; falling back to CPU pipeline",
                             output_key.kind.as_str(),
                             use_hw_encode
                         );
@@ -959,7 +909,7 @@ impl<'a> VideoEncPipe<'a> {
                             }
                             Err(err) => {
                                 eprintln!(
-                                    "goby-gpu-helper: direct libplacebo {} output pool failed ({}); falling back to avfilter",
+                                    "goby-gpu-helper: direct libplacebo {} output pool failed ({}); falling back to CPU pipeline",
                                     output_key.kind.as_str(),
                                     err
                                 );
@@ -969,7 +919,7 @@ impl<'a> VideoEncPipe<'a> {
                 }
                 Err(err) => {
                     eprintln!(
-                        "goby-gpu-helper: direct libplacebo output key invalid ({}); falling back to avfilter",
+                        "goby-gpu-helper: direct libplacebo output key invalid ({}); falling back to CPU pipeline",
                         err
                     );
                 }
@@ -994,7 +944,7 @@ impl<'a> VideoEncPipe<'a> {
                 }
                 Err(err) => {
                     eprintln!(
-                        "goby-gpu-helper: direct libplacebo libass init failed ({}); falling back to avfilter",
+                        "goby-gpu-helper: direct libplacebo libass init failed ({}); falling back to CPU pipeline",
                         err
                     );
                     direct_placebo_active = false;
@@ -1012,9 +962,7 @@ impl<'a> VideoEncPipe<'a> {
                     "direct libplacebo active without typed OutputPoolKey",
                 )
             })?;
-            self.owned_graph = None;
-            self.src_ctx = ptr::null_mut();
-            self.sink_ctx = ptr::null_mut();
+            self.cpu_pipe = None;
             self.use_direct_placebo = true;
             self.placebo_req = RenderRequest {
                 preset: PlaceboPreset::from_env(),
@@ -1033,41 +981,17 @@ impl<'a> VideoEncPipe<'a> {
             self.placebo_bmp_cache.clear();
             self.placebo_ass = None;
 
-            let use_qsv_hdr = can_run_qsv_hdr(job, self.hw);
-            let filter_descr = build_fallback_filter_descr(
+            let cpu_pipe = CpuVideoPipeline::new(
                 job,
-                decoded_hw,
-                frame_fmt as ffi::AVPixelFormat,
-                src_sw_fmt,
-                use_hw_encode,
-                use_qsv_hdr,
-                need_scale,
-                target_w,
-                target_h,
-                dst_depth,
-                dst_hw_fmt,
-                dst_sw_fmt,
-            );
-
-            let graph_threads = if job.threads > 0 { job.threads } else { 2 };
-            let (graph, src_ctx, sink_ctx) = configure_filter_graph(
                 self.hw,
-                &filter_descr,
-                graph_threads,
-                frame_fmt,
-                src_tb,
-                frame_w,
-                frame_h,
-                src_sar,
-                src_fr,
-                color_space,
-                color_range,
-                frame_hw_frames,
+                direct_out_w,
+                direct_out_h,
+                direct_sw_fmt,
+                direct_sar,
+                use_hw_encode,
+                preserve_hdr,
             )?;
-
-            self.owned_graph = Some(graph);
-            self.src_ctx = src_ctx;
-            self.sink_ctx = sink_ctx;
+            self.cpu_pipe = Some(cpu_pipe);
         }
 
         // Open video encoder reusing persistent hw_device_ctx & output hw_frames_ctx.
@@ -1116,12 +1040,13 @@ impl<'a> VideoEncPipe<'a> {
                         rational(0, 1),
                     )
                 } else {
+                    let cp = self.cpu_pipe.as_ref().expect("cpu_pipe initialized");
                     (
-                        ffi::av_buffersink_get_w(self.sink_ctx),
-                        ffi::av_buffersink_get_h(self.sink_ctx),
-                        ffi::av_buffersink_get_format(self.sink_ctx) as ffi::AVPixelFormat,
-                        ffi::av_buffersink_get_sample_aspect_ratio(self.sink_ctx),
-                        ffi::av_buffersink_get_frame_rate(self.sink_ctx),
+                        cp.out_w(),
+                        cp.out_h(),
+                        cp.encoder_pix_fmt(),
+                        cp.dst_sar(),
+                        rational(0, 1),
                     )
                 };
             (*ctx).width = enc_w;
@@ -1186,10 +1111,9 @@ impl<'a> VideoEncPipe<'a> {
                 if let Some(ref frames_ref) = placebo_hw_frames {
                     (*ctx).hw_frames_ctx = ffi::av_buffer_ref(frames_ref.as_ptr());
                 }
-            } else {
-                let sink_hw_frames = ffi::av_buffersink_get_hw_frames_ctx(self.sink_ctx);
-                if !sink_hw_frames.is_null() {
-                    (*ctx).hw_frames_ctx = ffi::av_buffer_ref(sink_hw_frames);
+            } else if let Some(ref cp) = self.cpu_pipe {
+                if let Some(frames_ref) = cp.hw_frames_ctx() {
+                    (*ctx).hw_frames_ctx = ffi::av_buffer_ref(frames_ref.as_ptr());
                 }
             }
             if use_hw_encode {
@@ -1351,20 +1275,6 @@ impl<'a> VideoEncPipe<'a> {
 
         self.initialized = true;
         Ok(())
-    }
-
-    pub(super) fn push_frame_to_graph(&mut self, frame: *mut ffi::AVFrame) -> c_int {
-        let err = unsafe {
-            ffi::av_buffersrc_add_frame_flags(
-                self.src_ctx,
-                frame,
-                (ffi::AV_BUFFERSRC_FLAG_KEEP_REF | ffi::AV_BUFFERSRC_FLAG_PUSH) as c_int,
-            )
-        };
-        if err < 0 {
-            self.filter_failed = true;
-        }
-        err
     }
 
     pub(super) fn drain_encoder(
@@ -1744,8 +1654,8 @@ impl<'a> VideoEncPipe<'a> {
     }
 
     /// Processes a single decoded frame through either the direct `libplacebo`
-    /// GPU render pass or the legacy `AVFilterGraph` push/pull path, then
-    /// encodes and muxes the resulting output frame(s).
+    /// GPU render pass or the direct `libswscale` + `libass` CPU pipeline, then
+    /// encodes and muxes the resulting output frame.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn push_and_encode_frame(
         &mut self,
@@ -1778,19 +1688,28 @@ impl<'a> VideoEncPipe<'a> {
             );
         }
 
-        let perr = self.push_frame_to_graph(in_frame);
-        if perr < 0 {
+        if cancel.is_canceled_or_shutdown() {
+            return Err(JobResult::canceled(self.encoded_frames));
+        }
+        let Some(ref mut cp) = self.cpu_pipe else {
+            self.filter_failed = true;
             return Err(JobResult::error(
                 "filter_failed",
                 true,
-                format!("buffersrc_add_frame failed: {}", av_err_string(perr)),
+                "CPU video pipeline not initialized",
             ));
+        };
+        if let Err(err) = unsafe { cp.process_frame(job, in_frame, sub_burner, frame_us, filt_frame) }
+        {
+            self.filter_failed = true;
+            return Err(JobResult::error("filter_failed", true, err));
         }
 
-        let eerr = self.pull_and_encode(
+        let eerr = self.encode_and_mux_frame(
             job,
             ofmt,
             filt_frame,
+            self.src_tb,
             enc_pkt,
             target_start_us,
             rel_origin_set,
@@ -1810,67 +1729,14 @@ impl<'a> VideoEncPipe<'a> {
         }
         Ok(())
     }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn pull_and_encode(
-        &mut self,
-        job: &JobStartPayload,
-        ofmt: *mut ffi::AVFormatContext,
-        filt_frame: *mut ffi::AVFrame,
-        enc_pkt: *mut ffi::AVPacket,
-        target_start_us: i64,
-        rel_origin_set: &mut bool,
-        rel_origin_us: &mut i64,
-        reached_end: &mut bool,
-        cancel: &CancelState,
-    ) -> c_int {
-        if self.use_direct_placebo || self.sink_ctx.is_null() {
-            return 0;
-        }
-        let eagain = av_err_eagain();
-        let eof = av_err_eof();
-        let sink_tb = unsafe { ffi::av_buffersink_get_time_base(self.sink_ctx) };
-
-        loop {
-            if cancel.is_canceled_or_shutdown() {
-                return av_err_exit();
-            }
-            let err = unsafe { ffi::av_buffersink_get_frame(self.sink_ctx, filt_frame) };
-            if err == eagain || err == eof {
-                return 0;
-            }
-            if err < 0 {
-                self.filter_failed = true;
-                return err;
-            }
-
-            let rc = self.encode_and_mux_frame(
-                job,
-                ofmt,
-                filt_frame,
-                sink_tb,
-                enc_pkt,
-                target_start_us,
-                rel_origin_set,
-                rel_origin_us,
-                reached_end,
-                cancel,
-            );
-            if rc < 0 || *reached_end {
-                return rc;
-            }
-        }
-    }
 }
 
 impl Drop for VideoEncPipe<'_> {
     fn drop(&mut self) {
-        self.owned_graph = None;
+        self.cpu_pipe = None;
         self.placebo_ass = None;
         self.placebo_bmp_cache.clear();
         self.placebo_output_key = None;
-        self.src_ctx = ptr::null_mut();
-        self.sink_ctx = ptr::null_mut();
         self.enc_ctx = None;
         self.use_direct_placebo = false;
         self.initialized = false;
@@ -1996,9 +1862,9 @@ mod tests {
             &base_sw_job
         ));
 
-        // AvFilter mode (default) -> always false even when pl_ctx is present.
+        // Cpu mode -> always false even when pl_ctx is present.
         assert!(!is_job_eligible_for_direct_placebo(
-            PipelineMode::AvFilter,
+            PipelineMode::Cpu,
             true,
             true,
             true,
@@ -2090,19 +1956,6 @@ mod tests {
             true,
             false,
             &bmp_sub
-        ));
-
-        // Custom filter_graph override -> rejected.
-        let mut custom_fg = base_sw_job.clone();
-        custom_fg.filter_graph = "scale=640:360".to_string();
-        assert!(!is_job_eligible_for_direct_placebo(
-            PipelineMode::Placebo,
-            true,
-            true,
-            true,
-            true,
-            true,
-            &custom_fg
         ));
 
         // VA-API HW decode + VA-API HW encode requires both VA-API device & interop.

@@ -6,7 +6,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#include <libavfilter/avfilter.h>
 #include <libavformat/avformat.h>
 #include <libavutil/avutil.h>
 #include <libavutil/error.h>
@@ -117,19 +116,6 @@ void goby_frame_set_key(AVFrame *frame, int is_key) {
     }
 #else
     frame->key_frame = is_key ? 1 : 0;
-#endif
-}
-
-void goby_buffersrc_set_color(AVBufferSrcParameters *par,
-                              enum AVColorSpace cs,
-                              enum AVColorRange cr) {
-#if LIBAVFILTER_VERSION_MAJOR >= 9
-    par->color_space = cs;
-    par->color_range = cr;
-#else
-    (void)par;
-    (void)cs;
-    (void)cr;
 #endif
 }
 

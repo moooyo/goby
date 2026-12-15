@@ -19,7 +19,7 @@ type helperProbeOutput struct {
 }
 
 // ProbeHardwareWithHelper executes `goby-gpu-helper --probe-hw` to query live
-// libavcodec/libavfilter/libavutil software and hardware encode/decode/filter
+// libavcodec/libplacebo/libavutil software and hardware encode/decode/filter
 // capabilities directly in-process (zero CLI ffmpeg forks).
 func ProbeHardwareWithHelper(ctx context.Context, helperBin, backend, devicePath string) (ffmpeg.HardwareMatrix, []string) {
 	swOnly := ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}

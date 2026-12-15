@@ -1051,16 +1051,6 @@ func TestHelperSupportsJobInterlacedAndVideoToolbox(t *testing.T) {
 			want:    true,
 		},
 		{
-			name: "interlaced vaapi supported when external filter graph has yadif",
-			payload: func() helperwire.JobStartPayload {
-				p := baseInterlaced
-				p.FilterGraph = "yadif=0:-1:1"
-				return p
-			}(),
-			hw:   testVAAPIMatrix(false),
-			want: true,
-		},
-		{
 			name:    "interlaced vaapi with VulkanYadif enabled stays supported without Vulkan filter",
 			payload: baseInterlaced,
 			hw: func() ffmpeg.HardwareMatrix {
@@ -1082,16 +1072,6 @@ func TestHelperSupportsJobInterlacedAndVideoToolbox(t *testing.T) {
 			hw:    testVAAPIMatrix(false),
 			ready: &helperwire.ReadyPayload{HWBackend: ffmpeg.BackendVAAPI, HWContextWarm: true},
 			want:  false,
-		},
-		{
-			name: "bitmap overlay filter graph rejected",
-			payload: func() helperwire.JobStartPayload {
-				p := baseInterlaced
-				p.FilterGraph = "overlay=0:0"
-				return p
-			}(),
-			hw:   testVAAPIMatrix(false),
-			want: false,
 		},
 		{
 			name: "bitmap PGS burn subtitle codec supported",
