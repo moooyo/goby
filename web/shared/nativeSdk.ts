@@ -1,7 +1,35 @@
 // Protocol-neutral Native API v1 and MediaPlane v1 TypeScript SDK.
 // Zero Emby coupling: all timestamps/durations are in milliseconds and IDs are int64 numbers.
 
+import {
+  ApiError,
+  HttpClient,
+  buildPathWithQuery,
+  positiveInt,
+  trimNonEmpty,
+  type FetchFn,
+  type HttpRequestOptions,
+} from './httpClient.ts';
 import type {
+  Collection,
+  CollectionCreateRequest,
+  CollectionUpdateRequest,
+  ItemDownloadResponse,
+  LoginResponse,
+  MeResponse,
+  PlaybackProgressRequest,
+  PlaybackSessionResponse as GeneratedPlaybackSessionResponse,
+  PlaybackStopRequest,
+  UploadExternalSubtitleRequest,
+  UpsertMarkerRequest,
+  User as GeneratedUser,
+  UserSessionsResponse,
+} from './generated/v1Types.ts';
+
+export { ApiError };
+export type { FetchFn };
+
+export type {
   ChangePasswordRequest,
   Collection,
   CollectionCreateRequest,
@@ -18,13 +46,11 @@ import type {
   LoginResponse,
   MeResponse,
   PlaybackProgressRequest,
-  PlaybackSessionResponse as GeneratedPlaybackSessionResponse,
   PlaybackStopRequest,
   RealtimeEvent,
   UpdatePreferencesRequest,
   UploadExternalSubtitleRequest,
   UpsertMarkerRequest,
-  User as GeneratedUser,
   UserSessionItem,
   UserSessionsResponse,
   V1OperationId,
@@ -34,38 +60,6 @@ import type {
   WorkerHeartbeatRequest,
   WorkerRegisterRequest,
 } from './generated/v1Types.ts';
-
-export type {
-  ChangePasswordRequest,
-  Collection,
-  CollectionCreateRequest,
-  CollectionItemsRequest,
-  CollectionShareRequest,
-  CollectionUpdateRequest,
-  ErrorEnvelope,
-  GeneratedCollectionDetail,
-  GeneratedCollectionEntry,
-  GeneratedCollectionListResponse,
-  GeneratedCollectionShare,
-  ItemDownloadResponse,
-  LoginRequest,
-  LoginResponse,
-  MeResponse,
-  PlaybackProgressRequest,
-  PlaybackStopRequest,
-  RealtimeEvent,
-  UpdatePreferencesRequest,
-  UploadExternalSubtitleRequest,
-  UpsertMarkerRequest,
-  UserSessionItem,
-  UserSessionsResponse,
-  V1OperationId,
-  V1Operations,
-  V1RouteKey,
-  V1Routes,
-  WorkerHeartbeatRequest,
-  WorkerRegisterRequest,
-};
 
 export type CollectionKind = NonNullable<Collection['kind']>;
 export type CollectionVisibility = NonNullable<Collection['visibility']>;
@@ -453,60 +447,113 @@ export interface SearchOptions {
   limit?: number;
 }
 
-export class NativeApiError extends Error {
-  readonly status: number;
-  readonly code: string;
+export interface CollectionSummary {
+  id: number;
+  kind: CollectionKind;
+  owner_user_id: number;
+  visibility: CollectionVisibility;
+  title: string;
+  sort_title: string;
+  overview?: string;
+  poster_blob_key?: string;
+  poster_url?: string;
+  item_count: number;
+  can_edit: boolean;
+  created_at: string;
+  updated_at: string;
+}
 
+export interface CollectionEntry {
+  item_id: number;
+  position: number;
+  added_at: string;
+  item?: ItemSummary;
+}
+
+export interface CollectionShare {
+  collection_id?: number;
+  user_id: number;
+  can_edit: boolean;
+}
+
+export interface CollectionDetail extends CollectionSummary {
+  entries: CollectionEntry[];
+  items: ItemSummary[];
+  shares?: CollectionShare[];
+}
+
+export interface CollectionListResponse {
+  collections: CollectionSummary[];
+  total: number;
+  offset: number;
+  limit: number;
+}
+
+export interface ListCollectionsOptions {
+  kind?: CollectionKind;
+  offset?: number;
+  limit?: number;
+}
+
+export type CreateCollectionInput = CollectionCreateRequest;
+export type UpdateCollectionInput = CollectionUpdateRequest;
+
+export class NativeApiError extends ApiError {
   constructor(status: number, code: string, message: string) {
-    super(message);
-    this.name = 'NativeApiError';
-    this.status = status;
-    this.code = code;
+    super(status, code, message, 'NativeApiError');
   }
 }
 
-interface RequestOptions {
-  signal?: AbortSignal;
-  anonymous?: boolean;
-}
+export class GobyNativeClientBase {
+  protected readonly http: HttpClient;
 
-export class GobyNativeClient {
-  protected readonly baseUrl: string;
-  protected token: string | null = null;
-  private onUnauthorized?: () => void;
-
-  constructor(baseUrl = '', onUnauthorized?: () => void) {
-    this.baseUrl = baseUrl.replace(/\/+$/, '');
-    this.onUnauthorized = onUnauthorized;
+  constructor(baseUrl = '', onUnauthorized?: () => void, fetchImpl?: FetchFn) {
+    this.http = new HttpClient({
+      baseUrl,
+      fetchImpl,
+      onUnauthorized,
+      credentials: 'omit',
+      cache: 'no-store',
+      createError: (status, code, message) => new NativeApiError(status, code, message),
+    });
   }
 
   setToken(token: string | null): void {
-    this.token = token;
+    this.http.setToken(token);
   }
 
   getToken(): string | null {
-    return this.token;
+    return this.http.getToken();
   }
 
   setUnauthorizedHandler(handler: (() => void) | undefined): void {
-    this.onUnauthorized = handler;
+    this.http.setUnauthorizedHandler(handler);
   }
 
   resolveMediaUrl(rawUrl: string): string {
     const trimmed = rawUrl.trim();
     if (!trimmed) return '';
+    const baseUrl = this.http.getBaseUrl();
     if (trimmed.startsWith('/media/v1/')) {
-      return `${this.baseUrl}${trimmed}`;
+      return `${baseUrl}${trimmed}`;
     }
-    if (this.baseUrl) {
-      const parsed = new URL(trimmed, this.baseUrl);
-      const expected = new URL(this.baseUrl);
+    if (baseUrl) {
+      const parsed = new URL(trimmed, baseUrl);
+      const expected = new URL(baseUrl);
       if (parsed.origin !== expected.origin || !parsed.pathname.startsWith('/media/v1/')) {
-        throw new NativeApiError(0, 'untrusted_media_url', 'Media URL must stay on /media/v1/ at the configured origin.');
+        throw new NativeApiError(
+          0,
+          'untrusted_media_url',
+          'Media URL must stay on /media/v1/ at the configured origin.',
+        );
       }
       return parsed.href;
     }
-    throw new NativeApiError(0, 'untrusted_media_url', 'Media URL must be an origin-relative /media/v1/ path.');
+    throw new NativeApiError(
+      0,
+      'untrusted_media_url',
+      'Media URL must be an origin-relative /media/v1/ path.',
+    );
   }
 
   getTrickplayBifUrl(assetId: number, ticket: string): string {
@@ -515,7 +562,7 @@ export class GobyNativeClient {
     return this.resolveMediaUrl(`/media/v1/assets/${safeAssetId}/trickplay.bif?ticket=${safeTicket}`);
   }
 
-  async login(
+  protected async authenticate(
     username: string,
     password: string,
     clientName = 'goby-web-player',
@@ -533,17 +580,17 @@ export class GobyNativeClient {
       },
       { signal, anonymous: true },
     );
-    this.token = res.access_token;
+    this.http.setToken(res.access_token);
     return res;
   }
 
   async logout(signal?: AbortSignal): Promise<void> {
     try {
-      if (this.token) {
+      if (this.http.hasToken()) {
         await this.request<void>('POST', '/api/v1/auth/logout', undefined, { signal });
       }
     } finally {
-      this.token = null;
+      this.http.setToken(null);
     }
   }
 
@@ -552,8 +599,12 @@ export class GobyNativeClient {
   }
 
   async getHome(limit = 20, signal?: AbortSignal): Promise<HomeResponse> {
-    const params = new URLSearchParams({ limit: String(limit) });
-    return this.request<HomeResponse>('GET', `/api/v1/home?${params.toString()}`, undefined, { signal });
+    return this.request<HomeResponse>(
+      'GET',
+      buildPathWithQuery('/api/v1/home', { limit }),
+      undefined,
+      { signal },
+    );
   }
 
   async browseLibrary(
@@ -561,45 +612,28 @@ export class GobyNativeClient {
     opts: BrowseLibraryOptions = {},
     signal?: AbortSignal,
   ): Promise<ItemPageResponse> {
-    const params = new URLSearchParams();
-    if (opts.kind) params.set('kind', opts.kind);
-    if (opts.sort_by) params.set('sort_by', opts.sort_by);
-    if (opts.desc !== undefined) params.set('desc', String(opts.desc));
-    if (opts.offset !== undefined) params.set('offset', String(opts.offset));
-    if (opts.limit !== undefined) params.set('limit', String(opts.limit));
-    if (Array.isArray(opts.genre)) {
-      const genres = opts.genre.map((g) => g.trim()).filter(Boolean);
-      if (genres.length > 0) params.set('genre', genres.join(','));
-    } else if (typeof opts.genre === 'string' && opts.genre.trim()) {
-      params.set('genre', opts.genre.trim());
-    }
-    if (Array.isArray(opts.tag)) {
-      const tags = opts.tag.map((t) => t.trim()).filter(Boolean);
-      if (tags.length > 0) params.set('tag', tags.join(','));
-    } else if (typeof opts.tag === 'string' && opts.tag.trim()) {
-      params.set('tag', opts.tag.trim());
-    }
-    if (Array.isArray(opts.year)) {
-      const years = opts.year.filter((y) => Number.isFinite(y));
-      if (years.length > 0) params.set('year', years.map(String).join(','));
-    } else if (typeof opts.year === 'number' && Number.isFinite(opts.year)) {
-      params.set('year', String(opts.year));
-    }
-    if (opts.year_min !== undefined) params.set('year_min', String(opts.year_min));
-    if (opts.year_max !== undefined) params.set('year_max', String(opts.year_max));
-    if (opts.codec && opts.codec.trim()) params.set('codec', opts.codec.trim().toLowerCase());
-    if (opts.min_height !== undefined) params.set('min_height', String(opts.min_height));
-    if (opts.max_height !== undefined) params.set('max_height', String(opts.max_height));
-    if (opts.watched !== undefined) params.set('watched', String(opts.watched));
-    if (opts.favorite !== undefined) params.set('favorite', String(opts.favorite));
-    if (opts.starts_with && opts.starts_with.trim()) params.set('starts_with', opts.starts_with.trim());
-    const qs = params.toString();
-    return this.request<ItemPageResponse>(
-      'GET',
-      `/api/v1/libraries/${encodeURIComponent(String(libraryId))}/items${qs ? `?${qs}` : ''}`,
-      undefined,
-      { signal },
+    const path = buildPathWithQuery(
+      `/api/v1/libraries/${encodeURIComponent(String(libraryId))}/items`,
+      {
+        kind: opts.kind,
+        sort_by: opts.sort_by,
+        desc: opts.desc,
+        offset: opts.offset,
+        limit: opts.limit,
+        genre: Array.isArray(opts.genre) ? opts.genre : trimNonEmpty(opts.genre),
+        tag: Array.isArray(opts.tag) ? opts.tag : trimNonEmpty(opts.tag),
+        year: opts.year,
+        year_min: opts.year_min,
+        year_max: opts.year_max,
+        codec: trimNonEmpty(opts.codec)?.toLowerCase(),
+        min_height: opts.min_height,
+        max_height: opts.max_height,
+        watched: opts.watched,
+        favorite: opts.favorite,
+        starts_with: trimNonEmpty(opts.starts_with),
+      },
     );
+    return this.request<ItemPageResponse>('GET', path, undefined, { signal });
   }
 
   async getSeriesSeasons(seriesId: number, signal?: AbortSignal): Promise<ItemListResponse> {
@@ -616,13 +650,11 @@ export class GobyNativeClient {
     seasonId?: number,
     signal?: AbortSignal,
   ): Promise<ItemListResponse> {
-    const qs = seasonId && seasonId > 0 ? `?season_id=${encodeURIComponent(String(seasonId))}` : '';
-    return this.request<ItemListResponse>(
-      'GET',
-      `/api/v1/series/${encodeURIComponent(String(seriesId))}/episodes${qs}`,
-      undefined,
-      { signal },
+    const path = buildPathWithQuery(
+      `/api/v1/series/${encodeURIComponent(String(seriesId))}/episodes`,
+      { season_id: positiveInt(seasonId) },
     );
+    return this.request<ItemListResponse>('GET', path, undefined, { signal });
   }
 
   async getItem(itemId: number, signal?: AbortSignal): Promise<ItemDetail> {
@@ -660,6 +692,10 @@ export class GobyNativeClient {
     await this.request<void>('POST', '/api/v1/playback/progress', payload, { signal });
   }
 
+  reportProgressKeepalive(payload: PlaybackProgressRequest): void {
+    this.http.sendJsonKeepalive('/api/v1/playback/progress', payload);
+  }
+
   async reportStop(payload: PlaybackStopRequest, signal?: AbortSignal): Promise<PlaystateResponse> {
     return this.request<PlaystateResponse>('POST', '/api/v1/playback/stop', payload, { signal });
   }
@@ -693,7 +729,7 @@ export class GobyNativeClient {
       { current_password: currentPassword, new_password: newPassword },
       { signal },
     );
-    this.token = res.access_token;
+    this.http.setToken(res.access_token);
     return res;
   }
 
@@ -729,17 +765,13 @@ export class GobyNativeClient {
     opts?: { asset_id?: number; version_id?: number },
     signal?: AbortSignal,
   ): Promise<ItemDownloadResponse> {
-    const params = new URLSearchParams();
-    if (typeof opts?.asset_id === 'number' && opts.asset_id > 0) {
-      params.set('asset_id', String(opts.asset_id));
-    }
-    if (typeof opts?.version_id === 'number' && opts.version_id > 0) {
-      params.set('version_id', String(opts.version_id));
-    }
-    const qs = params.toString();
-    const path = qs
-      ? `/api/v1/items/${encodeURIComponent(String(itemId))}/download?${qs}`
-      : `/api/v1/items/${encodeURIComponent(String(itemId))}/download`;
+    const path = buildPathWithQuery(
+      `/api/v1/items/${encodeURIComponent(String(itemId))}/download`,
+      {
+        asset_id: positiveInt(opts?.asset_id),
+        version_id: positiveInt(opts?.version_id),
+      },
+    );
     return this.request<ItemDownloadResponse>('GET', path, undefined, { signal });
   }
 
@@ -762,14 +794,11 @@ export class GobyNativeClient {
     assetId?: number,
     signal?: AbortSignal,
   ): Promise<void> {
-    const qs =
-      typeof assetId === 'number' && assetId > 0 ? `?asset_id=${encodeURIComponent(String(assetId))}` : '';
-    await this.request<void>(
-      'DELETE',
-      `/api/v1/items/${encodeURIComponent(String(itemId))}/markers/${encodeURIComponent(kind)}${qs}`,
-      undefined,
-      { signal },
+    const path = buildPathWithQuery(
+      `/api/v1/items/${encodeURIComponent(String(itemId))}/markers/${encodeURIComponent(kind)}`,
+      { asset_id: positiveInt(assetId) },
     );
+    await this.request<void>('DELETE', path, undefined, { signal });
   }
 
   async uploadExternalSubtitle(
@@ -785,64 +814,144 @@ export class GobyNativeClient {
     );
   }
 
-  getEventsUrl(locationOrigin?: string): string | null {
-    if (!this.token) {
-      return null;
-    }
-    const origin =
-      this.baseUrl ||
-      locationOrigin ||
-      (typeof location !== 'undefined' && location.origin ? location.origin : '');
-    if (!origin) {
-      return null;
-    }
-    const httpOrigin = origin.replace(/\/+$/, '');
-    return `${httpOrigin}/api/v1/events?access_token=${encodeURIComponent(this.token)}`;
+  listCollections(
+    opts?: ListCollectionsOptions,
+    signal?: AbortSignal,
+  ): Promise<CollectionListResponse> {
+    const path = buildPathWithQuery('/api/v1/collections', {
+      kind: opts?.kind,
+      offset: opts?.offset,
+      limit: opts?.limit,
+    });
+    return this.request<CollectionListResponse>('GET', path, undefined, { signal });
   }
 
-  protected async request<T>(
+  createCollection(
+    input: CreateCollectionInput,
+    signal?: AbortSignal,
+  ): Promise<CollectionDetail> {
+    return this.request<CollectionDetail>('POST', '/api/v1/collections', input, { signal });
+  }
+
+  getCollection(collectionId: number, signal?: AbortSignal): Promise<CollectionDetail> {
+    return this.request<CollectionDetail>(
+      'GET',
+      `/api/v1/collections/${encodeURIComponent(String(collectionId))}`,
+      undefined,
+      { signal },
+    );
+  }
+
+  updateCollection(
+    collectionId: number,
+    input: UpdateCollectionInput,
+    signal?: AbortSignal,
+  ): Promise<CollectionSummary> {
+    return this.request<CollectionSummary>(
+      'PATCH',
+      `/api/v1/collections/${encodeURIComponent(String(collectionId))}`,
+      input,
+      { signal },
+    );
+  }
+
+  deleteCollection(collectionId: number, signal?: AbortSignal): Promise<void> {
+    return this.request<void>(
+      'DELETE',
+      `/api/v1/collections/${encodeURIComponent(String(collectionId))}`,
+      undefined,
+      { signal },
+    );
+  }
+
+  addCollectionItems(
+    collectionId: number,
+    itemIds: number[],
+    signal?: AbortSignal,
+  ): Promise<CollectionDetail> {
+    return this.request<CollectionDetail>(
+      'POST',
+      `/api/v1/collections/${encodeURIComponent(String(collectionId))}/items`,
+      { item_ids: itemIds },
+      { signal },
+    );
+  }
+
+  removeCollectionItem(
+    collectionId: number,
+    itemId: number,
+    signal?: AbortSignal,
+  ): Promise<CollectionDetail> {
+    return this.request<CollectionDetail>(
+      'DELETE',
+      `/api/v1/collections/${encodeURIComponent(String(collectionId))}/items/${encodeURIComponent(String(itemId))}`,
+      undefined,
+      { signal },
+    );
+  }
+
+  reorderCollectionItems(
+    collectionId: number,
+    itemIds: number[],
+    signal?: AbortSignal,
+  ): Promise<CollectionDetail> {
+    return this.request<CollectionDetail>(
+      'PUT',
+      `/api/v1/collections/${encodeURIComponent(String(collectionId))}/items/order`,
+      { item_ids: itemIds },
+      { signal },
+    );
+  }
+
+  setCollectionShare(
+    collectionId: number,
+    userId: number,
+    canEdit: boolean,
+    signal?: AbortSignal,
+  ): Promise<CollectionShare> {
+    return this.request<CollectionShare>(
+      'PUT',
+      `/api/v1/collections/${encodeURIComponent(String(collectionId))}/shares/${encodeURIComponent(String(userId))}`,
+      { can_edit: canEdit },
+      { signal },
+    );
+  }
+
+  removeCollectionShare(
+    collectionId: number,
+    userId: number,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    return this.request<void>(
+      'DELETE',
+      `/api/v1/collections/${encodeURIComponent(String(collectionId))}/shares/${encodeURIComponent(String(userId))}`,
+      undefined,
+      { signal },
+    );
+  }
+
+  getEventsUrl(locationOrigin?: string): string | null {
+    return this.http.buildEventsUrl(locationOrigin);
+  }
+
+  protected request<T>(
     method: string,
     path: string,
     body?: unknown,
-    options: RequestOptions = {},
+    options: HttpRequestOptions = {},
   ): Promise<T> {
-    const headers: Record<string, string> = { Accept: 'application/json' };
-    if (!options.anonymous && this.token) {
-      headers.Authorization = `Bearer ${this.token}`;
-    }
-    if (body !== undefined) {
-      headers['Content-Type'] = 'application/json';
-    }
-    const resp = await fetch(`${this.baseUrl}${path}`, {
-      method,
-      headers,
-      body: body !== undefined ? JSON.stringify(body) : undefined,
-      signal: options.signal,
-      credentials: 'omit',
-      cache: 'no-store',
-    });
-    if (!resp.ok) {
-      let code = 'http_error';
-      let message = `HTTP ${resp.status}`;
-      try {
-        const text = await resp.text();
-        if (text) {
-          const parsed = JSON.parse(text) as { error?: { code?: string; message?: string } };
-          if (parsed?.error?.code) code = parsed.error.code;
-          if (parsed?.error?.message) message = parsed.error.message;
-          else message = text;
-        }
-      } catch {
-        // Keep HTTP status fallback when error payload is non-JSON.
-      }
-      if (resp.status === 401 && !options.anonymous) {
-        this.onUnauthorized?.();
-      }
-      throw new NativeApiError(resp.status, code, message);
-    }
-    if (resp.status === 204) {
-      return undefined as T;
-    }
-    return (await resp.json()) as T;
+    return this.http.requestJson<T>(method, path, body, options);
+  }
+}
+
+export class GobyNativeClient extends GobyNativeClientBase {
+  login(
+    username: string,
+    password: string,
+    clientName = 'goby-web-player',
+    deviceId = 'web',
+    signal?: AbortSignal,
+  ): Promise<LoginResponse> {
+    return this.authenticate(username, password, clientName, deviceId, signal);
   }
 }

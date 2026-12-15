@@ -3,18 +3,77 @@
 // Bearer credentials stay in volatile process/React memory only and are never
 // written to browser storage.
 
+import {
+  ApiError,
+  HttpClient,
+  buildPathWithQuery,
+  nonNegativeInt,
+  positiveInt,
+  trimNonEmpty,
+  type FetchFn,
+} from '../../../shared/httpClient.ts';
 import type {
   ActivePlaybackResponse,
-  BufferingPolicy,
+  AdminV1Operations,
+  CanonicalMetadata,
+  CreateLibraryInput,
+  CreateUserRequest,
+  EditionState,
+  EditionUpdate,
+  HealthResponse,
+  InitializeSetupRequest,
+  InitializeSetupResponse,
+  JobsResponse,
+  JobSummary,
+  LibrariesResponse,
+  LibrarySummary,
+  MediaDiagnosticsReport,
+  MergeItemsRequest,
+  MergeItemsResult,
+  MetadataDocument,
+  MetadataProvidersResponse,
+  MetadataSearchResponse,
+  PlaybackDiagnosticsResponse,
+  ReimportSidecarsResponse,
+  ReprobeAssetResponse,
+  ReprobeLibraryRequest,
+  ReprobeLibraryResponse,
+  RescrapeItemResponse,
+  ScanLibraryRequest,
+  ScanLibraryResponse,
+  ScrapeMetadataRequest,
+  SetupStatusResponse,
+  SplitVersionRequest,
+  SplitVersionResult,
+  UnlockMetadataFieldsRequest,
+  UpdateLibraryInput,
+  UpdateMetadataRequest,
+  UpdatePolicyRequest,
+  User,
+  UserSessionsResponse,
+  UserSessionSummary,
+  UsersResponse,
+  WebhookIngestRequest,
+  WebhookIngestResponse,
+} from '../../../shared/generated/adminV1Types.ts';
+
+export { ApiError };
+export type { FetchFn };
+
+export type {
+  ActivePlaybackResponse,
   ActiveStream,
   AdminV1OperationId,
   AdminV1Operations,
   AdminV1RouteKey,
   AdminV1Routes,
+  BufferingPolicy,
   CanonicalMetadata,
   CodecCap,
   CreateLibraryInput,
   CreateUserRequest,
+  EditionState,
+  EditionUpdate,
   ErrorEnvelope,
   FilterCap,
   HardwareMatrix,
@@ -53,15 +112,12 @@ import type {
   ScanLibraryResponse,
   ScrapeMetadataRequest,
   SetupStatusResponse,
-  EditionState,
-  EditionUpdate,
   SplitVersionRequest,
   SplitVersionResult,
   UnlockMetadataFieldsRequest,
   UpdateLibraryInput,
   UpdateMetadataRequest,
   UpdatePolicyRequest,
-  User,
   UserSessionsResponse,
   UserSessionSummary,
   UsersResponse,
@@ -73,76 +129,6 @@ import type {
   WorkerRecord,
   WorkersResponse,
 } from '../../../shared/generated/adminV1Types.ts';
-
-export type {
-  ActivePlaybackResponse,
-  BufferingPolicy,
-  ActiveStream,
-  AdminV1OperationId,
-  AdminV1Operations,
-  AdminV1RouteKey,
-  AdminV1Routes,
-  CanonicalMetadata,
-  CodecCap,
-  CreateLibraryInput,
-  CreateUserRequest,
-  ErrorEnvelope,
-  FilterCap,
-  HardwareMatrix,
-  HealthResponse,
-  InitializeSetupRequest,
-  InitializeSetupResponse,
-  JobsResponse,
-  JobSummary,
-  LibrariesResponse,
-  LibrarySummary,
-  MediaDiagnosticEntry,
-  MediaDiagnosticsReport,
-  MediaDiagnosticsSummary,
-  MediaDuplicateGroup,
-  MediaDuplicateItem,
-  MergeItemsRequest,
-  MergeItemsResult,
-  MetadataCandidate,
-  MetadataDocument,
-  MetadataEntityRef,
-  MetadataOrdering,
-  MetadataProvidersResponse,
-  MetadataSearchResponse,
-  PlaybackDecisionSummary,
-  PlaybackDecisionTrace,
-  PlaybackDiagnosticsResponse,
-  ReimportSidecarsResponse,
-  ReprobeAssetResponse,
-  ReprobeLibraryRequest,
-  ReprobeLibraryResponse,
-  RescrapeItemResponse,
-  ResetPasswordRequest,
-  RotateKeysRequest,
-  RotateKeysResponse,
-  ScanLibraryRequest,
-  ScanLibraryResponse,
-  ScrapeMetadataRequest,
-  SetupStatusResponse,
-  EditionState,
-  EditionUpdate,
-  SplitVersionRequest,
-  SplitVersionResult,
-  UnlockMetadataFieldsRequest,
-  UpdateLibraryInput,
-  UpdateMetadataRequest,
-  UpdatePolicyRequest,
-  UserSessionsResponse,
-  UserSessionSummary,
-  UsersResponse,
-  WebhookFileRef,
-  WebhookFolderRef,
-  WebhookIngestRequest,
-  WebhookIngestResponse,
-  WebhookPathRef,
-  WorkerRecord,
-  WorkersResponse,
-};
 
 export type AdminUser = User;
 export type UserRole = AdminUser['role'];
@@ -304,55 +290,37 @@ export interface OpenMetricSample {
   value: number;
 }
 
-export class AdminApiError extends Error {
-  readonly status: number;
-  readonly code: string;
-
+export class AdminApiError extends ApiError {
   constructor(status: number, code: string, message: string) {
-    super(message);
-    this.name = 'AdminApiError';
-    this.status = status;
-    this.code = code;
+    super(status, code, message, 'AdminApiError');
   }
 }
 
-export type FetchFn = (input: string, init?: RequestInit) => Promise<Response>;
-
 export class AdminClient {
-  private readonly baseUrl: string;
-  private readonly fetchImpl: FetchFn;
-  private bearerCredential: string | null = null;
+  private readonly http: HttpClient;
 
   constructor(baseUrl = '', fetchImpl?: FetchFn) {
-    this.baseUrl = baseUrl.replace(/\/+$/, '');
-    this.fetchImpl = fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
+    this.http = new HttpClient({
+      baseUrl,
+      fetchImpl,
+      createError: (status, code, message) => new AdminApiError(status, code, message),
+    });
   }
 
   hasSession(): boolean {
-    return this.bearerCredential !== null && this.bearerCredential.length > 0;
+    return this.http.hasToken();
   }
 
   setSession(credential: string | null): void {
-    this.bearerCredential = credential && credential.trim().length > 0 ? credential.trim() : null;
+    this.http.setToken(credential);
   }
 
   clearSession(): void {
-    this.bearerCredential = null;
+    this.http.setToken(null);
   }
 
   getEventsUrl(locationOrigin?: string): string | null {
-    if (!this.bearerCredential) {
-      return null;
-    }
-    const origin =
-      this.baseUrl ||
-      locationOrigin ||
-      (typeof location !== 'undefined' && location.origin ? location.origin : '');
-    if (!origin) {
-      return null;
-    }
-    const httpOrigin = origin.replace(/\/+$/, '');
-    return `${httpOrigin}/api/v1/events?access_token=${encodeURIComponent(this.bearerCredential)}`;
+    return this.http.buildEventsUrl(locationOrigin);
   }
 
   async login(
@@ -366,23 +334,27 @@ export class AdminClient {
       client_name: opts.clientName ?? 'goby-admin-web',
       device_id: opts.deviceId ?? 'admin-browser',
     };
-    const res = await this.requestJson<LoginResponse>('POST', '/api/v1/auth/login', payload, false);
-    this.bearerCredential = res.access_token;
+    const res = await this.http.requestJson<LoginResponse>('POST', '/api/v1/auth/login', payload, {
+      anonymous: true,
+    });
+    this.http.setToken(res.access_token);
     return res;
   }
 
   async logout(): Promise<void> {
     try {
-      if (this.bearerCredential) {
-        await this.requestEmpty('POST', '/api/v1/auth/logout');
+      if (this.http.hasToken()) {
+        await this.http.requestVoid('POST', '/api/v1/auth/logout');
       }
     } finally {
-      this.bearerCredential = null;
+      this.http.setToken(null);
     }
   }
 
   async getSetupStatus(): Promise<SetupStatusResponse> {
-    return this.requestJson<SetupStatusResponse>('GET', '/admin/v1/setup/status', undefined, false);
+    return this.http.requestJson<SetupStatusResponse>('GET', '/admin/v1/setup/status', undefined, {
+      anonymous: true,
+    });
   }
 
   async initializeSetup(req: InitializeSetupRequest): Promise<InitializeSetupResponse> {
@@ -390,8 +362,8 @@ export class AdminClient {
       username: req.username.trim(),
       password: req.password,
     };
-    const libName = req.library_name?.trim();
-    const libPath = req.library_path?.trim();
+    const libName = trimNonEmpty(req.library_name);
+    const libPath = trimNonEmpty(req.library_path);
     if (libName) {
       payload.library_name = libName;
     }
@@ -401,52 +373,39 @@ export class AdminClient {
     if (libPath) {
       payload.library_path = libPath;
     }
-    const res = await this.requestJson<InitializeSetupResponse>(
+    const res = await this.http.requestJson<InitializeSetupResponse>(
       'POST',
       '/admin/v1/setup/initialize',
       payload,
-      false,
+      { anonymous: true },
     );
-    this.bearerCredential = res.access_token;
+    this.http.setToken(res.access_token);
     return res;
   }
 
   async getHealth(): Promise<HealthResponse> {
-    return this.requestJson<HealthResponse>('GET', '/healthz', undefined, false);
+    return this.http.requestJson<HealthResponse>('GET', '/healthz', undefined, {
+      anonymous: true,
+    });
   }
 
   async listUsers(options?: ListUsersOptions): Promise<UsersResponse> {
-    const params = new URLSearchParams();
-    const q = options?.q?.trim();
-    if (q) {
-      params.set('q', q);
-    }
-    if (options?.role) {
-      params.set('role', options.role);
-    }
-    if (options?.status) {
-      params.set('status', options.status);
-    }
-    if (options?.limit !== undefined && Number.isFinite(options.limit) && options.limit > 0) {
-      params.set('limit', String(Math.floor(options.limit)));
-    }
-    const cursor = options?.cursor?.trim();
-    if (cursor) {
-      params.set('cursor', cursor);
-    }
-    const qs = params.toString();
-    return this.requestJson<UsersResponse>(
-      'GET',
-      qs ? `/admin/v1/users?${qs}` : '/admin/v1/users',
-    );
+    const path = buildPathWithQuery('/admin/v1/users', {
+      q: trimNonEmpty(options?.q),
+      role: options?.role,
+      status: options?.status,
+      limit: positiveInt(options?.limit),
+      cursor: trimNonEmpty(options?.cursor),
+    });
+    return this.http.requestJson<UsersResponse>('GET', path);
   }
 
   async createUser(req: CreateUserRequest): Promise<AdminUser> {
-    return this.requestJson<AdminUser>('POST', '/admin/v1/users', req);
+    return this.http.requestJson<AdminUser>('POST', '/admin/v1/users', req);
   }
 
   async updateUserPolicy(userId: number, req: UpdateUserPolicyRequest): Promise<AdminUser> {
-    return this.requestJson<AdminUser>(
+    return this.http.requestJson<AdminUser>(
       'PATCH',
       `/admin/v1/users/${encodeId(userId)}/policy`,
       req,
@@ -454,38 +413,36 @@ export class AdminClient {
   }
 
   async disableUser(userId: number): Promise<void> {
-    await this.requestEmpty('POST', `/admin/v1/users/${encodeId(userId)}/disable`);
+    await this.http.requestVoid('POST', `/admin/v1/users/${encodeId(userId)}/disable`);
   }
 
   async enableUser(userId: number): Promise<AdminV1Operations['enableUser']['responses'][204]> {
-    await this.requestEmpty('POST', `/admin/v1/users/${encodeId(userId)}/enable`);
+    await this.http.requestVoid('POST', `/admin/v1/users/${encodeId(userId)}/enable`);
   }
 
   async resetUserPassword(userId: number, password: string): Promise<void> {
-    await this.requestEmptyWithBody(
-      'POST',
-      `/admin/v1/users/${encodeId(userId)}/password`,
-      { password },
-    );
+    await this.http.requestVoid('POST', `/admin/v1/users/${encodeId(userId)}/password`, {
+      password,
+    });
   }
 
   async listUserSessions(userId: number): Promise<UserSessionsResponse> {
-    return this.requestJson<UserSessionsResponse>(
+    return this.http.requestJson<UserSessionsResponse>(
       'GET',
       `/admin/v1/users/${encodeId(userId)}/sessions`,
     );
   }
 
   async revokeSession(sessionId: number): Promise<void> {
-    await this.requestEmpty('DELETE', `/admin/v1/sessions/${encodeId(sessionId)}`);
+    await this.http.requestVoid('DELETE', `/admin/v1/sessions/${encodeId(sessionId)}`);
   }
 
   async listLibraries(): Promise<LibrariesResponse> {
-    return this.requestJson<LibrariesResponse>('GET', '/admin/v1/libraries');
+    return this.http.requestJson<LibrariesResponse>('GET', '/admin/v1/libraries');
   }
 
   async createLibrary(req: CreateLibraryRequest): Promise<LibrarySummary> {
-    return this.requestJson<LibrarySummary>('POST', '/admin/v1/libraries', {
+    return this.http.requestJson<LibrarySummary>('POST', '/admin/v1/libraries', {
       name: req.name.trim(),
       kind: req.kind,
       storage_uri: req.storage_uri.trim(),
@@ -500,7 +457,7 @@ export class AdminClient {
     if (req.default_ordering_scheme) {
       payload.default_ordering_scheme = req.default_ordering_scheme;
     }
-    return this.requestJson<LibrarySummary>(
+    return this.http.requestJson<LibrarySummary>(
       'PATCH',
       `/admin/v1/libraries/${encodeId(libraryId)}`,
       payload,
@@ -508,7 +465,7 @@ export class AdminClient {
   }
 
   async deleteLibrary(libraryId: number): Promise<void> {
-    await this.requestEmpty('DELETE', `/admin/v1/libraries/${encodeId(libraryId)}`);
+    await this.http.requestVoid('DELETE', `/admin/v1/libraries/${encodeId(libraryId)}`);
   }
 
   async enqueueLibraryScan(
@@ -519,11 +476,11 @@ export class AdminClient {
     if (req.force !== undefined) {
       payload.force = req.force;
     }
-    const trimmedPrefix = req.prefix?.trim();
+    const trimmedPrefix = trimNonEmpty(req.prefix);
     if (trimmedPrefix) {
       payload.prefix = trimmedPrefix;
     }
-    return this.requestJson<ScanLibraryResponse>(
+    return this.http.requestJson<ScanLibraryResponse>(
       'POST',
       `/admin/v1/libraries/${encodeId(libraryId)}/scan`,
       payload,
@@ -539,33 +496,28 @@ export class AdminClient {
 
   async listJobs(opts: number | ListJobsOptions = 50): Promise<JobsResponse> {
     const normalized: ListJobsOptions = typeof opts === 'number' ? { limit: opts } : opts;
-    const rawLimit = normalized.limit ?? 50;
-    const safeLimit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.floor(rawLimit) : 50;
-    const params = new URLSearchParams({ limit: String(safeLimit) });
-    if (normalized.state) {
-      params.set('state', normalized.state);
-    }
-    const trimmedKind = normalized.kind?.trim();
-    if (trimmedKind) {
-      params.set('kind', trimmedKind);
-    }
-    return this.requestJson<JobsResponse>('GET', `/admin/v1/jobs?${params.toString()}`);
+    const path = buildPathWithQuery('/admin/v1/jobs', {
+      limit: positiveInt(normalized.limit) ?? 50,
+      state: normalized.state,
+      kind: trimNonEmpty(normalized.kind),
+    });
+    return this.http.requestJson<JobsResponse>('GET', path);
   }
 
   async listActivePlayback(): Promise<ActivePlaybackResponse> {
-    return this.requestJson<ActivePlaybackResponse>('GET', '/admin/v1/playback/active');
+    return this.http.requestJson<ActivePlaybackResponse>('GET', '/admin/v1/playback/active');
   }
 
   async getPlaybackDiagnostics(limit = 50): Promise<PlaybackDiagnosticsResponse> {
-    const safeLimit = Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 50;
-    return this.requestJson<PlaybackDiagnosticsResponse>(
+    const safeLimit = positiveInt(limit) ?? 50;
+    return this.http.requestJson<PlaybackDiagnosticsResponse>(
       'GET',
       `/admin/v1/playback/diagnostics?limit=${safeLimit}`,
     );
   }
 
   async stopActiveStream(sessionId: number): Promise<void> {
-    await this.requestEmpty('POST', `/admin/v1/playback/active/${encodeId(sessionId)}/stop`);
+    await this.http.requestVoid('POST', `/admin/v1/playback/active/${encodeId(sessionId)}/stop`);
   }
 
   async searchCatalog(
@@ -573,21 +525,22 @@ export class AdminClient {
     opts: { limit?: number; kinds?: CanonicalKind[] } = {},
   ): Promise<CatalogSearchResponse> {
     const params = new URLSearchParams({ q: query.trim() });
-    if (opts.limit !== undefined && Number.isFinite(opts.limit) && opts.limit > 0) {
-      params.set('limit', String(Math.floor(opts.limit)));
+    const limit = positiveInt(opts.limit);
+    if (limit !== undefined) {
+      params.set('limit', String(limit));
     }
     if (opts.kinds && opts.kinds.length > 0) {
       params.set('kinds', opts.kinds.join(','));
     }
-    return this.requestJson<CatalogSearchResponse>('GET', `/api/v1/search?${params.toString()}`);
+    return this.http.requestJson<CatalogSearchResponse>('GET', `/api/v1/search?${params.toString()}`);
   }
 
   async getCatalogItem(itemId: number): Promise<CatalogItemDetail> {
-    return this.requestJson<CatalogItemDetail>('GET', `/api/v1/items/${encodeId(itemId)}`);
+    return this.http.requestJson<CatalogItemDetail>('GET', `/api/v1/items/${encodeId(itemId)}`);
   }
 
   async getItemMetadata(itemId: number): Promise<MetadataDocument> {
-    return this.requestJson<MetadataDocument>(
+    return this.http.requestJson<MetadataDocument>(
       'GET',
       `/admin/v1/items/${encodeId(itemId)}/metadata`,
     );
@@ -597,7 +550,7 @@ export class AdminClient {
     itemId: number,
     req: UpdateMetadataRequest,
   ): Promise<MetadataDocument> {
-    return this.requestJson<MetadataDocument>(
+    return this.http.requestJson<MetadataDocument>(
       'PUT',
       `/admin/v1/items/${encodeId(itemId)}/metadata`,
       req,
@@ -613,21 +566,22 @@ export class AdminClient {
       format === 'emby_nfo'
         ? 'application/xml; charset=utf-8'
         : 'application/json; charset=utf-8';
-    const resp = await this.rawFetch(
+    const resp = await this.http.requestRaw(
       'POST',
       `/admin/v1/items/${encodeId(itemId)}/metadata/import?format=${encodeURIComponent(format)}`,
-      {
-        Accept: 'application/json',
-        'Content-Type': contentType,
-      },
       payload,
-      true,
+      {
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': contentType,
+        },
+      },
     );
     return (await resp.json()) as MetadataDocument;
   }
 
   async listMetadataProviders(): Promise<MetadataProvidersResponse> {
-    return this.requestJson<MetadataProvidersResponse>('GET', '/admin/v1/metadata/providers');
+    return this.http.requestJson<MetadataProvidersResponse>('GET', '/admin/v1/metadata/providers');
   }
 
   async searchMetadataCandidates(
@@ -639,29 +593,18 @@ export class AdminClient {
       language?: string;
     } = {},
   ): Promise<MetadataSearchResponse> {
-    const trimmed = query.trim();
+    const trimmed = trimNonEmpty(query);
     if (!trimmed) {
       throw new AdminApiError(400, 'invalid_request', 'Search query is required.');
     }
-    const params = new URLSearchParams({ q: trimmed });
-    if (opts.kind) {
-      params.set('kind', opts.kind);
-    }
-    if (opts.year !== undefined && Number.isFinite(opts.year) && opts.year > 0) {
-      params.set('year', String(Math.floor(opts.year)));
-    }
-    const trimmedProvider = opts.provider?.trim();
-    if (trimmedProvider) {
-      params.set('provider', trimmedProvider);
-    }
-    const trimmedLang = opts.language?.trim();
-    if (trimmedLang) {
-      params.set('language', trimmedLang);
-    }
-    return this.requestJson<MetadataSearchResponse>(
-      'GET',
-      `/admin/v1/metadata/search?${params.toString()}`,
-    );
+    const path = buildPathWithQuery('/admin/v1/metadata/search', {
+      q: trimmed,
+      kind: opts.kind,
+      year: positiveInt(opts.year),
+      provider: trimNonEmpty(opts.provider),
+      language: trimNonEmpty(opts.language),
+    });
+    return this.http.requestJson<MetadataSearchResponse>('GET', path);
   }
 
   async scrapeItemMetadata(
@@ -680,7 +623,7 @@ export class AdminClient {
     if (req.unlock_all !== undefined) {
       payload.unlock_all = req.unlock_all;
     }
-    return this.requestJson<MetadataDocument>(
+    return this.http.requestJson<MetadataDocument>(
       'POST',
       `/admin/v1/items/${encodeId(itemId)}/metadata/scrape`,
       payload,
@@ -706,7 +649,7 @@ export class AdminClient {
     if (req.unlock_all) {
       payload.unlock_all = true;
     }
-    return this.requestJson<MetadataDocument>(
+    return this.http.requestJson<MetadataDocument>(
       'POST',
       `/admin/v1/items/${encodeId(itemId)}/metadata/unlock`,
       payload,
@@ -720,23 +663,23 @@ export class AdminClient {
     contentType?: string,
   ): Promise<MetadataDocument> {
     const cleanSlot = slot.trim().toLowerCase() as ArtworkSlot;
-    const headers: Record<string, string> = {
-      Accept: 'application/json',
-      'Content-Type': contentType || file.type || 'application/octet-stream',
-    };
-    const resp = await this.rawFetch(
+    const resp = await this.http.requestRaw(
       'POST',
       `/admin/v1/items/${encodeId(itemId)}/artwork/${encodeURIComponent(cleanSlot)}`,
-      headers,
       file,
-      true,
+      {
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': contentType || file.type || 'application/octet-stream',
+        },
+      },
     );
     return (await resp.json()) as MetadataDocument;
   }
 
   async deleteItemArtwork(itemId: number, slot: ArtworkSlot): Promise<MetadataDocument> {
     const cleanSlot = slot.trim().toLowerCase() as ArtworkSlot;
-    return this.requestJson<MetadataDocument>(
+    return this.http.requestJson<MetadataDocument>(
       'DELETE',
       `/admin/v1/items/${encodeId(itemId)}/artwork/${encodeURIComponent(cleanSlot)}`,
     );
@@ -754,14 +697,14 @@ export class AdminClient {
     for (const sourceId of req.source_item_ids) {
       encodeId(sourceId);
     }
-    return this.requestJson<MergeItemsResponse>('POST', '/admin/v1/items/merge', {
+    return this.http.requestJson<MergeItemsResponse>('POST', '/admin/v1/items/merge', {
       target_item_id: req.target_item_id,
       source_item_ids: req.source_item_ids,
     });
   }
 
   async updateEdition(itemId: number, change: EditionUpdate): Promise<EditionState> {
-    return this.requestJson('PUT', `/admin/v1/items/${encodeId(itemId)}/edition`, change);
+    return this.http.requestJson('PUT', `/admin/v1/items/${encodeId(itemId)}/edition`, change);
   }
 
   async splitVersion(itemId: number, req: SplitVersionRequest): Promise<SplitVersionResponse> {
@@ -770,11 +713,11 @@ export class AdminClient {
     const payload: SplitVersionRequest = {
       version_id: req.version_id,
     };
-    const trimmedTitle = req.title?.trim();
+    const trimmedTitle = trimNonEmpty(req.title);
     if (trimmedTitle) {
       payload.title = trimmedTitle;
     }
-    return this.requestJson<SplitVersionResponse>(
+    return this.http.requestJson<SplitVersionResponse>(
       'POST',
       `/admin/v1/items/${encodedItemId}/split`,
       payload,
@@ -785,57 +728,34 @@ export class AdminClient {
     payload: WebhookIngestRequest,
     webhookToken?: string,
   ): Promise<WebhookIngestResponse> {
-    const trimmedToken = webhookToken?.trim();
-    const headers: Record<string, string> = {
-      Accept: 'application/json',
-      'Content-Type': 'application/json',
-    };
-    if (trimmedToken) {
-      headers['X-Webhook-Token'] = trimmedToken;
-    }
-    const resp = await this.rawFetch(
+    const trimmedToken = trimNonEmpty(webhookToken);
+    return this.http.requestJson<WebhookIngestResponse>(
       'POST',
       '/admin/v1/webhooks/ingest',
-      headers,
-      JSON.stringify(payload),
-      !trimmedToken,
+      payload,
+      {
+        anonymous: Boolean(trimmedToken),
+        headers: trimmedToken ? { 'X-Webhook-Token': trimmedToken } : undefined,
+      },
     );
-    return (await resp.json()) as WebhookIngestResponse;
   }
 
   async getMediaDiagnostics(
     opts: GetMediaDiagnosticsOptions = {},
   ): Promise<MediaDiagnosticsReport> {
-    const params = new URLSearchParams();
-    if (opts.libraryId !== undefined) {
-      params.set('library_id', encodeId(opts.libraryId));
-    }
-    if (opts.category) {
-      params.set('category', opts.category);
-    }
-    const trimmedKind = opts.kind?.trim();
-    if (trimmedKind) {
-      params.set('kind', trimmedKind);
-    }
-    const trimmedQ = opts.q?.trim();
-    if (trimmedQ) {
-      params.set('q', trimmedQ);
-    }
-    if (opts.limit !== undefined && Number.isFinite(opts.limit) && opts.limit > 0) {
-      params.set('limit', String(Math.floor(opts.limit)));
-    }
-    if (opts.offset !== undefined && Number.isFinite(opts.offset) && opts.offset >= 0) {
-      params.set('offset', String(Math.floor(opts.offset)));
-    }
-    const qs = params.toString();
-    return this.requestJson<MediaDiagnosticsReport>(
-      'GET',
-      qs ? `/admin/v1/diagnostics/media?${qs}` : '/admin/v1/diagnostics/media',
-    );
+    const path = buildPathWithQuery('/admin/v1/diagnostics/media', {
+      library_id: opts.libraryId !== undefined ? encodeId(opts.libraryId) : undefined,
+      category: opts.category,
+      kind: trimNonEmpty(opts.kind),
+      q: trimNonEmpty(opts.q),
+      limit: positiveInt(opts.limit),
+      offset: nonNegativeInt(opts.offset),
+    });
+    return this.http.requestJson<MediaDiagnosticsReport>('GET', path);
   }
 
   async reprobeAsset(assetId: number): Promise<ReprobeAssetResponse> {
-    return this.requestJson<ReprobeAssetResponse>(
+    return this.http.requestJson<ReprobeAssetResponse>(
       'POST',
       `/admin/v1/assets/${encodeId(assetId)}/reprobe`,
     );
@@ -849,10 +769,11 @@ export class AdminClient {
     if (opts.scope) {
       payload.scope = opts.scope;
     }
-    if (opts.limit !== undefined && Number.isFinite(opts.limit) && opts.limit > 0) {
-      payload.limit = Math.floor(opts.limit);
+    const limit = positiveInt(opts.limit);
+    if (limit !== undefined) {
+      payload.limit = limit;
     }
-    return this.requestJson<ReprobeLibraryResponse>(
+    return this.http.requestJson<ReprobeLibraryResponse>(
       'POST',
       `/admin/v1/libraries/${encodeId(libraryId)}/reprobe`,
       payload,
@@ -860,126 +781,35 @@ export class AdminClient {
   }
 
   async rescrapeItem(itemId: number): Promise<RescrapeItemResponse> {
-    return this.requestJson<RescrapeItemResponse>(
+    return this.http.requestJson<RescrapeItemResponse>(
       'POST',
       `/admin/v1/items/${encodeId(itemId)}/rescrape`,
     );
   }
 
   async reimportItemSidecars(itemId: number): Promise<ReimportSidecarsResponse> {
-    return this.requestJson<ReimportSidecarsResponse>(
+    return this.http.requestJson<ReimportSidecarsResponse>(
       'POST',
       `/admin/v1/items/${encodeId(itemId)}/reimport-sidecars`,
     );
   }
 
   async getMetrics(): Promise<string> {
-    const resp = await this.rawFetch(
-      'GET',
-      '/admin/v1/metrics',
-      { Accept: 'application/openmetrics-text; version=1.0.0, text/plain' },
-      undefined,
-      true,
-    );
-    return resp.text();
-  }
-
-  private async requestJson<T>(
-    method: string,
-    path: string,
-    body?: unknown,
-    requireAuth = true,
-  ): Promise<T> {
-    const headers: Record<string, string> = { Accept: 'application/json' };
-    let serialized: string | undefined;
-    if (body !== undefined) {
-      headers['Content-Type'] = 'application/json';
-      serialized = JSON.stringify(body);
-    }
-    const resp = await this.rawFetch(method, path, headers, serialized, requireAuth);
-    if (resp.status === 204) {
-      return undefined as T;
-    }
-    return (await resp.json()) as T;
-  }
-
-  private async requestEmpty(
-    method: string,
-    path: string,
-    requireAuth = true,
-  ): Promise<void> {
-    await this.rawFetch(method, path, { Accept: 'application/json' }, undefined, requireAuth);
-  }
-
-  private async requestEmptyWithBody(
-    method: string,
-    path: string,
-    body: unknown,
-    requireAuth = true,
-  ): Promise<void> {
-    await this.rawFetch(
-      method,
-      path,
-      {
-        Accept: 'application/json',
-        'Content-Type': 'application/json',
-      },
-      JSON.stringify(body),
-      requireAuth,
-    );
-  }
-
-  private async rawFetch(
-    method: string,
-    path: string,
-    headers: Record<string, string>,
-    body: BodyInit | undefined,
-    requireAuth: boolean,
-  ): Promise<Response> {
-    const finalHeaders: Record<string, string> = { ...headers };
-    if (requireAuth && this.bearerCredential) {
-      finalHeaders.Authorization = `Bearer ${this.bearerCredential}`;
-    }
-    const resp = await this.fetchImpl(`${this.baseUrl}${path}`, {
-      method,
-      headers: finalHeaders,
-      body,
+    return this.http.requestText('GET', '/admin/v1/metrics', {
+      headers: { Accept: 'application/openmetrics-text; version=1.0.0, text/plain' },
     });
-    if (!resp.ok) {
-      throw await parseApiError(resp);
-    }
-    return resp;
   }
 }
 
 function encodeId(id: number): string {
   if (!Number.isSafeInteger(id) || id <= 0) {
-    throw new AdminApiError(400, 'invalid_request', `Expected a positive integer ID, got ${String(id)}`);
+    throw new AdminApiError(
+      400,
+      'invalid_request',
+      `Expected a positive integer ID, got ${String(id)}`,
+    );
   }
   return String(id);
-}
-
-async function parseApiError(resp: Response): Promise<AdminApiError> {
-  const raw = await resp.text();
-  if (raw) {
-    try {
-      const parsed = JSON.parse(raw) as Partial<ErrorEnvelope>;
-      if (parsed.error && (parsed.error.message || parsed.error.code)) {
-        return new AdminApiError(
-          resp.status,
-          parsed.error.code ?? `http_${resp.status}`,
-          parsed.error.message ?? `HTTP ${resp.status}`,
-        );
-      }
-    } catch {
-      // Fall through to raw text body.
-    }
-  }
-  return new AdminApiError(
-    resp.status,
-    `http_${resp.status}`,
-    raw.trim() || `Request failed with HTTP ${resp.status}`,
-  );
 }
 
 export function formatDurationMs(ms: number): string {
@@ -1032,7 +862,10 @@ export function parseOpenMetrics(text: string): OpenMetricSample[] {
     if (!line || line.startsWith('#')) {
       continue;
     }
-    const match = /^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{([^}]*)\})?\s+([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)$/.exec(line);
+    const match =
+      /^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{([^}]*)\})?\s+([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)$/.exec(
+        line,
+      );
     if (!match) {
       continue;
     }
@@ -1093,7 +926,11 @@ export function evaluateHealthAlerts(
     });
   }
 
-  if (byName.has('goby_jobs_failed') || byName.has('goby_jobs_queued') || byName.has('goby_jobs_running')) {
+  if (
+    byName.has('goby_jobs_failed') ||
+    byName.has('goby_jobs_queued') ||
+    byName.has('goby_jobs_running')
+  ) {
     const failed = byName.get('goby_jobs_failed') ?? 0;
     const queued = byName.get('goby_jobs_queued') ?? 0;
     const running = byName.get('goby_jobs_running') ?? 0;

@@ -1,0 +1,312 @@
+// Shared protocol-neutral HTTP transport for Goby web frontends.
+// Keeps bearer credentials strictly in volatile memory (never browser storage).
+
+export type FetchFn = (input: string, init?: RequestInit) => Promise<Response>;
+
+export type ErrorFactory = (status: number, code: string, message: string) => ApiError;
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code: string;
+
+  constructor(status: number, code: string, message: string, name = 'ApiError') {
+    super(message);
+    this.name = name;
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export interface HttpClientConfig {
+  baseUrl?: string;
+  fetchImpl?: FetchFn;
+  onUnauthorized?: () => void;
+  createError?: ErrorFactory;
+  credentials?: RequestCredentials;
+  cache?: RequestCache;
+}
+
+export interface HttpRequestOptions {
+  signal?: AbortSignal;
+  anonymous?: boolean;
+  headers?: Record<string, string>;
+  keepalive?: boolean;
+}
+
+export type QueryParamValue =
+  | string
+  | number
+  | boolean
+  | readonly (string | number)[]
+  | null
+  | undefined;
+
+interface ErrorEnvelopeLike {
+  error?: {
+    code?: string;
+    message?: string;
+  };
+}
+
+const defaultErrorFactory: ErrorFactory = (status, code, message) =>
+  new ApiError(status, code, message);
+
+export async function parseErrorResponse(
+  resp: Response,
+  createError: ErrorFactory = defaultErrorFactory,
+): Promise<ApiError> {
+  let raw = '';
+  try {
+    raw = await resp.text();
+  } catch {
+    // Keep HTTP status fallback when response body cannot be read.
+  }
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw) as ErrorEnvelopeLike;
+      if (parsed?.error && (parsed.error.message || parsed.error.code)) {
+        return createError(
+          resp.status,
+          parsed.error.code ?? `http_${resp.status}`,
+          parsed.error.message ?? `HTTP ${resp.status}`,
+        );
+      }
+    } catch {
+      // Fall through to raw text body when error payload is non-JSON.
+    }
+  }
+  return createError(
+    resp.status,
+    `http_${resp.status}`,
+    raw.trim() || `Request failed with HTTP ${resp.status}`,
+  );
+}
+
+export function trimNonEmpty(value?: string): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+export function positiveInt(value?: number): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+    return undefined;
+  }
+  return Math.floor(value);
+}
+
+export function nonNegativeInt(value?: number): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+    return undefined;
+  }
+  return Math.floor(value);
+}
+
+export function buildPathWithQuery(
+  path: string,
+  query: Record<string, QueryParamValue>,
+): string {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(query)) {
+    if (value === undefined || value === null) continue;
+    if (Array.isArray(value)) {
+      const parts: string[] = [];
+      for (const item of value) {
+        if (typeof item === 'string') {
+          const trimmed = item.trim();
+          if (trimmed) parts.push(trimmed);
+        } else if (typeof item === 'number' && Number.isFinite(item)) {
+          parts.push(String(item));
+        }
+      }
+      if (parts.length > 0) {
+        params.set(key, parts.join(','));
+      }
+    } else if (typeof value === 'boolean') {
+      params.set(key, String(value));
+    } else if (typeof value === 'number') {
+      if (Number.isFinite(value)) {
+        params.set(key, String(value));
+      }
+    } else if (typeof value === 'string' && value.length > 0) {
+      params.set(key, value);
+    }
+  }
+  const qs = params.toString();
+  return qs ? `${path}?${qs}` : path;
+}
+
+export class HttpClient {
+  private readonly baseUrl: string;
+  private readonly fetchImpl?: FetchFn;
+  private readonly createError: ErrorFactory;
+  private readonly credentials?: RequestCredentials;
+  private readonly cache?: RequestCache;
+  private bearerToken: string | null = null;
+  private onUnauthorized?: () => void;
+
+  constructor(config: HttpClientConfig = {}) {
+    this.baseUrl = (config.baseUrl ?? '').replace(/\/+$/, '');
+    this.fetchImpl = config.fetchImpl;
+    this.onUnauthorized = config.onUnauthorized;
+    this.createError = config.createError ?? defaultErrorFactory;
+    this.credentials = config.credentials;
+    this.cache = config.cache;
+  }
+
+  getBaseUrl(): string {
+    return this.baseUrl;
+  }
+
+  getToken(): string | null {
+    return this.bearerToken;
+  }
+
+  hasToken(): boolean {
+    return this.bearerToken !== null && this.bearerToken.length > 0;
+  }
+
+  setToken(token: string | null): void {
+    this.bearerToken = token && token.trim().length > 0 ? token.trim() : null;
+  }
+
+  setUnauthorizedHandler(handler: (() => void) | undefined): void {
+    this.onUnauthorized = handler;
+  }
+
+  buildEventsUrl(locationOrigin?: string): string | null {
+    if (!this.bearerToken) {
+      return null;
+    }
+    const origin =
+      this.baseUrl ||
+      locationOrigin ||
+      (typeof location !== 'undefined' && location.origin ? location.origin : '');
+    if (!origin) {
+      return null;
+    }
+    const httpOrigin = origin.replace(/\/+$/, '');
+    return `${httpOrigin}/api/v1/events?access_token=${encodeURIComponent(this.bearerToken)}`;
+  }
+
+  async requestRaw(
+    method: string,
+    path: string,
+    body?: BodyInit,
+    options: HttpRequestOptions = {},
+  ): Promise<Response> {
+    const headers: Record<string, string> = { ...options.headers };
+    if (!options.anonymous && this.bearerToken) {
+      headers.Authorization = `Bearer ${this.bearerToken}`;
+    }
+
+    const init: RequestInit = {
+      method,
+      headers,
+      body,
+    };
+    if (options.signal !== undefined) init.signal = options.signal;
+    if (options.keepalive !== undefined) init.keepalive = options.keepalive;
+    if (this.credentials !== undefined) init.credentials = this.credentials;
+    if (this.cache !== undefined) init.cache = this.cache;
+
+    const doFetch: FetchFn = this.fetchImpl ?? ((input, reqInit) => globalThis.fetch(input, reqInit));
+    const resp = await doFetch(`${this.baseUrl}${path}`, init);
+    if (!resp.ok) {
+      const error = await parseErrorResponse(resp, this.createError);
+      if (resp.status === 401 && !options.anonymous) {
+        this.onUnauthorized?.();
+      }
+      throw error;
+    }
+    return resp;
+  }
+
+  async requestJson<T>(
+    method: string,
+    path: string,
+    body?: unknown,
+    options: HttpRequestOptions = {},
+  ): Promise<T> {
+    const headers: Record<string, string> = {
+      Accept: 'application/json',
+      ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      ...options.headers,
+    };
+    const serialized = body !== undefined ? JSON.stringify(body) : undefined;
+    const resp = await this.requestRaw(method, path, serialized, {
+      ...options,
+      headers,
+    });
+    if (resp.status === 204) {
+      return undefined as T;
+    }
+    return (await resp.json()) as T;
+  }
+
+  async requestVoid(
+    method: string,
+    path: string,
+    body?: unknown,
+    options: HttpRequestOptions = {},
+  ): Promise<void> {
+    const headers: Record<string, string> = {
+      Accept: 'application/json',
+      ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      ...options.headers,
+    };
+    const serialized = body !== undefined ? JSON.stringify(body) : undefined;
+    await this.requestRaw(method, path, serialized, {
+      ...options,
+      headers,
+    });
+  }
+
+  async requestText(
+    method: string,
+    path: string,
+    options: HttpRequestOptions = {},
+  ): Promise<string> {
+    const resp = await this.requestRaw(method, path, undefined, options);
+    return resp.text();
+  }
+
+  async requestBlob(
+    method: string,
+    path: string,
+    options: HttpRequestOptions = {},
+  ): Promise<Blob> {
+    const resp = await this.requestRaw(method, path, undefined, options);
+    return resp.blob();
+  }
+
+  sendJsonKeepalive(
+    path: string,
+    body: unknown,
+    options: Omit<HttpRequestOptions, 'keepalive'> = {},
+  ): void {
+    if (!options.anonymous && !this.bearerToken) {
+      return;
+    }
+    const headers: Record<string, string> = {
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+      ...options.headers,
+    };
+    if (!options.anonymous && this.bearerToken) {
+      headers.Authorization = `Bearer ${this.bearerToken}`;
+    }
+    try {
+      const doFetch: FetchFn =
+        this.fetchImpl ?? ((input, reqInit) => globalThis.fetch(input, reqInit));
+      void doFetch(`${this.baseUrl}${path}`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+        keepalive: true,
+      }).catch(() => undefined);
+    } catch {
+      // Ignore best-effort unload errors.
+    }
+  }
+}
