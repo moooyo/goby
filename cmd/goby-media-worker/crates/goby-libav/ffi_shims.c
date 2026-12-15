@@ -13,22 +13,10 @@
 
 int goby_averror_eagain(void)  { return AVERROR(EAGAIN); }
 int goby_averror_enomem(void)  { return AVERROR(ENOMEM); }
-int goby_averror_epipe(void)   { return AVERROR(EPIPE); }
 int goby_averror_eof(void)     { return AVERROR_EOF; }
 int goby_averror_exit(void)    { return AVERROR_EXIT; }
 int goby_averror_unknown(void) { return AVERROR_UNKNOWN; }
 int64_t goby_av_nopts_value(void) { return AV_NOPTS_VALUE; }
-uint32_t goby_mktag_hvc1(void) { return MKTAG('h', 'v', 'c', '1'); }
-
-AVIOContext *goby_avio_alloc_write_ctx(uint8_t *buf, int buf_size, void *opaque,
-                                       int (*write_cb)(void *, const uint8_t *, int)) {
-#if LIBAVFORMAT_VERSION_MAJOR >= 61
-    return avio_alloc_context(buf, buf_size, 1, opaque, NULL, write_cb, NULL);
-#else
-    return avio_alloc_context(buf, buf_size, 1, opaque, NULL,
-                              (int (*)(void *, uint8_t *, int))write_cb, NULL);
-#endif
-}
 
 enum AVSampleFormat goby_pick_audio_sample_fmt(const AVCodecContext *ctx, const AVCodec *enc) {
 #if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(61, 13, 0)

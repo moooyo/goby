@@ -16,7 +16,6 @@ use goby_video::{probe_hardware_matrix, run_window_cmaf, warmup_gpu_caches, Pers
 enum WorkerProfile {
     Gpu,
     Cpu,
-    Font,
 }
 
 struct GpuHandler {
@@ -250,48 +249,6 @@ impl HelperHandler for CpuHandler {
     }
 }
 
-struct FontHandler;
-
-impl HelperHandler for FontHandler {
-    fn execute(
-        &mut self,
-        kind: &str,
-        spec: serde_json::Value,
-        in_file: Option<File>,
-        out_file: Option<File>,
-        _arena_file: Option<File>,
-        cancel: &Arc<CancelState>,
-    ) -> (String, JobResult, Option<serde_json::Value>) {
-        if kind != "subset_font" {
-            return (
-                String::new(),
-                JobResult::error("unsupported", true, format!("unsupported job kind '{}' for font profile", kind)),
-                None,
-            );
-        }
-        let spec = match parse_subset_font_spec(spec) {
-            Ok(s) => s,
-            Err(e) => {
-                return (
-                    String::new(),
-                    JobResult::error("invalid_request", true, format!("malformed subset_font spec JSON: {}", e)),
-                    None,
-                );
-            }
-        };
-        let Some(out_file) = out_file else {
-            return (
-                spec.job_id,
-                JobResult::error("invalid_request", true, "subset_font job requires an attached 'out' fd"),
-                None,
-            );
-        };
-        let jid = spec.job_id.clone();
-        let (r, val) = run_subset_font(&spec, in_file, out_file, cancel);
-        (jid, r, val)
-    }
-}
-
 fn parse_args() -> (WorkerProfile, Option<ExitCode>) {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut profile = WorkerProfile::Gpu;
@@ -307,7 +264,6 @@ fn parse_args() -> (WorkerProfile, Option<ExitCode>) {
                 i += 1;
                 profile = match args[i].as_str() {
                     "cpu" => WorkerProfile::Cpu,
-                    "font" => WorkerProfile::Font,
                     _ => WorkerProfile::Gpu,
                 };
             }
@@ -365,20 +321,6 @@ fn main() -> ExitCode {
     }
 
     match profile {
-        WorkerProfile::Font => {
-            // Font profile skips both GPU and libav initialization completely.
-            run_helper_main("goby-media-worker:font", |_hello| {
-                let ready = ReadyInfo {
-                    hw_backend: "software".to_string(),
-                    hw_device: String::new(),
-                    hw_context_warm: false,
-                    libav_version: "none (font-only)".to_string(),
-                    supported_jobs: vec!["subset_font".to_string()],
-                    max_concurrent_jobs: 1,
-                };
-                (FontHandler, ready)
-            })
-        }
         WorkerProfile::Cpu => {
             // CPU profile skips GPU initialization completely (zero VRAM footprint).
             set_log_level_warning();

@@ -3,9 +3,10 @@ use std::ptr;
 
 use goby_helper_wire::{CancelState, JobResult, JobStartPayload};
 use goby_libav::{
-    av_err_eagain, av_err_eof, av_err_exit, av_err_string, av_inv_q, av_nopts, ffi, mktag_hvc1,
+    av_err_eagain, av_err_eof, av_err_exit, av_err_string, av_err_unknown, av_inv_q, av_nopts, ffi,
     rational, to_cstring, AvBufferRef, AvCodecCtx, AvDict, AvPacket,
 };
+use goby_mediaframe::{CmafFileOutput, Codec, SampleInput, TrackConfig, VideoColorInfo, NOPTS};
 use goby_placebo::{
     validate_output_pool_sw_format, AssOverlayRenderer, GpuBitmapOverlayCache, OutputPoolKey,
     OutputPoolKind, PipelineMode, PlaceboPreset, RenderRequest,
@@ -65,43 +66,35 @@ pub fn resolve_clamped_framerate(
     rational(30, 1)
 }
 
-/// Copies static HDR10 mastering display (`mdcv`) and content light level (`clli`)
-/// side-data from the input stream `codecpar` (or decoded `first_frame` SEI fallback)
-/// onto the output stream `codecpar->coded_side_data` for `PreserveHDR` outputs.
-unsafe fn copy_hdr_static_side_data(
+fn scale_av_rational_u16(q: ffi::AVRational, scale: i64) -> u16 {
+    if q.den <= 0 || q.num <= 0 {
+        return 0;
+    }
+    let v = ((q.num as i128) * (scale as i128) + (q.den as i128) / 2) / (q.den as i128);
+    v.clamp(0, u16::MAX as i128) as u16
+}
+
+fn scale_av_rational_u32(q: ffi::AVRational, scale: i64) -> u32 {
+    if q.den <= 0 || q.num <= 0 {
+        return 0;
+    }
+    let v = ((q.num as i128) * (scale as i128) + (q.den as i128) / 2) / (q.den as i128);
+    v.clamp(0, u32::MAX as i128) as u32
+}
+
+/// Extracts static HDR10 mastering display (`mdcv`, 24 bytes) and content light
+/// level (`clli`, 4 bytes) ISO-BMFF payloads from the input stream `codecpar`
+/// (or decoded `first_frame` SEI fallback) for `PreserveHDR` CMAF init segments.
+unsafe fn extract_hdr_static_side_data(
     in_par: *const ffi::AVCodecParameters,
     first_frame: *const ffi::AVFrame,
-    out_par: *mut ffi::AVCodecParameters,
-) {
-    if out_par.is_null() {
-        return;
-    }
-    let pairs: &[(ffi::AVPacketSideDataType, ffi::AVFrameSideDataType)] = &[
-        (
-            ffi::AV_PKT_DATA_MASTERING_DISPLAY_METADATA,
-            ffi::AV_FRAME_DATA_MASTERING_DISPLAY_METADATA,
-        ),
-        (
-            ffi::AV_PKT_DATA_CONTENT_LIGHT_LEVEL,
-            ffi::AV_FRAME_DATA_CONTENT_LIGHT_LEVEL,
-        ),
-    ];
-
-    for &(pkt_sd_type, frame_sd_type) in pairs {
-        if !ffi::av_packet_side_data_get(
-            (*out_par).coded_side_data,
-            (*out_par).nb_coded_side_data,
-            pkt_sd_type,
-        )
-        .is_null()
-        {
-            continue;
-        }
-
-        let mut src_ptr: *const u8 = ptr::null();
-        let mut src_size: usize = 0;
-
-        if !in_par.is_null() && !(*in_par).coded_side_data.is_null() && (*in_par).nb_coded_side_data > 0
+) -> (Option<[u8; 24]>, Option<[u8; 4]>) {
+    let find_sd = |pkt_sd_type: ffi::AVPacketSideDataType,
+                   frame_sd_type: ffi::AVFrameSideDataType|
+     -> Option<(*const u8, usize)> {
+        if !in_par.is_null()
+            && !(*in_par).coded_side_data.is_null()
+            && (*in_par).nb_coded_side_data > 0
         {
             let in_sd = ffi::av_packet_side_data_get(
                 (*in_par).coded_side_data,
@@ -109,32 +102,71 @@ unsafe fn copy_hdr_static_side_data(
                 pkt_sd_type,
             );
             if !in_sd.is_null() && !(*in_sd).data.is_null() && ((*in_sd).size as usize) > 0 {
-                src_ptr = (*in_sd).data;
-                src_size = (*in_sd).size as usize;
+                return Some(((*in_sd).data, (*in_sd).size as usize));
             }
         }
-
-        if src_ptr.is_null() && !first_frame.is_null() {
+        if !first_frame.is_null() {
             let f_sd = ffi::av_frame_get_side_data(first_frame, frame_sd_type);
             if !f_sd.is_null() && !(*f_sd).data.is_null() && ((*f_sd).size as usize) > 0 {
-                src_ptr = (*f_sd).data;
-                src_size = (*f_sd).size as usize;
+                return Some(((*f_sd).data, (*f_sd).size as usize));
             }
         }
+        None
+    };
 
-        if !src_ptr.is_null() && src_size > 0 {
-            let dst = ffi::av_packet_side_data_new(
-                &mut (*out_par).coded_side_data,
-                &mut (*out_par).nb_coded_side_data,
-                pkt_sd_type,
-                src_size,
-                0,
-            );
-            if !dst.is_null() && !(*dst).data.is_null() {
-                ptr::copy_nonoverlapping(src_ptr, (*dst).data, src_size);
-            }
+    let mdcv = find_sd(
+        ffi::AV_PKT_DATA_MASTERING_DISPLAY_METADATA,
+        ffi::AV_FRAME_DATA_MASTERING_DISPLAY_METADATA,
+    )
+    .and_then(|(ptr, size)| {
+        if size < std::mem::size_of::<ffi::AVMasteringDisplayMetadata>() {
+            return None;
         }
-    }
+        let m = &*(ptr as *const ffi::AVMasteringDisplayMetadata);
+        if m.has_primaries == 0 || m.has_luminance == 0 {
+            return None;
+        }
+        // SMPTE ST 2086 / ISO-BMFF `mdcv` primary order is G (1), B (2), R (0).
+        let mut out = [0u8; 24];
+        let primaries_order = [1usize, 2, 0];
+        let mut off = 0usize;
+        for idx in primaries_order {
+            let x = scale_av_rational_u16(m.display_primaries[idx][0], 50_000);
+            let y = scale_av_rational_u16(m.display_primaries[idx][1], 50_000);
+            out[off..off + 2].copy_from_slice(&x.to_be_bytes());
+            out[off + 2..off + 4].copy_from_slice(&y.to_be_bytes());
+            off += 4;
+        }
+        let wx = scale_av_rational_u16(m.white_point[0], 50_000);
+        let wy = scale_av_rational_u16(m.white_point[1], 50_000);
+        out[12..14].copy_from_slice(&wx.to_be_bytes());
+        out[14..16].copy_from_slice(&wy.to_be_bytes());
+        let max_l = scale_av_rational_u32(m.max_luminance, 10_000);
+        let min_l = scale_av_rational_u32(m.min_luminance, 10_000);
+        out[16..20].copy_from_slice(&max_l.to_be_bytes());
+        out[20..24].copy_from_slice(&min_l.to_be_bytes());
+        Some(out)
+    });
+
+    let clli = find_sd(
+        ffi::AV_PKT_DATA_CONTENT_LIGHT_LEVEL,
+        ffi::AV_FRAME_DATA_CONTENT_LIGHT_LEVEL,
+    )
+    .and_then(|(ptr, size)| {
+        if size < std::mem::size_of::<ffi::AVContentLightMetadata>() {
+            return None;
+        }
+        let c = &*(ptr as *const ffi::AVContentLightMetadata);
+        if c.MaxCLL == 0 && c.MaxFALL == 0 {
+            return None;
+        }
+        let mut out = [0u8; 4];
+        out[0..2].copy_from_slice(&(c.MaxCLL.min(u16::MAX as u32) as u16).to_be_bytes());
+        out[2..4].copy_from_slice(&(c.MaxFALL.min(u16::MAX as u32) as u16).to_be_bytes());
+        Some(out)
+    });
+
+    (mdcv, clli)
 }
 
 pub fn resolve_video_encoder_name(codec: &str, encode_backend: &str) -> Option<&'static str> {
@@ -603,7 +635,10 @@ pub(super) struct VideoEncPipe<'a> {
     enc_origin_set: bool,
     enc_last_internal_pts: i64,
     pub(super) enc_drained: bool,
-    pub(super) out_stream: *mut ffi::AVStream,
+    out_track_idx: usize,
+    dst_bit_depth: u8,
+    hdr_mdcv: Option<[u8; 24]>,
+    hdr_clli: Option<[u8; 4]>,
     pub(super) initialized: bool,
     next_kf_rel_us: i64,
     last_enc_pts: i64,
@@ -639,7 +674,10 @@ impl<'a> VideoEncPipe<'a> {
             enc_origin_set: false,
             enc_last_internal_pts: 0,
             enc_drained: false,
-            out_stream: ptr::null_mut(),
+            out_track_idx: 0,
+            dst_bit_depth: 8,
+            hdr_mdcv: None,
+            hdr_clli: None,
             initialized: false,
             next_kf_rel_us: 0,
             last_enc_pts: av_nopts(),
@@ -653,12 +691,105 @@ impl<'a> VideoEncPipe<'a> {
         }
     }
 
+    pub(super) fn set_output_track(&mut self, track_idx: usize) {
+        self.out_track_idx = track_idx;
+    }
+
+    /// Builds a `goby_mediaframe::TrackConfig` from the open video encoder
+    /// context and extracted HDR metadata so `CmafFileOutput` can emit the
+    /// `ftyp`+`moov` init segment directly without `libavformat`.
+    pub(super) fn track_config(&self, vcodec: &str) -> Result<TrackConfig, JobResult> {
+        let ep = self
+            .enc_ctx
+            .as_ref()
+            .ok_or_else(|| {
+                JobResult::error("video_enc_init_failed", true, "video encoder not initialized")
+            })?
+            .as_ptr();
+        let codec = Codec::from_name(vcodec)
+            .or_else(|| unsafe {
+                match (*ep).codec_id {
+                    ffi::AV_CODEC_ID_H264 => Some(Codec::H264),
+                    ffi::AV_CODEC_ID_HEVC => Some(Codec::Hevc),
+                    ffi::AV_CODEC_ID_AV1 => Some(Codec::Av1),
+                    ffi::AV_CODEC_ID_VP9 => Some(Codec::Vp9),
+                    ffi::AV_CODEC_ID_MPEG4 => Some(Codec::Mpeg4),
+                    _ => None,
+                }
+            })
+            .ok_or_else(|| {
+                JobResult::error(
+                    "unsupported",
+                    true,
+                    format!("unsupported CMAF video codec '{}'", vcodec),
+                )
+            })?;
+
+        unsafe {
+            let w = (*ep).width.clamp(0, u16::MAX as i32) as u16;
+            let h = (*ep).height.clamp(0, u16::MAX as i32) as u16;
+            let tb = (*ep).time_base;
+            let timescale = if tb.num == 1 && tb.den > 0 {
+                tb.den as u32
+            } else {
+                90_000
+            };
+            let fr = (*ep).framerate;
+            let def_dur = if fr.num > 0 && fr.den > 0 {
+                ffi::av_rescale_q(1, av_inv_q(fr), rational(1, timescale as i32))
+                    .clamp(1, u32::MAX as i64) as u32
+            } else {
+                3_000
+            };
+            let sar = (*ep).sample_aspect_ratio;
+            let pixel_aspect = if sar.num > 0 && sar.den > 0 {
+                Some((sar.num as u32, sar.den as u32))
+            } else {
+                None
+            };
+            let pri = (*ep).color_primaries;
+            let trc = (*ep).color_trc;
+            let spc = (*ep).colorspace;
+            let rng = (*ep).color_range;
+            let color_info = if pri != ffi::AVCOL_PRI_UNSPECIFIED
+                || trc != ffi::AVCOL_TRC_UNSPECIFIED
+                || spc != ffi::AVCOL_SPC_UNSPECIFIED
+                || rng != ffi::AVCOL_RANGE_UNSPECIFIED
+            {
+                Some(VideoColorInfo {
+                    primaries: pri as u16,
+                    transfer: trc as u16,
+                    matrix: spc as u16,
+                    full_range: rng == ffi::AVCOL_RANGE_JPEG,
+                })
+            } else {
+                None
+            };
+            let extradata = if !(*ep).extradata.is_null() && (*ep).extradata_size > 0 {
+                std::slice::from_raw_parts((*ep).extradata, (*ep).extradata_size as usize).to_vec()
+            } else {
+                Vec::new()
+            };
+
+            let mut tc = TrackConfig::video(codec, w, h, timescale);
+            tc.default_sample_duration = def_dur;
+            tc.bit_depth = self.dst_bit_depth;
+            tc.pixel_aspect = pixel_aspect;
+            tc.color_info = color_info;
+            tc.mastering_display = self.hdr_mdcv;
+            tc.content_light_level = self.hdr_clli;
+            tc.avg_bitrate = (*ep).bit_rate.clamp(0, u32::MAX as i64) as u32;
+            tc.max_bitrate = (*ep).rc_max_rate.clamp(0, u32::MAX as i64) as u32;
+            tc.codec_config = extradata;
+            Ok(tc)
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn attach_cached_session(
         &mut self,
         job: &JobStartPayload,
         in_vstream: *mut ffi::AVStream,
-        out_stream: *mut ffi::AVStream,
         placebo: CachedPlaceboVideoState,
         mut enc_ctx: AvCodecCtx,
         dec_frames_epoch: u64,
@@ -744,7 +875,14 @@ impl<'a> VideoEncPipe<'a> {
         self.enc_origin_set = false;
         self.enc_last_internal_pts = self.enc_epoch_base;
         self.enc_drained = false;
-        self.out_stream = out_stream;
+        self.out_track_idx = 0;
+        self.dst_bit_depth = if job.target_bit_depth == 10 || should_preserve_hdr(job) {
+            10
+        } else {
+            8
+        };
+        self.hdr_mdcv = placebo.hdr_mdcv;
+        self.hdr_clli = placebo.hdr_clli;
         self.initialized = true;
         self.next_kf_rel_us = 0;
         self.last_enc_pts = nopts;
@@ -783,6 +921,8 @@ impl<'a> VideoEncPipe<'a> {
             output_key,
             dst_sar: self.placebo_dst_sar,
             ass: self.placebo_ass.take(),
+            hdr_mdcv: self.hdr_mdcv,
+            hdr_clli: self.hdr_clli,
         };
         self.placebo_bmp_cache.clear();
         self.cpu_pipe = None;
@@ -829,7 +969,6 @@ impl<'a> VideoEncPipe<'a> {
         job: &JobStartPayload,
         ifmt: *mut ffi::AVFormatContext,
         in_vstream: *mut ffi::AVStream,
-        ofmt: *mut ffi::AVFormatContext,
         first_frame: *const ffi::AVFrame,
         mut enc_name: &'static str,
         use_hw_encode: bool,
@@ -1105,9 +1244,7 @@ impl<'a> VideoEncPipe<'a> {
             };
             (*ctx).thread_count = if job.threads > 0 { job.threads } else { 2 };
             (*ctx).flags |= ffi::AV_CODEC_FLAG_CLOSED_GOP as c_int;
-            if ((*(*ofmt).oformat).flags & (ffi::AVFMT_GLOBALHEADER as c_int)) != 0 {
-                (*ctx).flags |= ffi::AV_CODEC_FLAG_GLOBAL_HEADER as c_int;
-            }
+            (*ctx).flags |= ffi::AV_CODEC_FLAG_GLOBAL_HEADER as c_int;
 
             let is_tonemapped_sdr = is_hdr_source(&job.source_hdr) && !preserve_hdr;
             if is_tonemapped_sdr {
@@ -1258,44 +1395,11 @@ impl<'a> VideoEncPipe<'a> {
             ));
         }
 
-        if self.out_stream.is_null() {
-            self.out_stream = unsafe { ffi::avformat_new_stream(ofmt, ptr::null()) };
-            if self.out_stream.is_null() {
-                return Err(JobResult::error(
-                    "oom",
-                    false,
-                    "failed to create output video stream",
-                ));
-            }
-        }
-
-        let par_err = unsafe {
-            ffi::avcodec_parameters_from_context((*self.out_stream).codecpar, enc_ctx.as_ptr())
+        let (hdr_mdcv, hdr_clli) = if preserve_hdr {
+            unsafe { extract_hdr_static_side_data((*in_vstream).codecpar, first_frame) }
+        } else {
+            (None, None)
         };
-        if par_err < 0 {
-            return Err(JobResult::error(
-                "video_enc_init_failed",
-                true,
-                "video parameters_from_context failed",
-            ));
-        }
-        unsafe {
-            (*self.out_stream).time_base = (*enc_ctx.as_ptr()).time_base;
-            if job.video_codec.eq_ignore_ascii_case("hevc")
-                || job.video_codec.eq_ignore_ascii_case("h265")
-            {
-                (*(*self.out_stream).codecpar).codec_tag = mktag_hvc1();
-            } else {
-                (*(*self.out_stream).codecpar).codec_tag = 0;
-            }
-            if preserve_hdr {
-                copy_hdr_static_side_data(
-                    (*in_vstream).codecpar,
-                    first_frame,
-                    (*self.out_stream).codecpar,
-                );
-            }
-        }
 
         self.enc_ctx = Some(enc_ctx);
         self.enc_name = enc_name;
@@ -1305,6 +1409,9 @@ impl<'a> VideoEncPipe<'a> {
         self.enc_origin_set = false;
         self.enc_last_internal_pts = 0;
         self.enc_drained = false;
+        self.dst_bit_depth = dst_depth as u8;
+        self.hdr_mdcv = hdr_mdcv;
+        self.hdr_clli = hdr_clli;
 
         self.initialized = true;
         Ok(())
@@ -1312,7 +1419,7 @@ impl<'a> VideoEncPipe<'a> {
 
     pub(super) fn drain_encoder(
         &mut self,
-        ofmt: *mut ffi::AVFormatContext,
+        cmaf: &mut CmafFileOutput,
         enc_pkt: *mut ffi::AVPacket,
         cancel: &CancelState,
     ) -> c_int {
@@ -1357,45 +1464,36 @@ impl<'a> VideoEncPipe<'a> {
                 }
             }
 
-            let pkt_us = unsafe {
+            let (pkt_dts, pkt_pts, pkt_dur, pkt_us, is_kf) = unsafe {
                 let enc_tb = (*enc_ptr).time_base;
-                let out_tb = (*self.out_stream).time_base;
-                ffi::av_packet_rescale_ts(enc_pkt, enc_tb, out_tb);
-                (*enc_pkt).stream_index = (*self.out_stream).index;
-                let pkt_ts = if (*enc_pkt).dts != nopts {
-                    (*enc_pkt).dts
-                } else {
-                    (*enc_pkt).pts
-                };
-                if pkt_ts != nopts {
-                    ffi::av_rescale_q(pkt_ts, out_tb, rational(1, 1_000_000))
+                let dts = (*enc_pkt).dts;
+                let pts = (*enc_pkt).pts;
+                let primary_ts = if dts != nopts { dts } else { pts };
+                let us = if primary_ts != nopts {
+                    ffi::av_rescale_q(primary_ts, enc_tb, rational(1, 1_000_000))
                 } else {
                     nopts
-                }
+                };
+                let kf = ((*enc_pkt).flags & (ffi::AV_PKT_FLAG_KEY as c_int)) != 0;
+                (dts, pts, (*enc_pkt).duration.max(0) as u32, us, kf)
             };
 
-            if self.chunk_ms > 0 && self.has_unflushed_video {
-                let is_kf = unsafe { ((*enc_pkt).flags & (ffi::AV_PKT_FLAG_KEY as c_int)) != 0 };
-                let hit_chunk = pkt_us != nopts
+            if self.has_unflushed_video {
+                let hit_chunk = self.chunk_ms > 0
+                    && pkt_us != nopts
                     && self.next_chunk_flush_us != nopts
                     && pkt_us >= self.next_chunk_flush_us;
                 if is_kf || hit_chunk {
-                    // 1. Drain av_interleaved_write_frame's interleaver queue into movenc.
-                    let ferr = unsafe { ffi::av_interleaved_write_frame(ofmt, ptr::null_mut()) };
-                    if ferr < 0 {
+                    let next_dts = if pkt_dts != nopts {
+                        Some(pkt_dts)
+                    } else if pkt_pts != nopts {
+                        Some(pkt_pts)
+                    } else {
+                        None
+                    };
+                    if cmaf.flush_fragment(next_dts).is_err() {
                         unsafe { ffi::av_packet_unref(enc_pkt) };
-                        return ferr;
-                    }
-                    // 2. Trigger movenc's frag_custom moof+mdat fragment flush immediately.
-                    let ferr2 = unsafe { ffi::av_write_frame(ofmt, ptr::null_mut()) };
-                    if ferr2 < 0 {
-                        unsafe { ffi::av_packet_unref(enc_pkt) };
-                        return ferr2;
-                    }
-                    unsafe {
-                        if !(*ofmt).pb.is_null() {
-                            ffi::avio_flush((*ofmt).pb);
-                        }
+                        return av_err_unknown();
                     }
                     self.has_unflushed_video = false;
                     self.first_chunk_flushed = true;
@@ -1403,25 +1501,37 @@ impl<'a> VideoEncPipe<'a> {
                 }
             }
 
-            let werr = unsafe {
-                let rc = ffi::av_interleaved_write_frame(ofmt, enc_pkt);
+            let push_res = unsafe {
+                let data = if !(*enc_pkt).data.is_null() && (*enc_pkt).size > 0 {
+                    std::slice::from_raw_parts((*enc_pkt).data, (*enc_pkt).size as usize)
+                } else {
+                    &[]
+                };
+                let res = cmaf.push_sample(
+                    self.out_track_idx,
+                    SampleInput {
+                        dts: if pkt_dts != nopts { pkt_dts } else { NOPTS },
+                        pts: if pkt_pts != nopts { pkt_pts } else { NOPTS },
+                        duration: pkt_dur,
+                        is_keyframe: is_kf,
+                        data,
+                    },
+                );
                 ffi::av_packet_unref(enc_pkt);
-                rc
+                res
             };
-            if werr < 0 {
-                return werr;
+            if push_res.is_err() {
+                return av_err_unknown();
             }
 
-            if self.chunk_ms > 0 {
-                self.has_unflushed_video = true;
-                if self.next_chunk_flush_us == nopts && pkt_us != nopts {
-                    let step_ms = if !self.first_chunk_flushed && self.first_chunk_ms > 0 {
-                        self.first_chunk_ms
-                    } else {
-                        self.chunk_ms
-                    };
-                    self.next_chunk_flush_us = pkt_us + step_ms * 1000;
-                }
+            self.has_unflushed_video = true;
+            if self.chunk_ms > 0 && self.next_chunk_flush_us == nopts && pkt_us != nopts {
+                let step_ms = if !self.first_chunk_flushed && self.first_chunk_ms > 0 {
+                    self.first_chunk_ms
+                } else {
+                    self.chunk_ms
+                };
+                self.next_chunk_flush_us = pkt_us + step_ms * 1000;
             }
         }
     }
@@ -1430,7 +1540,7 @@ impl<'a> VideoEncPipe<'a> {
     fn encode_and_mux_frame(
         &mut self,
         job: &JobStartPayload,
-        ofmt: *mut ffi::AVFormatContext,
+        cmaf: &mut CmafFileOutput,
         frame: *mut ffi::AVFrame,
         frame_tb: ffi::AVRational,
         enc_pkt: *mut ffi::AVPacket,
@@ -1524,14 +1634,14 @@ impl<'a> VideoEncPipe<'a> {
         }
         self.encoded_frames += 1;
 
-        self.drain_encoder(ofmt, enc_pkt, cancel)
+        self.drain_encoder(cmaf, enc_pkt, cancel)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn push_frame_placebo(
         &mut self,
         job: &JobStartPayload,
-        ofmt: *mut ffi::AVFormatContext,
+        cmaf: &mut CmafFileOutput,
         sub_burner: Option<&BitmapSubtitleBurner>,
         in_frame: *mut ffi::AVFrame,
         frame_us: i64,
@@ -1662,7 +1772,7 @@ impl<'a> VideoEncPipe<'a> {
         }
         let eerr = self.encode_and_mux_frame(
             job,
-            ofmt,
+            cmaf,
             dst_ptr,
             self.src_tb,
             enc_pkt,
@@ -1676,6 +1786,13 @@ impl<'a> VideoEncPipe<'a> {
         if eerr < 0 {
             if cancel.is_canceled_or_shutdown() {
                 return Err(JobResult::canceled(self.encoded_frames));
+            }
+            if cmaf.write_failed() {
+                return Err(JobResult::error(
+                    "output_write_failed",
+                    false,
+                    "output pipe write failed",
+                ));
             }
             return Err(JobResult::error(
                 "video_encode_failed",
@@ -1693,7 +1810,7 @@ impl<'a> VideoEncPipe<'a> {
     pub(super) fn push_and_encode_frame(
         &mut self,
         job: &JobStartPayload,
-        ofmt: *mut ffi::AVFormatContext,
+        cmaf: &mut CmafFileOutput,
         sub_burner: Option<&BitmapSubtitleBurner>,
         in_frame: *mut ffi::AVFrame,
         frame_us: i64,
@@ -1708,7 +1825,7 @@ impl<'a> VideoEncPipe<'a> {
         if self.use_direct_placebo {
             return self.push_frame_placebo(
                 job,
-                ofmt,
+                cmaf,
                 sub_burner,
                 in_frame,
                 frame_us,
@@ -1740,7 +1857,7 @@ impl<'a> VideoEncPipe<'a> {
 
         let eerr = self.encode_and_mux_frame(
             job,
-            ofmt,
+            cmaf,
             filt_frame,
             self.src_tb,
             enc_pkt,
@@ -1753,6 +1870,13 @@ impl<'a> VideoEncPipe<'a> {
         if eerr < 0 {
             if cancel.is_canceled_or_shutdown() {
                 return Err(JobResult::canceled(self.encoded_frames));
+            }
+            if cmaf.write_failed() {
+                return Err(JobResult::error(
+                    "output_write_failed",
+                    false,
+                    "output pipe write failed",
+                ));
             }
             return Err(JobResult::error(
                 "video_encode_failed",
@@ -1812,61 +1936,83 @@ mod tests {
     }
 
     #[test]
-    fn copy_hdr_static_side_data_transfers_mdcv_and_clli_to_output_codecpar() {
+    fn extract_hdr_static_side_data_encodes_mdcv_and_clli_boxes() {
         unsafe {
             let mut in_par = ffi::avcodec_parameters_alloc();
-            let mut out_par = ffi::avcodec_parameters_alloc();
-            assert!(!in_par.is_null() && !out_par.is_null());
+            assert!(!in_par.is_null());
 
-            let mdcv_bytes: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
-            let clli_bytes: [u8; 8] = [10, 20, 30, 40, 50, 60, 70, 80];
+            let mut mdm: ffi::AVMasteringDisplayMetadata = std::mem::zeroed();
+            mdm.has_primaries = 1;
+            mdm.has_luminance = 1;
+            // R (0), G (1), B (2) in FFmpeg order -> mdcv writes G, B, R
+            mdm.display_primaries[0][0] = rational(34000, 50000);
+            mdm.display_primaries[0][1] = rational(16000, 50000);
+            mdm.display_primaries[1][0] = rational(13250, 50000);
+            mdm.display_primaries[1][1] = rational(34500, 50000);
+            mdm.display_primaries[2][0] = rational(7500, 50000);
+            mdm.display_primaries[2][1] = rational(3000, 50000);
+            mdm.white_point[0] = rational(15635, 50000);
+            mdm.white_point[1] = rational(16450, 50000);
+            mdm.max_luminance = rational(1000, 1);
+            mdm.min_luminance = rational(50, 10000);
+
+            let clm = ffi::AVContentLightMetadata {
+                MaxCLL: 1000,
+                MaxFALL: 400,
+            };
 
             let mdcv_in = ffi::av_packet_side_data_new(
                 &mut (*in_par).coded_side_data,
                 &mut (*in_par).nb_coded_side_data,
                 ffi::AV_PKT_DATA_MASTERING_DISPLAY_METADATA,
-                mdcv_bytes.len(),
+                std::mem::size_of::<ffi::AVMasteringDisplayMetadata>(),
                 0,
             );
             assert!(!mdcv_in.is_null());
-            ptr::copy_nonoverlapping(mdcv_bytes.as_ptr(), (*mdcv_in).data, mdcv_bytes.len());
+            ptr::copy_nonoverlapping(
+                &mdm as *const ffi::AVMasteringDisplayMetadata as *const u8,
+                (*mdcv_in).data,
+                std::mem::size_of::<ffi::AVMasteringDisplayMetadata>(),
+            );
 
             let clli_in = ffi::av_packet_side_data_new(
                 &mut (*in_par).coded_side_data,
                 &mut (*in_par).nb_coded_side_data,
                 ffi::AV_PKT_DATA_CONTENT_LIGHT_LEVEL,
-                clli_bytes.len(),
+                std::mem::size_of::<ffi::AVContentLightMetadata>(),
                 0,
             );
             assert!(!clli_in.is_null());
-            ptr::copy_nonoverlapping(clli_bytes.as_ptr(), (*clli_in).data, clli_bytes.len());
-
-            copy_hdr_static_side_data(in_par, ptr::null(), out_par);
-
-            let mdcv_out = ffi::av_packet_side_data_get(
-                (*out_par).coded_side_data,
-                (*out_par).nb_coded_side_data,
-                ffi::AV_PKT_DATA_MASTERING_DISPLAY_METADATA,
+            ptr::copy_nonoverlapping(
+                &clm as *const ffi::AVContentLightMetadata as *const u8,
+                (*clli_in).data,
+                std::mem::size_of::<ffi::AVContentLightMetadata>(),
             );
-            assert!(!mdcv_out.is_null());
+
+            let (mdcv, clli) = extract_hdr_static_side_data(in_par, ptr::null());
+            let mdcv = mdcv.expect("mdcv");
+            let clli = clli.expect("clli");
+            // Verify G(13250, 34500), B(7500, 3000), R(34000, 16000), W(15635, 16450), max=10_000_000, min=50
+            assert_eq!(u16::from_be_bytes([mdcv[0], mdcv[1]]), 13250);
+            assert_eq!(u16::from_be_bytes([mdcv[2], mdcv[3]]), 34500);
+            assert_eq!(u16::from_be_bytes([mdcv[4], mdcv[5]]), 7500);
+            assert_eq!(u16::from_be_bytes([mdcv[6], mdcv[7]]), 3000);
+            assert_eq!(u16::from_be_bytes([mdcv[8], mdcv[9]]), 34000);
+            assert_eq!(u16::from_be_bytes([mdcv[10], mdcv[11]]), 16000);
+            assert_eq!(u16::from_be_bytes([mdcv[12], mdcv[13]]), 15635);
+            assert_eq!(u16::from_be_bytes([mdcv[14], mdcv[15]]), 16450);
             assert_eq!(
-                std::slice::from_raw_parts((*mdcv_out).data, (*mdcv_out).size as usize),
-                &mdcv_bytes
+                u32::from_be_bytes([mdcv[16], mdcv[17], mdcv[18], mdcv[19]]),
+                10_000_000
             );
-
-            let clli_out = ffi::av_packet_side_data_get(
-                (*out_par).coded_side_data,
-                (*out_par).nb_coded_side_data,
-                ffi::AV_PKT_DATA_CONTENT_LIGHT_LEVEL,
-            );
-            assert!(!clli_out.is_null());
             assert_eq!(
-                std::slice::from_raw_parts((*clli_out).data, (*clli_out).size as usize),
-                &clli_bytes
+                u32::from_be_bytes([mdcv[20], mdcv[21], mdcv[22], mdcv[23]]),
+                50
             );
+            assert_eq!(u16::from_be_bytes([clli[0], clli[1]]), 1000);
+            assert_eq!(u16::from_be_bytes([clli[2], clli[3]]), 400);
 
             ffi::avcodec_parameters_free(&mut in_par);
-            ffi::avcodec_parameters_free(&mut out_par);
         }
     }
 
@@ -2314,12 +2460,13 @@ mod tests {
             .attach_cached_session(
                 &nvenc_job,
                 &mut dummy_stream,
-                ptr::null_mut(),
                 CachedPlaceboVideoState {
                     req: RenderRequest::default(),
                     output_key: sw_key,
                     dst_sar: rational(1, 1),
                     ass: None,
+                    hdr_mdcv: None,
+                    hdr_clli: None,
                 },
                 make_enc_ctx(ffi::AV_PIX_FMT_YUV420P, 64, 64),
                 0,
@@ -2336,12 +2483,13 @@ mod tests {
             .attach_cached_session(
                 &sw_job,
                 &mut dummy_stream,
-                ptr::null_mut(),
                 CachedPlaceboVideoState {
                     req: RenderRequest::default(),
                     output_key: sw_key,
                     dst_sar: rational(1, 1),
                     ass: None,
+                    hdr_mdcv: None,
+                    hdr_clli: None,
                 },
                 make_enc_ctx(ffi::AV_PIX_FMT_VAAPI, 64, 64),
                 0,
@@ -2358,12 +2506,13 @@ mod tests {
             .attach_cached_session(
                 &sw_job,
                 &mut dummy_stream,
-                ptr::null_mut(),
                 CachedPlaceboVideoState {
                     req: RenderRequest::default(),
                     output_key: sw_key,
                     dst_sar: rational(1, 1),
                     ass: None,
+                    hdr_mdcv: None,
+                    hdr_clli: None,
                 },
                 make_enc_ctx(ffi::AV_PIX_FMT_YUV420P, 64, 64),
                 0,
@@ -2383,12 +2532,13 @@ mod tests {
             .attach_cached_session(
                 &sw_job,
                 &mut dummy_stream,
-                ptr::null_mut(),
                 CachedPlaceboVideoState {
                     req: RenderRequest::default(),
                     output_key: sw_key,
                     dst_sar: rational(1, 1),
                     ass: None,
+                    hdr_mdcv: None,
+                    hdr_clli: None,
                 },
                 open_good_ctx,
                 0,

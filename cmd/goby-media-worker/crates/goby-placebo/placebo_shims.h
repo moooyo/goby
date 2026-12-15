@@ -135,41 +135,6 @@ int goby_pl_vaapi_export_import_tex(
 );
 
 /*
- * Renders src AVFrame into dst AVFrame through pl_renderer using
- * <libplacebo/utils/libav.h> (pl_map_avframe_ex / pl_frame_recreate_from_avframe /
- * pl_render_image / pl_download_avframe). Supports AV_PIX_FMT_VULKAN and
- * software AVFrames. Returns 0 on success or a negative error code on failure.
- */
-int goby_pl_render_avframe(
-    pl_renderer rr,
-    pl_gpu gpu,
-    const struct AVFrame *src,
-    struct AVFrame *dst,
-    int preset,
-    int preserve_hdr,
-    int deinterlace
-);
-
-/*
- * Renders src AVFrame (AV_PIX_FMT_VAAPI via DMA-BUF export/import,
- * AV_PIX_FMT_CUDA via Vulkan zero-copy mapping with SW fallback, or
- * software/Vulkan via pl_map_avframe_ex) directly into dst AVFrame
- * (AV_PIX_FMT_VAAPI, AV_PIX_FMT_CUDA, AV_PIX_FMT_VULKAN, or software).
- * Strips HDR side data and stamps BT.709 color tags when `!preserve_hdr`.
- * Enables GPU `PL_DEINTERLACE_BWDIF` when `deinterlace != 0`.
- * Returns 0 on success or a negative error code on failure.
- */
-int goby_pl_render_vaapi_to_vaapi(
-    pl_renderer rr,
-    pl_gpu gpu,
-    const struct AVFrame *src,
-    struct AVFrame *dst,
-    int preset,
-    int preserve_hdr,
-    int deinterlace
-);
-
-/*
  * Renders src into dst through pl_renderer with optional GPU subtitle overlays:
  *   - bmp_cache: PGS/VobSub/DVBSub RGBA atlas (PL_OVERLAY_NORMAL)
  *   - ass_ctx:   direct libass R8 glyph atlas (PL_OVERLAY_MONOCHROME) at frame_ms
