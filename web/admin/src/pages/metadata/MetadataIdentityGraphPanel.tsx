@@ -5,7 +5,6 @@ import type {
   AdminClient,
   CatalogMediaVersion,
   CatalogSearchItem,
-  MergeItemsResponse,
   MetadataDocument,
   SplitVersionResponse,
 } from '../../api/adminClient';
@@ -16,8 +15,8 @@ export interface MetadataIdentityGraphPanelProps {
   loadedDoc: MetadataDocument | null;
   loadedVersions: CatalogMediaVersion[];
   itemIdInput: string;
+  embedded?: boolean;
   merging: boolean;
-  mergeResult: MergeItemsResponse | null;
   mergeResetNonce: number;
   splitting: boolean;
   splitResult: SplitVersionResponse | null;
@@ -26,7 +25,6 @@ export interface MetadataIdentityGraphPanelProps {
   onRequestSplit: (sourceItemId: number, versionId: number, title?: string) => void;
   onLoadItemById: (itemId: number) => void;
   onError: (message: string | null, toast?: boolean) => void;
-  onClearNotice: () => void;
   onUnauthorized: () => void;
 }
 
@@ -35,8 +33,8 @@ export function MetadataIdentityGraphPanel({
   loadedDoc,
   loadedVersions,
   itemIdInput,
+  embedded = false,
   merging,
-  mergeResult,
   mergeResetNonce,
   splitting,
   splitResult,
@@ -45,7 +43,6 @@ export function MetadataIdentityGraphPanel({
   onRequestSplit,
   onLoadItemById,
   onError,
-  onClearNotice,
   onUnauthorized,
 }: MetadataIdentityGraphPanelProps) {
   const [mergeTargetId, setMergeTargetId] = useState(loadedDoc ? String(loadedDoc.item_id) : '');
@@ -141,7 +138,6 @@ export function MetadataIdentityGraphPanel({
   function handleRequestMerge(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     onError(null);
-    onClearNotice();
 
     const rawTarget =
       mergeTargetId.trim() || (loadedDoc ? String(loadedDoc.item_id) : itemIdInput.trim());
@@ -167,7 +163,6 @@ export function MetadataIdentityGraphPanel({
   function handleRequestSplitVersion(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     onError(null);
-    onClearNotice();
 
     if (!loadedDoc) {
       onError('Load a catalog item first before splitting a media version.');
@@ -184,7 +179,7 @@ export function MetadataIdentityGraphPanel({
   }
 
   return (
-    <div className="panel">
+    <div className={embedded ? 'form-stack' : 'panel'}>
       <div className="panel-header">
         <div>
           <h2 className="panel-title">Identity Graph — Merge &amp; Split</h2>
@@ -321,15 +316,6 @@ export function MetadataIdentityGraphPanel({
               </button>
             </div>
           </form>
-
-          {mergeResult && (
-            <div className="alert alert-ok" role="status">
-              Merged <code>{mergeResult.merged_source_ids.map((id) => `#${id}`).join(', ')}</code>{' '}
-              into <code>#{mergeResult.target_item_id}</code> (library #{mergeResult.library_id}) ·{' '}
-              <strong>{mergeResult.moved_versions}</strong> version(s) moved ·{' '}
-              <strong>{mergeResult.merged_playstates}</strong> playstate(s) merged.
-            </div>
-          )}
         </div>
 
         <div className="subpanel">
@@ -417,7 +403,7 @@ export function MetadataIdentityGraphPanel({
               </form>
 
               {splitResult && (
-                <div className="alert alert-ok" role="status">
+                <div className="alert" role="status">
                   <div>
                     Created new item <code>#{splitResult.new_item_id}</code> from item{' '}
                     <code>#{splitResult.source_item_id}</code> (moved version{' '}

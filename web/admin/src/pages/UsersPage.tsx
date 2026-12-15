@@ -45,8 +45,12 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
   const [libraries, setLibraries] = useState<LibrarySummary[]>([]);
   const [librariesError, setLibrariesError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  // Page-level load error only (action results use toasts; form validation errors live in each form).
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  // Collapsible create user panel toggled by header "+ New User" button
+  const [createPanelOpen, setCreatePanelOpen] = useState(false);
+  const [createFocusNonce, setCreateFocusNonce] = useState(0);
 
   // Server-side search, filters, and cursor pagination state
   const [searchInput, setSearchInput] = useState('');
@@ -62,6 +66,7 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
   // Selected user policy editor
   const [editingUser, setEditingUser] = useState<AdminUser | null>(null);
   const [policyDraft, setPolicyDraft] = useState<PolicyDraft | null>(null);
+  const [policyFormError, setPolicyFormError] = useState<string | null>(null);
   const [savingPolicy, setSavingPolicy] = useState(false);
   const [editPanelFocusNonce, setEditPanelFocusNonce] = useState(0);
 
@@ -83,26 +88,6 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
 
   // Unified destructive confirmation dialog
   const [pendingConfirm, setPendingConfirm] = useState<PendingUserConfirm | null>(null);
-
-  const reportError = useCallback(
-    (msg: string | null, toast = false) => {
-      setError(msg);
-      if (msg && toast) {
-        pushToast('err', msg);
-      }
-    },
-    [pushToast],
-  );
-
-  const reportNotice = useCallback(
-    (msg: string | null, toast = false) => {
-      setNotice(msg);
-      if (msg && toast) {
-        pushToast('ok', msg);
-      }
-    },
-    [pushToast],
-  );
 
   // Debounce username prefix search input and reset cursor to page 1 on query changes.
   useEffect(() => {
@@ -141,7 +126,7 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
       const reqSeq = ++usersReqSeqRef.current;
       if (!opts?.silent) {
         setLoading(true);
-        setError(null);
+        setLoadError(null);
       }
       try {
         const res = await client.listUsers({
@@ -163,6 +148,9 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
         setUsers(pageUsers);
         setHasMore(Boolean(res.has_more));
         setNextCursor(res.next_cursor ?? '');
+        if (opts?.silent) {
+          setLoadError(null);
+        }
       } catch (err: unknown) {
         if (reqSeq !== usersReqSeqRef.current) {
           return;
@@ -171,7 +159,7 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
           onUnauthorized();
           return;
         }
-        setError(err instanceof Error ? err.message : 'Failed to load users.');
+        setLoadError(err instanceof Error ? err.message : 'Failed to load users.');
       } finally {
         if (reqSeq === usersReqSeqRef.current && !opts?.silent) {
           setLoading(false);
@@ -229,10 +217,23 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
     setExpandedSessionsUserId(null);
   }
 
+  function handleToggleCreatePanel() {
+    setCreatePanelOpen((open) => {
+      const next = !open;
+      if (next) {
+        setEditingUser(null);
+        setPolicyDraft(null);
+        setPolicyFormError(null);
+        setResetPasswordUser(null);
+        setCreateFocusNonce((n) => n + 1);
+      }
+      return next;
+    });
+  }
+
   const loadUserSessions = useCallback(
     async (userId: number) => {
       setLoadingSessionsUserId(userId);
-      setError(null);
       try {
         const res = await client.listUserSessions(userId);
         setSessionsByUser((prev) => ({ ...prev, [userId]: res.sessions ?? [] }));
@@ -242,12 +243,12 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
           return;
         }
         const msg = err instanceof Error ? err.message : 'Failed to load user sessions.';
-        reportError(msg, true);
+        pushToast('err', msg);
       } finally {
         setLoadingSessionsUserId(null);
       }
     },
-    [client, onUnauthorized, reportError],
+    [client, onUnauthorized, pushToast],
   );
 
   function toggleSessionsPanel(userId: number) {
@@ -261,8 +262,6 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
 
   async function executeRevokeUserSession(userId: number, sessionId: number) {
     setRevokingSessionId(sessionId);
-    setError(null);
-    setNotice(null);
     try {
       await client.revokeSession(sessionId);
       setSessionsByUser((prev) => ({
@@ -270,14 +269,14 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
         [userId]: (prev[userId] ?? []).filter((s) => s.id !== sessionId),
       }));
       setPendingConfirm(null);
-      reportNotice(`Revoked session #${sessionId} and broadcast ticket invalidation.`, true);
+      pushToast('ok', `Revoked session #${sessionId} and invalidated active playback tickets.`);
     } catch (err: unknown) {
       if (err instanceof AdminApiError && err.status === 401) {
         onUnauthorized();
         return;
       }
       const msg = err instanceof Error ? err.message : 'Failed to revoke session.';
-      reportError(msg, true);
+      pushToast('err', msg);
       setPendingConfirm(null);
     } finally {
       setRevokingSessionId(null);
@@ -285,27 +284,25 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
   }
 
   function startEditPolicy(user: AdminUser) {
+    setCreatePanelOpen(false);
     setEditingUser(user);
     setPolicyDraft(userToPolicyDraft(user));
+    setPolicyFormError(null);
     setResetPasswordUser(null);
-    setError(null);
-    setNotice(null);
     setEditPanelFocusNonce((n) => n + 1);
   }
 
   function startResetPassword(user: AdminUser) {
+    setCreatePanelOpen(false);
     setResetPasswordUser(user);
     setEditingUser(null);
     setPolicyDraft(null);
-    setError(null);
-    setNotice(null);
+    setPolicyFormError(null);
     setResetPanelFocusNonce((n) => n + 1);
   }
 
   async function executeResetPassword(targetUser: AdminUser, password: string) {
     setResettingPassword(true);
-    setError(null);
-    setNotice(null);
     try {
       await client.resetUserPassword(targetUser.id, password);
       setSessionsByUser((prev) =>
@@ -313,9 +310,9 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
       );
       setPendingConfirm(null);
       setResetPasswordUser(null);
-      reportNotice(
+      pushToast(
+        'ok',
         `Reset password for "${targetUser.username}" (#${targetUser.id}) and revoked all active sessions.`,
-        true,
       );
       await loadUsersPage({ silent: true });
     } catch (err: unknown) {
@@ -324,7 +321,7 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
         return;
       }
       const msg = err instanceof Error ? err.message : 'Failed to reset user password.';
-      reportError(msg, true);
+      pushToast('err', msg);
       setPendingConfirm(null);
     } finally {
       setResettingPassword(false);
@@ -345,17 +342,16 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
 
   async function executeSavePolicy(targetUser: AdminUser, req: UpdateUserPolicyRequest) {
     setSavingPolicy(true);
-    setError(null);
-    setNotice(null);
+    setPolicyFormError(null);
     try {
       const updated = await client.updateUserPolicy(targetUser.id, req);
       setUsers((prev) => prev.map((u) => (u.id === updated.id ? updated : u)));
       setEditingUser(updated);
       setPolicyDraft(userToPolicyDraft(updated));
       setPendingConfirm(null);
-      reportNotice(
+      pushToast(
+        'ok',
         `Updated RBAC policy for "${updated.username}" (policy_version=${updated.policy_version}).`,
-        true,
       );
       await loadUsersPage({ silent: true });
     } catch (err: unknown) {
@@ -364,7 +360,7 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
         return;
       }
       const msg = err instanceof Error ? err.message : 'Failed to update user policy.';
-      reportError(msg, true);
+      pushToast('err', msg);
       setPendingConfirm(null);
     } finally {
       setSavingPolicy(false);
@@ -376,12 +372,11 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
     if (!editingUser || !policyDraft) {
       return;
     }
-    setError(null);
-    setNotice(null);
+    setPolicyFormError(null);
 
     const built = buildUserPolicyUpdateRequest(editingUser.max_parental_rating, policyDraft);
     if (!built.ok) {
-      setError(built.error);
+      setPolicyFormError(built.error);
       return;
     }
     const req = built.request;
@@ -400,8 +395,6 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
 
   async function executeDisableUser(user: AdminUser) {
     setTogglingUserId(user.id);
-    setError(null);
-    setNotice(null);
     try {
       await client.disableUser(user.id);
       setUsers((prev) => prev.map((u) => (u.id === user.id ? { ...u, disabled: true } : u)));
@@ -409,10 +402,7 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
         setEditingUser((prev) => (prev ? { ...prev, disabled: true } : prev));
       }
       setPendingConfirm(null);
-      reportNotice(
-        `Disabled user "${user.username}" (#${user.id}) and broadcast cross-node revocation.`,
-        true,
-      );
+      pushToast('ok', `Disabled user "${user.username}" (#${user.id}) and revoked active sessions.`);
       await loadUsersPage({ silent: true });
     } catch (err: unknown) {
       if (err instanceof AdminApiError && err.status === 401) {
@@ -420,7 +410,7 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
         return;
       }
       const msg = err instanceof Error ? err.message : 'Failed to disable user.';
-      reportError(msg, true);
+      pushToast('err', msg);
       setPendingConfirm(null);
     } finally {
       setTogglingUserId(null);
@@ -429,15 +419,13 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
 
   async function handleEnableUser(user: AdminUser) {
     setTogglingUserId(user.id);
-    setError(null);
-    setNotice(null);
     try {
       await client.enableUser(user.id);
       setUsers((prev) => prev.map((u) => (u.id === user.id ? { ...u, disabled: false } : u)));
       if (editingUser?.id === user.id) {
         setEditingUser((prev) => (prev ? { ...prev, disabled: false } : prev));
       }
-      reportNotice(`Re-enabled user "${user.username}" (#${user.id}).`, true);
+      pushToast('ok', `Re-enabled user "${user.username}" (#${user.id}).`);
       await loadUsersPage({ silent: true });
     } catch (err: unknown) {
       if (err instanceof AdminApiError && err.status === 401) {
@@ -445,7 +433,7 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
         return;
       }
       const msg = err instanceof Error ? err.message : 'Failed to re-enable user.';
-      reportError(msg, true);
+      pushToast('err', msg);
     } finally {
       setTogglingUserId(null);
     }
@@ -453,8 +441,6 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
 
   async function executeManualRevokeSession(sessionId: number) {
     setRevokingSession(true);
-    setError(null);
-    setNotice(null);
     try {
       await client.revokeSession(sessionId);
       setManualRevokeResetNonce((n) => n + 1);
@@ -466,14 +452,14 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
         return next;
       });
       setPendingConfirm(null);
-      reportNotice(`Revoked session #${sessionId} and broadcast ticket invalidation.`, true);
+      pushToast('ok', `Revoked session #${sessionId} and invalidated active playback tickets.`);
     } catch (err: unknown) {
       if (err instanceof AdminApiError && err.status === 401) {
         onUnauthorized();
         return;
       }
       const msg = err instanceof Error ? err.message : 'Failed to revoke session.';
-      reportError(msg, true);
+      pushToast('err', msg);
       setPendingConfirm(null);
     } finally {
       setRevokingSession(false);
@@ -495,11 +481,19 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
         <div>
           <h1 className="page-title">Users, RBAC Policies &amp; Sessions</h1>
           <p className="page-subtitle">
-            Manage normalized RBAC user policies, account status, password resets, and immediate
-            cross-node session revocations.
+            Manage user accounts, RBAC playback policies, password resets, and active session
+            revocations.
           </p>
         </div>
         <div className="page-actions">
+          <button
+            type="button"
+            className="btn btn-primary"
+            aria-expanded={createPanelOpen}
+            onClick={handleToggleCreatePanel}
+          >
+            {createPanelOpen ? 'Close Form' : '+ New User'}
+          </button>
           <button
             type="button"
             className="btn btn-ghost"
@@ -511,15 +505,27 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
         </div>
       </header>
 
-      {error && (
+      {loadError && (
         <div className="alert alert-err" role="alert">
-          {error}
+          {loadError}
         </div>
       )}
-      {notice && (
-        <div className="alert alert-ok" role="status">
-          {notice}
-        </div>
+
+      {createPanelOpen && (
+        <UserCreatePanel
+          client={client}
+          libraries={libraries}
+          librariesError={librariesError}
+          focusNonce={createFocusNonce}
+          onUserCreated={(created) => {
+            setCreatePanelOpen(false);
+            pushToast('ok', `Created user "${created.username}" (ID #${created.id}).`);
+            void loadUsersPage({ silent: true });
+          }}
+          onError={(msg) => pushToast('err', msg)}
+          onClose={() => setCreatePanelOpen(false)}
+          onUnauthorized={onUnauthorized}
+        />
       )}
 
       <UsersTablePanel
@@ -579,7 +585,6 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
           resetting={resettingPassword}
           focusNonce={resetPanelFocusNonce}
           onSubmitPassword={handleSubmitResetPassword}
-          onError={(msg) => setError(msg)}
           onClose={() => setResetPasswordUser(null)}
         />
       )}
@@ -591,39 +596,25 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
           setDraft={setPolicyDraft}
           libraries={libraries}
           librariesError={librariesError}
+          formError={policyFormError}
           saving={savingPolicy}
           focusNonce={editPanelFocusNonce}
           onSubmit={handleSavePolicy}
           onClose={() => {
             setEditingUser(null);
             setPolicyDraft(null);
+            setPolicyFormError(null);
           }}
         />
       )}
 
-      <div className="split-grid">
-        <UserCreatePanel
-          client={client}
-          libraries={libraries}
-          librariesError={librariesError}
-          onUserCreated={(created) => {
-            reportNotice(`Created user "${created.username}" (ID #${created.id}).`, true);
-            void loadUsersPage({ silent: true });
-          }}
-          onError={reportError}
-          onClearNotice={() => setNotice(null)}
-          onUnauthorized={onUnauthorized}
-        />
-
-        <UserManualRevokePanel
-          revoking={revokingSession}
-          resetNonce={manualRevokeResetNonce}
-          onRequestRevoke={(sessionId) =>
-            setPendingConfirm({ kind: 'revoke_manual_session', sessionId })
-          }
-          onError={(msg) => setError(msg)}
-        />
-      </div>
+      <UserManualRevokePanel
+        revoking={revokingSession}
+        resetNonce={manualRevokeResetNonce}
+        onRequestRevoke={(sessionId) =>
+          setPendingConfirm({ kind: 'revoke_manual_session', sessionId })
+        }
+      />
 
       <UserConfirmDialog
         pendingConfirm={pendingConfirm}

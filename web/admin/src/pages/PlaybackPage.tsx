@@ -8,9 +8,12 @@ import type {
 } from '../api/adminClient';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { useToast } from '../components/ToastStack';
+import type { AdminRealtimeStatus } from '../lib/events';
 import {
   countStreamsByTier,
   filterActiveStreams,
+  filterDecisionTraces,
+  formatUserDisplay,
   PLAYBACK_TIER_FILTERS,
   type PlaybackTierFilter,
 } from '../playbackFilters';
@@ -19,6 +22,7 @@ import { formatAdminHash } from '../router';
 export interface PlaybackPageProps {
   client: AdminClient;
   realtimeTick?: number;
+  realtimeStatus?: AdminRealtimeStatus;
   onInspectItem?: (itemId: number) => void;
   onUnauthorized: () => void;
 }
@@ -108,6 +112,7 @@ function formatTraceMediaSummary(trace: PlaybackDecisionTrace): string {
 export function PlaybackPage({
   client,
   realtimeTick = 0,
+  realtimeStatus = 'disconnected',
   onInspectItem,
   onUnauthorized,
 }: PlaybackPageProps) {
@@ -115,23 +120,55 @@ export function PlaybackPage({
   const [streams, setStreams] = useState<ActiveStream[]>([]);
   const [diagnostics, setDiagnostics] = useState<PlaybackDiagnosticsResponse | null>(null);
   const [diagError, setDiagError] = useState<string | null>(null);
+  const [userNames, setUserNames] = useState<ReadonlyMap<number, string>>(() => new Map());
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [initialLoading, setInitialLoading] = useState(true);
   const [manualRefreshing, setManualRefreshing] = useState(false);
   const [pendingStopStream, setPendingStopStream] = useState<ActiveStream | null>(null);
   const [stoppingSessionId, setStoppingSessionId] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
   const [lastUpdated, setLastUpdated] = useState<string | null>(null);
   const [tierFilter, setTierFilter] = useState<PlaybackTierFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
+  const [diagTierFilter, setDiagTierFilter] = useState<string | null>(null);
+  const [diagReasonFilter, setDiagReasonFilter] = useState<string | null>(null);
   const hasLoadedRef = useRef(false);
 
   const tierCounts = useMemo(() => countStreamsByTier(streams), [streams]);
   const filteredStreams = useMemo(
-    () => filterActiveStreams(streams, tierFilter, searchQuery),
-    [streams, tierFilter, searchQuery],
+    () => filterActiveStreams(streams, tierFilter, searchQuery, userNames),
+    [streams, tierFilter, searchQuery, userNames],
   );
+
+  // Best-effort non-blocking user directory lookup for human-readable user display.
+  useEffect(() => {
+    let active = true;
+    void client
+      .listUsers({ limit: 200 })
+      .then((res) => {
+        if (!active) {
+          return;
+        }
+        const next = new Map<number, string>();
+        for (const u of res.users ?? []) {
+          if (u.id > 0 && u.username) {
+            next.set(u.id, u.username);
+          }
+        }
+        setUserNames(next);
+      })
+      .catch((err: unknown) => {
+        if (!active) {
+          return;
+        }
+        if (err instanceof AdminApiError && err.status === 401) {
+          onUnauthorized();
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [client, onUnauthorized]);
 
   const loadPlaybackData = useCallback(
     async (opts: { silent?: boolean } = {}) => {
@@ -201,25 +238,27 @@ export function PlaybackPage({
     }
   }, [realtimeTick, loadPlaybackData]);
 
+  const pollIntervalMs = realtimeStatus === 'connected' ? 15_000 : 5_000;
+
   useEffect(() => {
     if (!autoRefresh) {
       return undefined;
     }
     const timer = window.setInterval(() => {
-      void loadPlaybackData({ silent: true });
-    }, 5000);
+      if (!document.hidden) {
+        void loadPlaybackData({ silent: true });
+      }
+    }, pollIntervalMs);
     return () => window.clearInterval(timer);
-  }, [autoRefresh, loadPlaybackData]);
+  }, [autoRefresh, pollIntervalMs, loadPlaybackData]);
 
   async function executeStopStream(stream: ActiveStream) {
     setStoppingSessionId(streamId(stream));
     setError(null);
-    setNotice(null);
     try {
       await client.stopActiveStream(streamId(stream));
       setStreams((prev) => prev.filter((s) => streamId(s) !== streamId(stream)));
       const msg = `Stopped active stream for session #${streamId(stream)} (item #${stream.item_id}).`;
-      setNotice(msg);
       pushToast('ok', msg);
       setPendingStopStream(null);
       void loadPlaybackData({ silent: true });
@@ -265,6 +304,11 @@ export function PlaybackPage({
     ([, a], [, b]) => b - a,
   );
   const recentDecisions = diagnostics?.recent ?? [];
+  const filteredDecisions = useMemo(
+    () => filterDecisionTraces(recentDecisions, diagTierFilter, diagReasonFilter),
+    [recentDecisions, diagTierFilter, diagReasonFilter],
+  );
+  const hasDiagFilter = diagTierFilter !== null || diagReasonFilter !== null;
   const refreshBusy = initialLoading || manualRefreshing;
 
   return (
@@ -284,7 +328,7 @@ export function PlaybackPage({
               checked={autoRefresh}
               onChange={(e) => setAutoRefresh(e.target.checked)}
             />
-            <span>Auto-refresh (5s)</span>
+            <span>Auto-refresh ({realtimeStatus === 'connected' ? '15s' : '5s'})</span>
           </label>
           <button
             type="button"
@@ -298,7 +342,6 @@ export function PlaybackPage({
       </header>
 
       {error && <div className="alert alert-err" role="alert">{error}</div>}
-      {notice && <div className="alert alert-ok" role="status">{notice}</div>}
 
       <div className="panel">
         <div className="panel-header">
@@ -316,7 +359,7 @@ export function PlaybackPage({
               <input
                 type="search"
                 className="input playback-search-input"
-                placeholder="Filter session, user, item, node..."
+                placeholder="Filter session, user, item, tier..."
                 aria-label="Filter active streams"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
@@ -340,11 +383,37 @@ export function PlaybackPage({
           </div>
         )}
 
-        {streams.length === 0 ? (
+        {initialLoading && streams.length === 0 ? (
+          <div className="table-wrap" aria-busy="true" aria-label="Loading active playback streams">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>Playback / Login</th>
+                  <th>User</th>
+                  <th>Item / Asset</th>
+                  <th>Delivery Tier</th>
+                  <th>State</th>
+                  <th>Position</th>
+                  <th>Updated</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {[0, 1, 2].map((row) => (
+                  <tr key={row} className="skeleton-row">
+                    {Array.from({ length: 8 }).map((_, col) => (
+                      <td key={col}>
+                        <span className="skeleton-bar" />
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : streams.length === 0 ? (
           <div className="empty-state">
-            {initialLoading
-              ? 'Loading active playback streams...'
-              : 'No active playback streams across the cluster.'}
+            No playback streams currently active on this server.
           </div>
         ) : filteredStreams.length === 0 ? (
           <div className="empty-state">
@@ -361,7 +430,6 @@ export function PlaybackPage({
                   <th>Delivery Tier</th>
                   <th>State</th>
                   <th>Position</th>
-                  <th>Node</th>
                   <th>Updated</th>
                   <th>Actions</th>
                 </tr>
@@ -375,7 +443,7 @@ export function PlaybackPage({
                         {streamId(stream)}
                         {stream.playback_id && <div className="muted-mono">Login #{stream.session_id} · Plan {stream.plan_revision}</div>}
                       </td>
-                      <td className="mono">{stream.user_id}</td>
+                      <td className="mono">{formatUserDisplay(stream.user_id, userNames)}</td>
                       <td>
                         {renderItemLink(stream.item_id)}{' '}
                         <span className="muted-mono">#{stream.asset_id}</span>
@@ -393,7 +461,6 @@ export function PlaybackPage({
                       <td className="mono" title={`${stream.position_ms.toLocaleString()} ms`}>
                         {formatDurationMs(stream.position_ms)}
                       </td>
-                      <td className="mono">{stream.node_id}</td>
                       <td className="mono">{formatUnixSeconds(stream.updated_at)}</td>
                       <td>
                         <button
@@ -419,7 +486,7 @@ export function PlaybackPage({
           <div>
             <h2 className="panel-title">Playback Diagnostics</h2>
             <p className="panel-subtitle">
-              Cumulative tier distribution, fallback/transcode reasons, and recent planning decisions from <code>GET /admin/v1/playback/diagnostics</code>.
+              Cumulative tier distribution, fallback/transcode reasons, and recent planning decisions from <code>GET /admin/v1/playback/diagnostics</code>. Click any tier or reason chip to filter recent decisions.
             </p>
           </div>
         </div>
@@ -434,43 +501,116 @@ export function PlaybackPage({
           <div className="kpi-card">
             <div className="kpi-label">Total Plans</div>
             <div className="kpi-value">{diagnostics?.summary.total_plans ?? 0}</div>
-            <div className="kpi-detail">Recorded on this node since startup</div>
+            <div className="kpi-detail">Recorded on this server since startup</div>
           </div>
 
           <div className="kpi-card">
             <div className="kpi-label">Delivery Tier Counts</div>
-            <div className="tag-row diag-chip-list">
+            <div className="tag-row diag-chip-list" role="group" aria-label="Filter recent decisions by tier">
               {tierEntries.length === 0 ? (
                 <span className="muted-mono">No plans recorded yet</span>
               ) : (
-                tierEntries.map(([tier, count]) => (
-                  <span key={tier} className={`badge ${tierBadgeClass(tier)}`}>
-                    {tier}: {count}
-                  </span>
-                ))
+                tierEntries.map(([tier, count]) => {
+                  const active = diagTierFilter === tier;
+                  return (
+                    <button
+                      key={tier}
+                      type="button"
+                      className={`badge ${tierBadgeClass(tier)} badge-interactive chip-filter${active ? ' is-active' : ''}`}
+                      aria-pressed={active}
+                      onClick={() => setDiagTierFilter((prev) => (prev === tier ? null : tier))}
+                    >
+                      {tier}: {count}
+                    </button>
+                  );
+                })
               )}
             </div>
           </div>
 
           <div className="kpi-card">
             <div className="kpi-label">Fallback / Transcode Reasons</div>
-            <div className="tag-row diag-chip-list">
+            <div className="tag-row diag-chip-list" role="group" aria-label="Filter recent decisions by fallback reason">
               {reasonEntries.length === 0 ? (
                 <span className="muted-mono">Zero transcode fallbacks recorded</span>
               ) : (
-                reasonEntries.map(([reason, count]) => (
-                  <span key={reason} className="badge badge-warn">
-                    {reason}: {count}
-                  </span>
-                ))
+                reasonEntries.map(([reason, count]) => {
+                  const active = diagReasonFilter === reason;
+                  return (
+                    <button
+                      key={reason}
+                      type="button"
+                      className={`badge badge-warn badge-interactive chip-filter${active ? ' is-active' : ''}`}
+                      aria-pressed={active}
+                      onClick={() =>
+                        setDiagReasonFilter((prev) => (prev === reason ? null : reason))
+                      }
+                    >
+                      {reason}: {count}
+                    </button>
+                  );
+                })
               )}
             </div>
           </div>
         </div>
 
-        {recentDecisions.length === 0 ? (
+        {hasDiagFilter && (
+          <div className="action-row" role="status">
+            <span className="muted-mono">
+              Showing {filteredDecisions.length} of {recentDecisions.length} recent decision(s)
+              {diagTierFilter ? ` · tier: ${diagTierFilter}` : ''}
+              {diagReasonFilter ? ` · reason: ${diagReasonFilter}` : ''}
+            </span>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => {
+                setDiagTierFilter(null);
+                setDiagReasonFilter(null);
+              }}
+            >
+              Clear filter
+            </button>
+          </div>
+        )}
+
+        {initialLoading && !diagnostics ? (
+          <div className="table-wrap" aria-busy="true" aria-label="Loading recent planning decisions">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>Time</th>
+                  <th>Protocol</th>
+                  <th>Item / Asset</th>
+                  <th>User / Session</th>
+                  <th>Tier</th>
+                  <th>Pipeline</th>
+                  <th>Subtitles</th>
+                  <th>Fallback Reason</th>
+                  <th>Plan Time</th>
+                </tr>
+              </thead>
+              <tbody>
+                {[0, 1, 2].map((row) => (
+                  <tr key={row} className="skeleton-row">
+                    {Array.from({ length: 9 }).map((_, col) => (
+                      <td key={col}>
+                        <span className="skeleton-bar" />
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : recentDecisions.length === 0 ? (
           <div className="empty-state">
             No recent playback planning decisions recorded yet.
+          </div>
+        ) : filteredDecisions.length === 0 ? (
+          <div className="empty-state">
+            No recent playback planning decisions match the active filter.
           </div>
         ) : (
           <div className="table-wrap">
@@ -489,7 +629,7 @@ export function PlaybackPage({
                 </tr>
               </thead>
               <tbody>
-                {recentDecisions.map((trace, idx) => (
+                {filteredDecisions.map((trace, idx) => (
                   <tr key={`${trace.timestamp}-${trace.session_id}-${trace.item_id}-${idx}`}>
                     <td className="mono">{formatTraceTime(trace.timestamp)}</td>
                     <td>
@@ -500,7 +640,7 @@ export function PlaybackPage({
                       {trace.shadow_tier && <div className="muted-mono">Candidate: #{trace.shadow_asset_id ?? trace.asset_id} · {trace.shadow_tier}</div>}
                     </td>
                     <td className="mono">
-                      #{trace.user_id} / #{trace.session_id}
+                      {formatUserDisplay(trace.user_id, userNames)} / #{trace.session_id}
                       {trace.playback_id && <div className="muted-mono">Viewing {trace.playback_id} · Intent {trace.intent_revision ?? '—'}</div>}
                     </td>
                     <td>
@@ -545,7 +685,7 @@ export function PlaybackPage({
             <>
               This will cancel any active transcode scheduler work and clear live playback for
               session <code>#{streamId(pendingStopStream)}</code> (user{' '}
-              <code>#{pendingStopStream.user_id}</code>, item{' '}
+              <code>{formatUserDisplay(pendingStopStream.user_id, userNames)}</code>, item{' '}
               <code>#{pendingStopStream.item_id}</code>).
             </>
           )

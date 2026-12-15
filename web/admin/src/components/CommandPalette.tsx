@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import type { AdminClient, CatalogSearchItem, LibrarySummary } from '../api/adminClient';
 import {
   buildAdminCommands,
+  buildCatalogSearchCommands,
   filterAdminCommands,
   type CommandAction,
 } from '../commandPalette';
@@ -8,22 +10,41 @@ import {
 export interface CommandPaletteProps {
   readonly open: boolean;
   readonly theme: 'dark' | 'light';
+  readonly client?: AdminClient;
+  readonly libraries?: readonly LibrarySummary[];
   readonly onClose: () => void;
   readonly onExecute: (action: CommandAction) => void;
 }
 
-export function CommandPalette({ open, theme, onClose, onExecute }: CommandPaletteProps) {
+export function CommandPalette({
+  open,
+  theme,
+  client,
+  libraries = [],
+  onClose,
+  onExecute,
+}: CommandPaletteProps) {
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
+  const [catalogHits, setCatalogHits] = useState<CatalogSearchItem[]>([]);
+  const [searchingCatalog, setSearchingCatalog] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const searchSeqRef = useRef(0);
 
-  const allCommands = useMemo(() => buildAdminCommands(theme), [theme]);
-  const filtered = useMemo(() => filterAdminCommands(allCommands, query), [allCommands, query]);
+  const allCommands = useMemo(() => buildAdminCommands(theme, libraries), [theme, libraries]);
+  const staticMatches = useMemo(() => filterAdminCommands(allCommands, query), [allCommands, query]);
+  const catalogCommands = useMemo(() => buildCatalogSearchCommands(catalogHits), [catalogHits]);
+  const filtered = useMemo(
+    () => [...staticMatches, ...catalogCommands],
+    [staticMatches, catalogCommands],
+  );
 
   useEffect(() => {
     if (!open) {
       setQuery('');
       setActiveIndex(0);
+      setCatalogHits([]);
+      setSearchingCatalog(false);
       return;
     }
     const raf = window.requestAnimationFrame(() => {
@@ -31,6 +52,42 @@ export function CommandPalette({ open, theme, onClose, onExecute }: CommandPalet
     });
     return () => window.cancelAnimationFrame(raf);
   }, [open]);
+
+  // Debounced live catalog search when the user types 2+ characters.
+  useEffect(() => {
+    if (!open || !client) {
+      return undefined;
+    }
+    const trimmed = query.trim();
+    if (trimmed.length < 2) {
+      searchSeqRef.current++;
+      setCatalogHits([]);
+      setSearchingCatalog(false);
+      return undefined;
+    }
+    const seq = ++searchSeqRef.current;
+    setSearchingCatalog(true);
+    const timer = window.setTimeout(() => {
+      client
+        .searchCatalog(trimmed, { limit: 6 })
+        .then((res) => {
+          if (seq === searchSeqRef.current) {
+            setCatalogHits(res.items ?? []);
+          }
+        })
+        .catch(() => {
+          if (seq === searchSeqRef.current) {
+            setCatalogHits([]);
+          }
+        })
+        .finally(() => {
+          if (seq === searchSeqRef.current) {
+            setSearchingCatalog(false);
+          }
+        });
+    }, 200);
+    return () => window.clearTimeout(timer);
+  }, [open, client, query]);
 
   useEffect(() => {
     if (activeIndex >= filtered.length) {
@@ -68,8 +125,8 @@ export function CommandPalette({ open, theme, onClose, onExecute }: CommandPalet
             ref={inputRef}
             type="text"
             className="cmdk-input"
-            placeholder="Jump to section, Media Health category, or action..."
-            aria-label="Search commands"
+            placeholder="Jump to page, search catalog title, scan library..."
+            aria-label="Search commands and catalog"
             value={query}
             onChange={(e) => {
               setQuery(e.target.value);
@@ -95,12 +152,15 @@ export function CommandPalette({ open, theme, onClose, onExecute }: CommandPalet
               }
             }}
           />
+          {searchingCatalog && <span className="muted-mono">Searching…</span>}
           <kbd className="cmdk-kbd">Esc</kbd>
         </div>
 
         <div className="cmdk-list" role="listbox">
           {filtered.length === 0 ? (
-            <div className="cmdk-empty">No matching admin commands.</div>
+            <div className="cmdk-empty">
+              {searchingCatalog ? 'Searching catalog…' : 'No matching commands or catalog items.'}
+            </div>
           ) : (
             filtered.map((item, idx) => (
               <button

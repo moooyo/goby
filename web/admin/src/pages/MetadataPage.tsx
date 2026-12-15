@@ -5,7 +5,6 @@ import type {
   AdminClient,
   ArtworkSlot,
   CatalogItemDetail,
-  MergeItemsResponse,
   MetadataCandidate,
   MetadataDocument,
   SplitVersionResponse,
@@ -18,7 +17,11 @@ import { MetadataIdentityGraphPanel } from './metadata/MetadataIdentityGraphPane
 import { MetadataLocatorPanel } from './metadata/MetadataLocatorPanel';
 import { MetadataOverviewPanel } from './metadata/MetadataOverviewPanel';
 import { MetadataReidentifyPanel } from './metadata/MetadataReidentifyPanel';
-import type { PendingMetadataConfirm } from './metadata/metadataHelpers';
+import {
+  METADATA_WORKSPACE_TABS,
+  type MetadataWorkspaceTab,
+  type PendingMetadataConfirm,
+} from './metadata/metadataHelpers';
 
 export interface MetadataPageProps {
   client: AdminClient;
@@ -37,9 +40,9 @@ export function MetadataPage({
   const [itemIdInput, setItemIdInput] = useState(initialItemId ? String(initialItemId) : '');
   const [loadedDoc, setLoadedDoc] = useState<MetadataDocument | null>(null);
   const [loadedItemDetail, setLoadedItemDetail] = useState<CatalogItemDetail | null>(null);
+  const [activeTab, setActiveTab] = useState<MetadataWorkspaceTab>('details');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
 
   const [providers, setProviders] = useState<string[]>([]);
   const [unlocking, setUnlocking] = useState(false);
@@ -47,7 +50,6 @@ export function MetadataPage({
   const [artworkBusySlot, setArtworkBusySlot] = useState<ArtworkSlot | null>(null);
 
   const [merging, setMerging] = useState(false);
-  const [mergeResult, setMergeResult] = useState<MergeItemsResponse | null>(null);
   const [mergeResetNonce, setMergeResetNonce] = useState(0);
 
   const [splitting, setSplitting] = useState(false);
@@ -63,16 +65,6 @@ export function MetadataPage({
       setError(msg);
       if (msg && toast) {
         pushToast('err', msg);
-      }
-    },
-    [pushToast],
-  );
-
-  const reportNotice = useCallback(
-    (msg: string | null, toast = false) => {
-      setNotice(msg);
-      if (msg && toast) {
-        pushToast('ok', msg);
       }
     },
     [pushToast],
@@ -101,16 +93,12 @@ export function MetadataPage({
   }, [client, onUnauthorized]);
 
   const loadItemById = useCallback(
-    async (itemId: number, opts: { preserveMergeResult?: boolean } = {}) => {
+    async (itemId: number) => {
       const reqId = ++requestSeqRef.current;
       setLoading(true);
       setError(null);
-      setNotice(null);
       setArtworkBusySlot(null);
       setReidApplyingKey(null);
-      if (!opts.preserveMergeResult) {
-        setMergeResult(null);
-      }
       setSplitResult(null);
       setSplitResetNonce((n) => n + 1);
 
@@ -144,7 +132,6 @@ export function MetadataPage({
         setLoadedDoc(doc);
         setLoadedItemDetail(detailSettled.status === 'fulfilled' ? detailSettled.value : null);
         onItemLoaded?.(doc.item_id);
-        setNotice(`Loaded canonical metadata for item #${doc.item_id}.`);
       } catch (err: unknown) {
         if (reqId !== requestSeqRef.current) {
           return;
@@ -190,15 +177,14 @@ export function MetadataPage({
   const handleMetadataUpdated = useCallback(
     (doc: MetadataDocument, message: string) => {
       setLoadedDoc(doc);
-      reportNotice(message, true);
+      pushToast('ok', message);
     },
-    [reportNotice],
+    [pushToast],
   );
 
   async function executeUnlockFields(itemId: number, fields: string[], unlockAll: boolean) {
     setUnlocking(true);
     setError(null);
-    setNotice(null);
     try {
       const updated = await client.unlockItemMetadataFields(itemId, {
         fields: unlockAll ? undefined : fields,
@@ -209,7 +195,7 @@ export function MetadataPage({
       const msg = unlockAll
         ? `Unlocked all metadata fields for item #${updated.item_id}.`
         : `Unlocked ${fields.length} field(s) for item #${updated.item_id} (${updated.locked_fields.length} still locked).`;
-      reportNotice(msg, true);
+      pushToast('ok', msg);
     } catch (err: unknown) {
       if (err instanceof AdminApiError && err.status === 401) {
         onUnauthorized();
@@ -267,7 +253,6 @@ export function MetadataPage({
     const key = `${cand.provider}:${cand.external_id}`;
     setReidApplyingKey(key);
     setError(null);
-    setNotice(null);
     try {
       const updated = await client.scrapeItemMetadata(itemId, {
         provider: cand.provider,
@@ -288,7 +273,7 @@ export function MetadataPage({
         })
         .catch(() => {});
       const msg = `Applied match "${cand.title}" (${cand.provider}:${cand.external_id}) to item #${updated.item_id} (${updated.locked_fields.length} locked fields).`;
-      reportNotice(msg, true);
+      pushToast('ok', msg);
     } catch (err: unknown) {
       if (seqAtStart !== requestSeqRef.current) {
         return;
@@ -310,19 +295,17 @@ export function MetadataPage({
   async function executeMerge(targetId: number, sourceIds: number[]) {
     setMerging(true);
     setError(null);
-    setNotice(null);
     try {
       const res = await client.mergeItems({
         target_item_id: targetId,
         source_item_ids: sourceIds,
       });
-      setMergeResult(res);
       setPendingConfirm(null);
       setMergeResetNonce((n) => n + 1);
       const msg = `Merged ${res.merged_source_ids.length} source item(s) into #${res.target_item_id}: moved ${res.moved_versions} version(s), merged ${res.merged_playstates} playstate(s).`;
-      reportNotice(msg, true);
+      pushToast('ok', msg);
       if (loadedDoc?.item_id === res.target_item_id) {
-        void loadItemById(res.target_item_id, { preserveMergeResult: true });
+        void loadItemById(res.target_item_id);
       }
     } catch (err: unknown) {
       if (err instanceof AdminApiError && err.status === 401) {
@@ -341,7 +324,6 @@ export function MetadataPage({
     const seqAtStart = requestSeqRef.current;
     setSplitting(true);
     setError(null);
-    setNotice(null);
     try {
       const res = await client.splitVersion(sourceItemId, {
         version_id: versionId,
@@ -351,7 +333,7 @@ export function MetadataPage({
       setPendingConfirm(null);
       setSplitResetNonce((n) => n + 1);
       const msg = `Split version #${res.moved_version_id} off item #${res.source_item_id} into new item #${res.new_item_id} (${res.copied_playstates} playstate(s) copied).`;
-      reportNotice(msg, true);
+      pushToast('ok', msg);
       if (loadedDoc?.item_id === sourceItemId) {
         void client
           .getCatalogItem(sourceItemId)
@@ -379,7 +361,6 @@ export function MetadataPage({
     const seqAtStart = requestSeqRef.current;
     setArtworkBusySlot(slot);
     setError(null);
-    setNotice(null);
     try {
       const updated = await client.uploadItemArtwork(itemId, slot, file);
       if (seqAtStart !== requestSeqRef.current) {
@@ -394,9 +375,9 @@ export function MetadataPage({
       } catch {
         // Keep metadata state even if catalog detail refresh fails transiently.
       }
-      reportNotice(
+      pushToast(
+        'ok',
         `Uploaded custom ${slot} artwork for item #${updated.item_id} (artwork field locked).`,
-        true,
       );
     } catch (err: unknown) {
       if (seqAtStart !== requestSeqRef.current) {
@@ -419,7 +400,6 @@ export function MetadataPage({
     const seqAtStart = requestSeqRef.current;
     setArtworkBusySlot(slot);
     setError(null);
-    setNotice(null);
     try {
       const updated = await client.deleteItemArtwork(itemId, slot);
       if (seqAtStart !== requestSeqRef.current) {
@@ -435,7 +415,7 @@ export function MetadataPage({
       } catch {
         // Ignore transient detail refresh errors.
       }
-      reportNotice(`Removed ${slot} artwork from item #${updated.item_id}.`, true);
+      pushToast('ok', `Removed ${slot} artwork from item #${updated.item_id}.`);
     } catch (err: unknown) {
       if (seqAtStart !== requestSeqRef.current) {
         return;
@@ -475,11 +455,6 @@ export function MetadataPage({
           {error}
         </div>
       )}
-      {notice && (
-        <div className="alert alert-ok" role="status">
-          {notice}
-        </div>
-      )}
 
       <MetadataLocatorPanel
         client={client}
@@ -493,13 +468,39 @@ export function MetadataPage({
       />
 
       {!loadedDoc && (
-        <div className="panel" role="status">
-          <div className="empty-state">
-            No catalog item loaded yet. Search by title or enter a Catalog Item ID above and click{' '}
-            <strong>Load Metadata</strong> to edit canonical fields, re-identify against providers,
-            import/export codecs, or split attached versions.
+        <>
+          <div className="panel" role="status">
+            <div className="empty-state">
+              Search by title or enter a Catalog Item ID above to edit canonical fields, re-identify
+              against providers, manage versions, or import codecs.
+            </div>
           </div>
-        </div>
+
+          <details className="panel collapsible-panel">
+            <summary>Merge items by numeric ID</summary>
+            <MetadataIdentityGraphPanel
+              embedded
+              client={client}
+              loadedDoc={null}
+              loadedVersions={loadedVersions}
+              itemIdInput={itemIdInput}
+              merging={merging}
+              mergeResetNonce={mergeResetNonce}
+              splitting={splitting}
+              splitResult={splitResult}
+              splitResetNonce={splitResetNonce}
+              onRequestMerge={(targetId, sourceIds) =>
+                setPendingConfirm({ kind: 'merge', targetId, sourceIds })
+              }
+              onRequestSplit={(sourceItemId, versionId, title) =>
+                setPendingConfirm({ kind: 'split', sourceItemId, versionId, title })
+              }
+              onLoadItemById={navigateAndLoadItem}
+              onError={reportError}
+              onUnauthorized={onUnauthorized}
+            />
+          </details>
+        </>
       )}
 
       {loadedDoc && (
@@ -516,71 +517,126 @@ export function MetadataPage({
             onArtworkValidationError={(msg) => reportError(msg, true)}
           />
 
-          {loadedVersions.length > 0 && (
-            <EditionPanel key={loadedDoc.item_id} client={client} itemId={loadedDoc.item_id}
-              versions={loadedVersions} onUnauthorized={onUnauthorized}
-              onSaved={(id, saved) => setLoadedItemDetail((item) => item?.id === loadedDoc.item_id ? {
-                ...item, versions: item.versions?.map((v) => v.id === id ? { ...v, ...saved } : v),
-              } : item)} />
-          )}
+          <div className="admin-subtabs" role="tablist" aria-label="Metadata workspace sections">
+            {METADATA_WORKSPACE_TABS.map((tab) => {
+              const isActive = activeTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  id={`meta-tab-${tab.id}`}
+                  type="button"
+                  role="tab"
+                  aria-selected={isActive}
+                  aria-controls={`meta-tabpanel-${tab.id}`}
+                  className={`admin-subtab${isActive ? ' is-active' : ''}`}
+                  onClick={() => setActiveTab(tab.id)}
+                >
+                  <span>{tab.label}</span>
+                  {tab.id === 'versions' && (
+                    <span className="badge badge-neutral">{loadedVersions.length}</span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
 
-          <MetadataFieldsEditorPanel
-            client={client}
-            loadedDoc={loadedDoc}
-            unlocking={unlocking}
-            onMetadataUpdated={handleMetadataUpdated}
-            onUnlockFields={handleUnlockFields}
-            onError={reportError}
-            onClearNotice={() => setNotice(null)}
-            onUnauthorized={onUnauthorized}
-          />
+          <div
+            role="tabpanel"
+            id={`meta-tabpanel-${activeTab}`}
+            aria-labelledby={`meta-tab-${activeTab}`}
+            className="page"
+          >
+            {activeTab === 'details' && (
+              <MetadataFieldsEditorPanel
+                client={client}
+                loadedDoc={loadedDoc}
+                unlocking={unlocking}
+                onMetadataUpdated={handleMetadataUpdated}
+                onUnlockFields={handleUnlockFields}
+                onError={reportError}
+                onUnauthorized={onUnauthorized}
+              />
+            )}
 
-          <MetadataReidentifyPanel
-            key={`reid-${loadedDoc.item_id}`}
-            client={client}
-            loadedDoc={loadedDoc}
-            providers={providers}
-            applyingKey={reidApplyingKey}
-            onRequestApplyCandidate={handleRequestApplyCandidate}
-            onError={reportError}
-            onClearNotice={() => setNotice(null)}
-            onUnauthorized={onUnauthorized}
-          />
+            {activeTab === 'match' && (
+              <MetadataReidentifyPanel
+                key={`reid-${loadedDoc.item_id}`}
+                client={client}
+                loadedDoc={loadedDoc}
+                providers={providers}
+                applyingKey={reidApplyingKey}
+                onRequestApplyCandidate={handleRequestApplyCandidate}
+                onError={reportError}
+                onUnauthorized={onUnauthorized}
+              />
+            )}
 
-          <MetadataCodecPanel
-            key={`codec-${loadedDoc.item_id}`}
-            client={client}
-            loadedDoc={loadedDoc}
-            onMetadataUpdated={handleMetadataUpdated}
-            onError={reportError}
-            onNotice={reportNotice}
-            onUnauthorized={onUnauthorized}
-          />
+            {activeTab === 'versions' && (
+              <>
+                {loadedVersions.length > 0 && (
+                  <EditionPanel
+                    key={loadedDoc.item_id}
+                    client={client}
+                    itemId={loadedDoc.item_id}
+                    versions={loadedVersions}
+                    onUnauthorized={onUnauthorized}
+                    onSaved={(id, saved) => {
+                      setLoadedItemDetail((item) =>
+                        item?.id === loadedDoc.item_id
+                          ? {
+                              ...item,
+                              versions: item.versions?.map((v) =>
+                                v.id === id ? { ...v, ...saved } : v,
+                              ),
+                            }
+                          : item,
+                      );
+                      pushToast(
+                        'ok',
+                        saved.edition_key
+                          ? `Updated version #${id} edition group to "${saved.edition_key}".`
+                          : `Reset version #${id} to automatic edition matching.`,
+                      );
+                    }}
+                  />
+                )}
+
+                <MetadataIdentityGraphPanel
+                  client={client}
+                  loadedDoc={loadedDoc}
+                  loadedVersions={loadedVersions}
+                  itemIdInput={itemIdInput}
+                  merging={merging}
+                  mergeResetNonce={mergeResetNonce}
+                  splitting={splitting}
+                  splitResult={splitResult}
+                  splitResetNonce={splitResetNonce}
+                  onRequestMerge={(targetId, sourceIds) =>
+                    setPendingConfirm({ kind: 'merge', targetId, sourceIds })
+                  }
+                  onRequestSplit={(sourceItemId, versionId, title) =>
+                    setPendingConfirm({ kind: 'split', sourceItemId, versionId, title })
+                  }
+                  onLoadItemById={navigateAndLoadItem}
+                  onError={reportError}
+                  onUnauthorized={onUnauthorized}
+                />
+              </>
+            )}
+
+            {activeTab === 'codec' && (
+              <MetadataCodecPanel
+                key={`codec-${loadedDoc.item_id}`}
+                client={client}
+                loadedDoc={loadedDoc}
+                onMetadataUpdated={handleMetadataUpdated}
+                onError={reportError}
+                onUnauthorized={onUnauthorized}
+              />
+            )}
+          </div>
         </>
       )}
-
-      <MetadataIdentityGraphPanel
-        client={client}
-        loadedDoc={loadedDoc}
-        loadedVersions={loadedVersions}
-        itemIdInput={itemIdInput}
-        merging={merging}
-        mergeResult={mergeResult}
-        mergeResetNonce={mergeResetNonce}
-        splitting={splitting}
-        splitResult={splitResult}
-        splitResetNonce={splitResetNonce}
-        onRequestMerge={(targetId, sourceIds) =>
-          setPendingConfirm({ kind: 'merge', targetId, sourceIds })
-        }
-        onRequestSplit={(sourceItemId, versionId, title) =>
-          setPendingConfirm({ kind: 'split', sourceItemId, versionId, title })
-        }
-        onLoadItemById={navigateAndLoadItem}
-        onError={reportError}
-        onClearNotice={() => setNotice(null)}
-        onUnauthorized={onUnauthorized}
-      />
 
       <MetadataConfirmDialog
         pendingConfirm={pendingConfirm}

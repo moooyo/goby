@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import type { AdminUser } from '../../api/adminClient';
+import { validateResetPassword } from './usersHelpers';
 
 export interface UserResetPasswordPanelProps {
   user: AdminUser;
@@ -8,7 +9,6 @@ export interface UserResetPasswordPanelProps {
   resetting: boolean;
   focusNonce: number;
   onSubmitPassword: (user: AdminUser, password: string) => void;
-  onError: (message: string) => void;
   onClose: () => void;
 }
 
@@ -18,17 +18,18 @@ export function UserResetPasswordPanel({
   resetting,
   focusNonce,
   onSubmitPassword,
-  onError,
   onClose,
 }: UserResetPasswordPanelProps) {
   const [passwordValue, setPasswordValue] = useState('');
   const [confirmValue, setConfirmValue] = useState('');
+  const [formError, setFormError] = useState<string | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     setPasswordValue('');
     setConfirmValue('');
+    setFormError(null);
   }, [user.id, focusNonce]);
 
   useEffect(() => {
@@ -41,14 +42,12 @@ export function UserResetPasswordPanel({
 
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (passwordValue.length < 8) {
-      onError('New password must be at least 8 characters.');
+    const validationError = validateResetPassword(passwordValue, confirmValue);
+    if (validationError) {
+      setFormError(validationError);
       return;
     }
-    if (passwordValue !== confirmValue) {
-      onError('Password confirmation does not match.');
-      return;
-    }
+    setFormError(null);
     onSubmitPassword(user, passwordValue);
   }
 
@@ -61,13 +60,19 @@ export function UserResetPasswordPanel({
           </h2>
           <p className="panel-subtitle">
             Calls <code>POST /admin/v1/users/{user.id}/password</code>. Resetting a password
-            immediately revokes all active sessions for this user across the cluster.
+            immediately revokes all active sessions for this user.
           </p>
         </div>
         <button type="button" className="btn btn-ghost btn-sm" onClick={onClose}>
           Close
         </button>
       </div>
+
+      {formError && (
+        <div className="alert alert-err" role="alert">
+          {formError}
+        </div>
+      )}
 
       {isCurrentUser && (
         <div className="alert alert-warn" role="status">

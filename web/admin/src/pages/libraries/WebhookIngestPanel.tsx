@@ -13,8 +13,7 @@ export interface WebhookIngestPanelProps {
   client: AdminClient;
   libraries: LibrarySummary[];
   onIngested: (res: WebhookIngestResponse) => void;
-  onError: (message: string | null, toast?: boolean) => void;
-  onClearSuccess: () => void;
+  onError: (message: string) => void;
   onUnauthorized: () => void;
 }
 
@@ -23,14 +22,13 @@ export function WebhookIngestPanel({
   libraries,
   onIngested,
   onError,
-  onClearSuccess,
   onUnauthorized,
 }: WebhookIngestPanelProps) {
   const [webhookLibraryId, setWebhookLibraryId] = useState('');
   const [webhookPathsText, setWebhookPathsText] = useState('');
   const [webhookTokenInput, setWebhookTokenInput] = useState('');
   const [triggeringWebhook, setTriggeringWebhook] = useState(false);
-  const [webhookResult, setWebhookResult] = useState<WebhookIngestResponse | null>(null);
+  const [formError, setFormError] = useState<string | null>(null);
 
   const webhookEndpointUrl =
     typeof window !== 'undefined'
@@ -41,7 +39,7 @@ export function WebhookIngestPanel({
     event.preventDefault();
     const paths = parseWebhookPaths(webhookPathsText);
     if (paths.length === 0) {
-      onError('Enter at least one relative or absolute media path for webhook ingest.');
+      setFormError('Enter at least one relative or absolute media path for webhook ingest.');
       return;
     }
 
@@ -49,19 +47,17 @@ export function WebhookIngestPanel({
     if (webhookLibraryId.trim()) {
       const parsedLibId = Number.parseInt(webhookLibraryId.trim(), 10);
       if (!Number.isSafeInteger(parsedLibId) || parsedLibId <= 0) {
-        onError('Select a valid target library for webhook ingest.');
+        setFormError('Select a valid target library for webhook ingest.');
         return;
       }
       payload.library_id = parsedLibId;
     }
 
     setTriggeringWebhook(true);
-    onError(null);
-    onClearSuccess();
+    setFormError(null);
     const trimmedWebhookToken = webhookTokenInput.trim();
     try {
       const res = await client.triggerWebhookIngest(payload, trimmedWebhookToken || undefined);
-      setWebhookResult(res);
       setWebhookPathsText('');
       onIngested(res);
     } catch (err: unknown) {
@@ -70,7 +66,7 @@ export function WebhookIngestPanel({
         onUnauthorized();
         return;
       }
-      onError(classified.message, true);
+      onError(classified.message);
     } finally {
       setTriggeringWebhook(false);
     }
@@ -97,6 +93,12 @@ export function WebhookIngestPanel({
               library root.
             </p>
           </div>
+
+          {formError && (
+            <div className="alert alert-err" role="alert">
+              {formError}
+            </div>
+          )}
 
           <form className="form-stack" onSubmit={handleTriggerWebhookIngest}>
             <div className="field">
@@ -155,21 +157,13 @@ export function WebhookIngestPanel({
               </button>
             </div>
           </form>
-
-          {webhookResult && (
-            <div className="alert alert-ok" role="status">
-              Library <code>#{webhookResult.library_id}</code> · enqueued{' '}
-              <strong>{webhookResult.jobs_enqueued}</strong> job(s) for prefixes:{' '}
-              <code>{webhookResult.prefixes.join(', ') || '—'}</code>
-            </div>
-          )}
         </div>
 
         <div className="subpanel">
           <div>
             <h3 className="subpanel-title">Radarr / Sonarr / Native Endpoint</h3>
             <p className="panel-subtitle">
-              Configure external media managers to POST directly to this node (or any node behind
+              Configure external media managers to POST directly to this Goby server (or through
               your reverse proxy).
             </p>
           </div>

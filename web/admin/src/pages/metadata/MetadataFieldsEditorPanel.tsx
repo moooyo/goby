@@ -17,7 +17,6 @@ export interface MetadataFieldsEditorPanelProps {
   onMetadataUpdated: (doc: MetadataDocument, message: string) => void;
   onUnlockFields: (fields: string[], unlockAll: boolean) => void;
   onError: (message: string | null, toast?: boolean) => void;
-  onClearNotice: () => void;
   onUnauthorized: () => void;
 }
 
@@ -28,7 +27,6 @@ export function MetadataFieldsEditorPanel({
   onMetadataUpdated,
   onUnlockFields,
   onError,
-  onClearNotice,
   onUnauthorized,
 }: MetadataFieldsEditorPanelProps) {
   const [kind, setKind] = useState<CanonicalKind>('movie');
@@ -126,7 +124,6 @@ export function MetadataFieldsEditorPanel({
 
     setSaving(true);
     onError(null);
-    onClearNotice();
     try {
       const updated = await client.updateItemMetadata(itemId, {
         metadata: nextMeta,

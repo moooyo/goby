@@ -10,6 +10,7 @@ export type { AdminSection };
 export interface NavBadges {
   readonly activeStreams?: number;
   readonly healthIssues?: number;
+  readonly activeJobs?: number;
 }
 
 export interface LayoutProps {
@@ -27,9 +28,9 @@ export interface LayoutProps {
 }
 
 const NAV_ITEMS: ReadonlyArray<{ id: AdminSection; label: string; hint: string }> = [
-  { id: 'overview', label: 'Overview', hint: 'Health & OpenMetrics' },
+  { id: 'overview', label: 'Overview', hint: 'Health & runtime' },
   { id: 'users', label: 'Users & RBAC', hint: 'Policies & sessions' },
-  { id: 'libraries', label: 'Libraries', hint: 'Distributed scan jobs' },
+  { id: 'libraries', label: 'Libraries', hint: 'Media roots & scan jobs' },
   { id: 'metadata', label: 'Metadata', hint: 'goby.meta.v1 & codecs' },
   { id: 'diagnostics', label: 'Media Health', hint: 'Unmatched, probes & missing' },
   { id: 'playback', label: 'Active Playback', hint: 'Live streams & diagnostics' },
@@ -209,6 +210,7 @@ export function Layout({
             const active = item.id === section;
             const streamCount = item.id === 'playback' ? badges?.activeStreams ?? 0 : 0;
             const issueCount = item.id === 'diagnostics' ? badges?.healthIssues ?? 0 : 0;
+            const jobCount = item.id === 'libraries' ? badges?.activeJobs ?? 0 : 0;
             return (
               <button
                 key={item.id}
@@ -226,6 +228,15 @@ export function Layout({
                       title={`${streamCount} active playback stream${streamCount === 1 ? '' : 's'}`}
                     >
                       {streamCount}
+                    </span>
+                  )}
+                  {jobCount > 0 && (
+                    <span
+                      className="nav-badge nav-badge--live"
+                      data-testid="nav-badge-libraries"
+                      title={`${jobCount} active background job${jobCount === 1 ? '' : 's'}`}
+                    >
+                      {jobCount}
                     </span>
                   )}
                   {issueCount > 0 && (
@@ -249,7 +260,7 @@ export function Layout({
             <span className={`status-dot ${health?.status === 'ok' ? 'is-ok' : 'is-warn'}`} />
             <div className="node-status-meta">
               <div className="node-status-label">
-                {health ? `Node ${health.node_id}` : 'Checking node...'}
+                {health ? `Server ${health.node_id}` : 'Checking server...'}
               </div>
               <div className="node-status-sub">
                 {health ? `Status: ${health.status}` : 'GET /healthz'} ·{' '}

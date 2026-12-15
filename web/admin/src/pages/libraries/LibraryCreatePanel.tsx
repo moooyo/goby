@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { AdminApiError } from '../../api/adminClient';
 import type { AdminClient, LibraryKind, LibrarySummary } from '../../api/adminClient';
@@ -6,36 +6,45 @@ import { LIBRARY_KINDS } from './librariesHelpers';
 
 export interface LibraryCreatePanelProps {
   client: AdminClient;
+  focusNonce?: number;
   onCreated: (library: LibrarySummary) => Promise<void> | void;
-  onError: (message: string | null, toast?: boolean) => void;
-  onClearSuccess: () => void;
+  onError: (message: string) => void;
+  onClose?: () => void;
   onUnauthorized: () => void;
 }
 
 export function LibraryCreatePanel({
   client,
+  focusNonce = 0,
   onCreated,
   onError,
-  onClearSuccess,
+  onClose,
   onUnauthorized,
 }: LibraryCreatePanelProps) {
   const [newName, setNewName] = useState('');
   const [newKind, setNewKind] = useState<LibraryKind>('movie');
   const [newStorageUri, setNewStorageUri] = useState('');
   const [creating, setCreating] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+  const nameInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (focusNonce > 0) {
+      nameInputRef.current?.focus({ preventScroll: true });
+    }
+  }, [focusNonce]);
 
   async function handleCreateLibrary(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const trimmedName = newName.trim();
     const trimmedUri = newStorageUri.trim();
     if (!trimmedName || !trimmedUri) {
-      onError('Library name and read-only path are required.');
+      setFormError('Library name and read-only path are required.');
       return;
     }
 
     setCreating(true);
-    onError(null);
-    onClearSuccess();
+    setFormError(null);
     try {
       const created = await client.createLibrary({
         name: trimmedName,
@@ -51,14 +60,14 @@ export function LibraryCreatePanel({
         return;
       }
       const msg = err instanceof Error ? err.message : 'Failed to create library.';
-      onError(msg, true);
+      onError(msg);
     } finally {
       setCreating(false);
     }
   }
 
   return (
-    <div className="panel">
+    <div className="panel panel-highlight">
       <div className="panel-header">
         <div>
           <h2 className="panel-title">Add Library</h2>
@@ -66,12 +75,24 @@ export function LibraryCreatePanel({
             Register a read-only media root via <code>POST /admin/v1/libraries</code>.
           </p>
         </div>
+        {onClose && (
+          <button type="button" className="btn btn-ghost btn-sm" onClick={onClose}>
+            Close
+          </button>
+        )}
       </div>
+
+      {formError && (
+        <div className="alert alert-err" role="alert">
+          {formError}
+        </div>
+      )}
 
       <form className="form-grid" onSubmit={handleCreateLibrary}>
         <div className="field">
           <label htmlFor="create-library-name">Library name</label>
           <input
+            ref={nameInputRef}
             id="create-library-name"
             type="text"
             placeholder="e.g. TV Shows"
@@ -115,6 +136,11 @@ export function LibraryCreatePanel({
           <button type="submit" className="btn btn-primary" disabled={creating}>
             {creating ? 'Adding...' : 'Add library'}
           </button>
+          {onClose && (
+            <button type="button" className="btn btn-ghost" onClick={onClose} disabled={creating}>
+              Cancel
+            </button>
+          )}
         </div>
       </form>
     </div>

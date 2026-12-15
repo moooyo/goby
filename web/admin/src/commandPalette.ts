@@ -1,27 +1,34 @@
+import type { CatalogSearchItem, LibrarySummary } from './api/adminClient';
 import type { AdminSection, DiagnosticsRouteCategory } from './router';
 
 export type CommandAction =
   | { readonly kind: 'section'; readonly section: AdminSection }
   | { readonly kind: 'diagnostics'; readonly category: DiagnosticsRouteCategory }
+  | { readonly kind: 'metadata_item'; readonly itemId: number }
+  | { readonly kind: 'scan_library'; readonly libraryId: number; readonly libraryName: string }
+  | { readonly kind: 'open_failed_jobs' }
   | { readonly kind: 'toggle_theme' };
 
 export interface CommandPaletteItem {
   readonly id: string;
   readonly label: string;
   readonly hint: string;
-  readonly group: 'Navigate' | 'Media Health' | 'Actions';
+  readonly group: 'Navigate' | 'Catalog' | 'Media Health' | 'Actions';
   readonly keywords: readonly string[];
   readonly action: CommandAction;
 }
 
-export function buildAdminCommands(theme: 'dark' | 'light'): readonly CommandPaletteItem[] {
-  return [
+export function buildAdminCommands(
+  theme: 'dark' | 'light',
+  libraries: readonly Pick<LibrarySummary, 'id' | 'name' | 'kind'>[] = [],
+): readonly CommandPaletteItem[] {
+  const base: CommandPaletteItem[] = [
     {
       id: 'nav:overview',
-      label: 'Cluster Overview',
-      hint: 'Node health, KPIs & OpenMetrics',
+      label: 'Server Overview',
+      hint: 'Server health, engine KPIs & OpenMetrics',
       group: 'Navigate',
-      keywords: ['home', 'dashboard', 'healthz', 'metrics', 'prometheus'],
+      keywords: ['home', 'dashboard', 'server', 'cluster', 'healthz', 'metrics', 'prometheus'],
       action: { kind: 'section', section: 'overview' },
     },
     {
@@ -97,14 +104,49 @@ export function buildAdminCommands(theme: 'dark' | 'light'): readonly CommandPal
       action: { kind: 'diagnostics', category: 'duplicates' },
     },
     {
-      id: 'action:theme',
-      label: theme === 'dark' ? 'Switch to Light Theme' : 'Switch to Dark Theme',
-      hint: 'Toggle admin console color theme',
+      id: 'action:failed-jobs',
+      label: 'Inspect Failed Background Jobs',
+      hint: 'Open background job queue filtered to failed jobs',
       group: 'Actions',
-      keywords: ['theme', 'dark', 'light', 'appearance', 'color'],
-      action: { kind: 'toggle_theme' },
+      keywords: ['jobs', 'failed', 'error', 'queue', 'background', 'retry'],
+      action: { kind: 'open_failed_jobs' },
     },
   ];
+
+  for (const lib of libraries) {
+    base.push({
+      id: `action:scan:${lib.id}`,
+      label: `Scan Library: ${lib.name}`,
+      hint: `Enqueue scan for ${lib.kind} library #${lib.id}`,
+      group: 'Actions',
+      keywords: ['scan', 'library', 'refresh', 'ingest', lib.name.toLowerCase(), lib.kind],
+      action: { kind: 'scan_library', libraryId: lib.id, libraryName: lib.name },
+    });
+  }
+
+  base.push({
+    id: 'action:theme',
+    label: theme === 'dark' ? 'Switch to Light Theme' : 'Switch to Dark Theme',
+    hint: 'Toggle admin console color theme',
+    group: 'Actions',
+    keywords: ['theme', 'dark', 'light', 'appearance', 'color'],
+    action: { kind: 'toggle_theme' },
+  });
+
+  return base;
+}
+
+export function buildCatalogSearchCommands(
+  items: readonly Pick<CatalogSearchItem, 'id' | 'title' | 'kind' | 'release_year'>[],
+): CommandPaletteItem[] {
+  return items.map((item) => ({
+    id: `catalog:${item.id}`,
+    label: item.title,
+    hint: `${item.kind}${item.release_year ? ` · ${item.release_year}` : ''} · Metadata #${item.id}`,
+    group: 'Catalog',
+    keywords: [item.title.toLowerCase(), item.kind, String(item.id)],
+    action: { kind: 'metadata_item', itemId: item.id },
+  }));
 }
 
 export function filterAdminCommands(

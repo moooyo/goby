@@ -10,6 +10,7 @@ export interface UserEditPolicyPanelProps {
   setDraft: Dispatch<SetStateAction<PolicyDraft | null>>;
   libraries: LibrarySummary[];
   librariesError: string | null;
+  formError: string | null;
   saving: boolean;
   focusNonce: number;
   onSubmit: (event: FormEvent<HTMLFormElement>) => void;
@@ -22,6 +23,7 @@ export function UserEditPolicyPanel({
   setDraft,
   libraries,
   librariesError,
+  formError,
   saving,
   focusNonce,
   onSubmit,
@@ -54,6 +56,12 @@ export function UserEditPolicyPanel({
           Close
         </button>
       </div>
+
+      {formError && (
+        <div className="alert alert-err" role="alert">
+          {formError}
+        </div>
+      )}
 
       <form className="form-grid" onSubmit={onSubmit}>
         <div className="field">
