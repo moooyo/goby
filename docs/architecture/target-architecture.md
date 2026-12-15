@@ -2,7 +2,7 @@
 
 [Current implementation](README.md) · [Runtime and consistency](clean-room-architecture-rfc.md) · [Library and storage](library-and-storage.md) · [Playback](playback.md)
 
-This document defines the target architecture for Goby when designed from first principles without multi-replica high availability (HA) or strong distributed consistency requirements. The [current architecture chapters](README.md) describe the code shipped at `e62d2b43`; this document is the blueprint that supersedes them as modules are simplified and consolidated.
+This document defines the target architecture for Goby when designed from first principles without multi-replica high availability (HA) or strong distributed consistency requirements. **Status: Converged on `main`.** All five simplification phases—plus zero-copy shared Arena FD (`memfd_create`) + `sendfile(2)` media output, direct in-memory pure-Go L3 CMAF indexing, single-point client seek coalescing, unified `PlaybackAdapter` lifecycle, split PG `custom_blobs` / disposable local derivative storage, and ephemeral PG17 template-database testing (`pgtest`)—have landed in the [current architecture chapters](README.md). This blueprint is retained alongside them as the design rationale.
 
 ## Premises and non-goals
 

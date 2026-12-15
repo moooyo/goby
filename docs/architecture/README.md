@@ -24,33 +24,32 @@ flowchart LR
     Native --> Core["Catalog, identity, planning and playstate"]
     Ops --> Core
     Emby --> Core
-    Core --> PG[("PostgreSQL 17")]
-    Core --> Index["goby-search (Tantivy)"]
-    Core -->|"in-process bus"| Index
-    Web -->|"authorized media requests"| Media["Media delivery"]
+    Core --> PG[("PostgreSQL 17 (state + custom_blobs)")]
+    Core -->|"CatalogProjector / direct callbacks"| Index["goby-search (Tantivy)"]
+    Web -->|"stateless signed media requests"| Media["Media delivery"]
     Emby --> Media
     Media --> Origin[("Read-only media")]
-    Media --> Blobs[("Blob store")]
-    Media --> Cache["Local segment cache"]
+    Media --> Blobs[("LayeredStore: PG custom_blobs + local NVMe derivatives")]
+    Media --> Cache["Local segment cache (Arena FD + sendfile)"]
     Media --> Scheduler["Compute scheduler"]
-    Scheduler --> Worker["goby-media-worker (--profile gpu|cpu|font)"]
+    Scheduler -->|"SCM_RIGHTS (in/out/arena FD)"| Worker["goby-media-worker (--profile gpu|cpu|font)"]
     Jobs["Ingest and maintenance"] --> PG
     Jobs --> Origin
     Jobs --> Blobs
     Jobs --> Worker
 ```
 
-One `goby` server process owns all HTTP surfaces (including optional embedded Web Player and Web Admin SPAs built with `-tags embed_ui`), domain services, scheduling, and background jobs. PostgreSQL 17 is the sole durable transaction boundary. Two locally managed Rust subprocesses isolate native dependencies: `goby-search` owns the local Tantivy full-text index, and `goby-media-worker` (`--profile gpu|cpu|font`) isolates FFmpeg/libplacebo/libass/HarfBuzz media execution without opening network sockets.
+One `goby` server process owns all HTTP surfaces (including optional embedded Web Player and Web Admin SPAs built with `-tags embed_ui`), domain services, scheduling, and background jobs. PostgreSQL 17 is the sole durable transaction boundary and also stores small irreplaceable curated assets (`custom_blobs`). Two locally managed Rust subprocesses isolate native dependencies: `goby-search` owns the local Tantivy full-text index, and `goby-media-worker` (`--profile gpu|cpu|font`) isolates FFmpeg/libplacebo/libass/HarfBuzz media execution without opening network sockets.
 
 ### Four decisions that shape the system
 
-**Separate authority from projection.** PostgreSQL owns catalog relationships, grants, presentation order, progress and durable jobs. Original media bytes belong to read-only storage. Referenced blobs may be irreplaceable even when their keys are in the database. Search, delivery metadata, on-demand container indexes and local segment caches are accelerators. A cache cannot grant access, and deleting a cache is not a data migration.
+**Separate authority from projection.** PostgreSQL owns catalog relationships, grants, presentation order, progress, durable jobs, and irreplaceable curated custom assets (`custom_blobs`). Original media bytes belong to read-only storage. Local derived files (extracted subtitles, BIF, thumbnails, container index blobs), search projections, delivery metadata, and local segment caches are rebuildable accelerators. A cache cannot grant access, and deleting a cache is not a data migration.
 
 **Separate the choice of media from its execution.** A version may span several files; a file may cover several episodes. Selecting a version is not selecting a codec. Select an equivalent source, map tracks by meaning, fix the logical window, then choose video, audio, subtitle and transport actions. Compute only the transformations the receiver needs and policy permits. The preferred plan, the worker profile actually used and the first presented frame are three different observations.
 
-**Keep work proportional to current demand.** The frequent path is another byte range or fragment, not a full catalog load. Avoid decoding or moving unnecessary bytes first; then bound retained and in-flight memory separately. Reads may share immutable pages, viewers may share a producer, and immediate playhead demand always preempts speculative prefetch. None of these imply shared file position, shared authorization or shared resume ownership.
+**Keep work proportional to current demand.** The frequent path is another byte range or fragment, not a full catalog load. Avoid decoding or moving unnecessary bytes first; then bound retained and in-flight memory separately. Reads may share immutable pages, viewers may share a producer, transcode output flows through shared Arena file descriptors and kernel `sendfile(2)` without copying video payloads into Go heap, and immediate playhead demand always preempts speculative prefetch. None of these imply shared file position, shared authorization or shared resume ownership.
 
-**Recover through durable facts, not live connections.** PostgreSQL commits catalog state, playback history and durable jobs. Standard PostgreSQL (`pg_dump`/`pg_restore`) plus blob-directory snapshots provide disaster recovery. Derived caches and local Tantivy indexes rebuild cleanly from committed rows.
+**Recover through durable facts, not live connections.** PostgreSQL commits catalog state, curated custom blobs, playback history and durable jobs. Standard PostgreSQL backups (`pgBackRest` or `pg_dump`/`pg_restore`) capture 100% of authoritative state. Local derivative caches, segment spills and Tantivy indexes rebuild cleanly from committed rows.
 
 ## Product and protocol boundaries
 
@@ -67,11 +66,11 @@ The first-party product is web-only. Native means Goby's own protocol, not an in
 
 ## One item through the system
 
-1. A scan discovers a file under a library root. The ingest transaction records the item, version, physical asset and applicable presentation segments, queues durable follow-up work and publishes an in-process catalog invalidation event. Discovery can succeed while probe facts are still pending.
-2. In-process listeners invalidate cached item details immediately and trigger incremental Tantivy indexing from committed PostgreSQL rows.
-3. The player negotiates a playback session. The selected plan fixes the source revision, timeline, allowed routes and compatible tracks.
-4. A direct reader seeks in the original file. A remux reader builds or reuses a pure-Go MP4/MKV container index and copies selected samples into fMP4. A transcode subscribes to a local `goby-media-worker` producer only on a cache miss; if a second viewer joins, one viewer's seek cannot invalidate the other's bytes.
-5. First presentation updates durable resume state. Progress is coalesced; stop commits synchronously. A lost connection leaves an expired in-memory active session, not a fabricated completion.
+1. A directory-tree scan discovers a file under a library root without requiring global lexical walk ordering. The ingest transaction records the item, version, physical asset and applicable presentation segments, queues durable follow-up work and passes a typed `CatalogDelta` directly to `CatalogProjector`. Discovery can succeed while probe facts are still pending.
+2. `CatalogProjector` synchronously invalidates cached item/asset details, queues incremental Tantivy indexing (`SearchSyncer.EnqueueDelta`) from committed PostgreSQL rows, and pushes SSE refresh hints.
+3. The player negotiates a playback session. The selected plan fixes the source revision, timeline, allowed routes, immutable direct route claims and compatible tracks.
+4. A direct reader validates the signed route claims and seeks in the original file with zero database lookups on hot Range requests. A remux reader builds or reuses a pure-Go MP4/MKV container index directly in memory (with async background blob persistence) and copies selected samples into fMP4. A transcode subscribes to a local `goby-media-worker` producer only on a cache miss, streaming zero-copy shared Arena FD slices via `sendfile(2)`; if a second viewer joins, one viewer's seek cannot invalidate the other's bytes.
+5. First presentation updates durable resume state and the single authoritative 64-shard `playstate` live overlay. Progress is coalesced; stop commits synchronously. A lost connection leaves an expired in-memory active session, not a fabricated completion.
 6. A replacement file increments `media_revision`, invalidating cached pages, container indexes and segments for that asset.
 
 ## What the architecture does not guarantee
