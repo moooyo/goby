@@ -3,14 +3,20 @@
 package segcache
 
 import (
-	"fmt"
+	"errors"
+	"io"
 	"os"
 	"runtime"
 	"syscall"
 	"unsafe"
 )
 
-const mfdCloexec = 0x0001
+const (
+	mfdCloexec        = 0x0001
+	fallocFlKeepSize  = 0x01
+	fallocFlPunchHole = 0x02
+	maxSendfileChunk  = 4 << 20
+)
 
 func sysMemfdCreate() (uintptr, bool) {
 	switch runtime.GOARCH {
@@ -43,19 +49,82 @@ func createArenaOSFile() (*os.File, error) {
 	return createUnlinkedTempArena()
 }
 
-// openIndependentArenaFD opens an independent kernel file description (with
-// its own seek offset) referencing the same memfd or unlinked inode via
-// /proc/self/fd so concurrent HTTP goroutines can invoke kernel sendfile(2)
-// without colliding on the shared ArenaFile cursor.
-func openIndependentArenaFD(f *os.File) (*os.File, bool) {
-	if f == nil {
-		return nil, false
+// punchArenaHole releases whole OS page-aligned interior ranges within
+// [offset, offset+length) back to the kernel via FALLOC_FL_PUNCH_HOLE |
+// FALLOC_FL_KEEP_SIZE without altering file size or touching boundary pages.
+func punchArenaHole(f *os.File, offset, length int64) error {
+	if f == nil || offset < 0 || length <= 0 {
+		return nil
 	}
-	fd := f.Fd()
-	dup, err := os.Open(fmt.Sprintf("/proc/self/fd/%d", fd))
+	pageSize := int64(os.Getpagesize())
+	if pageSize < 4096 {
+		pageSize = 4096
+	}
+	alignedStart := (offset + pageSize - 1) &^ (pageSize - 1)
+	alignedEnd := (offset + length) &^ (pageSize - 1)
+	if alignedEnd <= alignedStart {
+		return nil
+	}
+	err := syscall.Fallocate(int(f.Fd()), fallocFlKeepSize|fallocFlPunchHole, alignedStart, alignedEnd-alignedStart)
 	runtime.KeepAlive(f)
-	if err != nil {
-		return nil, false
+	return err
+}
+
+// sendfileArenaRange transfers [offset, offset+length) from f directly into w
+// via Linux sendfile(2) with an explicit &offset pointer whenever w implements
+// syscall.Conn. Explicit offsets never mutate f's shared seek cursor, making
+// concurrent transfers safe with zero /proc/self/fd open/close syscalls.
+func sendfileArenaRange(w io.Writer, f *os.File, offset, length int64) (written int64, handled bool, err error) {
+	sc, ok := w.(syscall.Conn)
+	if !ok || f == nil {
+		return 0, false, nil
 	}
-	return dup, true
+	rawConn, rerr := sc.SyscallConn()
+	if rerr != nil {
+		return 0, false, nil
+	}
+
+	inFD := int(f.Fd())
+	defer runtime.KeepAlive(f)
+
+	curOff := offset
+	rem := length
+	var sendErr error
+
+	werr := rawConn.Write(func(outFD uintptr) bool {
+		for rem > 0 {
+			chunk := rem
+			if chunk > maxSendfileChunk {
+				chunk = maxSendfileChunk
+			}
+			n, serr := syscall.Sendfile(int(outFD), inFD, &curOff, int(chunk))
+			if n > 0 {
+				written += int64(n)
+				rem -= int64(n)
+			}
+			if serr == syscall.EINTR {
+				continue
+			}
+			if serr == syscall.EAGAIN || serr == syscall.EWOULDBLOCK {
+				return false
+			}
+			if serr != nil {
+				sendErr = serr
+				return true
+			}
+			if n == 0 {
+				sendErr = io.ErrUnexpectedEOF
+				return true
+			}
+		}
+		return true
+	})
+
+	if written == 0 && (errors.Is(sendErr, syscall.EINVAL) || errors.Is(sendErr, syscall.ENOSYS) || errors.Is(sendErr, syscall.EOPNOTSUPP)) {
+		return 0, false, nil
+	}
+	if werr != nil {
+		return written, true, werr
+	}
+	return written, true, sendErr
 }

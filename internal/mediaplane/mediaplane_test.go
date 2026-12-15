@@ -2869,7 +2869,7 @@ func TestColdProgressiveStreamNoStoreAndAbortOnTruncation(t *testing.T) {
 
 	var failMidStream atomic.Bool
 	tc := &stubProgressiveTranscoder{
-		streamFn: func(_ context.Context, _ TranscodeRequest, writeChunk func([]byte) error) (bool, error) {
+		streamFn: func(ctx context.Context, req TranscodeRequest, writeChunk func([]byte) error) (bool, error) {
 			if err := writeChunk([]byte("chunk-0-")); err != nil {
 				return false, err
 			}
@@ -2879,6 +2879,15 @@ func TestColdProgressiveStreamNoStoreAndAbortOnTruncation(t *testing.T) {
 			if err := writeChunk([]byte("chunk-1")); err != nil {
 				return false, err
 			}
+			// Mirror compute.Scheduler caching completed segments directly.
+			_ = segStore.Put(ctx, segcache.SegmentKey{
+				Timeline:      segcache.Timeline{GridMS: req.GridMS},
+				AssetID:       req.Asset.AssetID,
+				MediaRevision: req.Asset.MediaRevision,
+				ProfileHash:   req.ProfileHash,
+				Track:         req.Track,
+				Index:         req.SegmentIndex,
+			}, []byte("chunk-0-chunk-1"))
 			return false, nil
 		},
 	}

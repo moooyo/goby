@@ -32,8 +32,9 @@ func createUnlinkedTempArena() (*os.File, error) {
 // transcode job's zero-copy media output. Once all references are released,
 // the underlying *os.File is closed and its kernel pages are reclaimed.
 type ArenaFile struct {
-	file *os.File
-	refs atomic.Int32
+	file      *os.File
+	refs      atomic.Int32
+	punchPins atomic.Int32
 }
 
 // NewArenaFile allocates a fresh shared ArenaFile with an initial reference
@@ -127,11 +128,40 @@ func (a *ArenaFile) ReadRange(offset, length int64) ([]byte, error) {
 	return buf, nil
 }
 
-// WriteRangeTo streams [offset, offset+length) into w. On Linux, it opens an
-// independent /proc/self/fd file description and uses io.Copy over
-// *io.LimitedReader{R: *os.File} so net/http triggers kernel sendfile(2) zero-copy.
-// Elsewhere (or if /proc is unavailable), it streams via pread(2) using a
-// pooled 64 KiB buffer with zero full-segment heap allocation.
+// PinPunch increments the active-producer pin count, preventing hole punching
+// while live borrowed in-flight readers still access ranges of this ArenaFile.
+func (a *ArenaFile) PinPunch() {
+	if a != nil {
+		a.punchPins.Add(1)
+	}
+}
+
+// UnpinPunch decrements the active-producer pin count previously acquired via PinPunch.
+func (a *ArenaFile) UnpinPunch() {
+	if a != nil {
+		a.punchPins.Add(-1)
+	}
+}
+
+// PunchHole releases whole OS page-aligned interior ranges within
+// [offset, offset+length) back to the kernel via FALLOC_FL_PUNCH_HOLE |
+// FALLOC_FL_KEEP_SIZE on Linux. Partial boundary pages are preserved so
+// adjacent segments sharing a page are never affected.
+func (a *ArenaFile) PunchHole(offset, length int64) error {
+	if a == nil || a.file == nil || offset < 0 || length <= 0 {
+		return nil
+	}
+	if a.punchPins.Load() > 0 || a.refs.Load() <= 0 {
+		return nil
+	}
+	return punchArenaHole(a.file, offset, length)
+}
+
+// WriteRangeTo streams [offset, offset+length) into w. On Linux, when w
+// implements syscall.Conn, it transfers directly via sendfile(2) with an
+// explicit &offset pointer (thread-safe with zero /proc/self/fd syscalls).
+// Otherwise it streams via pread(2) using a pooled 64 KiB buffer with zero
+// full-segment heap allocation.
 func (a *ArenaFile) WriteRangeTo(w io.Writer, offset, length int64) (int64, error) {
 	if a == nil || a.file == nil {
 		return 0, os.ErrClosed
@@ -143,21 +173,69 @@ func (a *ArenaFile) WriteRangeTo(w io.Writer, offset, length int64) (int64, erro
 		return 0, nil
 	}
 
-	if dup, ok := openIndependentArenaFD(a.file); ok {
-		defer dup.Close()
-		if offset > 0 {
-			if _, err := dup.Seek(offset, io.SeekStart); err != nil {
-				return 0, err
-			}
-		}
-		n, err := io.Copy(w, &io.LimitedReader{R: dup, N: length})
-		if err == nil && n < length {
-			return n, io.ErrUnexpectedEOF
-		}
+	if n, handled, err := sendfileArenaRange(w, a.file, offset, length); handled {
 		return n, err
 	}
 
 	return preadCopyRange(w, a.file, offset, length)
+}
+
+// arenaSlice tracks per-segment reader refcounts and eviction state for an
+// ArenaFile-backed RingStore entry so evicted pages can be hole-punched
+// immediately once the last concurrent reader finishes.
+type arenaSlice struct {
+	arena   *ArenaFile
+	offset  int64
+	length  int64
+	readers atomic.Int32
+	evicted atomic.Bool
+	punched atomic.Bool
+}
+
+type arenaSliceRelease struct {
+	slice *arenaSlice
+	punch bool
+}
+
+func (s *arenaSlice) acquireReader() bool {
+	if s == nil || s.arena == nil {
+		return false
+	}
+	if !s.arena.Acquire() {
+		return false
+	}
+	s.readers.Add(1)
+	return true
+}
+
+func (s *arenaSlice) releaseReader() error {
+	if s == nil || s.arena == nil {
+		return nil
+	}
+	if s.readers.Add(-1) == 0 && s.evicted.Load() && s.punched.CompareAndSwap(false, true) {
+		_ = s.arena.PunchHole(s.offset, s.length)
+	}
+	return s.arena.Release()
+}
+
+func (s *arenaSlice) releaseEntry(punch bool) error {
+	if s == nil || s.arena == nil {
+		return nil
+	}
+	if punch {
+		s.evicted.Store(true)
+		if s.readers.Load() == 0 && s.punched.CompareAndSwap(false, true) {
+			_ = s.arena.PunchHole(s.offset, s.length)
+		}
+	}
+	return s.arena.Release()
+}
+
+func slicesOverlap(sl *arenaSlice, arena *ArenaFile, offset, length int64) bool {
+	if sl == nil || sl.arena != arena {
+		return false
+	}
+	return sl.offset < offset+length && offset < sl.offset+sl.length
 }
 
 // SegmentHandle represents a readable immutable segment or sub-segment part
@@ -166,6 +244,7 @@ func (a *ArenaFile) WriteRangeTo(w io.Writer, offset, length int64) (int64, erro
 type SegmentHandle struct {
 	data     []byte
 	arena    *ArenaFile
+	slice    *arenaSlice
 	file     *os.File
 	offset   int64
 	length   int64
@@ -245,6 +324,9 @@ func (h *SegmentHandle) Close() error {
 	}
 	if !h.closed.CompareAndSwap(false, true) {
 		return nil
+	}
+	if h.slice != nil {
+		return h.slice.releaseReader()
 	}
 	if h.arena != nil {
 		return h.arena.Release()
@@ -424,10 +506,10 @@ func writeAllBytes(w io.Writer, b []byte) (int64, error) {
 	return written, nil
 }
 
-func releaseArenaFiles(arenas []*ArenaFile) {
-	for _, a := range arenas {
-		if a != nil {
-			_ = a.Release()
+func releaseArenaSlices(slices []arenaSliceRelease) {
+	for _, r := range slices {
+		if r.slice != nil {
+			_ = r.slice.releaseEntry(r.punch)
 		}
 	}
 }

@@ -294,6 +294,21 @@ func TestArenaZeroCopyEndToEndProgressiveAndFanout(t *testing.T) {
 		t.Fatalf("subA parts=%d arenaParts=%d, want 3/3 progressive zero-copy parts", subAParts, subAArenaParts)
 	}
 
+	// Verify init.mp4 (segIdx == -1) was copied out of the shared ArenaFile via
+	// PutOwned so a tiny init segment never pins a multi-segment memfd batch.
+	hInit, err := cache.OpenSegment(ctx, makeReq(1, 0).CacheKey(-1))
+	if err != nil {
+		t.Fatalf("cache.OpenSegment(init): %v", err)
+	}
+	defer hInit.Close()
+	if hInit.IsArenaBacked() {
+		t.Fatal("expected init.mp4 (segIdx=-1) to be copied out via PutOwned rather than pinning ArenaFile")
+	}
+	initBytes, err := hInit.Bytes()
+	if err != nil || string(initBytes) != "ARENA-INIT-MOOV" {
+		t.Fatalf("cached init.mp4 = (%q, %v), want ARENA-INIT-MOOV", string(initBytes), err)
+	}
+
 	// Verify seg 0 was committed to segcache as ONE contiguous zero-copy Arena entry!
 	hCached, err := cache.OpenSegment(ctx, makeReq(1, 0).CacheKey(0))
 	if err != nil {

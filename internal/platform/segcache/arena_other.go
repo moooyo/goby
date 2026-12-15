@@ -2,12 +2,19 @@
 
 package segcache
 
-import "os"
+import (
+	"io"
+	"os"
+)
 
 func createArenaOSFile() (*os.File, error) {
 	return createUnlinkedTempArena()
 }
 
-func openIndependentArenaFD(_ *os.File) (*os.File, bool) {
-	return nil, false
+func punchArenaHole(_ *os.File, _, _ int64) error {
+	return nil
+}
+
+func sendfileArenaRange(_ io.Writer, _ *os.File, _, _ int64) (int64, bool, error) {
+	return 0, false, nil
 }

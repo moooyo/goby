@@ -472,8 +472,25 @@ func TestHelperPoolRunnerBatchRunnerShortBatchCap(t *testing.T) {
 	if got := (&HelperPoolRunner{BatchSegments: 2}).BatchSize(); got != 2 {
 		t.Fatalf("custom BatchSize() = %d, want 2", got)
 	}
-	if got := (&HelperPoolRunner{BatchSegments: -1}).BatchSize(); got != 0 {
-		t.Fatalf("disabled BatchSize() = %d, want 0", got)
+	if got := (&HelperPoolRunner{BatchSegments: -1}).BatchSize(); got != DefaultRemoteBatchSegments {
+		t.Fatalf("negative BatchSize() = %d, want %d (bounded short-batch mode enforced)", got, DefaultRemoteBatchSegments)
+	}
+	// Verify SRT and WebVTT burn-in subtitles are pre-converted to ASS.
+	srtRaw := []byte("1\n00:00:01,000 --> 00:00:03,500\nHello burn-in\n")
+	ephemeralPath, err := WriteEphemeralBurnSubtitle(srtRaw, ".srt")
+	if err != nil {
+		t.Fatalf("WriteEphemeralBurnSubtitle(srt): %v", err)
+	}
+	defer os.Remove(ephemeralPath)
+	if filepath.Ext(ephemeralPath) != ".ass" {
+		t.Fatalf("WriteEphemeralBurnSubtitle(srt) ext = %q, want .ass", filepath.Ext(ephemeralPath))
+	}
+	assRaw, err := os.ReadFile(ephemeralPath)
+	if err != nil {
+		t.Fatalf("ReadFile(ephemeral ass): %v", err)
+	}
+	if !strings.Contains(string(assRaw), "[Script Info]") || !strings.Contains(string(assRaw), "Dialogue: 0,0:00:01.00,0:00:03.50,Default,,0,0,0,,Hello burn-in") {
+		t.Fatalf("unexpected pre-converted ASS burn subtitle:\n%s", string(assRaw))
 	}
 
 	// 2. Verify HelperPoolRunner stops cleanly after BatchSize() segments on an 8-segment helper stream.

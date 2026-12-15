@@ -180,19 +180,20 @@ func (a *TranscodeAdapter) BuildSegmentRequest(ctx context.Context, req Transcod
 		totalDurMS = req.Asset.DurationMS - req.Claims.SegmentStartMS
 	}
 	segReq := compute.SegmentRequest{
-		SeekByTime:      req.SeekByTime,
-		SessionID:       req.Claims.PlaybackSession(),
-		IntentRevision:  req.Claims.IntentRevision,
-		AssetID:         req.Asset.AssetID,
-		MediaRevision:   req.Asset.MediaRevision,
-		ProfileHash:     req.ProfileHash,
-		Track:           req.Track,
-		SegmentIndex:    req.SegmentIndex,
-		GridDurationMS:  req.GridMS,
-		TotalDurationMS: totalDurMS,
-		Mode:            req.Mode,
-		SegmentSchedule: req.SegmentSchedule,
-		OpenLocalFile:   openLocalFile,
+		SeekByTime:            req.SeekByTime,
+		SessionID:             req.Claims.PlaybackSession(),
+		IntentRevision:        req.Claims.IntentRevision,
+		AssetID:               req.Asset.AssetID,
+		MediaRevision:         req.Asset.MediaRevision,
+		ProfileHash:           req.ProfileHash,
+		Track:                 req.Track,
+		SegmentIndex:          req.SegmentIndex,
+		GridDurationMS:        req.GridMS,
+		TotalDurationMS:       totalDurMS,
+		Mode:                  req.Mode,
+		SegmentSchedule:       req.SegmentSchedule,
+		OpenLocalFile:         openLocalFile,
+		SkipInitialCacheCheck: req.SkipInitialCacheCheck,
 	}
 
 	if openLocalFile == nil && req.DemuxWindowReader != nil {
@@ -217,8 +218,11 @@ func (a *TranscodeAdapter) BuildSegmentRequest(ctx context.Context, req Transcod
 			if resolvedSpec.AudioChannels > 0 {
 				channels = resolvedSpec.AudioChannels
 			}
-		} else if strings.Contains(strings.ToLower(req.ProfileHash), "opus") {
-			audioCodec = "opus"
+		} else if ap, ok := playback.DecodeAudioProfileToken(strings.TrimSpace(req.ProfileHash)); ok {
+			audioCodec = ap.AudioCodec
+			if ap.AudioChannels > 0 {
+				channels = ap.AudioChannels
+			}
 		}
 		audioIdx := req.AudioTrackIdx
 		if audioIdx < 0 {
@@ -239,7 +243,10 @@ func (a *TranscodeAdapter) BuildSegmentRequest(ctx context.Context, req Transcod
 			SegmentDurationMS: req.GridMS,
 		}
 	case TranscodeModeWindowCMAF:
-		vcodec, acodec, w, h, bps := inferTranscodeProfile(req.ProfileHash)
+		vcodec := "h264"
+		acodec := "aac"
+		w, h := 1920, 1080
+		var bps int64 = 4_000_000
 		targetBitDepth := 8
 		audioChannels := 2
 		audioIdx := req.AudioTrackIdx
@@ -318,8 +325,6 @@ func (a *TranscodeAdapter) BuildSegmentRequest(ctx context.Context, req Transcod
 					}
 				}
 			}
-		} else if strings.Contains(strings.ToLower(req.ProfileHash), "10bit") && (vcodec == "hevc" || vcodec == "av1") {
-			targetBitDepth = 10
 		}
 
 		if isVideoOnly {
@@ -447,35 +452,6 @@ func openConfinedLocalFile(ctx context.Context, backend storage.Backend, relPath
 		return nil, false, nil
 	}
 	return f, true, nil
-}
-
-func inferTranscodeProfile(profileHash string) (vcodec, acodec string, width, height int, bitrateBPS int64) {
-	lower := strings.ToLower(profileHash)
-	vcodec = "h264"
-	switch {
-	case strings.Contains(lower, "hevc"), strings.Contains(lower, "h265"):
-		vcodec = "hevc"
-	case strings.Contains(lower, "av1"):
-		vcodec = "av1"
-	}
-	acodec = "aac"
-	if strings.Contains(lower, "opus") {
-		acodec = "opus"
-	}
-	switch {
-	case strings.HasPrefix(lower, "2160p"):
-		return vcodec, acodec, 3840, 2160, 20_000_000
-	case strings.HasPrefix(lower, "1080p-8m"):
-		return vcodec, acodec, 1920, 1080, 8_000_000
-	case strings.HasPrefix(lower, "1080p"):
-		return vcodec, acodec, 1920, 1080, 4_000_000
-	case strings.HasPrefix(lower, "720p"):
-		return vcodec, acodec, 1280, 720, 3_000_000
-	case strings.HasPrefix(lower, "480p"):
-		return vcodec, acodec, 854, 480, 1_500_000
-	default:
-		return vcodec, acodec, 1920, 1080, 4_000_000
-	}
 }
 
 // DefaultAudioBitrateBPS returns a channel-scaled default audio bitrate in bits

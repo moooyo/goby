@@ -138,18 +138,16 @@ func (s *Service) serveTranscodedCMAFSegment(
 	}
 
 	// Cold miss zero-copy progressive streaming path for media segments when supported.
+	// compute.Scheduler always writes completed segments directly into segcache.
 	zcProg, hasZC := s.transcoder.(ZeroCopyMediaFrameTranscodeProvider)
 	if hasZC && p.segIndex >= 0 && (r == nil || r.Method != http.MethodHead) {
 		req, reqErr := p.buildReq(ctx)
 		if reqErr != nil {
 			return reqErr
 		}
+		req.SkipInitialCacheCheck = s.segments != nil
 		flusher, _ := w.(http.Flusher)
 		headersWritten := false
-		cacher, hasCacher := s.transcoder.(segmentCachingTranscoder)
-		shouldPutCache := s.segments != nil && (!hasCacher || !cacher.CachesSegments())
-		var cacheBuf []byte
-		partPutCtx := context.WithoutCancel(ctx)
 
 		handlePart := func(_ mediaframe.Header, part *segcache.SegmentHandle) error {
 			if part == nil || part.Len() == 0 {
@@ -161,17 +159,6 @@ func (s *Service) serveTranscodedCMAFSegment(
 				w.Header().Set("Cache-Control", cacheControlNoStore)
 				w.WriteHeader(http.StatusOK)
 				headersWritten = true
-			}
-			if shouldPutCache && part.Len() > int64(segcache.MaxCacheableSegmentBytes-len(cacheBuf)) {
-				shouldPutCache = false
-				cacheBuf = nil
-			}
-			if shouldPutCache {
-				raw, berr := part.Bytes()
-				if berr != nil {
-					return berr
-				}
-				cacheBuf = append(cacheBuf, raw...)
 			}
 			if _, werr := part.WriteTo(w); werr != nil {
 				return werr
@@ -190,9 +177,6 @@ func (s *Service) serveTranscodedCMAFSegment(
 			// Abort the HTTP response so proxies and players never observe a clean
 			// chunked EOF over a truncated segment.
 			panic(http.ErrAbortHandler)
-		}
-		if shouldPutCache && len(cacheBuf) > 0 {
-			_ = segcache.PutOwned(partPutCtx, s.segments, p.key, cacheBuf)
 		}
 		if !headersWritten {
 			setCMAFSegmentHeaders(w, "MISS", p.segIndex, p.segCount, p.segEndMS)
@@ -323,12 +307,18 @@ func (s *Service) serveRemuxDelivery(
 	}
 	relEndMS := max(min(segments[segIndex].EndMS, win.endMS)-win.startMS, int64(0))
 
-	// Warm L1 RAM fast path: bypass admission stats locks and sample-table
-	// estimation on hot hits without issuing any remote L2 lookup on misses.
-	if data, hit := segcache.GetResident(s.segments, key); hit {
-		setCMAFSegmentHeaders(w, "HIT", segIndex, len(segments), relEndMS)
-		writeBytesResponse(w, r, ct, cc, data)
-		return nil
+	// Unified warm segcache lookup: serves RAM, Arena, and NVMe-spilled remux
+	// segments directly via zero-copy SegmentHandle (sendfile(2)) with zero
+	// Stats() calls or sample-table estimation on hot hits.
+	if s.segments != nil {
+		if _, isOpener := s.segments.(segcache.SegmentOpener); isOpener {
+			if handle, hitErr := segcache.OpenSegment(ctx, s.segments, key); hitErr == nil {
+				defer handle.Close()
+				setCMAFSegmentHeaders(w, "HIT", segIndex, len(segments), relEndMS)
+				writeSegmentHandleResponse(w, r, ct, cc, handle)
+				return nil
+			}
+		}
 	}
 
 	admissionLimit := s.remuxAdmissionLimit
@@ -342,28 +332,41 @@ func (s *Service) serveRemuxDelivery(
 	} else {
 		useCached, knownExceeds, estBytes = s.shouldUseCachedRemuxPath(cached.index, isVideo, audioPos, segSpec, admissionLimit)
 	}
+
+	// For generic (non-SegmentOpener) stores, probe cache only when the segment
+	// is not known to exceed admissionLimit.
+	if s.segments != nil && !knownExceeds {
+		if _, isOpener := s.segments.(segcache.SegmentOpener); !isOpener {
+			if handle, hitErr := segcache.OpenSegment(ctx, s.segments, key); hitErr == nil {
+				defer handle.Close()
+				setCMAFSegmentHeaders(w, "HIT", segIndex, len(segments), relEndMS)
+				writeSegmentHandleResponse(w, r, ct, cc, handle)
+				return nil
+			}
+		}
+	}
+
+	params := remuxStreamParams{
+		asset:          asset,
+		cached:         cached,
+		key:            key,
+		isVideo:        isVideo,
+		audioPos:       audioPos,
+		segSpec:        segSpec,
+		physicalIdx:    physicalIdx,
+		segIndex:       segIndex,
+		segCount:       len(segments),
+		relEndMS:       relEndMS,
+		isSeekAlias:    isSeekAlias,
+		contentType:    ct,
+		cacheControl:   cc,
+		admissionLimit: admissionLimit,
+		knownExceeds:   knownExceeds,
+	}
+	streamFn := makeRemuxStreamFn(params, rawAudio)
+
 	if !useCached || !s.mediaInFlight.tryReserve(estBytes) {
-		params := remuxStreamParams{
-			asset:          asset,
-			cached:         cached,
-			key:            key,
-			isVideo:        isVideo,
-			audioPos:       audioPos,
-			segSpec:        segSpec,
-			physicalIdx:    physicalIdx,
-			segIndex:       segIndex,
-			segCount:       len(segments),
-			relEndMS:       relEndMS,
-			isSeekAlias:    isSeekAlias,
-			contentType:    ct,
-			cacheControl:   cc,
-			admissionLimit: admissionLimit,
-			knownExceeds:   knownExceeds,
-		}
-		if rawAudio {
-			return s.serveRemuxRawAudioStreaming(ctx, w, r, params)
-		}
-		return s.serveRemuxSegmentStreaming(ctx, w, r, params)
+		return s.serveRemuxChunksStreaming(ctx, w, r, params, !rawAudio, streamFn)
 	}
 	defer s.mediaInFlight.release(estBytes)
 
@@ -381,14 +384,7 @@ func (s *Service) serveRemuxDelivery(
 			return nil, openErr
 		}
 		defer closeRA()
-		if rawAudio {
-			return cached.index.BuildRawAudioSegmentWithPolicy(ra, audioPos, segSpec, policy)
-		}
-		seq := uint32(physicalIdx + 1)
-		if isVideo {
-			return cached.index.BuildVideoMediaSegmentWithPolicy(ra, seq, segSpec, policy)
-		}
-		return cached.index.BuildAudioMediaSegmentWithPolicy(ra, audioPos, seq, segSpec, policy)
+		return collectRemuxStreamChunks(ra, policy, !rawAudio, streamFn)
 	})
 	if err != nil {
 		return err

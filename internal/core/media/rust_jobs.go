@@ -386,7 +386,7 @@ func RunBuildBIF(
 		return nil, err
 	}
 
-	if _, err := bif.Decode(bytes.NewReader(raw)); err != nil {
+	if _, err := bif.Validate(raw); err != nil {
 		return nil, fmt.Errorf("rust_media_jobs: invalid BIF archive from helper: %w", err)
 	}
 	return raw, nil

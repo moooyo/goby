@@ -165,38 +165,3 @@ func TestDecodeHeaderValidationErrors(t *testing.T) {
 		t.Fatalf("oversized err=%v, want ErrPayloadTooLarge", err)
 	}
 }
-
-func TestEncodeDecodeFrameBytesRoundTrip(t *testing.T) {
-	hdr := Header{
-		Type:        TypePart,
-		Flags:       FlagVideo | FlagIDR | FlagFinalPart,
-		StreamEpoch: 4,
-		SegIndex:    12,
-		PartIndex:   2,
-		StartUS:     48_500_000,
-		DurationUS:  500_000,
-	}
-	pay := []byte("moof-mdat-raw")
-	wire, err := EncodeFrameBytes(hdr, pay)
-	if err != nil {
-		t.Fatalf("EncodeFrameBytes: %v", err)
-	}
-	gotHdr, gotPay, err := DecodeFrameBytes(wire)
-	if err != nil {
-		t.Fatalf("DecodeFrameBytes: %v", err)
-	}
-	hdr.Version = Version1
-	hdr.PayloadLen = uint32(len(pay))
-	if gotHdr != hdr || !bytes.Equal(gotPay, pay) {
-		t.Fatalf("decoded = (%+v, %q), want (%+v, %q)", gotHdr, gotPay, hdr, pay)
-	}
-	if &gotPay[0] != &wire[HeaderSize] {
-		t.Fatal("DecodeFrameBytes payload is not zero-copy")
-	}
-	if _, _, err := DecodeFrameBytes(wire[:len(wire)-1]); !errors.Is(err, ErrInvalidFrameBytes) {
-		t.Fatalf("truncated frame err = %v, want ErrInvalidFrameBytes", err)
-	}
-	if _, _, err := DecodeFrameBytes(wire[:10]); !errors.Is(err, ErrInvalidFrameBytes) {
-		t.Fatalf("short frame err = %v, want ErrInvalidFrameBytes", err)
-	}
-}

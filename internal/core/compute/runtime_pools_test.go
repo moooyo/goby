@@ -33,18 +33,27 @@ func TestBuildHelperPoolsAndRunnerInitializesThreeIsolatedPools(t *testing.T) {
 		t.Fatalf("HelperBin = %q, want %q", rt.HelperBin, workerBin)
 	}
 
-	if rt.VideoPool == nil || rt.InteractiveCPUPool == nil || rt.BackgroundCPUPool == nil {
-		t.Fatalf("expected all 3 pools initialized, got video=%v interactiveCPU=%v backgroundCPU=%v",
-			rt.VideoPool != nil, rt.InteractiveCPUPool != nil, rt.BackgroundCPUPool != nil)
+	if rt.VideoPool == nil || rt.AudioCPUPool == nil || rt.InteractiveCPUPool == nil || rt.BackgroundCPUPool == nil {
+		t.Fatalf("expected all 4 pools initialized, got video=%v audioCPU=%v interactiveCPU=%v backgroundCPU=%v",
+			rt.VideoPool != nil, rt.AudioCPUPool != nil, rt.InteractiveCPUPool != nil, rt.BackgroundCPUPool != nil)
 	}
 
-	// Verify distinct pool instances (zero shared pool pointer).
-	if rt.VideoPool == rt.InteractiveCPUPool || rt.VideoPool == rt.BackgroundCPUPool || rt.InteractiveCPUPool == rt.BackgroundCPUPool {
-		t.Fatal("expected 3 distinct pool instances")
+	// Verify distinct pool instances (zero shared pool pointer so UI resize bursts
+	// on InteractiveCPUPool cannot starve playback audio_cmaf on AudioCPUPool).
+	if rt.VideoPool == rt.AudioCPUPool || rt.VideoPool == rt.InteractiveCPUPool || rt.VideoPool == rt.BackgroundCPUPool ||
+		rt.AudioCPUPool == rt.InteractiveCPUPool || rt.AudioCPUPool == rt.BackgroundCPUPool ||
+		rt.InteractiveCPUPool == rt.BackgroundCPUPool {
+		t.Fatal("expected 4 distinct pool instances")
+	}
+	if hr, ok := rt.Runner.(*HelperPoolRunner); !ok || hr.AudioPool != rt.AudioCPUPool {
+		t.Fatalf("expected HelperPoolRunner.AudioPool to bind to dedicated AudioCPUPool")
 	}
 
 	if got := rt.VideoPool.Stats().Lane; got != helperwire.LaneInteractive {
 		t.Fatalf("VideoPool.Lane = %q, want %q", got, helperwire.LaneInteractive)
+	}
+	if got := rt.AudioCPUPool.Stats().Lane; got != helperwire.LaneInteractive {
+		t.Fatalf("AudioCPUPool.Lane = %q, want %q", got, helperwire.LaneInteractive)
 	}
 	if got := rt.InteractiveCPUPool.Stats().Lane; got != helperwire.LaneInteractive {
 		t.Fatalf("InteractiveCPUPool.Lane = %q, want %q", got, helperwire.LaneInteractive)
@@ -58,6 +67,7 @@ func TestBuildHelperPoolsAndRunnerInitializesThreeIsolatedPools(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	for name, startFn := range map[string]func(context.Context) error{
+		"AudioCPUPool":       rt.AudioCPUPool.Start,
 		"InteractiveCPUPool": rt.InteractiveCPUPool.Start,
 		"BackgroundCPUPool":  rt.BackgroundCPUPool.Start,
 	} {

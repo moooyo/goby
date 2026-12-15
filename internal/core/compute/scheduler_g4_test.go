@@ -770,11 +770,27 @@ func TestG4_ObserveCachedSegmentSemanticsAndZeroIO(t *testing.T) {
 	}
 	guardCache := &noIOCacheGuard{Store: rawCache}
 
-	runner := newSyntheticStreamRunner(200, 1*time.Millisecond)
+	gate := make(chan struct{})
+	defer close(gate)
+	runner := &g4GatedRunner{
+		onStart: func(runCtx context.Context, req SegmentRequest, emitPart func(segIndex int, hdr mediaframe.Header, payload []byte, isFinal bool) error) error {
+			if err := emitPart(-1, mediaframe.Header{Type: mediaframe.TypeInit}, []byte("init"), true); err != nil {
+				return err
+			}
+			if err := emitPart(req.SegmentIndex, mediaframe.Header{Type: mediaframe.TypePart, Flags: mediaframe.FlagFinalPart, SegIndex: uint32(req.SegmentIndex)}, []byte("seg-0"), true); err != nil {
+				return err
+			}
+			select {
+			case <-gate:
+				return nil
+			case <-runCtx.Done():
+				return runCtx.Err()
+			}
+		},
+	}
 	sched, err := NewScheduler(runner, guardCache, SchedulerConfig{
-		MaxPoolSlots:      4,
-		LookaheadSegments: 4,
-		IdleTimeout:       30 * time.Second,
+		MaxPoolSlots:  4,
+		BatchSegments: 4,
 	})
 	if err != nil {
 		t.Fatalf("NewScheduler: %v", err)
@@ -796,15 +812,9 @@ func TestG4_ObserveCachedSegmentSemanticsAndZeroIO(t *testing.T) {
 	if _, err := sched.FetchSegment(ctx, audioReq); err != nil {
 		t.Fatalf("FetchSegment(audio 0): %v", err)
 	}
-	waitForCondition(t, 2*time.Second, "video and audio lookahead pause at seg 4", func() bool {
-		return runner.maxEmitted(61) >= 4
-	})
-	// Wait briefly until both lanes have settled at the lookahead watermark before
-	// enabling the strict zero-IO guard around non-waking ObserveCachedSegment calls.
-	waitForCondition(t, 2*time.Second, "video seg 4 and audio seg 4 cached", func() bool {
-		_, ev := rawCache.Get(ctx, videoReq.CacheKey(4))
-		_, ea := rawCache.Get(ctx, audioReq.CacheKey(4))
-		return ev == nil && ea == nil
+	waitForCondition(t, 2*time.Second, "video and audio active batch streams", func() bool {
+		st := sched.Stats()
+		return st.ActiveStreams == 2 && st.UsedSlots == 2
 	})
 
 	// 1. init (-1) and SessionID==0 are strict no-ops with zero cache I/O.
@@ -816,7 +826,6 @@ func TestG4_ObserveCachedSegmentSemanticsAndZeroIO(t *testing.T) {
 	anonHit.SessionID = 0
 	anonHit.SegmentIndex = 100
 	sched.ObserveCachedSegment(anonHit)
-	guardCache.forbidIO.Store(false)
 	if calls := guardCache.ioCalls.Load(); calls != 0 {
 		t.Fatalf("init/anon ObserveCachedSegment performed %d cache I/O calls, want 0", calls)
 	}
@@ -824,21 +833,16 @@ func TestG4_ObserveCachedSegmentSemanticsAndZeroIO(t *testing.T) {
 		t.Fatalf("init/anon ObserveCachedSegment must not retire streams: %+v", st)
 	}
 
-	// 2. In-window cached segment advances cursor and wakes lookahead without retiring.
+	// 2. In-window cached segment stays inside the active short batch without retiring or cache I/O.
 	inWin := videoReq
 	inWin.SegmentIndex = 2
 	sched.ObserveCachedSegment(inWin)
-	waitForCondition(t, 2*time.Second, "in-window cursor advance reaches seg 6", func() bool {
-		_, err := rawCache.Get(ctx, videoReq.CacheKey(6))
-		return err == nil
-	})
 	if st := sched.Stats(); st.ActiveStreams != 2 || st.UsedSlots != 2 {
 		t.Fatalf("in-window ObserveCachedSegment must not retire streams: %+v", st)
 	}
 
 	// 3. Far-ahead cached jump on video lane retires ONLY video stream with zero cache I/O,
 	// leaving audio lane active.
-	guardCache.forbidIO.Store(true)
 	farJump := SegmentRequest{
 		SessionID: 61, AssetID: 9010, MediaRevision: 1, ProfileHash: "1080p", Track: "video",
 		SegmentIndex: 150, GridDurationMS: 4000, Mode: ModeWindowCMAF,

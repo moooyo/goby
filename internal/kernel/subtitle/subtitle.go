@@ -1042,18 +1042,159 @@ func renderSRT(cues []subtitleCue) []byte {
 	return []byte(buf.String())
 }
 
+// DefaultCueDurationMS is the fallback duration applied when a cue's EndMS is
+// missing or <= StartMS during direct cue rendering.
+const DefaultCueDurationMS int64 = 2_000
+
+// Cue represents one time-bounded text subtitle cue for format-neutral
+// rendering into WebVTT, SRT, or ASS.
+type Cue struct {
+	StartMS int64
+	EndMS   int64
+	Text    string
+}
+
+// CleanASSText strips optional Matroska ASS block / Dialogue prefixes, ASS
+// override blocks {...}, and vector drawing spans (\p1..\p9), converting
+// \N/\n to newline and \h to space.
+func CleanASSText(raw string) string {
+	text := raw
+	if strings.HasPrefix(raw, "Dialogue:") {
+		if parts := strings.SplitN(strings.TrimPrefix(raw, "Dialogue:"), ",", 10); len(parts) == 10 {
+			text = parts[9]
+		}
+	} else if parts := strings.SplitN(raw, ",", 9); len(parts) == 9 {
+		text = parts[8]
+	}
+	return cleanASSText(text)
+}
+
+func normalizeCueLines(text string, isASS bool) []string {
+	var cleaned string
+	if isASS {
+		cleaned = CleanASSText(text)
+	} else {
+		cleaned = strings.ReplaceAll(text, "\r\n", "\n")
+		cleaned = strings.ReplaceAll(cleaned, "\r", "\n")
+		cleaned = strings.TrimSpace(cleaned)
+	}
+	if cleaned == "" {
+		return nil
+	}
+	return strings.Split(cleaned, "\n")
+}
+
+func buildSubtitleCues(cues []Cue, isASS bool) []subtitleCue {
+	out := make([]subtitleCue, 0, len(cues))
+	for _, cue := range cues {
+		lines := normalizeCueLines(cue.Text, isASS)
+		if len(lines) == 0 {
+			continue
+		}
+		endMS := cue.EndMS
+		if endMS <= cue.StartMS {
+			endMS = cue.StartMS + DefaultCueDurationMS
+		}
+		out = append(out, subtitleCue{
+			startMS:  cue.StartMS,
+			endMS:    endMS,
+			textLine: lines,
+		})
+	}
+	return out
+}
+
+// RenderWebVTT renders time-bounded subtitle cues as a UTF-8 WebVTT document.
+// When isASS is true, Matroska ASS block prefixes and override tags are stripped.
+func RenderWebVTT(cues []Cue, isASS bool) []byte {
+	return renderWebVTT(buildSubtitleCues(cues, isASS))
+}
+
+// RenderSRT renders time-bounded subtitle cues as a UTF-8 SubRip (.srt) document.
+// When isASS is true, Matroska ASS block prefixes and override tags are stripped.
+func RenderSRT(cues []Cue, isASS bool) []byte {
+	return renderSRT(buildSubtitleCues(cues, isASS))
+}
+
+// RenderASS renders time-bounded subtitle cues as a complete ASS/SSA script,
+// preserving an optional Matroska CodecPrivate [Script Info] / [V4+ Styles]
+// header and reconstructing standard Dialogue lines from Matroska ASS blocks.
+func RenderASS(cues []Cue, codecPrivate []byte, isASS bool) []byte {
+	var sb strings.Builder
+	hdr := strings.TrimRight(string(bytes.TrimRight(codecPrivate, "\x00")), "\r\n")
+	if hdr != "" {
+		hdr = strings.ReplaceAll(hdr, "\r\n", "\n")
+		sb.WriteString(hdr)
+		sb.WriteByte('\n')
+		if !strings.Contains(hdr, "[Events]") {
+			sb.WriteString("\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
+		} else if !strings.Contains(hdr[strings.LastIndex(hdr, "[Events]"):], "Format:") {
+			sb.WriteString("Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
+		}
+	} else {
+		sb.WriteString(defaultASSHeader)
+	}
+
+	for _, cue := range cues {
+		endMS := cue.EndMS
+		if endMS <= cue.StartMS {
+			endMS = cue.StartMS + DefaultCueDurationMS
+		}
+		startStr := formatASSTimestampRounded(cue.StartMS)
+		endStr := formatASSTimestampRounded(endMS)
+
+		if isASS {
+			if strings.HasPrefix(cue.Text, "Dialogue:") {
+				sb.WriteString(cue.Text)
+				sb.WriteByte('\n')
+				continue
+			}
+			// Matroska S_TEXT/ASS block layout:
+			// ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text
+			if parts := strings.SplitN(cue.Text, ",", 3); len(parts) == 3 {
+				layer := strings.TrimSpace(parts[1])
+				rest := parts[2]
+				fmt.Fprintf(&sb, "Dialogue: %s,%s,%s,%s\n", layer, startStr, endStr, rest)
+				continue
+			}
+		}
+
+		plain := strings.ReplaceAll(cue.Text, "\r\n", "\n")
+		plain = strings.ReplaceAll(plain, "\r", "\n")
+		plain = strings.ReplaceAll(plain, "\n", `\N`)
+		fmt.Fprintf(&sb, "Dialogue: 0,%s,%s,Default,,0,0,0,,%s\n", startStr, endStr, plain)
+	}
+	return []byte(sb.String())
+}
+
+const defaultASSHeader = "[Script Info]\n" +
+	"ScriptType: v4.00+\n" +
+	"WrapStyle: 0\n" +
+	"PlayResX: 1920\n" +
+	"PlayResY: 1080\n\n" +
+	"[V4+ Styles]\n" +
+	"Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n" +
+	"Style: Default,Arial,54,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,0,0,0,0,100,100,0,0,1,2,1,2,10,10,30,1\n\n" +
+	"[Events]\n" +
+	"Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+
+func formatASSTimestampRounded(ms int64) string {
+	if ms < 0 {
+		ms = 0
+	}
+	cs := (ms + 5) / 10
+	h := cs / 360_000
+	cs %= 360_000
+	m := cs / 6_000
+	cs %= 6_000
+	s := cs / 100
+	rem := cs % 100
+	return fmt.Sprintf("%d:%02d:%02d.%02d", h, m, s, rem)
+}
+
 func renderASS(cues []subtitleCue) []byte {
 	var buf strings.Builder
-	buf.WriteString("[Script Info]\n")
-	buf.WriteString("ScriptType: v4.00+\n")
-	buf.WriteString("WrapStyle: 0\n")
-	buf.WriteString("PlayResX: 1920\n")
-	buf.WriteString("PlayResY: 1080\n\n")
-	buf.WriteString("[V4+ Styles]\n")
-	buf.WriteString("Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n")
-	buf.WriteString("Style: Default,Arial,54,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,0,0,0,0,100,100,0,0,1,2,1,2,10,10,30,1\n\n")
-	buf.WriteString("[Events]\n")
-	buf.WriteString("Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
+	buf.WriteString(defaultASSHeader)
 	for _, cue := range cues {
 		buf.WriteString("Dialogue: 0,")
 		buf.WriteString(formatASSTimestamp(cue.startMS))

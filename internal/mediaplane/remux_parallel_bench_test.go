@@ -42,9 +42,10 @@ func BenchmarkParallelRemuxAdmission(b *testing.B) {
 	b.RunParallel(func(pb *testing.PB) {
 		sink := &remuxSink{make(http.Header), io.Discard}
 		p := remuxStreamParams{asset: asset, cached: cached, isVideo: true, segSpec: cached.segments[0], segCount: 1, relEndMS: duration, admissionLimit: 4 << 20, contentType: "video/mp4"}
+		streamFn := makeRemuxStreamFn(p, false)
 		for pb.Next() {
 			p.key = segcache.SegmentKey{AssetID: seq.Add(1), MediaRevision: 1, Track: "video"}
-			if err := svc.serveRemuxSegmentStreaming(b.Context(), sink, nil, p); err != nil {
+			if err := svc.serveRemuxChunksStreaming(b.Context(), sink, nil, p, true, streamFn); err != nil {
 				b.Error(err)
 				return
 			}

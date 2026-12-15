@@ -149,3 +149,43 @@ func TestDecodeRejectsInvalidMagicVersionAndBounds(t *testing.T) {
 		t.Fatalf("expected ErrArchiveTooLarge for excessive frame count, got %v", err)
 	}
 }
+
+func TestValidateZeroAllocAndParity(t *testing.T) {
+	var valid bytes.Buffer
+	frames := [][]byte{{1, 2, 3}, {4, 5, 6, 7}, {8, 9}}
+	if err := Encode(&valid, 5000, frames); err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	raw := valid.Bytes()
+
+	count, err := Validate(raw)
+	if err != nil || count != len(frames) {
+		t.Fatalf("Validate(valid) = (%d, %v), want (%d, nil)", count, err, len(frames))
+	}
+
+	allocs := testing.AllocsPerRun(50, func() {
+		n, verr := Validate(raw)
+		if verr != nil || n != len(frames) {
+			t.Fatalf("Validate: n=%d err=%v", n, verr)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("Validate allocs/op = %.1f, want 0", allocs)
+	}
+
+	// Verify invalid magic / truncated / bad sentinel rejected by Validate.
+	if _, err := Validate([]byte("BADMAGIC")); !errors.Is(err, ErrInvalidArchive) {
+		t.Fatalf("Validate(short) = %v, want ErrInvalidArchive", err)
+	}
+	badMagic := append([]byte(nil), raw...)
+	badMagic[0] = 'X'
+	if _, err := Validate(badMagic); !errors.Is(err, ErrInvalidMagic) {
+		t.Fatalf("Validate(badMagic) = %v, want ErrInvalidMagic", err)
+	}
+	badSentinel := append([]byte(nil), raw...)
+	sentinelPos := HeaderSize + len(frames)*IndexEntrySize
+	binary.LittleEndian.PutUint32(badSentinel[sentinelPos:sentinelPos+4], 0x12345678)
+	if _, err := Validate(badSentinel); !errors.Is(err, ErrInvalidArchive) {
+		t.Fatalf("Validate(badSentinel) = %v, want ErrInvalidArchive", err)
+	}
+}

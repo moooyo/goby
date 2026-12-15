@@ -93,6 +93,8 @@ func (s *Scheduler) recordLocalIntentLocked(sessionID int64, lane string, intent
 	return advanced
 }
 
+const maxInlineInitSegmentBytes = 64 * 1024
+
 var errBatchComplete = errors.New("compute: short batch complete")
 
 func (s *Scheduler) defaultBatchSize() int {
@@ -100,14 +102,16 @@ func (s *Scheduler) defaultBatchSize() int {
 		return s.cfg.BatchSegments
 	}
 	if br, ok := s.runner.(BatchRunner); ok {
-		return br.BatchSize()
+		if b := br.BatchSize(); b > 0 {
+			return b
+		}
 	}
-	return 0
+	return DefaultRemoteBatchSegments
 }
 
 func (s *Scheduler) effectiveBatchSize(req SegmentRequest) int {
 	b := s.defaultBatchSize()
-	if req.MaxBatchSegments > 0 && (b == 0 || req.MaxBatchSegments < b) {
+	if req.MaxBatchSegments > 0 && req.MaxBatchSegments < b {
 		return req.MaxBatchSegments
 	}
 	return b
@@ -213,7 +217,14 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 				contiguousLen = curOff - startOff
 			}
 		}
-		if contiguousArena == nil {
+		if contiguousArena != nil && segIdx == -1 && contiguousLen <= maxInlineInitSegmentBytes {
+			// Copy small init.mp4 out of the shared ArenaFile so a ~1 KiB init
+			// segment never pins a multi-segment memfd batch in segcache.
+			completeBytes, readErr = contiguousArena.ReadRange(contiguousOffset, contiguousLen)
+			assembled = true
+			contiguousArena = nil
+		}
+		if contiguousArena == nil && len(completeBytes) == 0 && readErr == nil {
 			assembled = len(seg.parts) > 1
 			switch len(seg.parts) {
 			case 0:
@@ -298,75 +309,35 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 		}
 
 		curBatch = int(st.batchSize.Load())
-		if curBatch > 0 {
-			if segIdx+1 < st.startSeg+curBatch && s.fgWaiters.Load() > 0 {
-				shouldYield := st.jumpStart || st.startedAsPrefetch || (segIdx-st.startSeg+1) >= contendedSequentialBatchSegments
-				if shouldYield && s.yieldSpeculativeLookahead(st, segIdx) {
-					return errBatchComplete
-				}
-			}
-			if !recordedBatch && req.SessionID > 0 && !req.SeekByTime && !st.burstClamped && s.defaultBatchSize() > 0 {
-				recordedBatch = true
-				s.mu.Lock()
-				if st.isAttachedOwner() {
-					s.recordBatchWindowLocked(req.SessionID, st.streamKey, st.startSeg, curBatch, req.IntentRevision)
-				}
-				s.mu.Unlock()
-			}
-			// Short-batch mode: stop early if the very next segment in the batch
-			// became warm in segcache (e.g. finished by an overlapping peer session)
-			// before we reach the batch ceiling.
-			if segIdx+1 < st.startSeg+curBatch {
-				if segcache.Resident(s.cache, req.CacheKey(segIdx+1)) {
-					s.overlapSaves.Add(int64((st.startSeg + curBatch) - (segIdx + 1)))
-					return errBatchComplete
-				}
-			}
-			// Never stall on lookahead backpressure so the worker completes the
-			// batch at full speed and releases its GPU slot immediately.
-			return nil
+		if curBatch <= 0 {
+			curBatch = s.defaultBatchSize()
 		}
-
-		// Continuous mode: if segIdx+1 is already warm in shared segcache (encoded
-		// by an earlier/staggered session), stop cleanly instead of re-encoding
-		// already-cached segments.
-		if segIdx >= st.startSeg {
+		if segIdx+1 < st.startSeg+curBatch && s.fgWaiters.Load() > 0 {
+			shouldYield := st.jumpStart || st.startedAsPrefetch || (segIdx-st.startSeg+1) >= contendedSequentialBatchSegments
+			if shouldYield && s.yieldSpeculativeLookahead(st, segIdx) {
+				return errBatchComplete
+			}
+		}
+		if !recordedBatch && req.SessionID > 0 && !req.SeekByTime && !st.burstClamped {
+			recordedBatch = true
+			s.mu.Lock()
+			if st.isAttachedOwner() {
+				s.recordBatchWindowLocked(req.SessionID, st.streamKey, st.startSeg, curBatch, req.IntentRevision)
+			}
+			s.mu.Unlock()
+		}
+		// Stop early if the very next segment in the batch is already warm in
+		// segcache (e.g. finished by an overlapping peer session) before we reach
+		// the batch ceiling.
+		if segIdx+1 < st.startSeg+curBatch {
 			if segcache.Resident(s.cache, req.CacheKey(segIdx+1)) {
-				s.overlapSaves.Add(1)
+				s.overlapSaves.Add(int64((st.startSeg + curBatch) - (segIdx + 1)))
 				return errBatchComplete
 			}
 		}
-
-		// Continuous mode: apply backpressure once lookahead watermark (cursor + LookaheadSegments) is reached.
-		for {
-			if err := st.ctx.Err(); err != nil {
-				return err
-			}
-			if st.shouldTrimAfterEmit(segIdx) {
-				return errBatchComplete
-			}
-			if segIdx < st.getCursor()+s.cfg.LookaheadSegments {
-				return nil
-			}
-			if s.cfg.IdleTimeout > 0 {
-				timer := time.NewTimer(s.cfg.IdleTimeout)
-				select {
-				case <-st.ctx.Done():
-					timer.Stop()
-					return st.ctx.Err()
-				case <-st.cursorWake:
-					timer.Stop()
-				case <-timer.C:
-					return ErrStreamIdle
-				}
-			} else {
-				select {
-				case <-st.ctx.Done():
-					return st.ctx.Err()
-				case <-st.cursorWake:
-				}
-			}
-		}
+		// Never stall on lookahead backpressure so the worker completes the
+		// bounded short batch at full speed and releases its GPU slot immediately.
+		return nil
 	}
 
 	var runErr error
@@ -433,6 +404,7 @@ func (s *Scheduler) finishStream(st *activeStream, runErr error) {
 	releaseArenas := st.releaseArenasIfIdleLocked()
 	st.mu.Unlock()
 	for _, a := range releaseArenas {
+		a.UnpinPunch()
 		_ = a.Release()
 	}
 	st.cancel()
@@ -889,15 +861,15 @@ func (s *Scheduler) acquireSlotForSegment(
 	req SegmentRequest,
 	sKey streamIdentity,
 	key segcache.SegmentKey,
-) (cachedHandle *segcache.SegmentHandle, peerReady bool, acquired bool, err error) {
+) (cachedHandle *segcache.SegmentHandle, peerReady bool, acquired bool, waited bool, err error) {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		return nil, false, false, ErrSchedulerClosed
+		return nil, false, false, false, ErrSchedulerClosed
 	}
 	if s.tryFastAcquireForegroundSlotLocked() {
 		s.mu.Unlock()
-		return nil, false, true, nil
+		return nil, false, true, false, nil
 	}
 	now := s.nowTime()
 	spec := s.buildSlotDemandSpecLocked(ctx, sess, req, now)
@@ -914,38 +886,38 @@ func (s *Scheduler) acquireSlotForSegment(
 		notifyCh := s.streamNotifyCh(sKey)
 		if h, hit := s.openCachedHandle(ctx, key); hit {
 			s.cancelSlotWaiter(w)
-			return h, false, false, nil
+			return h, false, false, true, nil
 		}
 		s.mu.RLock()
 		hasPeer := !s.closed && s.findCoveringRunningStreamLocked(sKey, key.Index, nil) != nil
 		s.mu.RUnlock()
 		if hasPeer {
 			s.cancelSlotWaiter(w)
-			return nil, true, false, nil
+			return nil, true, false, true, nil
 		}
 
 		select {
 		case <-w.grantCh:
-			return nil, false, true, nil
+			return nil, false, true, true, nil
 		case <-notifyCh:
 			continue
 		case <-preemptCh:
 			s.cancelSlotWaiter(w)
-			return nil, false, false, ErrPreempted
+			return nil, false, false, true, ErrPreempted
 		case <-ctx.Done():
 			s.cancelSlotWaiter(w)
-			return nil, false, false, ctx.Err()
+			return nil, false, false, true, ctx.Err()
 		case <-s.baseCtx.Done():
 			s.cancelSlotWaiter(w)
-			return nil, false, false, ErrSchedulerClosed
+			return nil, false, false, true, ErrSchedulerClosed
 		case <-timer.C:
 			if h, hit := s.openCachedHandle(ctx, key); hit {
 				s.cancelSlotWaiter(w)
-				return h, false, false, nil
+				return h, false, false, true, nil
 			}
 			s.cancelSlotWaiter(w)
 			s.poolBusyRejects.Add(1)
-			return nil, false, false, ErrPoolBusy
+			return nil, false, false, true, ErrPoolBusy
 		}
 	}
 }
