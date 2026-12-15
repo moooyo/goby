@@ -13,7 +13,10 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -4911,5 +4914,223 @@ func TestMissingSpillFiltersRelocationsAndBoundsWrites(t *testing.T) {
 	})
 	if err != nil || seen != missingBatch*2 || m.file == nil {
 		t.Fatalf("spill: %d %v", seen, err)
+	}
+}
+
+func TestMatcherFastPathEquivalence(t *testing.T) {
+	// 1. findSeasonEpisode vs reSeasonEpisode equivalence across tricky cases.
+	epCases := []string{
+		"Show.S01E01.Pilot.1080p",
+		"Andor - S01E02-E03 - Double Episode",
+		"Show.S01E01E02E03.1080p",
+		"Show.S01E02-03.1080p",
+		"Show.S01E02-1080p",
+		"Show.S1234E01.BadSeason",
+		"[S01E01] Bracketed",
+		"(s1.e2) Paren",
+		"Show S01_E002-e4 End",
+		"Show S01E01-1234 TooManyDigits",
+		"Show.S01E01.Episode",
+		"电影 ſ01E02",
+		"Movie (2024) 1080p",
+	}
+	for _, s := range epCases {
+		gotStart, gotEnd, gotS, gotE, gotExtra, gotOK := findSeasonEpisode(s)
+		loc := reSeasonEpisode.FindStringSubmatchIndex(s)
+		if (loc != nil) != gotOK {
+			t.Fatalf("findSeasonEpisode(%q): ok=%v, regex matched=%v", s, gotOK, loc != nil)
+		}
+		if !gotOK {
+			continue
+		}
+		wantS, _ := strconv.Atoi(s[loc[2]:loc[3]])
+		wantE, _ := strconv.Atoi(s[loc[4]:loc[5]])
+		var wantExtra string
+		if loc[6] >= 0 && loc[7] > loc[6] {
+			wantExtra = s[loc[6]:loc[7]]
+		}
+		if gotStart != loc[0] || gotEnd != loc[1] || gotS != wantS || gotE != wantE || gotExtra != wantExtra {
+			t.Fatalf("findSeasonEpisode(%q) = (%d,%d,s=%d,e=%d,%q), want (%d,%d,s=%d,e=%d,%q)",
+				s, gotStart, gotEnd, gotS, gotE, gotExtra, loc[0], loc[1], wantS, wantE, wantExtra)
+		}
+	}
+
+	// 2. extractAndStripProviderIDs vs original regex equivalence.
+	reProviderRef := regexp.MustCompile(`(?i)[\{\[\(]\s*(tmdb|imdb|tvdb|anidb)(?:id)?\s*[-:=]\s*(tt\d+|\d+)\s*[\}\]\)]`)
+	providerCases := []string{
+		"Dune (2021) [tmdb-438631]",
+		"Matrix {imdbid:TT0133093}",
+		"Show (tvdb=81189)",
+		"Anime [anidb-1234] [tmdb-999]",
+		"[[tmdb-123]]",
+		"电影 [tmdb-456] 中文标题",
+		"NoTag (2024)",
+		"BadTag [tmdb-abc]",
+		"Mixed [ IMDB - TT0099 ] (tMdBiD: 42)",
+	}
+	for _, s := range providerCases {
+		gotClean, gotIDs := extractAndStripProviderIDs(s, nil)
+		matches := reProviderRef.FindAllStringSubmatch(s, -1)
+		var wantIDs map[string]string
+		wantClean := s
+		if len(matches) > 0 {
+			wantIDs = make(map[string]string, len(matches))
+			for _, m := range matches {
+				p := strings.ToLower(strings.TrimSpace(m[1]))
+				id := strings.TrimSpace(m[2])
+				if p == "imdb" {
+					id = strings.ToLower(id)
+				}
+				wantIDs[p] = id
+			}
+			wantClean = collapseSpaces(reProviderRef.ReplaceAllString(s, " "))
+		}
+		if gotClean != wantClean || !reflect.DeepEqual(gotIDs, wantIDs) {
+			t.Fatalf("extractAndStripProviderIDs(%q) = (%q, %v), want (%q, %v)", s, gotClean, gotIDs, wantClean, wantIDs)
+		}
+	}
+
+	// 3. findVersionTokenIndex vs original reVersionToken equivalence.
+	reVersionRef := regexp.MustCompile(`(?i)\b(?:2160p|1080p|720p|576p|480p|4k|8k|uhd|fhd|hd|sd|remux|bluray|blu-ray|bdrip|brrip|web-dl|webdl|webrip|hdtv|dvdrip|hdr|hdr10|hdr10\+|dv|dovi|sdr|hevc|h\.?265|x265|h\.?264|x264|av1|vp9|atmos|truehd|dts|dts-hd|ac3|eac3|aac|flac|imax|3d|extended|unrated|theatrical|remastered|open[\s._\-]*matte|director'?s?[\s._\-]*cut|final[\s._\-]*cut|special[\s._\-]*edition)\b`)
+	versionCases := []string{
+		"Pilot.1080p.WEB-DL.x265",
+		"Title.2160p.Blu-Ray.HDR10+.Atmos",
+		"Title.720p.HDTV.H.264",
+		"Title.576p.DVDRip.H265",
+		"Title.480p.WEBRip.AV1",
+		"Title 4K REMUX DoVi TrueHD",
+		"Title 8K UHD FHD HD SD SDR",
+		"Title BDRip BRRip WEBDL DTS-HD EAC3 AC3 AAC FLAC VP9",
+		"Title IMAX 3D Extended Unrated Theatrical Remastered",
+		"Title Open Matte",
+		"Title Open_Matte",
+		"Title Director's Cut",
+		"Title Directors Cut",
+		"Title Director Cut",
+		"Title Final Cut",
+		"Title Special Edition",
+		"Shadow HDRoom Flacidity 3Days 4Kids Websters Plain Episode Name",
+	}
+	for _, s := range versionCases {
+		gotIdx := findVersionTokenIndex(s)
+		loc := reVersionRef.FindStringIndex(s)
+		wantIdx := -1
+		if loc != nil {
+			wantIdx = loc[0]
+		}
+		if gotIdx != wantIdx {
+			t.Fatalf("findVersionTokenIndex(%q) = %d, want %d", s, gotIdx, wantIdx)
+		}
+	}
+
+	// 4. seasonFromDirName ASCII & Unicode cases.
+	seasonCases := []struct {
+		dir    string
+		wantN  int
+		wantOK bool
+	}{
+		{"Season 01", 1, true},
+		{"season_2", 2, true},
+		{"S03", 3, true},
+		{"Specials", 0, true},
+		{"ſeason 02", 2, true},
+		{"Season 1234", 0, false},
+		{"S 01", 0, false},
+		{"Extras", 0, false},
+	}
+	for _, tc := range seasonCases {
+		n, ok := seasonFromDirName(tc.dir)
+		if n != tc.wantN || ok != tc.wantOK {
+			t.Fatalf("seasonFromDirName(%q) = (%d, %v), want (%d, %v)", tc.dir, n, ok, tc.wantN, tc.wantOK)
+		}
+	}
+}
+
+func TestSidecarIndexBinarySearchSeparatorEdgeCases(t *testing.T) {
+	idx := newSidecarIndex()
+	dir := "Show/Season 01"
+	// Populate > sidecarIndexMapThreshold subtitles including names with ' ' and '-'
+	// (ASCII < '.') between exact stem "foo" and dot-prefixed "foo.en".
+	subs := []string{
+		dir + "/aaa.en.srt",
+		dir + "/bbb.en.srt",
+		dir + "/ccc.en.srt",
+		dir + "/ddd.en.srt",
+		dir + "/eee.en.srt",
+		dir + "/foo.srt",
+		dir + "/foo - commentary.srt",
+		dir + "/foo extra.en.srt",
+		dir + "/foo.en.srt",
+		dir + "/foo.zh.forced.ass",
+		dir + "/foo2.en.srt",
+		dir + "/zzz.en.srt",
+	}
+	for i, p := range subs {
+		idx.addSubtitle(p, int64(100+i), int64(200+i))
+	}
+	idx.finalize()
+	if !idx.dirSubtitles[dir].indexed {
+		t.Fatal("expected large subtitle bucket to be indexed")
+	}
+
+	got, _, digest := idx.matchSubtitles(dir + "/foo.mkv")
+	want := []string{dir + "/foo.srt", dir + "/foo.en.srt", dir + "/foo.zh.forced.ass"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("matchSubtitles(foo.mkv) = %v, want %v", got, want)
+	}
+	sc := newSidecarScratch()
+	combined := formatCombinedSidecarDigest("", digest)
+	if !idx.combinedDigestMatches(dir+"/foo.mkv", combined, sc) {
+		t.Fatalf("combinedDigestMatches returned false for %q", combined)
+	}
+}
+
+func TestBulkChapterColumnsFastAndSlowPathEquivalence(t *testing.T) {
+	idByPath := map[string]int64{"a.mkv": 10, "b.mkv": 20}
+	// Fast path: ascending assetID and strictly ascending startMS.
+	fastAssets := []ScannedAsset{
+		{
+			RelPath: "a.mkv",
+			Facts: probe.AssetFacts{
+				Chapters: []probe.ChapterFacts{
+					{StartMS: 0, EndMS: 1000, Title: "A1"},
+					{StartMS: 1000, EndMS: 2000, Title: "A2"},
+				},
+			},
+		},
+		{
+			RelPath: "b.mkv",
+			Facts: probe.AssetFacts{
+				Chapters: []probe.ChapterFacts{
+					{StartMS: 0, EndMS: 500, Title: "B1"},
+				},
+			},
+		},
+	}
+	gotFast := buildBulkChapterColumns(fastAssets, idByPath)
+	if !reflect.DeepEqual(gotFast.assetIDs, []int64{10, 10, 20}) ||
+		!reflect.DeepEqual(gotFast.startMS, []int64{0, 1000, 0}) ||
+		!reflect.DeepEqual(gotFast.endMS, []int64{1000, 2000, 500}) ||
+		!reflect.DeepEqual(gotFast.titles, []string{"A1", "A2", "B1"}) {
+		t.Fatalf("fast path mismatch: %+v", gotFast)
+	}
+
+	// Slow path: out-of-order assets + duplicate startMS (last-write-wins).
+	slowAssets := []ScannedAsset{
+		fastAssets[1],
+		{
+			RelPath: "a.mkv",
+			Facts: probe.AssetFacts{
+				Chapters: []probe.ChapterFacts{
+					{StartMS: 1000, EndMS: 1500, Title: "OldA2"},
+					{StartMS: 0, EndMS: 1000, Title: "A1"},
+					{StartMS: 1000, EndMS: 2000, Title: "A2"},
+				},
+			},
+		},
+	}
+	gotSlow := buildBulkChapterColumns(slowAssets, idByPath)
+	if !reflect.DeepEqual(gotSlow, gotFast) {
+		t.Fatalf("slow path %+v != fast path %+v", gotSlow, gotFast)
 	}
 }
