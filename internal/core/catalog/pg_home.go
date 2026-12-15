@@ -118,8 +118,14 @@ func (r *PGRepository) storeHomeLatestCache(key latestFlightKey, libs []int64, i
 	r.homeLatestCache[key.scope] = entry
 }
 
-const latestSeriesCountSQL = `
-	SELECT COALESCE((SELECT SUM(item_count) FROM library_item_counts WHERE library_id = ANY($1::bigint[]) AND kind = 'series'), 0)::int`
+const latestHasSeriesSQL = `
+	SELECT EXISTS (
+		SELECT 1
+		FROM catalog_items
+		WHERE library_id = ANY($1::bigint[])
+		  AND kind = 'series'
+		  AND deleted_at IS NULL
+	)`
 
 type latestFlightKey struct {
 	epoch uint64
@@ -214,7 +220,7 @@ func (r *PGRepository) QueryHomeFallback(
 			batch.Queue(latestHydrateSQL, access.UserID, cachedLatest.itemIDs)
 		}
 	} else if canCacheLatest {
-		batch.Queue(latestSeriesCountSQL, allowedLibs)
+		batch.Queue(latestHasSeriesSQL, allowedLibs)
 	} else {
 		latestSQL, latestArgs := buildHomeLatestQuery(access, allowedLibs, limit)
 		batch.Queue(latestSQL, latestArgs...)
@@ -256,7 +262,7 @@ func (r *PGRepository) QueryHomeFallback(
 		}
 	}
 
-	var seriesCount int
+	var hasSeries bool
 	if useLatestFastPath {
 		latest = cloneItemSummaries(cachedLatest.items)
 		if hasUser && len(cachedLatest.itemIDs) > 0 {
@@ -292,7 +298,7 @@ func (r *PGRepository) QueryHomeFallback(
 			}
 		}
 	} else if canCacheLatest {
-		if err := br.QueryRow().Scan(&seriesCount); err != nil {
+		if err := br.QueryRow().Scan(&hasSeries); err != nil {
 			return nil, nil, nil, err
 		}
 	} else {
@@ -306,11 +312,11 @@ func (r *PGRepository) QueryHomeFallback(
 		return nil, nil, nil, fmt.Errorf("catalog: home fallback batch close: %w", err)
 	}
 	if !useLatestFastPath && canCacheLatest {
-		latest, err = r.latestCached(ctx, access, allowedLibs, limit, cacheKey, seriesCount > 0)
+		latest, err = r.latestCached(ctx, access, allowedLibs, limit, cacheKey, hasSeries)
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		if hasUser && !runNextUpInBatch && seriesCount > 0 {
+		if hasUser && !runNextUpInBatch && hasSeries {
 			nextUp, err = r.queryHomeNextUp(ctx, access, allowedLibs, limit)
 			if err != nil {
 				return nil, nil, nil, err
@@ -376,11 +382,11 @@ func (r *PGRepository) QueryHomeLatest(ctx context.Context, access UserAccess, l
 	if !access.HasItemFilters() && limit <= 100 {
 		slices.Sort(allowedLibs)
 		key := r.latestKey(allowedLibs, limit)
-		var seriesCount int
-		if err := r.pool.QueryRow(ctx, latestSeriesCountSQL, allowedLibs).Scan(&seriesCount); err != nil {
+		var hasSeries bool
+		if err := r.pool.QueryRow(ctx, latestHasSeriesSQL, allowedLibs).Scan(&hasSeries); err != nil {
 			return nil, err
 		}
-		return r.latestCached(ctx, access, allowedLibs, limit, key, seriesCount > 0)
+		return r.latestCached(ctx, access, allowedLibs, limit, key, hasSeries)
 	}
 	return r.queryHomeLatest(ctx, access, allowedLibs, limit)
 }
@@ -666,9 +672,9 @@ func buildHomeNextUpQuery(access UserAccess, libraryIDs []int64, limit int) (str
 
 	// Stream directly from user_container_state_nextup_idx in exact
 	// (last_watched_at DESC NULLS LAST, container_id ASC) order. Filter
-	// library_id, deleted_at, RBAC, and incomplete-series
-	// (cic.total_count > ucs.watched_count) via LATERAL PK lookups BEFORE
-	// probing catalog_orderings and BEFORE applying LIMIT (zero pre-filter truncation).
+	// library_id, deleted_at, RBAC, and incomplete-series via indexed LATERAL
+	// lookups on catalog_orderings + catalog_items BEFORE probing next_candidate
+	// and BEFORE applying LIMIT (zero pre-filter truncation).
 	selectSQL := fmt.Sprintf(`
 		WITH last_watched AS (
 			SELECT
@@ -685,15 +691,28 @@ func buildHomeNextUpQuery(access UserAccess, libraryIDs []int64, limit int) (str
 				JOIN libraries l
 					ON l.id = s.library_id
 				   AND l.default_ordering_scheme = ucs.scheme
-				JOIN container_item_counts cic
-					ON cic.container_id = s.id
-				   AND cic.scheme = ucs.scheme
-				   AND cic.total_count > ucs.watched_count
 				%s
 				WHERE s.id = ucs.container_id
 				  AND s.deleted_at IS NULL
 				  AND s.kind = 'series'
 				  AND s.library_id = ANY(%s)%s
+				  AND EXISTS (
+					SELECT 1
+					FROM catalog_orderings co
+					WHERE co.scheme = ucs.scheme
+					  AND co.series_id = s.id
+					  AND (co.group_num, co.item_num, co.item_id) > (ucs.last_watched_group_num, ucs.last_watched_item_num, ucs.last_watched_item_id)
+				  )
+				  AND (
+					SELECT COUNT(*)::integer
+					FROM catalog_orderings co
+					JOIN catalog_items ci
+					  ON ci.id = co.item_id
+					 AND ci.kind = 'episode'
+					 AND ci.deleted_at IS NULL
+					WHERE co.scheme = ucs.scheme
+					  AND co.series_id = s.id
+				  ) > ucs.watched_count
 				LIMIT 1
 			) s
 			WHERE ucs.user_id = %s

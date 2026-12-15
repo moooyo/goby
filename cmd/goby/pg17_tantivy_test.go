@@ -153,15 +153,6 @@ func TestPG17TantivySearchAndFacetParity(t *testing.T) {
 			}
 		}
 	}
-	if _, err := pool.Exec(ctx, `
-		INSERT INTO library_item_counts (library_id, kind, item_count)
-		SELECT library_id, kind, COUNT(*)::int
-		FROM catalog_items
-		WHERE deleted_at IS NULL
-		GROUP BY library_id, kind
-	`); err != nil {
-		t.Fatalf("seed library_item_counts: %v", err)
-	}
 
 	pgRepo := catalog.NewPGRepository(pool)
 
@@ -436,12 +427,6 @@ func TestPG17TantivySearchAndFacetParity(t *testing.T) {
 			_ = tx.Rollback(ctx)
 			t.Fatalf("soft-delete Inception: %v", err)
 		}
-		if err := pg.ApplyLibraryItemCountDeltasTx(ctx, tx, map[pg.LibraryCountKey]int{
-			{LibraryID: libMovies, Kind: "movie"}: -1,
-		}); err != nil {
-			_ = tx.Rollback(ctx)
-			t.Fatalf("decrement library_item_counts: %v", err)
-		}
 		if err := pg.TouchSearchUpdatedAtTx(ctx, tx, []int64{ids[1]}); err != nil {
 			_ = tx.Rollback(ctx)
 			t.Fatalf("TouchSearchUpdatedAtTx soft-delete: %v", err)
@@ -511,12 +496,6 @@ func TestPG17TantivySearchAndFacetParity(t *testing.T) {
 		`, libMovies).Scan(&newID); err != nil {
 			_ = tx.Rollback(ctx)
 			t.Fatalf("insert Dune while offline: %v", err)
-		}
-		if err := pg.ApplyLibraryItemCountDeltasTx(ctx, tx, map[pg.LibraryCountKey]int{
-			{LibraryID: libMovies, Kind: "movie"}: 1,
-		}); err != nil {
-			_ = tx.Rollback(ctx)
-			t.Fatalf("increment library_item_counts: %v", err)
 		}
 		if err := pg.TouchSearchUpdatedAtTx(ctx, tx, []int64{newID}); err != nil {
 			_ = tx.Rollback(ctx)
@@ -617,13 +596,6 @@ func TestPG17Tantivy10kLatencyComparison(t *testing.T) {
 		FROM ins_items i
 	`, libID, totalItems); err != nil {
 		t.Fatalf("seed 10k items: %v", err)
-	}
-	if _, err := pool.Exec(ctx, `
-		INSERT INTO library_item_counts (library_id, kind, item_count)
-		VALUES ($1, 'movie', $2)
-		ON CONFLICT (library_id, kind) DO UPDATE SET item_count = EXCLUDED.item_count
-	`, libID, totalItems); err != nil {
-		t.Fatalf("seed 10k library_item_counts: %v", err)
 	}
 	// Mark 500 items watched for benchuser.
 	if _, err := pool.Exec(ctx, `
@@ -764,12 +736,6 @@ func TestPG17SearchOutboxHardDeletesAndLibraryOps(t *testing.T) {
 	sourceID, _ := insertMovie(libMain, "matrix-dup", "Matrix Duplicate Copy", "1965-05-01")
 	undatedID, _ := insertMovie(libMain, "undated-film", "Mystery Undated Film", "")
 	doomedID, _ := insertMovie(libDoomed, "doomed-film", "Ghost Library Film", "2022-01-01")
-	if _, err := pool.Exec(ctx, `
-		INSERT INTO library_item_counts (library_id, kind, item_count)
-		VALUES ($1, 'movie', 3), ($2, 'movie', 1)
-	`, libMain, libDoomed); err != nil {
-		t.Fatalf("seed library_item_counts: %v", err)
-	}
 
 	var entityID int64
 	if err := pool.QueryRow(ctx, `

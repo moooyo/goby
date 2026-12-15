@@ -728,12 +728,6 @@ func (s *pgTestCatalogStore) SeedMovie(libraryID int64, title string, year int16
 		RETURNING id`, libraryID, title, title, year).Scan(&itemID); err != nil {
 		s.t.Fatalf("SeedMovie insert item: %v", err)
 	}
-	if _, err := s.pool.Exec(ctx, `
-		INSERT INTO library_item_counts (library_id, kind, item_count)
-		VALUES ($1, 'movie', 1)
-		ON CONFLICT (library_id, kind) DO UPDATE SET item_count = library_item_counts.item_count + 1`, libraryID); err != nil {
-		s.t.Fatalf("SeedMovie count: %v", err)
-	}
 	_, assetID = s.insertMP4Asset(ctx, itemID, libraryID, relPath, int64(len(raw)))
 	if s.metaRepo != nil {
 		if _, err := s.metaRepo.Save(ctx, itemID, metacodec.CanonicalMetadata{
@@ -796,25 +790,6 @@ func (s *pgTestCatalogStore) SeedSeriesTwoEpisodes(
 	ep1ID, ep1AssetID = addEp(1, "Kassa", ep1Path)
 	ep2ID, ep2AssetID = addEp(2, "That Would Be Me", ep2Path)
 
-	for _, kv := range []struct {
-		kind string
-		cnt  int
-	}{{"series", 1}, {"season", 1}, {"episode", 2}} {
-		if _, err := s.pool.Exec(ctx, `
-			INSERT INTO library_item_counts (library_id, kind, item_count)
-			VALUES ($1, $2, $3)
-			ON CONFLICT (library_id, kind) DO UPDATE SET item_count = library_item_counts.item_count + $3`,
-			libraryID, kv.kind, kv.cnt); err != nil {
-			s.t.Fatalf("SeedSeries count %s: %v", kv.kind, err)
-		}
-	}
-	if _, err := s.pool.Exec(ctx, `
-		INSERT INTO container_item_counts (container_id, scheme, total_count, max_parental_rating)
-		VALUES ($1, 'aired', 2, 0), ($2, 'aired', 2, 0)
-		ON CONFLICT (container_id, scheme) DO UPDATE SET total_count = EXCLUDED.total_count`,
-		seriesID, seasonID); err != nil {
-		s.t.Fatalf("SeedSeries container_item_counts: %v", err)
-	}
 	s.pgTestCatalogFallback.PGRepository.InvalidateHomeLatest(libraryID)
 	return seriesID, seasonID, ep1ID, ep1AssetID, ep2ID, ep2AssetID
 }

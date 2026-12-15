@@ -83,7 +83,6 @@ func TestPG17GridCost(t *testing.T) {
 		exec(`INSERT INTO users (id,username,password_hash,role) SELECT n,'viewer-'||n,'unused','user' FROM generate_series($1::int,$2::int) n`, lo, hi)
 		exec(`INSERT INTO catalog_items (id,library_id,kind,title,sort_title,release_year) SELECT n,1,'movie','Movie '||n,lpad((((n-1)*$3::bigint)%$4::bigint+1)::text,8,'0'),1990+n%30 FROM generate_series($1::int,$2::int) n`, lo, hi, stride, size)
 	}
-	exec(`INSERT INTO library_item_counts(library_id,kind,item_count) VALUES (1,'movie',$1)`, size)
 	exec(`INSERT INTO user_library_grants (user_id,library_id) SELECT id,1 FROM users WHERE id <= $1`, workers)
 	front := make([]int64, 480)
 	for i := range front {

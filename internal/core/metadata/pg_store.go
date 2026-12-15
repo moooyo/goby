@@ -292,18 +292,9 @@ func saveTx(
 
 	var (
 		libraryID     int64
-		newKind       string
-		oldKind       string
-		deletedAt     *time.Time
 		itemUpdatedAt time.Time
 	)
 	err = tx.QueryRow(ctx, `
-		WITH old AS (
-			SELECT id, kind, deleted_at
-			FROM catalog_items
-			WHERE id = $1
-			FOR UPDATE
-		)
 		UPDATE catalog_items ci
 		SET
 			kind             = CASE WHEN $2 <> '' THEN $2 ELSE ci.kind END,
@@ -320,9 +311,8 @@ func saveTx(
 			parental_rating  = $9,
 			community_rating = $10,
 			updated_at       = now()
-		FROM old
-		WHERE ci.id = old.id
-		RETURNING ci.library_id, ci.kind, old.kind, old.deleted_at, ci.updated_at
+		WHERE ci.id = $1
+		RETURNING ci.library_id, ci.updated_at
 	`,
 		itemID,
 		prepared.Kind,
@@ -334,21 +324,12 @@ func saveTx(
 		premiereDate,
 		parentalScore,
 		communityRating,
-	).Scan(&libraryID, &newKind, &oldKind, &deletedAt, &itemUpdatedAt)
+	).Scan(&libraryID, &itemUpdatedAt)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return StoredMetadata{}, fmt.Errorf("%w: item %d", ErrNotFound, itemID)
 		}
 		return StoredMetadata{}, fmt.Errorf("metadata: update catalog_items %d: %w", itemID, err)
-	}
-
-	if deletedAt == nil && oldKind != newKind {
-		if err := pg.ApplyLibraryItemCountDeltasTx(ctx, tx, map[pg.LibraryCountKey]int{
-			{LibraryID: libraryID, Kind: oldKind}: -1,
-			{LibraryID: libraryID, Kind: newKind}: 1,
-		}); err != nil {
-			return StoredMetadata{}, fmt.Errorf("metadata: update library_item_counts on kind change %d: %w", itemID, err)
-		}
 	}
 
 	extJSON, err := marshalJSONObject(prepared.ExternalIDs)
@@ -483,7 +464,6 @@ func saveTx(
 	if err := pg.TouchSearchUpdatedAtTx(ctx, tx, ids); err != nil {
 		return StoredMetadata{}, fmt.Errorf("metadata: touch search_updated_at %d: %w", itemID, err)
 	}
-	_ = deletedAt
 
 	updatedAt := metaUpdatedAt
 	if updatedAt.IsZero() {

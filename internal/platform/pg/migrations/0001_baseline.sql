@@ -132,6 +132,10 @@ CREATE INDEX IF NOT EXISTS catalog_items_lib_added_active_idx
     ON catalog_items (library_id, added_at DESC, id DESC)
     WHERE deleted_at IS NULL AND kind <> 'season';
 
+CREATE INDEX IF NOT EXISTS catalog_items_leaf_active_idx
+    ON catalog_items (id, kind)
+    WHERE deleted_at IS NULL AND kind IN ('movie', 'episode', 'track', 'other');
+
 CREATE TABLE IF NOT EXISTS catalog_orderings (
     item_id   BIGINT NOT NULL REFERENCES catalog_items(id) ON DELETE CASCADE,
     scheme    TEXT NOT NULL CHECK (scheme IN ('aired', 'dvd', 'absolute', 'custom')),
@@ -165,13 +169,6 @@ CREATE TABLE IF NOT EXISTS catalog_item_external_ids (
 
 CREATE INDEX IF NOT EXISTS catalog_item_external_ids_lookup_idx
     ON catalog_item_external_ids (provider, ext_id, item_id);
-
-CREATE TABLE IF NOT EXISTS library_item_counts (
-    library_id BIGINT  NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
-    kind       TEXT    NOT NULL,
-    item_count INTEGER NOT NULL DEFAULT 0 CHECK (item_count >= 0),
-    PRIMARY KEY (library_id, kind)
-);
 
 CREATE TABLE IF NOT EXISTS media_versions (
     edition_key TEXT NOT NULL DEFAULT '' CHECK (char_length(edition_key) <= 80),
@@ -437,15 +434,6 @@ CREATE INDEX IF NOT EXISTS user_item_state_favorite_idx
 
 CREATE INDEX IF NOT EXISTS user_item_state_item_idx
     ON user_item_state (item_id);
-
-CREATE TABLE IF NOT EXISTS container_item_counts (
-    container_id        BIGINT      NOT NULL REFERENCES catalog_items(id) ON DELETE CASCADE,
-    scheme              TEXT        NOT NULL CHECK (scheme IN ('aired', 'dvd', 'absolute', 'custom')),
-    total_count         INTEGER     NOT NULL DEFAULT 0 CHECK (total_count >= 0),
-    max_parental_rating SMALLINT    NOT NULL DEFAULT 0,
-    updated_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
-    PRIMARY KEY (container_id, scheme)
-);
 
 CREATE TABLE IF NOT EXISTS user_container_state (
     user_id                BIGINT      NOT NULL REFERENCES users(id) ON DELETE CASCADE,

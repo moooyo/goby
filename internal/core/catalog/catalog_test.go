@@ -866,13 +866,17 @@ func TestWave3NativeGINTagsSoftDeleteAndContainerRollups(t *testing.T) {
 		"AND ucs.last_watched_item_id IS NOT NULL",
 		"ORDER BY ucs.last_watched_at DESC NULLS LAST, ucs.container_id ASC",
 		"AND l.default_ordering_scheme = ucs.scheme",
-		"AND cic.total_count > ucs.watched_count",
+		"AND ci.kind = 'episode'",
+		") > ucs.watched_count",
 		"AND s.kind = 'series'",
 		"AND (co.group_num, co.item_num, co.item_id) > (lw.last_group_num, lw.last_item_num, lw.last_ep_id)",
 	} {
 		if !strings.Contains(nextUpSQL, must) {
 			t.Errorf("queryHomeNextUp SQL missing sparse rollup clause %q:\n%s", must, nextUpSQL)
 		}
+	}
+	if strings.Contains(nextUpSQL, "container_item_counts") {
+		t.Errorf("queryHomeNextUp SQL must not reference retired container_item_counts table:\n%s", nextUpSQL)
 	}
 	if strings.Contains(nextUpSQL, "WITH raw_last_watched AS MATERIALIZED") {
 		t.Errorf("queryHomeNextUp SQL must not apply a premature prefilter LIMIT before filtering incomplete series & RBAC:\n%s", nextUpSQL)
@@ -881,17 +885,21 @@ func TestWave3NativeGINTagsSoftDeleteAndContainerRollups(t *testing.T) {
 		t.Errorf("queryHomeNextUp SQL must drive from user_container_state, not full user_item_state watched scan:\n%s", nextUpSQL)
 	}
 
-	// 3. Decoupled sparse container rollup hydration (container_item_counts + user_container_state)
+	// 3. Live indexed container rollup hydration (LATERAL catalog_orderings/catalog_items + user_container_state)
 	// keyed by l.default_ordering_scheme when UserID > 0, omitted when UserID == 0.
 	for name, q := range map[string]string{
 		"queryHomeLatest":              latestSQL,
 		"QuerySeriesDrillDownFallback": drillSQL,
 		"QueryItemSummaryFallback":     itemSQL,
 	} {
-		if !strings.Contains(q, "LEFT JOIN container_item_counts cic ON cic.container_id = ci.id AND cic.scheme = l.default_ordering_scheme") ||
+		if strings.Contains(q, "container_item_counts") {
+			t.Errorf("%s SQL must not reference retired container_item_counts table:\n%s", name, q)
+		}
+		if !strings.Contains(q, "LEFT JOIN LATERAL (") ||
+			!strings.Contains(q, "WHERE ci.kind IN ('series', 'season', 'album')") ||
 			!strings.Contains(q, "LEFT JOIN user_container_state ucs ON ucs.user_id = ") ||
 			!strings.Contains(q, "AND ucs.container_id = ci.id AND ucs.scheme = l.default_ordering_scheme") {
-			t.Errorf("%s SQL missing sparse container_item_counts/user_container_state LEFT JOIN:\n%s", name, q)
+			t.Errorf("%s SQL missing live container rollup LATERAL/user_container_state LEFT JOIN:\n%s", name, q)
 		}
 		if !strings.Contains(q, "GREATEST(0, COALESCE(cic.total_count, 0) - COALESCE(ucs.watched_count, 0))") ||
 			!strings.Contains(q, "COALESCE(ucs.watched_count, 0)::real * 100.0 / cic.total_count::real") {

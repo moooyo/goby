@@ -54,9 +54,29 @@ const itemSummarySelectCols = `ci.id,
 			COALESCE(cm.tags, '{}'::text[]) AS tags`
 
 const (
-	rollupWatchedExprSQL  = `CASE WHEN ci.kind IN ('series', 'season', 'album') AND COALESCE(cic.total_count, 0) > 0 THEN COALESCE(ucs.watched_count, 0) >= cic.total_count ELSE COALESCE(uis.watched, FALSE) END`
-	rollupSelectColsSQL   = `GREATEST(0, COALESCE(cic.total_count, 0) - COALESCE(ucs.watched_count, 0)), CASE WHEN COALESCE(cic.total_count, 0) > 0 THEN LEAST(100.0::real, COALESCE(ucs.watched_count, 0)::real * 100.0 / cic.total_count::real) ELSE 0::real END`
-	noRollupSelectColsSQL = `0::integer, 0::real`
+	rollupWatchedExprSQL      = `CASE WHEN ci.kind IN ('series', 'season', 'album') AND COALESCE(cic.total_count, 0) > 0 THEN COALESCE(ucs.watched_count, 0) >= cic.total_count ELSE COALESCE(uis.watched, FALSE) END`
+	rollupSelectColsSQL       = `GREATEST(0, COALESCE(cic.total_count, 0) - COALESCE(ucs.watched_count, 0)), CASE WHEN COALESCE(cic.total_count, 0) > 0 THEN LEAST(100.0::real, COALESCE(ucs.watched_count, 0)::real * 100.0 / cic.total_count::real) ELSE 0::real END`
+	noRollupSelectColsSQL     = `0::integer, 0::real`
+	liveContainerCountJoinSQL = `LEFT JOIN LATERAL (
+				SELECT COUNT(*)::integer AS total_count
+				FROM (
+					SELECT child_co.item_id
+					FROM catalog_orderings child_co
+					WHERE ci.kind IN ('series', 'season', 'album')
+					  AND child_co.scheme = l.default_ordering_scheme
+					  AND child_co.parent_id = ci.id
+					UNION
+					SELECT child_co.item_id
+					FROM catalog_orderings child_co
+					WHERE ci.kind IN ('series', 'season', 'album')
+					  AND child_co.scheme = l.default_ordering_scheme
+					  AND child_co.series_id = ci.id
+				) child_co
+				JOIN catalog_items child_ci
+				  ON child_ci.id = child_co.item_id
+				 AND child_ci.deleted_at IS NULL
+				 AND child_ci.kind IN ('movie', 'episode', 'track', 'other')
+			) cic ON TRUE`
 )
 
 func buildPageItemWithUserTail(userArg string, includeRollup bool) string {
@@ -69,7 +89,7 @@ func buildPageItemWithUserTail(userArg string, includeRollup bool) string {
 		lastPlayedExpr = `COALESCE(uis.last_played_at, ucs.last_played_at)`
 		rollupCols = rollupSelectColsSQL
 		rollupJoin = fmt.Sprintf(`
-			LEFT JOIN container_item_counts cic ON cic.container_id = ci.id AND cic.scheme = l.default_ordering_scheme
+			`+liveContainerCountJoinSQL+`
 			LEFT JOIN user_container_state ucs ON ucs.user_id = %s AND ucs.container_id = ci.id AND ucs.scheme = l.default_ordering_scheme`, userArg)
 	}
 	return fmt.Sprintf(`SELECT
@@ -112,7 +132,7 @@ func (r *PGRepository) ensurePool() error {
 	return nil
 }
 
-// ListLibraries returns all active libraries and their trigger-maintained item counts.
+// ListLibraries returns all active libraries and their live indexed item counts.
 func (r *PGRepository) ListLibraries(ctx context.Context) ([]LibraryView, error) {
 	if err := r.ensurePool(); err != nil {
 		return nil, err
@@ -124,7 +144,7 @@ func (r *PGRepository) ListLibraries(ctx context.Context) ([]LibraryView, error)
 			l.name,
 			l.kind,
 			l.default_ordering_scheme,
-			COALESCE((SELECT SUM(lic.item_count) FROM library_item_counts lic WHERE lic.library_id = l.id), 0)::int AS item_count
+			(SELECT COUNT(*)::int FROM catalog_items ci WHERE ci.library_id = l.id AND ci.deleted_at IS NULL) AS item_count
 		FROM libraries l
 		WHERE l.deleted_at IS NULL
 		ORDER BY l.id ASC
@@ -712,8 +732,7 @@ func (r *PGRepository) LoadUserItemStates(ctx context.Context, userID int64, ite
 		JOIN libraries l ON l.id = ci.library_id
 		LEFT JOIN user_item_state uis
 			ON uis.user_id = $1 AND uis.item_id = ci.id
-		LEFT JOIN container_item_counts cic
-			ON cic.container_id = ci.id AND cic.scheme = l.default_ordering_scheme
+		` + liveContainerCountJoinSQL + `
 		LEFT JOIN user_container_state ucs
 			ON ucs.user_id = $1 AND ucs.container_id = ci.id AND ucs.scheme = l.default_ordering_scheme
 		WHERE ci.id = ANY($2::bigint[])

@@ -119,7 +119,6 @@ var (
 	_ PagedAssetRepository          = (*PGRepository)(nil)
 	_ BatchPathAssetRepository      = (*PGRepository)(nil)
 	_ ActiveAssetPageRepository     = (*PGRepository)(nil)
-	_ CountRefreshRepository        = (*PGRepository)(nil)
 	_ JobSyncRepository             = (*PGRepository)(nil)
 	_ AtomicJobRepository           = (*PGRepository)(nil)
 	_ SidecarDigestRepository       = (*PGRepository)(nil)
@@ -362,38 +361,6 @@ func (r *PGRepository) LoadActiveAssetsPage(
 		Assets: assets,
 		Done:   true,
 	}, nil
-}
-
-// RefreshLibraryCounts recomputes library_item_counts and container_item_counts
-// for libraryID once after scan completion in a single pipelined transaction so
-// per-batch ingest transactions never contend on shared library_item_counts rows.
-func (r *PGRepository) RefreshLibraryCounts(ctx context.Context, libraryID int64) error {
-	if r == nil || r.pool == nil {
-		return errors.New("ingest: nil pg pool")
-	}
-	tx, err := r.pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	pgBatch := &pgx.Batch{}
-	pgBatch.Queue(`DELETE FROM library_item_counts WHERE library_id = $1`, libraryID)
-	pgBatch.Queue(`
-		INSERT INTO library_item_counts (library_id, kind, item_count)
-		SELECT library_id, kind, COUNT(*)::int
-		FROM catalog_items
-		WHERE library_id = $1 AND deleted_at IS NULL
-		GROUP BY library_id, kind`,
-		libraryID,
-	)
-	pgBatch.Queue(advisoryLockLibraryContainerCountsSQL, libraryID)
-	pgBatch.Queue(refreshLibraryContainerCountsSQL, libraryID)
-
-	if err := execPGXBatchTx(ctx, tx, pgBatch); err != nil {
-		return err
-	}
-	return tx.Commit(ctx)
 }
 
 // LoadRelocationCandidates resolves cross-directory move/rename candidates in

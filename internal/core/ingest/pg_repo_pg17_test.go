@@ -40,8 +40,6 @@ func TestPG17UnifiedBulkUpsertBatchAllShapes(t *testing.T) {
 	// Reset tables for an isolated test run.
 	if _, err := direct.Exec(ctx, `
 		TRUNCATE TABLE
-			library_item_counts,
-			container_item_counts,
 			media_markers,
 			media_streams,
 			playable_segments,
@@ -262,18 +260,26 @@ func TestPG17UnifiedBulkUpsertBatchAllShapes(t *testing.T) {
 		t.Fatalf("multi-episode slices = %v, want [[0 2300000] [2300000 4800000]]", gotSlices)
 	}
 
-	// Verify container_item_counts refreshed for both series and season (3 episodes each).
+	// Verify live indexed ordering counts for both series and season (3 active episodes each).
 	var seriesTotal, seasonTotal int
-	_ = direct.QueryRow(ctx, `
-		SELECT cic.total_count FROM container_item_counts cic
-		JOIN catalog_items ci ON ci.id = cic.container_id
-		WHERE ci.library_id = $1 AND ci.kind = 'series'`, tvLibID).Scan(&seriesTotal)
-	_ = direct.QueryRow(ctx, `
-		SELECT cic.total_count FROM container_item_counts cic
-		JOIN catalog_items ci ON ci.id = cic.container_id
-		WHERE ci.library_id = $1 AND ci.kind = 'season'`, tvLibID).Scan(&seasonTotal)
+	if err := direct.QueryRow(ctx, `
+		SELECT COUNT(DISTINCT co.item_id)::int
+		FROM catalog_items c
+		JOIN catalog_orderings co ON co.series_id = c.id AND co.scheme = 'aired'
+		JOIN catalog_items child ON child.id = co.item_id AND child.deleted_at IS NULL AND child.kind = 'episode'
+		WHERE c.library_id = $1 AND c.kind = 'series'`, tvLibID).Scan(&seriesTotal); err != nil {
+		t.Fatalf("count series episodes: %v", err)
+	}
+	if err := direct.QueryRow(ctx, `
+		SELECT COUNT(DISTINCT co.item_id)::int
+		FROM catalog_items c
+		JOIN catalog_orderings co ON co.parent_id = c.id AND co.scheme = 'aired'
+		JOIN catalog_items child ON child.id = co.item_id AND child.deleted_at IS NULL AND child.kind = 'episode'
+		WHERE c.library_id = $1 AND c.kind = 'season'`, tvLibID).Scan(&seasonTotal); err != nil {
+		t.Fatalf("count season episodes: %v", err)
+	}
 	if seriesTotal != 3 || seasonTotal != 3 {
-		t.Fatalf("container_item_counts series=%d season=%d, want (3, 3)", seriesTotal, seasonTotal)
+		t.Fatalf("live ordering counts series=%d season=%d, want (3, 3)", seriesTotal, seasonTotal)
 	}
 
 	// 3. Music album + tracks + idempotent re-upsert.
@@ -325,12 +331,16 @@ func TestPG17UnifiedBulkUpsertBatchAllShapes(t *testing.T) {
 		t.Fatalf("UpsertBatch(music repeat): %v", err)
 	}
 	var albumTotal int
-	_ = direct.QueryRow(ctx, `
-		SELECT cic.total_count FROM container_item_counts cic
-		JOIN catalog_items ci ON ci.id = cic.container_id
-		WHERE ci.library_id = $1 AND ci.kind = 'album'`, musicLibID).Scan(&albumTotal)
+	if err := direct.QueryRow(ctx, `
+		SELECT COUNT(DISTINCT co.item_id)::int
+		FROM catalog_items c
+		JOIN catalog_orderings co ON co.parent_id = c.id AND co.scheme = 'aired'
+		JOIN catalog_items child ON child.id = co.item_id AND child.deleted_at IS NULL AND child.kind = 'track'
+		WHERE c.library_id = $1 AND c.kind = 'album'`, musicLibID).Scan(&albumTotal); err != nil {
+		t.Fatalf("count music album tracks: %v", err)
+	}
 	if albumTotal != 2 {
-		t.Fatalf("music album container_item_counts = %d, want 2", albumTotal)
+		t.Fatalf("live music album track count = %d, want 2", albumTotal)
 	}
 
 	// Verify all upserted catalog items received search_updated_at timestamps.
@@ -378,8 +388,6 @@ func TestPG17Wave1AScopedPrefixETagDurableJobsAndCuration(t *testing.T) {
 	if _, err := direct.Exec(ctx, `
 		TRUNCATE TABLE
 			jobs,
-			library_item_counts,
-			container_item_counts,
 			media_markers,
 			media_streams,
 			playable_segments,
@@ -626,8 +634,6 @@ func TestPG17PartitionedIncrementalScanResumeAndDelta(t *testing.T) {
 	if _, err := direct.Exec(ctx, `
 		TRUNCATE TABLE
 			jobs,
-			library_item_counts,
-			container_item_counts,
 			media_markers,
 			media_streams,
 			playable_segments,

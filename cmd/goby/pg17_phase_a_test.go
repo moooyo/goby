@@ -20,7 +20,7 @@ import (
 // invariants end-to-end against a real PG17 instance:
 //  1. playable_segments search_outbox emission & vid projection for multi-episode assets.
 //  2. PruneSearchOutbox deletes aged rows while honoring keepMinRows and advancing SearchOutboxFloor.
-//  3. ListLibraries (catalog.PGRepository + pgLibraryAdmin) filters deleted_at IS NULL and reads library_item_counts.
+//  3. ListLibraries (catalog.PGRepository + pgLibraryAdmin) filters deleted_at IS NULL and computes live indexed counts.
 //  4. identity.PGRepository.UpdateUserUIPrefs persists ui_prefs without incrementing auth_gen or policy_version.
 func TestPG17PhaseAStopBleedingInvariants(t *testing.T) {
 	dbURL := requirePG17TestURL(t)
@@ -45,7 +45,7 @@ func TestPG17PhaseAStopBleedingInvariants(t *testing.T) {
 	ingestRepo := ingest.NewPGRepository(fg)
 	libAdmin := adminapi.NewLibraryAdmin(catRepo, nil, "")
 
-	// 1. Create active + soft-deleted libraries and verify ListLibraries filtering + library_item_counts.
+	// 1. Create active + soft-deleted libraries and verify ListLibraries filtering + live counts.
 	var activeLibID, deletedLibID int64
 	if err := fg.QueryRow(ctx, `
 		INSERT INTO libraries (name, kind, storage_uri)
@@ -60,8 +60,8 @@ func TestPG17PhaseAStopBleedingInvariants(t *testing.T) {
 		t.Fatalf("insert deleted library: %v", err)
 	}
 
-	// Ingest a multi-episode file via ingest.PGRepository so Go application-boundary
-	// library_item_counts and search_outbox rows are maintained transactionally.
+	// Ingest a multi-episode file via ingest.PGRepository so live catalog_items
+	// counts and search_updated_at timestamps are maintained transactionally.
 	recs, err := ingestRepo.UpsertBatch(ctx, activeLibID, ingest.IngestBatch{
 		Assets: []ingest.ScannedAsset{
 			{
@@ -90,9 +90,6 @@ func TestPG17PhaseAStopBleedingInvariants(t *testing.T) {
 	}
 	if len(recs) != 2 {
 		t.Fatalf("UpsertBatch multi-episode records = %d, want 2", len(recs))
-	}
-	if err := ingestRepo.RefreshLibraryCounts(ctx, activeLibID); err != nil {
-		t.Fatalf("RefreshLibraryCounts: %v", err)
 	}
 	ep1ID := recs[0].ItemID
 	ep2ID := recs[1].ItemID

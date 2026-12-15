@@ -370,7 +370,7 @@ func SeedLibrary(t testing.TB, pool *pgxpool.Pool, id int64, name, kind, storage
 }
 
 // SeedItem inserts a minimal catalog_items row with an explicit ID (idempotent),
-// ensuring its parent library exists and updating library_item_counts.
+// ensuring its parent library exists.
 func SeedItem(t testing.TB, pool *pgxpool.Pool, id, libraryID int64, kind, title string) {
 	t.Helper()
 	if libraryID <= 0 {
@@ -384,25 +384,13 @@ func SeedItem(t testing.TB, pool *pgxpool.Pool, id, libraryID int64, kind, title
 	}
 	SeedLibrary(t, pool, libraryID, "", "mixed", "")
 	ctx := context.Background()
-	tag, err := pool.Exec(ctx, `
+	if _, err := pool.Exec(ctx, `
 		INSERT INTO catalog_items (id, library_id, kind, title, sort_title)
 		VALUES ($1, $2, $3, $4, $5)
 		ON CONFLICT (id) DO NOTHING`,
 		id, libraryID, kind, title, strings.ToLower(title),
-	)
-	if err != nil {
+	); err != nil {
 		t.Fatalf("pgtest.SeedItem(%d): %v", id, err)
-	}
-	if tag.RowsAffected() > 0 {
-		if _, err := pool.Exec(ctx, `
-			INSERT INTO library_item_counts (library_id, kind, item_count)
-			VALUES ($1, $2, 1)
-			ON CONFLICT (library_id, kind) DO UPDATE
-			SET item_count = library_item_counts.item_count + 1`,
-			libraryID, kind,
-		); err != nil {
-			t.Fatalf("pgtest.SeedItem count(%d): %v", id, err)
-		}
 	}
 	SyncTableSequence(t, pool, "catalog_items")
 }
