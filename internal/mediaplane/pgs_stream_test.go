@@ -84,7 +84,7 @@ func TestServePGSManifestAndChunkedWindows(t *testing.T) {
 	}
 	svc, err := NewService(Config{
 		Signer: signer,
-		Blobs:  store,
+		DerivedBlobs: store,
 		Assets: &mapAssetResolver{assets: map[int64]AssetMeta{77: asset}, backend: memBackend},
 	})
 	if err != nil {
@@ -192,7 +192,7 @@ func TestServeLiveMKVPGSManifestAndWindowsWithoutBlob(t *testing.T) {
 	svc, err := NewService(Config{
 		Signer:       signer,
 		Assets:       &mapAssetResolver{assets: map[int64]AssetMeta{88: asset}, backend: memBackend},
-		Blobs:        blobs,
+		DerivedBlobs: blobs,
 		IndexBuilder: &staticIndexBuilder{blobs: map[string]*cmaftest.BuiltIndex{"BluRay/Movie.mkv": builtIdx}},
 	})
 	if err != nil {

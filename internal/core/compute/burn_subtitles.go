@@ -2,10 +2,12 @@ package compute
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -34,9 +36,10 @@ type FontMaterializer interface {
 
 // BurnSubtitleInput describes one candidate subtitle stream for burn-in caching.
 type BurnSubtitleInput struct {
-	Index   int
-	Codec   string
-	BlobKey string
+	Index      int
+	Codec      string
+	BlobKey    string
+	IsExternal bool
 }
 
 // BurnAttachmentInput describes one embedded font attachment for burn-in caching.
@@ -49,35 +52,74 @@ type BurnAttachmentInput struct {
 // BurnSubtitleCacheConfig configures bounded tmpfs materialization of text
 // subtitles and matched font attachments for local worker burn-in.
 type BurnSubtitleCacheConfig struct {
-	Blobs       blob.Store
-	SharedFonts FontMaterializer
-	Dir         string
-	MaxBytes    int64
-	MaxFiles    int
-	Now         func() time.Time
+	CustomBlobs  blob.Store
+	DerivedBlobs blob.Store
+	SharedFonts  FontMaterializer
+	Dir          string
+	MaxBytes     int64
+	MaxFiles     int
+	Now          func() time.Time
 }
 
 // BurnSubtitleCache manages deterministic, bounded tmpfs caching of content-
 // addressed text subtitles and per-asset font directories for burn-in transcodes.
 type BurnSubtitleCache struct {
-	blobs       blob.Store
-	sharedFonts FontMaterializer
-	dir         string
-	maxBytes    int64
-	maxFiles    int
-	now         func() time.Time
+	customBlobs  blob.Store
+	derivedBlobs blob.Store
+	sharedFonts  FontMaterializer
+	dir          string
+	maxBytes     int64
+	maxFiles     int
+	now          func() time.Time
 }
 
 // NewBurnSubtitleCache constructs a BurnSubtitleCache.
 func NewBurnSubtitleCache(cfg BurnSubtitleCacheConfig) *BurnSubtitleCache {
 	return &BurnSubtitleCache{
-		blobs:       cfg.Blobs,
-		sharedFonts: cfg.SharedFonts,
-		dir:         cfg.Dir,
-		maxBytes:    cfg.MaxBytes,
-		maxFiles:    cfg.MaxFiles,
-		now:         cfg.Now,
+		customBlobs:  cfg.CustomBlobs,
+		derivedBlobs: cfg.DerivedBlobs,
+		sharedFonts:  cfg.SharedFonts,
+		dir:          cfg.Dir,
+		maxBytes:     cfg.MaxBytes,
+		maxFiles:     cfg.MaxFiles,
+		now:          cfg.Now,
 	}
+}
+
+func sameBlobStore(a, b blob.Store) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	va, vb := reflect.ValueOf(a), reflect.ValueOf(b)
+	if va.Type() != vb.Type() {
+		return false
+	}
+	if va.Kind() == reflect.Pointer {
+		return va.Pointer() == vb.Pointer()
+	}
+	return va.Comparable() && va.Interface() == vb.Interface()
+}
+
+func (c *BurnSubtitleCache) openSubtitleBlob(ctx context.Context, blobKey string, isExternal bool) (io.ReadCloser, int64, error) {
+	if !isExternal {
+		if c.derivedBlobs == nil {
+			return nil, 0, blob.ErrNotFound
+		}
+		return c.derivedBlobs.Get(ctx, blobKey)
+	}
+	if c.derivedBlobs != nil {
+		rc, size, err := c.derivedBlobs.Get(ctx, blobKey)
+		if err == nil {
+			return rc, size, nil
+		}
+		if !errors.Is(err, blob.ErrNotFound) || c.customBlobs == nil || sameBlobStore(c.derivedBlobs, c.customBlobs) {
+			return nil, 0, err
+		}
+	}
+	if c.customBlobs != nil {
+		return c.customBlobs.Get(ctx, blobKey)
+	}
+	return nil, 0, blob.ErrNotFound
 }
 
 // ReadInlineBurnSubtitleFile reads a materialized text subtitle file into memory
@@ -107,7 +149,7 @@ func (c *BurnSubtitleCache) HasSharedFonts() bool {
 // deterministic temp cache path under os.TempDir() (writable tmpfs even on
 // read-only OCI containers).
 func (c *BurnSubtitleCache) MaterializeSubtitle(ctx context.Context, subs []BurnSubtitleInput, subIdx int) (string, error) {
-	if c == nil || c.blobs == nil || subIdx < 0 {
+	if c == nil || (c.derivedBlobs == nil && c.customBlobs == nil) || subIdx < 0 {
 		return "", nil
 	}
 	var target *BurnSubtitleInput
@@ -164,7 +206,7 @@ func (c *BurnSubtitleCache) MaterializeSubtitle(ctx context.Context, subs []Burn
 	}
 	globalBurnSubMu.Unlock()
 
-	rc, _, err := c.blobs.Get(ctx, target.BlobKey)
+	rc, _, err := c.openSubtitleBlob(ctx, target.BlobKey, target.IsExternal)
 	if err != nil {
 		return "", err
 	}
@@ -224,7 +266,7 @@ func (c *BurnSubtitleCache) MaterializeFonts(
 		return "", nil
 	}
 	var fonts []BurnAttachmentInput
-	if c.blobs != nil {
+	if c.derivedBlobs != nil {
 		for _, att := range attachments {
 			if isFontAttachment(att) {
 				fonts = append(fonts, att)
@@ -272,7 +314,7 @@ func (c *BurnSubtitleCache) MaterializeFonts(
 			continue
 		}
 
-		rc, _, err := c.blobs.Get(ctx, att.BlobKey)
+		rc, _, err := c.derivedBlobs.Get(ctx, att.BlobKey)
 		if err != nil {
 			if firstErr == nil {
 				firstErr = err

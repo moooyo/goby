@@ -25,9 +25,13 @@ const (
 	blobMACB64Len    = 22 // base64.RawURLEncoding.EncodedLen(16)
 	maxBlobKeyLen    = 256
 
-	// BlobScopeRaw binds a blob ticket exclusively to raw /media/v1/blobs/{key}
-	// delivery, preventing replay of thumbnail /images/ tickets to fetch raw blobs.
+	// BlobScopeRaw binds a blob ticket exclusively to raw custom /media/v1/blobs/{key}
+	// delivery, preventing replay of thumbnail /images/ or derived-blob tickets.
 	BlobScopeRaw = "raw"
+
+	// BlobScopeDerived binds a blob ticket exclusively to raw derived
+	// /media/v1/blobs/{key}?store=derived delivery (extracted subtitles and embedded fonts).
+	BlobScopeDerived = "derived"
 )
 
 // ImageBlobScope builds the canonical scope string binding a blob ticket to a

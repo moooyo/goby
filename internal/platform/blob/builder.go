@@ -26,21 +26,20 @@ func BuildStore(cfg StoreConfig) (Store, error) {
 	return store, nil
 }
 
-// BuildStores constructs split blob persistence behind the unified Store
-// interface:
-//   - When pool != nil: custom stores irreplaceable curated assets in
-//     PostgreSQL custom_blobs, derived stores rebuildable derivatives in the
-//     local disposable NVMe directory, and reader serves both via LayeredStore.
-//   - When pool == nil: all three return the single local store.
-func BuildStores(cfg StoreConfig, pool *pgxpool.Pool) (custom Store, derived Store, reader Store, err error) {
+// BuildStores constructs explicit split blob persistence:
+//   - When pool != nil: custom stores irreplaceable curated assets (artwork and
+//     user-uploaded subtitles) in PostgreSQL custom_blobs, and derived stores
+//     rebuildable derivatives (extracted subtitles, embedded fonts, PGS streams,
+//     and trickplay.bif) in the local disposable NVMe directory.
+//   - When pool == nil: both return the single local store.
+func BuildStores(cfg StoreConfig, pool *pgxpool.Pool) (custom Store, derived Store, err error) {
 	derived, err = BuildStore(cfg)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 	if pool == nil {
-		return derived, derived, derived, nil
+		return derived, derived, nil
 	}
 	custom = NewPGCustomBlobStore(pool)
-	reader = NewLayeredStore(custom, derived)
-	return custom, derived, reader, nil
+	return custom, derived, nil
 }

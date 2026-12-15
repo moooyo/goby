@@ -117,8 +117,8 @@ func TestPureGoBuildMediaIndex_CorruptAndL3MissRemux(t *testing.T) {
 	mpSvc, err := mediaplane.NewService(mediaplane.Config{
 		Signer:   signer,
 		Assets:   resolver,
-		Segments: segStore,
-		Blobs:    blob.NewMemoryStore(),
+		Segments:     segStore,
+		DerivedBlobs: blob.NewMemoryStore(),
 	})
 	if err != nil {
 		t.Fatalf("mediaplane.NewService: %v", err)

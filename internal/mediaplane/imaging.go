@@ -383,10 +383,10 @@ func detectRenderedImageContentType(data []byte, outFmt string) string {
 }
 
 func (s *Service) renderImageBytes(ctx context.Context, qReq ImageRequest, outFmt string) ([]byte, error) {
-	if s.blobs == nil {
+	if s.customBlobs == nil {
 		return nil, ErrBlobNotFound
 	}
-	rc, _, err := s.blobs.Get(ctx, qReq.BlobKey)
+	rc, _, err := s.customBlobs.Get(ctx, qReq.BlobKey)
 	if err != nil {
 		return nil, mapBlobError(err)
 	}

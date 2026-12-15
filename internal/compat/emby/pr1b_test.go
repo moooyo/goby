@@ -166,7 +166,7 @@ func TestEmbyTrickplayBIFAndDirectDownloadRoutes(t *testing.T) {
 		backend: memBackend,
 	}
 	mpSvc, err := mediaplane.NewService(mediaplane.Config{
-		Signer: signer, Assets: resolver, Blobs: blobStore, Now: clock,
+		Signer: signer, Assets: resolver, CustomBlobs: blobStore, DerivedBlobs: blobStore, Now: clock,
 	})
 	if err != nil {
 		t.Fatalf("mediaplane.NewService: %v", err)
@@ -447,9 +447,10 @@ func TestEmbyTrickplayBIFRejectsStalePolicyVersionAndNilIdentity(t *testing.T) {
 	}
 	mp, err := mediaplane.NewService(mediaplane.Config{
 		Signer: signer,
-		Assets: resolver,
-		Blobs:  blobStore,
-		Now:    clock,
+		Assets:       resolver,
+		CustomBlobs:  blobStore,
+		DerivedBlobs: blobStore,
+		Now:          clock,
 	})
 	if err != nil {
 		t.Fatalf("mediaplane.NewService: %v", err)

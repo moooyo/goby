@@ -279,7 +279,7 @@ func newP4EmbyEnv(t *testing.T) *p4EmbyEnv {
 		backend: memBackend,
 	}
 	mpSvc, err := mediaplane.NewService(mediaplane.Config{
-		Signer: signer, Assets: resolver, Blobs: blobStore, Now: clock,
+		Signer: signer, Assets: resolver, CustomBlobs: blobStore, DerivedBlobs: blobStore, Now: clock,
 	})
 	if err != nil {
 		t.Fatalf("mediaplane.NewService: %v", err)

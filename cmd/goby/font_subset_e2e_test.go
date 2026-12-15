@@ -94,9 +94,9 @@ func TestRealRustHelperFontSubsetEndToEnd(t *testing.T) {
 		Attachments:   []mediaplane.AttachmentMeta{{Filename: "DejaVuSans.ttf", MimeType: "font/ttf", BlobKey: fontKey}},
 	}
 	mpSvc, err := mediaplane.NewService(mediaplane.Config{
-		Signer: signer,
-		Blobs:  store,
-		Assets: &staticFontE2EAssetResolver{asset: asset, backend: memBackend},
+		Signer:       signer,
+		DerivedBlobs: store,
+		Assets:       &staticFontE2EAssetResolver{asset: asset, backend: memBackend},
 	})
 	if err != nil {
 		t.Fatalf("NewService: %v", err)

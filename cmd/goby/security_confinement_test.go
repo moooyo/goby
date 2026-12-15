@@ -219,7 +219,7 @@ func TestMaterializeBurnSubtitleBoundedLRUEviction(t *testing.T) {
 
 	curTime := time.Unix(1_730_000_000, 0).UTC()
 	adapter := mediaplane.NewTranscodeAdapter(mediaplane.TranscodeAdapterConfig{
-		Blobs:           blobs,
+		DerivedBlobs:    blobs,
 		BurnSubDir:      cacheDir,
 		BurnSubMaxBytes: 500,
 		BurnSubMaxFiles: 3,

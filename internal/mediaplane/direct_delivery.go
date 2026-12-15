@@ -221,17 +221,28 @@ func formatAttachmentDisposition(filename string) string {
 	return fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`, fallback, encoded)
 }
 
-// ServeBlob serves immutable content-addressed blobs (artwork, extracted
-// subtitles, deduplicated ASS fonts) from blob.Store with strong ETag,
+// ServeBlob serves immutable content-addressed custom blobs (curated artwork and
+// user-uploaded subtitles) strictly from s.customBlobs with strong ETag,
 // If-None-Match -> 304 Not Modified, and immutable Cache-Control headers.
 func (s *Service) ServeBlob(ctx context.Context, w http.ResponseWriter, r *http.Request, blobKey string) error {
+	return s.serveBlobFrom(ctx, w, r, s.customBlobs, blobKey)
+}
+
+// ServeDerivedBlob serves immutable content-addressed derived blobs (extracted
+// subtitles and embedded fonts) strictly from s.derivedBlobs with strong ETag,
+// If-None-Match -> 304 Not Modified, and immutable Cache-Control headers.
+func (s *Service) ServeDerivedBlob(ctx context.Context, w http.ResponseWriter, r *http.Request, blobKey string) error {
+	return s.serveBlobFrom(ctx, w, r, s.derivedBlobs, blobKey)
+}
+
+func (s *Service) serveBlobFrom(ctx context.Context, w http.ResponseWriter, r *http.Request, store blob.Store, blobKey string) error {
 	if !blob.IsValidKey(blobKey) {
 		return fmt.Errorf("%w: invalid blob key", ErrInvalidRequest)
 	}
-	if s.blobs == nil {
+	if store == nil {
 		return ErrBlobNotFound
 	}
-	info, err := s.blobs.Stat(ctx, blobKey)
+	info, err := store.Stat(ctx, blobKey)
 	if err != nil {
 		return mapBlobError(err)
 	}
@@ -247,7 +258,7 @@ func (s *Service) ServeBlob(ctx context.Context, w http.ResponseWriter, r *http.
 		return nil
 	}
 
-	rc, size, err := s.blobs.Get(ctx, blobKey)
+	rc, size, err := store.Get(ctx, blobKey)
 	if err != nil {
 		return mapBlobError(err)
 	}
@@ -279,20 +290,17 @@ func (s *Service) ServeBlob(ctx context.Context, w http.ResponseWriter, r *http.
 	return nil
 }
 
-// ReadBlob reads a content-addressed blob into memory up to maxBytes through
-// MediaPlane's blob ownership boundary so in-process protocol adapters can
-// perform on-the-fly subtitle conversion without directly depending on
-// internal/platform/blob.
-func (s *Service) ReadBlob(ctx context.Context, blobKey string, maxBytes int64) ([]byte, error) {
+// ReadSubtitleBlob reads a content-addressed subtitle blob into memory up to
+// maxBytes through MediaPlane's explicit blob ownership boundary so in-process
+// protocol adapters can perform on-the-fly subtitle conversion without directly
+// depending on internal/platform/blob.
+func (s *Service) ReadSubtitleBlob(ctx context.Context, blobKey string, isExternal bool, maxBytes int64) ([]byte, error) {
 	if !blob.IsValidKey(blobKey) {
 		return nil, fmt.Errorf("%w: invalid blob key", ErrInvalidRequest)
 	}
-	if s.blobs == nil {
-		return nil, ErrBlobNotFound
-	}
-	rc, _, err := s.blobs.Get(ctx, blobKey)
+	rc, _, err := s.openSubtitleBlob(ctx, blobKey, isExternal)
 	if err != nil {
-		return nil, mapBlobError(err)
+		return nil, err
 	}
 	defer func() { _ = rc.Close() }()
 	if maxBytes > 0 {
@@ -308,9 +316,10 @@ func (s *Service) ReadBlob(ctx context.Context, blobKey string, maxBytes int64) 
 	return io.ReadAll(rc)
 }
 
-// ServeTrickplayBIF serves an asset's precomputed trickplay.bif attachment from
-// BlobStore with immutable caching and Content-Type: application/x-bif. Returns
-// ErrBlobNotFound (HTTP 404) when trickplay thumbnails have not yet been generated.
+// ServeTrickplayBIF serves an asset's precomputed trickplay.bif attachment
+// strictly from s.derivedBlobs with immutable caching and
+// Content-Type: application/x-bif. Returns ErrBlobNotFound (HTTP 404) when
+// trickplay thumbnails have not yet been generated.
 func (s *Service) ServeTrickplayBIF(ctx context.Context, w http.ResponseWriter, r *http.Request, assetID int64) error {
 	asset, err := s.resolveAssetMeta(ctx, assetID)
 	if err != nil {
@@ -323,14 +332,14 @@ func (s *Service) ServeTrickplayBIF(ctx context.Context, w http.ResponseWriter, 
 			break
 		}
 	}
-	if blobKey == "" || s.blobs == nil {
+	if blobKey == "" || s.derivedBlobs == nil {
 		return ErrBlobNotFound
 	}
 	if !blob.IsValidKey(blobKey) {
 		return ErrBlobNotFound
 	}
 
-	info, err := s.blobs.Stat(ctx, blobKey)
+	info, err := s.derivedBlobs.Stat(ctx, blobKey)
 	if err != nil {
 		return mapBlobError(err)
 	}
@@ -346,7 +355,7 @@ func (s *Service) ServeTrickplayBIF(ctx context.Context, w http.ResponseWriter, 
 		return nil
 	}
 
-	rc, size, err := s.blobs.Get(ctx, blobKey)
+	rc, size, err := s.derivedBlobs.Get(ctx, blobKey)
 	if err != nil {
 		return mapBlobError(err)
 	}

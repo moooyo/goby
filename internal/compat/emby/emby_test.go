@@ -333,8 +333,9 @@ func TestEmbyEndToEndPlaybackBrowseAndPlaystate(t *testing.T) {
 			},
 			backend: memStorage,
 		},
-		Blobs: blobStore,
-		Now:   clock,
+		CustomBlobs:  blobStore,
+		DerivedBlobs: blobStore,
+		Now:          clock,
 	})
 	if err != nil {
 		t.Fatalf("mediaplane.NewService: %v", err)
@@ -1088,8 +1089,9 @@ func TestEmbySubtitleStreamingAndRealClientCompat(t *testing.T) {
 			},
 			backend: memStorage,
 		},
-		Blobs: blobStore,
-		Now:   clock,
+		CustomBlobs:  blobStore,
+		DerivedBlobs: blobStore,
+		Now:          clock,
 	})
 	if err != nil {
 		t.Fatalf("mediaplane.NewService: %v", err)
@@ -2011,9 +2013,10 @@ func TestEmbyRemoteControlOwnershipAndImageAuthorization(t *testing.T) {
 	}
 	mpSvc, err := mediaplane.NewService(mediaplane.Config{
 		Signer:      signer,
-		Revocations: idSvc.RevocationCache(),
-		Blobs:       blobStore,
-		Now:         nowFn,
+		Revocations:  idSvc.RevocationCache(),
+		CustomBlobs:  blobStore,
+		DerivedBlobs: blobStore,
+		Now:          nowFn,
 	})
 	if err != nil {
 		t.Fatalf("mediaplane.NewService: %v", err)
@@ -2199,9 +2202,10 @@ func TestEmbyBlobTicketPreAuthNoIdentityLookupAndNilIdentityFailClosed(t *testin
 		t.Fatalf("NewSigner: %v", err)
 	}
 	mpSvc, err := mediaplane.NewService(mediaplane.Config{
-		Signer: signer,
-		Blobs:  blobStore,
-		Now:    func() time.Time { return now },
+		Signer:       signer,
+		CustomBlobs:  blobStore,
+		DerivedBlobs: blobStore,
+		Now:          func() time.Time { return now },
 	})
 	if err != nil {
 		t.Fatalf("mediaplane.NewService: %v", err)
@@ -2373,9 +2377,10 @@ func TestEmbyBlobTicketPreAuthNoCatalogLookupAndCrossObjectReplay(t *testing.T) 
 		t.Fatalf("NewSigner: %v", err)
 	}
 	mpSvc, err := mediaplane.NewService(mediaplane.Config{
-		Signer: signer,
-		Blobs:  blobStore,
-		Now:    func() time.Time { return now },
+		Signer:       signer,
+		CustomBlobs:  blobStore,
+		DerivedBlobs: blobStore,
+		Now:          func() time.Time { return now },
 	})
 	if err != nil {
 		t.Fatalf("mediaplane.NewService: %v", err)

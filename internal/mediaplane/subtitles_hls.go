@@ -193,10 +193,10 @@ func (s *Service) ServeSubtitleVTT(
 	}
 
 	var vttBytes []byte
-	if blob.IsValidKey(found.BlobKey) && s.blobs != nil {
-		rc, _, bErr := s.blobs.Get(ctx, found.BlobKey)
+	if blob.IsValidKey(found.BlobKey) && s.hasSubtitleBlobStore(found.IsExternal) {
+		rc, _, bErr := s.openSubtitleBlob(ctx, found.BlobKey, found.IsExternal)
 		if bErr != nil {
-			return mapBlobError(bErr)
+			return bErr
 		}
 		raw, readErr := io.ReadAll(io.LimitReader(rc, maxHLSSubtitleBytes+1))
 		_ = rc.Close()

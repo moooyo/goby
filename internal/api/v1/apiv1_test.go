@@ -290,7 +290,8 @@ func setupTestEnv(t *testing.T) *testEnv {
 		Revocations:         idSvc.RevocationCache(),
 		Assets:              resolver,
 		Segments:            segStore,
-		Blobs:               blobStore,
+		CustomBlobs:         blobStore,
+		DerivedBlobs:        blobStore,
 		Now:                 nowFn,
 	})
 	if err != nil {
@@ -978,7 +979,7 @@ func TestPlaybackSessionGridInterlacedAndFontURLs(t *testing.T) {
 	mpSvc, err := mediaplane.NewService(mediaplane.Config{
 		Signer:         signer,
 		Revocations:    idSvc.RevocationCache(),
-		Blobs:          blobStore,
+		DerivedBlobs:   blobStore,
 		GridDurationMS: 2000,
 		Now:            nowFn,
 	})
@@ -1138,8 +1139,8 @@ func TestPlaybackSessionPerTrackSubtitleFontURLs(t *testing.T) {
 	}
 	mpSvc, err := mediaplane.NewService(mediaplane.Config{
 		Signer:      signer,
-		Revocations: idSvc.RevocationCache(),
-		Blobs:       blobStore,
+		Revocations:  idSvc.RevocationCache(),
+		DerivedBlobs: blobStore,
 		Assets: &staticTestAssetResolver{
 			meta: mediaplane.AssetMeta{
 				AssetID:       701,

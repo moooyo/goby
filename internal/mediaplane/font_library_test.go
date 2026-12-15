@@ -123,7 +123,7 @@ Dialogue: 0,0:00:04.00,0:00:06.00,Sign,,0,0,0,,测试字幕
 	svc, err := NewService(Config{
 		Signer:      signer,
 		Assets:      resolver,
-		Blobs:       blobs,
+		DerivedBlobs: blobs,
 		SharedFonts: sharedLib,
 	})
 	if err != nil {
@@ -253,7 +253,7 @@ Dialogue: 0,0:00:04.00,0:00:06.00,Sign,,0,0,0,,测试字幕
 	svcPass, err := NewService(Config{
 		Signer:      signer,
 		Assets:      resolver,
-		Blobs:       blobs,
+		DerivedBlobs: blobs,
 		SharedFonts: sharedLib,
 	})
 	if err != nil {

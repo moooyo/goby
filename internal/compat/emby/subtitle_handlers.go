@@ -177,7 +177,7 @@ func (a *Adapter) handleVideoSubtitle(w http.ResponseWriter, r *http.Request) {
 		}
 		out = extracted
 	} else {
-		raw, err := a.readBlobBytes(r.Context(), subStream.BlobKey)
+		raw, err := a.readSubtitleBlobBytes(r.Context(), subStream.BlobKey, subStream.IsExternal)
 		if err != nil {
 			writeMediaPlaneError(w, err)
 			return
@@ -281,11 +281,11 @@ func extractBlobTicketPrefix(tok string) (string, bool) {
 	return prefix, true
 }
 
-func (a *Adapter) readBlobBytes(ctx context.Context, blobKey string) ([]byte, error) {
+func (a *Adapter) readSubtitleBlobBytes(ctx context.Context, blobKey string, isExternal bool) ([]byte, error) {
 	if a.mediaPlane == nil {
 		return nil, mediaplane.ErrBlobNotFound
 	}
-	return a.mediaPlane.ReadBlob(ctx, blobKey, maxSubtitleBytes)
+	return a.mediaPlane.ReadSubtitleBlob(ctx, blobKey, isExternal, maxSubtitleBytes)
 }
 
 func findSubtitleStream(versions []catalog.MediaVersion, assetID int64, streamIndex int) (catalog.MediaStream, bool) {
