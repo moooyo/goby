@@ -1,14 +1,12 @@
-package indexer_test
+package cmaf_test
 
 import (
 	"bytes"
 	"encoding/binary"
-	"math"
 	"reflect"
 	"testing"
 
 	"github.com/moooyo/goby/internal/kernel/cmaf"
-	"github.com/moooyo/goby/internal/kernel/cmaf/indexer"
 )
 
 // --- Synthetic MP4 container fixture builder (real ftyp + mdat + moov) ---
@@ -29,38 +27,6 @@ func mp4FullBoxBytes(typ string, version byte, flags uint32, payload []byte) []b
 	body[3] = byte(flags)
 	copy(body[4:], payload)
 	return mp4BoxBytes(typ, body)
-}
-
-func sampleAVCC() []byte {
-	// Minimal valid H.264 avcC (High profile, level 4.0, 4-byte NAL length).
-	sps := []byte{0x67, 0x64, 0x00, 0x28, 0xAC, 0xD9, 0x40, 0x78, 0x02, 0x27, 0xE5, 0xC0, 0x44, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00, 0xC0, 0x3C, 0x60, 0xC6, 0x58}
-	pps := []byte{0x68, 0xEB, 0xEC, 0xB2, 0x2C}
-	var b []byte
-	b = append(b, 1, sps[1], sps[2], sps[3], 0xFF, 0xE1)
-	b = binary.BigEndian.AppendUint16(b, uint16(len(sps)))
-	b = append(b, sps...)
-	b = append(b, 1)
-	b = binary.BigEndian.AppendUint16(b, uint16(len(pps)))
-	b = append(b, pps...)
-	return b
-}
-
-func sampleESDSAACLC48kStereo() []byte {
-	// FullBox esds wrapping an ES_Descriptor with objectTypeIndication=0x40 (AAC)
-	// and AudioSpecificConfig [0x11, 0x90] (AAC-LC, 48kHz, 2ch).
-	asc := []byte{0x11, 0x90}
-	decSpec := append([]byte{0x05, byte(len(asc))}, asc...)
-	decCfgBody := make([]byte, 13)
-	decCfgBody[0] = 0x40 // Audio ISO/IEC 14496-3
-	decCfgBody[1] = 0x15 // audioStream
-	decCfgBody = append(decCfgBody, decSpec...)
-	decCfg := append([]byte{0x04, byte(len(decCfgBody))}, decCfgBody...)
-	slCfg := []byte{0x06, 0x01, 0x02}
-	esBody := []byte{0x00, 0x01, 0x00}
-	esBody = append(esBody, decCfg...)
-	esBody = append(esBody, slCfg...)
-	esDescr := append([]byte{0x03, byte(len(esBody))}, esBody...)
-	return mp4FullBoxBytes("esds", 0, 0, esDescr)
 }
 
 func encodeISO639(lang string) uint16 {
@@ -151,7 +117,7 @@ func buildRealSyntheticMP4(videoSamplesCount, audioSamplesCount int, useCO64 boo
 	movieDurationMS := uint32(videoSamplesCount*40 + 500)
 	// mvhd v0 (96 bytes payload after version+flags).
 	mvhdBody := make([]byte, 96)
-	binary.BigEndian.PutUint32(mvhdBody[8:12], 1000)            // timescale
+	binary.BigEndian.PutUint32(mvhdBody[8:12], 1000)             // timescale
 	binary.BigEndian.PutUint32(mvhdBody[12:16], movieDurationMS) // duration
 	mvhd := mp4FullBoxBytes("mvhd", 0, 0, mvhdBody)
 
@@ -159,9 +125,6 @@ func buildRealSyntheticMP4(videoSamplesCount, audioSamplesCount int, useCO64 boo
 		b := make([]byte, 80)
 		binary.BigEndian.PutUint32(b[8:12], trackID)
 		binary.BigEndian.PutUint32(b[16:20], movieDurationMS)
-		// Unity matrix at offset 36 (32 + 4 = 36 inside body after 4B version+flags -> offset 40 in FullBox payload).
-		// Wait: parseTKHDMatrix checks mOff = 32 + 8 = 40 in FullBox payload (which includes 4B version+flags).
-		// So in b (without 4B version+flags), matrix starts at offset 36!
 		binary.BigEndian.PutUint32(b[36:40], 0x00010000) // a = 1.0
 		binary.BigEndian.PutUint32(b[52:56], 0x00010000) // d = 1.0
 		binary.BigEndian.PutUint32(b[68:72], 0x40000000) // w = 1.0
@@ -237,10 +200,10 @@ func buildRealSyntheticMP4(videoSamplesCount, audioSamplesCount int, useCO64 boo
 
 	// Video stsd: avc1 + avcC + pasp + colr(nclx)
 	vEntry := make([]byte, 78)
-	binary.BigEndian.PutUint16(vEntry[6:8], 1)     // data_reference_index
+	binary.BigEndian.PutUint16(vEntry[6:8], 1) // data_reference_index
 	binary.BigEndian.PutUint16(vEntry[24:26], 1920)
 	binary.BigEndian.PutUint16(vEntry[26:28], 1080)
-	vEntry = append(vEntry, mp4BoxBytes("avcC", sampleAVCC())...)
+	vEntry = append(vEntry, mp4BoxBytes("avcC", sampleAVCC(4))...)
 	vEntry = append(vEntry, mp4BoxBytes("pasp", []byte{0, 0, 0, 1, 0, 0, 0, 1})...)
 	vEntry = append(vEntry, mp4BoxBytes("colr", []byte{'n', 'c', 'l', 'x', 0, 1, 0, 1, 0, 1, 0x00})...)
 	vSTSD := mp4FullBoxBytes("stsd", 0, 0, append(binary.BigEndian.AppendUint32(nil, 1), mp4BoxBytes("avc1", vEntry)...))
@@ -262,12 +225,10 @@ func buildRealSyntheticMP4(videoSamplesCount, audioSamplesCount int, useCO64 boo
 
 	// Video elst (+500ms empty delay at movie timescale 1000)
 	elstBody := binary.BigEndian.AppendUint32(nil, 2)
-	// Entry 0: empty edit 500ms
 	elstBody = binary.BigEndian.AppendUint32(elstBody, 500)
 	elstBody = binary.BigEndian.AppendUint32(elstBody, 0xFFFFFFFF) // media_time = -1
 	elstBody = binary.BigEndian.AppendUint16(elstBody, 1)
 	elstBody = binary.BigEndian.AppendUint16(elstBody, 0)
-	// Entry 1: media from 0
 	elstBody = binary.BigEndian.AppendUint32(elstBody, uint32(videoSamplesCount*40))
 	elstBody = binary.BigEndian.AppendUint32(elstBody, 0)
 	elstBody = binary.BigEndian.AppendUint16(elstBody, 1)
@@ -295,13 +256,13 @@ func buildRealSyntheticMP4(videoSamplesCount, audioSamplesCount int, useCO64 boo
 	)...)
 	vTrak := mp4BoxBytes("trak", vTrakPayload)
 
-	// Audio 0 stsd: mp4a + esds
+	// Audio 0 stsd: mp4a + esds (AAC-LC 48kHz stereo [0x11, 0x90])
 	a0Entry := make([]byte, 28)
 	binary.BigEndian.PutUint16(a0Entry[6:8], 1)
-	binary.BigEndian.PutUint16(a0Entry[16:18], 2)       // channels
-	binary.BigEndian.PutUint16(a0Entry[18:20], 16)      // sample size
+	binary.BigEndian.PutUint16(a0Entry[16:18], 2)  // channels
+	binary.BigEndian.PutUint16(a0Entry[18:20], 16) // sample size
 	binary.BigEndian.PutUint32(a0Entry[24:28], 48000<<16)
-	a0Entry = append(a0Entry, sampleESDSAACLC48kStereo()...)
+	a0Entry = append(a0Entry, mp4BoxBytes("esds", cmaf.BuildESDSPayload([]byte{0x11, 0x90}, 0, 0))...)
 	a0STSD := mp4FullBoxBytes("stsd", 0, 0, append(binary.BigEndian.AppendUint32(nil, 1), mp4BoxBytes("mp4a", a0Entry)...))
 
 	audioDelta := uint32((videoSamplesCount * 40 * 48) / max(audioSamplesCount, 1))
@@ -352,147 +313,82 @@ func buildRealSyntheticMP4(videoSamplesCount, audioSamplesCount int, useCO64 boo
 
 // --- Synthetic Matroska container fixture builder ---
 
-func ebmlID(id uint32) []byte {
-	switch {
-	case id <= 0xFF:
-		return []byte{byte(id)}
-	case id <= 0xFFFF:
-		return []byte{byte(id >> 8), byte(id)}
-	case id <= 0xFFFFFF:
-		return []byte{byte(id >> 16), byte(id >> 8), byte(id)}
-	default:
-		return []byte{byte(id >> 24), byte(id >> 16), byte(id >> 8), byte(id)}
-	}
-}
-
-func ebmlSize(sz uint64) []byte {
-	for n := uint(1); n <= 8; n++ {
-		if sz <= (uint64(1)<<(7*n))-2 {
-			var tmp [8]byte
-			v := sz
-			for i := int(n) - 1; i >= 0; i-- {
-				tmp[i] = byte(v & 0xFF)
-				v >>= 8
-			}
-			tmp[0] |= byte(0x80) >> (n - 1)
-			return tmp[:n]
-		}
-	}
-	return []byte{0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}
-}
-
-func ebmlEl(id uint32, payload []byte) []byte {
-	out := ebmlID(id)
-	out = append(out, ebmlSize(uint64(len(payload)))...)
-	return append(out, payload...)
-}
-
-func ebmlUintEl(id uint32, v uint64) []byte {
-	var tmp [8]byte
-	binary.BigEndian.PutUint64(tmp[:], v)
-	start := 7
-	for i := 0; i < 7; i++ {
-		if tmp[i] != 0 {
-			start = i
-			break
-		}
-	}
-	return ebmlEl(id, tmp[start:])
-}
-
-func ebmlFloat64El(id uint32, v float64) []byte {
-	var tmp [8]byte
-	binary.BigEndian.PutUint64(tmp[:], math.Float64bits(v))
-	return ebmlEl(id, tmp[:])
-}
-
-func mkvSimpleBlock(trackNum uint8, relTS int16, keyframe bool, frame []byte) []byte {
-	var flags byte
-	if keyframe {
-		flags |= 0x80
-	}
-	body := make([]byte, 4+len(frame))
-	body[0] = 0x80 | trackNum
-	binary.BigEndian.PutUint16(body[1:3], uint16(relTS))
-	body[3] = flags
-	copy(body[4:], frame)
-	return ebmlEl(0xA3, body)
-}
-
 func buildRealSyntheticMKV(numClusters int) []byte {
-	ebmlHdr := ebmlEl(0x1A45DFA3, ebmlEl(0x4282, []byte("matroska")))
+	ebmlHdr := ebmlElem(0x1A45DFA3, ebmlElem(0x4282, []byte("matroska")))
 
 	// Info: TimestampScale=1_000_000 (1ms), Duration = numClusters * 1000ms.
 	infoPayload := bytes.Join([][]byte{
-		ebmlUintEl(0x2AD7B1, 1_000_000),
-		ebmlFloat64El(0x4489, float64(numClusters*1000)),
+		ebmlUintElem(0x2AD7B1, 1_000_000),
+		ebmlFloat64Elem(0x4489, float64(numClusters*1000)),
 	}, nil)
-	infoEl := ebmlEl(0x1549A966, infoPayload)
+	infoEl := ebmlElem(0x1549A966, infoPayload)
 
 	// Track 1: H.264 video with Colour metadata.
-	colourEl := ebmlEl(0x55B0, bytes.Join([][]byte{
-		ebmlUintEl(0x55BB, 9), // BT.2020 primaries
-		ebmlUintEl(0x55BA, 16), // PQ transfer
-		ebmlUintEl(0x55B1, 9), // BT.2020nc matrix
-		ebmlUintEl(0x55B9, 1), // limited range
-		ebmlUintEl(0x55BC, 1000),
-		ebmlUintEl(0x55BD, 400),
+	colourEl := ebmlElem(0x55B0, bytes.Join([][]byte{
+		ebmlUintElem(0x55BB, 9),  // BT.2020 primaries
+		ebmlUintElem(0x55BA, 16), // PQ transfer
+		ebmlUintElem(0x55B1, 9),  // BT.2020nc matrix
+		ebmlUintElem(0x55B9, 1),  // limited range
+		ebmlUintElem(0x55BC, 1000),
+		ebmlUintElem(0x55BD, 400),
 	}, nil))
-	videoEntry := ebmlEl(0xAE, bytes.Join([][]byte{
-		ebmlUintEl(0xD7, 1),                // TrackNumber=1
-		ebmlUintEl(0x83, 1),                // TrackType=video
-		ebmlUintEl(0x23E383, 40_000_000),   // DefaultDuration=40ms (25fps)
-		ebmlEl(0x86, []byte("V_MPEG4/ISO/AVC")),
-		ebmlEl(0x63A2, sampleAVCC()),
-		ebmlEl(0xE0, bytes.Join([][]byte{
-			ebmlUintEl(0xB0, 1920),
-			ebmlUintEl(0xBA, 1080),
+	videoEntry := ebmlElem(0xAE, bytes.Join([][]byte{
+		ebmlUintElem(0xD7, 1),              // TrackNumber=1
+		ebmlUintElem(0x83, 1),              // TrackType=video
+		ebmlUintElem(0x23E383, 40_000_000), // DefaultDuration=40ms (25fps)
+		ebmlElem(0x86, []byte("V_MPEG4/ISO/AVC")),
+		ebmlElem(0x63A2, sampleAVCC(4)),
+		ebmlElem(0xE0, bytes.Join([][]byte{
+			ebmlUintElem(0xB0, 1920),
+			ebmlUintElem(0xBA, 1080),
 			colourEl,
 		}, nil)),
 	}, nil))
 
 	// Track 2: AAC-LC stereo audio (CMAF-muxable).
-	aacEntry := ebmlEl(0xAE, bytes.Join([][]byte{
-		ebmlUintEl(0xD7, 2),
-		ebmlUintEl(0x83, 2),
-		ebmlUintEl(0x23E383, 21_333_333),
-		ebmlEl(0x536E, []byte("English Stereo")),
-		ebmlEl(0x22B59C, []byte("eng")),
-		ebmlEl(0x86, []byte("A_AAC")),
-		ebmlEl(0x63A2, []byte{0x11, 0x90}),
-		ebmlEl(0xE1, bytes.Join([][]byte{
-			ebmlFloat64El(0xB5, 48000),
-			ebmlUintEl(0x9F, 2),
+	aacEntry := ebmlElem(0xAE, bytes.Join([][]byte{
+		ebmlUintElem(0xD7, 2),
+		ebmlUintElem(0x83, 2),
+		ebmlUintElem(0x23E383, 21_333_333),
+		ebmlElem(0x536E, []byte("English Stereo")),
+		ebmlElem(0x22B59C, []byte("eng")),
+		ebmlElem(0x86, []byte("A_AAC")),
+		ebmlElem(0x63A2, []byte{0x11, 0x90}),
+		ebmlElem(0xE1, bytes.Join([][]byte{
+			ebmlFloat64Elem(0xB5, 48000),
+			ebmlUintElem(0x9F, 2),
 		}, nil)),
 	}, nil))
 
 	// Track 3: TrueHD 7.1 audio (non-CMAF muxable).
-	truehdEntry := ebmlEl(0xAE, bytes.Join([][]byte{
-		ebmlUintEl(0xD7, 3),
-		ebmlUintEl(0x83, 2),
-		ebmlEl(0x536E, []byte("Japanese TrueHD")),
-		ebmlEl(0x22B59C, []byte("jpn")),
-		ebmlEl(0x86, []byte("A_TRUEHD")),
-		ebmlEl(0xE1, bytes.Join([][]byte{
-			ebmlFloat64El(0xB5, 48000),
-			ebmlUintEl(0x9F, 8),
+	truehdEntry := ebmlElem(0xAE, bytes.Join([][]byte{
+		ebmlUintElem(0xD7, 3),
+		ebmlUintElem(0x83, 2),
+		ebmlElem(0x536E, []byte("Japanese TrueHD")),
+		ebmlElem(0x22B59C, []byte("jpn")),
+		ebmlElem(0x86, []byte("A_TRUEHD")),
+		ebmlElem(0xE1, bytes.Join([][]byte{
+			ebmlFloat64Elem(0xB5, 48000),
+			ebmlUintElem(0x9F, 8),
 		}, nil)),
 	}, nil))
 
 	// Track 4: UTF-8 SRT subtitle track.
-	subEntry := ebmlEl(0xAE, bytes.Join([][]byte{
-		ebmlUintEl(0xD7, 4),
-		ebmlUintEl(0x83, 17),
-		ebmlUintEl(0x88, 1), // FlagDefault
-		ebmlEl(0x536E, []byte("English SDH")),
-		ebmlEl(0x22B59C, []byte("eng")),
-		ebmlEl(0x86, []byte("S_TEXT/UTF8")),
+	subEntry := ebmlElem(0xAE, bytes.Join([][]byte{
+		ebmlUintElem(0xD7, 4),
+		ebmlUintElem(0x83, 17),
+		ebmlUintElem(0x88, 1), // FlagDefault
+		ebmlElem(0x536E, []byte("English SDH")),
+		ebmlElem(0x22B59C, []byte("eng")),
+		ebmlElem(0x86, []byte("S_TEXT/UTF8")),
 	}, nil))
 
-	tracksEl := ebmlEl(0x1654AE6B, bytes.Join([][]byte{videoEntry, aacEntry, truehdEntry, subEntry}, nil))
+	tracksEl := ebmlElem(0x1654AE6B, bytes.Join([][]byte{videoEntry, aacEntry, truehdEntry, subEntry}, nil))
 
-	// Build Clusters and record relative offsets after SeekHead + Info + Tracks.
-	// Use a fixed-size SeekHead placeholder (actually compute exact positions in two passes).
+	simpleBlockEl := func(trackNum uint64, relTS int16, keyframe bool, frame []byte) []byte {
+		return ebmlElem(0xA3, makeMKVSimpleBlock(trackNum, relTS, keyframe, cmaf.MKVLacingNone, frame))
+	}
+
 	var clustersBuf bytes.Buffer
 	clusterRelOffsets := make([]int64, numClusters)
 	for c := 0; c < numClusters; c++ {
@@ -503,24 +399,24 @@ func buildRealSyntheticMKV(numClusters int) []byte {
 		aacFrame := []byte{0x21, byte(c), 0xAA, 0xBB, 0xCC}
 
 		cBody := bytes.Join([][]byte{
-			ebmlUintEl(0xE7, clusterTS),
-			mkvSimpleBlock(1, 0, true, idr),
-			mkvSimpleBlock(1, 80, false, nonIDR),
-			mkvSimpleBlock(1, 40, false, nonIDR),
-			mkvSimpleBlock(1, 120, false, nonIDR),
-			mkvSimpleBlock(2, 0, true, aacFrame),
-			mkvSimpleBlock(2, 500, true, aacFrame),
+			ebmlUintElem(0xE7, clusterTS),
+			simpleBlockEl(1, 0, true, idr),
+			simpleBlockEl(1, 80, false, nonIDR),
+			simpleBlockEl(1, 40, false, nonIDR),
+			simpleBlockEl(1, 120, false, nonIDR),
+			simpleBlockEl(2, 0, true, aacFrame),
+			simpleBlockEl(2, 500, true, aacFrame),
 		}, nil)
 		clusterRelOffsets[c] = int64(clustersBuf.Len())
-		clustersBuf.Write(ebmlEl(0x1F43B675, cBody))
+		clustersBuf.Write(ebmlElem(0x1F43B675, cBody))
 	}
 
 	// Build SeekHead pointing to Info, Tracks, Cues.
 	makeSeekHead := func(infoPos, tracksPos, cuesPos uint64) []byte {
 		seekEntry := func(targetID uint32, pos uint64) []byte {
-			return ebmlEl(0x4DBB, append(ebmlEl(0x53AB, ebmlID(targetID)), ebmlUintEl(0x53AC, pos)...))
+			return ebmlElem(0x4DBB, append(ebmlElem(0x53AB, binary.BigEndian.AppendUint32(nil, targetID)), ebmlUintElem(0x53AC, pos)...))
 		}
-		return ebmlEl(0x114D9B74, bytes.Join([][]byte{
+		return ebmlElem(0x114D9B74, bytes.Join([][]byte{
 			seekEntry(0x1549A966, infoPos),
 			seekEntry(0x1654AE6B, tracksPos),
 			seekEntry(0x1C53BB6B, cuesPos),
@@ -540,17 +436,17 @@ func buildRealSyntheticMKV(numClusters int) []byte {
 			seekHeadEl = nextSH
 			var cuesPayload bytes.Buffer
 			for c := 0; c < numClusters; c++ {
-				tp := ebmlEl(0xB7, append(ebmlUintEl(0xF7, 1), ebmlUintEl(0xF1, clustersBase+uint64(clusterRelOffsets[c]))...))
-				cuesPayload.Write(ebmlEl(0xBB, append(ebmlUintEl(0xB3, uint64(c*1000)), tp...)))
+				tp := ebmlElem(0xB7, append(ebmlUintElem(0xF7, 1), ebmlUintElem(0xF1, clustersBase+uint64(clusterRelOffsets[c]))...))
+				cuesPayload.Write(ebmlElem(0xBB, append(ebmlUintElem(0xB3, uint64(c*1000)), tp...)))
 			}
-			cuesEl = ebmlEl(0x1C53BB6B, cuesPayload.Bytes())
+			cuesEl = ebmlElem(0x1C53BB6B, cuesPayload.Bytes())
 			break
 		}
 		seekHeadEl = nextSH
 	}
 
 	segBody := bytes.Join([][]byte{seekHeadEl, infoEl, tracksEl, clustersBuf.Bytes(), cuesEl}, nil)
-	segEl := ebmlEl(0x18538067, segBody)
+	segEl := ebmlElem(0x18538067, segBody)
 	return append(ebmlHdr, segEl...)
 }
 
@@ -565,16 +461,16 @@ func TestDirectBuildParityMP4(t *testing.T) {
 		{name: "co64", useCO64: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			// 2,500 video samples (> 2*MP4TimeCheckpointInterval & triggers Section 2 deflate).
+			// 2,500 video samples (> 2*MP4TimeCheckpointInterval).
 			mp4Data := buildRealSyntheticMP4(2500, 250, tc.useCO64)
 			r := bytes.NewReader(mp4Data)
 			size := int64(len(mp4Data))
 
-			directIdx, directPrebuilt, err := indexer.BuildMultiAudioIndex(r, size, 0, []int{1, 2})
+			directIdx, directPrebuilt, err := cmaf.BuildMultiAudioIndex(r, size, 0, []int{1, 2})
 			if err != nil {
 				t.Fatalf("BuildMultiAudioIndex(mp4): %v", err)
 			}
-			directMP4Idx, directMP4Prebuilt, err := indexer.BuildMP4MultiAudioIndex(r, size, 0, []int{1, 2})
+			directMP4Idx, directMP4Prebuilt, err := cmaf.BuildMP4MultiAudioIndex(r, size, 0, []int{1, 2})
 			if err != nil {
 				t.Fatalf("BuildMP4MultiAudioIndex(mp4): %v", err)
 			}
@@ -619,11 +515,11 @@ func TestDirectBuildParityMKV(t *testing.T) {
 	r := bytes.NewReader(mkvData)
 	size := int64(len(mkvData))
 
-	directIdx, directPrebuilt, err := indexer.BuildMultiAudioIndex(r, size, 0, []int{1, 2})
+	directIdx, directPrebuilt, err := cmaf.BuildMultiAudioIndex(r, size, 0, []int{1, 2})
 	if err != nil {
 		t.Fatalf("BuildMultiAudioIndex(mkv): %v", err)
 	}
-	directMKVIdx, directMKVPrebuilt, err := indexer.BuildMKVMultiAudioIndex(r, size, 0, []int{1, 2})
+	directMKVIdx, directMKVPrebuilt, err := cmaf.BuildMKVMultiAudioIndex(r, size, 0, []int{1, 2})
 	if err != nil {
 		t.Fatalf("BuildMKVMultiAudioIndex(mkv): %v", err)
 	}
@@ -673,7 +569,7 @@ func BenchmarkColdL3IndexMP4_Direct(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		idx, prebuilt, err := indexer.BuildMultiAudioIndex(r, size, 0, audioIdxs)
+		idx, prebuilt, err := cmaf.BuildMultiAudioIndex(r, size, 0, audioIdxs)
 		if err != nil || idx == nil || prebuilt == nil {
 			b.Fatalf("BuildMultiAudioIndex: %v", err)
 		}
@@ -689,7 +585,7 @@ func BenchmarkColdL3IndexMKV_Direct(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		idx, prebuilt, err := indexer.BuildMultiAudioIndex(r, size, 0, audioIdxs)
+		idx, prebuilt, err := cmaf.BuildMultiAudioIndex(r, size, 0, audioIdxs)
 		if err != nil || idx == nil || prebuilt == nil {
 			b.Fatalf("BuildMultiAudioIndex: %v", err)
 		}

@@ -65,6 +65,157 @@ type MultiAudioIndex struct {
 	mkv         *mkvMultiAudioIndex
 }
 
+// MP4MultiAudioIndexSpec carries assembled MP4 metadata and track tables to
+// construct a ready-to-use MultiAudioIndex directly in memory.
+type MP4MultiAudioIndexSpec struct {
+	FileSize       int64
+	MovieTimescale uint32
+	MovieDuration  uint64
+	DurationMS     int64
+	OriginMS       int64
+	VideoTrackIdx  int
+	VideoTable     *MP4TrackTable
+	AudioTracks    []MultiAudioTrack
+	AudioTables    []*MP4TrackTable
+	Keyframes      []Keyframe
+	MemoryBytes    int64
+}
+
+// NewMP4MultiAudioIndex constructs a ready-to-use MP4 MultiAudioIndex directly
+// from parsed track tables with zero binary serialization round-trip.
+func NewMP4MultiAudioIndex(spec MP4MultiAudioIndexSpec) *MultiAudioIndex {
+	audioTracks := spec.AudioTracks
+	audioTables := spec.AudioTables
+	if len(audioTracks) == 0 {
+		audioTracks = nil
+		audioTables = nil
+	}
+	keyframes := spec.Keyframes
+	if len(keyframes) == 0 {
+		keyframes = nil
+	}
+	idx := &MultiAudioIndex{
+		Container:     "mp4",
+		DurationMS:    spec.DurationMS,
+		OriginMS:      spec.OriginMS,
+		VideoTrackIdx: spec.VideoTrackIdx,
+		AudioTracks:   audioTracks,
+		Keyframes:     keyframes,
+		memoryBytes:   spec.MemoryBytes,
+		mp4: &mp4MultiAudioIndex{
+			fileSize:       spec.FileSize,
+			movieTimescale: spec.MovieTimescale,
+			movieDuration:  spec.MovieDuration,
+			video:          spec.VideoTable,
+			audios:         audioTables,
+		},
+	}
+	if spec.VideoTable != nil {
+		cfg := spec.VideoTable.cfg
+		idx.VideoTrack = &cfg
+	}
+	return idx
+}
+
+// MKVTrackSpec carries per-track Matroska metadata for NewMKVMultiAudioIndex.
+type MKVTrackSpec struct {
+	Config       TrackConfig
+	TrackNumber  uint64
+	DefaultDurNs uint64
+	CodecID      string
+	Title        string
+	CMAFMuxable  bool
+}
+
+// MKVMultiAudioIndexSpec carries assembled Matroska metadata and cue tables to
+// construct a ready-to-use MultiAudioIndex directly in memory.
+type MKVMultiAudioIndexSpec struct {
+	FileSize              int64
+	SegDataOffset         int64
+	SegEndOffset          int64
+	TimestampScale        uint64
+	DurationMS            int64
+	OriginMS              int64
+	VideoTrackIdx         int
+	Video                 *MKVTrackSpec
+	AudioTracks           []MultiAudioTrack
+	Audios                []MKVTrackSpec
+	SubtitleTracks        []SubtitleTrack
+	RawHeader             []byte
+	Cues                  []MKVCueEntry
+	Keyframes             []Keyframe
+	GlobalMaxReorderDepth int
+	VideoReorderShift     int64
+	MemoryBytes           int64
+}
+
+// NewMKVMultiAudioIndex constructs a ready-to-use Matroska MultiAudioIndex
+// directly from parsed container metadata and cues with zero binary round-trip.
+func NewMKVMultiAudioIndex(spec MKVMultiAudioIndexSpec) *MultiAudioIndex {
+	var videoInfo *mkvTrackInfo
+	var videoCfg *TrackConfig
+	if spec.Video != nil {
+		cfg := spec.Video.Config
+		videoCfg = &cfg
+		videoInfo = &mkvTrackInfo{
+			cfg:          cfg,
+			trackNumber:  spec.Video.TrackNumber,
+			defaultDurNs: spec.Video.DefaultDurNs,
+			cmafMuxable:  true,
+		}
+	}
+	var audioTracks []MultiAudioTrack
+	var audioInfos []*mkvTrackInfo
+	if len(spec.AudioTracks) > 0 {
+		audioTracks = spec.AudioTracks
+		audioInfos = make([]*mkvTrackInfo, len(spec.Audios))
+		for i, a := range spec.Audios {
+			audioInfos[i] = &mkvTrackInfo{
+				cfg:          a.Config,
+				trackNumber:  a.TrackNumber,
+				defaultDurNs: a.DefaultDurNs,
+				codecID:      a.CodecID,
+				title:        a.Title,
+				cmafMuxable:  a.CMAFMuxable,
+			}
+		}
+	}
+	subtitleTracks := spec.SubtitleTracks
+	if len(subtitleTracks) == 0 {
+		subtitleTracks = nil
+	}
+	keyframes := spec.Keyframes
+	if len(keyframes) == 0 {
+		keyframes = nil
+	}
+	return &MultiAudioIndex{
+		Container:             "mkv",
+		DurationMS:            spec.DurationMS,
+		OriginMS:              spec.OriginMS,
+		VideoTrack:            videoCfg,
+		VideoTrackIdx:         spec.VideoTrackIdx,
+		AudioTracks:           audioTracks,
+		SubtitleTracks:        subtitleTracks,
+		Keyframes:             keyframes,
+		GlobalMaxReorderDepth: spec.GlobalMaxReorderDepth,
+		VideoReorderShift:     spec.VideoReorderShift,
+		memoryBytes:           spec.MemoryBytes,
+		mkv: &mkvMultiAudioIndex{
+			fileSize:              spec.FileSize,
+			segDataOffset:         spec.SegDataOffset,
+			segEndOffset:          spec.SegEndOffset,
+			timestampScale:        spec.TimestampScale,
+			video:                 videoInfo,
+			audios:                audioInfos,
+			subtitles:             subtitleTracks,
+			rawHeader:             spec.RawHeader,
+			cues:                  spec.Cues,
+			globalMaxReorderDepth: spec.GlobalMaxReorderDepth,
+			videoReorderShift:     spec.VideoReorderShift,
+		},
+	}
+}
+
 // HasMKVRawHeader reports whether idx holds pre-assembled Matroska header bytes
 // (EBML Header + unknown-size Segment + Info + Tracks) for O(1) raw MKV windowing.
 func (idx *MultiAudioIndex) HasMKVRawHeader() bool {

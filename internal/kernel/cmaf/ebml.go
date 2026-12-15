@@ -9,19 +9,70 @@ import (
 )
 
 const (
+	mkvIDHeader              uint32 = 0x1A45DFA3
+	mkvIDDocType             uint32 = 0x4282
 	mkvIDSegment             uint32 = 0x18538067
 	mkvIDSeekHead            uint32 = 0x114D9B74
+	mkvIDSeek                uint32 = 0x4DBB
+	mkvIDSeekID              uint32 = 0x53AB
+	mkvIDSeekPosition        uint32 = 0x53AC
 	mkvIDInfo                uint32 = 0x1549A966
+	mkvIDTimestampScale      uint32 = 0x2AD7B1
+	mkvIDDuration            uint32 = 0x4489
 	mkvIDTracks              uint32 = 0x1654AE6B
 	mkvIDTrackEntry          uint32 = 0xAE
 	mkvIDTrackNumber         uint32 = 0xD7
+	mkvIDTrackType           uint32 = 0x83
+	mkvIDFlagDefault         uint32 = 0x88
+	mkvIDFlagForced          uint32 = 0x55AA
+	mkvIDDefaultDuration     uint32 = 0x23E383
+	mkvIDTrackName           uint32 = 0x536E
+	mkvIDLanguage            uint32 = 0x22B59C
+	mkvIDLanguageBCP47       uint32 = 0x22B59D
+	mkvIDCodecID             uint32 = 0x86
+	mkvIDCodecPrivate        uint32 = 0x63A2
+	mkvIDBlockAddMapping     uint32 = 0x41E4
+	mkvIDBlockAddIDType      uint32 = 0x41E7
+	mkvIDBlockAddIDExtraData uint32 = 0x41ED
 	mkvIDContentEncodings    uint32 = 0x6D80
 	mkvIDContentEncoding     uint32 = 0x6240
 	mkvIDContentEncodingType uint32 = 0x5033
 	mkvIDContentCompression  uint32 = 0x5034
+	mkvIDContentEncryption   uint32 = 0x5035
 	mkvIDContentCompAlgo     uint32 = 0x4254
 	mkvIDContentCompSettings uint32 = 0x4255
+	mkvIDVideo               uint32 = 0xE0
+	mkvIDPixelWidth          uint32 = 0xB0
+	mkvIDPixelHeight         uint32 = 0xBA
+	mkvIDColour              uint32 = 0x55B0
+	mkvIDMatrixCoeffs        uint32 = 0x55B1
+	mkvIDColorRange          uint32 = 0x55B9
+	mkvIDTransferChars       uint32 = 0x55BA
+	mkvIDPrimaries           uint32 = 0x55BB
+	mkvIDMaxCLL              uint32 = 0x55BC
+	mkvIDMaxFALL             uint32 = 0x55BD
+	mkvIDMasteringMetadata   uint32 = 0x55D0
+	mkvIDPrimaryRX           uint32 = 0x55D1
+	mkvIDPrimaryRY           uint32 = 0x55D2
+	mkvIDPrimaryGX           uint32 = 0x55D3
+	mkvIDPrimaryGY           uint32 = 0x55D4
+	mkvIDPrimaryBX           uint32 = 0x55D5
+	mkvIDPrimaryBY           uint32 = 0x55D6
+	mkvIDWhitePointX         uint32 = 0x55D7
+	mkvIDWhitePointY         uint32 = 0x55D8
+	mkvIDLuminanceMax        uint32 = 0x55D9
+	mkvIDLuminanceMin        uint32 = 0x55DA
+	mkvIDAudio               uint32 = 0xE1
+	mkvIDSamplingFreq        uint32 = 0xB5
+	mkvIDOutputSamplingFreq  uint32 = 0x78B5
+	mkvIDChannels            uint32 = 0x9F
+	mkvIDBitDepth            uint32 = 0x6264
 	mkvIDCues                uint32 = 0x1C53BB6B
+	mkvIDCuePoint            uint32 = 0xBB
+	mkvIDCueTime             uint32 = 0xB3
+	mkvIDCueTrackPositions   uint32 = 0xB7
+	mkvIDCueTrack            uint32 = 0xF7
+	mkvIDCueClusterPosition  uint32 = 0xF1
 	mkvIDCluster             uint32 = 0x1F43B675
 	mkvIDClusterTimestamp    uint32 = 0xE7
 	mkvIDSimpleBlock         uint32 = 0xA3
@@ -295,6 +346,101 @@ func ebmlUint(data []byte) (uint64, bool) {
 		v = (v << 8) | uint64(b)
 	}
 	return v, true
+}
+
+func ebmlFloat(data []byte) (float64, bool) {
+	switch len(data) {
+	case 0:
+		return 0, true
+	case 4:
+		return float64(math.Float32frombits(binary.BigEndian.Uint32(data))), true
+	case 8:
+		return math.Float64frombits(binary.BigEndian.Uint64(data)), true
+	default:
+		return 0, false
+	}
+}
+
+func readWindowOrReader(r io.ReaderAt, window []byte, offset, size, maxCap int64) ([]byte, bool) {
+	if size < 0 || size > maxCap {
+		return nil, false
+	}
+	if len(window) > 0 && offset >= 0 && offset+size <= int64(len(window)) {
+		return window[offset : offset+size], true
+	}
+	out := make([]byte, size)
+	if _, err := readFullAt(r, out, offset); err != nil {
+		return nil, false
+	}
+	return out, true
+}
+
+func readEBMLElementPayloadAt(r io.ReaderAt, limit, offset int64, expectedID uint32, maxCap int64) ([]byte, error) {
+	if offset < 0 || offset >= limit {
+		return nil, ErrFallback{Reason: "mkv_seek_out_of_range"}
+	}
+	var tmp [16]byte
+	rem := min(limit-offset, int64(len(tmp)))
+	n, err := r.ReadAt(tmp[:rem], offset)
+	if err != nil && n < 2 {
+		return nil, ErrFallback{Reason: "mkv_seek_read_failed"}
+	}
+	id, size, hdrLen, unknown, ok := readEBMLHeader(tmp[:n], 0)
+	if !ok || id != expectedID || unknown || size < 0 {
+		return nil, ErrFallback{Reason: "mkv_seek_mismatch"}
+	}
+	if size > maxCap {
+		if expectedID == mkvIDCues {
+			return nil, ErrFallback{Reason: "mkv_cues_too_large"}
+		}
+		return nil, ErrFallback{Reason: "mkv_element_too_large"}
+	}
+	if offset+int64(hdrLen)+size > limit {
+		return nil, ErrFallback{Reason: "mkv_seek_truncated"}
+	}
+	out := make([]byte, size)
+	if _, err := readFullAt(r, out, offset+int64(hdrLen)); err != nil {
+		return nil, ErrFallback{Reason: "mkv_seek_read_failed"}
+	}
+	return out, nil
+}
+
+func appendEBMLID(dst []byte, id uint32) []byte {
+	switch {
+	case id <= 0xFF:
+		return append(dst, byte(id))
+	case id <= 0xFFFF:
+		return append(dst, byte(id>>8), byte(id))
+	case id <= 0xFFFFFF:
+		return append(dst, byte(id>>16), byte(id>>8), byte(id))
+	default:
+		return append(dst, byte(id>>24), byte(id>>16), byte(id>>8), byte(id))
+	}
+}
+
+func appendEBMLSize(dst []byte, size uint64) []byte {
+	for n := uint(1); n <= 8; n++ {
+		// Maximum representable known size in n bytes is (1 << (7*n)) - 2
+		// (all-ones is reserved for unknown size).
+		maxKnown := (uint64(1) << (7 * n)) - 2
+		if size <= maxKnown {
+			var tmp [8]byte
+			for i := int(n) - 1; i >= 0; i-- {
+				tmp[i] = byte(size & 0xFF)
+				size >>= 8
+			}
+			tmp[0] |= byte(0x80) >> (n - 1)
+			return append(dst, tmp[:n]...)
+		}
+	}
+	// Fallback 8-byte unknown size marker if >= 2^56-1.
+	return append(dst, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF)
+}
+
+func appendEBMLElement(dst []byte, id uint32, payload []byte) []byte {
+	dst = appendEBMLID(dst, id)
+	dst = appendEBMLSize(dst, uint64(len(payload)))
+	return append(dst, payload...)
 }
 
 // --- Unified MKV Block & Lacing Decoders ---
@@ -674,17 +820,6 @@ func walkMKVClusterSpanRefs(
 	onBlock func(blk mkvDecodedBlockSpans, clusterTS int64, blockDur uint64, clusterOffset int64, spanBuf []byte, spanStart int64) (bool, error),
 ) (bool, error) {
 	return walkMKVClusterSpanCore(r, spanStart, spanEnd, segEndOffset, fileSize, targetTrackNum, true, onClusterTS, onBlock)
-}
-
-// walkMKVClusterSpan walks all Matroska Cluster blocks within [spanStart, spanEnd)
-// and delivers materialized MKVDecodedBlock frames.
-func walkMKVClusterSpan(
-	r io.ReaderAt,
-	spanStart, spanEnd, segEndOffset int64,
-	onClusterTS func(clusterTS int64) (stop bool),
-	onBlock func(blk MKVDecodedBlock, clusterTS int64, blockDur uint64, clusterOffset int64) (stop bool),
-) (bool, error) {
-	return walkMKVClusterSpanForTrack(r, spanStart, spanEnd, segEndOffset, 0, onClusterTS, onBlock)
 }
 
 // walkMKVClusterSpanForTrack walks Matroska Cluster blocks matching targetTrackNum

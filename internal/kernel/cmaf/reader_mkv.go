@@ -620,3 +620,7 @@ func computeMKVAudioRefTimings(audio *mkvTrackInfo, frames []mkvAudioFrameRef) (
 func mkvTimeToMS(mkvTime int64, timestampScale uint64) int64 {
 	return RescaleInt64(mkvTime, int64(timestampScale), 1_000_000)
 }
+
+func mkvTimeToTimescale(mkvTime int64, timestampScale uint64, timescale int64) int64 {
+	return RescaleInt64(mkvTime*int64(timestampScale), timescale, 1_000_000_000)
+}
