@@ -2,7 +2,7 @@
 
 [Current implementation](README.md) · [Runtime and consistency](clean-room-architecture-rfc.md) · [Library and storage](library-and-storage.md) · [Playback](playback.md)
 
-This document defines the target architecture for Goby when designed from first principles without multi-replica high availability (HA) or strong distributed consistency requirements. **Status: Converged on `main`.** All five simplification phases—plus zero-copy shared Arena FD (`memfd_create`) + `sendfile(2)` media output, direct in-memory pure-Go L3 CMAF indexing, single-point client seek coalescing, unified `PlaybackAdapter` lifecycle, split PG `custom_blobs` / disposable local derivative storage, and ephemeral PG17 template-database testing (`pgtest`)—have landed in the [current architecture chapters](README.md). This blueprint is retained alongside them as the design rationale.
+This document defines the target architecture for Goby when designed from first principles without multi-replica high availability (HA) or strong distributed consistency requirements. **Status: Converged on `main`.** All five simplification phases—plus Waves 1–3 convergence (pure-Rust zero-copy CMAF writer in `goby-mediaframe` replacing `libavformat` output muxing, shared Arena FD + `sendfile(2)` delivery, local POSIX `BlockReadAheadCache` bypass & 64-sharded remote `BlockReadAheadCache`, direct in-memory pure-Go L3 CMAF indexing, single-slot `gpupool`, unified `catalog.Service` with `playstateoverlay`, 64×64 sharded `playstate` active sessions, `internal/api/httpedge` + `TestOpenAPIGoSchemaParity`, `internal/webui` gzip + content-hashed WASM assets, single-point client seek coalescing, unified `PlaybackAdapter` lifecycle, split PG `custom_blobs` / disposable local derivative storage, and ephemeral PG17 template-database testing)—have landed in the [current architecture chapters](README.md). This blueprint is retained alongside them as the design rationale.
 
 ## Premises and non-goals
 
@@ -52,7 +52,7 @@ The backend converges from **6 executables and 4 custom wire protocols** to **1 
 | --- | --- | --- |
 | `goby` (Go, `CGO_ENABLED=0`) | Sole network server: Native/Admin/Emby HTTP APIs, embedded Web Player and Web Admin static assets, direct HTTP range delivery, pure-Go MKV/MP4 indexing and CMAF remux, in-memory playstate, local subprocess pool, compute and job scheduling | Public HTTP/2, PostgreSQL 17, local child pipes/UDS |
 | `goby-search` (Rust, local child) | Single local Tantivy index for low-latency CJK and fuzzy catalog search | Spawned and supervised locally by `goby` over pipe/UDS; kept separate from `goby-media-worker` so GPU/decoder faults never affect search |
-| `goby-media-worker` (Rust, local child) | Pure synchronous, zero-network native media executor (`--profile gpu|cpu|font`) for deep probing (`libavformat`), video/audio transcode (`libplacebo` → Vulkan Video / software), exotic container demux, BIF/thumbnails, subtitle extraction, and ASS font subsetting | Spawned directly by `goby` via `os/exec`; JSON spec in, `mediaframe.v1` / JSON / binary out over local pipes |
+| `goby-media-worker` (Rust, local child) | Pure synchronous, zero-network native media executor (`--profile gpu|cpu`; `subset_font` executes on `--profile cpu`) for deep probing (`libavformat`), video/audio transcode (`libplacebo` → Vulkan Video / software) with pure-Rust zero-copy CMAF output (`goby-mediaframe`, replacing `libavformat` output muxing), exotic container demux, BIF/thumbnails, subtitle extraction, and ASS font subsetting | Supervised by single-slot `internal/kernel/gpupool` over local `helperwire` Unix sockets; JSON spec + `SCM_RIGHTS` FDs in, `mediaframe.v1` / Arena FD / JSON / binary out |
 
 The six server node roles (`all`, `api`, `delivery`, `index`, `ingest`, `maintenance`), the entire remote worker tier (`cmd/goby-worker`, `workerwire`, `compute_workers`, `internal/core/compute/remote_runner.go`, `registry.go`, Admin Workers UI/API), and the three separate Rust helper executables (`goby-gpu-helper`, `goby-cpu-helper`, `goby-font-helper`) are removed. There is **no Rust HTTP/TLS/async server** anywhere in the system.
 
@@ -123,9 +123,9 @@ Replace the unified content-addressed blob store (`internal/platform/blob`), dis
 
 Collapse the current 7–8 overlapping cache layers into three clear layers:
 
-1. **Origin read cache:** OS page cache for POSIX + Go's 64 KiB page-aligned singleflight `block_cache` for remote S3/WebDAV origins.
+1. **Origin read cache:** Local POSIX sources bypass `BlockReadAheadCache` directly via the OS page cache; remote S3/WebDAV origins share Go's 64-sharded, 64 KiB page-aligned singleflight `BlockReadAheadCache`.
 2. **Local NVMe segment and derivative cache:** Single-node memory ring + local disk spill. Delete the S3 shared segment tier (`internal/platform/segcache/tiered_store.go`), worker 30s `window_cache`, and rendezvous worker affinity keys.
-3. **Thin API read cache:** Simple short-TTL in-process cache for hot home/browse reads, invalidated synchronously on write. Delete the 4-level epoch-fenced `detail_cache` (`Route`/`Source`/`Presentation`/`Full`) because `/media/v1/` no longer queries catalog cache on Range requests.
+3. **Thin API read cache:** Unified `catalog.Service` (no `catalog.Index` or `homeLatestCache`) with sharded `DetailCache`, `HomeCache`, and 64-shard `playstateoverlay`, invalidated synchronously on write. Delete the 4-level epoch-fenced `detail_cache` (`Route`/`Source`/`Presentation`/`Full`) because `/media/v1/` no longer queries catalog cache on Range requests.
 
 ## Playback delivery, rate limiting, and compute execution
 
@@ -142,27 +142,25 @@ Because all media compute runs locally on the same host as `goby`, there is no r
 
 ```mermaid
 flowchart LR
-    Goby["goby (sole Go server + ~300-LOC local subprocess pool)"] -->|"os/exec + local pipe"| GPU["goby-media-worker --profile gpu (PersistentHwState: window_cmaf, audio_cmaf)"]
-    Goby -->|"os/exec + local pipe"| CPU["goby-media-worker --profile cpu (no GPU init: probe, audio_cmaf, bif, markers, subs, imaging)"]
-    Goby -->|"os/exec + local pipe"| Font["goby-media-worker --profile font (no GPU/libav: subset_font)"]
+    Goby["goby (sole Go server + single-slot gpupool)"] -->|"helperwire UDS + SCM_RIGHTS"| GPU["goby-media-worker --profile gpu (PersistentHwState: window_cmaf, audio_cmaf via pure-Rust goby-mediaframe)"]
+    Goby -->|"helperwire UDS + SCM_RIGHTS"| CPU["goby-media-worker --profile cpu (no GPU init: probe, audio_cmaf, bif, markers, subs, imaging, subset_font)"]
 ```
 
-#### One binary, three isolated local subprocess profiles
+#### One binary, two isolated local subprocess profiles
 
-`goby` spawns warm child processes directly with `goby-media-worker --profile <gpu|cpu|font>` (plus one-shot CLI invocations for startup hardware-matrix probing and GPU shader warmup):
+`goby` spawns warm child processes directly via single-slot `internal/kernel/gpupool` with `goby-media-worker --profile <gpu|cpu>` (plus one-shot CLI invocations for startup hardware-matrix probing and GPU shader warmup):
 
-- **`--profile gpu`**: Initializes `PersistentHwState` (`goby-video`, `goby-placebo`, `goby-audio`), serves `window_cmaf` and `audio_cmaf`. `goby` keeps a small warm pool (default `min_warm=1`), reaps idle children, and recycles a child after `max_jobs` (e.g., 256) to bound GPU driver memory leaks.
-- **`--profile cpu`**: Skips GPU initialization completely (zero VRAM footprint), holds `AudioSessionCache` (`goby-audio`, `goby-cpu-jobs`, `goby-libav`), and serves `probe`, `audio_cmaf`, `bif`, `detect_markers`, `extract_subs`, `imaging`, and exotic container demux.
-- **`--profile font`**: Skips both GPU and `libav` initialization (`goby-font-subset`) and serves `subset_font`.
+- **`--profile gpu`**: Initializes `PersistentHwState` (`goby-video`, `goby-placebo`, `goby-audio`, `goby-mediaframe`), serves `window_cmaf` and `audio_cmaf` using the pure-Rust zero-copy CMAF writer (`goby-mediaframe`, replacing `libavformat` output muxing). `goby` keeps a small warm pool (default `min_warm=1`), reaps idle children, and recycles a child after `max_jobs` (e.g., 256) to bound GPU driver memory leaks.
+- **`--profile cpu`**: Skips GPU initialization completely (zero VRAM footprint), holds `AudioSessionCache` (`goby-audio`, `goby-cpu-jobs`, `goby-font-subset`, `goby-libav`, `goby-mediaframe`), and serves `probe`, `audio_cmaf`, `bif`, `detect_markers`, `extract_subs`, `imaging`, `subset_font`, and exotic container demux.
 
 A segfault or driver hang inside any child kills only that child process; `goby` detects EOF/exit, surfaces a clean job error, respawns a replacement child with bounded backoff, and keeps the HTTP server and all other active jobs unaffected.
 
-#### Minimal local pipe contract (no network stack)
+#### Minimal local worker contract (no network stack)
 
-Replace the current 2,590-LOC `internal/kernel/gpupool` + 557-LOC `helperwire` + 1,487-LOC Rust `goby-helper-wire` with a slim ~250–300 LOC Go local process pool (`internal/kernel/mediaproc`) and matching minimal Rust pipe loop:
+Single-slot `internal/kernel/gpupool` supervises each local `goby-media-worker` child (one active job per worker slot) over a local `helperwire` Unix domain socket with `SCM_RIGHTS` FD passing:
 
-- **Control & streaming output:** `goby` writes a length-prefixed JSON job spec on the child's control pipe and reads either a `mediaframe.v1` byte stream (`window_cmaf`, `audio_cmaf`) or a single JSON/binary result (`probe`, `bif`, `detect_markers`, `extract_subs`, `imaging`, `subset_font`) from the output pipe.
-- **Fast cancellation:** When a viewer seeks and zero other subscribers remain, `goby` sends a cancel byte / closes the control pipe and issues `SIGKILL` if the child does not abort within 250ms, reclaiming the encode slot immediately.
+- **Control & streaming output:** `goby` sends a JSON job spec with `in`/`out`/`arena` FDs and reads either a `mediaframe.v1` stream (`window_cmaf`, `audio_cmaf`, emitting 40-byte `FlagArenaOffset` descriptors backed by zero-copy `goby-mediaframe` Arena FD writes) or a single JSON/binary result (`probe`, `bif`, `detect_markers`, `extract_subs`, `imaging`, `subset_font`).
+- **Fast cancellation:** When a viewer seeks and zero other subscribers remain, `goby` signals cancellation and issues `SIGKILL` if the child does not abort within 250ms, reclaiming the encode slot immediately.
 
 #### Source media access without `LoopbackRangeProxy`
 
@@ -173,7 +171,7 @@ Delete `internal/core/media/range_proxy.go` (`LoopbackRangeProxy`, which current
 
 #### Consolidation deletion inventory (~15,000+ LOC removed)
 
-- **Go removed (~7,800+ LOC):** `cmd/goby-worker/`, `internal/kernel/workerwire/`, `internal/core/compute/remote_runner.go`, `internal/core/compute/registry.go`, Admin Workers API/UI, `internal/mediaplane/compute/adapter.go`, `internal/core/media/range_proxy.go`, `internal/kernel/ffmpeg/`, and ~85% of `internal/kernel/gpupool/` + `internal/kernel/helperwire/` (collapsed into one ~300-LOC `internal/kernel/mediaproc` local pool).
+- **Go removed (~7,800+ LOC):** `cmd/goby-worker/`, `internal/kernel/workerwire/`, `internal/core/compute/remote_runner.go`, `internal/core/compute/registry.go`, Admin Workers API/UI, `internal/mediaplane/compute/adapter.go`, `internal/core/media/range_proxy.go`, `internal/kernel/ffmpeg/`, and multi-slot multiplexing in `internal/kernel/gpupool/` (simplified to single-slot local worker pools).
 - **Rust removed (~8,400+ LOC):** `crates/goby-index/` (6,840 LOC), `bins/goby-gpu-helper/`, `bins/goby-cpu-helper/`, `bins/goby-font-helper/` (523 LOC), and most of `crates/goby-helper-wire/` (1,487 LOC → ~250 LOC simple synchronous pipe loop).
 
 ### Simplified compute scheduling
@@ -203,7 +201,7 @@ Keep `internal/compat/emby` strictly as a thin, one-way read-and-playback transl
 Backend simplification stays in lockstep with UI, OpenAPI, OCI packaging, and CI guardrails:
 
 - **Admin UI and API cleanup.** Remove `web/admin/src/pages/WorkersPage.tsx` and `internal/api/v1/workers.go`; remove `internal/api/admin/buffering.go` and live parallel-buffering controls; remove the custom CAS backup/verify/restore command generator from `RecoveryPage.tsx` and `internal/api/admin/recovery.go`; trim multi-node, outbox, CAS-GC, and remote-worker sections from `DiagnosticsPage.tsx` and `internal/core/catalog/diagnostics/diagnostics.go`. Update `docs/api/v1-openapi.yaml`, `docs/api/admin-v1-openapi.yaml`, and `web/shared/generated/*` in the same commit whenever routes change.
-- **Minimal OCI deployment (`deploy/oci/`).** Build on the existing `internal/webui` asset-embedding skeleton so Web Player (`/`) and Web Admin (`/admin`) ship inside the single `goby` binary/image. Delete `Dockerfile.worker`, `compose.homogeneous-ha.yaml`, `compose.ha-proxy.override.yaml`, asset-affinity `Caddyfile.example` rules, and standalone frontend `nginx.conf` files, leaving **1 `Dockerfile`, 1 `compose.yaml` (`goby` + `postgres:17`), optional GPU device overrides, and `goby.env.example`**.
+- **Minimal OCI deployment (`deploy/oci/`), `internal/webui`, and API parity.** Embed Web Player (`/`) and Web Admin (`/admin`) inside the single `goby` binary/image via `internal/webui` with pooled gzip compression and immutable content-hashed assets (including hashed WASM audio binaries). Consolidate HTTP edge helpers in `internal/api/httpedge` and enforce OpenAPI ↔ Go DTO alignment via `TestOpenAPIGoSchemaParity`. Delete `Dockerfile.worker`, `compose.homogeneous-ha.yaml`, `compose.ha-proxy.override.yaml`, asset-affinity `Caddyfile.example` rules, and standalone frontend `nginx.conf` files, leaving **1 `Dockerfile`, 1 `compose.yaml` (`goby` + `postgres:17`), optional GPU device overrides, and `goby.env.example`**.
 - **Retire obsolete `internal/archlint` guardrails in lockstep:**
   - Phase 1–5: Update `TestCleanRoomArchitectureGuardrails` as roles, bus, and CAS are removed.
   - Phase 2: Retire `TestOutboxWriteBoundaryAndZeroTriggersGuardrail` together with `internal/platform/pg/outbox.go`.
@@ -231,5 +229,5 @@ Each phase preserves a passing build and working server on `main`:
 1. **Phase 1 — Control-plane, SW bridge, remote workers & Emby bus pruning:** Remove 6 node roles (`roles.go`), `cluster_events`/`internal/platform/bus`, `revocations`, `goby_security_key_rings`/`keyring_manager`, `auth_state_txid` MVCC reconciliation, `playback_buffering_policy`, `/goby-range-sw.js` and `web/player/src/lib/directRange.ts` (replacing with unified server-side Go middleware limits covering both `/media/v1/*` and Emby), `wshub` (replace with SSE for first-party UIs and ~40-LOC KeepAlive stub for Emby), Emby Remote Control/Cast (`topicEmbyRemoteControl`, `remoteCaps`), and the remote worker tier (`cmd/goby-worker`, `workerwire`, `compute_workers`, `remote_runner.go`, `registry.go`, `WorkersPage.tsx`, `api/v1/workers.go`); sync OpenAPI and generated TS SDK.
 2. **Phase 2 — Playstate & search simplification:** Move active leases to memory (with synchronous dirty-progress flush on graceful shutdown), fold stop idempotency into `user_item_state`, enable 10–30s batched progress flushes, add daily 90-day retention pruning for `playback_events`/`audit_logs`, switch `goby-search` from `search_outbox` to in-process queue + `search_updated_at` sweep, and delete `internal/platform/pg/outbox.go` + `TestOutboxWriteBoundaryAndZeroTriggersGuardrail`.
 3. **Phase 3 — Storage, cache & backup teardown:** Split derivatives into local NVMe cache dirs, move small custom blobs out of CAS, remove `internal/platform/blob` GC, `internal/platform/backup`, `dataset_generation`, S3 segment tier, `RecoveryPage.tsx` CAS command generator, and 4-level `detail_cache` (move route facts into signed media URLs shared by Native and Emby).
-4. **Phase 4 — Local `goby-media-worker` & pure-Go indexing:** Delete Rust `crates/goby-index` and `index_codec` (pure-Go on-demand MP4/MKV indexing; retire `TestNoGoMediaIndexBuilderInProductionCode`); collapse 3 Rust helpers into one zero-network local `goby-media-worker --profile <gpu|cpu|font>` binary managed by a ~300-LOC Go subprocess pool (`internal/kernel/mediaproc`); delete `LoopbackRangeProxy`; simplify `slot_pool.go` to EDF + immediate stale-seek cancellation.
+4. **Phase 4 — Local `goby-media-worker` & pure-Go indexing:** Delete Rust `crates/goby-index` and `index_codec` (pure-Go on-demand MP4/MKV indexing; retire `TestNoGoMediaIndexBuilderInProductionCode`); collapse 3 Rust helpers into one zero-network local `goby-media-worker --profile <gpu|cpu>` binary (with `subset_font` on `--profile cpu` and pure-Rust `goby-mediaframe` CMAF output) managed by single-slot `internal/kernel/gpupool`; delete `LoopbackRangeProxy`; simplify `slot_pool.go` to EDF + immediate stale-seek cancellation.
 5. **Phase 5 — Ingest, catalog, Emby trim, embedded UI & test cleanup:** Replace byte-ordered partitioned scan/cursor with directory-tree reconciliation + seen-ID bitmap; simplify `identity_graph`, `.nfo`-only import, `DiagnosticsPage.tsx`, and Emby `device_profile.go`/niche extras; replace hand-written memory repos with PG17 template tests; embed Web Player and Admin UI via `internal/webui`, prune `deploy/oci/` to 2 containers, and retire Nginx/Caddy proxy archlint contracts.

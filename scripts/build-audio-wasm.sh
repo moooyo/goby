@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Builds the trimmed LGPL FFmpeg WebAssembly audio decoder+FLAC encoder module
-# (truehd, mlp, dca/DTS, ac3, eac3 -> 16-bit FLAC) into web/player/public/wasm/.
+# (truehd, mlp, dca/DTS, ac3, eac3 -> 16-bit FLAC) into web/player/src/assets/wasm/.
 #
 # Usage:
 #   ./scripts/build-audio-wasm.sh
@@ -13,7 +13,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 FFMPEG_VERSION="${GOBY_FFMPEG_WASM_VERSION:-7.1.1}"
 EMSDK_IMAGE="${GOBY_EMSDK_IMAGE:-emscripten/emsdk:latest}"
-OUT_DIR="${ROOT_DIR}/web/player/public/wasm"
+OUT_DIR="${ROOT_DIR}/web/player/src/assets/wasm"
 
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/goby-audio-wasm-XXXXXX")"
 trap 'rm -rf "$WORK_DIR"' EXIT
