@@ -9,6 +9,8 @@ import (
 	"io"
 	"sort"
 	"strings"
+
+	"github.com/moooyo/goby/internal/kernel/subtitle"
 )
 
 const (
@@ -769,111 +771,34 @@ func ExtractMKVPGSSubtitleWindow(
 	return out, nil
 }
 
-func normalizeCuePlainText(text string, isASS bool) string {
-	if isASS {
-		return strings.TrimSpace(extractMKVASSTextForPlain(text))
+func toSubtitleCues(cues []SubtitleCue) []subtitle.Cue {
+	out := make([]subtitle.Cue, len(cues))
+	for i, c := range cues {
+		out[i] = subtitle.Cue{
+			StartMS: c.StartMS,
+			EndMS:   c.EndMS,
+			Text:    c.Text,
+		}
 	}
-	text = strings.ReplaceAll(text, "\r\n", "\n")
-	text = strings.ReplaceAll(text, "\r", "\n")
-	return strings.TrimSpace(text)
+	return out
 }
 
-// RenderWebVTT renders extracted MKV SubtitleCues as a UTF-8 WebVTT document.
-// For S_TEXT/ASS and S_TEXT/SSA tracks, Matroska ASS block fields and override
-// tags are stripped cleanly into WebVTT cue text.
+// RenderWebVTT renders extracted MKV SubtitleCues as a UTF-8 WebVTT document
+// via internal/kernel/subtitle.
 func RenderWebVTT(cues []SubtitleCue, codecID string) []byte {
-	var sb strings.Builder
-	sb.WriteString("WEBVTT\n\n")
-	isASS := isMKVASSCodecID(codecID)
-	for _, cue := range cues {
-		text := normalizeCuePlainText(cue.Text, isASS)
-		if text == "" {
-			continue
-		}
-		endMS := cue.EndMS
-		if endMS <= cue.StartMS {
-			endMS = cue.StartMS + defaultSubtitleCueDurationMS
-		}
-		fmt.Fprintf(&sb, "%s --> %s\n%s\n\n", formatVTTTime(cue.StartMS), formatVTTTime(endMS), text)
-	}
-	return []byte(sb.String())
+	return subtitle.RenderWebVTT(toSubtitleCues(cues), isMKVASSCodecID(codecID))
 }
 
-// RenderSRT renders extracted MKV SubtitleCues as a UTF-8 SubRip (.srt) document.
+// RenderSRT renders extracted MKV SubtitleCues as a UTF-8 SubRip (.srt)
+// document via internal/kernel/subtitle.
 func RenderSRT(cues []SubtitleCue, codecID string) []byte {
-	var sb strings.Builder
-	isASS := isMKVASSCodecID(codecID)
-	seq := 1
-	for _, cue := range cues {
-		text := normalizeCuePlainText(cue.Text, isASS)
-		if text == "" {
-			continue
-		}
-		endMS := cue.EndMS
-		if endMS <= cue.StartMS {
-			endMS = cue.StartMS + defaultSubtitleCueDurationMS
-		}
-		fmt.Fprintf(&sb, "%d\n%s --> %s\n%s\n\n", seq, formatSRTTime(cue.StartMS), formatSRTTime(endMS), text)
-		seq++
-	}
-	return []byte(sb.String())
+	return subtitle.RenderSRT(toSubtitleCues(cues), isMKVASSCodecID(codecID))
 }
 
-// RenderASS renders extracted MKV SubtitleCues as a complete ASS/SSA script,
-// preserving the original Matroska CodecPrivate [Script Info] / [V4+ Styles]
-// header and reconstructing standard Dialogue lines from Matroska ASS blocks.
+// RenderASS renders extracted MKV SubtitleCues as a complete ASS/SSA script
+// via internal/kernel/subtitle, preserving Matroska CodecPrivate headers.
 func RenderASS(cues []SubtitleCue, codecPrivate []byte, codecID string) []byte {
-	var sb strings.Builder
-	hdr := strings.TrimRight(string(bytes.TrimRight(codecPrivate, "\x00")), "\r\n")
-	if hdr != "" {
-		hdr = strings.ReplaceAll(hdr, "\r\n", "\n")
-		sb.WriteString(hdr)
-		sb.WriteByte('\n')
-		if !strings.Contains(hdr, "[Events]") {
-			sb.WriteString("\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
-		} else if !strings.Contains(hdr[strings.LastIndex(hdr, "[Events]"):], "Format:") {
-			sb.WriteString("Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
-		}
-	} else {
-		sb.WriteString("[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n")
-		sb.WriteString("[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n")
-		sb.WriteString("Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,0,0,0,0,100,100,0,0,1,2,1,2,10,10,10,1\n\n")
-		sb.WriteString("[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
-	}
-
-	isASS := isMKVASSCodecID(codecID)
-	for _, cue := range cues {
-		endMS := cue.EndMS
-		if endMS <= cue.StartMS {
-			endMS = cue.StartMS + defaultSubtitleCueDurationMS
-		}
-		startStr := formatASSTime(cue.StartMS)
-		endStr := formatASSTime(endMS)
-
-		if isASS {
-			if strings.HasPrefix(cue.Text, "Dialogue:") {
-				sb.WriteString(cue.Text)
-				sb.WriteByte('\n')
-				continue
-			}
-			// Matroska S_TEXT/ASS block layout:
-			// ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text
-			parts := strings.SplitN(cue.Text, ",", 3)
-			if len(parts) == 3 {
-				layer := strings.TrimSpace(parts[1])
-				rest := parts[2]
-				fmt.Fprintf(&sb, "Dialogue: %s,%s,%s,%s\n", layer, startStr, endStr, rest)
-				continue
-			}
-		}
-
-		// Plain text (SRT / WebVTT) -> ASS Dialogue line.
-		plain := strings.ReplaceAll(cue.Text, "\r\n", "\n")
-		plain = strings.ReplaceAll(plain, "\r", "\n")
-		plain = strings.ReplaceAll(plain, "\n", `\N`)
-		fmt.Fprintf(&sb, "Dialogue: 0,%s,%s,Default,,0,0,0,,%s\n", startStr, endStr, plain)
-	}
-	return []byte(sb.String())
+	return subtitle.RenderASS(toSubtitleCues(cues), codecPrivate, isMKVASSCodecID(codecID))
 }
 
 func isMKVASSCodecID(codecID string) bool {
@@ -883,79 +808,4 @@ func isMKVASSCodecID(codecID string) bool {
 	default:
 		return false
 	}
-}
-
-func extractMKVASSTextForPlain(block string) string {
-	text := block
-	if strings.HasPrefix(block, "Dialogue:") {
-		// Full Dialogue line: Dialogue: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text (9 commas before Text)
-		if parts := strings.SplitN(strings.TrimPrefix(block, "Dialogue:"), ",", 10); len(parts) == 10 {
-			text = parts[9]
-		}
-	} else if parts := strings.SplitN(block, ",", 9); len(parts) == 9 {
-		// Standard Matroska ASS block: ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text (8 commas before Text)
-		text = parts[8]
-	}
-
-	var out strings.Builder
-	out.Grow(len(text))
-	inTag := false
-	for i := 0; i < len(text); i++ {
-		c := text[i]
-		if c == '{' {
-			inTag = true
-			continue
-		}
-		if c == '}' {
-			inTag = false
-			continue
-		}
-		if inTag {
-			continue
-		}
-		if c == '\\' && i+1 < len(text) {
-			next := text[i+1]
-			switch next {
-			case 'N', 'n':
-				out.WriteByte('\n')
-				i++
-				continue
-			case 'h':
-				out.WriteByte(' ')
-				i++
-				continue
-			}
-		}
-		out.WriteByte(c)
-	}
-	return strings.TrimSpace(out.String())
-}
-
-func formatSubTime(ms int64, sep byte) string {
-	ms = max(int64(0), ms)
-	h := ms / 3_600_000
-	ms %= 3_600_000
-	m := ms / 60_000
-	ms %= 60_000
-	s := ms / 1_000
-	rem := ms % 1_000
-	return fmt.Sprintf("%02d:%02d:%02d%c%03d", h, m, s, sep, rem)
-}
-
-func formatVTTTime(ms int64) string { return formatSubTime(ms, '.') }
-
-func formatSRTTime(ms int64) string { return formatSubTime(ms, ',') }
-
-func formatASSTime(ms int64) string {
-	if ms < 0 {
-		ms = 0
-	}
-	cs := (ms + 5) / 10 // centiseconds, rounded
-	h := cs / 360_000
-	cs %= 360_000
-	m := cs / 6_000
-	cs %= 6_000
-	s := cs / 100
-	rem := cs % 100
-	return fmt.Sprintf("%d:%02d:%02d.%02d", h, m, s, rem)
 }

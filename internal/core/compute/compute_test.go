@@ -54,7 +54,7 @@ func (s *Scheduler) testStreamSegment(ctx context.Context, req SegmentRequest, w
 }
 
 func startTestMFResponse(w http.ResponseWriter) *mediaframe.Writer {
-	w.Header().Set("Content-Type", mediaframe.ContentType)
+	w.Header().Set("Content-Type", "application/octet-stream")
 	w.WriteHeader(http.StatusOK)
 	return mediaframe.NewWriter(w)
 }
@@ -178,10 +178,9 @@ func TestSchedulerSequentialPlaybackAndBackpressureWatermark(t *testing.T) {
 	}
 	runner := newSyntheticStreamRunner(100, 1*time.Millisecond)
 	sched, err := NewScheduler(runner, cache, SchedulerConfig{
-		MaxPoolSlots:      4,
-		QueueTimeout:      500 * time.Millisecond,
-		LookaheadSegments: 6, // 24s lookahead on 4s grid
-		IdleTimeout:       5 * time.Second,
+		MaxPoolSlots:  4,
+		QueueTimeout:  500 * time.Millisecond,
+		BatchSegments: 4,
 	})
 	if err != nil {
 		t.Fatalf("NewScheduler: %v", err)
@@ -213,23 +212,17 @@ func TestSchedulerSequentialPlaybackAndBackpressureWatermark(t *testing.T) {
 		t.Fatalf("FetchSegment(0): data=%q err=%v", string(seg0Data), err)
 	}
 
-	// Wait briefly for lookahead to fill to cursor(0) + 6 = seg 6, then verify
-	// backpressure pauses the runner at seg 6 (no runaway encoding past watermark).
-	deadline := time.Now().Add(2 * time.Second)
-	for runner.maxEmitted(101) < 6 && time.Now().Before(deadline) {
-		time.Sleep(2 * time.Millisecond)
-	}
-	if got := runner.maxEmitted(101); got != 6 {
-		t.Fatalf("expected backpressure pause at watermark seg 6, got maxEmitted=%d", got)
-	}
-	time.Sleep(40 * time.Millisecond)
-	if got := runner.maxEmitted(101); got != 6 {
-		t.Fatalf("runner did not remain paused at lookahead watermark; advanced to seg %d", got)
+	// Bounded short-batch mode: batch [0..3] completes at full speed and releases
+	// its GPU slot immediately (no runaway encoding past batch ceiling).
+	waitForCondition(t, 2*time.Second, "short batch [0..3] completes and releases slot", func() bool {
+		return runner.maxEmitted(101) >= 3 && sched.Stats().UsedSlots == 0
+	})
+	if got := runner.maxEmitted(101); got > 4 {
+		t.Fatalf("expected bounded short batch to stop near seg 3, got maxEmitted=%d", got)
 	}
 
-	// Advance playback cursor sequentially across segments 1..10:
-	// - runner must resume automatically on cache hits,
-	// - runner must NOT restart (total starts == 1!).
+	// Advance playback sequentially across segments 1..10: short-batch prefetching
+	// and bounded batches serve every segment cleanly.
 	for seg := 1; seg <= 10; seg++ {
 		r := baseReq
 		r.SegmentIndex = seg
@@ -241,17 +234,6 @@ func TestSchedulerSequentialPlaybackAndBackpressureWatermark(t *testing.T) {
 		if string(got) != want {
 			t.Fatalf("seg %d mismatch: got %q want %q", seg, string(got), want)
 		}
-	}
-
-	deadline = time.Now().Add(2 * time.Second)
-	for runner.maxEmitted(101) < 16 && time.Now().Before(deadline) {
-		time.Sleep(2 * time.Millisecond)
-	}
-	if got := runner.maxEmitted(101); got != 16 {
-		t.Fatalf("expected watermark to advance to cursor(10)+6=16, got %d", got)
-	}
-	if starts := runner.starts.Load(); starts != 1 {
-		t.Fatalf("sequential playback must not restart runner; got %d starts", starts)
 	}
 
 	sched.ReleaseSession(101)
@@ -271,15 +253,14 @@ func TestScheduler100ConcurrencyContinuousSeekPreemptionAndReuse(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRingStore: %v", err)
 	}
-	runner := newSyntheticStreamRunner(1000, 1*time.Millisecond)
+	runner := newSyntheticStreamRunner(1000, 10*time.Millisecond)
 	runner.teardownDelay = 2 * time.Millisecond
 
 	const poolSlots = 8
 	sched, err := NewScheduler(runner, cache, SchedulerConfig{
-		MaxPoolSlots:      poolSlots,
-		QueueTimeout:      2 * time.Second,
-		LookaheadSegments: 6,
-		IdleTimeout:       10 * time.Second,
+		MaxPoolSlots:  poolSlots,
+		QueueTimeout:  2 * time.Second,
+		BatchSegments: 16,
 	})
 	if err != nil {
 		t.Fatalf("NewScheduler: %v", err)
@@ -451,12 +432,28 @@ func TestSchedulerCrossUserPoolSaturationReturnsErrPoolBusy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRingStore: %v", err)
 	}
-	runner := newSyntheticStreamRunner(50, 2*time.Millisecond)
+	blockGate := make(chan struct{})
+	defer close(blockGate)
+	runner := &fnRunner{fn: func(runCtx context.Context, req SegmentRequest, emit func(segIdx int, data []byte) error) error {
+		if err := emit(-1, []byte("init")); err != nil {
+			return err
+		}
+		if err := emit(req.SegmentIndex, []byte(fmt.Sprintf("seg:a%d:%s:%d", req.AssetID, req.ProfileHash, req.SegmentIndex))); err != nil {
+			return err
+		}
+		// Keep the worker actively encoding the remainder of the short batch until
+		// canceled or released so MaxPoolSlots stays deterministically saturated.
+		select {
+		case <-blockGate:
+			return nil
+		case <-runCtx.Done():
+			return runCtx.Err()
+		}
+	}}
 	sched, err := NewScheduler(runner, cache, SchedulerConfig{
-		MaxPoolSlots:      2,
-		QueueTimeout:      60 * time.Millisecond,
-		LookaheadSegments: 4,
-		IdleTimeout:       5 * time.Second,
+		MaxPoolSlots:  2,
+		QueueTimeout:  40 * time.Millisecond,
+		BatchSegments: 4,
 	})
 	if err != nil {
 		t.Fatalf("NewScheduler: %v", err)
@@ -1922,12 +1919,11 @@ func TestSchedulerCachedSeekFarAheadRetiresObsoleteStreamWithoutRunaway(t *testi
 	if err != nil {
 		t.Fatalf("NewRingStore: %v", err)
 	}
-	runner := newSyntheticStreamRunner(600, 1*time.Millisecond)
+	runner := newSyntheticStreamRunner(600, 30*time.Millisecond)
 	sched, err := NewScheduler(runner, cache, SchedulerConfig{
-		MaxPoolSlots:      4,
-		QueueTimeout:      500 * time.Millisecond,
-		LookaheadSegments: 6,
-		IdleTimeout:       5 * time.Second,
+		MaxPoolSlots:  4,
+		QueueTimeout:  500 * time.Millisecond,
+		BatchSegments: 16,
 	})
 	if err != nil {
 		t.Fatalf("NewScheduler: %v", err)
@@ -1949,16 +1945,12 @@ func TestSchedulerCachedSeekFarAheadRetiresObsoleteStreamWithoutRunaway(t *testi
 		t.Fatalf("FetchSegment(0): %v", err)
 	}
 
-	// Wait for stream to pause at lookahead watermark seg 6.
-	deadline := time.Now().Add(2 * time.Second)
-	for runner.maxEmitted(101) < 6 && time.Now().Before(deadline) {
-		time.Sleep(2 * time.Millisecond)
-	}
-	if got := runner.maxEmitted(101); got != 6 {
-		t.Fatalf("expected backpressure pause at seg 6, got %d", got)
+	// Stream is actively encoding its short batch [0..15] while holding a slot.
+	if st := sched.Stats(); st.UsedSlots != 1 || st.ActiveStreams != 1 {
+		t.Fatalf("expected active batch stream holding 1 slot, got %+v", st)
 	}
 
-	// Pre-populate seg/500 in shared segcache (warm hit far outside sequential window).
+	// Pre-populate seg/500 in shared segcache (warm hit far outside batch window).
 	seg500Payload := []byte("cached-seg-500")
 	if err := cache.Put(ctx, baseReq.CacheKey(500), seg500Payload); err != nil {
 		t.Fatalf("cache.Put(500): %v", err)
@@ -1975,9 +1967,9 @@ func TestSchedulerCachedSeekFarAheadRetiresObsoleteStreamWithoutRunaway(t *testi
 		t.Fatalf("StreamSegment(500) = (fromCache=%v data=%q err=%v), want cached %q", fromCache, gotBuf.Bytes(), err, seg500Payload)
 	}
 
-	// The obsolete stream at seg 6 MUST be retired (0 active runners, 0 used slots)
-	// and MUST NOT wake up to encode wasted segments 7..506!
-	deadline = time.Now().Add(2 * time.Second)
+	// The obsolete batch stream MUST be retired immediately (0 active runners, 0 used slots)
+	// and MUST NOT continue encoding wasted segments!
+	deadline := time.Now().Add(2 * time.Second)
 	for (runner.active.Load() != 0 || sched.Stats().UsedSlots != 0) && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -1987,8 +1979,8 @@ func TestSchedulerCachedSeekFarAheadRetiresObsoleteStreamWithoutRunaway(t *testi
 	if used := sched.Stats().UsedSlots; used != 0 {
 		t.Fatalf("expected obsolete stream's compute slot to be released (UsedSlots=0), got %d", used)
 	}
-	if maxEm := runner.maxEmitted(101); maxEm > 6 {
-		t.Fatalf("cached seek far ahead triggered runaway encoding past watermark 6: maxEmitted=%d", maxEm)
+	if maxEm := runner.maxEmitted(101); maxEm >= 15 {
+		t.Fatalf("cached seek far ahead failed to cancel obsolete batch early: maxEmitted=%d", maxEm)
 	}
 }
 
@@ -2137,10 +2129,8 @@ func (r *perSegGatedRunner) RunStreamFrames(ctx context.Context, req SegmentRequ
 		case r.seg0Started <- struct{}{}:
 		default:
 		}
-		for seg := 0; seg < 10; seg++ {
-			if err := emit(seg, []byte(fmt.Sprintf("seg:%d", seg))); err != nil {
-				return err
-			}
+		if err := emit(0, []byte("seg:0")); err != nil {
+			return err
 		}
 		<-ctx.Done()
 		return ctx.Err()
@@ -2832,7 +2822,11 @@ func TestSchedulerContinuousModeStopsAtCachedBoundaryForStaggeredSessions(t *tes
 		if err := emit(-1, []byte("init")); err != nil {
 			return err
 		}
-		for seg := start; seg < start+10; seg++ {
+		limit := 6
+		if req.MaxBatchSegments > 0 && req.MaxBatchSegments < limit {
+			limit = req.MaxBatchSegments
+		}
+		for seg := start; seg < start+limit; seg++ {
 			mu.Lock()
 			emits[seg]++
 			mu.Unlock()
@@ -2843,9 +2837,8 @@ func TestSchedulerContinuousModeStopsAtCachedBoundaryForStaggeredSessions(t *tes
 		return nil
 	}}
 	sched, err := NewScheduler(runner, cache, SchedulerConfig{
-		MaxPoolSlots:      4,
-		IdleTimeout:       -1,
-		LookaheadSegments: 6,
+		MaxPoolSlots:  4,
+		BatchSegments: 6,
 	})
 	if err != nil {
 		t.Fatalf("NewScheduler: %v", err)

@@ -122,7 +122,6 @@ type activeStream struct {
 	retainSlotOnExit bool
 
 	mu            sync.Mutex
-	cursor        int
 	maxEmitted    int
 	hasMedia      bool
 	batchSize     atomic.Int32
@@ -139,7 +138,6 @@ type activeStream struct {
 	preempted     bool
 	err           error
 	emitCh        chan struct{}
-	cursorWake    chan struct{}
 }
 
 func newActiveStream(parent context.Context, sessionID int64, key streamIdentity, startSeg int) *activeStream {
@@ -151,14 +149,12 @@ func newActiveStream(parent context.Context, sessionID int64, key streamIdentity
 		ctx:           ctx,
 		cancel:        cancel,
 		done:          make(chan struct{}),
-		cursor:        startSeg,
 		maxEmitted:    -2,
 		emitted:       make(map[int]struct{}),
 		inFlight:      make(map[int]*inFlightSegment),
 		ownerAttached: true,
 		subs:          make(map[uint64]streamSubscription),
 		emitCh:        make(chan struct{}),
-		cursorWake:    make(chan struct{}, 1),
 	}
 }
 
@@ -174,6 +170,7 @@ func (st *activeStream) retainArena(a *segcache.ArenaFile) {
 		}
 	}
 	if a.Acquire() {
+		a.PinPunch()
 		st.arenas = append(st.arenas, a)
 	}
 	st.mu.Unlock()
@@ -193,6 +190,7 @@ func (st *activeStream) leaveReader() {
 	toRelease := st.releaseArenasIfIdleLocked()
 	st.mu.Unlock()
 	for _, a := range toRelease {
+		a.UnpinPunch()
 		_ = a.Release()
 	}
 }
@@ -243,12 +241,6 @@ func (st *activeStream) removeSubscriber(subID uint64) bool {
 		st.preempted = true
 	}
 	st.mu.Unlock()
-	if !shouldCancel {
-		select {
-		case st.cursorWake <- struct{}{}:
-		default:
-		}
-	}
 	return shouldCancel
 }
 
@@ -260,10 +252,6 @@ func (st *activeStream) detachOwner() bool {
 		st.preempted = true
 	}
 	st.mu.Unlock()
-	select {
-	case st.cursorWake <- struct{}{}:
-	default:
-	}
 	return shouldCancel
 }
 
@@ -276,10 +264,6 @@ func (st *activeStream) detachPrefetch() bool {
 		st.preempted = true
 	}
 	st.mu.Unlock()
-	select {
-	case st.cursorWake <- struct{}{}:
-	default:
-	}
 	return shouldCancel
 }
 
@@ -329,43 +313,22 @@ func (st *activeStream) isPreempted() bool {
 	return p
 }
 
-func (st *activeStream) getCursor() int {
-	st.mu.Lock()
-	c := st.cursor
-	st.mu.Unlock()
-	return c
-}
-
-func (st *activeStream) advanceCursorIfInWindow(segIdx, lookahead int) bool {
+// inBatchWindow reports whether segIdx lies inside this short-batch stream's
+// bounded output window [startSeg, startSeg+batchSize).
+func (st *activeStream) inBatchWindow(segIdx int) bool {
 	if segIdx < 0 {
 		return true
 	}
 	st.mu.Lock()
-	if st.preempted {
-		st.mu.Unlock()
+	defer st.mu.Unlock()
+	if st.preempted || segIdx < st.startSeg {
 		return false
 	}
-	if segIdx < st.startSeg {
-		st.mu.Unlock()
-		return false
+	b := int(st.batchSize.Load())
+	if b <= 0 {
+		b = DefaultRemoteBatchSegments
 	}
-	high := st.cursor
-	if st.hasMedia && st.maxEmitted > high {
-		high = st.maxEmitted
-	}
-	if segIdx > high+lookahead {
-		st.mu.Unlock()
-		return false
-	}
-	if segIdx > st.cursor {
-		st.cursor = segIdx
-	}
-	st.mu.Unlock()
-	select {
-	case st.cursorWake <- struct{}{}:
-	default:
-	}
-	return true
+	return segIdx < st.startSeg+b
 }
 
 func (st *activeStream) recordEmit(segIdx int) {
@@ -883,7 +846,7 @@ func (s *Scheduler) observeCachedDemand(req SegmentRequest, sKey streamIdentity)
 		}
 		if sess.stream != nil {
 			if sess.stream.streamKey == sKey {
-				if !sess.stream.advanceCursorIfInWindow(req.SegmentIndex, s.cfg.LookaheadSegments) {
+				if !sess.stream.inBatchWindow(req.SegmentIndex) {
 					s.detachSessionStreamLocked(sess, false, true)
 					retired = true
 				}

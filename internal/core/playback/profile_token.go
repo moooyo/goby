@@ -50,6 +50,97 @@ func RungLabel(name string, height int) string {
 	return "custom"
 }
 
+// VideoProfile captures the strongly typed video-only parameters of a
+// canonical video ProfileHash token.
+type VideoProfile struct {
+	Label           string
+	VideoCodec      string
+	TargetWidth     int
+	TargetHeight    int
+	VideoBitrateBPS int64
+	TargetBitDepth  int
+	ToneMapSDR      bool
+	BurnSubtitleIdx int // -1 if no subtitle burn-in
+}
+
+// ToSpec converts a typed VideoProfile into a video-only ProfileSpec.
+func (v VideoProfile) ToSpec() ProfileSpec {
+	return ProfileSpec{
+		Label:            v.Label,
+		VideoCodec:       v.VideoCodec,
+		TargetWidth:      v.TargetWidth,
+		TargetHeight:     v.TargetHeight,
+		VideoBitrateBPS:  v.VideoBitrateBPS,
+		TargetBitDepth:   v.TargetBitDepth,
+		ToneMapSDR:       v.ToneMapSDR,
+		SelectedAudioIdx: -1,
+		BurnSubtitleIdx:  v.BurnSubtitleIdx,
+	}
+}
+
+// Encode serializes v into a canonical video-only ProfileHash token.
+func (v VideoProfile) Encode() string {
+	return EncodeVideoProfileToken(v.ToSpec())
+}
+
+// AudioProfile captures the strongly typed audio-only parameters of a
+// canonical audio ProfileHash token (`audio-<acodec>-c<ch>-a<idx|n>`).
+type AudioProfile struct {
+	AudioCodec       string
+	AudioChannels    int
+	SelectedAudioIdx int // -1 if no audio track selected
+}
+
+// ToSpec converts a typed AudioProfile into an audio-only ProfileSpec.
+func (a AudioProfile) ToSpec() ProfileSpec {
+	return ProfileSpec{
+		Label:            "audio",
+		AudioCodec:       a.AudioCodec,
+		AudioChannels:    a.AudioChannels,
+		TargetBitDepth:   8,
+		SelectedAudioIdx: a.SelectedAudioIdx,
+		BurnSubtitleIdx:  -1,
+	}
+}
+
+// Encode serializes a into a canonical compact audio ProfileHash token.
+func (a AudioProfile) Encode() string {
+	return EncodeAudioProfileToken(a.AudioCodec, a.AudioChannels, a.SelectedAudioIdx)
+}
+
+// DecodeVideoProfileToken decodes a canonical token carrying video encoding
+// parameters (rejecting audio-only tokens).
+func DecodeVideoProfileToken(token string) (VideoProfile, bool) {
+	spec, ok := DecodeProfileToken(token)
+	if !ok || spec.VideoCodec == "" {
+		return VideoProfile{}, false
+	}
+	return VideoProfile{
+		Label:           spec.Label,
+		VideoCodec:      spec.VideoCodec,
+		TargetWidth:     spec.TargetWidth,
+		TargetHeight:    spec.TargetHeight,
+		VideoBitrateBPS: spec.VideoBitrateBPS,
+		TargetBitDepth:  spec.TargetBitDepth,
+		ToneMapSDR:      spec.ToneMapSDR,
+		BurnSubtitleIdx: spec.BurnSubtitleIdx,
+	}, true
+}
+
+// DecodeAudioProfileToken decodes a canonical token carrying audio encoding
+// parameters (compact `audio-...` or hybrid token with AudioCodec set).
+func DecodeAudioProfileToken(token string) (AudioProfile, bool) {
+	spec, ok := DecodeProfileToken(token)
+	if !ok || spec.AudioCodec == "" {
+		return AudioProfile{}, false
+	}
+	return AudioProfile{
+		AudioCodec:       spec.AudioCodec,
+		AudioChannels:    spec.AudioChannels,
+		SelectedAudioIdx: spec.SelectedAudioIdx,
+	}, true
+}
+
 // IsVideoOnly reports whether spec describes a video-only rung with no embedded
 // audio track parameters.
 func (s ProfileSpec) IsVideoOnly() bool {

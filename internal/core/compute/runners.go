@@ -16,6 +16,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/helperwire"
 	"github.com/moooyo/goby/internal/kernel/hwspec"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
+	"github.com/moooyo/goby/internal/kernel/subtitle"
 	"github.com/moooyo/goby/internal/platform/segcache"
 )
 
@@ -124,8 +125,10 @@ func (t *poisonAssetTracker) clear(assetID int64, mediaRev int32) {
 }
 
 // WriteEphemeralBurnSubtitle materializes inline burn-in text subtitle bytes
-// into a temporary file on local tmpfs for Rust libass consumption. Callers
-// must remove the returned path once the job finishes.
+// into a temporary ASS/SSA file on local tmpfs for Rust libass consumption.
+// SRT and WebVTT inputs are pre-converted to ASS via internal/kernel/subtitle
+// so goby-media-worker always receives ASS/SSA. Callers must remove the
+// returned path once the job finishes.
 func WriteEphemeralBurnSubtitle(data []byte, ext string) (string, error) {
 	if len(data) == 0 {
 		return "", nil
@@ -133,25 +136,34 @@ func WriteEphemeralBurnSubtitle(data []byte, ext string) (string, error) {
 	if len(data) > hwspec.MaxInlineBurnSubtitleBytes {
 		return "", fmt.Errorf("subtitle data exceeds %d byte cap", hwspec.MaxInlineBurnSubtitleBytes)
 	}
-	cleanExt := ".srt"
+	cleanExt := ".ass"
+	convertCodec := ""
 	switch strings.ToLower(strings.TrimPrefix(strings.TrimSpace(ext), ".")) {
 	case "ass":
 		cleanExt = ".ass"
 	case "ssa":
 		cleanExt = ".ssa"
 	case "vtt", "webvtt":
-		cleanExt = ".vtt"
+		convertCodec = "vtt"
 	case "srt", "subrip", "":
-		cleanExt = ".srt"
+		convertCodec = "srt"
 	default:
 		return "", fmt.Errorf("unsupported inline burn subtitle extension %q", ext)
+	}
+	outBytes := data
+	if convertCodec != "" {
+		converted, err := subtitle.ToASS(convertCodec, data)
+		if err != nil {
+			return "", err
+		}
+		outBytes = converted
 	}
 	f, err := os.CreateTemp("", "goby-burn-sub-*"+cleanExt)
 	if err != nil {
 		return "", err
 	}
 	name := f.Name()
-	if _, err := f.Write(data); err != nil {
+	if _, err := f.Write(outBytes); err != nil {
 		_ = f.Close()
 		_ = os.Remove(name)
 		return "", err
@@ -282,14 +294,19 @@ func (r *HelperPoolRunner) poisonTTL() time.Duration {
 	return defaultPoisonAssetTTL
 }
 
-// BatchSize returns the short-batch segment count produced per local worker
-// dispatch (defaulting to DefaultRemoteBatchSegments = 4; negative disables
-// batching for continuous streaming).
-func (r *HelperPoolRunner) BatchSize() int {
-	if r == nil || r.BatchSegments < 0 {
-		return 0
+// HasWarmStream reports whether the video helper pool currently has an idle
+// warm helper pinned to streamKey.
+func (r *HelperPoolRunner) HasWarmStream(streamKey string) bool {
+	if r == nil || r.Pool == nil {
+		return false
 	}
-	if r.BatchSegments > 0 {
+	return r.Pool.HasWarmStream(streamKey)
+}
+
+// BatchSize returns the bounded short-batch segment count produced per local
+// worker dispatch (defaulting to DefaultRemoteBatchSegments = 4).
+func (r *HelperPoolRunner) BatchSize() int {
+	if r != nil && r.BatchSegments > 0 {
 		return r.BatchSegments
 	}
 	return DefaultRemoteBatchSegments
@@ -382,7 +399,6 @@ func (r *HelperPoolRunner) RunStreamArenaFrames(ctx context.Context, rawReq Segm
 	}()
 
 	var specInput string
-	effectiveHW := r.Hardware
 	switch req.Mode {
 	case ModeWindowCMAF:
 		if req.WindowSpec == nil {
@@ -396,9 +412,6 @@ func (r *HelperPoolRunner) RunStreamArenaFrames(ctx context.Context, rawReq Segm
 			}
 			ephemeralSubTmp = tmpPath
 			s.BurnSubtitlePath = tmpPath
-		}
-		if s.Hardware.Backend != "" {
-			effectiveHW = s.Hardware
 		}
 		specInput = s.Input
 		req.WindowSpec = &s
@@ -426,15 +439,11 @@ func (r *HelperPoolRunner) RunStreamArenaFrames(ctx context.Context, rawReq Segm
 	}
 
 	maxSegs := r.BatchSize()
-	if req.MaxBatchSegments > 0 && (maxSegs == 0 || req.MaxBatchSegments < maxSegs) {
+	if req.MaxBatchSegments > 0 && req.MaxBatchSegments < maxSegs {
 		maxSegs = req.MaxBatchSegments
 	}
 	setActiveBatchSize(ctx, maxSegs)
 	boundSoftwareBatch(&basePayload, maxSegs)
-
-	if !gpupool.HelperSupportsJob(basePayload, effectiveHW, nil) {
-		return fmt.Errorf("%w: goby-media-worker does not support requested transcode pipeline", ErrUnsupportedInput)
-	}
 
 	consumeOpts := MediaFrameConsumeOptions{
 		Chunked:     chunked,
@@ -484,6 +493,10 @@ func (r *HelperPoolRunner) RunStreamArenaFrames(ctx context.Context, rawReq Segm
 		}
 		if errors.Is(runErr, gpupool.ErrPoolBusy) {
 			return fmt.Errorf("%w: %v", ErrPoolBusy, runErr)
+		}
+		var jobErr gpupool.JobError
+		if errors.As(runErr, &jobErr) && jobErr.Code == "unsupported" {
+			return fmt.Errorf("%w: %v", ErrUnsupportedInput, runErr)
 		}
 		if ctx.Err() == nil && isHelperCrashError(runErr) {
 			strikes := r.poison.recordCrash(req.AssetID, req.MediaRevision, r.poisonNow(), r.poisonTTL())

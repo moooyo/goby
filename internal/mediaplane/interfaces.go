@@ -81,8 +81,9 @@ type TranscodeRequest struct {
 	DurationMS        int64  // segment duration in milliseconds (0 for init)
 	Spec              *TranscodeSpec
 	SegmentSchedule   []cmaf.SegmentSpec
-	DemuxWindowReader func(ctx context.Context, startMS, windowMS int64) (rc io.ReadCloser, preRollMS int64, err error)
-	DemuxInputFormat  string // e.g. "mp4" when DemuxWindowReader produces fMP4
+	DemuxWindowReader     func(ctx context.Context, startMS, windowMS int64) (rc io.ReadCloser, preRollMS int64, err error)
+	DemuxInputFormat      string // e.g. "mp4" when DemuxWindowReader produces fMP4
+	SkipInitialCacheCheck bool   // set when outer delivery already probed segcache and missed
 }
 
 // TranscodeProvider decouples mediaplane from core/compute via dependency inversion.

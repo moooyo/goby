@@ -162,16 +162,17 @@ func (c *BurnSubtitleCache) MaterializeSubtitle(ctx context.Context, subs []Burn
 	if target == nil || !blob.IsValidKey(target.BlobKey) {
 		return "", nil
 	}
-	ext := ".srt"
+	ext := ".ass"
+	convertCodec := ""
 	switch strings.ToLower(strings.TrimSpace(target.Codec)) {
 	case "ass":
 		ext = ".ass"
 	case "ssa":
 		ext = ".ssa"
 	case "vtt", "webvtt":
-		ext = ".vtt"
+		convertCodec = "vtt"
 	case "srt", "subrip":
-		ext = ".srt"
+		convertCodec = "srt"
 	default:
 		return "", nil
 	}
@@ -217,16 +218,46 @@ func (c *BurnSubtitleCache) MaterializeSubtitle(ctx context.Context, subs []Burn
 		return "", err
 	}
 	tmpName := tmp.Name()
-	written, copyErr := io.Copy(tmp, io.LimitReader(rc, maxBytes+1))
-	if copyErr != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return "", copyErr
-	}
-	if written > maxBytes {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return "", fmt.Errorf("subtitle blob %s exceeds burn-in cache cap (%d > %d bytes)", target.BlobKey, written, maxBytes)
+	if convertCodec != "" {
+		raw, readErr := io.ReadAll(io.LimitReader(rc, maxBytes+1))
+		if readErr != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmpName)
+			return "", readErr
+		}
+		if int64(len(raw)) > maxBytes {
+			_ = tmp.Close()
+			_ = os.Remove(tmpName)
+			return "", fmt.Errorf("subtitle blob %s exceeds burn-in cache cap (%d > %d bytes)", target.BlobKey, len(raw), maxBytes)
+		}
+		converted, convErr := subtitle.ToASS(convertCodec, raw)
+		if convErr != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmpName)
+			return "", convErr
+		}
+		if int64(len(converted)) > maxBytes {
+			_ = tmp.Close()
+			_ = os.Remove(tmpName)
+			return "", fmt.Errorf("converted ASS subtitle blob %s exceeds burn-in cache cap (%d > %d bytes)", target.BlobKey, len(converted), maxBytes)
+		}
+		if _, werr := tmp.Write(converted); werr != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmpName)
+			return "", werr
+		}
+	} else {
+		written, copyErr := io.Copy(tmp, io.LimitReader(rc, maxBytes+1))
+		if copyErr != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmpName)
+			return "", copyErr
+		}
+		if written > maxBytes {
+			_ = tmp.Close()
+			_ = os.Remove(tmpName)
+			return "", fmt.Errorf("subtitle blob %s exceeds burn-in cache cap (%d > %d bytes)", target.BlobKey, written, maxBytes)
+		}
 	}
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(tmpName)

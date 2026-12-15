@@ -54,33 +54,37 @@ func (s *Scheduler) nowTime() time.Time {
 	return time.Now()
 }
 
+type warmAffinityProvider interface {
+	HasWarmStream(streamKey string) bool
+}
+
 func (s *Scheduler) usesDedicatedAudioPool(mode string) bool {
 	return s != nil && s.audioSem != nil && mode == ModeAudioCMAF
 }
 
-func (s *Scheduler) acquireAudioSlot(ctx context.Context, preemptCh <-chan struct{}) error {
+func (s *Scheduler) acquireAudioSlot(ctx context.Context, preemptCh <-chan struct{}) (waited bool, err error) {
 	if s == nil || s.audioSem == nil {
-		return nil
+		return false, nil
 	}
 	select {
 	case s.audioSem <- struct{}{}:
-		return nil
+		return false, nil
 	default:
 	}
 	timer := time.NewTimer(s.cfg.QueueTimeout)
 	defer timer.Stop()
 	select {
 	case s.audioSem <- struct{}{}:
-		return nil
+		return true, nil
 	case <-preemptCh:
-		return ErrPreempted
+		return true, ErrPreempted
 	case <-ctx.Done():
-		return ctx.Err()
+		return true, ctx.Err()
 	case <-s.baseCtx.Done():
-		return ErrSchedulerClosed
+		return true, ErrSchedulerClosed
 	case <-timer.C:
 		s.poolBusyRejects.Add(1)
-		return ErrPoolBusy
+		return true, ErrPoolBusy
 	}
 }
 
@@ -273,8 +277,18 @@ func (s *Scheduler) pickNextWaiterWithAffinityLocked(warmStreamKey string) *slot
 			bestAffJump *slotWaiter
 			bestSeq     *slotWaiter
 		)
-		allowAffinity := warmStreamKey != "" &&
-			!(s.lastAffinityKey == warmStreamKey && s.consecutiveAffinity >= maxConsecutiveAffinity)
+		hasWarmAffinity := func(streamKey string) bool {
+			if streamKey == "" {
+				return false
+			}
+			if s.lastAffinityKey == streamKey && s.consecutiveAffinity >= maxConsecutiveAffinity {
+				return false
+			}
+			if warmStreamKey != "" && streamKey == warmStreamKey {
+				return true
+			}
+			return s.warmAffinity != nil && s.warmAffinity.HasWarmStream(streamKey)
+		}
 
 		for e := front; e != nil; e = e.Next() {
 			w := e.Value.(*slotWaiter)
@@ -284,7 +298,7 @@ func (s *Scheduler) pickNextWaiterWithAffinityLocked(warmStreamKey string) *slot
 			if !w.isJump && (bestSeq == nil || waiterEarlierEDF(w, bestSeq)) {
 				bestSeq = w
 			}
-			if allowAffinity && w.streamKey == warmStreamKey {
+			if hasWarmAffinity(w.streamKey) {
 				if !w.isJump {
 					if bestAffSeq == nil || waiterEarlierEDF(w, bestAffSeq) {
 						bestAffSeq = w
@@ -311,10 +325,10 @@ func (s *Scheduler) pickNextWaiterWithAffinityLocked(warmStreamKey string) *slot
 	}
 
 	if usedAffinity {
-		if s.lastAffinityKey == warmStreamKey {
+		if s.lastAffinityKey == chosen.streamKey {
 			s.consecutiveAffinity++
 		} else {
-			s.lastAffinityKey = warmStreamKey
+			s.lastAffinityKey = chosen.streamKey
 			s.consecutiveAffinity = 1
 		}
 	} else {

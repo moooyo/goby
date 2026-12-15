@@ -232,7 +232,7 @@ func TestMaterializeBurnSubtitleBoundedLRUEviction(t *testing.T) {
 		if err != nil {
 			t.Fatalf("blobs.Put[%d]: %v", idx, err)
 		}
-		return mediaplane.SubtitleMeta{Index: idx, Codec: "srt", BlobKey: k}
+		return mediaplane.SubtitleMeta{Index: idx, Codec: "ass", BlobKey: k}
 	}
 
 	// Materialize 4 subtitles of 150 bytes each (total 600 > 500 byte cap, 4 > 3 file cap).

@@ -124,6 +124,11 @@ type SegmentRequest struct {
 	// Scheduler to stop right before segments already warm in segcache or
 	// in-flight on a peer session). Zero uses the runner's default window.
 	MaxBatchSegments int
+
+	// SkipInitialCacheCheck hints that the caller (e.g. MediaPlane delivery fast
+	// path) just probed segcache for SegmentIndex and missed, avoiding a
+	// redundant immediate OpenSegment probe on entry to StreamSegmentHandles.
+	SkipInitialCacheCheck bool
 }
 
 func (r SegmentRequest) Timeline() segcache.Timeline {
@@ -301,11 +306,12 @@ type SchedulerStats struct {
 //   - immediate same-session seek preemption, rapid-burst single-segment batch clamping, and zero-429 slot reuse,
 //   - bounded cross-user hardware pool protection returning ErrPoolBusy on saturation.
 type Scheduler struct {
-	runner BackendRunner
-	cache  segcache.Store
-	cfg    SchedulerConfig
-	nodeID string
-	now    func() time.Time
+	runner       BackendRunner
+	warmAffinity warmAffinityProvider
+	cache        segcache.Store
+	cfg          SchedulerConfig
+	nodeID       string
+	now          func() time.Time
 
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
@@ -397,8 +403,13 @@ func NewScheduler(runner BackendRunner, cache segcache.Store, cfg SchedulerConfi
 			audioSem = make(chan struct{}, audioSlots)
 		}
 	}
+	var warmAffinity warmAffinityProvider
+	if wa, ok := runner.(warmAffinityProvider); ok {
+		warmAffinity = wa
+	}
 	s := &Scheduler{
 		runner:         runner,
+		warmAffinity:   warmAffinity,
 		cache:          cache,
 		cfg:            cfg,
 		nodeID:         nodeID,
@@ -542,15 +553,11 @@ func (s *Scheduler) streamSegment(
 		return false, 0, ErrPreempted
 	}
 
-	// Fast path: warm segment hit in shared segcache (zero chunked overhead).
-	if h, hit := s.openCachedHandle(ctx, key); hit {
-		return serveCached(h, nil, true)
-	}
-
 	var (
 		checkedEvictedStream *activeStream
 		busyDeadline         time.Time
 		busyBackoff          = 25 * time.Millisecond
+		skipCacheProbe       = req.SkipInitialCacheCheck
 	)
 	for {
 		if err := ctx.Err(); err != nil {
@@ -559,7 +566,9 @@ func (s *Scheduler) streamSegment(
 		if req.SessionID > 0 && req.IntentRevision > 0 && s.isStaleLocalIntent(req.SessionID, lane, req.IntentRevision) {
 			return false, 0, ErrPreempted
 		}
-		if h, hit := s.openCachedHandle(ctx, key); hit {
+		if skipCacheProbe {
+			skipCacheProbe = false
+		} else if h, hit := s.openCachedHandle(ctx, key); hit {
 			return serveCached(h, nil, true)
 		}
 
@@ -591,7 +600,6 @@ func (s *Scheduler) streamSegment(
 				}
 				subRef := s.subscribeToStreamLocked(sess, st, req.SessionID, lane, req.SegmentIndex, req.IntentRevision)
 				s.mu.Unlock()
-				st.advanceCursorIfInWindow(req.SegmentIndex, s.cfg.LookaheadSegments)
 				s.maybePrefetchNextBatch(req, sKey)
 				wrote, ok, waitErr := s.streamFromActive(ctx, sess, subRef, st, key, writeHandle)
 				if ok {
@@ -617,7 +625,6 @@ func (s *Scheduler) streamSegment(
 				}
 				s.mu.Unlock()
 				if h, hit := s.openCachedHandle(ctx, key); hit {
-					st.advanceCursorIfInWindow(req.SegmentIndex, s.cfg.LookaheadSegments)
 					s.maybePrefetchNextBatch(req, sKey)
 					return serveCached(h, nil, false)
 				}
@@ -676,7 +683,6 @@ func (s *Scheduler) streamSegment(
 				subRef := s.subscribeToStreamLocked(sess, peer, req.SessionID, lane, req.SegmentIndex, req.IntentRevision)
 				s.mu.Unlock()
 				s.coalescedWaits.Add(1)
-				peer.advanceCursorIfInWindow(req.SegmentIndex, s.cfg.LookaheadSegments)
 				wrote, ok, waitErr := s.streamFromActive(ctx, sess, subRef, peer, key, writeHandle)
 				if ok {
 					return false, wrote, nil
@@ -819,11 +825,11 @@ func (s *Scheduler) streamSegment(
 				abortPending()
 				return false, 0, ctx.Err()
 			}
-		}
-
-		// Re-check segcache in case another session filled this segment during teardown.
-		if h, hit := s.openCachedHandle(ctx, key); hit {
-			return serveCached(h, abortPending, false)
+			// Re-check segcache only after waiting for teardown in case another
+			// session filled this segment while oldStream was exiting.
+			if h, hit := s.openCachedHandle(ctx, key); hit {
+				return serveCached(h, abortPending, false)
+			}
 		}
 
 		// Determine whether this session must acquire a new global pool slot or can
@@ -841,7 +847,11 @@ func (s *Scheduler) streamSegment(
 		}
 		if sess.holdsSlot && s.shouldYieldReusedSlotLocked() {
 			sess.holdsSlot = false
-			s.releaseSlotWithAffinityLocked(false, StreamKeyForRequest(req))
+			releasedWarmKey := StreamKeyForRequest(req)
+			if oldStream != nil && oldStream.warmStreamKey != "" {
+				releasedWarmKey = oldStream.warmStreamKey
+			}
+			s.releaseSlotWithAffinityLocked(false, releasedWarmKey)
 		}
 		useAudioPool := s.usesDedicatedAudioPool(req.Mode)
 		needSlot := !useAudioPool && !sess.holdsSlot
@@ -855,19 +865,22 @@ func (s *Scheduler) streamSegment(
 			}
 		}
 		if useAudioPool {
-			if err := s.acquireAudioSlot(ctx, myGenCh); err != nil {
+			waitedAudio, err := s.acquireAudioSlot(ctx, myGenCh)
+			if err != nil {
 				abortPending()
 				return false, 0, err
 			}
 			acquiredAudioSlot = true
-			if h, hit := s.openCachedHandle(ctx, key); hit {
-				releaseAudioIfHeld()
-				return serveCached(h, abortPending, true)
+			if waitedAudio {
+				if h, hit := s.openCachedHandle(ctx, key); hit {
+					releaseAudioIfHeld()
+					return serveCached(h, abortPending, true)
+				}
 			}
 		}
 
 		if needSlot {
-			cachedHandle, peerReady, acquired, acqErr := s.acquireSlotForSegment(ctx, myGenCh, sess, req, sKey, key)
+			cachedHandle, peerReady, acquired, waitedSlot, acqErr := s.acquireSlotForSegment(ctx, myGenCh, sess, req, sKey, key)
 			if cachedHandle != nil {
 				return serveCached(cachedHandle, abortPending, true)
 			}
@@ -880,11 +893,13 @@ func (s *Scheduler) streamSegment(
 				return false, 0, acqErr
 			}
 
-			// Re-check segcache immediately after winning a pool slot in case a
-			// peer filled the segment while we were queued.
-			if h, hit := s.openCachedHandle(ctx, key); hit {
-				s.releaseSlot(false)
-				return serveCached(h, abortPending, true)
+			// Re-check segcache only if we queued for a slot in case a peer
+			// filled the segment while we waited.
+			if waitedSlot {
+				if h, hit := s.openCachedHandle(ctx, key); hit {
+					s.releaseSlot(false)
+					return serveCached(h, abortPending, true)
+				}
 			}
 
 			s.mu.Lock()

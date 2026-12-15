@@ -17,6 +17,42 @@ func (p *Pool) PoolSize() int {
 	return p.cfg.PoolSize
 }
 
+// HasWarmStream reports whether an idle warm helper in this pool currently
+// retains a cached StreamSession pinned to streamKey.
+func (p *Pool) HasWarmStream(streamKey string) bool {
+	if p == nil || streamKey == "" {
+		return false
+	}
+	p.idleMu.Lock()
+	defer p.idleMu.Unlock()
+	for _, h := range p.idleList {
+		if h.lastStreamKey == streamKey {
+			return true
+		}
+	}
+	return false
+}
+
+// WarmStreamKeys returns the stream keys currently pinned on idle warm helpers
+// in this pool (most recently used first).
+func (p *Pool) WarmStreamKeys() []string {
+	if p == nil {
+		return nil
+	}
+	p.idleMu.Lock()
+	defer p.idleMu.Unlock()
+	if len(p.idleList) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(p.idleList))
+	for i := len(p.idleList) - 1; i >= 0; i-- {
+		if k := p.idleList[i].lastStreamKey; k != "" {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
 func (p *Pool) claimHelperForStreamLocked(h *warmHelper, streamKey string, exactHit bool) {
 	if streamKey != "" {
 		if exactHit {
@@ -569,19 +605,37 @@ func (p *Pool) isClosed() bool {
 // HelperSupportsJob reports whether the resident goby-media-worker supports
 // executing payload on the configured hardware matrix and optional warm helper.
 func HelperSupportsJob(payload helperwire.JobStartPayload, hw hwspec.HardwareMatrix, ready *helperwire.ReadyPayload) bool {
+	sel, needVulkanToneMap, ok := helperSupportsPipeline(payload, hw)
+	if !ok {
+		return false
+	}
+	if ready != nil {
+		return helperReadyMatchesBackends(sel, needVulkanToneMap, ready)
+	}
+	return true
+}
+
+// helperSupportsPipeline validates payload's codecs, filters, and backend matrix
+// once, reusing already-selected payload backends when present instead of
+// re-running hw.SelectBackend redundantly.
+func helperSupportsPipeline(payload helperwire.JobStartPayload, hw hwspec.HardwareMatrix) (sel hwspec.BackendSelection, needVulkanToneMap bool, ok bool) {
 	switch payload.Mode {
 	case "audio_cmaf":
 		ac := strings.ToLower(strings.TrimSpace(payload.AudioCodec))
-		return ac == "aac" || ac == "opus" || ac == "libopus"
+		return hwspec.BackendSelection{
+			Decode: hwspec.BackendSoftware,
+			Filter: hwspec.BackendSoftware,
+			Encode: hwspec.BackendSoftware,
+		}, false, ac == "aac" || ac == "opus" || ac == "libopus"
 
 	case "window_cmaf":
 		if bc := strings.TrimSpace(payload.BurnSubtitleCodec); bc != "" && !helperSupportsBitmapSubtitleCodec(bc) {
-			return false
+			return hwspec.BackendSelection{}, false, false
 		}
 		if payload.AudioCodec != "" && payload.AudioStreamIndex >= 0 {
 			ac := strings.ToLower(strings.TrimSpace(payload.AudioCodec))
 			if ac != "copy" && ac != "aac" && ac != "opus" && ac != "libopus" {
-				return false
+				return hwspec.BackendSelection{}, false, false
 			}
 		}
 
@@ -589,26 +643,34 @@ func HelperSupportsJob(payload helperwire.JobStartPayload, hw hwspec.HardwareMat
 		if vcodec == "" {
 			vcodec = "h264"
 		}
-		sel := hw.SelectBackend(hwspec.BackendRequest{
-			SourceCodec:      payload.SourceCodec,
-			SourceBitDepth:   payload.SourceBitDepth,
-			SourceHDR:        payload.SourceHDR,
-			DVProfile:        payload.DVProfile,
-			DVBLCompatID:     payload.DVBLCompatID,
-			SourceInterlaced: payload.SourceInterlaced,
-			PreserveHDR:      payload.PreserveHDR,
-			TargetCodec:      vcodec,
-			TargetBitDepth:   payload.TargetBitDepth,
-			BurnSubtitle:     payload.BurnSubtitlePath != "" || strings.TrimSpace(payload.BurnSubtitleCodec) != "",
-		})
-		if payload.DecodeBackend != "" {
-			sel.Decode = payload.DecodeBackend
-		}
-		if payload.FilterBackend != "" {
-			sel.Filter = payload.FilterBackend
-		}
-		if payload.EncodeBackend != "" {
-			sel.Encode = payload.EncodeBackend
+		if payload.DecodeBackend != "" && payload.FilterBackend != "" && payload.EncodeBackend != "" {
+			sel = hwspec.BackendSelection{
+				Decode: payload.DecodeBackend,
+				Filter: payload.FilterBackend,
+				Encode: payload.EncodeBackend,
+			}
+		} else {
+			sel = hw.SelectBackend(hwspec.BackendRequest{
+				SourceCodec:      payload.SourceCodec,
+				SourceBitDepth:   payload.SourceBitDepth,
+				SourceHDR:        payload.SourceHDR,
+				DVProfile:        payload.DVProfile,
+				DVBLCompatID:     payload.DVBLCompatID,
+				SourceInterlaced: payload.SourceInterlaced,
+				PreserveHDR:      payload.PreserveHDR,
+				TargetCodec:      vcodec,
+				TargetBitDepth:   payload.TargetBitDepth,
+				BurnSubtitle:     payload.BurnSubtitlePath != "" || strings.TrimSpace(payload.BurnSubtitleCodec) != "",
+			})
+			if payload.DecodeBackend != "" {
+				sel.Decode = payload.DecodeBackend
+			}
+			if payload.FilterBackend != "" {
+				sel.Filter = payload.FilterBackend
+			}
+			if payload.EncodeBackend != "" {
+				sel.Encode = payload.EncodeBackend
+			}
 		}
 
 		hdr := strings.ToLower(strings.TrimSpace(payload.SourceHDR))
@@ -619,45 +681,53 @@ func HelperSupportsJob(payload helperwire.JobStartPayload, hw hwspec.HardwareMat
 			vcodec != "h264" && vcodec != "avc"
 
 		if sel.Filter == hwspec.BackendVulkan && !hw.Filters.VulkanLibplacebo {
-			return false
+			return hwspec.BackendSelection{}, false, false
 		}
 		if sel.Filter == hwspec.BackendVulkan && payload.SourceInterlaced && !hw.Filters.VulkanYadif {
-			return false
+			return hwspec.BackendSelection{}, false, false
 		}
 		if isHDR && !preserveHDR {
 			if isDV && (sel.Filter != hwspec.BackendVulkan || !hw.Filters.VulkanLibplacebo) {
-				return false
+				return hwspec.BackendSelection{}, false, false
 			}
-			if sel.Filter == hwspec.BackendVulkan && ready != nil {
-				rb := normalizeHWBackend(ready.HWBackend)
-				if !ready.HWContextWarm || (rb != hwspec.BackendVAAPI && rb != hwspec.BackendVulkan && rb != hwspec.BackendCUDA && rb != hwspec.BackendQSV) {
-					return false
-				}
+			if sel.Filter == hwspec.BackendVulkan {
+				needVulkanToneMap = true
 			}
 		} else if sel.Filter == hwspec.BackendVulkan && sel.Encode != hwspec.BackendVulkan {
-			return false
+			return hwspec.BackendSelection{}, false, false
 		}
 
 		if !helperSupportsVideoCodec(vcodec, sel.Encode) {
-			return false
+			return hwspec.BackendSelection{}, false, false
 		}
-		if ready != nil {
-			if sel.Encode != "" && sel.Encode != hwspec.BackendSoftware {
-				if !ready.HWContextWarm || normalizeHWBackend(ready.HWBackend) != normalizeHWBackend(sel.Encode) {
-					return false
-				}
-			}
-			if sel.Decode != "" && sel.Decode != hwspec.BackendSoftware {
-				if !ready.HWContextWarm || normalizeHWBackend(ready.HWBackend) != normalizeHWBackend(sel.Decode) {
-					return false
-				}
-			}
-		}
-		return true
+		return sel, needVulkanToneMap, true
 
 	default:
-		return false
+		return hwspec.BackendSelection{}, false, false
 	}
+}
+
+func helperReadyMatchesBackends(sel hwspec.BackendSelection, needVulkanToneMap bool, ready *helperwire.ReadyPayload) bool {
+	if ready == nil {
+		return true
+	}
+	if needVulkanToneMap {
+		rb := normalizeHWBackend(ready.HWBackend)
+		if !ready.HWContextWarm || (rb != hwspec.BackendVAAPI && rb != hwspec.BackendVulkan && rb != hwspec.BackendCUDA && rb != hwspec.BackendQSV) {
+			return false
+		}
+	}
+	if sel.Encode != "" && sel.Encode != hwspec.BackendSoftware {
+		if !ready.HWContextWarm || normalizeHWBackend(ready.HWBackend) != normalizeHWBackend(sel.Encode) {
+			return false
+		}
+	}
+	if sel.Decode != "" && sel.Decode != hwspec.BackendSoftware {
+		if !ready.HWContextWarm || normalizeHWBackend(ready.HWBackend) != normalizeHWBackend(sel.Decode) {
+			return false
+		}
+	}
+	return true
 }
 
 func helperSupportsBitmapSubtitleCodec(codec string) bool {

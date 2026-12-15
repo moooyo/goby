@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"io"
+	"net"
 	"sync"
 	"testing"
 )
@@ -249,6 +250,141 @@ func TestArenaOpenAndWriteToAvoidsFullSegmentHeapAlloc(t *testing.T) {
 	})
 	if allocs > 10 {
 		t.Fatalf("OpenSegment+WriteTo(2MiB) allocs/op = %.1f, want <= 10 (zero full-segment heap alloc)", allocs)
+	}
+}
+
+func TestArenaWriteRangeToTCPConnAndEvictionPunchRace(t *testing.T) {
+	ctx := context.Background()
+	arena, err := NewArenaFile()
+	if err != nil {
+		t.Fatalf("NewArenaFile: %v", err)
+	}
+
+	const sliceLen = 64 << 10
+	seg0 := make([]byte, sliceLen)
+	seg1 := make([]byte, sliceLen)
+	if _, err := rand.Read(seg0); err != nil {
+		t.Fatalf("rand.Read(seg0): %v", err)
+	}
+	if _, err := rand.Read(seg1); err != nil {
+		t.Fatalf("rand.Read(seg1): %v", err)
+	}
+	if _, err := arena.File().Write(seg0); err != nil {
+		t.Fatalf("write seg0: %v", err)
+	}
+	if _, err := arena.File().Write(seg1); err != nil {
+		t.Fatalf("write seg1: %v", err)
+	}
+
+	// Verify concurrent WriteRangeTo over real TCP sockets (exercises direct
+	// offset syscall.Sendfile on Linux). Pair each dial/accept before spawning
+	// concurrent transfers so sockets are matched deterministically.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	defer ln.Close()
+
+	type tcpPair struct {
+		cli      net.Conn
+		srv      net.Conn
+		off      int64
+		expected []byte
+	}
+	pairs := make([]tcpPair, 0, 2)
+	for idx, want := range [][]byte{seg0, seg1} {
+		cli, derr := net.Dial("tcp", ln.Addr().String())
+		if derr != nil {
+			t.Fatalf("net.Dial: %v", derr)
+		}
+		srv, aerr := ln.Accept()
+		if aerr != nil {
+			_ = cli.Close()
+			t.Fatalf("Accept: %v", aerr)
+		}
+		pairs = append(pairs, tcpPair{
+			cli:      cli,
+			srv:      srv,
+			off:      int64(idx) * sliceLen,
+			expected: want,
+		})
+	}
+
+	var wg sync.WaitGroup
+	for _, p := range pairs {
+		wg.Add(1)
+		go func(tp tcpPair) {
+			defer wg.Done()
+			defer tp.cli.Close()
+
+			readDone := make(chan []byte, 1)
+			go func() {
+				got, _ := io.ReadAll(tp.cli)
+				readDone <- got
+			}()
+
+			n, werr := arena.WriteRangeTo(tp.srv, tp.off, int64(len(tp.expected)))
+			_ = tp.srv.Close()
+			if werr != nil || n != int64(len(tp.expected)) {
+				t.Errorf("WriteRangeTo(TCP, off=%d) = (%d, %v), want %d", tp.off, n, werr, len(tp.expected))
+				return
+			}
+			got := <-readDone
+			if !bytes.Equal(got, tp.expected) {
+				t.Errorf("WriteRangeTo(TCP, off=%d) payload mismatch (got %d bytes)", tp.off, len(got))
+			}
+		}(p)
+	}
+	wg.Wait()
+
+	// Evict seg0 while an active SegmentHandle reader is still open; reader must
+	// observe intact bytes and PunchHole must only run after the reader closes.
+	store, err := NewRingStore(sliceLen, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	defer store.Close()
+
+	k0 := SegmentKey{AssetID: 88, MediaRevision: 1, ProfileHash: "p1", Track: "video", Index: 0}
+	k1 := SegmentKey{AssetID: 88, MediaRevision: 1, ProfileHash: "p1", Track: "video", Index: 1}
+	if err := store.PutArenaSegment(ctx, k0, arena, 0, sliceLen); err != nil {
+		t.Fatalf("PutArenaSegment(k0): %v", err)
+	}
+	h0, err := store.OpenSegment(ctx, k0)
+	if err != nil {
+		t.Fatalf("OpenSegment(k0): %v", err)
+	}
+
+	// Evict k0 while h0 is still open.
+	if err := store.PutArenaSegment(ctx, k1, arena, sliceLen, sliceLen); err != nil {
+		t.Fatalf("PutArenaSegment(k1): %v", err)
+	}
+	if err := arena.Release(); err != nil {
+		t.Fatalf("producer Release: %v", err)
+	}
+
+	// Reader must still read exact seg0 bytes even after eviction!
+	var out0 bytes.Buffer
+	if _, err := h0.WriteTo(&out0); err != nil {
+		t.Fatalf("h0.WriteTo after eviction: %v", err)
+	}
+	if !bytes.Equal(out0.Bytes(), seg0) {
+		t.Fatal("h0 bytes corrupted by premature hole punch while reader active")
+	}
+	if err := h0.Close(); err != nil {
+		t.Fatalf("h0.Close: %v", err)
+	}
+
+	// Adjacent seg1 must remain completely intact after seg0 hole punch.
+	got1, err := store.Get(ctx, k1)
+	if err != nil {
+		t.Fatalf("Get(k1) after k0 punch: %v", err)
+	}
+	if !bytes.Equal(got1, seg1) {
+		t.Fatal("adjacent seg1 bytes corrupted by seg0 hole punch")
+	}
+	if got := arena.Refs(); got != 1 {
+		t.Fatalf("arena Refs = %d, want 1 (only k1)", got)
 	}
 }
 

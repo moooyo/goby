@@ -24,9 +24,6 @@ const (
 	// MaxPayloadBytes caps a single frame payload at 32 MiB to prevent OOM.
 	MaxPayloadBytes uint32 = 32 << 20
 
-	// ContentType is the HTTP MIME type for native /media/v1/stream passthrough.
-	ContentType = "application/vnd.goby.mediaframe.v1"
-
 	// NoSegment is the sentinel SegIndex for non-segment frames (INIT, EOS, ERROR, HEARTBEAT).
 	NoSegment uint32 = 0xFFFFFFFF
 	// NoPart is the sentinel PartIndex for non-part frames.
@@ -68,8 +65,6 @@ var (
 	ErrInvalidFrameType = errors.New("mediaframe: invalid frame type")
 	// ErrPayloadTooLarge indicates payload_len exceeds MaxPayloadBytes.
 	ErrPayloadTooLarge = errors.New("mediaframe: payload exceeds 32 MiB cap")
-	// ErrInvalidFrameBytes indicates a serialized frame buffer is truncated or length-mismatched.
-	ErrInvalidFrameBytes = errors.New("mediaframe: invalid serialized frame bytes")
 	// ErrUnexpectedArenaFrame indicates an arena-offset frame was encountered by inline ReadFrame.
 	ErrUnexpectedArenaFrame = errors.New("mediaframe: unexpected FlagArenaOffset frame in inline ReadFrame")
 )
@@ -352,42 +347,6 @@ func DecodeErrorPayload(payload []byte) (ErrorPayload, error) {
 		return ErrorPayload{}, err
 	}
 	return ep, nil
-}
-
-// EncodeFrameBytes serializes a single mediaframe.v1 frame ([32B header][payload])
-// into one contiguous byte slice suitable for embedding inside workerwire frames.
-func EncodeFrameBytes(h Header, payload []byte) ([]byte, error) {
-	if uint64(len(payload)) > uint64(MaxPayloadBytes) {
-		return nil, fmt.Errorf("%w: %d", ErrPayloadTooLarge, len(payload))
-	}
-	h.Version = Version1
-	h.PayloadLen = uint32(len(payload))
-	out := make([]byte, HeaderSize+len(payload))
-	var hdrBuf [HeaderSize]byte
-	if err := EncodeHeader(&hdrBuf, h); err != nil {
-		return nil, err
-	}
-	copy(out[:HeaderSize], hdrBuf[:])
-	copy(out[HeaderSize:], payload)
-	return out, nil
-}
-
-// DecodeFrameBytes parses a serialized [32B header][payload] frame and returns
-// the decoded Header alongside a zero-copy sub-slice of payload.
-func DecodeFrameBytes(raw []byte) (Header, []byte, error) {
-	if len(raw) < HeaderSize {
-		return Header{}, nil, fmt.Errorf("%w: len=%d < %d", ErrInvalidFrameBytes, len(raw), HeaderSize)
-	}
-	var hdrBuf [HeaderSize]byte
-	copy(hdrBuf[:], raw[:HeaderSize])
-	h, err := DecodeHeader(&hdrBuf)
-	if err != nil {
-		return Header{}, nil, err
-	}
-	if uint64(len(raw)-HeaderSize) != uint64(h.PayloadLen) {
-		return Header{}, nil, fmt.Errorf("%w: payload len=%d want %d", ErrInvalidFrameBytes, len(raw)-HeaderSize, h.PayloadLen)
-	}
-	return h, raw[HeaderSize:], nil
 }
 
 func writeAll(w io.Writer, b []byte) error {

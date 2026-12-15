@@ -169,18 +169,20 @@ type remuxStreamParams struct {
 	knownExceeds   bool
 }
 
-// serveRemuxSegmentStreaming delivers a CMAF remux segment progressively one
-// bounded moof+mdat fragment at a time without materializing the full segment
-// in memory.
-func (s *Service) serveRemuxSegmentStreaming(
-	ctx context.Context,
-	w http.ResponseWriter,
-	r *http.Request,
-	p remuxStreamParams,
-) error {
+type remuxChunkStreamFunc func(ra io.ReaderAt, policy cmaf.CoalescePolicy, emit func(chunk []byte, totalEst int64) error) error
+
+// makeRemuxStreamFn builds the single bounded streaming producer for both CMAF
+// fMP4 remux fragments (video/audio) and GBRA v1 raw-audio chunks.
+func makeRemuxStreamFn(p remuxStreamParams, rawAudio bool) remuxChunkStreamFunc {
+	if rawAudio {
+		return func(ra io.ReaderAt, policy cmaf.CoalescePolicy, emit func(chunk []byte, totalEst int64) error) error {
+			_, err := p.cached.index.StreamRawAudioSegmentWithPolicy(ra, p.audioPos, p.segSpec, policy, emit)
+			return err
+		}
+	}
 	seq := uint32(p.physicalIdx + 1)
 	budget := cmaf.DefaultFragmentBudget()
-	return s.serveRemuxChunksStreaming(ctx, w, r, p, true, func(ra io.ReaderAt, policy cmaf.CoalescePolicy, emit func(chunk []byte, totalEst int64) error) error {
+	return func(ra io.ReaderAt, policy cmaf.CoalescePolicy, emit func(chunk []byte, totalEst int64) error) error {
 		var fragEmit func([]byte, cmaf.FragmentMeta) error
 		if emit != nil {
 			fragEmit = func(frag []byte, meta cmaf.FragmentMeta) error {
@@ -194,21 +196,34 @@ func (s *Service) serveRemuxSegmentStreaming(
 			_, err = p.cached.index.StreamAudioMediaSegmentWithBudget(ra, p.audioPos, seq, p.segSpec, policy, budget, fragEmit)
 		}
 		return err
-	})
+	}
 }
 
-// serveRemuxRawAudioStreaming delivers a GBRA v1 raw-audio segment in bounded
-// chunks without materializing segments that exceed admissionLimit.
-func (s *Service) serveRemuxRawAudioStreaming(
-	ctx context.Context,
-	w http.ResponseWriter,
-	r *http.Request,
-	p remuxStreamParams,
-) error {
-	return s.serveRemuxChunksStreaming(ctx, w, r, p, false, func(ra io.ReaderAt, policy cmaf.CoalescePolicy, emit func(chunk []byte, totalEst int64) error) error {
-		_, err := p.cached.index.StreamRawAudioSegmentWithPolicy(ra, p.audioPos, p.segSpec, policy, emit)
-		return err
+func collectRemuxStreamChunks(
+	ra io.ReaderAt,
+	policy cmaf.CoalescePolicy,
+	allowSingleChunkOwnership bool,
+	streamFn remuxChunkStreamFunc,
+) ([]byte, error) {
+	var out []byte
+	err := streamFn(ra, policy, func(chunk []byte, totalEst int64) error {
+		if len(chunk) == 0 {
+			return nil
+		}
+		if allowSingleChunkOwnership && out == nil && (totalEst == 0 || totalEst == int64(len(chunk))) {
+			out = chunk
+			return nil
+		}
+		if out == nil && totalEst > 0 {
+			out = make([]byte, 0, int(totalEst))
+		}
+		out = append(out, chunk...)
+		return nil
 	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // serveRemuxChunksStreaming is the unified progressive delivery core for both
@@ -222,20 +237,8 @@ func (s *Service) serveRemuxChunksStreaming(
 	r *http.Request,
 	p remuxStreamParams,
 	allowSingleChunkOwnership bool,
-	streamFn func(ra io.ReaderAt, policy cmaf.CoalescePolicy, emit func(chunk []byte, totalEst int64) error) error,
+	streamFn remuxChunkStreamFunc,
 ) error {
-	// Serve warm hits without opening the origin when the segment may be cached
-	// (e.g., an audio track in a large MKV cluster). Segments known to exceed
-	// admissionLimit never issue a remote L2 lookup.
-	if s.segments != nil && !p.knownExceeds {
-		if handle, hitErr := segcache.OpenSegment(ctx, s.segments, p.key); hitErr == nil {
-			defer handle.Close()
-			setCMAFSegmentHeaders(w, "HIT", p.segIndex, p.segCount, p.relEndMS)
-			writeSegmentHandleResponse(w, r, p.contentType, p.cacheControl, handle)
-			return nil
-		}
-	}
-
 	backend, beErr := s.resolveBackend(ctx, p.asset)
 	if beErr != nil {
 		return beErr

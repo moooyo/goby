@@ -47,7 +47,8 @@ func (p *Pool) RunJobWithArena(
 	if p.cfg.HelperBin == "" {
 		return fmt.Errorf("%w: helper disabled", ErrHelperUnavailable)
 	}
-	if !HelperSupportsJob(payload, p.cfg.Hardware, nil) {
+	sel, needVulkanToneMap, supported := helperSupportsPipeline(payload, p.cfg.Hardware)
+	if !supported {
 		return JobError{Code: "unsupported", Message: "job unsupported by helper"}
 	}
 
@@ -77,7 +78,7 @@ func (p *Pool) RunJobWithArena(
 		true,
 		consumeOutput,
 		func(ready *helperwire.ReadyPayload) bool {
-			return HelperSupportsJob(payload, p.cfg.Hardware, ready)
+			return helperReadyMatchesBackends(sel, needVulkanToneMap, ready)
 		},
 	)
 	return err
