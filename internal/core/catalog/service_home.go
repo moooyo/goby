@@ -227,7 +227,7 @@ func (s *Service) loadHomePG(ctx context.Context, access UserAccess, limit int) 
 		res.NextUp = filterWriteThroughNextUp(res.NextUp, deltas)
 		for i := range res.Latest {
 			if d, ok := deltas[res.Latest[i].ID]; ok {
-				applyWriteThroughDelta(&res.Latest[i], d)
+				ApplyOverlayEntry(&res.Latest[i], d)
 			}
 		}
 	}
@@ -238,7 +238,7 @@ func (s *Service) overlayWriteThroughResume(
 	ctx context.Context,
 	access UserAccess,
 	items []ItemSummary,
-	deltas map[int64]writeThroughDelta,
+	deltas map[int64]PlaystateOverlayEntry,
 	limit int,
 ) []ItemSummary {
 	if len(deltas) == 0 {
@@ -248,7 +248,7 @@ func (s *Service) overlayWriteThroughResume(
 	filtered := items[:0]
 	for _, it := range items {
 		if d, ok := deltas[it.ID]; ok {
-			applyWriteThroughDelta(&it, d)
+			ApplyOverlayEntry(&it, d)
 			if it.UserState.Watched || it.UserState.PositionMS == 0 {
 				continue
 			}
@@ -269,10 +269,10 @@ func (s *Service) overlayWriteThroughResume(
 		if _, already := seen[itemID]; already {
 			continue
 		}
-		if d.state.PositionMS <= 0 || (!d.progressOnly && d.state.Watched) {
+		if d.State.PositionMS <= 0 || (!d.ProgressOnly && d.State.Watched) {
 			continue
 		}
-		if d.progressOnly {
+		if d.ProgressOnly {
 			progressOnlyIDs = append(progressOnlyIDs, itemID)
 		}
 	}
@@ -290,10 +290,10 @@ func (s *Service) overlayWriteThroughResume(
 		if _, already := seen[itemID]; already {
 			continue
 		}
-		if d.state.PositionMS <= 0 || (!d.progressOnly && d.state.Watched) {
+		if d.State.PositionMS <= 0 || (!d.ProgressOnly && d.State.Watched) {
 			continue
 		}
-		if d.progressOnly && baseStates[itemID].Watched {
+		if d.ProgressOnly && baseStates[itemID].Watched {
 			continue
 		}
 		if s.detailCache != nil {
@@ -302,7 +302,7 @@ func (s *Service) overlayWriteThroughResume(
 					if st, ok := baseStates[itemID]; ok {
 						cached.UserState = st
 					}
-					applyWriteThroughDelta(&cached, d)
+					ApplyOverlayEntry(&cached, d)
 					if cached.UserState.PositionMS > 0 && !cached.UserState.Watched {
 						items = append(items, cached)
 					}
@@ -324,7 +324,7 @@ func (s *Service) overlayWriteThroughResume(
 					if st, ok := baseStates[itemID]; ok {
 						it.UserState = st
 					}
-					applyWriteThroughDelta(&it, deltas[itemID])
+					ApplyOverlayEntry(&it, deltas[itemID])
 					if it.UserState.PositionMS > 0 && !it.UserState.Watched {
 						items = append(items, it)
 					}
@@ -339,7 +339,7 @@ func (s *Service) overlayWriteThroughResume(
 				if st, ok := baseStates[itemID]; ok {
 					it.UserState = st
 				}
-				applyWriteThroughDelta(&it, deltas[itemID])
+				ApplyOverlayEntry(&it, deltas[itemID])
 				if it.UserState.PositionMS > 0 && !it.UserState.Watched {
 					items = append(items, it)
 				}
@@ -353,14 +353,14 @@ func (s *Service) overlayWriteThroughResume(
 	return items
 }
 
-func filterWriteThroughNextUp(items []ItemSummary, deltas map[int64]writeThroughDelta) []ItemSummary {
+func filterWriteThroughNextUp(items []ItemSummary, deltas map[int64]PlaystateOverlayEntry) []ItemSummary {
 	if len(deltas) == 0 || len(items) == 0 {
 		return items
 	}
 	filtered := items[:0]
 	for _, it := range items {
 		if d, ok := deltas[it.ID]; ok {
-			applyWriteThroughDelta(&it, d)
+			ApplyOverlayEntry(&it, d)
 			if it.UserState.Watched || it.UserState.PositionMS > 0 {
 				continue
 			}
