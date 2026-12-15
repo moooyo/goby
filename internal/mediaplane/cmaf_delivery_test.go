@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/segcache"
 	"github.com/moooyo/goby/internal/platform/storage"
@@ -31,37 +30,6 @@ func (t *progressiveChunkFlushingTranscoder) EnsureSegment(_ context.Context, re
 	}
 	var out []byte
 	for _, p := range t.parts {
-		out = append(out, p...)
-	}
-	return out, nil
-}
-
-func (t *progressiveChunkFlushingTranscoder) StreamSegmentFrames(
-	_ context.Context,
-	req TranscodeRequest,
-	onFrame func(mediaframe.Header, []byte) error,
-) ([]byte, error) {
-	t.calls++
-	t.lastReq = req
-	t.reqs = append(t.reqs, req)
-	var out []byte
-	for i, p := range t.parts {
-		hdr := mediaframe.Header{
-			Version:    mediaframe.Version1,
-			Type:       mediaframe.TypePart,
-			Flags:      mediaframe.FlagIDR,
-			SegIndex:   uint32(max(req.SegmentIndex, 0)),
-			PartIndex:  uint16(i),
-			StartUS:    (req.StartMS + int64(i)*500) * 1000,
-			DurationUS: 500_000,
-			PayloadLen: uint32(len(p)),
-		}
-		if i == len(t.parts)-1 {
-			hdr.Flags |= mediaframe.FlagFinalPart
-		}
-		if err := onFrame(hdr, p); err != nil {
-			return nil, err
-		}
 		out = append(out, p...)
 	}
 	return out, nil

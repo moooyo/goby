@@ -132,7 +132,7 @@ func TestG4_E7_OwnerSeeksMidSegmentRemainingSubscriberCompletesAndTrimsLookahead
 			aChunk0 := make(chan struct{}, 1)
 			aSeg0Done := make(chan error, 1)
 			go func() {
-				_, _, serr := sched.StreamSegment(ctx, reqA, func(chunk []byte) error {
+				_, _, serr := sched.testStreamSegment(ctx, reqA, func(chunk []byte) error {
 					select {
 					case aChunk0 <- struct{}{}:
 					default:
@@ -156,7 +156,7 @@ func TestG4_E7_OwnerSeeksMidSegmentRemainingSubscriberCompletesAndTrimsLookahead
 			bDone := make(chan streamRes, 1)
 			go func() {
 				var buf bytes.Buffer
-				_, _, serr := sched.StreamSegment(ctx, reqB, func(chunk []byte) error {
+				_, _, serr := sched.testStreamSegment(ctx, reqB, func(chunk []byte) error {
 					buf.Write(chunk)
 					select {
 					case bChunk0 <- struct{}{}:
@@ -183,7 +183,7 @@ func TestG4_E7_OwnerSeeksMidSegmentRemainingSubscriberCompletesAndTrimsLookahead
 			aSeekDone := make(chan streamRes, 1)
 			go func() {
 				var buf bytes.Buffer
-				_, _, serr := sched.StreamSegment(ctx, seekReq, func(chunk []byte) error {
+				_, _, serr := sched.testStreamSegment(ctx, seekReq, func(chunk []byte) error {
 					buf.Write(chunk)
 					return nil
 				})
@@ -322,7 +322,7 @@ func TestG4_E7_OwnerReleaseSessionMidSegmentKeepsProducerAliveForSubscriber(t *t
 	aGot0 := make(chan struct{}, 1)
 	aErrCh := make(chan error, 1)
 	go func() {
-		_, _, serr := sched.StreamSegment(ctx, reqA, func([]byte) error {
+		_, _, serr := sched.testStreamSegment(ctx, reqA, func([]byte) error {
 			select {
 			case aGot0 <- struct{}{}:
 			default:
@@ -340,7 +340,7 @@ func TestG4_E7_OwnerReleaseSessionMidSegmentKeepsProducerAliveForSubscriber(t *t
 	}, 1)
 	go func() {
 		var buf bytes.Buffer
-		_, _, serr := sched.StreamSegment(ctx, reqB, func(chunk []byte) error {
+		_, _, serr := sched.testStreamSegment(ctx, reqB, func(chunk []byte) error {
 			buf.Write(chunk)
 			select {
 			case bGot0 <- struct{}{}:
@@ -455,7 +455,7 @@ func TestG4_E7_OwnerSeeksBeforeFirstWriteRemainingSubscriberCompletes(t *testing
 
 	aErrCh := make(chan error, 1)
 	go func() {
-		_, _, serr := sched.StreamSegment(ctx, reqA, func([]byte) error { return nil })
+		_, _, serr := sched.testStreamSegment(ctx, reqA, func([]byte) error { return nil })
 		aErrCh <- serr
 	}()
 	<-seg0Started
@@ -548,7 +548,7 @@ func TestG4_SubscriberOnlyDepartureAndLastDepartureLifecycle(t *testing.T) {
 		}, 1)
 		go func() {
 			var buf bytes.Buffer
-			_, _, serr := sched.StreamSegment(ctx, reqA, func(c []byte) error {
+			_, _, serr := sched.testStreamSegment(ctx, reqA, func(c []byte) error {
 				buf.Write(c)
 				select {
 				case aGot0 <- struct{}{}:
@@ -567,7 +567,7 @@ func TestG4_SubscriberOnlyDepartureAndLastDepartureLifecycle(t *testing.T) {
 		bGot0 := make(chan struct{}, 1)
 		bDone := make(chan error, 1)
 		go func() {
-			_, _, serr := sched.StreamSegment(ctxB, reqB, func([]byte) error {
+			_, _, serr := sched.testStreamSegment(ctxB, reqB, func([]byte) error {
 				select {
 				case bGot0 <- struct{}{}:
 				default:
@@ -581,7 +581,7 @@ func TestG4_SubscriberOnlyDepartureAndLastDepartureLifecycle(t *testing.T) {
 		cGot0 := make(chan struct{}, 1)
 		cDone := make(chan error, 1)
 		go func() {
-			_, _, serr := sched.StreamSegment(ctx, reqC, func([]byte) error {
+			_, _, serr := sched.testStreamSegment(ctx, reqC, func([]byte) error {
 				select {
 				case cGot0 <- struct{}{}:
 				default:
@@ -656,7 +656,7 @@ func TestG4_SubscriberOnlyDepartureAndLastDepartureLifecycle(t *testing.T) {
 
 			aGot0 := make(chan struct{}, 1)
 			go func() {
-				_, _, _ = sched.StreamSegment(ctx, reqA, func([]byte) error {
+				_, _, _ = sched.testStreamSegment(ctx, reqA, func([]byte) error {
 					select {
 					case aGot0 <- struct{}{}:
 					default:
@@ -668,7 +668,7 @@ func TestG4_SubscriberOnlyDepartureAndLastDepartureLifecycle(t *testing.T) {
 
 			bGot0 := make(chan struct{}, 1)
 			go func() {
-				_, _, _ = sched.StreamSegment(ctx, reqB, func([]byte) error {
+				_, _, _ = sched.testStreamSegment(ctx, reqB, func([]byte) error {
 					select {
 					case bGot0 <- struct{}{}:
 					default:
@@ -683,7 +683,7 @@ func TestG4_SubscriberOnlyDepartureAndLastDepartureLifecycle(t *testing.T) {
 			cGot0 := make(chan struct{}, 1)
 			cDone := make(chan error, 1)
 			go func() {
-				_, _, serr := sched.StreamSegment(ctxC, reqC, func([]byte) error {
+				_, _, serr := sched.testStreamSegment(ctxC, reqC, func([]byte) error {
 					select {
 					case cGot0 <- struct{}{}:
 					default:
@@ -907,7 +907,7 @@ func TestG4_ObserveCachedSegmentProtectsRemainingSubscriber(t *testing.T) {
 	aGot0 := make(chan struct{}, 1)
 	aDone := make(chan error, 1)
 	go func() {
-		_, _, serr := sched.StreamSegment(ctx, reqA, func([]byte) error {
+		_, _, serr := sched.testStreamSegment(ctx, reqA, func([]byte) error {
 			select {
 			case aGot0 <- struct{}{}:
 			default:
@@ -925,7 +925,7 @@ func TestG4_ObserveCachedSegmentProtectsRemainingSubscriber(t *testing.T) {
 	}, 1)
 	go func() {
 		var buf bytes.Buffer
-		_, _, serr := sched.StreamSegment(ctx, reqB, func(c []byte) error {
+		_, _, serr := sched.testStreamSegment(ctx, reqB, func(c []byte) error {
 			buf.Write(c)
 			select {
 			case bGot0 <- struct{}{}:
@@ -1018,7 +1018,7 @@ func TestG4_SlowReaderDoesNotBlockFastReaderOrHoldDetachedProducerSlot(t *testin
 	}, 1)
 	go func() {
 		var buf bytes.Buffer
-		_, _, serr := sched.StreamSegment(ctx, reqA, func(c []byte) error {
+		_, _, serr := sched.testStreamSegment(ctx, reqA, func(c []byte) error {
 			buf.Write(c)
 			select {
 			case aGot0 <- struct{}{}:
@@ -1042,7 +1042,7 @@ func TestG4_SlowReaderDoesNotBlockFastReaderOrHoldDetachedProducerSlot(t *testin
 	go func() {
 		var buf bytes.Buffer
 		first := true
-		_, _, serr := sched.StreamSegment(ctx, reqB, func(c []byte) error {
+		_, _, serr := sched.testStreamSegment(ctx, reqB, func(c []byte) error {
 			buf.Write(c)
 			if first {
 				first = false
@@ -1128,7 +1128,7 @@ func TestG4_WorkerCrashMidSegmentNoPartialCacheNoLeakedSlot(t *testing.T) {
 	aGot0 := make(chan struct{}, 1)
 	aErrCh := make(chan error, 1)
 	go func() {
-		_, _, serr := sched.StreamSegment(ctx, reqA, func([]byte) error {
+		_, _, serr := sched.testStreamSegment(ctx, reqA, func([]byte) error {
 			select {
 			case aGot0 <- struct{}{}:
 			default:
@@ -1142,7 +1142,7 @@ func TestG4_WorkerCrashMidSegmentNoPartialCacheNoLeakedSlot(t *testing.T) {
 	bGot0 := make(chan struct{}, 1)
 	bErrCh := make(chan error, 1)
 	go func() {
-		_, _, serr := sched.StreamSegment(ctx, reqB, func([]byte) error {
+		_, _, serr := sched.testStreamSegment(ctx, reqB, func([]byte) error {
 			select {
 			case bGot0 <- struct{}{}:
 			default:
@@ -1280,7 +1280,7 @@ func TestG4_PrefetchStreamProtectsCoalescedSubscriberOnOwnerStop(t *testing.T) {
 	}, 1)
 	go func() {
 		var buf bytes.Buffer
-		_, _, serr := sched.StreamSegment(ctx, reqB, func(c []byte) error {
+		_, _, serr := sched.testStreamSegment(ctx, reqB, func(c []byte) error {
 			buf.Write(c)
 			select {
 			case bGot0 <- struct{}{}:

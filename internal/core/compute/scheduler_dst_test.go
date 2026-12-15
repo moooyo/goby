@@ -375,18 +375,18 @@ func TestDSTSchedulerContinuousSeekAndSlotConservation(t *testing.T) {
 							}
 
 						case action < 8:
-							// Sequential playback advance via StreamSegmentFrames to also
+							// Sequential playback advance via StreamSegmentHandles to also
 							// verify mediaframe.Header.SegIndex integrity.
 							curSeg = (curSeg + 1) % dstTotalSegments
 							req := dstMakeRequest(sessionID, assetID, track, curSeg)
 							reqCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 							var assembled bytes.Buffer
-							_, _, ferr := sched.StreamSegmentFrames(reqCtx, req, func(hdr mediaframe.Header, payload []byte) error {
+							_, _, ferr := sched.StreamSegmentHandles(reqCtx, req, func(hdr mediaframe.Header, part *segcache.SegmentHandle) error {
 								if hdr.Type == mediaframe.TypePart && int(hdr.SegIndex) != req.SegmentIndex {
 									return fmt.Errorf("frame SegIndex=%d != requested %d", hdr.SegIndex, req.SegmentIndex)
 								}
-								assembled.Write(payload)
-								return nil
+								_, werr := part.WriteTo(&assembled)
+								return werr
 							})
 							cancel()
 							if ferr == nil {

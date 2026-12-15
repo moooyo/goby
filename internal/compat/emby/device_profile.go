@@ -13,13 +13,10 @@ import (
 type flexInt int
 
 func (fi *flexInt) UnmarshalJSON(b []byte) error {
-	s := strings.TrimSpace(string(b))
-	if s == "" || s == "null" || s == `""` {
+	s := strings.Trim(strings.TrimSpace(string(b)), `"`)
+	if s == "" || s == "null" {
 		*fi = 0
 		return nil
-	}
-	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
-		s = s[1 : len(s)-1]
 	}
 	v, err := strconv.Atoi(s)
 	if err != nil {
@@ -148,46 +145,54 @@ type codecDenials struct {
 	denyDV    bool
 }
 
+func isVideoProfileType(t string) bool {
+	return t == "" || strings.EqualFold(t, "Video")
+}
+
 // translateDeviceProfile maps the four Emby DeviceProfile fields relied on by
 // modern players (DirectPlayProfiles, MaxStreamingBitrate, CodecProfiles, and
 // SubtitleProfiles) plus HLS TranscodingProfiles into playback.ClientCapability.
 func translateDeviceProfile(dp *embyDeviceProfile, req playbackInfoRequest) playback.ClientCapability {
-	applyDirectFlags := func(cap *playback.ClientCapability) {
-		if req.EnableDirectPlay != nil {
-			v := *req.EnableDirectPlay
-			cap.AllowDirectPlay = &v
-			if !v {
-				cap.PreferCMAFHLS = true
-			}
-		}
-		if req.EnableDirectStream != nil {
-			v := *req.EnableDirectStream
-			cap.AllowDirectStream = &v
-		}
-	}
-
+	var cap playback.ClientCapability
 	if dp == nil {
-		cap := playback.ClientCapability{
+		cap = playback.ClientCapability{
 			Containers:    []string{"mp4"},
 			VideoCodecs:   []string{"h264"},
 			AudioCodecs:   []string{"aac"},
 			MaxBitrateBPS: req.MaxStreamingBitrate,
 			ClientVTT:     true,
 		}
-		applyDirectFlags(&cap)
-		return cap
+	} else {
+		clampMinPositive(&cap.MaxBitrateBPS, req.MaxStreamingBitrate)
+		clampMinPositive(&cap.MaxBitrateBPS, dp.MaxStreamingBitrate)
+		if cap.MaxBitrateBPS <= 0 {
+			cap.MaxBitrateBPS = dp.MaxStaticBitrate
+		}
+
+		videoDPCount := translateDirectPlayProfiles(&cap, dp.DirectPlayProfiles)
+		translateTranscodingProfiles(&cap, dp.TranscodingProfiles, videoDPCount)
+		translateCodecProfiles(&cap, dp.CodecProfiles)
+		translateSubtitleProfiles(&cap, dp.SubtitleProfiles)
 	}
 
-	cap := playback.ClientCapability{
-		MaxBitrateBPS: minPositiveInt64(req.MaxStreamingBitrate, dp.MaxStreamingBitrate),
+	if req.EnableDirectPlay != nil {
+		v := *req.EnableDirectPlay
+		cap.AllowDirectPlay = &v
+		if !v {
+			cap.PreferCMAFHLS = true
+		}
 	}
-	if cap.MaxBitrateBPS <= 0 {
-		cap.MaxBitrateBPS = dp.MaxStaticBitrate
+	if req.EnableDirectStream != nil {
+		v := *req.EnableDirectStream
+		cap.AllowDirectStream = &v
 	}
+	return cap
+}
 
-	var videoDPCount int
-	for _, p := range dp.DirectPlayProfiles {
-		if p.Type != "" && !strings.EqualFold(p.Type, "Video") {
+func translateDirectPlayProfiles(cap *playback.ClientCapability, profiles []embyDirectPlayProfile) int {
+	videoDPCount := 0
+	for _, p := range profiles {
+		if !isVideoProfileType(p.Type) {
 			continue
 		}
 		videoDPCount++
@@ -211,48 +216,44 @@ func translateDeviceProfile(dp *embyDeviceProfile, req playbackInfoRequest) play
 		cap.VideoCodecs = appendUnique(cap.VideoCodecs, videoCodecs...)
 		cap.AudioCodecs = appendUnique(cap.AudioCodecs, audioCodecs...)
 	}
+	return videoDPCount
+}
 
-	hasHLSTranscode := false
-	for _, tp := range dp.TranscodingProfiles {
-		if (tp.Type == "" || strings.EqualFold(tp.Type, "Video")) && strings.EqualFold(strings.TrimSpace(tp.Protocol), "hls") {
-			hasHLSTranscode = true
-			break
-		}
+func translateTranscodingProfiles(cap *playback.ClientCapability, profiles []embyTranscodingProfile, videoDPCount int) {
+	isHLS := func(tp embyTranscodingProfile) bool {
+		return strings.EqualFold(strings.TrimSpace(tp.Protocol), "hls")
 	}
-	for _, tp := range dp.TranscodingProfiles {
-		if tp.Type != "" && !strings.EqualFold(tp.Type, "Video") {
-			continue
-		}
-		if hasHLSTranscode && !strings.EqualFold(strings.TrimSpace(tp.Protocol), "hls") {
+	hasHLS := slices.ContainsFunc(profiles, func(tp embyTranscodingProfile) bool {
+		return isVideoProfileType(tp.Type) && isHLS(tp)
+	})
+	for _, tp := range profiles {
+		if !isVideoProfileType(tp.Type) || (hasHLS && !isHLS(tp)) {
 			continue
 		}
 		cap.TranscodeVideoCodecs = appendUnique(cap.TranscodeVideoCodecs, appendSplitLower(nil, tp.VideoCodec)...)
 		cap.TranscodeAudioCodecs = appendUnique(cap.TranscodeAudioCodecs, appendSplitLower(nil, tp.AudioCodec)...)
-		if ch := int(tp.MaxAudioChannels); ch > 0 && (cap.TranscodeMaxAudioChannels == 0 || ch < cap.TranscodeMaxAudioChannels) {
-			cap.TranscodeMaxAudioChannels = ch
-		}
-		if strings.EqualFold(strings.TrimSpace(tp.Protocol), "hls") && videoDPCount == 0 {
+		clampMinPositive(&cap.TranscodeMaxAudioChannels, int(tp.MaxAudioChannels))
+		if isHLS(tp) && videoDPCount == 0 {
 			cap.PreferCMAFHLS = true
 		}
 	}
+}
 
-	applyDirectFlags(&cap)
-
-	// Translate CodecProfiles (resolution, bit depth, level, profile, bitrate, HDR/DV, audio channels).
+func translateCodecProfiles(cap *playback.ClientCapability, profiles []embyCodecProfile) {
 	var globalConstraint playback.CodecConstraint
 	var globalDenials codecDenials
 	codecDenialMap := make(map[string]*codecDenials)
-	for _, cp := range dp.CodecProfiles {
+
+	for _, cp := range profiles {
 		codecs := appendSplitLower(nil, cp.Codec)
 		if len(codecs) == 0 {
 			for _, cond := range cp.Conditions {
-				applyCodecCondition(&globalConstraint, &cap, "", cond, &globalDenials)
+				applyCodecCondition(&globalConstraint, cap, "", cond, &globalDenials)
 			}
 			continue
 		}
-		cpType := strings.ToLower(strings.TrimSpace(cp.Type))
 		var target map[string]playback.CodecConstraint
-		switch cpType {
+		switch strings.ToLower(strings.TrimSpace(cp.Type)) {
 		case "", "video":
 			if cap.VideoConstraints == nil {
 				cap.VideoConstraints = make(map[string]playback.CodecConstraint)
@@ -278,37 +279,31 @@ func translateDeviceProfile(dp *embyDeviceProfile, req playbackInfoRequest) play
 				codecDenialMap[norm] = denials
 			}
 			for _, cond := range cp.Conditions {
-				applyCodecCondition(&c, &cap, norm, cond, denials)
+				applyCodecCondition(&c, cap, norm, cond, denials)
 			}
 			target[norm] = c
 		}
 	}
-	if globalConstraint.MaxWidth > 0 && (cap.MaxWidth == 0 || globalConstraint.MaxWidth < cap.MaxWidth) {
-		cap.MaxWidth = globalConstraint.MaxWidth
-	}
-	if globalConstraint.MaxHeight > 0 && (cap.MaxHeight == 0 || globalConstraint.MaxHeight < cap.MaxHeight) {
-		cap.MaxHeight = globalConstraint.MaxHeight
-	}
-	if globalConstraint.MaxAudioChannels > 0 && (cap.MaxAudioChannels == 0 || globalConstraint.MaxAudioChannels < cap.MaxAudioChannels) {
-		cap.MaxAudioChannels = globalConstraint.MaxAudioChannels
-	}
+	clampMinPositive(&cap.MaxWidth, globalConstraint.MaxWidth)
+	clampMinPositive(&cap.MaxHeight, globalConstraint.MaxHeight)
+	clampMinPositive(&cap.MaxAudioChannels, globalConstraint.MaxAudioChannels)
 	if globalConstraint.SupportsHDR && !globalDenials.denyHDR {
 		cap.SupportsHDR = true
 	}
 	if globalConstraint.SupportsDV && !globalDenials.denyDV {
 		cap.SupportsDV = true
 	}
+}
 
-	// Translate SubtitleProfiles delivery methods.
-	for _, sp := range dp.SubtitleProfiles {
+func translateSubtitleProfiles(cap *playback.ClientCapability, profiles []embySubtitleProfile) {
+	for _, sp := range profiles {
 		method := strings.ToLower(strings.TrimSpace(sp.Method))
 		if method != "external" && method != "embed" && method != "hls" {
 			continue
 		}
-		if method == "embed" && strings.TrimSpace(sp.Container) != "" && len(cap.Containers) > 0 {
-			if !containerListOverlaps(sp.Container, cap.Containers) {
-				continue
-			}
+		if method == "embed" && strings.TrimSpace(sp.Container) != "" && len(cap.Containers) > 0 &&
+			!containerListOverlaps(sp.Container, cap.Containers) {
+			continue
 		}
 		switch strings.ToLower(strings.TrimSpace(sp.Format)) {
 		case "ass", "ssa":
@@ -321,40 +316,36 @@ func translateDeviceProfile(dp *embyDeviceProfile, req playbackInfoRequest) play
 			cap.ClientVTT = true
 		}
 	}
-
-	return cap
 }
 
 func applyCodecCondition(dst *playback.CodecConstraint, cap *playback.ClientCapability, codec string, cond embyProfileCondition, denials *codecDenials) {
 	prop := strings.ToLower(strings.TrimSpace(cond.Property))
 	op := strings.ToLower(strings.TrimSpace(cond.Condition))
 	val := strings.TrimSpace(cond.Value)
+	deny10Bit := func() {
+		denials.deny10Bit = true
+		clampMinPositive(&dst.MaxBitDepth, 8)
+	}
+
 	switch prop {
 	case "width":
-		if w := parseConditionUpperBound(op, val); w > 0 && (dst.MaxWidth == 0 || w < dst.MaxWidth) {
-			dst.MaxWidth = w
-		}
+		clampMinPositive(&dst.MaxWidth, int(parseConditionUpperBound64(op, val)))
 	case "height":
-		if h := parseConditionUpperBound(op, val); h > 0 && (dst.MaxHeight == 0 || h < dst.MaxHeight) {
-			dst.MaxHeight = h
-		}
+		clampMinPositive(&dst.MaxHeight, int(parseConditionUpperBound64(op, val)))
 	case "audiochannels":
-		if ch := parseConditionUpperBound(op, val); ch > 0 && (dst.MaxAudioChannels == 0 || ch < dst.MaxAudioChannels) {
-			dst.MaxAudioChannels = ch
+		if ch := int(parseConditionUpperBound64(op, val)); ch > 0 {
+			clampMinPositive(&dst.MaxAudioChannels, ch)
 		} else if op == "notequals" {
-			for _, tok := range splitPipeOrCommaLower(val) {
-				if parsePositiveInt(tok) == 8 && (dst.MaxAudioChannels == 0 || dst.MaxAudioChannels > 6) {
-					dst.MaxAudioChannels = 6
+			for _, tok := range splitListLower(val) {
+				if parsePositiveInt(tok) == 8 {
+					clampMinPositive(&dst.MaxAudioChannels, 6)
 				}
 			}
 		}
 	case "videobitdepth":
 		if op == "notequals" {
-			if slices.Contains(splitPipeOrCommaLower(val), "10") {
-				denials.deny10Bit = true
-				if dst.MaxBitDepth == 0 || dst.MaxBitDepth > 8 {
-					dst.MaxBitDepth = 8
-				}
+			if slices.Contains(splitListLower(val), "10") {
+				deny10Bit()
 			}
 			return
 		}
@@ -362,18 +353,12 @@ func applyCodecCondition(dst *playback.CodecConstraint, cap *playback.ClientCapa
 			if bd < 10 {
 				denials.deny10Bit = true
 			}
-			if dst.MaxBitDepth == 0 || bd < dst.MaxBitDepth {
-				dst.MaxBitDepth = bd
-			}
+			clampMinPositive(&dst.MaxBitDepth, bd)
 		}
 	case "videolevel":
 		if maxW, maxH, ok := parseVideoLevelResolutionCeiling(codec, op, val); ok {
-			if maxW > 0 && (dst.MaxWidth == 0 || maxW < dst.MaxWidth) {
-				dst.MaxWidth = maxW
-			}
-			if maxH > 0 && (dst.MaxHeight == 0 || maxH < dst.MaxHeight) {
-				dst.MaxHeight = maxH
-			}
+			clampMinPositive(&dst.MaxWidth, maxW)
+			clampMinPositive(&dst.MaxHeight, maxH)
 		}
 	case "videoprofile":
 		switch op {
@@ -383,29 +368,17 @@ func applyCodecCondition(dst *playback.CodecConstraint, cap *playback.ClientCapa
 					dst.MaxBitDepth = 10
 				}
 			} else if val != "" {
-				denials.deny10Bit = true
-				if dst.MaxBitDepth == 0 || dst.MaxBitDepth > 8 {
-					dst.MaxBitDepth = 8
-				}
+				deny10Bit()
 			}
 		case "notequals":
 			if profileListAllows10Bit(val) {
-				denials.deny10Bit = true
-				if dst.MaxBitDepth == 0 || dst.MaxBitDepth > 8 {
-					dst.MaxBitDepth = 8
-				}
+				deny10Bit()
 			}
 		}
 	case "videobitrate":
-		if bps := parseConditionUpperBoundInt64(op, val); bps > 0 {
-			cap.MaxBitrateBPS = minPositiveInt64(cap.MaxBitrateBPS, bps)
-		}
+		clampMinPositive(&cap.MaxBitrateBPS, parseConditionUpperBound64(op, val))
 	case "audiobitrate":
-		if bps := parseConditionUpperBoundInt64(op, val); bps > 0 {
-			if ch := audioChannelsForBitrate(bps); ch > 0 && (dst.MaxAudioChannels == 0 || ch < dst.MaxAudioChannels) {
-				dst.MaxAudioChannels = ch
-			}
-		}
+		clampMinPositive(&dst.MaxAudioChannels, audioChannelsForBitrate(parseConditionUpperBound64(op, val)))
 	case "videorangetype":
 		applyVideoRangeCondition(&dst.SupportsHDR, &dst.SupportsDV, op, val, denials)
 	}
@@ -437,6 +410,12 @@ func applyVideoRangeCondition(supportsHDR, supportsDV *bool, op, val string, den
 	}
 }
 
+func clampMinPositive[T ~int | ~int64](dst *T, val T) {
+	if val > 0 && (*dst == 0 || val < *dst) {
+		*dst = val
+	}
+}
+
 func appendSplitLower(dst []string, raw string) []string {
 	for _, part := range strings.Split(raw, ",") {
 		if p := strings.ToLower(strings.TrimSpace(part)); p != "" {
@@ -455,16 +434,6 @@ func appendUnique(dst []string, vals ...string) []string {
 	return dst
 }
 
-func minPositiveInt64(a, b int64) int64 {
-	if a <= 0 {
-		return b
-	}
-	if b <= 0 || a < b {
-		return a
-	}
-	return b
-}
-
 func firstNonEmpty(vals ...string) string {
 	for _, v := range vals {
 		if s := strings.TrimSpace(v); s != "" {
@@ -474,28 +443,37 @@ func firstNonEmpty(vals ...string) string {
 	return ""
 }
 
-func normalizeEmbyCodec(codec string) string {
-	switch strings.ToLower(strings.TrimSpace(codec)) {
-	case "avc", "x264", "h264", "h.264":
-		return "h264"
-	case "h265", "h.265", "x265", "hevc":
-		return "hevc"
-	case "av01", "av1":
-		return "av1"
-	case "ac-3", "ac3":
-		return "ac3"
-	case "e-ac-3", "ec-3", "eac3":
-		return "eac3"
-	default:
-		return strings.ToLower(strings.TrimSpace(codec))
+func splitListLower(raw string) []string {
+	var out []string
+	for _, part := range strings.FieldsFunc(raw, func(r rune) bool { return r == ',' || r == '|' }) {
+		if s := strings.ToLower(strings.TrimSpace(part)); s != "" {
+			out = append(out, s)
+		}
 	}
+	return out
+}
+
+var embyCodecAliases = map[string]string{
+	"avc": "h264", "x264": "h264", "h264": "h264", "h.264": "h264",
+	"h265": "hevc", "h.265": "hevc", "x265": "hevc", "hevc": "hevc",
+	"av01": "av1", "av1": "av1",
+	"ac-3": "ac3", "ac3": "ac3",
+	"e-ac-3": "eac3", "ec-3": "eac3", "eac3": "eac3",
+}
+
+func normalizeEmbyCodec(codec string) string {
+	s := strings.ToLower(strings.TrimSpace(codec))
+	if norm, ok := embyCodecAliases[s]; ok {
+		return norm
+	}
+	return s
 }
 
 func containerListOverlaps(csv string, active []string) bool {
 	if len(active) == 0 {
 		return true
 	}
-	for _, c := range splitPipeOrCommaLower(csv) {
+	for _, c := range splitListLower(csv) {
 		if slices.Contains(active, c) {
 			return true
 		}
@@ -506,14 +484,8 @@ func containerListOverlaps(csv string, active []string) bool {
 	return false
 }
 
-func splitPipeOrCommaLower(raw string) []string {
-	return strings.FieldsFunc(strings.ToLower(raw), func(r rune) bool {
-		return r == '|' || r == ',' || r == ' ' || r == '\t'
-	})
-}
-
 func profileListAllows10Bit(val string) bool {
-	for _, tok := range splitPipeOrCommaLower(val) {
+	for _, tok := range splitListLower(val) {
 		if strings.Contains(tok, "10") || strings.Contains(tok, "profile 2") || tok == "main10" {
 			return true
 		}
@@ -534,7 +506,16 @@ func audioChannelsForBitrate(bps int64) int {
 	}
 }
 
-func parseVideoLevelResolutionCeiling(codec, op, val string) (maxW, maxH int, ok bool) {
+type levelCeiling struct {
+	maxLevel, width, height int
+}
+
+var (
+	h264LevelCeilings = []levelCeiling{{31, 1280, 720}, {42, 1920, 1080}, {52, 3840, 2160}}
+	hevcLevelCeilings = []levelCeiling{{123, 1920, 1080}, {156, 3840, 2160}}
+)
+
+func parseVideoLevelResolutionCeiling(codec, op, val string) (int, int, bool) {
 	if op != "lessthanequal" && op != "lessthan" && op != "equals" {
 		return 0, 0, false
 	}
@@ -545,22 +526,16 @@ func parseVideoLevelResolutionCeiling(codec, op, val string) (maxW, maxH int, ok
 	if op == "lessthan" {
 		lvl--
 	}
+	var table []levelCeiling
 	switch codec {
 	case "h264", "":
-		switch {
-		case lvl <= 31:
-			return 1280, 720, true
-		case lvl <= 42:
-			return 1920, 1080, true
-		case lvl <= 52:
-			return 3840, 2160, true
-		}
+		table = h264LevelCeilings
 	case "hevc":
-		switch {
-		case lvl <= 123:
-			return 1920, 1080, true
-		case lvl <= 156:
-			return 3840, 2160, true
+		table = hevcLevelCeilings
+	}
+	for _, c := range table {
+		if lvl <= c.maxLevel {
+			return c.width, c.height, true
 		}
 	}
 	return 0, 0, false
@@ -581,26 +556,10 @@ func parseVideoLevelInt(codec, raw string) int {
 		}
 		return int(f*10 + 0.5)
 	}
-	n, err := strconv.Atoi(s)
-	if err != nil || n <= 0 {
-		return 0
-	}
-	return n
+	return parsePositiveInt(s)
 }
 
-func parseConditionUpperBound(op, val string) int {
-	switch op {
-	case "lessthanequal", "equals":
-		return parsePositiveInt(val)
-	case "lessthan":
-		if n := parsePositiveInt(val); n > 1 {
-			return n - 1
-		}
-	}
-	return 0
-}
-
-func parseConditionUpperBoundInt64(op, val string) int64 {
+func parseConditionUpperBound64(op, val string) int64 {
 	n, err := strconv.ParseInt(strings.TrimSpace(val), 10, 64)
 	if err != nil || n <= 0 {
 		return 0
@@ -617,21 +576,12 @@ func parseConditionUpperBoundInt64(op, val string) int64 {
 }
 
 func parseConditionMaxInt(op, val string) int {
-	switch op {
-	case "lessthanequal", "equals":
-		return parsePositiveInt(val)
-	case "lessthan":
-		if n := parsePositiveInt(val); n > 1 {
-			return n - 1
-		}
-	case "equalsany":
+	if op == "equalsany" {
 		best := 0
-		for _, tok := range splitPipeOrCommaLower(val) {
-			if n := parsePositiveInt(tok); n > best {
-				best = n
-			}
+		for _, tok := range splitListLower(val) {
+			best = max(best, parsePositiveInt(tok))
 		}
 		return best
 	}
-	return 0
+	return int(parseConditionUpperBound64(op, val))
 }

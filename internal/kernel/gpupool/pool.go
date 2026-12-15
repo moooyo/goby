@@ -36,7 +36,6 @@ const (
 	maxIdleReapInterval       = 15 * time.Second
 	minIdleReapInterval       = 20 * time.Millisecond
 	inputChunkBytes           = 64 << 10
-	ctrlMsgBufferSize         = 32
 	maxStderrCaptureBytes     = 16 << 10
 )
 
@@ -126,10 +125,9 @@ type Pool struct {
 	cacheDir string
 	cacheEnv []string
 
-	idleMu       sync.Mutex
-	idleList     []*helperSlot // LRU ordered: index 0 = oldest, len-1 = most recently used
-	busyByStream map[string]*helperSlot
-	waiters      list.List // FIFO directed handoff queue of *poolSlotWaiter (protected by idleMu)
+	idleMu   sync.Mutex
+	idleList []*helperSlot // LRU ordered: index 0 = oldest, len-1 = most recently used
+	waiters  list.List     // FIFO directed handoff queue of *poolSlotWaiter (protected by idleMu)
 
 	mu                 sync.Mutex
 	started            bool
@@ -316,15 +314,10 @@ func New(cfg Config) *Pool {
 		cacheDir:     resolvedDir,
 		cacheEnv:     cacheEnv,
 		idleList:     make([]*helperSlot, 0, cfg.PoolSize),
-		busyByStream: make(map[string]*helperSlot, cfg.PoolSize),
 		allHelpers:   make(map[*warmHelper]struct{}, cfg.PoolSize),
 		poolCtx:      poolCtx,
 		poolCancel:   poolCancel,
 	}
-}
-
-func (p *Pool) maxSlots() int {
-	return p.cfg.PoolSize
 }
 
 // SetWarmupResult records shader warmup statistics reported by WarmupGPUCaches.
@@ -350,24 +343,9 @@ func (p *Pool) CacheDir() string {
 	return p.cacheDir
 }
 
-// CacheEnv returns a copy of the GPU shader cache environment overlay.
-func (p *Pool) CacheEnv() []string {
-	return append([]string(nil), p.cacheEnv...)
-}
-
-// Lane returns the lane identifier configured for this pool.
-func (p *Pool) Lane() string {
-	return p.cfg.Lane
-}
-
 // Enabled reports whether the pool has a configured helper binary.
 func (p *Pool) Enabled() bool {
 	return p.cfg.HelperBin != ""
-}
-
-// Hardware returns the hardware matrix bound to this pool.
-func (p *Pool) Hardware() hwspec.HardwareMatrix {
-	return p.cfg.Hardware
 }
 
 // Stats returns a point-in-time snapshot of warm pool utilization and counters.
@@ -382,7 +360,7 @@ func (p *Pool) Stats() Stats {
 	return Stats{
 		Enabled:         p.cfg.HelperBin != "",
 		Lane:            p.cfg.Lane,
-		PoolSize:        p.maxSlots(),
+		PoolSize:        p.cfg.PoolSize,
 		HelperProcesses: helperProcs,
 		WarmReady:       warmReady,
 		Busy:            int(p.busy.Load()),
@@ -452,7 +430,7 @@ func (p *Pool) Start(ctx context.Context) error {
 				errMu.Unlock()
 				return
 			}
-			if !p.addIdleHelper(h) {
+			if !p.addHelper(h, false) {
 				h.shutdown(p.cfg.CancelTimeout)
 				return
 			}

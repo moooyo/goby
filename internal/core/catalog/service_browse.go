@@ -10,6 +10,49 @@ import (
 	"github.com/moooyo/goby/internal/kernel/textfold"
 )
 
+// ItemKindCountRepository is an optional extension of Repository that counts
+// active items grouped by ItemKind across authorized libraries in a single query.
+type ItemKindCountRepository interface {
+	CountItemsByKind(ctx context.Context, access UserAccess, libraryIDs []int64) (map[ItemKind]int, error)
+}
+
+// CountItemsByKind returns active item counts grouped by ItemKind across all
+// libraries authorized by access. When the backing repository implements
+// ItemKindCountRepository (such as *PGRepository), it runs a single grouped
+// indexed query instead of per-library, per-kind BrowseLibrary calls.
+func (s *Service) CountItemsByKind(ctx context.Context, access UserAccess) (map[ItemKind]int, error) {
+	out := make(map[ItemKind]int)
+	if s == nil || s.repo == nil {
+		return out, nil
+	}
+	var libBuf [16]int64
+	libIDs, err := s.collectAllowedLibIDsPG(ctx, access, libBuf[:0])
+	if err != nil {
+		return nil, err
+	}
+	if len(libIDs) == 0 {
+		return out, nil
+	}
+	if cntRepo, ok := s.repo.(ItemKindCountRepository); ok {
+		counts, err := cntRepo.CountItemsByKind(ctx, access, libIDs)
+		if err != nil {
+			return nil, err
+		}
+		if counts == nil {
+			return out, nil
+		}
+		return counts, nil
+	}
+	for _, libID := range libIDs {
+		for _, kind := range []ItemKind{KindMovie, KindSeries, KindEpisode, KindAlbum, KindTrack, KindOther} {
+			if _, n, err := s.BrowseLibrary(ctx, access, libID, kind, SortBySortTitle, false, 0, 0); err == nil && n > 0 {
+				out[kind] += n
+			}
+		}
+	}
+	return out, nil
+}
+
 // BrowseLibrary returns a sorted, paginated slice of items in libraryID.
 func (s *Service) BrowseLibrary(
 	ctx context.Context,

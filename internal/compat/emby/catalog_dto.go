@@ -1,9 +1,9 @@
 package emby
 
 import (
+	"cmp"
 	"context"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 
@@ -18,6 +18,10 @@ type itemsResultDto struct {
 	Items            []baseItemDto `json:"Items"`
 	TotalRecordCount int           `json:"TotalRecordCount"`
 	StartIndex       int           `json:"StartIndex,omitempty"`
+}
+
+func emptyItemsResult() itemsResultDto {
+	return itemsResultDto{Items: []baseItemDto{}}
 }
 
 type userItemDataDto struct {
@@ -129,9 +133,6 @@ type requestedFields struct {
 
 func parseRequestedFields(raw string) requestedFields {
 	var f requestedFields
-	if strings.TrimSpace(raw) == "" {
-		return f
-	}
 	for _, part := range strings.Split(raw, ",") {
 		switch strings.ToLower(strings.TrimSpace(part)) {
 		case "overview":
@@ -164,6 +165,18 @@ func (f requestedFields) needsDetailHydration() bool {
 		f.studios || f.providerIDs || f.taglines || f.chapters || f.path
 }
 
+func (a *Adapter) toLibraryFolderDto(v catalog.LibraryView) baseItemDto {
+	return baseItemDto{
+		Name:           v.Name,
+		ServerID:       a.serverID,
+		ID:             idcodec.EncodeHex32(v.ID),
+		Type:           "CollectionFolder",
+		CollectionType: mapLibraryKindToCollectionType(v.Kind),
+		IsFolder:       true,
+		ChildCount:     v.ItemCount,
+	}
+}
+
 func (a *Adapter) projectItems(
 	ctx context.Context,
 	access catalog.UserAccess,
@@ -187,11 +200,18 @@ func (a *Adapter) projectItems(
 	for i := range items {
 		if detail, ok := details[items[i].ID]; ok {
 			out = append(out, a.toBaseItemDtoFromDetail(ctx, &detail, fields))
-			continue
+		} else {
+			out = append(out, a.toBaseItemDtoFromSummary(&items[i], fields))
 		}
-		out = append(out, a.toBaseItemDtoFromSummary(&items[i], fields))
 	}
 	return out
+}
+
+func int32PtrIfPositive(v int32) *int32 {
+	if v <= 0 {
+		return nil
+	}
+	return &v
 }
 
 func (a *Adapter) toBaseItemDtoFromSummary(it *catalog.ItemSummary, fields requestedFields) baseItemDto {
@@ -219,24 +239,17 @@ func (a *Adapter) toBaseItemDtoFromSummary(it *catalog.ItemSummary, fields reque
 	if it.SeriesID > 0 {
 		dto.SeriesID = idcodec.EncodeHex32(it.SeriesID)
 	}
-	if it.Kind == catalog.KindEpisode {
+	switch it.Kind {
+	case catalog.KindEpisode:
 		if it.ParentID > 0 {
 			dto.SeasonID = idcodec.EncodeHex32(it.ParentID)
 		}
-		if it.ItemNum > 0 {
-			v := it.ItemNum
-			dto.IndexNumber = &v
-		}
-		if it.GroupNum > 0 {
-			v := it.GroupNum
-			dto.ParentIndexNumber = &v
-		}
-	} else if it.Kind == catalog.KindSeason && it.GroupNum > 0 {
-		v := it.GroupNum
-		dto.IndexNumber = &v
-	} else if it.Kind == catalog.KindTrack && it.ItemNum > 0 {
-		v := it.ItemNum
-		dto.IndexNumber = &v
+		dto.IndexNumber = int32PtrIfPositive(it.ItemNum)
+		dto.ParentIndexNumber = int32PtrIfPositive(it.GroupNum)
+	case catalog.KindSeason:
+		dto.IndexNumber = int32PtrIfPositive(it.GroupNum)
+	case catalog.KindTrack:
+		dto.IndexNumber = int32PtrIfPositive(it.ItemNum)
 	}
 	if it.PosterBlobKey != "" {
 		dto.ImageTags = map[string]string{"Primary": shortBlobTag(it.PosterBlobKey)}
@@ -274,25 +287,20 @@ func (a *Adapter) toBaseItemDtoFromDetail(ctx context.Context, detail *catalog.I
 		dto.ProviderIDs = detail.ExternalIDs
 	}
 	if (fields.all || fields.chapters) && len(detail.Markers) > 0 {
-		var chapters []chapterDto
 		for _, m := range detail.Markers {
-			if !strings.EqualFold(strings.TrimSpace(m.Kind), "chapter") {
-				continue
+			if strings.EqualFold(strings.TrimSpace(m.Kind), "chapter") {
+				dto.Chapters = append(dto.Chapters, chapterDto{
+					StartPositionTicks: msToTicks(m.StartMS),
+					Name:               m.Title,
+				})
 			}
-			chapters = append(chapters, chapterDto{
-				StartPositionTicks: msToTicks(m.StartMS),
-				Name:               m.Title,
-			})
-		}
-		if len(chapters) > 0 {
-			dto.Chapters = chapters
 		}
 	}
+	principal, hasPrincipal := principalFromContext(ctx)
 	if (fields.all || fields.mediaSources) && len(detail.Versions) > 0 {
-		principal, _ := principalFromContext(ctx)
 		dto.MediaSources = a.buildSummaryMediaSources(detail.ID, detail.Versions, principal)
 	}
-	if principal, ok := principalFromContext(ctx); ok && principal.User.AllowDownload && !detail.Kind.IsContainer() {
+	if hasPrincipal && principal.User.AllowDownload && !detail.Kind.IsContainer() {
 		dto.CanDownload = true
 	}
 	if (fields.all || fields.path) && len(detail.Versions) > 0 && len(detail.Versions[0].Assets) > 0 {
@@ -324,26 +332,21 @@ func toUserItemDataDto(itemID int64, isContainer bool, st catalog.UserItemSummar
 func buildStudioDtos(detail *catalog.ItemDetail) []nameIDDto {
 	var out []nameIDDto
 	seen := make(map[string]struct{})
+	add := func(name, id string) {
+		key := strings.ToLower(name)
+		if _, dup := seen[key]; dup {
+			return
+		}
+		seen[key] = struct{}{}
+		out = append(out, nameIDDto{Name: name, ID: id})
+	}
 	for _, ent := range detail.Entities {
 		if strings.EqualFold(ent.Kind, "studio") || strings.EqualFold(ent.Kind, "network") {
-			key := strings.ToLower(ent.Name)
-			if _, ok := seen[key]; ok {
-				continue
-			}
-			seen[key] = struct{}{}
-			out = append(out, nameIDDto{
-				Name: ent.Name,
-				ID:   idcodec.EncodeHex32(ent.EntityID),
-			})
+			add(ent.Name, idcodec.EncodeHex32(ent.EntityID))
 		}
 	}
 	for _, name := range detail.Studios {
-		key := strings.ToLower(name)
-		if _, ok := seen[key]; ok {
-			continue
-		}
-		seen[key] = struct{}{}
-		out = append(out, nameIDDto{Name: name})
+		add(name, "")
 	}
 	return out
 }
@@ -354,15 +357,11 @@ func buildPeopleDtos(entities []catalog.EntityCredit) []personDto {
 		if !strings.EqualFold(ent.Kind, "person") {
 			continue
 		}
-		roleType := ent.Role
-		if roleType == "" {
-			roleType = "Actor"
-		}
 		p := personDto{
 			Name: ent.Name,
 			ID:   idcodec.EncodeHex32(ent.EntityID),
 			Role: ent.CharacterName,
-			Type: roleType,
+			Type: firstNonEmpty(ent.Role, "Actor"),
 		}
 		if ent.ImageBlobKey != "" {
 			p.PrimaryImageTag = shortBlobTag(ent.ImageBlobKey)
@@ -379,7 +378,7 @@ func (a *Adapter) buildSummaryMediaSources(itemID int64, versions []catalog.Medi
 	}
 	for _, v := range versions {
 		for _, asset := range v.Assets {
-			ms := mediaSourceDto{
+			out = append(out, mediaSourceDto{
 				Protocol:             "File",
 				ID:                   idcodec.EncodeHex32(asset.ID),
 				Path:                 asset.RelPath,
@@ -393,8 +392,7 @@ func (a *Adapter) buildSummaryMediaSources(itemID int64, versions []catalog.Medi
 				SupportsDirectStream: true,
 				SupportsTranscoding:  principal.User.AllowTranscode,
 				MediaStreams:         buildEmbyMediaStreams(itemID, asset.ID, asset.Container, asset.Streams, nil, nil, signBlob),
-			}
-			out = append(out, ms)
+			})
 		}
 	}
 	return out
@@ -402,23 +400,20 @@ func (a *Adapter) buildSummaryMediaSources(itemID int64, versions []catalog.Medi
 
 // --- Mapping & Filtering Helpers ---
 
+var itemKindToEmbyType = map[catalog.ItemKind]string{
+	catalog.KindMovie:   "Movie",
+	catalog.KindSeries:  "Series",
+	catalog.KindSeason:  "Season",
+	catalog.KindEpisode: "Episode",
+	catalog.KindAlbum:   "MusicAlbum",
+	catalog.KindTrack:   "Audio",
+}
+
 func mapItemKindToEmbyType(kind catalog.ItemKind) string {
-	switch kind {
-	case catalog.KindMovie:
-		return "Movie"
-	case catalog.KindSeries:
-		return "Series"
-	case catalog.KindSeason:
-		return "Season"
-	case catalog.KindEpisode:
-		return "Episode"
-	case catalog.KindAlbum:
-		return "MusicAlbum"
-	case catalog.KindTrack:
-		return "Audio"
-	default:
-		return "Video"
+	if t, ok := itemKindToEmbyType[kind]; ok {
+		return t
 	}
+	return "Video"
 }
 
 func mapItemKindToMediaType(kind catalog.ItemKind) string {
@@ -432,17 +427,14 @@ func mapItemKindToMediaType(kind catalog.ItemKind) string {
 	}
 }
 
+var libraryKindToCollectionType = map[catalog.LibraryKind]string{
+	catalog.LibraryKindMovie: "movies",
+	catalog.LibraryKindTV:    "tvshows",
+	catalog.LibraryKindMusic: "music",
+}
+
 func mapLibraryKindToCollectionType(kind catalog.LibraryKind) string {
-	switch kind {
-	case catalog.LibraryKindMovie:
-		return "movies"
-	case catalog.LibraryKindTV:
-		return "tvshows"
-	case catalog.LibraryKindMusic:
-		return "music"
-	default:
-		return ""
-	}
+	return libraryKindToCollectionType[kind]
 }
 
 func (a *Adapter) isAccessibleLibrary(ctx context.Context, access catalog.UserAccess, id int64) bool {
@@ -453,28 +445,19 @@ func (a *Adapter) isAccessibleLibrary(ctx context.Context, access catalog.UserAc
 	if err != nil {
 		return false
 	}
-	for _, v := range views {
-		if v.ID == id {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(views, func(v catalog.LibraryView) bool { return v.ID == id })
 }
 
 // requestsOnlyContainerChildren reports whether IncludeItemTypes explicitly and
 // exclusively asks for hierarchical container child types (Season, Episode, Audio/Track)
 // rather than top-level library entries (Movie, Series, BoxSet, MusicAlbum, etc.).
 func requestsOnlyContainerChildren(rawIncludeTypes string, kinds []catalog.ItemKind) bool {
-	rawIncludeTypes = strings.TrimSpace(rawIncludeTypes)
-	if rawIncludeTypes == "" || len(kinds) == 0 {
+	if strings.TrimSpace(rawIncludeTypes) == "" || len(kinds) == 0 {
 		return false
 	}
 	for _, part := range strings.Split(rawIncludeTypes, ",") {
 		p := strings.ToLower(strings.TrimSpace(part))
-		if p == "" {
-			continue
-		}
-		if p != "season" && p != "episode" && p != "audio" && p != "track" {
+		if p != "" && p != "season" && p != "episode" && p != "audio" && p != "track" {
 			return false
 		}
 	}
@@ -486,36 +469,38 @@ func requestsOnlyContainerChildren(rawIncludeTypes string, kinds []catalog.ItemK
 	return true
 }
 
+var embyIncludeItemTypes = map[string]catalog.ItemKind{
+	"movie":      catalog.KindMovie,
+	"series":     catalog.KindSeries,
+	"season":     catalog.KindSeason,
+	"episode":    catalog.KindEpisode,
+	"musicalbum": catalog.KindAlbum,
+	"album":      catalog.KindAlbum,
+	"audio":      catalog.KindTrack,
+	"track":      catalog.KindTrack,
+	"video":      catalog.KindOther,
+}
+
 func parseIncludeItemTypes(raw string) []catalog.ItemKind {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return nil
-	}
 	var kinds []catalog.ItemKind
 	for _, part := range strings.Split(raw, ",") {
-		switch strings.ToLower(strings.TrimSpace(part)) {
-		case "movie":
-			kinds = append(kinds, catalog.KindMovie)
-		case "series":
-			kinds = append(kinds, catalog.KindSeries)
-		case "season":
-			kinds = append(kinds, catalog.KindSeason)
-		case "episode":
-			kinds = append(kinds, catalog.KindEpisode)
-		case "musicalbum", "album":
-			kinds = append(kinds, catalog.KindAlbum)
-		case "audio", "track":
-			kinds = append(kinds, catalog.KindTrack)
-		case "video":
-			kinds = append(kinds, catalog.KindOther)
+		if k, ok := embyIncludeItemTypes[strings.ToLower(strings.TrimSpace(part))]; ok {
+			kinds = append(kinds, k)
 		}
 	}
 	return kinds
 }
 
+func singleItemKind(kinds []catalog.ItemKind) catalog.ItemKind {
+	if len(kinds) == 1 {
+		return kinds[0]
+	}
+	return ""
+}
+
 func parseSortField(raw string) catalog.SortField {
-	first := strings.TrimSpace(strings.Split(raw, ",")[0])
-	switch strings.ToLower(first) {
+	first, _, _ := strings.Cut(raw, ",")
+	switch strings.ToLower(strings.TrimSpace(first)) {
 	case "datecreated", "dateadded":
 		return catalog.SortByAddedAt
 	case "premieredate", "productionyear", "releasedate":
@@ -544,52 +529,33 @@ func filterSummaries(items []catalog.ItemSummary, libraryID int64, kinds []catal
 	return out
 }
 
-func slicePage(items []catalog.ItemSummary, start, limit int) []catalog.ItemSummary {
+func slicePage[T any](items []T, start, limit int) []T {
 	if start >= len(items) {
 		return nil
 	}
-	end := start + limit
-	if end > len(items) {
-		end = len(items)
-	}
-	return items[start:end]
+	return items[start:min(start+limit, len(items))]
 }
 
 func sortItemSummaries(items []catalog.ItemSummary, sortBy catalog.SortField, desc bool) {
-	sort.Slice(items, func(i, j int) bool {
-		a, b := items[i], items[j]
-		var less bool
+	slices.SortFunc(items, func(a, b catalog.ItemSummary) int {
+		var c int
 		switch sortBy {
 		case catalog.SortByAddedAt:
-			if a.AddedAtUnix != b.AddedAtUnix {
-				less = a.AddedAtUnix < b.AddedAtUnix
-			} else {
-				less = a.ID < b.ID
-			}
+			c = cmp.Compare(a.AddedAtUnix, b.AddedAtUnix)
 		case catalog.SortByPremiereDate:
-			if a.PremiereDate != b.PremiereDate {
-				less = a.PremiereDate < b.PremiereDate
-			} else {
-				less = a.ID < b.ID
-			}
+			c = cmp.Compare(a.PremiereDate, b.PremiereDate)
 		case catalog.SortByCommunityRating:
-			if a.CommunityRating != b.CommunityRating {
-				less = a.CommunityRating < b.CommunityRating
-			} else {
-				less = a.ID < b.ID
-			}
+			c = cmp.Compare(a.CommunityRating, b.CommunityRating)
 		default:
-			la, lb := strings.ToLower(a.SortTitle), strings.ToLower(b.SortTitle)
-			if la != lb {
-				less = la < lb
-			} else {
-				less = a.ID < b.ID
-			}
+			c = cmp.Compare(strings.ToLower(a.SortTitle), strings.ToLower(b.SortTitle))
+		}
+		if c == 0 {
+			c = cmp.Compare(a.ID, b.ID)
 		}
 		if desc {
-			return !less
+			return -c
 		}
-		return less
+		return c
 	})
 }
 
@@ -602,9 +568,6 @@ func shortBlobTag(blobKey string) string {
 
 func formatPremiereDate(raw string) string {
 	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return ""
-	}
 	if len(raw) == 10 && strings.Count(raw, "-") == 2 {
 		return raw + "T00:00:00.0000000Z"
 	}

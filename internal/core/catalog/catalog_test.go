@@ -1956,3 +1956,128 @@ func TestSingleNodeSearchSyncerQueueSweepAndRebuild(t *testing.T) {
 		t.Fatalf("FlushDirty needsSweep did not pick up item 4: upserted=%v", eng.upsertedIDs)
 	}
 }
+
+type countingKindRepo struct {
+	libs        []LibraryView
+	countsByLib map[int64]map[ItemKind]int
+	countCalls  atomic.Int64
+	browseCalls atomic.Int64
+	lastLibIDs  []int64
+}
+
+func (r *countingKindRepo) ListLibraries(context.Context) ([]LibraryView, error) {
+	return r.libs, nil
+}
+
+func (r *countingKindRepo) GetItemDetail(context.Context, int64) (*ItemDetail, error) {
+	return nil, ErrNotFound
+}
+
+func (r *countingKindRepo) CountItemsByKind(_ context.Context, _ UserAccess, libraryIDs []int64) (map[ItemKind]int, error) {
+	r.countCalls.Add(1)
+	r.lastLibIDs = slices.Clone(libraryIDs)
+	out := make(map[ItemKind]int)
+	for _, id := range libraryIDs {
+		for k, n := range r.countsByLib[id] {
+			out[k] += n
+		}
+	}
+	return out, nil
+}
+
+func (r *countingKindRepo) QueryLongTail(context.Context, UserAccess, LongTailFilter) ([]ItemSummary, int, error) {
+	r.browseCalls.Add(1)
+	return nil, 0, nil
+}
+
+func (r *countingKindRepo) QueryLibraryFallback(context.Context, UserAccess, int64, ItemKind, SortField, bool, int, int) ([]ItemSummary, int, error) {
+	r.browseCalls.Add(1)
+	return nil, 0, nil
+}
+
+func TestBuildCountItemsByKindQuery(t *testing.T) {
+	q, args := buildCountItemsByKindQuery(UserAccess{AllLibraries: true}, []int64{1, 2})
+	want := "SELECT ci.kind, COUNT(*)::int FROM catalog_items ci WHERE ci.library_id = ANY($1::bigint[]) AND ci.deleted_at IS NULL GROUP BY ci.kind"
+	if q != want {
+		t.Fatalf("unfiltered SQL =\n%s\nwant:\n%s", q, want)
+	}
+	if len(args) != 1 {
+		t.Fatalf("unfiltered args len = %d, want 1", len(args))
+	}
+
+	maxRating := int16(13)
+	q2, args2 := buildCountItemsByKindQuery(UserAccess{
+		AllLibraries:      true,
+		MaxParentalRating: &maxRating,
+		BlockedTags:       []string{"NSFW"},
+	}, []int64{1})
+	if !strings.Contains(q2, "LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id") ||
+		!strings.Contains(q2, "ci.parental_rating <= $2") ||
+		!strings.Contains(q2, "(cm.tags IS NULL OR NOT (cm.tags && $3::text[]))") {
+		t.Fatalf("filtered SQL missing expected RBAC predicates:\n%s", q2)
+	}
+	if len(args2) != 3 {
+		t.Fatalf("filtered args len = %d, want 3", len(args2))
+	}
+}
+
+func TestServiceCountItemsByKindSingleQueryAndFallback(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Repository implementing ItemKindCountRepository executes in 1 query with 0 BrowseLibrary calls.
+	repo := &countingKindRepo{
+		libs: []LibraryView{
+			{ID: 1, Name: "Movies", Kind: LibraryKindMovie},
+			{ID: 2, Name: "TV", Kind: LibraryKindTV},
+			{ID: 3, Name: "Music", Kind: LibraryKindMusic},
+		},
+		countsByLib: map[int64]map[ItemKind]int{
+			1: {KindMovie: 7},
+			2: {KindSeries: 2, KindSeason: 4, KindEpisode: 30},
+			3: {KindAlbum: 5, KindTrack: 48},
+		},
+	}
+	svc := NewService(nil, repo)
+
+	allCounts, err := svc.CountItemsByKind(ctx, UserAccess{UserID: 1, AllLibraries: true})
+	if err != nil {
+		t.Fatalf("CountItemsByKind(all): %v", err)
+	}
+	if repo.countCalls.Load() != 1 || repo.browseCalls.Load() != 0 {
+		t.Fatalf("expected 1 count call and 0 browse calls, got count=%d browse=%d", repo.countCalls.Load(), repo.browseCalls.Load())
+	}
+	if allCounts[KindMovie] != 7 || allCounts[KindSeries] != 2 || allCounts[KindEpisode] != 30 || allCounts[KindAlbum] != 5 || allCounts[KindTrack] != 48 {
+		t.Fatalf("unexpected allCounts: %+v", allCounts)
+	}
+
+	// Restricted user only passes authorized library IDs.
+	subCounts, err := svc.CountItemsByKind(ctx, UserAccess{UserID: 2, AllowedLibraries: map[int64]struct{}{1: {}, 3: {}}})
+	if err != nil {
+		t.Fatalf("CountItemsByKind(restricted): %v", err)
+	}
+	if repo.countCalls.Load() != 2 || !slices.Equal(repo.lastLibIDs, []int64{1, 3}) {
+		t.Fatalf("expected 2nd count call with libs [1 3], got calls=%d libs=%v", repo.countCalls.Load(), repo.lastLibIDs)
+	}
+	if subCounts[KindMovie] != 7 || subCounts[KindSeries] != 0 || subCounts[KindAlbum] != 5 || subCounts[KindTrack] != 48 {
+		t.Fatalf("unexpected subCounts: %+v", subCounts)
+	}
+
+	// 2. Fallback path when repository does not implement ItemKindCountRepository.
+	mem := newMemRepo()
+	mem.setLibrary(LibraryView{ID: 10, Name: "Movies", Kind: LibraryKindMovie}, []ItemSummary{
+		{ID: 1, LibraryID: 10, Kind: KindMovie, Title: "A", SortTitle: "a"},
+		{ID: 2, LibraryID: 10, Kind: KindMovie, Title: "B", SortTitle: "b"},
+	})
+	mem.setLibrary(LibraryView{ID: 20, Name: "Music", Kind: LibraryKindMusic}, []ItemSummary{
+		{ID: 3, LibraryID: 20, Kind: KindAlbum, Title: "Al", SortTitle: "al"},
+		{ID: 4, LibraryID: 20, Kind: KindTrack, Title: "Tr", SortTitle: "tr"},
+	})
+	fbSvc := NewService(nil, mem)
+	fbCounts, err := fbSvc.CountItemsByKind(ctx, UserAccess{UserID: 1, AllLibraries: true})
+	if err != nil {
+		t.Fatalf("CountItemsByKind(fallback): %v", err)
+	}
+	if fbCounts[KindMovie] != 2 || fbCounts[KindAlbum] != 1 || fbCounts[KindTrack] != 1 {
+		t.Fatalf("unexpected fallback counts: %+v", fbCounts)
+	}
+}
