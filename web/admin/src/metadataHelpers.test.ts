@@ -6,7 +6,10 @@ import {
   formatConfidencePercent,
   formatExternalIds,
   listToCsv,
+  METADATA_WORKSPACE_TABS,
   parsePositiveIdList,
+  shouldAutoSearchCatalog,
+  stepSearchSelectionIndex,
 } from './pages/metadata/metadataHelpers.ts';
 
 test('parsePositiveIdList deduplicates positive IDs and rejects invalid tokens', () => {
@@ -97,4 +100,34 @@ test('describeMediaVersion formats HDR/DV streams, audio channels, bitrate, and 
   });
   assert.equal(empty.summary, 'No probed media asset');
   assert.equal(empty.filePath, '—');
+});
+
+test('shouldAutoSearchCatalog requires at least 2 trimmed characters', () => {
+  assert.equal(shouldAutoSearchCatalog(''), false);
+  assert.equal(shouldAutoSearchCatalog('   '), false);
+  assert.equal(shouldAutoSearchCatalog(' d '), false);
+  assert.equal(shouldAutoSearchCatalog('du'), true);
+  assert.equal(shouldAutoSearchCatalog('  dune  '), true);
+});
+
+test('stepSearchSelectionIndex cycles cleanly with ArrowDown/ArrowUp and handles empty results', () => {
+  assert.equal(stepSearchSelectionIndex(-1, 0, 'next'), -1);
+  assert.equal(stepSearchSelectionIndex(0, 0, 'prev'), -1);
+
+  assert.equal(stepSearchSelectionIndex(-1, 3, 'next'), 0);
+  assert.equal(stepSearchSelectionIndex(0, 3, 'next'), 1);
+  assert.equal(stepSearchSelectionIndex(1, 3, 'next'), 2);
+  assert.equal(stepSearchSelectionIndex(2, 3, 'next'), 0);
+
+  assert.equal(stepSearchSelectionIndex(-1, 3, 'prev'), 2);
+  assert.equal(stepSearchSelectionIndex(2, 3, 'prev'), 1);
+  assert.equal(stepSearchSelectionIndex(1, 3, 'prev'), 0);
+  assert.equal(stepSearchSelectionIndex(0, 3, 'prev'), 2);
+});
+
+test('METADATA_WORKSPACE_TABS defines all 4 workspace tabs in order', () => {
+  assert.deepEqual(
+    METADATA_WORKSPACE_TABS.map((t) => t.id),
+    ['details', 'match', 'versions', 'codec'],
+  );
 });

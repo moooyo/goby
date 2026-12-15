@@ -1,9 +1,14 @@
+import { useEffect, useRef } from 'react';
 import type { MediaDiagnosticEntry } from '../../api/adminClient';
-import { formatIssueLabel } from './diagnosticsHelpers';
+import { collectSelectableItemIds, formatIssueLabel } from './diagnosticsHelpers';
 
 export interface DiagnosticsMetadataTableProps {
   items: MediaDiagnosticEntry[];
   busyActionKeys: ReadonlySet<string>;
+  selectedItemIds: ReadonlySet<number>;
+  batchBusy: boolean;
+  onToggleSelectItem: (itemId: number) => void;
+  onToggleSelectPage: () => void;
   onOpenMetadata: (itemId: number) => void;
   onAutoScrape: (entry: MediaDiagnosticEntry) => void;
   onReimportSidecars: (entry: MediaDiagnosticEntry) => void;
@@ -12,14 +17,41 @@ export interface DiagnosticsMetadataTableProps {
 export function DiagnosticsMetadataTable({
   items,
   busyActionKeys,
+  selectedItemIds,
+  batchBusy,
+  onToggleSelectItem,
+  onToggleSelectPage,
   onOpenMetadata,
   onAutoScrape,
   onReimportSidecars,
 }: DiagnosticsMetadataTableProps) {
+  const headerCheckboxRef = useRef<HTMLInputElement | null>(null);
+  const selectableIds = collectSelectableItemIds(items);
+  const selectedOnPageCount = selectableIds.filter((id) => selectedItemIds.has(id)).length;
+  const allSelected = selectableIds.length > 0 && selectedOnPageCount === selectableIds.length;
+  const someSelected = selectedOnPageCount > 0 && !allSelected;
+
+  useEffect(() => {
+    if (headerCheckboxRef.current) {
+      headerCheckboxRef.current.indeterminate = someSelected;
+    }
+  }, [someSelected]);
+
   return (
     <table className="data-table">
       <thead>
         <tr>
+          <th style={{ width: 36 }}>
+            <input
+              ref={headerCheckboxRef}
+              type="checkbox"
+              aria-label="Select page"
+              title="Select page"
+              checked={allSelected}
+              disabled={selectableIds.length === 0 || batchBusy}
+              onChange={onToggleSelectPage}
+            />
+          </th>
           <th>Title</th>
           <th>Path</th>
           <th>Metadata Signals</th>
@@ -29,10 +61,26 @@ export function DiagnosticsMetadataTable({
       <tbody>
         {items.map((entry, idx) => {
           const rowKey = `meta-${entry.item_id ?? idx}-${entry.asset_id ?? idx}`;
+          const itemId = entry.item_id;
+          const canSelect = itemId !== undefined && itemId > 0;
+          const isSelected = canSelect && selectedItemIds.has(itemId);
           const scrapeBusy = busyActionKeys.has(`rescrape:${entry.item_id}`);
           const sidecarBusy = busyActionKeys.has(`sidecar:${entry.item_id}`);
           return (
-            <tr key={rowKey}>
+            <tr key={rowKey} className={isSelected ? 'is-selected' : undefined}>
+              <td>
+                <input
+                  type="checkbox"
+                  aria-label={`Select ${entry.title || `item #${entry.item_id ?? '?'}`}`}
+                  checked={isSelected}
+                  disabled={!canSelect || batchBusy}
+                  onChange={() => {
+                    if (canSelect) {
+                      onToggleSelectItem(itemId);
+                    }
+                  }}
+                />
+              </td>
               <td>
                 <div className="diag-title-cell">
                   <div className="diag-title-main">
@@ -85,7 +133,7 @@ export function DiagnosticsMetadataTable({
                   <button
                     type="button"
                     className="btn btn-ghost btn-sm"
-                    disabled={!entry.item_id || entry.item_id <= 0 || scrapeBusy}
+                    disabled={!entry.item_id || entry.item_id <= 0 || scrapeBusy || batchBusy}
                     onClick={() => onAutoScrape(entry)}
                   >
                     {scrapeBusy ? 'Queuing...' : 'Auto-Scrape'}
@@ -94,7 +142,9 @@ export function DiagnosticsMetadataTable({
                     type="button"
                     className="btn btn-ghost btn-sm"
                     title="Re-read local .nfo and artwork sidecars from media storage"
-                    disabled={!entry.item_id || entry.item_id <= 0 || !entry.rel_path || sidecarBusy}
+                    disabled={
+                      !entry.item_id || entry.item_id <= 0 || !entry.rel_path || sidecarBusy
+                    }
                     onClick={() => onReimportSidecars(entry)}
                   >
                     {sidecarBusy ? 'Queuing...' : 'Read Sidecars'}

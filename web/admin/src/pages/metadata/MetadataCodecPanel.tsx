@@ -9,7 +9,6 @@ export interface MetadataCodecPanelProps {
   loadedDoc: MetadataDocument;
   onMetadataUpdated: (doc: MetadataDocument, message: string) => void;
   onError: (message: string | null, toast?: boolean) => void;
-  onNotice: (message: string | null, toast?: boolean) => void;
   onUnauthorized: () => void;
 }
 
@@ -18,7 +17,6 @@ export function MetadataCodecPanel({
   loadedDoc,
   onMetadataUpdated,
   onError,
-  onNotice,
   onUnauthorized,
 }: MetadataCodecPanelProps) {
   const [importFormat, setImportFormat] = useState<MetadataFormat>('emby_nfo');
@@ -34,7 +32,6 @@ export function MetadataCodecPanel({
     }
     setImporting(true);
     onError(null);
-    onNotice(null);
     try {
       const updated = await client.importItemMetadata(itemId, importFormat, importPayload);
       onMetadataUpdated(
