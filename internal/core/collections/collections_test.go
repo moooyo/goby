@@ -7,11 +7,17 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/core/collections"
+	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 )
 
 func TestServiceCRUDAndItemOrdering(t *testing.T) {
 	ctx := context.Background()
-	svc := collections.NewService(collections.NewMemoryRepository())
+	pool := pgtest.Open(t)
+	pgtest.SeedUser(t, pool, 10, "alice", "user")
+	for _, id := range []int64{101, 102, 103, 104, 105} {
+		pgtest.SeedItem(t, pool, id, 1, "movie", "")
+	}
+	svc := collections.NewService(collections.NewPGRepository(pool))
 
 	baseTime := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	tick := 0
@@ -103,7 +109,15 @@ func TestServiceCRUDAndItemOrdering(t *testing.T) {
 
 func TestServiceACLEnforcement(t *testing.T) {
 	ctx := context.Background()
-	svc := collections.NewService(collections.NewMemoryRepository())
+	pool := pgtest.Open(t)
+	pgtest.SeedUser(t, pool, 1, "owner", "user")
+	pgtest.SeedUser(t, pool, 2, "bob", "user")
+	pgtest.SeedUser(t, pool, 3, "charlie", "user")
+	pgtest.SeedUser(t, pool, 99, "admin", "admin")
+	for _, id := range []int64{10, 20, 25, 30, 31, 99} {
+		pgtest.SeedItem(t, pool, id, 1, "movie", "")
+	}
+	svc := collections.NewService(collections.NewPGRepository(pool))
 
 	owner := collections.Actor{UserID: 1}
 	bob := collections.Actor{UserID: 2}
@@ -239,7 +253,9 @@ func TestServiceACLEnforcement(t *testing.T) {
 
 func TestServiceListFilteringAndValidation(t *testing.T) {
 	ctx := context.Background()
-	svc := collections.NewService(collections.NewMemoryRepository())
+	pool := pgtest.Open(t)
+	pgtest.SeedUser(t, pool, 5, "u5", "user")
+	svc := collections.NewService(collections.NewPGRepository(pool))
 	u := collections.Actor{UserID: 5}
 
 	// Validation errors.

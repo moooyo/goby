@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/core/catalog"
-	"github.com/moooyo/goby/internal/core/catalog/catalogtest"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/kernel/idcodec"
 	"github.com/moooyo/goby/internal/kernel/ticket"
@@ -106,8 +105,8 @@ func TestEmbyPlaybackInfoDirectRangeIsStatelessAndSubtitleSkipsUserState(t *test
 		assetID int64 = 5001
 	)
 	movie := catalog.ItemSummary{ID: itemID, LibraryID: 3, Kind: catalog.KindMovie, Title: "Dune", SortTitle: "Dune"}
-	baseRepo := &testCatalogRepo{
-		shards: map[int64]catalogtest.LibraryData{
+	baseRepo := (&testCatalogRepo{
+		shards: map[int64]testLibraryData{
 			3: {
 				Library: catalog.LibraryView{ID: 3, Name: "Movies", Kind: catalog.LibraryKindMovie, ItemCount: 1},
 				Items:   []catalog.ItemSummary{movie},
@@ -139,7 +138,7 @@ func TestEmbyPlaybackInfoDirectRangeIsStatelessAndSubtitleSkipsUserState(t *test
 				}},
 			},
 		},
-	}
+	}).initPG(t)
 	catRepo := &countingStateCatalogRepo{testCatalogRepo: baseRepo}
 	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
 	if err := catSvc.RefreshAll(ctx); err != nil {

@@ -2,6 +2,7 @@ package collections
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 )
@@ -28,16 +29,19 @@ type Service struct {
 	now  func() time.Time
 }
 
-// NewService constructs a Service backed by repo. When repo is nil, an
-// in-memory repository is used.
+// NewService constructs a Service backed by repo.
 func NewService(repo Repository) *Service {
-	if repo == nil {
-		repo = NewMemoryRepository()
-	}
 	return &Service{
 		repo: repo,
 		now:  func() time.Time { return time.Now().UTC() },
 	}
+}
+
+func (s *Service) ensureRepo() error {
+	if s == nil || s.repo == nil {
+		return errors.New("collections: nil repository")
+	}
+	return nil
 }
 
 // SetClock overrides the clock used for timestamps (intended for deterministic tests).
@@ -49,6 +53,9 @@ func (s *Service) SetClock(fn func() time.Time) {
 
 // Create validates input and creates a new boxset or playlist owned by actor.
 func (s *Service) Create(ctx context.Context, actor Actor, input CreateInput) (Collection, error) {
+	if err := s.ensureRepo(); err != nil {
+		return Collection{}, err
+	}
 	if actor.UserID <= 0 && !actor.IsAdmin {
 		return Collection{}, ErrForbidden
 	}
@@ -97,6 +104,9 @@ func (s *Service) Create(ctx context.Context, actor Actor, input CreateInput) (C
 
 // Get returns the CollectionDetail if actor has read access.
 func (s *Service) Get(ctx context.Context, actor Actor, collectionID int64) (CollectionDetail, error) {
+	if err := s.ensureRepo(); err != nil {
+		return CollectionDetail{}, err
+	}
 	if collectionID <= 0 {
 		return CollectionDetail{}, ErrInvalidInput
 	}
@@ -118,6 +128,9 @@ func (s *Service) Get(ctx context.Context, actor Actor, collectionID int64) (Col
 
 // List returns paginated collections readable by actor matching filter.
 func (s *Service) List(ctx context.Context, actor Actor, filter ListFilter) ([]Collection, int, error) {
+	if err := s.ensureRepo(); err != nil {
+		return nil, 0, err
+	}
 	if actor.UserID <= 0 && !actor.IsAdmin {
 		return nil, 0, ErrForbidden
 	}
@@ -150,6 +163,9 @@ func (s *Service) List(ctx context.Context, actor Actor, filter ListFilter) ([]C
 // Update modifies mutable metadata on a collection. Requires edit access;
 // changing visibility additionally requires owner or admin privileges.
 func (s *Service) Update(ctx context.Context, actor Actor, collectionID int64, input UpdateInput) (Collection, error) {
+	if err := s.ensureRepo(); err != nil {
+		return Collection{}, err
+	}
 	if collectionID <= 0 {
 		return Collection{}, ErrInvalidInput
 	}
@@ -204,6 +220,9 @@ func (s *Service) Update(ctx context.Context, actor Actor, collectionID int64, i
 
 // Delete permanently removes a collection. Restricted to owner or admin.
 func (s *Service) Delete(ctx context.Context, actor Actor, collectionID int64) error {
+	if err := s.ensureRepo(); err != nil {
+		return err
+	}
 	if collectionID <= 0 {
 		return ErrInvalidInput
 	}
@@ -219,6 +238,9 @@ func (s *Service) Delete(ctx context.Context, actor Actor, collectionID int64) e
 
 // AddItems deduplicates and appends items to the end of the collection.
 func (s *Service) AddItems(ctx context.Context, actor Actor, collectionID int64, itemIDs []int64) (CollectionDetail, error) {
+	if err := s.ensureRepo(); err != nil {
+		return CollectionDetail{}, err
+	}
 	if collectionID <= 0 {
 		return CollectionDetail{}, ErrInvalidInput
 	}
@@ -258,6 +280,9 @@ func (s *Service) AddItems(ctx context.Context, actor Actor, collectionID int64,
 
 // RemoveItems removes matching item IDs and compacts positions cleanly to 0..N-1.
 func (s *Service) RemoveItems(ctx context.Context, actor Actor, collectionID int64, itemIDs []int64) (CollectionDetail, error) {
+	if err := s.ensureRepo(); err != nil {
+		return CollectionDetail{}, err
+	}
 	if collectionID <= 0 {
 		return CollectionDetail{}, ErrInvalidInput
 	}
@@ -298,6 +323,9 @@ func (s *Service) RemoveItems(ctx context.Context, actor Actor, collectionID int
 // ReorderItems rewrites item positions according to orderedItemIDs. Any existing
 // entries omitted from orderedItemIDs remain appended in their previous order.
 func (s *Service) ReorderItems(ctx context.Context, actor Actor, collectionID int64, orderedItemIDs []int64) (CollectionDetail, error) {
+	if err := s.ensureRepo(); err != nil {
+		return CollectionDetail{}, err
+	}
 	if collectionID <= 0 {
 		return CollectionDetail{}, ErrInvalidInput
 	}
@@ -328,6 +356,9 @@ func (s *Service) ReorderItems(ctx context.Context, actor Actor, collectionID in
 
 // SetShare grants or updates a share for targetUserID. Restricted to owner or admin.
 func (s *Service) SetShare(ctx context.Context, actor Actor, collectionID, targetUserID int64, allowEdit bool) error {
+	if err := s.ensureRepo(); err != nil {
+		return err
+	}
 	if collectionID <= 0 || targetUserID <= 0 {
 		return ErrInvalidInput
 	}
@@ -346,6 +377,9 @@ func (s *Service) SetShare(ctx context.Context, actor Actor, collectionID, targe
 
 // RemoveShare revokes a user's share grant. Restricted to owner or admin.
 func (s *Service) RemoveShare(ctx context.Context, actor Actor, collectionID, targetUserID int64) error {
+	if err := s.ensureRepo(); err != nil {
+		return err
+	}
 	if collectionID <= 0 || targetUserID <= 0 {
 		return ErrInvalidInput
 	}

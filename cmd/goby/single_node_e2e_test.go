@@ -12,16 +12,17 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	adminapi "github.com/moooyo/goby/internal/api/admin"
 	apiv1 "github.com/moooyo/goby/internal/api/v1"
 	"github.com/moooyo/goby/internal/core/catalog"
-	"github.com/moooyo/goby/internal/core/catalog/catalogtest"
 	"github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/ingest"
@@ -36,6 +37,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/metacodec"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
+	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 	"github.com/moooyo/goby/internal/platform/storage"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -74,10 +76,11 @@ func TestZeroCompatNativeLoop(t *testing.T) {
 		t.Fatalf("NewLocalCAS: %v", err)
 	}
 
-	idRepo := identity.NewMemoryRepository()
-	psStore := playstate.NewMemoryStore()
-	metaRepo := metadata.NewMemoryRepository()
-	catStore := newMemCatalogStore(psStore, metaRepo)
+	pool := pgtest.Open(t)
+	idRepo := identity.NewPGRepository(pool)
+	psStore := playstate.NewPGStore(pool)
+	metaRepo := metadata.NewPGRepository(pool)
+	catStore := newPGTestCatalogStore(t, pool, metaRepo)
 	catStore.AddLibrary(catalog.LibraryView{
 		ID:              1,
 		Name:            "Movies",
@@ -400,10 +403,11 @@ func TestSingleNodeEmbyFirstClassPlayback(t *testing.T) {
 	}
 	defer func() { _ = memMedia.Close() }()
 
-	idRepo := identity.NewMemoryRepository()
-	psStore := playstate.NewMemoryStore()
-	metaRepo := metadata.NewMemoryRepository()
-	catStore := newMemCatalogStore(psStore, metaRepo)
+	pool := pgtest.Open(t)
+	idRepo := identity.NewPGRepository(pool)
+	psStore := playstate.NewPGStore(pool)
+	metaRepo := metadata.NewPGRepository(pool)
+	catStore := newPGTestCatalogStore(t, pool, metaRepo)
 	catStore.AddLibrary(catalog.LibraryView{
 		ID:              1,
 		Name:            "Mixed Library",
@@ -578,512 +582,263 @@ func (r *blockingRunner) RunStreamFrames(ctx context.Context, _ compute.SegmentR
 	}
 }
 
-// memCatalogStore is a thread-safe in-memory repository implementing
-// ingest.Repository, catalog.Repository, and mediaplane.AssetResolver for
-// single-node E2E tests.
-type memCatalogStore struct {
-	mu             sync.RWMutex
-	nextItemID     int64
-	nextVersionID  int64
-	nextAssetID    int64
-	libraries      map[int64]catalog.LibraryView
-	backends       map[int64]storage.Backend
-	items          map[int64]catalog.ItemDetail
-	itemByKey      map[string]int64
-	assets         map[int64]catalog.MediaAsset
-	assetByLibPath map[string]int64
-	playstateStore *playstate.MemoryStore
-	metaRepo       *metadata.MemoryRepository
+// pgTestCatalogStore wraps real PostgreSQL 17 catalog, ingest, and metadata
+// repositories plus in-process storage backends for single-node E2E tests.
+type pgTestCatalogStore struct {
+	*pgTestCatalogFallback
+	*ingest.PGRepository
+
+	t        testing.TB
+	pool     *pgxpool.Pool
+	metaRepo *metadata.PGRepository
+	mu       sync.RWMutex
+	backends map[int64]storage.Backend
 }
 
-func newMemCatalogStore(ps *playstate.MemoryStore, meta *metadata.MemoryRepository) *memCatalogStore {
-	return &memCatalogStore{
-		libraries:      make(map[int64]catalog.LibraryView),
-		backends:       make(map[int64]storage.Backend),
-		items:          make(map[int64]catalog.ItemDetail),
-		itemByKey:      make(map[string]int64),
-		assets:         make(map[int64]catalog.MediaAsset),
-		assetByLibPath: make(map[string]int64),
-		playstateStore: ps,
-		metaRepo:       meta,
+func newPGTestCatalogStore(t testing.TB, pool *pgxpool.Pool, meta *metadata.PGRepository) *pgTestCatalogStore {
+	t.Helper()
+	return &pgTestCatalogStore{
+		pgTestCatalogFallback: newPGTestCatalogFallback(pool),
+		PGRepository:          ingest.NewPGRepository(pool),
+		t:                     t,
+		pool:                  pool,
+		metaRepo:              meta,
+		backends:              make(map[int64]storage.Backend),
 	}
 }
 
-func (s *memCatalogStore) AddLibrary(lib catalog.LibraryView, backend storage.Backend) {
+func (s *pgTestCatalogStore) AddLibrary(lib catalog.LibraryView, backend storage.Backend) {
+	s.t.Helper()
+	scheme := string(lib.DefaultOrdering)
+	if scheme == "" {
+		scheme = "aired"
+	}
+	kind := string(lib.Kind)
+	if kind == "" {
+		kind = "mixed"
+	}
+	if _, err := s.pool.Exec(context.Background(), `
+		INSERT INTO libraries (id, name, kind, storage_uri, default_ordering_scheme)
+		VALUES ($1, $2, $3, $4, $5)
+		ON CONFLICT (id) DO UPDATE SET
+			name = EXCLUDED.name,
+			kind = EXCLUDED.kind,
+			default_ordering_scheme = EXCLUDED.default_ordering_scheme`,
+		lib.ID, lib.Name, kind, fmt.Sprintf("/media/lib-%d", lib.ID), scheme,
+	); err != nil {
+		s.t.Fatalf("AddLibrary(%d): %v", lib.ID, err)
+	}
+	pgtest.SyncTableSequence(s.t, s.pool, "libraries")
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.libraries[lib.ID] = lib
 	s.backends[lib.ID] = backend
+	s.mu.Unlock()
 }
 
-func (s *memCatalogStore) LibraryTarget(_ context.Context, libraryID int64) (ingest.LibraryTarget, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	lib, ok := s.libraries[libraryID]
-	if !ok {
-		return ingest.LibraryTarget{}, catalog.ErrNotFound
+func (s *pgTestCatalogStore) LibraryTarget(ctx context.Context, libraryID int64) (ingest.LibraryTarget, error) {
+	var kind string
+	err := s.pool.QueryRow(ctx, `SELECT kind FROM libraries WHERE id = $1 AND deleted_at IS NULL`, libraryID).Scan(&kind)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ingest.LibraryTarget{}, catalog.ErrNotFound
+		}
+		return ingest.LibraryTarget{}, err
 	}
+	s.mu.RLock()
+	backend := s.backends[libraryID]
+	s.mu.RUnlock()
 	return ingest.LibraryTarget{
-		LibraryID: lib.ID,
-		Kind:      string(lib.Kind),
-		Backend:   s.backends[lib.ID],
+		LibraryID: libraryID,
+		Kind:      kind,
+		Backend:   backend,
 	}, nil
 }
 
-func (s *memCatalogStore) SeedMovie(libraryID int64, title string, year int16, relPath string, raw []byte) (itemID, assetID int64) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.nextItemID++
-	itemID = s.nextItemID
-	s.nextVersionID++
-	verID := s.nextVersionID
-	s.nextAssetID++
-	assetID = s.nextAssetID
-
-	asset := makeTestMP4Asset(assetID, verID, libraryID, relPath, int64(len(raw)))
-	detail := catalog.ItemDetail{
-		ItemSummary: catalog.ItemSummary{
-			ID:          itemID,
-			LibraryID:   libraryID,
-			Kind:        catalog.KindMovie,
-			Title:       title,
-			SortTitle:   title,
-			ReleaseYear: year,
-			AddedAtUnix: time.Now().UTC().UnixMilli(),
-			DurationMS:  8000,
-		},
-		Versions: []catalog.MediaVersion{
-			{ID: verID, ItemID: itemID, Label: "default", IsDefault: true, Assets: []catalog.MediaAsset{asset}},
-		},
+func (s *pgTestCatalogStore) UpsertBatch(ctx context.Context, libraryID int64, batch ingest.IngestBatch) ([]ingest.UpsertedRecord, error) {
+	cp := batch
+	cp.Assets = append([]ingest.ScannedAsset(nil), batch.Assets...)
+	for i := range cp.Assets {
+		if cp.Assets[i].Facts.DurationMS <= 0 {
+			cp.Assets[i].Facts.DurationMS = 8000
+		}
+		if cp.Assets[i].Facts.Container == "" {
+			cp.Assets[i].Facts.Container = ingest.ContainerHint(cp.Assets[i].RelPath)
+		}
 	}
-	s.items[itemID] = detail
-	s.assets[assetID] = asset
-	s.assetByLibPath[fmt.Sprintf("%d:%s", libraryID, relPath)] = assetID
+	recs, err := s.PGRepository.UpsertBatch(ctx, libraryID, cp)
+	if err == nil {
+		s.pgTestCatalogFallback.PGRepository.InvalidateHomeLatest(libraryID)
+	}
+	return recs, err
+}
+
+func (s *pgTestCatalogStore) insertMP4Asset(ctx context.Context, itemID, libraryID int64, relPath string, size int64) (verID, assetID int64) {
+	s.t.Helper()
+	if err := s.pool.QueryRow(ctx, `
+		INSERT INTO media_versions (item_id, label, is_default)
+		VALUES ($1, 'default', TRUE)
+		RETURNING id`, itemID).Scan(&verID); err != nil {
+		s.t.Fatalf("insert media_version: %v", err)
+	}
+	if err := s.pool.QueryRow(ctx, `
+		INSERT INTO media_assets (
+			version_id, part_index, library_id, rel_path, file_size, mtime_ns,
+			container, duration_ms, bitrate_bps, media_revision, status, probe_source
+		) VALUES ($1, 0, $2, $3, $4, 1, 'mp4', 8000, 2000000, 1, 'active', 'rust')
+		RETURNING id`, verID, libraryID, relPath, size).Scan(&assetID); err != nil {
+		s.t.Fatalf("insert media_asset: %v", err)
+	}
+	if _, err := s.pool.Exec(ctx, `
+		INSERT INTO media_streams (asset_id, stream_index, kind, codec, width, height, bit_depth, is_default)
+		VALUES ($1, 0, 'video', 'h264', 1280, 720, 8, TRUE),
+		       ($1, 1, 'audio', 'aac', 0, 0, 0, TRUE)`, assetID); err != nil {
+		s.t.Fatalf("insert media_streams: %v", err)
+	}
+	if _, err := s.pool.Exec(ctx, `
+		UPDATE media_streams SET channels = 2, sample_rate = 48000, language = 'eng'
+		WHERE asset_id = $1 AND stream_index = 1`, assetID); err != nil {
+		s.t.Fatalf("update audio stream: %v", err)
+	}
+	return verID, assetID
+}
+
+func (s *pgTestCatalogStore) SeedMovie(libraryID int64, title string, year int16, relPath string, raw []byte) (itemID, assetID int64) {
+	s.t.Helper()
+	ctx := context.Background()
+	if err := s.pool.QueryRow(ctx, `
+		INSERT INTO catalog_items (library_id, kind, title, sort_title, release_year)
+		VALUES ($1, 'movie', $2, $3, NULLIF($4::smallint, 0))
+		RETURNING id`, libraryID, title, title, year).Scan(&itemID); err != nil {
+		s.t.Fatalf("SeedMovie insert item: %v", err)
+	}
+	if _, err := s.pool.Exec(ctx, `
+		INSERT INTO library_item_counts (library_id, kind, item_count)
+		VALUES ($1, 'movie', 1)
+		ON CONFLICT (library_id, kind) DO UPDATE SET item_count = library_item_counts.item_count + 1`, libraryID); err != nil {
+		s.t.Fatalf("SeedMovie count: %v", err)
+	}
+	_, assetID = s.insertMP4Asset(ctx, itemID, libraryID, relPath, int64(len(raw)))
 	if s.metaRepo != nil {
-		s.metaRepo.SetItemLibrary(itemID, libraryID)
-		_, _ = s.metaRepo.Save(context.Background(), itemID, metacodec.CanonicalMetadata{
+		if _, err := s.metaRepo.Save(ctx, itemID, metacodec.CanonicalMetadata{
 			Kind:        "movie",
 			Title:       title,
 			ReleaseYear: int(year),
-		}, nil)
+		}, nil); err != nil {
+			s.t.Fatalf("SeedMovie metadata: %v", err)
+		}
 	}
+	s.pgTestCatalogFallback.PGRepository.InvalidateHomeLatest(libraryID)
 	return itemID, assetID
 }
 
-func (s *memCatalogStore) SeedSeriesTwoEpisodes(
+func (s *pgTestCatalogStore) SeedSeriesTwoEpisodes(
 	libraryID int64,
 	seriesTitle string,
 	ep1Path, ep2Path string,
 	raw []byte,
 ) (seriesID, seasonID, ep1ID, ep1AssetID, ep2ID, ep2AssetID int64) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	nowMS := time.Now().UTC().UnixMilli()
+	s.t.Helper()
+	ctx := context.Background()
+	now := time.Now().UTC()
 
-	s.nextItemID++
-	seriesID = s.nextItemID
-	s.items[seriesID] = catalog.ItemDetail{
-		ItemSummary: catalog.ItemSummary{
-			ID:          seriesID,
-			LibraryID:   libraryID,
-			Kind:        catalog.KindSeries,
-			Title:       seriesTitle,
-			SortTitle:   seriesTitle,
-			AddedAtUnix: nowMS,
-		},
+	if err := s.pool.QueryRow(ctx, `
+		INSERT INTO catalog_items (library_id, kind, title, sort_title, added_at)
+		VALUES ($1, 'series', $2, $3, $4)
+		RETURNING id`, libraryID, seriesTitle, seriesTitle, now).Scan(&seriesID); err != nil {
+		s.t.Fatalf("SeedSeries insert series: %v", err)
 	}
-
-	s.nextItemID++
-	seasonID = s.nextItemID
-	s.items[seasonID] = catalog.ItemDetail{
-		ItemSummary: catalog.ItemSummary{
-			ID:          seasonID,
-			LibraryID:   libraryID,
-			Kind:        catalog.KindSeason,
-			Title:       "Season 1",
-			SortTitle:   "Season 0001",
-			SeriesID:    seriesID,
-			ParentID:    seriesID,
-			GroupNum:    1,
-			ItemNum:     1,
-			AddedAtUnix: nowMS,
-		},
+	if err := s.pool.QueryRow(ctx, `
+		INSERT INTO catalog_items (library_id, kind, title, sort_title, added_at)
+		VALUES ($1, 'season', 'Season 1', 'Season 0001', $2)
+		RETURNING id`, libraryID, now).Scan(&seasonID); err != nil {
+		s.t.Fatalf("SeedSeries insert season: %v", err)
+	}
+	if _, err := s.pool.Exec(ctx, `
+		INSERT INTO catalog_orderings (item_id, scheme, parent_id, series_id, group_num, item_num)
+		VALUES ($1, 'aired', $2, $2, 1, 1)`, seasonID, seriesID); err != nil {
+		s.t.Fatalf("SeedSeries season ordering: %v", err)
 	}
 
 	addEp := func(num int32, title, relPath string) (int64, int64) {
-		s.nextItemID++
-		eID := s.nextItemID
-		s.nextVersionID++
-		vID := s.nextVersionID
-		s.nextAssetID++
-		aID := s.nextAssetID
-		asset := makeTestMP4Asset(aID, vID, libraryID, relPath, int64(len(raw)))
-		s.items[eID] = catalog.ItemDetail{
-			ItemSummary: catalog.ItemSummary{
-				ID:          eID,
-				LibraryID:   libraryID,
-				Kind:        catalog.KindEpisode,
-				Title:       title,
-				SortTitle:   title,
-				SeriesID:    seriesID,
-				ParentID:    seasonID,
-				GroupNum:    1,
-				ItemNum:     num,
-				DurationMS:  8000,
-				AddedAtUnix: nowMS + int64(num),
-			},
-			Versions: []catalog.MediaVersion{
-				{ID: vID, ItemID: eID, Label: "default", IsDefault: true, Assets: []catalog.MediaAsset{asset}},
-			},
+		var eID int64
+		if err := s.pool.QueryRow(ctx, `
+			INSERT INTO catalog_items (library_id, kind, title, sort_title, added_at)
+			VALUES ($1, 'episode', $2, $3, $4)
+			RETURNING id`, libraryID, title, title, now.Add(time.Duration(num)*time.Millisecond)).Scan(&eID); err != nil {
+			s.t.Fatalf("SeedSeries insert ep %d: %v", num, err)
 		}
-		s.assets[aID] = asset
-		s.assetByLibPath[fmt.Sprintf("%d:%s", libraryID, relPath)] = aID
+		if _, err := s.pool.Exec(ctx, `
+			INSERT INTO catalog_orderings (item_id, scheme, parent_id, series_id, group_num, item_num)
+			VALUES ($1, 'aired', $2, $3, 1, $4)`, eID, seasonID, seriesID, num); err != nil {
+			s.t.Fatalf("SeedSeries ep %d ordering: %v", num, err)
+		}
+		_, aID := s.insertMP4Asset(ctx, eID, libraryID, relPath, int64(len(raw)))
 		return eID, aID
 	}
 
 	ep1ID, ep1AssetID = addEp(1, "Kassa", ep1Path)
 	ep2ID, ep2AssetID = addEp(2, "That Would Be Me", ep2Path)
+
+	for _, kv := range []struct {
+		kind string
+		cnt  int
+	}{{"series", 1}, {"season", 1}, {"episode", 2}} {
+		if _, err := s.pool.Exec(ctx, `
+			INSERT INTO library_item_counts (library_id, kind, item_count)
+			VALUES ($1, $2, $3)
+			ON CONFLICT (library_id, kind) DO UPDATE SET item_count = library_item_counts.item_count + $3`,
+			libraryID, kv.kind, kv.cnt); err != nil {
+			s.t.Fatalf("SeedSeries count %s: %v", kv.kind, err)
+		}
+	}
+	if _, err := s.pool.Exec(ctx, `
+		INSERT INTO container_item_counts (container_id, scheme, total_count, max_parental_rating)
+		VALUES ($1, 'aired', 2, 0), ($2, 'aired', 2, 0)
+		ON CONFLICT (container_id, scheme) DO UPDATE SET total_count = EXCLUDED.total_count`,
+		seriesID, seasonID); err != nil {
+		s.t.Fatalf("SeedSeries container_item_counts: %v", err)
+	}
+	s.pgTestCatalogFallback.PGRepository.InvalidateHomeLatest(libraryID)
 	return seriesID, seasonID, ep1ID, ep1AssetID, ep2ID, ep2AssetID
 }
 
-func makeTestMP4Asset(assetID, verID, libID int64, relPath string, size int64) catalog.MediaAsset {
-	return catalog.MediaAsset{
-		ID:            assetID,
-		VersionID:     verID,
-		PartIndex:     0,
-		LibraryID:     libID,
-		RelPath:       relPath,
-		FileSize:      size,
-		Container:     "mp4",
-		DurationMS:    8000,
-		BitrateBPS:    2_000_000,
-		MediaRevision: 1,
-		Status:        "active",
-		ProbeSource:   "native",
-		Streams: []catalog.MediaStream{
-			{AssetID: assetID, StreamIndex: 0, Kind: "video", Codec: "h264", Width: 1280, Height: 720, BitDepth: 8, IsDefault: true},
-			{AssetID: assetID, StreamIndex: 1, Kind: "audio", Codec: "aac", Channels: 2, SampleRate: 48000, Language: "eng", IsDefault: true},
-		},
+func (s *pgTestCatalogStore) ResolveAsset(ctx context.Context, assetID int64) (mediaplane.AssetMeta, storage.Backend, error) {
+	var meta mediaplane.AssetMeta
+	err := s.pool.QueryRow(ctx, `
+		SELECT
+			ma.id, COALESCE(mv.item_id, 0), ma.library_id, ma.rel_path,
+			ma.file_size, ma.mtime_ns, ma.container, ma.duration_ms, ma.media_revision
+		FROM media_assets ma
+		LEFT JOIN media_versions mv ON mv.id = ma.version_id
+		WHERE ma.id = $1`, assetID).Scan(
+		&meta.AssetID, &meta.ItemID, &meta.LibraryID, &meta.RelPath,
+		&meta.FileSize, &meta.MtimeNS, &meta.Container, &meta.DurationMS, &meta.MediaRevision,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return mediaplane.AssetMeta{}, nil, mediaplane.ErrAssetNotFound
+		}
+		return mediaplane.AssetMeta{}, nil, err
 	}
-}
-
-// ingest.Repository implementation
-
-func (s *memCatalogStore) LoadExistingAssetsPage(_ context.Context, libraryID int64, prefix, after string, limit int) (ingest.ExistingAssetPage, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT stream_index, codec, language, title, channels, is_default
+		FROM media_streams
+		WHERE asset_id = $1 AND kind = 'audio'
+		ORDER BY stream_index ASC`, assetID)
+	if err != nil {
+		return mediaplane.AssetMeta{}, nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var tr mediaplane.TrackMeta
+		if err := rows.Scan(&tr.Index, &tr.Codec, &tr.Language, &tr.Title, &tr.Channels, &tr.IsDefault); err != nil {
+			return mediaplane.AssetMeta{}, nil, err
+		}
+		meta.AudioTracks = append(meta.AudioTracks, tr)
+	}
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-	var out []ingest.ExistingAsset
-	for _, a := range s.assets {
-		if a.LibraryID == libraryID && a.Status == "active" && a.RelPath > after && (prefix == "" || a.RelPath == prefix || strings.HasPrefix(a.RelPath, prefix+"/")) {
-			out = append(out, ingest.ExistingAsset{
-				AssetID:       a.ID,
-				RelPath:       a.RelPath,
-				FileSize:      a.FileSize,
-				MtimeNS:       a.MtimeNS,
-				MediaRevision: a.MediaRevision,
-			})
-		}
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].RelPath < out[j].RelPath })
-	return ingest.ExistingAssetPage{Assets: out[:min(len(out), limit)], Done: len(out) <= limit}, nil
-}
-
-func (s *memCatalogStore) UpsertBatch(_ context.Context, libraryID int64, batch ingest.IngestBatch) ([]ingest.UpsertedRecord, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	records := make([]ingest.UpsertedRecord, 0, len(batch.Assets))
-	for _, scanned := range batch.Assets {
-		key := fmt.Sprintf("lib:%d:%s", libraryID, scanned.Parsed.CanonicalKey)
-		itemID, exists := s.itemByKey[key]
-		if !exists {
-			s.nextItemID++
-			itemID = s.nextItemID
-			s.itemByKey[key] = itemID
-		}
-		s.nextVersionID++
-		verID := s.nextVersionID
-
-		libPathKey := fmt.Sprintf("%d:%s", libraryID, scanned.RelPath)
-		assetID, hasAsset := s.assetByLibPath[libPathKey]
-		if !hasAsset {
-			s.nextAssetID++
-			assetID = s.nextAssetID
-			s.assetByLibPath[libPathKey] = assetID
-		}
-
-		durMS := scanned.Facts.DurationMS
-		if durMS <= 0 {
-			durMS = 8000
-		}
-		streams := make([]catalog.MediaStream, 0, len(scanned.Facts.Streams))
-		for i, st := range scanned.Facts.Streams {
-			idx := st.Index
-			if idx < 0 {
-				idx = i
-			}
-			streams = append(streams, catalog.MediaStream{
-				AssetID:       assetID,
-				StreamIndex:   int32(idx),
-				Kind:          st.Kind,
-				Codec:         st.Codec,
-				Profile:       st.Profile,
-				BitDepth:      int16(st.BitDepth),
-				Width:         int32(st.Width),
-				Height:        int32(st.Height),
-				Channels:      int16(st.Channels),
-				SampleRate:    int32(st.SampleRate),
-				Language:      st.Language,
-				Title:         st.Title,
-				IsDefault:     st.IsDefault,
-				IsForced:      st.IsForced,
-				ColorSpace:    st.ColorSpace,
-				ColorTransfer: st.ColorTransfer,
-			})
-		}
-		container := scanned.Facts.Container
-		if container == "" {
-			container = ingest.ContainerHint(scanned.RelPath)
-		}
-		rev := scanned.MediaRevision
-		if rev < 1 {
-			rev = 1
-		}
-		asset := catalog.MediaAsset{
-			ID:            assetID,
-			VersionID:     verID,
-			PartIndex:     int32(scanned.Parsed.PartIndex),
-			LibraryID:     libraryID,
-			RelPath:       scanned.RelPath,
-			FileSize:      scanned.FileSize,
-			MtimeNS:       scanned.MtimeNS,
-			Fingerprint:   scanned.Fingerprint,
-			Container:     container,
-			DurationMS:    durMS,
-			BitrateBPS:    scanned.Facts.BitrateBPS,
-			MediaRevision: rev,
-			Status:        "active",
-			ProbeSource:   scanned.Facts.ProbeSource,
-			Streams:       streams,
-		}
-		s.assets[assetID] = asset
-
-		kind := catalog.ItemKind(scanned.Parsed.Kind)
-		if kind == "" {
-			kind = catalog.KindMovie
-		}
-		title := scanned.Parsed.Title
-		if title == "" {
-			title = scanned.RelPath
-		}
-		sortTitle := scanned.Parsed.SortTitle
-		if sortTitle == "" {
-			sortTitle = title
-		}
-
-		s.items[itemID] = catalog.ItemDetail{
-			ItemSummary: catalog.ItemSummary{
-				ID:          itemID,
-				LibraryID:   libraryID,
-				Kind:        kind,
-				Title:       title,
-				SortTitle:   sortTitle,
-				ReleaseYear: scanned.Parsed.ReleaseYear,
-				AddedAtUnix: time.Now().UTC().UnixMilli(),
-				DurationMS:  durMS,
-			},
-			Versions: []catalog.MediaVersion{
-				{ID: verID, ItemID: itemID, Label: "default", IsDefault: true, Assets: []catalog.MediaAsset{asset}},
-			},
-		}
-
-		if s.metaRepo != nil {
-			s.metaRepo.SetItemLibrary(itemID, libraryID)
-			if _, err := s.metaRepo.Get(context.Background(), itemID); errors.Is(err, metadata.ErrNotFound) {
-				_, _ = s.metaRepo.Save(context.Background(), itemID, metacodec.CanonicalMetadata{
-					Kind:        string(kind),
-					Title:       title,
-					ReleaseYear: int(scanned.Parsed.ReleaseYear),
-				}, nil)
-			}
-		}
-
-		records = append(records, ingest.UpsertedRecord{
-			ItemID:        itemID,
-			VersionID:     verID,
-			AssetID:       assetID,
-			RelPath:       scanned.RelPath,
-			MediaRevision: rev,
-		})
-	}
-	return records, nil
-}
-
-func (s *memCatalogStore) MarkMissing(_ context.Context, libraryID int64, relPaths []string) (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	marked := 0
-	for _, p := range relPaths {
-		if id, ok := s.assetByLibPath[fmt.Sprintf("%d:%s", libraryID, p)]; ok {
-			a := s.assets[id]
-			if a.Status != "missing" {
-				a.Status = "missing"
-				s.assets[id] = a
-				marked++
-			}
-		}
-	}
-	return marked, nil
-}
-
-// catalog.Repository implementation
-
-func (s *memCatalogStore) ListLibraries(_ context.Context) ([]catalog.LibraryView, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	out := make([]catalog.LibraryView, 0, len(s.libraries))
-	for _, l := range s.libraries {
-		cnt := 0
-		for _, it := range s.items {
-			if it.LibraryID == l.ID {
-				cnt++
-			}
-		}
-		l.ItemCount = cnt
-		out = append(out, l)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
-	return out, nil
-}
-
-func (s *memCatalogStore) itemsByLibLocked() map[int64][]catalog.ItemSummary {
-	out := make(map[int64][]catalog.ItemSummary, len(s.libraries))
-	for libID := range s.libraries {
-		out[libID] = nil
-	}
-	for _, d := range s.items {
-		out[d.LibraryID] = append(out[d.LibraryID], d.ItemSummary)
-	}
-	return out
-}
-
-func (s *memCatalogStore) GetItemDetail(_ context.Context, itemID int64) (*catalog.ItemDetail, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	d, ok := s.items[itemID]
-	if !ok {
-		return nil, catalog.ErrNotFound
-	}
-	cp := d
-	return &cp, nil
-}
-
-func (s *memCatalogStore) userStatesLocked(ctx context.Context, userID int64) map[int64]catalog.UserItemSummary {
-	if userID == 0 || s.playstateStore == nil {
-		return nil
-	}
-	out := make(map[int64]catalog.UserItemSummary)
-	for id := range s.items {
-		if st, ok, err := s.playstateStore.Get(ctx, userID, id); err == nil && ok {
-			out[id] = catalog.UserItemSummary{
-				Watched:        st.Watched,
-				PositionMS:     st.PositionMS,
-				PlayCount:      st.PlayCount,
-				Favorite:       st.Favorite,
-				LastPlayedUnix: st.LastPlayedUnix,
-			}
-		}
-	}
-	return out
-}
-
-func (s *memCatalogStore) QueryHomeFallback(ctx context.Context, access catalog.UserAccess, libraryIDs []int64, limit int) ([]catalog.ItemSummary, []catalog.ItemSummary, []catalog.ItemSummary, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	resume, nextUp, latest := catalogtest.QueryHome(s.itemsByLibLocked(), s.userStatesLocked(ctx, access.UserID), access, libraryIDs, limit)
-	return resume, nextUp, latest, nil
-}
-
-func (s *memCatalogStore) QuerySearchFallback(ctx context.Context, access catalog.UserAccess, libraryIDs []int64, query string, kinds []catalog.ItemKind, limit int) ([]catalog.ItemSummary, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return catalogtest.QuerySearch(s.itemsByLibLocked(), s.userStatesLocked(ctx, access.UserID), access, libraryIDs, query, kinds, limit), nil
-}
-
-func (s *memCatalogStore) QuerySeriesDrillDownFallback(ctx context.Context, access catalog.UserAccess, seriesID, seasonID int64) ([]catalog.ItemSummary, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return catalogtest.QuerySeriesDrillDown(s.itemsByLibLocked(), s.userStatesLocked(ctx, access.UserID), access, seriesID, seasonID)
-}
-
-func (s *memCatalogStore) QueryAlbumDrillDownFallback(ctx context.Context, access catalog.UserAccess, albumID int64) ([]catalog.ItemSummary, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return catalogtest.QueryAlbumDrillDown(s.itemsByLibLocked(), s.userStatesLocked(ctx, access.UserID), access, albumID)
-}
-
-func (s *memCatalogStore) QueryItemSummaryFallback(ctx context.Context, access catalog.UserAccess, itemID int64) (catalog.ItemSummary, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return catalogtest.QueryItemSummary(s.itemsByLibLocked(), s.userStatesLocked(ctx, access.UserID), access, itemID)
-}
-
-func (s *memCatalogStore) LoadUserItemStates(ctx context.Context, userID int64, itemIDs []int64) (map[int64]catalog.UserItemSummary, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return catalogtest.LoadUserItemStates(s.itemsByLibLocked(), s.userStatesLocked(ctx, userID), catalog.UserAccess{UserID: userID, AllLibraries: true}, itemIDs), nil
-}
-
-// mediaplane.AssetResolver implementation
-
-func (s *memCatalogStore) ResolveAsset(_ context.Context, assetID int64) (mediaplane.AssetMeta, storage.Backend, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	a, ok := s.assets[assetID]
-	if !ok {
-		return mediaplane.AssetMeta{}, nil, mediaplane.ErrAssetNotFound
-	}
-	var owningItemID int64
-	for id, detail := range s.items {
-		for _, v := range detail.Versions {
-			for _, ma := range v.Assets {
-				if ma.ID == assetID {
-					owningItemID = id
-					break
-				}
-			}
-			if owningItemID > 0 {
-				break
-			}
-		}
-		if owningItemID > 0 {
-			break
-		}
-	}
-	meta := mediaplane.AssetMeta{
-		AssetID:       a.ID,
-		ItemID:        owningItemID,
-		LibraryID:     a.LibraryID,
-		RelPath:       a.RelPath,
-		FileSize:      a.FileSize,
-		MtimeNS:       a.MtimeNS,
-		Container:     a.Container,
-		DurationMS:    a.DurationMS,
-		MediaRevision: a.MediaRevision,
-	}
-	for _, st := range a.Streams {
-		if st.Kind == "audio" {
-			meta.AudioTracks = append(meta.AudioTracks, mediaplane.TrackMeta{
-				Index:     int(st.StreamIndex),
-				Codec:     st.Codec,
-				Language:  st.Language,
-				Title:     st.Title,
-				Channels:  int(st.Channels),
-				IsDefault: st.IsDefault,
-			})
-		}
-	}
-	return meta, s.backends[a.LibraryID], nil
+	backend := s.backends[meta.LibraryID]
+	s.mu.RUnlock()
+	return meta, backend, nil
 }
 
 // HTTP & Polling Test Helpers

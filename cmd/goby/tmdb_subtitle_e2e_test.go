@@ -10,14 +10,14 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"golang.org/x/crypto/bcrypt"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/moooyo/goby/internal/core/catalog"
-	"github.com/moooyo/goby/internal/core/catalog/catalogtest"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/ingest"
 	"github.com/moooyo/goby/internal/core/jobs"
@@ -26,139 +26,82 @@ import (
 	"github.com/moooyo/goby/internal/kernel/idcodec"
 	"github.com/moooyo/goby/internal/kernel/metacodec"
 	"github.com/moooyo/goby/internal/platform/blob"
+	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
-type memSubtitleCatalogFixture struct {
-	mu       sync.RWMutex
-	library  catalog.LibraryView
-	item     catalog.ItemDetail
-	metaRepo *metadata.MemoryRepository
+type pgSubtitleCatalogFixture struct {
+	*pgTestCatalogFallback
+	*media.PGExternalSubtitleStore
 }
 
-func (f *memSubtitleCatalogFixture) ListLibraries(context.Context) ([]catalog.LibraryView, error) {
-	f.mu.RLock()
-	defer f.mu.RUnlock()
-	return []catalog.LibraryView{f.library}, nil
-}
-
-func (f *memSubtitleCatalogFixture) summaryLocked() catalog.ItemSummary {
-	title := f.item.Title
-	poster := f.item.PosterBlobKey
-	if stored, err := f.metaRepo.Get(context.Background(), f.item.ID); err == nil {
-		if stored.Canonical.Title != "" {
-			title = stored.Canonical.Title
-		}
-		if stored.Canonical.Artwork["poster"] != "" {
-			poster = stored.Canonical.Artwork["poster"]
+func seedPGSubtitleFixture(t *testing.T, pool *pgxpool.Pool, lib catalog.LibraryView, item catalog.ItemDetail) *pgSubtitleCatalogFixture {
+	t.Helper()
+	ctx := context.Background()
+	pgtest.SeedLibrary(t, pool, lib.ID, lib.Name, string(lib.Kind), "/media/movies")
+	pgtest.SeedItem(t, pool, item.ID, lib.ID, string(item.Kind), item.Title)
+	if item.ReleaseYear > 0 {
+		if _, err := pool.Exec(ctx, `UPDATE catalog_items SET release_year = $2 WHERE id = $1`, item.ID, item.ReleaseYear); err != nil {
+			t.Fatalf("seed release_year: %v", err)
 		}
 	}
-	return catalog.ItemSummary{
-		ID:            f.item.ID,
-		LibraryID:     f.library.ID,
-		Kind:          f.item.Kind,
-		Title:         title,
-		SortTitle:     strings.ToLower(title),
-		ReleaseYear:   f.item.ReleaseYear,
-		DurationMS:    f.item.DurationMS,
-		PosterBlobKey: poster,
-	}
-}
-
-func (f *memSubtitleCatalogFixture) GetItemDetail(_ context.Context, itemID int64) (*catalog.ItemDetail, error) {
-	f.mu.RLock()
-	defer f.mu.RUnlock()
-	if itemID != f.item.ID {
-		return nil, catalog.ErrNotFound
-	}
-	cp := f.item
-	cp.Versions = make([]catalog.MediaVersion, len(f.item.Versions))
-	for vi, v := range f.item.Versions {
-		vCopy := v
-		vCopy.Assets = make([]catalog.MediaAsset, len(v.Assets))
-		for ai, a := range v.Assets {
-			aCopy := a
-			aCopy.Streams = append([]catalog.MediaStream(nil), a.Streams...)
-			vCopy.Assets[ai] = aCopy
+	for _, v := range item.Versions {
+		label := v.Label
+		if label == "" {
+			label = "default"
 		}
-		cp.Versions[vi] = vCopy
-	}
-	if stored, err := f.metaRepo.Get(context.Background(), itemID); err == nil {
-		if stored.Canonical.Title != "" {
-			cp.Title = stored.Canonical.Title
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO media_versions (id, item_id, label, is_default)
+			VALUES ($1, $2, $3, $4)
+			ON CONFLICT (id) DO NOTHING`, v.ID, item.ID, label, v.IsDefault); err != nil {
+			t.Fatalf("seed media_version %d: %v", v.ID, err)
 		}
-		if stored.Canonical.Overview != "" {
-			cp.Overview = stored.Canonical.Overview
-		}
-		if stored.Canonical.Artwork["poster"] != "" {
-			cp.PosterBlobKey = stored.Canonical.Artwork["poster"]
-		}
-	}
-	return &cp, nil
-}
-
-func (f *memSubtitleCatalogFixture) QueryHomeFallback(_ context.Context, access catalog.UserAccess, libraryIDs []int64, limit int) ([]catalog.ItemSummary, []catalog.ItemSummary, []catalog.ItemSummary, error) {
-	f.mu.RLock()
-	defer f.mu.RUnlock()
-	byLib := map[int64][]catalog.ItemSummary{f.library.ID: {f.summaryLocked()}}
-	resume, nextUp, latest := catalogtest.QueryHome(byLib, nil, access, libraryIDs, limit)
-	return resume, nextUp, latest, nil
-}
-
-func (f *memSubtitleCatalogFixture) QuerySearchFallback(_ context.Context, access catalog.UserAccess, libraryIDs []int64, query string, kinds []catalog.ItemKind, limit int) ([]catalog.ItemSummary, error) {
-	f.mu.RLock()
-	defer f.mu.RUnlock()
-	byLib := map[int64][]catalog.ItemSummary{f.library.ID: {f.summaryLocked()}}
-	return catalogtest.QuerySearch(byLib, nil, access, libraryIDs, query, kinds, limit), nil
-}
-
-func (f *memSubtitleCatalogFixture) QuerySeriesDrillDownFallback(_ context.Context, access catalog.UserAccess, seriesID, seasonID int64) ([]catalog.ItemSummary, error) {
-	f.mu.RLock()
-	defer f.mu.RUnlock()
-	byLib := map[int64][]catalog.ItemSummary{f.library.ID: {f.summaryLocked()}}
-	return catalogtest.QuerySeriesDrillDown(byLib, nil, access, seriesID, seasonID)
-}
-
-func (f *memSubtitleCatalogFixture) QueryItemSummaryFallback(_ context.Context, access catalog.UserAccess, itemID int64) (catalog.ItemSummary, error) {
-	f.mu.RLock()
-	defer f.mu.RUnlock()
-	byLib := map[int64][]catalog.ItemSummary{f.library.ID: {f.summaryLocked()}}
-	return catalogtest.QueryItemSummary(byLib, nil, access, itemID)
-}
-
-func (f *memSubtitleCatalogFixture) ReplaceExternalSubtitles(_ context.Context, assetID int64, subs []media.ExternalSubtitleRecord) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for vi := range f.item.Versions {
-		for ai := range f.item.Versions[vi].Assets {
-			if f.item.Versions[vi].Assets[ai].ID != assetID {
-				continue
+		for _, a := range v.Assets {
+			status := a.Status
+			if status == "" {
+				status = "active"
 			}
-			kept := make([]catalog.MediaStream, 0, len(f.item.Versions[vi].Assets[ai].Streams)+len(subs))
-			for _, st := range f.item.Versions[vi].Assets[ai].Streams {
-				if !st.IsExternal {
-					kept = append(kept, st)
+			probe := a.ProbeSource
+			if probe == "" {
+				probe = "rust"
+			}
+			rev := a.MediaRevision
+			if rev == 0 {
+				rev = 1
+			}
+			if _, err := pool.Exec(ctx, `
+				INSERT INTO media_assets (
+					id, version_id, part_index, library_id, rel_path, file_size, mtime_ns,
+					container, duration_ms, bitrate_bps, media_revision, status, probe_source
+				) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+				ON CONFLICT (id) DO NOTHING`,
+				a.ID, v.ID, a.PartIndex, lib.ID, a.RelPath, a.FileSize, a.MtimeNS,
+				a.Container, a.DurationMS, a.BitrateBPS, rev, status, probe,
+			); err != nil {
+				t.Fatalf("seed media_asset %d: %v", a.ID, err)
+			}
+			for _, st := range a.Streams {
+				if _, err := pool.Exec(ctx, `
+					INSERT INTO media_streams (
+						asset_id, stream_index, kind, codec, width, height, bit_depth,
+						channels, language, title, is_default, is_forced, is_external, blob_key
+					) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+					ON CONFLICT (asset_id, stream_index) DO NOTHING`,
+					a.ID, st.StreamIndex, st.Kind, st.Codec, st.Width, st.Height, st.BitDepth,
+					st.Channels, st.Language, st.Title, st.IsDefault, st.IsForced, st.IsExternal, st.BlobKey,
+				); err != nil {
+					t.Fatalf("seed media_stream %d/%d: %v", a.ID, st.StreamIndex, err)
 				}
 			}
-			for i, sub := range subs {
-				kept = append(kept, catalog.MediaStream{
-					AssetID:     assetID,
-					StreamIndex: int32(100 + i),
-					Kind:        "subtitle",
-					Codec:       sub.Codec,
-					Language:    sub.Language,
-					Title:       sub.Title,
-					IsDefault:   sub.IsDefault,
-					IsForced:    sub.IsForced,
-					IsExternal:  true,
-					BlobKey:     sub.BlobKey,
-				})
-			}
-			f.item.Versions[vi].Assets[ai].Streams = kept
-			return nil
 		}
 	}
-	return nil
+	for _, tbl := range []string{"libraries", "catalog_items", "media_versions", "media_assets"} {
+		pgtest.SyncTableSequence(t, pool, tbl)
+	}
+	return &pgSubtitleCatalogFixture{
+		pgTestCatalogFallback:   newPGTestCatalogFallback(pool),
+		PGExternalSubtitleStore: media.NewPGExternalSubtitleStore(pool),
+	}
 }
 
 func TestNodeAutoTMDBFallbackAndExternalSubtitleDeliveryE2E(t *testing.T) {
@@ -229,20 +172,10 @@ func TestNodeAutoTMDBFallbackAndExternalSubtitleDeliveryE2E(t *testing.T) {
 	}
 	defer func() { _ = posix.Close() }()
 
-	metaRepo := metadata.NewMemoryRepository()
-	_, err = metaRepo.Save(ctx, 101, metacodec.CanonicalMetadata{
-		Kind:        "movie",
-		Title:       "Inception",
-		ReleaseYear: 2010,
-	}, nil)
-	if err != nil {
-		t.Fatalf("seed metadata repo: %v", err)
-	}
-
-	fixture := &memSubtitleCatalogFixture{
-		library:  catalog.LibraryView{ID: 1, Name: "Movies", Kind: "movie"},
-		metaRepo: metaRepo,
-		item: catalog.ItemDetail{
+	pool := pgtest.Open(t)
+	fixture := seedPGSubtitleFixture(t, pool,
+		catalog.LibraryView{ID: 1, Name: "Movies", Kind: "movie"},
+		catalog.ItemDetail{
 			ItemSummary: catalog.ItemSummary{
 				ID:          101,
 				LibraryID:   1,
@@ -273,6 +206,15 @@ func TestNodeAutoTMDBFallbackAndExternalSubtitleDeliveryE2E(t *testing.T) {
 				}},
 			}},
 		},
+	)
+	metaRepo := metadata.NewPGRepository(pool)
+	_, err = metaRepo.Save(ctx, 101, metacodec.CanonicalMetadata{
+		Kind:        "movie",
+		Title:       "Inception",
+		ReleaseYear: 2010,
+	}, nil)
+	if err != nil {
+		t.Fatalf("seed metadata repo: %v", err)
 	}
 
 	memBlobs := blob.NewMemoryStore()

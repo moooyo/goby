@@ -14,6 +14,7 @@ import (
 
 	"github.com/moooyo/goby/internal/kernel/metacodec"
 	"github.com/moooyo/goby/internal/platform/blob"
+	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 )
 
 type fakeClock struct {
@@ -173,7 +174,7 @@ func TestSearchProvidersConcurrentFanOutAndDeterministicOrder(t *testing.T) {
 	}
 
 	svc := NewService(
-		NewMemoryRepository(),
+		nil,
 		nil,
 		WithProvider(gamma),
 		WithProvider(alpha),
@@ -237,7 +238,7 @@ func TestSearchProvidersConcurrentFanOutAndDeterministicOrder(t *testing.T) {
 		cands: []ProviderCandidate{{ExternalID: "f1", Title: "Fast", Confidence: 0.9}},
 	}
 	timeoutSvc := NewService(
-		NewMemoryRepository(),
+		nil,
 		nil,
 		WithProviderSearchTimeout(80*time.Millisecond),
 		WithProvider(slow),
@@ -384,7 +385,7 @@ func TestTMDBScraperCircuitBreakerAndRecovery(t *testing.T) {
 	}
 	tmdb.breaker.now = clk.Now
 
-	svc := NewService(NewMemoryRepository(), nil, WithScraper(tmdb))
+	svc := NewService(nil, nil, WithScraper(tmdb))
 	ctx := context.Background()
 
 	// 5 consecutive 502 failures open the TMDB breaker.
@@ -609,7 +610,9 @@ func TestBoundedTransientRetryRecoversFrom503WithoutOpeningCircuit(t *testing.T)
 
 func TestRegisterScraperBridgesIntoUnifiedProviderPipeline(t *testing.T) {
 	ctx := context.Background()
-	repo := NewMemoryRepository()
+	pool := pgtest.Open(t)
+	pgtest.SeedItem(t, pool, 301, 1, "movie", "Old Title")
+	repo := NewPGRepository(pool)
 	blobs := blob.NewMemoryStore()
 
 	pngBytes := samplePNG()

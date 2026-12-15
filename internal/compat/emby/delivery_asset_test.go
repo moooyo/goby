@@ -1,14 +1,34 @@
 package emby
 
 import (
+	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 
 	"github.com/moooyo/goby/internal/core/catalog"
 )
 
-func deliveryRepo() *testCatalogRepo {
-	return &testCatalogRepo{details: map[int64]*catalog.ItemDetail{42: {
+type deliveryDetailRepo struct {
+	details     map[int64]*catalog.ItemDetail
+	detailCalls atomic.Int64
+}
+
+func (r *deliveryDetailRepo) ListLibraries(context.Context) ([]catalog.LibraryView, error) {
+	return nil, nil
+}
+
+func (r *deliveryDetailRepo) GetItemDetail(_ context.Context, itemID int64) (*catalog.ItemDetail, error) {
+	r.detailCalls.Add(1)
+	if d, ok := r.details[itemID]; ok {
+		cp := *d
+		return &cp, nil
+	}
+	return nil, catalog.ErrNotFound
+}
+
+func deliveryRepo() *deliveryDetailRepo {
+	return &deliveryDetailRepo{details: map[int64]*catalog.ItemDetail{42: {
 		ItemSummary: catalog.ItemSummary{ID: 42, LibraryID: 3, Kind: catalog.KindMovie},
 		Tags:        []string{"restricted"},
 		Versions: []catalog.MediaVersion{
