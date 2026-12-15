@@ -18,74 +18,42 @@ import (
 
 // GET /emby/Users/{userId}/Views
 func (a *Adapter) handleUserViews(w http.ResponseWriter, r *http.Request) {
-	if a.catalog == nil {
-		writeEmbyError(w, http.StatusServiceUnavailable, "catalog service unavailable")
+	_, access, ok := a.requireCatalogAccess(w, r, r.PathValue("userId"))
+	if !ok {
 		return
 	}
-	principal, _ := principalFromContext(r.Context())
-	_, access, status, msg := a.resolveUserAccess(r.Context(), principal, r.PathValue("userId"))
-	if status != 0 {
-		writeEmbyError(w, status, msg)
-		return
-	}
-
 	views, err := a.catalog.ListLibraries(r.Context(), access)
 	if err != nil {
 		writeCatalogError(w, err)
 		return
 	}
-
 	items := make([]baseItemDto, 0, len(views))
 	for _, v := range views {
-		items = append(items, baseItemDto{
-			Name:           v.Name,
-			ServerID:       a.serverID,
-			ID:             idcodec.EncodeHex32(v.ID),
-			Type:           "CollectionFolder",
-			CollectionType: mapLibraryKindToCollectionType(v.Kind),
-			IsFolder:       true,
-			ChildCount:     v.ItemCount,
-		})
+		items = append(items, a.toLibraryFolderDto(v))
 	}
-	writeJSON(w, http.StatusOK, itemsResultDto{
-		Items:            items,
-		TotalRecordCount: len(items),
-	})
+	writeJSON(w, http.StatusOK, itemsResultDto{Items: items, TotalRecordCount: len(items)})
 }
 
 // GET /emby/Users/{userId}/Items/Latest
 func (a *Adapter) handleUserItemsLatest(w http.ResponseWriter, r *http.Request) {
-	if a.catalog == nil {
-		writeEmbyError(w, http.StatusServiceUnavailable, "catalog service unavailable")
-		return
-	}
-	principal, _ := principalFromContext(r.Context())
-	_, access, status, msg := a.resolveUserAccess(r.Context(), principal, r.PathValue("userId"))
-	if status != 0 {
-		writeEmbyError(w, status, msg)
+	_, access, ok := a.requireCatalogAccess(w, r, r.PathValue("userId"))
+	if !ok {
 		return
 	}
 
 	q := r.URL.Query()
-	limit := queryInt(q, "Limit", 16)
-	if limit <= 0 {
-		limit = 16
-	}
+	_, limit := parsePageParams(q, 16)
 	kinds := parseIncludeItemTypes(queryParam(q, "IncludeItemTypes"))
 	fields := parseRequestedFields(queryParam(q, "Fields"))
 
+	parentID, ok := parseOptionalQueryID(w, q, "ParentId")
+	if !ok {
+		return
+	}
+
 	var rawItems []catalog.ItemSummary
-	if rawParent := strings.TrimSpace(queryParam(q, "ParentId")); rawParent != "" {
-		parentID, err := idcodec.ParseFlexibleID(rawParent)
-		if err != nil {
-			writeEmbyError(w, http.StatusBadRequest, "invalid ParentId")
-			return
-		}
-		var singleKind catalog.ItemKind
-		if len(kinds) == 1 {
-			singleKind = kinds[0]
-		}
-		items, _, err := a.catalog.BrowseLibrary(r.Context(), access, parentID, singleKind, catalog.SortByAddedAt, true, 0, limit)
+	if parentID > 0 {
+		items, _, err := a.catalog.BrowseLibrary(r.Context(), access, parentID, singleItemKind(kinds), catalog.SortByAddedAt, true, 0, limit)
 		if err != nil {
 			writeCatalogError(w, err)
 			return
@@ -113,31 +81,16 @@ func (a *Adapter) handleUserItemsLatest(w http.ResponseWriter, r *http.Request) 
 
 // GET /emby/Users/{userId}/Items/Resume
 func (a *Adapter) handleUserItemsResume(w http.ResponseWriter, r *http.Request) {
-	if a.catalog == nil {
-		writeEmbyError(w, http.StatusServiceUnavailable, "catalog service unavailable")
-		return
-	}
-	principal, _ := principalFromContext(r.Context())
-	_, access, status, msg := a.resolveUserAccess(r.Context(), principal, r.PathValue("userId"))
-	if status != 0 {
-		writeEmbyError(w, status, msg)
+	_, access, ok := a.requireCatalogAccess(w, r, r.PathValue("userId"))
+	if !ok {
 		return
 	}
 
 	q := r.URL.Query()
-	startIndex := max(queryInt(q, "StartIndex", 0), 0)
-	limit := queryInt(q, "Limit", 20)
-	if limit <= 0 {
-		limit = 20
-	}
-	var parentID int64
-	if rawParent := strings.TrimSpace(queryParam(q, "ParentId")); rawParent != "" {
-		id, err := idcodec.ParseFlexibleID(rawParent)
-		if err != nil {
-			writeEmbyError(w, http.StatusBadRequest, "invalid ParentId")
-			return
-		}
-		parentID = id
+	startIndex, limit := parsePageParams(q, 20)
+	parentID, ok := parseOptionalQueryID(w, q, "ParentId")
+	if !ok {
+		return
 	}
 	kinds := parseIncludeItemTypes(queryParam(q, "IncludeItemTypes"))
 	fields := parseRequestedFields(queryParam(q, "Fields"))
@@ -151,53 +104,25 @@ func (a *Adapter) handleUserItemsResume(w http.ResponseWriter, r *http.Request) 
 		writeCatalogError(w, err)
 		return
 	}
-
-	filtered := filterSummaries(resumeItems, parentID, kinds)
-	total := len(filtered)
-	paged := slicePage(filtered, startIndex, limit)
-
-	writeJSON(w, http.StatusOK, itemsResultDto{
-		Items:            a.projectItems(r.Context(), access, paged, fields),
-		TotalRecordCount: total,
-		StartIndex:       startIndex,
-	})
+	a.writeSlicedItems(w, r, access, filterSummaries(resumeItems, parentID, kinds), startIndex, limit, fields)
 }
 
 // GET /emby/Shows/NextUp
 func (a *Adapter) handleShowsNextUp(w http.ResponseWriter, r *http.Request) {
-	if a.catalog == nil {
-		writeEmbyError(w, http.StatusServiceUnavailable, "catalog service unavailable")
-		return
-	}
-	principal, _ := principalFromContext(r.Context())
 	q := r.URL.Query()
-	_, access, status, msg := a.resolveUserAccess(r.Context(), principal, queryParam(q, "UserId"))
-	if status != 0 {
-		writeEmbyError(w, status, msg)
+	_, access, ok := a.requireCatalogAccess(w, r, queryParam(q, "UserId"))
+	if !ok {
 		return
 	}
 
-	startIndex := max(queryInt(q, "StartIndex", 0), 0)
-	limit := queryInt(q, "Limit", 20)
-	if limit <= 0 {
-		limit = 20
+	startIndex, limit := parsePageParams(q, 20)
+	parentID, ok := parseOptionalQueryID(w, q, "ParentId")
+	if !ok {
+		return
 	}
-	var parentID, seriesID int64
-	if rawParent := strings.TrimSpace(queryParam(q, "ParentId")); rawParent != "" {
-		id, err := idcodec.ParseFlexibleID(rawParent)
-		if err != nil {
-			writeEmbyError(w, http.StatusBadRequest, "invalid ParentId")
-			return
-		}
-		parentID = id
-	}
-	if rawSeries := strings.TrimSpace(queryParam(q, "SeriesId")); rawSeries != "" {
-		id, err := idcodec.ParseFlexibleID(rawSeries)
-		if err != nil {
-			writeEmbyError(w, http.StatusBadRequest, "invalid SeriesId")
-			return
-		}
-		seriesID = id
+	seriesID, ok := parseOptionalQueryID(w, q, "SeriesId")
+	if !ok {
+		return
 	}
 	fields := parseRequestedFields(queryParam(q, "Fields"))
 
@@ -209,22 +134,12 @@ func (a *Adapter) handleShowsNextUp(w http.ResponseWriter, r *http.Request) {
 
 	filtered := make([]catalog.ItemSummary, 0, len(nextUpItems))
 	for _, it := range nextUpItems {
-		if parentID > 0 && it.LibraryID != parentID {
-			continue
-		}
-		if seriesID > 0 && it.SeriesID != seriesID {
+		if (parentID > 0 && it.LibraryID != parentID) || (seriesID > 0 && it.SeriesID != seriesID) {
 			continue
 		}
 		filtered = append(filtered, it)
 	}
-	total := len(filtered)
-	paged := slicePage(filtered, startIndex, limit)
-
-	writeJSON(w, http.StatusOK, itemsResultDto{
-		Items:            a.projectItems(r.Context(), access, paged, fields),
-		TotalRecordCount: total,
-		StartIndex:       startIndex,
-	})
+	a.writeSlicedItems(w, r, access, filtered, startIndex, limit, fields)
 }
 
 type itemListFilter struct {
@@ -244,18 +159,16 @@ func parseItemListFilter(r *http.Request) (itemListFilter, error) {
 	q := r.URL.Query()
 	var f itemListFilter
 
-	if rawFilters := strings.TrimSpace(queryParam(q, "Filters")); rawFilters != "" {
-		for _, part := range strings.Split(rawFilters, ",") {
-			switch strings.ToLower(strings.TrimSpace(part)) {
-			case "isunplayed":
-				v := false
-				f.wantPlayed = &v
-			case "isplayed":
-				v := true
-				f.wantPlayed = &v
-			case "isfavorite":
-				f.wantFavorite = true
-			}
+	for _, part := range strings.Split(queryParam(q, "Filters"), ",") {
+		switch strings.ToLower(strings.TrimSpace(part)) {
+		case "isunplayed":
+			v := false
+			f.wantPlayed = &v
+		case "isplayed":
+			v := true
+			f.wantPlayed = &v
+		case "isfavorite":
+			f.wantFavorite = true
 		}
 	}
 	if p := queryBoolPtr(q, "IsPlayed"); p != nil {
@@ -265,19 +178,12 @@ func parseItemListFilter(r *http.Request) (itemListFilter, error) {
 		f.wantFavorite = true
 	}
 
-	if rawGenres := strings.TrimSpace(queryParam(q, "Genres")); rawGenres != "" {
-		for _, part := range strings.FieldsFunc(rawGenres, func(r rune) bool { return r == ',' || r == '|' }) {
-			if g := strings.ToLower(strings.TrimSpace(part)); g != "" {
-				f.genres = append(f.genres, g)
-			}
-		}
-	}
+	f.genres = splitListLower(queryParam(q, "Genres"))
 
 	if rawYears := strings.TrimSpace(queryParam(q, "Years")); rawYears != "" {
 		f.years = make(map[int]struct{})
 		for _, part := range strings.Split(rawYears, ",") {
-			part = strings.TrimSpace(part)
-			if part == "" {
+			if part = strings.TrimSpace(part); part == "" {
 				continue
 			}
 			yr, err := strconv.Atoi(part)
@@ -293,8 +199,7 @@ func parseItemListFilter(r *http.Request) (itemListFilter, error) {
 	if rawIDs := strings.TrimSpace(queryParam(q, "Ids")); rawIDs != "" {
 		seen := make(map[int64]struct{})
 		for _, part := range strings.Split(rawIDs, ",") {
-			part = strings.TrimSpace(part)
-			if part == "" {
+			if part = strings.TrimSpace(part); part == "" {
 				continue
 			}
 			id, err := idcodec.ParseFlexibleID(part)
@@ -361,8 +266,7 @@ func (a *Adapter) filterByGenresBatch(
 	}
 	out := make([]catalog.ItemSummary, 0, len(candidates))
 	for start := 0; start < len(candidates); start += embyBrowseChunkSize {
-		end := min(start+embyBrowseChunkSize, len(candidates))
-		chunk := candidates[start:end]
+		chunk := candidates[start:min(start+embyBrowseChunkSize, len(candidates))]
 		ids := make([]int64, len(chunk))
 		for i := range chunk {
 			ids[i] = chunk[i].ID
@@ -382,23 +286,12 @@ func (a *Adapter) filterByGenresBatch(
 
 func matchesNameStartsWith(it catalog.ItemSummary, prefixLower string) bool {
 	if prefixLower == "#" {
-		name := strings.TrimSpace(it.SortTitle)
-		if name == "" {
-			name = strings.TrimSpace(it.Title)
-		}
+		name := firstNonEmpty(it.SortTitle, it.Title)
 		r, _ := utf8.DecodeRuneInString(name)
-		if r == utf8.RuneError {
-			return false
-		}
-		return !unicode.IsLetter(r)
+		return r != utf8.RuneError && !unicode.IsLetter(r)
 	}
-	if strings.HasPrefix(strings.ToLower(it.Title), prefixLower) {
-		return true
-	}
-	if it.SortTitle != "" && strings.HasPrefix(strings.ToLower(it.SortTitle), prefixLower) {
-		return true
-	}
-	return false
+	return strings.HasPrefix(strings.ToLower(it.Title), prefixLower) ||
+		(it.SortTitle != "" && strings.HasPrefix(strings.ToLower(it.SortTitle), prefixLower))
 }
 
 func detailMatchesGenres(detail *catalog.ItemDetail, wantGenres []string) bool {
@@ -464,10 +357,7 @@ func (a *Adapter) browseLibraryFiltered(
 	desc bool,
 	startIndex, limit int,
 ) ([]catalog.ItemSummary, int, error) {
-	var singleKind catalog.ItemKind
-	if len(kinds) == 1 {
-		singleKind = kinds[0]
-	}
+	singleKind := singleItemKind(kinds)
 	var (
 		paged   []catalog.ItemSummary
 		total   int
@@ -478,17 +368,19 @@ func (a *Adapter) browseLibraryFiltered(
 	}
 	summaryFilter := f
 	summaryFilter.genres = nil
-	flushPending := func() {
-		if len(pending) == 0 {
-			return
-		}
-		matched := a.filterByGenresBatch(ctx, access, pending, f.genres)
-		for _, it := range matched {
+	collect := func(items []catalog.ItemSummary) {
+		for _, it := range items {
 			if total >= startIndex && len(paged) < limit {
 				paged = append(paged, it)
 			}
 			total++
 		}
+	}
+	flushPending := func() {
+		if len(pending) == 0 {
+			return
+		}
+		collect(a.filterByGenresBatch(ctx, access, pending, f.genres))
 		pending = pending[:0]
 	}
 	for offset := 0; ; offset += embyBrowseChunkSize {
@@ -510,12 +402,7 @@ func (a *Adapter) browseLibraryFiltered(
 				flushPending()
 			}
 		} else {
-			for _, it := range filtered {
-				if total >= startIndex && len(paged) < limit {
-					paged = append(paged, it)
-				}
-				total++
-			}
+			collect(filtered)
 		}
 		if offset+len(chunk) >= libTotal {
 			break
@@ -527,27 +414,13 @@ func (a *Adapter) browseLibraryFiltered(
 
 // GET /emby/Users/{userId}/Items (and GET /emby/Items)
 func (a *Adapter) handleUserItems(w http.ResponseWriter, r *http.Request) {
-	if a.catalog == nil {
-		writeEmbyError(w, http.StatusServiceUnavailable, "catalog service unavailable")
-		return
-	}
-	principal, _ := principalFromContext(r.Context())
-	rawUserID := r.PathValue("userId")
-	if rawUserID == "" {
-		rawUserID = queryParam(r.URL.Query(), "UserId")
-	}
-	_, access, status, msg := a.resolveUserAccess(r.Context(), principal, rawUserID)
-	if status != 0 {
-		writeEmbyError(w, status, msg)
+	_, access, ok := a.requireCatalogAccess(w, r, pathOrQueryUserID(r))
+	if !ok {
 		return
 	}
 
 	q := r.URL.Query()
-	startIndex := max(queryInt(q, "StartIndex", 0), 0)
-	limit := queryInt(q, "Limit", 50)
-	if limit <= 0 {
-		limit = 50
-	}
+	startIndex, limit := parsePageParams(q, 50)
 	sortBy := parseSortField(queryParam(q, "SortBy"))
 	desc := strings.EqualFold(strings.TrimSpace(queryParam(q, "SortOrder")), "Descending")
 	kinds := parseIncludeItemTypes(queryParam(q, "IncludeItemTypes"))
@@ -559,15 +432,9 @@ func (a *Adapter) handleUserItems(w http.ResponseWriter, r *http.Request) {
 		writeEmbyError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-
-	var parentID int64
-	if rawParent := strings.TrimSpace(queryParam(q, "ParentId")); rawParent != "" {
-		id, err := idcodec.ParseFlexibleID(rawParent)
-		if err != nil {
-			writeEmbyError(w, http.StatusBadRequest, "invalid ParentId")
-			return
-		}
-		parentID = id
+	parentID, ok := parseOptionalQueryID(w, q, "ParentId")
+	if !ok {
+		return
 	}
 
 	// Direct lookup path when Ids= is provided.
@@ -588,18 +455,11 @@ func (a *Adapter) handleUserItems(w http.ResponseWriter, r *http.Request) {
 			}
 			resolved = append(resolved, summary)
 		}
-		filtered := filterSummaries(resolved, parentID, kinds)
-		filtered = a.applyItemListFilter(r.Context(), access, filtered, listFilter)
+		filtered := a.applyItemListFilter(r.Context(), access, filterSummaries(resolved, parentID, kinds), listFilter)
 		if strings.TrimSpace(queryParam(q, "SortBy")) != "" {
 			sortItemSummaries(filtered, sortBy, desc)
 		}
-		total := len(filtered)
-		paged := slicePage(filtered, startIndex, limit)
-		writeJSON(w, http.StatusOK, itemsResultDto{
-			Items:            a.projectItems(r.Context(), access, paged, fields),
-			TotalRecordCount: total,
-			StartIndex:       startIndex,
-		})
+		a.writeSlicedItems(w, r, access, filtered, startIndex, limit, fields)
 		return
 	}
 
@@ -617,15 +477,8 @@ func (a *Adapter) handleUserItems(w http.ResponseWriter, r *http.Request) {
 			writeCatalogError(w, err)
 			return
 		}
-		filtered := filterSummaries(hits, parentID, nil)
-		filtered = a.applyItemListFilter(r.Context(), access, filtered, listFilter)
-		total := len(filtered)
-		paged := slicePage(filtered, startIndex, limit)
-		writeJSON(w, http.StatusOK, itemsResultDto{
-			Items:            a.projectItems(r.Context(), access, paged, fields),
-			TotalRecordCount: total,
-			StartIndex:       startIndex,
-		})
+		filtered := a.applyItemListFilter(r.Context(), access, filterSummaries(hits, parentID, nil), listFilter)
+		a.writeSlicedItems(w, r, access, filtered, startIndex, limit, fields)
 		return
 	}
 
@@ -639,7 +492,6 @@ func (a *Adapter) handleUserItems(w http.ResponseWriter, r *http.Request) {
 		isLib := a.isAccessibleLibrary(r.Context(), access, parentID)
 		tryContainerDrillDown := !isLib || (!recursive && requestsOnlyContainerChildren(queryParam(q, "IncludeItemTypes"), kinds))
 
-		// Check if ParentId refers to an existing container item (Series, Season, or MusicAlbum).
 		if tryContainerDrillDown {
 			if parentSummary, err := a.catalog.GetItemSummary(r.Context(), access, parentID); err == nil {
 				var children []catalog.ItemSummary
@@ -651,57 +503,36 @@ func (a *Adapter) handleUserItems(w http.ResponseWriter, r *http.Request) {
 				case catalog.KindAlbum:
 					children, err = a.catalog.AlbumDrillDown(r.Context(), access, parentSummary.ID)
 				}
-				if err == nil && (parentSummary.Kind == catalog.KindSeries || parentSummary.Kind == catalog.KindSeason || parentSummary.Kind == catalog.KindAlbum) {
-					filtered := filterSummaries(children, 0, kinds)
-					filtered = a.applyItemListFilter(r.Context(), access, filtered, listFilter)
-					total := len(filtered)
-					paged := slicePage(filtered, startIndex, limit)
-					writeJSON(w, http.StatusOK, itemsResultDto{
-						Items:            a.projectItems(r.Context(), access, paged, fields),
-						TotalRecordCount: total,
-						StartIndex:       startIndex,
-					})
+				if err == nil && parentSummary.Kind.IsContainer() {
+					filtered := a.applyItemListFilter(r.Context(), access, filterSummaries(children, 0, kinds), listFilter)
+					a.writeSlicedItems(w, r, access, filtered, startIndex, limit, fields)
 					return
 				}
 			}
 		}
 
-		// Fast path: single library grid served directly from sharded CQRS index when no post-filters are active.
+		// Fast path: single library grid served directly from index when no post-filters are active.
 		if len(kinds) <= 1 && !listFilter.hasPostFilters() {
-			var kind catalog.ItemKind
-			if len(kinds) == 1 {
-				kind = kinds[0]
-			}
-			items, total, err := a.catalog.BrowseLibrary(r.Context(), access, parentID, kind, sortBy, desc, startIndex, limit)
+			items, total, err := a.catalog.BrowseLibrary(r.Context(), access, parentID, singleItemKind(kinds), sortBy, desc, startIndex, limit)
 			if err != nil {
 				writeCatalogError(w, err)
 				return
 			}
-			writeJSON(w, http.StatusOK, itemsResultDto{
-				Items:            a.projectItems(r.Context(), access, items, fields),
-				TotalRecordCount: total,
-				StartIndex:       startIndex,
-			})
+			a.writePagedItems(w, r, access, items, total, startIndex, fields)
 			return
 		}
 
-		// Filtered single-library browse (multiple IncludeItemTypes or post-filters active).
 		if !access.AllowsLibrary(parentID) {
 			writeCatalogError(w, catalog.ErrForbidden)
 			return
 		}
 		if a.catalog.SupportsLongTail() {
-			ltFilter := buildLongTailFilter(parentID, kinds, listFilter, sortBy, desc, startIndex, limit)
-			items, total, err := a.catalog.QueryLongTail(r.Context(), access, ltFilter)
+			items, total, err := a.catalog.QueryLongTail(r.Context(), access, buildLongTailFilter(parentID, kinds, listFilter, sortBy, desc, startIndex, limit))
 			if err != nil {
 				writeCatalogError(w, err)
 				return
 			}
-			writeJSON(w, http.StatusOK, itemsResultDto{
-				Items:            a.projectItems(r.Context(), access, items, fields),
-				TotalRecordCount: total,
-				StartIndex:       startIndex,
-			})
+			a.writePagedItems(w, r, access, items, total, startIndex, fields)
 			return
 		}
 		paged, total, err := a.browseLibraryFiltered(r.Context(), access, parentID, kinds, listFilter, sortBy, desc, startIndex, limit)
@@ -709,50 +540,31 @@ func (a *Adapter) handleUserItems(w http.ResponseWriter, r *http.Request) {
 			writeCatalogError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, itemsResultDto{
-			Items:            a.projectItems(r.Context(), access, paged, fields),
-			TotalRecordCount: total,
-			StartIndex:       startIndex,
-		})
+		a.writePagedItems(w, r, access, paged, total, startIndex, fields)
 		return
 	}
 
 	// Cross-library browse across all authorized libraries.
-	// When the user has exactly one authorized library and no post-filters, route
-	// directly to BrowseLibrary's single-library O(1)-count indexed path.
 	if len(kinds) <= 1 && !listFilter.hasPostFilters() && !access.AllLibraries && len(access.AllowedLibraries) == 1 {
 		var onlyLibID int64
 		for id := range access.AllowedLibraries {
 			onlyLibID = id
 		}
-		var singleKind catalog.ItemKind
-		if len(kinds) == 1 {
-			singleKind = kinds[0]
-		}
-		items, total, err := a.catalog.BrowseLibrary(r.Context(), access, onlyLibID, singleKind, sortBy, desc, startIndex, limit)
+		items, total, err := a.catalog.BrowseLibrary(r.Context(), access, onlyLibID, singleItemKind(kinds), sortBy, desc, startIndex, limit)
 		if err != nil {
 			writeCatalogError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, itemsResultDto{
-			Items:            a.projectItems(r.Context(), access, items, fields),
-			TotalRecordCount: total,
-			StartIndex:       startIndex,
-		})
+		a.writePagedItems(w, r, access, items, total, startIndex, fields)
 		return
 	}
 	if a.catalog.SupportsLongTail() {
-		ltFilter := buildLongTailFilter(0, kinds, listFilter, sortBy, desc, startIndex, limit)
-		items, total, err := a.catalog.QueryLongTail(r.Context(), access, ltFilter)
+		items, total, err := a.catalog.QueryLongTail(r.Context(), access, buildLongTailFilter(0, kinds, listFilter, sortBy, desc, startIndex, limit))
 		if err != nil {
 			writeCatalogError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, itemsResultDto{
-			Items:            a.projectItems(r.Context(), access, items, fields),
-			TotalRecordCount: total,
-			StartIndex:       startIndex,
-		})
+		a.writePagedItems(w, r, access, items, total, startIndex, fields)
 		return
 	}
 	views, err := a.catalog.ListLibraries(r.Context(), access)
@@ -760,12 +572,9 @@ func (a *Adapter) handleUserItems(w http.ResponseWriter, r *http.Request) {
 		writeCatalogError(w, err)
 		return
 	}
+	singleKind := singleItemKind(kinds)
 	var merged []catalog.ItemSummary
 	for _, view := range views {
-		var singleKind catalog.ItemKind
-		if len(kinds) == 1 {
-			singleKind = kinds[0]
-		}
 		for offset := 0; ; offset += embyBrowseChunkSize {
 			chunk, libTotal, err := a.catalog.BrowseLibrary(r.Context(), access, view.ID, singleKind, sortBy, desc, offset, embyBrowseChunkSize)
 			if err != nil || len(chunk) == 0 {
@@ -774,39 +583,24 @@ func (a *Adapter) handleUserItems(w http.ResponseWriter, r *http.Request) {
 			if len(kinds) > 1 {
 				chunk = filterSummaries(chunk, 0, kinds)
 			}
-			chunk = a.applyItemListFilter(r.Context(), access, chunk, listFilter)
-			merged = append(merged, chunk...)
+			merged = append(merged, a.applyItemListFilter(r.Context(), access, chunk, listFilter)...)
 			if offset+len(chunk) >= libTotal {
 				break
 			}
 		}
 	}
 	sortItemSummaries(merged, sortBy, desc)
-	total := len(merged)
-	paged := slicePage(merged, startIndex, limit)
-	writeJSON(w, http.StatusOK, itemsResultDto{
-		Items:            a.projectItems(r.Context(), access, paged, fields),
-		TotalRecordCount: total,
-		StartIndex:       startIndex,
-	})
+	a.writeSlicedItems(w, r, access, merged, startIndex, limit, fields)
 }
 
 // GET /emby/Users/{userId}/Items/{itemId}
 func (a *Adapter) handleUserItemDetail(w http.ResponseWriter, r *http.Request) {
-	if a.catalog == nil {
-		writeEmbyError(w, http.StatusServiceUnavailable, "catalog service unavailable")
+	_, access, ok := a.requireCatalogAccess(w, r, r.PathValue("userId"))
+	if !ok {
 		return
 	}
-	principal, _ := principalFromContext(r.Context())
-	_, access, status, msg := a.resolveUserAccess(r.Context(), principal, r.PathValue("userId"))
-	if status != 0 {
-		writeEmbyError(w, status, msg)
-		return
-	}
-
-	itemID, err := idcodec.ParseFlexibleID(r.PathValue("itemId"))
-	if err != nil {
-		writeEmbyError(w, http.StatusBadRequest, "invalid itemId")
+	itemID, ok := parsePathID(w, r, "itemId", "itemId")
+	if !ok {
 		return
 	}
 

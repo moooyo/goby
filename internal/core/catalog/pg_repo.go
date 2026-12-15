@@ -21,6 +21,7 @@ var (
 	_ DrillDownFallbackRepository      = (*PGRepository)(nil)
 	_ AlbumDrillDownFallbackRepository = (*PGRepository)(nil)
 	_ BatchDetailRepository            = (*PGRepository)(nil)
+	_ ItemKindCountRepository          = (*PGRepository)(nil)
 	_ UserItemStatePointLoader         = (*PGRepository)(nil)
 )
 
@@ -168,6 +169,54 @@ func (r *PGRepository) ListLibraries(ctx context.Context) ([]LibraryView, error)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("catalog: iterate libraries: %w", err)
+	}
+	return out, nil
+}
+
+func buildCountItemsByKindQuery(access UserAccess, libraryIDs []int64) (string, []any) {
+	args := []any{libraryIDs}
+	conds := []string{"ci.library_id = ANY($1::bigint[])", "ci.deleted_at IS NULL"}
+	metaJoin := ""
+	if access.MaxParentalRating != nil {
+		args = append(args, *access.MaxParentalRating)
+		conds = append(conds, fmt.Sprintf("(ci.parental_rating IS NULL OR ci.parental_rating <= $%d)", len(args)))
+	}
+	if blockedTags := normalizeBlockedTagsLower(access.BlockedTags); len(blockedTags) > 0 {
+		metaJoin = " LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id"
+		args = append(args, blockedTags)
+		conds = append(conds, blockedTagsNotMatchSQL("cm.tags", fmt.Sprintf("$%d", len(args))))
+	}
+	q := fmt.Sprintf("SELECT ci.kind, COUNT(*)::int FROM catalog_items ci%s WHERE %s GROUP BY ci.kind", metaJoin, strings.Join(conds, " AND "))
+	return q, args
+}
+
+// CountItemsByKind returns active item counts grouped by ItemKind across libraryIDs
+// in a single indexed SQL query (pure Index-Only Scan on catalog_items_library_active_idx
+// when no parental-rating or blocked-tag filters are active).
+func (r *PGRepository) CountItemsByKind(ctx context.Context, access UserAccess, libraryIDs []int64) (map[ItemKind]int, error) {
+	if err := r.ensurePool(); err != nil {
+		return nil, err
+	}
+	out := make(map[ItemKind]int)
+	if len(libraryIDs) == 0 {
+		return out, nil
+	}
+	q, args := buildCountItemsByKindQuery(access, libraryIDs)
+	rows, err := r.pool.Query(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("catalog: count items by kind: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var kind string
+		var cnt int
+		if err := rows.Scan(&kind, &cnt); err != nil {
+			return nil, fmt.Errorf("catalog: scan item kind count: %w", err)
+		}
+		out[ItemKind(kind)] = cnt
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("catalog: iterate item kind counts: %w", err)
 	}
 	return out, nil
 }

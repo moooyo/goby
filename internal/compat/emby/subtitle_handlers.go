@@ -9,7 +9,6 @@ import (
 
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
-	"github.com/moooyo/goby/internal/kernel/idcodec"
 	"github.com/moooyo/goby/internal/kernel/subtitle"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
@@ -45,14 +44,12 @@ func (a *Adapter) handleVideoSubtitle(w http.ResponseWriter, r *http.Request) {
 		startPosTicks = v
 	}
 
-	itemID, err := idcodec.ParseFlexibleID(r.PathValue("itemId"))
-	if err != nil {
-		writeEmbyError(w, http.StatusBadRequest, "invalid itemId")
+	itemID, ok := parsePathID(w, r, "itemId", "itemId")
+	if !ok {
 		return
 	}
-	mediaSourceID, err := idcodec.ParseFlexibleID(r.PathValue("mediaSourceId"))
-	if err != nil {
-		writeEmbyError(w, http.StatusBadRequest, "invalid mediaSourceId")
+	mediaSourceID, ok := parsePathID(w, r, "mediaSourceId", "mediaSourceId")
+	if !ok {
 		return
 	}
 	streamIndex, err := strconv.Atoi(strings.TrimSpace(r.PathValue("index")))
@@ -63,17 +60,8 @@ func (a *Adapter) handleVideoSubtitle(w http.ResponseWriter, r *http.Request) {
 
 	var subStream catalog.MediaStream
 	if tok := extractEmbyToken(r); tok != "" {
-		if a.identity == nil {
-			writeEmbyError(w, http.StatusServiceUnavailable, "identity service unavailable")
-			return
-		}
-		p, err := a.identity.ResolveToken(r.Context(), tok)
-		if err != nil {
-			if errors.Is(err, identity.ErrDisabled) {
-				writeEmbyError(w, http.StatusForbidden, "user account disabled")
-				return
-			}
-			writeEmbyError(w, http.StatusUnauthorized, "invalid or expired token")
+		p, ok := a.resolveEmbyToken(w, r, tok)
+		if !ok {
 			return
 		}
 		detail, err := a.catalog.GetDetailStatic(r.Context(), userAccessFromUser(p.User), itemID)
@@ -83,31 +71,21 @@ func (a *Adapter) handleVideoSubtitle(w http.ResponseWriter, r *http.Request) {
 		}
 		var found bool
 		subStream, found = findSubtitleStream(detail.Versions, mediaSourceID, streamIndex)
-		if !found {
-			writeEmbyError(w, http.StatusNotFound, "subtitle stream not found")
-			return
-		}
-		if subStream.BlobKey == "" && (a.mediaPlane == nil || subStream.IsExternal || !isTextSubtitleCodec(subStream.Codec)) {
+		if !found || (subStream.BlobKey == "" && (subStream.IsExternal || !isTextSubtitleCodec(subStream.Codec))) {
 			writeEmbyError(w, http.StatusNotFound, "subtitle stream not found")
 			return
 		}
 	} else if ticket.ExtractQueryParam(r.URL.RawQuery, ticket.QueryParam) != "" {
-		if a.mediaPlane == nil {
-			writeEmbyError(w, http.StatusServiceUnavailable, "media service unavailable")
-			return
-		}
 		if a.identity == nil {
 			writeEmbyError(w, http.StatusServiceUnavailable, "identity service unavailable")
 			return
 		}
-
 		// Fast-reject malformed, unknown-epoch, and expired b1 tickets BEFORE any
 		// catalog or identity lookup to prevent pre-auth DB lookup amplification.
 		if !a.precheckBlobTicket(r) {
 			writeEmbyError(w, http.StatusUnauthorized, "invalid or expired ticket")
 			return
 		}
-
 		// Resolve subtitle blobKey and verify the object-bound HMAC + revocation
 		// cache BEFORE touching identity.GetUser.
 		detail, err := a.catalog.GetDetailStatic(r.Context(), catalog.UserAccess{AllLibraries: true}, itemID)
@@ -121,28 +99,8 @@ func (a *Adapter) handleVideoSubtitle(w http.ResponseWriter, r *http.Request) {
 			writeEmbyError(w, http.StatusUnauthorized, "invalid or expired ticket")
 			return
 		}
-
-		claims, err := a.mediaPlane.AuthorizeBlobRequest(r, subStream.BlobKey)
-		if err != nil {
-			if errors.Is(err, mediaplane.ErrForbidden) {
-				writeEmbyError(w, http.StatusForbidden, "ticket scope mismatch")
-				return
-			}
-			writeEmbyError(w, http.StatusUnauthorized, "invalid or expired ticket")
-			return
-		}
-
-		u, err := a.identity.GetUser(r.Context(), claims.UserID)
-		if err != nil {
-			writeEmbyError(w, http.StatusUnauthorized, "invalid ticket user")
-			return
-		}
-		if u.Disabled {
-			writeEmbyError(w, http.StatusForbidden, "user account disabled")
-			return
-		}
-		if claims.PolicyVersion < u.PolicyVersion {
-			writeEmbyError(w, http.StatusUnauthorized, "stale ticket policy")
+		u, ok := a.authorizeBlobTicketForUser(w, r, subStream.BlobKey)
+		if !ok {
 			return
 		}
 		if !userAccessFromUser(u).AllowsItem(&detail.ItemSummary) {
@@ -170,9 +128,9 @@ func (a *Adapter) handleVideoSubtitle(w http.ResponseWriter, r *http.Request) {
 		if extractErr != nil {
 			if errors.Is(extractErr, mediaplane.ErrTrackNotFound) {
 				writeEmbyError(w, http.StatusNotFound, "subtitle stream not found")
-				return
+			} else {
+				writeMediaPlaneError(w, extractErr)
 			}
-			writeMediaPlaneError(w, extractErr)
 			return
 		}
 		out = extracted
@@ -182,12 +140,7 @@ func (a *Adapter) handleVideoSubtitle(w http.ResponseWriter, r *http.Request) {
 			writeMediaPlaneError(w, err)
 			return
 		}
-
-		srcCodec := normalizeSubtitleCodec(subStream.Codec)
-		if srcCodec == "" {
-			srcCodec = reqFmt
-		}
-
+		srcCodec := firstNonEmpty(normalizeSubtitleCodec(subStream.Codec), reqFmt)
 		if reqFmt == srcCodec && reqFmt != "vtt" {
 			out = raw
 		} else {
@@ -204,16 +157,13 @@ func (a *Adapter) handleVideoSubtitle(w http.ResponseWriter, r *http.Request) {
 		out = []byte(subtitle.ShiftTimestamps(string(out), reqFmt, offsetMS))
 	}
 
-	contentType := subtitle.ContentType(reqFmt)
-	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Content-Type", subtitle.ContentType(reqFmt))
 	w.Header().Set("Cache-Control", subtitleCacheControl)
 	w.Header().Set("Content-Length", strconv.Itoa(len(out)))
-	if r.Method == http.MethodHead {
-		w.WriteHeader(http.StatusOK)
-		return
-	}
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(out)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(out)
+	}
 }
 
 func (a *Adapter) mintSubtitleBlobTicket(principal identity.Principal, blobKey string) string {
@@ -234,26 +184,15 @@ func (a *Adapter) mintSubtitleBlobTicket(principal identity.Principal, blobKey s
 }
 
 // precheckBlobTicket validates b1 blob-ticket syntax, key-epoch membership, and
-// expiry via MediaPlane strictly before any catalog or identity lookup. Because
-// b1 tickets bind their 128-bit HMAC to the full target BlobKey while carrying
-// only an 8-char prefix in the token, full MAC and revocation verification runs
-// immediately after resolving the target BlobKey.
+// expiry via MediaPlane strictly before any catalog or identity lookup.
 func (a *Adapter) precheckBlobTicket(r *http.Request) bool {
 	if a.mediaPlane == nil || r == nil || r.URL == nil {
 		return false
 	}
-	tok := ticket.ExtractQueryParam(r.URL.RawQuery, ticket.QueryParam)
-	if tok == "" {
-		return false
-	}
-	blobPrefix, ok := extractBlobTicketPrefix(tok)
+	blobPrefix, ok := extractBlobTicketPrefix(ticket.ExtractQueryParam(r.URL.RawQuery, ticket.QueryParam))
 	if !ok {
 		return false
 	}
-	// Pick a valid probe key whose prefix is guaranteed to differ from
-	// blobPrefix so VerifyBlob runs full syntax, strict base64, live key-epoch,
-	// and clock-expiry checks and returns ErrScopeMismatch (mediaplane.ErrForbidden)
-	// only when all pre-MAC checks succeed.
 	probeKey := "a"
 	if blobPrefix == "a" {
 		probeKey = "b"
@@ -269,8 +208,7 @@ func extractBlobTicketPrefix(tok string) (string, bool) {
 	}
 	// b1.<epoch>.<userID>.<sessionID>.<policyVer>.<authGen>.<expUnix>.<blobPrefix8>.<mac22>
 	for range 6 {
-		_, rest, ok = strings.Cut(rest, ".")
-		if !ok {
+		if _, rest, ok = strings.Cut(rest, "."); !ok {
 			return "", false
 		}
 	}
@@ -312,15 +250,10 @@ func findSubtitleStream(versions []catalog.MediaVersion, assetID int64, streamIn
 // back to WebVTT ("vtt").
 func chooseExternalSubtitleFormat(storedCodec, subLang, container string, profiles []embySubtitleProfile) string {
 	norm := normalizeSubtitleCodec(storedCodec)
-	if norm == "vtt" {
-		return "vtt"
-	}
 	if norm == "ass" || norm == "ssa" || norm == "srt" {
 		for _, sp := range profiles {
-			if !strings.EqualFold(strings.TrimSpace(sp.Method), "External") {
-				continue
-			}
-			if !subtitleProfileMatchesContext(sp, subLang, container) {
+			if !strings.EqualFold(strings.TrimSpace(sp.Method), "External") ||
+				!subtitleProfileMatchesContext(sp, subLang, container) {
 				continue
 			}
 			pf := normalizeSubtitleCodec(sp.Format)
@@ -334,19 +267,11 @@ func chooseExternalSubtitleFormat(storedCodec, subLang, container string, profil
 
 func subtitleProfileMatchesContext(sp embySubtitleProfile, subLang, container string) bool {
 	if rawLang := strings.TrimSpace(sp.Language); rawLang != "" && strings.TrimSpace(subLang) != "" {
-		matched := false
 		subLower := strings.ToLower(strings.TrimSpace(subLang))
 		subDisp := subtitle.DisplayLanguage(subLower)
-		for _, tok := range strings.FieldsFunc(rawLang, func(r rune) bool { return r == ',' || r == '|' }) {
-			t := strings.ToLower(strings.TrimSpace(tok))
-			if t == "" {
-				continue
-			}
-			if t == "*" || t == "all" || t == subLower {
-				matched = true
-				break
-			}
-			if subDisp != "" && subtitle.DisplayLanguage(t) == subDisp {
+		matched := false
+		for _, t := range splitListLower(rawLang) {
+			if t == "*" || t == "all" || t == subLower || (subDisp != "" && subtitle.DisplayLanguage(t) == subDisp) {
 				matched = true
 				break
 			}
@@ -358,12 +283,8 @@ func subtitleProfileMatchesContext(sp embySubtitleProfile, subLang, container st
 	if rawCont := strings.TrimSpace(sp.Container); rawCont != "" && strings.TrimSpace(container) != "" {
 		wantCont := normalizeEmbyContainer(container)
 		matched := false
-		for _, tok := range strings.FieldsFunc(rawCont, func(r rune) bool { return r == ',' || r == '|' }) {
-			c := normalizeEmbyContainer(tok)
-			if c == "" {
-				continue
-			}
-			if c == "*" || c == wantCont {
+		for _, tok := range splitListLower(rawCont) {
+			if c := normalizeEmbyContainer(tok); c == "*" || c == wantCont {
 				matched = true
 				break
 			}
@@ -376,27 +297,21 @@ func subtitleProfileMatchesContext(sp embySubtitleProfile, subLang, container st
 }
 
 func normalizeEmbyContainer(c string) string {
-	switch strings.ToLower(strings.TrimSpace(c)) {
-	case "matroska":
+	s := strings.ToLower(strings.TrimSpace(c))
+	if s == "matroska" {
 		return "mkv"
-	default:
-		return strings.ToLower(strings.TrimSpace(c))
 	}
+	return s
 }
 
 func buildSubtitleDisplayTitle(st catalog.MediaStream) string {
-	base := strings.TrimSpace(st.Title)
-	if base == "" {
-		if lang := subtitle.DisplayLanguage(st.Language); lang != "" {
-			base = lang
-		} else if trimmedLang := strings.TrimSpace(st.Language); trimmedLang != "" {
-			base = strings.ToUpper(trimmedLang)
-		} else if codec := normalizeSubtitleCodec(st.Codec); codec != "" {
-			base = strings.ToUpper(codec)
-		} else {
-			base = "Unknown"
-		}
-	}
+	base := firstNonEmpty(
+		st.Title,
+		subtitle.DisplayLanguage(st.Language),
+		strings.ToUpper(strings.TrimSpace(st.Language)),
+		strings.ToUpper(normalizeSubtitleCodec(st.Codec)),
+		"Unknown",
+	)
 	lowerBase := strings.ToLower(base)
 	if st.IsForced && !strings.Contains(lowerBase, "forced") {
 		base += " - Forced"
@@ -417,16 +332,13 @@ func isTextSubtitleCodec(codec string) bool {
 }
 
 func normalizeSubtitleCodec(codec string) string {
-	switch strings.ToLower(strings.TrimPrefix(strings.TrimSpace(codec), ".")) {
-	case "srt", "subrip":
+	s := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(codec), "."))
+	switch s {
+	case "subrip":
 		return "srt"
-	case "ass":
-		return "ass"
-	case "ssa":
-		return "ssa"
-	case "vtt", "webvtt":
+	case "webvtt":
 		return "vtt"
 	default:
-		return strings.ToLower(strings.TrimPrefix(strings.TrimSpace(codec), "."))
+		return s
 	}
 }

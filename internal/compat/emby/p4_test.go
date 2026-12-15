@@ -803,3 +803,92 @@ func TestEmbyParentIDLibraryCollisionWithSeriesItem1(t *testing.T) {
 	}
 }
 
+type singleQueryCountsRepo struct {
+	libs        []catalog.LibraryView
+	countsByLib map[int64]map[catalog.ItemKind]int
+	countCalls  atomic.Int64
+	browseCalls atomic.Int64
+}
+
+func (r *singleQueryCountsRepo) ListLibraries(context.Context) ([]catalog.LibraryView, error) {
+	return r.libs, nil
+}
+
+func (r *singleQueryCountsRepo) GetItemDetail(context.Context, int64) (*catalog.ItemDetail, error) {
+	return nil, catalog.ErrNotFound
+}
+
+func (r *singleQueryCountsRepo) CountItemsByKind(_ context.Context, _ catalog.UserAccess, libraryIDs []int64) (map[catalog.ItemKind]int, error) {
+	r.countCalls.Add(1)
+	out := make(map[catalog.ItemKind]int)
+	for _, id := range libraryIDs {
+		for k, n := range r.countsByLib[id] {
+			out[k] += n
+		}
+	}
+	return out, nil
+}
+
+func (r *singleQueryCountsRepo) QueryLongTail(context.Context, catalog.UserAccess, catalog.LongTailFilter) ([]catalog.ItemSummary, int, error) {
+	r.browseCalls.Add(1)
+	return nil, 0, nil
+}
+
+func (r *singleQueryCountsRepo) QueryLibraryFallback(context.Context, catalog.UserAccess, int64, catalog.ItemKind, catalog.SortField, bool, int, int) ([]catalog.ItemSummary, int, error) {
+	r.browseCalls.Add(1)
+	return nil, 0, nil
+}
+
+func TestHandleItemCountsSingleQuery(t *testing.T) {
+	repo := &singleQueryCountsRepo{
+		libs: []catalog.LibraryView{
+			{ID: 1, Name: "Movies", Kind: catalog.LibraryKindMovie},
+			{ID: 2, Name: "TV", Kind: catalog.LibraryKindTV},
+			{ID: 3, Name: "Music", Kind: catalog.LibraryKindMusic},
+		},
+		countsByLib: map[int64]map[catalog.ItemKind]int{
+			1: {catalog.KindMovie: 11},
+			2: {catalog.KindSeries: 3, catalog.KindSeason: 6, catalog.KindEpisode: 42},
+			3: {catalog.KindAlbum: 4, catalog.KindTrack: 50},
+		},
+	}
+	adapter := &Adapter{catalog: catalog.NewService(nil, repo)}
+
+	runCounts := func(principal identity.Principal, target string) itemCountsDto {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		req = req.WithContext(withPrincipal(req.Context(), principal))
+		rec := httptest.NewRecorder()
+		adapter.handleItemCounts(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s status=%d body=%s", target, rec.Code, rec.Body.String())
+		}
+		var dto itemCountsDto
+		if err := json.Unmarshal(rec.Body.Bytes(), &dto); err != nil {
+			t.Fatalf("decode counts: %v", err)
+		}
+		return dto
+	}
+
+	admin := identity.Principal{User: identity.User{ID: 1, Username: "admin", Role: identity.RoleAdmin}}
+	got := runCounts(admin, "/emby/Items/Counts")
+	if got.MovieCount != 11 || got.SeriesCount != 3 || got.EpisodeCount != 42 || got.AlbumCount != 4 || got.SongCount != 50 || got.ItemCount != 110 {
+		t.Fatalf("admin counts = %+v, want {11 3 42 4 50 110}", got)
+	}
+	if repo.countCalls.Load() != 1 || repo.browseCalls.Load() != 0 {
+		t.Fatalf("expected 1 CountItemsByKind call and 0 BrowseLibrary calls across 3 libraries, got count=%d browse=%d",
+			repo.countCalls.Load(), repo.browseCalls.Load())
+	}
+
+	// Non-admin restricted to library 1 & 2 sees only those counts in a single call.
+	viewer := identity.Principal{User: identity.User{ID: 2, Username: "viewer", Role: identity.RoleUser, AllowedLibraries: []int64{1, 2}}}
+	gotViewer := runCounts(viewer, "/emby/Users/"+idcodec.EncodeHex32(2)+"/Items/Counts")
+	if gotViewer.MovieCount != 11 || gotViewer.SeriesCount != 3 || gotViewer.EpisodeCount != 42 || gotViewer.AlbumCount != 0 || gotViewer.SongCount != 0 || gotViewer.ItemCount != 56 {
+		t.Fatalf("viewer counts = %+v, want {11 3 42 0 0 56}", gotViewer)
+	}
+	if repo.countCalls.Load() != 2 || repo.browseCalls.Load() != 0 {
+		t.Fatalf("expected 2 total CountItemsByKind calls and 0 BrowseLibrary calls, got count=%d browse=%d",
+			repo.countCalls.Load(), repo.browseCalls.Load())
+	}
+}
+
