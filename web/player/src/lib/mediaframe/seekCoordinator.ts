@@ -2,12 +2,16 @@ import type {
   NativeStreamManifestDTO,
   NativeStreamTrackDTO,
 } from '../../../../shared/nativeSdk.ts';
+import {
+  MSE_DEFAULT_RAPID_SEEK_DEBOUNCE_MS,
+  MSE_RAPID_SEEK_BURST_WINDOW_MS,
+} from './mseFsm.ts';
 
 export const MAX_GAP_JUMP_SEC = 1.5;
 export const GAP_JUMP_NUDGE_SEC = 0.01;
 export const GAP_JUMP_COOLDOWN_MS = 500;
-export const RAPID_SEEK_BURST_WINDOW_MS = 180;
-export const DEFAULT_RAPID_SEEK_DEBOUNCE_MS = 60;
+export const RAPID_SEEK_BURST_WINDOW_MS = MSE_RAPID_SEEK_BURST_WINDOW_MS;
+export const DEFAULT_RAPID_SEEK_DEBOUNCE_MS = MSE_DEFAULT_RAPID_SEEK_DEBOUNCE_MS;
 
 export interface InitialPullPosition {
   readonly segIdx: number;

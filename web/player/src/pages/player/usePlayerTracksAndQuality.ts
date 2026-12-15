@@ -6,11 +6,9 @@ import { isWasmAudioActiveForSession } from '../../lib/playerStats.ts';
 import { buildQualityOptions, extractSourceVideoMeta } from '../../lib/quality.ts';
 import { listSecondarySubtitleCandidates } from '../../lib/subtitles/dualSubtitle.ts';
 import type { LocalSubtitleTrack } from '../../lib/subtitles/localSubtitle.ts';
-import type { PlayerController, PlayerState } from './playerStore.ts';
+import { shallowEqual, usePlayerController, usePlayerSelector } from './playerContext.tsx';
 
 export interface UsePlayerTracksAndQualityOptions {
-  controller: PlayerController;
-  state: PlayerState;
   setLocalSubtitle: Dispatch<SetStateAction<LocalSubtitleTrack | null>>;
   setShowSubTune: Dispatch<SetStateAction<boolean>>;
   flashHud: (label: string, icon?: IconName) => void;
@@ -18,13 +16,12 @@ export interface UsePlayerTracksAndQualityOptions {
 }
 
 export function usePlayerTracksAndQuality({
-  controller,
-  state,
   setLocalSubtitle,
   setShowSubTune,
   flashHud,
   onNotify,
 }: UsePlayerTracksAndQualityOptions) {
+  const controller = usePlayerController();
   const {
     item,
     session,
@@ -36,7 +33,21 @@ export function usePlayerTracksAndQuality({
     selectedQualityId,
     selectedAudioIdx,
     selectedSubIdx,
-  } = state;
+  } = usePlayerSelector(
+    (s) => ({
+      item: s.item,
+      session: s.session,
+      renditionLadder: s.renditionLadder,
+      hlsLevels: s.hlsLevels,
+      activeHlsLevelIdx: s.activeHlsLevelIdx,
+      videoHeightPx: s.videoHeightPx,
+      qualityCap: s.qualityCap,
+      selectedQualityId: s.selectedQualityId,
+      selectedAudioIdx: s.selectedAudioIdx,
+      selectedSubIdx: s.selectedSubIdx,
+    }),
+    shallowEqual,
+  );
 
   const sourceVideoMeta = useMemo(
     () => extractSourceVideoMeta(item, session?.asset_id),

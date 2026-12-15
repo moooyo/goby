@@ -133,12 +133,14 @@ export type MseFsmEvent =
   | {
       readonly type: 'TRACK_ABORT_FOR_EVICTION';
       readonly track: TrackKind;
+      readonly resetInit?: boolean;
     }
   | {
       readonly type: 'TRACK_RESUME';
       readonly track: TrackKind;
       readonly startSec: number;
       readonly mode: 'resume' | 'rewind';
+      readonly resetInit?: boolean;
     }
   | {
       readonly type: 'TRACK_ERROR';
@@ -1272,6 +1274,7 @@ export function transitionMseFsm(
         ...trackState,
         phase: 'idle',
         epoch: nextEpoch,
+        initAppended: event.resetInit ? false : trackState.initAppended,
         supplyCursorSec: null,
       };
       return {
@@ -1310,6 +1313,7 @@ export function transitionMseFsm(
         ...trackState,
         phase: 'pumping',
         epoch: nextEpoch,
+        initAppended: event.resetInit ? false : trackState.initAppended,
         queueIdle: true,
         supplyCursorSec: startSec,
       };

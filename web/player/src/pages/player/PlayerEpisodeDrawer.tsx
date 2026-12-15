@@ -1,15 +1,13 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
-import type { ItemSummary } from '../../lib/api.ts';
 import { computeEpisodeProgressPct, groupEpisodesBySeason } from '../../lib/episodes.ts';
 import { formatEpisodeCode, formatTimestampMs } from '../../lib/format.ts';
 import { Icon } from '../../components/Icons';
+import { shallowEqual, usePlayerSelector } from './playerContext.tsx';
 import { blurOnPointerClick } from './types.ts';
 
 export interface PlayerEpisodeDrawerProps {
   readonly open: boolean;
   readonly currentItemId: number;
-  readonly currentSeasonNum?: number;
-  readonly episodes: readonly ItemSummary[];
   readonly onSelectEpisode: (episodeId: number) => void;
   readonly onClose: () => void;
 }
@@ -20,11 +18,13 @@ const FOCUSABLE_SELECTOR =
 export const PlayerEpisodeDrawer = memo(function PlayerEpisodeDrawer({
   open,
   currentItemId,
-  currentSeasonNum,
-  episodes,
   onSelectEpisode,
   onClose,
 }: PlayerEpisodeDrawerProps) {
+  const { episodes, currentSeasonNum } = usePlayerSelector(
+    (s) => ({ episodes: s.seriesEpisodes, currentSeasonNum: s.item?.group_num }),
+    shallowEqual,
+  );
   const seasons = useMemo(() => groupEpisodesBySeason(episodes), [episodes]);
   const [selectedSeason, setSelectedSeason] = useState<number>(
     currentSeasonNum ?? seasons[0]?.seasonNumber ?? 1,

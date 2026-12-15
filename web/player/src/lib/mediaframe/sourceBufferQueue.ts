@@ -155,7 +155,6 @@ export class SourceBufferQueue {
   private ops: SourceBufferOp[] = [];
   private pendingBytes = 0;
   private generation = 0;
-  private initAppended = false;
   private pendingRewindSec: number | null = null;
   private quotaRetries = 0;
   private quotaRetryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -195,8 +194,13 @@ export class SourceBufferQueue {
     return this.mimeType;
   }
 
-  hasInitAppended(): boolean {
-    return this.initAppended;
+  hasPendingInitOrChangeType(): boolean {
+    if (this.mimeType !== this.appliedMimeType) {
+      return true;
+    }
+    return this.ops.some(
+      (op) => op.kind === 'changeType' || (op.kind === 'append' && Boolean(op.isInit)),
+    );
   }
 
   getPendingOpCount(): number {
@@ -257,9 +261,6 @@ export class SourceBufferQueue {
           : null;
     }
     const needsChangeType = opts.nextMimeType !== this.appliedMimeType;
-    if (opts.trackChanged || needsChangeType) {
-      this.initAppended = false;
-    }
     this.pausedForForwardBuffer = false;
     this.wakeBackpressure();
     this.wakeQueueHeadroom();
@@ -320,7 +321,6 @@ export class SourceBufferQueue {
       !this.ops.some((op) => op.kind === 'changeType')
     ) {
       this.ops.push({ kind: 'changeType', mimeType: this.mimeType });
-      this.initAppended = false;
     }
     this.pausedForForwardBuffer = false;
     this.wakeBackpressure();
@@ -523,9 +523,6 @@ export class SourceBufferQueue {
         this.applyTimelineConstraints({ allowReopen: true });
         const ab = toAppendArrayBuffer(next.data);
         this.sourceBuffer.appendBuffer(ab);
-        if (next.isInit) {
-          this.initAppended = true;
-        }
         this.quotaRetries = 0;
         this.ops.shift();
         this.pendingBytes = Math.max(0, this.pendingBytes - next.data.byteLength);

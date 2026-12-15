@@ -16,7 +16,7 @@ for (const codec of ['truehd', 'dts']) {
     page.on('request', (r) => { if (new URL(r.url()).pathname === sessionPath) requests++; });
     const session = page.waitForResponse((r) => new URL(r.url()).pathname === sessionPath);
     const audio = page.waitForResponse((r) => new URL(r.url()).pathname.endsWith('.gbra'));
-    const module = page.waitForResponse((r) => new URL(r.url()).pathname === '/wasm/goby_audio.wasm');
+    const module = page.waitForResponse((r) => /^\/assets\/goby_audio.*\.wasm$/.test(new URL(r.url()).pathname));
     await page.locator('.detail-actions button.btn--primary').first().click();
     const plan = await (await session).json();
     expect(plan.tier).toBe('cmaf_remux');

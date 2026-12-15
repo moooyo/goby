@@ -43,13 +43,15 @@ export class WasmAudioWorkerClient implements WasmAudioDecoder {
   private destroyed = false;
   private unhealthy = false;
   private prewarmed = false;
-  private readonly wasmModuleUrl: string;
+  private readonly wasmModuleUrl?: string;
+  private readonly wasmBinaryUrl?: string;
 
-  constructor(wasmModuleUrl = '/wasm/goby_audio.mjs') {
+  constructor(wasmModuleUrl?: string, wasmBinaryUrl?: string) {
     this.wasmModuleUrl = wasmModuleUrl;
+    this.wasmBinaryUrl = wasmBinaryUrl;
   }
 
-  get moduleUrl(): string {
+  get moduleUrl(): string | undefined {
     return this.wasmModuleUrl;
   }
 
@@ -67,7 +69,8 @@ export class WasmAudioWorkerClient implements WasmAudioDecoder {
       worker.postMessage({
         id,
         kind: 'prewarm',
-        wasmModuleUrl: this.wasmModuleUrl,
+        ...(this.wasmModuleUrl ? { wasmModuleUrl: this.wasmModuleUrl } : {}),
+        ...(this.wasmBinaryUrl ? { wasmBinaryUrl: this.wasmBinaryUrl } : {}),
       } satisfies WasmAudioWorkerRequest);
     } catch {
       this.prewarmed = false;
@@ -140,7 +143,8 @@ export class WasmAudioWorkerClient implements WasmAudioDecoder {
       reset: opts.reset,
       flushEof: opts.flushEof,
       needInit: opts.needInit,
-      wasmModuleUrl: this.wasmModuleUrl,
+      ...(this.wasmModuleUrl ? { wasmModuleUrl: this.wasmModuleUrl } : {}),
+      ...(this.wasmBinaryUrl ? { wasmBinaryUrl: this.wasmBinaryUrl } : {}),
     };
 
     return new Promise<WasmAudioTranscodeResult>((resolve, reject) => {
@@ -177,18 +181,19 @@ export class WasmAudioWorkerClient implements WasmAudioDecoder {
 }
 
 // Single-slot reusable Worker pool so episode switches and renegotiations
-// avoid re-spawning the Worker and re-compiling /wasm/goby_audio.wasm.
+// avoid re-spawning the Worker and re-compiling goby_audio.wasm.
 let pooledWasmClient: WasmAudioWorkerClient | null = null;
 
 export function acquireSharedWasmAudioDecoder(
-  wasmModuleUrl = '/wasm/goby_audio.mjs',
+  wasmModuleUrl?: string,
+  wasmBinaryUrl?: string,
 ): WasmAudioWorkerClient {
   if (pooledWasmClient && pooledWasmClient.isHealthy() && pooledWasmClient.moduleUrl === wasmModuleUrl) {
     const reused = pooledWasmClient;
     pooledWasmClient = null;
     return reused;
   }
-  return new WasmAudioWorkerClient(wasmModuleUrl);
+  return new WasmAudioWorkerClient(wasmModuleUrl, wasmBinaryUrl);
 }
 
 export function releaseSharedWasmAudioDecoder(client: WasmAudioWorkerClient): void {

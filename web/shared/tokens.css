@@ -19,8 +19,8 @@
   --ok-soft: rgba(142, 211, 176, .1);
   --warn-soft: rgba(232, 207, 118, .1);
   --err-soft: rgba(227, 142, 130, .1);
-  --sans: 'Noto Sans SC Variable', 'Noto Sans SC', system-ui, 'Segoe UI', sans-serif;
-  --serif: 'Noto Serif SC Variable', 'Noto Serif SC', Georgia, serif;
+  --sans: system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Segoe UI', sans-serif;
+  --serif: 'Songti SC', 'Noto Serif CJK SC', 'Source Han Serif SC', 'STSong', Georgia, serif;
   --mono: 'IBM Plex Mono', 'Cascadia Code', Consolas, monospace;
   --disp: 'League Gothic Variable', 'League Gothic', Impact, sans-serif;
   --accent: var(--acc);

@@ -1,5 +1,8 @@
 // Shared protocol-neutral HTTP transport for Goby web frontends.
-// Keeps bearer credentials strictly in volatile memory (never browser storage).
+// HttpClient holds bearer credentials in volatile memory; individual app wrappers
+// (e.g. AdminClient in-memory vs PlayerApiClient localStorage persistence, since
+// /api/v1/auth/login issues opaque Bearer tokens without HttpOnly cookies) govern
+// cross-reload session storage.
 
 export type FetchFn = (input: string, init?: RequestInit) => Promise<Response>;
 

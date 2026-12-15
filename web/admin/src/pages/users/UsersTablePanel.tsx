@@ -1,5 +1,6 @@
 import { Fragment } from 'react';
-import { formatBitrate, formatParentalRatingLabel } from '../../api/adminClient';
+import { formatBitrate } from '../../lib/format';
+import { formatParentalRatingLabel } from '../../lib/presets';
 import type {
   AdminUser,
   LibrarySummary,

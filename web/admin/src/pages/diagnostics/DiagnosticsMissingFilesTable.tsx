@@ -1,4 +1,4 @@
-import { parentDirPrefix } from '../../api/adminClient';
+import { parentDirPrefix } from '../../lib/presets';
 import type { MediaDiagnosticEntry } from '../../api/adminClient';
 import { DiagnosticItemLink } from './DiagnosticItemLink';
 import { formatLastSeen, rescanActionKey } from './diagnosticsHelpers';

@@ -1,4 +1,4 @@
-import { formatBitrate, formatBytes } from '../../api/adminClient.ts';
+import { formatBitrate, formatBytes } from '../../lib/format.ts';
 import type {
   ArtworkSlot,
   CanonicalKind,
