@@ -48,6 +48,33 @@ const (
 
 type requestClaimsContextKey struct{}
 
+type resolvedAssetContextKey struct{}
+
+type resolvedAssetEntry struct {
+	assetID int64
+	meta    AssetMeta
+	backend storage.Backend
+}
+
+func withResolvedAsset(ctx context.Context, assetID int64, meta AssetMeta, backend storage.Backend) context.Context {
+	return context.WithValue(ctx, resolvedAssetContextKey{}, resolvedAssetEntry{
+		assetID: assetID,
+		meta:    meta,
+		backend: backend,
+	})
+}
+
+func resolvedAssetFromContext(ctx context.Context, assetID int64) (resolvedAssetEntry, bool) {
+	if ctx == nil || assetID <= 0 {
+		return resolvedAssetEntry{}, false
+	}
+	ent, ok := ctx.Value(resolvedAssetContextKey{}).(resolvedAssetEntry)
+	if !ok || ent.assetID != assetID || ent.meta.RelPath == "" {
+		return resolvedAssetEntry{}, false
+	}
+	return ent, true
+}
+
 // WithTicketClaims attaches verified capability ticket claims to ctx so
 // in-process protocol adapters propagate authorization grants and
 // playable_segments [SegmentStartMS, SegmentEndMS) windows into mediaplane
@@ -408,31 +435,41 @@ func (s *Service) LookupTranscodeSpec(profileHash string) (TranscodeSpec, bool) 
 
 // --- Internal helpers ---
 
-func (s *Service) resolveAssetMeta(ctx context.Context, assetID int64) (AssetMeta, error) {
+func (s *Service) resolveAssetMetaForAuth(ctx context.Context, assetID int64) (AssetMeta, storage.Backend, error) {
 	if assetID <= 0 {
-		return AssetMeta{}, ErrInvalidRequest
+		return AssetMeta{}, nil, ErrInvalidRequest
+	}
+	if ent, ok := resolvedAssetFromContext(ctx, assetID); ok {
+		return ent.meta, ent.backend, nil
 	}
 	if s.assets == nil {
-		return AssetMeta{}, ErrAssetNotFound
+		return AssetMeta{}, nil, ErrAssetNotFound
 	}
 	if metaResolver, ok := s.assets.(media.AssetMetaResolver); ok {
 		meta, err := metaResolver.ResolveAssetMeta(ctx, assetID)
 		if err != nil {
 			if errors.Is(err, storage.ErrNotFound) || errors.Is(err, ErrAssetNotFound) {
-				return AssetMeta{}, ErrAssetNotFound
+				return AssetMeta{}, nil, ErrAssetNotFound
 			}
-			return AssetMeta{}, err
+			return AssetMeta{}, nil, err
 		}
 		if meta.RelPath == "" {
-			return AssetMeta{}, ErrAssetNotFound
+			return AssetMeta{}, nil, ErrAssetNotFound
 		}
-		return meta, nil
+		return meta, nil, nil
 	}
-	meta, _, err := s.resolveAsset(ctx, assetID)
+	return s.resolveAsset(ctx, assetID)
+}
+
+func (s *Service) resolveAssetMeta(ctx context.Context, assetID int64) (AssetMeta, error) {
+	meta, _, err := s.resolveAssetMetaForAuth(ctx, assetID)
 	return meta, err
 }
 
 func (s *Service) resolveBackend(ctx context.Context, asset AssetMeta) (storage.Backend, error) {
+	if ent, ok := resolvedAssetFromContext(ctx, asset.AssetID); ok && ent.backend != nil {
+		return ent.backend, nil
+	}
 	if s.assets == nil {
 		return nil, ErrAssetNotFound
 	}

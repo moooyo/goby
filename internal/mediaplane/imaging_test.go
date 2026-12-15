@@ -152,9 +152,13 @@ func TestImageQuantizationSingleflightAndTwoTierCache(t *testing.T) {
 		}
 	}
 
-	// Verify dedicated L2 image cache was populated while video segStore remained untouched.
+	// Verify dedicated unified image cache was populated with zero redundant RAM double-caching,
+	// while video segStore remained untouched.
 	if st := svc.imageL2.Stats(); st.Entries < 1 {
 		t.Fatalf("expected dedicated imageL2 cache to be populated, stats=%+v", st)
+	}
+	if got := svc.imaging.fallback.UsedBytes(); got != 0 {
+		t.Fatalf("expected 0 fallback RAM bytes when imageL2 is active, got %d", got)
 	}
 	if st := segStore.Stats(); st.Entries != 0 {
 		t.Fatalf("expected video segStore to remain untouched by image resizing, stats=%+v", st)

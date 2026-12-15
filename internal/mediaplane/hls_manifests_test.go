@@ -1,11 +1,18 @@
 package mediaplane
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/moooyo/goby/internal/core/media"
 	"github.com/moooyo/goby/internal/core/playback"
+	"github.com/moooyo/goby/internal/kernel/ticket"
+	"github.com/moooyo/goby/internal/platform/segcache"
+	"github.com/moooyo/goby/internal/platform/storage"
 )
 
 func TestBuildTranscodeRFC6381CodecsMatrix(t *testing.T) {
@@ -119,4 +126,163 @@ func TestTranscodeMasterQueryForwarding(t *testing.T) {
 	if got := transcodeMasterQuery("foo=bar"); got != "" {
 		t.Fatalf("got %q, want empty", got)
 	}
+}
+
+type countingAssetMetaResolver struct {
+	meta      AssetMeta
+	backend   storage.Backend
+	metaCalls atomic.Int32
+	fullCalls atomic.Int32
+}
+
+var (
+	_ AssetResolver           = (*countingAssetMetaResolver)(nil)
+	_ media.AssetMetaResolver = (*countingAssetMetaResolver)(nil)
+	_ storage.BackendOpener   = (*countingAssetMetaResolver)(nil)
+)
+
+func (r *countingAssetMetaResolver) ResolveAsset(_ context.Context, assetID int64) (AssetMeta, storage.Backend, error) {
+	r.fullCalls.Add(1)
+	if assetID != r.meta.AssetID {
+		return AssetMeta{}, nil, ErrAssetNotFound
+	}
+	return r.meta, r.backend, nil
+}
+
+func (r *countingAssetMetaResolver) ResolveAssetMeta(_ context.Context, assetID int64) (AssetMeta, error) {
+	r.metaCalls.Add(1)
+	if assetID != r.meta.AssetID {
+		return AssetMeta{}, ErrAssetNotFound
+	}
+	return r.meta, nil
+}
+
+func (r *countingAssetMetaResolver) BackendForURI(uri string) (storage.Backend, error) {
+	if uri != r.meta.StorageURI {
+		return nil, ErrAssetNotFound
+	}
+	return r.backend, nil
+}
+
+type countingPlainAssetResolver struct {
+	meta    AssetMeta
+	backend storage.Backend
+	calls   atomic.Int32
+}
+
+func (r *countingPlainAssetResolver) ResolveAsset(_ context.Context, assetID int64) (AssetMeta, storage.Backend, error) {
+	r.calls.Add(1)
+	if assetID != r.meta.AssetID {
+		return AssetMeta{}, nil, ErrAssetNotFound
+	}
+	return r.meta, r.backend, nil
+}
+
+func TestNonDirectAssetRequestResolvesAssetMetaOnce(t *testing.T) {
+	t.Parallel()
+
+	mp4Bytes := buildMultiGOPSyntheticAVMP4(2, 4, 2048, 512)
+	mem, err := storage.NewMemoryBackendFromMap(map[string][]byte{"movies/single.mp4": mp4Bytes})
+	if err != nil {
+		t.Fatalf("NewMemoryBackendFromMap: %v", err)
+	}
+	defer func() { _ = mem.Close() }()
+
+	asset := AssetMeta{
+		AssetID:       8101,
+		LibraryID:     1,
+		StorageURI:    "memory://test",
+		RelPath:       "movies/single.mp4",
+		FileSize:      int64(len(mp4Bytes)),
+		Container:     "mp4",
+		DurationMS:    8_000,
+		MediaRevision: 3,
+		Video:         &VideoTrackMeta{Index: 0, Codec: "h264", Width: 1280, Height: 720},
+		AudioTracks:   []TrackMeta{{Index: 1, Codec: "aac", Language: "eng", Channels: 2, IsDefault: true}},
+	}
+
+	signer := newTestSigner(t)
+	tok, _, err := signer.Sign(ticket.Claims{
+		UserID:         1,
+		SessionID:      1,
+		PlaybackID:     1,
+		AssetID:        asset.AssetID,
+		MediaRevision:  asset.MediaRevision,
+		AllowTranscode: true,
+		AllowedPrefix:  "/media/v1/assets/8101/",
+	}, time.Now(), time.Hour)
+	if err != nil {
+		t.Fatalf("Sign: %v", err)
+	}
+
+	routes := []string{
+		"/media/v1/assets/8101/remux/master.m3u8?ticket=" + tok,
+		"/media/v1/assets/8101/remux/video/main.m3u8?ticket=" + tok,
+		"/media/v1/assets/8101/remux/video/init.mp4?ticket=" + tok,
+		"/media/v1/assets/8101/remux/video/seg/0.m4s?ticket=" + tok,
+		"/media/v1/assets/8101/transcode/720p-3m/main.m3u8?ticket=" + tok,
+	}
+
+	t.Run("AssetMetaResolver_and_BackendOpener", func(t *testing.T) {
+		resolver := &countingAssetMetaResolver{meta: asset, backend: mem}
+		segStore, err := segcache.NewRingStore(8<<20, "")
+		if err != nil {
+			t.Fatalf("NewRingStore: %v", err)
+		}
+		svc, err := NewService(Config{
+			Signer:       signer,
+			Assets:       resolver,
+			Segments:     segStore,
+			IndexBuilder: testGoMediaIndexBuilder{},
+		})
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+		defer func() { _ = svc.Close() }()
+		h := svc.Handler()
+
+		for _, route := range routes {
+			resolver.metaCalls.Store(0)
+			resolver.fullCalls.Store(0)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, route, nil))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET %s status=%d body=%s", route, rec.Code, rec.Body.String())
+			}
+			if gotMeta, gotFull := resolver.metaCalls.Load(), resolver.fullCalls.Load(); gotMeta != 1 || gotFull != 0 {
+				t.Fatalf("GET %s invoked ResolveAssetMeta=%d ResolveAsset=%d, want 1/0", route, gotMeta, gotFull)
+			}
+		}
+	})
+
+	t.Run("PlainAssetResolver", func(t *testing.T) {
+		resolver := &countingPlainAssetResolver{meta: asset, backend: mem}
+		segStore, err := segcache.NewRingStore(8<<20, "")
+		if err != nil {
+			t.Fatalf("NewRingStore: %v", err)
+		}
+		svc, err := NewService(Config{
+			Signer:       signer,
+			Assets:       resolver,
+			Segments:     segStore,
+			IndexBuilder: testGoMediaIndexBuilder{},
+		})
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+		defer func() { _ = svc.Close() }()
+		h := svc.Handler()
+
+		for _, route := range routes {
+			resolver.calls.Store(0)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, route, nil))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET %s status=%d body=%s", route, rec.Code, rec.Body.String())
+			}
+			if got := resolver.calls.Load(); got != 1 {
+				t.Fatalf("GET %s invoked ResolveAsset=%d, want 1", route, got)
+			}
+		}
+	})
 }
