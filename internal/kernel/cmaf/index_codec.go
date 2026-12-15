@@ -740,15 +740,15 @@ func decodeMP4TrackTable(r *binReader, cfg TrackConfig, memSoFar int64) (*mp4Tra
 		return nil, 0, fmt.Errorf("%w: stts exceeds memory budget", ErrInvalidIndexBlob)
 	}
 	mem += int64(sttsCountU) * 8
-	var stts []mp4STTSEntry
+	var stts []MP4STTSEntry
 	if sttsCountU > 0 {
-		stts = make([]mp4STTSEntry, sttsCountU)
+		stts = make([]MP4STTSEntry, sttsCountU)
 		for i := uint64(0); i < sttsCountU; i++ {
 			cnt, delta := r.readU32(), r.readU32()
 			if r.err != nil || cnt == 0 {
 				return nil, 0, fmt.Errorf("%w: invalid stts entry", ErrInvalidIndexBlob)
 			}
-			stts[i] = mp4STTSEntry{count: cnt, delta: delta}
+			stts[i] = MP4STTSEntry{Count: cnt, Delta: delta}
 		}
 	}
 	sttsCheckpts, computedDur, sttsCkMem, err := buildSTTSCheckpoints(stts, memSoFar+mem)
@@ -769,16 +769,16 @@ func decodeMP4TrackTable(r *binReader, cfg TrackConfig, memSoFar int64) (*mp4Tra
 		return nil, 0, fmt.Errorf("%w: ctts exceeds memory budget", ErrInvalidIndexBlob)
 	}
 	mem += int64(cttsCountU) * 8
-	var ctts []mp4CTTSEntry
+	var ctts []MP4CTTSEntry
 	var cttsCheckpts []mp4CTSCheckpoint
 	if cttsCountU > 0 {
-		ctts = make([]mp4CTTSEntry, cttsCountU)
+		ctts = make([]MP4CTTSEntry, cttsCountU)
 		for i := uint64(0); i < cttsCountU; i++ {
 			cnt, off64 := r.readU32(), r.readSvar()
 			if r.err != nil || cnt == 0 || off64 < math.MinInt32 || off64 > math.MaxInt32 {
 				return nil, 0, fmt.Errorf("%w: invalid ctts entry", ErrInvalidIndexBlob)
 			}
-			ctts[i] = mp4CTTSEntry{count: cnt, offset: int32(off64)}
+			ctts[i] = MP4CTTSEntry{Count: cnt, Offset: int32(off64)}
 		}
 		var cttsCkMem int64
 		cttsCheckpts, cttsCkMem, err = buildCTTSCheckpoints(ctts, memSoFar+mem)
@@ -797,7 +797,7 @@ func decodeMP4TrackTable(r *binReader, cfg TrackConfig, memSoFar int64) (*mp4Tra
 		return nil, 0, fmt.Errorf("%w: stsc exceeds memory budget", ErrInvalidIndexBlob)
 	}
 	mem += int64(stscCountU) * 12
-	stsc := make([]mp4STSCEntry, stscCountU)
+	stsc := make([]MP4STSCEntry, stscCountU)
 	var prevChunk uint64
 	for i := uint64(0); i < stscCountU; i++ {
 		deltaChunk, spc := r.readUvar(), r.readU32()
@@ -805,7 +805,7 @@ func decodeMP4TrackTable(r *binReader, cfg TrackConfig, memSoFar int64) (*mp4Tra
 			return nil, 0, fmt.Errorf("%w: invalid stsc entry", ErrInvalidIndexBlob)
 		}
 		prevChunk += deltaChunk
-		stsc[i] = mp4STSCEntry{firstChunk: uint32(prevChunk), samplesPerChunk: spc}
+		stsc[i] = MP4STSCEntry{FirstChunk: uint32(prevChunk), SamplesPerChunk: spc}
 	}
 	if err := populateSTSCFirstSamples(stsc); err != nil {
 		return nil, 0, fmt.Errorf("%w: rebuild stsc firstSample: %v", ErrInvalidIndexBlob, err)
@@ -950,22 +950,22 @@ func decodeMKVTablesSection(data []byte, hdr indexHeader, summary *IndexSummary,
 		return nil, 0, fmt.Errorf("%w: mkv tables exceed memory budget", ErrInvalidIndexBlob)
 	}
 
-	cues := make([]mkvCueEntry, cueCountU)
+	cues := make([]MKVCueEntry, cueCountU)
 	var curCueTime, curTimeMS, curOff int64
 	for i := uint64(0); i < cueCountU; i++ {
 		curCueTime += r.readSvar()
-		cues[i].cueTime = curCueTime
+		cues[i].CueTime = curCueTime
 	}
 	for i := uint64(0); i < cueCountU; i++ {
 		curTimeMS += r.readSvar()
-		cues[i].timeMS = curTimeMS
+		cues[i].TimeMS = curTimeMS
 	}
 	for i := uint64(0); i < cueCountU; i++ {
 		curOff += r.readSvar()
 		if r.err != nil || curOff < int64(segDataOffU) || curOff > int64(segEndOffU) {
 			return nil, 0, fmt.Errorf("%w: mkv cue clusterOffset out of bounds", ErrInvalidIndexBlob)
 		}
-		cues[i].clusterOffset = curOff
+		cues[i].ClusterOffset = curOff
 	}
 	if r.err != nil || r.remaining() != 0 {
 		return nil, 0, fmt.Errorf("%w: malformed or trailing bytes in mkv container tables", ErrInvalidIndexBlob)

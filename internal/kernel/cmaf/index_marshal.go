@@ -1,9 +1,4 @@
-package indexer
-
-// Test-only pure-Go goby.idx.v2 binary serializer.
-// Production goby.idx.v2 serialization runs exclusively in Rust (cmd/goby-gpu-helper
-// src/index/codec.rs); this file is retained solely for pure-Go unit tests
-// (enforced by internal/archlint).
+package cmaf
 
 import (
 	"bytes"
@@ -19,7 +14,10 @@ const indexDeflateMinBytes = 4 << 10
 // IndexEncodeOptions controls serialization options for MarshalMultiAudioIndex.
 type IndexEncodeOptions struct {
 	IncludePrebuiltInits bool
-	Flags                uint16
+	// PrebuiltInits optionally supplies already-synthesized init.mp4 segments so
+	// MarshalMultiAudioIndex does not rebuild them when IncludePrebuiltInits is set.
+	PrebuiltInits *PrebuiltInits
+	Flags         uint16
 }
 
 // MarshalMultiAudioIndex serializes idx into the binary goby.idx.v2 format.
@@ -78,28 +76,17 @@ func MarshalMultiAudioIndex(idx *MultiAudioIndex, sourceMtimeNS int64, opts Inde
 
 	var prebuilt *PrebuiltInits
 	if includeInits {
-		p := &PrebuiltInits{}
-		if idx.VideoTrack != nil {
-			vInit, err := idx.BuildVideoInitSegment()
+		if opts.PrebuiltInits != nil &&
+			(idx.VideoTrack == nil || len(opts.PrebuiltInits.Video) > 0) &&
+			len(opts.PrebuiltInits.Audios) == len(idx.AudioTracks) {
+			prebuilt = opts.PrebuiltInits
+		} else {
+			var err error
+			prebuilt, err = idx.BuildPrebuiltInits()
 			if err != nil {
-				return nil, fmt.Errorf("cmaf: build prebuilt video init: %w", err)
-			}
-			p.Video = vInit
-		}
-		if len(idx.AudioTracks) > 0 {
-			p.Audios = make([][]byte, len(idx.AudioTracks))
-			for i, tr := range idx.AudioTracks {
-				if !tr.CMAFMuxable {
-					continue
-				}
-				aInit, err := idx.BuildAudioInitSegment(i)
-				if err != nil {
-					return nil, fmt.Errorf("cmaf: build prebuilt audio init %d: %w", i, err)
-				}
-				p.Audios[i] = aInit
+				return nil, err
 			}
 		}
-		prebuilt = p
 	}
 
 	sec1Raw, err := encodeSummarySection(idx, prebuilt)
@@ -217,7 +204,7 @@ func deflateRawIfSmaller(raw []byte) ([]byte, bool) {
 	return buf.Bytes(), true
 }
 
-// --- Section 1 (SUMMARY) encoding / decoding ---
+// --- Section 1 (SUMMARY) encoding ---
 
 func encodeSummarySection(idx *MultiAudioIndex, prebuilt *PrebuiltInits) ([]byte, error) {
 	var w binWriter
@@ -383,7 +370,7 @@ func encodeTrackConfig(w *binWriter, cfg TrackConfig, requireCMAFCodec bool) err
 	return nil
 }
 
-// --- Section 2 (CONTAINER_TABLES) encoding / decoding ---
+// --- Section 2 (CONTAINER_TABLES) encoding ---
 
 func encodeContainerTablesSection(idx *MultiAudioIndex) ([]byte, error) {
 	switch idx.Container {
@@ -442,27 +429,27 @@ func encodeMP4TrackTable(w *binWriter, tbl *mp4TrackTable) error {
 	// stts
 	w.putUvarint(uint64(len(tbl.stts)))
 	for _, e := range tbl.stts {
-		w.putUvarint(uint64(e.count))
-		w.putUvarint(uint64(e.delta))
+		w.putUvarint(uint64(e.Count))
+		w.putUvarint(uint64(e.Delta))
 	}
 
 	// ctts
 	w.putUvarint(uint64(len(tbl.ctts)))
 	for _, e := range tbl.ctts {
-		w.putUvarint(uint64(e.count))
-		w.putSvarint(int64(e.offset))
+		w.putUvarint(uint64(e.Count))
+		w.putSvarint(int64(e.Offset))
 	}
 
 	// stsc (delta firstChunk, samplesPerChunk)
 	w.putUvarint(uint64(len(tbl.stsc)))
 	var prevChunk uint32
 	for _, e := range tbl.stsc {
-		if e.firstChunk <= prevChunk || e.samplesPerChunk == 0 {
+		if e.FirstChunk <= prevChunk || e.SamplesPerChunk == 0 {
 			return fmt.Errorf("%w: invalid stsc entry", ErrInvalidIndexBlob)
 		}
-		w.putUvarint(uint64(e.firstChunk - prevChunk))
-		w.putUvarint(uint64(e.samplesPerChunk))
-		prevChunk = e.firstChunk
+		w.putUvarint(uint64(e.FirstChunk - prevChunk))
+		w.putUvarint(uint64(e.SamplesPerChunk))
+		prevChunk = e.FirstChunk
 	}
 
 	// stss
@@ -545,24 +532,24 @@ func encodeMKVTablesSection(idx *MultiAudioIndex) ([]byte, error) {
 	if len(m.cues) > 0 {
 		var prevCueTime int64
 		for _, c := range m.cues {
-			w.putSvarint(c.cueTime - prevCueTime)
-			prevCueTime = c.cueTime
+			w.putSvarint(c.CueTime - prevCueTime)
+			prevCueTime = c.CueTime
 		}
 		var prevTimeMS int64
 		for _, c := range m.cues {
-			w.putSvarint(c.timeMS - prevTimeMS)
-			prevTimeMS = c.timeMS
+			w.putSvarint(c.TimeMS - prevTimeMS)
+			prevTimeMS = c.TimeMS
 		}
 		var prevOff int64
 		for _, c := range m.cues {
-			w.putSvarint(c.clusterOffset - prevOff)
-			prevOff = c.clusterOffset
+			w.putSvarint(c.ClusterOffset - prevOff)
+			prevOff = c.ClusterOffset
 		}
 	}
 	return w.buf, nil
 }
 
-// --- Compact binary writer / reader helpers ---
+// --- Compact binary writer helpers ---
 
 type binWriter struct{ buf []byte }
 

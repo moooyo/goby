@@ -443,13 +443,11 @@ func RunDetectMarkers(
 	return parsed.Markers, nil
 }
 
-// RunProbeAndBuildMediaIndex executes Phase 2 libavformat media probing and
-// goby.idx.v2 index building in a single Rust helper IPC round-trip over one
-// SCM_RIGHTS input file descriptor (POSIX) or ephemeral loopback range_url
-// (remote S3/WebDAV). When the container/codec cannot be Tier 1 indexed,
-// PureGoMediaIndexBuilder implements MediaIndexBuilder using pure-Go on-demand
-// MP4 moov / MKV Cues indexing with zero subprocess IPC.
+// PureGoMediaIndexBuilder implements MediaIndexBuilder and DirectMediaIndexBuilder
+// using pure-Go on-demand MP4 moov / MKV Cues indexing with zero subprocess IPC.
 type PureGoMediaIndexBuilder struct{}
+
+var _ DirectMediaIndexBuilder = PureGoMediaIndexBuilder{}
 
 // NewPureGoMediaIndexBuilder returns the pure-Go MediaIndexBuilder.
 func NewPureGoMediaIndexBuilder() MediaIndexBuilder {
@@ -467,6 +465,64 @@ func (PureGoMediaIndexBuilder) BuildMediaIndex(
 	return BuildMediaIndexPureGo(ctx, backend, relPath, sourceMtimeNS, videoIdx, audioIdxs)
 }
 
+// BuildDirectMediaIndex parses an MP4/MOV or MKV/WebM container directly into an
+// in-memory *cmaf.MultiAudioIndex and *cmaf.PrebuiltInits without binary encoding.
+func (PureGoMediaIndexBuilder) BuildDirectMediaIndex(
+	ctx context.Context,
+	backend storage.Backend,
+	relPath string,
+	videoIdx int,
+	audioIdxs []int,
+) (*cmaf.MultiAudioIndex, *cmaf.PrebuiltInits, error) {
+	return BuildDirectMediaIndexPureGo(ctx, backend, relPath, videoIdx, audioIdxs)
+}
+
+// MarshalMediaIndex serializes an in-memory *cmaf.MultiAudioIndex and optional
+// *cmaf.PrebuiltInits into a goby.idx.v2 binary blob for persistent L2 storage.
+func (PureGoMediaIndexBuilder) MarshalMediaIndex(
+	idx *cmaf.MultiAudioIndex,
+	prebuilt *cmaf.PrebuiltInits,
+	sourceMtimeNS int64,
+) ([]byte, error) {
+	return cmaf.MarshalMultiAudioIndex(idx, sourceMtimeNS, cmaf.IndexEncodeOptions{
+		IncludePrebuiltInits: true,
+		PrebuiltInits:        prebuilt,
+	})
+}
+
+// BuildDirectMediaIndexPureGo parses an MP4/MOV or MKV/WebM container directly
+// from backend in pure Go and returns the ready-to-use MultiAudioIndex and
+// PrebuiltInits with zero binary marshal/unmarshal overhead.
+func BuildDirectMediaIndexPureGo(
+	ctx context.Context,
+	backend storage.Backend,
+	relPath string,
+	videoIdx int,
+	audioIdxs []int,
+) (*cmaf.MultiAudioIndex, *cmaf.PrebuiltInits, error) {
+	if backend == nil {
+		return nil, nil, cmaf.ErrFallback{Reason: "storage_backend_unavailable"}
+	}
+	ra, size, err := backend.OpenReaderAt(ctx, relPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = ra.Close() }()
+
+	idx, prebuilt, err := indexer.BuildMultiAudioIndex(ra, size, videoIdx, audioIdxs)
+	if err != nil {
+		// If explicit audio indices failed, retry with video-only / auto-detected tracks.
+		if len(audioIdxs) > 0 {
+			var fb cmaf.ErrFallback
+			if errors.As(err, &fb) && fb.Reason == "audio_track_not_found" {
+				return indexer.BuildMultiAudioIndex(ra, size, videoIdx, nil)
+			}
+		}
+		return nil, nil, err
+	}
+	return idx, prebuilt, nil
+}
+
 // BuildMediaIndexPureGo parses an MP4/MOV or MKV/WebM container directly from
 // backend in pure Go and returns the serialized binary index blob.
 func BuildMediaIndexPureGo(
@@ -477,27 +533,14 @@ func BuildMediaIndexPureGo(
 	videoIdx int,
 	audioIdxs []int,
 ) ([]byte, error) {
-	if backend == nil {
-		return nil, cmaf.ErrFallback{Reason: "storage_backend_unavailable"}
-	}
-	ra, size, err := backend.OpenReaderAt(ctx, relPath)
+	idx, prebuilt, err := BuildDirectMediaIndexPureGo(ctx, backend, relPath, videoIdx, audioIdxs)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = ra.Close() }()
-
-	raw, err := indexer.BuildIndexBlob(ra, size, videoIdx, audioIdxs, sourceMtimeNS)
-	if err != nil {
-		// If explicit audio indices failed, retry with video-only / auto-detected tracks.
-		if len(audioIdxs) > 0 {
-			var fb cmaf.ErrFallback
-			if errors.As(err, &fb) && fb.Reason == "audio_track_not_found" {
-				return indexer.BuildIndexBlob(ra, size, videoIdx, nil, sourceMtimeNS)
-			}
-		}
-		return nil, err
-	}
-	return raw, nil
+	return cmaf.MarshalMultiAudioIndex(idx, sourceMtimeNS, cmaf.IndexEncodeOptions{
+		IncludePrebuiltInits: true,
+		PrebuiltInits:        prebuilt,
+	})
 }
 
 // RunProbeAndBuildMediaIndex executes deep libavformat probing in the local

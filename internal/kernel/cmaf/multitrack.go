@@ -1,6 +1,7 @@
 package cmaf
 
 import (
+	"fmt"
 	"io"
 	"strings"
 )
@@ -37,7 +38,7 @@ type mkvMultiAudioIndex struct {
 	audios                []*mkvTrackInfo
 	subtitles             []SubtitleTrack
 	rawHeader             []byte // EBML Header + unknown-size Segment + Info + Tracks
-	cues                  []mkvCueEntry
+	cues                  []MKVCueEntry
 	globalMaxReorderDepth int
 	videoReorderShift     int64
 }
@@ -131,6 +132,51 @@ func (idx *MultiAudioIndex) MemoryBytes() int64 {
 		return 0
 	}
 	return idx.memoryBytes
+}
+
+// SourceFileSize returns the indexed source container file size in bytes, or 0
+// when unavailable.
+func (idx *MultiAudioIndex) SourceFileSize() int64 {
+	if idx == nil {
+		return 0
+	}
+	if idx.mp4 != nil {
+		return idx.mp4.fileSize
+	}
+	if idx.mkv != nil {
+		return idx.mkv.fileSize
+	}
+	return 0
+}
+
+// BuildPrebuiltInits synthesizes single-track (track_ID = 1) CMAF init.mp4
+// segments for the indexed video track and all CMAF-muxable audio tracks.
+func (idx *MultiAudioIndex) BuildPrebuiltInits() (*PrebuiltInits, error) {
+	if idx == nil {
+		return nil, ErrFallback{Reason: "nil_index"}
+	}
+	p := &PrebuiltInits{}
+	if idx.VideoTrack != nil {
+		vInit, err := idx.BuildVideoInitSegment()
+		if err != nil {
+			return nil, fmt.Errorf("cmaf: build prebuilt video init: %w", err)
+		}
+		p.Video = vInit
+	}
+	if len(idx.AudioTracks) > 0 {
+		p.Audios = make([][]byte, len(idx.AudioTracks))
+		for i, tr := range idx.AudioTracks {
+			if !tr.CMAFMuxable {
+				continue
+			}
+			aInit, err := idx.BuildAudioInitSegment(i)
+			if err != nil {
+				return nil, fmt.Errorf("cmaf: build prebuilt audio init %d: %w", i, err)
+			}
+			p.Audios[i] = aInit
+		}
+	}
+	return p, nil
 }
 
 // Segments partitions the indexed media into deterministic keyframe-aligned

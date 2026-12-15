@@ -122,13 +122,17 @@ func ebmlFloat(data []byte) (float64, bool) {
 }
 
 // BuildIndexBlob parses an MP4/MOV or MKV/WebM container on demand in pure Go
-// and serializes the resulting MultiAudioIndex for local NVMe caching.
+// and serializes the resulting MultiAudioIndex (with prebuilt init segments)
+// into a binary goby.idx.v2 blob for persistent caching.
 func BuildIndexBlob(r io.ReaderAt, size int64, videoTrackIdx int, audioTrackIdxs []int, sourceMtimeNS int64) ([]byte, error) {
-	idx, err := IndexMultiAudio(r, size, videoTrackIdx, audioTrackIdxs)
+	idx, prebuilt, err := BuildMultiAudioIndex(r, size, videoTrackIdx, audioTrackIdxs)
 	if err != nil {
 		return nil, err
 	}
-	return MarshalMultiAudioIndex(idx, sourceMtimeNS, IndexEncodeOptions{IncludePrebuiltInits: true})
+	return MarshalMultiAudioIndex(idx, sourceMtimeNS, IndexEncodeOptions{
+		IncludePrebuiltInits: true,
+		PrebuiltInits:        prebuilt,
+	})
 }
 
 type cmafBitReader struct {
