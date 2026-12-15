@@ -1296,10 +1296,11 @@ func BuildAssetDescriptor(asset catalog.MediaAsset) AssetDescriptor {
 					Chroma:      st.Chroma,
 					Width:       int(st.Width),
 					Height:      int(st.Height),
-					HDR:         st.DVProfile > 0 || isHDRColorTransfer(st.ColorTransfer),
-					DolbyVision: st.DVProfile > 0,
-					DVProfile:   int(st.DVProfile),
-					Interlaced:  st.IsInterlaced,
+					HDR:          st.DVProfile > 0 || isHDRColorTransfer(st.ColorTransfer),
+					DolbyVision:  st.DVProfile > 0,
+					DVProfile:    int(st.DVProfile),
+					DVBLCompatID: int(st.DVBLCompatID),
+					Interlaced:   st.IsInterlaced,
 					BitrateBPS:  asset.BitrateBPS,
 				}
 			}

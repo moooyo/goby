@@ -23,6 +23,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
+	"github.com/moooyo/goby/internal/platform/obs"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
@@ -479,15 +480,6 @@ func TestEmbyQueryLongTailAndMediaMetricsUnification(t *testing.T) {
 		t.Fatalf("mediaplane.NewService: %v", err)
 	}
 
-	type metricSample struct {
-		method          string
-		status          int
-		recordHistogram bool
-	}
-	var (
-		mu      sync.Mutex
-		samples []metricSample
-	)
 	diag := playback.NewDecisionLog(8)
 	diag.Record(playback.DecisionTrace{
 		PlaybackID: sessID,
@@ -500,14 +492,10 @@ func TestEmbyQueryLongTailAndMediaMetricsUnification(t *testing.T) {
 		Catalog:     catSvc,
 		MediaPlane:  mpSvc,
 		Diagnostics: diag,
-		ObserveMediaRequest: func(method string, status int, _ time.Duration, recordHistogram bool) {
-			mu.Lock()
-			samples = append(samples, metricSample{method: method, status: status, recordHistogram: recordHistogram})
-			mu.Unlock()
-		},
-		Now: func() time.Time { return now },
+		Now:         func() time.Time { return now },
 	})
-	h := adapter.Handler()
+	httpStats := obs.NewHTTPMetrics()
+	h := obs.WrapObservability(adapter.Handler(), nil, httpStats, "/emby")
 
 	userHex := idcodec.EncodeHex32(userID)
 	libHex := idcodec.EncodeHex32(1)
@@ -530,7 +518,8 @@ func TestEmbyQueryLongTailAndMediaMetricsUnification(t *testing.T) {
 			res.TotalRecordCount, catRepo.longTailCalls.Load(), catRepo.browseLibCalls.Load())
 	}
 
-	// 2. Direct stream and Image calls emit unified media metrics + playback diagnostics.
+	// 2. Direct stream and Image calls record diagnostics and are counted ONCE under
+	//    route="/emby" by obs.WrapObservability (no duplicate /media/v1 count).
 	streamReq := httptest.NewRequest(http.MethodGet, "/emby/Videos/"+itemHex+"/stream.mp4?Static=true", nil)
 	streamReq.Header.Set("X-Emby-Token", rawTok)
 	streamRec := httptest.NewRecorder()
@@ -547,17 +536,18 @@ func TestEmbyQueryLongTailAndMediaMetricsUnification(t *testing.T) {
 		t.Fatalf("image = (%d, len=%d), want (200, %d)", imgRec.Code, imgRec.Body.Len(), len(posterBytes))
 	}
 
-	mu.Lock()
-	gotSamples := append([]metricSample(nil), samples...)
-	mu.Unlock()
-	if len(gotSamples) != 2 {
-		t.Fatalf("observed %d media metric samples, want 2: %+v", len(gotSamples), gotSamples)
+	snap := httpStats.Snapshot()
+	var embyTotal, mediaTotal uint64
+	for _, c := range snap.Requests {
+		switch c.Group {
+		case "/emby":
+			embyTotal += c.Count
+		case "/media/v1":
+			mediaTotal += c.Count
+		}
 	}
-	if gotSamples[0] != (metricSample{method: http.MethodGet, status: http.StatusOK, recordHistogram: false}) {
-		t.Fatalf("direct stream sample = %+v, want {GET 200 false}", gotSamples[0])
-	}
-	if gotSamples[1] != (metricSample{method: http.MethodGet, status: http.StatusOK, recordHistogram: true}) {
-		t.Fatalf("image sample = %+v, want {GET 200 true}", gotSamples[1])
+	if embyTotal != 3 || mediaTotal != 0 {
+		t.Fatalf("HTTPMetrics counts: /emby=%d /media/v1=%d, want /emby=3 /media/v1=0 (no double counting); snap=%+v", embyTotal, mediaTotal, snap.Requests)
 	}
 	recent := diag.Recent(1)
 	if len(recent) != 1 || recent[0].VideoRoute != "file" {

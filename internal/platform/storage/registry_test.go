@@ -41,6 +41,7 @@ func newMockS3Server(t *testing.T, bucket string, objects map[string]mockS3Objec
 			}
 			q := r.URL.Query()
 			keyPrefix := q.Get("prefix")
+			delimiter := q.Get("delimiter")
 			startAfter := q.Get("start-after")
 			contToken := q.Get("continuation-token")
 			urlEncode := q.Get("encoding-type") == "url"
@@ -56,6 +57,12 @@ func newMockS3Server(t *testing.T, bucket string, objects map[string]mockS3Objec
 			for k := range objects {
 				if keyPrefix != "" && !strings.HasPrefix(k, keyPrefix) {
 					continue
+				}
+				if delimiter != "" {
+					rest := strings.TrimPrefix(k, keyPrefix)
+					if strings.Contains(rest, delimiter) {
+						continue
+					}
 				}
 				if startAfter != "" && k <= startAfter {
 					continue
@@ -678,4 +685,163 @@ func TestBackendRegistry_SchemeRoutingAndProfiles(t *testing.T) {
 			t.Errorf("StorageProfile(%q) = %q, want %q", uri, got, want)
 		}
 	}
+}
+
+func TestBackendsReadDir(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	// 1. POSIXBackend (including symlink escape confinement).
+	t.Run("POSIX", func(t *testing.T) {
+		root := t.TempDir()
+		outside := t.TempDir()
+		if err := os.WriteFile(filepath.Join(outside, "secret.nfo"), []byte("nope"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(root, "Show", "Season 01"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for rel, body := range map[string]string{
+			"root.txt":                       "root",
+			"Show/tvshow.nfo":                "<tvshow/>",
+			"Show/poster.jpg":                "jpg",
+			"Show/Season 01/S01E01.mkv":      "video",
+			"Show/Season 01/S01E01.nfo":      "<ep/>",
+		} {
+			if err := os.WriteFile(filepath.Join(root, filepath.FromSlash(rel)), []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_ = os.Symlink(filepath.Join(outside, "secret.nfo"), filepath.Join(root, "Show", "escape.nfo"))
+
+		b, err := NewPOSIXBackend(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer b.Close()
+
+		gotShow, err := b.ReadDir(ctx, "Show")
+		if err != nil {
+			t.Fatalf("POSIX ReadDir(Show): %v", err)
+		}
+		var names []string
+		for _, e := range gotShow {
+			if e.IsDir {
+				t.Fatalf("POSIX ReadDir returned dir entry: %+v", e)
+			}
+			names = append(names, e.RelPath)
+		}
+		want := []string{"Show/poster.jpg", "Show/tvshow.nfo"}
+		if strings.Join(names, ",") != strings.Join(want, ",") {
+			t.Fatalf("POSIX ReadDir(Show) = %v, want %v", names, want)
+		}
+
+		gotRoot, err := b.ReadDir(ctx, "")
+		if err != nil || len(gotRoot) != 1 || gotRoot[0].RelPath != "root.txt" {
+			t.Fatalf("POSIX ReadDir(root) = (%+v, %v)", gotRoot, err)
+		}
+		if _, err := b.ReadDir(ctx, "../outside"); !errors.Is(err, ErrInvalidPath) {
+			t.Fatalf("POSIX ReadDir traversal err = %v, want ErrInvalidPath", err)
+		}
+		if _, err := b.ReadDir(ctx, "MissingDir"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("POSIX ReadDir missing err = %v, want ErrNotFound", err)
+		}
+	})
+
+	// 2. MemoryBackend.
+	t.Run("Memory", func(t *testing.T) {
+		mem := NewMemoryBackend()
+		_ = mem.Put("root.nfo", []byte("r"), now.UnixNano(), "")
+		_ = mem.Put("Show/tvshow.nfo", []byte("t"), now.UnixNano(), "")
+		_ = mem.Put("Show/poster.jpg", []byte("p"), now.UnixNano(), "")
+		_ = mem.Put("Show/Season 01/S01E01.mkv", []byte("v"), now.UnixNano(), "")
+
+		gotShow, err := mem.ReadDir(ctx, "Show")
+		if err != nil {
+			t.Fatalf("Memory ReadDir(Show): %v", err)
+		}
+		if len(gotShow) != 2 || gotShow[0].RelPath != "Show/poster.jpg" || gotShow[1].RelPath != "Show/tvshow.nfo" {
+			t.Fatalf("Memory ReadDir(Show) = %+v", gotShow)
+		}
+		gotRoot, err := mem.ReadDir(ctx, ".")
+		if err != nil || len(gotRoot) != 1 || gotRoot[0].RelPath != "root.nfo" {
+			t.Fatalf("Memory ReadDir(.) = (%+v, %v)", gotRoot, err)
+		}
+		if _, err := mem.ReadDir(ctx, "NoSuch"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("Memory ReadDir(NoSuch) err = %v, want ErrNotFound", err)
+		}
+	})
+
+	// 3. S3Backend (delimiter-bounded "/" ListObjectsV2).
+	t.Run("S3", func(t *testing.T) {
+		srv, _ := newMockS3Server(t, "media-bkt", map[string]mockS3Object{
+			"lib/root.nfo":                    {data: []byte("r"), modTime: now, etag: "e1"},
+			"lib/Show/tvshow.nfo":             {data: []byte("t"), modTime: now, etag: "e2"},
+			"lib/Show/poster.jpg":             {data: []byte("p"), modTime: now, etag: "e3"},
+			"lib/Show/Season 01/S01E01.mkv":   {data: []byte("v"), modTime: now, etag: "e4"},
+		}, 100)
+		b, err := NewS3Backend(S3Config{
+			Bucket:          "media-bkt",
+			Prefix:          "lib",
+			Endpoint:        srv.URL,
+			Region:          "us-east-1",
+			AccessKeyID:     "ak",
+			SecretAccessKey: "sk",
+			UsePathStyle:    true,
+			HTTPClient:      srv.Client(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer b.Close()
+
+		gotShow, err := b.ReadDir(ctx, "Show")
+		if err != nil {
+			t.Fatalf("S3 ReadDir(Show): %v", err)
+		}
+		if len(gotShow) != 2 || gotShow[0].RelPath != "Show/poster.jpg" || gotShow[1].RelPath != "Show/tvshow.nfo" {
+			t.Fatalf("S3 ReadDir(Show) = %+v", gotShow)
+		}
+		gotRoot, err := b.ReadDir(ctx, "")
+		if err != nil || len(gotRoot) != 1 || gotRoot[0].RelPath != "root.nfo" {
+			t.Fatalf("S3 ReadDir(root) = (%+v, %v)", gotRoot, err)
+		}
+	})
+
+	// 4. WebDAVBackend (PROPFIND Depth: 1).
+	t.Run("WebDAV", func(t *testing.T) {
+		davSrv := newMockWebDAVServer(t, "/dav", "u", "p", map[string]mockWebDAVNode{
+			"Show":                    {isDir: true, modTime: now},
+			"Show/tvshow.nfo":         {data: []byte("t"), modTime: now, etag: "e1"},
+			"Show/poster.jpg":         {data: []byte("p"), modTime: now, etag: "e2"},
+			"Show/Season 01":          {isDir: true, modTime: now},
+			"Show/Season 01/S01E01.mkv": {data: []byte("v"), modTime: now, etag: "e3"},
+		})
+		b, err := NewWebDAVBackend(WebDAVConfig{
+			BaseURL:    davSrv.URL + "/dav",
+			Username:   "u",
+			Password:   "p",
+			HTTPClient: davSrv.Client(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer b.Close()
+
+		gotShow, err := b.ReadDir(ctx, "Show")
+		if err != nil {
+			t.Fatalf("WebDAV ReadDir(Show): %v", err)
+		}
+		var files []string
+		for _, e := range gotShow {
+			if !e.IsDir {
+				files = append(files, e.RelPath)
+			}
+		}
+		want := []string{"Show/poster.jpg", "Show/tvshow.nfo"}
+		if strings.Join(files, ",") != strings.Join(want, ",") {
+			t.Fatalf("WebDAV ReadDir(Show) files = %v, want %v (all=%+v)", files, want, gotShow)
+		}
+	})
 }

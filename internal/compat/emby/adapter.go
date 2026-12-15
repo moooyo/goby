@@ -78,12 +78,11 @@ type Config struct {
 	LoginRateLimiter    *identity.LoginRateLimiter
 	Catalog             *catalog.Service
 	Collections         *collections.Service
-	Playstate           *playstate.Service
-	MediaPlane          *mediaplane.Service
-	Diagnostics         *playback.DecisionLog
-	ObserveMediaRequest func(method string, status int, dur time.Duration, recordHistogram bool)
-	ReleaseSession      func(sessionID int64)
-	Now                 func() time.Time
+	Playstate      *playstate.Service
+	MediaPlane     *mediaplane.Service
+	Diagnostics    *playback.DecisionLog
+	ReleaseSession func(sessionID int64)
+	Now            func() time.Time
 }
 
 // Adapter implements compat.Adapter for the Emby playback & consumption protocol.
@@ -96,17 +95,16 @@ type Adapter struct {
 	listenAddr string
 	ticketTTL  time.Duration
 
-	identity            *identity.Service
-	loginLimiter        *identity.LoginRateLimiter
-	catalog             *catalog.Service
-	collections         *collections.Service
-	playstate           *playstate.Service
-	mediaPlane          *mediaplane.Service
-	diagnostics         *playback.DecisionLog
-	observeMediaRequest func(method string, status int, dur time.Duration, recordHistogram bool)
-	releaseSession      func(sessionID int64)
-	playbackFacade      *playback.SessionFacade
-	now                 func() time.Time
+	identity       *identity.Service
+	loginLimiter   *identity.LoginRateLimiter
+	catalog        *catalog.Service
+	collections    *collections.Service
+	playstate      *playstate.Service
+	mediaPlane     *mediaplane.Service
+	diagnostics    *playback.DecisionLog
+	releaseSession func(sessionID int64)
+	playbackFacade *playback.SessionFacade
+	now            func() time.Time
 
 	handler http.Handler
 }
@@ -145,11 +143,10 @@ func NewAdapter(cfg Config) *Adapter {
 		catalog:             cfg.Catalog,
 		collections:         cfg.Collections,
 		playstate:           cfg.Playstate,
-		mediaPlane:          cfg.MediaPlane,
-		diagnostics:         cfg.Diagnostics,
-		observeMediaRequest: cfg.ObserveMediaRequest,
-		releaseSession:      cfg.ReleaseSession,
-		now:                 nowFn,
+		mediaPlane:     cfg.MediaPlane,
+		diagnostics:    cfg.Diagnostics,
+		releaseSession: cfg.ReleaseSession,
+		now:            nowFn,
 		playbackFacade: playback.NewSessionFacade(playback.FacadeConfig{
 			Catalog:                   cfg.Catalog,
 			Playstate:                 cfg.Playstate,

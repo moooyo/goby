@@ -28,6 +28,7 @@ import (
 var (
 	_ Backend      = (*S3Backend)(nil)
 	_ StreamWalker = (*S3Backend)(nil)
+	_ DirReader    = (*S3Backend)(nil)
 )
 
 const (
@@ -414,6 +415,60 @@ func (b *S3Backend) WalkStream(ctx context.Context, prefix string, fn func(FileE
 		}
 	}
 	return nil
+}
+
+// ReadDir lists immediate non-directory objects under relDir ("" or "." for the
+// storage root) using a single delimiter-bounded "/" ListObjectsV2 prefix query.
+func (b *S3Backend) ReadDir(ctx context.Context, relDir string) ([]FileEntry, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	cleanDir, err := cleanDirArg(relDir)
+	if err != nil {
+		return nil, err
+	}
+
+	dirPrefix := b.listPrefix(cleanDir)
+	if dirPrefix != "" && !strings.HasSuffix(dirPrefix, "/") {
+		dirPrefix += "/"
+	}
+
+	input := &s3.ListObjectsV2Input{
+		Bucket:       aws.String(b.bucket),
+		Delimiter:    aws.String("/"),
+		EncodingType: types.EncodingTypeUrl,
+		MaxKeys:      aws.Int32(defaultS3ListMaxKeys),
+	}
+	if dirPrefix != "" {
+		input.Prefix = aws.String(dirPrefix)
+	}
+
+	var entries []FileEntry
+	paginator := s3.NewListObjectsV2Paginator(b.client, input)
+	for paginator.HasMorePages() {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		page, err := paginator.NextPage(ctx)
+		if err != nil {
+			return nil, mapS3StorageError("ListObjectsV2", cleanDir, err)
+		}
+		urlEncoded := page.EncodingType == types.EncodingTypeUrl
+		for _, item := range page.Contents {
+			entry, ok, decErr := b.decodeListItem(item, urlEncoded, cleanDir)
+			if decErr != nil {
+				return nil, decErr
+			}
+			if !ok || !isImmediateChild(entry.RelPath, cleanDir) {
+				continue
+			}
+			entries = append(entries, entry)
+		}
+	}
+	return entries, nil
 }
 
 func (b *S3Backend) decodeListItem(item types.Object, urlEncoded bool, cleanPrefix string) (FileEntry, bool, error) {

@@ -23,6 +23,7 @@ import (
 var (
 	_ Backend      = (*WebDAVBackend)(nil)
 	_ StreamWalker = (*WebDAVBackend)(nil)
+	_ DirReader    = (*WebDAVBackend)(nil)
 )
 
 const (
@@ -388,6 +389,36 @@ func (b *WebDAVBackend) walkDir(
 		}
 	}
 	return nil
+}
+
+// ReadDir lists immediate children of relDir ("" or "." for the storage root)
+// via a single PROPFIND Depth: 1 request.
+func (b *WebDAVBackend) ReadDir(ctx context.Context, relDir string) ([]FileEntry, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	cleanDir, err := cleanDirArg(relDir)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := b.propfind(ctx, cleanDir, "1")
+	if err != nil {
+		return nil, err
+	}
+	children := make([]FileEntry, 0, len(raw))
+	for _, entry := range raw {
+		if !isImmediateChild(entry.RelPath, cleanDir) {
+			continue
+		}
+		children = append(children, entry)
+	}
+	sort.Slice(children, func(i, j int) bool {
+		return children[i].RelPath < children[j].RelPath
+	})
+	return children, nil
 }
 
 // Stat retrieves metadata for relPath via HTTP HEAD, falling back to PROPFIND

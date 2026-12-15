@@ -16,6 +16,7 @@ import (
 var (
 	_ Backend      = (*MemoryBackend)(nil)
 	_ StreamWalker = (*MemoryBackend)(nil)
+	_ DirReader    = (*MemoryBackend)(nil)
 )
 
 type memoryFile struct {
@@ -150,6 +151,76 @@ func (b *MemoryBackend) Stat(ctx context.Context, relPath string) (FileEntry, er
 		}
 		b.mu.RUnlock()
 		return FileEntry{}, fmt.Errorf("%w: %s", ErrNotFound, clean)
+	}
+}
+
+// ReadDir lists immediate regular-file children of relDir ("" or "." for root)
+// in deterministic UTF-8 lexical order.
+func (b *MemoryBackend) ReadDir(ctx context.Context, relDir string) ([]FileEntry, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	cleanDir, err := cleanDirArg(relDir)
+	if err != nil {
+		return nil, err
+	}
+
+	var prefixSlash string
+	if cleanDir != "" {
+		prefixSlash = cleanDir + "/"
+	}
+
+	for {
+		b.mu.RLock()
+		if b.closed {
+			b.mu.RUnlock()
+			return nil, os.ErrClosed
+		}
+		if b.dirty {
+			b.mu.RUnlock()
+			if err := b.rebuildSortedKeys(); err != nil {
+				return nil, err
+			}
+			continue
+		}
+
+		if cleanDir != "" {
+			if _, isFile := b.files[cleanDir]; isFile {
+				b.mu.RUnlock()
+				return nil, fmt.Errorf("%w: %q is not a directory", ErrInvalidPath, cleanDir)
+			}
+			if !hasDirPrefixLocked(b.sortedKeys, cleanDir) {
+				b.mu.RUnlock()
+				return nil, fmt.Errorf("%w: %s", ErrNotFound, cleanDir)
+			}
+		}
+
+		startIdx := 0
+		if prefixSlash != "" {
+			startIdx, _ = slices.BinarySearch(b.sortedKeys, prefixSlash)
+		}
+		var entries []FileEntry
+		for i := startIdx; i < len(b.sortedKeys); i++ {
+			k := b.sortedKeys[i]
+			if prefixSlash != "" && !strings.HasPrefix(k, prefixSlash) {
+				break
+			}
+			if !isImmediateChild(k, cleanDir) {
+				continue
+			}
+			f := b.files[k]
+			entries = append(entries, FileEntry{
+				RelPath: k,
+				Size:    int64(len(f.data)),
+				MtimeNS: f.mtimeNS,
+				ETag:    f.etag,
+			})
+		}
+		b.mu.RUnlock()
+		return entries, nil
 	}
 }
 

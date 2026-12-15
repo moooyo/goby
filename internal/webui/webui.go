@@ -240,7 +240,7 @@ func serveFileIfExists(w http.ResponseWriter, r *http.Request, fsys fs.FS, name,
 	var gzw *gzipResponseWriter
 	if isCompressible(name) {
 		addVaryHeader(w.Header(), "Accept-Encoding")
-		if r.Method == http.MethodGet && r.Header.Get("Range") == "" && acceptsGzip(r) {
+		if st.Size() > 0 && r.Method == http.MethodGet && r.Header.Get("Range") == "" && acceptsGzip(r) {
 			gzw = &gzipResponseWriter{ResponseWriter: w}
 			defer gzw.Close()
 			target = gzw
@@ -296,6 +296,12 @@ func (g *gzipResponseWriter) Write(p []byte) (int, error) {
 }
 
 func (g *gzipResponseWriter) Close() {
+	if g.compress && g.gz == nil {
+		// Defense-in-depth: if Content-Encoding: gzip was sent with a 200 header
+		// but no Write occurred, emit a valid empty gzip stream.
+		g.gz = gzipWriterPool.Get().(*gzip.Writer)
+		g.gz.Reset(g.ResponseWriter)
+	}
 	if g.gz == nil {
 		return
 	}
@@ -320,26 +326,28 @@ func addVaryHeader(hdr http.Header, token string) {
 }
 
 func acceptsGzip(r *http.Request) bool {
-	ae := r.Header.Get("Accept-Encoding")
-	if ae == "" {
+	values := r.Header.Values("Accept-Encoding")
+	if len(values) == 0 {
 		return false
 	}
-	for item := range strings.SplitSeq(ae, ",") {
-		parts := strings.Split(strings.TrimSpace(item), ";")
-		enc := strings.ToLower(strings.TrimSpace(parts[0]))
-		if enc != "gzip" {
-			continue
-		}
-		q := 1.0
-		for _, param := range parts[1:] {
-			kv := strings.SplitN(strings.TrimSpace(param), "=", 2)
-			if len(kv) == 2 && strings.EqualFold(strings.TrimSpace(kv[0]), "q") {
-				if parsed, err := strconv.ParseFloat(strings.TrimSpace(kv[1]), 64); err == nil {
-					q = parsed
+	for _, ae := range values {
+		for item := range strings.SplitSeq(ae, ",") {
+			parts := strings.Split(strings.TrimSpace(item), ";")
+			enc := strings.ToLower(strings.TrimSpace(parts[0]))
+			if enc != "gzip" {
+				continue
+			}
+			q := 1.0
+			for _, param := range parts[1:] {
+				kv := strings.SplitN(strings.TrimSpace(param), "=", 2)
+				if len(kv) == 2 && strings.EqualFold(strings.TrimSpace(kv[0]), "q") {
+					if parsed, err := strconv.ParseFloat(strings.TrimSpace(kv[1]), 64); err == nil {
+						q = parsed
+					}
 				}
 			}
+			return q > 0
 		}
-		return q > 0
 	}
 	return false
 }

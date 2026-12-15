@@ -386,7 +386,7 @@ func (r *PGRepository) GetItemDetails(ctx context.Context, itemIDs []int64) (map
 	const streamsQ = `
 		SELECT
 			ms.asset_id, ms.stream_index, ms.kind, ms.codec, ms.profile, ms.bit_depth, ms.chroma,
-			ms.width, ms.height, ms.color_space, ms.color_transfer, ms.dv_profile, ms.is_interlaced,
+			ms.width, ms.height, ms.color_space, ms.color_transfer, ms.dv_profile, ms.dv_bl_compat_id, ms.is_interlaced,
 			ms.channels, ms.channel_layout, ms.sample_rate, ms.language, ms.title,
 			ms.is_default, ms.is_forced, ms.is_external, ms.blob_key`
 	const streamsOrder = ` ORDER BY ms.asset_id, ms.stream_index`
@@ -653,7 +653,7 @@ func (r *PGRepository) GetItemDetails(ctx context.Context, itemIDs []int64) (map
 		if err := sRows.Scan(
 			&ms.AssetID, &ms.StreamIndex, &ms.Kind, &ms.Codec, &ms.Profile,
 			&ms.BitDepth, &ms.Chroma, &ms.Width, &ms.Height,
-			&ms.ColorSpace, &ms.ColorTransfer, &ms.DVProfile, &ms.IsInterlaced,
+			&ms.ColorSpace, &ms.ColorTransfer, &ms.DVProfile, &ms.DVBLCompatID, &ms.IsInterlaced,
 			&ms.Channels, &ms.ChannelLayout, &ms.SampleRate, &ms.Language, &ms.Title,
 			&ms.IsDefault, &ms.IsForced, &ms.IsExternal, &ms.BlobKey,
 		); err != nil {

@@ -24,6 +24,7 @@ var (
 	_ StreamWalker         = (*POSIXBackend)(nil)
 	_ FilteredStreamWalker = (*POSIXBackend)(nil)
 	_ DirStreamWalker      = (*POSIXBackend)(nil)
+	_ DirReader            = (*POSIXBackend)(nil)
 	_ SeekableOpener       = (*POSIXBackend)(nil)
 
 	posixRootOpens atomic.Int64
@@ -400,6 +401,89 @@ func (b *POSIXBackend) Stat(ctx context.Context, relPath string) (FileEntry, err
 		return FileEntry{}, mapPOSIXError(statErr)
 	}
 	return fileEntryFromInfo(clean, info), nil
+}
+
+// ReadDir lists immediate regular-file entries within relDir ("" or "." for the
+// storage root) strictly confined by os.Root.
+func (b *POSIXBackend) ReadDir(ctx context.Context, relDir string) ([]FileEntry, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	cleanDir, err := cleanDirArg(relDir)
+	if err != nil {
+		return nil, err
+	}
+
+	h, err := b.acquireRoot()
+	if err != nil {
+		return nil, err
+	}
+	var retErr error
+	defer func() {
+		b.releaseRoot(h, retErr)
+	}()
+
+	openPath := "."
+	if cleanDir != "" {
+		openPath = cleanDir
+	}
+	dirFile, err := h.root.Open(openPath)
+	if err != nil {
+		retErr = err
+		return nil, mapPOSIXError(err)
+	}
+	dirInfo, statErr := dirFile.Stat()
+	if statErr != nil {
+		_ = dirFile.Close()
+		retErr = statErr
+		return nil, mapPOSIXError(statErr)
+	}
+	if !dirInfo.IsDir() {
+		_ = dirFile.Close()
+		return nil, fmt.Errorf("%w: %q is not a directory", ErrInvalidPath, cleanDir)
+	}
+	rawEntries, readErr := dirFile.ReadDir(-1)
+	_ = dirFile.Close()
+	if readErr != nil {
+		retErr = readErr
+		return nil, mapPOSIXError(readErr)
+	}
+
+	entries := make([]FileEntry, 0, len(rawEntries))
+	for _, d := range rawEntries {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		mode := d.Type()
+		if mode.IsDir() {
+			continue
+		}
+		childPath := d.Name()
+		if cleanDir != "" {
+			childPath = cleanDir + "/" + childPath
+		}
+		if mode.IsRegular() || mode&fs.ModeSymlink != 0 || mode == 0 {
+			info, err := h.root.Stat(childPath)
+			if err != nil {
+				if isSkippableWalkError(err) {
+					continue
+				}
+				retErr = err
+				return nil, mapPOSIXError(err)
+			}
+			if !info.Mode().IsRegular() {
+				continue
+			}
+			entries = append(entries, fileEntryFromInfo(childPath, info))
+		}
+	}
+	slices.SortFunc(entries, func(a, b FileEntry) int {
+		return strings.Compare(a.RelPath, b.RelPath)
+	})
+	return entries, nil
 }
 
 // OpenRange opens a read-only byte range of relPath starting at offset.
