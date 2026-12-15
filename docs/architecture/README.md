@@ -12,7 +12,7 @@ This document set describes the current single-instance implementation. The [his
 | How does a file become a searchable item? What is preserved on rename, deletion or restore? | [Library, storage and recovery](library-and-storage.md) |
 | What is a play, where does the time come from, and who may cancel work? | [Playback, delivery and compute](playback.md) |
 | What guided the single-instance convergence? | [Target architecture](target-architecture.md) |
-| Which workload limits are measured and what remains open? | [Capacity evidence](../benchmarks/execution-boundaries.md) and [engineering handoff](../handoff.md) |
+| Which workload limits are measured and what remains open? | [Post-simplification benchmarks](../benchmarks/single-instance-simplification.md), [capacity evidence](../benchmarks/execution-boundaries.md) and [engineering handoff](../handoff.md) |
 
 ## System model
 
