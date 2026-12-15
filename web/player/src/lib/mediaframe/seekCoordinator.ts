@@ -260,9 +260,7 @@ export function findBufferGapTarget(
 export type PullPositionManifest = Pick<
   NativeStreamManifestDTO,
   'grid_duration_ms' | 'duration_ms'
-> & {
-  readonly segment_count?: number;
-};
+>;
 
 /**
  * Computes the starting segment index, optional time-based seek timestamp,
@@ -285,11 +283,7 @@ export function computeInitialPullPosition(
     Number.isInteger(knownSegmentCount) &&
     knownSegmentCount > 0
       ? knownSegmentCount
-      : typeof manifest.segment_count === 'number' &&
-          Number.isInteger(manifest.segment_count) &&
-          manifest.segment_count > 0
-        ? manifest.segment_count
-        : null;
+      : null;
   const defaultTotalSegs =
     durationMs > 0 ? Math.max(1, Math.ceil(durationMs / gridMs)) : Number.POSITIVE_INFINITY;
   const hasTimeSeek = Boolean(track.seek_url_template);

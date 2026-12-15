@@ -2,7 +2,7 @@
 // RLE -> RGBA / ImageBitmap decoding for both Blu-ray PGS (.sup) and DVD VobSub (GVOB).
 
 import { decodePgsObjectRgba, parsePgsSup, type PgsCropRect, type PgsWindow } from '../pgs/parser.ts';
-import { decodeVobSubCueRgba, parseGvob } from '../vobsub/parser.ts';
+import { decodeVobSubCueRgba, parseGvob, type VobSubTrack } from '../vobsub/parser.ts';
 
 export interface DecodedPgsObject {
   readonly objectId: number;
@@ -27,7 +27,7 @@ export interface DecodedPgsTrack {
   readonly cues: readonly DecodedPgsCue[];
 }
 
-export interface DecodedVobSubCue {
+export interface ParsedVobSubCueMeta {
   readonly startMs: number;
   readonly endMs: number;
   readonly startSec: number;
@@ -37,14 +37,21 @@ export interface DecodedVobSubCue {
   readonly y: number;
   readonly width: number;
   readonly height: number;
-  readonly bitmap: ImageBitmap | null;
-  readonly rgba: Uint8ClampedArray<ArrayBuffer> | null;
 }
 
-export interface DecodedVobSubTrack {
+export interface ParsedVobSubTrack {
+  readonly trackId: number;
   readonly canvasWidth: number;
   readonly canvasHeight: number;
-  readonly cues: readonly DecodedVobSubCue[];
+  readonly cues: readonly ParsedVobSubCueMeta[];
+}
+
+export interface DecodedVobSubCueBitmap {
+  readonly cueIndex: number;
+  readonly width: number;
+  readonly height: number;
+  readonly bitmap: ImageBitmap | null;
+  readonly rgba: Uint8ClampedArray<ArrayBuffer> | null;
 }
 
 export type BitmapWorkerDecodeRequest =
@@ -55,8 +62,19 @@ export type BitmapWorkerDecodeRequest =
     }
   | {
       readonly id: number;
-      readonly format: 'vobsub';
+      readonly type: 'vobsub-load';
+      readonly trackId: number;
       readonly buffer: ArrayBuffer;
+    }
+  | {
+      readonly id: number;
+      readonly type: 'vobsub-decode-cue';
+      readonly trackId: number;
+      readonly cueIndex: number;
+    }
+  | {
+      readonly type: 'vobsub-release';
+      readonly trackId: number;
     };
 
 export type BitmapWorkerDecodeResponse =
@@ -68,8 +86,14 @@ export type BitmapWorkerDecodeResponse =
     }
   | {
       readonly id: number;
-      readonly format: 'vobsub';
-      readonly track?: DecodedVobSubTrack;
+      readonly type: 'vobsub-load';
+      readonly track?: ParsedVobSubTrack;
+      readonly error?: string;
+    }
+  | {
+      readonly id: number;
+      readonly type: 'vobsub-decode-cue';
+      readonly decoded?: DecodedVobSubCueBitmap;
       readonly error?: string;
     };
 
@@ -127,15 +151,11 @@ export async function decodePgsBufferToTrack(buffer: ArrayBuffer): Promise<Decod
   return { cues };
 }
 
-export async function decodeVobSubBufferToTrack(buffer: ArrayBuffer): Promise<DecodedVobSubTrack> {
-  const parsed = parseGvob(buffer);
-  const canImageBitmap = typeof createImageBitmap === 'function' && typeof ImageData === 'function';
-  const cues: DecodedVobSubCue[] = [];
-
-  for (const cue of parsed.cues) {
-    const rgba = decodeVobSubCueRgba(cue, parsed.paletteRgb);
-    const encoded = await encodeRgbaForTransfer(rgba, cue.width, cue.height, canImageBitmap);
-    cues.push({
+export function toParsedVobSubTrack(trackId: number, parsed: VobSubTrack): ParsedVobSubTrack {
+  const cues: ParsedVobSubCueMeta[] = new Array(parsed.cues.length);
+  for (let i = 0; i < parsed.cues.length; i += 1) {
+    const cue = parsed.cues[i]!;
+    cues[i] = {
       startMs: cue.startMs,
       endMs: cue.endMs,
       startSec: cue.startSec,
@@ -145,50 +165,121 @@ export async function decodeVobSubBufferToTrack(buffer: ArrayBuffer): Promise<De
       y: cue.y,
       width: cue.width,
       height: cue.height,
-      bitmap: encoded.bitmap,
-      rgba: encoded.rgba,
-    });
+    };
   }
-
   return {
+    trackId,
     canvasWidth: parsed.canvasWidth,
     canvasHeight: parsed.canvasHeight,
     cues,
   };
 }
 
-// Worker runtime message loop (only active inside a dedicated Worker global).
-const workerSelf =
-  typeof self !== 'undefined' &&
-  typeof (self as unknown as { postMessage?: unknown }).postMessage === 'function'
-    ? (self as unknown as {
-        onmessage: ((ev: MessageEvent<BitmapWorkerDecodeRequest>) => void) | null;
-        postMessage(msg: BitmapWorkerDecodeResponse, transfer: Transferable[]): void;
-      })
-    : null;
+export function decodeVobSubCueFromTrackSync(
+  parsed: VobSubTrack,
+  cueIndex: number,
+): DecodedVobSubCueBitmap {
+  const cue = parsed.cues[cueIndex];
+  if (!cue) {
+    throw new Error(`VobSub cue index ${cueIndex} out of range (0..${parsed.cues.length})`);
+  }
+  const rgba = decodeVobSubCueRgba(cue, parsed.paletteRgb);
+  return {
+    cueIndex,
+    width: cue.width,
+    height: cue.height,
+    bitmap: null,
+    rgba,
+  };
+}
 
-if (workerSelf && typeof window === 'undefined') {
-  workerSelf.onmessage = (ev: MessageEvent<BitmapWorkerDecodeRequest>) => {
+export async function decodeVobSubCueFromTrack(
+  parsed: VobSubTrack,
+  cueIndex: number,
+): Promise<DecodedVobSubCueBitmap> {
+  const cue = parsed.cues[cueIndex];
+  if (!cue) {
+    throw new Error(`VobSub cue index ${cueIndex} out of range (0..${parsed.cues.length})`);
+  }
+  const canImageBitmap = typeof createImageBitmap === 'function' && typeof ImageData === 'function';
+  const rgba = decodeVobSubCueRgba(cue, parsed.paletteRgb);
+  const encoded = await encodeRgbaForTransfer(rgba, cue.width, cue.height, canImageBitmap);
+  return {
+    cueIndex,
+    width: cue.width,
+    height: cue.height,
+    bitmap: encoded.bitmap,
+    rgba: encoded.rgba,
+  };
+}
+
+export function createBitmapWorkerMessageHandler(
+  postMessage: (msg: BitmapWorkerDecodeResponse, transfer: Transferable[]) => void,
+): (ev: MessageEvent<BitmapWorkerDecodeRequest>) => void {
+  const vobSubTracks = new Map<number, VobSubTrack>();
+
+  return (ev: MessageEvent<BitmapWorkerDecodeRequest>) => {
     const req = ev.data;
-    if (req.format === 'vobsub') {
-      void decodeVobSubBufferToTrack(req.buffer)
-        .then((track) => {
-          const transfer: Transferable[] = [];
-          for (const cue of track.cues) {
-            if (cue.bitmap) {
-              transfer.push(cue.bitmap);
-            } else if (cue.rgba) {
-              transfer.push(cue.rgba.buffer);
-            }
-          }
-          workerSelf.postMessage({ id: req.id, format: 'vobsub', track }, transfer);
-        })
-        .catch((err: unknown) => {
-          workerSelf.postMessage(
+    if ('type' in req) {
+      if (req.type === 'vobsub-release') {
+        vobSubTracks.delete(req.trackId);
+        return;
+      }
+
+      if (req.type === 'vobsub-load') {
+        try {
+          const parsed = parseGvob(req.buffer);
+          vobSubTracks.set(req.trackId, parsed);
+          postMessage(
             {
               id: req.id,
-              format: 'vobsub',
-              error: err instanceof Error ? err.message : 'VobSub worker decode failed',
+              type: 'vobsub-load',
+              track: toParsedVobSubTrack(req.trackId, parsed),
+            },
+            [],
+          );
+        } catch (err: unknown) {
+          postMessage(
+            {
+              id: req.id,
+              type: 'vobsub-load',
+              error: err instanceof Error ? err.message : 'VobSub worker parse failed',
+            },
+            [],
+          );
+        }
+        return;
+      }
+
+      const parsed = vobSubTracks.get(req.trackId);
+      if (!parsed) {
+        postMessage(
+          {
+            id: req.id,
+            type: 'vobsub-decode-cue',
+            error: `VobSub track ${req.trackId} is not loaded`,
+          },
+          [],
+        );
+        return;
+      }
+
+      void decodeVobSubCueFromTrack(parsed, req.cueIndex)
+        .then((decoded) => {
+          const transfer: Transferable[] = [];
+          if (decoded.bitmap) {
+            transfer.push(decoded.bitmap);
+          } else if (decoded.rgba) {
+            transfer.push(decoded.rgba.buffer);
+          }
+          postMessage({ id: req.id, type: 'vobsub-decode-cue', decoded }, transfer);
+        })
+        .catch((err: unknown) => {
+          postMessage(
+            {
+              id: req.id,
+              type: 'vobsub-decode-cue',
+              error: err instanceof Error ? err.message : 'VobSub worker cue decode failed',
             },
             [],
           );
@@ -208,10 +299,10 @@ if (workerSelf && typeof window === 'undefined') {
             }
           }
         }
-        workerSelf.postMessage({ id: req.id, format: 'pgs', track }, transfer);
+        postMessage({ id: req.id, format: 'pgs', track }, transfer);
       })
       .catch((err: unknown) => {
-        workerSelf.postMessage(
+        postMessage(
           {
             id: req.id,
             format: 'pgs',
@@ -221,4 +312,20 @@ if (workerSelf && typeof window === 'undefined') {
         );
       });
   };
+}
+
+// Worker runtime message loop (only active inside a dedicated Worker global).
+const workerSelf =
+  typeof self !== 'undefined' &&
+  typeof (self as unknown as { postMessage?: unknown }).postMessage === 'function'
+    ? (self as unknown as {
+        onmessage: ((ev: MessageEvent<BitmapWorkerDecodeRequest>) => void) | null;
+        postMessage(msg: BitmapWorkerDecodeResponse, transfer: Transferable[]): void;
+      })
+    : null;
+
+if (workerSelf && typeof window === 'undefined') {
+  workerSelf.onmessage = createBitmapWorkerMessageHandler((msg, transfer) => {
+    workerSelf.postMessage(msg, transfer);
+  });
 }

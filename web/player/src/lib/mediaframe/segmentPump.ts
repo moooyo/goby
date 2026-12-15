@@ -590,11 +590,7 @@ async function runSegmentPump(ctx: SegmentPumpContext, ahead?: DownloadWindow): 
     Number.isInteger(ctx.knownSegmentCount) &&
     ctx.knownSegmentCount > 0
       ? ctx.knownSegmentCount
-      : typeof ctx.manifest.segment_count === 'number' &&
-          Number.isInteger(ctx.manifest.segment_count) &&
-          ctx.manifest.segment_count > 0
-        ? ctx.manifest.segment_count
-        : null;
+      : null;
   let knownTotalSegs = initPos.knownTotalSegs;
   let segIdx = initPos.segIdx;
   let pendingSeekMs: number | null = initPos.pendingSeekMs;

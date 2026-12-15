@@ -299,7 +299,7 @@ test('findContiguousBufferedRange selects exact island and SeekCoordinator notif
   assert.equal(findContiguousBufferedEndSec(islands, 5.0), null);
   assert.equal(findContiguousBufferedEndSec(islands, 10.5), 12);
 
-  // Short-tail computeInitialPullPosition: optional segment_count and seek_url_template.
+  // Short-tail computeInitialPullPosition: knownSegmentCount (X-Goby-Seg-Count) and seek_url_template.
   const fixedWithSeek: NativeStreamTrackDTO = {
     codec: 'avc1.640028',
     init_url: '/media/v1/init.mp4',
@@ -317,9 +317,10 @@ test('findContiguousBufferedRange selects exact island and SeekCoordinator notif
   };
   assert.deepEqual(
     computeInitialPullPosition(
-      { duration_ms: 8249, grid_duration_ms: 4000, segment_count: 2 },
+      { duration_ms: 8249, grid_duration_ms: 4000 },
       fixedNoSeek,
       8200,
+      2,
     ),
     { segIdx: 1, pendingSeekMs: null, knownTotalSegs: 2 },
   );

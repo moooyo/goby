@@ -32,14 +32,14 @@ flowchart LR
     Media --> Blobs[("Explicit split blobs: PG custom_blobs & local NVMe derivatives")]
     Media --> Cache["Local segment cache (Arena FD + sendfile)"]
     Media --> Scheduler["Compute scheduler"]
-    Scheduler -->|"SCM_RIGHTS (in/out/arena FD)"| Worker["goby-media-worker (--profile gpu|cpu|font)"]
+    Scheduler -->|"SCM_RIGHTS (in/out/arena FD)"| Worker["goby-media-worker (--profile gpu|cpu)"]
     Jobs["Ingest and maintenance"] --> PG
     Jobs --> Origin
     Jobs --> Blobs
     Jobs --> Worker
 ```
 
-One `goby` server process owns all HTTP surfaces (including optional embedded Web Player and Web Admin SPAs built with `-tags embed_ui`), domain services, scheduling, and background jobs. PostgreSQL 17 is the sole durable transaction boundary and also stores small irreplaceable curated assets (`custom_blobs`). Two locally managed Rust subprocesses isolate native dependencies: `goby-search` owns the local Tantivy full-text index, and `goby-media-worker` (`--profile gpu|cpu|font`) isolates FFmpeg/libplacebo/libass/HarfBuzz media execution without opening network sockets.
+One `goby` server process owns all HTTP surfaces (including optional embedded Web Player and Web Admin SPAs served via `internal/webui` with gzip and content-hashed WASM/JS assets when built with `-tags embed_ui`), domain services, scheduling, and background jobs. PostgreSQL 17 is the sole durable transaction boundary and also stores small irreplaceable curated assets (`custom_blobs`). Two locally managed Rust subprocesses isolate native dependencies: `goby-search` owns the local Tantivy full-text index, and `goby-media-worker` (`--profile gpu|cpu`, with `subset_font` running on `--profile cpu`) isolates FFmpeg/libplacebo/libass/HarfBuzz media execution and pure-Rust zero-copy CMAF muxing (`goby-mediaframe`) without opening network sockets.
 
 ### Four decisions that shape the system
 
@@ -62,15 +62,15 @@ One `goby` server process owns all HTTP surfaces (including optional embedded We
 | [Emby adapter](../../internal/compat/emby) | Map third-party identifiers, device profiles, DTOs, events and stream requests to shared services | Owning another catalog, permission model, planner or watch-history store |
 | [Media plane](../../internal/mediaplane) | Validate grants and revisions, resolve the asset, serve bytes, package or request computation | Inferring completion from network activity or silently re-planning incompatible deliveries |
 
-The first-party product is web-only. Native means Goby's own protocol, not an installed desktop or mobile application. The release OCI image embeds both React applications (`/` and `/admin/`) inside the single `goby` binary via `-tags embed_ui`. First-party clients do not call Emby endpoints. Compatibility work stays on the adapter side of the boundary.
+The first-party product is web-only. Native means Goby's own protocol, not an installed desktop or mobile application. The release OCI image embeds both React applications (`/` and `/admin/`) inside the single `goby` binary via `-tags embed_ui` and serves them through [internal/webui](../../internal/webui) with pooled gzip compression and immutable content-hashed assets (including hashed WASM audio modules). Shared HTTP edge handling lives in [internal/api/httpedge](../../internal/api/httpedge), and `TestOpenAPIGoSchemaParity` keeps OpenAPI specs aligned with Go DTOs. First-party clients do not call Emby endpoints. Compatibility work stays on the adapter side of the boundary.
 
 ## One item through the system
 
 1. A directory-tree scan discovers a file under a library root without requiring global lexical walk ordering. The ingest transaction records the item, version, physical asset and applicable presentation segments, queues durable follow-up work and passes a typed `CatalogDelta` directly to `CatalogProjector`. Discovery can succeed while probe facts are still pending.
-2. `CatalogProjector` synchronously invalidates cached item/asset details, queues incremental Tantivy indexing (`SearchSyncer.EnqueueDelta`) from committed PostgreSQL rows, and pushes SSE refresh hints.
+2. `CatalogProjector` synchronously invalidates cached item/asset details in the unified `catalog.Service`, queues incremental Tantivy indexing (`SearchSyncer.EnqueueDelta`) from committed PostgreSQL rows, and pushes SSE refresh hints.
 3. The player negotiates a playback session. The selected plan fixes the source revision, timeline, allowed routes, immutable direct route claims and compatible tracks.
-4. A direct reader validates the signed route claims and seeks in the original file with zero database lookups on hot Range requests. A remux reader builds or reuses a pure-Go MP4/MKV container index directly in memory (with async background blob persistence) and copies selected samples into fMP4. A transcode subscribes to a local `goby-media-worker` producer only on a cache miss, streaming zero-copy shared Arena FD slices via `sendfile(2)`; if a second viewer joins, one viewer's seek cannot invalidate the other's bytes.
-5. First presentation updates durable resume state and the single authoritative 64-shard `playstate` live overlay. Progress is coalesced; stop commits synchronously. A lost connection leaves an expired in-memory active session, not a fabricated completion.
+4. A direct reader validates the signed route claims and seeks in the original file with zero database lookups on hot Range requests (bypassing `BlockReadAheadCache` on local POSIX files in favor of the OS page cache, and sharing a 64-sharded `BlockReadAheadCache` on remote S3/WebDAV backends). A remux reader builds or reuses a pure-Go MP4/MKV container index directly in memory and copies selected samples into fMP4. A transcode subscribes to a local single-slot `gpupool` `goby-media-worker` producer only on a cache miss, writing fMP4 via the pure-Rust zero-copy CMAF writer (`goby-mediaframe`) into shared Arena FDs streamed via `sendfile(2)`; if a second viewer joins, one viewer's seek cannot invalidate the other's bytes.
+5. First presentation updates durable resume state, 64×64 sharded in-memory active sessions, and the single authoritative 64-shard `playstateoverlay` live overlay. Progress is coalesced; stop commits synchronously. A lost connection leaves an expired in-memory active session, not a fabricated completion.
 6. A replacement file increments `media_revision`, invalidating cached pages, container indexes and segments for that asset.
 
 ## What the architecture does not guarantee
