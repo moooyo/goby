@@ -35,6 +35,13 @@ const (
 
 	// MaxManifestSegments bounds the maximum number of media segments per VOD playlist.
 	MaxManifestSegments = 16_384
+
+	// MinFixedGridTailMS is the minimum standalone duration of a trailing fixed-grid
+	// segment when at least one preceding segment exists. Sub-250ms container tails
+	// (common when AAC priming padding extends container duration slightly past the
+	// last video frame) are folded into the final segment so video-only playlists
+	// never advertise an empty frameless trailing segment.
+	MinFixedGridTailMS int64 = 250
 )
 
 var (
@@ -103,69 +110,35 @@ func BuildMasterPlaylist(spec MasterPlaylistSpec) ([]byte, error) {
 	cleanQuery := strings.TrimPrefix(strings.TrimSpace(spec.Query), "?")
 
 	var b strings.Builder
-	b.WriteString("#EXTM3U\n")
-	b.WriteString("#EXT-X-VERSION:7\n")
-	b.WriteString("#EXT-X-INDEPENDENT-SEGMENTS\n")
+	b.WriteString("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-INDEPENDENT-SEGMENTS\n")
 
 	// Track per-group default index for audio renditions so each group has exactly
 	// one DEFAULT=YES rendition per RFC 8216 Section 4.3.4.1.
 	audioGroupDefault := make(map[string]int)
 	for i, tr := range spec.Audio {
-		gid := sanitizeQuotedAttr(tr.GroupID)
-		if gid == "" {
-			gid = DefaultAudioGroupID
-		}
-		if _, exists := audioGroupDefault[gid]; !exists {
+		gid := normalizeGroupID(tr.GroupID, DefaultAudioGroupID)
+		if cur, exists := audioGroupDefault[gid]; !exists || (tr.Default && !spec.Audio[cur].Default) {
 			audioGroupDefault[gid] = i
-		}
-		if tr.Default {
-			if cur := audioGroupDefault[gid]; !spec.Audio[cur].Default {
-				audioGroupDefault[gid] = i
-			}
 		}
 	}
 
 	usedAudioNames := make(map[string]int, len(spec.Audio))
 	for i, tr := range spec.Audio {
-		gid := sanitizeQuotedAttr(tr.GroupID)
-		if gid == "" {
-			gid = DefaultAudioGroupID
-		}
-		name := sanitizeQuotedAttr(tr.Name)
-		if name == "" {
-			name = fmt.Sprintf("Audio %d", i+1)
-		}
-		nameKey := gid + "\x00" + name
-		usedAudioNames[nameKey]++
-		if usedAudioNames[nameKey] > 1 {
-			name = fmt.Sprintf("%s (%d)", name, usedAudioNames[nameKey])
-		}
-
-		lang := strings.ToLower(sanitizeQuotedAttr(tr.Language))
-		if lang == "" {
-			lang = "und"
-		}
+		gid := normalizeGroupID(tr.GroupID, DefaultAudioGroupID)
+		name := uniqueRenditionName(usedAudioNames, gid, tr.Name, "Audio", i)
+		lang := normalizeLanguage(tr.Language)
 		channels := tr.Channels
 		if channels <= 0 {
 			channels = 2
 		}
-
 		isDef := audioGroupDefault[gid] == i
-		defVal := boolToYesNo(isDef)
-		autoVal := boolToYesNo(isDef || tr.AutoSelect)
-
-		rawURI := strings.TrimSpace(tr.URI)
-		if rawURI == "" {
-			rawURI = fmt.Sprintf("audio-%d/main.m3u8", i)
+		resolvedURI, err := resolveValidatedURI(tr.URI, fmt.Sprintf("audio-%d/main.m3u8", i), spec.BasePath, cleanQuery)
+		if err != nil {
+			return nil, err
 		}
-		resolvedURI := resolveManifestURI(rawURI, spec.BasePath, cleanQuery)
-		if !ValidManifestURI(resolvedURI) {
-			return nil, ErrInvalidManifest
-		}
-
 		fmt.Fprintf(&b,
 			"#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=%q,NAME=%q,LANGUAGE=%q,DEFAULT=%s,AUTOSELECT=%s,CHANNELS=\"%d\",URI=%q\n",
-			gid, name, lang, defVal, autoVal, channels, resolvedURI,
+			gid, name, lang, boolToYesNo(isDef), boolToYesNo(isDef || tr.AutoSelect), channels, resolvedURI,
 		)
 	}
 
@@ -173,45 +146,20 @@ func BuildMasterPlaylist(spec MasterPlaylistSpec) ([]byte, error) {
 	usedSubNames := make(map[string]int, len(spec.Subtitles))
 	hasDefaultSub := make(map[string]bool)
 	for i, sub := range spec.Subtitles {
-		gid := sanitizeQuotedAttr(sub.GroupID)
-		if gid == "" {
-			gid = DefaultSubtitleGroupID
-		}
-		name := sanitizeQuotedAttr(sub.Name)
-		if name == "" {
-			name = fmt.Sprintf("Subtitle %d", i+1)
-		}
-		nameKey := gid + "\x00" + name
-		usedSubNames[nameKey]++
-		if usedSubNames[nameKey] > 1 {
-			name = fmt.Sprintf("%s (%d)", name, usedSubNames[nameKey])
-		}
-
-		lang := strings.ToLower(sanitizeQuotedAttr(sub.Language))
-		if lang == "" {
-			lang = "und"
-		}
-
+		gid := normalizeGroupID(sub.GroupID, DefaultSubtitleGroupID)
+		name := uniqueRenditionName(usedSubNames, gid, sub.Name, "Subtitle", i)
+		lang := normalizeLanguage(sub.Language)
 		isDef := sub.Default && !hasDefaultSub[gid]
 		if isDef {
 			hasDefaultSub[gid] = true
 		}
-		defVal := boolToYesNo(isDef)
-		autoVal := boolToYesNo(isDef || sub.AutoSelect || sub.Forced)
-		forcedVal := boolToYesNo(sub.Forced)
-
-		rawURI := strings.TrimSpace(sub.URI)
-		if rawURI == "" {
-			rawURI = fmt.Sprintf("sub-%d/main.m3u8", i)
+		resolvedURI, err := resolveValidatedURI(sub.URI, fmt.Sprintf("sub-%d/main.m3u8", i), spec.BasePath, cleanQuery)
+		if err != nil {
+			return nil, err
 		}
-		resolvedURI := resolveManifestURI(rawURI, spec.BasePath, cleanQuery)
-		if !ValidManifestURI(resolvedURI) {
-			return nil, ErrInvalidManifest
-		}
-
 		fmt.Fprintf(&b,
 			"#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=%q,NAME=%q,LANGUAGE=%q,DEFAULT=%s,AUTOSELECT=%s,FORCED=%s,URI=%q\n",
-			gid, name, lang, defVal, autoVal, forcedVal, resolvedURI,
+			gid, name, lang, boolToYesNo(isDef), boolToYesNo(isDef || sub.AutoSelect || sub.Forced), boolToYesNo(sub.Forced), resolvedURI,
 		)
 	}
 
@@ -225,22 +173,15 @@ func BuildMasterPlaylist(spec MasterPlaylistSpec) ([]byte, error) {
 			bw = DefaultBandwidthBPS
 		}
 
-		audioGID := sanitizeQuotedAttr(v.AudioGroupID)
-		if audioGID == "" && len(spec.Audio) > 0 {
-			audioGID = sanitizeQuotedAttr(spec.Audio[0].GroupID)
-			if audioGID == "" {
-				audioGID = DefaultAudioGroupID
-			}
+		var audioGID, subGID string
+		if len(spec.Audio) > 0 {
+			audioGID = normalizeGroupID(v.AudioGroupID, normalizeGroupID(spec.Audio[0].GroupID, DefaultAudioGroupID))
 		}
-		subGID := sanitizeQuotedAttr(v.SubtitleGroupID)
-		if subGID == "" && len(spec.Subtitles) > 0 {
-			subGID = sanitizeQuotedAttr(spec.Subtitles[0].GroupID)
-			if subGID == "" {
-				subGID = DefaultSubtitleGroupID
-			}
+		if len(spec.Subtitles) > 0 {
+			subGID = normalizeGroupID(v.SubtitleGroupID, normalizeGroupID(spec.Subtitles[0].GroupID, DefaultSubtitleGroupID))
 		}
 
-		var attrs []string
+		attrs := make([]string, 0, 6)
 		attrs = append(attrs, fmt.Sprintf("BANDWIDTH=%d", bw))
 		if v.Width > 0 {
 			attrs = append(attrs, fmt.Sprintf("RESOLUTION=%dx%d", v.Width, v.Height))
@@ -251,24 +192,20 @@ func BuildMasterPlaylist(spec MasterPlaylistSpec) ([]byte, error) {
 		if codecs := buildMasterCodecList(v.Codec, spec.Audio, audioGID, audioGroupDefault); codecs != "" {
 			attrs = append(attrs, fmt.Sprintf("CODECS=%q", codecs))
 		}
-		if audioGID != "" && len(spec.Audio) > 0 {
+		if audioGID != "" {
 			attrs = append(attrs, fmt.Sprintf("AUDIO=%q", audioGID))
 		}
-		if subGID != "" && len(spec.Subtitles) > 0 {
+		if subGID != "" {
 			attrs = append(attrs, fmt.Sprintf("SUBTITLES=%q", subGID))
 		}
 
-		rawURI := strings.TrimSpace(v.URI)
-		if rawURI == "" {
-			if len(variants) == 1 {
-				rawURI = "video/main.m3u8"
-			} else {
-				rawURI = fmt.Sprintf("video-%d/main.m3u8", i)
-			}
+		fallbackURI := "video/main.m3u8"
+		if len(variants) > 1 {
+			fallbackURI = fmt.Sprintf("video-%d/main.m3u8", i)
 		}
-		resolvedURI := resolveManifestURI(rawURI, spec.BasePath, cleanQuery)
-		if !ValidManifestURI(resolvedURI) {
-			return nil, ErrInvalidManifest
+		resolvedURI, err := resolveValidatedURI(v.URI, fallbackURI, spec.BasePath, cleanQuery)
+		if err != nil {
+			return nil, err
 		}
 
 		fmt.Fprintf(&b, "#EXT-X-STREAM-INF:%s\n%s\n", strings.Join(attrs, ","), resolvedURI)
@@ -321,30 +258,13 @@ func BuildNaturalGOPPlaylist(spec NaturalGOPPlaylistSpec) ([]byte, error) {
 		return nil, ErrInvalidManifest
 	}
 
-	var b strings.Builder
-	b.Grow(256 + len(segments)*48)
-	fmt.Fprintf(&b, "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:%d\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-INDEPENDENT-SEGMENTS\n", targetSec)
-	fmt.Fprintf(&b, "#EXT-X-MAP:URI=%q\n", spec.InitURI)
-	if spec.StartMS > 0 {
-		fmt.Fprintf(&b, "#EXT-X-START:TIME-OFFSET=%s,PRECISE=YES\n", FormatDurationMS(spec.StartMS))
-	}
-
-	const endList = "#EXT-X-ENDLIST\n"
-	for i, seg := range segments {
-		segURI := spec.SegmentURI(i, seg)
-		if !ValidManifestURI(segURI) {
-			return nil, ErrInvalidManifest
-		}
-		extinf := fmt.Sprintf("#EXTINF:%s,\n", FormatDurationMS(seg.DurationMS()))
-		if len(extinf)+len(segURI)+1+len(endList) > MaxManifestBytes-b.Len() {
-			return nil, ErrManifestLimit
-		}
-		b.WriteString(extinf)
-		b.WriteString(segURI)
-		b.WriteByte('\n')
-	}
-	b.WriteString(endList)
-	return []byte(b.String()), nil
+	return writeVODMediaPlaylist(vodMediaPlaylistConfig{
+		targetDurationSec: targetSec,
+		startMS:           spec.StartMS,
+		initURI:           spec.InitURI,
+		segments:          segments,
+		segmentURI:        spec.SegmentURI,
+	})
 }
 
 // FixedGridPlaylistSpec configures BuildFixedGridPlaylist for Tier 3 Windowed
@@ -358,13 +278,6 @@ type FixedGridPlaylistSpec struct {
 	SegmentURI        func(index int, startMS, durMS int64) string
 	Discontinuity     bool
 }
-
-// MinFixedGridTailMS is the minimum standalone duration of a trailing fixed-grid
-// segment when at least one preceding segment exists. Sub-250ms container tails
-// (common when AAC priming padding extends container duration slightly past the
-// last video frame) are folded into the final segment so video-only playlists
-// never advertise an empty frameless trailing segment.
-const MinFixedGridTailMS int64 = 250
 
 // FixedGridCount returns the number of addressable slots without allocating a playlist.
 func FixedGridCount(durationMS, gridMS int64) int64 {
@@ -420,47 +333,67 @@ func BuildFixedGridPlaylist(spec FixedGridPlaylistSpec) ([]byte, error) {
 		return nil, ErrInvalidManifest
 	}
 
-	gridMS := spec.GridMS
-	if gridMS <= 0 {
-		gridMS = DefaultGridDurationMS
-	}
-	segments, err := FixedGridSegments(spec.DurationMS, gridMS)
+	segments, err := FixedGridSegments(spec.DurationMS, spec.GridMS)
 	if err != nil {
 		return nil, err
 	}
 
-	targetSec := TargetDurationSeconds(segments)
+	return writeVODMediaPlaylist(vodMediaPlaylistConfig{
+		targetDurationSec: TargetDurationSeconds(segments),
+		startMS:           spec.StartMS,
+		initURI:           spec.InitURI,
+		perSegmentInitURI: spec.PerSegmentInitURI,
+		discontinuity:     spec.Discontinuity,
+		segments:          segments,
+		segmentURI: func(index int, seg cmaf.SegmentSpec) string {
+			return spec.SegmentURI(index, seg.StartMS, seg.DurationMS())
+		},
+	})
+}
 
+type vodMediaPlaylistConfig struct {
+	targetDurationSec int
+	startMS           int64
+	initURI           string
+	perSegmentInitURI func(index int) string
+	discontinuity     bool
+	segments          []cmaf.SegmentSpec
+	segmentURI        func(index int, seg cmaf.SegmentSpec) string
+}
+
+func writeVODMediaPlaylist(cfg vodMediaPlaylistConfig) ([]byte, error) {
 	var b strings.Builder
-	b.Grow(256 + len(segments)*56)
-	fmt.Fprintf(&b, "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:%d\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-INDEPENDENT-SEGMENTS\n", targetSec)
-	if spec.PerSegmentInitURI == nil {
-		fmt.Fprintf(&b, "#EXT-X-MAP:URI=%q\n", spec.InitURI)
+	b.Grow(256 + len(cfg.segments)*56)
+	fmt.Fprintf(&b,
+		"#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:%d\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-INDEPENDENT-SEGMENTS\n",
+		cfg.targetDurationSec,
+	)
+	if cfg.perSegmentInitURI == nil {
+		fmt.Fprintf(&b, "#EXT-X-MAP:URI=%q\n", cfg.initURI)
 	}
-	if spec.StartMS > 0 {
-		fmt.Fprintf(&b, "#EXT-X-START:TIME-OFFSET=%s,PRECISE=YES\n", FormatDurationMS(spec.StartMS))
+	if cfg.startMS > 0 {
+		fmt.Fprintf(&b, "#EXT-X-START:TIME-OFFSET=%s,PRECISE=YES\n", FormatDurationMS(cfg.startMS))
 	}
 
 	const endList = "#EXT-X-ENDLIST\n"
-	for i, seg := range segments {
-		durMS := seg.DurationMS()
-		segURI := spec.SegmentURI(i, seg.StartMS, durMS)
+	var entry strings.Builder
+	for i, seg := range cfg.segments {
+		segURI := cfg.segmentURI(i, seg)
 		if !ValidManifestURI(segURI) {
 			return nil, ErrInvalidManifest
 		}
-		var entry strings.Builder
-		if spec.Discontinuity && i > 0 {
+		entry.Reset()
+		if cfg.discontinuity && i > 0 {
 			entry.WriteString("#EXT-X-DISCONTINUITY\n")
 		}
-		if spec.PerSegmentInitURI != nil {
-			initURI := spec.PerSegmentInitURI(i)
+		if cfg.perSegmentInitURI != nil {
+			initURI := cfg.perSegmentInitURI(i)
 			if !ValidManifestURI(initURI) {
 				return nil, ErrInvalidManifest
 			}
 			fmt.Fprintf(&entry, "#EXT-X-MAP:URI=%q\n", initURI)
 		}
-		fmt.Fprintf(&entry, "#EXTINF:%s,\n%s\n", FormatDurationMS(durMS), segURI)
-
+		fmt.Fprintf(&entry, "#EXTINF:%s,\n%s\n", FormatDurationMS(seg.DurationMS()), segURI)
 		if entry.Len()+len(endList) > MaxManifestBytes-b.Len() {
 			return nil, ErrManifestLimit
 		}
@@ -479,26 +412,12 @@ func TargetDurationSeconds(segments []cmaf.SegmentSpec) int {
 		if durMS <= 0 {
 			continue
 		}
-		sec := roundedSecondsMS(durMS)
-		if sec < 1 {
-			sec = 1
-		}
+		sec := max(int64(1), (durMS+cmaf.MillisecondsPerSecond/2)/cmaf.MillisecondsPerSecond)
 		if sec > maxSec {
 			maxSec = sec
 		}
 	}
 	return int(maxSec)
-}
-
-func roundedSecondsMS(ms int64) int64 {
-	if ms <= 0 {
-		return 0
-	}
-	sec := ms / cmaf.MillisecondsPerSecond
-	if ms%cmaf.MillisecondsPerSecond >= cmaf.MillisecondsPerSecond/2 {
-		sec++
-	}
-	return sec
 }
 
 // FormatDurationMS formats a non-negative duration in milliseconds as
@@ -549,8 +468,38 @@ func safeDecodedText(value string) bool {
 	return true
 }
 
-func resolveManifestURI(rawURI, basePath, cleanQuery string) string {
-	uri := rawURI
+func normalizeGroupID(raw, fallback string) string {
+	if gid := sanitizeQuotedAttr(raw); gid != "" {
+		return gid
+	}
+	return fallback
+}
+
+func normalizeLanguage(raw string) string {
+	if lang := strings.ToLower(sanitizeQuotedAttr(raw)); lang != "" {
+		return lang
+	}
+	return "und"
+}
+
+func uniqueRenditionName(used map[string]int, gid, raw, fallbackPrefix string, idx int) string {
+	name := sanitizeQuotedAttr(raw)
+	if name == "" {
+		name = fmt.Sprintf("%s %d", fallbackPrefix, idx+1)
+	}
+	key := gid + "\x00" + name
+	used[key]++
+	if used[key] > 1 {
+		return fmt.Sprintf("%s (%d)", name, used[key])
+	}
+	return name
+}
+
+func resolveValidatedURI(rawURI, fallbackURI, basePath, cleanQuery string) (string, error) {
+	uri := strings.TrimSpace(rawURI)
+	if uri == "" {
+		uri = fallbackURI
+	}
 	if basePath != "" && !strings.HasPrefix(uri, "/") {
 		uri = basePath + uri
 	}
@@ -561,7 +510,10 @@ func resolveManifestURI(rawURI, basePath, cleanQuery string) string {
 			uri += "?" + cleanQuery
 		}
 	}
-	return uri
+	if !ValidManifestURI(uri) {
+		return "", ErrInvalidManifest
+	}
+	return uri, nil
 }
 
 func buildMasterCodecList(videoCodec string, audio []AudioRendition, audioGroupID string, groupDefaults map[string]int) string {
@@ -583,14 +535,7 @@ func buildMasterCodecList(videoCodec string, audio []AudioRendition, audioGroupI
 		add(audio[idx].Codec)
 	}
 	for i, tr := range audio {
-		if i == defaultIdx {
-			continue
-		}
-		gid := sanitizeQuotedAttr(tr.GroupID)
-		if gid == "" {
-			gid = DefaultAudioGroupID
-		}
-		if gid != audioGroupID {
+		if i == defaultIdx || normalizeGroupID(tr.GroupID, DefaultAudioGroupID) != audioGroupID {
 			continue
 		}
 		add(tr.Codec)

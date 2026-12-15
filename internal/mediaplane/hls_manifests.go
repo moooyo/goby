@@ -16,131 +16,38 @@ import (
 
 // ServeRemuxMaster implements Tier 1 Pure-Go CMAF Remux master.m3u8 generation.
 func (s *Service) ServeRemuxMaster(ctx context.Context, w http.ResponseWriter, r *http.Request, assetID int64, rawQuery string) error {
-	asset, err := s.resolveAssetMeta(ctx, assetID)
+	asset, cached, video, err := s.loadRemuxVideoSource(ctx, assetID)
 	if err != nil {
 		return err
 	}
-	cached, err := s.getOrLoadIndex(ctx, asset)
-	if err != nil {
-		return err
-	}
-	if cached.index.VideoTrack == nil {
-		return ErrTrackNotFound
-	}
-
-	audioMetaByIdx := indexAudioMeta(asset.AudioTracks)
-	audioRenditions := make([]hls.AudioRendition, 0, len(cached.index.AudioTracks))
-	for i, tr := range cached.index.AudioTracks {
-		if !tr.CMAFMuxable {
-			continue
-		}
-		meta, hasMeta := audioMetaByIdx[tr.ContainerTrackIndex]
-		name := tr.Title
-		if name == "" {
-			name = fmt.Sprintf("Audio %d", len(audioRenditions)+1)
-		}
-		lang := tr.Config.Language
-		channels := int(tr.Config.Channels)
-		isDef := len(audioRenditions) == 0
-		if hasMeta {
-			if meta.Title != "" {
-				name = meta.Title
-			}
-			if meta.Language != "" {
-				lang = meta.Language
-			}
-			if meta.Channels > 0 {
-				channels = meta.Channels
-			}
-			isDef = meta.IsDefault
-		}
-		if lang == "" {
-			lang = "und"
-		}
-		if channels <= 0 {
-			channels = 2
-		}
-		codecStr := ""
-		if i < len(cached.audioCodecs) {
-			codecStr = cached.audioCodecs[i]
-		}
-		audioRenditions = append(audioRenditions, hls.AudioRendition{
-			Name:       name,
-			Language:   lang,
-			Channels:   channels,
-			Codec:      codecStr,
-			Default:    isDef,
-			AutoSelect: true,
-			URI:        fmt.Sprintf("audio-%d/main.m3u8", tr.ContainerTrackIndex),
-		})
-	}
-
-	spec := hls.MasterPlaylistSpec{
-		Video: hls.VideoRendition{
-			BandwidthBPS: estimateBandwidthBPS(asset, cached.index.DurationMS),
-			Width:        int(cached.index.VideoTrack.Width),
-			Height:       int(cached.index.VideoTrack.Height),
-			Codec:        cached.videoCodec,
-			URI:          "video/main.m3u8",
-		},
-		Audio:     audioRenditions,
+	video.URI = "video/main.m3u8"
+	return writeMasterPlaylist(w, r, hls.MasterPlaylistSpec{
+		Video:     video,
+		Audio:     buildRemuxAudioRenditions(asset, cached),
 		Subtitles: buildMasterSubtitleRenditions(r, asset, -1),
 		Query:     ticketQueryOnly(rawQuery),
-	}
-	body, err := hls.BuildMasterPlaylist(spec)
-	if err != nil {
-		return fmt.Errorf("%w: %v", ErrInvalidRequest, err)
-	}
-	writeBytesResponse(w, r, contentTypeHLS, cacheControlPlaylist, body)
-	return nil
+	})
 }
 
 // ServeRemuxPlaylist implements Tier 1 Pure-Go CMAF Remux natural-GOP media playlist generation.
 func (s *Service) ServeRemuxPlaylist(ctx context.Context, w http.ResponseWriter, r *http.Request, assetID int64, track, rawQuery string) error {
-	asset, err := s.resolveAssetMeta(ctx, assetID)
-	if err != nil {
-		return err
-	}
-	cached, err := s.getOrLoadIndex(ctx, asset)
+	asset, cached, err := s.loadAssetIndex(ctx, assetID)
 	if err != nil {
 		return err
 	}
 	if _, _, _, err := resolveRemuxTrack(cached.index, track); err != nil {
 		return err
 	}
-	win := resolveMediaWindow(ctx, nil, max(cached.index.DurationMS, asset.DurationMS))
-	segments, _ := sliceWindowSegments(cached.segments, win)
-	if len(segments) == 0 {
-		return ErrInvalidSegment
-	}
-
-	startMS, err := parseStartMSQuery(rawQuery)
+	startMS, tq, err := parsePlaylistQuery(rawQuery)
 	if err != nil {
 		return err
 	}
-	tq := ticketQueryOnly(rawQuery)
-	body, err := hls.BuildNaturalGOPPlaylist(hls.NaturalGOPPlaylistSpec{
-		InitURI:  appendQuery("init.mp4", tq),
-		StartMS:  startMS,
-		Segments: segments,
-		SegmentURI: func(index int, _ cmaf.SegmentSpec) string {
-			return appendQuery(fmt.Sprintf("seg/%d.m4s", index), tq)
-		},
-	})
-	if err != nil {
-		return fmt.Errorf("%w: %v", ErrInvalidRequest, err)
-	}
-	writeBytesResponse(w, r, contentTypeHLS, cacheControlPlaylist, body)
-	return nil
+	return writeNaturalGOPPlaylist(ctx, w, r, cached, asset, startMS, tq)
 }
 
 // ServeRemuxInit implements Tier 1 Pure-Go CMAF Remux init.mp4 generation via segcache.Store.
 func (s *Service) ServeRemuxInit(ctx context.Context, w http.ResponseWriter, r *http.Request, assetID int64, track string) error {
-	asset, err := s.resolveAssetMeta(ctx, assetID)
-	if err != nil {
-		return err
-	}
-	cached, err := s.getOrLoadIndex(ctx, asset)
+	asset, cached, err := s.loadAssetIndex(ctx, assetID)
 	if err != nil {
 		return err
 	}
@@ -149,19 +56,15 @@ func (s *Service) ServeRemuxInit(ctx context.Context, w http.ResponseWriter, r *
 		return err
 	}
 
-	var prebuilt []byte
+	var data []byte
 	if cached.prebuiltInits != nil {
 		if isVideo {
-			prebuilt = cached.prebuiltInits.Video
+			data = cached.prebuiltInits.Video
 		} else if audioPos >= 0 && audioPos < len(cached.prebuiltInits.Audios) {
-			prebuilt = cached.prebuiltInits.Audios[audioPos]
+			data = cached.prebuiltInits.Audios[audioPos]
 		}
 	}
-
-	var data []byte
-	if len(prebuilt) > 0 {
-		data = prebuilt
-	} else {
+	if len(data) == 0 {
 		key := segcache.SegmentKey{
 			Timeline:      segcache.Timeline{GridMS: s.gridMS, Natural: true},
 			AssetID:       asset.AssetID,
@@ -196,77 +99,21 @@ func (s *Service) ServeHybridMaster(ctx context.Context, w http.ResponseWriter, 
 	if !isValidProfileHash(profile) {
 		return ErrInvalidRequest
 	}
-	asset, err := s.resolveAssetMeta(ctx, assetID)
+	asset, _, video, err := s.loadRemuxVideoSource(ctx, assetID)
 	if err != nil {
 		return err
 	}
-	cached, err := s.getOrLoadIndex(ctx, asset)
-	if err != nil {
-		return err
-	}
-	if cached.index.VideoTrack == nil {
-		return ErrTrackNotFound
-	}
-
-	targetAudioCodec := inferHybridAudioCodecString(profile)
-	if spec, ok := s.LookupTranscodeSpec(profile); ok && spec.AudioCodec != "" {
-		targetAudioCodec = inferHybridAudioCodecString(spec.AudioCodec)
-	}
-	audioRenditions := make([]hls.AudioRendition, 0, max(1, len(asset.AudioTracks)))
-	if len(asset.AudioTracks) > 0 {
-		for i, tr := range asset.AudioTracks {
-			name := tr.Title
-			if name == "" {
-				name = fmt.Sprintf("Audio %d", i+1)
-			}
-			lang := tr.Language
-			if lang == "" {
-				lang = "und"
-			}
-			ch := tr.Channels
-			if ch <= 0 {
-				ch = 2
-			}
-			audioRenditions = append(audioRenditions, hls.AudioRendition{
-				Name:       name,
-				Language:   lang,
-				Channels:   ch,
-				Codec:      targetAudioCodec,
-				Default:    tr.IsDefault,
-				AutoSelect: true,
-				URI:        fmt.Sprintf("audio/audio-%d/main.m3u8", tr.Index),
-			})
-		}
-	} else {
-		audioRenditions = append(audioRenditions, hls.AudioRendition{
-			Name:       "Audio 1",
-			Language:   "und",
-			Channels:   2,
-			Codec:      targetAudioCodec,
-			Default:    true,
-			AutoSelect: true,
-			URI:        "audio/audio-1/main.m3u8",
-		})
-	}
-
-	spec := hls.MasterPlaylistSpec{
-		Video: hls.VideoRendition{
-			BandwidthBPS: estimateBandwidthBPS(asset, cached.index.DurationMS),
-			Width:        int(cached.index.VideoTrack.Width),
-			Height:       int(cached.index.VideoTrack.Height),
-			Codec:        cached.videoCodec,
-			URI:          resolveHybridVideoURI(r, assetID, profile),
-		},
-		Audio:     audioRenditions,
+	video.URI = resolveMasterRelativeURI(
+		r, assetID,
+		"/hybrid/"+profile+"/master.m3u8", "/hybrid/", false,
+		"/remux/video/main.m3u8", "remux/video/main.m3u8",
+	)
+	return writeMasterPlaylist(w, r, hls.MasterPlaylistSpec{
+		Video:     video,
+		Audio:     s.buildHybridAudioRenditions(asset, profile),
 		Subtitles: buildMasterSubtitleRenditions(r, asset, -1),
 		Query:     ticketQueryOnly(rawQuery),
-	}
-	body, err := hls.BuildMasterPlaylist(spec)
-	if err != nil {
-		return fmt.Errorf("%w: %v", ErrInvalidRequest, err)
-	}
-	writeBytesResponse(w, r, contentTypeHLS, cacheControlPlaylist, body)
-	return nil
+	})
 }
 
 // ServeHybridAudioPlaylist implements Tier 2 Demuxed Hybrid audio-only CMAF
@@ -284,70 +131,20 @@ func (s *Service) ServeHybridAudioPlaylist(ctx context.Context, w http.ResponseW
 	if err != nil {
 		return err
 	}
-	startMS, err := parseStartMSQuery(rawQuery)
+	startMS, tq, err := parsePlaylistQuery(rawQuery)
 	if err != nil {
 		return err
 	}
-	tq := ticketQueryOnly(rawQuery)
 
 	claims, _ := requestClaimsFromContext(ctx)
-	cached, idxErr := s.resolveAudioSchedule(ctx, asset, claims)
-	if idxErr != nil {
-		return idxErr
+	cached, err := s.resolveAudioSchedule(ctx, asset, claims)
+	if err != nil {
+		return err
 	}
 	if cached != nil {
-		win := resolveMediaWindow(ctx, nil, max(cached.index.DurationMS, asset.DurationMS))
-		segments, _ := sliceWindowSegments(cached.segments, win)
-		if len(segments) == 0 {
-			return ErrInvalidSegment
-		}
-		body, err := hls.BuildNaturalGOPPlaylist(hls.NaturalGOPPlaylistSpec{
-			InitURI:  appendQuery("init.mp4", tq),
-			StartMS:  startMS,
-			Segments: segments,
-			SegmentURI: func(index int, _ cmaf.SegmentSpec) string {
-				return appendQuery(fmt.Sprintf("seg/%d.m4s", index), tq)
-			},
-		})
-		if err != nil {
-			return fmt.Errorf("%w: %v", ErrInvalidRequest, err)
-		}
-		writeBytesResponse(w, r, contentTypeHLS, cacheControlPlaylist, body)
-		return nil
+		return writeNaturalGOPPlaylist(ctx, w, r, cached, asset, startMS, tq)
 	}
-
-	win := resolveMediaWindow(ctx, nil, asset.DurationMS)
-	durMS := win.durationMS
-	if durMS <= 0 {
-		return ErrInvalidRequest
-	}
-	body, err := hls.BuildFixedGridPlaylist(hls.FixedGridPlaylistSpec{
-		DurationMS: durMS,
-		GridMS:     s.gridMS,
-		StartMS:    startMS,
-		InitURI:    appendQuery("init.mp4", tq),
-		SegmentURI: func(index int, _, _ int64) string {
-			return appendQuery(fmt.Sprintf("seg/%d.m4s", index), tq)
-		},
-	})
-	if err != nil {
-		return fmt.Errorf("%w: %v", ErrInvalidRequest, err)
-	}
-	writeBytesResponse(w, r, contentTypeHLS, cacheControlPlaylist, body)
-	return nil
-}
-
-type transcodeMasterMeta struct {
-	vcodec           string
-	acodec           string
-	width            int
-	height           int
-	bps              int64
-	bitDepth         int
-	audioChannels    int
-	selectedAudioIdx int
-	toneMapSDR       bool
-	burnSubtitleIdx  int
+	return s.writeFixedGridPlaylist(ctx, w, r, asset, startMS, tq)
 }
 
 // ServeTranscodeMaster implements Tier 3 Windowed Deterministic Transcode
@@ -368,92 +165,275 @@ func (s *Service) ServeTranscodeMaster(ctx context.Context, w http.ResponseWrite
 	if win.durationMS <= 0 {
 		return ErrInvalidRequest
 	}
-	return s.serveTranscodeMaster(ctx, w, r, asset, !win.active, profile, rawQuery, "video/main.m3u8")
-}
-
-func (s *Service) serveTranscodeMaster(ctx context.Context, w http.ResponseWriter, r *http.Request, asset AssetMeta, tryIndex bool, profile, rawQuery, primaryURI string) error {
 	if _, err := parseStartMSQuery(rawQuery); err != nil {
 		return err
 	}
 
 	meta := resolveTranscodeMasterMeta(s, profile, asset)
-	audioRenditions := s.buildTranscodeAudioRenditions(ctx, r, asset, tryIndex, meta, rawQuery)
-	subRenditions := buildMasterSubtitleRenditions(r, asset, meta.burnSubtitleIdx)
-
-	primaryVideoCodec := buildTranscodeRFC6381Codecs(meta.vcodec, "", meta.width, meta.height, meta.bitDepth, false)
-
-	query := ticketQueryOnly(rawQuery)
-	if rawStart := ticket.ExtractQueryParam(rawQuery, "start_ms"); rawStart != "" {
-		if query != "" {
-			query += "&start_ms=" + rawStart
-		} else {
-			query = "start_ms=" + rawStart
-		}
-	}
-
-	variants := make([]hls.VideoRendition, 0, len(playback.StandardLadder)+1)
-	variants = append(variants, hls.VideoRendition{
-		BandwidthBPS: meta.bps,
-		Width:        meta.width,
-		Height:       meta.height,
-		Codec:        primaryVideoCodec,
-		URI:          primaryURI,
+	return writeMasterPlaylist(w, r, hls.MasterPlaylistSpec{
+		Variants:  buildTranscodeABRVariants(r, asset, profile, meta),
+		Audio:     s.buildTranscodeAudioRenditions(ctx, r, asset, !win.active, meta, rawQuery),
+		Subtitles: buildMasterSubtitleRenditions(r, asset, meta.burnSubtitleIdx),
+		Query:     transcodeMasterQuery(rawQuery),
 	})
+}
 
-	if meta.burnSubtitleIdx < 0 && !isAtOrBelowLowestABRRung(meta.width, meta.height, meta.bps) {
-		srcW, srcH := meta.width, meta.height
-		if asset.Video != nil && asset.Video.Width > 0 && asset.Video.Height > 0 {
-			srcW, srcH = asset.Video.Width, asset.Video.Height
-		}
-		for _, rung := range playback.StandardLadder {
-			if rung.BitrateBPS >= meta.bps {
-				continue
-			}
-			if meta.width > 0 && meta.height > 0 && rung.Width > meta.width && rung.Height > meta.height {
-				continue
-			}
-			rungW, rungH := playback.FitDimensions(srcW, srcH, rung.Width, rung.Height)
-			if rungW <= 0 || rungH <= 0 {
-				continue
-			}
-			if (meta.width > 0 && rungW > meta.width) || (meta.height > 0 && rungH > meta.height) {
-				continue
-			}
-			rungProfile := playback.EncodeVideoProfileToken(playback.ProfileSpec{
-				Label:           rung.Name,
-				VideoCodec:      meta.vcodec,
-				TargetWidth:     rungW,
-				TargetHeight:    rungH,
-				VideoBitrateBPS: rung.BitrateBPS,
-				TargetBitDepth:  meta.bitDepth,
-				ToneMapSDR:      meta.toneMapSDR,
-				BurnSubtitleIdx: -1,
-			})
-			if !isValidProfileHash(rungProfile) || rungProfile == profile {
-				continue
-			}
-			rungCodecs := buildTranscodeRFC6381Codecs(meta.vcodec, "", rungW, rungH, meta.bitDepth, false)
-			variants = append(variants, hls.VideoRendition{
-				BandwidthBPS: rung.BitrateBPS,
-				Width:        rungW,
-				Height:       rungH,
-				Codec:        rungCodecs,
-				URI:          resolveTranscodeSiblingURI(r, asset.AssetID, profile, rungProfile),
-			})
-		}
+// ServeTranscodePlaylist implements Tier 3 Windowed Deterministic Transcode
+// 0ms fixed-grid video media playlist generation purely from the active window
+// duration (or AssetMeta.DurationMS when unwindowed).
+func (s *Service) ServeTranscodePlaylist(ctx context.Context, w http.ResponseWriter, r *http.Request, assetID int64, profile, rawQuery string) error {
+	if !isValidProfileHash(profile) {
+		return ErrInvalidRequest
 	}
+	asset, err := s.resolveAssetMeta(ctx, assetID)
+	if err != nil {
+		return err
+	}
+	startMS, tq, err := parsePlaylistQuery(rawQuery)
+	if err != nil {
+		return err
+	}
+	return s.writeFixedGridPlaylist(ctx, w, r, asset, startMS, tq)
+}
 
-	body, err := hls.BuildMasterPlaylist(hls.MasterPlaylistSpec{
-		Variants:  variants,
-		Audio:     audioRenditions,
-		Subtitles: subRenditions,
-		Query:     query,
-	})
+// --- Shared HLS formatting and playlist response helpers ---
+
+func (s *Service) loadAssetIndex(ctx context.Context, assetID int64) (AssetMeta, *cachedMediaIndex, error) {
+	asset, err := s.resolveAssetMeta(ctx, assetID)
+	if err != nil {
+		return AssetMeta{}, nil, err
+	}
+	cached, err := s.getOrLoadIndex(ctx, asset)
+	if err != nil {
+		return AssetMeta{}, nil, err
+	}
+	return asset, cached, nil
+}
+
+func (s *Service) loadRemuxVideoSource(ctx context.Context, assetID int64) (AssetMeta, *cachedMediaIndex, hls.VideoRendition, error) {
+	asset, cached, err := s.loadAssetIndex(ctx, assetID)
+	if err != nil {
+		return AssetMeta{}, nil, hls.VideoRendition{}, err
+	}
+	if cached.index.VideoTrack == nil {
+		return AssetMeta{}, nil, hls.VideoRendition{}, ErrTrackNotFound
+	}
+	return asset, cached, hls.VideoRendition{
+		BandwidthBPS: estimateBandwidthBPS(asset, cached.index.DurationMS),
+		Width:        int(cached.index.VideoTrack.Width),
+		Height:       int(cached.index.VideoTrack.Height),
+		Codec:        cached.videoCodec,
+	}, nil
+}
+
+func writeHLSPlaylist(w http.ResponseWriter, r *http.Request, body []byte, err error) error {
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidRequest, err)
 	}
 	writeBytesResponse(w, r, contentTypeHLS, cacheControlPlaylist, body)
 	return nil
+}
+
+func writeMasterPlaylist(w http.ResponseWriter, r *http.Request, spec hls.MasterPlaylistSpec) error {
+	body, err := hls.BuildMasterPlaylist(spec)
+	return writeHLSPlaylist(w, r, body, err)
+}
+
+func writeNaturalGOPPlaylist(ctx context.Context, w http.ResponseWriter, r *http.Request, cached *cachedMediaIndex, asset AssetMeta, startMS int64, tq string) error {
+	win := resolveMediaWindow(ctx, nil, max(cached.index.DurationMS, asset.DurationMS))
+	segments, _ := sliceWindowSegments(cached.segments, win)
+	if len(segments) == 0 {
+		return ErrInvalidSegment
+	}
+	body, err := hls.BuildNaturalGOPPlaylist(hls.NaturalGOPPlaylistSpec{
+		InitURI:  appendQuery("init.mp4", tq),
+		StartMS:  startMS,
+		Segments: segments,
+		SegmentURI: func(index int, _ cmaf.SegmentSpec) string {
+			return appendQuery(fmt.Sprintf("seg/%d.m4s", index), tq)
+		},
+	})
+	return writeHLSPlaylist(w, r, body, err)
+}
+
+func (s *Service) writeFixedGridPlaylist(ctx context.Context, w http.ResponseWriter, r *http.Request, asset AssetMeta, startMS int64, tq string) error {
+	win := resolveMediaWindow(ctx, nil, asset.DurationMS)
+	if win.durationMS <= 0 {
+		return ErrInvalidRequest
+	}
+	body, err := hls.BuildFixedGridPlaylist(hls.FixedGridPlaylistSpec{
+		DurationMS: win.durationMS,
+		GridMS:     s.gridMS,
+		StartMS:    startMS,
+		InitURI:    appendQuery("init.mp4", tq),
+		SegmentURI: func(index int, _, _ int64) string {
+			return appendQuery(fmt.Sprintf("seg/%d.m4s", index), tq)
+		},
+	})
+	return writeHLSPlaylist(w, r, body, err)
+}
+
+func parsePlaylistQuery(rawQuery string) (startMS int64, ticketQuery string, err error) {
+	startMS, err = parseStartMSQuery(rawQuery)
+	if err != nil {
+		return 0, "", err
+	}
+	return startMS, ticketQueryOnly(rawQuery), nil
+}
+
+func transcodeMasterQuery(rawQuery string) string {
+	query := ticketQueryOnly(rawQuery)
+	if rawStart := ticket.ExtractQueryParam(rawQuery, "start_ms"); rawStart != "" {
+		if query != "" {
+			return query + "&start_ms=" + rawStart
+		}
+		return "start_ms=" + rawStart
+	}
+	return query
+}
+
+// --- Audio & ABR rendition builders ---
+
+func makeAudioRendition(name, lang string, channels int, codec string, isDefault bool, uri string, ordinal int) hls.AudioRendition {
+	if name == "" {
+		name = fmt.Sprintf("Audio %d", ordinal)
+	}
+	if lang == "" {
+		lang = "und"
+	}
+	if channels <= 0 {
+		channels = 2
+	}
+	return hls.AudioRendition{
+		Name:       name,
+		Language:   lang,
+		Channels:   channels,
+		Codec:      codec,
+		Default:    isDefault,
+		AutoSelect: true,
+		URI:        uri,
+	}
+}
+
+func buildRemuxAudioRenditions(asset AssetMeta, cached *cachedMediaIndex) []hls.AudioRendition {
+	audioMetaByIdx := indexAudioMeta(asset.AudioTracks)
+	out := make([]hls.AudioRendition, 0, len(cached.index.AudioTracks))
+	for i, tr := range cached.index.AudioTracks {
+		if !tr.CMAFMuxable {
+			continue
+		}
+		name, lang, channels, isDef := tr.Title, tr.Config.Language, int(tr.Config.Channels), len(out) == 0
+		if meta, ok := audioMetaByIdx[tr.ContainerTrackIndex]; ok {
+			if meta.Title != "" {
+				name = meta.Title
+			}
+			if meta.Language != "" {
+				lang = meta.Language
+			}
+			if meta.Channels > 0 {
+				channels = meta.Channels
+			}
+			isDef = meta.IsDefault
+		}
+		var codecStr string
+		if i < len(cached.audioCodecs) {
+			codecStr = cached.audioCodecs[i]
+		}
+		out = append(out, makeAudioRendition(
+			name, lang, channels, codecStr, isDef,
+			fmt.Sprintf("audio-%d/main.m3u8", tr.ContainerTrackIndex), len(out)+1,
+		))
+	}
+	return out
+}
+
+func (s *Service) buildHybridAudioRenditions(asset AssetMeta, profile string) []hls.AudioRendition {
+	targetCodec := inferHybridAudioCodecString(profile)
+	if spec, ok := s.LookupTranscodeSpec(profile); ok && spec.AudioCodec != "" {
+		targetCodec = inferHybridAudioCodecString(spec.AudioCodec)
+	}
+	if len(asset.AudioTracks) == 0 {
+		return []hls.AudioRendition{
+			makeAudioRendition("", "", 2, targetCodec, true, "audio/audio-1/main.m3u8", 1),
+		}
+	}
+	out := make([]hls.AudioRendition, 0, len(asset.AudioTracks))
+	for i, tr := range asset.AudioTracks {
+		out = append(out, makeAudioRendition(
+			tr.Title, tr.Language, tr.Channels, targetCodec, tr.IsDefault,
+			fmt.Sprintf("audio/audio-%d/main.m3u8", tr.Index), i+1,
+		))
+	}
+	return out
+}
+
+type transcodeMasterMeta struct {
+	vcodec           string
+	acodec           string
+	width            int
+	height           int
+	bps              int64
+	bitDepth         int
+	audioChannels    int
+	selectedAudioIdx int
+	toneMapSDR       bool
+	burnSubtitleIdx  int
+}
+
+func buildTranscodeABRVariants(r *http.Request, asset AssetMeta, profile string, meta transcodeMasterMeta) []hls.VideoRendition {
+	variants := make([]hls.VideoRendition, 0, len(playback.StandardLadder)+1)
+	variants = append(variants, hls.VideoRendition{
+		BandwidthBPS: meta.bps,
+		Width:        meta.width,
+		Height:       meta.height,
+		Codec:        buildTranscodeRFC6381Codecs(meta.vcodec, "", meta.width, meta.height, meta.bitDepth, false),
+		URI:          "video/main.m3u8",
+	})
+	if meta.burnSubtitleIdx >= 0 || isAtOrBelowLowestABRRung(meta.width, meta.height, meta.bps) {
+		return variants
+	}
+
+	srcW, srcH := meta.width, meta.height
+	if asset.Video != nil && asset.Video.Width > 0 && asset.Video.Height > 0 {
+		srcW, srcH = asset.Video.Width, asset.Video.Height
+	}
+	for _, rung := range playback.StandardLadder {
+		if rung.BitrateBPS >= meta.bps {
+			continue
+		}
+		if meta.width > 0 && meta.height > 0 && rung.Width > meta.width && rung.Height > meta.height {
+			continue
+		}
+		rungW, rungH := playback.FitDimensions(srcW, srcH, rung.Width, rung.Height)
+		if rungW <= 0 || rungH <= 0 || (meta.width > 0 && rungW > meta.width) || (meta.height > 0 && rungH > meta.height) {
+			continue
+		}
+		rungProfile := playback.EncodeVideoProfileToken(playback.ProfileSpec{
+			Label:           rung.Name,
+			VideoCodec:      meta.vcodec,
+			TargetWidth:     rungW,
+			TargetHeight:    rungH,
+			VideoBitrateBPS: rung.BitrateBPS,
+			TargetBitDepth:  meta.bitDepth,
+			ToneMapSDR:      meta.toneMapSDR,
+			BurnSubtitleIdx: -1,
+		})
+		if !isValidProfileHash(rungProfile) || rungProfile == profile {
+			continue
+		}
+		variants = append(variants, hls.VideoRendition{
+			BandwidthBPS: rung.BitrateBPS,
+			Width:        rungW,
+			Height:       rungH,
+			Codec:        buildTranscodeRFC6381Codecs(meta.vcodec, "", rungW, rungH, meta.bitDepth, false),
+			URI: resolveMasterRelativeURI(
+				r, asset.AssetID,
+				"/"+profile+"/master.m3u8", "/transcode/", true,
+				"/"+rungProfile+"/video/main.m3u8", "transcode/"+rungProfile+"/video/main.m3u8",
+			),
+		})
+	}
+	return variants
 }
 
 func (s *Service) buildTranscodeAudioRenditions(
@@ -493,26 +473,18 @@ func (s *Service) buildTranscodeAudioRenditions(
 	// Tier 2 Audio-Only CMAF transcode.
 	var cached *cachedMediaIndex
 	if tryIndex && isCMAFIndexableContainer(asset.Container, asset.RelPath) {
-		if c, idxErr := s.getOrLoadIndex(ctx, asset); idxErr == nil && c != nil && c.index != nil {
+		if c, err := s.getOrLoadIndex(ctx, asset); err == nil && c != nil && c.index != nil {
 			cached = c
 		}
 	}
 
+	fallbackCodec := inferHybridAudioCodecString(targetAudioCodec)
 	renditions := make([]hls.AudioRendition, 0, len(asset.AudioTracks))
 	for i, tr := range asset.AudioTracks {
-		name := tr.Title
-		if name == "" {
-			name = fmt.Sprintf("Audio %d", i+1)
-		}
-		lang := tr.Language
-		if lang == "" {
-			lang = "und"
-		}
 		srcCh := tr.Channels
 		if srcCh <= 0 {
 			srcCh = 2
 		}
-
 		isDef := tr.IsDefault
 		if selectedAudioIdx >= 0 {
 			isDef = tr.Index == selectedAudioIdx
@@ -522,22 +494,14 @@ func (s *Service) buildTranscodeAudioRenditions(
 			if pos := findAudioTrackPos(cached.index, tr.Index); pos >= 0 &&
 				normalizeAudioCodecName(tr.Codec) == targetAudioCodec &&
 				(targetChannels <= 0 || srcCh <= targetChannels) {
-				codecStr := ""
-				if pos < len(cached.audioCodecs) {
+				codecStr := fallbackCodec
+				if pos < len(cached.audioCodecs) && cached.audioCodecs[pos] != "" {
 					codecStr = cached.audioCodecs[pos]
 				}
-				if codecStr == "" {
-					codecStr = inferHybridAudioCodecString(targetAudioCodec)
-				}
-				renditions = append(renditions, hls.AudioRendition{
-					Name:       name,
-					Language:   lang,
-					Channels:   srcCh,
-					Codec:      codecStr,
-					Default:    isDef,
-					AutoSelect: true,
-					URI:        resolveAssetSubpathURI(r, asset.AssetID, fmt.Sprintf("remux/audio-%d/main.m3u8", tr.Index)),
-				})
+				renditions = append(renditions, makeAudioRendition(
+					tr.Title, tr.Language, srcCh, codecStr, isDef,
+					resolveAssetSubpathURI(r, asset.AssetID, fmt.Sprintf("remux/audio-%d/main.m3u8", tr.Index)), i+1,
+				))
 				continue
 			}
 		}
@@ -547,43 +511,40 @@ func (s *Service) buildTranscodeAudioRenditions(
 			outCh = targetChannels
 		}
 		audioProfile := playback.EncodeAudioProfileToken(targetAudioCodec, outCh, -1)
-		renditions = append(renditions, hls.AudioRendition{
-			Name:       name,
-			Language:   lang,
-			Channels:   outCh,
-			Codec:      inferHybridAudioCodecString(targetAudioCodec),
-			Default:    isDef,
-			AutoSelect: true,
-			URI:        resolveAssetSubpathURI(r, asset.AssetID, fmt.Sprintf("hybrid/%s/audio/audio-%d/main.m3u8", audioProfile, tr.Index)),
-		})
+		renditions = append(renditions, makeAudioRendition(
+			tr.Title, tr.Language, outCh, fallbackCodec, isDef,
+			resolveAssetSubpathURI(r, asset.AssetID, fmt.Sprintf("hybrid/%s/audio/audio-%d/main.m3u8", audioProfile, tr.Index)), i+1,
+		))
 	}
 	return renditions
 }
 
+// --- Codec and transcode profile metadata helpers ---
+
 func normalizeAudioCodecName(codec string) string {
-	switch strings.ToLower(strings.TrimSpace(codec)) {
+	switch c := strings.ToLower(strings.TrimSpace(codec)); c {
 	case "aac", "mp4a":
 		return "aac"
-	case "opus":
-		return "opus"
 	case "ac3", "ac-3":
 		return "ac3"
 	case "eac3", "ec-3":
 		return "eac3"
-	case "flac":
-		return "flac"
 	default:
-		return strings.ToLower(strings.TrimSpace(codec))
+		return c
 	}
 }
 
-func isHDRColorTransfer(transfer string) bool {
-	switch strings.ToLower(strings.TrimSpace(transfer)) {
-	case "smpte2084", "pq", "arib-std-b67", "hlg", "hdr10", "hdr10+":
-		return true
-	default:
-		return false
-	}
+var legacyProfileDefaults = [...]struct {
+	prefix string
+	width  int
+	height int
+	bps    int64
+}{
+	{"2160p", 3840, 2160, 20_000_000},
+	{"1080p-8m", 1920, 1080, 8_000_000},
+	{"1080p", 1920, 1080, 4_000_000},
+	{"720p", 1280, 720, 3_000_000},
+	{"480p", 854, 480, 1_500_000},
 }
 
 func resolveTranscodeMasterMeta(s *Service, profile string, asset AssetMeta) transcodeMasterMeta {
@@ -608,6 +569,7 @@ func resolveTranscodeMasterMeta(s *Service, profile string, asset AssetMeta) tra
 		meta.selectedAudioIdx = spec.SelectedAudioIdx
 		meta.burnSubtitleIdx = spec.BurnSubtitleIdx
 	}
+
 	lower := strings.ToLower(profile)
 	if meta.vcodec == "" {
 		switch {
@@ -633,38 +595,27 @@ func resolveTranscodeMasterMeta(s *Service, profile string, asset AssetMeta) tra
 			meta.bitDepth = 8
 		}
 	}
-	if meta.bps <= 0 {
-		switch {
-		case strings.HasPrefix(lower, "2160p"):
-			meta.bps = 20_000_000
-		case strings.HasPrefix(lower, "1080p-8m"):
-			meta.bps = 8_000_000
-		case strings.HasPrefix(lower, "1080p"):
-			meta.bps = 4_000_000
-		case strings.HasPrefix(lower, "720p"):
-			meta.bps = 3_000_000
-		case strings.HasPrefix(lower, "480p"):
-			meta.bps = 1_500_000
-		default:
-			meta.bps = estimateBandwidthBPS(asset, asset.DurationMS)
+	if meta.bps <= 0 || meta.width <= 0 || meta.height <= 0 {
+		for _, d := range legacyProfileDefaults {
+			if strings.HasPrefix(lower, d.prefix) {
+				if meta.bps <= 0 {
+					meta.bps = d.bps
+				}
+				if meta.width <= 0 || meta.height <= 0 {
+					meta.width, meta.height = d.width, d.height
+				}
+				break
+			}
 		}
 	}
+	if meta.bps <= 0 {
+		meta.bps = estimateBandwidthBPS(asset, asset.DurationMS)
+	}
 	if meta.width <= 0 || meta.height <= 0 {
-		switch {
-		case strings.HasPrefix(lower, "2160p"):
-			meta.width, meta.height = 3840, 2160
-		case strings.HasPrefix(lower, "1080p"):
+		if asset.Video != nil && asset.Video.Width > 0 && asset.Video.Height > 0 {
+			meta.width, meta.height = asset.Video.Width, asset.Video.Height
+		} else {
 			meta.width, meta.height = 1920, 1080
-		case strings.HasPrefix(lower, "720p"):
-			meta.width, meta.height = 1280, 720
-		case strings.HasPrefix(lower, "480p"):
-			meta.width, meta.height = 854, 480
-		default:
-			if asset.Video != nil && asset.Video.Width > 0 && asset.Video.Height > 0 {
-				meta.width, meta.height = asset.Video.Width, asset.Video.Height
-			} else {
-				meta.width, meta.height = 1920, 1080
-			}
 		}
 	}
 	return meta
@@ -672,19 +623,35 @@ func resolveTranscodeMasterMeta(s *Service, profile string, asset AssetMeta) tra
 
 func isAtOrBelowLowestABRRung(width, height int, bps int64) bool {
 	lowest := playback.StandardLadder[len(playback.StandardLadder)-1]
-	if bps <= lowest.BitrateBPS {
-		return true
+	return bps <= lowest.BitrateBPS || (width > 0 && height > 0 && width <= lowest.Width && height <= lowest.Height)
+}
+
+var (
+	av1LevelByTier  = [5]string{"04", "05", "08", "12", "13"} // 480p, 720p, 1080p, 4K, >4K
+	hevcLevelByTier = [5]string{"L90", "L93", "L120", "L150", "L153"}
+	h264LevelByTier = [5]string{"1E", "1F", "28", "33", "34"}
+)
+
+func rfc6381ResolutionTier(width, height int) int {
+	pixels := int64(width) * int64(height)
+	switch {
+	case pixels > 4096*2160 || width > 4096 || height > 2160:
+		return 4
+	case pixels > 1920*1080 || width > 1920 || height > 1080:
+		return 3
+	case pixels > 0 && pixels <= 854*480 && width <= 854 && height <= 576:
+		return 0
+	case pixels > 0 && pixels <= 1280*720 && width <= 1280 && height <= 720:
+		return 1
+	default:
+		return 2
 	}
-	if width > 0 && height > 0 && width <= lowest.Width && height <= lowest.Height {
-		return true
-	}
-	return false
 }
 
 // buildTranscodeRFC6381Codecs computes an accurate RFC 6381 codec/profile/level
 // string for a rendition's actual dimensions, bit depth, and audio codec.
 func buildTranscodeRFC6381Codecs(vcodec, acodec string, width, height, bitDepth int, hasAudio bool) string {
-	pixels := int64(width) * int64(height)
+	tier := rfc6381ResolutionTier(width, height)
 	var vTag string
 	switch vcodec {
 	case "av1":
@@ -692,107 +659,43 @@ func buildTranscodeRFC6381Codecs(vcodec, acodec string, width, height, bitDepth 
 		if bitDepth >= 10 {
 			bdStr = "10"
 		}
-		levelIdx := "08" // Level 4.0 (1080p)
-		switch {
-		case pixels > 4096*2160 || width > 4096 || height > 2160:
-			levelIdx = "13" // Level 5.1 (>4K)
-		case pixels > 1920*1080 || width > 1920 || height > 1080:
-			levelIdx = "12" // Level 5.0 (4K)
-		case pixels > 0 && pixels <= 854*480 && width <= 854 && height <= 576:
-			levelIdx = "04" // Level 3.0 (480p)
-		case pixels > 0 && pixels <= 1280*720 && width <= 1280 && height <= 720:
-			levelIdx = "05" // Level 3.1 (720p)
-		}
-		vTag = fmt.Sprintf("av01.0.%sM.%s", levelIdx, bdStr)
+		vTag = fmt.Sprintf("av01.0.%sM.%s", av1LevelByTier[tier], bdStr)
 	case "hevc", "h265":
 		profileCompat := "1.6"
 		if bitDepth >= 10 {
 			profileCompat = "2.4"
 		}
-		levelTag := "L120" // Level 4.0 (1080p)
-		switch {
-		case pixels > 4096*2160 || width > 4096 || height > 2160:
-			levelTag = "L153" // Level 5.1 (>4K)
-		case pixels > 1920*1080 || width > 1920 || height > 1080:
-			levelTag = "L150" // Level 5.0 (4K)
-		case pixels > 0 && pixels <= 854*480 && width <= 854 && height <= 576:
-			levelTag = "L90" // Level 3.0 (480p)
-		case pixels > 0 && pixels <= 1280*720 && width <= 1280 && height <= 720:
-			levelTag = "L93" // Level 3.1 (720p)
-		}
-		vTag = fmt.Sprintf("hvc1.%s.%s.B0", profileCompat, levelTag)
+		vTag = fmt.Sprintf("hvc1.%s.%s.B0", profileCompat, hevcLevelByTier[tier])
 	default:
-		levelHex := "28" // Level 4.0 (1080p)
-		switch {
-		case pixels > 4096*2160 || width > 4096 || height > 2160:
-			levelHex = "34" // Level 5.2 (>4K)
-		case pixels > 1920*1080 || width > 1920 || height > 1080:
-			levelHex = "33" // Level 5.1 (4K)
-		case pixels > 0 && pixels <= 854*480 && width <= 854 && height <= 576:
-			levelHex = "1E" // Level 3.0 (480p)
-		case pixels > 0 && pixels <= 1280*720 && width <= 1280 && height <= 720:
-			levelHex = "1F" // Level 3.1 (720p)
-		}
-		vTag = "avc1.6400" + levelHex
+		vTag = "avc1.6400" + h264LevelByTier[tier]
 	}
 	if !hasAudio {
 		return vTag
 	}
-	aTag := "mp4a.40.2"
-	if acodec == "opus" {
-		aTag = "opus"
-	}
-	return vTag + "," + aTag
+	return vTag + "," + inferHybridAudioCodecString(acodec)
 }
 
-// ServeTranscodePlaylist implements Tier 3 Windowed Deterministic Transcode
-// 0ms fixed-grid video media playlist generation purely from the active window
-// duration (or AssetMeta.DurationMS when unwindowed).
-func (s *Service) ServeTranscodePlaylist(ctx context.Context, w http.ResponseWriter, r *http.Request, assetID int64, profile, rawQuery string) error {
-	if !isValidProfileHash(profile) {
-		return ErrInvalidRequest
-	}
-	asset, err := s.resolveAssetMeta(ctx, assetID)
-	if err != nil {
-		return err
-	}
-	win := resolveMediaWindow(ctx, nil, asset.DurationMS)
-	if win.durationMS <= 0 {
-		return ErrInvalidRequest
-	}
-	startMS, err := parseStartMSQuery(rawQuery)
-	if err != nil {
-		return err
-	}
-	tq := ticketQueryOnly(rawQuery)
-	body, err := hls.BuildFixedGridPlaylist(hls.FixedGridPlaylistSpec{
-		DurationMS: win.durationMS,
-		GridMS:     s.gridMS,
-		StartMS:    startMS,
-		InitURI:    appendQuery("init.mp4", tq),
-		SegmentURI: func(index int, _, _ int64) string {
-			return appendQuery(fmt.Sprintf("seg/%d.m4s", index), tq)
-		},
-	})
-	if err != nil {
-		return fmt.Errorf("%w: %v", ErrInvalidRequest, err)
-	}
-	writeBytesResponse(w, r, contentTypeHLS, cacheControlPlaylist, body)
-	return nil
-}
+// --- Manifest URI resolution helpers ---
 
-func resolveHybridVideoURI(r *http.Request, assetID int64, profile string) string {
+// resolveMasterRelativeURI rewrites the current master.m3u8 request path by
+// replacing exactSuffix (or everything after fallbackMarker when the path ends
+// in /master.m3u8) with targetRel, preserving any X-Forwarded-Prefix and
+// falling back to resolveAssetSubpathURI.
+func resolveMasterRelativeURI(r *http.Request, assetID int64, exactSuffix, fallbackMarker string, keepMarker bool, targetRel, fallbackSubpath string) string {
 	if r != nil && r.URL != nil && r.URL.Path != "" {
 		p := path.Clean(r.URL.Path)
 		var (
 			base    string
 			matched bool
 		)
-		if prefix, ok := strings.CutSuffix(p, "/hybrid/"+profile+"/master.m3u8"); ok {
-			base = prefix
-			matched = true
-		} else if idx := strings.LastIndex(p, "/hybrid/"); idx >= 0 && strings.HasSuffix(p, "/master.m3u8") {
-			base = p[:idx]
+		if prefix, ok := strings.CutSuffix(p, exactSuffix); ok {
+			base, matched = prefix, true
+		} else if idx := strings.LastIndex(p, fallbackMarker); idx >= 0 && strings.HasSuffix(p, "/master.m3u8") {
+			if keepMarker {
+				base = p[:idx+len(fallbackMarker)]
+			} else {
+				base = p[:idx]
+			}
 			matched = true
 		}
 		if matched {
@@ -800,73 +703,13 @@ func resolveHybridVideoURI(r *http.Request, assetID int64, profile string) strin
 				base != fwd && !strings.HasPrefix(base, fwd+"/") {
 				base = fwd + base
 			}
-			candidate := path.Clean(base + "/remux/video/main.m3u8")
+			candidate := path.Clean(base + targetRel)
 			if hls.ValidManifestURI(candidate) {
 				return candidate
 			}
 		}
 	}
-	return fmt.Sprintf("/media/v1/assets/%d/remux/video/main.m3u8", assetID)
-}
-
-func resolveTranscodeSiblingURI(r *http.Request, assetID int64, profile, rungProfile string) string {
-	if r != nil && r.URL != nil && r.URL.Path != "" {
-		p := path.Clean(r.URL.Path)
-		var (
-			base    string
-			matched bool
-		)
-		if prefix, ok := strings.CutSuffix(p, "/"+profile+"/master.m3u8"); ok {
-			base = prefix
-			matched = true
-		} else if idx := strings.LastIndex(p, "/transcode/"); idx >= 0 && strings.HasSuffix(p, "/master.m3u8") {
-			base = p[:idx+len("/transcode")]
-			matched = true
-		}
-		if matched {
-			if fwd := sanitizeForwardedPrefix(r.Header.Get("X-Forwarded-Prefix")); fwd != "" &&
-				base != fwd && !strings.HasPrefix(base, fwd+"/") {
-				base = fwd + base
-			}
-			candidate := path.Clean(base + "/" + rungProfile + "/video/main.m3u8")
-			if hls.ValidManifestURI(candidate) {
-				return candidate
-			}
-		}
-	}
-	return resolveTranscodeAssetURI(r, assetID, rungProfile, "video/main.m3u8")
-}
-
-// resolveTranscodeAssetURI constructs an absolute URI under
-// /media/v1/assets/{assetID}/transcode/{profile}/{suffix}, preserving any
-// reverse-proxy subpath or X-Forwarded-Prefix from r so Tier 1/2 -> Tier 3
-// runtime fallbacks stay within the existing asset ticket AllowedPrefix.
-func resolveTranscodeAssetURI(r *http.Request, assetID int64, profile, suffix string) string {
-	assetNeedle := fmt.Sprintf("/assets/%d/", assetID)
-	if r != nil && r.URL != nil && r.URL.Path != "" {
-		p := path.Clean(r.URL.Path)
-		if idx := strings.LastIndex(p, assetNeedle); idx >= 0 {
-			base := p[:idx+len(assetNeedle)] + "transcode/" + profile
-			if fwd := sanitizeForwardedPrefix(r.Header.Get("X-Forwarded-Prefix")); fwd != "" &&
-				base != fwd && !strings.HasPrefix(base, fwd+"/") {
-				base = fwd + base
-			}
-			candidate := path.Clean(base + "/" + suffix)
-			if hls.ValidManifestURI(candidate) {
-				return candidate
-			}
-		}
-	}
-	fallback := fmt.Sprintf("/media/v1/assets/%d/transcode/%s/%s", assetID, profile, suffix)
-	if r != nil {
-		if fwd := sanitizeForwardedPrefix(r.Header.Get("X-Forwarded-Prefix")); fwd != "" {
-			candidate := path.Clean(fwd + fallback)
-			if hls.ValidManifestURI(candidate) {
-				return candidate
-			}
-		}
-	}
-	return fallback
+	return resolveAssetSubpathURI(r, assetID, fallbackSubpath)
 }
 
 func sanitizeForwardedPrefix(raw string) string {
