@@ -82,6 +82,18 @@ func (c Claims) PlaybackSession() int64 {
 	return c.SessionID
 }
 
+// DirectETag returns the canonical quoted strong ETag for an immutable asset
+// revision and byte size.
+func DirectETag(assetID int64, mediaRevision int32, fileSize int64) string {
+	return fmt.Sprintf("\"a%d-r%d-%x\"", assetID, mediaRevision, fileSize)
+}
+
+// HasDirectRoute reports whether c carries the immutable route facts required
+// for stateless original-file HTTP Range delivery without a metadata lookup.
+func (c Claims) HasDirectRoute(assetID int64) bool {
+	return assetID > 0 && c.AssetID == assetID && c.LibraryID > 0 && c.RelPath != "" && c.MediaRevision > 0
+}
+
 // KeyRing holds one active signing key and optional previous verification keys
 // for zero-downtime cluster-wide key-epoch rotation.
 type KeyRing struct {
@@ -399,6 +411,12 @@ func IsValidPrefix(prefix string) bool {
 
 func isValidGrantClaims(c Claims) bool {
 	if c.PlaybackID < 0 || c.IntentRevision < 0 || c.GridMS < 0 || c.AuthGen < 0 || c.MaxVideoWidth < 0 || c.MaxVideoHeight < 0 || c.MaxBitrateBPS < 0 {
+		return false
+	}
+	if c.LibraryID < 0 || c.FileSize < 0 {
+		return false
+	}
+	if strings.ContainsRune(c.RelPath, '\x00') || strings.ContainsAny(c.ETag, "\x00\r\n") || strings.ContainsAny(c.Container, "\x00\r\n") {
 		return false
 	}
 	if c.SegmentStartMS < 0 || c.SegmentEndMS < 0 {

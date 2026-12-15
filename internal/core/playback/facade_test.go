@@ -725,3 +725,77 @@ func TestExplicitPlaybackPositionSkipsOnlyResumeLookup(t *testing.T) {
 		t.Fatalf("resume reads=%d err=%v", repo.reads, err)
 	}
 }
+
+func TestSessionFacadePopulatesStatelessDirectRouteClaims(t *testing.T) {
+	ctx := context.Background()
+	audio := []catalog.MediaStream{{StreamIndex: 1, Kind: "audio", Codec: "aac", Channels: 2, IsDefault: true}}
+	asset := mkTestAsset(701, 10, "mp4", "h264", 1920, 1080, 8, 120_000, audio, nil)
+	asset.LibraryID = 7
+	asset.RelPath = "Movies/Stateless.mp4"
+	asset.FileSize = 65536
+	asset.MediaRevision = 4
+
+	details := map[int64]*catalog.ItemDetail{
+		99: {
+			ItemSummary: catalog.ItemSummary{ID: 99, LibraryID: 7, Kind: catalog.KindMovie, Title: "Stateless"},
+			Versions:    []catalog.MediaVersion{{ID: 10, ItemID: 99, IsDefault: true, Assets: []catalog.MediaAsset{asset}}},
+		},
+	}
+	minter := &stubTicketMinter{}
+	fac := newTestFacade(t, details, nil, minter)
+
+	principal := identity.Principal{
+		SessionID: 55,
+		User:      identity.User{ID: 3, PolicyVersion: 1, AuthGen: 2, AllowTranscode: true},
+	}
+	access := catalog.UserAccess{UserID: 3, AllLibraries: true}
+	client := ClientCapability{
+		Containers:    []string{"mp4"},
+		VideoCodecs:   []string{"h264"},
+		AudioCodecs:   []string{"aac"},
+		MaxWidth:      1920,
+		MaxHeight:     1080,
+		MaxBitrateBPS: 20_000_000,
+	}
+
+	single, err := fac.PlanSingle(ctx, SingleSessionRequest{
+		Protocol:  "native",
+		Principal: principal,
+		Access:    access,
+		ItemID:    99,
+		Client:    client,
+	})
+	if err != nil {
+		t.Fatalf("PlanSingle: %v", err)
+	}
+	all, err := fac.PlanAllSources(ctx, AllSourcesRequest{
+		Protocol:  "emby",
+		Principal: principal,
+		Access:    access,
+		ItemID:    99,
+		Client:    client,
+	})
+	if err != nil || len(all.Sources) != 1 {
+		t.Fatalf("PlanAllSources: (%+v, %v)", all, err)
+	}
+
+	wantETag := ticket.DirectETag(701, 4, 65536)
+	for _, tc := range []struct {
+		name   string
+		claims ticket.Claims
+	}{
+		{name: "native PlanSingle", claims: single.Claims},
+		{name: "emby PlanAllSources", claims: all.Sources[0].Claims},
+	} {
+		c := tc.claims
+		if !c.HasDirectRoute(701) ||
+			c.LibraryID != 7 ||
+			c.RelPath != "Movies/Stateless.mp4" ||
+			c.FileSize != 65536 ||
+			c.ETag != wantETag ||
+			c.Container != "mp4" ||
+			c.MediaRevision != 4 {
+			t.Fatalf("%s missing direct route claims: %+v", tc.name, c)
+		}
+	}
+}

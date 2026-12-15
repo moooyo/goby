@@ -411,10 +411,74 @@ func TestTicketClaimsGrantFieldsRoundTripAndValidation(t *testing.T) {
 		{UserID: 1, AssetID: 1, AllowedPrefix: "/media/v1/assets/1/", MaxVideoHeight: -1},
 		{UserID: 1, AssetID: 1, AllowedPrefix: "/media/v1/assets/1/", MaxBitrateBPS: -100},
 		{UserID: 1, AssetID: 1, AllowedPrefix: "/media/v1/assets/1/", AllowedProfile: "../evil"},
+		{UserID: 1, AssetID: 1, AllowedPrefix: "/media/v1/assets/1/", LibraryID: -1},
+		{UserID: 1, AssetID: 1, AllowedPrefix: "/media/v1/assets/1/", FileSize: -10},
+		{UserID: 1, AssetID: 1, AllowedPrefix: "/media/v1/assets/1/", RelPath: "bad\x00path.mp4"},
+		{UserID: 1, AssetID: 1, AllowedPrefix: "/media/v1/assets/1/", ETag: "\"bad\r\n\""},
+		{UserID: 1, AssetID: 1, AllowedPrefix: "/media/v1/assets/1/", Container: "mp4\n"},
 	} {
 		if _, _, err := signer.Sign(bad, now, time.Minute); !errors.Is(err, ErrInvalidTicket) {
 			t.Fatalf("Sign(%+v) = %v, want ErrInvalidTicket", bad, err)
 		}
+	}
+}
+
+func TestTicketClaimsDirectRouteRoundTripAndHelper(t *testing.T) {
+	signer, err := NewSigner(KeyRing{
+		ActiveEpoch: 1,
+		Keys:        map[uint32][]byte{1: []byte(strings.Repeat("r", 32))},
+	})
+	if err != nil {
+		t.Fatalf("NewSigner: %v", err)
+	}
+	now := time.Unix(1_730_000_000, 0).UTC()
+
+	wantETag := DirectETag(42, 3, 1048576)
+	if wantETag != `"a42-r3-100000"` {
+		t.Fatalf("DirectETag = %q, want %q", wantETag, `"a42-r3-100000"`)
+	}
+	want := Claims{
+		UserID:        9,
+		SessionID:     18,
+		AssetID:       42,
+		LibraryID:     5,
+		RelPath:       "Movies/Arrival (2016)/Arrival.mkv",
+		FileSize:      1048576,
+		ETag:          wantETag,
+		Container:     "mkv",
+		MediaRevision: 3,
+		AllowedPrefix: "/media/v1/assets/42/",
+		AllowDirect:   true,
+	}
+	if !want.HasDirectRoute(42) || want.HasDirectRoute(43) || want.HasDirectRoute(0) {
+		t.Fatalf("unexpected HasDirectRoute results for %+v", want)
+	}
+	if (Claims{AssetID: 42, LibraryID: 5, MediaRevision: 3}).HasDirectRoute(42) {
+		t.Fatal("HasDirectRoute must require non-empty RelPath")
+	}
+	if (Claims{AssetID: 42, RelPath: "a.mp4", MediaRevision: 3}).HasDirectRoute(42) {
+		t.Fatal("HasDirectRoute must require positive LibraryID")
+	}
+	if (Claims{AssetID: 42, LibraryID: 5, RelPath: "a.mp4"}).HasDirectRoute(42) {
+		t.Fatal("HasDirectRoute must require positive MediaRevision")
+	}
+
+	tok, _, err := signer.Sign(want, now, time.Hour)
+	if err != nil {
+		t.Fatalf("Sign: %v", err)
+	}
+	got, err := signer.VerifyPath(tok, "/media/v1/assets/42/direct", now.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("VerifyPath: %v", err)
+	}
+	if !got.HasDirectRoute(42) ||
+		got.LibraryID != want.LibraryID ||
+		got.RelPath != want.RelPath ||
+		got.FileSize != want.FileSize ||
+		got.ETag != want.ETag ||
+		got.Container != want.Container ||
+		got.MediaRevision != want.MediaRevision {
+		t.Fatalf("direct route round-trip mismatch: got=%+v want=%+v", got, want)
 	}
 }
 

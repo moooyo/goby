@@ -654,6 +654,7 @@ func (f *SessionFacade) mintPlannedSource(
 		allowedPrefix = allowedPrefixFn(detail.ID, planned.effectiveAsset.ID, planned.plan)
 	}
 	claims := BuildTicketClaims(principal, planned.effectiveAsset.ID, planned.effectiveAsset.MediaRevision, planned.plan, allowTranscode, allowedPrefix)
+	populateAssetRouteClaims(&claims, detail.LibraryID, planned.effectiveAsset)
 	if playbackID > 0 {
 		claims.PlaybackID = playbackID
 		claims.IntentRevision = intentRevision
@@ -1378,4 +1379,18 @@ func BuildTicketClaims(
 		claims.MaxBitrateBPS = principal.User.MaxBitrateBPS
 	}
 	return claims
+}
+
+func populateAssetRouteClaims(claims *ticket.Claims, detailLibraryID int64, asset catalog.MediaAsset) {
+	libID := asset.LibraryID
+	if libID <= 0 {
+		libID = detailLibraryID
+	}
+	claims.LibraryID = libID
+	claims.RelPath = asset.RelPath
+	claims.FileSize = asset.FileSize
+	claims.Container = asset.Container
+	if asset.ID > 0 && asset.MediaRevision > 0 && asset.FileSize > 0 {
+		claims.ETag = ticket.DirectETag(asset.ID, asset.MediaRevision, asset.FileSize)
+	}
 }
