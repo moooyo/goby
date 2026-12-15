@@ -71,6 +71,35 @@ type streamSubscription struct {
 	cancelCh  chan struct{}
 }
 
+type producerPhase uint8
+
+const (
+	producerPending producerPhase = iota
+	producerStarting
+	producerRunning
+)
+
+// streamProducer tracks one in-flight producer for a streamIdentity across its
+// pending -> starting -> running lifecycle. All fields are guarded by Scheduler.mu.
+type streamProducer struct {
+	key         streamIdentity
+	owner       *sessionState // nil for background prefetch
+	startSeg    int
+	phase       producerPhase
+	readyCh     chan struct{}
+	readyClosed bool
+	demand      int
+	stream      *activeStream // non-nil once phase == producerRunning
+}
+
+// streamEntry holds the unified producer registry and per-stream notification
+// channel for a single streamIdentity. All fields are guarded by Scheduler.mu.
+type streamEntry struct {
+	producers map[*streamProducer]struct{}
+	notifyCh  chan struct{}
+	watchers  int
+}
+
 type activeStream struct {
 	sessionID         int64
 	streamKey         streamIdentity
@@ -84,7 +113,8 @@ type activeStream struct {
 	cancel context.CancelFunc
 	done   chan struct{}
 
-	// Slot ownership fields are guarded exclusively by Scheduler.mu.
+	// Slot ownership and producer registry fields are guarded exclusively by Scheduler.mu.
+	producer         *streamProducer
 	holdsSlot        bool
 	holdsBgSlot      bool
 	holdsAudioSlot   bool
@@ -467,11 +497,8 @@ type sessionState struct {
 	// In-flight start tracking so concurrent cold-start requests for the same
 	// session and stream (e.g., init.mp4 + seg/0.m4s) coalesce instead of
 	// preempting each other, and coalesced peer demand updates waiter urgency.
-	pendingStreamKey streamIdentity
-	pendingStartSeg  int
-	pendingStartCh   chan struct{}
-	pendingDemand    int
-	waiter           *slotWaiter
+	pendingProducer *streamProducer
+	waiter          *slotWaiter
 }
 
 type sessionStreamKey struct {
@@ -865,11 +892,11 @@ func (s *Scheduler) observeCachedDemand(req SegmentRequest, sKey streamIdentity)
 				retired = true
 			}
 		}
-		if sess.pendingStartCh != nil && !pendingStartCovers(sess.pendingStreamKey, sess.pendingStartSeg, sKey, req.SegmentIndex, s.cfg.MaxForwardSkipSegments) {
+		if sess.pendingProducer != nil && !pendingStartCovers(sess.pendingProducer.key, sess.pendingProducer.startSeg, sKey, req.SegmentIndex, s.cfg.MaxForwardSkipSegments) {
 			sess.gen++
 			close(sess.genCh)
 			sess.genCh = make(chan struct{})
-			s.clearPendingStartLocked(sess, nil)
+			s.clearSessionPendingProducerLocked(sess, nil)
 			if sess.teardownStream != nil && sess.teardownStream.slotOwner == sess {
 				sess.teardownStream.retainSlotOnExit = false
 			}
@@ -887,53 +914,123 @@ func (s *Scheduler) observeCachedDemand(req SegmentRequest, sKey streamIdentity)
 	s.mu.Unlock()
 }
 
-// setPendingStartLocked replaces sess's in-flight pending start and maintains
-// the pendingByStream index. Caller must hold s.mu.
-func (s *Scheduler) setPendingStartLocked(sess *sessionState, sKey streamIdentity, startSeg int, ch chan struct{}) {
-	if sess.pendingStartCh != nil {
-		if m := s.pendingByStream[sess.pendingStreamKey]; m != nil {
-			delete(m, sess)
-			if len(m) == 0 {
-				delete(s.pendingByStream, sess.pendingStreamKey)
-			}
+func (s *Scheduler) getOrCreateStreamEntryLocked(sKey streamIdentity) *streamEntry {
+	e := s.streams[sKey]
+	if e == nil {
+		e = &streamEntry{
+			producers: make(map[*streamProducer]struct{}),
 		}
-		close(sess.pendingStartCh)
+		s.streams[sKey] = e
 	}
-	sess.pendingStreamKey = sKey
-	sess.pendingStartSeg = startSeg
-	sess.pendingStartCh = ch
-	if ch != nil {
-		sess.pendingDemand = 1
-		m := s.pendingByStream[sKey]
-		if m == nil {
-			m = make(map[*sessionState]struct{})
-			s.pendingByStream[sKey] = m
-		}
-		m[sess] = struct{}{}
-	} else {
-		sess.pendingDemand = 0
+	return e
+}
+
+func (s *Scheduler) pruneStreamEntryLocked(sKey streamIdentity, e *streamEntry) {
+	if e != nil && len(e.producers) == 0 && e.watchers == 0 {
+		delete(s.streams, sKey)
 	}
 }
 
-// clearPendingStartLocked removes sess from pendingByStream and closes its
-// pendingStartCh when it matches expectedCh (or unconditionally when expectedCh
-// is nil). Caller must hold s.mu.
-func (s *Scheduler) clearPendingStartLocked(sess *sessionState, expectedCh chan struct{}) {
-	if expectedCh != nil && sess.pendingStartCh != expectedCh {
+// registerPendingProducerLocked registers a new pending producer for sess on
+// sKey, aborting any previous pending producer held by sess. Caller holds s.mu.
+func (s *Scheduler) registerPendingProducerLocked(sess *sessionState, sKey streamIdentity, startSeg int) *streamProducer {
+	if sess.pendingProducer != nil {
+		s.abortPendingProducerLocked(sess.pendingProducer)
+	}
+	prod := &streamProducer{
+		key:      sKey,
+		owner:    sess,
+		startSeg: startSeg,
+		phase:    producerPending,
+		readyCh:  make(chan struct{}),
+		demand:   1,
+	}
+	e := s.getOrCreateStreamEntryLocked(sKey)
+	e.producers[prod] = struct{}{}
+	sess.pendingProducer = prod
+	return prod
+}
+
+func (s *Scheduler) abortPendingProducerLocked(prod *streamProducer) {
+	if prod == nil || prod.phase == producerRunning {
 		return
 	}
-	if sess.pendingStartCh == nil {
+	if e := s.streams[prod.key]; e != nil {
+		delete(e.producers, prod)
+		s.pruneStreamEntryLocked(prod.key, e)
+	}
+	if prod.owner != nil && prod.owner.pendingProducer == prod {
+		prod.owner.pendingProducer = nil
+	}
+	prod.demand = 0
+	if !prod.readyClosed && prod.readyCh != nil {
+		prod.readyClosed = true
+		close(prod.readyCh)
+	}
+}
+
+// clearSessionPendingProducerLocked aborts sess's pending producer when it
+// matches expected (or unconditionally when expected is nil). Caller holds s.mu.
+func (s *Scheduler) clearSessionPendingProducerLocked(sess *sessionState, expected *streamProducer) {
+	if sess == nil || sess.pendingProducer == nil {
 		return
 	}
-	if m := s.pendingByStream[sess.pendingStreamKey]; m != nil {
-		delete(m, sess)
-		if len(m) == 0 {
-			delete(s.pendingByStream, sess.pendingStreamKey)
+	if expected != nil && sess.pendingProducer != expected {
+		return
+	}
+	s.abortPendingProducerLocked(sess.pendingProducer)
+}
+
+// promoteProducerToRunningLocked transitions prod from pending/starting to
+// running, wakes coalesced waiters, and notifies per-stream watchers. Caller holds s.mu.
+func (s *Scheduler) promoteProducerToRunningLocked(prod *streamProducer, st *activeStream) {
+	prod.phase = producerRunning
+	prod.stream = st
+	st.producer = prod
+	if prod.owner != nil && prod.owner.pendingProducer == prod {
+		prod.owner.pendingProducer = nil
+	}
+	e := s.getOrCreateStreamEntryLocked(prod.key)
+	e.producers[prod] = struct{}{}
+	s.activeStreamsCount.Add(1)
+	if !prod.readyClosed && prod.readyCh != nil {
+		prod.readyClosed = true
+		close(prod.readyCh)
+	}
+	s.notifyStreamLocked(prod.key)
+}
+
+// registerRunningProducerLocked inserts a background/prefetch stream directly
+// in producerRunning phase and notifies per-stream watchers. Caller holds s.mu.
+func (s *Scheduler) registerRunningProducerLocked(sKey streamIdentity, st *activeStream) *streamProducer {
+	prod := &streamProducer{
+		key:         sKey,
+		startSeg:    st.startSeg,
+		phase:       producerRunning,
+		readyClosed: true,
+		stream:      st,
+	}
+	st.producer = prod
+	e := s.getOrCreateStreamEntryLocked(sKey)
+	e.producers[prod] = struct{}{}
+	s.activeStreamsCount.Add(1)
+	s.notifyStreamLocked(sKey)
+	return prod
+}
+
+func (s *Scheduler) removeRunningProducerLocked(st *activeStream) {
+	if st == nil || st.producer == nil {
+		return
+	}
+	prod := st.producer
+	st.producer = nil
+	if e := s.streams[prod.key]; e != nil {
+		if _, existed := e.producers[prod]; existed {
+			delete(e.producers, prod)
+			s.activeStreamsCount.Add(-1)
 		}
+		s.pruneStreamEntryLocked(prod.key, e)
 	}
-	close(sess.pendingStartCh)
-	sess.pendingStartCh = nil
-	sess.pendingDemand = 0
 }
 
 // retireObsoleteSessionLocked detaches any obsolete active stream, pending
@@ -955,11 +1052,11 @@ func (s *Scheduler) retireObsoleteSessionLocked(
 		if intentRev > sess.intentRev {
 			sess.intentRev = intentRev
 		}
-		if sess.stream != nil || sess.pendingCount > 0 || sess.pendingStartCh != nil {
+		if sess.stream != nil || sess.pendingCount > 0 || sess.pendingProducer != nil {
 			sess.gen++
 			close(sess.genCh)
 			sess.genCh = make(chan struct{})
-			s.clearPendingStartLocked(sess, nil)
+			s.clearSessionPendingProducerLocked(sess, nil)
 			s.detachSessionStreamLocked(sess, false, true)
 			if sess.teardownStream != nil && sess.teardownStream.slotOwner == sess {
 				sess.teardownStream.retainSlotOnExit = false
@@ -975,16 +1072,50 @@ func (s *Scheduler) retireObsoleteSessionLocked(
 	}
 }
 
-func (s *Scheduler) notifyCacheUpdateLocked() {
-	if s.cacheNotify != nil {
-		close(s.cacheNotify)
-		s.cacheNotify = make(chan struct{})
+func (s *Scheduler) enterStreamWatch(sKey streamIdentity) {
+	s.mu.Lock()
+	e := s.getOrCreateStreamEntryLocked(sKey)
+	e.watchers++
+	if e.notifyCh == nil {
+		e.notifyCh = make(chan struct{})
+	}
+	s.mu.Unlock()
+}
+
+func (s *Scheduler) leaveStreamWatch(sKey streamIdentity) {
+	s.mu.Lock()
+	if e := s.streams[sKey]; e != nil {
+		if e.watchers > 0 {
+			e.watchers--
+		}
+		if e.watchers == 0 {
+			e.notifyCh = nil
+			s.pruneStreamEntryLocked(sKey, e)
+		}
+	}
+	s.mu.Unlock()
+}
+
+func (s *Scheduler) notifyStreamLocked(sKey streamIdentity) {
+	e := s.streams[sKey]
+	if e == nil || e.notifyCh == nil {
+		return
+	}
+	close(e.notifyCh)
+	if e.watchers > 0 {
+		e.notifyCh = make(chan struct{})
+	} else {
+		e.notifyCh = nil
+		s.pruneStreamEntryLocked(sKey, e)
 	}
 }
 
-func (s *Scheduler) cacheNotifyCh() <-chan struct{} {
+func (s *Scheduler) streamNotifyCh(sKey streamIdentity) <-chan struct{} {
 	s.mu.RLock()
-	ch := s.cacheNotify
+	var ch <-chan struct{}
+	if e := s.streams[sKey]; e != nil {
+		ch = e.notifyCh
+	}
 	s.mu.RUnlock()
 	return ch
 }

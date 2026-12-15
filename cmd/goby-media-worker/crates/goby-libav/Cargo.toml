@@ -6,4 +6,3 @@ publish.workspace = true
 
 [dependencies]
 goby-helper-wire.workspace = true
-goby-mediaframe.workspace = true

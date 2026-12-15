@@ -250,7 +250,9 @@ func TestSchedulerWeightedFairnessOrderAndNoSeekerStarvation(t *testing.T) {
 	}
 	for range 4 {
 		sched.mu.Lock()
-		sched.notifyCacheUpdateLocked()
+		for _, aid := range []int64{30, 20, 11, 12, 13, 14} {
+			sched.notifyStreamLocked(streamIdentityFor(testSegReq(0, aid, 0, false)))
+		}
 		sched.mu.Unlock()
 		time.Sleep(time.Millisecond)
 	}

@@ -31,9 +31,10 @@ const (
 	defaultMaxPoolSlots                 = 8
 	defaultQueueTimeout                 = 8 * time.Second
 	defaultSeekBurstWindow              = 300 * time.Millisecond
-	defaultLookaheadSegments            = 6 // 24s lookahead on a 4s deterministic grid
-	defaultMaxForwardSkipSegments       = 1 // preempt forward jumps skipping >=2 un-encoded segments (>=8s) instead of waiting linearly
-	defaultIdleTimeout                  = 30 * time.Second
+	defaultLookaheadSegments         = 6 // 24s lookahead on a 4s deterministic grid
+	defaultMaxForwardSkipSegments    = 1 // preempt forward jumps skipping >=2 un-encoded segments (>=8s) instead of waiting linearly
+	contendedSequentialBatchSegments = 2 // bounded sequential batch under contention to amortize encoder cold starts while keeping jump fairness
+	defaultIdleTimeout               = 30 * time.Second
 	maxSessionBatchTrackers             = 4096
 	maxIntentStateEntries               = 8192
 )
@@ -254,10 +255,11 @@ type SchedulerConfig struct {
 type laneIntentState struct {
 	lastJumpAt       time.Time // cold, time-addressed starts only; bounded by intent history
 	lastJumpIndex    int
-	hasStreamHistory bool      // true once this lane has started at least one media segment
-	lastStartSeg     int       // starting segment of the most recent cold/seek stream
-	lastNextSeq      int       // expected next sequential segment after the most recent stream/batch
-	lastSeekAt       time.Time // rapid back-to-back seek burst detection across stream restarts
+	hasStreamHistory bool           // true once this lane has started at least one media segment
+	lastStreamKey    streamIdentity // streamIdentity of the most recent cold/seek stream
+	lastStartSeg     int            // starting segment of the most recent cold/seek stream
+	lastNextSeq      int            // expected next sequential segment after the most recent stream/batch
+	lastSeekAt       time.Time      // rapid back-to-back seek burst detection across stream restarts
 	intentRev        int64
 	stoppedRev       int64
 	history          *list.Element
@@ -313,7 +315,6 @@ type Scheduler struct {
 
 	mu                       sync.RWMutex
 	closed                   bool
-	cacheNotify              chan struct{}
 	usedSlots                int
 	bgUsedSlots              int
 	fgPendingStarts          int
@@ -322,15 +323,13 @@ type Scheduler struct {
 	lastAffinityKey          string
 	consecutiveAffinity      int
 	consecutiveSeqPromotions int
-	sessions        map[sessionLaneKey]*sessionState
-	byStream        map[streamIdentity]map[*activeStream]struct{}
-	pendingByStream map[streamIdentity]map[*sessionState]struct{}
-	starting        map[segcache.SegmentKey]chan struct{}
-	sessionBatches  map[sessionStreamKey]*batchTracker
-	batchLanes      map[sessionLaneKey]map[streamIdentity]struct{}
-	intentStates    map[sessionLaneKey]laneIntentState
-	intentHistory   list.List
-	prefetchSeq     uint64
+	sessions                 map[sessionLaneKey]*sessionState
+	streams                  map[streamIdentity]*streamEntry
+	sessionBatches           map[sessionStreamKey]*batchTracker
+	batchLanes               map[sessionLaneKey]map[streamIdentity]struct{}
+	intentStates             map[sessionLaneKey]laneIntentState
+	intentHistory            list.List
+	prefetchSeq              uint64
 
 	wg sync.WaitGroup
 
@@ -399,23 +398,20 @@ func NewScheduler(runner BackendRunner, cache segcache.Store, cfg SchedulerConfi
 		}
 	}
 	s := &Scheduler{
-		runner:          runner,
-		cache:           cache,
-		cfg:             cfg,
-		nodeID:          nodeID,
-		now:             time.Now,
-		baseCtx:         baseCtx,
-		baseCancel:      baseCancel,
-		prefetchSem:     make(chan struct{}, prefetchCap),
-		audioSem:        audioSem,
-		cacheNotify:     make(chan struct{}),
-		sessions:        make(map[sessionLaneKey]*sessionState),
-		byStream:        make(map[streamIdentity]map[*activeStream]struct{}),
-		pendingByStream: make(map[streamIdentity]map[*sessionState]struct{}),
-		starting:        make(map[segcache.SegmentKey]chan struct{}),
-		sessionBatches:  make(map[sessionStreamKey]*batchTracker),
-		batchLanes:      make(map[sessionLaneKey]map[streamIdentity]struct{}),
-		intentStates:    make(map[sessionLaneKey]laneIntentState),
+		runner:         runner,
+		cache:          cache,
+		cfg:            cfg,
+		nodeID:         nodeID,
+		now:            time.Now,
+		baseCtx:        baseCtx,
+		baseCancel:     baseCancel,
+		prefetchSem:    make(chan struct{}, prefetchCap),
+		audioSem:       audioSem,
+		sessions:       make(map[sessionLaneKey]*sessionState),
+		streams:        make(map[streamIdentity]*streamEntry),
+		sessionBatches: make(map[sessionStreamKey]*batchTracker),
+		batchLanes:     make(map[sessionLaneKey]map[streamIdentity]struct{}),
+		intentStates:   make(map[sessionLaneKey]laneIntentState),
 	}
 	return s, nil
 }
@@ -634,11 +630,11 @@ func (s *Scheduler) streamSegment(
 		// already has a stream start in flight for the same streamKey whose output
 		// window covers req.SegmentIndex (e.g., concurrent init.mp4 + seg/0.m4s),
 		// wait for that start to launch instead of preempting it.
-		if sess != nil && sess.pendingStartCh != nil && pendingStartCovers(sess.pendingStreamKey, sess.pendingStartSeg, sKey, req.SegmentIndex, s.cfg.MaxForwardSkipSegments) {
+		if sess != nil && sess.pendingProducer != nil && pendingStartCovers(sess.pendingProducer.key, sess.pendingProducer.startSeg, sKey, req.SegmentIndex, s.cfg.MaxForwardSkipSegments) {
 			if req.IntentRevision > sess.intentRev {
 				sess.intentRev = req.IntentRevision
 			}
-			waitCh := sess.pendingStartCh
+			waitCh := sess.pendingProducer.readyCh
 			s.mu.Unlock()
 			s.coalescedWaits.Add(1)
 			select {
@@ -649,65 +645,66 @@ func (s *Scheduler) streamSegment(
 			}
 		}
 
-		// 2. Cross-user coalescing: reuse an existing in-flight stream covering
-		// (sKey, req.SegmentIndex) even when this session currently holds a slot
-		// for an obsolete stream (retiring the obsolete stream first so its slot
-		// is returned to the pool instead of spawning a duplicate transcode).
+		// 2. Cross-user coalescing via unified per-streamIdentity producer table:
+		// reuse any running, starting, or pending producer covering (sKey, req.SegmentIndex),
+		// retiring any obsolete stream owned by this session first.
 		var ownStream *activeStream
 		if sess != nil {
 			ownStream = sess.stream
 		}
-		if peer := s.findCoveringPeerLocked(sKey, req.SegmentIndex, ownStream); peer != nil {
-			s.retireObsoleteSessionLocked(sess, req.SessionID, lane, sKey, req.SegmentIndex, req.IntentRevision)
-			if sess == nil && req.SessionID > 0 {
-				lKey := sessionLaneKey{sessionID: req.SessionID, lane: lane}
-				sess = &sessionState{
-					id:        req.SessionID,
-					laneKey:   lKey,
-					intentRev: req.IntentRevision,
-					genCh:     make(chan struct{}),
+		if prod := s.findCoveringProducerLocked(sKey, req.SegmentIndex, ownStream, sess); prod != nil {
+			if prod.phase == producerRunning {
+				peer := prod.stream
+				s.retireObsoleteSessionLocked(sess, req.SessionID, lane, sKey, req.SegmentIndex, req.IntentRevision)
+				if sess == nil && req.SessionID > 0 {
+					lKey := sessionLaneKey{sessionID: req.SessionID, lane: lane}
+					sess = &sessionState{
+						id:        req.SessionID,
+						laneKey:   lKey,
+						intentRev: req.IntentRevision,
+						genCh:     make(chan struct{}),
+					}
+					s.sessions[lKey] = sess
 				}
-				s.sessions[lKey] = sess
-			}
-			// Re-attach sess if retireObsoleteSessionLocked removed an empty entry.
-			if sess != nil && req.SessionID > 0 && s.sessions[sess.laneKey] != sess {
-				s.sessions[sess.laneKey] = sess
-			}
-			if sess != nil && req.IntentRevision > sess.intentRev {
-				sess.intentRev = req.IntentRevision
-			}
-			subRef := s.subscribeToStreamLocked(sess, peer, req.SessionID, lane, req.SegmentIndex, req.IntentRevision)
-			s.mu.Unlock()
-			s.coalescedWaits.Add(1)
-			peer.advanceCursorIfInWindow(req.SegmentIndex, s.cfg.LookaheadSegments)
-			wrote, ok, waitErr := s.streamFromActive(ctx, sess, subRef, peer, key, writeHandle)
-			if ok {
-				return false, wrote, nil
-			}
-			if ctx.Err() != nil {
-				return false, wrote, ctx.Err()
-			}
-			if isSubCanceled(subRef.cancelCh) {
-				return false, wrote, ErrPreempted
-			}
-			if wrote > 0 {
-				if errors.Is(waitErr, ErrPreempted) {
-					return false, wrote, errPeerPreempted
+				// Re-attach sess if retireObsoleteSessionLocked removed an empty entry.
+				if sess != nil && req.SessionID > 0 && s.sessions[sess.laneKey] != sess {
+					s.sessions[sess.laneKey] = sess
 				}
-				if waitErr != nil {
-					return false, wrote, waitErr
+				if sess != nil && req.IntentRevision > sess.intentRev {
+					sess.intentRev = req.IntentRevision
 				}
-				return false, wrote, io.ErrUnexpectedEOF
+				subRef := s.subscribeToStreamLocked(sess, peer, req.SessionID, lane, req.SegmentIndex, req.IntentRevision)
+				s.mu.Unlock()
+				s.coalescedWaits.Add(1)
+				peer.advanceCursorIfInWindow(req.SegmentIndex, s.cfg.LookaheadSegments)
+				wrote, ok, waitErr := s.streamFromActive(ctx, sess, subRef, peer, key, writeHandle)
+				if ok {
+					return false, wrote, nil
+				}
+				if ctx.Err() != nil {
+					return false, wrote, ctx.Err()
+				}
+				if isSubCanceled(subRef.cancelCh) {
+					return false, wrote, ErrPreempted
+				}
+				if wrote > 0 {
+					if errors.Is(waitErr, ErrPreempted) {
+						return false, wrote, errPeerPreempted
+					}
+					if waitErr != nil {
+						return false, wrote, waitErr
+					}
+					return false, wrote, io.ErrUnexpectedEOF
+				}
+				// Peer ended before emitting any chunk; retry cleanly.
+				continue
 			}
-			// Peer ended before emitting any chunk; retry cleanly.
-			continue
-		}
-		if peerSess := s.findCoveringPendingStartSessionLocked(sKey, req.SegmentIndex, sess); peerSess != nil {
-			peerPendingCh := peerSess.pendingStartCh
-			peerSess.pendingDemand++
-			if peerSess.waiter != nil {
-				if dl, ok := ctx.Deadline(); ok && dl.Before(peerSess.waiter.deadline) {
-					peerSess.waiter.deadline = dl
+
+			waitCh := prod.readyCh
+			prod.demand++
+			if prod.owner != nil && prod.owner.waiter != nil {
+				if dl, ok := ctx.Deadline(); ok && dl.Before(prod.owner.waiter.deadline) {
+					prod.owner.waiter.deadline = dl
 				}
 			}
 			s.retireObsoleteSessionLocked(sess, req.SessionID, lane, sKey, req.SegmentIndex, req.IntentRevision)
@@ -715,30 +712,19 @@ func (s *Scheduler) streamSegment(
 			s.coalescedWaits.Add(1)
 			var waitErr error
 			select {
-			case <-peerPendingCh:
+			case <-waitCh:
 			case <-ctx.Done():
 				waitErr = ctx.Err()
 			}
 			s.mu.Lock()
-			if peerSess.pendingStartCh == peerPendingCh && peerSess.pendingDemand > 1 {
-				peerSess.pendingDemand--
+			if prod.phase != producerRunning && prod.demand > 1 {
+				prod.demand--
 			}
 			s.mu.Unlock()
 			if waitErr != nil {
 				return false, 0, waitErr
 			}
 			continue
-		}
-		if startCh, ok := s.starting[key]; ok {
-			s.retireObsoleteSessionLocked(sess, req.SessionID, lane, sKey, req.SegmentIndex, req.IntentRevision)
-			s.mu.Unlock()
-			s.coalescedWaits.Add(1)
-			select {
-			case <-startCh:
-				continue
-			case <-ctx.Done():
-				return false, 0, ctx.Err()
-			}
 		}
 
 		// 3. Cold start or same-session seek preemption.
@@ -766,19 +752,24 @@ func (s *Scheduler) streamSegment(
 		now := s.nowTime()
 		inSeekBurst := false
 		recordedStart := false
-		if s.cfg.SeekBurstWindow > 0 && req.SegmentIndex >= 0 && req.SessionID > 0 {
+		isJumpStart := req.SeekByTime || isSeek
+		if req.SegmentIndex >= 0 && req.SessionID > 0 {
 			state := s.intentStates[sess.laneKey]
-			isNonSequentialJump := state.hasStreamHistory &&
-				(req.SegmentIndex < state.lastStartSeg || req.SegmentIndex > state.lastNextSeq)
-			isSeekEvent := isSeek || req.SeekByTime || isNonSequentialJump
-			recentSeek := !state.lastSeekAt.IsZero() && now.Sub(state.lastSeekAt) <= s.cfg.SeekBurstWindow
-			if isSeekEvent {
-				if recentSeek {
+			isSequentialContinuation := state.hasStreamHistory &&
+				!req.SeekByTime &&
+				state.lastStreamKey == sKey &&
+				req.SegmentIndex >= state.lastStartSeg &&
+				req.SegmentIndex <= state.lastNextSeq
+			isNonSequentialJump := state.hasStreamHistory && !isSequentialContinuation
+			isJumpStart = req.SeekByTime || isNonSequentialJump || (isSeek && !isSequentialContinuation)
+			if s.cfg.SeekBurstWindow > 0 && isJumpStart {
+				if !state.lastSeekAt.IsZero() && now.Sub(state.lastSeekAt) <= s.cfg.SeekBurstWindow {
 					inSeekBurst = true
 				}
 				state.lastSeekAt = now
 			}
 			state.hasStreamHistory = true
+			state.lastStreamKey = sKey
 			state.lastStartSeg = req.SegmentIndex
 			state.lastNextSeq = req.SegmentIndex + 1
 			s.setIntentStateLocked(sess.laneKey, state)
@@ -793,8 +784,7 @@ func (s *Scheduler) streamSegment(
 		s.fgPendingStarts++
 
 		normalizedStartSeg := max(0, req.SegmentIndex)
-		myPendingStartCh := make(chan struct{})
-		s.setPendingStartLocked(sess, sKey, normalizedStartSeg, myPendingStartCh)
+		myProd := s.registerPendingProducerLocked(sess, sKey, normalizedStartSeg)
 
 		oldStream := s.detachSessionStreamLocked(sess, true, true)
 		if oldStream == nil {
@@ -804,26 +794,7 @@ func (s *Scheduler) streamSegment(
 		if req.SessionID > 0 {
 			s.cancelObsoleteSessionPrefetchesLocked(req.SessionID, lane, sKey, normalizedStartSeg, req.IntentRevision)
 		}
-
-		var myStartCh chan struct{}
-		if _, exists := s.starting[key]; !exists {
-			myStartCh = make(chan struct{})
-			s.starting[key] = myStartCh
-		}
 		s.mu.Unlock()
-
-		releaseStartSignal := func() {
-			if myStartCh == nil {
-				return
-			}
-			s.mu.Lock()
-			if s.starting[key] == myStartCh {
-				delete(s.starting, key)
-				close(myStartCh)
-			}
-			myStartCh = nil
-			s.mu.Unlock()
-		}
 
 		abortPending := func() {
 			s.mu.Lock()
@@ -831,13 +802,8 @@ func (s *Scheduler) streamSegment(
 			if s.fgPendingStarts > 0 {
 				s.fgPendingStarts--
 			}
-			s.clearPendingStartLocked(sess, myPendingStartCh)
+			s.clearSessionPendingProducerLocked(sess, myProd)
 			s.maybeReleaseSlotLocked(sess)
-			if myStartCh != nil && s.starting[key] == myStartCh {
-				delete(s.starting, key)
-				close(myStartCh)
-				myStartCh = nil
-			}
 			s.mu.Unlock()
 		}
 
@@ -942,7 +908,7 @@ func (s *Scheduler) streamSegment(
 			}
 			// Re-check covering peers after winning a pool slot so we coalesce
 			// instead of starting a duplicate encode.
-			if s.findCoveringPeerLocked(sKey, req.SegmentIndex, nil) != nil {
+			if s.findCoveringRunningStreamLocked(sKey, req.SegmentIndex, nil) != nil {
 				s.releaseSlotLocked(false)
 				s.mu.Unlock()
 				abortPending()
@@ -956,7 +922,7 @@ func (s *Scheduler) streamSegment(
 			s.mu.Unlock()
 		}
 
-		// Launch the new active stream while holding s.mu to transition pendingCount -> stream atomically.
+		// Launch the new active stream while holding s.mu to transition pending -> starting -> running atomically.
 		s.mu.Lock()
 		if s.closed {
 			s.mu.Unlock()
@@ -976,12 +942,13 @@ func (s *Scheduler) streamSegment(
 			abortPending()
 			return false, 0, ErrPreempted
 		}
-		if useAudioPool && s.findCoveringPeerLocked(sKey, req.SegmentIndex, nil) != nil {
+		if useAudioPool && s.findCoveringRunningStreamLocked(sKey, req.SegmentIndex, nil) != nil {
 			s.mu.Unlock()
 			releaseAudioIfHeld()
 			abortPending()
 			continue
 		}
+		myProd.phase = producerStarting
 
 		startReq := req
 		if startReq.SegmentIndex < 0 {
@@ -1039,14 +1006,20 @@ func (s *Scheduler) streamSegment(
 				startReq.MaxBatchSegments = clamped
 				s.overlapSaves.Add(int64(b - clamped))
 			}
-			if !useAudioPool && s.hasForegroundWaitersLocked() && (startReq.MaxBatchSegments <= 0 || startReq.MaxBatchSegments > 1) {
-				startReq.MaxBatchSegments = 1
+			if !useAudioPool && s.hasForegroundWaitersLocked() {
+				contendedCap := 1
+				if !isJumpStart {
+					contendedCap = contendedSequentialBatchSegments
+				}
+				if startReq.MaxBatchSegments <= 0 || startReq.MaxBatchSegments > contendedCap {
+					startReq.MaxBatchSegments = contendedCap
+				}
 			}
 		}
 		streamParent := reqid.WithContext(s.baseCtx, reqid.FromContext(ctx))
 		st := newActiveStream(streamParent, sess.id, sKey, startReq.SegmentIndex)
 		st.warmStreamKey = StreamKeyForRequest(startReq)
-		st.jumpStart = req.SeekByTime
+		st.jumpStart = isJumpStart
 		st.burstClamped = inSeekBurst
 		if b := s.effectiveBatchSize(startReq); b > 0 {
 			st.batchSize.Store(int32(b))
@@ -1075,21 +1048,9 @@ func (s *Scheduler) streamSegment(
 		if s.fgPendingStarts > 0 {
 			s.fgPendingStarts--
 		}
-		s.clearPendingStartLocked(sess, myPendingStartCh)
-		if s.byStream[sKey] == nil {
-			s.byStream[sKey] = make(map[*activeStream]struct{})
-		}
-		s.byStream[sKey][st] = struct{}{}
-		s.activeStreamsCount.Add(1)
-		s.notifyCacheUpdateLocked()
-		if myStartCh != nil && s.starting[key] == myStartCh {
-			delete(s.starting, key)
-			close(myStartCh)
-			myStartCh = nil
-		}
+		s.promoteProducerToRunningLocked(myProd, st)
 		s.wg.Add(1)
 		s.mu.Unlock()
-		releaseStartSignal()
 
 		go s.runActiveStream(st, startReq)
 
@@ -1152,7 +1113,7 @@ func (s *Scheduler) detachSessionLaneLocked(lKey sessionLaneKey) []*activeStream
 	sess.gen++
 	close(sess.genCh)
 	sess.genCh = make(chan struct{})
-	s.clearPendingStartLocked(sess, nil)
+	s.clearSessionPendingProducerLocked(sess, nil)
 	if canceled := s.detachSessionStreamLocked(sess, false, false); canceled != nil {
 		oldStreams = append(oldStreams, canceled)
 	}
@@ -1253,7 +1214,7 @@ func (s *Scheduler) Close() error {
 		sess.gen++
 		close(sess.genCh)
 		sess.genCh = make(chan struct{})
-		s.clearPendingStartLocked(sess, nil)
+		s.clearSessionPendingProducerLocked(sess, nil)
 		for ref := range sess.subs {
 			if !ref.closed {
 				ref.closed = true
@@ -1261,14 +1222,14 @@ func (s *Scheduler) Close() error {
 			}
 		}
 	}
-	for _, streams := range s.byStream {
-		for st := range streams {
-			st.cancel()
+	for _, entry := range s.streams {
+		for prod := range entry.producers {
+			if prod.phase == producerRunning && prod.stream != nil {
+				prod.stream.cancel()
+			} else {
+				s.abortPendingProducerLocked(prod)
+			}
 		}
-	}
-	for k, ch := range s.starting {
-		delete(s.starting, k)
-		close(ch)
 	}
 	for k, bt := range s.sessionBatches {
 		for _, cancelFn := range bt.cancels {
@@ -1293,8 +1254,12 @@ func (s *Scheduler) Stats() SchedulerStats {
 	}
 	activeSessions := len(uniqueSessions)
 	activeStreams := 0
-	for _, m := range s.byStream {
-		activeStreams += len(m)
+	for _, entry := range s.streams {
+		for prod := range entry.producers {
+			if prod.phase == producerRunning {
+				activeStreams++
+			}
+		}
 	}
 	usedSlots := s.usedSlots
 	bgUsedSlots := s.bgUsedSlots

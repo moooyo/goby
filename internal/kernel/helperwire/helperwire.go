@@ -96,10 +96,9 @@ type Message struct {
 	Result json.RawMessage `json:"result,omitempty"`
 
 	// Hello / Ready shared fields
-	HWBackend         string `json:"hw_backend,omitempty"`
-	HWDevice          string `json:"hw_device,omitempty"`
-	CacheDir          string `json:"cache_dir,omitempty"`
-	MaxConcurrentJobs int    `json:"max_concurrent_jobs,omitempty"`
+	HWBackend string `json:"hw_backend,omitempty"`
+	HWDevice  string `json:"hw_device,omitempty"`
+	CacheDir  string `json:"cache_dir,omitempty"`
 
 	// Ready fields
 	PID           int      `json:"pid,omitempty"`
@@ -108,25 +107,23 @@ type Message struct {
 	SupportedJobs []string `json:"supported_jobs,omitempty"`
 
 	// Done / Err fields
-	JobID      string `json:"job_id,omitempty"`
-	Canceled   bool   `json:"canceled,omitempty"`
-	EncodeMS   int64  `json:"encode_ms,omitempty"`
-	Frames     int64  `json:"frames,omitempty"`
-	Code       string `json:"code,omitempty"`
-	Message    string `json:"message,omitempty"`
-	FallbackOK bool   `json:"fallback_ok,omitempty"`
+	JobID    string `json:"job_id,omitempty"`
+	Canceled bool   `json:"canceled,omitempty"`
+	EncodeMS int64  `json:"encode_ms,omitempty"`
+	Frames   int64  `json:"frames,omitempty"`
+	Code     string `json:"code,omitempty"`
+	Message  string `json:"message,omitempty"`
 }
 
 // ReadyPayload is emitted by the helper once its persistent GPU/libav context is warm.
 type ReadyPayload struct {
-	Op                string   `json:"op,omitempty"`
-	PID               int      `json:"pid"`
-	HWBackend         string   `json:"hw_backend"`
-	HWDevice          string   `json:"hw_device,omitempty"`
-	HWContextWarm     bool     `json:"hw_context_warm"`
-	LibavVersion      string   `json:"libav_version,omitempty"`
-	SupportedJobs     []string `json:"supported_jobs,omitempty"`
-	MaxConcurrentJobs int      `json:"max_concurrent_jobs,omitempty"`
+	Op            string   `json:"op,omitempty"`
+	PID           int      `json:"pid"`
+	HWBackend     string   `json:"hw_backend"`
+	HWDevice      string   `json:"hw_device,omitempty"`
+	HWContextWarm bool     `json:"hw_context_warm"`
+	LibavVersion  string   `json:"libav_version,omitempty"`
+	SupportedJobs []string `json:"supported_jobs,omitempty"`
 }
 
 // SegmentWindow describes one variable-duration target segment boundary [StartMS, EndMS)
@@ -164,6 +161,8 @@ type JobStartPayload struct {
 	SourceCodec             string `json:"source_codec,omitempty"`
 	SourceBitDepth          int    `json:"source_bit_depth,omitempty"`
 	SourceHDR               string `json:"source_hdr,omitempty"`
+	DVProfile               int    `json:"dv_profile,omitempty"`
+	DVBLCompatID            int    `json:"dv_bl_compat_id,omitempty"`
 	SourceInterlaced        bool   `json:"source_interlaced,omitempty"`
 	PreserveHDR             bool   `json:"preserve_hdr,omitempty"`
 	DecodeBackend           string `json:"decode_backend,omitempty"`
@@ -175,8 +174,7 @@ type JobStartPayload struct {
 	BurnSubtitleCodec       string `json:"burn_subtitle_codec,omitempty"`
 	BurnSubtitleStreamIndex *int   `json:"burn_subtitle_stream_index,omitempty"`
 	// OutputFraming selects the output byte format emitted on the out fd:
-	// "" or "mediaframe.v1" (default) emits 32-byte framed CMAF parts;
-	// "raw_fmp4" opts out into unframed fMP4 (used for variable-schedule audio alignment).
+	// "" or "mediaframe.v1" emits 32-byte framed CMAF parts.
 	OutputFraming string `json:"output_framing,omitempty"`
 	// StreamEpoch is stamped into mediaframe.v1 headers for seek race immunity.
 	StreamEpoch uint32 `json:"stream_epoch,omitempty"`
@@ -188,23 +186,20 @@ type JobStartPayload struct {
 }
 
 const (
-	// FramingMediaFrameV1 selects structured 32-byte mediaframe.v1 output (default).
+	// FramingMediaFrameV1 selects structured 32-byte mediaframe.v1 output.
 	FramingMediaFrameV1 = "mediaframe.v1"
-	// FramingRawFMP4 opts out into raw fMP4 boxes (for variable-schedule audio alignment).
-	FramingRawFMP4 = "raw_fmp4"
 )
 
 // ReadyPayload extracts a ReadyPayload view from a ready Message.
 func (m Message) ReadyPayload() ReadyPayload {
 	return ReadyPayload{
-		Op:                m.Op,
-		PID:               m.PID,
-		HWBackend:         m.HWBackend,
-		HWDevice:          m.HWDevice,
-		HWContextWarm:     m.HWContextWarm,
-		LibavVersion:      m.LibavVersion,
-		SupportedJobs:     append([]string(nil), m.SupportedJobs...),
-		MaxConcurrentJobs: m.MaxConcurrentJobs,
+		Op:            m.Op,
+		PID:           m.PID,
+		HWBackend:     m.HWBackend,
+		HWDevice:      m.HWDevice,
+		HWContextWarm: m.HWContextWarm,
+		LibavVersion:  m.LibavVersion,
+		SupportedJobs: append([]string(nil), m.SupportedJobs...),
 	}
 }
 

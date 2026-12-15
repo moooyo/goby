@@ -1,5 +1,4 @@
 use std::fs::File;
-use std::ptr;
 
 use goby_audio::{AudioPipe, FileIdentity};
 use goby_helper_wire::JobStartPayload;
@@ -17,6 +16,8 @@ pub struct CachedPlaceboVideoState {
     pub output_key: OutputPoolKey,
     pub dst_sar: ffi::AVRational,
     pub ass: Option<AssOverlayRenderer>,
+    pub hdr_mdcv: Option<[u8; 24]>,
+    pub hdr_clli: Option<[u8; 4]>,
 }
 
 /// Exact matching key for a resident stateful `CachedStreamSession`.
@@ -200,37 +201,6 @@ impl CachedStreamSession {
             )
             .is_ok()
         }
-    }
-
-    /// Re-attaches a fresh output `AVFormatContext` stream 0 (video) from the
-    /// already-open `venc_ctx`, avoiding `avcodec_open2`.
-    pub fn attach_video_out_stream(
-        &self,
-        ofmt: *mut ffi::AVFormatContext,
-        video_codec: &str,
-        hvc1_tag: u32,
-    ) -> Option<*mut ffi::AVStream> {
-        let enc = self.venc_ctx.as_ref()?;
-        let out_stream = unsafe { ffi::avformat_new_stream(ofmt, ptr::null()) };
-        if out_stream.is_null() {
-            return None;
-        }
-        let par_err = unsafe {
-            ffi::avcodec_parameters_from_context((*out_stream).codecpar, enc.as_ptr())
-        };
-        if par_err < 0 {
-            return None;
-        }
-        unsafe {
-            (*out_stream).time_base = (*enc.as_ptr()).time_base;
-            if video_codec.eq_ignore_ascii_case("hevc") || video_codec.eq_ignore_ascii_case("h265")
-            {
-                (*(*out_stream).codecpar).codec_tag = hvc1_tag;
-            } else {
-                (*(*out_stream).codecpar).codec_tag = 0;
-            }
-        }
-        Some(out_stream)
     }
 }
 

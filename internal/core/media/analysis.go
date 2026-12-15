@@ -307,7 +307,8 @@ func isTransientProbeError(err error) bool {
 	}
 	return errors.Is(err, context.Canceled) ||
 		errors.Is(err, context.DeadlineExceeded) ||
-		errors.Is(err, gpupool.ErrFallbackRequired) ||
+		errors.Is(err, gpupool.ErrHelperUnavailable) ||
+		errors.Is(err, gpupool.ErrPoolBusy) ||
 		errors.Is(err, storage.ErrNotFound) ||
 		errors.Is(err, storage.ErrOutsideRoot)
 }

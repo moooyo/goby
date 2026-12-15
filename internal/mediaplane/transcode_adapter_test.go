@@ -131,11 +131,13 @@ func TestTranscodeAdapterBuildSegmentRequestAudioBitrateScaling(t *testing.T) {
 		for _, tc := range []struct {
 			name         string
 			dvProfile    int
+			dvBLCompatID int
 			wantPreserve bool
 		}{
-			{"DoVi_P8", 8, true},
-			{"DoVi_P7", 7, true},
-			{"DoVi_P5", 5, false},
+			{"DoVi_P8_1", 8, 1, true},
+			{"DoVi_P8_unspecified", 8, 0, true},
+			{"DoVi_P7", 7, 6, true},
+			{"DoVi_P5", 5, 0, false},
 		} {
 			req, err := adapter.BuildSegmentRequest(ctx, TranscodeRequest{
 				Mode:          TranscodeModeWindowCMAF,
@@ -151,6 +153,7 @@ func TestTranscodeAdapterBuildSegmentRequestAudioBitrateScaling(t *testing.T) {
 						Chroma:        "4:2:0",
 						ColorTransfer: "smpte2084",
 						DVProfile:     tc.dvProfile,
+						DVBLCompatID:  tc.dvBLCompatID,
 					},
 				},
 				Spec: &TranscodeSpec{
@@ -167,8 +170,8 @@ func TestTranscodeAdapterBuildSegmentRequestAudioBitrateScaling(t *testing.T) {
 			if req.WindowSpec == nil {
 				t.Fatalf("%s: nil WindowSpec", tc.name)
 			}
-			if req.WindowSpec.DVProfile != tc.dvProfile {
-				t.Fatalf("%s: DVProfile = %d, want %d", tc.name, req.WindowSpec.DVProfile, tc.dvProfile)
+			if req.WindowSpec.DVProfile != tc.dvProfile || req.WindowSpec.DVBLCompatID != tc.dvBLCompatID {
+				t.Fatalf("%s: DV=(%d,%d), want (%d,%d)", tc.name, req.WindowSpec.DVProfile, req.WindowSpec.DVBLCompatID, tc.dvProfile, tc.dvBLCompatID)
 			}
 			if req.WindowSpec.PreserveHDR != tc.wantPreserve {
 				t.Fatalf("%s: PreserveHDR = %v, want %v", tc.name, req.WindowSpec.PreserveHDR, tc.wantPreserve)

@@ -1033,14 +1033,14 @@ func TestG3EndToEndMP4AndMKVRemuxLongGOP(t *testing.T) {
 		t.Fatalf("expected 1 single-keyframe MP4 segment, got %d", len(segs))
 	}
 
-	// Verify ReadVideoSegment / ReadAudioSegment populate Timescale.
-	vTr, err := idx.ReadVideoSegment(r, segs[0])
-	if err != nil || vTr.Timescale != 90_000 {
-		t.Fatalf("ReadVideoSegment timescale=%d err=%v, want 90000", vTr.Timescale, err)
+	// Verify streaming metadata reports exact track timescales.
+	vDry, err := idx.StreamVideoMediaSegmentWithBudget(r, 1, segs[0], cmaf.DefaultCoalescePolicy(), cmaf.DefaultFragmentBudget(), nil)
+	if err != nil || len(vDry.Fragments) == 0 || vDry.Fragments[0].Tracks[0].Timescale != 90_000 {
+		t.Fatalf("StreamVideoMediaSegmentWithBudget timescale err=%v dry=%+v, want 90000", err, vDry)
 	}
-	aTr, err := idx.ReadAudioSegment(r, 0, segs[0])
-	if err != nil || aTr.Timescale != 48_000 {
-		t.Fatalf("ReadAudioSegment timescale=%d err=%v, want 48000", aTr.Timescale, err)
+	aDry, err := idx.StreamAudioMediaSegmentWithBudget(r, 0, 1, segs[0], cmaf.DefaultCoalescePolicy(), cmaf.DefaultFragmentBudget(), nil)
+	if err != nil || len(aDry.Fragments) == 0 || aDry.Fragments[0].Tracks[0].Timescale != 48_000 {
+		t.Fatalf("StreamAudioMediaSegmentWithBudget timescale err=%v dry=%+v, want 48000", err, aDry)
 	}
 
 	vSegDefault, err := idx.BuildVideoMediaSegment(r, 1, segs[0])

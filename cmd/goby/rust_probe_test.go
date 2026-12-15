@@ -126,12 +126,11 @@ func runRustProbeMockHelper() int {
 					_ = inFD.Close()
 				}
 				_ = conn.Send(helperwire.Message{
-					Op:         helperwire.OpErr,
-					ID:         msg.ID,
-					JobID:      spec.JobID,
-					Code:       "unsupported_container",
-					Message:    "mock declined probe",
-					FallbackOK: true,
+					Op:      helperwire.OpErr,
+					ID:      msg.ID,
+					JobID:   spec.JobID,
+					Code:    "unsupported_container",
+					Message: "mock declined probe",
 				})
 				continue
 			}
@@ -434,11 +433,11 @@ func TestRustProbe_FallbackWhenPoolDisabledOrNil(t *testing.T) {
 		t.Fatalf("disabled pool fallback mismatch: calls=%d chapters=%+v", fb2.calls.Load(), chapters)
 	}
 
-	// Case 3: nil pool with nil fallback returns ErrFallbackRequired
+	// Case 3: nil pool with nil fallback returns ErrHelperUnavailable
 	pNoFallback := media.NewRustMediaProber(nil, nil)
 	_, err = pNoFallback.Probe(context.Background(), mem, "movies/test.avi")
-	if !errors.Is(err, gpupool.ErrFallbackRequired) {
-		t.Fatalf("expected ErrFallbackRequired, got %v", err)
+	if !errors.Is(err, gpupool.ErrHelperUnavailable) {
+		t.Fatalf("expected ErrHelperUnavailable, got %v", err)
 	}
 }
 

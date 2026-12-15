@@ -30,7 +30,7 @@ type virtualMP4ReaderAt struct {
 	truncateAt   int64
 }
 
-func newVirtualMP4Fixture(t *testing.T, sampleSizes []uint32, timescale uint32, frameDur uint32) (*virtualMP4ReaderAt, *cmaf.MultiAudioIndex) {
+func newVirtualMP4Fixture(t testing.TB, sampleSizes []uint32, timescale uint32, frameDur uint32) (*virtualMP4ReaderAt, *cmaf.MultiAudioIndex) {
 	t.Helper()
 	const baseOff int64 = 4096
 	offs := make([]int64, len(sampleSizes))
@@ -209,7 +209,7 @@ func appendEBMLVINT4(dst []byte, v int64) []byte {
 	return binary.BigEndian.AppendUint32(dst, u)
 }
 
-func newVirtualMKVFixture(t *testing.T, videoSizes []int, audioCount int, audioSize int, frameDurMS int64) (*virtualMKVReaderAt, *cmaf.MultiAudioIndex) {
+func newVirtualMKVFixture(t testing.TB, videoSizes []int, audioCount int, audioSize int, frameDurMS int64) (*virtualMKVReaderAt, *cmaf.MultiAudioIndex) {
 	t.Helper()
 	const (
 		clusterOff     int64  = 256
@@ -496,10 +496,10 @@ func TestStreamMediaSegment_MP4ParityAndEditListClamp(t *testing.T) {
 		TargetDurationMS: 400,
 	}
 
-	// Reference output from full in-memory ReadVideoSegmentWithPolicy + BuildSingleTrackMediaSegmentWithBudget.
-	refTrack, err := idx.ReadVideoSegmentWithPolicy(vReader, segs[0], cmaf.DefaultCoalescePolicy())
+	// Reference output from decoded samples re-muxed via BuildSingleTrackMediaSegmentWithBudget.
+	refTrack, err := testReadVideoTrack(idx, vReader, segs[0])
 	if err != nil {
-		t.Fatalf("ReadVideoSegmentWithPolicy: %v", err)
+		t.Fatalf("testReadVideoTrack: %v", err)
 	}
 	refBytes, err := cmaf.BuildSingleTrackMediaSegmentWithBudget(7, refTrack, budget)
 	if err != nil {
@@ -562,9 +562,9 @@ func TestStreamMediaSegment_MKVParityLargeStreamingClusterAndAudio(t *testing.T)
 	}
 
 	// Video parity
-	refVTrack, err := idx.ReadVideoSegment(vReader, segs[0])
+	refVTrack, err := testReadVideoTrack(idx, vReader, segs[0])
 	if err != nil {
-		t.Fatalf("ReadVideoSegment: %v", err)
+		t.Fatalf("testReadVideoTrack: %v", err)
 	}
 	refVBytes, err := cmaf.BuildSingleTrackMediaSegmentWithBudget(3, refVTrack, budget)
 	if err != nil {
@@ -591,9 +591,9 @@ func TestStreamMediaSegment_MKVParityLargeStreamingClusterAndAudio(t *testing.T)
 
 	// Audio parity inside the same > 8 MiB MKV cluster (proving targetTrackNum
 	// skipping avoids reading the 9 MiB of video payloads!).
-	refATrack, err := idx.ReadAudioSegment(vReader, 0, segs[0])
+	refATrack, err := testReadAudioTrack(idx, vReader, 0, segs[0])
 	if err != nil {
-		t.Fatalf("ReadAudioSegment: %v", err)
+		t.Fatalf("testReadAudioTrack: %v", err)
 	}
 	refABytes, err := cmaf.BuildSingleTrackMediaSegmentWithBudget(3, refATrack, budget)
 	if err != nil {
@@ -1086,9 +1086,9 @@ func TestStreamMediaSegment_MKVAllLacingModesBlockGroupAndBFrames(t *testing.T) 
 	budget := cmaf.FragmentBudget{MaxBoxBytes: cmaf.MaxBrowserBoxBytes, TargetBytes: 1500, TargetDurationMS: 120}
 
 	// Video parity (B-frame pyramid + BlockGroup)
-	refVTr, err := idx.ReadVideoSegment(r, segs[0])
+	refVTr, err := testReadVideoTrack(idx, r, segs[0])
 	if err != nil {
-		t.Fatalf("ReadVideoSegment: %v", err)
+		t.Fatalf("testReadVideoTrack: %v", err)
 	}
 	refV, err := cmaf.BuildSingleTrackMediaSegmentWithBudget(1, refVTr, budget)
 	if err != nil {
@@ -1106,9 +1106,9 @@ func TestStreamMediaSegment_MKVAllLacingModesBlockGroupAndBFrames(t *testing.T) 
 	}
 
 	// Audio parity (all 4 lacing modes + Opus duration inspection)
-	refATr, err := idx.ReadAudioSegment(r, 0, segs[0])
+	refATr, err := testReadAudioTrack(idx, r, 0, segs[0])
 	if err != nil {
-		t.Fatalf("ReadAudioSegment: %v", err)
+		t.Fatalf("testReadAudioTrack: %v", err)
 	}
 	refA, err := cmaf.BuildSingleTrackMediaSegmentWithBudget(1, refATr, budget)
 	if err != nil {
@@ -1123,5 +1123,408 @@ func TestStreamMediaSegment_MKVAllLacingModesBlockGroupAndBFrames(t *testing.T) 
 	}
 	if !bytes.Equal(gotA.Bytes(), refA) {
 		t.Fatalf("MKV 4-lacing Opus streamed audio differs from reference")
+	}
+}
+
+type countingSpanReaderAt struct {
+	data      []byte
+	readCalls atomic.Int64
+	spanCalls atomic.Int64
+}
+
+func (c *countingSpanReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	c.readCalls.Add(1)
+	if off < 0 || off >= int64(len(c.data)) {
+		return 0, io.EOF
+	}
+	n := copy(p, c.data[off:])
+	if n < len(p) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+func (c *countingSpanReaderAt) ReadSpan(off, length int64) ([]byte, error) {
+	c.spanCalls.Add(1)
+	if off < 0 || length < 0 || off+length > int64(len(c.data)) {
+		return nil, io.ErrUnexpectedEOF
+	}
+	return c.data[off : off+length], nil
+}
+
+func TestStreamMediaSegment_MKVSingleReadClusterZeroDoubleRead(t *testing.T) {
+	t.Parallel()
+
+	// Build a full-track MKV with 2 cues, each cluster well under mkvClusterSingleReadCap (8 MiB).
+	mkvData, built := buildFullTrackSyntheticMKV(t)
+	idx, err := cmaftest.UnmarshalBuiltIndex(built)
+	if err != nil {
+		t.Fatalf("UnmarshalBuiltIndex: %v", err)
+	}
+	segs := idx.Segments(4000)
+	if len(segs) < 2 {
+		t.Fatalf("expected >= 2 MKV segments, got %d", len(segs))
+	}
+
+	// 1. Video seg 0: scans cue 0 + cue 1 (stops at cue 1's keyframe), zero second ReadAt for payloads!
+	crV := &countingReaderAt{r: bytes.NewReader(mkvData)}
+	vSeg, err := idx.BuildVideoMediaSegment(crV, 1, segs[0])
+	if err != nil || len(vSeg) == 0 {
+		t.Fatalf("BuildVideoMediaSegment(seg 0): len=%d err=%v", len(vSeg), err)
+	}
+	// Cue 0 cluster + cue 1 cluster header/keyframe scan = at most 2 ReadAt calls (never a second read per frame!).
+	if crV.calls > 2 {
+		t.Fatalf("MKV video seg 0 issued %d ReadAt calls (double-read regression; want <= 2)", crV.calls)
+	}
+
+	// Video last seg (1 cluster, no lookahead cue): MUST issue literally 1 ReadAt call!
+	lastSeg := segs[len(segs)-1]
+	crVLast := &countingReaderAt{r: bytes.NewReader(mkvData)}
+	vLast, err := idx.BuildVideoMediaSegment(crVLast, 2, lastSeg)
+	if err != nil || len(vLast) == 0 {
+		t.Fatalf("BuildVideoMediaSegment(last): len=%d err=%v", len(vLast), err)
+	}
+	if crVLast.calls != 1 {
+		t.Fatalf("MKV video single-cluster segment issued %d ReadAt calls, want exactly 1 (zero double-read)", crVLast.calls)
+	}
+
+	// 2. CMAF Audio seg 0 (track 0 = AAC): scans cue 0 + cue 1 (+1 lookahead) = at most 2 ReadAt calls, zero payload re-read!
+	crA := &countingReaderAt{r: bytes.NewReader(mkvData)}
+	aSeg, err := idx.BuildAudioMediaSegment(crA, 0, 1, segs[0])
+	if err != nil || len(aSeg) == 0 {
+		t.Fatalf("BuildAudioMediaSegment(seg 0): len=%d err=%v", len(aSeg), err)
+	}
+	if crA.calls > 2 {
+		t.Fatalf("MKV audio seg 0 issued %d ReadAt calls (double-read regression; want <= 2)", crA.calls)
+	}
+
+	// 3. Raw Audio (GBRA TrueHD track 1) seg 0: zero payload re-read!
+	crRaw := &countingReaderAt{r: bytes.NewReader(mkvData)}
+	rawSeg, err := idx.BuildRawAudioSegment(crRaw, 1, segs[0])
+	if err != nil || len(rawSeg) == 0 {
+		t.Fatalf("BuildRawAudioSegment(seg 0): len=%d err=%v", len(rawSeg), err)
+	}
+	if crRaw.calls > 2 {
+		t.Fatalf("MKV raw audio seg 0 issued %d ReadAt calls (double-read regression; want <= 2)", crRaw.calls)
+	}
+	parsedRaw, err := cmaf.UnmarshalRawAudioSegment(rawSeg)
+	if err != nil || len(parsedRaw.Packets) == 0 {
+		t.Fatalf("UnmarshalRawAudioSegment: %v pkts=%d", err, len(parsedRaw.Packets))
+	}
+}
+
+func TestStreamMediaSegment_MP4DirectMdatAndNormalizeFallbackParity(t *testing.T) {
+	t.Parallel()
+
+	// 1. Gapped/interleaved MP4 chunks: verify plain io.ReaderAt (scratch reuse) and
+	// SpanReaderAt (borrowed span) produce byte-identical fMP4 matching BuildSingleTrackMediaSegmentWithBudget.
+	t.Run("GappedAndSpanReaderAt", func(t *testing.T) {
+		const n = 24
+		samples := make([][]byte, n)
+		for i := range n {
+			nal := make([]byte, 512)
+			nal[0] = 0x41
+			if i%12 == 0 {
+				nal[0] = 0x65
+			}
+			nal[1] = byte(i)
+			nal[len(nal)-1] = byte(0xC3 ^ i)
+			samples[i] = append(binary.BigEndian.AppendUint32(nil, uint32(len(nal))), nal...)
+		}
+		mp4Bytes, built := cmaftest.BuildSyntheticMP4Fixture(cmaftest.SyntheticMP4Spec{
+			MovieTimescale:   90_000,
+			MovieDuration:    90_000 * 2,
+			GapBetweenChunks: 4 << 10, // <= CoalesceMaxGapBytes so batches have gaps
+			Video: &cmaftest.SyntheticMP4TrackSpec{
+				ContainerTrackIndex: 0,
+				Config: cmaf.TrackConfig{
+					TrackID: 1, Codec: cmaf.CodecH264, Timescale: 90_000,
+					Width: 1280, Height: 720, CodecConfig: sampleAVCC(4), NALLengthSize: 4,
+				},
+				STTS:        []cmaftest.MP4STTSEntry{{Count: n, Delta: 3750}},
+				STSS:        []uint32{1, 13},
+				Samples:     samples,
+				ChunkStride: 2,
+			},
+		})
+		idx, err := cmaftest.UnmarshalBuiltIndex(built)
+		if err != nil {
+			t.Fatalf("UnmarshalBuiltIndex: %v", err)
+		}
+		segs := idx.Segments(1_000)
+		budget := cmaf.FragmentBudget{MaxBoxBytes: cmaf.MaxBrowserBoxBytes, TargetBytes: 4 << 10, TargetDurationMS: 500}
+
+		for segIdx, seg := range segs {
+			plainOut, err := idx.BuildVideoMediaSegmentWithBudget(bytes.NewReader(mp4Bytes), uint32(segIdx+1), seg, cmaf.DefaultCoalescePolicy(), budget)
+			if err != nil {
+				t.Fatalf("plain seg %d: %v", segIdx, err)
+			}
+			sr := &countingSpanReaderAt{data: mp4Bytes}
+			spanOut, err := idx.BuildVideoMediaSegmentWithBudget(sr, uint32(segIdx+1), seg, cmaf.DefaultCoalescePolicy(), budget)
+			if err != nil {
+				t.Fatalf("span seg %d: %v", segIdx, err)
+			}
+			if sr.spanCalls.Load() == 0 {
+				t.Fatalf("seg %d: expected SpanReaderAt.ReadSpan to be invoked for gapped batch", segIdx)
+			}
+			if !bytes.Equal(plainOut, spanOut) {
+				t.Fatalf("seg %d: plain vs SpanReaderAt bytes differ", segIdx)
+			}
+			// Admission helper must agree with exact EstimateVideoSegmentBytes across boundary.
+			exact, ok := idx.EstimateVideoSegmentBytes(seg)
+			if !ok {
+				t.Fatalf("EstimateVideoSegmentBytes(%d) returned false", segIdx)
+			}
+			for _, tc := range []struct {
+				limit      int64
+				wantCached bool
+				wantExceed bool
+			}{
+				{exact - 1, false, true},
+				{exact, true, false},
+				{exact + 1, true, false},
+				{exact + 1<<20, true, false},
+				{128, false, true},
+			} {
+				useCached, knownExceeds, _, aok := idx.CheckVideoSegmentAdmission(seg, tc.limit)
+				if !aok || useCached != tc.wantCached || knownExceeds != tc.wantExceed {
+					t.Fatalf("seg %d CheckVideoSegmentAdmission(limit=%d, exact=%d) = (%v,%v,%v), want (%v,%v,true)",
+						segIdx, tc.limit, exact, useCached, knownExceeds, aok, tc.wantCached, tc.wantExceed)
+				}
+			}
+		}
+	})
+
+	// 2. Normalization fallback cases: HEVC in-band VPS/SPS/PPS (shrink), AV1 TD OBU on
+	// fragment > 0 (mid-segment shrink handoff), AAC ADTS (shrink), 2-byte AVCC (expand),
+	// and 4-byte Annex-B (in-place same-size rewrite).
+	t.Run("NormalizeFallbackCases", func(t *testing.T) {
+		verifyCase := func(t *testing.T, name string, cfg cmaf.TrackConfig, rawSamples [][]byte, stss []uint32, segIdx int, budget cmaf.FragmentBudget) {
+			t.Helper()
+			mp4Bytes, built := cmaftest.BuildSyntheticMP4Fixture(cmaftest.SyntheticMP4Spec{
+				MovieTimescale: cfg.Timescale,
+				MovieDuration:  uint64(len(rawSamples)) * 3000,
+				Video: &cmaftest.SyntheticMP4TrackSpec{
+					ContainerTrackIndex: 0,
+					Config:              cfg,
+					STTS:                []cmaftest.MP4STTSEntry{{Count: uint32(len(rawSamples)), Delta: 3000}},
+					STSS:                stss,
+					Samples:             rawSamples,
+					ChunkStride:         4,
+				},
+			})
+			idx, err := cmaftest.UnmarshalBuiltIndex(built)
+			if err != nil {
+				t.Fatalf("%s UnmarshalBuiltIndex: %v", name, err)
+			}
+			segs := idx.Segments(200)
+			if segIdx >= len(segs) {
+				t.Fatalf("%s segIdx=%d out of range len=%d", name, segIdx, len(segs))
+			}
+			seg := segs[segIdx]
+
+			// Build reference from ground-truth normalized samples.
+			refSamples := make([]cmaf.Sample, 0, seg.EndVideoSample-seg.StartVideoSample)
+			for i := seg.StartVideoSample; i < seg.EndVideoSample; i++ {
+				norm, err := cmaf.NormalizeSample(cfg, rawSamples[i])
+				if err != nil {
+					t.Fatalf("%s NormalizeSample[%d]: %v", name, i, err)
+				}
+				isSync := false
+				for _, s := range stss {
+					if int(s-1) == i {
+						isSync = true
+						break
+					}
+				}
+				refSamples = append(refSamples, cmaf.Sample{
+					Data:     norm,
+					Duration: 3000,
+					IsSync:   isSync,
+				})
+			}
+			refTrack := cmaf.SegmentTrack{
+				TrackID:             1,
+				Codec:               cfg.Codec,
+				Timescale:           cfg.Timescale,
+				BaseMediaDecodeTime: uint64(seg.StartVideoSample) * 3000,
+				Samples:             refSamples,
+			}
+			wantBytes, err := cmaf.BuildSingleTrackMediaSegmentWithBudget(5, refTrack, budget)
+			if err != nil {
+				t.Fatalf("%s BuildSingleTrackMediaSegmentWithBudget: %v", name, err)
+			}
+			gotBytes, err := idx.BuildVideoMediaSegmentWithBudget(bytes.NewReader(mp4Bytes), 5, seg, cmaf.DefaultCoalescePolicy(), budget)
+			if err != nil {
+				t.Fatalf("%s BuildVideoMediaSegmentWithBudget: %v", name, err)
+			}
+			if !bytes.Equal(gotBytes, wantBytes) {
+				t.Fatalf("%s byte mismatch: got %d bytes, want %d bytes", name, len(gotBytes), len(wantBytes))
+			}
+		}
+
+		// HEVC with in-band SPS (NAL type 33) on segment 1 keyframe (non-zero baseDTS + shrink).
+		hevcCfg := cmaf.TrackConfig{
+			TrackID: 1, Codec: cmaf.CodecHEVC, Timescale: 90_000,
+			Width: 1920, Height: 1080, CodecConfig: sampleHVCC(1, false, 0x60000000, 93, 0xB0, 4), NALLengthSize: 4,
+		}
+		hevcSamples := make([][]byte, 16)
+		for i := range hevcSamples {
+			sliceNAL := append([]byte{byte(1 << 1), 0x01}, bytes.Repeat([]byte{byte(i)}, 600)...)
+			if i%8 == 0 {
+				sliceNAL[0] = byte(19 << 1) // IDR
+				spsNAL := []byte{byte(33 << 1), 0x01, 0xAA, 0xBB, 0xCC}
+				var buf []byte
+				buf = binary.BigEndian.AppendUint32(buf, uint32(len(spsNAL)))
+				buf = append(buf, spsNAL...)
+				buf = binary.BigEndian.AppendUint32(buf, uint32(len(sliceNAL)))
+				buf = append(buf, sliceNAL...)
+				hevcSamples[i] = buf
+			} else {
+				hevcSamples[i] = append(binary.BigEndian.AppendUint32(nil, uint32(len(sliceNAL))), sliceNAL...)
+			}
+		}
+		verifyCase(t, "HEVC_InBandSPS_Seg1", hevcCfg, hevcSamples, []uint32{1, 9}, 1,
+			cmaf.FragmentBudget{MaxBoxBytes: cmaf.MaxBrowserBoxBytes, TargetBytes: 1800, TargetDurationMS: 8000})
+
+		// AV1 with OBU_TEMPORAL_DELIMITER ONLY on frame 6 (fragment 1+, exercises pfIdx > 0 handoff!).
+		av1Cfg := cmaf.TrackConfig{
+			TrackID: 1, Codec: cmaf.CodecAV1, Timescale: 90_000,
+			Width: 1280, Height: 720, CodecConfig: []byte{0x81, 0x04, 0x0C, 0x00},
+		}
+		av1Samples := make([][]byte, 12)
+		for i := range av1Samples {
+			// Frame OBU (type 6): header 0x32 (type=6, hasSize=1), LEB128 size = 100, payload 100 bytes.
+			frameOBU := append([]byte{0x32, 100}, bytes.Repeat([]byte{byte(i + 1)}, 100)...)
+			if i == 6 {
+				// Prepend OBU_TEMPORAL_DELIMITER (type 2): header 0x12, size 0.
+				av1Samples[i] = append([]byte{0x12, 0x00}, frameOBU...)
+			} else {
+				av1Samples[i] = frameOBU
+			}
+		}
+		verifyCase(t, "AV1_TDOnSecondFragment", av1Cfg, av1Samples, []uint32{1}, 0,
+			cmaf.FragmentBudget{MaxBoxBytes: cmaf.MaxBrowserBoxBytes, TargetBytes: 512, TargetDurationMS: 8000})
+
+		// H.264 2-byte AVCC (always expands; exercises codecAlwaysRewritesNormalize on seg 1 with non-zero baseDTS).
+		h264AVCC2Cfg := cmaf.TrackConfig{
+			TrackID: 1, Codec: cmaf.CodecH264, Timescale: 90_000,
+			Width: 640, Height: 360, CodecConfig: sampleAVCC(2), NALLengthSize: 2,
+		}
+		avcc2Samples := make([][]byte, 16)
+		for i := range avcc2Samples {
+			nal := append([]byte{0x41}, bytes.Repeat([]byte{byte(i)}, 200)...)
+			if i%8 == 0 {
+				nal[0] = 0x65
+			}
+			avcc2Samples[i] = append(binary.BigEndian.AppendUint16(nil, uint16(len(nal))), nal...)
+		}
+		verifyCase(t, "H264_AVCC2_Seg1", h264AVCC2Cfg, avcc2Samples, []uint32{1, 9}, 1,
+			cmaf.FragmentBudget{MaxBoxBytes: cmaf.MaxBrowserBoxBytes, TargetBytes: 1024, TargetDurationMS: 8000})
+
+		// H.264 4-byte Annex-B (same size after rewrite -> in-place copy without fallback).
+		h264AnnexBCfg := cmaf.TrackConfig{
+			TrackID: 1, Codec: cmaf.CodecH264, Timescale: 90_000,
+			Width: 640, Height: 360, CodecConfig: sampleAVCC(4), NALLengthSize: 4,
+		}
+		annexBSamples := make([][]byte, 8)
+		for i := range annexBSamples {
+			nal := append([]byte{0x41}, bytes.Repeat([]byte{byte(i + 5)}, 128)...)
+			if i == 0 {
+				nal[0] = 0x65
+			}
+			annexBSamples[i] = append([]byte{0x00, 0x00, 0x00, 0x01}, nal...)
+		}
+		verifyCase(t, "H264_AnnexB4_InPlace", h264AnnexBCfg, annexBSamples, []uint32{1}, 0,
+			cmaf.DefaultFragmentBudget())
+
+		// AAC with 7-byte ADTS header (audio shrink fallback + CheckAudioSegmentAdmission).
+		aacCfg := cmaf.TrackConfig{
+			TrackID: 1, Codec: cmaf.CodecAAC, Timescale: 48_000,
+			SampleRate: 48_000, Channels: 2, CodecConfig: sampleAACASC(2, 3, 2),
+		}
+		adtsSamples := make([][]byte, 8)
+		rawAAC := make([]cmaf.Sample, 8)
+		for i := range adtsSamples {
+			payload := bytes.Repeat([]byte{byte(0x20 + i)}, 96)
+			frameLen := 7 + len(payload)
+			adts := []byte{
+				0xFF, 0xF1, 0x4C,
+				byte(0x80 | ((frameLen >> 11) & 0x03)),
+				byte((frameLen >> 3) & 0xFF),
+				byte(((frameLen & 0x07) << 5) | 0x1F),
+				0xFC,
+			}
+			adtsSamples[i] = append(adts, payload...)
+			rawAAC[i] = cmaf.Sample{Data: payload, Duration: 1024, IsSync: true}
+		}
+		mp4AAC, builtAAC := cmaftest.BuildSyntheticMP4Fixture(cmaftest.SyntheticMP4Spec{
+			MovieTimescale: 48_000,
+			MovieDuration:  8 * 1024,
+			Audios: []cmaftest.SyntheticMP4TrackSpec{{
+				ContainerTrackIndex: 0,
+				Config:              aacCfg,
+				STTS:                []cmaftest.MP4STTSEntry{{Count: 8, Delta: 1024}},
+				Samples:             adtsSamples,
+				ChunkStride:         4,
+			}},
+		})
+		idxAAC, err := cmaftest.UnmarshalBuiltIndex(builtAAC)
+		if err != nil {
+			t.Fatalf("AAC UnmarshalBuiltIndex: %v", err)
+		}
+		segAAC := cmaf.SegmentSpec{StartMS: 0, EndMS: 200}
+		wantAAC, err := cmaf.BuildSingleTrackMediaSegmentWithBudget(2, cmaf.SegmentTrack{
+			TrackID: 1, Codec: cmaf.CodecAAC, Timescale: 48_000, Samples: rawAAC,
+		}, cmaf.DefaultFragmentBudget())
+		if err != nil {
+			t.Fatalf("AAC ref BuildSingleTrackMediaSegmentWithBudget: %v", err)
+		}
+		gotAAC, err := idxAAC.BuildAudioMediaSegment(bytes.NewReader(mp4AAC), 0, 2, segAAC)
+		if err != nil {
+			t.Fatalf("AAC BuildAudioMediaSegment: %v", err)
+		}
+		if !bytes.Equal(gotAAC, wantAAC) {
+			t.Fatalf("AAC_ADTS byte mismatch: got %d want %d", len(gotAAC), len(wantAAC))
+		}
+		estA, okA := idxAAC.EstimateAudioSegmentBytes(0, segAAC)
+		useC, exc, _, admOK := idxAAC.CheckAudioSegmentAdmission(0, segAAC, estA)
+		if !okA || !admOK || !useC || exc {
+			t.Fatalf("CheckAudioSegmentAdmission(exact=%d) = (%v,%v,%v), want (true,false,true)", estA, useC, exc, admOK)
+		}
+	})
+}
+
+func BenchmarkStreamMP4DirectMdat(b *testing.B) {
+	sizes := make([]uint32, 96)
+	for i := range sizes {
+		sizes[i] = 32 << 10
+	}
+	vReader, idx := newVirtualMP4Fixture(b, sizes, 90_000, 3_750)
+	seg := idx.Segments(4_000)[0]
+	b.SetBytes(int64(len(sizes)) * (32 << 10))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, err := idx.BuildVideoMediaSegment(vReader, 1, seg); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkStreamMKVSingleReadCluster(b *testing.B) {
+	sizes := make([]int, 96)
+	for i := range sizes {
+		sizes[i] = 32 << 10
+	}
+	vReader, idx := newVirtualMKVFixture(b, sizes, 96, 256, 41)
+	seg := idx.Segments(4_000)[0]
+	b.SetBytes(int64(len(sizes)) * (32 << 10))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, err := idx.BuildVideoMediaSegment(vReader, 1, seg); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

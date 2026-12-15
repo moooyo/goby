@@ -528,6 +528,78 @@ func TestHelperPoolRunnerBatchRunnerShortBatchCap(t *testing.T) {
 	}
 }
 
+func TestBuildHelperPayloadSerializesDolbyVisionProfileAndCompatID(t *testing.T) {
+	vaapiHW := hwspec.HardwareMatrix{
+		Backend:    hwspec.BackendVAAPI,
+		DevicePath: "/dev/dri/renderD128",
+		Decode:     []hwspec.CodecCap{{Codec: "hevc", MaxBitDepth: 10, Chroma: []string{hwspec.Chroma420}}},
+		Encode:     []hwspec.CodecCap{{Codec: "hevc", MaxBitDepth: 10, Chroma: []string{hwspec.Chroma420}}},
+		Filters:    hwspec.FilterCap{ScaleVAAPI: true, VulkanLibplacebo: true},
+	}
+
+	// Profile 8.1 (DVProfile=8, DVBLCompatID=1) with PreserveHDR=true: must serialize
+	// both fields and keep hardware decode instead of forcing software decode.
+	req81 := SegmentRequest{
+		SessionID:      1,
+		AssetID:        501,
+		MediaRevision:  1,
+		ProfileHash:    "2160p-hevc-10bit",
+		Track:          "video",
+		SegmentIndex:   0,
+		GridDurationMS: 4000,
+		Mode:           ModeWindowCMAF,
+		WindowSpec: &hwspec.WindowTranscodeSpec{
+			Input:            "/media/dv81.mkv",
+			VideoStreamIndex: 0,
+			AudioStreamIndex: -1,
+			VideoCodec:       "hevc",
+			TargetBitDepth:   10,
+			SourceCodec:      "hevc",
+			SourceBitDepth:   10,
+			SourceChroma:     hwspec.Chroma420,
+			SourceHDR:        hwspec.HDRDolbyVision,
+			DVProfile:        8,
+			DVBLCompatID:     1,
+			PreserveHDR:      true,
+		},
+	}
+	payload81, _, _, err := BuildHelperPayload(req81, "job-dv81", "fd", "", vaapiHW)
+	if err != nil {
+		t.Fatalf("BuildHelperPayload(P8.1): %v", err)
+	}
+	if payload81.DVProfile != 8 || payload81.DVBLCompatID != 1 {
+		t.Fatalf("payload81 DV=(%d,%d), want (8,1)", payload81.DVProfile, payload81.DVBLCompatID)
+	}
+	if payload81.DecodeBackend != hwspec.BackendVAAPI {
+		t.Fatalf("P8.1 PreserveHDR DecodeBackend = %q, want %q", payload81.DecodeBackend, hwspec.BackendVAAPI)
+	}
+	raw, err := json.Marshal(payload81)
+	if err != nil {
+		t.Fatalf("json.Marshal(payload81): %v", err)
+	}
+	if !strings.Contains(string(raw), `"dv_profile":8`) || !strings.Contains(string(raw), `"dv_bl_compat_id":1`) {
+		t.Fatalf("expected dv_profile and dv_bl_compat_id in JSON payload, got: %s", string(raw))
+	}
+
+	// Profile 5 (DVProfile=5, DVBLCompatID=0): must serialize dv_profile=5 and force
+	// software decode + Vulkan libplacebo tone-mapping even when PreserveHDR=true.
+	req5 := req81
+	ws5 := *req81.WindowSpec
+	ws5.DVProfile = 5
+	ws5.DVBLCompatID = 0
+	req5.WindowSpec = &ws5
+	payload5, _, _, err := BuildHelperPayload(req5, "job-dv5", "fd", "", vaapiHW)
+	if err != nil {
+		t.Fatalf("BuildHelperPayload(P5): %v", err)
+	}
+	if payload5.DVProfile != 5 || payload5.DVBLCompatID != 0 {
+		t.Fatalf("payload5 DV=(%d,%d), want (5,0)", payload5.DVProfile, payload5.DVBLCompatID)
+	}
+	if payload5.DecodeBackend != hwspec.BackendSoftware {
+		t.Fatalf("P5 DecodeBackend = %q, want %q", payload5.DecodeBackend, hwspec.BackendSoftware)
+	}
+}
+
 func TestHelperInputPrefersLocalFDOverDemuxStream(t *testing.T) {
 	tmpPath := filepath.Join(t.TempDir(), "local.mkv")
 	if err := os.WriteFile(tmpPath, []byte("local-posix-bytes"), 0o644); err != nil {

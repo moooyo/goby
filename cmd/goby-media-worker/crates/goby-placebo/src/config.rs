@@ -254,7 +254,7 @@ impl OutputPoolKey {
     }
 }
 
-/// Per-frame render request passed into `PlGpuContext::render_avframe`.
+/// Per-frame render request passed into `render_frame_with_overlays`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RenderRequest {
     pub preset: PlaceboPreset,

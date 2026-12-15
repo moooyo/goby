@@ -43,7 +43,6 @@ name = "goby-libav"
 version = "0.1.0"
 dependencies = [
  "goby-helper-wire",
- "goby-mediaframe",
 ]
 
 [[package]]

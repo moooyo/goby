@@ -67,6 +67,7 @@ type VideoTrackMeta struct {
 	ColorSpace    string
 	ColorTransfer string
 	DVProfile     int
+	DVBLCompatID  int
 	Interlaced    bool
 }
 

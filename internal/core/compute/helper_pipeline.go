@@ -79,6 +79,8 @@ func BuildHelperPayload(
 			SourceBitDepth:   s.SourceBitDepth,
 			SourceChroma:     s.SourceChroma,
 			SourceHDR:        s.SourceHDR,
+			DVProfile:        s.DVProfile,
+			DVBLCompatID:     s.DVBLCompatID,
 			SourceInterlaced: s.SourceInterlaced,
 			PreserveHDR:      s.PreserveHDR,
 			TargetCodec:      s.VideoCodec,
@@ -109,6 +111,8 @@ func BuildHelperPayload(
 		payload.SourceCodec = s.SourceCodec
 		payload.SourceBitDepth = s.SourceBitDepth
 		payload.SourceHDR = s.SourceHDR
+		payload.DVProfile = s.DVProfile
+		payload.DVBLCompatID = s.DVBLCompatID
 		payload.SourceInterlaced = s.SourceInterlaced
 		payload.PreserveHDR = s.PreserveHDR
 		payload.DecodeBackend = sel.Decode

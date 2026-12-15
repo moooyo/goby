@@ -3,12 +3,12 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -128,15 +128,14 @@ func runNodeWarmHelperProcess() int {
 			if inFD != nil {
 				_, _ = io.Copy(io.Discard, inFD)
 			}
-			if strings.Contains(job.InputURL, "decline-fallback") {
+			if strings.Contains(job.InputURL, "decline-unsupported") {
 				closeFDs()
 				_ = conn.Send(helperwire.Message{
-					Op:         helperwire.OpErr,
-					ID:         msg.ID,
-					JobID:      job.JobID,
-					Code:       "unsupported",
-					Message:    "fallback requested",
-					FallbackOK: true,
+					Op:      helperwire.OpErr,
+					ID:      msg.ID,
+					JobID:   job.JobID,
+					Code:    "unsupported",
+					Message: "unsupported pipeline",
 				})
 				continue
 			}
@@ -154,36 +153,29 @@ func runNodeWarmHelperProcess() int {
 				continue
 			}
 			if outFD != nil {
-				if strings.EqualFold(job.OutputFraming, helperwire.FramingRawFMP4) {
-					_, _ = outFD.Write(initSeg)
-					for _, frag := range frags {
-						_, _ = outFD.Write(frag)
-					}
-				} else {
-					fw := mediaframe.NewWriter(outFD)
+				fw := mediaframe.NewWriter(outFD)
+				_ = fw.WriteFrame(mediaframe.Header{
+					Type:      mediaframe.TypeInit,
+					Flags:     mediaframe.FlagVideo,
+					SegIndex:  mediaframe.NoSegment,
+					PartIndex: mediaframe.NoPart,
+				}, initSeg)
+				for i, frag := range frags {
 					_ = fw.WriteFrame(mediaframe.Header{
-						Type:      mediaframe.TypeInit,
-						Flags:     mediaframe.FlagVideo,
-						SegIndex:  mediaframe.NoSegment,
-						PartIndex: mediaframe.NoPart,
-					}, initSeg)
-					for i, frag := range frags {
-						_ = fw.WriteFrame(mediaframe.Header{
-							Type:       mediaframe.TypePart,
-							Flags:      mediaframe.FlagVideo | mediaframe.FlagIDR | mediaframe.FlagFinalPart,
-							SegIndex:   uint32(job.StartSegment + i),
-							PartIndex:  0,
-							StartUS:    (job.StartMS + int64(i)*4000) * 1000,
-							DurationUS: 4_000_000,
-						}, frag)
-					}
-					_ = fw.WriteFrame(mediaframe.Header{
-						Type:      mediaframe.TypeEOS,
-						Flags:     mediaframe.FlagVideo | mediaframe.FlagFinalPart,
-						SegIndex:  mediaframe.NoSegment,
-						PartIndex: mediaframe.NoPart,
-					}, nil)
+						Type:       mediaframe.TypePart,
+						Flags:      mediaframe.FlagVideo | mediaframe.FlagIDR | mediaframe.FlagFinalPart,
+						SegIndex:   uint32(job.StartSegment + i),
+						PartIndex:  0,
+						StartUS:    (job.StartMS + int64(i)*4000) * 1000,
+						DurationUS: 4_000_000,
+					}, frag)
 				}
+				_ = fw.WriteFrame(mediaframe.Header{
+					Type:      mediaframe.TypeEOS,
+					Flags:     mediaframe.FlagVideo | mediaframe.FlagFinalPart,
+					SegIndex:  mediaframe.NoSegment,
+					PartIndex: mediaframe.NoPart,
+				}, nil)
 			}
 			closeFDs()
 			_ = conn.Send(helperwire.Message{
@@ -240,30 +232,7 @@ func buildSyntheticNodeCMAF(startBaseMS int64, fragCount int, fragDurMS int64) (
 	return initBytes, frags, nil
 }
 
-type mockProgressiveRunner struct {
-	calls atomic.Int32
-	fn    func(ctx context.Context, req compute.SegmentRequest, emitChunk func(segIndex int, chunk []byte, isFinal bool) error) error
-}
-
-func (m *mockProgressiveRunner) RunStreamFrames(ctx context.Context, req compute.SegmentRequest, emitPart func(segIndex int, hdr mediaframe.Header, payload []byte, isFinal bool) error) error {
-	emitChunk := func(segIndex int, chunk []byte, isFinal bool) error {
-		return emitPart(segIndex, mediaframe.Header{}, chunk, isFinal)
-	}
-	m.calls.Add(1)
-	if m.fn != nil {
-		return m.fn(ctx, req, emitChunk)
-	}
-	initSeg, frags, err := buildSyntheticNodeCMAF(0, 1, 4000)
-	if err != nil {
-		return err
-	}
-	if err := emitChunk(-1, initSeg, true); err != nil {
-		return err
-	}
-	return emitChunk(req.SegmentIndex, frags[0], true)
-}
-
-func TestSingleNodeWarmPoolWiringAndFallback(t *testing.T) {
+func TestSingleNodeWarmPoolWiringAndErrors(t *testing.T) {
 	tmpDir := t.TempDir()
 	logPath := filepath.Join(tmpDir, "node-helper.log")
 	cacheDir := filepath.Join(tmpDir, "gpu-cache")
@@ -357,19 +326,18 @@ func TestSingleNodeWarmPoolWiringAndFallback(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if stAfter == nil || stAfter.JobsServed < 1 || stAfter.FallbackJobs != 0 || stAfter.WarmReady != 1 {
-		t.Fatalf("expected JobsServed >= 1, FallbackJobs == 0, WarmReady == 1, got %+v", stAfter)
+	if stAfter == nil || stAfter.JobsServed < 1 || stAfter.WarmReady != 1 {
+		t.Fatalf("expected JobsServed >= 1, WarmReady == 1, got %+v", stAfter)
 	}
 
-	// Verify transparent fallback when helper declines with FallbackOK or pipeline is unsupported.
-	fb := &mockProgressiveRunner{}
+	// Verify helper OpErr returns JobError directly while keeping the helper warm.
 	pool := gpupool.New(gpupool.Config{
 		HelperBin:      os.Args[0],
 		HelperArgs:     []string{"-test.run=^TestNodeWarmHelperSubprocess$", "--"},
 		PoolSize:       1,
 		StartupTimeout: 5 * time.Second,
 		CancelTimeout:  time.Second,
-		CacheDir:       filepath.Join(tmpDir, "fb-cache"),
+		CacheDir:       filepath.Join(tmpDir, "err-cache"),
 		Hardware:       hw,
 	})
 	if err := pool.Start(ctx); err != nil {
@@ -377,9 +345,8 @@ func TestSingleNodeWarmPoolWiringAndFallback(t *testing.T) {
 	}
 	defer pool.Close(context.Background())
 
-	runner := &compute.HelperPoolRunner{Pool: pool, Fallback: fb, Hardware: hw}
-	var fbEmitted int
-	if err := runner.RunStreamFrames(ctx, compute.SegmentRequest{
+	runner := &compute.HelperPoolRunner{Pool: pool, Hardware: hw}
+	err = runner.RunStreamFrames(ctx, compute.SegmentRequest{
 		SessionID:       202,
 		AssetID:         77,
 		MediaRevision:   1,
@@ -390,7 +357,7 @@ func TestSingleNodeWarmPoolWiringAndFallback(t *testing.T) {
 		TotalDurationMS: 4000,
 		Mode:            compute.ModeWindowCMAF,
 		WindowSpec: &hwspec.WindowTranscodeSpec{
-			Input:            "/media/decline-fallback.mkv",
+			Input:            "/media/decline-unsupported.mkv",
 			VideoStreamIndex: 0,
 			AudioStreamIndex: -1,
 			VideoCodec:       "h264",
@@ -398,13 +365,14 @@ func TestSingleNodeWarmPoolWiringAndFallback(t *testing.T) {
 			GridDurationMS:   4000,
 		},
 	}, func(_ int, _ mediaframe.Header, _ []byte, _ bool) error {
-		fbEmitted++
 		return nil
-	}); err != nil {
-		t.Fatalf("fallback on helper FallbackOK failed: %v", err)
+	})
+	var jobErr gpupool.JobError
+	if !errors.As(err, &jobErr) || jobErr.Code != "unsupported" {
+		t.Fatalf("expected JobError{Code: unsupported}, got %v", err)
 	}
-	if fb.calls.Load() != 1 || fbEmitted < 2 {
-		t.Fatalf("expected fallback runner invoked once with init+seg, got calls=%d emitted=%d", fb.calls.Load(), fbEmitted)
+	if st := pool.Stats(); st.WarmReady != 1 || st.Respawns != 0 {
+		t.Fatalf("expected warm helper retained after OpErr, got %+v", st)
 	}
 
 	// Verify single-node boots cleanly even when explicit helper binary is absent.
