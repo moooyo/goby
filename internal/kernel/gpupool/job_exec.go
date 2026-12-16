@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -296,19 +297,28 @@ func (p *Pool) runJobWithFDs(
 
 	stateful := kind == helperwire.JobKindTranscode
 	lease := slotLease{lane: lane, stateful: stateful}
-	streamKey := extractStreamKeyFromSpec(spec)
+	_, streamKey := extractJobMetaFromSpec(spec)
 
-	h, err := p.acquireHelper(ctx, lease, streamKey)
-	if err != nil {
-		return nil, err
-	}
-
-	// Guard against helpers that exited while sitting idle in the pool.
-	select {
-	case <-h.waitDone:
-		p.retireHelperAndRespawn(h, lease, "")
-		return nil, fmt.Errorf("%w: idle helper exited unexpectedly", ErrHelperUnavailable)
-	default:
+	var h *warmHelper
+	maxDeadRetries := max(2, p.cfg.PoolSize+1)
+	deadSeen := 0
+	for {
+		acquired, err := p.acquireHelper(ctx, lease, streamKey)
+		if err != nil {
+			return nil, err
+		}
+		if !acquired.isDead() {
+			if deadSeen > 0 {
+				p.ensureMinWarmRespawn()
+			}
+			h = acquired
+			break
+		}
+		p.retireDeadHelperForReplacement(acquired, lease)
+		deadSeen++
+		if deadSeen > maxDeadRetries {
+			return nil, fmt.Errorf("%w: idle helper exited unexpectedly", ErrHelperUnavailable)
+		}
 	}
 
 	res, _, _, err := p.execOnHelper(
@@ -363,7 +373,7 @@ func (p *Pool) execOnHelper(
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	streamKey := extractStreamKeyFromSpec(spec)
+	jobID, streamKey := extractJobMetaFromSpec(spec)
 	specJSON, err := marshalJobSpec(spec)
 	if err != nil {
 		nr := p.finishHelperJob(h, lease, streamKey, false, keepCheckedOut)
@@ -447,12 +457,17 @@ func (p *Pool) execOnHelper(
 	}
 	defer h.unregisterJob(seq)
 
+	if jobID == "" {
+		jobID = strconv.FormatUint(seq, 10)
+	}
 	runMsg := helperwire.Message{
-		Op:   helperwire.OpRun,
-		ID:   seq,
-		Kind: kind,
-		FDs:  jp.fdRoles,
-		Spec: specJSON,
+		Op:        helperwire.OpRun,
+		ID:        seq,
+		Kind:      kind,
+		JobID:     jobID,
+		StreamKey: streamKey,
+		FDs:       jp.fdRoles,
+		Spec:      specJSON,
 	}
 	if useSlabIn {
 		runMsg.SlabInOffset = slabSlot.inOffset
@@ -1131,14 +1146,111 @@ func drainCtrlDoneNonBlocking(msgs <-chan helperReadResult, seq uint64, doneMsg 
 	}
 }
 
-func extractStreamKeyFromSpec(spec any) string {
+// extractJobMetaFromSpec extracts (jobID, streamKey) from any typed helperwire
+// spec (or test map) with zero reflection and zero JSON re-parsing so Go can
+// populate the outer helperwire.Message envelope on every OpRun frame.
+func extractJobMetaFromSpec(spec any) (jobID, streamKey string) {
 	switch v := spec.(type) {
 	case helperwire.JobStartPayload:
-		return strings.TrimSpace(v.StreamKey)
+		return strings.TrimSpace(v.JobID), strings.TrimSpace(v.StreamKey)
 	case *helperwire.JobStartPayload:
 		if v != nil {
-			return strings.TrimSpace(v.StreamKey)
+			return strings.TrimSpace(v.JobID), strings.TrimSpace(v.StreamKey)
 		}
+	case helperwire.ProbeSpec:
+		return strings.TrimSpace(v.JobID), ""
+	case *helperwire.ProbeSpec:
+		if v != nil {
+			return strings.TrimSpace(v.JobID), ""
+		}
+	case helperwire.ExtractSubsSpec:
+		return strings.TrimSpace(v.JobID), ""
+	case *helperwire.ExtractSubsSpec:
+		if v != nil {
+			return strings.TrimSpace(v.JobID), ""
+		}
+	case helperwire.BuildBIFSpec:
+		return strings.TrimSpace(v.JobID), ""
+	case *helperwire.BuildBIFSpec:
+		if v != nil {
+			return strings.TrimSpace(v.JobID), ""
+		}
+	case helperwire.DetectMarkersSpec:
+		return strings.TrimSpace(v.JobID), ""
+	case *helperwire.DetectMarkersSpec:
+		if v != nil {
+			return strings.TrimSpace(v.JobID), ""
+		}
+	case helperwire.AnalyzeVideoSpec:
+		return strings.TrimSpace(v.JobID), ""
+	case *helperwire.AnalyzeVideoSpec:
+		if v != nil {
+			return strings.TrimSpace(v.JobID), ""
+		}
+	case helperwire.ResizeImageSpec:
+		return strings.TrimSpace(v.JobID), ""
+	case *helperwire.ResizeImageSpec:
+		if v != nil {
+			return strings.TrimSpace(v.JobID), ""
+		}
+	case helperwire.SubsetFontSpec:
+		return strings.TrimSpace(v.JobID), ""
+	case *helperwire.SubsetFontSpec:
+		if v != nil {
+			return strings.TrimSpace(v.JobID), ""
+		}
+	case helperwire.ScanFontNamesSpec:
+		return strings.TrimSpace(v.JobID), ""
+	case *helperwire.ScanFontNamesSpec:
+		if v != nil {
+			return strings.TrimSpace(v.JobID), ""
+		}
+	case helperwire.BuildIndexSpec:
+		return strings.TrimSpace(v.JobID), ""
+	case *helperwire.BuildIndexSpec:
+		if v != nil {
+			return strings.TrimSpace(v.JobID), ""
+		}
+	case helperwire.RemuxInitSpec:
+		return strings.TrimSpace(v.JobID), ""
+	case *helperwire.RemuxInitSpec:
+		if v != nil {
+			return strings.TrimSpace(v.JobID), ""
+		}
+	case helperwire.RemuxSegmentSpec:
+		return strings.TrimSpace(v.JobID), ""
+	case *helperwire.RemuxSegmentSpec:
+		if v != nil {
+			return strings.TrimSpace(v.JobID), ""
+		}
+	case helperwire.RemuxRawAudioSpec:
+		return strings.TrimSpace(v.JobID), ""
+	case *helperwire.RemuxRawAudioSpec:
+		if v != nil {
+			return strings.TrimSpace(v.JobID), ""
+		}
+	case helperwire.ExtractTextSubsSpec:
+		return strings.TrimSpace(v.JobID), ""
+	case *helperwire.ExtractTextSubsSpec:
+		if v != nil {
+			return strings.TrimSpace(v.JobID), ""
+		}
+	case helperwire.ExtractPGSWindowSpec:
+		return strings.TrimSpace(v.JobID), ""
+	case *helperwire.ExtractPGSWindowSpec:
+		if v != nil {
+			return strings.TrimSpace(v.JobID), ""
+		}
+	case map[string]any:
+		if s, ok := v["job_id"].(string); ok {
+			jobID = strings.TrimSpace(s)
+		}
+		if s, ok := v["stream_key"].(string); ok {
+			streamKey = strings.TrimSpace(s)
+		}
+	case map[string]string:
+		jobID = strings.TrimSpace(v["job_id"])
+		streamKey = strings.TrimSpace(v["stream_key"])
 	}
-	return ""
+	return jobID, streamKey
 }

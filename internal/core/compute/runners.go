@@ -318,7 +318,6 @@ func boundSoftwareBatch(p *helperwire.JobStartPayload, batch int) {
 var (
 	_ BackendRunner              = (*HelperPoolRunner)(nil)
 	_ ArenaBackendRunner         = (*HelperPoolRunner)(nil)
-	_ PinnedArenaBackendRunner   = (*HelperPoolRunner)(nil)
 	_ SeekableArenaBackendRunner = (*HelperPoolRunner)(nil)
 	_ BatchRunner                = (*HelperPoolRunner)(nil)
 )
@@ -365,24 +364,11 @@ func (r *HelperPoolRunner) RunStreamFrames(ctx context.Context, rawReq SegmentRe
 // file elsewhere) passed via SCM_RIGHTS so emitted media parts bypass Go heap
 // copies completely. Helpers emitting inline frames remain fully supported.
 func (r *HelperPoolRunner) RunStreamArenaFrames(ctx context.Context, rawReq SegmentRequest, emitPart func(segIndex int, part StreamPart, isFinal bool) error) error {
-	retained, err := r.RunStreamWithHandle(ctx, rawReq, nil, emitPart)
+	retained, err := r.RunSeekableStreamWithHandle(ctx, rawReq, nil, nil, emitPart)
 	if retained != nil {
 		retained.Release()
 	}
 	return err
-}
-
-// RunStreamWithHandle executes one local Rust worker transcode stream on the
-// explicitly supplied *gpupool.Handle (or checks out a warm handle when nil or
-// mismatched/dead) and returns the still-checked-out handle when alive so
-// Scheduler can pin the exact warm worker across same-session seeks.
-func (r *HelperPoolRunner) RunStreamWithHandle(
-	ctx context.Context,
-	rawReq SegmentRequest,
-	handle *gpupool.Handle,
-	emitPart func(segIndex int, part StreamPart, isFinal bool) error,
-) (*gpupool.Handle, error) {
-	return r.RunSeekableStreamWithHandle(ctx, rawReq, handle, nil, emitPart)
 }
 
 // RunSeekableStreamWithHandle executes one local Rust worker transcode stream
@@ -657,6 +643,10 @@ func (c *helperLiveSeekController) SendSeek(spec helperwire.SeekSpec) error {
 	prevMax := c.maxSegs
 	prevArena := c.arenas[epoch]
 	if newArena != nil {
+		// Pin an extra reference across c.handle.SendSeek so a concurrent c.close()
+		// cannot close arenaOSFile while SCM_RIGHTS is inspecting its FD.
+		newArena.Acquire()
+		defer func() { _ = newArena.Release() }()
 		c.arenas[epoch] = newArena
 	}
 	c.activeEpoch = epoch

@@ -412,6 +412,28 @@ impl JobResult {
     }
 }
 
+/// Resolves `(job_id, stream_key)` for `IncomingMessage::Run`, preferring the
+/// outer control-envelope fields populated by the Go host so production jobs
+/// never pay a second JSON parse on `spec`. Falls back to `extract_spec_meta`
+/// only when both outer fields are absent (legacy fixtures/tests).
+pub(crate) fn resolve_run_meta(
+    env_job_id: Option<String>,
+    env_stream_key: Option<String>,
+    spec: Option<&RawValue>,
+) -> (String, String) {
+    if env_job_id.is_some() || env_stream_key.is_some() {
+        return (
+            env_job_id
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default(),
+            env_stream_key
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default(),
+        );
+    }
+    extract_spec_meta(spec)
+}
+
 /// Extracts `(job_id, stream_key)` from a raw JSON spec without building a
 /// `serde_json::Value` DOM tree.
 pub(crate) fn extract_spec_meta(spec: Option<&RawValue>) -> (String, String) {
@@ -816,13 +838,15 @@ mod tests {
         }
 
         let run: IncomingMessage = serde_json::from_slice(
-            br#"{"op":"run","id":3,"kind":"transcode","fds":["in","out"],"slab_in_offset":1024,"slab_in_len":512,"slab_out_offset":2048,"slab_out_cap":4096,"spec":{"job_id":"j1","stream_key":"s1","mode":"window_cmaf","video_stream_index":0,"audio_stream_index":-1,"burn_subtitle_fonts_dir":"/tmp/fonts","dv_profile":8,"dv_bl_compat_id":1}}"#,
+            br#"{"op":"run","id":3,"kind":"transcode","job_id":"j1","stream_key":"s1","fds":["in","out"],"slab_in_offset":1024,"slab_in_len":512,"slab_out_offset":2048,"slab_out_cap":4096,"spec":{"job_id":"j1","stream_key":"s1","mode":"window_cmaf","video_stream_index":0,"audio_stream_index":-1,"burn_subtitle_fonts_dir":"/tmp/fonts","dv_profile":8,"dv_bl_compat_id":1}}"#,
         )
         .unwrap();
         match run {
             IncomingMessage::Run {
                 id,
                 kind,
+                job_id,
+                stream_key,
                 fds,
                 slab_in_offset,
                 slab_in_len,
@@ -832,10 +856,12 @@ mod tests {
             } => {
                 assert_eq!(id, 3);
                 assert_eq!(kind, "transcode");
+                assert_eq!(job_id.as_deref(), Some("j1"));
+                assert_eq!(stream_key.as_deref(), Some("s1"));
                 assert_eq!(fds, vec!["in", "out"]);
                 assert_eq!((slab_in_offset, slab_in_len, slab_out_offset, slab_out_cap), (1024, 512, 2048, 4096));
                 assert_eq!(
-                    extract_spec_meta(spec.as_deref()),
+                    resolve_run_meta(job_id, stream_key, spec.as_deref()),
                     ("j1".to_string(), "s1".to_string())
                 );
                 let job = parse_transcode_spec(spec.as_deref()).unwrap();
@@ -1034,5 +1060,71 @@ mod tests {
         assert!(vtrack_json.get("pixel_aspect").is_none());
         assert!(vtrack_json.get("color_info").is_none());
         assert!(vtrack_json.get("codec_config_b64").is_none());
+    }
+
+    #[test]
+    fn resolve_run_meta_uses_outer_envelope_without_parsing_inner_spec() {
+        // When outer job_id or stream_key is present, inner spec is NOT parsed at all
+        // (even if spec holds different values or a non-object JSON payload).
+        let run: IncomingMessage = serde_json::from_slice(
+            br#"{"op":"run","id":11,"kind":"remux_segment","job_id":" env-job ","stream_key":" env-stream ","spec":{"job_id":"inner-job","stream_key":"inner-stream"}}"#,
+        )
+        .unwrap();
+        match run {
+            IncomingMessage::Run {
+                job_id,
+                stream_key,
+                spec,
+                ..
+            } => {
+                assert_eq!(
+                    resolve_run_meta(job_id, stream_key, spec.as_deref()),
+                    ("env-job".to_string(), "env-stream".to_string())
+                );
+            }
+            other => panic!("unexpected: {:?}", other),
+        }
+
+        // Stateless jobs set only outer job_id (no stream_key) and still bypass spec parsing.
+        let stateless: IncomingMessage = serde_json::from_slice(
+            br#"{"op":"run","id":12,"kind":"probe","job_id":"probe-42","spec":{"job_id":"ignored","stream_key":"must-not-parse"}}"#,
+        )
+        .unwrap();
+        match stateless {
+            IncomingMessage::Run {
+                job_id,
+                stream_key,
+                spec,
+                ..
+            } => {
+                assert_eq!(
+                    resolve_run_meta(job_id, stream_key, spec.as_deref()),
+                    ("probe-42".to_string(), String::new())
+                );
+            }
+            other => panic!("unexpected: {:?}", other),
+        }
+
+        // Legacy fixtures omitting both outer fields still fall back to extract_spec_meta.
+        let legacy: IncomingMessage = serde_json::from_slice(
+            br#"{"op":"run","id":13,"kind":"transcode","spec":{"job_id":"legacy-j","stream_key":"legacy-s"}}"#,
+        )
+        .unwrap();
+        match legacy {
+            IncomingMessage::Run {
+                job_id,
+                stream_key,
+                spec,
+                ..
+            } => {
+                assert!(job_id.is_none());
+                assert!(stream_key.is_none());
+                assert_eq!(
+                    resolve_run_meta(job_id, stream_key, spec.as_deref()),
+                    ("legacy-j".to_string(), "legacy-s".to_string())
+                );
+            }
+            other => panic!("unexpected: {:?}", other),
+        }
     }
 }

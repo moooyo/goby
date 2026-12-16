@@ -67,6 +67,7 @@
     { "go": "SlabOutCap", "json": "slab_out_cap", "go_type": "int", "omit_empty": true },
     { "go": "SlabOutLen", "json": "slab_out_len", "go_type": "int", "omit_empty": true },
     { "go": "JobID", "json": "job_id", "go_type": "string", "omit_empty": true },
+    { "go": "StreamKey", "json": "stream_key", "go_type": "string", "omit_empty": true },
     { "go": "Canceled", "json": "canceled", "go_type": "bool", "omit_empty": true },
     { "go": "EncodeMS", "json": "encode_ms", "go_type": "int64", "omit_empty": true },
     { "go": "Frames", "json": "frames", "go_type": "int64", "omit_empty": true },
