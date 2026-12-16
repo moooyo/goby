@@ -1,5 +1,7 @@
 use std::ffi::c_int;
+use std::fs::File;
 use std::io::{self, Write};
+use std::ops::Range;
 use std::ptr;
 use std::sync::Arc;
 
@@ -9,7 +11,7 @@ use goby_helper_wire::{parse_raw_spec, CancelState, JobInput, JobOutput, JobResu
 pub use goby_helper_wire::BuildBifSpec;
 use goby_libav::{
     av_err_eagain, av_err_eof, av_err_string, ffi, rational, AvCodecCtx, AvFrame, AvPacket,
-    OpenInput, SwsScaler,
+    OpenInput, SlabSlice, SwsScaler,
 };
 
 use crate::analyze_video::KeyframeVideoDecoder;
@@ -35,6 +37,11 @@ const MAX_ALLOWED_FRAMES: i32 = 10_000;
 const MAX_SINGLE_FRAME_BYTES: usize = 512 * 1024;
 const MAX_ARCHIVE_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) const MAX_PACKETS_PER_SEEK: usize = 2048;
+
+/// Minimum target thumbnail count required before partitioning seek-based BIF
+/// generation across parallel worker threads.
+pub(crate) const PARALLEL_BIF_MIN_FRAMES: usize = 16;
+const PARALLEL_BIF_MAX_WORKERS: usize = 4;
 
 /// Matches FFmpeg's `#define FF_QP2LAMBDA 118` (not included in bindgen allowlist).
 const QP2LAMBDA: c_int = 118;
@@ -63,8 +70,259 @@ pub(crate) fn normalize_bif_params(interval_ms: i64, width: i32, max_frames: i32
     (eff_interval, eff_width, eff_max)
 }
 
+/// Computes how many concurrent worker threads to use for seek-based BIF
+/// thumbnail extraction (`1` means single-threaded fallback).
+pub(crate) fn parallel_bif_worker_count(num_targets: usize, avail_parallelism: usize) -> usize {
+    if num_targets < PARALLEL_BIF_MIN_FRAMES || avail_parallelism <= 1 {
+        return 1;
+    }
+    let max_by_work = (num_targets / 4).max(1);
+    avail_parallelism
+        .min(PARALLEL_BIF_MAX_WORKERS)
+        .min(max_by_work)
+        .max(1)
+}
+
+/// Partitions `0..total` into `parts` balanced contiguous ranges covering every
+/// index deterministically without gaps or overlaps.
+pub(crate) fn partition_ranges(total: usize, parts: usize) -> Vec<Range<usize>> {
+    if total == 0 {
+        return Vec::new();
+    }
+    let k = parts.max(1).min(total);
+    let base = total / k;
+    let rem = total % k;
+    let mut out = Vec::with_capacity(k);
+    let mut start = 0usize;
+    for i in 0..k {
+        let len = base + usize::from(i < rem);
+        let end = start + len;
+        out.push(start..end);
+        start = end;
+    }
+    out
+}
+
+fn reopen_file_readonly(file: &File) -> io::Result<File> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        // Open an independent kernel open-file description on Linux when possible.
+        let proc_path = format!("/proc/self/fd/{}", file.as_raw_fd());
+        if let Ok(f) = File::open(&proc_path) {
+            return Ok(f);
+        }
+    }
+    // Safe fallback: goby-libav's FileSeekableAvioOpaque exclusively uses pread
+    // (`FileExt::read_at`) with its own AtomicU64 cursor, never the shared kernel offset.
+    file.try_clone()
+}
+
+/// Reopenable local seekable input descriptor used to spawn independent
+/// demuxer/decoder instances across parallel BIF worker threads.
+pub(crate) enum ReopenableInput {
+    File { file: File, format: String },
+    Slab { slab: SlabSlice, format: String },
+    LocalPath { url: String, format: String },
+}
+
+impl ReopenableInput {
+    pub(crate) fn open_input(&self) -> io::Result<OpenInput<'_>> {
+        match self {
+            ReopenableInput::File { file, format } => {
+                let cloned = reopen_file_readonly(file)?;
+                Ok(OpenInput::new("", format.as_str(), Some(cloned)))
+            }
+            ReopenableInput::Slab { slab, format } => Ok(OpenInput {
+                url: "",
+                format: format.as_str(),
+                file: None,
+                slab: Some(slab.clone()),
+            }),
+            ReopenableInput::LocalPath { url, format } => {
+                Ok(OpenInput::new(url.as_str(), format.as_str(), None))
+            }
+        }
+    }
+}
+
+/// Captures a reopenable handle for local seekable inputs before `in_source` is
+/// consumed by the primary `KeyframeVideoDecoder`. Returns `None` for pipes,
+/// sockets, remote HTTP(S) URLs, or empty inputs so callers fall back cleanly
+/// to single-threaded mode.
+pub(crate) fn clone_reopenable_input(
+    url: &str,
+    format: &str,
+    in_source: Option<&JobInput>,
+) -> Option<ReopenableInput> {
+    match in_source {
+        Some(JobInput::File(file)) => {
+            let is_regular = file.metadata().map(|m| m.is_file()).unwrap_or(false);
+            if !is_regular {
+                return None;
+            }
+            reopen_file_readonly(file)
+                .ok()
+                .map(|f| ReopenableInput::File {
+                    file: f,
+                    format: format.to_string(),
+                })
+        }
+        Some(JobInput::Slab(slab)) => Some(ReopenableInput::Slab {
+            slab: slab.clone(),
+            format: format.to_string(),
+        }),
+        None => {
+            if url.is_empty() || url.starts_with("http://") || url.starts_with("https://") {
+                return None;
+            }
+            Some(ReopenableInput::LocalPath {
+                url: url.to_string(),
+                format: format.to_string(),
+            })
+        }
+    }
+}
+
+/// Contiguous staging buffer of JPEG thumbnail payloads and per-frame byte lengths,
+/// avoiding per-frame `Vec<u8>` heap allocations during BIF extraction.
+#[derive(Default)]
+pub(crate) struct BifFrameBuffer {
+    data: Vec<u8>,
+    lengths: Vec<u32>,
+}
+
+impl BifFrameBuffer {
+    pub(crate) fn with_capacity(frame_cap: usize, bytes_cap: usize) -> Self {
+        Self {
+            data: Vec::with_capacity(bytes_cap),
+            lengths: Vec::with_capacity(frame_cap),
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.lengths.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn total_bytes(&self) -> usize {
+        self.data.len()
+    }
+
+    pub(crate) fn data(&self) -> &[u8] {
+        &self.data
+    }
+
+    pub(crate) fn lengths(&self) -> &[u32] {
+        &self.lengths
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_frame(&mut self, bytes: &[u8]) {
+        self.data.extend_from_slice(bytes);
+        self.lengths.push(bytes.len() as u32);
+    }
+
+    /// Appends frames from `other` in order while honoring `max_frames` and
+    /// `max_bytes`. Returns `true` if `max_bytes` was hit.
+    pub(crate) fn append_capped(
+        &mut self,
+        other: &BifFrameBuffer,
+        max_frames: usize,
+        max_bytes: usize,
+    ) -> bool {
+        let mut copy_bytes = 0usize;
+        let mut copy_frames = 0usize;
+        let mut byte_capped = false;
+        let avail_frames = max_frames.saturating_sub(self.lengths.len());
+        let avail_bytes = max_bytes.saturating_sub(self.data.len());
+
+        for &len_u32 in other.lengths.iter().take(avail_frames) {
+            let len = len_u32 as usize;
+            if copy_bytes.saturating_add(len) > avail_bytes {
+                byte_capped = true;
+                break;
+            }
+            copy_bytes += len;
+            copy_frames += 1;
+        }
+
+        if copy_frames > 0 {
+            self.data.extend_from_slice(&other.data[..copy_bytes]);
+            self.lengths.extend_from_slice(&other.lengths[..copy_frames]);
+        }
+        byte_capped
+    }
+}
+
+/// Encodes contiguous JPEG thumbnail payloads (`data`, `lengths`) into a single
+/// flat pre-sized Roku BIF v0 staging buffer and writes it in one `write_all`.
+pub(crate) fn encode_bif_v0_flat<W: Write>(
+    w: &mut W,
+    interval_ms: u32,
+    data: &[u8],
+    lengths: &[u32],
+) -> io::Result<()> {
+    let eff_interval = if interval_ms == 0 { 1000 } else { interval_ms };
+    let index_bytes = (lengths.len() as u64 + 1) * (BIF_INDEX_ENTRY_SIZE as u64);
+    let mut cur_offset = (BIF_HEADER_SIZE as u64) + index_bytes;
+    let mut sum_payload: u64 = 0;
+
+    for &len in lengths {
+        if cur_offset > (u32::MAX as u64) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "bif archive offset exceeds uint32",
+            ));
+        }
+        let len_u64 = len as u64;
+        sum_payload = sum_payload
+            .checked_add(len_u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "bif size overflow"))?;
+        let next = cur_offset
+            .checked_add(len_u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "bif size overflow"))?;
+        if next > (u32::MAX as u64) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "bif total size exceeds uint32",
+            ));
+        }
+        cur_offset = next;
+    }
+    if sum_payload != data.len() as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "bif flat payload length mismatch",
+        ));
+    }
+
+    let total_size = cur_offset as usize;
+    let mut out = Vec::with_capacity(total_size);
+
+    let mut hdr = [0u8; BIF_HEADER_SIZE];
+    hdr[0..8].copy_from_slice(&BIF_MAGIC);
+    hdr[8..12].copy_from_slice(&0u32.to_le_bytes());
+    hdr[12..16].copy_from_slice(&(lengths.len() as u32).to_le_bytes());
+    hdr[16..20].copy_from_slice(&eff_interval.to_le_bytes());
+    out.extend_from_slice(&hdr);
+
+    let mut off = ((BIF_HEADER_SIZE as u64) + index_bytes) as u32;
+    for (i, &len) in lengths.iter().enumerate() {
+        out.extend_from_slice(&(i as u32).to_le_bytes());
+        out.extend_from_slice(&off.to_le_bytes());
+        off += len;
+    }
+    out.extend_from_slice(&BIF_SENTINEL_TIMESTAMP.to_le_bytes());
+    out.extend_from_slice(&off.to_le_bytes());
+    out.extend_from_slice(data);
+
+    w.write_all(&out)
+}
+
 /// Encodes JPEG thumbnail frames into a spec-compliant Roku BIF v0 binary archive
-/// matching `internal/kernel/bif/bif.go` byte-for-byte.
+/// matching `internal/kernel/bif/bif.go` byte-for-byte via a single flat pre-sized
+/// staging buffer.
 pub fn encode_bif_v0<W: Write>(
     w: &mut W,
     interval_ms: u32,
@@ -73,7 +331,6 @@ pub fn encode_bif_v0<W: Write>(
     let eff_interval = if interval_ms == 0 { 1000 } else { interval_ms };
     let index_bytes = (frames.len() as u64 + 1) * (BIF_INDEX_ENTRY_SIZE as u64);
     let mut cur_offset = (BIF_HEADER_SIZE as u64) + index_bytes;
-    let mut offsets = Vec::with_capacity(frames.len() + 1);
 
     for frame in frames {
         if cur_offset > (u32::MAX as u64) {
@@ -82,7 +339,6 @@ pub fn encode_bif_v0<W: Write>(
                 "bif archive offset exceeds uint32",
             ));
         }
-        offsets.push(cur_offset as u32);
         let next = cur_offset
             .checked_add(frame.len() as u64)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "bif size overflow"))?;
@@ -94,30 +350,32 @@ pub fn encode_bif_v0<W: Write>(
         }
         cur_offset = next;
     }
-    offsets.push(cur_offset as u32);
+
+    let mut out = Vec::with_capacity(cur_offset as usize);
 
     let mut hdr = [0u8; BIF_HEADER_SIZE];
     hdr[0..8].copy_from_slice(&BIF_MAGIC);
     hdr[8..12].copy_from_slice(&0u32.to_le_bytes());
     hdr[12..16].copy_from_slice(&(frames.len() as u32).to_le_bytes());
     hdr[16..20].copy_from_slice(&eff_interval.to_le_bytes());
-    w.write_all(&hdr)?;
+    out.extend_from_slice(&hdr);
 
-    let mut idx_buf = Vec::with_capacity(index_bytes as usize);
-    for (i, &off) in offsets.iter().take(frames.len()).enumerate() {
-        idx_buf.extend_from_slice(&(i as u32).to_le_bytes());
-        idx_buf.extend_from_slice(&off.to_le_bytes());
+    let mut off = ((BIF_HEADER_SIZE as u64) + index_bytes) as u32;
+    for (i, frame) in frames.iter().enumerate() {
+        out.extend_from_slice(&(i as u32).to_le_bytes());
+        out.extend_from_slice(&off.to_le_bytes());
+        off += frame.len() as u32;
     }
-    idx_buf.extend_from_slice(&BIF_SENTINEL_TIMESTAMP.to_le_bytes());
-    idx_buf.extend_from_slice(&offsets[frames.len()].to_le_bytes());
-    w.write_all(&idx_buf)?;
+    out.extend_from_slice(&BIF_SENTINEL_TIMESTAMP.to_le_bytes());
+    out.extend_from_slice(&off.to_le_bytes());
 
     for frame in frames {
         if !frame.is_empty() {
-            w.write_all(frame)?;
+            out.extend_from_slice(frame);
         }
     }
-    Ok(())
+
+    w.write_all(&out)
 }
 
 fn compute_thumbnail_height(src_w: i32, src_h: i32, sar: ffi::AVRational, target_w: i32) -> i32 {
@@ -244,7 +502,7 @@ impl ThumbnailPipeline {
         })
     }
 
-    fn encode_frame(&mut self, decoded: *mut ffi::AVFrame) -> Option<Vec<u8>> {
+    fn encode_frame_into(&mut self, decoded: *mut ffi::AVFrame, out: &mut Vec<u8>) -> Option<usize> {
         let pts = self.next_pts;
         self.next_pts += 1;
 
@@ -280,7 +538,8 @@ impl ThumbnailPipeline {
             return None;
         }
 
-        let mut jpeg_out: Option<Vec<u8>> = None;
+        let start_len = out.len();
+        let mut wrote = false;
         loop {
             self.enc_pkt.unref();
             let recv_err = unsafe {
@@ -295,43 +554,62 @@ impl ThumbnailPipeline {
             };
             if !data_ptr.is_null() && size > 0 && (size as usize) <= MAX_SINGLE_FRAME_BYTES {
                 let slice = unsafe { std::slice::from_raw_parts(data_ptr, size as usize) };
-                jpeg_out = Some(slice.to_vec());
+                out.truncate(start_len);
+                out.extend_from_slice(slice);
+                wrote = true;
             }
             self.enc_pkt.unref();
         }
-        jpeg_out
+        if wrote {
+            Some(out.len() - start_len)
+        } else {
+            out.truncate(start_len);
+            None
+        }
     }
 }
 
 /// Shared MJPEG thumbnail collector used by both standalone `build_bif` and
-/// single-pass `analyze_video`.
+/// single-pass `analyze_video`, backed by a contiguous `BifFrameBuffer`.
 pub(crate) struct BifCollector {
     width: i32,
     max_frames: usize,
     pipeline: Option<ThumbnailPipeline>,
-    frames: Vec<Vec<u8>>,
-    total_bytes: usize,
+    buf: BifFrameBuffer,
     capped: bool,
 }
 
 impl BifCollector {
     pub(crate) fn new(width: i32, max_frames: usize) -> Self {
+        let cap_frames = max_frames.min(1024);
+        let cap_bytes = cap_frames.min(64).saturating_mul(8 * 1024);
         Self {
             width,
             max_frames,
             pipeline: None,
-            frames: Vec::new(),
-            total_bytes: 0,
+            buf: BifFrameBuffer::with_capacity(cap_frames, cap_bytes),
             capped: false,
         }
     }
 
     pub(crate) fn is_full(&self) -> bool {
-        self.capped || self.frames.len() >= self.max_frames
+        self.capped || self.buf.len() >= self.max_frames
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.frames.len()
+        self.buf.len()
+    }
+
+    pub(crate) fn remaining_frames(&self) -> usize {
+        if self.capped {
+            0
+        } else {
+            self.max_frames.saturating_sub(self.buf.len())
+        }
+    }
+
+    pub(crate) fn width(&self) -> i32 {
+        self.width
     }
 
     pub(crate) fn push_decoded_frame(
@@ -346,54 +624,191 @@ impl BifCollector {
             self.pipeline = Some(ThumbnailPipeline::init(frame, in_vstream, self.width)?);
         }
         if let Some(ref mut pipe) = self.pipeline {
-            if let Some(jpeg) = pipe.encode_frame(frame) {
-                if self.total_bytes.saturating_add(jpeg.len()) > MAX_ARCHIVE_BYTES {
+            let before_len = self.buf.data.len();
+            if let Some(jpeg_len) = pipe.encode_frame_into(frame, &mut self.buf.data) {
+                if self.buf.data.len() > MAX_ARCHIVE_BYTES {
+                    self.buf.data.truncate(before_len);
                     self.capped = true;
                     return Ok(());
                 }
-                self.total_bytes += jpeg.len();
-                self.frames.push(jpeg);
+                self.buf.lengths.push(jpeg_len as u32);
             }
         }
         Ok(())
     }
 
-    pub(crate) fn into_frames(self) -> Vec<Vec<u8>> {
-        self.frames
+    pub(crate) fn append_buffer(&mut self, other: &BifFrameBuffer) {
+        if self.is_full() || other.len() == 0 {
+            return;
+        }
+        if self
+            .buf
+            .append_capped(other, self.max_frames, MAX_ARCHIVE_BYTES)
+        {
+            self.capped = true;
+        }
+    }
+
+    pub(crate) fn into_buffer(self) -> BifFrameBuffer {
+        self.buf
     }
 }
 
-pub(crate) fn collect_bif_from_decoder(
+fn collect_bif_targets_on_decoder(
     dec: &mut KeyframeVideoDecoder,
+    targets_ms: &[i64],
+    first_needs_seek: bool,
+    bif: &mut BifCollector,
+    cancel: &CancelState,
+) -> Result<(), JobResult> {
+    for (idx, &target_ms) in targets_ms.iter().enumerate() {
+        if bif.is_full() {
+            break;
+        }
+        let do_seek = first_needs_seek || idx > 0;
+        match dec.seek_and_decode_next(target_ms, do_seek, cancel)? {
+            false => {
+                if idx == 0 && !first_needs_seek {
+                    break;
+                }
+                continue;
+            }
+            true => {}
+        }
+        let frame_ptr = dec.current_frame_mut();
+        let vstream = dec.in_vstream();
+        bif.push_decoded_frame(frame_ptr, vstream)?;
+        dec.unref_frame();
+    }
+    Ok(())
+}
+
+/// Collects seek-based BIF thumbnails for `targets_ms`. When `dec` is seekable,
+/// `reopen` provides independent local file/slab handles, and there are at least
+/// `PARALLEL_BIF_MIN_FRAMES` target timestamps, partitions `targets_ms` across
+/// `K = min(4, available_parallelism)` contiguous ranges with `std::thread::scope`
+/// and merges partition buffers in deterministic timestamp order.
+pub(crate) fn collect_bif_targets(
+    dec: &mut KeyframeVideoDecoder,
+    reopen: Option<&ReopenableInput>,
+    targets_ms: &[i64],
+    first_needs_seek: bool,
+    bif: &mut BifCollector,
+    cancel: &Arc<CancelState>,
+) -> Result<(), JobResult> {
+    let remaining = bif.remaining_frames();
+    if targets_ms.is_empty() || remaining == 0 {
+        return Ok(());
+    }
+    let targets_ms = &targets_ms[..targets_ms.len().min(remaining)];
+    let avail = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let workers = if dec.is_seekable() && reopen.is_some() {
+        parallel_bif_worker_count(targets_ms.len(), avail)
+    } else {
+        1
+    };
+
+    if workers <= 1 {
+        return collect_bif_targets_on_decoder(dec, targets_ms, first_needs_seek, bif, cancel);
+    }
+
+    let reopen_ref = reopen.expect("checked is_some above");
+    let mut extra_inputs = Vec::with_capacity(workers - 1);
+    for _ in 1..workers {
+        match reopen_ref.open_input() {
+            Ok(inp) => extra_inputs.push(inp),
+            Err(_) => {
+                // Fall back cleanly to single-threaded mode if handle reopen fails.
+                return collect_bif_targets_on_decoder(
+                    dec,
+                    targets_ms,
+                    first_needs_seek,
+                    bif,
+                    cancel,
+                );
+            }
+        }
+    }
+
+    let ranges = partition_ranges(targets_ms.len(), workers);
+    let width = bif.width();
+
+    let (part0_res, other_results) = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(ranges.len() - 1);
+        for (range, worker_input) in ranges[1..].iter().cloned().zip(extra_inputs.into_iter()) {
+            let part_targets = &targets_ms[range];
+            let cancel_ref = cancel;
+            handles.push(scope.spawn(move || -> Result<BifFrameBuffer, JobResult> {
+                let mut worker_dec = KeyframeVideoDecoder::open(worker_input, 1, cancel_ref)?;
+                let mut worker_bif = BifCollector::new(width, part_targets.len());
+                collect_bif_targets_on_decoder(
+                    &mut worker_dec,
+                    part_targets,
+                    true,
+                    &mut worker_bif,
+                    cancel_ref,
+                )?;
+                Ok(worker_bif.into_buffer())
+            }));
+        }
+
+        let part0_targets = &targets_ms[ranges[0].clone()];
+        let mut part0_bif = BifCollector::new(width, part0_targets.len());
+        let p0 = collect_bif_targets_on_decoder(
+            dec,
+            part0_targets,
+            first_needs_seek,
+            &mut part0_bif,
+            cancel,
+        )
+        .map(|()| part0_bif.into_buffer());
+
+        let mut others = Vec::with_capacity(handles.len());
+        for handle in handles {
+            match handle.join() {
+                Ok(res) => others.push(res),
+                Err(_) => others.push(Err(JobResult::error(
+                    "bif_worker_panicked",
+                    false,
+                    "parallel BIF worker thread panicked",
+                ))),
+            }
+        }
+        (p0, others)
+    });
+
+    if cancel.is_canceled_or_shutdown() {
+        return Err(JobResult::canceled(bif.len() as i64));
+    }
+
+    let part0_buf = part0_res?;
+    bif.append_buffer(&part0_buf);
+    for res in other_results {
+        let part_buf = res?;
+        bif.append_buffer(&part_buf);
+    }
+    Ok(())
+}
+
+pub(crate) fn collect_bif_from_decoder_with_reopen(
+    dec: &mut KeyframeVideoDecoder,
+    reopen: Option<&ReopenableInput>,
     interval_ms: i64,
     max_frames: i32,
     bif: &mut BifCollector,
-    cancel: &CancelState,
+    cancel: &Arc<CancelState>,
 ) -> Result<(), JobResult> {
     let duration_ms = dec.duration_ms();
     if dec.is_seekable() && duration_ms > 0 {
         let num_targets = ((duration_ms / interval_ms) + 1)
             .max(1)
-            .min(max_frames as i64);
-        for idx in 0..num_targets {
-            if bif.is_full() {
-                break;
-            }
-            let target_ms = idx * interval_ms;
-            match dec.seek_and_decode_next(target_ms, idx > 0, cancel)? {
-                false => {
-                    if idx == 0 {
-                        break;
-                    }
-                    continue;
-                }
-                true => {}
-            }
-            let frame_ptr = dec.current_frame_mut();
-            let vstream = dec.in_vstream();
-            bif.push_decoded_frame(frame_ptr, vstream)?;
-            dec.unref_frame();
-        }
+            .min(max_frames as i64) as usize;
+        let targets: Vec<i64> = (0..num_targets)
+            .map(|idx| (idx as i64).saturating_mul(interval_ms))
+            .collect();
+        collect_bif_targets(dec, reopen, &targets, false, bif, cancel)?;
     } else {
         let mut next_target_ms: i64 = 0;
         dec.scan_keyframes(
@@ -415,6 +830,17 @@ pub(crate) fn collect_bif_from_decoder(
     Ok(())
 }
 
+#[allow(dead_code)]
+pub(crate) fn collect_bif_from_decoder(
+    dec: &mut KeyframeVideoDecoder,
+    interval_ms: i64,
+    max_frames: i32,
+    bif: &mut BifCollector,
+    cancel: &Arc<CancelState>,
+) -> Result<(), JobResult> {
+    collect_bif_from_decoder_with_reopen(dec, None, interval_ms, max_frames, bif, cancel)
+}
+
 /// Generates a complete Roku BIF v0 trickplay archive using the shared
 /// `KeyframeVideoDecoder` core, writing the BIF binary directly to `out_file`.
 pub fn run_build_bif(
@@ -430,6 +856,8 @@ pub fn run_build_bif(
     let (interval_ms, width, max_frames) =
         normalize_bif_params(spec.interval_ms, spec.width, spec.max_frames);
 
+    let reopen = clone_reopenable_input(&spec.input_url, &spec.input_format, in_source.as_ref());
+
     let mut dec = match KeyframeVideoDecoder::open(
         OpenInput::from_job_input(&spec.input_url, &spec.input_format, in_source),
         1,
@@ -440,15 +868,22 @@ pub fn run_build_bif(
     };
 
     let mut bif = BifCollector::new(width, max_frames as usize);
-    if let Err(res) = collect_bif_from_decoder(&mut dec, interval_ms, max_frames, &mut bif, cancel)
-    {
+    if let Err(res) = collect_bif_from_decoder_with_reopen(
+        &mut dec,
+        reopen.as_ref(),
+        interval_ms,
+        max_frames,
+        &mut bif,
+        cancel,
+    ) {
         return res;
     }
 
-    let frames = bif.into_frames();
-    if let Err(e) = encode_bif_v0(out_file, interval_ms as u32, &frames) {
+    let buf = bif.into_buffer();
+    let frame_count = buf.len();
+    if let Err(e) = encode_bif_v0_flat(out_file, interval_ms as u32, buf.data(), buf.lengths()) {
         if cancel.is_canceled_or_shutdown() {
-            return JobResult::canceled(frames.len() as i64);
+            return JobResult::canceled(frame_count as i64);
         }
         return JobResult::error(
             "output_write_failed",
@@ -458,7 +893,7 @@ pub fn run_build_bif(
     }
     if let Err(e) = out_file.flush() {
         if cancel.is_canceled_or_shutdown() {
-            return JobResult::canceled(frames.len() as i64);
+            return JobResult::canceled(frame_count as i64);
         }
         return JobResult::error(
             "output_write_failed",
@@ -467,19 +902,47 @@ pub fn run_build_bif(
         );
     }
 
-    JobResult::success(frames.len() as i64)
+    JobResult::success(frame_count as i64)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    struct CountingWriter {
+        buf: Vec<u8>,
+        writes: usize,
+    }
+
+    impl CountingWriter {
+        fn new() -> Self {
+            Self {
+                buf: Vec::new(),
+                writes: 0,
+            }
+        }
+    }
+
+    impl Write for CountingWriter {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.writes += 1;
+            self.buf.extend_from_slice(data);
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
     #[test]
     fn encode_bif_v0_layout_matches_roku_spec_byte_for_byte() {
         let f0 = vec![0xFF, 0xD8, 0x01, 0xFF, 0xD9];
         let f1 = vec![0xFF, 0xD8, 0x02, 0x03, 0xFF, 0xD9];
-        let mut out = Vec::new();
+        let mut out = CountingWriter::new();
         encode_bif_v0(&mut out, 10_000, &[f0.clone(), f1.clone()]).unwrap();
+        assert_eq!(out.writes, 1, "staging buffer must emit a single write_all");
+        let out = out.buf;
 
         let index_size = (2 + 1) * 8;
         let off0 = (64 + index_size) as u32;
@@ -529,5 +992,155 @@ mod tests {
         assert_eq!(compute_thumbnail_height(1920, 800, rational(1, 1), 320), 134);
         assert_eq!(compute_thumbnail_height(720, 480, rational(32, 27), 320), 180);
         assert_eq!(compute_thumbnail_height(0, 0, rational(1, 1), 320), 2);
+    }
+
+    #[test]
+    fn parallel_bif_worker_count_and_partition_ranges_are_deterministic() {
+        assert_eq!(parallel_bif_worker_count(0, 8), 1);
+        assert_eq!(parallel_bif_worker_count(15, 8), 1);
+        assert_eq!(parallel_bif_worker_count(16, 1), 1);
+        assert_eq!(parallel_bif_worker_count(16, 2), 2);
+        assert_eq!(parallel_bif_worker_count(16, 8), 4);
+        assert_eq!(parallel_bif_worker_count(100, 16), 4);
+
+        for total in [1, 4, 16, 17, 18, 19, 20, 720] {
+            for parts in [1, 2, 3, 4] {
+                let ranges = partition_ranges(total, parts);
+                assert_eq!(ranges.len(), parts.min(total));
+                let mut expected_start = 0usize;
+                for r in &ranges {
+                    assert_eq!(r.start, expected_start);
+                    assert!(r.end > r.start);
+                    expected_start = r.end;
+                }
+                assert_eq!(expected_start, total);
+            }
+        }
+        assert!(partition_ranges(0, 4).is_empty());
+    }
+
+    #[test]
+    fn parallel_partition_merge_matches_single_pass_bif_v0_byte_for_byte() {
+        let total_frames = 35usize;
+        let expected_frames: Vec<Vec<u8>> = (0..total_frames)
+            .map(|i| {
+                // Synthetic JPEG-framed payloads of varying sizes carrying unique frame IDs.
+                let mut f = Vec::with_capacity(6 + (i % 7));
+                f.extend_from_slice(&[0xFF, 0xD8]);
+                f.extend_from_slice(&(i as u16).to_le_bytes());
+                f.resize(4 + (i % 7), (i as u8).wrapping_mul(37));
+                f.extend_from_slice(&[0xFF, 0xD9]);
+                f
+            })
+            .collect();
+
+        let mut single_out = Vec::new();
+        encode_bif_v0(&mut single_out, 10_000, &expected_frames).unwrap();
+
+        let ranges = partition_ranges(total_frames, 4);
+        let part_bufs: Vec<BifFrameBuffer> = std::thread::scope(|s| {
+            let handles: Vec<_> = ranges
+                .iter()
+                .cloned()
+                .enumerate()
+                .map(|(part_idx, range)| {
+                    let slice = &expected_frames[range];
+                    s.spawn(move || {
+                        // Reverse-skew work slightly so later partitions can finish first.
+                        if part_idx == 0 {
+                            std::thread::yield_now();
+                        }
+                        let mut pb = BifFrameBuffer::with_capacity(slice.len(), 512);
+                        for frame in slice {
+                            pb.push_frame(frame);
+                        }
+                        pb
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+        let mut merged = BifCollector::new(320, total_frames);
+        for pb in &part_bufs {
+            merged.append_buffer(pb);
+        }
+        let merged_buf = merged.into_buffer();
+        assert_eq!(merged_buf.len(), total_frames);
+
+        let mut flat_out = CountingWriter::new();
+        encode_bif_v0_flat(&mut flat_out, 10_000, merged_buf.data(), merged_buf.lengths()).unwrap();
+        assert_eq!(
+            flat_out.writes, 1,
+            "encode_bif_v0_flat must write single flat staging buffer"
+        );
+        assert_eq!(
+            flat_out.buf, single_out,
+            "parallel merged BIF v0 must match single-pass output byte-for-byte"
+        );
+
+        // Verify header, monotonically increasing index offsets, sentinel, and payloads.
+        let out = &flat_out.buf;
+        assert_eq!(&out[0..8], &BIF_MAGIC);
+        assert_eq!(u32::from_le_bytes(out[8..12].try_into().unwrap()), 0);
+        assert_eq!(
+            u32::from_le_bytes(out[12..16].try_into().unwrap()) as usize,
+            total_frames
+        );
+        assert_eq!(u32::from_le_bytes(out[16..20].try_into().unwrap()), 10_000);
+        for i in 0..total_frames {
+            let idx_off = BIF_HEADER_SIZE + i * BIF_INDEX_ENTRY_SIZE;
+            let ts = u32::from_le_bytes(out[idx_off..idx_off + 4].try_into().unwrap());
+            let off = u32::from_le_bytes(out[idx_off + 4..idx_off + 8].try_into().unwrap()) as usize;
+            let next_off =
+                u32::from_le_bytes(out[idx_off + 12..idx_off + 16].try_into().unwrap()) as usize;
+            assert_eq!(ts, i as u32);
+            assert!(next_off > off);
+            assert_eq!(&out[off..next_off], expected_frames[i].as_slice());
+        }
+        let sent_off = BIF_HEADER_SIZE + total_frames * BIF_INDEX_ENTRY_SIZE;
+        assert_eq!(
+            u32::from_le_bytes(out[sent_off..sent_off + 4].try_into().unwrap()),
+            BIF_SENTINEL_TIMESTAMP
+        );
+        assert_eq!(
+            u32::from_le_bytes(out[sent_off + 4..sent_off + 8].try_into().unwrap()) as usize,
+            out.len()
+        );
+    }
+
+    #[test]
+    fn bif_frame_buffer_append_capped_enforces_frame_and_byte_limits() {
+        let mut p1 = BifFrameBuffer::default();
+        p1.push_frame(&[1u8; 10]);
+        p1.push_frame(&[2u8; 10]);
+
+        let mut p2 = BifFrameBuffer::default();
+        p2.push_frame(&[3u8; 10]);
+        p2.push_frame(&[4u8; 10]);
+
+        let mut dst = BifFrameBuffer::default();
+        assert!(!dst.append_capped(&p1, 10, 25));
+        assert_eq!(dst.len(), 2);
+        assert_eq!(dst.total_bytes(), 20);
+        // Next 10-byte frame exceeds 25-byte cap -> stops cleanly at boundary.
+        assert!(dst.append_capped(&p2, 10, 25));
+        assert_eq!(dst.len(), 2);
+        assert_eq!(dst.total_bytes(), 20);
+
+        // Frame count cap stops at max_frames = 3.
+        let mut dst2 = BifFrameBuffer::default();
+        assert!(!dst2.append_capped(&p1, 3, 100));
+        assert!(!dst2.append_capped(&p2, 3, 100));
+        assert_eq!(dst2.len(), 3);
+        assert_eq!(dst2.total_bytes(), 30);
+    }
+
+    #[test]
+    fn clone_reopenable_input_excludes_remote_urls_and_empty_inputs() {
+        assert!(clone_reopenable_input("", "", None).is_none());
+        assert!(clone_reopenable_input("http://example.com/a.mkv", "", None).is_none());
+        assert!(clone_reopenable_input("https://example.com/a.mkv", "", None).is_none());
+        assert!(clone_reopenable_input("/tmp/local-video.mkv", "matroska", None).is_some());
     }
 }

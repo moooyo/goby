@@ -1,5 +1,6 @@
 use std::ffi::c_int;
 use std::io::Write;
+use std::os::unix::fs::FileExt;
 use std::ptr;
 use std::sync::Arc;
 
@@ -15,6 +16,7 @@ use goby_libav::{
 const DEFAULT_QUALITY: i32 = 85;
 const DEFAULT_MAX_PIXELS: i64 = 64_000_000;
 const MAX_DECODE_PACKETS: usize = 64;
+const MAX_DIRECT_FILE_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Matches FFmpeg's `#define FF_QP2LAMBDA 118` (not included in bindgen allowlist).
 const QP2LAMBDA: c_int = 118;
@@ -92,6 +94,265 @@ pub fn compute_resize_dims(
     (dst_w, dst_h)
 }
 
+/// Detects still-image codec directly from magic bytes for JPEG, PNG, and
+/// non-animated WebP so single-frame decode can bypass `AVFormatContext` and
+/// `avformat_find_stream_info`'s redundant probe decode.
+fn detect_direct_image_codec(bytes: &[u8]) -> Option<ffi::AVCodecID> {
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return Some(ffi::AV_CODEC_ID_MJPEG);
+    }
+    if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+        return Some(ffi::AV_CODEC_ID_PNG);
+    }
+    if bytes.len() >= 16 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        // Animated WebP (VP8X with animation flag bit 1) falls back to demuxer.
+        if bytes.len() >= 21 && &bytes[12..16] == b"VP8X" && (bytes[20] & 0x02) != 0 {
+            return None;
+        }
+        return Some(ffi::AV_CODEC_ID_WEBP);
+    }
+    None
+}
+
+/// Parses image width/height from JPEG/PNG/WebP headers for pre-allocation
+/// pixel-bomb enforcement on the direct-codec fast path.
+fn parse_image_header_dims(codec_id: ffi::AVCodecID, bytes: &[u8]) -> Option<(i32, i32)> {
+    match codec_id {
+        ffi::AV_CODEC_ID_PNG => {
+            if bytes.len() < 24 || &bytes[12..16] != b"IHDR" {
+                return None;
+            }
+            let w = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
+            let h = u32::from_be_bytes(bytes[20..24].try_into().ok()?);
+            if w == 0 || h == 0 || w > i32::MAX as u32 || h > i32::MAX as u32 {
+                return None;
+            }
+            Some((w as i32, h as i32))
+        }
+        ffi::AV_CODEC_ID_MJPEG => {
+            let mut pos = 2usize;
+            while pos + 1 < bytes.len() {
+                if bytes[pos] != 0xFF {
+                    return None;
+                }
+                while pos < bytes.len() && bytes[pos] == 0xFF {
+                    pos += 1;
+                }
+                if pos >= bytes.len() {
+                    return None;
+                }
+                let marker = bytes[pos];
+                pos += 1;
+                if marker == 0xD9 || marker == 0xDA || marker == 0x00 {
+                    return None;
+                }
+                if matches!(marker, 0x01 | 0xD0..=0xD8) {
+                    continue;
+                }
+                if pos + 2 > bytes.len() {
+                    return None;
+                }
+                let seg_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+                if seg_len < 2 || pos + seg_len > bytes.len() {
+                    return None;
+                }
+                if matches!(
+                    marker,
+                    0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+                ) && seg_len >= 7
+                {
+                    let h = u16::from_be_bytes([bytes[pos + 3], bytes[pos + 4]]) as i32;
+                    let w = u16::from_be_bytes([bytes[pos + 5], bytes[pos + 6]]) as i32;
+                    if w > 0 && h > 0 {
+                        return Some((w, h));
+                    }
+                    return None;
+                }
+                pos += seg_len;
+            }
+            None
+        }
+        ffi::AV_CODEC_ID_WEBP => {
+            if bytes.len() < 25 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+                return None;
+            }
+            match &bytes[12..16] {
+                b"VP8 " if bytes.len() >= 30 && bytes[23..26] == [0x9D, 0x01, 0x2A] => {
+                    let w = (u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF) as i32;
+                    let h = (u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF) as i32;
+                    if w > 0 && h > 0 {
+                        Some((w, h))
+                    } else {
+                        None
+                    }
+                }
+                b"VP8L" if bytes.len() >= 25 && bytes[20] == 0x2F => {
+                    let bits = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
+                    let w = ((bits & 0x3FFF) + 1) as i32;
+                    let h = (((bits >> 14) & 0x3FFF) + 1) as i32;
+                    Some((w, h))
+                }
+                b"VP8X" if bytes.len() >= 30 => {
+                    let w = 1
+                        + (bytes[24] as i32
+                            | ((bytes[25] as i32) << 8)
+                            | ((bytes[26] as i32) << 16));
+                    let h = 1
+                        + (bytes[27] as i32
+                            | ((bytes[28] as i32) << 8)
+                            | ((bytes[29] as i32) << 16));
+                    if w > 0 && h > 0 {
+                        Some((w, h))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Reports whether a decoded frame already matches the target encoder dimensions,
+/// pixel format, and color space/range so `SwsScaler` and `dst_frame` can be skipped.
+#[allow(clippy::too_many_arguments)]
+fn frame_matches_target(
+    frame_w: i32,
+    frame_h: i32,
+    frame_fmt: ffi::AVPixelFormat,
+    src_cs: ffi::AVColorSpace,
+    src_range: ffi::AVColorRange,
+    dst_w: i32,
+    dst_h: i32,
+    dst_fmt: ffi::AVPixelFormat,
+    dst_cs: ffi::AVColorSpace,
+    dst_range: ffi::AVColorRange,
+) -> bool {
+    if frame_w != dst_w || frame_h != dst_h || frame_fmt != dst_fmt {
+        return false;
+    }
+    if dst_fmt == ffi::AV_PIX_FMT_RGBA {
+        return true;
+    }
+    let cs_ok = src_cs == ffi::AVCOL_SPC_UNSPECIFIED
+        || src_cs == dst_cs
+        || (dst_cs == ffi::AVCOL_SPC_BT470BG && src_cs == ffi::AVCOL_SPC_SMPTE170M);
+    let range_ok = src_range == ffi::AVCOL_RANGE_UNSPECIFIED || src_range == dst_range;
+    cs_ok && range_ok
+}
+
+/// Attempts direct single-packet libavcodec decode for known JPEG/PNG/WebP byte
+/// buffers, bypassing `AVFormatContext` allocation, 256 KiB AVIO buffer setup,
+/// container probing, and `avformat_find_stream_info`'s double-decode.
+/// Returns `Ok(None)` to request clean fallback to `AvFormatInput::open`.
+fn try_direct_decode_bytes(
+    bytes: &[u8],
+    max_pixels: i64,
+    cancel: &CancelState,
+) -> Result<Option<(AvFrame, ffi::AVColorSpace, ffi::AVColorRange)>, JobResult> {
+    if cancel.is_canceled_or_shutdown() {
+        return Err(JobResult::canceled(0));
+    }
+    if bytes.is_empty() || bytes.len() > (c_int::MAX as usize) {
+        return Ok(None);
+    }
+    let Some(codec_id) = detect_direct_image_codec(bytes) else {
+        return Ok(None);
+    };
+    if let Some((hdr_w, hdr_h)) = parse_image_header_dims(codec_id, bytes) {
+        if let Err(msg) = validate_pixel_budget(hdr_w, hdr_h, max_pixels) {
+            return Err(JobResult::error("pixel_bomb", false, msg));
+        }
+    }
+
+    let vdec = unsafe { ffi::avcodec_find_decoder(codec_id) };
+    if vdec.is_null() {
+        return Ok(None);
+    }
+    let Some(mut vdec_ctx) = AvCodecCtx::alloc(vdec) else {
+        return Err(JobResult::error(
+            "oom",
+            false,
+            "failed to alloc image decoder context",
+        ));
+    };
+    unsafe {
+        (*vdec_ctx.as_mut_ptr()).thread_count = 1;
+    }
+    if unsafe { ffi::avcodec_open2(vdec_ctx.as_mut_ptr(), vdec, ptr::null_mut()) } < 0 {
+        return Ok(None);
+    }
+
+    let Some(mut pkt) = AvPacket::alloc() else {
+        return Err(JobResult::error("oom", false, "failed to allocate AVPacket"));
+    };
+    let Some(mut frame) = AvFrame::alloc() else {
+        return Err(JobResult::error("oom", false, "failed to allocate AVFrame"));
+    };
+
+    // av_new_packet allocates size + AV_INPUT_BUFFER_PADDING_SIZE zeroed tail bytes.
+    if unsafe { ffi::av_new_packet(pkt.as_mut_ptr(), bytes.len() as c_int) } < 0 {
+        return Err(JobResult::error(
+            "oom",
+            false,
+            "failed to allocate image packet buffer",
+        ));
+    }
+    unsafe {
+        ptr::copy_nonoverlapping(bytes.as_ptr(), (*pkt.as_ptr()).data, bytes.len());
+    }
+
+    let send_rc = unsafe { ffi::avcodec_send_packet(vdec_ctx.as_mut_ptr(), pkt.as_ptr()) };
+    pkt.unref();
+    if send_rc < 0 {
+        return Ok(None);
+    }
+
+    let mut recv_rc =
+        unsafe { ffi::avcodec_receive_frame(vdec_ctx.as_mut_ptr(), frame.as_mut_ptr()) };
+    if recv_rc == av_err_eagain() {
+        let _ = unsafe { ffi::avcodec_send_packet(vdec_ctx.as_mut_ptr(), ptr::null()) };
+        recv_rc = unsafe { ffi::avcodec_receive_frame(vdec_ctx.as_mut_ptr(), frame.as_mut_ptr()) };
+    }
+    if recv_rc != 0 {
+        return Ok(None);
+    }
+
+    let (cs, cr) = unsafe {
+        let f = &*frame.as_ptr();
+        (f.colorspace, f.color_range)
+    };
+    Ok(Some((frame, cs, cr)))
+}
+
+fn read_regular_file_if_direct_image(file: &std::fs::File) -> Option<Vec<u8>> {
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let size = meta.len();
+    if size < 16 || size > MAX_DIRECT_FILE_IMAGE_BYTES {
+        return None;
+    }
+    let mut hdr = [0u8; 32];
+    let n = file.read_at(&mut hdr, 0).ok()?;
+    detect_direct_image_codec(&hdr[..n])?;
+
+    let total = size as usize;
+    let mut buf = vec![0u8; total];
+    let mut off = 0usize;
+    while off < total {
+        match file.read_at(&mut buf[off..], off as u64) {
+            Ok(0) => return None,
+            Ok(read) => off += read,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    Some(buf)
+}
+
 fn decode_single_frame(
     fmt: *mut ffi::AVFormatContext,
     vidx: c_int,
@@ -161,6 +422,133 @@ fn decode_single_frame(
     Ok(false)
 }
 
+fn decode_via_avformat(
+    in_source: Option<JobInput>,
+    max_pixels: i64,
+    cancel: &Arc<CancelState>,
+) -> Result<(AvFrame, ffi::AVColorSpace, ffi::AVColorRange), JobResult> {
+    let mut ifmt = AvFormatInput::open(OpenInput::from_job_input("", "", in_source), cancel)?;
+
+    let fmt_ptr = ifmt.as_mut_ptr();
+    let vidx = unsafe {
+        ffi::av_find_best_stream(
+            fmt_ptr,
+            ffi::AVMEDIA_TYPE_VIDEO,
+            -1,
+            -1,
+            ptr::null_mut(),
+            0,
+        )
+    };
+    let nb_streams = unsafe { (*fmt_ptr).nb_streams };
+    if vidx < 0 || (vidx as u32) >= nb_streams {
+        return Err(JobResult::error(
+            "invalid_stream",
+            true,
+            "no image stream found",
+        ));
+    }
+
+    for i in 0..nb_streams {
+        if i as c_int != vidx {
+            let st = unsafe { *(*fmt_ptr).streams.add(i as usize) };
+            if !st.is_null() {
+                unsafe {
+                    (*st).discard = ffi::AVDISCARD_ALL;
+                }
+            }
+        }
+    }
+
+    let in_vstream = unsafe { *(*fmt_ptr).streams.add(vidx as usize) };
+    let (par_w, par_h, vdec_id) = unsafe {
+        let par = &*(*in_vstream).codecpar;
+        (par.width, par.height, par.codec_id)
+    };
+
+    // Enforce pixel-bomb cap BEFORE allocating decoder buffers.
+    if par_w > 0 && par_h > 0 {
+        if let Err(msg) = validate_pixel_budget(par_w, par_h, max_pixels) {
+            return Err(JobResult::error("pixel_bomb", false, msg));
+        }
+    }
+
+    let vdec = unsafe { ffi::avcodec_find_decoder(vdec_id) };
+    if vdec.is_null() {
+        return Err(JobResult::error(
+            "unsupported",
+            true,
+            format!("image decoder not found for codec_id {}", vdec_id as i32),
+        ));
+    }
+
+    let mut vdec_ctx = AvCodecCtx::alloc(vdec)
+        .ok_or_else(|| JobResult::error("oom", false, "failed to alloc image decoder context"))?;
+    let par_err = unsafe {
+        ffi::avcodec_parameters_to_context(vdec_ctx.as_mut_ptr(), (*in_vstream).codecpar)
+    };
+    if par_err < 0 {
+        return Err(JobResult::error(
+            "image_dec_init_failed",
+            true,
+            format!("parameters_to_context failed: {}", av_err_string(par_err)),
+        ));
+    }
+    unsafe {
+        (*vdec_ctx.as_mut_ptr()).thread_count = 1;
+    }
+
+    let dec_open_err = unsafe { ffi::avcodec_open2(vdec_ctx.as_mut_ptr(), vdec, ptr::null_mut()) };
+    if dec_open_err < 0 {
+        return Err(JobResult::error(
+            "image_dec_open_failed",
+            true,
+            format!("open image decoder failed: {}", av_err_string(dec_open_err)),
+        ));
+    }
+
+    let mut pkt = AvPacket::alloc()
+        .ok_or_else(|| JobResult::error("oom", false, "failed to allocate AVPacket"))?;
+    let mut frame = AvFrame::alloc()
+        .ok_or_else(|| JobResult::error("oom", false, "failed to allocate AVFrame"))?;
+
+    match decode_single_frame(
+        fmt_ptr,
+        vidx,
+        vdec_ctx.as_mut_ptr(),
+        &mut pkt,
+        &mut frame,
+        cancel,
+    )? {
+        true => {}
+        false => {
+            return Err(JobResult::error(
+                "decode_failed",
+                true,
+                "no decodable image frame in input",
+            ));
+        }
+    }
+
+    let (color_space, color_range) = unsafe {
+        let f = &*frame.as_ptr();
+        let par = &*(*in_vstream).codecpar;
+        (
+            if f.colorspace != ffi::AVCOL_SPC_UNSPECIFIED {
+                f.colorspace
+            } else {
+                par.color_space
+            },
+            if f.color_range != ffi::AVCOL_RANGE_UNSPECIFIED {
+                f.color_range
+            } else {
+                par.color_range
+            },
+        )
+    };
+    Ok((frame, color_space, color_range))
+}
+
 /// Decodes a single image from `in_source`, downscales via direct `libswscale` (`SWS_AREA`),
 /// encodes to JPEG/WebP/PNG, and writes the encoded image directly to `out_file`.
 pub fn run_resize_image(
@@ -195,51 +583,6 @@ pub fn run_resize_image(
     } else {
         spec.max_pixels
     };
-
-    let mut ifmt = match AvFormatInput::open(OpenInput::from_job_input("", "", in_source), cancel) {
-        Ok(i) => i,
-        Err(res) => return res,
-    };
-
-    let fmt_ptr = ifmt.as_mut_ptr();
-    let vidx = unsafe {
-        ffi::av_find_best_stream(
-            fmt_ptr,
-            ffi::AVMEDIA_TYPE_VIDEO,
-            -1,
-            -1,
-            ptr::null_mut(),
-            0,
-        )
-    };
-    let nb_streams = unsafe { (*fmt_ptr).nb_streams };
-    if vidx < 0 || (vidx as u32) >= nb_streams {
-        return JobResult::error("invalid_stream", true, "no image stream found");
-    }
-
-    for i in 0..nb_streams {
-        if i as c_int != vidx {
-            let st = unsafe { *(*fmt_ptr).streams.add(i as usize) };
-            if !st.is_null() {
-                unsafe {
-                    (*st).discard = ffi::AVDISCARD_ALL;
-                }
-            }
-        }
-    }
-
-    let in_vstream = unsafe { *(*fmt_ptr).streams.add(vidx as usize) };
-    let (par_w, par_h, vdec_id) = unsafe {
-        let par = &*(*in_vstream).codecpar;
-        (par.width, par.height, par.codec_id)
-    };
-
-    // Enforce pixel-bomb cap BEFORE allocating decoder buffers.
-    if par_w > 0 && par_h > 0 {
-        if let Err(msg) = validate_pixel_budget(par_w, par_h, max_pixels) {
-            return JobResult::error("pixel_bomb", false, msg);
-        }
-    }
 
     let enc = match fmt_norm {
         "webp" => {
@@ -278,81 +621,37 @@ pub fn run_resize_image(
         }
     };
 
-    let vdec = unsafe { ffi::avcodec_find_decoder(vdec_id) };
-    if vdec.is_null() {
-        return JobResult::error(
-            "unsupported",
-            true,
-            format!("image decoder not found for codec_id {}", vdec_id as i32),
-        );
-    }
-
-    let mut vdec_ctx = match AvCodecCtx::alloc(vdec) {
-        Some(c) => c,
-        None => return JobResult::error("oom", false, "failed to alloc image decoder context"),
-    };
-    let par_err = unsafe {
-        ffi::avcodec_parameters_to_context(vdec_ctx.as_mut_ptr(), (*in_vstream).codecpar)
-    };
-    if par_err < 0 {
-        return JobResult::error(
-            "image_dec_init_failed",
-            true,
-            format!("parameters_to_context failed: {}", av_err_string(par_err)),
-        );
-    }
-    unsafe {
-        (*vdec_ctx.as_mut_ptr()).thread_count = 1;
-    }
-
-    let dec_open_err = unsafe { ffi::avcodec_open2(vdec_ctx.as_mut_ptr(), vdec, ptr::null_mut()) };
-    if dec_open_err < 0 {
-        return JobResult::error(
-            "image_dec_open_failed",
-            true,
-            format!("open image decoder failed: {}", av_err_string(dec_open_err)),
-        );
-    }
-
-    let Some(mut pkt) = AvPacket::alloc() else {
-        return JobResult::error("oom", false, "failed to allocate AVPacket");
-    };
-    let Some(mut frame) = AvFrame::alloc() else {
-        return JobResult::error("oom", false, "failed to allocate AVFrame");
-    };
-
-    match decode_single_frame(
-        fmt_ptr,
-        vidx,
-        vdec_ctx.as_mut_ptr(),
-        &mut pkt,
-        &mut frame,
-        cancel,
-    ) {
-        Ok(true) => {}
-        Ok(false) => {
-            return JobResult::error("decode_failed", true, "no decodable image frame in input");
+    // Fast-path: direct codec decode for known JPEG/PNG/WebP magic bytes without
+    // allocating AVFormatContext/AVIO or running avformat_find_stream_info.
+    let decoded = match in_source {
+        Some(JobInput::Slab(slab)) => {
+            match try_direct_decode_bytes(slab.as_slice(), max_pixels, cancel) {
+                Ok(Some(res)) => Ok(res),
+                Ok(None) => decode_via_avformat(Some(JobInput::Slab(slab)), max_pixels, cancel),
+                Err(err) => Err(err),
+            }
         }
+        Some(JobInput::File(file)) => {
+            if let Some(bytes) = read_regular_file_if_direct_image(&file) {
+                match try_direct_decode_bytes(&bytes, max_pixels, cancel) {
+                    Ok(Some(res)) => Ok(res),
+                    Ok(None) => decode_via_avformat(Some(JobInput::File(file)), max_pixels, cancel),
+                    Err(err) => Err(err),
+                }
+            } else {
+                decode_via_avformat(Some(JobInput::File(file)), max_pixels, cancel)
+            }
+        }
+        None => decode_via_avformat(None, max_pixels, cancel),
+    };
+    let (mut frame, color_space, color_range) = match decoded {
+        Ok(res) => res,
         Err(res) => return res,
-    }
+    };
 
-    let (frame_w, frame_h, color_space, color_range) = unsafe {
+    let (frame_w, frame_h, frame_fmt) = unsafe {
         let f = &*frame.as_ptr();
-        let par = &*(*in_vstream).codecpar;
-        (
-            f.width,
-            f.height,
-            if f.colorspace != ffi::AVCOL_SPC_UNSPECIFIED {
-                f.colorspace
-            } else {
-                par.color_space
-            },
-            if f.color_range != ffi::AVCOL_RANGE_UNSPECIFIED {
-                f.color_range
-            } else {
-                par.color_range
-            },
-        )
+        (f.width, f.height, f.format as ffi::AVPixelFormat)
     };
 
     if let Err(msg) = validate_pixel_budget(frame_w, frame_h, max_pixels) {
@@ -427,51 +726,86 @@ pub fn run_resize_image(
         );
     }
 
-    let Some(mut dst_frame) = AvFrame::alloc() else {
-        return JobResult::error("oom", false, "failed to allocate resized AVFrame");
-    };
-    unsafe {
-        let f = dst_frame.as_mut_ptr();
-        (*f).width = dst_w;
-        (*f).height = dst_h;
-        (*f).format = dst_pix_fmt as c_int;
-        (*f).sample_aspect_ratio = rational(1, 1);
-        let buf_err = ffi::av_frame_get_buffer(f, 0);
-        if buf_err < 0 {
-            return JobResult::error(
-                "oom",
-                false,
-                format!("failed to alloc resized frame buffer: {}", av_err_string(buf_err)),
-            );
-        }
-    }
     let Some(mut enc_pkt) = AvPacket::alloc() else {
         return JobResult::error("oom", false, "failed to allocate encoder AVPacket");
     };
 
-    let mut scaler = SwsScaler::new();
-    if let Err(err) = scaler.scale_frame(
-        frame.as_ptr(),
-        dst_frame.as_mut_ptr(),
+    // Fast-path: skip SwsScaler and dst_frame allocation when decoded frame already
+    // matches target geometry, pixel format, and color space/range.
+    let skip_scale = frame_matches_target(
+        frame_w,
+        frame_h,
+        frame_fmt,
         color_space,
         color_range,
+        dst_w,
+        dst_h,
+        dst_pix_fmt,
         dst_color_space,
         dst_color_range,
-        ffi::SWS_AREA as c_int,
-    ) {
-        return JobResult::error("scale_failed", true, err);
-    }
+    ) && unsafe { ffi::av_frame_make_writable(frame.as_mut_ptr()) } == 0;
 
-    unsafe {
-        let f = dst_frame.as_mut_ptr();
-        (*f).pts = 0;
-        (*f).pict_type = ffi::AV_PICTURE_TYPE_NONE;
-        if fmt_norm == "jpeg" {
-            (*f).quality = qscale * QP2LAMBDA;
+    let send_err = if skip_scale {
+        unsafe {
+            let f = frame.as_mut_ptr();
+            (*f).pts = 0;
+            (*f).pict_type = ffi::AV_PICTURE_TYPE_NONE;
+            (*f).sample_aspect_ratio = rational(1, 1);
+            (*f).colorspace = dst_color_space;
+            (*f).color_range = dst_color_range;
+            if fmt_norm == "jpeg" {
+                (*f).quality = qscale * QP2LAMBDA;
+            }
         }
-    }
-    let send_err = unsafe { ffi::avcodec_send_frame(enc_ctx.as_mut_ptr(), dst_frame.as_ptr()) };
-    dst_frame.unref();
+        let err = unsafe { ffi::avcodec_send_frame(enc_ctx.as_mut_ptr(), frame.as_ptr()) };
+        frame.unref();
+        err
+    } else {
+        let Some(mut dst_frame) = AvFrame::alloc() else {
+            return JobResult::error("oom", false, "failed to allocate resized AVFrame");
+        };
+        unsafe {
+            let f = dst_frame.as_mut_ptr();
+            (*f).width = dst_w;
+            (*f).height = dst_h;
+            (*f).format = dst_pix_fmt as c_int;
+            (*f).sample_aspect_ratio = rational(1, 1);
+            let buf_err = ffi::av_frame_get_buffer(f, 0);
+            if buf_err < 0 {
+                return JobResult::error(
+                    "oom",
+                    false,
+                    format!("failed to alloc resized frame buffer: {}", av_err_string(buf_err)),
+                );
+            }
+        }
+
+        let mut scaler = SwsScaler::new();
+        if let Err(err) = scaler.scale_frame(
+            frame.as_ptr(),
+            dst_frame.as_mut_ptr(),
+            color_space,
+            color_range,
+            dst_color_space,
+            dst_color_range,
+            ffi::SWS_AREA as c_int,
+        ) {
+            return JobResult::error("scale_failed", true, err);
+        }
+
+        unsafe {
+            let f = dst_frame.as_mut_ptr();
+            (*f).pts = 0;
+            (*f).pict_type = ffi::AV_PICTURE_TYPE_NONE;
+            if fmt_norm == "jpeg" {
+                (*f).quality = qscale * QP2LAMBDA;
+            }
+        }
+        let err = unsafe { ffi::avcodec_send_frame(enc_ctx.as_mut_ptr(), dst_frame.as_ptr()) };
+        dst_frame.unref();
+        err
+    };
+
     if send_err < 0 {
         return JobResult::error(
             "encode_failed",
@@ -690,5 +1024,115 @@ mod tests {
                 )
                 .expect("sws scale_frame");
         }
+    }
+
+    #[test]
+    fn detect_direct_image_codec_and_header_dims() {
+        // Minimal PNG header with IHDR 640x480.
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&640u32.to_be_bytes());
+        png.extend_from_slice(&480u32.to_be_bytes());
+        assert_eq!(detect_direct_image_codec(&png), Some(ffi::AV_CODEC_ID_PNG));
+        assert_eq!(
+            parse_image_header_dims(ffi::AV_CODEC_ID_PNG, &png),
+            Some((640, 480))
+        );
+
+        // Minimal JPEG header with APP0 + SOF0 1920x1080.
+        let jpeg: &[u8] = &[
+            0xFF, 0xD8, // SOI
+            0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, // APP0 len=4
+            0xFF, 0xC0, 0x00, 0x0B, 0x08, // SOF0 len=11, precision=8
+            0x04, 0x38, // height = 1080
+            0x07, 0x80, // width = 1920
+            0x03, 0x01, 0x11, 0x00,
+        ];
+        assert_eq!(
+            detect_direct_image_codec(jpeg),
+            Some(ffi::AV_CODEC_ID_MJPEG)
+        );
+        assert_eq!(
+            parse_image_header_dims(ffi::AV_CODEC_ID_MJPEG, jpeg),
+            Some((1920, 1080))
+        );
+
+        // Static WebP VP8X 800x600 vs animated WebP VP8X (falls back to demuxer).
+        let mut webp = vec![0u8; 30];
+        webp[0..4].copy_from_slice(b"RIFF");
+        webp[8..12].copy_from_slice(b"WEBP");
+        webp[12..16].copy_from_slice(b"VP8X");
+        let w_m1: u32 = 800 - 1;
+        let h_m1: u32 = 600 - 1;
+        webp[24..27].copy_from_slice(&w_m1.to_le_bytes()[0..3]);
+        webp[27..30].copy_from_slice(&h_m1.to_le_bytes()[0..3]);
+        assert_eq!(
+            detect_direct_image_codec(&webp),
+            Some(ffi::AV_CODEC_ID_WEBP)
+        );
+        assert_eq!(
+            parse_image_header_dims(ffi::AV_CODEC_ID_WEBP, &webp),
+            Some((800, 600))
+        );
+        webp[20] = 0x02; // animation flag
+        assert_eq!(detect_direct_image_codec(&webp), None);
+
+        // Unknown / truncated inputs return None cleanly.
+        assert_eq!(detect_direct_image_codec(b"GIF89a"), None);
+        assert_eq!(parse_image_header_dims(ffi::AV_CODEC_ID_PNG, b"\x89PNG"), None);
+    }
+
+    #[test]
+    fn frame_matches_target_skips_scaler_only_when_exact() {
+        assert!(frame_matches_target(
+            320,
+            180,
+            ffi::AV_PIX_FMT_YUVJ420P,
+            ffi::AVCOL_SPC_UNSPECIFIED,
+            ffi::AVCOL_RANGE_JPEG,
+            320,
+            180,
+            ffi::AV_PIX_FMT_YUVJ420P,
+            ffi::AVCOL_SPC_BT470BG,
+            ffi::AVCOL_RANGE_JPEG,
+        ));
+        assert!(!frame_matches_target(
+            640,
+            360,
+            ffi::AV_PIX_FMT_YUVJ420P,
+            ffi::AVCOL_SPC_BT470BG,
+            ffi::AVCOL_RANGE_JPEG,
+            320,
+            180,
+            ffi::AV_PIX_FMT_YUVJ420P,
+            ffi::AVCOL_SPC_BT470BG,
+            ffi::AVCOL_RANGE_JPEG,
+        ));
+        assert!(!frame_matches_target(
+            320,
+            180,
+            ffi::AV_PIX_FMT_YUV420P,
+            ffi::AVCOL_SPC_BT709,
+            ffi::AVCOL_RANGE_MPEG,
+            320,
+            180,
+            ffi::AV_PIX_FMT_YUV420P,
+            ffi::AVCOL_SPC_BT470BG,
+            ffi::AVCOL_RANGE_MPEG,
+        ));
+        assert!(frame_matches_target(
+            100,
+            100,
+            ffi::AV_PIX_FMT_RGBA,
+            ffi::AVCOL_SPC_UNSPECIFIED,
+            ffi::AVCOL_RANGE_UNSPECIFIED,
+            100,
+            100,
+            ffi::AV_PIX_FMT_RGBA,
+            ffi::AVCOL_SPC_RGB,
+            ffi::AVCOL_RANGE_JPEG,
+        ));
     }
 }

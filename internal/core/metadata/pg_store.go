@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -123,7 +124,7 @@ func (r *PGRepository) Save(
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	stored, err := saveTx(ctx, tx, itemID, doc, lockedFields)
+	stored, err := saveTx(ctx, tx, itemID, doc, lockedFields, nil)
 	if err != nil {
 		return StoredMetadata{}, err
 	}
@@ -139,27 +140,6 @@ func (r *PGRepository) Save(
 func (r *PGRepository) Update(
 	ctx context.Context,
 	itemID int64,
-	fn UpdateFunc,
-) (StoredMetadata, error) {
-	return r.updateWithDeltaReason(ctx, itemID, "", fn)
-}
-
-// UpdateWithDeltaReason executes Update and, when PGRepository is wired with a
-// transactional bus (*bus.PGBus), publishes CatalogDeltaEvent inside the same
-// PostgreSQL transaction before commit.
-func (r *PGRepository) UpdateWithDeltaReason(
-	ctx context.Context,
-	itemID int64,
-	reason string,
-	fn UpdateFunc,
-) (StoredMetadata, error) {
-	return r.updateWithDeltaReason(ctx, itemID, reason, fn)
-}
-
-func (r *PGRepository) updateWithDeltaReason(
-	ctx context.Context,
-	itemID int64,
-	reason string,
 	fn UpdateFunc,
 ) (StoredMetadata, error) {
 	if err := ctx.Err(); err != nil {
@@ -195,12 +175,21 @@ func (r *PGRepository) updateWithDeltaReason(
 	}
 	existing = hydrated[0]
 
+	// Snapshot committed relations before fn runs so in-place mutations to
+	// existing.Canonical inside fn cannot mask real relation changes.
+	prev := existingRelationsSnapshot{
+		extIDs:      normalizeExternalIDs(existing.Canonical.ExternalIDs),
+		extRawCount: len(existing.Canonical.ExternalIDs),
+		entities:    prepareEntitiesForSync(existing.Canonical.Entities),
+		entRawCount: len(existing.Canonical.Entities),
+	}
+
 	doc, lockedFields, err := fn(existing, true)
 	if err != nil {
 		return StoredMetadata{}, err
 	}
 
-	stored, err := saveTx(ctx, tx, itemID, doc, lockedFields)
+	stored, err := saveTx(ctx, tx, itemID, doc, lockedFields, &prev)
 	if err != nil {
 		return StoredMetadata{}, err
 	}
@@ -210,12 +199,88 @@ func (r *PGRepository) updateWithDeltaReason(
 	return stored, nil
 }
 
+type existingRelationsSnapshot struct {
+	extIDs      map[string]string
+	extRawCount int
+	entities    []preparedEntity
+	entRawCount int
+}
+
+func loadExistingRelationsSnapshotTx(ctx context.Context, tx pgx.Tx, itemID int64) (existingRelationsSnapshot, error) {
+	batch := &pgx.Batch{}
+	batch.Queue(`
+		SELECT provider, ext_id
+		FROM catalog_item_external_ids
+		WHERE item_id = $1
+	`, itemID)
+	batch.Queue(`
+		SELECT e.kind, e.name, ie.role, ie.character_name, ie.sort_order
+		FROM item_entities ie
+		JOIN entities e ON e.id = ie.entity_id
+		WHERE ie.item_id = $1
+	`, itemID)
+
+	br := tx.SendBatch(ctx, batch)
+	defer func() { _ = br.Close() }()
+
+	extRows, err := br.Query()
+	if err != nil {
+		return existingRelationsSnapshot{}, fmt.Errorf("metadata: load existing external_ids %d: %w", itemID, err)
+	}
+	var (
+		extRawCount int
+		rawExt      map[string]string
+	)
+	for extRows.Next() {
+		var provider, extID string
+		if err := extRows.Scan(&provider, &extID); err != nil {
+			extRows.Close()
+			return existingRelationsSnapshot{}, fmt.Errorf("metadata: scan existing external_id %d: %w", itemID, err)
+		}
+		extRawCount++
+		if rawExt == nil {
+			rawExt = make(map[string]string, 4)
+		}
+		rawExt[provider] = extID
+	}
+	extRows.Close()
+	if err := extRows.Err(); err != nil {
+		return existingRelationsSnapshot{}, fmt.Errorf("metadata: iterate existing external_ids %d: %w", itemID, err)
+	}
+
+	entRows, err := br.Query()
+	if err != nil {
+		return existingRelationsSnapshot{}, fmt.Errorf("metadata: load existing item_entities %d: %w", itemID, err)
+	}
+	var rawEnt []metacodec.EntityRef
+	for entRows.Next() {
+		var ref metacodec.EntityRef
+		if err := entRows.Scan(&ref.Kind, &ref.Name, &ref.Role, &ref.Character, &ref.SortOrder); err != nil {
+			entRows.Close()
+			return existingRelationsSnapshot{}, fmt.Errorf("metadata: scan existing item_entity %d: %w", itemID, err)
+		}
+		rawEnt = append(rawEnt, ref)
+	}
+	entRows.Close()
+	if err := entRows.Err(); err != nil {
+		return existingRelationsSnapshot{}, fmt.Errorf("metadata: iterate existing item_entities %d: %w", itemID, err)
+	}
+
+	return existingRelationsSnapshot{
+		extIDs:      normalizeExternalIDs(rawExt),
+		extRawCount: extRawCount,
+		entities:    prepareEntitiesForSync(rawEnt),
+		entRawCount: len(rawEnt),
+	}, nil
+}
+
 func saveTx(
 	ctx context.Context,
 	tx pgx.Tx,
 	itemID int64,
 	doc metacodec.CanonicalMetadata,
 	lockedFields []string,
+	prev *existingRelationsSnapshot,
 ) (StoredMetadata, error) {
 	prepared, err := prepareCanonicalDoc(doc)
 	if err != nil {
@@ -326,13 +391,30 @@ func saveTx(
 		return StoredMetadata{}, fmt.Errorf("metadata: update catalog_items %d: %w", itemID, err)
 	}
 
-	if err := syncItemExternalIDsTx(ctx, tx, itemID, prepared.ExternalIDs); err != nil {
-		return StoredMetadata{}, err
+	var snap existingRelationsSnapshot
+	if prev != nil {
+		snap = *prev
+	} else {
+		snap, err = loadExistingRelationsSnapshotTx(ctx, tx, itemID)
+		if err != nil {
+			return StoredMetadata{}, err
+		}
 	}
 
-	references, err := syncItemEntitiesTx(ctx, tx, itemID, prepared.Entities)
-	if err != nil {
-		return StoredMetadata{}, err
+	nextExt := normalizeExternalIDs(prepared.ExternalIDs)
+	if snap.extRawCount != len(nextExt) || !maps.Equal(snap.extIDs, nextExt) {
+		if err := syncItemExternalIDsTx(ctx, tx, itemID, nextExt, snap.extRawCount > 0); err != nil {
+			return StoredMetadata{}, err
+		}
+	}
+
+	var references []libraryReferences
+	nextEnt := prepareEntitiesForSync(prepared.Entities)
+	if snap.entRawCount != len(nextEnt) || !slices.Equal(snap.entities, nextEnt) {
+		references, err = syncItemEntitiesTx(ctx, tx, itemID, prepared.Entities)
+		if err != nil {
+			return StoredMetadata{}, err
+		}
 	}
 
 	if len(prepared.Orderings) > 0 {
@@ -545,21 +627,30 @@ func (r *PGRepository) GetParentSeriesExternalIDs(ctx context.Context, itemID in
 	return out, nil
 }
 
-func syncItemExternalIDsTx(ctx context.Context, tx pgx.Tx, itemID int64, externalIDs map[string]string) error {
-	if _, err := tx.Exec(ctx, `DELETE FROM catalog_item_external_ids WHERE item_id = $1`, itemID); err != nil {
-		return fmt.Errorf("metadata: clear catalog_item_external_ids %d: %w", itemID, err)
-	}
+func normalizeExternalIDs(externalIDs map[string]string) map[string]string {
 	if len(externalIDs) == 0 {
 		return nil
 	}
-	norm := make(map[string]string, len(externalIDs))
+	var norm map[string]string
 	for k, v := range externalIDs {
 		provider := strings.ToLower(strings.TrimSpace(k))
 		extID := strings.TrimSpace(v)
 		if provider == "" || extID == "" {
 			continue
 		}
+		if norm == nil {
+			norm = make(map[string]string, len(externalIDs))
+		}
 		norm[provider] = extID
+	}
+	return norm
+}
+
+func syncItemExternalIDsTx(ctx context.Context, tx pgx.Tx, itemID int64, norm map[string]string, clearExisting bool) error {
+	if clearExisting {
+		if _, err := tx.Exec(ctx, `DELETE FROM catalog_item_external_ids WHERE item_id = $1`, itemID); err != nil {
+			return fmt.Errorf("metadata: clear catalog_item_external_ids %d: %w", itemID, err)
+		}
 	}
 	if len(norm) == 0 {
 		return nil

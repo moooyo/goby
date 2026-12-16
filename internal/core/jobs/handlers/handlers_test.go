@@ -320,3 +320,94 @@ func TestRunAssetLocalIngestSingleResolveAndMarkerDelegation(t *testing.T) {
 		t.Fatalf("LocalIngestMarker calls after sweeper path = %d, want 1", got)
 	}
 }
+
+func TestProbeMediaHandlerRoutesThroughAssetLocalIngest(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	q := jobs.NewPGQueue(pgtest.Open(t))
+	runner := jobs.NewRunner(q, jobs.RunnerConfig{
+		NodeID:              "test-node",
+		Concurrency:         1,
+		FallbackInterval:    10 * time.Millisecond,
+		MaintenanceInterval: time.Hour,
+		RetryBaseDelay:      time.Millisecond,
+	})
+
+	mem := storage.NewMemoryBackend()
+	defer mem.Close()
+
+	resolver := &countingAssetResolver{
+		meta: media.AssetMeta{
+			AssetID:       88,
+			LibraryID:     4,
+			ItemID:        601,
+			RelPath:       "probe-me.mkv",
+			MediaRevision: 3,
+			ProbeSource:   probe.SourcePending,
+		},
+		backend: mem,
+	}
+	analyzer := media.NewAnalyzer(media.AnalyzerConfig{
+		Prober: &stubLocalIngestProber{
+			facts: probe.AssetFacts{
+				Container:   "mkv",
+				DurationMS:  120_000,
+				ProbeSource: probe.SourceRust,
+				Chapters:    []probe.ChapterFacts{{StartMS: 0, EndMS: 120_000, Title: "Chapter 1"}},
+			},
+		},
+		ProbeRepo:     &stubLocalIngestProbeRepo{itemIDs: []int64{601}},
+		AssetResolver: resolver,
+	})
+
+	var markCalls atomic.Int64
+	RegisterAll(Deps{
+		NodeID:        "test-node",
+		Runner:        runner,
+		AssetResolver: resolver,
+		Analyzer:      analyzer,
+		LocalIngestMarker: func(context.Context, int64, int32) error {
+			markCalls.Add(1)
+			return nil
+		},
+	})
+
+	runner.Start(ctx)
+	defer runner.Stop()
+
+	jobID, inserted, err := runner.Enqueue(ctx, jobs.EnqueueRequest{
+		Kind:        jobs.KindProbeMedia,
+		ResourceKey: "asset:88:rev:3",
+		Payload: ingest.ProbeMediaPayload{
+			LibraryID:     4,
+			AssetID:       88,
+			RelPath:       "probe-me.mkv",
+			MediaRevision: 3,
+		},
+		MaxAttempts: 1,
+	})
+	if err != nil || !inserted {
+		t.Fatalf("enqueue probe_media: inserted=%v err=%v", inserted, err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		list, err := q.ListRecent(ctx, 20, jobs.StateDone, jobs.KindProbeMedia)
+		if err == nil {
+			for _, j := range list {
+				if j.ID == jobID {
+					if got := resolver.calls.Load(); got != 1 {
+						t.Fatalf("ResolveAsset calls = %d, want 1", got)
+					}
+					if got := markCalls.Load(); got != 0 {
+						t.Fatalf("probe_media must not invoke LocalIngestMarker, got %d calls", got)
+					}
+					return
+				}
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("probe_media job %d did not reach state %q in time", jobID, jobs.StateDone)
+}
