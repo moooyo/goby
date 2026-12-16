@@ -80,6 +80,7 @@ type Message struct {
 	SlabOutCap        int             `json:"slab_out_cap,omitempty"`
 	SlabOutLen        int             `json:"slab_out_len,omitempty"`
 	JobID             string          `json:"job_id,omitempty"`
+	StreamKey         string          `json:"stream_key,omitempty"`
 	Canceled          bool            `json:"canceled,omitempty"`
 	EncodeMS          int64           `json:"encode_ms,omitempty"`
 	Frames            int64           `json:"frames,omitempty"`

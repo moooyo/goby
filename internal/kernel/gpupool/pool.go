@@ -25,7 +25,7 @@ const (
 	// interactive transcoding workloads while elastic reaping (MinWarmProcs=1)
 	// keeps idle memory bounded to a single warm process.
 	DefaultPoolSize           = 4
-	DefaultMaxJobsPerHelper   = 256
+	DefaultMaxJobsPerHelper   = 4096
 	defaultStartupTimeout     = 10 * time.Second
 	defaultCancelTimeout      = 250 * time.Millisecond
 	defaultInputPumpDrainWait = 50 * time.Millisecond
@@ -469,9 +469,11 @@ func (p *Pool) Start(ctx context.Context) error {
 			"missing", len(errs),
 			"err", errors.Join(errs...),
 		)
+		p.mu.Lock()
 		for range errs {
-			p.startBg(p.respawnOne)
+			p.startRespawnLocked(false)
 		}
+		p.mu.Unlock()
 	}
 	if p.cfg.IdleReapTimeout > 0 {
 		p.startBg(p.reapIdleHelpersLoop)

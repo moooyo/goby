@@ -310,12 +310,6 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 		retained, runErr = sr.RunSeekableStreamWithHandle(runCtx, req, inHandle, st.setLiveSeek, emitArenaPart)
 		st.clearLiveSeek()
 		st.pinnedHandle = retained
-	} else if pr, ok := s.runner.(PinnedArenaBackendRunner); ok {
-		inHandle := st.pinnedHandle
-		st.pinnedHandle = nil
-		var retained *gpupool.Handle
-		retained, runErr = pr.RunStreamWithHandle(runCtx, req, inHandle, emitArenaPart)
-		st.pinnedHandle = retained
 	} else {
 		if st.pinnedHandle != nil {
 			st.pinnedHandle.Release()
@@ -1025,57 +1019,6 @@ func (s *Scheduler) clampBatchAgainstPeersLocked(sKey streamIdentity, startSeg i
 		}
 	}
 	return limit
-}
-
-// waitBusyBackoff waits up to wait before retrying after a backend ErrPoolBusy
-// rejection while still waking early if key becomes warm in local segcache or
-// a covering peer stream launches. Per-stream notifications ensure unrelated
-// streams never break the backoff timer.
-func (s *Scheduler) waitBusyBackoff(
-	ctx context.Context,
-	preemptCh <-chan struct{},
-	sKey streamIdentity,
-	key segcache.SegmentKey,
-	wait time.Duration,
-) error {
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
-
-	s.enterStreamWatch(sKey)
-	defer s.leaveStreamWatch(sKey)
-
-	_, hasResident := segcache.LocalStore(s.cache).(interface {
-		Resident(segcache.SegmentKey) bool
-	})
-	for {
-		notifyCh := s.streamNotifyCh(sKey)
-		if hasResident {
-			if segcache.Resident(s.cache, key) {
-				return nil
-			}
-		} else if _, cerr := segcache.LocalStore(s.cache).Get(ctx, key); cerr == nil {
-			return nil
-		}
-		s.mu.RLock()
-		hasPeer := !s.closed && s.findCoveringRunningStreamLocked(sKey, key.Index, nil) != nil
-		s.mu.RUnlock()
-		if hasPeer {
-			return nil
-		}
-
-		select {
-		case <-notifyCh:
-			continue
-		case <-timer.C:
-			return nil
-		case <-preemptCh:
-			return ErrPreempted
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-s.baseCtx.Done():
-			return ErrSchedulerClosed
-		}
-	}
 }
 
 // maybeReleaseSlotLocked returns the session's compute slot to the fair slot

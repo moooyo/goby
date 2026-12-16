@@ -13,7 +13,7 @@ use serde_json::value::RawValue;
 use crate::cancel::CancelState;
 use crate::slab::{JobInput, JobOutput, SlabMapping};
 use crate::wire::{
-    extract_spec_meta, parse_seek_spec, CtrlReader, HelloPayload, IncomingMessage, JobResult,
+    parse_seek_spec, resolve_run_meta, CtrlReader, HelloPayload, IncomingMessage, JobResult,
     OutgoingMessage, SlabRange, SocketControlWriter, WireError,
 };
 
@@ -805,6 +805,8 @@ fn run_ctrl_loop<DispatchFn, SeekFn, CancelFn, ShutdownFn, IsShutdownFn>(
             IncomingMessage::Run {
                 id,
                 kind,
+                job_id,
+                stream_key,
                 fds,
                 slab_in_offset,
                 slab_in_len,
@@ -812,7 +814,7 @@ fn run_ctrl_loop<DispatchFn, SeekFn, CancelFn, ShutdownFn, IsShutdownFn>(
                 slab_out_cap,
                 spec,
             } => {
-                let (job_id, stream_key) = extract_spec_meta(spec.as_deref());
+                let (job_id, stream_key) = resolve_run_meta(job_id, stream_key, spec.as_deref());
                 let slab = SlabRange {
                     in_offset: slab_in_offset,
                     in_len: slab_in_len,
@@ -1573,5 +1575,95 @@ mod tests {
             assert_eq!(j.kind, "transcode");
             disp.finish_job(j.id);
         }
+    }
+
+    #[test]
+    fn ctrl_loop_dispatches_outer_envelope_job_id_and_stream_key_without_spec_parse() {
+        use std::io::{Read, Write};
+
+        let disp = Arc::new(SingleSlotDispatcher::new());
+        let (mut host_sock, child_sock) = UnixStream::pair().expect("UnixStream::pair");
+        let child_read = child_sock.try_clone().expect("clone child_sock");
+        let child_writer = Arc::new(SocketControlWriter::new(child_sock));
+        let reader_disp = Arc::clone(&disp);
+        let reader_writer = Arc::clone(&child_writer);
+        let reader_thread = thread::spawn(move || {
+            let mut cr = CtrlReader::new(child_read);
+            run_ctrl_loop(
+                "test-helper",
+                &mut cr,
+                &reader_writer,
+                |id, kind, stream_key, fds, slab, spec, files| {
+                    reader_disp.dispatch(id, kind, stream_key, fds, slab, spec, files)
+                },
+                |id, fds, spec, files| {
+                    let _ = reader_disp.seek_job(id, fds, spec, files);
+                },
+                |id| reader_disp.cancel_job(id),
+                || reader_disp.trigger_shutdown(Some(&reader_writer)),
+                || reader_disp.is_shutdown(),
+            );
+        });
+
+        let send_frame = |sock: &mut UnixStream, raw: &serde_json::Value| {
+            let bytes = serde_json::to_vec(raw).expect("serialize frame");
+            let mut frame = Vec::with_capacity(4 + bytes.len());
+            frame.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+            frame.extend_from_slice(&bytes);
+            sock.write_all(&frame).expect("write frame");
+            sock.flush().expect("flush frame");
+        };
+        let recv_frame = |sock: &mut UnixStream| -> OutgoingMessage {
+            let mut hdr = [0u8; 4];
+            sock.read_exact(&mut hdr).expect("read reply len");
+            let len = u32::from_be_bytes(hdr) as usize;
+            let mut buf = vec![0u8; len];
+            sock.read_exact(&mut buf).expect("read reply payload");
+            serde_json::from_slice(&buf).expect("parse OutgoingMessage")
+        };
+
+        // 1. Dispatched job uses outer stream_key without parsing inner spec.
+        send_frame(
+            &mut host_sock,
+            &serde_json::json!({
+                "op": "run",
+                "id": 21,
+                "kind": "transcode",
+                "job_id": "outer-j21",
+                "stream_key": "outer-s21",
+                "fds": [],
+                "spec": {"job_id": "inner-ignored", "stream_key": "inner-ignored"}
+            }),
+        );
+        let j21 = disp.take_job().expect("job 21");
+        assert_eq!(j21.id, 21);
+        assert_eq!(j21.stream_key, "outer-s21");
+
+        // 2. Busy rejection echoes outer job_id directly without parsing inner spec.
+        send_frame(
+            &mut host_sock,
+            &serde_json::json!({
+                "op": "run",
+                "id": 22,
+                "kind": "remux_segment",
+                "job_id": "outer-j22",
+                "fds": [],
+                "spec": {"job_id": "inner-ignored"}
+            }),
+        );
+        assert_eq!(
+            recv_frame(&mut host_sock),
+            OutgoingMessage::Err {
+                id: 22,
+                job_id: "outer-j22".to_string(),
+                code: "busy".to_string(),
+                message: "worker slot busy".to_string(),
+                fallback_ok: true,
+            }
+        );
+
+        send_frame(&mut host_sock, &serde_json::json!({"op": "shutdown"}));
+        reader_thread.join().expect("ctrl loop join");
+        disp.finish_job(j21.id, &j21.stream_key);
     }
 }

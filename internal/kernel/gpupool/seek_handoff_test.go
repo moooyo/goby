@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -585,4 +587,203 @@ func TestHandle_SendSeekWireFramingAndArenaDelivery(t *testing.T) {
 	if handle.ActiveJobID() != 0 {
 		t.Fatalf("expected ActiveJobID == 0 after job exit, got %d", handle.ActiveJobID())
 	}
+}
+
+func TestPoolDefaultMaxJobsPerHelperIs4096(t *testing.T) {
+	if DefaultMaxJobsPerHelper != 4096 {
+		t.Fatalf("DefaultMaxJobsPerHelper = %d, want 4096", DefaultMaxJobsPerHelper)
+	}
+	pDefault := New(Config{CacheDir: t.TempDir()})
+	if pDefault.cfg.MaxJobsPerHelper != 4096 {
+		t.Fatalf("default cfg.MaxJobsPerHelper = %d, want 4096", pDefault.cfg.MaxJobsPerHelper)
+	}
+	pOverride := New(Config{MaxJobsPerHelper: 2, CacheDir: t.TempDir()})
+	if pOverride.cfg.MaxJobsPerHelper != 2 {
+		t.Fatalf("override cfg.MaxJobsPerHelper = %d, want 2", pOverride.cfg.MaxJobsPerHelper)
+	}
+}
+
+func TestExtractJobMetaFromSpecPopulatesOuterEnvelope(t *testing.T) {
+	jid, sk := extractJobMetaFromSpec(helperwire.JobStartPayload{
+		JobID:     " tc-1 ",
+		StreamKey: " a1:r1:h264:video ",
+	})
+	if jid != "tc-1" || sk != "a1:r1:h264:video" {
+		t.Fatalf("JobStartPayload meta = (%q, %q), want (tc-1, a1:r1:h264:video)", jid, sk)
+	}
+	jid, sk = extractJobMetaFromSpec(helperwire.RemuxSegmentSpec{JobID: "remux-seg-7"})
+	if jid != "remux-seg-7" || sk != "" {
+		t.Fatalf("RemuxSegmentSpec meta = (%q, %q), want (remux-seg-7, \"\")", jid, sk)
+	}
+	jid, sk = extractJobMetaFromSpec(&helperwire.ProbeSpec{JobID: "probe-9"})
+	if jid != "probe-9" || sk != "" {
+		t.Fatalf("*ProbeSpec meta = (%q, %q), want (probe-9, \"\")", jid, sk)
+	}
+	jid, sk = extractJobMetaFromSpec((*helperwire.ProbeSpec)(nil))
+	if jid != "" || sk != "" {
+		t.Fatalf("nil *ProbeSpec meta = (%q, %q), want empty", jid, sk)
+	}
+	jid, sk = extractJobMetaFromSpec(map[string]any{"job_id": "map-j", "stream_key": "map-s"})
+	if jid != "map-j" || sk != "map-s" {
+		t.Fatalf("map meta = (%q, %q), want (map-j, map-s)", jid, sk)
+	}
+}
+
+// TestPoolCheckoutReplacesRetiredAndDeadHelpersWithoutSpuriousErrPoolBusy
+// verifies under -race that slot-holding callers calling Checkout immediately
+// after helper retirement (MaxJobsPerHelper) or unexpected idle helper death
+// never hit spurious transient ErrPoolBusy or ErrHelperUnavailable, even with
+// a very short AcquireWait.
+func TestPoolCheckoutReplacesRetiredAndDeadHelpersWithoutSpuriousErrPoolBusy(t *testing.T) {
+	t.Run("retire_right_before_checkout_elastic_and_fixed", func(t *testing.T) {
+		for _, tc := range []struct {
+			name         string
+			minWarmProcs int
+			idleReap     time.Duration
+		}{
+			{name: "fixed_min_warm", minWarmProcs: 2, idleReap: 0},
+			{name: "elastic_min_warm_1", minWarmProcs: 1, idleReap: 5 * time.Minute},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv(envWantGPUPoolMock, "1")
+				t.Setenv(envGPUPoolMockLog, filepath.Join(t.TempDir(), "retire-checkout.log"))
+
+				p := New(Config{
+					HelperBin:          os.Args[0],
+					HelperArgs:         []string{"-test.run=^TestGPUPoolMockHelper$", "--"},
+					PoolSize:           2,
+					MinWarmProcs:       tc.minWarmProcs,
+					IdleReapTimeout:    tc.idleReap,
+					MaxJobsPerHelper:   1, // retire immediately on every Release
+					StartupTimeout:     5 * time.Second,
+					CancelTimeout:      2 * time.Second,
+					AcquireWait:        15 * time.Millisecond, // deliberately shorter than process spawn
+					RespawnBaseBackoff: 5 * time.Millisecond,
+					RespawnMaxBackoff:  25 * time.Millisecond,
+					CacheDir:           t.TempDir(),
+					Hardware:           hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware},
+				})
+				if err := p.Start(context.Background()); err != nil {
+					t.Fatalf("Start: %v", err)
+				}
+				defer func() { _ = p.Close(context.Background()) }()
+
+				// Two concurrent slot-holding workers matching PoolSize=2: each job
+				// retires its helper upon Release right before the next Checkout.
+				const rounds = 4
+				var wg sync.WaitGroup
+				errCh := make(chan error, 2*rounds)
+				for slot := range 2 {
+					wg.Add(1)
+					go func(slotID int) {
+						defer wg.Done()
+						for r := range rounds {
+							streamKey := fmt.Sprintf("slot-%d-round-%d", slotID, r)
+							h, err := p.Checkout(context.Background(), streamKey)
+							if err != nil {
+								errCh <- fmt.Errorf("slot %d round %d Checkout: %w", slotID, r, err)
+								return
+							}
+							var out bytes.Buffer
+							runErr := h.RunTranscode(context.Background(), helperwire.JobStartPayload{
+								JobID:      fmt.Sprintf("ok-s%d-r%d", slotID, r),
+								StreamKey:  streamKey,
+								Mode:       "window_cmaf",
+								InputMode:  "local_file",
+								VideoCodec: "h264",
+							}, nil, nil, func(rd io.Reader) (bool, error) {
+								_, cerr := io.Copy(&out, rd)
+								return false, cerr
+							})
+							h.Release()
+							if runErr != nil {
+								errCh <- fmt.Errorf("slot %d round %d RunTranscode: %w", slotID, r, runErr)
+								return
+							}
+							if out.Len() == 0 {
+								errCh <- fmt.Errorf("slot %d round %d empty output", slotID, r)
+								return
+							}
+						}
+					}(slot)
+				}
+				wg.Wait()
+				close(errCh)
+				for err := range errCh {
+					if errors.Is(err, ErrPoolBusy) {
+						t.Fatalf("spurious ErrPoolBusy during helper retirement: %v", err)
+					}
+					t.Fatalf("unexpected error during retirement checkout: %v", err)
+				}
+			})
+		}
+	})
+
+	t.Run("dead_idle_helper_replaced_synchronously_in_checkout", func(t *testing.T) {
+		t.Setenv(envWantGPUPoolMock, "1")
+		t.Setenv(envGPUPoolMockLog, filepath.Join(t.TempDir(), "dead-idle-checkout.log"))
+
+		p := New(Config{
+			HelperBin:        os.Args[0],
+			HelperArgs:       []string{"-test.run=^TestGPUPoolMockHelper$", "--"},
+			PoolSize:         1,
+			MaxJobsPerHelper: 16,
+			StartupTimeout:   5 * time.Second,
+			CancelTimeout:    2 * time.Second,
+			AcquireWait:      15 * time.Millisecond,
+			CacheDir:         t.TempDir(),
+			Hardware:         hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware},
+		})
+		if err := p.Start(context.Background()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = p.Close(context.Background()) }()
+
+		pids := p.ActiveHelperPIDs()
+		if len(pids) != 1 {
+			t.Fatalf("expected 1 initial helper, got %v", pids)
+		}
+		deadPID := pids[0]
+
+		// Kill the idle helper behind the pool's back and wait for its waitDone to close.
+		if err := syscall.Kill(deadPID, syscall.SIGKILL); err != nil {
+			t.Fatalf("SIGKILL idle helper %d: %v", deadPID, err)
+		}
+		snap := p.snapshotHelpers()
+		if len(snap) != 1 {
+			t.Fatalf("expected 1 helper in snapshot, got %d", len(snap))
+		}
+		select {
+		case <-snap[0].waitDone:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for killed helper %d waitDone", deadPID)
+		}
+
+		// Checkout must synchronously retire the dead idle helper, spawn a fresh
+		// replacement PID, and return a live Handle with zero ErrPoolBusy / ErrHelperUnavailable.
+		h, err := p.Checkout(context.Background(), "after-dead-idle")
+		if err != nil {
+			t.Fatalf("Checkout after idle helper death failed: %v", err)
+		}
+		defer h.Release()
+		if h.PID() == 0 || h.PID() == deadPID {
+			t.Fatalf("expected fresh replacement helper PID != %d, got %d", deadPID, h.PID())
+		}
+		var out bytes.Buffer
+		if err := h.RunTranscode(context.Background(), helperwire.JobStartPayload{
+			JobID:      "ok-after-dead-idle",
+			StreamKey:  "after-dead-idle",
+			Mode:       "window_cmaf",
+			InputMode:  "local_file",
+			VideoCodec: "h264",
+		}, nil, nil, func(rd io.Reader) (bool, error) {
+			_, cerr := io.Copy(&out, rd)
+			return false, cerr
+		}); err != nil {
+			t.Fatalf("RunTranscode on synchronously replaced helper failed: %v", err)
+		}
+		if out.Len() == 0 {
+			t.Fatal("expected non-empty output from replacement helper")
+		}
+	})
 }

@@ -401,6 +401,8 @@ pub enum IncomingMessage {
     Run {
         id: u64,
         kind: String,
+        job_id: Option<String>,
+        stream_key: Option<String>,
         fds: Vec<String>,
         slab_in_offset: usize,
         slab_in_len: usize,
@@ -432,6 +434,10 @@ impl<'de> Deserialize<'de> for IncomingMessage {
             id: u64,
             #[serde(default, deserialize_with = "deserialize_null_default")]
             kind: String,
+            #[serde(default)]
+            job_id: Option<String>,
+            #[serde(default)]
+            stream_key: Option<String>,
             #[serde(default, deserialize_with = "deserialize_null_default")]
             fds: Vec<String>,
             #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -465,6 +471,8 @@ impl<'de> Deserialize<'de> for IncomingMessage {
             OP_RUN => Ok(IncomingMessage::Run {
                 id: env.id,
                 kind: env.kind,
+                job_id: env.job_id,
+                stream_key: env.stream_key,
                 fds: env.fds,
                 slab_in_offset: env.slab_in_offset,
                 slab_in_len: env.slab_in_len,
