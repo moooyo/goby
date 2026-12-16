@@ -1,7 +1,7 @@
 use std::io::{self, Read, Write};
 
 pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
-pub const SCHEMA_VERSION: u32 = 5;
+pub const SCHEMA_VERSION: u32 = 6;
 
 const OP_HELLO: u8 = 1;
 const OP_PING: u8 = 2;
@@ -13,6 +13,8 @@ const OP_DELETE_LIBRARY: u8 = 7;
 const OP_COMMIT: u8 = 8;
 const OP_SEARCH: u8 = 9;
 const OP_SHUTDOWN: u8 = 10;
+const OP_INSERT_BATCH: u8 = 11;
+const OP_SET_WATERMARK: u8 = 12;
 
 const RESP_FLAG_ERROR: u8 = 1 << 0;
 const RESP_FLAG_STATS: u8 = 1 << 1;
@@ -37,6 +39,17 @@ pub enum Request {
     UpsertBatch {
         seq: u64,
         docs: Vec<SearchDocument>,
+        commit: bool,
+    },
+    InsertBatch {
+        seq: u64,
+        docs: Vec<SearchDocument>,
+        commit: bool,
+    },
+    SetWatermark {
+        seq: u64,
+        last_indexed_at_ms: i64,
+        ready: bool,
         commit: bool,
     },
     DeleteItems {
@@ -69,6 +82,8 @@ impl Request {
             | Request::Stats { seq }
             | Request::Reset { seq }
             | Request::UpsertBatch { seq, .. }
+            | Request::InsertBatch { seq, .. }
+            | Request::SetWatermark { seq, .. }
             | Request::DeleteItems { seq, .. }
             | Request::DeleteLibrary { seq, .. }
             | Request::Commit { seq, .. }
@@ -82,6 +97,8 @@ impl Request {
             self,
             Request::Reset { .. }
                 | Request::UpsertBatch { .. }
+                | Request::InsertBatch { .. }
+                | Request::SetWatermark { .. }
                 | Request::DeleteItems { .. }
                 | Request::DeleteLibrary { .. }
                 | Request::Commit { .. }
@@ -127,6 +144,8 @@ pub struct Response {
     pub schema_version: Option<u32>,
     pub doc_count: Option<u64>,
     pub segment_count: Option<usize>,
+    pub last_indexed_at_ms: Option<i64>,
+    pub ready: Option<bool>,
     pub item_ids: Option<Vec<i64>>,
 }
 
@@ -139,6 +158,8 @@ impl Response {
             schema_version: None,
             doc_count: None,
             segment_count: None,
+            last_indexed_at_ms: None,
+            ready: None,
             item_ids: None,
         }
     }
@@ -151,6 +172,8 @@ impl Response {
             schema_version: None,
             doc_count: None,
             segment_count: None,
+            last_indexed_at_ms: None,
+            ready: None,
             item_ids: None,
         }
     }
@@ -270,6 +293,41 @@ impl<'a> CursorReader<'a> {
     }
 }
 
+fn decode_docs(r: &mut CursorReader<'_>) -> io::Result<Vec<SearchDocument>> {
+    let count = r.read_u32()? as usize;
+    // Each doc has at least 42 bytes of fixed headers/length prefixes.
+    if count > r.remaining() / 18 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("doc count {count} exceeds frame bounds"),
+        ));
+    }
+    let mut docs = Vec::with_capacity(count);
+    for _ in 0..count {
+        let item_id = r.read_i64()?;
+        let library_id = r.read_i64()?;
+        let parental_rating = r.read_i16()?;
+        let kind = r.read_str()?;
+        let title = r.read_str()?;
+        let original_title = r.read_str()?;
+        let genres = r.read_str_vec()?;
+        let tags = r.read_str_vec()?;
+        let entity_names = r.read_str_vec()?;
+        docs.push(SearchDocument {
+            item_id,
+            library_id,
+            kind,
+            title,
+            original_title,
+            parental_rating,
+            genres,
+            tags,
+            entity_names,
+        });
+    }
+    Ok(docs)
+}
+
 pub fn decode_request(frame: &[u8]) -> io::Result<Request> {
     let mut r = CursorReader::new(frame);
     let op = r.read_u8()?;
@@ -281,38 +339,24 @@ pub fn decode_request(frame: &[u8]) -> io::Result<Request> {
         OP_RESET => Request::Reset { seq },
         OP_UPSERT_BATCH => {
             let commit = r.read_bool()?;
-            let count = r.read_u32()? as usize;
-            // Each doc has at least 42 bytes of fixed headers/length prefixes.
-            if count > r.remaining() / 18 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("doc count {count} exceeds frame bounds"),
-                ));
-            }
-            let mut docs = Vec::with_capacity(count);
-            for _ in 0..count {
-                let item_id = r.read_i64()?;
-                let library_id = r.read_i64()?;
-                let parental_rating = r.read_i16()?;
-                let kind = r.read_str()?;
-                let title = r.read_str()?;
-                let original_title = r.read_str()?;
-                let genres = r.read_str_vec()?;
-                let tags = r.read_str_vec()?;
-                let entity_names = r.read_str_vec()?;
-                docs.push(SearchDocument {
-                    item_id,
-                    library_id,
-                    kind,
-                    title,
-                    original_title,
-                    parental_rating,
-                    genres,
-                    tags,
-                    entity_names,
-                });
-            }
+            let docs = decode_docs(&mut r)?;
             Request::UpsertBatch { seq, docs, commit }
+        }
+        OP_INSERT_BATCH => {
+            let commit = r.read_bool()?;
+            let docs = decode_docs(&mut r)?;
+            Request::InsertBatch { seq, docs, commit }
+        }
+        OP_SET_WATERMARK => {
+            let last_indexed_at_ms = r.read_i64()?;
+            let ready = r.read_bool()?;
+            let commit = r.read_bool()?;
+            Request::SetWatermark {
+                seq,
+                last_indexed_at_ms,
+                ready,
+                commit,
+            }
         }
         OP_DELETE_ITEMS => {
             let commit = r.read_bool()?;
@@ -387,6 +431,8 @@ pub fn encode_response(resp: &Response, out: &mut Vec<u8>) -> io::Result<()> {
     if resp.schema_version.is_some()
         || resp.doc_count.is_some()
         || resp.segment_count.is_some()
+        || resp.last_indexed_at_ms.is_some()
+        || resp.ready.is_some()
     {
         flags |= RESP_FLAG_STATS;
     }
@@ -407,6 +453,8 @@ pub fn encode_response(resp: &Response, out: &mut Vec<u8>) -> io::Result<()> {
         out.extend_from_slice(&resp.schema_version.unwrap_or(0).to_le_bytes());
         out.extend_from_slice(&resp.doc_count.unwrap_or(0).to_le_bytes());
         out.extend_from_slice(&(resp.segment_count.unwrap_or(0) as u32).to_le_bytes());
+        out.extend_from_slice(&resp.last_indexed_at_ms.unwrap_or(0).to_le_bytes());
+        out.push(if resp.ready.unwrap_or(false) { 1 } else { 0 });
     }
     if let Some(ref ids) = resp.item_ids {
         out.extend_from_slice(&(ids.len() as u32).to_le_bytes());
@@ -529,6 +577,42 @@ mod tests {
             }
             _ => panic!("expected Search"),
         }
+        // Verify InsertBatch and SetWatermark decoding and write-lane classification.
+        let mut insert_buf = upsert_buf.clone();
+        insert_buf[0] = OP_INSERT_BATCH;
+        let insert = decode_request(&insert_buf).expect("decode insert_batch");
+        assert!(insert.is_write());
+        match insert {
+            Request::InsertBatch { docs, commit, .. } => {
+                assert!(commit);
+                assert_eq!(docs.len(), 1);
+                assert_eq!(docs[0].item_id, 101);
+            }
+            _ => panic!("expected InsertBatch"),
+        }
+
+        let mut wm_buf = Vec::new();
+        wm_buf.push(OP_SET_WATERMARK);
+        wm_buf.extend_from_slice(&9u64.to_le_bytes());
+        wm_buf.extend_from_slice(&1_700_000_000_123i64.to_le_bytes());
+        wm_buf.push(1); // ready=true
+        wm_buf.push(1); // commit=true
+        let wm_req = decode_request(&wm_buf).expect("decode set_watermark");
+        assert_eq!(wm_req.seq(), 9);
+        assert!(wm_req.is_write());
+        match wm_req {
+            Request::SetWatermark {
+                last_indexed_at_ms,
+                ready,
+                commit,
+                ..
+            } => {
+                assert_eq!(last_indexed_at_ms, 1_700_000_000_123);
+                assert!(ready);
+                assert!(commit);
+            }
+            _ => panic!("expected SetWatermark"),
+        }
     }
 
     #[test]
@@ -537,6 +621,8 @@ mod tests {
         resp.schema_version = Some(SCHEMA_VERSION);
         resp.doc_count = Some(123);
         resp.segment_count = Some(4);
+        resp.last_indexed_at_ms = Some(1_700_000_000_555);
+        resp.ready = Some(true);
         resp.item_ids = Some(vec![10, 20, 30]);
 
         let mut buf = Vec::new();
@@ -552,6 +638,8 @@ mod tests {
         assert_eq!(r.read_u32().unwrap(), SCHEMA_VERSION);
         assert_eq!(r.read_u64().unwrap(), 123);
         assert_eq!(r.read_u32().unwrap(), 4);
+        assert_eq!(r.read_i64().unwrap(), 1_700_000_000_555);
+        assert!(r.read_bool().unwrap());
         assert_eq!(r.read_i64_vec().unwrap(), vec![10, 20, 30]);
         r.ensure_eof().unwrap();
         assert!(read_frame(&mut cur).expect("eof").is_none());

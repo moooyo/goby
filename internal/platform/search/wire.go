@@ -11,7 +11,7 @@ const (
 	// MaxFrameBytes bounds a single IPC frame exchanged with goby-search.
 	MaxFrameBytes = 32 << 20
 	// SchemaVersion is the binary wire schema version negotiated during hello.
-	SchemaVersion = 5
+	SchemaVersion = 6
 )
 
 const (
@@ -25,6 +25,8 @@ const (
 	opCommit        uint8 = 8
 	opSearch        uint8 = 9
 	opShutdown      uint8 = 10
+	opInsertBatch   uint8 = 11
+	opSetWatermark  uint8 = 12
 
 	respFlagError   uint8 = 1 << 0
 	respFlagStats   uint8 = 1 << 1
@@ -43,6 +45,10 @@ func opName(op uint8) string {
 		return "reset"
 	case opUpsertBatch:
 		return "upsert_batch"
+	case opInsertBatch:
+		return "insert_batch"
+	case opSetWatermark:
+		return "set_watermark"
 	case opDeleteItems:
 		return "delete_items"
 	case opDeleteLibrary:
@@ -87,32 +93,38 @@ type SearchQuery struct {
 	Limit  int          `json:"limit,omitempty"`
 }
 
-// Stats reports live in-RAM Tantivy index counts.
+// Stats reports live Tantivy index counts and persisted watermark metadata.
 type Stats struct {
-	SchemaVersion uint32
-	DocCount      uint64
-	SegmentCount  int
+	SchemaVersion   uint32
+	DocCount        uint64
+	SegmentCount    int
+	LastIndexedAtMS int64
+	Ready           bool
 }
 
 type wireRequest struct {
-	Op        uint8
-	Seq       uint64
-	Docs      []Document
-	ItemIDs   []int64
-	LibraryID int64
-	Commit    bool
-	Query     *SearchQuery
-	RawQuery  []byte // pre-encoded binary SearchQuery body (avoids double encoding)
+	Op              uint8
+	Seq             uint64
+	Docs            []Document
+	ItemIDs         []int64
+	LibraryID       int64
+	LastIndexedAtMS int64
+	Ready           bool
+	Commit          bool
+	Query           *SearchQuery
+	RawQuery        []byte // pre-encoded binary SearchQuery body (avoids double encoding)
 }
 
 type wireResponse struct {
-	Seq           uint64
-	OK            bool
-	Error         string
-	SchemaVersion uint32
-	DocCount      uint64
-	SegmentCount  int
-	ItemIDs       []int64
+	Seq             uint64
+	OK              bool
+	Error           string
+	SchemaVersion   uint32
+	DocCount        uint64
+	SegmentCount    int
+	LastIndexedAtMS int64
+	Ready           bool
+	ItemIDs         []int64
 }
 
 func appendBool(dst []byte, v bool) []byte {
@@ -175,7 +187,7 @@ func encodeRequest(req wireRequest) ([]byte, error) {
 
 	switch req.Op {
 	case opHello, opPing, opStats, opReset, opCommit, opShutdown:
-	case opUpsertBatch:
+	case opUpsertBatch, opInsertBatch:
 		buf = appendBool(buf, req.Commit)
 		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(req.Docs)))
 		for i := range req.Docs {
@@ -190,6 +202,10 @@ func encodeRequest(req wireRequest) ([]byte, error) {
 			buf = appendStrSlice(buf, d.Tags)
 			buf = appendStrSlice(buf, d.EntityNames)
 		}
+	case opSetWatermark:
+		buf = binary.LittleEndian.AppendUint64(buf, uint64(req.LastIndexedAtMS))
+		buf = appendBool(buf, req.Ready)
+		buf = appendBool(buf, req.Commit)
 	case opDeleteItems:
 		buf = appendBool(buf, req.Commit)
 		buf = appendInt64Slice(buf, req.ItemIDs)
@@ -222,7 +238,7 @@ func encodeResponse(resp wireResponse) ([]byte, error) {
 	if resp.Error != "" {
 		flags |= respFlagError
 	}
-	if resp.SchemaVersion != 0 || resp.DocCount != 0 || resp.SegmentCount != 0 {
+	if resp.SchemaVersion != 0 || resp.DocCount != 0 || resp.SegmentCount != 0 || resp.LastIndexedAtMS != 0 || resp.Ready {
 		flags |= respFlagStats
 	}
 	if resp.ItemIDs != nil {
@@ -238,6 +254,8 @@ func encodeResponse(resp wireResponse) ([]byte, error) {
 		buf = binary.LittleEndian.AppendUint32(buf, resp.SchemaVersion)
 		buf = binary.LittleEndian.AppendUint64(buf, resp.DocCount)
 		buf = binary.LittleEndian.AppendUint32(buf, uint32(resp.SegmentCount))
+		buf = binary.LittleEndian.AppendUint64(buf, uint64(resp.LastIndexedAtMS))
+		buf = appendBool(buf, resp.Ready)
 	}
 	if flags&respFlagItemIDs != 0 {
 		buf = appendInt64Slice(buf, resp.ItemIDs)
@@ -281,13 +299,22 @@ func decodeResponse(buf []byte) (wireResponse, error) {
 		pos += n
 	}
 	if flags&respFlagStats != 0 {
-		if len(buf)-pos < 16 {
+		if len(buf)-pos < 25 {
 			return wireResponse{}, errors.New("search: truncated response stats")
 		}
 		resp.SchemaVersion = binary.LittleEndian.Uint32(buf[pos : pos+4])
 		resp.DocCount = binary.LittleEndian.Uint64(buf[pos+4 : pos+12])
 		resp.SegmentCount = int(binary.LittleEndian.Uint32(buf[pos+12 : pos+16]))
-		pos += 16
+		resp.LastIndexedAtMS = int64(binary.LittleEndian.Uint64(buf[pos+16 : pos+24]))
+		switch buf[pos+24] {
+		case 0:
+			resp.Ready = false
+		case 1:
+			resp.Ready = true
+		default:
+			return wireResponse{}, fmt.Errorf("search: invalid response ready byte %d", buf[pos+24])
+		}
+		pos += 25
 	}
 	if flags&respFlagItemIDs != 0 {
 		if len(buf)-pos < 4 {

@@ -191,6 +191,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	searchRuntime := catalog.NewSearchRuntime(catalog.SearchRuntimeConfig{
 		NodeID:      cfg.NodeID,
 		BinPath:     cfg.SearchBin,
+		IndexDir:    cfg.SearchIndexDir,
 		SearchStore: deps.SearchCatalogRepo,
 		CatalogRepo: deps.CatalogRepo,
 		Catalog:     catalogSvc,

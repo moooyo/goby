@@ -41,14 +41,47 @@ func TestWireFrameRoundTrip(t *testing.T) {
 		t.Fatalf("unexpected header: op=%d seq=%d", raw[4], binary.LittleEndian.Uint64(raw[5:13]))
 	}
 
-	// Verify binary response frame round-trip including stats + item_ids.
+	// Verify opInsertBatch and opSetWatermark encoding headers.
+	var insertBuf bytes.Buffer
+	insertReq := req
+	insertReq.Op = opInsertBatch
+	if err := writeFrame(&insertBuf, insertReq); err != nil {
+		t.Fatalf("writeFrame(insert_batch): %v", err)
+	}
+	if insertBuf.Bytes()[4] != opInsertBatch {
+		t.Fatalf("insert op=%d, want %d", insertBuf.Bytes()[4], opInsertBatch)
+	}
+
+	var wmBuf bytes.Buffer
+	if err := writeFrame(&wmBuf, wireRequest{
+		Op:              opSetWatermark,
+		Seq:             43,
+		LastIndexedAtMS: 1700000000123,
+		Ready:           true,
+		Commit:          true,
+	}); err != nil {
+		t.Fatalf("writeFrame(set_watermark): %v", err)
+	}
+	wmRaw := wmBuf.Bytes()
+	if len(wmRaw) != 4+1+8+8+1+1 {
+		t.Fatalf("set_watermark frame len=%d, want %d", len(wmRaw), 4+1+8+8+1+1)
+	}
+	if wmRaw[4] != opSetWatermark ||
+		int64(binary.LittleEndian.Uint64(wmRaw[13:21])) != 1700000000123 ||
+		wmRaw[21] != 1 || wmRaw[22] != 1 {
+		t.Fatalf("unexpected set_watermark payload: %x", wmRaw)
+	}
+
+	// Verify binary response frame round-trip including stats + watermark + item_ids.
 	wantResp := wireResponse{
-		Seq:           42,
-		OK:            true,
-		SchemaVersion: SchemaVersion,
-		DocCount:      99,
-		SegmentCount:  3,
-		ItemIDs:       []int64{1001, 1002},
+		Seq:             42,
+		OK:              true,
+		SchemaVersion:   SchemaVersion,
+		DocCount:        99,
+		SegmentCount:    3,
+		LastIndexedAtMS: 1700000000555,
+		Ready:           true,
+		ItemIDs:         []int64{1001, 1002},
 	}
 	framedResp, err := encodeResponse(wantResp)
 	if err != nil {
@@ -60,6 +93,7 @@ func TestWireFrameRoundTrip(t *testing.T) {
 	}
 	if !got.OK || got.Seq != 42 || got.SchemaVersion != SchemaVersion ||
 		got.DocCount != 99 || got.SegmentCount != 3 ||
+		got.LastIndexedAtMS != 1700000000555 || !got.Ready ||
 		len(got.ItemIDs) != 2 || got.ItemIDs[0] != 1001 || got.ItemIDs[1] != 1002 {
 		t.Fatalf("unexpected decoded response: %+v", got)
 	}

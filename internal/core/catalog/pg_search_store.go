@@ -11,18 +11,10 @@ import (
 )
 
 var (
-	_ SearchStore      = (*PGRepository)(nil)
-	_ searchClockStore = (*PGRepository)(nil)
+	_ SearchStore           = (*PGRepository)(nil)
+	_ searchClockStore      = (*PGRepository)(nil)
+	_ pagedSearchSweepStore = (*PGRepository)(nil)
 )
-
-const searchDocFromJoinsSQL = `
-LEFT JOIN LATERAL (
-	SELECT ARRAY_AGG(DISTINCT e.name) AS entity_names
-	FROM item_entities ie
-	JOIN entities e ON e.id = ie.entity_id
-	WHERE ie.item_id = ci.id
-) ent ON TRUE
-`
 
 const searchDocSelectColsSQL = `
 	ci.id,
@@ -39,6 +31,8 @@ const searchDocSelectColsSQL = `
 // Page live items before evaluating entity projections.
 // The library check must precede LIMIT: otherwise a page of deleted libraries
 // could look like the end of the catalog and truncate the cold rebuild.
+// Entities are aggregated once per page in a batched CTE rather than a per-row
+// LATERAL subquery.
 const searchDocPageSQL = `WITH page AS MATERIALIZED (
 	SELECT c.id, c.library_id, c.kind, c.title, c.original_title, c.parental_rating, c.genres, c.tags
 	FROM catalog_items c
@@ -46,8 +40,18 @@ const searchDocPageSQL = `WITH page AS MATERIALIZED (
 	WHERE c.deleted_at IS NULL AND `
 
 const searchDocProjectionSQL = `
+),
+ents AS (
+	SELECT ie.item_id, ARRAY_AGG(DISTINCT e.name) AS entity_names
+	FROM item_entities ie
+	JOIN entities e ON e.id = ie.entity_id
+	WHERE ie.item_id IN (SELECT id FROM page)
+	GROUP BY ie.item_id
 )
-SELECT ` + searchDocSelectColsSQL + ` FROM page ci ` + searchDocFromJoinsSQL + ` ORDER BY ci.id ASC`
+SELECT ` + searchDocSelectColsSQL + `
+FROM page ci
+LEFT JOIN ents ent ON ent.item_id = ci.id
+ORDER BY ci.id ASC`
 
 const searchDocsByIDsSQL = searchDocPageSQL + `c.id = ANY($1::bigint[])` + searchDocProjectionSQL
 const searchDocsPageAllSQL = searchDocPageSQL + `c.id > $1 ORDER BY c.id LIMIT $2` + searchDocProjectionSQL
@@ -141,6 +145,69 @@ func (r *PGRepository) FetchSearchItemIDsUpdatedSince(
 		return nil, nil, time.Time{}, fmt.Errorf("catalog: iterate updated search items: %w", err)
 	}
 	return upsertIDs, deleteIDs, serverNow.UTC(), nil
+}
+
+// FetchSearchItemIDsUpdatedPage keyset-paginates catalog_items in ascending
+// (search_updated_at, id) order using catalog_items_search_updated_at_idx so
+// large bulk scans stay strictly bounded per query.
+func (r *PGRepository) FetchSearchItemIDsUpdatedPage(
+	ctx context.Context,
+	afterUpdatedAt time.Time,
+	afterItemID int64,
+	limit int,
+) (upsertIDs []int64, deleteIDs []int64, nextCursor searchSweepCursor, rowCount int, serverNow time.Time, err error) {
+	if limit <= 0 {
+		limit = defaultSearchSweepPageSize
+	}
+	serverNow, err = r.SearchServerNow(ctx)
+	if err != nil {
+		return nil, nil, searchSweepCursor{}, 0, time.Time{}, err
+	}
+	rows, err := r.pool.Query(ctx, `
+		SELECT ci.id, ci.search_updated_at, (ci.deleted_at IS NOT NULL OR l.deleted_at IS NOT NULL) AS is_deleted
+		FROM catalog_items ci
+		JOIN libraries l ON l.id = ci.library_id
+		WHERE (ci.search_updated_at, ci.id) > ($1, $2)
+		ORDER BY ci.search_updated_at ASC, ci.id ASC
+		LIMIT $3`,
+		afterUpdatedAt.UTC(), afterItemID, limit,
+	)
+	if err != nil {
+		return nil, nil, searchSweepCursor{}, 0, time.Time{}, fmt.Errorf(
+			"catalog: fetch search items updated page after (%s, %d): %w",
+			afterUpdatedAt.UTC().Format(time.RFC3339), afterItemID, err,
+		)
+	}
+	defer rows.Close()
+
+	nextCursor = searchSweepCursor{
+		UpdatedAt: afterUpdatedAt.UTC(),
+		ItemID:    afterItemID,
+	}
+	for rows.Next() {
+		var (
+			id        int64
+			updatedAt time.Time
+			isDeleted bool
+		)
+		if err := rows.Scan(&id, &updatedAt, &isDeleted); err != nil {
+			return nil, nil, searchSweepCursor{}, 0, time.Time{}, fmt.Errorf("catalog: scan updated search item page: %w", err)
+		}
+		rowCount++
+		nextCursor = searchSweepCursor{
+			UpdatedAt: updatedAt.UTC(),
+			ItemID:    id,
+		}
+		if isDeleted {
+			deleteIDs = append(deleteIDs, id)
+		} else {
+			upsertIDs = append(upsertIDs, id)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, searchSweepCursor{}, 0, time.Time{}, fmt.Errorf("catalog: iterate updated search item page: %w", err)
+	}
+	return upsertIDs, deleteIDs, nextCursor, rowCount, serverNow.UTC(), nil
 }
 
 // FetchSearchDocsByItemIDs loads lean active Tantivy search documents for itemIDs
