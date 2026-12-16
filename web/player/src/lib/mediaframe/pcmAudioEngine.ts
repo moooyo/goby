@@ -1,0 +1,594 @@
+// AudioWorklet-backed planar Float32 PCM playback engine synced to an HTMLVideoElement.
+// Bypasses the 5-hop WASM FLAC encode -> ISO-BMFF mux -> MSE SourceBuffer -> browser
+// fMP4 demux -> browser FLAC decode pipeline for TrueHD/MLP/DTS/AC-3/E-AC-3 tracks.
+
+import {
+  PCM_RING_DEFAULT_CAPACITY_SEC,
+  PCM_WORKLET_PROCESSOR_NAME,
+  type PcmWorkletCommand,
+} from './audioWorkletProcessor.ts';
+
+export const PCM_BUFFER_AHEAD_SEC = 7.0;
+export const PCM_RESUME_BUFFER_AHEAD_SEC = 3.5;
+
+export interface PcmAudioSegment {
+  readonly channels: Float32Array[];
+  readonly frames: number;
+  readonly sampleRate: number;
+  readonly ptsSec: number;
+}
+
+export interface PcmMessagePortLike {
+  postMessage(message: PcmWorkletCommand, transfer?: Transferable[]): void;
+}
+
+export interface PcmWorkletNodeLike {
+  readonly port: PcmMessagePortLike;
+  connect(dest: unknown): unknown;
+  disconnect?(): void;
+}
+
+export interface PcmGainNodeLike {
+  readonly gain: {
+    value: number;
+    setTargetAtTime?(target: number, startTime: number, timeConstant: number): unknown;
+  };
+  connect(dest: unknown): unknown;
+  disconnect?(): void;
+}
+
+export interface PcmAudioContextLike {
+  readonly sampleRate: number;
+  readonly state: string;
+  readonly currentTime?: number;
+  readonly destination: { readonly maxChannelCount?: number };
+  readonly audioWorklet: {
+    addModule(moduleUrl: string): Promise<void>;
+  };
+  createGain(): PcmGainNodeLike;
+  resume(): Promise<void>;
+  close(): Promise<void>;
+}
+
+export interface PcmAudioEngineDeps {
+  readonly createAudioContext?: (sampleRate: number) => PcmAudioContextLike;
+  readonly createWorkletNode?: (
+    ctx: PcmAudioContextLike,
+    name: string,
+    options: {
+      numberOfInputs: number;
+      numberOfOutputs: number;
+      outputChannelCount: number[];
+      processorOptions: {
+        channels: number;
+        sampleRate: number;
+        capacityFrames: number;
+      };
+    },
+  ) => PcmWorkletNodeLike;
+  readonly resolveWorkletModuleUrl?: () => Promise<string>;
+  readonly bufferAheadSec?: number;
+  readonly resumeBufferAheadSec?: number;
+}
+
+function createSyntheticTimeRanges(startSec: number, endSec: number): TimeRanges {
+  const valid = Number.isFinite(startSec) && Number.isFinite(endSec) && endSec > startSec;
+  return {
+    get length(): number {
+      return valid ? 1 : 0;
+    },
+    start(index: number): number {
+      if (!valid || index !== 0) {
+        throw new RangeError('TimeRanges index out of bounds');
+      }
+      return startSec;
+    },
+    end(index: number): number {
+      if (!valid || index !== 0) {
+        throw new RangeError('TimeRanges index out of bounds');
+      }
+      return endSec;
+    },
+  };
+}
+
+function isContextResumable(state: string): boolean {
+  return state === 'suspended' || state === 'interrupted';
+}
+
+async function defaultResolveWorkletModuleUrl(): Promise<string> {
+  // Uses Vite's same-origin `'self'` compiled bundle URL (never `blob:`),
+  // complying strictly with Goby's `script-src 'self' 'wasm-unsafe-eval'` CSP.
+  const mod = (await import('./audioWorkletProcessor.ts?worker&url')) as {
+    default: string;
+  };
+  return mod.default;
+}
+
+/**
+ * Manages an `AudioContext` + `AudioWorkletNode` (`goby-pcm-ring-processor`) +
+ * `GainNode` synced to `<video>` playback state, volume/mute, playbackRate,
+ * seeking, and rAF clock ticks.
+ */
+export class PcmAudioEngine {
+  private readonly deps: PcmAudioEngineDeps;
+  private readonly bufferAheadSec: number;
+  private readonly resumeBufferAheadSec: number;
+
+  private video: HTMLVideoElement | null = null;
+  private audioCtx: PcmAudioContextLike | null = null;
+  private workletNode: PcmWorkletNodeLike | null = null;
+  private gainNode: PcmGainNodeLike | null = null;
+
+  private sampleRate = 48_000;
+  private channels = 2;
+  private maxChannels = 2;
+  private initialized = false;
+  private disposed = false;
+  private playing = false;
+  private rafId: number | null = null;
+
+  private bufferedStartSec = 0;
+  private bufferedEndSecVal = 0;
+  private hasBufferedData = false;
+  private pausedForForwardBuffer = false;
+  private backpressureWake: Array<() => void> = [];
+
+  constructor(deps: PcmAudioEngineDeps = {}) {
+    this.deps = deps;
+    this.bufferAheadSec = deps.bufferAheadSec ?? PCM_BUFFER_AHEAD_SEC;
+    this.resumeBufferAheadSec = deps.resumeBufferAheadSec ?? PCM_RESUME_BUFFER_AHEAD_SEC;
+  }
+
+  /**
+   * Returns true when the current runtime provides `AudioContext` + `AudioWorkletNode`.
+   */
+  static isSupported(): boolean {
+    if (typeof window === 'undefined') return false;
+    type AudioCtorLike = (new (...args: never[]) => unknown) & {
+      prototype?: Record<string, unknown>;
+    };
+    const win = window as unknown as {
+      AudioContext?: AudioCtorLike;
+      webkitAudioContext?: AudioCtorLike;
+      AudioWorkletNode?: unknown;
+    };
+    const Ctor = win.AudioContext ?? win.webkitAudioContext;
+    if (typeof Ctor !== 'function' || typeof win.AudioWorkletNode !== 'function') {
+      return false;
+    }
+    return Boolean(Ctor.prototype && 'audioWorklet' in Ctor.prototype);
+  }
+
+  getSampleRate(): number {
+    return this.sampleRate;
+  }
+
+  getChannels(): number {
+    return this.channels;
+  }
+
+  getMaxChannels(): number {
+    return this.maxChannels;
+  }
+
+  getAudioContext(): PcmAudioContextLike | null {
+    return this.audioCtx;
+  }
+
+  getOutputNode(): PcmGainNodeLike | null {
+    return this.gainNode;
+  }
+
+  async init(
+    videoEl: HTMLVideoElement,
+    sampleRate = 48_000,
+    channels = 2,
+  ): Promise<void> {
+    if (this.disposed) {
+      throw new Error('PcmAudioEngine has been disposed');
+    }
+    if (this.initialized) return;
+
+    const requestedSr =
+      Number.isFinite(sampleRate) && sampleRate > 0 ? Math.floor(sampleRate) : 48_000;
+    const ctx = this.createContext(requestedSr);
+    const actualSr =
+      Number.isFinite(ctx.sampleRate) && ctx.sampleRate > 0
+        ? Math.floor(ctx.sampleRate)
+        : requestedSr;
+    const hwMaxCh =
+      typeof ctx.destination.maxChannelCount === 'number' &&
+      ctx.destination.maxChannelCount > 0
+        ? Math.min(8, Math.floor(ctx.destination.maxChannelCount))
+        : 2;
+    const clampedCh = Math.max(1, Math.min(hwMaxCh, Math.floor(channels || 2)));
+    const capacityFrames = Math.max(128, Math.round(actualSr * PCM_RING_DEFAULT_CAPACITY_SEC));
+
+    try {
+      const moduleUrl = await (this.deps.resolveWorkletModuleUrl ?? defaultResolveWorkletModuleUrl)();
+      if (this.disposed) {
+        await ctx.close().catch(() => undefined);
+        return;
+      }
+      await ctx.audioWorklet.addModule(moduleUrl);
+      if (this.disposed) {
+        await ctx.close().catch(() => undefined);
+        return;
+      }
+
+      const workletOpts = {
+        numberOfInputs: 0,
+        numberOfOutputs: 1,
+        outputChannelCount: [clampedCh],
+        processorOptions: {
+          channels: clampedCh,
+          sampleRate: actualSr,
+          capacityFrames,
+        },
+      };
+      const node = this.createWorkletNode(ctx, PCM_WORKLET_PROCESSOR_NAME, workletOpts);
+      const gain = ctx.createGain();
+      node.connect(gain);
+      gain.connect(ctx.destination);
+
+      this.video = videoEl;
+      this.audioCtx = ctx;
+      this.workletNode = node;
+      this.gainNode = gain;
+      this.sampleRate = actualSr;
+      this.channels = clampedCh;
+      this.maxChannels = hwMaxCh;
+      this.initialized = true;
+
+      this.syncVolume();
+      this.bindVideoEvents(videoEl);
+
+      const isCurrentlyPlaying = !videoEl.paused && !videoEl.ended && videoEl.readyState >= 2;
+      this.playing = isCurrentlyPlaying;
+      this.postSync(isCurrentlyPlaying);
+      if (isCurrentlyPlaying) {
+        this.resumeContextIfNeeded();
+        this.startRafSync();
+      }
+    } catch (err) {
+      await ctx.close().catch(() => undefined);
+      throw err;
+    }
+  }
+
+  /**
+   * Transfers planar `Float32Array[]` PCM frames directly to the AudioWorklet ring buffer.
+   */
+  appendPcmSegment(segment: PcmAudioSegment): void {
+    if (this.disposed || !this.workletNode) return;
+    if (segment.frames <= 0 || segment.channels.length === 0) return;
+
+    const sr =
+      segment.sampleRate > 0 && Number.isFinite(segment.sampleRate)
+        ? segment.sampleRate
+        : this.sampleRate;
+    const ptsSec = Number.isFinite(segment.ptsSec) ? Math.max(0, segment.ptsSec) : 0;
+    const segDurSec = segment.frames / sr;
+    const segEndSec = ptsSec + segDurSec;
+
+    if (!this.hasBufferedData) {
+      this.bufferedStartSec = ptsSec;
+      this.bufferedEndSecVal = segEndSec;
+      this.hasBufferedData = true;
+    } else {
+      if (ptsSec < this.bufferedStartSec) {
+        this.bufferedStartSec = ptsSec;
+      }
+      if (segEndSec > this.bufferedEndSecVal) {
+        this.bufferedEndSecVal = segEndSec;
+      }
+      const minStart = this.bufferedEndSecVal - PCM_RING_DEFAULT_CAPACITY_SEC;
+      if (this.bufferedStartSec < minStart) {
+        this.bufferedStartSec = Math.max(0, minStart);
+      }
+    }
+
+    const transfer: Transferable[] = [];
+    const seen = new Set<ArrayBufferLike>();
+    for (const ch of segment.channels) {
+      if (ch.buffer instanceof ArrayBuffer && !seen.has(ch.buffer)) {
+        seen.add(ch.buffer);
+        transfer.push(ch.buffer);
+      }
+    }
+
+    this.workletNode.port.postMessage(
+      {
+        kind: 'push',
+        channels: segment.channels,
+        frames: segment.frames,
+        ptsSec,
+        sampleRate: sr,
+      },
+      transfer,
+    );
+  }
+
+  /**
+   * Immediately flushes the AudioWorklet ring buffer to `targetTimeSec` for instant
+   * seek repositioning with zero FLAC re-encode or MSE SourceBuffer removal stall.
+   */
+  flush(targetTimeSec: number): void {
+    const clampedTarget = Number.isFinite(targetTimeSec) ? Math.max(0, targetTimeSec) : 0;
+    this.bufferedStartSec = clampedTarget;
+    this.bufferedEndSecVal = clampedTarget;
+    this.hasBufferedData = false;
+    this.pausedForForwardBuffer = false;
+    if (!this.disposed && this.workletNode) {
+      this.workletNode.port.postMessage({
+        kind: 'flush',
+        targetTimeSec: clampedTarget,
+      });
+    }
+    this.wakeBackpressure();
+  }
+
+  bufferedEndSec(): number {
+    return this.hasBufferedData ? this.bufferedEndSecVal : 0;
+  }
+
+  getBufferedAheadSec(nowSec?: number): number {
+    if (!this.hasBufferedData) return 0;
+    const now = nowSec ?? this.video?.currentTime ?? 0;
+    if (now < this.bufferedStartSec - 0.5 || now > this.bufferedEndSecVal) {
+      return 0;
+    }
+    return Math.max(0, this.bufferedEndSecVal - now);
+  }
+
+  getBufferedTimeRanges(): TimeRanges {
+    if (!this.hasBufferedData || this.bufferedEndSecVal <= this.bufferedStartSec) {
+      return createSyntheticTimeRanges(0, 0);
+    }
+    return createSyntheticTimeRanges(this.bufferedStartSec, this.bufferedEndSecVal);
+  }
+
+  onTimeUpdate(nowSec: number): void {
+    if (this.disposed) return;
+    if (this.hasBufferedData && nowSec > this.bufferedStartSec) {
+      // Advance tracked ring head as audio plays past older frames.
+      const playedStart = Math.min(this.bufferedEndSecVal, Math.max(this.bufferedStartSec, nowSec - 0.1));
+      if (playedStart > this.bufferedStartSec) {
+        this.bufferedStartSec = playedStart;
+      }
+    }
+    if (this.getBufferedAheadSec(nowSec) < this.resumeBufferAheadSec) {
+      this.pausedForForwardBuffer = false;
+      this.wakeBackpressure();
+    }
+  }
+
+  /**
+   * Backpressure guard keeping the 12-second AudioWorklet ring buffer filled
+   * comfortably ahead of playback without overflowing unread PCM frames.
+   */
+  async waitForBudget(isStale: () => boolean, signal: AbortSignal): Promise<void> {
+    while (!this.disposed && !isStale() && !signal.aborted) {
+      const ahead = this.getBufferedAheadSec();
+      if (ahead >= this.bufferAheadSec) {
+        this.pausedForForwardBuffer = true;
+      } else if (this.pausedForForwardBuffer && ahead < this.resumeBufferAheadSec) {
+        this.pausedForForwardBuffer = false;
+      }
+      if (!this.pausedForForwardBuffer) {
+        return;
+      }
+      await new Promise<void>((resolve) => {
+        const onAbort = () => resolve();
+        signal.addEventListener('abort', onAbort, { once: true });
+        this.backpressureWake.push(() => {
+          signal.removeEventListener('abort', onAbort);
+          resolve();
+        });
+      });
+    }
+  }
+
+  wakeBackpressure(): void {
+    if (this.backpressureWake.length === 0) return;
+    const cbs = this.backpressureWake.splice(0, this.backpressureWake.length);
+    for (const cb of cbs) cb();
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.playing = false;
+    this.stopRafSync();
+    if (this.video) {
+      this.unbindVideoEvents(this.video);
+      this.video = null;
+    }
+    if (this.workletNode) {
+      try {
+        this.workletNode.port.postMessage({ kind: 'flush', targetTimeSec: 0 });
+        this.workletNode.disconnect?.();
+      } catch {
+        // Ignore teardown errors.
+      }
+      this.workletNode = null;
+    }
+    if (this.gainNode) {
+      try {
+        this.gainNode.disconnect?.();
+      } catch {
+        // Ignore teardown errors.
+      }
+      this.gainNode = null;
+    }
+    if (this.audioCtx) {
+      void this.audioCtx.close().catch(() => undefined);
+      this.audioCtx = null;
+    }
+    this.hasBufferedData = false;
+    this.initialized = false;
+    this.wakeBackpressure();
+  }
+
+  private createContext(sampleRate: number): PcmAudioContextLike {
+    if (this.deps.createAudioContext) {
+      return this.deps.createAudioContext(sampleRate);
+    }
+    const win = window as unknown as {
+      AudioContext?: new (opts?: AudioContextOptions) => PcmAudioContextLike;
+      webkitAudioContext?: new (opts?: AudioContextOptions) => PcmAudioContextLike;
+    };
+    const Ctor = win.AudioContext ?? win.webkitAudioContext;
+    if (!Ctor) {
+      throw new Error('AudioContext is not supported in this browser');
+    }
+    return new Ctor({ sampleRate, latencyHint: 'interactive' });
+  }
+
+  private createWorkletNode(
+    ctx: PcmAudioContextLike,
+    name: string,
+    options: {
+      numberOfInputs: number;
+      numberOfOutputs: number;
+      outputChannelCount: number[];
+      processorOptions: {
+        channels: number;
+        sampleRate: number;
+        capacityFrames: number;
+      };
+    },
+  ): PcmWorkletNodeLike {
+    if (this.deps.createWorkletNode) {
+      return this.deps.createWorkletNode(ctx, name, options);
+    }
+    return new AudioWorkletNode(
+      ctx as unknown as BaseAudioContext,
+      name,
+      options,
+    ) as unknown as PcmWorkletNodeLike;
+  }
+
+  private resumeContextIfNeeded(): void {
+    if (this.audioCtx && isContextResumable(this.audioCtx.state)) {
+      void this.audioCtx.resume().catch(() => undefined);
+    }
+  }
+
+  private syncVolume(): void {
+    if (!this.gainNode || !this.video) return;
+    const rawVol = Number.isFinite(this.video.volume) ? this.video.volume : 1;
+    const targetGain = this.video.muted ? 0 : Math.max(0, Math.min(1, rawVol));
+    const now = this.audioCtx?.currentTime;
+    if (
+      typeof this.gainNode.gain.setTargetAtTime === 'function' &&
+      typeof now === 'number' &&
+      Number.isFinite(now)
+    ) {
+      this.gainNode.gain.setTargetAtTime(targetGain, now, 0.01);
+    } else {
+      this.gainNode.gain.value = targetGain;
+    }
+  }
+
+  private postSync(isPlaying: boolean): void {
+    if (this.disposed || !this.workletNode || !this.video) return;
+    const rate =
+      Number.isFinite(this.video.playbackRate) && this.video.playbackRate > 0
+        ? this.video.playbackRate
+        : 1.0;
+    this.workletNode.port.postMessage({
+      kind: 'sync',
+      videoTimeSec: Math.max(0, this.video.currentTime || 0),
+      playing: isPlaying,
+      playbackRate: rate,
+    });
+  }
+
+  private startRafSync(): void {
+    if (this.rafId !== null || this.disposed) return;
+    if (typeof requestAnimationFrame !== 'function') return;
+    const tick = () => {
+      this.rafId = null;
+      if (this.disposed || !this.playing || !this.video) return;
+      const nowSec = Math.max(0, this.video.currentTime || 0);
+      this.postSync(true);
+      this.onTimeUpdate(nowSec);
+      this.rafId = requestAnimationFrame(tick);
+    };
+    this.rafId = requestAnimationFrame(tick);
+  }
+
+  private stopRafSync(): void {
+    if (this.rafId !== null) {
+      if (typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(this.rafId);
+      }
+      this.rafId = null;
+    }
+  }
+
+  private readonly handlePlay = (): void => {
+    if (this.disposed) return;
+    this.playing = true;
+    this.resumeContextIfNeeded();
+    this.postSync(true);
+    this.startRafSync();
+  };
+
+  private readonly handlePauseOrStall = (): void => {
+    if (this.disposed) return;
+    this.playing = false;
+    this.stopRafSync();
+    this.postSync(false);
+  };
+
+  private readonly handleSeeking = (): void => {
+    if (this.disposed || !this.video) return;
+    this.postSync(false);
+  };
+
+  private readonly handleRateChange = (): void => {
+    if (this.disposed) return;
+    this.postSync(this.playing);
+  };
+
+  private readonly handleVolumeChange = (): void => {
+    if (this.disposed) return;
+    this.syncVolume();
+  };
+
+  private readonly handleTimeUpdate = (): void => {
+    if (this.disposed || !this.video) return;
+    const nowSec = Math.max(0, this.video.currentTime || 0);
+    this.postSync(this.playing);
+    this.onTimeUpdate(nowSec);
+  };
+
+  private bindVideoEvents(video: HTMLVideoElement): void {
+    video.addEventListener('play', this.handlePlay);
+    video.addEventListener('playing', this.handlePlay);
+    video.addEventListener('pause', this.handlePauseOrStall);
+    video.addEventListener('waiting', this.handlePauseOrStall);
+    video.addEventListener('stalled', this.handlePauseOrStall);
+    video.addEventListener('ended', this.handlePauseOrStall);
+    video.addEventListener('seeking', this.handleSeeking);
+    video.addEventListener('ratechange', this.handleRateChange);
+    video.addEventListener('volumechange', this.handleVolumeChange);
+    video.addEventListener('timeupdate', this.handleTimeUpdate);
+  }
+
+  private unbindVideoEvents(video: HTMLVideoElement): void {
+    video.removeEventListener('play', this.handlePlay);
+    video.removeEventListener('playing', this.handlePlay);
+    video.removeEventListener('pause', this.handlePauseOrStall);
+    video.removeEventListener('waiting', this.handlePauseOrStall);
+    video.removeEventListener('stalled', this.handlePauseOrStall);
+    video.removeEventListener('ended', this.handlePauseOrStall);
+    video.removeEventListener('seeking', this.handleSeeking);
+    video.removeEventListener('ratechange', this.handleRateChange);
+    video.removeEventListener('volumechange', this.handleVolumeChange);
+    video.removeEventListener('timeupdate', this.handleTimeUpdate);
+  }
+}

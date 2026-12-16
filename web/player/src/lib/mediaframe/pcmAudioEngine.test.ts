@@ -1,0 +1,953 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import type { NativeStreamManifestDTO } from '@goby/shared/nativeSdk';
+import {
+  PCM_ANTI_CLICK_FADE_FRAMES,
+  PCM_DRIFT_SNAP_THRESHOLD_SEC,
+  PCM_WORKLET_PROCESSOR_NAME,
+  PcmRingBuffer,
+  type PcmWorkletCommand,
+} from './audioWorkletProcessor.ts';
+import {
+  PcmAudioEngine,
+  type PcmAudioContextLike,
+  type PcmAudioSegment,
+  type PcmGainNodeLike,
+  type PcmWorkletNodeLike,
+} from './pcmAudioEngine.ts';
+import { mapAudioCodecToGbraId, WasmAudioWorkerClient } from './wasmAudioClient.ts';
+import { NativeMediaFramePlayer, type DetectedMseEngine } from './msePlayer.ts';
+
+function approx(actual: number, expected: number, eps = 1e-5, msg?: string): void {
+  assert.ok(
+    Math.abs(actual - expected) <= eps,
+    msg ?? `expected ${actual} ≈ ${expected} (±${eps})`,
+  );
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 2000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  assert.fail(`waitFor timed out after ${timeoutMs}ms`);
+}
+
+// ---------------------------------------------------------------------------
+// 1. PcmRingBuffer unit tests
+// ---------------------------------------------------------------------------
+
+test('PcmRingBuffer handles planar multi-channel push/pull across circular wraparound', () => {
+  const ring = new PcmRingBuffer(6, 256, 48_000);
+  const makePlanar = (frames: number, offset: number): Float32Array[] =>
+    Array.from({ length: 6 }, (_, ch) => {
+      const arr = new Float32Array(frames);
+      for (let i = 0; i < frames; i += 1) {
+        arr[i] = ch * 1000 + offset + i;
+      }
+      return arr;
+    });
+
+  // Push 200 frames, pull 128 -> readPos=128, writePos=200, available=72.
+  assert.equal(ring.push(makePlanar(200, 0), 1.0, 48_000), 200);
+  assert.equal(ring.getAvailableFrames(), 200);
+  approx(ring.getReadPtsSec(), 1.0);
+  approx(ring.getWritePtsSec(), 1.0 + 200 / 48_000);
+
+  const out1 = Array.from({ length: 6 }, () => new Float32Array(128));
+  assert.equal(ring.pull(out1, 128), 128);
+  for (let ch = 0; ch < 6; ch += 1) {
+    assert.equal(out1[ch]![0], ch * 1000);
+    assert.equal(out1[ch]![127], ch * 1000 + 127);
+  }
+  assert.equal(ring.getAvailableFrames(), 72);
+
+  // Push 160 more frames -> wraps writePos past 256 (56 at tail, 104 at head).
+  assert.equal(ring.push(makePlanar(160, 200)), 160);
+  assert.equal(ring.getAvailableFrames(), 232);
+
+  // Pull 128 frames spanning wraparound boundary (readPos 128..255).
+  const out2 = Array.from({ length: 6 }, () => new Float32Array(128));
+  assert.equal(ring.pull(out2, 128), 128);
+  for (let ch = 0; ch < 6; ch += 1) {
+    assert.equal(out2[ch]![0], ch * 1000 + 128);
+    assert.equal(out2[ch]![71], ch * 1000 + 199);
+    assert.equal(out2[ch]![72], ch * 1000 + 200);
+    assert.equal(out2[ch]![127], ch * 1000 + 255);
+  }
+
+  // Pull remaining 104 frames + 24 zero-padded underrun frames.
+  const out3 = Array.from({ length: 6 }, () => new Float32Array(128));
+  assert.equal(ring.pull(out3, 128), 104);
+  for (let ch = 0; ch < 6; ch += 1) {
+    assert.equal(out3[ch]![0], ch * 1000 + 256);
+    assert.equal(out3[ch]![103], ch * 1000 + 359);
+    assert.equal(out3[ch]![104], 0);
+    assert.equal(out3[ch]![127], 0);
+  }
+  assert.equal(ring.getAvailableFrames(), 0);
+  approx(ring.getReadPtsSec(), 1.0 + 360 / 48_000);
+});
+
+test('PcmRingBuffer aligns PTS across contiguous segments, small gaps, small overlaps, and large jumps', () => {
+  const sr = 1000; // 1 frame = 1ms for exact arithmetic
+  const ring = new PcmRingBuffer(2, 2000, sr);
+
+  const tone = (frames: number, val: number) => [
+    new Float32Array(frames).fill(val),
+    new Float32Array(frames).fill(-val),
+  ];
+
+  // Initial segment: [10.000s, 10.100s)
+  ring.push(tone(100, 0.5), 10.0, sr);
+  approx(ring.getReadPtsSec(), 10.0);
+  approx(ring.getWritePtsSec(), 10.1);
+
+  // Small 20ms forward gap -> segment starts at 10.120s: ring zero-pads 20 frames.
+  ring.push(tone(50, 0.8), 10.12, sr);
+  assert.equal(ring.getAvailableFrames(), 170);
+  approx(ring.getWritePtsSec(), 10.17);
+
+  // Small 10ms overlap -> segment starts at 10.160s: trims first 10 frames, writes 40.
+  ring.push(tone(50, 0.25), 10.16, sr);
+  assert.equal(ring.getAvailableFrames(), 210);
+  approx(ring.getWritePtsSec(), 10.21);
+
+  // Verify the 20ms gap contains zeros and post-gap contains 0.8 then 0.25.
+  const out = [new Float32Array(210), new Float32Array(210)];
+  assert.equal(ring.pull(out, 210), 210);
+  approx(out[0]![99]!, 0.5);
+  assert.equal(out[0]![100], 0);
+  assert.equal(out[0]![119], 0);
+  approx(out[0]![120]!, 0.8);
+  approx(out[0]![169]!, 0.8);
+  approx(out[0]![170]!, 0.25);
+
+  // Large discontinuity (>0.5s): re-anchors cleanly and arms 64-sample fade.
+  ring.push(tone(100, 0.9), 25.0, sr);
+  approx(ring.getReadPtsSec(), 25.0);
+  assert.equal(ring.getAvailableFrames(), 100);
+  assert.equal(ring.getPendingFadeFrames(), PCM_ANTI_CLICK_FADE_FRAMES);
+});
+
+test('PcmRingBuffer snaps forward drift (>40ms) with 64-sample anti-click crossfade and ignores <=40ms drift', () => {
+  const sr = 48_000;
+  const ring = new PcmRingBuffer(2, sr * 2, sr);
+
+  // Push 1 second of constant +0.4 followed by 1 second of constant -0.6.
+  const seg1 = [new Float32Array(sr).fill(0.4), new Float32Array(sr).fill(0.4)];
+  const seg2 = [new Float32Array(sr).fill(-0.6), new Float32Array(sr).fill(-0.6)];
+  ring.push(seg1, 0, sr);
+  ring.push(seg2, 1.0, sr);
+
+  // Pull one quantum so lastOutputSamples = +0.4.
+  const q0 = [new Float32Array(128), new Float32Array(128)];
+  ring.pull(q0, 128);
+  approx(q0[0]![127]!, 0.4);
+
+  // Drift of +30ms (<= 40ms threshold) MUST NOT snap.
+  const noSnap = ring.syncToTime(ring.getReadPtsSec() + 0.03, PCM_DRIFT_SNAP_THRESHOLD_SEC);
+  assert.equal(noSnap.snapped, false);
+
+  // Drift of +1.1s (> 40ms) MUST snap forward into seg2 (-0.6) and arm 64-sample crossfade!
+  const snap = ring.syncToTime(1.1, PCM_DRIFT_SNAP_THRESHOLD_SEC);
+  assert.equal(snap.snapped, true);
+  approx(ring.getReadPtsSec(), 1.1, 1e-4);
+  assert.equal(ring.getPendingFadeFrames(), PCM_ANTI_CLICK_FADE_FRAMES);
+
+  const q1 = [new Float32Array(128), new Float32Array(128)];
+  ring.pull(q1, 128);
+  // Sample 0 starts at prior sample value (+0.4), sample 32 is exact midpoint (-0.1),
+  // and sample 64+ is full target waveform (-0.6).
+  approx(q1[0]![0]!, 0.4, 1e-4);
+  approx(q1[0]![32]!, 0.4 * 0.5 + -0.6 * 0.5, 1e-4);
+  approx(q1[0]![64]!, -0.6, 1e-4);
+  approx(q1[0]![127]!, -0.6, 1e-4);
+  assert.equal(ring.getPendingFadeFrames(), 0);
+});
+
+test('PcmRingBuffer snaps backward drift (>40ms ahead of video) via lead silence without dropping samples', () => {
+  const sr = 1000;
+  const ring = new PcmRingBuffer(2, 2000, sr);
+  const seg = [new Float32Array(300).fill(0.75), new Float32Array(300).fill(-0.75)];
+  ring.push(seg, 5.1, sr);
+
+  // Video is at 5.0s while ring is at 5.1s -> audio is 100ms ahead (>40ms).
+  const snap = ring.syncToTime(5.0, PCM_DRIFT_SNAP_THRESHOLD_SEC);
+  assert.equal(snap.snapped, true);
+  assert.equal(ring.getLeadSilenceFrames(), 100);
+  approx(ring.getReadPtsSec(), 5.0);
+
+  // Subsequent sync at 5.0s sees ~0ms drift and does not re-snap.
+  const stable = ring.syncToTime(5.0, PCM_DRIFT_SNAP_THRESHOLD_SEC);
+  assert.equal(stable.snapped, false);
+
+  // Pull 100 frames -> pure lead silence, all 300 real frames preserved!
+  const silenceOut = [new Float32Array(100), new Float32Array(100)];
+  assert.equal(ring.pull(silenceOut, 100), 0);
+  assert.equal(silenceOut[0]![0], 0);
+  assert.equal(silenceOut[0]![99], 0);
+  assert.equal(ring.getLeadSilenceFrames(), 0);
+  assert.equal(ring.getAvailableFrames(), 300);
+  approx(ring.getReadPtsSec(), 5.1);
+
+  // Next pull outputs real audio starting at 5.1s!
+  const audioOut = [new Float32Array(128), new Float32Array(128)];
+  assert.equal(ring.pull(audioOut, 128), 128);
+  approx(audioOut[0]![127]!, 0.75);
+});
+
+test('PcmRingBuffer instant flush() clears ring immediately and overflow clamping preserves tail PTS', () => {
+  const sr = 1000;
+  const ring = new PcmRingBuffer(2, 200, sr);
+
+  // Push 150 frames at PTS 0.0, then 100 frames at PTS 0.15 -> overflows by 50 frames.
+  const a = [new Float32Array(150).fill(1), new Float32Array(150).fill(1)];
+  const b = [new Float32Array(100).fill(2), new Float32Array(100).fill(2)];
+  ring.push(a, 0.0, sr);
+  ring.push(b, 0.15, sr);
+  assert.equal(ring.getAvailableFrames(), 200);
+  approx(ring.getReadPtsSec(), 0.05);
+  approx(ring.getWritePtsSec(), 0.25);
+
+  // Single push larger than capacity (350 > 200) keeps only the final 200 frames.
+  const hugeL = new Float32Array(350);
+  const hugeR = new Float32Array(350);
+  for (let i = 0; i < 350; i += 1) {
+    hugeL[i] = i;
+    hugeR[i] = -i;
+  }
+  ring.push([hugeL, hugeR], 0.25, sr);
+  assert.equal(ring.getAvailableFrames(), 200);
+  approx(ring.getReadPtsSec(), 0.4);
+  approx(ring.getWritePtsSec(), 0.6);
+
+  // Instant flush clears everything to target seek time and arms fade.
+  ring.flush(42.5);
+  assert.equal(ring.getAvailableFrames(), 0);
+  assert.equal(ring.hasData(), false);
+  approx(ring.getReadPtsSec(), 42.5);
+  assert.equal(ring.getPendingFadeFrames(), PCM_ANTI_CLICK_FADE_FRAMES);
+});
+
+// ---------------------------------------------------------------------------
+// 2. WasmAudioWorkerClient.decodePcm + directPcmSupported capability gating
+// ---------------------------------------------------------------------------
+
+test('WasmAudioWorkerClient detects directPcmSupported from prewarm, decodes planar PCM, and honors AbortSignal & fallback gating', async () => {
+  const prevWorker = (globalThis as { Worker?: unknown }).Worker;
+  const posted: Array<{
+    readonly msg: Record<string, unknown>;
+    readonly transfer?: Transferable[];
+  }> = [];
+  let activeWorker: { onmessage: ((ev: MessageEvent) => void) | null } | null = null;
+
+  class MockAudioWorker {
+    onmessage: ((ev: MessageEvent) => void) | null = null;
+    onerror: ((ev: ErrorEvent) => void) | null = null;
+    constructor() {
+      activeWorker = this;
+    }
+    postMessage(msg: Record<string, unknown>, transfer?: Transferable[]): void {
+      posted.push({ msg, transfer });
+    }
+    terminate(): void {}
+  }
+
+  (globalThis as { Worker?: unknown }).Worker = MockAudioWorker;
+  try {
+    // Case A: WASM module reports directPcmSupported = true.
+    const client = new WasmAudioWorkerClient('/assets/goby_audio.mjs', '/assets/goby_audio.wasm');
+    assert.equal(client.directPcmSupported, false);
+    assert.equal(client.isPrewarmSettled(), false);
+
+    client.prewarm();
+    const waitP = client.waitForPrewarm(500);
+    const prewarmReq = posted.find((p) => p.msg.kind === 'prewarm')!;
+    assert.ok(prewarmReq);
+
+    activeWorker!.onmessage!({
+      data: {
+        id: prewarmReq.msg.id,
+        ok: true,
+        supportsStreaming: true,
+        directPcmSupported: true,
+      },
+    } as MessageEvent);
+    await waitP;
+    assert.equal(client.isPrewarmSettled(), true);
+    assert.equal(client.directPcmSupported, true);
+
+    // Decode planar PCM segment.
+    const ac = new AbortController();
+    const pcmPromise = client.decodePcm(
+      new Uint8Array([0x47, 0x42, 0x52, 0x41, 1, 4]),
+      'truehd',
+      6,
+      48_000,
+      ac.signal,
+      { reset: true, transferInput: true },
+    );
+    const pcmReq = posted[posted.length - 1]!;
+    assert.equal(pcmReq.msg.kind, 'decode-pcm');
+    assert.equal(pcmReq.msg.codecId, 4);
+    assert.equal(pcmReq.msg.maxChannels, 6);
+    assert.equal(pcmReq.msg.targetSampleRate, 48_000);
+    assert.equal(pcmReq.msg.reset, true);
+    assert.equal(pcmReq.transfer?.length, 1);
+
+    const chL = new Float32Array([0.1, 0.2, 0.3, 0.4]);
+    const chR = new Float32Array([-0.1, -0.2, -0.3, -0.4]);
+    activeWorker!.onmessage!({
+      data: {
+        id: pcmReq.msg.id,
+        ok: true,
+        directPcmSupported: true,
+        pcm: {
+          channels: [chL, chR],
+          frames: 4,
+          sampleRate: 48_000,
+          firstPtsMs: 4000,
+        },
+      },
+    } as MessageEvent);
+
+    const pcmRes = await pcmPromise;
+    assert.equal(pcmRes.frames, 4);
+    assert.equal(pcmRes.sampleRate, 48_000);
+    assert.equal(pcmRes.firstPtsMs, 4000);
+    assert.equal(pcmRes.channels.length, 2);
+    approx(pcmRes.channels[0]![2]!, 0.3);
+    approx(pcmRes.channels[1]![3]!, -0.4);
+
+    // Honor in-flight AbortSignal.
+    const abortCtrl = new AbortController();
+    const abortedPromise = client.decodePcm(
+      new Uint8Array([1, 2, 3]),
+      'ac-3',
+      2,
+      48_000,
+      abortCtrl.signal,
+    );
+    abortCtrl.abort();
+    await assert.rejects(
+      abortedPromise,
+      (err: unknown) => err instanceof Error && err.name === 'AbortError',
+    );
+
+    // Honor pre-aborted AbortSignal without posting to worker.
+    const prevCount = posted.length;
+    await assert.rejects(
+      client.decodePcm(new Uint8Array([1, 2]), 'dts', 2, 48_000, abortCtrl.signal),
+      (err: unknown) => err instanceof Error && err.name === 'AbortError',
+    );
+    assert.equal(posted.length, prevCount);
+    client.destroy();
+
+    // Case B: Older WASM build without _goby_audio_decode_gbra_pcm -> fallback gating.
+    posted.length = 0;
+    const legacyClient = new WasmAudioWorkerClient('/assets/old.mjs', '/assets/old.wasm');
+    legacyClient.prewarm();
+    const legacyWait = legacyClient.waitForPrewarm(500);
+    const legacyPrewarm = posted[0]!;
+    activeWorker!.onmessage!({
+      data: {
+        id: legacyPrewarm.msg.id,
+        ok: true,
+        supportsStreaming: true,
+        directPcmSupported: false,
+      },
+    } as MessageEvent);
+    await legacyWait;
+    assert.equal(legacyClient.isPrewarmSettled(), true);
+    assert.equal(legacyClient.directPcmSupported, false);
+    legacyClient.destroy();
+
+    // Verify codec string -> GBRA wire ID mapping.
+    assert.equal(mapAudioCodecToGbraId('ac-3'), 1);
+    assert.equal(mapAudioCodecToGbraId('ec-3'), 2);
+    assert.equal(mapAudioCodecToGbraId('dtsh'), 3);
+    assert.equal(mapAudioCodecToGbraId('truehd'), 4);
+    assert.equal(mapAudioCodecToGbraId('mlp'), 5);
+    assert.equal(mapAudioCodecToGbraId('fLaC'), 0);
+  } finally {
+    if (prevWorker === undefined) {
+      delete (globalThis as { Worker?: unknown }).Worker;
+    } else {
+      (globalThis as { Worker?: unknown }).Worker = prevWorker;
+    }
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 3. PcmAudioEngine lifecycle + video sync + backpressure
+// ---------------------------------------------------------------------------
+
+class SimpleMockVideo {
+  currentTime = 0;
+  paused = true;
+  ended = false;
+  readyState = 4;
+  volume = 0.8;
+  muted = false;
+  playbackRate = 1.0;
+  src = '';
+  srcObject: unknown = null;
+  disableRemotePlayback = false;
+  private listeners = new Map<string, Set<() => void>>();
+
+  addEventListener(ev: string, fn: () => void): void {
+    let set = this.listeners.get(ev);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(ev, set);
+    }
+    set.add(fn);
+  }
+
+  removeEventListener(ev: string, fn: () => void): void {
+    this.listeners.get(ev)?.delete(fn);
+  }
+
+  dispatch(ev: string): void {
+    for (const fn of [...(this.listeners.get(ev) ?? [])]) {
+      fn();
+    }
+  }
+
+  listenerCount(ev: string): number {
+    return this.listeners.get(ev)?.size ?? 0;
+  }
+}
+
+function createMockPcmEngineHarness(): {
+  readonly engine: PcmAudioEngine;
+  readonly commands: PcmWorkletCommand[];
+  readonly transfers: Array<Transferable[] | undefined>;
+  readonly state: {
+    moduleUrl: string | null;
+    processorName: string | null;
+    gainValue: number;
+    resumed: number;
+    closed: number;
+  };
+} {
+  const commands: PcmWorkletCommand[] = [];
+  const transfers: Array<Transferable[] | undefined> = [];
+  const state = {
+    moduleUrl: null as string | null,
+    processorName: null as string | null,
+    gainValue: 1,
+    resumed: 0,
+    closed: 0,
+  };
+
+  const mockGain: PcmGainNodeLike = {
+    gain: {
+      get value() {
+        return state.gainValue;
+      },
+      set value(v: number) {
+        state.gainValue = v;
+      },
+    },
+    connect() {},
+    disconnect() {},
+  };
+
+  const mockCtx: PcmAudioContextLike = {
+    sampleRate: 48_000,
+    state: 'suspended',
+    destination: { maxChannelCount: 6 },
+    audioWorklet: {
+      async addModule(url: string) {
+        state.moduleUrl = url;
+      },
+    },
+    createGain: () => mockGain,
+    async resume() {
+      state.resumed += 1;
+    },
+    async close() {
+      state.closed += 1;
+    },
+  };
+
+  const mockNode: PcmWorkletNodeLike = {
+    port: {
+      postMessage(msg, transfer) {
+        commands.push(msg);
+        transfers.push(transfer);
+      },
+    },
+    connect() {},
+    disconnect() {},
+  };
+
+  const engine = new PcmAudioEngine({
+    createAudioContext: () => mockCtx,
+    createWorkletNode: (_ctx, name) => {
+      state.processorName = name;
+      return mockNode;
+    },
+    resolveWorkletModuleUrl: async () => '/assets/audioWorkletProcessor.js',
+  });
+
+  return { engine, commands, transfers, state };
+}
+
+test('PcmAudioEngine syncs volume/play/pause/ratechange/flush, transfers planar Float32 buffers, and enforces backpressure', async () => {
+  const video = new SimpleMockVideo();
+  const { engine, commands, transfers, state } = createMockPcmEngineHarness();
+
+  await engine.init(video as unknown as HTMLVideoElement, 48_000, 6);
+  assert.equal(state.moduleUrl, '/assets/audioWorkletProcessor.js');
+  assert.equal(state.processorName, PCM_WORKLET_PROCESSOR_NAME);
+  assert.equal(engine.getSampleRate(), 48_000);
+  assert.equal(engine.getChannels(), 6);
+  approx(state.gainValue, 0.8);
+
+  // Mute / volume sync
+  video.muted = true;
+  video.dispatch('volumechange');
+  assert.equal(state.gainValue, 0);
+  video.muted = false;
+  video.volume = 0.5;
+  video.dispatch('volumechange');
+  approx(state.gainValue, 0.5);
+
+  // Play resumes AudioContext and sends playing sync
+  video.paused = false;
+  video.currentTime = 1.25;
+  video.dispatch('play');
+  assert.equal(state.resumed, 1);
+  assert.deepEqual(commands[commands.length - 1], {
+    kind: 'sync',
+    videoTimeSec: 1.25,
+    playing: true,
+    playbackRate: 1,
+  });
+
+  // Push two 4-second planar segments (8s total > 7s backpressure threshold)
+  const seg0: PcmAudioSegment = {
+    channels: [new Float32Array(192_000), new Float32Array(192_000)],
+    frames: 192_000,
+    sampleRate: 48_000,
+    ptsSec: 0,
+  };
+  const seg1: PcmAudioSegment = {
+    channels: [new Float32Array(192_000), new Float32Array(192_000)],
+    frames: 192_000,
+    sampleRate: 48_000,
+    ptsSec: 4,
+  };
+  engine.appendPcmSegment(seg0);
+  engine.appendPcmSegment(seg1);
+  approx(engine.bufferedEndSec(), 8.0);
+  assert.equal(transfers[transfers.length - 1]?.length, 2);
+
+  // Backpressure pauses at 8.0 - 0.5 = 7.5s ahead (>= 7.0s) and wakes when playback reaches 5.0s (3.0s ahead < 3.5s)
+  video.currentTime = 0.5;
+  let woke = false;
+  const ac = new AbortController();
+  const waitP = engine.waitForBudget(() => false, ac.signal).then(() => {
+    woke = true;
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(woke, false);
+
+  video.currentTime = 5.0;
+  video.dispatch('timeupdate');
+  await waitP;
+  assert.equal(woke, true);
+
+  // Flush resets buffered ranges immediately
+  engine.flush(20.0);
+  assert.equal(engine.bufferedEndSec(), 0);
+  assert.equal(engine.getBufferedTimeRanges().length, 0);
+  assert.deepEqual(commands[commands.length - 1], { kind: 'flush', targetTimeSec: 20.0 });
+
+  // Dispose detaches all video listeners and closes AudioContext
+  engine.dispose();
+  assert.equal(state.closed, 1);
+  assert.equal(video.listenerCount('play'), 0);
+  assert.equal(video.listenerCount('volumechange'), 0);
+});
+
+// ---------------------------------------------------------------------------
+// 4. NativeMediaFramePlayer direct-PCM fast path vs FLAC-in-MSE fallback
+// ---------------------------------------------------------------------------
+
+class MiniMockSourceBuffer {
+  readonly mimeType: string;
+  mode = 'segments';
+  updating = false;
+  timestampOffset = 0;
+  appendWindowStart = 0;
+  appendWindowEnd = Number.POSITIVE_INFINITY;
+  appendedChunks: Uint8Array[] = [];
+  private listeners = new Map<string, Set<() => void>>();
+  private ranges: Array<[number, number]> = [];
+
+  constructor(mimeType: string) {
+    this.mimeType = mimeType;
+  }
+
+  get buffered(): TimeRanges {
+    const r = this.ranges;
+    return {
+      get length() {
+        return r.length;
+      },
+      start(i: number) {
+        return r[i]![0];
+      },
+      end(i: number) {
+        return r[i]![1];
+      },
+    };
+  }
+
+  addEventListener(ev: string, fn: () => void): void {
+    let s = this.listeners.get(ev);
+    if (!s) {
+      s = new Set();
+      this.listeners.set(ev, s);
+    }
+    s.add(fn);
+  }
+
+  removeEventListener(ev: string, fn: () => void): void {
+    this.listeners.get(ev)?.delete(fn);
+  }
+
+  appendBuffer(data: ArrayBuffer): void {
+    this.updating = true;
+    const u8 = new Uint8Array(data.slice(0));
+    this.appendedChunks.push(u8);
+    if (this.appendedChunks.length > 1) {
+      const idx = this.appendedChunks.length - 2;
+      this.ranges = [[0, (idx + 1) * 4]];
+    }
+    queueMicrotask(() => {
+      this.updating = false;
+      for (const fn of [...(this.listeners.get('updateend') ?? [])]) fn();
+    });
+  }
+
+  remove(start: number, end: number): void {
+    this.updating = true;
+    if (start <= 0 && end >= 100) this.ranges = [];
+    queueMicrotask(() => {
+      this.updating = false;
+      for (const fn of [...(this.listeners.get('updateend') ?? [])]) fn();
+    });
+  }
+
+  abort(): void {}
+}
+
+class MiniMockMediaSource {
+  static isTypeSupported = () => true;
+  readyState: ReadyState = 'closed';
+  duration = NaN;
+  ended = false;
+  sourceBuffers: MiniMockSourceBuffer[] = [];
+  private listeners = new Map<string, Set<() => void>>();
+
+  addEventListener(ev: string, fn: () => void): void {
+    let s = this.listeners.get(ev);
+    if (!s) {
+      s = new Set();
+      this.listeners.set(ev, s);
+    }
+    s.add(fn);
+  }
+
+  removeEventListener(ev: string, fn: () => void): void {
+    this.listeners.get(ev)?.delete(fn);
+  }
+
+  addSourceBuffer(mime: string): SourceBuffer {
+    const sb = new MiniMockSourceBuffer(mime);
+    this.sourceBuffers.push(sb);
+    return sb as unknown as SourceBuffer;
+  }
+
+  endOfStream(): void {
+    this.ended = true;
+    this.readyState = 'ended';
+  }
+
+  triggerSourceOpen(): void {
+    this.readyState = 'open';
+    for (const fn of [...(this.listeners.get('sourceopen') ?? [])]) fn();
+  }
+}
+
+test('NativeMediaFramePlayer uses direct-PCM AudioWorklet path (video-only MSE SourceBuffer) and flushes immediately on seek', async () => {
+  const origFetch = globalThis.fetch;
+  const origCreateObjectURL = URL.createObjectURL;
+  const origRevokeObjectURL = URL.revokeObjectURL;
+  URL.createObjectURL = () => 'blob:mock-direct-pcm';
+  URL.revokeObjectURL = () => {};
+
+  let activeMs: MiniMockMediaSource | null = null;
+  const engine: DetectedMseEngine = {
+    kind: 'standard',
+    ctor: class extends MiniMockMediaSource {
+      constructor() {
+        super();
+        activeMs = this;
+      }
+    } as unknown as typeof MediaSource,
+  };
+
+  const video = new SimpleMockVideo();
+  const pcmHarness = createMockPcmEngineHarness();
+  let transcodeCalled = 0;
+  const decodePcmCalls: Array<{ codec: string | number; sr: number; reset?: boolean }> = [];
+  let wasmResets = 0;
+
+  // Minimal valid-length synthetic CMAF init + moof+mdat fragment
+  const makeBox = (tag: string, size = 16): Uint8Array => {
+    const b = new Uint8Array(size);
+    new DataView(b.buffer).setUint32(0, size, false);
+    for (let i = 0; i < 4; i += 1) b[4 + i] = tag.charCodeAt(i);
+    return b;
+  };
+  const fakeVideoInit = (() => {
+    const a = makeBox('ftyp', 16);
+    const b = makeBox('moov', 16);
+    const out = new Uint8Array(32);
+    out.set(a, 0);
+    out.set(b, 16);
+    return out;
+  })();
+  const fakeVideoSeg = (() => {
+    const a = makeBox('moof', 16);
+    const b = makeBox('mdat', 16);
+    const out = new Uint8Array(32);
+    out.set(a, 0);
+    out.set(b, 16);
+    return out;
+  })();
+
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.includes('/video/init.mp4')) {
+      return new Response(fakeVideoInit, { status: 200 });
+    }
+    if (url.includes('/video/seg/')) {
+      const m = /\/seg\/(\d+)\.m4s/.exec(url);
+      const idx = m ? Number(m[1]) : 0;
+      return new Response(fakeVideoSeg, {
+        status: 200,
+        headers: { 'X-Goby-Seg-Index': String(idx), 'X-Goby-Seg-Count': '2' },
+      });
+    }
+    if (url.includes('/raw-audio/')) {
+      const m = /\/seg\/(\d+)\.gbra/.exec(url);
+      const seekM = /from_ms=(\d+)/.exec(url);
+      const idx = m ? Number(m[1]) : seekM ? 1 : 0;
+      return new Response(new Uint8Array([0x47, 0x42, 0x52, 0x41, 1, 4, idx]), {
+        status: 200,
+        headers: { 'X-Goby-Seg-Index': String(idx), 'X-Goby-Seg-Count': '2' },
+      });
+    }
+    return new Response(null, { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const manifest: NativeStreamManifestDTO = {
+      duration_ms: 8000,
+      grid_duration_ms: 4000,
+      video: {
+        codec: 'avc1.640028',
+        init_url: '/media/v1/assets/1/video/init.mp4',
+        segment_url_template: '/media/v1/assets/1/video/seg/{index}.m4s',
+      },
+      audio: {
+        codec: 'fLaC',
+        init_url: '',
+        segment_url_template: '/media/v1/assets/1/raw-audio/seg/{index}.gbra',
+        seek_url_template: '/media/v1/assets/1/raw-audio/seg/at.gbra?from_ms={ms}',
+        wasm_raw: true,
+        channels: 6,
+      },
+    };
+
+    const player = new NativeMediaFramePlayer(
+      {
+        video: video as unknown as HTMLVideoElement,
+        manifest,
+        resolveUrl: (p) => `http://localhost${p}`,
+        pcmAudioEngineFactory: () => pcmHarness.engine,
+        wasmAudioDecoder: {
+          directPcmSupported: true,
+          async transcode() {
+            transcodeCalled += 1;
+            return {};
+          },
+          async decodePcm(gbra, codec, maxChannels, targetSampleRate, _signal, opts) {
+            decodePcmCalls.push({ codec, sr: targetSampleRate, reset: opts?.reset });
+            const segIdx = gbra[6] ?? 0;
+            const frames = 96_000; // 2s @ 48kHz
+            const channels = Array.from({ length: maxChannels }, () => new Float32Array(frames));
+            return {
+              channels,
+              frames,
+              sampleRate: targetSampleRate,
+              firstPtsMs: segIdx * 4000,
+            };
+          },
+          reset() {
+            wasmResets += 1;
+          },
+          destroy() {},
+        },
+      },
+      engine,
+    );
+
+    player.attach();
+    activeMs!.triggerSourceOpen();
+
+    await waitFor(() => activeMs!.ended, 3000);
+
+    // MSE MUST have ONLY the video SourceBuffer — zero MSE audio SourceBuffer!
+    assert.equal(activeMs!.sourceBuffers.length, 1);
+    assert.ok(activeMs!.sourceBuffers[0]!.mimeType.startsWith('video/mp4'));
+    assert.equal(transcodeCalled, 0, 'FLAC transcode must be bypassed completely');
+    assert.equal(decodePcmCalls.length, 2);
+    assert.equal(decodePcmCalls[0]!.reset, true);
+    assert.equal(decodePcmCalls[1]!.reset, false);
+
+    const pushCmds = pcmHarness.commands.filter((c) => c.kind === 'push');
+    assert.equal(pushCmds.length, 2);
+
+    // Trigger unbuffered seek (7.5s is past PCM buffered end 6.0s) ->
+    // MUST immediately flush PcmAudioEngine and reset WASM decoder!
+    video.currentTime = 7.5;
+    video.dispatch('seeking');
+    await waitFor(
+      () => pcmHarness.commands.some((c) => c.kind === 'flush' && c.targetTimeSec === 7.5),
+      2000,
+    );
+    assert.ok(wasmResets >= 1);
+
+    player.destroy();
+    assert.equal(pcmHarness.state.closed, 1);
+  } finally {
+    globalThis.fetch = origFetch;
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
+  }
+});
+
+test('NativeMediaFramePlayer falls back seamlessly to FLAC-in-MSE when AudioWorklet init fails', async () => {
+  const origFetch = globalThis.fetch;
+  const origCreateObjectURL = URL.createObjectURL;
+  const origRevokeObjectURL = URL.revokeObjectURL;
+  URL.createObjectURL = () => 'blob:mock-pcm-fallback';
+  URL.revokeObjectURL = () => {};
+
+  let activeMs: MiniMockMediaSource | null = null;
+  const engine: DetectedMseEngine = {
+    kind: 'standard',
+    ctor: class extends MiniMockMediaSource {
+      constructor() {
+        super();
+        activeMs = this;
+      }
+    } as unknown as typeof MediaSource,
+  };
+
+  const video = new SimpleMockVideo();
+  let transcodeCalls = 0;
+
+  const makeBox = (tag: string): Uint8Array => {
+    const b = new Uint8Array(16);
+    new DataView(b.buffer).setUint32(0, 16, false);
+    for (let i = 0; i < 4; i += 1) b[4 + i] = tag.charCodeAt(i);
+    return b;
+  };
+  const fakeInit = new Uint8Array(32);
+  fakeInit.set(makeBox('ftyp'), 0);
+  fakeInit.set(makeBox('moov'), 16);
+  const fakeMedia = new Uint8Array(32);
+  fakeMedia.set(makeBox('moof'), 0);
+  fakeMedia.set(makeBox('mdat'), 16);
+
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.includes('/init.mp4')) return new Response(fakeInit, { status: 200 });
+    return new Response(url.includes('.gbra') ? new Uint8Array([0x47, 0x42, 0x52, 0x41]) : fakeMedia, {
+      status: 200,
+      headers: { 'X-Goby-Seg-Index': '0', 'X-Goby-Seg-Count': '1' },
+    });
+  }) as typeof fetch;
+
+  try {
+    const manifest: NativeStreamManifestDTO = {
+      duration_ms: 4000,
+      grid_duration_ms: 4000,
+      video: {
+        codec: 'avc1.640028',
+        init_url: '/media/v1/assets/2/video/init.mp4',
+        segment_url_template: '/media/v1/assets/2/video/seg/{index}.m4s',
+      },
+      audio: {
+        codec: 'fLaC',
+        init_url: '',
+        segment_url_template: '/media/v1/assets/2/raw-audio/seg/{index}.gbra',
+        wasm_raw: true,
+        channels: 2,
+      },
+    };
+
+    const player = new NativeMediaFramePlayer(
+      {
+        video: video as unknown as HTMLVideoElement,
+        manifest,
+        resolveUrl: (p) => `http://localhost${p}`,
+        pcmAudioEngineFactory: () =>
+          new PcmAudioEngine({
+            createAudioContext: () => {
+              throw new Error('AudioWorklet blocked');
+            },
+          }),
+        wasmAudioDecoder: {
+          directPcmSupported: true,
+          async transcode(_gbra, opts) {
+            transcodeCalls += 1;
+            return {
+              initSegment: opts.needInit ? fakeInit : undefined,
+              mediaSegment: fakeMedia,
+            };
+          },
+          async decodePcm() {
+            throw new Error('should not run decodePcm after fallback');
+          },
+          reset() {},
+          destroy() {},
+        },
+      },
+      engine,
+    );
+
+    player.attach();
+    activeMs!.triggerSourceOpen();
+    await waitFor(() => activeMs!.ended, 3000);
+
+    // Fell back cleanly to 2 MSE SourceBuffers (video + FLAC audio).
+    assert.equal(activeMs!.sourceBuffers.length, 2);
+    assert.equal(transcodeCalls, 1);
+    player.destroy();
+  } finally {
+    globalThis.fetch = origFetch;
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
+  }
+});

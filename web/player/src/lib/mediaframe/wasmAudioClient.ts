@@ -1,4 +1,8 @@
-import type { WasmAudioWorkerRequest, WasmAudioWorkerResponse } from './wasmAudioWorker.ts';
+import type {
+  WasmAudioPcmPayload,
+  WasmAudioWorkerRequest,
+  WasmAudioWorkerResponse,
+} from './wasmAudioWorker.ts';
 
 export interface WasmAudioTranscodeOptions {
   readonly sequenceNumber: number;
@@ -18,6 +22,17 @@ export interface WasmAudioTranscodeResult {
   readonly mediaSegment?: Uint8Array;
 }
 
+export type WasmAudioPcmResult = WasmAudioPcmPayload;
+
+export interface WasmAudioDecodePcmOptions {
+  readonly reset?: boolean;
+  /**
+   * When true and `gbra` spans its full backing ArrayBuffer, transfer it directly
+   * to the Worker without an intermediate copy.
+   */
+  readonly transferInput?: boolean;
+}
+
 export interface WasmAudioStreamOptions extends Omit<WasmAudioTranscodeOptions, 'transferInput'> {
   readonly signal: AbortSignal;
   readonly onBytes?: (bytes: number) => void;
@@ -26,15 +41,54 @@ export interface WasmAudioStreamOptions extends Omit<WasmAudioTranscodeOptions, 
 }
 
 export interface WasmAudioDecoder {
+  readonly directPcmSupported?: boolean;
   transcode(gbra: Uint8Array, opts: WasmAudioTranscodeOptions): Promise<WasmAudioTranscodeResult>;
+  decodePcm?(
+    gbraBytes: Uint8Array,
+    codec: string | number,
+    maxChannels: number,
+    targetSampleRate: number,
+    signal?: AbortSignal,
+    opts?: WasmAudioDecodePcmOptions,
+  ): Promise<WasmAudioPcmResult>;
   transcodeStream?(
     body: ReadableStream<Uint8Array>,
     opts: WasmAudioStreamOptions,
   ): Promise<{ readonly totalBytes: number; readonly emittedFragments: number }>;
   supportsStreaming?(): boolean;
+  isPrewarmSettled?(): boolean;
+  waitForPrewarm?(timeoutMs?: number): Promise<void>;
   prewarm?(): void;
   reset(): void;
   destroy(): void;
+}
+
+/**
+ * Maps an audio codec string (or numeric GBRA codec ID) to its GBRA v1 wire tag.
+ * Returns `0` for unknown/fLaC placeholder strings so WASM reads the authoritative
+ * codec tag directly from byte 5 of the GBRA v1 header.
+ */
+export function mapAudioCodecToGbraId(codec?: string | number): number {
+  if (typeof codec === 'number') {
+    return Number.isInteger(codec) && codec >= 0 && codec <= 5 ? codec : 0;
+  }
+  if (!codec) return 0;
+  const low = codec.trim().toLowerCase();
+  if (low.includes('truehd') || low === 'mlpa') return 4;
+  if (low.includes('mlp')) return 5;
+  if (
+    low.includes('dts') ||
+    low.includes('dca') ||
+    low === 'dtsc' ||
+    low === 'dtsh' ||
+    low === 'dtsl' ||
+    low === 'dtse'
+  ) {
+    return 3;
+  }
+  if (low.includes('eac3') || low.includes('ec-3') || low === 'eac-3') return 2;
+  if (low.includes('ac3') || low.includes('ac-3')) return 1;
+  return 0;
 }
 
 function toOwnedArrayBuffer(chunk: Uint8Array, allowDirectTransfer: boolean): ArrayBuffer {
@@ -65,10 +119,23 @@ export class WasmAudioWorkerClient implements WasmAudioDecoder {
       reject: (err: Error) => void;
     }
   >();
+  private pendingPcm = new Map<
+    number,
+    {
+      resolve: (res: WasmAudioPcmResult) => void;
+      reject: (err: Error) => void;
+      cleanup?: () => void;
+    }
+  >();
   private destroyed = false;
   private unhealthy = false;
   private prewarmed = false;
+  private prewarmSettled = false;
+  private prewarmId: number | null = null;
+  private prewarmPromise: Promise<void> | null = null;
+  private prewarmResolve: (() => void) | null = null;
   private nativeStreamingSupported = false;
+  private directPcmCapable = false;
   private readonly wasmModuleUrl?: string;
   private readonly wasmBinaryUrl?: string;
 
@@ -85,6 +152,10 @@ export class WasmAudioWorkerClient implements WasmAudioDecoder {
     return this.wasmBinaryUrl;
   }
 
+  get directPcmSupported(): boolean {
+    return this.directPcmCapable;
+  }
+
   isHealthy(): boolean {
     return !this.destroyed && !this.unhealthy;
   }
@@ -93,12 +164,47 @@ export class WasmAudioWorkerClient implements WasmAudioDecoder {
     return this.nativeStreamingSupported;
   }
 
+  isPrewarmSettled(): boolean {
+    return this.prewarmSettled;
+  }
+
+  waitForPrewarm(timeoutMs = 250): Promise<void> {
+    if (this.prewarmSettled || this.destroyed || this.unhealthy) {
+      return Promise.resolve();
+    }
+    if (!this.prewarmed) {
+      this.prewarm();
+    }
+    const p = this.prewarmPromise;
+    if (!p || this.prewarmSettled) {
+      return Promise.resolve();
+    }
+    if (timeoutMs <= 0) {
+      return p;
+    }
+    return new Promise<void>((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(finish, timeoutMs);
+      void p.then(finish, finish);
+    });
+  }
+
   prewarm(): void {
     if (this.destroyed || this.prewarmed) return;
     this.prewarmed = true;
     try {
       const worker = this.ensureWorker();
       const id = this.nextId++;
+      this.prewarmId = id;
+      this.prewarmPromise = new Promise<void>((resolve) => {
+        this.prewarmResolve = resolve;
+      });
       worker.postMessage({
         id,
         kind: 'prewarm',
@@ -107,7 +213,16 @@ export class WasmAudioWorkerClient implements WasmAudioDecoder {
       } satisfies WasmAudioWorkerRequest);
     } catch {
       this.prewarmed = false;
+      this.settlePrewarm();
     }
+  }
+
+  private settlePrewarm(): void {
+    this.prewarmSettled = true;
+    this.prewarmId = null;
+    const resolve = this.prewarmResolve;
+    this.prewarmResolve = null;
+    resolve?.();
   }
 
   private ensureWorker(): Worker {
@@ -129,6 +244,30 @@ export class WasmAudioWorkerClient implements WasmAudioDecoder {
         if (msg.ok && typeof msg.supportsStreaming === 'boolean') {
           this.nativeStreamingSupported = msg.supportsStreaming;
         }
+        if (msg.ok && typeof msg.directPcmSupported === 'boolean') {
+          this.directPcmCapable = msg.directPcmSupported;
+        }
+        if (this.prewarmId !== null && msg.id === this.prewarmId) {
+          this.settlePrewarm();
+        }
+        const pcmEntry = this.pendingPcm.get(msg.id);
+        if (pcmEntry) {
+          this.pendingPcm.delete(msg.id);
+          pcmEntry.cleanup?.();
+          if (!msg.ok) {
+            pcmEntry.reject(new Error(msg.error));
+            return;
+          }
+          pcmEntry.resolve(
+            msg.pcm ?? {
+              channels: [],
+              frames: 0,
+              sampleRate: 48_000,
+              firstPtsMs: 0,
+            },
+          );
+          return;
+        }
         const entry = this.pending.get(msg.id);
         if (!entry) return;
         this.pending.delete(msg.id);
@@ -143,11 +282,17 @@ export class WasmAudioWorkerClient implements WasmAudioDecoder {
       };
       w.onerror = (ev: ErrorEvent) => {
         this.unhealthy = true;
+        this.settlePrewarm();
         const err = new Error(ev.message || 'WASM audio worker error');
         for (const [, p] of this.pending) {
           p.reject(err);
         }
         this.pending.clear();
+        for (const [, p] of this.pendingPcm) {
+          p.cleanup?.();
+          p.reject(err);
+        }
+        this.pendingPcm.clear();
       };
       this.worker = w;
     }
@@ -182,6 +327,59 @@ export class WasmAudioWorkerClient implements WasmAudioDecoder {
       ...(this.wasmBinaryUrl ? { wasmBinaryUrl: this.wasmBinaryUrl } : {}),
     };
     return this.postRequest(req, [owned]);
+  }
+
+  /**
+   * Decodes one GBRA v1 segment directly to planar `Float32Array[]` PCM in the
+   * Web Worker (bypassing FLAC encoding and ISO-BMFF muxing), honoring `signal`.
+   */
+  decodePcm(
+    gbraBytes: Uint8Array,
+    codec: string | number,
+    maxChannels: number,
+    targetSampleRate: number,
+    signal?: AbortSignal,
+    opts?: WasmAudioDecodePcmOptions,
+  ): Promise<WasmAudioPcmResult> {
+    if (signal?.aborted) {
+      return Promise.reject(new DOMException('Aborted', 'AbortError'));
+    }
+    const worker = this.ensureWorker();
+    const id = this.nextId++;
+    const owned = toOwnedArrayBuffer(gbraBytes, Boolean(opts?.transferInput));
+    const req: WasmAudioWorkerRequest = {
+      id,
+      kind: 'decode-pcm',
+      epoch: this.epoch,
+      gbra: owned,
+      codecId: mapAudioCodecToGbraId(codec),
+      maxChannels,
+      targetSampleRate,
+      ...(opts?.reset ? { reset: true } : {}),
+      ...(this.wasmModuleUrl ? { wasmModuleUrl: this.wasmModuleUrl } : {}),
+      ...(this.wasmBinaryUrl ? { wasmBinaryUrl: this.wasmBinaryUrl } : {}),
+    };
+
+    return new Promise<WasmAudioPcmResult>((resolve, reject) => {
+      let onAbort: (() => void) | undefined;
+      const cleanup = () => {
+        if (signal && onAbort) {
+          signal.removeEventListener('abort', onAbort);
+          onAbort = undefined;
+        }
+      };
+      if (signal) {
+        onAbort = () => {
+          if (this.pendingPcm.delete(id)) {
+            cleanup();
+            reject(new DOMException('Aborted', 'AbortError'));
+          }
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+      this.pendingPcm.set(id, { resolve, reject, cleanup });
+      worker.postMessage(req, [owned]);
+    });
   }
 
   async transcodeStream(
@@ -279,11 +477,17 @@ export class WasmAudioWorkerClient implements WasmAudioDecoder {
 
   reset(): void {
     this.epoch += 1;
-    if (this.pending.size > 0) {
+    if (this.pending.size > 0 || this.pendingPcm.size > 0) {
       const err = new DOMException('WASM audio decoder reset', 'AbortError');
       const entries = [...this.pending.values()];
       this.pending.clear();
       for (const p of entries) {
+        p.reject(err);
+      }
+      const pcmEntries = [...this.pendingPcm.values()];
+      this.pendingPcm.clear();
+      for (const p of pcmEntries) {
+        p.cleanup?.();
         p.reject(err);
       }
     }
@@ -295,10 +499,16 @@ export class WasmAudioWorkerClient implements WasmAudioDecoder {
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
+    this.settlePrewarm();
     for (const [, p] of this.pending) {
       p.reject(new Error('WASM audio client destroyed'));
     }
     this.pending.clear();
+    for (const [, p] of this.pendingPcm) {
+      p.cleanup?.();
+      p.reject(new Error('WASM audio client destroyed'));
+    }
+    this.pendingPcm.clear();
     if (this.worker) {
       try {
         this.worker.postMessage({ id: 0, kind: 'destroy' } satisfies WasmAudioWorkerRequest);
