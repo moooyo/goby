@@ -24,6 +24,12 @@ pub fn has_libass() -> bool {
     unsafe { ffi::goby_ass_has_libass() != 0 }
 }
 
+/// Returns the cumulative number of process-wide warm `(ASS_Library, ASS_Renderer)`
+/// cache hits that bypassed Fontconfig re-scanning.
+pub fn warm_cache_hits() -> u64 {
+    unsafe { ffi::goby_ass_warm_cache_hits() }
+}
+
 /// Borrowed rasterized ASS glyph bitmap (R8 coverage plane) valid until the
 /// next call to `AssOverlayRenderer::render_glyphs` or drop.
 #[derive(Debug, Clone, Copy)]
@@ -321,5 +327,103 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,HELLO GOBY
                 max_y
             );
         }
+    }
+
+    const SAMPLE_ASS_ALT: &str = "\
+[Script Info]
+ScriptType: v4.00+
+PlayResX: 640
+PlayResY: 360
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Alt,Sans,42,&H0000FFFF,&H000000FF,&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,2,1,2,16,16,16,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.20,0:00:02.50,Alt,,0,0,0,,WARM CACHE TEST
+";
+
+    fn assert_crisp_glyphs(glyphs: RenderedGlyphs<'_>, label: &str) {
+        match glyphs {
+            RenderedGlyphs::Updated(rects) => {
+                assert!(!rects.is_empty(), "{}: expected non-empty glyph rects", label);
+                let mut max_alpha = 0u8;
+                let mut lit_pixels = 0usize;
+                for r in &rects {
+                    assert!(r.w > 0 && r.h > 0 && r.stride >= r.w);
+                    for row in 0..(r.h as usize) {
+                        let start = row * (r.stride as usize);
+                        let end = start + (r.w as usize);
+                        for &px in &r.bitmap[start..end] {
+                            if px > max_alpha {
+                                max_alpha = px;
+                            }
+                            if px > 128 {
+                                lit_pixels += 1;
+                            }
+                        }
+                    }
+                }
+                assert!(
+                    max_alpha >= 200 && lit_pixels >= 16,
+                    "{}: expected crisp glyph bitmaps (max_alpha={}, lit_pixels={})",
+                    label,
+                    max_alpha,
+                    lit_pixels
+                );
+            }
+            other => panic!("{}: expected Updated glyphs, got {:?}", label, other),
+        }
+    }
+
+    #[test]
+    fn warm_ass_library_reuses_renderer_across_tracks_resolutions_and_concurrency() {
+        if !has_libass() {
+            return;
+        }
+
+        // First open populates the warm cache slot upon drop.
+        {
+            let mut r1 = AssOverlayRenderer::from_memory(SAMPLE_ASS.as_bytes(), "", 320, 180)
+                .expect("open track 1");
+            assert_crisp_glyphs(r1.render_glyphs(1500, 320, 180).unwrap(), "track1 320x180");
+        }
+
+        let hits_before = warm_cache_hits();
+
+        // Second open with a different script and higher resolution must reuse the warm
+        // (ASS_Library, ASS_Renderer) without re-running Fontconfig discovery.
+        {
+            let mut r2 = AssOverlayRenderer::from_memory(SAMPLE_ASS_ALT.as_bytes(), "", 640, 360)
+                .expect("open track 2");
+            assert!(
+                warm_cache_hits() > hits_before,
+                "expected warm ASS_Library cache hit on sequential open (before={}, after={})",
+                hits_before,
+                warm_cache_hits()
+            );
+            assert!(matches!(
+                r2.render_glyphs(50, 640, 360).unwrap(),
+                RenderedGlyphs::Empty
+            ));
+            assert_crisp_glyphs(r2.render_glyphs(1000, 640, 360).unwrap(), "track2 640x360");
+            assert!(matches!(
+                r2.render_glyphs(1040, 640, 360).unwrap(),
+                RenderedGlyphs::Unchanged
+            ));
+        }
+
+        // Concurrent renderers must never alias the same ASS_Renderer*.
+        let mut r3 = AssOverlayRenderer::from_memory(SAMPLE_ASS.as_bytes(), "", 320, 180)
+            .expect("open concurrent track 3");
+        let mut r4 = AssOverlayRenderer::from_memory(SAMPLE_ASS_ALT.as_bytes(), "", 640, 360)
+            .expect("open concurrent track 4");
+        assert_crisp_glyphs(r3.render_glyphs(1500, 320, 180).unwrap(), "concurrent r3");
+        assert_crisp_glyphs(r4.render_glyphs(1000, 640, 360).unwrap(), "concurrent r4");
+        // Resize r3 mid-flight while r4 is still alive to ensure complete isolation.
+        assert_crisp_glyphs(r3.render_glyphs(1500, 480, 270).unwrap(), "concurrent r3 resized");
+        drop(r3);
+        drop(r4);
     }
 }

@@ -18,6 +18,12 @@ struct goby_ass_glyph_rect {
 
 int goby_ass_has_libass(void);
 
+/*
+ * Returns the cumulative number of process-wide warm (ASS_Library, ASS_Renderer)
+ * cache checkouts that bypassed Fontconfig re-scanning.
+ */
+uint64_t goby_ass_warm_cache_hits(void);
+
 struct goby_ass_ctx *goby_ass_create_from_file(
     const char *sub_path,
     const char *fonts_dir,

@@ -1,20 +1,88 @@
 use std::fs::File;
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use serde_json::value::RawValue;
 
-use goby_audio::{run_audio_cmaf, AudioSessionCache};
+use goby_audio::{run_audio_cmaf, AudioSessionPool};
 use goby_cpu_jobs::{analyze_video, bif, detect_markers, extract_subs, imaging, probe, remux};
 use goby_font_subset::{
     parse_scan_font_names_spec, parse_subset_font_spec, run_scan_font_names, run_subset_font,
 };
 use goby_helper_wire::{
-    ignore_sigpipe, parse_transcode_spec, run_worker_main, CancelState, DispatchPolicy,
-    HelperHandler, JobInput, JobOutput, JobResult, ReadyInfo,
+    ignore_sigpipe, parse_transcode_spec, resolve_idle_vram_ttl, run_worker_main, CancelState,
+    DispatchPolicy, HelperHandler, JobInput, JobOutput, JobResult, ReadyInfo,
 };
 use goby_libav::{libav_version_string, set_log_level_warning};
+
+static AUDIO_SESSION_POOL: OnceLock<Arc<AudioSessionPool>> = OnceLock::new();
+
+fn shared_audio_session_pool() -> &'static Arc<AudioSessionPool> {
+    AUDIO_SESSION_POOL.get_or_init(|| Arc::new(AudioSessionPool::new()))
+}
+
+fn execute_transcode_job(
+    audio_pool: &AudioSessionPool,
+    spec: Option<&RawValue>,
+    input: Option<JobInput>,
+    output: Option<&mut JobOutput>,
+    arena_file: Option<File>,
+    cancel: &Arc<CancelState>,
+) -> (String, JobResult, Option<serde_json::Value>) {
+    let job = match parse_transcode_spec(spec) {
+        Ok(j) => j,
+        Err(e) => {
+            return (
+                String::new(),
+                JobResult::error(
+                    "invalid_request",
+                    false,
+                    format!("malformed transcode spec JSON: {}", e),
+                ),
+                None,
+            );
+        }
+    };
+    let out_file = match output {
+        Some(JobOutput::File(f)) => match f.try_clone() {
+            Ok(cloned) => cloned,
+            Err(e) => {
+                return (
+                    job.job_id,
+                    JobResult::error(
+                        "io_error",
+                        false,
+                        format!("clone transcode out fd failed: {}", e),
+                    ),
+                    None,
+                );
+            }
+        },
+        _ => {
+            return (
+                job.job_id,
+                JobResult::error(
+                    "invalid_request",
+                    false,
+                    "transcode job requires an attached 'out' fd",
+                ),
+                None,
+            );
+        }
+    };
+    let in_file = input.and_then(JobInput::into_file);
+    let jid = job.job_id.clone();
+    let res = match job.mode.as_str() {
+        "audio_cmaf" => run_audio_cmaf(&job, audio_pool, in_file, out_file, arena_file, cancel),
+        other => JobResult::error(
+            "unsupported",
+            true,
+            format!("unsupported mode '{}' for goby-cpu-worker", other),
+        ),
+    };
+    (jid, res, None)
+}
 
 fn execute_stateless_job(
     kind: &str,
@@ -25,6 +93,12 @@ fn execute_stateless_job(
     cancel: &Arc<CancelState>,
 ) -> (String, JobResult, Option<serde_json::Value>) {
     match kind {
+        "transcode" => {
+            let pool = shared_audio_session_pool();
+            let out = execute_transcode_job(pool, spec, input, output, arena_file, cancel);
+            pool.evict_expired(resolve_idle_vram_ttl());
+            out
+        }
         "probe" => {
             let spec = match probe::parse_probe_spec(spec) {
                 Ok(s) => s,
@@ -375,7 +449,7 @@ fn execute_stateless_job(
 }
 
 struct CpuHandler {
-    audio_cache: AudioSessionCache,
+    audio_cache: Arc<AudioSessionPool>,
 }
 
 impl HelperHandler for CpuHandler {
@@ -389,60 +463,14 @@ impl HelperHandler for CpuHandler {
         cancel: &Arc<CancelState>,
     ) -> (String, JobResult, Option<serde_json::Value>) {
         if kind == "transcode" {
-            let job = match parse_transcode_spec(spec) {
-                Ok(j) => j,
-                Err(e) => {
-                    return (
-                        String::new(),
-                        JobResult::error(
-                            "invalid_request",
-                            false,
-                            format!("malformed transcode spec JSON: {}", e),
-                        ),
-                        None,
-                    );
-                }
-            };
-            let out_file = match output {
-                Some(JobOutput::File(f)) => match f.try_clone() {
-                    Ok(cloned) => cloned,
-                    Err(e) => {
-                        return (
-                            job.job_id,
-                            JobResult::error(
-                                "io_error",
-                                false,
-                                format!("clone transcode out fd failed: {}", e),
-                            ),
-                            None,
-                        );
-                    }
-                },
-                _ => {
-                    return (
-                        job.job_id,
-                        JobResult::error(
-                            "invalid_request",
-                            false,
-                            "transcode job requires an attached 'out' fd",
-                        ),
-                        None,
-                    );
-                }
-            };
-            let in_file = input.and_then(JobInput::into_file);
-            let jid = job.job_id.clone();
-            let res = match job.mode.as_str() {
-                "audio_cmaf" => {
-                    run_audio_cmaf(&job, &self.audio_cache, in_file, out_file, arena_file, cancel)
-                }
-                other => JobResult::error(
-                    "unsupported",
-                    true,
-                    format!("unsupported mode '{}' for goby-cpu-worker", other),
-                ),
-            };
-            return (jid, res, None);
+            return execute_transcode_job(
+                &self.audio_cache,
+                spec,
+                input,
+                output,
+                arena_file,
+                cancel,
+            );
         }
         execute_stateless_job(kind, spec, input, output, arena_file, cancel)
     }
@@ -489,7 +517,7 @@ fn main() -> ExitCode {
                 slab_bytes,
             }),
             init_stateful: Box::new(|_hello| CpuHandler {
-                audio_cache: AudioSessionCache::new(),
+                audio_cache: Arc::clone(shared_audio_session_pool()),
             }),
             run_stateless: execute_stateless_job,
         },

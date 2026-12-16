@@ -103,6 +103,7 @@ func TestGeneratedHelperWireIDLInSync(t *testing.T) {
 		"RemuxRawAudioSpec":    reflect.TypeOf(RemuxRawAudioSpec{}),
 		"ExtractTextSubsSpec":  reflect.TypeOf(ExtractTextSubsSpec{}),
 		"ExtractPGSWindowSpec": reflect.TypeOf(ExtractPGSWindowSpec{}),
+		"SeekSpec":             reflect.TypeOf(SeekSpec{}),
 		// Job results
 		"ProbeStreamFact":        reflect.TypeOf(ProbeStreamFact{}),
 		"ProbeChapterFact":       reflect.TypeOf(ProbeChapterFact{}),

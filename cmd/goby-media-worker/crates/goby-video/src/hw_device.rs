@@ -181,6 +181,15 @@ impl PersistentHwState {
                     None
                 }
             }
+            goby_placebo::OutputPoolKind::Qsv => {
+                if self.hw_device_type == ffi::AV_HWDEVICE_TYPE_QSV
+                    && self.vaapi_parent_ctx.is_some()
+                {
+                    self.hw_device_ctx.as_ref()
+                } else {
+                    None
+                }
+            }
             goby_placebo::OutputPoolKind::Cuda => {
                 if self.hw_device_type == ffi::AV_HWDEVICE_TYPE_CUDA {
                     self.hw_device_ctx.as_ref()
@@ -192,8 +201,8 @@ impl PersistentHwState {
         }
     }
 
-    /// Reuses or allocates a typed `OutputSurfacePool` (Software, VA-API, CUDA,
-    /// or native Vulkan Video) matching `key`. Returns `Ok(Some(frames_ref))`
+    /// Reuses or allocates a typed `OutputSurfacePool` (Software, VA-API, QSV,
+    /// CUDA, or native Vulkan Video) matching `key`. Returns `Ok(Some(frames_ref))`
     /// for hardware pools and `Ok(None)` for software pools.
     pub fn ensure_placebo_output_pool(
         &self,
@@ -207,6 +216,13 @@ impl PersistentHwState {
                 self.output_pool_device_ref(goby_placebo::OutputPoolKind::Vaapi)
                     .ok_or_else(|| {
                         "no VA-API device context available for placebo output pool".to_string()
+                    })?,
+            ),
+            goby_placebo::OutputPoolKind::Qsv => Some(
+                self.output_pool_device_ref(goby_placebo::OutputPoolKind::Qsv)
+                    .ok_or_else(|| {
+                        "no QSV device context with vaapi_parent_ctx available for placebo output pool"
+                            .to_string()
                     })?,
             ),
             goby_placebo::OutputPoolKind::Cuda => Some(
@@ -266,6 +282,19 @@ impl PersistentHwState {
                 key.height,
                 pool_size,
             )?,
+            goby_placebo::OutputPoolKind::Qsv => {
+                let vaapi_parent = self.vaapi_parent_ctx.as_ref().ok_or_else(|| {
+                    "QSV placebo output pool requires vaapi_parent_ctx".to_string()
+                })?;
+                goby_placebo::OutputSurfacePool::new_qsv(
+                    vaapi_parent,
+                    expected_dev.expect("qsv device validated above"),
+                    key.sw_format,
+                    key.width,
+                    key.height,
+                    pool_size,
+                )?
+            }
             goby_placebo::OutputPoolKind::Cuda => goby_placebo::OutputSurfacePool::new_cuda(
                 expected_dev.expect("cuda device validated above"),
                 key.sw_format,
@@ -313,6 +342,20 @@ impl PersistentHwState {
             pool_size,
         )?
         .ok_or_else(|| "VA-API OutputSurfacePool missing AVHWFramesContext".to_string())
+    }
+
+    pub fn ensure_qsv_output_pool(
+        &self,
+        sw_format: ffi::AVPixelFormat,
+        width: i32,
+        height: i32,
+        pool_size: usize,
+    ) -> Result<AvBufferRef, String> {
+        self.ensure_placebo_output_pool(
+            goby_placebo::OutputPoolKey::qsv(sw_format, width, height),
+            pool_size,
+        )?
+        .ok_or_else(|| "QSV OutputSurfacePool missing AVHWFramesContext".to_string())
     }
 
     pub fn ensure_cuda_output_pool(
@@ -499,6 +542,14 @@ impl PersistentHwState {
 
         match pl_res {
             Ok(ctx) => {
+                if let Some(ref va_parent) = self.vaapi_parent_ctx {
+                    goby_placebo::set_qsv_vaapi_parent_device(&ctx, va_parent.try_clone());
+                }
+                if self.pl_vulkan_shared {
+                    if let Some(ref vk_ctx) = self.vulkan_ctx {
+                        goby_placebo::set_shared_vulkan_device(&ctx, vk_ctx.try_clone());
+                    }
+                }
                 self.pl_ctx = Some(ctx);
             }
             Err(err) => {
@@ -728,22 +779,81 @@ impl PersistentHwState {
         self.init_placebo_context(&hello.cache_dir);
     }
 
-    /// Returns a borrowed reference to the warm hardware device context when
-    /// `backend` matches the initialized device type (`vaapi`, `cuda`/`nvenc`,
-    /// `qsv`, `videotoolbox`, or `vulkan`).
-    pub fn decoder_hw_device_ref(&self, backend: &str) -> Option<&AvBufferRef> {
+    /// Reports whether this warm helper holds a shared `AV_HWDEVICE_TYPE_VULKAN`
+    /// device imported into `pl_ctx`, enabling zero-copy hybrid Vulkan Video
+    /// decode paired with VA-API, NVENC/CUDA, QSV, or Vulkan Video encode.
+    pub fn supports_hybrid_vulkan_decode(&self) -> bool {
+        self.vulkan_ctx.is_some() && self.pl_vulkan_shared
+    }
+
+    /// Reports whether this warm helper holds a shared `AV_HWDEVICE_TYPE_VULKAN`
+    /// device imported into `pl_ctx`, enabling zero-copy hybrid Vulkan Video
+    /// encode paired with VA-API, CUDA, QSV, software, or Vulkan Video decode.
+    pub fn supports_hybrid_vulkan_encode(&self) -> bool {
+        self.vulkan_ctx.is_some() && self.pl_vulkan_shared
+    }
+
+    /// Returns a borrowed reference to the warm hardware device context for
+    /// decoding `backend`, supporting hybrid pairings without forcing strict
+    /// `dec_hw_type == enc_hw_type` equality:
+    /// - `"vulkan"`: returns `self.vulkan_ctx` when `pl_vulkan_shared` is true
+    ///   (or the primary helper device is Vulkan)
+    /// - `"vaapi"`: returns `self.hw_device_ctx` on VA-API helpers or
+    ///   `self.vaapi_parent_ctx` on QSV helpers
+    /// - `"cuda"`/`"nvdec"`/`"nvenc"`, `"qsv"`, `"videotoolbox"`: returns
+    ///   `self.hw_device_ctx` when the initialized device type matches.
+    pub fn decode_device_ref_for_backend(&self, backend: &str) -> Option<&AvBufferRef> {
         let req_type = parse_hw_backend_type(backend);
         if req_type == ffi::AV_HWDEVICE_TYPE_NONE {
             return None;
         }
         if req_type == ffi::AV_HWDEVICE_TYPE_VULKAN {
-            return self.vulkan_ctx.as_ref();
+            if self.pl_vulkan_shared || self.hw_device_type == ffi::AV_HWDEVICE_TYPE_VULKAN {
+                return self.vulkan_ctx.as_ref();
+            }
+            return None;
+        }
+        if req_type == ffi::AV_HWDEVICE_TYPE_VAAPI
+            && self.hw_device_type == ffi::AV_HWDEVICE_TYPE_QSV
+        {
+            return self.vaapi_parent_ctx.as_ref();
         }
         if self.hw_device_type == req_type {
             self.hw_device_ctx.as_ref()
         } else {
             None
         }
+    }
+
+    /// Backwards-compatible alias for [`Self::decode_device_ref_for_backend`].
+    pub fn decoder_hw_device_ref(&self, backend: &str) -> Option<&AvBufferRef> {
+        self.decode_device_ref_for_backend(backend)
+    }
+
+    /// Reports whether `backend` is available for hardware encoding on this
+    /// warm helper (including hybrid Vulkan Video encode on shared Vulkan).
+    pub fn supports_hw_encode_backend(&self, backend: &str) -> bool {
+        let req_type = parse_hw_backend_type(backend);
+        if req_type == ffi::AV_HWDEVICE_TYPE_NONE {
+            return false;
+        }
+        if req_type == ffi::AV_HWDEVICE_TYPE_VULKAN {
+            return self.supports_hybrid_vulkan_encode()
+                || (self.hw_device_type == ffi::AV_HWDEVICE_TYPE_VULKAN
+                    && self.vulkan_ctx.is_some());
+        }
+        self.hw_device_type == req_type && self.hw_device_ctx.is_some()
+    }
+
+    /// Reports whether `(decode_backend, encode_backend)` can be paired on this
+    /// warm helper (including hybrid Vulkan Video paired with VA-API, NVENC, or
+    /// QSV without requiring strict `dec_hw_type == enc_hw_type` equality).
+    pub fn supports_backend_pair(&self, decode_backend: &str, encode_backend: &str) -> bool {
+        let dec_ok = !is_hw_backend_name(decode_backend)
+            || self.decode_device_ref_for_backend(decode_backend).is_some();
+        let enc_ok = !is_hw_backend_name(encode_backend)
+            || self.supports_hw_encode_backend(encode_backend);
+        dec_ok && enc_ok
     }
 
     /// Reuses or allocates a persistent 32-surface VA-API decoder frames pool.
@@ -866,7 +976,10 @@ impl Drop for PersistentHwState {
 pub fn parse_hw_backend_type(name: &str) -> ffi::AVHWDeviceType {
     if name.eq_ignore_ascii_case("vaapi") {
         ffi::AV_HWDEVICE_TYPE_VAAPI
-    } else if name.eq_ignore_ascii_case("cuda") || name.eq_ignore_ascii_case("nvenc") {
+    } else if name.eq_ignore_ascii_case("cuda")
+        || name.eq_ignore_ascii_case("nvenc")
+        || name.eq_ignore_ascii_case("nvdec")
+    {
         ffi::AV_HWDEVICE_TYPE_CUDA
     } else if name.eq_ignore_ascii_case("qsv") {
         ffi::AV_HWDEVICE_TYPE_QSV
@@ -955,6 +1068,9 @@ mod tests {
             .ensure_vaapi_output_pool(ffi::AV_PIX_FMT_NV12, 128, 128, 4)
             .is_err());
         assert!(hw
+            .ensure_qsv_output_pool(ffi::AV_PIX_FMT_NV12, 128, 128, 4)
+            .is_err());
+        assert!(hw
             .ensure_vulkan_output_pool(ffi::AV_PIX_FMT_NV12, 128, 128, 4)
             .is_err());
         assert_eq!(hw.pl_output_pool_epoch(), 0);
@@ -1013,5 +1129,81 @@ mod tests {
         hw.invalidate_pl_output_pool();
         assert_eq!(hw.pl_output_pool_epoch(), 3);
         assert!(hw.alloc_placebo_output_frame(&sw_10bit, None).is_err());
+    }
+
+    fn alloc_dummy_buf() -> AvBufferRef {
+        AvBufferRef::from_raw(unsafe { ffi::av_buffer_alloc(16) }).expect("av_buffer_alloc")
+    }
+
+    #[test]
+    fn hybrid_vulkan_decode_encode_and_qsv_vaapi_parent_capabilities() {
+        let mut hw = PersistentHwState::software_only();
+        assert!(!hw.supports_hybrid_vulkan_decode());
+        assert!(!hw.supports_hybrid_vulkan_encode());
+        assert!(hw.decode_device_ref_for_backend("vulkan").is_none());
+        assert!(hw.decode_device_ref_for_backend("vaapi").is_none());
+        assert!(hw.supports_backend_pair("software", "software"));
+        assert!(!hw.supports_backend_pair("vulkan", "vaapi"));
+
+        // VA-API primary device with an unshared Vulkan context: hybrid Vulkan must stay off.
+        hw.hw_device_type = ffi::AV_HWDEVICE_TYPE_VAAPI;
+        hw.hw_device_ctx = Some(alloc_dummy_buf());
+        hw.vulkan_ctx = Some(alloc_dummy_buf());
+        hw.pl_vulkan_shared = false;
+        assert!(!hw.supports_hybrid_vulkan_decode());
+        assert!(!hw.supports_hybrid_vulkan_encode());
+        assert!(hw.decode_device_ref_for_backend("vaapi").is_some());
+        assert!(hw.decode_device_ref_for_backend("vulkan").is_none());
+        assert!(hw.supports_backend_pair("vaapi", "vaapi"));
+        assert!(!hw.supports_backend_pair("vulkan", "vaapi"));
+        assert!(!hw.supports_backend_pair("vaapi", "vulkan"));
+
+        // Once pl_vulkan_shared is true, hybrid Vulkan Video decode/encode pairs cleanly with VA-API.
+        hw.pl_vulkan_shared = true;
+        assert!(hw.supports_hybrid_vulkan_decode());
+        assert!(hw.supports_hybrid_vulkan_encode());
+        assert_eq!(
+            hw.decode_device_ref_for_backend("vulkan")
+                .map(|r| r.data_addr()),
+            hw.vulkan_ctx.as_ref().map(|r| r.data_addr())
+        );
+        assert!(hw.supports_backend_pair("vulkan", "vaapi"));
+        assert!(hw.supports_backend_pair("vaapi", "vulkan"));
+        assert!(hw.supports_backend_pair("vulkan", "vulkan"));
+        assert!(!hw.supports_backend_pair("cuda", "vaapi"));
+
+        // CUDA/NVENC primary device with shared Vulkan: Vulkan Video decode -> NVENC encode works.
+        hw.hw_device_type = ffi::AV_HWDEVICE_TYPE_CUDA;
+        assert!(hw.decode_device_ref_for_backend("cuda").is_some());
+        assert!(hw.decode_device_ref_for_backend("nvdec").is_some());
+        assert!(hw.supports_backend_pair("vulkan", "nvenc"));
+        assert!(hw.supports_backend_pair("nvdec", "vulkan"));
+        assert!(!hw.supports_backend_pair("vaapi", "nvenc"));
+
+        // QSV primary device without vaapi_parent_ctx cannot build a placebo QSV output pool.
+        hw.hw_device_type = ffi::AV_HWDEVICE_TYPE_QSV;
+        hw.vaapi_parent_ctx = None;
+        assert!(hw
+            .output_pool_device_ref(goby_placebo::OutputPoolKind::Qsv)
+            .is_none());
+        assert!(hw.decode_device_ref_for_backend("qsv").is_some());
+        assert!(hw.decode_device_ref_for_backend("vaapi").is_none());
+        assert!(hw.supports_backend_pair("vulkan", "qsv"));
+
+        // QSV primary device with vaapi_parent_ctx unlocks QSV placebo output pool + VA-API decode.
+        hw.vaapi_parent_ctx = Some(alloc_dummy_buf());
+        assert_eq!(
+            hw.output_pool_device_ref(goby_placebo::OutputPoolKind::Qsv)
+                .map(|r| r.data_addr()),
+            hw.hw_device_ctx.as_ref().map(|r| r.data_addr())
+        );
+        assert_eq!(
+            hw.decode_device_ref_for_backend("vaapi")
+                .map(|r| r.data_addr()),
+            hw.vaapi_parent_ctx.as_ref().map(|r| r.data_addr())
+        );
+        assert!(hw.supports_backend_pair("vaapi", "qsv"));
+        assert!(hw.supports_backend_pair("qsv", "qsv"));
+        assert!(hw.supports_backend_pair("vulkan", "qsv"));
     }
 }

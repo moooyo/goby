@@ -5,6 +5,7 @@
       { "go": "OpHello", "rust": "OP_HELLO", "value": "hello" },
       { "go": "OpReady", "rust": "OP_READY", "value": "ready" },
       { "go": "OpRun", "rust": "OP_RUN", "value": "run" },
+      { "go": "OpSeek", "rust": "OP_SEEK", "value": "seek" },
       { "go": "OpCancel", "rust": "OP_CANCEL", "value": "cancel" },
       { "go": "OpDone", "rust": "OP_DONE", "value": "done" },
       { "go": "OpErr", "rust": "OP_ERR", "value": "err" },
@@ -338,6 +339,22 @@
         { "go": "StartMS", "json": "start_ms", "go_type": "int64", "rust_type": "i64", "omit_empty": true },
         { "go": "EndMS", "json": "end_ms", "go_type": "int64", "rust_type": "i64", "omit_empty": true },
         { "go": "ArenaOffset", "json": "arena_offset", "go_type": "int64", "rust_type": "u64", "omit_empty": true }
+      ]
+    },
+    {
+      "go_name": "SeekSpec",
+      "rust_name": "SeekSpec",
+      "doc": "is the request payload for op: \"seek\" to reposition a live video transcode session in-place without reopening the encoder.",
+      "fields": [
+        { "go": "StartMS", "json": "start_ms", "go_type": "int64", "rust_type": "i64", "omit_empty": false },
+        { "go": "PreRollMS", "json": "pre_roll_ms", "go_type": "int64", "rust_type": "i64", "omit_empty": true },
+        { "go": "DurationMS", "json": "duration_ms", "go_type": "int64", "rust_type": "i64", "omit_empty": true },
+        { "go": "StartSeg", "json": "start_seg", "go_type": "int", "rust_type": "i32", "omit_empty": false },
+        { "go": "SegmentCount", "json": "segment_count", "go_type": "int", "rust_type": "i32", "omit_empty": true },
+        { "go": "SeekEpoch", "json": "seek_epoch", "go_type": "uint64", "rust_type": "u64", "omit_empty": false },
+        { "go": "SeekAnchorMS", "json": "seek_anchor_ms", "go_type": "int64", "rust_type": "i64", "omit_empty": true },
+        { "go": "TotalDurationMS", "json": "total_duration_ms", "go_type": "int64", "rust_type": "i64", "omit_empty": true },
+        { "go": "SegmentGridMS", "json": "segment_grid_ms", "go_type": "int64", "rust_type": "i64", "omit_empty": true }
       ]
     }
   ],

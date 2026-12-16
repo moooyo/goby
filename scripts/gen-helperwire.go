@@ -408,6 +408,11 @@ pub enum IncomingMessage {
         slab_out_cap: usize,
         spec: Option<Box<RawValue>>,
     },
+    Seek {
+        id: u64,
+        fds: Vec<String>,
+        spec: Option<Box<RawValue>>,
+    },
     Cancel {
         id: u64,
     },
@@ -467,12 +472,17 @@ impl<'de> Deserialize<'de> for IncomingMessage {
                 slab_out_cap: env.slab_out_cap,
                 spec: env.spec,
             }),
+            OP_SEEK => Ok(IncomingMessage::Seek {
+                id: env.id,
+                fds: env.fds,
+                spec: env.spec,
+            }),
             OP_CANCEL => Ok(IncomingMessage::Cancel { id: env.id }),
             OP_PING => Ok(IncomingMessage::Ping),
             OP_SHUTDOWN => Ok(IncomingMessage::Shutdown),
             other => Err(serde::de::Error::unknown_variant(
                 other,
-                &[OP_HELLO, OP_RUN, OP_CANCEL, OP_PING, OP_SHUTDOWN],
+                &[OP_HELLO, OP_RUN, OP_SEEK, OP_CANCEL, OP_PING, OP_SHUTDOWN],
             )),
         }
     }

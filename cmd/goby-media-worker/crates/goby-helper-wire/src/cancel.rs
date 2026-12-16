@@ -1,12 +1,26 @@
+use std::fs::File;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
 
-/// Shared lock-free cancellation & shutdown flags checked by AVIO callbacks
-/// and job execution loops.
+use crate::job_specs_gen::SeekSpec;
+
+/// In-band seek request delivered to an active video transcode job without
+/// canceling or tearing down its live encoder context.
+#[derive(Debug)]
+pub struct SeekRequest {
+    pub spec: SeekSpec,
+    pub arena_file: Option<File>,
+}
+
+/// Shared lock-free cancellation, shutdown, and in-band seek mailbox checked
+/// by AVIO callbacks and job execution loops.
 #[derive(Debug, Default)]
 pub struct CancelState {
     canceled: AtomicBool,
     shutdown: AtomicBool,
     active_job_id: AtomicU64,
+    has_seek: AtomicBool,
+    pending_seek: Mutex<Option<SeekRequest>>,
 }
 
 impl CancelState {
@@ -40,5 +54,38 @@ impl CancelState {
 
     pub fn is_canceled_or_shutdown(&self) -> bool {
         self.is_canceled() || self.is_shutdown()
+    }
+
+    /// Lock-free hot-path check (1 relaxed atomic load) reporting whether an
+    /// in-band `OpSeek` request is waiting in the mailbox.
+    #[inline]
+    pub fn has_seek(&self) -> bool {
+        self.has_seek.load(Ordering::Relaxed)
+    }
+
+    /// Posts (or coalesces/replaces) an in-band seek request for the active job
+    /// without marking the job canceled.
+    pub fn request_seek(&self, spec: SeekSpec, arena_file: Option<File>) {
+        let mut g = self.pending_seek.lock().unwrap_or_else(|e| e.into_inner());
+        *g = Some(SeekRequest { spec, arena_file });
+        self.has_seek.store(true, Ordering::Release);
+    }
+
+    /// Takes the pending in-band seek request, if any, and resets `has_seek`.
+    pub fn take_seek(&self) -> Option<SeekRequest> {
+        if !self.has_seek.load(Ordering::Relaxed) {
+            return None;
+        }
+        let mut g = self.pending_seek.lock().unwrap_or_else(|e| e.into_inner());
+        let req = g.take();
+        self.has_seek.store(false, Ordering::Release);
+        req
+    }
+
+    /// Clears any unconsumed seek request (and drops any attached arena FD).
+    pub fn clear_seek(&self) {
+        let mut g = self.pending_seek.lock().unwrap_or_else(|e| e.into_inner());
+        *g = None;
+        self.has_seek.store(false, Ordering::Release);
     }
 }

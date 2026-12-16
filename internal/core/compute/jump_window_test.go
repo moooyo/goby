@@ -1,7 +1,9 @@
 package compute
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"sync"
@@ -9,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
 	"github.com/moooyo/goby/internal/kernel/hwspec"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
@@ -285,5 +288,301 @@ func TestPerStreamCacheNotificationIsolation(t *testing.T) {
 	sched.mu.RUnlock()
 	if remaining != 0 {
 		t.Fatalf("expected 0 stream entries after unwatch, got %d", remaining)
+	}
+}
+
+type mockSeekableRunner struct {
+	dispatches atomic.Int32
+	failSeek   atomic.Bool
+	seekCh     chan helperwire.SeekSpec
+	seg0Done   chan struct{}
+	seg0Once   sync.Once
+}
+
+func (r *mockSeekableRunner) BatchSize() int { return 4 }
+
+func (r *mockSeekableRunner) RunStreamFrames(ctx context.Context, req SegmentRequest, emitPart func(int, mediaframe.Header, []byte, bool) error) error {
+	_, err := r.RunSeekableStreamWithHandle(ctx, req, nil, nil, func(segIdx int, part StreamPart, isFinal bool) error {
+		b, berr := part.Bytes()
+		if berr != nil {
+			return berr
+		}
+		return emitPart(segIdx, part.Header, b, isFinal)
+	})
+	return err
+}
+
+func (r *mockSeekableRunner) RunSeekableStreamWithHandle(
+	ctx context.Context,
+	req SegmentRequest,
+	handle *gpupool.Handle,
+	onLiveSeek func(ctrl LiveSeekController),
+	emitPart func(segIndex int, part StreamPart, isFinal bool) error,
+) (*gpupool.Handle, error) {
+	r.dispatches.Add(1)
+	localSeekCh := make(chan helperwire.SeekSpec, 4)
+	ctrl := seekFuncController(func(spec helperwire.SeekSpec) error {
+		if r.failSeek.Load() {
+			return errors.New("simulated seek failure")
+		}
+		select {
+		case r.seekCh <- spec:
+		default:
+		}
+		select {
+		case localSeekCh <- spec:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})
+	if onLiveSeek != nil {
+		onLiveSeek(ctrl)
+		defer onLiveSeek(nil)
+	}
+
+	curSeg := max(0, req.SegmentIndex)
+	curEpoch := uint32(0)
+
+	if err := emitPart(curSeg, StreamPart{
+		Header: mediaframe.Header{Type: mediaframe.TypePart, StreamEpoch: curEpoch, SegIndex: uint32(curSeg), Flags: mediaframe.FlagFinalPart},
+		Data:   []byte(fmt.Sprintf("%s-s%d-e%d", req.ProfileHash, curSeg, curEpoch)),
+	}, true); err != nil {
+		return handle, err
+	}
+	r.seg0Once.Do(func() { close(r.seg0Done) })
+
+	// Stay live waiting for either an in-place OpSeek or cancellation.
+	for {
+		select {
+		case <-ctx.Done():
+			return handle, ctx.Err()
+		case spec := <-localSeekCh:
+			// Emit one stale pre-seek epoch fragment first to verify epoch filtering.
+			if err := emitPart(curSeg+1, StreamPart{
+				Header: mediaframe.Header{Type: mediaframe.TypePart, StreamEpoch: curEpoch, SegIndex: uint32(curSeg + 1), Flags: mediaframe.FlagFinalPart},
+				Data:   []byte("STALE-PRE-SEEK"),
+			}, true); err != nil {
+				return handle, err
+			}
+			curEpoch = uint32(spec.SeekEpoch)
+			curSeg = spec.StartSeg
+			if err := emitPart(curSeg, StreamPart{
+				Header: mediaframe.Header{Type: mediaframe.TypePart, StreamEpoch: curEpoch, SegIndex: uint32(curSeg), Flags: mediaframe.FlagFinalPart},
+				Data:   []byte(fmt.Sprintf("%s-s%d-e%d", req.ProfileHash, curSeg, curEpoch)),
+			}, true); err != nil {
+				return handle, err
+			}
+		}
+	}
+}
+
+type seekFuncController func(spec helperwire.SeekSpec) error
+
+func (f seekFuncController) SendSeek(spec helperwire.SeekSpec) error { return f(spec) }
+
+func TestScheduler_InPlaceOpSeekReusesLiveStreamAndFallsBackCleanly(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	cache, err := segcache.NewRingStore(8<<20, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cache.Close()
+
+	runner := &mockSeekableRunner{
+		seekCh:   make(chan helperwire.SeekSpec, 4),
+		seg0Done: make(chan struct{}),
+	}
+	sched, err := NewScheduler(runner, cache, SchedulerConfig{
+		MaxPoolSlots:  2,
+		BatchSegments: 4,
+		QueueTimeout:  3 * time.Second,
+		IdleTimeout:   -1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sched.Close() }()
+
+	mkReq := func(profile string, seg int, intent int64) SegmentRequest {
+		return SegmentRequest{
+			SessionID:       42,
+			IntentRevision:  intent,
+			AssetID:         100,
+			MediaRevision:   1,
+			ProfileHash:     profile,
+			Track:           "video",
+			Mode:            ModeWindowCMAF,
+			SegmentIndex:    seg,
+			GridDurationMS:  4000,
+			TotalDurationMS: 120_000,
+		}
+	}
+
+	// 1. Cold start seg 0 -> dispatches live stream once.
+	got0, err := sched.FetchSegment(ctx, mkReq("p1", 0, 1))
+	if err != nil {
+		t.Fatalf("FetchSegment(seg 0): %v", err)
+	}
+	if string(got0) != "p1-s0-e0" {
+		t.Fatalf("seg 0 = %q, want p1-s0-e0", string(got0))
+	}
+	<-runner.seg0Done
+	if runner.dispatches.Load() != 1 {
+		t.Fatalf("dispatches after cold start = %d, want 1", runner.dispatches.Load())
+	}
+
+	// 2. Same-session, same-profile jump to seg 10 -> in-place OpSeek (NO restart!).
+	got10, err := sched.FetchSegment(ctx, mkReq("p1", 10, 2))
+	if err != nil {
+		t.Fatalf("FetchSegment(seg 10 in-place seek): %v", err)
+	}
+	if string(got10) != "p1-s10-e1" {
+		t.Fatalf("seg 10 = %q, want p1-s10-e1", string(got10))
+	}
+	if runner.dispatches.Load() != 1 {
+		t.Fatalf("dispatches after in-place seek = %d, want 1 (zero restart)", runner.dispatches.Load())
+	}
+	if st := sched.Stats(); st.InPlaceSeeks != 1 {
+		t.Fatalf("InPlaceSeeks = %d, want 1", st.InPlaceSeeks)
+	}
+	select {
+	case spec := <-runner.seekCh:
+		if spec.StartSeg != 10 || spec.StartMS != 40000 || spec.SeekEpoch != 1 {
+			t.Fatalf("unexpected SeekSpec: %+v", spec)
+		}
+	default:
+		t.Fatal("expected SeekSpec delivered to live runner")
+	}
+	// Stale pre-seek seg 1 emitted during seek transition must NOT have polluted segcache!
+	if segcache.Resident(cache, mkReq("p1", 1, 2).CacheKey(1)) {
+		t.Fatal("stale pre-seek segment 1 unexpectedly cached in segcache")
+	}
+
+	// 3. Stale IntentRevision (1 < 2) must still be rejected with ErrPreempted.
+	if _, err := sched.FetchSegment(ctx, mkReq("p1", 20, 1)); !errors.Is(err, ErrPreempted) {
+		t.Fatalf("stale intent err = %v, want ErrPreempted", err)
+	}
+
+	// 4. SendSeek failure falls back seamlessly to OpCancel + OpRun.
+	runner.failSeek.Store(true)
+	got20, err := sched.FetchSegment(ctx, mkReq("p1", 20, 3))
+	if err != nil {
+		t.Fatalf("FetchSegment(seg 20 fallback): %v", err)
+	}
+	if string(got20) != "p1-s20-e0" {
+		t.Fatalf("seg 20 fallback = %q, want p1-s20-e0", string(got20))
+	}
+	if runner.dispatches.Load() != 2 {
+		t.Fatalf("dispatches after SendSeek fallback = %d, want 2", runner.dispatches.Load())
+	}
+
+	// 5. Profile change falls back seamlessly to OpCancel + OpRun.
+	runner.failSeek.Store(false)
+	gotP2, err := sched.FetchSegment(ctx, mkReq("p2", 25, 4))
+	if err != nil {
+		t.Fatalf("FetchSegment(profile change): %v", err)
+	}
+	if string(gotP2) != "p2-s25-e0" {
+		t.Fatalf("profile change seg 25 = %q, want p2-s25-e0", string(gotP2))
+	}
+	if runner.dispatches.Load() != 3 {
+		t.Fatalf("dispatches after profile change = %d, want 3", runner.dispatches.Load())
+	}
+
+	sched.ReleaseSession(42)
+	waitForCondition(t, 2*time.Second, "slots released", func() bool {
+		st := sched.Stats()
+		return st.UsedSlots == 0 && st.ActiveStreams == 0
+	})
+}
+
+func TestConsumeSeekableMediaFrameParts_MultiEpochArenaSwapAndStaleDrop(t *testing.T) {
+	arena0, err := segcache.NewArenaFile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	arena1, err := segcache.NewArenaFile()
+	if err != nil {
+		_ = arena0.Release()
+		t.Fatal(err)
+	}
+	if _, err := arena0.File().Write([]byte("E0-SEG0")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := arena1.File().Write([]byte("E1-INIT")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := arena1.File().Write([]byte("E1-SEG4")); err != nil {
+		t.Fatal(err)
+	}
+
+	ctrl := newHelperLiveSeekController(nil, arena0, 2)
+	defer ctrl.close()
+	ctrl.mu.Lock()
+	ctrl.arenas[1] = arena1
+	ctrl.mu.Unlock()
+
+	var wire bytes.Buffer
+	writeArenaFrame := func(h mediaframe.Header, off uint64) {
+		h.Version = mediaframe.Version1
+		h.Flags |= mediaframe.FlagArenaOffset
+		var hdrBuf [mediaframe.HeaderSize]byte
+		if err := mediaframe.EncodeHeader(&hdrBuf, h); err != nil {
+			t.Fatal(err)
+		}
+		wire.Write(hdrBuf[:])
+		var offBuf [8]byte
+		binary.BigEndian.PutUint64(offBuf[:], off)
+		wire.Write(offBuf[:])
+	}
+	writeInlineFrame := func(h mediaframe.Header, payload []byte) {
+		h.Version = mediaframe.Version1
+		h.PayloadLen = uint32(len(payload))
+		var hdrBuf [mediaframe.HeaderSize]byte
+		if err := mediaframe.EncodeHeader(&hdrBuf, h); err != nil {
+			t.Fatal(err)
+		}
+		wire.Write(hdrBuf[:])
+		wire.Write(payload)
+	}
+
+	// Epoch 0: seg 0 emitted, then stale seg 1 arrives after targetEpoch advances to 1.
+	writeArenaFrame(mediaframe.Header{Type: mediaframe.TypePart, StreamEpoch: 0, SegIndex: 0, Flags: mediaframe.FlagFinalPart, PayloadLen: 7}, 0)
+	writeInlineFrame(mediaframe.Header{Type: mediaframe.TypePart, StreamEpoch: 0, SegIndex: 1, Flags: mediaframe.FlagFinalPart}, []byte("STALE"))
+	// Epoch 1: new init + seg 4 from arena1 + EOS.
+	writeArenaFrame(mediaframe.Header{Type: mediaframe.TypeInit, StreamEpoch: 1, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart, PayloadLen: 7}, 0)
+	writeArenaFrame(mediaframe.Header{Type: mediaframe.TypePart, StreamEpoch: 1, SegIndex: 4, Flags: mediaframe.FlagIDR | mediaframe.FlagFinalPart, PayloadLen: 7}, 7)
+	writeInlineFrame(mediaframe.Header{Type: mediaframe.TypeEOS, StreamEpoch: 1, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, nil)
+
+	var got []string
+	_, err = consumeSeekableMediaFrameParts(&wire, ctrl, MediaFrameConsumeOptions{Chunked: true, MaxSegments: 2}, func(segIdx int, part StreamPart, isFinal bool) error {
+		b, berr := part.Bytes()
+		if berr != nil {
+			return berr
+		}
+		got = append(got, fmt.Sprintf("e%d:s%d:%s", part.Header.StreamEpoch, segIdx, string(b)))
+		if segIdx == 0 {
+			// Simulate in-band OpSeek advancing target epoch to 1 right after seg 0.
+			ctrl.mu.Lock()
+			ctrl.activeEpoch = 1
+			ctrl.maxSegs = 2
+			ctrl.mu.Unlock()
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("consumeSeekableMediaFrameParts: %v", err)
+	}
+	want := []string{"e0:s0:E0-SEG0", "e1:s-1:E1-INIT", "e1:s4:E1-SEG4"}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("got[%d] = %q, want %q (all=%v)", i, got[i], want[i], got)
+		}
 	}
 }

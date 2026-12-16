@@ -18,7 +18,8 @@ pub use device::{
 };
 pub use interop::{
     check_non_blank_luma, render_frame_auto, render_frame_with_overlays,
-    render_frame_with_overlays_ex, strip_hdr_side_data, vulkan_frame_sem_value, wait_vaapi_frame,
+    render_frame_with_overlays_ex, set_qsv_vaapi_parent_device, set_shared_vulkan_device,
+    strip_hdr_side_data, vulkan_frame_sem_value, wait_vaapi_frame,
 };
 pub use overlay::{
     BitmapOverlayCue, BitmapOverlayRectRef, GpuBitmapOverlayCache, GpuMonoOverlayCache,
@@ -26,7 +27,9 @@ pub use overlay::{
 };
 pub use pool::OutputSurfacePool;
 pub use probe::warmup_passes;
-pub use tex_pool::{PlTexPool, VaapiTexKey, VAAPI_TEX_CACHE_CAP};
+pub use tex_pool::{
+    PlTexPool, VaapiTexKey, CUDA_VK_FRAMES_CACHE_CAP, VAAPI_TEX_CACHE_CAP,
+};
 
 #[cfg(test)]
 mod tests {
@@ -131,18 +134,30 @@ mod tests {
             OutputPoolKind::from_encode_backend("VULKAN"),
             Some(OutputPoolKind::Vulkan)
         );
-        assert_eq!(OutputPoolKind::from_encode_backend("qsv"), None);
+        assert_eq!(
+            OutputPoolKind::from_encode_backend("qsv"),
+            Some(OutputPoolKind::Qsv)
+        );
+        assert_eq!(
+            OutputPoolKind::from_encode_backend("QSV"),
+            Some(OutputPoolKind::Qsv)
+        );
         assert_eq!(OutputPoolKind::from_encode_backend("videotoolbox"), None);
         assert_eq!(OutputPoolKind::from_encode_backend("unknown"), None);
 
         let cuda_key = OutputPoolKey::cuda(goby_libav::ffi::AV_PIX_FMT_NV12, 1920, 1080);
         let vaapi_key = OutputPoolKey::vaapi(goby_libav::ffi::AV_PIX_FMT_NV12, 1920, 1080);
+        let qsv_key = OutputPoolKey::qsv(goby_libav::ffi::AV_PIX_FMT_NV12, 1920, 1080);
         let vk_key = OutputPoolKey::vulkan(goby_libav::ffi::AV_PIX_FMT_NV12, 1920, 1080);
         let sw_key = OutputPoolKey::software(goby_libav::ffi::AV_PIX_FMT_YUV420P, 1920, 1080);
         let sw_10_key =
             OutputPoolKey::software(goby_libav::ffi::AV_PIX_FMT_YUV420P10LE, 1920, 1080);
 
         assert_ne!(cuda_key, vaapi_key);
+        assert_ne!(cuda_key, qsv_key);
+        assert_ne!(vaapi_key, qsv_key);
+        assert_ne!(qsv_key, vk_key);
+        assert_ne!(qsv_key, sw_key);
         assert_ne!(cuda_key, vk_key);
         assert_ne!(vaapi_key, vk_key);
         assert_ne!(cuda_key, sw_key);
@@ -159,6 +174,7 @@ mod tests {
             vaapi_key.encoder_pix_fmt(),
             goby_libav::ffi::AV_PIX_FMT_VAAPI
         );
+        assert_eq!(qsv_key.encoder_pix_fmt(), goby_libav::ffi::AV_PIX_FMT_QSV);
         assert_eq!(
             vk_key.encoder_pix_fmt(),
             goby_libav::ffi::AV_PIX_FMT_VULKAN
@@ -181,6 +197,10 @@ mod tests {
             goby_libav::ffi::AV_HWDEVICE_TYPE_VAAPI
         );
         assert_eq!(
+            qsv_key.hw_device_type(),
+            goby_libav::ffi::AV_HWDEVICE_TYPE_QSV
+        );
+        assert_eq!(
             vk_key.hw_device_type(),
             goby_libav::ffi::AV_HWDEVICE_TYPE_VULKAN
         );
@@ -188,6 +208,27 @@ mod tests {
             sw_key.hw_device_type(),
             goby_libav::ffi::AV_HWDEVICE_TYPE_NONE
         );
+
+        assert!(validate_output_pool_sw_format(
+            OutputPoolKind::Qsv,
+            goby_libav::ffi::AV_PIX_FMT_NV12
+        )
+        .is_ok());
+        assert!(validate_output_pool_sw_format(
+            OutputPoolKind::Qsv,
+            goby_libav::ffi::AV_PIX_FMT_P010LE
+        )
+        .is_ok());
+        assert!(validate_output_pool_sw_format(
+            OutputPoolKind::Qsv,
+            goby_libav::ffi::AV_PIX_FMT_QSV
+        )
+        .is_err());
+        assert!(validate_output_pool_sw_format(
+            OutputPoolKind::Qsv,
+            goby_libav::ffi::AV_PIX_FMT_YUV420P
+        )
+        .is_err());
 
         assert!(validate_output_pool_sw_format(
             OutputPoolKind::Vulkan,

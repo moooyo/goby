@@ -9,6 +9,7 @@ const (
 	OpHello    = "hello"
 	OpReady    = "ready"
 	OpRun      = "run"
+	OpSeek     = "seek"
 	OpCancel   = "cancel"
 	OpDone     = "done"
 	OpErr      = "err"
