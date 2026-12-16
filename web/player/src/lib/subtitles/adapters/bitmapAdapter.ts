@@ -43,6 +43,7 @@ export abstract class BitmapSubtitleAdapterBase implements SubtitleAdapter {
     if (this.destroyed) return;
     ctx.assHost?.replaceChildren();
     ctx.onVttBlobUrlChange('');
+    ctx.onVttLinesChange?.([]);
 
     if (!ctx.bitmapCanvas) {
       return;

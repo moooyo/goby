@@ -6,7 +6,7 @@ import {
   type RenditionInfo,
 } from '../../lib/api.ts';
 import { buildClientCapability } from '../../lib/capabilities.ts';
-import { detectNativeMseEngine } from '../../lib/mediaframe/msePlayer.ts';
+import { detectNativeMseEngine } from '../../lib/mediaframe/mseDetect.ts';
 import {
   loadLocalPlaybackPrefs,
   saveLocalPlaybackPrefs,

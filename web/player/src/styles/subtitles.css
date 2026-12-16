@@ -103,6 +103,35 @@
   color: var(--ink2);
 }
 
+/* Primary WebVTT / SRT DOM overlay (unified with secondary subtitle pipeline) */
+.player-primary-sub {
+  position: absolute;
+  bottom: calc(6% + var(--goby-sub-bottom, 0%));
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 16;
+  max-width: min(86%, 980px);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  text-align: center;
+  pointer-events: none;
+  filter: brightness(var(--goby-sub-brightness, 1));
+  transition: bottom 140ms ease;
+}
+
+.player-primary-sub__line {
+  padding: 5px 14px;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, var(--goby-sub-bg-alpha, 0.72));
+  color: hsl(0 0% calc(var(--goby-sub-brightness, 1) * 100%));
+  font-size: calc(20px * var(--goby-sub-scale, 1));
+  line-height: 1.4;
+  white-space: pre-line;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.9);
+}
+
 /* Dual secondary subtitle overlay (top-safe non-overlapping caption band) */
 .player-secondary-sub {
   position: absolute;

@@ -43,69 +43,10 @@ p {
   margin-top: 0;
 }
 
-/* Buttons & Inputs */
-.btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  min-height: 40px;
-  padding: 0 16px;
-  border-radius: 10px;
-  border: 1px solid var(--line2);
-  background: var(--s2);
-  color: var(--ink);
-  font-size: 14px;
-  font-weight: 600;
-  transition: background 0.16s ease, border-color 0.16s ease, transform 0.12s ease;
-}
-
-.btn:hover:not(:disabled) {
-  background: var(--s3);
-  border-color: rgba(243, 242, 240, 0.24);
-}
-
-.btn--primary {
-  background: var(--acc);
-  border-color: transparent;
-  color: var(--on-acc);
-}
-
-.btn--primary:hover:not(:disabled) {
-  background: #ecc37e;
-}
-
-.btn--ghost {
-  background: rgba(255, 255, 255, 0.05);
-}
-
-.btn--ghost.is-active {
-  background: var(--acc-soft);
-  border-color: var(--acc);
-  color: var(--acc-ink);
-}
-
-.btn--icon {
-  width: 40px;
-  padding: 0;
-}
-
-.btn--block {
-  width: 100%;
-}
-
-.alert {
-  padding: 12px 14px;
-  border-radius: 10px;
-  font-size: 14px;
-}
-
-.alert--error {
-  background: var(--err-soft);
-  border: 1px solid rgba(227, 142, 130, 0.35);
-  color: var(--err);
-}
-
-.muted {
-  color: var(--ink3);
+:root {
+  --btn-pad: 0 16px;
+  --btn-min-h: 40px;
+  --btn-radius: 10px;
+  --btn-font-size: 14px;
+  --btn-ghost-bg: rgba(255, 255, 255, 0.05);
 }

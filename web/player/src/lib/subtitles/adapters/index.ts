@@ -1,4 +1,6 @@
-// Pure subtitle source resolution and unified SubtitleAdapter factory.
+// Pure subtitle source resolution and lazy SubtitleAdapter factory.
+// ASS, PGS, and VobSub adapters are loaded via dynamic import() so Direct Play
+// and WebVTT sessions never pull JASSUB, PGS, or VobSub chunks into PlayerPage.
 
 import type { JassubRuntimeBundle } from '../ass/jassubRuntime.ts';
 import {
@@ -12,16 +14,8 @@ import {
   isVttOrSrtCodec,
   resolveAssFontUrls,
 } from '../vtt.ts';
-import {
-  AssSubtitleAdapter,
-  mountFreshAssCanvas,
-  type AssSubtitleAdapterDeps,
-} from './assAdapter.ts';
-import {
-  PgsSubtitleAdapter,
-  type PgsRendererLike,
-  type PgsSubtitleAdapterDeps,
-} from './pgsAdapter.ts';
+import type { AssSubtitleAdapterDeps } from './assAdapter.ts';
+import type { PgsRendererLike, PgsSubtitleAdapterDeps } from './pgsAdapter.ts';
 import {
   isTransientSubtitleFetchError,
   type AssSubtitleSource,
@@ -37,21 +31,10 @@ import {
   type VobSubSubtitleSource,
   type VttSubtitleSource,
 } from './types.ts';
-import {
-  VobSubSubtitleAdapter,
-  type VobSubRendererLike,
-  type VobSubSubtitleAdapterDeps,
-} from './vobsubAdapter.ts';
+import type { VobSubRendererLike, VobSubSubtitleAdapterDeps } from './vobsubAdapter.ts';
 import { VttSubtitleAdapter, type VttSubtitleAdapterDeps } from './vttAdapter.ts';
 
-export {
-  AssSubtitleAdapter,
-  PgsSubtitleAdapter,
-  VobSubSubtitleAdapter,
-  VttSubtitleAdapter,
-  isTransientSubtitleFetchError,
-  mountFreshAssCanvas,
-};
+export { VttSubtitleAdapter, isTransientSubtitleFetchError };
 
 export type {
   AssSubtitleAdapterDeps,
@@ -75,7 +58,7 @@ export type {
 };
 
 export interface CreateSubtitleAdapterDeps {
-  readonly loadAssRuntime: () => Promise<JassubRuntimeBundle>;
+  readonly loadAssRuntime?: () => Promise<JassubRuntimeBundle>;
   readonly resolveMediaUrl?: (rawUrl: string) => string;
   readonly vtt?: VttSubtitleAdapterDeps;
   readonly ass?: Omit<AssSubtitleAdapterDeps, 'loadRuntime'>;
@@ -239,26 +222,37 @@ export function getSubtitleSourceIdentityKey(source: ResolvedSubtitleSource | nu
 }
 
 /**
- * Instantiates the concrete SubtitleAdapter for a resolved subtitle source.
+ * Lazily loads and instantiates the concrete SubtitleAdapter for a resolved source.
  */
-export function createSubtitleAdapter(
+export async function createSubtitleAdapter(
   source: ResolvedSubtitleSource,
-  deps: CreateSubtitleAdapterDeps,
-): SubtitleAdapter {
+  deps: CreateSubtitleAdapterDeps = {},
+): Promise<SubtitleAdapter> {
   switch (source.kind) {
     case 'vtt':
       return new VttSubtitleAdapter(source, deps.vtt);
-    case 'ass':
+    case 'ass': {
+      const [{ AssSubtitleAdapter }, loadRuntime] = await Promise.all([
+        import('./assAdapter.ts'),
+        deps.loadAssRuntime
+          ? Promise.resolve(deps.loadAssRuntime)
+          : import('../ass/jassubRuntime.ts').then((m) => m.loadJassubRuntime),
+      ]);
       return new AssSubtitleAdapter(source, {
-        loadRuntime: deps.loadAssRuntime,
+        loadRuntime,
         ...deps.ass,
       });
-    case 'pgs':
+    }
+    case 'pgs': {
+      const { PgsSubtitleAdapter } = await import('./pgsAdapter.ts');
       return new PgsSubtitleAdapter(source, {
         resolveWindowUrl: deps.resolveMediaUrl,
         ...deps.pgs,
       });
-    case 'vobsub':
+    }
+    case 'vobsub': {
+      const { VobSubSubtitleAdapter } = await import('./vobsubAdapter.ts');
       return new VobSubSubtitleAdapter(source, deps.vobsub);
+    }
   }
 }

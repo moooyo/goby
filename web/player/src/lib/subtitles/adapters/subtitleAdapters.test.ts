@@ -5,13 +5,14 @@ import type {
   JassubInstanceLike,
   JassubRuntimeBundle,
 } from '../ass/jassubRuntime.ts';
+import type { SubtitleVideoFitMode } from '../bitmap/renderer.ts';
 import type { LocalSubtitleTrack } from '../localSubtitle.ts';
-import type { PgsCanvasRendererOptions, SubtitleVideoFitMode } from '../pgs/renderer.ts';
+import type { PgsCanvasRendererOptions } from '../pgs/renderer.ts';
 import type { VobSubCanvasRendererOptions } from '../vobsub/renderer.ts';
+import { AssSubtitleAdapter } from './assAdapter.ts';
+import { PgsSubtitleAdapter } from './pgsAdapter.ts';
+import { VobSubSubtitleAdapter } from './vobsubAdapter.ts';
 import {
-  AssSubtitleAdapter,
-  PgsSubtitleAdapter,
-  VobSubSubtitleAdapter,
   VttSubtitleAdapter,
   createSubtitleAdapter,
   getSubtitleSourceIdentityKey,
@@ -48,23 +49,26 @@ function makeFakeHost(): {
 function makeMountContext(overrides: Partial<SubtitleAdapterMountContext> = {}): {
   ctx: SubtitleAdapterMountContext;
   vttUrls: string[];
+  vttLineUpdates: Array<readonly string[]>;
   notifications: string[];
   fallbacks: number;
   hostTracker: ReturnType<typeof makeFakeHost>;
 } {
   const vttUrls: string[] = [];
+  const vttLineUpdates: Array<readonly string[]> = [];
   const notifications: string[] = [];
   let fallbacks = 0;
   const hostTracker = makeFakeHost();
 
   const ctx: SubtitleAdapterMountContext = {
-    video: { textTracks: [] } as unknown as HTMLVideoElement,
+    video: { textTracks: [], currentTime: 0, paused: true } as unknown as HTMLVideoElement,
     assHost: hostTracker.host,
     bitmapCanvas: {} as unknown as HTMLCanvasElement,
     offsetMs: 0,
     bottomOffset: 0,
     videoFit: 'contain',
     onVttBlobUrlChange: (url) => vttUrls.push(url),
+    onVttLinesChange: (lines) => vttLineUpdates.push(lines),
     onNotify: (msg) => notifications.push(msg),
     onFallbackRenegotiate: () => {
       fallbacks += 1;
@@ -75,6 +79,7 @@ function makeMountContext(overrides: Partial<SubtitleAdapterMountContext> = {}):
   return {
     ctx,
     vttUrls,
+    vttLineUpdates,
     notifications,
     get fallbacks() {
       return fallbacks;
@@ -307,13 +312,15 @@ test('resolveSubtitleSource selects server tracks, respects burn_in, capabilitie
   );
 });
 
-test('createSubtitleAdapter returns the matching concrete adapter class for each source kind', () => {
+test('createSubtitleAdapter returns the matching concrete adapter class for each source kind', async () => {
   const deps = { loadAssRuntime: dummyJassubRuntime, resolveMediaUrl: identityUrl };
 
-  const vtt = createSubtitleAdapter({ kind: 'vtt', origin: 'local', rawVtt: 'WEBVTT\n' }, deps);
-  const ass = createSubtitleAdapter({ kind: 'ass', origin: 'local', content: '', fontUrls: [] }, deps);
-  const pgs = createSubtitleAdapter({ kind: 'pgs', origin: 'local', url: 'blob:1' }, deps);
-  const vobsub = createSubtitleAdapter({ kind: 'vobsub', origin: 'server', url: '/a.gvob' }, deps);
+  const [vtt, ass, pgs, vobsub] = await Promise.all([
+    createSubtitleAdapter({ kind: 'vtt', origin: 'local', rawVtt: 'WEBVTT\n' }, deps),
+    createSubtitleAdapter({ kind: 'ass', origin: 'local', content: '', fontUrls: [] }, deps),
+    createSubtitleAdapter({ kind: 'pgs', origin: 'local', url: 'blob:1' }, deps),
+    createSubtitleAdapter({ kind: 'vobsub', origin: 'server', url: '/a.gvob' }, deps),
+  ]);
 
   assert.ok(vtt instanceof VttSubtitleAdapter);
   assert.ok(ass instanceof AssSubtitleAdapter);
@@ -325,17 +332,27 @@ test('createSubtitleAdapter returns the matching concrete adapter class for each
   assert.equal(vobsub.kind, 'vobsub');
 });
 
-test('VttSubtitleAdapter mutates parsed VTTCues in-place, debounces Blob sync, and revokes URLs on destroy', () => {
+test('VttSubtitleAdapter renders DOM cues via ParsedVttCue + VideoFrameSync and mounts Blob <track> only in Safari native fullscreen/PiP', () => {
   const blobs: string[] = [];
   const revoked: string[] = [];
-  let timerCb: (() => void) | null = null;
-  let clearedTimers = 0;
+  const listeners = new Map<string, Set<() => void>>();
 
-  const cue1 = { startTime: 2.0, endTime: 4.0, line: 'auto' as number | 'auto' };
-  const cue2 = { startTime: 5.0, endTime: 6.0, line: 20 as number | 'auto' };
   const video = {
-    textTracks: [{ cues: [cue1, cue2] }],
+    currentTime: 2.5,
+    paused: true,
+    textTracks: [],
+    addEventListener(name: string, fn: () => void) {
+      if (!listeners.has(name)) listeners.set(name, new Set());
+      listeners.get(name)!.add(fn);
+    },
+    removeEventListener(name: string, fn: () => void) {
+      listeners.get(name)?.delete(fn);
+    },
   } as unknown as HTMLVideoElement;
+
+  const dispatch = (name: string) => {
+    for (const fn of [...(listeners.get(name) ?? [])]) fn();
+  };
 
   const adapter = new VttSubtitleAdapter(
     {
@@ -349,61 +366,58 @@ test('VttSubtitleAdapter mutates parsed VTTCues in-place, debounces Blob sync, a
         return `blob:vtt-${blobs.length}`;
       },
       revokeBlobUrl: (url) => revoked.push(url),
-      setTimeoutImpl: (cb) => {
-        timerCb = cb;
-        return 42;
-      },
-      clearTimeoutImpl: () => {
-        clearedTimers += 1;
-        timerCb = null;
-      },
     },
   );
 
   const harness = makeMountContext({ video, offsetMs: 0, bottomOffset: 0 });
   adapter.mount(harness.ctx);
 
-  assert.deepEqual(harness.vttUrls, ['blob:vtt-1']);
+  // DOM overlay renders immediately with zero Blob URL allocation!
+  assert.deepEqual(harness.vttLineUpdates, [['Line 1']]);
+  assert.equal(blobs.length, 0);
   assert.equal(harness.hostTracker.replaceChildrenCalls, 1);
 
-  // Redundant setOffset with identical values is a no-op.
-  adapter.setOffset(0, 0);
+  // Live timing offset re-evaluates DOM cues immediately without creating any Blob.
+  adapter.setOffset(1000, 6); // cue now spans 3.0..5.0; at t=2.5 it disappears
+  assert.deepEqual(harness.vttLineUpdates[harness.vttLineUpdates.length - 1], []);
+  assert.equal(blobs.length, 0);
+
+  adapter.setOffset(0, 6); // cue returns to 2.0..4.0; at t=2.5 it reappears
+  assert.deepEqual(harness.vttLineUpdates[harness.vttLineUpdates.length - 1], ['Line 1']);
+  assert.equal(blobs.length, 0);
+
+  // Entering Safari native fullscreen lazily builds one <track> Blob and hides DOM lines.
+  dispatch('webkitbeginfullscreen');
   assert.equal(blobs.length, 1);
+  assert.match(blobs[0]!, /00:00:02\.000 --> 00:00:04\.000 line:90%/);
+  assert.equal(harness.vttUrls[harness.vttUrls.length - 1], 'blob:vtt-1');
+  assert.deepEqual(harness.vttLineUpdates[harness.vttLineUpdates.length - 1], []);
 
-  // Fast-path cue mutation updates start/end and default line, preserves explicit line.
-  adapter.setOffset(500, 6);
-  assert.equal(cue1.startTime, 2.5);
-  assert.equal(cue1.endTime, 4.5);
-  assert.equal(cue1.line, 90); // 96 - 6
-  assert.equal(cue2.startTime, 5.5);
-  assert.equal(cue2.endTime, 6.5);
-  assert.equal(cue2.line, 20); // explicit line preserved
-  assert.equal(blobs.length, 1); // Blob not rebuilt until debounce fires
-
-  // Second tick cancels prior debounce timer and updates relative to original baseline.
-  adapter.update({ offsetMs: -1000, bottomOffset: 10 });
-  assert.equal(clearedTimers, 1);
-  assert.equal(cue1.startTime, 1.0);
-  assert.equal(cue1.endTime, 3.0);
-  assert.equal(cue1.line, 86); // 96 - 10
-
-  // Firing debounced sync rebuilds Blob with final offset/bottom and revokes previous URL.
-  assert.ok(timerCb !== null);
-  (timerCb as () => void)();
-  assert.equal(blobs.length, 2);
-  assert.match(blobs[1]!, /00:00:01\.000 --> 00:00:03\.000 line:86%/);
+  // Exiting Safari native fullscreen revokes Blob and restores DOM cues.
+  dispatch('webkitendfullscreen');
   assert.deepEqual(revoked, ['blob:vtt-1']);
-  assert.deepEqual(harness.vttUrls, ['blob:vtt-1', 'blob:vtt-2']);
+  assert.equal(harness.vttUrls[harness.vttUrls.length - 1], '');
+  assert.deepEqual(harness.vttLineUpdates[harness.vttLineUpdates.length - 1], ['Line 1']);
 
-  // Destroy revokes active Blob URL and is idempotent.
+  // Destroy detaches listeners and clears active lines cleanly.
   adapter.destroy();
   adapter.destroy();
-  assert.deepEqual(revoked, ['blob:vtt-1', 'blob:vtt-2']);
+  assert.deepEqual(harness.vttLineUpdates[harness.vttLineUpdates.length - 1], []);
+  for (const set of listeners.values()) {
+    assert.equal(set.size, 0);
+  }
 });
 
-test('VttSubtitleAdapter fetches server SRT, converts to WebVTT, and falls back to Blob rebuild without parsed cues', async () => {
+test('VttSubtitleAdapter fetches server SRT, converts to ParsedVttCue DOM lines, and honors live offset', async () => {
   const blobs: string[] = [];
-  const revoked: string[] = [];
+  const video = {
+    currentTime: 1.5,
+    paused: true,
+    textTracks: [],
+    addEventListener() {},
+    removeEventListener() {},
+  } as unknown as HTMLVideoElement;
+
   const adapter = new VttSubtitleAdapter(
     { kind: 'vtt', origin: 'server', url: 'https://media.local/sub.srt' },
     {
@@ -413,25 +427,22 @@ test('VttSubtitleAdapter fetches server SRT, converts to WebVTT, and falls back 
         blobs.push(vtt);
         return `blob:srv-${blobs.length}`;
       },
-      revokeBlobUrl: (url) => revoked.push(url),
+      revokeBlobUrl: () => {},
     },
   );
 
-  const harness = makeMountContext({ offsetMs: 250, bottomOffset: 0 });
+  const harness = makeMountContext({ video, offsetMs: 250, bottomOffset: 0 });
   adapter.mount(harness.ctx);
   await flushMicrotasks();
 
-  assert.deepEqual(harness.vttUrls, ['', 'blob:srv-1']);
-  assert.match(blobs[0]!, /^WEBVTT\n\n1\n00:00:01\.250 --> 00:00:02\.750\nHello/);
+  assert.equal(blobs.length, 0);
+  assert.deepEqual(harness.vttLineUpdates, [['Hello']]);
 
-  // No parsed textTracks cues -> fallback path regenerates Blob immediately.
+  // Offset shifts cue out of [1.0+1.0, 2.5+1.0] -> empty at t=1.5.
   adapter.setOffset(1000, 4);
-  assert.equal(blobs.length, 2);
-  assert.match(blobs[1]!, /00:00:02\.000 --> 00:00:03\.500 line:92%/);
-  assert.deepEqual(revoked, ['blob:srv-1']);
+  assert.deepEqual(harness.vttLineUpdates[harness.vttLineUpdates.length - 1], []);
 
   adapter.destroy();
-  assert.deepEqual(revoked, ['blob:srv-1', 'blob:srv-2']);
 });
 
 test('AssSubtitleAdapter mounts fresh canvas, applies live offset & resize, and tears down cleanly', async () => {

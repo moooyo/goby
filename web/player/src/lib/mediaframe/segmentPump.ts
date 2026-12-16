@@ -1,15 +1,17 @@
+// Shared retry, backoff, offline wait, response header parsing, and verified EOS
+// harness for CMAF and WASM raw-audio segment pumps.
+
 import type { NativeStreamTrackDTO } from '@goby/shared/nativeSdk';
-import { DownloadWindow } from './downloadWindow.ts';
-import { CmafFrameError, CmafFragmentFramer } from './cmafFramer.ts';
 import {
-  buildSegmentUrl,
   computeInitialPullPosition,
   type PullPositionManifest,
 } from './seekCoordinator.ts';
-import { SegmentFetchStore } from './segmentFetchStore.ts';
+import { MediaTransport } from './mediaTransport.ts';
 import type { WasmAudioDecoder } from './wasmAudioClient.ts';
+import { pumpCmafTrack } from './cmafSegmentPump.ts';
+import { pumpWasmAudioTrack } from './wasmAudioSegmentPump.ts';
 
-export { SegmentFetchStore };
+export { MediaTransport, MediaTransport as SegmentFetchStore };
 
 export const MAX_SEGMENT_RETRIES = 3;
 export const SEGMENT_RETRY_BACKOFF_MS: readonly number[] = [250, 750, 1500];
@@ -113,61 +115,7 @@ export function waitForOnline(
   });
 }
 
-export interface SegmentPumpSample {
-  readonly bytes: number;
-  readonly transferMs: number;
-  readonly cached: boolean;
-  readonly nowMs: number;
-  readonly totalMs?: number;
-  readonly segmentDurationMs?: number;
-  readonly segEndMs?: number | null;
-}
-
-export interface SegmentPumpErrorDetail {
-  readonly httpStatus?: number;
-  readonly code?: string;
-  readonly deterministic?: boolean;
-}
-
-export interface SegmentCompletedInfo {
-  readonly segIdx: number;
-  readonly segCount: number | null;
-  readonly segEndMs: number | null;
-}
-
-export interface SegmentPumpContext {
-  readonly manifest: PullPositionManifest;
-  readonly track: NativeStreamTrackDTO;
-  readonly fromMs: number;
-  readonly signal: AbortSignal;
-  readonly store: SegmentFetchStore;
-  readonly resolveUrl: (rawPath: string) => string;
-  readonly isActive: () => boolean;
-  readonly isInitSent: () => boolean;
-  readonly markInitSent: () => void;
-  readonly waitForBufferBudget: (signal: AbortSignal) => Promise<void>;
-  readonly waitForQueueHeadroom?: (signal: AbortSignal) => Promise<void>;
-  readonly enqueueAppend: (data: Uint8Array, isInit?: boolean) => void;
-  readonly getWasmAudioDecoder: () => WasmAudioDecoder;
-  /** Optional authoritative segment count learned earlier on this track. */
-  readonly knownSegmentCount?: number | null;
-  /** Includes the current segment. Only enabled for independent video remux requests. */
-  readonly downloadWidth?: () => number;
-  readonly onBytes?: (bytes: number) => void;
-  /**
-   * Invoked after each non-WASM segment finishes reading with `bytes > 0`.
-   * Return `true` when ABR triggered a variant switch and this pump should exit.
-   */
-  readonly onSegmentSample?: (sample: SegmentPumpSample) => boolean;
-  readonly onSegmentCompleted?: (info: SegmentCompletedInfo) => void;
-  readonly onEndOfStream: () => void;
-  readonly onFatalError: (reason: string, detail?: SegmentPumpErrorDetail) => void;
-  readonly maxSegmentRetries?: number;
-  readonly retryBackoffMs?: readonly number[];
-  readonly onlineWaitTimeoutMs?: number;
-}
-
-function createLinkedAbortController(parent: AbortSignal): {
+export function createLinkedAbortController(parent: AbortSignal): {
   readonly controller: AbortController;
   readonly detach: () => void;
 } {
@@ -191,7 +139,7 @@ function createLinkedAbortController(parent: AbortSignal): {
  * view suitable for zero-copy Worker transfer) while actively cancelling the
  * underlying reader when `signal` aborts.
  */
-async function readResponseBytesAbortable(
+export async function readResponseBytesAbortable(
   resp: Response,
   signal: AbortSignal,
   onBytes?: (bytes: number) => void,
@@ -268,89 +216,121 @@ async function readResponseBytesAbortable(
   return out;
 }
 
-async function ensureTrackInit(ctx: SegmentPumpContext): Promise<boolean> {
-  if (ctx.isInitSent() || ctx.track.wasm_raw) return true;
-  const initUrl = ctx.resolveUrl(ctx.track.init_url);
-  const cached = ctx.store.getCachedInit(initUrl);
-  if (cached) {
-    ctx.markInitSent();
-    ctx.enqueueAppend(cached, true);
-    return true;
-  }
+export interface SegmentPumpSample {
+  readonly bytes: number;
+  readonly transferMs: number;
+  readonly cached: boolean;
+  readonly nowMs: number;
+  readonly totalMs?: number;
+  readonly segmentDurationMs?: number;
+  readonly segEndMs?: number | null;
+}
 
-  const { controller: initAc, detach } = createLinkedAbortController(ctx.signal);
-  let resp: Response | null = null;
-  let consumed = false;
-  try {
-    resp = await ctx.store.fetchInit(initUrl, initAc.signal);
-    if (!ctx.isActive() || ctx.signal.aborted) {
-      initAc.abort();
-      void resp.body?.cancel().catch(() => undefined);
-      ctx.store.abortResponse(resp);
-      return false;
+export interface SegmentPumpErrorDetail {
+  readonly httpStatus?: number;
+  readonly code?: string;
+  readonly deterministic?: boolean;
+}
+
+export interface SegmentCompletedInfo {
+  readonly segIdx: number;
+  readonly segCount: number | null;
+  readonly segEndMs: number | null;
+}
+
+export interface SegmentPumpContext {
+  readonly manifest: PullPositionManifest;
+  readonly track: NativeStreamTrackDTO;
+  readonly fromMs: number;
+  readonly signal: AbortSignal;
+  readonly store: MediaTransport;
+  readonly resolveUrl: (rawPath: string) => string;
+  readonly isActive: () => boolean;
+  readonly isInitSent: () => boolean;
+  readonly markInitSent: () => void;
+  readonly waitForBufferBudget: (signal: AbortSignal) => Promise<void>;
+  readonly waitForQueueHeadroom?: (signal: AbortSignal) => Promise<void>;
+  readonly enqueueAppend: (data: Uint8Array, isInit?: boolean) => void;
+  readonly getWasmAudioDecoder: () => WasmAudioDecoder;
+  /** When true, stream HTTP GBRA chunks progressively to `WasmAudioDecoder.transcodeStream`. */
+  readonly streamWasmAudio?: () => boolean;
+  /** Optional authoritative segment count learned earlier on this track. */
+  readonly knownSegmentCount?: number | null;
+  /** Includes the current segment. Only enabled for independent video remux requests. */
+  readonly downloadWidth?: () => number;
+  readonly onBytes?: (bytes: number) => void;
+  /**
+   * Invoked after each non-WASM segment finishes reading with `bytes > 0`.
+   * Return `true` when ABR triggered a variant switch and this pump should exit.
+   */
+  readonly onSegmentSample?: (sample: SegmentPumpSample) => boolean;
+  readonly onSegmentCompleted?: (info: SegmentCompletedInfo) => void;
+  readonly onEndOfStream: () => void;
+  readonly onFatalError: (reason: string, detail?: SegmentPumpErrorDetail) => void;
+  readonly maxSegmentRetries?: number;
+  readonly retryBackoffMs?: readonly number[];
+  readonly onlineWaitTimeoutMs?: number;
+}
+
+export interface TrackPumpLoopState {
+  authoritativeTotalSegs: number | null;
+  knownTotalSegs: number;
+  segIdx: number;
+  pendingSeekMs: number | null;
+  parallelCooldownSegs: number;
+  hasReceivedAnySegment: boolean;
+  lastSegEndMs: number | null;
+}
+
+export type SegmentStepOutcome = 'continue' | 'stop';
+
+/**
+ * Classifies a non-OK HTTP segment response, handling verified past-end 404 as
+ * clean EOS, deterministic 4xx as fatal errors, and transient 5xx as retryable.
+ * Returns `'stop'` if the loop should exit immediately.
+ */
+export function handleHttpErrorStatus(
+  ctx: SegmentPumpContext,
+  state: TrackPumpLoopState,
+  status: number,
+): SegmentStepOutcome {
+  if (status === 404) {
+    const isVerifiedPastEnd =
+      state.pendingSeekMs === null &&
+      state.segIdx > 0 &&
+      state.hasReceivedAnySegment &&
+      (state.authoritativeTotalSegs !== null
+        ? state.segIdx >= state.authoritativeTotalSegs
+        : ctx.manifest.duration_ms > 0
+          ? state.lastSegEndMs !== null &&
+            state.lastSegEndMs >= ctx.manifest.duration_ms - SHORT_TAIL_EOS_TOLERANCE_MS
+          : true);
+    if (isVerifiedPastEnd) {
+      ctx.onEndOfStream();
+      return 'stop';
     }
-    if (!resp.ok) {
-      void resp.body?.cancel().catch(() => undefined);
-      ctx.store.releaseResponse(resp);
-      consumed = true;
-      if (isNonRetryableHttpStatus(resp.status)) {
-        ctx.onFatalError(`CMAF init HTTP ${resp.status}`, { httpStatus: resp.status });
-        return false;
-      }
-      throw new RetryableSegmentError(`CMAF init HTTP ${resp.status}`);
-    }
-    const buf = await readResponseBytesAbortable(resp, initAc.signal, ctx.store.media.fromBrowserCache(resp) ? undefined : ctx.onBytes);
-    ctx.store.releaseResponse(resp);
-    consumed = true;
-    if (!ctx.isActive() || ctx.signal.aborted) return false;
-    if (buf.byteLength === 0) {
-      throw new RetryableSegmentError('CMAF init empty response body');
-    }
-    ctx.store.setCachedInit(initUrl, buf);
-    ctx.markInitSent();
-    ctx.enqueueAppend(buf, true);
-    return true;
-  } finally {
-    detach();
-    if (resp && !consumed) {
-      initAc.abort();
-      ctx.store.abortResponse(resp);
-    }
+    ctx.onFatalError('CMAF segment HTTP 404', { httpStatus: 404 });
+    return 'stop';
   }
+  if (isNonRetryableHttpStatus(status)) {
+    ctx.onFatalError(`CMAF segment HTTP ${status}`, { httpStatus: status });
+    return 'stop';
+  }
+  throw new RetryableSegmentError(`CMAF segment HTTP ${status}`);
 }
 
 /**
- * Pulls progressive CMAF segments (or `.gbra` raw audio segments via
- * `WasmAudioDecoder`) sequentially for a single track epoch with parallel
- * `init.mp4` overlapping, incremental box framing, `X-Goby-Cache` ABR sampling,
- * bounded retry backoff, deterministic error short-circuiting, verified EOS,
- * and offline wait recovery.
+ * Shared sequential track pump harness managing initial pull position, EOS
+ * termination, parallel-cooldown recovery, offline wait, and bounded retry backoff.
  */
-export async function pumpTrackSegments(ctx: SegmentPumpContext): Promise<void> {
-  const ahead = ctx.downloadWidth && !ctx.track.wasm_raw &&
-    typeof TransformStream === 'function' && typeof ByteLengthQueuingStrategy === 'function'
-    ? new DownloadWindow(ctx.signal, ctx.store.media, ctx.onBytes) : undefined;
-  try {
-    await runSegmentPump(ctx, ahead);
-  } finally {
-    ahead?.close();
-  }
-}
-
-interface WasmLookaheadResult {
-  readonly resp: Response;
-  readonly rawBuf: Uint8Array | null;
-  readonly released: boolean;
-}
-
-interface WasmLookaheadSlot {
-  readonly segIdx: number;
-  readonly ac: AbortController;
-  readonly detach: () => void;
-  readonly promise: Promise<WasmLookaheadResult>;
-}
-
-async function runSegmentPump(ctx: SegmentPumpContext, ahead?: DownloadWindow): Promise<void> {
+export async function runTrackPumpHarness(
+  ctx: SegmentPumpContext,
+  hooks: {
+    readonly step: (state: TrackPumpLoopState) => Promise<SegmentStepOutcome>;
+    readonly onTransientError?: () => void;
+    readonly onCleanup?: () => void;
+  },
+): Promise<void> {
   const initPos = computeInitialPullPosition(
     ctx.manifest,
     ctx.track,
@@ -361,506 +341,53 @@ async function runSegmentPump(ctx: SegmentPumpContext, ahead?: DownloadWindow): 
   const retryBackoff = ctx.retryBackoffMs ?? SEGMENT_RETRY_BACKOFF_MS;
   const onlineWaitTimeoutMs = ctx.onlineWaitTimeoutMs ?? ONLINE_WAIT_TIMEOUT_MS;
 
-  let authoritativeTotalSegs: number | null =
-    typeof ctx.knownSegmentCount === 'number' &&
-    Number.isInteger(ctx.knownSegmentCount) &&
-    ctx.knownSegmentCount > 0
-      ? ctx.knownSegmentCount
-      : null;
-  let knownTotalSegs = initPos.knownTotalSegs;
-  let segIdx = initPos.segIdx;
-  let pendingSeekMs: number | null = initPos.pendingSeekMs;
-  let segRetries = 0;
-  let parallelCooldownSegs = 0;
-  let wasmFirstInEpoch = true;
-  let hasReceivedAnySegment = false;
-  let lastSegEndMs: number | null = null;
-  let wasmLookahead: WasmLookaheadSlot | null = null;
-  const framer = new CmafFragmentFramer();
-
-  const cancelWasmLookahead = () => {
-    if (!wasmLookahead) return;
-    const slot = wasmLookahead;
-    wasmLookahead = null;
-    slot.ac.abort();
-    slot.detach();
-    void slot.promise
-      .then((res) => {
-        if (!res.released) {
-          ctx.store.abortResponse(res.resp);
-          return res.resp.body?.cancel().catch(() => undefined);
-        }
-        return undefined;
-      })
-      .catch(() => undefined);
+  const state: TrackPumpLoopState = {
+    authoritativeTotalSegs:
+      typeof ctx.knownSegmentCount === 'number' &&
+      Number.isInteger(ctx.knownSegmentCount) &&
+      ctx.knownSegmentCount > 0
+        ? ctx.knownSegmentCount
+        : null,
+    knownTotalSegs: initPos.knownTotalSegs,
+    segIdx: initPos.segIdx,
+    pendingSeekMs: initPos.pendingSeekMs,
+    parallelCooldownSegs: 0,
+    hasReceivedAnySegment: false,
+    lastSegEndMs: null,
   };
+
+  let segRetries = 0;
 
   try {
     while (ctx.isActive() && !ctx.signal.aborted) {
       if (
-        pendingSeekMs === null &&
-        Number.isFinite(knownTotalSegs) &&
-        segIdx >= knownTotalSegs
+        state.pendingSeekMs === null &&
+        Number.isFinite(state.knownTotalSegs) &&
+        state.segIdx >= state.knownTotalSegs
       ) {
         ctx.onEndOfStream();
         return;
       }
 
-      let claimedLookahead: WasmLookaheadSlot | null = null;
-      if (ctx.track.wasm_raw && pendingSeekMs === null && wasmLookahead) {
-        if (wasmLookahead.segIdx === segIdx) {
-          claimedLookahead = wasmLookahead;
-          wasmLookahead = null;
-        } else {
-          cancelWasmLookahead();
-        }
-      }
-
-      // Wait for buffer budget BEFORE opening the next segment request so
-      // pausing or filling the forward buffer holds ZERO open HTTP connections.
-      // (A claimed lookahead slot has already gated its fetch on waitForBufferBudget.)
-      if (!claimedLookahead) {
-        await ctx.waitForBufferBudget(ctx.signal);
-        if (!ctx.isActive() || ctx.signal.aborted) return;
-      }
-
-      const { controller: segAc, detach: detachSegAbort } = claimedLookahead
-        ? { controller: claimedLookahead.ac, detach: claimedLookahead.detach }
-        : createLinkedAbortController(ctx.signal);
-      let activeResp: Response | null = null;
-      let respReleased = false;
-
       try {
-        let resp: Response;
-        let preReadRawBuf: Uint8Array | null = null;
-        let queued: Promise<Response> | undefined;
-        let fetchStartedAt = performance.now();
-
-        if (claimedLookahead) {
-          const lookaheadRes = await claimedLookahead.promise;
-          resp = lookaheadRes.resp;
-          activeResp = resp;
-          respReleased = lookaheadRes.released;
-          preReadRawBuf = lookaheadRes.rawBuf;
-        } else {
-          let url: string;
-          try {
-            url = buildSegmentUrl(ctx.track, segIdx, pendingSeekMs, ctx.resolveUrl);
-          } catch (err) {
-            ctx.onFatalError(
-              err instanceof Error ? err.message : 'Invalid CMAF segment URL',
-            );
-            return;
-          }
-
-          // Launch init.mp4 and the first media segment in parallel on the wire,
-          // while keeping SourceBuffer.appendBuffer strictly ordered (init first).
-          fetchStartedAt = performance.now();
-          const initPromise = ensureTrackInit(ctx);
-          queued = pendingSeekMs === null ? ahead?.take(segIdx, segAc.signal) : undefined;
-          const segPromise = queued ?? ctx.store.fetchSegment(url, segAc.signal);
-          segPromise.catch(() => undefined);
-
-          const initReady = await initPromise;
-          if (!initReady || !ctx.isActive() || ctx.signal.aborted) {
-            segAc.abort();
-            void segPromise
-              .then((r) => {
-                ctx.store.abortResponse(r);
-                return r.body?.cancel().catch(() => undefined);
-              })
-              .catch(() => undefined);
-            return;
-          }
-
-          framer.reset();
-          resp = await segPromise;
-          activeResp = resp;
-        }
-
-        if (!ctx.isActive() || ctx.signal.aborted) {
-          segAc.abort();
-          if (!respReleased) {
-            ctx.store.abortResponse(resp);
-            respReleased = true;
-            void resp.body?.cancel().catch(() => undefined);
-          }
-          return;
-        }
-
-        if (!resp.ok) {
-          void resp.body?.cancel().catch(() => undefined);
-          if (!respReleased) {
-            ctx.store.releaseResponse(resp);
-            respReleased = true;
-          }
-          if (resp.status === 404) {
-            // Never infer EOS from an in-range 404. Only treat 404 as clean EOS
-            // when past a verified authoritative segment count, past a verified
-            // final segment end timestamp, or on an unknown-duration stream after
-            // receiving at least one segment.
-            const isVerifiedPastEnd =
-              pendingSeekMs === null &&
-              segIdx > 0 &&
-              hasReceivedAnySegment &&
-              (authoritativeTotalSegs !== null
-                ? segIdx >= authoritativeTotalSegs
-                : ctx.manifest.duration_ms > 0
-                  ? lastSegEndMs !== null &&
-                    lastSegEndMs >= ctx.manifest.duration_ms - SHORT_TAIL_EOS_TOLERANCE_MS
-                  : true);
-            if (isVerifiedPastEnd) {
-              ctx.onEndOfStream();
-              return;
-            }
-            ctx.onFatalError('CMAF segment HTTP 404', { httpStatus: 404 });
-            return;
-          }
-          if (isNonRetryableHttpStatus(resp.status)) {
-            ctx.onFatalError(`CMAF segment HTTP ${resp.status}`, {
-              httpStatus: resp.status,
-            });
-            return;
-          }
-          throw new RetryableSegmentError(`CMAF segment HTTP ${resp.status}`);
-        }
-
-        const local = ctx.store.media.fromBrowserCache(resp);
-        const countBytes = queued || local ? undefined : ctx.onBytes;
-        ahead?.observePolicy(resp);
-        const meta = parseSegmentResponseHeaders(resp.headers);
-        if (meta.segCount !== null && meta.segCount > 0) {
-          authoritativeTotalSegs = meta.segCount;
-          knownTotalSegs = meta.segCount;
-        }
-
-        if (ahead && ctx.downloadWidth && authoritativeTotalSegs !== null && meta.segIdx !== null) {
-          // The time-based alias may resolve to a different index than the grid estimate.
-          // Never speculate past an unknown end or trust a mismatched numbered response.
-          if ((pendingSeekMs === null && meta.segIdx !== segIdx) || meta.segIdx >= authoritativeTotalSegs) {
-            ctx.onFatalError('Unexpected CMAF segment index', { deterministic: true });
-            return;
-          }
-          const width = parallelCooldownSegs > 0 ? 1 : Math.min(4, Math.max(1, Math.floor(ctx.downloadWidth())));
-          ahead.fill(meta.segIdx, authoritativeTotalSegs, width, (index) =>
-            buildSegmentUrl(ctx.track, index, null, ctx.resolveUrl),
-          );
-        }
-        if (ctx.track.wasm_raw) {
-          const rawBuf =
-            preReadRawBuf ??
-            (await readResponseBytesAbortable(resp, segAc.signal, countBytes));
-          if (!respReleased) {
-            ctx.store.releaseResponse(resp);
-            respReleased = true;
-          }
-          if (!ctx.isActive() || ctx.signal.aborted) return;
-          if (rawBuf.byteLength === 0) {
-            throw new RetryableSegmentError('CMAF segment empty response body');
-          }
-          const resolvedIdx: number = meta.segIdx !== null ? meta.segIdx : segIdx;
-          const isLastSeg =
-            Number.isFinite(knownTotalSegs) && resolvedIdx + 1 >= knownTotalSegs;
-
-          let transcodeFailed = false;
-          const transcodePromise = ctx.getWasmAudioDecoder().transcode(rawBuf, {
-            sequenceNumber: resolvedIdx + 1,
-            targetChannels: ctx.track.channels ?? 2,
-            reset: wasmFirstInEpoch,
-            flushEof: isLastSeg,
-            needInit: !ctx.isInitSent(),
-            transferInput: true,
-          });
-          transcodePromise.catch(() => {
-            transcodeFailed = true;
-          });
-
-          // Pipeline a 1-slot lookahead fetch of segIdx + 1 while WASM decodes segIdx.
-          const nextIdx: number = resolvedIdx + 1;
-          const canLookahead =
-            !isLastSeg &&
-            parallelCooldownSegs === 0 &&
-            (pendingSeekMs === null || meta.segIdx !== null) &&
-            Number.isFinite(knownTotalSegs) &&
-            nextIdx < knownTotalSegs &&
-            !wasmLookahead;
-          if (canLookahead) {
-            let nextUrl: string | null = null;
-            try {
-              nextUrl = buildSegmentUrl(ctx.track, nextIdx, null, ctx.resolveUrl);
-            } catch {
-              nextUrl = null;
-            }
-            if (nextUrl) {
-              const { controller: lookaheadAc, detach: detachLookahead } =
-                createLinkedAbortController(ctx.signal);
-              const fetchUrl = nextUrl;
-              const lookaheadPromise: Promise<WasmLookaheadResult> = (async () => {
-                await ctx.waitForBufferBudget(lookaheadAc.signal);
-                if (transcodeFailed || !ctx.isActive() || lookaheadAc.signal.aborted) {
-                  throw new DOMException('Aborted', 'AbortError');
-                }
-                let nextResp: Response | null = null;
-                let nextReleased = false;
-                try {
-                  nextResp = await ctx.store.fetchSegment(fetchUrl, lookaheadAc.signal);
-                  if (transcodeFailed || !ctx.isActive() || lookaheadAc.signal.aborted) {
-                    lookaheadAc.abort();
-                    ctx.store.abortResponse(nextResp);
-                    nextReleased = true;
-                    void nextResp.body?.cancel().catch(() => undefined);
-                    throw new DOMException('Aborted', 'AbortError');
-                  }
-                  if (!nextResp.ok) {
-                    const r = nextResp;
-                    nextResp = null;
-                    return { resp: r, rawBuf: null, released: false };
-                  }
-                  const nextLocal = ctx.store.media.fromBrowserCache(nextResp);
-                  const nextBuf = await readResponseBytesAbortable(
-                    nextResp,
-                    lookaheadAc.signal,
-                    nextLocal ? undefined : ctx.onBytes,
-                  );
-                  ctx.store.releaseResponse(nextResp);
-                  nextReleased = true;
-                  return { resp: nextResp, rawBuf: nextBuf, released: true };
-                } finally {
-                  if (nextResp && !nextReleased) {
-                    lookaheadAc.abort();
-                    ctx.store.abortResponse(nextResp);
-                    void nextResp.body?.cancel().catch(() => undefined);
-                  }
-                }
-              })();
-              lookaheadPromise.catch(() => undefined);
-              wasmLookahead = {
-                segIdx: nextIdx,
-                ac: lookaheadAc,
-                detach: detachLookahead,
-                promise: lookaheadPromise,
-              };
-            }
-          }
-
-          let decoded;
-          try {
-            decoded = await transcodePromise;
-          } catch (werr) {
-            cancelWasmLookahead();
-            if (!ctx.isActive() || ctx.signal.aborted) return;
-            const msg = werr instanceof Error ? werr.message : 'WASM audio decode failed';
-            ctx.onFatalError(msg, { code: 'wasm_decode_failed', deterministic: true });
-            return;
-          }
-          wasmFirstInEpoch = false;
-          if (!ctx.isActive() || ctx.signal.aborted) return;
-          if (
-            !ctx.isInitSent() &&
-            decoded.initSegment &&
-            decoded.initSegment.byteLength > 0
-          ) {
-            ctx.markInitSent();
-            ctx.enqueueAppend(decoded.initSegment, true);
-          }
-          if (decoded.mediaSegment?.byteLength) {
-            ctx.enqueueAppend(decoded.mediaSegment);
-            hasReceivedAnySegment = true;
-          } else if (isLastSeg && !hasReceivedAnySegment) {
-            ctx.onFatalError('WASM audio decoder produced no frames', { code: 'wasm_decode_failed', deterministic: true });
-            return;
-          }
-          if (meta.segEndMs !== null) {
-            lastSegEndMs = meta.segEndMs;
-          }
-          ctx.onSegmentCompleted?.({
-            segIdx: resolvedIdx,
-            segCount: authoritativeTotalSegs,
-            segEndMs: meta.segEndMs,
-          });
-          segRetries = 0;
-          if (parallelCooldownSegs > 0) parallelCooldownSegs -= 1;
-          pendingSeekMs = null;
-          segIdx = resolvedIdx + 1;
-          if (Number.isFinite(knownTotalSegs) && segIdx >= knownTotalSegs) {
-            ctx.onEndOfStream();
-            return;
-          }
-          continue;
-        }
-
-        if (!resp.body) {
-          ctx.store.releaseResponse(resp);
-          respReleased = true;
-          throw new RetryableSegmentError('CMAF segment empty response body');
-        }
-
-        const reader = resp.body.getReader();
-        const onSegAbort = () => {
-          void reader.cancel().catch(() => undefined);
-        };
-        segAc.signal.addEventListener('abort', onSegAbort, { once: true });
-
-        const respReceivedAt = performance.now();
-        let firstChunkAt: number | null = null;
-        let lastChunkAt = respReceivedAt;
-        let segBytes = 0;
-        let bodyCompleted = false;
-
-        try {
-          while (ctx.isActive() && !segAc.signal.aborted) {
-            const { done, value } = await reader.read();
-            const readEnd = performance.now();
-            if (done) {
-              bodyCompleted = ctx.isActive() && !segAc.signal.aborted;
-              break;
-            }
-            if (!value || value.byteLength === 0) continue;
-
-            if (firstChunkAt === null) {
-              firstChunkAt = readEnd;
-            }
-            lastChunkAt = readEnd;
-            countBytes?.(value.byteLength);
-            segBytes += value.byteLength;
-
-            let fragments: Uint8Array[];
-            try {
-              fragments = framer.push(value);
-            } catch (ferr) {
-              if (ferr instanceof CmafFrameError) {
-                if (!ferr.retryable) {
-                  segAc.abort();
-                  await reader.cancel().catch(() => undefined);
-                  ctx.store.abortResponse(resp);
-                  respReleased = true;
-                  ctx.onFatalError(ferr.message, {
-                    code: ferr.code,
-                    deterministic: true,
-                  });
-                  return;
-                }
-                throw new RetryableSegmentError(ferr.message);
-              }
-              throw ferr;
-            }
-            for (const frag of fragments) {
-              if (ctx.waitForQueueHeadroom) {
-                await ctx.waitForQueueHeadroom(segAc.signal);
-              }
-              if (!ctx.isActive() || segAc.signal.aborted) return;
-              ctx.enqueueAppend(frag);
-            }
-          }
-        } finally {
-          segAc.signal.removeEventListener('abort', onSegAbort);
-          if (!bodyCompleted) {
-            segAc.abort();
-            await reader.cancel().catch(() => undefined);
-            if (!respReleased) {
-              ctx.store.abortResponse(resp);
-              respReleased = true;
-            }
-          } else if (!respReleased) {
-            ctx.store.releaseResponse(resp);
-            respReleased = true;
-          }
-          try {
-            reader.releaseLock();
-          } catch {
-            // Ignore if lock was already released.
-          }
-        }
-
-        if (!ctx.isActive() || ctx.signal.aborted) return;
-
-        if (segBytes === 0) {
-          throw new RetryableSegmentError('CMAF segment empty response body');
-        }
-
-        let trailing: Uint8Array[];
-        try {
-          trailing = framer.finish();
-        } catch (ferr) {
-          if (ferr instanceof CmafFrameError) {
-            if (!ferr.retryable) {
-              ctx.onFatalError(ferr.message, {
-                code: ferr.code,
-                deterministic: true,
-              });
-              return;
-            }
-            throw new RetryableSegmentError(ferr.message);
-          }
-          throw ferr;
-        }
-        for (const frag of trailing) {
-          if (!ctx.isActive()) return;
-          ctx.enqueueAppend(frag);
-        }
-
-        const prevSegEndMs = lastSegEndMs;
-        hasReceivedAnySegment = true;
-        if (meta.segEndMs !== null) {
-          lastSegEndMs = meta.segEndMs;
-        }
-        const resolvedIdx = meta.segIdx !== null ? meta.segIdx : segIdx;
-        ctx.onSegmentCompleted?.({
-          segIdx: resolvedIdx,
-          segCount: authoritativeTotalSegs,
-          segEndMs: meta.segEndMs,
-        });
-
-        const transferMs = meta.cached
-          ? lastChunkAt - respReceivedAt
-          : firstChunkAt !== null
-            ? lastChunkAt - firstChunkAt
-            : 0;
-        const totalMs = Math.max(0, lastChunkAt - fetchStartedAt);
-        const segmentDurationMs =
-          meta.segEndMs !== null && prevSegEndMs !== null && meta.segEndMs > prevSegEndMs
-            ? meta.segEndMs - prevSegEndMs
-            : ctx.manifest.grid_duration_ms > 0
-              ? ctx.manifest.grid_duration_ms
-              : undefined;
-        // Draining an already buffered response is not a network throughput sample.
-        const switched = !local && !queued && ctx.onSegmentSample?.({
-          bytes: segBytes,
-          transferMs,
-          cached: meta.cached,
-          nowMs: lastChunkAt,
-          totalMs,
-          segmentDurationMs,
-          segEndMs: meta.segEndMs,
-        });
-        if (switched) return;
-
+        const outcome = await hooks.step(state);
+        if (outcome === 'stop') return;
         segRetries = 0;
-        if (parallelCooldownSegs > 0) parallelCooldownSegs -= 1;
-        pendingSeekMs = null;
-        segIdx = resolvedIdx + 1;
-
-        if (Number.isFinite(knownTotalSegs) && segIdx >= knownTotalSegs) {
+        if (state.parallelCooldownSegs > 0) state.parallelCooldownSegs -= 1;
+        if (
+          state.pendingSeekMs === null &&
+          Number.isFinite(state.knownTotalSegs) &&
+          state.segIdx >= state.knownTotalSegs
+        ) {
           ctx.onEndOfStream();
           return;
         }
       } catch (err) {
-        // Back off to sequential reads for a bounded cooldown after a transient
-        // failure to avoid retry storms, then automatically resume parallel reads
-        // once subsequent segments succeed cleanly.
-        parallelCooldownSegs = PARALLEL_RECOVERY_SEGMENTS;
-        ahead?.cancel();
-        cancelWasmLookahead();
-        segAc.abort();
-        if (activeResp && !respReleased) {
-          ctx.store.abortResponse(activeResp);
-          respReleased = true;
-        }
+        state.parallelCooldownSegs = PARALLEL_RECOVERY_SEGMENTS;
+        hooks.onTransientError?.();
         if (ctx.signal.aborted || !ctx.isActive()) return;
         if (err instanceof Error && err.name === 'AbortError') return;
 
-        // If the browser reports offline (brief Wi-Fi/cellular handoff), wait for
-        // the 'online' event before burning the bounded retry budget.
         if (typeof navigator !== 'undefined' && navigator.onLine === false) {
           await waitForOnline(ctx.signal, onlineWaitTimeoutMs);
           if (ctx.signal.aborted || !ctx.isActive()) return;
@@ -876,15 +403,17 @@ async function runSegmentPump(ctx: SegmentPumpContext, ahead?: DownloadWindow): 
         const delayMs =
           retryBackoff[segRetries - 1] ?? retryBackoff[retryBackoff.length - 1] ?? 250;
         await sleepAbortable(delayMs, ctx.signal);
-      } finally {
-        detachSegAbort();
-        if (!respReleased) segAc.abort();
-        if (activeResp && !respReleased) {
-          ctx.store.abortResponse(activeResp);
-        }
       }
     }
   } finally {
-    cancelWasmLookahead();
+    hooks.onCleanup?.();
   }
+}
+
+/**
+ * Pulls progressive CMAF segments (or `.gbra` raw audio segments via
+ * `WasmAudioDecoder`) sequentially for a single track epoch.
+ */
+export function pumpTrackSegments(ctx: SegmentPumpContext): Promise<void> {
+  return ctx.track.wasm_raw ? pumpWasmAudioTrack(ctx) : pumpCmafTrack(ctx);
 }

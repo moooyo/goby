@@ -8,3 +8,4 @@ export * from './queryCache.ts';
 export * from './realtimeEvents.ts';
 export { ConfirmDialog, type ConfirmDialogProps, type ConfirmDialogSpec } from './ConfirmDialog.tsx';
 export { ErrorBoundary, type ErrorBoundaryProps } from './ErrorBoundary.tsx';
+export { useModalFocusTrap, type ModalFocusTrapOptions } from './modalFocusTrap.ts';

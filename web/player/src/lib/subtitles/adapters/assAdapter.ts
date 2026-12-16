@@ -10,7 +10,7 @@ import {
   computeVideoContentRect,
   type SubtitleVideoFitMode,
   type VideoContentRect,
-} from '../pgs/renderer.ts';
+} from '../bitmap/renderer.ts';
 import { disableClientASS } from '../subtitleCapabilities.ts';
 import {
   isTransientSubtitleFetchError,
@@ -82,6 +82,7 @@ export class AssSubtitleAdapter implements SubtitleAdapter {
     this.offsetMs = ctx.offsetMs;
     this.videoFit = ctx.videoFit;
     ctx.onVttBlobUrlChange('');
+    ctx.onVttLinesChange?.([]);
 
     void (async () => {
       try {

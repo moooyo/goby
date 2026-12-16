@@ -1401,3 +1401,93 @@ test('wasm_raw 1-slot lookahead aborts cleanly on seek/epoch reset while transco
     globalThis.fetch = origFetch;
   }
 });
+
+test('pumpWasmAudioTrack streams GBRA chunks progressively via transcodeStream when supported', async () => {
+  const origFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = (async () => {
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new Uint8Array([1, 2, 3, 4]));
+          controller.enqueue(new Uint8Array([5, 6, 7, 8]));
+          controller.close();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { 'X-Goby-Seg-Index': '0', 'X-Goby-Seg-Count': '1' },
+      });
+    }) as typeof fetch;
+
+    const appended: Array<{ bytes: number; isInit: boolean }> = [];
+    let initSent = false;
+    let eosCount = 0;
+    let reportedBytes = 0;
+
+    await pumpTrackSegments({
+      manifest: { duration_ms: 4000, grid_duration_ms: 4000 },
+      track: {
+        codec: 'fLaC',
+        init_url: '',
+        segment_url_template: '/media/v1/raw/{index}.gbra',
+        wasm_raw: true,
+        channels: 6,
+      },
+      fromMs: 0,
+      signal: new AbortController().signal,
+      store: new SegmentFetchStore(),
+      resolveUrl: (p) => `http://localhost${p}`,
+      isActive: () => true,
+      isInitSent: () => initSent,
+      markInitSent: () => {
+        initSent = true;
+      },
+      waitForBufferBudget: async () => {},
+      enqueueAppend: (data, isInit) => {
+        appended.push({ bytes: data.byteLength, isInit: Boolean(isInit) });
+      },
+      onBytes: (b) => {
+        reportedBytes += b;
+      },
+      streamWasmAudio: () => true,
+      getWasmAudioDecoder: () => ({
+        async transcode() {
+          throw new Error('should use transcodeStream instead of whole-buffer transcode');
+        },
+        async transcodeStream(body, opts) {
+          const reader = body.getReader();
+          let totalBytes = 0;
+          let emitted = 0;
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            totalBytes += value.byteLength;
+            opts.onBytes?.(value.byteLength);
+            emitted += 1;
+            opts.onFragment({
+              initSegment: emitted === 1 ? makeInit(1) : undefined,
+              mediaSegment: makeFrag(emitted),
+            });
+          }
+          return { totalBytes, emittedFragments: emitted };
+        },
+        reset() {},
+        destroy() {},
+      }),
+      onEndOfStream: () => {
+        eosCount += 1;
+      },
+      onFatalError: (r) => assert.fail(`unexpected fatal error: ${r}`),
+    });
+
+    assert.equal(eosCount, 1);
+    assert.equal(reportedBytes, 8);
+    assert.equal(initSent, true);
+    assert.equal(appended.length, 3); // 1 init + 2 progressive sub-fragments
+    assert.equal(appended[0]!.isInit, true);
+    assert.equal(appended[1]!.isInit, false);
+    assert.equal(appended[2]!.isInit, false);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

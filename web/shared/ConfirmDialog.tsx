@@ -1,4 +1,5 @@
-import { useEffect, useId, useRef, type ReactNode } from 'react';
+import { useCallback, useId, useRef, type ReactNode } from 'react';
+import { useModalFocusTrap } from './modalFocusTrap.ts';
 
 export interface ConfirmDialogSpec {
   title: string;
@@ -15,9 +16,6 @@ export interface ConfirmDialogProps extends ConfirmDialogSpec {
   onCancel: () => void;
 }
 
-const FOCUSABLE_SELECTOR =
-  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
-
 export function ConfirmDialog({
   open,
   title,
@@ -33,69 +31,17 @@ export function ConfirmDialog({
   const descId = useId();
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const cancelRef = useRef<HTMLButtonElement | null>(null);
-  const previousFocusRef = useRef<HTMLElement | null>(null);
 
-  // Capture trigger focus on open and restore it on close/unmount.
-  useEffect(() => {
-    if (!open) {
-      return undefined;
-    }
-    previousFocusRef.current =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    cancelRef.current?.focus();
+  const handleEscape = useCallback(() => {
+    if (!busy) onCancel();
+  }, [busy, onCancel]);
 
-    return () => {
-      const prev = previousFocusRef.current;
-      previousFocusRef.current = null;
-      if (prev && prev.isConnected && typeof prev.focus === 'function') {
-        prev.focus();
-      }
-    };
-  }, [open]);
-
-  // Trap Tab/Shift+Tab inside the modal and close on Escape when not busy.
-  useEffect(() => {
-    if (!open) {
-      return undefined;
-    }
-
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !busy) {
-        event.preventDefault();
-        onCancel();
-        return;
-      }
-      if (event.key === 'Tab') {
-        const dialogEl = dialogRef.current;
-        if (!dialogEl) {
-          return;
-        }
-        const focusables = Array.from(
-          dialogEl.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
-        ).filter((el) => el.offsetParent !== null || el === document.activeElement);
-        if (focusables.length === 0) {
-          event.preventDefault();
-          return;
-        }
-        const first = focusables[0];
-        const last = focusables[focusables.length - 1];
-        const active = document.activeElement;
-        if (event.shiftKey) {
-          if (active === first || !dialogEl.contains(active)) {
-            event.preventDefault();
-            last.focus();
-          }
-        } else if (active === last || !dialogEl.contains(active)) {
-          event.preventDefault();
-          first.focus();
-        }
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => {
-      window.removeEventListener('keydown', handleKeyDown);
-    };
-  }, [open, busy, onCancel]);
+  useModalFocusTrap({
+    active: open,
+    containerRef: dialogRef,
+    initialFocusRef: cancelRef,
+    onEscape: handleEscape,
+  });
 
   if (!open) {
     return null;
@@ -113,6 +59,7 @@ export function ConfirmDialog({
     >
       <div
         ref={dialogRef}
+        tabIndex={-1}
         className={`modal-card${variant === 'danger' ? ' is-danger' : ''}`}
         role="dialog"
         aria-modal="true"

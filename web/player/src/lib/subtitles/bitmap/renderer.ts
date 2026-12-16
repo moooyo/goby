@@ -243,8 +243,6 @@ export class BitmapSubtitleOverlayRenderer {
   async load(): Promise<void> {
     this.compositor = new GpuSubtitleCompositor({
       canvas: this.canvas,
-      onContextLost: () => this.requestRepaint(true),
-      onContextRestored: () => this.requestRepaint(true),
     });
 
     await this.source.load({
