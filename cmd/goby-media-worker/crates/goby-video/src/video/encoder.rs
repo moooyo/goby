@@ -12,7 +12,7 @@ use goby_placebo::{OutputPoolKey, PlaceboPreset, RenderRequest};
 use goby_sub_render::AssOverlayRenderer;
 
 use crate::hw_device::PersistentHwState;
-use crate::session::CachedPlaceboVideoState;
+use crate::session::{verify_cpu_codec_ctx_agreement, CachedVideoProcessor};
 
 use super::color::{is_hdr_source, is_hlg_source, should_preserve_hdr};
 use super::cpu_pipe::CpuVideoPipeline;
@@ -488,9 +488,10 @@ impl VideoEncoderState {
 pub(super) struct VideoEncPipe<'a> {
     hw: &'a PersistentHwState,
     pub(super) processor: Option<FrameProcessor>,
-    /// Warm `libplacebo` + `libass` state carried over from a completed window
-    /// whose non-flushable encoder had to be drained and reopened.
-    stashed_placebo: Option<CachedPlaceboVideoState>,
+    /// Warm `libplacebo` or CPU (`SwsScaler` + LUTs + `libass` + HW upload pool)
+    /// state carried over from a completed window whose non-flushable encoder
+    /// had to be drained and reopened.
+    stashed_processor: Option<CachedVideoProcessor>,
     init_dec_frames_epoch: u64,
     init_pl_output_pool_epoch: u64,
     pub(super) filter_failed: bool,
@@ -506,7 +507,7 @@ impl<'a> VideoEncPipe<'a> {
         Self {
             hw,
             processor: None,
-            stashed_placebo: None,
+            stashed_processor: None,
             init_dec_frames_epoch: 0,
             init_pl_output_pool_epoch: 0,
             filter_failed: false,
@@ -609,7 +610,7 @@ impl<'a> VideoEncPipe<'a> {
         &mut self,
         job: &JobStartPayload,
         _in_vstream: *mut ffi::AVStream,
-        placebo: CachedPlaceboVideoState,
+        cached_proc: CachedVideoProcessor,
         mut enc_ctx: AvCodecCtx,
         dec_frames_epoch: u64,
         pl_output_pool_epoch: u64,
@@ -617,22 +618,53 @@ impl<'a> VideoEncPipe<'a> {
         venc_name: &'static str,
         venc_use_hw: bool,
     ) -> Result<(), String> {
-        verify_cached_session_backend(&job.encode_backend, &placebo.output_key, venc_use_hw)?;
-        if pl_output_pool_epoch != self.hw.pl_output_pool_epoch() {
-            return Err(format!(
-                "cached session output pool epoch {} is stale (current {})",
-                pl_output_pool_epoch,
-                self.hw.pl_output_pool_epoch()
-            ));
-        }
-        unsafe {
-            verify_placebo_codec_ctx_agreement(
-                &placebo.output_key,
-                self.hw,
-                venc_name,
-                enc_ctx.as_ptr(),
-            )?;
-        }
+        let (proc_to_attach, hdr_mdcv, hdr_clli, flush_placebo) = match cached_proc {
+            CachedVideoProcessor::Placebo(placebo) => {
+                verify_cached_session_backend(&job.encode_backend, &placebo.output_key, venc_use_hw)?;
+                if pl_output_pool_epoch != self.hw.pl_output_pool_epoch() {
+                    return Err(format!(
+                        "cached session output pool epoch {} is stale (current {})",
+                        pl_output_pool_epoch,
+                        self.hw.pl_output_pool_epoch()
+                    ));
+                }
+                unsafe {
+                    verify_placebo_codec_ctx_agreement(
+                        &placebo.output_key,
+                        self.hw,
+                        venc_name,
+                        enc_ctx.as_ptr(),
+                    )?;
+                }
+                let mdcv = placebo.hdr_mdcv;
+                let clli = placebo.hdr_clli;
+                (
+                    FrameProcessor::Placebo(PlaceboProcessor::from_cached(placebo)),
+                    mdcv,
+                    clli,
+                    true,
+                )
+            }
+            CachedVideoProcessor::Cpu(cpu) => {
+                unsafe {
+                    verify_cpu_codec_ctx_agreement(
+                        &cpu,
+                        &job.encode_backend,
+                        venc_use_hw,
+                        venc_name,
+                        enc_ctx.as_ptr(),
+                    )?;
+                }
+                let mdcv = cpu.hdr_mdcv;
+                let clli = cpu.hdr_clli;
+                (
+                    FrameProcessor::Cpu(CpuVideoPipeline::from_cached(cpu)),
+                    mdcv,
+                    clli,
+                    false,
+                )
+            }
+        };
 
         let nopts = av_nopts();
         if let Some(mut tmp_pkt) = AvPacket::alloc() {
@@ -658,9 +690,9 @@ impl<'a> VideoEncPipe<'a> {
         self.init_dec_frames_epoch = dec_frames_epoch;
         self.init_pl_output_pool_epoch = pl_output_pool_epoch;
         self.filter_failed = false;
-        self.hdr_mdcv = placebo.hdr_mdcv;
-        self.hdr_clli = placebo.hdr_clli;
-        self.processor = Some(FrameProcessor::Placebo(PlaceboProcessor::from_cached(placebo)));
+        self.hdr_mdcv = hdr_mdcv;
+        self.hdr_clli = hdr_clli;
+        self.processor = Some(proc_to_attach);
         self.enc.enc_ctx = Some(enc_ctx);
         self.enc.enc_name = venc_name;
         self.enc.enc_use_hw = venc_use_hw;
@@ -680,19 +712,21 @@ impl<'a> VideoEncPipe<'a> {
         self.enc.encoded_frames = 0;
         self.enc.next_chunk_flush_us = nopts;
         self.enc.has_unflushed_video = false;
-        self.hw.flush_placebo_cache();
+        if flush_placebo {
+            self.hw.flush_placebo_cache();
+        }
         Ok(())
     }
 
-    pub(super) fn stash_warm_placebo(&mut self, placebo: CachedPlaceboVideoState) {
-        self.stashed_placebo = Some(placebo);
+    pub(super) fn stash_warm_processor(&mut self, proc: CachedVideoProcessor) {
+        self.stashed_processor = Some(proc);
     }
 
     #[allow(clippy::type_complexity)]
     pub(super) fn take_for_session(
         &mut self,
     ) -> Option<(
-        CachedPlaceboVideoState,
+        CachedVideoProcessor,
         Option<AvCodecCtx>,
         u64,
         u64,
@@ -703,30 +737,34 @@ impl<'a> VideoEncPipe<'a> {
         if !self.initialized
             || self.filter_failed
             || self.hw.dec_frames_epoch() != self.init_dec_frames_epoch
-            || self.hw.pl_output_pool_epoch() != self.init_pl_output_pool_epoch
         {
             return None;
         }
-        let placebo_proc = match self.processor.take() {
-            Some(FrameProcessor::Placebo(p)) => p,
-            other => {
-                self.processor = other;
-                return None;
+        let cached_proc = match self.processor.take() {
+            Some(FrameProcessor::Placebo(p)) => {
+                if self.hw.pl_output_pool_epoch() != self.init_pl_output_pool_epoch {
+                    self.processor = Some(FrameProcessor::Placebo(p));
+                    return None;
+                }
+                CachedVideoProcessor::Placebo(p.into_cached(self.hdr_mdcv, self.hdr_clli))
             }
+            Some(FrameProcessor::Cpu(c)) => {
+                CachedVideoProcessor::Cpu(c.into_cached(self.hdr_mdcv, self.hdr_clli))
+            }
+            None => return None,
         };
         // If the encoder had to be drained (e.g. non-flushable libx264/VA-API/NVENC
         // at normal window EOF), drop only the drained `enc_ctx` while keeping the
-        // warm demuxer, HW decoder, and `libplacebo`/`libass` state alive.
+        // warm demuxer, decoder, and `libplacebo`/CPU processor state alive.
         let enc_ctx = if self.enc.enc_drained {
             let _ = self.enc.enc_ctx.take();
             None
         } else {
             self.enc.enc_ctx.take()
         };
-        let placebo = placebo_proc.into_cached(self.hdr_mdcv, self.hdr_clli);
         self.initialized = false;
         Some((
-            placebo,
+            cached_proc,
             enc_ctx,
             self.init_dec_frames_epoch,
             self.init_pl_output_pool_epoch,
@@ -808,11 +846,19 @@ impl<'a> VideoEncPipe<'a> {
         ) {
             match self.hw.ensure_placebo_output_pool(output_key, 16) {
                 Ok(frames_ref) => {
-                    let reused_warm = self.stashed_placebo.take().filter(|p| {
-                        p.output_key == output_key
-                            && p.req.preserve_hdr == preserve_hdr
-                            && p.req.deinterlace == job.source_interlaced
-                    });
+                    let reused_warm = match self.stashed_processor.take() {
+                        Some(CachedVideoProcessor::Placebo(p))
+                            if p.output_key == output_key
+                                && p.req.preserve_hdr == preserve_hdr
+                                && p.req.deinterlace == job.source_interlaced =>
+                        {
+                            Some(p)
+                        }
+                        other => {
+                            self.stashed_processor = other;
+                            None
+                        }
+                    };
                     if let Some(warm) = reused_warm {
                         placebo_hw_frames = frames_ref;
                         placebo_proc = Some(PlaceboProcessor::from_cached(warm));
@@ -862,20 +908,38 @@ impl<'a> VideoEncPipe<'a> {
         }
 
         if let Some(p) = placebo_proc {
+            self.stashed_processor = None;
             self.init_pl_output_pool_epoch = self.hw.pl_output_pool_epoch();
             self.processor = Some(FrameProcessor::Placebo(p));
             self.hw.flush_placebo_cache();
         } else {
-            let cpu_pipe = CpuVideoPipeline::new(
-                job,
-                self.hw,
-                direct_out_w,
-                direct_out_h,
-                direct_sw_fmt,
-                direct_sar,
-                use_hw_encode,
-                preserve_hdr,
-            )?;
+            let cpu_pipe = match self.stashed_processor.take() {
+                Some(CachedVideoProcessor::Cpu(warm))
+                    if CpuVideoPipeline::matches_warm(
+                        &warm,
+                        job,
+                        self.hw,
+                        direct_out_w,
+                        direct_out_h,
+                        direct_sw_fmt,
+                        direct_sar,
+                        use_hw_encode,
+                        preserve_hdr,
+                    ) =>
+                {
+                    CpuVideoPipeline::from_cached(warm)
+                }
+                _ => CpuVideoPipeline::new(
+                    job,
+                    self.hw,
+                    direct_out_w,
+                    direct_out_h,
+                    direct_sw_fmt,
+                    direct_sar,
+                    use_hw_encode,
+                    preserve_hdr,
+                )?,
+            };
             self.processor = Some(FrameProcessor::Cpu(cpu_pipe));
         }
 
@@ -1174,6 +1238,7 @@ pub(crate) fn build_vulkan_encoder_opts(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::CachedPlaceboVideoState;
     use std::ffi::CStr;
 
     fn dict_get(dict: &mut AvDict, key: &str) -> Option<String> {
@@ -1410,14 +1475,14 @@ mod tests {
             .attach_cached_session(
                 &nvenc_job,
                 &mut dummy_stream,
-                CachedPlaceboVideoState {
+                CachedVideoProcessor::Placebo(CachedPlaceboVideoState {
                     req: RenderRequest::default(),
                     output_key: sw_key,
                     dst_sar: rational(1, 1),
                     ass: None,
                     hdr_mdcv: None,
                     hdr_clli: None,
-                },
+                }),
                 make_enc_ctx(ffi::AV_PIX_FMT_YUV420P, 64, 64),
                 0,
                 pool_epoch,
@@ -1432,14 +1497,14 @@ mod tests {
             .attach_cached_session(
                 &sw_job,
                 &mut dummy_stream,
-                CachedPlaceboVideoState {
+                CachedVideoProcessor::Placebo(CachedPlaceboVideoState {
                     req: RenderRequest::default(),
                     output_key: sw_key,
                     dst_sar: rational(1, 1),
                     ass: None,
                     hdr_mdcv: None,
                     hdr_clli: None,
-                },
+                }),
                 make_enc_ctx(ffi::AV_PIX_FMT_VAAPI, 64, 64),
                 0,
                 pool_epoch,
@@ -1454,14 +1519,14 @@ mod tests {
             .attach_cached_session(
                 &sw_job,
                 &mut dummy_stream,
-                CachedPlaceboVideoState {
+                CachedVideoProcessor::Placebo(CachedPlaceboVideoState {
                     req: RenderRequest::default(),
                     output_key: sw_key,
                     dst_sar: rational(1, 1),
                     ass: None,
                     hdr_mdcv: None,
                     hdr_clli: None,
-                },
+                }),
                 make_enc_ctx(ffi::AV_PIX_FMT_YUV420P, 64, 64),
                 0,
                 pool_epoch.wrapping_add(1),
@@ -1480,14 +1545,14 @@ mod tests {
             .attach_cached_session(
                 &sw_job,
                 &mut dummy_stream,
-                CachedPlaceboVideoState {
+                CachedVideoProcessor::Placebo(CachedPlaceboVideoState {
                     req: RenderRequest::default(),
                     output_key: sw_key,
                     dst_sar: rational(1, 1),
                     ass: None,
                     hdr_mdcv: None,
                     hdr_clli: None,
-                },
+                }),
                 open_good_ctx,
                 0,
                 pool_epoch,
@@ -1545,14 +1610,14 @@ mod tests {
         vp.attach_cached_session(
             &sw_job,
             &mut dummy_stream,
-            CachedPlaceboVideoState {
+            CachedVideoProcessor::Placebo(CachedPlaceboVideoState {
                 req: RenderRequest::default(),
                 output_key: sw_key,
                 dst_sar: rational(1, 1),
                 ass: None,
                 hdr_mdcv: Some([7u8; 24]),
                 hdr_clli: Some([3u8; 4]),
-            },
+            }),
             enc_ctx,
             0,
             pool_epoch,
@@ -1567,12 +1632,113 @@ mod tests {
         let taken = vp
             .take_for_session()
             .expect("drained encoder must still preserve warm placebo state");
-        assert_eq!(taken.0.output_key, sw_key);
-        assert_eq!(taken.0.hdr_mdcv, Some([7u8; 24]));
-        assert_eq!(taken.0.hdr_clli, Some([3u8; 4]));
+        match taken.0 {
+            CachedVideoProcessor::Placebo(p) => {
+                assert_eq!(p.output_key, sw_key);
+                assert_eq!(p.hdr_mdcv, Some([7u8; 24]));
+                assert_eq!(p.hdr_clli, Some([3u8; 4]));
+            }
+            CachedVideoProcessor::Cpu(_) => panic!("expected Placebo cached processor"),
+        }
         assert!(
             taken.1.is_none(),
             "drained encoder must be dropped (venc_ctx=None) while keeping session alive"
         );
+    }
+
+    #[test]
+    fn cpu_processor_session_reuse_preserves_warm_state_across_drained_and_undrained_windows() {
+        let hw = PersistentHwState::software_only();
+        let Some((enc_name, enc)) = ["mpeg4", "libx264"].iter().find_map(|name| {
+            let c = to_cstring(name)?;
+            let p = unsafe { ffi::avcodec_find_encoder_by_name(c.as_ptr()) };
+            if p.is_null() { None } else { Some((*name, p)) }
+        }) else {
+            return;
+        };
+        let mut enc_ctx = AvCodecCtx::alloc(enc).expect("alloc enc ctx");
+        let rc = unsafe {
+            let ep = enc_ctx.as_mut_ptr();
+            (*ep).width = 64;
+            (*ep).height = 64;
+            (*ep).pix_fmt = ffi::AV_PIX_FMT_YUV420P;
+            (*ep).time_base = rational(1, 25);
+            (*ep).framerate = rational(25, 1);
+            ffi::avcodec_open2(ep, enc, ptr::null_mut())
+        };
+        assert!(rc >= 0, "open test encoder failed: {}", rc);
+
+        let sw_job = JobStartPayload {
+            encode_backend: "software".to_string(),
+            source_hdr: "hdr10".to_string(),
+            grid_duration_ms: 4000,
+            ..Default::default()
+        };
+        let cpu_pipe = CpuVideoPipeline::new(
+            &sw_job,
+            &hw,
+            64,
+            64,
+            ffi::AV_PIX_FMT_YUV420P,
+            rational(1, 1),
+            false,
+            false,
+        )
+        .expect("init cpu pipe");
+        let cached_cpu = cpu_pipe.into_cached(Some([9u8; 24]), Some([4u8; 4]));
+
+        let mut dummy_stream: ffi::AVStream = unsafe { std::mem::zeroed() };
+        dummy_stream.time_base = rational(1, 90_000);
+
+        let mut vp = VideoEncPipe::new(&hw);
+        vp.attach_cached_session(
+            &sw_job,
+            &mut dummy_stream,
+            CachedVideoProcessor::Cpu(cached_cpu),
+            enc_ctx,
+            0,
+            0,
+            0,
+            enc_name,
+            false,
+        )
+        .expect("attach cached CPU session");
+        assert!(vp.initialized);
+
+        // Undrained (mid-stream cancel): keeps both warm CpuVideoPipeline and open venc_ctx.
+        let taken_warm = vp
+            .take_for_session()
+            .expect("undrained CPU session must be cacheable");
+        assert!(taken_warm.1.is_some());
+        let (proc_warm, enc_warm) = (taken_warm.0, taken_warm.1.unwrap());
+
+        // Re-attach, then mark drained (normal window EOF): drops venc_ctx, preserves warm CPU state.
+        vp.attach_cached_session(
+            &sw_job,
+            &mut dummy_stream,
+            proc_warm,
+            enc_warm,
+            0,
+            0,
+            90_000,
+            enc_name,
+            false,
+        )
+        .expect("re-attach cached CPU session");
+        vp.enc.enc_drained = true;
+        let taken_split = vp
+            .take_for_session()
+            .expect("drained CPU session must preserve warm CpuVideoPipeline");
+        assert!(taken_split.1.is_none());
+        match taken_split.0 {
+            CachedVideoProcessor::Cpu(c) => {
+                assert_eq!(c.out_w, 64);
+                assert_eq!(c.out_h, 64);
+                assert!(c.tonemap_luts.is_some());
+                assert_eq!(c.hdr_mdcv, Some([9u8; 24]));
+                assert_eq!(c.hdr_clli, Some([4u8; 4]));
+            }
+            CachedVideoProcessor::Placebo(_) => panic!("expected Cpu cached processor"),
+        }
     }
 }

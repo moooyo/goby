@@ -22,6 +22,15 @@ const MAX_INTERLACE_PROBE_FRAMES: usize = 12;
 /// best-effort frame-level probing (prevents stalls on corrupt or audio-heavy files).
 const MAX_INTERLACE_PROBE_PACKETS: usize = 96;
 
+/// Maximum number of HEVC video packets scanned for ITU-T T.35 HDR10+ SEI NALs
+/// when avoiding software pixel decode on progressive PQ HEVC streams.
+const MAX_HEVC_SEI_SCAN_VIDEO_PACKETS: usize = 8;
+
+/// ITU-T T.35 user_data_registered header prefix for SMPTE ST 2094-40 (HDR10+):
+/// country_code=0xB5 (USA), provider_code=0x003C (Samsung),
+/// provider_oriented_code=0x0001, application_identifier=0x04.
+const HDR10_PLUS_T35_PREFIX: [u8; 6] = [0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04];
+
 unsafe fn cstr_to_string(ptr: *const c_char) -> String {
     if ptr.is_null() {
         return String::new();
@@ -624,6 +633,317 @@ pub fn h264_extradata_is_interlaced(extradata: &[u8]) -> bool {
     h264_extradata_interlaced_state(extradata) == Some(true)
 }
 
+/// Extracts the NAL unit length prefix byte size (`1..=4`) from an ISO/IEC 14496-15
+/// `hvcC` configuration record, or `None` for Annex-B / non-`hvcC` extradata.
+pub fn hevc_hvcc_nal_length_size(extradata: &[u8]) -> Option<usize> {
+    if extradata.len() >= 23 && extradata[0] == 1 {
+        Some(((extradata[21] & 0x03) + 1) as usize)
+    } else {
+        None
+    }
+}
+
+/// Parses an HEVC SPS NAL payload (excluding the 2-byte NAL unit header) through
+/// `profile_tier_level(1, sps_max_sub_layers_minus1)` and inspects
+/// `general_progressive_source_flag` and `general_interlaced_source_flag`.
+///
+/// Returns:
+/// - `Some(false)` when `progressive && !interlaced` (unambiguously progressive),
+/// - `Some(true)` when `interlaced && !progressive` (unambiguously interlaced),
+/// - `None` when flags are ambiguous (`both true` / `both false`) or malformed.
+fn hevc_sps_interlaced_state(raw_sps_payload: &[u8]) -> Option<bool> {
+    let rbsp = remove_emulation_prevention(raw_sps_payload);
+    // Minimum size: 1 byte (vps_id + max_sub_layers_minus1 + temporal_id_nesting)
+    // + 12 bytes (general_* fields in profile_tier_level).
+    if rbsp.len() < 13 {
+        return None;
+    }
+    let mut br = BitReader::new(&rbsp);
+    let _sps_video_parameter_set_id = br.read_bits(4)?;
+    let sps_max_sub_layers_minus1 = br.read_bits(3)?;
+    if sps_max_sub_layers_minus1 > 6 {
+        return None;
+    }
+    let _sps_temporal_id_nesting_flag = br.read_flag()?;
+
+    // profile_tier_level(1, sps_max_sub_layers_minus1):
+    // general_profile_space (2) + general_tier_flag (1) + general_profile_idc (5)
+    // + general_profile_compatibility_flag[32] (32) = 40 bits.
+    if !br.skip_bits(40) {
+        return None;
+    }
+    let progressive = br.read_flag()?;
+    let interlaced = br.read_flag()?;
+    // Verify remaining 46 general_constraint_indicator bits + 8-bit general_level_idc exist.
+    if !br.skip_bits(54) {
+        return None;
+    }
+
+    match (progressive, interlaced) {
+        (true, false) => Some(false),
+        (false, true) => Some(true),
+        _ => None,
+    }
+}
+
+/// Inspects HEVC codec extradata (`hvcC` configuration record or Annex-B
+/// start-code stream) for SPS (`nal_unit_type == 33`) PTL source scan flags.
+///
+/// Returns:
+/// - `Some(true)` if any SPS clearly marks interlaced (`interlaced && !progressive`),
+/// - `Some(false)` if at least one SPS parsed cleanly and every SPS marks
+///   progressive (`progressive && !interlaced`),
+/// - `None` if no SPS was found or any SPS had ambiguous/unspecified scan flags.
+pub fn hevc_extradata_interlaced_state(extradata: &[u8]) -> Option<bool> {
+    if extradata.len() < 5 {
+        return None;
+    }
+
+    let classify_nal = |nal: &[u8], saw_progressive: &mut bool, saw_ambiguous: &mut bool| -> Option<bool> {
+        if nal.len() < 2 || (nal[0] & 0x80) != 0 {
+            return None;
+        }
+        let nal_type = (nal[0] >> 1) & 0x3f;
+        if nal_type == 33 {
+            match hevc_sps_interlaced_state(&nal[2..]) {
+                Some(true) => return Some(true),
+                Some(false) => *saw_progressive = true,
+                None => *saw_ambiguous = true,
+            }
+        }
+        None
+    };
+
+    // ISO/IEC 14496-15 HEVCDecoderConfigurationRecord (`hvcC`) begins with version 1.
+    if extradata.len() >= 23 && extradata[0] == 1 {
+        let num_arrays = extradata[22] as usize;
+        let mut pos = 23usize;
+        let mut saw_progressive = false;
+        let mut saw_ambiguous = false;
+        for _ in 0..num_arrays {
+            if pos + 3 > extradata.len() {
+                break;
+            }
+            let num_nalus = u16::from_be_bytes([extradata[pos + 1], extradata[pos + 2]]) as usize;
+            pos += 3;
+            for _ in 0..num_nalus {
+                if pos + 2 > extradata.len() {
+                    return if saw_progressive && !saw_ambiguous {
+                        Some(false)
+                    } else {
+                        None
+                    };
+                }
+                let nalu_len = u16::from_be_bytes([extradata[pos], extradata[pos + 1]]) as usize;
+                pos += 2;
+                if nalu_len == 0 || nalu_len > extradata.len() - pos {
+                    return if saw_progressive && !saw_ambiguous {
+                        Some(false)
+                    } else {
+                        None
+                    };
+                }
+                let nal = &extradata[pos..pos + nalu_len];
+                pos += nalu_len;
+                if let Some(inter) = classify_nal(nal, &mut saw_progressive, &mut saw_ambiguous) {
+                    return Some(inter);
+                }
+            }
+        }
+        return if saw_progressive && !saw_ambiguous {
+            Some(false)
+        } else {
+            None
+        };
+    }
+
+    // Annex-B byte stream with 3-byte (0x000001) or 4-byte (0x00000001) start codes.
+    let mut pos = 0usize;
+    let mut saw_progressive = false;
+    let mut saw_ambiguous = false;
+    while let Some((_, nal_start)) = find_annexb_start_code(extradata, pos) {
+        let nal_end = match find_annexb_start_code(extradata, nal_start) {
+            Some((next_sc, _)) => next_sc,
+            None => extradata.len(),
+        };
+        let nal = &extradata[nal_start..nal_end];
+        if let Some(inter) = classify_nal(nal, &mut saw_progressive, &mut saw_ambiguous) {
+            return Some(inter);
+        }
+        pos = nal_end;
+    }
+
+    if saw_progressive && !saw_ambiguous {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Scans an HEVC SEI NAL unit payload (excluding the 2-byte NAL header) for an
+/// ITU-T T.35 (`payloadType == 4`) SMPTE ST 2094-40 HDR10+ message.
+pub fn hevc_sei_nal_has_hdr10_plus(raw_sei_payload: &[u8]) -> bool {
+    let rbsp = remove_emulation_prevention(raw_sei_payload);
+    let mut pos = 0usize;
+    while pos < rbsp.len() {
+        // Byte-aligned rbsp_trailing_bits (0x80) terminates the SEI NAL unit.
+        if rbsp[pos] == 0x80 && pos + 1 == rbsp.len() {
+            break;
+        }
+        let mut payload_type = 0usize;
+        while pos < rbsp.len() && rbsp[pos] == 0xff {
+            payload_type = payload_type.saturating_add(255);
+            pos += 1;
+        }
+        if pos >= rbsp.len() {
+            break;
+        }
+        payload_type = payload_type.saturating_add(rbsp[pos] as usize);
+        pos += 1;
+
+        let mut payload_size = 0usize;
+        while pos < rbsp.len() && rbsp[pos] == 0xff {
+            payload_size = payload_size.saturating_add(255);
+            pos += 1;
+        }
+        if pos >= rbsp.len() {
+            break;
+        }
+        payload_size = payload_size.saturating_add(rbsp[pos] as usize);
+        pos += 1;
+
+        if payload_size > rbsp.len() - pos {
+            break;
+        }
+        let payload = &rbsp[pos..pos + payload_size];
+        pos += payload_size;
+
+        if payload_type == 4 && payload.starts_with(&HDR10_PLUS_T35_PREFIX) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Scans a raw HEVC packet (`hvcC` length-prefixed or Annex-B start-code framed)
+/// for PREFIX_SEI (39) or SUFFIX_SEI (40) NAL units containing HDR10+ T.35 metadata.
+pub fn hevc_packet_has_hdr10_plus_sei(packet_data: &[u8], nal_length_size: Option<usize>) -> bool {
+    let check_nal = |nal: &[u8]| -> bool {
+        if nal.len() < 2 || (nal[0] & 0x80) != 0 {
+            return false;
+        }
+        let nal_type = (nal[0] >> 1) & 0x3f;
+        (nal_type == 39 || nal_type == 40) && hevc_sei_nal_has_hdr10_plus(&nal[2..])
+    };
+
+    if let Some(len_size) = nal_length_size.filter(|&n| (1..=4).contains(&n)) {
+        let mut pos = 0usize;
+        let mut framing_ok = true;
+        while pos + len_size <= packet_data.len() {
+            let mut nal_len = 0usize;
+            for &b in &packet_data[pos..pos + len_size] {
+                nal_len = (nal_len << 8) | usize::from(b);
+            }
+            pos += len_size;
+            // Every valid HEVC NAL unit has at least a 2-byte header; a 1-byte
+            // length (e.g. Annex-B 0x00000001 read as 4-byte BE length) or OOB
+            // length means this packet is not cleanly length-prefixed.
+            if nal_len < 2 || nal_len > packet_data.len() - pos {
+                framing_ok = false;
+                break;
+            }
+            if check_nal(&packet_data[pos..pos + nal_len]) {
+                return true;
+            }
+            pos += nal_len;
+        }
+        if framing_ok && pos == packet_data.len() {
+            return false;
+        }
+    }
+
+    let mut pos = 0usize;
+    while let Some((_, nal_start)) = find_annexb_start_code(packet_data, pos) {
+        let nal_end = match find_annexb_start_code(packet_data, nal_start) {
+            Some((next_sc, _)) => next_sc,
+            None => packet_data.len(),
+        };
+        if check_nal(&packet_data[nal_start..nal_end]) {
+            return true;
+        }
+        pos = nal_end;
+    }
+    false
+}
+
+/// Zero-decode packet-level SEI scanner for HEVC HDR10+ metadata.
+/// Inspects the first keyframe and up to `MAX_HEVC_SEI_SCAN_VIDEO_PACKETS` video
+/// packets without opening a software HEVC decoder, while optionally forwarding
+/// video packet PTS values into `pts_out` for reorder depth calculation.
+unsafe fn scan_hevc_hdr10_plus_sei(
+    fmt: *mut ffi::AVFormatContext,
+    video_stream_index: i32,
+    nal_length_size: Option<usize>,
+    cancel: &Arc<CancelState>,
+    mut pts_out: Option<&mut Vec<i64>>,
+) -> bool {
+    if fmt.is_null() || video_stream_index < 0 {
+        return false;
+    }
+    let Some(mut pkt) = AvPacket::alloc() else {
+        return false;
+    };
+    let nopts = av_nopts();
+    let key_flag = ffi::AV_PKT_FLAG_KEY as c_int;
+    let mut packets_read = 0usize;
+    let mut video_packets_scanned = 0usize;
+    let mut saw_keyframe = false;
+
+    while packets_read < MAX_INTERLACE_PROBE_PACKETS {
+        if cancel.is_canceled_or_shutdown() {
+            break;
+        }
+        let rc = ffi::av_read_frame(fmt, pkt.as_mut_ptr());
+        if rc < 0 {
+            break;
+        }
+        packets_read += 1;
+        let stream_idx = (*pkt.as_ptr()).stream_index;
+        if stream_idx != video_stream_index {
+            pkt.unref();
+            continue;
+        }
+        let pts = (*pkt.as_ptr()).pts;
+        if let Some(ref mut pts_seq) = pts_out {
+            if pts != nopts && pts_seq.len() < MAX_REORDER_SCAN_PACKETS {
+                pts_seq.push(pts);
+            }
+        }
+        let is_key = ((*pkt.as_ptr()).flags & key_flag) != 0;
+        if is_key {
+            saw_keyframe = true;
+        }
+        let found = if !(*pkt.as_ptr()).data.is_null() && (*pkt.as_ptr()).size > 0 {
+            let data =
+                std::slice::from_raw_parts((*pkt.as_ptr()).data, (*pkt.as_ptr()).size as usize);
+            hevc_packet_has_hdr10_plus_sei(data, nal_length_size)
+        } else {
+            false
+        };
+        pkt.unref();
+        if found {
+            return true;
+        }
+        video_packets_scanned += 1;
+        if (saw_keyframe && video_packets_scanned >= MAX_HEVC_SEI_SCAN_VIDEO_PACKETS)
+            || video_packets_scanned >= MAX_HEVC_SEI_SCAN_VIDEO_PACKETS * 2
+        {
+            break;
+        }
+    }
+    false
+}
+
 /// Computes the exact maximum B-frame reorder depth from a sequence of video
 /// packet PTS values in decode order. For each packet, the number of previously
 /// decoded packets with a strictly larger PTS equals the reorder buffer occupancy
@@ -867,6 +1187,8 @@ pub fn run_probe(
         primary_video_pos,
         primary_need_interlace_probe,
         primary_need_hdr10_plus_probe,
+        primary_is_hevc,
+        primary_hevc_nal_len_size,
         header_delay,
     ) = unsafe {
             let raw_format = if !(*fmt).iformat.is_null() {
@@ -895,6 +1217,8 @@ pub fn run_probe(
             let mut primary_video_pos: Option<usize> = None;
             let mut primary_need_interlace_probe = false;
             let mut primary_need_hdr10_plus_probe = false;
+            let mut primary_is_hevc = false;
+            let mut primary_hevc_nal_len_size: Option<usize> = None;
             let mut header_delay: i32 = 0;
 
             if !(*fmt).streams.is_null() {
@@ -969,22 +1293,26 @@ pub fn run_probe(
                             || (*par).field_order == ffi::AV_FIELD_TB
                             || (*par).field_order == ffi::AV_FIELD_BT;
                         let mut sps_state: Option<bool> = None;
-                        if codec == "h264"
-                            && !(*par).extradata.is_null()
-                            && (*par).extradata_size > 0
-                        {
+                        let mut hevc_nal_len_size: Option<usize> = None;
+                        if !(*par).extradata.is_null() && (*par).extradata_size > 0 {
                             let extradata = std::slice::from_raw_parts(
                                 (*par).extradata as *const u8,
                                 (*par).extradata_size as usize,
                             );
-                            sps_state = h264_extradata_interlaced_state(extradata);
+                            if codec == "h264" {
+                                sps_state = h264_extradata_interlaced_state(extradata);
+                            } else if codec == "hevc" {
+                                sps_state = hevc_extradata_interlaced_state(extradata);
+                                hevc_nal_len_size = hevc_hvcc_nal_length_size(extradata);
+                            }
                             if !inter && (*par).field_order == ffi::AV_FIELD_UNKNOWN {
                                 inter = sps_state == Some(true);
                             }
                         }
                         if is_primary {
                             // AV1 and VP9 cannot be interlaced; H.264 with SPS
-                            // frame_mbs_only_flag == 1 (`Some(false)`) is guaranteed
+                            // frame_mbs_only_flag == 1 or HEVC with SPS PTL
+                            // progressive && !interlaced (`Some(false)`) is
                             // progressive, avoiding 12-frame software decode on ingest.
                             let definitely_progressive = matches!(codec.as_str(), "av1" | "vp9")
                                 || sps_state == Some(false);
@@ -993,6 +1321,8 @@ pub fn run_probe(
                                     || sps_state == Some(true));
                             primary_need_hdr10_plus_probe = !stream_hdr10_plus
                                 && (*par).color_trc == ffi::AVCOL_TRC_SMPTE2084;
+                            primary_is_hevc = codec == "hevc";
+                            primary_hevc_nal_len_size = hevc_nal_len_size;
                         }
                         (
                             bd,
@@ -1102,6 +1432,8 @@ pub fn run_probe(
                 primary_video_pos,
                 primary_need_interlace_probe,
                 primary_need_hdr10_plus_probe,
+                primary_is_hevc,
+                primary_hevc_nal_len_size,
                 header_delay,
             )
         };
@@ -1122,19 +1454,18 @@ pub fn run_probe(
                 }
             }
         }
-        let probe_frames = if primary_need_interlace_probe {
-            MAX_INTERLACE_PROBE_FRAMES
-        } else if primary_need_hdr10_plus_probe {
-            1
-        } else {
-            0
-        };
-        if probe_frames > 0 && !cancel.is_canceled_or_shutdown() {
-            let outcome = unsafe {
-                probe_video_frames(
+        if !primary_need_interlace_probe
+            && primary_need_hdr10_plus_probe
+            && primary_is_hevc
+            && !cancel.is_canceled_or_shutdown()
+        {
+            // Pure-Rust HEVC SEI scan avoids opening a software 4K HEVC decoder
+            // solely to check for ITU-T T.35 HDR10+ dynamic metadata.
+            let found_hdr10_plus = unsafe {
+                scan_hevc_hdr10_plus_sei(
                     fmt,
                     v_idx,
-                    probe_frames,
+                    primary_hevc_nal_len_size,
                     cancel,
                     if spec.scan_reorder_depth {
                         Some(&mut collected_pts)
@@ -1143,16 +1474,42 @@ pub fn run_probe(
                     },
                 )
             };
-            if primary_need_interlace_probe {
-                let fallback = streams[v_pos].interlaced;
-                streams[v_pos].interlaced = classify_interlaced_from_frame_counts(
-                    outcome.decoded_frames,
-                    outcome.interlaced_frames,
-                    fallback,
-                );
-            }
-            if outcome.hdr10_plus {
+            if found_hdr10_plus {
                 streams[v_pos].hdr10_plus = true;
+            }
+        } else {
+            let probe_frames = if primary_need_interlace_probe {
+                MAX_INTERLACE_PROBE_FRAMES
+            } else if primary_need_hdr10_plus_probe {
+                1
+            } else {
+                0
+            };
+            if probe_frames > 0 && !cancel.is_canceled_or_shutdown() {
+                let outcome = unsafe {
+                    probe_video_frames(
+                        fmt,
+                        v_idx,
+                        probe_frames,
+                        cancel,
+                        if spec.scan_reorder_depth {
+                            Some(&mut collected_pts)
+                        } else {
+                            None
+                        },
+                    )
+                };
+                if primary_need_interlace_probe {
+                    let fallback = streams[v_pos].interlaced;
+                    streams[v_pos].interlaced = classify_interlaced_from_frame_counts(
+                        outcome.decoded_frames,
+                        outcome.interlaced_frames,
+                        fallback,
+                    );
+                }
+                if outcome.hdr10_plus {
+                    streams[v_pos].hdr10_plus = true;
+                }
             }
         }
     }
@@ -1639,5 +1996,190 @@ mod tests {
         assert!(dv_json.get("dv_el_present").is_none());
         assert_eq!(dv_json["hdr10_plus"], true);
         assert_eq!(dv_json["is_vfr"], true);
+    }
+
+    fn build_hevc_sps_nal(progressive: bool, interlaced: bool, force_epb: bool) -> Vec<u8> {
+        let mut bw = BitWriter::new();
+        bw.write_bits(0, 4); // sps_video_parameter_set_id
+        bw.write_bits(0, 3); // sps_max_sub_layers_minus1
+        bw.write_bit(true); // sps_temporal_id_nesting_flag
+        // profile_tier_level(1, 0)
+        bw.write_bits(0, 2); // general_profile_space
+        bw.write_bit(false); // general_tier_flag
+        bw.write_bits(2, 5); // general_profile_idc = Main 10
+        // general_profile_compatibility_flag[32]: zeros force 0x00 0x00 0x03 EPB when force_epb is set
+        bw.write_bits(if force_epb { 0x0000_0001 } else { 0x2000_0000 }, 32);
+        bw.write_bit(progressive);
+        bw.write_bit(interlaced);
+        bw.write_bit(false); // general_non_packed_constraint_flag
+        bw.write_bit(progressive && !interlaced); // general_frame_only_constraint_flag
+        bw.write_bits(0, 32); // remaining constraint bits hi
+        bw.write_bits(0, 12); // remaining constraint bits lo
+        bw.write_bits(153, 8); // general_level_idc (Level 5.1)
+        let rbsp = bw.finish();
+        let escaped = insert_emulation_prevention(&rbsp);
+        if force_epb {
+            assert!(
+                escaped.len() > rbsp.len(),
+                "expected EPB insertion in HEVC SPS RBSP"
+            );
+        }
+        let mut nal = Vec::with_capacity(2 + escaped.len());
+        nal.push(33 << 1); // forbidden_zero=0, nal_unit_type=33 (SPS), layer_id_hi=0
+        nal.push(0x01); // temporal_id_plus1=1
+        nal.extend_from_slice(&escaped);
+        nal
+    }
+
+    fn wrap_hvcc(arrays: &[(u8, &[&[u8]])], nal_len_size: u8) -> Vec<u8> {
+        let mut out = vec![0u8; 23];
+        out[0] = 1; // configurationVersion
+        out[21] = 0xfc | ((nal_len_size - 1) & 0x03);
+        out[22] = arrays.len() as u8;
+        for &(nal_type, nals) in arrays {
+            out.push(0x80 | (nal_type & 0x3f));
+            out.extend_from_slice(&(nals.len() as u16).to_be_bytes());
+            for nal in nals {
+                out.extend_from_slice(&(nal.len() as u16).to_be_bytes());
+                out.extend_from_slice(nal);
+            }
+        }
+        out
+    }
+
+    fn build_hevc_sei_nal(nal_type: u8, messages: &[(usize, &[u8])]) -> Vec<u8> {
+        let mut rbsp = Vec::new();
+        for &(mut ptype, payload) in messages {
+            while ptype >= 255 {
+                rbsp.push(0xff);
+                ptype -= 255;
+            }
+            rbsp.push(ptype as u8);
+            let mut psize = payload.len();
+            while psize >= 255 {
+                rbsp.push(0xff);
+                psize -= 255;
+            }
+            rbsp.push(psize as u8);
+            rbsp.extend_from_slice(payload);
+        }
+        rbsp.push(0x80); // rbsp_trailing_bits
+        let escaped = insert_emulation_prevention(&rbsp);
+        let mut nal = Vec::with_capacity(2 + escaped.len());
+        nal.push((nal_type & 0x3f) << 1);
+        nal.push(0x01);
+        nal.extend_from_slice(&escaped);
+        nal
+    }
+
+    fn wrap_length_prefixed(len_size: usize, nals: &[&[u8]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for nal in nals {
+            let len = nal.len() as u32;
+            let be = len.to_be_bytes();
+            out.extend_from_slice(&be[4 - len_size..]);
+            out.extend_from_slice(nal);
+        }
+        out
+    }
+
+    #[test]
+    fn hevc_extradata_interlaced_state_parses_hvcc_and_annexb_sps_ptl() {
+        let vps_nal: &[u8] = &[32 << 1, 0x01, 0x0c, 0x01, 0xff, 0xff];
+        let pps_nal: &[u8] = &[34 << 1, 0x01, 0xc0, 0xf3, 0xc0, 0x02];
+        let sps_prog = build_hevc_sps_nal(true, false, false);
+        let sps_prog_epb = build_hevc_sps_nal(true, false, true);
+        let sps_inter = build_hevc_sps_nal(false, true, false);
+        let sps_both = build_hevc_sps_nal(true, true, false);
+        let sps_neither = build_hevc_sps_nal(false, false, false);
+
+        let hvcc_prog = wrap_hvcc(&[(32, &[vps_nal]), (33, &[&sps_prog]), (34, &[pps_nal])], 4);
+        assert_eq!(hevc_hvcc_nal_length_size(&hvcc_prog), Some(4));
+        assert_eq!(hevc_extradata_interlaced_state(&hvcc_prog), Some(false));
+
+        let hvcc_prog_epb = wrap_hvcc(&[(33, &[&sps_prog_epb])], 2);
+        assert_eq!(hevc_hvcc_nal_length_size(&hvcc_prog_epb), Some(2));
+        assert_eq!(hevc_extradata_interlaced_state(&hvcc_prog_epb), Some(false));
+
+        let hvcc_inter = wrap_hvcc(&[(32, &[vps_nal]), (33, &[&sps_inter])], 4);
+        assert_eq!(hevc_extradata_interlaced_state(&hvcc_inter), Some(true));
+
+        // Ambiguous PTL flags (both true or both false) must return None so caller falls back to SW decode.
+        assert_eq!(
+            hevc_extradata_interlaced_state(&wrap_hvcc(&[(33, &[&sps_both])], 4)),
+            None
+        );
+        assert_eq!(
+            hevc_extradata_interlaced_state(&wrap_hvcc(&[(33, &[&sps_neither])], 4)),
+            None
+        );
+
+        // Annex-B 4-byte and 3-byte start codes.
+        let annexb_prog = wrap_annexb(&[0x00, 0x00, 0x00, 0x01], &[vps_nal, &sps_prog_epb, pps_nal]);
+        assert_eq!(hevc_hvcc_nal_length_size(&annexb_prog), None);
+        assert_eq!(hevc_extradata_interlaced_state(&annexb_prog), Some(false));
+
+        let annexb_inter = wrap_annexb(&[0x00, 0x00, 0x01], &[&sps_inter]);
+        assert_eq!(hevc_extradata_interlaced_state(&annexb_inter), Some(true));
+
+        // Truncated / malformed inputs safely return None.
+        let bad_cases: &[&[u8]] = &[
+            &[],
+            &[0x01; 10],
+            &[0x01; 23],
+            &wrap_hvcc(&[(32, &[vps_nal]), (34, &[pps_nal])], 4),
+            &[0x00, 0x00, 0x00, 0x01, 33 << 1, 0x01, 0x00, 0x01],
+        ];
+        for case in bad_cases {
+            assert_eq!(
+                hevc_extradata_interlaced_state(case),
+                None,
+                "malformed HEVC extradata {:?} must return None",
+                case
+            );
+        }
+    }
+
+    #[test]
+    fn hevc_packet_hdr10_plus_sei_scanner_detects_t35_in_hvcc_and_annexb() {
+        let idr_nal: &[u8] = &[19 << 1, 0x01, 0xaf, 0x08, 0x10, 0x20];
+        // SMPTE ST 2094-40 HDR10+ T.35 payload (contains 0x00 0x00 0x01 sequence to exercise EPB).
+        let hdr10_plus_payload: &[u8] = &[
+            0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04, 0x00, 0x40, 0x00, 0x00, 0x01, 0x80,
+        ];
+        // Non-HDR10+ ITU-T T.35 payload (ATSC CEA-608 closed captions "GA94").
+        let cea608_payload: &[u8] = &[0xB5, 0x00, 0x31, 0x47, 0x41, 0x39, 0x34, 0x03];
+        // Large mastering display SEI (>255 bytes to exercise 0xff size continuation).
+        let big_dummy_sei = vec![0x42u8; 270];
+
+        let prefix_hdr10p = build_hevc_sei_nal(
+            39,
+            &[(137, &big_dummy_sei), (4, cea608_payload), (4, hdr10_plus_payload)],
+        );
+        let suffix_hdr10p = build_hevc_sei_nal(40, &[(4, hdr10_plus_payload)]);
+        let prefix_captions_only = build_hevc_sei_nal(39, &[(4, cea608_payload)]);
+
+        // 4-byte length-prefixed MP4/MKV packets.
+        let pkt_prefix = wrap_length_prefixed(4, &[&prefix_hdr10p, idr_nal]);
+        assert!(hevc_packet_has_hdr10_plus_sei(&pkt_prefix, Some(4)));
+
+        let pkt_suffix = wrap_length_prefixed(4, &[idr_nal, &suffix_hdr10p]);
+        assert!(hevc_packet_has_hdr10_plus_sei(&pkt_suffix, Some(4)));
+
+        let pkt_no_hdr10p = wrap_length_prefixed(4, &[&prefix_captions_only, idr_nal]);
+        assert!(!hevc_packet_has_hdr10_plus_sei(&pkt_no_hdr10p, Some(4)));
+
+        // Annex-B start-code framed packets (both explicit None and fallback from Some(4)).
+        let pkt_annexb = wrap_annexb(&[0x00, 0x00, 0x00, 0x01], &[&prefix_hdr10p, idr_nal]);
+        assert!(hevc_packet_has_hdr10_plus_sei(&pkt_annexb, None));
+        assert!(hevc_packet_has_hdr10_plus_sei(&pkt_annexb, Some(4)));
+
+        let pkt_annexb_none = wrap_annexb(&[0x00, 0x00, 0x01], &[&prefix_captions_only, idr_nal]);
+        assert!(!hevc_packet_has_hdr10_plus_sei(&pkt_annexb_none, None));
+
+        // Malformed / truncated packets safely return false.
+        assert!(!hevc_packet_has_hdr10_plus_sei(&[], Some(4)));
+        assert!(!hevc_packet_has_hdr10_plus_sei(&[0x00, 0x00, 0x00, 0x99, 39 << 1, 0x01], Some(4)));
+        assert!(!hevc_sei_nal_has_hdr10_plus(&[0x04, 0x50, 0xB5, 0x00, 0x3C]));
     }
 }

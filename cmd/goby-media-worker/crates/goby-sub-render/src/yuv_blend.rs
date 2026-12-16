@@ -163,6 +163,21 @@ pub fn rgb_to_yuv_bt709(r: i32, g: i32, b: i32) -> (u8, u8, u8) {
     (y, u, v)
 }
 
+/// Exact division by 255 for `v <= 65534` (covers all 8-bit alpha products and
+/// 8-bit rounded blends) using shift-add math with zero integer division.
+#[inline]
+fn div255_u16_range(v: u32) -> u32 {
+    (v + 1 + (v >> 8)) >> 8
+}
+
+/// Exact division by 255 for `v <= 16_711_679` (covers both 8-bit and 10-bit
+/// rounded blends where `v <= 1023 * 255 + 127 = 260_992`) with zero division.
+#[inline]
+fn div255_exact(v: u32) -> u32 {
+    let t = v + 1;
+    (t + ((t + (t >> 8)) >> 8)) >> 8
+}
+
 /// Straight-alpha blends `src` over `dst` with 8-bit opacity `a` (`0..=255`).
 #[inline]
 pub fn blend_sample(dst: u32, src: u32, a: u8) -> u32 {
@@ -170,7 +185,7 @@ pub fn blend_sample(dst: u32, src: u32, a: u8) -> u32 {
         src
     } else {
         let a32 = a as u32;
-        (src * a32 + dst * (255 - a32) + 127) / 255
+        div255_exact(src * a32 + dst * (255 - a32) + 127)
     }
 }
 
@@ -269,7 +284,7 @@ pub fn blend_mono_rects(planes: &mut YuvFramePlanes<'_>, rects: &[AssGlyphRect<'
                 if cov == 0 {
                     continue;
                 }
-                let a = ((cov * inv_a + 127) / 255) as u8;
+                let a = div255_u16_range(cov * inv_a + 127) as u8;
                 if a == 0 {
                     continue;
                 }
@@ -534,5 +549,79 @@ mod tests {
         let y_sample = u16::from_le_bytes([y_p010[0], y_p010[1]]);
         assert_eq!(y_sample & 0x3F, 0, "P010LE low 6 padding bits must be zero");
         assert!(y_sample > 0);
+    }
+
+    #[test]
+    fn fast_div255_and_blend_sample_are_bit_identical_to_exact_division() {
+        // Exhaustively verify 8-bit shift-add helper for all v in 0..=65534.
+        for v in 0u32..=65_534 {
+            assert_eq!(
+                div255_u16_range(v),
+                v / 255,
+                "div255_u16_range mismatch at v={}",
+                v
+            );
+        }
+
+        // Exhaustively verify all 0..=255 x 0..=255 coverage*alpha products.
+        for cov in 0u32..=255 {
+            for inv_a in 0u32..=255 {
+                let got = div255_u16_range(cov * inv_a + 127);
+                let want = (cov * inv_a + 127) / 255;
+                assert_eq!(got, want, "alpha product mismatch for cov={}, inv_a={}", cov, inv_a);
+            }
+        }
+
+        // Exhaustively verify 10-bit shift-add helper for all v in 0..=262_143
+        // (strictly covers max 10-bit blend numerator 1023 * 255 + 127 = 260_992).
+        for v in 0u32..=262_143 {
+            assert_eq!(
+                div255_exact(v),
+                v / 255,
+                "div255_exact mismatch at v={}",
+                v
+            );
+        }
+
+        // Verify blend_sample directly across all 0..=255 x 0..=255 sample pairs
+        // and representative alphas, plus 10-bit boundary pairs across all alphas 0..=255.
+        for a in [0u8, 1, 2, 63, 127, 128, 191, 254, 255] {
+            let a32 = a as u32;
+            for dst in 0u32..=255 {
+                for src in 0u32..=255 {
+                    let want = if a == 255 {
+                        src
+                    } else {
+                        (src * a32 + dst * (255 - a32) + 127) / 255
+                    };
+                    assert_eq!(
+                        blend_sample(dst, src, a),
+                        want,
+                        "8-bit blend_sample mismatch at dst={}, src={}, a={}",
+                        dst,
+                        src,
+                        a
+                    );
+                }
+            }
+        }
+        for &(dst, src) in &[(0u32, 1020u32), (1023, 0), (512, 1020), (1023, 1020), (64, 940)] {
+            for a in 0u8..=255 {
+                let a32 = a as u32;
+                let want = if a == 255 {
+                    src
+                } else {
+                    (src * a32 + dst * (255 - a32) + 127) / 255
+                };
+                assert_eq!(
+                    blend_sample(dst, src, a),
+                    want,
+                    "10-bit blend_sample mismatch at dst={}, src={}, a={}",
+                    dst,
+                    src,
+                    a
+                );
+            }
+        }
     }
 }
