@@ -143,6 +143,57 @@ struct AVBufferRef *goby_pl_vaapi_create_output_frames(
 );
 
 /*
+ * Allocates a QSV AVHWFramesContext output surface pool (`AV_PIX_FMT_QSV`,
+ * `sw_format` = `NV12` or `P010LE`, `initial_pool_size = pool_size`) derived
+ * from an underlying VA-API frames pool on `vaapi_dev_ref`, and probes
+ * zero-copy `av_hwframe_map` to `AV_PIX_FMT_VAAPI`.
+ * Returns a newly allocated AVBufferRef owned by the caller, or NULL on error.
+ */
+struct AVBufferRef *goby_pl_qsv_create_output_frames(
+    struct AVBufferRef *vaapi_dev_ref,
+    struct AVBufferRef *qsv_dev_ref,
+    int sw_pix_fmt,
+    int width,
+    int height,
+    int pool_size
+);
+
+/*
+ * Zero-copy maps an `AV_PIX_FMT_QSV` frame into `va_out` (`AV_PIX_FMT_VAAPI`)
+ * via `av_hwframe_map`. Attempts direct reverse mapping first (for QSV pools
+ * derived from VA-API), then falls back to deriving and caching a VA-API
+ * `AVHWFramesContext` on `vaapi_dev_ref` for native QSV decoder pools.
+ * Returns 0 on success or a negative error code on failure.
+ */
+int goby_pl_qsv_map_to_vaapi(
+    struct AVFrame *va_out,
+    const struct AVFrame *qsv_frame,
+    int writable,
+    struct AVBufferRef *vaapi_dev_ref,
+    struct AVBufferRef **cached_va_frames,
+    uint64_t *cached_qsv_frames_key
+);
+
+/*
+ * Transfers an `AV_PIX_FMT_QSV` frame to a software `AVFrame` (with props) as
+ * an automatic fallback when zero-copy VA-API mapping is unavailable.
+ */
+int goby_pl_qsv_transfer_to_sw(
+    struct AVFrame *sw_out,
+    const struct AVFrame *qsv_frame
+);
+
+/*
+ * Copies color metadata (primaries, trc, colorspace, range) from `src` to `dst`
+ * and optionally strips HDR side data on `dst`.
+ */
+void goby_pl_copy_color_props(
+    struct AVFrame *dst,
+    const struct AVFrame *src,
+    int strip_hdr
+);
+
+/*
  * Allocates a CUDA AVHWFramesContext output surface pool (`AV_PIX_FMT_CUDA`,
  * `sw_format` = `NV12` or `P010LE`, `initial_pool_size = pool_size`) for NVENC.
  * Returns a newly allocated AVBufferRef owned by the caller, or NULL on error.
@@ -153,6 +204,25 @@ struct AVBufferRef *goby_pl_cuda_create_output_frames(
     int width,
     int height,
     int pool_size
+);
+
+/*
+ * Extracts `hw_frames_ctx->data` from an `AV_PIX_FMT_CUDA` AVFrame for bounded
+ * LRU caching of derived Vulkan frames contexts. Returns 0 on success.
+ */
+int goby_pl_cuda_frame_pool_key(
+    const struct AVFrame *cuda_frame,
+    uint64_t *out_frames_data
+);
+
+/*
+ * Derives a Vulkan `AVHWFramesContext` from a CUDA `AVHWFramesContext` on
+ * `vk_dev_ref` for zero-copy CUDA <-> Vulkan `av_hwframe_map` interop.
+ * Returns a newly owned AVBufferRef or NULL if derivation is unsupported.
+ */
+struct AVBufferRef *goby_pl_cuda_derive_vulkan_frames(
+    struct AVBufferRef *vk_dev_ref,
+    struct AVBufferRef *cuda_frames_ref
 );
 
 /*
@@ -194,6 +264,10 @@ struct goby_pl_render_io {
     int dst_vaapi_num_planes;
     pl_tex *sw_src_tex;
     pl_tex *sw_dst_tex;
+    struct AVFrame *scratch_src_frame;
+    struct AVFrame *scratch_dst_frame;
+    struct AVBufferRef *cuda_src_vk_frames;
+    struct AVBufferRef *cuda_dst_vk_frames;
     int cuda_src_vk_failed;
     int cuda_dst_vk_failed;
     int try_dovi_drm_prime;

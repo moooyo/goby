@@ -96,6 +96,53 @@ impl OutputSurfacePool {
         Ok(pool)
     }
 
+    /// Allocates an Intel QSV `AVHWFramesContext` output pool (`NV12` or
+    /// `P010LE`) derived from a VA-API frames pool on `vaapi_dev_ref` so
+    /// `libplacebo` can render zero-copy into the underlying `VASurfaceID`s
+    /// and hand `AV_PIX_FMT_QSV` frames directly to `h264_qsv`/`hevc_qsv`/`av1_qsv`.
+    pub fn new_qsv(
+        vaapi_dev_ref: &AvBufferRef,
+        qsv_dev_ref: &AvBufferRef,
+        sw_format: av_ffi::AVPixelFormat,
+        width: i32,
+        height: i32,
+        pool_size: usize,
+    ) -> Result<Self, String> {
+        if width <= 0 || height <= 0 {
+            return Err(format!(
+                "invalid QSV output pool dimensions {}x{}",
+                width, height
+            ));
+        }
+        validate_output_pool_sw_format(OutputPoolKind::Qsv, sw_format)?;
+        let capacity = pool_size.max(4);
+        let raw = unsafe {
+            ffi::goby_pl_qsv_create_output_frames(
+                vaapi_dev_ref.as_ptr().cast::<ffi::AVBufferRef>(),
+                qsv_dev_ref.as_ptr().cast::<ffi::AVBufferRef>(),
+                sw_format as c_int,
+                width,
+                height,
+                capacity as c_int,
+            )
+        };
+        let frames_ctx = AvBufferRef::from_raw(raw.cast::<av_ffi::AVBufferRef>()).ok_or_else(
+            || {
+                format!(
+                    "goby_pl_qsv_create_output_frames failed for {}x{} sw_fmt={}",
+                    width, height, sw_format as i32
+                )
+            },
+        )?;
+        let pool = Self {
+            key: OutputPoolKey::qsv(sw_format, width, height),
+            capacity,
+            hw_frames_ctx: Some(frames_ctx),
+        };
+        pool.verify_frames_ctx()?;
+        Ok(pool)
+    }
+
     /// Allocates a CUDA `AVHWFramesContext` output pool (`NV12` or `P010LE`)
     /// owned by CUDA for NVENC encoding via zero-copy Vulkan interop.
     pub fn new_cuda(

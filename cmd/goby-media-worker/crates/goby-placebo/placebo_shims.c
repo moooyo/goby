@@ -117,13 +117,23 @@ void goby_pl_tex_poll_planes(pl_gpu gpu, const pl_tex *planes, int num_planes) {
     }
     if (planes && num_planes > 0) {
         int limit = (num_planes > 4) ? 4 : num_planes;
+        int polled_any = 0;
         for (int p = 0; p < limit; p++) {
-            if (planes[p] && pl_tex_poll(gpu, planes[p], UINT64_MAX)) {
+            if (!planes[p]) {
+                continue;
+            }
+            polled_any = 1;
+            /* pl_tex_poll returns false once all GPU operations on planes[p]
+             * have completed; only fall back to a full pl_gpu_finish stall if
+             * a plane still reports busy. */
+            if (pl_tex_poll(gpu, planes[p], UINT64_MAX)) {
                 pl_gpu_finish(gpu);
                 return;
             }
         }
-        return;
+        if (polled_any) {
+            return;
+        }
     }
     pl_gpu_finish(gpu);
 }
@@ -532,6 +542,7 @@ static int goby_pl_drm_format_info(
 
 static int goby_pl_frame_from_vaapi(
     struct pl_frame *out,
+    struct pl_dovi_metadata *dovi_buf,
     const struct AVFrame *va_frame,
     pl_tex planes[4],
     int num_planes
@@ -544,6 +555,8 @@ static int goby_pl_frame_from_vaapi(
     sw_proxy.format = (int)fc->sw_format;
     sw_proxy.hw_frames_ctx = NULL;
 
+    /* sw_proxy inherits va_frame->side_data (MDCV, CLL, HDR10+, Dolby Vision),
+     * so pl_frame_from_avframe preserves mastering/CLL/HDR10+ metadata directly. */
     memset(out, 0, sizeof(*out));
     pl_frame_from_avframe(out, &sw_proxy);
     if (out->num_planes <= 0 || num_planes != out->num_planes) {
@@ -552,6 +565,43 @@ static int goby_pl_frame_from_vaapi(
     for (int i = 0; i < num_planes; i++) {
         out->planes[i].texture = planes[i];
     }
+
+#ifdef PL_HAVE_LAV_DOLBY_VISION
+    if (dovi_buf) {
+        const AVFrameSideData *sd =
+            av_frame_get_side_data(va_frame, AV_FRAME_DATA_DOVI_METADATA);
+        if (sd && sd->data && sd->size >= sizeof(AVDOVIMetadata)) {
+            const AVDOVIMetadata *metadata = (const AVDOVIMetadata *)sd->data;
+            const AVDOVIRpuDataHeader *header = av_dovi_get_header(metadata);
+            if (header && header->disable_residual_flag) {
+                memset(dovi_buf, 0, sizeof(*dovi_buf));
+                pl_map_avdovi_metadata(dovi_buf, metadata);
+                out->repr.dovi = dovi_buf;
+                out->repr.sys = PL_COLOR_SYSTEM_DOLBYVISION;
+                out->color.primaries = PL_COLOR_PRIM_BT_2020;
+                out->color.transfer = PL_COLOR_TRC_PQ;
+                if (header->bl_signal_compatibility_id == 0) {
+                    out->repr.levels = PL_COLOR_LEVELS_FULL;
+                }
+                const AVDOVIColorMetadata *color = av_dovi_get_color(metadata);
+                if (color && color->source_max_pq > 0) {
+                    out->color.hdr.min_luma = pl_hdr_rescale(
+                        PL_HDR_PQ,
+                        PL_HDR_NITS,
+                        (float)color->source_min_pq / 4095.0f
+                    );
+                    out->color.hdr.max_luma = pl_hdr_rescale(
+                        PL_HDR_PQ,
+                        PL_HDR_NITS,
+                        (float)color->source_max_pq / 4095.0f
+                    );
+                }
+            }
+        }
+    }
+#else
+    (void)dovi_buf;
+#endif
     return 0;
 }
 #endif
@@ -738,6 +788,179 @@ cleanup:
 #endif
 }
 
+struct AVBufferRef *goby_pl_qsv_create_output_frames(
+    struct AVBufferRef *vaapi_dev_ref,
+    struct AVBufferRef *qsv_dev_ref,
+    int sw_pix_fmt,
+    int width,
+    int height,
+    int pool_size
+) {
+#if defined(GOBY_PL_HAVE_VAAPI) && GOBY_PL_HAVE_VAAPI && defined(PL_HAVE_VULKAN) && PL_HAVE_VULKAN
+    if (!vaapi_dev_ref || !qsv_dev_ref || width <= 0 || height <= 0) {
+        return NULL;
+    }
+    AVBufferRef *va_frames_ref = goby_pl_vaapi_create_output_frames(
+        vaapi_dev_ref, sw_pix_fmt, width, height, pool_size
+    );
+    if (!va_frames_ref) {
+        return NULL;
+    }
+    AVBufferRef *qsv_frames_ref = NULL;
+    if (av_hwframe_ctx_create_derived(
+            &qsv_frames_ref,
+            AV_PIX_FMT_QSV,
+            qsv_dev_ref,
+            va_frames_ref,
+            0) < 0 || !qsv_frames_ref) {
+        av_buffer_unref(&va_frames_ref);
+        av_buffer_unref(&qsv_frames_ref);
+        return NULL;
+    }
+    /* qsv_frames_ref retains its own reference to va_frames_ref via source_frames. */
+    av_buffer_unref(&va_frames_ref);
+
+    /* Probe one frame with av_hwframe_map(VAAPI <- QSV) up front so any driver
+     * lacking QSV<->VA-API reverse mapping fails pool creation cleanly and lets
+     * the caller fall back to CpuVideoPipeline before encoding begins. */
+    AVFrame *probe_qsv = av_frame_alloc();
+    AVFrame *probe_va = av_frame_alloc();
+    int map_ok = 0;
+    if (probe_qsv && probe_va) {
+        if (av_hwframe_get_buffer(qsv_frames_ref, probe_qsv, 0) >= 0) {
+            probe_va->format = AV_PIX_FMT_VAAPI;
+            if (av_hwframe_map(probe_va, probe_qsv, AV_HWFRAME_MAP_WRITE) == 0) {
+                map_ok = 1;
+            }
+        }
+    }
+    av_frame_free(&probe_va);
+    av_frame_free(&probe_qsv);
+    if (!map_ok) {
+        av_buffer_unref(&qsv_frames_ref);
+        return NULL;
+    }
+    return qsv_frames_ref;
+#else
+    (void)vaapi_dev_ref;
+    (void)qsv_dev_ref;
+    (void)sw_pix_fmt;
+    (void)width;
+    (void)height;
+    (void)pool_size;
+    return NULL;
+#endif
+}
+
+int goby_pl_qsv_map_to_vaapi(
+    struct AVFrame *va_out,
+    const struct AVFrame *qsv_frame,
+    int writable,
+    struct AVBufferRef *vaapi_dev_ref,
+    struct AVBufferRef **cached_va_frames,
+    uint64_t *cached_qsv_frames_key
+) {
+#if defined(GOBY_PL_HAVE_VAAPI) && GOBY_PL_HAVE_VAAPI && defined(PL_HAVE_VULKAN) && PL_HAVE_VULKAN
+    if (!va_out || !qsv_frame ||
+        qsv_frame->format != AV_PIX_FMT_QSV ||
+        !qsv_frame->hw_frames_ctx ||
+        !qsv_frame->hw_frames_ctx->data) {
+        return -1;
+    }
+    av_frame_unref(va_out);
+    int flags = writable ? AV_HWFRAME_MAP_WRITE : AV_HWFRAME_MAP_READ;
+
+    /* Fast path: QSV frame belongs to a pool derived from VA-API (e.g. our QSV
+     * output pool); av_hwframe_map unwraps directly to the underlying VASurfaceID. */
+    va_out->format = AV_PIX_FMT_VAAPI;
+    if (av_hwframe_map(va_out, qsv_frame, flags) == 0) {
+        if (!writable && av_frame_copy_props(va_out, qsv_frame) < 0) {
+            av_frame_unref(va_out);
+            return -2;
+        }
+        return 0;
+    }
+    av_frame_unref(va_out);
+
+    /* Derived path: native QSV decoder pool without source_frames; derive and
+     * cache a VA-API AVHWFramesContext on vaapi_dev_ref once per pool. */
+    if (vaapi_dev_ref && cached_va_frames && cached_qsv_frames_key) {
+        uint64_t key = (uint64_t)(uintptr_t)qsv_frame->hw_frames_ctx->data;
+        if (!*cached_va_frames || *cached_qsv_frames_key != key) {
+            av_buffer_unref(cached_va_frames);
+            *cached_qsv_frames_key = 0;
+            AVBufferRef *derived = NULL;
+            if (av_hwframe_ctx_create_derived(
+                    &derived,
+                    AV_PIX_FMT_VAAPI,
+                    vaapi_dev_ref,
+                    qsv_frame->hw_frames_ctx,
+                    0) == 0 && derived) {
+                *cached_va_frames = derived;
+                *cached_qsv_frames_key = key;
+            } else {
+                av_buffer_unref(&derived);
+            }
+        }
+        if (*cached_va_frames) {
+            va_out->format = AV_PIX_FMT_VAAPI;
+            va_out->hw_frames_ctx = av_buffer_ref(*cached_va_frames);
+            if (va_out->hw_frames_ctx &&
+                av_hwframe_map(va_out, qsv_frame, flags) == 0) {
+                if (!writable && av_frame_copy_props(va_out, qsv_frame) < 0) {
+                    av_frame_unref(va_out);
+                    return -2;
+                }
+                return 0;
+            }
+            av_frame_unref(va_out);
+        }
+    }
+    return -3;
+#else
+    (void)va_out;
+    (void)qsv_frame;
+    (void)writable;
+    (void)vaapi_dev_ref;
+    (void)cached_va_frames;
+    (void)cached_qsv_frames_key;
+    return -1;
+#endif
+}
+
+int goby_pl_qsv_transfer_to_sw(
+    struct AVFrame *sw_out,
+    const struct AVFrame *qsv_frame
+) {
+    if (!sw_out || !qsv_frame) {
+        return -1;
+    }
+    av_frame_unref(sw_out);
+    if (av_hwframe_transfer_data(sw_out, qsv_frame, 0) < 0 ||
+        av_frame_copy_props(sw_out, qsv_frame) < 0) {
+        av_frame_unref(sw_out);
+        return -2;
+    }
+    return 0;
+}
+
+void goby_pl_copy_color_props(
+    struct AVFrame *dst,
+    const struct AVFrame *src,
+    int strip_hdr
+) {
+    if (!dst || !src) {
+        return;
+    }
+    if (strip_hdr) {
+        goby_pl_strip_hdr_side_data(dst);
+    }
+    dst->color_primaries = src->color_primaries;
+    dst->color_trc = src->color_trc;
+    dst->colorspace = src->colorspace;
+    dst->color_range = src->color_range;
+}
+
 struct AVBufferRef *goby_pl_cuda_create_output_frames(
     struct AVBufferRef *cuda_dev_ref,
     int sw_pix_fmt,
@@ -763,6 +986,51 @@ struct AVBufferRef *goby_pl_cuda_create_output_frames(
         return NULL;
     }
     return frames_ref;
+}
+
+int goby_pl_cuda_frame_pool_key(
+    const struct AVFrame *cuda_frame,
+    uint64_t *out_frames_data
+) {
+    if (out_frames_data) {
+        *out_frames_data = 0;
+    }
+    if (!cuda_frame ||
+        cuda_frame->format != AV_PIX_FMT_CUDA ||
+        !cuda_frame->hw_frames_ctx ||
+        !cuda_frame->hw_frames_ctx->data) {
+        return -1;
+    }
+    if (out_frames_data) {
+        *out_frames_data = (uint64_t)(uintptr_t)cuda_frame->hw_frames_ctx->data;
+    }
+    return 0;
+}
+
+struct AVBufferRef *goby_pl_cuda_derive_vulkan_frames(
+    struct AVBufferRef *vk_dev_ref,
+    struct AVBufferRef *cuda_frames_ref
+) {
+#if defined(PL_HAVE_VULKAN) && PL_HAVE_VULKAN
+    if (!vk_dev_ref || !cuda_frames_ref || !cuda_frames_ref->data) {
+        return NULL;
+    }
+    AVBufferRef *vk_frames_ref = NULL;
+    if (av_hwframe_ctx_create_derived(
+            &vk_frames_ref,
+            AV_PIX_FMT_VULKAN,
+            vk_dev_ref,
+            cuda_frames_ref,
+            0) < 0 || !vk_frames_ref) {
+        av_buffer_unref(&vk_frames_ref);
+        return NULL;
+    }
+    return vk_frames_ref;
+#else
+    (void)vk_dev_ref;
+    (void)cuda_frames_ref;
+    return NULL;
+#endif
 }
 
 #if defined(PL_HAVE_VULKAN) && PL_HAVE_VULKAN
@@ -961,6 +1229,7 @@ int goby_pl_render_frame(
     pl_tex dst_tex[4] = {0};
     struct pl_frame src_frame = {0};
     struct pl_frame dst_frame = {0};
+    struct pl_dovi_metadata src_dovi = {0};
     struct pl_overlay_part *heap_parts[2] = {NULL, NULL};
     bool src_mapped = false;
     bool dst_mapped = false;
@@ -971,6 +1240,8 @@ int goby_pl_render_frame(
     bool dst_is_vulkan = (dst->format == AV_PIX_FMT_VULKAN);
     bool src_is_vaapi = (src->format == AV_PIX_FMT_VAAPI);
     bool dst_cuda_sw_upload = false;
+    bool cuda_src_borrowed = false;
+    bool cuda_dst_borrowed = false;
     AVFrame *drm_src = NULL;
     AVFrame *cuda_mapped_src = NULL;
     AVFrame *cuda_mapped_dst = NULL;
@@ -982,10 +1253,12 @@ int goby_pl_render_frame(
             rc = -2;
             goto cleanup;
         }
-        int try_dovi = (io != NULL)
-            ? (io->try_dovi_drm_prime != 0)
-            : (av_frame_get_side_data(src, AV_FRAME_DATA_DOVI_METADATA) != NULL);
-        if (try_dovi) {
+        /* Prefer cached PlTexPool VA-API planes (including Dolby Vision frames,
+         * which now map AV_FRAME_DATA_DOVI_METADATA directly into src_dovi).
+         * Only attempt legacy DRM_PRIME mapping if explicitly requested with no
+         * cached planes provided. */
+        int try_dovi = (io != NULL) ? (io->try_dovi_drm_prime != 0) : 0;
+        if (try_dovi && (!io || io->src_vaapi_num_planes <= 0)) {
             drm_src = av_frame_alloc();
             if (drm_src) {
                 drm_src->format = AV_PIX_FMT_DRM_PRIME;
@@ -1015,7 +1288,8 @@ int goby_pl_render_frame(
                     src_tex[i] = io->src_vaapi_planes[i];
                 }
                 src_borrowed = true;
-                if (goby_pl_frame_from_vaapi(&src_frame, src, src_tex, io->src_vaapi_num_planes) != 0) {
+                if (goby_pl_frame_from_vaapi(
+                        &src_frame, &src_dovi, src, src_tex, io->src_vaapi_num_planes) != 0) {
                     rc = -2;
                     goto cleanup;
                 }
@@ -1025,7 +1299,8 @@ int goby_pl_render_frame(
             } else {
                 int src_num_planes = 0;
                 if (goby_pl_vaapi_export_import_tex(gpu, src, 0, src_tex, &src_num_planes) != 0 ||
-                    goby_pl_frame_from_vaapi(&src_frame, src, src_tex, src_num_planes) != 0) {
+                    goby_pl_frame_from_vaapi(
+                        &src_frame, &src_dovi, src, src_tex, src_num_planes) != 0) {
                     rc = -2;
                     goto cleanup;
                 }
@@ -1033,17 +1308,27 @@ int goby_pl_render_frame(
         }
 #else
         (void)allow_vaapi;
+        (void)src_dovi;
         rc = -2;
         goto cleanup;
 #endif
     } else if (src->format == AV_PIX_FMT_CUDA) {
-        cuda_mapped_src = av_frame_alloc();
-        if (!cuda_mapped_src) {
-            rc = -2;
-            goto cleanup;
+        if (io && io->scratch_src_frame) {
+            cuda_mapped_src = io->scratch_src_frame;
+            cuda_src_borrowed = true;
+            av_frame_unref(cuda_mapped_src);
+        } else {
+            cuda_mapped_src = av_frame_alloc();
+            if (!cuda_mapped_src) {
+                rc = -2;
+                goto cleanup;
+            }
         }
         if (!io || !io->cuda_src_vk_failed) {
             cuda_mapped_src->format = AV_PIX_FMT_VULKAN;
+            if (io && io->cuda_src_vk_frames) {
+                cuda_mapped_src->hw_frames_ctx = av_buffer_ref(io->cuda_src_vk_frames);
+            }
             if (av_hwframe_map(cuda_mapped_src, src, AV_HWFRAME_MAP_READ) == 0 &&
                 av_frame_copy_props(cuda_mapped_src, src) >= 0) {
                 struct pl_avframe_params map_src = {
@@ -1126,14 +1411,16 @@ int goby_pl_render_frame(
                 dst_tex[i] = io->dst_vaapi_planes[i];
             }
             dst_borrowed = true;
-            if (goby_pl_frame_from_vaapi(&dst_frame, dst, dst_tex, io->dst_vaapi_num_planes) != 0) {
+            if (goby_pl_frame_from_vaapi(
+                    &dst_frame, NULL, dst, dst_tex, io->dst_vaapi_num_planes) != 0) {
                 rc = -3;
                 goto cleanup;
             }
         } else {
             int dst_num_planes = 0;
             if (goby_pl_vaapi_export_import_tex(gpu, dst, 1, dst_tex, &dst_num_planes) != 0 ||
-                goby_pl_frame_from_vaapi(&dst_frame, dst, dst_tex, dst_num_planes) != 0) {
+                goby_pl_frame_from_vaapi(
+                    &dst_frame, NULL, dst, dst_tex, dst_num_planes) != 0) {
                 rc = -3;
                 goto cleanup;
             }
@@ -1145,13 +1432,22 @@ int goby_pl_render_frame(
         goto cleanup;
 #endif
     } else if (dst->format == AV_PIX_FMT_CUDA) {
-        cuda_mapped_dst = av_frame_alloc();
-        if (!cuda_mapped_dst) {
-            rc = -3;
-            goto cleanup;
+        if (io && io->scratch_dst_frame) {
+            cuda_mapped_dst = io->scratch_dst_frame;
+            cuda_dst_borrowed = true;
+            av_frame_unref(cuda_mapped_dst);
+        } else {
+            cuda_mapped_dst = av_frame_alloc();
+            if (!cuda_mapped_dst) {
+                rc = -3;
+                goto cleanup;
+            }
         }
         if (!io || !io->cuda_dst_vk_failed) {
             cuda_mapped_dst->format = AV_PIX_FMT_VULKAN;
+            if (io && io->cuda_dst_vk_frames) {
+                cuda_mapped_dst->hw_frames_ctx = av_buffer_ref(io->cuda_dst_vk_frames);
+            }
             if (av_hwframe_map(cuda_mapped_dst, dst, AV_HWFRAME_MAP_WRITE) == 0) {
                 struct pl_avframe_params map_dst = {
                     .frame = cuda_mapped_dst,
@@ -1307,10 +1603,9 @@ int goby_pl_render_frame(
 
     bool ok = pl_render_image(rr, &src_frame, &dst_frame, &render_params);
     if (ok && dst_is_vaapi) {
+        pl_gpu_flush(gpu);
         if (sync_gpu || !dst_borrowed) {
-            pl_gpu_finish(gpu);
-        } else {
-            pl_gpu_flush(gpu);
+            goby_pl_tex_poll_planes(gpu, dst_tex, dst_frame.num_planes);
         }
     }
     if (ok && dst_recreated) {
@@ -1349,10 +1644,13 @@ cleanup:
         pl_unmap_avframe(gpu, &src_frame);
     }
     if (rc == 0 && dst_is_vulkan) {
+        pl_gpu_flush(gpu);
         if (src_is_vaapi) {
-            pl_gpu_finish(gpu);
-        } else {
-            pl_gpu_flush(gpu);
+            if (!src_mapped) {
+                goby_pl_tex_poll_planes(gpu, src_tex, src_frame.num_planes);
+            } else {
+                pl_gpu_finish(gpu);
+            }
         }
     }
     if (!dst_borrowed) {
@@ -1366,10 +1664,18 @@ cleanup:
         }
     }
     if (cuda_mapped_dst) {
-        av_frame_free(&cuda_mapped_dst);
+        if (cuda_dst_borrowed) {
+            av_frame_unref(cuda_mapped_dst);
+        } else {
+            av_frame_free(&cuda_mapped_dst);
+        }
     }
     if (cuda_mapped_src) {
-        av_frame_free(&cuda_mapped_src);
+        if (cuda_src_borrowed) {
+            av_frame_unref(cuda_mapped_src);
+        } else {
+            av_frame_free(&cuda_mapped_src);
+        }
     }
     if (drm_src) {
         av_frame_free(&drm_src);

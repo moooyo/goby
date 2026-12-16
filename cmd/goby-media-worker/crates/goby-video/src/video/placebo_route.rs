@@ -20,6 +20,7 @@ pub(crate) fn is_job_eligible_for_direct_placebo(
     has_pl_ctx: bool,
     has_vaapi_device: bool,
     has_vaapi_interop: bool,
+    has_qsv_device: bool,
     has_cuda_device: bool,
     has_vulkan_device: bool,
     has_libass: bool,
@@ -37,18 +38,23 @@ pub(crate) fn is_job_eligible_for_direct_placebo(
     match OutputPoolKind::from_encode_backend(&job.encode_backend) {
         Some(OutputPoolKind::Software) => {}
         Some(OutputPoolKind::Vaapi) if has_vaapi_device && has_vaapi_interop => {}
+        Some(OutputPoolKind::Qsv) if has_qsv_device && has_vaapi_interop => {}
         Some(OutputPoolKind::Cuda) if has_cuda_device => {}
         Some(OutputPoolKind::Vulkan) if has_vulkan_device => {}
         _ => return false,
     }
     let dec_is_sw =
         job.decode_backend.is_empty() || job.decode_backend.eq_ignore_ascii_case("software");
-    let dec_is_vaapi = job.decode_backend.eq_ignore_ascii_case("vaapi") && has_vaapi_interop;
+    let dec_is_vaapi = job.decode_backend.eq_ignore_ascii_case("vaapi")
+        && (has_vaapi_device || has_qsv_device)
+        && has_vaapi_interop;
+    let dec_is_qsv =
+        job.decode_backend.eq_ignore_ascii_case("qsv") && has_qsv_device && has_vaapi_interop;
     let dec_is_cuda = (job.decode_backend.eq_ignore_ascii_case("cuda")
         || job.decode_backend.eq_ignore_ascii_case("nvdec"))
         && has_cuda_device;
     let dec_is_vulkan = job.decode_backend.eq_ignore_ascii_case("vulkan") && has_vulkan_device;
-    if !dec_is_sw && !dec_is_vaapi && !dec_is_cuda && !dec_is_vulkan {
+    if !dec_is_sw && !dec_is_vaapi && !dec_is_qsv && !dec_is_cuda && !dec_is_vulkan {
         return false;
     }
     true
@@ -60,14 +66,16 @@ pub(crate) fn is_job_eligible_for_direct_placebo(
 pub fn can_use_direct_placebo_pipeline(job: &JobStartPayload, hw: &PersistentHwState) -> bool {
     let has_vaapi_device =
         hw.hw_device_type == ffi::AV_HWDEVICE_TYPE_VAAPI && hw.hw_device_ctx.is_some();
+    let has_qsv_device = hw.output_pool_device_ref(OutputPoolKind::Qsv).is_some();
     let has_cuda_device =
         hw.hw_device_type == ffi::AV_HWDEVICE_TYPE_CUDA && hw.hw_device_ctx.is_some();
-    let has_vulkan_device = hw.vulkan_ctx.is_some() && hw.pl_vulkan_shared;
+    let has_vulkan_device = hw.supports_hybrid_vulkan_decode();
     is_job_eligible_for_direct_placebo(
         PipelineMode::from_env(),
         hw.pl_ctx.is_some(),
         has_vaapi_device,
         goby_placebo::ffi::has_vaapi(),
+        has_qsv_device,
         has_cuda_device,
         has_vulkan_device,
         goby_sub_render::has_libass(),
@@ -140,6 +148,7 @@ pub(crate) fn resolve_placebo_init_key(
 ) -> Option<OutputPoolKey> {
     let frame_fmt_ok = !decoded_hw
         || frame_fmt == (ffi::AV_PIX_FMT_VAAPI as c_int)
+        || frame_fmt == (ffi::AV_PIX_FMT_QSV as c_int)
         || frame_fmt == (ffi::AV_PIX_FMT_CUDA as c_int)
         || frame_fmt == (ffi::AV_PIX_FMT_VULKAN as c_int);
     if !frame_fmt_ok || !can_use_direct_placebo_pipeline(job, hw) {
@@ -193,6 +202,7 @@ fn encoder_name_matches_pool_kind(kind: OutputPoolKind, enc_name: &str) -> bool 
                 && !enc_name.ends_with("_vulkan")
         }
         OutputPoolKind::Vaapi => enc_name.ends_with("_vaapi"),
+        OutputPoolKind::Qsv => enc_name.ends_with("_qsv"),
         OutputPoolKind::Cuda => enc_name.ends_with("_nvenc"),
         OutputPoolKind::Vulkan => enc_name.ends_with("_vulkan"),
     }
@@ -663,6 +673,7 @@ mod tests {
             true,
             false,
             false,
+            false,
             true,
             &base_sw_job
         ));
@@ -674,11 +685,13 @@ mod tests {
             true,
             true,
             true,
+            true,
             &base_sw_job
         ));
         assert!(is_job_eligible_for_direct_placebo(
             PipelineMode::Placebo,
             true,
+            false,
             false,
             false,
             false,
@@ -697,6 +710,7 @@ mod tests {
             false,
             false,
             false,
+            false,
             &job_10bit
         ));
 
@@ -704,6 +718,7 @@ mod tests {
         job_12bit.target_bit_depth = 12;
         assert!(!is_job_eligible_for_direct_placebo(
             PipelineMode::Placebo,
+            true,
             true,
             true,
             true,
@@ -723,6 +738,7 @@ mod tests {
             false,
             false,
             false,
+            false,
             &interlaced
         ));
 
@@ -730,6 +746,7 @@ mod tests {
         text_sub.burn_subtitle_path = "/tmp/ep01.ass".to_string();
         assert!(is_job_eligible_for_direct_placebo(
             PipelineMode::Placebo,
+            true,
             true,
             true,
             true,
@@ -745,6 +762,7 @@ mod tests {
             true,
             true,
             true,
+            true,
             false,
             &text_sub
         ));
@@ -753,6 +771,7 @@ mod tests {
         bmp_sub.burn_subtitle_codec = "pgs".to_string();
         assert!(is_job_eligible_for_direct_placebo(
             PipelineMode::Placebo,
+            true,
             true,
             true,
             true,
@@ -778,8 +797,53 @@ mod tests {
             true,
             false,
             false,
+            false,
             true,
             &vaapi_job
+        ));
+        assert!(!is_job_eligible_for_direct_placebo(
+            PipelineMode::Placebo,
+            true,
+            false,
+            true,
+            false,
+            false,
+            false,
+            true,
+            &vaapi_job
+        ));
+        assert!(!is_job_eligible_for_direct_placebo(
+            PipelineMode::Placebo,
+            true,
+            true,
+            false,
+            false,
+            false,
+            false,
+            true,
+            &vaapi_job
+        ));
+
+        // Intel QSV via vaapi_parent_ctx requires both QSV device (with vaapi_parent) and VA-API interop.
+        let qsv_job = JobStartPayload {
+            video_codec: "hevc".to_string(),
+            decode_backend: "qsv".to_string(),
+            encode_backend: "qsv".to_string(),
+            target_width: 1920,
+            target_height: 1080,
+            target_bit_depth: 10,
+            ..Default::default()
+        };
+        assert!(is_job_eligible_for_direct_placebo(
+            PipelineMode::Placebo,
+            true,
+            false,
+            true,
+            true,
+            false,
+            false,
+            true,
+            &qsv_job
         ));
         assert!(!is_job_eligible_for_direct_placebo(
             PipelineMode::Placebo,
@@ -788,18 +852,20 @@ mod tests {
             true,
             false,
             false,
+            false,
             true,
-            &vaapi_job
+            &qsv_job
         ));
         assert!(!is_job_eligible_for_direct_placebo(
             PipelineMode::Placebo,
             true,
+            false,
+            false,
             true,
             false,
             false,
-            false,
             true,
-            &vaapi_job
+            &qsv_job
         ));
 
         let mut cuda_job = base_sw_job.clone();
@@ -808,6 +874,7 @@ mod tests {
         assert!(is_job_eligible_for_direct_placebo(
             PipelineMode::Placebo,
             true,
+            false,
             false,
             false,
             true,
@@ -820,6 +887,7 @@ mod tests {
             true,
             true,
             true,
+            false,
             false,
             false,
             true,
@@ -835,6 +903,7 @@ mod tests {
             false,
             false,
             false,
+            false,
             true,
             true,
             &vk_job
@@ -845,9 +914,67 @@ mod tests {
             true,
             true,
             true,
+            true,
             false,
             true,
             &vk_job
+        ));
+
+        // Hybrid Vulkan Video decode paired with VA-API, NVENC, or QSV encode.
+        let mut hybrid_vk_vaapi = base_sw_job.clone();
+        hybrid_vk_vaapi.decode_backend = "vulkan".to_string();
+        hybrid_vk_vaapi.encode_backend = "vaapi".to_string();
+        assert!(is_job_eligible_for_direct_placebo(
+            PipelineMode::Placebo,
+            true,
+            true,
+            true,
+            false,
+            false,
+            true,
+            true,
+            &hybrid_vk_vaapi
+        ));
+        assert!(!is_job_eligible_for_direct_placebo(
+            PipelineMode::Placebo,
+            true,
+            true,
+            true,
+            false,
+            false,
+            false,
+            true,
+            &hybrid_vk_vaapi
+        ));
+
+        let mut hybrid_vk_nvenc = base_sw_job.clone();
+        hybrid_vk_nvenc.decode_backend = "vulkan".to_string();
+        hybrid_vk_nvenc.encode_backend = "nvenc".to_string();
+        assert!(is_job_eligible_for_direct_placebo(
+            PipelineMode::Placebo,
+            true,
+            false,
+            false,
+            false,
+            true,
+            true,
+            true,
+            &hybrid_vk_nvenc
+        ));
+
+        let mut hybrid_vk_qsv = base_sw_job.clone();
+        hybrid_vk_qsv.decode_backend = "vulkan".to_string();
+        hybrid_vk_qsv.encode_backend = "qsv".to_string();
+        assert!(is_job_eligible_for_direct_placebo(
+            PipelineMode::Placebo,
+            true,
+            false,
+            true,
+            true,
+            false,
+            true,
+            true,
+            &hybrid_vk_qsv
         ));
     }
 
@@ -970,7 +1097,42 @@ mod tests {
         sw_with_hw_enc.enc_name = "h264_nvenc";
         assert!(verify_placebo_route_snapshot(&sw_with_hw_enc).is_err());
 
-        assert!(resolve_placebo_output_key("qsv", ffi::AV_PIX_FMT_NV12, 1280, 720).is_err());
+        let qsv_key = resolve_placebo_output_key("qsv", ffi::AV_PIX_FMT_NV12, 1280, 720)
+            .expect("resolve qsv output key");
+        assert_eq!(qsv_key.kind, OutputPoolKind::Qsv);
+        assert_eq!(qsv_key.encoder_pix_fmt(), ffi::AV_PIX_FMT_QSV);
+        let qsv_valid = PlaceboRouteSnapshot {
+            output_key: qsv_key,
+            hw_device_type: ffi::AV_HWDEVICE_TYPE_QSV,
+            hw_device_addr: Some(0x6000),
+            pool_frames_addr: Some(0x6100),
+            enc_name: "h264_qsv",
+            enc_width: 1280,
+            enc_height: 720,
+            enc_pix_fmt: ffi::AV_PIX_FMT_QSV,
+            enc_device_addr: Some(0x6000),
+            enc_frames: Some(FramesCtxSnapshot {
+                format: ffi::AV_PIX_FMT_QSV,
+                sw_format: ffi::AV_PIX_FMT_NV12,
+                width: 1280,
+                height: 720,
+                device_type: ffi::AV_HWDEVICE_TYPE_QSV,
+                frames_data_addr: 0x6100,
+                device_data_addr: Some(0x6000),
+            }),
+        };
+        assert!(verify_placebo_route_snapshot(&qsv_valid).is_ok());
+
+        let mut qsv_wrong_enc = qsv_valid;
+        qsv_wrong_enc.enc_name = "h264_vaapi";
+        assert!(verify_placebo_route_snapshot(&qsv_wrong_enc).is_err());
+
+        let mut qsv_wrong_pixfmt = qsv_valid;
+        qsv_wrong_pixfmt.enc_pix_fmt = ffi::AV_PIX_FMT_VAAPI;
+        assert!(verify_placebo_route_snapshot(&qsv_wrong_pixfmt).is_err());
+
+        assert!(resolve_placebo_output_key("videotoolbox", ffi::AV_PIX_FMT_NV12, 1280, 720).is_err());
+        assert!(resolve_placebo_output_key("qsv", ffi::AV_PIX_FMT_YUV420P, 1280, 720).is_err());
         assert!(resolve_placebo_output_key("cuda", ffi::AV_PIX_FMT_YUV420P, 1280, 720).is_err());
         assert!(resolve_placebo_output_key("software", ffi::AV_PIX_FMT_CUDA, 1280, 720).is_err());
 
@@ -1040,6 +1202,7 @@ mod tests {
             true,
             true,
             true,
+            false,
             false,
             false,
             true,

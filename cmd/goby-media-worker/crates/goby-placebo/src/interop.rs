@@ -1,10 +1,28 @@
 use std::ffi::c_int;
 use std::ptr;
 
+use goby_libav::AvBufferRef;
+
 use crate::config::RenderRequest;
 use crate::device::PlGpuContext;
 use crate::ffi;
 use crate::overlay::{GpuBitmapOverlayCache, GpuMonoOverlayCache};
+
+/// Registers the warm VA-API parent device (`vaapi_parent_ctx`) on `ctx`'s
+/// texture pool so Intel QSV decode frames can derive a cached VA-API
+/// `AVHWFramesContext` for zero-copy `libplacebo` DMA-BUF import.
+pub fn set_qsv_vaapi_parent_device(ctx: &PlGpuContext, vaapi_dev: Option<AvBufferRef>) {
+    ctx.tex_pool()
+        .borrow_mut()
+        .set_qsv_vaapi_parent_dev(vaapi_dev);
+}
+
+/// Registers the shared `AV_HWDEVICE_TYPE_VULKAN` device on `ctx`'s texture
+/// pool so CUDA `AVHWFramesContext`s can derive and cache Vulkan frames
+/// contexts for zero-copy CUDA <-> Vulkan `av_hwframe_map` interop.
+pub fn set_shared_vulkan_device(ctx: &PlGpuContext, vk_dev: Option<AvBufferRef>) {
+    ctx.tex_pool().borrow_mut().set_shared_vk_dev(vk_dev);
+}
 
 /// Strips HDR10 / HDR10+ / Dolby Vision side data from a tone-mapped SDR
 /// output `AVFrame`, replacing FFmpeg's 5-node `HDR_SIDEDATA_STRIP` filter chain.
@@ -69,9 +87,10 @@ pub unsafe fn render_frame_with_overlays_ex(
         return Err("render_frame_with_overlays_ex received null AVFrame pointer".to_string());
     }
     let vaapi_fmt = goby_libav::ffi::AV_PIX_FMT_VAAPI as c_int;
-    let src_is_vaapi = (*src).format == vaapi_fmt;
-    let dst_is_vaapi = (*dst).format == vaapi_fmt;
-    let allow_vaapi = i32::from(src_is_vaapi || dst_is_vaapi);
+    let qsv_fmt = goby_libav::ffi::AV_PIX_FMT_QSV as c_int;
+    let cuda_fmt = goby_libav::ffi::AV_PIX_FMT_CUDA as c_int;
+    let src_is_qsv = (*src).format == qsv_fmt;
+    let dst_is_qsv = (*dst).format == qsv_fmt;
     let gpu = ctx.gpu();
     let src_c = src.cast::<ffi::AVFrame>();
     let dst_c = dst.cast::<ffi::AVFrame>();
@@ -99,37 +118,99 @@ pub unsafe fn render_frame_with_overlays_ex(
 
     let mut pool = ctx.tex_pool().borrow_mut();
 
-    let src_has_dovi = src_is_vaapi
-        && !goby_libav::ffi::av_frame_get_side_data(
-            src,
-            goby_libav::ffi::AV_FRAME_DATA_DOVI_METADATA,
-        )
-        .is_null();
+    // Map QSV frames into their underlying VA-API surfaces via av_hwframe_map
+    // so they share the exact same PlTexPool DMA-BUF cache as native VA-API.
+    let eff_src_c = if src_is_qsv {
+        match pool.map_qsv_src_to_vaapi(src_c) {
+            Ok(mapped) => mapped,
+            Err(rc) => {
+                pool.unref_qsv_scratch();
+                return Err(format!(
+                    "QSV source av_hwframe_map to VA-API failed with status {}",
+                    rc
+                ));
+            }
+        }
+    } else {
+        src_c
+    };
 
-    let (src_vaapi_planes, src_vaapi_num_planes) = if src_is_vaapi && !src_has_dovi {
-        pool.acquire_vaapi_tex(gpu, src_c, false).map_err(|rc| {
-            format!(
-                "VA-API source texture acquire failed with status {}",
-                rc
-            )
-        })?
+    let eff_dst_c = if dst_is_qsv {
+        match pool.map_qsv_dst_to_vaapi(dst_c) {
+            Ok(mapped) => mapped,
+            Err(rc) => {
+                pool.unref_qsv_scratch();
+                return Err(format!(
+                    "QSV destination av_hwframe_map to VA-API failed with status {}",
+                    rc
+                ));
+            }
+        }
+    } else {
+        dst_c
+    };
+
+    let eff_src_fmt = (*eff_src_c.cast::<goby_libav::ffi::AVFrame>()).format;
+    let eff_dst_fmt = (*eff_dst_c.cast::<goby_libav::ffi::AVFrame>()).format;
+    let src_is_vaapi = eff_src_fmt == vaapi_fmt;
+    let dst_is_vaapi = eff_dst_fmt == vaapi_fmt;
+    let src_is_cuda = eff_src_fmt == cuda_fmt;
+    let dst_is_cuda = eff_dst_fmt == cuda_fmt;
+    let allow_vaapi = i32::from(src_is_vaapi || dst_is_vaapi);
+    // QSV dst surfaces are unmapped immediately after render, so always wait
+    // for per-plane GPU completion before handing the QSV frame to the encoder.
+    let eff_sync_gpu = sync_gpu || dst_is_qsv;
+
+    // All VA-API source frames (including Dolby Vision, whose AVDOVIMetadata is
+    // mapped directly onto pl_frame inside goby_pl_frame_from_vaapi) now hit
+    // PlTexPool without per-frame DRM_PRIME export/import.
+    let (src_vaapi_planes, src_vaapi_num_planes) = if src_is_vaapi {
+        match pool.acquire_vaapi_tex(gpu, eff_src_c, false) {
+            Ok(v) => v,
+            Err(rc) => {
+                pool.unref_qsv_scratch();
+                return Err(format!(
+                    "VA-API source texture acquire failed with status {}",
+                    rc
+                ));
+            }
+        }
     } else {
         ([ptr::null(); 4], 0)
     };
 
     let (dst_vaapi_planes, dst_vaapi_num_planes) = if dst_is_vaapi {
-        pool.acquire_vaapi_tex(gpu, dst_c, true).map_err(|rc| {
-            format!(
-                "VA-API destination texture acquire failed with status {}",
-                rc
-            )
-        })?
+        match pool.acquire_vaapi_tex(gpu, eff_dst_c, true) {
+            Ok(v) => v,
+            Err(rc) => {
+                pool.unref_qsv_scratch();
+                return Err(format!(
+                    "VA-API destination texture acquire failed with status {}",
+                    rc
+                ));
+            }
+        }
     } else {
         ([ptr::null(); 4], 0)
     };
 
     let cuda_src_failed = i32::from(pool.cuda_src_vk_failed());
     let cuda_dst_failed = i32::from(pool.cuda_dst_vk_failed());
+    let cuda_src_vk_frames = if src_is_cuda && cuda_src_failed == 0 {
+        pool.acquire_cuda_vk_frames(eff_src_c)
+    } else {
+        ptr::null_mut()
+    };
+    let cuda_dst_vk_frames = if dst_is_cuda && cuda_dst_failed == 0 {
+        pool.acquire_cuda_vk_frames(eff_dst_c)
+    } else {
+        ptr::null_mut()
+    };
+    let (scratch_src_frame, scratch_dst_frame) = if src_is_cuda || dst_is_cuda {
+        pool.ensure_scratch_frames()
+    } else {
+        (ptr::null_mut(), ptr::null_mut())
+    };
     let (sw_src_tex, sw_dst_tex) = pool.sw_tex_mut_ptrs();
     let mut io = ffi::goby_pl_render_io {
         src_vaapi_planes,
@@ -138,16 +219,20 @@ pub unsafe fn render_frame_with_overlays_ex(
         dst_vaapi_num_planes: dst_vaapi_num_planes as c_int,
         sw_src_tex,
         sw_dst_tex,
+        scratch_src_frame,
+        scratch_dst_frame,
+        cuda_src_vk_frames,
+        cuda_dst_vk_frames,
         cuda_src_vk_failed: cuda_src_failed,
         cuda_dst_vk_failed: cuda_dst_failed,
-        try_dovi_drm_prime: i32::from(src_has_dovi),
+        try_dovi_drm_prime: 0,
     };
 
-    let mut rc = ffi::goby_pl_render_frame(
+    let rc = ffi::goby_pl_render_frame(
         ctx.renderer(),
         gpu,
-        src_c,
-        dst_c,
+        eff_src_c,
+        eff_dst_c,
         req.preset.as_ffi(),
         i32::from(req.preserve_hdr),
         i32::from(req.deinterlace),
@@ -155,37 +240,14 @@ pub unsafe fn render_frame_with_overlays_ex(
         &mut io,
         overlays_ptr,
         num_overlays,
-        i32::from(sync_gpu),
+        i32::from(eff_sync_gpu),
     );
 
-    if rc == (ffi::GOBY_PL_ERR_DOVI_DRM_PRIME_FALLBACK as c_int) {
-        let (planes, nplanes) = pool.acquire_vaapi_tex(gpu, src_c, false).map_err(|erc| {
-            format!(
-                "VA-API Dolby Vision fallback texture acquire failed with status {}",
-                erc
-            )
-        })?;
-        let (sw_src_tex_retry, sw_dst_tex_retry) = pool.sw_tex_mut_ptrs();
-        io.src_vaapi_planes = planes;
-        io.src_vaapi_num_planes = nplanes as c_int;
-        io.sw_src_tex = sw_src_tex_retry;
-        io.sw_dst_tex = sw_dst_tex_retry;
-        io.try_dovi_drm_prime = 0;
-
-        rc = ffi::goby_pl_render_frame(
-            ctx.renderer(),
-            gpu,
-            src_c,
-            dst_c,
-            req.preset.as_ffi(),
-            i32::from(req.preserve_hdr),
-            i32::from(req.deinterlace),
-            allow_vaapi,
-            &mut io,
-            overlays_ptr,
-            num_overlays,
-            i32::from(sync_gpu),
-        );
+    if dst_is_qsv && rc == 0 {
+        ffi::goby_pl_copy_color_props(dst_c, eff_dst_c, i32::from(!req.preserve_hdr));
+    }
+    if src_is_qsv || dst_is_qsv {
+        pool.unref_qsv_scratch();
     }
 
     pool.set_cuda_src_vk_failed(io.cuda_src_vk_failed != 0);
@@ -194,9 +256,10 @@ pub unsafe fn render_frame_with_overlays_ex(
 
     if rc != 0 {
         return Err(format!(
-            "goby_pl_render_frame failed (vaapi={}, sync={}) with status {}",
+            "goby_pl_render_frame failed (vaapi={}, qsv={}, sync={}) with status {}",
             allow_vaapi != 0,
-            sync_gpu,
+            src_is_qsv || dst_is_qsv,
+            eff_sync_gpu,
             rc
         ));
     }
