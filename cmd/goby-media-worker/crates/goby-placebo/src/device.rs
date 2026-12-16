@@ -1,10 +1,11 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::CStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::ptr;
 
 use crate::ffi;
+use crate::tex_pool::PlTexPool;
 
 /// Physical device identity and Vulkan Video queue capabilities inspected from
 /// an FFmpeg `AV_HWDEVICE_TYPE_VULKAN` context.
@@ -289,7 +290,7 @@ impl Drop for PlVulkan {
 /// Accessed exclusively from the single owning helper worker thread (`!Send`,
 /// `!Sync`).
 pub struct PlGpuContext {
-    tex_pool: *mut ffi::goby_pl_tex_pool,
+    tex_pool: RefCell<PlTexPool>,
     renderer: ffi::pl_renderer,
     cache: PlCache,
     vulkan: PlVulkan,
@@ -341,14 +342,8 @@ impl PlGpuContext {
         if renderer.is_null() {
             return Err("pl_renderer_create returned null".to_string());
         }
-        let tex_pool = unsafe { ffi::goby_pl_tex_pool_create() };
-        if tex_pool.is_null() {
-            let mut rr = renderer;
-            unsafe { ffi::pl_renderer_destroy(&mut rr) };
-            return Err("goby_pl_tex_pool_create returned null".to_string());
-        }
         Ok(Self {
-            tex_pool,
+            tex_pool: RefCell::new(PlTexPool::new()),
             renderer,
             cache,
             vulkan,
@@ -364,17 +359,15 @@ impl PlGpuContext {
         self.vulkan.gpu()
     }
 
-    pub fn tex_pool(&self) -> *mut ffi::goby_pl_tex_pool {
-        self.tex_pool
+    pub(crate) fn tex_pool(&self) -> &RefCell<PlTexPool> {
+        &self.tex_pool
     }
 
     /// Destroys all cached VA-API imported `pl_tex` handles and persistent
     /// software staging textures. Must be called before releasing or replacing
     /// any `AVHWFramesContext` whose surfaces were rendered through this context.
     pub fn clear_tex_pool(&self) {
-        if !self.tex_pool.is_null() {
-            unsafe { ffi::goby_pl_tex_pool_clear(self.tex_pool, self.vulkan.gpu()) };
-        }
+        self.tex_pool.borrow_mut().clear(self.vulkan.gpu());
     }
 
     /// Waits for all pending GPU writes targeting the VA-API surface backing
@@ -384,7 +377,9 @@ impl PlGpuContext {
     /// # Safety
     /// `dst` must be null or a valid pointer to an initialized `AVFrame`.
     pub unsafe fn wait_vaapi_frame(&self, dst: *const goby_libav::ffi::AVFrame) {
-        ffi::goby_pl_wait_vaapi_frame(self.vulkan.gpu(), self.tex_pool, dst.cast::<ffi::AVFrame>());
+        self.tex_pool
+            .borrow()
+            .wait_vaapi_frame(self.vulkan.gpu(), dst.cast::<ffi::AVFrame>());
     }
 
     /// Resets `pl_renderer` temporal state (peak-detection rolling average and
@@ -408,9 +403,7 @@ impl Drop for PlGpuContext {
     fn drop(&mut self) {
         let _ = self.cache.save_if_dirty();
         let gpu = self.vulkan.gpu();
-        if !self.tex_pool.is_null() {
-            unsafe { ffi::goby_pl_tex_pool_destroy(&mut self.tex_pool, gpu) };
-        }
+        self.tex_pool.get_mut().clear(gpu);
         if !self.renderer.is_null() {
             unsafe { ffi::pl_renderer_destroy(&mut self.renderer) };
         }

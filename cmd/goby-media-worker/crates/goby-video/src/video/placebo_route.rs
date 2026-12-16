@@ -1,3 +1,5 @@
+use std::ffi::c_int;
+
 use goby_helper_wire::JobStartPayload;
 use goby_libav::{av_nopts, ffi, AvFrame};
 use goby_placebo::{
@@ -9,7 +11,7 @@ use goby_sub_render::{AssOverlayRenderer, RenderedGlyphs};
 use crate::hw_device::PersistentHwState;
 use crate::session::CachedPlaceboVideoState;
 
-use super::bitmap_sub::BitmapSubtitleBurner;
+use super::bitmap_sub::BitmapCue;
 use super::color::is_hlg_source;
 
 #[allow(clippy::too_many_arguments)]
@@ -101,6 +103,83 @@ pub(crate) fn resolve_placebo_output_key(
         width,
         height,
     })
+}
+
+/// Resolves the underlying software pixel layout for an encoder target based on
+/// hardware vs software encoding and 8-bit vs 10-bit depth.
+pub(crate) fn resolve_sw_output_pixel_format(
+    use_hw_encode: bool,
+    dst_depth: i32,
+) -> ffi::AVPixelFormat {
+    if use_hw_encode {
+        if dst_depth == 10 {
+            ffi::AV_PIX_FMT_P010LE
+        } else {
+            ffi::AV_PIX_FMT_NV12
+        }
+    } else if dst_depth == 10 {
+        ffi::AV_PIX_FMT_YUV420P10LE
+    } else {
+        ffi::AV_PIX_FMT_YUV420P
+    }
+}
+
+/// Single source of truth determining whether a decoded first frame and job
+/// configuration should initialize the direct `libplacebo` route and returning
+/// its validated `OutputPoolKey`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_placebo_init_key(
+    job: &JobStartPayload,
+    hw: &PersistentHwState,
+    out_w: i32,
+    out_h: i32,
+    sw_format: ffi::AVPixelFormat,
+    frame_fmt: c_int,
+    decoded_hw: bool,
+    use_hw_encode: bool,
+) -> Option<OutputPoolKey> {
+    let frame_fmt_ok = !decoded_hw
+        || frame_fmt == (ffi::AV_PIX_FMT_VAAPI as c_int)
+        || frame_fmt == (ffi::AV_PIX_FMT_CUDA as c_int)
+        || frame_fmt == (ffi::AV_PIX_FMT_VULKAN as c_int);
+    if !frame_fmt_ok || !can_use_direct_placebo_pipeline(job, hw) {
+        return None;
+    }
+    let key = resolve_placebo_output_key(&job.encode_backend, sw_format, out_w, out_h).ok()?;
+    if key.kind.is_hardware() != use_hw_encode {
+        return None;
+    }
+    Some(key)
+}
+
+/// Validates that a cached session's `output_key` and `venc_use_hw` agree with
+/// the incoming job's `encode_backend`.
+pub(crate) fn verify_cached_session_backend(
+    encode_backend: &str,
+    output_key: &OutputPoolKey,
+    venc_use_hw: bool,
+) -> Result<(), String> {
+    let want_kind = OutputPoolKind::from_encode_backend(encode_backend).ok_or_else(|| {
+        format!(
+            "cannot reuse cached session for unsupported encode_backend '{}'",
+            encode_backend
+        )
+    })?;
+    if output_key.kind != want_kind {
+        return Err(format!(
+            "cached session output pool kind '{}' disagrees with job encode_backend '{}'",
+            output_key.kind.as_str(),
+            encode_backend
+        ));
+    }
+    if venc_use_hw != output_key.kind.is_hardware() {
+        return Err(format!(
+            "cached session venc_use_hw={} disagrees with output pool kind '{}'",
+            venc_use_hw,
+            output_key.kind.as_str()
+        ));
+    }
+    Ok(())
 }
 
 fn encoder_name_matches_pool_kind(kind: OutputPoolKind, enc_name: &str) -> bool {
@@ -465,7 +544,7 @@ impl PlaceboProcessor {
         hw: &PersistentHwState,
         job: &JobStartPayload,
         expected_frames_addr: Option<usize>,
-        sub_burner: Option<&BitmapSubtitleBurner>,
+        bitmap_cue: Option<&BitmapCue>,
         in_frame: *mut ffi::AVFrame,
         frame_us: i64,
         sync_gpu: bool,
@@ -475,24 +554,15 @@ impl PlaceboProcessor {
         };
         let nopts = av_nopts();
 
-        let has_bmp = if let Some(burner) = sub_burner {
-            if frame_us != nopts {
-                if let Some(cue_id) = burner.active_cue_id(frame_us) {
-                    if self.bmp_cache.needs_upload(cue_id) {
-                        if let Some((cid, cw, ch, rects)) = burner.active_gpu_cue(frame_us) {
-                            self.bmp_cache.sync_cue(pl_ctx, cid, cw, ch, &rects)?;
-                        }
-                    }
-                    true
-                } else {
-                    self.bmp_cache.clear();
-                    false
-                }
-            } else {
-                self.bmp_cache.clear();
-                false
+        let has_bmp = if let Some(cue) = bitmap_cue {
+            if self.bmp_cache.needs_upload(cue.cue_id) {
+                let rects = cue.gpu_rects();
+                self.bmp_cache
+                    .sync_cue(pl_ctx, cue.cue_id, cue.canvas_w, cue.canvas_h, &rects)?;
             }
+            true
         } else {
+            self.bmp_cache.clear();
             false
         };
 
@@ -557,28 +627,6 @@ impl PlaceboProcessor {
             sync_gpu,
         )?;
         Ok(dst_frame)
-    }
-
-    pub(super) unsafe fn render_frame(
-        &mut self,
-        hw: &PersistentHwState,
-        job: &JobStartPayload,
-        enc_ctx: *const ffi::AVCodecContext,
-        sub_burner: Option<&BitmapSubtitleBurner>,
-        in_frame: *mut ffi::AVFrame,
-        frame_us: i64,
-    ) -> Result<AvFrame, String> {
-        let expected_frames_addr =
-            Self::extract_expected_hw_frames_addr(&self.output_key, enc_ctx)?;
-        self.render_frame_ex(
-            hw,
-            job,
-            expected_frames_addr,
-            sub_burner,
-            in_frame,
-            frame_us,
-            true,
-        )
     }
 }
 

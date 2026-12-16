@@ -15,8 +15,8 @@ use goby_helper_wire::{
     WireError,
 };
 use goby_libav::{
-    av_err_eof, av_err_string, av_nopts, ffi, rational, to_cstring, AvFormatInput, AvPacket,
-    OpenInput,
+    av_err_eof, av_err_string, av_nopts, ffi, pack_content_light_level_box,
+    pack_mastering_display_box, rational, to_cstring, AvFormatInput, AvPacket, OpenInput,
 };
 use goby_mediaframe::{
     build_init_segment_with_fallback, Codec, SampleInput, StandaloneSegmentWriter, TrackConfig,
@@ -26,6 +26,12 @@ use goby_mediaframe::{
 use crate::probe::{
     is_attached_pic_disposition, normalize_codec_name, normalize_container,
     parse_av_dovi_conf_record,
+};
+pub use crate::sub_format::append_pgs_sup_segments;
+use crate::sub_format::{
+    ass_packet_to_plain_text, format_ass_dialogue_line, format_srt_timestamp, format_vtt_timestamp,
+    is_text_subtitle_codec_id, trim_trailing_nuls, unwrap_mov_text_payload, DEFAULT_ASS_HEADER,
+    DEFAULT_CUE_DURATION_MS,
 };
 
 /// Default target CMAF segment duration in milliseconds (matches Go `cmaf.DefaultSegmentDurationMS`).
@@ -50,7 +56,6 @@ const MAX_GBRA_SAMPLES: usize = 250_000;
 const MAX_GBRA_PACKET_BYTES: usize = 4 << 20;
 
 const MAX_SUBTITLE_OUTPUT_BYTES: usize = 32 << 20;
-const DEFAULT_CUE_DURATION_MS: i64 = 2_000;
 const PGS_WINDOW_LOOKBACK_MS: i64 = 5_000;
 
 // ---------------------------------------------------------------------------
@@ -602,26 +607,6 @@ unsafe fn extradata_slice(par: *const ffi::AVCodecParameters) -> &'static [u8] {
     std::slice::from_raw_parts((*par).extradata as *const u8, (*par).extradata_size as usize)
 }
 
-fn scale_av_rational_u16(r: ffi::AVRational, scale: u64) -> u16 {
-    if r.den <= 0 || r.num <= 0 {
-        return 0;
-    }
-    let num = (r.num as u128).saturating_mul(scale as u128);
-    let den = r.den as u128;
-    let rounded = (num + den / 2) / den;
-    rounded.min(u16::MAX as u128) as u16
-}
-
-fn scale_av_rational_u32(r: ffi::AVRational, scale: u64) -> u32 {
-    if r.den <= 0 || r.num <= 0 {
-        return 0;
-    }
-    let num = (r.num as u128).saturating_mul(scale as u128);
-    let den = r.den as u128;
-    let rounded = (num + den / 2) / den;
-    rounded.min(u32::MAX as u128) as u32
-}
-
 struct ExtractedHdrDv {
     mdcv: Option<[u8; 24]>,
     clli: Option<[u8; 4]>,
@@ -685,38 +670,16 @@ unsafe fn extract_hdr_dv_metadata(
                 if size >= std::mem::size_of::<ffi::AVMasteringDisplayMetadata>() =>
             {
                 let m = &*(sd.data as *const ffi::AVMasteringDisplayMetadata);
-                if m.has_primaries != 0 && m.has_luminance != 0 {
-                    let mut out = [0u8; 24];
-                    // ISO-BMFF mdcv primaries order: G(1), B(2), R(0).
-                    let mut off = 0usize;
-                    for idx in [1usize, 2, 0] {
-                        let x = scale_av_rational_u16(m.display_primaries[idx][0], 50_000);
-                        let y = scale_av_rational_u16(m.display_primaries[idx][1], 50_000);
-                        out[off..off + 2].copy_from_slice(&x.to_be_bytes());
-                        out[off + 2..off + 4].copy_from_slice(&y.to_be_bytes());
-                        off += 4;
-                    }
-                    let wx = scale_av_rational_u16(m.white_point[0], 50_000);
-                    let wy = scale_av_rational_u16(m.white_point[1], 50_000);
-                    out[12..14].copy_from_slice(&wx.to_be_bytes());
-                    out[14..16].copy_from_slice(&wy.to_be_bytes());
-                    let max_l = scale_av_rational_u32(m.max_luminance, 10_000);
-                    let min_l = scale_av_rational_u32(m.min_luminance, 10_000);
-                    out[16..20].copy_from_slice(&max_l.to_be_bytes());
-                    out[20..24].copy_from_slice(&min_l.to_be_bytes());
-                    res.mdcv = Some(out);
+                if let Some(packed) = pack_mastering_display_box(m) {
+                    res.mdcv = Some(packed);
                 }
             }
             ffi::AV_PKT_DATA_CONTENT_LIGHT_LEVEL
                 if size >= std::mem::size_of::<ffi::AVContentLightMetadata>() =>
             {
                 let c = &*(sd.data as *const ffi::AVContentLightMetadata);
-                if c.MaxCLL > 0 || c.MaxFALL > 0 {
-                    let mut out = [0u8; 4];
-                    out[0..2].copy_from_slice(&(c.MaxCLL.min(u16::MAX as u32) as u16).to_be_bytes());
-                    out[2..4]
-                        .copy_from_slice(&(c.MaxFALL.min(u16::MAX as u32) as u16).to_be_bytes());
-                    res.clli = Some(out);
+                if let Some(packed) = pack_content_light_level_box(c) {
+                    res.clli = Some(packed);
                 }
             }
             ffi::AV_PKT_DATA_DOVI_CONF => {
@@ -792,19 +755,6 @@ pub fn gbra_codec_id_from_av(codec_id: ffi::AVCodecID, normalized_codec: &str) -
             _ => GBRA_CODEC_UNKNOWN,
         },
     }
-}
-
-fn is_text_subtitle_codec_id(id: ffi::AVCodecID) -> bool {
-    matches!(
-        id,
-        ffi::AV_CODEC_ID_ASS
-            | ffi::AV_CODEC_ID_SSA
-            | ffi::AV_CODEC_ID_WEBVTT
-            | ffi::AV_CODEC_ID_SUBRIP
-            | ffi::AV_CODEC_ID_SRT
-            | ffi::AV_CODEC_ID_TEXT
-            | ffi::AV_CODEC_ID_MOV_TEXT
-    )
 }
 
 unsafe fn extract_video_bit_depth(par: *const ffi::AVCodecParameters) -> u8 {
@@ -2089,144 +2039,6 @@ pub fn run_remux_raw_audio(
 // Job 5: extract_text_subs
 // ---------------------------------------------------------------------------
 
-fn trim_trailing_nuls(data: &[u8]) -> &[u8] {
-    let mut end = data.len();
-    while end > 0 && data[end - 1] == 0 {
-        end -= 1;
-    }
-    &data[..end]
-}
-
-fn format_vtt_ts(ms: i64) -> String {
-    let c = ms.max(0) as u64;
-    format!(
-        "{:02}:{:02}:{:02}.{:03}",
-        c / 3_600_000,
-        (c % 3_600_000) / 60_000,
-        (c % 60_000) / 1_000,
-        c % 1_000
-    )
-}
-
-fn format_srt_ts(ms: i64) -> String {
-    let c = ms.max(0) as u64;
-    format!(
-        "{:02}:{:02}:{:02},{:03}",
-        c / 3_600_000,
-        (c % 3_600_000) / 60_000,
-        (c % 60_000) / 1_000,
-        c % 1_000
-    )
-}
-
-fn format_ass_ts(ms: i64) -> String {
-    let cs = (ms.max(0) as u64) / 10;
-    format!(
-        "{}:{:02}:{:02}.{:02}",
-        cs / 360_000,
-        (cs % 360_000) / 6_000,
-        (cs % 6_000) / 100,
-        cs % 100
-    )
-}
-
-/// Extracts plain UTF-8 dialogue text from a Matroska/ASS packet, stripping
-/// ASS override tag blocks `{...}` and converting `\N`/`\n` into newlines.
-fn ass_packet_to_plain_text(raw: &str) -> String {
-    let mut text = raw.trim_matches(|c| c == '\r' || c == '\n');
-    // Strip leading "Dialogue: " or Matroska "ReadOrder,Layer,Style,Name,ML,MR,MV,Effect," prefix.
-    if text
-        .get(..9)
-        .map(|p| p.eq_ignore_ascii_case("dialogue:"))
-        .unwrap_or(false)
-    {
-        // Standard ASS Dialogue line has 9 commas before Text.
-        let mut commas = 0usize;
-        for (idx, ch) in text.char_indices() {
-            if ch == ',' {
-                commas += 1;
-                if commas == 9 {
-                    text = &text[idx + 1..];
-                    break;
-                }
-            }
-        }
-    } else {
-        // Matroska ASS packet has 8 commas before Text (ReadOrder..Effect).
-        let mut commas = 0usize;
-        for (idx, ch) in text.char_indices() {
-            if ch == ',' {
-                commas += 1;
-                if commas == 8 {
-                    text = &text[idx + 1..];
-                    break;
-                }
-            }
-        }
-    }
-
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    let mut in_brace = false;
-    while let Some(ch) = chars.next() {
-        if ch == '{' {
-            in_brace = true;
-            continue;
-        }
-        if ch == '}' {
-            in_brace = false;
-            continue;
-        }
-        if in_brace {
-            continue;
-        }
-        if ch == '\\' {
-            match chars.peek().copied() {
-                Some('N') | Some('n') => {
-                    chars.next();
-                    out.push('\n');
-                    continue;
-                }
-                Some('h') => {
-                    chars.next();
-                    out.push(' ');
-                    continue;
-                }
-                _ => {}
-            }
-        }
-        out.push(ch);
-    }
-    out.trim().to_string()
-}
-
-fn format_ass_dialogue(raw: &str, start_ms: i64, end_ms: i64) -> String {
-    let trimmed = raw.trim_matches(|c| c == '\r' || c == '\n');
-    if trimmed
-        .get(..9)
-        .map(|p| p.eq_ignore_ascii_case("dialogue:"))
-        .unwrap_or(false)
-        || trimmed
-            .get(..8)
-            .map(|p| p.eq_ignore_ascii_case("comment:"))
-            .unwrap_or(false)
-    {
-        return format!("{}\n", trimmed);
-    }
-    let start = format_ass_ts(start_ms);
-    let end = format_ass_ts(end_ms);
-    if let Some((_, after_order)) = trimmed.split_once(',') {
-        if let Some((layer, rest)) = after_order.split_once(',') {
-            return format!("Dialogue: {},{},{},{}\n", layer.trim(), start, end, rest);
-        }
-    }
-    let escaped = trimmed.replace("\r\n", "\\N").replace('\n', "\\N");
-    format!(
-        "Dialogue: 0,{},{},Default,,0,0,0,,{}\n",
-        start, end, escaped
-    )
-}
-
 pub fn run_extract_text_subs(
     spec: &ExtractTextSubsSpec,
     in_source: Option<JobInput>,
@@ -2308,9 +2120,7 @@ pub fn run_extract_text_subs(
                     buf.push(b'\n');
                 }
             } else {
-                buf.extend_from_slice(
-                    b"[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
-                );
+                buf.extend_from_slice(DEFAULT_ASS_HEADER);
             }
         }
         _ => {}
@@ -2375,21 +2185,12 @@ pub fn run_extract_text_subs(
             }
 
             let raw = std::slice::from_raw_parts(p.data, p.size as usize);
-            let payload = if codec_id == ffi::AV_CODEC_ID_MOV_TEXT && raw.len() >= 2 {
-                let text_len = u16::from_be_bytes([raw[0], raw[1]]) as usize;
-                if 2 + text_len <= raw.len() {
-                    &raw[2..2 + text_len]
-                } else {
-                    raw
-                }
-            } else {
-                raw
-            };
+            let payload = unwrap_mov_text_payload(codec_id, raw);
             let text_cow = String::from_utf8_lossy(trim_trailing_nuls(payload));
             let cleaned = text_cow.trim_matches(|c| c == '\r' || c == '\n');
             if !cleaned.is_empty() {
                 let rendered = match out_fmt {
-                    "ass" | "ssa" => format_ass_dialogue(cleaned, start_ms, end_ms),
+                    "ass" | "ssa" => format_ass_dialogue_line(cleaned, start_ms, end_ms),
                     "vtt" => {
                         let body = if src_is_ass {
                             ass_packet_to_plain_text(cleaned)
@@ -2401,8 +2202,8 @@ pub fn run_extract_text_subs(
                         } else {
                             format!(
                                 "{} --> {}\n{}\n\n",
-                                format_vtt_ts(start_ms),
-                                format_vtt_ts(end_ms),
+                                format_vtt_timestamp(start_ms),
+                                format_vtt_timestamp(end_ms),
                                 body
                             )
                         }
@@ -2419,8 +2220,8 @@ pub fn run_extract_text_subs(
                             format!(
                                 "{}\n{} --> {}\n{}\n\n",
                                 cue_count + 1,
-                                format_srt_ts(start_ms),
-                                format_srt_ts(end_ms),
+                                format_srt_timestamp(start_ms),
+                                format_srt_timestamp(end_ms),
                                 body
                             )
                         }
@@ -2462,36 +2263,6 @@ pub fn run_extract_text_subs(
 // ---------------------------------------------------------------------------
 // Job 6: extract_pgs_window
 // ---------------------------------------------------------------------------
-
-fn is_already_sup_framed(raw: &[u8]) -> bool {
-    if raw.len() < 13 || &raw[0..2] != b"PG" {
-        return false;
-    }
-    let seg_len = u16::from_be_bytes([raw[11], raw[12]]) as usize;
-    13 + seg_len <= raw.len()
-}
-
-/// Frames a raw container PGS packet into standard Blu-ray `.sup` segments:
-/// `"PG"` (2B) + PTS 90kHz (4B BE) + DTS 90kHz (4B BE) + `[1B type][2B BE len][payload]`.
-pub fn append_pgs_sup_segments(out: &mut Vec<u8>, raw: &[u8], pts_90k: u32, dts_90k: u32) {
-    if is_already_sup_framed(raw) {
-        out.extend_from_slice(raw);
-        return;
-    }
-    let mut pos = 0usize;
-    while pos + 3 <= raw.len() {
-        let seg_len = u16::from_be_bytes([raw[pos + 1], raw[pos + 2]]) as usize;
-        let end = pos + 3 + seg_len;
-        if end > raw.len() {
-            break;
-        }
-        out.extend_from_slice(b"PG");
-        out.extend_from_slice(&pts_90k.to_be_bytes());
-        out.extend_from_slice(&dts_90k.to_be_bytes());
-        out.extend_from_slice(&raw[pos..end]);
-        pos = end;
-    }
-}
 
 pub fn run_extract_pgs_window(
     spec: &ExtractPgsWindowSpec,

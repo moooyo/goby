@@ -4,7 +4,6 @@
 #include <stddef.h>
 #include <stdint.h>
 
-struct AVFrame;
 struct goby_ass_ctx;
 
 struct goby_ass_glyph_rect {
@@ -51,12 +50,6 @@ int goby_ass_render_glyphs(
     int dst_h,
     const struct goby_ass_glyph_rect **out_rects,
     int *out_count
-);
-
-int goby_ass_render_cpu_frame(
-    struct goby_ass_ctx *ctx,
-    int64_t frame_ms,
-    struct AVFrame *yuv_frame
 );
 
 #endif

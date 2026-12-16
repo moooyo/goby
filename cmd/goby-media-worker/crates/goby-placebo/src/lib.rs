@@ -1,3 +1,4 @@
+pub mod atlas;
 pub mod config;
 pub mod device;
 pub mod ffi;
@@ -5,6 +6,7 @@ pub mod interop;
 pub mod overlay;
 pub mod pool;
 pub mod probe;
+pub mod tex_pool;
 
 pub use config::{
     is_hw_pixel_format, validate_output_pool_sw_format, OutputPoolKey, OutputPoolKind,
@@ -24,6 +26,7 @@ pub use overlay::{
 };
 pub use pool::OutputSurfacePool;
 pub use probe::warmup_passes;
+pub use tex_pool::{PlTexPool, VaapiTexKey, VAAPI_TEX_CACHE_CAP};
 
 #[cfg(test)]
 mod tests {
@@ -413,15 +416,12 @@ mod tests {
     #[test]
     fn tex_pool_lifecycle_create_clear_and_destroy_is_safe() {
         unsafe {
-            let mut pool = ffi::goby_pl_tex_pool_create();
-            assert!(!pool.is_null());
-            assert_eq!(ffi::goby_pl_tex_pool_vaapi_count(pool), 0);
-            ffi::goby_pl_wait_vaapi_frame(ptr::null_mut(), pool, ptr::null());
-            ffi::goby_pl_wait_vaapi_frame(ptr::null_mut(), ptr::null_mut(), ptr::null());
-            let rc = ffi::goby_pl_render_with_overlays_ex(
+            let mut pool = PlTexPool::new();
+            assert_eq!(pool.vaapi_count(), 0);
+            pool.wait_vaapi_frame(ptr::null(), ptr::null());
+            let rc = ffi::goby_pl_render_frame(
                 ptr::null_mut(),
-                ptr::null_mut(),
-                pool,
+                ptr::null(),
                 ptr::null(),
                 ptr::null_mut(),
                 0,
@@ -429,14 +429,13 @@ mod tests {
                 0,
                 0,
                 ptr::null_mut(),
-                ptr::null_mut(),
+                ptr::null(),
+                0,
                 0,
             );
             assert_eq!(rc, -1);
-            ffi::goby_pl_tex_pool_clear(pool, ptr::null_mut());
-            assert_eq!(ffi::goby_pl_tex_pool_vaapi_count(pool), 0);
-            ffi::goby_pl_tex_pool_destroy(&mut pool, ptr::null_mut());
-            assert!(pool.is_null());
+            pool.clear(ptr::null());
+            assert_eq!(pool.vaapi_count(), 0);
         }
     }
 
