@@ -15,6 +15,7 @@
 FROM --platform=$BUILDPLATFORM node:22-alpine AS ui-builder
 WORKDIR /app
 COPY web/package.json web/package-lock.json ./
+COPY web/shared/package.json ./shared/
 COPY web/player/package.json ./player/
 COPY web/admin/package.json ./admin/
 RUN npm ci --no-audit --no-fund
