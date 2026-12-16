@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { api, type CollectionKind, type CollectionSummary } from '../../lib/api.ts';
+import { api, type CollectionKind, type Collection } from '../../lib/api.ts';
 
 export interface DetailListPickerProps {
   itemId: number;
@@ -16,7 +16,7 @@ export function DetailListPicker({
   onClose,
   onNotify,
 }: DetailListPickerProps) {
-  const [editableLists, setEditableLists] = useState<CollectionSummary[]>([]);
+  const [editableLists, setEditableLists] = useState<Collection[]>([]);
   const [listsLoading, setListsLoading] = useState(true);
   const [quickListTitle, setQuickListTitle] = useState('');
   const [quickListKind, setQuickListKind] = useState<CollectionKind>('playlist');
@@ -46,7 +46,7 @@ export function DetailListPicker({
     };
   }, [itemId, onNotify]);
 
-  async function addToExistingList(col: CollectionSummary) {
+  async function addToExistingList(col: Collection) {
     if (busyAction) return;
     onBusyChange(true);
     try {

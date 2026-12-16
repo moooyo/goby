@@ -1,5 +1,5 @@
 import { memo, useEffect, useRef, type RefObject } from 'react';
-import type { MarkerDTO, SubtitleTrackDTO } from '../../lib/api.ts';
+import type { PlaybackMarker, PlaybackSubtitleTrack } from '../../lib/api.ts';
 import { formatEpisodeCode, formatSubtitleLabel, formatTimestampMs } from '../../lib/format.ts';
 import type { QualityOption } from '../../lib/quality.ts';
 import { formatPlaybackSpeedLabel, PLAYBACK_SPEED_OPTIONS } from '../../lib/upNext.ts';
@@ -67,7 +67,7 @@ function useModalFocusTrap(active: boolean, containerRef: RefObject<HTMLElement 
 export interface PlayerOverlaysProps {
   hudFeedback: HudFeedback | null;
   onExit: () => void;
-  activeMarker: MarkerDTO | undefined;
+  activeMarker: PlaybackMarker | undefined;
   onSkipActiveMarker: () => void;
   undoAutoSkip?: AutoSkipUndoState | null;
   onUndoAutoSkip?: () => void;
@@ -88,7 +88,7 @@ export interface PlayerOverlaysProps {
   onQualityChange: (nextId: string) => void;
   onAudioChange: (nextIdx: number) => void;
   onSubtitleChange: (nextIdx: number) => void;
-  secondarySubCandidates?: readonly SubtitleTrackDTO[];
+  secondarySubCandidates?: readonly PlaybackSubtitleTrack[];
   hasLocalSubtitle?: boolean;
   onPickLocalSubtitle?: () => void;
   nightAudioActive?: boolean;
@@ -105,8 +105,8 @@ export interface PlayerOverlaysProps {
   onSubBottomOffsetChange: (next: number) => void;
   onSubBrightnessChange: (next: number) => void;
   onPlaybackRateChange: (nextRate: number) => void;
-  chapters: readonly MarkerDTO[];
-  activeChapter: MarkerDTO | null;
+  chapters: readonly PlaybackMarker[];
+  activeChapter: PlaybackMarker | null;
   onSelectChapter: (startMs: number) => void;
   pipSupported: boolean;
   onTogglePip: () => void;

@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
-import { AdminApiError } from '../../api/adminClient';
 import type { AdminClient, LibrarySummary, OrderingScheme } from '../../api/adminClient';
 import { ORDERING_SCHEMES } from './librariesHelpers';
 
@@ -11,7 +10,6 @@ export interface LibraryEditPanelProps {
   onUpdated: (updated: LibrarySummary) => void;
   onError: (message: string) => void;
   onClose: () => void;
-  onUnauthorized: () => void;
 }
 
 export function LibraryEditPanel({
@@ -21,7 +19,6 @@ export function LibraryEditPanel({
   onUpdated,
   onError,
   onClose,
-  onUnauthorized,
 }: LibraryEditPanelProps) {
   const [editName, setEditName] = useState(library.name);
   const [editOrdering, setEditOrdering] = useState<'' | OrderingScheme>(
@@ -63,10 +60,6 @@ export function LibraryEditPanel({
       });
       onUpdated(updated);
     } catch (err: unknown) {
-      if (err instanceof AdminApiError && err.status === 401) {
-        onUnauthorized();
-        return;
-      }
       const msg = err instanceof Error ? err.message : 'Failed to update library.';
       onError(msg);
     } finally {

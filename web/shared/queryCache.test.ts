@@ -1,0 +1,311 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  QueryCache,
+  bindRealtimeInvalidation,
+  serializeQueryKey,
+} from './queryCache.ts';
+import {
+  SharedRealtimeClient,
+  type RealtimeEventEnvelope,
+  type SharedEventSourceLike,
+} from './realtimeEvents.ts';
+import { parseHashLocation, parsePositiveId } from './hashRouter.ts';
+
+class FakeEventSource implements SharedEventSourceLike {
+  static instances: FakeEventSource[] = [];
+  readyState = 0;
+  onopen: ((ev: unknown) => void) | null = null;
+  onmessage: ((ev: { data: unknown }) => void) | null = null;
+  onerror: ((ev: unknown) => void) | null = null;
+  readonly url: string;
+
+  constructor(url: string) {
+    this.url = url;
+    FakeEventSource.instances.push(this);
+  }
+
+  close(): void {
+    this.readyState = 2;
+  }
+
+  emitOpen(): void {
+    this.readyState = 1;
+    this.onopen?.({});
+  }
+
+  emitEvent(event: RealtimeEventEnvelope): void {
+    this.onmessage?.({ data: JSON.stringify(event) });
+  }
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+test('QueryCache deduplicates concurrent in-flight fetches and serves fresh cache within staleTimeMs', async () => {
+  let now = 1000;
+  const cache = new QueryCache({ defaultStaleTimeMs: 5000, now: () => now });
+  let fetchCalls = 0;
+  const first = deferred<string[]>();
+
+  const p1 = cache.fetch('libraries', () => {
+    fetchCalls += 1;
+    return first.promise;
+  });
+  const p2 = cache.fetch('libraries', () => {
+    fetchCalls += 1;
+    return Promise.resolve(['should-not-run']);
+  });
+
+  assert.equal(p1, p2);
+  assert.equal(fetchCalls, 1);
+  assert.equal(cache.getSnapshot('libraries').isFetching, true);
+
+  first.resolve(['Movies', 'Series']);
+  const [r1, r2] = await Promise.all([p1, p2]);
+  assert.deepEqual(r1, ['Movies', 'Series']);
+  assert.deepEqual(r2, ['Movies', 'Series']);
+  assert.equal(cache.getSnapshot('libraries').isFetching, false);
+  assert.equal(cache.isFresh('libraries'), true);
+
+  // Within staleTimeMs -> returns cached value without invoking fetcher.
+  now += 2000;
+  const cached = await cache.fetch('libraries', () => {
+    fetchCalls += 1;
+    return Promise.resolve(['refetched']);
+  });
+  assert.deepEqual(cached, ['Movies', 'Series']);
+  assert.equal(fetchCalls, 1);
+
+  // Past staleTimeMs -> re-fetches cleanly.
+  now += 4000;
+  const fresh = await cache.fetch('libraries', () => {
+    fetchCalls += 1;
+    return Promise.resolve(['Movies', 'Series', 'Music']);
+  });
+  assert.deepEqual(fresh, ['Movies', 'Series', 'Music']);
+  assert.equal(fetchCalls, 2);
+});
+
+test('QueryCache prefix invalidation, exact invalidation, setQueryData, and clear notify subscribers', async () => {
+  const cache = new QueryCache({ defaultStaleTimeMs: 60_000 });
+  cache.setQueryData('libraries', [{ id: 1 }]);
+  cache.setQueryData(['jobs', 'failed', ''], [{ id: 10 }]);
+  cache.setQueryData(['jobs', 'running', 'scan'], [{ id: 11 }]);
+  cache.setQueryData('playback', [{ id: 99 }]);
+
+  const notified: string[] = [];
+  const u1 = cache.subscribe('libraries', () => notified.push('libraries'));
+  const u2 = cache.subscribe(['jobs', 'failed', ''], () => notified.push('jobs:failed'));
+  const u3 = cache.subscribe(['jobs', 'running', 'scan'], () => notified.push('jobs:running'));
+  const u4 = cache.subscribe('playback', () => notified.push('playback'));
+
+  // Prefix invalidate "jobs" hits both composite job keys but not libraries or playback.
+  cache.invalidate('jobs');
+  assert.deepEqual(notified, ['jobs:failed', 'jobs:running']);
+  assert.equal(cache.isFresh(['jobs', 'failed', '']), false);
+  assert.equal(cache.isFresh(['jobs', 'running', 'scan']), false);
+  assert.equal(cache.isFresh('libraries'), true);
+  assert.equal(cache.isFresh('playback'), true);
+
+  // Functional setQueryData updater mutates in-place and notifies.
+  notified.length = 0;
+  cache.setQueryData<Array<{ id: number }>>('libraries', (prev) => [...(prev ?? []), { id: 2 }]);
+  assert.deepEqual(cache.getQueryData('libraries'), [{ id: 1 }, { id: 2 }]);
+  assert.deepEqual(notified, ['libraries']);
+
+  // invalidateExact only invalidates the exact key.
+  notified.length = 0;
+  cache.invalidateExact(['jobs', 'failed', '']);
+  assert.deepEqual(notified, ['jobs:failed']);
+
+  // clear() wipes entries and notifies active subscribers.
+  notified.length = 0;
+  cache.clear();
+  assert.equal(cache.getQueryData('libraries'), undefined);
+  assert.equal(cache.getQueryData('playback'), undefined);
+  assert.equal(notified.length, 4);
+
+  u1();
+  u2();
+  u3();
+  u4();
+});
+
+test('QueryCache force refetch aborts superseded in-flight request and ignores stale resolution', async () => {
+  const cache = new QueryCache();
+  const signals: AbortSignal[] = [];
+  const slow = deferred<string>();
+  const fast = deferred<string>();
+
+  const pSlow = cache.fetch('overview', (sig) => {
+    signals.push(sig);
+    return slow.promise;
+  });
+
+  const pFast = cache.fetch(
+    'overview',
+    (sig) => {
+      signals.push(sig);
+      return fast.promise;
+    },
+    { force: true },
+  );
+
+  assert.equal(signals.length, 2);
+  assert.equal(signals[0]!.aborted, true);
+  assert.equal(signals[1]!.aborted, false);
+
+  fast.resolve('newest');
+  assert.equal(await pFast, 'newest');
+  assert.equal(cache.getQueryData('overview'), 'newest');
+
+  // Late resolution of superseded request must not overwrite newer cached data.
+  slow.resolve('stale');
+  await pSlow;
+  assert.equal(cache.getQueryData('overview'), 'newest');
+});
+
+test('QueryCache aborts in-flight fetch only when the last subscriber unsubscribes', async () => {
+  const cache = new QueryCache();
+  let capturedSignal: AbortSignal | undefined;
+  const pending = deferred<string>();
+
+  const unsubA = cache.subscribe('shared-libs', () => undefined);
+  const unsubB = cache.subscribe('shared-libs', () => undefined);
+
+  const fetchPromise = cache.fetch('shared-libs', (sig) => {
+    capturedSignal = sig;
+    return pending.promise;
+  });
+
+  unsubA();
+  assert.equal(capturedSignal?.aborted, false);
+
+  unsubB();
+  assert.equal(capturedSignal?.aborted, true);
+
+  // Aborting should not pollute snapshot.error.
+  pending.reject(new DOMException('Aborted', 'AbortError'));
+  await assert.rejects(fetchPromise);
+  assert.equal(cache.getSnapshot('shared-libs').error, null);
+});
+
+test('QueryCache preserves stale data on failed refresh and surfaces error', async () => {
+  const cache = new QueryCache();
+  cache.setQueryData('metrics', 'ok_sample 1');
+
+  await assert.rejects(
+    cache.fetch('metrics', () => Promise.reject(new Error('backend offline')), { force: true }),
+    /backend offline/,
+  );
+
+  const snap = cache.getSnapshot<string>('metrics');
+  assert.equal(snap.hasData, true);
+  assert.equal(snap.data, 'ok_sample 1');
+  assert.equal(snap.error?.message, 'backend offline');
+});
+
+test('bindRealtimeInvalidation coalesces SSE bursts and honors shouldInvalidate guard', (t) => {
+  FakeEventSource.instances = [];
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+
+  const cache = new QueryCache({ defaultStaleTimeMs: 60_000 });
+  cache.setQueryData('libraries', [1]);
+  cache.setQueryData(['jobs', 'all'], [2]);
+  cache.setQueryData('playback', [3]);
+
+  let libsHits = 0;
+  let jobsHits = 0;
+  let playbackHits = 0;
+  cache.subscribe('libraries', () => {
+    libsHits += 1;
+  });
+  cache.subscribe(['jobs', 'all'], () => {
+    jobsHits += 1;
+  });
+  cache.subscribe('playback', () => {
+    playbackHits += 1;
+  });
+
+  let allowPlaystate = true;
+  const rt = new SharedRealtimeClient<RealtimeEventEnvelope>({
+    getUrl: () => 'http://127.0.0.1:8096/api/v1/events?access_token=tok',
+    EventSourceImpl: FakeEventSource,
+  });
+
+  const unbind = bindRealtimeInvalidation(
+    cache,
+    rt,
+    {
+      catalog_changed: ['libraries', 'jobs'],
+      jobs_changed: ['libraries', 'jobs'],
+      playstate_changed: () => (allowPlaystate ? ['playback'] : []),
+    },
+    { debounceMs: 300 },
+  );
+
+  rt.start();
+  const src = FakeEventSource.instances[0]!;
+  src.emitOpen();
+
+  // Rapid burst of 3 catalog/jobs events -> coalesced into a single invalidation pass.
+  src.emitEvent({ type: 'catalog_changed' });
+  src.emitEvent({ type: 'jobs_changed' });
+  src.emitEvent({ type: 'catalog_changed' });
+
+  assert.equal(libsHits, 0);
+  assert.equal(jobsHits, 0);
+
+  t.mock.timers.tick(300);
+  assert.equal(libsHits, 1);
+  assert.equal(jobsHits, 1);
+  assert.equal(playbackHits, 0);
+
+  // Suppressed playstate event while playing does not invalidate.
+  allowPlaystate = false;
+  src.emitEvent({ type: 'playstate_changed' });
+  t.mock.timers.tick(300);
+  assert.equal(playbackHits, 0);
+
+  // Allowed playstate event invalidates playback.
+  allowPlaystate = true;
+  src.emitEvent({ type: 'playstate_changed' });
+  t.mock.timers.tick(300);
+  assert.equal(playbackHits, 1);
+
+  unbind();
+  rt.stop();
+});
+
+test('serializeQueryKey and hashRouter helpers handle edge cases cleanly', () => {
+  assert.equal(serializeQueryKey('libraries'), 'libraries');
+  assert.equal(serializeQueryKey(['users', 'alice', 25, undefined]), 'users\x1falice\x1f25\x1f');
+
+  assert.equal(parsePositiveId('42'), 42);
+  assert.equal(parsePositiveId(' 7 '), 7);
+  assert.equal(parsePositiveId(99), 99);
+  assert.equal(parsePositiveId('0'), null);
+  assert.equal(parsePositiveId('-3'), null);
+  assert.equal(parsePositiveId('42abc'), null);
+  assert.equal(parsePositiveId('1.5'), null);
+  assert.equal(parsePositiveId(undefined), null);
+
+  const parsed = parseHashLocation('#/diagnostics?category=probe_failed&page=2');
+  assert.equal(parsed.path, 'diagnostics');
+  assert.deepEqual(parsed.segments, ['diagnostics']);
+  assert.equal(parsed.query, 'category=probe_failed&page=2');
+  assert.equal(parsed.params.get('category'), 'probe_failed');
+
+  const nested = parseHashLocation('#/metadata/123/');
+  assert.equal(nested.path, 'metadata/123');
+  assert.deepEqual(nested.segments, ['metadata', '123']);
+  assert.equal(nested.query, '');
+});

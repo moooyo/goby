@@ -1,50 +1,47 @@
-import { EditionPanel } from './metadata/EditionPanel';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { AdminApiError } from '../api/adminClient';
+import { ConfirmDialog, type ConfirmDialogSpec } from '@goby/shared/ConfirmDialog';
+import { useQuery, useQueryCache } from '@goby/shared/queryCache';
 import type {
   AdminClient,
   ArtworkSlot,
-  CatalogItemDetail,
+  ItemDetail,
   MetadataCandidate,
   MetadataDocument,
-  SplitVersionResponse,
+  SplitVersionResult,
 } from '../api/adminClient';
 import { useToast } from '../components/ToastStack';
+import { EditionPanel } from './metadata/EditionPanel';
 import { MetadataCodecPanel } from './metadata/MetadataCodecPanel';
-import { MetadataConfirmDialog } from './metadata/MetadataConfirmDialog';
 import { MetadataFieldsEditorPanel } from './metadata/MetadataFieldsEditorPanel';
 import { MetadataIdentityGraphPanel } from './metadata/MetadataIdentityGraphPanel';
 import { MetadataLocatorPanel } from './metadata/MetadataLocatorPanel';
 import { MetadataOverviewPanel } from './metadata/MetadataOverviewPanel';
 import { MetadataReidentifyPanel } from './metadata/MetadataReidentifyPanel';
-import {
-  METADATA_WORKSPACE_TABS,
-  type MetadataWorkspaceTab,
-  type PendingMetadataConfirm,
-} from './metadata/metadataHelpers';
+import { METADATA_WORKSPACE_TABS, type MetadataWorkspaceTab } from './metadata/metadataHelpers';
+
+interface MetadataBundle {
+  readonly doc: MetadataDocument;
+  readonly detail: ItemDetail | null;
+}
 
 export interface MetadataPageProps {
   client: AdminClient;
   initialItemId?: number;
   onItemLoaded?: (itemId: number) => void;
-  onUnauthorized: () => void;
 }
 
-export function MetadataPage({
-  client,
-  initialItemId,
-  onItemLoaded,
-  onUnauthorized,
-}: MetadataPageProps) {
+export function MetadataPage({ client, initialItemId, onItemLoaded }: MetadataPageProps) {
+  const queryCache = useQueryCache();
   const { pushToast } = useToast();
   const [itemIdInput, setItemIdInput] = useState(initialItemId ? String(initialItemId) : '');
-  const [loadedDoc, setLoadedDoc] = useState<MetadataDocument | null>(null);
-  const [loadedItemDetail, setLoadedItemDetail] = useState<CatalogItemDetail | null>(null);
+  const [activeItemId, setActiveItemId] = useState<number | null>(
+    initialItemId && Number.isSafeInteger(initialItemId) && initialItemId > 0
+      ? initialItemId
+      : null,
+  );
   const [activeTab, setActiveTab] = useState<MetadataWorkspaceTab>('details');
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
-  const [providers, setProviders] = useState<string[]>([]);
   const [unlocking, setUnlocking] = useState(false);
   const [reidApplyingKey, setReidApplyingKey] = useState<string | null>(null);
   const [artworkBusySlot, setArtworkBusySlot] = useState<ArtworkSlot | null>(null);
@@ -53,16 +50,17 @@ export function MetadataPage({
   const [mergeResetNonce, setMergeResetNonce] = useState(0);
 
   const [splitting, setSplitting] = useState(false);
-  const [splitResult, setSplitResult] = useState<SplitVersionResponse | null>(null);
+  const [splitResult, setSplitResult] = useState<SplitVersionResult | null>(null);
   const [splitResetNonce, setSplitResetNonce] = useState(0);
 
-  const [pendingConfirm, setPendingConfirm] = useState<PendingMetadataConfirm | null>(null);
-  const lastDeepLinkedIdRef = useRef<number | undefined>(undefined);
-  const requestSeqRef = useRef(0);
+  const [pendingConfirm, setPendingConfirm] = useState<ConfirmDialogSpec | null>(null);
+  const lastDeepLinkedIdRef = useRef<number | undefined>(initialItemId);
+  const activeItemIdRef = useRef<number | null>(activeItemId);
+  activeItemIdRef.current = activeItemId;
 
   const reportError = useCallback(
     (msg: string | null, toast = false) => {
-      setError(msg);
+      setActionError(msg);
       if (msg && toast) {
         pushToast('err', msg);
       }
@@ -70,85 +68,68 @@ export function MetadataPage({
     [pushToast],
   );
 
-  useEffect(() => {
-    let active = true;
-    void client
-      .listMetadataProviders()
-      .then((res) => {
-        if (active) {
-          setProviders(res.providers ?? []);
-        }
-      })
-      .catch((err: unknown) => {
-        if (!active) {
-          return;
-        }
-        if (err instanceof AdminApiError && err.status === 401) {
-          onUnauthorized();
-        }
-      });
-    return () => {
-      active = false;
-    };
-  }, [client, onUnauthorized]);
+  const providersQuery = useQuery(
+    ['metadata', 'providers'] as const,
+    (signal) => client.listMetadataProviders(signal),
+    { staleTimeMs: 60_000 },
+  );
+  const providers = providersQuery.data?.providers ?? [];
 
-  const loadItemById = useCallback(
-    async (itemId: number) => {
-      const reqId = ++requestSeqRef.current;
-      setLoading(true);
-      setError(null);
+  const itemQueryKey = activeItemId ? (['metadata', 'item', activeItemId] as const) : null;
+  const itemQuery = useQuery<MetadataBundle>(
+    itemQueryKey,
+    async (signal) => {
+      const [metaSettled, detailSettled] = await Promise.allSettled([
+        client.getItemMetadata(activeItemId!, signal),
+        client.getCatalogItem(activeItemId!, signal),
+      ]);
+      if (metaSettled.status === 'rejected') {
+        throw metaSettled.reason;
+      }
+      return {
+        doc: metaSettled.value,
+        detail: detailSettled.status === 'fulfilled' ? detailSettled.value : null,
+      };
+    },
+    {
+      staleTimeMs: 15_000,
+      onSuccess: (bundle) => {
+        onItemLoaded?.(bundle.doc.item_id);
+      },
+      onError: (err) => {
+        reportError(err.message || 'Failed to load item metadata.', true);
+      },
+    },
+  );
+
+  const loadedDoc = itemQuery.data?.doc ?? null;
+  const loadedItemDetail = itemQuery.data?.detail ?? null;
+  const loading = itemQuery.isLoading || itemQuery.isRefreshing;
+  const error = actionError ?? itemQuery.error?.message ?? null;
+
+  const updateCachedBundle = useCallback(
+    (itemId: number, updater: (prev: MetadataBundle | undefined) => MetadataBundle | undefined) => {
+      queryCache.setQueryData<MetadataBundle | undefined>(['metadata', 'item', itemId], updater);
+    },
+    [queryCache],
+  );
+
+  const navigateAndLoadItem = useCallback(
+    (itemId: number) => {
+      setItemIdInput(String(itemId));
+      lastDeepLinkedIdRef.current = itemId;
+      setActionError(null);
       setArtworkBusySlot(null);
       setReidApplyingKey(null);
       setSplitResult(null);
       setSplitResetNonce((n) => n + 1);
-
-      try {
-        const [metaSettled, detailSettled] = await Promise.allSettled([
-          client.getItemMetadata(itemId),
-          client.getCatalogItem(itemId),
-        ]);
-
-        if (reqId !== requestSeqRef.current) {
-          return;
-        }
-
-        if (
-          (metaSettled.status === 'rejected' &&
-            metaSettled.reason instanceof AdminApiError &&
-            metaSettled.reason.status === 401) ||
-          (detailSettled.status === 'rejected' &&
-            detailSettled.reason instanceof AdminApiError &&
-            detailSettled.reason.status === 401)
-        ) {
-          onUnauthorized();
-          return;
-        }
-
-        if (metaSettled.status === 'rejected') {
-          throw metaSettled.reason;
-        }
-
-        const doc = metaSettled.value;
-        setLoadedDoc(doc);
-        setLoadedItemDetail(detailSettled.status === 'fulfilled' ? detailSettled.value : null);
-        onItemLoaded?.(doc.item_id);
-      } catch (err: unknown) {
-        if (reqId !== requestSeqRef.current) {
-          return;
-        }
-        if (err instanceof AdminApiError && err.status === 401) {
-          onUnauthorized();
-          return;
-        }
-        const msg = err instanceof Error ? err.message : 'Failed to load item metadata.';
-        reportError(msg, true);
-      } finally {
-        if (reqId === requestSeqRef.current) {
-          setLoading(false);
-        }
+      if (activeItemIdRef.current === itemId) {
+        void itemQuery.refetch();
+      } else {
+        setActiveItemId(itemId);
       }
     },
-    [client, onItemLoaded, onUnauthorized, reportError],
+    [itemQuery.refetch],
   );
 
   // Auto-load item when navigated via deep-link #/metadata/<itemId>.
@@ -161,46 +142,44 @@ export function MetadataPage({
     ) {
       lastDeepLinkedIdRef.current = initialItemId;
       setItemIdInput(String(initialItemId));
-      void loadItemById(initialItemId);
+      setActionError(null);
+      setArtworkBusySlot(null);
+      setReidApplyingKey(null);
+      setSplitResult(null);
+      setSplitResetNonce((n) => n + 1);
+      setActiveItemId(initialItemId);
     }
-  }, [initialItemId, loadItemById]);
-
-  const navigateAndLoadItem = useCallback(
-    (itemId: number) => {
-      setItemIdInput(String(itemId));
-      lastDeepLinkedIdRef.current = itemId;
-      void loadItemById(itemId);
-    },
-    [loadItemById],
-  );
+  }, [initialItemId]);
 
   const handleMetadataUpdated = useCallback(
     (doc: MetadataDocument, message: string) => {
-      setLoadedDoc(doc);
+      updateCachedBundle(doc.item_id, (prev) => ({
+        doc,
+        detail: prev?.detail ?? null,
+      }));
       pushToast('ok', message);
     },
-    [pushToast],
+    [pushToast, updateCachedBundle],
   );
 
   async function executeUnlockFields(itemId: number, fields: string[], unlockAll: boolean) {
     setUnlocking(true);
-    setError(null);
+    setActionError(null);
     try {
       const updated = await client.unlockItemMetadataFields(itemId, {
         fields: unlockAll ? undefined : fields,
         unlock_all: unlockAll,
       });
-      setLoadedDoc(updated);
+      updateCachedBundle(updated.item_id, (prev) => ({
+        doc: updated,
+        detail: prev?.detail ?? null,
+      }));
       setPendingConfirm(null);
       const msg = unlockAll
         ? `Unlocked all metadata fields for item #${updated.item_id}.`
         : `Unlocked ${fields.length} field(s) for item #${updated.item_id} (${updated.locked_fields.length} still locked).`;
       pushToast('ok', msg);
     } catch (err: unknown) {
-      if (err instanceof AdminApiError && err.status === 401) {
-        onUnauthorized();
-        return;
-      }
       const msg = err instanceof Error ? err.message : 'Failed to unlock metadata fields.';
       reportError(msg, true);
       setPendingConfirm(null);
@@ -215,33 +194,24 @@ export function MetadataPage({
       return;
     }
     if (unlockAll) {
+      const targetId = loadedDoc.item_id;
+      const lockedCount = loadedDoc.locked_fields.length;
       setPendingConfirm({
-        kind: 'unlock_all',
-        itemId: loadedDoc.item_id,
-        lockedCount: loadedDoc.locked_fields.length,
+        title: `Unlock All Metadata Fields for Item #${targetId}?`,
+        description: (
+          <>
+            Unlocking all <strong>{lockedCount}</strong> locked field(s) allows future sidecar
+            imports and provider scrapes to overwrite your manual edits on item{' '}
+            <code>#{targetId}</code>.
+          </>
+        ),
+        confirmLabel: 'Unlock All Fields',
+        variant: 'danger',
+        onConfirm: () => void executeUnlockFields(targetId, [], true),
       });
       return;
     }
     void executeUnlockFields(loadedDoc.item_id, fields, false);
-  }
-
-  function handleRequestApplyCandidate(cand: MetadataCandidate, unlockAll: boolean) {
-    if (!loadedDoc) {
-      reportError('Load a catalog item first before applying a provider match.');
-      return;
-    }
-    const lockedCount = loadedDoc.locked_fields.length;
-    if (unlockAll || lockedCount > 0) {
-      setPendingConfirm({
-        kind: 'apply_match',
-        itemId: loadedDoc.item_id,
-        candidate: cand,
-        unlockAll,
-        lockedCount,
-      });
-      return;
-    }
-    void executeApplyCandidate(loadedDoc.item_id, cand, false);
   }
 
   async function executeApplyCandidate(
@@ -249,52 +219,84 @@ export function MetadataPage({
     cand: MetadataCandidate,
     unlockAll: boolean,
   ) {
-    const seqAtStart = requestSeqRef.current;
     const key = `${cand.provider}:${cand.external_id}`;
     setReidApplyingKey(key);
-    setError(null);
+    setActionError(null);
     try {
       const updated = await client.scrapeItemMetadata(itemId, {
         provider: cand.provider,
         external_id: cand.external_id,
         unlock_all: unlockAll,
       });
-      if (seqAtStart !== requestSeqRef.current) {
-        return;
-      }
-      setLoadedDoc(updated);
+      updateCachedBundle(updated.item_id, (prev) => ({
+        doc: updated,
+        detail: prev?.detail ?? null,
+      }));
       setPendingConfirm(null);
       void client
         .getCatalogItem(updated.item_id)
         .then((det) => {
-          if (seqAtStart === requestSeqRef.current) {
-            setLoadedItemDetail(det);
-          }
+          updateCachedBundle(updated.item_id, (prev) =>
+            prev ? { ...prev, detail: det } : prev,
+          );
         })
         .catch(() => {});
       const msg = `Applied match "${cand.title}" (${cand.provider}:${cand.external_id}) to item #${updated.item_id} (${updated.locked_fields.length} locked fields).`;
       pushToast('ok', msg);
     } catch (err: unknown) {
-      if (seqAtStart !== requestSeqRef.current) {
-        return;
-      }
-      if (err instanceof AdminApiError && err.status === 401) {
-        onUnauthorized();
-        return;
-      }
       const msg = err instanceof Error ? err.message : 'Failed to apply metadata match.';
       reportError(msg, true);
       setPendingConfirm(null);
     } finally {
-      if (seqAtStart === requestSeqRef.current) {
+      if (activeItemIdRef.current === itemId) {
         setReidApplyingKey(null);
       }
     }
   }
 
+  function handleRequestApplyCandidate(cand: MetadataCandidate, unlockAll: boolean) {
+    if (!loadedDoc) {
+      reportError('Load a catalog item first before applying a provider match.');
+      return;
+    }
+    const targetId = loadedDoc.item_id;
+    const lockedCount = loadedDoc.locked_fields.length;
+    if (unlockAll || lockedCount > 0) {
+      setPendingConfirm({
+        title: `Apply Provider Match to Item #${targetId}?`,
+        description: (
+          <>
+            Applying match <strong>{cand.title}</strong> (
+            <code>
+              {cand.provider}:{cand.external_id}
+            </code>
+            ) to item <code>#{targetId}</code>.{' '}
+            {unlockAll ? (
+              <>
+                <strong>Unlock all locked fields</strong> is checked — all{' '}
+                {lockedCount > 0 ? <strong>{lockedCount}</strong> : 'existing'} locked field(s) will
+                be unlocked and overwritten by provider metadata.
+              </>
+            ) : (
+              <>
+                This item currently has <strong>{lockedCount}</strong> locked field(s) that will be
+                preserved while unlocked fields are overwritten by provider metadata.
+              </>
+            )}
+          </>
+        ),
+        confirmLabel: unlockAll ? 'Unlock & Apply Match' : 'Apply Match',
+        variant: unlockAll ? 'danger' : 'primary',
+        onConfirm: () => void executeApplyCandidate(targetId, cand, unlockAll),
+      });
+      return;
+    }
+    void executeApplyCandidate(targetId, cand, false);
+  }
+
   async function executeMerge(targetId: number, sourceIds: number[]) {
     setMerging(true);
-    setError(null);
+    setActionError(null);
     try {
       const res = await client.mergeItems({
         target_item_id: targetId,
@@ -304,14 +306,8 @@ export function MetadataPage({
       setMergeResetNonce((n) => n + 1);
       const msg = `Merged ${res.merged_source_ids.length} source item(s) into #${res.target_item_id}: moved ${res.moved_versions} version(s), merged ${res.merged_playstates} playstate(s).`;
       pushToast('ok', msg);
-      if (loadedDoc?.item_id === res.target_item_id) {
-        void loadItemById(res.target_item_id);
-      }
+      queryCache.invalidateMany([['metadata', 'item', res.target_item_id], 'diagnostics']);
     } catch (err: unknown) {
-      if (err instanceof AdminApiError && err.status === 401) {
-        onUnauthorized();
-        return;
-      }
       const msg = err instanceof Error ? err.message : 'Failed to merge catalog items.';
       reportError(msg, true);
       setPendingConfirm(null);
@@ -321,9 +317,8 @@ export function MetadataPage({
   }
 
   async function executeSplitVersion(sourceItemId: number, versionId: number, newTitle?: string) {
-    const seqAtStart = requestSeqRef.current;
     setSplitting(true);
-    setError(null);
+    setActionError(null);
     try {
       const res = await client.splitVersion(sourceItemId, {
         version_id: versionId,
@@ -334,21 +329,15 @@ export function MetadataPage({
       setSplitResetNonce((n) => n + 1);
       const msg = `Split version #${res.moved_version_id} off item #${res.source_item_id} into new item #${res.new_item_id} (${res.copied_playstates} playstate(s) copied).`;
       pushToast('ok', msg);
-      if (loadedDoc?.item_id === sourceItemId) {
-        void client
-          .getCatalogItem(sourceItemId)
-          .then((det) => {
-            if (seqAtStart === requestSeqRef.current) {
-              setLoadedItemDetail(det);
-            }
-          })
-          .catch(() => {});
-      }
+      void client
+        .getCatalogItem(sourceItemId)
+        .then((det) => {
+          updateCachedBundle(sourceItemId, (prev) =>
+            prev ? { ...prev, detail: det } : prev,
+          );
+        })
+        .catch(() => {});
     } catch (err: unknown) {
-      if (err instanceof AdminApiError && err.status === 401) {
-        onUnauthorized();
-        return;
-      }
       const msg = err instanceof Error ? err.message : 'Failed to split media version.';
       reportError(msg, true);
       setPendingConfirm(null);
@@ -358,20 +347,17 @@ export function MetadataPage({
   }
 
   async function executeUploadArtwork(itemId: number, slot: ArtworkSlot, file: File) {
-    const seqAtStart = requestSeqRef.current;
     setArtworkBusySlot(slot);
-    setError(null);
+    setActionError(null);
     try {
       const updated = await client.uploadItemArtwork(itemId, slot, file);
-      if (seqAtStart !== requestSeqRef.current) {
-        return;
-      }
-      setLoadedDoc(updated);
+      updateCachedBundle(updated.item_id, (prev) => ({
+        doc: updated,
+        detail: prev?.detail ?? null,
+      }));
       try {
         const det = await client.getCatalogItem(updated.item_id);
-        if (seqAtStart === requestSeqRef.current) {
-          setLoadedItemDetail(det);
-        }
+        updateCachedBundle(updated.item_id, (prev) => (prev ? { ...prev, detail: det } : prev));
       } catch {
         // Keep metadata state even if catalog detail refresh fails transiently.
       }
@@ -380,58 +366,79 @@ export function MetadataPage({
         `Uploaded custom ${slot} artwork for item #${updated.item_id} (artwork field locked).`,
       );
     } catch (err: unknown) {
-      if (seqAtStart !== requestSeqRef.current) {
-        return;
-      }
-      if (err instanceof AdminApiError && err.status === 401) {
-        onUnauthorized();
-        return;
-      }
       const msg = err instanceof Error ? err.message : `Failed to upload ${slot} artwork.`;
       reportError(msg, true);
     } finally {
-      if (seqAtStart === requestSeqRef.current) {
+      if (activeItemIdRef.current === itemId) {
         setArtworkBusySlot(null);
       }
     }
   }
 
   async function executeDeleteArtwork(itemId: number, slot: ArtworkSlot) {
-    const seqAtStart = requestSeqRef.current;
     setArtworkBusySlot(slot);
-    setError(null);
+    setActionError(null);
     try {
       const updated = await client.deleteItemArtwork(itemId, slot);
-      if (seqAtStart !== requestSeqRef.current) {
-        return;
-      }
-      setLoadedDoc(updated);
+      updateCachedBundle(updated.item_id, (prev) => ({
+        doc: updated,
+        detail: prev?.detail ?? null,
+      }));
       setPendingConfirm(null);
       try {
         const det = await client.getCatalogItem(updated.item_id);
-        if (seqAtStart === requestSeqRef.current) {
-          setLoadedItemDetail(det);
-        }
+        updateCachedBundle(updated.item_id, (prev) => (prev ? { ...prev, detail: det } : prev));
       } catch {
         // Ignore transient detail refresh errors.
       }
       pushToast('ok', `Removed ${slot} artwork from item #${updated.item_id}.`);
     } catch (err: unknown) {
-      if (seqAtStart !== requestSeqRef.current) {
-        return;
-      }
-      if (err instanceof AdminApiError && err.status === 401) {
-        onUnauthorized();
-        return;
-      }
       const msg = err instanceof Error ? err.message : `Failed to remove ${slot} artwork.`;
       reportError(msg, true);
       setPendingConfirm(null);
     } finally {
-      if (seqAtStart === requestSeqRef.current) {
+      if (activeItemIdRef.current === itemId) {
         setArtworkBusySlot(null);
       }
     }
+  }
+
+  function requestMergeConfirm(targetId: number, sourceIds: number[]) {
+    setPendingConfirm({
+      title: `Confirm Lossless Merge into Item #${targetId}?`,
+      description: (
+        <>
+          Source item(s) <code>{sourceIds.map((id) => `#${id}`).join(', ')}</code> will be merged
+          into target item <code>#{targetId}</code>. All versions, playstates, collections, and
+          external IDs transfer transactionally, and source items will be removed.
+        </>
+      ),
+      confirmLabel: 'Confirm Merge',
+      variant: 'danger',
+      onConfirm: () => void executeMerge(targetId, sourceIds),
+    });
+  }
+
+  function requestSplitConfirm(sourceItemId: number, versionId: number, title?: string) {
+    setPendingConfirm({
+      title: `Split Version #${versionId} Off Item #${sourceItemId}?`,
+      description: (
+        <>
+          Version <code>#{versionId}</code> will be detached from item <code>#{sourceItemId}</code>{' '}
+          into a new standalone catalog item
+          {title ? (
+            <>
+              {' '}
+              titled <strong>{title}</strong>
+            </>
+          ) : null}
+          . User playstates will be copied losslessly.
+        </>
+      ),
+      confirmLabel: 'Confirm Split',
+      variant: 'danger',
+      onConfirm: () => void executeSplitVersion(sourceItemId, versionId, title),
+    });
   }
 
   const loadedVersions = loadedItemDetail?.versions ?? [];
@@ -464,7 +471,6 @@ export function MetadataPage({
         loading={loading}
         onLoadItemById={navigateAndLoadItem}
         onError={reportError}
-        onUnauthorized={onUnauthorized}
       />
 
       {!loadedDoc && (
@@ -489,15 +495,10 @@ export function MetadataPage({
               splitting={splitting}
               splitResult={splitResult}
               splitResetNonce={splitResetNonce}
-              onRequestMerge={(targetId, sourceIds) =>
-                setPendingConfirm({ kind: 'merge', targetId, sourceIds })
-              }
-              onRequestSplit={(sourceItemId, versionId, title) =>
-                setPendingConfirm({ kind: 'split', sourceItemId, versionId, title })
-              }
+              onRequestMerge={requestMergeConfirm}
+              onRequestSplit={requestSplitConfirm}
               onLoadItemById={navigateAndLoadItem}
               onError={reportError}
-              onUnauthorized={onUnauthorized}
             />
           </details>
         </>
@@ -511,9 +512,22 @@ export function MetadataPage({
             loadedVersions={loadedVersions}
             artworkBusySlot={artworkBusySlot}
             onUploadArtwork={(slot, file) => void executeUploadArtwork(loadedDoc.item_id, slot, file)}
-            onRequestDeleteArtwork={(slot) =>
-              setPendingConfirm({ kind: 'delete_artwork', itemId: loadedDoc.item_id, slot })
-            }
+            onRequestDeleteArtwork={(slot) => {
+              const targetId = loadedDoc.item_id;
+              setPendingConfirm({
+                title: `Remove ${slot} Artwork from Item #${targetId}?`,
+                description: (
+                  <>
+                    The <code>{slot}</code> artwork binding will be cleared from item{' '}
+                    <code>#{targetId}</code>. The <code>artwork</code> field remains locked so
+                    background scrapes do not overwrite your choice until you unlock it.
+                  </>
+                ),
+                confirmLabel: 'Remove Artwork',
+                variant: 'danger',
+                onConfirm: () => void executeDeleteArtwork(targetId, slot),
+              });
+            }}
             onArtworkValidationError={(msg) => reportError(msg, true)}
           />
 
@@ -554,7 +568,6 @@ export function MetadataPage({
                 onMetadataUpdated={handleMetadataUpdated}
                 onUnlockFields={handleUnlockFields}
                 onError={reportError}
-                onUnauthorized={onUnauthorized}
               />
             )}
 
@@ -567,7 +580,6 @@ export function MetadataPage({
                 applyingKey={reidApplyingKey}
                 onRequestApplyCandidate={handleRequestApplyCandidate}
                 onError={reportError}
-                onUnauthorized={onUnauthorized}
               />
             )}
 
@@ -579,17 +591,19 @@ export function MetadataPage({
                     client={client}
                     itemId={loadedDoc.item_id}
                     versions={loadedVersions}
-                    onUnauthorized={onUnauthorized}
                     onSaved={(id, saved) => {
-                      setLoadedItemDetail((item) =>
-                        item?.id === loadedDoc.item_id
+                      updateCachedBundle(loadedDoc.item_id, (prev) =>
+                        prev?.detail?.id === loadedDoc.item_id
                           ? {
-                              ...item,
-                              versions: item.versions?.map((v) =>
-                                v.id === id ? { ...v, ...saved } : v,
-                              ),
+                              ...prev,
+                              detail: {
+                                ...prev.detail,
+                                versions: prev.detail.versions?.map((v) =>
+                                  v.id === id ? { ...v, ...saved } : v,
+                                ),
+                              },
                             }
-                          : item,
+                          : prev,
                       );
                       pushToast(
                         'ok',
@@ -611,15 +625,10 @@ export function MetadataPage({
                   splitting={splitting}
                   splitResult={splitResult}
                   splitResetNonce={splitResetNonce}
-                  onRequestMerge={(targetId, sourceIds) =>
-                    setPendingConfirm({ kind: 'merge', targetId, sourceIds })
-                  }
-                  onRequestSplit={(sourceItemId, versionId, title) =>
-                    setPendingConfirm({ kind: 'split', sourceItemId, versionId, title })
-                  }
+                  onRequestMerge={requestMergeConfirm}
+                  onRequestSplit={requestSplitConfirm}
                   onLoadItemById={navigateAndLoadItem}
                   onError={reportError}
-                  onUnauthorized={onUnauthorized}
                 />
               </>
             )}
@@ -631,29 +640,20 @@ export function MetadataPage({
                 loadedDoc={loadedDoc}
                 onMetadataUpdated={handleMetadataUpdated}
                 onError={reportError}
-                onUnauthorized={onUnauthorized}
               />
             )}
           </div>
         </>
       )}
 
-      <MetadataConfirmDialog
-        pendingConfirm={pendingConfirm}
+      <ConfirmDialog
+        open={pendingConfirm !== null}
+        title={pendingConfirm?.title ?? ''}
+        description={pendingConfirm?.description ?? null}
+        confirmLabel={pendingConfirm?.confirmLabel}
+        variant={pendingConfirm?.variant ?? 'danger'}
         busy={confirmBusy}
-        onConfirm={(confirm) => {
-          if (confirm.kind === 'unlock_all') {
-            void executeUnlockFields(confirm.itemId, [], true);
-          } else if (confirm.kind === 'apply_match') {
-            void executeApplyCandidate(confirm.itemId, confirm.candidate, confirm.unlockAll);
-          } else if (confirm.kind === 'merge') {
-            void executeMerge(confirm.targetId, confirm.sourceIds);
-          } else if (confirm.kind === 'split') {
-            void executeSplitVersion(confirm.sourceItemId, confirm.versionId, confirm.title);
-          } else if (confirm.kind === 'delete_artwork') {
-            void executeDeleteArtwork(confirm.itemId, confirm.slot);
-          }
-        }}
+        onConfirm={() => pendingConfirm?.onConfirm()}
         onCancel={() => setPendingConfirm(null)}
       />
     </section>

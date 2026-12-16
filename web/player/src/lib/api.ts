@@ -1,13 +1,13 @@
-// Consumer Player Native API v1 client wrapper around web/shared/nativeSdk.ts.
+// Consumer Player Native API v1 client wrapper around @goby/shared/nativeSdk.
 // 100% protocol-neutral: uses ONLY /api/v1/* and /media/v1/* with millisecond timestamps.
 
 import {
   GobyNativeClient,
   type MeResponse,
-  type NativeUser,
-} from '../../../shared/nativeSdk.ts';
+  type User,
+} from '@goby/shared/nativeSdk';
 
-export * from '../../../shared/nativeSdk.ts';
+export * from '@goby/shared/nativeSdk';
 
 const SESSION_STORAGE_KEY = 'goby.player.native.session.v1';
 const DEVICE_STORAGE_KEY = 'goby.player.device.v1';
@@ -16,7 +16,7 @@ const CLIENT_NAME = 'goby-web-player';
 export interface PlayerAuthSession {
   token: string;
   sessionId: number;
-  user: NativeUser;
+  user: User;
 }
 
 interface StorageLike {

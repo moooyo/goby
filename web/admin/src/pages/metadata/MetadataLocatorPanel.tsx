@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent, KeyboardEvent } from 'react';
-import { AdminApiError } from '../../api/adminClient';
-import type { AdminClient, CatalogSearchItem, MetadataDocument } from '../../api/adminClient';
+import type { AdminClient, ItemSummary, MetadataDocument } from '../../api/adminClient';
 import {
   INSTANT_SEARCH_DEBOUNCE_MS,
   INSTANT_SEARCH_LIMIT,
@@ -17,7 +16,6 @@ export interface MetadataLocatorPanelProps {
   loading: boolean;
   onLoadItemById: (itemId: number) => void;
   onError: (message: string | null, toast?: boolean) => void;
-  onUnauthorized: () => void;
 }
 
 export function MetadataLocatorPanel({
@@ -28,10 +26,9 @@ export function MetadataLocatorPanel({
   loading,
   onLoadItemById,
   onError,
-  onUnauthorized,
 }: MetadataLocatorPanelProps) {
   const [searchQuery, setSearchQuery] = useState('');
-  const [searchResults, setSearchResults] = useState<CatalogSearchItem[]>([]);
+  const [searchResults, setSearchResults] = useState<ItemSummary[]>([]);
   const [searching, setSearching] = useState(false);
   const [hasSearched, setHasSearched] = useState(false);
   const [activeIndex, setActiveIndex] = useState(-1);
@@ -65,10 +62,6 @@ export function MetadataLocatorPanel({
         if (reqSeq !== searchSeqRef.current) {
           return;
         }
-        if (err instanceof AdminApiError && err.status === 401) {
-          onUnauthorized();
-          return;
-        }
         const msg = err instanceof Error ? err.message : 'Failed to search catalog items.';
         onError(msg, true);
       } finally {
@@ -77,7 +70,7 @@ export function MetadataLocatorPanel({
         }
       }
     },
-    [client, onError, onUnauthorized],
+    [client, onError],
   );
 
   // Instant debounced catalog search when typing >= 2 characters.
@@ -113,7 +106,7 @@ export function MetadataLocatorPanel({
     el?.scrollIntoView?.({ block: 'nearest' });
   }, [activeIndex]);
 
-  function handleSelectSearchItem(item: CatalogSearchItem) {
+  function handleSelectSearchItem(item: ItemSummary) {
     clearPendingDebounce();
     onItemIdInputChange(String(item.id));
     onLoadItemById(item.id);

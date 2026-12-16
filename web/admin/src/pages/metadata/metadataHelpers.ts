@@ -1,9 +1,7 @@
 import { formatBitrate, formatBytes } from '../../lib/format.ts';
 import type {
-  ArtworkSlot,
   CanonicalKind,
-  CatalogMediaVersion,
-  MetadataCandidate,
+  MediaVersion,
   MetadataFormat,
 } from '../../api/adminClient.ts';
 
@@ -60,19 +58,6 @@ export function stepSearchSelectionIndex(
   }
   return currentIndex - 1;
 }
-
-export type PendingMetadataConfirm =
-  | { kind: 'unlock_all'; itemId: number; lockedCount: number }
-  | {
-      kind: 'apply_match';
-      itemId: number;
-      candidate: MetadataCandidate;
-      unlockAll: boolean;
-      lockedCount: number;
-    }
-  | { kind: 'merge'; targetId: number; sourceIds: number[] }
-  | { kind: 'split'; sourceItemId: number; versionId: number; title?: string }
-  | { kind: 'delete_artwork'; itemId: number; slot: ArtworkSlot };
 
 export function listToCsv(values?: string[]): string {
   return (values ?? []).join(', ');
@@ -134,7 +119,7 @@ export function formatConfidencePercent(
   return { label: `${clamped}% match`, badgeClass };
 }
 
-export function describeMediaVersion(version: CatalogMediaVersion): {
+export function describeMediaVersion(version: MediaVersion): {
   summary: string;
   filePath: string;
   sizeLabel: string;

@@ -1,6 +1,6 @@
 // Pure WebVTT / SRT cue parser and active-cue lookup for secondary (dual) subtitles.
 
-import type { SubtitleTrackDTO } from '../api.ts';
+import type { PlaybackSubtitleTrack } from '../api.ts';
 import { isVttOrSrtCodec, srtToWebVtt } from './vtt.ts';
 
 export interface ParsedVttCue {
@@ -115,9 +115,9 @@ export function findActiveVttCues(
 }
 
 export function listSecondarySubtitleCandidates(
-  tracks: readonly SubtitleTrackDTO[] | undefined,
+  tracks: readonly PlaybackSubtitleTrack[] | undefined,
   primarySubIdx: number,
-): SubtitleTrackDTO[] {
+): PlaybackSubtitleTrack[] {
   if (!tracks || tracks.length === 0) return [];
   return tracks.filter(
     (t) => t.index !== primarySubIdx && Boolean(t.url) && isVttOrSrtCodec(t.codec),

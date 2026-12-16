@@ -7,7 +7,7 @@ import { NativeApiError, PlayerApiClient } from './api.ts';
 import type {
   HomeResponse,
   ItemDetail,
-  NativeUser,
+  User,
   PlaybackSessionResponse,
 } from './api.ts';
 import { buildClientCapability } from './capabilities.ts';
@@ -44,7 +44,7 @@ class MemoryStorage {
   }
 }
 
-const SAMPLE_USER: NativeUser = {
+const SAMPLE_USER: User = {
   id: 7,
   username: 'alice',
   role: 'user',

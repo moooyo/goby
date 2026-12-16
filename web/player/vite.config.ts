@@ -1,7 +1,9 @@
+import { fileURLToPath } from 'node:url';
 import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 
 const apiTarget = process.env.GOBY_DEV_API ?? 'http://127.0.0.1:8096';
+const sharedDir = fileURLToPath(new URL('../shared', import.meta.url));
 
 /**
  * Rewrites jassub's fallback `new URL('./wasm/jassub-worker.{wasm,js}', import.meta.url)`
@@ -27,6 +29,12 @@ function dropLegacyJassubWasm(): Plugin {
 export default defineConfig({
   plugins: [dropLegacyJassubWasm(), react()],
   base: '/',
+  resolve: {
+    alias: [
+      { find: /^@goby\/shared$/, replacement: `${sharedDir}/index.ts` },
+      { find: '@goby/shared', replacement: sharedDir },
+    ],
+  },
   optimizeDeps: { exclude: ['jassub'] },
   build: {
     outDir: 'dist',

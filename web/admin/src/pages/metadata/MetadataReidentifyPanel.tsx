@@ -1,6 +1,5 @@
 import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
-import { AdminApiError } from '../../api/adminClient';
 import type {
   AdminClient,
   CanonicalKind,
@@ -16,7 +15,6 @@ export interface MetadataReidentifyPanelProps {
   applyingKey: string | null;
   onRequestApplyCandidate: (candidate: MetadataCandidate, unlockAll: boolean) => void;
   onError: (message: string | null, toast?: boolean) => void;
-  onUnauthorized: () => void;
 }
 
 export function MetadataReidentifyPanel({
@@ -26,7 +24,6 @@ export function MetadataReidentifyPanel({
   applyingKey,
   onRequestApplyCandidate,
   onError,
-  onUnauthorized,
 }: MetadataReidentifyPanelProps) {
   const [reidProvider, setReidProvider] = useState('');
   const [reidQuery, setReidQuery] = useState(loadedDoc.metadata.title ?? '');
@@ -79,10 +76,6 @@ export function MetadataReidentifyPanel({
       setReidCandidates(res.candidates ?? []);
       setReidHasSearched(true);
     } catch (err: unknown) {
-      if (err instanceof AdminApiError && err.status === 401) {
-        onUnauthorized();
-        return;
-      }
       const msg = err instanceof Error ? err.message : 'Failed to search metadata providers.';
       onError(msg, true);
     } finally {

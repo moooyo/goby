@@ -1,5 +1,5 @@
 import { memo, useEffect, useState, type RefObject } from 'react';
-import type { MarkerDTO, SubtitleTrackDTO } from '../../lib/api.ts';
+import type { PlaybackMarker, PlaybackSubtitleTrack } from '../../lib/api.ts';
 import { formatSubtitleLabel, formatTimestampMs } from '../../lib/format.ts';
 import type { QualityOption } from '../../lib/quality.ts';
 import { formatPlaybackSpeedLabel, PLAYBACK_SPEED_OPTIONS } from '../../lib/upNext.ts';
@@ -22,7 +22,7 @@ interface PlayerScrubberProps {
   prerollMs: number;
   effectiveDurationMs: number;
   scrubPreview: ScrubPreviewState | null;
-  chapters: readonly MarkerDTO[];
+  chapters: readonly PlaybackMarker[];
   onScrubTrackPointerMove: (clientX: number) => void;
   onScrubTrackPointerLeave: () => void;
   onScrubPointerDown: (currentMs: number) => void;
@@ -252,11 +252,11 @@ export interface PlayerControlsBarProps {
   isFullscreen?: boolean;
   effectiveDurationMs: number;
   scrubPreview: ScrubPreviewState | null;
-  chapters: readonly MarkerDTO[];
-  activeChapter: MarkerDTO | null;
+  chapters: readonly PlaybackMarker[];
+  activeChapter: PlaybackMarker | null;
   qualityOptions: readonly QualityOption[];
   activeQualityOptionId: string;
-  secondarySubCandidates: readonly SubtitleTrackDTO[];
+  secondarySubCandidates: readonly PlaybackSubtitleTrack[];
   hasLocalSubtitle: boolean;
   showSubTune: boolean;
   canUpdatePrefs: boolean;

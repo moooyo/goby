@@ -8,7 +8,7 @@ import {
   type RefObject,
   type SetStateAction,
 } from 'react';
-import type { ItemSummary, MarkerDTO } from '../../lib/api.ts';
+import type { ItemSummary, PlaybackMarker } from '../../lib/api.ts';
 import { formatTimestampMs } from '../../lib/format.ts';
 import { stepPlaybackSpeed } from '../../lib/upNext.ts';
 import { formatSubtitleOffsetMs } from '../../lib/preferences.ts';
@@ -42,7 +42,7 @@ export interface UsePlayerInputOptions {
   setShowMobileSheet: Dispatch<SetStateAction<boolean>>;
   effectiveDurationMs: number;
   pipSupported: boolean;
-  activeMarker: MarkerDTO | undefined;
+  activeMarker: PlaybackMarker | undefined;
   upNextVisible?: boolean;
   nextEpisode: ItemSummary | null;
   hasOnPlayItem: boolean;

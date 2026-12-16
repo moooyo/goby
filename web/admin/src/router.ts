@@ -1,3 +1,5 @@
+import { parseHashLocation, parsePositiveId } from '@goby/shared/hashRouter';
+
 export type AdminSection =
   | 'overview'
   | 'users'
@@ -63,28 +65,19 @@ export function isAdminSection(value: string): value is AdminSection {
  * (section plus optional deep-linked metadata itemId or diagnostics category).
  */
 export function parseAdminRoute(hash: string): AdminRoute {
-  const withoutHash = hash.replace(/^#/, '');
-  const queryIdx = withoutHash.indexOf('?');
-  const withoutQuery = queryIdx >= 0 ? withoutHash.slice(0, queryIdx) : withoutHash;
-  const queryString = queryIdx >= 0 ? withoutHash.slice(queryIdx + 1) : '';
-  const trimmed = withoutQuery.replace(/^\/+|\/+$/g, '');
-  const segments = trimmed ? trimmed.split('/') : [];
+  const { segments, params } = parseHashLocation(hash);
   const rawFirst = (segments[0] ?? '').toLowerCase();
   const resolvedSection = ADMIN_SECTION_ALIASES[rawFirst] ?? rawFirst;
   if (!isAdminSection(resolvedSection)) {
     return { section: DEFAULT_ADMIN_SECTION };
   }
   if (resolvedSection === 'metadata' && segments.length >= 2) {
-    const rawId = segments[1] ?? '';
-    if (/^\d+$/.test(rawId)) {
-      const parsed = Number.parseInt(rawId, 10);
-      if (Number.isSafeInteger(parsed) && parsed > 0) {
-        return { section: 'metadata', itemId: parsed };
-      }
+    const parsed = parsePositiveId(segments[1]);
+    if (parsed !== null) {
+      return { section: 'metadata', itemId: parsed };
     }
   }
-  if (resolvedSection === 'diagnostics' && queryString) {
-    const params = new URLSearchParams(queryString);
+  if (resolvedSection === 'diagnostics') {
     const rawCategory = (params.get('category') ?? '').trim().toLowerCase();
     if (isDiagnosticsCategory(rawCategory)) {
       return { section: 'diagnostics', category: rawCategory };

@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
-import { AdminApiError } from '../../api/adminClient';
 import type { AdminClient, LibraryKind, LibrarySummary } from '../../api/adminClient';
 import { LIBRARY_KINDS } from './librariesHelpers';
 
@@ -10,7 +9,6 @@ export interface LibraryCreatePanelProps {
   onCreated: (library: LibrarySummary) => Promise<void> | void;
   onError: (message: string) => void;
   onClose?: () => void;
-  onUnauthorized: () => void;
 }
 
 export function LibraryCreatePanel({
@@ -19,7 +17,6 @@ export function LibraryCreatePanel({
   onCreated,
   onError,
   onClose,
-  onUnauthorized,
 }: LibraryCreatePanelProps) {
   const [newName, setNewName] = useState('');
   const [newKind, setNewKind] = useState<LibraryKind>('movie');
@@ -55,10 +52,6 @@ export function LibraryCreatePanel({
       setNewStorageUri('');
       await onCreated(created);
     } catch (err: unknown) {
-      if (err instanceof AdminApiError && err.status === 401) {
-        onUnauthorized();
-        return;
-      }
       const msg = err instanceof Error ? err.message : 'Failed to create library.';
       onError(msg);
     } finally {

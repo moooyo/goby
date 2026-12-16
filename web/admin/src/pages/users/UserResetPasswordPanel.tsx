@@ -1,14 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
-import type { AdminUser } from '../../api/adminClient';
+import type { User } from '../../api/adminClient';
 import { validateResetPassword } from './usersHelpers';
 
 export interface UserResetPasswordPanelProps {
-  user: AdminUser;
+  user: User;
   isCurrentUser: boolean;
   resetting: boolean;
   focusNonce: number;
-  onSubmitPassword: (user: AdminUser, password: string) => void;
+  onSubmitPassword: (user: User, password: string) => void;
   onClose: () => void;
 }
 

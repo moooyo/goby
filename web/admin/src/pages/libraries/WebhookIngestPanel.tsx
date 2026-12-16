@@ -14,7 +14,6 @@ export interface WebhookIngestPanelProps {
   libraries: LibrarySummary[];
   onIngested: (res: WebhookIngestResponse) => void;
   onError: (message: string) => void;
-  onUnauthorized: () => void;
 }
 
 export function WebhookIngestPanel({
@@ -22,7 +21,6 @@ export function WebhookIngestPanel({
   libraries,
   onIngested,
   onError,
-  onUnauthorized,
 }: WebhookIngestPanelProps) {
   const [webhookLibraryId, setWebhookLibraryId] = useState('');
   const [webhookPathsText, setWebhookPathsText] = useState('');
@@ -62,11 +60,9 @@ export function WebhookIngestPanel({
       onIngested(res);
     } catch (err: unknown) {
       const classified = classifyWebhookIngestError(err, trimmedWebhookToken);
-      if (classified.shouldLogout) {
-        onUnauthorized();
-        return;
+      if (!classified.shouldLogout) {
+        onError(classified.message);
       }
-      onError(classified.message);
     } finally {
       setTriggeringWebhook(false);
     }

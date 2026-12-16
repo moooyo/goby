@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import type { NativeStreamTrackDTO } from '../../../../shared/nativeSdk.ts';
+import type { NativeStreamTrackDTO } from '@goby/shared/nativeSdk';
 import {
   bufferedAheadSec,
   buildSegmentUrl,

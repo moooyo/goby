@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { useQuery, useQueryCache } from '@goby/shared/queryCache';
 import {
   api,
   type ItemDetail,
@@ -11,10 +12,16 @@ import { DetailHeroSection } from './detail/DetailHeroSection.tsx';
 import { DetailCreditsShelf, DetailShelvesSection } from './detail/DetailShelvesSection.tsx';
 import { defaultVersion, isPlayableDetailKind } from './detail/detailHelpers.ts';
 
+interface DetailBundle {
+  readonly item: ItemDetail;
+  readonly seasons: ItemSummary[];
+  readonly fallbackEpisodes: ItemSummary[];
+  readonly albumTracks: ItemSummary[];
+}
+
 interface DetailPageProps {
   itemId: number;
   initialSeasonId?: number;
-  revision: number;
   allowDownload?: boolean;
   isAdmin?: boolean;
   onBack: () => void;
@@ -30,7 +37,6 @@ interface DetailPageProps {
 export function DetailPage({
   itemId,
   initialSeasonId,
-  revision,
   allowDownload = false,
   isAdmin = false,
   onBack,
@@ -42,135 +48,100 @@ export function DetailPage({
   onStateChanged,
   onNotify,
 }: DetailPageProps) {
-  const [detail, setDetail] = useState<ItemDetail | null>(null);
+  const queryCache = useQueryCache();
   const [selectedVersionId, setSelectedVersionId] = useState<number | null>(null);
-  const [seasons, setSeasons] = useState<ItemSummary[]>([]);
   const [selectedSeasonId, setSelectedSeasonId] = useState<number | null>(null);
-  const [episodes, setEpisodes] = useState<ItemSummary[]>([]);
-  const [albumTracks, setAlbumTracks] = useState<ItemSummary[]>([]);
-  const [episodesLoading, setEpisodesLoading] = useState(false);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
   const [busyAction, setBusyAction] = useState(false);
   const [failedPosterSrc, setFailedPosterSrc] = useState('');
   const [showListPicker, setShowListPicker] = useState(false);
-  const [retryNonce, setRetryNonce] = useState(0);
 
-  const loadedItemIdRef = useRef<number | null>(null);
-  const loadedEpisodesKeyRef = useRef<string>('');
   const initialSeasonIdRef = useRef<number | undefined>(initialSeasonId);
   initialSeasonIdRef.current = initialSeasonId;
 
   useEffect(() => {
-    const controller = new AbortController();
-    const isItemChange = loadedItemIdRef.current !== itemId;
-    if (isItemChange) {
-      loadedItemIdRef.current = null;
-      loadedEpisodesKeyRef.current = '';
-      setDetail(null);
-      setLoading(true);
-      setError('');
-      setFailedPosterSrc('');
-      setSelectedVersionId(null);
-      setSeasons([]);
-      setEpisodes([]);
-      setAlbumTracks([]);
-      setSelectedSeasonId(null);
-      setShowListPicker(false);
-    } else if (error) {
-      setLoading(true);
-      setError('');
-    }
+    setFailedPosterSrc('');
+    setSelectedVersionId(null);
+    setSelectedSeasonId(null);
+    setShowListPicker(false);
+  }, [itemId]);
 
-    api
-      .getItem(itemId, controller.signal)
-      .then(async (item) => {
-        if (controller.signal.aborted) return;
-        loadedItemIdRef.current = item.id;
-        setDetail(item);
-        setSelectedVersionId((prev) =>
-          prev && (item.versions ?? []).some((v) => v.id === prev)
-            ? prev
-            : null,
-        );
-        if (item.kind === 'series') {
-          const seasonResp = await api.getSeriesSeasons(item.id, controller.signal);
-          if (controller.signal.aborted) return;
-          const seasonList = seasonResp.items ?? [];
-          const onlySeasons = seasonList.filter((entry) => entry.kind === 'season');
-          if (onlySeasons.length > 0) {
-            setSeasons(onlySeasons);
-            const desiredSeason = initialSeasonIdRef.current;
-            setSelectedSeasonId((prev) => {
-              if (prev && onlySeasons.some((s) => s.id === prev)) return prev;
-              if (desiredSeason && onlySeasons.some((s) => s.id === desiredSeason)) {
-                return desiredSeason;
-              }
-              return onlySeasons[0]!.id;
-            });
-          } else {
-            setSeasons([]);
-            setSelectedSeasonId(null);
-            setEpisodes(seasonList.filter((entry) => entry.kind === 'episode'));
-          }
-        } else if (item.kind === 'season' && item.series_id) {
-          const epResp = await api.getSeriesEpisodes(item.series_id, item.id, controller.signal);
-          if (!controller.signal.aborted) {
-            setEpisodes(epResp.items ?? []);
-          }
-        } else if (item.kind === 'album') {
-          const trackResp = await api.getSeriesSeasons(item.id, controller.signal);
-          if (!controller.signal.aborted) {
-            setAlbumTracks((trackResp.items ?? []).filter((entry) => entry.kind === 'track'));
-          }
+  const itemQueryKey = ['item', itemId] as const;
+  const itemQuery = useQuery<DetailBundle>(
+    itemQueryKey,
+    async (signal) => {
+      const item = await api.getItem(itemId, signal);
+      let seasons: ItemSummary[] = [];
+      let fallbackEpisodes: ItemSummary[] = [];
+      let albumTracks: ItemSummary[] = [];
+      if (item.kind === 'series') {
+        const seasonResp = await api.getSeriesSeasons(item.id, signal);
+        const seasonList = seasonResp.items ?? [];
+        const onlySeasons = seasonList.filter((entry) => entry.kind === 'season');
+        if (onlySeasons.length > 0) {
+          seasons = onlySeasons;
+        } else {
+          fallbackEpisodes = seasonList.filter((entry) => entry.kind === 'episode');
         }
-      })
-      .catch((err) => {
-        if (!controller.signal.aborted && isItemChange) {
-          setError(err instanceof Error ? err.message : 'Failed to load item details.');
-        }
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) {
-          setLoading(false);
-        }
+      } else if (item.kind === 'season' && item.series_id) {
+        const epResp = await api.getSeriesEpisodes(item.series_id, item.id, signal);
+        fallbackEpisodes = epResp.items ?? [];
+      } else if (item.kind === 'album') {
+        const trackResp = await api.getSeriesSeasons(item.id, signal);
+        albumTracks = (trackResp.items ?? []).filter((entry) => entry.kind === 'track');
+      }
+      return { item, seasons, fallbackEpisodes, albumTracks };
+    },
+    { staleTimeMs: 30_000 },
+  );
+
+  const detail = itemQuery.data?.item ?? null;
+  const seasons = itemQuery.data?.seasons ?? [];
+  const albumTracks = itemQuery.data?.albumTracks ?? [];
+
+  useEffect(() => {
+    if (!detail) return;
+    setSelectedVersionId((prev) =>
+      prev && (detail.versions ?? []).some((v) => v.id === prev) ? prev : null,
+    );
+    if (detail.kind === 'series' && seasons.length > 0) {
+      const desiredSeason = initialSeasonIdRef.current;
+      setSelectedSeasonId((prev) => {
+        if (prev && seasons.some((s) => s.id === prev)) return prev;
+        if (desiredSeason && seasons.some((s) => s.id === desiredSeason)) return desiredSeason;
+        return seasons[0]!.id;
       });
-
-    return () => controller.abort();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [itemId, revision, retryNonce]);
+    } else if (detail.kind !== 'series') {
+      setSelectedSeasonId(null);
+    }
+  }, [detail, seasons]);
 
   const detailId = detail?.id;
   const detailKind = detail?.kind;
 
-  useEffect(() => {
-    if (!detailId || detailKind !== 'series' || !selectedSeasonId) return;
-    const controller = new AbortController();
-    const epKey = `${detailId}:${selectedSeasonId}`;
-    const isSeasonChange = loadedEpisodesKeyRef.current !== epKey;
-    if (isSeasonChange) {
-      setEpisodesLoading(true);
-    }
-    api
-      .getSeriesEpisodes(detailId, selectedSeasonId, controller.signal)
-      .then((resp) => {
-        if (!controller.signal.aborted) {
-          loadedEpisodesKeyRef.current = epKey;
-          setEpisodes(resp.items ?? []);
-        }
-      })
-      .catch((err) => {
-        if (!controller.signal.aborted && isSeasonChange) {
-          onNotify(err instanceof Error ? err.message : 'Failed to load episodes.');
-        }
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) {
-          setEpisodesLoading(false);
-        }
-      });
-    return () => controller.abort();
-  }, [detailId, detailKind, selectedSeasonId, revision, retryNonce, onNotify]);
+  const episodesQuery = useQuery(
+    detailId && detailKind === 'series' && selectedSeasonId
+      ? (['item', detailId, 'episodes', selectedSeasonId] as const)
+      : null,
+    (signal) => api.getSeriesEpisodes(detailId!, selectedSeasonId!, signal),
+    {
+      staleTimeMs: 30_000,
+      onError: (err) => onNotify(err.message || 'Failed to load episodes.'),
+    },
+  );
+
+  const episodes =
+    detailKind === 'series' && selectedSeasonId
+      ? (episodesQuery.data?.items ?? [])
+      : (itemQuery.data?.fallbackEpisodes ?? []);
+  const episodesLoading = episodesQuery.isLoading;
+  const loading = itemQuery.isLoading;
+  const error = itemQuery.error?.message ?? '';
+
+  function patchCachedDetail(updater: (prev: ItemDetail) => ItemDetail) {
+    queryCache.setQueryData<DetailBundle | undefined>(itemQueryKey, (prev) =>
+      prev ? { ...prev, item: updater(prev.item) } : prev,
+    );
+  }
 
   async function toggleWatched() {
     if (!detail || busyAction) return;
@@ -178,22 +149,18 @@ export function DetailPage({
     try {
       const next = !detail.user_state.watched;
       const updated = await api.setWatched(detail.id, next);
-      setDetail((prev) =>
-        prev
-          ? {
-              ...prev,
-              user_state: {
-                ...prev.user_state,
-                watched: updated.watched,
-                position_ms: updated.position_ms,
-                play_count: updated.play_count,
-                favorite: updated.favorite,
-                last_played_unix: updated.last_played_unix,
-                played_percent: updated.watched ? 100 : 0,
-              },
-            }
-          : prev,
-      );
+      patchCachedDetail((prev) => ({
+        ...prev,
+        user_state: {
+          ...prev.user_state,
+          watched: updated.watched,
+          position_ms: updated.position_ms,
+          play_count: updated.play_count,
+          favorite: updated.favorite,
+          last_played_unix: updated.last_played_unix,
+          played_percent: updated.watched ? 100 : 0,
+        },
+      }));
       onStateChanged();
       onNotify(updated.watched ? 'Marked as watched.' : 'Marked as unwatched.');
     } catch (err) {
@@ -209,17 +176,13 @@ export function DetailPage({
     try {
       const next = !detail.user_state.favorite;
       const updated = await api.setFavorite(detail.id, next);
-      setDetail((prev) =>
-        prev
-          ? {
-              ...prev,
-              user_state: {
-                ...prev.user_state,
-                favorite: updated.favorite,
-              },
-            }
-          : prev,
-      );
+      patchCachedDetail((prev) => ({
+        ...prev,
+        user_state: {
+          ...prev.user_state,
+          favorite: updated.favorite,
+        },
+      }));
       onStateChanged();
       onNotify(updated.favorite ? 'Added to favorites.' : 'Removed from favorites.');
     } catch (err) {
@@ -291,7 +254,7 @@ export function DetailPage({
           <button
             type="button"
             className="btn btn--primary"
-            onClick={() => setRetryNonce((n) => n + 1)}
+            onClick={() => void itemQuery.refetch()}
           >
             Retry
           </button>
@@ -389,7 +352,7 @@ export function DetailPage({
           key={`admin-tools-${detail.id}-${asset.id}`}
           detail={detail}
           asset={asset}
-          onDetailRefreshed={setDetail}
+          onDetailRefreshed={(next) => patchCachedDetail(() => next)}
           onStateChanged={onStateChanged}
           onNotify={onNotify}
         />

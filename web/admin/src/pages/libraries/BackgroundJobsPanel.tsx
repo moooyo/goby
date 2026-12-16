@@ -1,5 +1,5 @@
 import { Fragment, useMemo, useState } from 'react';
-import type { BackgroundJob, JobState } from '../../api/adminClient';
+import type { JobSummary, JobState } from '../../api/adminClient';
 import {
   collectAvailableJobKinds,
   formatJobTimestamp,
@@ -10,8 +10,8 @@ import {
 import type { JobStateCounts } from './librariesHelpers';
 
 export interface BackgroundJobsPanelProps {
-  jobs: BackgroundJob[];
-  allJobs: BackgroundJob[];
+  jobs: JobSummary[];
+  allJobs: JobSummary[];
   stateCounts: JobStateCounts;
   initialLoading: boolean;
   refreshBusy: boolean;

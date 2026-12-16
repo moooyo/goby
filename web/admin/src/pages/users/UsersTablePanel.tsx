@@ -2,16 +2,16 @@ import { Fragment } from 'react';
 import { formatBitrate } from '../../lib/format';
 import { formatParentalRatingLabel } from '../../lib/presets';
 import type {
-  AdminUser,
+  User,
   LibrarySummary,
   UserRole,
-  UserSession,
+  UserSessionSummary,
   UserStatusFilter,
 } from '../../api/adminClient';
 import { formatTimestamp, USERS_PAGE_SIZE_OPTIONS } from './usersHelpers';
 
 export interface UsersTablePanelProps {
-  users: AdminUser[];
+  users: User[];
   libraries: LibrarySummary[];
   currentUserId: number;
   loading: boolean;
@@ -25,7 +25,7 @@ export interface UsersTablePanelProps {
   editingUserId: number | null;
   resetPasswordUserId: number | null;
   expandedSessionsUserId: number | null;
-  sessionsByUser: Record<number, UserSession[]>;
+  sessionsByUser: Record<number, UserSessionSummary[]>;
   loadingSessionsUserId: number | null;
   revokingSessionId: number | null;
   togglingUserId: number | null;
@@ -37,16 +37,16 @@ export interface UsersTablePanelProps {
   onFirstPage: () => void;
   onPrevPage: () => void;
   onNextPage: () => void;
-  onStartEditPolicy: (user: AdminUser) => void;
-  onStartResetPassword: (user: AdminUser) => void;
+  onStartEditPolicy: (user: User) => void;
+  onStartResetPassword: (user: User) => void;
   onToggleSessionsPanel: (userId: number) => void;
   onRefreshUserSessions: (userId: number) => void;
   onRequestRevokeUserSession: (userId: number, username: string, sessionId: number) => void;
-  onEnableUser: (user: AdminUser) => void;
-  onRequestDisableUser: (user: AdminUser) => void;
+  onEnableUser: (user: User) => void;
+  onRequestDisableUser: (user: User) => void;
 }
 
-function renderUserLibrariesCell(user: AdminUser, libraries: LibrarySummary[]) {
+function renderUserLibrariesCell(user: User, libraries: LibrarySummary[]) {
   const allowed = user.allowed_libraries ?? [];
   if (allowed.length === 0) {
     return <span className="badge badge-ok">All</span>;

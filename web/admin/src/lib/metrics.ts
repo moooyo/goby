@@ -1,6 +1,6 @@
 // OpenMetrics text parser and operational health-alert evaluator for OverviewPage.
 
-import type { HealthResponse } from '../../../shared/generated/adminV1Types.ts';
+import type { HealthResponse } from '@goby/shared/generated/adminV1Types';
 import { formatBytes } from './format.ts';
 
 export interface OpenMetricSample {

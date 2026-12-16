@@ -12,50 +12,24 @@ import {
 } from './httpClient.ts';
 import {
   V1_OPERATION_SPECS,
-  type CapabilitiesResponse,
-  type Collection,
   type CollectionCreateRequest,
-  type CollectionDetail,
-  type CollectionListResponse,
-  type CollectionShare,
   type CollectionUpdateRequest,
-  type HomeResponse,
-  type ItemDetail,
-  type ItemDownloadResponse,
-  type ItemListResponse,
-  type ItemPageResponse,
   type LoginResponse,
-  type MeResponse,
-  type MediaMarker,
-  type MediaStream,
-  type PlaybackAudioTrack,
   type PlaybackClientCapability,
-  type PlaybackMarker,
   type PlaybackProgressRequest,
   type PlaybackSessionRequest,
-  type PlaybackSessionResponse,
   type PlaybackStopRequest,
-  type PlaybackSubtitleTrack,
-  type PlaystateResponse,
   type UploadExternalSubtitleRequest,
   type UpsertMarkerRequest,
   type User,
-  type UserSessionsResponse,
   type V1Operations,
 } from './generated/v1Types.ts';
 
 export { ApiError, V1_OPERATION_SPECS };
-export type { FetchFn };
+export type { FetchFn, OperationCaller };
 export type * from './generated/v1Types.ts';
 
-export type NativeUser = User;
 export type UserRole = User['role'];
-export type AudioTrackDTO = PlaybackAudioTrack;
-export type SubtitleTrackDTO = PlaybackSubtitleTrack;
-export type MarkerDTO = PlaybackMarker;
-export type CollectionSummary = Collection;
-export type CreateCollectionInput = CollectionCreateRequest;
-export type UpdateCollectionInput = CollectionUpdateRequest;
 export type BrowseLibraryOptions = V1Operations['browseLibrary']['queryParams'];
 export type SearchOptions = Omit<V1Operations['searchCatalog']['queryParams'], 'q'>;
 export type ListCollectionsOptions = V1Operations['listCollections']['queryParams'];
@@ -74,7 +48,7 @@ export class NativeApiError extends ApiError {
 
 export class GobyNativeClient {
   protected readonly http: HttpClient;
-  protected readonly callOp: OperationCaller<V1Operations>;
+  readonly v1: OperationCaller<V1Operations>;
 
   constructor(baseUrl = '', onUnauthorized?: () => void, fetchImpl?: FetchFn) {
     this.http = new HttpClient({
@@ -85,7 +59,7 @@ export class GobyNativeClient {
       cache: 'no-store',
       createError: (status, code, message) => new NativeApiError(status, code, message),
     });
-    this.callOp = this.http.op<V1Operations>(V1_OPERATION_SPECS);
+    this.v1 = this.http.op<V1Operations>(V1_OPERATION_SPECS);
   }
 
   setToken(token: string | null): void {
@@ -139,7 +113,7 @@ export class GobyNativeClient {
     deviceId = 'web',
     signal?: AbortSignal,
   ): Promise<LoginResponse> {
-    const res = await this.callOp('loginNative', {
+    const res = await this.v1('loginNative', {
       body: { username, password, client_name: clientName, device_id: deviceId },
       options: { signal, anonymous: true },
     });
@@ -150,27 +124,23 @@ export class GobyNativeClient {
   async logout(signal?: AbortSignal): Promise<void> {
     try {
       if (this.http.hasToken()) {
-        await this.callOp('logoutNative', { options: { signal } });
+        await this.v1('logoutNative', { options: { signal } });
       }
     } finally {
       this.http.setToken(null);
     }
   }
 
-  getMe(signal?: AbortSignal): Promise<MeResponse> {
-    return this.callOp('getCurrentUser', { options: { signal } });
+  getMe(signal?: AbortSignal) {
+    return this.v1('getCurrentUser', { options: { signal } });
   }
 
-  getHome(limit = 20, signal?: AbortSignal): Promise<HomeResponse> {
-    return this.callOp('getHome', { query: { limit }, options: { signal } });
+  getHome(limit = 20, signal?: AbortSignal) {
+    return this.v1('getHome', { query: { limit }, options: { signal } });
   }
 
-  browseLibrary(
-    libraryId: number,
-    opts: BrowseLibraryOptions = {},
-    signal?: AbortSignal,
-  ): Promise<ItemPageResponse> {
-    return this.callOp('browseLibrary', {
+  browseLibrary(libraryId: number, opts: BrowseLibraryOptions = {}, signal?: AbortSignal) {
+    return this.v1('browseLibrary', {
       path: { libraryId },
       query: {
         kind: opts.kind,
@@ -194,70 +164,55 @@ export class GobyNativeClient {
     });
   }
 
-  getSeriesSeasons(seriesId: number, signal?: AbortSignal): Promise<ItemListResponse> {
-    return this.callOp('listSeriesSeasons', { path: { seriesId }, options: { signal } });
+  getSeriesSeasons(seriesId: number, signal?: AbortSignal) {
+    return this.v1('listSeriesSeasons', { path: { seriesId }, options: { signal } });
   }
 
-  getSeriesEpisodes(
-    seriesId: number,
-    seasonId?: number,
-    signal?: AbortSignal,
-  ): Promise<ItemListResponse> {
-    return this.callOp('listSeriesEpisodes', {
+  getSeriesEpisodes(seriesId: number, seasonId?: number, signal?: AbortSignal) {
+    return this.v1('listSeriesEpisodes', {
       path: { seriesId },
       query: { season_id: positiveInt(seasonId) },
       options: { signal },
     });
   }
 
-  getItem(itemId: number, signal?: AbortSignal): Promise<ItemDetail> {
-    return this.callOp('getItemDetail', { path: { itemId }, options: { signal } });
+  getItem(itemId: number, signal?: AbortSignal) {
+    return this.v1('getItemDetail', { path: { itemId }, options: { signal } });
   }
 
-  search(query: string, opts: SearchOptions = {}, signal?: AbortSignal): Promise<ItemListResponse> {
-    return this.callOp('searchCatalog', {
+  search(query: string, opts: SearchOptions = {}, signal?: AbortSignal) {
+    return this.v1('searchCatalog', {
       query: { q: query, limit: opts.limit, kinds: opts.kinds },
       options: { signal },
     });
   }
 
-  getPlaybackCapabilities(signal?: AbortSignal): Promise<CapabilitiesResponse> {
-    return this.callOp('getPlaybackCapabilities', { options: { signal } });
+  getPlaybackCapabilities(signal?: AbortSignal) {
+    return this.v1('getPlaybackCapabilities', { options: { signal } });
   }
 
-  startPlaybackSession(
-    req: PlaybackSessionRequest,
-    signal?: AbortSignal,
-  ): Promise<PlaybackSessionResponse> {
-    return this.callOp('createPlaybackSession', { body: req, options: { signal } });
+  startPlaybackSession(req: PlaybackSessionRequest, signal?: AbortSignal) {
+    return this.v1('createPlaybackSession', { body: req, options: { signal } });
   }
 
-  reportProgress(payload: PlaybackProgressRequest, signal?: AbortSignal): Promise<void> {
-    return this.callOp('reportPlaybackProgress', { body: payload, options: { signal } });
+  reportProgress(payload: PlaybackProgressRequest, signal?: AbortSignal) {
+    return this.v1('reportPlaybackProgress', { body: payload, options: { signal } });
   }
 
   reportProgressKeepalive(payload: PlaybackProgressRequest): void {
     this.http.sendJsonKeepalive(V1_OPERATION_SPECS.reportPlaybackProgress.path, payload);
   }
 
-  reportStop(payload: PlaybackStopRequest, signal?: AbortSignal): Promise<PlaystateResponse> {
-    return this.callOp('reportPlaybackStop', { body: payload, options: { signal } });
+  reportStop(payload: PlaybackStopRequest, signal?: AbortSignal) {
+    return this.v1('reportPlaybackStop', { body: payload, options: { signal } });
   }
 
-  setWatched(itemId: number, watched: boolean, signal?: AbortSignal): Promise<PlaystateResponse> {
-    return this.callOp('setItemWatched', {
-      path: { itemId },
-      body: { watched },
-      options: { signal },
-    });
+  setWatched(itemId: number, watched: boolean, signal?: AbortSignal) {
+    return this.v1('setItemWatched', { path: { itemId }, body: { watched }, options: { signal } });
   }
 
-  setFavorite(itemId: number, favorite: boolean, signal?: AbortSignal): Promise<PlaystateResponse> {
-    return this.callOp('setItemFavorite', {
-      path: { itemId },
-      body: { favorite },
-      options: { signal },
-    });
+  setFavorite(itemId: number, favorite: boolean, signal?: AbortSignal) {
+    return this.v1('setItemFavorite', { path: { itemId }, body: { favorite }, options: { signal } });
   }
 
   async changeOwnPassword(
@@ -265,7 +220,7 @@ export class GobyNativeClient {
     newPassword: string,
     signal?: AbortSignal,
   ): Promise<LoginResponse> {
-    const res = await this.callOp('changeOwnPassword', {
+    const res = await this.v1('changeOwnPassword', {
       body: { current_password: currentPassword, new_password: newPassword },
       options: { signal },
     });
@@ -273,30 +228,24 @@ export class GobyNativeClient {
     return res;
   }
 
-  updateOwnPreferences(
-    uiPrefs: Record<string, unknown>,
-    signal?: AbortSignal,
-  ): Promise<MeResponse> {
-    return this.callOp('updateOwnPreferences', {
-      body: { ui_prefs: uiPrefs },
-      options: { signal },
-    });
+  updateOwnPreferences(uiPrefs: Record<string, unknown>, signal?: AbortSignal) {
+    return this.v1('updateOwnPreferences', { body: { ui_prefs: uiPrefs }, options: { signal } });
   }
 
-  listOwnSessions(signal?: AbortSignal): Promise<UserSessionsResponse> {
-    return this.callOp('listOwnSessions', { options: { signal } });
+  listOwnSessions(signal?: AbortSignal) {
+    return this.v1('listOwnSessions', { options: { signal } });
   }
 
-  revokeOwnSession(sessionId: number, signal?: AbortSignal): Promise<void> {
-    return this.callOp('revokeOwnSession', { path: { sessionId }, options: { signal } });
+  revokeOwnSession(sessionId: number, signal?: AbortSignal) {
+    return this.v1('revokeOwnSession', { path: { sessionId }, options: { signal } });
   }
 
   getItemDownloadUrl(
     itemId: number,
     opts?: { asset_id?: number; version_id?: number },
     signal?: AbortSignal,
-  ): Promise<ItemDownloadResponse> {
-    return this.callOp('getItemDownloadUrl', {
+  ) {
+    return this.v1('getItemDownloadUrl', {
       path: { itemId },
       query: {
         asset_id: positiveInt(opts?.asset_id),
@@ -306,16 +255,8 @@ export class GobyNativeClient {
     });
   }
 
-  upsertManualMarker(
-    itemId: number,
-    payload: UpsertMarkerRequest,
-    signal?: AbortSignal,
-  ): Promise<MediaMarker> {
-    return this.callOp('upsertManualMarker', {
-      path: { itemId },
-      body: payload,
-      options: { signal },
-    });
+  upsertManualMarker(itemId: number, payload: UpsertMarkerRequest, signal?: AbortSignal) {
+    return this.v1('upsertManualMarker', { path: { itemId }, body: payload, options: { signal } });
   }
 
   deleteManualMarker(
@@ -323,8 +264,8 @@ export class GobyNativeClient {
     kind: 'intro' | 'credits' | 'recap',
     assetId?: number,
     signal?: AbortSignal,
-  ): Promise<void> {
-    return this.callOp('deleteManualMarker', {
+  ) {
+    return this.v1('deleteManualMarker', {
       path: { itemId, kind },
       query: { asset_id: positiveInt(assetId) },
       options: { signal },
@@ -335,105 +276,74 @@ export class GobyNativeClient {
     itemId: number,
     payload: UploadExternalSubtitleRequest,
     signal?: AbortSignal,
-  ): Promise<MediaStream> {
-    return this.callOp('uploadExternalSubtitle', {
+  ) {
+    return this.v1('uploadExternalSubtitle', {
       path: { itemId },
       body: payload,
       options: { signal },
     });
   }
 
-  listCollections(
-    opts?: ListCollectionsOptions,
-    signal?: AbortSignal,
-  ): Promise<CollectionListResponse> {
-    return this.callOp('listCollections', {
+  listCollections(opts?: ListCollectionsOptions, signal?: AbortSignal) {
+    return this.v1('listCollections', {
       query: { kind: opts?.kind, offset: opts?.offset, limit: opts?.limit },
       options: { signal },
     });
   }
 
-  createCollection(
-    input: CreateCollectionInput,
-    signal?: AbortSignal,
-  ): Promise<CollectionDetail> {
-    return this.callOp('createCollection', { body: input, options: { signal } });
+  createCollection(input: CollectionCreateRequest, signal?: AbortSignal) {
+    return this.v1('createCollection', { body: input, options: { signal } });
   }
 
-  getCollection(collectionId: number, signal?: AbortSignal): Promise<CollectionDetail> {
-    return this.callOp('getCollection', { path: { collectionId }, options: { signal } });
+  getCollection(collectionId: number, signal?: AbortSignal) {
+    return this.v1('getCollection', { path: { collectionId }, options: { signal } });
   }
 
-  updateCollection(
-    collectionId: number,
-    input: UpdateCollectionInput,
-    signal?: AbortSignal,
-  ): Promise<CollectionSummary> {
-    return this.callOp('updateCollection', {
+  updateCollection(collectionId: number, input: CollectionUpdateRequest, signal?: AbortSignal) {
+    return this.v1('updateCollection', {
       path: { collectionId },
       body: input,
       options: { signal },
     });
   }
 
-  deleteCollection(collectionId: number, signal?: AbortSignal): Promise<void> {
-    return this.callOp('deleteCollection', { path: { collectionId }, options: { signal } });
+  deleteCollection(collectionId: number, signal?: AbortSignal) {
+    return this.v1('deleteCollection', { path: { collectionId }, options: { signal } });
   }
 
-  addCollectionItems(
-    collectionId: number,
-    itemIds: number[],
-    signal?: AbortSignal,
-  ): Promise<CollectionDetail> {
-    return this.callOp('addCollectionItems', {
+  addCollectionItems(collectionId: number, itemIds: number[], signal?: AbortSignal) {
+    return this.v1('addCollectionItems', {
       path: { collectionId },
       body: { item_ids: itemIds },
       options: { signal },
     });
   }
 
-  removeCollectionItem(
-    collectionId: number,
-    itemId: number,
-    signal?: AbortSignal,
-  ): Promise<CollectionDetail> {
-    return this.callOp('removeCollectionItem', {
+  removeCollectionItem(collectionId: number, itemId: number, signal?: AbortSignal) {
+    return this.v1('removeCollectionItem', {
       path: { collectionId, itemId },
       options: { signal },
     });
   }
 
-  reorderCollectionItems(
-    collectionId: number,
-    itemIds: number[],
-    signal?: AbortSignal,
-  ): Promise<CollectionDetail> {
-    return this.callOp('reorderCollectionItems', {
+  reorderCollectionItems(collectionId: number, itemIds: number[], signal?: AbortSignal) {
+    return this.v1('reorderCollectionItems', {
       path: { collectionId },
       body: { item_ids: itemIds },
       options: { signal },
     });
   }
 
-  setCollectionShare(
-    collectionId: number,
-    userId: number,
-    canEdit: boolean,
-    signal?: AbortSignal,
-  ): Promise<CollectionShare> {
-    return this.callOp('setCollectionShare', {
+  setCollectionShare(collectionId: number, userId: number, canEdit: boolean, signal?: AbortSignal) {
+    return this.v1('setCollectionShare', {
       path: { collectionId, userId },
       body: { can_edit: canEdit },
       options: { signal },
     });
   }
 
-  removeCollectionShare(
-    collectionId: number,
-    userId: number,
-    signal?: AbortSignal,
-  ): Promise<void> {
-    return this.callOp('removeCollectionShare', {
+  removeCollectionShare(collectionId: number, userId: number, signal?: AbortSignal) {
+    return this.v1('removeCollectionShare', {
       path: { collectionId, userId },
       options: { signal },
     });

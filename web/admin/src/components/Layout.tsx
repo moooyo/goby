@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import gobyIcon from '../assets/goby.svg';
-import type { AdminUser, HealthResponse } from '../api/adminClient';
-import type { AdminRealtimeStatus } from '../lib/events';
+import type { RealtimeStatus } from '@goby/shared/realtimeEvents';
+import type { HealthResponse, User } from '../api/adminClient';
 import type { AdminSection } from '../router';
 
 export type { AdminSection };
@@ -18,9 +18,9 @@ export interface LayoutProps {
   onSelectSection: (next: AdminSection) => void;
   onOpenCommandPalette?: () => void;
   badges?: NavBadges;
-  user: AdminUser;
+  user: User;
   health: HealthResponse | null;
-  realtimeStatus?: AdminRealtimeStatus;
+  realtimeStatus?: RealtimeStatus;
   theme: 'dark' | 'light';
   onToggleTheme: () => void;
   onLogout: () => void;

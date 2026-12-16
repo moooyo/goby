@@ -1,52 +1,26 @@
-import { useEffect, useState } from 'react';
-import { api, type HomeResponse, type ItemSummary, type LibraryView } from '../lib/api.ts';
+import { useQuery } from '@goby/shared/queryCache';
+import { api, type ItemSummary, type LibraryView } from '../lib/api.ts';
 import { MediaCard } from '../components/MediaCard';
 import { Icon } from '../components/Icons';
 
 interface HomePageProps {
-  revision: number;
-  onViewsLoaded: (views: LibraryView[]) => void;
   onOpenLibrary: (library: LibraryView) => void;
   onOpenItem: (item: ItemSummary) => void;
   onPlayItem: (item: ItemSummary, restart?: boolean) => void;
 }
 
 export function HomePage({
-  revision,
-  onViewsLoaded,
   onOpenLibrary,
   onOpenItem,
   onPlayItem,
 }: HomePageProps) {
-  const [data, setData] = useState<HomeResponse | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
-  const [retryNonce, setRetryNonce] = useState(0);
+  const { data, error, isLoading, refetch } = useQuery(
+    'home',
+    (signal) => api.getHome(20, signal),
+    { staleTimeMs: 30_000 },
+  );
 
-  useEffect(() => {
-    const controller = new AbortController();
-    setLoading(true);
-    setError('');
-    api
-      .getHome(20, controller.signal)
-      .then((res) => {
-        setData(res);
-        onViewsLoaded(res.views ?? []);
-      })
-      .catch((err) => {
-        if (!controller.signal.aborted) {
-          setError(err instanceof Error ? err.message : 'Failed to load home feed.');
-        }
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) {
-          setLoading(false);
-        }
-      });
-    return () => controller.abort();
-  }, [revision, retryNonce, onViewsLoaded]);
-
-  if (loading && !data) {
+  if (isLoading && !data) {
     return (
       <div className="page page--home" aria-busy="true" aria-label="Loading home feed">
         <section className="shelf">
@@ -97,12 +71,12 @@ export function HomePage({
     return (
       <section className="page-state">
         <p className="alert alert--error" role="alert">
-          {error}
+          {error.message || 'Failed to load home feed.'}
         </p>
         <button
           type="button"
           className="btn btn--primary"
-          onClick={() => setRetryNonce((n) => n + 1)}
+          onClick={() => void refetch()}
         >
           Retry
         </button>

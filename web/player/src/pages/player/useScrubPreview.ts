@@ -8,7 +8,7 @@ import {
   type RefObject,
   type SetStateAction,
 } from 'react';
-import type { MarkerDTO } from '../../lib/api.ts';
+import type { PlaybackMarker } from '../../lib/api.ts';
 import { extractChapterMarkers, findActiveChapter } from '../../lib/bif.ts';
 import type { PlayerController } from './playerStore.ts';
 import type { ScrubPreviewState } from './types.ts';
@@ -16,7 +16,7 @@ import type { ScrubPreviewState } from './types.ts';
 export interface UseScrubPreviewOptions {
   controller: PlayerController;
   scrubberTrackRef: RefObject<HTMLDivElement | null>;
-  markers: readonly MarkerDTO[] | undefined;
+  markers: readonly PlaybackMarker[] | undefined;
   effectiveDurationMs: number;
   bifReadyNonce: number;
   setScrubPreview: Dispatch<SetStateAction<ScrubPreviewState | null>>;
@@ -36,7 +36,7 @@ export function useScrubPreview({
 }: UseScrubPreviewOptions) {
   const { playbackClock, scrubTracker, ensureBifLoaded } = controller;
   const chapters = useMemo(() => extractChapterMarkers(markers), [markers]);
-  const [activeChapter, setActiveChapter] = useState<MarkerDTO | null>(null);
+  const [activeChapter, setActiveChapter] = useState<PlaybackMarker | null>(null);
 
   // Only update React state when playback crosses into a different chapter.
   useEffect(() => {

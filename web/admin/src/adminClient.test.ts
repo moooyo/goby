@@ -392,7 +392,7 @@ test('AdminClient covers library scan, playback, worker drain/evict, metadata co
   const client = new AdminClient('', fetchImpl);
   client.setSession('adm');
 
-  const scan = await client.triggerLibraryScan(5, { force: true });
+  const scan = await client.enqueueLibraryScan(5, { force: true });
   assert.equal(scan.job_id, 12);
   assert.equal(calls[0].url, '/admin/v1/libraries/5/scan');
   assert.deepEqual(JSON.parse(calls[0].body ?? '{}'), { force: true });
@@ -1308,3 +1308,28 @@ test('web/admin/src contains zero browser-storage secret writes and zero legacy 
     }
   }
 });
+
+test('AdminClient global onUnauthorized fires on Bearer 401 and ignores anonymous/webhook-token 401', async () => {
+  let unauthorizedCalls = 0;
+  const { fetchImpl } = createMockFetch(() => ({
+    status: 401,
+    body: { error: { code: 'unauthorized', message: 'token expired' } },
+  }));
+
+  const client = new AdminClient('http://node.local', fetchImpl, () => {
+    unauthorizedCalls += 1;
+  });
+  client.setSession('adm-bearer');
+
+  // Custom X-Webhook-Token uses anonymous: true -> must NOT trigger global admin logout.
+  await assert.rejects(
+    client.triggerWebhookIngest({ library_id: 1, paths: ['Movies/A.mkv'] }, 'bad-hook'),
+    /token expired/,
+  );
+  assert.equal(unauthorizedCalls, 0);
+
+  // Authenticated Bearer request returning 401 -> triggers global onUnauthorized once.
+  await assert.rejects(client.listLibraries(), /token expired/);
+  assert.equal(unauthorizedCalls, 1);
+});
+

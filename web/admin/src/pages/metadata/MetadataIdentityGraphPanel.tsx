@@ -1,31 +1,29 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { FormEvent } from 'react';
-import { AdminApiError } from '../../api/adminClient';
 import type {
   AdminClient,
-  CatalogMediaVersion,
-  CatalogSearchItem,
+  ItemSummary,
+  MediaVersion,
   MetadataDocument,
-  SplitVersionResponse,
+  SplitVersionResult,
 } from '../../api/adminClient';
 import { describeMediaVersion, parsePositiveIdList } from './metadataHelpers';
 
 export interface MetadataIdentityGraphPanelProps {
   client: AdminClient;
   loadedDoc: MetadataDocument | null;
-  loadedVersions: CatalogMediaVersion[];
+  loadedVersions: MediaVersion[];
   itemIdInput: string;
   embedded?: boolean;
   merging: boolean;
   mergeResetNonce: number;
   splitting: boolean;
-  splitResult: SplitVersionResponse | null;
+  splitResult: SplitVersionResult | null;
   splitResetNonce: number;
   onRequestMerge: (targetId: number, sourceIds: number[]) => void;
   onRequestSplit: (sourceItemId: number, versionId: number, title?: string) => void;
   onLoadItemById: (itemId: number) => void;
   onError: (message: string | null, toast?: boolean) => void;
-  onUnauthorized: () => void;
 }
 
 export function MetadataIdentityGraphPanel({
@@ -43,13 +41,12 @@ export function MetadataIdentityGraphPanel({
   onRequestSplit,
   onLoadItemById,
   onError,
-  onUnauthorized,
 }: MetadataIdentityGraphPanelProps) {
   const [mergeTargetId, setMergeTargetId] = useState(loadedDoc ? String(loadedDoc.item_id) : '');
   const [mergeSourceIdsInput, setMergeSourceIdsInput] = useState('');
   const [mergeSourceTitles, setMergeSourceTitles] = useState<Record<number, string>>({});
   const [mergeSearchQuery, setMergeSearchQuery] = useState('');
-  const [mergeSearchResults, setMergeSearchResults] = useState<CatalogSearchItem[]>([]);
+  const [mergeSearchResults, setMergeSearchResults] = useState<ItemSummary[]>([]);
   const [mergeSearching, setMergeSearching] = useState(false);
   const [mergeHasSearched, setMergeHasSearched] = useState(false);
 
@@ -111,10 +108,6 @@ export function MetadataIdentityGraphPanel({
       setMergeSearchResults(res.items ?? []);
       setMergeHasSearched(true);
     } catch (err: unknown) {
-      if (err instanceof AdminApiError && err.status === 401) {
-        onUnauthorized();
-        return;
-      }
       const msg = err instanceof Error ? err.message : 'Failed to search items to merge.';
       onError(msg, true);
     } finally {
@@ -122,7 +115,7 @@ export function MetadataIdentityGraphPanel({
     }
   }
 
-  function handleAddMergeSourceItem(item: CatalogSearchItem) {
+  function handleAddMergeSourceItem(item: ItemSummary) {
     setMergeSourceTitles((prev) => ({ ...prev, [item.id]: item.title }));
     const current = parsePositiveIdList(mergeSourceIdsInput) ?? [];
     if (!current.includes(item.id)) {

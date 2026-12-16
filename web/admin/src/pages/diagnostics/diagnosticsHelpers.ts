@@ -1,11 +1,10 @@
 import type {
-  BackgroundJob,
+  JobSummary,
   MediaDiagnosticEntry,
   MediaDiagnosticsCategory,
   MediaDiagnosticsSummary,
   MediaDuplicateGroup,
   MediaDuplicateItem,
-  ReprobeLibraryScope,
 } from '../../api/adminClient.ts';
 
 export const PAGE_LIMIT = 50;
@@ -82,19 +81,6 @@ export const EMPTY_SUMMARY: MediaDiagnosticsSummary = {
   orphan_assets: 0,
   duplicate_groups: 0,
 };
-
-export interface PendingBatchReprobe {
-  libraryId: number;
-  libraryName: string;
-  scope: ReprobeLibraryScope;
-}
-
-export interface PendingMergeConfirm {
-  groupKey: string;
-  group: MediaDuplicateGroup;
-  targetItem: MediaDuplicateItem;
-  sourceItems: MediaDuplicateItem[];
-}
 
 export interface DiagnosticsPagination {
   pageLimit: number;
@@ -251,7 +237,7 @@ export interface ProbeFailureDetail {
 }
 
 export function extractAssetIdFromJob(
-  job: Pick<BackgroundJob, 'payload' | 'resource_key'>,
+  job: Pick<JobSummary, 'payload' | 'resource_key'>,
 ): number | undefined {
   const payloadAssetId = job.payload?.asset_id;
   if (
@@ -284,7 +270,7 @@ function isProbeJobKind(kind: string): boolean {
 }
 
 export function indexFailedProbeJobsByAsset(
-  jobs: readonly BackgroundJob[],
+  jobs: readonly JobSummary[],
 ): Map<number, FailedProbeJobInfo> {
   const indexed = new Map<number, FailedProbeJobInfo>();
   for (const job of jobs) {

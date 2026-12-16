@@ -1,8 +1,8 @@
 import { formatDurationMs } from '../../lib/format';
 import type {
   ArtworkSlot,
-  CatalogItemDetail,
-  CatalogMediaVersion,
+  ItemDetail,
+  MediaVersion,
   MetadataDocument,
 } from '../../api/adminClient';
 import { ItemArtworkManager } from '../../components/ItemArtworkManager';
@@ -10,8 +10,8 @@ import { describeMediaVersion } from './metadataHelpers';
 
 export interface MetadataOverviewPanelProps {
   loadedDoc: MetadataDocument;
-  loadedItemDetail: CatalogItemDetail | null;
-  loadedVersions: CatalogMediaVersion[];
+  loadedItemDetail: ItemDetail | null;
+  loadedVersions: MediaVersion[];
   artworkBusySlot: ArtworkSlot | null;
   onUploadArtwork: (slot: ArtworkSlot, file: File) => void;
   onRequestDeleteArtwork: (slot: ArtworkSlot) => void;

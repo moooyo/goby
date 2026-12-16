@@ -1,5 +1,6 @@
 // URL hash query-string serialization and parsing for LibraryPage and SearchPage.
 
+import { parsePositiveId } from '@goby/shared/hashRouter';
 import type { ItemKind, SortField } from './api.ts';
 
 export type LibraryStatusFilter = '' | 'unwatched' | 'watched';
@@ -150,15 +151,7 @@ export function parseItemSeasonQuery(rawQuery?: string | null): number | undefin
   }
   const cleaned = rawQuery.startsWith('?') ? rawQuery.slice(1) : rawQuery;
   const params = new URLSearchParams(cleaned);
-  const raw = params.get('season')?.trim();
-  if (!raw) {
-    return undefined;
-  }
-  const parsed = Number.parseInt(raw, 10);
-  if (!Number.isSafeInteger(parsed) || parsed <= 0 || String(parsed) !== raw) {
-    return undefined;
-  }
-  return parsed;
+  return parsePositiveId(params.get('season')) ?? undefined;
 }
 
 export function serializeItemSeasonQuery(seasonId?: number | null): string {

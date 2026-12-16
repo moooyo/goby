@@ -1,4 +1,4 @@
-import type { NativeStreamVideoVariantDTO } from '../../../../shared/nativeSdk.ts';
+import type { NativeStreamVideoVariantDTO } from '@goby/shared/nativeSdk';
 
 export interface AbrControllerConfig {
   readonly ewmaAlpha?: number;

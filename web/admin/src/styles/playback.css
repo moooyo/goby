@@ -1,0 +1,17 @@
+/* Playback stream filter bar */
+.playback-filter-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.playback-search-input {
+  min-width: 240px;
+}
+
+.playback-tier-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 12px;
+}

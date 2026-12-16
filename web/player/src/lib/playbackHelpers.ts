@@ -1,7 +1,7 @@
 // Pure playback error formatting, MSE fallback routing, retry resume preservation,
 // and initial subtitle preference negotiation helpers.
 
-import type { PlaybackSessionResponse } from '../../../shared/nativeSdk.ts';
+import type { PlaybackSessionResponse } from '@goby/shared/nativeSdk';
 import { matchPreferredTrackIndex } from './preferences.ts';
 import { canRenderSubtitleOnClient, resolveSubtitleSwitchAction } from './quality.ts';
 

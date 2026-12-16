@@ -1,4 +1,4 @@
-import type { AdminUser, UpdateUserPolicyRequest, UserRole } from '../../api/adminClient.ts';
+import type { User, UserRole } from '../../api/adminClient.ts';
 import type { LibraryAccessMode } from '../../lib/adminHelpers.ts';
 import { bpsToMbpsInput, PARENTAL_RATING_PRESETS } from '../../lib/presets.ts';
 
@@ -14,14 +14,7 @@ export interface PolicyDraft {
   allowedLibraryIds: number[];
 }
 
-export type PendingUserConfirm =
-  | { kind: 'disable_user'; user: AdminUser }
-  | { kind: 'revoke_user_session'; userId: number; username: string; sessionId: number }
-  | { kind: 'revoke_manual_session'; sessionId: number }
-  | { kind: 'self_demote'; user: AdminUser; req: UpdateUserPolicyRequest }
-  | { kind: 'self_reset_password'; user: AdminUser; password: string };
-
-export function userToPolicyDraft(user: AdminUser): PolicyDraft {
+export function userToPolicyDraft(user: User): PolicyDraft {
   const allowedIds = [...(user.allowed_libraries ?? [])].sort((a, b) => a - b);
   return {
     role: user.role,

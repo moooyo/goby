@@ -1,15 +1,14 @@
 import { useState } from 'react';
-import { AdminApiError, type AdminClient, type CatalogMediaVersion, type EditionState } from '../../api/adminClient';
+import type { AdminClient, EditionState, MediaVersion } from '../../api/adminClient';
 
 interface Props {
   client: AdminClient;
   itemId: number;
-  versions: CatalogMediaVersion[];
+  versions: MediaVersion[];
   onSaved: (versionId: number, saved: EditionState) => void;
-  onUnauthorized: () => void;
 }
 
-export function EditionPanel({ client, itemId, versions, onSaved, onUnauthorized }: Props) {
+export function EditionPanel({ client, itemId, versions, onSaved }: Props) {
   const [selected, setSelected] = useState(versions[0]?.id);
   const version = versions.find((v) => v.id === selected) ?? versions[0];
   const [draft, setDraft] = useState<string | null>(null);
@@ -32,8 +31,7 @@ export function EditionPanel({ client, itemId, versions, onSaved, onUnauthorized
       onSaved(version.id, saved);
       setDraft(null);
     } catch (err) {
-      if (err instanceof AdminApiError && err.status === 401) onUnauthorized();
-      else setError(err instanceof Error ? err.message : 'Unable to update edition. Reload the item.');
+      setError(err instanceof Error ? err.message : 'Unable to update edition. Reload the item.');
     } finally {
       setBusy(false);
     }

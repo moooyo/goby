@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { SubtitleTrackDTO } from '../api.ts';
+import type { PlaybackSubtitleTrack } from '../api.ts';
 import {
   findActiveVttCues,
   listSecondarySubtitleCandidates,
@@ -30,7 +30,7 @@ Second line
 });
 
 test('listSecondarySubtitleCandidates returns only text tracks with URLs excluding the primary track', () => {
-  const tracks: SubtitleTrackDTO[] = [
+  const tracks: PlaybackSubtitleTrack[] = [
     { index: 1, codec: 'ass', language: 'zh', title: 'ZH ASS', is_default: true, is_forced: false, is_external: false, url: '/sub/1' },
     { index: 2, codec: 'srt', language: 'en', title: 'EN SRT', is_default: false, is_forced: false, is_external: true, url: '/sub/2' },
     { index: 3, codec: 'vtt', language: 'ja', title: 'JA VTT', is_default: false, is_forced: false, is_external: true, url: '/sub/3' },
