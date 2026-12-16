@@ -1,0 +1,2747 @@
+//! Pure-Rust zero-copy `pread` Matroska / WebM (MKV) container indexer and
+//! Tier-1 CMAF / GBRA v1 remuxer.
+
+#![forbid(unsafe_code)]
+
+use std::fs::File;
+use std::io::Write;
+use std::sync::Arc;
+
+use goby_helper_wire::{
+    BuildIndexResult, BuildIndexSpec, CancelState, IndexAudioTrack, IndexColorInfo, IndexKeyframe,
+    IndexSubtitleTrack, IndexVideoTrack, JobResult, RemuxInitResult, RemuxInitSpec,
+    RemuxRawAudioResult, RemuxRawAudioSpec, RemuxSegmentResult, RemuxSegmentSpec,
+};
+use goby_mediaframe::{
+    build_init_segment_with_fallback, Codec, SampleInput, StandaloneSegmentWriter, TrackConfig,
+    VideoColorInfo,
+};
+
+use crate::demux_cache::{
+    canonical_timescale_from_rational, encode_base64, encode_gbra_v1_header, gcd_u64,
+    normalize_lang, partition_segments, read_range_at, rescale_ticks, BufferedPread,
+    FastRemuxError, DEFAULT_GRID_MS, GBRA_CODEC_AC3, GBRA_CODEC_DTS, GBRA_CODEC_EAC3,
+    GBRA_CODEC_FLAC, GBRA_CODEC_MLP, GBRA_CODEC_TRUEHD, GBRA_CODEC_UNKNOWN, GBRA_HEADER_SIZE,
+    MAX_GBRA_CODEC_CFG, MAX_GBRA_PACKET_BYTES, MAX_GBRA_SAMPLES,
+};
+
+// EBML / Matroska Element IDs
+const ID_EBML: u32 = 0x1A45_DFA3;
+const ID_DOC_TYPE: u32 = 0x4282;
+const ID_SEGMENT: u32 = 0x1853_8067;
+const ID_SEEK_HEAD: u32 = 0x114D_9B74;
+const ID_SEEK: u32 = 0x4DBB;
+const ID_SEEK_ID: u32 = 0x53AB;
+const ID_SEEK_POSITION: u32 = 0x53AC;
+const ID_INFO: u32 = 0x1549_A966;
+const ID_TIMECODE_SCALE: u32 = 0x2AD7_B1;
+const ID_DURATION: u32 = 0x4489;
+const ID_TRACKS: u32 = 0x1654_AE6B;
+const ID_TRACK_ENTRY: u32 = 0xAE;
+const ID_TRACK_NUMBER: u32 = 0xD7;
+const ID_TRACK_TYPE: u32 = 0x83;
+const ID_FLAG_DEFAULT: u32 = 0x88;
+const ID_FLAG_FORCED: u32 = 0x55AA;
+const ID_DEFAULT_DURATION: u32 = 0x23E3_83;
+const ID_NAME: u32 = 0x536E;
+const ID_LANGUAGE: u32 = 0x22B5_9C;
+const ID_LANGUAGE_BCP47: u32 = 0x22B5_9D;
+const ID_CODEC_ID: u32 = 0x86;
+const ID_CODEC_PRIVATE: u32 = 0x63A2;
+const ID_CODEC_DELAY: u32 = 0x56AA;
+const ID_SEEK_PRE_ROLL: u32 = 0x56BB;
+const ID_VIDEO: u32 = 0xE0;
+const ID_PIXEL_WIDTH: u32 = 0xB0;
+const ID_PIXEL_HEIGHT: u32 = 0xBA;
+const ID_DISPLAY_WIDTH: u32 = 0x54B0;
+const ID_DISPLAY_HEIGHT: u32 = 0x54BA;
+const ID_DISPLAY_UNIT: u32 = 0x54B2;
+const ID_COLOUR: u32 = 0x55B0;
+const ID_MATRIX_COEFFS: u32 = 0x55B1;
+const ID_BITS_PER_CHANNEL: u32 = 0x55B2;
+const ID_COLOUR_RANGE: u32 = 0x55B9;
+const ID_TRANSFER_CHARS: u32 = 0x55BA;
+const ID_PRIMARIES: u32 = 0x55BB;
+const ID_MAX_CLL: u32 = 0x55BC;
+const ID_MAX_FALL: u32 = 0x55BD;
+const ID_MASTERING_METADATA: u32 = 0x55D0;
+const ID_PRIMARY_R_X: u32 = 0x55D1;
+const ID_PRIMARY_R_Y: u32 = 0x55D2;
+const ID_PRIMARY_G_X: u32 = 0x55D3;
+const ID_PRIMARY_G_Y: u32 = 0x55D4;
+const ID_PRIMARY_B_X: u32 = 0x55D5;
+const ID_PRIMARY_B_Y: u32 = 0x55D6;
+const ID_WHITE_X: u32 = 0x55D7;
+const ID_WHITE_Y: u32 = 0x55D8;
+const ID_LUM_MAX: u32 = 0x55D9;
+const ID_LUM_MIN: u32 = 0x55DA;
+const ID_BLOCK_ADD_MAPPING: u32 = 0x41E4;
+const ID_BLOCK_ADD_ID_TYPE: u32 = 0x41E7;
+const ID_BLOCK_ADD_ID_EXTRA: u32 = 0x41ED;
+const ID_AUDIO: u32 = 0xE1;
+const ID_SAMPLING_FREQ: u32 = 0xB5;
+const ID_OUTPUT_SAMPLING_FREQ: u32 = 0x78B5;
+const ID_CHANNELS: u32 = 0x9F;
+const ID_BIT_DEPTH: u32 = 0x6264;
+const ID_CONTENT_ENCODINGS: u32 = 0x6D80;
+const ID_CONTENT_ENCODING: u32 = 0x6240;
+const ID_CONTENT_ENCODING_SCOPE: u32 = 0x5032;
+const ID_CONTENT_ENCODING_TYPE: u32 = 0x5033;
+const ID_CONTENT_COMPRESSION: u32 = 0x5034;
+const ID_CONTENT_COMP_ALGO: u32 = 0x4254;
+const ID_CONTENT_COMP_SETTINGS: u32 = 0x4255;
+const ID_CUES: u32 = 0x1C53_BB6B;
+const ID_CUE_POINT: u32 = 0xBB;
+const ID_CUE_TIME: u32 = 0xB3;
+const ID_CUE_TRACK_POSITIONS: u32 = 0xB7;
+const ID_CUE_TRACK: u32 = 0xF7;
+const ID_CUE_CLUSTER_POSITION: u32 = 0xF1;
+const ID_CLUSTER: u32 = 0x1F43_B675;
+const ID_CLUSTER_TIMECODE: u32 = 0xE7;
+const ID_SIMPLE_BLOCK: u32 = 0xA3;
+const ID_BLOCK_GROUP: u32 = 0xA0;
+const ID_BLOCK: u32 = 0xA1;
+const ID_BLOCK_DURATION: u32 = 0x9B;
+const ID_REFERENCE_BLOCK: u32 = 0xFB;
+const ID_TAGS: u32 = 0x1254_C367;
+const ID_CHAPTERS: u32 = 0x1043_A770;
+const ID_ATTACHMENTS: u32 = 0x1941_A469;
+
+const MAX_INFO_BYTES: usize = 1024 * 1024;
+const MAX_TRACKS_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CUES_BYTES: usize = 64 * 1024 * 1024;
+const MAX_SEEKHEAD_BYTES: usize = 1024 * 1024;
+const MAX_BLOCK_BYTES: usize = 32 * 1024 * 1024;
+const CLUSTER_READ_BUF_BYTES: usize = 256 * 1024;
+
+/// Returns true if the leading bytes start with the EBML header ID `0x1A 0x45 0xDF 0xA3`.
+pub fn looks_like_ebml(head: &[u8]) -> bool {
+    head.len() >= 4 && head[0..4] == [0x1A, 0x45, 0xDF, 0xA3]
+}
+
+#[derive(Debug)]
+pub enum MkvError {
+    Unsupported(&'static str),
+    Invalid(&'static str),
+    Io(std::io::Error),
+}
+
+impl From<std::io::Error> for MkvError {
+    fn from(e: std::io::Error) -> Self {
+        MkvError::Io(e)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MkvTrackKind {
+    Video,
+    Audio,
+    Subtitle,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MkvContentEncoding {
+    None,
+    /// Matroska `ContentCompAlgo == 3`: prepend these stripped bytes to every frame.
+    HeaderStripping(Vec<u8>),
+    /// Encryption or zlib/bz2/lzo compression (or compressed CodecPrivate) -> FFmpeg fallback.
+    Unsupported,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MkvCue {
+    pub track_number: u64,
+    pub time_ticks: u64,
+    pub cluster_file_offset: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct MkvTrack {
+    /// 0-based `TrackEntry` ordinal matching libavformat `AVStream.index`.
+    pub stream_index: i32,
+    /// Matroska `TrackNumber` referenced by `Cues` and `SimpleBlock`/`Block`.
+    pub track_number: u64,
+    pub kind: MkvTrackKind,
+    pub codec_id: String,
+    pub codec_name: String,
+    pub cmaf_codec: Option<Codec>,
+    pub raw_audio_codec_id: u8,
+    pub is_text_subtitle: bool,
+    pub default_duration_ns: u64,
+    pub codec_delay_ns: u64,
+    pub seek_pre_roll_ns: u64,
+    pub language: String,
+    pub title: String,
+    pub is_default: bool,
+    pub is_forced: bool,
+
+    // Video metadata
+    pub width: u16,
+    pub height: u16,
+    pub bit_depth: u8,
+    pub pixel_aspect: Option<[u32; 2]>,
+    pub color_info: Option<VideoColorInfo>,
+    pub mastering_display: Option<[u8; 24]>,
+    pub content_light_level: Option<[u8; 4]>,
+    pub sample_entry_type: Option<[u8; 4]>,
+    pub dv_profile: i32,
+    pub dv_bl_compat_id: i32,
+    pub dv_el_present: bool,
+    pub dv_config_box_type: Option<[u8; 4]>,
+    pub dv_config: Option<Vec<u8>>,
+
+    // Audio metadata
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub sample_size: u16,
+
+    /// Raw `CodecPrivate` (normalized for FLAC/AAC when needed).
+    pub codec_config: Vec<u8>,
+    /// Raw-audio extradata (empty for AC-3/E-AC-3/DTS/TrueHD; 34B STREAMINFO for FLAC).
+    pub raw_audio_config: Vec<u8>,
+    pub content_encoding: MkvContentEncoding,
+}
+
+impl MkvTrack {
+    pub fn canonical_timescale(&self, timecode_scale_ns: u64) -> u32 {
+        canonical_timescale_from_rational(
+            self.kind == MkvTrackKind::Video,
+            self.cmaf_codec,
+            timecode_scale_ns.max(1),
+            1_000_000_000,
+            self.sample_rate,
+        )
+    }
+
+    pub fn default_sample_duration_canonical(&self, timecode_scale_ns: u64) -> u32 {
+        let ts = self.canonical_timescale(timecode_scale_ns);
+        if self.default_duration_ns > 0 {
+            let dur = rescale_ticks(
+                self.default_duration_ns.min(i64::MAX as u64) as i64,
+                1,
+                1_000_000_000,
+                1,
+                ts as u64,
+            );
+            if dur > 0 && dur <= u32::MAX as i64 {
+                return dur as u32;
+            }
+        }
+        match self.cmaf_codec {
+            Some(Codec::Aac) => 1024,
+            Some(Codec::Opus) => 960,
+            Some(Codec::Ac3) | Some(Codec::Eac3) => 1536,
+            _ => 0,
+        }
+    }
+
+    pub fn to_track_config(
+        &self,
+        track_id: u32,
+        timecode_scale_ns: u64,
+    ) -> Result<TrackConfig, String> {
+        let Some(codec) = self.cmaf_codec else {
+            return Err(format!("codec '{}' is not CMAF-muxable", self.codec_name));
+        };
+        let timescale = self.canonical_timescale(timecode_scale_ns);
+        if codec.is_video() {
+            let mut tc = TrackConfig::video(codec, self.width, self.height, timescale);
+            tc.track_id = if track_id == 0 { 1 } else { track_id };
+            tc.language = self.language.clone();
+            tc.bit_depth = self.bit_depth;
+            tc.pixel_aspect = self.pixel_aspect.map(|[n, d]| (n, d));
+            tc.color_info = self.color_info;
+            tc.mastering_display = self.mastering_display;
+            tc.content_light_level = self.content_light_level;
+            tc.sample_entry_type = self.sample_entry_type;
+            tc.dv_config_box_type = self.dv_config_box_type;
+            tc.dv_config = self.dv_config.clone();
+            tc.codec_config = self.codec_config.clone();
+            tc.default_sample_duration = self.default_sample_duration_canonical(timecode_scale_ns);
+            Ok(tc)
+        } else {
+            let sr = if self.sample_rate > 0 {
+                self.sample_rate
+            } else {
+                timescale
+            };
+            let mut tc = TrackConfig::audio(codec, sr, self.channels);
+            tc.track_id = if track_id == 0 { 1 } else { track_id };
+            tc.timescale = timescale;
+            tc.language = self.language.clone();
+            if self.sample_size > 0 {
+                tc.sample_size = self.sample_size;
+            }
+            tc.default_sample_duration = self.default_sample_duration_canonical(timecode_scale_ns);
+            tc.codec_config = self.codec_config.clone();
+            Ok(tc)
+        }
+    }
+
+    fn estimated_heap_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.codec_id.len()
+            + self.codec_name.len()
+            + self.language.len()
+            + self.title.len()
+            + self.codec_config.len()
+            + self.raw_audio_config.len()
+            + self.dv_config.as_ref().map_or(0, |v| v.len())
+            + match &self.content_encoding {
+                MkvContentEncoding::HeaderStripping(v) => v.len(),
+                _ => 0,
+            }
+    }
+}
+
+/// Parsed Matroska/WebM container headers and `Cues` index cached in RAM.
+#[derive(Debug, Clone)]
+pub struct ParsedMkv {
+    pub file_size: u64,
+    pub container: String,
+    pub segment_data_offset: u64,
+    pub segment_end: u64,
+    pub first_cluster_offset: u64,
+    pub timecode_scale_ns: u64,
+    pub duration_ms: i64,
+    pub tracks: Vec<MkvTrack>,
+    pub cues: Vec<MkvCue>,
+}
+
+impl ParsedMkv {
+    /// Parses EBML header, `SeekHead`, `Info`, `Tracks`, and `Cues` via `pread`
+    /// without scanning media Clusters.
+    pub fn parse(file: &File, file_size: u64) -> Result<Self, MkvError> {
+        let mut reader = BufferedPread::new(file, file_size, 0, 64 * 1024);
+
+        // 1. Parse EBML Header
+        let (ebml_id, ebml_size) = read_elem_hdr(&mut reader)?;
+        if ebml_id != ID_EBML {
+            return Err(MkvError::Invalid("missing EBML header"));
+        }
+        let ebml_len = ebml_size.ok_or(MkvError::Invalid("unknown EBML header size"))?;
+        if ebml_len > 64 * 1024 {
+            return Err(MkvError::Unsupported("oversized EBML header"));
+        }
+        let mut ebml_body = Vec::new();
+        reader.read_exact_into(ebml_len as usize, &mut ebml_body)?;
+        let doc_type = parse_ebml_doctype(&ebml_body)?;
+        let container = match doc_type.as_str() {
+            "matroska" => "mkv".to_string(),
+            "webm" => "webm".to_string(),
+            _ => return Err(MkvError::Unsupported("unsupported EBML DocType")),
+        };
+
+        // 2. Locate Segment element
+        let (seg_id, seg_size) = read_elem_hdr(&mut reader)?;
+        if seg_id != ID_SEGMENT {
+            return Err(MkvError::Invalid("missing Matroska Segment"));
+        }
+        let segment_data_offset = reader.pos();
+        let segment_end = match seg_size {
+            Some(sz) => segment_data_offset.saturating_add(sz).min(file_size),
+            None => file_size,
+        };
+
+        // 3. Walk top-level children before the first Cluster to find SeekHead/Info/Tracks/Cues
+        let mut seek_targets: Vec<(u32, u64)> = Vec::new();
+        let mut info_parsed: Option<(u64, i64)> = None;
+        let mut tracks_parsed: Option<Vec<MkvTrack>> = None;
+        let mut cues_parsed: Option<Vec<MkvCue>> = None;
+        let mut first_cluster_offset = segment_end;
+        let mut top_elems = 0usize;
+
+        while reader.pos() < segment_end && top_elems < 128 {
+            top_elems += 1;
+            let elem_start = reader.pos();
+            let (id, size_opt) = match read_elem_hdr(&mut reader) {
+                Ok(v) => v,
+                Err(_) => break,
+            };
+            if id == ID_CLUSTER {
+                first_cluster_offset = elem_start;
+                break;
+            }
+            let Some(sz) = size_opt else {
+                break;
+            };
+            let body_off = reader.pos();
+            let elem_end = body_off.saturating_add(sz).min(segment_end);
+
+            match id {
+                ID_SEEK_HEAD if sz <= MAX_SEEKHEAD_BYTES as u64 => {
+                    let mut buf = Vec::new();
+                    reader.read_exact_into(sz as usize, &mut buf)?;
+                    parse_seek_head(&buf, segment_data_offset, &mut seek_targets);
+                }
+                ID_INFO if info_parsed.is_none() && sz <= MAX_INFO_BYTES as u64 => {
+                    let mut buf = Vec::new();
+                    reader.read_exact_into(sz as usize, &mut buf)?;
+                    info_parsed = Some(parse_info(&buf)?);
+                }
+                ID_TRACKS if tracks_parsed.is_none() && sz <= MAX_TRACKS_BYTES as u64 => {
+                    let mut buf = Vec::new();
+                    reader.read_exact_into(sz as usize, &mut buf)?;
+                    tracks_parsed = Some(parse_tracks(&buf)?);
+                }
+                ID_CUES if cues_parsed.is_none() && sz <= MAX_CUES_BYTES as u64 => {
+                    let mut buf = Vec::new();
+                    reader.read_exact_into(sz as usize, &mut buf)?;
+                    cues_parsed = Some(parse_cues(&buf, segment_data_offset));
+                }
+                _ => {
+                    reader.seek_to(elem_end);
+                }
+            }
+        }
+
+        // 4. Follow SeekHead pointers (including up to 2 chained SeekHeads) for any missing sections.
+        let mut visited_seekheads: Vec<u64> = Vec::new();
+        let mut sh_idx = 0usize;
+        while sh_idx < seek_targets.len() && visited_seekheads.len() < 4 {
+            let (tid, abs_off) = seek_targets[sh_idx];
+            sh_idx += 1;
+            if abs_off < segment_data_offset || abs_off >= segment_end {
+                continue;
+            }
+            if tid == ID_SEEK_HEAD && !visited_seekheads.contains(&abs_off) {
+                visited_seekheads.push(abs_off);
+                if let Ok(buf) = read_element_body_at(file, file_size, abs_off, ID_SEEK_HEAD, MAX_SEEKHEAD_BYTES) {
+                    parse_seek_head(&buf, segment_data_offset, &mut seek_targets);
+                }
+            }
+        }
+
+        for &(tid, abs_off) in &seek_targets {
+            if abs_off < segment_data_offset || abs_off >= segment_end {
+                continue;
+            }
+            match tid {
+                ID_INFO if info_parsed.is_none() => {
+                    if let Ok(buf) = read_element_body_at(file, file_size, abs_off, ID_INFO, MAX_INFO_BYTES) {
+                        info_parsed = Some(parse_info(&buf)?);
+                    }
+                }
+                ID_TRACKS if tracks_parsed.is_none() => {
+                    if let Ok(buf) = read_element_body_at(file, file_size, abs_off, ID_TRACKS, MAX_TRACKS_BYTES) {
+                        tracks_parsed = Some(parse_tracks(&buf)?);
+                    }
+                }
+                ID_CUES if cues_parsed.is_none() => {
+                    if let Ok(buf) = read_element_body_at(file, file_size, abs_off, ID_CUES, MAX_CUES_BYTES) {
+                        cues_parsed = Some(parse_cues(&buf, segment_data_offset));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let Some((timecode_scale_ns, duration_ms)) = info_parsed else {
+            return Err(MkvError::Unsupported("missing Matroska Info"));
+        };
+        let Some(tracks) = tracks_parsed else {
+            return Err(MkvError::Unsupported("missing Matroska Tracks"));
+        };
+        let Some(mut cues) = cues_parsed else {
+            return Err(MkvError::Unsupported("missing Matroska Cues"));
+        };
+        if tracks.is_empty() || cues.is_empty() {
+            return Err(MkvError::Unsupported("empty Matroska Tracks or Cues"));
+        }
+
+        cues.sort_by_key(|c| (c.time_ticks, c.cluster_file_offset, c.track_number));
+        if first_cluster_offset >= segment_end {
+            first_cluster_offset = cues
+                .iter()
+                .map(|c| c.cluster_file_offset)
+                .min()
+                .unwrap_or(segment_data_offset);
+        }
+
+        Ok(ParsedMkv {
+            file_size,
+            container,
+            segment_data_offset,
+            segment_end,
+            first_cluster_offset,
+            timecode_scale_ns: if timecode_scale_ns > 0 {
+                timecode_scale_ns
+            } else {
+                1_000_000
+            },
+            duration_ms,
+            tracks,
+            cues,
+        })
+    }
+
+    pub fn estimated_heap_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.container.len()
+            + self
+                .tracks
+                .iter()
+                .map(MkvTrack::estimated_heap_bytes)
+                .sum::<usize>()
+            + self.cues.len() * std::mem::size_of::<MkvCue>()
+    }
+
+    pub fn find_track(&self, stream_index: i32, fallback_kind: MkvTrackKind) -> Option<&MkvTrack> {
+        if stream_index >= 0 {
+            return self.tracks.iter().find(|t| t.stream_index == stream_index);
+        }
+        self.tracks.iter().find(|t| t.kind == fallback_kind)
+    }
+
+    fn cues_for_track(&self, track_number: u64) -> Vec<MkvCue> {
+        let mut out: Vec<MkvCue> = self
+            .cues
+            .iter()
+            .copied()
+            .filter(|c| c.track_number == track_number)
+            .collect();
+        out.sort_by_key(|c| (c.time_ticks, c.cluster_file_offset));
+        out.dedup_by_key(|c| (c.time_ticks, c.cluster_file_offset));
+        out
+    }
+
+    /// Finds the best starting Cluster byte offset for seeking backward to `target_ms`.
+    fn seek_cluster_offset(&self, track_number: u64, target_ms: i64) -> u64 {
+        if target_ms <= 0 {
+            return self.first_cluster_offset;
+        }
+        let target_ticks = rescale_ticks(
+            target_ms,
+            1,
+            1000,
+            self.timecode_scale_ns.max(1),
+            1_000_000_000,
+        )
+        .max(0) as u64;
+
+        // Binary-search sorted `self.cues` for the last entry with `time_ticks <= target_ticks`.
+        let upper = self.cues.partition_point(|c| c.time_ticks <= target_ticks);
+        if upper == 0 {
+            return self.first_cluster_offset;
+        }
+        // Prefer a cue matching `track_number`; otherwise fall back to the nearest cue for any track
+        // (audio tracks rarely carry dedicated CuePoints in Matroska).
+        if let Some(c) = self.cues[..upper]
+            .iter()
+            .rev()
+            .find(|c| c.track_number == track_number)
+        {
+            return c.cluster_file_offset;
+        }
+        self.cues[upper - 1].cluster_file_offset
+    }
+
+    /// Builds a `BuildIndexResult` directly from parsed `Tracks` and `Cues`.
+    /// Returns `None` if video `Cues` are absent/incomplete so caller falls back to FFmpeg.
+    pub fn build_index(&self, spec: &BuildIndexSpec) -> Option<BuildIndexResult> {
+        let grid_ms = if spec.grid_ms > 0 {
+            spec.grid_ms
+        } else {
+            DEFAULT_GRID_MS
+        };
+        let mut duration_ms = self.duration_ms;
+
+        let chosen_video = if spec.video_stream_index >= 0 {
+            self.tracks
+                .iter()
+                .find(|t| t.stream_index == spec.video_stream_index && t.kind == MkvTrackKind::Video)
+        } else {
+            self.tracks.iter().find(|t| t.kind == MkvTrackKind::Video)
+        };
+
+        let video_idx = chosen_video.map_or(-1, |t| t.stream_index);
+        let video_track = chosen_video.map(|vt| {
+            let timescale = vt.canonical_timescale(self.timecode_scale_ns);
+            let dur_ticks = if duration_ms > 0 {
+                ((duration_ms as u128 * timescale as u128) / 1000) as u64
+            } else {
+                0
+            };
+            IndexVideoTrack {
+                stream_index: vt.stream_index,
+                codec: vt.codec_name.clone(),
+                cmaf_muxable: vt.cmaf_codec.is_some(),
+                timescale,
+                duration_ticks: dur_ticks,
+                width: vt.width,
+                height: vt.height,
+                bit_depth: vt.bit_depth,
+                language: vt.language.clone(),
+                pixel_aspect: vt.pixel_aspect,
+                color_info: vt.color_info.map(|c| IndexColorInfo {
+                    colour_primaries: c.primaries,
+                    transfer_characteristics: c.transfer,
+                    matrix_coefficients: c.matrix,
+                    full_range: c.full_range,
+                }),
+                sample_entry_type: vt
+                    .sample_entry_type
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    .unwrap_or_default(),
+                mastering_display_b64: vt
+                    .mastering_display
+                    .map(|b| encode_base64(&b))
+                    .unwrap_or_default(),
+                content_light_level_b64: vt
+                    .content_light_level
+                    .map(|b| encode_base64(&b))
+                    .unwrap_or_default(),
+                dv_profile: vt.dv_profile,
+                dv_bl_compat_id: vt.dv_bl_compat_id,
+                dv_el_present: vt.dv_el_present,
+                dv_config_box_type: vt
+                    .dv_config_box_type
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    .unwrap_or_default(),
+                dv_config_b64: vt
+                    .dv_config
+                    .as_deref()
+                    .map(encode_base64)
+                    .unwrap_or_default(),
+                codec_config_b64: encode_base64(&vt.codec_config),
+                default_sample_duration: vt.default_sample_duration_canonical(self.timecode_scale_ns),
+            }
+        });
+
+        let mut audio_tracks = Vec::new();
+        let mut subtitle_tracks = Vec::new();
+        for t in &self.tracks {
+            match t.kind {
+                MkvTrackKind::Audio => {
+                    if !spec.audio_stream_indices.is_empty()
+                        && !spec.audio_stream_indices.contains(&t.stream_index)
+                    {
+                        continue;
+                    }
+                    let timescale = t.canonical_timescale(self.timecode_scale_ns);
+                    audio_tracks.push(IndexAudioTrack {
+                        stream_index: t.stream_index,
+                        codec: t.codec_name.clone(),
+                        codec_id: t.codec_name.clone(),
+                        cmaf_muxable: t.cmaf_codec.is_some(),
+                        raw_audio_codec_id: t.raw_audio_codec_id,
+                        timescale,
+                        sample_rate: if t.sample_rate > 0 {
+                            t.sample_rate
+                        } else {
+                            timescale
+                        },
+                        channels: t.channels,
+                        sample_size: if t.sample_size > 0 { t.sample_size } else { 16 },
+                        language: t.language.clone(),
+                        title: t.title.clone(),
+                        is_default: t.is_default,
+                        is_forced: t.is_forced,
+                        codec_config_b64: encode_base64(&t.codec_config),
+                    });
+                }
+                MkvTrackKind::Subtitle => {
+                    subtitle_tracks.push(IndexSubtitleTrack {
+                        stream_index: t.stream_index,
+                        codec: t.codec_name.clone(),
+                        is_text: t.is_text_subtitle,
+                        language: t.language.clone(),
+                        title: t.title.clone(),
+                        is_default: t.is_default,
+                        is_forced: t.is_forced,
+                        codec_private_b64: encode_base64(&t.codec_config),
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        let mut keyframes = Vec::new();
+        let mut total_video_samples = 0i32;
+
+        if let Some(vt) = chosen_video {
+            let v_cues = self.cues_for_track(vt.track_number);
+            if v_cues.is_empty() || (v_cues.len() == 1 && duration_ms > grid_ms) {
+                return None;
+            }
+            let target_ts = vt.canonical_timescale(self.timecode_scale_ns) as u64;
+            total_video_samples = v_cues.len().min(i32::MAX as usize) as i32;
+            keyframes.reserve(v_cues.len());
+            for (idx, cue) in v_cues.iter().enumerate() {
+                let t = cue.time_ticks.min(i64::MAX as u64) as i64;
+                let time_ms = rescale_ticks(t, self.timecode_scale_ns, 1_000_000_000, 1, 1000).max(0);
+                let scaled_ts =
+                    rescale_ticks(t, self.timecode_scale_ns, 1_000_000_000, 1, target_ts);
+                keyframes.push(IndexKeyframe {
+                    sample_index: idx as i32,
+                    pts: scaled_ts,
+                    dts: scaled_ts,
+                    time_ms,
+                    offset: cue.cluster_file_offset as i64,
+                });
+            }
+        }
+
+        keyframes.sort_by_key(|k| (k.time_ms, k.sample_index));
+        keyframes.dedup_by_key(|k| k.sample_index);
+
+        let origin_ms = keyframes.first().map(|k| k.time_ms.max(0)).unwrap_or(0);
+        if let Some(last_kf) = keyframes.last() {
+            if duration_ms < last_kf.time_ms {
+                duration_ms = last_kf.time_ms;
+            }
+        }
+        let segments = partition_segments(
+            &keyframes,
+            origin_ms,
+            duration_ms,
+            total_video_samples,
+            grid_ms,
+        );
+
+        Some(BuildIndexResult {
+            container: self.container.clone(),
+            duration_ms,
+            origin_ms,
+            grid_ms,
+            video_stream_index: video_idx,
+            video_track,
+            audio_tracks,
+            subtitle_tracks,
+            keyframes,
+            segments,
+        })
+    }
+
+    /// Builds a standalone CMAF `ftyp` + `moov` init segment directly from `ParsedMkv`.
+    pub fn remux_init(
+        &self,
+        file: &File,
+        spec: &RemuxInitSpec,
+    ) -> Result<(Vec<u8>, RemuxInitResult), FastRemuxError> {
+        let Some(track) = self.find_track(spec.stream_index, MkvTrackKind::Video) else {
+            return Err(FastRemuxError::Fallback);
+        };
+        if track.content_encoding == MkvContentEncoding::Unsupported {
+            return Err(FastRemuxError::Fallback);
+        }
+        let cfg = track
+            .to_track_config(spec.track_id, self.timecode_scale_ns)
+            .map_err(|e| FastRemuxError::Job(JobResult::error("unsupported", true, e)))?;
+
+        let init_bytes = match build_init_segment_with_fallback(&cfg, None) {
+            Ok(b) => b,
+            Err(_) => {
+                // Lazy extraction from the first packet of this track (e.g. AC-3/E-AC-3).
+                let first_pkt = self.read_first_track_frame(file, track);
+                match build_init_segment_with_fallback(&cfg, first_pkt.as_deref()) {
+                    Ok(b) => b,
+                    Err(_) => return Err(FastRemuxError::Fallback),
+                }
+            }
+        };
+
+        let meta = RemuxInitResult {
+            bytes_written: init_bytes.len() as u64,
+            stream_index: track.stream_index,
+            timescale: cfg.timescale,
+            codec: track.codec_name.clone(),
+        };
+        Ok((init_bytes, meta))
+    }
+
+    fn read_first_track_frame(&self, file: &File, track: &MkvTrack) -> Option<Vec<u8>> {
+        let mut found: Option<Vec<u8>> = None;
+        let cancel = Arc::new(CancelState::new());
+        let _ = self.scan_track_frames(
+            file,
+            track,
+            self.first_cluster_offset,
+            track.canonical_timescale(self.timecode_scale_ns) as u64,
+            &cancel,
+            |frame| {
+                if !frame.data.is_empty() {
+                    found = Some(frame.data.to_vec());
+                    return Ok(ScanControl::Stop);
+                }
+                Ok(ScanControl::Continue)
+            },
+        );
+        found
+    }
+
+    /// Remuxes a single `[start_ms, end_ms)` CMAF media segment directly from
+    /// Matroska Clusters jumped to via `Cues` binary search.
+    pub fn remux_segment<W: Write>(
+        &self,
+        file: &File,
+        spec: &RemuxSegmentSpec,
+        sink: &mut W,
+        arena_offset: u64,
+        cancel: &Arc<CancelState>,
+    ) -> Result<RemuxSegmentResult, FastRemuxError> {
+        let Some(track) = self.find_track(spec.stream_index, MkvTrackKind::Video) else {
+            return Err(FastRemuxError::Fallback);
+        };
+        if track.content_encoding == MkvContentEncoding::Unsupported {
+            return Err(FastRemuxError::Fallback);
+        }
+        let cfg = track
+            .to_track_config(spec.track_id, self.timecode_scale_ns)
+            .map_err(|e| FastRemuxError::Job(JobResult::error("unsupported", true, e)))?;
+
+        let is_video = cfg.codec.is_video();
+        let timescale = cfg.timescale;
+        let target_ts = timescale as u64;
+        let include_styp = spec.include_styp.unwrap_or(true);
+        let has_end = spec.end_ms > spec.start_ms && !spec.is_last_segment;
+
+        let seek_ms = if is_video {
+            spec.start_ms.max(0)
+        } else {
+            (spec.start_ms - 500).max(0)
+        };
+        let start_cluster_off = self.seek_cluster_offset(track.track_number, seek_ms);
+
+        // Collect segment frames in memory before writing to sink so:
+        //  (1) Video B-frame monotonic DTS can be synthesized exactly from sorted PTS;
+        //  (2) Any unexpected Cluster parse error falls back cleanly with 0 bytes written to sink.
+        struct CollectedFrame {
+            pts: i64,
+            duration: u32,
+            is_keyframe: bool,
+            data: Vec<u8>,
+        }
+        let mut frames: Vec<CollectedFrame> = Vec::with_capacity(if is_video { 128 } else { 256 });
+        let mut started = false;
+        let mut next_boundary_pts: Option<i64> = None;
+
+        let scan_res = self.scan_track_frames(
+            file,
+            track,
+            start_cluster_off,
+            target_ts,
+            cancel,
+            |f| {
+                if is_video {
+                    if !started {
+                        if !f.is_keyframe {
+                            return Ok(ScanControl::Continue);
+                        }
+                        if spec.start_ms > 0 && f.pts_ms < spec.start_ms - 50 {
+                            return Ok(ScanControl::Continue);
+                        }
+                        started = true;
+                    } else if has_end {
+                        if (f.is_keyframe && f.pts_ms >= spec.end_ms - 5)
+                            || f.pts_ms >= spec.end_ms + 2_000
+                        {
+                            next_boundary_pts = Some(f.pts_scaled);
+                            return Ok(ScanControl::Stop);
+                        }
+                    }
+                } else {
+                    if spec.start_ms > 0 && f.pts_ms < spec.start_ms - 2 {
+                        return Ok(ScanControl::Continue);
+                    }
+                    if has_end && f.pts_ms >= spec.end_ms - 2 {
+                        next_boundary_pts = Some(f.pts_scaled);
+                        return Ok(ScanControl::Stop);
+                    }
+                    started = true;
+                }
+
+                if !f.data.is_empty() {
+                    frames.push(CollectedFrame {
+                        pts: f.pts_scaled,
+                        duration: f.duration_scaled,
+                        is_keyframe: f.is_keyframe,
+                        data: f.data.to_vec(),
+                    });
+                }
+                Ok(ScanControl::Continue)
+            },
+        );
+
+        match scan_res {
+            Ok(()) => {}
+            Err(FastRemuxError::Canceled) => return Err(FastRemuxError::Canceled),
+            Err(_) => return Err(FastRemuxError::Fallback),
+        }
+
+        if frames.is_empty() {
+            return Err(FastRemuxError::Job(JobResult::error(
+                "segment_empty",
+                true,
+                "remux_segment matched zero samples",
+            )));
+        }
+
+        // Synthesize monotonic DTS for Matroska video (preserving exact PTS for B-frames).
+        let (dts_values, next_dts) = if is_video {
+            let pts_slice: Vec<i64> = frames.iter().map(|f| f.pts).collect();
+            let (dts, shift) = synthesize_mkv_video_dts(&pts_slice);
+            let nd = next_boundary_pts.map(|np| np.saturating_sub(shift));
+            (dts, nd)
+        } else {
+            let dts: Vec<i64> = frames.iter().map(|f| f.pts).collect();
+            (dts, next_boundary_pts)
+        };
+
+        let mut writer = StandaloneSegmentWriter::new(cfg, spec.sequence_number, include_styp)
+            .map_err(|e| FastRemuxError::Job(JobResult::error("invalid_request", false, e)))?;
+
+        for (frame, dts) in frames.iter().zip(dts_values.iter().copied()) {
+            writer
+                .push_sample(
+                    SampleInput {
+                        dts,
+                        pts: frame.pts,
+                        duration: frame.duration,
+                        is_keyframe: frame.is_keyframe,
+                        data: &frame.data,
+                    },
+                    sink,
+                )
+                .map_err(FastRemuxError::Write)?;
+        }
+
+        let stats = writer.finish(sink, next_dts).map_err(FastRemuxError::Write)?;
+        if stats.sample_count == 0 {
+            return Err(FastRemuxError::Job(JobResult::error(
+                "segment_empty",
+                true,
+                "remux_segment matched zero samples",
+            )));
+        }
+
+        Ok(RemuxSegmentResult {
+            bytes_written: stats.bytes_written,
+            arena_offset,
+            fragment_count: stats.fragment_count,
+            sample_count: stats.sample_count,
+            base_decode_time: stats.base_decode_time,
+            duration_ticks: stats.duration_ticks,
+            timescale,
+            next_sequence_number: stats.next_sequence_number,
+        })
+    }
+
+    /// Remuxes a `[start_ms, end_ms)` raw audio segment directly from Matroska
+    /// Clusters into a single contiguous GBRA v1 buffer written with ONE `write_all`.
+    pub fn remux_raw_audio<W: Write>(
+        &self,
+        file: &File,
+        spec: &RemuxRawAudioSpec,
+        sink: &mut W,
+        arena_offset: u64,
+        cancel: &Arc<CancelState>,
+    ) -> Result<RemuxRawAudioResult, FastRemuxError> {
+        let Some(track) = self.find_track(spec.stream_index, MkvTrackKind::Audio) else {
+            return Err(FastRemuxError::Fallback);
+        };
+        if track.content_encoding == MkvContentEncoding::Unsupported {
+            return Err(FastRemuxError::Fallback);
+        }
+        let gbra_cid = track.raw_audio_codec_id;
+        if gbra_cid == GBRA_CODEC_UNKNOWN {
+            return Err(FastRemuxError::Job(JobResult::error(
+                "unsupported",
+                true,
+                format!(
+                    "audio codec '{}' not supported for GBRA raw audio",
+                    track.codec_name
+                ),
+            )));
+        }
+
+        let sample_rate = if track.sample_rate > 0 {
+            track.sample_rate
+        } else {
+            48_000
+        };
+        let timescale = sample_rate;
+        let channels = if track.channels > 0 { track.channels } else { 2 };
+        let codec_config = &track.raw_audio_config;
+        if codec_config.len() > MAX_GBRA_CODEC_CFG {
+            return Err(FastRemuxError::Fallback);
+        }
+
+        let default_dur = {
+            let d = track.default_sample_duration_canonical(self.timecode_scale_ns);
+            if d > 0 { d } else { 1536 }
+        };
+        let has_end = spec.end_ms > spec.start_ms && !spec.is_last_segment;
+        let seek_ms = (spec.start_ms - 500).max(0);
+        let start_cluster_off = self.seek_cluster_offset(track.track_number, seek_ms);
+
+        let mut packets: Vec<(u32, Vec<u8>)> = Vec::with_capacity(256);
+        let mut dts_list: Vec<i64> = Vec::with_capacity(256);
+        let mut next_dts: Option<i64> = None;
+        let mut total_payload_bytes: usize = 0;
+
+        let scan_res = self.scan_track_frames(
+            file,
+            track,
+            start_cluster_off,
+            timescale as u64,
+            cancel,
+            |f| {
+                if spec.start_ms > 0 && f.pts_ms < spec.start_ms - 2 {
+                    return Ok(ScanControl::Continue);
+                }
+                if has_end && f.pts_ms >= spec.end_ms - 2 {
+                    next_dts = Some(f.pts_scaled);
+                    return Ok(ScanControl::Stop);
+                }
+                if f.data.is_empty() {
+                    return Ok(ScanControl::Continue);
+                }
+                if packets.len() >= MAX_GBRA_SAMPLES {
+                    return Err(FastRemuxError::Job(JobResult::error(
+                        "too_many_samples",
+                        true,
+                        "GBRA segment exceeds sample limit",
+                    )));
+                }
+                if f.data.len() > MAX_GBRA_PACKET_BYTES {
+                    return Err(FastRemuxError::Job(JobResult::error(
+                        "packet_too_large",
+                        true,
+                        "GBRA packet exceeds 4 MiB cap",
+                    )));
+                }
+                if let (Some(prev), Some(&prev_dts)) = (packets.last_mut(), dts_list.last()) {
+                    let delta = f.pts_scaled.saturating_sub(prev_dts);
+                    if delta > 0 && delta <= u32::MAX as i64 {
+                        prev.0 = delta as u32;
+                    } else if prev.0 == 0 {
+                        prev.0 = default_dur;
+                    }
+                }
+                total_payload_bytes = total_payload_bytes
+                    .checked_add(8)
+                    .and_then(|v| v.checked_add(f.data.len()))
+                    .ok_or(FastRemuxError::Fallback)?;
+                packets.push((f.duration_scaled, f.data.to_vec()));
+                dts_list.push(f.pts_scaled);
+                Ok(ScanControl::Continue)
+            },
+        );
+
+        match scan_res {
+            Ok(()) => {}
+            Err(FastRemuxError::Canceled) => return Err(FastRemuxError::Canceled),
+            Err(FastRemuxError::Job(j)) => return Err(FastRemuxError::Job(j)),
+            Err(_) => return Err(FastRemuxError::Fallback),
+        }
+
+        if packets.is_empty() {
+            return Err(FastRemuxError::Job(JobResult::error(
+                "segment_empty",
+                true,
+                "remux_raw_audio matched zero packets",
+            )));
+        }
+
+        if let (Some(last), Some(&last_dts)) = (packets.last_mut(), dts_list.last()) {
+            if let Some(nd) = next_dts {
+                let delta = nd.saturating_sub(last_dts);
+                if delta > 0 && delta <= u32::MAX as i64 {
+                    last.0 = delta as u32;
+                }
+            }
+            if last.0 == 0 {
+                last.0 = default_dur;
+            }
+        }
+
+        let base_dts = dts_list.first().copied().unwrap_or(0).max(0) as u64;
+        let total_len = GBRA_HEADER_SIZE
+            .checked_add(codec_config.len())
+            .and_then(|v| v.checked_add(total_payload_bytes))
+            .ok_or(FastRemuxError::Fallback)?;
+
+        let mut gbra_buf = Vec::with_capacity(total_len);
+        let hdr = encode_gbra_v1_header(
+            gbra_cid,
+            channels,
+            sample_rate,
+            timescale,
+            base_dts,
+            packets.len() as u32,
+            codec_config.len() as u32,
+        );
+        gbra_buf.extend_from_slice(&hdr);
+        if !codec_config.is_empty() {
+            gbra_buf.extend_from_slice(codec_config);
+        }
+        for (dur, data) in &packets {
+            gbra_buf.extend_from_slice(&dur.to_be_bytes());
+            gbra_buf.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            gbra_buf.extend_from_slice(data);
+        }
+
+        // Single coalesced write syscall!
+        sink.write_all(&gbra_buf)
+            .and_then(|()| sink.flush())
+            .map_err(FastRemuxError::Write)?;
+
+        Ok(RemuxRawAudioResult {
+            bytes_written: gbra_buf.len() as u64,
+            arena_offset,
+            packet_count: packets.len() as u32,
+            base_decode_time: base_dts,
+            timescale,
+            codec_id: gbra_cid,
+        })
+    }
+
+    /// Streams Clusters starting at `start_offset` via `BufferedPread`, invoking
+    /// `on_frame` for each decoded frame belonging to `track` (expanding Xiph,
+    /// fixed-size, and EBML lacing and applying header-stripping).
+    fn scan_track_frames<F>(
+        &self,
+        file: &File,
+        track: &MkvTrack,
+        start_offset: u64,
+        target_ts: u64,
+        cancel: &Arc<CancelState>,
+        mut on_frame: F,
+    ) -> Result<(), FastRemuxError>
+    where
+        F: FnMut(MkvDecodedFrame<'_>) -> Result<ScanControl, FastRemuxError>,
+    {
+        let mut reader = BufferedPread::new(file, self.file_size, start_offset, CLUSTER_READ_BUF_BYTES);
+        let mut block_buf = Vec::with_capacity(64 * 1024);
+        let mut group_buf = Vec::with_capacity(64 * 1024);
+        let mut strip_scratch = Vec::with_capacity(64 * 1024);
+        let mut frame_ranges: Vec<(usize, usize)> = Vec::with_capacity(16);
+
+        let prefix: &[u8] = match &track.content_encoding {
+            MkvContentEncoding::None => &[],
+            MkvContentEncoding::HeaderStripping(p) => p.as_slice(),
+            MkvContentEncoding::Unsupported => return Err(FastRemuxError::Fallback),
+        };
+        let default_frame_dur = track.default_sample_duration_canonical(self.timecode_scale_ns);
+        let delay_ticks_mkv = if track.codec_delay_ns > 0 {
+            rescale_ticks(
+                track.codec_delay_ns.min(i64::MAX as u64) as i64,
+                1,
+                1_000_000_000,
+                self.timecode_scale_ns.max(1),
+                1_000_000_000,
+            )
+        } else {
+            0
+        };
+
+        let mut iter_count = 0usize;
+        while reader.pos() < self.segment_end {
+            iter_count += 1;
+            if (iter_count & 15) == 0 && cancel.is_canceled_or_shutdown() {
+                return Err(FastRemuxError::Canceled);
+            }
+
+            let (id, size_opt) = match read_elem_hdr(&mut reader) {
+                Ok(v) => v,
+                Err(_) => break,
+            };
+
+            if id != ID_CLUSTER {
+                if is_top_level_segment_child(id) {
+                    if let Some(sz) = size_opt {
+                        reader.skip(sz);
+                        continue;
+                    }
+                    break;
+                }
+                return Err(FastRemuxError::Fallback);
+            }
+
+            let cluster_end = match size_opt {
+                Some(sz) => reader.pos().saturating_add(sz).min(self.segment_end),
+                None => self.segment_end,
+            };
+            let mut cluster_tc: i64 = 0;
+
+            while reader.pos() < cluster_end {
+                let child_start = reader.pos();
+                let (cid, csize_opt) = match read_elem_hdr(&mut reader) {
+                    Ok(v) => v,
+                    Err(_) => return Ok(()),
+                };
+
+                // Unknown-size Cluster terminates upon encountering the next top-level element.
+                if size_opt.is_none() && is_top_level_segment_child(cid) {
+                    reader.seek_to(child_start);
+                    break;
+                }
+
+                let Some(csz) = csize_opt else {
+                    return Err(FastRemuxError::Fallback);
+                };
+                let child_end = reader.pos().saturating_add(csz).min(cluster_end);
+
+                match cid {
+                    ID_CLUSTER_TIMECODE if csz <= 8 => {
+                        reader
+                            .read_exact_into(csz as usize, &mut block_buf)
+                            .map_err(|_| FastRemuxError::Fallback)?;
+                        cluster_tc = parse_ebml_uint(&block_buf).min(i64::MAX as u64) as i64;
+                    }
+                    ID_SIMPLE_BLOCK => {
+                        if csz < 4 || csz > MAX_BLOCK_BYTES as u64 {
+                            reader.seek_to(child_end);
+                            continue;
+                        }
+                        // Peek TrackNumber VINT before reading the full payload so non-target
+                        // tracks (e.g. 4K video blocks during audio remux) are skipped at zero copy!
+                        let peek = reader.peek(12).map_err(|_| FastRemuxError::Fallback)?;
+                        let Some((tn, _)) = read_vint_uint(peek) else {
+                            reader.seek_to(child_end);
+                            continue;
+                        };
+                        if tn != track.track_number {
+                            reader.seek_to(child_end);
+                            continue;
+                        }
+                        reader
+                            .read_exact_into(csz as usize, &mut block_buf)
+                            .map_err(|_| FastRemuxError::Fallback)?;
+                        let ctrl = self.emit_block(
+                            &block_buf,
+                            true,
+                            None,
+                            cluster_tc,
+                            delay_ticks_mkv,
+                            target_ts,
+                            default_frame_dur,
+                            prefix,
+                            &mut frame_ranges,
+                            &mut strip_scratch,
+                            &mut on_frame,
+                        )?;
+                        if ctrl == ScanControl::Stop {
+                            return Ok(());
+                        }
+                    }
+                    ID_BLOCK_GROUP => {
+                        if csz > MAX_BLOCK_BYTES as u64 {
+                            reader.seek_to(child_end);
+                            continue;
+                        }
+                        reader
+                            .read_exact_into(csz as usize, &mut group_buf)
+                            .map_err(|_| FastRemuxError::Fallback)?;
+                        if let Some(bg) = parse_block_group(&group_buf) {
+                            if let Some((tn, _)) = read_vint_uint(bg.block) {
+                                if tn == track.track_number {
+                                    let ctrl = self.emit_block(
+                                        bg.block,
+                                        false,
+                                        Some((bg.is_keyframe, bg.duration)),
+                                        cluster_tc,
+                                        delay_ticks_mkv,
+                                        target_ts,
+                                        default_frame_dur,
+                                        prefix,
+                                        &mut frame_ranges,
+                                        &mut strip_scratch,
+                                        &mut on_frame,
+                                    )?;
+                                    if ctrl == ScanControl::Stop {
+                                        return Ok(());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        reader.seek_to(child_end);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_block<F>(
+        &self,
+        block: &[u8],
+        is_simple_block: bool,
+        group_info: Option<(bool, Option<u64>)>,
+        cluster_tc: i64,
+        delay_ticks_mkv: i64,
+        target_ts: u64,
+        default_frame_dur: u32,
+        strip_prefix: &[u8],
+        frame_ranges: &mut Vec<(usize, usize)>,
+        strip_scratch: &mut Vec<u8>,
+        on_frame: &mut F,
+    ) -> Result<ScanControl, FastRemuxError>
+    where
+        F: FnMut(MkvDecodedFrame<'_>) -> Result<ScanControl, FastRemuxError>,
+    {
+        let Some((_, tn_len)) = read_vint_uint(block) else {
+            return Err(FastRemuxError::Fallback);
+        };
+        if tn_len + 3 > block.len() {
+            return Err(FastRemuxError::Fallback);
+        }
+        let rel_tc = i16::from_be_bytes([block[tn_len], block[tn_len + 1]]) as i64;
+        let flags = block[tn_len + 2];
+        let payload = &block[tn_len + 3..];
+
+        let is_keyframe = if is_simple_block {
+            (flags & 0x80) != 0
+        } else {
+            group_info.map_or(false, |(k, _)| k)
+        };
+        let block_dur_mkv = group_info.and_then(|(_, d)| d);
+
+        let lacing = (flags >> 1) & 0x03;
+        frame_ranges.clear();
+        unpack_laced_frames(payload, lacing, frame_ranges).ok_or(FastRemuxError::Fallback)?;
+
+        let frame_count = frame_ranges.len();
+        if frame_count == 0 {
+            return Ok(ScanControl::Continue);
+        }
+
+        let base_mkv_ticks = cluster_tc
+            .saturating_add(rel_tc)
+            .saturating_sub(delay_ticks_mkv);
+        let base_scaled = rescale_ticks(
+            base_mkv_ticks,
+            self.timecode_scale_ns,
+            1_000_000_000,
+            1,
+            target_ts,
+        );
+
+        let per_frame_dur: u32 = if let Some(bd) = block_dur_mkv {
+            let scaled = rescale_ticks(
+                bd.min(i64::MAX as u64) as i64,
+                self.timecode_scale_ns,
+                1_000_000_000,
+                1,
+                target_ts,
+            );
+            ((scaled.max(0) as u64) / (frame_count as u64)).min(u32::MAX as u64) as u32
+        } else {
+            default_frame_dur
+        };
+
+        for (i, &(start, end)) in frame_ranges.iter().enumerate() {
+            let pts_scaled = base_scaled.saturating_add((i as i64).saturating_mul(per_frame_dur as i64));
+            let pts_ms = rescale_ticks(pts_scaled, 1, target_ts, 1, 1000);
+            let raw_slice = &payload[start..end];
+            let data: &[u8] = if strip_prefix.is_empty() {
+                raw_slice
+            } else {
+                strip_scratch.clear();
+                strip_scratch.reserve(strip_prefix.len() + raw_slice.len());
+                strip_scratch.extend_from_slice(strip_prefix);
+                strip_scratch.extend_from_slice(raw_slice);
+                strip_scratch.as_slice()
+            };
+
+            let ctrl = on_frame(MkvDecodedFrame {
+                pts_scaled,
+                pts_ms,
+                duration_scaled: per_frame_dur,
+                is_keyframe: is_keyframe && i == 0,
+                data,
+            })?;
+            if ctrl == ScanControl::Stop {
+                return Ok(ScanControl::Stop);
+            }
+        }
+        Ok(ScanControl::Continue)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScanControl {
+    Continue,
+    Stop,
+}
+
+struct MkvDecodedFrame<'a> {
+    pts_scaled: i64,
+    pts_ms: i64,
+    duration_scaled: u32,
+    is_keyframe: bool,
+    data: &'a [u8],
+}
+
+/// Synthesizes strictly monotonic DTS from Matroska presentation-order PTS
+/// values (preserving `pts[i]` exactly via `cto[i] = pts[i] - dts[i] >= 0`).
+/// Returns `(dts_vec, reorder_shift_ticks)`.
+pub fn synthesize_mkv_video_dts(pts: &[i64]) -> (Vec<i64>, i64) {
+    if pts.is_empty() {
+        return (Vec::new(), 0);
+    }
+    let is_monotonic = pts.windows(2).all(|w| w[0] <= w[1]);
+    if is_monotonic {
+        return (pts.to_vec(), 0);
+    }
+    let mut sorted = pts.to_vec();
+    sorted.sort_unstable();
+    let mut max_shift = 0i64;
+    for (&s, &p) in sorted.iter().zip(pts.iter()) {
+        let diff = s.saturating_sub(p);
+        if diff > max_shift {
+            max_shift = diff;
+        }
+    }
+    let dts = sorted
+        .into_iter()
+        .map(|s| s.saturating_sub(max_shift))
+        .collect();
+    (dts, max_shift)
+}
+
+// ---------------------------------------------------------------------------
+// EBML VINT, lacing, and element parsers
+// ---------------------------------------------------------------------------
+
+/// Reads a 1..=4 byte EBML Element ID (keeping the leading marker bit).
+pub fn read_element_id(data: &[u8]) -> Option<(u32, usize)> {
+    let b0 = *data.first()?;
+    if b0 == 0 {
+        return None;
+    }
+    let lz = b0.leading_zeros() as usize;
+    if lz > 3 {
+        return None;
+    }
+    let len = lz + 1;
+    if data.len() < len {
+        return None;
+    }
+    let mut val = 0u32;
+    for &b in &data[..len] {
+        val = (val << 8) | (b as u32);
+    }
+    Some((val, len))
+}
+
+/// Reads a 1..=8 byte EBML data-size VINT. Returns `Ok((None, len))` when all
+/// value bits are 1 (unknown / streaming element size).
+pub fn read_vint_size(data: &[u8]) -> Option<(Option<u64>, usize)> {
+    let b0 = *data.first()?;
+    if b0 == 0 {
+        return None;
+    }
+    let lz = b0.leading_zeros() as usize;
+    let len = lz + 1;
+    if len > 8 || data.len() < len {
+        return None;
+    }
+    let mask = if lz == 7 { 0u8 } else { (1u8 << (7 - lz)) - 1 };
+    let mut val = (b0 & mask) as u64;
+    for &b in &data[1..len] {
+        val = (val << 8) | (b as u64);
+    }
+    let all_ones = (1u64 << (7 * len)) - 1;
+    if val == all_ones {
+        Some((None, len))
+    } else {
+        Some((Some(val), len))
+    }
+}
+
+/// Reads an unsigned EBML VINT value (e.g. `TrackNumber` or EBML lacing first size).
+pub fn read_vint_uint(data: &[u8]) -> Option<(u64, usize)> {
+    let b0 = *data.first()?;
+    if b0 == 0 {
+        return None;
+    }
+    let lz = b0.leading_zeros() as usize;
+    let len = lz + 1;
+    if len > 8 || data.len() < len {
+        return None;
+    }
+    let mask = if lz == 7 { 0u8 } else { (1u8 << (7 - lz)) - 1 };
+    let mut val = (b0 & mask) as u64;
+    for &b in &data[1..len] {
+        val = (val << 8) | (b as u64);
+    }
+    Some((val, len))
+}
+
+/// Reads a signed EBML VINT delta (used in EBML lacing).
+pub fn read_vint_sint(data: &[u8]) -> Option<(i64, usize)> {
+    let (uval, len) = read_vint_uint(data)?;
+    let bias = (1i64 << (7 * len - 1)) - 1;
+    Some(((uval as i64) - bias, len))
+}
+
+fn read_elem_hdr(reader: &mut BufferedPread<'_>) -> Result<(u32, Option<u64>), MkvError> {
+    let peek = reader.peek(12)?;
+    if peek.is_empty() {
+        return Err(MkvError::Invalid("unexpected EOF reading EBML element"));
+    }
+    let (id, id_len) = read_element_id(peek).ok_or(MkvError::Invalid("invalid EBML ID"))?;
+    let (size, sz_len) =
+        read_vint_size(&peek[id_len..]).ok_or(MkvError::Invalid("invalid EBML size"))?;
+    reader.skip((id_len + sz_len) as u64);
+    Ok((id, size))
+}
+
+fn read_element_body_at(
+    file: &File,
+    file_size: u64,
+    offset: u64,
+    want_id: u32,
+    max_len: usize,
+) -> Result<Vec<u8>, MkvError> {
+    let mut hdr = [0u8; 16];
+    let avail = (file_size.saturating_sub(offset) as usize).min(hdr.len());
+    if avail < 2 {
+        return Err(MkvError::Invalid("truncated target element"));
+    }
+    crate::demux_cache::read_exact_at(file, offset, &mut hdr[..avail])?;
+    let (id, id_len) = read_element_id(&hdr[..avail]).ok_or(MkvError::Invalid("bad target ID"))?;
+    if id != want_id {
+        return Err(MkvError::Invalid("SeekHead target ID mismatch"));
+    }
+    let (size_opt, sz_len) =
+        read_vint_size(&hdr[id_len..avail]).ok_or(MkvError::Invalid("bad target size"))?;
+    let sz = size_opt.ok_or(MkvError::Unsupported("unknown-size target element"))?;
+    if sz > max_len as u64 {
+        return Err(MkvError::Unsupported("target element exceeds size cap"));
+    }
+    let body_off = offset + (id_len + sz_len) as u64;
+    if body_off.saturating_add(sz) > file_size {
+        return Err(MkvError::Invalid("target element past EOF"));
+    }
+    Ok(read_range_at(file, body_off, sz as usize)?)
+}
+
+fn is_top_level_segment_child(id: u32) -> bool {
+    matches!(
+        id,
+        ID_CLUSTER
+            | ID_CUES
+            | ID_SEEK_HEAD
+            | ID_INFO
+            | ID_TRACKS
+            | ID_TAGS
+            | ID_CHAPTERS
+            | ID_ATTACHMENTS
+            | ID_EBML
+            | 0xEC // Void
+            | 0xBF // CRC-32
+    )
+}
+
+struct EbmlChild<'a> {
+    id: u32,
+    body: &'a [u8],
+}
+
+fn iter_ebml_children(mut data: &[u8]) -> Vec<EbmlChild<'_>> {
+    let mut out = Vec::new();
+    while !data.is_empty() {
+        let Some((id, id_len)) = read_element_id(data) else {
+            break;
+        };
+        let Some((size_opt, sz_len)) = read_vint_size(&data[id_len..]) else {
+            break;
+        };
+        let hdr_len = id_len + sz_len;
+        let body_len = match size_opt {
+            Some(sz) => (sz as usize).min(data.len().saturating_sub(hdr_len)),
+            None => data.len().saturating_sub(hdr_len),
+        };
+        out.push(EbmlChild {
+            id,
+            body: &data[hdr_len..hdr_len + body_len],
+        });
+        data = &data[hdr_len + body_len..];
+    }
+    out
+}
+
+fn parse_ebml_uint(b: &[u8]) -> u64 {
+    let mut v = 0u64;
+    for &byte in b.iter().take(8) {
+        v = (v << 8) | (byte as u64);
+    }
+    v
+}
+
+fn parse_ebml_float(b: &[u8]) -> f64 {
+    match b.len() {
+        4 => f32::from_be_bytes([b[0], b[1], b[2], b[3]]) as f64,
+        8 => f64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+        _ => 0.0,
+    }
+}
+
+fn parse_ebml_str(b: &[u8]) -> String {
+    let trimmed = match b.iter().position(|&c| c == 0) {
+        Some(pos) => &b[..pos],
+        None => b,
+    };
+    String::from_utf8_lossy(trimmed).into_owned()
+}
+
+fn parse_ebml_doctype(body: &[u8]) -> Result<String, MkvError> {
+    for c in iter_ebml_children(body) {
+        if c.id == ID_DOC_TYPE {
+            return Ok(parse_ebml_str(c.body).trim().to_ascii_lowercase());
+        }
+    }
+    Ok("matroska".to_string())
+}
+
+fn parse_seek_head(body: &[u8], segment_data_offset: u64, out: &mut Vec<(u32, u64)>) {
+    for c in iter_ebml_children(body) {
+        if c.id != ID_SEEK {
+            continue;
+        }
+        let mut seek_id = 0u32;
+        let mut seek_pos: Option<u64> = None;
+        for sc in iter_ebml_children(c.body) {
+            match sc.id {
+                ID_SEEK_ID if !sc.body.is_empty() && sc.body.len() <= 4 => {
+                    seek_id = parse_ebml_uint(sc.body) as u32;
+                }
+                ID_SEEK_POSITION => {
+                    seek_pos = Some(parse_ebml_uint(sc.body));
+                }
+                _ => {}
+            }
+        }
+        if seek_id != 0 {
+            if let Some(rel) = seek_pos {
+                let abs = segment_data_offset.saturating_add(rel);
+                if !out.contains(&(seek_id, abs)) {
+                    out.push((seek_id, abs));
+                }
+            }
+        }
+    }
+}
+
+fn parse_info(body: &[u8]) -> Result<(u64, i64), MkvError> {
+    let mut timecode_scale = 1_000_000u64;
+    let mut duration_f = 0.0f64;
+    for c in iter_ebml_children(body) {
+        match c.id {
+            ID_TIMECODE_SCALE => {
+                let v = parse_ebml_uint(c.body);
+                if v > 0 {
+                    timecode_scale = v;
+                }
+            }
+            ID_DURATION => {
+                let f = parse_ebml_float(c.body);
+                if f > 0.0 && f.is_finite() {
+                    duration_f = f;
+                }
+            }
+            _ => {}
+        }
+    }
+    let duration_ms = if duration_f > 0.0 {
+        ((duration_f * (timecode_scale as f64)) / 1_000_000.0).round() as i64
+    } else {
+        0
+    };
+    Ok((timecode_scale, duration_ms))
+}
+
+fn parse_tracks(body: &[u8]) -> Result<Vec<MkvTrack>, MkvError> {
+    let mut tracks = Vec::new();
+    for c in iter_ebml_children(body) {
+        if c.id != ID_TRACK_ENTRY {
+            continue;
+        }
+        let stream_index = tracks.len() as i32;
+        tracks.push(parse_track_entry(c.body, stream_index));
+    }
+    Ok(tracks)
+}
+
+fn parse_track_entry(body: &[u8], stream_index: i32) -> MkvTrack {
+    let mut track_number = (stream_index + 1) as u64;
+    let mut kind = MkvTrackKind::Other;
+    let mut is_default = true;
+    let mut is_forced = false;
+    let mut default_duration_ns = 0u64;
+    let mut codec_delay_ns = 0u64;
+    let mut seek_pre_roll_ns = 0u64;
+    let mut title = String::new();
+    let mut lang_legacy = "eng".to_string();
+    let mut lang_bcp47 = String::new();
+    let mut codec_id = String::new();
+    let mut codec_private: Vec<u8> = Vec::new();
+
+    let mut width = 0u16;
+    let mut height = 0u16;
+    let mut bit_depth = 8u8;
+    let mut pixel_aspect: Option<[u32; 2]> = None;
+    let mut color_info: Option<VideoColorInfo> = None;
+    let mut mastering_display: Option<[u8; 24]> = None;
+    let mut content_light_level: Option<[u8; 4]> = None;
+    let mut dv_profile = 0i32;
+    let mut dv_bl_compat_id = 0i32;
+    let mut dv_el_present = false;
+    let mut dv_config_box_type: Option<[u8; 4]> = None;
+    let mut dv_config: Option<Vec<u8>> = None;
+
+    let mut sampling_freq = 0.0f64;
+    let mut output_sampling_freq = 0.0f64;
+    let mut channels = 1u16;
+    let mut audio_bit_depth = 16u16;
+    let mut content_encoding = MkvContentEncoding::None;
+
+    for c in iter_ebml_children(body) {
+        match c.id {
+            ID_TRACK_NUMBER => track_number = parse_ebml_uint(c.body),
+            ID_TRACK_TYPE => {
+                kind = match parse_ebml_uint(c.body) {
+                    1 => MkvTrackKind::Video,
+                    2 => MkvTrackKind::Audio,
+                    17 => MkvTrackKind::Subtitle,
+                    _ => MkvTrackKind::Other,
+                };
+            }
+            ID_FLAG_DEFAULT => is_default = parse_ebml_uint(c.body) != 0,
+            ID_FLAG_FORCED => is_forced = parse_ebml_uint(c.body) != 0,
+            ID_DEFAULT_DURATION => default_duration_ns = parse_ebml_uint(c.body),
+            ID_CODEC_DELAY => codec_delay_ns = parse_ebml_uint(c.body),
+            ID_SEEK_PRE_ROLL => seek_pre_roll_ns = parse_ebml_uint(c.body),
+            ID_NAME => title = parse_ebml_str(c.body).trim().to_string(),
+            ID_LANGUAGE => lang_legacy = parse_ebml_str(c.body),
+            ID_LANGUAGE_BCP47 => lang_bcp47 = parse_ebml_str(c.body),
+            ID_CODEC_ID => codec_id = parse_ebml_str(c.body).trim().to_string(),
+            ID_CODEC_PRIVATE => codec_private = c.body.to_vec(),
+            ID_VIDEO => {
+                let mut disp_w = 0u64;
+                let mut disp_h = 0u64;
+                let mut disp_unit = 0u64;
+                for vc in iter_ebml_children(c.body) {
+                    match vc.id {
+                        ID_PIXEL_WIDTH => width = parse_ebml_uint(vc.body).min(u16::MAX as u64) as u16,
+                        ID_PIXEL_HEIGHT => {
+                            height = parse_ebml_uint(vc.body).min(u16::MAX as u64) as u16
+                        }
+                        ID_DISPLAY_WIDTH => disp_w = parse_ebml_uint(vc.body),
+                        ID_DISPLAY_HEIGHT => disp_h = parse_ebml_uint(vc.body),
+                        ID_DISPLAY_UNIT => disp_unit = parse_ebml_uint(vc.body),
+                        ID_COLOUR => {
+                            let parsed_col = parse_mkv_colour(vc.body);
+                            if parsed_col.bit_depth > 0 {
+                                bit_depth = parsed_col.bit_depth;
+                            }
+                            color_info = parsed_col.color_info;
+                            mastering_display = parsed_col.mdcv;
+                            content_light_level = parsed_col.clli;
+                        }
+                        _ => {}
+                    }
+                }
+                if disp_unit == 0
+                    && disp_w > 0
+                    && disp_h > 0
+                    && width > 0
+                    && height > 0
+                    && (disp_w != width as u64 || disp_h != height as u64)
+                {
+                    let num = disp_w * (height as u64);
+                    let den = disp_h * (width as u64);
+                    let g = gcd_u64(num, den).max(1);
+                    let sn = (num / g).min(u32::MAX as u64) as u32;
+                    let sd = (den / g).min(u32::MAX as u64) as u32;
+                    if sn > 0 && sd > 0 && sn != sd {
+                        pixel_aspect = Some([sn, sd]);
+                    }
+                }
+            }
+            ID_BLOCK_ADD_MAPPING => {
+                let mut add_type = 0u64;
+                let mut extra: &[u8] = &[];
+                for bc in iter_ebml_children(c.body) {
+                    match bc.id {
+                        ID_BLOCK_ADD_ID_TYPE => add_type = parse_ebml_uint(bc.body),
+                        ID_BLOCK_ADD_ID_EXTRA => extra = bc.body,
+                        _ => {}
+                    }
+                }
+                let box_tag = match add_type {
+                    0x6476_6343 => Some(*b"dvcC"),
+                    0x6476_7643 => Some(*b"dvvC"),
+                    0x6476_7743 => Some(*b"dvwC"),
+                    _ => None,
+                };
+                if let (Some(tag), true) = (box_tag, extra.len() >= 5) {
+                    dv_profile = ((extra[2] >> 1) & 0x7F) as i32;
+                    dv_el_present = (extra[3] & 0x02) != 0;
+                    dv_bl_compat_id = ((extra[4] >> 4) & 0x0F) as i32;
+                    dv_config_box_type = Some(tag);
+                    dv_config = Some(extra.to_vec());
+                }
+            }
+            ID_AUDIO => {
+                for ac in iter_ebml_children(c.body) {
+                    match ac.id {
+                        ID_SAMPLING_FREQ => sampling_freq = parse_ebml_float(ac.body),
+                        ID_OUTPUT_SAMPLING_FREQ => output_sampling_freq = parse_ebml_float(ac.body),
+                        ID_CHANNELS => {
+                            channels = parse_ebml_uint(ac.body).clamp(1, u16::MAX as u64) as u16
+                        }
+                        ID_BIT_DEPTH => {
+                            let bd = parse_ebml_uint(ac.body);
+                            if bd > 0 {
+                                audio_bit_depth = bd.min(32) as u16;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            ID_CONTENT_ENCODINGS => {
+                content_encoding = parse_content_encodings(c.body);
+            }
+            _ => {}
+        }
+    }
+
+    let language = normalize_lang(if !lang_bcp47.is_empty() {
+        &lang_bcp47
+    } else {
+        &lang_legacy
+    });
+
+    let eff_sr = if output_sampling_freq > 0.0 && output_sampling_freq.is_finite() {
+        output_sampling_freq.round() as u32
+    } else if sampling_freq > 0.0 && sampling_freq.is_finite() {
+        sampling_freq.round() as u32
+    } else if kind == MkvTrackKind::Audio {
+        8_000
+    } else {
+        0
+    };
+
+    let (codec_name, cmaf_codec, raw_audio_codec_id, is_text_subtitle) =
+        map_mkv_codec_id(&codec_id, kind);
+
+    // Refine video bit depth from CodecPrivate when Colour.BitsPerChannel was absent.
+    if kind == MkvTrackKind::Video && bit_depth == 8 {
+        match cmaf_codec {
+            Some(Codec::Hevc) if codec_private.len() >= 18 && codec_private[0] == 1 => {
+                bit_depth = (8 + (codec_private[17] & 0x07)).min(16);
+            }
+            Some(Codec::Av1) if codec_private.len() >= 3 && codec_private[0] == 0x81 => {
+                let high_bd = (codec_private[2] & 0x40) != 0;
+                let twelve = (codec_private[2] & 0x20) != 0;
+                bit_depth = if high_bd && twelve {
+                    12
+                } else if high_bd {
+                    10
+                } else {
+                    8
+                };
+            }
+            _ => {}
+        }
+    }
+
+    let sample_entry_type = if dv_config.is_some() {
+        match cmaf_codec {
+            Some(Codec::Hevc) => Some(*b"dvh1"),
+            Some(Codec::Av1) => Some(*b"dav1"),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    // Normalize CodecPrivate for AAC (synthesize 2-byte ASC if missing) and FLAC (extract 34-byte STREAMINFO).
+    let mut codec_config = codec_private;
+    let mut raw_audio_config = Vec::new();
+    let mut sample_rate = eff_sr;
+    if cmaf_codec == Some(Codec::Opus) {
+        sample_rate = 48_000;
+        if codec_config.len() >= 10 && &codec_config[0..8] == b"OpusHead" && codec_config[9] > 0 {
+            channels = codec_config[9] as u16;
+        }
+    } else if cmaf_codec == Some(Codec::Aac) && codec_config.is_empty() {
+        if let Some(asc) = synthesize_mkv_aac_asc(&codec_id, sampling_freq as u32, channels) {
+            codec_config = asc;
+        }
+    } else if cmaf_codec == Some(Codec::Flac) {
+        if let Some(si) = extract_flac_streaminfo_from_mkv(&codec_config) {
+            raw_audio_config = si.clone();
+            codec_config = si;
+        }
+    }
+
+    MkvTrack {
+        stream_index,
+        track_number,
+        kind,
+        codec_id,
+        codec_name,
+        cmaf_codec,
+        raw_audio_codec_id,
+        is_text_subtitle,
+        default_duration_ns,
+        codec_delay_ns,
+        seek_pre_roll_ns,
+        language,
+        title,
+        is_default,
+        is_forced,
+        width,
+        height,
+        bit_depth,
+        pixel_aspect,
+        color_info,
+        mastering_display,
+        content_light_level,
+        sample_entry_type,
+        dv_profile,
+        dv_bl_compat_id,
+        dv_el_present,
+        dv_config_box_type,
+        dv_config,
+        sample_rate,
+        channels,
+        sample_size: audio_bit_depth,
+        codec_config,
+        raw_audio_config,
+        content_encoding,
+    }
+}
+
+struct ParsedMkvColour {
+    bit_depth: u8,
+    color_info: Option<VideoColorInfo>,
+    mdcv: Option<[u8; 24]>,
+    clli: Option<[u8; 4]>,
+}
+
+fn parse_mkv_colour(body: &[u8]) -> ParsedMkvColour {
+    let mut prim = 2u16;
+    let mut trc = 2u16;
+    let mut mat = 2u16;
+    let mut range = 0u64;
+    let mut bit_depth = 0u8;
+    let mut max_cll = 0u16;
+    let mut max_fall = 0u16;
+    let mut mdcv: Option<[u8; 24]> = None;
+
+    for c in iter_ebml_children(body) {
+        match c.id {
+            ID_PRIMARIES => prim = parse_ebml_uint(c.body).min(u16::MAX as u64) as u16,
+            ID_TRANSFER_CHARS => trc = parse_ebml_uint(c.body).min(u16::MAX as u64) as u16,
+            ID_MATRIX_COEFFS => mat = parse_ebml_uint(c.body).min(u16::MAX as u64) as u16,
+            ID_COLOUR_RANGE => range = parse_ebml_uint(c.body),
+            ID_BITS_PER_CHANNEL => {
+                let bd = parse_ebml_uint(c.body);
+                if bd > 0 {
+                    bit_depth = bd.min(16) as u8;
+                }
+            }
+            ID_MAX_CLL => max_cll = parse_ebml_uint(c.body).min(u16::MAX as u64) as u16,
+            ID_MAX_FALL => max_fall = parse_ebml_uint(c.body).min(u16::MAX as u64) as u16,
+            ID_MASTERING_METADATA => {
+                mdcv = parse_mkv_mastering_metadata(c.body);
+            }
+            _ => {}
+        }
+    }
+
+    let color_info = if prim != 2 || trc != 2 || mat != 2 {
+        Some(VideoColorInfo {
+            primaries: prim,
+            transfer: trc,
+            matrix: mat,
+            full_range: range == 2,
+        })
+    } else {
+        None
+    };
+
+    let clli = if max_cll > 0 || max_fall > 0 {
+        let mut out = [0u8; 4];
+        out[0..2].copy_from_slice(&max_cll.to_be_bytes());
+        out[2..4].copy_from_slice(&max_fall.to_be_bytes());
+        Some(out)
+    } else {
+        None
+    };
+
+    ParsedMkvColour {
+        bit_depth,
+        color_info,
+        mdcv,
+        clli,
+    }
+}
+
+fn parse_mkv_mastering_metadata(body: &[u8]) -> Option<[u8; 24]> {
+    let (mut rx, mut ry, mut gx, mut gy, mut bx, mut by) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    let (mut wx, mut wy, mut lmax, mut lmin) = (0.0, 0.0, 0.0, 0.0);
+    let mut has_p = false;
+    let mut has_l = false;
+
+    for c in iter_ebml_children(body) {
+        let v = parse_ebml_float(c.body);
+        if !v.is_finite() || v < 0.0 {
+            continue;
+        }
+        match c.id {
+            ID_PRIMARY_R_X => { rx = v; has_p = true; }
+            ID_PRIMARY_R_Y => { ry = v; has_p = true; }
+            ID_PRIMARY_G_X => { gx = v; has_p = true; }
+            ID_PRIMARY_G_Y => { gy = v; has_p = true; }
+            ID_PRIMARY_B_X => { bx = v; has_p = true; }
+            ID_PRIMARY_B_Y => { by = v; has_p = true; }
+            ID_WHITE_X => { wx = v; has_p = true; }
+            ID_WHITE_Y => { wy = v; has_p = true; }
+            ID_LUM_MAX => { lmax = v; has_l = true; }
+            ID_LUM_MIN => { lmin = v; has_l = true; }
+            _ => {}
+        }
+    }
+    if !has_p || !has_l {
+        return None;
+    }
+    let scale16 = |f: f64| -> u16 { (f * 50_000.0).round().clamp(0.0, u16::MAX as f64) as u16 };
+    let scale32 = |f: f64| -> u32 { (f * 10_000.0).round().clamp(0.0, u32::MAX as f64) as u32 };
+
+    // SMPTE ST 2086 / ISO-BMFF mdcv order: G, B, R, White, MaxLum, MinLum.
+    let mut out = [0u8; 24];
+    out[0..2].copy_from_slice(&scale16(gx).to_be_bytes());
+    out[2..4].copy_from_slice(&scale16(gy).to_be_bytes());
+    out[4..6].copy_from_slice(&scale16(bx).to_be_bytes());
+    out[6..8].copy_from_slice(&scale16(by).to_be_bytes());
+    out[8..10].copy_from_slice(&scale16(rx).to_be_bytes());
+    out[10..12].copy_from_slice(&scale16(ry).to_be_bytes());
+    out[12..14].copy_from_slice(&scale16(wx).to_be_bytes());
+    out[14..16].copy_from_slice(&scale16(wy).to_be_bytes());
+    out[16..20].copy_from_slice(&scale32(lmax).to_be_bytes());
+    out[20..24].copy_from_slice(&scale32(lmin).to_be_bytes());
+    Some(out)
+}
+
+fn parse_content_encodings(body: &[u8]) -> MkvContentEncoding {
+    let mut encodings = Vec::new();
+    for c in iter_ebml_children(body) {
+        if c.id == ID_CONTENT_ENCODING {
+            encodings.push(c.body);
+        }
+    }
+    if encodings.is_empty() {
+        return MkvContentEncoding::None;
+    }
+    if encodings.len() > 1 {
+        return MkvContentEncoding::Unsupported;
+    }
+    let mut scope = 1u64;
+    let mut enc_type = 0u64; // 0 = compression, 1 = encryption
+    let mut comp_algo = 0u64; // default 0 = zlib!
+    let mut comp_settings: Vec<u8> = Vec::new();
+
+    for c in iter_ebml_children(encodings[0]) {
+        match c.id {
+            ID_CONTENT_ENCODING_SCOPE => scope = parse_ebml_uint(c.body),
+            ID_CONTENT_ENCODING_TYPE => enc_type = parse_ebml_uint(c.body),
+            ID_CONTENT_COMPRESSION => {
+                for cc in iter_ebml_children(c.body) {
+                    match cc.id {
+                        ID_CONTENT_COMP_ALGO => comp_algo = parse_ebml_uint(cc.body),
+                        ID_CONTENT_COMP_SETTINGS => comp_settings = cc.body.to_vec(),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Only frame-level header stripping (type=0, algo=3, scope=1) is handled inline.
+    if enc_type == 0 && comp_algo == 3 && scope == 1 {
+        MkvContentEncoding::HeaderStripping(comp_settings)
+    } else {
+        MkvContentEncoding::Unsupported
+    }
+}
+
+fn map_mkv_codec_id(codec_id: &str, kind: MkvTrackKind) -> (String, Option<Codec>, u8, bool) {
+    match codec_id {
+        // Video
+        "V_MPEG4/ISO/AVC" => ("h264".to_string(), Some(Codec::H264), GBRA_CODEC_UNKNOWN, false),
+        "V_MPEGH/ISO/HEVC" => ("hevc".to_string(), Some(Codec::Hevc), GBRA_CODEC_UNKNOWN, false),
+        "V_AV1" => ("av1".to_string(), Some(Codec::Av1), GBRA_CODEC_UNKNOWN, false),
+        "V_VP9" => ("vp9".to_string(), None, GBRA_CODEC_UNKNOWN, false),
+        "V_VP8" => ("vp8".to_string(), None, GBRA_CODEC_UNKNOWN, false),
+        "V_MPEG2" => ("mpeg2video".to_string(), None, GBRA_CODEC_UNKNOWN, false),
+        // Audio
+        s if s == "A_AAC" || s.starts_with("A_AAC/") => {
+            ("aac".to_string(), Some(Codec::Aac), GBRA_CODEC_UNKNOWN, false)
+        }
+        "A_AC3" | "A_AC3/BSID9" | "A_AC3/BSID10" => {
+            ("ac3".to_string(), Some(Codec::Ac3), GBRA_CODEC_AC3, false)
+        }
+        "A_EAC3" => ("eac3".to_string(), Some(Codec::Eac3), GBRA_CODEC_EAC3, false),
+        "A_OPUS" => ("opus".to_string(), Some(Codec::Opus), GBRA_CODEC_UNKNOWN, false),
+        "A_FLAC" => ("flac".to_string(), Some(Codec::Flac), GBRA_CODEC_FLAC, false),
+        "A_TRUEHD" => ("truehd".to_string(), None, GBRA_CODEC_TRUEHD, false),
+        "A_MLP" => ("mlp".to_string(), None, GBRA_CODEC_MLP, false),
+        s if s == "A_DTS" || s.starts_with("A_DTS/") => {
+            ("dts".to_string(), None, GBRA_CODEC_DTS, false)
+        }
+        "A_MPEG/L3" => ("mp3".to_string(), None, GBRA_CODEC_UNKNOWN, false),
+        "A_VORBIS" => ("vorbis".to_string(), None, GBRA_CODEC_UNKNOWN, false),
+        // Subtitles
+        "S_TEXT/UTF8" => ("subrip".to_string(), None, GBRA_CODEC_UNKNOWN, true),
+        "S_TEXT/ASS" | "S_TEXT/SSA" => ("ass".to_string(), None, GBRA_CODEC_UNKNOWN, true),
+        "S_TEXT/WEBVTT" => ("webvtt".to_string(), None, GBRA_CODEC_UNKNOWN, true),
+        "S_HDMV/PGS" => ("pgs".to_string(), None, GBRA_CODEC_UNKNOWN, false),
+        "S_VOBSUB" => ("vobsub".to_string(), None, GBRA_CODEC_UNKNOWN, false),
+        other => {
+            let norm = other.to_ascii_lowercase();
+            let is_text = kind == MkvTrackKind::Subtitle && norm.starts_with("s_text/");
+            (norm, None, GBRA_CODEC_UNKNOWN, is_text)
+        }
+    }
+}
+
+fn synthesize_mkv_aac_asc(codec_id: &str, sample_rate: u32, channels: u16) -> Option<Vec<u8>> {
+    const RATES: [u32; 13] = [
+        96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025,
+        8_000, 7_350,
+    ];
+    let aot: u8 = if codec_id.contains("/MAIN") {
+        1
+    } else if codec_id.contains("/SSR") {
+        3
+    } else if codec_id.contains("/LTP") {
+        4
+    } else {
+        2 // AAC-LC
+    };
+    let freq_idx = RATES.iter().position(|&r| r == sample_rate)? as u8;
+    let chan_cfg: u8 = match channels {
+        1..=6 => channels as u8,
+        8 => 7,
+        _ => return None,
+    };
+    let asc0 = (aot << 3) | (freq_idx >> 1);
+    let asc1 = ((freq_idx & 0x01) << 7) | (chan_cfg << 3);
+    Some(vec![asc0, asc1])
+}
+
+fn extract_flac_streaminfo_from_mkv(codec_private: &[u8]) -> Option<Vec<u8>> {
+    if codec_private.len() == 34 {
+        return Some(codec_private.to_vec());
+    }
+    if codec_private.len() >= 42 && &codec_private[0..4] == b"fLaC" && (codec_private[4] & 0x7F) == 0
+    {
+        let block_len = ((codec_private[5] as usize) << 16)
+            | ((codec_private[6] as usize) << 8)
+            | (codec_private[7] as usize);
+        if block_len >= 34 && 8 + 34 <= codec_private.len() {
+            return Some(codec_private[8..8 + 34].to_vec());
+        }
+    }
+    None
+}
+
+fn parse_cues(body: &[u8], segment_data_offset: u64) -> Vec<MkvCue> {
+    let mut cues = Vec::new();
+    for cp in iter_ebml_children(body) {
+        if cp.id != ID_CUE_POINT {
+            continue;
+        }
+        let mut cue_time: Option<u64> = None;
+        let mut positions: Vec<(u64, u64)> = Vec::new();
+        for c in iter_ebml_children(cp.body) {
+            match c.id {
+                ID_CUE_TIME => cue_time = Some(parse_ebml_uint(c.body)),
+                ID_CUE_TRACK_POSITIONS => {
+                    let mut track = 0u64;
+                    let mut cluster_pos: Option<u64> = None;
+                    for pc in iter_ebml_children(c.body) {
+                        match pc.id {
+                            ID_CUE_TRACK => track = parse_ebml_uint(pc.body),
+                            ID_CUE_CLUSTER_POSITION => cluster_pos = Some(parse_ebml_uint(pc.body)),
+                            _ => {}
+                        }
+                    }
+                    if track > 0 {
+                        if let Some(rel) = cluster_pos {
+                            positions.push((track, segment_data_offset.saturating_add(rel)));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(t) = cue_time {
+            for (track_number, cluster_file_offset) in positions {
+                cues.push(MkvCue {
+                    track_number,
+                    time_ticks: t,
+                    cluster_file_offset,
+                });
+            }
+        }
+    }
+    cues
+}
+
+struct ParsedBlockGroup<'a> {
+    block: &'a [u8],
+    duration: Option<u64>,
+    is_keyframe: bool,
+}
+
+fn parse_block_group(body: &[u8]) -> Option<ParsedBlockGroup<'_>> {
+    let mut block: Option<&[u8]> = None;
+    let mut duration: Option<u64> = None;
+    let mut has_reference = false;
+    for c in iter_ebml_children(body) {
+        match c.id {
+            ID_BLOCK => block = Some(c.body),
+            ID_BLOCK_DURATION => duration = Some(parse_ebml_uint(c.body)),
+            ID_REFERENCE_BLOCK => has_reference = true,
+            _ => {}
+        }
+    }
+    Some(ParsedBlockGroup {
+        block: block?,
+        duration,
+        is_keyframe: !has_reference,
+    })
+}
+
+/// Unpacks Matroska block lacing (`0` = none, `1` = Xiph, `2` = fixed-size, `3` = EBML)
+/// into `(start, end)` byte ranges within `payload`.
+pub fn unpack_laced_frames(
+    payload: &[u8],
+    lacing: u8,
+    out: &mut Vec<(usize, usize)>,
+) -> Option<()> {
+    match lacing {
+        0 => {
+            out.push((0, payload.len()));
+            Some(())
+        }
+        1 => {
+            // Xiph lacing
+            let count = (*payload.first()? as usize) + 1;
+            let mut pos = 1usize;
+            let mut sizes = Vec::with_capacity(count);
+            for _ in 0..count - 1 {
+                let mut sz = 0usize;
+                loop {
+                    let b = *payload.get(pos)?;
+                    pos += 1;
+                    sz = sz.checked_add(b as usize)?;
+                    if b < 0xFF {
+                        break;
+                    }
+                }
+                sizes.push(sz);
+            }
+            let mut cur = pos;
+            for sz in sizes {
+                let end = cur.checked_add(sz)?;
+                if end > payload.len() {
+                    return None;
+                }
+                out.push((cur, end));
+                cur = end;
+            }
+            if cur > payload.len() {
+                return None;
+            }
+            out.push((cur, payload.len()));
+            Some(())
+        }
+        2 => {
+            // Fixed-size lacing
+            let count = (*payload.first()? as usize) + 1;
+            let data_len = payload.len().checked_sub(1)?;
+            if data_len % count != 0 {
+                return None;
+            }
+            let frame_len = data_len / count;
+            let mut cur = 1usize;
+            for _ in 0..count {
+                out.push((cur, cur + frame_len));
+                cur += frame_len;
+            }
+            Some(())
+        }
+        3 => {
+            // EBML lacing
+            let count = (*payload.first()? as usize) + 1;
+            let mut pos = 1usize;
+            let mut sizes = Vec::with_capacity(count);
+            if count > 1 {
+                let (first_sz, n) = read_vint_uint(payload.get(pos..)?)?;
+                pos += n;
+                let mut prev = first_sz as i64;
+                sizes.push(usize::try_from(prev).ok()?);
+                for _ in 1..count - 1 {
+                    let (delta, dn) = read_vint_sint(payload.get(pos..)?)?;
+                    pos += dn;
+                    prev = prev.checked_add(delta)?;
+                    if prev < 0 {
+                        return None;
+                    }
+                    sizes.push(usize::try_from(prev).ok()?);
+                }
+            }
+            let mut cur = pos;
+            for sz in sizes {
+                let end = cur.checked_add(sz)?;
+                if end > payload.len() {
+                    return None;
+                }
+                out.push((cur, end));
+                cur = end;
+            }
+            if cur > payload.len() {
+                return None;
+            }
+            out.push((cur, payload.len()));
+            Some(())
+        }
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Rust unit tests (synthetic EBML / Matroska fixtures)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::OpenOptions;
+
+    fn encode_id(id: u32) -> Vec<u8> {
+        if id <= 0xFF {
+            vec![id as u8]
+        } else if id <= 0xFFFF {
+            vec![(id >> 8) as u8, id as u8]
+        } else if id <= 0xFF_FFFF {
+            vec![(id >> 16) as u8, (id >> 8) as u8, id as u8]
+        } else {
+            id.to_be_bytes().to_vec()
+        }
+    }
+
+    fn encode_vint_size(val: u64) -> Vec<u8> {
+        if val < 0x7F {
+            vec![0x80 | (val as u8)]
+        } else if val < 0x3FFF {
+            vec![0x40 | ((val >> 8) as u8), val as u8]
+        } else if val < 0x1F_FFFF {
+            vec![
+                0x20 | ((val >> 16) as u8),
+                (val >> 8) as u8,
+                val as u8,
+            ]
+        } else {
+            vec![
+                0x10 | ((val >> 24) as u8),
+                (val >> 16) as u8,
+                (val >> 8) as u8,
+                val as u8,
+            ]
+        }
+    }
+
+    fn ebml_elem(id: u32, body: &[u8]) -> Vec<u8> {
+        let mut out = encode_id(id);
+        out.extend_from_slice(&encode_vint_size(body.len() as u64));
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn ebml_uint(id: u32, val: u64) -> Vec<u8> {
+        let bytes = val.to_be_bytes();
+        let first_nz = bytes.iter().position(|&b| b != 0).unwrap_or(7);
+        ebml_elem(id, &bytes[first_nz..])
+    }
+
+    fn ebml_f64(id: u32, val: f64) -> Vec<u8> {
+        ebml_elem(id, &val.to_be_bytes())
+    }
+
+    fn sample_avcc() -> Vec<u8> {
+        let sps: &[u8] = &[0x67, 0x64, 0x00, 0x1F, 0xAC, 0xD9, 0x40];
+        let pps: &[u8] = &[0x68, 0xEE, 0x3C, 0xB0];
+        let mut v = vec![1, 0x64, 0x00, 0x1F, 0xFF, 0xE1];
+        v.extend_from_slice(&(sps.len() as u16).to_be_bytes());
+        v.extend_from_slice(sps);
+        v.push(1);
+        v.extend_from_slice(&(pps.len() as u16).to_be_bytes());
+        v.extend_from_slice(pps);
+        v
+    }
+
+    fn make_simple_block(track_num: u8, rel_tc: i16, flags: u8, payload: &[u8]) -> Vec<u8> {
+        let mut b = Vec::with_capacity(4 + payload.len());
+        b.push(0x80 | track_num);
+        b.extend_from_slice(&rel_tc.to_be_bytes());
+        b.push(flags);
+        b.extend_from_slice(payload);
+        ebml_elem(ID_SIMPLE_BLOCK, &b)
+    }
+
+    fn find_box<'a>(mut data: &'a [u8], want: &[u8; 4]) -> Option<&'a [u8]> {
+        while data.len() >= 8 {
+            let sz = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
+            if sz < 8 || sz > data.len() {
+                return None;
+            }
+            if &data[4..8] == want {
+                return Some(&data[..sz]);
+            }
+            data = &data[sz..];
+        }
+        None
+    }
+
+    /// Builds a valid synthetic MKV with:
+    /// - SeekHead pointing to Info, Tracks, and Cues (placed at EOF after Clusters!)
+    /// - Track 1 (stream 0): H.264 video with B-frame out-of-order PTS across 2 Clusters (0ms and 4000ms)
+    /// - Track 2 (stream 1): AC-3 5.1 with Header Stripping (`ContentCompAlgo=3`, prefix `[0x0B, 0x77]`) and fixed-size lacing!
+    /// - Track 3 (stream 2): PGS subtitle with zlib compression (`ContentCompAlgo=0`) to verify per-track encoding isolation!
+    fn build_synthetic_mkv(include_cues: bool) -> Vec<u8> {
+        let ebml_hdr = ebml_elem(ID_EBML, &ebml_elem(ID_DOC_TYPE, b"matroska"));
+
+        let mut info_b = Vec::new();
+        info_b.extend_from_slice(&ebml_uint(ID_TIMECODE_SCALE, 1_000_000));
+        info_b.extend_from_slice(&ebml_f64(ID_DURATION, 8000.0));
+        let info = ebml_elem(ID_INFO, &info_b);
+
+        // Track 1: H.264 video
+        let mut vid_e = Vec::new();
+        vid_e.extend_from_slice(&ebml_uint(ID_PIXEL_WIDTH, 1280));
+        vid_e.extend_from_slice(&ebml_uint(ID_PIXEL_HEIGHT, 720));
+        let mut t1_b = Vec::new();
+        t1_b.extend_from_slice(&ebml_uint(ID_TRACK_NUMBER, 1));
+        t1_b.extend_from_slice(&ebml_uint(ID_TRACK_TYPE, 1));
+        t1_b.extend_from_slice(&ebml_uint(ID_DEFAULT_DURATION, 1_000_000_000));
+        t1_b.extend_from_slice(&ebml_elem(ID_LANGUAGE, b"eng"));
+        t1_b.extend_from_slice(&ebml_elem(ID_CODEC_ID, b"V_MPEG4/ISO/AVC"));
+        t1_b.extend_from_slice(&ebml_elem(ID_CODEC_PRIVATE, &sample_avcc()));
+        t1_b.extend_from_slice(&ebml_elem(ID_VIDEO, &vid_e));
+        let t1 = ebml_elem(ID_TRACK_ENTRY, &t1_b);
+
+        // Track 2: AC-3 audio with Header Stripping (prefix 0x0B 0x77)
+        let mut aud_e = Vec::new();
+        aud_e.extend_from_slice(&ebml_f64(ID_SAMPLING_FREQ, 48_000.0));
+        aud_e.extend_from_slice(&ebml_uint(ID_CHANNELS, 6));
+        let mut comp_b = Vec::new();
+        comp_b.extend_from_slice(&ebml_uint(ID_CONTENT_COMP_ALGO, 3));
+        comp_b.extend_from_slice(&ebml_elem(ID_CONTENT_COMP_SETTINGS, &[0x0B, 0x77]));
+        let mut enc_b = Vec::new();
+        enc_b.extend_from_slice(&ebml_uint(ID_CONTENT_ENCODING_SCOPE, 1));
+        enc_b.extend_from_slice(&ebml_uint(ID_CONTENT_ENCODING_TYPE, 0));
+        enc_b.extend_from_slice(&ebml_elem(ID_CONTENT_COMPRESSION, &comp_b));
+        let content_encs = ebml_elem(ID_CONTENT_ENCODINGS, &ebml_elem(ID_CONTENT_ENCODING, &enc_b));
+
+        let mut t2_b = Vec::new();
+        t2_b.extend_from_slice(&ebml_uint(ID_TRACK_NUMBER, 2));
+        t2_b.extend_from_slice(&ebml_uint(ID_TRACK_TYPE, 2));
+        t2_b.extend_from_slice(&ebml_uint(ID_DEFAULT_DURATION, 1_000_000_000));
+        t2_b.extend_from_slice(&ebml_elem(ID_LANGUAGE, b"jpn"));
+        t2_b.extend_from_slice(&ebml_elem(ID_CODEC_ID, b"A_AC3"));
+        t2_b.extend_from_slice(&ebml_elem(ID_AUDIO, &aud_e));
+        t2_b.extend_from_slice(&content_encs);
+        let t2 = ebml_elem(ID_TRACK_ENTRY, &t2_b);
+
+        // Track 3: zlib-compressed PGS subtitle (must NOT block video/audio remux!)
+        let mut pgs_comp = ebml_uint(ID_CONTENT_COMP_ALGO, 0);
+        let pgs_enc = ebml_elem(
+            ID_CONTENT_ENCODINGS,
+            &ebml_elem(
+                ID_CONTENT_ENCODING,
+                &ebml_elem(ID_CONTENT_COMPRESSION, &pgs_comp),
+            ),
+        );
+        pgs_comp.clear();
+        let mut t3_b = Vec::new();
+        t3_b.extend_from_slice(&ebml_uint(ID_TRACK_NUMBER, 3));
+        t3_b.extend_from_slice(&ebml_uint(ID_TRACK_TYPE, 17));
+        t3_b.extend_from_slice(&ebml_elem(ID_CODEC_ID, b"S_HDMV/PGS"));
+        t3_b.extend_from_slice(&pgs_enc);
+        let t3 = ebml_elem(ID_TRACK_ENTRY, &t3_b);
+
+        let mut tracks_b = Vec::new();
+        tracks_b.extend_from_slice(&t1);
+        tracks_b.extend_from_slice(&t2);
+        tracks_b.extend_from_slice(&t3);
+        let tracks = ebml_elem(ID_TRACKS, &tracks_b);
+
+        // Cluster 0 (t=0): B-frame GOP I(0), P(2000), B(1000), P(3000) + fixed-laced 4 AC-3 frames
+        let mut c0_b = Vec::new();
+        c0_b.extend_from_slice(&ebml_uint(ID_CLUSTER_TIMECODE, 0));
+        c0_b.extend_from_slice(&make_simple_block(1, 0, 0x80, &[0, 0, 0, 4, 0x65, 1, 2, 3]));
+        c0_b.extend_from_slice(&make_simple_block(1, 2000, 0x00, &[0, 0, 0, 4, 0x41, 4, 5, 6]));
+        c0_b.extend_from_slice(&make_simple_block(1, 1000, 0x00, &[0, 0, 0, 4, 0x41, 7, 8, 9]));
+        c0_b.extend_from_slice(&make_simple_block(1, 3000, 0x00, &[0, 0, 0, 4, 0x41, 10, 11, 12]));
+        // Fixed-size lacing (flags = 0x84: keyframe + fixed lace): 4 frames of 4 stripped bytes each
+        let mut ac3_laced0 = vec![3u8]; // 4 frames
+        for i in 0..4u8 {
+            ac3_laced0.extend_from_slice(&[0x10, 0x20, 0x30, i]);
+        }
+        c0_b.extend_from_slice(&make_simple_block(2, 0, 0x84, &ac3_laced0));
+        let cluster0 = ebml_elem(ID_CLUSTER, &c0_b);
+
+        // Cluster 1 (t=4000): I(4000), P(5000), P(6000), P(7000) + 4 AC-3 frames
+        let mut c1_b = Vec::new();
+        c1_b.extend_from_slice(&ebml_uint(ID_CLUSTER_TIMECODE, 4000));
+        c1_b.extend_from_slice(&make_simple_block(1, 0, 0x80, &[0, 0, 0, 4, 0x65, 21, 22, 23]));
+        c1_b.extend_from_slice(&make_simple_block(1, 1000, 0x00, &[0, 0, 0, 4, 0x41, 24, 25, 26]));
+        c1_b.extend_from_slice(&make_simple_block(1, 2000, 0x00, &[0, 0, 0, 4, 0x41, 27, 28, 29]));
+        c1_b.extend_from_slice(&make_simple_block(1, 3000, 0x00, &[0, 0, 0, 4, 0x41, 30, 31, 32]));
+        let mut ac3_laced1 = vec![3u8];
+        for i in 4..8u8 {
+            ac3_laced1.extend_from_slice(&[0x10, 0x20, 0x30, i]);
+        }
+        c1_b.extend_from_slice(&make_simple_block(2, 0, 0x84, &ac3_laced1));
+        let cluster1 = ebml_elem(ID_CLUSTER, &c1_b);
+
+        // Build SeekHead (fixed-size Void padding makes offset calculation trivial).
+        let placeholder_sh_len = 64usize;
+        let info_rel = placeholder_sh_len as u64;
+        let tracks_rel = info_rel + info.len() as u64;
+        let c0_rel = tracks_rel + tracks.len() as u64;
+        let c1_rel = c0_rel + cluster0.len() as u64;
+        let cues_rel = c1_rel + cluster1.len() as u64;
+
+        let mk_seek = |id: u32, pos: u64| -> Vec<u8> {
+            let mut sb = Vec::new();
+            sb.extend_from_slice(&ebml_elem(ID_SEEK_ID, &encode_id(id)));
+            sb.extend_from_slice(&ebml_uint(ID_SEEK_POSITION, pos));
+            ebml_elem(ID_SEEK, &sb)
+        };
+        let mut sh_b = Vec::new();
+        sh_b.extend_from_slice(&mk_seek(ID_INFO, info_rel));
+        sh_b.extend_from_slice(&mk_seek(ID_TRACKS, tracks_rel));
+        if include_cues {
+            sh_b.extend_from_slice(&mk_seek(ID_CUES, cues_rel));
+        }
+        let mut sh = ebml_elem(ID_SEEK_HEAD, &sh_b);
+        assert!(sh.len() <= placeholder_sh_len);
+        let pad = placeholder_sh_len - sh.len();
+        if pad >= 2 {
+            let void_body = vec![0u8; pad - 2];
+            sh.extend_from_slice(&ebml_elem(0xEC, &void_body));
+        }
+        assert_eq!(sh.len(), placeholder_sh_len);
+
+        let mk_cue_point = |time: u64, track: u64, cluster_pos: u64| -> Vec<u8> {
+            let mut tp = Vec::new();
+            tp.extend_from_slice(&ebml_uint(ID_CUE_TRACK, track));
+            tp.extend_from_slice(&ebml_uint(ID_CUE_CLUSTER_POSITION, cluster_pos));
+            let mut cp = Vec::new();
+            cp.extend_from_slice(&ebml_uint(ID_CUE_TIME, time));
+            cp.extend_from_slice(&ebml_elem(ID_CUE_TRACK_POSITIONS, &tp));
+            ebml_elem(ID_CUE_POINT, &cp)
+        };
+        let mut cues_b = Vec::new();
+        cues_b.extend_from_slice(&mk_cue_point(0, 1, c0_rel));
+        cues_b.extend_from_slice(&mk_cue_point(4000, 1, c1_rel));
+        let cues = ebml_elem(ID_CUES, &cues_b);
+
+        let mut seg_body = Vec::new();
+        seg_body.extend_from_slice(&sh);
+        seg_body.extend_from_slice(&info);
+        seg_body.extend_from_slice(&tracks);
+        seg_body.extend_from_slice(&cluster0);
+        seg_body.extend_from_slice(&cluster1);
+        if include_cues {
+            seg_body.extend_from_slice(&cues);
+        }
+
+        let mut file_bytes = Vec::new();
+        file_bytes.extend_from_slice(&ebml_hdr);
+        file_bytes.extend_from_slice(&ebml_elem(ID_SEGMENT, &seg_body));
+        file_bytes
+    }
+
+    fn write_tmp_file(tag: &str, bytes: &[u8]) -> File {
+        let p = std::env::temp_dir().join(format!(
+            "goby-mkv-demux-{}-{}.mkv",
+            tag,
+            std::process::id()
+        ));
+        std::fs::write(&p, bytes).unwrap();
+        let f = OpenOptions::new().read(true).open(&p).unwrap();
+        let _ = std::fs::remove_file(&p);
+        f
+    }
+
+    #[test]
+    fn ebml_vint_and_lacing_decoders_cover_xiph_fixed_and_ebml() {
+        assert_eq!(read_element_id(&[0x1A, 0x45, 0xDF, 0xA3]), Some((ID_EBML, 4)));
+        assert_eq!(read_element_id(&[0xA3]), Some((ID_SIMPLE_BLOCK, 1)));
+        assert_eq!(read_vint_size(&[0xFF]), Some((None, 1))); // unknown size
+        assert_eq!(read_vint_size(&[0x85]), Some((Some(5), 1)));
+
+        // Xiph lacing: 3 frames of sizes [3, 2, 4]
+        let xiph = [2u8, 3, 2, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+        let mut ranges = Vec::new();
+        unpack_laced_frames(&xiph, 1, &mut ranges).unwrap();
+        assert_eq!(ranges, vec![(3, 6), (6, 8), (8, 12)]);
+
+        // Fixed lacing: 3 frames of size 2
+        let fixed = [2u8, 10, 11, 20, 21, 30, 31];
+        ranges.clear();
+        unpack_laced_frames(&fixed, 2, &mut ranges).unwrap();
+        assert_eq!(ranges, vec![(1, 3), (3, 5), (5, 7)]);
+
+        // EBML lacing: 3 frames of sizes [4, 2 (delta -2 -> 63-2=61=0xBD), 3]
+        let ebml = [2u8, 0x84, 0xBD, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+        ranges.clear();
+        unpack_laced_frames(&ebml, 3, &mut ranges).unwrap();
+        assert_eq!(ranges, vec![(3, 7), (7, 9), (9, 12)]);
+    }
+
+    #[test]
+    fn synthesize_mkv_video_dts_handles_bframes_and_preserves_pts() {
+        let pts = [0i64, 120, 40, 80];
+        let (dts, shift) = synthesize_mkv_video_dts(&pts);
+        assert_eq!(shift, 40);
+        assert_eq!(dts, vec![-40, 0, 40, 80]);
+        for (d, p) in dts.iter().zip(pts.iter()) {
+            assert!(*d <= *p, "dts must never exceed pts");
+        }
+    }
+
+    #[test]
+    fn mkv_parse_index_init_segment_and_header_stripped_laced_gbra() {
+        let bytes = build_synthetic_mkv(true);
+        assert!(looks_like_ebml(&bytes));
+        let file = write_tmp_file("e2e", &bytes);
+        let mkv = ParsedMkv::parse(&file, bytes.len() as u64).expect("parse synthetic mkv");
+        assert_eq!(mkv.container, "mkv");
+        assert_eq!(mkv.duration_ms, 8_000);
+        assert_eq!(mkv.tracks.len(), 3);
+        assert_eq!(mkv.tracks[2].content_encoding, MkvContentEncoding::Unsupported);
+
+        // 1. build_index
+        let idx = mkv
+            .build_index(&BuildIndexSpec {
+                grid_ms: 4_000,
+                ..Default::default()
+            })
+            .expect("build_index");
+        assert_eq!(idx.container, "mkv");
+        assert_eq!(idx.video_stream_index, 0);
+        let vt = idx.video_track.as_ref().unwrap();
+        assert_eq!(vt.codec, "h264");
+        assert_eq!(vt.timescale, 1_000);
+        assert_eq!(idx.audio_tracks.len(), 1);
+        assert_eq!(idx.audio_tracks[0].codec, "ac3");
+        assert_eq!(idx.audio_tracks[0].channels, 6);
+        assert_eq!(idx.subtitle_tracks.len(), 1);
+        assert_eq!(idx.keyframes.len(), 2);
+        assert_eq!(idx.keyframes[0].time_ms, 0);
+        assert_eq!(idx.keyframes[1].time_ms, 4_000);
+        assert_eq!(idx.segments.len(), 2);
+        assert_eq!(
+            mkv.seek_cluster_offset(1, 4_000),
+            idx.keyframes[1].offset as u64,
+            "seek_cluster_offset(4000ms) must jump directly to Cluster 1"
+        );
+        assert!(mkv.seek_cluster_offset(1, 4_000) > mkv.first_cluster_offset);
+
+        // 2. remux_init (video)
+        let (init_bytes, init_meta) = mkv
+            .remux_init(
+                &file,
+                &RemuxInitSpec {
+                    stream_index: 0,
+                    track_id: 1,
+                    ..Default::default()
+                },
+            )
+            .ok()
+            .expect("remux_init video");
+        assert!(find_box(&init_bytes, b"ftyp").is_some());
+        assert!(find_box(&init_bytes, b"moov").is_some());
+        assert_eq!(init_meta.timescale, 1_000);
+
+        // 3. remux_segment (video seg 0: B-frame GOP 0..4000ms -> 4 samples)
+        let cancel = Arc::new(CancelState::new());
+        let mut seg_out = Vec::new();
+        let seg_meta = mkv
+            .remux_segment(
+                &file,
+                &RemuxSegmentSpec {
+                    stream_index: 0,
+                    track_id: 1,
+                    start_ms: 0,
+                    end_ms: 4_000,
+                    sequence_number: 1,
+                    ..Default::default()
+                },
+                &mut seg_out,
+                0,
+                &cancel,
+            )
+            .ok()
+            .expect("remux_segment video");
+        assert_eq!(seg_meta.sample_count, 4);
+        assert!(find_box(&seg_out, b"styp").is_some());
+        assert!(find_box(&seg_out, b"moof").is_some());
+        assert!(find_box(&seg_out, b"mdat").is_some());
+
+        // 4. remux_raw_audio (AC-3 with fixed lacing + Header Stripping `[0x0B, 0x77]`!)
+        let mut gbra_out = Vec::new();
+        let gbra_meta = mkv
+            .remux_raw_audio(
+                &file,
+                &RemuxRawAudioSpec {
+                    stream_index: 1,
+                    start_ms: 4_000,
+                    end_ms: 8_000,
+                    is_last_segment: true,
+                    ..Default::default()
+                },
+                &mut gbra_out,
+                0,
+                &cancel,
+            )
+            .ok()
+            .expect("remux_raw_audio");
+        assert_eq!(gbra_meta.codec_id, GBRA_CODEC_AC3);
+        assert_eq!(gbra_meta.packet_count, 4);
+        assert_eq!(gbra_meta.base_decode_time, 4 * 48_000);
+        // Verify first packet inside GBRA has restored stripped header `[0x0B, 0x77]`!
+        let pkt0_len = u32::from_be_bytes(gbra_out[36..40].try_into().unwrap()) as usize;
+        assert_eq!(pkt0_len, 6);
+        assert_eq!(&gbra_out[40..46], &[0x0B, 0x77, 0x10, 0x20, 0x30, 4]);
+    }
+
+    #[test]
+    fn mkv_without_cues_returns_unsupported_for_ffmpeg_fallback() {
+        let bytes = build_synthetic_mkv(false);
+        let file = write_tmp_file("nocues", &bytes);
+        assert!(matches!(
+            ParsedMkv::parse(&file, bytes.len() as u64),
+            Err(MkvError::Unsupported(_))
+        ));
+    }
+}

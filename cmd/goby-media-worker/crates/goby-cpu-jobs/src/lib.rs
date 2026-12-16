@@ -1,8 +1,11 @@
 pub mod analyze_video;
 pub mod bif;
+pub mod demux_cache;
 pub mod detect_markers;
 pub mod extract_subs;
 pub mod imaging;
+pub mod mkv_demux;
+pub mod mp4_demux;
 pub mod probe;
 pub mod remux;
 pub mod sub_format;

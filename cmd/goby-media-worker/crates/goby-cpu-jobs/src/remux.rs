@@ -25,6 +25,15 @@ use goby_mediaframe::{
     VideoColorInfo, NOPTS,
 };
 
+pub use crate::demux_cache::{
+    encode_base64, partition_segments, write_gbra_v1, DEFAULT_GRID_MS, GBRA_CODEC_AC3,
+    GBRA_CODEC_DTS, GBRA_CODEC_EAC3, GBRA_CODEC_FLAC, GBRA_CODEC_MLP, GBRA_CODEC_PCM,
+    GBRA_CODEC_TRUEHD, GBRA_CODEC_UNKNOWN, GBRA_HEADER_SIZE, GBRA_MAGIC, GBRA_VERSION,
+};
+use crate::demux_cache::{
+    get_or_parse_container, normalize_lang, CachedContainer, FastRemuxError,
+    MAX_GBRA_PACKET_BYTES, MAX_GBRA_SAMPLES,
+};
 use crate::probe::{
     is_attached_pic_disposition, normalize_codec_name, normalize_container,
     parse_av_dovi_conf_record,
@@ -36,29 +45,63 @@ use crate::sub_format::{
     DEFAULT_CUE_DURATION_MS,
 };
 
-/// Default target CMAF segment duration in milliseconds (matches Go `cmaf.DefaultSegmentDurationMS`).
-pub const DEFAULT_GRID_MS: i64 = 4_000;
-
-/// GBRA v1 wire format constants (must match `internal/kernel/cmaf/raw_audio.go`
-/// and `web/player/wasm/goby_audio_wasm.c` byte-for-byte).
-pub const GBRA_MAGIC: [u8; 4] = *b"GBRA";
-pub const GBRA_VERSION: u8 = 1;
-pub const GBRA_HEADER_SIZE: usize = 32;
-pub const GBRA_CODEC_UNKNOWN: u8 = 0;
-pub const GBRA_CODEC_AC3: u8 = 1;
-pub const GBRA_CODEC_EAC3: u8 = 2;
-pub const GBRA_CODEC_DTS: u8 = 3;
-pub const GBRA_CODEC_TRUEHD: u8 = 4;
-pub const GBRA_CODEC_MLP: u8 = 5;
-pub const GBRA_CODEC_FLAC: u8 = 6;
-pub const GBRA_CODEC_PCM: u8 = 7;
-
-const MAX_GBRA_CODEC_CFG: usize = 1 << 20;
-const MAX_GBRA_SAMPLES: usize = 250_000;
-const MAX_GBRA_PACKET_BYTES: usize = 4 << 20;
-
 const MAX_SUBTITLE_OUTPUT_BYTES: usize = 32 << 20;
 const PGS_WINDOW_LOOKBACK_MS: i64 = 5_000;
+
+/// Borrowed or locally opened seekable regular file for pure-Rust `pread` demuxing.
+/// Borrowing `&File` from `Option<JobInput>` preserves `in_source` untouched if we
+/// need to fall back to `AvFormatInput::open`.
+enum LocalSource<'a> {
+    Borrowed(&'a File),
+    Owned(File),
+}
+
+impl LocalSource<'_> {
+    fn as_file(&self) -> &File {
+        match self {
+            LocalSource::Borrowed(f) => f,
+            LocalSource::Owned(f) => f,
+        }
+    }
+}
+
+fn open_local_seekable<'a>(
+    input_url: &str,
+    input_format: &str,
+    in_source: &'a Option<JobInput>,
+) -> Option<LocalSource<'a>> {
+    if !input_format.is_empty() {
+        let fmt = input_format.trim().to_ascii_lowercase();
+        if !matches!(
+            fmt.as_str(),
+            "mp4" | "mov" | "m4v" | "m4a" | "matroska" | "mkv" | "webm" | "matroska,webm"
+        ) {
+            return None;
+        }
+    }
+    match in_source {
+        Some(JobInput::File(f)) => {
+            if f.metadata().map(|m| m.is_file()).unwrap_or(false) {
+                Some(LocalSource::Borrowed(f))
+            } else {
+                None
+            }
+        }
+        Some(JobInput::Slab(_)) => None,
+        None => {
+            let path = input_url.strip_prefix("file://").unwrap_or(input_url);
+            if path.is_empty() || path.contains("://") {
+                return None;
+            }
+            let f = File::open(path).ok()?;
+            if f.metadata().map(|m| m.is_file()).unwrap_or(false) {
+                Some(LocalSource::Owned(f))
+            } else {
+                None
+            }
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Spec parsers
@@ -150,12 +193,17 @@ impl Write for OutputSink<'_> {
             OutputSink::Job(j) => match j {
                 JobOutput::File(f) => f.write_vectored(bufs),
                 JobOutput::Slab(w) => {
+                    let mut total = 0usize;
                     for s in bufs {
                         if !s.is_empty() {
-                            return w.write(s);
+                            let n = w.write(s)?;
+                            total += n;
+                            if n < s.len() {
+                                break;
+                            }
                         }
                     }
-                    Ok(0)
+                    Ok(total)
                 }
             },
         }
@@ -180,44 +228,6 @@ fn map_write_err(sink: &OutputSink<'_>, err: io::Error, op: &str) -> JobResult {
 // Shared libav / metadata helpers
 // ---------------------------------------------------------------------------
 
-/// Minimal zero-dependency RFC 4648 standard base64 encoder matching Go `encoding/json` `[]byte`.
-pub fn encode_base64(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    if input.is_empty() {
-        return String::new();
-    }
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    let mut i = 0usize;
-    while i < input.len() {
-        let b0 = input[i] as u32;
-        let b1 = if i + 1 < input.len() {
-            input[i + 1] as u32
-        } else {
-            0
-        };
-        let b2 = if i + 2 < input.len() {
-            input[i + 2] as u32
-        } else {
-            0
-        };
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
-        if i + 1 < input.len() {
-            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if i + 2 < input.len() {
-            out.push(TABLE[(triple & 0x3F) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        i += 3;
-    }
-    out
-}
-
 unsafe fn cstr_to_string(ptr: *const c_char) -> String {
     if ptr.is_null() {
         return String::new();
@@ -237,15 +247,6 @@ unsafe fn dict_get_string(dict: *const ffi::AVDictionary, key: &str) -> String {
         return String::new();
     }
     cstr_to_string((*entry).value).trim().to_string()
-}
-
-fn normalize_lang(raw: &str) -> String {
-    let lower = raw.trim().to_ascii_lowercase();
-    if lower.is_empty() || lower == "und" {
-        String::new()
-    } else {
-        lower
-    }
 }
 
 unsafe fn extradata_slice(par: *const ffi::AVCodecParameters) -> &'static [u8] {
@@ -583,78 +584,44 @@ unsafe fn find_stream_by_index(
     None
 }
 
-/// Partitions keyframe timestamps into natural-GOP CMAF segments aligned to
-/// `grid_ms` (matching Go `internal/kernel/cmaf/types.go:partitionSegments`).
-pub fn partition_segments(
-    keyframes: &[IndexKeyframe],
-    origin_ms: i64,
-    duration_ms: i64,
-    total_samples: i32,
-    grid_ms: i64,
-) -> Vec<IndexSegmentSpec> {
-    let target = if grid_ms > 0 {
-        grid_ms
-    } else {
-        DEFAULT_GRID_MS
-    };
-    if keyframes.is_empty() {
-        if duration_ms <= origin_ms {
-            return Vec::new();
-        }
-        let mut segs = Vec::new();
-        let mut t = origin_ms;
-        let mut idx = 0i32;
-        while t < duration_ms {
-            let end = (t + target).min(duration_ms);
-            segs.push(IndexSegmentSpec {
-                index: idx,
-                start_ms: t,
-                end_ms: end,
-                keyframe_time_ms: t,
-                start_sample: 0,
-                end_sample: 0,
-                byte_offset: 0,
-            });
-            t = end;
-            idx += 1;
-        }
-        return segs;
-    }
-
-    let mut segs = Vec::new();
-    let mut i = 0usize;
-    let mut seg_idx = 0i32;
-    while i < keyframes.len() {
-        let mut j = i + 1;
-        while j < keyframes.len() && keyframes[j].time_ms - keyframes[i].time_ms < target {
-            j += 1;
-        }
-        let start_ms = keyframes[i].time_ms;
-        let (end_ms, end_sample) = if j < keyframes.len() {
-            (keyframes[j].time_ms, keyframes[j].sample_index)
-        } else {
-            (duration_ms.max(start_ms), total_samples)
-        };
-        segs.push(IndexSegmentSpec {
-            index: seg_idx,
-            start_ms,
-            end_ms,
-            keyframe_time_ms: start_ms,
-            start_sample: keyframes[i].sample_index,
-            end_sample,
-            byte_offset: keyframes[i].offset,
-        });
-        seg_idx += 1;
-        i = j;
-    }
-    segs
-}
-
 // ---------------------------------------------------------------------------
 // Job 1: build_index
 // ---------------------------------------------------------------------------
 
 pub fn run_build_index(
+    spec: &BuildIndexSpec,
+    in_source: Option<JobInput>,
+    cancel: &Arc<CancelState>,
+) -> (JobResult, Option<serde_json::Value>) {
+    if cancel.is_canceled_or_shutdown() {
+        return (JobResult::canceled(0), None);
+    }
+    if let Some(src) = open_local_seekable(&spec.input_url, &spec.input_format, &in_source) {
+        if let Some(cached) = get_or_parse_container(src.as_file()) {
+            let fast_out = match cached {
+                CachedContainer::Mp4(mp4) => mp4.build_index(spec),
+                CachedContainer::Mkv(mkv) => mkv.build_index(spec),
+                CachedContainer::Unsupported => None,
+            };
+            if let Some(out) = fast_out {
+                return match serde_json::to_value(&out) {
+                    Ok(val) => (JobResult::success(0), Some(val)),
+                    Err(e) => (
+                        JobResult::error(
+                            "serialize_failed",
+                            true,
+                            format!("failed to serialize build_index result: {}", e),
+                        ),
+                        None,
+                    ),
+                };
+            }
+        }
+    }
+    run_build_index_ffmpeg(spec, in_source, cancel)
+}
+
+fn run_build_index_ffmpeg(
     spec: &BuildIndexSpec,
     in_source: Option<JobInput>,
     cancel: &Arc<CancelState>,
@@ -1082,6 +1049,46 @@ pub fn run_remux_init(
     output: &mut JobOutput,
     cancel: &Arc<CancelState>,
 ) -> (JobResult, Option<serde_json::Value>) {
+    if cancel.is_canceled_or_shutdown() {
+        return (JobResult::canceled(0), None);
+    }
+    if let Some(src) = open_local_seekable(&spec.input_url, &spec.input_format, &in_source) {
+        if let Some(cached) = get_or_parse_container(src.as_file()) {
+            let fast_res = match cached {
+                CachedContainer::Mp4(mp4) => mp4.remux_init(src.as_file(), spec),
+                CachedContainer::Mkv(mkv) => mkv.remux_init(src.as_file(), spec),
+                CachedContainer::Unsupported => Err(FastRemuxError::Fallback),
+            };
+            match fast_res {
+                Ok((init_bytes, meta)) => {
+                    if cancel.is_canceled_or_shutdown() {
+                        return (JobResult::canceled(0), None);
+                    }
+                    let mut sink = OutputSink::Job(output);
+                    if let Err(e) = sink.write_all(&init_bytes).and_then(|()| sink.flush()) {
+                        return (map_write_err(&sink, e, "remux_init"), None);
+                    }
+                    return (JobResult::success(0), serde_json::to_value(&meta).ok());
+                }
+                Err(FastRemuxError::Fallback) => {}
+                Err(FastRemuxError::Canceled) => return (JobResult::canceled(0), None),
+                Err(FastRemuxError::Job(r)) => return (r, None),
+                Err(FastRemuxError::Write(e)) => {
+                    let sink = OutputSink::Job(output);
+                    return (map_write_err(&sink, e, "remux_init"), None);
+                }
+            }
+        }
+    }
+    run_remux_init_ffmpeg(spec, in_source, output, cancel)
+}
+
+fn run_remux_init_ffmpeg(
+    spec: &RemuxInitSpec,
+    in_source: Option<JobInput>,
+    output: &mut JobOutput,
+    cancel: &Arc<CancelState>,
+) -> (JobResult, Option<serde_json::Value>) {
     let mut input = match AvFormatInput::open(
         OpenInput::from_job_input(&spec.input_url, &spec.input_format, in_source),
         cancel,
@@ -1178,6 +1185,49 @@ pub fn run_remux_segment(
             Ok(v) => v,
             Err(r) => return (r, None),
         };
+
+    if cancel.is_canceled_or_shutdown() {
+        return (JobResult::canceled(0), None);
+    }
+
+    if let Some(src) = open_local_seekable(&spec.input_url, &spec.input_format, &in_source) {
+        if let Some(cached) = get_or_parse_container(src.as_file()) {
+            let fast_res = match cached {
+                CachedContainer::Mp4(mp4) => {
+                    mp4.remux_segment(src.as_file(), spec, &mut sink, arena_off, cancel)
+                }
+                CachedContainer::Mkv(mkv) => {
+                    mkv.remux_segment(src.as_file(), spec, &mut sink, arena_off, cancel)
+                }
+                CachedContainer::Unsupported => Err(FastRemuxError::Fallback),
+            };
+            match fast_res {
+                Ok(meta) => {
+                    return (
+                        JobResult::success(meta.sample_count as i64),
+                        serde_json::to_value(&meta).ok(),
+                    );
+                }
+                Err(FastRemuxError::Fallback) => {}
+                Err(FastRemuxError::Canceled) => return (JobResult::canceled(0), None),
+                Err(FastRemuxError::Job(r)) => return (r, None),
+                Err(FastRemuxError::Write(e)) => {
+                    return (map_write_err(&sink, e, "remux_segment"), None);
+                }
+            }
+        }
+    }
+
+    run_remux_segment_ffmpeg(spec, in_source, &mut sink, arena_off, cancel)
+}
+
+fn run_remux_segment_ffmpeg(
+    spec: &RemuxSegmentSpec,
+    in_source: Option<JobInput>,
+    sink: &mut OutputSink<'_>,
+    arena_off: u64,
+    cancel: &Arc<CancelState>,
+) -> (JobResult, Option<serde_json::Value>) {
 
     let mut input = match AvFormatInput::open(
         OpenInput::from_job_input(&spec.input_url, &spec.input_format, in_source),
@@ -1345,18 +1395,18 @@ pub fn run_remux_segment(
                         is_keyframe: is_key,
                         data,
                     },
-                    &mut sink,
+                    sink,
                 ) {
                     pkt.unref();
-                    return (map_write_err(&sink, e, "remux_segment"), None);
+                    return (map_write_err(sink, e, "remux_segment"), None);
                 }
             }
             pkt.unref();
         }
 
-        let stats = match writer.finish(&mut sink, next_dts) {
+        let stats = match writer.finish(sink, next_dts) {
             Ok(s) => s,
-            Err(e) => return (map_write_err(&sink, e, "remux_segment"), None),
+            Err(e) => return (map_write_err(sink, e, "remux_segment"), None),
         };
         if stats.sample_count == 0 {
             return (
@@ -1386,76 +1436,6 @@ pub fn run_remux_segment(
 // Job 4: remux_raw_audio (GBRA v1 binary envelope for WASM audio worker)
 // ---------------------------------------------------------------------------
 
-/// Serializes a GBRA v1 envelope matching `internal/kernel/cmaf/raw_audio.go`
-/// and `web/player/wasm/goby_audio_wasm.c` byte-for-byte.
-pub fn write_gbra_v1<W: Write>(
-    out: &mut W,
-    codec_id: u8,
-    channels: u16,
-    sample_rate: u32,
-    timescale: u32,
-    base_decode_time: u64,
-    codec_config: &[u8],
-    packets: &[(u32, Vec<u8>)],
-) -> io::Result<u64> {
-    if codec_id == GBRA_CODEC_UNKNOWN {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "unsupported GBRA codec id",
-        ));
-    }
-    if codec_config.len() > MAX_GBRA_CODEC_CFG {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "GBRA codec config exceeds limit",
-        ));
-    }
-    if packets.len() > MAX_GBRA_SAMPLES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "GBRA packet count exceeds limit",
-        ));
-    }
-
-    let sr = if sample_rate > 0 { sample_rate } else { 48_000 };
-    let ts = if timescale > 0 { timescale } else { sr };
-    let ch = if channels > 0 { channels } else { 2 };
-
-    let mut hdr = [0u8; GBRA_HEADER_SIZE];
-    hdr[0..4].copy_from_slice(&GBRA_MAGIC);
-    hdr[4] = GBRA_VERSION;
-    hdr[5] = codec_id;
-    hdr[6..8].copy_from_slice(&ch.to_be_bytes());
-    hdr[8..12].copy_from_slice(&sr.to_be_bytes());
-    hdr[12..16].copy_from_slice(&ts.to_be_bytes());
-    hdr[16..24].copy_from_slice(&base_decode_time.to_be_bytes());
-    hdr[24..28].copy_from_slice(&(packets.len() as u32).to_be_bytes());
-    hdr[28..32].copy_from_slice(&(codec_config.len() as u32).to_be_bytes());
-
-    out.write_all(&hdr)?;
-    if !codec_config.is_empty() {
-        out.write_all(codec_config)?;
-    }
-
-    let mut total: u64 = (GBRA_HEADER_SIZE + codec_config.len()) as u64;
-    for (dur, data) in packets {
-        if data.len() > MAX_GBRA_PACKET_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "GBRA packet exceeds 4 MiB cap",
-            ));
-        }
-        let mut ph = [0u8; 8];
-        ph[0..4].copy_from_slice(&dur.to_be_bytes());
-        ph[4..8].copy_from_slice(&(data.len() as u32).to_be_bytes());
-        out.write_all(&ph)?;
-        out.write_all(data)?;
-        total += 8 + data.len() as u64;
-    }
-    out.flush()?;
-    Ok(total)
-}
-
 pub fn run_remux_raw_audio(
     spec: &RemuxRawAudioSpec,
     in_source: Option<JobInput>,
@@ -1468,6 +1448,49 @@ pub fn run_remux_raw_audio(
             Ok(v) => v,
             Err(r) => return (r, None),
         };
+
+    if cancel.is_canceled_or_shutdown() {
+        return (JobResult::canceled(0), None);
+    }
+
+    if let Some(src) = open_local_seekable(&spec.input_url, &spec.input_format, &in_source) {
+        if let Some(cached) = get_or_parse_container(src.as_file()) {
+            let fast_res = match cached {
+                CachedContainer::Mp4(mp4) => {
+                    mp4.remux_raw_audio(src.as_file(), spec, &mut sink, arena_off, cancel)
+                }
+                CachedContainer::Mkv(mkv) => {
+                    mkv.remux_raw_audio(src.as_file(), spec, &mut sink, arena_off, cancel)
+                }
+                CachedContainer::Unsupported => Err(FastRemuxError::Fallback),
+            };
+            match fast_res {
+                Ok(meta) => {
+                    return (
+                        JobResult::success(meta.packet_count as i64),
+                        serde_json::to_value(&meta).ok(),
+                    );
+                }
+                Err(FastRemuxError::Fallback) => {}
+                Err(FastRemuxError::Canceled) => return (JobResult::canceled(0), None),
+                Err(FastRemuxError::Job(r)) => return (r, None),
+                Err(FastRemuxError::Write(e)) => {
+                    return (map_write_err(&sink, e, "remux_raw_audio"), None);
+                }
+            }
+        }
+    }
+
+    run_remux_raw_audio_ffmpeg(spec, in_source, &mut sink, arena_off, cancel)
+}
+
+fn run_remux_raw_audio_ffmpeg(
+    spec: &RemuxRawAudioSpec,
+    in_source: Option<JobInput>,
+    sink: &mut OutputSink<'_>,
+    arena_off: u64,
+    cancel: &Arc<CancelState>,
+) -> (JobResult, Option<serde_json::Value>) {
 
     let mut input = match AvFormatInput::open(
         OpenInput::from_job_input(&spec.input_url, &spec.input_format, in_source),
@@ -1655,7 +1678,7 @@ pub fn run_remux_raw_audio(
 
         let base_dts = dts_list.first().copied().unwrap_or(0).max(0) as u64;
         let bytes_written = match write_gbra_v1(
-            &mut sink,
+            sink,
             gbra_cid,
             channels,
             sample_rate,
@@ -1665,7 +1688,7 @@ pub fn run_remux_raw_audio(
             &packets,
         ) {
             Ok(n) => n,
-            Err(e) => return (map_write_err(&sink, e, "remux_raw_audio"), None),
+            Err(e) => return (map_write_err(sink, e, "remux_raw_audio"), None),
         };
 
         let meta = RemuxRawAudioResult {
@@ -2432,5 +2455,259 @@ mod tests {
         assert!(vtt_text.contains("Hello Rust Remux"));
 
         let _ = std::fs::remove_file(&mkv_path);
+    }
+
+    #[test]
+    fn output_sink_write_vectored_copies_all_slices_into_slab() {
+        let slab_tmp = temp_test_path("slab", "bin");
+        let slab_f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&slab_tmp)
+            .unwrap();
+        slab_f.set_len(4096).unwrap();
+        let mapping = goby_helper_wire::SlabMapping::from_file(&slab_f, 4096).unwrap();
+        let _ = std::fs::remove_file(&slab_tmp);
+
+        let writer = mapping.writer(0, 128).unwrap();
+        let mut jo = JobOutput::Slab(writer);
+        let mut sink = OutputSink::Job(&mut jo);
+        let bufs = [
+            IoSlice::new(b"moof-"),
+            IoSlice::new(b""),
+            IoSlice::new(b"mdat-hdr-"),
+            IoSlice::new(b"payload"),
+        ];
+        let written = sink.write_vectored(&bufs).unwrap();
+        assert_eq!(written, b"moof-mdat-hdr-payload".len());
+        let (off, len, overflowed) = jo.slab_result().unwrap();
+        assert_eq!(off, 0);
+        assert_eq!(len, written);
+        assert!(!overflowed);
+        let slice = mapping.slice(0, len).unwrap();
+        assert_eq!(slice.as_slice(), b"moof-mdat-hdr-payload");
+    }
+
+    #[test]
+    fn pure_rust_vs_ffmpeg_parity_on_generated_mp4_and_mkv() {
+        let has_ffmpeg = Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !has_ffmpeg {
+            return;
+        }
+
+        let cancel = Arc::new(CancelState::new());
+
+        for ext in ["mp4", "mkv"] {
+            let media_path = temp_test_path(&format!("parity-{}", ext), ext);
+            let mut cmd = Command::new("ffmpeg");
+            cmd.args([
+                "-y",
+                "-f", "lavfi", "-i", "testsrc=duration=6:size=320x240:rate=24",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=6:sample_rate=48000",
+                "-f", "lavfi", "-i", "sine=frequency=880:duration=6:sample_rate=48000",
+                "-map", "0:v:0",
+                "-map", "1:a:0",
+                "-map", "2:a:0",
+                "-c:v", "libx264", "-g", "48", "-keyint_min", "48", "-sc_threshold", "0",
+                "-bf", "2", "-pix_fmt", "yuv420p",
+                "-c:a:0", "aac", "-b:a:0", "128k",
+                "-c:a:1", "ac3", "-b:a:1", "192k",
+            ]);
+            if ext == "mp4" {
+                cmd.args(["-movflags", "+faststart"]);
+            }
+            let status = cmd
+                .arg(&media_path)
+                .output()
+                .expect("run ffmpeg parity fixture generator");
+            if !status.status.success() {
+                let _ = std::fs::remove_file(&media_path);
+                panic!(
+                    "ffmpeg parity fixture ({}) failed: {}",
+                    ext,
+                    String::from_utf8_lossy(&status.stderr)
+                );
+            }
+
+            let url = media_path.to_string_lossy().into_owned();
+
+            // Verify container parsed into the pure-Rust cache (not Unsupported).
+            let f = File::open(&media_path).unwrap();
+            let cached = get_or_parse_container(&f).expect("cached container");
+            match ext {
+                "mp4" => assert!(matches!(cached, CachedContainer::Mp4(_))),
+                "mkv" => assert!(matches!(cached, CachedContainer::Mkv(_))),
+                _ => unreachable!(),
+            }
+
+            // 1. build_index parity
+            let idx_spec = BuildIndexSpec {
+                job_id: format!("parity-idx-{}", ext),
+                input_url: url.clone(),
+                grid_ms: 2_000,
+                ..Default::default()
+            };
+            let (pure_r, pure_v) = run_build_index(&idx_spec, None, &cancel);
+            let (ff_r, ff_v) = run_build_index_ffmpeg(&idx_spec, None, &cancel);
+            assert!(pure_r.ok && ff_r.ok, "build_index failed for {}", ext);
+            let pure_idx: BuildIndexResult = serde_json::from_value(pure_v.unwrap()).unwrap();
+            let ff_idx: BuildIndexResult = serde_json::from_value(ff_v.unwrap()).unwrap();
+
+            assert_eq!(pure_idx.container, ff_idx.container);
+            assert_eq!(pure_idx.video_stream_index, ff_idx.video_stream_index);
+            assert_eq!(pure_idx.audio_tracks.len(), ff_idx.audio_tracks.len());
+            assert_eq!(pure_idx.keyframes.len(), ff_idx.keyframes.len());
+            assert_eq!(pure_idx.segments.len(), ff_idx.segments.len());
+
+            let pvt = pure_idx.video_track.as_ref().unwrap();
+            let fvt = ff_idx.video_track.as_ref().unwrap();
+            assert_eq!(pvt.codec, fvt.codec);
+            assert_eq!(pvt.width, fvt.width);
+            assert_eq!(pvt.height, fvt.height);
+            assert_eq!(pvt.timescale, fvt.timescale);
+            for (pk, fk) in pure_idx.keyframes.iter().zip(ff_idx.keyframes.iter()) {
+                assert!(
+                    (pk.time_ms - fk.time_ms).abs() <= 2,
+                    "{} keyframe time mismatch: pure={} ff={}",
+                    ext,
+                    pk.time_ms,
+                    fk.time_ms
+                );
+            }
+
+            // 2. remux_init parity (video)
+            let run_init = |use_ff: bool| -> (RemuxInitResult, Vec<u8>) {
+                let p = temp_test_path("parity-init", "mp4");
+                let f = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&p)
+                    .unwrap();
+                let mut r = f.try_clone().unwrap();
+                let _ = std::fs::remove_file(&p);
+                let mut out = JobOutput::File(f);
+                let spec = RemuxInitSpec {
+                    job_id: "init".to_string(),
+                    input_url: url.clone(),
+                    stream_index: pure_idx.video_stream_index,
+                    track_id: 1,
+                    ..Default::default()
+                };
+                let (res, val) = if use_ff {
+                    run_remux_init_ffmpeg(&spec, None, &mut out, &cancel)
+                } else {
+                    run_remux_init(&spec, None, &mut out, &cancel)
+                };
+                assert!(res.ok, "remux_init failed (ff={}): {:?}", use_ff, res);
+                r.seek(SeekFrom::Start(0)).unwrap();
+                let mut bytes = Vec::new();
+                r.read_to_end(&mut bytes).unwrap();
+                (serde_json::from_value(val.unwrap()).unwrap(), bytes)
+            };
+            let (pi_meta, pi_bytes) = run_init(false);
+            let (fi_meta, fi_bytes) = run_init(true);
+            assert_eq!(pi_meta.timescale, fi_meta.timescale);
+            assert_eq!(pi_meta.codec, fi_meta.codec);
+            assert!(find_box(&pi_bytes, b"moov").is_some());
+            assert!(find_box(&fi_bytes, b"moov").is_some());
+
+            // 3. remux_segment parity (video seg 1 to exercise seeking!)
+            let seg = &pure_idx.segments[1];
+            let run_seg = |use_ff: bool| -> (RemuxSegmentResult, Vec<u8>) {
+                let p = temp_test_path("parity-seg", "bin");
+                let f = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&p)
+                    .unwrap();
+                let mut r = f.try_clone().unwrap();
+                let _ = std::fs::remove_file(&p);
+                let spec = RemuxSegmentSpec {
+                    job_id: "seg".to_string(),
+                    input_url: url.clone(),
+                    stream_index: pure_idx.video_stream_index,
+                    track_id: 1,
+                    start_ms: seg.start_ms,
+                    end_ms: seg.end_ms,
+                    sequence_number: 2,
+                    ..Default::default()
+                };
+                let (res, val) = if use_ff {
+                    let mut sink = OutputSink::Arena(f);
+                    run_remux_segment_ffmpeg(&spec, None, &mut sink, 0, &cancel)
+                } else {
+                    run_remux_segment(&spec, None, None, Some(f), &cancel)
+                };
+                assert!(res.ok, "remux_segment failed (ff={}): {:?}", use_ff, res);
+                let meta: RemuxSegmentResult = serde_json::from_value(val.unwrap()).unwrap();
+                r.seek(SeekFrom::Start(0)).unwrap();
+                let mut bytes = vec![0u8; meta.bytes_written as usize];
+                r.read_exact(&mut bytes).unwrap();
+                (meta, bytes)
+            };
+            let (ps_meta, ps_bytes) = run_seg(false);
+            let (fs_meta, fs_bytes) = run_seg(true);
+            assert_eq!(ps_meta.sample_count, fs_meta.sample_count, "{} video sample_count", ext);
+            assert_eq!(ps_meta.timescale, fs_meta.timescale, "{} video timescale", ext);
+            assert!(find_box(&ps_bytes, b"moof").is_some());
+            assert!(find_box(&fs_bytes, b"moof").is_some());
+
+            // 4. remux_raw_audio parity (AC-3 GBRA v1 byte-for-byte!)
+            let ac3_stream = pure_idx
+                .audio_tracks
+                .iter()
+                .find(|a| a.codec == "ac3")
+                .expect("ac3 track")
+                .stream_index;
+            let run_gbra = |use_ff: bool| -> (RemuxRawAudioResult, Vec<u8>) {
+                let p = temp_test_path("parity-gbra", "bin");
+                let f = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&p)
+                    .unwrap();
+                let mut r = f.try_clone().unwrap();
+                let _ = std::fs::remove_file(&p);
+                let spec = RemuxRawAudioSpec {
+                    job_id: "gbra".to_string(),
+                    input_url: url.clone(),
+                    stream_index: ac3_stream,
+                    start_ms: seg.start_ms,
+                    end_ms: seg.end_ms,
+                    ..Default::default()
+                };
+                let (res, val) = if use_ff {
+                    let mut sink = OutputSink::Arena(f);
+                    run_remux_raw_audio_ffmpeg(&spec, None, &mut sink, 0, &cancel)
+                } else {
+                    run_remux_raw_audio(&spec, None, None, Some(f), &cancel)
+                };
+                assert!(res.ok, "remux_raw_audio failed (ff={}): {:?}", use_ff, res);
+                let meta: RemuxRawAudioResult = serde_json::from_value(val.unwrap()).unwrap();
+                r.seek(SeekFrom::Start(0)).unwrap();
+                let mut bytes = vec![0u8; meta.bytes_written as usize];
+                r.read_exact(&mut bytes).unwrap();
+                (meta, bytes)
+            };
+            let (pg_meta, pg_bytes) = run_gbra(false);
+            let (fg_meta, fg_bytes) = run_gbra(true);
+            assert_eq!(pg_meta.codec_id, fg_meta.codec_id);
+            assert_eq!(pg_meta.packet_count, fg_meta.packet_count, "{} AC-3 packet_count", ext);
+            assert_eq!(pg_bytes, fg_bytes, "{} GBRA v1 must match FFmpeg byte-for-byte", ext);
+
+            let _ = std::fs::remove_file(&media_path);
+        }
     }
 }
