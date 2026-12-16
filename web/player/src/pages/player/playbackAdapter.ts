@@ -1,9 +1,20 @@
 import type { PlaybackSessionResponse } from '../../lib/api.ts';
 import type { DetectedMseEngine } from '../../lib/mediaframe/mseDetect.ts';
 import type { NativeMediaFramePlayer } from '../../lib/mediaframe/msePlayer.ts';
+import {
+  WebCodecsPlaybackAdapter,
+  type WebCodecsPlaybackAdapterOptions,
+  type WebCodecsSupportOptions,
+} from '../../lib/mediaframe/webcodecsPlaybackAdapter.ts';
 import { isHlsStream } from './types.ts';
 
-export type PlaybackAdapterKind = 'direct' | 'mse' | 'safari_hls';
+export {
+  WebCodecsPlaybackAdapter,
+  type WebCodecsPlaybackAdapterOptions,
+  type WebCodecsSupportOptions,
+};
+
+export type PlaybackAdapterKind = 'direct' | 'mse' | 'safari_hls' | 'webcodecs';
 
 export interface PlaybackAdapter {
   readonly kind: PlaybackAdapterKind;
@@ -48,9 +59,18 @@ export interface PlaybackAdapterContext {
   readonly onUnsupported: (message: string) => void;
 }
 
+export interface PlaybackAdapterFactoryOptions {
+  readonly forceSafariHls?: boolean;
+  /** Opt in to the WebCodecs single-pass canvas compositor when SDR & runtime-eligible. */
+  readonly preferWebCodecs?: boolean;
+  readonly isHdr?: boolean;
+  readonly isAirPlay?: boolean;
+  readonly webcodecs?: WebCodecsPlaybackAdapterOptions;
+}
+
 export type PlaybackAdapterFactory = (
   ctx: PlaybackAdapterContext,
-  options?: { readonly forceSafariHls?: boolean },
+  options?: PlaybackAdapterFactoryOptions,
 ) => PlaybackAdapter;
 
 abstract class BaseVideoPlaybackAdapter implements PlaybackAdapter {
@@ -297,6 +317,18 @@ export function createDefaultPlaybackAdapter(
     const useHls = isHlsStream(ctx.session, ctx.resolvedUrl);
     if (!useHls) {
       return new DirectPlaybackAdapter(ctx);
+    }
+    if (
+      options?.preferWebCodecs &&
+      ctx.session.native_stream &&
+      WebCodecsPlaybackAdapter.isSupported({
+        session: ctx.session,
+        manifest: ctx.session.native_stream,
+        isHdr: options.isHdr,
+        isAirPlay: options.isAirPlay,
+      })
+    ) {
+      return new WebCodecsPlaybackAdapter(ctx, options.webcodecs);
     }
     const nativeEngine = detectMseEngine(ctx.session.native_stream);
     if (nativeEngine && ctx.session.native_stream) {
