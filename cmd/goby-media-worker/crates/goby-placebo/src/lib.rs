@@ -413,4 +413,17 @@ mod tests {
             assert!(check_non_blank_luma(p010.as_ptr()));
         }
     }
+
+    #[test]
+    fn tex_pool_lifecycle_create_clear_and_destroy_is_safe() {
+        unsafe {
+            let mut pool = ffi::goby_pl_tex_pool_create();
+            assert!(!pool.is_null());
+            assert_eq!(ffi::goby_pl_tex_pool_vaapi_count(pool), 0);
+            ffi::goby_pl_tex_pool_clear(pool, ptr::null_mut());
+            assert_eq!(ffi::goby_pl_tex_pool_vaapi_count(pool), 0);
+            ffi::goby_pl_tex_pool_destroy(&mut pool, ptr::null_mut());
+            assert!(pool.is_null());
+        }
+    }
 }

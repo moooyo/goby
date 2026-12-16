@@ -271,6 +271,9 @@ impl FrameProcessor {
 pub(super) struct VideoEncPipe<'a> {
     hw: &'a PersistentHwState,
     processor: Option<FrameProcessor>,
+    /// Warm `libplacebo` + `libass` state carried over from a completed window
+    /// whose non-flushable encoder had to be drained and reopened.
+    stashed_placebo: Option<CachedPlaceboVideoState>,
     init_dec_frames_epoch: u64,
     init_pl_output_pool_epoch: u64,
     pub(super) filter_failed: bool,
@@ -303,6 +306,7 @@ impl<'a> VideoEncPipe<'a> {
         Self {
             hw,
             processor: None,
+            stashed_placebo: None,
             init_dec_frames_epoch: 0,
             init_pl_output_pool_epoch: 0,
             filter_failed: false,
@@ -516,12 +520,16 @@ impl<'a> VideoEncPipe<'a> {
         Ok(())
     }
 
+    pub(super) fn stash_warm_placebo(&mut self, placebo: CachedPlaceboVideoState) {
+        self.stashed_placebo = Some(placebo);
+    }
+
     #[allow(clippy::type_complexity)]
     pub(super) fn take_for_session(
         &mut self,
     ) -> Option<(
         CachedPlaceboVideoState,
-        AvCodecCtx,
+        Option<AvCodecCtx>,
         u64,
         u64,
         i64,
@@ -530,7 +538,6 @@ impl<'a> VideoEncPipe<'a> {
     )> {
         if !self.initialized
             || self.filter_failed
-            || self.enc_drained
             || self.hw.dec_frames_epoch() != self.init_dec_frames_epoch
             || self.hw.pl_output_pool_epoch() != self.init_pl_output_pool_epoch
         {
@@ -543,7 +550,15 @@ impl<'a> VideoEncPipe<'a> {
                 return None;
             }
         };
-        let enc_ctx = self.enc_ctx.take()?;
+        // If the encoder had to be drained (e.g. non-flushable libx264/VA-API/NVENC
+        // at normal window EOF), drop only the drained `enc_ctx` while keeping the
+        // warm demuxer, HW decoder, and `libplacebo`/`libass` state alive.
+        let enc_ctx = if self.enc_drained {
+            let _ = self.enc_ctx.take();
+            None
+        } else {
+            self.enc_ctx.take()
+        };
         let placebo = placebo_proc.into_cached(self.hdr_mdcv, self.hdr_clli);
         self.initialized = false;
         Some((
@@ -666,36 +681,49 @@ impl<'a> VideoEncPipe<'a> {
                 if output_key.kind.is_hardware() == use_hw_encode {
                     match self.hw.ensure_placebo_output_pool(output_key, 16) {
                         Ok(frames_ref) => {
-                            let ass_res = if !job.burn_subtitle_path.is_empty() {
-                                AssOverlayRenderer::from_path(
-                                    &job.burn_subtitle_path,
-                                    &job.burn_subtitle_fonts_dir,
-                                    direct_out_w,
-                                    direct_out_h,
-                                )
-                                .map(Some)
+                            let reused_warm = self
+                                .stashed_placebo
+                                .take()
+                                .filter(|p| {
+                                    p.output_key == output_key
+                                        && p.req.preserve_hdr == preserve_hdr
+                                        && p.req.deinterlace == job.source_interlaced
+                                });
+                            if let Some(warm) = reused_warm {
+                                placebo_hw_frames = frames_ref;
+                                placebo_proc = Some(PlaceboProcessor::from_cached(warm));
                             } else {
-                                Ok(None)
-                            };
-                            match ass_res {
-                                Ok(ass) => {
-                                    placebo_hw_frames = frames_ref;
-                                    placebo_proc = Some(PlaceboProcessor::new(
-                                        RenderRequest {
-                                            preset: PlaceboPreset::from_env(),
-                                            preserve_hdr,
-                                            deinterlace: job.source_interlaced,
-                                        },
-                                        output_key,
-                                        direct_sar,
-                                        ass,
-                                    ));
-                                }
-                                Err(err) => {
-                                    eprintln!(
-                                        "goby-video-worker: libass subtitle init failed ({}); falling back to CPU pipeline",
-                                        err
-                                    );
+                                let ass_res = if !job.burn_subtitle_path.is_empty() {
+                                    AssOverlayRenderer::from_path(
+                                        &job.burn_subtitle_path,
+                                        &job.burn_subtitle_fonts_dir,
+                                        direct_out_w,
+                                        direct_out_h,
+                                    )
+                                    .map(Some)
+                                } else {
+                                    Ok(None)
+                                };
+                                match ass_res {
+                                    Ok(ass) => {
+                                        placebo_hw_frames = frames_ref;
+                                        placebo_proc = Some(PlaceboProcessor::new(
+                                            RenderRequest {
+                                                preset: PlaceboPreset::from_env(),
+                                                preserve_hdr,
+                                                deinterlace: job.source_interlaced,
+                                            },
+                                            output_key,
+                                            direct_sar,
+                                            ass,
+                                        ));
+                                    }
+                                    Err(err) => {
+                                        eprintln!(
+                                            "goby-video-worker: libass subtitle init failed ({}); falling back to CPU pipeline",
+                                            err
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -1562,5 +1590,75 @@ mod tests {
         )
         .expect("replace software pool");
         assert!(vp.take_for_session().is_none());
+    }
+
+    #[test]
+    fn drained_encoder_preserves_warm_placebo_state_with_none_venc_ctx() {
+        let hw = PersistentHwState::software_only();
+        let sw_key = OutputPoolKey::software(ffi::AV_PIX_FMT_YUV420P, 64, 64);
+        hw.ensure_placebo_output_pool(sw_key, 4)
+            .expect("create software pool");
+        let pool_epoch = hw.pl_output_pool_epoch();
+
+        let Some((enc_name, enc)) = ["mpeg4", "libx264"].iter().find_map(|name| {
+            let c = to_cstring(name)?;
+            let p = unsafe { ffi::avcodec_find_encoder_by_name(c.as_ptr()) };
+            if p.is_null() { None } else { Some((*name, p)) }
+        }) else {
+            return;
+        };
+        let mut enc_ctx = AvCodecCtx::alloc(enc).expect("alloc enc ctx");
+        let rc = unsafe {
+            let ep = enc_ctx.as_mut_ptr();
+            (*ep).width = 64;
+            (*ep).height = 64;
+            (*ep).pix_fmt = ffi::AV_PIX_FMT_YUV420P;
+            (*ep).time_base = rational(1, 25);
+            (*ep).framerate = rational(25, 1);
+            ffi::avcodec_open2(ep, enc, ptr::null_mut())
+        };
+        assert!(rc >= 0, "open test encoder failed: {}", rc);
+
+        let mut dummy_stream: ffi::AVStream = unsafe { std::mem::zeroed() };
+        dummy_stream.time_base = rational(1, 90_000);
+        let sw_job = JobStartPayload {
+            encode_backend: "software".to_string(),
+            grid_duration_ms: 4000,
+            ..Default::default()
+        };
+
+        let mut vp = VideoEncPipe::new(&hw);
+        vp.attach_cached_session(
+            &sw_job,
+            &mut dummy_stream,
+            CachedPlaceboVideoState {
+                req: RenderRequest::default(),
+                output_key: sw_key,
+                dst_sar: rational(1, 1),
+                ass: None,
+                hdr_mdcv: Some([7u8; 24]),
+                hdr_clli: Some([3u8; 4]),
+            },
+            enc_ctx,
+            0,
+            pool_epoch,
+            0,
+            enc_name,
+            false,
+        )
+        .expect("attach session");
+
+        // Mark encoder drained (simulating non-flushable libx264/VA-API window EOF).
+        vp.enc_drained = true;
+        let taken = vp
+            .take_for_session()
+            .expect("drained encoder must still preserve warm placebo state");
+        assert_eq!(taken.0.output_key, sw_key);
+        assert_eq!(taken.0.hdr_mdcv, Some([7u8; 24]));
+        assert_eq!(taken.0.hdr_clli, Some([3u8; 4]));
+        assert!(
+            taken.1.is_none(),
+            "drained encoder must be dropped (venc_ctx=None) while keeping session alive"
+        );
     }
 }

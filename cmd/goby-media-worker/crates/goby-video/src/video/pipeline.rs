@@ -202,32 +202,49 @@ pub fn run_window_cmaf(
     let (mut ifmt, vidx, in_vstream, mut vdec_ctx, hw_dec_op) =
         if let Some(mut sess) = session_key.as_ref().and_then(|k| hw.take_cached_stream(k)) {
             let mut attached = false;
-            if let (Some(placebo), Some(venc_ctx)) = (sess.placebo.take(), sess.venc_ctx.take()) {
-                if vp
-                    .attach_cached_session(
-                        job,
-                        sess.in_vstream,
-                        placebo,
-                        venc_ctx,
-                        sess.dec_frames_epoch,
-                        sess.pl_output_pool_epoch,
-                        sess.venc_last_internal_pts,
-                        sess.venc_name,
-                        sess.venc_use_hw,
-                    )
-                    .is_ok()
-                {
+            match (sess.placebo.take(), sess.venc_ctx.take()) {
+                (Some(placebo), Some(venc_ctx)) => {
+                    if vp
+                        .attach_cached_session(
+                            job,
+                            sess.in_vstream,
+                            placebo,
+                            venc_ctx,
+                            sess.dec_frames_epoch,
+                            sess.pl_output_pool_epoch,
+                            sess.venc_last_internal_pts,
+                            sess.venc_name,
+                            sess.venc_use_hw,
+                        )
+                        .is_ok()
+                    {
+                        sess.ifmt.reset_for_seek();
+                        unsafe {
+                            ffi::avcodec_flush_buffers(sess.vdec_ctx.as_mut_ptr());
+                        }
+                        if attach_video_track_and_emit_init(&mut cmaf, &mut vp, vcodec, cancel)
+                            .is_ok()
+                        {
+                            header_written = true;
+                            reused_session = true;
+                            attached = true;
+                        }
+                    }
+                }
+                (Some(placebo), None) => {
+                    // Split-session warm reuse: prior window drained a non-flushable
+                    // encoder, so reuse the open demuxer, HW decoder, and warm
+                    // libplacebo/libass renderer while reopening only `venc_ctx` on
+                    // the first decoded frame of this window.
                     sess.ifmt.reset_for_seek();
                     unsafe {
                         ffi::avcodec_flush_buffers(sess.vdec_ctx.as_mut_ptr());
                     }
-                    if attach_video_track_and_emit_init(&mut cmaf, &mut vp, vcodec, cancel).is_ok()
-                    {
-                        header_written = true;
-                        reused_session = true;
-                        attached = true;
-                    }
+                    vp.stash_warm_placebo(placebo);
+                    reused_session = true;
+                    attached = true;
                 }
+                _ => {}
             }
             if attached {
                 drop(in_file);
@@ -283,19 +300,6 @@ pub fn run_window_cmaf(
                     true,
                     format!("video_stream_index {} is not a valid video stream", vidx),
                 );
-            }
-            unsafe {
-                let streams = (*ifmt.as_mut_ptr()).streams;
-                if !streams.is_null() {
-                    for i in 0..(nb_streams as usize) {
-                        if i as c_int != vidx {
-                            let st = *streams.add(i);
-                            if !st.is_null() {
-                                (*st).discard = ffi::AVDISCARD_ALL;
-                            }
-                        }
-                    }
-                }
             }
 
             let vdec_id = unsafe { (*(*in_vstream).codecpar).codec_id };
@@ -409,7 +413,7 @@ pub fn run_window_cmaf(
                     hw.return_cached_stream(CachedStreamSession {
                         key,
                         placebo: Some(placebo),
-                        venc_ctx: Some(venc_ctx),
+                        venc_ctx,
                         venc_last_internal_pts: last_pts,
                         venc_name: vname,
                         venc_use_hw: vhw,
@@ -511,6 +515,25 @@ fn run_window_cmaf_body(
     } else {
         None
     };
+
+    let sub_idx = sub_burner.as_ref().map(|b| b.stream_index());
+    unsafe {
+        let fmt = ifmt.as_mut_ptr();
+        let nb = (*fmt).nb_streams as usize;
+        if !(*fmt).streams.is_null() {
+            for i in 0..nb {
+                let st = *(*fmt).streams.add(i);
+                if !st.is_null() {
+                    let keep = i as c_int == vidx || sub_idx == Some(i as c_int);
+                    (*st).discard = if keep {
+                        ffi::AVDISCARD_DEFAULT
+                    } else {
+                        ffi::AVDISCARD_ALL
+                    };
+                }
+            }
+        }
+    }
 
     let nopts = av_nopts();
     let is_seekable = ifmt.is_seekable();

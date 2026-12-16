@@ -103,6 +103,7 @@ impl PersistentHwState {
     }
 
     pub fn invalidate_pl_output_pool(&self) {
+        self.clear_placebo_tex_pool();
         if self.pl_output_pool.borrow_mut().take().is_some() {
             self.pl_output_pool_epoch
                 .set(self.pl_output_pool_epoch.get().wrapping_add(1));
@@ -116,6 +117,12 @@ impl PersistentHwState {
     pub fn flush_placebo_cache(&self) {
         if let Some(ref ctx) = self.pl_ctx {
             ctx.flush_cache();
+        }
+    }
+
+    pub fn clear_placebo_tex_pool(&self) {
+        if let Some(ref ctx) = self.pl_ctx {
+            ctx.clear_tex_pool();
         }
     }
 
@@ -198,6 +205,11 @@ impl PersistentHwState {
                     }
                 }
             }
+        }
+        // Destroy any imported VA-API pl_tex handles referencing the old pool
+        // before dropping its AVHWFramesContext.
+        if slot.is_some() {
+            self.clear_placebo_tex_pool();
         }
         // Release any mismatched pool before allocating a new one.
         slot.take();
@@ -342,6 +354,7 @@ impl PersistentHwState {
 
     pub fn invalidate_dec_hw_frames(&self) {
         self.invalidate_stream_session();
+        self.clear_placebo_tex_pool();
         self.cached_dec_hw_frames.borrow_mut().take();
     }
 
@@ -686,6 +699,7 @@ impl PersistentHwState {
             return;
         };
 
+        self.clear_placebo_tex_pool();
         self.dec_frames_epoch
             .set(self.dec_frames_epoch.get().wrapping_add(1));
         ffi::av_buffer_unref(&mut (*ctx).hw_frames_ctx);

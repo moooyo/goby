@@ -44,6 +44,12 @@ struct goby_pl_mono_rect {
 
 struct goby_pl_bitmap_cache;
 struct goby_pl_mono_cache;
+struct goby_pl_tex_pool;
+
+struct goby_pl_tex_pool *goby_pl_tex_pool_create(void);
+void goby_pl_tex_pool_clear(struct goby_pl_tex_pool *pool, pl_gpu gpu);
+void goby_pl_tex_pool_destroy(struct goby_pl_tex_pool **pool, pl_gpu gpu);
+int goby_pl_tex_pool_vaapi_count(const struct goby_pl_tex_pool *pool);
 
 struct goby_pl_bitmap_cache *goby_pl_bitmap_cache_create(void);
 void goby_pl_bitmap_cache_destroy(struct goby_pl_bitmap_cache **cache, pl_gpu gpu);
@@ -144,6 +150,7 @@ int goby_pl_vaapi_export_import_tex(
 int goby_pl_render_with_overlays(
     pl_renderer rr,
     pl_gpu gpu,
+    struct goby_pl_tex_pool *tex_pool,
     const struct AVFrame *src,
     struct AVFrame *dst,
     int preset,

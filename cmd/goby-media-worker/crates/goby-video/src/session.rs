@@ -147,9 +147,6 @@ impl CachedStreamSession {
         let Some(ref placebo) = self.placebo else {
             return false;
         };
-        let Some(ref venc_ctx) = self.venc_ctx else {
-            return false;
-        };
         if OutputPoolKind::from_encode_backend(&key.encode_backend) != Some(placebo.output_key.kind)
         {
             return false;
@@ -157,15 +154,24 @@ impl CachedStreamSession {
         if self.venc_use_hw != placebo.output_key.kind.is_hardware() {
             return false;
         }
-        unsafe {
-            verify_placebo_codec_ctx_agreement(
-                &placebo.output_key,
-                hw,
-                self.venc_name,
-                venc_ctx.as_ptr(),
-            )
-            .is_ok()
+        // When `venc_ctx` is `None`, the prior window drained a non-flushable
+        // encoder (e.g. libx264/VA-API/NVENC) while keeping the demuxer, HW
+        // decoder, and warm libplacebo/libass renderer alive for the next window.
+        if let Some(ref venc_ctx) = self.venc_ctx {
+            unsafe {
+                if verify_placebo_codec_ctx_agreement(
+                    &placebo.output_key,
+                    hw,
+                    self.venc_name,
+                    venc_ctx.as_ptr(),
+                )
+                .is_err()
+                {
+                    return false;
+                }
+            }
         }
+        true
     }
 }
 

@@ -202,6 +202,7 @@ impl Drop for PlVulkan {
 /// Accessed exclusively from the single owning helper worker thread (`!Send`,
 /// `!Sync`).
 pub struct PlGpuContext {
+    tex_pool: *mut ffi::goby_pl_tex_pool,
     renderer: ffi::pl_renderer,
     cache: PlCache,
     vulkan: PlVulkan,
@@ -253,7 +254,14 @@ impl PlGpuContext {
         if renderer.is_null() {
             return Err("pl_renderer_create returned null".to_string());
         }
+        let tex_pool = unsafe { ffi::goby_pl_tex_pool_create() };
+        if tex_pool.is_null() {
+            let mut rr = renderer;
+            unsafe { ffi::pl_renderer_destroy(&mut rr) };
+            return Err("goby_pl_tex_pool_create returned null".to_string());
+        }
         Ok(Self {
+            tex_pool,
             renderer,
             cache,
             vulkan,
@@ -267,6 +275,19 @@ impl PlGpuContext {
 
     pub fn gpu(&self) -> ffi::pl_gpu {
         self.vulkan.gpu()
+    }
+
+    pub fn tex_pool(&self) -> *mut ffi::goby_pl_tex_pool {
+        self.tex_pool
+    }
+
+    /// Destroys all cached VA-API imported `pl_tex` handles and persistent
+    /// software staging textures. Must be called before releasing or replacing
+    /// any `AVHWFramesContext` whose surfaces were rendered through this context.
+    pub fn clear_tex_pool(&self) {
+        if !self.tex_pool.is_null() {
+            unsafe { ffi::goby_pl_tex_pool_clear(self.tex_pool, self.vulkan.gpu()) };
+        }
     }
 
     /// Resets `pl_renderer` temporal state (peak-detection rolling average and
@@ -289,11 +310,14 @@ impl PlGpuContext {
 impl Drop for PlGpuContext {
     fn drop(&mut self) {
         let _ = self.cache.save_if_dirty();
+        let gpu = self.vulkan.gpu();
+        if !self.tex_pool.is_null() {
+            unsafe { ffi::goby_pl_tex_pool_destroy(&mut self.tex_pool, gpu) };
+        }
         if !self.renderer.is_null() {
             unsafe { ffi::pl_renderer_destroy(&mut self.renderer) };
         }
         // Detach cache from pl_gpu before cache drops.
-        let gpu = self.vulkan.gpu();
         if !gpu.is_null() {
             unsafe { ffi::pl_gpu_set_cache(gpu, ptr::null_mut()) };
         }

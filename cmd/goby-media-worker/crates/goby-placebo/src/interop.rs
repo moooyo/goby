@@ -68,6 +68,7 @@ pub unsafe fn render_frame_with_overlays(
     let rc = ffi::goby_pl_render_with_overlays(
         ctx.renderer(),
         ctx.gpu(),
+        ctx.tex_pool(),
         src.cast::<ffi::AVFrame>(),
         dst.cast::<ffi::AVFrame>(),
         req.preset.as_ffi(),
