@@ -118,6 +118,9 @@ type userStateSummaryLoader interface {
 }
 
 func (s *Service) loadHomeLatestShared(ctx context.Context, access UserAccess, ids []int64, limit int, catGen uint64) ([]ItemSummary, error) {
+	if items, err, hit := s.tryProjHomeLatest(ctx, access, ids, limit); hit {
+		return items, err
+	}
 	loader, canOverlay := s.repo.(userStateSummaryLoader)
 	if !canOverlay || s.homeCache == nil || access.HasItemFilters() || limit > 100 {
 		items, err := s.repo.QueryHomeLatest(ctx, access, ids, limit)
@@ -300,7 +303,8 @@ func (s *Service) loadHomePG(ctx context.Context, access UserAccess, limit int, 
 	usedSharedLatest := false
 	if s.repo != nil {
 		_, canOverlay := s.repo.(userStateSummaryLoader)
-		if canOverlay && s.homeCache != nil && !access.HasItemFilters() && limit <= 100 {
+		projCoversLatest := s.memProj != nil && s.memProj.load().coversLibraries(libIDs)
+		if projCoversLatest || (canOverlay && s.homeCache != nil && !access.HasItemFilters() && limit <= 100) {
 			latest, err := s.loadHomeLatestShared(ctx, access, libIDs, limit, catGen)
 			if err != nil {
 				return HomeResult{}, err

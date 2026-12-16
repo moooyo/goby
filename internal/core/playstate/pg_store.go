@@ -147,64 +147,93 @@ const (
 		RETURNING user_id, item_id, watched, position_ms, play_count, favorite, last_played_at, active_playback_id, last_playback_id, last_stop_reason`
 
 	pgSetWatchedTrueSQL = `
-		INSERT INTO user_item_state (
-			user_id, item_id, watched, position_ms, play_count,
-			last_played_at, position_updated_at, watched_updated_at, active_playback_id, updated_at
+		WITH prior AS (
+			SELECT watched AS prev_watched
+			FROM user_item_state
+			WHERE user_id = $1::bigint AND item_id = $2::bigint
+		),
+		up AS (
+			INSERT INTO user_item_state (
+				user_id, item_id, watched, position_ms, play_count,
+				last_played_at, position_updated_at, watched_updated_at, active_playback_id, updated_at
+			)
+			VALUES ($1, $2, TRUE, 0, 1, COALESCE($3::timestamptz, now()), COALESCE($3::timestamptz, now()), COALESCE($3::timestamptz, now()), 0, clock_timestamp())
+			ON CONFLICT (user_id, item_id) DO UPDATE SET
+				watched = CASE
+					WHEN user_item_state.watched_updated_at IS NULL
+					  OR user_item_state.watched_updated_at <= EXCLUDED.watched_updated_at
+					THEN TRUE
+					ELSE user_item_state.watched
+				END,
+				play_count = CASE
+					WHEN user_item_state.watched_updated_at IS NULL
+					  OR user_item_state.watched_updated_at <= EXCLUDED.watched_updated_at
+					THEN GREATEST(user_item_state.play_count, 1)
+					ELSE user_item_state.play_count
+				END,
+				watched_updated_at = GREATEST(COALESCE(user_item_state.watched_updated_at, '-infinity'::timestamptz), EXCLUDED.watched_updated_at),
+				position_ms = CASE
+					WHEN COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) IS NULL
+					  OR COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) <= EXCLUDED.position_updated_at
+					THEN 0
+					ELSE user_item_state.position_ms
+				END,
+				active_playback_id = CASE
+					WHEN COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) IS NULL
+					  OR COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) <= EXCLUDED.position_updated_at
+					THEN 0
+					ELSE user_item_state.active_playback_id
+				END,
+				last_played_at = GREATEST(COALESCE(user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.last_played_at),
+				position_updated_at = GREATEST(COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.position_updated_at),
+				updated_at = clock_timestamp()
+			RETURNING user_id, item_id, watched, position_ms, play_count, favorite, last_played_at, active_playback_id, last_playback_id, last_stop_reason
 		)
-		VALUES ($1, $2, TRUE, 0, 1, COALESCE($3::timestamptz, now()), COALESCE($3::timestamptz, now()), COALESCE($3::timestamptz, now()), 0, now())
-		ON CONFLICT (user_id, item_id) DO UPDATE SET
-			watched = CASE
-				WHEN user_item_state.watched_updated_at IS NULL
-				  OR user_item_state.watched_updated_at <= EXCLUDED.watched_updated_at
-				THEN TRUE
-				ELSE user_item_state.watched
-			END,
-			play_count = CASE
-				WHEN user_item_state.watched_updated_at IS NULL
-				  OR user_item_state.watched_updated_at <= EXCLUDED.watched_updated_at
-				THEN GREATEST(user_item_state.play_count, 1)
-				ELSE user_item_state.play_count
-			END,
-			watched_updated_at = GREATEST(COALESCE(user_item_state.watched_updated_at, '-infinity'::timestamptz), EXCLUDED.watched_updated_at),
-			position_ms = CASE
-				WHEN COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) IS NULL
-				  OR COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) <= EXCLUDED.position_updated_at
-				THEN 0
-				ELSE user_item_state.position_ms
-			END,
-			active_playback_id = CASE
-				WHEN COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) IS NULL
-				  OR COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) <= EXCLUDED.position_updated_at
-				THEN 0
-				ELSE user_item_state.active_playback_id
-			END,
-			last_played_at = GREATEST(COALESCE(user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.last_played_at),
-			position_updated_at = GREATEST(COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.position_updated_at),
-			updated_at = now()
-		RETURNING user_id, item_id, watched, position_ms, play_count, favorite, last_played_at, active_playback_id, last_playback_id, last_stop_reason`
+		SELECT
+			up.user_id, up.item_id, up.watched, up.position_ms, up.play_count, up.favorite,
+			up.last_played_at, up.active_playback_id, up.last_playback_id, up.last_stop_reason,
+			COALESCE((SELECT prev_watched FROM prior), FALSE) AS prev_watched
+		FROM up`
 
 	pgSetWatchedFalseSQL = `
-		INSERT INTO user_item_state (user_id, item_id, watched, watched_updated_at, updated_at)
-		VALUES ($1, $2, FALSE, COALESCE($3::timestamptz, now()), now())
-		ON CONFLICT (user_id, item_id) DO UPDATE SET
-			watched = CASE
-				WHEN user_item_state.watched_updated_at IS NULL
-				  OR user_item_state.watched_updated_at <= EXCLUDED.watched_updated_at
-				THEN FALSE
-				ELSE user_item_state.watched
-			END,
-			watched_updated_at = GREATEST(COALESCE(user_item_state.watched_updated_at, '-infinity'::timestamptz), EXCLUDED.watched_updated_at),
-			updated_at = now()
-		RETURNING user_id, item_id, watched, position_ms, play_count, favorite, last_played_at, active_playback_id, last_playback_id, last_stop_reason`
+		WITH prior AS (
+			SELECT watched AS prev_watched
+			FROM user_item_state
+			WHERE user_id = $1::bigint AND item_id = $2::bigint
+		),
+		up AS (
+			INSERT INTO user_item_state (user_id, item_id, watched, watched_updated_at, updated_at)
+			VALUES ($1, $2, FALSE, COALESCE($3::timestamptz, now()), clock_timestamp())
+			ON CONFLICT (user_id, item_id) DO UPDATE SET
+				watched = CASE
+					WHEN user_item_state.watched_updated_at IS NULL
+					  OR user_item_state.watched_updated_at <= EXCLUDED.watched_updated_at
+					THEN FALSE
+					ELSE user_item_state.watched
+				END,
+				watched_updated_at = GREATEST(COALESCE(user_item_state.watched_updated_at, '-infinity'::timestamptz), EXCLUDED.watched_updated_at),
+				updated_at = clock_timestamp()
+			RETURNING user_id, item_id, watched, position_ms, play_count, favorite, last_played_at, active_playback_id, last_playback_id, last_stop_reason
+		)
+		SELECT
+			up.user_id, up.item_id, up.watched, up.position_ms, up.play_count, up.favorite,
+			up.last_played_at, up.active_playback_id, up.last_playback_id, up.last_stop_reason,
+			COALESCE((SELECT prev_watched FROM prior), FALSE) AS prev_watched
+		FROM up`
 
 	pgRecordStoppedCompletedSQL = `
-		WITH up AS (
+		WITH prior AS (
+			SELECT watched AS prev_watched
+			FROM user_item_state
+			WHERE user_id = $1::bigint AND item_id = $2::bigint
+		),
+		up AS (
 			INSERT INTO user_item_state (
 				user_id, item_id, watched, position_ms, play_count,
 				last_played_at, position_updated_at, watched_updated_at,
 				active_playback_id, last_playback_id, last_stop_reason, last_stopped_at, updated_at
 			)
-			VALUES ($1::bigint, $2::bigint, TRUE, 0, 1, COALESCE($3::timestamptz, now()), COALESCE($3::timestamptz, now()), COALESCE($3::timestamptz, now()), 0, $4::bigint, $5::text, COALESCE($3::timestamptz, now()), now())
+			VALUES ($1::bigint, $2::bigint, TRUE, 0, 1, COALESCE($3::timestamptz, now()), COALESCE($3::timestamptz, now()), COALESCE($3::timestamptz, now()), 0, $4::bigint, $5::text, COALESCE($3::timestamptz, now()), clock_timestamp())
 			ON CONFLICT (user_id, item_id) DO UPDATE SET
 				watched = CASE
 					WHEN user_item_state.watched_updated_at IS NULL
@@ -241,14 +270,22 @@ const (
 				last_stopped_at = COALESCE($3::timestamptz, now()),
 				last_played_at = GREATEST(COALESCE(user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.last_played_at),
 				position_updated_at = GREATEST(COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.position_updated_at),
-				updated_at = now()
+				updated_at = clock_timestamp()
 			WHERE NOT ($4::bigint > 0 AND user_item_state.last_playback_id = $4::bigint)
 			RETURNING user_id, item_id, watched, position_ms, play_count, favorite, last_played_at, active_playback_id, last_playback_id, last_stop_reason
 		)
-		SELECT user_id, item_id, watched, position_ms, play_count, favorite, last_played_at, active_playback_id, last_playback_id, last_stop_reason, FALSE AS duplicate
+		SELECT
+			user_id, item_id, watched, position_ms, play_count, favorite, last_played_at,
+			active_playback_id, last_playback_id, last_stop_reason,
+			FALSE AS duplicate,
+			COALESCE((SELECT prev_watched FROM prior), FALSE) AS prev_watched
 		FROM up
 		UNION ALL
-		SELECT u.user_id, u.item_id, u.watched, u.position_ms, u.play_count, u.favorite, u.last_played_at, u.active_playback_id, u.last_playback_id, u.last_stop_reason, TRUE AS duplicate
+		SELECT
+			u.user_id, u.item_id, u.watched, u.position_ms, u.play_count, u.favorite, u.last_played_at,
+			u.active_playback_id, u.last_playback_id, u.last_stop_reason,
+			TRUE AS duplicate,
+			u.watched AS prev_watched
 		FROM user_item_state u
 		WHERE u.user_id = $1::bigint AND u.item_id = $2::bigint
 		  AND NOT EXISTS (SELECT 1 FROM up)`
@@ -433,7 +470,7 @@ const (
 			user_id, container_id, scheme, container_kind,
 			watched_count, last_played_at,
 			last_watched_item_id, last_watched_group_num, last_watched_item_num, last_watched_at,
-			now()
+			clock_timestamp()
 		FROM rollup
 		WHERE container_kind IS NOT NULL
 		  AND (watched_count > 0 OR last_played_at IS NOT NULL)
@@ -446,7 +483,7 @@ const (
 			last_watched_group_num = EXCLUDED.last_watched_group_num,
 			last_watched_item_num  = EXCLUDED.last_watched_item_num,
 			last_watched_at        = EXCLUDED.last_watched_at,
-			updated_at             = now()
+			updated_at             = clock_timestamp()
 		WHERE user_container_state.container_kind         IS DISTINCT FROM EXCLUDED.container_kind
 		   OR user_container_state.watched_count          IS DISTINCT FROM EXCLUDED.watched_count
 		   OR user_container_state.last_played_at         IS DISTINCT FROM EXCLUDED.last_played_at
@@ -521,6 +558,163 @@ const (
 			 AND ci.deleted_at IS NULL
 		)` + pgContainerRollupBodySQL
 
+	// pgApplyWatchedCountDeltaSQL performs an O(1) incremental watched_count update
+	// on warm user_container_state ancestor rows for a single-item watched flip
+	// ($3 = +1 for false->true, -1 for true->false) without scanning sibling episodes.
+	// Any ancestor that lacks a warm row, drops to watched_count=0, has its series
+	// NextUp anchor (last_watched_*) affected, or raced with a newer rollup refresh
+	// is returned in fallback_container_ids for exact full recomputation.
+	pgApplyWatchedCountDeltaSQL = `
+		WITH item_meta AS (
+			SELECT
+				ci.id,
+				ci.kind,
+				COALESCE(uis.watched, FALSE) AS uis_watched,
+				uis.updated_at AS uis_updated_at
+			FROM catalog_items ci
+			LEFT JOIN user_item_state uis
+			  ON uis.user_id = $1::bigint
+			 AND uis.item_id = ci.id
+			WHERE ci.id = $2::bigint
+			  AND ci.deleted_at IS NULL
+			  AND ci.kind IN ('movie', 'episode', 'track', 'other')
+		),
+		ancestors AS (
+			SELECT DISTINCT
+				anc.container_id,
+				anc.scheme,
+				ci.kind AS container_kind,
+				anc.group_num,
+				anc.item_num,
+				im.uis_watched,
+				im.uis_updated_at
+			FROM item_meta im
+			JOIN (
+				SELECT co.parent_id AS container_id, co.scheme, co.group_num, co.item_num
+				FROM catalog_orderings co
+				WHERE co.item_id = $2::bigint
+				  AND co.parent_id IS NOT NULL
+				UNION
+				SELECT co.series_id AS container_id, co.scheme, co.group_num, co.item_num
+				FROM catalog_orderings co
+				WHERE co.item_id = $2::bigint
+				  AND co.series_id IS NOT NULL
+			) anc ON TRUE
+			JOIN catalog_items ci
+			  ON ci.id = anc.container_id
+			 AND ci.deleted_at IS NULL
+		),
+		candidate_state AS (
+			SELECT
+				a.container_id,
+				a.scheme,
+				a.container_kind,
+				a.group_num,
+				a.item_num,
+				COALESCE(ccc.leaf_count, 0) AS leaf_count,
+				(
+					ucs.container_id IS NOT NULL
+					AND COALESCE(ccc.leaf_count, 0) > 0
+					AND a.uis_updated_at IS NOT NULL
+					AND ucs.updated_at < a.uis_updated_at
+					AND (
+						($3::integer > 0 AND a.uis_watched)
+						OR ($3::integer < 0 AND NOT a.uis_watched)
+					)
+					AND (
+						(
+							$3::integer < 0
+							AND ucs.watched_count + $3::integer > 0
+							AND ucs.last_watched_item_id IS DISTINCT FROM $2::bigint
+						)
+						OR (
+							$3::integer > 0
+							AND (
+								a.container_kind <> 'series'
+								OR (
+									ucs.last_watched_item_id IS NOT NULL
+									AND ucs.last_watched_item_id <> $2::bigint
+									AND (
+										($4::timestamptz IS NULL AND ucs.last_watched_at IS NOT NULL)
+										OR (ucs.last_watched_at IS NOT NULL AND $4::timestamptz IS NOT NULL AND ucs.last_watched_at > $4::timestamptz)
+										OR (
+											ucs.last_watched_at IS NOT DISTINCT FROM $4::timestamptz
+											AND (ucs.last_watched_group_num, ucs.last_watched_item_num, ucs.last_watched_item_id)
+												> (a.group_num, a.item_num, $2::bigint)
+										)
+									)
+								)
+							)
+						)
+					)
+				) AS delta_safe,
+				(
+					$3::integer > 0
+					AND a.container_kind <> 'series'
+					AND (
+						ucs.last_watched_item_id IS NULL
+						OR ($4::timestamptz IS NOT NULL AND (ucs.last_watched_at IS NULL OR $4::timestamptz > ucs.last_watched_at))
+						OR (
+							ucs.last_watched_at IS NOT DISTINCT FROM $4::timestamptz
+							AND (a.group_num, a.item_num, $2::bigint)
+								> (ucs.last_watched_group_num, ucs.last_watched_item_num, ucs.last_watched_item_id)
+						)
+					)
+				) AS replaces_last_watched
+			FROM ancestors a
+			LEFT JOIN user_container_state ucs
+			  ON ucs.user_id = $1::bigint
+			 AND ucs.container_id = a.container_id
+			 AND ucs.scheme = a.scheme
+			LEFT JOIN catalog_container_counts ccc
+			  ON ccc.container_id = a.container_id
+			 AND ccc.scheme = a.scheme
+		),
+		updated AS (
+			UPDATE user_container_state ucs
+			SET
+				watched_count = LEAST(cs.leaf_count, GREATEST(0, ucs.watched_count + $3::integer)),
+				last_played_at = CASE
+					WHEN $4::timestamptz IS NULL THEN ucs.last_played_at
+					ELSE GREATEST(COALESCE(ucs.last_played_at, '-infinity'::timestamptz), $4::timestamptz)
+				END,
+				last_watched_item_id = CASE
+					WHEN cs.replaces_last_watched THEN $2::bigint
+					ELSE ucs.last_watched_item_id
+				END,
+				last_watched_group_num = CASE
+					WHEN cs.replaces_last_watched THEN cs.group_num
+					ELSE ucs.last_watched_group_num
+				END,
+				last_watched_item_num = CASE
+					WHEN cs.replaces_last_watched THEN cs.item_num
+					ELSE ucs.last_watched_item_num
+				END,
+				last_watched_at = CASE
+					WHEN cs.replaces_last_watched THEN $4::timestamptz
+					ELSE ucs.last_watched_at
+				END,
+				updated_at = clock_timestamp()
+			FROM candidate_state cs
+			WHERE cs.delta_safe
+			  AND ucs.user_id = $1::bigint
+			  AND ucs.container_id = cs.container_id
+			  AND ucs.scheme = cs.scheme
+			RETURNING ucs.container_id, ucs.scheme
+		)
+		SELECT
+			(SELECT COUNT(*)::integer FROM ancestors) AS total_ancestors,
+			(SELECT COUNT(*)::integer FROM updated) AS updated_ancestors,
+			COALESCE(
+				ARRAY(
+					SELECT DISTINCT cs.container_id
+					FROM candidate_state cs
+					WHERE NOT cs.delta_safe
+					ORDER BY cs.container_id ASC
+				),
+				'{}'::bigint[]
+			) AS fallback_container_ids`
+
 	pgInsertPlaybackEventSQL = `
 		INSERT INTO playback_events (
 			user_id, item_id, asset_id, session_id, event_kind,
@@ -554,6 +748,13 @@ const (
 		)`
 )
 
+type rollupTask struct {
+	userID       int64
+	itemID       int64
+	watchedDelta int32 // +1 (false->true), -1 (true->false), 0 (full recompute)
+	lastPlayedAt time.Time
+}
+
 // PGStore persists playstate batches using bulk UNNEST into user_item_state.
 type PGStore struct {
 	pool        *pgxpool.Pool
@@ -571,7 +772,7 @@ type PGStore struct {
 	telemetryFlushFn       func(ctx context.Context, batch []PlaybackEvent) error
 
 	rollupMu      sync.RWMutex
-	rollupCh      chan userItemKey
+	rollupCh      chan rollupTask
 	rollupStopCh  chan context.Context
 	rollupDoneCh  chan struct{}
 	rollupRunning atomic.Bool
@@ -621,6 +822,47 @@ func scanItemState(row pgx.Row) (ItemState, error) {
 		st.LastPlayedUnix = lp.UTC().UnixMilli()
 	}
 	return st, nil
+}
+
+func scanWatchedItemState(row pgx.Row) (ItemState, bool, time.Time, error) {
+	var st ItemState
+	var lp *time.Time
+	var prevWatched bool
+	if err := row.Scan(
+		&st.UserID, &st.ItemID, &st.Watched, &st.PositionMS,
+		&st.PlayCount, &st.Favorite, &lp,
+		&st.ActivePlaybackID, &st.LastPlaybackID, &st.LastStopReason,
+		&prevWatched,
+	); err != nil {
+		return ItemState{}, false, time.Time{}, err
+	}
+	var lpExact time.Time
+	if lp != nil {
+		lpExact = lp.UTC()
+		st.LastPlayedUnix = lpExact.UnixMilli()
+	}
+	return st, prevWatched, lpExact, nil
+}
+
+func scanStopCompletedItemState(row pgx.Row) (ItemState, bool, bool, time.Time, error) {
+	var st ItemState
+	var lp *time.Time
+	var duplicate bool
+	var prevWatched bool
+	if err := row.Scan(
+		&st.UserID, &st.ItemID, &st.Watched, &st.PositionMS,
+		&st.PlayCount, &st.Favorite, &lp,
+		&st.ActivePlaybackID, &st.LastPlaybackID, &st.LastStopReason,
+		&duplicate, &prevWatched,
+	); err != nil {
+		return ItemState{}, false, false, time.Time{}, err
+	}
+	var lpExact time.Time
+	if lp != nil {
+		lpExact = lp.UTC()
+		st.LastPlayedUnix = lpExact.UnixMilli()
+	}
+	return st, duplicate, prevWatched, lpExact, nil
 }
 
 func scanStopItemState(row pgx.Row) (ItemState, bool, error) {
@@ -870,6 +1112,206 @@ func RefreshUserContainerStateByContainerIDsTx(ctx context.Context, tx pgx.Tx, u
 	return err
 }
 
+// watchedFlipDelta returns +1 for false->true, -1 for true->false, or 0 when unchanged.
+func watchedFlipDelta(prevWatched, newWatched bool) int32 {
+	if !prevWatched && newWatched {
+		return 1
+	}
+	if prevWatched && !newWatched {
+		return -1
+	}
+	return 0
+}
+
+// clampWatchedCountDelta computes LEAST(leafCount, GREATEST(0, current + delta))
+// matching pgApplyWatchedCountDeltaSQL's bounds clamping.
+func clampWatchedCountDelta(current, leafCount, delta int32) int32 {
+	next := current + delta
+	if next < 0 {
+		next = 0
+	}
+	if leafCount >= 0 && next > leafCount {
+		next = leafCount
+	}
+	return next
+}
+
+type containerDeltaState struct {
+	HasRow              bool
+	ContainerKind       string
+	WatchedCount        int32
+	LeafCount           int32
+	LastWatchedItemID   int64
+	LastWatchedGroupNum int32
+	LastWatchedItemNum  int32
+	LastWatchedAt       time.Time
+	HasLastWatchedAt    bool
+	ContainerUpdatedAt  time.Time
+}
+
+type itemDeltaEvent struct {
+	ItemID          int64
+	Delta           int32
+	ItemWatchedNow  bool
+	GroupNum        int32
+	ItemNum         int32
+	LastPlayedAt    time.Time
+	HasLastPlayedAt bool
+	ItemUpdatedAt   time.Time
+}
+
+func orderingTupleGreater(g1, i1 int32, id1 int64, g2, i2 int32, id2 int64) bool {
+	if g1 != g2 {
+		return g1 > g2
+	}
+	if i1 != i2 {
+		return i1 > i2
+	}
+	return id1 > id2
+}
+
+// isContainerDeltaSafe mirrors pgApplyWatchedCountDeltaSQL's delta_safe predicate
+// so callers and unit tests can verify exact O(1) eligibility vs NextUp fallback.
+func isContainerDeltaSafe(cs containerDeltaState, ev itemDeltaEvent) bool {
+	if ev.Delta != 1 && ev.Delta != -1 {
+		return false
+	}
+	if !cs.HasRow || cs.LeafCount <= 0 {
+		return false
+	}
+	if ev.ItemUpdatedAt.IsZero() {
+		return false
+	}
+	if !cs.ContainerUpdatedAt.IsZero() && !cs.ContainerUpdatedAt.Before(ev.ItemUpdatedAt) {
+		return false
+	}
+	if (ev.Delta > 0 && !ev.ItemWatchedNow) || (ev.Delta < 0 && ev.ItemWatchedNow) {
+		return false
+	}
+	if ev.Delta < 0 {
+		return cs.WatchedCount+ev.Delta > 0 && cs.LastWatchedItemID != ev.ItemID
+	}
+	// ev.Delta > 0: non-series containers (season/album) do not drive HomeNextUp.
+	if cs.ContainerKind != "series" {
+		return true
+	}
+	// Series container is delta-safe only when its existing last_watched_* NextUp
+	// anchor strictly outranks the newly watched episode (marking an older/already-passed
+	// episode watched without invalidating HomeNextUp).
+	if cs.LastWatchedItemID <= 0 || cs.LastWatchedItemID == ev.ItemID {
+		return false
+	}
+	if !ev.HasLastPlayedAt && cs.HasLastWatchedAt {
+		return true
+	}
+	if cs.HasLastWatchedAt && ev.HasLastPlayedAt && cs.LastWatchedAt.After(ev.LastPlayedAt) {
+		return true
+	}
+	sameTimestamp := (!cs.HasLastWatchedAt && !ev.HasLastPlayedAt) ||
+		(cs.HasLastWatchedAt && ev.HasLastPlayedAt && cs.LastWatchedAt.Equal(ev.LastPlayedAt))
+	if sameTimestamp {
+		return orderingTupleGreater(
+			cs.LastWatchedGroupNum, cs.LastWatchedItemNum, cs.LastWatchedItemID,
+			ev.GroupNum, ev.ItemNum, ev.ItemID,
+		)
+	}
+	return false
+}
+
+func (p *PGStore) applyWatchedCountDeltaTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	userID, itemID int64,
+	delta int32,
+	lastPlayedAt time.Time,
+) (applied bool, fallbackContainerIDs []int64, err error) {
+	if tx == nil || userID <= 0 || itemID <= 0 || (delta != 1 && delta != -1) {
+		return false, nil, nil
+	}
+	if _, err := tx.Exec(ctx, pgLockContainerRollupsSQL, userID, []int64{itemID}); err != nil {
+		return false, nil, err
+	}
+	var (
+		totalAncestors   int32
+		updatedAncestors int32
+	)
+	if err := tx.QueryRow(
+		ctx,
+		pgApplyWatchedCountDeltaSQL,
+		userID,
+		itemID,
+		delta,
+		nullableUTC(lastPlayedAt),
+	).Scan(&totalAncestors, &updatedAncestors, &fallbackContainerIDs); err != nil {
+		return false, nil, err
+	}
+	return len(fallbackContainerIDs) == 0, fallbackContainerIDs, nil
+}
+
+// ApplyWatchedCountDelta attempts an O(1) incremental watched_count update on
+// warm user_container_state ancestor rows for a single-item watched flip
+// (delta = +1 for false->true, -1 for true->false) on the maintenance pool.
+// When applied is false, fallbackContainerIDs lists any ancestor containers that
+// require exact RefreshContainerRollups / RefreshUserContainerStateByContainerIDsTx
+// recomputation (cold row, watched_count reaching 0, series NextUp anchor change,
+// or concurrent rollup race).
+func (p *PGStore) ApplyWatchedCountDelta(
+	ctx context.Context,
+	userID, itemID int64,
+	delta int32,
+	lastPlayedAt time.Time,
+) (applied bool, fallbackContainerIDs []int64, err error) {
+	if p == nil || p.maintenance == nil || userID <= 0 || itemID <= 0 || (delta != 1 && delta != -1) {
+		return false, nil, nil
+	}
+	tx, err := p.maintenance.Begin(ctx)
+	if err != nil {
+		return false, nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	applied, fallbackContainerIDs, err = p.applyWatchedCountDeltaTx(ctx, tx, userID, itemID, delta, lastPlayedAt)
+	if err != nil {
+		return false, nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, nil, err
+	}
+	return applied, fallbackContainerIDs, nil
+}
+
+func (p *PGStore) applyWatchedCountDeltaOrRefresh(
+	ctx context.Context,
+	userID, itemID int64,
+	delta int32,
+	lastPlayedAt time.Time,
+) error {
+	if p == nil || p.maintenance == nil || userID <= 0 || itemID <= 0 {
+		return nil
+	}
+	if delta != 1 && delta != -1 {
+		return p.RefreshContainerRollups(ctx, userID, []int64{itemID})
+	}
+	tx, err := p.maintenance.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	applied, fallbackIDs, err := p.applyWatchedCountDeltaTx(ctx, tx, userID, itemID, delta, lastPlayedAt)
+	if err != nil {
+		return err
+	}
+	if !applied && len(fallbackIDs) > 0 {
+		// All ancestor container locks for itemID are already held in canonical order
+		// within this transaction; recompute only the non-delta-safe containers.
+		if _, err := tx.Exec(ctx, pgRefreshContainerRollupsByIDsSQL, userID, fallbackIDs); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
+}
+
 // RefreshContainerRollups recomputes and upserts all ancestor container rollups
 // for (userID, itemIDs) on the maintenance pool.
 func (p *PGStore) RefreshContainerRollups(ctx context.Context, userID int64, itemIDs []int64) error {
@@ -901,7 +1343,7 @@ func (p *PGStore) StartAsyncRollups(ctx context.Context) {
 		p.rollupMu.Unlock()
 		return
 	}
-	ch := make(chan userItemKey, defaultRollupQueueSize)
+	ch := make(chan rollupTask, defaultRollupQueueSize)
 	stopCh := make(chan context.Context, 1)
 	doneCh := make(chan struct{})
 	p.rollupCh = ch
@@ -940,10 +1382,10 @@ func (p *PGStore) StopAsyncRollups(ctx context.Context) {
 	<-doneCh
 }
 
-func (p *PGStore) runAsyncRollupsLoop(ctx context.Context, ch chan userItemKey, stopCh chan context.Context, doneCh chan struct{}) {
+func (p *PGStore) runAsyncRollupsLoop(ctx context.Context, ch chan rollupTask, stopCh chan context.Context, doneCh chan struct{}) {
 	defer close(doneCh)
 
-	flush := func(flushCtx context.Context, pending map[int64][]int64) {
+	flush := func(flushCtx context.Context, pending map[int64][]rollupTask) {
 		if len(pending) == 0 {
 			return
 		}
@@ -953,16 +1395,25 @@ func (p *PGStore) runAsyncRollupsLoop(ctx context.Context, ch chan userItemKey, 
 		}
 		slices.Sort(uids)
 		for _, uid := range uids {
-			_ = p.RefreshContainerRollups(flushCtx, uid, pending[uid])
+			tasks := pending[uid]
+			if len(tasks) == 1 && (tasks[0].watchedDelta == 1 || tasks[0].watchedDelta == -1) {
+				_ = p.applyWatchedCountDeltaOrRefresh(flushCtx, uid, tasks[0].itemID, tasks[0].watchedDelta, tasks[0].lastPlayedAt)
+				continue
+			}
+			ids := make([]int64, len(tasks))
+			for i, t := range tasks {
+				ids[i] = t.itemID
+			}
+			_ = p.RefreshContainerRollups(flushCtx, uid, ids)
 		}
 	}
 
-	collectBurst := func(first userItemKey) map[int64][]int64 {
-		pending := map[int64][]int64{first.userID: {first.itemID}}
+	collectBurst := func(first rollupTask) map[int64][]rollupTask {
+		pending := map[int64][]rollupTask{first.userID: {first}}
 		for range 128 {
 			select {
 			case k := <-ch:
-				pending[k.userID] = append(pending[k.userID], k.itemID)
+				pending[k.userID] = append(pending[k.userID], k)
 			default:
 				return pending
 			}
@@ -971,11 +1422,11 @@ func (p *PGStore) runAsyncRollupsLoop(ctx context.Context, ch chan userItemKey, 
 	}
 
 	drainAll := func(flushCtx context.Context) {
-		pending := make(map[int64][]int64)
+		pending := make(map[int64][]rollupTask)
 		for {
 			select {
 			case k := <-ch:
-				pending[k.userID] = append(pending[k.userID], k.itemID)
+				pending[k.userID] = append(pending[k.userID], k)
 			default:
 				flush(flushCtx, pending)
 				return
@@ -1024,7 +1475,7 @@ func (p *PGStore) scheduleContainerRollup(ctx context.Context, userID int64, ite
 				continue
 			}
 			select {
-			case p.rollupCh <- userItemKey{userID: userID, itemID: id}:
+			case p.rollupCh <- rollupTask{userID: userID, itemID: id}:
 			default:
 				enqueuedAll = false
 			}
@@ -1037,6 +1488,29 @@ func (p *PGStore) scheduleContainerRollup(ctx context.Context, userID int64, ite
 		p.rollupMu.RUnlock()
 	}
 	_ = p.RefreshContainerRollups(ctx, userID, itemIDs)
+}
+
+func (p *PGStore) scheduleContainerRollupDelta(ctx context.Context, userID, itemID int64, delta int32, lastPlayedAt time.Time) {
+	if p == nil || userID <= 0 || itemID <= 0 {
+		return
+	}
+	task := rollupTask{
+		userID:       userID,
+		itemID:       itemID,
+		watchedDelta: delta,
+		lastPlayedAt: lastPlayedAt,
+	}
+	p.rollupMu.RLock()
+	if p.rollupRunning.Load() && p.rollupCh != nil {
+		select {
+		case p.rollupCh <- task:
+			p.rollupMu.RUnlock()
+			return
+		default:
+		}
+	}
+	p.rollupMu.RUnlock()
+	_ = p.applyWatchedCountDeltaOrRefresh(ctx, userID, itemID, delta, lastPlayedAt)
 }
 
 // StartTelemetry launches the background micro-batcher for playback_events.
@@ -1293,12 +1767,15 @@ func (p *PGStore) SetWatchedState(ctx context.Context, userID, itemID int64, wat
 		eventKind = "watched"
 	}
 
-	st, err := scanItemState(p.pool.QueryRow(ctx, sqlStmt, userID, itemID, nullableUTC(updatedAt)))
+	st, prevWatched, lpExact, err := scanWatchedItemState(p.pool.QueryRow(ctx, sqlStmt, userID, itemID, nullableUTC(updatedAt)))
 	if err != nil {
 		return ItemState{}, err
 	}
 	st.EventUnixMS = eventUnixMS(updatedAt)
-	p.scheduleContainerRollup(ctx, userID, []int64{itemID})
+	delta := watchedFlipDelta(prevWatched, st.Watched)
+	if delta != 0 || st.Watched {
+		p.scheduleContainerRollupDelta(ctx, userID, itemID, delta, lpExact)
+	}
 
 	_ = p.RecordPlaybackEvent(ctx, PlaybackEvent{
 		UserID:     userID,
@@ -1345,12 +1822,14 @@ func (p *PGStore) CommitPlaybackStop(ctx context.Context, req StopPlaybackReques
 
 	tsArg := nullableUTC(now)
 	var (
-		st        ItemState
-		duplicate bool
-		err       error
+		st          ItemState
+		duplicate   bool
+		prevWatched bool
+		lpExact     time.Time
+		err         error
 	)
 	if completed {
-		st, duplicate, err = scanStopItemState(p.pool.QueryRow(ctx, pgRecordStoppedCompletedSQL, req.UserID, req.ItemID, tsArg, req.PlaybackID, string(req.Reason)))
+		st, duplicate, prevWatched, lpExact, err = scanStopCompletedItemState(p.pool.QueryRow(ctx, pgRecordStoppedCompletedSQL, req.UserID, req.ItemID, tsArg, req.PlaybackID, string(req.Reason)))
 	} else {
 		st, duplicate, err = scanStopItemState(p.pool.QueryRow(ctx, pgRecordStoppedProgressSQL, req.UserID, req.ItemID, pos, tsArg, req.PlaybackID, string(req.Reason)))
 	}
@@ -1363,7 +1842,8 @@ func (p *PGStore) CommitPlaybackStop(ctx context.Context, req StopPlaybackReques
 		return st, true, nil
 	}
 	if completed {
-		p.scheduleContainerRollup(ctx, req.UserID, []int64{req.ItemID})
+		delta := watchedFlipDelta(prevWatched, st.Watched)
+		p.scheduleContainerRollupDelta(ctx, req.UserID, req.ItemID, delta, lpExact)
 	}
 
 	_ = p.RecordPlaybackEvent(ctx, PlaybackEvent{
