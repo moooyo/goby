@@ -4,6 +4,8 @@ import (
 	"errors"
 	"slices"
 	"time"
+
+	"github.com/moooyo/goby/internal/core/catalog"
 )
 
 // Sentinel errors returned by identity services and repositories.
@@ -13,6 +15,7 @@ var (
 	ErrNotFound     = errors.New("identity: not found")
 	ErrConflict     = errors.New("identity: conflict")
 	ErrDisabled     = errors.New("identity: user disabled")
+	ErrRateLimited  = errors.New("identity: rate limited")
 )
 
 // Role defines the normalized RBAC role for a user.
@@ -79,6 +82,24 @@ type UserAuthState struct {
 // IsAdmin reports whether the user holds the admin role.
 func (u User) IsAdmin() bool {
 	return u.Role == RoleAdmin
+}
+
+// CatalogAccess derives the protocol-neutral catalog.UserAccess scope for u.
+func (u User) CatalogAccess() catalog.UserAccess {
+	access := catalog.UserAccess{
+		UserID:            u.ID,
+		AllLibraries:      u.IsAdmin(),
+		MaxParentalRating: u.MaxParentalRating,
+		BlockedTags:       u.BlockedTags,
+	}
+	if !access.AllLibraries {
+		allowed := make(map[int64]struct{}, len(u.AllowedLibraries))
+		for _, id := range u.AllowedLibraries {
+			allowed[id] = struct{}{}
+		}
+		access.AllowedLibraries = allowed
+	}
+	return access
 }
 
 // CanAccessLibrary reports whether the user is permitted to access libraryID.

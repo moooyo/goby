@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"os"
 	"strings"
 	"time"
 
@@ -35,16 +34,13 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 		return nil, err
 	}
 
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: parseSlogLevel(cfg.LogLevel)}))
+	logger := slog.Default()
 
+	var preLC lifecycleGroup
 	ok := false
-	var cleanups []func()
-	addCleanup := func(fn func()) { cleanups = append(cleanups, fn) }
 	defer func() {
 		if !ok {
-			for i := len(cleanups) - 1; i >= 0; i-- {
-				cleanups[i]()
-			}
+			_ = preLC.Close(context.Background())
 		}
 	}()
 
@@ -52,7 +48,7 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 	if err != nil {
 		return nil, fmt.Errorf("goby-next: open postgres pools: %w", err)
 	}
-	addCleanup(pools.Close)
+	preLC.AddCloser("pg_pools", func(context.Context) error { pools.Close(); return nil })
 
 	if err := pg.Migrate(ctx, pools.Background); err != nil {
 		return nil, fmt.Errorf("goby-next: migrate postgres schema: %w", err)
@@ -65,18 +61,9 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 		return nil, fmt.Errorf("goby-next: %w", err)
 	}
 
-	storageReg := storage.NewBackendRegistry(storage.RegistryConfig{
-		MediaRoot: cfg.MediaRoot,
-		S3Defaults: storage.S3Config{
-			Endpoint:        cfg.S3Endpoint,
-			Region:          cfg.S3Region,
-			AccessKeyID:     cfg.S3AccessKey,
-			SecretAccessKey: cfg.S3SecretKey,
-			SessionToken:    cfg.S3SessionToken,
-			UsePathStyle:    cfg.S3PathStyle,
-		},
-	})
-	addCleanup(storageReg.Close)
+	storageReg := storage.NewBackendRegistry(cfg.storageRegistryConfig())
+	preLC.AddCloser("storage_registry", func(context.Context) error { storageReg.Close(); return nil })
+
 	assetResolver := media.NewPGAssetResolver(pools.Foreground, storageReg)
 	libAdmin := adminapi.NewLibraryAdmin(catalog.NewPGRepository(pools.Foreground), nil, cfg.MediaRoot)
 	setupLock := newLocalSetupLock()
@@ -100,8 +87,6 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 			return media.ResolveLibraryTarget(resolveCtx, pools.Background, storageReg, libraryID)
 		},
 		ExternalSubtitleStore: media.NewPGExternalSubtitleStore(pools.Background),
-		AssetLibraryResolver:  assetResolver.ResolveAssetLibraryID,
-		AssetItemResolver:     assetResolver.ResolveAssetItemID,
 		LibraryAdmin:          libAdmin,
 		SetupLock:             setupLock,
 	}
@@ -110,8 +95,10 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 	if err != nil {
 		return nil, err
 	}
-	node.ownsPools = true
-	node.ownedStorage = storageReg
+	// Transfer ownership of storageReg and pools to node's LIFO lifecycleGroup
+	// so storage closes before PG pools and both close after all services drain.
+	node.lifecycle.PrependCloser("storage_registry", func(context.Context) error { storageReg.Close(); return nil })
+	node.lifecycle.PrependCloser("pg_pools", func(context.Context) error { pools.Close(); return nil })
 	if node.ticketSigner != nil {
 		node.ticketSigner.SetRequireAuthGen(true)
 	}
@@ -124,52 +111,49 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 }
 
 // Start warms caches, launches background loops (playstate flush, job runner,
-// protocol adapters), and binds HTTP servers when ListenAddr is set.
+// protocol adapters), and binds the HTTP server when ListenAddr is set. On partial
+// failure, already-started components are rolled back in strict LIFO order.
 func (n *Node) Start(ctx context.Context) error {
-	n.mu.Lock()
-	if n.closed {
-		n.mu.Unlock()
-		return errors.New("goby-next: node already closed")
-	}
-	if n.started {
-		n.mu.Unlock()
+	return n.lifecycle.Start(ctx)
+}
+
+// Close gracefully shuts down HTTP listeners, flushes dirty playstate, stops
+// background workers, closes media/font/scheduler/search/helper runtimes, and
+// releases owned storage and PostgreSQL pools in strict LIFO order.
+func (n *Node) Close(ctx context.Context) error {
+	return n.lifecycle.Close(ctx)
+}
+
+func (n *Node) startPrimaryListener(_ context.Context) error {
+	addr := strings.TrimSpace(n.cfg.ListenAddr)
+	if addr == "" {
 		return nil
 	}
-	n.started = true
+	ln, srv, err := n.startHTTPListener("primary", addr, n.primaryHandler, "enable_emby", n.cfg.EnableEmby)
+	if err != nil {
+		return err
+	}
+	n.mu.Lock()
+	n.primaryLn, n.primarySrv = ln, srv
+	n.mu.Unlock()
+	return nil
+}
+
+func (n *Node) stopPrimaryListener(ctx context.Context) error {
+	n.mu.Lock()
+	primarySrv := n.primarySrv
+	n.primarySrv = nil
 	n.mu.Unlock()
 
-	if err := n.identity.WarmRevocations(ctx); err != nil {
-		return fmt.Errorf("goby-next: warm revocations: %w", err)
-	}
-	n.identity.StartPruneLoop(ctx, 0)
-	if err := n.catalog.RefreshAll(ctx); err != nil {
-		return fmt.Errorf("goby-next: initial catalog refresh: %w", err)
-	}
-
-	if n.embyAdapter != nil {
-		if err := n.embyAdapter.Start(ctx); err != nil {
-			return fmt.Errorf("goby-next: start emby adapter: %w", err)
+	var err error
+	if primarySrv != nil {
+		if sErr := primarySrv.Shutdown(ctx); sErr != nil {
+			_ = primarySrv.Close()
+			err = sErr
 		}
 	}
-
-	n.helperRuntime.Start(ctx)
-	n.searchRuntime.Start(ctx)
-	n.playstate.Start(ctx)
-	n.jobsRunner.Start(ctx)
-	n.startPeriodicJobs(ctx)
-
-	if addr := strings.TrimSpace(n.cfg.ListenAddr); addr != "" {
-		ln, srv, err := n.startHTTPListener("primary", addr, n.primaryHandler, "enable_emby", n.cfg.EnableEmby)
-		if err != nil {
-			_ = n.Close(context.Background())
-			return err
-		}
-		n.mu.Lock()
-		n.primaryLn, n.primarySrv = ln, srv
-		n.mu.Unlock()
-	}
-
-	return nil
+	n.srvWG.Wait()
+	return err
 }
 
 func (n *Node) startHTTPListener(label, addr string, handler http.Handler, extraAttrs ...any) (net.Listener, *http.Server, error) {
@@ -193,85 +177,4 @@ func (n *Node) startHTTPListener(label, addr string, handler http.Handler, extra
 		}
 	}()
 	return ln, srv, nil
-}
-
-// Close gracefully shuts down HTTP listeners, jobs runner, playstate flusher,
-// compute scheduler, protocol adapters, event subscriptions, and owned pools.
-func (n *Node) Close(ctx context.Context) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-
-	n.mu.Lock()
-	if n.closed {
-		n.mu.Unlock()
-		return nil
-	}
-	n.closed = true
-	primarySrv := n.primarySrv
-	started := n.started
-	n.mu.Unlock()
-
-	var errs []error
-	addErr := func(err error) {
-		if err != nil {
-			errs = append(errs, err)
-		}
-	}
-	if primarySrv != nil {
-		if err := primarySrv.Shutdown(ctx); err != nil {
-			_ = primarySrv.Close()
-			errs = append(errs, err)
-		}
-	}
-	n.srvWG.Wait()
-
-	if started {
-		// Synchronously flush dirty in-memory playstate rows to PostgreSQL
-		// immediately after HTTP listeners drain, before stopping jobs/pools.
-		n.playstate.Stop()
-		n.stopPeriodicJobs()
-		n.jobsRunner.Stop()
-	} else if n.playstate != nil {
-		_ = n.playstate.Flush(ctx)
-	}
-	if n.scheduler != nil {
-		addErr(n.scheduler.Close())
-	}
-	addErr(n.mediaPlane.Close())
-	addErr(n.segStack.Close(ctx))
-	addErr(n.searchRuntime.Close(ctx))
-	addErr(n.helperRuntime.Close(ctx))
-	if n.codecProvider != nil {
-		n.codecProvider.Close()
-	}
-	if n.apiV1 != nil {
-		addErr(n.apiV1.Close())
-	}
-	if n.embyAdapter != nil {
-		addErr(n.embyAdapter.Close())
-	}
-	if n.identity != nil {
-		addErr(n.identity.Close())
-	}
-	if n.ownedStorage != nil {
-		n.ownedStorage.Close()
-	}
-	if n.ownsPools && n.pools != nil {
-		n.pools.Close()
-	}
-	return errors.Join(errs...)
-}
-
-func (n *Node) startPeriodicJobs(_ context.Context) {}
-
-func (n *Node) stopPeriodicJobs() {
-	n.mu.Lock()
-	cancel := n.bgCancel
-	n.bgCancel = nil
-	n.mu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-	n.bgWG.Wait()
 }

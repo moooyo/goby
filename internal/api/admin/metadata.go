@@ -11,8 +11,21 @@ import (
 
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
+	"github.com/moooyo/goby/internal/core/metadata"
 	"github.com/moooyo/goby/internal/kernel/metacodec"
 )
+
+func toMetadataDocument(stored metadata.StoredMetadata) MetadataDocument {
+	locks := stored.LockedFields
+	if locks == nil {
+		locks = []string{}
+	}
+	return MetadataDocument{
+		ItemID:       stored.ItemID,
+		Metadata:     stored.Canonical,
+		LockedFields: locks,
+	}
+}
 
 // UpdateMetadataRequest is the payload for PUT /admin/v1/items/{itemId}/metadata.
 type UpdateMetadataRequest struct {
@@ -48,7 +61,7 @@ func (h *Handler) handleListMetadataProviders(w http.ResponseWriter, r *http.Req
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "metadata service unavailable")
 		return
 	}
-	providers := h.metadata.ListMetadataProviders(r.Context())
+	providers := h.metadata.ProviderNames()
 	if providers == nil {
 		providers = []string{}
 	}
@@ -82,7 +95,7 @@ func (h *Handler) handleSearchMetadata(w http.ResponseWriter, r *http.Request, _
 	provider := strings.TrimSpace(r.URL.Query().Get("provider"))
 	language := strings.TrimSpace(r.URL.Query().Get("language"))
 
-	candidates, err := h.metadata.SearchMetadata(r.Context(), provider, MetadataSearchRequest{
+	candidates, err := h.metadata.SearchProviders(r.Context(), provider, MetadataSearchRequest{
 		Query:    q,
 		Kind:     kind,
 		Year:     year,
@@ -124,16 +137,20 @@ func (h *Handler) handleScrapeMetadata(w http.ResponseWriter, r *http.Request, p
 		h.audit(w, r, principal, "metadata.scrape", target, http.StatusBadRequest)
 		return
 	}
-	doc, err := h.metadata.ScrapeMetadata(r.Context(), itemID, provider, externalID, req.UnlockAll)
+	canon, locks, err := h.metadata.ReidentifyItem(r.Context(), itemID, provider, externalID, req.UnlockAll)
 	if err != nil {
 		status := writeMetadataError(w, err)
 		h.audit(w, r, principal, "metadata.scrape", target, status)
 		return
 	}
-	if doc.LockedFields == nil {
-		doc.LockedFields = []string{}
+	if locks == nil {
+		locks = []string{}
 	}
-	writeJSON(w, http.StatusOK, doc)
+	writeJSON(w, http.StatusOK, MetadataDocument{
+		ItemID:       itemID,
+		Metadata:     canon,
+		LockedFields: locks,
+	})
 	h.audit(w, r, principal, "metadata.scrape", target, http.StatusOK)
 }
 
@@ -167,16 +184,21 @@ func (h *Handler) handleUnlockMetadataFields(w http.ResponseWriter, r *http.Requ
 		h.audit(w, r, principal, "metadata.unlock", target, http.StatusBadRequest)
 		return
 	}
-	doc, err := h.metadata.UnlockMetadataFields(r.Context(), itemID, cleanFields, req.UnlockAll)
+	var (
+		stored metadata.StoredMetadata
+		err    error
+	)
+	if req.UnlockAll {
+		stored, err = h.metadata.UnlockAllFields(r.Context(), itemID)
+	} else {
+		stored, err = h.metadata.UnlockFields(r.Context(), itemID, cleanFields)
+	}
 	if err != nil {
 		status := writeMetadataError(w, err)
 		h.audit(w, r, principal, "metadata.unlock", target, status)
 		return
 	}
-	if doc.LockedFields == nil {
-		doc.LockedFields = []string{}
-	}
-	writeJSON(w, http.StatusOK, doc)
+	writeJSON(w, http.StatusOK, toMetadataDocument(stored))
 	h.audit(w, r, principal, "metadata.unlock", target, http.StatusOK)
 }
 
@@ -190,15 +212,12 @@ func (h *Handler) handleGetMetadata(w http.ResponseWriter, r *http.Request, _ id
 		writeError(w, http.StatusBadRequest, "invalid_request", "invalid itemId")
 		return
 	}
-	doc, err := h.metadata.GetMetadata(r.Context(), itemID)
+	stored, err := h.metadata.Get(r.Context(), itemID)
 	if err != nil {
 		writeMetadataError(w, err)
 		return
 	}
-	if doc.LockedFields == nil {
-		doc.LockedFields = []string{}
-	}
-	writeJSON(w, http.StatusOK, doc)
+	writeJSON(w, http.StatusOK, toMetadataDocument(stored))
 }
 
 func (h *Handler) handleUpdateMetadata(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
@@ -231,16 +250,13 @@ func (h *Handler) handleUpdateMetadata(w http.ResponseWriter, r *http.Request, p
 		h.audit(w, r, principal, "metadata.update", target, status)
 		return
 	}
-	doc, err := h.metadata.UpdateMetadata(r.Context(), itemID, req.Metadata, req.LockFields)
+	stored, err := h.metadata.UpdateManual(r.Context(), itemID, req.Metadata, req.LockFields)
 	if err != nil {
 		status := writeMetadataError(w, err)
 		h.audit(w, r, principal, "metadata.update", target, status)
 		return
 	}
-	if doc.LockedFields == nil {
-		doc.LockedFields = []string{}
-	}
-	writeJSON(w, http.StatusOK, doc)
+	writeJSON(w, http.StatusOK, toMetadataDocument(stored))
 	h.audit(w, r, principal, "metadata.update", target, http.StatusOK)
 }
 
@@ -262,16 +278,13 @@ func (h *Handler) handleImportMetadata(w http.ResponseWriter, r *http.Request, p
 	if r.Body != nil {
 		body = io.LimitReader(r.Body, maxImportBodyBytes)
 	}
-	doc, err := h.metadata.ImportMetadata(r.Context(), itemID, format, body)
+	stored, err := h.metadata.ImportReader(r.Context(), itemID, format, body)
 	if err != nil {
 		status := writeMetadataError(w, err)
 		h.audit(w, r, principal, "metadata.import", target, status)
 		return
 	}
-	if doc.LockedFields == nil {
-		doc.LockedFields = []string{}
-	}
-	writeJSON(w, http.StatusOK, doc)
+	writeJSON(w, http.StatusOK, toMetadataDocument(stored))
 	h.audit(w, r, principal, "metadata.import", target, http.StatusOK)
 }
 
@@ -302,16 +315,13 @@ func (h *Handler) handleUploadItemArtwork(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	doc, err := h.metadata.UploadItemArtwork(r.Context(), itemID, slot, data)
+	stored, err := h.metadata.UploadArtwork(r.Context(), itemID, slot, data)
 	if err != nil {
 		errStatus := writeMetadataError(w, err)
 		h.audit(w, r, principal, "metadata.artwork_upload", target, errStatus)
 		return
 	}
-	if doc.LockedFields == nil {
-		doc.LockedFields = []string{}
-	}
-	writeJSON(w, http.StatusOK, doc)
+	writeJSON(w, http.StatusOK, toMetadataDocument(stored))
 	h.audit(w, r, principal, "metadata.artwork_upload", target, http.StatusOK)
 }
 
@@ -335,16 +345,13 @@ func (h *Handler) handleDeleteItemArtwork(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	doc, err := h.metadata.DeleteItemArtwork(r.Context(), itemID, slot)
+	stored, err := h.metadata.DeleteArtwork(r.Context(), itemID, slot)
 	if err != nil {
 		errStatus := writeMetadataError(w, err)
 		h.audit(w, r, principal, "metadata.artwork_delete", target, errStatus)
 		return
 	}
-	if doc.LockedFields == nil {
-		doc.LockedFields = []string{}
-	}
-	writeJSON(w, http.StatusOK, doc)
+	writeJSON(w, http.StatusOK, toMetadataDocument(stored))
 	h.audit(w, r, principal, "metadata.artwork_delete", target, http.StatusOK)
 }
 

@@ -1,6 +1,6 @@
 //go:build ignore
 
-// Zero-dependency OpenAPI 3.1 -> TypeScript SDK generator.
+// Code-first Go Registry -> OpenAPI 3.1.0 JSON + TypeScript SDK generator.
 // Run from anywhere inside the repository:
 //
 //	go run ./scripts/gen-openapi-ts.go
@@ -21,31 +21,40 @@ func main() {
 		os.Exit(1)
 	}
 
-	for _, target := range archlint.DefaultOpenAPITargets() {
-		specPath := filepath.Join(root, filepath.FromSlash(target.SpecRelPath))
-		raw, err := os.ReadFile(specPath)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "gen-openapi-ts: read %s: %v\n", target.SpecRelPath, err)
+	for _, target := range archlint.DefaultContractTargets() {
+		reg := target.Registry()
+		if err := reg.Validate(); err != nil {
+			fmt.Fprintf(os.Stderr, "gen-openapi-ts: validate %s: %v\n", target.Name, err)
 			os.Exit(1)
 		}
 
-		out, err := archlint.GenerateTypeScriptFromOpenAPI(target.SpecRelPath, raw, target.Prefix)
+		openAPIBytes, err := reg.EmitOpenAPIJSON()
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "gen-openapi-ts: generate %s: %v\n", target.OutRelPath, err)
+			fmt.Fprintf(os.Stderr, "gen-openapi-ts: emit %s: %v\n", target.OpenAPIRelPath, err)
 			os.Exit(1)
 		}
+		writeGenerated(root, target.OpenAPIRelPath, openAPIBytes)
 
-		outPath := filepath.Join(root, filepath.FromSlash(target.OutRelPath))
-		if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
-			fmt.Fprintf(os.Stderr, "gen-openapi-ts: mkdir %s: %v\n", filepath.Dir(target.OutRelPath), err)
+		tsBytes, err := reg.EmitTypeScriptSDK(target.Prefix, target.OpenAPIRelPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "gen-openapi-ts: emit %s: %v\n", target.TSRelPath, err)
 			os.Exit(1)
 		}
-		if err := os.WriteFile(outPath, out, 0o644); err != nil {
-			fmt.Fprintf(os.Stderr, "gen-openapi-ts: write %s: %v\n", target.OutRelPath, err)
-			os.Exit(1)
-		}
-		fmt.Printf("generated %s (%d bytes)\n", target.OutRelPath, len(out))
+		writeGenerated(root, target.TSRelPath, tsBytes)
 	}
+}
+
+func writeGenerated(root, relPath string, data []byte) {
+	outPath := filepath.Join(root, filepath.FromSlash(relPath))
+	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
+		fmt.Fprintf(os.Stderr, "gen-openapi-ts: mkdir %s: %v\n", filepath.Dir(relPath), err)
+		os.Exit(1)
+	}
+	if err := os.WriteFile(outPath, data, 0o644); err != nil {
+		fmt.Fprintf(os.Stderr, "gen-openapi-ts: write %s: %v\n", relPath, err)
+		os.Exit(1)
+	}
+	fmt.Printf("generated %s (%d bytes)\n", relPath, len(data))
 }
 
 func findRepoRoot() (string, error) {

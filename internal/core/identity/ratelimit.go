@@ -1,6 +1,8 @@
 package identity
 
 import (
+	"context"
+	"errors"
 	"net"
 	"net/http"
 	"net/netip"
@@ -404,6 +406,36 @@ func (l *LoginRateLimiter) allocateSlotLocked(sh *rlShard, nowNS int64) int {
 	}
 	sh.head = (chosen + 1) % n
 	return chosen
+}
+
+// AuthenticateWithRateLimit enforces failed-login rate limiting around svc.Authenticate
+// for both native /api/v1 and compatibility protocol adapters. When rate-limited,
+// it returns ErrRateLimited alongside the retry-after duration.
+func (l *LoginRateLimiter) AuthenticateWithRateLimit(
+	ctx context.Context,
+	svc *Service,
+	r *http.Request,
+	username, password, clientName, deviceID, protocol string,
+	ttl time.Duration,
+) (rawToken string, principal Principal, retryAfter time.Duration, err error) {
+	var clientIP string
+	if l != nil {
+		clientIP = l.ClientIP(r)
+		if ok, ra := l.Allow(clientIP, username); !ok {
+			return "", Principal{}, ra, ErrRateLimited
+		}
+	}
+	rawToken, principal, err = svc.Authenticate(ctx, username, password, clientName, deviceID, protocol, ttl)
+	if err != nil {
+		if l != nil && (errors.Is(err, ErrUnauthorized) || errors.Is(err, ErrDisabled)) {
+			l.RecordFailure(clientIP, username)
+		}
+		return "", Principal{}, 0, err
+	}
+	if l != nil {
+		l.RecordSuccess(clientIP, username)
+	}
+	return rawToken, principal, 0, nil
 }
 
 func pruneTimestamps(ts []int64, cutoff int64) []int64 {

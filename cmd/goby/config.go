@@ -9,10 +9,12 @@ import (
 	"strings"
 	"time"
 
+	adminapi "github.com/moooyo/goby/internal/api/admin"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/metadata"
 	"github.com/moooyo/goby/internal/kernel/hwspec"
 	"github.com/moooyo/goby/internal/platform/pg"
+	"github.com/moooyo/goby/internal/platform/storage"
 )
 
 const (
@@ -26,58 +28,74 @@ const (
 )
 
 // Config holds runtime settings for the single-instance goby server.
+// Top-level fields stay flat-literal-compatible for callers and tests while
+// grouped accessors (pgConfig, storageConfig, metadataRegistryConfig, etc.)
+// expose cohesive sub-configurations.
 type Config struct {
-	NodeID                 string
-	ListenAddr             string
-	LogLevel               string
-	MetricsToken           string
-	WebhookToken           string
-	EnableEmby             bool
-	ServeUI                bool
-	UIDir                  string
-	AutoSecrets            bool
-	SecretsFile            string
-	DatabaseURL            string
-	PGForegroundConns      int32
-	PGBackgroundConns      int32
-	PGSimpleProtocol       bool
-	TicketSecret           string
-	TicketPreviousSecret   string
-	MediaRoot              string
-	FontDir                string
-	BlobDir                string
-	SegCacheMaxMB          int
-	OriginInFlightMB       int32
-	OriginRequests         int
-	RemuxInFlightMB        int32
-	MaxDownloadsPerUser    int
-	MaxBandwidthMBps       int
-	RetentionDays          int
-	SegCacheSpillDir       string
-	SearchBin              string
-	SearchIndexDir         string
-	HWBackend              string
-	HWDevice               string
-	HelperBin              string
-	HelperArgs             []string
-	WarmPoolSize           int
-	MaxPoolSlots           int
-	QueueTimeout           time.Duration
-	MaxJobsPerHelper       int
-	GPUCacheDir            string
-	TranscodeGridMS        int64
-	S3Endpoint             string
-	S3Region               string
-	S3AccessKey            string
-	S3SecretKey            string
-	S3SessionToken         string
-	S3PathStyle            bool
-	TMDBAPIKey             string
-	TMDBLanguage           string
-	TMDBBaseURL            string
-	TMDBImageBaseURL       string
-	MetadataProviders      string
-	TrustedProxies         []string
+	// Server & Edge
+	NodeID         string
+	ListenAddr     string
+	LogLevel       string
+	EnableEmby     bool
+	ServeUI        bool
+	UIDir          string
+	TrustedProxies []string
+
+	// Security & Tokens
+	MetricsToken         string
+	WebhookToken         string
+	AutoSecrets          bool
+	SecretsFile          string
+	TicketSecret         string
+	TicketPreviousSecret string
+
+	// PostgreSQL
+	DatabaseURL       string
+	PGForegroundConns int32
+	PGBackgroundConns int32
+	PGSimpleProtocol  bool
+
+	// Storage & Media Delivery
+	MediaRoot           string
+	FontDir             string
+	BlobDir             string
+	SegCacheMaxMB       int
+	SegCacheSpillDir    string
+	OriginInFlightMB    int32
+	OriginRequests      int
+	RemuxInFlightMB     int32
+	MaxDownloadsPerUser int
+	MaxBandwidthMBps    int
+	RetentionDays       int
+	S3Endpoint          string
+	S3Region            string
+	S3AccessKey         string
+	S3SecretKey         string
+	S3SessionToken      string
+	S3PathStyle         bool
+
+	// Search & Compute
+	SearchBin        string
+	SearchIndexDir   string
+	HWBackend        string
+	HWDevice         string
+	HelperBin        string
+	HelperArgs       []string
+	WarmPoolSize     int
+	MaxPoolSlots     int
+	QueueTimeout     time.Duration
+	MaxJobsPerHelper int
+	GPUCacheDir      string
+	TranscodeGridMS  int64
+
+	// Metadata Providers
+	TMDBAPIKey        string
+	TMDBLanguage      string
+	TMDBBaseURL       string
+	TMDBImageBaseURL  string
+	MetadataProviders string
+
+	// First-Run Env Bootstrap
 	BootstrapAdminUser     string
 	BootstrapAdminPassword string
 	BootstrapLibraryName   string
@@ -174,12 +192,12 @@ func (p *envParser) durationMaxSec(key string, maxSec int) time.Duration {
 	return d
 }
 
-// LoadConfigFromEnv reads goby-next configuration from process environment variables.
+// LoadConfigFromEnv reads goby configuration from process environment variables.
 func LoadConfigFromEnv() (Config, error) {
 	return LoadConfig(os.Getenv)
 }
 
-// LoadConfig reads goby-next configuration using the provided environment lookup function.
+// LoadConfig reads goby configuration using the provided environment lookup function.
 func LoadConfig(getenv func(string) string) (Config, error) {
 	if getenv == nil {
 		getenv = os.Getenv
@@ -191,8 +209,6 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		nodeID = "goby-" + strings.TrimSpace(host)
 	}
 
-	databaseURL := p.str("GOBY_DATABASE_URL", "")
-
 	var trustedProxies []string
 	if raw := p.str("GOBY_TRUSTED_PROXIES", ""); p.err == nil && raw != "" {
 		parsed, err := identity.ParseTrustedProxies(raw)
@@ -203,56 +219,69 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	}
 
 	cfg := Config{
-		NodeID:                 nodeID,
-		ListenAddr:             p.str("GOBY_LISTEN", defaultListenAddr),
-		LogLevel:               p.lower("GOBY_LOG_LEVEL", defaultLogLevel),
-		MetricsToken:           p.str("GOBY_METRICS_TOKEN", ""),
-		WebhookToken:           p.str("GOBY_WEBHOOK_TOKEN", ""),
-		EnableEmby:             p.boolVal("GOBY_ENABLE_EMBY", true),
-		ServeUI:                p.boolVal("GOBY_SERVE_UI", true),
-		UIDir:                  p.str("GOBY_UI_DIR", ""),
-		AutoSecrets:            p.boolVal("GOBY_AUTO_SECRETS", false),
-		SecretsFile:            p.str("GOBY_SECRETS_FILE", ""),
-		DatabaseURL:            databaseURL,
-		PGForegroundConns:      p.posInt32("GOBY_PG_FG_CONNS", pg.DefaultForegroundConns),
-		PGBackgroundConns:      p.posInt32("GOBY_PG_BG_CONNS", pg.DefaultBackgroundConns),
-		PGSimpleProtocol:       p.boolVal("GOBY_PG_SIMPLE_PROTOCOL", false),
-		TicketSecret:           getenv("GOBY_TICKET_SECRET"),
-		TicketPreviousSecret:   getenv("GOBY_TICKET_PREVIOUS_SECRET"),
-		MediaRoot:              p.str("GOBY_MEDIA_ROOT", ""),
-		FontDir:                p.str("GOBY_FONT_DIR", ""),
-		BlobDir:                p.str("GOBY_BLOB_DIR", ""),
-		OriginInFlightMB:       p.posInt32("GOBY_ORIGIN_INFLIGHT_MB", 0),
-		OriginRequests:         p.posInt("GOBY_ORIGIN_REQUESTS", 0),
-		RemuxInFlightMB:        p.posInt32("GOBY_REMUX_INFLIGHT_MB", 0),
-		MaxDownloadsPerUser:    p.intRange("GOBY_MAX_DOWNLOADS_PER_USER", 4, 1, 32),
-		MaxBandwidthMBps:       p.intRange("GOBY_MAX_BANDWIDTH_MBPS_PER_USER", 0, 0, 10000),
-		RetentionDays:          p.intRange("GOBY_RETENTION_DAYS", 90, 1, 3650),
-		SegCacheMaxMB:          p.posInt("GOBY_SEGCACHE_MAX_MB", defaultSegCacheMaxMB),
-		SegCacheSpillDir:       p.str("GOBY_SEGCACHE_SPILL_DIR", ""),
-		SearchBin:              p.str("GOBY_SEARCH_BIN", ""),
-		SearchIndexDir:         p.str("GOBY_SEARCH_INDEX_DIR", ""),
-		HWBackend:              p.lower("GOBY_HW_BACKEND", ""),
-		HWDevice:               p.str("GOBY_HW_DEVICE", ""),
-		HelperBin:              p.str("GOBY_MEDIA_WORKER_BIN", ""),
-		WarmPoolSize:           p.posInt("GOBY_WARM_POOL_SIZE", 0),
-		MaxPoolSlots:           p.intRange("GOBY_MAX_POOL_SLOTS", 0, 1, 4096),
-		QueueTimeout:           p.durationMaxSec("GOBY_QUEUE_TIMEOUT", 60),
-		MaxJobsPerHelper:       p.posInt("GOBY_MAX_JOBS_PER_HELPER", 0),
-		GPUCacheDir:            p.str("GOBY_GPU_CACHE_DIR", ""),
-		TranscodeGridMS:        p.posInt64("GOBY_TRANSCODE_GRID_MS", defaultTranscodeGridMS),
-		S3Endpoint:             p.str("GOBY_S3_ENDPOINT", ""),
-		S3Region:               p.str("GOBY_S3_REGION", ""),
-		S3AccessKey:            p.str("GOBY_S3_ACCESS_KEY", ""),
-		S3SecretKey:            getenv("GOBY_S3_SECRET_KEY"),
-		S3SessionToken:         getenv("GOBY_S3_SESSION_TOKEN"),
-		S3PathStyle:            p.boolVal("GOBY_S3_PATH_STYLE", false),
-		TMDBAPIKey:             p.str("GOBY_TMDB_API_KEY", ""),
-		TMDBLanguage:           p.str("GOBY_TMDB_LANGUAGE", ""),
-		TMDBBaseURL:            p.str("GOBY_TMDB_BASE_URL", ""),
-		TMDBImageBaseURL:       p.str("GOBY_TMDB_IMAGE_BASE_URL", ""),
-		MetadataProviders:      p.str("GOBY_METADATA_PROVIDERS", ""),
-		TrustedProxies:         trustedProxies,
+		// Server & Edge
+		NodeID:         nodeID,
+		ListenAddr:     p.str("GOBY_LISTEN", defaultListenAddr),
+		LogLevel:       p.lower("GOBY_LOG_LEVEL", defaultLogLevel),
+		EnableEmby:     p.boolVal("GOBY_ENABLE_EMBY", true),
+		ServeUI:        p.boolVal("GOBY_SERVE_UI", true),
+		UIDir:          p.str("GOBY_UI_DIR", ""),
+		TrustedProxies: trustedProxies,
+
+		// Security & Tokens
+		MetricsToken:         p.str("GOBY_METRICS_TOKEN", ""),
+		WebhookToken:         p.str("GOBY_WEBHOOK_TOKEN", ""),
+		AutoSecrets:          p.boolVal("GOBY_AUTO_SECRETS", false),
+		SecretsFile:          p.str("GOBY_SECRETS_FILE", ""),
+		TicketSecret:         getenv("GOBY_TICKET_SECRET"),
+		TicketPreviousSecret: getenv("GOBY_TICKET_PREVIOUS_SECRET"),
+
+		// PostgreSQL
+		DatabaseURL:       p.str("GOBY_DATABASE_URL", ""),
+		PGForegroundConns: p.posInt32("GOBY_PG_FG_CONNS", pg.DefaultForegroundConns),
+		PGBackgroundConns: p.posInt32("GOBY_PG_BG_CONNS", pg.DefaultBackgroundConns),
+		PGSimpleProtocol:  p.boolVal("GOBY_PG_SIMPLE_PROTOCOL", false),
+
+		// Storage & Media Delivery
+		MediaRoot:           p.str("GOBY_MEDIA_ROOT", ""),
+		FontDir:             p.str("GOBY_FONT_DIR", ""),
+		BlobDir:             p.str("GOBY_BLOB_DIR", ""),
+		SegCacheMaxMB:       p.posInt("GOBY_SEGCACHE_MAX_MB", defaultSegCacheMaxMB),
+		SegCacheSpillDir:    p.str("GOBY_SEGCACHE_SPILL_DIR", ""),
+		OriginInFlightMB:    p.posInt32("GOBY_ORIGIN_INFLIGHT_MB", 0),
+		OriginRequests:      p.posInt("GOBY_ORIGIN_REQUESTS", 0),
+		RemuxInFlightMB:     p.posInt32("GOBY_REMUX_INFLIGHT_MB", 0),
+		MaxDownloadsPerUser: p.intRange("GOBY_MAX_DOWNLOADS_PER_USER", 4, 1, 32),
+		MaxBandwidthMBps:    p.intRange("GOBY_MAX_BANDWIDTH_MBPS_PER_USER", 0, 0, 10000),
+		RetentionDays:       p.intRange("GOBY_RETENTION_DAYS", 90, 1, 3650),
+		S3Endpoint:          p.str("GOBY_S3_ENDPOINT", ""),
+		S3Region:            p.str("GOBY_S3_REGION", ""),
+		S3AccessKey:         p.str("GOBY_S3_ACCESS_KEY", ""),
+		S3SecretKey:         getenv("GOBY_S3_SECRET_KEY"),
+		S3SessionToken:      getenv("GOBY_S3_SESSION_TOKEN"),
+		S3PathStyle:         p.boolVal("GOBY_S3_PATH_STYLE", false),
+
+		// Search & Compute
+		SearchBin:        p.str("GOBY_SEARCH_BIN", ""),
+		SearchIndexDir:   p.str("GOBY_SEARCH_INDEX_DIR", ""),
+		HWBackend:        p.lower("GOBY_HW_BACKEND", ""),
+		HWDevice:         p.str("GOBY_HW_DEVICE", ""),
+		HelperBin:        p.str("GOBY_MEDIA_WORKER_BIN", ""),
+		WarmPoolSize:     p.posInt("GOBY_WARM_POOL_SIZE", 0),
+		MaxPoolSlots:     p.intRange("GOBY_MAX_POOL_SLOTS", 0, 1, 4096),
+		QueueTimeout:     p.durationMaxSec("GOBY_QUEUE_TIMEOUT", 60),
+		MaxJobsPerHelper: p.posInt("GOBY_MAX_JOBS_PER_HELPER", 0),
+		GPUCacheDir:      p.str("GOBY_GPU_CACHE_DIR", ""),
+		TranscodeGridMS:  p.posInt64("GOBY_TRANSCODE_GRID_MS", defaultTranscodeGridMS),
+
+		// Metadata Providers
+		TMDBAPIKey:        p.str("GOBY_TMDB_API_KEY", ""),
+		TMDBLanguage:      p.str("GOBY_TMDB_LANGUAGE", ""),
+		TMDBBaseURL:       p.str("GOBY_TMDB_BASE_URL", ""),
+		TMDBImageBaseURL:  p.str("GOBY_TMDB_IMAGE_BASE_URL", ""),
+		MetadataProviders: p.str("GOBY_METADATA_PROVIDERS", ""),
+
+		// First-Run Env Bootstrap
 		BootstrapAdminUser:     p.str("GOBY_BOOTSTRAP_ADMIN_USER", ""),
 		BootstrapAdminPassword: getenv("GOBY_BOOTSTRAP_ADMIN_PASSWORD"),
 		BootstrapLibraryName:   p.str("GOBY_BOOTSTRAP_LIBRARY_NAME", ""),
@@ -276,8 +305,18 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	return cfg, nil
 }
 
-// Validate checks general server configuration invariants.
+// Validate checks general server configuration invariants across all sub-config groups.
 func (c Config) Validate() error {
+	if err := c.validateCoreLimits(); err != nil {
+		return err
+	}
+	if err := c.validateCompute(); err != nil {
+		return err
+	}
+	return c.validateSecurityAndMetadata()
+}
+
+func (c Config) validateCoreLimits() error {
 	if c.SegCacheMaxMB <= 0 {
 		return errors.New("config: GOBY_SEGCACHE_MAX_MB must be > 0")
 	}
@@ -287,14 +326,17 @@ func (c Config) Validate() error {
 	if c.PGBackgroundConns <= 0 {
 		return errors.New("config: GOBY_PG_BG_CONNS must be > 0")
 	}
+	switch strings.ToLower(strings.TrimSpace(c.LogLevel)) {
+	case "", "debug", "info", "warn", "error":
+	default:
+		return fmt.Errorf("config: unsupported GOBY_LOG_LEVEL %q (must be debug|info|warn|error)", c.LogLevel)
+	}
+	return nil
+}
+
+func (c Config) validateCompute() error {
 	if c.TranscodeGridMS < minTranscodeGridMS || c.TranscodeGridMS > maxTranscodeGridMS {
 		return fmt.Errorf("config: GOBY_TRANSCODE_GRID_MS must be in [%d, %d], got %d", minTranscodeGridMS, maxTranscodeGridMS, c.TranscodeGridMS)
-	}
-	if c.TicketSecret != "" && len(c.TicketSecret) < minSecretBytes {
-		return fmt.Errorf("config: GOBY_TICKET_SECRET must be at least %d bytes", minSecretBytes)
-	}
-	if c.TicketPreviousSecret != "" && len(c.TicketPreviousSecret) < minSecretBytes {
-		return fmt.Errorf("config: GOBY_TICKET_PREVIOUS_SECRET must be at least %d bytes", minSecretBytes)
 	}
 	switch strings.ToLower(strings.TrimSpace(c.HWBackend)) {
 	case "", hwspec.BackendSoftware, hwspec.BackendVAAPI, hwspec.BackendNVENC, hwspec.BackendCUDA, hwspec.BackendQSV, hwspec.BackendVulkan, hwspec.BackendVideoToolbox:
@@ -313,10 +355,15 @@ func (c Config) Validate() error {
 	if c.MaxJobsPerHelper < 0 {
 		return errors.New("config: GOBY_MAX_JOBS_PER_HELPER must be >= 0")
 	}
-	switch strings.ToLower(strings.TrimSpace(c.LogLevel)) {
-	case "", "debug", "info", "warn", "error":
-	default:
-		return fmt.Errorf("config: unsupported GOBY_LOG_LEVEL %q (must be debug|info|warn|error)", c.LogLevel)
+	return nil
+}
+
+func (c Config) validateSecurityAndMetadata() error {
+	if c.TicketSecret != "" && len(c.TicketSecret) < minSecretBytes {
+		return fmt.Errorf("config: GOBY_TICKET_SECRET must be at least %d bytes", minSecretBytes)
+	}
+	if c.TicketPreviousSecret != "" && len(c.TicketPreviousSecret) < minSecretBytes {
+		return fmt.Errorf("config: GOBY_TICKET_PREVIOUS_SECRET must be at least %d bytes", minSecretBytes)
 	}
 	for _, f := range []struct{ env, val string }{
 		{"GOBY_HW_DEVICE", c.HWDevice},
@@ -400,4 +447,45 @@ func (c Config) pgConfig() pg.Config {
 	}
 	pgCfg.SimpleProtocol = c.PGSimpleProtocol
 	return pgCfg
+}
+
+func (c Config) storageRegistryConfig() storage.RegistryConfig {
+	return storage.RegistryConfig{
+		MediaRoot: c.MediaRoot,
+		S3Defaults: storage.S3Config{
+			Endpoint:        c.S3Endpoint,
+			Region:          c.S3Region,
+			AccessKeyID:     c.S3AccessKey,
+			SecretAccessKey: c.S3SecretKey,
+			SessionToken:    c.S3SessionToken,
+			UsePathStyle:    c.S3PathStyle,
+		},
+	}
+}
+
+func (c Config) metadataRegistryConfig() metadata.DefaultRegistryConfig {
+	return metadata.DefaultRegistryConfig{
+		TMDBAPIKey:        c.TMDBAPIKey,
+		TMDBLanguage:      c.TMDBLanguage,
+		TMDBBaseURL:       c.TMDBBaseURL,
+		TMDBImageBaseURL:  c.TMDBImageBaseURL,
+		MetadataProviders: c.MetadataProviders,
+	}
+}
+
+func (c Config) envBootstrapConfig(node *Node, lock adminapi.SetupLock, libs adminapi.LibraryAdmin) adminapi.EnvBootstrapConfig {
+	return adminapi.EnvBootstrapConfig{
+		NodeID:        c.NodeID,
+		AdminUser:     c.BootstrapAdminUser,
+		AdminPassword: c.BootstrapAdminPassword,
+		LibraryName:   c.BootstrapLibraryName,
+		LibraryKind:   c.BootstrapLibraryKind,
+		LibraryPath:   c.BootstrapLibraryPath,
+		MediaRoot:     c.MediaRoot,
+		Identity:      node.identity,
+		Jobs:          node.jobsRunner,
+		Lock:          lock,
+		Libraries:     libs,
+		Logger:        node.logger,
+	}
 }

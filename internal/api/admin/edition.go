@@ -10,16 +10,12 @@ import (
 	"github.com/moooyo/goby/internal/core/identity"
 )
 
-func (a *identityGraphAdminAdapter) UpdateEdition(ctx context.Context, itemID, versionID, revision int64, key string, undo bool) (catalog.EditionState, error) {
-	return a.svc.UpdateEdition(ctx, itemID, versionID, revision, key, undo)
-}
-
 // EditionUpdateRequest carries an edition assignment or undo command for PUT /admin/v1/items/{itemId}/edition.
 type EditionUpdateRequest struct {
 	VersionID int64   `json:"version_id"`
 	Revision  *int64  `json:"edition_revision"`
-	Key       *string `json:"edition_key"`
-	Undo      bool    `json:"undo"`
+	Key       *string `json:"edition_key,omitempty"`
+	Undo      bool    `json:"undo,omitempty"`
 }
 
 func (h *Handler) handleEdition(w http.ResponseWriter, r *http.Request, principal identity.Principal) {

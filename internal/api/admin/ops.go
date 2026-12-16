@@ -1,6 +1,7 @@
 package adminapi
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -9,17 +10,122 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/core/playstate"
+	"github.com/moooyo/goby/internal/platform/obs"
+	"github.com/moooyo/goby/internal/platform/search"
 	"github.com/moooyo/goby/internal/platform/segcache"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
-const openMetricsContentType = "application/openmetrics-text; version=1.0.0; charset=utf-8"
+const (
+	openMetricsContentType          = "application/openmetrics-text; version=1.0.0; charset=utf-8"
+	DefaultExtendedJobStatsCacheTTL = 5 * time.Second
+	extendedJobStatsQueryTimeout    = 250 * time.Millisecond
+)
+
+// ExtendedOpsMetricsConfig supplies runtime telemetry dependencies for
+// NewExtendedOpsMetricsCollector.
+type ExtendedOpsMetricsConfig struct {
+	SearchClient   *search.Client
+	SearchSyncer   *catalog.SearchSyncer
+	SearchRestarts *atomic.Int64
+	JobQueue       jobs.Queue
+	JobCacheTTL    time.Duration
+	Now            func() time.Time
+}
+
+type extendedOpsMetricsCollector struct {
+	searchClient   *search.Client
+	searchSyncer   *catalog.SearchSyncer
+	searchRestarts *atomic.Int64
+	jobQueue       jobs.Queue
+	now            func() time.Time
+
+	jobMu         sync.Mutex
+	jobCacheTTL   time.Duration
+	lastJobSample time.Time
+	cachedQueued  int64
+	cachedRunning int64
+	cachedFailed  int64
+}
+
+// NewExtendedOpsMetricsCollector constructs an ExtendedOpsMetricsProvider that
+// aggregates search and job queue stats.
+func NewExtendedOpsMetricsCollector(cfg ExtendedOpsMetricsConfig) ExtendedOpsMetricsProvider {
+	return &extendedOpsMetricsCollector{
+		searchClient:   cfg.SearchClient,
+		searchSyncer:   cfg.SearchSyncer,
+		searchRestarts: cfg.SearchRestarts,
+		jobQueue:       cfg.JobQueue,
+		now:            cfg.Now,
+		jobCacheTTL:    cfg.JobCacheTTL,
+	}
+}
+
+func (a *extendedOpsMetricsCollector) ExtendedOpsMetrics() ExtendedOpsMetricsSnapshot {
+	if a == nil {
+		return ExtendedOpsMetricsSnapshot{}
+	}
+	now := time.Now().UTC()
+	if a.now != nil {
+		now = a.now().UTC()
+	}
+
+	var snap ExtendedOpsMetricsSnapshot
+	if a.searchClient != nil {
+		snap.SearchReady = a.searchClient.Ready()
+	}
+	if a.searchSyncer != nil {
+		snap.SearchLastSeq = a.searchSyncer.LastSeq()
+		status := a.searchSyncer.Status()
+		snap.InvalidationAge = status.InvalidationAge
+		snap.SearchVisibilityLag = status.SearchVisibilityLag
+		snap.SearchRebuilding = status.SearchRebuilding
+		snap.SearchDegraded = status.SearchDegraded
+	}
+	if a.searchRestarts != nil {
+		snap.SearchRestarts = a.searchRestarts.Load()
+	}
+	snap.JobsQueued, snap.JobsRunning, snap.JobsFailed = a.sampleJobCounts(now)
+	return snap
+}
+
+func (a *extendedOpsMetricsCollector) sampleJobCounts(now time.Time) (queued, running, failed int64) {
+	if a.jobQueue == nil {
+		return 0, 0, 0
+	}
+	a.jobMu.Lock()
+	if a.jobCacheTTL > 0 && !a.lastJobSample.IsZero() && now.Sub(a.lastJobSample) < a.jobCacheTTL {
+		q, r, f := a.cachedQueued, a.cachedRunning, a.cachedFailed
+		a.jobMu.Unlock()
+		return q, r, f
+	}
+	a.jobMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), extendedJobStatsQueryTimeout)
+	defer cancel()
+	q, r, f, err := a.jobQueue.CountByState(ctx)
+	sampled := err == nil
+
+	a.jobMu.Lock()
+	a.lastJobSample = now
+	if sampled {
+		a.cachedQueued = q
+		a.cachedRunning = r
+		a.cachedFailed = f
+	}
+	q, r, f = a.cachedQueued, a.cachedRunning, a.cachedFailed
+	a.jobMu.Unlock()
+	return q, r, f
+}
 
 // ExtendedOpsMetricsSnapshot captures point-in-time search sync and background
 // job queue telemetry.
@@ -434,7 +540,7 @@ func (h *Handler) handleMetrics(w http.ResponseWriter, r *http.Request, _ identi
 	}
 
 	if h.catalogStats != nil {
-		cat := h.catalogStats.CatalogMetrics()
+		cat := h.catalogStats.Stats()
 		sb.WriteString("# HELP goby_catalog_cached_users Number of user playstate overlays cached in memory.\n")
 		sb.WriteString("# TYPE goby_catalog_cached_users gauge\n")
 		fmt.Fprintf(&sb, "goby_catalog_cached_users %d\n", cat.CachedUsers)
@@ -477,9 +583,9 @@ func (h *Handler) handleMetrics(w http.ResponseWriter, r *http.Request, _ identi
 	}
 
 	if h.httpMetrics != nil {
-		httpSnap := h.httpMetrics.HTTPMetrics()
+		httpSnap := h.httpMetrics.Snapshot()
 		if len(httpSnap.Requests) > 0 {
-			reqs := append([]HTTPMetricCount(nil), httpSnap.Requests...)
+			reqs := append([]obs.MetricCount(nil), httpSnap.Requests...)
 			sort.Slice(reqs, func(i, j int) bool {
 				if reqs[i].Group != reqs[j].Group {
 					return reqs[i].Group < reqs[j].Group
@@ -496,7 +602,7 @@ func (h *Handler) handleMetrics(w http.ResponseWriter, r *http.Request, _ identi
 			}
 		}
 		if len(httpSnap.Histograms) > 0 {
-			hists := append([]HTTPHistogramSnapshot(nil), httpSnap.Histograms...)
+			hists := append([]obs.HistogramSnapshot(nil), httpSnap.Histograms...)
 			sort.Slice(hists, func(i, j int) bool {
 				return hists[i].Group < hists[j].Group
 			})

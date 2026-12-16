@@ -1020,7 +1020,7 @@ func TestPlaybackSessionGridInterlacedAndFontURLs(t *testing.T) {
 	//    reports GridDurationMS=2000, and returns deduplicated signed font_urls for embedded fonts only.
 	sessRec := doJSON(t, mux, http.MethodPost, "/api/v1/playback/sessions", loginResp.AccessToken, apiv1.CreatePlaybackSessionRequest{
 		ItemID: 202,
-		Client: apiv1.ClientCapability{
+		Client: playback.ClientCapability{
 			Containers:       []string{"mp4"},
 			VideoCodecs:      []string{"h264"},
 			AudioCodecs:      []string{"aac"},
@@ -1184,7 +1184,7 @@ func TestPlaybackSessionPerTrackSubtitleFontURLs(t *testing.T) {
 	sessRec := doJSON(t, mux, http.MethodPost, "/api/v1/playback/sessions", loginResp.AccessToken, apiv1.CreatePlaybackSessionRequest{
 		ItemID:          303,
 		PreferredSubIdx: &subIdx,
-		Client: apiv1.ClientCapability{
+		Client: playback.ClientCapability{
 			Containers:       []string{"mp4"},
 			VideoCodecs:      []string{"h264"},
 			AudioCodecs:      []string{"aac"},

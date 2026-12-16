@@ -27,18 +27,5 @@ func (l *localSetupLock) WithSetupLock(ctx context.Context, fn func(context.Cont
 }
 
 func applyEnvBootstrap(ctx context.Context, cfg Config, node *Node, lock adminapi.SetupLock, libs adminapi.LibraryAdmin) error {
-	return adminapi.ApplyEnvBootstrap(ctx, adminapi.EnvBootstrapConfig{
-		NodeID:        cfg.NodeID,
-		AdminUser:     cfg.BootstrapAdminUser,
-		AdminPassword: cfg.BootstrapAdminPassword,
-		LibraryName:   cfg.BootstrapLibraryName,
-		LibraryKind:   cfg.BootstrapLibraryKind,
-		LibraryPath:   cfg.BootstrapLibraryPath,
-		MediaRoot:     cfg.MediaRoot,
-		Identity:      node.identity,
-		Jobs:          node.jobsRunner,
-		Lock:          lock,
-		Libraries:     libs,
-		Logger:        node.logger,
-	})
+	return adminapi.ApplyEnvBootstrap(ctx, cfg.envBootstrapConfig(node, lock, libs))
 }

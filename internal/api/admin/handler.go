@@ -2,8 +2,6 @@ package adminapi
 
 import (
 	"context"
-	"crypto/subtle"
-	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -12,13 +10,16 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/api/httpedge"
+	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/jobs"
+	"github.com/moooyo/goby/internal/core/metadata"
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/metacodec"
 	"github.com/moooyo/goby/internal/kernel/reqid"
+	"github.com/moooyo/goby/internal/platform/obs"
 	"github.com/moooyo/goby/internal/platform/segcache"
 )
 
@@ -27,17 +28,13 @@ const (
 	maxArtworkUploadBytes = 32 << 20       // 32 MiB cap for uploaded poster/backdrop/logo artwork
 )
 
+// Canonical metadata error aliases pointing directly to core/metadata sentinels.
 var (
-	// ErrMetadataNotFound indicates the target item does not exist in the metadata store.
-	ErrMetadataNotFound = errors.New("adminapi: metadata not found")
-	// ErrUnknownMetadataProvider indicates the requested metadata provider is not registered.
-	ErrUnknownMetadataProvider = errors.New("adminapi: unknown metadata provider")
-	// ErrInvalidArtworkSlot indicates an unsupported artwork slot was requested.
-	ErrInvalidArtworkSlot = errors.New("adminapi: invalid artwork slot")
-	// ErrInvalidArtworkImage indicates uploaded artwork bytes failed image validation.
-	ErrInvalidArtworkImage = errors.New("adminapi: invalid artwork image")
-	// ErrArtworkTooLarge indicates an uploaded artwork image exceeds the maximum size.
-	ErrArtworkTooLarge = errors.New("adminapi: artwork payload too large")
+	ErrMetadataNotFound        = metadata.ErrNotFound
+	ErrUnknownMetadataProvider = metadata.ErrUnknownProvider
+	ErrInvalidArtworkSlot      = metadata.ErrInvalidArtworkSlot
+	ErrInvalidArtworkImage     = metadata.ErrInvalidImage
+	ErrArtworkTooLarge         = metadata.ErrArtworkTooLarge
 )
 
 // MetadataDocument pairs canonical goby.meta.v1 metadata with its locked field list.
@@ -47,93 +44,44 @@ type MetadataDocument struct {
 	LockedFields []string                    `json:"locked_fields"`
 }
 
-// MetadataSearchRequest carries search criteria for metadata provider lookup.
-type MetadataSearchRequest struct {
-	Query    string
-	Kind     string
-	Year     int
-	Language string
-}
+// MetadataSearchRequest and MetadataCandidate reuse core/metadata DTOs directly.
+type (
+	MetadataSearchRequest = metadata.ProviderSearchRequest
+	MetadataCandidate     = metadata.ProviderCandidate
+)
 
-// MetadataCandidate describes one candidate match returned by a metadata provider search.
-type MetadataCandidate struct {
-	Provider      string  `json:"provider"`
-	ExternalID    string  `json:"external_id"`
-	Title         string  `json:"title"`
-	OriginalTitle string  `json:"original_title,omitempty"`
-	Year          int     `json:"year,omitempty"`
-	Overview      string  `json:"overview,omitempty"`
-	PosterURL     string  `json:"poster_url,omitempty"`
-	Kind          string  `json:"kind,omitempty"`
-	Confidence    float64 `json:"confidence,omitempty"`
-}
-
-// MetadataAdmin abstracts canonical metadata management, codec import,
-// provider search, re-identification, and field unlocking so adminapi remains
-// decoupled from concrete storage implementations.
+// MetadataAdmin is satisfied directly by *metadata.Service (and unit test fakes).
 type MetadataAdmin interface {
-	GetMetadata(ctx context.Context, itemID int64) (MetadataDocument, error)
-	UpdateMetadata(ctx context.Context, itemID int64, doc metacodec.CanonicalMetadata, lockFields []string) (MetadataDocument, error)
-	ImportMetadata(ctx context.Context, itemID int64, format string, r io.Reader) (MetadataDocument, error)
-	ListMetadataProviders(ctx context.Context) []string
-	SearchMetadata(ctx context.Context, provider string, req MetadataSearchRequest) ([]MetadataCandidate, error)
-	ScrapeMetadata(ctx context.Context, itemID int64, provider, externalID string, unlockAll bool) (MetadataDocument, error)
-	UnlockMetadataFields(ctx context.Context, itemID int64, fields []string, unlockAll bool) (MetadataDocument, error)
-	UploadItemArtwork(ctx context.Context, itemID int64, slot string, data []byte) (MetadataDocument, error)
-	DeleteItemArtwork(ctx context.Context, itemID int64, slot string) (MetadataDocument, error)
+	Get(ctx context.Context, itemID int64) (metadata.StoredMetadata, error)
+	UpdateManual(ctx context.Context, itemID int64, doc metacodec.CanonicalMetadata, lockFields []string) (metadata.StoredMetadata, error)
+	ImportReader(ctx context.Context, itemID int64, format string, r io.Reader) (metadata.StoredMetadata, error)
+	ProviderNames() []string
+	SearchProviders(ctx context.Context, providerName string, req metadata.ProviderSearchRequest) ([]metadata.ProviderCandidate, error)
+	ReidentifyItem(ctx context.Context, itemID int64, providerName, externalID string, unlockAll bool) (metacodec.CanonicalMetadata, []string, error)
+	UnlockFields(ctx context.Context, itemID int64, fields []string) (metadata.StoredMetadata, error)
+	UnlockAllFields(ctx context.Context, itemID int64) (metadata.StoredMetadata, error)
+	UploadArtwork(ctx context.Context, itemID int64, slot string, data []byte) (metadata.StoredMetadata, error)
+	DeleteArtwork(ctx context.Context, itemID int64, slot string) (metadata.StoredMetadata, error)
 }
 
-// SegmentStatsProvider exposes segment cache counters for OpenMetrics rendering.
-// Satisfied directly by segcache.Store.
+// SegmentStatsProvider is satisfied directly by segcache.Store.
 type SegmentStatsProvider interface {
 	Stats() segcache.Stats
 }
 
-// SchedulerStatsProvider exposes transcode scheduler utilization counters for
-// OpenMetrics rendering. Satisfied directly by *compute.Scheduler.
+// SchedulerStatsProvider is satisfied directly by *compute.Scheduler.
 type SchedulerStatsProvider interface {
 	Stats() compute.SchedulerStats
 }
 
-// CatalogMetricsSnapshot captures point-in-time catalog cache telemetry
-// without coupling adminapi directly to internal/core/catalog.
-type CatalogMetricsSnapshot struct {
-	CachedUsers      int
-	UserStateBytes   int64
-	DetailCacheBytes int64
-}
-
-// CatalogStatsProvider exposes catalog cache telemetry for OpenMetrics rendering.
+// CatalogStatsProvider is satisfied directly by *catalog.Service.
 type CatalogStatsProvider interface {
-	CatalogMetrics() CatalogMetricsSnapshot
+	Stats() catalog.ServiceStats
 }
 
-// HTTPMetricCount represents a single low-cardinality HTTP request counter sample.
-type HTTPMetricCount struct {
-	Group  string
-	Method string
-	Status string
-	Count  uint64
-}
-
-// HTTPHistogramSnapshot captures cumulative latency histogram buckets for one route group.
-type HTTPHistogramSnapshot struct {
-	Group        string
-	Buckets      []float64
-	BucketCounts []uint64
-	Count        uint64
-	SumSeconds   float64
-}
-
-// HTTPMetricsSnapshot captures point-in-time HTTP request counters and latency histograms.
-type HTTPMetricsSnapshot struct {
-	Requests   []HTTPMetricCount
-	Histograms []HTTPHistogramSnapshot
-}
-
-// HTTPMetricsProvider exposes HTTP observability metrics for OpenMetrics rendering.
+// HTTPMetricsProvider is satisfied directly by *obs.HTTPMetrics.
 type HTTPMetricsProvider interface {
-	HTTPMetrics() HTTPMetricsSnapshot
+	Snapshot() obs.MetricsSnapshot
 }
 
 // PGPoolStatsSnapshot captures point-in-time connection statistics for one named PG pool.
@@ -148,6 +96,17 @@ type PGPoolStatsSnapshot struct {
 // PGPoolStatsProvider exposes PostgreSQL pool telemetry without coupling adminapi to SQL drivers.
 type PGPoolStatsProvider interface {
 	PGPoolStats() []PGPoolStatsSnapshot
+}
+
+// PGPoolStatsFunc adapts a snapshot callback to PGPoolStatsProvider.
+type PGPoolStatsFunc func() []PGPoolStatsSnapshot
+
+// PGPoolStats invokes f and returns its pool statistics snapshots.
+func (f PGPoolStatsFunc) PGPoolStats() []PGPoolStatsSnapshot {
+	if f == nil {
+		return nil
+	}
+	return f()
 }
 
 // Config wires core services and clean interfaces into the /admin/v1 HTTP edge.
@@ -177,8 +136,8 @@ type Config struct {
 	Now                 func() time.Time
 }
 
-// Handler serves Goby's protocol-neutral administrative control surface (/admin/v1)
-// and unauthenticated liveness/readiness endpoint (/healthz).
+// Handler serves Goby's protocol-neutral administrative control surface (/admin/v1),
+// authenticated pprof profiles (/admin/v1/debug/pprof/*), and liveness endpoint (/healthz).
 type Handler struct {
 	nodeID              string
 	logger              *slog.Logger
@@ -248,68 +207,10 @@ func NewHandler(cfg Config) *Handler {
 	}
 }
 
-// Routes returns a stdlib http.ServeMux mounting /healthz and all /admin/v1 endpoints.
+// Routes returns a stdlib http.ServeMux mounting /healthz, all /admin/v1 endpoints,
+// and authenticated /admin/v1/debug/pprof/* via the code-first contract registry.
 func (h *Handler) Routes() http.Handler {
-	mux := http.NewServeMux()
-
-	// Unauthenticated liveness/readiness probe & first-run bootstrap wizard
-	mux.HandleFunc("GET /healthz", h.handleHealthz)
-	mux.HandleFunc("GET /admin/v1/setup/status", h.handleSetupStatus)
-	mux.HandleFunc("POST /admin/v1/setup/initialize", h.handleSetupInitialize)
-
-	// User RBAC & Session management
-	mux.HandleFunc("GET /admin/v1/users", h.requireAdmin(h.handleListUsers))
-	mux.HandleFunc("POST /admin/v1/users", h.requireAdmin(h.handleCreateUser))
-	mux.HandleFunc("PATCH /admin/v1/users/{userId}/policy", h.requireAdmin(h.handleUpdateUserPolicy))
-	mux.HandleFunc("POST /admin/v1/users/{userId}/disable", h.requireAdmin(h.handleDisableUser))
-	mux.HandleFunc("POST /admin/v1/users/{userId}/enable", h.requireAdmin(h.handleEnableUser))
-	mux.HandleFunc("POST /admin/v1/users/{userId}/password", h.requireAdmin(h.handleResetUserPassword))
-	mux.HandleFunc("GET /admin/v1/users/{userId}/sessions", h.requireAdmin(h.handleListUserSessions))
-	mux.HandleFunc("DELETE /admin/v1/sessions/{sessionId}", h.requireAdmin(h.handleRevokeSession))
-
-	// Library management
-	mux.HandleFunc("GET /admin/v1/libraries", h.requireAdmin(h.handleListLibraries))
-	mux.HandleFunc("POST /admin/v1/libraries", h.requireAdmin(h.handleCreateLibrary))
-	mux.HandleFunc("PATCH /admin/v1/libraries/{libraryId}", h.requireAdmin(h.handleUpdateLibrary))
-	mux.HandleFunc("DELETE /admin/v1/libraries/{libraryId}", h.requireAdmin(h.handleDeleteLibrary))
-
-	// Library operations & background jobs
-	mux.HandleFunc("POST /admin/v1/libraries/{libraryId}/scan", h.requireAdmin(h.handleEnqueueLibraryScan))
-	mux.HandleFunc("POST /admin/v1/webhooks/ingest", h.requireAdminOrWebhookToken(h.handleWebhookIngest))
-	mux.HandleFunc("GET /admin/v1/jobs", h.requireAdmin(h.handleListJobs))
-
-	// Transactional identity graph merge & split
-	mux.HandleFunc("POST /admin/v1/items/merge", h.requireAdmin(h.handleMergeItems))
-	mux.HandleFunc("PUT /admin/v1/items/{itemId}/edition", h.requireAdmin(h.handleEdition))
-	mux.HandleFunc("POST /admin/v1/items/{itemId}/split", h.requireAdmin(h.handleSplitVersion))
-
-	// Playback observation
-	mux.HandleFunc("GET /admin/v1/playback/active", h.requireAdmin(h.handleActivePlayback))
-	mux.HandleFunc("POST /admin/v1/playback/active/{sessionId}/stop", h.requireAdmin(h.handleStopActivePlayback))
-	mux.HandleFunc("GET /admin/v1/playback/diagnostics", h.requireAdmin(h.handlePlaybackDiagnostics))
-
-	// Canonical metadata editing, locking, provider search/re-identification, and codec import
-	mux.HandleFunc("GET /admin/v1/metadata/providers", h.requireAdmin(h.handleListMetadataProviders))
-	mux.HandleFunc("GET /admin/v1/metadata/search", h.requireAdmin(h.handleSearchMetadata))
-	mux.HandleFunc("GET /admin/v1/items/{itemId}/metadata", h.requireAdmin(h.handleGetMetadata))
-	mux.HandleFunc("PUT /admin/v1/items/{itemId}/metadata", h.requireAdmin(h.handleUpdateMetadata))
-	mux.HandleFunc("POST /admin/v1/items/{itemId}/metadata/scrape", h.requireAdmin(h.handleScrapeMetadata))
-	mux.HandleFunc("POST /admin/v1/items/{itemId}/metadata/unlock", h.requireAdmin(h.handleUnlockMetadataFields))
-	mux.HandleFunc("POST /admin/v1/items/{itemId}/metadata/import", h.requireAdmin(h.handleImportMetadata))
-	mux.HandleFunc("POST /admin/v1/items/{itemId}/artwork/{slot}", h.requireAdmin(h.handleUploadItemArtwork))
-	mux.HandleFunc("DELETE /admin/v1/items/{itemId}/artwork/{slot}", h.requireAdmin(h.handleDeleteItemArtwork))
-
-	// Media diagnostics, probe retry, online rescrape & local sidecar re-import
-	mux.HandleFunc("GET /admin/v1/diagnostics/media", h.requireAdmin(h.handleMediaDiagnostics))
-	mux.HandleFunc("POST /admin/v1/assets/{assetId}/reprobe", h.requireAdmin(h.handleReprobeAsset))
-	mux.HandleFunc("POST /admin/v1/libraries/{libraryId}/reprobe", h.requireAdmin(h.handleReprobeLibrary))
-	mux.HandleFunc("POST /admin/v1/items/{itemId}/rescrape", h.requireAdmin(h.handleRescrapeItem))
-	mux.HandleFunc("POST /admin/v1/items/{itemId}/reimport-sidecars", h.requireAdmin(h.handleReimportItemSidecars))
-
-	// Compact OpenMetrics runtime telemetry (admin session OR static metrics scrape token)
-	mux.HandleFunc("GET /admin/v1/metrics", h.requireAdminOrMetricsToken(h.handleMetrics))
-
-	return mux
+	return h.buildRegistry(true).Handler()
 }
 
 // HealthResponse is returned by GET /healthz.
@@ -336,52 +237,18 @@ func (h *Handler) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-type adminHandler func(w http.ResponseWriter, r *http.Request, principal identity.Principal)
+type adminHandler = httpedge.AuthedHandler
 
 func (h *Handler) requireAdmin(next adminHandler) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if h.identity == nil {
-			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "identity service unavailable")
-			return
-		}
-		tok, ok := extractBearerToken(r.Header.Get("Authorization"))
-		if !ok {
-			writeError(w, http.StatusUnauthorized, "unauthorized", "missing or invalid bearer token")
-			return
-		}
-		principal, err := h.identity.ResolveToken(r.Context(), tok)
-		if err != nil {
-			switch {
-			case errors.Is(err, identity.ErrDisabled):
-				writeError(w, http.StatusForbidden, "user_disabled", "user account is disabled")
-			case errors.Is(err, identity.ErrUnauthorized):
-				writeError(w, http.StatusUnauthorized, "unauthorized", "invalid or expired session token")
-			default:
-				writeError(w, http.StatusInternalServerError, "internal_error", "authentication failed")
-			}
-			return
-		}
-		if principal.User.Role != identity.RoleAdmin {
-			writeError(w, http.StatusForbidden, "admin_required", "administrator privileges are required")
-			return
-		}
-		next(w, r, principal)
-	}
+	return httpedge.Authenticator{Identity: h.identity}.RequireAdmin(next)
 }
 
 func (h *Handler) requireAdminOrMetricsToken(next adminHandler) http.HandlerFunc {
-	adminChecked := h.requireAdmin(next)
-	return func(w http.ResponseWriter, r *http.Request) {
-		if h.metricsToken != "" {
-			if tok, ok := extractBearerToken(r.Header.Get("Authorization")); ok {
-				if subtle.ConstantTimeCompare([]byte(tok), []byte(h.metricsToken)) == 1 {
-					next(w, r, identity.Principal{})
-					return
-				}
-			}
-		}
-		adminChecked(w, r)
-	}
+	return httpedge.Authenticator{Identity: h.identity}.RequireAdminOrStaticToken(h.metricsToken, nil, next)
+}
+
+func (h *Handler) requireAdminOrWebhookToken(next adminHandler) http.HandlerFunc {
+	return httpedge.Authenticator{Identity: h.identity}.RequireAdminOrStaticToken(h.webhookToken, httpedge.ExtractWebhookToken, next)
 }
 
 func (h *Handler) audit(w http.ResponseWriter, r *http.Request, principal identity.Principal, action, target string, status int) {
