@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -29,7 +30,9 @@ import (
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
+	"github.com/moooyo/goby/internal/kernel/helperwire"
 	"github.com/moooyo/goby/internal/kernel/hwspec"
+	"github.com/moooyo/goby/internal/kernel/subtitle"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
@@ -314,13 +317,49 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	lc.AddCloser("scheduler", func(context.Context) error { return scheduler.Close() })
 	pressure.add(scheduler.PlaybackPressure)
 
-	sharedFonts, err := mediaplane.OpenSharedFontLibrary(cfg.FontDir)
-	if err != nil {
-		return nil, fmt.Errorf("goby-next: open shared font library: %w", err)
-	}
-	if sharedFonts != nil {
-		lc.AddCloser("shared_fonts", func(context.Context) error { return sharedFonts.Close() })
-		logger.Info("goby-next shared font library loaded", "dir", cfg.FontDir, "fonts", sharedFonts.Count())
+	var sharedFonts *mediaplane.SharedFontLibrary
+	if helperRT.CPUPool != nil {
+		sharedFonts, err = mediaplane.OpenSharedFontLibraryDeferred(cfg.FontDir)
+		if err != nil {
+			return nil, fmt.Errorf("goby-next: open shared font library: %w", err)
+		}
+		if sharedFonts != nil {
+			cpuPool := helperRT.CPUPool
+			bgFontScanner := func(sctx context.Context, inFile *os.File, data []byte) ([]subtitle.FontFaceNames, bool, error) {
+				var (
+					out  media.RustScanFontNamesOutput
+					serr error
+				)
+				if inFile != nil {
+					out, serr = media.ScanFontNamesFileInLane(sctx, cpuPool, helperwire.LaneBackground, inFile)
+				} else {
+					out, serr = media.ScanFontNamesInLane(sctx, cpuPool, helperwire.LaneBackground, data)
+				}
+				if serr != nil {
+					return nil, false, serr
+				}
+				return out.SubtitleFaces(), out.Valid, nil
+			}
+			lc.Add("shared_fonts",
+				func(sctx context.Context) error {
+					if serr := sharedFonts.Scan(sctx, bgFontScanner); serr != nil {
+						return fmt.Errorf("goby-next: scan shared font library: %w", serr)
+					}
+					logger.Info("goby-next shared font library loaded", "dir", cfg.FontDir, "fonts", sharedFonts.Count())
+					return nil
+				},
+				func(context.Context) error { return sharedFonts.Close() },
+			)
+		}
+	} else {
+		sharedFonts, err = mediaplane.OpenSharedFontLibrary(cfg.FontDir)
+		if err != nil {
+			return nil, fmt.Errorf("goby-next: open shared font library: %w", err)
+		}
+		if sharedFonts != nil {
+			lc.AddCloser("shared_fonts", func(context.Context) error { return sharedFonts.Close() })
+			logger.Info("goby-next shared font library loaded", "dir", cfg.FontDir, "fonts", sharedFonts.Count())
+		}
 	}
 
 	transcodeAdapter := mediaplane.NewTranscodeAdapter(mediaplane.TranscodeAdapterConfig{
@@ -364,6 +403,24 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		})
 		mediaPlaneSvc.SetExternalFontSubsetter(func(rctx context.Context, src []byte, faceIndex uint32, codepoints []uint32, outputFormat string) ([]byte, string, error) {
 			return media.SubsetFont(rctx, cpuPool, src, faceIndex, codepoints, outputFormat)
+		})
+		mediaPlaneSvc.SetExternalFontFileSubsetter(func(rctx context.Context, inFile *os.File, faceIndex uint32, codepoints []uint32, outputFormat string) ([]byte, string, error) {
+			return media.SubsetFontFile(rctx, cpuPool, inFile, faceIndex, codepoints, outputFormat)
+		})
+		mediaPlaneSvc.SetExternalFontNameScanner(func(rctx context.Context, inFile *os.File, data []byte) ([]subtitle.FontFaceNames, bool, error) {
+			var (
+				out  media.RustScanFontNamesOutput
+				serr error
+			)
+			if inFile != nil {
+				out, serr = media.ScanFontNamesFile(rctx, cpuPool, inFile)
+			} else {
+				out, serr = media.ScanFontNames(rctx, cpuPool, data)
+			}
+			if serr != nil {
+				return nil, false, serr
+			}
+			return out.SubtitleFaces(), out.Valid, nil
 		})
 	}
 	interactiveIndexBuilder := deps.MediaIndexBuilder

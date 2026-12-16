@@ -18,16 +18,16 @@ type ASSFontAnalysis struct {
 	// ReferencedFonts contains sorted, deduplicated normalized lowercase font
 	// names referenced by active Dialogue styles or inline \fn / \r overrides
 	// (with any leading '@' vertical-writing prefix stripped).
-	ReferencedFonts []string
+	ReferencedFonts []string `json:"referenced_fonts"`
 
 	// Codepoints contains sorted, deduplicated Unicode scalar values needed to
 	// render the script, always including printable ASCII (0x20..0x7E) and NBSP
 	// (0xA0) for reliable libass metrics and fallback punctuation.
-	Codepoints []uint32
+	Codepoints []uint32 `json:"codepoints"`
 
 	// CodepointsHash is the lowercase hex SHA-256 digest of Codepoints (encoded
 	// as big-endian uint32 values), forming a deterministic cache key segment.
-	CodepointsHash string
+	CodepointsHash string `json:"codepoints_hash,omitempty"`
 }
 
 // AnalyzeASS scans an ASS/SSA subtitle script (UTF-8, UTF-16LE, or UTF-16BE)
@@ -202,7 +202,7 @@ func AnalyzeASS(script []byte) ASSFontAnalysis {
 	return ASSFontAnalysis{
 		ReferencedFonts: referencedFonts,
 		Codepoints:      codepoints,
-		CodepointsHash:  hashCodepoints(codepoints),
+		CodepointsHash:  HashCodepoints(codepoints),
 	}
 }
 
@@ -407,7 +407,9 @@ func decodeUTF16(raw []byte, order binary.ByteOrder) string {
 	return string(utf16.Decode(u16))
 }
 
-func hashCodepoints(codepoints []uint32) string {
+// HashCodepoints computes the deterministic lowercase hex SHA-256 digest of
+// sorted big-endian uint32 codepoints used as the font subset cache key segment.
+func HashCodepoints(codepoints []uint32) string {
 	h := sha256.New()
 	var buf [4]byte
 	for _, cp := range codepoints {

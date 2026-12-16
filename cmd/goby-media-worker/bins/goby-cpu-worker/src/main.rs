@@ -7,7 +7,9 @@ use serde_json::value::RawValue;
 
 use goby_audio::{run_audio_cmaf, AudioSessionCache};
 use goby_cpu_jobs::{analyze_video, bif, detect_markers, extract_subs, imaging, probe, remux};
-use goby_font_subset::{parse_subset_font_spec, run_subset_font};
+use goby_font_subset::{
+    parse_scan_font_names_spec, parse_subset_font_spec, run_scan_font_names, run_subset_font,
+};
 use goby_helper_wire::{
     ignore_sigpipe, parse_transcode_spec, run_worker_main, CancelState, DispatchPolicy,
     HelperHandler, JobInput, JobOutput, JobResult, ReadyInfo,
@@ -203,6 +205,25 @@ fn execute_stateless_job(
             };
             let jid = spec.job_id.clone();
             let (r, val) = run_subset_font(&spec, input, out_file, cancel);
+            (jid, r, val)
+        }
+        "scan_font_names" => {
+            let spec = match parse_scan_font_names_spec(spec) {
+                Ok(s) => s,
+                Err(e) => {
+                    return (
+                        String::new(),
+                        JobResult::error(
+                            "invalid_request",
+                            true,
+                            format!("malformed scan_font_names spec JSON: {}", e),
+                        ),
+                        None,
+                    );
+                }
+            };
+            let jid = spec.job_id.clone();
+            let (r, val) = run_scan_font_names(&spec, input, cancel);
             (jid, r, val)
         }
         "build_index" => {
@@ -456,6 +477,7 @@ fn main() -> ExitCode {
                     "detect_markers".to_string(),
                     "resize_image".to_string(),
                     "subset_font".to_string(),
+                    "scan_font_names".to_string(),
                     "build_index".to_string(),
                     "remux_init".to_string(),
                     "remux_segment".to_string(),

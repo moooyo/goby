@@ -66,6 +66,7 @@ const (
 	JobKindResizeImage      = "resize_image"
 	JobKindDetectMarkers    = "detect_markers"
 	JobKindSubsetFont       = "subset_font"
+	JobKindScanFontNames    = "scan_font_names"
 	JobKindBuildIndex       = "build_index"
 	JobKindRemuxInit        = "remux_init"
 	JobKindRemuxSegment     = "remux_segment"

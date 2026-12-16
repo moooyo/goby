@@ -1,6 +1,7 @@
 package mediaplane
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync/atomic"
 
 	"github.com/moooyo/goby/internal/kernel/subtitle"
 )
@@ -44,16 +46,20 @@ type SharedFontMatch struct {
 	RelPath   string
 }
 
-// SharedFontLibrary provides read-only, os.Root-confined access and in-memory
-// SFNT family/full/PostScript name indexing over an operator-managed font
-// directory (GOBY_FONT_DIR). After construction all read operations are
-// lock-free and safe for concurrent use.
-type SharedFontLibrary struct {
-	dir    string
-	root   *os.Root
+type sharedFontIndex struct {
 	byKey  map[string]SharedFontEntry
 	byName map[string][]SharedFontMatch
 	order  []SharedFontEntry
+}
+
+// SharedFontLibrary provides read-only, os.Root-confined access and in-memory
+// SFNT family/full/PostScript name indexing over an operator-managed font
+// directory (GOBY_FONT_DIR). All read operations are lock-free via atomic
+// snapshot pointers and safe for concurrent use.
+type SharedFontLibrary struct {
+	dir  string
+	root *os.Root
+	idx  atomic.Pointer[sharedFontIndex]
 }
 
 // IsSharedFontKey reports whether key has the canonical "shared-<64 lowercase hex>" format.
@@ -74,11 +80,12 @@ func IsSharedFontKey(key string) bool {
 	return true
 }
 
-// OpenSharedFontLibrary opens dir through os.Root and scans up to 4,096 font
-// files (.ttf, .otf, .ttc, .woff, .woff2), indexing their OpenType/TrueType
-// name tables in memory without retaining raw font bytes in RAM.
+// OpenSharedFontLibraryDeferred validates dir and opens its confined os.Root
+// without scanning font files yet. Callers with a warm goby-cpu-worker pool
+// invoke Scan(ctx, scanner) after helper startup so SFNT/TTC name indexing uses
+// HarfBuzz scan_font_names over zero-copy SCM_RIGHTS + mmap.
 // Passing an empty dir returns (nil, nil).
-func OpenSharedFontLibrary(dir string) (*SharedFontLibrary, error) {
+func OpenSharedFontLibraryDeferred(dir string) (*SharedFontLibrary, error) {
 	trimmed := strings.TrimSpace(dir)
 	if trimmed == "" {
 		return nil, nil
@@ -100,14 +107,54 @@ func OpenSharedFontLibrary(dir string) (*SharedFontLibrary, error) {
 	}
 
 	lib := &SharedFontLibrary{
-		dir:    absDir,
-		root:   root,
+		dir:  absDir,
+		root: root,
+	}
+	lib.idx.Store(&sharedFontIndex{
 		byKey:  make(map[string]SharedFontEntry),
 		byName: make(map[string][]SharedFontMatch),
+	})
+	return lib, nil
+}
+
+// OpenSharedFontLibrary opens dir through os.Root and scans up to 4,096 font
+// files (.ttf, .otf, .ttc, .woff, .woff2), indexing their OpenType/TrueType
+// name tables in memory without retaining raw font bytes in RAM.
+// Passing an empty dir returns (nil, nil).
+func OpenSharedFontLibrary(dir string) (*SharedFontLibrary, error) {
+	return OpenSharedFontLibraryWithScanner(context.Background(), dir, nil)
+}
+
+// OpenSharedFontLibraryWithScanner opens dir and indexes fonts preferring
+// scanner (typically HarfBuzz `scan_font_names` in goby-cpu-worker over
+// zero-copy SCM_RIGHTS + mmap), falling back cleanly to pure-Go SFNT parsing
+// when scanner is nil or unavailable.
+func OpenSharedFontLibraryWithScanner(ctx context.Context, dir string, scanner ExternalFontNameScanner) (*SharedFontLibrary, error) {
+	lib, err := OpenSharedFontLibraryDeferred(dir)
+	if err != nil || lib == nil {
+		return lib, err
+	}
+	if err := lib.Scan(ctx, scanner); err != nil {
+		_ = lib.Close()
+		return nil, err
+	}
+	return lib, nil
+}
+
+// Scan walks the confined font directory and atomically replaces the in-memory
+// name index. When scanner is non-nil, files are hashed sequentially and passed
+// as read-only *os.File descriptors to HarfBuzz without buffering large CJK
+// TTCs into Go heap.
+func (l *SharedFontLibrary) Scan(ctx context.Context, scanner ExternalFontNameScanner) error {
+	if l == nil || l.root == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 
 	var relPaths []string
-	walkErr := fs.WalkDir(root.FS(), ".", func(p string, d fs.DirEntry, wErr error) error {
+	walkErr := fs.WalkDir(l.root.FS(), ".", func(p string, d fs.DirEntry, wErr error) error {
 		if wErr != nil {
 			return nil
 		}
@@ -127,51 +174,99 @@ func OpenSharedFontLibrary(dir string) (*SharedFontLibrary, error) {
 		return nil
 	})
 	if walkErr != nil && !errors.Is(walkErr, fs.SkipAll) {
-		_ = root.Close()
-		return nil, fmt.Errorf("mediaplane: scan font dir %q: %w", absDir, walkErr)
+		return fmt.Errorf("mediaplane: scan font dir %q: %w", l.dir, walkErr)
 	}
 	sort.Strings(relPaths)
 
+	next := &sharedFontIndex{
+		byKey:  make(map[string]SharedFontEntry, len(relPaths)),
+		byName: make(map[string][]SharedFontMatch, len(relPaths)*2),
+		order:  make([]SharedFontEntry, 0, len(relPaths)),
+	}
+
 	for _, rel := range relPaths {
-		f, err := root.Open(rel)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		f, err := l.root.Open(rel)
 		if err != nil {
 			continue
 		}
-		data, readErr := io.ReadAll(io.LimitReader(f, maxFontSubsetInputBytes+1))
-		_ = f.Close()
-		if readErr != nil || len(data) == 0 || len(data) > maxFontSubsetInputBytes {
-			continue
+
+		var (
+			key   string
+			size  int64
+			faces []subtitle.FontFaceNames
+			valid bool
+		)
+
+		if scanner != nil {
+			hasher := sha256.New()
+			n, copyErr := io.Copy(hasher, io.LimitReader(f, maxFontSubsetInputBytes+1))
+			if copyErr != nil || n == 0 || n > maxFontSubsetInputBytes {
+				_ = f.Close()
+				continue
+			}
+			key = SharedFontKeyPrefix + hex.EncodeToString(hasher.Sum(nil))
+			if _, dup := next.byKey[key]; dup {
+				_ = f.Close()
+				continue
+			}
+			size = n
+
+			scanned := false
+			if _, seekErr := f.Seek(0, io.SeekStart); seekErr == nil {
+				if hbFaces, hbValid, serr := scanner(ctx, f, nil); serr == nil {
+					faces = hbFaces
+					valid = hbValid
+					scanned = true
+				}
+			}
+			if !scanned {
+				if _, seekErr := f.Seek(0, io.SeekStart); seekErr == nil {
+					if data, rErr := io.ReadAll(io.LimitReader(f, maxFontSubsetInputBytes+1)); rErr == nil && len(data) > 0 && len(data) <= maxFontSubsetInputBytes {
+						faces, valid = subtitle.ParseSFNTNames(data)
+					}
+				}
+			}
+			_ = f.Close()
+		} else {
+			data, readErr := io.ReadAll(io.LimitReader(f, maxFontSubsetInputBytes+1))
+			_ = f.Close()
+			if readErr != nil || len(data) == 0 || len(data) > maxFontSubsetInputBytes {
+				continue
+			}
+			sum := sha256.Sum256(data)
+			key = SharedFontKeyPrefix + hex.EncodeToString(sum[:])
+			if _, dup := next.byKey[key]; dup {
+				continue
+			}
+			size = int64(len(data))
+			faces, valid = subtitle.ParseSFNTNames(data)
 		}
 
-		sum := sha256.Sum256(data)
-		key := SharedFontKeyPrefix + hex.EncodeToString(sum[:])
-		if _, dup := lib.byKey[key]; dup {
-			continue
-		}
-
-		faces, valid := subtitle.ParseSFNTNames(data)
 		filename := path.Base(rel)
 		entry := SharedFontEntry{
 			Key:      key,
 			RelPath:  rel,
 			Filename: filename,
-			Size:     int64(len(data)),
+			Size:     size,
 			Faces:    faces,
 			Valid:    valid,
 		}
-		lib.byKey[key] = entry
-		lib.order = append(lib.order, entry)
+		next.byKey[key] = entry
+		next.order = append(next.order, entry)
 
 		addName := func(norm string, faceIdx uint32) {
 			if norm == "" {
 				return
 			}
-			for _, existing := range lib.byName[norm] {
+			for _, existing := range next.byName[norm] {
 				if existing.Key == key && existing.FaceIndex == faceIdx {
 					return
 				}
 			}
-			lib.byName[norm] = append(lib.byName[norm], SharedFontMatch{
+			next.byName[norm] = append(next.byName[norm], SharedFontMatch{
 				Key:       key,
 				FaceIndex: faceIdx,
 				Filename:  filename,
@@ -192,7 +287,15 @@ func OpenSharedFontLibrary(dir string) (*SharedFontLibrary, error) {
 		}
 	}
 
-	return lib, nil
+	l.idx.Store(next)
+	return nil
+}
+
+func (l *SharedFontLibrary) snapshot() *sharedFontIndex {
+	if l == nil {
+		return nil
+	}
+	return l.idx.Load()
 }
 
 // Close releases the underlying confined os.Root descriptor.
@@ -205,31 +308,47 @@ func (l *SharedFontLibrary) Close() error {
 
 // Count returns the number of unique font files indexed in this library.
 func (l *SharedFontLibrary) Count() int {
-	if l == nil {
+	snap := l.snapshot()
+	if snap == nil {
 		return 0
 	}
-	return len(l.order)
+	return len(snap.order)
 }
 
 // LookupKey returns the indexed metadata for a shared font key.
 func (l *SharedFontLibrary) LookupKey(key string) (SharedFontEntry, bool) {
-	if l == nil || !IsSharedFontKey(key) {
+	if !IsSharedFontKey(key) {
 		return SharedFontEntry{}, false
 	}
-	e, ok := l.byKey[key]
+	snap := l.snapshot()
+	if snap == nil {
+		return SharedFontEntry{}, false
+	}
+	e, ok := snap.byKey[key]
 	return e, ok
 }
 
-// ReadFont reads the raw bytes of an indexed shared font through the confined
-// os.Root, enforcing maxFontSubsetInputBytes.
-func (l *SharedFontLibrary) ReadFont(key string) ([]byte, SharedFontEntry, error) {
+// OpenFontFile opens an indexed shared font as a read-only *os.File through the
+// confined os.Root so callers can pass the FD directly via SCM_RIGHTS to
+// goby-cpu-worker for zero-copy mmap subsetting.
+func (l *SharedFontLibrary) OpenFontFile(key string) (*os.File, SharedFontEntry, error) {
 	entry, ok := l.LookupKey(key)
-	if !ok {
+	if !ok || l.root == nil {
 		return nil, SharedFontEntry{}, ErrBlobNotFound
 	}
 	f, err := l.root.Open(entry.RelPath)
 	if err != nil {
 		return nil, SharedFontEntry{}, ErrBlobNotFound
+	}
+	return f, entry, nil
+}
+
+// ReadFont reads the raw bytes of an indexed shared font through the confined
+// os.Root, enforcing maxFontSubsetInputBytes.
+func (l *SharedFontLibrary) ReadFont(key string) ([]byte, SharedFontEntry, error) {
+	f, entry, err := l.OpenFontFile(key)
+	if err != nil {
+		return nil, SharedFontEntry{}, err
 	}
 	defer func() { _ = f.Close() }()
 
@@ -246,7 +365,8 @@ func (l *SharedFontLibrary) ReadFont(key string) ([]byte, SharedFontEntry, error
 // MatchReferencedFonts returns deduplicated shared font matches for any
 // normalized ASS font name in referencedFonts, preserving deterministic order.
 func (l *SharedFontLibrary) MatchReferencedFonts(referencedFonts []string) []SharedFontMatch {
-	if l == nil || len(referencedFonts) == 0 || len(l.byName) == 0 {
+	snap := l.snapshot()
+	if snap == nil || len(referencedFonts) == 0 || len(snap.byName) == 0 {
 		return nil
 	}
 	type matchKey struct {
@@ -261,7 +381,7 @@ func (l *SharedFontLibrary) MatchReferencedFonts(referencedFonts []string) []Sha
 		if norm == "" {
 			continue
 		}
-		for _, m := range l.byName[norm] {
+		for _, m := range snap.byName[norm] {
 			mk := matchKey{key: m.Key, face: m.FaceIndex}
 			if _, dup := seen[mk]; dup {
 				continue

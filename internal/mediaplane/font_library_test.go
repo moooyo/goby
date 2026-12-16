@@ -3,6 +3,7 @@ package mediaplane
 import (
 	"bytes"
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/moooyo/goby/internal/kernel/subtitle"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/storage"
@@ -272,5 +274,50 @@ Dialogue: 0,0:00:04.00,0:00:06.00,Sign,,0,0,0,,测试字幕
 	hPass.ServeHTTP(recP304, reqP304)
 	if recP304.Code != http.StatusNotModified {
 		t.Fatalf("passthrough 304 status = %d, want 304", recP304.Code)
+	}
+}
+
+func TestSharedFontLibraryWithExternalHarfBuzzScanner(t *testing.T) {
+	ctx := context.Background()
+	fontDir := t.TempDir()
+	// Write a non-Go-parseable dummy payload with .ttf extension to prove
+	// OpenSharedFontLibraryWithScanner trusts the HarfBuzz scanner over Go SFNT.
+	if err := os.WriteFile(filepath.Join(fontDir, "ExternalScanned.ttf"), []byte("FAKE-HARFBUZZ-FONT-DATA"), 0o600); err != nil {
+		t.Fatalf("write dummy font: %v", err)
+	}
+
+	var calls atomic.Int32
+	lib, err := OpenSharedFontLibraryWithScanner(ctx, fontDir, func(_ context.Context, inFile *os.File, data []byte) ([]subtitle.FontFaceNames, bool, error) {
+		if inFile == nil || data != nil {
+			t.Errorf("expected zero-copy *os.File in shared font scan, got inFile=%v dataLen=%d", inFile, len(data))
+		}
+		if pos, serr := inFile.Seek(0, io.SeekCurrent); serr != nil || pos != 0 {
+			t.Errorf("expected file descriptor rewound to offset 0, got pos=%d err=%v", pos, serr)
+		}
+		calls.Add(1)
+		return []subtitle.FontFaceNames{
+			{FaceIndex: 0, Names: []string{"harfbuzz family sc"}},
+			{FaceIndex: 1, Names: []string{"harfbuzz family tc"}},
+		}, true, nil
+	})
+	if err != nil {
+		t.Fatalf("OpenSharedFontLibraryWithScanner: %v", err)
+	}
+	defer func() { _ = lib.Close() }()
+
+	if calls.Load() != 1 {
+		t.Fatalf("expected 1 external scanner call, got %d", calls.Load())
+	}
+	matches := lib.MatchReferencedFonts([]string{"@HarfBuzz Family TC"})
+	if len(matches) != 1 || matches[0].FaceIndex != 1 {
+		t.Fatalf("MatchReferencedFonts = %+v, want face 1", matches)
+	}
+	f, ent, err := lib.OpenFontFile(matches[0].Key)
+	if err != nil {
+		t.Fatalf("OpenFontFile: %v", err)
+	}
+	_ = f.Close()
+	if ent.Filename != "ExternalScanned.ttf" {
+		t.Fatalf("OpenFontFile entry filename = %q, want ExternalScanned.ttf", ent.Filename)
 	}
 }

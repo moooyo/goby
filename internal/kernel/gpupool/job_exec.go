@@ -23,6 +23,7 @@ func DefaultLaneForJobKind(kind string) string {
 	case helperwire.JobKindTranscode,
 		helperwire.JobKindResizeImage,
 		helperwire.JobKindSubsetFont,
+		helperwire.JobKindScanFontNames,
 		helperwire.JobKindBuildIndex,
 		helperwire.JobKindRemuxInit,
 		helperwire.JobKindRemuxSegment,

@@ -5,14 +5,17 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/cmaf/cmaftest"
+	"github.com/moooyo/goby/internal/kernel/subtitle"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/storage"
@@ -154,6 +157,130 @@ func TestServePGSManifestAndChunkedWindows(t *testing.T) {
 	h.ServeHTTP(rec404, httptest.NewRequest(http.MethodGet, win99URL, nil))
 	if rec404.Code != http.StatusNotFound {
 		t.Fatalf("window 99 status=%d, want 404", rec404.Code)
+	}
+}
+
+type countingPGSBlobStore struct {
+	*blob.LocalCAS
+	fullGets  atomic.Int32
+	rangeGets atomic.Int32
+	sideGets  atomic.Int32
+}
+
+func (c *countingPGSBlobStore) Get(ctx context.Context, key string) (io.ReadCloser, int64, error) {
+	c.fullGets.Add(1)
+	return c.LocalCAS.Get(ctx, key)
+}
+
+func (c *countingPGSBlobStore) OpenRange(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error) {
+	c.rangeGets.Add(1)
+	return c.LocalCAS.OpenRange(ctx, key, offset, length)
+}
+
+func (c *countingPGSBlobStore) GetSidecar(ctx context.Context, blobKey, suffix string) ([]byte, error) {
+	c.sideGets.Add(1)
+	return c.LocalCAS.GetSidecar(ctx, blobKey, suffix)
+}
+
+func TestPGSPrecomputedSidecarAndByteRangeRead(t *testing.T) {
+	ctx := context.Background()
+	cas, err := blob.NewLocalCAS(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalCAS: %v", err)
+	}
+	store := &countingPGSBlobStore{LocalCAS: cas}
+
+	var sup bytes.Buffer
+	sup.Write(buildPGSTestDS(2_000, 0x80, 1))
+	sup.Write(buildPGSTestDS(8_000, 0x00, 0))
+	offEpoch2 := sup.Len()
+	sup.Write(buildPGSTestDS(58_000, 0x80, 1))
+	sup.Write(buildPGSTestDS(64_000, 0x00, 1))
+	sup.Write(buildPGSTestDS(69_000, 0x00, 0))
+	endWin1 := sup.Len()
+	supBytes := sup.Bytes()
+
+	pgsKey, _, err := store.Put(ctx, bytes.NewReader(supBytes))
+	if err != nil {
+		t.Fatalf("put pgs: %v", err)
+	}
+	precomputed, err := subtitle.BuildPGSWindowManifest(supBytes, subtitle.DefaultPGSWindowMS)
+	if err != nil {
+		t.Fatalf("BuildPGSWindowManifest: %v", err)
+	}
+	encoded, err := json.Marshal(precomputed)
+	if err != nil {
+		t.Fatalf("marshal manifest: %v", err)
+	}
+	if err := blob.PutSidecar(ctx, store, pgsKey, blob.SidecarPGSManifest, encoded); err != nil {
+		t.Fatalf("PutSidecar: %v", err)
+	}
+
+	signer, err := ticket.NewSigner(ticket.KeyRing{
+		ActiveEpoch: 1,
+		Keys:        map[uint32][]byte{1: []byte("0123456789abcdef0123456789abcdef")},
+	})
+	if err != nil {
+		t.Fatalf("NewSigner: %v", err)
+	}
+	memBackend, err := storage.NewMemoryBackendFromMap(map[string][]byte{"bd/movie.mkv": []byte("mkv")})
+	if err != nil {
+		t.Fatalf("NewMemoryBackendFromMap: %v", err)
+	}
+	asset := AssetMeta{
+		AssetID:       79,
+		RelPath:       "bd/movie.mkv",
+		MediaRevision: 1,
+		Subtitles:     []SubtitleMeta{{Index: 3, Codec: "pgs", Language: "en", BlobKey: pgsKey}},
+	}
+	svc, err := NewService(Config{
+		Signer:       signer,
+		DerivedBlobs: store,
+		Assets:       &mapAssetResolver{assets: map[int64]AssetMeta{79: asset}, backend: memBackend},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	tok, _, err := signer.Sign(ticket.Claims{
+		UserID:        1,
+		SessionID:     1,
+		AssetID:       79,
+		MediaRevision: 1,
+		AuthGen:       1,
+		AllowedPrefix: "/media/v1/assets/79/",
+	}, time.Now(), time.Hour)
+	if err != nil {
+		t.Fatalf("Sign: %v", err)
+	}
+
+	h := svc.Handler()
+	manifestURL := svc.PlanPGSManifestURL(asset, asset.Subtitles[0], tok)
+	recM := httptest.NewRecorder()
+	h.ServeHTTP(recM, httptest.NewRequest(http.MethodGet, manifestURL, nil))
+	if recM.Code != http.StatusOK {
+		t.Fatalf("GET manifest status=%d body=%s", recM.Code, recM.Body.String())
+	}
+	if store.sideGets.Load() != 1 || store.fullGets.Load() != 0 {
+		t.Fatalf("manifest read expected sideGets=1 fullGets=0, got sideGets=%d fullGets=%d",
+			store.sideGets.Load(), store.fullGets.Load())
+	}
+
+	var resp PGSManifestResponse
+	if err := json.Unmarshal(recM.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode manifest: %v", err)
+	}
+	win1URL := strings.Replace(resp.WindowURLTemplate, "{window}", "1", 1)
+	recW1 := httptest.NewRecorder()
+	h.ServeHTTP(recW1, httptest.NewRequest(http.MethodGet, win1URL, nil))
+	if recW1.Code != http.StatusOK {
+		t.Fatalf("GET window 1 status=%d body=%s", recW1.Code, recW1.Body.String())
+	}
+	if !bytes.Equal(recW1.Body.Bytes(), supBytes[offEpoch2:endWin1]) {
+		t.Fatalf("window 1 bytes mismatch: got %d want %d", recW1.Body.Len(), endWin1-offEpoch2)
+	}
+	if store.rangeGets.Load() != 1 || store.fullGets.Load() != 0 {
+		t.Fatalf("window read expected rangeGets=1 fullGets=0, got rangeGets=%d fullGets=%d",
+			store.rangeGets.Load(), store.fullGets.Load())
 	}
 }
 

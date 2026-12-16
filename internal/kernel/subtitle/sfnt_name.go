@@ -23,15 +23,16 @@ const (
 // FontFaceNames holds the normalized family/full/PostScript names extracted
 // from one SFNT face inside a TTF, OTF, or TTC container.
 type FontFaceNames struct {
-	FaceIndex uint32
-	Names     []string
+	FaceIndex uint32   `json:"face_index"`
+	Names     []string `json:"names"`
 }
 
-// ParseSFNTNames parses the OpenType/TrueType `name` table of a TTF, OTF, or
-// TTC font payload and returns normalized lowercase names (NameID 1 Family,
-// 4 Full, 6 PostScript, 16 Typographic Family) across all languages (including
-// UTF-16BE CJK entries). Returns (nil, false) for non-SFNT inputs (such as
-// WOFF/WOFF2 or malformed data).
+// ParseSFNTNames is the pure-Go fallback parser for the OpenType/TrueType
+// `name` table of a TTF, OTF, or TTC font payload (used in unit tests or when
+// the resident goby-cpu-worker HarfBuzz `scan_font_names` op is unavailable).
+// Returns normalized lowercase names (NameID 1 Family, 4 Full, 6 PostScript,
+// 16 Typographic Family) across all languages (including UTF-16BE CJK entries).
+// Returns (nil, false) for non-SFNT inputs (such as WOFF/WOFF2 or malformed data).
 func ParseSFNTNames(data []byte) ([]FontFaceNames, bool) {
 	if len(data) < 12 {
 		return nil, false
