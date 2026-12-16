@@ -211,3 +211,133 @@ func TestRevocationCacheConcurrentAllOpsRace(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestRevocationCacheOverflowMigrationFromDensePreservesRevocationAndRaceFree(t *testing.T) {
+	now := time.Now().UTC()
+
+	// 1. Fresh cache (overflowCount == 0): user 42 starts disabled in dense slot,
+	//    then migrates to overflow via PolicyVersion > maxPackedPolicyVersion.
+	rc := NewRevocationCache()
+	rc.ApplyUserAuthState(UserAuthState{
+		UserID:        42,
+		AuthGen:       2,
+		PolicyVersion: 1,
+		Disabled:      true,
+	})
+	if rc.overflowCount.Load() != 0 {
+		t.Fatalf("expected overflowCount == 0 before migration, got %d", rc.overflowCount.Load())
+	}
+	if err := rc.CheckTicket(ticket.Claims{UserID: 42, AuthGen: 2, PolicyVersion: 1}, now); !errors.Is(err, ErrRevoked) {
+		t.Fatalf("disabled dense user must be revoked, got %v", err)
+	}
+
+	overflowPolicy := maxPackedPolicyVersion + 5
+	rc.ApplyUserAuthState(UserAuthState{
+		UserID:        42,
+		AuthGen:       2,
+		PolicyVersion: overflowPolicy,
+		Disabled:      false, // same AuthGen must keep Disabled=true monotonically
+	})
+	if rc.overflowCount.Load() != 1 {
+		t.Fatalf("overflowCount after dense migration = %d, want 1", rc.overflowCount.Load())
+	}
+	if rc.UserStateLen() != 1 {
+		t.Fatalf("UserStateLen after dense migration = %d, want 1", rc.UserStateLen())
+	}
+	if err := rc.CheckTicket(ticket.Claims{UserID: 42, AuthGen: 2, PolicyVersion: overflowPolicy}, now); !errors.Is(err, ErrRevoked) {
+		t.Fatalf("disabled user bypassed after PolicyVersion overflow migration: err=%v, want ErrRevoked", err)
+	}
+
+	// 2. Fresh cache (overflowCount == 0): stale AuthGen with overflow PolicyVersion
+	//    triggers migration even when merge produces changed=false vs dense state.
+	rcStale := NewRevocationCache()
+	rcStale.ApplyUserAuthState(UserAuthState{
+		UserID:        43,
+		AuthGen:       10,
+		PolicyVersion: 1,
+		Disabled:      true,
+	})
+	rcStale.ApplyUserAuthState(UserAuthState{
+		UserID:        43,
+		AuthGen:       1,
+		PolicyVersion: maxPackedPolicyVersion + 1,
+		Disabled:      false,
+	})
+	if rcStale.overflowCount.Load() != 1 {
+		t.Fatalf("rcStale overflowCount = %d, want 1", rcStale.overflowCount.Load())
+	}
+	if err := rcStale.CheckTicket(ticket.Claims{UserID: 43, AuthGen: 10, PolicyVersion: 1}, now); !errors.Is(err, ErrRevoked) {
+		t.Fatalf("disabled user bypassed after stale-AuthGen overflow migration: err=%v, want ErrRevoked", err)
+	}
+
+	// 3. Concurrent lock-free readers must NEVER observe an intermediate bypass
+	//    while dense slots migrate into overflowSnap under -race.
+	for round := range 20 {
+		rcRace := NewRevocationCache()
+		uid := int64(100 + round)
+		rcRace.ApplyUserAuthState(UserAuthState{
+			UserID:        uid,
+			AuthGen:       2,
+			PolicyVersion: 1,
+			Disabled:      true,
+		})
+		claims := ticket.Claims{UserID: uid, AuthGen: maxPackedAuthGen + 10, PolicyVersion: maxPackedPolicyVersion + 10}
+		if err := rcRace.CheckTicket(claims, now); !errors.Is(err, ErrRevoked) {
+			t.Fatalf("round %d initial CheckTicket = %v, want ErrRevoked", round, err)
+		}
+
+		stop := make(chan struct{})
+		var (
+			wg        sync.WaitGroup
+			bypassErr error
+			errOnce   sync.Once
+		)
+		for range 8 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+						if err := rcRace.CheckTicket(claims, now); !errors.Is(err, ErrRevoked) {
+							errOnce.Do(func() { bypassErr = err })
+							return
+						}
+					}
+				}
+			}()
+		}
+
+		// Concurrent dense updates racing with the overflow migration.
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for g := int64(3); g <= 50; g++ {
+				rcRace.ApplyUserAuthState(UserAuthState{
+					UserID:        uid,
+					AuthGen:       g,
+					PolicyVersion: 1,
+					Disabled:      true,
+				})
+			}
+		}()
+
+		rcRace.ApplyUserAuthState(UserAuthState{
+			UserID:        uid,
+			AuthGen:       maxPackedAuthGen + 10,
+			PolicyVersion: maxPackedPolicyVersion + 10,
+			Disabled:      true,
+		})
+
+		close(stop)
+		wg.Wait()
+		if bypassErr != nil {
+			t.Fatalf("round %d concurrent reader observed bypass during overflow migration: got %v, want ErrRevoked", round, bypassErr)
+		}
+		if err := rcRace.CheckTicket(claims, now); !errors.Is(err, ErrRevoked) {
+			t.Fatalf("round %d post-migration CheckTicket = %v, want ErrRevoked", round, err)
+		}
+	}
+}

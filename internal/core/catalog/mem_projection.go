@@ -786,6 +786,10 @@ func (s *Service) refreshProjectionItems(ctx context.Context, libraryID int64, g
 		return
 	}
 
+	if len(oldSnap.libs) == 0 {
+		return
+	}
+
 	// Determine whether any affected library is currently warmed in the snapshot.
 	affectedLibs := make(map[int64]struct{})
 	if libraryID > 0 {
@@ -800,14 +804,22 @@ func (s *Service) refreshProjectionItems(ctx context.Context, libraryID int64, g
 			}
 		}
 	}
-	if len(affectedLibs) == 0 {
+	// When libraryID == 0, newly inserted items are absent from oldSnap.allByID;
+	// load them first so we can discover whether they belong to a warmed library.
+	if len(affectedLibs) == 0 && libraryID > 0 {
 		return
 	}
 
 	fetched, err := s.loadProjectionItemsByIDs(ctx, ids)
 	if err != nil {
-		for libID := range affectedLibs {
-			s.memProj.evictLibrary(libID, true)
+		if len(affectedLibs) > 0 {
+			for libID := range affectedLibs {
+				s.memProj.evictLibrary(libID, true)
+			}
+		} else {
+			for libID := range oldSnap.libs {
+				s.memProj.evictLibrary(libID, true)
+			}
 		}
 		return
 	}
@@ -824,6 +836,9 @@ func (s *Service) refreshProjectionItems(ctx context.Context, libraryID int64, g
 		if _, warmed := oldSnap.libs[it.Summary.LibraryID]; warmed {
 			affectedLibs[it.Summary.LibraryID] = struct{}{}
 		}
+	}
+	if len(affectedLibs) == 0 {
+		return
 	}
 
 	s.memProj.writeMu.Lock()

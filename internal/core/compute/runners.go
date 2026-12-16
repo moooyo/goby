@@ -696,6 +696,28 @@ func (c *helperLiveSeekController) state() (activeEpoch uint32, maxSegs int) {
 	return activeEpoch, maxSegs
 }
 
+// evictArenasBefore removes and releases all ArenaFiles belonging to epochs
+// strictly older than curEpoch once the stream reader has advanced past them.
+func (c *helperLiveSeekController) evictArenasBefore(curEpoch uint32) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	var toRelease []*segcache.ArenaFile
+	for ep, a := range c.arenas {
+		if ep < curEpoch {
+			if a != nil {
+				toRelease = append(toRelease, a)
+			}
+			delete(c.arenas, ep)
+		}
+	}
+	c.mu.Unlock()
+	for _, a := range toRelease {
+		_ = a.Release()
+	}
+}
+
 func (c *helperLiveSeekController) close() {
 	c.mu.Lock()
 	if c.closed {
@@ -812,6 +834,7 @@ func consumeSeekableMediaFrameParts(
 			openSeg = -1
 			lastFinalizedSeg = -1
 			resetAccum()
+			ctrl.evictArenasBefore(curEpoch)
 		}
 
 		arena := ctrl.arenaForEpoch(hdr.StreamEpoch)

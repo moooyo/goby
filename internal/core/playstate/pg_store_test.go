@@ -2,10 +2,16 @@ package playstate
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func TestPGUpsertProgressBatchSQLPreservesHOTInvariants(t *testing.T) {
@@ -297,6 +303,234 @@ func TestContainerDeltaSafeNextUpFallbackConditions(t *testing.T) {
 				t.Fatalf("isContainerDeltaSafe(%s) = %v, want %v", tc.name, got, tc.want)
 			}
 		})
+	}
+}
+
+type fakeWatchedRow struct {
+	scanFn func(dest ...any) error
+}
+
+func (r fakeWatchedRow) Scan(dest ...any) error {
+	return r.scanFn(dest...)
+}
+
+type fakeSerializedWatchedDB struct {
+	advisoryMu sync.Mutex
+	stateMu    sync.Mutex
+	watched    bool
+}
+
+type fakeWatchedTx struct {
+	db             *fakeSerializedWatchedDB
+	locked         bool
+	lockCalls      int
+	queryCalls     int
+	committed      bool
+	rolledBack     bool
+	execErr        error
+	lockUserID     int64
+	lockItemID     int64
+	executedSQLs   []string
+	pendingWatched *bool
+	releaseOnEnd   bool
+}
+
+func (tx *fakeWatchedTx) Exec(_ context.Context, sql string, arguments ...any) (pgconn.CommandTag, error) {
+	tx.executedSQLs = append(tx.executedSQLs, sql)
+	if tx.execErr != nil {
+		return pgconn.CommandTag{}, tx.execErr
+	}
+	if sql == pgLockUserItemStateSQL {
+		tx.lockCalls++
+		if len(arguments) == 2 {
+			tx.lockUserID, _ = arguments[0].(int64)
+			tx.lockItemID, _ = arguments[1].(int64)
+		}
+		if tx.db != nil && !tx.locked {
+			tx.db.advisoryMu.Lock()
+			tx.locked = true
+			tx.releaseOnEnd = true
+		}
+	}
+	return pgconn.CommandTag{}, nil
+}
+
+func (tx *fakeWatchedTx) QueryRow(_ context.Context, sql string, args ...any) pgx.Row {
+	tx.executedSQLs = append(tx.executedSQLs, sql)
+	tx.queryCalls++
+	userID, _ := args[0].(int64)
+	itemID, _ := args[1].(int64)
+	now := time.Now().UTC()
+
+	var prevWatched, newWatched bool
+	if tx.db != nil {
+		tx.db.stateMu.Lock()
+		prevWatched = tx.db.watched
+		tx.db.stateMu.Unlock()
+	}
+	switch sql {
+	case pgSetWatchedTrueSQL, pgRecordStoppedCompletedSQL:
+		newWatched = true
+	case pgSetWatchedFalseSQL:
+		newWatched = false
+	}
+	tx.pendingWatched = &newWatched
+
+	return fakeWatchedRow{scanFn: func(dest ...any) error {
+		*(dest[0].(*int64)) = userID
+		*(dest[1].(*int64)) = itemID
+		*(dest[2].(*bool)) = newWatched
+		*(dest[3].(*int64)) = 0
+		*(dest[4].(*int32)) = 1
+		*(dest[5].(*bool)) = false
+		*(dest[6].(**time.Time)) = &now
+		*(dest[7].(*int64)) = 0
+		*(dest[8].(*int64)) = 0
+		*(dest[9].(*string)) = ""
+		if sql == pgRecordStoppedCompletedSQL {
+			*(dest[10].(*bool)) = false
+			*(dest[11].(*bool)) = prevWatched
+		} else {
+			*(dest[10].(*bool)) = prevWatched
+		}
+		return nil
+	}}
+}
+
+func (tx *fakeWatchedTx) Commit(_ context.Context) error {
+	tx.committed = true
+	if tx.db != nil && tx.pendingWatched != nil {
+		tx.db.stateMu.Lock()
+		tx.db.watched = *tx.pendingWatched
+		tx.db.stateMu.Unlock()
+	}
+	if tx.releaseOnEnd && tx.locked {
+		tx.locked = false
+		tx.db.advisoryMu.Unlock()
+	}
+	return nil
+}
+
+func (tx *fakeWatchedTx) Rollback(_ context.Context) error {
+	tx.rolledBack = true
+	if tx.releaseOnEnd && tx.locked {
+		tx.locked = false
+		tx.db.advisoryMu.Unlock()
+	}
+	return nil
+}
+
+func TestPGStoreWatchedMutationsSerializeWithAdvisoryLock(t *testing.T) {
+	// 1. Contract assertions on pgLockUserItemStateSQL: must serialize per (user_id, item_id)
+	//    via 64-bit hashtextextended in a namespace disjoint from goby_ucs container locks.
+	for _, must := range []string{
+		"pg_advisory_xact_lock(",
+		"hashtextextended(",
+		"'goby_uis:'",
+		"$1::bigint::text",
+		"$2::bigint::text",
+	} {
+		if !strings.Contains(pgLockUserItemStateSQL, must) {
+			t.Fatalf("pgLockUserItemStateSQL missing %q:\n%s", must, pgLockUserItemStateSQL)
+		}
+	}
+	if strings.Contains(pgLockUserItemStateSQL, "'goby_ucs:'") {
+		t.Fatal("pgLockUserItemStateSQL must not reuse container rollup lock namespace 'goby_ucs:'")
+	}
+
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	// 2. Verify execSetWatchedStateTx (true/false) and execRecordStoppedCompletedTx
+	//    always execute pgLockUserItemStateSQL as a separate statement BEFORE the upsert.
+	for _, tc := range []struct {
+		name      string
+		wantQuery string
+		run       func(tx *fakeWatchedTx) (ItemState, bool, error)
+	}{
+		{
+			name:      "set_watched_true",
+			wantQuery: pgSetWatchedTrueSQL,
+			run: func(tx *fakeWatchedTx) (ItemState, bool, error) {
+				st, prev, _, err := execSetWatchedStateTx(ctx, tx, 7, 42, true, now)
+				return st, prev, err
+			},
+		},
+		{
+			name:      "set_watched_false",
+			wantQuery: pgSetWatchedFalseSQL,
+			run: func(tx *fakeWatchedTx) (ItemState, bool, error) {
+				st, prev, _, err := execSetWatchedStateTx(ctx, tx, 7, 42, false, now)
+				return st, prev, err
+			},
+		},
+		{
+			name:      "record_stopped_completed",
+			wantQuery: pgRecordStoppedCompletedSQL,
+			run: func(tx *fakeWatchedTx) (ItemState, bool, error) {
+				st, _, prev, _, err := execRecordStoppedCompletedTx(ctx, tx, 7, 42, &now, 99, "ended")
+				return st, prev, err
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tx := &fakeWatchedTx{db: &fakeSerializedWatchedDB{}}
+			st, _, err := tc.run(tx)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if st.UserID != 7 || st.ItemID != 42 {
+				t.Fatalf("unexpected ItemState: %+v", st)
+			}
+			if !tx.committed || tx.lockCalls != 1 || tx.queryCalls != 1 {
+				t.Fatalf("unexpected tx state: committed=%v lockCalls=%d queryCalls=%d", tx.committed, tx.lockCalls, tx.queryCalls)
+			}
+			if tx.lockUserID != 7 || tx.lockItemID != 42 {
+				t.Fatalf("advisory lock args = (%d, %d), want (7, 42)", tx.lockUserID, tx.lockItemID)
+			}
+			if len(tx.executedSQLs) != 2 || tx.executedSQLs[0] != pgLockUserItemStateSQL || tx.executedSQLs[1] != tc.wantQuery {
+				t.Fatalf("unexpected SQL statement order: len=%d, firstIsLock=%v, secondIsExpected=%v",
+					len(tx.executedSQLs),
+					len(tx.executedSQLs) > 0 && tx.executedSQLs[0] == pgLockUserItemStateSQL,
+					len(tx.executedSQLs) > 1 && tx.executedSQLs[1] == tc.wantQuery,
+				)
+			}
+		})
+	}
+
+	// 3. Lock acquisition error aborts before upsert or commit.
+	lockFailTx := &fakeWatchedTx{execErr: errors.New("lock failed")}
+	if _, _, _, err := execSetWatchedStateTx(ctx, lockFailTx, 7, 42, true, now); err == nil {
+		t.Fatal("expected error when advisory lock fails")
+	}
+	if lockFailTx.queryCalls != 0 || lockFailTx.committed {
+		t.Fatalf("lock failure must skip upsert and commit: queryCalls=%d committed=%v", lockFailTx.queryCalls, lockFailTx.committed)
+	}
+
+	// 4. Two concurrent SetWatched(true) calls serialized by pgLockUserItemStateSQL
+	//    must yield a combined watchedFlipDelta of exactly +1 (never +2).
+	db := &fakeSerializedWatchedDB{}
+	start := make(chan struct{})
+	var totalDelta atomic.Int32
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			tx := &fakeWatchedTx{db: db}
+			st, prevWatched, _, err := execSetWatchedStateTx(ctx, tx, 7, 42, true, now)
+			if err != nil {
+				t.Errorf("concurrent execSetWatchedStateTx: %v", err)
+				return
+			}
+			totalDelta.Add(watchedFlipDelta(prevWatched, st.Watched))
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if got := totalDelta.Load(); got != 1 {
+		t.Fatalf("concurrent SetWatched(true) total watchedFlipDelta = %d, want 1", got)
 	}
 }
 

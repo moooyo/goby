@@ -274,10 +274,14 @@ export class WebCodecsPlaybackAdapter implements PlaybackAdapter {
   private videoAbort: AbortController | null = null;
   private audioAbort: AbortController | null = null;
   private epoch = 0;
+  private videoEpoch = 0;
+  private audioEpoch = 0;
 
   private clockSec = 0;
   private playing = false;
   private playbackRate = 1.0;
+  private volume = 1.0;
+  private muted = false;
   private lastTickWallMs = 0;
   private lastAudioCtxTimeSec: number | null = null;
   private rafId: number | null = null;
@@ -446,6 +450,8 @@ export class WebCodecsPlaybackAdapter implements PlaybackAdapter {
     const prefs = this.ctx.getPlaybackPrefs();
     this.playbackRate =
       Number.isFinite(prefs.playbackRate) && prefs.playbackRate > 0 ? prefs.playbackRate : 1.0;
+    this.volume = Number.isFinite(prefs.volume) ? Math.max(0, Math.min(1, prefs.volume)) : 1.0;
+    this.muted = Boolean(prefs.muted);
 
     const targetCanvas = this.resolveTargetCanvas();
     this.compositor = new WebCodecsVideoCompositor({
@@ -473,6 +479,7 @@ export class WebCodecsPlaybackAdapter implements PlaybackAdapter {
       ? this.opts.pcmAudioEngineFactory()
       : new PcmAudioEngine();
 
+    this.bindControlEvents();
     void this.bootstrapPipelines(this.epoch);
   }
 
@@ -482,10 +489,7 @@ export class WebCodecsPlaybackAdapter implements PlaybackAdapter {
     this.playing = true;
     this.lastTickWallMs = performance.now();
     this.lastAudioCtxTimeSec = this.pcmAudio?.getAudioContext()?.currentTime ?? null;
-    const audioCtx = this.pcmAudio?.getAudioContext();
-    if (audioCtx && (audioCtx.state === 'suspended' || audioCtx.state === 'interrupted')) {
-      void audioCtx.resume().catch(() => undefined);
-    }
+    this.syncPcmExternalState();
     this.startRafLoop();
   }
 
@@ -493,6 +497,25 @@ export class WebCodecsPlaybackAdapter implements PlaybackAdapter {
     if (this.disposed) return;
     this.playing = false;
     this.stopRafLoop();
+    this.syncPcmExternalState();
+  }
+
+  setPlaybackRate(rate: number): void {
+    if (this.disposed) return;
+    if (!Number.isFinite(rate) || rate <= 0) return;
+    this.playbackRate = rate;
+    this.syncPcmExternalState();
+  }
+
+  setVolume(volume: number, muted?: boolean): void {
+    if (this.disposed) return;
+    if (Number.isFinite(volume)) {
+      this.volume = Math.max(0, Math.min(1, volume));
+    }
+    if (muted !== undefined) {
+      this.muted = Boolean(muted);
+    }
+    this.pcmAudio?.setVolume(this.volume, this.muted);
   }
 
   /**
@@ -508,7 +531,11 @@ export class WebCodecsPlaybackAdapter implements PlaybackAdapter {
     );
 
     this.epoch += 1;
+    this.videoEpoch += 1;
+    this.audioEpoch += 1;
     const seekEpoch = this.epoch;
+    const videoRunEpoch = this.videoEpoch;
+    const audioRunEpoch = this.audioEpoch;
     this.abortActivePumps();
     this.transport.abortAll();
 
@@ -519,12 +546,13 @@ export class WebCodecsPlaybackAdapter implements PlaybackAdapter {
     this.compositor?.flushAndSeek(clamped);
     this.pcmAudio?.flush(clamped);
     this.resetAudioDecoderForSeek();
+    this.syncPcmExternalState();
 
     if (this.activeVideoTrack) {
-      this.startVideoPump(this.activeVideoTrack, clamped * 1000, seekEpoch);
+      this.startVideoPump(this.activeVideoTrack, clamped * 1000, seekEpoch, videoRunEpoch);
     }
     if (this.activeAudioTrack) {
-      this.startAudioPump(this.activeAudioTrack, clamped * 1000, seekEpoch);
+      this.startAudioPump(this.activeAudioTrack, clamped * 1000, seekEpoch, audioRunEpoch);
     }
   }
 
@@ -534,15 +562,18 @@ export class WebCodecsPlaybackAdapter implements PlaybackAdapter {
     if (!nextTrack) return false;
 
     this.activeAudioTrack = nextTrack;
+    this.audioEpoch += 1;
+    const currentEpoch = this.epoch;
+    const switchAudioEpoch = this.audioEpoch;
     this.audioAbort?.abort();
     this.audioAbort = null;
     this.closeAudioDecoder();
     this.audioTrackCfg = null;
     this.pcmAudio?.flush(this.clockSec);
     this.wasmAudio?.reset();
+    this.syncPcmExternalState();
 
-    const currentEpoch = this.epoch;
-    this.startAudioPump(nextTrack, this.clockSec * 1000, currentEpoch);
+    this.startAudioPump(nextTrack, this.clockSec * 1000, currentEpoch, switchAudioEpoch);
     return true;
   }
 
@@ -561,12 +592,20 @@ export class WebCodecsPlaybackAdapter implements PlaybackAdapter {
     this.activeVideoTrack = nextVariant;
     this.ctx.onVideoVariantChanged(nextVariant, nextIdx);
 
-    this.epoch += 1;
-    const switchEpoch = this.epoch;
+    // Advance only videoEpoch so the independent audio pump stays alive across
+    // quality/variant switches.
+    this.videoEpoch += 1;
+    const sessionEpoch = this.epoch;
+    const switchVideoEpoch = this.videoEpoch;
     this.videoAbort?.abort();
     this.videoAbort = null;
     this.compositor?.flushAndSeek(this.clockSec);
-    void this.configureAndPumpVideo(nextVariant, this.clockSec * 1000, switchEpoch);
+    void this.configureAndPumpVideo(
+      nextVariant,
+      this.clockSec * 1000,
+      sessionEpoch,
+      switchVideoEpoch,
+    );
     return true;
   }
 
@@ -575,8 +614,11 @@ export class WebCodecsPlaybackAdapter implements PlaybackAdapter {
     this.disposed = true;
     this.playing = false;
     this.epoch += 1;
+    this.videoEpoch += 1;
+    this.audioEpoch += 1;
 
     this.stopRafLoop();
+    this.unbindControlEvents();
     this.abortActivePumps();
     this.transport.abortAll();
 
@@ -625,12 +667,53 @@ export class WebCodecsPlaybackAdapter implements PlaybackAdapter {
     return canvas;
   }
 
+  private isVideoRunCurrent(sessionEpoch: number, videoEpoch: number): boolean {
+    return !this.disposed && sessionEpoch === this.epoch && videoEpoch === this.videoEpoch;
+  }
+
+  private isAudioRunCurrent(sessionEpoch: number, audioEpoch: number): boolean {
+    return !this.disposed && sessionEpoch === this.epoch && audioEpoch === this.audioEpoch;
+  }
+
+  private syncPcmExternalState(): void {
+    this.pcmAudio?.setExternalPlaybackState({
+      playing: this.playing,
+      clockSec: this.clockSec,
+      playbackRate: this.playbackRate,
+    });
+  }
+
+  private readonly handleVideoVolumeChange = (): void => {
+    if (this.disposed) return;
+    this.setVolume(this.ctx.video.volume, this.ctx.video.muted);
+  };
+
+  private readonly handleVideoRateChange = (): void => {
+    if (this.disposed) return;
+    this.setPlaybackRate(this.ctx.video.playbackRate);
+  };
+
+  private bindControlEvents(): void {
+    this.ctx.video.addEventListener('volumechange', this.handleVideoVolumeChange);
+    this.ctx.video.addEventListener('ratechange', this.handleVideoRateChange);
+  }
+
+  private unbindControlEvents(): void {
+    this.ctx.video.removeEventListener('volumechange', this.handleVideoVolumeChange);
+    this.ctx.video.removeEventListener('ratechange', this.handleVideoRateChange);
+  }
+
   private async bootstrapPipelines(runEpoch: number): Promise<void> {
     const videoTrack = this.activeVideoTrack;
     if (!videoTrack || this.disposed || runEpoch !== this.epoch) return;
 
+    const initialVideoEpoch = this.videoEpoch;
     try {
-      const videoCfg = await this.fetchAndConfigureVideoInit(videoTrack, runEpoch);
+      const videoCfg = await this.fetchAndConfigureVideoInit(
+        videoTrack,
+        runEpoch,
+        initialVideoEpoch,
+      );
       if (!videoCfg || this.disposed || runEpoch !== this.epoch) return;
 
       if (this.mountedCanvas && videoCfg.width && videoCfg.height) {
@@ -641,7 +724,13 @@ export class WebCodecsPlaybackAdapter implements PlaybackAdapter {
       if (this.activeAudioTrack && this.pcmAudio) {
         const audioInitSr = 48_000;
         const audioInitCh = this.activeAudioTrack.channels ?? 2;
-        await this.pcmAudio.init(this.ctx.video, audioInitSr, audioInitCh);
+        await this.pcmAudio.initExternalClock(audioInitSr, audioInitCh, {
+          clockSec: this.clockSec,
+          playing: this.playing,
+          playbackRate: this.playbackRate,
+          volume: this.volume,
+          muted: this.muted,
+        });
       }
 
       if (this.disposed || runEpoch !== this.epoch) return;
@@ -657,9 +746,11 @@ export class WebCodecsPlaybackAdapter implements PlaybackAdapter {
 
       this.play();
       const startMs = this.clockSec * 1000;
-      this.startVideoPump(videoTrack, startMs, runEpoch);
+      if (this.videoEpoch === initialVideoEpoch) {
+        this.startVideoPump(videoTrack, startMs, runEpoch, initialVideoEpoch);
+      }
       if (this.activeAudioTrack) {
-        this.startAudioPump(this.activeAudioTrack, startMs, runEpoch);
+        this.startAudioPump(this.activeAudioTrack, startMs, runEpoch, this.audioEpoch);
       }
     } catch (err) {
       if (this.disposed || runEpoch !== this.epoch) return;
@@ -672,14 +763,15 @@ export class WebCodecsPlaybackAdapter implements PlaybackAdapter {
   private async configureAndPumpVideo(
     track: NativeStreamTrackDTO,
     fromMs: number,
-    runEpoch: number,
+    sessionEpoch: number,
+    videoEpoch: number,
   ): Promise<void> {
     try {
-      const cfg = await this.fetchAndConfigureVideoInit(track, runEpoch);
-      if (!cfg || this.disposed || runEpoch !== this.epoch) return;
-      this.startVideoPump(track, fromMs, runEpoch);
+      const cfg = await this.fetchAndConfigureVideoInit(track, sessionEpoch, videoEpoch);
+      if (!cfg || !this.isVideoRunCurrent(sessionEpoch, videoEpoch)) return;
+      this.startVideoPump(track, fromMs, sessionEpoch, videoEpoch);
     } catch (err) {
-      if (this.disposed || runEpoch !== this.epoch) return;
+      if (!this.isVideoRunCurrent(sessionEpoch, videoEpoch)) return;
       if (err instanceof DOMException && err.name === 'AbortError') return;
       this.ctx.onError(
         err instanceof Error
@@ -710,13 +802,14 @@ export class WebCodecsPlaybackAdapter implements PlaybackAdapter {
 
   private async fetchAndConfigureVideoInit(
     track: NativeStreamTrackDTO,
-    runEpoch: number,
+    sessionEpoch: number,
+    videoEpoch: number,
   ): Promise<CmafTrackConfig | null> {
     const ac = new AbortController();
     this.videoAbort = ac;
     const initUrl = this.ctx.resolveUrl(track.init_url);
     const initBytes = await this.fetchInitBytes(initUrl, ac.signal);
-    if (this.disposed || runEpoch !== this.epoch) return null;
+    if (!this.isVideoRunCurrent(sessionEpoch, videoEpoch)) return null;
 
     const cfg = parseCmafInit(initBytes, 'video');
     if (!cfg) {
@@ -730,7 +823,7 @@ export class WebCodecsPlaybackAdapter implements PlaybackAdapter {
       ((globalThis as { VideoDecoder?: VideoDecoderCtorLike }).VideoDecoder ?? null);
     if (ctor && typeof ctor.isConfigSupported === 'function') {
       const support = await ctor.isConfigSupported(decoderCfg);
-      if (this.disposed || runEpoch !== this.epoch) return null;
+      if (!this.isVideoRunCurrent(sessionEpoch, videoEpoch)) return null;
       if (!support?.supported) {
         this.triggerFallback(`VideoDecoder does not support codec ${decoderCfg.codec}`);
         return null;
@@ -744,14 +837,15 @@ export class WebCodecsPlaybackAdapter implements PlaybackAdapter {
   private startVideoPump(
     track: NativeStreamTrackDTO,
     fromMs: number,
-    runEpoch: number,
+    sessionEpoch: number,
+    videoEpoch: number,
   ): void {
     this.videoAbort?.abort();
     const ac = new AbortController();
     this.videoAbort = ac;
 
-    void this.runVideoPump(track, fromMs, runEpoch, ac.signal).catch((err) => {
-      if (this.disposed || runEpoch !== this.epoch || ac.signal.aborted) return;
+    void this.runVideoPump(track, fromMs, sessionEpoch, videoEpoch, ac.signal).catch((err) => {
+      if (!this.isVideoRunCurrent(sessionEpoch, videoEpoch) || ac.signal.aborted) return;
       if (err instanceof DOMException && err.name === 'AbortError') return;
       this.ctx.onError(
         err instanceof Error ? `WebCodecs video pump error: ${err.message}` : 'Video pump error.',
@@ -762,7 +856,8 @@ export class WebCodecsPlaybackAdapter implements PlaybackAdapter {
   private async runVideoPump(
     track: NativeStreamTrackDTO,
     fromMs: number,
-    runEpoch: number,
+    sessionEpoch: number,
+    videoEpoch: number,
     signal: AbortSignal,
   ): Promise<void> {
     const manifest = this.ctx.session.native_stream;
@@ -771,7 +866,7 @@ export class WebCodecsPlaybackAdapter implements PlaybackAdapter {
     const initUrl = this.ctx.resolveUrl(track.init_url);
     const initBytes = await this.fetchInitBytes(initUrl, signal);
     const trackCfg = parseCmafInit(initBytes, 'video');
-    if (!trackCfg || this.disposed || runEpoch !== this.epoch || signal.aborted) return;
+    if (!trackCfg || !this.isVideoRunCurrent(sessionEpoch, videoEpoch) || signal.aborted) return;
 
     const pos = computeInitialPullPosition(manifest, track, fromMs, null);
     let segIdx = pos.segIdx;
@@ -779,9 +874,13 @@ export class WebCodecsPlaybackAdapter implements PlaybackAdapter {
     let knownTotalSegs = pos.knownTotalSegs;
     const framer = new CmafFragmentFramer();
 
-    while (!this.disposed && runEpoch === this.epoch && !signal.aborted && segIdx < knownTotalSegs) {
+    while (
+      this.isVideoRunCurrent(sessionEpoch, videoEpoch) &&
+      !signal.aborted &&
+      segIdx < knownTotalSegs
+    ) {
       await this.compositor.waitForQueueSpace(signal);
-      if (this.disposed || runEpoch !== this.epoch || signal.aborted) return;
+      if (!this.isVideoRunCurrent(sessionEpoch, videoEpoch) || signal.aborted) return;
 
       const url = buildSegmentUrl(track, segIdx, pendingSeekMs, this.ctx.resolveUrl);
       pendingSeekMs = null;
@@ -809,9 +908,9 @@ export class WebCodecsPlaybackAdapter implements PlaybackAdapter {
         for (const frag of fragments) {
           const samples = parseCmafFragment(frag, trackCfg);
           for (const sample of samples) {
-            if (this.disposed || runEpoch !== this.epoch || signal.aborted) return;
+            if (!this.isVideoRunCurrent(sessionEpoch, videoEpoch) || signal.aborted) return;
             await this.compositor.waitForQueueSpace(signal);
-            if (this.disposed || runEpoch !== this.epoch || signal.aborted) return;
+            if (!this.isVideoRunCurrent(sessionEpoch, videoEpoch) || signal.aborted) return;
             this.compositor.decodeSample(sample);
           }
         }
@@ -822,7 +921,7 @@ export class WebCodecsPlaybackAdapter implements PlaybackAdapter {
       }
     }
 
-    if (!this.disposed && runEpoch === this.epoch && !signal.aborted) {
+    if (this.isVideoRunCurrent(sessionEpoch, videoEpoch) && !signal.aborted) {
       await this.compositor.flush().catch(() => undefined);
     }
   }
@@ -830,14 +929,15 @@ export class WebCodecsPlaybackAdapter implements PlaybackAdapter {
   private startAudioPump(
     track: NativeStreamTrackDTO,
     fromMs: number,
-    runEpoch: number,
+    sessionEpoch: number,
+    audioEpoch: number,
   ): void {
     this.audioAbort?.abort();
     const ac = new AbortController();
     this.audioAbort = ac;
 
-    void this.runAudioPump(track, fromMs, runEpoch, ac.signal).catch((err) => {
-      if (this.disposed || runEpoch !== this.epoch || ac.signal.aborted) return;
+    void this.runAudioPump(track, fromMs, sessionEpoch, audioEpoch, ac.signal).catch((err) => {
+      if (!this.isAudioRunCurrent(sessionEpoch, audioEpoch) || ac.signal.aborted) return;
       if (err instanceof DOMException && err.name === 'AbortError') return;
       this.ctx.onError(
         err instanceof Error ? `WebCodecs audio pump error: ${err.message}` : 'Audio pump error.',
@@ -848,7 +948,8 @@ export class WebCodecsPlaybackAdapter implements PlaybackAdapter {
   private async runAudioPump(
     track: NativeStreamTrackDTO,
     fromMs: number,
-    runEpoch: number,
+    sessionEpoch: number,
+    audioEpoch: number,
     signal: AbortSignal,
   ): Promise<void> {
     const manifest = this.ctx.session.native_stream;
@@ -870,13 +971,16 @@ export class WebCodecsPlaybackAdapter implements PlaybackAdapter {
       let firstInEpoch = true;
 
       while (
-        !this.disposed &&
-        runEpoch === this.epoch &&
+        this.isAudioRunCurrent(sessionEpoch, audioEpoch) &&
         !signal.aborted &&
         segIdx < knownTotalSegs
       ) {
-        await this.pcmAudio.waitForBudget(() => runEpoch !== this.epoch, signal);
-        if (this.disposed || runEpoch !== this.epoch || signal.aborted) return;
+        await this.pcmAudio.waitForBudget(
+          () => !this.isAudioRunCurrent(sessionEpoch, audioEpoch),
+          signal,
+          () => this.clockSec,
+        );
+        if (!this.isAudioRunCurrent(sessionEpoch, audioEpoch) || signal.aborted) return;
 
         const url = buildSegmentUrl(track, segIdx, pendingSeekMs, this.ctx.resolveUrl);
         pendingSeekMs = null;
@@ -909,7 +1013,7 @@ export class WebCodecsPlaybackAdapter implements PlaybackAdapter {
           );
           firstInEpoch = false;
 
-          if (this.disposed || runEpoch !== this.epoch || signal.aborted) return;
+          if (!this.isAudioRunCurrent(sessionEpoch, audioEpoch) || signal.aborted) return;
           if (decoded.frames > 0 && decoded.channels.length > 0) {
             this.pcmAudio.appendPcmSegment({
               channels: decoded.channels,
@@ -931,7 +1035,7 @@ export class WebCodecsPlaybackAdapter implements PlaybackAdapter {
     const initUrl = this.ctx.resolveUrl(track.init_url);
     const initBytes = await this.fetchInitBytes(initUrl, signal);
     const audioCfg = parseCmafInit(initBytes, 'audio');
-    if (!audioCfg || this.disposed || runEpoch !== this.epoch || signal.aborted) return;
+    if (!audioCfg || !this.isAudioRunCurrent(sessionEpoch, audioEpoch) || signal.aborted) return;
 
     this.audioTrackCfg = audioCfg;
     this.ensureAudioDecoder(audioCfg, offsetSec);
@@ -940,13 +1044,16 @@ export class WebCodecsPlaybackAdapter implements PlaybackAdapter {
     const framer = new CmafFragmentFramer();
 
     while (
-      !this.disposed &&
-      runEpoch === this.epoch &&
+      this.isAudioRunCurrent(sessionEpoch, audioEpoch) &&
       !signal.aborted &&
       segIdx < knownTotalSegs
     ) {
-      await this.pcmAudio.waitForBudget(() => runEpoch !== this.epoch, signal);
-      if (this.disposed || runEpoch !== this.epoch || signal.aborted) return;
+      await this.pcmAudio.waitForBudget(
+        () => !this.isAudioRunCurrent(sessionEpoch, audioEpoch),
+        signal,
+        () => this.clockSec,
+      );
+      if (!this.isAudioRunCurrent(sessionEpoch, audioEpoch) || signal.aborted) return;
 
       const url = buildSegmentUrl(track, segIdx, pendingSeekMs, this.ctx.resolveUrl);
       pendingSeekMs = null;
@@ -975,8 +1082,7 @@ export class WebCodecsPlaybackAdapter implements PlaybackAdapter {
           const samples = parseCmafFragment(frag, audioCfg);
           for (const sample of samples) {
             if (
-              this.disposed ||
-              runEpoch !== this.epoch ||
+              !this.isAudioRunCurrent(sessionEpoch, audioEpoch) ||
               signal.aborted ||
               !this.audioDecoder ||
               this.audioDecoder.state !== 'configured'
@@ -1008,8 +1114,7 @@ export class WebCodecsPlaybackAdapter implements PlaybackAdapter {
     }
 
     if (
-      !this.disposed &&
-      runEpoch === this.epoch &&
+      this.isAudioRunCurrent(sessionEpoch, audioEpoch) &&
       !signal.aborted &&
       this.audioDecoder &&
       this.audioDecoder.state === 'configured'
@@ -1146,7 +1251,7 @@ export class WebCodecsPlaybackAdapter implements PlaybackAdapter {
       }
 
       this.compositor?.drawFrameAt(this.clockSec);
-      this.pcmAudio?.onTimeUpdate(this.clockSec);
+      this.syncPcmExternalState();
 
       if (this.playing) {
         this.rafId = requestAnimationFrame(tick);
