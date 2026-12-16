@@ -8,12 +8,12 @@ import (
 )
 
 const (
-	homeCacheShards       = 64
-	defaultHomeCacheCap   = 4096
+	homeCacheShards        = 64
+	defaultHomeCacheCap    = 16384
 	defaultSharedLatestCap = 512
-	defaultHomeCacheTTL   = 15 * time.Second
-	playstateGenBuckets   = 4096
-	libraryGenBuckets     = 256
+	defaultHomeCacheTTL    = 0 // push-invalidated via catGen/psGen; callers may still set a positive TTL
+	playstateGenBuckets    = 4096
+	libraryGenBuckets      = 256
 )
 
 type homeCacheKind uint8
@@ -101,8 +101,8 @@ func newUserHomeCacheWithOptions(totalCap int, ttl time.Duration, now func() tim
 	if totalCap <= 0 {
 		totalCap = defaultHomeCacheCap
 	}
-	if ttl <= 0 {
-		ttl = defaultHomeCacheTTL
+	if ttl < 0 {
+		ttl = 0
 	}
 	if now == nil {
 		now = time.Now
@@ -184,11 +184,25 @@ func (c *userHomeCache) Len() int {
 	return c.inner.Len()
 }
 
+func (c *userHomeCache) nowNano() int64 {
+	if c.ttl <= 0 {
+		return 0
+	}
+	return c.now().UnixNano()
+}
+
+func (c *userHomeCache) expireNano() int64 {
+	if c.ttl <= 0 {
+		return 0
+	}
+	return c.now().Add(c.ttl).UnixNano()
+}
+
 func (c *userHomeCache) GetFull(key homeCacheKey, sortedLibs []int64, catGen, psGen uint64) (HomeResult, bool) {
 	if c == nil || c.inner == nil {
 		return HomeResult{}, false
 	}
-	ent, ok := c.inner.Get(key, c.now().UnixNano())
+	ent, ok := c.inner.Get(key, c.nowNano())
 	if !ok || ent == nil {
 		return HomeResult{}, false
 	}
@@ -204,7 +218,7 @@ func (c *userHomeCache) SetFull(key homeCacheKey, sortedLibs []int64, catGen, ps
 	}
 	cloned := cloneHomeResult(res)
 	libsCopy := slices.Clone(sortedLibs)
-	exp := c.now().Add(c.ttl).UnixNano()
+	exp := c.expireNano()
 	ent := &homeCacheEntry{
 		libIDs: libsCopy,
 		catGen: catGen,
@@ -223,7 +237,7 @@ func (c *userHomeCache) GetSection(key homeCacheKey, sortedLibs []int64, catGen,
 	if c == nil || c.inner == nil {
 		return nil, false
 	}
-	ent, ok := c.inner.Get(key, c.now().UnixNano())
+	ent, ok := c.inner.Get(key, c.nowNano())
 	if !ok || ent == nil {
 		return nil, false
 	}
@@ -239,7 +253,7 @@ func (c *userHomeCache) SetSection(key homeCacheKey, sortedLibs []int64, catGen,
 	}
 	cloned := cloneItemSummaries(items)
 	libsCopy := slices.Clone(sortedLibs)
-	exp := c.now().Add(c.ttl).UnixNano()
+	exp := c.expireNano()
 	ent := &homeCacheEntry{
 		libIDs: libsCopy,
 		catGen: catGen,
@@ -260,7 +274,7 @@ func (c *userHomeCache) GetSharedLatest(key sharedLatestKey, sortedLibs []int64,
 	if c == nil || c.sharedLatest == nil {
 		return nil, false
 	}
-	ent, ok := c.sharedLatest.Get(key, c.now().UnixNano())
+	ent, ok := c.sharedLatest.Get(key, c.nowNano())
 	if !ok || ent == nil {
 		return nil, false
 	}
@@ -278,7 +292,7 @@ func (c *userHomeCache) SetSharedLatest(key sharedLatestKey, sortedLibs []int64,
 	}
 	cloned := cloneStaticItemSummaries(items)
 	libsCopy := slices.Clone(sortedLibs)
-	exp := c.now().Add(c.ttl).UnixNano()
+	exp := c.expireNano()
 	ent := &sharedLatestEntry{
 		libIDs: libsCopy,
 		catGen: catGen,

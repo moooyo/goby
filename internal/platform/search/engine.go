@@ -1,0 +1,970 @@
+package search
+
+import (
+	"cmp"
+	"math"
+	"slices"
+	"strings"
+)
+
+const (
+	bm25K1 = 1.2
+	bm25B  = 0.75
+
+	boostTitlePrefix     = 5.0
+	boostTitle           = 3.0
+	boostTitleCJK        = 3.0
+	boostMultiWordTitle  = 2.5
+	boostOriginalTitle   = 2.0
+	boostMultiWordOrig   = 1.8
+	boostExtraCJK        = 1.5
+	boostSearchExtra     = 1.0
+)
+
+type freqPosting struct {
+	docID uint32
+	tf    uint16
+}
+
+type termFreq struct {
+	term string
+	tf   uint16
+}
+
+// tokenizedDoc holds pre-tokenized fields computed outside any index lock.
+type tokenizedDoc struct {
+	itemID         int64
+	libraryID      int64
+	kind           string
+	parentalRating int16
+	tags           []string
+
+	titleFolded string
+	origFolded  string
+	extraFolded string
+
+	titleLen uint16
+	origLen  uint16
+	extraLen uint16
+
+	titleTerms  []termFreq
+	origTerms   []termFreq
+	extraTerms  []termFreq
+	titlePrefix []string
+	titleCJK    []string
+	extraCJK    []string
+}
+
+type docRecord struct {
+	itemID         int64
+	libraryID      int64
+	kind           string
+	parentalRating int16
+	alive          bool
+	titleLen       uint16
+	origLen        uint16
+	extraLen       uint16
+	tags           []string
+	titleFolded    string
+	origFolded     string
+	extraFolded    string
+}
+
+type memIndex struct {
+	docs      []docRecord
+	freeSlots []uint32
+	itemToDoc map[int64]uint32
+	docCount  int
+
+	titlePostings       map[string][]freqPosting
+	origTitlePostings   map[string][]freqPosting
+	extraPostings       map[string][]freqPosting
+	titlePrefixPostings map[string][]uint32
+	titleCJKPostings    map[string][]uint32
+	extraCJKPostings    map[string][]uint32
+
+	titleTokenTotal uint64
+	titleDocCount   int
+	origTokenTotal  uint64
+	origDocCount    int
+	extraTokenTotal uint64
+	extraDocCount   int
+}
+
+func newMemIndex(docHint int) *memIndex {
+	if docHint < 0 {
+		docHint = 0
+	}
+	return &memIndex{
+		docs:                make([]docRecord, 0, docHint),
+		itemToDoc:           make(map[int64]uint32, docHint),
+		titlePostings:       make(map[string][]freqPosting, docHint),
+		origTitlePostings:   make(map[string][]freqPosting, docHint/4),
+		extraPostings:       make(map[string][]freqPosting, docHint),
+		titlePrefixPostings: make(map[string][]uint32, docHint*2),
+		titleCJKPostings:    make(map[string][]uint32, docHint/2),
+		extraCJKPostings:    make(map[string][]uint32, docHint/2),
+	}
+}
+
+func countTermFreqs(tokens []string) ([]termFreq, uint16) {
+	if len(tokens) == 0 {
+		return nil, 0
+	}
+	dl := uint16(min(len(tokens), math.MaxUint16))
+	if len(tokens) == 1 {
+		return []termFreq{{term: tokens[0], tf: 1}}, 1
+	}
+	counts := make(map[string]uint16, len(tokens))
+	order := make([]string, 0, len(tokens))
+	for _, tok := range tokens {
+		if prev, ok := counts[tok]; ok {
+			if prev < math.MaxUint16 {
+				counts[tok] = prev + 1
+			}
+		} else {
+			counts[tok] = 1
+			order = append(order, tok)
+		}
+	}
+	out := make([]termFreq, len(order))
+	for i, tok := range order {
+		out[i] = termFreq{term: tok, tf: counts[tok]}
+	}
+	return out, dl
+}
+
+func tokenizeDocument(d Document) tokenizedDoc {
+	td := tokenizedDoc{
+		itemID:         d.ItemID,
+		libraryID:      d.LibraryID,
+		kind:           strings.ToLower(strings.TrimSpace(d.Kind)),
+		parentalRating: d.ParentalRating,
+		titleFolded:    foldText(d.Title),
+		origFolded:     foldText(d.OriginalTitle),
+	}
+
+	var extraBuilder strings.Builder
+	appendExtra := func(s string) {
+		if s == "" {
+			return
+		}
+		if extraBuilder.Len() > 0 {
+			extraBuilder.WriteByte(' ')
+		}
+		extraBuilder.WriteString(s)
+	}
+	for _, g := range d.Genres {
+		appendExtra(foldText(g))
+	}
+	if len(d.Tags) > 0 {
+		td.tags = make([]string, 0, len(d.Tags))
+		for _, t := range d.Tags {
+			norm := foldText(t)
+			if norm != "" {
+				td.tags = append(td.tags, norm)
+				appendExtra(norm)
+			}
+		}
+	}
+	for _, name := range d.EntityNames {
+		appendExtra(foldText(name))
+	}
+	td.extraFolded = extraBuilder.String()
+
+	td.titleTerms, td.titleLen = countTermFreqs(extractFoldTokensFolded(td.titleFolded))
+	td.origTerms, td.origLen = countTermFreqs(extractFoldTokensFolded(td.origFolded))
+	td.extraTerms, td.extraLen = countTermFreqs(extractFoldTokensFolded(td.extraFolded))
+
+	// Title prefixes combine title and original_title, deduplicated per doc.
+	if td.origFolded == "" || td.origFolded == td.titleFolded {
+		td.titlePrefix = extractEdgePrefixesFolded(td.titleFolded)
+	} else {
+		p1 := extractEdgePrefixesFolded(td.titleFolded)
+		p2 := extractEdgePrefixesFolded(td.origFolded)
+		seen := make(map[string]struct{}, len(p1)+len(p2))
+		td.titlePrefix = make([]string, 0, len(p1)+len(p2))
+		td.titlePrefix = appendUniqueStrings(td.titlePrefix, seen, p1)
+		td.titlePrefix = appendUniqueStrings(td.titlePrefix, seen, p2)
+	}
+
+	// Title CJK bigrams combine title and original_title, deduplicated per doc.
+	c1 := extractCJKBigramsFolded(td.titleFolded)
+	c2 := extractCJKBigramsFolded(td.origFolded)
+	if len(c1) > 0 || len(c2) > 0 {
+		seen := make(map[string]struct{}, len(c1)+len(c2))
+		td.titleCJK = make([]string, 0, len(c1)+len(c2))
+		td.titleCJK = appendUniqueStrings(td.titleCJK, seen, c1)
+		td.titleCJK = appendUniqueStrings(td.titleCJK, seen, c2)
+	}
+
+	if ec := extractCJKBigramsFolded(td.extraFolded); len(ec) > 0 {
+		seen := make(map[string]struct{}, len(ec))
+		td.extraCJK = make([]string, 0, len(ec))
+		td.extraCJK = appendUniqueStrings(td.extraCJK, seen, ec)
+	}
+
+	return td
+}
+
+func insertFreqPosting(m map[string][]freqPosting, term string, docID uint32, tf uint16) {
+	list := m[term]
+	n := len(list)
+	if n == 0 || list[n-1].docID < docID {
+		m[term] = append(list, freqPosting{docID: docID, tf: tf})
+		return
+	}
+	idx, found := slices.BinarySearchFunc(list, docID, func(p freqPosting, target uint32) int {
+		return cmp.Compare(p.docID, target)
+	})
+	if found {
+		list[idx].tf = tf
+		return
+	}
+	list = append(list, freqPosting{})
+	copy(list[idx+1:], list[idx:])
+	list[idx] = freqPosting{docID: docID, tf: tf}
+	m[term] = list
+}
+
+func removeFreqPosting(m map[string][]freqPosting, term string, docID uint32) {
+	list := m[term]
+	if len(list) == 0 {
+		return
+	}
+	idx, found := slices.BinarySearchFunc(list, docID, func(p freqPosting, target uint32) int {
+		return cmp.Compare(p.docID, target)
+	})
+	if !found {
+		return
+	}
+	if len(list) == 1 {
+		delete(m, term)
+		return
+	}
+	copy(list[idx:], list[idx+1:])
+	m[term] = list[:len(list)-1]
+}
+
+func insertBasicPosting(m map[string][]uint32, term string, docID uint32) {
+	list := m[term]
+	n := len(list)
+	if n == 0 || list[n-1] < docID {
+		m[term] = append(list, docID)
+		return
+	}
+	idx, found := slices.BinarySearch(list, docID)
+	if found {
+		return
+	}
+	list = append(list, 0)
+	copy(list[idx+1:], list[idx:])
+	list[idx] = docID
+	m[term] = list
+}
+
+func removeBasicPosting(m map[string][]uint32, term string, docID uint32) {
+	list := m[term]
+	if len(list) == 0 {
+		return
+	}
+	idx, found := slices.BinarySearch(list, docID)
+	if !found {
+		return
+	}
+	if len(list) == 1 {
+		delete(m, term)
+		return
+	}
+	copy(list[idx:], list[idx+1:])
+	m[term] = list[:len(list)-1]
+}
+
+func (idx *memIndex) allocSlot() uint32 {
+	if n := len(idx.freeSlots); n > 0 {
+		id := idx.freeSlots[n-1]
+		idx.freeSlots = idx.freeSlots[:n-1]
+		return id
+	}
+	id := uint32(len(idx.docs))
+	idx.docs = append(idx.docs, docRecord{})
+	return id
+}
+
+func (idx *memIndex) deleteItemID(itemID int64) {
+	if itemID <= 0 {
+		return
+	}
+	docID, ok := idx.itemToDoc[itemID]
+	if !ok {
+		return
+	}
+	idx.removeDocSlot(docID)
+}
+
+func (idx *memIndex) deleteLibrary(libraryID int64) {
+	if libraryID <= 0 || idx.docCount == 0 {
+		return
+	}
+	for i := range idx.docs {
+		if idx.docs[i].alive && idx.docs[i].libraryID == libraryID {
+			idx.removeDocSlot(uint32(i))
+		}
+	}
+}
+
+func (idx *memIndex) removeDocSlot(docID uint32) {
+	rec := &idx.docs[docID]
+	if !rec.alive {
+		return
+	}
+	delete(idx.itemToDoc, rec.itemID)
+	idx.docCount--
+
+	if rec.titleLen > 0 {
+		idx.titleTokenTotal -= uint64(rec.titleLen)
+		idx.titleDocCount--
+		for _, tok := range uniqueTokens(extractFoldTokensFolded(rec.titleFolded)) {
+			removeFreqPosting(idx.titlePostings, tok, docID)
+		}
+	}
+	if rec.origLen > 0 {
+		idx.origTokenTotal -= uint64(rec.origLen)
+		idx.origDocCount--
+		for _, tok := range uniqueTokens(extractFoldTokensFolded(rec.origFolded)) {
+			removeFreqPosting(idx.origTitlePostings, tok, docID)
+		}
+	}
+	if rec.extraLen > 0 {
+		idx.extraTokenTotal -= uint64(rec.extraLen)
+		idx.extraDocCount--
+		for _, tok := range uniqueTokens(extractFoldTokensFolded(rec.extraFolded)) {
+			removeFreqPosting(idx.extraPostings, tok, docID)
+		}
+	}
+
+	seen := make(map[string]struct{}, 24)
+	for _, p := range extractEdgePrefixesFolded(rec.titleFolded) {
+		seen[p] = struct{}{}
+		removeBasicPosting(idx.titlePrefixPostings, p, docID)
+	}
+	if rec.origFolded != "" && rec.origFolded != rec.titleFolded {
+		for _, p := range extractEdgePrefixesFolded(rec.origFolded) {
+			if _, ok := seen[p]; !ok {
+				removeBasicPosting(idx.titlePrefixPostings, p, docID)
+			}
+		}
+	}
+
+	clear(seen)
+	for _, bg := range extractCJKBigramsFolded(rec.titleFolded) {
+		if _, ok := seen[bg]; !ok {
+			seen[bg] = struct{}{}
+			removeBasicPosting(idx.titleCJKPostings, bg, docID)
+		}
+	}
+	for _, bg := range extractCJKBigramsFolded(rec.origFolded) {
+		if _, ok := seen[bg]; !ok {
+			seen[bg] = struct{}{}
+			removeBasicPosting(idx.titleCJKPostings, bg, docID)
+		}
+	}
+
+	clear(seen)
+	for _, bg := range extractCJKBigramsFolded(rec.extraFolded) {
+		if _, ok := seen[bg]; !ok {
+			seen[bg] = struct{}{}
+			removeBasicPosting(idx.extraCJKPostings, bg, docID)
+		}
+	}
+
+	*rec = docRecord{}
+	idx.freeSlots = append(idx.freeSlots, docID)
+}
+
+func uniqueTokens(tokens []string) []string {
+	if len(tokens) <= 1 {
+		return tokens
+	}
+	seen := make(map[string]struct{}, len(tokens))
+	out := make([]string, 0, len(tokens))
+	for _, t := range tokens {
+		if _, ok := seen[t]; !ok {
+			seen[t] = struct{}{}
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func (idx *memIndex) insertTokenized(td *tokenizedDoc, replaceExisting bool) {
+	if td.itemID <= 0 {
+		return
+	}
+	if replaceExisting {
+		if oldID, ok := idx.itemToDoc[td.itemID]; ok {
+			idx.removeDocSlot(oldID)
+		}
+	} else if oldID, ok := idx.itemToDoc[td.itemID]; ok {
+		// Defensive dedupe even on InsertBatch so item_id stays unique.
+		idx.removeDocSlot(oldID)
+	}
+
+	docID := idx.allocSlot()
+	idx.docs[docID] = docRecord{
+		itemID:         td.itemID,
+		libraryID:      td.libraryID,
+		kind:           td.kind,
+		parentalRating: td.parentalRating,
+		alive:          true,
+		titleLen:       td.titleLen,
+		origLen:        td.origLen,
+		extraLen:       td.extraLen,
+		tags:           td.tags,
+		titleFolded:    td.titleFolded,
+		origFolded:     td.origFolded,
+		extraFolded:    td.extraFolded,
+	}
+	idx.itemToDoc[td.itemID] = docID
+	idx.docCount++
+
+	if td.titleLen > 0 {
+		idx.titleTokenTotal += uint64(td.titleLen)
+		idx.titleDocCount++
+		for _, tf := range td.titleTerms {
+			insertFreqPosting(idx.titlePostings, tf.term, docID, tf.tf)
+		}
+	}
+	if td.origLen > 0 {
+		idx.origTokenTotal += uint64(td.origLen)
+		idx.origDocCount++
+		for _, tf := range td.origTerms {
+			insertFreqPosting(idx.origTitlePostings, tf.term, docID, tf.tf)
+		}
+	}
+	if td.extraLen > 0 {
+		idx.extraTokenTotal += uint64(td.extraLen)
+		idx.extraDocCount++
+		for _, tf := range td.extraTerms {
+			insertFreqPosting(idx.extraPostings, tf.term, docID, tf.tf)
+		}
+	}
+	for _, p := range td.titlePrefix {
+		insertBasicPosting(idx.titlePrefixPostings, p, docID)
+	}
+	for _, bg := range td.titleCJK {
+		insertBasicPosting(idx.titleCJKPostings, bg, docID)
+	}
+	for _, bg := range td.extraCJK {
+		insertBasicPosting(idx.extraCJKPostings, bg, docID)
+	}
+}
+
+type compiledFilter struct {
+	allLibraries bool
+	allowedSlice []int64
+	allowedMap   map[int64]struct{}
+	hasMaxRating bool
+	maxRating    int16
+	blockedSlice []string
+	blockedMap   map[string]struct{}
+	kindsSlice   []string
+	kindsMap     map[string]struct{}
+}
+
+func compileFilter(access AccessFilter, kinds []string) (compiledFilter, bool) {
+	f := compiledFilter{
+		allLibraries: access.AllLibraries,
+	}
+	if !access.AllLibraries {
+		if len(access.AllowedLibraryIDs) == 0 {
+			return f, false
+		}
+		if len(access.AllowedLibraryIDs) <= 8 {
+			f.allowedSlice = access.AllowedLibraryIDs
+		} else {
+			f.allowedMap = make(map[int64]struct{}, len(access.AllowedLibraryIDs))
+			for _, id := range access.AllowedLibraryIDs {
+				f.allowedMap[id] = struct{}{}
+			}
+		}
+	}
+	if access.MaxParentalRating != nil {
+		f.hasMaxRating = true
+		f.maxRating = *access.MaxParentalRating
+	}
+	if len(access.BlockedTags) > 0 {
+		folded := make([]string, 0, len(access.BlockedTags))
+		for _, t := range access.BlockedTags {
+			if nt := foldText(t); nt != "" {
+				folded = append(folded, nt)
+			}
+		}
+		if len(folded) <= 8 {
+			f.blockedSlice = folded
+		} else {
+			f.blockedMap = make(map[string]struct{}, len(folded))
+			for _, nt := range folded {
+				f.blockedMap[nt] = struct{}{}
+			}
+		}
+	}
+	if len(kinds) > 0 {
+		normKinds := make([]string, 0, len(kinds))
+		for _, k := range kinds {
+			if nk := strings.ToLower(strings.TrimSpace(k)); nk != "" {
+				normKinds = append(normKinds, nk)
+			}
+		}
+		if len(normKinds) <= 8 {
+			f.kindsSlice = normKinds
+		} else {
+			f.kindsMap = make(map[string]struct{}, len(normKinds))
+			for _, nk := range normKinds {
+				f.kindsMap[nk] = struct{}{}
+			}
+		}
+	}
+	return f, true
+}
+
+func (f *compiledFilter) matches(rec *docRecord) bool {
+	if !rec.alive {
+		return false
+	}
+	if !f.allLibraries {
+		if f.allowedMap != nil {
+			if _, ok := f.allowedMap[rec.libraryID]; !ok {
+				return false
+			}
+		} else if !slices.Contains(f.allowedSlice, rec.libraryID) {
+			return false
+		}
+	}
+	if f.hasMaxRating && rec.parentalRating > f.maxRating {
+		return false
+	}
+	if len(rec.tags) > 0 {
+		if f.blockedMap != nil {
+			for _, t := range rec.tags {
+				if _, blocked := f.blockedMap[t]; blocked {
+					return false
+				}
+			}
+		} else if len(f.blockedSlice) > 0 {
+			for _, t := range rec.tags {
+				if slices.Contains(f.blockedSlice, t) {
+					return false
+				}
+			}
+		}
+	}
+	if f.kindsMap != nil {
+		if _, ok := f.kindsMap[rec.kind]; !ok {
+			return false
+		}
+	} else if len(f.kindsSlice) > 0 {
+		if !slices.Contains(f.kindsSlice, rec.kind) {
+			return false
+		}
+	}
+	return true
+}
+
+func bm25IDF(totalDocs, df int) float64 {
+	n := float64(totalDocs)
+	d := float64(df)
+	return math.Log(1.0 + (n-d+0.5)/(d+0.5))
+}
+
+func bm25TF(tf, docLen uint16, avgDL float64) float64 {
+	f := float64(tf)
+	dl := float64(docLen)
+	return (f * (bm25K1 + 1.0)) / (f + bm25K1*(1.0-bm25B+bm25B*(dl/avgDL)))
+}
+
+func fieldAvgDL(total uint64, count int) float64 {
+	if count <= 0 || total == 0 {
+		return 1.0
+	}
+	return float64(total) / float64(count)
+}
+
+// advanceBasic finds target in sorted slice list[pos:] and returns (newPos, found).
+func advanceBasic(list []uint32, pos int, target uint32) (int, bool) {
+	n := len(list)
+	if pos >= n {
+		return n, false
+	}
+	if list[pos] == target {
+		return pos, true
+	}
+	if list[pos] > target {
+		return pos, false
+	}
+	// Galloping (exponential) search followed by binary search.
+	step := 1
+	lo := pos
+	hi := pos + step
+	for hi < n && list[hi] < target {
+		lo = hi
+		step <<= 1
+		hi = pos + step
+	}
+	if hi >= n {
+		hi = n - 1
+	}
+	rel, found := slices.BinarySearch(list[lo:hi+1], target)
+	return lo + rel, found
+}
+
+// advanceFreq finds target in sorted slice list[pos:] and returns (newPos, tf, found).
+func advanceFreq(list []freqPosting, pos int, target uint32) (int, uint16, bool) {
+	n := len(list)
+	if pos >= n {
+		return n, 0, false
+	}
+	if list[pos].docID == target {
+		return pos, list[pos].tf, true
+	}
+	if list[pos].docID > target {
+		return pos, 0, false
+	}
+	step := 1
+	lo := pos
+	hi := pos + step
+	for hi < n && list[hi].docID < target {
+		lo = hi
+		step <<= 1
+		hi = pos + step
+	}
+	if hi >= n {
+		hi = n - 1
+	}
+	rel, found := slices.BinarySearchFunc(list[lo:hi+1], target, func(p freqPosting, t uint32) int {
+		return cmp.Compare(p.docID, t)
+	})
+	idx := lo + rel
+	if found {
+		return idx, list[idx].tf, true
+	}
+	return idx, 0, false
+}
+
+func (idx *memIndex) scoreBasicAND(
+	postings map[string][]uint32,
+	terms []string,
+	boost float64,
+	filter *compiledFilter,
+	scores map[uint32]float64,
+) {
+	if len(terms) == 0 {
+		return
+	}
+	lists := make([][]uint32, len(terms))
+	idfs := make([]float64, len(terms))
+	totalIDF := 0.0
+	for i, term := range terms {
+		l := postings[term]
+		if len(l) == 0 {
+			return
+		}
+		lists[i] = l
+		idf := bm25IDF(idx.docCount, len(l))
+		idfs[i] = idf
+		totalIDF += idf
+	}
+	if len(lists) == 1 {
+		score := boost * totalIDF
+		for _, docID := range lists[0] {
+			if filter.matches(&idx.docs[docID]) {
+				scores[docID] += score
+			}
+		}
+		return
+	}
+	// Drive intersection from shortest posting list.
+	minIdx := 0
+	for i := 1; i < len(lists); i++ {
+		if len(lists[i]) < len(lists[minIdx]) {
+			minIdx = i
+		}
+	}
+	if minIdx != 0 {
+		lists[0], lists[minIdx] = lists[minIdx], lists[0]
+	}
+	positions := make([]int, len(lists))
+	score := boost * totalIDF
+	for _, docID := range lists[0] {
+		if !filter.matches(&idx.docs[docID]) {
+			continue
+		}
+		matched := true
+		for j := 1; j < len(lists); j++ {
+			pos, ok := advanceBasic(lists[j], positions[j], docID)
+			positions[j] = pos
+			if !ok {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			scores[docID] += score
+		}
+	}
+}
+
+func (idx *memIndex) scoreFreqAND(
+	postings map[string][]freqPosting,
+	terms []string,
+	avgDL float64,
+	docLenFn func(*docRecord) uint16,
+	boost float64,
+	filter *compiledFilter,
+	scores map[uint32]float64,
+) {
+	if len(terms) == 0 {
+		return
+	}
+	type termList struct {
+		list []freqPosting
+		idf  float64
+	}
+	tls := make([]termList, len(terms))
+	for i, term := range terms {
+		l := postings[term]
+		if len(l) == 0 {
+			return
+		}
+		tls[i] = termList{list: l, idf: bm25IDF(idx.docCount, len(l))}
+	}
+	if len(tls) == 1 {
+		idf := tls[0].idf
+		for _, p := range tls[0].list {
+			rec := &idx.docs[p.docID]
+			if !filter.matches(rec) {
+				continue
+			}
+			scores[p.docID] += boost * idf * bm25TF(p.tf, docLenFn(rec), avgDL)
+		}
+		return
+	}
+	// Sort by posting list length ascending to minimize candidate probes.
+	slices.SortFunc(tls, func(a, b termList) int {
+		return cmp.Compare(len(a.list), len(b.list))
+	})
+	positions := make([]int, len(tls))
+	tfs := make([]uint16, len(tls))
+	for _, p0 := range tls[0].list {
+		docID := p0.docID
+		rec := &idx.docs[docID]
+		if !filter.matches(rec) {
+			continue
+		}
+		tfs[0] = p0.tf
+		matched := true
+		for j := 1; j < len(tls); j++ {
+			pos, tf, ok := advanceFreq(tls[j].list, positions[j], docID)
+			positions[j] = pos
+			if !ok {
+				matched = false
+				break
+			}
+			tfs[j] = tf
+		}
+		if !matched {
+			continue
+		}
+		dl := docLenFn(rec)
+		sum := 0.0
+		for j := range tls {
+			sum += tls[j].idf * bm25TF(tfs[j], dl, avgDL)
+		}
+		scores[docID] += boost * sum
+	}
+}
+
+func (idx *memIndex) scoreMultiWordPrefix(
+	fieldPostings map[string][]freqPosting,
+	prefixTokens []string,
+	lastPrefix string,
+	avgDL float64,
+	docLenFn func(*docRecord) uint16,
+	boost float64,
+	filter *compiledFilter,
+	scores map[uint32]float64,
+) {
+	pList := idx.titlePrefixPostings[lastPrefix]
+	if len(pList) == 0 || len(prefixTokens) == 0 {
+		return
+	}
+	type termList struct {
+		list []freqPosting
+		idf  float64
+	}
+	tls := make([]termList, len(prefixTokens))
+	for i, term := range prefixTokens {
+		l := fieldPostings[term]
+		if len(l) == 0 {
+			return
+		}
+		tls[i] = termList{list: l, idf: bm25IDF(idx.docCount, len(l))}
+	}
+	slices.SortFunc(tls, func(a, b termList) int {
+		return cmp.Compare(len(a.list), len(b.list))
+	})
+	prefixIDF := bm25IDF(idx.docCount, len(pList))
+	positions := make([]int, len(tls))
+	tfs := make([]uint16, len(tls))
+
+	// Drive from whichever list is shortest: pList or tls[0].
+	if len(pList) <= len(tls[0].list) {
+		for _, docID := range pList {
+			rec := &idx.docs[docID]
+			if !filter.matches(rec) {
+				continue
+			}
+			matched := true
+			for j := range tls {
+				pos, tf, ok := advanceFreq(tls[j].list, positions[j], docID)
+				positions[j] = pos
+				if !ok {
+					matched = false
+					break
+				}
+				tfs[j] = tf
+			}
+			if !matched {
+				continue
+			}
+			dl := docLenFn(rec)
+			sum := prefixIDF
+			for j := range tls {
+				sum += tls[j].idf * bm25TF(tfs[j], dl, avgDL)
+			}
+			scores[docID] += boost * sum
+		}
+		return
+	}
+
+	pPos := 0
+	for _, p0 := range tls[0].list {
+		docID := p0.docID
+		rec := &idx.docs[docID]
+		if !filter.matches(rec) {
+			continue
+		}
+		var ok bool
+		pPos, ok = advanceBasic(pList, pPos, docID)
+		if !ok {
+			continue
+		}
+		tfs[0] = p0.tf
+		matched := true
+		for j := 1; j < len(tls); j++ {
+			pos, tf, found := advanceFreq(tls[j].list, positions[j], docID)
+			positions[j] = pos
+			if !found {
+				matched = false
+				break
+			}
+			tfs[j] = tf
+		}
+		if !matched {
+			continue
+		}
+		dl := docLenFn(rec)
+		sum := prefixIDF
+		for j := range tls {
+			sum += tls[j].idf * bm25TF(tfs[j], dl, avgDL)
+		}
+		scores[docID] += boost * sum
+	}
+}
+
+func (idx *memIndex) search(q SearchQuery) []int64 {
+	if idx == nil || idx.docCount == 0 {
+		return nil
+	}
+	limit := q.Limit
+	if limit <= 0 {
+		limit = defaultSearchLimit
+	}
+	if limit > maxSearchLimit {
+		limit = maxSearchLimit
+	}
+
+	qFolded := foldText(q.Q)
+	if qFolded == "" {
+		return nil
+	}
+
+	filter, ok := compileFilter(q.Access, q.Kinds)
+	if !ok {
+		return nil
+	}
+
+	scores := make(map[uint32]float64, 32)
+
+	// 1. Leading prefix boost (mirrors COLLATE "C" prefix priority).
+	if prefixKey := takePrefixRunes(qFolded, maxPrefixChars); prefixKey != "" {
+		idx.scoreBasicAND(idx.titlePrefixPostings, []string{prefixKey}, boostTitlePrefix, &filter, scores)
+	}
+
+	// 2. CJK bigram queries across titles (3.0) and entities/genres/tags (1.5).
+	if cjkBigrams := extractCJKBigramsFolded(qFolded); len(cjkBigrams) > 0 {
+		idx.scoreBasicAND(idx.titleCJKPostings, cjkBigrams, boostTitleCJK, &filter, scores)
+		idx.scoreBasicAND(idx.extraCJKPostings, cjkBigrams, boostExtraCJK, &filter, scores)
+	}
+
+	// 3. Folded word tokens across title (3.0), original_title (2.0), and search_extra (1.0),
+	// plus multi-word type-ahead prefix matching (e.g. "dark knigh" -> "The Dark Knight").
+	if tokens := extractFoldTokensFolded(qFolded); len(tokens) > 0 {
+		titleAvgDL := fieldAvgDL(idx.titleTokenTotal, idx.titleDocCount)
+		origAvgDL := fieldAvgDL(idx.origTokenTotal, idx.origDocCount)
+		extraAvgDL := fieldAvgDL(idx.extraTokenTotal, idx.extraDocCount)
+
+		idx.scoreFreqAND(idx.titlePostings, tokens, titleAvgDL, func(r *docRecord) uint16 { return r.titleLen }, boostTitle, &filter, scores)
+		idx.scoreFreqAND(idx.origTitlePostings, tokens, origAvgDL, func(r *docRecord) uint16 { return r.origLen }, boostOriginalTitle, &filter, scores)
+		idx.scoreFreqAND(idx.extraPostings, tokens, extraAvgDL, func(r *docRecord) uint16 { return r.extraLen }, boostSearchExtra, &filter, scores)
+
+		if len(tokens) >= 2 {
+			lastPrefix := takePrefixRunes(tokens[len(tokens)-1], maxPrefixChars)
+			if lastPrefix != "" {
+				head := tokens[:len(tokens)-1]
+				idx.scoreMultiWordPrefix(idx.titlePostings, head, lastPrefix, titleAvgDL, func(r *docRecord) uint16 { return r.titleLen }, boostMultiWordTitle, &filter, scores)
+				idx.scoreMultiWordPrefix(idx.origTitlePostings, head, lastPrefix, origAvgDL, func(r *docRecord) uint16 { return r.origLen }, boostMultiWordOrig, &filter, scores)
+			}
+		}
+	}
+
+	if len(scores) == 0 {
+		return nil
+	}
+
+	ranked := make([]SearchHit, 0, len(scores))
+	for docID, sc := range scores {
+		itemID := idx.docs[docID].itemID
+		if itemID > 0 {
+			ranked = append(ranked, SearchHit{ItemID: itemID, Score: sc})
+		}
+	}
+	slices.SortFunc(ranked, func(a, b SearchHit) int {
+		if a.Score != b.Score {
+			if a.Score > b.Score {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Compare(a.ItemID, b.ItemID)
+	})
+
+	if len(ranked) > limit {
+		ranked = ranked[:limit]
+	}
+	ids := make([]int64, len(ranked))
+	for i, hit := range ranked {
+		ids[i] = hit.ItemID
+	}
+	return ids
+}

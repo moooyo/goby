@@ -113,6 +113,7 @@ const (
 			last_played_at = CASE
 				WHEN EXCLUDED.last_played_at IS NULL THEN user_item_state.last_played_at
 				WHEN user_item_state.last_played_at IS NULL
+				  OR (NOT user_item_state.in_progress AND EXCLUDED.position_ms > 0 AND NOT user_item_state.watched AND ` + pgProgressCanUpdatePosSQL + `)
 				  OR (EXCLUDED.active_playback_id > 0 AND user_item_state.active_playback_id IS DISTINCT FROM EXCLUDED.active_playback_id AND ` + pgProgressCanSwitchActiveSQL + `)
 				  OR EXCLUDED.last_played_at - user_item_state.last_played_at >= interval '5 minutes'
 				THEN GREATEST(COALESCE(user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.last_played_at)

@@ -11,8 +11,8 @@ import (
 
 const (
 	detailCacheShards     = 64
-	defaultDetailCacheCap = 4096
-	defaultDetailCacheTTL = 60 * time.Second
+	defaultDetailCacheCap = 32768
+	defaultDetailCacheTTL = 0 // push-invalidated; callers may still specify a positive TTL
 )
 
 type detailCacheEntry struct {
@@ -34,8 +34,8 @@ func detailShardIndex(itemID int64) uint64 {
 	return hashDetailItemID(itemID) & (detailCacheShards - 1)
 }
 
-// detailCache is a flat, short-TTL 64-shard read-lock-free SIEVE cache for
-// structurally immutable ItemDetail records with shallow-copy read isolation
+// detailCache is a flat, push-invalidated 64-shard read-lock-free SIEVE cache
+// for structurally immutable ItemDetail records with shallow-copy read isolation
 // and synchronous invalidation on write.
 type detailCache struct {
 	inner    *cache.ShardedSIEVE[int64, *detailCacheEntry]
@@ -52,8 +52,8 @@ func newDetailCacheWithOptions(totalCap int, ttl time.Duration, now func() time.
 	if totalCap <= 0 {
 		totalCap = defaultDetailCacheCap
 	}
-	if ttl <= 0 {
-		ttl = defaultDetailCacheTTL
+	if ttl < 0 {
+		ttl = 0
 	}
 	if now == nil {
 		now = time.Now
@@ -100,7 +100,11 @@ func (c *detailCache) snapshot(itemID int64) (*ItemDetail, bool) {
 	if c == nil || c.inner == nil || itemID <= 0 {
 		return nil, false
 	}
-	ent, ok := c.inner.Get(itemID, c.now().UnixNano())
+	var nowNano int64
+	if c.ttl > 0 {
+		nowNano = c.now().UnixNano()
+	}
+	ent, ok := c.inner.Get(itemID, nowNano)
 	if !ok || ent == nil {
 		return nil, false
 	}
@@ -123,7 +127,10 @@ func (c *detailCache) SetImmutable(detail *ItemDetail) {
 		return
 	}
 	est := estimateItemDetailBytes(detail)
-	exp := c.now().Add(c.ttl).UnixNano()
+	var exp int64
+	if c.ttl > 0 {
+		exp = c.now().Add(c.ttl).UnixNano()
+	}
 	ent := &detailCacheEntry{
 		itemID:    detail.ID,
 		libraryID: detail.LibraryID,

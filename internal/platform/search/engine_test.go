@@ -1,0 +1,404 @@
+package search
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"sync"
+	"testing"
+)
+
+func makeTestDoc(itemID int64, title string) Document {
+	return Document{
+		ItemID:    itemID,
+		LibraryID: 1,
+		Kind:      "movie",
+		Title:     title,
+	}
+}
+
+func openSearchQuery(q string) SearchQuery {
+	return SearchQuery{
+		Q:      q,
+		Access: AccessFilter{AllLibraries: true},
+		Limit:  20,
+	}
+}
+
+func startTestClient(t *testing.T) *Client {
+	t.Helper()
+	c := NewClient(Config{})
+	if err := c.Start(t.Context()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = c.Close(context.Background()) })
+	return c
+}
+
+func TestTokenizerEdgePrefixesCJKAndFolding(t *testing.T) {
+	matrix := extractEdgePrefixesFolded(foldText("The Matrix"))
+	for _, want := range []string{"the mat", "matr", "matrix"} {
+		if !slices.Contains(matrix, want) {
+			t.Fatalf("extractEdgePrefixes('The Matrix') missing %q: %v", want, matrix)
+		}
+	}
+
+	knight := extractEdgePrefixesFolded(foldText("The Dark Knight"))
+	for _, want := range []string{"knigh", "dark"} {
+		if !slices.Contains(knight, want) {
+			t.Fatalf("extractEdgePrefixes('The Dark Knight') missing %q: %v", want, knight)
+		}
+	}
+
+	if isCJKScript('é') || isCJKScript('ü') {
+		t.Fatal("accented Latin must not be classified as CJK script")
+	}
+	for _, r := range []rune{'巨', 'の', '한'} {
+		if !isCJKScript(r) {
+			t.Fatalf("expected %q to be classified as CJK script", r)
+		}
+	}
+	if bg := extractCJKBigramsFolded(foldText("Café Amélie")); len(bg) != 0 {
+		t.Fatalf("expected no CJK bigrams for accented Latin, got %v", bg)
+	}
+	if bg := extractCJKBigramsFolded(foldText("进击的巨人")); !slices.Contains(bg, "巨人") {
+		t.Fatalf("expected CJK bigram '巨人', got %v", bg)
+	}
+	if got := foldText("  The Dark Knight: 2008! \t\n"); got != "the dark knight 2008" {
+		t.Fatalf("foldText ASCII = %q, want %q", got, "the dark knight 2008")
+	}
+	if got := foldText("ＡＮＩＭＥ ２０２６"); got != "anime 2026" {
+		t.Fatalf("foldText fullwidth = %q, want %q", got, "anime 2026")
+	}
+	if got := foldText("Café Amélie"); got != "cafe amelie" {
+		t.Fatalf("foldText accented = %q, want %q", got, "cafe amelie")
+	}
+}
+
+func TestSearchWordLevelEdgePrefixesCJKAndAccentedLatin(t *testing.T) {
+	ctx := t.Context()
+	c := startTestClient(t)
+
+	titan := makeTestDoc(13, "进击的巨人 最终季")
+	titan.OriginalTitle = "進撃の巨人"
+	spirited := makeTestDoc(14, "千与千寻")
+	spirited.OriginalTitle = "千と千尋の神隠し"
+
+	err := c.UpsertBatch(ctx, []Document{
+		makeTestDoc(10, "The Matrix"),
+		makeTestDoc(11, "The Dark Knight"),
+		makeTestDoc(12, "Café Amélie"),
+		titan,
+		spirited,
+	}, true)
+	if err != nil {
+		t.Fatalf("UpsertBatch: %v", err)
+	}
+
+	cases := []struct {
+		q    string
+		want []int64
+	}{
+		{"matr", []int64{10}},
+		{"knigh", []int64{11}},
+		{"café", []int64{12}},
+		{"cafe", []int64{12}},
+		{"巨人", []int64{13}},
+		{"神隠", []int64{14}},
+		{"   ", nil},
+	}
+	for _, tc := range cases {
+		got, err := c.Search(ctx, openSearchQuery(tc.q))
+		if err != nil {
+			t.Fatalf("Search(%q): %v", tc.q, err)
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Fatalf("Search(%q) = %v, want %v", tc.q, got, tc.want)
+		}
+	}
+}
+
+func TestSearchMatchesEntityNamesGenresTagsAndRanksTitleAboveExtra(t *testing.T) {
+	ctx := t.Context()
+	c := startTestClient(t)
+
+	directTitle := makeTestDoc(1, "Christopher Nolan Anthology")
+	directTitle.Genres = []string{"documentary"}
+
+	actorDoc := makeTestDoc(2, "Inception")
+	actorDoc.Genres = []string{"sci-fi", "thriller"}
+	actorDoc.Tags = []string{"imax"}
+	actorDoc.EntityNames = []string{"Christopher Nolan", "Leonardo DiCaprio"}
+
+	if err := c.UpsertBatch(ctx, []Document{directTitle, actorDoc}, true); err != nil {
+		t.Fatalf("UpsertBatch: %v", err)
+	}
+
+	got, err := c.Search(ctx, openSearchQuery("Christopher Nolan"))
+	if err != nil || !slices.Equal(got, []int64{1, 2}) {
+		t.Fatalf("Search('Christopher Nolan') = (%v, %v), want [1 2]", got, err)
+	}
+	for _, tc := range []struct {
+		q    string
+		want []int64
+	}{
+		{"DiCaprio", []int64{2}},
+		{"thriller", []int64{2}},
+		{"imax", []int64{2}},
+	} {
+		ids, err := c.Search(ctx, openSearchQuery(tc.q))
+		if err != nil || !slices.Equal(ids, tc.want) {
+			t.Fatalf("Search(%q) = (%v, %v), want %v", tc.q, ids, err, tc.want)
+		}
+	}
+}
+
+func TestSearchEnforcesRBACLibrariesParentalRatingBlockedTagsAndKinds(t *testing.T) {
+	ctx := t.Context()
+	c := startTestClient(t)
+
+	lib1Kid := makeTestDoc(1, "Alpha Adventure")
+	lib1Kid.LibraryID = 1
+	lib1Kid.Kind = "movie"
+	lib1Kid.ParentalRating = 7
+
+	lib1Adult := makeTestDoc(2, "Alpha Adult")
+	lib1Adult.LibraryID = 1
+	lib1Adult.Kind = "movie"
+	lib1Adult.ParentalRating = 18
+	lib1Adult.Tags = []string{"NSFW"}
+
+	lib1Series := makeTestDoc(3, "Alpha Chronicles")
+	lib1Series.LibraryID = 1
+	lib1Series.Kind = "series"
+	lib1Series.ParentalRating = 12
+
+	lib2Movie := makeTestDoc(4, "Alpha Foreign")
+	lib2Movie.LibraryID = 2
+	lib2Movie.Kind = "movie"
+	lib2Movie.ParentalRating = 7
+
+	if err := c.UpsertBatch(ctx, []Document{lib1Kid, lib1Adult, lib1Series, lib2Movie}, true); err != nil {
+		t.Fatalf("UpsertBatch: %v", err)
+	}
+
+	// Library restriction
+	lib1Only := SearchQuery{
+		Q:      "Alpha",
+		Access: AccessFilter{AllowedLibraryIDs: []int64{1}},
+		Limit:  10,
+	}
+	ids, err := c.Search(ctx, lib1Only)
+	if err != nil || len(ids) != 3 || slices.Contains(ids, int64(4)) {
+		t.Fatalf("lib1Only = (%v, %v), want 3 items excluding 4", ids, err)
+	}
+
+	// Empty AllowedLibraryIDs with AllLibraries=false -> 0 results
+	ids, err = c.Search(ctx, SearchQuery{Q: "Alpha", Limit: 10})
+	if err != nil || len(ids) != 0 {
+		t.Fatalf("no libs = (%v, %v), want empty", ids, err)
+	}
+
+	// Max parental rating
+	max12 := int16(12)
+	parental := lib1Only
+	parental.Access.MaxParentalRating = &max12
+	ids, err = c.Search(ctx, parental)
+	if err != nil || len(ids) != 2 || slices.Contains(ids, int64(2)) {
+		t.Fatalf("parental = (%v, %v), want 2 items excluding 2", ids, err)
+	}
+
+	// Blocked tags (case-insensitive)
+	blocked := lib1Only
+	blocked.Access.BlockedTags = []string{"nsfw"}
+	ids, err = c.Search(ctx, blocked)
+	if err != nil || len(ids) != 2 || slices.Contains(ids, int64(2)) {
+		t.Fatalf("blocked = (%v, %v), want 2 items excluding 2", ids, err)
+	}
+
+	// Kinds filter
+	seriesOnly := lib1Only
+	seriesOnly.Kinds = []string{"series"}
+	ids, err = c.Search(ctx, seriesOnly)
+	if err != nil || !slices.Equal(ids, []int64{3}) {
+		t.Fatalf("seriesOnly = (%v, %v), want [3]", ids, err)
+	}
+}
+
+func TestSearchTiesBreakDeterministicallyByItemID(t *testing.T) {
+	ctx := t.Context()
+	c := startTestClient(t)
+
+	for _, id := range []int64{30, 10, 40, 20} {
+		if err := c.UpsertBatch(ctx, []Document{makeTestDoc(id, "Identical")}, true); err != nil {
+			t.Fatalf("UpsertBatch(%d): %v", id, err)
+		}
+	}
+	ids, err := c.Search(ctx, openSearchQuery("identical"))
+	if err != nil || !slices.Equal(ids, []int64{10, 20, 30, 40}) {
+		t.Fatalf("Search('identical') = (%v, %v), want [10 20 30 40]", ids, err)
+	}
+}
+
+func TestSearchMultiWordPrefixCJKEntityAndNFKCTagBlocking(t *testing.T) {
+	ctx := t.Context()
+	c := startTestClient(t)
+
+	d1 := makeTestDoc(1, "The Dark Knight")
+	d1.EntityNames = []string{"Christopher Nolan"}
+
+	d2 := makeTestDoc(2, "千と千尋の神隠し")
+	d2.EntityNames = []string{"宫崎骏"}
+	d2.Tags = []string{"ＡＮＩＭＥ"}
+
+	d3 := makeTestDoc(3, "宫崎物语")
+
+	if err := c.UpsertBatch(ctx, []Document{d1, d2, d3}, true); err != nil {
+		t.Fatalf("UpsertBatch: %v", err)
+	}
+
+	// Multi-word type-ahead prefix ("dark knigh" -> "The Dark Knight").
+	ids, err := c.Search(ctx, openSearchQuery("dark knigh"))
+	if err != nil || !slices.Equal(ids, []int64{1}) {
+		t.Fatalf("Search('dark knigh') = (%v, %v), want [1]", ids, err)
+	}
+
+	// Partial CJK query ("宫崎") matches title (3) above entity_names (2).
+	ids, err = c.Search(ctx, openSearchQuery("宫崎"))
+	if err != nil || !slices.Equal(ids, []int64{3, 2}) {
+		t.Fatalf("Search('宫崎') = (%v, %v), want [3 2]", ids, err)
+	}
+
+	// Blocking halfwidth "anime" filters fullwidth "ＡＮＩＭＥ".
+	ids, err = c.Search(ctx, SearchQuery{
+		Q:      "宫崎",
+		Access: AccessFilter{AllLibraries: true, BlockedTags: []string{"anime"}},
+		Limit:  10,
+	})
+	if err != nil || !slices.Equal(ids, []int64{3}) {
+		t.Fatalf("Search('宫崎', blocked='anime') = (%v, %v), want [3]", ids, err)
+	}
+}
+
+func TestUpsertInsertDeleteLibraryResetAndWatermarkLifecycle(t *testing.T) {
+	ctx := t.Context()
+	c := startTestClient(t)
+
+	st, err := c.Stats(ctx)
+	if err != nil || st.DocCount != 0 || st.SchemaVersion != SchemaVersion {
+		t.Fatalf("initial Stats = (%+v, %v)", st, err)
+	}
+
+	// Uncommitted writes stay invisible until Commit.
+	lib2 := makeTestDoc(3, "Alpha Lib2")
+	lib2.LibraryID = 2
+	if err := c.InsertBatch(ctx, []Document{makeTestDoc(1, "Alpha One"), makeTestDoc(2, "Alpha Two"), lib2}, false); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	st, _ = c.Stats(ctx)
+	if st.DocCount != 0 {
+		t.Fatalf("uncommitted DocCount = %d, want 0", st.DocCount)
+	}
+
+	if err := c.SetWatermark(ctx, 1700000005000, true, true); err != nil {
+		t.Fatalf("SetWatermark: %v", err)
+	}
+	st, _ = c.Stats(ctx)
+	if st.DocCount != 3 || !st.Ready || st.LastIndexedAtMS != 1700000005000 || !c.Ready() {
+		t.Fatalf("post-commit Stats = %+v ready=%v", st, c.Ready())
+	}
+	if wm, ready := c.PersistedWatermark(); wm != 1700000005000 || !ready {
+		t.Fatalf("PersistedWatermark = (%d, %v)", wm, ready)
+	}
+
+	// Upsert replaces existing doc by item_id.
+	if err := c.UpsertBatch(ctx, []Document{makeTestDoc(1, "Replacement Title")}, true); err != nil {
+		t.Fatalf("UpsertBatch replace: %v", err)
+	}
+	if ids, _ := c.Search(ctx, openSearchQuery("Replacement")); !slices.Equal(ids, []int64{1}) {
+		t.Fatalf("Search('Replacement') = %v, want [1]", ids)
+	}
+	if ids, _ := c.Search(ctx, openSearchQuery("Alpha")); slices.Contains(ids, int64(1)) {
+		t.Fatalf("old title for item 1 still matched: %v", ids)
+	}
+
+	// DeleteItems & DeleteLibrary.
+	if err := c.DeleteItems(ctx, []int64{2}, true); err != nil {
+		t.Fatalf("DeleteItems: %v", err)
+	}
+	if ids, _ := c.Search(ctx, openSearchQuery("Alpha")); !slices.Equal(ids, []int64{3}) {
+		t.Fatalf("Search('Alpha') after DeleteItems = %v, want [3]", ids)
+	}
+
+	if err := c.DeleteLibrary(ctx, 2, true); err != nil {
+		t.Fatalf("DeleteLibrary: %v", err)
+	}
+	if ids, _ := c.Search(ctx, openSearchQuery("Alpha")); len(ids) != 0 {
+		t.Fatalf("Search('Alpha') after DeleteLibrary = %v, want empty", ids)
+	}
+	st, _ = c.Stats(ctx)
+	if st.DocCount != 1 {
+		t.Fatalf("DocCount after DeleteLibrary = %d, want 1", st.DocCount)
+	}
+
+	// Reset wipes documents and watermark cleanly.
+	if err := c.Reset(ctx); err != nil {
+		t.Fatalf("Reset: %v", err)
+	}
+	st, _ = c.Stats(ctx)
+	if st.DocCount != 0 || st.Ready || st.LastIndexedAtMS != 0 || c.Ready() {
+		t.Fatalf("post-Reset Stats = %+v ready=%v", st, c.Ready())
+	}
+}
+
+func TestClientConcurrentSearchAndMutationRace(t *testing.T) {
+	ctx := t.Context()
+	c := startTestClient(t)
+
+	seed := make([]Document, 200)
+	for i := range seed {
+		seed[i] = makeTestDoc(int64(i+1), fmt.Sprintf("Galaxy Odyssey Episode %d 星际穿越", i+1))
+	}
+	if err := c.InsertBatch(ctx, seed, true); err != nil {
+		t.Fatalf("seed InsertBatch: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	// Concurrent readers
+	for r := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			queries := []string{"galaxy", "星际", "odyssey", fmt.Sprintf("episode %d", id+1)}
+			for iter := range 150 {
+				q := openSearchQuery(queries[iter%len(queries)])
+				ids, err := c.Search(ctx, q)
+				if err != nil {
+					t.Errorf("Search failed: %v", err)
+					return
+				}
+				// Verify caller owns returned slice (no shared slice mutation race).
+				if len(ids) > 0 {
+					ids[0] = -1
+				}
+			}
+		}(r)
+	}
+	// Concurrent writers
+	for w := range 2 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for iter := range 40 {
+				itemID := int64(1000 + id*100 + iter)
+				_ = c.UpsertBatch(ctx, []Document{
+					makeTestDoc(itemID, fmt.Sprintf("Galaxy Live Update %d 星际", itemID)),
+				}, iter%4 == 0)
+				if iter%10 == 0 {
+					_ = c.DeleteItems(ctx, []int64{itemID}, true)
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+}
