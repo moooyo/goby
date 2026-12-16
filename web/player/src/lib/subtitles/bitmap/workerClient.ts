@@ -11,9 +11,9 @@ import type {
   DecodedVobSubCueBitmap,
   ParsedPgsTrack,
   ParsedVobSubTrack,
-} from './worker.ts';
+} from './decodeCore.ts';
 
-type InlineBitmapWorkerModule = typeof import('./worker.ts');
+type InlineBitmapDecodeModule = typeof import('./decodeCore.ts');
 
 function closeBitmap(bitmap: ImageBitmap | null | undefined): void {
   if (bitmap && typeof bitmap.close === 'function') {
@@ -171,16 +171,16 @@ export class BitmapDecodeWorkerClient {
   private readonly pending = new Map<number, PendingJob>();
   private readonly inlinePgsTracks = new Map<number, PgsTrack>();
   private readonly inlineVobSubTracks = new Map<number, VobSubTrack>();
-  private inlineMod: InlineBitmapWorkerModule | null = null;
-  private inlineModPromise: Promise<InlineBitmapWorkerModule> | null = null;
+  private inlineMod: InlineBitmapDecodeModule | null = null;
+  private inlineModPromise: Promise<InlineBitmapDecodeModule> | null = null;
   private readonly expectedWorker: boolean;
   private crashed = false;
   private disposed = false;
 
-  private async loadInlineModule(): Promise<InlineBitmapWorkerModule> {
+  private async loadInlineModule(): Promise<InlineBitmapDecodeModule> {
     if (this.inlineMod) return this.inlineMod;
     if (!this.inlineModPromise) {
-      this.inlineModPromise = import('./worker.ts').then((mod) => {
+      this.inlineModPromise = import('./decodeCore.ts').then((mod) => {
         this.inlineMod = mod;
         return mod;
       });

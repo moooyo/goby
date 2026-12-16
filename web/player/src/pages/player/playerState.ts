@@ -5,7 +5,11 @@ import {
   type PlaybackSessionResponse,
   type RenditionInfo,
 } from '../../lib/api.ts';
-import { buildClientCapability } from '../../lib/capabilities.ts';
+import {
+  buildClientCapability,
+  ensureHardwareDecodeCapabilitiesWarmed,
+  isHardwareDecodeCapabilitiesWarmed,
+} from '../../lib/capabilities.ts';
 import { detectNativeMseEngine } from '../../lib/mediaframe/mseDetect.ts';
 import {
   loadLocalPlaybackPrefs,
@@ -126,6 +130,7 @@ export interface PlayerControllerDeps {
   readonly api: PlayerApiLike;
   readonly fetchFn: typeof fetch;
   readonly buildCapability: typeof buildClientCapability;
+  readonly ensureCapabilitiesWarmed?: (timeoutMs?: number) => Promise<void> | void;
   readonly detectMseEngine: typeof detectNativeMseEngine;
   readonly detectSubtitleCaps: typeof detectSubtitleCapabilities;
   readonly loadLocalPrefs: typeof loadLocalPlaybackPrefs;
@@ -169,6 +174,10 @@ export function createDefaultDeps(overrides?: Partial<PlayerControllerDeps>): Pl
     api,
     fetchFn: (...args) => globalThis.fetch(...args),
     buildCapability: buildClientCapability,
+    ensureCapabilitiesWarmed: (timeoutMs = 50) =>
+      isHardwareDecodeCapabilitiesWarmed()
+        ? undefined
+        : ensureHardwareDecodeCapabilitiesWarmed(timeoutMs),
     detectMseEngine,
     detectSubtitleCaps: detectSubtitleCapabilities,
     loadLocalPrefs: loadLocalPlaybackPrefs,

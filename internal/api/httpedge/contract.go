@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/core/identity"
+	"github.com/moooyo/goby/internal/kernel/httputil"
 )
 
 var (
@@ -71,6 +72,7 @@ type OpMeta struct {
 	AuthQueryParam      string // optional query-parameter bearer fallback (e.g. "access_token" for SSE)
 	AuditAction         string // optional structured audit action emitted automatically by HandleAudited
 	DecodeErrorMessage  string // optional 400 error message override when JSON decoding fails
+	MaxBodyBytes        int64  // optional JSON request body byte cap (defaults to MaxJSONBodyBytes when <= 0)
 	PathParams          []ParamSpec
 	QueryParams         []ParamSpec
 	RequestBody         any
@@ -217,6 +219,14 @@ func prepareTypedMeta[Req, Resp any](meta OpMeta) (OpMeta, reflect.Type) {
 	return meta, reqType
 }
 
+func decodeOpJSONBody(w http.ResponseWriter, r *http.Request, dst any, meta OpMeta) error {
+	maxBytes := meta.MaxBodyBytes
+	if maxBytes <= 0 {
+		maxBytes = MaxJSONBodyBytes
+	}
+	return httputil.DecodeJSONBody(w, r, dst, maxBytes, meta.RequestBodyOptional)
+}
+
 // HandleJSON registers a typed JSON HTTP endpoint that automatically enforces
 // meta.Auth, decodes Req (when Req is a non-empty struct), maps returned errors
 // through the registry's ErrorMapper / APIError, and writes Resp with meta.SuccessStatus.
@@ -229,7 +239,7 @@ func HandleJSON[Req, Resp any](
 	reg.HandleAuthed(meta, func(w http.ResponseWriter, r *http.Request, _ identity.Principal) {
 		var req Req
 		if reqType.Kind() == reflect.Struct && reqType.NumField() > 0 {
-			if err := DecodeJSONBody(w, r, &req, meta.RequestBodyOptional); err != nil {
+			if err := decodeOpJSONBody(w, r, &req, meta); err != nil {
 				writeDecodedError(w, err, meta.DecodeErrorMessage)
 				return
 			}
@@ -259,7 +269,7 @@ func HandleAuthed[Req, Resp any](
 	reg.HandleAuthed(meta, func(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
 		var req Req
 		if reqType.Kind() == reflect.Struct && reqType.NumField() > 0 {
-			if err := DecodeJSONBody(w, r, &req, meta.RequestBodyOptional); err != nil {
+			if err := decodeOpJSONBody(w, r, &req, meta); err != nil {
 				writeDecodedError(w, err, meta.DecodeErrorMessage)
 				return
 			}
@@ -296,7 +306,7 @@ func HandleAudited[Req, Resp any](
 		}
 		var req Req
 		if reqType.Kind() == reflect.Struct && reqType.NumField() > 0 {
-			if err := DecodeJSONBody(w, r, &req, meta.RequestBodyOptional); err != nil {
+			if err := decodeOpJSONBody(w, r, &req, meta); err != nil {
 				status := writeDecodedError(w, err, meta.DecodeErrorMessage)
 				emitAudit("", status)
 				return

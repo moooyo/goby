@@ -13,7 +13,7 @@ import {
   type SubtitleVideoFitMode,
   type VideoContentRect,
 } from '../bitmap/renderer.ts';
-import type { DecodedPgsCue, ParsedPgsCueMeta, ParsedPgsTrack } from '../bitmap/worker.ts';
+import type { DecodedPgsCue, ParsedPgsCueMeta, ParsedPgsTrack } from '../bitmap/decodeCore.ts';
 import {
   acquireSharedBitmapDecodeWorker,
   BitmapDecodeWorkerClient,
@@ -88,9 +88,48 @@ function pgsCueCacheKey(trackId: number, cueIndex: number): string {
   return `${trackId}:${cueIndex}`;
 }
 
+/**
+ * Propagates refreshed signed auth query params (`ticket`, `token`) from a
+ * renegotiated subtitle/manifest URL into a PGS `window_url_template` without
+ * percent-encoding `{window}` placeholders.
+ */
+export function applyRefreshedPgsAuthParams(template: string, freshUrl: string): string {
+  if (!template || !freshUrl) return template;
+  let freshParams: URLSearchParams;
+  try {
+    freshParams = new URL(freshUrl, 'http://goby.local').searchParams;
+  } catch {
+    return template;
+  }
+  const nextTicket = freshParams.get('ticket');
+  const nextToken = freshParams.get('token');
+  if (nextTicket === null && nextToken === null) {
+    return template;
+  }
+  const qIdx = template.indexOf('?');
+  const base = qIdx >= 0 ? template.slice(0, qIdx) : template;
+  const params = new URLSearchParams(qIdx >= 0 ? template.slice(qIdx + 1) : '');
+  if (nextTicket !== null) {
+    params.set('ticket', nextTicket);
+  }
+  if (nextToken !== null) {
+    params.set('token', nextToken);
+  }
+  const qs = params.toString();
+  return qs ? `${base}?${qs}` : base;
+}
+
+export interface PgsTrackSourceUpdate {
+  readonly url?: string;
+  readonly manifestUrl?: string;
+  readonly windowUrlTemplate?: string;
+}
+
 export class PgsTrackSource implements BitmapTrackSource {
-  private readonly url: string;
-  private readonly manifestUrl: string | null;
+  private url: string;
+  private manifestUrl: string | null;
+  private windowTemplateOverride: string | null = null;
+  private latestAuthUrl: string | null = null;
   private readonly resolveWindowUrl: (rawUrl: string) => string;
   private readonly workerClient: BitmapDecodeWorkerClient;
   private readonly usesSharedWorker: boolean;
@@ -129,6 +168,55 @@ export class PgsTrackSource implements BitmapTrackSource {
     return Boolean(this.manifest || this.fullTrack);
   }
 
+  /**
+   * Replaces the active manifest `window_url_template` (e.g. after a signed
+   * media ticket refresh) without discarding already-loaded windows or LRU cues.
+   */
+  updateWindowTemplate(template: string): void {
+    const trimmed = template.trim();
+    if (!trimmed || this.disposed) return;
+    this.windowTemplateOverride = trimmed;
+    if (!this.manifest) return;
+    if (this.manifest.window_url_template === trimmed) return;
+    this.manifest = {
+      ...this.manifest,
+      window_url_template: trimmed,
+    };
+    this.ctx?.requestRepaint(true);
+  }
+
+  /**
+   * Updates signed subtitle/manifest URLs in place when the playback session
+   * renegotiates with the same subtitle source identity key, keeping windowed
+   * PGS fetches authorized across ticket rotations.
+   */
+  updateSource(next: PgsTrackSourceUpdate): void {
+    if (this.disposed) return;
+    if (next.url !== undefined && next.url.trim()) {
+      this.url = next.url.trim();
+    }
+    if (next.manifestUrl !== undefined) {
+      this.manifestUrl = next.manifestUrl.trim() ? next.manifestUrl.trim() : null;
+    }
+    if (next.windowUrlTemplate !== undefined && next.windowUrlTemplate.trim()) {
+      this.updateWindowTemplate(next.windowUrlTemplate);
+      return;
+    }
+    const authUrl =
+      (next.manifestUrl && next.manifestUrl.trim()) || (next.url && next.url.trim()) || '';
+    if (!authUrl) return;
+    this.latestAuthUrl = authUrl;
+    if (!this.manifest) return;
+    const refreshed = applyRefreshedPgsAuthParams(this.manifest.window_url_template, authUrl);
+    if (refreshed !== this.manifest.window_url_template) {
+      this.manifest = {
+        ...this.manifest,
+        window_url_template: refreshed,
+      };
+      this.ctx?.requestRepaint(true);
+    }
+  }
+
   async load(ctx: BitmapTrackSourceContext): Promise<void> {
     this.ctx = ctx;
 
@@ -147,7 +235,17 @@ export class PgsTrackSource implements BitmapTrackSource {
             Array.isArray(parsed.windows) &&
             parsed.window_url_template
           ) {
-            this.manifest = parsed;
+            let effectiveTemplate = this.windowTemplateOverride ?? parsed.window_url_template;
+            if (!this.windowTemplateOverride && this.latestAuthUrl) {
+              effectiveTemplate = applyRefreshedPgsAuthParams(
+                effectiveTemplate,
+                this.latestAuthUrl,
+              );
+            }
+            this.manifest =
+              effectiveTemplate === parsed.window_url_template
+                ? parsed
+                : { ...parsed, window_url_template: effectiveTemplate };
             this.manifestWindowSet = new Set(parsed.windows.map((w) => w.index));
             chunkedReady = true;
           }
@@ -474,10 +572,11 @@ export interface PgsCanvasRendererOptions {
 }
 
 export class PgsCanvasRenderer {
+  private readonly source: PgsTrackSource;
   private readonly overlay: BitmapSubtitleOverlayRenderer;
 
   constructor(options: PgsCanvasRendererOptions) {
-    const source = new PgsTrackSource({
+    this.source = new PgsTrackSource({
       url: options.url,
       manifestUrl: options.manifestUrl,
       resolveWindowUrl: options.resolveWindowUrl,
@@ -485,7 +584,7 @@ export class PgsCanvasRenderer {
     this.overlay = new BitmapSubtitleOverlayRenderer({
       video: options.video,
       canvas: options.canvas,
-      source,
+      source: this.source,
       timeOffsetMs: options.timeOffsetMs,
       videoFit: options.videoFit,
       brightness: options.brightness,
@@ -494,6 +593,14 @@ export class PgsCanvasRenderer {
 
   get backend(): GpuCompositorBackend | null {
     return this.overlay.backend;
+  }
+
+  updateSource(next: PgsTrackSourceUpdate): void {
+    this.source.updateSource(next);
+  }
+
+  updateWindowTemplate(template: string): void {
+    this.source.updateWindowTemplate(template);
   }
 
   setVideoFit(fit: SubtitleVideoFitMode): void {

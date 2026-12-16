@@ -163,3 +163,58 @@ func TestRegistryValidateCatchesErrors(t *testing.T) {
 		t.Fatal("expected Validate error for missing pathParam")
 	}
 }
+
+func TestOpMetaMaxBodyBytesAndBinaryRequestBody(t *testing.T) {
+	reg := NewRegistry(APIInfo{Title: "Limit Test", Version: "1.0.0"})
+	HandleJSON(reg, OpMeta{
+		OperationID:  "uploadSmall",
+		Method:       http.MethodPost,
+		Path:         "/upload",
+		Auth:         AuthPublic,
+		MaxBodyBytes: 64,
+	}, func(_ http.ResponseWriter, _ *http.Request, req sampleCreateReq) (sampleCreateReq, error) {
+		return req, nil
+	})
+	reg.Handle(OpMeta{
+		OperationID:        "importXml",
+		Method:             http.MethodPost,
+		Path:               "/import",
+		Auth:               AuthPublic,
+		RequestBody:        BinaryBody{},
+		RequestContentType: "application/xml",
+		Responses:          []ResponseSpec{{Status: http.StatusOK, Body: sampleCreateReq{}}},
+	}, nil)
+
+	// Within custom MaxBodyBytes -> 200 OK.
+	okRec := httptest.NewRecorder()
+	okReq := httptest.NewRequest(http.MethodPost, "/upload", strings.NewReader(`{"title":"ok"}`))
+	reg.Handler().ServeHTTP(okRec, okReq)
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("within limit status=%d, want 200", okRec.Code)
+	}
+
+	// Exceeding custom MaxBodyBytes -> 413 Request Entity Too Large.
+	bigBody := `{"title":"` + strings.Repeat("a", 128) + `"}`
+	bigRec := httptest.NewRecorder()
+	bigReq := httptest.NewRequest(http.MethodPost, "/upload", strings.NewReader(bigBody))
+	reg.Handler().ServeHTTP(bigRec, bigReq)
+	if bigRec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("over limit status=%d, want 413", bigRec.Code)
+	}
+
+	oa, err := reg.EmitOpenAPIJSON()
+	if err != nil {
+		t.Fatalf("EmitOpenAPIJSON: %v", err)
+	}
+	if !strings.Contains(string(oa), `"application/xml"`) || !strings.Contains(string(oa), `"format": "binary"`) {
+		t.Fatalf("expected binary application/xml requestBody in OpenAPI:\n%s", oa)
+	}
+	ts, err := reg.EmitTypeScriptSDK("Limit", "test")
+	if err != nil {
+		t.Fatalf("EmitTypeScriptSDK: %v", err)
+	}
+	if !strings.Contains(string(ts), "requestBody: unknown;") {
+		t.Fatalf("expected requestBody: unknown in TS SDK:\n%s", ts)
+	}
+}
+

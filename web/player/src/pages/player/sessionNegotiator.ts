@@ -280,60 +280,73 @@ export class SessionNegotiator {
     }
     const intent = ++this.intentRevision;
 
-    const capability = this.deps.buildCapability({
-      supportsMseHls: this.deps.supportsMseHls(),
-      supportsNativeHls: params.supportsNativeHls,
-      maxWidth: params.state.qualityCap?.width,
-      maxHeight: params.state.qualityCap?.height,
-      maxBitrateBps: params.state.qualityCap?.bitrateBps,
-    });
+    const dispatch = (): void => {
+      if (controller.signal.aborted || !params.isStillCurrent()) return;
 
-    if (this.recovery.directPlayFailed) capability.prefer_cmaf_hls = true;
-    if (params.prefs.parallel_downloads > 1 && this.deps.supportsMseHls()) {
-      capability.prefer_parallel_buffering = true;
-    }
-    capability.client_wasm_audio_codecs = this.recovery.filterWasmCodecs(
-      capability.client_wasm_audio_codecs,
-    );
+      const capability = this.deps.buildCapability({
+        supportsMseHls: this.deps.supportsMseHls(),
+        supportsNativeHls: params.supportsNativeHls,
+        maxWidth: params.state.qualityCap?.width,
+        maxHeight: params.state.qualityCap?.height,
+        maxBitrateBps: params.state.qualityCap?.bitrateBps,
+      });
 
-    const versionId = this.activeSession?.part_version_id ?? params.target.versionId;
-    const crossing =
-      this.activeSession?.part_version_id &&
-      this.resumeTargetMs !== undefined &&
-      !this.isCurrentPart(this.resumeTargetMs);
+      if (this.recovery.directPlayFailed) capability.prefer_cmaf_hls = true;
+      if (params.prefs.parallel_downloads > 1 && this.deps.supportsMseHls()) {
+        capability.prefer_parallel_buffering = true;
+      }
+      capability.client_wasm_audio_codecs = this.recovery.filterWasmCodecs(
+        capability.client_wasm_audio_codecs,
+      );
 
-    const request: PlaybackSessionRequest = {
-      item_id: params.target.itemId,
-      selection: params.target.assetId ? 'asset' : versionId ? 'version' : 'auto',
-      version_id: versionId,
-      require_subtitle: params.requireSubtitle,
-      create_op_id: this.activeSession ? undefined : this.createOp,
-      playback_id: this.activeSession?.playback_id,
-      intent_revision: intent,
-      asset_id: params.target.assetId,
-      track_source_asset_id: crossing ? this.activeSession?.asset_id : undefined,
-      preferred_audio_idx: crossing
-        ? params.state.selectedAudioIdx
-        : params.state.negotiatedAudioIdx,
-      preferred_sub_idx: params.preferredSubIdx,
-      preferred_audio_lang: crossing ? undefined : params.preferredAudioLang,
-      preferred_sub_lang: params.preferredSubLang,
-      preferred_sub_disabled: params.preferredSubDisabled || undefined,
-      start_position_ms: this.resumeTargetMs,
-      force_transcode: params.forceTranscode || undefined,
-      client: capability,
+      const versionId = this.activeSession?.part_version_id ?? params.target.versionId;
+      const crossing =
+        this.activeSession?.part_version_id &&
+        this.resumeTargetMs !== undefined &&
+        !this.isCurrentPart(this.resumeTargetMs);
+
+      const request: PlaybackSessionRequest = {
+        item_id: params.target.itemId,
+        selection: params.target.assetId ? 'asset' : versionId ? 'version' : 'auto',
+        version_id: versionId,
+        require_subtitle: params.requireSubtitle,
+        create_op_id: this.activeSession ? undefined : this.createOp,
+        playback_id: this.activeSession?.playback_id,
+        intent_revision: intent,
+        asset_id: params.target.assetId,
+        track_source_asset_id: crossing ? this.activeSession?.asset_id : undefined,
+        preferred_audio_idx: crossing
+          ? params.state.selectedAudioIdx
+          : params.state.negotiatedAudioIdx,
+        preferred_sub_idx: params.preferredSubIdx,
+        preferred_audio_lang: crossing ? undefined : params.preferredAudioLang,
+        preferred_sub_lang: params.preferredSubLang,
+        preferred_sub_disabled: params.preferredSubDisabled || undefined,
+        start_position_ms: this.resumeTargetMs,
+        force_transcode: params.forceTranscode || undefined,
+        client: capability,
+      };
+
+      void this.deps.api
+        .startPlaybackSession(request, controller.signal)
+        .then((resp) => {
+          if (controller.signal.aborted || !params.isStillCurrent()) return;
+          params.onSuccess(resp);
+        })
+        .catch((err) => {
+          if (controller.signal.aborted || !params.isStillCurrent()) return;
+          params.onError(err);
+        });
     };
 
-    void this.deps.api
-      .startPlaybackSession(request, controller.signal)
-      .then((resp) => {
-        if (controller.signal.aborted || !params.isStillCurrent()) return;
-        params.onSuccess(resp);
-      })
-      .catch((err) => {
-        if (controller.signal.aborted || !params.isStillCurrent()) return;
-        params.onError(err);
-      });
+    if (!this.activeSession) {
+      const warm = this.deps.ensureCapabilitiesWarmed?.(50);
+      if (warm && typeof warm.then === 'function') {
+        void warm.then(dispatch, dispatch);
+        return;
+      }
+    }
+    dispatch();
   }
 
   acceptSession(resp: PlaybackSessionResponse): { switchedPartAsset: boolean } {

@@ -41,7 +41,11 @@ import { PlayerOverlays } from './player/PlayerOverlays.tsx';
 import { PlayerStatsOverlay } from './player/PlayerStatsOverlay.tsx';
 import { PlayerTopBar } from './player/PlayerTopBar.tsx';
 
-const SecondarySubtitleOverlay = memo(function SecondarySubtitleOverlay() {
+const SecondarySubtitleOverlay = memo(function SecondarySubtitleOverlay({
+  videoRef,
+}: {
+  videoRef: RefObject<HTMLVideoElement | null>;
+}) {
   const controller = usePlayerController();
   const { session, secondarySubIdx, subtitleOffsetMs } = usePlayerSelector(
     (s) => ({
@@ -54,8 +58,9 @@ const SecondarySubtitleOverlay = memo(function SecondarySubtitleOverlay() {
   const lines = useSecondarySubtitle({
     session,
     secondarySubIdx,
+    videoRef,
     playbackClock: controller.playbackClock,
-    subtitleOffsetMs: computeSubtitleOffsetMs(session, subtitleOffsetMs, { isSecondary: true }),
+    subtitleOffsetMs: computeSubtitleOffsetMs(session, subtitleOffsetMs),
   });
   if (lines.length === 0) return null;
   return (
@@ -806,7 +811,7 @@ function PlayerPageBody({
             ))}
           </div>
         )}
-        <SecondarySubtitleOverlay />
+        <SecondarySubtitleOverlay videoRef={videoRef} />
 
         <PlayerOverlays />
 

@@ -69,6 +69,10 @@ export function useSubtitleRenderer({
   const sourceIdentityKey = getSubtitleSourceIdentityKey(resolvedSource);
   const resolvedSourceRef = useRef<ResolvedSubtitleSource | null>(resolvedSource);
   resolvedSourceRef.current = resolvedSource;
+  const sourceRawKey =
+    resolvedSource && resolvedSource.kind === 'pgs' && resolvedSource.origin === 'server'
+      ? `${resolvedSource.url}\0${resolvedSource.manifestUrl ?? ''}`
+      : '';
 
   // Select and mount the active SubtitleAdapter (local file or server VTT/ASS/PGS/VobSub).
   // Keyed strictly on the stable resolved subtitle source identity so audio or quality
@@ -98,6 +102,11 @@ export function useSubtitleRenderer({
         }
         mountedAdapter = adapter;
         adapterRef.current = adapter;
+
+        const latestSource = resolvedSourceRef.current;
+        if (latestSource && latestSource !== source) {
+          adapter.update({ source: latestSource });
+        }
 
         adapter.mount({
           video,
@@ -132,6 +141,13 @@ export function useSubtitleRenderer({
       }
     };
   }, [videoRef, assContainerRef, pgsCanvasRef, sourceIdentityKey]);
+
+  // Propagate refreshed signed media tickets to mounted windowed PGS sources
+  // when the playback session renegotiates without changing the subtitle identity.
+  useEffect(() => {
+    if (!sourceRawKey || !resolvedSourceRef.current) return;
+    adapterRef.current?.update({ source: resolvedSourceRef.current });
+  }, [sourceIdentityKey, sourceRawKey]);
 
   // Keep overlay geometry aligned when cycling Contain / Cover / Fill zoom modes.
   useEffect(() => {

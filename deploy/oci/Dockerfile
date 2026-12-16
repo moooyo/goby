@@ -105,6 +105,8 @@ COPY --from=helper-builder /out/goby-search /usr/local/bin/goby-search
 ENV XDG_CACHE_HOME=/tmp
 USER 10001:10001
 EXPOSE 8096
+HEALTHCHECK --interval=10s --timeout=5s --start-period=10s --retries=6 \
+  CMD ["/usr/local/bin/goby", "healthcheck"]
 ENTRYPOINT ["/usr/local/bin/goby"]
 
 FROM runtime-slim AS runtime-gpu

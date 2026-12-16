@@ -2,19 +2,36 @@ package main
 
 import (
 	"context"
+	"fmt"
+	"io"
 	"log/slog"
+	"net"
+	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 )
 
 const (
-	startupTimeout  = 30 * time.Second
-	shutdownTimeout = 15 * time.Second
+	startupTimeout     = 30 * time.Second
+	shutdownTimeout    = 15 * time.Second
+	healthcheckTimeout = 3 * time.Second
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "healthcheck" {
+		ctx, cancel := context.WithTimeout(context.Background(), healthcheckTimeout)
+		err := runHealthcheck(ctx, os.Getenv, nil)
+		cancel()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "healthcheck failed: %v\n", err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+
 	bootLogger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
 	cfg, err := LoadConfigFromEnv()
@@ -61,4 +78,50 @@ func main() {
 		os.Exit(1)
 	}
 	logger.Info("goby node stopped cleanly", "node_id", cfg.NodeID)
+}
+
+func resolveHealthcheckURL(getenv func(string) string) string {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	raw := strings.TrimSpace(getenv("GOBY_LISTEN_ADDR"))
+	if raw == "" {
+		raw = strings.TrimSpace(getenv("GOBY_LISTEN"))
+	}
+	if raw == "" {
+		raw = "127.0.0.1:8096"
+	}
+	if strings.HasPrefix(raw, "http://") || strings.HasPrefix(raw, "https://") {
+		return strings.TrimRight(raw, "/") + "/healthz"
+	}
+	host, port, err := net.SplitHostPort(raw)
+	if err != nil {
+		return "http://" + strings.TrimRight(raw, "/") + "/healthz"
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = "127.0.0.1"
+	}
+	return "http://" + net.JoinHostPort(host, port) + "/healthz"
+}
+
+func runHealthcheck(ctx context.Context, getenv func(string) string, client *http.Client) error {
+	if client == nil {
+		client = &http.Client{Timeout: healthcheckTimeout}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, resolveHealthcheckURL(getenv), nil)
+	if err != nil {
+		return err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("unexpected status %d", resp.StatusCode)
+	}
+	return nil
 }

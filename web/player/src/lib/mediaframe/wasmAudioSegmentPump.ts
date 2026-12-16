@@ -294,6 +294,7 @@ export async function pumpWasmAudioTrack(ctx: SegmentPumpContext): Promise<void>
           } catch (werr) {
             cancelLookahead();
             if (!ctx.isActive() || ctx.signal.aborted) return 'stop';
+            if (werr instanceof Error && werr.name === 'AbortError') return 'stop';
             const msg = werr instanceof Error ? werr.message : 'WASM audio decode failed';
             ctx.onFatalError(msg, { code: 'wasm_decode_failed', deterministic: true });
             return 'stop';

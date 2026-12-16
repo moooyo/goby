@@ -1863,3 +1863,41 @@ test('PlayerController mountVideo binds and cleans up <video> media DOM events d
 
   controller.dispose();
 });
+
+test('PlayerController awaits ensureCapabilitiesWarmed before buildCapability on initial negotiation', async () => {
+  const events: string[] = [];
+  const warmDef = createDeferred<void>();
+
+  const harness = createHarness({
+    depsOverrides: {
+      ensureCapabilitiesWarmed: () => {
+        events.push('warm-start');
+        return warmDef.promise.then(() => {
+          events.push('warm-done');
+        });
+      },
+      buildCapability: () => {
+        events.push('build-capability');
+        return {
+          video_codecs: ['h264'],
+          audio_codecs: ['aac'],
+          containers: ['cmaf'],
+          supports_10bit: false,
+          supports_hdr: false,
+        };
+      },
+    },
+  });
+
+  harness.controller.loadMedia({ itemId: 101, restart: false });
+  assert.deepEqual(events, ['warm-start']);
+  assert.equal(harness.sessionCalls.length, 0);
+
+  warmDef.resolve();
+  await flushMicrotasks();
+
+  assert.deepEqual(events, ['warm-start', 'warm-done', 'build-capability']);
+  assert.equal(harness.sessionCalls.length, 1);
+  harness.controller.dispose();
+});
+

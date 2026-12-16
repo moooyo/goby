@@ -830,12 +830,14 @@ test('PgsSubtitleAdapter drives PgsCanvasRenderer lifecycle, offset, videoFit, a
   let receivedOpts: PgsCanvasRendererOptions | null = null;
   const offsets: number[] = [];
   const fits: SubtitleVideoFitMode[] = [];
+  const sourceUpdates: Array<{ readonly url?: string; readonly manifestUrl?: string }> = [];
   let disposed = 0;
 
   const fakeRenderer: PgsRendererLike = {
     async load() {},
     setTimeOffsetMs: (ms) => offsets.push(ms),
     setVideoFit: (fit) => fits.push(fit),
+    updateSource: (next) => sourceUpdates.push(next),
     dispose: () => {
       disposed += 1;
     },
@@ -869,6 +871,21 @@ test('PgsSubtitleAdapter drives PgsCanvasRenderer lifecycle, offset, videoFit, a
   adapter.update({ offsetMs: -200, videoFit: 'fill' });
   assert.deepEqual(offsets, [-200]);
   assert.deepEqual(fits, ['fill']);
+
+  adapter.update({
+    source: {
+      kind: 'pgs',
+      origin: 'server',
+      url: 'https://media.local/subs/3.sup?ticket=tok-2',
+      manifestUrl: 'https://media.local/subs/3/manifest.json?ticket=tok-2',
+    },
+  });
+  assert.deepEqual(sourceUpdates, [
+    {
+      url: 'https://media.local/subs/3.sup?ticket=tok-2',
+      manifestUrl: 'https://media.local/subs/3/manifest.json?ticket=tok-2',
+    },
+  ]);
 
   adapter.destroy();
   assert.equal(disposed, 1);

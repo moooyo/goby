@@ -158,15 +158,31 @@ func (r *Registry) openAPIOperation(op OpMeta) orderedObj {
 	}
 
 	if op.RequestBody != nil {
+		bt := unwrapReflectType(op.RequestBody)
 		ct := op.RequestContentType
-		if ct == "" {
-			ct = "application/json"
+		var schema any
+		switch bt {
+		case binaryBodyType:
+			if ct == "" {
+				ct = "application/octet-stream"
+			}
+			schema = orderedObj{{Key: "type", Val: "string"}, {Key: "format", Val: "binary"}}
+		case textBodyType:
+			if ct == "" {
+				ct = "text/plain"
+			}
+			schema = orderedObj{{Key: "type", Val: "string"}}
+		default:
+			if ct == "" {
+				ct = "application/json"
+			}
+			schema = r.openAPITypeRef(bt, FieldOverride{})
 		}
 		rb := orderedObj{
 			{Key: "required", Val: !op.RequestBodyOptional},
 			{Key: "content", Val: orderedObj{
 				{Key: ct, Val: orderedObj{
-					{Key: "schema", Val: r.openAPITypeRef(unwrapReflectType(op.RequestBody), FieldOverride{})},
+					{Key: "schema", Val: schema},
 				}},
 			}},
 		}
