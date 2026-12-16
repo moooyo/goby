@@ -8,7 +8,6 @@ import (
 	"strings"
 
 	"github.com/moooyo/goby/internal/core/catalog"
-	"github.com/moooyo/goby/internal/kernel/idcodec"
 )
 
 // GET /emby/Items/{itemId}/ThemeMedia
@@ -172,7 +171,7 @@ func (a *Adapter) handleMediaSegments(w http.ResponseWriter, r *http.Request) {
 	}
 
 	allowTypes := splitListLower(queryParam(r.URL.Query(), "includeSegmentTypes"))
-	itemHex := idcodec.EncodeHex32(detail.ID)
+	itemHex := EncodeHex32(detail.ID)
 	segments := make([]mediaSegmentDto, 0, len(detail.Markers))
 	for i, m := range detail.Markers {
 		segType, ok := markerKindToSegmentType[strings.ToLower(strings.TrimSpace(m.Kind))]
@@ -224,7 +223,7 @@ func (a *Adapter) handleEpisodeIntroTimestamps(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	dto := introTimestampsDto{EpisodeID: idcodec.EncodeHex32(detail.ID)}
+	dto := introTimestampsDto{EpisodeID: EncodeHex32(detail.ID)}
 	for _, m := range detail.Markers {
 		if m.EndMS <= m.StartMS {
 			continue
@@ -340,7 +339,7 @@ func (a *Adapter) handleSearchHints(w http.ResponseWriter, r *http.Request) {
 
 	hints := make([]searchHintDto, 0, len(hits))
 	for _, it := range hits {
-		idHex := idcodec.EncodeHex32(it.ID)
+		idHex := EncodeHex32(it.ID)
 		h := searchHintDto{
 			ItemID:         idHex,
 			ID:             idHex,
@@ -354,7 +353,7 @@ func (a *Adapter) handleSearchHints(w http.ResponseWriter, r *http.Request) {
 			h.PrimaryImageTag = shortBlobTag(it.PosterBlobKey)
 		}
 		if it.SeriesID > 0 {
-			h.SeriesID = idcodec.EncodeHex32(it.SeriesID)
+			h.SeriesID = EncodeHex32(it.SeriesID)
 		}
 		hints = append(hints, h)
 	}
@@ -413,7 +412,7 @@ func (a *Adapter) handleListEntities(kind, embyType string) http.HandlerFunc {
 			dto := baseItemDto{
 				Name:       ent.Name,
 				ServerID:   a.serverID,
-				ID:         idcodec.EncodeHex32(ent.ID),
+				ID:         EncodeHex32(ent.ID),
 				Type:       embyType,
 				IsFolder:   isFolder,
 				ChildCount: ent.ItemCount,

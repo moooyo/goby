@@ -74,9 +74,8 @@ jobs:
         run: |
           chmod +x \
             /usr/local/bin/goby-video-worker \
-            /usr/local/bin/goby-cpu-worker \
-            /usr/local/bin/goby-search
-          for bin in goby-video-worker goby-cpu-worker goby-search; do
+            /usr/local/bin/goby-cpu-worker
+          for bin in goby-video-worker goby-cpu-worker; do
             command -v "$bin"
             if ldd "/usr/local/bin/$bin" | grep -q "not found"; then
               echo "Missing shared library for $bin:" >&2
@@ -91,7 +90,6 @@ jobs:
           CGO_ENABLED: "0"
           GOBY_PG17_TEST_URL: postgres://goby:goby-ci-password@postgres:5432/goby_test?sslmode=disable
           GOBY_MEDIA_WORKER_BIN: /usr/local/bin/goby-video-worker
-          GOBY_SEARCH_BIN: /usr/local/bin/goby-search
           GOBY_RUN_GRID_COST: "1"
           GOBY_GRID_SIZE: "10000"
           GOBY_GRID_SHUFFLE: "1"
@@ -176,22 +174,16 @@ jobs:
             libass-dev \
             libharfbuzz-dev \
             libwoff-dev
-      - name: Test and build goby-search
-        working-directory: cmd/goby-search
-        run: |
-          cargo test --locked
-          cargo build --release --locked
       - name: Test and build goby-media-worker workspace
         working-directory: cmd/goby-media-worker
         run: |
           cargo test --workspace --locked
-          cargo build --release --locked --bin goby-video-worker --bin goby-cpu-worker
+          cargo build --release --locked --bins
       - name: Stage built Rust workers
         run: |
           mkdir -p dist/ci-helpers
           cp cmd/goby-media-worker/target/release/goby-video-worker dist/ci-helpers/
           cp cmd/goby-media-worker/target/release/goby-cpu-worker dist/ci-helpers/
-          cp cmd/goby-search/target/release/goby-search dist/ci-helpers/
       - name: Upload built Rust workers
         uses: actions/upload-artifact@v4
         with:

@@ -8,7 +8,6 @@ import (
 
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
-	"github.com/moooyo/goby/internal/kernel/idcodec"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
 )
@@ -363,7 +362,7 @@ func (a *Adapter) resolveUserAccess(ctx context.Context, principal identity.Prin
 	if rawUserID == "" {
 		return principal.User.ID, principal.User.CatalogAccess(), 0, ""
 	}
-	targetID, err := idcodec.ParseFlexibleID(rawUserID)
+	targetID, err := ParseFlexibleID(rawUserID)
 	if err != nil {
 		return 0, catalog.UserAccess{}, http.StatusBadRequest, "invalid userId"
 	}

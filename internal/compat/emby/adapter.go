@@ -16,7 +16,6 @@ import (
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/httputil"
-	"github.com/moooyo/goby/internal/kernel/idcodec"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
 )
@@ -125,7 +124,7 @@ func NewAdapter(cfg Config) *Adapter {
 		})
 	}
 	a := &Adapter{
-		serverID:       firstNonEmpty(cfg.ServerID, idcodec.EncodeHex32(1)),
+		serverID:       firstNonEmpty(cfg.ServerID, EncodeHex32(1)),
 		serverName:     firstNonEmpty(cfg.ServerName, "Goby"),
 		version:        firstNonEmpty(cfg.Version, DefaultVersion),
 		listenAddr:     firstNonEmpty(cfg.ListenAddr, DefaultListenAddr),
@@ -209,7 +208,7 @@ func formatUnixTimestamp(ts int64) string {
 }
 
 func parsePathID(w http.ResponseWriter, r *http.Request, param, label string) (int64, bool) {
-	id, err := idcodec.ParseFlexibleID(strings.TrimSpace(r.PathValue(param)))
+	id, err := ParseFlexibleID(strings.TrimSpace(r.PathValue(param)))
 	if err != nil {
 		writeEmbyError(w, http.StatusBadRequest, "invalid "+label)
 		return 0, false
@@ -222,7 +221,7 @@ func parseOptionalQueryID(w http.ResponseWriter, q url.Values, name string) (int
 	if raw == "" {
 		return 0, true
 	}
-	id, err := idcodec.ParseFlexibleID(raw)
+	id, err := ParseFlexibleID(raw)
 	if err != nil {
 		writeEmbyError(w, http.StatusBadRequest, "invalid "+name)
 		return 0, false

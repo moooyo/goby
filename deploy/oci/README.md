@@ -4,7 +4,7 @@ Goby runs as a single hardened rootless container (`goby`, UID/GID `10001:10001`
 
 ## Included Artifacts
 
-- **`deploy/oci/Dockerfile`**: Multi-arch (`linux/amd64`, `linux/arm64`) OCI image containing `goby` (`CGO_ENABLED=0`, `-tags embed_ui` with Web Player at `/` and Web Admin at `/admin/`), `goby-video-worker` (GPU/SW video CMAF), `goby-cpu-worker` (CPU audio/media/font jobs), and `goby-search` (Tantivy). Targets: `runtime-slim` (default, includes Vulkan loader for NVIDIA) and `runtime-gpu` (adds Mesa VA-API/Vulkan + optional `--build-arg ENABLE_INTEL_QSV=1`).
+- **`deploy/oci/Dockerfile`**: Multi-arch (`linux/amd64`, `linux/arm64`) OCI image containing `goby` (`CGO_ENABLED=0`, `-tags embed_ui` with Web Player at `/` and Web Admin at `/admin/`), `goby-video-worker` (GPU/SW video CMAF), and `goby-cpu-worker` (CPU audio/media/font jobs). Catalog search runs in-process. Targets: `runtime-slim` (default, includes Vulkan loader for NVIDIA) and `runtime-gpu` (adds Mesa VA-API/Vulkan + optional `--build-arg ENABLE_INTEL_QSV=1`).
 - **`deploy/oci/compose.yaml`**: Default 2-container stack (`goby` + `postgres:17`).
 - **`deploy/oci/compose.{amd,intel,nvidia}-gpu.override.yaml`**: Optional local hardware transcoding overlays for AMD VA-API/Vulkan, Intel QSV/VA-API, and NVIDIA NVENC.
 - **`deploy/oci/goby.env.example`**: Environment configuration template.
@@ -50,7 +50,9 @@ For zero-copy timeline-semaphore encoding directly from `libplacebo` into FFmpeg
 
 ## Backup and Restore
 
-All authoritative state lives in PostgreSQL 17 (including user-uploaded artwork in `custom_blobs`). Local NVMe derivative caches (`/var/cache/goby/segcache`, `/var/lib/goby/blobs`) are rebuildable and do not require routine backup, with two caveats on the `goby-blobs` volume (`/var/lib/goby/blobs`): it stores `.goby-secrets.json` (the auto-generated ticket secret, which rotates if wiped unless `GOBY_TICKET_SECRET` is explicitly set) and the disk-backed `goby-search` Tantivy index (`<GOBY_BLOB_DIR>/search` by default, rebuildable automatically on startup).
+All authoritative state lives in PostgreSQL 17 (`goby-pgdata`, including user-uploaded artwork and curated subtitles in `custom_blobs`). All local derivative caches share a single rebuildable volume (`goby-cache` mounted at `/var/cache/goby` with `blobs/`, `segcache/`, and `gpu/`), and catalog search runs entirely in-process with zero on-disk index.
+
+Set an explicit >=32-byte `GOBY_TICKET_SECRET` in `deploy/oci/.env` so the `goby` container is 100% stateless and `goby-pgdata` is the sole volume requiring backup. When `GOBY_TICKET_SECRET` is omitted, `GOBY_AUTO_SECRETS=true` stores an auto-generated secret at `/var/cache/goby/blobs/.goby-secrets.json` (wiping `goby-cache` simply rotates signing keys and requires active playback sessions to re-negotiate).
 
 ```bash
 # Backup (or configure pgBackRest for continuous WAL archiving)

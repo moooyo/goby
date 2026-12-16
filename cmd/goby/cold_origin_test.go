@@ -20,6 +20,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 
 	adminapi "github.com/moooyo/goby/internal/api/admin"
+	"github.com/moooyo/goby/internal/compat/emby"
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/ingest"
@@ -27,7 +28,6 @@ import (
 	"github.com/moooyo/goby/internal/core/media"
 	"github.com/moooyo/goby/internal/core/metadata"
 	"github.com/moooyo/goby/internal/core/playstate"
-	"github.com/moooyo/goby/internal/kernel/idcodec"
 	"github.com/moooyo/goby/internal/kernel/metacodec"
 	"github.com/moooyo/goby/internal/kernel/probe"
 	"github.com/moooyo/goby/internal/kernel/ticket"
@@ -392,8 +392,8 @@ func TestSteadyStateZeroColdOriginAccess(t *testing.T) {
 		CatalogRepo:    catRepo,
 		MetadataRepo:   metaRepo,
 		JobQueue:       memQueue,
-		AssetResolver: assetResolver,
-		LibraryAdmin:  libAdmin,
+		AssetResolver:  assetResolver,
+		LibraryAdmin:   libAdmin,
 		LibraryTargetResolver: func(_ context.Context, libID int64) (ingest.LibraryTarget, error) {
 			t.Errorf("unexpected LibraryTargetResolver(%d) call during non-playback steady state", libID)
 			return ingest.LibraryTarget{LibraryID: libID, Kind: "movie", Backend: origin}, nil
@@ -460,13 +460,13 @@ func TestSteadyStateZeroColdOriginAccess(t *testing.T) {
 	}
 
 	// 2. Emby browse & detail (settled + pending).
-	uidHex := idcodec.EncodeHex32(adminUser.ID)
+	uidHex := emby.EncodeHex32(adminUser.ID)
 	embyHdr := map[string]string{"X-Emby-Token": tok}
 	for _, p := range []string{
 		"/emby/Users/" + uidHex + "/Views",
 		"/emby/Users/" + uidHex + "/Items",
-		"/emby/Users/" + uidHex + "/Items/" + idcodec.EncodeHex32(101),
-		"/emby/Users/" + uidHex + "/Items/" + idcodec.EncodeHex32(102),
+		"/emby/Users/" + uidHex + "/Items/" + emby.EncodeHex32(101),
+		"/emby/Users/" + uidHex + "/Items/" + emby.EncodeHex32(102),
 	} {
 		if rec := doHTTP(http.MethodGet, p, "", embyHdr); rec.Code != http.StatusOK {
 			t.Fatalf("GET %s = %d: %s", p, rec.Code, rec.Body.String())

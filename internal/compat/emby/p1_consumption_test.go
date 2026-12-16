@@ -19,7 +19,6 @@ import (
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/playstate"
-	"github.com/moooyo/goby/internal/kernel/idcodec"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
@@ -293,7 +292,7 @@ func TestEmbyP1ConsumptionGapsAndMaxActiveSessions(t *testing.T) {
 	}
 
 	// 1. Video stream: default / Static=true uses ServeDirect; Static=false returns 501 (use HLS transcoding).
-	movieHex := idcodec.EncodeHex32(100)
+	movieHex := EncodeHex32(100)
 	directRec := doReq(http.MethodGet, "/emby/Videos/"+movieHex+"/stream.mp4?Static=true", tok1, nil)
 	if directRec.Code != http.StatusOK || !bytes.Equal(directRec.Body.Bytes(), movieBytes) {
 		t.Fatalf("Static=true stream status=%d body=%q", directRec.Code, directRec.Body.String())
@@ -305,7 +304,7 @@ func TestEmbyP1ConsumptionGapsAndMaxActiveSessions(t *testing.T) {
 	}
 
 	// 2. Audio routes: /stream, /stream.flac, /universal stream direct audio bytes; Static=false returns 501.
-	trackHex := idcodec.EncodeHex32(201)
+	trackHex := EncodeHex32(201)
 	for _, p := range []string{
 		"/emby/Audio/" + trackHex + "/stream",
 		"/emby/Audio/" + trackHex + "/stream.flac",
@@ -322,8 +321,8 @@ func TestEmbyP1ConsumptionGapsAndMaxActiveSessions(t *testing.T) {
 	}
 
 	// 3. KindAlbum drill-down returns ordered tracks.
-	userHex := idcodec.EncodeHex32(u.ID)
-	albumHex := idcodec.EncodeHex32(200)
+	userHex := EncodeHex32(u.ID)
+	albumHex := EncodeHex32(200)
 	albumRec := doReq(http.MethodGet, "/emby/Users/"+userHex+"/Items?ParentId="+albumHex, tok1, nil)
 	if albumRec.Code != http.StatusOK {
 		t.Fatalf("album drill-down status=%d body=%s", albumRec.Code, albumRec.Body.String())
@@ -338,7 +337,7 @@ func TestEmbyP1ConsumptionGapsAndMaxActiveSessions(t *testing.T) {
 	}
 
 	// 4. Actor portrait serves entity ImageBlobKey instead of 404.
-	personHex := idcodec.EncodeHex32(9001)
+	personHex := EncodeHex32(9001)
 	imgRec := doReq(http.MethodGet, "/emby/Items/"+personHex+"/Images/Primary", tok1, nil)
 	if imgRec.Code != http.StatusOK || !strings.HasPrefix(imgRec.Header().Get("Content-Type"), "image/") || len(imgRec.Body.Bytes()) == 0 {
 		t.Fatalf("actor portrait status=%d ct=%q len=%d body=%s", imgRec.Code, imgRec.Header().Get("Content-Type"), imgRec.Body.Len(), imgRec.Body.String())

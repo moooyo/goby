@@ -28,6 +28,7 @@ type Config struct {
 	MediaPlane                *mediaplane.Service
 	PlaybackFacade            *playback.SessionFacade
 	Curator                   MediaCurator
+	Auditor                   httpedge.Auditor
 	EventsPingInterval        time.Duration
 	Diagnostics               *playback.DecisionLog
 	ReleaseSession            func(sessionID int64)
@@ -50,6 +51,7 @@ type Handler struct {
 	playstate                 *playstate.Service
 	mediaPlane                *mediaplane.Service
 	curator                   MediaCurator
+	auditor                   httpedge.Auditor
 	events                    *eventHub
 	diagnostics               *playback.DecisionLog
 	releaseSession            func(sessionID int64)
@@ -119,6 +121,7 @@ func NewHandler(cfg Config) *Handler {
 		playstate:                 cfg.Playstate,
 		mediaPlane:                cfg.MediaPlane,
 		curator:                   cfg.Curator,
+		auditor:                   cfg.Auditor,
 		events:                    newEventHub(nowFn, cfg.EventsPingInterval),
 		diagnostics:               cfg.Diagnostics,
 		releaseSession:            cfg.ReleaseSession,

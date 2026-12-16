@@ -26,6 +26,7 @@ func (h *Handler) buildRegistry(includeMediaPlane bool) *httpedge.Registry {
 	})
 	reg.SetAuthenticator(httpedge.Authenticator{Identity: h.identity})
 	reg.SetErrorMapper(mapV1Error)
+	reg.SetAuditor(h.auditor)
 
 	// Canonical schema name overrides & enum declarations matching v1Types.ts.
 	reg.RenameType(catalog.HomeResult{}, "HomeResponse")
@@ -145,7 +146,7 @@ func (h *Handler) buildRegistry(includeMediaPlane bool) *httpedge.Registry {
 		OperationID:   "revokeOwnSession",
 		Method:        http.MethodDelete,
 		Path:          "/api/v1/auth/me/sessions/{sessionId}",
-		Summary:       "Revoke one active login session owned by the authenticated user and push session_revoked over WebSocket",
+		Summary:       "Revoke one active login session owned by the authenticated user and push session_revoked over SSE",
 		Tags:          []string{"Auth"},
 		Auth:          httpedge.AuthBearer,
 		PathParams:    []httpedge.ParamSpec{idParam("sessionId")},
@@ -274,13 +275,14 @@ func (h *Handler) buildRegistry(includeMediaPlane bool) *httpedge.Registry {
 		},
 	}, h.handleItemDownload)
 
-	httpedge.HandleAuthed(reg, httpedge.OpMeta{
+	httpedge.HandleAudited(reg, httpedge.OpMeta{
 		OperationID:        "upsertManualMarker",
 		Method:             http.MethodPut,
 		Path:               "/api/v1/items/{itemId}/markers",
 		Summary:            "Admin-only upsert of a manual intro/credits/recap marker (source=manual, never overwritten by auto-detect)",
 		Tags:               []string{"Catalog"},
 		Auth:               httpedge.AuthAdmin,
+		AuditAction:        "item.marker_upsert",
 		DecodeErrorMessage: "invalid marker payload",
 		PathParams:         []httpedge.ParamSpec{idParam("itemId")},
 		RequestBody:        UpsertMarkerRequest{},
@@ -290,13 +292,14 @@ func (h *Handler) buildRegistry(includeMediaPlane bool) *httpedge.Registry {
 		},
 	}, h.handleUpsertMarker)
 
-	httpedge.HandleAuthed(reg, httpedge.OpMeta{
+	httpedge.HandleAudited(reg, httpedge.OpMeta{
 		OperationID: "deleteManualMarker",
 		Method:      http.MethodDelete,
 		Path:        "/api/v1/items/{itemId}/markers/{kind}",
 		Summary:     "Admin-only deletion of intro/credits/recap markers for an item asset",
 		Tags:        []string{"Catalog"},
 		Auth:        httpedge.AuthAdmin,
+		AuditAction: "item.marker_delete",
 		PathParams: []httpedge.ParamSpec{
 			idParam("itemId"),
 			{Name: "kind", Type: "string", Enum: []string{"intro", "credits", "recap"}, Required: true},
@@ -309,13 +312,14 @@ func (h *Handler) buildRegistry(includeMediaPlane bool) *httpedge.Registry {
 		},
 	}, h.handleDeleteMarker)
 
-	httpedge.HandleAuthed(reg, httpedge.OpMeta{
+	httpedge.HandleAudited(reg, httpedge.OpMeta{
 		OperationID:        "uploadExternalSubtitle",
 		Method:             http.MethodPost,
 		Path:               "/api/v1/items/{itemId}/subtitles",
 		Summary:            "Admin-only upload of an external subtitle file (.srt, .vtt, .ass, .ssa, .sup/.pgs) stored in CAS blobs",
 		Tags:               []string{"Catalog"},
 		Auth:               httpedge.AuthAdmin,
+		AuditAction:        "item.subtitle_upload",
 		DecodeErrorMessage: "invalid subtitle upload JSON payload",
 		MaxBodyBytes:       maxSubtitleRequestBytes,
 		PathParams:         []httpedge.ParamSpec{idParam("itemId")},

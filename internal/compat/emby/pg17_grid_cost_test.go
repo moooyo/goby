@@ -19,7 +19,6 @@ import (
 	"github.com/moooyo/goby/internal/compat/emby"
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
-	"github.com/moooyo/goby/internal/kernel/idcodec"
 	"github.com/moooyo/goby/internal/testutil"
 )
 
@@ -141,7 +140,7 @@ func TestPG17GridCost(t *testing.T) {
 	defer adapter.Close()
 	handler := adapter.Handler()
 	check := func(w, offset int) error {
-		path := fmt.Sprintf("/emby/Users/%s/Items?Recursive=true&IncludeItemTypes=Movie&SortBy=SortName&SortOrder=Ascending&StartIndex=%d&Limit=24", idcodec.EncodeHex32(int64(w+1)), offset)
+		path := fmt.Sprintf("/emby/Users/%s/Items?Recursive=true&IncludeItemTypes=Movie&SortBy=SortName&SortOrder=Ascending&StartIndex=%d&Limit=24", emby.EncodeHex32(int64(w+1)), offset)
 		req := httptest.NewRequestWithContext(ctx, http.MethodGet, path, nil)
 		req.Header.Set("X-Emby-Token", sessions[w])
 		rec := httptest.NewRecorder()
@@ -166,7 +165,7 @@ func TestPG17GridCost(t *testing.T) {
 			if fav {
 				ticks = int64(w+1) * 10_000_000
 			}
-			if it.ID != idcodec.EncodeHex32(int64(id)) || it.UserData.IsFavorite != fav || it.UserData.PlaybackPositionTicks != ticks {
+			if it.ID != emby.EncodeHex32(int64(id)) || it.UserData.IsFavorite != fav || it.UserData.PlaybackPositionTicks != ticks {
 				return fmt.Errorf("wrong item or viewer state: viewer=%d id=%d", w+1, id)
 			}
 		}

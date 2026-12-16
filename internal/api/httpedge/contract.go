@@ -227,80 +227,17 @@ func decodeOpJSONBody(w http.ResponseWriter, r *http.Request, dst any, meta OpMe
 	return httputil.DecodeJSONBody(w, r, dst, maxBytes, meta.RequestBodyOptional)
 }
 
-// HandleJSON registers a typed JSON HTTP endpoint that automatically enforces
-// meta.Auth, decodes Req (when Req is a non-empty struct), maps returned errors
-// through the registry's ErrorMapper / APIError, and writes Resp with meta.SuccessStatus.
-func HandleJSON[Req, Resp any](
+func handleTyped[Req, Resp any](
 	reg *Registry,
 	meta OpMeta,
-	fn func(w http.ResponseWriter, r *http.Request, req Req) (Resp, error),
-) {
-	meta, reqType := prepareTypedMeta[Req, Resp](meta)
-	reg.HandleAuthed(meta, func(w http.ResponseWriter, r *http.Request, _ identity.Principal) {
-		var req Req
-		if reqType.Kind() == reflect.Struct && reqType.NumField() > 0 {
-			if err := decodeOpJSONBody(w, r, &req, meta); err != nil {
-				writeDecodedError(w, err, meta.DecodeErrorMessage)
-				return
-			}
-		}
-		resp, err := fn(w, r, req)
-		if err != nil {
-			writeMappedError(w, reg.errorMapper, err)
-			return
-		}
-		if meta.SuccessStatus == http.StatusNoContent {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		WriteJSON(w, meta.SuccessStatus, resp)
-	})
-}
-
-// HandleAuthed registers a typed authenticated JSON HTTP endpoint that enforces
-// meta.Auth, decodes Req, passes the resolved identity.Principal to fn, maps
-// returned errors, and writes Resp (or 204 No Content).
-func HandleAuthed[Req, Resp any](
-	reg *Registry,
-	meta OpMeta,
-	fn func(w http.ResponseWriter, r *http.Request, principal identity.Principal, req Req) (Resp, error),
-) {
-	meta, reqType := prepareTypedMeta[Req, Resp](meta)
-	reg.HandleAuthed(meta, func(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
-		var req Req
-		if reqType.Kind() == reflect.Struct && reqType.NumField() > 0 {
-			if err := decodeOpJSONBody(w, r, &req, meta); err != nil {
-				writeDecodedError(w, err, meta.DecodeErrorMessage)
-				return
-			}
-		}
-		resp, err := fn(w, r, principal, req)
-		if err != nil {
-			writeMappedError(w, reg.errorMapper, err)
-			return
-		}
-		if meta.SuccessStatus == http.StatusNoContent {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		WriteJSON(w, meta.SuccessStatus, resp)
-	})
-}
-
-// HandleAudited registers a typed authenticated JSON mutation endpoint that
-// enforces meta.Auth, decodes Req, passes principal and an *AuditScope to fn,
-// maps returned errors, writes Resp (or 204), and automatically emits a
-// structured audit record via reg's configured Auditor on both errors and success.
-func HandleAudited[Req, Resp any](
-	reg *Registry,
-	meta OpMeta,
+	audited bool,
 	fn func(w http.ResponseWriter, r *http.Request, principal identity.Principal, req Req, audit *AuditScope) (Resp, error),
 ) {
 	meta, reqType := prepareTypedMeta[Req, Resp](meta)
 	action := meta.AuditAction
 	reg.HandleAuthed(meta, func(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
 		emitAudit := func(target string, status int) {
-			if reg.auditor != nil && action != "" && status > 0 {
+			if audited && reg.auditor != nil && action != "" && status > 0 {
 				reg.auditor(w, r, principal, action, target, status)
 			}
 		}
@@ -326,6 +263,44 @@ func HandleAudited[Req, Resp any](
 		}
 		emitAudit(scope.Target, meta.SuccessStatus)
 	})
+}
+
+// HandleJSON registers a typed JSON HTTP endpoint that automatically enforces
+// meta.Auth, decodes Req (when Req is a non-empty struct), maps returned errors
+// through the registry's ErrorMapper / APIError, and writes Resp with meta.SuccessStatus.
+func HandleJSON[Req, Resp any](
+	reg *Registry,
+	meta OpMeta,
+	fn func(w http.ResponseWriter, r *http.Request, req Req) (Resp, error),
+) {
+	handleTyped(reg, meta, false, func(w http.ResponseWriter, r *http.Request, _ identity.Principal, req Req, _ *AuditScope) (Resp, error) {
+		return fn(w, r, req)
+	})
+}
+
+// HandleAuthed registers a typed authenticated JSON HTTP endpoint that enforces
+// meta.Auth, decodes Req, passes the resolved identity.Principal to fn, maps
+// returned errors, and writes Resp (or 204 No Content).
+func HandleAuthed[Req, Resp any](
+	reg *Registry,
+	meta OpMeta,
+	fn func(w http.ResponseWriter, r *http.Request, principal identity.Principal, req Req) (Resp, error),
+) {
+	handleTyped(reg, meta, false, func(w http.ResponseWriter, r *http.Request, principal identity.Principal, req Req, _ *AuditScope) (Resp, error) {
+		return fn(w, r, principal, req)
+	})
+}
+
+// HandleAudited registers a typed authenticated JSON mutation endpoint that
+// enforces meta.Auth, decodes Req, passes principal and an *AuditScope to fn,
+// maps returned errors, writes Resp (or 204), and automatically emits a
+// structured audit record via reg's configured Auditor on both errors and success.
+func HandleAudited[Req, Resp any](
+	reg *Registry,
+	meta OpMeta,
+	fn func(w http.ResponseWriter, r *http.Request, principal identity.Principal, req Req, audit *AuditScope) (Resp, error),
+) {
+	handleTyped(reg, meta, true, fn)
 }
 
 // RenameType overrides the emitted OpenAPI/TypeScript schema name for sample's Go type.

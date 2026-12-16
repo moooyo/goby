@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/metadata"
 	"github.com/moooyo/goby/internal/kernel/hwspec"
@@ -401,17 +402,19 @@ func TestLoadConfigLogLevelAndMetricsToken(t *testing.T) {
 }
 
 func TestLoadConfigMediaWorkerBin(t *testing.T) {
-	cfg, err := LoadConfig(func(k string) string {
-		if k == "GOBY_MEDIA_WORKER_BIN" {
-			return "/usr/local/bin/goby-media-worker"
-		}
-		return ""
-	})
-	if err != nil {
-		t.Fatalf("LoadConfig media worker bin: %v", err)
+	env := map[string]string{
+		"GOBY_MEDIA_WORKER_BIN": "/usr/local/bin/goby-media-worker",
+		"GOBY_VIDEO_WORKER_BIN": "/usr/local/bin/goby-video-worker",
+		"GOBY_CPU_WORKER_BIN":   "/usr/local/bin/goby-cpu-worker",
 	}
-	if cfg.HelperBin != "/usr/local/bin/goby-media-worker" {
-		t.Fatalf("unexpected helper bin: %q", cfg.HelperBin)
+	cfg, err := LoadConfig(func(k string) string { return env[k] })
+	if err != nil {
+		t.Fatalf("LoadConfig media worker bins: %v", err)
+	}
+	if cfg.HelperBin != env["GOBY_MEDIA_WORKER_BIN"] ||
+		cfg.VideoWorkerBin != env["GOBY_VIDEO_WORKER_BIN"] ||
+		cfg.CPUWorkerBin != env["GOBY_CPU_WORKER_BIN"] {
+		t.Fatalf("unexpected helper bins: helper=%q video=%q cpu=%q", cfg.HelperBin, cfg.VideoWorkerBin, cfg.CPUWorkerBin)
 	}
 
 	for _, tc := range []struct {
@@ -419,6 +422,8 @@ func TestLoadConfigMediaWorkerBin(t *testing.T) {
 		val string
 	}{
 		{"GOBY_MEDIA_WORKER_BIN", "/tmp/bad\nworker"},
+		{"GOBY_VIDEO_WORKER_BIN", "/tmp/bad\rvideo"},
+		{"GOBY_CPU_WORKER_BIN", "/tmp/bad\x00cpu"},
 	} {
 		if _, err := LoadConfig(func(k string) string {
 			if k == tc.env {
@@ -428,6 +433,22 @@ func TestLoadConfigMediaWorkerBin(t *testing.T) {
 		}); err == nil {
 			t.Fatalf("expected error for control chars in %s", tc.env)
 		}
+	}
+
+	// Explicit helper path must not be clobbered by ambient worker env vars.
+	t.Setenv("GOBY_VIDEO_WORKER_BIN", "/env/goby-video-worker")
+	t.Setenv("GOBY_CPU_WORKER_BIN", "/env/goby-cpu-worker")
+	customBin := filepath.Join(t.TempDir(), "mock-helper")
+	if v, c := compute.ResolveWorkerBins(customBin); v != customBin || c != customBin {
+		t.Fatalf("ResolveWorkerBins(%q) = (%q, %q), want explicit (%q, %q)", customBin, v, c, customBin, customBin)
+	}
+	// Explicit video/cpu overrides take precedence over both configuredBin and env.
+	if v, c := compute.ResolveWorkerBinsWithOverrides(customBin, "/cfg/video", "/cfg/cpu"); v != "/cfg/video" || c != "/cfg/cpu" {
+		t.Fatalf("ResolveWorkerBinsWithOverrides = (%q, %q), want (/cfg/video, /cfg/cpu)", v, c)
+	}
+	// Empty explicit config falls back cleanly to ambient env vars.
+	if v, c := compute.ResolveWorkerBins(""); v != "/env/goby-video-worker" || c != "/env/goby-cpu-worker" {
+		t.Fatalf("ResolveWorkerBins(\"\") = (%q, %q), want env fallbacks", v, c)
 	}
 }
 
