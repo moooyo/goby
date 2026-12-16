@@ -575,6 +575,90 @@ test('PcmAudioEngine syncs volume/play/pause/ratechange/flush, transfers planar 
   assert.equal(video.listenerCount('volumechange'), 0);
 });
 
+test('PcmAudioEngine external-clock mode syncs play/pause/rate/volume and advances backpressure past 8s without a video element', async () => {
+  const { engine, commands, state } = createMockPcmEngineHarness();
+
+  await engine.initExternalClock(48_000, 2, {
+    clockSec: 0,
+    playing: false,
+    playbackRate: 1.0,
+    volume: 0.7,
+    muted: false,
+  });
+  assert.equal(engine.isExternalClockMode(), true);
+  approx(state.gainValue, 0.7);
+  assert.deepEqual(commands[commands.length - 1], {
+    kind: 'sync',
+    videoTimeSec: 0,
+    playing: false,
+    playbackRate: 1,
+  });
+
+  // Direct GainNode volume & mute control.
+  engine.setVolume(0.4, true);
+  assert.equal(state.gainValue, 0);
+  engine.setVolume(0.4, false);
+  approx(state.gainValue, 0.4);
+
+  // External play() resumes AudioContext and sends playing sync.
+  engine.setExternalPlaybackState({ playing: true, clockSec: 0.5, playbackRate: 1.0 });
+  assert.equal(state.resumed, 1);
+  assert.deepEqual(commands[commands.length - 1], {
+    kind: 'sync',
+    videoTimeSec: 0.5,
+    playing: true,
+    playbackRate: 1,
+  });
+
+  // Push two 4s segments -> 8.0s buffered end (>= 7.0s bufferAheadSec at clockSec=0.5).
+  const makeSeg = (ptsSec: number): PcmAudioSegment => ({
+    channels: [new Float32Array(192_000), new Float32Array(192_000)],
+    frames: 192_000,
+    sampleRate: 48_000,
+    ptsSec,
+  });
+  engine.appendPcmSegment(makeSeg(0));
+  engine.appendPcmSegment(makeSeg(4));
+  approx(engine.getBufferedAheadSec(), 7.5);
+
+  let woke = false;
+  const ac = new AbortController();
+  const waitP = engine.waitForBudget(() => false, ac.signal).then(() => {
+    woke = true;
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(woke, false);
+
+  // Advance external clock to 5.0s -> buffered ahead drops to 3.0s (< 3.5s) and unblocks!
+  engine.setExternalPlaybackState({ playing: true, clockSec: 5.0, playbackRate: 1.25 });
+  await waitP;
+  assert.equal(woke, true);
+  assert.deepEqual(commands[commands.length - 1], {
+    kind: 'sync',
+    videoTimeSec: 5.0,
+    playing: true,
+    playbackRate: 1.25,
+  });
+
+  // Push a third segment [8..12s] and advance clock past 8s -> getBufferedAheadSec() uses externalClockSec (no 8s deadlock).
+  engine.appendPcmSegment(makeSeg(8));
+  engine.setExternalPlaybackState({ playing: true, clockSec: 9.0, playbackRate: 1.25 });
+  approx(engine.getBufferedAheadSec(), 3.0);
+  await engine.waitForBudget(() => false, ac.signal);
+
+  // Pause posts playing: false sync.
+  engine.setExternalPlaybackState({ playing: false, clockSec: 9.0 });
+  assert.deepEqual(commands[commands.length - 1], {
+    kind: 'sync',
+    videoTimeSec: 9.0,
+    playing: false,
+    playbackRate: 1.25,
+  });
+
+  engine.dispose();
+  assert.equal(state.closed, 1);
+});
+
 // ---------------------------------------------------------------------------
 // 4. NativeMediaFramePlayer direct-PCM fast path vs FLAC-in-MSE fallback
 // ---------------------------------------------------------------------------
