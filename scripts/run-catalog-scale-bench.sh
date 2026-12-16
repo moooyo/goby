@@ -170,13 +170,22 @@ SET overview = 'Synthetic scale benchmark movie #' || ci.id,
 
 -- W5 uses admitted viewing instances. Seed only the synthetic metadata needed
 -- to negotiate those plans; no source bytes are read during this workload.
-WITH versions AS (
-  INSERT INTO media_versions (item_id, is_default)
-  SELECT id, true FROM catalog_items ORDER BY id LIMIT 1000 RETURNING id, item_id
+WITH seeded_items AS (
+  SELECT id, library_id FROM catalog_items ORDER BY id LIMIT 1000
 ), assets AS (
-  INSERT INTO media_assets (version_id, library_id, rel_path, file_size, mtime_ns, container, duration_ms, probe_source)
-  SELECT v.id, ci.library_id, 'bench/' || ci.id || '.mp4', 1000000, 1, 'mp4', 7200000, 'rust'
-  FROM versions v JOIN catalog_items ci ON ci.id=v.item_id RETURNING id
+  INSERT INTO media_assets (library_id, rel_path, file_size, mtime_ns, container, duration_ms, probe_source)
+  SELECT library_id, 'bench/' || id || '.mp4', 1000000, 1, 'mp4', 7200000, 'rust'
+  FROM seeded_items
+  RETURNING id, rel_path
+), versions AS (
+  INSERT INTO media_versions (item_id, is_default, duration_ms, primary_asset_id)
+  SELECT s.id, true, 7200000, a.id
+  FROM seeded_items s
+  JOIN assets a ON a.rel_path = 'bench/' || s.id || '.mp4'
+  RETURNING id, primary_asset_id
+), segs AS (
+  INSERT INTO playable_segments (version_id, part_index, asset_id, start_ms, end_ms)
+  SELECT id, 0, primary_asset_id, 0, 7200000 FROM versions
 )
 INSERT INTO media_streams (asset_id, stream_index, kind, codec, width, height, bit_depth)
 SELECT id, 0, 'video', 'h264', 1280, 720, 8 FROM assets;
