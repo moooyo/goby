@@ -1,15 +1,19 @@
 package catalog
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/moooyo/goby/internal/platform/pg"
 )
 
 var _ Repository = (*PGRepository)(nil)
@@ -340,41 +344,12 @@ func (r *PGRepository) GetItemDetails(ctx context.Context, itemIDs []int64) (map
 		)
 		SELECT
 			ma.id, ia.version_id, ia.part_index, ma.library_id, ma.rel_path, ma.file_size, ma.mtime_ns,
-			ma.fingerprint, ma.container, ma.duration_ms, ma.bitrate_bps, ma.media_revision, ma.status, ma.probe_source
+			ma.fingerprint, ma.container, ma.duration_ms, ma.bitrate_bps, ma.media_revision, ma.status, ma.probe_source,
+			ma.streams, ma.attachments, ma.markers
 		FROM item_assets ia
 		JOIN media_assets ma ON ma.id = ia.asset_id
 		ORDER BY ia.version_id ASC, ia.part_index ASC, ma.id ASC
 	`
-
-	// A freshly scanned library may not have planner statistics yet. Resolve
-	// one item's versions first, then probe playable_segments for just those
-	// rows. OFFSET 0 keeps the correlated lookups from being flattened into
-	// repeated full-table scans. Bulk queries keep their normal joins.
-	const pointAssetIDs = `
-		FROM (
-			SELECT DISTINCT ps.asset_id
-			FROM media_versions mv
-			CROSS JOIN LATERAL (
-				SELECT asset_id FROM playable_segments WHERE version_id = mv.id
-				OFFSET 0
-			) ps
-			WHERE mv.item_id = $1
-		) ids
-		CROSS JOIN LATERAL `
-	const bulkAssetIDs = ` IN (
-		SELECT ps.asset_id FROM playable_segments ps JOIN media_versions mv ON mv.id = ps.version_id WHERE mv.item_id = ANY($1::bigint[])
-	)`
-	const streamsQ = `
-		SELECT
-			ms.asset_id, ms.stream_index, ms.kind, ms.codec, ms.profile, ms.bit_depth, ms.chroma,
-			ms.width, ms.height, ms.color_space, ms.color_transfer, ms.dv_profile, ms.dv_bl_compat_id, ms.is_interlaced,
-			ms.channels, ms.channel_layout, ms.sample_rate, ms.language, ms.title,
-			ms.is_default, ms.is_forced, ms.is_external, ms.blob_key`
-	const streamsOrder = ` ORDER BY ms.asset_id, ms.stream_index`
-	const attachmentsQ = `SELECT att.asset_id, att.filename, att.mime_type, att.blob_key`
-	const attachmentsOrder = ` ORDER BY att.asset_id, att.filename`
-	const markersQ = `SELECT mm.asset_id, mm.kind, mm.start_ms, mm.end_ms, mm.title, mm.source`
-	const markersOrder = ` ORDER BY mm.start_ms, mm.kind`
 
 	const entitiesQ = `
 		SELECT
@@ -397,15 +372,6 @@ func (r *PGRepository) GetItemDetails(ctx context.Context, itemIDs []int64) (map
 	batch.Queue(versionsQ, uniqueIDs)
 	batch.Queue(segmentsQ, uniqueIDs)
 	batch.Queue(assetsQ, uniqueIDs)
-	if len(uniqueIDs) == 1 {
-		batch.Queue(streamsQ+pointAssetIDs+`(SELECT * FROM media_streams WHERE asset_id = ids.asset_id OFFSET 0) ms`+streamsOrder, uniqueIDs[0])
-		batch.Queue(attachmentsQ+pointAssetIDs+`(SELECT * FROM media_attachments WHERE asset_id = ids.asset_id OFFSET 0) att`+attachmentsOrder, uniqueIDs[0])
-		batch.Queue(markersQ+pointAssetIDs+`(SELECT * FROM media_markers WHERE asset_id = ids.asset_id OFFSET 0) mm`+markersOrder, uniqueIDs[0])
-	} else {
-		batch.Queue(streamsQ+` FROM media_streams ms WHERE ms.asset_id`+bulkAssetIDs+streamsOrder, uniqueIDs)
-		batch.Queue(attachmentsQ+` FROM media_attachments att WHERE att.asset_id`+bulkAssetIDs+attachmentsOrder, uniqueIDs)
-		batch.Queue(markersQ+` FROM media_markers mm WHERE mm.asset_id`+bulkAssetIDs+markersOrder, uniqueIDs)
-	}
 	batch.Queue(entitiesQ, uniqueIDs)
 	batch.Queue(externalIDsQ, uniqueIDs)
 
@@ -541,29 +507,28 @@ func (r *PGRepository) GetItemDetails(ctx context.Context, itemIDs []int64) (map
 		return nil, fmt.Errorf("catalog: iterate playable_segments batch: %w", err)
 	}
 
-	// 3. media_assets (including shared assets referenced via playable_segments).
-	type assetLoc struct {
-		itemID int64
-		vIdx   int
-		aIdx   int
-	}
+	// 4. media_assets (including inline streams, attachments, and markers JSONB).
 	type assetItemKey struct {
 		assetID int64
 		itemID  int64
 	}
-	assetLocs := make(map[int64][]assetLoc)
-	assetItems := make(map[int64][]int64)
 	seenAssetItem := make(map[assetItemKey]struct{})
 	aRows, err := br.Query()
 	if err != nil {
 		return nil, fmt.Errorf("catalog: load media_assets batch: %w", err)
 	}
 	for aRows.Next() {
-		var ma MediaAsset
+		var (
+			ma             MediaAsset
+			streamsRaw     []byte
+			attachmentsRaw []byte
+			markersRaw     []byte
+		)
 		if err := aRows.Scan(
 			&ma.ID, &ma.VersionID, &ma.PartIndex, &ma.LibraryID, &ma.RelPath,
 			&ma.FileSize, &ma.MtimeNS, &ma.Fingerprint, &ma.Container,
 			&ma.DurationMS, &ma.BitrateBPS, &ma.MediaRevision, &ma.Status, &ma.ProbeSource,
+			&streamsRaw, &attachmentsRaw, &markersRaw,
 		); err != nil {
 			aRows.Close()
 			return nil, fmt.Errorf("catalog: scan media_asset: %w", err)
@@ -572,14 +537,74 @@ func (r *PGRepository) GetItemDetails(ctx context.Context, itemIDs []int64) (map
 		if !ok {
 			continue
 		}
+		if decodedStreams, err := pg.DecodeAssetStreams(streamsRaw); err != nil {
+			aRows.Close()
+			return nil, fmt.Errorf("catalog: decode asset %d streams: %w", ma.ID, err)
+		} else if len(decodedStreams) > 0 {
+			ma.Streams = make([]MediaStream, len(decodedStreams))
+			for i, st := range decodedStreams {
+				ma.Streams[i] = MediaStream{
+					AssetID:       ma.ID,
+					StreamIndex:   st.StreamIndex,
+					Kind:          st.Kind,
+					Codec:         st.Codec,
+					Profile:       st.Profile,
+					BitDepth:      st.BitDepth,
+					Chroma:        st.Chroma,
+					Width:         st.Width,
+					Height:        st.Height,
+					ColorSpace:    st.ColorSpace,
+					ColorTransfer: st.ColorTransfer,
+					DVProfile:     st.DVProfile,
+					DVBLCompatID:  st.DVBLCompatID,
+					IsInterlaced:  st.IsInterlaced,
+					Channels:      st.Channels,
+					ChannelLayout: st.ChannelLayout,
+					SampleRate:    st.SampleRate,
+					Language:      st.Language,
+					Title:         st.Title,
+					IsDefault:     st.IsDefault,
+					IsForced:      st.IsForced,
+					IsExternal:    st.IsExternal,
+					BlobKey:       st.BlobKey,
+				}
+			}
+		}
+		if decodedAtts, err := pg.DecodeAssetAttachments(attachmentsRaw); err != nil {
+			aRows.Close()
+			return nil, fmt.Errorf("catalog: decode asset %d attachments: %w", ma.ID, err)
+		} else if len(decodedAtts) > 0 {
+			ma.Attachments = make([]MediaAttachment, len(decodedAtts))
+			for i, att := range decodedAtts {
+				ma.Attachments[i] = MediaAttachment{
+					AssetID:  ma.ID,
+					Filename: att.Filename,
+					MimeType: att.MimeType,
+					BlobKey:  att.BlobKey,
+				}
+			}
+		}
+
 		det := details[loc.itemID]
-		aIdx := len(det.Versions[loc.vIdx].Assets)
 		det.Versions[loc.vIdx].Assets = append(det.Versions[loc.vIdx].Assets, ma)
-		assetLocs[ma.ID] = append(assetLocs[ma.ID], assetLoc{itemID: loc.itemID, vIdx: loc.vIdx, aIdx: aIdx})
 		key := assetItemKey{assetID: ma.ID, itemID: loc.itemID}
 		if _, dup := seenAssetItem[key]; !dup {
 			seenAssetItem[key] = struct{}{}
-			assetItems[ma.ID] = append(assetItems[ma.ID], loc.itemID)
+			if decodedMarkers, err := pg.DecodeAssetMarkers(markersRaw); err != nil {
+				aRows.Close()
+				return nil, fmt.Errorf("catalog: decode asset %d markers: %w", ma.ID, err)
+			} else if len(decodedMarkers) > 0 {
+				for _, mm := range decodedMarkers {
+					det.Markers = append(det.Markers, MediaMarker{
+						AssetID: ma.ID,
+						Kind:    mm.Kind,
+						StartMS: mm.StartMS,
+						EndMS:   mm.EndMS,
+						Title:   mm.Title,
+						Source:  mm.Source,
+					})
+				}
+			}
 		}
 	}
 	aRows.Close()
@@ -587,8 +612,14 @@ func (r *PGRepository) GetItemDetails(ctx context.Context, itemIDs []int64) (map
 		return nil, fmt.Errorf("catalog: iterate media_assets batch: %w", err)
 	}
 
-	// Derive primary duration from the first version (is_default DESC, id ASC) with active assets.
+	// Derive primary duration from the first version (is_default DESC, id ASC) with active assets,
+	// and canonicalize item-level marker order across multi-asset versions.
 	for _, det := range details {
+		if len(det.Markers) > 1 {
+			slices.SortFunc(det.Markers, func(a, b MediaMarker) int {
+				return cmp.Or(cmp.Compare(a.StartMS, b.StartMS), strings.Compare(a.Kind, b.Kind), cmp.Compare(a.AssetID, b.AssetID))
+			})
+		}
 		for i := range det.Versions {
 			v := &det.Versions[i]
 			activeByAsset := make(map[int64]int64, len(v.Assets))
@@ -625,104 +656,30 @@ func (r *PGRepository) GetItemDetails(ctx context.Context, itemIDs []int64) (map
 		}
 	}
 
-	// 4. media_streams.
-	sRows, err := br.Query()
-	if err != nil {
-		return nil, fmt.Errorf("catalog: load media_streams batch: %w", err)
-	}
-	for sRows.Next() {
-		var ms MediaStream
-		if err := sRows.Scan(
-			&ms.AssetID, &ms.StreamIndex, &ms.Kind, &ms.Codec, &ms.Profile,
-			&ms.BitDepth, &ms.Chroma, &ms.Width, &ms.Height,
-			&ms.ColorSpace, &ms.ColorTransfer, &ms.DVProfile, &ms.DVBLCompatID, &ms.IsInterlaced,
-			&ms.Channels, &ms.ChannelLayout, &ms.SampleRate, &ms.Language, &ms.Title,
-			&ms.IsDefault, &ms.IsForced, &ms.IsExternal, &ms.BlobKey,
-		); err != nil {
-			sRows.Close()
-			return nil, fmt.Errorf("catalog: scan media_stream: %w", err)
-		}
-		for _, loc := range assetLocs[ms.AssetID] {
-			det := details[loc.itemID]
-			det.Versions[loc.vIdx].Assets[loc.aIdx].Streams = append(
-				det.Versions[loc.vIdx].Assets[loc.aIdx].Streams, ms,
-			)
-		}
-	}
-	sRows.Close()
-	if err := sRows.Err(); err != nil {
-		return nil, fmt.Errorf("catalog: iterate media_streams batch: %w", err)
-	}
-
-	// 5. media_attachments.
-	attRows, err := br.Query()
-		if err != nil {
-			return nil, fmt.Errorf("catalog: load media_attachments batch: %w", err)
-		}
-		for attRows.Next() {
-			var att MediaAttachment
-			if err := attRows.Scan(&att.AssetID, &att.Filename, &att.MimeType, &att.BlobKey); err != nil {
-				attRows.Close()
-				return nil, fmt.Errorf("catalog: scan media_attachment: %w", err)
-			}
-			for _, loc := range assetLocs[att.AssetID] {
-				det := details[loc.itemID]
-				det.Versions[loc.vIdx].Assets[loc.aIdx].Attachments = append(
-					det.Versions[loc.vIdx].Assets[loc.aIdx].Attachments, att,
-				)
-			}
-		}
-		attRows.Close()
-		if err := attRows.Err(); err != nil {
-			return nil, fmt.Errorf("catalog: iterate media_attachments batch: %w", err)
-		}
-
-		// 6. media_markers.
-		mRows, err := br.Query()
-		if err != nil {
-			return nil, fmt.Errorf("catalog: load media_markers batch: %w", err)
-		}
-		for mRows.Next() {
-			var mm MediaMarker
-			if err := mRows.Scan(&mm.AssetID, &mm.Kind, &mm.StartMS, &mm.EndMS, &mm.Title, &mm.Source); err != nil {
-				mRows.Close()
-				return nil, fmt.Errorf("catalog: scan media_marker: %w", err)
-			}
-			for _, itemID := range assetItems[mm.AssetID] {
-				if det := details[itemID]; det != nil {
-					det.Markers = append(det.Markers, mm)
-				}
-			}
-		}
-	mRows.Close()
-	if err := mRows.Err(); err != nil {
-		return nil, fmt.Errorf("catalog: iterate media_markers batch: %w", err)
-	}
-
-	// 7. item_entities.
+	// 5. item_entities.
 	eRows, err := br.Query()
-		if err != nil {
-			return nil, fmt.Errorf("catalog: load item_entities batch: %w", err)
+	if err != nil {
+		return nil, fmt.Errorf("catalog: load item_entities batch: %w", err)
+	}
+	for eRows.Next() {
+		var itemID int64
+		var ec EntityCredit
+		if err := eRows.Scan(
+			&itemID, &ec.EntityID, &ec.Kind, &ec.Name, &ec.Role, &ec.CharacterName, &ec.SortOrder, &ec.ImageBlobKey,
+		); err != nil {
+			eRows.Close()
+			return nil, fmt.Errorf("catalog: scan item_entity: %w", err)
 		}
-		for eRows.Next() {
-			var itemID int64
-			var ec EntityCredit
-			if err := eRows.Scan(
-				&itemID, &ec.EntityID, &ec.Kind, &ec.Name, &ec.Role, &ec.CharacterName, &ec.SortOrder, &ec.ImageBlobKey,
-			); err != nil {
-				eRows.Close()
-				return nil, fmt.Errorf("catalog: scan item_entity: %w", err)
-			}
-			if det := details[itemID]; det != nil {
-				det.Entities = append(det.Entities, ec)
-			}
+		if det := details[itemID]; det != nil {
+			det.Entities = append(det.Entities, ec)
 		}
+	}
 	eRows.Close()
 	if err := eRows.Err(); err != nil {
 		return nil, fmt.Errorf("catalog: iterate item_entities batch: %w", err)
 	}
 
-	// 8. catalog_item_external_ids.
+	// 6. catalog_item_external_ids.
 	extRows, err := br.Query()
 	if err != nil {
 		return nil, fmt.Errorf("catalog: load catalog_item_external_ids batch: %w", err)

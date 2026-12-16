@@ -243,15 +243,16 @@ func TestPG17ReplaceContainerChaptersUnnestPromotesAndPreservesManual(t *testing
 	}
 	// Seed a manual intro marker at start_ms=0 that must never be overwritten.
 	if _, err := pool.Exec(ctx, `
-		INSERT INTO media_markers (asset_id, kind, start_ms, end_ms, title, source)
-		VALUES ($1, 'intro', 0, 45000, 'Curated Intro', 'manual')`, assetID); err != nil {
-		t.Fatalf("insert manual intro: %v", err)
+		UPDATE media_assets
+		SET markers = '[{"kind":"intro","start_ms":0,"end_ms":45000,"title":"Curated Intro","source":"manual"}]'::jsonb
+		WHERE id = $1`, assetID); err != nil {
+		t.Fatalf("seed manual intro: %v", err)
 	}
 
 	store := NewPGMediaStore(pool)
 	chapters := []probe.ChapterFacts{
 		{StartMS: 0, EndMS: 90_000, Title: "Opening"},
-		{StartMS: 0, EndMS: 85_000, Title: "Opening"}, // duplicate start_ms must deduplicate cleanly in UNNEST
+		{StartMS: 0, EndMS: 85_000, Title: "Opening"}, // duplicate start_ms must deduplicate cleanly
 		{StartMS: 90_000, EndMS: 1_100_000, Title: "Main"},
 		{StartMS: 1_100_000, EndMS: 1_200_000, Title: "End Credits"},
 	}
@@ -261,7 +262,10 @@ func TestPG17ReplaceContainerChaptersUnnestPromotesAndPreservesManual(t *testing
 
 	var introEnd int64
 	var introTitle, introSource string
-	if err := pool.QueryRow(ctx, `SELECT end_ms, title, source FROM media_markers WHERE asset_id = $1 AND kind = 'intro' AND start_ms = 0`, assetID).
+	if err := pool.QueryRow(ctx, `
+		SELECT (m_t.m->>'end_ms')::bigint, COALESCE(m_t.m->>'title',''), COALESCE(m_t.m->>'source','auto')
+		FROM media_assets, jsonb_array_elements(markers) AS m_t(m)
+		WHERE id = $1 AND m_t.m->>'kind' = 'intro' AND (m_t.m->>'start_ms')::bigint = 0`, assetID).
 		Scan(&introEnd, &introTitle, &introSource); err != nil {
 		t.Fatalf("query intro marker: %v", err)
 	}
@@ -270,13 +274,19 @@ func TestPG17ReplaceContainerChaptersUnnestPromotesAndPreservesManual(t *testing
 	}
 
 	var creditsSource string
-	if err := pool.QueryRow(ctx, `SELECT source FROM media_markers WHERE asset_id = $1 AND kind = 'credits' AND start_ms = 1100000`, assetID).
+	if err := pool.QueryRow(ctx, `
+		SELECT COALESCE(m_t.m->>'source','auto')
+		FROM media_assets, jsonb_array_elements(markers) AS m_t(m)
+		WHERE id = $1 AND m_t.m->>'kind' = 'credits' AND (m_t.m->>'start_ms')::bigint = 1100000`, assetID).
 		Scan(&creditsSource); err != nil || creditsSource != "container" {
 		t.Fatalf("promoted credits marker = (%q, %v), want ('container', nil)", creditsSource, err)
 	}
 
 	var chapCount int
-	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM media_markers WHERE asset_id = $1 AND kind = 'chapter'`, assetID).Scan(&chapCount); err != nil || chapCount != 3 {
+	if err := pool.QueryRow(ctx, `
+		SELECT COUNT(*)
+		FROM media_assets, jsonb_array_elements(markers) AS m_t(m)
+		WHERE id = $1 AND m_t.m->>'kind' = 'chapter'`, assetID).Scan(&chapCount); err != nil || chapCount != 3 {
 		t.Fatalf("chapter marker count = (%d, %v), want (3, nil)", chapCount, err)
 	}
 }

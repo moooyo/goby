@@ -215,11 +215,55 @@ func (r *stubCatalogRepo) syncToPG(t *testing.T) {
 					if rev == 0 {
 						rev = 1
 					}
+					streamList := make([]pg.AssetStreamJSON, 0, len(a.Streams))
+					for _, st := range a.Streams {
+						streamList = append(streamList, pg.AssetStreamJSON{
+							StreamIndex:   st.StreamIndex,
+							Kind:          optStr(st.Kind, "video"),
+							Codec:         st.Codec,
+							Profile:       st.Profile,
+							BitDepth:      st.BitDepth,
+							Chroma:        st.Chroma,
+							Width:         st.Width,
+							Height:        st.Height,
+							ColorSpace:    st.ColorSpace,
+							ColorTransfer: st.ColorTransfer,
+							DVProfile:     st.DVProfile,
+							DVBLCompatID:  st.DVBLCompatID,
+							IsInterlaced:  st.IsInterlaced,
+							Channels:      st.Channels,
+							ChannelLayout: st.ChannelLayout,
+							SampleRate:    st.SampleRate,
+							Language:      st.Language,
+							Title:         st.Title,
+							IsDefault:     st.IsDefault,
+							IsForced:      st.IsForced,
+							IsExternal:    st.IsExternal,
+							BlobKey:       st.BlobKey,
+						})
+					}
+					streamsEnc, err := pg.EncodeAssetStreams(streamList)
+					if err != nil {
+						t.Fatalf("encode streams %d: %v", aID, err)
+					}
+					attList := make([]pg.AssetAttachmentJSON, 0, len(a.Attachments))
+					for _, att := range a.Attachments {
+						attList = append(attList, pg.AssetAttachmentJSON{
+							Filename: att.Filename,
+							MimeType: att.MimeType,
+							BlobKey:  att.BlobKey,
+						})
+					}
+					attsEnc, err := pg.EncodeAssetAttachments(attList)
+					if err != nil {
+						t.Fatalf("encode attachments %d: %v", aID, err)
+					}
 					if _, err := r.pool.Exec(ctx, `
-						INSERT INTO media_assets (id, library_id, rel_path, file_size, mtime_ns, fingerprint, container, duration_ms, bitrate_bps, media_revision, status, probe_source)
-						VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT (id) DO NOTHING`,
+						INSERT INTO media_assets (id, library_id, rel_path, file_size, mtime_ns, fingerprint, container, duration_ms, bitrate_bps, media_revision, status, probe_source, streams, attachments)
+						VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14::jsonb) ON CONFLICT (id) DO NOTHING`,
 						aID, libID, optStr(a.RelPath, fmt.Sprintf("syn/%d-%d-%d.mp4", it.ID, aID, ai)),
 						a.FileSize, a.MtimeNS, a.Fingerprint, a.Container, a.DurationMS, a.BitrateBPS, rev, optStr(a.Status, "active"), optStr(a.ProbeSource, "rust"),
+						streamsEnc, attsEnc,
 					); err != nil {
 						t.Fatalf("seed asset %d: %v", aID, err)
 					}
@@ -227,23 +271,6 @@ func (r *stubCatalogRepo) syncToPG(t *testing.T) {
 						if _, err := r.pool.Exec(ctx, `INSERT INTO playable_segments (version_id, part_index, asset_id, start_ms, end_ms) VALUES ($1,$2,$3,0,$4) ON CONFLICT DO NOTHING`,
 							verID, a.PartIndex, aID, a.DurationMS); err != nil {
 							t.Fatalf("seed implicit segment %d/%d: %v", verID, a.PartIndex, err)
-						}
-					}
-					for _, st := range a.Streams {
-						if _, err := r.pool.Exec(ctx, `
-							INSERT INTO media_streams (asset_id, stream_index, kind, codec, profile, bit_depth, chroma, width, height, color_space, color_transfer, dv_profile, is_interlaced, channels, channel_layout, sample_rate, language, title, is_default, is_forced, is_external, blob_key)
-							VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22) ON CONFLICT DO NOTHING`,
-							aID, st.StreamIndex, optStr(st.Kind, "video"), st.Codec, st.Profile, st.BitDepth, st.Chroma,
-							st.Width, st.Height, st.ColorSpace, st.ColorTransfer, st.DVProfile, st.IsInterlaced,
-							st.Channels, st.ChannelLayout, st.SampleRate, st.Language, st.Title, st.IsDefault, st.IsForced, st.IsExternal, st.BlobKey,
-						); err != nil {
-							t.Fatalf("seed stream %d/%d: %v", aID, st.StreamIndex, err)
-						}
-					}
-					for _, att := range a.Attachments {
-						if _, err := r.pool.Exec(ctx, `INSERT INTO media_attachments (asset_id, filename, mime_type, blob_key) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING`,
-							aID, att.Filename, att.MimeType, att.BlobKey); err != nil {
-							t.Fatalf("seed attachment: %v", err)
 						}
 					}
 				}
@@ -254,10 +281,25 @@ func (r *stubCatalogRepo) syncToPG(t *testing.T) {
 					}
 				}
 			}
-			for _, mk := range d.Markers {
-				if _, err := r.pool.Exec(ctx, `INSERT INTO media_markers (asset_id, kind, start_ms, end_ms, title, source) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING`,
-					mk.AssetID, mk.Kind, mk.StartMS, mk.EndMS, mk.Title, optStr(mk.Source, "auto")); err != nil {
-					t.Fatalf("seed marker: %v", err)
+			if len(d.Markers) > 0 {
+				markersByAsset := make(map[int64][]pg.AssetMarkerJSON)
+				for _, mk := range d.Markers {
+					markersByAsset[mk.AssetID] = append(markersByAsset[mk.AssetID], pg.AssetMarkerJSON{
+						Kind:    mk.Kind,
+						StartMS: mk.StartMS,
+						EndMS:   mk.EndMS,
+						Title:   mk.Title,
+						Source:  optStr(mk.Source, "auto"),
+					})
+				}
+				for mkAssetID, list := range markersByAsset {
+					enc, err := pg.EncodeAssetMarkers(list)
+					if err != nil {
+						t.Fatalf("encode markers %d: %v", mkAssetID, err)
+					}
+					if _, err := r.pool.Exec(ctx, `UPDATE media_assets SET markers = $2::jsonb WHERE id = $1`, mkAssetID, enc); err != nil {
+						t.Fatalf("seed markers %d: %v", mkAssetID, err)
+					}
 				}
 			}
 		} else if it.DurationMS > 0 {

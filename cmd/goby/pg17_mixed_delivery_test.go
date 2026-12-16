@@ -58,12 +58,11 @@ func TestPG17MixedDelivery(t *testing.T) {
 		exec(`INSERT INTO catalog_items(id,library_id,kind,title,sort_title)
 			SELECT i,1,'movie','Movie '||i,lpad(i::text,8,'0') FROM generate_series($1::int,$2::int) i`, low, min(size, low+19999))
 	}
-	exec(`INSERT INTO media_assets(id,library_id,rel_path,file_size,mtime_ns,container,duration_ms,probe_source)
-		VALUES(1,1,'movie.mp4',$1,1,'mp4',96000,'rust')`, len(media))
+	exec(`INSERT INTO media_assets(id,library_id,rel_path,file_size,mtime_ns,container,duration_ms,probe_source,streams)
+		VALUES(1,1,'movie.mp4',$1,1,'mp4',96000,'rust',
+			'[{"stream_index":0,"kind":"video","codec":"mpeg4","width":640,"height":360},{"stream_index":1,"kind":"audio","codec":"aac","channels":1}]'::jsonb)`, len(media))
 	exec(`INSERT INTO media_versions(id,item_id,is_default,duration_ms,primary_asset_id) VALUES(1,1,true,96000,1)`)
 	exec(`INSERT INTO playable_segments(version_id,part_index,asset_id,start_ms,end_ms) VALUES(1,0,1,0,96000)`)
-	exec(`INSERT INTO media_streams(asset_id,stream_index,kind,codec,width,height,channels) VALUES
-		(1,0,'video','mpeg4',640,360,0),(1,1,'audio','aac',0,0,1)`)
 	exec(`INSERT INTO users(id,username,password_hash,role,max_active_sessions,allow_transcode)
 		SELECT i,'viewer-'||i,'unused','user',1,false FROM generate_series(1,$1::int)i`, viewers)
 	exec(`INSERT INTO user_library_grants(user_id,library_id) SELECT id,1 FROM users`)
@@ -73,7 +72,7 @@ func TestPG17MixedDelivery(t *testing.T) {
 		exec(`INSERT INTO auth_sessions(user_id,device_id,token_hash,protocol,expires_at)
 			VALUES($1,$2,$3,'emby',now()+interval '1 day')`, i+1, strconv.Itoa(i), sha256Bytes([]byte(tokens[i])))
 	}
-	exec(`ANALYZE catalog_items,users,media_assets,media_versions,media_streams`)
+	exec(`ANALYZE catalog_items,users,media_assets,media_versions`)
 	node, err := NewPGNode(ctx, Config{NodeID: "test", DatabaseURL: dsn, EnableEmby: true, MediaRoot: root, LogLevel: "warn",
 		BlobDir: t.TempDir(), TicketSecret: rand.Text() + rand.Text(), SegCacheMaxMB: 64})
 	if err != nil {

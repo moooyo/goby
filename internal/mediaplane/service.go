@@ -37,7 +37,7 @@ const (
 	contentTypeMP4Audio   = "audio/mp4"
 	contentTypeISOSegment = "video/iso.segment"
 
-	// TrickplayBIFFilename is the canonical media_attachments.filename for BIF v0 trickplay archives.
+	// TrickplayBIFFilename is the canonical attachment filename for BIF v0 trickplay archives.
 	TrickplayBIFFilename = media.TrickplayBIFFilename
 	// ContentTypeBIF is the MIME type served for .bif trickplay archives.
 	ContentTypeBIF = media.ContentTypeBIF

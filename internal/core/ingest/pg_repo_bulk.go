@@ -334,16 +334,17 @@ func (r *PGRepository) upsertAssetsBulkTx(
 		})
 	}
 
-	assetIDByPath, revByPath, existingAssetIDs, err := r.bulkUpsertMediaAssets(
+	assetIDByPath, revByPath, err := r.bulkUpsertMediaAssets(
 		ctx, tx, libraryID, allPhysicalAssets, itemIDByKey, versionIDByKey,
 	)
 	if err != nil {
 		return nil, err
 	}
 
-	// Stage 4: Clean up stale segments / old streams / old container chapters,
-	// bulk COPY-upsert playable_segments, media_streams, and media_markers,
-	// then refresh materialized summaries and search_updated_at in one final batch.
+	// Stage 4: Clean up stale playable_segments on rebind, bulk COPY-upsert
+	// playable_segments, then refresh materialized summaries and search_updated_at
+	// in one final batch. Streams and container chapters were already written inline
+	// on media_assets during Stage 3.
 	preDeleteBatch := &pgx.Batch{}
 
 	// Clean up stale playable_segments in one UNNEST DELETE when existing assets
@@ -379,8 +380,6 @@ func (r *PGRepository) upsertAssetsBulkTx(
 			)
 		}
 	}
-	queueBulkDeleteMediaStreams(preDeleteBatch, existingAssetIDs)
-	queueBulkDeleteContainerChapters(preDeleteBatch, existingAssetIDs)
 	if err := execPGXBatchTx(ctx, tx, preDeleteBatch); err != nil {
 		return nil, err
 	}
@@ -409,22 +408,6 @@ func (r *PGRepository) upsertAssetsBulkTx(
 	}
 	for _, seg := range segments {
 		affectedVersionIDs = append(affectedVersionIDs, seg.VersionID)
-	}
-
-	// Reorder allPhysicalAssets in-place by ascending asset_id so stream and chapter
-	// writes lock rows deterministically without copying ScannedAsset structs.
-	slices.SortFunc(allPhysicalAssets, func(a, b bulkPhysicalAsset) int {
-		return cmp.Compare(assetIDByPath[a.Asset.RelPath], assetIDByPath[b.Asset.RelPath])
-	})
-
-	streamRows := buildBulkMediaStreamRowsFromPhysical(allPhysicalAssets, assetIDByPath)
-	if err := copyUpsertMediaStreamsTx(ctx, tx, streamRows); err != nil {
-		return nil, err
-	}
-
-	chapRows := buildBulkChapterRowsFromPhysical(allPhysicalAssets, assetIDByPath)
-	if err := copyUpsertContainerChaptersTx(ctx, tx, chapRows); err != nil {
-		return nil, err
 	}
 
 	postBatch := &pgx.Batch{}
@@ -867,6 +850,70 @@ func (r *PGRepository) pipelinePostItemWritesTx(
 	return versionIDByKey, nil
 }
 
+func bulkStreamRowsToJSON(rows []bulkMediaStreamRow) []pg.AssetStreamJSON {
+	if len(rows) == 0 {
+		return nil
+	}
+	out := make([]pg.AssetStreamJSON, len(rows))
+	for i := range rows {
+		r := &rows[i]
+		out[i] = pg.AssetStreamJSON{
+			StreamIndex:   int32(r.StreamIndex),
+			Kind:          r.Kind,
+			Codec:         r.Codec,
+			Profile:       r.Profile,
+			CodecLevel:    int32(r.CodecLevel),
+			BitDepth:      r.BitDepth,
+			Chroma:        r.Chroma,
+			Width:         int32(r.Width),
+			Height:        int32(r.Height),
+			BitrateBPS:    r.BitrateBPS,
+			FrameRate:     r.FrameRate,
+			IsInterlaced:  r.IsInterlaced,
+			ColorSpace:    r.ColorSpace,
+			ColorTransfer: r.ColorTransfer,
+			DVProfile:     r.DVProfile,
+			DVBLCompatID:  r.DVBLCompatID,
+			Channels:      r.Channels,
+			ChannelLayout: r.ChannelLayout,
+			SampleRate:    int32(r.SampleRate),
+			Language:      r.Language,
+			Title:         r.Title,
+			IsDefault:     r.IsDefault,
+			IsForced:      r.IsForced,
+			IsExternal:    r.IsExternal,
+			BlobKey:       r.BlobKey,
+		}
+	}
+	return out
+}
+
+func encodeScannedAssetStreams(a *ScannedAsset) (string, error) {
+	if len(a.Facts.Streams) == 0 && len(a.SidecarSubtitles) == 0 {
+		return "[]", nil
+	}
+	rows := appendAssetStreamRows(nil, 0, a)
+	return pg.EncodeAssetStreams(bulkStreamRowsToJSON(rows))
+}
+
+func encodeScannedAssetChapters(a *ScannedAsset) (string, error) {
+	if len(a.Facts.Chapters) == 0 {
+		return "[]", nil
+	}
+	markers := make([]pg.AssetMarkerJSON, 0, len(a.Facts.Chapters))
+	for _, ch := range a.Facts.Chapters {
+		startMS := max(ch.StartMS, int64(0))
+		markers = append(markers, pg.AssetMarkerJSON{
+			Kind:    "chapter",
+			StartMS: startMS,
+			EndMS:   max(ch.EndMS, startMS),
+			Title:   ch.Title,
+			Source:  "container",
+		})
+	}
+	return pg.EncodeAssetMarkers(markers)
+}
+
 func (r *PGRepository) bulkUpsertMediaAssets(
 	ctx context.Context,
 	tx pgx.Tx,
@@ -874,10 +921,9 @@ func (r *PGRepository) bulkUpsertMediaAssets(
 	physicalAssets []bulkPhysicalAsset,
 	itemIDByKey map[string]int64,
 	versionIDByKey map[versionCacheKey]int64,
-) (map[string]int64, map[string]int32, []int64, error) {
+) (map[string]int64, map[string]int32, error) {
 	assetIDByPath := make(map[string]int64, len(physicalAssets))
 	revByPath := make(map[string]int32, len(physicalAssets))
-	var existingAssetIDs []int64
 
 	for start := 0; start < len(physicalAssets); start += maxBulkUnnestRows {
 		chunk := physicalAssets[start:min(start+maxBulkUnnestRows, len(physicalAssets))]
@@ -894,6 +940,8 @@ func (r *PGRepository) bulkUpsertMediaAssets(
 		revs := make([]int32, n)
 		probeSrcs := make([]string, n)
 		sidecarDigests := make([]string, n)
+		streamsJSON := make([]string, n)
+		markersJSON := make([]string, n)
 
 		for i := range chunk {
 			pa := &chunk[i]
@@ -918,20 +966,30 @@ func (r *PGRepository) bulkUpsertMediaAssets(
 			revs[i] = max(a.MediaRevision, int32(1))
 			probeSrcs[i] = normalizeProbeSource(a.Facts.ProbeSource)
 			sidecarDigests[i] = a.SidecarDigest
+			stEnc, err := encodeScannedAssetStreams(a)
+			if err != nil {
+				return nil, nil, err
+			}
+			streamsJSON[i] = stEnc
+			mkEnc, err := encodeScannedAssetChapters(a)
+			if err != nil {
+				return nil, nil, err
+			}
+			markersJSON[i] = mkEnc
 		}
 
 		aRows, err := tx.Query(ctx, `
 			INSERT INTO media_assets (
 				library_id, rel_path, file_size, mtime_ns, etag,
 				fingerprint, source_key, container, duration_ms, bitrate_bps, media_revision,
-				status, probe_source, sidecar_digest, updated_at
+				status, probe_source, sidecar_digest, streams, markers, updated_at
 			)
-			SELECT $1, rp, fs, mt, et, fp, sk, c, dur, br, rev, 'active', ps, sd, now()
+			SELECT $1, rp, fs, mt, et, fp, sk, c, dur, br, rev, 'active', ps, sd, st::jsonb, mk::jsonb, now()
 			FROM unnest(
 				$2::text[], $3::bigint[], $4::bigint[], $5::text[],
 				$6::text[], $7::text[], $8::text[], $9::bigint[], $10::bigint[], $11::integer[],
-				$12::text[], $13::text[]
-			) AS u(rp, fs, mt, et, fp, sk, c, dur, br, rev, ps, sd)
+				$12::text[], $13::text[], $14::text[], $15::text[]
+			) AS u(rp, fs, mt, et, fp, sk, c, dur, br, rev, ps, sd, st, mk)
 			ON CONFLICT (library_id, rel_path) DO UPDATE SET
 				file_size      = EXCLUDED.file_size,
 				mtime_ns       = EXCLUDED.mtime_ns,
@@ -945,42 +1003,70 @@ func (r *PGRepository) bulkUpsertMediaAssets(
 				status         = 'active',
 				probe_source   = EXCLUDED.probe_source,
 				sidecar_digest = EXCLUDED.sidecar_digest,
+				streams        = EXCLUDED.streams,
+				markers        = CASE
+					WHEN media_assets.markers = '[]'::jsonb THEN EXCLUDED.markers
+					WHEN EXCLUDED.markers = '[]'::jsonb THEN COALESCE(
+						(SELECT jsonb_agg(old_t.m) FROM jsonb_array_elements(media_assets.markers) AS old_t(m)
+						 WHERE NOT (old_t.m->>'kind' = 'chapter' AND COALESCE(old_t.m->>'source', 'auto') = 'container')),
+						'[]'::jsonb
+					)
+					ELSE COALESCE(
+						(SELECT jsonb_agg(merged.m ORDER BY (merged.m->>'start_ms')::bigint ASC, merged.m->>'kind' ASC)
+						 FROM (
+							SELECT old_t.m AS m FROM jsonb_array_elements(media_assets.markers) AS old_t(m)
+							WHERE NOT (old_t.m->>'kind' = 'chapter' AND COALESCE(old_t.m->>'source', 'auto') = 'container')
+							  AND NOT (
+								old_t.m->>'kind' = 'chapter'
+								AND COALESCE(old_t.m->>'source', 'auto') <> 'manual'
+								AND EXISTS (
+									SELECT 1 FROM jsonb_array_elements(EXCLUDED.markers) AS new_t(nm)
+									WHERE new_t.nm->>'kind' = old_t.m->>'kind'
+									  AND (new_t.nm->>'start_ms')::bigint = (old_t.m->>'start_ms')::bigint
+								)
+							  )
+							UNION ALL
+							SELECT new_t.nm AS m FROM jsonb_array_elements(EXCLUDED.markers) AS new_t(nm)
+							WHERE NOT EXISTS (
+								SELECT 1 FROM jsonb_array_elements(media_assets.markers) AS old_t(om)
+								WHERE old_t.om->>'kind' = new_t.nm->>'kind'
+								  AND (old_t.om->>'start_ms')::bigint = (new_t.nm->>'start_ms')::bigint
+								  AND COALESCE(old_t.om->>'source', 'auto') = 'manual'
+							)
+						 ) AS merged),
+						'[]'::jsonb
+					)
+				END,
 				updated_at     = now()
-			RETURNING rel_path, id, media_revision, (xmax = 0)`,
+			RETURNING rel_path, id, media_revision`,
 			libraryID, relPaths, fileSizes, mtimes, etags,
 			fps, sourceKeys, containers, durations, bitrates, revs,
-			probeSrcs, sidecarDigests,
+			probeSrcs, sidecarDigests, streamsJSON, markersJSON,
 		)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, err
 		}
 		for aRows.Next() {
 			var rp string
 			var aid int64
 			var rev int32
-			var inserted bool
-			if err := aRows.Scan(&rp, &aid, &rev, &inserted); err != nil {
+			if err := aRows.Scan(&rp, &aid, &rev); err != nil {
 				aRows.Close()
-				return nil, nil, nil, err
+				return nil, nil, err
 			}
 			assetIDByPath[rp] = aid
 			revByPath[rp] = rev
-			if !inserted || rev > 1 {
-				existingAssetIDs = append(existingAssetIDs, aid)
-			}
 		}
 		aRows.Close()
 		if err := aRows.Err(); err != nil {
-			return nil, nil, nil, err
+			return nil, nil, err
 		}
 	}
 
-	slices.Sort(existingAssetIDs)
-	return assetIDByPath, revByPath, existingAssetIDs, nil
+	return assetIDByPath, revByPath, nil
 }
 
-const (
-	upsertPlayableSegmentRowSQL = `
+const upsertPlayableSegmentRowSQL = `
 		INSERT INTO playable_segments (version_id, part_index, asset_id, start_ms, end_ms)
 		VALUES ($1, $2, $3, $4, $5)
 		ON CONFLICT (version_id, part_index) DO UPDATE SET
@@ -991,61 +1077,7 @@ const (
 		   OR playable_segments.start_ms IS DISTINCT FROM EXCLUDED.start_ms
 		   OR playable_segments.end_ms   IS DISTINCT FROM EXCLUDED.end_ms`
 
-	mediaStreamColumnListSQL = `
-		asset_id, stream_index, kind, codec, profile, codec_level, bit_depth, chroma,
-		width, height, bitrate_bps, frame_rate, is_interlaced, color_space, color_transfer, dv_profile, dv_bl_compat_id,
-		channels, channel_layout, sample_rate, language, title,
-		is_default, is_forced, is_external, blob_key`
-
-	mediaStreamConflictUpdateSQL = `
-		ON CONFLICT (asset_id, stream_index) DO UPDATE SET
-			kind            = EXCLUDED.kind,
-			codec           = EXCLUDED.codec,
-			profile         = EXCLUDED.profile,
-			codec_level     = EXCLUDED.codec_level,
-			bit_depth       = EXCLUDED.bit_depth,
-			chroma          = EXCLUDED.chroma,
-			width           = EXCLUDED.width,
-			height          = EXCLUDED.height,
-			bitrate_bps     = EXCLUDED.bitrate_bps,
-			frame_rate      = EXCLUDED.frame_rate,
-			is_interlaced   = EXCLUDED.is_interlaced,
-			color_space     = EXCLUDED.color_space,
-			color_transfer  = EXCLUDED.color_transfer,
-			dv_profile      = EXCLUDED.dv_profile,
-			dv_bl_compat_id = EXCLUDED.dv_bl_compat_id,
-			channels        = EXCLUDED.channels,
-			channel_layout  = EXCLUDED.channel_layout,
-			sample_rate     = EXCLUDED.sample_rate,
-			language        = EXCLUDED.language,
-			title           = EXCLUDED.title,
-			is_default      = EXCLUDED.is_default,
-			is_forced       = EXCLUDED.is_forced,
-			is_external     = EXCLUDED.is_external,
-			blob_key        = EXCLUDED.blob_key`
-
-	upsertMediaStreamRowSQL = `INSERT INTO media_streams (` + mediaStreamColumnListSQL + `)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26)` + mediaStreamConflictUpdateSQL
-
-	upsertContainerChapterRowSQL = `
-		INSERT INTO media_markers (asset_id, kind, start_ms, end_ms, title, source)
-		VALUES ($1, 'chapter', $2, $3, $4, 'container')
-		ON CONFLICT (asset_id, kind, start_ms) DO UPDATE SET
-			end_ms = EXCLUDED.end_ms,
-			title  = EXCLUDED.title,
-			source = EXCLUDED.source`
-)
-
-var (
-	playableSegmentCopyCols = []string{"version_id", "part_index", "asset_id", "start_ms", "end_ms"}
-	mediaStreamCopyCols     = []string{
-		"asset_id", "stream_index", "kind", "codec", "profile", "codec_level", "bit_depth", "chroma",
-		"width", "height", "bitrate_bps", "frame_rate", "is_interlaced", "color_space", "color_transfer", "dv_profile", "dv_bl_compat_id",
-		"channels", "channel_layout", "sample_rate", "language", "title",
-		"is_default", "is_forced", "is_external", "blob_key",
-	}
-	containerChapterCopyCols = []string{"asset_id", "start_ms", "end_ms", "title"}
-)
+var playableSegmentCopyCols = []string{"version_id", "part_index", "asset_id", "start_ms", "end_ms"}
 
 func copyUpsertPlayableSegmentsTx(ctx context.Context, tx pgx.Tx, segments []bulkPlayableSegment) error {
 	if len(segments) == 0 {
@@ -1075,84 +1107,9 @@ func copyUpsertPlayableSegmentsTx(ctx context.Context, tx pgx.Tx, segments []bul
 	return err
 }
 
-func copyUpsertMediaStreamsTx(ctx context.Context, tx pgx.Tx, rows []bulkMediaStreamRow) error {
-	if len(rows) == 0 {
-		return nil
-	}
-	if _, err := tx.Exec(ctx, `CREATE TEMP TABLE IF NOT EXISTS _goby_stage_media_streams (LIKE media_streams) ON COMMIT DELETE ROWS`); err != nil {
-		return err
-	}
-	if _, err := tx.CopyFrom(ctx, pgx.Identifier{"_goby_stage_media_streams"}, mediaStreamCopyCols, pgx.CopyFromSlice(len(rows), func(i int) ([]any, error) {
-		r := &rows[i]
-		return []any{
-			r.AssetID, r.StreamIndex, r.Kind, r.Codec, r.Profile, r.CodecLevel, r.BitDepth, r.Chroma,
-			r.Width, r.Height, r.BitrateBPS, r.FrameRate, r.IsInterlaced, r.ColorSpace, r.ColorTransfer, r.DVProfile, r.DVBLCompatID,
-			r.Channels, r.ChannelLayout, r.SampleRate, r.Language, r.Title,
-			r.IsDefault, r.IsForced, r.IsExternal, r.BlobKey,
-		}, nil
-	})); err != nil {
-		return err
-	}
-	_, err := tx.Exec(ctx, `
-		INSERT INTO media_streams (`+mediaStreamColumnListSQL+`)
-		SELECT `+mediaStreamColumnListSQL+`
-		FROM _goby_stage_media_streams
-		ORDER BY asset_id ASC, stream_index ASC`+mediaStreamConflictUpdateSQL)
-	return err
-}
-
-func copyUpsertContainerChaptersTx(ctx context.Context, tx pgx.Tx, rows []bulkChapterRow) error {
-	if len(rows) == 0 {
-		return nil
-	}
-	if _, err := tx.Exec(ctx, `
-		CREATE TEMP TABLE IF NOT EXISTS _goby_stage_chapters (
-			asset_id BIGINT NOT NULL,
-			start_ms BIGINT NOT NULL,
-			end_ms   BIGINT NOT NULL,
-			title    TEXT NOT NULL
-		) ON COMMIT DELETE ROWS`); err != nil {
-		return err
-	}
-	if _, err := tx.CopyFrom(ctx, pgx.Identifier{"_goby_stage_chapters"}, containerChapterCopyCols, pgx.CopyFromSlice(len(rows), func(i int) ([]any, error) {
-		r := rows[i]
-		return []any{r.AssetID, r.StartMS, r.EndMS, r.Title}, nil
-	})); err != nil {
-		return err
-	}
-	_, err := tx.Exec(ctx, `
-		INSERT INTO media_markers (asset_id, kind, start_ms, end_ms, title, source)
-		SELECT asset_id, 'chapter', start_ms, end_ms, title, 'container'
-		FROM _goby_stage_chapters
-		ORDER BY asset_id ASC, start_ms ASC
-		ON CONFLICT (asset_id, kind, start_ms) DO UPDATE SET
-			end_ms = EXCLUDED.end_ms,
-			title  = EXCLUDED.title,
-			source = EXCLUDED.source`)
-	return err
-}
-
 func queuePlayableSegmentRows(pgBatch *pgx.Batch, segments []bulkPlayableSegment) {
 	for _, s := range segments {
 		pgBatch.Queue(upsertPlayableSegmentRowSQL, s.VersionID, s.PartIndex, s.AssetID, s.StartMS, s.EndMS)
-	}
-}
-
-func queueMediaStreamRows(pgBatch *pgx.Batch, rows []bulkMediaStreamRow) {
-	for i := range rows {
-		r := &rows[i]
-		pgBatch.Queue(upsertMediaStreamRowSQL,
-			r.AssetID, r.StreamIndex, r.Kind, r.Codec, r.Profile, r.CodecLevel, r.BitDepth, r.Chroma,
-			r.Width, r.Height, r.BitrateBPS, r.FrameRate, r.IsInterlaced, r.ColorSpace, r.ColorTransfer, r.DVProfile, r.DVBLCompatID,
-			r.Channels, r.ChannelLayout, r.SampleRate, r.Language, r.Title,
-			r.IsDefault, r.IsForced, r.IsExternal, r.BlobKey,
-		)
-	}
-}
-
-func queueContainerChapterRows(pgBatch *pgx.Batch, rows []bulkChapterRow) {
-	for _, r := range rows {
-		pgBatch.Queue(upsertContainerChapterRowSQL, r.AssetID, r.StartMS, r.EndMS, r.Title)
 	}
 }
 
@@ -1175,18 +1132,6 @@ func queueBulkIDSlice(pgBatch *pgx.Batch, sql string, ids []int64) {
 		end := min(start+maxBulkUnnestRows, len(ids))
 		pgBatch.Queue(sql, ids[start:end])
 	}
-}
-
-func queueBulkDeleteMediaStreams(pgBatch *pgx.Batch, assetIDs []int64) {
-	queueBulkIDSlice(pgBatch, `DELETE FROM media_streams WHERE asset_id = ANY($1::bigint[])`, assetIDs)
-}
-
-func queueBulkDeleteContainerChapters(pgBatch *pgx.Batch, assetIDs []int64) {
-	queueBulkIDSlice(pgBatch, `
-		DELETE FROM media_markers
-		WHERE asset_id = ANY($1::bigint[]) AND kind = 'chapter' AND source = 'container'`,
-		assetIDs,
-	)
 }
 
 func queueBulkTouchSearchUpdatedAt(pgBatch *pgx.Batch, itemIDs []int64) {

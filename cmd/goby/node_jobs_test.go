@@ -363,7 +363,7 @@ func TestSinglePassEmbeddedSubtitleAndFontExtraction(t *testing.T) {
 		t.Fatalf("bitmap PGS stream 4 must not have a text blob key: %q", subStore.blobs[4])
 	}
 
-	// Verify font attachments were ingested into BlobStore and upserted into media_attachments.
+	// Verify font attachments were ingested into BlobStore and upserted into asset attachments.
 	if len(subStore.attachments) != 3 {
 		t.Fatalf("expected 3 font attachments (ignoring cover.jpg), got %d: %+v", len(subStore.attachments), subStore.attachments)
 	}

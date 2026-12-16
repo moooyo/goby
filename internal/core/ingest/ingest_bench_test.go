@@ -694,8 +694,6 @@ func BenchmarkPG17IngestLargeScale(b *testing.B) {
 		if _, err := direct.Exec(ctx, `
 			TRUNCATE TABLE
 				jobs,
-				media_markers,
-				media_streams,
 				playable_segments,
 				media_assets,
 				media_versions,

@@ -27,6 +27,7 @@ import (
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/metacodec"
 	"github.com/moooyo/goby/internal/platform/blob"
+	"github.com/moooyo/goby/internal/platform/pg"
 	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
@@ -70,14 +71,36 @@ func seedPGSubtitleFixture(t *testing.T, pool *pgxpool.Pool, lib catalog.Library
 			if rev == 0 {
 				rev = 1
 			}
+			streamList := make([]pg.AssetStreamJSON, 0, len(a.Streams))
+			for _, st := range a.Streams {
+				streamList = append(streamList, pg.AssetStreamJSON{
+					StreamIndex: st.StreamIndex,
+					Kind:        st.Kind,
+					Codec:       st.Codec,
+					Width:       st.Width,
+					Height:      st.Height,
+					BitDepth:    st.BitDepth,
+					Channels:    st.Channels,
+					Language:    st.Language,
+					Title:       st.Title,
+					IsDefault:   st.IsDefault,
+					IsForced:    st.IsForced,
+					IsExternal:  st.IsExternal,
+					BlobKey:     st.BlobKey,
+				})
+			}
+			streamsEnc, err := pg.EncodeAssetStreams(streamList)
+			if err != nil {
+				t.Fatalf("encode asset streams %d: %v", a.ID, err)
+			}
 			if _, err := pool.Exec(ctx, `
 				INSERT INTO media_assets (
 					id, library_id, rel_path, file_size, mtime_ns,
-					container, duration_ms, bitrate_bps, media_revision, status, probe_source
-				) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+					container, duration_ms, bitrate_bps, media_revision, status, probe_source, streams
+				) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb)
 				ON CONFLICT (id) DO NOTHING`,
 				a.ID, lib.ID, a.RelPath, a.FileSize, a.MtimeNS,
-				a.Container, a.DurationMS, a.BitrateBPS, rev, status, probe,
+				a.Container, a.DurationMS, a.BitrateBPS, rev, status, probe, streamsEnc,
 			); err != nil {
 				t.Fatalf("seed media_asset %d: %v", a.ID, err)
 			}
@@ -97,19 +120,6 @@ func seedPGSubtitleFixture(t *testing.T, pool *pgxpool.Pool, lib catalog.Library
 				v.ID, a.DurationMS, a.ID,
 			); err != nil {
 				t.Fatalf("update version summary %d: %v", v.ID, err)
-			}
-			for _, st := range a.Streams {
-				if _, err := pool.Exec(ctx, `
-					INSERT INTO media_streams (
-						asset_id, stream_index, kind, codec, width, height, bit_depth,
-						channels, language, title, is_default, is_forced, is_external, blob_key
-					) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
-					ON CONFLICT (asset_id, stream_index) DO NOTHING`,
-					a.ID, st.StreamIndex, st.Kind, st.Codec, st.Width, st.Height, st.BitDepth,
-					st.Channels, st.Language, st.Title, st.IsDefault, st.IsForced, st.IsExternal, st.BlobKey,
-				); err != nil {
-					t.Fatalf("seed media_stream %d/%d: %v", a.ID, st.StreamIndex, err)
-				}
 			}
 		}
 	}

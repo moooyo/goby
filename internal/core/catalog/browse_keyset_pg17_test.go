@@ -233,8 +233,12 @@ func TestPG17KeysetPaginationVideoSummaryAndPrefixScan(t *testing.T) {
 			t.Fatalf("seed segment %d: %v", i, err)
 		}
 		if _, err := pool.Exec(ctx, `
-			INSERT INTO media_streams (asset_id, stream_index, kind, codec, width, height, color_transfer)
-			VALUES ($1, 0, 'video', $2, 1920, $3, $4)`,
+			UPDATE media_assets
+			SET streams = jsonb_build_array(jsonb_build_object(
+				'stream_index', 0, 'kind', 'video', 'codec', $2::text,
+				'width', 1920, 'height', $3::integer, 'color_transfer', $4::text
+			))
+			WHERE id = $1`,
 			assetID, row.codec, row.height, row.transfer,
 		); err != nil {
 			t.Fatalf("seed stream %d: %v", i, err)

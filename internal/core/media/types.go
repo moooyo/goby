@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	// TrickplayBIFFilename is the canonical media_attachments.filename for BIF v0 trickplay archives.
+	// TrickplayBIFFilename is the canonical attachment filename for BIF v0 trickplay archives.
 	TrickplayBIFFilename = "trickplay.bif"
 	// ContentTypeBIF is the MIME type served for .bif trickplay archives.
 	ContentTypeBIF = "application/x-bif"
@@ -139,13 +139,13 @@ type EmbeddedSubtitleCodecUpdater interface {
 }
 
 // MediaAttachmentStore optionally persists extracted embedded asset attachments
-// (such as ASS font files or trickplay.bif archives) into media_attachments.
+// (such as ASS font files or trickplay.bif archives) onto media_assets.attachments.
 type MediaAttachmentStore interface {
 	UpsertMediaAttachments(ctx context.Context, assetID int64, attachments []catalog.MediaAttachment) error
 }
 
-// MediaMarkerStore optionally persists extracted container chapter markers into
-// media_markers.
+// MediaMarkerStore optionally persists extracted container chapter markers onto
+// media_assets.markers.
 type MediaMarkerStore interface {
 	ReplaceContainerChapters(ctx context.Context, assetID int64, chapters []probe.ChapterFacts) error
 }

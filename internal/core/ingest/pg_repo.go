@@ -467,8 +467,9 @@ type versionCacheKey struct {
 }
 
 // UpsertBatch commits a batch of scanned assets across catalog_items, catalog_orderings,
-// catalog_item_external_ids, media_versions, media_assets, playable_segments,
-// media_streams, and media_markers in a single MVCC transaction via the bulk UNNEST pipeline.
+// catalog_item_external_ids, media_versions, media_assets (including inline streams and
+// chapter markers JSONB), and playable_segments in a single MVCC transaction via the bulk
+// UNNEST pipeline.
 func (r *PGRepository) UpsertBatch(ctx context.Context, libraryID int64, batch IngestBatch) ([]UpsertedRecord, error) {
 	records, _, err := r.upsertBatchInternal(ctx, libraryID, batch, nil, nil)
 	return records, err
@@ -889,9 +890,10 @@ type preservedExternalStream struct {
 }
 
 // UpdateAssetProbeFacts atomically persists Rust probe metadata onto media_assets,
-// replaces embedded media_streams while preserving and re-indexing external
-// sidecar streams, backfills unprobed playable_segments windows (including
-// multi-episode chapter splits), and replaces container chapter markers.
+// replaces embedded streams in media_assets.streams JSONB while preserving and
+// re-indexing external sidecar streams, backfills unprobed playable_segments windows
+// (including multi-episode chapter splits), and merges container chapter markers into
+// media_assets.markers JSONB while preserving manual markers.
 func (r *PGRepository) UpdateAssetProbeFacts(
 	ctx context.Context,
 	assetID int64,
@@ -915,56 +917,72 @@ func (r *PGRepository) UpdateAssetProbeFacts(
 		itemIDs []int64
 	)
 	err := r.runTx(ctx, func(tx pgx.Tx) error {
-		var updatedID int64
+		var existingStreamsRaw, existingMarkersRaw []byte
 		execErr := tx.QueryRow(ctx, `
-			UPDATE media_assets
-			SET container    = COALESCE(NULLIF($2, ''), container),
-			    duration_ms  = $3,
-			    bitrate_bps  = $4,
-			    probe_source = $5,
-			    updated_at   = now()
+			SELECT streams, markers
+			FROM media_assets
 			WHERE id = $1
-			  AND ($6::integer = 0 OR media_revision = $6::integer)
+			  AND ($2::integer = 0 OR media_revision = $2::integer)
 			  AND status = 'active'
-			RETURNING id`,
-			assetID, container, durationMS, bitrateBPS, probeSource, mediaRevision,
-		).Scan(&updatedID)
+			FOR UPDATE`,
+			assetID, mediaRevision,
+		).Scan(&existingStreamsRaw, &existingMarkersRaw)
 		if errors.Is(execErr, pgx.ErrNoRows) {
 			return nil
 		}
 		if execErr != nil {
-			return fmt.Errorf("ingest: update media_assets probe facts: %w", execErr)
+			return fmt.Errorf("ingest: lock media_assets for probe facts: %w", execErr)
 		}
 
-		// Pipeline the three read queries (external streams, unprobed segments, affected items)
-		// into one pgx.Batch round-trip. Locking unprobed playable_segments FOR UPDATE in
-		// (version_id, part_index) order matches bulk Stage-4 lock order and prevents concurrent
-		// rebinds before queueBulkPlayableSegments runs.
+		existingStreams, err := pg.DecodeAssetStreams(existingStreamsRaw)
+		if err != nil {
+			return err
+		}
+		var externalStreams []preservedExternalStream
+		for _, st := range existingStreams {
+			if !st.IsExternal {
+				continue
+			}
+			externalStreams = append(externalStreams, preservedExternalStream{
+				kind:      st.Kind,
+				codec:     st.Codec,
+				language:  st.Language,
+				title:     st.Title,
+				isDefault: st.IsDefault,
+				isForced:  st.IsForced,
+				blobKey:   st.BlobKey,
+			})
+		}
+		probedStreamRows := buildProbedMediaStreamRows(assetID, facts.Streams, externalStreams)
+		nextStreamsJSON, err := pg.EncodeAssetStreams(bulkStreamRowsToJSON(probedStreamRows))
+		if err != nil {
+			return err
+		}
+
+		var nextMarkersJSON string
+		if len(facts.Chapters) > 0 {
+			existingMarkers, err := pg.DecodeAssetMarkers(existingMarkersRaw)
+			if err != nil {
+				return err
+			}
+			incoming := buildPromotedContainerChapterMarkers(facts.Chapters)
+			if len(incoming) > 0 {
+				merged := pg.MergeContainerMarkers(existingMarkers, incoming)
+				enc, err := pg.EncodeAssetMarkers(merged)
+				if err != nil {
+					return err
+				}
+				nextMarkersJSON = enc
+			}
+		}
+
+		// Pipeline unprobed segment locking and affected-item lookup into one pgx.Batch.
 		type segRow struct {
 			versionID int64
 			partIndex int
 		}
-		var (
-			externalStreams []preservedExternalStream
-			segs            []segRow
-		)
+		var segs []segRow
 		readBatch := &pgx.Batch{}
-		readBatch.Queue(`
-			SELECT kind, codec, language, title, is_default, is_forced, blob_key
-			FROM media_streams
-			WHERE asset_id = $1 AND is_external = TRUE
-			ORDER BY stream_index ASC`,
-			assetID,
-		).Query(func(rows pgx.Rows) error {
-			for rows.Next() {
-				var es preservedExternalStream
-				if err := rows.Scan(&es.kind, &es.codec, &es.language, &es.title, &es.isDefault, &es.isForced, &es.blobKey); err != nil {
-					return fmt.Errorf("ingest: scan external stream: %w", err)
-				}
-				externalStreams = append(externalStreams, es)
-			}
-			return rows.Err()
-		})
 		if durationMS > 0 {
 			readBatch.Queue(`
 				SELECT version_id, part_index
@@ -1005,10 +1023,23 @@ func (r *PGRepository) UpdateAssetProbeFacts(
 			return fmt.Errorf("ingest: load probe context for asset %d: %w", assetID, err)
 		}
 
-		// Pipeline all probe write mutations into one pgx.Batch round-trip using
-		// the exact same bulk SQL builders and lock order (segments -> streams -> chapters -> search).
+		// Pipeline all probe write mutations into one pgx.Batch round-trip:
+		// single media_assets UPDATE (facts + inline streams + inline markers) ->
+		// playable_segments -> version/item summaries -> search_updated_at.
 		singleAsset := []int64{assetID}
 		writeBatch := &pgx.Batch{}
+		writeBatch.Queue(`
+			UPDATE media_assets
+			SET container    = COALESCE(NULLIF($2, ''), container),
+			    duration_ms  = $3,
+			    bitrate_bps  = $4,
+			    probe_source = $5,
+			    streams      = $6::jsonb,
+			    markers      = COALESCE(NULLIF($7::text, '')::jsonb, markers),
+			    updated_at   = now()
+			WHERE id = $1`,
+			assetID, container, durationMS, bitrateBPS, probeSource, nextStreamsJSON, nextMarkersJSON,
+		)
 		if len(segs) > 0 {
 			epSlices := ComputeMultiEpisodeSlices(durationMS, facts.Chapters, len(segs))
 			bulkSegs := make([]bulkPlayableSegment, len(segs))
@@ -1022,13 +1053,6 @@ func (r *PGRepository) UpdateAssetProbeFacts(
 				}
 			}
 			queuePlayableSegmentRows(writeBatch, bulkSegs)
-		}
-
-		queueBulkDeleteMediaStreams(writeBatch, singleAsset)
-		queueMediaStreamRows(writeBatch, buildProbedMediaStreamRows(assetID, facts.Streams, externalStreams))
-
-		if len(facts.Chapters) > 0 {
-			queueUpsertContainerChaptersWithPromotion(writeBatch, assetID, facts.Chapters)
 		}
 
 		pg.QueueRefreshVersionSummariesByAssetIDs(writeBatch, singleAsset)
@@ -1090,77 +1114,31 @@ func ClassifyChapterMarkerKind(title string) string {
 	return ""
 }
 
-// queueUpsertContainerChaptersWithPromotion atomically replaces container-sourced
-// chapter/intro/credits markers for assetID using a single DELETE + UNNEST INSERT
-// while preserving any manually curated markers.
-func queueUpsertContainerChaptersWithPromotion(pgBatch *pgx.Batch, assetID int64, chapters []probe.ChapterFacts) {
-	if assetID <= 0 || len(chapters) == 0 {
-		return
+func buildPromotedContainerChapterMarkers(chapters []probe.ChapterFacts) []pg.AssetMarkerJSON {
+	if len(chapters) == 0 {
+		return nil
 	}
-	pgBatch.Queue(`
-		DELETE FROM media_markers
-		WHERE asset_id = $1 AND source = 'container' AND kind IN ('chapter', 'intro', 'credits')`,
-		assetID,
-	)
-
-	type markerKey struct {
-		kind    string
-		startMS int64
-	}
-	type markerRow struct {
-		kind    string
-		startMS int64
-		endMS   int64
-		title   string
-	}
-	rows := make([]markerRow, 0, len(chapters)+2)
-	posByKey := make(map[markerKey]int, len(chapters)+2)
-	put := func(kind string, startMS, endMS int64, title string) {
-		k := markerKey{kind: kind, startMS: startMS}
-		row := markerRow{kind: kind, startMS: startMS, endMS: endMS, title: title}
-		if idx, dup := posByKey[k]; dup {
-			rows[idx] = row
-			return
-		}
-		posByKey[k] = len(rows)
-		rows = append(rows, row)
-	}
+	out := make([]pg.AssetMarkerJSON, 0, len(chapters)+2)
 	for _, ch := range chapters {
 		startMS := max(ch.StartMS, int64(0))
 		endMS := max(ch.EndMS, startMS)
 		title := strings.TrimSpace(ch.Title)
-		put("chapter", startMS, endMS, title)
+		out = append(out, pg.AssetMarkerJSON{
+			Kind:    "chapter",
+			StartMS: startMS,
+			EndMS:   endMS,
+			Title:   title,
+			Source:  "container",
+		})
 		if promotedKind := ClassifyChapterMarkerKind(title); promotedKind != "" && endMS > startMS {
-			put(promotedKind, startMS, endMS, title)
+			out = append(out, pg.AssetMarkerJSON{
+				Kind:    promotedKind,
+				StartMS: startMS,
+				EndMS:   endMS,
+				Title:   title,
+				Source:  "container",
+			})
 		}
 	}
-	if len(rows) == 0 {
-		return
-	}
-	slices.SortFunc(rows, func(a, b markerRow) int {
-		return cmp.Or(strings.Compare(a.kind, b.kind), cmp.Compare(a.startMS, b.startMS))
-	})
-
-	n := len(rows)
-	kinds := make([]string, n)
-	startMSs := make([]int64, n)
-	endMSs := make([]int64, n)
-	titles := make([]string, n)
-	for i, r := range rows {
-		kinds[i] = r.kind
-		startMSs[i] = r.startMS
-		endMSs[i] = r.endMS
-		titles[i] = r.title
-	}
-	pgBatch.Queue(`
-		INSERT INTO media_markers (asset_id, kind, start_ms, end_ms, title, source)
-		SELECT $1, u.kind, u.start_ms, u.end_ms, u.title, 'container'
-		FROM unnest($2::text[], $3::bigint[], $4::bigint[], $5::text[]) AS u(kind, start_ms, end_ms, title)
-		ON CONFLICT (asset_id, kind, start_ms) DO UPDATE SET
-			end_ms = EXCLUDED.end_ms,
-			title  = EXCLUDED.title,
-			source = EXCLUDED.source
-		WHERE media_markers.kind = 'chapter' OR media_markers.source <> 'manual'`,
-		assetID, kinds, startMSs, endMSs, titles,
-	)
+	return out
 }

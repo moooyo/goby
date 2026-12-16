@@ -82,15 +82,18 @@ func TestPG17DirectScaling(t *testing.T) {
 	exec(`INSERT INTO users(id,username,password_hash,role,allow_transcode) SELECT i,'viewer-'||i,'unused','user',false FROM generate_series(1,$1::int)i`, n)
 	exec(`INSERT INTO user_library_grants(user_id,library_id) SELECT id,1 FROM users`)
 	exec(`INSERT INTO catalog_items(id,library_id,kind,title,sort_title,tags,overview) SELECT id,1,'movie','Film '||id,'film-'||id,ARRAY['sample'],repeat('synopsis ',100) FROM users`)
-	exec(`INSERT INTO media_assets(id,library_id,rel_path,file_size,mtime_ns,container,duration_ms)
-		SELECT id,1,id||'.mp4',$1,1,'mp4',5000 FROM users`, len(seed)+16)
+	exec(`INSERT INTO media_assets(id,library_id,rel_path,file_size,mtime_ns,container,duration_ms,streams,attachments,markers)
+		SELECT id,1,id||'.mp4',$1,1,'mp4',5000,
+			(SELECT jsonb_agg(jsonb_build_object(
+				'stream_index',j,
+				'kind',CASE WHEN j=0 THEN 'video' WHEN j=1 THEN 'audio' ELSE 'subtitle' END,
+				'codec',CASE WHEN j=0 THEN 'mpeg4' WHEN j=1 THEN 'aac' ELSE 'ass' END
+			) ORDER BY j) FROM generate_series(0,13) j),
+			(SELECT jsonb_agg(jsonb_build_object('filename','face-'||j||'.ttf','blob_key','fixture') ORDER BY j) FROM generate_series(1,4) j),
+			(SELECT jsonb_agg(jsonb_build_object('kind','chapter','start_ms',j*100,'end_ms',j*100+99) ORDER BY j) FROM generate_series(0,19) j)
+		FROM users`, len(seed)+16)
 	exec(`INSERT INTO media_versions(id,item_id,is_default,duration_ms,primary_asset_id) SELECT id,id,true,5000,id FROM users`)
 	exec(`INSERT INTO playable_segments(version_id,part_index,asset_id,start_ms,end_ms) SELECT id,0,id,0,5000 FROM users`)
-	exec(`INSERT INTO media_streams(asset_id,stream_index,kind,codec)
-		SELECT id,j,CASE WHEN j=0 THEN 'video' WHEN j=1 THEN 'audio' ELSE 'subtitle' END,
-		CASE WHEN j=0 THEN 'mpeg4' WHEN j=1 THEN 'aac' ELSE 'ass' END FROM users CROSS JOIN generate_series(0,13)j`)
-	exec(`INSERT INTO media_attachments(asset_id,filename,blob_key) SELECT id,'face-'||j||'.ttf','fixture' FROM users CROSS JOIN generate_series(1,4)j`)
-	exec(`INSERT INTO media_markers(asset_id,kind,start_ms,end_ms) SELECT id,'chapter',j*100,j*100+99 FROM users CROSS JOIN generate_series(0,19)j`)
 	fixture := append(seed, 0, 0, 0, 16, 'f', 'r', 'e', 'e', 0, 0, 0, 0, 0, 0, 0, 0)
 	tokens := make([]string, n)
 	for i := range n {
@@ -101,7 +104,7 @@ func TestPG17DirectScaling(t *testing.T) {
 		tokens[i] = rand.Text()
 		exec(`INSERT INTO auth_sessions(id,user_id,device_id,token_hash,protocol,expires_at) VALUES ($1,$1,$2,$3,'emby',now()+interval '1 day')`, i+1, strconv.Itoa(i), sha256Bytes([]byte(tokens[i])))
 	}
-	exec(`ANALYZE users,auth_sessions,catalog_items,media_versions,media_assets,media_streams,media_attachments,media_markers`)
+	exec(`ANALYZE users,auth_sessions,catalog_items,media_versions,media_assets`)
 	protocols := []string{"emby", "native", "negotiated"}
 	var scan *ingest.LibraryTarget
 	if os.Getenv("GOBY_DIRECT_SCAN") == "1" {
@@ -274,7 +277,7 @@ func TestPG17DirectScaling(t *testing.T) {
 				}
 				var selects, trackReads int64
 				if countSQL {
-					if err := db.QueryRow(ctx, `SELECT coalesce(sum(calls),0)::bigint,coalesce(sum(calls) FILTER(WHERE query ~* 'media_streams|media_attachments|media_markers'),0)::bigint FROM pg_stat_statements WHERE dbid=(SELECT oid FROM pg_database WHERE datname=current_database()) AND query !~ 'pg_stat_statements' AND query ~* '^\s*(SELECT|WITH)'`).Scan(&selects, &trackReads); err != nil {
+					if err := db.QueryRow(ctx, `SELECT coalesce(sum(calls),0)::bigint,coalesce(sum(calls) FILTER(WHERE query ~* 'ma\.streams|ma\.attachments|ma\.markers'),0)::bigint FROM pg_stat_statements WHERE dbid=(SELECT oid FROM pg_database WHERE datname=current_database()) AND query !~ 'pg_stat_statements' AND query ~* '^\s*(SELECT|WITH)'`).Scan(&selects, &trackReads); err != nil {
 						t.Fatal(err)
 					}
 				}
