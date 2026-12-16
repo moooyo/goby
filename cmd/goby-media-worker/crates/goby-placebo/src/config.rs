@@ -66,13 +66,15 @@ impl PlaceboPreset {
 }
 
 /// Typed backing of a direct `libplacebo` output surface pool.
-/// Replaces untyped hardware booleans so VA-API, CUDA/NVENC, native Vulkan Video,
-/// and software pools always derive their matching `AVPixelFormat` and
-/// `AVHWDeviceType` unambiguously.
+/// Replaces untyped hardware booleans so VA-API, Intel QSV (backed by
+/// `vaapi_parent_ctx`), CUDA/NVENC, native Vulkan Video, and software pools
+/// always derive their matching `AVPixelFormat` and `AVHWDeviceType`
+/// unambiguously.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OutputPoolKind {
     Software,
     Vaapi,
+    Qsv,
     Cuda,
     Vulkan,
 }
@@ -80,13 +82,15 @@ pub enum OutputPoolKind {
 impl OutputPoolKind {
     /// Resolves the typed output pool kind for a direct `libplacebo` encoder backend.
     /// Returns `None` for backends that do not use direct `libplacebo` output pools
-    /// (such as `qsv`, `videotoolbox`, or unrecognized strings).
+    /// (such as `videotoolbox` or unrecognized strings).
     pub fn from_encode_backend(backend: &str) -> Option<Self> {
         let trimmed = backend.trim();
         if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("software") {
             Some(Self::Software)
         } else if trimmed.eq_ignore_ascii_case("vaapi") {
             Some(Self::Vaapi)
+        } else if trimmed.eq_ignore_ascii_case("qsv") {
+            Some(Self::Qsv)
         } else if trimmed.eq_ignore_ascii_case("cuda") || trimmed.eq_ignore_ascii_case("nvenc") {
             Some(Self::Cuda)
         } else if trimmed.eq_ignore_ascii_case("vulkan") {
@@ -101,6 +105,8 @@ impl OutputPoolKind {
             Some(Self::Software)
         } else if hw_type == goby_libav::ffi::AV_HWDEVICE_TYPE_VAAPI {
             Some(Self::Vaapi)
+        } else if hw_type == goby_libav::ffi::AV_HWDEVICE_TYPE_QSV {
+            Some(Self::Qsv)
         } else if hw_type == goby_libav::ffi::AV_HWDEVICE_TYPE_CUDA {
             Some(Self::Cuda)
         } else if hw_type == goby_libav::ffi::AV_HWDEVICE_TYPE_VULKAN {
@@ -114,6 +120,7 @@ impl OutputPoolKind {
         match self {
             Self::Software => goby_libav::ffi::AV_HWDEVICE_TYPE_NONE,
             Self::Vaapi => goby_libav::ffi::AV_HWDEVICE_TYPE_VAAPI,
+            Self::Qsv => goby_libav::ffi::AV_HWDEVICE_TYPE_QSV,
             Self::Cuda => goby_libav::ffi::AV_HWDEVICE_TYPE_CUDA,
             Self::Vulkan => goby_libav::ffi::AV_HWDEVICE_TYPE_VULKAN,
         }
@@ -127,6 +134,7 @@ impl OutputPoolKind {
         match self {
             Self::Software => sw_format,
             Self::Vaapi => goby_libav::ffi::AV_PIX_FMT_VAAPI,
+            Self::Qsv => goby_libav::ffi::AV_PIX_FMT_QSV,
             Self::Cuda => goby_libav::ffi::AV_PIX_FMT_CUDA,
             Self::Vulkan => goby_libav::ffi::AV_PIX_FMT_VULKAN,
         }
@@ -140,6 +148,7 @@ impl OutputPoolKind {
         match self {
             Self::Software => "software",
             Self::Vaapi => "vaapi",
+            Self::Qsv => "qsv",
             Self::Cuda => "cuda",
             Self::Vulkan => "vulkan",
         }
@@ -213,6 +222,19 @@ impl OutputPoolKey {
     ) -> Self {
         Self {
             kind: OutputPoolKind::Vaapi,
+            sw_format,
+            width,
+            height,
+        }
+    }
+
+    pub fn qsv(
+        sw_format: goby_libav::ffi::AVPixelFormat,
+        width: i32,
+        height: i32,
+    ) -> Self {
+        Self {
+            kind: OutputPoolKind::Qsv,
             sw_format,
             width,
             height,

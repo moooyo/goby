@@ -5,6 +5,7 @@
 #include <string.h>
 
 #if defined(GOBY_SUB_HAVE_LIBASS) && GOBY_SUB_HAVE_LIBASS
+#include <pthread.h>
 #include <ass/ass.h>
 #endif
 
@@ -26,10 +27,93 @@ static void goby_ass_silent_msg_cb(int level, const char *fmt, va_list args, voi
     (void)data;
 }
 
+#define GOBY_ASS_WARM_SLOTS 2
+
+struct goby_ass_warm_slot {
+    ASS_Library *lib;
+    ASS_Renderer *renderer;
+    char *fonts_dir;
+};
+
+static pthread_mutex_t goby_ass_cache_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct goby_ass_warm_slot goby_ass_warm_slots[GOBY_ASS_WARM_SLOTS];
+static uint64_t goby_ass_warm_hits = 0;
+
+static char *goby_ass_strdup(const char *s) {
+    if (!s) {
+        s = "";
+    }
+    size_t len = strlen(s);
+    char *copy = (char *)malloc(len + 1);
+    if (!copy) {
+        return NULL;
+    }
+    memcpy(copy, s, len + 1);
+    return copy;
+}
+
+static int goby_ass_checkout_warm(
+    const char *norm_dir,
+    ASS_Library **out_lib,
+    ASS_Renderer **out_renderer
+) {
+    pthread_mutex_lock(&goby_ass_cache_mu);
+    for (int i = 0; i < GOBY_ASS_WARM_SLOTS; i++) {
+        struct goby_ass_warm_slot *slot = &goby_ass_warm_slots[i];
+        if (slot->lib && slot->renderer && slot->fonts_dir &&
+            strcmp(slot->fonts_dir, norm_dir) == 0) {
+            *out_lib = slot->lib;
+            *out_renderer = slot->renderer;
+            free(slot->fonts_dir);
+            slot->lib = NULL;
+            slot->renderer = NULL;
+            slot->fonts_dir = NULL;
+            goby_ass_warm_hits++;
+            pthread_mutex_unlock(&goby_ass_cache_mu);
+            return 1;
+        }
+    }
+    pthread_mutex_unlock(&goby_ass_cache_mu);
+    return 0;
+}
+
+/*
+ * Returns ownership of (lib, renderer, fonts_dir) to a free warm cache slot.
+ * Returns 1 if cached (caller must NOT free them), or 0 if all slots are
+ * occupied (caller must destroy renderer/lib and free fonts_dir).
+ */
+static int goby_ass_return_warm(
+    ASS_Library *lib,
+    ASS_Renderer *renderer,
+    char *fonts_dir
+) {
+    if (!lib || !renderer || !fonts_dir) {
+        return 0;
+    }
+    /* Drop any embedded track fonts extracted into ASS_Library while keeping
+     * ASS_Renderer's Fontconfig provider warm across tracks. */
+    ass_clear_fonts(lib);
+
+    pthread_mutex_lock(&goby_ass_cache_mu);
+    for (int i = 0; i < GOBY_ASS_WARM_SLOTS; i++) {
+        struct goby_ass_warm_slot *slot = &goby_ass_warm_slots[i];
+        if (!slot->lib) {
+            slot->lib = lib;
+            slot->renderer = renderer;
+            slot->fonts_dir = fonts_dir;
+            pthread_mutex_unlock(&goby_ass_cache_mu);
+            return 1;
+        }
+    }
+    pthread_mutex_unlock(&goby_ass_cache_mu);
+    return 0;
+}
+
 struct goby_ass_ctx {
     ASS_Library *lib;
     ASS_Renderer *renderer;
     ASS_Track *track;
+    char *fonts_dir;
     int frame_w;
     int frame_h;
     int has_rendered;
@@ -50,19 +134,36 @@ static struct goby_ass_ctx *goby_ass_init_common(
     if (!c) {
         return NULL;
     }
+    const char *norm_dir = (fonts_dir && fonts_dir[0] != '\0') ? fonts_dir : "";
+    c->fonts_dir = goby_ass_strdup(norm_dir);
+    if (!c->fonts_dir) {
+        free(c);
+        return NULL;
+    }
+
+    if (goby_ass_checkout_warm(norm_dir, &c->lib, &c->renderer)) {
+        ass_set_frame_size(c->renderer, frame_w, frame_h);
+        ass_set_storage_size(c->renderer, frame_w, frame_h);
+        c->frame_w = frame_w;
+        c->frame_h = frame_h;
+        return c;
+    }
+
     c->lib = ass_library_init();
     if (!c->lib) {
+        free(c->fonts_dir);
         free(c);
         return NULL;
     }
     ass_set_message_cb(c->lib, goby_ass_silent_msg_cb, NULL);
     ass_set_extract_fonts(c->lib, 1);
-    if (fonts_dir && fonts_dir[0] != '\0') {
-        ass_set_fonts_dir(c->lib, fonts_dir);
+    if (norm_dir[0] != '\0') {
+        ass_set_fonts_dir(c->lib, norm_dir);
     }
     c->renderer = ass_renderer_init(c->lib);
     if (!c->renderer) {
         ass_library_done(c->lib);
+        free(c->fonts_dir);
         free(c);
         return NULL;
     }
@@ -74,6 +175,17 @@ static struct goby_ass_ctx *goby_ass_init_common(
     return c;
 }
 #endif
+
+uint64_t goby_ass_warm_cache_hits(void) {
+#if defined(GOBY_SUB_HAVE_LIBASS) && GOBY_SUB_HAVE_LIBASS
+    pthread_mutex_lock(&goby_ass_cache_mu);
+    uint64_t hits = goby_ass_warm_hits;
+    pthread_mutex_unlock(&goby_ass_cache_mu);
+    return hits;
+#else
+    return 0;
+#endif
+}
 
 struct goby_ass_ctx *goby_ass_create_from_file(
     const char *sub_path,
@@ -144,12 +256,16 @@ void goby_ass_destroy(struct goby_ass_ctx **ctx) {
     free(c->rects);
     if (c->track) {
         ass_free_track(c->track);
+        c->track = NULL;
     }
-    if (c->renderer) {
-        ass_renderer_done(c->renderer);
-    }
-    if (c->lib) {
-        ass_library_done(c->lib);
+    if (!goby_ass_return_warm(c->lib, c->renderer, c->fonts_dir)) {
+        if (c->renderer) {
+            ass_renderer_done(c->renderer);
+        }
+        if (c->lib) {
+            ass_library_done(c->lib);
+        }
+        free(c->fonts_dir);
     }
     free(c);
     *ctx = NULL;
