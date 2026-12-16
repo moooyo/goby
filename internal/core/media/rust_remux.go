@@ -148,6 +148,7 @@ func (idx *RemuxIndex) SegmentSpecs() []cmaf.SegmentSpec {
 			EndVideoSample:   s.EndSample,
 			StartMS:          s.StartMS,
 			EndMS:            s.EndMS,
+			ByteOffset:       s.ByteOffset,
 		}
 	}
 	return out
@@ -201,6 +202,7 @@ func (idx *RemuxIndex) AudioTrackMetas() []cmaf.MultiAudioTrack {
 			CodecID:             a.CodecID,
 			Title:               a.Title,
 			CMAFMuxable:         a.CMAFMuxable,
+			RawAudioCodecID:     a.RawAudioCodecID,
 			Config: cmaf.TrackConfig{
 				TrackID:     1,
 				Codec:       cmaf.Codec(a.Codec),
@@ -214,6 +216,55 @@ func (idx *RemuxIndex) AudioTrackMetas() []cmaf.MultiAudioTrack {
 		}
 	}
 	return out
+}
+
+// ToMultiAudioIndex converts a Rust build_index result into the lean
+// cmaf.MultiAudioIndex metadata representation used by mediaplane.
+func (idx *RemuxIndex) ToMultiAudioIndex(fileSize int64) *cmaf.MultiAudioIndex {
+	if idx == nil {
+		return nil
+	}
+	var subs []cmaf.SubtitleTrack
+	if len(idx.SubtitleTracks) > 0 {
+		subs = make([]cmaf.SubtitleTrack, len(idx.SubtitleTracks))
+		for i, st := range idx.SubtitleTracks {
+			subs[i] = cmaf.SubtitleTrack{
+				ContainerTrackIndex: st.StreamIndex,
+				CodecID:             st.Codec,
+				Language:            st.Language,
+				Title:               st.Title,
+				CodecPrivate:        st.CodecPrivate,
+				IsDefault:           st.IsDefault,
+				IsForced:            st.IsForced,
+				Text:                st.IsText,
+			}
+		}
+	}
+	var keyframes []cmaf.Keyframe
+	if len(idx.Keyframes) > 0 {
+		keyframes = make([]cmaf.Keyframe, len(idx.Keyframes))
+		for i, kf := range idx.Keyframes {
+			keyframes[i] = cmaf.Keyframe{
+				SampleIndex: kf.SampleIndex,
+				PTS:         kf.PTS,
+				DTS:         kf.DTS,
+				TimeMS:      kf.TimeMS,
+				Offset:      kf.Offset,
+			}
+		}
+	}
+	return &cmaf.MultiAudioIndex{
+		Container:      idx.Container,
+		DurationMS:     idx.DurationMS,
+		OriginMS:       idx.OriginMS,
+		FileSize:       fileSize,
+		VideoTrack:     idx.VideoTrackConfig(),
+		VideoTrackIdx:  idx.VideoStreamIndex,
+		AudioTracks:    idx.AudioTrackMetas(),
+		SubtitleTracks: subs,
+		Keyframes:      keyframes,
+		SegmentSpecs:   idx.SegmentSpecs(),
+	}
 }
 
 // RemuxSegmentRequest configures one Tier-1 CMAF media segment remux job.

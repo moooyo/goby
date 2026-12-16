@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,6 +16,8 @@ import (
 	"github.com/moooyo/goby/internal/core/media"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/cmaf/cmaftest"
+	"github.com/moooyo/goby/internal/kernel/gpupool"
+	"github.com/moooyo/goby/internal/kernel/helperwire"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
@@ -22,30 +25,41 @@ import (
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
-func buildIndexPureGo(
-	t *testing.T,
-	ctx context.Context,
-	filePath string,
-	videoIdx int,
-	audioIdxs []int,
-) (*cmaf.MultiAudioIndex, *cmaf.PrebuiltInits) {
-	t.Helper()
-	backend, err := storage.NewPOSIXBackend(filepath.Dir(filePath))
-	if err != nil {
-		t.Fatalf("NewPOSIXBackend: %v", err)
+func findTestCPUWorkerBin() string {
+	for _, key := range []string{"GOBY_CPU_WORKER_BIN", "GOBY_TEST_CPU_WORKER_BIN", "GOBY_CPU_HELPER_BIN"} {
+		if v := os.Getenv(key); v != "" {
+			return v
+		}
 	}
-	defer func() { _ = backend.Close() }()
-
-	idx, prebuilt, err := media.BuildDirectMediaIndexPureGo(ctx, backend, filepath.Base(filePath), videoIdx, audioIdxs)
-	if err != nil {
-		t.Fatalf("media.BuildDirectMediaIndexPureGo(%s): %v", filepath.Base(filePath), err)
-	}
-	return idx, prebuilt
+	return ""
 }
 
-func TestPureGoBuildMediaIndex_CorruptAndL3MissRemux(t *testing.T) {
+func startTestRustRemuxEngine(t *testing.T, ctx context.Context) *media.RustRemuxEngine {
+	t.Helper()
+	workerBin := findTestCPUWorkerBin()
+	if workerBin == "" {
+		t.Skip("GOBY_CPU_WORKER_BIN not set; skipping real Rust remux worker test")
+	}
+	pool := gpupool.New(gpupool.Config{
+		HelperBin:        workerBin,
+		Lane:             helperwire.LaneInteractive,
+		PoolSize:         1,
+		MaxJobsPerHelper: 256,
+		Logger:           slog.Default(),
+		AcquireWait:      5 * time.Second,
+	})
+	if err := pool.Start(ctx); err != nil {
+		t.Fatalf("pool.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = pool.Close(context.Background()) })
+	return media.NewRustRemuxEngine(pool)
+}
+
+func TestRustRemuxEngine_CorruptAndL3MissRemux(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+
+	remuxEng := startTestRustRemuxEngine(t, ctx)
 
 	rootDir := t.TempDir()
 	corruptPath := filepath.Join(rootDir, "corrupt.mkv")
@@ -58,8 +72,14 @@ func TestPureGoBuildMediaIndex_CorruptAndL3MissRemux(t *testing.T) {
 	}
 	defer func() { _ = backend.Close() }()
 
-	if _, _, err := media.BuildDirectMediaIndexPureGo(ctx, backend, "corrupt.mkv", 0, nil); !errors.Is(err, cmaf.ErrUnsupported) {
-		t.Fatalf("corrupt container err = %v, want cmaf.ErrUnsupported", err)
+	corruptFile, err := os.Open(corruptPath)
+	if err != nil {
+		t.Fatalf("open corrupt.mkv: %v", err)
+	}
+	_, corruptErr := remuxEng.BuildIndex(ctx, media.RustRemuxInput{File: corruptFile}, 4000, 0, nil)
+	_ = corruptFile.Close()
+	if corruptErr == nil {
+		t.Fatal("expected error building index for corrupt.mkv")
 	}
 
 	ffmpegBin, err := exec.LookPath("ffmpeg")
@@ -115,15 +135,16 @@ func TestPureGoBuildMediaIndex_CorruptAndL3MissRemux(t *testing.T) {
 		backend: backend,
 	}
 	mpSvc, err := mediaplane.NewService(mediaplane.Config{
-		Signer:   signer,
-		Assets:   resolver,
+		Signer:       signer,
+		Assets:       resolver,
 		Segments:     segStore,
 		DerivedBlobs: blob.NewMemoryStore(),
+		RemuxEngine:  remuxEng,
 	})
 	if err != nil {
 		t.Fatalf("mediaplane.NewService: %v", err)
 	}
-	mpSvc.SetMediaIndexBuilder(media.NewPureGoMediaIndexBuilder())
+	defer func() { _ = mpSvc.Close() }()
 
 	tok, _, err := signer.Sign(ticket.Claims{
 		SessionID:      1,
@@ -141,7 +162,7 @@ func TestPureGoBuildMediaIndex_CorruptAndL3MissRemux(t *testing.T) {
 	rec := httptest.NewRecorder()
 	mpSvc.Handler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || rec.Body.Len() < 64 {
-		t.Fatalf("remux video/init.mp4 via pure-Go L3 index: status=%d len=%d", rec.Code, rec.Body.Len())
+		t.Fatalf("remux video/init.mp4 via RustRemuxEngine: status=%d len=%d body=%q", rec.Code, rec.Body.Len(), rec.Body.String())
 	}
 	if !bytes.Contains(rec.Body.Bytes(), []byte("ftyp")) || !bytes.Contains(rec.Body.Bytes(), []byte("moov")) {
 		t.Fatal("remux video/init.mp4 missing ftyp/moov boxes")
@@ -151,34 +172,134 @@ func TestPureGoBuildMediaIndex_CorruptAndL3MissRemux(t *testing.T) {
 	segRec := httptest.NewRecorder()
 	mpSvc.Handler().ServeHTTP(segRec, segReq)
 	if segRec.Code != http.StatusOK || segRec.Body.Len() < 64 {
-		t.Fatalf("remux video/seg/0.m4s via pure-Go L3 index: status=%d len=%d", segRec.Code, segRec.Body.Len())
+		t.Fatalf("remux video/seg/0.m4s via RustRemuxEngine: status=%d len=%d body=%q", segRec.Code, segRec.Body.Len(), segRec.Body.String())
 	}
 	if !bytes.Contains(segRec.Body.Bytes(), []byte("moof")) || !bytes.Contains(segRec.Body.Bytes(), []byte("mdat")) {
 		t.Fatal("remux video/seg/0.m4s missing moof/mdat boxes")
 	}
 }
 
-// testGoMediaIndexBuilder implements mediaplane.MediaIndexBuilder using the
-// production pure-Go CMAF indexer for cmd/goby unit tests.
-type testGoMediaIndexBuilder struct{}
+// testStubRemuxEngine provides a lightweight in-memory mediaplane.RemuxEngine
+// for pure-Go cmd/goby unit tests without requiring a compiled Linux worker.
+type testStubRemuxEngine struct {
+	idx *mediaplane.RemuxIndex
+}
 
-var _ mediaplane.MediaIndexBuilder = testGoMediaIndexBuilder{}
+var _ mediaplane.RemuxEngine = (*testStubRemuxEngine)(nil)
 
-func (testGoMediaIndexBuilder) BuildDirectMediaIndex(
-	ctx context.Context,
-	backend storage.Backend,
-	relPath string,
-	videoIdx int,
-	audioIdxs []int,
-) (*cmaf.MultiAudioIndex, *cmaf.PrebuiltInits, error) {
-	ra, size, err := backend.OpenReaderAt(ctx, relPath)
+func newTestStubRemuxEngine() *testStubRemuxEngine {
+	return &testStubRemuxEngine{
+		idx: &mediaplane.RemuxIndex{
+			Container:        "mp4",
+			DurationMS:       8000,
+			GridMS:           4000,
+			VideoStreamIndex: 0,
+			VideoTrack: &mediaplane.RemuxVideoTrack{
+				StreamIndex: 0,
+				Codec:       "h264",
+				CMAFMuxable: true,
+				Timescale:   1000,
+				Width:       1280,
+				Height:      720,
+				CodecConfig: makeSampleAVCC(),
+			},
+			AudioTracks: []mediaplane.RemuxAudioTrack{{
+				StreamIndex: 1,
+				Codec:       "aac",
+				CMAFMuxable: true,
+				Timescale:   48000,
+				SampleRate:  48000,
+				Channels:    2,
+				SampleSize:  16,
+				Language:    "eng",
+				CodecConfig: []byte{0x11, 0x90},
+			}},
+			Segments: []mediaplane.RemuxSegmentEntry{
+				{Index: 0, StartMS: 0, EndMS: 4000, KeyframeTimeMS: 0, StartSample: 0, EndSample: 4},
+				{Index: 1, StartMS: 4000, EndMS: 8000, KeyframeTimeMS: 4000, StartSample: 4, EndSample: 8},
+			},
+		},
+	}
+}
+
+func (e *testStubRemuxEngine) BuildIndex(_ context.Context, _ mediaplane.RemuxInput, _ int64, _ int, _ []int) (*mediaplane.RemuxIndex, error) {
+	return e.idx, nil
+}
+
+func (e *testStubRemuxEngine) BuildInit(_ context.Context, _ mediaplane.RemuxInput, streamIdx int) ([]byte, error) {
+	if e.idx.VideoTrack != nil && streamIdx == e.idx.VideoStreamIndex {
+		return cmaftest.BuildInitSegment([]cmaf.TrackConfig{*e.idx.VideoTrackConfig()})
+	}
+	for _, a := range e.idx.AudioTrackMetas() {
+		if a.ContainerTrackIndex == streamIdx {
+			return cmaftest.BuildInitSegment([]cmaf.TrackConfig{a.Config})
+		}
+	}
+	return nil, errors.New("track not found")
+}
+
+func (e *testStubRemuxEngine) buildSeg(req mediaplane.RemuxSegmentRequest) ([]byte, mediaplane.RemuxSegmentResult, error) {
+	durMS := max(int64(1), req.EndMS-req.StartMS)
+	var track cmaf.SegmentTrack
+	if e.idx.VideoTrack != nil && req.StreamIndex == e.idx.VideoStreamIndex {
+		track = cmaf.SegmentTrack{
+			TrackID:             1,
+			Codec:               cmaf.CodecH264,
+			Timescale:           1000,
+			BaseMediaDecodeTime: uint64(max(int64(0), req.StartMS)),
+			Samples:             []cmaf.Sample{{Data: []byte{0, 0, 0, 2, 0x65, 0x88}, Duration: uint32(durMS), IsSync: true}},
+		}
+	} else {
+		track = cmaf.SegmentTrack{
+			TrackID:             1,
+			Codec:               cmaf.CodecAAC,
+			Timescale:           48000,
+			BaseMediaDecodeTime: uint64(max(int64(0), req.StartMS)) * 48,
+			Samples:             []cmaf.Sample{{Data: []byte{0x21, 0x10, 0x04, 0x60}, Duration: uint32(durMS * 48), IsSync: true}},
+		}
+	}
+	seg, err := cmaftest.BuildMediaSegment(max(req.SequenceNumber, uint32(1)), []cmaf.SegmentTrack{track})
 	if err != nil {
-		return nil, nil, err
+		return nil, mediaplane.RemuxSegmentResult{}, err
 	}
-	idx, prebuilt, regErr := cmaftest.BuildRegisteredDirectIndex(ra, size, videoIdx, audioIdxs)
-	_ = ra.Close()
-	if regErr == nil {
-		return idx, prebuilt, nil
+	return seg, mediaplane.RemuxSegmentResult{
+		BytesWritten:       int64(len(seg)),
+		ArenaOffset:        req.ArenaOffset,
+		FragmentCount:      1,
+		SampleCount:        1,
+		BaseDecodeTime:     track.BaseMediaDecodeTime,
+		Timescale:          track.Timescale,
+		NextSequenceNumber: max(req.SequenceNumber, uint32(1)) + 1,
+	}, nil
+}
+
+func (e *testStubRemuxEngine) RemuxSegment(_ context.Context, _ mediaplane.RemuxInput, req mediaplane.RemuxSegmentRequest) ([]byte, mediaplane.RemuxSegmentResult, error) {
+	return e.buildSeg(req)
+}
+
+func (e *testStubRemuxEngine) RemuxSegmentToArena(_ context.Context, _ mediaplane.RemuxInput, req mediaplane.RemuxSegmentRequest, arena *segcache.ArenaFile) (mediaplane.RemuxSegmentResult, error) {
+	seg, res, err := e.buildSeg(req)
+	if err != nil {
+		return mediaplane.RemuxSegmentResult{}, err
 	}
-	return media.BuildDirectMediaIndexPureGo(ctx, backend, relPath, videoIdx, audioIdxs)
+	if _, err := arena.File().WriteAt(seg, req.ArenaOffset); err != nil {
+		return mediaplane.RemuxSegmentResult{}, err
+	}
+	return res, nil
+}
+
+func (e *testStubRemuxEngine) RemuxRawAudio(context.Context, mediaplane.RemuxInput, mediaplane.RemuxRawAudioRequest) ([]byte, mediaplane.RemuxRawAudioResult, error) {
+	return nil, mediaplane.RemuxRawAudioResult{}, cmaf.ErrUnsupported
+}
+
+func (e *testStubRemuxEngine) RemuxRawAudioToArena(context.Context, mediaplane.RemuxInput, mediaplane.RemuxRawAudioRequest, *segcache.ArenaFile) (mediaplane.RemuxRawAudioResult, error) {
+	return mediaplane.RemuxRawAudioResult{}, cmaf.ErrUnsupported
+}
+
+func (e *testStubRemuxEngine) ExtractTextSubtitles(context.Context, mediaplane.RemuxInput, int, string, int64, int64) (mediaplane.ExtractTextSubsResult, error) {
+	return mediaplane.ExtractTextSubsResult{}, cmaf.ErrUnsupported
+}
+
+func (e *testStubRemuxEngine) ExtractPGSWindow(context.Context, mediaplane.RemuxInput, int, int64, int64) (mediaplane.ExtractPGSWindowResult, error) {
+	return mediaplane.ExtractPGSWindowResult{}, cmaf.ErrUnsupported
 }

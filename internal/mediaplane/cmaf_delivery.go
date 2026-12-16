@@ -250,6 +250,7 @@ func (s *Service) serveRemuxDelivery(
 	var (
 		isVideo        bool
 		audioPos       int
+		streamIdx      int
 		canonicalTrack string
 		profileHash    string
 		ct             string
@@ -259,12 +260,18 @@ func (s *Service) serveRemuxDelivery(
 		if err != nil {
 			return err
 		}
+		streamIdx = cached.index.AudioTracks[audioPos].ContainerTrackIndex
 		profileHash = "cmaf-remux-raw"
 		ct = contentTypeRawAudio
 	} else {
 		isVideo, audioPos, canonicalTrack, err = resolveRemuxTrack(cached.index, track)
 		if err != nil {
 			return err
+		}
+		if isVideo {
+			streamIdx = cached.index.VideoTrackIdx
+		} else {
+			streamIdx = cached.index.AudioTracks[audioPos].ContainerTrackIndex
 		}
 		profileHash = "cmaf-remux"
 		ct = contentTypeISOSegment
@@ -307,101 +314,35 @@ func (s *Service) serveRemuxDelivery(
 	}
 	relEndMS := max(min(segments[segIndex].EndMS, win.endMS)-win.startMS, int64(0))
 
-	// Unified warm segcache lookup: serves RAM, Arena, and NVMe-spilled remux
-	// segments directly via zero-copy SegmentHandle (sendfile(2)) with zero
-	// Stats() calls or sample-table estimation on hot hits.
+	// Unified warm segcache lookup: serves RAM, memfd ArenaFile, and NVMe-spilled
+	// remux segments directly via zero-copy SegmentHandle (sendfile(2)) with zero
+	// Stats() calls or origin reads on hot hits.
 	if s.segments != nil {
-		if _, isOpener := s.segments.(segcache.SegmentOpener); isOpener {
-			if handle, hitErr := segcache.OpenSegment(ctx, s.segments, key); hitErr == nil {
-				defer handle.Close()
-				setCMAFSegmentHeaders(w, "HIT", segIndex, len(segments), relEndMS)
-				writeSegmentHandleResponse(w, r, ct, cc, handle)
-				return nil
-			}
+		if handle, hitErr := segcache.OpenSegment(ctx, s.segments, key); hitErr == nil {
+			defer func() { _ = handle.Close() }()
+			setCMAFSegmentHeaders(w, "HIT", segIndex, len(segments), relEndMS)
+			writeSegmentHandleResponse(w, r, ct, cc, handle)
+			return nil
 		}
 	}
 
-	admissionLimit := s.remuxAdmissionLimit
-	var (
-		useCached    bool
-		knownExceeds bool
-		estBytes     int64
-	)
-	if rawAudio {
-		useCached, knownExceeds, estBytes = s.shouldUseCachedRawAudioPath(cached.index, audioPos, segSpec, admissionLimit)
-	} else {
-		useCached, knownExceeds, estBytes = s.shouldUseCachedRemuxPath(cached.index, isVideo, audioPos, segSpec, admissionLimit)
-	}
-
-	// For generic (non-SegmentOpener) stores, probe cache only when the segment
-	// is not known to exceed admissionLimit.
-	if s.segments != nil && !knownExceeds {
-		if _, isOpener := s.segments.(segcache.SegmentOpener); !isOpener {
-			if handle, hitErr := segcache.OpenSegment(ctx, s.segments, key); hitErr == nil {
-				defer handle.Close()
-				setCMAFSegmentHeaders(w, "HIT", segIndex, len(segments), relEndMS)
-				writeSegmentHandleResponse(w, r, ct, cc, handle)
-				return nil
-			}
-		}
-	}
-
-	params := remuxStreamParams{
+	return s.serveRemuxSegmentWithEngine(ctx, w, r, remuxStreamParams{
 		asset:          asset,
 		cached:         cached,
 		key:            key,
-		isVideo:        isVideo,
-		audioPos:       audioPos,
+		streamIdx:      streamIdx,
+		rawAudio:       rawAudio,
 		segSpec:        segSpec,
 		physicalIdx:    physicalIdx,
+		isLastSegment:  physicalIdx == len(cached.segments)-1,
 		segIndex:       segIndex,
 		segCount:       len(segments),
 		relEndMS:       relEndMS,
 		isSeekAlias:    isSeekAlias,
 		contentType:    ct,
 		cacheControl:   cc,
-		admissionLimit: admissionLimit,
-		knownExceeds:   knownExceeds,
-	}
-	streamFn := makeRemuxStreamFn(params, rawAudio)
-
-	if !useCached || !s.mediaInFlight.tryReserve(estBytes) {
-		return s.serveRemuxChunksStreaming(ctx, w, r, params, !rawAudio, streamFn)
-	}
-	defer s.mediaInFlight.release(estBytes)
-
-	var computedBackend storage.Backend
-	handle, cacheHit, err := segcache.OpenOrCompute(ctx, s.segments, key, func(computeCtx context.Context) ([]byte, error) {
-		backend, beErr := s.resolveBackend(computeCtx, asset)
-		if beErr != nil {
-			return nil, beErr
-		}
-		computedBackend = backend
-		ra, policy, closeRA, openErr := s.openRemuxReaderAt(computeCtx, backend, asset, cached.index.Container)
-		if openErr != nil {
-			return nil, openErr
-		}
-		defer closeRA()
-		return collectRemuxStreamChunks(ra, policy, !rawAudio, streamFn)
+		admissionLimit: s.remuxAdmissionLimit,
 	})
-	if err != nil {
-		return err
-	}
-	defer handle.Close()
-
-	// Trigger non-blocking background prefetch for seg N+1 on cold remote misses
-	// so sequential playback hits warm aligned blocks.
-	if !cacheHit {
-		s.prefetchNextRemuxSegment(ctx, r, computedBackend, asset, cached, physicalIdx, segIndex, len(segments), isSeekAlias)
-	}
-
-	status := "HIT"
-	if !cacheHit {
-		status = "MISS"
-	}
-	setCMAFSegmentHeaders(w, status, segIndex, len(segments), relEndMS)
-	writeSegmentHandleResponse(w, r, ct, cc, handle)
-	return nil
 }
 
 // resolveAudioSchedule must make the same decision for playlists, init and media.

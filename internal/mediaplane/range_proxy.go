@@ -461,3 +461,22 @@ func (s *Service) OpenRemoteRangeInput(
 
 	return proxy.Register(ra, size, resolveAssetContentType(asset), leaseCancel, closeReader)
 }
+
+type contextReaderAt struct {
+	ctx context.Context
+	r   io.ReaderAt
+}
+
+func (c contextReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.ReadAt(p, off)
+}
+
+func wrapContextReaderAt(ctx context.Context, r io.ReaderAt) io.ReaderAt {
+	if ctx == nil || r == nil {
+		return r
+	}
+	return contextReaderAt{ctx: ctx, r: r}
+}

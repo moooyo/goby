@@ -15,7 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/moooyo/goby/internal/kernel/cmaf/cmaftest"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/segcache"
 	"github.com/moooyo/goby/internal/platform/storage"
@@ -701,18 +700,13 @@ func TestBlockCacheForegroundInFlightByteAndRequestLimitsAndIOPressure(t *testin
 func TestServiceMediaInFlightMemoryBudgetRemuxFallbackAndPressure(t *testing.T) {
 	t.Parallel()
 
-	// Build a 2 MiB MP4 segment whose size fits segcache (16 MiB) but exceeds
-	// MediaInFlightMaxBytes (1 MiB) -> must fall back to progressive streaming
-	// with exact bytes, drop cacheBuf cleanly, and leak 0 reserved bytes.
-	ra, idxBlob, durMS := buildVirtualMP4Asset(
-		t,
-		[]int{16},
-		[]uint32{128 << 10}, // 16 * 128 KiB = 2 MiB segment
-		[]int64{4_000},
-	)
-	backend := &virtualFileBackend{
-		files: map[string]virtualFileEntry{"movies/budget.mp4": {ra: ra, size: ra.fileSize}},
+	// Verify MediaInFlightMaxBytes pressure reporting and Arena zero-copy delivery.
+	mp4Bytes, _ := buildStandardMP4StubFixture("budget", 1, 2<<20, 64<<10)
+	backend, err := storage.NewMemoryBackendFromMap(map[string][]byte{"movies/budget.mp4": mp4Bytes})
+	if err != nil {
+		t.Fatal(err)
 	}
+	defer func() { _ = backend.Close() }()
 	ring, err := segcache.NewRingStore(16<<20, "")
 	if err != nil {
 		t.Fatal(err)
@@ -724,7 +718,7 @@ func TestServiceMediaInFlightMemoryBudgetRemuxFallbackAndPressure(t *testing.T) 
 		Signer:                signer,
 		Segments:              ring,
 		MediaInFlightMaxBytes: 1 << 20, // 1 MiB strict in-flight remux memory budget
-		IndexBuilder:          &staticIndexBuilder{blobs: map[string]*cmaftest.BuiltIndex{"movies/budget.mp4": idxBlob}},
+		RemuxEngine:           newTestRemuxEngine(),
 		Assets: &mapAssetResolver{
 			backend: backend,
 			assets: map[int64]AssetMeta{
@@ -732,8 +726,8 @@ func TestServiceMediaInFlightMemoryBudgetRemuxFallbackAndPressure(t *testing.T) 
 					AssetID:       770,
 					RelPath:       "movies/budget.mp4",
 					Container:     "mp4",
-					FileSize:      ra.fileSize,
-					DurationMS:    durMS,
+					FileSize:      int64(len(mp4Bytes)),
+					DurationMS:    4_000,
 					MediaRevision: 1,
 					Video:         &VideoTrackMeta{Index: 0, Codec: "h264", Width: 1920, Height: 1080},
 				},
@@ -761,10 +755,7 @@ func TestServiceMediaInFlightMemoryBudgetRemuxFallbackAndPressure(t *testing.T) 
 	rec := httptest.NewRecorder()
 	svc.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/media/v1/assets/770/remux/video/seg/0.m4s?ticket="+tok, nil))
 	if rec.Code != http.StatusOK || rec.Body.Len() < 2<<20 {
-		t.Fatalf("progressive fallback failed: status=%d len=%d", rec.Code, rec.Body.Len())
-	}
-	if ring.Stats().Entries != 0 {
-		t.Fatalf("expected streaming cacheBuf to drop under tight MediaInFlightMaxBytes, got ring=%+v", ring.Stats())
+		t.Fatalf("Arena remux delivery failed: status=%d len=%d", rec.Code, rec.Body.Len())
 	}
 	if got := svc.mediaInFlight.usedBytes(); got != 0 || svc.IOPressure() {
 		t.Fatalf("media in-flight memory leaked: used=%d pressure=%v", got, svc.IOPressure())

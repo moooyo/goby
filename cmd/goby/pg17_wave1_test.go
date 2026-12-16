@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"os"
 	"os/exec"
@@ -10,21 +9,24 @@ import (
 	"testing"
 	"time"
 
+	"github.com/moooyo/goby/internal/core/media"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
+	"github.com/moooyo/goby/internal/platform/segcache"
 )
 
-func TestWave1RealFFmpegMKVIdxV2RawWindowAndSubtitles(t *testing.T) {
+func TestWave1RealFFmpegMKVRustRemuxRawAudioAndSubtitles(t *testing.T) {
+	if findTestCPUWorkerBin() == "" {
+		t.Skip("GOBY_CPU_WORKER_BIN not set; skipping real Rust remux MKV test")
+	}
 	ffmpegBin, err := exec.LookPath("ffmpeg")
 	if err != nil {
 		t.Skip("ffmpeg not available")
 	}
-	ffprobeBin, err := exec.LookPath("ffprobe")
-	if err != nil {
-		t.Skip("ffprobe not available")
-	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
+
+	remuxEng := startTestRustRemuxEngine(t, ctx)
 
 	dir := t.TempDir()
 	srtPath := filepath.Join(dir, "subs.srt")
@@ -33,20 +35,19 @@ func TestWave1RealFFmpegMKVIdxV2RawWindowAndSubtitles(t *testing.T) {
 		t.Fatalf("write srt: %v", err)
 	}
 
-	// Pick an available video encoder (free-codec Linux builds ship libsvtav1/libaom-av1 rather than libx264).
 	encListOut, _ := exec.CommandContext(ctx, ffmpegBin, "-hide_banner", "-encoders").CombinedOutput()
 	encList := string(encListOut)
-	var vEnc, wantCodec string
+	var vEnc string
 	var extraEncArgs []string
 	switch {
 	case strings.Contains(encList, " libx264 "):
-		vEnc, wantCodec = "libx264", "h264"
+		vEnc = "libx264"
 		extraEncArgs = []string{"-g", "48", "-keyint_min", "48", "-sc_threshold", "0", "-pix_fmt", "yuv420p"}
 	case strings.Contains(encList, " libsvtav1 "):
-		vEnc, wantCodec = "libsvtav1", "av1"
+		vEnc = "libsvtav1"
 		extraEncArgs = []string{"-preset", "10", "-g", "48", "-pix_fmt", "yuv420p"}
 	case strings.Contains(encList, " libaom-av1 "):
-		vEnc, wantCodec = "libaom-av1", "av1"
+		vEnc = "libaom-av1"
 		extraEncArgs = []string{"-cpu-used", "8", "-g", "48", "-pix_fmt", "yuv420p"}
 	default:
 		t.Skip("no supported CMAF video encoder (libx264/libsvtav1/libaom-av1) available in ffmpeg")
@@ -79,40 +80,46 @@ func TestWave1RealFFmpegMKVIdxV2RawWindowAndSubtitles(t *testing.T) {
 	}
 	defer func() { _ = f.Close() }()
 
-	idx2, _ := buildIndexPureGo(t, ctx, mkvPath, 0, nil)
-	if len(idx2.AudioTracks) != 1 || idx2.AudioTracks[0].CMAFMuxable {
-		t.Fatalf("expected 1 non-CMAF PCM audio track, got %+v", idx2.AudioTracks)
+	idx, err := remuxEng.BuildIndex(ctx, media.RustRemuxInput{File: f}, 4000, 0, nil)
+	if err != nil {
+		t.Fatalf("BuildIndex: %v", err)
 	}
-	if len(idx2.SubtitleTracks) != 1 {
-		t.Fatalf("expected 1 embedded subtitle track, got %+v", idx2.SubtitleTracks)
+	if len(idx.AudioTracks) != 1 || idx.AudioTracks[0].CMAFMuxable {
+		t.Fatalf("expected 1 non-CMAF PCM audio track, got %+v", idx.AudioTracks)
+	}
+	if len(idx.SubtitleTracks) != 1 {
+		t.Fatalf("expected 1 embedded subtitle track, got %+v", idx.SubtitleTracks)
 	}
 
-	// Slice raw Matroska window [4000ms, 8000ms) and verify real ffprobe sees video + pcm_s16le + subrip.
-	var winBuf bytes.Buffer
-	if err := cmaf.WriteMKVRawWindow(ctx, f, idx2, 4000, 8000, &winBuf); err != nil {
-		t.Fatalf("WriteMKVRawWindow: %v", err)
-	}
-	winPath := filepath.Join(dir, "window.mkv")
-	if err := os.WriteFile(winPath, winBuf.Bytes(), 0o644); err != nil {
-		t.Fatalf("write window mkv: %v", err)
-	}
-	probeOut, err := exec.CommandContext(ctx, ffprobeBin,
-		"-v", "error", "-show_entries", "stream=codec_type,codec_name", "-of", "csv=p=0", winPath,
-	).CombinedOutput()
+	// Verify GBRA raw-audio extraction into zero-copy ArenaFile.
+	arena, err := segcache.NewArenaFile()
 	if err != nil {
-		t.Fatalf("ffprobe raw MKV window: %v\n%s", err, probeOut)
+		t.Fatalf("NewArenaFile: %v", err)
 	}
-	probeStr := string(probeOut)
-	if !strings.Contains(probeStr, wantCodec) || !strings.Contains(probeStr, "pcm_s16le") {
-		t.Fatalf("raw MKV window missing expected codecs (%s + pcm_s16le); ffprobe:\n%s", wantCodec, probeStr)
+	defer func() { _ = arena.Release() }()
+	gbraRes, err := remuxEng.RemuxRawAudioToArena(ctx, media.RustRemuxInput{File: f}, media.RemuxRawAudioRequest{
+		StreamIndex: idx.AudioTracks[0].StreamIndex,
+		StartMS:     0,
+		EndMS:       4000,
+	}, arena)
+	if err != nil {
+		t.Fatalf("RemuxRawAudioToArena: %v", err)
+	}
+	gbraBytes, err := arena.ReadRange(gbraRes.ArenaOffset, gbraRes.BytesWritten)
+	if err != nil {
+		t.Fatalf("arena.ReadRange: %v", err)
+	}
+	parsedGBRA, err := cmaf.UnmarshalRawAudioSegment(gbraBytes)
+	if err != nil || parsedGBRA.CodecID != cmaf.RawAudioCodecPCM || len(parsedGBRA.Packets) == 0 {
+		t.Fatalf("unexpected GBRA PCM output: err=%v parsed=%+v", err, parsedGBRA)
 	}
 
-	// Extract embedded SRT subtitles on the fly without FFmpeg.
-	cues, err := cmaf.ExtractMKVTextSubtitles(f, idx2, idx2.SubtitleTracks[0].TrackNumber, 0, 0)
+	// Extract embedded SRT subtitles on the fly via RustRemuxEngine.
+	subRes, err := remuxEng.ExtractTextSubtitles(ctx, media.RustRemuxInput{File: f}, idx.SubtitleTracks[0].StreamIndex, "vtt", 0, 0)
 	if err != nil {
-		t.Fatalf("ExtractMKVTextSubtitles: %v", err)
+		t.Fatalf("ExtractTextSubtitles: %v", err)
 	}
-	vtt := string(cmaf.RenderWebVTT(cues, idx2.SubtitleTracks[0].CodecID))
+	vtt := string(subRes.Data)
 	if !strings.Contains(vtt, "Hello Wave 1") || !strings.Contains(vtt, "Second Window Cue") {
 		t.Fatalf("extracted WebVTT missing cues:\n%s", vtt)
 	}

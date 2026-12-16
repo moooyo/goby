@@ -4,7 +4,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"strings"
 )
 
@@ -93,35 +92,8 @@ type RawAudioSegment struct {
 	Packets        []RawAudioPacket
 }
 
-// BuildRawAudioSegment reads and serializes one GBRA v1 raw audio segment for
-// the audio track at 0-based position audioPos within idx.AudioTracks.
-func (idx *MultiAudioIndex) BuildRawAudioSegment(r io.ReaderAt, audioPos int, seg SegmentSpec) ([]byte, error) {
-	return idx.BuildRawAudioSegmentWithPolicy(r, audioPos, seg, DefaultCoalescePolicy())
-}
-
-// BuildRawAudioSegmentWithPolicy reads and serializes one GBRA v1 raw audio
-// segment using the supplied read coalescing policy.
-func (idx *MultiAudioIndex) BuildRawAudioSegmentWithPolicy(
-	r io.ReaderAt,
-	audioPos int,
-	seg SegmentSpec,
-	policy CoalescePolicy,
-) ([]byte, error) {
-	var out []byte
-	_, err := idx.StreamRawAudioSegmentWithPolicy(r, audioPos, seg, policy, func(chunk []byte, totalBytes int64) error {
-		if out == nil && totalBytes > 0 {
-			out = make([]byte, 0, int(totalBytes))
-		}
-		out = append(out, chunk...)
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-// UnmarshalRawAudioSegment parses a GBRA v1 binary envelope.
+// UnmarshalRawAudioSegment parses and validates a GBRA v1 binary envelope
+// emitted by Rust goby-cpu-worker.
 func UnmarshalRawAudioSegment(data []byte) (RawAudioSegment, error) {
 	if len(data) < rawAudioHeaderSize {
 		return RawAudioSegment{}, errors.New("cmaf: raw audio segment truncated")

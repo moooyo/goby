@@ -2,7 +2,6 @@ package mediaplane
 
 import (
 	"context"
-	"io"
 	"net/http"
 
 	"github.com/moooyo/goby/internal/kernel/cmaf"
@@ -12,125 +11,81 @@ import (
 
 const contentTypeRawAudio = "application/vnd.goby.raw-audio"
 
-type contextReaderAt struct {
-	ctx context.Context
-	r   io.ReaderAt
+type remuxFlightResult struct {
+	cached    bool
+	fromCache bool
 }
 
-func (c contextReaderAt) ReadAt(p []byte, off int64) (int, error) {
-	if err := c.ctx.Err(); err != nil {
-		return 0, err
-	}
-	return c.r.ReadAt(p, off)
-}
-
-type contextSpanReaderAt struct {
-	ctx context.Context
-	r   io.ReaderAt
-	sr  cmaf.SpanReaderAt
-}
-
-func (c contextSpanReaderAt) ReadAt(p []byte, off int64) (int, error) {
-	if err := c.ctx.Err(); err != nil {
-		return 0, err
-	}
-	return c.r.ReadAt(p, off)
-}
-
-func (c contextSpanReaderAt) ReadSpan(off, length int64) ([]byte, error) {
-	if err := c.ctx.Err(); err != nil {
-		return nil, err
-	}
-	return c.sr.ReadSpan(off, length)
-}
-
-func wrapContextReaderAt(ctx context.Context, r io.ReaderAt) io.ReaderAt {
-	if ctx == nil || r == nil {
-		return r
-	}
-	if sr, ok := r.(cmaf.SpanReaderAt); ok {
-		return contextSpanReaderAt{ctx: ctx, r: r, sr: sr}
-	}
-	return contextReaderAt{ctx: ctx, r: r}
-}
-
-func checkMKVSpanAdmission(idx *cmaf.MultiAudioIndex, segSpec cmaf.SegmentSpec, admissionLimit int64) (useCached, knownExceeds bool, estBytes int64) {
-	if idx.Container == "mkv" {
-		if _, spanLen, hasSpan := idx.SegmentByteRange(segSpec); hasSpan && spanLen > 0 {
-			safeSpan := (admissionLimit * 3) / 4
-			if safeSpan > 0 && spanLen <= safeSpan {
-				return true, false, spanLen
-			}
-		}
-	}
-	return false, false, 0
-}
-
-func (s *Service) shouldUseCachedRemuxPath(
-	idx *cmaf.MultiAudioIndex,
-	isVideo bool,
-	audioPos int,
-	segSpec cmaf.SegmentSpec,
-	admissionLimit int64,
-) (useCached bool, knownExceeds bool, estBytes int64) {
-	if s.segments == nil || admissionLimit <= 0 {
-		return false, true, 0
-	}
-	var ok bool
-	if isVideo {
-		useCached, knownExceeds, estBytes, ok = idx.CheckVideoSegmentAdmission(segSpec, admissionLimit)
-	} else {
-		useCached, knownExceeds, estBytes, ok = idx.CheckAudioSegmentAdmission(audioPos, segSpec, admissionLimit)
-	}
-	if ok {
-		return useCached, knownExceeds, estBytes
-	}
-	return checkMKVSpanAdmission(idx, segSpec, admissionLimit)
-}
-
-func (s *Service) shouldUseCachedRawAudioPath(
-	idx *cmaf.MultiAudioIndex,
-	audioPos int,
-	segSpec cmaf.SegmentSpec,
-	admissionLimit int64,
-) (useCached bool, knownExceeds bool, estBytes int64) {
-	if s.segments == nil || admissionLimit <= 0 {
-		return false, true, 0
-	}
-	if est, ok := idx.EstimateRawAudioSegmentBytes(audioPos, segSpec); ok {
-		return est <= admissionLimit, est > admissionLimit, est
-	}
-	return checkMKVSpanAdmission(idx, segSpec, admissionLimit)
-}
-
-func (s *Service) openRemuxReaderAt(
+// openRemuxInput resolves an asset into a RemuxInput for s.remuxEngine:
+//   - Local POSIX backends open a confined read-only *os.File directly (zero
+//     BlockReadAheadCache allocation, zero loopback Range proxy overhead).
+//   - Non-POSIX / remote backends register a single-use loopback HTTP Range URL
+//     backed by Service's BlockReadAheadCache.
+func (s *Service) openRemuxInput(
 	ctx context.Context,
 	backend storage.Backend,
 	asset AssetMeta,
-	container string,
-) (io.ReaderAt, cmaf.CoalescePolicy, func(), error) {
-	// Local POSIX backends read straight through the Linux/OS page cache;
-	// wrapping them in BlockReadAheadCache double-caches blocks in Go heap
-	// with extra copies. Only lazily initialize and wrap remote/non-POSIX backends.
-	if !isLocalPOSIXBackend(backend) {
-		if bc := s.ensureBlockCache(); bc != nil {
-			if container == "mkv" {
-				ra := bc.WrapReaderAt(ctx, asset.AssetID, asset.MediaRevision, asset.FileSize, backend, asset.RelPath)
-				return wrapContextReaderAt(ctx, ra), cmaf.DefaultCoalescePolicy(), func() { _ = ra.Close() }, nil
-			}
-			// BlockReadAheadCache already coalesces origin I/O into aligned multi-MiB
-			// blocks; keep sample coalescing bounded to DefaultCoalescePolicy so
-			// interleaved MP4 audio/video seeks do not copy multi-MiB gaps of
-			// unrelated track bytes into transient buffers.
-			bcra := bc.WrapLazyReaderAt(ctx, asset.AssetID, asset.MediaRevision, asset.FileSize, backend, asset.RelPath)
-			return wrapContextReaderAt(ctx, bcra), cmaf.DefaultCoalescePolicy(), func() { _ = bcra.Close() }, nil
+) (RemuxInput, func(), error) {
+	if backend == nil {
+		return RemuxInput{}, nil, ErrAssetNotFound
+	}
+	if isLocalPOSIXBackend(backend) {
+		f, ok, err := openConfinedLocalFile(ctx, backend, asset.RelPath)
+		if err != nil {
+			return RemuxInput{}, nil, mapStorageError(err)
+		}
+		if ok && f != nil {
+			return RemuxInput{File: f}, func() { _ = f.Close() }, nil
 		}
 	}
-	ra, _, openErr := backend.OpenReaderAt(ctx, asset.RelPath)
-	if openErr != nil {
-		return nil, cmaf.CoalescePolicy{}, nil, mapStorageError(openErr)
+	rangeURL, cleanup, err := s.OpenRemoteRangeInput(ctx, asset, backend)
+	if err != nil {
+		return RemuxInput{}, nil, err
 	}
-	return wrapContextReaderAt(ctx, ra), cmaf.DefaultCoalescePolicy(), func() { _ = ra.Close() }, nil
+	return RemuxInput{RangeURL: rangeURL}, cleanup, nil
+}
+
+// openRemuxInputWithSize opens a RemuxInput and also returns the authoritative
+// current file size from the storage backend for stale-index verification.
+func (s *Service) openRemuxInputWithSize(
+	ctx context.Context,
+	backend storage.Backend,
+	asset AssetMeta,
+) (RemuxInput, int64, func(), error) {
+	if backend == nil {
+		return RemuxInput{}, 0, nil, ErrAssetNotFound
+	}
+	if isLocalPOSIXBackend(backend) {
+		f, ok, err := openConfinedLocalFile(ctx, backend, asset.RelPath)
+		if err != nil {
+			return RemuxInput{}, 0, nil, mapStorageError(err)
+		}
+		if ok && f != nil {
+			var sz int64
+			if fi, serr := f.Stat(); serr == nil {
+				sz = fi.Size()
+			}
+			return RemuxInput{File: f}, sz, func() { _ = f.Close() }, nil
+		}
+	}
+	var actualSize int64
+	if info, serr := backend.Stat(ctx, asset.RelPath); serr != nil {
+		return RemuxInput{}, 0, nil, mapStorageError(serr)
+	} else {
+		actualSize = info.Size
+	}
+	if asset.FileSize > 0 && actualSize > 0 && actualSize != asset.FileSize {
+		return RemuxInput{}, actualSize, func() {}, nil
+	}
+	assetWithSize := asset
+	if actualSize > 0 {
+		assetWithSize.FileSize = actualSize
+	}
+	rangeURL, cleanup, err := s.OpenRemoteRangeInput(ctx, assetWithSize, backend)
+	if err != nil {
+		return RemuxInput{}, 0, nil, err
+	}
+	return RemuxInput{RangeURL: rangeURL}, actualSize, cleanup, nil
 }
 
 func (s *Service) prefetchNextRemuxSegment(
@@ -148,6 +103,9 @@ func (s *Service) prefetchNextRemuxSegment(
 	if segIndex+1 >= segCount || isSeekAlias || r == nil || r.Method != http.MethodGet {
 		return
 	}
+	if physicalIdx+1 >= len(cached.segments) {
+		return
+	}
 	bc := s.ensureBlockCache()
 	if bc == nil {
 		return
@@ -161,10 +119,11 @@ type remuxStreamParams struct {
 	asset          AssetMeta
 	cached         *cachedMediaIndex
 	key            segcache.SegmentKey
-	isVideo        bool
-	audioPos       int
+	streamIdx      int
+	rawAudio       bool
 	segSpec        cmaf.SegmentSpec
 	physicalIdx    int
+	isLastSegment  bool
 	segIndex       int
 	segCount       int
 	relEndMS       int64
@@ -172,175 +131,178 @@ type remuxStreamParams struct {
 	contentType    string
 	cacheControl   string
 	admissionLimit int64
-	knownExceeds   bool
 }
 
-type remuxChunkStreamFunc func(ra io.ReaderAt, policy cmaf.CoalescePolicy, emit func(chunk []byte, totalEst int64) error) error
-
-// makeRemuxStreamFn builds the single bounded streaming producer for both CMAF
-// fMP4 remux fragments (video/audio) and GBRA v1 raw-audio chunks.
-func makeRemuxStreamFn(p remuxStreamParams, rawAudio bool) remuxChunkStreamFunc {
-	if rawAudio {
-		return func(ra io.ReaderAt, policy cmaf.CoalescePolicy, emit func(chunk []byte, totalEst int64) error) error {
-			_, err := p.cached.index.StreamRawAudioSegmentWithPolicy(ra, p.audioPos, p.segSpec, policy, emit)
-			return err
-		}
+// remuxSegmentToHandle invokes s.remuxEngine to remux one Tier-1 CMAF media or
+// GBRA raw-audio segment. When segcache.NewArenaFile() is available, Rust writes
+// directly into a zero-copy ArenaFile (memfd on Linux) and registers it via
+// segcache.PutArenaSegment so both cold misses and warm hits serve via
+// syscall.Sendfile without copying segment bytes onto the Go heap.
+func (s *Service) remuxSegmentToHandle(
+	ctx context.Context,
+	p remuxStreamParams,
+) (handle *segcache.SegmentHandle, cached bool, backend storage.Backend, err error) {
+	if s.remuxEngine == nil {
+		return nil, false, nil, cmaf.ErrFallback{Reason: "remux_engine_unavailable"}
 	}
+	backend, beErr := s.resolveBackend(ctx, p.asset)
+	if beErr != nil {
+		return nil, false, nil, beErr
+	}
+	input, cleanup, openErr := s.openRemuxInput(ctx, backend, p.asset)
+	if openErr != nil {
+		return nil, false, backend, openErr
+	}
+	defer cleanup()
+
 	seq := uint32(p.physicalIdx + 1)
-	budget := cmaf.DefaultFragmentBudget()
-	return func(ra io.ReaderAt, policy cmaf.CoalescePolicy, emit func(chunk []byte, totalEst int64) error) error {
-		var fragEmit func([]byte, cmaf.FragmentMeta) error
-		if emit != nil {
-			fragEmit = func(frag []byte, meta cmaf.FragmentMeta) error {
-				return emit(frag, meta.SegmentEstimatedBytes)
+
+	// Zero-copy ArenaFile fast path (memfd on Linux, unlinked temp file fallback).
+	if arena, aErr := segcache.NewArenaFile(); aErr == nil {
+		defer func() { _ = arena.Release() }()
+		var (
+			bytesWritten int64
+			arenaOffset  int64
+			remuxErr     error
+		)
+		if p.rawAudio {
+			res, rerr := s.remuxEngine.RemuxRawAudioToArena(ctx, input, RemuxRawAudioRequest{
+				StreamIndex:   p.streamIdx,
+				StartMS:       p.segSpec.StartMS,
+				EndMS:         p.segSpec.EndMS,
+				IsLastSegment: p.isLastSegment,
+			}, arena)
+			bytesWritten, arenaOffset, remuxErr = res.BytesWritten, res.ArenaOffset, rerr
+		} else {
+			res, rerr := s.remuxEngine.RemuxSegmentToArena(ctx, input, RemuxSegmentRequest{
+				StreamIndex:    p.streamIdx,
+				TrackID:        1,
+				StartMS:        p.segSpec.StartMS,
+				EndMS:          p.segSpec.EndMS,
+				SequenceNumber: seq,
+				IsLastSegment:  p.isLastSegment,
+			}, arena)
+			bytesWritten, arenaOffset, remuxErr = res.BytesWritten, res.ArenaOffset, rerr
+		}
+		if remuxErr != nil {
+			return nil, false, backend, mapRemuxError(remuxErr)
+		}
+		if bytesWritten <= 0 {
+			return nil, false, backend, cmaf.ErrFallback{Reason: "segment_empty"}
+		}
+
+		canCache := s.segments != nil && p.admissionLimit > 0 && bytesWritten <= p.admissionLimit
+		if canCache {
+			if putErr := segcache.PutArenaSegment(context.WithoutCancel(ctx), s.segments, p.key, arena, arenaOffset, bytesWritten); putErr != nil {
+				canCache = false
 			}
 		}
-		var err error
-		if p.isVideo {
-			_, err = p.cached.index.StreamVideoMediaSegmentWithBudget(ra, seq, p.segSpec, policy, budget, fragEmit)
-		} else {
-			_, err = p.cached.index.StreamAudioMediaSegmentWithBudget(ra, p.audioPos, seq, p.segSpec, policy, budget, fragEmit)
+		h, hErr := segcache.NewArenaHandle(arena, arenaOffset, bytesWritten)
+		if hErr != nil {
+			return nil, canCache, backend, hErr
 		}
-		return err
+		return h, canCache, backend, nil
 	}
+
+	// Bytes fallback when ArenaFile allocation is unavailable.
+	var (
+		data     []byte
+		remuxErr error
+	)
+	if p.rawAudio {
+		data, _, remuxErr = s.remuxEngine.RemuxRawAudio(ctx, input, RemuxRawAudioRequest{
+			StreamIndex:   p.streamIdx,
+			StartMS:       p.segSpec.StartMS,
+			EndMS:         p.segSpec.EndMS,
+			IsLastSegment: p.isLastSegment,
+		})
+	} else {
+		data, _, remuxErr = s.remuxEngine.RemuxSegment(ctx, input, RemuxSegmentRequest{
+			StreamIndex:    p.streamIdx,
+			TrackID:        1,
+			StartMS:        p.segSpec.StartMS,
+			EndMS:          p.segSpec.EndMS,
+			SequenceNumber: seq,
+			IsLastSegment:  p.isLastSegment,
+		})
+	}
+	if remuxErr != nil {
+		return nil, false, backend, mapRemuxError(remuxErr)
+	}
+	if len(data) == 0 {
+		return nil, false, backend, cmaf.ErrFallback{Reason: "segment_empty"}
+	}
+	canCache := s.segments != nil && p.admissionLimit > 0 && int64(len(data)) <= p.admissionLimit
+	if canCache {
+		if putErr := segcache.PutOwned(context.WithoutCancel(ctx), s.segments, p.key, data); putErr != nil {
+			canCache = false
+		}
+	}
+	return segcache.NewBytesHandle(data), canCache, backend, nil
 }
 
-func collectRemuxStreamChunks(
-	ra io.ReaderAt,
-	policy cmaf.CoalescePolicy,
-	allowSingleChunkOwnership bool,
-	streamFn remuxChunkStreamFunc,
-) ([]byte, error) {
-	var out []byte
-	err := streamFn(ra, policy, func(chunk []byte, totalEst int64) error {
-		if len(chunk) == 0 {
-			return nil
-		}
-		if allowSingleChunkOwnership && out == nil && (totalEst == 0 || totalEst == int64(len(chunk))) {
-			out = chunk
-			return nil
-		}
-		if out == nil && totalEst > 0 {
-			out = make([]byte, 0, int(totalEst))
-		}
-		out = append(out, chunk...)
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-// serveRemuxChunksStreaming is the unified progressive delivery core for both
-// CMAF fMP4 remux fragments and GBRA v1 raw-audio chunks. Segments that prove
-// smaller than admissionLimit are cached once completed cleanly; segments
-// exceeding admissionLimit bypass segcache without allocating a whole-segment
-// concatenation buffer or evicting warm entries.
-func (s *Service) serveRemuxChunksStreaming(
+// serveRemuxSegmentWithEngine coalesces concurrent cold misses on p.key,
+// remuxes via RustRemuxEngine straight into a zero-copy ArenaFile (falling back
+// to bytes when unavailable), populates segcache within admissionLimit, and
+// serves the response via sendfile(2).
+func (s *Service) serveRemuxSegmentWithEngine(
 	ctx context.Context,
 	w http.ResponseWriter,
 	r *http.Request,
 	p remuxStreamParams,
-	allowSingleChunkOwnership bool,
-	streamFn remuxChunkStreamFunc,
 ) error {
-	backend, beErr := s.resolveBackend(ctx, p.asset)
-	if beErr != nil {
-		return beErr
-	}
-	ra, policy, closeRA, openErr := s.openRemuxReaderAt(ctx, backend, p.asset, p.cached.index.Container)
-	if openErr != nil {
-		return openErr
-	}
-	defer closeRA()
-
-	// HEAD requests validate container offsets, MKV reorder depth, and per-box
-	// caps with zero payload reads or body writes.
-	if r != nil && r.Method == http.MethodHead {
-		if err := streamFn(ra, policy, nil); err != nil {
-			return err
-		}
-		setCMAFSegmentHeaders(w, "MISS", p.segIndex, p.segCount, p.relEndMS)
-		w.Header().Set("Content-Type", p.contentType)
-		w.Header().Set("Cache-Control", p.cacheControl)
-		w.WriteHeader(http.StatusOK)
-		return nil
-	}
-
-	flusher, _ := w.(http.Flusher)
-	headersWritten := false
-	shouldPutCache := s.segments != nil && p.admissionLimit > 0 && !p.knownExceeds
 	var (
-		cacheBuf           []byte
-		reservedCacheBytes int64
+		winnerHandle  *segcache.SegmentHandle
+		winnerBackend storage.Backend
 	)
-	defer func() {
-		s.mediaInFlight.release(reservedCacheBytes)
-	}()
-
-	streamErr := streamFn(ra, policy, func(chunk []byte, totalEst int64) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if len(chunk) == 0 {
-			return nil
-		}
-		if !headersWritten && shouldPutCache && totalEst > p.admissionLimit {
-			shouldPutCache = false
-		}
-		if shouldPutCache {
-			chunkLen := int64(len(chunk))
-			if chunkLen > p.admissionLimit-int64(len(cacheBuf)) || !s.mediaInFlight.tryReserve(chunkLen) {
-				s.mediaInFlight.release(reservedCacheBytes)
-				reservedCacheBytes = 0
-				shouldPutCache = false
-				cacheBuf = nil
-			} else {
-				reservedCacheBytes += chunkLen
-				if allowSingleChunkOwnership && cacheBuf == nil && (totalEst == 0 || totalEst == chunkLen) {
-					// A single-fragment segment is already a private, serialized
-					// buffer. Publish only after the whole stream succeeds.
-					cacheBuf = chunk
-				} else {
-					if cacheBuf == nil && totalEst > 0 && totalEst <= p.admissionLimit {
-						cacheBuf = make([]byte, 0, int(totalEst))
-					}
-					cacheBuf = append(cacheBuf, chunk...)
-				}
+	flightRes, err := s.remuxFlights.Do(ctx, p.key, func(flightCtx context.Context) (remuxFlightResult, error) {
+		if s.segments != nil {
+			if existing, hitErr := segcache.OpenSegment(flightCtx, s.segments, p.key); hitErr == nil {
+				_ = existing.Close()
+				return remuxFlightResult{cached: true, fromCache: true}, nil
 			}
 		}
-		if !headersWritten {
-			setCMAFSegmentHeaders(w, "MISS", p.segIndex, p.segCount, p.relEndMS)
-			w.Header().Set("Content-Type", p.contentType)
-			w.Header().Set("Cache-Control", p.cacheControl)
-			w.WriteHeader(http.StatusOK)
-			headersWritten = true
+		h, wasCached, be, rerr := s.remuxSegmentToHandle(flightCtx, p)
+		if rerr != nil {
+			return remuxFlightResult{}, rerr
 		}
-		if _, werr := w.Write(chunk); werr != nil {
-			return werr
-		}
-		if flusher != nil {
-			flusher.Flush()
-		}
-		return nil
+		winnerHandle = h
+		winnerBackend = be
+		return remuxFlightResult{cached: wasCached, fromCache: false}, nil
 	})
-	if streamErr != nil {
-		cacheBuf = nil
-		if !headersWritten {
-			return streamErr
+	if err != nil {
+		if winnerHandle != nil {
+			_ = winnerHandle.Close()
 		}
-		// Abort the HTTP response so proxies and players never observe a clean
-		// chunked EOF over a truncated or failed segment.
-		panic(http.ErrAbortHandler)
-	}
-	if !headersWritten {
-		return cmaf.ErrFallback{Reason: "segment_empty"}
-	}
-	if shouldPutCache && len(cacheBuf) > 0 {
-		_ = segcache.PutOwned(context.WithoutCancel(ctx), s.segments, p.key, cacheBuf)
+		return err
 	}
 
+	if winnerHandle != nil {
+		defer func() { _ = winnerHandle.Close() }()
+		s.prefetchNextRemuxSegment(ctx, r, winnerBackend, p.asset, p.cached, p.physicalIdx, p.segIndex, p.segCount, p.isSeekAlias)
+		setCMAFSegmentHeaders(w, "MISS", p.segIndex, p.segCount, p.relEndMS)
+		writeSegmentHandleResponse(w, r, p.contentType, p.cacheControl, winnerHandle)
+		return nil
+	}
+
+	// Coalesced waiter path: open the zero-copy handle just stored in segcache.
+	if flightRes.cached && s.segments != nil {
+		if handle, hitErr := segcache.OpenSegment(ctx, s.segments, p.key); hitErr == nil {
+			defer func() { _ = handle.Close() }()
+			setCMAFSegmentHeaders(w, "HIT", p.segIndex, p.segCount, p.relEndMS)
+			writeSegmentHandleResponse(w, r, p.contentType, p.cacheControl, handle)
+			return nil
+		}
+	}
+
+	// Uncacheable (oversized) segment or immediately evicted entry: run directly.
+	handle, _, backend, rerr := s.remuxSegmentToHandle(ctx, p)
+	if rerr != nil {
+		return rerr
+	}
+	defer func() { _ = handle.Close() }()
 	s.prefetchNextRemuxSegment(ctx, r, backend, p.asset, p.cached, p.physicalIdx, p.segIndex, p.segCount, p.isSeekAlias)
+	setCMAFSegmentHeaders(w, "MISS", p.segIndex, p.segCount, p.relEndMS)
+	writeSegmentHandleResponse(w, r, p.contentType, p.cacheControl, handle)
 	return nil
 }

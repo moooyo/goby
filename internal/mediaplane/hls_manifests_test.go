@@ -233,7 +233,7 @@ func TestNonDirectAssetRequestResolvesAssetMetaOnce(t *testing.T) {
 			Signer:       signer,
 			Assets:       resolver,
 			Segments:     segStore,
-			IndexBuilder: testGoMediaIndexBuilder{},
+			RemuxEngine: newTestRemuxEngine(),
 		})
 		if err != nil {
 			t.Fatalf("NewService: %v", err)
@@ -265,7 +265,7 @@ func TestNonDirectAssetRequestResolvesAssetMetaOnce(t *testing.T) {
 			Signer:       signer,
 			Assets:       resolver,
 			Segments:     segStore,
-			IndexBuilder: testGoMediaIndexBuilder{},
+			RemuxEngine: newTestRemuxEngine(),
 		})
 		if err != nil {
 			t.Fatalf("NewService: %v", err)

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 
@@ -12,10 +11,10 @@ import (
 	"github.com/moooyo/goby/internal/platform/segcache"
 )
 
-// ExtractEmbeddedSubtitle extracts an embedded text subtitle track directly from
-// an MKV asset's clusters in pure Go (backed by the MKV cluster LRU cache and
-// segcache.Store) without spawning FFmpeg. Returns ErrTrackNotFound when the
-// asset is not MKV or the requested stream is not an extractable text subtitle.
+// ExtractEmbeddedSubtitle extracts an embedded text subtitle track on the fly
+// via the canonical Rust remux engine (backed by segcache.Store and either
+// POSIX SCM_RIGHTS FD or loopback Range proxy). Returns ErrTrackNotFound when
+// the asset is not MKV or the requested stream is not an extractable text subtitle.
 func (s *Service) ExtractEmbeddedSubtitle(
 	ctx context.Context,
 	assetID int64,
@@ -66,42 +65,28 @@ func (s *Service) ExtractEmbeddedSubtitle(
 	}
 
 	compute := func(computeCtx context.Context) ([]byte, error) {
+		if s.remuxEngine == nil {
+			return nil, ErrTrackNotFound
+		}
 		backend, beErr := s.resolveBackend(computeCtx, asset)
 		if beErr != nil {
 			return nil, beErr
 		}
-		var ra io.ReaderAt
-		if !isLocalPOSIXBackend(backend) {
-			if bcra := s.newMKVReaderAt(computeCtx, backend, asset); bcra != nil {
-				defer func() { _ = bcra.Close() }()
-				ra = bcra
-			}
+		input, cleanup, openErr := s.openRemuxInput(computeCtx, backend, asset)
+		if openErr != nil {
+			return nil, openErr
 		}
-		if ra == nil {
-			rac, _, openErr := backend.OpenReaderAt(computeCtx, asset.RelPath)
-			if openErr != nil {
-				return nil, mapStorageError(openErr)
-			}
-			defer func() { _ = rac.Close() }()
-			ra = rac
-		}
-		cues, extractErr := cmaf.ExtractMKVTextSubtitles(ra, cached.index, subTrack.TrackNumber, 0, 0)
+		defer cleanup()
+
+		res, extractErr := s.remuxEngine.ExtractTextSubtitles(computeCtx, input, subTrack.ContainerTrackIndex, outFmt, 0, 0)
 		if extractErr != nil {
-			if errors.Is(extractErr, cmaf.ErrUnsupported) {
+			mapped := mapRemuxError(extractErr)
+			if errors.Is(mapped, cmaf.ErrUnsupported) {
 				return nil, ErrTrackNotFound
 			}
-			return nil, extractErr
+			return nil, mapped
 		}
-		switch outFmt {
-		case "vtt":
-			return cmaf.RenderWebVTT(cues, subTrack.CodecID), nil
-		case "ass", "ssa":
-			return cmaf.RenderASS(cues, subTrack.CodecPrivate, subTrack.CodecID), nil
-		case "srt":
-			return cmaf.RenderSRT(cues, subTrack.CodecID), nil
-		default:
-			return nil, fmt.Errorf("%w: unsupported subtitle format %q", ErrInvalidRequest, format)
-		}
+		return res.Data, nil
 	}
 
 	if s.segments != nil {
@@ -123,8 +108,8 @@ func (s *Service) ExtractEmbeddedSubtitle(
 }
 
 // ServeEmbeddedSubtitle serves an embedded MKV text subtitle track extracted on
-// the fly in pure Go whenever background subtitle extraction has not yet
-// populated a BlobStore blob key.
+// the fly via RustRemuxEngine whenever background subtitle extraction has not
+// yet populated a BlobStore blob key.
 func (s *Service) ServeEmbeddedSubtitle(
 	ctx context.Context,
 	w http.ResponseWriter,

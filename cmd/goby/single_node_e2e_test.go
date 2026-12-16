@@ -30,8 +30,6 @@ import (
 	"github.com/moooyo/goby/internal/core/metadata"
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/core/playstate"
-	"github.com/moooyo/goby/internal/kernel/cmaf"
-	"github.com/moooyo/goby/internal/kernel/cmaf/cmaftest"
 	"github.com/moooyo/goby/internal/kernel/idcodec"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/kernel/metacodec"
@@ -105,7 +103,7 @@ func TestZeroCompatNativeLoop(t *testing.T) {
 		IngestRepo:            catStore,
 		JobQueue:              jobs.NewPGQueue(pool),
 		AssetResolver:         catStore,
-		MediaIndexBuilder:     testGoMediaIndexBuilder{},
+		RemuxEngine:           newTestStubRemuxEngine(),
 		LibraryTargetResolver: catStore.LibraryTarget,
 		JobsConfig: jobs.RunnerConfig{
 			NodeID:           "node-native",
@@ -988,63 +986,10 @@ func hasTopLevelMP4Box(data []byte, boxType string) bool {
 }
 
 func buildSyntheticAVMP4() []byte {
-	videoSamples := make([][]byte, 8)
-	for i := range videoSamples {
-		nalType := byte(0x41)
-		if i == 0 || i == 4 {
-			nalType = 0x65 // IDR keyframe at 0s and 4s
-		}
-		nal := []byte{nalType, 0x88, 0x84, byte(i), 0xAA, 0xBB}
-		sample := make([]byte, 4+len(nal))
-		binary.BigEndian.PutUint32(sample[0:4], uint32(len(nal)))
-		copy(sample[4:], nal)
-		videoSamples[i] = sample
-	}
-
-	audioSamples := make([][]byte, 8)
-	for i := range audioSamples {
-		audioSamples[i] = []byte{0x21, 0x10, 0x04, 0x60, 0x8C, 0x1C, byte(i), 0x55}
-	}
-
-	data, built := cmaftest.BuildSyntheticMP4Fixture(cmaftest.SyntheticMP4Spec{
-		MovieTimescale: 1000,
-		MovieDuration:  8000,
-		Video: &cmaftest.SyntheticMP4TrackSpec{
-			ContainerTrackIndex: 0,
-			Config: cmaf.TrackConfig{
-				TrackID:       1,
-				Codec:         cmaf.CodecH264,
-				Timescale:     1000,
-				Width:         1280,
-				Height:        720,
-				Language:      "und",
-				CodecConfig:   makeSampleAVCC(),
-				NALLengthSize: 4,
-			},
-			Samples: videoSamples,
-			STTS:    []cmaftest.MP4STTSEntry{{Count: 8, Delta: 1000}},
-			STSS:    []uint32{1, 5},
-		},
-		Audios: []cmaftest.SyntheticMP4TrackSpec{
-			{
-				ContainerTrackIndex: 1,
-				Config: cmaf.TrackConfig{
-					TrackID:     2,
-					Codec:       cmaf.CodecAAC,
-					Timescale:   48000,
-					SampleRate:  48000,
-					Channels:    2,
-					SampleSize:  16,
-					Language:    "eng",
-					CodecConfig: []byte{0x11, 0x90},
-				},
-				Samples: audioSamples,
-				STTS:    []cmaftest.MP4STTSEntry{{Count: 8, Delta: 48000}},
-			},
-		},
-	})
-	cmaftest.RegisterFixture(data, built)
-	return data
+	return append([]byte{
+		0x00, 0x00, 0x00, 0x14, 'f', 't', 'y', 'p',
+		'i', 's', 'o', 'm', 0x00, 0x00, 0x00, 0x00, 'i', 's', 'o', 'm',
+	}, bytes.Repeat([]byte{0x42}, 128)...)
 }
 
 func makeSampleAVCC() []byte {

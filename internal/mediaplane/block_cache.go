@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/kernel/cache"
-	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
@@ -1154,9 +1153,8 @@ type BlockCachedReaderAt struct {
 }
 
 var (
-	_ io.ReaderAt       = (*BlockCachedReaderAt)(nil)
-	_ io.Closer         = (*BlockCachedReaderAt)(nil)
-	_ cmaf.SpanReaderAt = (*BlockCachedReaderAt)(nil)
+	_ io.ReaderAt = (*BlockCachedReaderAt)(nil)
+	_ io.Closer   = (*BlockCachedReaderAt)(nil)
 )
 
 func (r *BlockCachedReaderAt) fileSize() int64 {
@@ -1419,9 +1417,8 @@ func (r *BlockCachedReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	return int(copied), nil
 }
 
-// ReadSpan implements cmaf.SpanReaderAt, returning a zero-copy sub-slice when
-// [off, off+length) lies inside a single aligned page and assembling across
-// cached pages otherwise.
+// ReadSpan returns a zero-copy sub-slice when [off, off+length) lies inside a
+// single aligned page and assembles across cached pages otherwise.
 func (r *BlockCachedReaderAt) ReadSpan(off, length int64) ([]byte, error) {
 	if length <= 0 {
 		return nil, nil

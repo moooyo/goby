@@ -14,6 +14,7 @@ import (
 
 	"github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
+	"github.com/moooyo/goby/internal/kernel/cmaf/cmaftest"
 	"github.com/moooyo/goby/internal/kernel/hwspec"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
@@ -198,7 +199,7 @@ func buildSyntheticNodeCMAF(startBaseMS int64, fragCount int, fragDurMS int64) (
 		0x01, 0x64, 0x00, 0x1f, 0xff, 0xe1, 0x00, 0x04, 0x67, 0x64, 0x00, 0x1f,
 		0x01, 0x00, 0x04, 0x68, 0xee, 0x3c, 0x80,
 	}
-	initBytes, err := cmaf.BuildInitSegment([]cmaf.TrackConfig{
+	initBytes, err := cmaftest.BuildInitSegment([]cmaf.TrackConfig{
 		{
 			TrackID:     1,
 			Codec:       cmaf.CodecH264,
@@ -214,7 +215,7 @@ func buildSyntheticNodeCMAF(startBaseMS int64, fragCount int, fragDurMS int64) (
 	frags := make([][]byte, 0, fragCount)
 	for i := 0; i < fragCount; i++ {
 		fragStartMS := startBaseMS + int64(i)*fragDurMS
-		seg, err := cmaf.BuildMediaSegment(uint32(i+1), []cmaf.SegmentTrack{
+		seg, err := cmaftest.BuildMediaSegment(uint32(i+1), []cmaf.SegmentTrack{
 			{
 				TrackID:             1,
 				Codec:               cmaf.CodecH264,

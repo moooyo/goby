@@ -227,14 +227,6 @@ func (s *Service) authorizeTranscodeProfile(claims ticket.Claims, profile string
 	return nil
 }
 
-// ErrIndexBuilderUnavailable is returned by a MediaIndexBuilder when on-demand
-// container indexing is unavailable.
-var ErrIndexBuilderUnavailable = media.ErrIndexBuilderUnavailable
-
-// MediaIndexBuilder constructs an in-memory CMAF container index on demand
-// (implemented in production by media.PureGoMediaIndexBuilder).
-type MediaIndexBuilder = media.MediaIndexBuilder
-
 // Config configures a protocol-neutral mediaplane Service.
 type Config struct {
 	Diagnostics                     *playback.DecisionLog
@@ -250,6 +242,7 @@ type Config struct {
 	DerivedBlobs                    blob.Store     // rebuildable local derivative blobs (extracted subtitles, fonts, PGS, trickplay.bif)
 	SharedFonts                     *SharedFontLibrary // optional read-only operator font directory (GOBY_FONT_DIR)
 	Transcoder                      TranscodeProvider
+	RemuxEngine                     RemuxEngine
 	IndexCacheMaxItems              int
 	IndexCacheMaxBytes              int64
 	BlockCacheBlockSize             int64 // max aligned read-ahead extent size (default 2 MiB, max 8 MiB)
@@ -258,7 +251,6 @@ type Config struct {
 	BlockCacheMaxForegroundRequests int   // max concurrent foreground origin storage requests (default 16)
 	MediaInFlightMaxBytes           int64 // max concurrent in-flight remux/assembly media bytes (default 64 MiB)
 	GridDurationMS                  int64
-	IndexBuilder                    MediaIndexBuilder
 	Now                             func() time.Time
 }
 
@@ -282,6 +274,8 @@ type Service struct {
 	derivedBlobs        blob.Store
 	sharedFonts         *SharedFontLibrary
 	transcoder          TranscodeProvider
+	remuxEngine         RemuxEngine
+	remuxFlights        *singleflight.Group[segcache.SegmentKey, remuxFlightResult]
 	gridMS              int64
 	now                 func() time.Time
 	indexCache          *mediaIndexCache
@@ -298,7 +292,6 @@ type Service struct {
 	imaging             *imageService
 	fonts               *fontService
 	pgs                 *pgsStreamService
-	indexBuilder        MediaIndexBuilder
 }
 
 // NewService constructs a Service with bounded index caching, isolated image L2
@@ -360,9 +353,11 @@ func NewService(cfg Config) (*Service, error) {
 		derivedBlobs:        cfg.DerivedBlobs,
 		sharedFonts:         cfg.SharedFonts,
 		transcoder:          cfg.Transcoder,
+		remuxEngine:         cfg.RemuxEngine,
+		remuxFlights:        singleflight.New[segcache.SegmentKey, remuxFlightResult](defaultIndexLoadTimeout),
 		gridMS:              gridMS,
 		now:                 nowFn,
-		indexCache: newMediaIndexCache(cfg.IndexCacheMaxItems, cfg.IndexCacheMaxBytes),
+		indexCache:          newMediaIndexCache(cfg.IndexCacheMaxItems, cfg.IndexCacheMaxBytes),
 		blockCacheOpts: BlockCacheOptions{
 			BlockSize:             cfg.BlockCacheBlockSize,
 			MaxBytes:              cfg.BlockCacheMaxBytes,
@@ -370,20 +365,18 @@ func NewService(cfg Config) (*Service, error) {
 			MaxForegroundRequests: cfg.BlockCacheMaxForegroundRequests,
 		},
 		mediaInFlight: newMediaMemoryBudget(cfg.MediaInFlightMaxBytes),
-		imaging:        newImageService(defaultImageCacheEntries),
-		fonts:          newFontService(),
+		imaging:       newImageService(defaultImageCacheEntries),
+		fonts:         newFontService(),
 		pgs:           newPGSStreamService(),
-		indexBuilder:  cfg.IndexBuilder,
 	}, nil
 }
 
-// SetMediaIndexBuilder attaches the on-demand container index builder used on
-// in-memory index cache misses.
-func (s *Service) SetMediaIndexBuilder(b MediaIndexBuilder) {
+// SetRemuxEngine attaches the Tier-1 remux/indexing engine (RustRemuxEngine in production).
+func (s *Service) SetRemuxEngine(e RemuxEngine) {
 	if s == nil {
 		return
 	}
-	s.indexBuilder = b
+	s.remuxEngine = e
 }
 
 // ensureBlockCache lazily constructs the Service's BlockReadAheadCache on first
@@ -455,14 +448,6 @@ func (s *Service) Close() error {
 		return rpErr
 	}
 	return errors.Join(rpErr, bc.Close())
-}
-
-func (s *Service) newMKVReaderAt(ctx context.Context, backend storage.Backend, asset AssetMeta) *BlockCachedReaderAt {
-	bc := s.ensureBlockCache()
-	if bc == nil {
-		return nil
-	}
-	return bc.WrapReaderAt(ctx, asset.AssetID, asset.MediaRevision, asset.FileSize, backend, asset.RelPath)
 }
 
 // LookupTranscodeSpec statelessly reconstructs the structured TranscodeSpec

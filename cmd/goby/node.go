@@ -70,7 +70,7 @@ type Dependencies struct {
 	Prober                ingest.Prober
 	LibraryTargetResolver media.LibraryTargetResolver
 	ExternalSubtitleStore media.ExternalSubtitleStore
-	MediaIndexBuilder     media.MediaIndexBuilder
+	RemuxEngine           mediaplane.RemuxEngine
 	LibraryAdmin          adminapi.LibraryAdmin
 	SetupLock             adminapi.SetupLock
 
@@ -423,11 +423,11 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 			return out.SubtitleFaces(), out.Valid, nil
 		})
 	}
-	interactiveIndexBuilder := deps.MediaIndexBuilder
-	if interactiveIndexBuilder == nil {
-		interactiveIndexBuilder = media.NewPureGoMediaIndexBuilder()
+	remuxEngine := deps.RemuxEngine
+	if remuxEngine == nil && helperRT.CPUPool != nil {
+		remuxEngine = media.NewRustRemuxEngine(helperRT.CPUPool)
 	}
-	mediaPlaneSvc.SetMediaIndexBuilder(interactiveIndexBuilder)
+	mediaPlaneSvc.SetRemuxEngine(remuxEngine)
 
 	// 4. Jobs Runner & Ingest Scanner
 	jobQueue := deps.JobQueue

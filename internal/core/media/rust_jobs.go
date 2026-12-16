@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/kernel/bif"
-	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
 	"github.com/moooyo/goby/internal/kernel/probe"
@@ -606,62 +605,6 @@ func RunAnalyzeVideo(
 		}
 	}
 	return rawBIF, out, nil
-}
-
-// PureGoMediaIndexBuilder implements MediaIndexBuilder and DirectMediaIndexBuilder
-// using pure-Go on-demand MP4 moov / MKV Cues indexing with zero subprocess IPC.
-type PureGoMediaIndexBuilder struct{}
-
-var _ MediaIndexBuilder = PureGoMediaIndexBuilder{}
-
-// NewPureGoMediaIndexBuilder returns the pure-Go MediaIndexBuilder.
-func NewPureGoMediaIndexBuilder() MediaIndexBuilder {
-	return PureGoMediaIndexBuilder{}
-}
-
-// BuildDirectMediaIndex parses an MP4/MOV or MKV/WebM container directly into an
-// in-memory *cmaf.MultiAudioIndex and *cmaf.PrebuiltInits without binary encoding.
-func (PureGoMediaIndexBuilder) BuildDirectMediaIndex(
-	ctx context.Context,
-	backend storage.Backend,
-	relPath string,
-	videoIdx int,
-	audioIdxs []int,
-) (*cmaf.MultiAudioIndex, *cmaf.PrebuiltInits, error) {
-	return BuildDirectMediaIndexPureGo(ctx, backend, relPath, videoIdx, audioIdxs)
-}
-
-// BuildDirectMediaIndexPureGo parses an MP4/MOV or MKV/WebM container directly
-// from backend in pure Go and returns the ready-to-use MultiAudioIndex and
-// PrebuiltInits with zero binary marshal/unmarshal overhead.
-func BuildDirectMediaIndexPureGo(
-	ctx context.Context,
-	backend storage.Backend,
-	relPath string,
-	videoIdx int,
-	audioIdxs []int,
-) (*cmaf.MultiAudioIndex, *cmaf.PrebuiltInits, error) {
-	if backend == nil {
-		return nil, nil, cmaf.ErrFallback{Reason: "storage_backend_unavailable"}
-	}
-	ra, size, err := backend.OpenReaderAt(ctx, relPath)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer func() { _ = ra.Close() }()
-
-	idx, prebuilt, err := cmaf.BuildMultiAudioIndex(ra, size, videoIdx, audioIdxs)
-	if err != nil {
-		// If explicit audio indices failed, retry with video-only / auto-detected tracks.
-		if len(audioIdxs) > 0 {
-			var fb cmaf.ErrFallback
-			if errors.As(err, &fb) && fb.Reason == "audio_track_not_found" {
-				return cmaf.BuildMultiAudioIndex(ra, size, videoIdx, nil)
-			}
-		}
-		return nil, nil, err
-	}
-	return idx, prebuilt, nil
 }
 
 // ResizeImage dispatches an image resize/transcode job to the resident Rust

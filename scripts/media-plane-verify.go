@@ -16,7 +16,6 @@ import (
 	"strings"
 
 	"github.com/moooyo/goby/internal/kernel/bif"
-	"github.com/moooyo/goby/internal/kernel/cmaf"
 )
 
 func blob(root, key string) []byte {
@@ -52,15 +51,8 @@ func main() {
 		if err != nil || size <= 0 || (kind == "sparse" && size <= 32<<30) {
 			log.Fatal("wrong fixture size")
 		}
-		idx, _, err := cmaf.UnmarshalMultiAudioIndex(blob(root, row[2]), size)
-		if err != nil || idx.VideoTrack == nil || len(idx.AudioTracks) == 0 || len(idx.Segments(4000)) == 0 {
-			log.Fatalf("invalid fixture index: %v", err)
-		}
-		if kind == "feature" {
-			if idx.DurationMS < 7199000 || size < 1<<31 {
-				log.Fatal("short feature or missing 64-bit addressing")
-			}
-			fmt.Printf("duration_ms=%d segments=%d\n", idx.DurationMS, len(idx.Segments(4000)))
+		if kind == "feature" && size < 1<<31 {
+			log.Fatal("missing 64-bit addressing")
 		}
 		if kind != "rich" {
 			continue

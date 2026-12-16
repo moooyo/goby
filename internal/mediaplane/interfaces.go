@@ -39,13 +39,43 @@ var (
 // Canonical pure media asset metadata types aliased from internal/core/media so
 // core packages never depend on internal/mediaplane.
 type (
-	AssetMeta      = media.AssetMeta
-	AttachmentMeta = media.AttachmentMeta
-	VideoTrackMeta = media.VideoTrackMeta
-	TrackMeta      = media.TrackMeta
-	SubtitleMeta   = media.SubtitleMeta
-	AssetResolver  = media.AssetResolver
+	AssetMeta              = media.AssetMeta
+	AttachmentMeta         = media.AttachmentMeta
+	VideoTrackMeta         = media.VideoTrackMeta
+	TrackMeta              = media.TrackMeta
+	SubtitleMeta           = media.SubtitleMeta
+	AssetResolver          = media.AssetResolver
+	RemuxInput             = media.RustRemuxInput
+	RemuxIndex             = media.RemuxIndex
+	RemuxVideoTrack        = media.RemuxVideoTrack
+	RemuxAudioTrack        = media.RemuxAudioTrack
+	RemuxSubtitleTrack     = media.RemuxSubtitleTrack
+	RemuxColorInfo         = media.RemuxColorInfo
+	RemuxKeyframe          = media.RemuxKeyframe
+	RemuxSegmentEntry      = media.RemuxSegmentEntry
+	RemuxSegmentRequest    = media.RemuxSegmentRequest
+	RemuxSegmentResult     = media.RemuxSegmentResult
+	RemuxRawAudioRequest   = media.RemuxRawAudioRequest
+	RemuxRawAudioResult    = media.RemuxRawAudioResult
+	ExtractTextSubsResult  = media.ExtractTextSubsResult
+	ExtractPGSWindowResult = media.ExtractPGSWindowResult
 )
+
+// RemuxEngine executes Tier-1 CMAF container indexing, init/segment remuxing,
+// GBRA raw-audio packing, and embedded text/PGS subtitle extraction.
+// Implemented in production by *media.RustRemuxEngine (goby-cpu-worker).
+type RemuxEngine interface {
+	BuildIndex(ctx context.Context, input RemuxInput, gridMS int64, videoIdx int, audioIdxs []int) (*RemuxIndex, error)
+	BuildInit(ctx context.Context, input RemuxInput, streamIdx int) ([]byte, error)
+	RemuxSegment(ctx context.Context, input RemuxInput, req RemuxSegmentRequest) ([]byte, RemuxSegmentResult, error)
+	RemuxSegmentToArena(ctx context.Context, input RemuxInput, req RemuxSegmentRequest, arena *segcache.ArenaFile) (RemuxSegmentResult, error)
+	RemuxRawAudio(ctx context.Context, input RemuxInput, req RemuxRawAudioRequest) ([]byte, RemuxRawAudioResult, error)
+	RemuxRawAudioToArena(ctx context.Context, input RemuxInput, req RemuxRawAudioRequest, arena *segcache.ArenaFile) (RemuxRawAudioResult, error)
+	ExtractTextSubtitles(ctx context.Context, input RemuxInput, streamIdx int, format string, startMS, endMS int64) (ExtractTextSubsResult, error)
+	ExtractPGSWindow(ctx context.Context, input RemuxInput, streamIdx int, startMS, endMS int64) (ExtractPGSWindowResult, error)
+}
+
+var _ RemuxEngine = (*media.RustRemuxEngine)(nil)
 
 // TranscodeSpec holds structured playback planner encoding targets decoded
 // directly from a stateless canonical ProfileHash token, preserving exact

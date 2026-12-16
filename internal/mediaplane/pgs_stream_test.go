@@ -13,8 +13,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/moooyo/goby/internal/kernel/cmaf"
-	"github.com/moooyo/goby/internal/kernel/cmaf/cmaftest"
 	"github.com/moooyo/goby/internal/kernel/subtitle"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/blob"
@@ -285,12 +283,30 @@ func TestPGSPrecomputedSidecarAndByteRangeRead(t *testing.T) {
 }
 
 func TestServeLiveMKVPGSManifestAndWindowsWithoutBlob(t *testing.T) {
-	mkvBytes, builtIdx := buildSyntheticLivePGSMKVForService(t)
+	mkvBytes := makeStubMediaBytes("STUB-PGS-MKV-", 4096)
 	memBackend, err := storage.NewMemoryBackendFromMap(map[string][]byte{
 		"BluRay/Movie.mkv": mkvBytes,
 	})
 	if err != nil {
 		t.Fatalf("NewMemoryBackendFromMap: %v", err)
+	}
+
+	pgsFixture := &stubRemuxFixture{
+		Index: &RemuxIndex{
+			Container:        "mkv",
+			DurationMS:       180_000,
+			GridMS:           4000,
+			VideoStreamIndex: 0,
+			SubtitleTracks: []RemuxSubtitleTrack{
+				{StreamIndex: 1, Codec: "hdmv_pgs_subtitle", IsText: false, Language: "eng"},
+			},
+		},
+		PGSWindows: map[int]map[int64][]byte{
+			1: {
+				0:      buildPGSTestDS(5_000, 0x80, 1),
+				60_000: buildPGSTestDS(65_000, 0x80, 1),
+			},
+		},
 	}
 
 	blobs := blob.NewMemoryStore()
@@ -320,11 +336,12 @@ func TestServeLiveMKVPGSManifestAndWindowsWithoutBlob(t *testing.T) {
 		Signer:       signer,
 		Assets:       &mapAssetResolver{assets: map[int64]AssetMeta{88: asset}, backend: memBackend},
 		DerivedBlobs: blobs,
-		IndexBuilder: &staticIndexBuilder{blobs: map[string]*cmaftest.BuiltIndex{"BluRay/Movie.mkv": builtIdx}},
+		RemuxEngine:  newFixedStubRemuxEngine(pgsFixture),
 	})
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
 	}
+	defer func() { _ = svc.Close() }()
 
 	tok, _, err := signer.Sign(ticket.Claims{
 		UserID:        1,
@@ -392,137 +409,4 @@ func TestServeLiveMKVPGSManifestAndWindowsWithoutBlob(t *testing.T) {
 	if rec404.Code != http.StatusNotFound {
 		t.Fatalf("out-of-range window 3 status=%d, want 404", rec404.Code)
 	}
-}
-
-func buildSyntheticLivePGSMKVForService(t *testing.T) ([]byte, *cmaftest.BuiltIndex) {
-	t.Helper()
-	ebmlVINT := func(v uint64) []byte {
-		switch {
-		case v < 0x7F:
-			return []byte{byte(0x80 | v)}
-		case v < 0x3FFF:
-			return []byte{byte(0x40 | (v >> 8)), byte(v)}
-		default:
-			return []byte{byte(0x20 | (v >> 16)), byte(v >> 8), byte(v)}
-		}
-	}
-	ebmlID := func(id uint32) []byte {
-		switch {
-		case id <= 0xFF:
-			return []byte{byte(id)}
-		case id <= 0xFFFF:
-			return []byte{byte(id >> 8), byte(id)}
-		case id <= 0xFFFFFF:
-			return []byte{byte(id >> 16), byte(id >> 8), byte(id)}
-		default:
-			return []byte{byte(id >> 24), byte(id >> 16), byte(id >> 8), byte(id)}
-		}
-	}
-	ebmlElem := func(id uint32, body []byte) []byte {
-		var b bytes.Buffer
-		b.Write(ebmlID(id))
-		b.Write(ebmlVINT(uint64(len(body))))
-		b.Write(body)
-		return b.Bytes()
-	}
-	ebmlUint := func(id uint32, v uint64) []byte {
-		var tmp [8]byte
-		binary.BigEndian.PutUint64(tmp[:], v)
-		start := 7
-		for start > 0 && tmp[start-1] != 0 {
-			start--
-		}
-		for i := 0; i < 8; i++ {
-			if tmp[i] != 0 {
-				start = i
-				break
-			}
-		}
-		return ebmlElem(id, tmp[start:])
-	}
-	simpleBlock := func(trackNum uint64, relTS int16, payload []byte) []byte {
-		var b bytes.Buffer
-		b.Write(ebmlVINT(trackNum))
-		var hdr [3]byte
-		binary.BigEndian.PutUint16(hdr[0:2], uint16(relTS))
-		hdr[2] = 0x80
-		b.Write(hdr[:])
-		b.Write(payload)
-		return ebmlElem(0xA3, b.Bytes())
-	}
-	pgsPCS := func(state, objs byte) []byte {
-		p := make([]byte, 14)
-		p[0] = 0x16
-		binary.BigEndian.PutUint16(p[1:3], 11)
-		binary.BigEndian.PutUint16(p[3:5], 1920)
-		binary.BigEndian.PutUint16(p[5:7], 1080)
-		p[10] = state
-		p[13] = objs
-		return append(p, 0x80, 0x00, 0x00)
-	}
-
-	info := ebmlElem(0x1549A966, ebmlUint(0x2AD7B1, 1_000_000))
-	vTrack := ebmlElem(0xAE, bytes.Join([][]byte{ebmlUint(0xD7, 1), ebmlUint(0x83, 1), ebmlElem(0x86, []byte("V_MPEG4/ISO/AVC"))}, nil))
-	sTrack := ebmlElem(0xAE, bytes.Join([][]byte{ebmlUint(0xD7, 3), ebmlUint(0x83, 17), ebmlElem(0x86, []byte("S_HDMV/PGS"))}, nil))
-	tracks := ebmlElem(0x1654AE6B, append(vTrack, sTrack...))
-
-	ebmlHdr := ebmlElem(0x1A45DFA3, ebmlElem(0x4282, []byte("matroska")))
-	segUnk := []byte{0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}
-	rawHeader := bytes.Join([][]byte{ebmlHdr, segUnk, info, tracks}, nil)
-
-	c0 := ebmlElem(0x1F43B675, bytes.Join([][]byte{
-		ebmlUint(0xE7, 0),
-		simpleBlock(1, 0, []byte{0x00, 0x00, 0x00, 0x01, 0x65}),
-		simpleBlock(3, 5000, pgsPCS(0x80, 1)),
-		simpleBlock(3, 10000, pgsPCS(0x80, 0)),
-	}, nil))
-	c1 := ebmlElem(0x1F43B675, bytes.Join([][]byte{
-		ebmlUint(0xE7, 120_000),
-		simpleBlock(1, 0, []byte{0x00, 0x00, 0x00, 0x01, 0x65}),
-	}, nil))
-
-	var fileBuf bytes.Buffer
-	fileBuf.Write(rawHeader)
-	segDataOff := int64(len(ebmlHdr) + len(segUnk))
-	off0 := int64(fileBuf.Len())
-	fileBuf.Write(c0)
-	off1 := int64(fileBuf.Len())
-	fileBuf.Write(c1)
-	segEnd := int64(fileBuf.Len())
-
-	cues := []cmaftest.MKVCueEntry{
-		{CueTime: 0, TimeMS: 0, ClusterOffset: off0},
-		{CueTime: 120_000, TimeMS: 120_000, ClusterOffset: off1},
-	}
-	vCfg := cmaf.TrackConfig{
-		TrackID:       1,
-		Codec:         cmaf.CodecH264,
-		Timescale:     1000,
-		Duration:      180_000,
-		Language:      "und",
-		Width:         1920,
-		Height:        1080,
-		CodecConfig:   []byte{0x01, 0x64, 0x00, 0x28, 0xFF, 0xE1, 0x00, 0x04, 0x67, 0x64, 0x00, 0x28, 0x01, 0x00, 0x02, 0x68, 0xEE},
-		NALLengthSize: 4,
-	}
-	built := &cmaftest.BuiltIndex{
-		Container:     "mkv",
-		DurationMS:    180_000,
-		VideoTrack:    &vCfg,
-		VideoTrackIdx: 0,
-		SubtitleTracks: []cmaf.SubtitleTrack{
-			{ContainerTrackIndex: 1, TrackNumber: 3, CodecID: "S_HDMV/PGS"},
-		},
-		Keyframes: cmaftest.BuildMKVKeyframes(1000, 1_000_000, cues),
-		MKV: &cmaftest.MKVIndexData{
-			FileSize:       segEnd,
-			SegDataOffset:  segDataOff,
-			SegEndOffset:   segEnd,
-			TimestampScale: 1_000_000,
-			Video:          &cmaftest.MKVTrackInfo{TrackNumber: 1},
-			RawHeader:      cmaftest.BuildMKVRawHeader(ebmlHdr, info, tracks),
-			Cues:           cues,
-		},
-	}
-	return fileBuf.Bytes(), built
 }

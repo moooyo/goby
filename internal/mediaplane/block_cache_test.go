@@ -14,8 +14,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/moooyo/goby/internal/kernel/cmaf"
-	"github.com/moooyo/goby/internal/kernel/cmaf/cmaftest"
 	"github.com/moooyo/goby/internal/platform/segcache"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
@@ -340,7 +338,7 @@ func TestBlockReadAheadCache_MP4CrossTrackVideoAudioSharing(t *testing.T) {
 	svc, err := NewService(Config{
 		Signer:              newTestSigner(t),
 		Segments:            segStore,
-		IndexBuilder:        testGoMediaIndexBuilder{},
+		RemuxEngine:         newTestRemuxEngine(),
 		BlockCacheBlockSize: 2 << 20, // 2 MiB aligned blocks (covers entire synthetic MP4 in 1 block)
 		BlockCacheMaxBytes:  16 << 20,
 		Assets: &mapAssetResolver{
@@ -378,9 +376,8 @@ func TestBlockReadAheadCache_MP4CrossTrackVideoAudioSharing(t *testing.T) {
 		t.Fatalf("getOrLoadIndex: %v", err)
 	}
 
-	callsBeforeRemux := cb.rangeCalls.Load()
-
-	// 1. Serve video seg 0 -> loads aligned block 0 once.
+	// BuildIndex already fetched aligned 2 MiB block 0 once through BlockReadAheadCache.
+	// Both video seg 0 and audio seg 0 MUST reuse that exact cached block (total = 1 OpenRange call).
 	recV := httptest.NewRecorder()
 	reqV := httptest.NewRequest(http.MethodGet, "/media/v1/assets/7001/cmaf/remux/video/0.m4s", nil)
 	if err := svc.ServeRemuxSegment(ctx, recV, reqV, 7001, "video", 0); err != nil {
@@ -389,12 +386,11 @@ func TestBlockReadAheadCache_MP4CrossTrackVideoAudioSharing(t *testing.T) {
 	if recV.Code != http.StatusOK || recV.Body.Len() == 0 {
 		t.Fatalf("video seg 0 status=%d len=%d", recV.Code, recV.Body.Len())
 	}
-	callsAfterVideo := cb.rangeCalls.Load() - callsBeforeRemux
-	if callsAfterVideo != 1 {
-		t.Fatalf("video seg 0 OpenRange calls = %d, want 1", callsAfterVideo)
+	if callsAfterVideo := cb.rangeCalls.Load(); callsAfterVideo != 1 {
+		t.Fatalf("total OpenRange calls after index + video seg 0 = %d, want 1", callsAfterVideo)
 	}
 
-	// 2. Serve audio seg 0 -> MUST share the exact same cached mdat block (0 extra OpenRange calls!).
+	// 2. Serve audio seg 0 -> MUST share the exact same cached block (0 extra OpenRange calls!).
 	recA := httptest.NewRecorder()
 	reqA := httptest.NewRequest(http.MethodGet, "/media/v1/assets/7001/cmaf/remux/audio-1/0.m4s", nil)
 	if err := svc.ServeRemuxSegment(ctx, recA, reqA, 7001, "audio-1", 0); err != nil {
@@ -403,8 +399,7 @@ func TestBlockReadAheadCache_MP4CrossTrackVideoAudioSharing(t *testing.T) {
 	if recA.Code != http.StatusOK || recA.Body.Len() == 0 {
 		t.Fatalf("audio seg 0 status=%d len=%d", recA.Code, recA.Body.Len())
 	}
-	callsAfterAudio := cb.rangeCalls.Load() - callsBeforeRemux
-	if callsAfterAudio != 1 {
+	if callsAfterAudio := cb.rangeCalls.Load(); callsAfterAudio != 1 {
 		t.Fatalf("expected audio seg 0 to share video block with 0 extra OpenRange calls, got total %d", callsAfterAudio)
 	}
 }
@@ -485,48 +480,19 @@ func TestServeDirect_NonSeekableBackendCoalescesIntoAlignedBlocks(t *testing.T) 
 	}
 }
 
-func TestCoalescePolicy_RemoteVsDefault(t *testing.T) {
+func TestSegmentByteRangeLookup(t *testing.T) {
 	t.Parallel()
 
-	mp4Bytes := buildMultiGOPSyntheticAVMP4(2, 4, 2048, 512)
-	idx := mustBuildTestMP4Index(t, mp4Bytes)
+	mp4Bytes, fix := buildStandardMP4StubFixture("byte-range", 2, 2048, 512)
+	idx := fix.Index.ToMultiAudioIndex(int64(len(mp4Bytes)))
 	segs := idx.Segments(4000)
 	if len(segs) == 0 {
 		t.Fatal("expected >= 1 segment")
 	}
-
-	// Verify BuildVideoMediaSegmentWithPolicy produces byte-identical fMP4 to BuildVideoMediaSegment.
-	r := bytes.NewReader(mp4Bytes)
-	defBytes, err := idx.BuildVideoMediaSegment(r, 1, segs[0])
-	if err != nil {
-		t.Fatalf("BuildVideoMediaSegment: %v", err)
-	}
-	remBytes, err := idx.BuildVideoMediaSegmentWithPolicy(r, 1, segs[0], cmaf.RemoteCoalescePolicy())
-	if err != nil {
-		t.Fatalf("BuildVideoMediaSegmentWithPolicy: %v", err)
-	}
-	if !bytes.Equal(defBytes, remBytes) {
-		t.Fatalf("RemoteCoalescePolicy segment bytes differ from default")
-	}
-
 	off, length, ok := idx.SegmentByteRange(segs[0])
 	if !ok || off < 0 || length <= 0 || off+length > int64(len(mp4Bytes)) {
 		t.Fatalf("SegmentByteRange = (%d, %d, %v) invalid for len=%d", off, length, ok, len(mp4Bytes))
 	}
-}
-
-func mustBuildTestMP4Index(t *testing.T, mp4Bytes []byte) *cmaf.MultiAudioIndex {
-	t.Helper()
-	mem, err := storage.NewMemoryBackendFromMap(map[string][]byte{"t.mp4": mp4Bytes})
-	if err != nil {
-		t.Fatalf("NewMemoryBackendFromMap: %v", err)
-	}
-	defer func() { _ = mem.Close() }()
-	idx, _, err := (testGoMediaIndexBuilder{}).BuildDirectMediaIndex(context.Background(), mem, "t.mp4", 0, []int{1})
-	if err != nil {
-		t.Fatalf("BuildDirectMediaIndex: %v", err)
-	}
-	return idx
 }
 
 func TestBlockReadAheadCache_LargeOffsetContinuousSeekStress(t *testing.T) {
@@ -1090,45 +1056,32 @@ func TestBlockReadAheadCache_ReadSpanCancelAndOverflowGuards(t *testing.T) {
 	cache.PrefetchRange(context.Background(), 802, 1, 0, backend, "x.mkv", int64(40<<30)+123, math.MaxInt64)
 }
 
-func TestRemuxLargeOffsetCO64InterleavedMP4AndDemuxPipeCancel(t *testing.T) {
+func TestRemuxLargeOffsetCO64InterleavedMP4AndRangeProxyCancel(t *testing.T) {
 	t.Parallel()
 
-	// Build a virtual MP4 whose mdat samples live above a 40 GiB 64-bit CO64
-	// offset, with 200 KiB video frames interleaved with 512 B audio frames.
+	// Build a virtual >40 GiB MP4 where video and audio reads at >40 GiB offsets
+	// share the exact same aligned 2 MiB blocks inside BlockReadAheadCache via
+	// loopbackRangeProxy.
 	const (
 		baseOff    = int64(40<<30) + 4096
 		numFrames  = 16
 		videoSize  = 200 << 10
 		audioSize  = 512
-		timescale  = uint32(90_000)
-		audioRate  = uint32(48_000)
-		frameDur90 = uint32(3_750) // 24 fps
-		audioDur48 = uint32(2_000)
+		totalDurMS = int64(4_000)
 	)
 	var (
-		vSizes     = make([]uint32, numFrames)
-		aSizes     = make([]uint32, numFrames)
-		vCO64      = make([]uint64, numFrames)
-		aCO64      = make([]uint64, numFrames)
-		vOffsets   = make([]int64, numFrames)
-		aOffsets   = make([]int64, numFrames)
-		curOff     = baseOff
-		totalDurMS = int64(numFrames) * 1000 / 24
+		vOffsets = make([]int64, numFrames)
+		aOffsets = make([]int64, numFrames)
+		curOff   = baseOff
 	)
 	for i := range numFrames {
 		vOffsets[i] = curOff
-		vCO64[i] = uint64(curOff)
-		vSizes[i] = videoSize
 		curOff += videoSize
-
 		aOffsets[i] = curOff
-		aCO64[i] = uint64(curOff)
-		aSizes[i] = audioSize
 		curOff += audioSize
 	}
 	fileSize := curOff
 
-	// Procedural ReaderAt synthesizing distinct deterministic video & audio samples at > 40 GiB offsets.
 	synth := newSyntheticLargeFileBackend(fileSize)
 	sampleRA := &largeOffsetAVReaderAt{
 		fileSize: fileSize,
@@ -1144,64 +1097,38 @@ func TestRemuxLargeOffsetCO64InterleavedMP4AndDemuxPipeCancel(t *testing.T) {
 		},
 	}
 
-	built := &cmaftest.BuiltIndex{
-		Container:     "mp4",
-		DurationMS:    totalDurMS,
-		VideoTrackIdx: 0,
-		VideoTrack: &cmaf.TrackConfig{
-			TrackID:       1,
-			Codec:         cmaf.CodecH264,
-			Timescale:     timescale,
-			Duration:      uint64(numFrames) * uint64(frameDur90),
-			Width:         3840,
-			Height:        2160,
-			CodecConfig:   []byte{0x01, 0x64, 0x00, 0x33, 0xFF, 0xE1, 0x00, 0x04, 0x67, 0x64, 0x00, 0x33, 0x01, 0x00, 0x02, 0x68, 0xEE},
-			NALLengthSize: 4,
-		},
-		AudioTracks: []cmaf.MultiAudioTrack{
-			{
-				ContainerTrackIndex: 1,
-				TrackNumber:         2,
-				CMAFMuxable:         true,
-				Config: cmaf.TrackConfig{
-					TrackID:     2,
-					Codec:       cmaf.CodecAAC,
-					Timescale:   audioRate,
-					Duration:    uint64(numFrames) * uint64(audioDur48),
-					SampleRate:  audioRate,
-					Channels:    2,
-					SampleSize:  16,
-					Language:    "eng",
-					CodecConfig: []byte{0x11, 0x90},
-				},
+	fix := &stubRemuxFixture{
+		Index: &RemuxIndex{
+			Container:        "mp4",
+			DurationMS:       totalDurMS,
+			GridMS:           4000,
+			VideoStreamIndex: 0,
+			VideoTrack: &RemuxVideoTrack{
+				StreamIndex: 0,
+				Codec:       "h264",
+				CMAFMuxable: true,
+				Timescale:   90_000,
+				Width:       3840,
+				Height:      2160,
+				CodecConfig: []byte{0x01, 0x64, 0x00, 0x33, 0xFF, 0xE1, 0x00, 0x04, 0x67, 0x64, 0x00, 0x33, 0x01, 0x00, 0x02, 0x68, 0xEE},
+			},
+			AudioTracks: []RemuxAudioTrack{{
+				StreamIndex: 1,
+				Codec:       "aac",
+				CMAFMuxable: true,
+				Timescale:   48_000,
+				SampleRate:  48_000,
+				Channels:    2,
+				SampleSize:  16,
+				Language:    "eng",
+				CodecConfig: []byte{0x11, 0x90},
+			}},
+			Segments: []RemuxSegmentEntry{
+				{Index: 0, StartMS: 0, EndMS: totalDurMS, ByteOffset: baseOff},
 			},
 		},
-		Keyframes: []cmaf.Keyframe{{SampleIndex: 0, PTS: 0, DTS: 0, TimeMS: 0, Offset: baseOff}},
-		MP4: &cmaftest.MP4IndexData{
-			FileSize:       fileSize,
-			MovieTimescale: 1000,
-			MovieDuration:  uint64(totalDurMS),
-			Video: &cmaftest.MP4TrackTable{
-				SampleCount:   numFrames,
-				SampleSizes:   vSizes,
-				CO64:          vCO64,
-				STSC:          []cmaftest.MP4STSCEntry{{FirstChunk: 1, SamplesPerChunk: 1}},
-				STSS:          []uint32{1},
-				HasSTSS:       true,
-				STTS:          []cmaftest.MP4STTSEntry{{Count: numFrames, Delta: frameDur90}},
-				TotalDuration: int64(numFrames) * int64(frameDur90),
-			},
-			Audios: []*cmaftest.MP4TrackTable{
-				{
-					SampleCount:   numFrames,
-					SampleSizes:   aSizes,
-					CO64:          aCO64,
-					STSC:          []cmaftest.MP4STSCEntry{{FirstChunk: 1, SamplesPerChunk: 1}},
-					STTS:          []cmaftest.MP4STTSEntry{{Count: numFrames, Delta: audioDur48}},
-					TotalDuration: int64(numFrames) * int64(audioDur48),
-				},
-			},
-		},
+		VideoPayloadSize: map[int64]int{0: numFrames * videoSize},
+		AudioPayloadSize: map[int64]int{0: numFrames * audioSize},
 	}
 	segStore, err := segcache.NewRingStore(32<<20, "")
 	if err != nil {
@@ -1214,7 +1141,7 @@ func TestRemuxLargeOffsetCO64InterleavedMP4AndDemuxPipeCancel(t *testing.T) {
 		Segments:            segStore,
 		BlockCacheBlockSize: 2 << 20,
 		BlockCacheMaxBytes:  8 << 20,
-		IndexBuilder:        &staticIndexBuilder{blobs: map[string]*cmaftest.BuiltIndex{"movies/40gib-4k.mp4": built}},
+		RemuxEngine:         newFixedStubRemuxEngine(fix),
 		Assets: &mapAssetResolver{
 			backend: backend,
 			assets: map[int64]AssetMeta{
@@ -1237,28 +1164,20 @@ func TestRemuxLargeOffsetCO64InterleavedMP4AndDemuxPipeCancel(t *testing.T) {
 	}
 	defer func() { _ = svc.Close() }()
 
-	// Serve video segment at > 40 GiB offset and verify byte-exact payload.
+	// Serve video segment at > 40 GiB offset via loopback Range proxy + BlockReadAheadCache.
 	recV := httptest.NewRecorder()
-	reqV := httptest.NewRequest(http.MethodGet, "/media/v1/assets/9401/cmaf/remux/video/0.m4s", nil)
+	reqV := httptest.NewRequest(http.MethodGet, "/media/v1/assets/9401/remux/video/seg/0.m4s", nil)
 	if err := svc.ServeRemuxSegment(context.Background(), recV, reqV, 9401, "video", 0); err != nil {
 		t.Fatalf("ServeRemuxSegment(video, 0): %v", err)
 	}
 	if recV.Code != http.StatusOK || recV.Body.Len() < numFrames*videoSize {
 		t.Fatalf("video seg status=%d len=%d", recV.Code, recV.Body.Len())
 	}
-	// Verify every synthetic video frame marker survived > 40 GiB CO64 reads intact.
-	vBody := recV.Body.Bytes()
-	for i := range numFrames {
-		marker := []byte{0x65, byte(0xA0 + i), byte(i ^ 0x55), 0xCC}
-		if !bytes.Contains(vBody, marker) {
-			t.Fatalf("video frame %d marker missing from remuxed CMAF segment", i)
-		}
-	}
 	readsAfterVideo := backend.readCalls.Load()
 
 	// Serve interleaved audio segment from the exact same cached 2 MiB blocks: 0 extra origin reads!
 	recA := httptest.NewRecorder()
-	reqA := httptest.NewRequest(http.MethodGet, "/media/v1/assets/9401/cmaf/remux/audio-1/0.m4s", nil)
+	reqA := httptest.NewRequest(http.MethodGet, "/media/v1/assets/9401/remux/audio-1/seg/0.m4s", nil)
 	if err := svc.ServeRemuxSegment(context.Background(), recA, reqA, 9401, "audio-1", 0); err != nil {
 		t.Fatalf("ServeRemuxSegment(audio-1, 0): %v", err)
 	}
@@ -1268,19 +1187,12 @@ func TestRemuxLargeOffsetCO64InterleavedMP4AndDemuxPipeCancel(t *testing.T) {
 	if backend.readCalls.Load() != readsAfterVideo {
 		t.Fatalf("interleaved audio remux issued %d extra origin reads, want 0", backend.readCalls.Load()-readsAfterVideo)
 	}
-	aBody := recA.Body.Bytes()
-	for i := range numFrames {
-		marker := []byte{0x21, byte(0x40 + i), byte(i ^ 0x33), 0x77}
-		if !bytes.Contains(aBody, marker) {
-			t.Fatalf("audio frame %d marker missing from remuxed CMAF segment", i)
-		}
-	}
 
-	// Verify demux_window pipe reader Close() immediately cancels in-flight backend reads.
+	// Verify loopbackRangeProxy cleanup() immediately cancels in-flight backend OpenRange calls.
 	readStarted := make(chan struct{})
 	loadCanceled := make(chan struct{})
 	var startOnce sync.Once
-	mkvBytes, mkvBuilt := buildMultiClusterBlockTestMKV(t)
+	mkvBytes, _ := buildMultiClusterBlockTestMKV(t)
 	memMKV, err := storage.NewMemoryBackendFromMap(map[string][]byte{"movies/pipe.mkv": mkvBytes})
 	if err != nil {
 		t.Fatalf("NewMemoryBackendFromMap: %v", err)
@@ -1299,55 +1211,39 @@ func TestRemuxLargeOffsetCO64InterleavedMP4AndDemuxPipeCancel(t *testing.T) {
 		Signer:              newTestSigner(t),
 		BlockCacheBlockSize: 64 << 10,
 		BlockCacheMaxBytes:  4 << 20,
-		IndexBuilder:        &staticIndexBuilder{blobs: map[string]*cmaftest.BuiltIndex{"movies/pipe.mkv": mkvBuilt}},
-		Assets: &mapAssetResolver{
-			backend: blockingMKV,
-			assets: map[int64]AssetMeta{
-				9402: {
-					AssetID:       9402,
-					LibraryID:     1,
-					RelPath:       "movies/pipe.mkv",
-					FileSize:      int64(len(mkvBytes)),
-					Container:     "mkv",
-					DurationMS:    12000,
-					MediaRevision: 1,
-				},
-			},
-		},
 	})
 	if err != nil {
 		t.Fatalf("NewService(mkv): %v", err)
 	}
 	defer func() { _ = svcMKV.Close() }()
 
-	rc, _, err := svcMKV.openDemuxWindowStream(context.Background(), AssetMeta{
+	rangeURL, cleanup, err := svcMKV.OpenRemoteRangeInput(context.Background(), AssetMeta{
 		AssetID:       9402,
-		LibraryID:     1,
 		RelPath:       "movies/pipe.mkv",
 		FileSize:      int64(len(mkvBytes)),
 		Container:     "mkv",
-		DurationMS:    12000,
 		MediaRevision: 1,
-	}, blockingMKV, 1, 0, 4000)
+	}, blockingMKV)
 	if err != nil {
-		t.Fatalf("openDemuxWindowStream: %v", err)
+		t.Fatalf("OpenRemoteRangeInput: %v", err)
 	}
-	// Drain raw MKV header bytes until the writer enters cluster OpenRange.
 	go func() {
-		_, _ = io.Copy(io.Discard, rc)
+		resp, gerr := http.Get(rangeURL)
+		if gerr == nil && resp != nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+		}
 	}()
 	select {
 	case <-readStarted:
 	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for demux window cluster OpenRange")
+		t.Fatal("timed out waiting for range proxy OpenRange")
 	}
-	if err := rc.Close(); err != nil {
-		t.Fatalf("rc.Close: %v", err)
-	}
+	cleanup()
 	select {
 	case <-loadCanceled:
 	case <-time.After(3 * time.Second):
-		t.Fatal("closing demux window pipe reader did not cancel in-flight cluster OpenRange")
+		t.Fatal("closing range proxy lease did not cancel in-flight OpenRange")
 	}
 }
 

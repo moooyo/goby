@@ -3,7 +3,6 @@ package mediaplane
 import (
 	"bytes"
 	"context"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/moooyo/goby/internal/kernel/cmaf/cmaftest"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/segcache"
 	"github.com/moooyo/goby/internal/platform/storage"
@@ -376,8 +374,8 @@ func TestSeekByTimeAliasColdPathMarksSeekByTimeAndSharesCacheKey(t *testing.T) {
 func TestLocalPOSIXBackendBypassesBlockCacheOnTier1Remux(t *testing.T) {
 	t.Parallel()
 
-	mp4Bytes, mp4Built := buildMultiGOPSyntheticAVMP4Fixture(3, 4, 2048, 256)
-	mkvBytes, mkvBuilt := buildTestMultiTrackMKVFixture(t, 3)
+	mp4Bytes, _ := buildStandardMP4StubFixture("posix-mp4", 3, 2048, 256)
+	mkvBytes, _ := buildTestMultiTrackMKVFixture(t, 3)
 
 	root := t.TempDir()
 	if err := os.WriteFile(filepath.Join(root, "local.mp4"), mp4Bytes, 0o600); err != nil {
@@ -404,10 +402,7 @@ func TestLocalPOSIXBackendBypassesBlockCacheOnTier1Remux(t *testing.T) {
 		Segments:            ring,
 		BlockCacheBlockSize: 256 << 10,
 		BlockCacheMaxBytes:  8 << 20,
-		IndexBuilder: &staticIndexBuilder{blobs: map[string]*cmaftest.BuiltIndex{
-			"local.mp4": mp4Built,
-			"local.mkv": mkvBuilt,
-		}},
+		RemuxEngine:         newTestRemuxEngine(),
 		Assets: &mapAssetResolver{
 			backend: posix,
 			assets: map[int64]AssetMeta{
@@ -453,12 +448,15 @@ func TestLocalPOSIXBackendBypassesBlockCacheOnTier1Remux(t *testing.T) {
 	if svc.blockCachePtr.Load() != nil {
 		t.Fatal("local POSIX Tier-1 remux must not lazily allocate BlockReadAheadCache")
 	}
+	if svc.rangeProxyPtr.Load() != nil {
+		t.Fatal("local POSIX Tier-1 remux must not lazily start loopbackRangeProxy")
+	}
 	bcStats := svc.BlockCache().Stats()
 	if bcStats.Entries != 0 || bcStats.Misses != 0 || bcStats.Prefetches != 0 {
 		t.Fatalf("local POSIX Tier-1 remux must bypass BlockReadAheadCache completely, got stats=%+v", bcStats)
 	}
 
-	// Verify non-POSIX (remote/synthetic) backends still populate BlockReadAheadCache.
+	// Verify non-POSIX (remote/synthetic) backends populate BlockReadAheadCache via loopbackRangeProxy.
 	mem, err := storage.NewMemoryBackendFromMap(map[string][]byte{"remote.mkv": mkvBytes})
 	if err != nil {
 		t.Fatalf("NewMemoryBackendFromMap: %v", err)
@@ -468,7 +466,7 @@ func TestLocalPOSIXBackendBypassesBlockCacheOnTier1Remux(t *testing.T) {
 		Signer:              signer,
 		BlockCacheBlockSize: 256 << 10,
 		BlockCacheMaxBytes:  8 << 20,
-		IndexBuilder:        &staticIndexBuilder{blobs: map[string]*cmaftest.BuiltIndex{"remote.mkv": mkvBuilt}},
+		RemuxEngine:         newTestRemuxEngine(),
 		Assets: &mapAssetResolver{
 			backend: mem,
 			assets: map[int64]AssetMeta{
@@ -493,46 +491,5 @@ func TestLocalPOSIXBackendBypassesBlockCacheOnTier1Remux(t *testing.T) {
 	}
 	if remoteSvc.BlockCache().Stats().Entries == 0 {
 		t.Fatalf("expected non-POSIX backend to populate BlockReadAheadCache, got %+v", remoteSvc.BlockCache().Stats())
-	}
-}
-
-func TestStreamMKVRawWindowBypassesBlockCacheOnPOSIX(t *testing.T) {
-	t.Parallel()
-
-	svc, err := NewService(Config{Signer: newTestSigner(t), BlockCacheMaxBytes: 4 << 20})
-	if err != nil {
-		t.Fatalf("NewService: %v", err)
-	}
-	defer func() { _ = svc.Close() }()
-
-	// Verify MKV raw window bypasses BlockReadAheadCache for local POSIX backend.
-	mkvBytes, mkvBuilt := buildTestMultiTrackMKVFixture(t, 2)
-	root := t.TempDir()
-	if err := os.WriteFile(filepath.Join(root, "win.mkv"), mkvBytes, 0o600); err != nil {
-		t.Fatalf("write win.mkv: %v", err)
-	}
-	posix, err := storage.NewPOSIXBackend(root)
-	if err != nil {
-		t.Fatalf("NewPOSIXBackend: %v", err)
-	}
-	defer func() { _ = posix.Close() }()
-	idxMKV, err := cmaftest.UnmarshalBuiltIndex(mkvBuilt)
-	if err != nil {
-		t.Fatalf("UnmarshalBuiltIndex(mkv): %v", err)
-	}
-	cachedMKV := svc.buildCachedMediaIndex(idxMKV, nil)
-	rcMKV, _, err := svc.streamMKVRawWindow(context.Background(), AssetMeta{
-		AssetID: 811, RelPath: "win.mkv", Container: "mkv", FileSize: int64(len(mkvBytes)),
-	}, posix, cachedMKV, 0, 4_000, 0)
-	if err != nil {
-		t.Fatalf("streamMKVRawWindow: %v", err)
-	}
-	winBytes, err := io.ReadAll(rcMKV)
-	_ = rcMKV.Close()
-	if err != nil || len(winBytes) < 4 || !bytes.Equal(winBytes[:4], []byte{0x1A, 0x45, 0xDF, 0xA3}) {
-		t.Fatalf("streamMKVRawWindow invalid output: len=%d err=%v", len(winBytes), err)
-	}
-	if svc.BlockCache().Stats().Entries != 0 {
-		t.Fatalf("local POSIX streamMKVRawWindow populated BlockReadAheadCache: %+v", svc.BlockCache().Stats())
 	}
 }

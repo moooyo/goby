@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/kernel/cmaf"
+	"github.com/moooyo/goby/internal/kernel/cmaf/cmaftest"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/platform/segcache"
 )
@@ -377,7 +378,7 @@ func TestRustRemuxEngine_LiveCPUWorker(t *testing.T) {
 func assertValidISOBMFFBoxes(t *testing.T, data []byte, wantBoxes []string) {
 	t.Helper()
 	seen := make(map[string]int)
-	if err := cmaf.WalkMP4Boxes(data, func(box cmaf.MP4Box) error {
+	if err := cmaftest.WalkMP4Boxes(data, func(box cmaftest.MP4Box) error {
 		seen[box.Type]++
 		return nil
 	}); err != nil {

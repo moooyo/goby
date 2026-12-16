@@ -11,6 +11,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/cache"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/cmaf/hls"
+	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/singleflight"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
@@ -41,34 +42,63 @@ func (s *Service) gridSlotBounds(durationMS int64, segIndex int) (startMS, durMS
 func (s *Service) getOrLoadIndex(ctx context.Context, asset AssetMeta) (*cachedMediaIndex, error) {
 	key := indexCacheKey{assetID: asset.AssetID, mediaRev: asset.MediaRevision}
 	return s.indexCache.getOrLoad(ctx, key, func(loadCtx context.Context) (*cachedMediaIndex, error) {
-		if s.indexBuilder == nil {
-			return nil, cmaf.ErrFallback{Reason: "index_builder_unavailable"}
+		if s.remuxEngine == nil {
+			return nil, cmaf.ErrFallback{Reason: "remux_engine_unavailable"}
 		}
 		backend, beErr := s.resolveBackend(loadCtx, asset)
 		if beErr != nil {
 			return nil, beErr
 		}
+		input, actualSize, cleanup, openErr := s.openRemuxInputWithSize(loadCtx, backend, asset)
+		if openErr != nil {
+			return nil, openErr
+		}
+		defer cleanup()
+
+		if asset.FileSize > 0 && actualSize > 0 && actualSize != asset.FileSize {
+			return nil, fmt.Errorf("%w: file size mismatch (actual=%d expected=%d)", cmaf.ErrInvalidIndex, actualSize, asset.FileSize)
+		}
+		fileSize := actualSize
+		if fileSize <= 0 {
+			fileSize = asset.FileSize
+		}
+
 		videoIdx, audioIdxs := ResolveIndexTrackSelection(asset)
-		idx, prebuilt, buildErr := s.indexBuilder.BuildDirectMediaIndex(
-			loadCtx,
-			backend,
-			asset.RelPath,
-			videoIdx,
-			audioIdxs,
-		)
+		rIdx, buildErr := s.remuxEngine.BuildIndex(loadCtx, input, s.gridMS, videoIdx, audioIdxs)
 		if buildErr != nil {
-			return nil, mapIndexBuildError(buildErr)
+			return nil, mapRemuxError(buildErr)
 		}
-		if asset.FileSize > 0 && idx.SourceFileSize() != asset.FileSize {
-			return nil, fmt.Errorf("%w: file size mismatch (index=%d expected=%d)", cmaf.ErrInvalidIndex, idx.SourceFileSize(), asset.FileSize)
+		if rIdx == nil {
+			return nil, cmaf.ErrFallback{Reason: "empty_index"}
 		}
-		return s.buildCachedMediaIndex(idx, prebuilt), nil
+		return s.buildCachedMediaIndex(rIdx.ToMultiAudioIndex(fileSize)), nil
 	})
 }
 
-func mapIndexBuildError(err error) error {
-	if errors.Is(err, ErrIndexBuilderUnavailable) {
-		return cmaf.ErrFallback{Reason: "index_builder_unavailable"}
+func mapRemuxError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, cmaf.ErrUnsupported) || errors.Is(err, cmaf.ErrInvalidIndex) {
+		return err
+	}
+	if errors.Is(err, gpupool.ErrHelperUnavailable) {
+		return cmaf.ErrFallback{Reason: "remux_engine_unavailable"}
+	}
+	if errors.Is(err, gpupool.ErrPoolBusy) {
+		return ErrPoolExhausted
+	}
+	var je gpupool.JobError
+	if errors.As(err, &je) {
+		switch je.Code {
+		case "unsupported", "input_open_failed", "probe_failed", "segment_empty",
+			"too_many_samples", "packet_too_large", "sample_exceeds_max_box_bytes":
+			return cmaf.ErrFallback{Reason: je.Code}
+		case "invalid_stream":
+			return ErrTrackNotFound
+		case "invalid_request":
+			return fmt.Errorf("%w: %s", ErrInvalidRequest, je.Message)
+		}
 	}
 	if errors.Is(err, storage.ErrNotFound) || errors.Is(err, storage.ErrOutsideRoot) || errors.Is(err, storage.ErrInvalidPath) {
 		return mapStorageError(err)
@@ -76,7 +106,7 @@ func mapIndexBuildError(err error) error {
 	return err
 }
 
-func (s *Service) buildCachedMediaIndex(idx *cmaf.MultiAudioIndex, prebuilt *cmaf.PrebuiltInits) *cachedMediaIndex {
+func (s *Service) buildCachedMediaIndex(idx *cmaf.MultiAudioIndex) *cachedMediaIndex {
 	var videoCodec string
 	if idx.VideoTrack != nil {
 		if cs, csErr := cmaf.CodecString(*idx.VideoTrack); csErr == nil {
@@ -92,46 +122,16 @@ func (s *Service) buildCachedMediaIndex(idx *cmaf.MultiAudioIndex, prebuilt *cma
 			audioCodecs[i] = cs
 		}
 	}
-	if prebuilt == nil {
-		// Synthesize single-track CMAF init.mp4 segments in RAM on L1 load
-		// (zero storage reads) so Rust-built goby.idx.v2 blobs serve /init.mp4
-		// with identical zero-compute latency to embedded PrebuiltInits.
-		p := &cmaf.PrebuiltInits{}
-		if idx.VideoTrack != nil {
-			if vInit, verr := idx.BuildVideoInitSegment(); verr == nil {
-				p.Video = vInit
-			}
-		}
-		if len(idx.AudioTracks) > 0 {
-			p.Audios = make([][]byte, len(idx.AudioTracks))
-			for i, tr := range idx.AudioTracks {
-				if !tr.CMAFMuxable {
-					continue
-				}
-				if aInit, aerr := idx.BuildAudioInitSegment(i); aerr == nil {
-					p.Audios[i] = aInit
-				}
-			}
-		}
-		prebuilt = p
-	}
 	memBytes := idx.MemoryBytes()
-	if prebuilt != nil {
-		memBytes += int64(len(prebuilt.Video))
-		for _, a := range prebuilt.Audios {
-			memBytes += int64(len(a))
-		}
-	}
 	if memBytes < 1024 {
 		memBytes = 1024
 	}
 	return &cachedMediaIndex{
-		index:         idx,
-		segments:      idx.Segments(s.gridMS),
-		videoCodec:    videoCodec,
-		audioCodecs:   audioCodecs,
-		prebuiltInits: prebuilt,
-		sizeBytes:     memBytes,
+		index:       idx,
+		segments:    idx.Segments(s.gridMS),
+		videoCodec:  videoCodec,
+		audioCodecs: audioCodecs,
+		sizeBytes:   memBytes,
 	}
 }
 
@@ -179,6 +179,13 @@ func resolveRemuxTrack(idx *cmaf.MultiAudioIndex, track string) (isVideo bool, a
 	return false, -1, "", ErrTrackNotFound
 }
 
+func audioTrackRawCodecID(tr cmaf.MultiAudioTrack) cmaf.RawAudioCodecID {
+	if tr.RawAudioCodecID != cmaf.RawAudioCodecUnknown {
+		return tr.RawAudioCodecID
+	}
+	return cmaf.RawAudioCodecIDFromCodec(tr.Config.Codec, tr.CodecID)
+}
+
 func resolveRawAudioTrack(idx *cmaf.MultiAudioIndex, track string) (audioPos int, canonical string, err error) {
 	raw, ok := strings.CutPrefix(track, "raw-audio-")
 	if !ok {
@@ -190,13 +197,13 @@ func resolveRawAudioTrack(idx *cmaf.MultiAudioIndex, track string) (audioPos int
 	}
 	for pos, tr := range idx.AudioTracks {
 		if tr.ContainerTrackIndex == n {
-			if cmaf.RawAudioCodecIDFromCodec(tr.Config.Codec, tr.CodecID) == cmaf.RawAudioCodecUnknown {
+			if audioTrackRawCodecID(tr) == cmaf.RawAudioCodecUnknown {
 				return -1, "", ErrTrackNotFound
 			}
 			return pos, fmt.Sprintf("raw-audio-%d", tr.ContainerTrackIndex), nil
 		}
 	}
-	if n < len(idx.AudioTracks) && cmaf.RawAudioCodecIDFromCodec(idx.AudioTracks[n].Config.Codec, idx.AudioTracks[n].CodecID) != cmaf.RawAudioCodecUnknown {
+	if n < len(idx.AudioTracks) && audioTrackRawCodecID(idx.AudioTracks[n]) != cmaf.RawAudioCodecUnknown {
 		return n, fmt.Sprintf("raw-audio-%d", idx.AudioTracks[n].ContainerTrackIndex), nil
 	}
 	return -1, "", ErrTrackNotFound
@@ -245,12 +252,11 @@ type indexCacheKey struct {
 }
 
 type cachedMediaIndex struct {
-	index         *cmaf.MultiAudioIndex
-	segments      []cmaf.SegmentSpec
-	videoCodec    string
-	audioCodecs   []string
-	prebuiltInits *cmaf.PrebuiltInits
-	sizeBytes     int64
+	index       *cmaf.MultiAudioIndex
+	segments    []cmaf.SegmentSpec
+	videoCodec  string
+	audioCodecs []string
+	sizeBytes   int64
 }
 
 type mediaIndexCache struct {

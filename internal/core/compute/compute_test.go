@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/kernel/cmaf"
+	"github.com/moooyo/goby/internal/kernel/cmaf/cmaftest"
 	"github.com/moooyo/goby/internal/kernel/hwspec"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
@@ -766,7 +767,7 @@ func buildSyntheticCMAFStream(t *testing.T, audioOnly bool, startBaseMS int64, f
 		}
 	}
 
-	initBytes, err := cmaf.BuildInitSegment(tracks)
+	initBytes, err := cmaftest.BuildInitSegment(tracks)
 	if err != nil {
 		t.Fatalf("BuildInitSegment: %v", err)
 	}
@@ -822,7 +823,7 @@ func buildSyntheticCMAFStream(t *testing.T, audioOnly bool, startBaseMS int64, f
 			}
 		}
 
-		segBytes, err := cmaf.BuildMediaSegment(uint32(startSeg+i+1), segTracks)
+		segBytes, err := cmaftest.BuildMediaSegment(uint32(startSeg+i+1), segTracks)
 		if err != nil {
 			t.Fatalf("BuildMediaSegment(%d): %v", i+1, err)
 		}
@@ -1376,7 +1377,7 @@ func TestLocalFFmpegRunnerSeekedWindowCanonicalTiming(t *testing.T) {
 
 func buildSyntheticMultiFrameAACStream(t *testing.T, baseStartUnits uint64, chunks, framesPerChunk int) []byte {
 	t.Helper()
-	initBytes, err := cmaf.BuildInitSegment([]cmaf.TrackConfig{
+	initBytes, err := cmaftest.BuildInitSegment([]cmaf.TrackConfig{
 		{
 			TrackID:     1,
 			Codec:       cmaf.CodecAAC,
@@ -1401,7 +1402,7 @@ func buildSyntheticMultiFrameAACStream(t *testing.T, baseStartUnits uint64, chun
 				IsSync:   true,
 			}
 		}
-		seg, err := cmaf.BuildMediaSegment(uint32(c+1), []cmaf.SegmentTrack{
+		seg, err := cmaftest.BuildMediaSegment(uint32(c+1), []cmaf.SegmentTrack{
 			{
 				TrackID:             1,
 				Codec:               cmaf.CodecAAC,
@@ -1420,7 +1421,7 @@ func buildSyntheticMultiFrameAACStream(t *testing.T, baseStartUnits uint64, chun
 
 func buildSyntheticAlignedAudioMediaFrameStream(t *testing.T, startSeg int, schedule []cmaf.SegmentSpec) []byte {
 	t.Helper()
-	initBytes, err := cmaf.BuildInitSegment([]cmaf.TrackConfig{
+	initBytes, err := cmaftest.BuildInitSegment([]cmaf.TrackConfig{
 		{
 			TrackID:     1,
 			Codec:       cmaf.CodecAAC,
@@ -1438,7 +1439,7 @@ func buildSyntheticAlignedAudioMediaFrameStream(t *testing.T, startSeg int, sche
 	_ = fw.WriteFrame(mediaframe.Header{Type: mediaframe.TypeInit, Flags: mediaframe.FlagAudio, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, initBytes)
 	for i, slot := range schedule {
 		durMS := max(int64(1), slot.EndMS-slot.StartMS)
-		seg, err := cmaf.BuildMediaSegment(uint32(startSeg+i+1), []cmaf.SegmentTrack{
+		seg, err := cmaftest.BuildMediaSegment(uint32(startSeg+i+1), []cmaf.SegmentTrack{
 			{
 				TrackID:             1,
 				Codec:               cmaf.CodecAAC,

@@ -24,7 +24,6 @@ import (
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
-	"github.com/moooyo/goby/internal/kernel/cmaf/cmaftest"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
@@ -1368,21 +1367,42 @@ func TestCreatePlaybackSessionPlayableSegmentsWindowTicket(t *testing.T) {
 		t.Fatalf("NewSigner: %v", err)
 	}
 	// GOPs start every four seconds. The shared source should not be opened to resolve the anchor.
-	samples := make([][]byte, 15)
-	for i := range samples {
-		samples[i] = []byte{0, 0, 0, 1, 0x65}
+	body := bytes.Repeat([]byte("m"), 256)
+	segs := make([]mediaplane.RemuxSegmentEntry, 15)
+	for i := range segs {
+		segs[i] = mediaplane.RemuxSegmentEntry{
+			Index:          i,
+			StartMS:        int64(i) * 4000,
+			EndMS:          int64(i+1) * 4000,
+			KeyframeTimeMS: int64(i) * 4000,
+		}
 	}
-	body, built := cmaftest.BuildSyntheticMP4Fixture(cmaftest.SyntheticMP4Spec{
-		MovieDuration: 60000,
-		Video: &cmaftest.SyntheticMP4TrackSpec{
-			Config:  cmaf.TrackConfig{TrackID: 1, Codec: cmaf.CodecH264, Timescale: 1000, Width: 1920, Height: 1080, NALLengthSize: 4, CodecConfig: []byte{1, 100, 0, 40, 255, 225, 0, 4, 103, 100, 0, 40, 1, 0, 2, 104, 235}},
-			Samples: samples, STTS: []cmaftest.MP4STTSEntry{{Count: 15, Delta: 4000}},
+	remuxIdx := &mediaplane.RemuxIndex{
+		Container:        "mp4",
+		DurationMS:       60000,
+		GridMS:           4000,
+		VideoStreamIndex: 0,
+		VideoTrack: &mediaplane.RemuxVideoTrack{
+			StreamIndex: 0,
+			Codec:       "h264",
+			CMAFMuxable: true,
+			Timescale:   1000,
+			Width:       1920,
+			Height:      1080,
+			CodecConfig: []byte{1, 100, 0, 40, 255, 225, 0, 4, 103, 100, 0, 40, 1, 0, 2, 104, 235},
 		},
-		Audios: []cmaftest.SyntheticMP4TrackSpec{{ContainerTrackIndex: 1,
-			Config:  cmaf.TrackConfig{TrackID: 2, Codec: cmaf.CodecAAC, Timescale: 48000, SampleRate: 48000, Channels: 2, SampleSize: 16, CodecConfig: []byte{0x11, 0x90}},
-			Samples: samples, STTS: []cmaftest.MP4STTSEntry{{Count: 15, Delta: 192000}},
+		AudioTracks: []mediaplane.RemuxAudioTrack{{
+			StreamIndex: 1,
+			Codec:       "aac",
+			CMAFMuxable: true,
+			Timescale:   48000,
+			SampleRate:  48000,
+			Channels:    2,
+			SampleSize:  16,
+			CodecConfig: []byte{0x11, 0x90},
 		}},
-	})
+		Segments: segs,
+	}
 	backend := storage.NewMemoryBackend()
 	defer backend.Close()
 	if err := backend.Put("shows/S01E01-E02.mp4", body, 0, "video/mp4"); err != nil {
@@ -1393,10 +1413,10 @@ func TestCreatePlaybackSessionPlayableSegmentsWindowTicket(t *testing.T) {
 		Video: &mediaplane.VideoTrackMeta{Index: 0, Codec: "h264"}, AudioTracks: []mediaplane.TrackMeta{{Index: 1, Codec: "aac"}},
 	}}
 	mpSvc, err := mediaplane.NewService(mediaplane.Config{
-		Signer:       signer,
-		Now:          nowFn,
-		Assets:       assets,
-		IndexBuilder: staticBuiltIndexBuilder{built: built},
+		Signer:      signer,
+		Now:         nowFn,
+		Assets:      assets,
+		RemuxEngine: staticIndexRemuxEngine{idx: remuxIdx},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1439,12 +1459,33 @@ func TestCreatePlaybackSessionPlayableSegmentsWindowTicket(t *testing.T) {
 	}
 }
 
-type staticBuiltIndexBuilder struct {
-	built *cmaftest.BuiltIndex
+type staticIndexRemuxEngine struct {
+	idx *mediaplane.RemuxIndex
 }
 
-func (b staticBuiltIndexBuilder) BuildDirectMediaIndex(_ context.Context, _ storage.Backend, _ string, _ int, _ []int) (*cmaf.MultiAudioIndex, *cmaf.PrebuiltInits, error) {
-	return cmaftest.BuildDirectIndex(b.built)
+func (e staticIndexRemuxEngine) BuildIndex(_ context.Context, _ mediaplane.RemuxInput, _ int64, _ int, _ []int) (*mediaplane.RemuxIndex, error) {
+	return e.idx, nil
+}
+func (e staticIndexRemuxEngine) BuildInit(context.Context, mediaplane.RemuxInput, int) ([]byte, error) {
+	return nil, cmaf.ErrUnsupported
+}
+func (e staticIndexRemuxEngine) RemuxSegment(context.Context, mediaplane.RemuxInput, mediaplane.RemuxSegmentRequest) ([]byte, mediaplane.RemuxSegmentResult, error) {
+	return nil, mediaplane.RemuxSegmentResult{}, cmaf.ErrUnsupported
+}
+func (e staticIndexRemuxEngine) RemuxSegmentToArena(context.Context, mediaplane.RemuxInput, mediaplane.RemuxSegmentRequest, *segcache.ArenaFile) (mediaplane.RemuxSegmentResult, error) {
+	return mediaplane.RemuxSegmentResult{}, cmaf.ErrUnsupported
+}
+func (e staticIndexRemuxEngine) RemuxRawAudio(context.Context, mediaplane.RemuxInput, mediaplane.RemuxRawAudioRequest) ([]byte, mediaplane.RemuxRawAudioResult, error) {
+	return nil, mediaplane.RemuxRawAudioResult{}, cmaf.ErrUnsupported
+}
+func (e staticIndexRemuxEngine) RemuxRawAudioToArena(context.Context, mediaplane.RemuxInput, mediaplane.RemuxRawAudioRequest, *segcache.ArenaFile) (mediaplane.RemuxRawAudioResult, error) {
+	return mediaplane.RemuxRawAudioResult{}, cmaf.ErrUnsupported
+}
+func (e staticIndexRemuxEngine) ExtractTextSubtitles(context.Context, mediaplane.RemuxInput, int, string, int64, int64) (mediaplane.ExtractTextSubsResult, error) {
+	return mediaplane.ExtractTextSubsResult{}, cmaf.ErrUnsupported
+}
+func (e staticIndexRemuxEngine) ExtractPGSWindow(context.Context, mediaplane.RemuxInput, int, int64, int64) (mediaplane.ExtractPGSWindowResult, error) {
+	return mediaplane.ExtractPGSWindowResult{}, cmaf.ErrUnsupported
 }
 
 func TestLibraryItemsMultiFacetFilteringAndValidation(t *testing.T) {

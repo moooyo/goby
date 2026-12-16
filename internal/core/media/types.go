@@ -8,7 +8,6 @@ import (
 
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/ingest"
-	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/probe"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
@@ -22,8 +21,7 @@ const (
 
 // Sentinel errors shared between core media stores and mediaplane delivery.
 var (
-	ErrAssetNotFound           = errors.New("mediaplane: asset not found")
-	ErrIndexBuilderUnavailable = errors.New("mediaplane: external index builder unavailable")
+	ErrAssetNotFound = errors.New("mediaplane: asset not found")
 )
 
 // AssetMeta describes the immutable, protocol-neutral technical metadata of a
@@ -106,19 +104,6 @@ type AssetMetaResolver interface {
 // or catalog read model so hot segment requests perform zero database round trips.
 type AssetResolver interface {
 	ResolveAsset(ctx context.Context, assetID int64) (AssetMeta, storage.Backend, error)
-}
-
-// MediaIndexBuilder parses an MP4/MOV or MKV/WebM container on demand into an
-// in-memory *cmaf.MultiAudioIndex and *cmaf.PrebuiltInits (implemented in
-// production by PureGoMediaIndexBuilder).
-type MediaIndexBuilder interface {
-	BuildDirectMediaIndex(
-		ctx context.Context,
-		backend storage.Backend,
-		relPath string,
-		videoIdx int,
-		audioIdxs []int,
-	) (*cmaf.MultiAudioIndex, *cmaf.PrebuiltInits, error)
 }
 
 // LibraryTargetResolver resolves a library ID into its read-only ingest scan target.

@@ -438,32 +438,28 @@ func (s *Service) ServePGSWindow(
 						return raw[1:], nil
 					}
 				}
+				if s.remuxEngine == nil {
+					return nil, ErrTrackNotFound
+				}
 				backend, beErr := s.resolveBackend(fctx, asset)
 				if beErr != nil {
 					return nil, beErr
 				}
-				var ra io.ReaderAt
-				if !isLocalPOSIXBackend(backend) {
-					if bcra := s.newMKVReaderAt(fctx, backend, asset); bcra != nil {
-						defer func() { _ = bcra.Close() }()
-						ra = bcra
-					}
+				input, cleanup, openErr := s.openRemuxInput(fctx, backend, asset)
+				if openErr != nil {
+					return nil, openErr
 				}
-				if ra == nil {
-					rac, _, openErr := backend.OpenReaderAt(fctx, asset.RelPath)
-					if openErr != nil {
-						return nil, mapStorageError(openErr)
-					}
-					defer func() { _ = rac.Close() }()
-					ra = rac
-				}
-				extracted, exErr := cmaf.ExtractMKVPGSSubtitleWindow(ra, cached.index, subTrack.TrackNumber, entry.StartMS, entry.EndMS)
+				defer cleanup()
+
+				res, exErr := s.remuxEngine.ExtractPGSWindow(fctx, input, subTrack.ContainerTrackIndex, entry.StartMS, entry.EndMS)
 				if exErr != nil {
-					if errors.Is(exErr, cmaf.ErrUnsupported) {
+					mapped := mapRemuxError(exErr)
+					if errors.Is(mapped, cmaf.ErrUnsupported) {
 						return nil, ErrTrackNotFound
 					}
-					return nil, exErr
+					return nil, mapped
 				}
+				extracted := res.Data
 				if s.imageL2 != nil {
 					wrapped := make([]byte, 1+len(extracted))
 					wrapped[0] = 1

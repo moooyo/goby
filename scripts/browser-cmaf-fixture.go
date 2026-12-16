@@ -1,6 +1,6 @@
 //go:build ignore
 
-// Package actual WebCodecs samples with the production CMAF muxer for Playwright.
+// Package actual WebCodecs samples into CMAF init + media segments for Playwright.
 package main
 
 import (
@@ -11,6 +11,7 @@ import (
 	"strconv"
 
 	"github.com/moooyo/goby/internal/kernel/cmaf"
+	"github.com/moooyo/goby/internal/kernel/cmaf/cmaftest"
 )
 
 func main() {
@@ -30,7 +31,7 @@ func main() {
 		}
 	}
 	cfg := cmaf.TrackConfig{TrackID: 1, Codec: cmaf.CodecH264, Width: 320, Height: 180, Timescale: 24, Duration: 288, CodecConfig: input.Config, NALLengthSize: 4}
-	init, err := cmaf.BuildVideoOnlyInitSegment(cfg)
+	init, err := cmaftest.BuildInitSegment([]cmaf.TrackConfig{cfg})
 	write("init.mp4", init, err)
 	if len(input.Samples) != 288 {
 		log.Fatal("expected twelve seconds at 24 fps")
@@ -40,8 +41,7 @@ func main() {
 		for j, data := range input.Samples[i*96 : (i+1)*96] {
 			track.Samples = append(track.Samples, cmaf.Sample{Data: data, Duration: 1, IsSync: j == 0})
 		}
-		// Exercise continuation fragments using a smaller byte target, not a different muxer.
-		body, err := cmaf.BuildSingleTrackMediaSegmentWithBudget(uint32(1+i*96), track, cmaf.FragmentBudget{TargetBytes: 4096})
+		body, err := cmaftest.BuildSingleTrackMediaSegmentWithBudget(uint32(1+i*96), track, cmaf.FragmentBudget{TargetBytes: 4096})
 		write(strconv.Itoa(i)+".m4s", body, err)
 	}
 }

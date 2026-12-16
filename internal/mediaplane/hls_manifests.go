@@ -45,7 +45,7 @@ func (s *Service) ServeRemuxPlaylist(ctx context.Context, w http.ResponseWriter,
 	return writeNaturalGOPPlaylist(ctx, w, r, cached, asset, startMS, tq)
 }
 
-// ServeRemuxInit implements Tier 1 Pure-Go CMAF Remux init.mp4 generation via segcache.Store.
+// ServeRemuxInit implements Tier 1 Rust CMAF Remux init.mp4 generation via segcache.Store.
 func (s *Service) ServeRemuxInit(ctx context.Context, w http.ResponseWriter, r *http.Request, assetID int64, track string) error {
 	asset, cached, err := s.loadAssetIndex(ctx, assetID)
 	if err != nil {
@@ -55,33 +55,47 @@ func (s *Service) ServeRemuxInit(ctx context.Context, w http.ResponseWriter, r *
 	if err != nil {
 		return err
 	}
+	streamIdx := cached.index.VideoTrackIdx
+	if !isVideo {
+		streamIdx = cached.index.AudioTracks[audioPos].ContainerTrackIndex
+	}
+
+	key := segcache.SegmentKey{
+		Timeline:      segcache.Timeline{GridMS: s.gridMS, Natural: true},
+		AssetID:       asset.AssetID,
+		MediaRevision: asset.MediaRevision,
+		ProfileHash:   "cmaf-remux",
+		Track:         canonicalTrack,
+		Index:         -1,
+	}
+	compute := func(computeCtx context.Context) ([]byte, error) {
+		if s.remuxEngine == nil {
+			return nil, cmaf.ErrFallback{Reason: "remux_engine_unavailable"}
+		}
+		backend, beErr := s.resolveBackend(computeCtx, asset)
+		if beErr != nil {
+			return nil, beErr
+		}
+		input, cleanup, openErr := s.openRemuxInput(computeCtx, backend, asset)
+		if openErr != nil {
+			return nil, openErr
+		}
+		defer cleanup()
+		initBytes, bErr := s.remuxEngine.BuildInit(computeCtx, input, streamIdx)
+		if bErr != nil {
+			return nil, mapRemuxError(bErr)
+		}
+		return initBytes, nil
+	}
 
 	var data []byte
-	if cached.prebuiltInits != nil {
-		if isVideo {
-			data = cached.prebuiltInits.Video
-		} else if audioPos >= 0 && audioPos < len(cached.prebuiltInits.Audios) {
-			data = cached.prebuiltInits.Audios[audioPos]
-		}
+	if s.segments != nil {
+		data, err = s.segments.GetOrCompute(ctx, key, compute)
+	} else {
+		data, err = compute(ctx)
 	}
-	if len(data) == 0 {
-		key := segcache.SegmentKey{
-			Timeline:      segcache.Timeline{GridMS: s.gridMS, Natural: true},
-			AssetID:       asset.AssetID,
-			MediaRevision: asset.MediaRevision,
-			ProfileHash:   "cmaf-remux",
-			Track:         canonicalTrack,
-			Index:         -1,
-		}
-		data, err = s.segments.GetOrCompute(ctx, key, func(_ context.Context) ([]byte, error) {
-			if isVideo {
-				return cached.index.BuildVideoInitSegment()
-			}
-			return cached.index.BuildAudioInitSegment(audioPos)
-		})
-		if err != nil {
-			return err
-		}
+	if err != nil {
+		return err
 	}
 
 	ct := contentTypeMP4Video

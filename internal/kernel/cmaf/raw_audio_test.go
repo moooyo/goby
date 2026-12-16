@@ -8,47 +8,44 @@ import (
 	"github.com/moooyo/goby/internal/kernel/cmaf/cmaftest"
 )
 
-func TestBuildAndUnmarshalRawAudioSegmentTrueHDAndDTS(t *testing.T) {
-	mkvData, built := buildFullTrackSyntheticMKV(t)
-	idx, err := cmaftest.UnmarshalBuiltIndex(built)
-	if err != nil {
-		t.Fatalf("UnmarshalBuiltIndex: %v", err)
-	}
-	segs := idx.Segments(4000)
-	if len(segs) < 2 {
-		t.Fatalf("expected >= 2 segments, got %d", len(segs))
-	}
-	r := bytes.NewReader(mkvData)
-
-	// AudioTracks[1] is non-CMAF TrueHD 7.1 (TrackNumber=3)
-	rawTHD, err := idx.BuildRawAudioSegment(r, 1, segs[0])
-	if err != nil {
-		t.Fatalf("BuildRawAudioSegment(TrueHD): %v", err)
-	}
-	parsedTHD, err := cmaf.UnmarshalRawAudioSegment(rawTHD)
-	if err != nil {
-		t.Fatalf("UnmarshalRawAudioSegment(TrueHD): %v", err)
-	}
-	if parsedTHD.CodecID != cmaf.RawAudioCodecTrueHD || parsedTHD.Channels != 8 || parsedTHD.SampleRate != 48000 {
-		t.Fatalf("unexpected TrueHD header: %+v", parsedTHD)
-	}
-	if len(parsedTHD.Packets) == 0 || parsedTHD.Packets[0].Data[0] != 0xF8 {
-		t.Fatalf("unexpected TrueHD packets: count=%d", len(parsedTHD.Packets))
+func TestUnmarshalRawAudioSegmentRoundTripAndValidation(t *testing.T) {
+	want := cmaf.RawAudioSegment{
+		Version:        cmaf.RawAudioFormatVersion,
+		CodecID:        cmaf.RawAudioCodecTrueHD,
+		Channels:       8,
+		SampleRate:     48000,
+		Timescale:      48000,
+		BaseDecodeTime: 192000,
+		CodecConfig:    []byte{0x01, 0x02, 0x03},
+		Packets: []cmaf.RawAudioPacket{
+			{Duration: 40, Data: []byte{0xF8, 0x72, 0x6F, 0xBA}},
+			{Duration: 40, Data: []byte{0xF8, 0x72, 0x6F, 0xBB, 0x01}},
+		},
 	}
 
-	// AudioTracks[2] is non-CMAF DTS-HD MA 5.1 (TrackNumber=4)
-	rawDTS, err := idx.BuildRawAudioSegment(r, 2, segs[1])
+	raw := cmaftest.MarshalRawAudioSegment(want)
+	got, err := cmaf.UnmarshalRawAudioSegment(raw)
 	if err != nil {
-		t.Fatalf("BuildRawAudioSegment(DTS): %v", err)
+		t.Fatalf("UnmarshalRawAudioSegment: %v", err)
 	}
-	parsedDTS, err := cmaf.UnmarshalRawAudioSegment(rawDTS)
-	if err != nil {
-		t.Fatalf("UnmarshalRawAudioSegment(DTS): %v", err)
+	if got.Version != want.Version || got.CodecID != want.CodecID || got.Channels != want.Channels ||
+		got.SampleRate != want.SampleRate || got.Timescale != want.Timescale || got.BaseDecodeTime != want.BaseDecodeTime {
+		t.Fatalf("header mismatch: got %+v want %+v", got, want)
 	}
-	if parsedDTS.CodecID != cmaf.RawAudioCodecDTS || parsedDTS.Channels != 6 || parsedDTS.SampleRate != 48000 {
-		t.Fatalf("unexpected DTS header: %+v", parsedDTS)
+	if !bytes.Equal(got.CodecConfig, want.CodecConfig) {
+		t.Fatalf("codec config mismatch: got %x want %x", got.CodecConfig, want.CodecConfig)
 	}
-	if parsedDTS.BaseDecodeTime == 0 || len(parsedDTS.Packets) == 0 || parsedDTS.Packets[0].Data[0] != 0x7F {
-		t.Fatalf("unexpected DTS seg 1 payload: base=%d pkts=%d", parsedDTS.BaseDecodeTime, len(parsedDTS.Packets))
+	if len(got.Packets) != len(want.Packets) || !bytes.Equal(got.Packets[0].Data, want.Packets[0].Data) || !bytes.Equal(got.Packets[1].Data, want.Packets[1].Data) {
+		t.Fatalf("packets mismatch: got %+v", got.Packets)
+	}
+
+	// Verify invalid magic and truncation rejection.
+	bad := append([]byte(nil), raw...)
+	bad[0] = 'X'
+	if _, err := cmaf.UnmarshalRawAudioSegment(bad); err == nil {
+		t.Fatal("expected error for invalid GBRA magic")
+	}
+	if _, err := cmaf.UnmarshalRawAudioSegment(raw[:len(raw)-2]); err == nil {
+		t.Fatal("expected error for truncated GBRA payload")
 	}
 }

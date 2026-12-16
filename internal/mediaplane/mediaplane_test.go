@@ -21,7 +21,6 @@ import (
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/kernel/bif"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
-	"github.com/moooyo/goby/internal/kernel/cmaf/cmaftest"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/blob"
@@ -311,7 +310,7 @@ func TestTier1PureGoCMAFRemuxZeroFFmpeg(t *testing.T) {
 	svc, err := NewService(Config{
 		Signer:       newTestSigner(t),
 		Segments:     segStore,
-		IndexBuilder: testGoMediaIndexBuilder{},
+		RemuxEngine: newTestRemuxEngine(),
 		Assets: &mapAssetResolver{
 			assets: map[int64]AssetMeta{
 				101: {
@@ -448,7 +447,7 @@ func TestTier2DemuxedHybridPureGoVideoAndTranscodedAudioOnly(t *testing.T) {
 	svc, err := NewService(Config{
 		Signer:       newTestSigner(t),
 		Transcoder:   mockTC,
-		IndexBuilder: testGoMediaIndexBuilder{},
+		RemuxEngine: newTestRemuxEngine(),
 		Assets: &mapAssetResolver{
 			assets: map[int64]AssetMeta{
 				202: {
@@ -841,7 +840,7 @@ func TestIndexCacheConcurrentSingleflight(t *testing.T) {
 	countingBackend := &countingReaderAtBackend{Backend: memStore, opens: &openCount}
 	svc, err := NewService(Config{
 		Signer:       newTestSigner(t),
-		IndexBuilder: testGoMediaIndexBuilder{},
+		RemuxEngine: newTestRemuxEngine(),
 		Assets: &mapAssetResolver{
 			assets: map[int64]AssetMeta{
 				55: {
@@ -917,68 +916,12 @@ func hasTopLevelMP4Box(data []byte, boxType string) bool {
 	return false
 }
 
-// buildSyntheticAVMP4Fixture constructs synthetic MP4 bytes and their lockstep
-// BuiltIndex with:
+// buildSyntheticAVMP4Fixture constructs synthetic MP4 bytes and their registered
+// stubRemuxFixture with:
 //   - Track 0: H.264 video (1280x720, 8 seconds, 2 keyframe GOPs at 0s and 4s)
 //   - Track 1: AAC-LC stereo audio (48kHz, 8 seconds)
-func buildSyntheticAVMP4Fixture() ([]byte, *cmaftest.BuiltIndex) {
-	videoSamples := make([][]byte, 8)
-	for i := range videoSamples {
-		nalType := byte(0x41) // non-IDR slice
-		if i == 0 || i == 4 {
-			nalType = 0x65 // IDR slice
-		}
-		nal := []byte{nalType, 0x88, 0x84, byte(i), 0xAA, 0xBB}
-		sample := make([]byte, 4+len(nal))
-		binary.BigEndian.PutUint32(sample[0:4], uint32(len(nal)))
-		copy(sample[4:], nal)
-		videoSamples[i] = sample
-	}
-
-	audioSamples := make([][]byte, 8)
-	for i := range audioSamples {
-		audioSamples[i] = []byte{0x21, 0x10, 0x04, 0x60, 0x8C, 0x1C, byte(i), 0x55}
-	}
-
-	data, built := cmaftest.BuildSyntheticMP4Fixture(cmaftest.SyntheticMP4Spec{
-		MovieTimescale: 1000,
-		MovieDuration:  8000,
-		Video: &cmaftest.SyntheticMP4TrackSpec{
-			ContainerTrackIndex: 0,
-			Config: cmaf.TrackConfig{
-				TrackID:       1,
-				Codec:         cmaf.CodecH264,
-				Timescale:     1000,
-				Width:         1280,
-				Height:        720,
-				Language:      "und",
-				CodecConfig:   makeSampleAVCC(),
-				NALLengthSize: 4,
-			},
-			Samples: videoSamples,
-			STTS:    []cmaftest.MP4STTSEntry{{Count: 8, Delta: 1000}},
-			STSS:    []uint32{1, 5},
-		},
-		Audios: []cmaftest.SyntheticMP4TrackSpec{
-			{
-				ContainerTrackIndex: 1,
-				Config: cmaf.TrackConfig{
-					TrackID:     2,
-					Codec:       cmaf.CodecAAC,
-					Timescale:   48000,
-					SampleRate:  48000,
-					Channels:    2,
-					SampleSize:  16,
-					Language:    "eng",
-					CodecConfig: makeSampleAACASC(2, 3, 2),
-				},
-				Samples: audioSamples,
-				STTS:    []cmaftest.MP4STTSEntry{{Count: 8, Delta: 48000}},
-			},
-		},
-	})
-	cmaftest.RegisterFixture(data, built)
-	return data, built
+func buildSyntheticAVMP4Fixture() ([]byte, *stubRemuxFixture) {
+	return buildStandardMP4StubFixture("av-8s", 2, 128, 32)
 }
 
 func buildSyntheticAVMP4() []byte {
@@ -1073,7 +1016,7 @@ func TestServeHybridMasterSubpathAndPrefixResolution(t *testing.T) {
 
 	svc, err := NewService(Config{
 		Signer:       newTestSigner(t),
-		IndexBuilder: testGoMediaIndexBuilder{},
+		RemuxEngine: newTestRemuxEngine(),
 		Assets: &mapAssetResolver{
 			assets: map[int64]AssetMeta{
 				202: {
@@ -1297,7 +1240,7 @@ func TestDemuxWindowReaderBoundedGOPStream(t *testing.T) {
 	svc, err := NewService(Config{
 		Signer:       newTestSigner(t),
 		Transcoder:   mockTC,
-		IndexBuilder: testGoMediaIndexBuilder{},
+		RemuxEngine: newTestRemuxEngine(),
 		Assets: &mapAssetResolver{
 			assets: map[int64]AssetMeta{
 				501: {
@@ -1496,20 +1439,21 @@ func TestLocalPOSIXBackendSkipsDemuxWindowReaderAndTier3IndexBuild(t *testing.T)
 	}
 
 	t.Run("POSIX backend never attaches DemuxWindowReader and skips Tier 3 index build", func(t *testing.T) {
-		spy := &countingDirectIndexBuilder{inner: testGoMediaIndexBuilder{}}
+		spy := newTestRemuxEngine()
 		mockTC := &mockTranscodeProvider{nodeTag: "posix-node"}
 		svc, err := NewService(Config{
-			Signer:       newTestSigner(t),
-			Transcoder:   mockTC,
-			IndexBuilder: spy,
-			Assets:       &mapAssetResolver{assets: makeAssets(), backend: posixBackend},
+			Signer:      newTestSigner(t),
+			Transcoder:  mockTC,
+			RemuxEngine: spy,
+			Assets:      &mapAssetResolver{assets: makeAssets(), backend: posixBackend},
 		})
 		if err != nil {
 			t.Fatalf("NewService(posix): %v", err)
 		}
+		defer func() { _ = svc.Close() }()
 
 		// Tier 3 video transcode on POSIX MP4 and MKV must NOT attach DemuxWindowReader
-		// and must NOT invoke MediaIndexBuilder.
+		// and must NOT invoke RemuxEngine.BuildIndex.
 		for _, assetID := range []int64{801, 802} {
 			claims := ticket.Claims{UserID: 1, SessionID: 1, AssetID: assetID, MediaRevision: 1, AllowTranscode: true}
 			rec := httptest.NewRecorder()
@@ -1523,8 +1467,8 @@ func TestLocalPOSIXBackendSkipsDemuxWindowReaderAndTier3IndexBuild(t *testing.T)
 					assetID, last.DemuxWindowReader != nil, last.DemuxInputFormat)
 			}
 		}
-		if got := spy.calls.Load(); got != 0 {
-			t.Fatalf("Tier 3 POSIX transcode invoked MediaIndexBuilder %d times, want 0", got)
+		if got := spy.buildCalls.Load(); got != 0 {
+			t.Fatalf("Tier 3 POSIX transcode invoked BuildIndex %d times, want 0", got)
 		}
 
 		// Tier 2 hybrid audio on POSIX MP4 and MKV must NOT attach DemuxWindowReader,
@@ -1554,13 +1498,13 @@ func TestLocalPOSIXBackendSkipsDemuxWindowReaderAndTier3IndexBuild(t *testing.T)
 	})
 
 	t.Run("non-POSIX MemoryBackend attaches OpenRemoteRangeURL in Tier 2 and Tier 3", func(t *testing.T) {
-		spy := &countingDirectIndexBuilder{inner: testGoMediaIndexBuilder{}}
+		spy := newTestRemuxEngine()
 		mockTC := &mockTranscodeProvider{nodeTag: "remote-node"}
 		svc, err := NewService(Config{
-			Signer:       newTestSigner(t),
-			Transcoder:   mockTC,
-			IndexBuilder: spy,
-			Assets:       &mapAssetResolver{assets: makeAssets(), backend: memBackend},
+			Signer:      newTestSigner(t),
+			Transcoder:  mockTC,
+			RemuxEngine: spy,
+			Assets:      &mapAssetResolver{assets: makeAssets(), backend: memBackend},
 		})
 		if err != nil {
 			t.Fatalf("NewService(mem): %v", err)
@@ -1602,80 +1546,14 @@ func TestLocalPOSIXBackendSkipsDemuxWindowReaderAndTier3IndexBuild(t *testing.T)
 		}
 		// Only Tier 2 Hybrid Audio builds the natural-GOP index; Tier 3 remote transcode
 		// hands the loopback Range proxy URL directly to libavformat without indexing.
-		if got := spy.calls.Load(); got != 2 {
-			t.Fatalf("non-POSIX Tier 2 hybrid audio invoked MediaIndexBuilder %d times, want 2", got)
+		if got := spy.buildCalls.Load(); got != 2 {
+			t.Fatalf("non-POSIX Tier 2 hybrid audio invoked BuildIndex %d times, want 2", got)
 		}
 	})
 }
 
-func buildMultiGOPSyntheticAVMP4Fixture(numGOPs, framesPerGOP, videoPayloadBytes, audioPayloadBytes int) ([]byte, *cmaftest.BuiltIndex) {
-	totalFrames := numGOPs * framesPerGOP
-	videoSamples := make([][]byte, totalFrames)
-	stss := make([]uint32, 0, numGOPs)
-	for i := range totalFrames {
-		nalType := byte(0x41)
-		if i%framesPerGOP == 0 {
-			nalType = 0x65
-			stss = append(stss, uint32(i+1))
-		}
-		nal := make([]byte, max(6, videoPayloadBytes))
-		nal[0] = nalType
-		nal[1] = 0x88
-		nal[2] = byte(i)
-		sample := make([]byte, 4+len(nal))
-		binary.BigEndian.PutUint32(sample[0:4], uint32(len(nal)))
-		copy(sample[4:], nal)
-		videoSamples[i] = sample
-	}
-
-	audioSamples := make([][]byte, totalFrames)
-	for i := range totalFrames {
-		s := make([]byte, max(8, audioPayloadBytes))
-		s[0] = 0x21
-		s[1] = 0x10
-		s[2] = byte(i)
-		audioSamples[i] = s
-	}
-
-	data, built := cmaftest.BuildSyntheticMP4Fixture(cmaftest.SyntheticMP4Spec{
-		MovieTimescale: 1000,
-		MovieDuration:  uint64(totalFrames * 1000),
-		Video: &cmaftest.SyntheticMP4TrackSpec{
-			ContainerTrackIndex: 0,
-			Config: cmaf.TrackConfig{
-				TrackID:       1,
-				Codec:         cmaf.CodecH264,
-				Timescale:     1000,
-				Width:         1280,
-				Height:        720,
-				Language:      "und",
-				CodecConfig:   makeSampleAVCC(),
-				NALLengthSize: 4,
-			},
-			Samples: videoSamples,
-			STTS:    []cmaftest.MP4STTSEntry{{Count: uint32(totalFrames), Delta: 1000}},
-			STSS:    stss,
-		},
-		Audios: []cmaftest.SyntheticMP4TrackSpec{
-			{
-				ContainerTrackIndex: 1,
-				Config: cmaf.TrackConfig{
-					TrackID:     2,
-					Codec:       cmaf.CodecAAC,
-					Timescale:   48000,
-					SampleRate:  48000,
-					Channels:    2,
-					SampleSize:  16,
-					Language:    "eng",
-					CodecConfig: makeSampleAACASC(2, 3, 2),
-				},
-				Samples: audioSamples,
-				STTS:    []cmaftest.MP4STTSEntry{{Count: uint32(totalFrames), Delta: 48000}},
-			},
-		},
-	})
-	cmaftest.RegisterFixture(data, built)
-	return data, built
+func buildMultiGOPSyntheticAVMP4Fixture(numGOPs, framesPerGOP, videoPayloadBytes, audioPayloadBytes int) ([]byte, *stubRemuxFixture) {
+	return buildStandardMP4StubFixture(fmt.Sprintf("mgop-%d-%d-%d-%d", numGOPs, framesPerGOP, videoPayloadBytes, audioPayloadBytes), numGOPs, videoPayloadBytes, audioPayloadBytes)
 }
 
 func buildMultiGOPSyntheticAVMP4(numGOPs, framesPerGOP, videoPayloadBytes, audioPayloadBytes int) []byte {
@@ -1752,73 +1630,55 @@ func firstTFDTBaseDecodeTime(moofPayload []byte) (uint64, bool) {
 // and Tier 2 hybrid audio playlist/schedule alignment can be asserted against
 // non-4.0s boundaries.
 func buildVariableGOPSyntheticAVMP4(gopDurationsSec []int) []byte {
-	totalFrames := 0
-	var stss []uint32
-	for _, gopSec := range gopDurationsSec {
-		stss = append(stss, uint32(totalFrames+1))
-		totalFrames += gopSec
+	var (
+		curMS int64
+		segs  []RemuxSegmentEntry
+		kfs   []RemuxKeyframe
+	)
+	for i, gopSec := range gopDurationsSec {
+		durMS := int64(gopSec) * 1000
+		off := int64(4096 + i*4096)
+		segs = append(segs, RemuxSegmentEntry{
+			Index:          i,
+			StartMS:        curMS,
+			EndMS:          curMS + durMS,
+			KeyframeTimeMS: curMS,
+			ByteOffset:     off,
+		})
+		kfs = append(kfs, RemuxKeyframe{SampleIndex: i, PTS: curMS, DTS: curMS, TimeMS: curMS, Offset: off})
+		curMS += durMS
 	}
-
-	videoSamples := make([][]byte, totalFrames)
-	syncSet := make(map[int]bool, len(stss))
-	for _, s := range stss {
-		syncSet[int(s-1)] = true
-	}
-	for i := range totalFrames {
-		nalType := byte(0x41)
-		if syncSet[i] {
-			nalType = 0x65
-		}
-		nal := []byte{nalType, 0x88, byte(i), 0x11, 0x22, 0x33}
-		sample := make([]byte, 4+len(nal))
-		binary.BigEndian.PutUint32(sample[0:4], uint32(len(nal)))
-		copy(sample[4:], nal)
-		videoSamples[i] = sample
-	}
-
-	audioSamples := make([][]byte, totalFrames)
-	for i := range totalFrames {
-		audioSamples[i] = []byte{0x21, 0x10, byte(i), 0x00, 0xaa, 0xbb, 0xcc, 0xdd}
-	}
-
-	data, built := cmaftest.BuildSyntheticMP4Fixture(cmaftest.SyntheticMP4Spec{
-		MovieTimescale: 1000,
-		MovieDuration:  uint64(totalFrames * 1000),
-		Video: &cmaftest.SyntheticMP4TrackSpec{
-			ContainerTrackIndex: 0,
-			Config: cmaf.TrackConfig{
-				TrackID:       1,
-				Codec:         cmaf.CodecH264,
-				Timescale:     1000,
-				Width:         1280,
-				Height:        720,
-				Language:      "und",
-				CodecConfig:   makeSampleAVCC(),
-				NALLengthSize: 4,
+	data := makeStubMediaBytes(fmt.Sprintf("STUB-VARGOP-%v-", gopDurationsSec), 4096+len(gopDurationsSec)*4096)
+	registerStubRemuxFixture(data, &stubRemuxFixture{
+		Index: &RemuxIndex{
+			Container:        "mp4",
+			DurationMS:       curMS,
+			GridMS:           4000,
+			VideoStreamIndex: 0,
+			VideoTrack: &RemuxVideoTrack{
+				StreamIndex: 0,
+				Codec:       "h264",
+				CMAFMuxable: true,
+				Timescale:   1000,
+				Width:       1280,
+				Height:      720,
+				CodecConfig: makeSampleAVCC(),
 			},
-			Samples: videoSamples,
-			STTS:    []cmaftest.MP4STTSEntry{{Count: uint32(totalFrames), Delta: 1000}},
-			STSS:    stss,
-		},
-		Audios: []cmaftest.SyntheticMP4TrackSpec{
-			{
-				ContainerTrackIndex: 1,
-				Config: cmaf.TrackConfig{
-					TrackID:     2,
-					Codec:       cmaf.CodecAAC,
-					Timescale:   48000,
-					SampleRate:  48000,
-					Channels:    2,
-					SampleSize:  16,
-					Language:    "eng",
-					CodecConfig: makeSampleAACASC(2, 3, 2),
-				},
-				Samples: audioSamples,
-				STTS:    []cmaftest.MP4STTSEntry{{Count: uint32(totalFrames), Delta: 48000}},
-			},
+			AudioTracks: []RemuxAudioTrack{{
+				StreamIndex: 1,
+				Codec:       "aac",
+				CMAFMuxable: true,
+				Timescale:   48000,
+				SampleRate:  48000,
+				Channels:    2,
+				SampleSize:  16,
+				Language:    "eng",
+				CodecConfig: makeSampleAACASC(2, 3, 2),
+			}},
+			Keyframes: kfs,
+			Segments:  segs,
 		},
 	})
-	cmaftest.RegisterFixture(data, built)
 	return data
 }
 
@@ -1848,7 +1708,7 @@ func TestTier2HybridAudioNaturalGOPPlaylistAndScheduleAlignment(t *testing.T) {
 	svc, err := NewService(Config{
 		Signer:       newTestSigner(t),
 		Transcoder:   mockTC,
-		IndexBuilder: testGoMediaIndexBuilder{},
+		RemuxEngine: newTestRemuxEngine(),
 		Assets: &mapAssetResolver{
 			assets: map[int64]AssetMeta{
 				601: {

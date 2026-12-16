@@ -3,7 +3,6 @@ package emby
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -17,148 +16,137 @@ import (
 	"github.com/moooyo/goby/internal/kernel/idcodec"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
+	"github.com/moooyo/goby/internal/platform/segcache"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
-type testGoMediaIndexBuilder struct{}
-
-var _ mediaplane.MediaIndexBuilder = testGoMediaIndexBuilder{}
-
-func (testGoMediaIndexBuilder) BuildDirectMediaIndex(
-	ctx context.Context,
-	backend storage.Backend,
-	relPath string,
-	videoIdx int,
-	audioIdxs []int,
-) (*cmaf.MultiAudioIndex, *cmaf.PrebuiltInits, error) {
-	ra, size, err := backend.OpenReaderAt(ctx, relPath)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer func() { _ = ra.Close() }()
-
-	return cmaftest.BuildRegisteredDirectIndex(ra, size, videoIdx, audioIdxs)
+type embyStubRemuxEngine struct {
+	idx      *mediaplane.RemuxIndex
+	textSubs map[int]map[string][]byte
 }
 
-func buildMinimalSubtitleMKV(t *testing.T) []byte {
-	t.Helper()
-	ebmlID := func(id uint32) []byte {
-		switch {
-		case id <= 0xFF:
-			return []byte{byte(id)}
-		case id <= 0xFFFF:
-			return []byte{byte(id >> 8), byte(id)}
-		case id <= 0xFFFFFF:
-			return []byte{byte(id >> 16), byte(id >> 8), byte(id)}
-		default:
-			return []byte{byte(id >> 24), byte(id >> 16), byte(id >> 8), byte(id)}
-		}
-	}
-	ebmlSz := func(sz uint64) []byte {
-		for n := uint(1); n <= 8; n++ {
-			if sz <= (uint64(1)<<(7*n))-2 {
-				var tmp [8]byte
-				v := sz
-				for i := int(n) - 1; i >= 0; i-- {
-					tmp[i] = byte(v & 0xFF)
-					v >>= 8
-				}
-				tmp[0] |= byte(0x80) >> (n - 1)
-				return append([]byte(nil), tmp[:n]...)
-			}
-		}
-		return []byte{0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}
-	}
-	el := func(id uint32, p []byte) []byte { return append(append(ebmlID(id), ebmlSz(uint64(len(p)))...), p...) }
-	uEl := func(id uint32, v uint64) []byte {
-		var b [8]byte
-		binary.BigEndian.PutUint64(b[:], v)
-		i := 0
-		for i < 7 && b[i] == 0 {
-			i++
-		}
-		return el(id, b[i:])
-	}
-	f64El := func(id uint32, v float64) []byte {
-		var b bytes.Buffer
-		_ = binary.Write(&b, binary.BigEndian, v)
-		return el(id, b.Bytes())
-	}
-	blk := func(tn uint64, rel int16, key bool, p []byte) []byte {
-		out := ebmlSz(tn)
-		out = binary.BigEndian.AppendUint16(out, uint16(rel))
-		var fl byte
-		if key {
-			fl = 0x80
-		}
-		return append(append(out, fl), p...)
-	}
+var _ mediaplane.RemuxEngine = (*embyStubRemuxEngine)(nil)
 
-	avcc := []byte{0x01, 0x64, 0x00, 0x28, 0xFF, 0xE1, 0x00, 0x04, 0x67, 0x64, 0x00, 0x28, 0x01, 0x00, 0x04, 0x68, 0xEE, 0x3C, 0x80}
-	assHdr := []byte("[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
-	info := el(0x1549A966, append(uEl(0x2AD7B1, 1_000_000), f64El(0x4489, 4000.0)...))
-	vTr := el(0xAE, bytes.Join([][]byte{
-		uEl(0xD7, 1), uEl(0x83, 1), uEl(0x23E383, 1_000_000_000),
-		el(0x86, []byte("V_MPEG4/ISO/AVC")), el(0x63A2, avcc),
-		el(0xE0, append(uEl(0xB0, 1280), uEl(0xBA, 720)...)),
-	}, nil))
-	srtTr := el(0xAE, bytes.Join([][]byte{
-		uEl(0xD7, 2), uEl(0x83, 17), el(0x22B59C, []byte("eng")), el(0x86, []byte("S_TEXT/UTF8")),
-	}, nil))
-	assTr := el(0xAE, bytes.Join([][]byte{
-		uEl(0xD7, 3), uEl(0x83, 17), el(0x22B59C, []byte("zho")), el(0x86, []byte("S_TEXT/ASS")), el(0x63A2, assHdr),
-	}, nil))
-	tracks := el(0x1654AE6B, bytes.Join([][]byte{vTr, srtTr, assTr}, nil))
-
-	idr := append(binary.BigEndian.AppendUint32(nil, 4), 0x65, 0x01, 0x02, 0x03)
-	cBody := bytes.Join([][]byte{
-		uEl(0xE7, 0),
-		el(0xA3, blk(1, 0, true, idr)),
-		el(0xA0, append(el(0xA1, blk(2, 1000, false, []byte("Emby on-the-fly VTT"))), uEl(0x9B, 2000)...)),
-		el(0xA0, append(el(0xA1, blk(3, 1500, false, []byte(`0,0,Default,,0,0,0,,Emby on-the-fly ASS`))), uEl(0x9B, 1500)...)),
-	}, nil)
-	cl := el(0x1F43B675, cBody)
-	cPos := uint64(len(info) + len(tracks))
-	cues := el(0x1C53BB6B, el(0xBB, append(uEl(0xB3, 0), el(0xB7, append(uEl(0xF7, 1), uEl(0xF1, cPos)...))...)))
-	ebmlHdr := el(0x1A45DFA3, el(0x4282, []byte("matroska")))
-	segBody := bytes.Join([][]byte{info, tracks, cl, cues}, nil)
-	segElem := el(0x18538067, segBody)
-	mkvBytes := append(ebmlHdr, segElem...)
-	segDataOff := int64(len(mkvBytes) - len(segBody))
-	cueEntries := []cmaftest.MKVCueEntry{{CueTime: 0, TimeMS: 0, ClusterOffset: segDataOff + int64(cPos)}}
-	vCfg := cmaf.TrackConfig{
-		TrackID:       1,
-		Codec:         cmaf.CodecH264,
-		Timescale:     1000,
-		Duration:      4000,
-		Language:      "und",
-		Width:         1280,
-		Height:        720,
-		CodecConfig:   avcc,
-		NALLengthSize: 4,
-	}
-	built := &cmaftest.BuiltIndex{
-		Container:     "mkv",
-		DurationMS:    4000,
-		VideoTrack:    &vCfg,
-		VideoTrackIdx: 0,
-		SubtitleTracks: []cmaf.SubtitleTrack{
-			{ContainerTrackIndex: 1, TrackNumber: 2, CodecID: "S_TEXT/UTF8", Language: "eng"},
-			{ContainerTrackIndex: 2, TrackNumber: 3, CodecID: "S_TEXT/ASS", Language: "zho", CodecPrivate: assHdr},
-		},
-		Keyframes: cmaftest.BuildMKVKeyframes(1000, 1_000_000, cueEntries),
-		MKV: &cmaftest.MKVIndexData{
-			FileSize:       int64(len(mkvBytes)),
-			SegDataOffset:  segDataOff,
-			SegEndOffset:   int64(len(mkvBytes)),
-			TimestampScale: 1_000_000,
-			Video:          &cmaftest.MKVTrackInfo{TrackNumber: 1, DefaultDurNs: 1_000_000_000},
-			RawHeader:      cmaftest.BuildMKVRawHeader(ebmlHdr, info, tracks),
-			Cues:           cueEntries,
+func newDefaultEmbyMP4RemuxEngine() *embyStubRemuxEngine {
+	return &embyStubRemuxEngine{
+		idx: &mediaplane.RemuxIndex{
+			Container:        "mp4",
+			DurationMS:       8000,
+			GridMS:           4000,
+			VideoStreamIndex: 0,
+			VideoTrack: &mediaplane.RemuxVideoTrack{
+				StreamIndex: 0,
+				Codec:       "h264",
+				CMAFMuxable: true,
+				Timescale:   1000,
+				Width:       1280,
+				Height:      720,
+				CodecConfig: makeTestAVCC(),
+			},
+			AudioTracks: []mediaplane.RemuxAudioTrack{{
+				StreamIndex: 1,
+				Codec:       "aac",
+				CMAFMuxable: true,
+				Timescale:   48000,
+				SampleRate:  48000,
+				Channels:    2,
+				SampleSize:  16,
+				Language:    "eng",
+				CodecConfig: []byte{0x11, 0x90},
+			}},
+			Segments: []mediaplane.RemuxSegmentEntry{
+				{Index: 0, StartMS: 0, EndMS: 4000, KeyframeTimeMS: 0, StartSample: 0, EndSample: 4},
+				{Index: 1, StartMS: 4000, EndMS: 8000, KeyframeTimeMS: 4000, StartSample: 4, EndSample: 8},
+			},
 		},
 	}
-	cmaftest.RegisterFixture(mkvBytes, built)
-	return mkvBytes
+}
+
+func (e *embyStubRemuxEngine) BuildIndex(_ context.Context, _ mediaplane.RemuxInput, _ int64, _ int, _ []int) (*mediaplane.RemuxIndex, error) {
+	return e.idx, nil
+}
+
+func (e *embyStubRemuxEngine) BuildInit(_ context.Context, _ mediaplane.RemuxInput, streamIdx int) ([]byte, error) {
+	if e.idx.VideoTrack != nil && streamIdx == e.idx.VideoStreamIndex {
+		return cmaftest.BuildInitSegment([]cmaf.TrackConfig{*e.idx.VideoTrackConfig()})
+	}
+	for _, a := range e.idx.AudioTrackMetas() {
+		if a.ContainerTrackIndex == streamIdx {
+			return cmaftest.BuildInitSegment([]cmaf.TrackConfig{a.Config})
+		}
+	}
+	return nil, mediaplane.ErrTrackNotFound
+}
+
+func (e *embyStubRemuxEngine) buildSegBytes(req mediaplane.RemuxSegmentRequest) ([]byte, mediaplane.RemuxSegmentResult, error) {
+	durMS := max(int64(1), req.EndMS-req.StartMS)
+	var track cmaf.SegmentTrack
+	if e.idx.VideoTrack != nil && req.StreamIndex == e.idx.VideoStreamIndex {
+		track = cmaf.SegmentTrack{
+			TrackID:             1,
+			Codec:               cmaf.CodecH264,
+			Timescale:           1000,
+			BaseMediaDecodeTime: uint64(max(int64(0), req.StartMS)),
+			Samples:             []cmaf.Sample{{Data: []byte{0, 0, 0, 2, 0x65, 0x88}, Duration: uint32(durMS), IsSync: true}},
+		}
+	} else {
+		track = cmaf.SegmentTrack{
+			TrackID:             1,
+			Codec:               cmaf.CodecAAC,
+			Timescale:           48000,
+			BaseMediaDecodeTime: uint64(max(int64(0), req.StartMS)) * 48,
+			Samples:             []cmaf.Sample{{Data: []byte{0x21, 0x10, 0x04, 0x60}, Duration: uint32(durMS * 48), IsSync: true}},
+		}
+	}
+	seg, err := cmaftest.BuildMediaSegment(max(req.SequenceNumber, uint32(1)), []cmaf.SegmentTrack{track})
+	if err != nil {
+		return nil, mediaplane.RemuxSegmentResult{}, err
+	}
+	return seg, mediaplane.RemuxSegmentResult{
+		BytesWritten:       int64(len(seg)),
+		ArenaOffset:        req.ArenaOffset,
+		FragmentCount:      1,
+		SampleCount:        1,
+		BaseDecodeTime:     track.BaseMediaDecodeTime,
+		Timescale:          track.Timescale,
+		NextSequenceNumber: max(req.SequenceNumber, uint32(1)) + 1,
+	}, nil
+}
+
+func (e *embyStubRemuxEngine) RemuxSegment(_ context.Context, _ mediaplane.RemuxInput, req mediaplane.RemuxSegmentRequest) ([]byte, mediaplane.RemuxSegmentResult, error) {
+	return e.buildSegBytes(req)
+}
+
+func (e *embyStubRemuxEngine) RemuxSegmentToArena(_ context.Context, _ mediaplane.RemuxInput, req mediaplane.RemuxSegmentRequest, arena *segcache.ArenaFile) (mediaplane.RemuxSegmentResult, error) {
+	seg, res, err := e.buildSegBytes(req)
+	if err != nil {
+		return mediaplane.RemuxSegmentResult{}, err
+	}
+	if _, err := arena.File().WriteAt(seg, req.ArenaOffset); err != nil {
+		return mediaplane.RemuxSegmentResult{}, err
+	}
+	return res, nil
+}
+
+func (e *embyStubRemuxEngine) RemuxRawAudio(context.Context, mediaplane.RemuxInput, mediaplane.RemuxRawAudioRequest) ([]byte, mediaplane.RemuxRawAudioResult, error) {
+	return nil, mediaplane.RemuxRawAudioResult{}, cmaf.ErrUnsupported
+}
+
+func (e *embyStubRemuxEngine) RemuxRawAudioToArena(context.Context, mediaplane.RemuxInput, mediaplane.RemuxRawAudioRequest, *segcache.ArenaFile) (mediaplane.RemuxRawAudioResult, error) {
+	return mediaplane.RemuxRawAudioResult{}, cmaf.ErrUnsupported
+}
+
+func (e *embyStubRemuxEngine) ExtractTextSubtitles(_ context.Context, _ mediaplane.RemuxInput, streamIdx int, format string, _, _ int64) (mediaplane.ExtractTextSubsResult, error) {
+	if m := e.textSubs[streamIdx]; m != nil {
+		if data, ok := m[format]; ok {
+			return mediaplane.ExtractTextSubsResult{Data: data, BytesWritten: int64(len(data)), Format: format, CueCount: 1}, nil
+		}
+	}
+	return mediaplane.ExtractTextSubsResult{}, cmaf.ErrUnsupported
+}
+
+func (e *embyStubRemuxEngine) ExtractPGSWindow(context.Context, mediaplane.RemuxInput, int, int64, int64) (mediaplane.ExtractPGSWindowResult, error) {
+	return mediaplane.ExtractPGSWindowResult{}, cmaf.ErrUnsupported
 }
 
 type singleMKVAssetResolver struct {
@@ -175,20 +163,50 @@ func (r *singleMKVAssetResolver) ResolveAsset(_ context.Context, assetID int64) 
 
 func TestEmbySubtitleOnTheFlyMKVFallbackWhenBlobKeyEmpty(t *testing.T) {
 	ctx := context.Background()
-	mkvBytes := buildMinimalSubtitleMKV(t)
+	mkvBytes := []byte("stub-mkv-subtitle-fixture")
 	memStore, err := storage.NewMemoryBackendFromMap(map[string][]byte{"movies/sub.mkv": mkvBytes})
 	if err != nil {
 		t.Fatalf("NewMemoryBackendFromMap: %v", err)
 	}
 	defer func() { _ = memStore.Close() }()
 
+	assHdr := "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.50,0:00:03.00,Default,,0,0,0,,Emby on-the-fly ASS\n"
+	remuxEng := &embyStubRemuxEngine{
+		idx: &mediaplane.RemuxIndex{
+			Container:        "mkv",
+			DurationMS:       4000,
+			GridMS:           4000,
+			VideoStreamIndex: 0,
+			VideoTrack: &mediaplane.RemuxVideoTrack{
+				StreamIndex: 0,
+				Codec:       "h264",
+				CMAFMuxable: true,
+				Timescale:   1000,
+				Width:       1280,
+				Height:      720,
+				CodecConfig: makeTestAVCC(),
+			},
+			SubtitleTracks: []mediaplane.RemuxSubtitleTrack{
+				{StreamIndex: 1, Codec: "srt", IsText: true, Language: "eng"},
+				{StreamIndex: 2, Codec: "ass", IsText: true, Language: "zho"},
+			},
+			Segments: []mediaplane.RemuxSegmentEntry{
+				{Index: 0, StartMS: 0, EndMS: 4000},
+			},
+		},
+		textSubs: map[int]map[string][]byte{
+			1: {"vtt": []byte("WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nEmby on-the-fly VTT\n")},
+			2: {"ass": []byte(assHdr)},
+		},
+	}
+
 	signer, err := ticket.NewSigner(ticket.KeyRing{ActiveEpoch: 1, Keys: map[uint32][]byte{1: bytes.Repeat([]byte("e"), 32)}})
 	if err != nil {
 		t.Fatalf("NewSigner: %v", err)
 	}
 	mpSvc, err := mediaplane.NewService(mediaplane.Config{
-		Signer:       signer,
-		IndexBuilder: testGoMediaIndexBuilder{},
+		Signer:      signer,
+		RemuxEngine: remuxEng,
 		Assets: &singleMKVAssetResolver{
 			meta: mediaplane.AssetMeta{
 				AssetID:       9001,

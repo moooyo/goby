@@ -52,9 +52,10 @@ func startBackgroundMediaCost(t *testing.T, ctx context.Context, dir string, pre
 			t.Errorf("probe: dur=%d err=%v", facts.DurationMS, err)
 			return jobs.PermanentError(fmt.Errorf("bad probe"))
 		}
-		idx, _, idxErr := media.BuildDirectMediaIndexPureGo(ctx, backend, "sample.mp4", 0, []int{1})
+		remuxEng := media.NewRustRemuxEngine(pool)
+		idx, idxErr := remuxEng.BuildIndex(ctx, media.RustRemuxInput{Backend: backend, RelPath: "sample.mp4"}, 4000, 0, []int{1})
 		if idxErr != nil || idx == nil {
-			t.Errorf("direct index: err=%v", idxErr)
+			t.Errorf("rust build_index: err=%v", idxErr)
 			return jobs.PermanentError(fmt.Errorf("bad index"))
 		}
 		subs, _, err := media.RunExtractSubtitles(ctx, pool, backend, "caption.mkv", []int{2}, false)

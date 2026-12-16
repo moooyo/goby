@@ -16,6 +16,7 @@ import (
 
 	"github.com/moooyo/goby/internal/core/media"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
+	"github.com/moooyo/goby/internal/kernel/cmaf/cmaftest"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/platform/segcache"
 	"github.com/moooyo/goby/internal/platform/storage"
@@ -378,7 +379,7 @@ func TestLoopbackRangeProxy_LiveRustRemuxEndToEnd(t *testing.T) {
 		t.Fatalf("BuildInit via loopback Range proxy: %v", err)
 	}
 	seenInit := map[string]int{}
-	if err := cmaf.WalkMP4Boxes(initBytes, func(b cmaf.MP4Box) error { seenInit[b.Type]++; return nil }); err != nil {
+	if err := cmaftest.WalkMP4Boxes(initBytes, func(b cmaftest.MP4Box) error { seenInit[b.Type]++; return nil }); err != nil {
 		cleanup()
 		t.Fatalf("WalkMP4Boxes(init): %v", err)
 	}
@@ -411,7 +412,7 @@ func TestLoopbackRangeProxy_LiveRustRemuxEndToEnd(t *testing.T) {
 		t.Fatalf("arena.ReadRange: %v", err)
 	}
 	seenSeg := map[string]int{}
-	if err := cmaf.WalkMP4Boxes(segBytes, func(b cmaf.MP4Box) error { seenSeg[b.Type]++; return nil }); err != nil {
+	if err := cmaftest.WalkMP4Boxes(segBytes, func(b cmaftest.MP4Box) error { seenSeg[b.Type]++; return nil }); err != nil {
 		cleanup()
 		t.Fatalf("WalkMP4Boxes(seg): %v", err)
 	}

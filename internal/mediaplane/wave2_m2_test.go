@@ -44,8 +44,8 @@ func TestWave2DecoupledTier3CrossAudioSegcacheSharingAndSubtitles(t *testing.T) 
 		Signer:       newTestSigner(t),
 		Segments:     segStore,
 		DerivedBlobs: blobStore,
-		Transcoder:   mockTC,
-		IndexBuilder: testGoMediaIndexBuilder{},
+		Transcoder:  mockTC,
+		RemuxEngine: newTestRemuxEngine(),
 		Assets: &mapAssetResolver{
 			assets: map[int64]AssetMeta{
 				9501: {
@@ -224,7 +224,7 @@ func TestWave2PlayableSegmentsWindowAcrossAllTiers(t *testing.T) {
 		DerivedBlobs:   blobStore,
 		Transcoder:     mockTC,
 		GridDurationMS: 4000,
-		IndexBuilder:   testGoMediaIndexBuilder{},
+		RemuxEngine:    newTestRemuxEngine(),
 		Assets: &mapAssetResolver{
 			assets: map[int64]AssetMeta{
 				9601: {

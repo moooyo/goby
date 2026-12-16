@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/core/compute"
+	"github.com/moooyo/goby/internal/core/media"
 	"github.com/moooyo/goby/internal/kernel/hwspec"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
@@ -878,34 +879,30 @@ func TestMediaQualityRegressionGate(t *testing.T) {
 
 	t.Run("AVSyncAndPTSMonotonicity_AcrossTiersAndRandomSeek", func(t *testing.T) {
 		workDir := t.TempDir()
+		remuxEng := startTestRustRemuxEngine(t, ctx)
 
-		// --- Tier 1: Pure-Go Direct CMAF Indexing + Remux ---
+		// --- Tier 1: Rust CMAF Indexing + Remux ---
 		f, err := os.Open(sdrFixturePath)
 		if err != nil {
 			t.Fatalf("open SDR fixture: %v", err)
 		}
 		defer func() { _ = f.Close() }()
 
-		rtIdx, prebuilt := buildIndexPureGo(t, ctx, sdrFixturePath, 0, []int{1})
-		var videoInit, audioInit []byte
-		if prebuilt != nil && len(prebuilt.Video) > 0 {
-			videoInit = prebuilt.Video
-		} else {
-			videoInit, err = rtIdx.BuildVideoInitSegment()
-			if err != nil {
-				t.Fatalf("BuildVideoInitSegment: %v", err)
-			}
+		in := media.RustRemuxInput{File: f}
+		rtIdx, err := remuxEng.BuildIndex(ctx, in, 4000, 0, []int{1})
+		if err != nil {
+			t.Fatalf("BuildIndex: %v", err)
 		}
-		if prebuilt != nil && len(prebuilt.Audios) == 1 && len(prebuilt.Audios[0]) > 0 {
-			audioInit = prebuilt.Audios[0]
-		} else {
-			audioInit, err = rtIdx.BuildAudioInitSegment(0)
-			if err != nil {
-				t.Fatalf("BuildAudioInitSegment(0): %v", err)
-			}
+		videoInit, err := remuxEng.BuildInit(ctx, in, rtIdx.VideoStreamIndex)
+		if err != nil {
+			t.Fatalf("BuildInit(video): %v", err)
+		}
+		audioInit, err := remuxEng.BuildInit(ctx, in, rtIdx.AudioTracks[0].StreamIndex)
+		if err != nil {
+			t.Fatalf("BuildInit(audio): %v", err)
 		}
 
-		segs := rtIdx.Segments(4000)
+		segs := rtIdx.SegmentSpecs()
 		if len(segs) < 2 {
 			t.Fatalf("expected >=2 Tier 1 segments for 8s fixture, got %d", len(segs))
 		}
@@ -914,13 +911,27 @@ func TestMediaQualityRegressionGate(t *testing.T) {
 		tier1Vid.Write(videoInit)
 		tier1Aud.Write(audioInit)
 		for i, seg := range segs {
-			vSeg, verr := rtIdx.BuildVideoMediaSegment(f, uint32(i+1), seg)
+			vSeg, _, verr := remuxEng.RemuxSegment(ctx, in, media.RemuxSegmentRequest{
+				StreamIndex:    rtIdx.VideoStreamIndex,
+				TrackID:        1,
+				StartMS:        seg.StartMS,
+				EndMS:          seg.EndMS,
+				SequenceNumber: uint32(i + 1),
+				IsLastSegment:  i == len(segs)-1,
+			})
 			if verr != nil {
-				t.Fatalf("BuildVideoMediaSegment(%d): %v", i, verr)
+				t.Fatalf("RemuxSegment(video, %d): %v", i, verr)
 			}
-			aSeg, aerr := rtIdx.BuildAudioMediaSegment(f, 0, uint32(i+1), seg)
+			aSeg, _, aerr := remuxEng.RemuxSegment(ctx, in, media.RemuxSegmentRequest{
+				StreamIndex:    rtIdx.AudioTracks[0].StreamIndex,
+				TrackID:        1,
+				StartMS:        seg.StartMS,
+				EndMS:          seg.EndMS,
+				SequenceNumber: uint32(i + 1),
+				IsLastSegment:  i == len(segs)-1,
+			})
 			if aerr != nil {
-				t.Fatalf("BuildAudioMediaSegment(%d): %v", i, aerr)
+				t.Fatalf("RemuxSegment(audio, %d): %v", i, aerr)
 			}
 			tier1Vid.Write(vSeg)
 			tier1Aud.Write(aSeg)
@@ -1150,33 +1161,40 @@ func TestMediaQualityRegressionGate(t *testing.T) {
 				hdrEnc, srcV.ColorPrimaries, srcV.ColorTransfer, srcV.ColorSpace)
 		}
 
+		remuxEng := startTestRustRemuxEngine(t, ctx)
 		f, err := os.Open(hdrSrcPath)
 		if err != nil {
 			t.Fatalf("open HDR10 fixture: %v", err)
 		}
 		defer func() { _ = f.Close() }()
 
-		rtIdx, prebuilt := buildIndexPureGo(t, ctx, hdrSrcPath, 0, nil)
+		in := media.RustRemuxInput{File: f}
+		rtIdx, err := remuxEng.BuildIndex(ctx, in, 4000, 0, nil)
+		if err != nil {
+			t.Fatalf("BuildIndex(HDR10): %v", err)
+		}
 		if rtIdx.VideoTrack == nil || rtIdx.VideoTrack.ColorInfo == nil {
 			t.Fatalf("expected non-nil VideoTrack.ColorInfo after indexing HDR10 MP4")
 		}
-		var hdrVideoInit []byte
-		if prebuilt != nil && len(prebuilt.Video) > 0 {
-			hdrVideoInit = prebuilt.Video
-		} else {
-			hdrVideoInit, err = rtIdx.BuildVideoInitSegment()
-			if err != nil {
-				t.Fatalf("BuildVideoInitSegment(HDR10): %v", err)
-			}
+		hdrVideoInit, err := remuxEng.BuildInit(ctx, in, rtIdx.VideoStreamIndex)
+		if err != nil {
+			t.Fatalf("BuildInit(HDR10): %v", err)
 		}
 
-		segs := rtIdx.Segments(4000)
+		segs := rtIdx.SegmentSpecs()
 		if len(segs) == 0 {
 			t.Fatal("expected at least 1 segment from HDR10 index")
 		}
-		seg0, err := rtIdx.BuildVideoMediaSegment(f, 1, segs[0])
+		seg0, _, err := remuxEng.RemuxSegment(ctx, in, media.RemuxSegmentRequest{
+			StreamIndex:    rtIdx.VideoStreamIndex,
+			TrackID:        1,
+			StartMS:        segs[0].StartMS,
+			EndMS:          segs[0].EndMS,
+			SequenceNumber: 1,
+			IsLastSegment:  len(segs) == 1,
+		})
 		if err != nil {
-			t.Fatalf("BuildVideoMediaSegment(HDR10, 0): %v", err)
+			t.Fatalf("RemuxSegment(HDR10, 0): %v", err)
 		}
 
 		hdrRemuxPath := filepath.Join(workDir, "hdr10_remux.mp4")

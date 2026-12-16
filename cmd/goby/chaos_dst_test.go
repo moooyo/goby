@@ -223,8 +223,8 @@ func TestChaosDST_OnDemandRemuxAndConcurrentRevocations(t *testing.T) {
 		IdentityOpts:      []identity.Option{identity.WithBcryptCost(bcrypt.MinCost)},
 		PlaystateStore:    psStore,
 		JobQueue:          jobQueue,
-		AssetResolver:     resolver,
-		MediaIndexBuilder: testGoMediaIndexBuilder{},
+		AssetResolver: resolver,
+		RemuxEngine:   newTestStubRemuxEngine(),
 		PlaystateConfig: playstate.Config{
 			NodeID:        "chaos-node",
 			FlushInterval: 100 * time.Millisecond,
