@@ -231,13 +231,23 @@ export class QueryCache {
     return promise;
   }
 
+  private invalidateEntry(entry: InternalEntry<unknown>): void {
+    if (entry.inFlightController) {
+      entry.inFlightSeq += 1;
+      entry.inFlightController.abort();
+      entry.inFlight = null;
+      entry.inFlightController = null;
+    }
+    entry.updatedAt = 0;
+    entry.invalidationVersion += 1;
+    this.notify(entry);
+  }
+
   invalidate(prefix: QueryKey): void {
     const serializedPrefix = serializeQueryKey(prefix);
     for (const [entryKey, entry] of this.entries) {
       if (matchesPrefix(entryKey, serializedPrefix)) {
-        entry.updatedAt = 0;
-        entry.invalidationVersion += 1;
-        this.notify(entry);
+        this.invalidateEntry(entry);
       }
     }
   }
@@ -249,9 +259,7 @@ export class QueryCache {
     const serialized = prefixes.map(serializeQueryKey);
     for (const [entryKey, entry] of this.entries) {
       if (serialized.some((p) => matchesPrefix(entryKey, p))) {
-        entry.updatedAt = 0;
-        entry.invalidationVersion += 1;
-        this.notify(entry);
+        this.invalidateEntry(entry);
       }
     }
   }
@@ -261,9 +269,7 @@ export class QueryCache {
     if (!entry) {
       return;
     }
-    entry.updatedAt = 0;
-    entry.invalidationVersion += 1;
-    this.notify(entry);
+    this.invalidateEntry(entry);
   }
 
   subscribe(key: QueryKey, listener: () => void): () => void {
@@ -508,7 +514,10 @@ export function useQuery<T>(
       setSnapshot(next);
       if (next.invalidationVersion !== lastInvalidationRef.current) {
         lastInvalidationRef.current = next.invalidationVersion;
-        void runFetch({ force: true, silent: true });
+        // invalidateEntry() already cleared updatedAt and aborted any pre-invalidation
+        // in-flight request, so force:false starts exactly one fresh request and lets
+        // sibling subscribers on the same key deduplicate onto it.
+        void runFetch({ force: false, silent: true });
       }
     });
 

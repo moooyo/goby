@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/fstest"
 )
 
 func seedTestUIDir(t *testing.T) string {
@@ -417,4 +418,64 @@ func TestGzipCompressionAndCaching(t *testing.T) {
 			t.Fatalf("GET multi-header body = %q, want player js", body)
 		}
 	})
+}
+
+func TestImmutableEmbeddedETag304AndPrecompressedGzip(t *testing.T) {
+	wasmPayload := "\x00asm\x01\x00\x00\x00" + strings.Repeat("WASM_DATA_", 128)
+	mfs := fstest.MapFS{
+		"player/index.html":        &fstest.MapFile{Data: []byte("<!doctype html><html>player</html>")},
+		"player/assets/audio.wasm": &fstest.MapFile{Data: []byte(wasmPayload)},
+		"admin/index.html":         &fstest.MapFile{Data: []byte("<!doctype html><html>admin</html>")},
+	}
+	h, ok := newHandlerFromFS(mfs, true)
+	if !ok || h == nil {
+		t.Fatal("expected newHandlerFromFS(immutable=true) to succeed")
+	}
+
+	// First GET / returns 200, ETag, and precompressed gzip body.
+	req1 := httptest.NewRequest(http.MethodGet, "/", nil)
+	req1.Header.Set("Accept-Encoding", "gzip")
+	rec1 := httptest.NewRecorder()
+	h.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("GET / status = %d, want 200", rec1.Code)
+	}
+	etag := rec1.Header().Get("ETag")
+	if etag == "" {
+		t.Fatal("GET / missing ETag for immutable embedded index.html")
+	}
+	if got := rec1.Header().Get("Content-Encoding"); got != "gzip" {
+		t.Fatalf("GET / Content-Encoding = %q, want gzip", got)
+	}
+	if rec1.Header().Get("Content-Length") == "" {
+		t.Fatal("GET / expected exact Content-Length for precompressed gzip")
+	}
+	if body := gunzipBytes(t, rec1.Body.Bytes()); body != "<!doctype html><html>player</html>" {
+		t.Fatalf("GET / decoded body = %q", body)
+	}
+
+	// Conditional GET with matching If-None-Match returns 304 Not Modified with empty body.
+	req2 := httptest.NewRequest(http.MethodGet, "/", nil)
+	req2.Header.Set("Accept-Encoding", "gzip")
+	req2.Header.Set("If-None-Match", etag)
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusNotModified {
+		t.Fatalf("conditional GET / status = %d, want 304", rec2.Code)
+	}
+	if rec2.Body.Len() != 0 {
+		t.Fatalf("conditional GET / body len = %d, want 0", rec2.Body.Len())
+	}
+
+	// Precompressed WASM asset decodes identically.
+	reqWasm := httptest.NewRequest(http.MethodGet, "/assets/audio.wasm", nil)
+	reqWasm.Header.Set("Accept-Encoding", "gzip")
+	recWasm := httptest.NewRecorder()
+	h.ServeHTTP(recWasm, reqWasm)
+	if recWasm.Code != http.StatusOK || recWasm.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("GET wasm status=%d enc=%q", recWasm.Code, recWasm.Header().Get("Content-Encoding"))
+	}
+	if body := gunzipBytes(t, recWasm.Body.Bytes()); body != wasmPayload {
+		t.Fatalf("GET wasm decoded mismatch len=%d want=%d", len(body), len(wasmPayload))
+	}
 }

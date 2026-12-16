@@ -439,8 +439,12 @@ impl PlaceboProcessor {
 
         let has_bmp = if let Some(burner) = sub_burner {
             if frame_us != nopts {
-                if let Some((cue_id, cw, ch, rects)) = burner.active_gpu_cue(frame_us) {
-                    self.bmp_cache.sync_cue(pl_ctx, cue_id, cw, ch, &rects)?;
+                if let Some(cue_id) = burner.active_cue_id(frame_us) {
+                    if self.bmp_cache.needs_upload(cue_id) {
+                        if let Some((cid, cw, ch, rects)) = burner.active_gpu_cue(frame_us) {
+                            self.bmp_cache.sync_cue(pl_ctx, cid, cw, ch, &rects)?;
+                        }
+                    }
                     true
                 } else {
                     self.bmp_cache.clear();

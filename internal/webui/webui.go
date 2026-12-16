@@ -3,6 +3,8 @@ package webui
 import (
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
 	"io"
 	"io/fs"
 	"mime"
@@ -36,9 +38,22 @@ type Config struct {
 	Dir     string
 }
 
+type cachedAsset struct {
+	name        string
+	raw         []byte
+	gz          []byte
+	etag        string
+	contentType string
+}
+
+type spaAssets struct {
+	fsys   fs.FS
+	cached map[string]*cachedAsset
+}
+
 type handler struct {
-	playerFS fs.FS
-	adminFS  fs.FS
+	player *spaAssets
+	admin  *spaAssets
 }
 
 // NewHandler constructs an HTTP handler serving the Player SPA at "/" and the
@@ -50,20 +65,20 @@ func NewHandler(cfg Config) (http.Handler, bool) {
 	}
 
 	if dir := strings.TrimSpace(cfg.Dir); dir != "" {
-		if h, ok := newHandlerFromFS(os.DirFS(dir)); ok {
+		if h, ok := newHandlerFromFS(os.DirFS(dir), false); ok {
 			return h, true
 		}
 		return nil, false
 	}
 
 	if info, err := os.Stat(path.Join(defaultDiskUIDir, "player", "index.html")); err == nil && !info.IsDir() {
-		if h, ok := newHandlerFromFS(os.DirFS(defaultDiskUIDir)); ok {
+		if h, ok := newHandlerFromFS(os.DirFS(defaultDiskUIDir), false); ok {
 			return h, true
 		}
 	}
 
 	if emb := embeddedUI(); emb != nil {
-		if h, ok := newHandlerFromFS(emb); ok {
+		if h, ok := newHandlerFromFS(emb, true); ok {
 			return h, true
 		}
 	}
@@ -71,28 +86,65 @@ func NewHandler(cfg Config) (http.Handler, bool) {
 	return nil, false
 }
 
-func newHandlerFromFS(root fs.FS) (*handler, bool) {
+func newHandlerFromFS(root fs.FS, immutable bool) (*handler, bool) {
 	if root == nil {
 		return nil, false
 	}
-	var playerFS, adminFS fs.FS
+	var player, admin *spaAssets
 	if st, err := fs.Stat(root, "player/index.html"); err == nil && !st.IsDir() {
 		if sub, err := fs.Sub(root, "player"); err == nil {
-			playerFS = sub
+			player = buildSPAAssets(sub, immutable)
 		}
 	}
 	if st, err := fs.Stat(root, "admin/index.html"); err == nil && !st.IsDir() {
 		if sub, err := fs.Sub(root, "admin"); err == nil {
-			adminFS = sub
+			admin = buildSPAAssets(sub, immutable)
 		}
 	}
-	if playerFS == nil && adminFS == nil {
+	if player == nil && admin == nil {
 		return nil, false
 	}
 	return &handler{
-		playerFS: playerFS,
-		adminFS:  adminFS,
+		player: player,
+		admin:  admin,
 	}, true
+}
+
+func buildSPAAssets(fsys fs.FS, immutable bool) *spaAssets {
+	spa := &spaAssets{fsys: fsys}
+	if !immutable {
+		return spa
+	}
+	cached := make(map[string]*cachedAsset)
+	_ = fs.WalkDir(fsys, ".", func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		raw, readErr := fs.ReadFile(fsys, p)
+		if readErr != nil {
+			return nil
+		}
+		sum := sha256.Sum256(raw)
+		entry := &cachedAsset{
+			name:        path.Base(p),
+			raw:         raw,
+			etag:        `W/"` + hex.EncodeToString(sum[:8]) + `"`,
+			contentType: contentTypeForName(p),
+		}
+		if isCompressible(p) && len(raw) > 0 {
+			var buf bytes.Buffer
+			gw, gzErr := gzip.NewWriterLevel(&buf, gzip.BestCompression)
+			if gzErr == nil {
+				if _, wErr := gw.Write(raw); wErr == nil && gw.Close() == nil && buf.Len() > 0 {
+					entry.gz = buf.Bytes()
+				}
+			}
+		}
+		cached[p] = entry
+		return nil
+	})
+	spa.cached = cached
+	return spa
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -115,7 +167,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if r.URL.Path == "/admin" {
-		if h.adminFS == nil {
+		if h.admin == nil {
 			http.NotFound(w, r)
 			return
 		}
@@ -128,21 +180,21 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if strings.HasPrefix(r.URL.Path, "/admin/") {
-		if h.adminFS == nil {
+		if h.admin == nil {
 			http.NotFound(w, r)
 			return
 		}
 		rel := strings.TrimPrefix(r.URL.Path, "/admin/")
-		serveSPA(w, r, h.adminFS, rel)
+		serveSPA(w, r, h.admin, rel)
 		return
 	}
 
-	if h.playerFS == nil {
+	if h.player == nil {
 		http.NotFound(w, r)
 		return
 	}
 	rel := strings.TrimPrefix(r.URL.Path, "/")
-	serveSPA(w, r, h.playerFS, rel)
+	serveSPA(w, r, h.player, rel)
 }
 
 func setSecurityHeaders(hdr http.Header) {
@@ -193,34 +245,57 @@ func isReservedPath(p string) bool {
 	return false
 }
 
-func serveSPA(w http.ResponseWriter, r *http.Request, fsys fs.FS, rel string) {
+func serveSPA(w http.ResponseWriter, r *http.Request, spa *spaAssets, rel string) {
 	if rel == "" || rel == "index.html" {
-		serveFile(w, r, fsys, "index.html", cacheNoCache)
+		serveFile(w, r, spa, "index.html", cacheNoCache)
 		return
 	}
 
 	if strings.HasPrefix(rel, "assets/") {
-		if !fs.ValidPath(rel) || !serveFileIfExists(w, r, fsys, rel, cacheImmutable) {
+		if !fs.ValidPath(rel) || !serveFileIfExists(w, r, spa, rel, cacheImmutable) {
 			http.NotFound(w, r)
 		}
 		return
 	}
 
-	if fs.ValidPath(rel) && serveFileIfExists(w, r, fsys, rel, cacheNoCache) {
+	if fs.ValidPath(rel) && serveFileIfExists(w, r, spa, rel, cacheNoCache) {
 		return
 	}
 
-	serveFile(w, r, fsys, "index.html", cacheNoCache)
+	serveFile(w, r, spa, "index.html", cacheNoCache)
 }
 
-func serveFile(w http.ResponseWriter, r *http.Request, fsys fs.FS, name, cacheControl string) {
-	if !serveFileIfExists(w, r, fsys, name, cacheControl) {
+func serveFile(w http.ResponseWriter, r *http.Request, spa *spaAssets, name, cacheControl string) {
+	if !serveFileIfExists(w, r, spa, name, cacheControl) {
 		http.NotFound(w, r)
 	}
 }
 
-func serveFileIfExists(w http.ResponseWriter, r *http.Request, fsys fs.FS, name, cacheControl string) bool {
-	f, err := fsys.Open(name)
+func serveFileIfExists(w http.ResponseWriter, r *http.Request, spa *spaAssets, name, cacheControl string) bool {
+	if spa.cached != nil {
+		entry, ok := spa.cached[name]
+		if !ok {
+			return false
+		}
+		if entry.contentType != "" {
+			w.Header().Set("Content-Type", entry.contentType)
+		}
+		w.Header().Set("Cache-Control", cacheControl)
+		w.Header().Set("ETag", entry.etag)
+		if isCompressible(name) {
+			addVaryHeader(w.Header(), "Accept-Encoding")
+			if len(entry.gz) > 0 && r.Method == http.MethodGet && r.Header.Get("Range") == "" && acceptsGzip(r) {
+				w.Header().Set("Content-Encoding", "gzip")
+				w.Header().Set("Content-Length", strconv.Itoa(len(entry.gz)))
+				http.ServeContent(w, r, entry.name, time.Time{}, bytes.NewReader(entry.gz))
+				return true
+			}
+		}
+		http.ServeContent(w, r, entry.name, time.Time{}, bytes.NewReader(entry.raw))
+		return true
+	}
+
+	f, err := spa.fsys.Open(name)
 	if err != nil {
 		return false
 	}

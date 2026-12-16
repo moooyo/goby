@@ -94,8 +94,9 @@ function setAudioParamSmooth(param: AudioParamLike, value: number, currentTime?:
     Number.isFinite(currentTime)
   ) {
     param.setTargetAtTime(value, currentTime, PARAM_RAMP_TIME_CONSTANT_SEC);
+  } else {
+    param.value = value;
   }
-  param.value = value;
 }
 
 function isContextResumable(state: string): boolean {

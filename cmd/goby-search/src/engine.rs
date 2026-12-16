@@ -26,7 +26,7 @@ use crate::wire::{AccessFilter, SearchDocument, SearchRequest};
 /// On-disk Tantivy index format version. Tracks Tantivy schema and tokenizer rules.
 /// Bump whenever an incompatible indexing change requires wiping local segments
 /// for a clean rebuild.
-pub const INDEX_FORMAT_VERSION: u32 = 4;
+pub const INDEX_FORMAT_VERSION: u32 = 5;
 const FORMAT_VERSION_FILE: &str = "format.ver";
 
 const DEFAULT_WRITER_HEAP_BYTES: usize = 16 * 1024 * 1024;
@@ -57,6 +57,7 @@ pub struct Fields {
     pub title_prefix: Field,
     pub title_cjk: Field,
     pub search_extra: Field,
+    pub search_extra_cjk: Field,
 }
 
 /// Shared concurrent Tantivy reader for pure full-text / CJK / prefix matching.
@@ -395,29 +396,31 @@ impl SearchReader {
             ));
         }
 
-        // 2. CJK bigram query (all bigrams must match for multi-char CJK precision).
+        // 2. CJK bigram query across titles (3.0) and entities/genres/tags (1.5).
         let cjk_bigrams = extract_cjk_bigrams(q_trimmed);
         if !cjk_bigrams.is_empty() {
-            let cjk_sub: Vec<(Occur, Box<dyn Query>)> = cjk_bigrams
-                .iter()
-                .map(|bg| {
-                    let t = Term::from_field_text(self.fields.title_cjk, bg);
-                    (
-                        Occur::Must,
-                        Box::new(TermQuery::new(t, IndexRecordOption::Basic)) as Box<dyn Query>,
-                    )
-                })
-                .collect();
+            let build_cjk_and = |field: Field, boost: f32| -> Box<dyn Query> {
+                let cjk_sub: Vec<(Occur, Box<dyn Query>)> = cjk_bigrams
+                    .iter()
+                    .map(|bg| {
+                        let t = Term::from_field_text(field, bg);
+                        (
+                            Occur::Must,
+                            Box::new(TermQuery::new(t, IndexRecordOption::Basic)) as Box<dyn Query>,
+                        )
+                    })
+                    .collect();
+                Box::new(BoostQuery::new(Box::new(BooleanQuery::new(cjk_sub)), boost))
+            };
+            should_clauses.push((Occur::Should, build_cjk_and(self.fields.title_cjk, 3.0)));
             should_clauses.push((
                 Occur::Should,
-                Box::new(BoostQuery::new(
-                    Box::new(BooleanQuery::new(cjk_sub)),
-                    3.0,
-                )),
+                build_cjk_and(self.fields.search_extra_cjk, 1.5),
             ));
         }
 
-        // 3. Folded word tokens across title (3.0), original_title (2.0), and search_extra (1.0).
+        // 3. Folded word tokens across title (3.0), original_title (2.0), and search_extra (1.0),
+        // plus multi-word type-ahead prefix matching (e.g. "dark knigh" -> "The Dark Knight").
         let tokens = extract_fold_tokens(q_trimmed);
         if !tokens.is_empty() {
             let build_field_and = |field: Field, boost: f32| -> Box<dyn Query> {
@@ -443,6 +446,42 @@ impl SearchReader {
                 Occur::Should,
                 build_field_and(self.fields.search_extra, 1.0),
             ));
+
+            if tokens.len() >= 2 {
+                let last_prefix: String = tokens[tokens.len() - 1]
+                    .chars()
+                    .take(MAX_PREFIX_QUERY_CHARS)
+                    .collect();
+                if !last_prefix.is_empty() {
+                    let build_multi_prefix = |field: Field, boost: f32| -> Box<dyn Query> {
+                        let mut subs: Vec<(Occur, Box<dyn Query>)> = tokens[..tokens.len() - 1]
+                            .iter()
+                            .map(|tok| {
+                                let t = Term::from_field_text(field, tok);
+                                (
+                                    Occur::Must,
+                                    Box::new(TermQuery::new(t, IndexRecordOption::WithFreqs))
+                                        as Box<dyn Query>,
+                                )
+                            })
+                            .collect();
+                        let pt = Term::from_field_text(self.fields.title_prefix, &last_prefix);
+                        subs.push((
+                            Occur::Must,
+                            Box::new(TermQuery::new(pt, IndexRecordOption::Basic)),
+                        ));
+                        Box::new(BoostQuery::new(Box::new(BooleanQuery::new(subs)), boost))
+                    };
+                    should_clauses.push((
+                        Occur::Should,
+                        build_multi_prefix(self.fields.title, 2.5),
+                    ));
+                    should_clauses.push((
+                        Occur::Should,
+                        build_multi_prefix(self.fields.original_title, 1.8),
+                    ));
+                }
+            }
         }
 
         if should_clauses.is_empty() {
@@ -516,7 +555,7 @@ fn to_tantivy_doc(fields: Fields, d: &SearchDocument) -> TantivyDocument {
         }
     }
     for t in &d.tags {
-        let norm = t.trim().to_lowercase();
+        let norm = fold_text(t);
         if !norm.is_empty() {
             doc.add_text(fields.tags, &norm);
             extra_parts.push(norm);
@@ -529,7 +568,9 @@ fn to_tantivy_doc(fields: Fields, d: &SearchDocument) -> TantivyDocument {
         }
     }
     if !extra_parts.is_empty() {
-        doc.add_text(fields.search_extra, &extra_parts.join(" "));
+        let joined = extra_parts.join(" ");
+        doc.add_text(fields.search_extra, &joined);
+        doc.add_text(fields.search_extra_cjk, &joined);
     }
     doc
 }
@@ -568,8 +609,9 @@ fn build_schema() -> (Schema, Fields) {
     let title = sb.add_text_field("title", fold_opts.clone());
     let original_title = sb.add_text_field("original_title", fold_opts.clone());
     let title_prefix = sb.add_text_field("title_prefix", prefix_opts);
-    let title_cjk = sb.add_text_field("title_cjk", cjk_opts);
+    let title_cjk = sb.add_text_field("title_cjk", cjk_opts.clone());
     let search_extra = sb.add_text_field("search_extra", fold_opts);
+    let search_extra_cjk = sb.add_text_field("search_extra_cjk", cjk_opts);
 
     let fields = Fields {
         item_id,
@@ -582,6 +624,7 @@ fn build_schema() -> (Schema, Fields) {
         title_prefix,
         title_cjk,
         search_extra,
+        search_extra_cjk,
     };
     (sb.build(), fields)
 }
@@ -631,7 +674,7 @@ fn append_access_clauses(
         let terms: Vec<Term> = access
             .blocked_tags
             .iter()
-            .map(|t| t.trim().to_lowercase())
+            .map(|t| fold_text(t))
             .filter(|t| !t.is_empty())
             .map(|t| Term::from_field_text(fields.tags, &t))
             .collect();
@@ -981,5 +1024,66 @@ mod tests {
         assert!(entry.is_indexed(), "item_id must be indexed for delete_term");
         assert!(entry.is_fast(), "item_id must be a fast field for search extraction");
         assert!(!entry.is_stored(), "item_id must not be stored in the doc store");
+    }
+
+    #[test]
+    fn multiword_prefix_cjk_entity_and_nfkc_tag_blocking() {
+        let (reader, mut writer) = open_engine(None, 16).expect("open mem engine");
+        let mut d1 = make_doc(1, "The Dark Knight");
+        d1.entity_names = vec!["Christopher Nolan".to_string()];
+
+        let mut d2 = make_doc(2, "千と千尋の神隠し");
+        d2.entity_names = vec!["宫崎骏".to_string()];
+        d2.tags = vec!["ＡＮＩＭＥ".to_string()]; // fullwidth ASCII
+
+        let d3 = make_doc(3, "宫崎物语");
+
+        writer.upsert_batch(&[d1, d2, d3], true, None).expect("upsert");
+
+        let all_access = AccessFilter {
+            all_libraries: true,
+            allowed_library_ids: vec![],
+            max_parental_rating: None,
+            blocked_tags: vec![],
+        };
+
+        // Multi-word type-ahead prefix ("dark knigh") must match "The Dark Knight".
+        let ids = reader
+            .search(&SearchRequest {
+                q: "dark knigh".to_string(),
+                limit: 10,
+                kinds: vec![],
+                access: all_access.clone(),
+            })
+            .expect("multi-word prefix search");
+        assert_eq!(ids, vec![1]);
+
+        // Partial CJK query ("宫崎") must match both title ("宫崎物语", ranked first)
+        // and actor/director ("宫崎骏" in entity_names).
+        let cjk_ids = reader
+            .search(&SearchRequest {
+                q: "宫崎".to_string(),
+                limit: 10,
+                kinds: vec![],
+                access: all_access.clone(),
+            })
+            .expect("partial cjk entity search");
+        assert_eq!(cjk_ids, vec![3, 2]);
+
+        // Blocking halfwidth "anime" must filter fullwidth "ＡＮＩＭＥ" tag via fold_text.
+        let filtered_ids = reader
+            .search(&SearchRequest {
+                q: "宫崎".to_string(),
+                limit: 10,
+                kinds: vec![],
+                access: AccessFilter {
+                    all_libraries: true,
+                    allowed_library_ids: vec![],
+                    max_parental_rating: None,
+                    blocked_tags: vec!["anime".to_string()],
+                },
+            })
+            .expect("nfkc tag block search");
+        assert_eq!(filtered_ids, vec![3]);
     }
 }

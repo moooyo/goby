@@ -511,11 +511,11 @@ func (r *HelperPoolRunner) RunStreamArenaFrames(ctx context.Context, rawReq Segm
 			return nil
 		}
 		if errors.Is(runErr, gpupool.ErrPoolBusy) {
-			return fmt.Errorf("%w: %v", ErrPoolBusy, runErr)
+			return fmt.Errorf("%w: %w", ErrPoolBusy, runErr)
 		}
 		var jobErr gpupool.JobError
 		if errors.As(runErr, &jobErr) && jobErr.Code == "unsupported" {
-			return fmt.Errorf("%w: %v", ErrUnsupportedInput, runErr)
+			return fmt.Errorf("%w: %w", ErrUnsupportedInput, runErr)
 		}
 		if ctx.Err() == nil && isHelperCrashError(runErr) {
 			strikes := r.poison.recordCrash(req.AssetID, req.MediaRevision, r.poisonNow(), r.poisonTTL())

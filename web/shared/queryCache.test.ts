@@ -213,6 +213,72 @@ test('QueryCache preserves stale data on failed refresh and surfaces error', asy
   assert.equal(snap.error?.message, 'backend offline');
 });
 
+test('QueryCache multi-subscriber invalidation aborts stale in-flight once and deduplicates sibling refetches', async () => {
+  const cache = new QueryCache({ defaultStaleTimeMs: 60_000 });
+  const stale = deferred<string>();
+  const fresh = deferred<string>();
+  let staleAborted = false;
+  let freshAborted = false;
+  let fetchCount = 0;
+
+  const stalePromise = cache.fetch('home', (sig) => {
+    fetchCount += 1;
+    sig.addEventListener('abort', () => {
+      staleAborted = true;
+    });
+    return stale.promise;
+  });
+
+  // Mirror useQuery's two sibling subscribers reacting to invalidationVersion with force:false.
+  const makeSubscriber = () => {
+    let lastInv = cache.getSnapshot('home').invalidationVersion;
+    const promises: Array<Promise<string>> = [];
+    const unsub = cache.subscribe('home', () => {
+      const next = cache.getSnapshot('home');
+      if (next.invalidationVersion !== lastInv) {
+        lastInv = next.invalidationVersion;
+        promises.push(
+          cache.fetch(
+            'home',
+            (sig) => {
+              fetchCount += 1;
+              sig.addEventListener('abort', () => {
+                freshAborted = true;
+              });
+              return fresh.promise;
+            },
+            { force: false },
+          ),
+        );
+      }
+    });
+    return { unsub, promises };
+  };
+
+  const sub1 = makeSubscriber();
+  const sub2 = makeSubscriber();
+
+  cache.invalidate('home');
+  assert.equal(staleAborted, true, 'pre-invalidation in-flight fetch must be aborted');
+  assert.equal(fetchCount, 2, 'two subscribers must share a single post-invalidation fetch');
+  assert.equal(freshAborted, false, 'sibling subscriber must not abort the fresh fetch');
+  assert.equal(sub1.promises.length, 1);
+  assert.equal(sub2.promises.length, 1);
+  assert.equal(sub1.promises[0], sub2.promises[0]);
+
+  // Late stale resolution must not overwrite fresh cache data.
+  stale.resolve('stale-data');
+  await stalePromise;
+  fresh.resolve('fresh-data');
+  const [v1, v2] = await Promise.all([sub1.promises[0], sub2.promises[0]]);
+  assert.equal(v1, 'fresh-data');
+  assert.equal(v2, 'fresh-data');
+  assert.equal(cache.getSnapshot<string>('home').data, 'fresh-data');
+
+  sub1.unsub();
+  sub2.unsub();
+});
+
 test('bindRealtimeInvalidation coalesces SSE bursts and honors shouldInvalidate guard', (t) => {
   FakeEventSource.instances = [];
   t.mock.timers.enable({ apis: ['setTimeout'] });

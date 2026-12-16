@@ -1069,6 +1069,20 @@ pub fn run_audio_cmaf(
                     0,
                 )
             });
+            unsafe {
+                let nb_streams = (*ifmt.as_mut_ptr()).nb_streams as usize;
+                let streams = (*ifmt.as_mut_ptr()).streams;
+                if !streams.is_null() {
+                    for i in 0..nb_streams {
+                        if i as c_int != audio_idx {
+                            let st = *streams.add(i);
+                            if !st.is_null() {
+                                (*st).discard = ffi::AVDISCARD_ALL;
+                            }
+                        }
+                    }
+                }
+            }
             let ap = match AudioPipe::init(job, audio_idx, audio_codec, ifmt.as_mut_ptr(), None) {
                 Ok(pipe) => pipe,
                 Err(res) => return res,
@@ -1148,10 +1162,12 @@ pub fn run_audio_cmaf(
 
     let eof = av_err_eof();
     let mut first_ts_seen = start_time != nopts;
+    let mut early_res: Option<JobResult> = None;
 
     while !ap.reached_end {
         if cancel.is_canceled_or_shutdown() {
-            return JobResult::canceled(ap.encoded_frames);
+            early_res = Some(JobResult::canceled(ap.encoded_frames));
+            break;
         }
         let err = unsafe { ffi::av_read_frame(ifmt.as_mut_ptr(), pkt.as_mut_ptr()) };
         if err == eof {
@@ -1159,7 +1175,8 @@ pub fn run_audio_cmaf(
         }
         if err < 0 {
             if cancel.is_canceled_or_shutdown() {
-                return JobResult::canceled(ap.encoded_frames);
+                early_res = Some(JobResult::canceled(ap.encoded_frames));
+                break;
             }
             return JobResult::error(
                 "read_failed",
@@ -1206,7 +1223,8 @@ pub fn run_audio_cmaf(
         pkt.unref();
         if perr < 0 {
             if cancel.is_canceled_or_shutdown() {
-                return JobResult::canceled(ap.encoded_frames);
+                early_res = Some(JobResult::canceled(ap.encoded_frames));
+                break;
             }
             if cmaf.write_failed() {
                 return JobResult::error("output_write_failed", false, "output pipe write failed");
@@ -1219,38 +1237,41 @@ pub fn run_audio_cmaf(
         }
     }
 
-    if cancel.is_canceled_or_shutdown() {
-        return JobResult::canceled(ap.encoded_frames);
-    }
-
-    let ferr = ap.flush(&mut cmaf, trim_enabled, target_start_us, cancel);
-    if ferr < 0 {
-        if cancel.is_canceled_or_shutdown() {
-            return JobResult::canceled(ap.encoded_frames);
-        }
-        if cmaf.write_failed() {
-            return JobResult::error("output_write_failed", false, "output pipe write failed");
-        }
-        return JobResult::error(
-            "audio_flush_failed",
-            false,
-            format!("audio flush failed: {}", av_err_string(ferr)),
-        );
-    }
-
-    if !cancel.is_canceled_or_shutdown() {
-        let _ = cmaf.finish();
-    }
-
-    let res = if cancel.is_canceled_or_shutdown() {
+    let res = if let Some(r) = early_res {
+        r
+    } else if cancel.is_canceled_or_shutdown() {
         JobResult::canceled(ap.encoded_frames)
-    } else if !cmaf.write_failed() {
-        JobResult::success(ap.encoded_frames)
     } else {
-        JobResult::error("output_write_failed", false, "output pipe write failed")
+        let ferr = ap.flush(&mut cmaf, trim_enabled, target_start_us, cancel);
+        if ferr < 0 {
+            if cancel.is_canceled_or_shutdown() {
+                JobResult::canceled(ap.encoded_frames)
+            } else if cmaf.write_failed() {
+                return JobResult::error("output_write_failed", false, "output pipe write failed");
+            } else {
+                return JobResult::error(
+                    "audio_flush_failed",
+                    false,
+                    format!("audio flush failed: {}", av_err_string(ferr)),
+                );
+            }
+        } else {
+            if !cancel.is_canceled_or_shutdown() {
+                let _ = cmaf.finish();
+            }
+            if cancel.is_canceled_or_shutdown() {
+                JobResult::canceled(ap.encoded_frames)
+            } else if !cmaf.write_failed() {
+                JobResult::success(ap.encoded_frames)
+            } else {
+                JobResult::error("output_write_failed", false, "output pipe write failed")
+            }
+        }
     };
 
-    if res.ok && !cancel.is_canceled_or_shutdown() {
+    // Keep warm demuxer + audio decoder across seek cancellations (matching goby-video),
+    // only dropping the session on hard error or worker shutdown.
+    if (res.ok || res.canceled) && !cancel.is_shutdown() {
         if let Some(key) = session_key {
             if ifmt.is_seekable() && audio_idx >= 0 {
                 if let Some(adec_ctx) = ap.into_decoder() {

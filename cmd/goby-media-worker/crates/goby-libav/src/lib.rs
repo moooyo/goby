@@ -384,12 +384,14 @@ fn sws_cs_from_av_colorspace(cs: ffi::AVColorSpace) -> c_int {
 /// pixel-format conversion without constructing an `AVFilterGraph`.
 pub struct SwsScaler {
     ptr: *mut ffi::SwsContext,
+    last_cs: Option<(*mut ffi::SwsContext, c_int, c_int, c_int, c_int)>,
 }
 
 impl SwsScaler {
     pub fn new() -> Self {
         Self {
             ptr: ptr::null_mut(),
+            last_cs: None,
         }
     }
 
@@ -466,20 +468,26 @@ impl SwsScaler {
             } else {
                 0
             };
-            let inv_table = ffi::sws_getCoefficients(sws_cs_from_av_colorspace(eff_src_cs));
-            let table = ffi::sws_getCoefficients(sws_cs_from_av_colorspace(dst_color_space));
-            // Best-effort: sws_setColorspaceDetails returns -1 for non-YUV formats (e.g. RGBA/PAL8),
-            // which libswscale converts directly via its internal format table.
-            let _ = ffi::sws_setColorspaceDetails(
-                self.ptr,
-                inv_table,
-                src_full,
-                table,
-                dst_full,
-                0,
-                1 << 16,
-                1 << 16,
-            );
+            let src_sws_cs = sws_cs_from_av_colorspace(eff_src_cs);
+            let dst_sws_cs = sws_cs_from_av_colorspace(dst_color_space);
+            let cs_key = (self.ptr, src_sws_cs, src_full, dst_sws_cs, dst_full);
+            if self.last_cs != Some(cs_key) {
+                let inv_table = ffi::sws_getCoefficients(src_sws_cs);
+                let table = ffi::sws_getCoefficients(dst_sws_cs);
+                // Best-effort: sws_setColorspaceDetails returns -1 for non-YUV formats (e.g. RGBA/PAL8),
+                // which libswscale converts directly via its internal format table.
+                let _ = ffi::sws_setColorspaceDetails(
+                    self.ptr,
+                    inv_table,
+                    src_full,
+                    table,
+                    dst_full,
+                    0,
+                    1 << 16,
+                    1 << 16,
+                );
+                self.last_cs = Some(cs_key);
+            }
 
             let out_h = ffi::sws_scale(
                 self.ptr,

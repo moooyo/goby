@@ -631,17 +631,20 @@ fn find_annexb_start_code(data: &[u8], from: usize) -> Option<(usize, usize)> {
 }
 
 /// Inspects H.264 codec extradata (AVCC `avcC` configuration record or Annex-B
-/// start-code stream) and returns `true` if any SPS NAL unit declares
-/// `frame_mbs_only_flag == 0` (interlaced / MBAFF / PAFF).
-pub fn h264_extradata_is_interlaced(extradata: &[u8]) -> bool {
+/// start-code stream) and returns:
+/// - `Some(true)` if any SPS NAL unit declares `frame_mbs_only_flag == 0` (interlaced/MBAFF/PAFF),
+/// - `Some(false)` if at least one SPS NAL unit parsed cleanly and all declare `frame_mbs_only_flag == 1` (progressive),
+/// - `None` if no valid SPS NAL unit could be parsed.
+pub fn h264_extradata_interlaced_state(extradata: &[u8]) -> Option<bool> {
     if extradata.len() < 4 {
-        return false;
+        return None;
     }
 
     // AVCC (ISO/IEC 14496-15 AVCDecoderConfigurationRecord) begins with version 1.
     if extradata.len() >= 7 && extradata[0] == 1 {
         let num_sps = (extradata[5] & 0x1f) as usize;
         let mut pos = 6usize;
+        let mut saw_valid_sps = false;
         for _ in 0..num_sps {
             if pos + 2 > extradata.len() {
                 break;
@@ -653,31 +656,48 @@ pub fn h264_extradata_is_interlaced(extradata: &[u8]) -> bool {
             }
             let nal = &extradata[pos..pos + sps_len];
             pos += sps_len;
-            if (nal[0] & 0x1f) == 7 && h264_sps_is_interlaced(&nal[1..]) == Some(true) {
-                return true;
+            if (nal[0] & 0x1f) == 7 {
+                match h264_sps_is_interlaced(&nal[1..]) {
+                    Some(true) => return Some(true),
+                    Some(false) => saw_valid_sps = true,
+                    None => {}
+                }
             }
         }
-        return false;
+        return if saw_valid_sps { Some(false) } else { None };
     }
 
     // Annex-B byte stream with 3-byte (0x000001) or 4-byte (0x00000001) start codes.
     let mut pos = 0usize;
+    let mut saw_valid_sps = false;
     while let Some((_, nal_start)) = find_annexb_start_code(extradata, pos) {
         let nal_end = match find_annexb_start_code(extradata, nal_start) {
             Some((next_sc, _)) => next_sc,
             None => extradata.len(),
         };
         let nal = &extradata[nal_start..nal_end];
-        if !nal.is_empty()
-            && (nal[0] & 0x1f) == 7
-            && h264_sps_is_interlaced(&nal[1..]) == Some(true)
-        {
-            return true;
+        if !nal.is_empty() && (nal[0] & 0x1f) == 7 {
+            match h264_sps_is_interlaced(&nal[1..]) {
+                Some(true) => return Some(true),
+                Some(false) => saw_valid_sps = true,
+                None => {}
+            }
         }
         pos = nal_end;
     }
 
-    false
+    if saw_valid_sps {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Inspects H.264 codec extradata (AVCC `avcC` configuration record or Annex-B
+/// start-code stream) and returns `true` if any SPS NAL unit declares
+/// `frame_mbs_only_flag == 0` (interlaced / MBAFF / PAFF).
+pub fn h264_extradata_is_interlaced(extradata: &[u8]) -> bool {
+    h264_extradata_interlaced_state(extradata) == Some(true)
 }
 
 /// Computes the exact maximum B-frame reorder depth from a sequence of video
@@ -1020,7 +1040,7 @@ pub fn run_probe(
                             || (*par).field_order == ffi::AV_FIELD_BB
                             || (*par).field_order == ffi::AV_FIELD_TB
                             || (*par).field_order == ffi::AV_FIELD_BT;
-                        let mut sps_mbaff = false;
+                        let mut sps_state: Option<bool> = None;
                         if codec == "h264"
                             && !(*par).extradata.is_null()
                             && (*par).extradata_size > 0
@@ -1029,14 +1049,20 @@ pub fn run_probe(
                                 (*par).extradata as *const u8,
                                 (*par).extradata_size as usize,
                             );
-                            sps_mbaff = h264_extradata_is_interlaced(extradata);
+                            sps_state = h264_extradata_interlaced_state(extradata);
                             if !inter && (*par).field_order == ffi::AV_FIELD_UNKNOWN {
-                                inter = sps_mbaff;
+                                inter = sps_state == Some(true);
                             }
                         }
                         if is_primary {
-                            primary_need_interlace_probe =
-                                (*par).field_order == ffi::AV_FIELD_UNKNOWN || sps_mbaff;
+                            // AV1 and VP9 cannot be interlaced; H.264 with SPS
+                            // frame_mbs_only_flag == 1 (`Some(false)`) is guaranteed
+                            // progressive, avoiding 12-frame software decode on ingest.
+                            let definitely_progressive = matches!(codec.as_str(), "av1" | "vp9")
+                                || sps_state == Some(false);
+                            primary_need_interlace_probe = !definitely_progressive
+                                && ((*par).field_order == ffi::AV_FIELD_UNKNOWN
+                                    || sps_state == Some(true));
                             primary_need_hdr10_plus_probe = !stream_hdr10_plus
                                 && (*par).color_trc == ffi::AVCOL_TRC_SMPTE2084;
                         }
@@ -1154,6 +1180,20 @@ pub fn run_probe(
 
     let mut collected_pts = Vec::new();
     if let (Some(v_idx), Some(v_pos)) = (primary_video_idx, primary_video_pos) {
+        // Discard all non-target streams before scanning/decoding primary video packets.
+        unsafe {
+            let nb = (*fmt).nb_streams as usize;
+            if !(*fmt).streams.is_null() {
+                for i in 0..nb {
+                    if i as i32 != v_idx {
+                        let st = *(*fmt).streams.add(i);
+                        if !st.is_null() {
+                            (*st).discard = ffi::AVDISCARD_ALL;
+                        }
+                    }
+                }
+            }
+        }
         let probe_frames = if primary_need_interlace_probe {
             MAX_INTERLACE_PROBE_FRAMES
         } else if primary_need_hdr10_plus_probe {
@@ -1520,6 +1560,14 @@ mod tests {
         let high_epb_prog = build_high_profile_sps_nal(true, false, true);
         let high_epb_inter = build_high_profile_sps_nal(false, false, true);
 
+        assert_eq!(
+            h264_extradata_interlaced_state(&wrap_avcc(&[&high_prog])),
+            Some(false)
+        );
+        assert_eq!(
+            h264_extradata_interlaced_state(&wrap_avcc(&[&high_inter])),
+            Some(true)
+        );
         assert!(!h264_extradata_is_interlaced(&wrap_avcc(&[&high_prog])));
         assert!(h264_extradata_is_interlaced(&wrap_avcc(&[&high_inter])));
         assert!(!h264_extradata_is_interlaced(&wrap_avcc(&[
@@ -1555,6 +1603,12 @@ mod tests {
             &[0xff; 32], // all ones
         ];
         for case in cases {
+            assert_eq!(
+                h264_extradata_interlaced_state(case),
+                None,
+                "malformed input {:?} should safely return None",
+                case
+            );
             assert!(
                 !h264_extradata_is_interlaced(case),
                 "malformed input {:?} should safely return false",

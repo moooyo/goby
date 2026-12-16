@@ -23,12 +23,23 @@ function makeMockAudioContext() {
   });
 
   const rampedParams: Array<{ name: string; target: number; tc: number }> = [];
-  const mkParam = (name: string) => ({
-    value: 0,
-    setTargetAtTime(target: number, _startTime: number, tc: number) {
-      rampedParams.push({ name, target, tc });
-    },
-  });
+  const directValueSets: Array<{ name: string; value: number }> = [];
+  const mkParam = (name: string) => {
+    let val = 0;
+    return {
+      get value() {
+        return val;
+      },
+      set value(next: number) {
+        val = next;
+        directValueSets.push({ name, value: next });
+      },
+      setTargetAtTime(target: number, _startTime: number, tc: number) {
+        rampedParams.push({ name, target, tc });
+        val = target;
+      },
+    };
+  };
 
   const voiceEq = {
     ...mkNode('eq'),
@@ -76,6 +87,7 @@ function makeMockAudioContext() {
     gain,
     connections,
     rampedParams,
+    directValueSets,
     wasResumed: () => resumed,
     getResumeCount: () => resumeCount,
     wasClosed: () => closed,
@@ -115,6 +127,7 @@ test('VideoAudioEnhancer stays lazy when off, applies night preset smoothly, tru
   assert.equal(mock.gain.gain.value, NIGHT_AUDIO_PRESET.makeupGain);
   assert.equal(mock.wasResumed(), true);
   assert.ok(mock.rampedParams.some((p) => p.name === 'makeup' && p.target === NIGHT_AUDIO_PRESET.makeupGain));
+  assert.equal(mock.directValueSets.length, 0, 'setTargetAtTime must not be overridden by immediate param.value assignment');
 
   // Turning back off rewires true bypass src->dest to avoid DynamicsCompressor lookahead/DSP overhead.
   assert.equal(enhancer.apply(fakeVideo, 'off'), true);

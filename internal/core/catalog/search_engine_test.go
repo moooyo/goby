@@ -707,6 +707,28 @@ func TestSearchSyncerPGClockWatermarkAndFallback(t *testing.T) {
 		if got := eng.getWatermark(); !got.Equal(pgT2) {
 			t.Fatalf("SweepUpdated commit watermark = %s, want PG clock %s", got, pgT2)
 		}
+
+		// A subsequent idle SweepUpdated with zero changed items must advance in-memory
+		// LastIndexedAt without triggering an empty Tantivy Commit (which would wake the writer).
+		eng.mu.Lock()
+		commitsBeforeIdle := eng.commitCalls
+		eng.mu.Unlock()
+		pgT3 := pgT2.Add(5 * time.Minute)
+		store.mu.Lock()
+		store.pgNow = pgT3
+		store.mu.Unlock()
+		if err := sy.SweepUpdated(ctx); err != nil {
+			t.Fatalf("idle SweepUpdated: %v", err)
+		}
+		eng.mu.Lock()
+		commitsAfterIdle := eng.commitCalls
+		eng.mu.Unlock()
+		if commitsAfterIdle != commitsBeforeIdle {
+			t.Fatalf("idle SweepUpdated invoked Commit (%d -> %d), want no empty commit", commitsBeforeIdle, commitsAfterIdle)
+		}
+		if got := sy.Status().LastIndexedAt; !got.Equal(pgT3) {
+			t.Fatalf("idle SweepUpdated LastIndexedAt = %s, want %s", got, pgT3)
+		}
 	})
 
 	t.Run("mock store without searchClockStore falls back safely to Go UTC", func(t *testing.T) {

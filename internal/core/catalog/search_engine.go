@@ -933,7 +933,7 @@ func (sy *SearchSyncer) SweepUpdated(ctx context.Context) error {
 			dirty = true
 		}
 	}
-	if dirty || serverNow.After(prevWatermark) {
+	if dirty || (prevWatermark.IsZero() && !serverNow.IsZero()) {
 		if err := eng.Commit(ctx, serverNow); err != nil {
 			return restoreSweepOnErr(err)
 		}

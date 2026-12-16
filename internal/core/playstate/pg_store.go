@@ -509,7 +509,14 @@ const (
 			last_watched_group_num = EXCLUDED.last_watched_group_num,
 			last_watched_item_num  = EXCLUDED.last_watched_item_num,
 			last_watched_at        = EXCLUDED.last_watched_at,
-			updated_at             = now()`
+			updated_at             = now()
+		WHERE user_container_state.container_kind         IS DISTINCT FROM EXCLUDED.container_kind
+		   OR user_container_state.watched_count          IS DISTINCT FROM EXCLUDED.watched_count
+		   OR user_container_state.last_played_at         IS DISTINCT FROM EXCLUDED.last_played_at
+		   OR user_container_state.last_watched_item_id   IS DISTINCT FROM EXCLUDED.last_watched_item_id
+		   OR user_container_state.last_watched_group_num IS DISTINCT FROM EXCLUDED.last_watched_group_num
+		   OR user_container_state.last_watched_item_num  IS DISTINCT FROM EXCLUDED.last_watched_item_num
+		   OR user_container_state.last_watched_at        IS DISTINCT FROM EXCLUDED.last_watched_at`
 
 	pgLockContainerRollupsByIDsSQL = `
 		WITH ordered AS MATERIALIZED (
@@ -667,7 +674,14 @@ const (
 			last_watched_group_num = EXCLUDED.last_watched_group_num,
 			last_watched_item_num  = EXCLUDED.last_watched_item_num,
 			last_watched_at        = EXCLUDED.last_watched_at,
-			updated_at             = now()`
+			updated_at             = now()
+		WHERE user_container_state.container_kind         IS DISTINCT FROM EXCLUDED.container_kind
+		   OR user_container_state.watched_count          IS DISTINCT FROM EXCLUDED.watched_count
+		   OR user_container_state.last_played_at         IS DISTINCT FROM EXCLUDED.last_played_at
+		   OR user_container_state.last_watched_item_id   IS DISTINCT FROM EXCLUDED.last_watched_item_id
+		   OR user_container_state.last_watched_group_num IS DISTINCT FROM EXCLUDED.last_watched_group_num
+		   OR user_container_state.last_watched_item_num  IS DISTINCT FROM EXCLUDED.last_watched_item_num
+		   OR user_container_state.last_watched_at        IS DISTINCT FROM EXCLUDED.last_watched_at`
 
 	pgInsertPlaybackEventSQL = `
 		INSERT INTO playback_events (

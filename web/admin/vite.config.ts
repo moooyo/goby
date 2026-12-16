@@ -5,9 +5,9 @@ import { frontendContributions } from './build/frontend-contributions.ts';
 
 const sharedDir = fileURLToPath(new URL('../shared', import.meta.url));
 
-export default defineConfig({
+export default defineConfig(({ command }) => ({
   plugins: [react(), frontendContributions()],
-  base: '/',
+  base: command === 'build' ? '/admin/' : '/',
   resolve: {
     alias: [
       { find: /^@goby\/shared$/, replacement: `${sharedDir}/index.ts` },
@@ -48,4 +48,4 @@ export default defineConfig({
       },
     },
   },
-});
+}));

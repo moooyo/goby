@@ -284,6 +284,19 @@ pub fn run_window_cmaf(
                     format!("video_stream_index {} is not a valid video stream", vidx),
                 );
             }
+            unsafe {
+                let streams = (*ifmt.as_mut_ptr()).streams;
+                if !streams.is_null() {
+                    for i in 0..(nb_streams as usize) {
+                        if i as c_int != vidx {
+                            let st = *streams.add(i);
+                            if !st.is_null() {
+                                (*st).discard = ffi::AVDISCARD_ALL;
+                            }
+                        }
+                    }
+                }
+            }
 
             let vdec_id = unsafe { (*(*in_vstream).codecpar).codec_id };
             let vdec = unsafe { ffi::avcodec_find_decoder(vdec_id) };

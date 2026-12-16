@@ -326,6 +326,16 @@ impl BitmapSubtitleBurner {
         });
     }
 
+    /// Returns the monotonic `cue_id` of the active bitmap cue at `frame_us`
+    /// without allocating a rect `Vec` (for fast steady-state cache hit checks).
+    pub fn active_cue_id(&self, frame_us: i64) -> Option<u64> {
+        let cue = self.active_cue.as_ref()?;
+        if !cue.is_active_at(frame_us) || cue.rects.is_empty() {
+            return None;
+        }
+        Some(cue.cue_id)
+    }
+
     /// Returns the active bitmap cue at `frame_us` as borrowed RGBA rects with
     /// a monotonic `cue_id` for zero-reupload GPU `pl_tex` overlay compositing.
     pub fn active_gpu_cue(
