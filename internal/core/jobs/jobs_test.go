@@ -948,3 +948,119 @@ func TestEnqueueBatchExecDedupDefaultsChunkingAndErrors(t *testing.T) {
 		t.Fatalf("expected boom error, got %v", err)
 	}
 }
+
+func TestPGQueueResetRunningJobsAndRunnerBootRecovery(t *testing.T) {
+	ctx := context.Background()
+	pool := pgtest.Open(t)
+	q := NewPGQueue(pool)
+
+	// 1. Seed an orphaned running job with a long 10-minute lease (simulating SIGKILL).
+	orphanID, ok, err := q.Enqueue(ctx, EnqueueRequest{Kind: KindLibraryScan, ResourceKey: "lib:orphan"})
+	if err != nil || !ok {
+		t.Fatalf("Enqueue orphan: ok=%v err=%v", ok, err)
+	}
+	if _, err := q.ClaimNext(ctx, "crashed-node-w0", []string{KindLibraryScan}, 10*time.Minute); err != nil {
+		t.Fatalf("ClaimNext orphan: %v", err)
+	}
+
+	// 2. Seed a running job that also has a queued follow-up for the same (kind, resource_key)
+	// so boot recovery must supersede the stale running row without violating queued uniqueness.
+	staleID, ok, err := q.Enqueue(ctx, EnqueueRequest{Kind: KindLibraryScan, ResourceKey: "lib:followup"})
+	if err != nil || !ok {
+		t.Fatalf("Enqueue stale: ok=%v err=%v", ok, err)
+	}
+	if _, err := q.ClaimNext(ctx, "crashed-node-w1", []string{KindLibraryScan}, 10*time.Minute); err != nil {
+		t.Fatalf("ClaimNext stale: %v", err)
+	}
+	followUpID, ok, err := q.Enqueue(ctx, EnqueueRequest{Kind: KindLibraryScan, ResourceKey: "lib:followup"})
+	if err != nil || !ok || followUpID == staleID {
+		t.Fatalf("Enqueue followUp: id=%d ok=%v err=%v", followUpID, ok, err)
+	}
+
+	doneCh := make(chan int64, 4)
+	r := NewRunner(q, RunnerConfig{
+		NodeID:              "boot-node",
+		Concurrency:         2,
+		LeaseDuration:       2 * time.Minute,
+		FallbackInterval:    time.Hour,
+		MaintenanceInterval: time.Hour,
+	})
+	r.Register(KindLibraryScan, func(_ context.Context, j Job) error {
+		doneCh <- j.ID
+		return nil
+	})
+
+	// Starting the single-node runner must reset orphaned running jobs immediately.
+	r.Start(ctx)
+	defer r.Stop()
+
+	completed := make(map[int64]bool, 2)
+	deadline := time.After(2 * time.Second)
+	for len(completed) < 2 {
+		select {
+		case id := <-doneCh:
+			completed[id] = true
+		case <-deadline:
+			t.Fatalf("timed out waiting for boot-recovered jobs; completed=%v", completed)
+		}
+	}
+	if !completed[orphanID] || !completed[followUpID] {
+		t.Fatalf("unexpected completed set %v, want orphan=%d and followUp=%d", completed, orphanID, followUpID)
+	}
+	var staleState JobState
+	if err := pool.QueryRow(ctx, `SELECT state FROM jobs WHERE id = $1`, staleID).Scan(&staleState); err != nil {
+		t.Fatalf("read superseded job state: %v", err)
+	}
+	if staleState != StateDone {
+		t.Fatalf("superseded running job %d state = %q, want %q", staleID, staleState, StateDone)
+	}
+}
+
+type extendCountingQueue struct {
+	*PGQueue
+	extendCalls atomic.Int64
+}
+
+func (e *extendCountingQueue) ExtendLease(ctx context.Context, jobID int64, workerID string, lease time.Duration) error {
+	e.extendCalls.Add(1)
+	return e.PGQueue.ExtendLease(ctx, jobID, workerID, lease)
+}
+
+func TestRunnerShortJobSkipsLeaseRenewal(t *testing.T) {
+	ctx := context.Background()
+	eq := &extendCountingQueue{PGQueue: NewPGQueue(pgtest.Open(t))}
+
+	doneCh := make(chan int64, 1)
+	r := NewRunner(eq, RunnerConfig{
+		NodeID:              "short-job-node",
+		Concurrency:         1,
+		LeaseDuration:       2 * time.Second,
+		FallbackInterval:    time.Hour,
+		MaintenanceInterval: time.Hour,
+	})
+	r.Register(KindLibraryScan, func(_ context.Context, j Job) error {
+		doneCh <- j.ID
+		return nil
+	})
+	r.Start(ctx)
+	defer r.Stop()
+
+	id, ok, err := r.Enqueue(ctx, EnqueueRequest{Kind: KindLibraryScan, ResourceKey: "lib:fast"})
+	if err != nil || !ok {
+		t.Fatalf("Enqueue: ok=%v err=%v", ok, err)
+	}
+	select {
+	case got := <-doneCh:
+		if got != id {
+			t.Fatalf("got job %d, want %d", got, id)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for fast job")
+	}
+
+	// Wait briefly to ensure no stray renewal timer fires after job completion.
+	time.Sleep(50 * time.Millisecond)
+	if calls := eq.extendCalls.Load(); calls != 0 {
+		t.Fatalf("ExtendLease calls for short job = %d, want 0", calls)
+	}
+}

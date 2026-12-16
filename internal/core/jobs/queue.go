@@ -12,10 +12,11 @@ import (
 )
 
 var (
-	_ Queue           = (*PGQueue)(nil)
-	_ BatchEnqueuer   = (*PGQueue)(nil)
-	_ TxBatchEnqueuer = (*PGQueue)(nil)
-	_ PrunableQueue   = (*PGQueue)(nil)
+	_ Queue                = (*PGQueue)(nil)
+	_ BatchEnqueuer        = (*PGQueue)(nil)
+	_ TxBatchEnqueuer      = (*PGQueue)(nil)
+	_ PrunableQueue        = (*PGQueue)(nil)
+	_ BootRecoverableQueue = (*PGQueue)(nil)
 )
 
 const (
@@ -159,6 +160,36 @@ const (
 		    lease_owner = '',
 		    lease_until = NULL,
 		    last_error = 'lease expired',
+		    updated_at = now()
+		FROM ranked r
+		WHERE j.id = r.id`
+
+	pgResetRunningJobsSQL = `
+		WITH locked AS (
+			SELECT id, kind, resource_key
+			FROM jobs
+			WHERE state = 'running'
+			FOR UPDATE SKIP LOCKED
+		),
+		ranked AS (
+			SELECT id, kind, resource_key,
+			       ROW_NUMBER() OVER (PARTITION BY kind, resource_key ORDER BY id DESC) AS rn
+			FROM locked
+		)
+		UPDATE jobs j
+		SET state = CASE
+				WHEN r.rn > 1 THEN 'done'
+				WHEN EXISTS (
+					SELECT 1 FROM jobs q
+					WHERE q.state = 'queued'
+					  AND q.kind = r.kind
+					  AND q.resource_key = r.resource_key
+					  AND q.id <> r.id
+				) THEN 'done'
+				ELSE 'queued'
+			END,
+		    lease_owner = '',
+		    lease_until = NULL,
 		    updated_at = now()
 		FROM ranked r
 		WHERE j.id = r.id`
@@ -470,6 +501,21 @@ func (q *PGQueue) Fail(ctx context.Context, jobID int64, workerID string, errMsg
 		return ErrLeaseLost
 	}
 	return nil
+}
+
+// ResetRunningJobs immediately returns all orphaned running jobs back to queued
+// on single-node startup without waiting for lease expiration. If a follow-up
+// job is already queued for the same (kind, resource_key), the superseded
+// running row is marked done to satisfy the queued-only dedup index.
+func (q *PGQueue) ResetRunningJobs(ctx context.Context) (int64, error) {
+	if q == nil || q.pool == nil {
+		return 0, errors.New("jobs: nil pg pool")
+	}
+	tag, err := q.pool.Exec(ctx, pgResetRunningJobsSQL)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
 }
 
 // ReclaimExpired returns up to maintenanceBatchLimit expired running jobs back

@@ -105,6 +105,13 @@ type PrunableQueue interface {
 	PruneFinished(ctx context.Context, olderThan time.Duration) (int64, error)
 }
 
+// BootRecoverableQueue is an optional extension implemented by single-node
+// persistent queues that immediately reset orphaned running jobs back to queued
+// on process startup instead of waiting for lease expiry.
+type BootRecoverableQueue interface {
+	ResetRunningJobs(ctx context.Context) (int64, error)
+}
+
 const defaultFinishedRetention = time.Hour
 
 // shutdownReleaseTimeout bounds final Complete/Release calls during Runner.Stop.
@@ -297,6 +304,17 @@ func (r *Runner) Start(ctx context.Context) {
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	r.cancel = cancel
+
+	// Single-node boot recovery: immediately requeue any orphaned running jobs
+	// left behind by a prior ungraceful process termination.
+	if rq, ok := r.queue.(BootRecoverableQueue); ok {
+		reset, err := rq.ResetRunningJobs(runCtx)
+		if err != nil && runCtx.Err() == nil {
+			r.logWarn("jobs: boot reset running jobs failed", "node_id", r.cfg.NodeID, "err", err)
+		} else if reset > 0 {
+			r.emitChanged()
+		}
+	}
 
 	r.signalAll()
 	for i := 0; i < r.cfg.Concurrency; i++ {
@@ -513,37 +531,48 @@ func (r *Runner) executeOne(ctx context.Context, workerID string, job Job) {
 		renewInterval = 10 * time.Millisecond
 	}
 
+	// Arm a lazy lease-renewal timer instead of eagerly spawning a goroutine for
+	// every job: short jobs completing within renewInterval allocate zero
+	// renewal goroutines and issue zero ExtendLease round-trips.
 	var (
-		renewWG   sync.WaitGroup
+		renewMu   sync.Mutex
+		stopped   bool
+		timer     *time.Timer
 		leaseLost atomic.Bool
 	)
-	renewWG.Add(1)
-	go func() {
-		defer renewWG.Done()
-		tk := time.NewTicker(renewInterval)
-		defer tk.Stop()
-		for {
-			select {
-			case <-leaseCtx.Done():
-				return
-			case <-tk.C:
-				if err := r.queue.ExtendLease(leaseCtx, job.ID, workerID, r.cfg.LeaseDuration); err != nil {
-					if leaseCtx.Err() != nil {
-						return
-					}
-					leaseLost.Store(true)
-					r.logWarn("jobs: lease renewal failed; canceling in-flight job",
-						"job_id", job.ID, "kind", job.Kind, "worker_id", workerID, "err", err)
-					cancelJob()
-					return
-				}
-			}
+	var renew func()
+	renew = func() {
+		renewMu.Lock()
+		defer renewMu.Unlock()
+		if stopped || leaseCtx.Err() != nil {
+			return
 		}
-	}()
+		if err := r.queue.ExtendLease(leaseCtx, job.ID, workerID, r.cfg.LeaseDuration); err != nil {
+			if leaseCtx.Err() != nil {
+				return
+			}
+			leaseLost.Store(true)
+			r.logWarn("jobs: lease renewal failed; canceling in-flight job",
+				"job_id", job.ID, "kind", job.Kind, "worker_id", workerID, "err", err)
+			cancelJob()
+			return
+		}
+		if !stopped && leaseCtx.Err() == nil {
+			timer.Reset(renewInterval)
+		}
+	}
+	renewMu.Lock()
+	timer = time.AfterFunc(renewInterval, renew)
+	renewMu.Unlock()
 
 	result, err := h(jobCtx, job)
 	stopLease()
-	renewWG.Wait()
+	if !timer.Stop() {
+		renewMu.Lock()
+		stopped = true
+		timer.Stop()
+		renewMu.Unlock()
+	}
 
 	if leaseLost.Load() {
 		return

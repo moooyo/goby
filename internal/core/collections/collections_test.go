@@ -293,6 +293,36 @@ func TestServiceListFilteringAndValidation(t *testing.T) {
 	if total2 != 2 || len(boxesPage2) != 1 || boxesPage2[0].Title != "B Box" {
 		t.Fatalf("expected second boxset 'B Box', got total=%d items=%+v", total2, boxesPage2)
 	}
+
+	// Out-of-range offset returns empty page with exact non-zero total.
+	boxesPastEnd, totalPastEnd, err := svc.List(ctx, u, collections.ListFilter{Kind: collections.KindBoxSet, Limit: 10, Offset: 5})
+	if err != nil {
+		t.Fatalf("List boxsets past end: %v", err)
+	}
+	if totalPastEnd != 2 || len(boxesPastEnd) != 0 {
+		t.Fatalf("past-end non-admin kind page: total=%d len=%d, want total=2 len=0", totalPastEnd, len(boxesPastEnd))
+	}
+
+	admin := collections.Actor{UserID: 99, IsAdmin: true}
+	adminAll, adminTotal, err := svc.List(ctx, admin, collections.ListFilter{Limit: 2, Offset: 0})
+	if err != nil || adminTotal != 3 || len(adminAll) != 2 {
+		t.Fatalf("admin List page 1: total=%d len=%d err=%v, want total=3 len=2", adminTotal, len(adminAll), err)
+	}
+	adminPastEnd, adminPastTotal, err := svc.List(ctx, admin, collections.ListFilter{Limit: 10, Offset: 10})
+	if err != nil || adminPastTotal != 3 || len(adminPastEnd) != 0 {
+		t.Fatalf("admin List past end: total=%d len=%d err=%v, want total=3 len=0", adminPastTotal, len(adminPastEnd), err)
+	}
+	adminBoxPastEnd, adminBoxPastTotal, err := svc.List(ctx, admin, collections.ListFilter{Kind: collections.KindBoxSet, Limit: 10, Offset: 10})
+	if err != nil || adminBoxPastTotal != 2 || len(adminBoxPastEnd) != 0 {
+		t.Fatalf("admin List kind past end: total=%d len=%d err=%v, want total=2 len=0", adminBoxPastTotal, len(adminBoxPastEnd), err)
+	}
+
+	// Empty result set at offset 0 returns total=0 cleanly in a single query.
+	emptyActor := collections.Actor{UserID: 777}
+	emptyCols, emptyTotal, err := svc.List(ctx, emptyActor, collections.ListFilter{Limit: 10, Offset: 0})
+	if err != nil || emptyTotal != 0 || len(emptyCols) != 0 {
+		t.Fatalf("empty List: total=%d len=%d err=%v, want total=0 len=0", emptyTotal, len(emptyCols), err)
+	}
 }
 
 func extractItemIDs(entries []collections.Entry) []int64 {
