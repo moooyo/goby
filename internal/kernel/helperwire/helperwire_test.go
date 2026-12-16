@@ -150,16 +150,19 @@ func TestSocketPairTaggedEnvelopeRoundTrip(t *testing.T) {
 		t.Fatalf("expected dv_profile and dv_bl_compat_id in spec JSON, got: %s", string(specJSON))
 	}
 	if err := parent.Send(Message{
-		Op:   OpRun,
-		ID:   7,
-		Kind: JobKindTranscode,
-		FDs:  []string{FDRoleIn, FDRoleOut},
-		Spec: specJSON,
+		Op:        OpRun,
+		ID:        7,
+		Kind:      JobKindTranscode,
+		JobID:     "j-1",
+		StreamKey: "a1:r1:h264:video",
+		FDs:       []string{FDRoleIn, FDRoleOut},
+		Spec:      specJSON,
 	}); err != nil {
 		t.Fatalf("Send run: %v", err)
 	}
 	gotRun, _, err := child.RecvMessage()
-	if err != nil || gotRun.Op != OpRun || gotRun.ID != 7 || gotRun.Kind != JobKindTranscode || len(gotRun.FDs) != 2 {
+	if err != nil || gotRun.Op != OpRun || gotRun.ID != 7 || gotRun.Kind != JobKindTranscode ||
+		gotRun.JobID != "j-1" || gotRun.StreamKey != "a1:r1:h264:video" || len(gotRun.FDs) != 2 {
 		t.Fatalf("unexpected run msg: %+v err=%v", gotRun, err)
 	}
 	var decodedSpec JobStartPayload

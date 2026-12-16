@@ -3306,14 +3306,14 @@ func TestSchedulerAcquireSlotWakesImmediatelyOnCacheFill(t *testing.T) {
 	}
 }
 
-func TestSchedulerRetriesTransientRunnerPoolBusy(t *testing.T) {
+func TestSchedulerSingleOwnerPropagatesRunnerPoolBusyWithoutPolling(t *testing.T) {
 	cache, err := segcache.NewRingStore(16<<20, "")
 	if err != nil {
 		t.Fatalf("NewRingStore: %v", err)
 	}
 	var calls atomic.Int32
 	runner := &fnRunner{fn: func(ctx context.Context, req SegmentRequest, emit func(segIdx int, data []byte) error) error {
-		if calls.Add(1) <= 2 {
+		if calls.Add(1) == 1 {
 			return ErrPoolBusy
 		}
 		if err := emit(-1, []byte("init")); err != nil {
@@ -3332,7 +3332,7 @@ func TestSchedulerRetriesTransientRunnerPoolBusy(t *testing.T) {
 	}
 	defer sched.Close()
 
-	got, err := sched.FetchSegment(context.Background(), SegmentRequest{
+	req := SegmentRequest{
 		SessionID:      7001,
 		AssetID:        507,
 		MediaRevision:  1,
@@ -3341,12 +3341,23 @@ func TestSchedulerRetriesTransientRunnerPoolBusy(t *testing.T) {
 		SegmentIndex:   10,
 		GridDurationMS: 4000,
 		Mode:           ModeWindowCMAF,
-	})
-	if err != nil || string(got) != "seg-10" {
-		t.Fatalf("FetchSegment after transient ErrPoolBusy = (%q, %v), want seg-10", string(got), err)
 	}
-	if c := calls.Load(); c != 3 {
-		t.Fatalf("expected 3 runner attempts (2 transient busy + 1 success), got %d", c)
+	if _, err := sched.FetchSegment(context.Background(), req); !errors.Is(err, ErrPoolBusy) {
+		t.Fatalf("first FetchSegment err = %v, want ErrPoolBusy", err)
+	}
+	if c := calls.Load(); c != 1 {
+		t.Fatalf("expected 1 runner attempt without polling loop, got %d", c)
+	}
+	if st := sched.Stats(); st.PoolBusyRejects != 1 {
+		t.Fatalf("PoolBusyRejects = %d, want 1", st.PoolBusyRejects)
+	}
+
+	got, err := sched.FetchSegment(context.Background(), req)
+	if err != nil || string(got) != "seg-10" {
+		t.Fatalf("second FetchSegment = (%q, %v), want seg-10", string(got), err)
+	}
+	if c := calls.Load(); c != 2 {
+		t.Fatalf("expected 2 total runner attempts, got %d", c)
 	}
 }
 

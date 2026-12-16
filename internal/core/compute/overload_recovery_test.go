@@ -196,11 +196,12 @@ func TestTeardownDetachDoesNotLeakSessionOrSlot(t *testing.T) {
 	}
 }
 
-// TestErrPoolBusyRetryHonorsBackoffUnderConcurrentOverload verifies that
-// concurrent sessions hitting backend ErrPoolBusy honor exponential backoff
-// instead of self-waking via cacheNotify in a zero-delay retry storm, while
-// still waking immediately when their own segment lands in segcache.
-func TestErrPoolBusyRetryHonorsBackoffUnderConcurrentOverload(t *testing.T) {
+// TestErrPoolBusySingleOwnerNoRetryStorm verifies that when a backend runner
+// returns ErrPoolBusy, Scheduler's single-owner slot accounting propagates
+// ErrPoolBusy cleanly with zero polling retry storm, while queued waiters
+// blocked on saturated Scheduler slots still wake immediately when their target
+// segment lands in segcache.
+func TestErrPoolBusySingleOwnerNoRetryStorm(t *testing.T) {
 	t.Run("no_retry_storm_under_saturation", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
@@ -262,20 +263,16 @@ func TestErrPoolBusyRetryHonorsBackoffUnderConcurrentOverload(t *testing.T) {
 		if busyCount.Load() != sessions {
 			t.Fatalf("ErrPoolBusy count = %d, want %d", busyCount.Load(), sessions)
 		}
-		// With 25ms -> 50ms -> 100ms -> 150ms backoff over 220ms, each session runs
-		// about five attempts including the final deadline check. A self-amplifying cacheNotify storm would
-		// produce hundreds or thousands of attempts.
 		gotAttempts := attempts.Load()
-		t.Logf("busy attempts=%d", gotAttempts)
-		if gotAttempts > int64(sessions*6) {
-			t.Fatalf("ErrPoolBusy retry storm detected: %d runner attempts across %d sessions in %v", gotAttempts, sessions, queueTimeout)
+		if gotAttempts != sessions {
+			t.Fatalf("expected single-owner zero-polling dispatch (%d attempts), got %d", sessions, gotAttempts)
 		}
 		if st := sched.Stats(); st.PoolBusyRejects != sessions {
 			t.Fatalf("PoolBusyRejects = %d, want %d", st.PoolBusyRejects, sessions)
 		}
 	})
 
-	t.Run("wakes_immediately_when_target_cached", func(t *testing.T) {
+	t.Run("queued_waiter_wakes_immediately_when_target_cached", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
 
@@ -285,19 +282,15 @@ func TestErrPoolBusyRetryHonorsBackoffUnderConcurrentOverload(t *testing.T) {
 		}
 		defer cache.Close()
 
-		firstBusy := make(chan struct{}, 1)
 		runner := &g4GatedRunner{
-			onStart: func(context.Context, SegmentRequest, func(int, mediaframe.Header, []byte, bool) error) error {
-				select {
-				case firstBusy <- struct{}{}:
-				default:
-				}
-				return ErrPoolBusy
+			onStart: func(runCtx context.Context, _ SegmentRequest, _ func(int, mediaframe.Header, []byte, bool) error) error {
+				<-runCtx.Done()
+				return runCtx.Err()
 			},
 		}
 
 		sched, err := NewScheduler(runner, cache, SchedulerConfig{
-			MaxPoolSlots:  2,
+			MaxPoolSlots:  1,
 			BatchSegments: 4,
 			QueueTimeout:  2 * time.Second,
 			IdleTimeout:   -1,
@@ -306,6 +299,10 @@ func TestErrPoolBusyRetryHonorsBackoffUnderConcurrentOverload(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer func() { _ = sched.Close() }()
+
+		// Saturate the single Scheduler slot so session 501 queues event-driven.
+		releaseBlocker := holdSchedulerSlot(t, sched)
+		defer releaseBlocker()
 
 		req := testSegReq(501, 501, 0, false)
 		done := make(chan struct {
@@ -319,8 +316,9 @@ func TestErrPoolBusyRetryHonorsBackoffUnderConcurrentOverload(t *testing.T) {
 				err  error
 			}{d, ferr}
 		}()
-		awaitBatchEvent(t, firstBusy)
-		time.Sleep(5 * time.Millisecond)
+		waitForCondition(t, time.Second, "foreground waiter queued", func() bool {
+			return sched.Stats().ForegroundWaiters == 1
+		})
 
 		t0 := time.Now()
 		if err := cache.Put(ctx, req.CacheKey(0), []byte("warm-peer-seg0")); err != nil {

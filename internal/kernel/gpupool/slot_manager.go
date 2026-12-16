@@ -35,7 +35,10 @@ type Handle struct {
 
 // Checkout acquires exclusive ownership of one warm stateful interactive helper
 // process from p, preferring an exact streamKey affinity match, then a cold
-// helper, then LRU, spawning on demand up to PoolSize if needed.
+// helper, then LRU. Any dead idle helper is retired on the fly and any spare
+// PoolSize capacity (e.g. immediately after a helper retires or scales up) is
+// replaced synchronously inside Checkout so slot-holding callers never observe
+// spurious transient ErrPoolBusy.
 func (p *Pool) Checkout(ctx context.Context, streamKey string) (*Handle, error) {
 	if p == nil || p.cfg.HelperBin == "" || p.isClosed() {
 		return nil, fmt.Errorf("%w: helper disabled", ErrHelperUnavailable)
@@ -43,23 +46,82 @@ func (p *Pool) Checkout(ctx context.Context, streamKey string) (*Handle, error) 
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	key := strings.TrimSpace(streamKey)
 	lease := slotLease{lane: helperwire.LaneInteractive, stateful: true}
-	h, err := p.acquireHelper(ctx, lease, strings.TrimSpace(streamKey))
-	if err != nil {
-		return nil, err
+	maxDeadRetries := max(2, p.cfg.PoolSize+1)
+	deadSeen := 0
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if p.isClosed() {
+			return nil, fmt.Errorf("%w: helper pool closed", ErrHelperUnavailable)
+		}
+
+		// 1. Fast path: pop a warm idle helper (preferring exact streamKey affinity).
+		p.idleMu.Lock()
+		h, ok := p.popIdleLocked(lease, key)
+		p.idleMu.Unlock()
+		if ok {
+			p.busy.Add(1)
+			if !h.isDead() {
+				if deadSeen > 0 {
+					p.ensureMinWarmRespawn()
+				}
+				return &Handle{
+					pool:      p,
+					helper:    h,
+					lease:     lease,
+					streamKey: key,
+				}, nil
+			}
+			p.retireDeadHelperForReplacement(h, lease)
+			deadSeen++
+			if deadSeen > maxDeadRetries {
+				return nil, fmt.Errorf("%w: idle helper exited unexpectedly", ErrHelperUnavailable)
+			}
+			continue
+		}
+
+		// 2. Spare PoolSize capacity (retired/dead helper or elastic scale-up):
+		// spawn and claim the replacement synchronously right here without
+		// going through the short AcquireWait timer.
+		if h, spawned, err := p.trySpawnDirectForCheckout(ctx, lease, key, deadSeen > 0); spawned {
+			if err != nil {
+				return nil, err
+			}
+			return &Handle{
+				pool:      p,
+				helper:    h,
+				lease:     lease,
+				streamKey: key,
+			}, nil
+		}
+
+		// 3. All PoolSize slots are actively busy or already have a replacement
+		// spawn in flight: wait event-driven for handoff.
+		h, err := p.acquireHelper(ctx, lease, key)
+		if err != nil {
+			return nil, err
+		}
+		if !h.isDead() {
+			if deadSeen > 0 {
+				p.ensureMinWarmRespawn()
+			}
+			return &Handle{
+				pool:      p,
+				helper:    h,
+				lease:     lease,
+				streamKey: key,
+			}, nil
+		}
+		p.retireDeadHelperForReplacement(h, lease)
+		deadSeen++
+		if deadSeen > maxDeadRetries {
+			return nil, fmt.Errorf("%w: idle helper exited unexpectedly", ErrHelperUnavailable)
+		}
 	}
-	select {
-	case <-h.waitDone:
-		p.retireHelperAndRespawn(h, lease, "")
-		return nil, fmt.Errorf("%w: idle helper exited unexpectedly", ErrHelperUnavailable)
-	default:
-	}
-	return &Handle{
-		pool:      p,
-		helper:    h,
-		lease:     lease,
-		streamKey: strings.TrimSpace(streamKey),
-	}, nil
 }
 
 // Pool returns the owning Pool for this Handle.
@@ -255,6 +317,18 @@ func (p *Pool) PoolSize() int {
 		return 0
 	}
 	return p.cfg.PoolSize
+}
+
+func (h *warmHelper) isDead() bool {
+	if h == nil {
+		return true
+	}
+	select {
+	case <-h.waitDone:
+		return true
+	default:
+		return false
+	}
 }
 
 func (h *warmHelper) slotLimit() int {
@@ -556,6 +630,170 @@ func (p *Pool) popIdleLocked(lease slotLease, streamKey string) (*warmHelper, bo
 	return h, true
 }
 
+func (p *Pool) canAdmitBackground() bool {
+	p.idleMu.Lock()
+	ok := p.canAdmitBackgroundLocked()
+	p.idleMu.Unlock()
+	return ok
+}
+
+func (p *Pool) hasSpareOrSpawningCapacity() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed || !p.started {
+		return false
+	}
+	return p.countActiveHelpersLocked() < p.cfg.PoolSize
+}
+
+// trySpawnDirectForCheckout synchronously spawns and claims a replacement
+// helper inside Checkout whenever PoolSize has spare capacity (active +
+// spawning < PoolSize), eliminating transient ErrPoolBusy races right after a
+// helper retires or dies.
+func (p *Pool) trySpawnDirectForCheckout(
+	ctx context.Context,
+	lease slotLease,
+	streamKey string,
+	countRespawn bool,
+) (*warmHelper, bool, error) {
+	p.mu.Lock()
+	if p.closed || !p.started {
+		p.mu.Unlock()
+		return nil, false, nil
+	}
+	if p.countActiveHelpersLocked()+p.spawning >= p.cfg.PoolSize {
+		p.mu.Unlock()
+		return nil, false, nil
+	}
+	p.spawning++
+	p.bgWG.Add(1)
+	p.mu.Unlock()
+	defer p.bgWG.Done()
+
+	spawnCtx, cancelSpawn := context.WithCancel(p.poolCtx)
+	stopCancel := context.AfterFunc(ctx, cancelSpawn)
+	h, err := p.spawnHelper(spawnCtx)
+	stopCancel()
+	cancelSpawn()
+	if err != nil {
+		p.mu.Lock()
+		if p.spawning > 0 {
+			p.spawning--
+		}
+		p.mu.Unlock()
+		if !p.isClosed() && ctx.Err() != nil {
+			// Caller canceled while a peer waiter may be queued; ensure demand spawn runs.
+			p.tryStartDemandSpawn()
+			return nil, true, ctx.Err()
+		}
+		if p.isClosed() {
+			return nil, true, ErrHelperUnavailable
+		}
+		return nil, true, fmt.Errorf("%w: %v", ErrHelperUnavailable, err)
+	}
+
+	p.mu.Lock()
+	if p.spawning > 0 {
+		p.spawning--
+	}
+	if p.closed || p.countActiveHelpersLocked() >= p.cfg.PoolSize {
+		p.mu.Unlock()
+		h.shutdown(p.cfg.CancelTimeout)
+		if p.isClosed() {
+			return nil, true, ErrHelperUnavailable
+		}
+		return nil, false, nil
+	}
+	h.stateMu.Lock()
+	h.claimSlotLocked(lease.stateful)
+	stillHasCap := h.hasAnyCapacityLocked()
+	h.stateMu.Unlock()
+	p.allHelpers[h] = struct{}{}
+	p.mu.Unlock()
+
+	if countRespawn {
+		p.respawns.Add(1)
+	}
+	p.busy.Add(1)
+	p.idleMu.Lock()
+	p.claimHelperForStreamLocked(h, lease, streamKey, false)
+	if stillHasCap {
+		for p.handoffHelperLocked(h) {
+		}
+		h.stateMu.Lock()
+		stillHasCap = h.hasAnyCapacityLocked()
+		h.stateMu.Unlock()
+		if stillHasCap {
+			p.pushIdleLocked(h)
+		}
+	}
+	p.idleMu.Unlock()
+
+	p.cfg.Logger.Info("on-demand GPU helper ready",
+		"lane", p.cfg.Lane,
+		"pid", h.pid,
+		"hw_backend", h.ready.HWBackend,
+		"hw_context_warm", h.ready.HWContextWarm,
+		"slab_bytes", h.ready.SlabBytes,
+	)
+	return h, true, nil
+}
+
+// retireDeadHelperForReplacement immediately disposes a helper whose process
+// has already exited (<-h.waitDone closed) without scheduling a competing
+// background respawn, because the caller is about to obtain or synchronously
+// spawn a live replacement.
+func (p *Pool) retireDeadHelperForReplacement(h *warmHelper, lease slotLease) {
+	p.busy.Add(-1)
+	isBg := p.isBackgroundLane(lease.lane)
+
+	p.idleMu.Lock()
+	p.removeHelperFromIdleLocked(h)
+	if isBg && p.bgBusy > 0 {
+		p.bgBusy--
+		p.bgBusyAtomic.Store(int64(p.bgBusy))
+	}
+	h.stateMu.Lock()
+	h.releaseSlotLocked(lease.stateful)
+	h.retired = true
+	h.respawned = true
+	claim := !h.disposed
+	if claim {
+		h.disposed = true
+	}
+	h.stateMu.Unlock()
+	if isBg {
+		p.drainBgWaitersFromIdleLocked()
+	}
+	p.idleMu.Unlock()
+
+	if claim {
+		h.kill()
+		p.unregisterHelper(h)
+	}
+}
+
+func (p *Pool) startRespawnLocked(countStat bool) bool {
+	if !p.shouldRespawnLocked() {
+		return false
+	}
+	p.spawning++
+	if !p.startBgLocked(p.respawnOne) {
+		p.spawning--
+		return false
+	}
+	if countStat {
+		p.respawns.Add(1)
+	}
+	return true
+}
+
+func (p *Pool) ensureMinWarmRespawn() {
+	p.mu.Lock()
+	p.startRespawnLocked(true)
+	p.mu.Unlock()
+}
+
 func (p *Pool) acquireHelper(ctx context.Context, lease slotLease, streamKey string) (*warmHelper, error) {
 	if p.cfg.HelperBin == "" || p.isClosed() {
 		return nil, ErrHelperUnavailable
@@ -618,21 +856,37 @@ func (p *Pool) acquireHelper(ctx context.Context, lease slotLease, streamKey str
 
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
-	select {
-	case h := <-w.grantCh:
-		if h == nil {
+	extendedForSpawn := false
+	for {
+		select {
+		case h := <-w.grantCh:
+			if h == nil {
+				return nil, ErrHelperUnavailable
+			}
+			return h, nil
+		case <-timer.C:
+			// When active helpers < PoolSize (e.g. a helper just retired and its
+			// replacement is actively spawning), extend once up to StartupTimeout
+			// so callers holding a valid scheduler slot never hit spurious ErrPoolBusy.
+			if !extendedForSpawn && (!isBg || p.canAdmitBackground()) && p.hasSpareOrSpawningCapacity() {
+				extendedForSpawn = true
+				p.tryStartDemandSpawn()
+				extra := p.cfg.StartupTimeout
+				if extra <= 0 {
+					extra = defaultStartupTimeout
+				}
+				timer.Reset(extra)
+				continue
+			}
+			cancelWaiter()
+			return nil, ErrPoolBusy
+		case <-ctx.Done():
+			cancelWaiter()
+			return nil, ctx.Err()
+		case <-p.poolCtx.Done():
+			cancelWaiter()
 			return nil, ErrHelperUnavailable
 		}
-		return h, nil
-	case <-timer.C:
-		cancelWaiter()
-		return nil, ErrPoolBusy
-	case <-ctx.Done():
-		cancelWaiter()
-		return nil, ctx.Err()
-	case <-p.poolCtx.Done():
-		cancelWaiter()
-		return nil, ErrHelperUnavailable
 	}
 }
 
@@ -695,9 +949,7 @@ func (p *Pool) releaseHelper(h *warmHelper, lease slotLease, streamKey string, c
 
 	if needRespawn {
 		p.mu.Lock()
-		if p.shouldRespawnLocked() && p.startBgLocked(p.respawnOne) {
-			p.respawns.Add(1)
-		}
+		p.startRespawnLocked(true)
 		p.mu.Unlock()
 	}
 
@@ -749,14 +1001,18 @@ func (p *Pool) retireHelperAndRespawn(h *warmHelper, lease slotLease, _ string) 
 	p.mu.Lock()
 	if needRespawn && p.shouldRespawnLocked() {
 		doRespawn = true
+		p.spawning++
 	}
 	started := p.startBgLocked(func() {
 		h.kill()
 		p.unregisterHelper(h)
-		if doRespawn && !p.isClosed() {
+		if doRespawn {
 			p.respawnOne()
 		}
 	})
+	if !started && doRespawn && p.spawning > 0 {
+		p.spawning--
+	}
 	if started && doRespawn {
 		p.respawns.Add(1)
 	}
@@ -961,6 +1217,16 @@ func (p *Pool) reapIdleHelpersOnce(now time.Time) {
 }
 
 func (p *Pool) respawnOne() {
+	spawningHeld := true
+	defer func() {
+		if spawningHeld {
+			p.mu.Lock()
+			if p.spawning > 0 {
+				p.spawning--
+			}
+			p.mu.Unlock()
+		}
+	}()
 	backoff := p.cfg.RespawnBaseBackoff
 	maxBackoff := p.cfg.RespawnMaxBackoff
 	for attempt := 1; ; attempt++ {
@@ -969,7 +1235,8 @@ func (p *Pool) respawnOne() {
 		}
 		h, err := p.spawnHelper(p.poolCtx)
 		if err == nil {
-			if !p.addHelper(h, false) {
+			spawningHeld = false
+			if !p.addHelper(h, true) {
 				h.shutdown(p.cfg.CancelTimeout)
 				return
 			}

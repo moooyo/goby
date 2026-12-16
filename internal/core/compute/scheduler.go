@@ -224,20 +224,6 @@ type ArenaBackendRunner interface {
 	RunStreamArenaFrames(ctx context.Context, req SegmentRequest, emitPart func(segIndex int, part StreamPart, isFinal bool) error) error
 }
 
-// PinnedArenaBackendRunner is optionally implemented by BackendRunner
-// implementations (such as HelperPoolRunner) that execute directly on a
-// caller-owned *gpupool.Handle and return the still-checked-out handle so
-// Scheduler can reuse the exact warm worker process across same-session seeks
-// without smuggling state through context.Context.
-type PinnedArenaBackendRunner interface {
-	RunStreamWithHandle(
-		ctx context.Context,
-		req SegmentRequest,
-		handle *gpupool.Handle,
-		emitPart func(segIndex int, part StreamPart, isFinal bool) error,
-	) (retained *gpupool.Handle, err error)
-}
-
 // LiveSeekController sends an in-band OpSeek control message to a live video
 // transcode stream without canceling or reopening its encoder context.
 type LiveSeekController interface {
@@ -245,8 +231,11 @@ type LiveSeekController interface {
 }
 
 // SeekableArenaBackendRunner is optionally implemented by BackendRunner
-// implementations (such as HelperPoolRunner) capable of in-place OpSeek on a
-// live video transcode stream while retaining the checked-out warm handle.
+// implementations (such as HelperPoolRunner) that execute directly on a
+// caller-owned *gpupool.Handle, emit zero-copy Arena-backed parts, and support
+// in-place OpSeek on a live video transcode stream while returning the
+// still-checked-out handle so Scheduler can reuse the exact warm worker
+// process across same-session seeks.
 type SeekableArenaBackendRunner interface {
 	RunSeekableStreamWithHandle(
 		ctx context.Context,
@@ -578,8 +567,6 @@ func (s *Scheduler) streamSegment(
 
 	var (
 		checkedEvictedStream *activeStream
-		busyDeadline         time.Time
-		busyBackoff          = 25 * time.Millisecond
 		skipCacheProbe       = req.SkipInitialCacheCheck
 	)
 	for {
@@ -1264,19 +1251,6 @@ func (s *Scheduler) streamSegment(
 			return false, wrote, nil
 		}
 		if wrote == 0 && errors.Is(waitErr, ErrPoolBusy) {
-			if busyDeadline.IsZero() {
-				busyDeadline = time.Now().Add(s.cfg.QueueTimeout)
-			}
-			if remaining := time.Until(busyDeadline); remaining > 0 {
-				wait := min(busyBackoff, remaining)
-				if berr := s.waitBusyBackoff(ctx, myGenCh, sKey, key, wait); berr != nil {
-					return false, 0, berr
-				}
-				if busyBackoff < 150*time.Millisecond {
-					busyBackoff *= 2
-				}
-				continue
-			}
 			s.poolBusyRejects.Add(1)
 		}
 		if waitErr != nil {

@@ -9,14 +9,16 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/moooyo/goby/internal/kernel/cmaf"
-	"github.com/moooyo/goby/internal/kernel/hwspec"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
+	"github.com/moooyo/goby/internal/kernel/hwspec"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
+	"github.com/moooyo/goby/internal/platform/segcache"
 )
 
 func consumeMediaFrameInlineParts(
@@ -195,6 +197,12 @@ func TestComputeCrashMockHelperSubprocess(t *testing.T) {
 		}
 		var job helperwire.JobStartPayload
 		_ = json.Unmarshal(msg.Spec, &job)
+		if msg.JobID != job.JobID || msg.StreamKey != job.StreamKey {
+			if outFD != nil {
+				_ = outFD.Close()
+			}
+			os.Exit(43)
+		}
 
 		if countFile != "" {
 			if f, ferr := os.OpenFile(countFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); ferr == nil {
@@ -696,6 +704,117 @@ func TestHelperInputPrefersLocalFDOverRemoteRangeURL(t *testing.T) {
 	}
 	if rangePayload.InputMode != InputModeRangeURL || rangePayload.InputURL != "http://127.0.0.1:18080/range/token" || rangePayload.InputFormat != "" {
 		t.Fatalf("unexpected range payload = %+v", rangePayload)
+	}
+}
+
+// TestSchedulerHelperRetirementZeroSpuriousErrPoolBusy verifies end-to-end
+// under -race that when compute.Scheduler holds valid slot grants (MaxPoolSlots
+// == PoolSize) and helpers retire immediately before Checkout (MaxJobsPerHelper
+// == 1 with short AcquireWait), zero spurious ErrPoolBusy errors occur without
+// any waitBusyBackoff polling loop.
+func TestSchedulerHelperRetirementZeroSpuriousErrPoolBusy(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv(envComputeCrashHelper, "1")
+	t.Setenv(envComputeCrashCount, filepath.Join(tmpDir, "retire-sched.log"))
+
+	pool := gpupool.New(gpupool.Config{
+		HelperBin:          os.Args[0],
+		HelperArgs:         []string{"-test.run=^TestComputeCrashMockHelperSubprocess$", "--"},
+		PoolSize:           2,
+		MinWarmProcs:       1,
+		IdleReapTimeout:    5 * time.Minute,
+		MaxJobsPerHelper:   1, // force helper retirement on every completed job
+		StartupTimeout:     5 * time.Second,
+		CancelTimeout:      2 * time.Second,
+		AcquireWait:        15 * time.Millisecond, // deliberately shorter than process respawn
+		RespawnBaseBackoff: 5 * time.Millisecond,
+		RespawnMaxBackoff:  25 * time.Millisecond,
+		CacheDir:           filepath.Join(tmpDir, "cache"),
+		Hardware:           hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware},
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := pool.Start(ctx); err != nil {
+		t.Fatalf("pool.Start: %v", err)
+	}
+	defer func() { _ = pool.Close(context.Background()) }()
+
+	cache, err := segcache.NewRingStore(8<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	defer cache.Close()
+
+	runner := &HelperPoolRunner{
+		Pool:          pool,
+		Hardware:      hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware},
+		BatchSegments: 1,
+	}
+	sched, err := NewScheduler(runner, cache, SchedulerConfig{
+		MaxPoolSlots:  2,
+		BatchSegments: 1,
+		QueueTimeout:  5 * time.Second,
+		IdleTimeout:   -1,
+	})
+	if err != nil {
+		t.Fatalf("NewScheduler: %v", err)
+	}
+	defer func() { _ = sched.Close() }()
+
+	// Run 2 concurrent slot-holding sessions across 4 distinct uncached segments each.
+	// Every completed segment retires its helper right before the next Checkout.
+	const (
+		sessions = 2
+		rounds   = 4
+	)
+	var wg sync.WaitGroup
+	errCh := make(chan error, sessions*rounds)
+	for sIdx := range sessions {
+		wg.Add(1)
+		go func(slot int) {
+			defer wg.Done()
+			sessionID := int64(300 + slot)
+			assetID := int64(400 + slot)
+			for r := range rounds {
+				segIdx := r * 2
+				got, ferr := sched.FetchSegment(ctx, SegmentRequest{
+					SessionID:      sessionID,
+					AssetID:        assetID,
+					MediaRevision:  1,
+					ProfileHash:    "720p-h264",
+					Track:          "video",
+					SegmentIndex:   segIdx,
+					GridDurationMS: 4000,
+					Mode:           ModeWindowCMAF,
+					WindowSpec: &hwspec.WindowTranscodeSpec{
+						Input:        "/tmp/retire-test.mkv",
+						VideoCodec:   "h264",
+						TargetWidth:  1280,
+						TargetHeight: 720,
+					},
+				})
+				if ferr != nil {
+					errCh <- ferr
+					return
+				}
+				if string(got) != "SEG-OK" {
+					errCh <- errors.New("unexpected segment payload: " + string(got))
+					return
+				}
+			}
+		}(sIdx)
+	}
+	wg.Wait()
+	close(errCh)
+
+	for err := range errCh {
+		if errors.Is(err, ErrPoolBusy) {
+			t.Fatalf("spurious ErrPoolBusy from Scheduler during helper retirement: %v", err)
+		}
+		t.Fatalf("FetchSegment failed during helper retirement: %v", err)
+	}
+	if st := sched.Stats(); st.PoolBusyRejects != 0 {
+		t.Fatalf("expected 0 PoolBusyRejects, got %d", st.PoolBusyRejects)
 	}
 }
 
