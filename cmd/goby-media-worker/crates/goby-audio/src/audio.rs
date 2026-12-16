@@ -7,12 +7,15 @@ use std::time::Instant;
 use goby_helper_wire::{CancelState, JobResult, JobStartPayload};
 use goby_libav::{
     av_err_eagain, av_err_enomem, av_err_eof, av_err_exit, av_err_string, av_err_unknown, av_nopts,
-    ffi, rational, to_cstring, AvAudioFifo, AvChannelLayout, AvCodecCtx, AvDict, AvFormatInput,
-    AvFrame, AvPacket, AvSamplesBuf, OpenInput, SwrCtx,
+    codec_supports_encoder_flush, ffi, rational, to_cstring, AvAudioFifo, AvChannelLayout,
+    AvCodecCtx, AvDict, AvFormatInput, AvFrame, AvPacket, AvSamplesBuf, OpenInput, SwrCtx,
 };
 use goby_mediaframe::{CmafFileOutput, Codec, MediaFrameConfig, SampleInput, TrackConfig, NOPTS};
 
-use crate::session::{AudioSessionCache, AudioSessionKey, CachedAudioSession};
+use crate::session::{
+    AudioEncoderKey, AudioSessionCache, AudioSessionKey, CachedAudioEncoderState,
+    CachedAudioSession,
+};
 
 const DOWNMIX_CENTER_MIX_LEVEL: f64 = 0.70710678;
 const DOWNMIX_SURROUND_MIX_LEVEL: f64 = 0.70710678;
@@ -69,23 +72,72 @@ unsafe fn configure_swr_downmix_opts(
     0
 }
 
+unsafe fn decoder_input_pcm_params(
+    dec_ptr: *const ffi::AVCodecContext,
+) -> (i32, i32, ffi::AVSampleFormat) {
+    let ch = if (*dec_ptr).ch_layout.nb_channels > 0 {
+        (*dec_ptr).ch_layout.nb_channels
+    } else {
+        2
+    };
+    (ch, (*dec_ptr).sample_rate, (*dec_ptr).sample_fmt)
+}
+
+fn prealloc_enc_frame(
+    enc_frame: &mut AvFrame,
+    enc_ctx: *const ffi::AVCodecContext,
+    frame_size: c_int,
+    sample_fmt: ffi::AVSampleFormat,
+    sample_rate: c_int,
+) -> Result<c_int, JobResult> {
+    unsafe {
+        let fp = enc_frame.as_mut_ptr();
+        ffi::av_frame_unref(fp);
+        (*fp).nb_samples = frame_size;
+        if ffi::av_channel_layout_copy(&mut (*fp).ch_layout, &(*enc_ctx).ch_layout) < 0 {
+            return Err(JobResult::error(
+                "oom",
+                false,
+                "failed to copy audio encoder channel layout",
+            ));
+        }
+        (*fp).format = sample_fmt as c_int;
+        (*fp).sample_rate = sample_rate;
+        if ffi::av_frame_get_buffer(fp, 0) < 0 {
+            return Err(JobResult::error(
+                "oom",
+                false,
+                "failed to pre-allocate audio encoder frame buffer",
+            ));
+        }
+    }
+    Ok(frame_size)
+}
+
+/// Per-window audio transcode pipeline.
+///
+/// Field declaration order enforces safe libav teardown on error drop:
+/// `dec_frame` / `enc_frame` / `enc_pkt` -> `conv_buf` -> `fifo`
+/// -> `swr_ctx` / `swr_in_layout` -> `enc_ctx` -> `dec_ctx`.
 struct AudioPipe {
     in_stream_idx: i32,
     in_stream: *mut ffi::AVStream,
     out_timescale: u32,
-    dec_ctx: Option<AvCodecCtx>,
-    enc_ctx: AvCodecCtx,
+    enc_key: AudioEncoderKey,
+    dec_frame: AvFrame,
+    enc_frame: AvFrame,
+    enc_frame_cap: c_int,
+    enc_pkt: AvPacket,
+    conv_buf: Option<AvSamplesBuf>,
+    conv_cap: c_int,
+    fifo: AvAudioFifo,
     swr_ctx: Option<SwrCtx>,
     swr_in_layout: Option<AvChannelLayout>,
     swr_in_sample_rate: c_int,
     swr_in_sample_fmt: ffi::AVSampleFormat,
-    fifo: AvAudioFifo,
-    dec_frame: AvFrame,
-    enc_frame: AvFrame,
-    enc_frame_cap: c_int,
-    conv_buf: Option<AvSamplesBuf>,
-    conv_cap: c_int,
-    enc_pkt: AvPacket,
+    enc_ctx: AvCodecCtx,
+    dec_ctx: Option<AvCodecCtx>,
+    aenc_used: bool,
     frame_size: i32,
     start_ms: i64,
     pts_anchored: bool,
@@ -110,6 +162,7 @@ impl AudioPipe {
         audio_codec: &str,
         ifmt: *mut ffi::AVFormatContext,
         existing_dec: Option<AvCodecCtx>,
+        existing_enc: Option<CachedAudioEncoderState>,
     ) -> Result<Self, JobResult> {
         if audio_codec.is_empty() || audio_stream_index < 0 {
             return Err(JobResult::error(
@@ -166,6 +219,8 @@ impl AudioPipe {
             ));
         };
 
+        let threads = if job.threads > 0 { job.threads } else { 2 };
+
         let dec_ctx = if let Some(mut reused_dec) = existing_dec {
             unsafe {
                 ffi::avcodec_flush_buffers(reused_dec.as_mut_ptr());
@@ -196,7 +251,7 @@ impl AudioPipe {
                 ));
             }
             unsafe {
-                (*dec_ctx.as_mut_ptr()).thread_count = if job.threads > 0 { job.threads } else { 2 };
+                (*dec_ctx.as_mut_ptr()).thread_count = threads;
             }
             let err = unsafe { ffi::avcodec_open2(dec_ctx.as_mut_ptr(), dec, ptr::null_mut()) };
             if err < 0 {
@@ -218,9 +273,6 @@ impl AudioPipe {
                 format!("audio encoder '{}' not available", enc_name),
             ));
         }
-        let mut enc_ctx = AvCodecCtx::alloc(enc).ok_or_else(|| {
-            JobResult::error("oom", false, "failed to alloc audio encoder context")
-        })?;
 
         let channels = if job.audio_channels > 0 {
             job.audio_channels
@@ -232,46 +284,135 @@ impl AudioPipe {
         } else {
             48000
         };
-        let sample_rate = unsafe {
-            ffi::goby_pick_audio_sample_rate(enc_ctx.as_ptr(), enc, desired_sr)
-        };
-        let sample_fmt = unsafe { ffi::goby_pick_audio_sample_fmt(enc_ctx.as_ptr(), enc) };
         let bitrate = if job.audio_bitrate_bps > 0 {
             job.audio_bitrate_bps
         } else {
             default_audio_bitrate_bps(is_opus, channels)
         };
 
-        unsafe {
-            let ctx = enc_ctx.as_mut_ptr();
-            ffi::av_channel_layout_default(&mut (*ctx).ch_layout, channels);
-            (*ctx).sample_rate = sample_rate;
-            (*ctx).sample_fmt = sample_fmt;
-            (*ctx).bit_rate = bitrate;
-            (*ctx).time_base = rational(1, sample_rate);
-            (*ctx).thread_count = if job.threads > 0 { job.threads } else { 2 };
-            (*ctx).flags |= ffi::AV_CODEC_FLAG_GLOBAL_HEADER as c_int;
-        }
+        let query_ctx_ptr = existing_enc
+            .as_ref()
+            .filter(|c| c.enc_key.codec == enc_name)
+            .and_then(|c| c.aenc_ctx.as_ref())
+            .map(|ctx| ctx.as_ptr())
+            .unwrap_or(ptr::null());
+        let sample_rate =
+            unsafe { ffi::goby_pick_audio_sample_rate(query_ctx_ptr, enc, desired_sr) };
+        let sample_fmt = unsafe { ffi::goby_pick_audio_sample_fmt(query_ctx_ptr, enc) };
 
-        let mut aopts = AvDict::new();
-        if is_opus {
-            aopts.set("vbr", "on");
+        let (in_channels, in_sample_rate, in_sample_fmt) =
+            unsafe { decoder_input_pcm_params(dec_ctx.as_ptr()) };
+
+        let desired_enc_key = AudioEncoderKey {
+            codec: enc_name.to_string(),
+            bitrate_bps: bitrate,
+            channels,
+            sample_rate,
+            sample_fmt,
+            in_channels,
+            in_sample_rate,
+            in_sample_fmt,
+            downmix_stereo: in_channels > 2 && channels == 2,
+            threads,
+        };
+
+        let (
+            cached_aenc_ctx,
+            cached_aenc_used,
+            cached_swr,
+            cached_swr_in_layout,
+            cached_swr_in_sample_rate,
+            cached_swr_in_sample_fmt,
+            cached_fifo,
+            cached_conv_buf,
+            cached_conv_cap,
+            cached_enc_frame,
+            cached_enc_frame_cap,
+        ) = match existing_enc.filter(|c| c.enc_key == desired_enc_key) {
+            Some(c) => (
+                c.aenc_ctx,
+                c.aenc_used,
+                c.swr,
+                c.swr_in_layout,
+                c.swr_in_sample_rate,
+                c.swr_in_sample_fmt,
+                c.fifo,
+                c.conv_buf,
+                c.conv_cap,
+                c.enc_frame,
+                c.enc_frame_cap,
+            ),
+            None => (
+                None,
+                false,
+                None,
+                None,
+                0,
+                ffi::AV_SAMPLE_FMT_NONE,
+                None,
+                None,
+                0,
+                None,
+                0,
+            ),
+        };
+
+        // Reuse the cached encoder context when it was never used (pristine) or
+        // advertises AV_CODEC_CAP_ENCODER_FLUSH so avcodec_flush_buffers resets
+        // both drained-EOF and internal delay/AFQ state cleanly.
+        let reused_aenc_ctx = cached_aenc_ctx.and_then(|mut ctx| {
+            if !cached_aenc_used {
+                Some(ctx)
+            } else if unsafe { codec_supports_encoder_flush(ctx.as_ptr()) } {
+                unsafe {
+                    ffi::avcodec_flush_buffers(ctx.as_mut_ptr());
+                }
+                Some(ctx)
+            } else {
+                None
+            }
+        });
+
+        let enc_ctx = if let Some(ctx) = reused_aenc_ctx {
+            ctx
         } else {
-            aopts.set("profile", "aac_low");
-        }
-        let err = unsafe { ffi::avcodec_open2(enc_ctx.as_mut_ptr(), enc, aopts.as_mut_ptr_ptr()) };
-        drop(aopts);
-        if err < 0 {
-            return Err(JobResult::error(
-                "audio_init_failed",
-                true,
-                format!(
-                    "open audio encoder '{}' failed: {}",
-                    enc_name,
-                    av_err_string(err)
-                ),
-            ));
-        }
+            let mut enc_ctx = AvCodecCtx::alloc(enc).ok_or_else(|| {
+                JobResult::error("oom", false, "failed to alloc audio encoder context")
+            })?;
+
+            unsafe {
+                let ctx = enc_ctx.as_mut_ptr();
+                ffi::av_channel_layout_default(&mut (*ctx).ch_layout, channels);
+                (*ctx).sample_rate = sample_rate;
+                (*ctx).sample_fmt = sample_fmt;
+                (*ctx).bit_rate = bitrate;
+                (*ctx).time_base = rational(1, sample_rate);
+                (*ctx).thread_count = threads;
+                (*ctx).flags |= ffi::AV_CODEC_FLAG_GLOBAL_HEADER as c_int;
+            }
+
+            let mut aopts = AvDict::new();
+            if is_opus {
+                aopts.set("vbr", "on");
+            } else {
+                aopts.set("profile", "aac_low");
+            }
+            let err =
+                unsafe { ffi::avcodec_open2(enc_ctx.as_mut_ptr(), enc, aopts.as_mut_ptr_ptr()) };
+            drop(aopts);
+            if err < 0 {
+                return Err(JobResult::error(
+                    "audio_init_failed",
+                    true,
+                    format!(
+                        "open audio encoder '{}' failed: {}",
+                        enc_name,
+                        av_err_string(err)
+                    ),
+                ));
+            }
+            enc_ctx
+        };
 
         let (enc_tb, enc_frame_size, enc_nb_channels) = unsafe {
             (
@@ -286,12 +427,39 @@ impl AudioPipe {
         } else {
             1024
         };
-        let (Some(fifo), Some(dec_frame), Some(mut enc_frame), Some(enc_pkt)) = (
-            AvAudioFifo::alloc(sample_fmt, enc_nb_channels, frame_size * 4),
-            AvFrame::alloc(),
-            AvFrame::alloc(),
-            AvPacket::alloc(),
-        ) else {
+
+        let fifo = if let Some(mut reused_fifo) = cached_fifo {
+            unsafe {
+                ffi::av_audio_fifo_reset(reused_fifo.as_mut_ptr());
+            }
+            reused_fifo
+        } else {
+            AvAudioFifo::alloc(sample_fmt, enc_nb_channels, frame_size * 4).ok_or_else(|| {
+                JobResult::error("oom", false, "failed to allocate audio FIFO buffer")
+            })?
+        };
+
+        let (swr_ctx, swr_in_layout, swr_in_sample_rate, swr_in_sample_fmt) =
+            if let Some(mut reused_swr) = cached_swr {
+                // Re-initialize SwrContext so any residual delay/flushed state from
+                // the previous window/seek is discarded while keeping configured
+                // channel layouts, formats, and downmix matrix AVOptions intact.
+                let init_err = unsafe { ffi::swr_init(reused_swr.as_mut_ptr()) };
+                if init_err >= 0 {
+                    (
+                        Some(reused_swr),
+                        cached_swr_in_layout,
+                        cached_swr_in_sample_rate,
+                        cached_swr_in_sample_fmt,
+                    )
+                } else {
+                    (None, None, 0, ffi::AV_SAMPLE_FMT_NONE)
+                }
+            } else {
+                (None, None, 0, ffi::AV_SAMPLE_FMT_NONE)
+            };
+
+        let (Some(dec_frame), Some(enc_pkt)) = (AvFrame::alloc(), AvPacket::alloc()) else {
             return Err(JobResult::error(
                 "oom",
                 false,
@@ -299,29 +467,33 @@ impl AudioPipe {
             ));
         };
 
-        // Pre-allocate the encoder input frame buffer once; `encode_fifo` reuses
-        // it in place whenever the encoder has released its reference.
-        let enc_frame_cap = unsafe {
-            let fp = enc_frame.as_mut_ptr();
-            (*fp).nb_samples = frame_size;
-            if ffi::av_channel_layout_copy(&mut (*fp).ch_layout, &(*enc_ctx.as_ptr()).ch_layout) < 0
-            {
-                return Err(JobResult::error(
-                    "oom",
-                    false,
-                    "failed to copy audio encoder channel layout",
-                ));
+        // Reuse the pre-allocated encoder input frame buffer whenever capacity
+        // suffices; `encode_fifo` handles writability checks in place.
+        let (enc_frame, enc_frame_cap) = if let Some(mut reused_frame) = cached_enc_frame {
+            if cached_enc_frame_cap >= frame_size {
+                (reused_frame, cached_enc_frame_cap)
+            } else {
+                let cap = prealloc_enc_frame(
+                    &mut reused_frame,
+                    enc_ctx.as_ptr(),
+                    frame_size,
+                    sample_fmt,
+                    sample_rate,
+                )?;
+                (reused_frame, cap)
             }
-            (*fp).format = sample_fmt as c_int;
-            (*fp).sample_rate = sample_rate;
-            if ffi::av_frame_get_buffer(fp, 0) < 0 {
-                return Err(JobResult::error(
-                    "oom",
-                    false,
-                    "failed to pre-allocate audio encoder frame buffer",
-                ));
-            }
-            frame_size
+        } else {
+            let mut frame = AvFrame::alloc().ok_or_else(|| {
+                JobResult::error("oom", false, "failed to allocate audio encoder frame")
+            })?;
+            let cap = prealloc_enc_frame(
+                &mut frame,
+                enc_ctx.as_ptr(),
+                frame_size,
+                sample_fmt,
+                sample_rate,
+            )?;
+            (frame, cap)
         };
 
         let effective_start_ms = effective_audio_start_ms(job);
@@ -338,19 +510,21 @@ impl AudioPipe {
             in_stream_idx: audio_stream_index,
             in_stream,
             out_timescale: enc_tb.den.max(1) as u32,
-            dec_ctx: Some(dec_ctx),
-            enc_ctx,
-            swr_ctx: None,
-            swr_in_layout: None,
-            swr_in_sample_rate: 0,
-            swr_in_sample_fmt: ffi::AV_SAMPLE_FMT_NONE,
-            fifo,
+            enc_key: desired_enc_key,
             dec_frame,
             enc_frame,
             enc_frame_cap,
-            conv_buf: None,
-            conv_cap: 0,
             enc_pkt,
+            conv_buf: cached_conv_buf,
+            conv_cap: cached_conv_cap,
+            fifo,
+            swr_ctx,
+            swr_in_layout,
+            swr_in_sample_rate,
+            swr_in_sample_fmt,
+            enc_ctx,
+            dec_ctx: Some(dec_ctx),
+            aenc_used: false,
             frame_size,
             start_ms: effective_start_ms,
             pts_anchored: false,
@@ -412,10 +586,69 @@ impl AudioPipe {
         tc
     }
 
-    /// Consumes this `AudioPipe`, dropping encoder/resampler/FIFO buffers and
-    /// returning the open input decoder context for `CachedAudioSession` reuse.
-    fn into_decoder(mut self) -> Option<AvCodecCtx> {
-        self.dec_ctx.take()
+    /// Consumes this `AudioPipe`, returning the open input decoder context and
+    /// warm output-side state (`swr`, `fifo`, `conv_buf`, `enc_frame`, and
+    /// pristine or `AV_CODEC_CAP_ENCODER_FLUSH`-capable `aenc_ctx`) for
+    /// `CachedAudioSession` reuse.
+    fn into_cached_parts(self) -> (Option<AvCodecCtx>, Option<CachedAudioEncoderState>) {
+        let Self {
+            mut enc_key,
+            dec_frame,
+            enc_frame,
+            enc_frame_cap,
+            enc_pkt,
+            conv_buf,
+            conv_cap,
+            fifo,
+            swr_ctx,
+            swr_in_layout,
+            swr_in_sample_rate,
+            swr_in_sample_fmt,
+            enc_ctx,
+            dec_ctx,
+            aenc_used,
+            ..
+        } = self;
+
+        // Drop transient per-job scratch handles first.
+        drop(dec_frame);
+        drop(enc_pkt);
+
+        if let Some(ref dc) = dec_ctx {
+            let (in_channels, in_sample_rate, in_sample_fmt) =
+                unsafe { decoder_input_pcm_params(dc.as_ptr()) };
+            enc_key.in_channels = in_channels;
+            enc_key.in_sample_rate = in_sample_rate;
+            enc_key.in_sample_fmt = in_sample_fmt;
+            enc_key.downmix_stereo = in_channels > 2 && enc_key.channels == 2;
+        }
+
+        let reusable_aenc = if !aenc_used || unsafe { codec_supports_encoder_flush(enc_ctx.as_ptr()) }
+        {
+            Some(enc_ctx)
+        } else {
+            // Drop drained/used non-flushable encoder before caching `enc_frame`
+            // so any AVBufferRef held by the encoder is released immediately.
+            drop(enc_ctx);
+            None
+        };
+
+        let enc_state = CachedAudioEncoderState {
+            enc_key,
+            enc_frame: Some(enc_frame),
+            enc_frame_cap,
+            conv_buf,
+            conv_cap,
+            fifo: Some(fifo),
+            swr: swr_ctx,
+            swr_in_layout,
+            swr_in_sample_rate,
+            swr_in_sample_fmt,
+            aenc_ctx: reusable_aenc,
+            aenc_used,
+        };
+
+        (dec_ctx, Some(enc_state))
     }
 
     fn write_encoded_pkt(&mut self, cmaf: &mut CmafFileOutput, pkt: *mut ffi::AVPacket) -> c_int {
@@ -747,6 +980,7 @@ impl AudioPipe {
             self.total_samples += nb as i64;
             self.encoded_frames += 1;
 
+            self.aenc_used = true;
             let err = unsafe { ffi::avcodec_send_frame(enc_ptr, frame_ptr) };
             if err < 0 {
                 return err;
@@ -1016,6 +1250,7 @@ impl AudioPipe {
         }
 
         // Flush audio encoder.
+        self.aenc_used = true;
         let enc_ptr = self.enc_ctx.as_mut_ptr();
         let err = unsafe { ffi::avcodec_send_frame(enc_ptr, ptr::null()) };
         if err < 0 && err != eof {
@@ -1073,6 +1308,10 @@ pub fn run_audio_cmaf(
     let framing = build_audio_cmaf_framing(job);
     let mut cmaf = CmafFileOutput::new(out_file, arena_file, framing, cancel);
 
+    if cancel.is_canceled_or_shutdown() {
+        return JobResult::canceled(0);
+    }
+
     let audio_codec = if job.audio_codec.is_empty() {
         "aac"
     } else {
@@ -1093,6 +1332,7 @@ pub fn run_audio_cmaf(
                 audio_codec,
                 sess.ifmt.as_mut_ptr(),
                 Some(sess.adec_ctx),
+                sess.encoder,
             ) {
                 Ok(pipe) => pipe,
                 Err(res) => return res,
@@ -1100,13 +1340,27 @@ pub fn run_audio_cmaf(
             reused_session = true;
             (sess.ifmt, sess.audio_idx, ap)
         } else {
+            // For cache-eligible seekable local regular files, bind libav's
+            // interrupt callback to a session-private CancelState so a per-job
+            // seek cancellation under ConcurrentDispatcher never permanently
+            // poisons a warm cached AvFormatInput with AVERROR_EXIT.
+            // Non-cacheable inputs (HTTP/pipes) keep the job's CancelState so
+            // blocking network/pipe I/O interrupts immediately.
+            let io_cancel = if session_key.is_some() {
+                Arc::new(CancelState::new())
+            } else {
+                Arc::clone(cancel)
+            };
             let mut ifmt = match AvFormatInput::open(
                 OpenInput::new(&job.input_url, &job.input_format, in_file),
-                cancel,
+                &io_cancel,
             ) {
                 Ok(i) => i,
                 Err(res) => return res,
             };
+            if cancel.is_canceled_or_shutdown() {
+                return JobResult::canceled(0);
+            }
             let audio_idx = job.audio_stream_index.unwrap_or_else(|| unsafe {
                 ffi::av_find_best_stream(
                     ifmt.as_mut_ptr(),
@@ -1131,7 +1385,14 @@ pub fn run_audio_cmaf(
                     }
                 }
             }
-            let ap = match AudioPipe::init(job, audio_idx, audio_codec, ifmt.as_mut_ptr(), None) {
+            let ap = match AudioPipe::init(
+                job,
+                audio_idx,
+                audio_codec,
+                ifmt.as_mut_ptr(),
+                None,
+                None,
+            ) {
                 Ok(pipe) => pipe,
                 Err(res) => return res,
             };
@@ -1317,14 +1578,17 @@ pub fn run_audio_cmaf(
         }
     };
 
-    // Keep warm demuxer + audio decoder across seek cancellations (matching goby-video),
+    // Keep warm demuxer + audio decoder + resampler/FIFO/scratch (+ pristine or
+    // flushable encoder) across consecutive windows and seek cancellations,
     // only dropping the session on hard error or worker shutdown.
     if (res.ok || res.canceled) && !cancel.is_shutdown() {
         if let Some(key) = session_key {
             if ifmt.is_seekable() && audio_idx >= 0 {
-                if let Some(adec_ctx) = ap.into_decoder() {
-                    audio_cache.put(CachedAudioSession {
+                let (adec_ctx, encoder) = ap.into_cached_parts();
+                if let Some(adec_ctx) = adec_ctx {
+                    audio_cache.store(CachedAudioSession {
                         key,
+                        encoder,
                         adec_ctx,
                         audio_idx,
                         ifmt,
@@ -1741,25 +2005,39 @@ mod tests {
         };
         assert!(open_rc >= 0, "open aac encoder failed: {}", open_rc);
 
-        let fifo = AvAudioFifo::alloc(unsafe { (*enc_ctx.as_ptr()).sample_fmt }, 2, 1024)
-            .expect("fifo alloc");
+        let enc_sample_fmt = unsafe { (*enc_ctx.as_ptr()).sample_fmt };
+        let enc_sample_rate = unsafe { (*enc_ctx.as_ptr()).sample_rate };
+        let fifo = AvAudioFifo::alloc(enc_sample_fmt, 2, 1024).expect("fifo alloc");
         let mut ap = AudioPipe {
             in_stream_idx: 0,
             in_stream: ptr::null_mut(),
             out_timescale: 48_000,
-            dec_ctx: Some(dec_ctx),
-            enc_ctx,
+            enc_key: AudioEncoderKey {
+                codec: "aac".to_string(),
+                bitrate_bps: 192_000,
+                channels: 2,
+                sample_rate: enc_sample_rate,
+                sample_fmt: enc_sample_fmt,
+                in_channels: 2,
+                in_sample_rate: 48_000,
+                in_sample_fmt: ffi::AV_SAMPLE_FMT_FLTP,
+                downmix_stereo: false,
+                threads: 2,
+            },
+            dec_frame: AvFrame::alloc().unwrap(),
+            enc_frame: AvFrame::alloc().unwrap(),
+            enc_frame_cap: 0,
+            enc_pkt: AvPacket::alloc().unwrap(),
+            conv_buf: None,
+            conv_cap: 0,
+            fifo,
             swr_ctx: None,
             swr_in_layout: None,
             swr_in_sample_rate: 0,
             swr_in_sample_fmt: ffi::AV_SAMPLE_FMT_NONE,
-            fifo,
-            dec_frame: AvFrame::alloc().unwrap(),
-            enc_frame: AvFrame::alloc().unwrap(),
-            enc_frame_cap: 0,
-            conv_buf: None,
-            conv_cap: 0,
-            enc_pkt: AvPacket::alloc().unwrap(),
+            enc_ctx,
+            dec_ctx: Some(dec_ctx),
+            aenc_used: false,
             frame_size: 1024,
             start_ms: 0,
             pts_anchored: false,
@@ -1844,5 +2122,573 @@ mod tests {
         assert_eq!(ap.conv_cap, cap1);
         let _p3 = ap.ensure_conv_buf(cap1 + 512).expect("grow scratch");
         assert!(ap.conv_cap >= cap1 + 512);
+    }
+
+    struct TempFileGuard(std::path::PathBuf);
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn write_test_wav(path: &std::path::Path, sample_rate: u32, channels: u16, duration_secs: u32) {
+        let bits_per_sample: u16 = 16;
+        let block_align = channels * (bits_per_sample / 8);
+        let byte_rate = sample_rate * (block_align as u32);
+        let total_frames = sample_rate * duration_secs;
+        let data_bytes = total_frames * (block_align as u32);
+        let riff_size = 36 + data_bytes;
+
+        let mut buf = Vec::with_capacity((44 + data_bytes) as usize);
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&riff_size.to_le_bytes());
+        buf.extend_from_slice(b"WAVE");
+        buf.extend_from_slice(b"fmt ");
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&channels.to_le_bytes());
+        buf.extend_from_slice(&sample_rate.to_le_bytes());
+        buf.extend_from_slice(&byte_rate.to_le_bytes());
+        buf.extend_from_slice(&block_align.to_le_bytes());
+        buf.extend_from_slice(&bits_per_sample.to_le_bytes());
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&data_bytes.to_le_bytes());
+
+        let omega = 2.0 * std::f32::consts::PI * 440.0 / (sample_rate as f32);
+        for i in 0..total_frames {
+            let sample = ((i as f32 * omega).sin() * 8000.0) as i16;
+            let bytes = sample.to_le_bytes();
+            for _ in 0..channels {
+                buf.extend_from_slice(&bytes);
+            }
+        }
+        std::fs::write(path, &buf).expect("write synthetic test wav");
+    }
+
+    fn verify_audio_cmaf_wire(
+        wire: &[u8],
+        tag: &str,
+        expected_codec_id: ffi::AVCodecID,
+        expected_sr: i32,
+        expected_ch: i32,
+    ) -> (usize, i64, i64) {
+        let mut fmp4 = Vec::new();
+        let mut off = 0usize;
+        while off < wire.len() {
+            let hdr = &wire[off..off + goby_mediaframe::HEADER_SIZE];
+            let ftype = hdr[2] & 0x0F;
+            let plen = u32::from_be_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]) as usize;
+            if ftype == goby_mediaframe::TYPE_INIT || ftype == goby_mediaframe::TYPE_PART {
+                fmp4.extend_from_slice(
+                    &wire[off + goby_mediaframe::HEADER_SIZE
+                        ..off + goby_mediaframe::HEADER_SIZE + plen],
+                );
+            }
+            off += goby_mediaframe::HEADER_SIZE + plen;
+        }
+        assert!(!fmp4.is_empty(), "{}: empty CMAF fMP4 output", tag);
+
+        let tmp_mp4 = std::env::temp_dir().join(format!(
+            "goby-audio-verify-{}-{}.mp4",
+            tag,
+            std::process::id()
+        ));
+        let _guard = TempFileGuard(tmp_mp4.clone());
+        std::fs::write(&tmp_mp4, &fmp4).expect("write verify fmp4");
+        let f = File::open(&tmp_mp4).expect("open verify fmp4");
+
+        let cancel = Arc::new(CancelState::new());
+        let mut ifmt = AvFormatInput::open(OpenInput::new("", "", Some(f)), &cancel)
+            .expect("libavformat must cleanly demux audio CMAF");
+        let tb = unsafe {
+            let fmt = ifmt.as_mut_ptr();
+            assert_eq!((*fmt).nb_streams, 1, "{}: expected 1 audio stream", tag);
+            let st = *(*fmt).streams;
+            let par = (*st).codecpar;
+            assert_eq!((*par).codec_id, expected_codec_id, "{}: codec mismatch", tag);
+            assert_eq!((*par).sample_rate, expected_sr, "{}: sample_rate mismatch", tag);
+            assert_eq!(
+                (*par).ch_layout.nb_channels, expected_ch,
+                "{}: channel count mismatch",
+                tag
+            );
+            (*st).time_base
+        };
+
+        let mut pkt = AvPacket::alloc().expect("alloc pkt");
+        let nopts = av_nopts();
+        let mut count = 0usize;
+        let mut prev_dts = i64::MIN;
+        let mut prev_pts = i64::MIN;
+        let mut first_dts = nopts;
+        let mut last_dts = nopts;
+
+        while unsafe { ffi::av_read_frame(ifmt.as_mut_ptr(), pkt.as_mut_ptr()) } >= 0 {
+            let (dts, pts) = unsafe {
+                let p = pkt.as_ptr();
+                ((*p).dts, (*p).pts)
+            };
+            if dts != nopts {
+                assert!(
+                    dts >= prev_dts,
+                    "{}: non-monotonic DTS {} < {}",
+                    tag,
+                    dts,
+                    prev_dts
+                );
+                prev_dts = dts;
+                if first_dts == nopts {
+                    first_dts = dts;
+                }
+                last_dts = dts;
+            }
+            if pts != nopts {
+                assert!(
+                    pts >= prev_pts,
+                    "{}: non-monotonic PTS {} < {}",
+                    tag,
+                    pts,
+                    prev_pts
+                );
+                prev_pts = pts;
+            }
+            count += 1;
+            pkt.unref();
+        }
+
+        assert!(count >= 20, "{}: expected >= 20 packets, got {}", tag, count);
+        assert!(
+            first_dts != nopts && last_dts > first_dts,
+            "{}: timestamps must advance (first={}, last={})",
+            tag,
+            first_dts,
+            last_dts
+        );
+        let first_ms = unsafe { ffi::av_rescale_q(first_dts, tb, rational(1, 1000)) };
+        let last_ms = unsafe { ffi::av_rescale_q(last_dts, tb, rational(1, 1000)) };
+        (count, first_ms, last_ms)
+    }
+
+    #[test]
+    fn warm_audio_session_reuses_swr_fifo_conv_buf_and_enc_frame_across_windows_and_seeks() {
+        let wav_path = std::env::temp_dir().join(format!(
+            "goby-audio-warm-reuse-{}.wav",
+            std::process::id()
+        ));
+        let _wav_guard = TempFileGuard(wav_path.clone());
+        // 10s @ 44.1kHz stereo S16 -> forces resampling & format conversion to 48kHz.
+        write_test_wav(&wav_path, 44_100, 2, 10);
+        let wav_url = wav_path.to_string_lossy().into_owned();
+
+        for (enc_name, req_codec, expected_codec_id) in [
+            ("aac", "aac", ffi::AV_CODEC_ID_AAC),
+            ("libopus", "opus", ffi::AV_CODEC_ID_OPUS),
+        ] {
+            let cname = to_cstring(enc_name).unwrap();
+            if unsafe { ffi::avcodec_find_encoder_by_name(cname.as_ptr()) }.is_null() {
+                continue;
+            }
+
+            let pool = AudioSessionCache::new();
+            let cancel = Arc::new(CancelState::new());
+
+            let run_window = |job_id: &str, start_ms: i64, start_seg: i32| -> (JobStartPayload, Vec<u8>) {
+                let job = JobStartPayload {
+                    job_id: job_id.to_string(),
+                    stream_key: format!("warm-reuse-{}", enc_name),
+                    mode: "audio_cmaf".to_string(),
+                    input_mode: "local_file".to_string(),
+                    input_url: wav_url.clone(),
+                    start_ms,
+                    duration_ms: 2000,
+                    grid_duration_ms: 2000,
+                    start_segment: start_seg,
+                    stream_epoch: 1,
+                    audio_stream_index: Some(0),
+                    audio_codec: req_codec.to_string(),
+                    audio_channels: 2,
+                    audio_sample_rate: 48_000,
+                    threads: 1,
+                    ..Default::default()
+                };
+                let out_path = std::env::temp_dir().join(format!(
+                    "goby-audio-warm-out-{}-{}-{}.wire",
+                    enc_name,
+                    job_id,
+                    std::process::id()
+                ));
+                let _out_guard = TempFileGuard(out_path.clone());
+                let out_file = File::create(&out_path).expect("create out wire");
+                let res = run_audio_cmaf(&job, &pool, None, out_file, None, &cancel);
+                assert!(
+                    res.ok && res.frames > 0,
+                    "{}/{}: run_audio_cmaf failed: {:?}",
+                    enc_name,
+                    job_id,
+                    res
+                );
+                let wire = std::fs::read(&out_path).expect("read out wire");
+                (job, wire)
+            };
+
+            let inspect_ptrs = |job: &JobStartPayload| -> (usize, usize, usize, usize, Option<usize>) {
+                let key = AudioSessionKey::from_job(job, None).expect("session key");
+                let mut sess = pool
+                    .take_matching(&key)
+                    .expect("warm session must be cached in pool");
+                let enc = sess
+                    .encoder
+                    .as_mut()
+                    .expect("warm encoder state must be cached");
+                let swr_ptr = enc.swr.as_mut().expect("cached swr").as_mut_ptr() as usize;
+                let fifo_ptr = enc.fifo.as_mut().expect("cached fifo").as_mut_ptr() as usize;
+                let conv_ptr = enc.conv_buf.as_ref().expect("cached conv_buf").data as usize;
+                let frame_ptr = enc.enc_frame.as_ref().expect("cached enc_frame").as_ptr() as usize;
+                let aenc_ptr = enc.aenc_ctx.as_ref().map(|c| c.as_ptr() as usize);
+                pool.store(sess);
+                (swr_ptr, fifo_ptr, conv_ptr, frame_ptr, aenc_ptr)
+            };
+
+            // Window 1 (cold): 0..2000ms
+            let (j1, w1) = run_window("w1", 0, 0);
+            let ptrs1 = inspect_ptrs(&j1);
+            let (_, w1_first_ms, _) = verify_audio_cmaf_wire(
+                &w1,
+                &format!("warm-{}-w1", enc_name),
+                expected_codec_id,
+                48_000,
+                2,
+            );
+
+            // Window 2 (consecutive warm): 2000..4000ms
+            let (j2, w2) = run_window("w2", 2000, 1);
+            let ptrs2 = inspect_ptrs(&j2);
+            assert_eq!(ptrs2.0, ptrs1.0, "{}: SwrCtx must be reused", enc_name);
+            assert_eq!(ptrs2.1, ptrs1.1, "{}: AvAudioFifo must be reused", enc_name);
+            assert_eq!(ptrs2.2, ptrs1.2, "{}: AvSamplesBuf must be reused", enc_name);
+            assert_eq!(ptrs2.3, ptrs1.3, "{}: enc_frame must be reused", enc_name);
+            if ptrs1.4.is_some() {
+                assert_eq!(
+                    ptrs2.4, ptrs1.4,
+                    "{}: flushable aenc_ctx must be reused",
+                    enc_name
+                );
+            }
+            let (_, w2_first_ms, _) = verify_audio_cmaf_wire(
+                &w2,
+                &format!("warm-{}-w2", enc_name),
+                expected_codec_id,
+                48_000,
+                2,
+            );
+            assert!(
+                w2_first_ms > w1_first_ms + 1500,
+                "{}: window 2 must anchor past window 1 ({} vs {})",
+                enc_name,
+                w2_first_ms,
+                w1_first_ms
+            );
+
+            // Window 3 (warm forward seek): 6000..8000ms
+            let (j3, w3) = run_window("w3", 6000, 3);
+            let ptrs3 = inspect_ptrs(&j3);
+            assert_eq!(ptrs3.0, ptrs1.0, "{}: SwrCtx reused across forward seek", enc_name);
+            assert_eq!(ptrs3.1, ptrs1.1, "{}: FIFO reused across forward seek", enc_name);
+            assert_eq!(ptrs3.2, ptrs1.2, "{}: conv_buf reused across forward seek", enc_name);
+            assert_eq!(ptrs3.3, ptrs1.3, "{}: enc_frame reused across forward seek", enc_name);
+            let (_, w3_first_ms, _) = verify_audio_cmaf_wire(
+                &w3,
+                &format!("warm-{}-w3", enc_name),
+                expected_codec_id,
+                48_000,
+                2,
+            );
+            assert!(
+                w3_first_ms > w2_first_ms + 3000,
+                "{}: forward seek window 3 must anchor near 6000ms ({} vs {})",
+                enc_name,
+                w3_first_ms,
+                w2_first_ms
+            );
+
+            // Window 4 (warm backward seek): 1000..3000ms
+            let (j4, w4) = run_window("w4", 1000, 0);
+            let ptrs4 = inspect_ptrs(&j4);
+            assert_eq!(ptrs4.0, ptrs1.0, "{}: SwrCtx reused across backward seek", enc_name);
+            assert_eq!(ptrs4.1, ptrs1.1, "{}: FIFO reused across backward seek", enc_name);
+            let (_, w4_first_ms, _) = verify_audio_cmaf_wire(
+                &w4,
+                &format!("warm-{}-w4", enc_name),
+                expected_codec_id,
+                48_000,
+                2,
+            );
+            assert!(
+                w4_first_ms < w2_first_ms,
+                "{}: backward seek window 4 must anchor before window 2 ({} vs {})",
+                enc_name,
+                w4_first_ms,
+                w2_first_ms
+            );
+        }
+    }
+
+    #[test]
+    fn audio_pipe_resets_fifo_swr_and_reuses_pristine_encoder_or_rebuilds_on_key_change() {
+        let cname = to_cstring("aac").unwrap();
+        if unsafe { ffi::avcodec_find_encoder_by_name(cname.as_ptr()) }.is_null() {
+            return;
+        }
+
+        let wav_path = std::env::temp_dir().join(format!(
+            "goby-audio-pipe-reset-{}.wav",
+            std::process::id()
+        ));
+        let _wav_guard = TempFileGuard(wav_path.clone());
+        write_test_wav(&wav_path, 44_100, 6, 1);
+        let wav_url = wav_path.to_string_lossy().into_owned();
+
+        let cancel = Arc::new(CancelState::new());
+        let mut ifmt = AvFormatInput::open(OpenInput::new(&wav_url, "", None), &cancel)
+            .expect("open 6ch wav");
+
+        let job = JobStartPayload {
+            job_id: "p1".to_string(),
+            stream_key: "pipe-reset-stream".to_string(),
+            mode: "audio_cmaf".to_string(),
+            input_mode: "local_file".to_string(),
+            input_url: wav_url,
+            audio_stream_index: Some(0),
+            audio_codec: "aac".to_string(),
+            audio_channels: 2,
+            audio_sample_rate: 48_000,
+            audio_bitrate_bps: 192_000,
+            threads: 1,
+            ..Default::default()
+        };
+
+        let mut ap1 = AudioPipe::init(&job, 0, "aac", ifmt.as_mut_ptr(), None, None)
+            .expect("init ap1");
+
+        // Configure 5.1 -> 2.0 SwrCtx, allocate conv_buf, and put unread samples in FIFO
+        // while keeping `aenc_used == false` (simulating cancel before first encoded frame).
+        let mut in_frame = AvFrame::alloc().expect("alloc in_frame");
+        unsafe {
+            let fp = in_frame.as_mut_ptr();
+            ffi::av_channel_layout_default(&mut (*fp).ch_layout, 6);
+            (*fp).sample_rate = 44_100;
+            (*fp).format = ffi::AV_SAMPLE_FMT_S16 as c_int;
+        }
+        assert_eq!(ap1.ensure_swr(in_frame.as_ptr()), 0);
+        let conv_data = ap1.ensure_conv_buf(512).expect("alloc conv_buf");
+        unsafe {
+            let fifo_ptr = ap1.fifo.as_mut_ptr();
+            assert!(ffi::av_audio_fifo_write(fifo_ptr, conv_data as *mut *mut c_void, 256) == 256);
+        }
+        assert_eq!(ap1.fifo.size(), 256);
+
+        let aenc1_ptr = ap1.enc_ctx.as_ptr() as usize;
+        let dec1_ptr = ap1.dec_ctx.as_ref().unwrap().as_ptr() as usize;
+        let swr1_ptr = ap1.swr_ctx.as_mut().unwrap().as_mut_ptr() as usize;
+        let fifo1_ptr = ap1.fifo.as_mut_ptr() as usize;
+        let conv1_ptr = ap1.conv_buf.as_ref().unwrap().data as usize;
+        let frame1_ptr = ap1.enc_frame.as_ptr() as usize;
+
+        let (dec_ctx, enc_state) = ap1.into_cached_parts();
+        assert!(enc_state.as_ref().unwrap().aenc_ctx.is_some());
+
+        // Re-init with matching AudioEncoderKey: pristine aenc_ctx + swr + fifo + conv_buf + enc_frame reused.
+        let mut ap2 = AudioPipe::init(&job, 0, "aac", ifmt.as_mut_ptr(), dec_ctx, enc_state)
+            .expect("init ap2");
+        assert_eq!(ap2.dec_ctx.as_ref().unwrap().as_ptr() as usize, dec1_ptr);
+        assert_eq!(ap2.enc_ctx.as_ptr() as usize, aenc1_ptr);
+        assert_eq!(ap2.swr_ctx.as_mut().unwrap().as_mut_ptr() as usize, swr1_ptr);
+        assert_eq!(ap2.fifo.as_mut_ptr() as usize, fifo1_ptr);
+        assert_eq!(ap2.conv_buf.as_ref().unwrap().data as usize, conv1_ptr);
+        assert_eq!(ap2.enc_frame.as_ptr() as usize, frame1_ptr);
+        assert_eq!(ap2.fifo.size(), 0, "av_audio_fifo_reset must clear stale samples");
+
+        let swr2_ptr = ap2.swr_ctx.as_mut().unwrap().as_mut_ptr();
+        unsafe {
+            assert_eq!(ffi::swr_get_delay(swr2_ptr, 44_100), 0);
+            let cname = to_cstring("center_mix_level").unwrap();
+            let mut val: f64 = -1.0;
+            assert!(
+                ffi::av_opt_get_double(swr2_ptr as *mut c_void, cname.as_ptr(), 0, &mut val) >= 0
+            );
+            assert!(
+                (val - DOWNMIX_CENTER_MIX_LEVEL).abs() < 1e-6,
+                "swr_init reuse must preserve 5.1->2.0 downmix options"
+            );
+        }
+
+        // Changing bitrate busts AudioEncoderKey while still reusing dec_ctx cleanly.
+        let (dec_ctx2, enc_state2) = ap2.into_cached_parts();
+        let mut job_new_br = job.clone();
+        job_new_br.audio_bitrate_bps = 128_000;
+        let ap3 = AudioPipe::init(
+            &job_new_br,
+            0,
+            "aac",
+            ifmt.as_mut_ptr(),
+            dec_ctx2,
+            enc_state2,
+        )
+        .expect("init ap3 with new bitrate");
+        assert_eq!(ap3.dec_ctx.as_ref().unwrap().as_ptr() as usize, dec1_ptr);
+        assert_eq!(unsafe { (*ap3.enc_ctx.as_ptr()).bit_rate }, 128_000);
+        assert!(ap3.swr_ctx.is_none());
+    }
+
+    #[test]
+    fn concurrent_audio_cmaf_jobs_share_multi_slot_pool_without_evicting_peers() {
+        let cname = to_cstring("aac").unwrap();
+        if unsafe { ffi::avcodec_find_encoder_by_name(cname.as_ptr()) }.is_null() {
+            return;
+        }
+
+        let wav_path = std::env::temp_dir().join(format!(
+            "goby-audio-concurrent-{}.wav",
+            std::process::id()
+        ));
+        let _wav_guard = TempFileGuard(wav_path.clone());
+        write_test_wav(&wav_path, 44_100, 2, 6);
+        let wav_url = wav_path.to_string_lossy().into_owned();
+
+        let pool = Arc::new(AudioSessionCache::with_capacity(8));
+        let mut handles = Vec::new();
+
+        for idx in 0..2usize {
+            let pool = Arc::clone(&pool);
+            let url = wav_url.clone();
+            handles.push(std::thread::spawn(move || {
+                for (win_idx, start_ms) in [(0i32, 0i64), (1i32, 2000i64)] {
+                    let cancel = Arc::new(CancelState::new());
+                    let job = JobStartPayload {
+                        job_id: format!("mt-{}-{}", idx, win_idx),
+                        stream_key: format!("mt-stream-{}", idx),
+                        mode: "audio_cmaf".to_string(),
+                        input_mode: "local_file".to_string(),
+                        input_url: url.clone(),
+                        start_ms,
+                        duration_ms: 2000,
+                        grid_duration_ms: 2000,
+                        start_segment: win_idx,
+                        stream_epoch: 1,
+                        audio_stream_index: Some(0),
+                        audio_codec: "aac".to_string(),
+                        audio_channels: 2,
+                        audio_sample_rate: 48_000,
+                        threads: 1,
+                        ..Default::default()
+                    };
+                    let out_path = std::env::temp_dir().join(format!(
+                        "goby-audio-mt-out-{}-{}-{}.wire",
+                        idx,
+                        win_idx,
+                        std::process::id()
+                    ));
+                    let _out_guard = TempFileGuard(out_path.clone());
+                    let out_file = File::create(&out_path).expect("create mt out wire");
+                    let res = run_audio_cmaf(&job, &pool, None, out_file, None, &cancel);
+                    assert!(res.ok && res.frames > 0, "mt job failed: {:?}", res);
+                    let wire = std::fs::read(&out_path).expect("read mt out wire");
+                    verify_audio_cmaf_wire(
+                        &wire,
+                        &format!("mt-{}-{}", idx, win_idx),
+                        ffi::AV_CODEC_ID_AAC,
+                        48_000,
+                        2,
+                    );
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().expect("concurrent audio_cmaf thread must not panic");
+        }
+        assert_eq!(pool.len(), 2, "both streams must remain warm in multi-slot pool");
+    }
+
+    #[test]
+    fn stale_cancel_on_prior_job_does_not_poison_cached_audio_session() {
+        let cname = to_cstring("aac").unwrap();
+        if unsafe { ffi::avcodec_find_encoder_by_name(cname.as_ptr()) }.is_null() {
+            return;
+        }
+
+        let wav_path = std::env::temp_dir().join(format!(
+            "goby-audio-cancel-iso-{}.wav",
+            std::process::id()
+        ));
+        let _wav_guard = TempFileGuard(wav_path.clone());
+        write_test_wav(&wav_path, 44_100, 2, 6);
+        let wav_url = wav_path.to_string_lossy().into_owned();
+
+        let pool = AudioSessionCache::new();
+        let cancel_1 = Arc::new(CancelState::new());
+        let job1 = JobStartPayload {
+            job_id: "c1".to_string(),
+            stream_key: "cancel-iso-stream".to_string(),
+            mode: "audio_cmaf".to_string(),
+            input_mode: "local_file".to_string(),
+            input_url: wav_url,
+            start_ms: 0,
+            duration_ms: 2000,
+            grid_duration_ms: 2000,
+            start_segment: 0,
+            stream_epoch: 1,
+            audio_stream_index: Some(0),
+            audio_codec: "aac".to_string(),
+            audio_channels: 2,
+            audio_sample_rate: 48_000,
+            threads: 1,
+            ..Default::default()
+        };
+        let out1 = std::env::temp_dir().join(format!(
+            "goby-audio-ciso-1-{}.wire",
+            std::process::id()
+        ));
+        let _g1 = TempFileGuard(out1.clone());
+        let r1 = run_audio_cmaf(
+            &job1,
+            &pool,
+            None,
+            File::create(&out1).expect("create out1"),
+            None,
+            &cancel_1,
+        );
+        assert!(r1.ok && r1.frames > 0);
+        assert_eq!(pool.len(), 1);
+
+        // Simulate per-job cancellation on job 1's CancelState (as in ConcurrentDispatcher).
+        cancel_1.set_canceled(true);
+
+        // Subsequent seek job with a fresh CancelState must reuse the warm session cleanly.
+        let cancel_2 = Arc::new(CancelState::new());
+        let mut job2 = job1;
+        job2.job_id = "c2".to_string();
+        job2.start_ms = 2000;
+        job2.start_segment = 1;
+        let out2 = std::env::temp_dir().join(format!(
+            "goby-audio-ciso-2-{}.wire",
+            std::process::id()
+        ));
+        let _g2 = TempFileGuard(out2.clone());
+        let r2 = run_audio_cmaf(
+            &job2,
+            &pool,
+            None,
+            File::create(&out2).expect("create out2"),
+            None,
+            &cancel_2,
+        );
+        assert!(
+            r2.ok && r2.frames > 0,
+            "warm session must not be poisoned by prior job's CancelState: {:?}",
+            r2
+        );
+        let wire2 = std::fs::read(&out2).expect("read out2");
+        verify_audio_cmaf_wire(&wire2, "cancel-iso-2", ffi::AV_CODEC_ID_AAC, 48_000, 2);
     }
 }
