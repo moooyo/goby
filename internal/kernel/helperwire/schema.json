@@ -138,5 +138,517 @@
     { "go": "StreamEpoch", "json": "stream_epoch", "go_type": "uint32", "rust_type": "u32", "omit_empty": true },
     { "go": "StartSegment", "json": "start_segment", "go_type": "int", "rust_type": "i32", "omit_empty": true },
     { "go": "SegmentSchedule", "json": "segment_schedule", "go_type": "[]SegmentWindow", "rust_type": "Vec<SegmentWindow>", "omit_empty": true }
+  ],
+  "job_specs": [
+    {
+      "go_name": "ProbeSpec",
+      "rust_name": "ProbeSpec",
+      "doc": "is the request payload for op: \"run\", kind: \"probe\".",
+      "fields": [
+        { "go": "JobID", "json": "job_id", "go_type": "string", "rust_type": "String", "omit_empty": true },
+        { "go": "InputURL", "json": "input_url", "go_type": "string", "rust_type": "String", "omit_empty": true },
+        { "go": "InputFormat", "json": "input_format", "go_type": "string", "rust_type": "String", "omit_empty": true },
+        { "go": "ScanReorderDepth", "json": "scan_reorder_depth", "go_type": "bool", "rust_type": "bool", "omit_empty": true }
+      ]
+    },
+    {
+      "go_name": "ExtractSubsSpec",
+      "rust_name": "ExtractSubsSpec",
+      "doc": "is the request payload for op: \"run\", kind: \"extract_subs\".",
+      "fields": [
+        { "go": "JobID", "json": "job_id", "go_type": "string", "rust_type": "String", "omit_empty": false },
+        { "go": "InputMode", "json": "input_mode", "go_type": "string", "rust_type": "String", "omit_empty": true },
+        { "go": "InputURL", "json": "input_url", "go_type": "string", "rust_type": "String", "omit_empty": true },
+        { "go": "InputFormat", "json": "input_format", "go_type": "string", "rust_type": "String", "omit_empty": true },
+        { "go": "StreamIndices", "json": "stream_indices", "go_type": "[]int", "rust_type": "Vec<i32>", "omit_empty": true },
+        { "go": "ExtractAttachments", "json": "extract_attachments", "go_type": "bool", "rust_type": "bool", "omit_empty": false }
+      ]
+    },
+    {
+      "go_name": "BuildBIFSpec",
+      "rust_name": "BuildBifSpec",
+      "doc": "is the request payload for op: \"run\", kind: \"build_bif\".",
+      "fields": [
+        { "go": "JobID", "json": "job_id", "go_type": "string", "rust_type": "String", "omit_empty": false },
+        { "go": "InputMode", "json": "input_mode", "go_type": "string", "rust_type": "String", "omit_empty": true },
+        { "go": "InputURL", "json": "input_url", "go_type": "string", "rust_type": "String", "omit_empty": true },
+        { "go": "InputFormat", "json": "input_format", "go_type": "string", "rust_type": "String", "omit_empty": true },
+        { "go": "IntervalMS", "json": "interval_ms", "go_type": "int64", "rust_type": "i64", "omit_empty": false },
+        { "go": "Width", "json": "width", "go_type": "int", "rust_type": "i32", "omit_empty": false },
+        { "go": "MaxFrames", "json": "max_frames", "go_type": "int", "rust_type": "i32", "omit_empty": false }
+      ]
+    },
+    {
+      "go_name": "DetectMarkersSpec",
+      "rust_name": "DetectMarkersSpec",
+      "doc": "is the request payload for op: \"run\", kind: \"detect_markers\".",
+      "rust_no_eq": true,
+      "fields": [
+        { "go": "JobID", "json": "job_id", "go_type": "string", "rust_type": "String", "omit_empty": false },
+        { "go": "InputMode", "json": "input_mode", "go_type": "string", "rust_type": "String", "omit_empty": true },
+        { "go": "InputURL", "json": "input_url", "go_type": "string", "rust_type": "String", "omit_empty": true },
+        { "go": "InputFormat", "json": "input_format", "go_type": "string", "rust_type": "String", "omit_empty": true },
+        { "go": "DurationMS", "json": "duration_ms", "go_type": "int64", "rust_type": "i64", "omit_empty": true },
+        { "go": "MinMediaDurationMS", "json": "min_media_duration_ms", "go_type": "int64", "rust_type": "i64", "omit_empty": true },
+        { "go": "IntroMaxMS", "json": "intro_max_ms", "go_type": "int64", "rust_type": "i64", "omit_empty": true },
+        { "go": "BlackLumaThreshold", "json": "black_luma_threshold", "go_type": "float32", "rust_type": "f32", "omit_empty": true }
+      ]
+    },
+    {
+      "go_name": "AnalyzeVideoSpec",
+      "rust_name": "AnalyzeVideoSpec",
+      "doc": "is the request payload for op: \"run\", kind: \"analyze_video\".",
+      "rust_no_eq": true,
+      "fields": [
+        { "go": "JobID", "json": "job_id", "go_type": "string", "rust_type": "String", "omit_empty": false },
+        { "go": "InputMode", "json": "input_mode", "go_type": "string", "rust_type": "String", "omit_empty": true },
+        { "go": "InputURL", "json": "input_url", "go_type": "string", "rust_type": "String", "omit_empty": true },
+        { "go": "InputFormat", "json": "input_format", "go_type": "string", "rust_type": "String", "omit_empty": true },
+        { "go": "DurationMS", "json": "duration_ms", "go_type": "int64", "rust_type": "i64", "omit_empty": true },
+        { "go": "GenerateBIF", "json": "generate_bif", "go_type": "bool", "rust_type": "bool", "omit_empty": false },
+        { "go": "IntervalMS", "json": "interval_ms", "go_type": "int64", "rust_type": "i64", "omit_empty": true },
+        { "go": "Width", "json": "width", "go_type": "int", "rust_type": "i32", "omit_empty": true },
+        { "go": "MaxFrames", "json": "max_frames", "go_type": "int", "rust_type": "i32", "omit_empty": true },
+        { "go": "DetectMarkers", "json": "detect_markers", "go_type": "bool", "rust_type": "bool", "omit_empty": false },
+        { "go": "MinMediaDurationMS", "json": "min_media_duration_ms", "go_type": "int64", "rust_type": "i64", "omit_empty": true },
+        { "go": "IntroMaxMS", "json": "intro_max_ms", "go_type": "int64", "rust_type": "i64", "omit_empty": true },
+        { "go": "BlackLumaThreshold", "json": "black_luma_threshold", "go_type": "float32", "rust_type": "f32", "omit_empty": true }
+      ]
+    },
+    {
+      "go_name": "ResizeImageSpec",
+      "rust_name": "ResizeImageSpec",
+      "doc": "is the request payload for op: \"run\", kind: \"resize_image\".",
+      "fields": [
+        { "go": "JobID", "json": "job_id", "go_type": "string", "rust_type": "String", "omit_empty": false },
+        { "go": "TargetWidth", "json": "target_width", "go_type": "int", "rust_type": "i32", "omit_empty": false },
+        { "go": "TargetHeight", "json": "target_height", "go_type": "int", "rust_type": "i32", "omit_empty": false },
+        { "go": "Quality", "json": "quality", "go_type": "int", "rust_type": "i32", "omit_empty": false, "rust_default": "85" },
+        { "go": "OutputFormat", "json": "output_format", "go_type": "string", "rust_type": "String", "omit_empty": false, "rust_default": "\"jpeg\".to_string()" },
+        { "go": "MaxPixels", "json": "max_pixels", "go_type": "int64", "rust_type": "i64", "omit_empty": true, "rust_default": "64_000_000" }
+      ]
+    },
+    {
+      "go_name": "SubsetFontSpec",
+      "rust_name": "SubsetFontSpec",
+      "doc": "is the request payload for op: \"run\", kind: \"subset_font\".",
+      "fields": [
+        { "go": "JobID", "json": "job_id", "go_type": "string", "rust_type": "String", "omit_empty": false },
+        { "go": "FaceIndex", "json": "face_index", "go_type": "uint32", "rust_type": "u32", "omit_empty": false },
+        { "go": "Codepoints", "json": "codepoints", "go_type": "[]uint32", "rust_type": "Vec<u32>", "omit_empty": false },
+        { "go": "OutputFormat", "json": "output_format", "go_type": "string", "rust_type": "String", "omit_empty": false }
+      ]
+    },
+    {
+      "go_name": "ScanFontNamesSpec",
+      "rust_name": "ScanFontNamesSpec",
+      "doc": "is the request payload for op: \"run\", kind: \"scan_font_names\".",
+      "fields": [
+        { "go": "JobID", "json": "job_id", "go_type": "string", "rust_type": "String", "omit_empty": false },
+        { "go": "MaxFaces", "json": "max_faces", "go_type": "uint32", "rust_type": "u32", "omit_empty": true }
+      ]
+    },
+    {
+      "go_name": "BuildIndexSpec",
+      "rust_name": "BuildIndexSpec",
+      "doc": "is the request payload for op: \"run\", kind: \"build_index\".",
+      "fields": [
+        { "go": "JobID", "json": "job_id", "go_type": "string", "rust_type": "String", "omit_empty": false },
+        { "go": "InputMode", "json": "input_mode", "go_type": "string", "rust_type": "String", "omit_empty": true },
+        { "go": "InputURL", "json": "input_url", "go_type": "string", "rust_type": "String", "omit_empty": true },
+        { "go": "InputFormat", "json": "input_format", "go_type": "string", "rust_type": "String", "omit_empty": true },
+        { "go": "GridMS", "json": "grid_ms", "go_type": "int64", "rust_type": "i64", "omit_empty": false, "rust_default": "4_000" },
+        { "go": "VideoStreamIndex", "json": "video_stream_index", "go_type": "int", "rust_type": "i32", "omit_empty": false, "rust_default": "-1" },
+        { "go": "AudioStreamIndices", "json": "audio_stream_indices", "go_type": "[]int", "rust_type": "Vec<i32>", "omit_empty": true }
+      ]
+    },
+    {
+      "go_name": "RemuxInitSpec",
+      "rust_name": "RemuxInitSpec",
+      "doc": "is the request payload for op: \"run\", kind: \"remux_init\".",
+      "fields": [
+        { "go": "JobID", "json": "job_id", "go_type": "string", "rust_type": "String", "omit_empty": false },
+        { "go": "InputMode", "json": "input_mode", "go_type": "string", "rust_type": "String", "omit_empty": true },
+        { "go": "InputURL", "json": "input_url", "go_type": "string", "rust_type": "String", "omit_empty": true },
+        { "go": "InputFormat", "json": "input_format", "go_type": "string", "rust_type": "String", "omit_empty": true },
+        { "go": "StreamIndex", "json": "stream_index", "go_type": "int", "rust_type": "i32", "omit_empty": false, "rust_default": "-1" },
+        { "go": "TrackID", "json": "track_id", "go_type": "uint32", "rust_type": "u32", "omit_empty": false, "rust_default": "1" }
+      ]
+    },
+    {
+      "go_name": "RemuxSegmentSpec",
+      "rust_name": "RemuxSegmentSpec",
+      "doc": "is the request payload for op: \"run\", kind: \"remux_segment\".",
+      "fields": [
+        { "go": "JobID", "json": "job_id", "go_type": "string", "rust_type": "String", "omit_empty": false },
+        { "go": "InputMode", "json": "input_mode", "go_type": "string", "rust_type": "String", "omit_empty": true },
+        { "go": "InputURL", "json": "input_url", "go_type": "string", "rust_type": "String", "omit_empty": true },
+        { "go": "InputFormat", "json": "input_format", "go_type": "string", "rust_type": "String", "omit_empty": true },
+        { "go": "StreamIndex", "json": "stream_index", "go_type": "int", "rust_type": "i32", "omit_empty": false, "rust_default": "-1" },
+        { "go": "TrackID", "json": "track_id", "go_type": "uint32", "rust_type": "u32", "omit_empty": false, "rust_default": "1" },
+        { "go": "StartMS", "json": "start_ms", "go_type": "int64", "rust_type": "i64", "omit_empty": false },
+        { "go": "EndMS", "json": "end_ms", "go_type": "int64", "rust_type": "i64", "omit_empty": false },
+        { "go": "SequenceNumber", "json": "sequence_number", "go_type": "uint32", "rust_type": "u32", "omit_empty": false, "rust_default": "1" },
+        { "go": "IsLastSegment", "json": "is_last_segment", "go_type": "bool", "rust_type": "bool", "omit_empty": true },
+        { "go": "ArenaOffset", "json": "arena_offset", "go_type": "int64", "rust_type": "u64", "omit_empty": true },
+        { "go": "IncludeStyp", "json": "include_styp", "go_type": "*bool", "rust_type": "Option<bool>", "omit_empty": true, "rust_option": true, "rust_default": "Some(true)" }
+      ]
+    },
+    {
+      "go_name": "RemuxRawAudioSpec",
+      "rust_name": "RemuxRawAudioSpec",
+      "doc": "is the request payload for op: \"run\", kind: \"remux_raw_audio\".",
+      "fields": [
+        { "go": "JobID", "json": "job_id", "go_type": "string", "rust_type": "String", "omit_empty": false },
+        { "go": "InputMode", "json": "input_mode", "go_type": "string", "rust_type": "String", "omit_empty": true },
+        { "go": "InputURL", "json": "input_url", "go_type": "string", "rust_type": "String", "omit_empty": true },
+        { "go": "InputFormat", "json": "input_format", "go_type": "string", "rust_type": "String", "omit_empty": true },
+        { "go": "StreamIndex", "json": "stream_index", "go_type": "int", "rust_type": "i32", "omit_empty": false, "rust_default": "-1" },
+        { "go": "StartMS", "json": "start_ms", "go_type": "int64", "rust_type": "i64", "omit_empty": false },
+        { "go": "EndMS", "json": "end_ms", "go_type": "int64", "rust_type": "i64", "omit_empty": false },
+        { "go": "IsLastSegment", "json": "is_last_segment", "go_type": "bool", "rust_type": "bool", "omit_empty": true },
+        { "go": "ArenaOffset", "json": "arena_offset", "go_type": "int64", "rust_type": "u64", "omit_empty": true }
+      ]
+    },
+    {
+      "go_name": "ExtractTextSubsSpec",
+      "rust_name": "ExtractTextSubsSpec",
+      "doc": "is the request payload for op: \"run\", kind: \"extract_text_subs\".",
+      "fields": [
+        { "go": "JobID", "json": "job_id", "go_type": "string", "rust_type": "String", "omit_empty": false },
+        { "go": "InputMode", "json": "input_mode", "go_type": "string", "rust_type": "String", "omit_empty": true },
+        { "go": "InputURL", "json": "input_url", "go_type": "string", "rust_type": "String", "omit_empty": true },
+        { "go": "InputFormat", "json": "input_format", "go_type": "string", "rust_type": "String", "omit_empty": true },
+        { "go": "StreamIndex", "json": "stream_index", "go_type": "int", "rust_type": "i32", "omit_empty": false, "rust_default": "-1" },
+        { "go": "OutputFormat", "json": "output_format", "go_type": "string", "rust_type": "String", "omit_empty": true },
+        { "go": "StartMS", "json": "start_ms", "go_type": "int64", "rust_type": "i64", "omit_empty": true },
+        { "go": "EndMS", "json": "end_ms", "go_type": "int64", "rust_type": "i64", "omit_empty": true }
+      ]
+    },
+    {
+      "go_name": "ExtractPGSWindowSpec",
+      "rust_name": "ExtractPgsWindowSpec",
+      "doc": "is the request payload for op: \"run\", kind: \"extract_pgs_window\".",
+      "fields": [
+        { "go": "JobID", "json": "job_id", "go_type": "string", "rust_type": "String", "omit_empty": false },
+        { "go": "InputMode", "json": "input_mode", "go_type": "string", "rust_type": "String", "omit_empty": true },
+        { "go": "InputURL", "json": "input_url", "go_type": "string", "rust_type": "String", "omit_empty": true },
+        { "go": "InputFormat", "json": "input_format", "go_type": "string", "rust_type": "String", "omit_empty": true },
+        { "go": "StreamIndex", "json": "stream_index", "go_type": "int", "rust_type": "i32", "omit_empty": false, "rust_default": "-1" },
+        { "go": "StartMS", "json": "start_ms", "go_type": "int64", "rust_type": "i64", "omit_empty": true },
+        { "go": "EndMS", "json": "end_ms", "go_type": "int64", "rust_type": "i64", "omit_empty": true },
+        { "go": "ArenaOffset", "json": "arena_offset", "go_type": "int64", "rust_type": "u64", "omit_empty": true }
+      ]
+    }
+  ],
+  "job_results": [
+    {
+      "go_name": "ProbeStreamFact",
+      "rust_name": "ProbeStreamFact",
+      "doc": "holds elementary stream metadata extracted by libavformat/libavcodec.",
+      "rust_no_eq": true,
+      "fields": [
+        { "go": "StreamIndex", "json": "stream_index", "go_type": "int", "rust_type": "i32", "omit_empty": false },
+        { "go": "Kind", "json": "kind", "go_type": "string", "rust_type": "String", "omit_empty": false },
+        { "go": "Codec", "json": "codec", "go_type": "string", "rust_type": "String", "omit_empty": false },
+        { "go": "Profile", "json": "profile", "go_type": "string", "rust_type": "String", "omit_empty": false },
+        { "go": "CodecLevel", "json": "codec_level", "go_type": "int", "rust_type": "i32", "omit_empty": false },
+        { "go": "BitDepth", "json": "bit_depth", "go_type": "int", "rust_type": "i32", "omit_empty": false },
+        { "go": "Chroma", "json": "chroma", "go_type": "string", "rust_type": "String", "omit_empty": false },
+        { "go": "Width", "json": "width", "go_type": "int", "rust_type": "i32", "omit_empty": false },
+        { "go": "Height", "json": "height", "go_type": "int", "rust_type": "i32", "omit_empty": false },
+        { "go": "BitrateBPS", "json": "bitrate_bps", "go_type": "int64", "rust_type": "i64", "omit_empty": false },
+        { "go": "FrameRate", "json": "frame_rate", "go_type": "float32", "rust_type": "f32", "omit_empty": false },
+        { "go": "ColorSpace", "json": "color_space", "go_type": "string", "rust_type": "String", "omit_empty": false },
+        { "go": "ColorTransfer", "json": "color_transfer", "go_type": "string", "rust_type": "String", "omit_empty": false },
+        { "go": "DVProfile", "json": "dv_profile", "go_type": "int", "rust_type": "i32", "omit_empty": false },
+        { "go": "DVBLCompatID", "json": "dv_bl_compat_id", "go_type": "int", "rust_type": "i32", "omit_empty": true, "rust_skip_if": "zero_i32" },
+        { "go": "DVELPresent", "json": "dv_el_present", "go_type": "bool", "rust_type": "bool", "omit_empty": true, "rust_skip_if": "false" },
+        { "go": "HDR10Plus", "json": "hdr10_plus", "go_type": "bool", "rust_type": "bool", "omit_empty": true, "rust_skip_if": "false" },
+        { "go": "IsVFR", "json": "is_vfr", "go_type": "bool", "rust_type": "bool", "omit_empty": true, "rust_skip_if": "false" },
+        { "go": "Interlaced", "json": "interlaced", "go_type": "bool", "rust_type": "bool", "omit_empty": false },
+        { "go": "Channels", "json": "channels", "go_type": "int", "rust_type": "i32", "omit_empty": false },
+        { "go": "ChannelLayout", "json": "channel_layout", "go_type": "string", "rust_type": "String", "omit_empty": false },
+        { "go": "SampleRate", "json": "sample_rate", "go_type": "int", "rust_type": "i32", "omit_empty": false },
+        { "go": "Language", "json": "language", "go_type": "string", "rust_type": "String", "omit_empty": false },
+        { "go": "Title", "json": "title", "go_type": "string", "rust_type": "String", "omit_empty": false },
+        { "go": "IsDefault", "json": "is_default", "go_type": "bool", "rust_type": "bool", "omit_empty": false },
+        { "go": "IsForced", "json": "is_forced", "go_type": "bool", "rust_type": "bool", "omit_empty": false }
+      ]
+    },
+    {
+      "go_name": "ProbeChapterFact",
+      "rust_name": "ProbeChapterFact",
+      "doc": "describes one container chapter marker in milliseconds.",
+      "fields": [
+        { "go": "StartMS", "json": "start_ms", "go_type": "int64", "rust_type": "i64", "omit_empty": false },
+        { "go": "EndMS", "json": "end_ms", "go_type": "int64", "rust_type": "i64", "omit_empty": false },
+        { "go": "Title", "json": "title", "go_type": "string", "rust_type": "String", "omit_empty": false }
+      ]
+    },
+    {
+      "go_name": "ProbeResult",
+      "rust_name": "ProbeResult",
+      "doc": "is the structured probe output serialized into OutgoingMessage::Done.result.",
+      "rust_no_eq": true,
+      "fields": [
+        { "go": "Container", "json": "container", "go_type": "string", "rust_type": "String", "omit_empty": false },
+        { "go": "DurationMS", "json": "duration_ms", "go_type": "int64", "rust_type": "i64", "omit_empty": false },
+        { "go": "BitrateBPS", "json": "bitrate_bps", "go_type": "int64", "rust_type": "i64", "omit_empty": false },
+        { "go": "Streams", "json": "streams", "go_type": "[]ProbeStreamFact", "rust_type": "Vec<ProbeStreamFact>", "omit_empty": false },
+        { "go": "Chapters", "json": "chapters", "go_type": "[]ProbeChapterFact", "rust_type": "Vec<ProbeChapterFact>", "omit_empty": false },
+        { "go": "MaxVideoReorderDepth", "json": "max_video_reorder_depth", "go_type": "int", "rust_type": "i32", "omit_empty": false }
+      ]
+    },
+    {
+      "go_name": "DetectedMarker",
+      "rust_name": "DetectedMarker",
+      "doc": "describes an intro or credits marker returned by detect_markers or analyze_video.",
+      "rust_no_eq": true,
+      "fields": [
+        { "go": "Kind", "json": "kind", "go_type": "string", "rust_type": "String", "omit_empty": false },
+        { "go": "StartMS", "json": "start_ms", "go_type": "int64", "rust_type": "i64", "omit_empty": false },
+        { "go": "EndMS", "json": "end_ms", "go_type": "int64", "rust_type": "i64", "omit_empty": false },
+        { "go": "Title", "json": "title", "go_type": "string", "rust_type": "String", "omit_empty": false },
+        { "go": "Confidence", "json": "confidence", "go_type": "float32", "rust_type": "f32", "omit_empty": false }
+      ]
+    },
+    {
+      "go_name": "DetectMarkersOutput",
+      "rust_name": "DetectMarkersOutput",
+      "doc": "is the structured result emitted in OutgoingMessage::Done.result for detect_markers.",
+      "rust_no_eq": true,
+      "fields": [
+        { "go": "Markers", "json": "markers", "go_type": "[]DetectedMarker", "rust_type": "Vec<DetectedMarker>", "omit_empty": false },
+        { "go": "FramesScanned", "json": "frames_scanned", "go_type": "int", "rust_type": "usize", "omit_empty": false },
+        { "go": "DurationMS", "json": "duration_ms", "go_type": "int64", "rust_type": "i64", "omit_empty": false }
+      ]
+    },
+    {
+      "go_name": "AnalyzeVideoOutput",
+      "rust_name": "AnalyzeVideoOutput",
+      "doc": "is the structured result emitted in OutgoingMessage::Done.result for analyze_video.",
+      "rust_no_eq": true,
+      "fields": [
+        { "go": "BIFFrames", "json": "bif_frames", "go_type": "int", "rust_type": "usize", "omit_empty": false },
+        { "go": "BIFIntervalMS", "json": "bif_interval_ms", "go_type": "uint32", "rust_type": "u32", "omit_empty": false },
+        { "go": "Markers", "json": "markers", "go_type": "[]DetectedMarker", "rust_type": "Vec<DetectedMarker>", "omit_empty": false },
+        { "go": "Chapters", "json": "chapters", "go_type": "[]probe.ChapterFacts", "rust_type": "Vec<ProbeChapterFact>", "omit_empty": false },
+        { "go": "FramesScanned", "json": "frames_scanned", "go_type": "int", "rust_type": "usize", "omit_empty": false },
+        { "go": "DurationMS", "json": "duration_ms", "go_type": "int64", "rust_type": "i64", "omit_empty": false }
+      ]
+    },
+    {
+      "go_name": "SubsetFontOutput",
+      "rust_name": "SubsetFontOutput",
+      "doc": "is the metadata returned in OutgoingMessage::Done.result for subset_font.",
+      "fields": [
+        { "go": "Format", "json": "format", "go_type": "string", "rust_type": "String", "omit_empty": false },
+        { "go": "ContentType", "json": "content_type", "go_type": "string", "rust_type": "String", "omit_empty": false },
+        { "go": "InputBytes", "json": "input_bytes", "go_type": "int", "rust_type": "usize", "omit_empty": false },
+        { "go": "OutputBytes", "json": "output_bytes", "go_type": "int", "rust_type": "usize", "omit_empty": false },
+        { "go": "FaceIndex", "json": "face_index", "go_type": "uint32", "rust_type": "u32", "omit_empty": false },
+        { "go": "FaceCount", "json": "face_count", "go_type": "uint32", "rust_type": "u32", "omit_empty": false }
+      ]
+    },
+    {
+      "go_name": "ScannedFontFace",
+      "rust_name": "ScannedFontFace",
+      "doc": "holds the OpenType name-table entries for one SFNT/TTC face returned by scan_font_names.",
+      "fields": [
+        { "go": "FaceIndex", "json": "face_index", "go_type": "uint32", "rust_type": "u32", "omit_empty": false },
+        { "go": "FamilyNames", "json": "family_names", "go_type": "[]string", "rust_type": "Vec<String>", "omit_empty": false },
+        { "go": "FullNames", "json": "full_names", "go_type": "[]string", "rust_type": "Vec<String>", "omit_empty": false },
+        { "go": "PostScriptNames", "json": "postscript_names", "go_type": "[]string", "rust_type": "Vec<String>", "omit_empty": false },
+        { "go": "Names", "json": "names", "go_type": "[]string", "rust_type": "Vec<String>", "omit_empty": false }
+      ]
+    },
+    {
+      "go_name": "ScanFontNamesOutput",
+      "rust_name": "ScanFontNamesOutput",
+      "doc": "is the structured result emitted in OutgoingMessage::Done.result for scan_font_names.",
+      "fields": [
+        { "go": "Valid", "json": "valid", "go_type": "bool", "rust_type": "bool", "omit_empty": false },
+        { "go": "FaceCount", "json": "face_count", "go_type": "uint32", "rust_type": "u32", "omit_empty": false },
+        { "go": "Faces", "json": "faces", "go_type": "[]ScannedFontFace", "rust_type": "Vec<ScannedFontFace>", "omit_empty": false }
+      ]
+    },
+    {
+      "go_name": "IndexColorInfo",
+      "rust_name": "IndexColorInfo",
+      "doc": "holds ISO/IEC 23091-4 / CICP color parameters returned by build_index.",
+      "fields": [
+        { "go": "ColourPrimaries", "json": "colour_primaries", "go_type": "uint16", "rust_type": "u16", "omit_empty": false },
+        { "go": "TransferCharacteristics", "json": "transfer_characteristics", "go_type": "uint16", "rust_type": "u16", "omit_empty": false },
+        { "go": "MatrixCoefficients", "json": "matrix_coefficients", "go_type": "uint16", "rust_type": "u16", "omit_empty": false },
+        { "go": "FullRange", "json": "full_range", "go_type": "bool", "rust_type": "bool", "omit_empty": false }
+      ]
+    },
+    {
+      "go_name": "IndexVideoTrack",
+      "rust_name": "IndexVideoTrack",
+      "doc": "describes the indexed primary video stream returned by build_index.",
+      "fields": [
+        { "go": "StreamIndex", "json": "stream_index", "go_type": "int", "rust_type": "i32", "omit_empty": false },
+        { "go": "Codec", "json": "codec", "go_type": "string", "rust_type": "String", "omit_empty": false },
+        { "go": "CMAFMuxable", "json": "cmaf_muxable", "go_type": "bool", "rust_type": "bool", "omit_empty": false },
+        { "go": "Timescale", "json": "timescale", "go_type": "uint32", "rust_type": "u32", "omit_empty": false },
+        { "go": "DurationTicks", "json": "duration_ticks", "go_type": "uint64", "rust_type": "u64", "omit_empty": false },
+        { "go": "Width", "json": "width", "go_type": "uint16", "rust_type": "u16", "omit_empty": false },
+        { "go": "Height", "json": "height", "go_type": "uint16", "rust_type": "u16", "omit_empty": false },
+        { "go": "BitDepth", "json": "bit_depth", "go_type": "uint8", "rust_type": "u8", "omit_empty": false },
+        { "go": "Language", "json": "language", "go_type": "string", "rust_type": "String", "omit_empty": false },
+        { "go": "PixelAspect", "json": "pixel_aspect", "go_type": "*[2]uint32", "rust_type": "Option<[u32; 2]>", "omit_empty": true, "rust_skip_if": "option_none" },
+        { "go": "ColorInfo", "json": "color_info", "go_type": "*IndexColorInfo", "rust_type": "Option<IndexColorInfo>", "omit_empty": true, "rust_skip_if": "option_none" },
+        { "go": "SampleEntryType", "json": "sample_entry_type", "go_type": "string", "rust_type": "String", "omit_empty": true, "rust_skip_if": "string_empty" },
+        { "go": "MasteringDisplay", "json": "mastering_display_b64", "go_type": "[]byte", "rust_type": "String", "omit_empty": true, "rust_skip_if": "string_empty" },
+        { "go": "ContentLightLevel", "json": "content_light_level_b64", "go_type": "[]byte", "rust_type": "String", "omit_empty": true, "rust_skip_if": "string_empty" },
+        { "go": "DVProfile", "json": "dv_profile", "go_type": "int", "rust_type": "i32", "omit_empty": false },
+        { "go": "DVBLCompatID", "json": "dv_bl_compat_id", "go_type": "int", "rust_type": "i32", "omit_empty": false },
+        { "go": "DVELPresent", "json": "dv_el_present", "go_type": "bool", "rust_type": "bool", "omit_empty": false },
+        { "go": "DVConfigBoxType", "json": "dv_config_box_type", "go_type": "string", "rust_type": "String", "omit_empty": true, "rust_skip_if": "string_empty" },
+        { "go": "DVConfig", "json": "dv_config_b64", "go_type": "[]byte", "rust_type": "String", "omit_empty": true, "rust_skip_if": "string_empty" },
+        { "go": "CodecConfig", "json": "codec_config_b64", "go_type": "[]byte", "rust_type": "String", "omit_empty": true, "rust_skip_if": "string_empty" },
+        { "go": "DefaultSampleDuration", "json": "default_sample_duration", "go_type": "uint32", "rust_type": "u32", "omit_empty": false }
+      ]
+    },
+    {
+      "go_name": "IndexAudioTrack",
+      "rust_name": "IndexAudioTrack",
+      "doc": "describes one indexed audio stream returned by build_index.",
+      "fields": [
+        { "go": "StreamIndex", "json": "stream_index", "go_type": "int", "rust_type": "i32", "omit_empty": false },
+        { "go": "Codec", "json": "codec", "go_type": "string", "rust_type": "String", "omit_empty": false },
+        { "go": "CodecID", "json": "codec_id", "go_type": "string", "rust_type": "String", "omit_empty": false },
+        { "go": "CMAFMuxable", "json": "cmaf_muxable", "go_type": "bool", "rust_type": "bool", "omit_empty": false },
+        { "go": "RawAudioCodecID", "json": "raw_audio_codec_id", "go_type": "cmaf.RawAudioCodecID", "rust_type": "u8", "omit_empty": false },
+        { "go": "Timescale", "json": "timescale", "go_type": "uint32", "rust_type": "u32", "omit_empty": false },
+        { "go": "SampleRate", "json": "sample_rate", "go_type": "uint32", "rust_type": "u32", "omit_empty": false },
+        { "go": "Channels", "json": "channels", "go_type": "uint16", "rust_type": "u16", "omit_empty": false },
+        { "go": "SampleSize", "json": "sample_size", "go_type": "uint16", "rust_type": "u16", "omit_empty": false },
+        { "go": "Language", "json": "language", "go_type": "string", "rust_type": "String", "omit_empty": false },
+        { "go": "Title", "json": "title", "go_type": "string", "rust_type": "String", "omit_empty": false },
+        { "go": "IsDefault", "json": "is_default", "go_type": "bool", "rust_type": "bool", "omit_empty": false },
+        { "go": "IsForced", "json": "is_forced", "go_type": "bool", "rust_type": "bool", "omit_empty": false },
+        { "go": "CodecConfig", "json": "codec_config_b64", "go_type": "[]byte", "rust_type": "String", "omit_empty": true, "rust_skip_if": "string_empty" }
+      ]
+    },
+    {
+      "go_name": "IndexSubtitleTrack",
+      "rust_name": "IndexSubtitleTrack",
+      "doc": "describes one indexed embedded subtitle stream returned by build_index.",
+      "fields": [
+        { "go": "StreamIndex", "json": "stream_index", "go_type": "int", "rust_type": "i32", "omit_empty": false },
+        { "go": "Codec", "json": "codec", "go_type": "string", "rust_type": "String", "omit_empty": false },
+        { "go": "IsText", "json": "is_text", "go_type": "bool", "rust_type": "bool", "omit_empty": false },
+        { "go": "Language", "json": "language", "go_type": "string", "rust_type": "String", "omit_empty": false },
+        { "go": "Title", "json": "title", "go_type": "string", "rust_type": "String", "omit_empty": false },
+        { "go": "IsDefault", "json": "is_default", "go_type": "bool", "rust_type": "bool", "omit_empty": false },
+        { "go": "IsForced", "json": "is_forced", "go_type": "bool", "rust_type": "bool", "omit_empty": false },
+        { "go": "CodecPrivate", "json": "codec_private_b64", "go_type": "[]byte", "rust_type": "String", "omit_empty": true, "rust_skip_if": "string_empty" }
+      ]
+    },
+    {
+      "go_name": "IndexKeyframe",
+      "rust_name": "IndexKeyframe",
+      "doc": "describes one video random-access sync point returned by build_index.",
+      "fields": [
+        { "go": "SampleIndex", "json": "sample_index", "go_type": "int", "rust_type": "i32", "omit_empty": false },
+        { "go": "PTS", "json": "pts", "go_type": "int64", "rust_type": "i64", "omit_empty": false },
+        { "go": "DTS", "json": "dts", "go_type": "int64", "rust_type": "i64", "omit_empty": false },
+        { "go": "TimeMS", "json": "time_ms", "go_type": "int64", "rust_type": "i64", "omit_empty": false },
+        { "go": "Offset", "json": "offset", "go_type": "int64", "rust_type": "i64", "omit_empty": false }
+      ]
+    },
+    {
+      "go_name": "IndexSegmentSpec",
+      "rust_name": "IndexSegmentSpec",
+      "doc": "describes one keyframe-aligned CMAF segment slot returned by build_index.",
+      "fields": [
+        { "go": "Index", "json": "index", "go_type": "int", "rust_type": "i32", "omit_empty": false },
+        { "go": "StartMS", "json": "start_ms", "go_type": "int64", "rust_type": "i64", "omit_empty": false },
+        { "go": "EndMS", "json": "end_ms", "go_type": "int64", "rust_type": "i64", "omit_empty": false },
+        { "go": "KeyframeTimeMS", "json": "keyframe_time_ms", "go_type": "int64", "rust_type": "i64", "omit_empty": false },
+        { "go": "StartSample", "json": "start_sample", "go_type": "int", "rust_type": "i32", "omit_empty": false },
+        { "go": "EndSample", "json": "end_sample", "go_type": "int", "rust_type": "i32", "omit_empty": false },
+        { "go": "ByteOffset", "json": "byte_offset", "go_type": "int64", "rust_type": "i64", "omit_empty": false }
+      ]
+    },
+    {
+      "go_name": "BuildIndexResult",
+      "rust_name": "BuildIndexResult",
+      "doc": "is the canonical Tier-1 container index returned by build_index.",
+      "fields": [
+        { "go": "Container", "json": "container", "go_type": "string", "rust_type": "String", "omit_empty": false },
+        { "go": "DurationMS", "json": "duration_ms", "go_type": "int64", "rust_type": "i64", "omit_empty": false },
+        { "go": "OriginMS", "json": "origin_ms", "go_type": "int64", "rust_type": "i64", "omit_empty": false },
+        { "go": "GridMS", "json": "grid_ms", "go_type": "int64", "rust_type": "i64", "omit_empty": false },
+        { "go": "VideoStreamIndex", "json": "video_stream_index", "go_type": "int", "rust_type": "i32", "omit_empty": false },
+        { "go": "VideoTrack", "json": "video_track", "go_type": "*IndexVideoTrack", "rust_type": "Option<IndexVideoTrack>", "omit_empty": true, "rust_skip_if": "option_none" },
+        { "go": "AudioTracks", "json": "audio_tracks", "go_type": "[]IndexAudioTrack", "rust_type": "Vec<IndexAudioTrack>", "omit_empty": false },
+        { "go": "SubtitleTracks", "json": "subtitle_tracks", "go_type": "[]IndexSubtitleTrack", "rust_type": "Vec<IndexSubtitleTrack>", "omit_empty": false },
+        { "go": "Keyframes", "json": "keyframes", "go_type": "[]IndexKeyframe", "rust_type": "Vec<IndexKeyframe>", "omit_empty": false },
+        { "go": "Segments", "json": "segments", "go_type": "[]IndexSegmentSpec", "rust_type": "Vec<IndexSegmentSpec>", "omit_empty": false }
+      ]
+    },
+    {
+      "go_name": "RemuxInitResult",
+      "rust_name": "RemuxInitResult",
+      "doc": "summarizes a completed remux_init job.",
+      "fields": [
+        { "go": "BytesWritten", "json": "bytes_written", "go_type": "int64", "rust_type": "u64", "omit_empty": false },
+        { "go": "StreamIndex", "json": "stream_index", "go_type": "int", "rust_type": "i32", "omit_empty": false },
+        { "go": "Timescale", "json": "timescale", "go_type": "uint32", "rust_type": "u32", "omit_empty": false },
+        { "go": "Codec", "json": "codec", "go_type": "string", "rust_type": "String", "omit_empty": false }
+      ]
+    },
+    {
+      "go_name": "RemuxSegmentResult",
+      "rust_name": "RemuxSegmentResult",
+      "doc": "summarizes a completed remux_segment job.",
+      "fields": [
+        { "go": "BytesWritten", "json": "bytes_written", "go_type": "int64", "rust_type": "u64", "omit_empty": false },
+        { "go": "ArenaOffset", "json": "arena_offset", "go_type": "int64", "rust_type": "u64", "omit_empty": false },
+        { "go": "FragmentCount", "json": "fragment_count", "go_type": "int", "rust_type": "u32", "omit_empty": false },
+        { "go": "SampleCount", "json": "sample_count", "go_type": "int", "rust_type": "u32", "omit_empty": false },
+        { "go": "BaseDecodeTime", "json": "base_decode_time", "go_type": "uint64", "rust_type": "u64", "omit_empty": false },
+        { "go": "DurationTicks", "json": "duration_ticks", "go_type": "uint64", "rust_type": "u64", "omit_empty": false },
+        { "go": "Timescale", "json": "timescale", "go_type": "uint32", "rust_type": "u32", "omit_empty": false },
+        { "go": "NextSequenceNumber", "json": "next_sequence_number", "go_type": "uint32", "rust_type": "u32", "omit_empty": false }
+      ]
+    },
+    {
+      "go_name": "RemuxRawAudioResult",
+      "rust_name": "RemuxRawAudioResult",
+      "doc": "summarizes a completed remux_raw_audio job.",
+      "fields": [
+        { "go": "BytesWritten", "json": "bytes_written", "go_type": "int64", "rust_type": "u64", "omit_empty": false },
+        { "go": "ArenaOffset", "json": "arena_offset", "go_type": "int64", "rust_type": "u64", "omit_empty": false },
+        { "go": "PacketCount", "json": "packet_count", "go_type": "int", "rust_type": "u32", "omit_empty": false },
+        { "go": "BaseDecodeTime", "json": "base_decode_time", "go_type": "uint64", "rust_type": "u64", "omit_empty": false },
+        { "go": "Timescale", "json": "timescale", "go_type": "uint32", "rust_type": "u32", "omit_empty": false },
+        { "go": "CodecID", "json": "codec_id", "go_type": "cmaf.RawAudioCodecID", "rust_type": "u8", "omit_empty": false }
+      ]
+    },
+    {
+      "go_name": "ExtractTextSubsResult",
+      "rust_name": "ExtractTextSubsResult",
+      "doc": "summarizes a completed extract_text_subs job.",
+      "fields": [
+        { "go": "BytesWritten", "json": "bytes_written", "go_type": "int64", "rust_type": "u64", "omit_empty": false },
+        { "go": "Format", "json": "format", "go_type": "string", "rust_type": "String", "omit_empty": false },
+        { "go": "CueCount", "json": "cue_count", "go_type": "int", "rust_type": "u32", "omit_empty": false }
+      ]
+    },
+    {
+      "go_name": "ExtractPGSWindowResult",
+      "rust_name": "ExtractPgsWindowResult",
+      "doc": "summarizes a completed extract_pgs_window job.",
+      "fields": [
+        { "go": "BytesWritten", "json": "bytes_written", "go_type": "int64", "rust_type": "u64", "omit_empty": false },
+        { "go": "ArenaOffset", "json": "arena_offset", "go_type": "int64", "rust_type": "u64", "omit_empty": false },
+        { "go": "PacketCount", "json": "packet_count", "go_type": "int", "rust_type": "u32", "omit_empty": false }
+      ]
+    }
   ]
 }

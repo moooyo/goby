@@ -2,10 +2,10 @@ use std::ffi::{c_char, c_int, CStr};
 use std::ptr;
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 use goby_helper_wire::{parse_raw_spec, CancelState, JobInput, JobResult, WireError};
+pub use goby_helper_wire::{ProbeChapterFact, ProbeResult, ProbeSpec, ProbeStreamFact};
 use goby_libav::{
     av_err_eagain, av_err_eof, av_nopts, ffi, pix_fmt_name, rational, to_cstring, AvCodecCtx,
     AvFormatInput, AvFrame, AvPacket, OpenInput,
@@ -21,82 +21,6 @@ const MAX_INTERLACE_PROBE_FRAMES: usize = 12;
 /// Maximum number of packets read while searching for frames to decode during
 /// best-effort frame-level probing (prevents stalls on corrupt or audio-heavy files).
 const MAX_INTERLACE_PROBE_PACKETS: usize = 96;
-
-fn is_zero_i32(v: &i32) -> bool {
-    *v == 0
-}
-
-fn is_false(v: &bool) -> bool {
-    !*v
-}
-
-/// Request payload for `op: "run", kind: "probe"`.
-#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
-#[serde(default)]
-pub struct ProbeSpec {
-    pub job_id: String,
-    pub input_url: String,
-    pub input_format: String,
-    pub scan_reorder_depth: bool,
-}
-
-/// Elementary stream metadata extracted by libavformat/libavcodec, aligned with
-/// Go `internal/kernel/probe.StreamFacts`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-pub struct ProbeStreamFact {
-    pub stream_index: i32,
-    pub kind: String,
-    pub codec: String,
-    pub profile: String,
-    #[serde(default)]
-    pub codec_level: i32,
-    pub bit_depth: i32,
-    pub chroma: String,
-    pub width: i32,
-    pub height: i32,
-    #[serde(default)]
-    pub bitrate_bps: i64,
-    #[serde(default)]
-    pub frame_rate: f32,
-    pub color_space: String,
-    pub color_transfer: String,
-    pub dv_profile: i32,
-    #[serde(default, skip_serializing_if = "is_zero_i32")]
-    pub dv_bl_compat_id: i32,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub dv_el_present: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub hdr10_plus: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub is_vfr: bool,
-    pub interlaced: bool,
-    pub channels: i32,
-    pub channel_layout: String,
-    pub sample_rate: i32,
-    pub language: String,
-    pub title: String,
-    pub is_default: bool,
-    pub is_forced: bool,
-}
-
-/// Container chapter marker in milliseconds, aligned with Go `probe.ChapterFacts`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ProbeChapterFact {
-    pub start_ms: i64,
-    pub end_ms: i64,
-    pub title: String,
-}
-
-/// Structured probe output serialized into `OutgoingMessage::Done.result`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-pub struct ProbeResult {
-    pub container: String,
-    pub duration_ms: i64,
-    pub bitrate_bps: i64,
-    pub streams: Vec<ProbeStreamFact>,
-    pub chapters: Vec<ProbeChapterFact>,
-    pub max_video_reorder_depth: i32,
-}
 
 unsafe fn cstr_to_string(ptr: *const c_char) -> String {
     if ptr.is_null() {

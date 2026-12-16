@@ -16,7 +16,6 @@ import (
 	"github.com/moooyo/goby/internal/kernel/bif"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
-	"github.com/moooyo/goby/internal/kernel/probe"
 	"github.com/moooyo/goby/internal/kernel/subtitle"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
@@ -59,81 +58,16 @@ type ExtractedFont struct {
 	Data        []byte
 }
 
-// RustExtractSubsSpec mirrors cmd/goby-media-worker/src/extract_subs.rs ExtractSubsSpec.
-type RustExtractSubsSpec struct {
-	JobID              string `json:"job_id"`
-	InputMode          string `json:"input_mode,omitempty"`
-	InputURL           string `json:"input_url,omitempty"`
-	InputFormat        string `json:"input_format,omitempty"`
-	StreamIndices      []int  `json:"stream_indices,omitempty"`
-	ExtractAttachments bool   `json:"extract_attachments"`
-}
-
-// RustBuildBIFSpec mirrors cmd/goby-media-worker/src/bif.rs BuildBIFSpec.
-type RustBuildBIFSpec struct {
-	JobID       string `json:"job_id"`
-	InputMode   string `json:"input_mode,omitempty"`
-	InputURL    string `json:"input_url,omitempty"`
-	InputFormat string `json:"input_format,omitempty"`
-	IntervalMS  int64  `json:"interval_ms"`
-	Width       int    `json:"width"`
-	MaxFrames   int    `json:"max_frames"`
-}
-
-// RustDetectMarkersSpec mirrors cmd/goby-media-worker/src/markers.rs DetectMarkersSpec.
-type RustDetectMarkersSpec struct {
-	JobID              string  `json:"job_id"`
-	InputMode          string  `json:"input_mode,omitempty"`
-	InputURL           string  `json:"input_url,omitempty"`
-	InputFormat        string  `json:"input_format,omitempty"`
-	DurationMS         int64   `json:"duration_ms,omitempty"`
-	MinMediaDurationMS int64   `json:"min_media_duration_ms,omitempty"`
-	IntroMaxMS         int64   `json:"intro_max_ms,omitempty"`
-	BlackLumaThreshold float32 `json:"black_luma_threshold,omitempty"`
-}
-
-// DetectedMarker describes an intro or credits marker returned by detect_markers.
-type DetectedMarker struct {
-	Kind       string  `json:"kind"`
-	StartMS    int64   `json:"start_ms"`
-	EndMS      int64   `json:"end_ms"`
-	Title      string  `json:"title"`
-	Confidence float32 `json:"confidence"`
-}
-
-// RustDetectMarkersOutput mirrors cmd/goby-media-worker/crates/goby-cpu-jobs/src/detect_markers.rs DetectMarkersOutput.
-type RustDetectMarkersOutput struct {
-	Markers       []DetectedMarker `json:"markers"`
-	FramesScanned int              `json:"frames_scanned"`
-	DurationMS    int64            `json:"duration_ms"`
-}
-
-// RustAnalyzeVideoSpec mirrors cmd/goby-media-worker/crates/goby-cpu-jobs/src/analyze_video.rs AnalyzeVideoSpec.
-type RustAnalyzeVideoSpec struct {
-	JobID              string  `json:"job_id"`
-	InputMode          string  `json:"input_mode,omitempty"`
-	InputURL           string  `json:"input_url,omitempty"`
-	InputFormat        string  `json:"input_format,omitempty"`
-	DurationMS         int64   `json:"duration_ms,omitempty"`
-	GenerateBIF        bool    `json:"generate_bif"`
-	IntervalMS         int64   `json:"interval_ms,omitempty"`
-	Width              int     `json:"width,omitempty"`
-	MaxFrames          int     `json:"max_frames,omitempty"`
-	DetectMarkers      bool    `json:"detect_markers"`
-	MinMediaDurationMS int64   `json:"min_media_duration_ms,omitempty"`
-	IntroMaxMS         int64   `json:"intro_max_ms,omitempty"`
-	BlackLumaThreshold float32 `json:"black_luma_threshold,omitempty"`
-}
-
-// RustAnalyzeVideoOutput mirrors cmd/goby-media-worker/crates/goby-cpu-jobs/src/analyze_video.rs AnalyzeVideoOutput.
-type RustAnalyzeVideoOutput struct {
-	BIFFrames     int                  `json:"bif_frames"`
-	BIFIntervalMS uint32               `json:"bif_interval_ms"`
-	Markers       []DetectedMarker     `json:"markers"`
-	Chapters      []probe.ChapterFacts `json:"chapters"`
-	FramesScanned int                  `json:"frames_scanned"`
-	DurationMS    int64                `json:"duration_ms"`
-}
+// Wire types generated from internal/kernel/helperwire/schema.json.
+type (
+	RustExtractSubsSpec     = helperwire.ExtractSubsSpec
+	RustBuildBIFSpec        = helperwire.BuildBIFSpec
+	RustDetectMarkersSpec   = helperwire.DetectMarkersSpec
+	DetectedMarker          = helperwire.DetectedMarker
+	RustDetectMarkersOutput = helperwire.DetectMarkersOutput
+	RustAnalyzeVideoSpec    = helperwire.AnalyzeVideoSpec
+	RustAnalyzeVideoOutput  = helperwire.AnalyzeVideoOutput
+)
 
 // ParseExtractedSubStream decodes the binary record stream produced by
 // cmd/goby-media-worker/crates/goby-cpu-jobs/src/extract_subs.rs:
@@ -646,12 +580,12 @@ func resizeImageWithInput(
 		return nil, "", gpupool.ErrHelperUnavailable
 	}
 	var out bytes.Buffer
-	_, err := pool.RunJobWithFDsInLane(ctx, helperwire.LaneInteractive, helperwire.JobKindResizeImage, map[string]any{
-		"job_id":        "img-resize",
-		"target_width":  width,
-		"target_height": height,
-		"quality":       quality,
-		"output_format": format,
+	_, err := pool.RunJobWithFDsInLane(ctx, helperwire.LaneInteractive, helperwire.JobKindResizeImage, helperwire.ResizeImageSpec{
+		JobID:        "img-resize",
+		TargetWidth:  width,
+		TargetHeight: height,
+		Quality:      quality,
+		OutputFormat: format,
 	}, inFile, input, true, func(r io.Reader) (bool, error) {
 		_, cerr := io.Copy(&out, r)
 		return false, cerr
@@ -711,11 +645,11 @@ func subsetFontWithInput(
 		return nil, "", gpupool.ErrHelperUnavailable
 	}
 	var out bytes.Buffer
-	rawRes, err := pool.RunJobWithFDsInLane(ctx, helperwire.LaneInteractive, helperwire.JobKindSubsetFont, map[string]any{
-		"job_id":        "font-subset",
-		"face_index":    faceIndex,
-		"codepoints":    codepoints,
-		"output_format": outputFormat,
+	rawRes, err := pool.RunJobWithFDsInLane(ctx, helperwire.LaneInteractive, helperwire.JobKindSubsetFont, helperwire.SubsetFontSpec{
+		JobID:        "font-subset",
+		FaceIndex:    faceIndex,
+		Codepoints:   codepoints,
+		OutputFormat: outputFormat,
 	}, inFile, input, true, func(r io.Reader) (bool, error) {
 		_, cerr := io.Copy(&out, r)
 		return false, cerr
@@ -725,9 +659,7 @@ func subsetFontWithInput(
 	}
 	ct := ""
 	if len(rawRes) > 0 {
-		var meta struct {
-			ContentType string `json:"content_type"`
-		}
+		var meta helperwire.SubsetFontOutput
 		if json.Unmarshal(rawRes, &meta) == nil {
 			ct = meta.ContentType
 		}
@@ -735,21 +667,12 @@ func subsetFontWithInput(
 	return out.Bytes(), ct, nil
 }
 
-// RustScannedFontFace mirrors goby-font-subset ScannedFontFace.
-type RustScannedFontFace struct {
-	FaceIndex       uint32   `json:"face_index"`
-	FamilyNames     []string `json:"family_names"`
-	FullNames       []string `json:"full_names"`
-	PostScriptNames []string `json:"postscript_names"`
-	Names           []string `json:"names"`
-}
+// RustScannedFontFace is the generated OpenType face-name wire contract.
+type RustScannedFontFace = helperwire.ScannedFontFace
 
-// RustScanFontNamesOutput mirrors goby-font-subset ScanFontNamesOutput.
-type RustScanFontNamesOutput struct {
-	Valid     bool                  `json:"valid"`
-	FaceCount uint32                `json:"face_count"`
-	Faces     []RustScannedFontFace `json:"faces"`
-}
+// RustScanFontNamesOutput wraps helperwire.ScanFontNamesOutput to attach
+// subtitle conversion helpers while preserving exact wire fields and tags.
+type RustScanFontNamesOutput helperwire.ScanFontNamesOutput
 
 // SubtitleFaces converts the HarfBuzz scanned faces into subtitle.FontFaceNames.
 func (o RustScanFontNamesOutput) SubtitleFaces() []subtitle.FontFaceNames {
@@ -808,8 +731,8 @@ func scanFontNamesWithInput(
 	if lane == "" {
 		lane = helperwire.LaneInteractive
 	}
-	rawRes, err := pool.RunJobWithFDsInLane(ctx, lane, helperwire.JobKindScanFontNames, map[string]any{
-		"job_id": fmt.Sprintf("font-scan-%d", rustMediaJobSeq.Add(1)),
+	rawRes, err := pool.RunJobWithFDsInLane(ctx, lane, helperwire.JobKindScanFontNames, helperwire.ScanFontNamesSpec{
+		JobID: fmt.Sprintf("font-scan-%d", rustMediaJobSeq.Add(1)),
 	}, inFile, input, false, nil)
 	if err != nil {
 		return RustScanFontNamesOutput{}, err

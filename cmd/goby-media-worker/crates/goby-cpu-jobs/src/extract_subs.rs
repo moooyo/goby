@@ -7,10 +7,8 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
-use goby_helper_wire::{
-    deserialize_null_default, parse_raw_spec, CancelState, JobInput, JobOutput, JobResult,
-    WireError,
-};
+use goby_helper_wire::{parse_raw_spec, CancelState, JobInput, JobOutput, JobResult, WireError};
+pub use goby_helper_wire::ExtractSubsSpec;
 use goby_libav::{
     av_err_eof, av_err_string, av_nopts, ffi, rational, to_cstring, AvFormatInput, AvPacket,
     OpenInput,
@@ -51,20 +49,6 @@ const MAX_SUBTITLE_STREAM_BYTES: usize = 32 * 1024 * 1024;
 
 /// Hard per-attachment memory cap (32 MiB) matching Goby's Go-side attachment limit.
 const MAX_ATTACHMENT_BYTES: usize = 32 * 1024 * 1024;
-
-#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
-pub struct ExtractSubsSpec {
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub job_id: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub input_url: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub input_format: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub stream_indices: Vec<i32>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub extract_attachments: bool,
-}
 
 pub fn parse_extract_subs_spec(spec: Option<&RawValue>) -> Result<ExtractSubsSpec, WireError> {
     parse_raw_spec(spec, "extract_subs")
@@ -344,8 +328,8 @@ impl PgsManifestBuilder {
     }
 }
 
-/// Scans a raw `.sup` byte slice into a `PgsWindowManifest` matching Go's
-/// `subtitle.BuildPGSWindowManifest`.
+/// Authoritative scanner converting a raw `.sup` byte slice into an epoch-aligned
+/// `PgsWindowManifest` matching Go's `subtitle.PGSWindowManifest` JSON contract.
 pub fn build_pgs_window_manifest(sup: &[u8], window_ms: i64) -> Option<PgsWindowManifest> {
     let mut b = PgsManifestBuilder::default();
     b.feed_sup_slice(0, sup);
@@ -563,8 +547,9 @@ fn scan_ass_dialogue_text(
     }
 }
 
-/// Analyzes an extracted ASS/SSA script for referenced font families and visible
-/// Unicode codepoints, matching Go's `internal/kernel/subtitle/ass_fonts.go` (`AnalyzeASS`).
+/// Authoritative analyzer for an extracted ASS/SSA script, returning referenced
+/// font families and visible Unicode codepoints matching Go's `subtitle.ASSAnalysis`
+/// JSON contract.
 pub fn analyze_ass_script(script: &[u8]) -> AssFontAnalysis {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Section {

@@ -39,102 +39,19 @@ type RustRemuxInput struct {
 	InputFormat string
 }
 
-// RemuxColorInfo holds ISO/IEC 23091-4 / CICP color parameters returned by build_index.
-type RemuxColorInfo struct {
-	ColourPrimaries         uint16 `json:"colour_primaries"`
-	TransferCharacteristics uint16 `json:"transfer_characteristics"`
-	MatrixCoefficients      uint16 `json:"matrix_coefficients"`
-	FullRange               bool   `json:"full_range"`
-}
+// Wire types generated from internal/kernel/helperwire/schema.json.
+type (
+	RemuxColorInfo     = helperwire.IndexColorInfo
+	RemuxVideoTrack    = helperwire.IndexVideoTrack
+	RemuxAudioTrack    = helperwire.IndexAudioTrack
+	RemuxSubtitleTrack = helperwire.IndexSubtitleTrack
+	RemuxKeyframe      = helperwire.IndexKeyframe
+	RemuxSegmentEntry  = helperwire.IndexSegmentSpec
+)
 
-// RemuxVideoTrack describes the indexed primary video stream from Rust build_index.
-type RemuxVideoTrack struct {
-	StreamIndex           int             `json:"stream_index"`
-	Codec                 string          `json:"codec"`
-	CMAFMuxable           bool            `json:"cmaf_muxable"`
-	Timescale             uint32          `json:"timescale"`
-	DurationTicks         uint64          `json:"duration_ticks"`
-	Width                 uint16          `json:"width"`
-	Height                uint16          `json:"height"`
-	BitDepth              uint8           `json:"bit_depth"`
-	Language              string          `json:"language"`
-	PixelAspect           *[2]uint32      `json:"pixel_aspect,omitempty"`
-	ColorInfo             *RemuxColorInfo `json:"color_info,omitempty"`
-	SampleEntryType       string          `json:"sample_entry_type,omitempty"`
-	MasteringDisplay      []byte          `json:"mastering_display_b64,omitempty"`
-	ContentLightLevel     []byte          `json:"content_light_level_b64,omitempty"`
-	DVProfile             int             `json:"dv_profile"`
-	DVBLCompatID          int             `json:"dv_bl_compat_id"`
-	DVELPresent           bool            `json:"dv_el_present"`
-	DVConfigBoxType       string          `json:"dv_config_box_type,omitempty"`
-	DVConfig              []byte          `json:"dv_config_b64,omitempty"`
-	CodecConfig           []byte          `json:"codec_config_b64,omitempty"`
-	DefaultSampleDuration uint32          `json:"default_sample_duration"`
-}
-
-// RemuxAudioTrack describes one indexed audio stream from Rust build_index.
-type RemuxAudioTrack struct {
-	StreamIndex     int                  `json:"stream_index"`
-	Codec           string               `json:"codec"`
-	CodecID         string               `json:"codec_id"`
-	CMAFMuxable     bool                 `json:"cmaf_muxable"`
-	RawAudioCodecID cmaf.RawAudioCodecID `json:"raw_audio_codec_id"`
-	Timescale       uint32               `json:"timescale"`
-	SampleRate      uint32               `json:"sample_rate"`
-	Channels        uint16               `json:"channels"`
-	SampleSize      uint16               `json:"sample_size"`
-	Language        string               `json:"language"`
-	Title           string               `json:"title"`
-	IsDefault       bool                 `json:"is_default"`
-	IsForced        bool                 `json:"is_forced"`
-	CodecConfig     []byte               `json:"codec_config_b64,omitempty"`
-}
-
-// RemuxSubtitleTrack describes one indexed embedded subtitle stream from Rust build_index.
-type RemuxSubtitleTrack struct {
-	StreamIndex  int    `json:"stream_index"`
-	Codec        string `json:"codec"`
-	IsText       bool   `json:"is_text"`
-	Language     string `json:"language"`
-	Title        string `json:"title"`
-	IsDefault    bool   `json:"is_default"`
-	IsForced     bool   `json:"is_forced"`
-	CodecPrivate []byte `json:"codec_private_b64,omitempty"`
-}
-
-// RemuxKeyframe describes one video random-access sync point from Rust build_index.
-type RemuxKeyframe struct {
-	SampleIndex int   `json:"sample_index"`
-	PTS         int64 `json:"pts"`
-	DTS         int64 `json:"dts"`
-	TimeMS      int64 `json:"time_ms"`
-	Offset      int64 `json:"offset"`
-}
-
-// RemuxSegmentEntry describes one keyframe-aligned CMAF segment slot from Rust build_index.
-type RemuxSegmentEntry struct {
-	Index          int   `json:"index"`
-	StartMS        int64 `json:"start_ms"`
-	EndMS          int64 `json:"end_ms"`
-	KeyframeTimeMS int64 `json:"keyframe_time_ms"`
-	StartSample    int   `json:"start_sample"`
-	EndSample      int   `json:"end_sample"`
-	ByteOffset     int64 `json:"byte_offset"`
-}
-
-// RemuxIndex is the canonical Tier-1 container index returned by Rust build_index.
-type RemuxIndex struct {
-	Container        string               `json:"container"`
-	DurationMS       int64                `json:"duration_ms"`
-	OriginMS         int64                `json:"origin_ms"`
-	GridMS           int64                `json:"grid_ms"`
-	VideoStreamIndex int                  `json:"video_stream_index"`
-	VideoTrack       *RemuxVideoTrack     `json:"video_track,omitempty"`
-	AudioTracks      []RemuxAudioTrack    `json:"audio_tracks"`
-	SubtitleTracks   []RemuxSubtitleTrack `json:"subtitle_tracks"`
-	Keyframes        []RemuxKeyframe      `json:"keyframes"`
-	Segments         []RemuxSegmentEntry  `json:"segments"`
-}
+// RemuxIndex wraps helperwire.BuildIndexResult to attach CMAF conversion
+// methods while preserving exact wire fields and JSON tags.
+type RemuxIndex helperwire.BuildIndexResult
 
 // SegmentSpecs converts the Rust segment grid into []cmaf.SegmentSpec.
 func (idx *RemuxIndex) SegmentSpecs() []cmaf.SegmentSpec {
@@ -279,17 +196,8 @@ type RemuxSegmentRequest struct {
 	IncludeStyp    *bool // defaults to true when nil
 }
 
-// RemuxSegmentResult summarizes a completed remux_segment job.
-type RemuxSegmentResult struct {
-	BytesWritten       int64  `json:"bytes_written"`
-	ArenaOffset        int64  `json:"arena_offset"`
-	FragmentCount      int    `json:"fragment_count"`
-	SampleCount        int    `json:"sample_count"`
-	BaseDecodeTime     uint64 `json:"base_decode_time"`
-	DurationTicks      uint64 `json:"duration_ticks"`
-	Timescale          uint32 `json:"timescale"`
-	NextSequenceNumber uint32 `json:"next_sequence_number"`
-}
+// RemuxSegmentResult is the generated wire result for a completed remux_segment job.
+type RemuxSegmentResult = helperwire.RemuxSegmentResult
 
 // RemuxRawAudioRequest configures one GBRA v1 raw-audio segment extraction job.
 type RemuxRawAudioRequest struct {
@@ -300,30 +208,25 @@ type RemuxRawAudioRequest struct {
 	ArenaOffset   int64
 }
 
-// RemuxRawAudioResult summarizes a completed remux_raw_audio job.
-type RemuxRawAudioResult struct {
-	BytesWritten   int64                `json:"bytes_written"`
-	ArenaOffset    int64                `json:"arena_offset"`
-	PacketCount    int                  `json:"packet_count"`
-	BaseDecodeTime uint64               `json:"base_decode_time"`
-	Timescale      uint32               `json:"timescale"`
-	CodecID        cmaf.RawAudioCodecID `json:"codec_id"`
-}
+// RemuxRawAudioResult is the generated wire result for a completed remux_raw_audio job.
+type RemuxRawAudioResult = helperwire.RemuxRawAudioResult
 
-// ExtractTextSubsResult holds an extracted embedded text subtitle document.
+// ExtractTextSubsResult holds an extracted embedded text subtitle document
+// alongside the metadata decoded from helperwire.ExtractTextSubsResult.
 type ExtractTextSubsResult struct {
 	Data         []byte
-	BytesWritten int64  `json:"bytes_written"`
-	Format       string `json:"format"`
-	CueCount     int    `json:"cue_count"`
+	BytesWritten int64
+	Format       string
+	CueCount     int
 }
 
-// ExtractPGSWindowResult holds an extracted Blu-ray PGS `.sup` byte window.
+// ExtractPGSWindowResult holds an extracted Blu-ray PGS `.sup` byte window
+// alongside the metadata decoded from helperwire.ExtractPGSWindowResult.
 type ExtractPGSWindowResult struct {
 	Data         []byte
-	BytesWritten int64 `json:"bytes_written"`
-	ArenaOffset  int64 `json:"arena_offset"`
-	PacketCount  int   `json:"packet_count"`
+	BytesWritten int64
+	ArenaOffset  int64
+	PacketCount  int
 }
 
 // RustRemuxEngine executes Tier-1 CMAF indexing, init/segment remuxing, GBRA
@@ -391,15 +294,7 @@ func (e *RustRemuxEngine) BuildIndex(
 	if gridMS <= 0 {
 		gridMS = cmaf.DefaultSegmentDurationMS
 	}
-	spec := struct {
-		JobID              string `json:"job_id"`
-		InputMode          string `json:"input_mode,omitempty"`
-		InputURL           string `json:"input_url,omitempty"`
-		InputFormat        string `json:"input_format,omitempty"`
-		GridMS             int64  `json:"grid_ms"`
-		VideoStreamIndex   int    `json:"video_stream_index"`
-		AudioStreamIndices []int  `json:"audio_stream_indices,omitempty"`
-	}{
+	spec := helperwire.BuildIndexSpec{
 		JobID:              fmt.Sprintf("remux-idx-%d", rustRemuxJobSeq.Add(1)),
 		InputMode:          inputMode,
 		InputURL:           inputURL,
@@ -445,14 +340,7 @@ func (e *RustRemuxEngine) BuildInit(
 	}
 	defer cleanup()
 
-	spec := struct {
-		JobID       string `json:"job_id"`
-		InputMode   string `json:"input_mode,omitempty"`
-		InputURL    string `json:"input_url,omitempty"`
-		InputFormat string `json:"input_format,omitempty"`
-		StreamIndex int    `json:"stream_index"`
-		TrackID     uint32 `json:"track_id"`
-	}{
+	spec := helperwire.RemuxInitSpec{
 		JobID:       fmt.Sprintf("remux-init-%d", rustRemuxJobSeq.Add(1)),
 		InputMode:   inputMode,
 		InputURL:    inputURL,
@@ -488,7 +376,7 @@ func (e *RustRemuxEngine) BuildInit(
 	return out.Bytes(), nil
 }
 
-func buildRemuxSegmentSpec(inputMode, inputURL, inputFormat string, req RemuxSegmentRequest) any {
+func buildRemuxSegmentSpec(inputMode, inputURL, inputFormat string, req RemuxSegmentRequest) helperwire.RemuxSegmentSpec {
 	trackID := req.TrackID
 	if trackID == 0 {
 		trackID = 1
@@ -497,20 +385,7 @@ func buildRemuxSegmentSpec(inputMode, inputURL, inputFormat string, req RemuxSeg
 	if seq == 0 {
 		seq = 1
 	}
-	return struct {
-		JobID          string `json:"job_id"`
-		InputMode      string `json:"input_mode,omitempty"`
-		InputURL       string `json:"input_url,omitempty"`
-		InputFormat    string `json:"input_format,omitempty"`
-		StreamIndex    int    `json:"stream_index"`
-		TrackID        uint32 `json:"track_id"`
-		StartMS        int64  `json:"start_ms"`
-		EndMS          int64  `json:"end_ms"`
-		SequenceNumber uint32 `json:"sequence_number"`
-		IsLastSegment  bool   `json:"is_last_segment,omitempty"`
-		ArenaOffset    int64  `json:"arena_offset,omitempty"`
-		IncludeStyp    *bool  `json:"include_styp,omitempty"`
-	}{
+	return helperwire.RemuxSegmentSpec{
 		JobID:          fmt.Sprintf("remux-seg-%d", rustRemuxJobSeq.Add(1)),
 		InputMode:      inputMode,
 		InputURL:       inputURL,
@@ -620,18 +495,8 @@ func (e *RustRemuxEngine) RemuxSegment(
 	return out.Bytes(), res, nil
 }
 
-func buildRemuxRawAudioSpec(inputMode, inputURL, inputFormat string, req RemuxRawAudioRequest) any {
-	return struct {
-		JobID         string `json:"job_id"`
-		InputMode     string `json:"input_mode,omitempty"`
-		InputURL      string `json:"input_url,omitempty"`
-		InputFormat   string `json:"input_format,omitempty"`
-		StreamIndex   int    `json:"stream_index"`
-		StartMS       int64  `json:"start_ms"`
-		EndMS         int64  `json:"end_ms"`
-		IsLastSegment bool   `json:"is_last_segment,omitempty"`
-		ArenaOffset   int64  `json:"arena_offset,omitempty"`
-	}{
+func buildRemuxRawAudioSpec(inputMode, inputURL, inputFormat string, req RemuxRawAudioRequest) helperwire.RemuxRawAudioSpec {
+	return helperwire.RemuxRawAudioSpec{
 		JobID:         fmt.Sprintf("remux-gbra-%d", rustRemuxJobSeq.Add(1)),
 		InputMode:     inputMode,
 		InputURL:      inputURL,
@@ -755,16 +620,7 @@ func (e *RustRemuxEngine) ExtractTextSubtitles(
 	}
 	defer cleanup()
 
-	spec := struct {
-		JobID        string `json:"job_id"`
-		InputMode    string `json:"input_mode,omitempty"`
-		InputURL     string `json:"input_url,omitempty"`
-		InputFormat  string `json:"input_format,omitempty"`
-		StreamIndex  int    `json:"stream_index"`
-		OutputFormat string `json:"output_format,omitempty"`
-		StartMS      int64  `json:"start_ms,omitempty"`
-		EndMS        int64  `json:"end_ms,omitempty"`
-	}{
+	spec := helperwire.ExtractTextSubsSpec{
 		JobID:        fmt.Sprintf("remux-sub-%d", rustRemuxJobSeq.Add(1)),
 		InputMode:    inputMode,
 		InputURL:     inputURL,
@@ -799,14 +655,18 @@ func (e *RustRemuxEngine) ExtractTextSubtitles(
 	if err != nil {
 		return ExtractTextSubsResult{}, err
 	}
-	var res ExtractTextSubsResult
+	var meta helperwire.ExtractTextSubsResult
 	if len(rawRes) > 0 {
-		if err := json.Unmarshal(rawRes, &res); err != nil {
+		if err := json.Unmarshal(rawRes, &meta); err != nil {
 			return ExtractTextSubsResult{}, fmt.Errorf("rust_remux: decode extract_text_subs output: %w", err)
 		}
 	}
-	res.Data = out.Bytes()
-	return res, nil
+	return ExtractTextSubsResult{
+		Data:         out.Bytes(),
+		BytesWritten: meta.BytesWritten,
+		Format:       meta.Format,
+		CueCount:     meta.CueCount,
+	}, nil
 }
 
 // ExtractPGSWindow extracts a Blu-ray PGS `.sup` window [startMS, endMS) for
@@ -826,15 +686,7 @@ func (e *RustRemuxEngine) ExtractPGSWindow(
 	}
 	defer cleanup()
 
-	spec := struct {
-		JobID       string `json:"job_id"`
-		InputMode   string `json:"input_mode,omitempty"`
-		InputURL    string `json:"input_url,omitempty"`
-		InputFormat string `json:"input_format,omitempty"`
-		StreamIndex int    `json:"stream_index"`
-		StartMS     int64  `json:"start_ms,omitempty"`
-		EndMS       int64  `json:"end_ms,omitempty"`
-	}{
+	spec := helperwire.ExtractPGSWindowSpec{
 		JobID:       fmt.Sprintf("remux-pgs-%d", rustRemuxJobSeq.Add(1)),
 		InputMode:   inputMode,
 		InputURL:    inputURL,
@@ -868,12 +720,16 @@ func (e *RustRemuxEngine) ExtractPGSWindow(
 	if err != nil {
 		return ExtractPGSWindowResult{}, err
 	}
-	var res ExtractPGSWindowResult
+	var meta helperwire.ExtractPGSWindowResult
 	if len(rawRes) > 0 {
-		if err := json.Unmarshal(rawRes, &res); err != nil {
+		if err := json.Unmarshal(rawRes, &meta); err != nil {
 			return ExtractPGSWindowResult{}, fmt.Errorf("rust_remux: decode extract_pgs_window output: %w", err)
 		}
 	}
-	res.Data = out.Bytes()
-	return res, nil
+	return ExtractPGSWindowResult{
+		Data:         out.Bytes(),
+		BytesWritten: meta.BytesWritten,
+		ArenaOffset:  meta.ArenaOffset,
+		PacketCount:  meta.PacketCount,
+	}, nil
 }

@@ -1,10 +1,9 @@
-package main
+package e2e_test
 
 import (
 	"context"
 	"fmt"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -18,26 +17,8 @@ import (
 	"github.com/moooyo/goby/internal/kernel/metacodec"
 	"github.com/moooyo/goby/internal/platform/pg"
 	"github.com/moooyo/goby/internal/platform/search"
+	"github.com/moooyo/goby/internal/testutil"
 )
-
-func requireTantivyBin(t *testing.T) string {
-	t.Helper()
-	if env := strings.TrimSpace(os.Getenv("GOBY_SEARCH_BIN")); env != "" {
-		return env
-	}
-	candidates := []string{
-		filepath.Join("..", "..", "cmd", "goby-search", "target", "release", "goby-search"),
-		filepath.Join("..", "..", "cmd", "goby-search", "target", "debug", "goby-search"),
-	}
-	for _, c := range candidates {
-		if st, err := os.Stat(c); err == nil && !st.IsDir() {
-			abs, _ := filepath.Abs(c)
-			return abs
-		}
-	}
-	t.Skip("set GOBY_SEARCH_BIN or build cmd/goby-search to run Tantivy integration tests")
-	return ""
-}
 
 // TestPG17TantivySearchAndFacetParity verifies Route B (node-local embedded Tantivy
 // over anonymous socketpair fd 3) end-to-end against real PostgreSQL 17:
@@ -48,13 +29,13 @@ func requireTantivyBin(t *testing.T) string {
 //   - All 4 sort fields (sort_title, added_at, premiere_date, community_rating) asc/desc + pagination
 //   - Debounced incremental TopicCatalogWakeup sync & soft-delete removal
 func TestPG17TantivySearchAndFacetParity(t *testing.T) {
-	dbURL := requirePG17TestURL(t)
-	searchBin := requireTantivyBin(t)
+	dbURL := testutil.RequirePG17TestURL(t)
+	searchBin := testutil.RequireTantivyBin(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
-	pool := resetCleanRoomDB(t, ctx, dbURL)
+	pool := testutil.ResetCleanRoomDB(t, ctx, dbURL)
 	defer pool.Close()
 
 	// Seed 2 libraries, 2 users (admin + restricted child), and rich multilingual items.
@@ -556,13 +537,13 @@ func TestPG17Tantivy10kLatencyComparison(t *testing.T) {
 	if strings.TrimSpace(os.Getenv("GOBY_TANTIVY_BENCH")) != "1" {
 		t.Skip("set GOBY_TANTIVY_BENCH=1 to run 10k-item PG17 vs Tantivy latency comparison")
 	}
-	dbURL := requirePG17TestURL(t)
-	searchBin := requireTantivyBin(t)
+	dbURL := testutil.RequirePG17TestURL(t)
+	searchBin := testutil.RequireTantivyBin(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 
-	pool := resetCleanRoomDB(t, ctx, dbURL)
+	pool := testutil.ResetCleanRoomDB(t, ctx, dbURL)
 	defer pool.Close()
 
 	var libID, userID int64
@@ -687,13 +668,13 @@ func TestPG17Tantivy10kLatencyComparison(t *testing.T) {
 // synchronization with pg_snapshot_xmin() across hard deletes (MergeItems,
 // DeleteLibrary), SplitVersion, entity renames, and NULLS LAST premiere_date parity.
 func TestPG17SearchOutboxHardDeletesAndLibraryOps(t *testing.T) {
-	dbURL := requirePG17TestURL(t)
-	searchBin := requireTantivyBin(t)
+	dbURL := testutil.RequirePG17TestURL(t)
+	searchBin := testutil.RequireTantivyBin(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
-	pool := resetCleanRoomDB(t, ctx, dbURL)
+	pool := testutil.ResetCleanRoomDB(t, ctx, dbURL)
 	defer pool.Close()
 
 	var libMain, libDoomed, userID int64
@@ -867,7 +848,7 @@ func TestPG17SearchOutboxHardDeletesAndLibraryOps(t *testing.T) {
 // Search projection loads lean text/RBAC/entity fields only (zero media joins).
 func TestPG17SearchProjectionPageBoundaries(t *testing.T) {
 	ctx := t.Context()
-	pool := resetCleanRoomDB(t, ctx, requirePG17TestURL(t))
+	pool := testutil.ResetCleanRoomDB(t, ctx, testutil.RequirePG17TestURL(t))
 	defer pool.Close()
 	_, err := pool.Exec(ctx, `
 		INSERT INTO libraries(name,kind,storage_uri,deleted_at) VALUES

@@ -14,12 +14,12 @@ import (
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/playstate"
-	"github.com/moooyo/goby/internal/kernel/bif"
 	"github.com/moooyo/goby/internal/kernel/idcodec"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/storage"
+	"github.com/moooyo/goby/internal/testutil"
 )
 
 func TestEmbyTrickplayBIFAndDirectDownloadRoutes(t *testing.T) {
@@ -29,11 +29,11 @@ func TestEmbyTrickplayBIFAndDirectDownloadRoutes(t *testing.T) {
 
 	// Build a valid BIF v0 archive and store it in BlobStore.
 	var bifBuf bytes.Buffer
-	if err := bif.Encode(&bifBuf, 10_000, [][]byte{
+	if err := testutil.EncodeBIF(&bifBuf, 10_000, [][]byte{
 		[]byte("\xff\xd8\xff\xd9"),
 		[]byte("\xff\xd8\xff\xe0\xff\xd9"),
 	}); err != nil {
-		t.Fatalf("bif.Encode: %v", err)
+		t.Fatalf("testutil.EncodeBIF: %v", err)
 	}
 	bifBytes := bifBuf.Bytes()
 
@@ -364,8 +364,8 @@ func TestEmbyTrickplayBIFRejectsStalePolicyVersionAndNilIdentity(t *testing.T) {
 	clock := func() time.Time { return now }
 
 	var bifBuf bytes.Buffer
-	if err := bif.Encode(&bifBuf, 10_000, [][]byte{{0xFF, 0xD8, 0xFF, 0xD9}}); err != nil {
-		t.Fatalf("bif.Encode: %v", err)
+	if err := testutil.EncodeBIF(&bifBuf, 10_000, [][]byte{{0xFF, 0xD8, 0xFF, 0xD9}}); err != nil {
+		t.Fatalf("testutil.EncodeBIF: %v", err)
 	}
 	bifBytes := bifBuf.Bytes()
 
