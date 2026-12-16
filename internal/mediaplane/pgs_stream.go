@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/moooyo/goby/internal/kernel/cache"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/singleflight"
 	"github.com/moooyo/goby/internal/kernel/subtitle"
@@ -33,25 +34,25 @@ type PGSManifestResponse struct {
 }
 
 type pgsStreamService struct {
-	manifests  *entryLRU[string, subtitle.PGSWindowManifest]
+	manifests  *cache.ShardedSIEVE[string, subtitle.PGSWindowManifest]
 	flights    *singleflight.Group[string, subtitle.PGSWindowManifest]
 	winFlights *singleflight.Group[string, []byte]
 }
 
 func newPGSStreamService() *pgsStreamService {
 	return &pgsStreamService{
-		manifests:  newEntryLRU[string, subtitle.PGSWindowManifest](defaultPGSManifestEnts),
+		manifests:  cache.NewShardedSIEVE[string, subtitle.PGSWindowManifest](4, defaultPGSManifestEnts, nil),
 		flights:    singleflight.New[string, subtitle.PGSWindowManifest](defaultPGSFlightTime),
 		winFlights: singleflight.New[string, []byte](defaultPGSFlightTime),
 	}
 }
 
 func (p *pgsStreamService) get(blobKey string) (subtitle.PGSWindowManifest, bool) {
-	return p.manifests.Get(blobKey)
+	return p.manifests.Get(blobKey, 0)
 }
 
 func (p *pgsStreamService) put(blobKey string, m subtitle.PGSWindowManifest) {
-	p.manifests.Put(blobKey, m)
+	p.manifests.Put(blobKey, m, 0)
 }
 
 func isPGSSubtitleCodec(codec string) bool {
@@ -401,11 +402,13 @@ func (s *Service) ServePGSWindow(
 					return nil, beErr
 				}
 				var ra io.ReaderAt
-				if s.blockCache != nil && !isLocalPOSIXBackend(backend) {
-					bcra := s.newMKVReaderAt(fctx, backend, asset)
-					defer func() { _ = bcra.Close() }()
-					ra = bcra
-				} else {
+				if !isLocalPOSIXBackend(backend) {
+					if bcra := s.newMKVReaderAt(fctx, backend, asset); bcra != nil {
+						defer func() { _ = bcra.Close() }()
+						ra = bcra
+					}
+				}
+				if ra == nil {
 					rac, _, openErr := backend.OpenReaderAt(fctx, asset.RelPath)
 					if openErr != nil {
 						return nil, mapStorageError(openErr)

@@ -508,3 +508,224 @@ func BenchmarkRingStoreSpillOpenWriteTo_2MiB(b *testing.B) {
 		}
 	})
 }
+
+func TestManagedArenaPoolRotationAndPutFromWriter(t *testing.T) {
+	pool := newManagedArenaPool(128 << 10)
+	pool.rotateBytes = 96 << 10 // force rotation after 2 x 48 KiB allocations
+
+	p0 := make([]byte, (48<<10)+17) // unaligned length to verify page-aligned reservation
+	p1 := make([]byte, (48<<10)+31)
+	p2 := make([]byte, (48<<10)+5)
+	_, _ = rand.Read(p0)
+	_, _ = rand.Read(p1)
+	_, _ = rand.Read(p2)
+
+	sl0, err := pool.writeBytes(p0)
+	if err != nil {
+		t.Fatalf("writeBytes(p0): %v", err)
+	}
+	if sl0.offset%pool.pageSize != 0 || sl0.punchLen%pool.pageSize != 0 || sl0.punchLen < sl0.length {
+		t.Fatalf("sl0 alignment invalid: off=%d len=%d punchLen=%d page=%d", sl0.offset, sl0.length, sl0.punchLen, pool.pageSize)
+	}
+	sl1, err := pool.writeFrom(int64(len(p1)), func(w io.Writer) error {
+		_, werr := w.Write(p1[:1024])
+		if werr != nil {
+			return werr
+		}
+		_, werr = w.Write(p1[1024:])
+		return werr
+	})
+	if err != nil {
+		t.Fatalf("writeFrom(p1): %v", err)
+	}
+	if sl1.arena == sl0.arena {
+		t.Fatal("expected rotation to fresh ArenaFile once offset+alignedLen > rotateBytes")
+	}
+	sl2, err := pool.writeBytes(p2)
+	if err != nil {
+		t.Fatalf("writeBytes(p2): %v", err)
+	}
+
+	for idx, tc := range []struct {
+		sl   *arenaSlice
+		want []byte
+	}{{sl0, p0}, {sl1, p1}, {sl2, p2}} {
+		got, rerr := tc.sl.arena.ReadRange(tc.sl.offset, tc.sl.length)
+		if rerr != nil || !bytes.Equal(got, tc.want) {
+			t.Fatalf("slice %d mismatch: err=%v len=%d want=%d", idx, rerr, len(got), len(tc.want))
+		}
+	}
+
+	a0, a1, a2 := sl0.arena, sl1.arena, sl2.arena
+	pool.close()
+	_ = sl0.releaseEntry(true)
+	_ = sl1.releaseEntry(true)
+	_ = sl2.releaseEntry(true)
+	if a0.Refs() != 0 || a1.Refs() != 0 || a2.Refs() != 0 {
+		t.Fatalf("arena ref leak after pool.close + releaseEntry: refs=(%d,%d,%d)", a0.Refs(), a1.Refs(), a2.Refs())
+	}
+}
+
+func TestRingStorePutLargeSegmentManagedArenaAndOpenOrCompute(t *testing.T) {
+	ctx := context.Background()
+	store, err := NewRingStore(8<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	defer store.Close()
+
+	payload := make([]byte, 128<<10) // >= 32 KiB managedArenaThreshold
+	_, _ = rand.Read(payload)
+
+	kPut := SegmentKey{AssetID: 501, MediaRevision: 1, ProfileHash: "cmaf-remux", Track: "video", Index: 0}
+	if err := store.Put(ctx, kPut, payload); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	hPut, err := store.OpenSegment(ctx, kPut)
+	if err != nil {
+		t.Fatalf("OpenSegment(kPut): %v", err)
+	}
+	defer hPut.Close()
+	if arenaSupportsManagedZeroCopy() && !hPut.IsArenaBacked() {
+		t.Fatal("expected >= 32 KiB Put segment on Linux to be backed by managed memfd ArenaFile")
+	}
+	var outPut bytes.Buffer
+	if _, err := hPut.WriteTo(&outPut); err != nil || !bytes.Equal(outPut.Bytes(), payload) {
+		t.Fatalf("hPut WriteTo mismatch: err=%v len=%d", err, outPut.Len())
+	}
+
+	// PutFromWriter streaming into managed ArenaFile.
+	kStream := SegmentKey{AssetID: 501, MediaRevision: 1, ProfileHash: "cmaf-remux", Track: "video", Index: 1}
+	if err := store.PutFromWriter(ctx, kStream, int64(len(payload)), func(w io.Writer) error {
+		_, werr := w.Write(payload)
+		return werr
+	}); err != nil {
+		t.Fatalf("PutFromWriter: %v", err)
+	}
+	hStream, err := store.OpenSegment(ctx, kStream)
+	if err != nil {
+		t.Fatalf("OpenSegment(kStream): %v", err)
+	}
+	defer hStream.Close()
+	if arenaSupportsManagedZeroCopy() && !hStream.IsArenaBacked() {
+		t.Fatal("expected >= 32 KiB PutFromWriter segment on Linux to be Arena-backed")
+	}
+	gotStream, err := hStream.Bytes()
+	if err != nil || !bytes.Equal(gotStream, payload) {
+		t.Fatalf("PutFromWriter bytes mismatch: err=%v", err)
+	}
+
+	// OpenOrCompute: cold miss computes once, subsequent warm hit serves zero-copy handle.
+	kComp := SegmentKey{AssetID: 501, MediaRevision: 1, ProfileHash: "cmaf-remux", Track: "video", Index: 2}
+	calls := 0
+	hMiss, hit, err := OpenOrCompute(ctx, store, kComp, func(context.Context) ([]byte, error) {
+		calls++
+		return payload, nil
+	})
+	if err != nil || hit || calls != 1 {
+		t.Fatalf("cold OpenOrCompute: hit=%v calls=%d err=%v", hit, calls, err)
+	}
+	_ = hMiss.Close()
+
+	hHit, hit, err := OpenOrCompute(ctx, store, kComp, func(context.Context) ([]byte, error) {
+		calls++
+		return nil, io.ErrUnexpectedEOF
+	})
+	if err != nil || !hit || calls != 1 {
+		t.Fatalf("warm OpenOrCompute: hit=%v calls=%d err=%v", hit, calls, err)
+	}
+	if arenaSupportsManagedZeroCopy() && !hHit.IsArenaBacked() {
+		t.Fatal("expected warm OpenOrCompute hit on Linux to be Arena-backed")
+	}
+	var outHit bytes.Buffer
+	if _, err := hHit.WriteTo(&outHit); err != nil || !bytes.Equal(outHit.Bytes(), payload) {
+		t.Fatalf("warm OpenOrCompute WriteTo mismatch: err=%v", err)
+	}
+	_ = hHit.Close()
+}
+
+func BenchmarkRingStorePutAndOpenManagedArena_2MiB(b *testing.B) {
+	ctx := context.Background()
+	const segSize = 2 << 20
+	payload := bytes.Repeat([]byte{0x5A}, segSize)
+	store, err := NewRingStore(64<<20, "")
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer store.Close()
+
+	k := SegmentKey{AssetID: 7, MediaRevision: 1, ProfileHash: "cmaf-remux", Track: "video", Index: 0}
+	if err := store.Put(ctx, k, payload); err != nil {
+		b.Fatal(err)
+	}
+	b.SetBytes(segSize)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		h, err := store.OpenSegment(ctx, k)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if _, err := h.WriteTo(io.Discard); err != nil {
+			b.Fatal(err)
+		}
+		_ = h.Close()
+	}
+}
+
+func BenchmarkRingStoreSendfileTCP_2MiB(b *testing.B) {
+	ctx := context.Background()
+	const segSize = 2 << 20
+	payload := bytes.Repeat([]byte{0xA5}, segSize)
+	store, err := NewRingStore(64<<20, "")
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer store.Close()
+
+	k := SegmentKey{AssetID: 8, MediaRevision: 1, ProfileHash: "cmaf-remux", Track: "video", Index: 0}
+	if err := store.Put(ctx, k, payload); err != nil {
+		b.Fatal(err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer ln.Close()
+
+	cli, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		b.Fatal(err)
+	}
+	srv, err := ln.Accept()
+	if err != nil {
+		_ = cli.Close()
+		b.Fatal(err)
+	}
+	defer srv.Close()
+
+	drainDone := make(chan struct{})
+	go func() {
+		defer close(drainDone)
+		_, _ = io.Copy(io.Discard, cli)
+	}()
+
+	b.SetBytes(segSize)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		h, err := store.OpenSegment(ctx, k)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if _, err := h.WriteTo(srv); err != nil {
+			b.Fatal(err)
+		}
+		_ = h.Close()
+	}
+	b.StopTimer()
+	_ = srv.Close()
+	<-drainDone
+	_ = cli.Close()
+}

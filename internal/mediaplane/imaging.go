@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/moooyo/goby/internal/kernel/cache"
 	"github.com/moooyo/goby/internal/kernel/singleflight"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/segcache"
@@ -31,7 +32,6 @@ const (
 	maxImageSourceBytes       = 32 << 20   // 32 MiB cap when decoding source artwork
 	maxImagePixels            = 64_000_000 // 64 MP cap to prevent PNG/JPEG decompression OOM bombs
 	defaultImageCacheEntries  = 512
-	defaultImageCacheBytes    = 64 << 20 // 64 MiB fallback budget when ImageL2Cache is nil
 	defaultImageL2CacheBytes  = 64 << 20 // 64 MiB unified image/font/PGS cache budget (decoupled from video segments)
 )
 
@@ -124,17 +124,10 @@ type imgCacheKey struct {
 	explicitFormat bool
 }
 
-type imgCacheEntry struct {
-	data        []byte
-	contentType string
-}
-
 type imageService struct {
 	// passthrough remembers keys whose original blob should be served directly
 	// without storing any image bytes in RAM.
-	passthrough *entryLRU[imgCacheKey, struct{}]
-	// fallback stores rendered image bytes only when Service.imageL2 is nil.
-	fallback        *byteLRU[imgCacheKey, imgCacheEntry]
+	passthrough     *cache.ShardedSIEVE[imgCacheKey, struct{}]
 	flights         *singleflight.Group[string, []byte]
 	extMu           sync.RWMutex
 	externalResizer ExternalImageResizer
@@ -170,16 +163,12 @@ func (s *Service) SetExternalResizer(fn ExternalImageResizer) {
 	s.imaging.setExternalResizer(fn)
 }
 
-func newImageService(maxEntries int, maxBytes int64) *imageService {
+func newImageService(maxEntries int) *imageService {
 	if maxEntries <= 0 {
 		maxEntries = defaultImageCacheEntries
 	}
-	if maxBytes <= 0 {
-		maxBytes = defaultImageCacheBytes
-	}
 	return &imageService{
-		passthrough: newEntryLRU[imgCacheKey, struct{}](maxEntries),
-		fallback:    newByteLRU[imgCacheKey, imgCacheEntry](maxEntries, maxBytes, false),
+		passthrough: cache.NewShardedSIEVE[imgCacheKey, struct{}](8, maxEntries, nil),
 		flights:     singleflight.New[string, []byte](defaultImageFlightTimeout),
 	}
 }
@@ -214,7 +203,7 @@ func (s *Service) ServeImage(ctx context.Context, w http.ResponseWriter, r *http
 	derivedHex := deriveImageCacheHex(cacheKey)
 	etag := `"img-` + derivedHex[:24] + `"`
 
-	if _, ok := s.imaging.passthrough.Get(cacheKey); ok {
+	if _, ok := s.imaging.passthrough.Get(cacheKey, 0); ok {
 		return s.ServeBlob(ctx, w, r, qReq.BlobKey)
 	}
 
@@ -236,27 +225,18 @@ func (s *Service) ServeImage(ctx context.Context, w http.ResponseWriter, r *http
 		}
 		rendered, err = s.imageL2.GetOrCompute(ctx, segKey, compute)
 	} else {
-		if entry, ok := s.imaging.fallback.Get(cacheKey); ok {
-			return writeRenderedImage(w, r, entry.data, entry.contentType, etag)
-		}
 		rendered, err = s.imaging.flights.Do(ctx, derivedHex, compute)
 	}
 
 	if err != nil {
 		if errors.Is(err, errImagePassthrough) {
-			s.imaging.passthrough.Put(cacheKey, struct{}{})
+			s.imaging.passthrough.Put(cacheKey, struct{}{}, 0)
 			return s.ServeBlob(ctx, w, r, qReq.BlobKey)
 		}
 		return err
 	}
 
 	contentType := detectRenderedImageContentType(rendered, outFmt)
-	if s.imageL2 == nil {
-		s.imaging.fallback.Put(cacheKey, imgCacheEntry{
-			data:        rendered,
-			contentType: contentType,
-		}, int64(len(rendered)))
-	}
 	return writeRenderedImage(w, r, rendered, contentType, etag)
 }
 

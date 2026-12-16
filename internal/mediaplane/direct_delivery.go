@@ -135,12 +135,12 @@ func (s *Service) serveOriginal(ctx context.Context, w http.ResponseWriter, r *h
 			return mapStorageError(openErr)
 		}
 		rs, closer, size = rsc, rsc, sz
-	} else if s.blockCache != nil {
+	} else if bc := s.ensureBlockCache(); bc != nil {
 		sz, statErr := s.originSize(ctx, backend, asset)
 		if statErr != nil {
 			return mapStorageError(statErr)
 		}
-		bcra := s.blockCache.WrapReaderAt(ctx, asset.AssetID, asset.MediaRevision, sz, backend, asset.RelPath)
+		bcra := bc.WrapReaderAt(ctx, asset.AssetID, asset.MediaRevision, sz, backend, asset.RelPath)
 		closer, size = bcra, sz
 		applyDirectRangeHint(bcra, r, download)
 		rs = io.NewSectionReader(bcra, 0, size)

@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/moooyo/goby/internal/core/media"
+	"github.com/moooyo/goby/internal/kernel/cache"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/cmaf/hls"
 	"github.com/moooyo/goby/internal/kernel/singleflight"
@@ -236,7 +237,7 @@ func indexAudioMeta(tracks []TrackMeta) map[int]TrackMeta {
 	return out
 }
 
-// --- Bounded LRU CMAF index cache with singleflight deduplication ---
+// --- Bounded SIEVE CMAF index cache with singleflight deduplication ---
 
 type indexCacheKey struct {
 	assetID  int64
@@ -253,7 +254,7 @@ type cachedMediaIndex struct {
 }
 
 type mediaIndexCache struct {
-	cache   *byteLRU[indexCacheKey, *cachedMediaIndex]
+	cache   *cache.ShardedSIEVE[indexCacheKey, *cachedMediaIndex]
 	flights *singleflight.Group[indexCacheKey, *cachedMediaIndex]
 }
 
@@ -265,17 +266,28 @@ func newMediaIndexCache(maxItems int, maxBytes int64) *mediaIndexCache {
 		maxBytes = defaultIndexCacheMaxBytes
 	}
 	return &mediaIndexCache{
-		cache:   newByteLRU[indexCacheKey, *cachedMediaIndex](maxItems, maxBytes, true),
+		cache: cache.NewWeightedShardedSIEVE(cache.WeightedConfig[indexCacheKey, *cachedMediaIndex]{
+			ShardCount:     16,
+			MaxEntries:     maxItems,
+			MaxBytes:       maxBytes,
+			KeepAtLeastOne: true,
+			Weight: func(v *cachedMediaIndex) int64 {
+				if v == nil {
+					return 0
+				}
+				return v.sizeBytes
+			},
+		}),
 		flights: singleflight.New[indexCacheKey, *cachedMediaIndex](defaultIndexLoadTimeout),
 	}
 }
 
 func (c *mediaIndexCache) get(key indexCacheKey) (*cachedMediaIndex, bool) {
-	return c.cache.Get(key)
+	return c.cache.Get(key, 0)
 }
 
 func (c *mediaIndexCache) put(key indexCacheKey, val *cachedMediaIndex) {
-	c.cache.Put(key, val, val.sizeBytes)
+	c.cache.Put(key, val, 0)
 }
 
 func (c *mediaIndexCache) getOrLoad(

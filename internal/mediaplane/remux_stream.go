@@ -111,18 +111,20 @@ func (s *Service) openRemuxReaderAt(
 ) (io.ReaderAt, cmaf.CoalescePolicy, func(), error) {
 	// Local POSIX backends read straight through the Linux/OS page cache;
 	// wrapping them in BlockReadAheadCache double-caches blocks in Go heap
-	// with extra copies. Only wrap remote/non-POSIX backends.
-	if s.blockCache != nil && !isLocalPOSIXBackend(backend) {
-		if container == "mkv" {
-			ra := s.newMKVReaderAt(ctx, backend, asset)
-			return wrapContextReaderAt(ctx, ra), cmaf.DefaultCoalescePolicy(), func() { _ = ra.Close() }, nil
+	// with extra copies. Only lazily initialize and wrap remote/non-POSIX backends.
+	if !isLocalPOSIXBackend(backend) {
+		if bc := s.ensureBlockCache(); bc != nil {
+			if container == "mkv" {
+				ra := bc.WrapReaderAt(ctx, asset.AssetID, asset.MediaRevision, asset.FileSize, backend, asset.RelPath)
+				return wrapContextReaderAt(ctx, ra), cmaf.DefaultCoalescePolicy(), func() { _ = ra.Close() }, nil
+			}
+			// BlockReadAheadCache already coalesces origin I/O into aligned multi-MiB
+			// blocks; keep sample coalescing bounded to DefaultCoalescePolicy so
+			// interleaved MP4 audio/video seeks do not copy multi-MiB gaps of
+			// unrelated track bytes into transient buffers.
+			bcra := bc.WrapLazyReaderAt(ctx, asset.AssetID, asset.MediaRevision, asset.FileSize, backend, asset.RelPath)
+			return wrapContextReaderAt(ctx, bcra), cmaf.DefaultCoalescePolicy(), func() { _ = bcra.Close() }, nil
 		}
-		// BlockReadAheadCache already coalesces origin I/O into aligned multi-MiB
-		// blocks; keep sample coalescing bounded to DefaultCoalescePolicy so
-		// interleaved MP4 audio/video seeks do not copy multi-MiB gaps of
-		// unrelated track bytes into transient buffers.
-		bcra := s.blockCache.WrapLazyReaderAt(ctx, asset.AssetID, asset.MediaRevision, asset.FileSize, backend, asset.RelPath)
-		return wrapContextReaderAt(ctx, bcra), cmaf.DefaultCoalescePolicy(), func() { _ = bcra.Close() }, nil
 	}
 	ra, _, openErr := backend.OpenReaderAt(ctx, asset.RelPath)
 	if openErr != nil {
@@ -140,14 +142,18 @@ func (s *Service) prefetchNextRemuxSegment(
 	physicalIdx, segIndex, segCount int,
 	isSeekAlias bool,
 ) {
-	if s.blockCache == nil || backend == nil || isLocalPOSIXBackend(backend) {
+	if backend == nil || isLocalPOSIXBackend(backend) {
 		return
 	}
 	if segIndex+1 >= segCount || isSeekAlias || r == nil || r.Method != http.MethodGet {
 		return
 	}
+	bc := s.ensureBlockCache()
+	if bc == nil {
+		return
+	}
 	if nextOff, nextLen, ok := cached.index.SegmentByteRange(cached.segments[physicalIdx+1]); ok {
-		s.blockCache.PrefetchRange(ctx, asset.AssetID, asset.MediaRevision, asset.FileSize, backend, asset.RelPath, nextOff, nextLen)
+		bc.PrefetchRange(ctx, asset.AssetID, asset.MediaRevision, asset.FileSize, backend, asset.RelPath, nextOff, nextLen)
 	}
 }
 

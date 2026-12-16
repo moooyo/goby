@@ -9,7 +9,12 @@ import (
 	"sync/atomic"
 )
 
-const arenaCopyBufSize = 64 << 10
+const (
+	arenaCopyBufSize        = 64 << 10
+	managedArenaThreshold   = 32 << 10 // segments >= 32 KiB stored in managed memfd ArenaFile on Linux
+	managedArenaMinRotate   = 16 << 20
+	managedArenaMaxRotate   = 64 << 20
+)
 
 var arenaCopyBufPool = sync.Pool{
 	New: func() any {
@@ -184,17 +189,25 @@ func (a *ArenaFile) WriteRangeTo(w io.Writer, offset, length int64) (int64, erro
 // ArenaFile-backed RingStore entry so evicted pages can be hole-punched
 // immediately once the last concurrent reader finishes.
 type arenaSlice struct {
-	arena   *ArenaFile
-	offset  int64
-	length  int64
-	readers atomic.Int32
-	evicted atomic.Bool
-	punched atomic.Bool
+	arena    *ArenaFile
+	offset   int64
+	length   int64
+	punchLen int64 // page-aligned reserved span in managed arenas (>= length)
+	readers  atomic.Int32
+	evicted  atomic.Bool
+	punched  atomic.Bool
 }
 
 type arenaSliceRelease struct {
 	slice *arenaSlice
 	punch bool
+}
+
+func (s *arenaSlice) punchLength() int64 {
+	if s.punchLen > s.length {
+		return s.punchLen
+	}
+	return s.length
 }
 
 func (s *arenaSlice) acquireReader() bool {
@@ -213,7 +226,7 @@ func (s *arenaSlice) releaseReader() error {
 		return nil
 	}
 	if s.readers.Add(-1) == 0 && s.evicted.Load() && s.punched.CompareAndSwap(false, true) {
-		_ = s.arena.PunchHole(s.offset, s.length)
+		_ = s.arena.PunchHole(s.offset, s.punchLength())
 	}
 	return s.arena.Release()
 }
@@ -225,7 +238,7 @@ func (s *arenaSlice) releaseEntry(punch bool) error {
 	if punch {
 		s.evicted.Store(true)
 		if s.readers.Load() == 0 && s.punched.CompareAndSwap(false, true) {
-			_ = s.arena.PunchHole(s.offset, s.length)
+			_ = s.arena.PunchHole(s.offset, s.punchLength())
 		}
 	}
 	return s.arena.Release()
@@ -235,7 +248,179 @@ func slicesOverlap(sl *arenaSlice, arena *ArenaFile, offset, length int64) bool 
 	if sl == nil || sl.arena != arena {
 		return false
 	}
-	return sl.offset < offset+length && offset < sl.offset+sl.length
+	return sl.offset < offset+length && offset < sl.offset+sl.punchLength()
+}
+
+// managedArenaPool allocates OS-page-aligned ranges inside shared memfd
+// ArenaFiles so large Put / PutOwned / PutFromWriter segments (such as Tier-1
+// remux .m4s segments) bypass the Go heap, serve via sendfile(2), and reclaim
+// 100% of their pages via FALLOC_FL_PUNCH_HOLE on eviction without exhausting fds.
+type managedArenaPool struct {
+	mu          sync.Mutex
+	closed      bool
+	rotateBytes int64
+	pageSize    int64
+	active      *ArenaFile
+	offset      int64
+}
+
+func newManagedArenaPool(maxBytes int64) *managedArenaPool {
+	pageSize := int64(os.Getpagesize())
+	if pageSize < 4096 {
+		pageSize = 4096
+	}
+	rotate := maxBytes
+	if rotate < managedArenaMinRotate {
+		rotate = managedArenaMinRotate
+	}
+	if rotate > managedArenaMaxRotate {
+		rotate = managedArenaMaxRotate
+	}
+	return &managedArenaPool{
+		rotateBytes: rotate,
+		pageSize:    pageSize,
+	}
+}
+
+func (p *managedArenaPool) alignUp(n int64) int64 {
+	return (n + p.pageSize - 1) &^ (p.pageSize - 1)
+}
+
+func (p *managedArenaPool) reserve(length int64) (arena *ArenaFile, offset, alignedLen int64, err error) {
+	if length <= 0 {
+		return nil, 0, 0, errors.New("segcache: invalid managed arena length")
+	}
+	alignedLen = p.alignUp(length)
+
+	var retire *ArenaFile
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil, 0, 0, os.ErrClosed
+	}
+	if p.active != nil && p.offset > 0 && p.offset+alignedLen > p.rotateBytes {
+		retire = p.active
+		p.active = nil
+		p.offset = 0
+	}
+	if p.active == nil {
+		a, aerr := NewArenaFile()
+		if aerr != nil {
+			p.mu.Unlock()
+			if retire != nil {
+				_ = retire.Release()
+			}
+			return nil, 0, 0, aerr
+		}
+		p.active = a
+		p.offset = 0
+	}
+	if !p.active.Acquire() {
+		p.mu.Unlock()
+		if retire != nil {
+			_ = retire.Release()
+		}
+		return nil, 0, 0, os.ErrClosed
+	}
+	arena = p.active
+	offset = p.offset
+	p.offset += alignedLen
+	p.mu.Unlock()
+
+	if retire != nil {
+		_ = retire.Release()
+	}
+	return arena, offset, alignedLen, nil
+}
+
+func (p *managedArenaPool) writeBytes(data []byte) (*arenaSlice, error) {
+	arena, off, alignedLen, err := p.reserve(int64(len(data)))
+	if err != nil {
+		return nil, err
+	}
+	if err := writeAllAt(arena.File(), data, off); err != nil {
+		_ = arena.PunchHole(off, alignedLen)
+		_ = arena.Release()
+		return nil, err
+	}
+	return &arenaSlice{
+		arena:    arena,
+		offset:   off,
+		length:   int64(len(data)),
+		punchLen: alignedLen,
+	}, nil
+}
+
+type boundedOffsetWriter struct {
+	f       *os.File
+	baseOff int64
+	written int64
+	limit   int64
+}
+
+func (w *boundedOffsetWriter) Write(p []byte) (int, error) {
+	if int64(len(p)) > w.limit-w.written {
+		return 0, errors.New("segcache: PutFromWriter exceeded declared size")
+	}
+	if err := writeAllAt(w.f, p, w.baseOff+w.written); err != nil {
+		return 0, err
+	}
+	w.written += int64(len(p))
+	return len(p), nil
+}
+
+func (p *managedArenaPool) writeFrom(size int64, writeFn func(io.Writer) error) (*arenaSlice, error) {
+	arena, off, alignedLen, err := p.reserve(size)
+	if err != nil {
+		return nil, err
+	}
+	bw := &boundedOffsetWriter{f: arena.File(), baseOff: off, limit: size}
+	if err := writeFn(bw); err != nil {
+		_ = arena.PunchHole(off, alignedLen)
+		_ = arena.Release()
+		return nil, err
+	}
+	if bw.written == 0 {
+		_ = arena.PunchHole(off, alignedLen)
+		_ = arena.Release()
+		return nil, errors.New("segcache: empty segment")
+	}
+	return &arenaSlice{
+		arena:    arena,
+		offset:   off,
+		length:   bw.written,
+		punchLen: alignedLen,
+	}, nil
+}
+
+func (p *managedArenaPool) close() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.closed = true
+	old := p.active
+	p.active = nil
+	p.offset = 0
+	p.mu.Unlock()
+	if old != nil {
+		_ = old.Release()
+	}
+}
+
+func writeAllAt(f *os.File, data []byte, off int64) error {
+	var done int
+	for done < len(data) {
+		n, err := f.WriteAt(data[done:], off+int64(done))
+		done += n
+		if err != nil {
+			return err
+		}
+		if n <= 0 {
+			return io.ErrShortWrite
+		}
+	}
+	return nil
 }
 
 // SegmentHandle represents a readable immutable segment or sub-segment part
@@ -395,6 +580,37 @@ type SegmentOpener interface {
 // into the Go heap.
 type ArenaPutter interface {
 	PutArenaSegment(ctx context.Context, key SegmentKey, arena *ArenaFile, offset, length int64) error
+}
+
+// SegmentComputeOpener is optionally implemented by Store substrates (such as
+// RingStore) capable of serving cache hits and coalesced singleflight misses
+// via zero-copy SegmentHandles.
+type SegmentComputeOpener interface {
+	OpenOrCompute(ctx context.Context, key SegmentKey, compute func(context.Context) ([]byte, error)) (handle *SegmentHandle, hit bool, err error)
+}
+
+// OpenOrCompute returns a zero-copy SegmentHandle for key, coalescing
+// concurrent cold misses via singleflight.
+func OpenOrCompute(ctx context.Context, store Store, key SegmentKey, compute func(context.Context) ([]byte, error)) (*SegmentHandle, bool, error) {
+	if store == nil {
+		data, err := compute(ctx)
+		if err != nil {
+			return nil, false, err
+		}
+		return NewBytesHandle(data), false, nil
+	}
+	if opener, ok := store.(SegmentComputeOpener); ok {
+		return opener.OpenOrCompute(ctx, key, compute)
+	}
+	cacheHit := true
+	data, err := store.GetOrCompute(ctx, key, func(computeCtx context.Context) ([]byte, error) {
+		cacheHit = false
+		return compute(computeCtx)
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	return NewBytesHandle(data), cacheHit, nil
 }
 
 // OpenSegment opens key as a zero-copy SegmentHandle when store supports

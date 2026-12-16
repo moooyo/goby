@@ -228,11 +228,13 @@ func (s *Service) streamMKVRawWindow(
 		ra      io.ReaderAt
 		closeRA func()
 	)
-	if s.blockCache != nil && !isLocalPOSIXBackend(backend) {
-		bcra := s.newMKVReaderAt(pipeCtx, backend, asset)
-		ra = wrapContextReaderAt(pipeCtx, bcra)
-		closeRA = func() { _ = bcra.Close() }
-	} else {
+	if !isLocalPOSIXBackend(backend) {
+		if bcra := s.newMKVReaderAt(pipeCtx, backend, asset); bcra != nil {
+			ra = wrapContextReaderAt(pipeCtx, bcra)
+			closeRA = func() { _ = bcra.Close() }
+		}
+	}
+	if ra == nil {
 		rac, _, openErr := backend.OpenReaderAt(pipeCtx, asset.RelPath)
 		if openErr != nil {
 			cancelPipe()
@@ -323,11 +325,14 @@ func (s *Service) streamDemuxWindow(
 	case *storage.S3Backend, *storage.WebDAVBackend:
 		isRemoteBackend = true
 	}
-	if isRemoteBackend && s.blockCache != nil {
-		bcra := s.blockCache.WrapReaderAt(pipeCtx, asset.AssetID, asset.MediaRevision, asset.FileSize, backend, asset.RelPath)
-		ra = wrapContextReaderAt(pipeCtx, bcra)
-		closeRA = func() { _ = bcra.Close() }
-	} else {
+	if isRemoteBackend {
+		if bc := s.ensureBlockCache(); bc != nil {
+			bcra := bc.WrapReaderAt(pipeCtx, asset.AssetID, asset.MediaRevision, asset.FileSize, backend, asset.RelPath)
+			ra = wrapContextReaderAt(pipeCtx, bcra)
+			closeRA = func() { _ = bcra.Close() }
+		}
+	}
+	if ra == nil {
 		rac, _, openErr := backend.OpenReaderAt(pipeCtx, asset.RelPath)
 		if openErr != nil {
 			cancelPipe()
