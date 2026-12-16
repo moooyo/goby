@@ -17,6 +17,7 @@ version = "0.1.0"
 dependencies = [
  "goby-helper-wire",
  "goby-libav",
+ "goby-mediaframe",
  "serde",
  "serde_json",
 ]

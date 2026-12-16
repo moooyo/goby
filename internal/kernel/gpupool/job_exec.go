@@ -22,7 +22,13 @@ func DefaultLaneForJobKind(kind string) string {
 	switch kind {
 	case helperwire.JobKindTranscode,
 		helperwire.JobKindResizeImage,
-		helperwire.JobKindSubsetFont:
+		helperwire.JobKindSubsetFont,
+		helperwire.JobKindBuildIndex,
+		helperwire.JobKindRemuxInit,
+		helperwire.JobKindRemuxSegment,
+		helperwire.JobKindRemuxRawAudio,
+		helperwire.JobKindExtractTextSubs,
+		helperwire.JobKindExtractPGSWindow:
 		return helperwire.LaneInteractive
 	default:
 		return helperwire.LaneBackground
@@ -148,10 +154,29 @@ func (p *Pool) RunJobWithFDsInLane(
 	wantOutput bool,
 	consumeOutput func(io.Reader) (bool, error),
 ) (json.RawMessage, error) {
+	return p.RunJobWithFDsAndArenaInLane(ctx, lane, kind, spec, inFile, input, nil, wantOutput, consumeOutput)
+}
+
+// RunJobWithFDsAndArenaInLane dispatches a generic stateless media job in an
+// explicit priority lane, optionally attaching a caller-owned shared Arena
+// *os.File under the "arena" SCM_RIGHTS role for zero-copy multi-MiB segment
+// output without creating an output os.Pipe() or copying into the Go heap.
+// RunJobWithFDsAndArenaInLane never closes arenaFile; the caller owns it.
+func (p *Pool) RunJobWithFDsAndArenaInLane(
+	ctx context.Context,
+	lane string,
+	kind string,
+	spec any,
+	inFile *os.File,
+	input io.Reader,
+	arenaFile *os.File,
+	wantOutput bool,
+	consumeOutput func(io.Reader) (bool, error),
+) (json.RawMessage, error) {
 	if lane == "" {
 		lane = p.cfg.Lane
 	}
-	return p.runJobWithFDs(ctx, lane, kind, spec, inFile, input, nil, nil, wantOutput, consumeOutput, nil, true)
+	return p.runJobWithFDs(ctx, lane, kind, spec, inFile, input, arenaFile, nil, wantOutput, consumeOutput, nil, true)
 }
 
 type jobPipes struct {
@@ -202,7 +227,16 @@ func (jp *jobPipes) closeAll() {
 }
 
 func kindAllowsSlabOutput(kind string) bool {
-	return kind == helperwire.JobKindResizeImage || kind == helperwire.JobKindSubsetFont
+	switch kind {
+	case helperwire.JobKindResizeImage,
+		helperwire.JobKindSubsetFont,
+		helperwire.JobKindRemuxInit,
+		helperwire.JobKindExtractTextSubs,
+		helperwire.JobKindExtractPGSWindow:
+		return true
+	default:
+		return false
+	}
 }
 
 // stageSlabInput tries to read input directly into dst (a resident slab slot's
@@ -448,7 +482,7 @@ func (p *Pool) runJobWithFDs(
 
 	// Zero-goroutine fast path when neither input nor output uses os.Pipe!
 	if jp.inW == nil && jp.outR == nil {
-		return p.awaitNoPipeJob(ctx, h, lease, kind, spec, inFile, wantOutput, consumeOutput, respCh, seq, &slabSlot, hasSlabSlot, useSlabIn, slabInLen, useSlabOut)
+		return p.awaitNoPipeJob(ctx, h, lease, kind, spec, inFile, input == nil, wantOutput, consumeOutput, respCh, seq, &slabSlot, hasSlabSlot, useSlabIn, slabInLen, useSlabOut)
 	}
 
 	var (
@@ -765,6 +799,7 @@ func (p *Pool) awaitNoPipeJob(
 	kind string,
 	spec any,
 	inFile *os.File,
+	inputWasNil bool,
 	wantOutput bool,
 	consumeOutput func(io.Reader) (bool, error),
 	respCh <-chan helperReadResult,
@@ -883,7 +918,7 @@ func (p *Pool) awaitNoPipeJob(
 					if len(retryIn) > 0 {
 						retryReader = bytes.NewReader(retryIn)
 					}
-					if inFile != nil || retryReader != nil {
+					if inFile != nil || retryReader != nil || inputWasNil {
 						return p.runJobWithFDs(ctx, lease.lane, kind, spec, inFile, retryReader, nil, nil, wantOutput, consumeOutput, nil, false)
 					}
 				}

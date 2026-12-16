@@ -96,7 +96,7 @@ fn main() {
     let mut fn_allow = String::from("av_.*|avcodec_.*|avformat_.*|avio_.*|goby_.*");
     let mut ty_allow = String::from("AV.*");
     let mut var_allow =
-        String::from("AV_.*|AVFMT_.*|AVCODEC_.*|AVMEDIA_.*|AVCOL_.*|AVSEEK_.*");
+        String::from("AV_.*|AVFMT_.*|AVCODEC_.*|AVMEDIA_.*|AVCOL_.*|AVSEEK_.*|AVINDEX_.*");
     let mut extra_clang_args: Vec<&str> = Vec::new();
     if has_swresample {
         fn_allow.push_str("|swr_.*");

@@ -196,7 +196,9 @@ func (a *TranscodeAdapter) BuildSegmentRequest(ctx context.Context, req Transcod
 		SkipInitialCacheCheck: req.SkipInitialCacheCheck,
 	}
 
-	if openLocalFile == nil && req.DemuxWindowReader != nil {
+	if openLocalFile == nil && req.OpenRemoteRangeURL != nil {
+		segReq.OpenRemoteRangeURL = req.OpenRemoteRangeURL
+	} else if openLocalFile == nil && req.DemuxWindowReader != nil {
 		segReq.DemuxWindowReader = req.DemuxWindowReader
 		segReq.DemuxInputFormat = req.DemuxInputFormat
 		segReq.DemuxRemapped = req.DemuxInputFormat != "matroska"

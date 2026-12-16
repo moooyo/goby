@@ -788,35 +788,39 @@ func TestRawMKVDemuxAtEdgeSupportsTrueHDAndSubtitlesInTier2AndTier3(t *testing.T
 		t.Fatalf("NewService: %v", err)
 	}
 	claims := ticket.Claims{UserID: 1, SessionID: 1, AssetID: 702, MediaRevision: 1, AllowTranscode: true}
+	defer func() { _ = svc.Close() }()
 
-	// 1. Tier 2 Audio-Only Hybrid on TrueHD track (audio-2) MUST attach raw Matroska DemuxWindowReader!
+	// 1. Tier 2 Audio-Only Hybrid on remote MKV TrueHD track (audio-2) attaches OpenRemoteRangeURL.
 	rec := httptest.NewRecorder()
 	if err := svc.ServeHybridAudioSegment(context.Background(), rec, httptest.NewRequest(http.MethodGet, "/", nil), claims, 702, "hybrid-h264-aac-111111", "audio-2", 1); err != nil {
 		t.Fatalf("ServeHybridAudioSegment(truehd): %v", err)
 	}
 	calls := mockTC.snapshotCalls()
 	tier2Req := calls[len(calls)-1]
-	if tier2Req.DemuxWindowReader == nil || tier2Req.DemuxInputFormat != "matroska" {
-		t.Fatalf("Tier 2 MKV TrueHD expected DemuxInputFormat=matroska + reader, got fmt=%q reader=%v",
-			tier2Req.DemuxInputFormat, tier2Req.DemuxWindowReader != nil)
+	if tier2Req.OpenRemoteRangeURL == nil || tier2Req.DemuxWindowReader != nil {
+		t.Fatalf("Tier 2 remote MKV TrueHD expected OpenRemoteRangeURL without DemuxWindowReader, got rangeURL=%v demux=%v",
+			tier2Req.OpenRemoteRangeURL != nil, tier2Req.DemuxWindowReader != nil)
 	}
-	rc, preRoll, err := tier2Req.DemuxWindowReader(context.Background(), 5000, 3000)
+	rawURL, cleanup, err := tier2Req.OpenRemoteRangeURL(context.Background())
 	if err != nil {
-		t.Fatalf("Tier 2 MKV DemuxWindowReader: %v", err)
+		t.Fatalf("OpenRemoteRangeURL(mkv): %v", err)
 	}
-	rawWin, err := io.ReadAll(rc)
-	_ = rc.Close()
+	resp, err := http.Get(rawURL)
 	if err != nil {
-		t.Fatalf("ReadAll MKV window: %v", err)
+		cleanup()
+		t.Fatalf("GET range proxy mkv: %v", err)
 	}
-	if preRoll != 1000 {
-		t.Fatalf("expected preRoll=1000ms for startMS=5000ms on 4000ms cue, got %d", preRoll)
+	rawWin, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	cleanup()
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("ReadAll MKV via range proxy: status=%d err=%v", resp.StatusCode, err)
 	}
 	if !bytes.HasPrefix(rawWin, []byte{0x1A, 0x45, 0xDF, 0xA3}) || !bytes.Contains(rawWin, []byte("A_TRUEHD")) {
 		t.Fatalf("expected valid Matroska stream containing A_TRUEHD, got %d bytes", len(rawWin))
 	}
 
-	// 2. Tier 3 Window Transcode with TrueHD + embedded PGS burn-in MUST ALSO attach raw Matroska DemuxWindowReader!
+	// 2. Tier 3 Window Transcode with TrueHD + embedded PGS burn-in attaches OpenRemoteRangeURL.
 	burnProfile := playback.EncodeProfileToken(playback.ProfileSpec{
 		Label:            "1080p-8m",
 		VideoCodec:       "h264",
@@ -835,76 +839,8 @@ func TestRawMKVDemuxAtEdgeSupportsTrueHDAndSubtitlesInTier2AndTier3(t *testing.T
 	}
 	calls = mockTC.snapshotCalls()
 	tier3Req := calls[len(calls)-1]
-	if tier3Req.DemuxWindowReader == nil || tier3Req.DemuxInputFormat != "matroska" {
-		t.Fatalf("Tier 3 MKV TrueHD+PGS expected DemuxInputFormat=matroska + reader, got fmt=%q reader=%v",
-			tier3Req.DemuxInputFormat, tier3Req.DemuxWindowReader != nil)
-	}
-}
-
-type failOnSecondReadAt struct {
-	r     storage.ReaderAtCloser
-	calls atomic.Int64
-	err   error
-}
-
-func (f *failOnSecondReadAt) ReadAt(p []byte, off int64) (int, error) {
-	if f.calls.Add(1) >= 2 {
-		return 0, f.err
-	}
-	return f.r.ReadAt(p, off)
-}
-
-func (f *failOnSecondReadAt) Close() error { return f.r.Close() }
-
-type failAudioBackend struct {
-	storage.Backend
-	failErr error
-}
-
-func (b *failAudioBackend) OpenReaderAt(ctx context.Context, relPath string) (storage.ReaderAtCloser, int64, error) {
-	ra, sz, err := b.Backend.OpenReaderAt(ctx, relPath)
-	if err != nil {
-		return nil, 0, err
-	}
-	return &failOnSecondReadAt{r: ra, err: b.failErr}, sz, nil
-}
-
-func TestStreamDemuxWindowPropagatesAudioReadErrors(t *testing.T) {
-	mp4Bytes, built := buildMultiGOPSyntheticAVMP4Fixture(2, 4, 2048, 256)
-	memStore, err := storage.NewMemoryBackendFromMap(map[string][]byte{"movies/fail.mp4": mp4Bytes})
-	if err != nil {
-		t.Fatalf("NewMemoryBackendFromMap: %v", err)
-	}
-	defer func() { _ = memStore.Close() }()
-
-	idx, err := cmaftest.UnmarshalBuiltIndex(built)
-	if err != nil {
-		t.Fatalf("UnmarshalBuiltIndex: %v", err)
-	}
-	svc, err := NewService(Config{Signer: newTestSigner(t)})
-	if err != nil {
-		t.Fatalf("NewService: %v", err)
-	}
-	cached := svc.buildCachedMediaIndex(idx, nil)
-
-	sentinel := errors.New("simulated storage read failure on audio")
-	failingBackend := &failAudioBackend{Backend: memStore, failErr: sentinel}
-	rc, _, err := svc.streamDemuxWindow(
-		context.Background(),
-		AssetMeta{AssetID: 703, RelPath: "movies/fail.mp4", Container: "mp4", FileSize: int64(len(mp4Bytes))},
-		failingBackend,
-		cached,
-		true,
-		0,
-		0,
-		4000,
-	)
-	if err != nil {
-		t.Fatalf("streamDemuxWindow setup: %v", err)
-	}
-	_, readErr := io.ReadAll(rc)
-	_ = rc.Close()
-	if !errors.Is(readErr, sentinel) {
-		t.Fatalf("expected streamDemuxWindow to propagate audio read error %v, got %v", sentinel, readErr)
+	if tier3Req.OpenRemoteRangeURL == nil || tier3Req.DemuxWindowReader != nil {
+		t.Fatalf("Tier 3 remote MKV TrueHD+PGS expected OpenRemoteRangeURL without DemuxWindowReader, got rangeURL=%v demux=%v",
+			tier3Req.OpenRemoteRangeURL != nil, tier3Req.DemuxWindowReader != nil)
 	}
 }

@@ -6,7 +6,7 @@ use std::time::Duration;
 use serde_json::value::RawValue;
 
 use goby_audio::{run_audio_cmaf, AudioSessionCache};
-use goby_cpu_jobs::{analyze_video, bif, detect_markers, extract_subs, imaging, probe};
+use goby_cpu_jobs::{analyze_video, bif, detect_markers, extract_subs, imaging, probe, remux};
 use goby_font_subset::{parse_subset_font_spec, run_subset_font};
 use goby_helper_wire::{
     ignore_sigpipe, parse_transcode_spec, run_worker_main, CancelState, DispatchPolicy,
@@ -19,7 +19,7 @@ fn execute_stateless_job(
     spec: Option<&RawValue>,
     input: Option<JobInput>,
     output: Option<&mut JobOutput>,
-    _arena_file: Option<File>,
+    arena_file: Option<File>,
     cancel: &Arc<CancelState>,
 ) -> (String, JobResult, Option<serde_json::Value>) {
     match kind {
@@ -205,6 +205,142 @@ fn execute_stateless_job(
             let (r, val) = run_subset_font(&spec, input, out_file, cancel);
             (jid, r, val)
         }
+        "build_index" => {
+            let spec = match remux::parse_build_index_spec(spec) {
+                Ok(s) => s,
+                Err(e) => {
+                    return (
+                        String::new(),
+                        JobResult::error(
+                            "invalid_request",
+                            false,
+                            format!("malformed build_index spec JSON: {}", e),
+                        ),
+                        None,
+                    );
+                }
+            };
+            let jid = spec.job_id.clone();
+            let (r, val) = remux::run_build_index(&spec, input, cancel);
+            (jid, r, val)
+        }
+        "remux_init" => {
+            let spec = match remux::parse_remux_init_spec(spec) {
+                Ok(s) => s,
+                Err(e) => {
+                    return (
+                        String::new(),
+                        JobResult::error(
+                            "invalid_request",
+                            false,
+                            format!("malformed remux_init spec JSON: {}", e),
+                        ),
+                        None,
+                    );
+                }
+            };
+            let Some(out_file) = output else {
+                return (
+                    spec.job_id,
+                    JobResult::error(
+                        "invalid_request",
+                        false,
+                        "remux_init job requires an attached 'out' fd or slab output",
+                    ),
+                    None,
+                );
+            };
+            let jid = spec.job_id.clone();
+            let (r, val) = remux::run_remux_init(&spec, input, out_file, cancel);
+            (jid, r, val)
+        }
+        "remux_segment" => {
+            let spec = match remux::parse_remux_segment_spec(spec) {
+                Ok(s) => s,
+                Err(e) => {
+                    return (
+                        String::new(),
+                        JobResult::error(
+                            "invalid_request",
+                            false,
+                            format!("malformed remux_segment spec JSON: {}", e),
+                        ),
+                        None,
+                    );
+                }
+            };
+            let jid = spec.job_id.clone();
+            let (r, val) = remux::run_remux_segment(&spec, input, output, arena_file, cancel);
+            (jid, r, val)
+        }
+        "remux_raw_audio" => {
+            let spec = match remux::parse_remux_raw_audio_spec(spec) {
+                Ok(s) => s,
+                Err(e) => {
+                    return (
+                        String::new(),
+                        JobResult::error(
+                            "invalid_request",
+                            false,
+                            format!("malformed remux_raw_audio spec JSON: {}", e),
+                        ),
+                        None,
+                    );
+                }
+            };
+            let jid = spec.job_id.clone();
+            let (r, val) = remux::run_remux_raw_audio(&spec, input, output, arena_file, cancel);
+            (jid, r, val)
+        }
+        "extract_text_subs" => {
+            let spec = match remux::parse_extract_text_subs_spec(spec) {
+                Ok(s) => s,
+                Err(e) => {
+                    return (
+                        String::new(),
+                        JobResult::error(
+                            "invalid_request",
+                            false,
+                            format!("malformed extract_text_subs spec JSON: {}", e),
+                        ),
+                        None,
+                    );
+                }
+            };
+            let Some(out_file) = output else {
+                return (
+                    spec.job_id,
+                    JobResult::error(
+                        "invalid_request",
+                        false,
+                        "extract_text_subs job requires an attached 'out' fd or slab output",
+                    ),
+                    None,
+                );
+            };
+            let jid = spec.job_id.clone();
+            let (r, val) = remux::run_extract_text_subs(&spec, input, out_file, cancel);
+            (jid, r, val)
+        }
+        "extract_pgs_window" => {
+            let spec = match remux::parse_extract_pgs_window_spec(spec) {
+                Ok(s) => s,
+                Err(e) => {
+                    return (
+                        String::new(),
+                        JobResult::error(
+                            "invalid_request",
+                            false,
+                            format!("malformed extract_pgs_window spec JSON: {}", e),
+                        ),
+                        None,
+                    );
+                }
+            };
+            let jid = spec.job_id.clone();
+            let (r, val) = remux::run_extract_pgs_window(&spec, input, output, arena_file, cancel);
+            (jid, r, val)
+        }
         other => (
             String::new(),
             JobResult::error(
@@ -320,6 +456,12 @@ fn main() -> ExitCode {
                     "detect_markers".to_string(),
                     "resize_image".to_string(),
                     "subset_font".to_string(),
+                    "build_index".to_string(),
+                    "remux_init".to_string(),
+                    "remux_segment".to_string(),
+                    "remux_raw_audio".to_string(),
+                    "extract_text_subs".to_string(),
+                    "extract_pgs_window".to_string(),
                 ],
                 max_concurrent_jobs: hello.max_concurrent_jobs.clamp(1, 16),
                 slab_bytes,

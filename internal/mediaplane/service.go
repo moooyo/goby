@@ -290,6 +290,10 @@ type Service struct {
 	blockCacheClosed    bool
 	blockCache          *BlockReadAheadCache
 	blockCachePtr       atomic.Pointer[BlockReadAheadCache]
+	rangeProxyMu        sync.Mutex
+	rangeProxyClosed    bool
+	rangeProxy          *loopbackRangeProxy
+	rangeProxyPtr       atomic.Pointer[loopbackRangeProxy]
 	mediaInFlight       *mediaMemoryBudget
 	imaging             *imageService
 	fonts               *fontService
@@ -424,20 +428,33 @@ func (s *Service) IOPressure() bool {
 	return s.blockCachePtr.Load().IOPressure() || s.mediaInFlight.underPressure()
 }
 
-// Close stops background block prefetch workers and releases cached buffers
-// without initializing BlockReadAheadCache if it was never used.
+// Close stops background block prefetch workers, shuts down the loopback Range
+// proxy (if started), and releases cached buffers without initializing
+// BlockReadAheadCache if it was never used.
 func (s *Service) Close() error {
 	if s == nil {
 		return nil
 	}
+	s.rangeProxyMu.Lock()
+	s.rangeProxyClosed = true
+	rp := s.rangeProxy
+	s.rangeProxy = nil
+	s.rangeProxyPtr.Store(nil)
+	s.rangeProxyMu.Unlock()
+
+	var rpErr error
+	if rp != nil {
+		rpErr = rp.Close()
+	}
+
 	s.blockCacheMu.Lock()
 	s.blockCacheClosed = true
 	bc := s.blockCache
 	s.blockCacheMu.Unlock()
 	if bc == nil {
-		return nil
+		return rpErr
 	}
-	return bc.Close()
+	return errors.Join(rpErr, bc.Close())
 }
 
 func (s *Service) newMKVReaderAt(ctx context.Context, backend storage.Backend, asset AssetMeta) *BlockCachedReaderAt {

@@ -25,7 +25,9 @@ use std::sync::Arc;
 use goby_helper_wire::CancelState;
 
 use crate::box_writer::BoxWriter;
-pub use crate::codec::{Codec, TrackConfig, VideoColorInfo};
+pub use crate::codec::{
+    build_init_segment, build_init_segment_with_fallback, Codec, TrackConfig, VideoColorInfo,
+};
 use crate::codec::{normalize_sample_into, write_init_segment, PreparedCodecBox};
 
 pub const HEADER_SIZE: usize = 32;
@@ -952,6 +954,398 @@ impl CmafFileOutput {
 
     pub fn write_failed(&self) -> bool {
         self.write_failed
+    }
+}
+
+/// Default soft per-fragment byte target (8 MiB) matching Go `cmaf.DefaultFragmentBudget`.
+pub const DEFAULT_STANDALONE_FRAGMENT_TARGET_BYTES: usize = 8 * 1024 * 1024;
+/// Hard per-box cap (32 MiB) matching browser CMAF framer limits.
+pub const MAX_STANDALONE_BOX_BYTES: usize = 32 * 1024 * 1024;
+
+/// Summary of a completed standalone Tier-1 CMAF media segment write.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StandaloneSegmentStats {
+    pub bytes_written: u64,
+    pub fragment_count: u32,
+    pub sample_count: u32,
+    pub base_decode_time: u64,
+    pub duration_ticks: u64,
+    pub next_sequence_number: u32,
+}
+
+/// Pure-Rust standalone single-track CMAF media segment (`styp` + `moof` + `mdat`)
+/// writer for Tier-1 remux jobs. Writes directly into an `ArenaFile` or `JobOutput`
+/// via vectored I/O with zero `mediaframe.v1` framing overhead and bounded
+/// fragment splitting.
+pub struct StandaloneSegmentWriter {
+    track: TrackState,
+    box_buf: Vec<u8>,
+    next_seq: u32,
+    include_styp: bool,
+    styp_written: bool,
+    target_fragment_bytes: usize,
+    max_box_bytes: usize,
+    neg_ts_locked: bool,
+    first_base_dts: Option<u64>,
+    stats: StandaloneSegmentStats,
+}
+
+impl StandaloneSegmentWriter {
+    pub fn new(mut cfg: TrackConfig, sequence_number: u32, include_styp: bool) -> Result<Self, String> {
+        if cfg.timescale == 0 {
+            return Err("CMAF track timescale must be > 0".to_string());
+        }
+        if cfg.track_id == 0 {
+            cfg.track_id = 1;
+        }
+        let seq = sequence_number.max(1);
+        Ok(Self {
+            track: TrackState::new(cfg),
+            box_buf: Vec::with_capacity(8 * 1024),
+            next_seq: seq,
+            include_styp,
+            styp_written: false,
+            target_fragment_bytes: DEFAULT_STANDALONE_FRAGMENT_TARGET_BYTES,
+            max_box_bytes: MAX_STANDALONE_BOX_BYTES,
+            neg_ts_locked: false,
+            first_base_dts: None,
+            stats: StandaloneSegmentStats {
+                next_sequence_number: seq,
+                ..StandaloneSegmentStats::default()
+            },
+        })
+    }
+
+    pub fn set_fragment_budget(&mut self, target_bytes: usize, max_box_bytes: usize) {
+        if max_box_bytes > 0 {
+            self.max_box_bytes = max_box_bytes;
+        }
+        if target_bytes > 0 {
+            self.target_fragment_bytes = target_bytes.min(self.max_box_bytes);
+        }
+    }
+
+    pub fn has_samples(&self) -> bool {
+        !self.track.samples.is_empty()
+    }
+
+    /// Pushes one encoded sample into the current fragment buffer, flushing a
+    /// bounded `moof`+`mdat` fragment into `out` first if appending this sample
+    /// would exceed `target_fragment_bytes`.
+    pub fn push_sample<W: Write>(
+        &mut self,
+        sample: SampleInput<'_>,
+        out: &mut W,
+    ) -> io::Result<()> {
+        if self.track.prepared.is_none() && !sample.data.is_empty() {
+            if let Some(prep) = PreparedCodecBox::from_raw(&self.track.cfg, sample.data) {
+                self.track.prepared = Some(prep);
+            }
+        }
+
+        // Flush existing buffered samples before appending if adding this sample
+        // would push mdat beyond the fragment byte budget.
+        let est_incoming = sample.data.len().saturating_add(16);
+        if !self.track.samples.is_empty()
+            && self.track.mdat_buf.len().saturating_add(est_incoming) > self.target_fragment_bytes
+        {
+            let next_dts = if sample.dts != NOPTS {
+                Some(sample.dts)
+            } else if sample.pts != NOPTS {
+                Some(sample.pts)
+            } else {
+                None
+            };
+            self.flush_buffered(out, next_dts)?;
+        }
+
+        let src_nal_len = self
+            .track
+            .prepared
+            .as_ref()
+            .map(|p| p.src_nal_len_size)
+            .unwrap_or(0);
+        let written = normalize_sample_into(
+            self.track.cfg.codec,
+            src_nal_len,
+            sample.data,
+            &mut self.track.mdat_buf,
+        );
+        if written == 0 {
+            return Ok(());
+        }
+        if 8usize.saturating_add(written) > self.max_box_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "CMAF sample ({} bytes) exceeds max box cap ({})",
+                    written, self.max_box_bytes
+                ),
+            ));
+        }
+        let size = u32::try_from(written).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "CMAF sample size exceeds u32")
+        })?;
+
+        let (mut dts, mut pts) = match (sample.dts != NOPTS, sample.pts != NOPTS) {
+            (true, true) => (sample.dts, sample.pts),
+            (true, false) => (sample.dts, sample.dts),
+            (false, true) => (sample.pts, sample.pts),
+            (false, false) => {
+                let synth = match self.track.last_dts {
+                    Some(prev) => {
+                        prev.saturating_add(self.track.effective_default_duration() as i64)
+                    }
+                    None => 0,
+                };
+                (synth, synth)
+            }
+        };
+
+        if self.neg_ts_locked {
+            if self.track.neg_ts_shift > 0 {
+                dts = dts.saturating_add(self.track.neg_ts_shift);
+                pts = pts.saturating_add(self.track.neg_ts_shift);
+            }
+            if dts < 0 {
+                let bump = -dts;
+                dts = 0;
+                pts = pts.saturating_add(bump);
+            }
+        }
+
+        if let Some(prev_dts) = self.track.last_dts {
+            if dts <= prev_dts {
+                dts = prev_dts.saturating_add(1);
+            }
+        }
+        self.track.last_dts = Some(dts);
+
+        if let Some(prev) = self.track.samples.last_mut() {
+            let delta = dts.saturating_sub(prev.dts);
+            if delta > 0 && delta <= u32::MAX as i64 {
+                prev.duration = delta as u32;
+                self.track.last_duration = delta as u32;
+            }
+        }
+
+        let cts_offset = pts
+            .saturating_sub(dts)
+            .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+        if sample.duration > 0 {
+            self.track.last_duration = sample.duration;
+        }
+        let is_sync = if self.track.cfg.codec.is_video() {
+            sample.is_keyframe
+        } else {
+            true
+        };
+
+        self.track.samples.push(BufferedSample {
+            dts,
+            duration: sample.duration,
+            size,
+            cts_offset,
+            is_sync,
+        });
+        Ok(())
+    }
+
+    fn flush_buffered<W: Write>(&mut self, out: &mut W, next_dts: Option<i64>) -> io::Result<()> {
+        if self.track.samples.is_empty() {
+            return Ok(());
+        }
+
+        if !self.neg_ts_locked {
+            self.neg_ts_locked = true;
+            if let Some(min_dts) = self.track.samples.iter().map(|s| s.dts).min() {
+                if min_dts < 0 {
+                    let shift = min_dts.saturating_neg();
+                    self.track.neg_ts_shift = shift;
+                    for s in &mut self.track.samples {
+                        s.dts = s.dts.saturating_add(shift);
+                    }
+                    if let Some(ref mut ld) = self.track.last_dts {
+                        *ld = ld.saturating_add(shift);
+                    }
+                }
+            }
+        }
+
+        let fallback_dur = self.track.effective_default_duration();
+        let shifted_next = next_dts.map(|nd| nd.saturating_add(self.track.neg_ts_shift));
+        if let Some(last) = self.track.samples.last_mut() {
+            if let Some(nd) = shifted_next {
+                let delta = nd.saturating_sub(last.dts);
+                if delta > 0 && delta <= u32::MAX as i64 {
+                    last.duration = delta as u32;
+                }
+            }
+            if last.duration == 0 {
+                last.duration = fallback_dur;
+            }
+            self.track.last_duration = last.duration;
+        }
+
+        let seq = self.next_seq.max(1);
+        self.next_seq = seq.saturating_add(1);
+
+        let mdat_box_size =
+            u32::try_from(8usize.checked_add(self.track.mdat_buf.len()).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "CMAF mdat box size overflow")
+            })?)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "CMAF mdat exceeds 4 GiB"))?;
+        if (mdat_box_size as usize) > self.max_box_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "CMAF mdat box ({} bytes) exceeds max box cap ({})",
+                    mdat_box_size, self.max_box_bytes
+                ),
+            ));
+        }
+
+        let is_video = self.track.cfg.codec.is_video();
+        let samples = &self.track.samples;
+        let base_dts = samples[0].dts.max(0) as u64;
+        if self.first_base_dts.is_none() {
+            self.first_base_dts = Some(base_dts);
+            self.stats.base_decode_time = base_dts;
+        }
+        let frag_dur_ticks: u64 = samples
+            .iter()
+            .fold(0u64, |acc, s| acc.saturating_add(s.duration as u64));
+
+        self.box_buf.clear();
+        {
+            let mut w = BoxWriter::new(&mut self.box_buf);
+            if self.include_styp && !self.styp_written {
+                let styp = w.begin_box(b"styp");
+                w.fourcc(b"msdh");
+                w.u32(0);
+                w.fourcc(b"msdh");
+                w.fourcc(b"msix");
+                w.fourcc(b"cmfc");
+                w.end_box(styp);
+                self.styp_written = true;
+            }
+
+            let moof_start = w.begin_box(b"moof");
+
+            let mfhd = w.begin_full_box(b"mfhd", 0, 0);
+            w.u32(seq);
+            w.end_box(mfhd);
+
+            let first_is_sync = samples[0].is_sync;
+            let has_later_sync = samples[1..].iter().any(|s| s.is_sync);
+            let has_cto = samples.iter().any(|s| s.cts_offset != 0);
+            let has_neg_cto = samples.iter().any(|s| s.cts_offset < 0);
+
+            let traf = w.begin_box(b"traf");
+
+            let tfhd = w.begin_full_box(
+                b"tfhd",
+                0,
+                TFHD_FLAG_DEFAULT_BASE_IS_MOOF | TFHD_FLAG_DEFAULT_SAMPLE_FLAGS_PRESENT,
+            );
+            w.u32(self.track.cfg.track_id);
+            w.u32(if is_video {
+                SAMPLE_FLAG_NON_SYNC
+            } else {
+                SAMPLE_FLAG_SYNC
+            });
+            w.end_box(tfhd);
+
+            let tfdt = w.begin_full_box(b"tfdt", 1, 0);
+            w.u64(base_dts);
+            w.end_box(tfdt);
+
+            let mut trun_flags = TRUN_FLAG_DATA_OFFSET_PRESENT
+                | TRUN_FLAG_SAMPLE_DURATION_PRESENT
+                | TRUN_FLAG_SAMPLE_SIZE_PRESENT;
+            let mut use_first_flags = false;
+            let mut use_per_sample_flags = false;
+            if is_video {
+                if has_later_sync {
+                    trun_flags |= TRUN_FLAG_SAMPLE_FLAGS_PRESENT;
+                    use_per_sample_flags = true;
+                } else if first_is_sync {
+                    trun_flags |= TRUN_FLAG_FIRST_SAMPLE_FLAGS_PRESENT;
+                    use_first_flags = true;
+                }
+            }
+            if has_cto {
+                trun_flags |= TRUN_FLAG_SAMPLE_CTO_PRESENT;
+            }
+            let trun_version = if has_neg_cto { 1u8 } else { 0u8 };
+
+            let trun = w.begin_full_box(b"trun", trun_version, trun_flags);
+            w.u32(samples.len() as u32);
+            let doff_pos = w.len();
+            w.i32(0);
+            if use_first_flags {
+                w.u32(SAMPLE_FLAG_SYNC);
+            }
+            for s in samples {
+                w.u32(s.duration);
+                w.u32(s.size);
+                if use_per_sample_flags {
+                    w.u32(if s.is_sync {
+                        SAMPLE_FLAG_SYNC
+                    } else {
+                        SAMPLE_FLAG_NON_SYNC
+                    });
+                }
+                if has_cto {
+                    if trun_version == 1 {
+                        w.i32(s.cts_offset);
+                    } else {
+                        w.u32(s.cts_offset as u32);
+                    }
+                }
+            }
+            w.end_box(trun);
+            w.end_box(traf);
+            w.end_box(moof_start);
+
+            let moof_size = w.len() - moof_start;
+            let data_off = i32::try_from(moof_size + 8).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "trun data_offset exceeds i32")
+            })?;
+            w.patch_i32_at(doff_pos, data_off);
+        }
+
+        let mut mdat_hdr = [0u8; 8];
+        mdat_hdr[0..4].copy_from_slice(&mdat_box_size.to_be_bytes());
+        mdat_hdr[4..8].copy_from_slice(b"mdat");
+
+        let chunks: [&[u8]; 3] = [&self.box_buf, &mdat_hdr, &self.track.mdat_buf];
+        write_all_vectored(out, &chunks)?;
+
+        let written_now = (self.box_buf.len() + 8 + self.track.mdat_buf.len()) as u64;
+        self.stats.bytes_written = self.stats.bytes_written.saturating_add(written_now);
+        self.stats.fragment_count = self.stats.fragment_count.saturating_add(1);
+        self.stats.sample_count = self
+            .stats
+            .sample_count
+            .saturating_add(self.track.samples.len() as u32);
+        self.stats.duration_ticks = self.stats.duration_ticks.saturating_add(frag_dur_ticks);
+        self.stats.next_sequence_number = self.next_seq;
+
+        self.track.samples.clear();
+        self.track.mdat_buf.clear();
+        Ok(())
+    }
+
+    /// Flushes any remaining buffered samples and returns cumulative segment stats.
+    pub fn finish<W: Write>(
+        &mut self,
+        out: &mut W,
+        next_dts: Option<i64>,
+    ) -> io::Result<StandaloneSegmentStats> {
+        self.flush_buffered(out, next_dts)?;
+        out.flush()?;
+        Ok(self.stats)
     }
 }
 
@@ -1906,5 +2300,100 @@ mod tests {
         assert_eq!(sample_count, 1, "trun must contain only the real IDR sample");
         let mdat = find_box(&frames[1].1, b"mdat").unwrap();
         assert_eq!(&mdat[8..], &[0, 0, 0, 6, 0x26, 0x01, 0xDE, 0xAD, 0xBE, 0xEF]);
+    }
+
+    #[test]
+    fn standalone_init_supports_ac3_eac3_flac_and_dolby_vision_dvh1() {
+        // Dolby Vision HEVC dvh1 + dvvC
+        let mut dv_track = TrackConfig::video(Codec::Hevc, 3840, 2160, 90_000);
+        dv_track.codec_config = sample_hevc_annexb_extradata();
+        dv_track.sample_entry_type = Some(*b"dvh1");
+        dv_track.dv_config_box_type = Some(*b"dvvC");
+        dv_track.dv_config = Some(vec![1, 0, 16, 0x35, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let dv_init = build_init_segment(&dv_track).expect("dv init");
+        let moov = find_box(&dv_init, b"moov").unwrap();
+        let stsd = find_child_box(
+            find_child_box(
+                find_child_box(find_child_box(moov, b"trak").unwrap(), b"mdia").unwrap(),
+                b"minf",
+            )
+            .unwrap(),
+            b"stbl",
+        )
+        .and_then(|s| find_child_box(s, b"stsd"))
+        .unwrap();
+        let dvh1 = find_box(&stsd[16..], b"dvh1").expect("dvh1");
+        assert!(find_box(&dvh1[86..], b"hvcC").is_some());
+        let dvvc = find_box(&dvh1[86..], b"dvvC").expect("dvvC");
+        assert_eq!(dvvc.len(), 8 + 24);
+
+        // AC-3 dac3
+        let mut ac3_track = TrackConfig::audio(Codec::Ac3, 48_000, 6);
+        ac3_track.codec_config = vec![0x0C, 0x11, 0x40];
+        let ac3_init = build_init_segment(&ac3_track).expect("ac3 init");
+        assert!(find_box(&ac3_init, b"moov").is_some());
+
+        // E-AC-3 dec3
+        let mut eac3_track = TrackConfig::audio(Codec::Eac3, 48_000, 6);
+        eac3_track.codec_config = vec![0x0F, 0x00, 0x20, 0x0E, 0x00];
+        let eac3_init = build_init_segment(&eac3_track).expect("eac3 init");
+        assert!(find_box(&eac3_init, b"moov").is_some());
+
+        // FLAC dfLa from raw 34-byte STREAMINFO (48kHz, 2ch, 16-bit)
+        let mut streaminfo = [0u8; 34];
+        let packed: u32 = (48_000u32 << 12) | (1u32 << 9) | (15u32 << 4);
+        streaminfo[10..14].copy_from_slice(&packed.to_be_bytes());
+        let mut flac_track = TrackConfig::audio(Codec::Flac, 0, 0);
+        flac_track.timescale = 48_000;
+        flac_track.codec_config = streaminfo.to_vec();
+        let flac_init = build_init_segment(&flac_track).expect("flac init");
+        let fmoov = find_box(&flac_init, b"moov").unwrap();
+        let fstsd = find_child_box(
+            find_child_box(
+                find_child_box(find_child_box(fmoov, b"trak").unwrap(), b"mdia").unwrap(),
+                b"minf",
+            )
+            .unwrap(),
+            b"stbl",
+        )
+        .and_then(|s| find_child_box(s, b"stsd"))
+        .unwrap();
+        let flac_entry = find_box(&fstsd[16..], b"fLaC").expect("fLaC");
+        let dfla = find_box(&flac_entry[36..], b"dfLa").expect("dfLa");
+        assert_eq!(dfla.len(), 8 + 4 + 4 + 34);
+    }
+
+    #[test]
+    fn standalone_segment_writer_emits_styp_and_bounded_fragments() {
+        let mut w = StandaloneSegmentWriter::new(make_h264_track(), 3, true).unwrap();
+        w.set_fragment_budget(40, 1024);
+        let mut out = Vec::new();
+        for i in 0..4u32 {
+            let mut pkt = vec![0, 0, 0, 20, if i == 0 { 0x65 } else { 0x41 }];
+            pkt.resize(24, i as u8);
+            w.push_sample(
+                SampleInput {
+                    dts: (i as i64) * 3750,
+                    pts: (i as i64) * 3750,
+                    duration: 3750,
+                    is_keyframe: i == 0,
+                    data: &pkt,
+                },
+                &mut out,
+            )
+            .unwrap();
+        }
+        let stats = w.finish(&mut out, Some(4 * 3750)).unwrap();
+        assert_eq!(stats.bytes_written as usize, out.len());
+        assert_eq!(stats.sample_count, 4);
+        assert!(stats.fragment_count >= 2, "expected bounded multi-fragment split");
+        assert_eq!(stats.next_sequence_number, 3 + stats.fragment_count);
+        assert!(find_box(&out, b"styp").is_some());
+        let moof = find_box(&out, b"moof").expect("moof");
+        assert_eq!(parse_mfhd_seq(moof), 3);
+        let traf = find_child_box(moof, b"traf").unwrap();
+        let trun = find_child_box(traf, b"trun").unwrap();
+        let data_off = i32::from_be_bytes([trun[16], trun[17], trun[18], trun[19]]) as usize;
+        assert_eq!(data_off, moof.len() + 8);
     }
 }

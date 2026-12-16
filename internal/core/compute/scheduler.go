@@ -118,6 +118,12 @@ type SegmentRequest struct {
 	// SCM_RIGHTS (InputMode: "fd") with zero symlink TOCTOU window.
 	OpenLocalFile func(ctx context.Context) (*os.File, error)
 
+	// OpenRemoteRangeURL optionally mints a single-use loopback HTTP Range URL
+	// backed by BlockReadAheadCache so local HelperPoolRunner hands remote
+	// MP4/MKV/exotic assets directly to Rust libavformat via InputModeRangeURL
+	// with zero Go fMP4 re-muxing and zero io.Pipe copies.
+	OpenRemoteRangeURL func(ctx context.Context) (url string, cleanup func(), err error)
+
 	// SegmentSchedule optionally provides exact natural-GOP [StartMS, EndMS)
 	// boundaries per segment index. When non-empty in ModeAudioCMAF, runners
 	// anchor to SegmentSchedule[startSeg].StartMS and align audio fragments to

@@ -460,7 +460,6 @@ func (s *Service) ServeHybridAudioSegment(
 	}
 
 	var (
-		cached      *cachedMediaIndex
 		schedule    []cmaf.SegmentSpec
 		startMS     int64
 		durMS       int64
@@ -476,7 +475,6 @@ func (s *Service) ServeHybridAudioSegment(
 		return idxErr
 	}
 	if idxCached != nil {
-		cached = idxCached
 		schedule = idxCached.segments
 		win := resolveMediaWindow(ctx, &claims, max(idxCached.index.DurationMS, asset.DurationMS))
 		sliced, firstIdx := sliceWindowSegments(schedule, win)
@@ -577,8 +575,8 @@ func (s *Service) ServeHybridAudioSegment(
 				Spec:            specPtr,
 				SegmentSchedule: schedule,
 			}
-			if !isLocalPOSIXBackend(backend) && cached != nil && isCMAFIndexableContainer(asset.Container, asset.RelPath) {
-				s.attachDemuxWindowReader(&req, cached, asset, backend, false, audioIdx, false)
+			if !isLocalPOSIXBackend(backend) {
+				s.attachRemoteRangeInput(&req, asset, backend)
 			}
 			return req, nil
 		},
@@ -704,11 +702,8 @@ func (s *Service) buildTranscodeVideoRequest(
 		DurationMS:    durMS,
 		Spec:          specPtr,
 	}
-	needsEmbeddedSub := specPtr != nil && specPtr.BurnSubtitleIdx >= 0 && !isExternalSubtitleIndex(asset, specPtr.BurnSubtitleIdx)
-	if backend != nil && !isLocalPOSIXBackend(backend) && isCMAFIndexableContainer(asset.Container, asset.RelPath) && (!needsEmbeddedSub || isMKVContainer(asset.Container, asset.RelPath)) {
-		if cached, idxErr := s.getOrLoadIndex(ctx, asset); idxErr == nil && cached.index.VideoTrack != nil && len(cached.segments) > 0 {
-			s.attachDemuxWindowReader(&req, cached, asset, backend, true, -1, needsEmbeddedSub)
-		}
+	if backend != nil && !isLocalPOSIXBackend(backend) {
+		s.attachRemoteRangeInput(&req, asset, backend)
 	}
 	return req
 }

@@ -9,3 +9,4 @@ serde.workspace = true
 serde_json.workspace = true
 goby-libav = { workspace = true, features = ["swscale"] }
 goby-helper-wire.workspace = true
+goby-mediaframe.workspace = true

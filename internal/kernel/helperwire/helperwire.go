@@ -63,9 +63,15 @@ const (
 	JobKindExtractSubs   = "extract_subs"
 	JobKindBuildBIF      = "build_bif"
 	JobKindAnalyzeVideo  = "analyze_video"
-	JobKindResizeImage   = "resize_image"
-	JobKindDetectMarkers = "detect_markers"
-	JobKindSubsetFont    = "subset_font"
+	JobKindResizeImage      = "resize_image"
+	JobKindDetectMarkers    = "detect_markers"
+	JobKindSubsetFont       = "subset_font"
+	JobKindBuildIndex       = "build_index"
+	JobKindRemuxInit        = "remux_init"
+	JobKindRemuxSegment     = "remux_segment"
+	JobKindRemuxRawAudio    = "remux_raw_audio"
+	JobKindExtractTextSubs  = "extract_text_subs"
+	JobKindExtractPGSWindow = "extract_pgs_window"
 )
 
 // File descriptor role constants carried in Message.FDs.

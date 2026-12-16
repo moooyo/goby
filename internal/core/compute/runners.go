@@ -354,6 +354,9 @@ func resolveHelperInput(req SegmentRequest, specInput string) (mode, url string,
 	if req.OpenLocalFile != nil {
 		return "fd", "", true
 	}
+	if req.OpenRemoteRangeURL != nil {
+		return InputModeRangeURL, "", true
+	}
 	if req.DemuxWindowReader != nil {
 		return InputModeDemuxStream, "", true
 	}
@@ -543,6 +546,16 @@ func openRunnerInput(
 		payload.InputMode = "fd"
 		payload.InputURL = ""
 		return f, func() { _ = f.Close() }, nil
+	}
+	if req.OpenRemoteRangeURL != nil {
+		rangeURL, cleanup, err := req.OpenRemoteRangeURL(ctx)
+		if err != nil {
+			return nil, nil, fmt.Errorf("compute: open remote range proxy: %w", err)
+		}
+		payload.InputMode = InputModeRangeURL
+		payload.InputURL = rangeURL
+		payload.InputFormat = ""
+		return nil, cleanup, nil
 	}
 	if req.DemuxWindowReader != nil {
 		demuxWinMS := durMS
