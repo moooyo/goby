@@ -643,7 +643,7 @@ func (p *Pool) hasSpareOrSpawningCapacity() bool {
 	if p.closed || !p.started {
 		return false
 	}
-	return p.countActiveHelpersLocked() < p.cfg.PoolSize
+	return p.countActiveHelpersLocked() < p.cfg.PoolSize || p.spawning > 0
 }
 
 // trySpawnDirectForCheckout synchronously spawns and claims a replacement
@@ -1273,16 +1273,19 @@ func (p *Pool) respawnOne() {
 
 func (p *Pool) addHelper(h *warmHelper, decSpawning bool) bool {
 	p.mu.Lock()
-	if decSpawning && p.spawning > 0 {
-		p.spawning--
-	}
 	if p.closed {
+		if decSpawning && p.spawning > 0 {
+			p.spawning--
+		}
 		p.mu.Unlock()
 		return false
 	}
 	// Count only non-draining helpers against PoolSize so shadow-spawned
 	// replacements can enter idleList while an old helper finishes draining.
 	if p.countActiveHelpersLocked() >= p.cfg.PoolSize {
+		if decSpawning && p.spawning > 0 {
+			p.spawning--
+		}
 		p.mu.Unlock()
 		return false
 	}
@@ -1303,6 +1306,17 @@ func (p *Pool) addHelper(h *warmHelper, decSpawning bool) bool {
 		added = true
 	}
 	p.idleMu.Unlock()
+
+	// Release p.spawning only AFTER handoffHelperLocked/pushIdleLocked finishes
+	// so waiters checking hasSpareOrSpawningCapacity cannot observe active ==
+	// PoolSize and spawning == 0 before h is actually handed off.
+	if decSpawning {
+		p.mu.Lock()
+		if p.spawning > 0 {
+			p.spawning--
+		}
+		p.mu.Unlock()
+	}
 
 	if !added {
 		h.shutdown(p.cfg.CancelTimeout)
