@@ -1051,10 +1051,7 @@ func copyUpsertPlayableSegmentsTx(ctx context.Context, tx pgx.Tx, segments []bul
 	if len(segments) == 0 {
 		return nil
 	}
-	if _, err := tx.Exec(ctx, `CREATE TEMP TABLE IF NOT EXISTS _goby_stage_segments (LIKE playable_segments) ON COMMIT DROP`); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(ctx, `TRUNCATE _goby_stage_segments`); err != nil {
+	if _, err := tx.Exec(ctx, `CREATE TEMP TABLE IF NOT EXISTS _goby_stage_segments (LIKE playable_segments) ON COMMIT DELETE ROWS`); err != nil {
 		return err
 	}
 	if _, err := tx.CopyFrom(ctx, pgx.Identifier{"_goby_stage_segments"}, playableSegmentCopyCols, pgx.CopyFromSlice(len(segments), func(i int) ([]any, error) {
@@ -1082,10 +1079,7 @@ func copyUpsertMediaStreamsTx(ctx context.Context, tx pgx.Tx, rows []bulkMediaSt
 	if len(rows) == 0 {
 		return nil
 	}
-	if _, err := tx.Exec(ctx, `CREATE TEMP TABLE IF NOT EXISTS _goby_stage_media_streams (LIKE media_streams) ON COMMIT DROP`); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(ctx, `TRUNCATE _goby_stage_media_streams`); err != nil {
+	if _, err := tx.Exec(ctx, `CREATE TEMP TABLE IF NOT EXISTS _goby_stage_media_streams (LIKE media_streams) ON COMMIT DELETE ROWS`); err != nil {
 		return err
 	}
 	if _, err := tx.CopyFrom(ctx, pgx.Identifier{"_goby_stage_media_streams"}, mediaStreamCopyCols, pgx.CopyFromSlice(len(rows), func(i int) ([]any, error) {
@@ -1117,10 +1111,7 @@ func copyUpsertContainerChaptersTx(ctx context.Context, tx pgx.Tx, rows []bulkCh
 			start_ms BIGINT NOT NULL,
 			end_ms   BIGINT NOT NULL,
 			title    TEXT NOT NULL
-		) ON COMMIT DROP`); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(ctx, `TRUNCATE _goby_stage_chapters`); err != nil {
+		) ON COMMIT DELETE ROWS`); err != nil {
 		return err
 	}
 	if _, err := tx.CopyFrom(ctx, pgx.Identifier{"_goby_stage_chapters"}, containerChapterCopyCols, pgx.CopyFromSlice(len(rows), func(i int) ([]any, error) {
