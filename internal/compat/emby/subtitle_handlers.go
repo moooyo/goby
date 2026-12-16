@@ -9,7 +9,6 @@ import (
 
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
-	"github.com/moooyo/goby/internal/kernel/idcodec"
 	"github.com/moooyo/goby/internal/kernel/subtitle"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
@@ -107,7 +106,7 @@ func (a *Adapter) mintSubtitleTicket(principal identity.Principal, itemID, asset
 		AssetID:       assetID,
 		PolicyVersion: principal.User.PolicyVersion,
 		AuthGen:       principal.User.AuthGen,
-		AllowedPrefix: fmt.Sprintf("/emby/videos/%s/%s/subtitles/%d/", idcodec.EncodeHex32(itemID), idcodec.EncodeHex32(assetID), streamIndex),
+		AllowedPrefix: fmt.Sprintf("/emby/videos/%s/%s/subtitles/%d/", EncodeHex32(itemID), EncodeHex32(assetID), streamIndex),
 	}, a.ticketTTL)
 	if err != nil {
 		return ""

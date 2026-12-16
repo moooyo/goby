@@ -192,27 +192,20 @@ func (r *PGRepository) ListAccessible(ctx context.Context, actor Actor, filter L
 	}
 
 	var (
-		total int
-		rows  pgx.Rows
-		err   error
+		rows pgx.Rows
+		err  error
 	)
 
 	switch {
 	case actor.IsAdmin && filter.Kind != "":
-		err = r.pool.QueryRow(ctx, `
-			SELECT COUNT(*) FROM collections c WHERE c.kind = $1`,
-			string(filter.Kind),
-		).Scan(&total)
-		if err != nil {
-			return nil, 0, mapPGError(err)
-		}
 		rows, err = r.pool.Query(ctx, `
 			SELECT
 				c.id, c.kind, COALESCE(c.owner_user_id, 0), c.visibility,
 				c.title, c.sort_title, c.overview, c.poster_blob_key,
 				c.created_at, c.updated_at,
 				(SELECT COUNT(*) FROM collection_entries ce WHERE ce.collection_id = c.id),
-				TRUE
+				TRUE,
+				COUNT(*) OVER()
 			FROM collections c
 			WHERE c.kind = $1
 			ORDER BY lower(c.sort_title) COLLATE "C" ASC, c.id ASC
@@ -221,17 +214,14 @@ func (r *PGRepository) ListAccessible(ctx context.Context, actor Actor, filter L
 		)
 
 	case actor.IsAdmin:
-		err = r.pool.QueryRow(ctx, `SELECT COUNT(*) FROM collections`).Scan(&total)
-		if err != nil {
-			return nil, 0, mapPGError(err)
-		}
 		rows, err = r.pool.Query(ctx, `
 			SELECT
 				c.id, c.kind, COALESCE(c.owner_user_id, 0), c.visibility,
 				c.title, c.sort_title, c.overview, c.poster_blob_key,
 				c.created_at, c.updated_at,
 				(SELECT COUNT(*) FROM collection_entries ce WHERE ce.collection_id = c.id),
-				TRUE
+				TRUE,
+				COUNT(*) OVER()
 			FROM collections c
 			ORDER BY lower(c.sort_title) COLLATE "C" ASC, c.id ASC
 			LIMIT $1 OFFSET $2`,
@@ -239,23 +229,6 @@ func (r *PGRepository) ListAccessible(ctx context.Context, actor Actor, filter L
 		)
 
 	case filter.Kind != "":
-		err = r.pool.QueryRow(ctx, `
-			SELECT COUNT(*)
-			FROM collections c
-			WHERE c.kind = $1
-				AND (
-					c.visibility = 'public'
-					OR c.owner_user_id = $2
-					OR EXISTS (
-						SELECT 1 FROM collection_shares cs
-						WHERE cs.collection_id = c.id AND cs.user_id = $2
-					)
-				)`,
-			string(filter.Kind), actor.UserID,
-		).Scan(&total)
-		if err != nil {
-			return nil, 0, mapPGError(err)
-		}
 		rows, err = r.pool.Query(ctx, `
 			SELECT
 				c.id, c.kind, COALESCE(c.owner_user_id, 0), c.visibility,
@@ -268,7 +241,8 @@ func (r *PGRepository) ListAccessible(ctx context.Context, actor Actor, filter L
 						SELECT cs.can_edit FROM collection_shares cs
 						WHERE cs.collection_id = c.id AND cs.user_id = $2
 					), FALSE)
-				)
+				),
+				COUNT(*) OVER()
 			FROM collections c
 			WHERE c.kind = $1
 				AND (
@@ -285,21 +259,6 @@ func (r *PGRepository) ListAccessible(ctx context.Context, actor Actor, filter L
 		)
 
 	default:
-		err = r.pool.QueryRow(ctx, `
-			SELECT COUNT(*)
-			FROM collections c
-			WHERE
-				c.visibility = 'public'
-				OR c.owner_user_id = $1
-				OR EXISTS (
-					SELECT 1 FROM collection_shares cs
-					WHERE cs.collection_id = c.id AND cs.user_id = $1
-				)`,
-			actor.UserID,
-		).Scan(&total)
-		if err != nil {
-			return nil, 0, mapPGError(err)
-		}
 		rows, err = r.pool.Query(ctx, `
 			SELECT
 				c.id, c.kind, COALESCE(c.owner_user_id, 0), c.visibility,
@@ -312,7 +271,8 @@ func (r *PGRepository) ListAccessible(ctx context.Context, actor Actor, filter L
 						SELECT cs.can_edit FROM collection_shares cs
 						WHERE cs.collection_id = c.id AND cs.user_id = $1
 					), FALSE)
-				)
+				),
+				COUNT(*) OVER()
 			FROM collections c
 			WHERE
 				c.visibility = 'public'
@@ -331,6 +291,7 @@ func (r *PGRepository) ListAccessible(ctx context.Context, actor Actor, filter L
 	}
 	defer rows.Close()
 
+	var total int
 	out := make([]Collection, 0)
 	for rows.Next() {
 		var (
@@ -339,12 +300,13 @@ func (r *PGRepository) ListAccessible(ctx context.Context, actor Actor, filter L
 			visRaw        string
 			itemCount     int64
 			canEditResult bool
+			totalCount    int64
 		)
 		if err := rows.Scan(
 			&c.ID, &kindRaw, &c.OwnerUserID, &visRaw,
 			&c.Title, &c.SortTitle, &c.Overview, &c.PosterBlobKey,
 			&c.CreatedAt, &c.UpdatedAt,
-			&itemCount, &canEditResult,
+			&itemCount, &canEditResult, &totalCount,
 		); err != nil {
 			return nil, 0, mapPGError(err)
 		}
@@ -352,12 +314,67 @@ func (r *PGRepository) ListAccessible(ctx context.Context, actor Actor, filter L
 		c.Visibility = Visibility(visRaw)
 		c.ItemCount = int(itemCount)
 		c.CanEdit = canEditResult
+		total = int(totalCount)
 		out = append(out, c)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, 0, mapPGError(err)
 	}
+
+	// When an empty page is requested past the end (Offset > 0) or with Limit == 0,
+	// COUNT(*) OVER() yields no rows; compute exact total on that rare path only.
+	if len(out) == 0 && (filter.Offset > 0 || filter.Limit == 0) {
+		total, err = r.countAccessible(ctx, actor, filter.Kind)
+		if err != nil {
+			return nil, 0, mapPGError(err)
+		}
+	}
 	return out, total, nil
+}
+
+func (r *PGRepository) countAccessible(ctx context.Context, actor Actor, kind Kind) (int, error) {
+	var (
+		total int
+		err   error
+	)
+	switch {
+	case actor.IsAdmin && kind != "":
+		err = r.pool.QueryRow(ctx, `
+			SELECT COUNT(*) FROM collections c WHERE c.kind = $1`,
+			string(kind),
+		).Scan(&total)
+	case actor.IsAdmin:
+		err = r.pool.QueryRow(ctx, `SELECT COUNT(*) FROM collections`).Scan(&total)
+	case kind != "":
+		err = r.pool.QueryRow(ctx, `
+			SELECT COUNT(*)
+			FROM collections c
+			WHERE c.kind = $1
+				AND (
+					c.visibility = 'public'
+					OR c.owner_user_id = $2
+					OR EXISTS (
+						SELECT 1 FROM collection_shares cs
+						WHERE cs.collection_id = c.id AND cs.user_id = $2
+					)
+				)`,
+			string(kind), actor.UserID,
+		).Scan(&total)
+	default:
+		err = r.pool.QueryRow(ctx, `
+			SELECT COUNT(*)
+			FROM collections c
+			WHERE
+				c.visibility = 'public'
+				OR c.owner_user_id = $1
+				OR EXISTS (
+					SELECT 1 FROM collection_shares cs
+					WHERE cs.collection_id = c.id AND cs.user_id = $1
+				)`,
+			actor.UserID,
+		).Scan(&total)
+	}
+	return total, err
 }
 
 func (r *PGRepository) Update(ctx context.Context, col Collection) (Collection, error) {
@@ -454,18 +471,15 @@ func (r *PGRepository) AddItems(ctx context.Context, collectionID int64, itemIDs
 
 	nowUTC := now.UTC()
 	nextPos := maxPos + 1
+	newItemIDs := make([]int64, 0, len(itemIDs))
+	newPositions := make([]int, 0, len(itemIDs))
 	for _, itemID := range itemIDs {
 		if _, dup := existing[itemID]; dup {
 			continue
 		}
 		existing[itemID] = struct{}{}
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO collection_entries (collection_id, item_id, position, added_at)
-			VALUES ($1, $2, $3, $4)`,
-			collectionID, itemID, nextPos, nowUTC,
-		); err != nil {
-			return CollectionDetail{}, mapPGError(err)
-		}
+		newItemIDs = append(newItemIDs, itemID)
+		newPositions = append(newPositions, nextPos)
 		entries = append(entries, Entry{
 			CollectionID: collectionID,
 			ItemID:       itemID,
@@ -473,6 +487,16 @@ func (r *PGRepository) AddItems(ctx context.Context, collectionID int64, itemIDs
 			AddedAt:      nowUTC,
 		})
 		nextPos++
+	}
+	if len(newItemIDs) > 0 {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO collection_entries (collection_id, item_id, position, added_at)
+			SELECT $1, u.item_id, u.pos, $4
+			FROM unnest($2::bigint[], $3::integer[]) AS u(item_id, pos)`,
+			collectionID, newItemIDs, newPositions, nowUTC,
+		); err != nil {
+			return CollectionDetail{}, mapPGError(err)
+		}
 	}
 
 	if _, err := tx.Exec(ctx, `UPDATE collections SET updated_at = $2 WHERE id = $1`, collectionID, nowUTC); err != nil {

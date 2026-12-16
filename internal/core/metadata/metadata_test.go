@@ -759,3 +759,134 @@ func TestListByLibraryPageAndStreamingMultiPageExport(t *testing.T) {
 		t.Fatalf("cursor pagination mismatch: pages=%d collected=%v want=%v", pages, collected, itemIDs)
 	}
 }
+
+func TestPGRepositorySkipsNoOpExternalIDAndEntityRewrites(t *testing.T) {
+	ctx := context.Background()
+	pool := pgtest.Open(t)
+	pgtest.SeedItem(t, pool, 880, 1, "movie", "Interstellar")
+	repo := NewPGRepository(pool)
+
+	baseDoc := metacodec.CanonicalMetadata{
+		Kind:        metacodec.KindMovie,
+		Title:       "Interstellar",
+		ReleaseYear: 2014,
+		ExternalIDs: map[string]string{
+			"tmdb": "157336",
+			"imdb": "tt0816692",
+		},
+		Entities: []metacodec.EntityRef{
+			{Kind: metacodec.EntityPerson, Name: "Christopher Nolan", Role: "director", SortOrder: 0},
+			{Kind: metacodec.EntityPerson, Name: "Matthew McConaughey", Role: "actor", Character: "Cooper", SortOrder: 1},
+		},
+	}
+
+	if _, err := repo.Save(ctx, 880, baseDoc, nil); err != nil {
+		t.Fatalf("initial Save: %v", err)
+	}
+
+	readTupleVersions := func() (extVer []string, entVer []string) {
+		t.Helper()
+		rows, err := pool.Query(ctx, `
+			SELECT provider || ':' || xmin::text || ':' || ctid::text
+			FROM catalog_item_external_ids
+			WHERE item_id = $1
+			ORDER BY provider ASC`, 880)
+		if err != nil {
+			t.Fatalf("query external_ids tuple versions: %v", err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var s string
+			if err := rows.Scan(&s); err != nil {
+				t.Fatalf("scan ext version: %v", err)
+			}
+			extVer = append(extVer, s)
+		}
+
+		eRows, err := pool.Query(ctx, `
+			SELECT entity_id::text || ':' || role || ':' || xmin::text || ':' || ctid::text
+			FROM item_entities
+			WHERE item_id = $1
+			ORDER BY sort_order ASC, entity_id ASC`, 880)
+		if err != nil {
+			t.Fatalf("query item_entities tuple versions: %v", err)
+		}
+		defer eRows.Close()
+		for eRows.Next() {
+			var s string
+			if err := eRows.Scan(&s); err != nil {
+				t.Fatalf("scan ent version: %v", err)
+			}
+			entVer = append(entVer, s)
+		}
+		return extVer, entVer
+	}
+
+	extBefore, entBefore := readTupleVersions()
+	if len(extBefore) != 2 || len(entBefore) != 2 {
+		t.Fatalf("unexpected initial rows: ext=%v ent=%v", extBefore, entBefore)
+	}
+
+	// 1. No-op Save (equivalent external IDs with different key casing & reordered entities)
+	// must NOT delete+reinsert catalog_item_external_ids or item_entities tuples.
+	noopDoc := baseDoc.Clone()
+	noopDoc.Overview = "Updated overview only"
+	noopDoc.ExternalIDs = map[string]string{
+		"TMDB": " 157336 ",
+		"IMDB": "tt0816692",
+	}
+	noopDoc.Entities = []metacodec.EntityRef{
+		{Kind: metacodec.EntityPerson, Name: "Matthew McConaughey", Role: "actor", Character: "Cooper", SortOrder: 1},
+		{Kind: metacodec.EntityPerson, Name: "Christopher Nolan", Role: "director", SortOrder: 0},
+	}
+	if _, err := repo.Save(ctx, 880, noopDoc, nil); err != nil {
+		t.Fatalf("no-op Save: %v", err)
+	}
+	extAfterSave, entAfterSave := readTupleVersions()
+	if !slices.Equal(extBefore, extAfterSave) {
+		t.Fatalf("no-op Save rewrote catalog_item_external_ids: before=%v after=%v", extBefore, extAfterSave)
+	}
+	if !slices.Equal(entBefore, entAfterSave) {
+		t.Fatalf("no-op Save rewrote item_entities: before=%v after=%v", entBefore, entAfterSave)
+	}
+
+	// 2. No-op Update must ALSO preserve tuple versions.
+	if _, err := repo.Update(ctx, 880, func(cur StoredMetadata, _ bool) (metacodec.CanonicalMetadata, []string, error) {
+		cur.Canonical.Tagline = "Mankind was born on Earth."
+		return cur.Canonical, cur.LockedFields, nil
+	}); err != nil {
+		t.Fatalf("no-op Update: %v", err)
+	}
+	extAfterUpdate, entAfterUpdate := readTupleVersions()
+	if !slices.Equal(extBefore, extAfterUpdate) {
+		t.Fatalf("no-op Update rewrote catalog_item_external_ids: before=%v after=%v", extBefore, extAfterUpdate)
+	}
+	if !slices.Equal(entBefore, entAfterUpdate) {
+		t.Fatalf("no-op Update rewrote item_entities: before=%v after=%v", entBefore, entAfterUpdate)
+	}
+
+	// 3. In-place mutation of existing.Canonical inside Update fn MUST be detected and persisted.
+	if _, err := repo.Update(ctx, 880, func(cur StoredMetadata, _ bool) (metacodec.CanonicalMetadata, []string, error) {
+		cur.Canonical.ExternalIDs["tvdb"] = "99999"
+		cur.Canonical.Entities[1].Character = "Joseph Cooper"
+		return cur.Canonical, cur.LockedFields, nil
+	}); err != nil {
+		t.Fatalf("mutating Update: %v", err)
+	}
+	reloaded, err := repo.Get(ctx, 880)
+	if err != nil {
+		t.Fatalf("Get after mutating Update: %v", err)
+	}
+	if reloaded.Canonical.ExternalIDs["tvdb"] != "99999" {
+		t.Fatalf("expected tvdb external ID to persist, got %+v", reloaded.Canonical.ExternalIDs)
+	}
+	foundChar := false
+	for _, e := range reloaded.Canonical.Entities {
+		if e.Name == "Matthew McConaughey" && e.Character == "Joseph Cooper" {
+			foundChar = true
+		}
+	}
+	if !foundChar {
+		t.Fatalf("expected updated entity character to persist, got %+v", reloaded.Canonical.Entities)
+	}
+}

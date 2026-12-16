@@ -20,17 +20,16 @@ import (
 	"github.com/moooyo/goby/internal/testutil"
 )
 
-// TestPG17TantivySearchAndFacetParity verifies Route B (node-local embedded Tantivy
-// over anonymous socketpair fd 3) end-to-end against real PostgreSQL 17:
+// TestPG17TantivySearchAndFacetParity verifies the in-process pure-Go search
+// engine end-to-end against real PostgreSQL 17:
 //   - CJK bigram & ASCII prefix/token search parity
 //   - Multi-facet LongTailFilter parity (genres, tags, years, codec, min_height, name_starts_with)
 //   - Static RBAC parity (AllowedLibraries, MaxParentalRating, BlockedTags)
 //   - Per-user sparse Watched / Unwatched / Favorite filtering with zero write amplification
 //   - All 4 sort fields (sort_title, added_at, premiere_date, community_rating) asc/desc + pagination
-//   - Debounced incremental TopicCatalogWakeup sync & soft-delete removal
+//   - Debounced incremental catalog delta sync & soft-delete removal
 func TestPG17TantivySearchAndFacetParity(t *testing.T) {
 	dbURL := testutil.RequirePG17TestURL(t)
-	searchBin := testutil.RequireTantivyBin(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
@@ -147,11 +146,9 @@ func TestPG17TantivySearchAndFacetParity(t *testing.T) {
 	pgSvc := catalog.NewService(pgRepo)
 	tantivySvc := catalog.NewService(pgRepo)
 
-	client := search.NewClient(search.Config{
-		BinPath: searchBin,
-	})
+	client := search.NewClient(search.Config{})
 	if err := client.Start(ctx); err != nil {
-		t.Fatalf("start goby-search: %v", err)
+		t.Fatalf("start search engine: %v", err)
 	}
 	defer func() { _ = client.Close(ctx) }()
 
@@ -495,9 +492,9 @@ func TestPG17TantivySearchAndFacetParity(t *testing.T) {
 		}
 	}
 
-	client2 := search.NewClient(search.Config{BinPath: searchBin})
+	client2 := search.NewClient(search.Config{})
 	if err := client2.Start(ctx); err != nil {
-		t.Fatalf("restart goby-search: %v", err)
+		t.Fatalf("restart search engine: %v", err)
 	}
 	defer func() { _ = client2.Close(ctx) }()
 
@@ -538,7 +535,6 @@ func TestPG17Tantivy10kLatencyComparison(t *testing.T) {
 		t.Skip("set GOBY_TANTIVY_BENCH=1 to run 10k-item PG17 vs Tantivy latency comparison")
 	}
 	dbURL := testutil.RequirePG17TestURL(t)
-	searchBin := testutil.RequireTantivyBin(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
@@ -597,11 +593,9 @@ func TestPG17Tantivy10kLatencyComparison(t *testing.T) {
 	pgSvc := catalog.NewService(pgRepo)
 	tantivySvc := catalog.NewService(pgRepo)
 
-	client := search.NewClient(search.Config{
-		BinPath: searchBin,
-	})
+	client := search.NewClient(search.Config{})
 	if err := client.Start(ctx); err != nil {
-		t.Fatalf("start goby-search: %v", err)
+		t.Fatalf("start search engine: %v", err)
 	}
 	defer func() { _ = client.Close(ctx) }()
 
@@ -669,7 +663,6 @@ func TestPG17Tantivy10kLatencyComparison(t *testing.T) {
 // DeleteLibrary), SplitVersion, entity renames, and NULLS LAST premiere_date parity.
 func TestPG17SearchOutboxHardDeletesAndLibraryOps(t *testing.T) {
 	dbURL := testutil.RequirePG17TestURL(t)
-	searchBin := testutil.RequireTantivyBin(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
@@ -740,11 +733,9 @@ func TestPG17SearchOutboxHardDeletesAndLibraryOps(t *testing.T) {
 	pgSvc := catalog.NewService(pgRepo)
 	tantivySvc := catalog.NewService(pgRepo)
 
-	client := search.NewClient(search.Config{
-		BinPath: searchBin,
-	})
+	client := search.NewClient(search.Config{})
 	if err := client.Start(ctx); err != nil {
-		t.Fatalf("start goby-search: %v", err)
+		t.Fatalf("start search engine: %v", err)
 	}
 	defer func() { _ = client.Close(ctx) }()
 

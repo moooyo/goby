@@ -391,6 +391,7 @@ export interface SplitVersionResult {
   moved_version_id: number;
   copied_playstates: number;
   library_id: number;
+  affected_user_ids?: number[];
 }
 
 export interface MediaDiagnosticsSummary {
@@ -475,16 +476,7 @@ export interface ReprobeLibraryResponse {
   kind: string;
 }
 
-export interface RescrapeItemResponse {
-  item_id: number;
-  library_id: number;
-  rel_path?: string;
-  job_id: number;
-  kind: string;
-  enqueued: boolean;
-}
-
-export interface ReimportSidecarsResponse {
+export interface ItemJobEnqueueResponse {
   item_id: number;
   library_id: number;
   rel_path?: string;
@@ -943,7 +935,7 @@ export interface AdminV1Operations {
       itemId: number;
     };
     responses: {
-      202: RescrapeItemResponse;
+      202: ItemJobEnqueueResponse;
       400: ErrorEnvelope;
       404: ErrorEnvelope;
       503: ErrorEnvelope;
@@ -957,7 +949,7 @@ export interface AdminV1Operations {
       itemId: number;
     };
     responses: {
-      202: ReimportSidecarsResponse;
+      202: ItemJobEnqueueResponse;
       400: ErrorEnvelope;
       404: ErrorEnvelope;
       503: ErrorEnvelope;

@@ -19,7 +19,6 @@ import (
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/playback"
-	"github.com/moooyo/goby/internal/kernel/idcodec"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
@@ -29,10 +28,10 @@ import (
 
 type stubIdentityRepo struct {
 	identity.Repository
-	users         map[int64]identity.User
-	sessions      map[string]identity.Session
-	getUserCalls  atomic.Int64
-	resolveCalls  atomic.Int64
+	users        map[int64]identity.User
+	sessions     map[string]identity.Session
+	getUserCalls atomic.Int64
+	resolveCalls atomic.Int64
 }
 
 func (r *stubIdentityRepo) GetUser(_ context.Context, userID int64) (identity.User, error) {
@@ -61,16 +60,16 @@ func (r *stubIdentityRepo) TouchSession(_ context.Context, _ int64, _ time.Time)
 
 type stubCatalogRepo struct {
 	catalog.UnimplementedRepository
-	libs            []catalog.LibraryView
-	items           map[int64]catalog.ItemSummary
-	details         map[int64]*catalog.ItemDetail
-	detailCalls     atomic.Int64
-	summaryCalls    atomic.Int64
-	longTailCalls   atomic.Int64
-	browseLibCalls  atomic.Int64
-	seenAllLibs     atomic.Bool
-	lastLongTail    catalog.LongTailFilter
-	mu              sync.Mutex
+	libs           []catalog.LibraryView
+	items          map[int64]catalog.ItemSummary
+	details        map[int64]*catalog.ItemDetail
+	detailCalls    atomic.Int64
+	summaryCalls   atomic.Int64
+	longTailCalls  atomic.Int64
+	browseLibCalls atomic.Int64
+	seenAllLibs    atomic.Bool
+	lastLongTail   catalog.LongTailFilter
+	mu             sync.Mutex
 }
 
 func (r *stubCatalogRepo) ListLibraries(_ context.Context) ([]catalog.LibraryView, error) {
@@ -276,10 +275,10 @@ func TestEmbyB4PreAuthTicketVerificationZeroCatalogCalls(t *testing.T) {
 	})
 	h := adapter.Handler()
 
-	itemAHex := idcodec.EncodeHex32(itemAID)
-	itemBHex := idcodec.EncodeHex32(itemBID)
-	assetAHex := idcodec.EncodeHex32(assetAID)
-	assetBHex := idcodec.EncodeHex32(assetBID)
+	itemAHex := EncodeHex32(itemAID)
+	itemBHex := EncodeHex32(itemBID)
+	assetAHex := EncodeHex32(assetAID)
+	assetBHex := EncodeHex32(assetBID)
 
 	// Mint a valid t1 ticket and tamper with its MAC byte.
 	validSubT1, _, err := mpSvc.MintAssetTicket(ticket.Claims{
@@ -497,9 +496,9 @@ func TestEmbyQueryLongTailAndMediaMetricsUnification(t *testing.T) {
 	httpStats := obs.NewHTTPMetrics()
 	h := obs.WrapObservability(adapter.Handler(), nil, httpStats, "/emby")
 
-	userHex := idcodec.EncodeHex32(userID)
-	libHex := idcodec.EncodeHex32(1)
-	itemHex := idcodec.EncodeHex32(itemID)
+	userHex := EncodeHex32(userID)
+	libHex := EncodeHex32(1)
+	itemHex := EncodeHex32(itemID)
 
 	// 1. Filtered library browse delegates directly to catalog.QueryLongTail (0 BrowseLibrary scans).
 	req := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/emby/Users/%s/Items?ParentId=%s&Genres=Action&Years=2025", userHex, libHex), nil)

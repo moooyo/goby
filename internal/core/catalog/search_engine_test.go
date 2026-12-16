@@ -286,13 +286,19 @@ func TestSearchSyncerEventDrivenWakeAndCoalescing(t *testing.T) {
 	sy.EnqueueDelta(CatalogDelta{LibraryID: 1, ItemIDs: []int64{10}})
 	sy.EnqueueDelta(CatalogDelta{LibraryID: 1, ItemIDs: []int64{11}})
 
-	waitForCondition(t, 2*time.Second, "event-driven coalesced sweep", func() bool {
+	waitForCondition(t, 2*time.Second, "event-driven coalesced direct upsert", func() bool {
 		eng.mu.Lock()
 		defer eng.mu.Unlock()
 		return slices.Contains(eng.upsertedIDs, int64(10)) && slices.Contains(eng.upsertedIDs, int64(11))
 	})
 	if elapsed := time.Since(start); elapsed >= 2*time.Second {
 		t.Fatalf("event-driven wake took %v; expected debounced wake far below 10s FlushInterval", elapsed)
+	}
+	store.mu.Lock()
+	sweeps := len(store.sweepSince)
+	store.mu.Unlock()
+	if sweeps != 0 {
+		t.Fatalf("explicit ItemIDs delta triggered %d search_updated_at sweeps, want 0 (direct FetchSearchDocsByItemIDs)", sweeps)
 	}
 }
 
@@ -501,7 +507,7 @@ func TestSearchSyncerTransientSweepErrorRetainsNeedsSweepAndResetsBackoff(t *tes
 		return eng.Ready() && sy.Status().SearchReady
 	})
 
-	// 1. Inject transient sweep error and enqueue delta -> background tick fails & retains needsSweep.
+	// 1. Inject transient sweep error and enqueue library-level delta -> background tick fails & retains needsSweep.
 	store.mu.Lock()
 	store.sweepErr = errors.New("transient pg timeout")
 	store.docsByID[2] = search.Document{ItemID: 2, LibraryID: 1, Kind: "movie", Title: "Beta"}
@@ -509,7 +515,7 @@ func TestSearchSyncerTransientSweepErrorRetainsNeedsSweepAndResetsBackoff(t *tes
 	store.pgNow = t0.Add(2 * time.Second)
 	store.mu.Unlock()
 
-	sy.EnqueueDelta(CatalogDelta{LibraryID: 1, ItemIDs: []int64{2}})
+	sy.EnqueueDelta(CatalogDelta{LibraryID: 1})
 	waitForCondition(t, 2*time.Second, "syncer records degraded error", func() bool {
 		return sy.Status().SearchDegraded
 	})
@@ -525,6 +531,31 @@ func TestSearchSyncerTransientSweepErrorRetainsNeedsSweepAndResetsBackoff(t *tes
 		eng.mu.Lock()
 		defer eng.mu.Unlock()
 		return slices.Contains(eng.upsertedIDs, int64(2))
+	})
+
+	// 3. Inject transient upsert error on direct ItemIDs delta -> requeues ItemIDs and recovers.
+	store.mu.Lock()
+	store.docsByID[3] = search.Document{ItemID: 3, LibraryID: 1, Kind: "movie", Title: "Gamma"}
+	store.mu.Unlock()
+	eng.mu.Lock()
+	eng.upsertErr = errors.New("transient engine error")
+	eng.mu.Unlock()
+
+	sy.EnqueueDelta(CatalogDelta{LibraryID: 1, ItemIDs: []int64{3}})
+	waitForCondition(t, 2*time.Second, "syncer records degraded error on direct upsert", func() bool {
+		return sy.Status().SearchDegraded
+	})
+
+	eng.mu.Lock()
+	eng.upsertErr = nil
+	eng.mu.Unlock()
+	waitForCondition(t, 2*time.Second, "syncer recovers direct ItemIDs upsert", func() bool {
+		if sy.Status().SearchDegraded {
+			return false
+		}
+		eng.mu.Lock()
+		defer eng.mu.Unlock()
+		return slices.Contains(eng.upsertedIDs, int64(3))
 	})
 }
 

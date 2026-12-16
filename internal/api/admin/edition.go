@@ -1,7 +1,6 @@
 package adminapi
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -24,10 +23,7 @@ func (h *Handler) handleEdition(_ http.ResponseWriter, r *http.Request, _ identi
 	if !ok || body.VersionID <= 0 || body.Revision == nil || body.Undo == (body.Key != nil) {
 		return catalog.EditionState{}, httpedge.BadRequest("specify a version, revision and either an edition key or undo")
 	}
-	graph, ok := h.identityGraph.(interface {
-		UpdateEdition(context.Context, int64, int64, int64, string, bool) (catalog.EditionState, error)
-	})
-	if !ok {
+	if h.identityGraph == nil {
 		return catalog.EditionState{}, httpedge.NewError(http.StatusServiceUnavailable, "unavailable", "edition changes unavailable")
 	}
 	audit.SetTarget(fmt.Sprintf("item:%d:version:%d:revision:%d:undo:%t", itemID, body.VersionID, *body.Revision, body.Undo))
@@ -35,7 +31,7 @@ func (h *Handler) handleEdition(_ http.ResponseWriter, r *http.Request, _ identi
 	if body.Key != nil {
 		key = *body.Key
 	}
-	result, err := graph.UpdateEdition(r.Context(), itemID, body.VersionID, *body.Revision, key, body.Undo)
+	result, err := h.identityGraph.UpdateEdition(r.Context(), itemID, body.VersionID, *body.Revision, key, body.Undo)
 	switch {
 	case errors.Is(err, catalog.ErrEditionConflict):
 		return catalog.EditionState{}, httpedge.Conflict("edition_conflict", "Version changed or no longer has an undo. Reload the item before editing.")

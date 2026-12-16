@@ -15,7 +15,6 @@ import (
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/core/playstate"
-	"github.com/moooyo/goby/internal/kernel/idcodec"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
 )
@@ -71,7 +70,7 @@ func (a *Adapter) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 
 	var requestedAssetID int64
 	if req.MediaSourceID != "" {
-		if parsed, err := idcodec.ParseFlexibleID(req.MediaSourceID); err == nil {
+		if parsed, err := ParseFlexibleID(req.MediaSourceID); err == nil {
 			requestedAssetID = parsed
 		}
 	}
@@ -155,7 +154,7 @@ func (a *Adapter) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, http.StatusOK, playbackInfoResponse{
 		MediaSources:  mediaSources,
-		PlaySessionID: idcodec.EncodeHex32(playbackID),
+		PlaySessionID: EncodeHex32(playbackID),
 	})
 }
 
@@ -171,7 +170,7 @@ func buildPlannedMediaSource(
 ) mediaSourceDto {
 	ms := mediaSourceDto{
 		Protocol:     "File",
-		ID:           idcodec.EncodeHex32(asset.ID),
+		ID:           EncodeHex32(asset.ID),
 		Path:         asset.RelPath,
 		Type:         "Default",
 		Container:    asset.Container,
@@ -221,8 +220,8 @@ func buildEmbyMediaStreams(
 	signSub func(itemID, assetID int64, streamIndex int32) string,
 ) []mediaStreamDto {
 	out := make([]mediaStreamDto, 0, len(streams))
-	itemHex := idcodec.EncodeHex32(itemID)
-	assetHex := idcodec.EncodeHex32(assetID)
+	itemHex := EncodeHex32(itemID)
+	assetHex := EncodeHex32(assetID)
 	for _, st := range streams {
 		dto := mediaStreamDto{
 			Codec:         st.Codec,
@@ -371,7 +370,7 @@ func (a *Adapter) handleDeleteActiveEncodings(w http.ResponseWriter, r *http.Req
 
 	targetSessionID := principal.SessionID
 	if rawPlaySessionID := strings.TrimSpace(queryParam(r.URL.Query(), "PlaySessionId")); rawPlaySessionID != "" {
-		if parsedID, err := idcodec.ParseFlexibleID(rawPlaySessionID); err == nil && parsedID > 0 {
+		if parsedID, err := ParseFlexibleID(rawPlaySessionID); err == nil && parsedID > 0 {
 			allowed := principal.User.IsAdmin() || parsedID == principal.SessionID
 			if !allowed && a.playstate != nil {
 				if stream, ok := a.playstate.GetPlaybackInstance(parsedID, a.now().UTC()); ok && stream.UserID == principal.User.ID {
@@ -559,7 +558,7 @@ func (a *Adapter) handleTrickplayBIF(w http.ResponseWriter, r *http.Request) {
 func (a *Adapter) deliveryAsset(ctx context.Context, access catalog.UserAccess, itemID int64, raw string, requiredID int64) (catalog.DeliveryAsset, error) {
 	want := requiredID
 	if want <= 0 && strings.TrimSpace(raw) != "" {
-		if id, err := idcodec.ParseFlexibleID(raw); err == nil {
+		if id, err := ParseFlexibleID(raw); err == nil {
 			want = id
 		}
 	}

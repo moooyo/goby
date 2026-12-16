@@ -210,11 +210,10 @@ func TestCompatAdapterOneWayBoundary(t *testing.T) {
 		modulePath + "/internal/core/identity":    true,
 		modulePath + "/internal/core/playback":    true,
 		modulePath + "/internal/core/playstate":   true,
-		modulePath + "/internal/mediaplane":       true,
-		modulePath + "/internal/kernel/httputil":  true,
-		modulePath + "/internal/kernel/idcodec":   true,
-		modulePath + "/internal/kernel/subtitle":  true,
-		modulePath + "/internal/kernel/ticket":    true,
+		modulePath + "/internal/mediaplane":      true,
+		modulePath + "/internal/kernel/httputil": true,
+		modulePath + "/internal/kernel/subtitle": true,
+		modulePath + "/internal/kernel/ticket":   true,
 	}
 
 	for _, pf := range loadProdGoFiles(t) {
@@ -371,7 +370,6 @@ func TestNoCLIFfmpegInProductionCode(t *testing.T) {
 		"internal/kernel/gpupool/pool.go":    true,
 		"internal/kernel/gpupool/hwprobe.go": true,
 		"internal/kernel/gpupool/warmup.go":  true,
-		"internal/platform/search/client.go": true, // resident Rust goby-search (Tantivy) subprocess
 		"internal/testutil/ffmpeg.go":        true, // test-only synthetic fixture helper (guarded by TestNoTestutilInProductionCode)
 	}
 	for _, pf := range loadProdGoFiles(t) {
@@ -800,5 +798,122 @@ func TestNoWorkstationPathsInDocs(t *testing.T) {
 	}
 	if scanned == 0 {
 		t.Fatal("expected to scan at least one markdown file")
+	}
+}
+
+// TestComposeEnvParityWithExample ensures every non-compose-only GOBY_* runtime
+// variable documented in deploy/oci/goby.env.example is explicitly passed
+// through in services.goby.environment inside deploy/oci/compose.yaml (with
+// ${VAR...} interpolation), and that every compose-only variable is referenced
+// in compose.yaml or one of the GPU override files.
+func TestComposeEnvParityWithExample(t *testing.T) {
+	root := repoRoot(t)
+	ociDir := filepath.Join(root, "deploy", "oci")
+
+	exampleBytes, err := os.ReadFile(filepath.Join(ociDir, "goby.env.example"))
+	if err != nil {
+		t.Fatalf("read deploy/oci/goby.env.example: %v", err)
+	}
+	composeBytes, err := os.ReadFile(filepath.Join(ociDir, "compose.yaml"))
+	if err != nil {
+		t.Fatalf("read deploy/oci/compose.yaml: %v", err)
+	}
+
+	// Variables consumed exclusively by Docker Compose interpolation (ports,
+	// bind mounts, Postgres credentials, or GPU override files) rather than as
+	// direct runtime keys in services.goby.environment.
+	composeOnly := map[string]bool{
+		"GOBY_MEDIA_DIR":          true,
+		"GOBY_PORT":               true,
+		"GOBY_POSTGRES_PASSWORD":  true,
+		"GOBY_RENDER_GID":         true,
+		"GOBY_LIBVA_DRIVER":       true,
+		"GOBY_INTEL_HW_BACKEND":   true,
+		"GOBY_INTEL_LIBVA_DRIVER": true,
+		"GOBY_NVIDIA_GPU_COUNT":   true,
+		"GOBY_NVIDIA_HW_DEVICE":   true,
+	}
+
+	// Collect all compose + GPU override texts so compose-only variables are also
+	// verified to be actively interpolated somewhere in deploy/oci/compose*.yaml.
+	var allComposeText strings.Builder
+	allComposeText.Write(composeBytes)
+	for _, override := range []string{
+		"compose.amd-gpu.override.yaml",
+		"compose.intel-gpu.override.yaml",
+		"compose.nvidia-gpu.override.yaml",
+	} {
+		data, rerr := os.ReadFile(filepath.Join(ociDir, override))
+		if rerr != nil {
+			t.Fatalf("read deploy/oci/%s: %v", override, rerr)
+		}
+		allComposeText.WriteByte('\n')
+		allComposeText.Write(data)
+	}
+	allCompose := allComposeText.String()
+
+	// Parse services.goby.environment entries from compose.yaml.
+	gobyEnv := make(map[string]string)
+	inGobyService := false
+	inGobyEnv := false
+	for _, rawLine := range strings.Split(string(composeBytes), "\n") {
+		trimmed := strings.TrimSpace(rawLine)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		indent := len(rawLine) - len(strings.TrimLeft(rawLine, " "))
+		if indent == 2 && strings.HasSuffix(trimmed, ":") {
+			inGobyService = (trimmed == "goby:")
+			inGobyEnv = false
+			continue
+		}
+		if !inGobyService {
+			continue
+		}
+		if indent == 4 && strings.HasSuffix(trimmed, ":") {
+			inGobyEnv = (trimmed == "environment:")
+			continue
+		}
+		if inGobyEnv && indent == 6 {
+			key, val, ok := strings.Cut(trimmed, ":")
+			if ok {
+				gobyEnv[strings.TrimSpace(key)] = strings.TrimSpace(val)
+			}
+		}
+	}
+	if len(gobyEnv) == 0 {
+		t.Fatal("failed to parse services.goby.environment from deploy/oci/compose.yaml")
+	}
+
+	envKeyRe := regexp.MustCompile(`^(GOBY_[A-Z0-9_]+)=`)
+	seenRuntime := 0
+	for lineNo, rawLine := range strings.Split(string(exampleBytes), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		m := envKeyRe.FindStringSubmatch(line)
+		if m == nil {
+			continue
+		}
+		key := m[1]
+		if composeOnly[key] {
+			if !strings.Contains(allCompose, "${"+key) {
+				t.Errorf("deploy/oci/goby.env.example:%d: compose-only var %s is not interpolated in deploy/oci/compose*.yaml", lineNo+1, key)
+			}
+			continue
+		}
+		seenRuntime++
+		val, ok := gobyEnv[key]
+		if !ok {
+			t.Errorf("deploy/oci/goby.env.example:%d: runtime var %s is missing from services.goby.environment in deploy/oci/compose.yaml", lineNo+1, key)
+			continue
+		}
+		if !strings.Contains(val, "${"+key) {
+			t.Errorf("deploy/oci/compose.yaml: services.goby.environment.%s = %q must pass through ${%s...} from .env", key, val, key)
+		}
+	}
+	if seenRuntime == 0 {
+		t.Fatal("expected at least one runtime GOBY_* variable in deploy/oci/goby.env.example")
 	}
 }

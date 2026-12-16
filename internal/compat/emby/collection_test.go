@@ -16,7 +16,6 @@ import (
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/collections"
 	"github.com/moooyo/goby/internal/core/identity"
-	"github.com/moooyo/goby/internal/kernel/idcodec"
 	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 )
 
@@ -137,10 +136,10 @@ func (e *embyColTestEnv) do(t *testing.T, method, path, token string, body any) 
 func TestEmbyCollectionsAndPlaylistsLifecycle(t *testing.T) {
 	env := setupEmbyCollectionTestEnv(t)
 
-	aliceHex := idcodec.EncodeHex32(env.aliceID)
-	bobHex := idcodec.EncodeHex32(env.bobID)
-	item1Hex := idcodec.EncodeHex32(1)
-	item2Hex := idcodec.EncodeHex32(2)
+	aliceHex := emby.EncodeHex32(env.aliceID)
+	bobHex := emby.EncodeHex32(env.bobID)
+	item1Hex := emby.EncodeHex32(1)
+	item2Hex := emby.EncodeHex32(2)
 
 	ctx := context.Background()
 	aliceActor := collections.Actor{UserID: env.aliceID}

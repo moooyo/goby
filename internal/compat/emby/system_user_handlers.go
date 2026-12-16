@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/core/identity"
-	"github.com/moooyo/goby/internal/kernel/idcodec"
 )
 
 type publicSystemInfoDto struct {
@@ -217,8 +216,8 @@ func (a *Adapter) handleAuthenticateByName(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, authenticationResultDto{
 		User: a.toEmbyUserDto(principal.User),
 		SessionInfo: sessionInfoDto{
-			ID:               idcodec.EncodeHex32(principal.SessionID),
-			UserID:           idcodec.EncodeHex32(principal.User.ID),
+			ID:               EncodeHex32(principal.SessionID),
+			UserID:           EncodeHex32(principal.User.ID),
 			UserName:         principal.User.Username,
 			Client:           clientName,
 			DeviceID:         deviceID,
@@ -234,7 +233,7 @@ func (a *Adapter) handleAuthenticateByName(w http.ResponseWriter, r *http.Reques
 func (a *Adapter) toEmbyUserDto(u identity.User) embyUserDto {
 	enabledFolders := make([]string, 0, len(u.AllowedLibraries))
 	for _, libID := range u.AllowedLibraries {
-		enabledFolders = append(enabledFolders, idcodec.EncodeHex32(libID))
+		enabledFolders = append(enabledFolders, EncodeHex32(libID))
 	}
 	audioLang, _ := u.UIPrefs["preferred_audio_lang"].(string)
 	audioLang = strings.TrimSpace(audioLang)
@@ -252,7 +251,7 @@ func (a *Adapter) toEmbyUserDto(u identity.User) embyUserDto {
 	return embyUserDto{
 		Name:                  u.Username,
 		ServerID:              a.serverID,
-		ID:                    idcodec.EncodeHex32(u.ID),
+		ID:                    EncodeHex32(u.ID),
 		HasPassword:           true,
 		HasConfiguredPassword: true,
 		Configuration: embyUserConfigDto{

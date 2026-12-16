@@ -17,6 +17,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/moooyo/goby/internal/compat/emby"
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/ingest"
@@ -24,7 +25,6 @@ import (
 	"github.com/moooyo/goby/internal/core/media"
 	"github.com/moooyo/goby/internal/core/metadata"
 	"github.com/moooyo/goby/internal/core/playstate"
-	"github.com/moooyo/goby/internal/kernel/idcodec"
 	"github.com/moooyo/goby/internal/kernel/metacodec"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/pg/pgtest"
@@ -355,8 +355,8 @@ func TestNodeAutoTMDBFallbackAndExternalSubtitleDeliveryE2E(t *testing.T) {
 	_ = authResp.Body.Close()
 
 	// Check Emby PlaybackInfo returns both external subtitles with standard DeliveryUrl.
-	itemHex := idcodec.EncodeHex32(101)
-	pbReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/emby/Items/"+itemHex+"/PlaybackInfo?UserId="+idcodec.EncodeHex32(user.ID),
+	itemHex := emby.EncodeHex32(101)
+	pbReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/emby/Items/"+itemHex+"/PlaybackInfo?UserId="+emby.EncodeHex32(user.ID),
 		bytes.NewBufferString(`{
 			"DeviceProfile": {
 				"Name": "Infuse",

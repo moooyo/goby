@@ -234,117 +234,16 @@ func RegisterAll(deps Deps) {
 		if payload.AssetID <= 0 || deps.AssetResolver == nil {
 			return nil
 		}
-
-		asset, backend, err := deps.AssetResolver.ResolveAsset(ctx, payload.AssetID)
-		if err != nil {
-			if errors.Is(err, media.ErrAssetNotFound) {
-				return nil
-			}
-			return err
-		}
-		if payload.MediaRevision > 0 && asset.MediaRevision < payload.MediaRevision {
-			if inv, ok := deps.AssetResolver.(interface{ InvalidateAsset(int64) }); ok {
-				inv.InvalidateAsset(payload.AssetID)
-				asset, backend, err = deps.AssetResolver.ResolveAsset(ctx, payload.AssetID)
-				if err != nil {
-					if errors.Is(err, media.ErrAssetNotFound) {
-						return nil
-					}
-					return err
-				}
-			}
-		}
-		if backend == nil {
-			return nil
-		}
-
-		// Phase 2 authoritative Rust media probe, followed immediately by inline
-		// embedded subtitle/font extraction and chapter/marker detection so all
-		// origin reads for this asset complete within a single disk wake-up window.
-		var (
-			probedChapters   []probe.ChapterFacts
-			alreadyProbed    bool
-			inlineSubIndices []int
-			inlineSubItemID  int64
-		)
-		if deps.Analyzer != nil && (asset.ProbeSource == probe.SourcePending || (asset.ProbeSource == "" && asset.Video == nil && len(asset.AudioTracks) == 0)) {
-			probeRes, probeErr := deps.Analyzer.EnsureAssetProbedEx(
-				ctx,
-				asset.AssetID,
-				asset.LibraryID,
-				asset.RelPath,
-				asset.MediaRevision,
-				backend,
-				media.DefaultRustProbeLimit,
-				false,
-			)
-			if probeErr != nil && deps.Logger != nil {
-				deps.Logger.Warn("background rust media probe failed",
-					"asset_id", asset.AssetID,
-					"rel_path", asset.RelPath,
-					"err", probeErr,
-				)
-			}
-			if probeRes.Updated {
-				alreadyProbed = true
-				probedChapters = probeRes.Facts.Chapters
-				inlineSubIndices = probeRes.EmbeddedSubIndices
-				inlineSubItemID = probeRes.PrimaryItemID
-				if probeRes.Facts.DurationMS > 0 {
-					asset.DurationMS = probeRes.Facts.DurationMS
-				}
-				if probeRes.PrimaryItemID > 0 && asset.ItemID <= 0 {
-					asset.ItemID = probeRes.PrimaryItemID
-				}
-			}
-		}
-
-		if len(inlineSubIndices) > 0 && deps.Subtitles != nil && deps.ExternalSubtitleStore != nil {
-			const maxSubtitleBytes = 8 << 20
-			subPayload := ingest.SubtitleExtractPayload{
-				LibraryID:             asset.LibraryID,
-				ItemID:                inlineSubItemID,
-				AssetID:               asset.AssetID,
-				RelPath:               asset.RelPath,
-				MediaRevision:         asset.MediaRevision,
-				EmbeddedStreamIndices: inlineSubIndices,
-			}
-			if embUpdated, embErr := deps.Subtitles.ExtractEmbeddedSubtitles(ctx, backend, subPayload, deps.ExternalSubtitleStore, maxSubtitleBytes); embErr != nil && deps.Logger != nil {
-				deps.Logger.Warn("inline embedded subtitle extraction failed",
-					"asset_id", asset.AssetID,
-					"rel_path", asset.RelPath,
-					"err", embErr,
-				)
-			} else if embUpdated {
-				InvalidateAssetAndItems(ctx, deps.AssetResolver, deps.Catalog, deps.Notifier, asset.AssetID, asset.LibraryID, inlineSubItemID, "subtitle_extract")
-			}
-		}
-
-		// Extract/promote container chapters and run fast background Intro/Credits
-		// detection for full-length videos (>= 3 minutes).
-		if deps.Analyzer != nil {
-			markersUpdated, mErr := deps.Analyzer.AnalyzeChaptersAndMarkers(
-				ctx,
-				asset.AssetID,
-				backend,
-				asset.RelPath,
-				asset.DurationMS,
-				probedChapters,
-				alreadyProbed,
-				deps.ExternalSubtitleStore,
-			)
-			if mErr != nil && deps.Logger != nil {
-				deps.Logger.Debug("background chapter/marker analysis skipped",
-					"asset_id", asset.AssetID,
-					"rel_path", asset.RelPath,
-					"err", mErr,
-				)
-			}
-			if markersUpdated {
-				InvalidateAssetAndItems(ctx, deps.AssetResolver, deps.Catalog, deps.Notifier, asset.AssetID, asset.LibraryID, asset.ItemID, "probe_media")
-			}
-		}
-		return nil
+		probeDeps := deps
+		probeDeps.TargetResolver = nil
+		probeDeps.LocalIngestMarker = nil
+		return runAssetLocalIngest(ctx, probeDeps, ingest.AssetLocalIngestPayload{
+			LibraryID:     payload.LibraryID,
+			AssetID:       payload.AssetID,
+			RelPath:       payload.RelPath,
+			MediaRevision: payload.MediaRevision,
+			NeedsProbe:    true,
+		}, "probe_media")
 	})
 
 	deps.Runner.Register(jobs.KindMediaAnalysis, func(ctx context.Context, job jobs.Job) error {
@@ -545,6 +444,10 @@ func runOnlineScrapeWithDeps(ctx context.Context, deps Deps, payload ingest.Meta
 // local sidecar NFO/artwork import, and revision completion marking) for both
 // jobs.KindAssetLocalIngest and ingest.AssetLocalIngestSweeper.
 func RunAssetLocalIngest(ctx context.Context, deps Deps, payload ingest.AssetLocalIngestPayload) error {
+	return runAssetLocalIngest(ctx, deps, payload, "asset_local_ingest")
+}
+
+func runAssetLocalIngest(ctx context.Context, deps Deps, payload ingest.AssetLocalIngestPayload, defaultReason string) error {
 	const maxSubtitleBytes = 8 << 20
 	if payload.AssetID <= 0 && len(payload.SidecarItems) == 0 {
 		return nil
@@ -745,8 +648,11 @@ func RunAssetLocalIngest(ctx context.Context, deps Deps, payload ingest.AssetLoc
 		if itemID <= 0 {
 			itemID = resolveAssetItemID(ctx, assetID, deps.ExternalSubtitleStore, deps.AssetItemIDResolver)
 		}
-		reason := "asset_local_ingest"
-		if subChanged && !alreadyProbed && !markersChanged {
+		reason := defaultReason
+		if reason == "" {
+			reason = "asset_local_ingest"
+		}
+		if subChanged && !markersChanged && (!alreadyProbed || reason == "probe_media") {
 			reason = "subtitle_extract"
 		}
 		if deps.AssetResolver != nil {

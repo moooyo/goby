@@ -13,7 +13,8 @@ use goby_libav::{
 };
 
 use crate::bif::{
-    encode_bif_v0, normalize_bif_params, BifCollector, MAX_PACKETS_PER_SEEK,
+    clone_reopenable_input, collect_bif_from_decoder_with_reopen, collect_bif_targets,
+    encode_bif_v0_flat, normalize_bif_params, BifCollector, MAX_PACKETS_PER_SEEK,
 };
 use crate::detect_markers::{
     detect_markers_from_samples, sample_frame_luma, DetectionConfig, FrameLumaSample,
@@ -447,6 +448,12 @@ pub fn run_analyze_video(
         cfg.black_luma_threshold = spec.black_luma_threshold;
     }
 
+    let reopen = if want_bif {
+        clone_reopenable_input(&spec.input_url, &spec.input_format, in_source.as_ref())
+    } else {
+        None
+    };
+
     let mut dec = match KeyframeVideoDecoder::open(
         OpenInput::from_job_input(&spec.input_url, &spec.input_format, in_source),
         1,
@@ -507,22 +514,26 @@ pub fn run_analyze_video(
             return (res, None);
         }
 
-        // Segment B: (intro_end_ms, credits_start_ms) seek-stride -> BIF-only (skips interior GOPs!).
-        while !bif.is_full() && next_bif_target_ms < credits_start_ms {
-            match dec.seek_and_decode_next(next_bif_target_ms, true, cancel) {
-                Ok(true) => {
-                    let frame_ptr = dec.current_frame_mut();
-                    let vstream = dec.in_vstream();
-                    if let Err(res) = bif.push_decoded_frame(frame_ptr, vstream) {
-                        dec.unref_frame();
-                        return (res, None);
-                    }
-                    dec.unref_frame();
-                }
-                Ok(false) => break,
-                Err(res) => return (res, None),
-            }
+        // Segment B: (intro_end_ms, credits_start_ms) seek-stride -> BIF-only
+        // (skips interior GOPs and fans out across parallel worker threads when
+        // enough targets exist on a local seekable input).
+        let mut seg_b_targets = Vec::new();
+        let rem_frames = bif.remaining_frames();
+        while seg_b_targets.len() < rem_frames && next_bif_target_ms < credits_start_ms {
+            seg_b_targets.push(next_bif_target_ms);
             next_bif_target_ms = next_bif_target_ms.saturating_add(interval_ms);
+        }
+        if !seg_b_targets.is_empty() {
+            if let Err(res) = collect_bif_targets(
+                &mut dec,
+                reopen.as_ref(),
+                &seg_b_targets,
+                true,
+                &mut bif,
+                cancel,
+            ) {
+                return (res, None);
+            }
         }
 
         // Segment C: [credits_start_ms, duration_ms] sequential keyframes -> BOTH luma AND BIF.
@@ -591,9 +602,14 @@ pub fn run_analyze_video(
         }
     } else {
         if want_bif {
-            if let Err(res) =
-                crate::bif::collect_bif_from_decoder(&mut dec, interval_ms, max_frames, &mut bif, cancel)
-            {
+            if let Err(res) = collect_bif_from_decoder_with_reopen(
+                &mut dec,
+                reopen.as_ref(),
+                interval_ms,
+                max_frames,
+                &mut bif,
+                cancel,
+            ) {
                 return (res, None);
             }
         }
@@ -614,11 +630,13 @@ pub fn run_analyze_video(
         return (JobResult::canceled((bif.len() + samples.len()) as i64), None);
     }
 
-    let bif_frames = bif.into_frames();
-    let bif_count = bif_frames.len();
+    let bif_buf = bif.into_buffer();
+    let bif_count = bif_buf.len();
     if let Some(ref mut out) = out_file {
         if want_bif {
-            if let Err(e) = encode_bif_v0(out, interval_ms as u32, &bif_frames) {
+            if let Err(e) =
+                encode_bif_v0_flat(out, interval_ms as u32, bif_buf.data(), bif_buf.lengths())
+            {
                 if cancel.is_canceled_or_shutdown() {
                     return (JobResult::canceled(bif_count as i64), None);
                 }

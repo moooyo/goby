@@ -2,48 +2,13 @@ package emby
 
 import (
 	"context"
-	"encoding/binary"
-	"encoding/hex"
 	"errors"
 	"net/http"
 	"strings"
 
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/collections"
-	"github.com/moooyo/goby/internal/kernel/idcodec"
 )
-
-// embyCollectionMagicUpper distinguishes collection/playlist hex32 IDs from
-// catalog item and library hex32 IDs (which use v1MagicUpper = 0x676f627900010000)
-// so independent PostgreSQL IDENTITY sequences never collide in ParentId or ItemId.
-const embyCollectionMagicUpper uint64 = 0x676f627900010002
-
-func encodeEmbyCollectionID(id int64) string {
-	var raw [16]byte
-	binary.BigEndian.PutUint64(raw[0:8], embyCollectionMagicUpper)
-	binary.BigEndian.PutUint64(raw[8:16], uint64(id))
-	return hex.EncodeToString(raw[:])
-}
-
-func decodeEmbyCollectionID(s string) (int64, bool) {
-	cleaned := strings.ReplaceAll(strings.TrimSpace(s), "-", "")
-	if len(cleaned) != 32 {
-		return 0, false
-	}
-	raw, err := hex.DecodeString(cleaned)
-	if err != nil || len(raw) != 16 || binary.BigEndian.Uint64(raw[0:8]) != embyCollectionMagicUpper {
-		return 0, false
-	}
-	id := int64(binary.BigEndian.Uint64(raw[8:16]))
-	return id, id > 0
-}
-
-func parseEmbyCollectionID(raw string) (int64, error) {
-	if id, ok := decodeEmbyCollectionID(raw); ok {
-		return id, nil
-	}
-	return idcodec.ParseFlexibleID(strings.TrimSpace(raw))
-}
 
 type embyPlaylistItemDto struct {
 	baseItemDto

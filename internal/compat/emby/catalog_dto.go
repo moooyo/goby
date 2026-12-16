@@ -8,7 +8,6 @@ import (
 
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
-	"github.com/moooyo/goby/internal/kernel/idcodec"
 )
 
 // --- Emby Catalog DTOs ---
@@ -168,7 +167,7 @@ func (a *Adapter) toLibraryFolderDto(v catalog.LibraryView) baseItemDto {
 	return baseItemDto{
 		Name:           v.Name,
 		ServerID:       a.serverID,
-		ID:             idcodec.EncodeHex32(v.ID),
+		ID:             EncodeHex32(v.ID),
 		Type:           "CollectionFolder",
 		CollectionType: mapLibraryKindToCollectionType(v.Kind),
 		IsFolder:       true,
@@ -219,7 +218,7 @@ func (a *Adapter) toBaseItemDtoFromSummary(it *catalog.ItemSummary, fields reque
 		OriginalTitle:   it.OriginalTitle,
 		SortName:        it.SortTitle,
 		ServerID:        a.serverID,
-		ID:              idcodec.EncodeHex32(it.ID),
+		ID:              EncodeHex32(it.ID),
 		Type:            mapItemKindToEmbyType(it.Kind),
 		MediaType:       mapItemKindToMediaType(it.Kind),
 		IsFolder:        it.Kind.IsContainer(),
@@ -231,17 +230,17 @@ func (a *Adapter) toBaseItemDtoFromSummary(it *catalog.ItemSummary, fields reque
 		UserData:        toUserItemDataDto(it.ID, it.Kind.IsContainer(), it.UserState),
 	}
 	if it.ParentID > 0 {
-		dto.ParentID = idcodec.EncodeHex32(it.ParentID)
+		dto.ParentID = EncodeHex32(it.ParentID)
 	} else if it.LibraryID > 0 {
-		dto.ParentID = idcodec.EncodeHex32(it.LibraryID)
+		dto.ParentID = EncodeHex32(it.LibraryID)
 	}
 	if it.SeriesID > 0 {
-		dto.SeriesID = idcodec.EncodeHex32(it.SeriesID)
+		dto.SeriesID = EncodeHex32(it.SeriesID)
 	}
 	switch it.Kind {
 	case catalog.KindEpisode:
 		if it.ParentID > 0 {
-			dto.SeasonID = idcodec.EncodeHex32(it.ParentID)
+			dto.SeasonID = EncodeHex32(it.ParentID)
 		}
 		dto.IndexNumber = int32PtrIfPositive(it.ItemNum)
 		dto.ParentIndexNumber = int32PtrIfPositive(it.GroupNum)
@@ -315,7 +314,7 @@ func toUserItemDataDto(itemID int64, isContainer bool, st catalog.UserItemSummar
 		IsFavorite:            st.Favorite,
 		Played:                st.Watched,
 		LastPlayedDate:        formatUnixTimestamp(st.LastPlayedUnix),
-		Key:                   idcodec.EncodeHex32(itemID),
+		Key:                   EncodeHex32(itemID),
 	}
 	if isContainer {
 		unplayed := st.UnplayedCount
@@ -341,7 +340,7 @@ func buildStudioDtos(detail *catalog.ItemDetail) []nameIDDto {
 	}
 	for _, ent := range detail.Entities {
 		if strings.EqualFold(ent.Kind, "studio") || strings.EqualFold(ent.Kind, "network") {
-			add(ent.Name, idcodec.EncodeHex32(ent.EntityID))
+			add(ent.Name, EncodeHex32(ent.EntityID))
 		}
 	}
 	for _, name := range detail.Studios {
@@ -358,7 +357,7 @@ func buildPeopleDtos(entities []catalog.EntityCredit) []personDto {
 		}
 		p := personDto{
 			Name: ent.Name,
-			ID:   idcodec.EncodeHex32(ent.EntityID),
+			ID:   EncodeHex32(ent.EntityID),
 			Role: ent.CharacterName,
 			Type: firstNonEmpty(ent.Role, "Actor"),
 		}
@@ -379,7 +378,7 @@ func (a *Adapter) buildSummaryMediaSources(itemID int64, versions []catalog.Medi
 		for _, asset := range v.Assets {
 			out = append(out, mediaSourceDto{
 				Protocol:             "File",
-				ID:                   idcodec.EncodeHex32(asset.ID),
+				ID:                   EncodeHex32(asset.ID),
 				Path:                 asset.RelPath,
 				Type:                 "Default",
 				Container:            asset.Container,

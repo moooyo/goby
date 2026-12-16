@@ -23,6 +23,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/moooyo/goby/internal/compat/emby"
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/core/identity"
@@ -30,9 +31,8 @@ import (
 	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
-	"github.com/moooyo/goby/internal/kernel/hwspec"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
-	"github.com/moooyo/goby/internal/kernel/idcodec"
+	"github.com/moooyo/goby/internal/kernel/hwspec"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/platform/storage"
 	"github.com/moooyo/goby/internal/testutil"
@@ -124,14 +124,14 @@ func TestPG17TwoNodeE2EAndRealFFmpeg(t *testing.T) {
 
 	ticketSecret := strings.Repeat("t", 32)
 	cfgA := Config{
-		NodeID:             "pg-node-a",
-		ListenAddr:         "127.0.0.1:0",
-		EnableEmby:         true,
-		DatabaseURL:        dbURL,
-		TicketSecret:       ticketSecret,
-		MediaRoot:          mediaRoot,
-		BlobDir:            blobDir,
-		SegCacheMaxMB:      64,
+		NodeID:        "pg-node-a",
+		ListenAddr:    "127.0.0.1:0",
+		EnableEmby:    true,
+		DatabaseURL:   dbURL,
+		TicketSecret:  ticketSecret,
+		MediaRoot:     mediaRoot,
+		BlobDir:       blobDir,
+		SegCacheMaxMB: 64,
 	}
 	cfgB := cfgA
 	cfgB.NodeID = "pg-node-b"
@@ -256,7 +256,7 @@ func TestPG17TwoNodeE2EAndRealFFmpeg(t *testing.T) {
 
 	// 2. Real Emby PlaybackInfo + in-process stream (zero 302) + Progress -> Continue Watching!
 	embyToken := pgTestEmbyLogin(t, srvA.URL, "alice", "alice-pass-123")
-	embyHexID := idcodec.EncodeHex32(itemID)
+	embyHexID := emby.EncodeHex32(itemID)
 	info := pgTestPostEmby(t, srvA.URL+"/emby/Items/"+embyHexID+"/PlaybackInfo", embyToken, map[string]any{
 		"DeviceProfile": map[string]any{"DirectPlayProfiles": []map[string]string{{"Type": "Video", "Container": "mp4,mkv", "VideoCodec": "av1,h264", "AudioCodec": "aac"}}},
 	})
@@ -744,14 +744,14 @@ func TestPG17ScaleBenchmarks(t *testing.T) {
 
 	node, err := NewPGNode(ctx, Config{
 		SearchBin: os.Getenv("GOBY_SEARCH_BIN"), LogLevel: "warn",
-		NodeID:             "bench-node",
-		ListenAddr:         "127.0.0.1:0",
-		EnableEmby:         true,
-		DatabaseURL:        dbURL,
-		TicketSecret:       strings.Repeat("b", 32),
-		MediaRoot:          scanRoot,
-		BlobDir:            t.TempDir(),
-		SegCacheMaxMB:      256,
+		NodeID:        "bench-node",
+		ListenAddr:    "127.0.0.1:0",
+		EnableEmby:    true,
+		DatabaseURL:   dbURL,
+		TicketSecret:  strings.Repeat("b", 32),
+		MediaRoot:     scanRoot,
+		BlobDir:       t.TempDir(),
+		SegCacheMaxMB: 256,
 	})
 	if err != nil {
 		t.Fatalf("NewPGNode bench: %v", err)
@@ -905,7 +905,7 @@ func TestPG17ScaleBenchmarks(t *testing.T) {
 			t.Fatalf("seed session: %v", err)
 		}
 		tokens[i] = rawTok
-		hexUserIDs[i] = idcodec.EncodeHex32(uid)
+		hexUserIDs[i] = emby.EncodeHex32(uid)
 	}
 
 	srv := httptest.NewServer(node.Handler())
@@ -929,7 +929,7 @@ func TestPG17ScaleBenchmarks(t *testing.T) {
 		case 3:
 			path = "/emby/Users/" + hexUserIDs[uIdx] + "/Items/Latest?Limit=16"
 		default:
-			path = "/emby/Users/" + hexUserIDs[uIdx] + "/Items?ParentId=" + idcodec.EncodeHex32(movieLibID) + "&SortBy=SortName&Limit=24"
+			path = "/emby/Users/" + hexUserIDs[uIdx] + "/Items?ParentId=" + emby.EncodeHex32(movieLibID) + "&SortBy=SortName&Limit=24"
 		}
 		req, _ := http.NewRequest(http.MethodGet, srv.URL+path, nil)
 		req.Header.Set("X-Emby-Token", tokens[uIdx])
@@ -1017,7 +1017,7 @@ func TestPG17ScaleBenchmarks(t *testing.T) {
 	// Benchmark 4: 100-Concurrency Continuous Seek (Emby Progress Write-Through
 	// + Random CMAF Segment Jump, Zero 429!)
 	// -------------------------------------------------------------------------
-	playHexID := idcodec.EncodeHex32(playableItemID)
+	playHexID := emby.EncodeHex32(playableItemID)
 	playIDs := make([]string, 100)
 	for i := range playIDs {
 		info := pgTestPostEmby(t, srv.URL+"/emby/Items/"+playHexID+"/PlaybackInfo", tokens[i], map[string]any{"DeviceProfile": map[string]any{"DirectPlayProfiles": []map[string]string{{"Type": "Video", "Container": "mp4", "VideoCodec": "av1,h264", "AudioCodec": "aac"}}}})

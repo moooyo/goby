@@ -14,7 +14,6 @@ import (
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/playstate"
-	"github.com/moooyo/goby/internal/kernel/idcodec"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
@@ -180,9 +179,9 @@ func TestEmbyTrickplayBIFAndDirectDownloadRoutes(t *testing.T) {
 	})
 	h := adapter.Handler()
 
-	item101Hex := idcodec.EncodeHex32(101)
-	item102Hex := idcodec.EncodeHex32(102)
-	item201Hex := idcodec.EncodeHex32(201)
+	item101Hex := EncodeHex32(101)
+	item102Hex := EncodeHex32(102)
+	item201Hex := EncodeHex32(201)
 
 	// --- 1. Trickplay BIF routes ---
 	// 1a. Unauthenticated -> 401.
@@ -321,7 +320,7 @@ func TestEmbyPlayingStoppedReleasesTranscodeSession(t *testing.T) {
 	})
 
 	body, err := json.Marshal(map[string]any{
-		"ItemId":        idcodec.EncodeHex32(101),
+		"ItemId":        EncodeHex32(101),
 		"PositionTicks": int64(60_000) * TicksPerMillisecond,
 	})
 	if err != nil {
@@ -446,7 +445,7 @@ func TestEmbyTrickplayBIFRejectsStalePolicyVersionAndNilIdentity(t *testing.T) {
 		backend: memBackend,
 	}
 	mp, err := mediaplane.NewService(mediaplane.Config{
-		Signer: signer,
+		Signer:       signer,
 		Assets:       resolver,
 		CustomBlobs:  blobStore,
 		DerivedBlobs: blobStore,
@@ -464,7 +463,7 @@ func TestEmbyTrickplayBIFRejectsStalePolicyVersionAndNilIdentity(t *testing.T) {
 	})
 	t.Cleanup(func() { _ = adapter.Close() })
 
-	itemHex := idcodec.EncodeHex32(101)
+	itemHex := EncodeHex32(101)
 	path := "/emby/Videos/" + itemHex + "/Trickplay/320/0.bif"
 
 	// 1. Fresh ticket carrying current PolicyVersion succeeds (200).
@@ -511,4 +510,3 @@ func TestEmbyTrickplayBIFRejectsStalePolicyVersionAndNilIdentity(t *testing.T) {
 		t.Fatalf("nil identity trickplay status = %d, want 503 (body=%s)", rec.Code, rec.Body.String())
 	}
 }
-

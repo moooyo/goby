@@ -38,19 +38,14 @@ type SplitVersionRequest struct {
 	Title     string `json:"title,omitempty"`
 }
 
-// SplitVersionResult is returned by POST /admin/v1/items/{itemId}/split.
-type SplitVersionResult struct {
-	SourceItemID     int64 `json:"source_item_id"`
-	NewItemID        int64 `json:"new_item_id"`
-	MovedVersionID   int64 `json:"moved_version_id"`
-	CopiedPlaystates int   `json:"copied_playstates"`
-	LibraryID        int64 `json:"library_id"`
-}
+// SplitVersionResult reuses catalog.SplitResult directly.
+type SplitVersionResult = catalog.SplitResult
 
 // IdentityGraphAdmin is satisfied directly by *catalog.Service (and unit test fakes).
 type IdentityGraphAdmin interface {
 	MergeItems(ctx context.Context, targetItemID int64, sourceItemIDs []int64) (catalog.MergeResult, error)
 	SplitVersion(ctx context.Context, sourceItemID int64, versionID int64, title string) (catalog.SplitResult, error)
+	UpdateEdition(ctx context.Context, itemID, versionID, revision int64, key string, undo bool) (catalog.EditionState, error)
 }
 
 // WebhookIngestRequest accepts either Goby's native targeted ingest payload
@@ -136,13 +131,7 @@ func (h *Handler) handleSplitVersion(_ http.ResponseWriter, r *http.Request, _ i
 			return SplitVersionResult{}, httpedge.InternalError("failed to split item version")
 		}
 	}
-	return SplitVersionResult{
-		SourceItemID:     res.SourceItemID,
-		NewItemID:        res.NewItemID,
-		MovedVersionID:   res.MovedVersionID,
-		CopiedPlaystates: res.CopiedPlaystates,
-		LibraryID:        res.LibraryID,
-	}, nil
+	return res, nil
 }
 
 func (h *Handler) handleWebhookIngest(_ http.ResponseWriter, r *http.Request, _ identity.Principal, req WebhookIngestRequest, audit *httpedge.AuditScope) (WebhookIngestResponse, error) {
