@@ -258,10 +258,9 @@ func (r *testCatalogRepo) syncToPG(t testing.TB) {
 		genres = pg.NormalizeLowerTags(genres)
 		tags = pg.NormalizeLowerTags(tags)
 		artJ, _ := json.Marshal(art)
-		extJ, _ := json.Marshal(extIDs)
 		ratJ, _ := json.Marshal(ratings)
-		batch.Queue(`UPDATE catalog_items SET overview = $2, tagline = $3, studio_names = $4, genres = $5, tags = $6, external_ids = $7::jsonb, ratings = $8::jsonb, artwork = $9::jsonb WHERE id = $1`,
-			it.ID, overview, tagline, studios, genres, tags, string(extJ), string(ratJ), string(artJ))
+		batch.Queue(`UPDATE catalog_items SET overview = $2, tagline = $3, studio_names = $4, genres = $5, tags = $6, ratings = $7::jsonb, artwork = $8::jsonb WHERE id = $1`,
+			it.ID, overview, tagline, studios, genres, tags, string(ratJ), string(artJ))
 		for prov, ext := range extIDs {
 			batch.Queue(`INSERT INTO catalog_item_external_ids (item_id, provider, ext_id) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING`, it.ID, prov, ext)
 		}

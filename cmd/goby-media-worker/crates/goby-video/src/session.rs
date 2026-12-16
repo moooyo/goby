@@ -2,11 +2,11 @@ use std::fs::File;
 
 use goby_helper_wire::JobStartPayload;
 use goby_libav::{ffi, AvCodecCtx, AvFormatInput, FileIdentity};
-use goby_placebo::{OutputPoolKey, OutputPoolKind, RenderRequest};
+use goby_placebo::{OutputPoolKey, RenderRequest};
 use goby_sub_render::AssOverlayRenderer;
 
 use crate::hw_device::{HwDecodeOpaque, PersistentHwState};
-use crate::video::verify_placebo_codec_ctx_agreement;
+use crate::video::{verify_cached_session_backend, verify_placebo_codec_ctx_agreement};
 
 /// Warm direct `libplacebo` video rendering state preserved inside
 /// `CachedStreamSession` across consecutive seeks.
@@ -147,11 +147,9 @@ impl CachedStreamSession {
         let Some(ref placebo) = self.placebo else {
             return false;
         };
-        if OutputPoolKind::from_encode_backend(&key.encode_backend) != Some(placebo.output_key.kind)
+        if verify_cached_session_backend(&key.encode_backend, &placebo.output_key, self.venc_use_hw)
+            .is_err()
         {
-            return false;
-        }
-        if self.venc_use_hw != placebo.output_key.kind.is_hardware() {
             return false;
         }
         // When `venc_ctx` is `None`, the prior window drained a non-flushable

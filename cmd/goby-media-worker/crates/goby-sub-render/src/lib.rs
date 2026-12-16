@@ -6,12 +6,18 @@
     clippy::all
 )]
 
+pub mod yuv_blend;
+
 mod ffi {
     include!(concat!(env!("OUT_DIR"), "/ass_bindings.rs"));
 }
 
 use std::ffi::{c_int, CString};
 use std::ptr;
+
+pub use yuv_blend::{
+    blend_mono_rects, blend_rgba_rects, ChromaPlanes, RgbaBitmapRect, YuvFormat, YuvFramePlanes,
+};
 
 /// Reports whether `goby-sub-render` was built with `libass` support.
 pub fn has_libass() -> bool {
@@ -114,6 +120,35 @@ impl AssOverlayRenderer {
         Ok(Self { raw })
     }
 
+    fn collect_raw_rects(
+        &self,
+        raw_rects: *const ffi::goby_ass_glyph_rect,
+        count: c_int,
+    ) -> Vec<AssGlyphRect<'_>> {
+        if raw_rects.is_null() || count <= 0 {
+            return Vec::new();
+        }
+        let slice = unsafe { std::slice::from_raw_parts(raw_rects, count as usize) };
+        let mut out = Vec::with_capacity(slice.len());
+        for r in slice {
+            let len = (r.h.max(0) as usize).saturating_mul(r.stride.max(0) as usize);
+            if r.w <= 0 || r.h <= 0 || r.stride < r.w || r.bitmap.is_null() || len == 0 {
+                continue;
+            }
+            let bitmap = unsafe { std::slice::from_raw_parts(r.bitmap, len) };
+            out.push(AssGlyphRect {
+                dst_x: r.dst_x,
+                dst_y: r.dst_y,
+                w: r.w,
+                h: r.h,
+                stride: r.stride,
+                color_rgba: r.color_rgba,
+                bitmap,
+            });
+        }
+        out
+    }
+
     /// Rasterizes active ASS glyphs at `frame_ms` for canvas `(dst_w, dst_h)`.
     /// Callers can feed `RenderedGlyphs::Updated` directly into
     /// `goby_placebo::GpuMonoOverlayCache::sync_rects`.
@@ -142,27 +177,7 @@ impl AssOverlayRenderer {
             0 => Ok(RenderedGlyphs::Empty),
             1 => Ok(RenderedGlyphs::Unchanged),
             2 => {
-                if raw_rects.is_null() || count <= 0 {
-                    return Ok(RenderedGlyphs::Empty);
-                }
-                let slice = unsafe { std::slice::from_raw_parts(raw_rects, count as usize) };
-                let mut out = Vec::with_capacity(slice.len());
-                for r in slice {
-                    let len = (r.h.max(0) as usize).saturating_mul(r.stride.max(0) as usize);
-                    if r.w <= 0 || r.h <= 0 || r.stride < r.w || r.bitmap.is_null() || len == 0 {
-                        continue;
-                    }
-                    let bitmap = unsafe { std::slice::from_raw_parts(r.bitmap, len) };
-                    out.push(AssGlyphRect {
-                        dst_x: r.dst_x,
-                        dst_y: r.dst_y,
-                        w: r.w,
-                        h: r.h,
-                        stride: r.stride,
-                        color_rgba: r.color_rgba,
-                        bitmap,
-                    });
-                }
+                let out = self.collect_raw_rects(raw_rects, count);
                 if out.is_empty() {
                     Ok(RenderedGlyphs::Empty)
                 } else {
@@ -174,7 +189,8 @@ impl AssOverlayRenderer {
     }
 
     /// Alpha-blends active `libass` glyphs at `frame_ms` directly onto a
-    /// software `YUV420P`/`NV12`/`YUV420P10LE`/`P010LE` `AVFrame` on CPU.
+    /// software `YUV420P`/`NV12`/`YUV420P10LE`/`P010LE` `AVFrame` on CPU
+    /// using the shared safe Rust BT.709 YUV alpha-blender.
     ///
     /// # Safety
     /// `frame` must be a valid non-null software `AVFrame` allocated with buffers.
@@ -186,15 +202,38 @@ impl AssOverlayRenderer {
         if self.raw.is_null() || frame.is_null() {
             return Err("render_onto_cpu_frame called with null context or frame".to_string());
         }
-        let rc = ffi::goby_ass_render_cpu_frame(
+        let dst_w = (*frame).width;
+        let dst_h = (*frame).height;
+        if dst_w <= 0 || dst_h <= 0 {
+            return Err(format!(
+                "render_onto_cpu_frame called with invalid frame dimensions {}x{}",
+                dst_w, dst_h
+            ));
+        }
+
+        let mut raw_rects: *const ffi::goby_ass_glyph_rect = ptr::null();
+        let mut count: c_int = 0;
+        let rc = ffi::goby_ass_render_glyphs(
             self.raw,
             frame_ms,
-            frame.cast::<ffi::AVFrame>(),
+            dst_w as c_int,
+            dst_h as c_int,
+            &mut raw_rects,
+            &mut count,
         );
-        if rc != 0 {
-            return Err(format!("goby_ass_render_cpu_frame failed with status {}", rc));
+        match rc {
+            0 => Ok(()),
+            1 | 2 => {
+                let rects = self.collect_raw_rects(raw_rects, count);
+                if rects.is_empty() {
+                    return Ok(());
+                }
+                let mut planes = YuvFramePlanes::from_av_frame_mut(frame)?;
+                blend_mono_rects(&mut planes, &rects);
+                Ok(())
+            }
+            err => Err(format!("goby_ass_render_glyphs failed with status {}", err)),
         }
-        Ok(())
     }
 }
 

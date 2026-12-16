@@ -38,7 +38,7 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 		"goby_user_container_state_ins", "user_item_state_resume_v2_idx",
 		"v_version_playable_summary", "media_assets_version_idx",
 		"media_assets_version_active_idx", "media_assets_orphan_gc_idx",
-		"catalog_metadata", "jobs_claim_idx",
+		"catalog_metadata", "jobs_claim_idx", "playable_segments_version_part_idx",
 		"CREATE TRIGGER", "CREATE OR REPLACE FUNCTION", "CREATE FUNCTION",
 	} {
 		if strings.Contains(sql, forbidden) {
@@ -81,7 +81,7 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 		"CREATE INDEX IF NOT EXISTS catalog_items_lib_sort_active_idx",
 		"CREATE INDEX IF NOT EXISTS catalog_items_lib_kind_sort_active_idx",
 		"CREATE INDEX IF NOT EXISTS catalog_items_lib_added_all_active_idx",
-		"CREATE INDEX IF NOT EXISTS catalog_items_lib_premiere_year_idx",
+		"CREATE INDEX IF NOT EXISTS catalog_items_lib_premiere_year_idx\n    ON catalog_items (library_id, premiere_date DESC NULLS LAST, release_year DESC NULLS LAST, id DESC)\n    WHERE deleted_at IS NULL;",
 		"CREATE INDEX IF NOT EXISTS catalog_items_lib_rating_active_idx",
 		"CREATE INDEX IF NOT EXISTS catalog_items_leaf_active_idx",
 		"CREATE INDEX IF NOT EXISTS catalog_orderings_parent_rev_idx",
@@ -91,7 +91,6 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 		"primary_asset_id     BIGINT REFERENCES media_assets(id) ON DELETE SET NULL",
 		"sidecar_digest TEXT NOT NULL DEFAULT ''",
 		"CREATE INDEX IF NOT EXISTS playable_segments_asset_idx",
-		"CREATE INDEX IF NOT EXISTS playable_segments_version_part_idx",
 		"bitrate_bps    BIGINT NOT NULL DEFAULT 0 CHECK (bitrate_bps >= 0)",
 		"frame_rate     REAL NOT NULL DEFAULT 0 CHECK (frame_rate >= 0)",
 		"is_interlaced  BOOLEAN NOT NULL DEFAULT FALSE",
@@ -138,6 +137,13 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	}
 	if strings.Contains(sql, "canonical_key    TEXT UNIQUE") || strings.Contains(sql, "UNIQUE (library_id, canonical_key)") {
 		t.Error("catalog_items.canonical_key must use active-only partial unique index, not unconditional UNIQUE")
+	}
+	if ciStart := strings.Index(sql, "CREATE TABLE IF NOT EXISTS catalog_items ("); ciStart >= 0 {
+		if ciEnd := strings.Index(sql[ciStart:], ");"); ciEnd > 0 {
+			if strings.Contains(sql[ciStart:ciStart+ciEnd], "external_ids") {
+				t.Error("catalog_items must not duplicate external_ids JSONB; catalog_item_external_ids is the single source of truth")
+			}
+		}
 	}
 
 	nonIdempotentIdx := regexp.MustCompile(`CREATE\s+(?:UNIQUE\s+)?INDEX\s+[^I]`)

@@ -2,10 +2,8 @@ package catalog
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"sort"
 	"strings"
 	"time"
@@ -365,21 +363,28 @@ func (r *PGRepository) MergeItems(ctx context.Context, targetItemID int64, sourc
 		return MergeResult{}, nil, fmt.Errorf("catalog: repoint collection_entries: %w", err)
 	}
 
-	// 6. Union normalized external IDs onto target.
+	// 6. Union normalized external IDs onto target in one set-based statement
+	// (respecting target locked_fields if external_ids/all/* is locked).
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO catalog_item_external_ids (item_id, provider, ext_id)
-		SELECT DISTINCT ON (provider) $1, provider, ext_id
-		FROM catalog_item_external_ids
-		WHERE item_id = ANY($2::bigint[])
-		ORDER BY provider ASC, item_id ASC
+		SELECT DISTINCT ON (x.provider) $1, x.provider, x.ext_id
+		FROM catalog_item_external_ids x
+		WHERE x.item_id = ANY($2::bigint[])
+		  AND NOT EXISTS (
+			  SELECT 1
+			  FROM catalog_items t
+			  WHERE t.id = $1
+			    AND t.locked_fields && ARRAY['external_ids', 'all', '*']::text[]
+		  )
+		ORDER BY x.provider ASC, x.item_id ASC
 		ON CONFLICT (item_id, provider) DO NOTHING`,
 		targetItemID, dedupSources,
 	); err != nil {
 		return MergeResult{}, nil, fmt.Errorf("catalog: union external_ids: %w", err)
 	}
 
-	// 7. Merge catalog_metadata from sources into target (preserving target's non-empty
-	// fields & locked_fields, unioning genres/tags/studios, and syncing external_ids JSONB).
+	// 7. Merge catalog metadata columns from sources into target (preserving target's
+	// non-empty fields & locked_fields and unioning genres/tags/studios/artwork/ratings).
 	if err := mergeCatalogMetadataTx(ctx, tx, targetItemID, allIDs); err != nil {
 		return MergeResult{}, nil, err
 	}
@@ -546,13 +551,13 @@ func (r *PGRepository) SplitVersion(ctx context.Context, sourceItemID int64, ver
 			library_id, kind, canonical_key, title, sort_title,
 			original_title, release_year, premiere_date, parental_rating, community_rating,
 			overview, tagline, studio_names, genres, tags,
-			external_ids, ratings, artwork, extra, locked_fields, metadata_updated_at
+			ratings, artwork, extra, locked_fields, metadata_updated_at
 		)
 		SELECT
 			$1, $2, $3, $4, $5,
 			$6, $7, $8, $9, $10,
 			src.overview, src.tagline, src.studio_names, src.genres, src.tags,
-			src.external_ids, src.ratings, src.artwork, src.extra, src.locked_fields, now()
+			src.ratings, src.artwork, src.extra, src.locked_fields, now()
 		FROM catalog_items src
 		WHERE src.id = $11
 		RETURNING id`,
@@ -862,383 +867,4 @@ func (s *Service) FindItemsByExternalID(ctx context.Context, libraryID int64, pr
 		return nil, ErrUnsupportedIdentityGraph
 	}
 	return igRepo.FindItemsByExternalID(ctx, libraryID, provider, extID)
-}
-
-type rawUserState struct {
-	userID            int64
-	watched           bool
-	positionMS        int64
-	playCount         int32
-	favorite          bool
-	lastPlayedAt      *time.Time
-	positionUpdatedAt *time.Time
-	watchedUpdatedAt  *time.Time
-	favoriteUpdatedAt *time.Time
-}
-
-func maxTimePtr(a, b *time.Time) *time.Time {
-	switch {
-	case a == nil:
-		return b
-	case b == nil:
-		return a
-	case b.After(*a):
-		return b
-	default:
-		return a
-	}
-}
-
-func coalesceTimePtr(primary, fallback *time.Time) *time.Time {
-	if primary != nil {
-		return primary
-	}
-	return fallback
-}
-
-func mergeUserPlaystates(states []rawUserState) rawUserState {
-	if len(states) == 0 {
-		return rawUserState{}
-	}
-	var watched, favorite bool
-	var playCount int32
-	var posUpdatedAt, watUpdatedAt, favUpdatedAt *time.Time
-	latest := states[0]
-	for i, st := range states {
-		watched = watched || st.watched
-		favorite = favorite || st.favorite
-		playCount += st.playCount
-		posUpdatedAt = maxTimePtr(posUpdatedAt, coalesceTimePtr(st.positionUpdatedAt, st.lastPlayedAt))
-		watUpdatedAt = maxTimePtr(watUpdatedAt, st.watchedUpdatedAt)
-		favUpdatedAt = maxTimePtr(favUpdatedAt, st.favoriteUpdatedAt)
-		if i > 0 && isNewerPlaystate(st.lastPlayedAt, st.positionMS, latest.lastPlayedAt, latest.positionMS) {
-			latest = st
-		}
-	}
-	posMS := latest.positionMS
-	if watched {
-		posMS = 0
-	}
-	return rawUserState{
-		userID:            states[0].userID,
-		watched:           watched,
-		positionMS:        posMS,
-		playCount:         playCount,
-		favorite:          favorite,
-		lastPlayedAt:      latest.lastPlayedAt,
-		positionUpdatedAt: posUpdatedAt,
-		watchedUpdatedAt:  watUpdatedAt,
-		favoriteUpdatedAt: favUpdatedAt,
-	}
-}
-
-type rawCatalogMetadata struct {
-	itemID       int64
-	overview     string
-	tagline      string
-	studioNames  []string
-	genres       []string
-	tags         []string
-	externalIDs  map[string]string
-	ratings      map[string]any
-	artwork      map[string]any
-	extra        map[string]any
-	lockedFields []string
-}
-
-func mergeCatalogMetadataTx(ctx context.Context, tx pgx.Tx, targetItemID int64, allIDs []int64) error {
-	rows, err := tx.Query(ctx, `
-		SELECT
-			id, overview, tagline, studio_names, genres, tags,
-			external_ids, ratings, artwork, extra, locked_fields
-		FROM catalog_items
-		WHERE id = ANY($1::bigint[])
-		ORDER BY id ASC
-		FOR UPDATE`, allIDs)
-	if err != nil {
-		return fmt.Errorf("catalog: load merge metadata: %w", err)
-	}
-	var targetMeta *rawCatalogMetadata
-	var sourceMetas []rawCatalogMetadata
-	for rows.Next() {
-		var (
-			m                                       rawCatalogMetadata
-			extRaw, ratingsRaw, artworkRaw, extJSON []byte
-		)
-		if err := rows.Scan(
-			&m.itemID, &m.overview, &m.tagline, &m.studioNames, &m.genres, &m.tags,
-			&extRaw, &ratingsRaw, &artworkRaw, &extJSON, &m.lockedFields,
-		); err != nil {
-			rows.Close()
-			return fmt.Errorf("catalog: scan merge metadata: %w", err)
-		}
-		if len(extRaw) > 0 {
-			_ = json.Unmarshal(extRaw, &m.externalIDs)
-		}
-		if len(ratingsRaw) > 0 {
-			_ = json.Unmarshal(ratingsRaw, &m.ratings)
-		}
-		if len(artworkRaw) > 0 {
-			_ = json.Unmarshal(artworkRaw, &m.artwork)
-		}
-		if len(extJSON) > 0 {
-			_ = json.Unmarshal(extJSON, &m.extra)
-		}
-		if m.itemID == targetItemID {
-			cp := m
-			targetMeta = &cp
-		} else {
-			sourceMetas = append(sourceMetas, m)
-		}
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return fmt.Errorf("catalog: iterate merge metadata: %w", err)
-	}
-
-	extRows, err := tx.Query(ctx, `
-		SELECT provider, ext_id
-		FROM catalog_item_external_ids
-		WHERE item_id = $1
-		ORDER BY provider ASC`, targetItemID)
-	if err != nil {
-		return fmt.Errorf("catalog: load unioned external_ids: %w", err)
-	}
-	unionedExt := make(map[string]string)
-	for extRows.Next() {
-		var p, v string
-		if err := extRows.Scan(&p, &v); err != nil {
-			extRows.Close()
-			return err
-		}
-		if p != "" && v != "" {
-			unionedExt[p] = v
-		}
-	}
-	extRows.Close()
-	if err := extRows.Err(); err != nil {
-		return err
-	}
-
-	if targetMeta == nil && len(sourceMetas) == 0 && len(unionedExt) == 0 {
-		return nil
-	}
-
-	merged := mergeCatalogMetadata(targetMeta, sourceMetas, unionedExt)
-
-	// Backfill any JSONB external IDs from merged sources into catalog_item_external_ids.
-	for provider, extID := range merged.externalIDs {
-		p := strings.ToLower(strings.TrimSpace(provider))
-		v := strings.TrimSpace(extID)
-		if p == "" || v == "" {
-			continue
-		}
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO catalog_item_external_ids (item_id, provider, ext_id)
-			VALUES ($1, $2, $3)
-			ON CONFLICT (item_id, provider) DO NOTHING`,
-			targetItemID, p, v,
-		); err != nil {
-			return fmt.Errorf("catalog: backfill external_id %s: %w", p, err)
-		}
-	}
-
-	extBytes := marshalJSONObject(merged.externalIDs)
-	ratingsBytes := marshalJSONObject(merged.ratings)
-	artworkBytes := marshalJSONObject(merged.artwork)
-	extraBytes := marshalJSONObject(merged.extra)
-
-	if _, err := tx.Exec(ctx, `
-		UPDATE catalog_items
-		SET overview            = $2,
-		    tagline             = $3,
-		    studio_names        = $4,
-		    genres              = $5,
-		    tags                = $6,
-		    external_ids        = $7::jsonb,
-		    ratings             = $8::jsonb,
-		    artwork             = $9::jsonb,
-		    extra               = $10::jsonb,
-		    locked_fields       = $11,
-		    metadata_updated_at = now(),
-		    updated_at          = now()
-		WHERE id = $1`,
-		targetItemID, merged.overview, merged.tagline,
-		nonNilStrings(merged.studioNames), pg.NormalizeLowerTags(merged.genres), pg.NormalizeLowerTags(merged.tags),
-		string(extBytes), string(ratingsBytes), string(artworkBytes), string(extraBytes),
-		nonNilStrings(merged.lockedFields),
-	); err != nil {
-		return fmt.Errorf("catalog: update merged metadata: %w", err)
-	}
-	return nil
-}
-
-func mergeCatalogMetadata(target *rawCatalogMetadata, sources []rawCatalogMetadata, unionedExt map[string]string) rawCatalogMetadata {
-	out := rawCatalogMetadata{
-		externalIDs: make(map[string]string),
-		ratings:     make(map[string]any),
-		artwork:     make(map[string]any),
-		extra:       make(map[string]any),
-	}
-	locked := make(map[string]struct{})
-	if target != nil {
-		out.overview = target.overview
-		out.tagline = target.tagline
-		out.studioNames = append([]string(nil), target.studioNames...)
-		out.genres = append([]string(nil), target.genres...)
-		out.tags = normalizeBlockedTagsLower(target.tags)
-		out.lockedFields = append([]string(nil), target.lockedFields...)
-		for _, f := range target.lockedFields {
-			locked[strings.ToLower(strings.TrimSpace(f))] = struct{}{}
-		}
-		maps.Copy(out.externalIDs, target.externalIDs)
-		maps.Copy(out.ratings, target.ratings)
-		maps.Copy(out.artwork, target.artwork)
-		maps.Copy(out.extra, target.extra)
-	}
-	isLocked := func(names ...string) bool {
-		if _, all := locked["all"]; all {
-			return true
-		}
-		if _, star := locked["*"]; star {
-			return true
-		}
-		for _, n := range names {
-			if _, ok := locked[n]; ok {
-				return true
-			}
-		}
-		return false
-	}
-
-	for _, src := range sources {
-		if out.overview == "" && src.overview != "" && !isLocked("overview") {
-			out.overview = src.overview
-		}
-		if out.tagline == "" && src.tagline != "" && !isLocked("tagline") {
-			out.tagline = src.tagline
-		}
-		if !isLocked("genres") {
-			out.genres = unionStringsCI(out.genres, src.genres, false)
-		}
-		if !isLocked("tags") {
-			out.tags = unionStringsCI(out.tags, src.tags, true)
-		}
-		if !isLocked("studios", "studio_names") {
-			out.studioNames = unionStringsCI(out.studioNames, src.studioNames, false)
-		}
-		if !isLocked("artwork") {
-			for k, v := range src.artwork {
-				if existing, ok := out.artwork[k]; !ok || existing == nil || existing == "" {
-					if v != nil && v != "" {
-						out.artwork[k] = v
-					}
-				}
-			}
-		}
-		if !isLocked("ratings") {
-			for k, v := range src.ratings {
-				if _, ok := out.ratings[k]; !ok {
-					out.ratings[k] = v
-				}
-			}
-		}
-		if !isLocked("extra") {
-			for k, v := range src.extra {
-				if _, ok := out.extra[k]; !ok {
-					out.extra[k] = v
-				}
-			}
-		}
-		if !isLocked("external_ids") {
-			for k, v := range src.externalIDs {
-				if v == "" {
-					continue
-				}
-				if existing := strings.TrimSpace(out.externalIDs[k]); existing == "" {
-					out.externalIDs[k] = v
-				}
-			}
-		}
-	}
-
-	// Ensure all unioned rows from catalog_item_external_ids are visible in external_ids JSONB.
-	for k, v := range unionedExt {
-		if k == "" || v == "" {
-			continue
-		}
-		if existing := strings.TrimSpace(out.externalIDs[k]); existing == "" {
-			out.externalIDs[k] = v
-		}
-	}
-	return out
-}
-
-func unionStringsCI(base, add []string, forceLower bool) []string {
-	seen := make(map[string]struct{}, len(base)+len(add))
-	out := make([]string, 0, len(base)+len(add))
-	appendList := func(list []string) {
-		for _, raw := range list {
-			s := strings.TrimSpace(raw)
-			if s == "" {
-				continue
-			}
-			key := strings.ToLower(s)
-			if _, dup := seen[key]; dup {
-				continue
-			}
-			seen[key] = struct{}{}
-			if forceLower {
-				out = append(out, key)
-			} else {
-				out = append(out, s)
-			}
-		}
-	}
-	appendList(base)
-	appendList(add)
-	return out
-}
-
-func nonNilStrings(s []string) []string {
-	if s == nil {
-		return []string{}
-	}
-	return s
-}
-
-func marshalJSONObject(v any) []byte {
-	b, err := json.Marshal(v)
-	if err != nil || len(b) == 0 || string(b) == "null" {
-		return []byte("{}")
-	}
-	return b
-}
-
-func isNewerPlaystate(candTime *time.Time, candPos int64, bestTime *time.Time, bestPos int64) bool {
-	switch {
-	case candTime != nil && bestTime == nil:
-		return true
-	case candTime == nil && bestTime != nil:
-		return false
-	case candTime != nil && bestTime != nil:
-		if candTime.After(*bestTime) {
-			return true
-		}
-		if candTime.Before(*bestTime) {
-			return false
-		}
-	}
-	return candPos > bestPos
-}
-
-func makeIdentitySortTitle(title string) string {
-	trimmed := strings.TrimSpace(title)
-	lower := strings.ToLower(trimmed)
-	for _, prefix := range []string{"the ", "an ", "a "} {
-		if strings.HasPrefix(lower, prefix) && len(trimmed) > len(prefix) {
-			return strings.TrimSpace(trimmed[len(prefix):])
-		}
-	}
-	return trimmed
 }

@@ -7,7 +7,9 @@ mod placebo_route;
 
 pub use pipeline::run_window_cmaf;
 pub use placebo_route::can_use_direct_placebo_pipeline;
-pub(crate) use placebo_route::verify_placebo_codec_ctx_agreement;
+pub(crate) use placebo_route::{
+    verify_cached_session_backend, verify_placebo_codec_ctx_agreement,
+};
 
 #[cfg(test)]
 mod tests {

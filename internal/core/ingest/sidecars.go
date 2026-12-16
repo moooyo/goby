@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/moooyo/goby/internal/kernel/sidecar"
+	"github.com/moooyo/goby/internal/platform/storage"
 )
 
 const sidecarIndexMapThreshold = 8
@@ -339,6 +340,101 @@ func (sc *sidecarScratch) formatCombinedBytes(hasMeta, hasSub bool) []byte {
 		n += copy(sc.combinedBuf[n:], sc.subHex[:])
 	}
 	return sc.combinedBuf[:n]
+}
+
+func newDirSidecarIndex(sidecars []bufferedSidecar) *sidecarIndex {
+	idx := newSidecarIndex()
+	for _, sc := range sidecars {
+		addBufferedSidecar(idx, nil, sc)
+	}
+	idx.finalize()
+	return idx
+}
+
+// collectBufferedForDirChunk returns all directory-shared sidecars plus the
+// exact-stem metadata/artwork and prefix-matched subtitles relevant to mediaChunk,
+// reusing sidecarIndex's sorted stem buckets without duplicating indexing logic.
+func (idx *sidecarIndex) collectBufferedForDirChunk(dir string, mediaChunk []storage.FileEntry) []bufferedSidecar {
+	if idx.isEmpty() {
+		return nil
+	}
+	mb := idx.dirMetadata[dir]
+	ab := idx.dirArtwork[dir]
+	sb := idx.dirSubtitles[dir]
+
+	sharedCap := 0
+	if mb != nil {
+		sharedCap += len(mb.shared)
+	}
+	if ab != nil {
+		sharedCap += len(ab.shared)
+	}
+	out := make([]bufferedSidecar, 0, sharedCap+len(mediaChunk))
+	if mb != nil {
+		for _, m := range mb.shared {
+			out = append(out, bufferedSidecar{kind: sidecarKindMetadata, relPath: m.file.relPath, size: m.file.size, mtimeNS: m.file.mtimeNS})
+		}
+	}
+	if ab != nil {
+		for _, a := range ab.shared {
+			out = append(out, bufferedSidecar{kind: sidecarKindArtwork, relPath: a.file.relPath, size: a.file.size, mtimeNS: a.file.mtimeNS})
+		}
+	}
+	hasStemSidecars := (mb != nil && len(mb.exact) > 0) || (ab != nil && len(ab.byTarget) > 0) || (sb != nil && len(sb.files) > 0)
+	if !hasStemSidecars {
+		return out
+	}
+
+	seenStems := make(map[string]struct{}, len(mediaChunk))
+	var (
+		stemBuf []byte
+		subBuf  []sidecarFile
+	)
+	for _, m := range mediaChunk {
+		stemBuf = lowerStemInto(m.RelPath, stemBuf)
+		stem := string(stemBuf)
+		if _, dup := seenStems[stem]; dup {
+			continue
+		}
+		seenStems[stem] = struct{}{}
+		if mb != nil && len(mb.exact) > 0 {
+			if mb.indexed {
+				exact := mb.exact
+				for i := lowerBound(exact, func(e metaSidecarEntry) bool { return e.lowerStem < stem }); i < len(exact) && exact[i].lowerStem == stem; i++ {
+					f := exact[i].file
+					out = append(out, bufferedSidecar{kind: sidecarKindMetadata, relPath: f.relPath, size: f.size, mtimeNS: f.mtimeNS})
+				}
+			} else {
+				for _, e := range mb.exact {
+					if e.lowerStem == stem {
+						out = append(out, bufferedSidecar{kind: sidecarKindMetadata, relPath: e.file.relPath, size: e.file.size, mtimeNS: e.file.mtimeNS})
+					}
+				}
+			}
+		}
+		if ab != nil && len(ab.byTarget) > 0 {
+			if ab.indexed {
+				byTarget := ab.byTarget
+				for i := lowerBound(byTarget, func(e artSidecarEntry) bool { return e.targetMediaStem < stem }); i < len(byTarget) && byTarget[i].targetMediaStem == stem; i++ {
+					f := byTarget[i].file
+					out = append(out, bufferedSidecar{kind: sidecarKindArtwork, relPath: f.relPath, size: f.size, mtimeNS: f.mtimeNS})
+				}
+			} else {
+				for _, e := range ab.byTarget {
+					if e.targetMediaStem == stem {
+						out = append(out, bufferedSidecar{kind: sidecarKindArtwork, relPath: e.file.relPath, size: e.file.size, mtimeNS: e.file.mtimeNS})
+					}
+				}
+			}
+		}
+		if sb != nil && len(sb.files) > 0 {
+			subBuf = idx.collectMatchedSubtitles(dir, stemBuf, subBuf[:0])
+			for _, f := range subBuf {
+				out = append(out, bufferedSidecar{kind: sidecarKindSubtitle, relPath: f.relPath, size: f.size, mtimeNS: f.mtimeNS})
+			}
+		}
+	}
+	return out
 }
 
 func (idx *sidecarIndex) collectMatchedSubtitles(dir string, lowerMediaBytes []byte, dst []sidecarFile) []sidecarFile {

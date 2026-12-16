@@ -603,135 +603,69 @@ func buildBulkPlayableSegments(
 	return segs
 }
 
-type bulkMediaStreamColumns struct {
-	assetIDs       []int64
-	indices        []int
-	kinds          []string
-	codecs         []string
-	profiles       []string
-	codecLevels    []int
-	bitDepths      []int16
-	chromas        []string
-	widths         []int
-	heights        []int
-	bitrates       []int64
-	frameRates     []float32
-	interlaced     []bool
-	colorSpaces    []string
-	colorTransfers []string
-	dvProfiles     []int16
-	dvBLCompatIDs  []int16
-	channels       []int16
-	channelLayouts []string
-	sampleRates    []int
-	languages      []string
-	titles         []string
-	isDefaults     []bool
-	isForced       []bool
-	isExternal     []bool
-	blobKeys       []string
+type bulkMediaStreamRow struct {
+	AssetID       int64
+	StreamIndex   int
+	Kind          string
+	Codec         string
+	Profile       string
+	CodecLevel    int
+	BitDepth      int16
+	Chroma        string
+	Width         int
+	Height        int
+	BitrateBPS    int64
+	FrameRate     float32
+	IsInterlaced  bool
+	ColorSpace    string
+	ColorTransfer string
+	DVProfile     int16
+	DVBLCompatID  int16
+	Channels      int16
+	ChannelLayout string
+	SampleRate    int
+	Language      string
+	Title         string
+	IsDefault     bool
+	IsForced      bool
+	IsExternal    bool
+	BlobKey       string
 }
 
-func (cols *bulkMediaStreamColumns) reserve(n int) {
-	if n <= 0 {
-		return
+func makeEmbeddedStreamRow(assetID int64, idx int, st *probe.StreamFacts, codec string) bulkMediaStreamRow {
+	return bulkMediaStreamRow{
+		AssetID:       assetID,
+		StreamIndex:   idx,
+		Kind:          st.Kind,
+		Codec:         codec,
+		Profile:       st.Profile,
+		CodecLevel:    max(st.CodecLevel, 0),
+		BitDepth:      int16(st.BitDepth),
+		Chroma:        st.Chroma,
+		Width:         st.Width,
+		Height:        st.Height,
+		BitrateBPS:    max(st.BitrateBPS, int64(0)),
+		FrameRate:     max(st.FrameRate, float32(0)),
+		IsInterlaced:  st.Interlaced,
+		ColorSpace:    st.ColorSpace,
+		ColorTransfer: st.ColorTransfer,
+		DVProfile:     int16(st.DVProfile),
+		DVBLCompatID:  int16(st.DVBLCompatID),
+		Channels:      int16(st.Channels),
+		ChannelLayout: st.ChannelLayout,
+		SampleRate:    st.SampleRate,
+		Language:      st.Language,
+		Title:         st.Title,
+		IsDefault:     st.IsDefault,
+		IsForced:      st.IsForced,
 	}
-	cols.assetIDs = make([]int64, 0, n)
-	cols.indices = make([]int, 0, n)
-	cols.kinds = make([]string, 0, n)
-	cols.codecs = make([]string, 0, n)
-	cols.profiles = make([]string, 0, n)
-	cols.codecLevels = make([]int, 0, n)
-	cols.bitDepths = make([]int16, 0, n)
-	cols.chromas = make([]string, 0, n)
-	cols.widths = make([]int, 0, n)
-	cols.heights = make([]int, 0, n)
-	cols.bitrates = make([]int64, 0, n)
-	cols.frameRates = make([]float32, 0, n)
-	cols.interlaced = make([]bool, 0, n)
-	cols.colorSpaces = make([]string, 0, n)
-	cols.colorTransfers = make([]string, 0, n)
-	cols.dvProfiles = make([]int16, 0, n)
-	cols.dvBLCompatIDs = make([]int16, 0, n)
-	cols.channels = make([]int16, 0, n)
-	cols.channelLayouts = make([]string, 0, n)
-	cols.sampleRates = make([]int, 0, n)
-	cols.languages = make([]string, 0, n)
-	cols.titles = make([]string, 0, n)
-	cols.isDefaults = make([]bool, 0, n)
-	cols.isForced = make([]bool, 0, n)
-	cols.isExternal = make([]bool, 0, n)
-	cols.blobKeys = make([]string, 0, n)
 }
 
-func (cols *bulkMediaStreamColumns) appendRow(
-	assetID int64,
-	idx int,
-	st *probe.StreamFacts,
-	codec string,
-	isExternal bool,
-	blobKey string,
-) {
-	cols.assetIDs = append(cols.assetIDs, assetID)
-	cols.indices = append(cols.indices, idx)
-	cols.kinds = append(cols.kinds, st.Kind)
-	cols.codecs = append(cols.codecs, codec)
-	cols.profiles = append(cols.profiles, st.Profile)
-	cols.codecLevels = append(cols.codecLevels, max(st.CodecLevel, 0))
-	cols.bitDepths = append(cols.bitDepths, int16(st.BitDepth))
-	cols.chromas = append(cols.chromas, st.Chroma)
-	cols.widths = append(cols.widths, st.Width)
-	cols.heights = append(cols.heights, st.Height)
-	cols.bitrates = append(cols.bitrates, max(st.BitrateBPS, int64(0)))
-	cols.frameRates = append(cols.frameRates, max(st.FrameRate, float32(0)))
-	cols.interlaced = append(cols.interlaced, st.Interlaced)
-	cols.colorSpaces = append(cols.colorSpaces, st.ColorSpace)
-	cols.colorTransfers = append(cols.colorTransfers, st.ColorTransfer)
-	cols.dvProfiles = append(cols.dvProfiles, int16(st.DVProfile))
-	cols.dvBLCompatIDs = append(cols.dvBLCompatIDs, int16(st.DVBLCompatID))
-	cols.channels = append(cols.channels, int16(st.Channels))
-	cols.channelLayouts = append(cols.channelLayouts, st.ChannelLayout)
-	cols.sampleRates = append(cols.sampleRates, st.SampleRate)
-	cols.languages = append(cols.languages, st.Language)
-	cols.titles = append(cols.titles, st.Title)
-	cols.isDefaults = append(cols.isDefaults, st.IsDefault)
-	cols.isForced = append(cols.isForced, st.IsForced)
-	cols.isExternal = append(cols.isExternal, isExternal)
-	cols.blobKeys = append(cols.blobKeys, blobKey)
-}
-
-func (cols *bulkMediaStreamColumns) setEmbeddedAt(pos int, st *probe.StreamFacts, codec string) {
-	cols.kinds[pos] = st.Kind
-	cols.codecs[pos] = codec
-	cols.profiles[pos] = st.Profile
-	cols.codecLevels[pos] = max(st.CodecLevel, 0)
-	cols.bitDepths[pos] = int16(st.BitDepth)
-	cols.chromas[pos] = st.Chroma
-	cols.widths[pos] = st.Width
-	cols.heights[pos] = st.Height
-	cols.bitrates[pos] = max(st.BitrateBPS, int64(0))
-	cols.frameRates[pos] = max(st.FrameRate, float32(0))
-	cols.interlaced[pos] = st.Interlaced
-	cols.colorSpaces[pos] = st.ColorSpace
-	cols.colorTransfers[pos] = st.ColorTransfer
-	cols.dvProfiles[pos] = int16(st.DVProfile)
-	cols.dvBLCompatIDs[pos] = int16(st.DVBLCompatID)
-	cols.channels[pos] = int16(st.Channels)
-	cols.channelLayouts[pos] = st.ChannelLayout
-	cols.sampleRates[pos] = st.SampleRate
-	cols.languages[pos] = st.Language
-	cols.titles[pos] = st.Title
-	cols.isDefaults[pos] = st.IsDefault
-	cols.isForced[pos] = st.IsForced
-	cols.isExternal[pos] = false
-	cols.blobKeys[pos] = ""
-}
-
-func (cols *bulkMediaStreamColumns) appendEmbeddedStreams(assetID int64, streams []probe.StreamFacts) int {
+func appendEmbeddedStreamRows(dst []bulkMediaStreamRow, assetID int64, streams []probe.StreamFacts) ([]bulkMediaStreamRow, int) {
 	if len(streams) == 0 {
-		return -1
+		return dst, -1
 	}
-	basePos := len(cols.assetIDs)
+	basePos := len(dst)
 	var seenIdxPos map[int]int
 	maxIdx := -1
 	for si := range streams {
@@ -754,8 +688,8 @@ func (cols *bulkMediaStreamColumns) appendEmbeddedStreams(assetID int64, streams
 		if idx <= maxIdx {
 			if seenIdxPos == nil {
 				seenIdxPos = make(map[int]int, len(streams))
-				for p := basePos; p < len(cols.assetIDs); p++ {
-					seenIdxPos[cols.indices[p]] = p
+				for p := basePos; p < len(dst); p++ {
+					seenIdxPos[dst[p].StreamIndex] = p
 				}
 			}
 			if pos, dup := seenIdxPos[idx]; dup {
@@ -765,40 +699,25 @@ func (cols *bulkMediaStreamColumns) appendEmbeddedStreams(assetID int64, streams
 			maxIdx = idx
 		}
 
+		row := makeEmbeddedStreamRow(assetID, idx, st, codec)
 		if dupPos >= 0 {
-			cols.setEmbeddedAt(dupPos, st, codec)
+			dst[dupPos] = row
 			continue
 		}
 		if seenIdxPos != nil {
-			seenIdxPos[idx] = len(cols.assetIDs)
+			seenIdxPos[idx] = len(dst)
 		}
-		cols.appendRow(assetID, idx, st, codec, false, "")
+		dst = append(dst, row)
 	}
-	return maxIdx
+	return dst, maxIdx
 }
 
-func (cols *bulkMediaStreamColumns) appendExternalStream(
-	assetID int64,
-	idx int,
-	kind, codec, language, title string,
-	isDefault, isForced bool,
-	blobKey string,
-) {
-	st := probe.StreamFacts{
-		Kind:      kind,
-		Language:  language,
-		Title:     title,
-		IsDefault: isDefault,
-		IsForced:  isForced,
-	}
-	cols.appendRow(assetID, idx, &st, codec, true, blobKey)
-}
-
-func (cols *bulkMediaStreamColumns) appendAssetStreams(aid int64, a *ScannedAsset) {
+func appendAssetStreamRows(dst []bulkMediaStreamRow, aid int64, a *ScannedAsset) []bulkMediaStreamRow {
 	if len(a.Facts.Streams) == 0 && len(a.SidecarSubtitles) == 0 {
-		return
+		return dst
 	}
-	maxIdx := cols.appendEmbeddedStreams(aid, a.Facts.Streams)
+	var maxIdx int
+	dst, maxIdx = appendEmbeddedStreamRows(dst, aid, a.Facts.Streams)
 	nextExternalIdx := maxIdx + 1
 	cleanMedia := normalizeRelPath(a.RelPath)
 	for _, subPath := range a.SidecarSubtitles {
@@ -806,37 +725,47 @@ func (cols *bulkMediaStreamColumns) appendAssetStreams(aid int64, a *ScannedAsse
 		if !ok {
 			continue
 		}
-		cols.appendExternalStream(aid, nextExternalIdx, "subtitle", info.Codec, info.Language, info.Title, info.IsDefault, info.IsForced, "")
+		dst = append(dst, bulkMediaStreamRow{
+			AssetID:     aid,
+			StreamIndex: nextExternalIdx,
+			Kind:        "subtitle",
+			Codec:       info.Codec,
+			Language:    info.Language,
+			Title:       info.Title,
+			IsDefault:   info.IsDefault,
+			IsForced:    info.IsForced,
+			IsExternal:  true,
+		})
 		nextExternalIdx++
 	}
+	return dst
 }
 
-func buildBulkMediaStreamColumnsIter(
+func buildBulkMediaStreamRowsIter(
 	n int,
 	get func(i int) (assetID int64, asset *ScannedAsset),
-) bulkMediaStreamColumns {
-	var cols bulkMediaStreamColumns
+) []bulkMediaStreamRow {
 	totalEst := 0
 	for i := 0; i < n; i++ {
 		_, a := get(i)
 		totalEst += len(a.Facts.Streams) + len(a.SidecarSubtitles)
 	}
 	if totalEst == 0 {
-		return cols
+		return nil
 	}
-	cols.reserve(totalEst)
+	rows := make([]bulkMediaStreamRow, 0, totalEst)
 	for i := 0; i < n; i++ {
 		aid, a := get(i)
-		cols.appendAssetStreams(aid, a)
+		rows = appendAssetStreamRows(rows, aid, a)
 	}
-	return cols
+	return rows
 }
 
-func buildBulkMediaStreamColumns(
+func buildBulkMediaStreamRows(
 	assets []ScannedAsset,
 	assetIDByPath map[string]int64,
 	revByPath map[string]int32,
-) (bulkMediaStreamColumns, []int64, bool) {
+) ([]bulkMediaStreamRow, []int64, bool) {
 	allAssetIDs := make([]int64, len(assets))
 	anyUpdated := false
 	for i := range assets {
@@ -846,66 +775,75 @@ func buildBulkMediaStreamColumns(
 			anyUpdated = true
 		}
 	}
-	cols := buildBulkMediaStreamColumnsIter(len(assets), func(i int) (int64, *ScannedAsset) {
+	rows := buildBulkMediaStreamRowsIter(len(assets), func(i int) (int64, *ScannedAsset) {
 		return allAssetIDs[i], &assets[i]
 	})
-	return cols, allAssetIDs, anyUpdated
+	return rows, allAssetIDs, anyUpdated
 }
 
-func buildBulkMediaStreamColumnsFromPhysical(
+func buildBulkMediaStreamRowsFromPhysical(
 	physicalAssets []bulkPhysicalAsset,
 	assetIDByPath map[string]int64,
-) bulkMediaStreamColumns {
-	return buildBulkMediaStreamColumnsIter(len(physicalAssets), func(i int) (int64, *ScannedAsset) {
+) []bulkMediaStreamRow {
+	return buildBulkMediaStreamRowsIter(len(physicalAssets), func(i int) (int64, *ScannedAsset) {
 		a := &physicalAssets[i].Asset
 		return assetIDByPath[a.RelPath], a
 	})
 }
 
-func buildProbedMediaStreamColumns(
+func buildProbedMediaStreamRows(
 	assetID int64,
 	streams []probe.StreamFacts,
 	externalStreams []preservedExternalStream,
-) bulkMediaStreamColumns {
-	var cols bulkMediaStreamColumns
-	cols.reserve(len(streams) + len(externalStreams))
-	maxIdx := cols.appendEmbeddedStreams(assetID, streams)
+) []bulkMediaStreamRow {
+	if len(streams) == 0 && len(externalStreams) == 0 {
+		return nil
+	}
+	rows := make([]bulkMediaStreamRow, 0, len(streams)+len(externalStreams))
+	var maxIdx int
+	rows, maxIdx = appendEmbeddedStreamRows(rows, assetID, streams)
 	nextExtIdx := maxIdx + 1
 	for _, es := range externalStreams {
-		cols.appendExternalStream(assetID, nextExtIdx, es.kind, es.codec, es.language, es.title, es.isDefault, es.isForced, es.blobKey)
+		rows = append(rows, bulkMediaStreamRow{
+			AssetID:     assetID,
+			StreamIndex: nextExtIdx,
+			Kind:        es.kind,
+			Codec:       es.codec,
+			Language:    es.language,
+			Title:       es.title,
+			IsDefault:   es.isDefault,
+			IsForced:    es.isForced,
+			IsExternal:  true,
+			BlobKey:     es.blobKey,
+		})
 		nextExtIdx++
 	}
-	return cols
+	return rows
 }
 
-type bulkChapterColumns struct {
-	assetIDs []int64
-	startMS  []int64
-	endMS    []int64
-	titles   []string
+type bulkChapterRow struct {
+	AssetID int64
+	StartMS int64
+	EndMS   int64
+	Title   string
 }
 
-func buildBulkChapterColumnsIter(
+func buildBulkChapterRowsIter(
 	n int,
 	get func(i int) (assetID int64, chapters []probe.ChapterFacts),
-) bulkChapterColumns {
+) []bulkChapterRow {
 	totalChaps := 0
 	for i := 0; i < n; i++ {
 		_, chs := get(i)
 		totalChaps += len(chs)
 	}
 	if totalChaps == 0 {
-		return bulkChapterColumns{}
+		return nil
 	}
 
 	// Fast path: assets are ordered by ascending assetID and chapters per asset
 	// have strictly ascending startMS (the common case for probed containers).
-	cols := bulkChapterColumns{
-		assetIDs: make([]int64, 0, totalChaps),
-		startMS:  make([]int64, 0, totalChaps),
-		endMS:    make([]int64, 0, totalChaps),
-		titles:   make([]string, 0, totalChaps),
-	}
+	rows := make([]bulkChapterRow, 0, totalChaps)
 	var lastAID int64 = -1
 	var lastStart int64 = -1
 	inOrder := true
@@ -930,32 +868,27 @@ func buildBulkChapterColumnsIter(
 				break
 			}
 			lastStart = s
-			e := max(ch.EndMS, s)
-			cols.assetIDs = append(cols.assetIDs, aid)
-			cols.startMS = append(cols.startMS, s)
-			cols.endMS = append(cols.endMS, e)
-			cols.titles = append(cols.titles, ch.Title)
+			rows = append(rows, bulkChapterRow{
+				AssetID: aid,
+				StartMS: s,
+				EndMS:   max(ch.EndMS, s),
+				Title:   ch.Title,
+			})
 		}
 		if !inOrder {
 			break
 		}
 	}
 	if inOrder {
-		return cols
+		return rows
 	}
 
 	// Slow path: deduplicate by (assetID, startMS) (last-write-wins) and sort.
-	type chapRow struct {
-		assetID int64
-		startMS int64
-		endMS   int64
-		title   string
-	}
 	type chapKey struct {
 		assetID int64
 		startMS int64
 	}
-	rows := make([]chapRow, 0, totalChaps)
+	rows = rows[:0]
 	seen := make(map[chapKey]int, totalChaps)
 	for i := 0; i < n; i++ {
 		aid, chs := get(i)
@@ -967,49 +900,37 @@ func buildBulkChapterColumnsIter(
 			e := max(ch.EndMS, s)
 			k := chapKey{assetID: aid, startMS: s}
 			if idx, dup := seen[k]; dup {
-				rows[idx].endMS = e
-				rows[idx].title = ch.Title
+				rows[idx].EndMS = e
+				rows[idx].Title = ch.Title
 				continue
 			}
 			seen[k] = len(rows)
-			rows = append(rows, chapRow{assetID: aid, startMS: s, endMS: e, title: ch.Title})
+			rows = append(rows, bulkChapterRow{AssetID: aid, StartMS: s, EndMS: e, Title: ch.Title})
 		}
 	}
-	slices.SortFunc(rows, func(a, b chapRow) int {
-		return cmp.Or(cmp.Compare(a.assetID, b.assetID), cmp.Compare(a.startMS, b.startMS))
+	slices.SortFunc(rows, func(a, b bulkChapterRow) int {
+		return cmp.Or(cmp.Compare(a.AssetID, b.AssetID), cmp.Compare(a.StartMS, b.StartMS))
 	})
-	cols = bulkChapterColumns{
-		assetIDs: make([]int64, len(rows)),
-		startMS:  make([]int64, len(rows)),
-		endMS:    make([]int64, len(rows)),
-		titles:   make([]string, len(rows)),
-	}
-	for i, r := range rows {
-		cols.assetIDs[i] = r.assetID
-		cols.startMS[i] = r.startMS
-		cols.endMS[i] = r.endMS
-		cols.titles[i] = r.title
-	}
-	return cols
+	return rows
 }
 
-func buildBulkChapterColumnsForAsset(assetID int64, chapters []probe.ChapterFacts) bulkChapterColumns {
+func buildBulkChapterRowsForAsset(assetID int64, chapters []probe.ChapterFacts) []bulkChapterRow {
 	if assetID <= 0 || len(chapters) == 0 {
-		return bulkChapterColumns{}
+		return nil
 	}
-	return buildBulkChapterColumnsIter(1, func(int) (int64, []probe.ChapterFacts) {
+	return buildBulkChapterRowsIter(1, func(int) (int64, []probe.ChapterFacts) {
 		return assetID, chapters
 	})
 }
 
-func buildBulkChapterColumns(assets []ScannedAsset, assetIDByPath map[string]int64) bulkChapterColumns {
-	return buildBulkChapterColumnsIter(len(assets), func(i int) (int64, []probe.ChapterFacts) {
+func buildBulkChapterRows(assets []ScannedAsset, assetIDByPath map[string]int64) []bulkChapterRow {
+	return buildBulkChapterRowsIter(len(assets), func(i int) (int64, []probe.ChapterFacts) {
 		return assetIDByPath[assets[i].RelPath], assets[i].Facts.Chapters
 	})
 }
 
-func buildBulkChapterColumnsFromPhysical(physicalAssets []bulkPhysicalAsset, assetIDByPath map[string]int64) bulkChapterColumns {
-	return buildBulkChapterColumnsIter(len(physicalAssets), func(i int) (int64, []probe.ChapterFacts) {
+func buildBulkChapterRowsFromPhysical(physicalAssets []bulkPhysicalAsset, assetIDByPath map[string]int64) []bulkChapterRow {
+	return buildBulkChapterRowsIter(len(physicalAssets), func(i int) (int64, []probe.ChapterFacts) {
 		a := &physicalAssets[i].Asset
 		return assetIDByPath[a.RelPath], a.Facts.Chapters
 	})

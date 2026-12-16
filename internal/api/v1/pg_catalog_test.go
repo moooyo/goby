@@ -174,17 +174,21 @@ func (r *stubCatalogRepo) syncToPG(t *testing.T) {
 			tags = []string{}
 		}
 		artJ, _ := json.Marshal(art)
-		extJ, _ := json.Marshal(extIDs)
 		ratJ, _ := json.Marshal(ratings)
 		if _, err := r.pool.Exec(ctx, `
 			UPDATE catalog_items
 			SET overview = $2, tagline = $3, studio_names = $4, genres = $5, tags = $6,
-			    external_ids = $7::jsonb, ratings = $8::jsonb, artwork = $9::jsonb,
+			    ratings = $7::jsonb, artwork = $8::jsonb,
 			    metadata_updated_at = now()
 			WHERE id = $1`,
-			it.ID, overview, tagline, studios, genres, tags, string(extJ), string(ratJ), string(artJ),
+			it.ID, overview, tagline, studios, genres, tags, string(ratJ), string(artJ),
 		); err != nil {
 			t.Fatalf("seed metadata %d: %v", it.ID, err)
+		}
+		for prov, ext := range extIDs {
+			if _, err := r.pool.Exec(ctx, `INSERT INTO catalog_item_external_ids (item_id, provider, ext_id) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING`, it.ID, prov, ext); err != nil {
+				t.Fatalf("seed external_id %d/%s: %v", it.ID, prov, err)
+			}
 		}
 		if d != nil && len(d.Versions) > 0 {
 			for vi, v := range d.Versions {

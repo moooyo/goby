@@ -2664,34 +2664,34 @@ func TestUnifiedBulkGraphAllMediaShapesAndColumns(t *testing.T) {
 	}
 
 	// Verify streams (2 embedded + 1 external sidecar on Arrival) and chapters (2 deduped on Arrival + 2 on tvMulti = 4).
-	streamCols, _, _ := buildBulkMediaStreamColumns(physAssets, assetIDByPath, revByPath)
-	if len(streamCols.assetIDs) != 3 || len(streamCols.blobKeys) != 3 {
-		t.Fatalf("streamCols len = %d (blobKeys=%d), want 3", len(streamCols.assetIDs), len(streamCols.blobKeys))
+	streamRows, _, _ := buildBulkMediaStreamRows(physAssets, assetIDByPath, revByPath)
+	if len(streamRows) != 3 {
+		t.Fatalf("streamRows len = %d, want 3", len(streamRows))
 	}
-	if !streamCols.isExternal[2] || streamCols.indices[2] != 2 || streamCols.languages[2] != "en" {
-		t.Fatalf("unexpected external sidecar stream row: idx=%d ext=%v lang=%q", streamCols.indices[2], streamCols.isExternal[2], streamCols.languages[2])
+	if !streamRows[2].IsExternal || streamRows[2].StreamIndex != 2 || streamRows[2].Language != "en" {
+		t.Fatalf("unexpected external sidecar stream row: idx=%d ext=%v lang=%q", streamRows[2].StreamIndex, streamRows[2].IsExternal, streamRows[2].Language)
 	}
 
-	// Verify buildProbedMediaStreamColumns preserves external blob_key and re-indexes past embedded streams.
-	probedCols := buildProbedMediaStreamColumns(
+	// Verify buildProbedMediaStreamRows preserves external blob_key and re-indexes past embedded streams.
+	probedRows := buildProbedMediaStreamRows(
 		999,
 		[]probe.StreamFacts{{Index: 0, Kind: probe.KindVideo, Codec: "hevc"}, {Index: 2, Kind: probe.KindAudio, Codec: "eac3"}},
 		[]preservedExternalStream{{kind: "subtitle", codec: "ass", language: "zh", title: "Chinese", isForced: true, blobKey: "subs/999/zh.ass"}},
 	)
-	if len(probedCols.assetIDs) != 3 || probedCols.indices[2] != 3 || !probedCols.isExternal[2] || probedCols.blobKeys[2] != "subs/999/zh.ass" {
-		t.Fatalf("unexpected probedCols external stream: indices=%v ext=%v blobKeys=%v", probedCols.indices, probedCols.isExternal, probedCols.blobKeys)
+	if len(probedRows) != 3 || probedRows[2].StreamIndex != 3 || !probedRows[2].IsExternal || probedRows[2].BlobKey != "subs/999/zh.ass" {
+		t.Fatalf("unexpected probedRows external stream: %+v", probedRows)
 	}
 
-	chapCols := buildBulkChapterColumns(physAssets, assetIDByPath)
-	if len(chapCols.assetIDs) != 4 {
-		t.Fatalf("chapCols len = %d, want 4", len(chapCols.assetIDs))
+	chapRows := buildBulkChapterRows(physAssets, assetIDByPath)
+	if len(chapRows) != 4 {
+		t.Fatalf("chapRows len = %d, want 4", len(chapRows))
 	}
 	arrivalAssetID := assetIDByPath[movieFlat.RelPath]
 	foundRevised := false
-	for i := range chapCols.assetIDs {
-		if chapCols.assetIDs[i] == arrivalAssetID && chapCols.startMS[i] == 600_000 {
-			if chapCols.endMS[i] != 1_250_000 || chapCols.titles[i] != "First Contact (Revised)" {
-				t.Fatalf("duplicate chapter start_ms not overwritten: end=%d title=%q", chapCols.endMS[i], chapCols.titles[i])
+	for _, ch := range chapRows {
+		if ch.AssetID == arrivalAssetID && ch.StartMS == 600_000 {
+			if ch.EndMS != 1_250_000 || ch.Title != "First Contact (Revised)" {
+				t.Fatalf("duplicate chapter start_ms not overwritten: end=%d title=%q", ch.EndMS, ch.Title)
 			}
 			foundRevised = true
 		}
@@ -2738,21 +2738,21 @@ func TestBulkMediaStreamColumnsPreservesInterlaced(t *testing.T) {
 		"Progressive (2024).mp4": 2,
 	}
 
-	cols, allIDs, anyUpdated := buildBulkMediaStreamColumns(assets, assetIDByPath, revByPath)
+	rows, allIDs, anyUpdated := buildBulkMediaStreamRows(assets, assetIDByPath, revByPath)
 	if !anyUpdated || len(allIDs) != 2 {
 		t.Fatalf("unexpected metadata: anyUpdated=%v allIDs=%v", anyUpdated, allIDs)
 	}
-	if len(cols.assetIDs) != 3 || len(cols.interlaced) != 3 {
-		t.Fatalf("expected 3 stream rows, got assetIDs=%d interlaced=%d", len(cols.assetIDs), len(cols.interlaced))
+	if len(rows) != 3 {
+		t.Fatalf("expected 3 stream rows, got %d", len(rows))
 	}
-	if cols.codecs[0] != "hevc" || !cols.interlaced[0] {
-		t.Fatalf("row 0 expected codec=hevc interlaced=true, got codec=%q interlaced=%v", cols.codecs[0], cols.interlaced[0])
+	if rows[0].Codec != "hevc" || !rows[0].IsInterlaced {
+		t.Fatalf("row 0 expected codec=hevc interlaced=true, got codec=%q interlaced=%v", rows[0].Codec, rows[0].IsInterlaced)
 	}
-	if cols.codecs[1] != "aac" || cols.interlaced[1] {
-		t.Fatalf("row 1 expected codec=aac interlaced=false, got codec=%q interlaced=%v", cols.codecs[1], cols.interlaced[1])
+	if rows[1].Codec != "aac" || rows[1].IsInterlaced {
+		t.Fatalf("row 1 expected codec=aac interlaced=false, got codec=%q interlaced=%v", rows[1].Codec, rows[1].IsInterlaced)
 	}
-	if cols.codecs[2] != "h264" || cols.interlaced[2] {
-		t.Fatalf("row 2 expected codec=h264 interlaced=false, got codec=%q interlaced=%v", cols.codecs[2], cols.interlaced[2])
+	if rows[2].Codec != "h264" || rows[2].IsInterlaced {
+		t.Fatalf("row 2 expected codec=h264 interlaced=false, got codec=%q interlaced=%v", rows[2].Codec, rows[2].IsInterlaced)
 	}
 }
 
@@ -4502,7 +4502,7 @@ func TestBulkMediaStreamColumnsOutOfOrderAndDuplicateIndices(t *testing.T) {
 			SidecarSubtitles: []string{"a.en.srt"},
 		},
 	}
-	cols, allIDs, anyUpdated := buildBulkMediaStreamColumns(
+	rows, allIDs, anyUpdated := buildBulkMediaStreamRows(
 		assets,
 		map[string]int64{"a.mkv": 42},
 		map[string]int32{"a.mkv": 2},
@@ -4510,16 +4510,16 @@ func TestBulkMediaStreamColumnsOutOfOrderAndDuplicateIndices(t *testing.T) {
 	if !anyUpdated || len(allIDs) != 1 || allIDs[0] != 42 {
 		t.Fatalf("unexpected metadata: allIDs=%v anyUpdated=%v", allIDs, anyUpdated)
 	}
-	if len(cols.assetIDs) != 4 {
-		t.Fatalf("len(cols.assetIDs) = %d, want 4 (3 deduplicated embedded + 1 external)", len(cols.assetIDs))
+	if len(rows) != 4 {
+		t.Fatalf("len(rows) = %d, want 4 (3 deduplicated embedded + 1 external)", len(rows))
 	}
 	// Index 2 (at position 1) must have been overwritten to ass / jpn.
-	if cols.indices[1] != 2 || cols.codecs[1] != "ass" || cols.languages[1] != "jpn" {
-		t.Fatalf("duplicate stream index override failed: idx=%d codec=%q lang=%q", cols.indices[1], cols.codecs[1], cols.languages[1])
+	if rows[1].StreamIndex != 2 || rows[1].Codec != "ass" || rows[1].Language != "jpn" {
+		t.Fatalf("duplicate stream index override failed: idx=%d codec=%q lang=%q", rows[1].StreamIndex, rows[1].Codec, rows[1].Language)
 	}
 	// External subtitle must follow max embedded index (2 + 1 = 3).
-	if cols.indices[3] != 3 || !cols.isExternal[3] {
-		t.Fatalf("external stream index = %d isExternal = %v, want (3, true)", cols.indices[3], cols.isExternal[3])
+	if rows[3].StreamIndex != 3 || !rows[3].IsExternal {
+		t.Fatalf("external stream index = %d isExternal = %v, want (3, true)", rows[3].StreamIndex, rows[3].IsExternal)
 	}
 }
 
@@ -5660,11 +5660,13 @@ func TestBulkChapterColumnsFastAndSlowPathEquivalence(t *testing.T) {
 			},
 		},
 	}
-	gotFast := buildBulkChapterColumns(fastAssets, idByPath)
-	if !reflect.DeepEqual(gotFast.assetIDs, []int64{10, 10, 20}) ||
-		!reflect.DeepEqual(gotFast.startMS, []int64{0, 1000, 0}) ||
-		!reflect.DeepEqual(gotFast.endMS, []int64{1000, 2000, 500}) ||
-		!reflect.DeepEqual(gotFast.titles, []string{"A1", "A2", "B1"}) {
+	gotFast := buildBulkChapterRows(fastAssets, idByPath)
+	wantFast := []bulkChapterRow{
+		{AssetID: 10, StartMS: 0, EndMS: 1000, Title: "A1"},
+		{AssetID: 10, StartMS: 1000, EndMS: 2000, Title: "A2"},
+		{AssetID: 20, StartMS: 0, EndMS: 500, Title: "B1"},
+	}
+	if !reflect.DeepEqual(gotFast, wantFast) {
 		t.Fatalf("fast path mismatch: %+v", gotFast)
 	}
 
@@ -5682,7 +5684,7 @@ func TestBulkChapterColumnsFastAndSlowPathEquivalence(t *testing.T) {
 			},
 		},
 	}
-	gotSlow := buildBulkChapterColumns(slowAssets, idByPath)
+	gotSlow := buildBulkChapterRows(slowAssets, idByPath)
 	if !reflect.DeepEqual(gotSlow, gotFast) {
 		t.Fatalf("slow path %+v != fast path %+v", gotSlow, gotFast)
 	}
@@ -6538,9 +6540,9 @@ func TestPreindexedDirSidecarsPerChunk(t *testing.T) {
 		{kind: sidecarKindMetadata, relPath: "Flat/Other.2022.nfo"},
 		{kind: sidecarKindSubtitle, relPath: "Flat/Other.2022.en.srt"},
 	}
-	idx := newPreindexedDirSidecars(sidecars)
+	idx := newDirSidecarIndex(sidecars)
 
-	chunk1 := idx.forMediaChunk([]storage.FileEntry{{RelPath: "Flat/Film.2021.1080p.mkv"}})
+	chunk1 := idx.collectBufferedForDirChunk("Flat", []storage.FileEntry{{RelPath: "Flat/Film.2021.1080p.mkv"}})
 	got1 := make([]string, 0, len(chunk1))
 	for _, sc := range chunk1 {
 		got1 = append(got1, sc.relPath)
@@ -6558,7 +6560,7 @@ func TestPreindexedDirSidecarsPerChunk(t *testing.T) {
 		t.Fatalf("chunk1 sidecars = %v, want %v", got1, want1)
 	}
 
-	chunk2 := idx.forMediaChunk([]storage.FileEntry{{RelPath: "Flat/Other.2022.mkv"}})
+	chunk2 := idx.collectBufferedForDirChunk("Flat", []storage.FileEntry{{RelPath: "Flat/Other.2022.mkv"}})
 	got2 := make([]string, 0, len(chunk2))
 	for _, sc := range chunk2 {
 		got2 = append(got2, sc.relPath)

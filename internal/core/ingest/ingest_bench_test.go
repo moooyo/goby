@@ -654,8 +654,8 @@ func BenchmarkBuildIngestBatchGraphAndColumns(b *testing.B) {
 			revByPath[pa.Asset.RelPath] = 1
 		}
 		_ = buildBulkPlayableSegments(graph.entries, itemIDs, verIDs, assetIDs)
-		_, _, _ = buildBulkMediaStreamColumns(assets, assetIDs, revByPath)
-		_ = buildBulkChapterColumns(assets, assetIDs)
+		_, _, _ = buildBulkMediaStreamRows(assets, assetIDs, revByPath)
+		_ = buildBulkChapterRows(assets, assetIDs)
 	}
 }
 

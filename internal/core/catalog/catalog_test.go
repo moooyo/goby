@@ -775,7 +775,6 @@ func TestAllSQLQueriesUsePlayableSegmentsSummary(t *testing.T) {
 	migSQL := string(migBytes)
 	for _, must := range []string{
 		"CREATE TABLE IF NOT EXISTS catalog_container_counts",
-		"playable_segments_version_part_idx",
 		"catalog_items_lib_sort_active_idx",
 		"catalog_items_lib_kind_sort_active_idx",
 		"catalog_items_lib_added_all_active_idx",
@@ -1091,18 +1090,17 @@ func TestIdentityGraphMergeMetadataPlaystateAndTargetedSplitInvalidation(t *test
 		t.Fatalf("mergeUserPlaystates unwatched merge failed: %+v", unwatchedSt)
 	}
 
-	// 2. catalog_metadata merge preserves target fields & locked_fields, fills empty slots,
-	//    unions genres/tags/studios, and merges external_ids JSONB with catalog_item_external_ids.
+	// 2. catalog metadata merge preserves target fields & locked_fields, fills empty slots,
+	//    and unions genres/tags/studios/artwork (external_ids are solely in catalog_item_external_ids).
 	targetMeta := &rawCatalogMetadata{
 		itemID:       10,
 		overview:     "Target overview",
-		tagline:       "",
-		genres:        []string{"Sci-Fi"},
-		tags:          []string{"4K"},
-		studioNames:   []string{"Syncopy"},
-		artwork:       map[string]any{"poster": "poster-target"},
-		externalIDs:   map[string]string{"tmdb": "157336"},
-		lockedFields:  []string{"tagline"},
+		tagline:      "",
+		genres:       []string{"Sci-Fi"},
+		tags:         []string{"4K"},
+		studioNames:  []string{"Syncopy"},
+		artwork:      map[string]any{"poster": "poster-target"},
+		lockedFields: []string{"tagline"},
 	}
 	sourceMetas := []rawCatalogMetadata{{
 		itemID:      11,
@@ -1112,9 +1110,8 @@ func TestIdentityGraphMergeMetadataPlaystateAndTargetedSplitInvalidation(t *test
 		tags:        []string{"HDR", "4k"},
 		studioNames: []string{"syncopy", "Warner Bros."},
 		artwork:     map[string]any{"poster": "poster-source", "backdrop": "backdrop-source"},
-		externalIDs: map[string]string{"imdb": "tt0816692", "tmdb": "999999"},
 	}}
-	mergedMeta := mergeCatalogMetadata(targetMeta, sourceMetas, map[string]string{"tvdb": "5555"})
+	mergedMeta := mergeCatalogMetadata(targetMeta, sourceMetas)
 	if mergedMeta.overview != "Target overview" {
 		t.Fatalf("target overview overwritten: %q", mergedMeta.overview)
 	}
@@ -1135,9 +1132,6 @@ func TestIdentityGraphMergeMetadataPlaystateAndTargetedSplitInvalidation(t *test
 	}
 	if mergedMeta.artwork["poster"] != "poster-target" || mergedMeta.artwork["backdrop"] != "backdrop-source" {
 		t.Fatalf("artwork merge mismatch: %+v", mergedMeta.artwork)
-	}
-	if mergedMeta.externalIDs["tmdb"] != "157336" || mergedMeta.externalIDs["imdb"] != "tt0816692" || mergedMeta.externalIDs["tvdb"] != "5555" {
-		t.Fatalf("external_ids merge mismatch: %+v", mergedMeta.externalIDs)
 	}
 
 	// 3. Verify identity_graph.go SQL closure statements cover catalog_orderings reparenting,

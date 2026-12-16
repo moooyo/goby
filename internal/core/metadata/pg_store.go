@@ -2,7 +2,6 @@ package metadata
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -16,8 +15,34 @@ import (
 	"github.com/moooyo/goby/internal/platform/pg"
 )
 
+const storedMetadataSelectSQL = `
+		SELECT
+			ci.id,
+			ci.library_id,
+			ci.kind,
+			COALESCE(ci.canonical_key, ''),
+			ci.title,
+			ci.sort_title,
+			ci.original_title,
+			ci.release_year,
+			ci.premiere_date,
+			ci.parental_rating,
+			ci.community_rating,
+			ci.updated_at,
+			ci.overview,
+			ci.tagline,
+			ci.studio_names,
+			ci.genres,
+			ci.tags,
+			ci.ratings,
+			ci.artwork,
+			ci.extra,
+			ci.locked_fields,
+			ci.metadata_updated_at
+		FROM catalog_items ci`
+
 // PGRepository implements Repository against Goby's normalized PostgreSQL 17
-// schema (catalog_items, entities, item_entities, and catalog_orderings).
+// schema (catalog_items, catalog_item_external_ids, entities, item_entities, and catalog_orderings).
 type PGRepository struct {
 	pool *pgxpool.Pool
 }
@@ -39,7 +64,7 @@ func (r *PGRepository) ensurePool() error {
 	return nil
 }
 
-// Get hydrates canonical metadata, field locks, orderings, and entities for itemID.
+// Get hydrates canonical metadata, field locks, external IDs, orderings, and entities for itemID.
 func (r *PGRepository) Get(ctx context.Context, itemID int64) (StoredMetadata, error) {
 	if err := ctx.Err(); err != nil {
 		return StoredMetadata{}, err
@@ -51,56 +76,9 @@ func (r *PGRepository) Get(ctx context.Context, itemID int64) (StoredMetadata, e
 		return StoredMetadata{}, err
 	}
 
-	const q = `
-		SELECT
-			ci.id,
-			ci.library_id,
-			ci.kind,
-			COALESCE(ci.canonical_key, ''),
-			ci.title,
-			ci.sort_title,
-			ci.original_title,
-			ci.release_year,
-			ci.premiere_date,
-			ci.parental_rating,
-			ci.community_rating,
-			ci.updated_at,
-			ci.overview,
-			ci.tagline,
-			ci.studio_names,
-			ci.genres,
-			ci.tags,
-			ci.external_ids,
-			ci.ratings,
-			ci.artwork,
-			ci.extra,
-			ci.locked_fields,
-			ci.metadata_updated_at
-		FROM catalog_items ci
-		WHERE ci.id = $1
-	`
-
 	batch := &pgx.Batch{}
-	batch.Queue(q, itemID)
-	batch.Queue(`
-		SELECT
-			ie.item_id,
-			e.kind,
-			e.name,
-			ie.role,
-			ie.character_name,
-			ie.sort_order
-		FROM item_entities ie
-		JOIN entities e ON e.id = ie.entity_id
-		WHERE ie.item_id = $1
-		ORDER BY ie.sort_order ASC, e.id ASC
-	`, itemID)
-	batch.Queue(`
-		SELECT item_id, scheme, group_num, item_num
-		FROM catalog_orderings
-		WHERE item_id = $1
-		ORDER BY scheme ASC
-	`, itemID)
+	batch.Queue(storedMetadataSelectSQL+` WHERE ci.id = $1`, itemID)
+	queueMetadataRelationsBatch(batch, []int64{itemID})
 
 	br := r.pool.SendBatch(ctx, batch)
 	defer func() { _ = br.Close() }()
@@ -113,55 +91,11 @@ func (r *PGRepository) Get(ctx context.Context, itemID int64) (StoredMetadata, e
 		return StoredMetadata{}, fmt.Errorf("metadata: get item %d: %w", itemID, err)
 	}
 
-	entRows, err := br.Query()
-	if err != nil {
-		return StoredMetadata{}, fmt.Errorf("metadata: load entities %d: %w", itemID, err)
+	out := []StoredMetadata{stored}
+	if err := readMetadataRelationsBatch(br, out); err != nil {
+		return StoredMetadata{}, err
 	}
-	var entList []metacodec.EntityRef
-	for entRows.Next() {
-		var (
-			id  int64
-			ref metacodec.EntityRef
-		)
-		if err := entRows.Scan(&id, &ref.Kind, &ref.Name, &ref.Role, &ref.Character, &ref.SortOrder); err != nil {
-			entRows.Close()
-			return StoredMetadata{}, fmt.Errorf("metadata: scan entity: %w", err)
-		}
-		entList = append(entList, ref)
-	}
-	entRows.Close()
-	if err := entRows.Err(); err != nil {
-		return StoredMetadata{}, fmt.Errorf("metadata: iterate entities: %w", err)
-	}
-	if len(entList) > 0 {
-		stored.Canonical.Entities = entList
-	}
-
-	ordRows, err := br.Query()
-	if err != nil {
-		return StoredMetadata{}, fmt.Errorf("metadata: load orderings %d: %w", itemID, err)
-	}
-	var ordList []metacodec.Ordering
-	for ordRows.Next() {
-		var (
-			id int64
-			o  metacodec.Ordering
-		)
-		if err := ordRows.Scan(&id, &o.Scheme, &o.GroupNum, &o.ItemNum); err != nil {
-			ordRows.Close()
-			return StoredMetadata{}, fmt.Errorf("metadata: scan ordering: %w", err)
-		}
-		ordList = append(ordList, o)
-	}
-	ordRows.Close()
-	if err := ordRows.Err(); err != nil {
-		return StoredMetadata{}, fmt.Errorf("metadata: iterate orderings: %w", err)
-	}
-	if len(ordList) > 0 {
-		stored.Canonical.Orderings = ordList
-	}
-
-	return stored, nil
+	return out[0], nil
 }
 
 // Save atomically persists canonical metadata and locked_fields into
@@ -247,37 +181,7 @@ func (r *PGRepository) updateWithDeltaReason(
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	const lockQ = `
-		SELECT
-			ci.id,
-			ci.library_id,
-			ci.kind,
-			COALESCE(ci.canonical_key, ''),
-			ci.title,
-			ci.sort_title,
-			ci.original_title,
-			ci.release_year,
-			ci.premiere_date,
-			ci.parental_rating,
-			ci.community_rating,
-			ci.updated_at,
-			ci.overview,
-			ci.tagline,
-			ci.studio_names,
-			ci.genres,
-			ci.tags,
-			ci.external_ids,
-			ci.ratings,
-			ci.artwork,
-			ci.extra,
-			ci.locked_fields,
-			ci.metadata_updated_at
-		FROM catalog_items ci
-		WHERE ci.id = $1
-		FOR UPDATE OF ci
-	`
-
-	existing, err := scanStoredMetadataRow(tx.QueryRow(ctx, lockQ, itemID))
+	existing, err := scanStoredMetadataRow(tx.QueryRow(ctx, storedMetadataSelectSQL+` WHERE ci.id = $1 FOR UPDATE OF ci`, itemID))
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return StoredMetadata{}, fmt.Errorf("%w: item %d", ErrNotFound, itemID)
@@ -285,21 +189,11 @@ func (r *PGRepository) updateWithDeltaReason(
 		return StoredMetadata{}, fmt.Errorf("metadata: lock item %d: %w", itemID, err)
 	}
 
-	entities, err := loadEntitiesFrom(ctx, tx, []int64{itemID})
-	if err != nil {
+	hydrated := []StoredMetadata{existing}
+	if err := hydrateMetadataRelations(ctx, tx, hydrated, []int64{itemID}); err != nil {
 		return StoredMetadata{}, err
 	}
-	if list := entities[itemID]; len(list) > 0 {
-		existing.Canonical.Entities = list
-	}
-
-	orderings, err := loadOrderingsFrom(ctx, tx, []int64{itemID})
-	if err != nil {
-		return StoredMetadata{}, err
-	}
-	if list := orderings[itemID]; len(list) > 0 {
-		existing.Canonical.Orderings = list
-	}
+	existing = hydrated[0]
 
 	doc, lockedFields, err := fn(existing, true)
 	if err != nil {
@@ -342,10 +236,6 @@ func saveTx(
 		communityRating = &v
 	}
 
-	extJSON, err := marshalJSONObject(prepared.ExternalIDs)
-	if err != nil {
-		return StoredMetadata{}, fmt.Errorf("metadata: marshal external_ids: %w", err)
-	}
 	ratingsJSON, err := marshalJSONObject(prepared.Ratings)
 	if err != nil {
 		return StoredMetadata{}, fmt.Errorf("metadata: marshal ratings: %w", err)
@@ -369,20 +259,8 @@ func saveTx(
 		return StoredMetadata{}, fmt.Errorf("metadata: marshal extra: %w", err)
 	}
 
-	studios := nonNilStringSlice(prepared.Studios)
-	genres := pg.NormalizeLowerTags(prepared.Genres)
-	tags := pg.NormalizeLowerTags(prepared.Tags)
+	studios, genres, tags := projectTaxonomyColumns(&prepared)
 	locksArr := nonNilStringSlice(locks)
-	if len(genres) > 0 {
-		prepared.Genres = genres
-	} else {
-		prepared.Genres = nil
-	}
-	if len(tags) > 0 {
-		prepared.Tags = tags
-	} else {
-		prepared.Tags = nil
-	}
 	prepared.SortTitle = strings.TrimSpace(prepared.SortTitle)
 
 	var (
@@ -411,11 +289,10 @@ func saveTx(
 			studio_names        = $13,
 			genres              = $14,
 			tags                = $15,
-			external_ids        = $16::jsonb,
-			ratings             = $17::jsonb,
-			artwork             = $18::jsonb,
-			extra               = $19::jsonb,
-			locked_fields       = $20,
+			ratings             = $16::jsonb,
+			artwork             = $17::jsonb,
+			extra               = $18::jsonb,
+			locked_fields       = $19,
 			metadata_updated_at = now(),
 			updated_at          = now()
 		WHERE ci.id = $1
@@ -437,7 +314,6 @@ func saveTx(
 		genres,
 		tags,
 		// Simple protocol encodes []byte as bytea, not JSON text.
-		string(extJSON),
 		string(ratingsJSON),
 		string(artworkJSON),
 		string(extraJSON),
@@ -460,33 +336,50 @@ func saveTx(
 	}
 
 	if len(prepared.Orderings) > 0 {
-		var existingParentID, existingSeriesID *int64
-		_ = tx.QueryRow(ctx, `
-			SELECT parent_id, series_id
-			FROM catalog_orderings
-			WHERE item_id = $1 AND (parent_id IS NOT NULL OR series_id IS NOT NULL)
-			ORDER BY CASE scheme WHEN 'aired' THEN 0 ELSE 1 END, scheme ASC
-			LIMIT 1
-		`, itemID).Scan(&existingParentID, &existingSeriesID)
-
+		byScheme := make(map[string]metacodec.Ordering, len(prepared.Orderings))
 		for _, o := range prepared.Orderings {
 			if !metacodec.ValidOrderingScheme(o.Scheme) {
 				continue
 			}
+			byScheme[o.Scheme] = o
+		}
+		if len(byScheme) > 0 {
+			schemes := make([]string, 0, len(byScheme))
+			for s := range byScheme {
+				schemes = append(schemes, s)
+			}
+			slices.Sort(schemes)
+			groupNums := make([]int, len(schemes))
+			itemNums := make([]int, len(schemes))
+			for i, s := range schemes {
+				groupNums[i] = byScheme[s].GroupNum
+				itemNums[i] = byScheme[s].ItemNum
+			}
+
+			var existingParentID, existingSeriesID *int64
+			_ = tx.QueryRow(ctx, `
+				SELECT parent_id, series_id
+				FROM catalog_orderings
+				WHERE item_id = $1 AND (parent_id IS NOT NULL OR series_id IS NOT NULL)
+				ORDER BY CASE scheme WHEN 'aired' THEN 0 ELSE 1 END, scheme ASC
+				LIMIT 1
+			`, itemID).Scan(&existingParentID, &existingSeriesID)
+
 			if _, err := tx.Exec(ctx, `
 				INSERT INTO catalog_orderings (item_id, scheme, parent_id, series_id, group_num, item_num)
-				VALUES ($1, $2, $3, $4, $5, $6)
+				SELECT $1, u.scheme, $2, $3, u.group_num, u.item_num
+				FROM unnest($4::text[], $5::integer[], $6::integer[]) AS u(scheme, group_num, item_num)
 				ON CONFLICT (item_id, scheme) DO UPDATE SET
 					parent_id = COALESCE(EXCLUDED.parent_id, catalog_orderings.parent_id),
 					series_id = COALESCE(EXCLUDED.series_id, catalog_orderings.series_id),
 					group_num = EXCLUDED.group_num,
 					item_num  = EXCLUDED.item_num
-			`, itemID, o.Scheme, existingParentID, existingSeriesID, o.GroupNum, o.ItemNum); err != nil {
-				return StoredMetadata{}, fmt.Errorf("metadata: upsert catalog_orderings %d (%s): %w", itemID, o.Scheme, err)
+			`, itemID, existingParentID, existingSeriesID, schemes, groupNums, itemNums); err != nil {
+				return StoredMetadata{}, fmt.Errorf("metadata: upsert catalog_orderings %d: %w", itemID, err)
 			}
-		}
-		if err := pg.RefreshContainerCountsForItemsTx(ctx, tx, []int64{itemID}); err != nil {
-			return StoredMetadata{}, fmt.Errorf("metadata: refresh container counts %d: %w", itemID, err)
+			if err := pg.RefreshContainerCountsForItemsTx(ctx, tx, []int64{itemID}); err != nil {
+				return StoredMetadata{}, fmt.Errorf("metadata: refresh container counts %d: %w", itemID, err)
+			}
 		}
 	}
 
@@ -522,37 +415,7 @@ func (r *PGRepository) ListByLibrary(ctx context.Context, libraryID int64) ([]St
 		return nil, err
 	}
 
-	const q = `
-		SELECT
-			ci.id,
-			ci.library_id,
-			ci.kind,
-			COALESCE(ci.canonical_key, ''),
-			ci.title,
-			ci.sort_title,
-			ci.original_title,
-			ci.release_year,
-			ci.premiere_date,
-			ci.parental_rating,
-			ci.community_rating,
-			ci.updated_at,
-			ci.overview,
-			ci.tagline,
-			ci.studio_names,
-			ci.genres,
-			ci.tags,
-			ci.external_ids,
-			ci.ratings,
-			ci.artwork,
-			ci.extra,
-			ci.locked_fields,
-			ci.metadata_updated_at
-		FROM catalog_items ci
-		WHERE ci.library_id = $1
-		ORDER BY ci.id ASC
-	`
-
-	rows, err := r.pool.Query(ctx, q, libraryID)
+	rows, err := r.pool.Query(ctx, storedMetadataSelectSQL+` WHERE ci.library_id = $1 ORDER BY ci.id ASC`, libraryID)
 	if err != nil {
 		return nil, fmt.Errorf("metadata: list library %d: %w", libraryID, err)
 	}
@@ -576,31 +439,15 @@ func (r *PGRepository) ListByLibrary(ctx context.Context, libraryID int64) ([]St
 	if len(out) == 0 {
 		return out, nil
 	}
-
-	entitiesByItem, err := r.loadEntities(ctx, itemIDs)
-	if err != nil {
+	if err := hydrateMetadataRelations(ctx, r.pool, out, itemIDs); err != nil {
 		return nil, err
-	}
-	orderingsByItem, err := r.loadOrderings(ctx, itemIDs)
-	if err != nil {
-		return nil, err
-	}
-
-	for i := range out {
-		id := out[i].ItemID
-		if list := entitiesByItem[id]; len(list) > 0 {
-			out[i].Canonical.Entities = list
-		}
-		if list := orderingsByItem[id]; len(list) > 0 {
-			out[i].Canonical.Orderings = list
-		}
 	}
 	return out, nil
 }
 
 // ListByLibraryPage returns a single cursor-paginated page (ordered by item_id ASC)
 // of canonical metadata for libraryID where item_id > afterItemID, batching
-// item_entities and catalog_orderings hydration strictly to that page.
+// external IDs, item_entities, and catalog_orderings hydration strictly to that page.
 func (r *PGRepository) ListByLibraryPage(
 	ctx context.Context,
 	libraryID, afterItemID int64,
@@ -616,39 +463,11 @@ func (r *PGRepository) ListByLibraryPage(
 		limit = DefaultExportPageSize
 	}
 
-	const q = `
-		SELECT
-			ci.id,
-			ci.library_id,
-			ci.kind,
-			COALESCE(ci.canonical_key, ''),
-			ci.title,
-			ci.sort_title,
-			ci.original_title,
-			ci.release_year,
-			ci.premiere_date,
-			ci.parental_rating,
-			ci.community_rating,
-			ci.updated_at,
-			ci.overview,
-			ci.tagline,
-			ci.studio_names,
-			ci.genres,
-			ci.tags,
-			ci.external_ids,
-			ci.ratings,
-			ci.artwork,
-			ci.extra,
-			ci.locked_fields,
-			ci.metadata_updated_at
-		FROM catalog_items ci
+	rows, err := r.pool.Query(ctx, storedMetadataSelectSQL+`
 		WHERE ci.library_id = $1
 		  AND ci.id > $2
 		ORDER BY ci.id ASC
-		LIMIT $3
-	`
-
-	rows, err := r.pool.Query(ctx, q, libraryID, afterItemID, limit)
+		LIMIT $3`, libraryID, afterItemID, limit)
 	if err != nil {
 		return nil, fmt.Errorf("metadata: list library %d page after %d: %w", libraryID, afterItemID, err)
 	}
@@ -670,30 +489,14 @@ func (r *PGRepository) ListByLibraryPage(
 	if len(out) == 0 {
 		return out, nil
 	}
-
-	entitiesByItem, err := r.loadEntities(ctx, itemIDs)
-	if err != nil {
+	if err := hydrateMetadataRelations(ctx, r.pool, out, itemIDs); err != nil {
 		return nil, err
-	}
-	orderingsByItem, err := r.loadOrderings(ctx, itemIDs)
-	if err != nil {
-		return nil, err
-	}
-
-	for i := range out {
-		id := out[i].ItemID
-		if list := entitiesByItem[id]; len(list) > 0 {
-			out[i].Canonical.Entities = list
-		}
-		if list := orderingsByItem[id]; len(list) > 0 {
-			out[i].Canonical.Orderings = list
-		}
 	}
 	return out, nil
 }
 
 // GetParentSeriesExternalIDs loads external_ids from the parent series of itemID
-// via catalog_orderings.series_id -> catalog_items.external_ids.
+// via catalog_orderings.series_id -> catalog_item_external_ids.
 func (r *PGRepository) GetParentSeriesExternalIDs(ctx context.Context, itemID int64) (map[string]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -705,27 +508,39 @@ func (r *PGRepository) GetParentSeriesExternalIDs(ctx context.Context, itemID in
 		return nil, err
 	}
 
-	var extRaw []byte
-	err := r.pool.QueryRow(ctx, `
-		SELECT COALESCE(s.external_ids, '{}'::jsonb)
-		FROM catalog_orderings co
-		JOIN catalog_items s ON s.id = co.series_id
-		WHERE co.item_id = $1 AND co.series_id IS NOT NULL
-		ORDER BY CASE co.scheme WHEN 'aired' THEN 0 ELSE 1 END, co.scheme ASC
-		LIMIT 1
-	`, itemID).Scan(&extRaw)
+	rows, err := r.pool.Query(ctx, `
+		WITH parent_series AS (
+			SELECT co.series_id
+			FROM catalog_orderings co
+			WHERE co.item_id = $1 AND co.series_id IS NOT NULL
+			ORDER BY CASE co.scheme WHEN 'aired' THEN 0 ELSE 1 END, co.scheme ASC
+			LIMIT 1
+		)
+		SELECT e.provider, e.ext_id
+		FROM parent_series ps
+		JOIN catalog_item_external_ids e ON e.item_id = ps.series_id
+		ORDER BY e.provider ASC
+	`, itemID)
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, nil
-		}
 		return nil, fmt.Errorf("metadata: load parent series external_ids for item %d: %w", itemID, err)
 	}
-	if len(extRaw) == 0 {
-		return nil, nil
-	}
+	defer rows.Close()
+
 	var out map[string]string
-	if err := json.Unmarshal(extRaw, &out); err != nil {
-		return nil, fmt.Errorf("metadata: unmarshal parent series external_ids: %w", err)
+	for rows.Next() {
+		var provider, extID string
+		if err := rows.Scan(&provider, &extID); err != nil {
+			return nil, fmt.Errorf("metadata: scan parent series external_id: %w", err)
+		}
+		if provider != "" && extID != "" {
+			if out == nil {
+				out = make(map[string]string, 4)
+			}
+			out[provider] = extID
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("metadata: iterate parent series external_ids for item %d: %w", itemID, err)
 	}
 	return out, nil
 }
