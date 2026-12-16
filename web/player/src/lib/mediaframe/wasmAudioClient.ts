@@ -18,16 +18,41 @@ export interface WasmAudioTranscodeResult {
   readonly mediaSegment?: Uint8Array;
 }
 
+export interface WasmAudioStreamOptions extends Omit<WasmAudioTranscodeOptions, 'transferInput'> {
+  readonly signal: AbortSignal;
+  readonly onBytes?: (bytes: number) => void;
+  readonly onFragment: (fragment: WasmAudioTranscodeResult) => void;
+  readonly emitThresholdFrames?: number;
+}
+
 export interface WasmAudioDecoder {
   transcode(gbra: Uint8Array, opts: WasmAudioTranscodeOptions): Promise<WasmAudioTranscodeResult>;
+  transcodeStream?(
+    body: ReadableStream<Uint8Array>,
+    opts: WasmAudioStreamOptions,
+  ): Promise<{ readonly totalBytes: number; readonly emittedFragments: number }>;
+  supportsStreaming?(): boolean;
   prewarm?(): void;
   reset(): void;
   destroy(): void;
 }
 
+function toOwnedArrayBuffer(chunk: Uint8Array, allowDirectTransfer: boolean): ArrayBuffer {
+  if (
+    allowDirectTransfer &&
+    chunk.byteOffset === 0 &&
+    chunk.byteLength === chunk.buffer.byteLength &&
+    chunk.buffer instanceof ArrayBuffer
+  ) {
+    return chunk.buffer;
+  }
+  return chunk.slice().buffer as ArrayBuffer;
+}
+
 /**
  * Main-thread client managing the lazy Web Worker that decodes GBRA v1
- * TrueHD/MLP/DTS/AC-3/E-AC-3 segments into lossless CMAF fLaC fragments for MSE.
+ * TrueHD/MLP/DTS/AC-3/E-AC-3 segments into lossless 16/24-bit CMAF fLaC
+ * fragments for MSE.
  */
 export class WasmAudioWorkerClient implements WasmAudioDecoder {
   private worker: Worker | null = null;
@@ -43,6 +68,7 @@ export class WasmAudioWorkerClient implements WasmAudioDecoder {
   private destroyed = false;
   private unhealthy = false;
   private prewarmed = false;
+  private nativeStreamingSupported = false;
   private readonly wasmModuleUrl?: string;
   private readonly wasmBinaryUrl?: string;
 
@@ -63,13 +89,16 @@ export class WasmAudioWorkerClient implements WasmAudioDecoder {
     return !this.destroyed && !this.unhealthy;
   }
 
+  supportsStreaming(): boolean {
+    return this.nativeStreamingSupported;
+  }
+
   prewarm(): void {
     if (this.destroyed || this.prewarmed) return;
     this.prewarmed = true;
     try {
       const worker = this.ensureWorker();
-      const id = this.nextId;
-      this.nextId += 1;
+      const id = this.nextId++;
       worker.postMessage({
         id,
         kind: 'prewarm',
@@ -97,6 +126,9 @@ export class WasmAudioWorkerClient implements WasmAudioDecoder {
       }
       w.onmessage = (ev: MessageEvent<WasmAudioWorkerResponse>) => {
         const msg = ev.data;
+        if (msg.ok && typeof msg.supportsStreaming === 'boolean') {
+          this.nativeStreamingSupported = msg.supportsStreaming;
+        }
         const entry = this.pending.get(msg.id);
         if (!entry) return;
         this.pending.delete(msg.id);
@@ -122,21 +154,20 @@ export class WasmAudioWorkerClient implements WasmAudioDecoder {
     return this.worker;
   }
 
-  transcode(gbra: Uint8Array, opts: WasmAudioTranscodeOptions): Promise<WasmAudioTranscodeResult> {
+  private postRequest(
+    req: WasmAudioWorkerRequest,
+    transfer: Transferable[] = [],
+  ): Promise<WasmAudioTranscodeResult> {
     const worker = this.ensureWorker();
-    const id = this.nextId;
-    this.nextId += 1;
+    return new Promise<WasmAudioTranscodeResult>((resolve, reject) => {
+      this.pending.set(req.id, { resolve, reject });
+      worker.postMessage(req, transfer);
+    });
+  }
 
-    // Zero-copy transfer when caller hands over an owned full-buffer Uint8Array;
-    // otherwise copy into an owned ArrayBuffer so caller slices are never detached.
-    const canTransferDirectly =
-      Boolean(opts.transferInput) &&
-      gbra.byteOffset === 0 &&
-      gbra.byteLength === gbra.buffer.byteLength &&
-      gbra.buffer instanceof ArrayBuffer;
-    const owned = canTransferDirectly
-      ? (gbra.buffer as ArrayBuffer)
-      : (gbra.slice().buffer as ArrayBuffer);
+  transcode(gbra: Uint8Array, opts: WasmAudioTranscodeOptions): Promise<WasmAudioTranscodeResult> {
+    const id = this.nextId++;
+    const owned = toOwnedArrayBuffer(gbra, Boolean(opts.transferInput));
     const req: WasmAudioWorkerRequest = {
       id,
       kind: 'transcode',
@@ -150,18 +181,106 @@ export class WasmAudioWorkerClient implements WasmAudioDecoder {
       ...(this.wasmModuleUrl ? { wasmModuleUrl: this.wasmModuleUrl } : {}),
       ...(this.wasmBinaryUrl ? { wasmBinaryUrl: this.wasmBinaryUrl } : {}),
     };
+    return this.postRequest(req, [owned]);
+  }
 
-    return new Promise<WasmAudioTranscodeResult>((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      worker.postMessage(req, [owned]);
+  async transcodeStream(
+    body: ReadableStream<Uint8Array>,
+    opts: WasmAudioStreamOptions,
+  ): Promise<{ readonly totalBytes: number; readonly emittedFragments: number }> {
+    const { signal } = opts;
+    if (signal.aborted) {
+      void body.cancel().catch(() => undefined);
+      throw new DOMException('Aborted', 'AbortError');
+    }
+
+    const capturedEpoch = this.epoch;
+    await this.postRequest({
+      id: this.nextId++,
+      kind: 'stream-begin',
+      epoch: capturedEpoch,
+      sequenceNumber: opts.sequenceNumber,
+      targetChannels: opts.targetChannels,
+      reset: opts.reset,
+      needInit: opts.needInit,
+      ...(this.wasmModuleUrl ? { wasmModuleUrl: this.wasmModuleUrl } : {}),
+      ...(this.wasmBinaryUrl ? { wasmBinaryUrl: this.wasmBinaryUrl } : {}),
     });
+
+    const reader = body.getReader();
+    const onAbort = () => {
+      void reader.cancel().catch(() => undefined);
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+
+    let totalBytes = 0;
+    let emittedFragments = 0;
+    let completed = false;
+    try {
+      while (!signal.aborted) {
+        const { done, value } = await reader.read();
+        if (done) {
+          completed = !signal.aborted;
+          break;
+        }
+        if (!value || value.byteLength === 0) continue;
+        totalBytes += value.byteLength;
+        opts.onBytes?.(value.byteLength);
+
+        const owned = toOwnedArrayBuffer(value, true);
+        const res = await this.postRequest(
+          {
+            id: this.nextId++,
+            kind: 'stream-feed',
+            epoch: capturedEpoch,
+            chunk: owned,
+            emitThresholdFrames: opts.emitThresholdFrames,
+          },
+          [owned],
+        );
+        if (signal.aborted) break;
+        if (res.initSegment?.byteLength || res.mediaSegment?.byteLength) {
+          emittedFragments += 1;
+          opts.onFragment(res);
+        }
+      }
+    } finally {
+      signal.removeEventListener('abort', onAbort);
+      if (!completed) {
+        await reader.cancel().catch(() => undefined);
+      }
+      try {
+        reader.releaseLock();
+      } catch {
+        // Ignore if lock was already released.
+      }
+    }
+
+    if (signal.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+
+    const tail = await this.postRequest({
+      id: this.nextId++,
+      kind: 'stream-finish',
+      epoch: capturedEpoch,
+      flushEof: opts.flushEof,
+    });
+    if (signal.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    if (tail.initSegment?.byteLength || tail.mediaSegment?.byteLength) {
+      emittedFragments += 1;
+      opts.onFragment(tail);
+    }
+
+    return { totalBytes, emittedFragments };
   }
 
   reset(): void {
     this.epoch += 1;
     if (!this.worker || this.destroyed) return;
-    const id = this.nextId;
-    this.nextId += 1;
+    const id = this.nextId++;
     this.worker.postMessage({ id, kind: 'reset', epoch: this.epoch } satisfies WasmAudioWorkerRequest);
   }
 

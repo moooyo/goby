@@ -244,8 +244,8 @@ func (r *stubCatalogRepo) syncToPG(t *testing.T) {
 					}
 				}
 				for _, seg := range v.Segments {
-					if _, err := r.pool.Exec(ctx, `INSERT INTO playable_segments (version_id, part_index, asset_id, start_ms, end_ms, playlist_ref) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING`,
-						verID, seg.PartIndex, seg.AssetID, seg.StartMS, seg.EndMS, seg.PlaylistRef); err != nil {
+					if _, err := r.pool.Exec(ctx, `INSERT INTO playable_segments (version_id, part_index, asset_id, start_ms, end_ms) VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`,
+						verID, seg.PartIndex, seg.AssetID, seg.StartMS, seg.EndMS); err != nil {
 						t.Fatalf("seed segment: %v", err)
 					}
 				}

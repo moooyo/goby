@@ -1,6 +1,11 @@
-// WebVTT / SRT subtitle adapter: handles local & server text cue loading,
-// fast-path in-place VTTCue offset/line mutation, and debounced Blob URL sync.
+// Unified WebVTT / SRT subtitle adapter: parses cues once into ParsedVttCue[]
+// and drives primary DOM subtitle rendering via VideoFrameSync (matching the
+// secondary subtitle pipeline), eliminating VTTCue baseline mutation and 250ms
+// Blob URL rebuild churn. Lazily mounts a native `<track>` Blob ONLY when Safari
+// enters native video fullscreen or native video Picture-in-Picture.
 
+import { findActiveVttCues, parseWebVttCues, type ParsedVttCue } from '../dualSubtitle.ts';
+import { VideoFrameSync, type VideoFrameSyncEvent } from '../frameSync.ts';
 import { applyVttBottomOffset, shiftVttTimestamps, srtToWebVtt } from '../vtt.ts';
 import type {
   SubtitleAdapter,
@@ -9,21 +14,20 @@ import type {
   VttSubtitleSource,
 } from './types.ts';
 
-interface VttCueBaseline {
-  readonly cue: VTTCue;
-  readonly origStart: number;
-  readonly origEnd: number;
-  readonly origLine: number | 'auto';
-  readonly hadExplicitLine: boolean;
+const EMPTY_LINES: readonly string[] = [];
+
+function sameLines(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
 }
 
 export interface VttSubtitleAdapterDeps {
   readonly fetchImpl?: typeof fetch;
   readonly createBlobUrl?: (vttText: string) => string;
   readonly revokeBlobUrl?: (url: string) => void;
-  readonly setTimeoutImpl?: (cb: () => void, ms: number) => number;
-  readonly clearTimeoutImpl?: (id: number) => void;
-  readonly blobSyncDebounceMs?: number;
 }
 
 function defaultCreateBlobUrl(vttText: string): string {
@@ -39,6 +43,16 @@ function buildProcessedVtt(rawVtt: string, offsetMs: number, bottomOffset: numbe
   return applyVttBottomOffset(shifted, bottomOffset);
 }
 
+function isVideoInNativeSurface(video: HTMLVideoElement): boolean {
+  const webkitFs = Boolean(
+    (video as HTMLVideoElement & { webkitDisplayingFullscreen?: boolean })
+      .webkitDisplayingFullscreen,
+  );
+  const nativePip =
+    typeof document !== 'undefined' && document.pictureInPictureElement === video;
+  return webkitFs || nativePip;
+}
+
 export class VttSubtitleAdapter implements SubtitleAdapter {
   readonly kind = 'vtt' as const;
 
@@ -46,20 +60,17 @@ export class VttSubtitleAdapter implements SubtitleAdapter {
   private readonly fetchImpl: typeof fetch;
   private readonly createBlobUrl: (vttText: string) => string;
   private readonly revokeBlobUrl: (url: string) => void;
-  private readonly setTimeoutImpl: (cb: () => void, ms: number) => number;
-  private readonly clearTimeoutImpl: (id: number) => void;
-  private readonly blobSyncDebounceMs: number;
   private readonly abortController = new AbortController();
 
   private ctx: SubtitleAdapterMountContext | null = null;
   private rawVtt = '';
+  private cues: readonly ParsedVttCue[] = [];
+  private lastLines: readonly string[] = EMPTY_LINES;
+  private frameSync: VideoFrameSync | null = null;
+  private nativeSurfaceActive = false;
   private blobUrl = '';
   private offsetMs = 0;
   private bottomOffset = 0;
-  private appliedOffsetMs = 0;
-  private appliedBottomOffset = 0;
-  private baseline: { url: string; entries: VttCueBaseline[] } | null = null;
-  private blobSyncTimer: number | null = null;
   private destroyed = false;
 
   constructor(source: VttSubtitleSource, deps: VttSubtitleAdapterDeps = {}) {
@@ -67,11 +78,6 @@ export class VttSubtitleAdapter implements SubtitleAdapter {
     this.fetchImpl = deps.fetchImpl ?? ((input, init) => fetch(input, init));
     this.createBlobUrl = deps.createBlobUrl ?? defaultCreateBlobUrl;
     this.revokeBlobUrl = deps.revokeBlobUrl ?? defaultRevokeBlobUrl;
-    this.setTimeoutImpl =
-      deps.setTimeoutImpl ?? ((cb, ms) => globalThis.setTimeout(cb, ms) as unknown as number);
-    this.clearTimeoutImpl =
-      deps.clearTimeoutImpl ?? ((id) => globalThis.clearTimeout(id as unknown as ReturnType<typeof setTimeout>));
-    this.blobSyncDebounceMs = deps.blobSyncDebounceMs ?? 250;
   }
 
   mount(ctx: SubtitleAdapterMountContext): void {
@@ -79,14 +85,18 @@ export class VttSubtitleAdapter implements SubtitleAdapter {
     this.ctx = ctx;
     this.offsetMs = ctx.offsetMs;
     this.bottomOffset = ctx.bottomOffset;
+    this.nativeSurfaceActive = isVideoInNativeSurface(ctx.video);
     ctx.assHost?.replaceChildren();
+    ctx.onVttBlobUrlChange('');
+    this.emitLines(EMPTY_LINES);
+
+    this.attachNativeSurfaceListeners(ctx.video);
 
     if (this.source.origin === 'local') {
-      this.publishRawVtt(this.source.rawVtt);
+      this.activateRawVtt(this.source.rawVtt);
       return;
     }
 
-    ctx.onVttBlobUrlChange('');
     const url = this.source.url;
     void (async () => {
       try {
@@ -97,11 +107,13 @@ export class VttSubtitleAdapter implements SubtitleAdapter {
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
         const raw = await resp.text();
         if (this.destroyed || this.abortController.signal.aborted) return;
-        this.publishRawVtt(srtToWebVtt(raw));
+        this.activateRawVtt(srtToWebVtt(raw));
       } catch {
         if (!this.destroyed && !this.abortController.signal.aborted) {
           this.rawVtt = '';
-          this.ctx?.onVttBlobUrlChange('');
+          this.cues = [];
+          this.emitLines(EMPTY_LINES);
+          this.clearNativeBlob();
         }
       }
     })();
@@ -119,144 +131,142 @@ export class VttSubtitleAdapter implements SubtitleAdapter {
 
   setOffset(offsetMs: number, bottomOffset?: number): void {
     if (this.destroyed) return;
+    const prevOffset = this.offsetMs;
+    const prevBottom = this.bottomOffset;
     this.offsetMs = offsetMs;
     if (bottomOffset !== undefined) {
       this.bottomOffset = bottomOffset;
     }
-
-    if (!this.rawVtt || !this.blobUrl || !this.ctx) {
+    if (this.offsetMs === prevOffset && this.bottomOffset === prevBottom) {
+      return;
+    }
+    if (!this.rawVtt || !this.ctx) {
       return;
     }
 
-    // Skip redundant rebuild if the Blob was just created with these exact values.
-    if (
-      this.offsetMs === this.appliedOffsetMs &&
-      this.bottomOffset === this.appliedBottomOffset
-    ) {
-      return;
-    }
-
-    // Fast path: mutate loaded VTTCue instances in-place to avoid remounting
-    // <track> and flickering on every slider tick.
-    const video = this.ctx.video;
-    const activeTrack =
-      video?.textTracks && video.textTracks.length > 0
-        ? video.textTracks[video.textTracks.length - 1]
-        : null;
-    const cueList = activeTrack?.cues;
-
-    if (cueList && cueList.length > 0) {
-      if (!this.baseline || this.baseline.url !== this.blobUrl) {
-        const baseOffsetSec = this.appliedOffsetMs / 1000;
-        const baseBottom = this.appliedBottomOffset;
-        const entries: VttCueBaseline[] = [];
-        for (let i = 0; i < cueList.length; i += 1) {
-          const cue = cueList[i] as VTTCue;
-          const origLine = cue.line;
-          const hadExplicitLine =
-            baseBottom > 0
-              ? origLine !== 'auto' &&
-                origLine !== Math.max(50, Math.min(96, 96 - Math.round(baseBottom)))
-              : origLine !== 'auto';
-          entries.push({
-            cue,
-            origStart: Math.max(0, cue.startTime - baseOffsetSec),
-            origEnd: Math.max(0.001, cue.endTime - baseOffsetSec),
-            origLine: hadExplicitLine ? origLine : 'auto',
-            hadExplicitLine,
-          });
-        }
-        this.baseline = { url: this.blobUrl, entries };
+    if (this.offsetMs !== prevOffset) {
+      if (this.frameSync) {
+        this.frameSync.requestImmediateRender({ force: true });
+      } else {
+        this.syncDomCueAt(this.ctx.video.currentTime);
       }
-
-      const deltaSec = this.offsetMs / 1000;
-      const clampedBottom = Math.round(Math.min(16, Math.max(0, this.bottomOffset)));
-      const nextLine: number | 'auto' =
-        clampedBottom > 0 ? Math.max(50, Math.min(96, 96 - clampedBottom)) : 'auto';
-      for (const entry of this.baseline.entries) {
-        const nextStart = Math.max(0, entry.origStart + deltaSec);
-        const nextEnd = Math.max(nextStart + 0.001, entry.origEnd + deltaSec);
-        entry.cue.startTime = nextStart;
-        entry.cue.endTime = nextEnd;
-        if (!entry.hadExplicitLine) {
-          entry.cue.line = nextLine;
-        }
-      }
-      this.appliedOffsetMs = this.offsetMs;
-      this.appliedBottomOffset = this.bottomOffset;
-
-      // Debounce syncing the underlying Blob URL once slider movement settles so
-      // native fullscreen / PiP re-reads also observe the finalized VTT payload.
-      this.clearBlobSyncTimer();
-      const capturedRaw = this.rawVtt;
-      const capturedOffset = this.offsetMs;
-      const capturedBottom = this.bottomOffset;
-      this.blobSyncTimer = this.setTimeoutImpl(() => {
-        this.blobSyncTimer = null;
-        if (this.destroyed || this.rawVtt !== capturedRaw || !this.rawVtt) return;
-        const processed = buildProcessedVtt(capturedRaw, capturedOffset, capturedBottom);
-        const nextUrl = this.createBlobUrl(processed);
-        if (this.blobUrl) {
-          this.revokeBlobUrl(this.blobUrl);
-        }
-        this.blobUrl = nextUrl;
-        this.baseline = null;
-        this.ctx?.onVttBlobUrlChange(nextUrl);
-      }, this.blobSyncDebounceMs);
-      return;
     }
 
-    // Fallback when browser has not yet parsed VTTCue objects: regenerate Blob URL.
-    this.clearBlobSyncTimer();
-    const processed = buildProcessedVtt(this.rawVtt, this.offsetMs, this.bottomOffset);
-    const nextUrl = this.createBlobUrl(processed);
-    this.revokeBlobUrl(this.blobUrl);
-    this.blobUrl = nextUrl;
-    this.appliedOffsetMs = this.offsetMs;
-    this.appliedBottomOffset = this.bottomOffset;
-    this.baseline = null;
-    this.ctx.onVttBlobUrlChange(nextUrl);
+    // Only rebuild a native <track> Blob if Safari native fullscreen / PiP is active.
+    if (this.nativeSurfaceActive) {
+      this.publishNativeBlob();
+    }
   }
 
   resize(): void {
-    // Native WebVTT <track> cues scale automatically with the <video> element.
+    // DOM overlay cues scale automatically via CSS tokens.
   }
 
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
     this.abortController.abort();
-    this.clearBlobSyncTimer();
-    if (this.blobUrl) {
-      this.revokeBlobUrl(this.blobUrl);
-      this.blobUrl = '';
+    if (this.ctx) {
+      this.detachNativeSurfaceListeners(this.ctx.video);
     }
-    this.baseline = null;
+    this.frameSync?.stop();
+    this.frameSync = null;
+    this.clearNativeBlob();
+    this.emitLines(EMPTY_LINES);
+    this.cues = [];
     this.rawVtt = '';
     this.ctx = null;
   }
 
-  private publishRawVtt(rawVtt: string): void {
+  private activateRawVtt(rawVtt: string): void {
     if (this.destroyed || !this.ctx) return;
     this.rawVtt = rawVtt;
-    const appliedOffset = this.offsetMs;
-    const appliedBottom = this.bottomOffset;
-    const processed = buildProcessedVtt(rawVtt, appliedOffset, appliedBottom);
+    this.cues = parseWebVttCues(rawVtt);
+
+    this.frameSync?.stop();
+    this.frameSync = new VideoFrameSync({
+      video: this.ctx.video,
+      onFrame: this.handleFrame,
+    });
+    this.frameSync.start();
+    this.syncDomCueAt(this.ctx.video.currentTime);
+
+    if (this.nativeSurfaceActive) {
+      this.publishNativeBlob();
+    }
+  }
+
+  private readonly handleFrame = (event: VideoFrameSyncEvent): void => {
+    if (this.destroyed) return;
+    this.syncDomCueAt(event.mediaTimeSec);
+  };
+
+  private syncDomCueAt(mediaTimeSec: number): void {
+    if (this.destroyed) return;
+    if (this.nativeSurfaceActive || this.cues.length === 0 || !Number.isFinite(mediaTimeSec)) {
+      this.emitLines(EMPTY_LINES);
+      return;
+    }
+    const next = findActiveVttCues(this.cues, mediaTimeSec * 1000, this.offsetMs);
+    this.emitLines(next.length === 0 ? EMPTY_LINES : next);
+  }
+
+  private emitLines(lines: readonly string[]): void {
+    if (sameLines(this.lastLines, lines)) return;
+    this.lastLines = lines;
+    this.ctx?.onVttLinesChange?.(lines);
+  }
+
+  private publishNativeBlob(): void {
+    if (this.destroyed || !this.ctx || !this.rawVtt) return;
+    const processed = buildProcessedVtt(this.rawVtt, this.offsetMs, this.bottomOffset);
     const nextUrl = this.createBlobUrl(processed);
     if (this.blobUrl) {
       this.revokeBlobUrl(this.blobUrl);
     }
     this.blobUrl = nextUrl;
-    this.appliedOffsetMs = appliedOffset;
-    this.appliedBottomOffset = appliedBottom;
-    this.baseline = null;
     this.ctx.onVttBlobUrlChange(nextUrl);
   }
 
-  private clearBlobSyncTimer(): void {
-    if (this.blobSyncTimer !== null) {
-      this.clearTimeoutImpl(this.blobSyncTimer);
-      this.blobSyncTimer = null;
+  private clearNativeBlob(): void {
+    if (this.blobUrl) {
+      this.revokeBlobUrl(this.blobUrl);
+      this.blobUrl = '';
     }
+    this.ctx?.onVttBlobUrlChange('');
+  }
+
+  private readonly onEnterNativeSurface = (): void => {
+    if (this.destroyed || this.nativeSurfaceActive) return;
+    this.nativeSurfaceActive = true;
+    this.emitLines(EMPTY_LINES);
+    if (this.rawVtt) {
+      this.publishNativeBlob();
+    }
+  };
+
+  private readonly onExitNativeSurface = (): void => {
+    if (this.destroyed || !this.nativeSurfaceActive) return;
+    this.nativeSurfaceActive = false;
+    this.clearNativeBlob();
+    if (this.ctx) {
+      this.syncDomCueAt(this.ctx.video.currentTime);
+    }
+  };
+
+  private attachNativeSurfaceListeners(video: HTMLVideoElement): void {
+    if (typeof video.addEventListener !== 'function') return;
+    video.addEventListener('webkitbeginfullscreen', this.onEnterNativeSurface);
+    video.addEventListener('webkitendfullscreen', this.onExitNativeSurface);
+    video.addEventListener('enterpictureinpicture', this.onEnterNativeSurface);
+    video.addEventListener('leavepictureinpicture', this.onExitNativeSurface);
+  }
+
+  private detachNativeSurfaceListeners(video: HTMLVideoElement): void {
+    if (typeof video.removeEventListener !== 'function') return;
+    video.removeEventListener('webkitbeginfullscreen', this.onEnterNativeSurface);
+    video.removeEventListener('webkitendfullscreen', this.onExitNativeSurface);
+    video.removeEventListener('enterpictureinpicture', this.onEnterNativeSurface);
+    video.removeEventListener('leavepictureinpicture', this.onExitNativeSurface);
   }
 }

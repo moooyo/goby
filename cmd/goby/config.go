@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -76,6 +77,7 @@ type Config struct {
 
 	// Search & Compute
 	SearchBin        string
+	SearchIndexDir   string
 	HWBackend        string
 	HWDevice         string
 	HelperBin        string
@@ -262,6 +264,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 
 		// Search & Compute
 		SearchBin:        p.str("GOBY_SEARCH_BIN", ""),
+		SearchIndexDir:   p.str("GOBY_SEARCH_DIR", ""),
 		HWBackend:        p.lower("GOBY_HW_BACKEND", ""),
 		HWDevice:         p.str("GOBY_HW_DEVICE", ""),
 		HelperBin:        p.str("GOBY_MEDIA_WORKER_BIN", ""),
@@ -288,6 +291,9 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	}
 	if p.err != nil {
 		return Config{}, p.err
+	}
+	if cfg.SearchIndexDir == "" && cfg.BlobDir != "" {
+		cfg.SearchIndexDir = filepath.Join(cfg.BlobDir, "search")
 	}
 	if cfg.AutoSecrets {
 		sec, secFile, err := identity.EnsureAutoTicketSecret(cfg.SecretsFile, cfg.BlobDir, cfg.TicketSecret)
@@ -365,6 +371,8 @@ func (c Config) validateSecurityAndMetadata() error {
 	}
 	for _, f := range []struct{ env, val string }{
 		{"GOBY_HW_DEVICE", c.HWDevice},
+		{"GOBY_SEARCH_BIN", c.SearchBin},
+		{"GOBY_SEARCH_DIR", c.SearchIndexDir},
 		{"GOBY_MEDIA_WORKER_BIN", c.HelperBin},
 		{"GOBY_GPU_CACHE_DIR", c.GPUCacheDir},
 		{"GOBY_FONT_DIR", c.FontDir},
@@ -418,6 +426,9 @@ func (c Config) withDefaults() Config {
 	}
 	if strings.TrimSpace(c.LogLevel) == "" {
 		c.LogLevel = defaultLogLevel
+	}
+	if strings.TrimSpace(c.SearchIndexDir) == "" && strings.TrimSpace(c.BlobDir) != "" {
+		c.SearchIndexDir = filepath.Join(strings.TrimSpace(c.BlobDir), "search")
 	}
 	return c
 }

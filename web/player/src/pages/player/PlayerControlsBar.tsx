@@ -1,7 +1,6 @@
 import { memo, useEffect, useState, type RefObject } from 'react';
-import type { PlaybackMarker, PlaybackSubtitleTrack } from '../../lib/api.ts';
+import type { PlaybackMarker } from '../../lib/api.ts';
 import { formatSubtitleLabel, formatTimestampMs } from '../../lib/format.ts';
-import type { QualityOption } from '../../lib/quality.ts';
 import { formatPlaybackSpeedLabel, PLAYBACK_SPEED_OPTIONS } from '../../lib/upNext.ts';
 import { formatSubtitleOffsetMs } from '../../lib/preferences.ts';
 import { Icon } from '../../components/Icons';
@@ -9,6 +8,7 @@ import type { DownloadMeter } from '../../lib/downloadMeter.ts';
 import { computeBufferAheadSec } from '../../lib/playerStats.ts';
 import type { PlaybackClock } from './playbackClock.ts';
 import { shallowEqual, usePlayerController, usePlayerSelector } from './playerContext.tsx';
+import { usePlayerUI } from './playerUIContext.tsx';
 import { blurOnPointerClick } from './types.ts';
 import { useScrubPreview } from './useScrubPreview.ts';
 
@@ -254,96 +254,52 @@ function BufferStatus({
   </span>;
 }
 
-export interface PlayerControlsBarProps {
-  resetScrubRef: RefObject<() => void>;
-  subTuneAnchorRef: RefObject<HTMLDivElement | null>;
-  videoRef?: RefObject<HTMLVideoElement | null>;
-  isChromeHidden: boolean;
-  isFullscreen?: boolean;
-  effectiveDurationMs: number;
-  chapters: readonly PlaybackMarker[];
-  activeChapter: PlaybackMarker | null;
-  qualityOptions: readonly QualityOption[];
-  activeQualityOptionId: string;
-  secondarySubCandidates: readonly PlaybackSubtitleTrack[];
-  hasLocalSubtitle: boolean;
-  showSubTune: boolean;
-  canUpdatePrefs: boolean;
-  subFontScale: number;
-  subBgOpacity: number;
-  subBottomOffset: number;
-  subBrightness: number;
-  showMobileSheet: boolean;
-  pipSupported: boolean;
-  onHoverChange: (hovering: boolean) => void;
-  onFocusChange: (focused: boolean) => void;
-  onWakeChrome: () => void;
-  onScrubbingChange: (scrubbing: boolean) => void;
-  onTogglePlayPause: () => void;
-  onSeekByMs: (deltaMs: number) => void;
-  onToggleMute: () => void;
-  onVolumeChange: (nextVol: number) => void;
-  onSelectChapter: (startMs: number) => void;
-  onQualityChange: (nextId: string) => void;
-  onAudioChange: (nextIdx: number) => void;
-  onSubtitleChange: (nextIdx: number) => void;
-  onToggleSubTune: () => void;
-  onCloseSubTune: () => void;
-  onSubFontScaleChange: (next: number) => void;
-  onSubBgOpacityChange: (next: number) => void;
-  onSubBottomOffsetChange: (next: number) => void;
-  onSubBrightnessChange: (next: number) => void;
-  onPlaybackRateChange: (nextRate: number) => void;
-  onToggleMobileSheet: () => void;
-  onTogglePip: () => void;
-  onToggleFullscreen: () => void;
-}
-
-export const PlayerControlsBar = memo(function PlayerControlsBar({
-  resetScrubRef,
-  subTuneAnchorRef,
-  videoRef,
-  isChromeHidden,
-  isFullscreen = false,
-  effectiveDurationMs,
-  chapters,
-  activeChapter,
-  qualityOptions,
-  activeQualityOptionId,
-  secondarySubCandidates,
-  hasLocalSubtitle,
-  showSubTune,
-  canUpdatePrefs,
-  subFontScale,
-  subBgOpacity,
-  subBottomOffset,
-  subBrightness,
-  showMobileSheet,
-  pipSupported,
-  onHoverChange,
-  onFocusChange,
-  onWakeChrome,
-  onScrubbingChange,
-  onTogglePlayPause,
-  onSeekByMs,
-  onToggleMute,
-  onVolumeChange,
-  onSelectChapter,
-  onQualityChange,
-  onAudioChange,
-  onSubtitleChange,
-  onToggleSubTune,
-  onCloseSubTune,
-  onSubFontScaleChange,
-  onSubBgOpacityChange,
-  onSubBottomOffsetChange,
-  onSubBrightnessChange,
-  onPlaybackRateChange,
-  onToggleMobileSheet,
-  onTogglePip,
-  onToggleFullscreen,
-}: PlayerControlsBarProps) {
+export const PlayerControlsBar = memo(function PlayerControlsBar() {
   const controller = usePlayerController();
+  const {
+    resetScrubRef,
+    subTuneAnchorRef,
+    videoRef,
+    isChromeHidden,
+    isFullscreen,
+    effectiveDurationMs,
+    chapters,
+    activeChapter,
+    qualityOptions,
+    activeQualityOptionId,
+    secondarySubCandidates,
+    hasLocalSubtitle,
+    showSubTune,
+    canUpdatePrefs,
+    subFontScale,
+    subBgOpacity,
+    subBottomOffset,
+    subBrightness,
+    showMobileSheet,
+    pipSupported,
+    onHoverChange,
+    onFocusChange,
+    onWakeChrome,
+    onScrubbingChange,
+    onTogglePlayPause,
+    onSeekByMs,
+    onToggleMute,
+    onVolumeChange,
+    onSelectChapter,
+    onQualityChange,
+    onAudioChange,
+    onSubtitleChange,
+    onToggleSubTune,
+    onCloseSubTune,
+    onSubFontScaleChange,
+    onSubBgOpacityChange,
+    onSubBottomOffsetChange,
+    onSubBrightnessChange,
+    onPlaybackRateChange,
+    onToggleMobileSheet,
+    onTogglePip,
+    onToggleFullscreen,
+  } = usePlayerUI();
   const meter = controller.getDownloadMeter();
   const playbackClock = controller.playbackClock;
   const onSecondarySubtitleChange = controller.setSecondarySubtitleTrack;

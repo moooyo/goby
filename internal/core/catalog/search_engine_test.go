@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -525,4 +526,316 @@ func TestSearchSyncerTransientSweepErrorRetainsNeedsSweepAndResetsBackoff(t *tes
 		defer eng.mu.Unlock()
 		return slices.Contains(eng.upsertedIDs, int64(2))
 	})
+}
+
+type diskAwareTestEngine struct {
+	syncTestEngine
+	insertedIDs       []int64
+	watermarks        []int64
+	watermarkReady    bool
+	watermarkMS       int64
+	everMarkedUnready bool
+	setWatermarkCalls int
+}
+
+func (e *diskAwareTestEngine) SetReady(ready bool) {
+	e.mu.Lock()
+	if !ready {
+		e.everMarkedUnready = true
+	}
+	e.ready = ready
+	e.mu.Unlock()
+}
+
+func (e *diskAwareTestEngine) Stats(context.Context) (search.Stats, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.statsCalls++
+	return search.Stats{
+		SchemaVersion:   search.SchemaVersion,
+		DocCount:        e.docCount,
+		SegmentCount:    1,
+		LastIndexedAtMS: e.watermarkMS,
+		Ready:           e.watermarkReady,
+	}, nil
+}
+
+func (e *diskAwareTestEngine) InsertBatch(_ context.Context, docs []search.Document, _ bool) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, d := range docs {
+		e.insertedIDs = append(e.insertedIDs, d.ItemID)
+	}
+	e.docCount += uint64(len(docs))
+	return nil
+}
+
+func (e *diskAwareTestEngine) SetWatermark(_ context.Context, lastIndexedAtMS int64, ready bool, commit bool) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.setWatermarkCalls++
+	if commit {
+		e.commitCalls++
+		if e.commitErr != nil {
+			return e.commitErr
+		}
+	}
+	if !ready {
+		e.everMarkedUnready = true
+	}
+	e.watermarkMS = lastIndexedAtMS
+	e.watermarkReady = ready
+	e.ready = ready
+	e.watermarks = append(e.watermarks, lastIndexedAtMS)
+	return nil
+}
+
+func (e *diskAwareTestEngine) PersistedWatermark() (int64, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.watermarkMS, e.watermarkReady
+}
+
+type pagedSweepRow struct {
+	id        int64
+	updatedAt time.Time
+	deleted   bool
+}
+
+type pagedSyncTestStore struct {
+	syncTestStore
+	rows         []pagedSweepRow
+	pageCalls    int
+	failOnCall   int
+	maxPageLimit int
+}
+
+func (s *pagedSyncTestStore) FetchSearchItemIDsUpdatedPage(
+	_ context.Context,
+	afterUpdatedAt time.Time,
+	afterItemID int64,
+	limit int,
+) ([]int64, []int64, searchSweepCursor, int, time.Time, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pageCalls++
+	if limit > s.maxPageLimit {
+		s.maxPageLimit = limit
+	}
+	if s.failOnCall > 0 && s.pageCalls == s.failOnCall {
+		return nil, nil, searchSweepCursor{}, 0, time.Time{}, errors.New("injected page error")
+	}
+	sorted := slices.Clone(s.rows)
+	slices.SortFunc(sorted, func(a, b pagedSweepRow) int {
+		if a.updatedAt.Before(b.updatedAt) {
+			return -1
+		}
+		if a.updatedAt.After(b.updatedAt) {
+			return 1
+		}
+		if a.id < b.id {
+			return -1
+		}
+		if a.id > b.id {
+			return 1
+		}
+		return 0
+	})
+	var (
+		upserts  []int64
+		deletes  []int64
+		cursor   = searchSweepCursor{UpdatedAt: afterUpdatedAt.UTC(), ItemID: afterItemID}
+		rowCount int
+	)
+	for _, r := range sorted {
+		if r.updatedAt.Before(afterUpdatedAt) || (r.updatedAt.Equal(afterUpdatedAt) && r.id <= afterItemID) {
+			continue
+		}
+		if rowCount >= limit {
+			break
+		}
+		rowCount++
+		cursor = searchSweepCursor{UpdatedAt: r.updatedAt.UTC(), ItemID: r.id}
+		if r.deleted {
+			deletes = append(deletes, r.id)
+		} else {
+			upserts = append(upserts, r.id)
+		}
+	}
+	return upserts, deletes, cursor, rowCount, s.currentNowLocked(), nil
+}
+
+func TestSearchSyncerWarmStartupSkipsRebuildWithZeroDowntime(t *testing.T) {
+	ctx := t.Context()
+	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	t1 := t0.Add(30 * time.Second)
+
+	eng := &diskAwareTestEngine{
+		watermarkMS:    t0.UnixMilli(),
+		watermarkReady: true,
+	}
+	eng.ready = true
+	eng.docCount = 100
+
+	store := &syncTestStore{
+		pgNow: t1,
+		docsByID: map[int64]search.Document{
+			500: {ItemID: 500, LibraryID: 1, Kind: "movie", Title: "Added While Offline"},
+		},
+		updatedAt:  map[int64]time.Time{500: t0.Add(5 * time.Second)},
+		deletedAt:  map[int64]time.Time{},
+		activeLibs: []int64{1},
+	}
+
+	sy := NewSearchSyncer(store, eng, SearchSyncerConfig{BatchSize: 100})
+	if err := sy.Sync(ctx); err != nil {
+		t.Fatalf("warm startup Sync: %v", err)
+	}
+	if eng.resetCalls != 0 {
+		t.Fatalf("warm startup called Reset %d times, want 0", eng.resetCalls)
+	}
+	if eng.everMarkedUnready {
+		t.Fatal("warm startup must never mark ready=false")
+	}
+	if !eng.Ready() {
+		t.Fatal("engine must remain Ready throughout warm startup")
+	}
+	if !slices.Contains(eng.upsertedIDs, int64(500)) {
+		t.Fatalf("warm catch-up sweep missed offline item 500: upserted=%v", eng.upsertedIDs)
+	}
+	if got := eng.watermarkMS; got != t1.UnixMilli() {
+		t.Fatalf("persisted watermark = %d, want %d", got, t1.UnixMilli())
+	}
+
+	// Simulate warm crash-restart where disk-backed index survived with watermark.
+	eng.triggerRestart()
+	if eng.everMarkedUnready || !eng.Ready() {
+		t.Fatal("warm crash-restart must keep engine Ready with zero downtime")
+	}
+	if sy.needsRebuildNow() {
+		t.Fatal("warm crash-restart must schedule incremental sweep, not FullRebuild")
+	}
+}
+
+func TestSearchSyncerColdRebuildUsesInsertBatchAndPersistsWatermark(t *testing.T) {
+	ctx := t.Context()
+	t0 := time.Date(2026, 6, 1, 14, 0, 0, 0, time.UTC)
+
+	eng := &diskAwareTestEngine{}
+	store := &syncTestStore{
+		pgNow: t0,
+		docsByID: map[int64]search.Document{
+			1: {ItemID: 1, LibraryID: 1, Kind: "movie", Title: "One"},
+			2: {ItemID: 2, LibraryID: 1, Kind: "movie", Title: "Two"},
+			3: {ItemID: 3, LibraryID: 1, Kind: "movie", Title: "Three"},
+		},
+		updatedAt:  map[int64]time.Time{},
+		deletedAt:  map[int64]time.Time{},
+		activeLibs: []int64{1},
+	}
+
+	sy := NewSearchSyncer(store, eng, SearchSyncerConfig{BatchSize: 2})
+	if err := sy.Sync(ctx); err != nil {
+		t.Fatalf("cold Sync: %v", err)
+	}
+	if eng.resetCalls != 1 {
+		t.Fatalf("resetCalls = %d, want 1", eng.resetCalls)
+	}
+	if len(eng.upsertedIDs) != 0 {
+		t.Fatalf("cold rebuild called UpsertBatch (%v), want InsertBatch only", eng.upsertedIDs)
+	}
+	if !slices.Equal(eng.insertedIDs, []int64{1, 2, 3}) {
+		t.Fatalf("insertedIDs = %v, want [1 2 3]", eng.insertedIDs)
+	}
+	if !eng.Ready() || !eng.watermarkReady || eng.watermarkMS != t0.UnixMilli() {
+		t.Fatalf("post-rebuild watermark = (%d, ready=%v), want (%d, true)", eng.watermarkMS, eng.watermarkReady, t0.UnixMilli())
+	}
+}
+
+func TestSearchSyncerBoundedKeysetSweepAndResumableWatermark(t *testing.T) {
+	ctx := t.Context()
+	t0 := time.Date(2026, 6, 2, 10, 0, 0, 0, time.UTC)
+	tEnd := t0.Add(60 * time.Second)
+
+	eng := &diskAwareTestEngine{
+		watermarkMS:    t0.UnixMilli(),
+		watermarkReady: true,
+	}
+	eng.ready = true
+
+	store := &pagedSyncTestStore{
+		syncTestStore: syncTestStore{
+			pgNow: tEnd,
+			docsByID: map[int64]search.Document{
+				10: {ItemID: 10, LibraryID: 1, Kind: "movie", Title: "M10"},
+				11: {ItemID: 11, LibraryID: 1, Kind: "movie", Title: "M11"},
+				12: {ItemID: 12, LibraryID: 1, Kind: "movie", Title: "M12"},
+				13: {ItemID: 13, LibraryID: 1, Kind: "movie", Title: "M13"},
+				14: {ItemID: 14, LibraryID: 1, Kind: "movie", Title: "M14"},
+			},
+			updatedAt:  map[int64]time.Time{},
+			deletedAt:  map[int64]time.Time{},
+			activeLibs: []int64{1},
+		},
+		rows: []pagedSweepRow{
+			{id: 10, updatedAt: t0.Add(1 * time.Second)},
+			{id: 11, updatedAt: t0.Add(2 * time.Second)},
+			{id: 12, updatedAt: t0.Add(3 * time.Second)},
+			{id: 99, updatedAt: t0.Add(4 * time.Second), deleted: true},
+			{id: 13, updatedAt: t0.Add(5 * time.Second)},
+			{id: 14, updatedAt: t0.Add(6 * time.Second)},
+		},
+	}
+
+	sy := NewSearchSyncer(store, eng, SearchSyncerConfig{
+		BatchSize:     2,
+		SweepPageSize: 2,
+	})
+	// Fail on page 2 to verify page 1's watermark was already persisted & committed.
+	store.failOnCall = 2
+	if err := sy.SweepUpdated(ctx); err == nil {
+		t.Fatal("expected SweepUpdated to fail on injected page 2 error")
+	}
+	if got := eng.watermarkMS; got != t0.Add(2*time.Second).UnixMilli() {
+		t.Fatalf("watermark after page 1 = %d, want %d", got, t0.Add(2*time.Second).UnixMilli())
+	}
+
+	// Clear injected error and finish remaining pages.
+	store.failOnCall = 0
+	if err := sy.SweepUpdated(ctx); err != nil {
+		t.Fatalf("recovery SweepUpdated: %v", err)
+	}
+	if store.maxPageLimit != 2 {
+		t.Fatalf("maxPageLimit = %d, want 2", store.maxPageLimit)
+	}
+	if store.pageCalls < 4 {
+		t.Fatalf("expected >=4 bounded keyset page queries, got %d", store.pageCalls)
+	}
+	for _, id := range []int64{10, 11, 12, 13, 14} {
+		if !slices.Contains(eng.upsertedIDs, id) {
+			t.Fatalf("missing upserted id %d in %v", id, eng.upsertedIDs)
+		}
+	}
+	if !slices.Contains(eng.deletedItems, int64(99)) {
+		t.Fatalf("missing soft-deleted id 99 in %v", eng.deletedItems)
+	}
+	if got := eng.watermarkMS; got != tEnd.UnixMilli() {
+		t.Fatalf("final persisted watermark = %d, want %d", got, tEnd.UnixMilli())
+	}
+}
+
+func TestSearchDocsQueriesUseBatchedEntitiesCTEWithoutLateral(t *testing.T) {
+	for name, sqlText := range map[string]string{
+		"by_ids":          searchDocsByIDsSQL,
+		"page_all":        searchDocsPageAllSQL,
+		"page_by_library": searchDocsPageByLibrarySQL,
+	} {
+		upper := strings.ToUpper(sqlText)
+		if strings.Contains(upper, "LATERAL") {
+			t.Fatalf("%s query still contains LATERAL:\n%s", name, sqlText)
+		}
+		if !strings.Contains(upper, "ENTS AS (") || !strings.Contains(upper, "WHERE IE.ITEM_ID IN (SELECT ID FROM PAGE)") || !strings.Contains(upper, "GROUP BY IE.ITEM_ID") {
+			t.Fatalf("%s query missing batched page-scoped ents CTE:\n%s", name, sqlText)
+		}
+	}
 }

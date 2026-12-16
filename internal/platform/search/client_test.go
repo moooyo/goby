@@ -59,6 +59,15 @@ func TestHelperSearchProcess(t *testing.T) {
 	}
 	defer func() { _ = f.Close() }()
 
+	var (
+		watermarkMS int64
+		readyFlag   bool
+	)
+	if os.Getenv("GOBY_TEST_WARM_HELLO") == "1" {
+		watermarkMS = 1700000000999
+		readyFlag = true
+	}
+
 	br := bufio.NewReader(f)
 	for {
 		var hdr [4]byte
@@ -80,12 +89,18 @@ func TestHelperSearchProcess(t *testing.T) {
 			_, _ = fmt.Fprintln(os.Stderr, "simulated fatal crash on reset")
 			os.Exit(137)
 		}
+		if op == opSetWatermark && len(payload) >= 19 {
+			watermarkMS = int64(binary.LittleEndian.Uint64(payload[9:17]))
+			readyFlag = payload[17] == 1
+		}
 		resp := wireResponse{
-			Seq:           seq,
-			OK:            true,
-			SchemaVersion: SchemaVersion,
-			DocCount:      7,
-			SegmentCount:  1,
+			Seq:             seq,
+			OK:              true,
+			SchemaVersion:   SchemaVersion,
+			DocCount:        7,
+			SegmentCount:    1,
+			LastIndexedAtMS: watermarkMS,
+			Ready:           readyFlag,
 		}
 		framed, err := encodeResponse(resp)
 		if err != nil {
@@ -239,5 +254,66 @@ func TestClientAutoRestartsAfterImmediatePostHelloCrash(t *testing.T) {
 				t.Fatalf("post-restart Stats = (%+v, %v, ready=%v), want DocCount=7 ready=true", st, err, client.Ready())
 			}
 		})
+	}
+}
+
+func TestClientWarmHelloIndexDirAndWatermarkRPCs(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	tmpDir := t.TempDir()
+	argsFile := filepath.Join(tmpDir, "args.txt")
+	indexDir := filepath.Join(tmpDir, "search-idx")
+	wrapper := filepath.Join(tmpDir, "fake-goby-search-warm.sh")
+	script := fmt.Sprintf(
+		"#!/bin/sh\nprintf '%%s\\n' \"$@\" > %q\nexec env GOBY_TEST_FAKE_SEARCH=1 GOBY_TEST_WARM_HELLO=1 %q -test.run=^TestHelperSearchProcess$\n",
+		argsFile, exe,
+	)
+	if err := os.WriteFile(wrapper, []byte(script), 0o755); err != nil {
+		t.Fatalf("write wrapper: %v", err)
+	}
+
+	client := NewClient(Config{
+		BinPath:        wrapper,
+		IndexDir:       indexDir,
+		StartupTimeout: 5 * time.Second,
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	if err := client.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = client.Close(ctx) }()
+
+	if !client.Ready() {
+		t.Fatal("client must be immediately Ready after warm hello")
+	}
+	wm, ready := client.PersistedWatermark()
+	if !ready || wm != 1700000000999 {
+		t.Fatalf("PersistedWatermark = (%d, %v), want (1700000000999, true)", wm, ready)
+	}
+
+	rawArgs, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatalf("read args file: %v", err)
+	}
+	if !strings.Contains(string(rawArgs), "--index-dir\n"+indexDir) {
+		t.Fatalf("expected --index-dir %s in child args, got:\n%s", indexDir, string(rawArgs))
+	}
+
+	if err := client.InsertBatch(ctx, []Document{{ItemID: 1, LibraryID: 1, Kind: "movie", Title: "Dune"}}, false); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	if err := client.SetWatermark(ctx, 1700000005000, true, true); err != nil {
+		t.Fatalf("SetWatermark: %v", err)
+	}
+	st, err := client.Stats(ctx)
+	if err != nil {
+		t.Fatalf("Stats: %v", err)
+	}
+	if !st.Ready || st.LastIndexedAtMS != 1700000005000 {
+		t.Fatalf("Stats after SetWatermark = %+v, want Ready=true LastIndexedAtMS=1700000005000", st)
 	}
 }

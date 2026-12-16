@@ -90,6 +90,71 @@ export type OperationCaller<Ops> = <K extends keyof Ops>(
     : [args: OperationCallArgs<Ops[K]>]
 ) => Promise<OperationResponse<Ops[K]>>;
 
+type OpPathParamKey<Op> = Op extends { pathParams: infer P } ? keyof P & string : never;
+type OpBodyType<Op> = Op extends { requestBody: infer B } ? B : never;
+
+export type OpNoArgs<Ops, K extends keyof Ops> = (
+  signal?: AbortSignal,
+) => Promise<OperationResponse<Ops[K]>>;
+
+export type OpWithBody<Ops, K extends keyof Ops> = (
+  body: OpBodyType<Ops[K]>,
+  signal?: AbortSignal,
+) => Promise<OperationResponse<Ops[K]>>;
+
+export type OpById<Ops, K extends keyof Ops> = (
+  id: number,
+  signal?: AbortSignal,
+) => Promise<OperationResponse<Ops[K]>>;
+
+export type OpByIdBody<Ops, K extends keyof Ops> = (
+  id: number,
+  body: OpBodyType<Ops[K]>,
+  signal?: AbortSignal,
+) => Promise<OperationResponse<Ops[K]>>;
+
+/** Typed 1-line operation binders eliminating repetitive SDK wrapper boilerplate. */
+export interface OperationBinders<Ops> {
+  noArgs<K extends keyof Ops>(
+    opId: K,
+    baseOptions?: Omit<HttpRequestOptions, 'signal'>,
+  ): OpNoArgs<Ops, K>;
+  withBody<K extends keyof Ops>(opId: K): OpWithBody<Ops, K>;
+  byId<K extends keyof Ops>(
+    opId: K,
+    param: OpPathParamKey<Ops[K]>,
+    validate?: (id: number) => number,
+  ): OpById<Ops, K>;
+  byIdBody<K extends keyof Ops>(
+    opId: K,
+    param: OpPathParamKey<Ops[K]>,
+    validate?: (id: number) => number,
+  ): OpByIdBody<Ops, K>;
+}
+
+export function createOperationBinders<Ops>(
+  call: OperationCaller<Ops>,
+): OperationBinders<Ops> {
+  const invoke = call as (opId: keyof Ops, args?: Record<string, unknown>) => Promise<unknown>;
+  return {
+    noArgs: (opId, baseOptions) => (signal) =>
+      invoke(opId, { options: baseOptions ? { ...baseOptions, signal } : { signal } }) as never,
+    withBody: (opId) => (body, signal) =>
+      invoke(opId, { body, options: { signal } }) as never,
+    byId: (opId, param, validate) => async (id, signal) =>
+      invoke(opId, {
+        path: { [param]: validate ? validate(id) : id },
+        options: { signal },
+      }) as never,
+    byIdBody: (opId, param, validate) => async (id, body, signal) =>
+      invoke(opId, {
+        path: { [param]: validate ? validate(id) : id },
+        body,
+        options: { signal },
+      }) as never,
+  };
+}
+
 interface ErrorEnvelopeLike {
   error?: {
     code?: string;

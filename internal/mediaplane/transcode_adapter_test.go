@@ -3,10 +3,8 @@ package mediaplane
 import (
 	"context"
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -466,7 +464,7 @@ func TestErrPoolBusyImplementsPoolExhaustedAndRetryAfter(t *testing.T) {
 	}
 }
 
-func TestTranscodeAdapterBuildSegmentRequestPOSIXIgnoresDemuxWindowReader(t *testing.T) {
+func TestTranscodeAdapterBuildSegmentRequestPOSIXPrefersLocalFDOverRemoteRangeURL(t *testing.T) {
 	tmpDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(tmpDir, "movie.mkv"), []byte("posix-movie"), 0o644); err != nil {
 		t.Fatalf("WriteFile: %v", err)
@@ -484,8 +482,8 @@ func TestTranscodeAdapterBuildSegmentRequestPOSIXIgnoresDemuxWindowReader(t *tes
 	defer func() { _ = memBackend.Close() }()
 
 	adapter := NewTranscodeAdapter(TranscodeAdapterConfig{})
-	stubDemux := func(context.Context, int64, int64) (io.ReadCloser, int64, error) {
-		return io.NopCloser(strings.NewReader("demux")), 0, nil
+	stubRangeURL := func(context.Context) (string, func(), error) {
+		return "http://127.0.0.1:18080/range/test", func() {}, nil
 	}
 
 	for _, tc := range []struct {
@@ -499,14 +497,13 @@ func TestTranscodeAdapterBuildSegmentRequestPOSIXIgnoresDemuxWindowReader(t *tes
 	} {
 		t.Run(tc.name+"_POSIX", func(t *testing.T) {
 			segReq, err := adapter.BuildSegmentRequest(context.Background(), TranscodeRequest{
-				Mode:              tc.mode,
-				Track:             tc.track,
-				AudioTrackIdx:     tc.audioIdx,
-				GridMS:            4000,
-				Asset:             AssetMeta{AssetID: 91, RelPath: "movie.mkv", DurationMS: 16_000},
-				Backend:           posixBackend,
-				DemuxWindowReader: stubDemux,
-				DemuxInputFormat:  "mp4",
+				Mode:               tc.mode,
+				Track:              tc.track,
+				AudioTrackIdx:      tc.audioIdx,
+				GridMS:             4000,
+				Asset:              AssetMeta{AssetID: 91, RelPath: "movie.mkv", DurationMS: 16_000},
+				Backend:            posixBackend,
+				OpenRemoteRangeURL: stubRangeURL,
 			})
 			if err != nil {
 				t.Fatalf("BuildSegmentRequest(posix): %v", err)
@@ -519,9 +516,8 @@ func TestTranscodeAdapterBuildSegmentRequestPOSIXIgnoresDemuxWindowReader(t *tes
 				t.Fatalf("OpenLocalFile: %v", err)
 			}
 			_ = f.Close()
-			if segReq.DemuxWindowReader != nil || segReq.DemuxInputFormat != "" || segReq.DemuxRemapped {
-				t.Fatalf("POSIX BuildSegmentRequest unexpectedly attached demux metadata: reader=%v fmt=%q remapped=%v",
-					segReq.DemuxWindowReader != nil, segReq.DemuxInputFormat, segReq.DemuxRemapped)
+			if segReq.OpenRemoteRangeURL != nil {
+				t.Fatal("POSIX BuildSegmentRequest unexpectedly attached OpenRemoteRangeURL")
 			}
 			if tc.mode == TranscodeModeWindowCMAF && segReq.WindowSpec.Input != "" {
 				t.Fatalf("POSIX WindowSpec.Input = %q, want empty", segReq.WindowSpec.Input)
@@ -533,14 +529,13 @@ func TestTranscodeAdapterBuildSegmentRequestPOSIXIgnoresDemuxWindowReader(t *tes
 
 		t.Run(tc.name+"_NonPOSIX", func(t *testing.T) {
 			segReq, err := adapter.BuildSegmentRequest(context.Background(), TranscodeRequest{
-				Mode:              tc.mode,
-				Track:             tc.track,
-				AudioTrackIdx:     tc.audioIdx,
-				GridMS:            4000,
-				Asset:             AssetMeta{AssetID: 92, RelPath: "movie.mkv", DurationMS: 16_000},
-				Backend:           memBackend,
-				DemuxWindowReader: stubDemux,
-				DemuxInputFormat:  "mp4",
+				Mode:               tc.mode,
+				Track:              tc.track,
+				AudioTrackIdx:      tc.audioIdx,
+				GridMS:             4000,
+				Asset:              AssetMeta{AssetID: 92, RelPath: "movie.mkv", DurationMS: 16_000},
+				Backend:            memBackend,
+				OpenRemoteRangeURL: stubRangeURL,
 			})
 			if err != nil {
 				t.Fatalf("BuildSegmentRequest(mem): %v", err)
@@ -548,15 +543,14 @@ func TestTranscodeAdapterBuildSegmentRequestPOSIXIgnoresDemuxWindowReader(t *tes
 			if segReq.OpenLocalFile != nil {
 				t.Fatal("expected nil OpenLocalFile for MemoryBackend")
 			}
-			if segReq.DemuxWindowReader == nil || segReq.DemuxInputFormat != "mp4" || !segReq.DemuxRemapped {
-				t.Fatalf("non-POSIX BuildSegmentRequest missing demux metadata: reader=%v fmt=%q remapped=%v",
-					segReq.DemuxWindowReader != nil, segReq.DemuxInputFormat, segReq.DemuxRemapped)
+			if segReq.OpenRemoteRangeURL == nil {
+				t.Fatal("non-POSIX BuildSegmentRequest missing OpenRemoteRangeURL")
 			}
-			if tc.mode == TranscodeModeWindowCMAF && segReq.WindowSpec.Input != "pipe:0" {
-				t.Fatalf("non-POSIX WindowSpec.Input = %q, want pipe:0", segReq.WindowSpec.Input)
+			if tc.mode == TranscodeModeWindowCMAF && segReq.WindowSpec.Input != "" {
+				t.Fatalf("non-POSIX WindowSpec.Input = %q, want empty", segReq.WindowSpec.Input)
 			}
-			if tc.mode == TranscodeModeAudioCMAF && segReq.AudioSpec.Input != "pipe:0" {
-				t.Fatalf("non-POSIX AudioSpec.Input = %q, want pipe:0", segReq.AudioSpec.Input)
+			if tc.mode == TranscodeModeAudioCMAF && segReq.AudioSpec.Input != "" {
+				t.Fatalf("non-POSIX AudioSpec.Input = %q, want empty", segReq.AudioSpec.Input)
 			}
 		})
 	}

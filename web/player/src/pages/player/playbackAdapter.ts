@@ -1,8 +1,6 @@
 import type { PlaybackSessionResponse } from '../../lib/api.ts';
-import {
-  NativeMediaFramePlayer,
-  type DetectedMseEngine,
-} from '../../lib/mediaframe/msePlayer.ts';
+import type { DetectedMseEngine } from '../../lib/mediaframe/mseDetect.ts';
+import type { NativeMediaFramePlayer } from '../../lib/mediaframe/msePlayer.ts';
 import { isHlsStream } from './types.ts';
 
 export type PlaybackAdapterKind = 'direct' | 'mse' | 'safari_hls';
@@ -222,43 +220,53 @@ export class MsePlaybackAdapter extends BaseVideoPlaybackAdapter {
       return;
     }
     this.bindElement();
-    const player = new NativeMediaFramePlayer(
-      {
-        video: this.ctx.video,
-        manifest,
-        resolveUrl: this.ctx.resolveUrl,
-        startSec: this.ctx.startSec,
-        parallelDownloads: this.ctx.parallelDownloads,
-        onBytes: this.ctx.onBytes,
-        initialAudioTrackIdx: this.ctx.initialAudioTrackIdx,
-        onReady: () => {
-          if (this.disposed) return;
-          this.ctx.onReady(this.nativePlayer?.getVideoVariants());
-          void this.ctx.video.play().catch(() => undefined);
-        },
-        onVideoVariantChanged: (variant, index) => {
-          if (this.disposed) return;
-          this.ctx.onVideoVariantChanged(variant, index);
-        },
-        onFallback: (reason, detail) => {
-          if (this.disposed) return;
-          this.nativePlayer = null;
-          this.ctx.onFallback(
-            reason,
-            detail,
-            this.ctx.video.canPlayType('application/vnd.apple.mpegurl') !== '',
-          );
-        },
-        onError: (msg, detail) => {
-          if (this.disposed) return;
-          this.nativePlayer = null;
-          this.ctx.onError(msg, detail);
-        },
-      },
-      this.engine,
-    );
-    this.nativePlayer = player;
-    player.attach();
+    void import('../../lib/mediaframe/msePlayer.ts')
+      .then(({ NativeMediaFramePlayer }) => {
+        if (this.disposed || !this.ctx.isStillCurrent()) return;
+        const player = new NativeMediaFramePlayer(
+          {
+            video: this.ctx.video,
+            manifest,
+            resolveUrl: this.ctx.resolveUrl,
+            startSec: this.ctx.startSec,
+            parallelDownloads: this.ctx.parallelDownloads,
+            onBytes: this.ctx.onBytes,
+            initialAudioTrackIdx: this.ctx.initialAudioTrackIdx,
+            onReady: () => {
+              if (this.disposed) return;
+              this.ctx.onReady(this.nativePlayer?.getVideoVariants());
+              void this.ctx.video.play().catch(() => undefined);
+            },
+            onVideoVariantChanged: (variant, index) => {
+              if (this.disposed) return;
+              this.ctx.onVideoVariantChanged(variant, index);
+            },
+            onFallback: (reason, detail) => {
+              if (this.disposed) return;
+              this.nativePlayer = null;
+              this.ctx.onFallback(
+                reason,
+                detail,
+                this.ctx.video.canPlayType('application/vnd.apple.mpegurl') !== '',
+              );
+            },
+            onError: (msg, detail) => {
+              if (this.disposed) return;
+              this.nativePlayer = null;
+              this.ctx.onError(msg, detail);
+            },
+          },
+          this.engine,
+        );
+        this.nativePlayer = player;
+        player.attach();
+      })
+      .catch((err) => {
+        if (this.disposed || !this.ctx.isStillCurrent()) return;
+        this.ctx.onError(
+          err instanceof Error ? `Failed to load MSE player: ${err.message}` : 'Failed to load MSE player.',
+        );
+      });
   }
 
   override selectAudioTrack(trackIndex: number): boolean {

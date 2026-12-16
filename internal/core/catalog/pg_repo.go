@@ -322,7 +322,7 @@ func (r *PGRepository) GetItemDetails(ctx context.Context, itemIDs []int64) (map
 	`
 
 	const segmentsQ = `
-		SELECT ps.version_id, ps.part_index, ps.asset_id, ps.start_ms, ps.end_ms, ps.playlist_ref
+		SELECT ps.version_id, ps.part_index, ps.asset_id, ps.start_ms, ps.end_ms
 		FROM playable_segments ps
 		JOIN media_versions mv ON mv.id = ps.version_id
 		WHERE mv.item_id = ANY($1::bigint[])
@@ -526,7 +526,7 @@ func (r *PGRepository) GetItemDetails(ctx context.Context, itemIDs []int64) (map
 	}
 	for segRows.Next() {
 		var seg PlayableSegment
-		if err := segRows.Scan(&seg.VersionID, &seg.PartIndex, &seg.AssetID, &seg.StartMS, &seg.EndMS, &seg.PlaylistRef); err != nil {
+		if err := segRows.Scan(&seg.VersionID, &seg.PartIndex, &seg.AssetID, &seg.StartMS, &seg.EndMS); err != nil {
 			segRows.Close()
 			return nil, fmt.Errorf("catalog: scan playable_segment: %w", err)
 		}

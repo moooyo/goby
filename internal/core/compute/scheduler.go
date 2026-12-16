@@ -98,21 +98,6 @@ type SegmentRequest struct {
 	WindowSpec *hwspec.WindowTranscodeSpec
 	AudioSpec  *hwspec.AudioTranscodeSpec
 
-	// DemuxWindowReader optionally supplies a Demux-at-Edge container chunk stream
-	// for mainstream (~95%) indexable containers (MP4/MKV), returning the reader
-	// and exact keyframe preRollMS before startMS. When nil, the local worker
-	// falls back to direct POSIX fd / URL reads.
-	DemuxWindowReader func(ctx context.Context, startMS int64, windowMS int64) (rc io.ReadCloser, preRollMS int64, err error)
-
-	// DemuxInputFormat optionally specifies the FFmpeg input format (e.g. "mp4")
-	// used strictly when DemuxWindowReader streams into pipe:0.
-	DemuxInputFormat string
-
-	// DemuxRemapped reports whether DemuxWindowReader emits a single- or dual-track
-	// remuxed fMP4 stream where video is track 0 and audio is track 1 (or track 0
-	// in ModeAudioCMAF), so stream indices are remapped only when using pipe:0.
-	DemuxRemapped bool
-
 	// OpenLocalFile optionally opens a read-only *os.File confined inside the
 	// storage backend's os.Root so local HelperPoolRunner passes it directly via
 	// SCM_RIGHTS (InputMode: "fd") with zero symlink TOCTOU window.
@@ -494,8 +479,8 @@ func (s *Scheduler) StreamSegmentHandles(
 //   - Call only for committed media segment hits (SegmentIndex >= 0, non-HEAD,
 //     non-init, non-speculative). Calls with SessionID <= 0, SegmentIndex < 0,
 //     invalid AssetID/ProfileHash/Mode, or on a closed Scheduler are safe no-ops.
-//   - Requires only lightweight identity/timeline fields (no WindowSpec,
-//     AudioSpec, or DemuxWindowReader) and performs zero I/O (no segcache calls,
+//   - Requires only lightweight identity/timeline fields (no WindowSpec or
+//     AudioSpec) and performs zero I/O (no segcache calls,
 //     no origin opens, no prefetch launches).
 //   - If the session owns a matching active stream on the same lane and
 //     SegmentIndex falls within its sequential lookahead window, advances the

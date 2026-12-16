@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ type countingOriginStore struct {
 	statCalls atomic.Int64
 	putCalls  atomic.Int64
 	delCalls  atomic.Int64
+	getDelay  time.Duration
 }
 
 func (c *countingOriginStore) Put(ctx context.Context, r io.Reader) (string, int64, error) {
@@ -26,6 +28,9 @@ func (c *countingOriginStore) Put(ctx context.Context, r io.Reader) (string, int
 
 func (c *countingOriginStore) Get(ctx context.Context, key string) (io.ReadCloser, int64, error) {
 	c.getCalls.Add(1)
+	if c.getDelay > 0 {
+		time.Sleep(c.getDelay)
+	}
 	return c.inner.Get(ctx, key)
 }
 
@@ -43,12 +48,42 @@ func (c *countingOriginStore) Walk(ctx context.Context, fn func(BlobInfo) error)
 	return c.inner.Walk(ctx, fn)
 }
 
+func waitForCacheBudget(t *testing.T, store *DiskReadThroughCache, maxBytes int64) int64 {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		store.evictWG.Wait()
+		var diskBytes int64
+		_ = store.cache.Walk(context.Background(), func(info BlobInfo) error {
+			diskBytes += info.Size
+			return nil
+		})
+		if diskBytes <= maxBytes && !store.evictRunning.Load() {
+			return diskBytes
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("cache disk bytes = %d, still exceeds budget %d after async eviction wait", diskBytes, maxBytes)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 func TestDiskReadThroughCacheHitMissInvalidationAndEviction(t *testing.T) {
 	ctx := context.Background()
 	origin := &countingOriginStore{inner: NewMemoryStore()}
 
+	var nowMu sync.Mutex
 	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
-	clock := func() time.Time { return now }
+	clock := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		nowMu.Lock()
+		now = now.Add(d)
+		nowMu.Unlock()
+	}
 
 	cacheDir := t.TempDir()
 	// 1024-byte budget -> maxEntryBytes = 256 bytes.
@@ -56,6 +91,7 @@ func TestDiskReadThroughCacheHitMissInvalidationAndEviction(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewDiskReadThroughCache: %v", err)
 	}
+	t.Cleanup(func() { _ = store.Close() })
 
 	payload := bytes.Repeat([]byte("A"), 200)
 	key, size, err := store.Put(ctx, bytes.NewReader(payload))
@@ -83,12 +119,27 @@ func TestDiskReadThroughCacheHitMissInvalidationAndEviction(t *testing.T) {
 		t.Fatalf("origin.getCalls = %d, want 1", origin.getCalls.Load())
 	}
 
-	// 2. Warm Get and Stat hit local disk without touching origin.
-	rc2, sz2, err := store.Get(ctx, key)
-	if err != nil || sz2 != 200 {
-		t.Fatalf("warm Get = (%d, %v)", sz2, err)
+	// 2. Warm Get and Stat hit local disk without touching origin or updating file mtime.
+	infoBefore, err := os.Stat(store.cache.blobPath(key))
+	if err != nil {
+		t.Fatalf("stat cached blob: %v", err)
 	}
-	_ = rc2.Close()
+	advance(2 * time.Hour)
+	for range 5 {
+		rc2, sz2, err := store.Get(ctx, key)
+		if err != nil || sz2 != 200 {
+			t.Fatalf("warm Get = (%d, %v)", sz2, err)
+		}
+		_ = rc2.Close()
+	}
+	infoAfter, err := os.Stat(store.cache.blobPath(key))
+	if err != nil {
+		t.Fatalf("stat cached blob after hits: %v", err)
+	}
+	if !infoAfter.ModTime().Equal(infoBefore.ModTime()) {
+		t.Fatalf("warm cache hit mutated file mtime: before=%v after=%v (os.Chtimes must not run on hits)",
+			infoBefore.ModTime(), infoAfter.ModTime())
+	}
 	if _, err := store.Stat(ctx, key); err != nil {
 		t.Fatalf("warm Stat: %v", err)
 	}
@@ -120,10 +171,11 @@ func TestDiskReadThroughCacheHitMissInvalidationAndEviction(t *testing.T) {
 		t.Fatalf("Stat after Delete = %v, want ErrNotFound", err)
 	}
 
-	// 5. Bounded eviction trims oldest files when exceeding maxCacheBytes (1024).
+	// 5. Async bounded eviction trims least-recently-accessed files when exceeding maxCacheBytes (1024)
+	//    while preserving hot entries tracked strictly in memory.
 	keys := make([]string, 0, 8)
 	for i := range 8 {
-		now = now.Add(time.Second)
+		advance(time.Second)
 		buf := bytes.Repeat([]byte{byte('a' + i)}, 200)
 		k, _, err := store.Put(ctx, bytes.NewReader(buf))
 		if err != nil {
@@ -135,17 +187,221 @@ func TestDiskReadThroughCacheHitMissInvalidationAndEviction(t *testing.T) {
 		}
 		_ = rc.Close()
 		keys = append(keys, k)
+		// Keep key 0 hot via warm Get after key 4 is inserted (before eviction runs).
+		if i == 3 {
+			advance(time.Second)
+			hotRC, _, err := store.Get(ctx, keys[0])
+			if err != nil {
+				t.Fatalf("hot Get key 0: %v", err)
+			}
+			_ = hotRC.Close()
+		}
 	}
-	var diskBytes int64
-	_ = store.cache.Walk(ctx, func(info BlobInfo) error {
-		diskBytes += info.Size
-		return nil
-	})
+	diskBytes := waitForCacheBudget(t, store, 1024)
 	if diskBytes > 1024 {
 		t.Fatalf("cache disk bytes = %d, exceeds budget 1024", diskBytes)
 	}
 	// Newest key must still be cached locally.
 	if _, err := store.cache.Stat(ctx, keys[len(keys)-1]); err != nil {
 		t.Fatalf("expected newest key still cached: %v", err)
+	}
+}
+
+func TestDiskReadThroughCacheInMemoryLRUPreservesHotEntryWithoutChtimes(t *testing.T) {
+	ctx := context.Background()
+	origin := &countingOriginStore{inner: NewMemoryStore()}
+
+	var nowMu sync.Mutex
+	now := time.Date(2026, 12, 16, 14, 0, 0, 0, time.UTC)
+	clock := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		nowMu.Lock()
+		now = now.Add(d)
+		nowMu.Unlock()
+	}
+
+	// Budget 800 bytes -> maxEntryBytes = 200 bytes; hysteresis target = 640 bytes (3 entries of 200B).
+	store, err := NewDiskReadThroughCache(origin, t.TempDir(), 800, WithClock(clock))
+	if err != nil {
+		t.Fatalf("NewDiskReadThroughCache: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	// Fill 4 entries (800B == budget, no eviction yet).
+	keys := make([]string, 5)
+	for i := range 4 {
+		advance(time.Minute)
+		buf := bytes.Repeat([]byte{byte('0' + i)}, 200)
+		k, _, err := store.Put(ctx, bytes.NewReader(buf))
+		if err != nil {
+			t.Fatalf("Put #%d: %v", i, err)
+		}
+		rc, _, err := store.Get(ctx, k)
+		if err != nil {
+			t.Fatalf("Get #%d: %v", i, err)
+		}
+		_ = rc.Close()
+		keys[i] = k
+	}
+
+	// Record key[0]'s on-disk mtime, then advance clock and touch key[0] via warm Get.
+	k0Before, err := os.Stat(store.cache.blobPath(keys[0]))
+	if err != nil {
+		t.Fatalf("stat key[0]: %v", err)
+	}
+	advance(10 * time.Minute)
+	rc, _, err := store.Get(ctx, keys[0])
+	if err != nil {
+		t.Fatalf("warm Get key[0]: %v", err)
+	}
+	_ = rc.Close()
+
+	k0After, err := os.Stat(store.cache.blobPath(keys[0]))
+	if err != nil {
+		t.Fatalf("stat key[0] after warm Get: %v", err)
+	}
+	if !k0After.ModTime().Equal(k0Before.ModTime()) {
+		t.Fatalf("warm Get modified disk mtime: %v -> %v", k0Before.ModTime(), k0After.ModTime())
+	}
+
+	// Insert 5th entry (1000B > 800B) to trigger async eviction down to <= 640B (<= 3 entries).
+	advance(time.Minute)
+	buf4 := bytes.Repeat([]byte{'4'}, 200)
+	k4, _, err := store.Put(ctx, bytes.NewReader(buf4))
+	if err != nil {
+		t.Fatalf("Put #4: %v", err)
+	}
+	rc4, _, err := store.Get(ctx, k4)
+	if err != nil {
+		t.Fatalf("Get #4: %v", err)
+	}
+	_ = rc4.Close()
+	keys[4] = k4
+
+	waitForCacheBudget(t, store, 640)
+
+	// Hot key[0] and newest key[4] must survive; untouched oldest key[1] must be evicted.
+	if _, err := store.cache.Stat(ctx, keys[0]); err != nil {
+		t.Fatalf("expected hot key[0] to survive LRU eviction: %v", err)
+	}
+	if _, err := store.cache.Stat(ctx, keys[4]); err != nil {
+		t.Fatalf("expected newest key[4] to survive LRU eviction: %v", err)
+	}
+	if _, err := store.cache.Stat(ctx, keys[1]); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected untouched oldest key[1] to be evicted, got err=%v", err)
+	}
+}
+
+func TestDiskReadThroughCacheConcurrentStreamingFill(t *testing.T) {
+	ctx := context.Background()
+	origin := &countingOriginStore{
+		inner:    NewMemoryStore(),
+		getDelay: 10 * time.Millisecond,
+	}
+
+	// 1 MiB budget -> 256 KiB maxEntryBytes; payload 128 KiB (> 32 KiB stream buffer).
+	store, err := NewDiskReadThroughCache(origin, t.TempDir(), 1<<20)
+	if err != nil {
+		t.Fatalf("NewDiskReadThroughCache: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	payload := make([]byte, 128<<10)
+	for i := range payload {
+		payload[i] = byte((i*31 + 17) & 0xff)
+	}
+	key, size, err := store.Put(ctx, bytes.NewReader(payload))
+	if err != nil || size != int64(len(payload)) {
+		t.Fatalf("Put = (%q, %d, %v)", key, size, err)
+	}
+
+	const readers = 16
+	var wg sync.WaitGroup
+	errs := make(chan error, readers)
+	for range readers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rc, sz, gerr := store.Get(ctx, key)
+			if gerr != nil {
+				errs <- gerr
+				return
+			}
+			defer rc.Close()
+			if sz != int64(len(payload)) {
+				errs <- errors.New("unexpected size")
+				return
+			}
+			if _, isFile := rc.(*os.File); !isFile {
+				errs <- errors.New("expected *os.File from cached streaming fill")
+				return
+			}
+			got, rerr := io.ReadAll(rc)
+			if rerr != nil {
+				errs <- rerr
+				return
+			}
+			if !bytes.Equal(got, payload) {
+				errs <- errors.New("payload mismatch")
+				return
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		t.Fatalf("concurrent Get error: %v", e)
+	}
+	if got := origin.getCalls.Load(); got != 1 {
+		t.Fatalf("origin.getCalls = %d, want 1 (per-shard fill coalescing)", got)
+	}
+}
+
+type unknownSizeOriginStore struct {
+	Store
+}
+
+func (u unknownSizeOriginStore) Get(ctx context.Context, key string) (io.ReadCloser, int64, error) {
+	rc, _, err := u.Store.Get(ctx, key)
+	return rc, 0, err
+}
+
+func TestDiskReadThroughCacheStreamingOverflowFallback(t *testing.T) {
+	ctx := context.Background()
+	mem := NewMemoryStore()
+	origin := unknownSizeOriginStore{Store: mem}
+
+	// Budget 1024 -> maxEntryBytes = 256. Payload 600B > 256B, reported as size 0 by origin.
+	store, err := NewDiskReadThroughCache(origin, t.TempDir(), 1024)
+	if err != nil {
+		t.Fatalf("NewDiskReadThroughCache: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	payload := bytes.Repeat([]byte("Z"), 600)
+	key, _, err := mem.Put(ctx, bytes.NewReader(payload))
+	if err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+
+	rc, _, err := store.Get(ctx, key)
+	if err != nil {
+		t.Fatalf("Get oversized unknown-size blob: %v", err)
+	}
+	got, err := io.ReadAll(rc)
+	_ = rc.Close()
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("stitched payload mismatch: len=%d want=%d", len(got), len(payload))
+	}
+	// Must NOT have been cached on disk because it exceeded maxEntryBytes.
+	if _, err := store.cache.Stat(ctx, key); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("oversized blob should not be cached locally, got err=%v", err)
 	}
 }

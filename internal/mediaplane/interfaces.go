@@ -3,7 +3,6 @@ package mediaplane
 import (
 	"context"
 	"errors"
-	"io"
 	"time"
 
 	"github.com/moooyo/goby/internal/core/media"
@@ -112,9 +111,7 @@ type TranscodeRequest struct {
 	Spec              *TranscodeSpec
 	SegmentSchedule       []cmaf.SegmentSpec
 	OpenRemoteRangeURL    func(ctx context.Context) (url string, cleanup func(), err error)
-	DemuxWindowReader     func(ctx context.Context, startMS, windowMS int64) (rc io.ReadCloser, preRollMS int64, err error)
-	DemuxInputFormat      string // e.g. "mp4" when DemuxWindowReader produces fMP4
-	SkipInitialCacheCheck bool   // set when outer delivery already probed segcache and missed
+	SkipInitialCacheCheck bool // set when outer delivery already probed segcache and missed
 }
 
 // TranscodeProvider decouples mediaplane from core/compute via dependency inversion.

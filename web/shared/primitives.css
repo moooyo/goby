@@ -1,0 +1,305 @@
+/* Shared UI primitives for @goby/player and @goby/admin.
+ * Imported directly after @goby/shared/tokens.css so ConfirmDialog, buttons,
+ * alerts, badges, modals, and toasts work identically across both frontends.
+ */
+
+/* Buttons */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: var(--btn-pad, 8px 14px);
+  min-height: var(--btn-min-h, auto);
+  border-radius: var(--btn-radius, 8px);
+  border: 1px solid var(--line2);
+  background: var(--s2);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: var(--btn-font-size, 13px);
+  font-weight: 600;
+  text-decoration: none;
+  cursor: pointer;
+  transition: opacity 120ms ease, background 140ms ease, border-color 140ms ease, transform 120ms ease;
+}
+
+.btn:hover:not(:disabled) {
+  background: var(--s3);
+  border-color: rgba(243, 242, 240, 0.24);
+}
+
+.btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.btn-primary,
+.btn--primary {
+  background: var(--acc);
+  border-color: transparent;
+  color: var(--on-acc);
+}
+
+.btn-primary:hover:not(:disabled),
+.btn--primary:hover:not(:disabled) {
+  background: #ecc37e;
+  border-color: transparent;
+}
+
+.btn-ghost,
+.btn--ghost {
+  background: var(--btn-ghost-bg, var(--s2));
+  color: var(--ink);
+  border-color: var(--line2);
+}
+
+.btn-ghost.is-active,
+.btn--ghost.is-active {
+  background: var(--acc-soft);
+  border-color: var(--acc);
+  color: var(--acc-ink);
+}
+
+.btn-danger,
+.btn--danger {
+  background: var(--err-soft);
+  color: var(--err);
+  border-color: var(--err);
+}
+
+.btn-danger:hover:not(:disabled),
+.btn--danger:hover:not(:disabled) {
+  background: rgba(227, 142, 130, 0.2);
+  border-color: var(--err);
+}
+
+.btn-sm {
+  padding: 5px 10px;
+  min-height: auto;
+  font-size: 12px;
+}
+
+.btn-block,
+.btn--block {
+  width: 100%;
+}
+
+.btn--icon {
+  width: 40px;
+  padding: 0;
+}
+
+/* Badges */
+.badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  font-family: var(--mono);
+  margin-left: 4px;
+}
+
+.badge:first-child {
+  margin-left: 0;
+}
+
+.badge-ok {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.badge-warn {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.badge-err {
+  background: var(--err-soft);
+  color: var(--err);
+}
+
+.badge-acc {
+  background: var(--acc-soft);
+  color: var(--acc-ink);
+}
+
+.badge-neutral {
+  background: var(--s3);
+  color: var(--ink2);
+}
+
+.badge-interactive {
+  border: 1px solid transparent;
+  cursor: pointer;
+  transition: border-color 120ms ease, transform 120ms ease;
+}
+
+.badge-interactive:hover {
+  border-color: currentColor;
+}
+
+.badge-interactive:focus-visible {
+  outline: 2px solid var(--acc);
+  outline-offset: 2px;
+}
+
+/* Alerts */
+.alert {
+  padding: 11px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--line2);
+  font-size: 13px;
+}
+
+.alert-ok {
+  background: var(--ok-soft);
+  border-color: var(--ok);
+  color: var(--ok);
+}
+
+.alert-warn {
+  background: var(--warn-soft);
+  border-color: var(--warn);
+  color: var(--warn);
+}
+
+.alert-err,
+.alert--error {
+  background: var(--err-soft);
+  border-color: rgba(227, 142, 130, 0.35);
+  color: var(--err);
+}
+
+/* Shared Modal & ConfirmDialog */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  background: rgba(0, 0, 0, 0.62);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.modal-card {
+  width: 100%;
+  max-width: 460px;
+  padding: 22px;
+  border-radius: 14px;
+  background: var(--s1);
+  border: 1px solid var(--line2);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.42);
+}
+
+.modal-card.is-danger {
+  border-color: var(--err);
+}
+
+.modal-title {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.modal-body {
+  font-size: 13px;
+  color: var(--ink2);
+  line-height: 1.55;
+}
+
+.modal-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 4px;
+}
+
+/* Toasts */
+.toast {
+  position: fixed;
+  right: max(20px, env(safe-area-inset-right));
+  bottom: max(20px, env(safe-area-inset-bottom));
+  z-index: 60;
+  pointer-events: none;
+  padding: 10px 16px;
+  border-radius: 10px;
+  background: var(--s2);
+  border: 1px solid var(--line2);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+  font-size: 13px;
+}
+
+.toast-stack {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: 950;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: min(380px, calc(100vw - 32px));
+  pointer-events: none;
+}
+
+.toast-item {
+  pointer-events: auto;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 11px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--line2);
+  background: var(--s1);
+  color: var(--ink);
+  font-size: 13px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
+}
+
+.toast-ok {
+  border-color: var(--ok);
+  color: var(--ok);
+}
+
+.toast-warn {
+  border-color: var(--warn);
+  color: var(--warn);
+}
+
+.toast-err {
+  border-color: var(--err);
+  color: var(--err);
+}
+
+.toast-message {
+  flex: 1;
+  min-width: 0;
+  word-break: break-word;
+}
+
+.toast-close {
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: 16px;
+  line-height: 1;
+  padding: 0 2px;
+  cursor: pointer;
+  opacity: 0.75;
+}
+
+.toast-close:hover {
+  opacity: 1;
+}
+
+.muted {
+  color: var(--ink3);
+}

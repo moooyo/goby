@@ -21,9 +21,7 @@ import (
 )
 
 const (
-	// InputModeDemuxStream streams a Demux-at-Edge container chunk to the local worker.
-	InputModeDemuxStream = "demux_stream"
-	// InputModeRangeURL supplies a direct HTTP/HTTPS URL (such as a presigned S3 URL).
+	// InputModeRangeURL supplies a direct HTTP/HTTPS URL (such as a loopback Range proxy or presigned S3 URL).
 	InputModeRangeURL = "range_url"
 
 	// DefaultRemoteBatchSegments is the default short-batch length (16s at 4s grid)
@@ -357,9 +355,6 @@ func resolveHelperInput(req SegmentRequest, specInput string) (mode, url string,
 	if req.OpenRemoteRangeURL != nil {
 		return InputModeRangeURL, "", true
 	}
-	if req.DemuxWindowReader != nil {
-		return InputModeDemuxStream, "", true
-	}
 	in := strings.TrimSpace(specInput)
 	if in == "" || in == "pipe:0" {
 		return "", "", false
@@ -447,7 +442,7 @@ func (r *HelperPoolRunner) RunStreamArenaFrames(ctx context.Context, rawReq Segm
 	nextJobID := func() string {
 		return fmt.Sprintf("helper-s%d-a%d-g%d-%d", req.SessionID, req.AssetID, startSeg, r.jobSeq.Add(1))
 	}
-	basePayload, durMS, chunked, err := BuildHelperPayload(req, nextJobID(), inputMode, inputURL, r.Hardware)
+	basePayload, _, chunked, err := BuildHelperPayload(req, nextJobID(), inputMode, inputURL, r.Hardware)
 	if err != nil {
 		return err
 	}
@@ -476,7 +471,7 @@ func (r *HelperPoolRunner) RunStreamArenaFrames(ctx context.Context, rawReq Segm
 			payload.JobID = nextJobID()
 		}
 
-		inputReader, cleanupIn, openErr := openRunnerInput(ctx, req, &payload, durMS, maxSegs)
+		inputReader, cleanupIn, openErr := openRunnerInput(ctx, req, &payload)
 		if openErr != nil {
 			return openErr
 		}
@@ -535,8 +530,6 @@ func openRunnerInput(
 	ctx context.Context,
 	req SegmentRequest,
 	payload *helperwire.JobStartPayload,
-	durMS int64,
-	maxSegs int,
 ) (io.Reader, func(), error) {
 	if req.OpenLocalFile != nil {
 		f, err := req.OpenLocalFile(ctx)
@@ -556,44 +549,6 @@ func openRunnerInput(
 		payload.InputURL = rangeURL
 		payload.InputFormat = ""
 		return nil, cleanup, nil
-	}
-	if req.DemuxWindowReader != nil {
-		demuxWinMS := durMS
-		if demuxWinMS <= 0 && maxSegs > 0 {
-			gridMS := req.GridDurationMS
-			if gridMS <= 0 {
-				gridMS = defaultHelperGridMS
-			}
-			demuxWinMS = int64(maxSegs) * gridMS
-			startSeg := max(0, req.SegmentIndex)
-			if req.Mode == ModeAudioCMAF && len(req.SegmentSchedule) > startSeg {
-				endIdx := min(len(req.SegmentSchedule), startSeg+maxSegs+2)
-				if schedWinMS := req.SegmentSchedule[endIdx-1].EndMS - req.SegmentSchedule[startSeg].StartMS; schedWinMS > demuxWinMS {
-					demuxWinMS = schedWinMS
-				}
-			}
-		}
-		rc, preRollMS, err := req.DemuxWindowReader(ctx, payload.StartMS, demuxWinMS)
-		if err != nil {
-			return nil, nil, fmt.Errorf("compute: open demux window stream: %w", err)
-		}
-		payload.InputMode = InputModeDemuxStream
-		payload.InputURL = ""
-		payload.PreRollMS = max(int64(0), preRollMS)
-		if req.DemuxInputFormat != "" {
-			payload.InputFormat = req.DemuxInputFormat
-		}
-		if req.DemuxRemapped {
-			if payload.Mode == ModeWindowCMAF {
-				payload.VideoStreamIndex = 0
-				if payload.AudioStreamIndex >= 0 {
-					payload.AudioStreamIndex = 1
-				}
-			} else if payload.Mode == ModeAudioCMAF {
-				payload.AudioStreamIndex = 0
-			}
-		}
-		return rc, func() { _ = rc.Close() }, nil
 	}
 	return nil, nil, nil
 }

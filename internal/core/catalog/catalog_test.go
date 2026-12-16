@@ -1094,9 +1094,8 @@ func TestIdentityGraphMergeMetadataPlaystateAndTargetedSplitInvalidation(t *test
 	// 2. catalog_metadata merge preserves target fields & locked_fields, fills empty slots,
 	//    unions genres/tags/studios, and merges external_ids JSONB with catalog_item_external_ids.
 	targetMeta := &rawCatalogMetadata{
-		itemID:        10,
-		formatVersion: 1,
-		overview:      "Target overview",
+		itemID:       10,
+		overview:     "Target overview",
 		tagline:       "",
 		genres:        []string{"Sci-Fi"},
 		tags:          []string{"4K"},

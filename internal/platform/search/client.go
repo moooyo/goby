@@ -68,9 +68,10 @@ func (b *cappedBuffer) String() string {
 	return string(b.buf)
 }
 
-// Config configures the resident stateless Rust goby-search Tantivy subprocess.
+// Config configures the resident Rust goby-search Tantivy subprocess.
 type Config struct {
 	BinPath           string
+	IndexDir          string
 	WriterHeapMB      int
 	WriterIdleTimeout time.Duration
 	ReadThreads       int
@@ -122,10 +123,12 @@ type Client struct {
 	pending   map[uint64]chan callResult
 	brokenErr error
 
-	revision atomic.Uint64
-	reads    singleflight.Group[queryKey, wireResponse]
-	seq      atomic.Uint64
-	ready    atomic.Bool
+	revision             atomic.Uint64
+	reads                singleflight.Group[queryKey, wireResponse]
+	seq                  atomic.Uint64
+	ready                atomic.Bool
+	persistedWatermarkMS atomic.Int64
+	persistedReady       atomic.Bool
 }
 
 // NewClient constructs a resident Tantivy Client. Call Start before issuing queries.
@@ -206,6 +209,10 @@ func (c *Client) Start(ctx context.Context) error {
 		c.lifeMu.Unlock()
 		return fmt.Errorf("search: schema version mismatch: got %d, want %d", resp.SchemaVersion, SchemaVersion)
 	}
+	c.recordWatermark(resp.LastIndexedAtMS, resp.Ready)
+	if resp.Ready && resp.LastIndexedAtMS > 0 {
+		c.ready.Store(true)
+	}
 
 	c.lifeMu.Lock()
 	if c.closed.Load() {
@@ -253,6 +260,9 @@ func (c *Client) spawnLocked() error {
 
 	args := []string{
 		"--writer-heap-mb", fmt.Sprintf("%d", c.cfg.WriterHeapMB),
+	}
+	if dir := strings.TrimSpace(c.cfg.IndexDir); dir != "" {
+		args = append(args, "--index-dir", dir)
 	}
 	if c.cfg.WriterIdleTimeout > 0 {
 		secs := int(c.cfg.WriterIdleTimeout / time.Second)
@@ -405,6 +415,8 @@ func (c *Client) superviseLoop(supCtx context.Context) {
 				c.lifeMu.Unlock()
 				return
 			}
+			c.recordWatermark(resp.LastIndexedAtMS, resp.Ready)
+			c.ready.Store(resp.Ready && resp.LastIndexedAtMS > 0)
 			c.lastStartTime = time.Now()
 			cb := c.onRestart
 			c.lifeMu.Unlock()
@@ -429,6 +441,20 @@ func (c *Client) failAllPending(err error) {
 	c.pendingMu.Unlock()
 }
 
+func (c *Client) recordWatermark(lastIndexedAtMS int64, ready bool) {
+	if lastIndexedAtMS < 0 {
+		lastIndexedAtMS = 0
+	}
+	c.persistedWatermarkMS.Store(lastIndexedAtMS)
+	c.persistedReady.Store(ready)
+}
+
+// PersistedWatermark returns the last watermark and ready flag reported by
+// goby-search during hello, stats, or SetWatermark.
+func (c *Client) PersistedWatermark() (lastIndexedAtMS int64, ready bool) {
+	return c.persistedWatermarkMS.Load(), c.persistedReady.Load()
+}
+
 // SetReady marks whether the initial search sync has caught up.
 func (c *Client) SetReady(ready bool) {
 	c.ready.Store(ready)
@@ -439,22 +465,67 @@ func (c *Client) Ready() bool {
 	return c.ready.Load()
 }
 
-// Stats returns live in-RAM Tantivy document and segment counts.
+// Stats returns live Tantivy document counts, segment counts, and persisted watermark.
 func (c *Client) Stats(ctx context.Context) (Stats, error) {
 	resp, err := c.call(ctx, wireRequest{Op: opStats})
 	if err != nil {
 		return Stats{}, err
 	}
+	c.recordWatermark(resp.LastIndexedAtMS, resp.Ready)
 	return Stats{
-		SchemaVersion: resp.SchemaVersion,
-		DocCount:      resp.DocCount,
-		SegmentCount:  resp.SegmentCount,
+		SchemaVersion:   resp.SchemaVersion,
+		DocCount:        resp.DocCount,
+		SegmentCount:    resp.SegmentCount,
+		LastIndexedAtMS: resp.LastIndexedAtMS,
+		Ready:           resp.Ready,
 	}, nil
 }
 
-// Reset clears all indexed documents from the in-RAM Tantivy index.
+// Reset wipes the Tantivy index and resets the persisted watermark to (0, false).
 func (c *Client) Reset(ctx context.Context) error {
 	_, err := c.call(ctx, wireRequest{Op: opReset})
+	if err == nil {
+		c.recordWatermark(0, false)
+		c.ready.Store(false)
+	}
+	return err
+}
+
+// InsertBatch appends documents directly without per-item delete_term tombstones.
+// Intended for cold rebuilds immediately following Reset; engages the multi-thread
+// bulk writer heap inside goby-search.
+func (c *Client) InsertBatch(ctx context.Context, docs []Document, commit bool) error {
+	if len(docs) == 0 {
+		if !commit {
+			return nil
+		}
+		_, err := c.call(ctx, wireRequest{Op: opCommit})
+		return err
+	}
+	_, err := c.call(ctx, wireRequest{
+		Op:     opInsertBatch,
+		Docs:   docs,
+		Commit: commit,
+	})
+	return err
+}
+
+// SetWatermark persists the search high-water mark and ready flag atomically in
+// goby-search, optionally committing buffered writes first.
+func (c *Client) SetWatermark(ctx context.Context, lastIndexedAtMS int64, ready bool, commit bool) error {
+	if lastIndexedAtMS < 0 {
+		lastIndexedAtMS = 0
+	}
+	_, err := c.call(ctx, wireRequest{
+		Op:              opSetWatermark,
+		LastIndexedAtMS: lastIndexedAtMS,
+		Ready:           ready,
+		Commit:          commit,
+	})
+	if err == nil {
+		c.recordWatermark(lastIndexedAtMS, ready)
+		c.ready.Store(ready)
+	}
 	return err
 }
 
