@@ -201,31 +201,39 @@ func (s *Service) ServeSubtitle(
 		return fmt.Errorf("%w: %q", ErrUnsupportedSubtitleFormat, req.Format)
 	}
 
-	out, err := s.loadConvertedSubtitleBytes(ctx, req, reqFmt)
+	handle, err := s.openConvertedSubtitleHandle(ctx, req, reqFmt)
 	if err != nil {
 		return err
 	}
+	defer func() { _ = handle.Close() }()
+
 	if req.StartOffsetMS > 0 {
-		out = []byte(subtitle.ShiftTimestamps(string(out), reqFmt, req.StartOffsetMS))
+		out, berr := handle.Bytes()
+		if berr != nil {
+			return berr
+		}
+		shifted := []byte(subtitle.ShiftTimestamps(string(out), reqFmt, req.StartOffsetMS))
+		writeBytesResponse(w, r, subtitle.ContentType(reqFmt), cacheControlSubtitle, shifted)
+		return nil
 	}
-	writeBytesResponse(w, r, subtitle.ContentType(reqFmt), cacheControlSubtitle, out)
+	writeSegmentHandleResponse(w, r, subtitle.ContentType(reqFmt), cacheControlSubtitle, handle)
 	return nil
 }
 
-func (s *Service) loadConvertedSubtitleBytes(
+func (s *Service) openConvertedSubtitleHandle(
 	ctx context.Context,
 	req SubtitleDeliveryRequest,
 	reqFmt string,
-) ([]byte, error) {
+) (*segcache.SegmentHandle, error) {
 	if req.BlobKey == "" {
 		if req.IsExternal {
 			return nil, ErrTrackNotFound
 		}
-		extracted, _, err := s.ExtractEmbeddedSubtitle(ctx, req.AssetID, req.StreamIndex, reqFmt)
+		handle, _, err := s.openEmbeddedSubtitleHandle(ctx, req.AssetID, req.StreamIndex, reqFmt)
 		if err != nil {
 			return nil, err
 		}
-		return extracted, nil
+		return handle, nil
 	}
 
 	maxBytes := req.MaxBytes
@@ -252,7 +260,7 @@ func (s *Service) loadConvertedSubtitleBytes(
 		return converted, nil
 	}
 
-	if s.segments != nil && blob.IsValidKey(req.BlobKey) {
+	if store := s.subtitleCache(); store != nil && blob.IsValidKey(req.BlobKey) {
 		key := segcache.SegmentKey{
 			AssetID:       req.AssetID,
 			MediaRevision: 0,
@@ -260,9 +268,14 @@ func (s *Service) loadConvertedSubtitleBytes(
 			Track:         fmt.Sprintf("sub-%s-%s", srcCodec, reqFmt),
 			Index:         0,
 		}
-		return s.segments.GetOrCompute(ctx, key, compute)
+		handle, _, err := segcache.OpenOrCompute(ctx, store, key, compute)
+		return handle, err
 	}
-	return compute(ctx)
+	raw, err := compute(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return segcache.NewBytesHandle(raw), nil
 }
 
 // ServeSubtitleVTT serves a text subtitle track as UTF-8 WebVTT, backed by

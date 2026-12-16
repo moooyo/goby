@@ -436,7 +436,7 @@ func (r *PGRepository) LoadRelocationCandidates(ctx context.Context, libraryID i
 			JOIN media_assets a
 			  ON a.library_id = $1
 			 AND a.fingerprint = u.fp
-			 AND a.file_size = u.fs` + existingAssetVersionJoinSQL + `
+			 AND a.file_size = u.fs`+existingAssetVersionJoinSQL+`
 			WHERE a.fingerprint <> ''
 			  AND a.status IN ('active', 'missing')`,
 			libraryID, fps, sizes,
@@ -1028,8 +1028,7 @@ func (r *PGRepository) UpdateAssetProbeFacts(
 		queueMediaStreamRows(writeBatch, buildProbedMediaStreamRows(assetID, facts.Streams, externalStreams))
 
 		if len(facts.Chapters) > 0 {
-			queueBulkDeleteContainerChapters(writeBatch, singleAsset)
-			queueContainerChapterRows(writeBatch, buildBulkChapterRowsForAsset(assetID, facts.Chapters))
+			queueUpsertContainerChaptersWithPromotion(writeBatch, assetID, facts.Chapters)
 		}
 
 		pg.QueueRefreshVersionSummariesByAssetIDs(writeBatch, singleAsset)
@@ -1067,4 +1066,101 @@ func (r *PGRepository) MarkAssetProbeFailed(ctx context.Context, assetID int64, 
 		return false, fmt.Errorf("ingest: mark asset %d probe failed: %w", assetID, err)
 	}
 	return tag.RowsAffected() > 0, nil
+}
+
+// ClassifyChapterMarkerKind maps common multilingual chapter titles to "intro"
+// or "credits" marker kinds, or "" when the chapter is a regular scene marker.
+func ClassifyChapterMarkerKind(title string) string {
+	norm := strings.ToLower(strings.TrimSpace(title))
+	if norm == "" {
+		return ""
+	}
+	switch norm {
+	case "intro", "opening", "op", "opening credits", "opening theme", "title sequence", "片头", "片头曲":
+		return "intro"
+	case "credits", "end credits", "ending", "ed", "outro", "closing", "closing credits", "ending theme", "片尾", "片尾曲":
+		return "credits"
+	}
+	if strings.HasPrefix(norm, "opening ") || strings.HasPrefix(norm, "op ") || strings.Contains(norm, "opening theme") {
+		return "intro"
+	}
+	if strings.HasPrefix(norm, "ending ") || strings.HasPrefix(norm, "end credits") || strings.Contains(norm, "closing credits") {
+		return "credits"
+	}
+	return ""
+}
+
+// queueUpsertContainerChaptersWithPromotion atomically replaces container-sourced
+// chapter/intro/credits markers for assetID using a single DELETE + UNNEST INSERT
+// while preserving any manually curated markers.
+func queueUpsertContainerChaptersWithPromotion(pgBatch *pgx.Batch, assetID int64, chapters []probe.ChapterFacts) {
+	if assetID <= 0 || len(chapters) == 0 {
+		return
+	}
+	pgBatch.Queue(`
+		DELETE FROM media_markers
+		WHERE asset_id = $1 AND source = 'container' AND kind IN ('chapter', 'intro', 'credits')`,
+		assetID,
+	)
+
+	type markerKey struct {
+		kind    string
+		startMS int64
+	}
+	type markerRow struct {
+		kind    string
+		startMS int64
+		endMS   int64
+		title   string
+	}
+	rows := make([]markerRow, 0, len(chapters)+2)
+	posByKey := make(map[markerKey]int, len(chapters)+2)
+	put := func(kind string, startMS, endMS int64, title string) {
+		k := markerKey{kind: kind, startMS: startMS}
+		row := markerRow{kind: kind, startMS: startMS, endMS: endMS, title: title}
+		if idx, dup := posByKey[k]; dup {
+			rows[idx] = row
+			return
+		}
+		posByKey[k] = len(rows)
+		rows = append(rows, row)
+	}
+	for _, ch := range chapters {
+		startMS := max(ch.StartMS, int64(0))
+		endMS := max(ch.EndMS, startMS)
+		title := strings.TrimSpace(ch.Title)
+		put("chapter", startMS, endMS, title)
+		if promotedKind := ClassifyChapterMarkerKind(title); promotedKind != "" && endMS > startMS {
+			put(promotedKind, startMS, endMS, title)
+		}
+	}
+	if len(rows) == 0 {
+		return
+	}
+	slices.SortFunc(rows, func(a, b markerRow) int {
+		return cmp.Or(strings.Compare(a.kind, b.kind), cmp.Compare(a.startMS, b.startMS))
+	})
+
+	n := len(rows)
+	kinds := make([]string, n)
+	startMSs := make([]int64, n)
+	endMSs := make([]int64, n)
+	titles := make([]string, n)
+	for i, r := range rows {
+		kinds[i] = r.kind
+		startMSs[i] = r.startMS
+		endMSs[i] = r.endMS
+		titles[i] = r.title
+	}
+	pgBatch.Queue(`
+		INSERT INTO media_markers (asset_id, kind, start_ms, end_ms, title, source)
+		SELECT $1, u.kind, u.start_ms, u.end_ms, u.title, 'container'
+		FROM unnest($2::text[], $3::bigint[], $4::bigint[], $5::text[]) AS u(kind, start_ms, end_ms, title)
+		ON CONFLICT (asset_id, kind, start_ms) DO UPDATE SET
+			end_ms = EXCLUDED.end_ms,
+			title  = EXCLUDED.title,
+			source = EXCLUDED.source
+		WHERE media_markers.kind = 'chapter' OR media_markers.source <> 'manual'`,
+		assetID, kinds, startMSs, endMSs, titles,
+	)
 }

@@ -697,10 +697,9 @@ func TestBlockCacheForegroundInFlightByteAndRequestLimitsAndIOPressure(t *testin
 	})
 }
 
-func TestServiceMediaInFlightMemoryBudgetRemuxFallbackAndPressure(t *testing.T) {
+func TestServiceRemuxArenaDelivery(t *testing.T) {
 	t.Parallel()
 
-	// Verify MediaInFlightMaxBytes pressure reporting and Arena zero-copy delivery.
 	mp4Bytes, _ := buildStandardMP4StubFixture("budget", 1, 2<<20, 64<<10)
 	backend, err := storage.NewMemoryBackendFromMap(map[string][]byte{"movies/budget.mp4": mp4Bytes})
 	if err != nil {
@@ -715,10 +714,9 @@ func TestServiceMediaInFlightMemoryBudgetRemuxFallbackAndPressure(t *testing.T) 
 
 	signer := newTestSigner(t)
 	svc, err := NewService(Config{
-		Signer:                signer,
-		Segments:              ring,
-		MediaInFlightMaxBytes: 1 << 20, // 1 MiB strict in-flight remux memory budget
-		RemuxEngine:           newTestRemuxEngine(),
+		Signer:      signer,
+		Segments:    ring,
+		RemuxEngine: newTestRemuxEngine(),
 		Assets: &mapAssetResolver{
 			backend: backend,
 			assets: map[int64]AssetMeta{
@@ -739,26 +737,14 @@ func TestServiceMediaInFlightMemoryBudgetRemuxFallbackAndPressure(t *testing.T) 
 	}
 	defer func() { _ = svc.Close() }()
 
-	// Verify high-water media memory pressure reports via Service.IOPressure().
-	if !svc.mediaInFlight.tryReserve(800 << 10) {
-		t.Fatal("expected 800 KiB reservation to succeed inside 1 MiB budget")
-	}
-	if !svc.IOPressure() {
-		t.Fatal("expected Service.IOPressure()=true at 800 KiB / 1 MiB media in-flight memory")
-	}
-	svc.mediaInFlight.release(800 << 10)
-	if svc.IOPressure() {
-		t.Fatal("expected Service.IOPressure()=false after releasing media in-flight reservation")
-	}
-
 	tok := mintRemuxTestTicket(t, signer, 770, 0, 0)
 	rec := httptest.NewRecorder()
 	svc.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/media/v1/assets/770/remux/video/seg/0.m4s?ticket="+tok, nil))
 	if rec.Code != http.StatusOK || rec.Body.Len() < 2<<20 {
 		t.Fatalf("Arena remux delivery failed: status=%d len=%d", rec.Code, rec.Body.Len())
 	}
-	if got := svc.mediaInFlight.usedBytes(); got != 0 || svc.IOPressure() {
-		t.Fatalf("media in-flight memory leaked: used=%d pressure=%v", got, svc.IOPressure())
+	if svc.IOPressure() {
+		t.Fatal("expected Service.IOPressure()=false after Arena remux delivery")
 	}
 }
 

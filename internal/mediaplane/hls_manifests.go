@@ -88,21 +88,17 @@ func (s *Service) ServeRemuxInit(ctx context.Context, w http.ResponseWriter, r *
 		return initBytes, nil
 	}
 
-	var data []byte
-	if s.segments != nil {
-		data, err = s.segments.GetOrCompute(ctx, key, compute)
-	} else {
-		data, err = compute(ctx)
-	}
+	handle, _, err := segcache.OpenOrCompute(ctx, s.segments, key, compute)
 	if err != nil {
 		return err
 	}
+	defer func() { _ = handle.Close() }()
 
 	ct := contentTypeMP4Video
 	if !isVideo {
 		ct = contentTypeMP4Audio
 	}
-	writeBytesResponse(w, r, ct, cacheControlImmutable, data)
+	writeSegmentHandleResponse(w, r, ct, cacheControlImmutable, handle)
 	return nil
 }
 

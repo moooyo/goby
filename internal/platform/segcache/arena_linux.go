@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"runtime"
+	"strconv"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -98,60 +99,89 @@ func punchArenaHole(f *os.File, offset, length int64) error {
 }
 
 // sendfileArenaRange transfers [offset, offset+length) from f directly into w
-// via Linux sendfile(2) with an explicit &offset pointer whenever w implements
-// syscall.Conn. Explicit offsets never mutate f's shared seek cursor, making
-// concurrent transfers safe with zero /proc/self/fd open/close syscalls.
+// via Linux sendfile(2). When w directly implements syscall.Conn, it invokes
+// syscall.Sendfile with an explicit &offset pointer (zero /proc/self/fd
+// syscalls). Otherwise, when w implements io.ReaderFrom (e.g. Go net/http's
+// *http.response, *obs.StatusResponseWriter, or *throttledResponseWriter), it
+// opens an independent read-only file description via /proc/self/fd/<fd>,
+// seeks to offset, and delegates to rf.ReadFrom(&io.LimitedReader{...}) so
+// Go's net/http invokes kernel sendfile(2) without clobbering f's shared seek
+// offset across concurrent readers.
 func sendfileArenaRange(w io.Writer, f *os.File, offset, length int64) (written int64, handled bool, err error) {
-	sc, ok := w.(syscall.Conn)
-	if !ok || f == nil {
+	if f == nil {
 		return 0, false, nil
 	}
-	rawConn, rerr := sc.SyscallConn()
-	if rerr != nil {
-		return 0, false, nil
-	}
-
-	inFD := int(f.Fd())
-	defer runtime.KeepAlive(f)
-
-	curOff := offset
-	rem := length
-	var sendErr error
-
-	werr := rawConn.Write(func(outFD uintptr) bool {
-		for rem > 0 {
-			chunk := rem
-			if chunk > maxSendfileChunk {
-				chunk = maxSendfileChunk
-			}
-			n, serr := syscall.Sendfile(int(outFD), inFD, &curOff, int(chunk))
-			if n > 0 {
-				written += int64(n)
-				rem -= int64(n)
-			}
-			if serr == syscall.EINTR {
-				continue
-			}
-			if serr == syscall.EAGAIN || serr == syscall.EWOULDBLOCK {
-				return false
-			}
-			if serr != nil {
-				sendErr = serr
-				return true
-			}
-			if n == 0 {
-				sendErr = io.ErrUnexpectedEOF
-				return true
-			}
+	if sc, ok := w.(syscall.Conn); ok {
+		rawConn, rerr := sc.SyscallConn()
+		if rerr != nil {
+			return 0, false, nil
 		}
-		return true
-	})
 
-	if written == 0 && (errors.Is(sendErr, syscall.EINVAL) || errors.Is(sendErr, syscall.ENOSYS) || errors.Is(sendErr, syscall.EOPNOTSUPP)) {
-		return 0, false, nil
+		inFD := int(f.Fd())
+		defer runtime.KeepAlive(f)
+
+		curOff := offset
+		rem := length
+		var sendErr error
+
+		werr := rawConn.Write(func(outFD uintptr) bool {
+			for rem > 0 {
+				chunk := rem
+				if chunk > maxSendfileChunk {
+					chunk = maxSendfileChunk
+				}
+				n, serr := syscall.Sendfile(int(outFD), inFD, &curOff, int(chunk))
+				if n > 0 {
+					written += int64(n)
+					rem -= int64(n)
+				}
+				if serr == syscall.EINTR {
+					continue
+				}
+				if serr == syscall.EAGAIN || serr == syscall.EWOULDBLOCK {
+					return false
+				}
+				if serr != nil {
+					sendErr = serr
+					return true
+				}
+				if n == 0 {
+					sendErr = io.ErrUnexpectedEOF
+					return true
+				}
+			}
+			return true
+		})
+
+		if written == 0 && (errors.Is(sendErr, syscall.EINVAL) || errors.Is(sendErr, syscall.ENOSYS) || errors.Is(sendErr, syscall.EOPNOTSUPP)) {
+			return 0, false, nil
+		}
+		if werr != nil {
+			return written, true, werr
+		}
+		return written, true, sendErr
 	}
-	if werr != nil {
-		return written, true, werr
+
+	if rf, ok := w.(io.ReaderFrom); ok && w != io.Discard {
+		var pathBuf [48]byte
+		procPath := append(pathBuf[:0], "/proc/self/fd/"...)
+		procPath = strconv.AppendUint(procPath, uint64(f.Fd()), 10)
+		dup, oerr := os.OpenFile(string(procPath), os.O_RDONLY, 0)
+		runtime.KeepAlive(f)
+		if oerr != nil {
+			return 0, false, nil
+		}
+		defer func() { _ = dup.Close() }()
+
+		if _, serr := dup.Seek(offset, io.SeekStart); serr != nil {
+			return 0, false, nil
+		}
+		n, rerr := rf.ReadFrom(&io.LimitedReader{R: dup, N: length})
+		if rerr == nil && n < length {
+			return n, true, io.ErrUnexpectedEOF
+		}
+		return n, true, rerr
 	}
-	return written, true, sendErr
+
+	return 0, false, nil
 }

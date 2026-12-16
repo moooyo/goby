@@ -1,12 +1,23 @@
 // Blu-ray PGS (.sup) bitmap subtitle adapter: drives chunked manifest/window
 // or full-file PgsCanvasRenderer lifecycle, offset, videoFit, and fallback.
 
-import { PgsCanvasRenderer, type PgsCanvasRendererOptions } from '../pgs/renderer.ts';
+import {
+  PgsCanvasRenderer,
+  type PgsCanvasRendererOptions,
+  type PgsTrackSourceUpdate,
+} from '../pgs/renderer.ts';
 import { disableClientPGS } from '../subtitleCapabilities.ts';
 import { BitmapSubtitleAdapterBase, type BitmapRendererLike } from './bitmapAdapter.ts';
-import type { PgsSubtitleSource, SubtitleAdapterMountContext } from './types.ts';
+import type {
+  PgsSubtitleSource,
+  SubtitleAdapterMountContext,
+  SubtitleAdapterUpdateState,
+} from './types.ts';
 
-export type PgsRendererLike = BitmapRendererLike;
+export interface PgsRendererLike extends BitmapRendererLike {
+  updateSource?(next: PgsTrackSourceUpdate): void;
+  updateWindowTemplate?(template: string): void;
+}
 
 export interface PgsSubtitleAdapterDeps {
   readonly createRenderer?: (options: PgsCanvasRendererOptions) => PgsRendererLike;
@@ -17,7 +28,7 @@ export interface PgsSubtitleAdapterDeps {
 export class PgsSubtitleAdapter extends BitmapSubtitleAdapterBase {
   readonly kind = 'pgs' as const;
 
-  private readonly source: PgsSubtitleSource;
+  private source: PgsSubtitleSource;
   private readonly createRenderer: (options: PgsCanvasRendererOptions) => PgsRendererLike;
   private readonly resolveWindowUrl?: (rawUrl: string) => string;
 
@@ -31,6 +42,21 @@ export class PgsSubtitleAdapter extends BitmapSubtitleAdapterBase {
     this.source = source;
     this.createRenderer = deps.createRenderer ?? ((opts) => new PgsCanvasRenderer(opts));
     this.resolveWindowUrl = deps.resolveWindowUrl;
+  }
+
+  override update(state: SubtitleAdapterUpdateState): void {
+    if (this.isDestroyed()) return;
+    if (state.source && state.source.kind === 'pgs') {
+      this.source = state.source;
+      if (state.source.origin === 'server') {
+        const renderer = this.getRenderer() as PgsRendererLike | null;
+        renderer?.updateSource?.({
+          url: state.source.url,
+          manifestUrl: state.source.manifestUrl,
+        });
+      }
+    }
+    super.update(state);
   }
 
   protected createRendererForMount(

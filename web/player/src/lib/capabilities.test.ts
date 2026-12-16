@@ -4,6 +4,8 @@ import { GobyNativeClient } from '@goby/shared/nativeSdk';
 import {
   buildClientCapability,
   clearClientCapabilityCache,
+  ensureHardwareDecodeCapabilitiesWarmed,
+  isHardwareDecodeCapabilitiesWarmed,
   warmHardwareDecodeCapabilities,
 } from './capabilities.ts';
 import { clearHardwareDecodeProbeCache } from './hardwareDecode.ts';
@@ -260,3 +262,70 @@ test('buildClientCapability memoizes default static codec probing across repeate
     clearClientCapabilityCache();
   }
 });
+
+test('ensureHardwareDecodeCapabilitiesWarmed awaits fast MediaCapabilities probe and caps stalled probes', async () => {
+  clearClientCapabilityCache();
+  clearHardwareDecodeProbeCache();
+  const prevNavDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  try {
+    // 1. Fast probe completes within 50ms cap and updates buildClientCapability immediately.
+    let calls = 0;
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: {
+        mediaCapabilities: {
+          decodingInfo: async (cfg: { video: { contentType: string } }) => {
+            calls += 1;
+            if (cfg.video.contentType.includes('av01')) {
+              return { supported: true, smooth: false, powerEfficient: false };
+            }
+            return { supported: true, smooth: true, powerEfficient: true };
+          },
+        },
+      },
+    });
+
+    assert.equal(isHardwareDecodeCapabilitiesWarmed(), false);
+    await ensureHardwareDecodeCapabilitiesWarmed(50);
+    assert.equal(isHardwareDecodeCapabilitiesWarmed(), true);
+    assert.equal(calls, 3);
+
+    // Calling again is a memoized no-op (zero extra decodingInfo calls).
+    await ensureHardwareDecodeCapabilitiesWarmed(50);
+    assert.equal(calls, 3);
+
+    const cap = buildClientCapability({
+      canPlayType: () => 'probably',
+      supportsMseHls: true,
+      mseTypeSupported: () => true,
+    });
+    assert.ok(!cap.video_codecs?.includes('av1'), 'av1 excluded on initial negotiation');
+    assert.ok(cap.video_codecs?.includes('hevc'));
+
+    // 2. Stalled probe returns within bounded timeoutMs without hanging startup.
+    clearClientCapabilityCache();
+    clearHardwareDecodeProbeCache();
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: {
+        mediaCapabilities: {
+          decodingInfo: () => new Promise(() => undefined),
+        },
+      },
+    });
+
+    const started = Date.now();
+    await ensureHardwareDecodeCapabilitiesWarmed(15);
+    const elapsed = Date.now() - started;
+    assert.ok(elapsed < 200, `expected bounded wait, elapsed=${elapsed}ms`);
+  } finally {
+    if (prevNavDesc) {
+      Object.defineProperty(globalThis, 'navigator', prevNavDesc);
+    } else {
+      delete (globalThis as { navigator?: unknown }).navigator;
+    }
+    clearClientCapabilityCache();
+    clearHardwareDecodeProbeCache();
+  }
+});
+

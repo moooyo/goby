@@ -10,7 +10,7 @@ import {
   type BitmapTrackSourceContext,
   type SubtitleVideoFitMode,
 } from '../bitmap/renderer.ts';
-import type { DecodedVobSubCueBitmap, ParsedVobSubTrack } from '../bitmap/worker.ts';
+import type { DecodedVobSubCueBitmap, ParsedVobSubTrack } from '../bitmap/decodeCore.ts';
 import {
   acquireSharedBitmapDecodeWorker,
   BitmapDecodeWorkerClient,

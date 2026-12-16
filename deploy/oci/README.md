@@ -50,7 +50,7 @@ For zero-copy timeline-semaphore encoding directly from `libplacebo` into FFmpeg
 
 ## Backup and Restore
 
-All authoritative state lives in PostgreSQL 17 (including user-uploaded artwork in `custom_blobs`). Local NVMe derivative caches (`/var/cache/goby/segcache`, `/var/lib/goby/blobs`) are strictly rebuildable and never need to be backed up; the `goby-search` Tantivy index runs statelessly in RAM and rebuilds automatically on startup.
+All authoritative state lives in PostgreSQL 17 (including user-uploaded artwork in `custom_blobs`). Local NVMe derivative caches (`/var/cache/goby/segcache`, `/var/lib/goby/blobs`) are rebuildable and do not require routine backup, with two caveats on the `goby-blobs` volume (`/var/lib/goby/blobs`): it stores `.goby-secrets.json` (the auto-generated ticket secret, which rotates if wiped unless `GOBY_TICKET_SECRET` is explicitly set) and the disk-backed `goby-search` Tantivy index (`<GOBY_BLOB_DIR>/search` by default, rebuildable automatically on startup).
 
 ```bash
 # Backup (or configure pgBackRest for continuous WAL archiving)

@@ -566,11 +566,9 @@ pub fn run_window_cmaf(
         );
     }
 
-    let session_key = StreamSessionKey::from_job_with_options(
-        job,
-        in_file.as_ref(),
-        direct_placebo_eligible,
-    );
+    // Both direct libplacebo and direct CPU pipelines are zero-libavfilter and
+    // safely seekable across consecutive windows (including interlaced + subtitle burn-in).
+    let session_key = StreamSessionKey::from_job_with_options(job, in_file.as_ref(), true);
 
     let grid_ms = if job.grid_duration_ms > 0 {
         job.grid_duration_ms
@@ -601,13 +599,13 @@ pub fn run_window_cmaf(
     let (mut ifmt, vidx, in_vstream, mut vdec_ctx, hw_dec_op) =
         if let Some(mut sess) = session_key.as_ref().and_then(|k| hw.take_cached_stream(k)) {
             let mut attached = false;
-            match (sess.placebo.take(), sess.venc_ctx.take()) {
-                (Some(placebo), Some(venc_ctx)) => {
+            match (sess.processor.take(), sess.venc_ctx.take()) {
+                (Some(cached_proc), Some(venc_ctx)) => {
                     if vp
                         .attach_cached_session(
                             job,
                             sess.in_vstream,
-                            placebo,
+                            cached_proc,
                             venc_ctx,
                             sess.dec_frames_epoch,
                             sess.pl_output_pool_epoch,
@@ -630,16 +628,16 @@ pub fn run_window_cmaf(
                         }
                     }
                 }
-                (Some(placebo), None) => {
+                (Some(cached_proc), None) => {
                     // Split-session warm reuse: prior window drained a non-flushable
-                    // encoder, so reuse the open demuxer, HW decoder, and warm
-                    // libplacebo/libass renderer while reopening only `venc_ctx` on
+                    // encoder, so reuse the open demuxer, decoder, and warm
+                    // libplacebo/CPU processor while reopening only `venc_ctx` on
                     // the first decoded frame of this window.
                     sess.ifmt.reset_for_seek();
                     unsafe {
                         ffi::avcodec_flush_buffers(sess.vdec_ctx.as_mut_ptr());
                     }
-                    vp.stash_warm_placebo(placebo);
+                    vp.stash_warm_processor(cached_proc);
                     reused_session = true;
                     attached = true;
                 }
@@ -800,7 +798,7 @@ pub fn run_window_cmaf(
         if let Some(key) = session_key {
             if ifmt.is_seekable() {
                 if let Some((
-                    placebo,
+                    cached_proc,
                     venc_ctx,
                     dec_epoch,
                     pl_pool_epoch,
@@ -811,7 +809,7 @@ pub fn run_window_cmaf(
                 {
                     hw.return_cached_stream(CachedStreamSession {
                         key,
-                        placebo: Some(placebo),
+                        processor: Some(cached_proc),
                         venc_ctx,
                         venc_last_internal_pts: last_pts,
                         venc_name: vname,
@@ -1873,6 +1871,10 @@ mod tests {
         );
         assert!(res1.ok, "window 1 failed: {:?}", res1);
         assert_eq!(res1.frames, 60);
+        assert!(
+            hw.has_persistent_caches(),
+            "CPU pipeline must cache warm stream session after window 1"
+        );
 
         let mut job2 = base_test_job(&in_path, 2000, 2000);
         job2.target_width = 320;

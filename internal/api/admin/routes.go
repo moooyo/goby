@@ -457,16 +457,18 @@ func (h *Handler) buildRegistry(mountPprof bool) *httpedge.Registry {
 	}, h.handleUnlockMetadataFields)
 
 	httpedge.HandleAudited(reg, httpedge.OpMeta{
-		OperationID: "importItemMetadata",
-		Method:      http.MethodPost,
-		Path:        "/admin/v1/items/{itemId}/metadata/import",
-		Summary:     "Import metadata using emby_nfo codec respecting locked_fields",
-		Tags:        []string{"Metadata"},
-		Auth:        httpedge.AuthAdmin,
-		AuditAction: "metadata.import",
-		PathParams:  []httpedge.ParamSpec{idParam("itemId")},
-		QueryParams: []httpedge.ParamSpec{{Name: "format", Type: "string", Enum: []string{"emby_nfo"}}},
-		Responses:   []httpedge.ResponseSpec{{Status: http.StatusOK, Body: MetadataDocument{}}},
+		OperationID:        "importItemMetadata",
+		Method:             http.MethodPost,
+		Path:               "/admin/v1/items/{itemId}/metadata/import",
+		Summary:            "Import metadata using emby_nfo codec respecting locked_fields",
+		Tags:               []string{"Metadata"},
+		Auth:               httpedge.AuthAdmin,
+		AuditAction:        "metadata.import",
+		PathParams:         []httpedge.ParamSpec{idParam("itemId")},
+		QueryParams:        []httpedge.ParamSpec{{Name: "format", Type: "string", Enum: []string{"emby_nfo"}}},
+		RequestBody:        httpedge.BinaryBody{},
+		RequestContentType: "application/xml",
+		Responses:          []httpedge.ResponseSpec{{Status: http.StatusOK, Body: MetadataDocument{}}},
 	}, h.handleImportMetadata)
 
 	httpedge.HandleAudited(reg, httpedge.OpMeta{
@@ -481,6 +483,8 @@ func (h *Handler) buildRegistry(mountPprof bool) *httpedge.Registry {
 			idParam("itemId"),
 			{Name: "slot", Type: "string", Enum: artworkSlots, Required: true},
 		},
+		RequestBody:        httpedge.BinaryBody{},
+		RequestContentType: "application/octet-stream",
 		Responses: []httpedge.ResponseSpec{
 			{Status: http.StatusOK, Body: MetadataDocument{}},
 			{Status: http.StatusBadRequest, Body: httpedge.ErrorEnvelope{}},
@@ -557,7 +561,7 @@ func (h *Handler) buildRegistry(mountPprof bool) *httpedge.Registry {
 		RequestBody:        EditionUpdateRequest{},
 		Responses: []httpedge.ResponseSpec{
 			{Status: http.StatusOK, Body: catalog.EditionState{}},
-			{Status: http.StatusConflict, Body: httpedge.BinaryBody{}},
+			{Status: http.StatusConflict, Body: httpedge.ErrorEnvelope{}},
 		},
 	}, h.handleEdition)
 

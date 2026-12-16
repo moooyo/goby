@@ -13,6 +13,7 @@ import (
 	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/core/media"
 	"github.com/moooyo/goby/internal/core/metadata"
+	"github.com/moooyo/goby/internal/kernel/probe"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 	"github.com/moooyo/goby/internal/platform/storage"
@@ -217,4 +218,105 @@ func TestAssetLocalIngestCoalescesSubtitlesAndSidecarNFO(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("job %d did not reach state %q in time", jobID, jobs.StateDone)
+}
+
+type countingAssetResolver struct {
+	meta    media.AssetMeta
+	backend storage.Backend
+	calls   atomic.Int64
+}
+
+func (r *countingAssetResolver) ResolveAsset(context.Context, int64) (media.AssetMeta, storage.Backend, error) {
+	r.calls.Add(1)
+	return r.meta, r.backend, nil
+}
+
+type stubLocalIngestProber struct {
+	facts probe.AssetFacts
+}
+
+func (p *stubLocalIngestProber) Probe(context.Context, storage.Backend, string) (probe.AssetFacts, error) {
+	return p.facts, nil
+}
+
+type stubLocalIngestProbeRepo struct {
+	itemIDs []int64
+}
+
+func (r *stubLocalIngestProbeRepo) UpdateAssetProbeFacts(context.Context, int64, int32, probe.AssetFacts) (bool, []int64, error) {
+	return true, r.itemIDs, nil
+}
+
+func (r *stubLocalIngestProbeRepo) MarkAssetProbeFailed(context.Context, int64, int32) (bool, error) {
+	return true, nil
+}
+
+func TestRunAssetLocalIngestSingleResolveAndMarkerDelegation(t *testing.T) {
+	ctx := context.Background()
+	mem := storage.NewMemoryBackend()
+	defer mem.Close()
+
+	resolver := &countingAssetResolver{
+		meta: media.AssetMeta{
+			AssetID:       77,
+			LibraryID:     3,
+			ItemID:        501,
+			RelPath:       "clip.mkv",
+			MediaRevision: 2,
+			ProbeSource:   probe.SourcePending,
+		},
+		backend: mem,
+	}
+	analyzer := media.NewAnalyzer(media.AnalyzerConfig{
+		Prober: &stubLocalIngestProber{
+			facts: probe.AssetFacts{
+				Container:   "mkv",
+				DurationMS:  90_000,
+				ProbeSource: probe.SourceRust,
+				Chapters:    []probe.ChapterFacts{{StartMS: 0, EndMS: 90_000, Title: "Main"}},
+			},
+		},
+		ProbeRepo:     &stubLocalIngestProbeRepo{itemIDs: []int64{501}},
+		AssetResolver: resolver,
+	})
+
+	var markCalls atomic.Int64
+	deps := Deps{
+		AssetResolver: resolver,
+		Analyzer:      analyzer,
+		LocalIngestMarker: func(context.Context, int64, int32) error {
+			markCalls.Add(1)
+			return nil
+		},
+	}
+
+	payload := ingest.AssetLocalIngestPayload{
+		LibraryID:     3,
+		AssetID:       77,
+		ItemID:        501,
+		RelPath:       "clip.mkv",
+		MediaRevision: 2,
+		NeedsProbe:    true,
+	}
+
+	// Standalone job path: resolves once (no post-probe re-resolve) and marks once.
+	if err := RunAssetLocalIngest(ctx, deps, payload); err != nil {
+		t.Fatalf("RunAssetLocalIngest (job path): %v", err)
+	}
+	if got := resolver.calls.Load(); got != 1 {
+		t.Fatalf("ResolveAsset calls = %d, want 1", got)
+	}
+	if got := markCalls.Load(); got != 1 {
+		t.Fatalf("LocalIngestMarker calls (job path) = %d, want 1", got)
+	}
+
+	// Sweeper path (LocalIngestMarker nil because sweeper.processOne marks once): 0 marker calls inside RunAssetLocalIngest.
+	sweepDeps := deps
+	sweepDeps.LocalIngestMarker = nil
+	if err := RunAssetLocalIngest(ctx, sweepDeps, payload); err != nil {
+		t.Fatalf("RunAssetLocalIngest (sweeper path): %v", err)
+	}
+	if got := markCalls.Load(); got != 1 {
+		t.Fatalf("LocalIngestMarker calls after sweeper path = %d, want 1", got)
+	}
 }

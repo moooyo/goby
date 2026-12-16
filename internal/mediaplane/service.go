@@ -249,7 +249,6 @@ type Config struct {
 	BlockCacheMaxBytes              int64 // total unified BlockReadAheadCache SLRU budget (default 128 MiB)
 	BlockCacheMaxInFlightBytes      int64 // max concurrent in-flight origin read bytes (default 32 MiB)
 	BlockCacheMaxForegroundRequests int   // max concurrent foreground origin storage requests (default 16)
-	MediaInFlightMaxBytes           int64 // max concurrent in-flight remux/assembly media bytes (default 64 MiB)
 	GridDurationMS                  int64
 	Now                             func() time.Time
 }
@@ -288,7 +287,6 @@ type Service struct {
 	rangeProxyClosed    bool
 	rangeProxy          *loopbackRangeProxy
 	rangeProxyPtr       atomic.Pointer[loopbackRangeProxy]
-	mediaInFlight       *mediaMemoryBudget
 	imaging             *imageService
 	fonts               *fontService
 	pgs                 *pgsStreamService
@@ -364,10 +362,9 @@ func NewService(cfg Config) (*Service, error) {
 			MaxInFlightBytes:      cfg.BlockCacheMaxInFlightBytes,
 			MaxForegroundRequests: cfg.BlockCacheMaxForegroundRequests,
 		},
-		mediaInFlight: newMediaMemoryBudget(cfg.MediaInFlightMaxBytes),
-		imaging:       newImageService(defaultImageCacheEntries),
-		fonts:         newFontService(),
-		pgs:           newPGSStreamService(),
+		imaging: newImageService(defaultImageCacheEntries),
+		fonts:   newFontService(),
+		pgs:     newPGSStreamService(),
 	}, nil
 }
 
@@ -410,15 +407,15 @@ func (s *Service) BlockCache() *BlockReadAheadCache {
 	return s.ensureBlockCache()
 }
 
-// IOPressure reports whether foreground media I/O or in-flight media memory
-// is currently under contention (queued foreground waiters or saturated
-// foreground I/O request/byte budgets). Idle readers and background prefetch
-// alone return false. Lock-free, allocation-free, and safe on a nil *Service.
+// IOPressure reports whether foreground media I/O is currently under contention
+// (queued foreground waiters or saturated foreground I/O request/byte budgets).
+// Idle readers and background prefetch alone return false. Lock-free,
+// allocation-free, and safe on a nil *Service.
 func (s *Service) IOPressure() bool {
 	if s == nil {
 		return false
 	}
-	return s.blockCachePtr.Load().IOPressure() || s.mediaInFlight.underPressure()
+	return s.blockCachePtr.Load().IOPressure()
 }
 
 // Close stops background block prefetch workers, shuts down the loopback Range

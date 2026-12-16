@@ -163,10 +163,12 @@ func (a *ArenaFile) PunchHole(offset, length int64) error {
 }
 
 // WriteRangeTo streams [offset, offset+length) into w. On Linux, when w
-// implements syscall.Conn, it transfers directly via sendfile(2) with an
-// explicit &offset pointer (thread-safe with zero /proc/self/fd syscalls).
-// Otherwise it streams via pread(2) using a pooled 64 KiB buffer with zero
-// full-segment heap allocation.
+// implements syscall.Conn it transfers directly via sendfile(2) with an
+// explicit &offset pointer, and when w implements io.ReaderFrom (such as
+// net/http's ResponseWriter or wrappers preserving ReadFrom) it opens an
+// independent /proc/self/fd descriptor so net/http uses kernel sendfile(2)
+// without clobbering f's shared seek offset. Otherwise it streams via pread(2)
+// using a pooled 64 KiB buffer with zero full-segment heap allocation.
 func (a *ArenaFile) WriteRangeTo(w io.Writer, offset, length int64) (int64, error) {
 	if a == nil || a.file == nil {
 		return 0, os.ErrClosed
@@ -520,6 +522,31 @@ func (h *SegmentHandle) Close() error {
 		return h.file.Close()
 	}
 	return nil
+}
+
+// ReadAt reads up to len(p) bytes from the handle starting at byte offset off
+// without materializing the full payload into Go heap.
+func (h *SegmentHandle) ReadAt(p []byte, off int64) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if h == nil || off < 0 || off >= h.length {
+		return 0, io.EOF
+	}
+	rem := h.length - off
+	if int64(len(p)) > rem {
+		p = p[:rem]
+	}
+	if h.data != nil {
+		return copy(p, h.data[off:]), nil
+	}
+	if h.arena != nil {
+		return h.arena.ReadAt(p, h.offset+off)
+	}
+	if h.file != nil {
+		return h.file.ReadAt(p, h.offset+off)
+	}
+	return 0, io.EOF
 }
 
 // Bytes returns the segment bytes as a slice (zero-copy when already in RAM,

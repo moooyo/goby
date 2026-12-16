@@ -604,7 +604,14 @@ func (r *PGRepository) TouchSessionsBatch(ctx context.Context, touches map[int64
 	if len(touches) == 0 {
 		return nil
 	}
-	if r == nil || r.pool == nil {
+	if r == nil {
+		return errors.New("identity: nil pg pool")
+	}
+	pool := r.maintenance
+	if pool == nil {
+		pool = r.pool
+	}
+	if pool == nil {
 		return errors.New("identity: nil pg pool")
 	}
 	ids := make([]int64, 0, len(touches))
@@ -622,7 +629,7 @@ func (r *PGRepository) TouchSessionsBatch(ctx context.Context, touches map[int64
 		for _, sid := range chunkIDs {
 			times = append(times, touches[sid].UTC())
 		}
-		_, err := r.pool.Exec(ctx, `
+		_, err := pool.Exec(ctx, `
 			UPDATE auth_sessions AS a
 			SET last_seen_at = GREATEST(a.last_seen_at, v.seen_at)
 			FROM UNNEST($1::bigint[], $2::timestamptz[]) AS v(id, seen_at)

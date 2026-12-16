@@ -127,11 +127,13 @@ func (s *stubAnalysisResolver) ResolveAssetMeta(context.Context, int64) (AssetMe
 }
 
 type stubAnalysisStores struct {
-	chapters []probe.ChapterFacts
-	markers  []DetectedMarker
+	chapters     []probe.ChapterFacts
+	markers      []DetectedMarker
+	replaceCalls atomic.Int64
 }
 
 func (s *stubAnalysisStores) ReplaceContainerChapters(_ context.Context, _ int64, ch []probe.ChapterFacts) error {
+	s.replaceCalls.Add(1)
 	s.chapters = append([]probe.ChapterFacts(nil), ch...)
 	return nil
 }
@@ -223,5 +225,124 @@ func TestRunMediaAnalysis_SinglePassAnalyzeVideoWithoutRedundantReProbe(t *testi
 	}
 	if got := pool.Stats().JobsServed; got != 1 {
 		t.Fatalf("expected single fused analyze_video job (JobsServed=1), got %d", got)
+	}
+}
+
+type stubChapterProber struct {
+	facts probe.AssetFacts
+	calls atomic.Int64
+}
+
+func (p *stubChapterProber) Probe(context.Context, storage.Backend, string) (probe.AssetFacts, error) {
+	p.calls.Add(1)
+	return p.facts, nil
+}
+
+type stubProbeRepo struct {
+	itemIDs []int64
+	calls   atomic.Int64
+}
+
+func (r *stubProbeRepo) UpdateAssetProbeFacts(_ context.Context, _ int64, _ int32, _ probe.AssetFacts) (bool, []int64, error) {
+	r.calls.Add(1)
+	return true, r.itemIDs, nil
+}
+
+func (r *stubProbeRepo) MarkAssetProbeFailed(context.Context, int64, int32) (bool, error) {
+	return true, nil
+}
+
+type countingInvalidatorResolver struct {
+	meta        AssetMeta
+	backend     storage.Backend
+	invalidates atomic.Int64
+}
+
+func (r *countingInvalidatorResolver) ResolveAsset(context.Context, int64) (AssetMeta, storage.Backend, error) {
+	return r.meta, r.backend, nil
+}
+
+func (r *countingInvalidatorResolver) InvalidateAsset(int64) {
+	r.invalidates.Add(1)
+}
+
+func (r *countingInvalidatorResolver) InvalidateLibrary(int64) {}
+func (r *countingInvalidatorResolver) InvalidateAll()          {}
+
+func TestEnsureAssetProbedAndAnalyzeChaptersEliminatesRedundantRewritesAndInvalidations(t *testing.T) {
+	ctx := context.Background()
+	mem := storage.NewMemoryBackend()
+	defer mem.Close()
+
+	chapters := []probe.ChapterFacts{
+		{StartMS: 0, EndMS: 60_000, Title: "Opening"},
+		{StartMS: 60_000, EndMS: 120_000, Title: "Act 1"},
+	}
+	prober := &stubChapterProber{
+		facts: probe.AssetFacts{
+			Container:   "mkv",
+			DurationMS:  120_000,
+			ProbeSource: probe.SourceRust,
+			Chapters:    chapters,
+		},
+	}
+	probeRepo := &stubProbeRepo{itemIDs: []int64{101}}
+	stores := &stubAnalysisStores{}
+	resolver := &countingInvalidatorResolver{
+		meta:    AssetMeta{AssetID: 42, LibraryID: 1, RelPath: "movie.mkv", MediaRevision: 1},
+		backend: mem,
+	}
+	catSvc := catalog.NewService(catalog.UnimplementedRepository{})
+	projector := NewCatalogProjector(CatalogSyncConfig{
+		NodeID:        "test",
+		Catalog:       catSvc,
+		AssetResolver: resolver,
+	})
+
+	an := NewAnalyzer(AnalyzerConfig{
+		Prober:        prober,
+		ProbeRepo:     probeRepo,
+		AssetResolver: resolver,
+		Catalog:       catSvc,
+		Notifier:      projector,
+		MarkerStore:   stores,
+	})
+
+	// 1. EnsureAssetProbedEx persists chapters via UpdateAssetProbeFacts only (no second
+	//    replaceContainerChapters call) and invalidates the asset resolver exactly once.
+	res, err := an.EnsureAssetProbedEx(ctx, 42, 1, "movie.mkv", 1, mem, time.Second, false)
+	if err != nil || !res.Updated {
+		t.Fatalf("EnsureAssetProbedEx = (%+v, %v), want Updated=true", res, err)
+	}
+	if got := probeRepo.calls.Load(); got != 1 {
+		t.Fatalf("UpdateAssetProbeFacts calls = %d, want 1", got)
+	}
+	if got := stores.replaceCalls.Load(); got != 0 {
+		t.Fatalf("EnsureAssetProbedEx invoked ReplaceContainerChapters %d times, want 0", got)
+	}
+	if got := resolver.invalidates.Load(); got != 1 {
+		t.Fatalf("InvalidateAsset calls = %d, want 1 (deduplicated via CatalogProjector)", got)
+	}
+
+	// 2. AnalyzeChaptersAndMarkers with alreadyProbed=true must not rewrite chapters a 3rd time
+	//    and must return updated=false when no auto-detected markers were added.
+	updated, err := an.AnalyzeChaptersAndMarkers(ctx, 42, mem, "movie.mkv", res.Facts.DurationMS, res.Facts.Chapters, true, nil)
+	if err != nil {
+		t.Fatalf("AnalyzeChaptersAndMarkers(alreadyProbed=true): %v", err)
+	}
+	if updated {
+		t.Fatal("AnalyzeChaptersAndMarkers(alreadyProbed=true) returned updated=true with no new markers")
+	}
+	if got := stores.replaceCalls.Load(); got != 0 {
+		t.Fatalf("AnalyzeChaptersAndMarkers(alreadyProbed=true) invoked ReplaceContainerChapters %d times, want 0", got)
+	}
+
+	// 3. Standalone AnalyzeChaptersAndMarkers with alreadyProbed=false still writes chapters.
+	updated, err = an.AnalyzeChaptersAndMarkers(ctx, 42, mem, "movie.mkv", res.Facts.DurationMS, chapters, false, nil)
+	if err != nil || !updated {
+		t.Fatalf("AnalyzeChaptersAndMarkers(alreadyProbed=false) = (%v, %v), want (true, nil)", updated, err)
+	}
+	if got := stores.replaceCalls.Load(); got != 1 {
+		t.Fatalf("standalone ReplaceContainerChapters calls = %d, want 1", got)
 	}
 }

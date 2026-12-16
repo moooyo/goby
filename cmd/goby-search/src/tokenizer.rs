@@ -11,6 +11,9 @@ const MAX_PREFIX_CHARS: usize = 12;
 
 /// Normalizes text using NFKC + lowercase folding matching Go's internal/kernel/textfold.
 pub fn fold_text(input: &str) -> String {
+    if input.is_ascii() {
+        return input.to_ascii_lowercase();
+    }
     let mut out = String::with_capacity(input.len());
     for ch in input.nfkc() {
         for lc in ch.to_lowercase() {
@@ -34,9 +37,11 @@ pub fn is_non_ascii_script(ch: char) -> bool {
     )
 }
 
-/// Extracts CJK bigrams (or single char when run length == 1) from folded text.
-pub fn extract_cjk_bigrams(input: &str) -> Vec<String> {
-    let folded = fold_text(input);
+/// Extracts CJK bigrams (or single char when run length == 1) from already-folded text.
+pub fn extract_cjk_bigrams_folded(folded: &str) -> Vec<String> {
+    if folded.is_ascii() {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     let mut run: Vec<char> = Vec::new();
 
@@ -68,9 +73,17 @@ pub fn extract_cjk_bigrams(input: &str) -> Vec<String> {
     out
 }
 
-/// Splits folded text into alphanumeric ASCII/Unicode word tokens.
-pub fn extract_fold_tokens(input: &str) -> Vec<String> {
+/// Extracts CJK bigrams (or single char when run length == 1) from folded text.
+pub fn extract_cjk_bigrams(input: &str) -> Vec<String> {
+    if input.is_ascii() {
+        return Vec::new();
+    }
     let folded = fold_text(input);
+    extract_cjk_bigrams_folded(&folded)
+}
+
+/// Splits already-folded text into alphanumeric ASCII/Unicode word tokens.
+pub fn extract_fold_tokens_folded(folded: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     for ch in folded.chars() {
@@ -84,6 +97,12 @@ pub fn extract_fold_tokens(input: &str) -> Vec<String> {
         out.push(cur);
     }
     out
+}
+
+/// Splits folded text into alphanumeric ASCII/Unicode word tokens.
+pub fn extract_fold_tokens(input: &str) -> Vec<String> {
+    let folded = fold_text(input);
+    extract_fold_tokens_folded(&folded)
 }
 
 /// Emits edge prefixes (lengths 1..=MAX_PREFIX_CHARS) for BOTH the full folded
@@ -115,7 +134,7 @@ pub fn extract_edge_prefixes(input: &str) -> Vec<String> {
     push_prefixes(trimmed);
 
     // 2. Per-word prefixes for individual non-CJK words (e.g. "matr" -> "The Matrix").
-    for word in extract_fold_tokens(trimmed) {
+    for word in extract_fold_tokens_folded(trimmed) {
         if !word.chars().any(is_non_ascii_script) {
             push_prefixes(&word);
         }
@@ -226,5 +245,33 @@ mod tests {
         let bigrams = extract_cjk_bigrams("进击的巨人");
         assert!(bigrams.contains(&"巨人".to_string()));
         assert!(extract_fold_tokens("Café").contains(&"café".to_string()));
+    }
+
+    #[test]
+    fn fold_text_ascii_fast_path_matches_unicode_nfkc_for_all_ascii_bytes() {
+        let all_ascii: String = (0u8..=127u8).map(|b| b as char).collect();
+        let mut slow = String::with_capacity(all_ascii.len());
+        for ch in all_ascii.nfkc() {
+            for lc in ch.to_lowercase() {
+                slow.push(lc);
+            }
+        }
+        assert_eq!(fold_text(&all_ascii), slow);
+        assert_eq!(
+            fold_text("  The Dark Knight: 2008! \t\n"),
+            "  the dark knight: 2008! \t\n"
+        );
+        // Fullwidth ASCII still takes the Unicode NFKC path.
+        assert_eq!(fold_text("ＡＮＩＭＥ ２０２６"), "anime 2026");
+
+        let folded_cjk = fold_text("ＡＮＩＭＥ 进击的巨人");
+        assert_eq!(
+            extract_cjk_bigrams_folded(&folded_cjk),
+            extract_cjk_bigrams("ＡＮＩＭＥ 进击的巨人")
+        );
+        assert_eq!(
+            extract_fold_tokens_folded(&folded_cjk),
+            extract_fold_tokens("ＡＮＩＭＥ 进击的巨人")
+        );
     }
 }

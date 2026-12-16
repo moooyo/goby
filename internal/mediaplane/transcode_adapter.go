@@ -323,10 +323,6 @@ func (a *TranscodeAdapter) attachBurnSubtitle(ctx context.Context, asset AssetMe
 			)
 		}
 	}
-	if inlineBytes, ext, ok := compute.ReadInlineBurnSubtitleFile(p); ok {
-		wSpec.BurnSubtitleData = inlineBytes
-		wSpec.BurnSubtitleExt = ext
-	}
 }
 
 func resolveTranscodeSpec(spec *TranscodeSpec, profileHash string) *TranscodeSpec {

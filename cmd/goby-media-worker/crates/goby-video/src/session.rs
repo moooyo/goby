@@ -1,12 +1,25 @@
 use std::fs::File;
 
 use goby_helper_wire::JobStartPayload;
-use goby_libav::{ffi, AvCodecCtx, AvFormatInput, FileIdentity};
+use goby_libav::{ffi, AvBufferRef, AvCodecCtx, AvFormatInput, FileIdentity, SwsScaler};
 use goby_placebo::{OutputPoolKey, RenderRequest};
 use goby_sub_render::AssOverlayRenderer;
 
-use crate::hw_device::{HwDecodeOpaque, PersistentHwState};
+use crate::hw_device::{is_hw_backend_name, HwDecodeOpaque, PersistentHwState};
 use crate::video::{verify_cached_session_backend, verify_placebo_codec_ctx_agreement};
+
+/// Precomputed 10-bit PQ/HLG -> 8-bit BT.709 SDR tone-mapping tables.
+/// Keeps non-Vulkan CPU HDR fallback strictly zero-`libavfilter` while avoiding
+/// per-pixel transcendental math on the hot frame loop and surviving across
+/// sequential windows/seeks inside `CachedCpuVideoState`.
+pub struct HdrTonemapLuts {
+    /// Maps 10-bit limited-range Y (`[0..1023]`) to 8-bit BT.709 limited-range Y (`[16..235]`).
+    pub y_lut: [u8; 1024],
+    /// Fixed-point 8.8 chroma attenuation factor (`256 == 1.0`) per 10-bit Y level
+    /// so bright HDR highlights desaturate smoothly instead of clipping.
+    pub chroma_scale: [u16; 1024],
+    pub is_hlg: bool,
+}
 
 /// Warm direct `libplacebo` video rendering state preserved inside
 /// `CachedStreamSession` across consecutive seeks.
@@ -17,6 +30,89 @@ pub struct CachedPlaceboVideoState {
     pub ass: Option<AssOverlayRenderer>,
     pub hdr_mdcv: Option<[u8; 24]>,
     pub hdr_clli: Option<[u8; 4]>,
+}
+
+/// Warm CPU video processing state (`SwsScaler`, `HdrTonemapLuts`,
+/// `hw_upload_frames`, `AssOverlayRenderer`) preserved inside
+/// `CachedStreamSession` across consecutive windows/seeks with all per-frame
+/// scratch `AVFrame`s cleared.
+pub struct CachedCpuVideoState {
+    pub out_w: i32,
+    pub out_h: i32,
+    pub sw_out_fmt: ffi::AVPixelFormat,
+    pub enc_pix_fmt: ffi::AVPixelFormat,
+    pub dst_sar: ffi::AVRational,
+    pub deinterlace: bool,
+    pub hdr_tonemap: bool,
+    pub preserve_hdr: bool,
+    pub hw_upload_frames: Option<AvBufferRef>,
+    pub scaler: SwsScaler,
+    pub tonemap_luts: Option<HdrTonemapLuts>,
+    pub ass: Option<AssOverlayRenderer>,
+    pub hdr_mdcv: Option<[u8; 24]>,
+    pub hdr_clli: Option<[u8; 4]>,
+}
+
+/// Cached frame processor carried across windows inside `CachedStreamSession`.
+pub enum CachedVideoProcessor {
+    Placebo(CachedPlaceboVideoState),
+    Cpu(CachedCpuVideoState),
+}
+
+/// Verifies that an open encoder `AVCodecContext` matches a cached CPU video
+/// processor's backend, dimensions, pixel format, and optional HW frames pool.
+pub(crate) unsafe fn verify_cpu_codec_ctx_agreement(
+    cpu: &CachedCpuVideoState,
+    encode_backend: &str,
+    venc_use_hw: bool,
+    venc_name: &str,
+    enc_ctx: *const ffi::AVCodecContext,
+) -> Result<(), String> {
+    let want_hw = is_hw_backend_name(encode_backend);
+    if venc_use_hw != want_hw {
+        return Err(format!(
+            "cached CPU session hw_encode={} disagrees with requested encode_backend '{}'",
+            venc_use_hw, encode_backend
+        ));
+    }
+    if enc_ctx.is_null() {
+        return Err(format!(
+            "cached CPU encoder '{}' has null AVCodecContext",
+            venc_name
+        ));
+    }
+    let ep = &*enc_ctx;
+    if ep.width != cpu.out_w || ep.height != cpu.out_h {
+        return Err(format!(
+            "cached CPU encoder '{}' geometry {}x{} disagrees with processor {}x{}",
+            venc_name, ep.width, ep.height, cpu.out_w, cpu.out_h
+        ));
+    }
+    if ep.pix_fmt != cpu.enc_pix_fmt {
+        return Err(format!(
+            "cached CPU encoder '{}' pix_fmt {} disagrees with processor pix_fmt {}",
+            venc_name, ep.pix_fmt as i32, cpu.enc_pix_fmt as i32
+        ));
+    }
+    match cpu.hw_upload_frames {
+        Some(ref hwf) => {
+            if ep.hw_frames_ctx.is_null() || (*ep.hw_frames_ctx).data != (*hwf.as_ptr()).data {
+                return Err(format!(
+                    "cached CPU encoder '{}' hw_frames_ctx disagrees with processor upload pool",
+                    venc_name
+                ));
+            }
+        }
+        None => {
+            if !ep.hw_frames_ctx.is_null() {
+                return Err(format!(
+                    "cached CPU encoder '{}' unexpectedly carries hw_frames_ctx without upload pool",
+                    venc_name
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Exact matching key for a resident stateful video-only `CachedStreamSession`.
@@ -34,6 +130,7 @@ pub struct StreamSessionKey {
     pub source_codec: String,
     pub source_bit_depth: i32,
     pub source_hdr: String,
+    pub source_interlaced: bool,
     pub preserve_hdr: bool,
     pub decode_backend: String,
     pub filter_backend: String,
@@ -94,6 +191,7 @@ impl StreamSessionKey {
             source_codec: job.source_codec.to_ascii_lowercase(),
             source_bit_depth: job.source_bit_depth,
             source_hdr: job.source_hdr.to_ascii_lowercase(),
+            source_interlaced: job.source_interlaced,
             preserve_hdr: job.preserve_hdr,
             decode_backend: job.decode_backend.to_ascii_lowercase(),
             filter_backend: job.filter_backend.to_ascii_lowercase(),
@@ -116,11 +214,11 @@ impl StreamSessionKey {
 /// `PersistentHwState` across consecutive seeks for the same stream.
 ///
 /// Field declaration order enforces safe libav & libplacebo teardown:
-/// `placebo` and `venc_ctx` drop before `vdec_ctx` and `ifmt`, and
+/// `processor` and `venc_ctx` drop before `vdec_ctx` and `ifmt`, and
 /// `_vdec_opaque` drops last.
 pub struct CachedStreamSession {
     pub key: StreamSessionKey,
-    pub placebo: Option<CachedPlaceboVideoState>,
+    pub processor: Option<CachedVideoProcessor>,
     pub venc_ctx: Option<AvCodecCtx>,
     pub venc_last_internal_pts: i64,
     pub venc_name: &'static str,
@@ -138,38 +236,67 @@ impl CachedStreamSession {
     pub fn matches(&self, key: &StreamSessionKey, hw: &PersistentHwState) -> bool {
         if self.key != *key
             || self.dec_frames_epoch != hw.dec_frames_epoch()
-            || self.pl_output_pool_epoch != hw.pl_output_pool_epoch()
             || !self.ifmt.is_seekable()
             || self.in_vstream.is_null()
         {
             return false;
         }
-        let Some(ref placebo) = self.placebo else {
-            return false;
-        };
-        if verify_cached_session_backend(&key.encode_backend, &placebo.output_key, self.venc_use_hw)
-            .is_err()
-        {
-            return false;
-        }
-        // When `venc_ctx` is `None`, the prior window drained a non-flushable
-        // encoder (e.g. libx264/VA-API/NVENC) while keeping the demuxer, HW
-        // decoder, and warm libplacebo/libass renderer alive for the next window.
-        if let Some(ref venc_ctx) = self.venc_ctx {
-            unsafe {
-                if verify_placebo_codec_ctx_agreement(
+        match self.processor.as_ref() {
+            Some(CachedVideoProcessor::Placebo(placebo)) => {
+                if self.pl_output_pool_epoch != hw.pl_output_pool_epoch() {
+                    return false;
+                }
+                if verify_cached_session_backend(
+                    &key.encode_backend,
                     &placebo.output_key,
-                    hw,
-                    self.venc_name,
-                    venc_ctx.as_ptr(),
+                    self.venc_use_hw,
                 )
                 .is_err()
                 {
                     return false;
                 }
+                // When `venc_ctx` is `None`, the prior window drained a non-flushable
+                // encoder (e.g. libx264/VA-API/NVENC) while keeping the demuxer, HW
+                // decoder, and warm libplacebo/libass renderer alive for the next window.
+                if let Some(ref venc_ctx) = self.venc_ctx {
+                    unsafe {
+                        if verify_placebo_codec_ctx_agreement(
+                            &placebo.output_key,
+                            hw,
+                            self.venc_name,
+                            venc_ctx.as_ptr(),
+                        )
+                        .is_err()
+                        {
+                            return false;
+                        }
+                    }
+                }
+                true
             }
+            Some(CachedVideoProcessor::Cpu(cpu)) => {
+                if self.venc_use_hw != is_hw_backend_name(&key.encode_backend) {
+                    return false;
+                }
+                if let Some(ref venc_ctx) = self.venc_ctx {
+                    unsafe {
+                        if verify_cpu_codec_ctx_agreement(
+                            cpu,
+                            &key.encode_backend,
+                            self.venc_use_hw,
+                            self.venc_name,
+                            venc_ctx.as_ptr(),
+                        )
+                        .is_err()
+                        {
+                            return false;
+                        }
+                    }
+                }
+                true
+            }
+            None => false,
         }
-        true
     }
 }
 

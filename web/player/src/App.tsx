@@ -23,6 +23,7 @@ import {
   type LibraryView,
   type PlayerAuthSession,
 } from './lib/api.ts';
+import { warmHardwareDecodeCapabilities } from './lib/capabilities.ts';
 import { parseUserPrefs, toUiPrefsPatch, type UserPlaybackPrefs } from './lib/preferences.ts';
 import {
   appendToQueue,
@@ -161,6 +162,9 @@ const PLAYER_INVALIDATION_KEYS = ['home', 'library', 'collections', 'item'] as c
 
 export function App() {
   const [queryCache] = useState(() => new QueryCache({ defaultStaleTimeMs: 30_000 }));
+  useEffect(() => {
+    void warmHardwareDecodeCapabilities();
+  }, []);
   return (
     <QueryCacheProvider cache={queryCache}>
       <PlayerShell />

@@ -799,6 +799,7 @@ export interface AdminV1Operations {
     queryParams: {
       format?: 'emby_nfo';
     };
+    requestBody: unknown;
     responses: {
       200: MetadataDocument;
     };
@@ -811,6 +812,7 @@ export interface AdminV1Operations {
       itemId: number;
       slot: 'poster' | 'backdrop' | 'logo' | 'thumb' | 'banner' | 'clearart';
     };
+    requestBody: unknown;
     responses: {
       200: MetadataDocument;
       400: ErrorEnvelope;
@@ -864,7 +866,7 @@ export interface AdminV1Operations {
     requestBody: EditionUpdate;
     responses: {
       200: EditionState;
-      409: unknown;
+      409: ErrorEnvelope;
     };
   };
   /** Transactionally split a media version into a new catalog item while preserving orderings and copying user playstates losslessly */

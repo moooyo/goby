@@ -36,6 +36,8 @@ const (
 	defaultS3ResponseHeaderTimeout = 30 * time.Second
 	defaultS3MaxRetries            = 3
 	defaultS3ListMaxKeys           = 1000
+	minS3PresignExpiry             = time.Second
+	maxS3PresignExpiry             = 7 * 24 * time.Hour
 )
 
 // S3Config configures a read-only S3-compatible storage.Backend (AWS S3, MinIO,
@@ -63,6 +65,7 @@ type S3Backend struct {
 	bucket     string
 	prefix     string
 	client     *s3.Client
+	presigner  *s3.PresignClient
 	httpClient *http.Client
 	ownsHTTP   bool
 	closeOnce  sync.Once
@@ -263,6 +266,7 @@ func NewS3Backend(cfg S3Config) (*S3Backend, error) {
 		bucket:     bucket,
 		prefix:     prefix,
 		client:     client,
+		presigner:  s3.NewPresignClient(client),
 		httpClient: hc,
 		ownsHTTP:   ownsHTTP,
 	}, nil
@@ -592,6 +596,36 @@ func (b *S3Backend) OpenReaderAt(ctx context.Context, relPath string) (ReaderAtC
 		relPath: st.RelPath,
 		size:    st.Size,
 	}, st.Size, nil
+}
+
+// PresignGetURL generates an AWS SigV4 query-string presigned GET URL for
+// relPath valid for expiry (clamped to [1s, 7d]).
+func (b *S3Backend) PresignGetURL(ctx context.Context, relPath string, expiry time.Duration) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	clean, err := CleanRelPath(relPath)
+	if err != nil {
+		return "", err
+	}
+	ttl := expiry
+	if ttl < minS3PresignExpiry {
+		ttl = minS3PresignExpiry
+	} else if ttl > maxS3PresignExpiry {
+		ttl = maxS3PresignExpiry
+	}
+	key := b.objectKey(clean)
+	req, err := b.presigner.PresignGetObject(ctx, &s3.GetObjectInput{
+		Bucket: aws.String(b.bucket),
+		Key:    aws.String(key),
+	}, s3.WithPresignExpires(ttl))
+	if err != nil {
+		return "", mapS3StorageError("PresignGetObject", clean, err)
+	}
+	return req.URL, nil
 }
 
 // Close releases idle HTTP connections owned by the S3Backend.

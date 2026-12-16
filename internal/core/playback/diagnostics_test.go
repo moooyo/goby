@@ -258,7 +258,112 @@ func TestNodeLocalDeliveryObservationsDoNotCrossIntentsOrEviction(t *testing.T) 
 	}
 	log.Record(DecisionTrace{PlaybackID: 13, AssetID: 42, IntentRevision: 1})
 	log.Observe(12, 1, 42, "transcode", "", true)
-	if log.Recent(1)[0].VideoRoute != "" || len(log.byInstance) != 2 {
+	if log.Recent(1)[0].VideoRoute != "" || log.indexedCount() != 2 {
 		t.Fatal("expired observation mutated a new slot")
+	}
+}
+
+func TestDecisionLogLockFreeObserveConcurrentRaceAndZeroAlloc(t *testing.T) {
+	log := NewDecisionLog(64)
+
+	// Seed active sessions before heavy concurrent Record + Observe + Recent traffic.
+	for i := int64(1); i <= 32; i++ {
+		log.Record(DecisionTrace{
+			PlaybackID:     i,
+			IntentRevision: 1,
+			AssetID:        100 + i,
+			Tier:           TierCMAFRemux,
+		})
+	}
+
+	const (
+		recorders = 4
+		observers = 16
+		readers   = 4
+		iters     = 200
+	)
+	var (
+		recWG sync.WaitGroup
+		obsWG sync.WaitGroup
+		rdWG  sync.WaitGroup
+		stop  = make(chan struct{})
+	)
+
+	for r := range recorders {
+		recWG.Add(1)
+		go func(id int) {
+			defer recWG.Done()
+			for i := range iters {
+				pbID := int64(id*100 + (i % 48) + 1)
+				log.Record(DecisionTrace{
+					Timestamp:      time.Now().UTC(),
+					PlaybackID:     pbID,
+					IntentRevision: int64(i/48 + 1),
+					AssetID:        100 + (pbID % 32),
+					Tier:           TierWindowTranscode,
+				})
+			}
+		}(r)
+	}
+
+	for o := range observers {
+		obsWG.Add(1)
+		go func(id int) {
+			defer obsWG.Done()
+			routes := []string{"remux", "transcode", "file"}
+			for i := 0; ; i++ {
+				select {
+				case <-stop:
+					return
+				default:
+					pbID := int64((id*13+i)%128 + 1)
+					log.Observe(pbID, int64(i%3+1), 100+(pbID%32), routes[i%len(routes)], "aac", i%5 == 0)
+				}
+			}
+		}(o)
+	}
+
+	for range readers {
+		rdWG.Add(1)
+		go func() {
+			defer rdWG.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					traces := log.Recent(16)
+					for _, tr := range traces {
+						_ = tr.VideoRoute
+						_ = tr.AudioRoute
+						_ = tr.Presented
+					}
+					_ = log.Summary()
+				}
+			}
+		}()
+	}
+
+	recWG.Wait()
+	close(stop)
+	obsWG.Wait()
+	rdWG.Wait()
+
+	if got := log.indexedCount(); got > 64 {
+		t.Fatalf("indexedCount() = %d, exceeded ring capacity 64", got)
+	}
+
+	// Steady-state Observe must allocate 0 bytes.
+	log.Record(DecisionTrace{PlaybackID: 9999, IntentRevision: 1, AssetID: 555})
+	log.Observe(9999, 1, 555, "remux", "aac", true)
+	allocs := testing.AllocsPerRun(500, func() {
+		log.Observe(9999, 1, 555, "remux", "aac", true)
+	})
+	if allocs != 0 {
+		t.Fatalf("steady-state Observe allocated %.2f allocs/op, want 0", allocs)
+	}
+	recent := log.Recent(1)
+	if len(recent) != 1 || recent[0].VideoRoute != "remux" || recent[0].AudioRoute != "aac" || !recent[0].Presented {
+		t.Fatalf("unexpected merged observed state: %+v", recent)
 	}
 }

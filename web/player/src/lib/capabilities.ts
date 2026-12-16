@@ -45,12 +45,28 @@ let cachedStaticProbeMse: StaticProbeSnapshot | null = null;
 let cachedStaticProbeDirect: StaticProbeSnapshot | null = null;
 const smoothVideoCodecCache = new Map<string, boolean>();
 let hardwareDecodeWarmPromise: Promise<ReadonlyMap<string, boolean>> | null = null;
+let hardwareDecodeWarmed = false;
 
 export function clearClientCapabilityCache(): void {
   cachedStaticProbeMse = null;
   cachedStaticProbeDirect = null;
   smoothVideoCodecCache.clear();
   hardwareDecodeWarmPromise = null;
+  hardwareDecodeWarmed = false;
+}
+
+function hasDefaultMediaCapabilitiesApi(): boolean {
+  const nav = (globalThis as { navigator?: { mediaCapabilities?: MediaCapabilitiesLike } })
+    .navigator;
+  return typeof nav?.mediaCapabilities?.decodingInfo === 'function';
+}
+
+/**
+ * Returns true when `MediaCapabilities` hardware-decode probing has already
+ * completed (or when the host environment does not expose `MediaCapabilities`).
+ */
+export function isHardwareDecodeCapabilitiesWarmed(): boolean {
+  return hardwareDecodeWarmed || !hasDefaultMediaCapabilitiesApi();
 }
 
 /**
@@ -95,6 +111,9 @@ export function warmHardwareDecodeCapabilities(opts?: {
       cachedStaticProbeMse = null;
       cachedStaticProbeDirect = null;
     }
+    if (!customProbe) {
+      hardwareDecodeWarmed = true;
+    }
     return new Map(smoothVideoCodecCache);
   })();
 
@@ -102,6 +121,37 @@ export function warmHardwareDecodeCapabilities(opts?: {
     hardwareDecodeWarmPromise = run;
   }
   return run;
+}
+
+/**
+ * Starts (if needed) and awaits the memoized `warmHardwareDecodeCapabilities()`
+ * probe up to a bounded `timeoutMs` cap (default 50ms) so initial playback
+ * negotiation reflects `MediaCapabilities` hardware smoothness without stalling startup.
+ */
+export async function ensureHardwareDecodeCapabilitiesWarmed(
+  timeoutMs = 50,
+): Promise<void> {
+  if (isHardwareDecodeCapabilitiesWarmed()) {
+    return;
+  }
+  const warmPromise = warmHardwareDecodeCapabilities();
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    await warmPromise.catch(() => undefined);
+    return;
+  }
+  let timer: ReturnType<typeof globalThis.setTimeout> | undefined;
+  try {
+    await Promise.race([
+      warmPromise.then(() => undefined).catch(() => undefined),
+      new Promise<void>((resolve) => {
+        timer = globalThis.setTimeout(resolve, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) {
+      globalThis.clearTimeout(timer);
+    }
+  }
 }
 
 function defaultCanPlayType(): ((mime: string) => string) | undefined {

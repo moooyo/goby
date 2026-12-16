@@ -3,8 +3,6 @@ package apiv1
 import (
 	"context"
 	"encoding/base64"
-	"encoding/json"
-	"io"
 	"net/http"
 	"strings"
 
@@ -140,24 +138,13 @@ func (h *Handler) handleDeleteMarker(_ http.ResponseWriter, r *http.Request, pri
 	return httpedge.NoBody{}, nil
 }
 
-func (h *Handler) handleUploadExternalSubtitle(w http.ResponseWriter, r *http.Request, principal identity.Principal, _ httpedge.NoBody) (catalog.MediaStream, error) {
+func (h *Handler) handleUploadExternalSubtitle(_ http.ResponseWriter, r *http.Request, principal identity.Principal, req UploadExternalSubtitleRequest) (catalog.MediaStream, error) {
 	if h.catalog == nil || h.curator == nil {
 		return catalog.MediaStream{}, httpedge.ServiceUnavailable("curation service unavailable")
 	}
 	itemID, ok := httpedge.ParsePositiveID(r.PathValue("itemId"))
 	if !ok {
 		return catalog.MediaStream{}, httpedge.BadRequest("invalid itemId")
-	}
-
-	// Custom 16 MiB body cap for base64-encoded PGS subtitle uploads.
-	limited := http.MaxBytesReader(w, r.Body, maxSubtitleRequestBytes)
-	bodyBytes, err := io.ReadAll(limited)
-	if err != nil {
-		return catalog.MediaStream{}, httpedge.NewError(http.StatusRequestEntityTooLarge, "payload_too_large", "subtitle upload payload too large")
-	}
-	var req UploadExternalSubtitleRequest
-	if err := json.Unmarshal(bodyBytes, &req); err != nil {
-		return catalog.MediaStream{}, httpedge.BadRequest("invalid subtitle upload JSON payload")
 	}
 
 	codec, ok := normalizeSubtitleUploadCodec(req.Codec)
