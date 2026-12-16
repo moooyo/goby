@@ -22,7 +22,8 @@ func DefaultLaneForJobKind(kind string) string {
 	switch kind {
 	case helperwire.JobKindTranscode,
 		helperwire.JobKindResizeImage,
-		helperwire.JobKindSubsetFont:
+		helperwire.JobKindSubsetFont,
+		helperwire.JobKindScanFontNames:
 		return helperwire.LaneInteractive
 	default:
 		return helperwire.LaneBackground

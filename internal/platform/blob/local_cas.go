@@ -30,7 +30,23 @@ type LocalCAS struct {
 	shardMu      [256]sync.Mutex
 }
 
-var _ Store = (*LocalCAS)(nil)
+var (
+	_ Store        = (*LocalCAS)(nil)
+	_ SidecarStore = (*LocalCAS)(nil)
+	_ RangeOpener  = (*LocalCAS)(nil)
+)
+
+type sectionFileReadCloser struct {
+	*io.SectionReader
+	f *os.File
+}
+
+func (s *sectionFileReadCloser) Close() error {
+	if s == nil || s.f == nil {
+		return nil
+	}
+	return s.f.Close()
+}
 
 // NewLocalCAS initializes a local disposable NVMe derivative blob store rooted at root.
 func NewLocalCAS(root string, opts ...Option) (*LocalCAS, error) {
@@ -174,6 +190,114 @@ func (c *LocalCAS) Get(ctx context.Context, key string) (io.ReadCloser, int64, e
 	return f, fi.Size(), nil
 }
 
+// OpenRange opens a byte-range reader over [offset, offset+length) backed by
+// pread(2) via io.SectionReader so callers never scan preceding bytes.
+func (c *LocalCAS) OpenRange(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !IsValidKey(key) {
+		return nil, ErrInvalidKey
+	}
+	if offset < 0 || length < 0 {
+		return nil, io.ErrUnexpectedEOF
+	}
+	f, err := os.Open(c.blobPath(key))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, ErrNotFound
+	}
+	if offset > fi.Size() || length > fi.Size()-offset {
+		_ = f.Close()
+		return nil, io.ErrUnexpectedEOF
+	}
+	return &sectionFileReadCloser{
+		SectionReader: io.NewSectionReader(f, offset, length),
+		f:             f,
+	}, nil
+}
+
+// PutSidecar atomically persists an immutable precomputed sidecar file next to
+// blobKey (<root>/<k[0:2]>/<k[2:4]>/<k><suffix>).
+func (c *LocalCAS) PutSidecar(ctx context.Context, blobKey, suffix string, data []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !IsValidKey(blobKey) || !IsValidSidecarSuffix(suffix) {
+		return ErrInvalidKey
+	}
+	if int64(len(data)) > c.maxBlobBytes {
+		return ErrTooLarge
+	}
+
+	tmp, err := os.CreateTemp(c.tmpDir, "put-sidecar-*")
+	if err != nil {
+		return fmt.Errorf("blob: create sidecar temp file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("blob: write sidecar temp file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("blob: close sidecar temp file: %w", err)
+	}
+
+	dst := c.blobPath(blobKey) + suffix
+	shardDir := filepath.Dir(dst)
+
+	mu := &c.shardMu[shardIndex(blobKey)]
+	mu.Lock()
+	defer mu.Unlock()
+
+	if err := os.MkdirAll(shardDir, 0o750); err != nil {
+		return fmt.Errorf("blob: create sidecar shard dir: %w", err)
+	}
+	if err := os.Rename(tmpPath, dst); err != nil {
+		return fmt.Errorf("blob: commit sidecar: %w", err)
+	}
+	cleanupTmp = false
+	now := c.now().UTC()
+	_ = os.Chtimes(dst, now, now)
+	return nil
+}
+
+// GetSidecar reads a precomputed sidecar file stored alongside blobKey.
+func (c *LocalCAS) GetSidecar(ctx context.Context, blobKey, suffix string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !IsValidKey(blobKey) || !IsValidSidecarSuffix(suffix) {
+		return nil, ErrInvalidKey
+	}
+	data, err := os.ReadFile(c.blobPath(blobKey) + suffix)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	return data, nil
+}
+
 func (c *LocalCAS) Stat(ctx context.Context, key string) (BlobInfo, error) {
 	if err := ctx.Err(); err != nil {
 		return BlobInfo{}, err
@@ -209,6 +333,16 @@ func (c *LocalCAS) Delete(ctx context.Context, key string) error {
 			return ErrNotFound
 		}
 		return err
+	}
+	// Best-effort cleanup of any precomputed sidecar manifests for this blob key.
+	shardDir := filepath.Dir(c.blobPath(key))
+	if entries, rErr := os.ReadDir(shardDir); rErr == nil {
+		prefix := key + "."
+		for _, ent := range entries {
+			if !ent.IsDir() && strings.HasPrefix(ent.Name(), prefix) {
+				_ = os.Remove(filepath.Join(shardDir, ent.Name()))
+			}
+		}
 	}
 	return nil
 }

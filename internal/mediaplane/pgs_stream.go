@@ -17,6 +17,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/singleflight"
 	"github.com/moooyo/goby/internal/kernel/subtitle"
 	"github.com/moooyo/goby/internal/kernel/ticket"
+	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/segcache"
 )
 
@@ -93,6 +94,15 @@ func (s *Service) loadPGSManifest(ctx context.Context, blobKey string) (subtitle
 		if cached, ok := s.pgs.get(blobKey); ok {
 			return cached, nil
 		}
+		// Fast path: load precomputed <blobKey>.pgs-manifest.json (~1-4 KiB)
+		// emitted during extract_subs instead of reading up to 64 MiB of .sup bytes.
+		if rawManifest, serr := blob.GetSidecar(fctx, s.derivedBlobs, blobKey, blob.SidecarPGSManifest); serr == nil && len(rawManifest) > 0 {
+			var manifest subtitle.PGSWindowManifest
+			if uerr := json.Unmarshal(rawManifest, &manifest); uerr == nil && manifest.Version > 0 && manifest.WindowMS > 0 {
+				s.pgs.put(blobKey, manifest)
+				return manifest, nil
+			}
+		}
 		rc, size, err := s.derivedBlobs.Get(fctx, blobKey)
 		if err != nil {
 			return subtitle.PGSWindowManifest{}, mapBlobError(err)
@@ -115,6 +125,50 @@ func (s *Service) loadPGSManifest(ctx context.Context, blobKey string) (subtitle
 		s.pgs.put(blobKey, manifest)
 		return manifest, nil
 	})
+}
+
+func readBlobByteRange(ctx context.Context, store blob.Store, blobKey string, offset, length int64) ([]byte, error) {
+	if store == nil {
+		return nil, ErrBlobNotFound
+	}
+	slice := make([]byte, length)
+	if ro, ok := store.(blob.RangeOpener); ok {
+		rc, err := ro.OpenRange(ctx, blobKey, offset, length)
+		if err != nil {
+			return nil, mapBlobError(err)
+		}
+		defer func() { _ = rc.Close() }()
+		if _, err := io.ReadFull(rc, slice); err != nil {
+			return nil, err
+		}
+		return slice, nil
+	}
+
+	rc, _, err := store.Get(ctx, blobKey)
+	if err != nil {
+		return nil, mapBlobError(err)
+	}
+	defer func() { _ = rc.Close() }()
+
+	if ra, ok := rc.(io.ReaderAt); ok {
+		if _, err := io.ReadFull(io.NewSectionReader(ra, offset, length), slice); err != nil {
+			return nil, err
+		}
+		return slice, nil
+	}
+	if rs, ok := rc.(io.ReadSeeker); ok && offset > 0 {
+		if _, err := rs.Seek(offset, io.SeekStart); err != nil {
+			return nil, err
+		}
+	} else if offset > 0 {
+		if _, err := io.CopyN(io.Discard, rc, offset); err != nil {
+			return nil, err
+		}
+	}
+	if _, err := io.ReadFull(rc, slice); err != nil {
+		return nil, err
+	}
+	return slice, nil
 }
 
 func findPGSSubtitleTrack(asset AssetMeta, track string) (*SubtitleMeta, error) {
@@ -330,22 +384,9 @@ func (s *Service) ServePGSWindow(
 			}
 		}
 		if slice == nil {
-			if s.derivedBlobs == nil {
-				return ErrBlobNotFound
-			}
-			rc, _, gErr := s.derivedBlobs.Get(ctx, sub.BlobKey)
-			if gErr != nil {
-				return mapBlobError(gErr)
-			}
-			defer func() { _ = rc.Close() }()
-
-			if entry.ByteOffset > 0 {
-				if _, skipErr := io.CopyN(io.Discard, rc, entry.ByteOffset); skipErr != nil {
-					return skipErr
-				}
-			}
-			slice = make([]byte, entry.ByteLength)
-			if _, readErr := io.ReadFull(rc, slice); readErr != nil {
+			var readErr error
+			slice, readErr = readBlobByteRange(ctx, s.derivedBlobs, sub.BlobKey, entry.ByteOffset, entry.ByteLength)
+			if readErr != nil {
 				return readErr
 			}
 			if s.imageL2 != nil {

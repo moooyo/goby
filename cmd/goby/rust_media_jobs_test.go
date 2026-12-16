@@ -409,9 +409,20 @@ func TestRustSubtitleExtract_BinaryParser(t *testing.T) {
 	if err := writeMockSubRecord(&buf, 2, "ass", []byte("[Script Info]\n")); err != nil {
 		t.Fatalf("write sub record: %v", err)
 	}
-	if err := writeMockSubRecord(&buf, 3, "webvtt", []byte("WEBVTT\n\n")); err != nil {
-		t.Fatalf("write vtt record: %v", err)
+	assManifest := []byte(`{"referenced_fonts":["noto sans"],"codepoints":[32,65]}`)
+	buf.WriteByte(media.RustSubRecordKindASSFontsManifest)
+	_ = binary.Write(&buf, binary.BigEndian, int32(2))
+	_ = binary.Write(&buf, binary.BigEndian, uint32(len(assManifest)))
+	buf.Write(assManifest)
+
+	if err := writeMockSubRecord(&buf, 3, "pgs", []byte("PG-RAW")); err != nil {
+		t.Fatalf("write pgs record: %v", err)
 	}
+	pgsManifest := []byte(`{"version":1,"window_ms":60000,"duration_ms":60000,"total_bytes":6,"windows":[]}`)
+	buf.WriteByte(media.RustSubRecordKindPGSManifest)
+	_ = binary.Write(&buf, binary.BigEndian, int32(3))
+	_ = binary.Write(&buf, binary.BigEndian, uint32(len(pgsManifest)))
+	buf.Write(pgsManifest)
 
 	subs, fonts, err := media.ParseExtractedSubStream(&buf)
 	if err != nil {
@@ -426,10 +437,10 @@ func TestRustSubtitleExtract_BinaryParser(t *testing.T) {
 	if len(subs) != 2 {
 		t.Fatalf("got %d subs, want 2", len(subs))
 	}
-	if subs[0].StreamIndex != 2 || subs[0].Codec != "ass" || string(subs[0].Data) != "[Script Info]\n" {
+	if subs[0].StreamIndex != 2 || subs[0].Codec != "ass" || string(subs[0].Data) != "[Script Info]\n" || !bytes.Equal(subs[0].ASSFontsJSON, assManifest) {
 		t.Fatalf("unexpected sub[0]: %+v", subs[0])
 	}
-	if subs[1].StreamIndex != 3 || subs[1].Codec != "webvtt" || string(subs[1].Data) != "WEBVTT\n\n" {
+	if subs[1].StreamIndex != 3 || subs[1].Codec != "pgs" || string(subs[1].Data) != "PG-RAW" || !bytes.Equal(subs[1].PGSManifestJSON, pgsManifest) {
 		t.Fatalf("unexpected sub[1]: %+v", subs[1])
 	}
 

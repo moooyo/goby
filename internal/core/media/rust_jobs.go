@@ -18,15 +18,19 @@ import (
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
 	"github.com/moooyo/goby/internal/kernel/probe"
+	"github.com/moooyo/goby/internal/kernel/subtitle"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
 const (
-	RustSubRecordKindSubtitle   byte = 1
-	RustSubRecordKindAttachment byte = 2
+	RustSubRecordKindSubtitle         byte = 1
+	RustSubRecordKindAttachment       byte = 2
+	RustSubRecordKindPGSManifest      byte = 3
+	RustSubRecordKindASSFontsManifest byte = 4
 
 	MaxAttachmentBytes         = 32 << 20  // 32 MiB per embedded font attachment
 	maxRustSubtitleStreamBytes = 32 << 20  // 32 MiB per extracted subtitle stream (supports full Blu-ray PGS)
+	maxRustManifestBytes       = 4 << 20   // 4 MiB cap per precomputed subtitle manifest JSON
 	maxRustSubExtractTotal     = 128 << 20 // 128 MiB total across all records in one job
 
 	DefaultRustBIFIntervalMS int64 = 10_000
@@ -37,11 +41,14 @@ const (
 var rustMediaJobSeq atomic.Uint64
 
 // ExtractedSub holds one complete subtitle stream emitted by the Rust
-// background helper's extract_subs job.
+// background helper's extract_subs job, along with any precomputed sidecar
+// manifest JSON emitted inline during extraction.
 type ExtractedSub struct {
-	StreamIndex int
-	Codec       string
-	Data        []byte
+	StreamIndex     int
+	Codec           string
+	Data            []byte
+	PGSManifestJSON []byte
+	ASSFontsJSON    []byte
 }
 
 // ExtractedFont holds one embedded font/attachment payload emitted by the
@@ -130,20 +137,28 @@ type RustAnalyzeVideoOutput struct {
 }
 
 // ParseExtractedSubStream decodes the binary record stream produced by
-// cmd/goby-media-worker/src/extract_subs.rs:
+// cmd/goby-media-worker/crates/goby-cpu-jobs/src/extract_subs.rs:
 //   - record_kind == 1 (subtitle):
 //     [1B kind=1][4B BE stream_index (i32)][2B BE codec_len][codec_utf8][4B BE data_len][raw_bytes]
 //   - record_kind == 2 (attachment):
 //     [1B kind=2][4B BE stream_index (i32)][2B BE filename_len][filename_utf8][2B BE mime_len][mime_utf8][4B BE data_len][raw_bytes]
+//   - record_kind == 3 (precomputed PGS window manifest JSON):
+//     [1B kind=3][4B BE stream_index (i32)][4B BE json_len][json_bytes]
+//   - record_kind == 4 (precomputed ASS font/codepoint manifest JSON):
+//     [1B kind=4][4B BE stream_index (i32)][4B BE json_len][json_bytes]
 func ParseExtractedSubStream(r io.Reader) (subs []ExtractedSub, fonts []ExtractedFont, err error) {
 	if r == nil {
 		return nil, nil, errors.New("rust_media_jobs: nil subtitle stream reader")
 	}
 
-	var totalPayload int64
-	var kindBuf [1]byte
-	var u32Buf [4]byte
-	var u16Buf [2]byte
+	var (
+		totalPayload int64
+		kindBuf      [1]byte
+		u32Buf       [4]byte
+		u16Buf       [2]byte
+		pgsManifests map[int][]byte
+		assManifests map[int][]byte
+	)
 
 	readString := func(label string) (string, error) {
 		if _, err := io.ReadFull(r, u16Buf[:]); err != nil {
@@ -185,6 +200,14 @@ func ParseExtractedSubStream(r io.Reader) (subs []ExtractedSub, fonts []Extracte
 	for {
 		_, rerr := io.ReadFull(r, kindBuf[:])
 		if errors.Is(rerr, io.EOF) {
+			for i := range subs {
+				if m, ok := pgsManifests[subs[i].StreamIndex]; ok {
+					subs[i].PGSManifestJSON = m
+				}
+				if m, ok := assManifests[subs[i].StreamIndex]; ok {
+					subs[i].ASSFontsJSON = m
+				}
+			}
 			return subs, fonts, nil
 		}
 		if rerr != nil {
@@ -230,6 +253,28 @@ func ParseExtractedSubStream(r io.Reader) (subs []ExtractedSub, fonts []Extracte
 				MimeType:    mimeType,
 				Data:        data,
 			})
+		case RustSubRecordKindPGSManifest:
+			data, err := readData("pgs manifest", maxRustManifestBytes)
+			if err != nil {
+				return nil, nil, err
+			}
+			if len(data) > 0 {
+				if pgsManifests == nil {
+					pgsManifests = make(map[int][]byte)
+				}
+				pgsManifests[streamIdx] = data
+			}
+		case RustSubRecordKindASSFontsManifest:
+			data, err := readData("ass fonts manifest", maxRustManifestBytes)
+			if err != nil {
+				return nil, nil, err
+			}
+			if len(data) > 0 {
+				if assManifests == nil {
+					assManifests = make(map[int][]byte)
+				}
+				assManifests[streamIdx] = data
+			}
 		default:
 			return nil, nil, fmt.Errorf("rust_media_jobs: unknown extract_subs record kind %d", kindBuf[0])
 		}
@@ -745,4 +790,93 @@ func subsetFontWithInput(
 		}
 	}
 	return out.Bytes(), ct, nil
+}
+
+// RustScannedFontFace mirrors goby-font-subset ScannedFontFace.
+type RustScannedFontFace struct {
+	FaceIndex       uint32   `json:"face_index"`
+	FamilyNames     []string `json:"family_names"`
+	FullNames       []string `json:"full_names"`
+	PostScriptNames []string `json:"postscript_names"`
+	Names           []string `json:"names"`
+}
+
+// RustScanFontNamesOutput mirrors goby-font-subset ScanFontNamesOutput.
+type RustScanFontNamesOutput struct {
+	Valid     bool                  `json:"valid"`
+	FaceCount uint32                `json:"face_count"`
+	Faces     []RustScannedFontFace `json:"faces"`
+}
+
+// SubtitleFaces converts the HarfBuzz scanned faces into subtitle.FontFaceNames.
+func (o RustScanFontNamesOutput) SubtitleFaces() []subtitle.FontFaceNames {
+	if !o.Valid || len(o.Faces) == 0 {
+		return nil
+	}
+	faces := make([]subtitle.FontFaceNames, len(o.Faces))
+	for i, f := range o.Faces {
+		faces[i] = subtitle.FontFaceNames{
+			FaceIndex: f.FaceIndex,
+			Names:     f.Names,
+		}
+	}
+	return faces
+}
+
+// ScanFontNames dispatches a HarfBuzz SFNT/TTC name-table scan to the resident
+// Rust CPU helper pool (interactive lane, using the resident memfd slab for
+// small inputs and returning JSON in the control frame with zero output pipes).
+func ScanFontNames(ctx context.Context, pool *gpupool.Pool, src []byte) (RustScanFontNamesOutput, error) {
+	return ScanFontNamesInLane(ctx, pool, helperwire.LaneInteractive, src)
+}
+
+// ScanFontNamesFile dispatches a zero-copy HarfBuzz SFNT/TTC name-table scan
+// passing an open read-only *os.File via SCM_RIGHTS so goby-cpu-worker mmaps
+// the font directly without copying up to 128 MiB TTCs into heap.
+func ScanFontNamesFile(ctx context.Context, pool *gpupool.Pool, inFile *os.File) (RustScanFontNamesOutput, error) {
+	return ScanFontNamesFileInLane(ctx, pool, helperwire.LaneInteractive, inFile)
+}
+
+// ScanFontNamesInLane dispatches a HarfBuzz SFNT/TTC name-table scan on an
+// explicit priority lane (interactive or background).
+func ScanFontNamesInLane(ctx context.Context, pool *gpupool.Pool, lane string, src []byte) (RustScanFontNamesOutput, error) {
+	return scanFontNamesWithInput(ctx, pool, lane, nil, bytes.NewReader(src))
+}
+
+// ScanFontNamesFileInLane dispatches a zero-copy file-FD HarfBuzz SFNT/TTC
+// name-table scan on an explicit priority lane (interactive or background).
+func ScanFontNamesFileInLane(ctx context.Context, pool *gpupool.Pool, lane string, inFile *os.File) (RustScanFontNamesOutput, error) {
+	if inFile == nil {
+		return RustScanFontNamesOutput{}, errors.New("rust_media_jobs: nil font input file")
+	}
+	return scanFontNamesWithInput(ctx, pool, lane, inFile, nil)
+}
+
+func scanFontNamesWithInput(
+	ctx context.Context,
+	pool *gpupool.Pool,
+	lane string,
+	inFile *os.File,
+	input io.Reader,
+) (RustScanFontNamesOutput, error) {
+	if pool == nil || !pool.Enabled() {
+		return RustScanFontNamesOutput{}, gpupool.ErrHelperUnavailable
+	}
+	if lane == "" {
+		lane = helperwire.LaneInteractive
+	}
+	rawRes, err := pool.RunJobWithFDsInLane(ctx, lane, helperwire.JobKindScanFontNames, map[string]any{
+		"job_id": fmt.Sprintf("font-scan-%d", rustMediaJobSeq.Add(1)),
+	}, inFile, input, false, nil)
+	if err != nil {
+		return RustScanFontNamesOutput{}, err
+	}
+	if len(rawRes) == 0 {
+		return RustScanFontNamesOutput{}, nil
+	}
+	var out RustScanFontNamesOutput
+	if err := json.Unmarshal(rawRes, &out); err != nil {
+		return RustScanFontNamesOutput{}, fmt.Errorf("rust_media_jobs: decode scan_font_names output: %w", err)
+	}
+	return out, nil
 }

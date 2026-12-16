@@ -1,10 +1,10 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::CStr;
 use std::io::{self, Write};
 use std::ptr;
 use std::sync::Arc;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 use goby_helper_wire::{
@@ -21,6 +21,20 @@ pub const RECORD_KIND_SUBTITLE: u8 = 1;
 
 /// Binary stream record kind for an embedded font / container attachment payload.
 pub const RECORD_KIND_ATTACHMENT: u8 = 2;
+
+/// Binary stream record kind for a precomputed PGS window manifest JSON payload.
+pub const RECORD_KIND_PGS_MANIFEST: u8 = 3;
+
+/// Binary stream record kind for a precomputed ASS font/codepoint manifest JSON payload.
+pub const RECORD_KIND_ASS_FONTS_MANIFEST: u8 = 4;
+
+/// Default deterministic window duration (60s) matching Go's `subtitle.DefaultPGSWindowMS`.
+pub const DEFAULT_PGS_WINDOW_MS: i64 = 60_000;
+
+const PGS_SEG_TYPE_PCS: u8 = 0x16;
+const PGS_SEG_TYPE_END: u8 = 0x80;
+const PGS_COMP_STATE_ACQUISITION_POINT: u8 = 0x40;
+const PGS_COMP_STATE_EPOCH_START: u8 = 0x80;
 
 /// Hard per-subtitle-stream memory cap (32 MiB) to accommodate full-length
 /// Blu-ray PGS bitmap tracks while preventing OOM on malformed inputs.
@@ -88,6 +102,619 @@ impl SubFormat {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PgsWindowEntry {
+    pub index: usize,
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub byte_offset: i64,
+    pub byte_length: i64,
+    pub cue_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PgsWindowManifest {
+    pub version: i32,
+    pub window_ms: i64,
+    pub duration_ms: i64,
+    pub total_bytes: i64,
+    pub windows: Vec<PgsWindowEntry>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PgsDisplaySet {
+    pts_ms: i64,
+    start_byte: i64,
+    end_byte: i64,
+    is_key: bool,
+    is_clear: bool,
+}
+
+/// Incremental PGS `.sup` window manifest builder fed inline as each `"PG"`
+/// segment is appended during `extract_subs`. Produces the exact Epoch-aligned
+/// windowing contract expected by `internal/kernel/subtitle/pgs_index.go` and
+/// `internal/mediaplane/pgs_stream.go`.
+#[derive(Debug, Default)]
+struct PgsManifestBuilder {
+    sets: Vec<PgsDisplaySet>,
+    ds_start: Option<i64>,
+    ds_pts: i64,
+    ds_has_pcs: bool,
+    ds_is_key: bool,
+    ds_is_clear: bool,
+    valid_packets: usize,
+    last_end_byte: i64,
+    stopped: bool,
+}
+
+impl PgsManifestBuilder {
+    fn feed_sup_slice(&mut self, base_offset: usize, slice: &[u8]) {
+        if self.stopped || slice.is_empty() {
+            return;
+        }
+        let mut rel = 0usize;
+        while rel + 13 <= slice.len() {
+            if slice[rel] != b'P' || slice[rel + 1] != b'G' {
+                self.stopped = true;
+                break;
+            }
+            let pts_90k = u32::from_be_bytes([
+                slice[rel + 2],
+                slice[rel + 3],
+                slice[rel + 4],
+                slice[rel + 5],
+            ]);
+            let seg_type = slice[rel + 10];
+            let seg_len = u16::from_be_bytes([slice[rel + 11], slice[rel + 12]]) as usize;
+            let pkt_rel_end = rel + 13 + seg_len;
+            if pkt_rel_end > slice.len() {
+                self.stopped = true;
+                break;
+            }
+
+            let abs_start = (base_offset + rel) as i64;
+            let abs_end = (base_offset + pkt_rel_end) as i64;
+            self.valid_packets += 1;
+
+            if self.ds_start.is_none() {
+                self.ds_start = Some(abs_start);
+                self.ds_pts = (pts_90k as i64) / 90;
+                self.ds_has_pcs = false;
+                self.ds_is_key = false;
+                self.ds_is_clear = false;
+            }
+
+            if seg_type == PGS_SEG_TYPE_PCS && seg_len >= 11 {
+                let payload = &slice[rel + 13..pkt_rel_end];
+                self.ds_pts = (pts_90k as i64) / 90;
+                self.ds_has_pcs = true;
+                let comp_state = payload[7];
+                self.ds_is_key = comp_state == PGS_COMP_STATE_EPOCH_START
+                    || comp_state == PGS_COMP_STATE_ACQUISITION_POINT;
+                self.ds_is_clear = payload[10] == 0;
+            }
+
+            rel = pkt_rel_end;
+            self.last_end_byte = abs_end;
+
+            if seg_type == PGS_SEG_TYPE_END {
+                if let Some(start_byte) = self.ds_start.take() {
+                    self.sets.push(PgsDisplaySet {
+                        pts_ms: self.ds_pts,
+                        start_byte,
+                        end_byte: abs_end,
+                        is_key: self.ds_is_key,
+                        is_clear: self.ds_is_clear,
+                    });
+                }
+                self.ds_has_pcs = false;
+            }
+        }
+    }
+
+    fn finish(&self, total_bytes: usize, window_ms: i64) -> Option<PgsWindowManifest> {
+        let win_ms = if window_ms <= 0 {
+            DEFAULT_PGS_WINDOW_MS
+        } else {
+            window_ms
+        };
+        if total_bytes == 0 {
+            return Some(PgsWindowManifest {
+                version: 1,
+                window_ms: win_ms,
+                duration_ms: 0,
+                total_bytes: 0,
+                windows: Vec::new(),
+            });
+        }
+        if self.valid_packets == 0 {
+            return None;
+        }
+
+        let mut sets = self.sets.clone();
+        if let Some(start_byte) = self.ds_start {
+            if self.ds_has_pcs {
+                sets.push(PgsDisplaySet {
+                    pts_ms: self.ds_pts,
+                    start_byte,
+                    end_byte: self.last_end_byte,
+                    is_key: self.ds_is_key,
+                    is_clear: self.ds_is_clear,
+                });
+            }
+        }
+
+        if sets.is_empty() {
+            return Some(PgsWindowManifest {
+                version: 1,
+                window_ms: win_ms,
+                duration_ms: 0,
+                total_bytes: total_bytes as i64,
+                windows: Vec::new(),
+            });
+        }
+
+        let mut last_key_idx = vec![0usize; sets.len()];
+        let mut cur_key = 0usize;
+        for (i, ds) in sets.iter().enumerate() {
+            if ds.is_key {
+                cur_key = i;
+            }
+            last_key_idx[i] = cur_key;
+        }
+
+        let max_pts = sets.iter().map(|ds| ds.pts_ms).max().unwrap_or(0).max(0);
+        let duration_ms = max_pts.saturating_add(win_ms);
+        let num_windows = ((max_pts / win_ms) as usize) + 1;
+
+        let mut first_in_win: Vec<Option<usize>> = vec![None; num_windows];
+        let mut last_in_win: Vec<Option<usize>> = vec![None; num_windows];
+        let mut count_in_win: Vec<usize> = vec![0; num_windows];
+
+        for (i, ds) in sets.iter().enumerate() {
+            let mut w = if ds.pts_ms <= 0 {
+                0usize
+            } else {
+                (ds.pts_ms / win_ms) as usize
+            };
+            if w >= num_windows {
+                w = num_windows - 1;
+            }
+            if first_in_win[w].is_none() {
+                first_in_win[w] = Some(i);
+            }
+            last_in_win[w] = Some(i);
+            count_in_win[w] += 1;
+        }
+
+        let mut windows = Vec::with_capacity(num_windows);
+        let mut prev_set_idx: Option<usize> = None;
+        for w in 0..num_windows {
+            let mut start_set = first_in_win[w];
+            let mut end_set = last_in_win[w];
+
+            if let Some(prev) = prev_set_idx {
+                if !sets[prev].is_clear {
+                    if start_set.is_none() {
+                        start_set = Some(prev);
+                        end_set = Some(prev);
+                    } else {
+                        start_set = Some(prev);
+                    }
+                }
+            }
+
+            if let Some(last) = last_in_win[w] {
+                prev_set_idx = Some(last);
+            }
+            let (Some(ss), Some(es)) = (start_set, end_set) else {
+                continue;
+            };
+
+            let key_idx = last_key_idx[ss];
+            let byte_start = sets[key_idx].start_byte;
+            let byte_end = sets[es].end_byte;
+            if byte_end <= byte_start {
+                continue;
+            }
+
+            windows.push(PgsWindowEntry {
+                index: w,
+                start_ms: (w as i64) * win_ms,
+                end_ms: ((w as i64) + 1) * win_ms,
+                byte_offset: byte_start,
+                byte_length: byte_end - byte_start,
+                cue_count: count_in_win[w],
+            });
+        }
+
+        Some(PgsWindowManifest {
+            version: 1,
+            window_ms: win_ms,
+            duration_ms,
+            total_bytes: total_bytes as i64,
+            windows,
+        })
+    }
+}
+
+/// Scans a raw `.sup` byte slice into a `PgsWindowManifest` matching Go's
+/// `subtitle.BuildPGSWindowManifest`.
+pub fn build_pgs_window_manifest(sup: &[u8], window_ms: i64) -> Option<PgsWindowManifest> {
+    let mut b = PgsManifestBuilder::default();
+    b.feed_sup_slice(0, sup);
+    b.finish(sup.len(), window_ms)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AssFontAnalysis {
+    pub referenced_fonts: Vec<String>,
+    pub codepoints: Vec<u32>,
+}
+
+fn normalize_ass_font_name(raw: &str) -> String {
+    let s = raw.trim();
+    let s = s.strip_prefix('@').unwrap_or(s).trim();
+    if s.is_empty() {
+        String::new()
+    } else {
+        s.to_lowercase()
+    }
+}
+
+fn decode_subtitle_bytes(raw: &[u8]) -> String {
+    if raw.len() >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF {
+        return String::from_utf8_lossy(&raw[3..]).into_owned();
+    }
+    if raw.len() >= 2 && raw[0] == 0xFF && raw[1] == 0xFE {
+        return decode_utf16_le(&raw[2..]);
+    }
+    if raw.len() >= 2 && raw[0] == 0xFE && raw[1] == 0xFF {
+        return decode_utf16_be(&raw[2..]);
+    }
+    let probe = &raw[..raw.len().min(64)];
+    if raw.len() >= 4 && probe.contains(&0) {
+        if raw[0] != 0 && raw[1] == 0 {
+            return decode_utf16_le(raw);
+        }
+        if raw[0] == 0 && raw[1] != 0 {
+            return decode_utf16_be(raw);
+        }
+    }
+    String::from_utf8_lossy(raw).into_owned()
+}
+
+fn decode_utf16_le(raw: &[u8]) -> String {
+    let u16s: Vec<u16> = raw
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    String::from_utf16_lossy(&u16s)
+}
+
+fn decode_utf16_be(raw: &[u8]) -> String {
+    let u16s: Vec<u16> = raw
+        .chunks_exact(2)
+        .map(|c| u16::from_be_bytes([c[0], c[1]]))
+        .collect();
+    String::from_utf16_lossy(&u16s)
+}
+
+fn split_ass_field(line: &str) -> Option<(String, &str)> {
+    let idx = line.find(':')?;
+    if idx == 0 {
+        return None;
+    }
+    Some((line[..idx].trim().to_ascii_lowercase(), line[idx + 1..].trim()))
+}
+
+fn split_ass_record<'a>(val: &'a str, max_cols: usize) -> Vec<&'a str> {
+    if max_cols <= 1 {
+        return vec![val];
+    }
+    val.splitn(max_cols, ',').collect()
+}
+
+fn scan_ass_override_block(
+    block: &str,
+    base_style: &str,
+    styles_by_norm: &HashMap<String, String>,
+    referenced_fonts: &mut BTreeSet<String>,
+    drawing_mode: &mut bool,
+) {
+    let bytes = block.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'\\' {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i >= bytes.len() {
+            break;
+        }
+
+        // \fn<FontName>
+        if block[i..].starts_with("fn") {
+            i += 2;
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'\\' && bytes[i] != b'}' && bytes[i] != b'(' {
+                i += 1;
+            }
+            let font_name = block[start..i].trim();
+            if !font_name.is_empty() {
+                let norm = normalize_ass_font_name(font_name);
+                if !norm.is_empty() {
+                    referenced_fonts.insert(norm);
+                }
+            }
+            continue;
+        }
+
+        // \r[<StyleName>]
+        if bytes[i] == b'r' {
+            let rest = &block[i + 1..];
+            let rbytes = rest.as_bytes();
+            let mut end = 0usize;
+            while end < rbytes.len() && rbytes[end] != b'\\' && rbytes[end] != b'}' {
+                end += 1;
+            }
+            let target = rest[..end].trim();
+            let key = if target.is_empty() {
+                base_style.to_lowercase()
+            } else {
+                target.to_lowercase()
+            };
+            if let Some(f) = styles_by_norm.get(&key) {
+                let norm = normalize_ass_font_name(f);
+                if !norm.is_empty() {
+                    referenced_fonts.insert(norm);
+                }
+            }
+            i += 1 + end;
+            continue;
+        }
+
+        // \p<digits> toggles vector drawing mode
+        if bytes[i] == b'p' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+            i += 1;
+            let mut val: u32 = 0;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                val = val.saturating_mul(10).saturating_add((bytes[i] - b'0') as u32);
+                i += 1;
+            }
+            *drawing_mode = val > 0;
+            continue;
+        }
+
+        // Skip to next backslash or end of block, honoring (...) arguments.
+        while i < bytes.len() && bytes[i] != b'\\' {
+            if bytes[i] == b'(' {
+                let mut depth = 1usize;
+                i += 1;
+                while i < bytes.len() && depth > 0 {
+                    match bytes[i] {
+                        b'(' => depth += 1,
+                        b')' => depth -= 1,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            i += 1;
+        }
+    }
+}
+
+fn scan_ass_dialogue_text(
+    text: &str,
+    base_style: &str,
+    styles_by_norm: &HashMap<String, String>,
+    referenced_fonts: &mut BTreeSet<String>,
+    codepoints: &mut BTreeSet<u32>,
+) {
+    let mut drawing_mode = false;
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            if let Some(rel_end) = text[i + 1..].find('}') {
+                let block = &text[i + 1..i + 1 + rel_end];
+                scan_ass_override_block(
+                    block,
+                    base_style,
+                    styles_by_norm,
+                    referenced_fonts,
+                    &mut drawing_mode,
+                );
+                i = i + 1 + rel_end + 1;
+                continue;
+            }
+        }
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'N' | b'n' => {
+                    i += 2;
+                    continue;
+                }
+                b'h' => {
+                    codepoints.insert(0x00A0);
+                    codepoints.insert(0x0020);
+                    i += 2;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let Some(ch) = text[i..].chars().next() else {
+            break;
+        };
+        if !drawing_mode && ch != '\u{FFFD}' && (ch as u32) >= 0x20 {
+            codepoints.insert(ch as u32);
+        }
+        i += ch.len_utf8();
+    }
+}
+
+/// Analyzes an extracted ASS/SSA script for referenced font families and visible
+/// Unicode codepoints, matching Go's `internal/kernel/subtitle/ass_fonts.go` (`AnalyzeASS`).
+pub fn analyze_ass_script(script: &[u8]) -> AssFontAnalysis {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Section {
+        Other,
+        Styles,
+        Events,
+    }
+
+    let text = decode_subtitle_bytes(script);
+    let mut section = Section::Other;
+    let mut style_format_cols = 0usize;
+    let mut style_name_col: Option<usize> = None;
+    let mut style_font_col: Option<usize> = None;
+    let mut event_format_cols = 0usize;
+    let mut event_style_col: Option<usize> = None;
+    let mut event_text_col: Option<usize> = None;
+
+    let mut styles_by_norm: HashMap<String, String> = HashMap::with_capacity(16);
+    let mut all_style_fonts: Vec<String> = Vec::with_capacity(8);
+    let mut referenced_fonts: BTreeSet<String> = BTreeSet::new();
+    let mut codepoints: BTreeSet<u32> = BTreeSet::new();
+    let mut saw_dialogue = false;
+
+    for cp in 0x20u32..=0x7Eu32 {
+        codepoints.insert(cp);
+    }
+    codepoints.insert(0x00A0);
+
+    for raw_line in text.split('\n') {
+        let line = raw_line.trim_end_matches('\r');
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with(';') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2 {
+            let sec_name = trimmed[1..trimmed.len() - 1].trim().to_ascii_lowercase();
+            match sec_name.as_str() {
+                "v4+ styles" | "v4 styles" => {
+                    section = Section::Styles;
+                    style_format_cols = 0;
+                    style_name_col = None;
+                    style_font_col = None;
+                }
+                "events" => {
+                    section = Section::Events;
+                    event_format_cols = 0;
+                    event_style_col = None;
+                    event_text_col = None;
+                }
+                _ => {
+                    section = Section::Other;
+                }
+            }
+            continue;
+        }
+
+        match section {
+            Section::Styles => {
+                if let Some((key, val)) = split_ass_field(trimmed) {
+                    match key.as_str() {
+                        "format" => {
+                            let cols: Vec<&str> = val.split(',').map(str::trim).collect();
+                            style_format_cols = cols.len();
+                            for (i, c) in cols.iter().enumerate() {
+                                if c.eq_ignore_ascii_case("name") {
+                                    style_name_col = Some(i);
+                                } else if c.eq_ignore_ascii_case("fontname") {
+                                    style_font_col = Some(i);
+                                }
+                            }
+                        }
+                        "style" => {
+                            let cols = split_ass_record(val, style_format_cols);
+                            let name_idx = style_name_col.unwrap_or(0);
+                            let font_idx = style_font_col.unwrap_or(1);
+                            if name_idx < cols.len() && font_idx < cols.len() {
+                                let s_name = cols[name_idx].trim();
+                                let f_name = cols[font_idx].trim();
+                                if !s_name.is_empty() && !f_name.is_empty() {
+                                    styles_by_norm
+                                        .insert(s_name.to_lowercase(), f_name.to_string());
+                                    all_style_fonts.push(f_name.to_string());
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Section::Events => {
+                if let Some((key, val)) = split_ass_field(trimmed) {
+                    match key.as_str() {
+                        "format" => {
+                            let cols: Vec<&str> = val.split(',').map(str::trim).collect();
+                            event_format_cols = cols.len();
+                            for (i, c) in cols.iter().enumerate() {
+                                if c.eq_ignore_ascii_case("style") {
+                                    event_style_col = Some(i);
+                                } else if c.eq_ignore_ascii_case("text") {
+                                    event_text_col = Some(i);
+                                }
+                            }
+                        }
+                        "dialogue" => {
+                            saw_dialogue = true;
+                            let n_cols = if event_format_cols > 0 {
+                                event_format_cols
+                            } else {
+                                10
+                            };
+                            let cols = split_ass_record(val, n_cols);
+                            let style_idx = event_style_col.unwrap_or(3);
+                            let text_idx = event_text_col.unwrap_or(n_cols - 1);
+                            let mut base_style = "";
+                            if style_idx < cols.len() {
+                                base_style = cols[style_idx].trim();
+                                if let Some(f) = styles_by_norm.get(&base_style.to_lowercase()) {
+                                    let norm = normalize_ass_font_name(f);
+                                    if !norm.is_empty() {
+                                        referenced_fonts.insert(norm);
+                                    }
+                                }
+                            }
+                            if text_idx < cols.len() {
+                                scan_ass_dialogue_text(
+                                    cols[text_idx],
+                                    base_style,
+                                    &styles_by_norm,
+                                    &mut referenced_fonts,
+                                    &mut codepoints,
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Section::Other => {}
+        }
+    }
+
+    if !saw_dialogue || referenced_fonts.is_empty() {
+        for f in &all_style_fonts {
+            let norm = normalize_ass_font_name(f);
+            if !norm.is_empty() {
+                referenced_fonts.insert(norm);
+            }
+        }
+    }
+
+    AssFontAnalysis {
+        referenced_fonts: referenced_fonts.into_iter().collect(),
+        codepoints: codepoints.into_iter().collect(),
+    }
+}
+
 struct SubTrackCollector {
     stream_index: i32,
     codec_id: ffi::AVCodecID,
@@ -96,6 +723,7 @@ struct SubTrackCollector {
     cue_index: u32,
     buf: Vec<u8>,
     capped: bool,
+    pgs_manifest: PgsManifestBuilder,
 }
 
 impl SubTrackCollector {
@@ -138,6 +766,7 @@ impl SubTrackCollector {
             cue_index: 0,
             buf,
             capped: false,
+            pgs_manifest: PgsManifestBuilder::default(),
         }
     }
 
@@ -205,19 +834,29 @@ impl SubTrackCollector {
 
     /// Frames one container PGS packet (MKV/M2TS/MP4) into standard Blu-ray
     /// `.sup` segments (`"PG"` + 4B BE 90 kHz PTS + 4B BE 90 kHz DTS +
-    /// `[1B type][2B BE len][payload]`). Packets that are already `.sup`-framed
+    /// `[1B type][2B BE len][payload]`) while incrementally updating the
+    /// precomputed PGS window manifest. Packets that are already `.sup`-framed
     /// are passed through verbatim.
     fn push_pgs_packet(&mut self, raw: &[u8], pts_90k: u32, dts_90k: u32) {
         if self.capped || raw.is_empty() {
             return;
         }
+        let base_off = self.buf.len();
         if is_already_sup_framed(raw) {
             self.append_bytes(raw);
+            if !self.capped && self.buf.len() > base_off {
+                self.pgs_manifest
+                    .feed_sup_slice(base_off, &self.buf[base_off..]);
+            }
             return;
         }
         let mut framed = Vec::with_capacity(raw.len() + 32);
         append_sup_segments(&mut framed, raw, pts_90k, dts_90k);
         self.append_bytes(&framed);
+        if !self.capped && self.buf.len() > base_off {
+            self.pgs_manifest
+                .feed_sup_slice(base_off, &self.buf[base_off..]);
+        }
     }
 
     /// Appends one DVD SPU packet into the self-contained `GVOB` v1 container
@@ -471,6 +1110,27 @@ pub fn write_attachment_record<W: Write>(
     w.write_all(name_bytes)?;
     w.write_all(&(mime_bytes.len() as u16).to_be_bytes())?;
     w.write_all(mime_bytes)?;
+    w.write_all(&(data.len() as u32).to_be_bytes())?;
+    w.write_all(data)?;
+    Ok(())
+}
+
+/// Encodes a precomputed subtitle manifest JSON record to `w`:
+/// `[1B kind (3=PGS manifest, 4=ASS fonts manifest)][4B BE stream_index][4B BE data_len][data]`.
+pub fn write_manifest_record<W: Write>(
+    w: &mut W,
+    kind: u8,
+    stream_index: i32,
+    data: &[u8],
+) -> io::Result<()> {
+    if data.len() > u32::MAX as usize {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "manifest payload exceeds 4 GiB",
+        ));
+    }
+    w.write_all(&[kind])?;
+    w.write_all(&stream_index.to_be_bytes())?;
     w.write_all(&(data.len() as u32).to_be_bytes())?;
     w.write_all(data)?;
     Ok(())
@@ -797,6 +1457,57 @@ pub fn run_extract_subs(
                 );
             }
             emitted_count += 1;
+
+            // Emit precomputed sidecar manifest immediately after the subtitle payload
+            // so mediaplane never needs to scan up to 64 MiB .sup or 16 MiB .ass blobs
+            // on playback startup.
+            match col.format {
+                SubFormat::Pgs => {
+                    if let Some(manifest) = col
+                        .pgs_manifest
+                        .finish(col.buf.len(), DEFAULT_PGS_WINDOW_MS)
+                    {
+                        if let Ok(json_bytes) = serde_json::to_vec(&manifest) {
+                            if let Err(e) = write_manifest_record(
+                                out_file,
+                                RECORD_KIND_PGS_MANIFEST,
+                                col.stream_index,
+                                &json_bytes,
+                            ) {
+                                if cancel.is_canceled_or_shutdown() {
+                                    return JobResult::canceled(emitted_count);
+                                }
+                                return JobResult::error(
+                                    "output_write_failed",
+                                    true,
+                                    format!("failed to write PGS manifest record: {}", e),
+                                );
+                            }
+                        }
+                    }
+                }
+                SubFormat::Ass | SubFormat::Ssa => {
+                    let analysis = analyze_ass_script(&col.buf);
+                    if let Ok(json_bytes) = serde_json::to_vec(&analysis) {
+                        if let Err(e) = write_manifest_record(
+                            out_file,
+                            RECORD_KIND_ASS_FONTS_MANIFEST,
+                            col.stream_index,
+                            &json_bytes,
+                        ) {
+                            if cancel.is_canceled_or_shutdown() {
+                                return JobResult::canceled(emitted_count);
+                            }
+                            return JobResult::error(
+                                "output_write_failed",
+                                true,
+                                format!("failed to write ASS font manifest record: {}", e),
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
@@ -929,5 +1640,111 @@ mod tests {
         );
         assert_eq!(u32::from_be_bytes(col.buf[73..77].try_into().unwrap()), 6);
         assert_eq!(&col.buf[77..83], &[0x00, 0x0A, 0x00, 0x04, 0xAA, 0xBB]);
+    }
+
+    fn make_raw_pgs_ds_mkv(comp_state: u8, obj_count: u8) -> Vec<u8> {
+        let mut out = Vec::new();
+        // PCS segment (type 0x16, len 11)
+        out.push(0x16);
+        out.extend_from_slice(&11u16.to_be_bytes());
+        out.extend_from_slice(&1920u16.to_be_bytes());
+        out.extend_from_slice(&1080u16.to_be_bytes());
+        out.push(0x10);
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.push(comp_state);
+        out.push(0);
+        out.push(0);
+        out.push(obj_count);
+        // END segment (type 0x80, len 0)
+        out.push(0x80);
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn pgs_manifest_inline_collector_handles_epoch_rewind_and_boundary_carry() {
+        let mut col = SubTrackCollector::new(
+            3,
+            ffi::AV_CODEC_ID_HDMV_PGS_SUBTITLE,
+            SubFormat::Pgs,
+            rational(1, 1000),
+            &[],
+        );
+
+        // Window 0: Epoch Start at 2s (active), Clear at 8s, Epoch Start at 58s (stays active across 60s!)
+        col.push_pgs_packet(&make_raw_pgs_ds_mkv(0x80, 1), 2_000 * 90, 0);
+        col.push_pgs_packet(&make_raw_pgs_ds_mkv(0x00, 0), 8_000 * 90, 0);
+        let off_epoch2 = col.buf.len() as i64;
+        col.push_pgs_packet(&make_raw_pgs_ds_mkv(0x80, 1), 58_000 * 90, 0);
+        // Window 1: Normal update at 64s, Clear at 69s
+        col.push_pgs_packet(&make_raw_pgs_ds_mkv(0x00, 1), 64_000 * 90, 0);
+        col.push_pgs_packet(&make_raw_pgs_ds_mkv(0x00, 0), 69_000 * 90, 0);
+        let end_win1 = col.buf.len() as i64;
+
+        let inline_m = col
+            .pgs_manifest
+            .finish(col.buf.len(), DEFAULT_PGS_WINDOW_MS)
+            .expect("inline manifest");
+        let batch_m =
+            build_pgs_window_manifest(&col.buf, DEFAULT_PGS_WINDOW_MS).expect("batch manifest");
+        assert_eq!(inline_m, batch_m);
+        assert_eq!(inline_m.version, 1);
+        assert_eq!(inline_m.window_ms, 60_000);
+        assert_eq!(inline_m.total_bytes, end_win1);
+        assert_eq!(inline_m.windows.len(), 2);
+
+        assert_eq!(inline_m.windows[0].index, 0);
+        assert_eq!(inline_m.windows[0].byte_offset, 0);
+        assert_eq!(inline_m.windows[0].cue_count, 3);
+
+        // Window 1 must rewind to off_epoch2 (58s Epoch Start) because 58s cue was un-cleared.
+        assert_eq!(inline_m.windows[1].index, 1);
+        assert_eq!(inline_m.windows[1].start_ms, 60_000);
+        assert_eq!(inline_m.windows[1].end_ms, 120_000);
+        assert_eq!(inline_m.windows[1].byte_offset, off_epoch2);
+        assert_eq!(inline_m.windows[1].byte_length, end_win1 - off_epoch2);
+        assert_eq!(inline_m.windows[1].cue_count, 2);
+
+        // Invalid bytes return None.
+        assert!(build_pgs_window_manifest(b"not-a-pgs-stream", 60_000).is_none());
+    }
+
+    #[test]
+    fn ass_font_analysis_extracts_styles_overrides_and_excludes_drawings_and_comments() {
+        let script = concat!(
+            "[Script Info]\nScriptType: v4.00+\n\n",
+            "[V4+ Styles]\n",
+            "Format: Name, Fontname, Fontsize\n",
+            "Style: Default,方正兰亭黑_GBK,48\n",
+            "Style: Vertical,@Noto Sans CJK SC,42\n",
+            "Style: Unused,NeverReferencedFont,30\n\n",
+            "[Events]\n",
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
+            "Comment: 0,0:00:00.00,0:00:01.00,Unused,,0,0,0,,注释不可见字\n",
+            "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,简体中文\\N{\\fnSource Han Serif CN}标题{\\rVertical}竖排\n",
+            "Dialogue: 0,0:00:04.00,0:00:06.00,Default,,0,0,0,,{\\p1}m 0 0 l 100 100 繪{\\p0}正常\n",
+        );
+        let got = analyze_ass_script(script.as_bytes());
+        assert_eq!(
+            got.referenced_fonts,
+            vec![
+                "noto sans cjk sc".to_string(),
+                "source han serif cn".to_string(),
+                "方正兰亭黑_gbk".to_string(),
+            ]
+        );
+        // Visible characters present, Comment & drawing characters excluded.
+        assert!(got.codepoints.contains(&('简' as u32)));
+        assert!(got.codepoints.contains(&('标' as u32)));
+        assert!(got.codepoints.contains(&('竖' as u32)));
+        assert!(got.codepoints.contains(&('正' as u32)));
+        assert!(got.codepoints.contains(&0x00A0));
+        assert!(!got.codepoints.contains(&('注' as u32)));
+        assert!(!got.codepoints.contains(&('繪' as u32)));
+
+        // Binary manifest record framing check.
+        let mut rec = Vec::new();
+        write_manifest_record(&mut rec, RECORD_KIND_ASS_FONTS_MANIFEST, 2, b"{}").unwrap();
+        assert_eq!(rec, vec![4, 0, 0, 0, 2, 0, 0, 0, 2, b'{', b'}']);
     }
 }

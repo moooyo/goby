@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -15,6 +18,7 @@ import (
 	"time"
 	"unicode/utf16"
 
+	"github.com/moooyo/goby/internal/kernel/subtitle"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/storage"
@@ -351,5 +355,135 @@ Dialogue: Sign,看板文字
 	handler.ServeHTTP(rec404, httptest.NewRequest(http.MethodGet, badURL, nil))
 	if rec404.Code != http.StatusNotFound {
 		t.Fatalf("unrelated blob status=%d, want 404", rec404.Code)
+	}
+}
+
+type trackingFontBlobStore struct {
+	*blob.LocalCAS
+	assKey  string
+	assGets atomic.Int32
+}
+
+func (s *trackingFontBlobStore) Get(ctx context.Context, key string) (io.ReadCloser, int64, error) {
+	if key == s.assKey {
+		s.assGets.Add(1)
+	}
+	return s.LocalCAS.Get(ctx, key)
+}
+
+func TestASSPrecomputedSidecarAndZeroCopyFileHooks(t *testing.T) {
+	ctx := context.Background()
+	cas, err := blob.NewLocalCAS(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalCAS: %v", err)
+	}
+
+	assScript := "[V4+ Styles]\nFormat: Name, Fontname\nStyle: Default,MyCustomFont\n[Events]\nFormat: Style, Text\nDialogue: Default,预计算字幕\n"
+	assKey, _, err := cas.Put(ctx, strings.NewReader(assScript))
+	if err != nil {
+		t.Fatalf("put ass: %v", err)
+	}
+	precomputed := subtitle.AnalyzeASS([]byte(assScript))
+	// Omit CodepointsHash to verify mediaplane backfills it deterministically.
+	precomputed.CodepointsHash = ""
+	rawSidecar, err := json.Marshal(precomputed)
+	if err != nil {
+		t.Fatalf("marshal ass sidecar: %v", err)
+	}
+	if err := blob.PutSidecar(ctx, cas, assKey, blob.SidecarASSFonts, rawSidecar); err != nil {
+		t.Fatalf("PutSidecar: %v", err)
+	}
+
+	fontBytes := makeTestSFNT([]fontTestNameRec{
+		{platformID: 3, encodingID: 1, langID: 0x0409, nameID: 1, text: "MyCustomFont"},
+	}, 4096)
+	fontKey, _, err := cas.Put(ctx, bytes.NewReader(fontBytes))
+	if err != nil {
+		t.Fatalf("put font: %v", err)
+	}
+
+	store := &trackingFontBlobStore{LocalCAS: cas, assKey: assKey}
+	signer, err := ticket.NewSigner(ticket.KeyRing{
+		ActiveEpoch: 1,
+		Keys:        map[uint32][]byte{1: []byte("0123456789abcdef0123456789abcdef")},
+	})
+	if err != nil {
+		t.Fatalf("NewSigner: %v", err)
+	}
+	memBackend, err := storage.NewMemoryBackendFromMap(map[string][]byte{"anime/ep2.mkv": []byte("mkv")})
+	if err != nil {
+		t.Fatalf("NewMemoryBackendFromMap: %v", err)
+	}
+	asset := AssetMeta{
+		AssetID:       55,
+		RelPath:       "anime/ep2.mkv",
+		MediaRevision: 1,
+		Subtitles:     []SubtitleMeta{{Index: 2, Codec: "ass", Language: "zh", BlobKey: assKey}},
+		Attachments:   []AttachmentMeta{{Filename: "custom.ttf", MimeType: "font/ttf", BlobKey: fontKey}},
+	}
+	svc, err := NewService(Config{
+		Signer:       signer,
+		DerivedBlobs: store,
+		Assets:       &mapAssetResolver{assets: map[int64]AssetMeta{55: asset}, backend: memBackend},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	var scannerFileCalls atomic.Int32
+	svc.SetExternalFontNameScanner(func(_ context.Context, inFile *os.File, data []byte) ([]subtitle.FontFaceNames, bool, error) {
+		if inFile == nil || data != nil {
+			t.Errorf("expected zero-copy *os.File scanner invocation, got inFile=%v dataLen=%d", inFile, len(data))
+		}
+		scannerFileCalls.Add(1)
+		return []subtitle.FontFaceNames{{FaceIndex: 0, Names: []string{"mycustomfont"}}}, true, nil
+	})
+
+	var subsetFileCalls atomic.Int32
+	fakeWOFF2 := append([]byte("wOF2"), bytes.Repeat([]byte{0x42}, 64)...)
+	svc.SetExternalFontFileSubsetter(func(_ context.Context, inFile *os.File, faceIdx uint32, cps []uint32, fmtStr string) ([]byte, string, error) {
+		if inFile == nil {
+			t.Errorf("expected non-nil *os.File for zero-copy file subsetter")
+		}
+		if !slices.Contains(cps, uint32('预')) {
+			t.Errorf("expected precomputed CJK codepoint '预' in codepoints")
+		}
+		subsetFileCalls.Add(1)
+		return fakeWOFF2, "font/woff2", nil
+	})
+
+	tok, _, err := signer.Sign(ticket.Claims{
+		UserID:        1,
+		SessionID:     1,
+		AssetID:       55,
+		MediaRevision: 1,
+		AuthGen:       1,
+		AllowedPrefix: "/media/v1/assets/55/",
+	}, time.Now(), time.Hour)
+	if err != nil {
+		t.Fatalf("Sign: %v", err)
+	}
+
+	urls := svc.PlanSubtitleFontURLs(ctx, asset, asset.Subtitles[0], tok)
+	if len(urls) != 1 {
+		t.Fatalf("PlanSubtitleFontURLs = %v, want 1", urls)
+	}
+	if store.assGets.Load() != 0 {
+		t.Fatalf("expected 0 full .ass blob reads when sidecar is present, got %d", store.assGets.Load())
+	}
+	if scannerFileCalls.Load() != 1 {
+		t.Fatalf("expected 1 zero-copy *os.File name scanner call, got %d", scannerFileCalls.Load())
+	}
+
+	rec := httptest.NewRecorder()
+	svc.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, urls[0], nil))
+	if rec.Code != http.StatusOK || rec.Header().Get("X-Goby-Font-Subset") != "miss" {
+		t.Fatalf("ServeSubtitleFont status=%d hdr=%q", rec.Code, rec.Header().Get("X-Goby-Font-Subset"))
+	}
+	if subsetFileCalls.Load() != 1 {
+		t.Fatalf("expected 1 zero-copy *os.File subsetter call, got %d", subsetFileCalls.Load())
+	}
+	if store.assGets.Load() != 0 {
+		t.Fatalf("expected 0 full .ass reads even after ServeSubtitleFont, got %d", store.assGets.Load())
 	}
 }

@@ -185,3 +185,89 @@ func TestBuildStoresNilPool(t *testing.T) {
 		t.Fatalf("derived.Walk keys = %v, want %v", keys, want)
 	}
 }
+
+func TestSidecarAndRangeOpener(t *testing.T) {
+	ctx := context.Background()
+	cas, err := NewLocalCAS(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalCAS: %v", err)
+	}
+	stores := []struct {
+		name  string
+		store Store
+	}{
+		{name: "LocalCAS", store: cas},
+		{name: "MemoryStore", store: NewMemoryStore()},
+	}
+
+	payload := []byte("0123456789abcdefghijklmnopqrstuvwxyz")
+	manifest := []byte(`{"version":1,"window_ms":60000,"windows":[]}`)
+
+	for _, tc := range stores {
+		t.Run(tc.name, func(t *testing.T) {
+			key, _, err := tc.store.Put(ctx, bytes.NewReader(payload))
+			if err != nil {
+				t.Fatalf("Put: %v", err)
+			}
+
+			// Invalid sidecar suffixes must be rejected.
+			for _, bad := range []string{"", "noslash", "../evil", ".foo..bar", ".UPPER", "./x"} {
+				if err := PutSidecar(ctx, tc.store, key, bad, manifest); !errors.Is(err, ErrInvalidKey) {
+					t.Fatalf("PutSidecar(%q) = %v, want ErrInvalidKey", bad, err)
+				}
+			}
+
+			// Missing sidecar returns ErrNotFound.
+			if _, err := GetSidecar(ctx, tc.store, key, SidecarPGSManifest); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("GetSidecar missing = %v, want ErrNotFound", err)
+			}
+
+			// Put + Get sidecar round-trip.
+			if err := PutSidecar(ctx, tc.store, key, SidecarPGSManifest, manifest); err != nil {
+				t.Fatalf("PutSidecar: %v", err)
+			}
+			got, err := GetSidecar(ctx, tc.store, key, SidecarPGSManifest)
+			if err != nil || !bytes.Equal(got, manifest) {
+				t.Fatalf("GetSidecar = (%q, %v), want (%q, nil)", got, err, manifest)
+			}
+
+			// Walk must only yield the primary CAS blob key, never sidecars.
+			var walked []string
+			if err := tc.store.Walk(ctx, func(bi BlobInfo) error {
+				walked = append(walked, bi.Key)
+				return nil
+			}); err != nil {
+				t.Fatalf("Walk: %v", err)
+			}
+			if len(walked) != 1 || walked[0] != key {
+				t.Fatalf("Walk keys = %v, want [%s]", walked, key)
+			}
+
+			// RangeOpener reads exact sub-range without touching preceding bytes.
+			ro, ok := tc.store.(RangeOpener)
+			if !ok {
+				t.Fatalf("%s does not implement RangeOpener", tc.name)
+			}
+			rc, err := ro.OpenRange(ctx, key, 10, 8)
+			if err != nil {
+				t.Fatalf("OpenRange: %v", err)
+			}
+			part, err := io.ReadAll(rc)
+			_ = rc.Close()
+			if err != nil || string(part) != "abcdefgh" {
+				t.Fatalf("OpenRange(10,8) = (%q, %v), want (%q, nil)", part, err, "abcdefgh")
+			}
+			if _, err := ro.OpenRange(ctx, key, 30, 10); !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("OpenRange out-of-bounds = %v, want ErrUnexpectedEOF", err)
+			}
+
+			// Deleting the primary blob cleans up its sidecars as well.
+			if err := tc.store.Delete(ctx, key); err != nil {
+				t.Fatalf("Delete: %v", err)
+			}
+			if _, err := GetSidecar(ctx, tc.store, key, SidecarPGSManifest); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("GetSidecar after Delete = %v, want ErrNotFound", err)
+			}
+		})
+	}
+}

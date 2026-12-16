@@ -37,7 +37,10 @@ type DiskReadThroughCache struct {
 	fillMu     [256]sync.Mutex
 }
 
-var _ Store = (*DiskReadThroughCache)(nil)
+var (
+	_ Store       = (*DiskReadThroughCache)(nil)
+	_ RangeOpener = (*DiskReadThroughCache)(nil)
+)
 
 // NewDiskReadThroughCache creates a bounded local disk read-through cache backed
 // by origin. When maxCacheBytes <= 0, DefaultCustomBlobCacheMaxBytes is used.
@@ -156,6 +159,54 @@ func (c *DiskReadThroughCache) Get(ctx context.Context, key string) (io.ReadClos
 		}
 	}
 	return io.NopCloser(bytes.NewReader(data)), actualSize, nil
+}
+
+// OpenRange serves a byte range directly from local disk cache via pread(2) on
+// hit, or delegates to origin's RangeOpener / Get on miss.
+func (c *DiskReadThroughCache) OpenRange(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !IsValidKey(key) {
+		return nil, ErrInvalidKey
+	}
+	if offset < 0 || length < 0 {
+		return nil, io.ErrUnexpectedEOF
+	}
+	if c == nil || c.origin == nil {
+		return nil, errors.New("blob: nil read-through origin")
+	}
+	if rc, err := c.cache.OpenRange(ctx, key, offset, length); err == nil {
+		c.touchLocal(key)
+		return rc, nil
+	}
+	if ro, ok := c.origin.(RangeOpener); ok {
+		return ro.OpenRange(ctx, key, offset, length)
+	}
+	rc, size, err := c.Get(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	if offset > size || length > size-offset {
+		_ = rc.Close()
+		return nil, io.ErrUnexpectedEOF
+	}
+	if f, ok := rc.(*os.File); ok {
+		return &sectionFileReadCloser{
+			SectionReader: io.NewSectionReader(f, offset, length),
+			f:             f,
+		}, nil
+	}
+	if offset > 0 {
+		if _, err := io.CopyN(io.Discard, rc, offset); err != nil {
+			_ = rc.Close()
+			return nil, err
+		}
+	}
+	return struct {
+		io.Reader
+		io.Closer
+	}{Reader: io.LimitReader(rc, length), Closer: rc}, nil
 }
 
 // Stat returns cached local file metadata on hit, falling back to origin on miss.

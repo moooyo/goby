@@ -11,6 +11,15 @@ import (
 // DefaultMaxBlobBytes is the default per-blob size cap (128 MiB).
 const DefaultMaxBlobBytes int64 = 128 << 20
 
+const (
+	// SidecarPGSManifest is the immutable precomputed PGS window manifest sidecar
+	// stored alongside an extracted .sup blob (<blobKey>.pgs-manifest.json).
+	SidecarPGSManifest = ".pgs-manifest.json"
+	// SidecarASSFonts is the immutable precomputed ASS font/codepoint manifest
+	// sidecar stored alongside an extracted .ass/.ssa blob (<blobKey>.ass-fonts.json).
+	SidecarASSFonts = ".ass-fonts.json"
+)
+
 var (
 	// ErrNotFound is returned when a requested blob key does not exist.
 	ErrNotFound = errors.New("blob: not found")
@@ -34,6 +43,67 @@ type Store interface {
 	Stat(ctx context.Context, key string) (BlobInfo, error)
 	Delete(ctx context.Context, key string) error
 	Walk(ctx context.Context, fn func(BlobInfo) error) error
+}
+
+// SidecarStore is an optional extension implemented by local derivative blob
+// stores (LocalCAS and MemoryStore) to persist small immutable precomputed
+// manifests alongside a content-addressed blob key (e.g. "<key>.pgs-manifest.json").
+type SidecarStore interface {
+	PutSidecar(ctx context.Context, blobKey, suffix string, data []byte) error
+	GetSidecar(ctx context.Context, blobKey, suffix string) ([]byte, error)
+}
+
+// RangeOpener is an optional extension allowing callers to read a specific
+// byte range [offset, offset+length) directly without scanning preceding bytes.
+type RangeOpener interface {
+	OpenRange(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error)
+}
+
+// IsValidSidecarSuffix reports whether suffix is a safe sidecar filename suffix
+// (leading '.', 2..64 chars, only lowercase ASCII alphanumeric, '.', '_', '-', no "..").
+func IsValidSidecarSuffix(suffix string) bool {
+	if len(suffix) < 2 || len(suffix) > 64 || suffix[0] != '.' {
+		return false
+	}
+	prevDot := false
+	for i := 0; i < len(suffix); i++ {
+		c := suffix[i]
+		isDot := c == '.'
+		if isDot && prevDot {
+			return false
+		}
+		prevDot = isDot
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+// PutSidecar persists a precomputed manifest sidecar if store implements
+// SidecarStore. Returns nil when store does not support sidecars.
+func PutSidecar(ctx context.Context, store Store, blobKey, suffix string, data []byte) error {
+	if store == nil {
+		return nil
+	}
+	ss, ok := store.(SidecarStore)
+	if !ok {
+		return nil
+	}
+	return ss.PutSidecar(ctx, blobKey, suffix, data)
+}
+
+// GetSidecar reads a precomputed manifest sidecar if store implements
+// SidecarStore, returning ErrNotFound when unsupported or absent.
+func GetSidecar(ctx context.Context, store Store, blobKey, suffix string) ([]byte, error) {
+	if store == nil {
+		return nil, ErrNotFound
+	}
+	ss, ok := store.(SidecarStore)
+	if !ok {
+		return nil, ErrNotFound
+	}
+	return ss.GetSidecar(ctx, blobKey, suffix)
 }
 
 // Config holds optional settings for Store implementations.
